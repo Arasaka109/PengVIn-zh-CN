@@ -11,6 +11,15 @@ pub fn tid() -> u32 {
     unsafe { libc::syscall(libc::SYS_gettid) as u32 }
 }
 
+pub fn process_barrier() -> bool {
+    const PRIVATE_EXPEDITED: libc::c_int = 1 << 3;
+    const REGISTER_PRIVATE_EXPEDITED: libc::c_int = 1 << 4;
+    static REGISTERED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| unsafe {
+        libc::syscall(libc::SYS_membarrier, REGISTER_PRIVATE_EXPEDITED, 0, 0) == 0
+    });
+    *REGISTERED && unsafe { libc::syscall(libc::SYS_membarrier, PRIVATE_EXPEDITED, 0, 0) == 0 }
+}
+
 pub fn page_size() -> usize {
     // SAFETY: `sysconf` takes an integer name and reads nothing else.
     unsafe { libc::sysconf(libc::_SC_PAGESIZE) as usize }

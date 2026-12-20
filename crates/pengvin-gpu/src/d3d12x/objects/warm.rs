@@ -223,11 +223,9 @@ pub(crate) fn listed_keys(root: &Path) -> Option<Vec<[u8; 32]>> {
     Some(listed.iter().map(StageInput::key).collect())
 }
 
-// A translator update gives the same device a fresh store. Reuse only the order of requests
-// from an earlier run. The current store must already have the binary for each input.
 fn previous_inputs(store: &ObjectStore) -> Vec<StageInput> {
     let Some(catalog) = &store.catalog else { return Vec::new() };
-    for root in catalog.previous_translators() {
+    for root in catalog.previous_stores() {
         let Ok(bytes) = std::fs::read(root.join(FILE)) else { continue };
         let (mut inputs, _) = compacted(&bytes, MAX_INPUTS);
         if inputs.is_empty() {
@@ -239,8 +237,6 @@ fn previous_inputs(store: &ObjectStore) -> Vec<StageInput> {
     Vec::new()
 }
 
-/// Compact the list and, if empty, seed it from a previous translator when warm-up is on.
-/// Write back any changes before this run appends its requests.
 fn compact(path: &Path, fallback: Option<&ObjectStore>) -> Vec<StageInput> {
     let Some(dir) = path.parent() else { return Vec::new() };
     first_use::locked(dir, || {
@@ -309,7 +305,7 @@ fn make(
                         continue;
                     }
                     let none = |_: &[u8; 32]| None;
-                    let untranslated = || Arc::new(Err(String::new()));
+                    let untranslated = || super::Spirv::plain(Err(String::new()));
                     match stage_in(registry, maker, input, stored, &none, &untranslated, Asker::WarmUp) {
                         Ok((object, _)) => drop(held.keep(object)),
                         Err(_) => {
@@ -505,7 +501,7 @@ mod tests {
 
         let old = ObjectStore::open(dir.path().to_owned(), id);
         old.save(&c.key(), b"old").unwrap();
-        let new_id = ObjectStoreIdentity { translator: [5; 32], ..id };
+        let new_id = ObjectStoreIdentity { bindings: [5; 32], ..id };
         let current = ObjectStore::open(dir.path().to_owned(), new_id);
         current.save(&a.key(), b"new").unwrap();
         current.save(&b.key(), b"new").unwrap();
@@ -560,7 +556,7 @@ mod tests {
         let (held, passed) = (Held::new(), AtomicUsize::new(0));
         make(&registry, &driver, &[warmed], &stored, 1, &held, &passed);
         let none = |_: &[u8; 32]| None;
-        let compile = || Arc::new(Ok(vec![0x0723_0203]));
+        let compile = || super::super::Spirv::plain(Ok(vec![0x0723_0203]));
 
         let (object, how) = super::super::staged(&registry, &driver, &warmed, &none, &none, &compile, &|_, object| drop(held.hand_over(object.key())))
             .unwrap();
@@ -577,7 +573,7 @@ mod tests {
         let (early, raced) = (input(1, VK_SHADER_STAGE_FRAGMENT_BIT, None), input(2, VK_SHADER_STAGE_FRAGMENT_BIT, None));
         let stored = |_: &[u8; 32]| Some(vec![7u8; 16]);
         let none = |_: &[u8; 32]| None;
-        let compile = || Arc::new(Ok(vec![0x0723_0203]));
+        let compile = || super::super::Spirv::plain(Ok(vec![0x0723_0203]));
         let held = Held::new();
         let hand_over = |_: &StageInput, object: &Arc<StageObject>| drop(held.hand_over(object.key()));
 

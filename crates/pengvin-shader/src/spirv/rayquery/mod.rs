@@ -631,7 +631,6 @@ fn make_stub_inst(orig: &Instruction, val: u32, wave64: bool) -> Instruction {
 }
 
 pub(crate) fn analyze(cfg: &Cfg, wave64: bool) -> Plan {
-    crate::dependencies::record(0);
     let mut plan = Plan::default();
 
     let has_bvh = cfg

@@ -59,7 +59,7 @@ pub struct FrameContext {
 
 pub struct Session {
     pub display: DisplayState,
-    pub render_scale: Box<dyn Fn() -> Option<f32> + Send + Sync>,
+    pub world_mip_bias: Box<dyn Fn() -> f32 + Send + Sync>,
     pub hud: fn() -> crate::hud::Status,
     pub input: fn(Option<(u32, u32)>) -> FrameContext,
     pub hud_inset: fn(u32, u32) -> Option<i32>,
@@ -108,8 +108,8 @@ pub fn phase_name(id: u32) -> Option<&'static str> {
     (SESSION.load().as_ref()?.phase_name)(id)
 }
 
-pub fn render_scale() -> Option<f32> {
-    (SESSION.load().as_ref()?.render_scale)()
+pub fn world_mip_bias() -> f32 {
+    SESSION.load().as_ref().map_or(0.0, |s| (s.world_mip_bias)())
 }
 
 pub fn listed_wide() -> Option<(u32, u32)> {

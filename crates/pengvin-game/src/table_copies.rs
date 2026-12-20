@@ -1,4 +1,8 @@
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
+use std::sync::LazyLock;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
+
+use pengvin_linux::sys::process_barrier;
+use pengvin_probe::{Mutex, MutexGuard};
 
 struct Site {
     at: usize,
@@ -128,6 +132,7 @@ fn lea_rcx(base: u8, index: u8) -> Option<[u8; 4]> {
 #[derive(Clone, Copy)]
 enum Label {
     Publish,
+    Fence,
     Check,
     Claim,
     Done,
@@ -135,14 +140,21 @@ enum Label {
     Shared,
     Spin,
     Pause,
-    Gated,
     GateSpin,
 }
 
 const SLOT_LAST: u8 = 31;
 const PAGE_MASK: u64 = pengvin_linux::mem::PAGE as u64 - 1;
-static REWRITING: AtomicU64 = AtomicU64::new(0);
-static REWRITE_ORDER: pengvin_probe::Mutex<()> = pengvin_probe::Mutex::new(());
+
+#[repr(align(64))]
+struct CopyGate {
+    fenced: AtomicBool,
+    slot: AtomicU64,
+}
+
+static COPY_GATE: CopyGate = CopyGate { fenced: AtomicBool::new(false), slot: AtomicU64::new(0) };
+static ASYMMETRIC: LazyLock<bool> = LazyLock::new(process_barrier);
+static REWRITE_BATCHES: Mutex<usize> = Mutex::new(0);
 
 const JZ: &[u8] = &[0x0f, 0x84];
 const JNE: &[u8] = &[0x0f, 0x85];
@@ -213,12 +225,15 @@ fn stub_code(site: &Site, at: usize, stub: usize, shared: usize) -> Option<Vec<u
         c.put(&[0x48, 0x8b, 0x44, 0x24, 0x10]);
     }
     c.put(&[0x48 | ((site.source >> 3) << 2), 0x89, 0x42 | ((site.source & 7) << 3), disp8(LANE_SOURCE)?]);
-    c.put(&[0x48, 0x87, 0x4a, disp8(LANE_DESTINATION)?]);
-    c.mark(Label::Check);
-    c.put(&[0x48, 0xa1]);
-    c.put(&(&raw const REWRITING as u64).to_le_bytes());
-    c.put(&[0x48, 0x85, 0xc0]);
-    c.jump(JNE, Label::Gated);
+    if *ASYMMETRIC {
+        c.put(&[0x48, 0x89, 0x4a, disp8(LANE_DESTINATION)?]);
+        c.put(&[0xa0]);
+        c.put(&(&raw const COPY_GATE.fenced as u64).to_le_bytes());
+        c.put(&[0x84, 0xc0]);
+        c.jump(JNE, Label::Fence);
+    } else {
+        c.jump(JMP, Label::Fence);
+    }
     c.mark(Label::Claim);
     c.put(&[0x48, 0xff, 0x42, disp8(LANE_CLAIMED)?]);
     c.put(&[0x52]);
@@ -261,7 +276,13 @@ fn stub_code(site: &Site, at: usize, stub: usize, shared: usize) -> Option<Vec<u
     c.mark(Label::Pause);
     c.put(&[0xf3, 0x90]);
     c.jump(JMP, Label::Spin);
-    c.mark(Label::Gated);
+    c.mark(Label::Fence);
+    c.put(&[0x48, 0x87, 0x4a, disp8(LANE_DESTINATION)?]);
+    c.mark(Label::Check);
+    c.put(&[0x48, 0xa1]);
+    c.put(&(&raw const COPY_GATE.slot as u64).to_le_bytes());
+    c.put(&[0x48, 0x85, 0xc0]);
+    c.jump(JZ, Label::Claim);
     c.put(&[0x48, 0x83, 0xe8, SLOT_LAST]);
     for slot in [LANE_SOURCE, LANE_DESTINATION] {
         c.put(&[0x48, 0x8b, 0x4a, disp8(slot)?]);
@@ -277,24 +298,58 @@ fn stub_code(site: &Site, at: usize, stub: usize, shared: usize) -> Option<Vec<u
     c.finish()
 }
 
-struct Gate {
-    _order: pengvin_probe::MutexGuard<'static, ()>,
+fn rewrite_order() -> MutexGuard<'static, usize> {
+    REWRITE_BATCHES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-impl Drop for Gate {
-    fn drop(&mut self) {
-        REWRITING.store(0, Ordering::Release);
+fn end_rewrites(batches: usize) {
+    if batches == 0 && COPY_GATE.fenced.load(Ordering::Relaxed) {
+        COPY_GATE.fenced.store(false, Ordering::Release);
     }
 }
 
-fn close_in(lanes: &Lanes, at: u64) -> Option<Gate> {
+pub fn with_rewrite_batch(rewrite: &mut dyn FnMut()) {
+    struct Batch;
+
+    impl Drop for Batch {
+        fn drop(&mut self) {
+            let mut batches = rewrite_order();
+            *batches -= 1;
+            end_rewrites(*batches);
+        }
+    }
+
+    *rewrite_order() += 1;
+    let _batch = Batch;
+    rewrite();
+}
+
+struct SlotGuard {
+    batches: MutexGuard<'static, usize>,
+}
+
+impl Drop for SlotGuard {
+    fn drop(&mut self) {
+        COPY_GATE.slot.store(0, Ordering::Release);
+        end_rewrites(*self.batches);
+    }
+}
+
+fn close_in(lanes: &Lanes, at: u64) -> Option<SlotGuard> {
     if at == 0 || at & PAGE_MASK > PAGE_MASK - u64::from(SLOT_LAST) {
         return None;
     }
     let first = at.wrapping_sub(u64::from(SLOT_LAST));
     let overlaps_page_offset = |address: u64| address.wrapping_sub(first) & PAGE_MASK <= u64::from(2 * SLOT_LAST);
-    let gate = Gate { _order: REWRITE_ORDER.lock().unwrap_or_else(|e| e.into_inner()) };
-    REWRITING.store(at, Ordering::SeqCst);
+    let gate = SlotGuard { batches: rewrite_order() };
+    if *ASYMMETRIC && !COPY_GATE.fenced.load(Ordering::Relaxed) {
+        COPY_GATE.fenced.store(true, Ordering::Release);
+        if !process_barrier() {
+            COPY_GATE.fenced.store(false, Ordering::Release);
+            return None;
+        }
+    }
+    COPY_GATE.slot.store(at, Ordering::SeqCst);
     for l in 0..lanes.made() {
         let lane = lanes.lane(l);
         let dst = field(lane, LANE_DESTINATION).load(Ordering::Acquire);

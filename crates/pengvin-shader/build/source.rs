@@ -49,7 +49,11 @@ pub fn rust(root: &Path) -> Vec<File> {
                 if let Some(after) = rest.strip_prefix(',') {
                     range.end = text.len() - after.len();
                 }
-                text.replace_range(range, "");
+                let padding = text[range.clone()]
+                    .bytes()
+                    .map(|b| if b == b'\n' { '\n' } else { ' ' })
+                    .collect::<String>();
+                text.replace_range(range, &padding);
             }
         }
         files.push(File { path, text });

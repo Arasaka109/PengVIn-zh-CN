@@ -1,13 +1,10 @@
 use crate::gfx10::{Instruction, NULL, Operand};
 
+use super::SpirvError;
 use super::buffer_modes::KnownModes;
 use super::lower::{CachedSBufferVSharp, LoweringCtx, SaluBoolKind, SaluMask, classify_salu_bool};
 use super::ops::*;
 use super::valu::{int_compare, shift_op, unsupported};
-use super::{Addresses, HostGfx, SpirvError};
-
-const TITLE_START: u64 = 4 << 20;
-const TITLE_END: u64 = 1 << 37;
 
 impl<'a> LoweringCtx<'a> {
     pub(crate) fn lower_salu(
@@ -1243,39 +1240,19 @@ impl<'a> LoweringCtx<'a> {
     }
 
     pub(super) fn direct_scalar_words(&mut self, address: u32, count: usize, subtracted_from: Option<u32>) -> Vec<u32> {
-        if self.opts.target.gfx != HostGfx::Gfx12
-            || self.opts.target.addresses != Addresses::Identity
-            || self.harness.is_some()
-            || !self.title_space()
-        {
-            let Some(base) = subtracted_from else {
-                return self.load_words(address, count, true);
-            };
-            let bool_ty = self.b.ty_bool();
-            let valid = self.b.emit_res(OP_U_LESS_THAN, bool_ty, &[address, base]);
-            let before = self.b.current_label();
-            let end = self.open_if(valid);
-            let words = self.load_words(address, count, true);
-            let read = self.b.current_label();
-            self.close_if(end);
-            let ty = self.b.ty_u32();
-            let zero = self.b.const_u32(0);
-            return words.into_iter().map(|word| self.b.phi(ty, &[(word, read), (zero, before)])).collect();
-        }
-        let u32_ty = self.b.ty_u32();
-        let u64_ty = self.b.ty_u64();
+        let Some(base) = subtracted_from else {
+            return self.load_words(address, count, true);
+        };
         let bool_ty = self.b.ty_bool();
-        let start = self.b.const_u64(TITLE_START);
-        let last = self.b.const_u64(TITLE_END - TITLE_START - 4 * count as u64);
-        let relative = self.b.emit_res(OP_I_SUB, u64_ty, &[address, start]);
-        let inside = self.b.emit_res(OP_U_LESS_THAN_EQUAL, bool_ty, &[relative, last]);
-        let at = self.b.select(u64_ty, inside, address, start);
-        let mut words = self.load_words(at, count, true);
+        let valid = self.b.emit_res(OP_U_LESS_THAN, bool_ty, &[address, base]);
+        let before = self.b.current_label();
+        let end = self.open_if(valid);
+        let words = self.load_words(address, count, true);
+        let read = self.b.current_label();
+        self.close_if(end);
+        let ty = self.b.ty_u32();
         let zero = self.b.const_u32(0);
-        for word in &mut words {
-            *word = self.b.select(u32_ty, inside, *word, zero);
-        }
-        words
+        words.into_iter().map(|word| self.b.phi(ty, &[(word, read), (zero, before)])).collect()
     }
 
     fn write_loaded(&mut self, site: usize, dst: u8, mut words: Vec<u32>) {
@@ -1319,33 +1296,9 @@ impl<'a> LoweringCtx<'a> {
         entry
     }
 
-    fn scalar_buffer_records(&mut self, w0: u32, w1: u32, records: u32) -> u32 {
-        // Title scalar buffers use identity addresses. A malformed V# with a nonzero
-        // count can otherwise send a scalar read to an unmapped RADV shadow page.
-        // The harness passes ordinary host allocations outside the title window.
-        if self.harness.is_some() {
-            return records;
-        }
-        let u32_ty = self.b.ty_u32();
-        let bool_ty = self.b.ty_bool();
-        let shift = self.b.const_u32(16);
-        let lo = self
-            .b
-            .emit_res(OP_SHIFT_RIGHT_LOGICAL, u32_ty, &[w0, shift]);
-        let hi = self.b.emit_res(OP_SHIFT_LEFT_LOGICAL, u32_ty, &[w1, shift]);
-        let page = self.b.emit_res(OP_BITWISE_OR, u32_ty, &[lo, hi]);
-        let first = self.b.const_u32((TITLE_START >> 16) as u32);
-        let count = self.b.const_u32(((TITLE_END - TITLE_START) >> 16) as u32);
-        let relative = self.b.emit_res(OP_I_SUB, u32_ty, &[page, first]);
-        let inside = self.b.emit_res(OP_U_LESS_THAN, bool_ty, &[relative, count]);
-        let zero = self.b.const_u32(0);
-        self.b.select(u32_ty, inside, records, zero)
-    }
-
     /// The title's first three V# words, stride included: the card bounds a scalar load by
     /// NUM_RECORDS strides as the console does.
     pub(crate) fn native_scalar_vsharp(&mut self, w0: u32, w1: u32, records: u32) -> u32 {
-        let records = self.scalar_buffer_records(w0, w1, records);
         let known = KnownModes { oob_select: Some(3), ..KnownModes::default() };
         let raw = self.b.const_u32(3 << 28);
         self.native_raw_vsharp([w0, w1, records, raw], false, known)

@@ -8,6 +8,7 @@ use std::time::Duration;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use super::super::pipeline::{Built, Refusal, Why};
+use super::receipts::{self, Receipts, Stages};
 use super::{ObjectStore, ObjectStoreIdentity, hex_32};
 
 pub(super) type Key = [u8; 32];
@@ -17,12 +18,6 @@ const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS stores(
     root TEXT PRIMARY KEY, vendor INTEGER, device INTEGER, uuid BLOB, version INTEGER,
     translator BLOB, layout BLOB, used INTEGER
-) WITHOUT ROWID;
-CREATE TABLE IF NOT EXISTS generators(
-    root TEXT PRIMARY KEY, source BLOB
-) WITHOUT ROWID;
-CREATE TABLE IF NOT EXISTS bindings(
-    root TEXT, key BLOB, slots BLOB, digest BLOB, PRIMARY KEY(root,key)
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS binaries(
     root TEXT, key BLOB, digest BLOB, cost INTEGER DEFAULT 0, uses INTEGER DEFAULT 0,
@@ -57,6 +52,7 @@ fn connect(base: &Path) -> rusqlite::Result<Connection> {
     db.busy_timeout(Duration::from_secs(2))?;
     db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA trusted_schema=OFF;")?;
     db.execute_batch(SCHEMA)?;
+    db.execute_batch(receipts::SCHEMA)?;
     Ok(db)
 }
 
@@ -145,7 +141,8 @@ impl Outcome {
 pub(in crate::d3d12x) struct Catalog {
     db: Mutex<Connection>,
     _guard: File,
-    root: String,
+    pub(super) root: String,
+    pub(super) receipts: Receipts,
     base: PathBuf,
     identity: ObjectStoreIdentity,
     pub restored: AtomicU64,
@@ -174,15 +171,12 @@ impl Catalog {
                 id.device.1,
                 id.shader_binary_uuid,
                 id.shader_binary_version,
-                id.translator,
+                id.bindings,
                 id.layout
             ],
         )?;
-        db.execute(
-            "INSERT OR REPLACE INTO generators VALUES (?,?)",
-            params![root, pengvin_shader::SOURCE_HASH],
-        )?;
         Ok(Self {
+            receipts: Receipts::open(&db, &root)?,
             db: Mutex::new(db),
             _guard: guard,
             base: base.to_owned(),
@@ -229,7 +223,7 @@ impl Catalog {
         Some(file)
     }
 
-    pub(in crate::d3d12x) fn previous_translators(&self) -> Vec<PathBuf> {
+    pub(in crate::d3d12x) fn previous_stores(&self) -> Vec<PathBuf> {
         let id = self.identity;
         self.access(|db| {
             let mut query = db.prepare(
@@ -247,10 +241,10 @@ impl Catalog {
             ])?;
             let mut roots = Vec::new();
             while let Some(row) = rows.next()? {
-                let (Ok(root), Ok(translator)) = (row.get::<_, String>(0), row.get(1)) else {
+                let (Ok(root), Ok(bindings)) = (row.get::<_, String>(0), row.get(1)) else {
                     continue;
                 };
-                let previous = ObjectStoreIdentity { translator, ..id };
+                let previous = ObjectStoreIdentity { bindings, ..id };
                 if root == previous.dir_name() {
                     roots.push(self.base.join(root));
                 }
@@ -260,45 +254,31 @@ impl Catalog {
         .unwrap_or_default()
     }
 
-    pub(super) fn peers(&self, spirv: bool) -> Vec<Peer> {
+    pub(super) fn peers(&self) -> Vec<PathBuf> {
         let id = self.identity;
         self.access(|db| {
             let mut query = db.prepare(
-                "SELECT root,uuid,version,translator FROM stores
-                WHERE vendor=?1 AND device=?2 AND layout=?3 AND root<>?4
-                AND (?5 OR translator=?6 OR root IN (SELECT root FROM generators WHERE source=?9))
-                AND (uuid=?7 OR ?1=4318)
-                ORDER BY (uuid=?7 AND version<=?8) DESC, (uuid=?7) DESC, used DESC",
+                "SELECT DISTINCT uuid,version FROM stores
+                WHERE vendor=?1 AND device=?2 AND layout=?3 AND (uuid=?4 OR ?1=4318)
+                ORDER BY (uuid=?4 AND version<=?5) DESC, (uuid=?4) DESC, version DESC",
             )?;
-            let mut seen = std::collections::HashSet::new();
-            let mut peers = Vec::new();
             let mut rows = query.query(params![
                 id.device.0,
                 id.device.1,
                 id.layout,
-                self.root,
-                spirv,
-                id.translator,
                 id.shader_binary_uuid,
-                id.shader_binary_version,
-                pengvin_shader::SOURCE_HASH,
+                id.shader_binary_version
             ])?;
+            let mut peers = Vec::new();
             while let Some(row) = rows.next()? {
                 let peer = ObjectStoreIdentity {
-                    shader_binary_uuid: row.get(1)?,
-                    shader_binary_version: row.get(2)?,
-                    translator: row.get(3)?,
+                    shader_binary_uuid: row.get(0)?,
+                    shader_binary_version: row.get(1)?,
                     ..id
                 };
-                if row.get::<_, String>(0)? != peer.dir_name() {
-                    continue;
-                }
-                let name = if spirv { peer.spirv_dir_name() } else { peer.dir_name() };
-                if name != id.spirv_dir_name() && seen.insert(name.clone()) && self.base.join(&name).is_dir() {
-                    peers.push(Peer {
-                        path: self.base.join(name),
-                        check_slots: !spirv && id.translator != peer.translator,
-                    });
+                let name = peer.spirv_dir_name();
+                if name != id.spirv_dir_name() && self.base.join(&name).is_dir() {
+                    peers.push(self.base.join(name));
                 }
             }
             Ok(peers)
@@ -333,6 +313,7 @@ impl Catalog {
     }
 
     pub(in crate::d3d12x) fn binary(&self, key: &Key, digest: &Key, cost: u64) {
+        let key = self.receipts.stages.resolve(key);
         self.access(|db| {
             db.prepare_cached(
                 "INSERT INTO binaries(root,key,digest,cost,used) VALUES (?,?,?,?,unixepoch())
@@ -343,7 +324,11 @@ impl Catalog {
     }
 
     pub(in crate::d3d12x) fn job(&self, key: &Key, objects: &[Key], cost: u64, status: Outcome) {
-        let files = job_files(&self.base.join(&self.root), objects).unwrap_or_default();
+        let files = if status == Outcome::Ready {
+            job_files(&self.base.join(&self.root), &self.receipts.stages, objects).unwrap_or_default()
+        } else {
+            pengvin_shader::SOURCE_HASH.as_bytes().to_vec()
+        };
         self.access(|db| {
             db.prepare_cached(
                 "INSERT INTO jobs VALUES (?,?,?,?,unixepoch(),?) ON CONFLICT(root,key) DO UPDATE SET
@@ -389,7 +374,7 @@ impl Catalog {
                     &id.layout,
                 ],
             )? {
-                return Ok("translator or sampler assignments changed");
+                return Ok("sampler assignments changed");
             }
             if exists("SELECT 1 FROM plans", &[])? {
                 return Ok("new device, driver or layout");
@@ -455,28 +440,33 @@ fn fingerprint(path: &Path) -> Option<[u8; 24]> {
     Some(out)
 }
 
-fn job_files(dir: &Path, objects: &[Key]) -> Option<Vec<u8>> {
-    let mut bytes = Vec::with_capacity(objects.len() * 56);
-    for key in objects {
-        bytes.extend_from_slice(key);
-        bytes.extend_from_slice(&fingerprint(&ObjectStore::entry_path_in(dir, key))?);
+fn job_files(dir: &Path, stages: &Stages, objects: &[Key]) -> Option<Vec<u8>> {
+    let mut bytes = Vec::with_capacity(objects.len() * 88);
+    for input in objects {
+        let content = stages.resolve(input);
+        bytes.extend_from_slice(input);
+        bytes.extend_from_slice(&content);
+        bytes.extend_from_slice(&fingerprint(&ObjectStore::entry_path_in(dir, &content))?);
     }
     Some(bytes)
 }
 
-fn intact(dir: &Path, files: &[u8]) -> bool {
-    let (records, tail) = files.as_chunks::<56>();
+fn intact(dir: &Path, stages: &Stages, files: &[u8]) -> bool {
+    let (records, tail) = files.as_chunks::<88>();
     !records.is_empty()
         && tail.is_empty()
         && records.iter().all(|row| {
-            let path = ObjectStore::entry_path_in(dir, row[..32].try_into().unwrap());
-            fingerprint(&path).is_some_and(|id| id == row[32..])
+            let content = stages.resolve(row[..32].try_into().unwrap());
+            content == row[32..64]
+                && fingerprint(&ObjectStore::entry_path_in(dir, &content)).is_some_and(|id| id == row[64..])
         })
 }
 
 impl Catalog {
     pub(in crate::d3d12x) fn covered(&self, key: &Key) -> bool {
-        let cost = self.access(|db| completed(db, &self.root, &self.base, key)).flatten();
+        let cost = self
+            .access(|db| completed(db, &self.root, &self.base, &self.receipts.stages, key))
+            .flatten();
         if let Some(cost) = cost {
             self.saved_us.fetch_add(cost, Ordering::Relaxed);
         }
@@ -484,12 +474,12 @@ impl Catalog {
     }
 }
 
-fn completed(db: &Connection, root: &str, base: &Path, key: &Key) -> rusqlite::Result<Option<u64>> {
+fn completed(db: &Connection, root: &str, base: &Path, stages: &Stages, key: &Key) -> rusqlite::Result<Option<u64>> {
     let job: Option<(Vec<u8>, i64)> = db
         .prepare_cached("SELECT objects,cost FROM jobs WHERE root=? AND key=? AND status=0")?
         .query_row(params![root, key], |row| Ok((row.get(0)?, row.get(1)?)))
         .optional()?;
-    Ok(job.and_then(|(files, cost)| intact(&base.join(root), &files).then_some(cost.max(0) as u64)))
+    Ok(job.and_then(|(files, cost)| intact(&base.join(root), stages, &files).then_some(cost.max(0) as u64)))
 }
 
 fn shards(dir: &Path) -> Option<Vec<u8>> {
@@ -620,8 +610,13 @@ pub(in crate::d3d12x) fn matches(
                 params![proof, kind, seed, root, journal],
             );
         }
-        for key in additions(&journal)? {
-            completed(&db, &root, &base, &key).ok()??;
+        let extra = additions(&journal)?;
+        if !extra.is_empty() {
+            let valid = receipts::compatible(&db).ok()?;
+            let stages = Stages::load(&db, &root, &valid).ok()?;
+            for key in extra {
+                completed(&db, &root, &base, &stages, &key).ok()??;
+            }
         }
         Some(true)
     };
@@ -658,7 +653,7 @@ pub(super) fn discard_missing(base: &Path, removed: &std::collections::HashSet<K
         // `binaries` is keyed by (root,key): a key alone would walk the whole table once per removed key, so each
         // key is looked up under every root instead.
         let roots: Vec<String> = tx
-            .prepare("SELECT DISTINCT root FROM binaries")?
+            .prepare("SELECT DISTINCT root FROM stores UNION SELECT DISTINCT root FROM binaries")?
             .query_map([], |r| r.get(0))?
             .collect::<rusqlite::Result<Vec<String>>>()?
             .into_iter()
@@ -667,12 +662,18 @@ pub(super) fn discard_missing(base: &Path, removed: &std::collections::HashSet<K
         for key in removed {
             for root in &roots {
                 let listed = tx
-                    .prepare_cached("SELECT 1 FROM binaries WHERE root=? AND key=?")?
-                    .query_row(params![root, key], |_| Ok(()))
-                    .optional()?
-                    .is_some();
-                if listed && !ObjectStore::entry_path_in(&base.join(root), key).exists() {
-                    tx.prepare_cached("DELETE FROM binaries WHERE root=? AND key=?")?
+                    .prepare_cached(
+                        "SELECT EXISTS(SELECT 1 FROM binaries WHERE root=?1 AND key=?2)
+                             OR EXISTS(SELECT 1 FROM stages WHERE root=?1 AND content=?2)",
+                    )?
+                    .query_row(params![root, key], |row| row.get::<_, bool>(0))?;
+                if !listed || ObjectStore::entry_path_in(&base.join(root), key).exists() {
+                    continue;
+                }
+                tx.prepare_cached("DELETE FROM binaries WHERE root=? AND key=?")?
+                    .execute(params![root, key])?;
+                if !ObjectStore::entry_path_in(&base.join(format!("{root}-merged")), key).exists() {
+                    tx.prepare_cached("DELETE FROM stages WHERE root=? AND content=?")?
                         .execute(params![root, key])?;
                 }
             }
@@ -709,9 +710,6 @@ impl History {
 impl Catalog {
     pub(in crate::d3d12x) fn history(&self) -> HashMap<Key, History> {
         self.access(|db| {
-            // Variant keys survive translator updates. Borrow scheduling hints from the
-            // last store on this device until we have our own sample for that key.
-            // Coverage and failed jobs still belong to the current store alone.
             let id = self.identity;
             db.prepare(
                 "SELECT key,phase,position,waits,runs FROM sequence WHERE root=?1
@@ -723,18 +721,18 @@ impl Catalog {
                      ORDER BY used DESC,root LIMIT 1)
                  AND NOT EXISTS (SELECT 1 FROM sequence WHERE root=?1 AND key=past.key)",
             )?
-                .query_map(params![self.root, id.device.0, id.device.1, id.layout], |r| {
-                    Ok((
-                        r.get(0)?,
-                        History {
-                            phase: r.get(1)?,
-                            position: r.get::<_, i64>(2)? as usize,
-                            waits: r.get::<_, i64>(3)? as u64,
-                            runs: r.get::<_, i64>(4)? as u64,
-                        },
-                    ))
-                })?
-                .collect()
+            .query_map(params![self.root, id.device.0, id.device.1, id.layout], |r| {
+                Ok((
+                    r.get(0)?,
+                    History {
+                        phase: r.get(1)?,
+                        position: r.get::<_, i64>(2)? as usize,
+                        waits: r.get::<_, i64>(3)? as u64,
+                        runs: r.get::<_, i64>(4)? as u64,
+                    },
+                ))
+            })?
+            .collect()
         })
         .unwrap_or_default()
     }
@@ -753,7 +751,7 @@ impl Catalog {
                     tx.prepare_cached("UPDATE binaries SET uses=uses+1,used=unixepoch() WHERE root=? AND key=?")?;
                 for (key, wait) in samples {
                     history.execute(params![self.root, key, phase, position as i64, *wait as i64])?;
-                    touch.execute(params![self.root, key])?;
+                    touch.execute(params![self.root, self.receipts.stages.resolve(key)])?;
                 }
             }
             tx.commit()
@@ -762,10 +760,11 @@ impl Catalog {
 
     pub(in crate::d3d12x) fn blocked(&self) -> HashMap<Key, Outcome> {
         self.access(|db| {
-            db.prepare("SELECT key,status FROM jobs WHERE root=? AND status IN (?,?,?)")?
+            db.prepare("SELECT key,status FROM jobs WHERE root=? AND objects=? AND status IN (?,?,?)")?
                 .query_map(
                     params![
                         self.root,
+                        pengvin_shader::SOURCE_HASH.as_bytes(),
                         Outcome::Translation as u8,
                         Outcome::Quarantined as u8,
                         Outcome::Pending as u8
@@ -790,12 +789,14 @@ impl Catalog {
     pub(in crate::d3d12x) fn pending(&self, key: &Key) -> bool {
         self.access(|db| {
             db.prepare_cached(
-                "INSERT INTO jobs VALUES (?,?,x'',0,unixepoch(),?)
-            ON CONFLICT(root,key) DO UPDATE SET status=excluded.status,used=unixepoch() WHERE status NOT IN (?,?,?)",
+                "INSERT INTO jobs VALUES (?,?,?,0,unixepoch(),?)
+            ON CONFLICT(root,key) DO UPDATE SET status=excluded.status,objects=excluded.objects,used=unixepoch()
+            WHERE objects<>excluded.objects OR status NOT IN (?,?,?)",
             )?
             .execute(params![
                 self.root,
                 key,
+                pengvin_shader::SOURCE_HASH.as_bytes(),
                 Outcome::Pending as u8,
                 Outcome::Pending as u8,
                 Outcome::Quarantined as u8,
@@ -803,31 +804,6 @@ impl Catalog {
             ])
         })
         .is_some_and(|n| n > 0)
-    }
-}
-
-pub(super) struct Peer {
-    pub path: PathBuf,
-    pub check_slots: bool,
-}
-
-impl Catalog {
-    pub(in crate::d3d12x) fn bind(&self, object: &Key, slots: &[u8]) {
-        let digest = blake3::keyed_hash(object, slots);
-        self.access(|db| {
-            db.prepare_cached("INSERT OR REPLACE INTO bindings VALUES (?,?,?,?)")?
-                .execute(params![self.root, object, slots, digest.as_bytes()])
-        });
-    }
-
-    pub(super) fn bindings(&self, dir: &Path, object: &Key) -> Option<Vec<u8>> {
-        let root = dir.file_name()?.to_str()?;
-        let (slots, digest): (Vec<u8>, Key) = self.access(|db| {
-            db.prepare_cached("SELECT slots,digest FROM bindings WHERE root=? AND key=?")?
-                .query_row(params![root, object], |r| Ok((r.get(0)?, r.get(1)?)))
-                .optional()
-        })??;
-        (blake3::keyed_hash(object, &slots).as_bytes() == &digest).then_some(slots)
     }
 }
 

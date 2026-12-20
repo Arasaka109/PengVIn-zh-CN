@@ -184,6 +184,7 @@ impl Batch {
         if self.stored(vk, &self.inputs) {
             return Some(u128::MAX);
         }
+        let recording = pengvin_shader::dependencies::Recording::start();
         let mut pixel = match self.stage {
             Stage::Pixel(layout, _) => Some(PixelFamily::new(vk.pixel_derivatives()?, layout)),
             Stage::Mesh => None,
@@ -237,10 +238,11 @@ impl Batch {
         if linked.words.len() > LIMIT {
             return None;
         }
+        let trace = recording.finish();
         match self.stage {
-            Stage::Mesh => pipeline::keep_mesh_family(vk, &members, linked, program),
+            Stage::Mesh => pipeline::keep_mesh_family(vk, &members, linked, program, trace),
             Stage::Pixel(..) => {
-                pipeline::keep_pixel_family(vk, &members, &self.stage.key(), linked, program)
+                pipeline::keep_pixel_family(vk, &members, &self.stage.key(), linked, program, trace)
             }
         }
         .ok()?;

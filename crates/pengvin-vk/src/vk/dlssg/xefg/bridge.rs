@@ -722,35 +722,26 @@ impl Model {
         }
         Ok(model)
     }
-    fn frame(&self, base: usize, v: &Prepare) -> Frame {
+    fn frame(&self, base: usize, v: &Prepare, view: M4) -> Frame {
         let input = |index: usize, size| Region {
             resource: self.external[base + index],
             origin: [0; 2],
             size,
         };
-        let flags = v.upscaler_flags;
-        let (fov, near, far) =
-            if v.fov > 0.0001 && v.fov < 3.13 && v.near > 0. && v.far > 0. && v.near != v.far {
-                (v.fov, v.near, v.far)
-            } else {
-                (std::f32::consts::FRAC_PI_3, 0.1, 10000.)
-            };
         let size = self.size.map(|n| n as f32);
-        let projection = view_to_clip(
-            fov,
-            size[0] / size[1],
-            near.min(far),
-            near.max(far),
-            flags & FFX_DEPTH_INVERTED != 0,
-            flags & FFX_DEPTH_INFINITE != 0,
-        );
+        let aspect = size[0] / size[1];
+        let projection = projection(v, aspect).unwrap_or_else(|| view_to_clip(
+            std::f32::consts::FRAC_PI_3, aspect, 0.1, 10000.0,
+            v.upscaler_flags & FFX_DEPTH_INVERTED != 0,
+            v.upscaler_flags & FFX_DEPTH_INFINITE != 0,
+        ));
         Frame {
             color: input(0, self.size),
             depth: input(1, self.render),
             motion: input(2, self.render),
             ui: Region::default(),
             scene: Region::default(),
-            view: IDENTITY,
+            view,
             projection,
             size,
             jitter: v.jitter,
@@ -769,8 +760,12 @@ impl Model {
         before: &Prepare,
         current: &Prepare,
     ) -> Result<(Vec<Op>, Vec<Tensor>), String> {
+        let views = before.camera.zip(current.camera).and_then(|(prev, now)| {
+            let origin = now[0];
+            Some([invert(&view_to_world(&prev, origin))?, invert(&view_to_world(&now, origin))?])
+        }).unwrap_or([IDENTITY; 2]);
         let args = Execute {
-            pair: [self.frame(0, before), self.frame(3, current)],
+            pair: [self.frame(0, before, views[0]), self.frame(3, current, views[1])],
             outputs: &self.external[6],
             bases: &[0; 2],
             count: 1,

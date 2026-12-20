@@ -593,30 +593,45 @@ mod tests {
     }
 
     #[test]
-    fn only_rdna4_expands_ray_bin_groups_and_the_kernel_still_needs_fixed_waves() {
+    fn ray_bin_offsets_require_fixed_waves_and_the_grid_table() {
         // The hardware replay checks the program identity. Exercise the real
-        // architecture gates and binaries with only the program match replaced.
+        // architecture gates and binaries without the program digest.
         static OFFSETS: LazyLock<Vec<Shader>> = LazyLock::new(|| {
             SHADERS
                 .iter()
-                .filter(|s| matches!(s.name, "ray_bin_offsets" | "ray_bin_offsets_gfx12"))
+                .filter(|s| s.name.starts_with("ray_bin_offsets"))
                 .map(|s| Shader {
-                    matches: |_, _| true,
+                    matches: ray_bin_offsets::matches_abi,
                     ..*s
                 })
                 .collect()
         });
-        for (gfx, lanes, shared) in [(HostGfx::Gfx11, 64, 0), (HostGfx::Gfx12, 512, 1040)] {
+        let rdna = |gfx| Target {
+            gfx,
+            fast_shaders: true,
+            gfx11_native_buffers: true,
+            ..rdna2_target()
+        };
+        let opts = ShaderOptions {
+            target: crate::vk::host::nvidia_target(),
+            vgprs: 24,
+            float_mode: 0xc0,
+            compute_rsrc2: 0x8c,
+            user_sgpr_count: 6,
+            table_cbvs: vec![ray_bin_offsets::GRID].into(),
+            ..ShaderOptions::default()
+        };
+        let code = [0; 768];
+        for (target, lanes, shared) in [
+            (rdna(HostGfx::Gfx11), 64, 0),
+            (rdna(HostGfx::Gfx12), 512, 1040),
+            (opts.target, 64, 40),
+        ] {
             let opts = ShaderOptions {
-                target: Target {
-                    gfx,
-                    fast_shaders: true,
-                    gfx11_native_buffers: true,
-                    ..rdna2_target()
-                },
-                ..ShaderOptions::default()
+                target,
+                ..opts.clone()
             };
-            let module = select_in(&OFFSETS, &[1], &opts).unwrap();
+            let module = select_in(&OFFSETS, &code, &opts).unwrap();
             let compiled = module.compile(&opts);
             assert_eq!(compiled.workgroup_size, [lanes, 1, 1]);
             assert_eq!(compiled.lds_dwords, shared);
@@ -626,6 +641,24 @@ mod tests {
             assert!(compiled.words.windows(6).any(|w| {
                 w[0] == (6 << 16 | 16) && w[2] == 17 && w[3..] == compiled.workgroup_size
             }));
+        }
+
+        let mutations: &[fn(&mut ShaderOptions)] = &[
+            |o| o.target.nvidia_shapes = false,
+            |o| o.target.addresses = Addresses::Identity,
+            |o| o.target.descriptors = Descriptors::Raw,
+            |o| o.target.wave64 = Wave64::Native,
+            |o| o.wave64 = false,
+            |o| o.workgroup_size[0] = 32,
+            |o| o.table_cbvs.0[0].table_offset_dwords += 1,
+        ];
+        for mutate in mutations {
+            let mut changed = opts.clone();
+            mutate(&mut changed);
+            assert!(
+                !ray_bin_offsets::matches_abi(&code, &changed),
+                "accepted {changed:?}"
+            );
         }
     }
 }

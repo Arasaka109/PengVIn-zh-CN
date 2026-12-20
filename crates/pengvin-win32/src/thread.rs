@@ -1486,36 +1486,10 @@ pub extern "win64" fn IsProcessorFeaturePresent(ProcessorFeature: u32) -> BOOL {
     BOOL::from(supported)
 }
 
-const MEMBARRIER_CMD_PRIVATE_EXPEDITED: libc::c_int = 1 << 3;
-const MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED: libc::c_int = 1 << 4;
-
-static MEMBARRIER_INIT: Once = Once::new();
-static MEMBARRIER_SUPPORTED: AtomicBool = AtomicBool::new(false);
-
 pub extern "win64" fn FlushProcessWriteBuffers() {
-    MEMBARRIER_INIT.call_once(|| {
-        // SAFETY: `SYS_membarrier` registration takes no pointers.
-        let rc = unsafe {
-            libc::syscall(
-                libc::SYS_membarrier,
-                MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED,
-                0,
-                0,
-            )
-        };
-        if rc == 0 {
-            MEMBARRIER_SUPPORTED.store(true, Ordering::Release);
-        }
-    });
-    if MEMBARRIER_SUPPORTED.load(Ordering::Acquire) {
-        // SAFETY: private expedited membarrier was successfully registered.
-        let rc =
-            unsafe { libc::syscall(libc::SYS_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0, 0) };
-        if rc == 0 {
-            return;
-        }
+    if !pengvin_linux::sys::process_barrier() {
+        std::sync::atomic::fence(Ordering::SeqCst);
     }
-    std::sync::atomic::fence(Ordering::SeqCst);
 }
 
 #[repr(C)]

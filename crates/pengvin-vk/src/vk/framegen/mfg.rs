@@ -11,9 +11,9 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use super::{
-    Backend, ConfigureFrameGeneration, CreateFrameGeneration, FNS, Fns, Header, PrepareV2, Resource, Version, BACKEND_VK,
+    Backend, ConfigureFrameGeneration, CreateFrameGeneration, DispatchFrameGeneration, FNS, Fns, Header, Prepare, Resource, Version, BACKEND_VK,
     CONFIGURE_FRAMEGENERATION, CREATE_FRAMEGENERATION, FRAMEGENERATION_API, FRAMEGENERATION_VERSION, HDR, NO_RESOURCE,
-    OK, PREPARE_V2, SHARED_FLAGS, STATE_COMMON, UPSCALER,
+    OK, SHARED_FLAGS, UPSCALER,
 };
 use crate::vk::context::VkContext;
 use crate::vk::ffi::*;
@@ -85,37 +85,11 @@ const STATE_UAV: u32 = 2;
 const TRANSFER_SRGB: u32 = 0;
 const TRANSFER_PQ: u32 = 1;
 
-/// `ffxDispatchDescFrameGeneration`.
-#[repr(C)]
-struct DispatchFrameGeneration {
-    header: Header,
-    command_buffer: *mut c_void,
-    present_color: Resource,
-    outputs: [Resource; 4],
-    count: u32,
-    reset: bool,
-    transfer: u32,
-    luminance: [f32; 2],
-    rect: [i32; 4],
-    frame: u64,
-}
-
-const _: () = assert!(size_of::<DispatchFrameGeneration>() == 312);
-
 /// One frame's inputs, as the presenter holds them (images in GENERAL).
 pub(crate) struct Frame<'a> {
     pub depth: (VkImage, [u32; 8]),
     pub motion: (VkImage, [u32; 8]),
-    pub render: [u32; 2],
-    pub jitter: [f32; 2],
-    pub motion_scale: [f32; 2],
-    pub frame_ms: f32,
-    pub near: f32,
-    pub far: f32,
-    pub fov: f32,
-    pub metres: f32,
-    pub camera: [[f32; 3]; 4],
-    pub reset: bool,
+    pub values: Prepare,
     /// The real frame, hudless, and the images generated into, all `size` in `format`.
     pub back: VkImage,
     pub outputs: &'a [VkImage],
@@ -203,26 +177,7 @@ impl Engine {
         if code != OK {
             return Err(format!("AMD's DLL refused a configuration ({code:#x})"));
         }
-        let input = |(image, description): (VkImage, [u32; 8])| Resource { resource: image as usize as *mut c_void, description, state: STATE_COMMON };
-        let mut prepare = PrepareV2 {
-            header: Header { kind: PREPARE_V2, next: null_mut() },
-            frame,
-            flags: 0,
-            command_buffer: cmd as *mut c_void,
-            render: f.render,
-            jitter: f.jitter,
-            motion_scale: f.motion_scale,
-            frame_ms: f.frame_ms,
-            reset: f.reset,
-            near: f.near,
-            far: f.far,
-            fov: f.fov,
-            // The title gives its upscaler 0; its world is in metres.
-            metres: if f.metres > 0.0 { f.metres } else { 1.0 },
-            depth: input(f.depth),
-            motion: input(f.motion),
-            camera: f.camera,
-        };
+        let mut prepare = f.values.dispatch(frame, cmd, f.depth, f.motion);
         // SAFETY: a preparation on our context, into the presenter's command buffer; the images live through it.
         let code = unsafe { (fns.dispatch)(&mut self.context, &mut prepare.header) };
         if code != OK {
@@ -244,7 +199,7 @@ impl Engine {
             present_color: texture(f.back, 0),
             outputs,
             count: count as u32,
-            reset: f.reset,
+            reset: f.values.reset,
             transfer,
             luminance,
             rect: [0, 0, self.size[0] as i32, self.size[1] as i32],

@@ -1,5 +1,5 @@
-use super::dlss::guides;
-use crate::d3d12x::{backend, crumbs, release_slots, sync, textures};
+use super::{constants, dlss::guides, words};
+use crate::d3d12x::{backend, release_slots, sync, textures};
 use crate::host_rt::{
     self,
     parts::{self, Part},
@@ -240,17 +240,6 @@ struct Camera {
 
 fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-fn words<const N: usize>(at: u64) -> Option<[u32; N]> {
-    let mut data = [0u32; N];
-    let bytes = unsafe { std::slice::from_raw_parts_mut(data.as_mut_ptr().cast::<u8>(), N * 4) };
-    crumbs::peek(at, bytes).then_some(data)
-}
-
-fn constants(table: u32, slot: u64) -> Option<u64> {
-    let [lo, hi] = words(u64::from(table) + slot * 32)?;
-    (lo != 0).then_some(u64::from(lo) | (u64::from(hi & 0xffff) << 32))
 }
 
 fn image(table: u32, slot: u64, format: u32, size: [u32; 2]) -> Option<Arc<NativeImage>> {

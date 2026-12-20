@@ -2678,10 +2678,20 @@ index 0000000..6754338
 +
 +#endif
 diff --git a/src/amd/vulkan/radv_acceleration_structure.c b/src/amd/vulkan/radv_acceleration_structure.c
-index aa8c0d3..38e57f0 100644
+index aa8c0d3..7857493 100644
 --- a/src/amd/vulkan/radv_acceleration_structure.c
 +++ b/src/amd/vulkan/radv_acceleration_structure.c
-@@ -317,6 +317,15 @@ radv_get_build_config(VkDevice _device, struct vk_acceleration_structure_build_s
+@@ -282,6 +282,9 @@ radv_get_build_config(VkDevice _device, struct vk_acceleration_structure_build_s
+    if (state->build_info->type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR) {
+       state->config.internal_type = VK_INTERNAL_BUILD_TYPE_HPLOC;
+       state->config.u64_keys = true;
++   } else if (pdev->info.gfx_level == GFX12 && geometry_type == VK_GEOMETRY_TYPE_TRIANGLES_KHR &&
++              state->config.internal_type == VK_INTERNAL_BUILD_TYPE_PLOC) {
++      state->config.internal_type = VK_INTERNAL_BUILD_TYPE_HPLOC;
+    }
+
+    state->config.build_flags = radv_default_build_flags(pdev);
+@@ -317,6 +320,15 @@ radv_get_build_config(VkDevice _device, struct vk_acceleration_structure_build_s
 
     if (state->build_info->geometryCount == 1)
        state->config.build_flags |= RADV_BUILD_FLAG_UPDATE_SINGLE_GEOMETRY;
@@ -2697,7 +2707,7 @@ index aa8c0d3..38e57f0 100644
  }
 
  static void
-@@ -1210,6 +1219,7 @@ radv_CmdBuildAccelerationStructuresKHR(VkCommandBuffer commandBuffer, uint32_t i
+@@ -1210,6 +1222,7 @@ radv_CmdBuildAccelerationStructuresKHR(VkCommandBuffer commandBuffer, uint32_t i
                                         const VkAccelerationStructureBuildRangeInfoKHR *const *ppBuildRangeInfos)
  {
     VK_FROM_HANDLE(radv_cmd_buffer, cmd_buffer, commandBuffer);
@@ -2705,7 +2715,7 @@ index aa8c0d3..38e57f0 100644
     struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
  
     radv_meta_begin(cmd_buffer);
-@@ -1227,6 +1237,7 @@ VKAPI_ATTR void VKAPI_CALL
+@@ -1227,6 +1240,7 @@ VKAPI_ATTR void VKAPI_CALL
  radv_CmdCopyAccelerationStructureKHR(VkCommandBuffer commandBuffer, const VkCopyAccelerationStructureInfoKHR *pInfo)
  {
     VK_FROM_HANDLE(radv_cmd_buffer, cmd_buffer, commandBuffer);
@@ -2713,7 +2723,7 @@ index aa8c0d3..38e57f0 100644
     VK_FROM_HANDLE(vk_acceleration_structure, src, pInfo->src);
     VK_FROM_HANDLE(vk_acceleration_structure, dst, pInfo->dst);
  
-@@ -1281,6 +1292,7 @@ radv_CmdCopyMemoryToAccelerationStructureKHR(VkCommandBuffer commandBuffer,
+@@ -1281,6 +1295,7 @@ radv_CmdCopyMemoryToAccelerationStructureKHR(VkCommandBuffer commandBuffer,
                                               const VkCopyMemoryToAccelerationStructureInfoKHR *pInfo)
  {
     VK_FROM_HANDLE(radv_cmd_buffer, cmd_buffer, commandBuffer);
@@ -2721,7 +2731,7 @@ index aa8c0d3..38e57f0 100644
     VK_FROM_HANDLE(vk_acceleration_structure, dst, pInfo->dst);
     struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
     const struct radv_physical_device *pdev = radv_device_physical(device);
-@@ -1317,6 +1329,7 @@ radv_CmdCopyAccelerationStructureToMemoryKHR(VkCommandBuffer commandBuffer,
+@@ -1317,6 +1332,7 @@ radv_CmdCopyAccelerationStructureToMemoryKHR(VkCommandBuffer commandBuffer,
                                               const VkCopyAccelerationStructureToMemoryInfoKHR *pInfo)
  {
     VK_FROM_HANDLE(radv_cmd_buffer, cmd_buffer, commandBuffer);
@@ -13108,6 +13118,47 @@ index 657582f..eb83720 100644
     struct list_head outstanding_list;
  };
  
+diff --git a/src/vulkan/runtime/bvh/hploc_internal.comp b/src/vulkan/runtime/bvh/hploc_internal.comp
+index 669d0ba..dc82999 100644
+--- a/src/vulkan/runtime/bvh/hploc_internal.comp
++++ b/src/vulkan/runtime/bvh/hploc_internal.comp
+@@ -22,6 +22,7 @@
+  */
+
+ #version 460
++#pragma use_vulkan_memory_model
+
+ #include "vk_bvh_defines.h"
+ #define VK_USED_BUILD_FLAGS VK_HPLOC_BUILD_FLAGS
+@@ -48,7 +49,9 @@ delta(uint32_t index)
+       uint64_t right_key = packUint2x32(u32vec2(
+          DEREF(INDEX(key64_id_pair, args.ids, right_index)).key_lo,
+          DEREF(INDEX(key64_id_pair, args.ids, right_index)).key_hi));
+-      return left_key != right_key ? (32 + uint32_t(findMSB(left_key ^ right_key))) : uint32_t(findMSB(left_index ^ right_index));
++      uvec2 diff = unpackUint2x32(left_key ^ right_key);
++      int msb = diff.y != 0 ? 32 + findMSB(diff.y) : findMSB(diff.x);
++      return msb >= 0 ? 32 + msb : findMSB(left_index ^ right_index);
+    } else {
+       uint32_t left_key = DEREF(INDEX(key32_id_pair, args.ids, left_index)).key;
+       uint32_t right_key = DEREF(INDEX(key32_id_pair, args.ids, right_index)).key;
+@@ -184,12 +187,12 @@ main(void)
+                for (uint32_t i = 1; i <= SEARCH_RADIUS; i++) {
+                   int32_t index = int32_t(gl_SubgroupInvocationID) - int(i);
+
+-                  vk_aabb shared_bounds;
+-                  shared_bounds.min = min(node_aabbs[index].min, node_aabb.min);
+-                  shared_bounds.max = max(node_aabbs[index].max, node_aabb.max);
+-
+-                  uint32_t shared_sa = (floatBitsToUint(aabb_surface_area(shared_bounds)) << 1u) & (~(SUBGROUP_SIZE - 1));
+                   if (index >= 0) {
++                     vk_aabb shared_bounds;
++                     shared_bounds.min = min(node_aabbs[index].min, node_aabb.min);
++                     shared_bounds.max = max(node_aabbs[index].max, node_aabb.max);
++
++                     uint32_t shared_sa = (floatBitsToUint(aabb_surface_area(shared_bounds)) << 1u) & (~(SUBGROUP_SIZE - 1));
+                      uint32_t candidate = shared_sa | index;
+                      best_candidate = min(best_candidate, candidate);
+
 diff --git a/src/vulkan/runtime/bvh/leaf.h b/src/vulkan/runtime/bvh/leaf.h
 index 5d39f55..07d1cdc 100644
 --- a/src/vulkan/runtime/bvh/leaf.h

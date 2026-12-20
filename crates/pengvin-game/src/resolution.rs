@@ -252,6 +252,24 @@ impl Scaling {
         aligned_size(output, self.scale(), self.external.is_some())
     }
 
+    pub fn mip_bias(self, upscaler: Upscaler, output: (u32, u32)) -> f32 {
+        let Some(preset) = self.external else { return 0.0 };
+        if preset == Fsr4Preset::NativeAA {
+            return 0.0;
+        }
+        match upscaler {
+            Upscaler::Fsr3 | Upscaler::Fsr4 => {
+                let width = self.extent(output).0;
+                if width == 0 || width >= output.0 {
+                    return 0.0;
+                }
+                (width as f32 / output.0 as f32).log2() - 1.0
+            }
+            Upscaler::Dlss | Upscaler::Xess => preset.scale().log2(),
+            Upscaler::Title | Upscaler::Off => 0.0,
+        }
+    }
+
     pub fn reserve(self, output: (u32, u32), menu: bool) -> Option<(u32, u32)> {
         if self.external.is_none() && self.own.is_none() {
             return None;

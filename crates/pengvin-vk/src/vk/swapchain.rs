@@ -1172,7 +1172,7 @@ impl SwapchainPresenter {
         let image_index = self.held[0].index;
         let active = self.active.as_ref().expect("acquired swapchain");
         let to_acquire = match (&generation, &self.dlssg) {
-            (Some(g), Some(dlssg)) if !dlssg.warming_up(g) => {
+            (Some(g), Some(dlssg)) if !g.values.reset => {
                 let frames = dlssg.frames().min(active.acquirable);
                 if frames < dlssg.frames() {
                     static TOLD: std::sync::Once = std::sync::Once::new();

@@ -56,11 +56,11 @@ const STATE_OBJECT_IIDS: [Iid; 4] = [
     PAGEABLE_IIDS[2],
 ];
 
-type CachedSpirv = Arc<Result<Vec<u32>, String>>;
+type CachedSpirv = Arc<objects::Spirv>;
 
 #[derive(Default)]
 struct Translations {
-    entries: HashMap<[u8; 32], (CachedSpirv, u64, Vec<u8>)>,
+    entries: HashMap<[u8; 32], (CachedSpirv, u64)>,
     clock: u64,
     bytes: usize,
 }
@@ -127,49 +127,41 @@ fn cached(recipe: &Recipe<'_>, key: [u8; 32]) -> CachedSpirv {
         let mut cache = SHADER_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         cache.clock += 1;
         let tick = cache.clock;
-        if let Some((hit, last, _)) = cache.entries.get_mut(&key) {
+        if let Some((hit, last)) = cache.entries.get_mut(&key) {
             *last = tick;
             return hit.clone();
         }
     }
-    let mut bindings = Vec::new();
+    let mut proof = None;
     let result = recipe.unpatched(&key).map(|mut module| {
-        backend::bind_literals(&mut module.words, &module.literal_samplers, |literal, slot| {
-            for word in literal.ssharp {
-                bindings.extend_from_slice(&word.to_le_bytes());
-            }
-            bindings.extend_from_slice(&slot.to_le_bytes());
-            bindings.push(u8::from(literal.compare));
-        });
+        let mut bound = 0;
+        backend::bind_literals(&mut module.words, &module.literal_samplers, |_, _| bound += 1);
+        if bound == module.literal_samplers.len() {
+            proof = module.proof;
+        }
         module.words
     });
     let size = result.as_ref().map_or(0, |words| words.len() * 4);
-    let arc = Arc::new(result);
+    let arc = Arc::new(objects::Spirv { words: result, proofs: proof.into_iter().collect() });
     let mut cache = SHADER_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((hit, _, _)) = cache.entries.get(&key) {
+    if let Some((hit, _)) = cache.entries.get(&key) {
         return hit.clone();
     }
     let budget = super::objects::warm::memory_budget();
     while cache.entries.len() >= 512 || cache.bytes + size > budget {
-        let Some((&old, _)) = cache.entries.iter().min_by_key(|(_, (_, tick, _))| tick) else {
+        let Some((&old, _)) = cache.entries.iter().min_by_key(|(_, (_, tick))| tick) else {
             break;
         };
-        if let Some((old, _, _)) = cache.entries.remove(&old) {
-            cache.bytes -= old.as_ref().as_ref().map_or(0, |words| words.len() * 4);
+        if let Some((old, _)) = cache.entries.remove(&old) {
+            cache.bytes -= old.words.as_ref().map_or(0, |words| words.len() * 4);
         }
     }
     let tick = cache.clock;
     if size <= budget {
-        cache.entries.insert(key, (arc.clone(), tick, bindings));
+        cache.entries.insert(key, (arc.clone(), tick));
         cache.bytes += size;
     }
     arc
-}
-
-pub(super) fn bindings(recipe: &[u8; 32], words: &CachedSpirv) -> Option<Vec<u8>> {
-    let cache = SHADER_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    let (found, _, slots) = cache.entries.get(recipe)?;
-    Arc::ptr_eq(found, words).then(|| slots.clone())
 }
 
 type CachedCompiled = Arc<Result<super::object_store::translation::Module, String>>;
@@ -2100,7 +2092,7 @@ fn try_compute(
         &|| {
         (seen.borrow_mut())(ComputeStep::Translating);
         let spirv = cached(recipe, input.translation);
-        match &*spirv {
+        match &spirv.words {
             Ok(words) => (seen.borrow_mut())(ComputeStep::Translated(words)),
             Err(why) => (seen.borrow_mut())(ComputeStep::Untranslated(why)),
         }
@@ -2119,7 +2111,7 @@ fn try_compute(
             }
             Ok(MadeStage { object, made, took, program })
         }
-        Err(why) => match translated.as_deref() {
+        Err(why) => match translated.as_deref().map(|s| &s.words) {
             Some(Ok(_)) => {
                 (seen.borrow_mut())(ComputeStep::Created(Err(&why)));
                 tracing::warn!(%why, "compute stage object creation failed");
@@ -2147,7 +2139,7 @@ fn use_merged(
     let family = if counted { None } else { vk.compute_family_member(|| *input).filter(|_| allow_family()) };
     let stored = |stage: &StageInput| {
         objects::stage(vk, stage, &|key| vk.stored_object(key), &|_| None, &|| {
-            Arc::new(Err("a stored compute program is not translated at its first use".to_string()))
+            objects::Spirv::plain(Err("a stored compute program is not translated at its first use".to_string()))
         })
     };
     let note = |object, made, kind| {
@@ -2529,7 +2521,8 @@ pub(crate) fn build_merged_compute(members: &[&NativeProgram], counted: bool) ->
     let Some(vk) = backend::get() else {
         return (Built::Failed, Refusal::new(name(), Why::Unbuilt("no device")));
     };
-    let mut merged = match merged_compute(members, counted) {
+    let (recipe, trace) = pengvin_shader::dependencies::trace(|| merged_compute(members, counted));
+    let mut merged = match recipe {
         Ok(merged) => merged,
         Err(why) => return (Built::Failed, Refusal::new(name(), Why::Translation(why))),
     };
@@ -2542,9 +2535,10 @@ pub(crate) fn build_merged_compute(members: &[&NativeProgram], counted: bool) ->
         return built;
     }
     let translation = merged.translation();
+    let proof = vk.object_store.catalog.as_ref().and_then(|c| c.retain(&trace));
     for (variant, cs) in members.iter().enumerate() {
         let key = compute_stage_input(vk, cs, counted).key();
-        if let Err(e) = vk.store_merged(&key, &translation, variant as u32) {
+        if let Err(e) = vk.store_merged(&key, &translation, variant as u32, proof.as_ref()) {
             tracing::warn!(%e, "a merged program's record was not stored");
             return (Built::Failed, Refusal::new(name(), Why::NotStored("a merged program's record was not stored")));
         }
@@ -2870,7 +2864,7 @@ impl<'a> Staging<'a> {
                         Ok(spirv) => spirv,
                         Err(why) => {
                             *refused.borrow_mut() = Some(why);
-                            Arc::new(Err(String::new()))
+                            objects::Spirv::plain(Err(String::new()))
                         }
                     }
                 },
@@ -2991,7 +2985,7 @@ impl<'a> Staging<'a> {
                 Source::Rect { .. } | Source::MeshVertex(_) => {
                     let spirv = planned_spirv_with(staged, planned.source, &|at| {
                         let compiled = translated(at);
-                        Arc::new(
+                        objects::Spirv::plain(
                             (*compiled)
                                 .as_ref()
                                 .map(|c| c.words.clone())
@@ -2999,7 +2993,7 @@ impl<'a> Staging<'a> {
                         )
                     })
                     .ok()?;
-                    let words = (*spirv).as_ref().ok()?;
+                    let words = spirv.words.as_ref().ok()?;
                     let spirv_key = Some(planned.input.spirv_key(words));
                     Some(StageSize::with_spirv_key(words, spirv_key))
                 }
@@ -3026,17 +3020,21 @@ static OUTPUTS: std::sync::LazyLock<Mutex<HashMap<[u8; 32], OutputCell>>> = std:
 static OUTPUT_DIR: OnceLock<std::path::PathBuf> = OnceLock::new();
 static NEW_OUTPUTS: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 const MASKS: &str = "stage-masks.bin";
-const MASK_RECORD: usize = 80;
-const MASK_MAGIC: &[u8; 8] = b"PVMASK01";
+const MASK_RECORD: usize = 112;
+const MASK_MAGIC: &[u8; 8] = b"PVMASK02";
 
-pub(super) fn load_outputs(dir: &std::path::Path) {
+pub(super) fn load_outputs(store: &super::object_store::ObjectStore) {
     if !super::object_store::ObjectStore::keeps() {
         return;
     }
+    let Some(catalog) = &store.catalog else { return };
+    let dir = store.root();
     let (data, writable) = super::first_use::records_in(dir, MASKS, MASK_MAGIC, |body| body.len() / MASK_RECORD * MASK_RECORD);
     let mut outputs = OUTPUTS.lock().unwrap_or_else(|e| e.into_inner());
     for row in data.as_chunks::<MASK_RECORD>().0 {
-        if blake3::hash(&row[..64]).as_bytes()[..16] != row[64..] {
+        if !catalog.accepts(row[64..96].try_into().unwrap())
+            || blake3::hash(&row[..96]).as_bytes()[..16] != row[96..]
+        {
             continue;
         }
         let key: [u8; 32] = row[..32].try_into().unwrap();
@@ -3081,6 +3079,7 @@ fn outputs_of(stage: &Linked<'_>) -> Option<[u64; 4]> {
     *cell.channels.get_or_init(|| {
         let code = &stage.recipe.code;
         let options = &stage.recipe.options;
+        let recording = pengvin_shader::dependencies::Recording::start();
         let mask = match stage.recipe.stage {
             HwStage::Ps if options.target.nvidia_shapes => {
                 let io = pengvin_shader::spirv::pixel_io(code, options);
@@ -3090,14 +3089,18 @@ fn outputs_of(stage: &Linked<'_>) -> Option<[u64; 4]> {
             HwStage::Ps => pengvin_shader::spirv::pixel_reads(code, options)?,
             _ => pengvin_shader::spirv::written_outputs(code, options)?,
         };
-        if OUTPUT_DIR.get().is_some() && super::object_store::ObjectStore::keeps() {
+        if OUTPUT_DIR.get().is_some() && super::object_store::ObjectStore::keeps()
+            && let Some(catalog) = backend::initialized().and_then(|vk| vk.object_store.catalog.as_ref())
+            && let Some(proof) = catalog.retain(&recording.finish())
+        {
             let mut row = [0u8; MASK_RECORD];
             row[..32].copy_from_slice(&key);
             for (word, bits) in row[32..64].as_chunks_mut::<8>().0.iter_mut().zip(mask) {
                 word.copy_from_slice(&bits.to_le_bytes());
             }
-            let hash = blake3::hash(&row[..64]);
-            row[64..].copy_from_slice(&hash.as_bytes()[..16]);
+            row[64..96].copy_from_slice(&proof);
+            let hash = blake3::hash(&row[..96]);
+            row[96..].copy_from_slice(&hash.as_bytes()[..16]);
             NEW_OUTPUTS.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(&row);
         }
         Some(mask)
@@ -3185,31 +3188,36 @@ fn planned_spirv_with(
     match source {
         Source::Title(at) => {
             let spirv = translate(at);
-            if let Err(why) = &*spirv {
+            if let Err(why) = &spirv.words {
                 return Err(refused(at, why));
             }
             Ok(spirv)
         }
         Source::MeshVertex(at) => {
+            let recording = pengvin_shader::dependencies::Recording::start();
             let mesh = &staged[at].recipe;
             let stream = pengvin_shader::spirv::MeshStream::new(&mesh.code, &mesh.options)
                 .map_err(|e| refused(at, &e.to_string()))?;
-            Ok(Arc::new(Ok(stream.vertex(&mesh.options))))
+            Ok(objects::Spirv::recorded(stream.vertex(&mesh.options), recording.finish(), &[]))
         }
         Source::Rect { vertex, pixel } => {
             let mut partners = Vec::with_capacity(2);
+            let mut parents = Vec::with_capacity(2);
             for at in [vertex, pixel].into_iter().flatten() {
-                match &*translate(at) {
+                let parent = translate(at);
+                match &parent.words {
                     Ok(words) => partners.push((hw_stage_to_vk(staged[at].recipe.stage), staged[at].recipe.options.wave64, words.clone())),
                     Err(why) => return Err(refused(at, why)),
                 }
+                parents.push(parent);
             }
+            let recording = pengvin_shader::dependencies::Recording::start();
             let rect = with_rect_stage(partners)
                 .map_err(StageRefusal::Rect)?
                 .into_iter()
                 .find(|(stage, ..)| *stage == VK_SHADER_STAGE_GEOMETRY_BIT)
                 .ok_or_else(|| StageRefusal::Rect("no geometry stage was made".into()))?;
-            Ok(Arc::new(Ok(rect.2)))
+            Ok(objects::Spirv::recorded(rect.2, recording.finish(), &parents))
         }
     }
 }

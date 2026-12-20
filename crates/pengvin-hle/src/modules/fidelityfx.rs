@@ -701,7 +701,6 @@ fn make_amd_now(host: &Host, title: CreateUpscale, fsr3: bool, dropped: Vec<Stri
     let mut upscale = Box::new(CreateUpscale {
         header: Header { kind: CREATE_UPSCALE, next: &raw mut backend.header },
         message: Some(message),
-        // The title passes pre-exposure and no exposure image: deriving exposure from our non-finite colour can black out FSR 4 (#766).
         flags: if fsr4 { title.flags & !AUTO_EXPOSURE } else { title.flags },
         ..title
     });
@@ -882,16 +881,10 @@ const FFX_EXPOSED_COLOUR_DIVISOR: f32 = 9.6;
 /// Scale on `pre_exposure` for the title's 1×1 exposure texture: it restores the exposed colour to FSR's range while its final multiply keeps output brightness.
 const TITLE_EXPOSURE_PRE_SCALE: f32 = FFX_EXPOSED_COLOUR_DIVISOR / TITLE_EXPOSURE_EV_OFFSET;
 
-fn effective_pre_exposure(title_pre_exposure: f32, has_exposure_texture: bool) -> f32 {
-    if !has_exposure_texture {
-        return title_pre_exposure;
-    }
-    let base = if title_pre_exposure.is_finite() && title_pre_exposure > 0.0 {
-        title_pre_exposure
-    } else {
-        1.0
-    };
-    base * TITLE_EXPOSURE_PRE_SCALE
+fn effective_pre_exposure(title_pre_exposure: f32, uses_title_exposure: bool) -> f32 {
+    let scale = if uses_title_exposure { TITLE_EXPOSURE_PRE_SCALE } else { 1.0 };
+    let value = title_pre_exposure * scale;
+    if value.is_normal() && value > 0.0 { value } else { scale }
 }
 
 /// The dispatch's first settings word with its `enableSharpening` byte on, the padding bytes after it kept.
@@ -1046,7 +1039,8 @@ extern "win64" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u
     let s = title.settings;
     let f = |i: usize| f32::from_bits(s[i]);
     let reset = s[4] & 0xff != 0;
-    let pre_exposure = effective_pre_exposure(f(3), !r(3).is_null());
+    let uses_title_exposure = amd.chain.0.flags & AUTO_EXPOSURE == 0 && !r(3).is_null();
+    let pre_exposure = effective_pre_exposure(f(3), uses_title_exposure);
     let total_resets = if reset {
         RESET_UPSCALES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
     } else {
@@ -1088,6 +1082,7 @@ extern "win64" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u
         far: f(6),
         fov: f(7),
     };
+    let generation_reset = std::cell::Cell::new(reset || changed);
     let done = pengvin_gpu::external::upscale(
         title.list.cast_const(),
         [r(0), r(1), r(2), r(6)],
@@ -1113,7 +1108,6 @@ extern "win64" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u
                 state: read,
             };
             let none = Resource { resource: null_mut(), description: [0; 8], state: read };
-            let pre_exposure = effective_pre_exposure(f(3), u.exposure.is_some());
             let mut dispatch = DispatchUpscale {
                 list: u.cmd as *mut c_void,
                 resources: [
@@ -1129,6 +1123,7 @@ extern "win64" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u
             };
             if backend == Upscaler::Dlss && pengvin_gpu::upscaler::dispatch().provider() == pengvin_gpu::upscaler::Provider::Dlss {
                 dispatch.settings[4] |= 1;
+                generation_reset.set(true);
             }
             dispatch.settings[3] = pre_exposure.to_bits();
             let strength = sharpness().get();
@@ -1167,7 +1162,7 @@ extern "win64" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u
                     flags: ctx.description.flags,
                 },
             );
-            prepare_generation(&title, ctx.description.flags, u.cmd, &u.depth, &u.motion);
+            prepare_generation(&title, ctx.description.flags, generation_reset.get(), u.cmd, &u.depth, &u.motion);
         },
     );
     match done {
@@ -1185,38 +1180,32 @@ extern "win64" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u
 fn prepare_generation(
     title: &DispatchUpscale,
     flags: u32,
+    reset: bool,
     cmd: pengvin_gpu::vk::ffi::VkCommandBuffer,
     depth: &pengvin_gpu::external::Image,
     motion: &pengvin_gpu::external::Image,
 ) {
+    if !pengvin_gpu::vk::framegen::needs_inputs() {
+        return;
+    }
     let f = |i: usize| f32::from_bits(title.settings[i]);
-    let camera = pengvin_runtime::script_hook::camera();
-    pengvin_gpu::vk::framegen::prepare(cmd, depth, motion, pengvin_gpu::vk::framegen::Prepare {
+    let camera = pengvin_gpu::external::camera::take(depth.image, motion.image, title.render_size, title.jitter, f(7))
+        .or_else(pengvin_runtime::script_hook::camera);
+    let values = pengvin_gpu::vk::framegen::Prepare {
         render: title.render_size,
         jitter: title.jitter,
         motion_scale: title.motion_scale,
         frame_ms: f(2),
-        // Not the title's reset: it says reset on most upscalings (5708 of 7568), which would reset frame generation history.
-        reset: false,
+        reset,
         near: f(5),
         far: f(6),
         fov: f(7),
         metres: f(8),
-        // The title's rendered camera, read by the script hook's last tick.
-        camera: camera.unwrap_or_default(),
-    });
-    pengvin_gpu::vk::dlssg::prepare(cmd, depth, motion, pengvin_gpu::vk::dlssg::Prepare {
-        render: title.render_size,
-        jitter: title.jitter,
-        motion_scale: title.motion_scale,
-        near: f(5),
-        far: f(6),
-        fov: f(7),
-        upscaler_flags: flags,
         camera,
-        frame_ms: f(2),
-        metres: f(8),
-    });
+        upscaler_flags: flags,
+    };
+    pengvin_gpu::vk::framegen::prepare(cmd, depth, motion, values);
+    pengvin_gpu::vk::dlssg::prepare(cmd, depth, motion, values);
 }
 
 pub(crate) fn module() -> HleModule {

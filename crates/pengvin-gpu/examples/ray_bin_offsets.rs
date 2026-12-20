@@ -1,14 +1,17 @@
-//! GFX11 and GFX12 ray-bin offsets replay, adapted from the RDNA 2 replay in 44c04fc18.
+//! GFX11, GFX12 and paired NVIDIA ray-bin offsets replay.
 //! Compare the selected native module with the direct translation.
 //! Run with TITLE_DIR --expect-selected --parity-only; add --candidate-first
 //! to reverse creation order.
-//! Omit --parity-only for synthetic ABBA/BAAB and A/A timings.
+//! Omit --parity-only for synthetic GPU timings.
 //! On GFX12, --compare-serial measures the selected kernel against the old native kernel instead.
-//! After activation, --expect-selected also verifies the production callback.
+//! --expect-selected also verifies the production callback.
 //! --fallback-off and --fallback-software-buffers check translated fallback in
 //! separate processes because the backend translation target is fixed once.
 #[path = "../src/d3d12x/native/ray_bin_offsets.rs"]
 mod matcher;
+
+#[path = "rebased/arena.rs"]
+mod arena;
 #[path = "support/export.rs"]
 mod export;
 use export::spv;
@@ -16,11 +19,11 @@ use pengvin_gpu::d3d12x::shipped;
 
 use pengvin_gpu::{
     d3d12x::{encode_typed_buffer_vsharp, precompile},
-    vk::{VkContext, ffi::*, harness::Runner},
+    vk::{VkContext, VkError, ffi::*, harness::Runner},
 };
 use pengvin_shader::{
-    HostGfx, ShaderOptions, Target, fspx_compute_slices, spirv::table_cbv_resources,
-    translate_gfx10_to_spirv,
+    Addresses, Descriptors, HostGfx, ShaderOptions, Target, Wave64, fspx_compute_slices,
+    spirv::table_cbv_resources, translate_gfx10_to_spirv,
 };
 use std::path::Path;
 
@@ -194,6 +197,7 @@ fn diff_count(a: &[u32], b: &[u32]) -> (usize, Option<(usize, u32, u32)>) {
 
 fn run(
     runner: &Runner,
+    set: Option<VkDescriptorSet>,
     pipe: VkPipeline,
     push: &[u32; 64],
     groups: [u32; 3],
@@ -203,7 +207,11 @@ fn run(
     unsafe {
         mapped.copy_from_nonoverlapping(data.as_ptr(), data.len());
     }
-    runner.dispatch_title(pipe, push, groups).unwrap();
+    match set {
+        Some(set) => runner.dispatch_title_readback(pipe, push, groups, set),
+        None => runner.dispatch_title(pipe, push, groups),
+    }
+    .unwrap();
     unsafe {
         mapped.copy_to_nonoverlapping(data.as_mut_ptr(), data.len());
     }
@@ -314,6 +322,116 @@ fn median_p95(mut vals: Vec<f64>) -> (f64, f64) {
     (median, vals[idx.min(n - 1)])
 }
 
+const TIMING_SHAPES: [(&str, usize); 5] = [
+    ("dense_uniform_16384", 14usize),
+    ("dense_diag_131072", 15usize),
+    ("dense_skewed_127903", 16usize),
+    ("dense_moderate_2049", 17usize),
+    ("light_3x2_sparse", 18usize),
+];
+
+// Runner::time_title cannot bind the rebased arena at set 0.
+fn time_rebased(
+    ctx: &VkContext,
+    memory: &arena::Arena,
+    push: &[u32; 64],
+    candidate: VkPipeline,
+    control: VkPipeline,
+) -> Result<(), VkError> {
+    let queue = ctx.compute_queue();
+    let bits = ctx.timestamp_bits(queue.family());
+    assert!(bits > 0, "compute timestamps unavailable");
+    let mask = u64::MAX >> (64 - bits);
+    let range = VkPushConstantRange {
+        stageFlags: VK_SHADER_STAGE_COMPUTE_BIT,
+        offset: 0,
+        size: 256,
+    };
+    let layout = ctx.pipeline_layout(&[memory.layout], &[range])?;
+    let info = VkQueryPoolCreateInfo {
+        sType: VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+        pNext: std::ptr::null(),
+        flags: 0,
+        queryType: VK_QUERY_TYPE_TIMESTAMP,
+        queryCount: 2,
+        pipelineStatistics: 0,
+    };
+    let mut pool = VK_NULL_HANDLE;
+    let dev = &ctx.dev;
+    VkError::check("vkCreateQueryPool", unsafe {
+        (dev.create_query_pool)(ctx.device, &info, std::ptr::null(), &mut pool)
+    })?;
+    let sample = |pipe, input: &[u32]| -> Result<f64, VkError> {
+        unsafe {
+            let mapped = memory.mapped().add(push[5] as usize).cast::<u32>();
+            mapped.copy_from_nonoverlapping(input.as_ptr(), input.len());
+        }
+        ctx.submit_one_shot(queue, |cmd| {
+            unsafe {
+                (dev.cmd_reset_query_pool)(cmd, pool, 0, 2);
+                (dev.cmd_bind_pipeline)(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+                (dev.cmd_bind_descriptor_sets)(
+                    cmd,
+                    VK_PIPELINE_BIND_POINT_COMPUTE,
+                    layout.raw,
+                    0,
+                    1,
+                    &memory.set,
+                    0,
+                    std::ptr::null(),
+                );
+                (dev.cmd_push_constants)(
+                    cmd,
+                    layout.raw,
+                    VK_SHADER_STAGE_COMPUTE_BIT,
+                    0,
+                    256,
+                    push.as_ptr().cast(),
+                );
+                (dev.cmd_write_timestamp2)(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, pool, 0);
+                (dev.cmd_dispatch)(cmd, 1, 1, 1);
+                (dev.cmd_write_timestamp2)(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, pool, 1);
+            }
+            Ok(())
+        })?;
+        let mut ts = [0u64; 2];
+        VkError::check("vkGetQueryPoolResults", unsafe {
+            (dev.get_query_pool_results)(
+                ctx.device,
+                pool,
+                0,
+                2,
+                16,
+                ts.as_mut_ptr().cast(),
+                8,
+                VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT,
+            )
+        })?;
+        Ok((ts[1].wrapping_sub(ts[0]) & mask) as f64
+            * f64::from(ctx.properties.limits.timestamp_period)
+            * 1e-3)
+    };
+    let result = TIMING_SHAPES.into_iter().try_for_each(|(shape, case)| {
+        let input = fixture(push[5], 6, case);
+        let mut samples = [Vec::new(), Vec::new()];
+        for i in 0..72 {
+            for (times, pipe) in samples.iter_mut().zip([candidate, control]) {
+                let us = sample(pipe, &input)?;
+                if i >= 8 {
+                    times.push(us);
+                }
+            }
+        }
+        let [(native, native_tail), (translated, translated_tail)] = samples.map(median_p95);
+        println!(
+            "{shape}: native={native:.3}us (p95={native_tail:.3}) translated={translated:.3}us (p95={translated_tail:.3})"
+        );
+        Ok(())
+    });
+    unsafe { (dev.destroy_query_pool)(ctx.device, pool, std::ptr::null()) };
+    result
+}
+
 fn compare_serial(
     runner: &Runner,
     candidate: VkPipeline,
@@ -324,7 +442,7 @@ fn compare_serial(
     let base = push[5];
     let dispatch = |pipe, input: &[u32]| {
         let mut out = input.to_vec();
-        run(runner, pipe, push, [1, 1, 1], mapped, &mut out);
+        run(runner, None, pipe, push, [1, 1, 1], mapped, &mut out);
         out
     };
     let shapes = [
@@ -387,18 +505,30 @@ fn compare_serial(
 }
 
 fn verify_matcher(code: &[u8], opts: &ShaderOptions) {
-    use pengvin_shader::{Addresses, Descriptors, ResourceType, RootType, Wave64};
+    use pengvin_shader::{ResourceType, RootType};
     assert!(matcher::matches(code, opts));
     let mutations: &[(&str, fn(&mut ShaderOptions))] = &[
-        ("native buffers", |o| {
-            o.target.gfx = HostGfx::Gfx11;
-            o.target.gfx11_native_buffers = false;
+        ("architecture", |o| {
+            o.target.nvidia_shapes = !o.target.nvidia_shapes
         }),
         ("descriptors", |o| {
-            o.target.descriptors = Descriptors::Indexed
+            o.target.descriptors = match o.target.descriptors {
+                Descriptors::Raw => Descriptors::Indexed,
+                Descriptors::Indexed => Descriptors::Raw,
+            }
         }),
-        ("addresses", |o| o.target.addresses = Addresses::Rebased),
-        ("wave implementation", |o| o.target.wave64 = Wave64::Paired),
+        ("addresses", |o| {
+            o.target.addresses = match o.target.addresses {
+                Addresses::Identity => Addresses::Rebased,
+                Addresses::Rebased => Addresses::Identity,
+            }
+        }),
+        ("wave implementation", |o| {
+            o.target.wave64 = match o.target.wave64 {
+                Wave64::Native => Wave64::Paired,
+                Wave64::Paired => Wave64::Native,
+            }
+        }),
         ("wave width", |o| o.wave64 = false),
         ("workgroup", |o| o.workgroup_size[0] = 32),
         ("VGPRs", |o| o.vgprs += 1),
@@ -415,6 +545,15 @@ fn verify_matcher(code: &[u8], opts: &ShaderOptions) {
         let mut changed = opts.clone();
         mutate(&mut changed);
         assert!(!matcher::matches(code, &changed), "accepted {label}");
+    }
+    if !opts.target.nvidia_shapes {
+        let mut changed = opts.clone();
+        changed.target.gfx = HostGfx::Gfx11;
+        changed.target.gfx11_native_buffers = false;
+        assert!(
+            !matcher::matches(code, &changed),
+            "accepted without native buffers"
+        );
     }
     for field in 0..8 {
         let mut changed = opts.clone();
@@ -441,13 +580,13 @@ fn verify_matcher(code: &[u8], opts: &ShaderOptions) {
     assert!(!matcher::matches(&changed, opts));
     assert!(!matcher::matches(&code[..code.len() - 1], opts));
     println!(
-        "matcher: real program accepted; 23 ABI/target mutations, changed code and length rejected"
+        "matcher: real program accepted; ABI/target mutations, changed code and length rejected"
     );
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    const USAGE: &str =
-        "usage: ray_bin_offsets TITLE_DIR [--parity-only | --compare-serial] [--candidate-first] [--expect-selected]";
+    const USAGE: &str = "usage: ray_bin_offsets TITLE_DIR [--parity-only | --compare-serial] \
+        [--candidate-first] [--expect-selected | --fallback-off | --fallback-software-buffers]";
     let args = std::env::args().skip(1);
     let mut title_dir_str: Option<String> = None;
     let mut serial = false;
@@ -507,17 +646,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "Device: {} | target={target:?} | ts_period={}ns",
         ctx.device_name, ctx.properties.limits.timestamp_period
     );
+    let nvidia = target.nvidia_shapes;
     assert!(
-        target.native_lanes()
-            && (target.gfx == HostGfx::Gfx12
-                || target.gfx == HostGfx::Gfx11 && target.gfx11_native_buffers),
-        "requires GFX11 or GFX12 raw native buffers and native wave64"
+        (nvidia
+            && target.addresses == Addresses::Rebased
+            && target.descriptors == Descriptors::Indexed
+            && target.wave64 == Wave64::Paired)
+            || (!nvidia
+                && target.native_lanes()
+                && (target.gfx == HostGfx::Gfx12
+                    || target.gfx == HostGfx::Gfx11 && target.gfx11_native_buffers)),
+        "requires GFX11 or GFX12 with native buffers, or paired NVIDIA"
     );
-    if serial && (target.gfx != HostGfx::Gfx12 || fallback.is_some() || parity_only) {
+    if serial && (nvidia || target.gfx != HostGfx::Gfx12 || fallback.is_some() || parity_only) {
         return Err("--compare-serial requires GFX12 without fallback or parity-only".into());
     }
     if let Some((label, disable)) = fallback {
-        if label == "native buffers unavailable" && target.gfx != HostGfx::Gfx11 {
+        if label == "native buffers unavailable" && (nvidia || target.gfx != HostGfx::Gfx11) {
             return Err("software buffers apply to GFX11".into());
         }
         disable(&mut target);
@@ -552,7 +697,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         env!("OUT_DIR"),
         "/ray_bin_offsets.identity.native.spv"
     ));
-    let bytes: &[u8] = if target.gfx == HostGfx::Gfx12 {
+    let bytes: &[u8] = if nvidia {
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/ray_bin_offsets_nvidia.rebased.paired.spv"
+        ))
+    } else if target.gfx == HostGfx::Gfx12 {
         include_bytes!(concat!(
             env!("OUT_DIR"),
             "/ray_bin_offsets_gfx12.identity.native.spv"
@@ -619,13 +769,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     assert_ne!(control, candidate, "ERROR: candidate equals control (A/A)!");
 
-    let runner = Runner::new(ctx)?;
-    runner
-        .declare((4 << 20, 1 << 37))
-        .expect("patched RADV identity addresses");
-    let base: u32 = 0x2000_0000;
-    runner.place(&[(u64::from(base), vec![0; CONSUMER_BYTES])])?;
-    let mapped = base as *mut u32;
+    let base: u32 = if nvidia { 0x1_0000 } else { 0x2000_0000 };
+    let memory = if nvidia {
+        Some(arena::Arena::new(
+            ctx,
+            &[],
+            u64::from(base) + CONSUMER_BYTES as u64,
+            VK_SHADER_STAGE_COMPUTE_BIT,
+            &[],
+        )?)
+    } else {
+        None
+    };
+    let set = memory.as_ref().map(|m| m.set);
+    let (runner, mapped) = if let Some(m) = &memory {
+        let runner = Runner::with_set_layouts(ctx, &[m.layout])?;
+        (runner, unsafe {
+            m.mapped().add(base as usize).cast::<u32>()
+        })
+    } else {
+        let runner = Runner::new(ctx)?;
+        runner.declare((4 << 20, 1 << 37))?;
+        runner.place(&[(u64::from(base), vec![0; CONSUMER_BYTES])])?;
+        (runner, base as *mut u32)
+    };
     let mut push = [0u32; 64];
     push[5] = base;
 
@@ -663,6 +830,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut out = input.to_vec();
             run(
                 &runner,
+                set,
                 pipe,
                 &push,
                 [tiles as u32 / 64 + 1, 1, 1],
@@ -780,7 +948,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ("fmt62_r32g32u_sel5_y", 2, 0, 8, 10, w3(1, 62, 5)),
         ("fmt62_r32g32u_sel7_fillW", 2, 0, 8, 10, w3(1, 62, 7)),
     ];
-    for &(name, tiles, bias, stride, num_rec, word3) in ext_cases {
+    // The rebased software path uses aligned R32_UINT loads. The raw path also
+    // exercises the RADV format table and its rejection of misaligned views.
+    let cases = ext_cases.iter().filter(|&&(_, _, bias, stride, _, word3)| {
+        let disabled = (word3 >> 28) & 3 == 0 && stride < 4;
+        !nvidia || (word3 >> 12) & 0x7f == 20 && (disabled || bias % 4 == 0 && stride % 4 == 0)
+    });
+    let mut checked = 0;
+    for &(name, tiles, bias, stride, num_rec, word3) in cases {
         let mut input = fixture(base, tiles, 13);
         input[0] = ptr(base, COUNTS) + bias;
         input[1] = (stride & 0x3fff) << 16;
@@ -788,7 +963,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         input[3] = word3;
         // Put small nonzero values across COUNTS so all formats/lanes exercise distinct data
         for i in 0..512 {
-            input[COUNTS + i] = [0, 1, 2, 3, 5, 0x0002_0001, 0x0102_0003, 33][i % 8];
+            input[COUNTS + i] = if nvidia {
+                [0, 1, 2, 3, 5, 31, 32, 33][i % 8]
+            } else {
+                [0, 1, 2, 3, 5, 0x0002_0001, 0x0102_0003, 33][i % 8]
+            };
         }
         if matches!((word3 >> 12) & 0x7f, 34 | 41 | 48) {
             for i in 0..64 {
@@ -803,11 +982,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 out_a[COUNTER], out_b[COUNTER]
             );
         }
+        checked += 1;
     }
-    println!(
-        "  extended typed descriptor matrix: {0}/{0} exact (0 differing dwords)",
-        ext_cases.len()
-    );
+    println!("  extended typed descriptor matrix: {checked} exact (0 differing dwords)");
 
     // 3) All 312 regular fixtures (22 tile counts * 14 cases + 4 dense 3x2 shapes)
     println!("\n=== 3. Regular 312 fixtures (model + direct A vs B for single-group) ===");
@@ -836,6 +1013,43 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "  regular fixtures: {total_312}/312 passed model on both arms ({direct_single_group} single-group direct A==B exact)"
     );
 
+    if nvidia {
+        // Lanes 0 and 31 own jobs in both halves. Cross the 32-job shuffle
+        // stride and clip the last store without clipping its reservation.
+        let mut input = fixture(base, 64, 0);
+        for (tile, rays) in [(0, 1025), (31, 31), (32, 2049), (63, 33)] {
+            input[COUNTS + tile * 8 + 7] = rays;
+        }
+        input[10] = 107;
+        let [control, candidate] = both(&input, 64);
+        check(input.clone(), &control, 64);
+        check(input, &candidate, 64);
+
+        // A short counter makes the upper half reuse job zero in the next bin.
+        let mut input = fixture(base, 33, 0);
+        input[18] = 3;
+        input[COUNTS] = 33;
+        input[COUNTS + 32 * 8 + 1] = 1;
+        let [control, candidate] = both(&input, 33);
+        assert_eq!(control[COUNTER], input[COUNTER]);
+        assert_eq!(control[JOBS], (32 << 15) | (1 << 27));
+        assert_eq!(diff_count(&control, &candidate).0, 0, "short counter");
+
+        // The low address still points at a nonempty grid, but the CBV is outside the arena.
+        let mut input = fixture(base, 1, 1);
+        input[33] |= 1;
+        for out in both(&input, 1) {
+            assert_eq!(diff_count(&input, &out).0, 0, "grid outside the arena");
+        }
+
+        // Scaling this CBV's record count in 32 bits would hide the grid.
+        let mut input = fixture(base, 33, 1);
+        input[34] = 1 << 28;
+        for out in both(&input, 33) {
+            check(input.clone(), &out, 33);
+        }
+    }
+
     // 4) Both consumer chains on BOTH control and candidate
     println!("\n=== 4. Consumer chains (60c14790 GenerateRayBins, sparse + dense) ===");
     for (label, pipe) in [("translator", pipe_a), ("candidate", pipe_b)] {
@@ -843,31 +1057,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         for dense_mode in [false, true] {
             exercise_consumer(base, dense_mode, |next, args, x, data| {
                 let active = if next { pipe_consumer } else { pipe };
-                run(&runner, active, args, [x, 1, 1], mapped, data);
+                run(&runner, set, active, args, [x, 1, 1], mapped, data);
             });
         }
     }
 
     if parity_only {
         println!("\n(--parity-only: skipping Section 5 GPU timing)");
+    } else if let Some(memory) = &memory {
+        time_rebased(ctx, memory, &push, pipe_b, pipe_a)?;
     } else {
         // 5) Paired interleaved ABBA / BAAB + A/A GPU timing on GFX11
         println!(
             "\n=== 5. Paired interleaved ABBA/BAAB + A/A GPU timing (single dispatch, fresh reset) ==="
         );
-        let shapes = [
-            ("dense_uniform_16384", 14usize),
-            ("dense_diag_131072", 15usize),
-            ("dense_skewed_127903", 16usize),
-            ("dense_moderate_2049", 17usize),
-            ("light_3x2_sparse", 18usize),
-        ];
         let blocks_per_order = 32usize;
         let mut total_dense_wins = 0usize;
         let mut total_dense_pairs = 0usize;
         let mut max_abs_aa_pct = 0.0f64;
 
-        for (shape_name, case) in shapes {
+        for (shape_name, case) in TIMING_SHAPES {
             let input = fixture(base, 6, case);
             let time = |pipe| {
                 unsafe {

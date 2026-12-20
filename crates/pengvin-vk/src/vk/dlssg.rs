@@ -522,6 +522,30 @@ impl Params {
         self.set(name, Value::U32(v));
     }
 
+    fn camera(&self, pose: Option<[[f32; 3]; 4]>) {
+        let names = [
+            [c"DLSSG.CameraPosX", c"DLSSG.CameraPosY", c"DLSSG.CameraPosZ"],
+            [c"DLSSG.CameraUpX", c"DLSSG.CameraUpY", c"DLSSG.CameraUpZ"],
+            [c"DLSSG.CameraRightX", c"DLSSG.CameraRightY", c"DLSSG.CameraRightZ"],
+            [c"DLSSG.CameraFwdX", c"DLSSG.CameraFwdY", c"DLSSG.CameraFwdZ"],
+        ];
+        let mut values = lock(&self.values);
+        for (row, axis) in names.iter().enumerate() {
+            for (col, &key) in axis.iter().enumerate() {
+                if let Some(pose) = &pose {
+                    let v = Value::F32(pose[row][col]);
+                    if let Some(slot) = values.get_mut(key) {
+                        *slot = v;
+                    } else {
+                        values.insert(key.to_owned(), v);
+                    }
+                } else {
+                    values.remove(key);
+                }
+            }
+        }
+    }
+
     fn f32(&self, name: &CStr, v: f32) {
         self.set(name, Value::F32(v));
     }
@@ -833,25 +857,7 @@ pub fn input_format(d: &[u32; 8]) -> Option<(VkFormat, VkFlags)> {
     }
 }
 
-/// What the title gave one upscaling that frame generation takes.
-#[derive(Clone, Copy, Debug)]
-pub struct Prepare {
-    pub render: [u32; 2],
-    pub jitter: [f32; 2],
-    pub motion_scale: [f32; 2],
-    pub near: f32,
-    pub far: f32,
-    /// Vertical, radians.
-    pub fov: f32,
-    /// The title's upscaler context flags (FidelityFX's): depth inverted or infinite, motion vectors at display
-    /// resolution, jitter in the motion vectors.
-    pub upscaler_flags: u32,
-    /// The title's rendered camera (position, up, right, forward, world metres) when the script hook reads it.
-    pub camera: Option<[[f32; 3]; 4]>,
-    /// The title's frame time and world units a metre, as it gives its upscaler (FSR frame generation takes them).
-    pub frame_ms: f32,
-    pub metres: f32,
-}
+pub use super::framegen::Prepare;
 
 struct Inputs {
     depth: OwnImage,
@@ -1233,28 +1239,29 @@ struct Camera {
 
 const IDENTITY_CAMERA: Camera = Camera { view_to_clip: IDENTITY, clip_to_view: IDENTITY, clip_to_prev_clip: IDENTITY, prev_clip_to_clip: IDENTITY };
 
-/// This frame's camera matrices from its camera and projection and the previous frame's; identity when the camera
-/// is not known (the motion vectors, which include the camera's motion, then carry it all).
+fn projection(p: &Prepare, aspect: f32) -> Option<M4> {
+    if !(p.fov > 0.0 && p.fov < std::f32::consts::PI && aspect.is_finite() && aspect > 0.0) {
+        return None;
+    }
+    let (near, far) = planes(p.near, p.far)?;
+    let flags = p.upscaler_flags;
+    let m = view_to_clip(p.fov, aspect, near, far, flags & FFX_DEPTH_INVERTED != 0, flags & FFX_DEPTH_INFINITE != 0);
+    m.as_flattened().iter().all(|v| v.is_finite()).then_some(m)
+}
+
 fn camera_matrices(now: &Prepare, before: Option<&Prepare>, aspect: f32) -> Camera {
-    let known = |p: &Prepare| {
-        let f = p.upscaler_flags;
-        let (near, far) = planes(p.near, p.far)?;
-        let camera = p.camera.filter(|_| p.fov > 0.0)?;
-        Some((camera, view_to_clip(p.fov, aspect, near, far, f & FFX_DEPTH_INVERTED != 0, f & FFX_DEPTH_INFINITE != 0)))
-    };
-    let (Some((camera, view_to_clip)), Some((prev_camera, prev_view_to_clip))) = (known(now), before.and_then(known)) else {
-        return IDENTITY_CAMERA;
-    };
+    let Some(view_to_clip) = projection(now, aspect) else { return IDENTITY_CAMERA };
+    let Some(clip_to_view) = invert(&view_to_clip) else { return IDENTITY_CAMERA };
+    let current = Camera { view_to_clip, clip_to_view, ..IDENTITY_CAMERA };
+    let (Some(camera), Some(prev)) = (now.camera, before) else { return current };
+    let (Some(prev_camera), Some(prev_view_to_clip)) = (prev.camera, projection(prev, aspect)) else { return current };
     let origin = camera[0];
     let now_to_world = view_to_world(&camera, origin);
-    let prev_to_world = view_to_world(&prev_camera, origin);
-    let (Some(clip_to_view), Some(world_to_prev)) = (invert(&view_to_clip), invert(&prev_to_world)) else {
-        return IDENTITY_CAMERA;
-    };
+    let Some(world_to_prev) = invert(&view_to_world(&prev_camera, origin)) else { return current };
     let view_to_prev_view = mul(&now_to_world, &world_to_prev);
     let clip_to_prev_clip = mul(&mul(&clip_to_view, &view_to_prev_view), &prev_view_to_clip);
-    let prev_clip_to_clip = invert(&clip_to_prev_clip).unwrap_or(IDENTITY);
-    Camera { view_to_clip, clip_to_view, clip_to_prev_clip, prev_clip_to_clip }
+    let Some(prev_clip_to_clip) = invert(&clip_to_prev_clip) else { return current };
+    Camera { clip_to_prev_clip, prev_clip_to_clip, ..current }
 }
 
 // ---------------------------------------------------------------------------------------------- the feature
@@ -1279,6 +1286,7 @@ impl Feature {
         params.u32(c"DLSSG.Width", size[0]);
         params.u32(c"DLSSG.Height", size[1]);
         params.u32(c"DLSSG.BackbufferFormat", format as u32);
+        params.u32(c"DLSSG.ColorBuffersHDR", u32::from(pq));
         params.u32(c"DLSSG.RenderWidth", render[0]);
         params.u32(c"DLSSG.RenderHeight", render[1]);
         if mode == Mode::Apex {
@@ -1289,7 +1297,6 @@ impl Feature {
             params.u32(c"DLSSG.DynamicResolution", 0);
             params.u32(c"DLSSG.BackbufferSubrectWidth", size[0]);
             params.u32(c"DLSSG.BackbufferSubrectHeight", size[1]);
-            params.u32(c"DLSSG.ColorBuffersHDR", u32::from(pq));
         }
         let cut = (mode == Mode::Apex)
             .then(|| cut::Cut::new(ctx, format))
@@ -1982,7 +1989,7 @@ pub(crate) struct Generation {
     inputs: Arc<Inputs>,
     pub(crate) values: Prepare,
     camera: Camera,
-    reset: bool,
+    pq: bool,
 }
 
 /// Swapchain images beyond the surface's minimum plus one, for a title frame of `frames` generated frames. A title
@@ -2130,10 +2137,6 @@ impl Generator {
         (self.displayed != 0).then_some((self.displayed, self.made))
     }
 
-    pub(crate) fn warming_up(&self, g: &Generation) -> bool {
-        matches!(self.mode, Mode::Xefg | Mode::Apex) && g.reset
-    }
-
     pub(crate) fn frames(&self) -> usize {
         self.frames
     }
@@ -2179,7 +2182,7 @@ impl Generator {
             return Ok(None);
         };
         let size = [extent.width, extent.height];
-        let pq = matches!(self.mode, Mode::Apex | Mode::Fsr) && surface.colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT;
+        let pq = surface.colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT;
         let format = match surface.format {
             VK_FORMAT_A2B10G10R10_UNORM_PACK32 | VK_FORMAT_A2R10G10B10_UNORM_PACK32 => VK_FORMAT_A2B10G10R10_UNORM_PACK32,
             _ => VK_FORMAT_R8G8B8A8_UNORM,
@@ -2198,13 +2201,21 @@ impl Generator {
             }
             Err(why) => return Err(why),
         };
-        let before = previous.as_ref().filter(|(f, _)| !fresh && f.checked_add(1) == Some(title_frame)).map(|(_, p)| p);
+        let before = previous.as_ref().filter(|(f, _)| !fresh && !values.reset && f.checked_add(1) == Some(title_frame)).map(|(_, p)| p);
         let reset = before.is_none();
         if reset {
             RESETS.fetch_add(1, Ordering::Relaxed);
         }
-        let camera = if self.mode == Mode::Xefg { IDENTITY_CAMERA } else { camera_matrices(&values, before, size[0] as f32 / size[1].max(1) as f32) };
-        Ok(Some(Generation { ready, title_frame, inputs, values, camera, reset }))
+        let values = Prepare { reset, ..values };
+        let camera = self.ngx_camera(&values, before, size);
+        Ok(Some(Generation { ready, title_frame, inputs, values, camera, pq }))
+    }
+
+    fn ngx_camera(&self, values: &Prepare, before: Option<&Prepare>, size: [u32; 2]) -> Camera {
+        if matches!(self.mode, Mode::Xefg | Mode::Fsr) {
+            return IDENTITY_CAMERA;
+        }
+        camera_matrices(values, before, size[0] as f32 / size[1].max(1) as f32)
     }
 
     pub(crate) fn recorded(&mut self, frame: u64, values: Option<(Prepare, usize)>) {
@@ -2297,7 +2308,7 @@ impl Generator {
             barrier(ctx, cmd, &[]);
         }
         if let Some(cap) = &mut self.capture {
-            cap.record(cmd, slot, back, &g.inputs, g.values, g.title_frame);
+            cap.record(cmd, slot, back, &g);
         }
 
         let emit_from = |k: usize, image: VkImage, source: &OwnImage| {
@@ -2305,7 +2316,7 @@ impl Generator {
             if let Some(compose) = compose {
                 // The HUD is from the current real frame. Copies substituted
                 // for missing generated frames must keep that endpoint too.
-                let remaining = if source.image == back.image || g.reset {
+                let remaining = if source.image == back.image || g.values.reset {
                     0.0
                 } else {
                     (generated.len() - k) as f32 / (generated.len() + 1) as f32
@@ -2319,27 +2330,17 @@ impl Generator {
         let emit = |k: usize, image: VkImage, made: bool| emit_from(k, image, if made { out } else { &*back });
         let made = match &mut self.backend {
             Some(Backend::Fsr(engine)) => {
-                let sources: Vec<&OwnImage> = self.outputs.iter().take(generated.len()).collect();
+                let sources: Vec<&OwnImage> = self.outputs.iter().take(generated.len().max(1)).collect();
                 let images: Vec<VkImage> = sources.iter().map(|s| s.image).collect();
-                let v = &g.values;
                 let frame = super::framegen::mfg::Frame {
                     depth: (g.inputs.depth.image, g.inputs.descriptions[0]),
                     motion: (g.inputs.motion.image, g.inputs.descriptions[1]),
-                    render: v.render,
-                    jitter: v.jitter,
-                    motion_scale: v.motion_scale,
-                    frame_ms: v.frame_ms,
-                    near: v.near,
-                    far: v.far,
-                    fov: v.fov,
-                    metres: v.metres,
-                    camera: v.camera.unwrap_or_default(),
-                    reset: g.reset,
+                    values: g.values,
                     back: back.image,
                     outputs: &images,
                 };
                 let made = match engine.generate(cmd, &frame) {
-                    Ok(()) => images.len(),
+                    Ok(()) => generated.len(),
                     Err(why) => {
                         super::framegen::mfg::failed(&why);
                         0
@@ -2406,7 +2407,7 @@ impl Generator {
         }
         let count = generated.len().max(1);
         p.u32(c"DLSSG.MultiFrameCount", count as u32);
-        p.u32(c"DLSSG.Reset", u32::from(g.reset));
+        p.u32(c"DLSSG.Reset", u32::from(g.values.reset));
         p.ptr(c"DLSSG.CameraViewToClip", g.camera.view_to_clip.as_ptr());
         p.ptr(c"DLSSG.ClipToCameraView", g.camera.clip_to_view.as_ptr());
         let lens = IDENTITY;
@@ -2424,16 +2425,7 @@ impl Generator {
         p.f32(c"DLSSG.JitterOffsetX", v.jitter[0]);
         p.f32(c"DLSSG.JitterOffsetY", v.jitter[1]);
         p.u32(c"DLSSG.MvecJittered", u32::from(flags & FFX_MOTION_VECTORS_JITTER_CANCELLATION != 0));
-        // Left unset when the camera is not known.
-        if let Some(camera) = v.camera {
-            for (axis, at) in [("Pos", 0), ("Up", 1), ("Right", 2), ("Fwd", 3)] {
-                for (c, n) in ["X", "Y", "Z"].iter().enumerate() {
-                    if let Ok(name) = CString::new(format!("DLSSG.Camera{axis}{n}")) {
-                        p.f32(&name, camera[at][c]);
-                    }
-                }
-            }
-        }
+        p.camera(v.camera);
         let (near, far) = planes(v.near, v.far).filter(|(_, far)| far.is_finite()).unwrap_or((v.near, v.far));
         p.f32(c"DLSSG.CameraNear", near);
         p.f32(c"DLSSG.CameraFar", far);
@@ -2476,8 +2468,8 @@ impl Generator {
                         let held = if k + 1 == count { VK_IMAGE_LAYOUT_GENERAL } else { VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
                         cut.record(cmd, (back.view, held), out);
                     }
-                    if g.reset && k == 0 {
-                        tracing::info!(values = ?g.values, camera = ?g.camera, frames = generated.len(), "Frame generation: an evaluation from a reset (first, or after a frame without one)");
+                    if g.values.reset && k == 0 {
+                        tracing::info!(values = ?g.values, camera = ?g.camera, frames = generated.len(), "Frame generation: restarting interpolation history");
                     }
                 }
             }
@@ -2608,7 +2600,7 @@ mod tests {
     struct Written(std::sync::atomic::AtomicU64);
 
     fn prepare_into(ring: &mut Ring<Written>, title_frame: u64, made: &mut u32) -> Arc<Written> {
-        let values = Prepare { render: [64, 64], jitter: [0.0; 2], motion_scale: [1.0; 2], near: 0.1, far: 100.0, fov: 1.0, upscaler_flags: 0, camera: None, frame_ms: 16.7, metres: 1.0 };
+        let values = Prepare { render: [64, 64], jitter: [0.0; 2], motion_scale: [1.0; 2], near: 0.1, far: 100.0, fov: 1.0, upscaler_flags: 0, camera: None, reset: false, frame_ms: 16.7, metres: 1.0 };
         let inputs = ring
             .prepare(title_frame, values, |_| true, || {
                 *made += 1;
@@ -3141,6 +3133,7 @@ mod tests {
             far: 1000.0,
             fov: 1.0,
             upscaler_flags: FFX_DEPTH_INVERTED,
+            reset: false,
             camera,
             frame_ms: 16.7,
             metres: 1.0,
@@ -3165,9 +3158,11 @@ mod tests {
         let prev = project(&moved.clip_to_prev_clip, ahead);
         assert!(prev[0] / prev[3] > 0.01, "{prev:?}");
         assert!((prev[1] / prev[3]).abs() < 1e-4);
-        // Unknown cameras give identity.
-        assert_eq!(camera_matrices(&prep(None), Some(&prep(Some(cam))), 1.0), IDENTITY_CAMERA);
-        assert_eq!(camera_matrices(&prep(Some(cam)), None, 1.0), IDENTITY_CAMERA);
+        for camera in [camera_matrices(&prep(None), Some(&prep(Some(cam))), 1.0), camera_matrices(&prep(Some(cam)), None, 1.0)] {
+            assert_eq!(camera.clip_to_prev_clip, IDENTITY);
+            assert_eq!(camera.prev_clip_to_clip, IDENTITY);
+            assert_eq!(camera.view_to_clip, view_to_clip(1.0, 1.0, 0.1, 1000.0, true, false));
+        }
     }
 
     fn half(v: f32) -> u16 {
@@ -3229,6 +3224,7 @@ mod tests {
             far: 1000.0,
             fov: 1.0,
             upscaler_flags: 0,
+            reset: false,
             camera: None,
             frame_ms: 16.7,
             metres: 1.0,
@@ -3287,7 +3283,7 @@ mod tests {
                             bytes[at + 2..at + 4].copy_from_slice(&0u16.to_le_bytes());
                         }
                     }
-                    let generation = Generation { ready: (0, 0), title_frame: u64::from(frame), inputs: Arc::clone(&inputs), values, camera: IDENTITY_CAMERA, reset: frame == 0 };
+                    let generation = Generation { ready: (0, 0), title_frame: u64::from(frame), inputs: Arc::clone(&inputs), values: Prepare { reset: frame == 0, ..values }, camera: IDENTITY_CAMERA, pq: false };
                     let real_from = if first_record { VK_IMAGE_LAYOUT_UNDEFINED } else { VK_IMAGE_LAYOUT_PRESENT_SRC_KHR };
                     first_record = false;
                     ctx.submit_one_shot(ctx.graphics_queue(), |cmd| {

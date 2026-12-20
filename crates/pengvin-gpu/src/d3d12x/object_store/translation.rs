@@ -1,4 +1,5 @@
 use super::catalog::{Catalog, Key};
+use super::receipts::checksum;
 use pengvin_shader::{LiteralSamplerSlot, dependencies};
 use rusqlite::params;
 use std::sync::atomic::Ordering;
@@ -12,20 +13,8 @@ const MAX_MODULE: usize = 128 << 20;
 
 pub(in crate::d3d12x) struct Module {
     pub words: Vec<u32>,
+    pub proof: Option<Key>,
     pub literal_samplers: Vec<LiteralSamplerSlot>,
-}
-
-fn signature(paths: u64) -> Key {
-    let mut h = blake3::Hasher::new();
-    h.update(b"pengvin-unpatched-v1");
-    h.update(&paths.to_le_bytes());
-    h.update(&dependencies::COMMON);
-    for (index, stamp) in dependencies::PATHS.iter().enumerate() {
-        if paths & (1 << index) != 0 {
-            h.update(stamp);
-        }
-    }
-    *h.finalize().as_bytes()
 }
 
 impl Module {
@@ -45,7 +34,7 @@ impl Module {
         bytes
     }
 
-    fn decode(bytes: &[u8]) -> Option<Self> {
+    fn decode(bytes: &[u8], proof: Key) -> Option<Self> {
         let (len, bytes) = bytes.split_first_chunk::<4>()?;
         let (words, slots) = bytes.split_at_checked(u32::from_le_bytes(*len) as usize * 4)?;
         let words: Vec<_> = words
@@ -73,6 +62,7 @@ impl Module {
             });
         }
         Some(Self {
+            proof: Some(proof),
             words,
             literal_samplers,
         })
@@ -89,17 +79,20 @@ impl Module {
         }
         let start = Instant::now();
         let mut previous = PREVIOUS.take();
-        let (result, paths) = dependencies::trace(|| shader.compile(&mut previous));
+        let (result, trace) = dependencies::trace(|| shader.compile(&mut previous));
         PREVIOUS.set(previous);
         let compiled = result?;
         let module = Self {
+            proof: catalog.and_then(|c| c.retain(&trace)),
             words: compiled.words,
             literal_samplers: compiled.literal_samplers,
         };
         if let Some(c) = catalog {
             c.translated.fetch_add(1, Ordering::Relaxed);
             let cost = start.elapsed().as_micros() as u64;
-            if let Err(why) = c.write_translation(recipe, paths, &module, cost) {
+            if let Some(signature) = module.proof
+                && let Err(why) = c.write_translation(recipe, &signature, &module, cost)
+            {
                 tracing::debug!(%why,"translation not retained");
             }
         }
@@ -115,9 +108,10 @@ impl Catalog {
             )?;
             let mut rows = query.query([recipe])?;
             while let Some(row) = rows.next()? {
-                let sig = signature(row.get::<_, i64>(0)? as u64);
-                if row.get::<_, Key>(1)? == sig {
-                    return Ok(Some((row.get(2)?, row.get::<_, i64>(3)? as u64, sig)));
+                let sig = row.get(1)?;
+                let digest = row.get(2)?;
+                if self.accepts(&sig) && row.get::<_, i64>(0)? == checksum(recipe, &sig, &digest) {
+                    return Ok(Some((digest, row.get::<_, i64>(3)? as u64, sig)));
                 }
             }
             Ok(None)
@@ -135,7 +129,7 @@ impl Catalog {
         if blake3::hash(&bytes).as_bytes() != &digest {
             return None;
         }
-        Some((Module::decode(&bytes)?, cost, sig))
+        Some((Module::decode(&bytes, sig)?, cost, sig))
     }
 
     pub(in crate::d3d12x) fn translation_shape(&self, recipe: &Key) -> Option<pengvin_shader::SpirvShape> {
@@ -155,7 +149,7 @@ impl Catalog {
         Some(module)
     }
 
-    fn write_translation(&self, recipe: &Key, paths: u64, module: &Module, cost: u64) -> std::io::Result<()> {
+    fn write_translation(&self, recipe: &Key, signature: &Key, module: &Module, cost: u64) -> std::io::Result<()> {
         use std::io::Write;
         let bytes = module.encode();
         if bytes.len() > MAX_MODULE {
@@ -173,7 +167,13 @@ impl Catalog {
                 "INSERT OR REPLACE INTO translations(recipe,paths,signature,digest,cost,used)
                  VALUES (?,?,?,?,?,unixepoch())",
             )?
-            .execute(params![recipe, paths as i64, signature(paths), digest, cost as i64])
+            .execute(params![
+                recipe,
+                checksum(recipe, signature, &digest),
+                signature,
+                digest,
+                cost as i64
+            ])
         });
         Ok(())
     }

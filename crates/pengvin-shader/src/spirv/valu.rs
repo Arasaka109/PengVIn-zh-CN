@@ -2006,7 +2006,6 @@ impl<'a> LoweringCtx<'a> {
     }
 
     fn emit_int_cmp(&mut self, cond: &str, signed: bool, a: u32, b: u32) -> u32 {
-        crate::dependencies::record(3);
         let bool_ty = self.b.ty_bool();
         match (cond, int_compare(cond, signed)) {
             ("t" | "tru", _) => self.b.const_bool(true),
@@ -2143,7 +2142,6 @@ impl<'a> LoweringCtx<'a> {
         name: &str,
         v: &Valu,
     ) -> Result<(), SpirvError> {
-        crate::dependencies::record(4);
         let f16_ty = self.b.ty_f16();
         let u16_ty = self.b.ty_u16();
         let u32_ty = self.b.ty_u32();
@@ -2203,7 +2201,6 @@ impl<'a> LoweringCtx<'a> {
         name: &str,
         v: &Valu,
     ) -> Result<(), SpirvError> {
-        crate::dependencies::record(5);
         let f32_ty = self.b.ty_f32();
         let f16_ty = self.b.ty_f16();
         let u16_ty = self.b.ty_u16();
@@ -2709,7 +2706,6 @@ impl<'a> LoweringCtx<'a> {
     }
 
     fn emit_fma_f32(&mut self, ops: [u32; 3], legacy: bool) -> u32 {
-        crate::dependencies::record(6);
         if let Some(folded) = self.fold_const_f32(ops, |[x, y, z]| {
             if legacy && (x == 0.0 || y == 0.0) {
                 crate::gfx10::exec::num::flushed(0.0 + z)
@@ -3124,7 +3120,6 @@ impl<'a> LoweringCtx<'a> {
     }
 
     fn lower_vdot(&mut self, inst: &Instruction, name: &str, v: &Valu) -> Result<(), SpirvError> {
-        crate::dependencies::record(7);
         let u32_ty = self.b.ty_u32();
         let f32_ty = self.b.ty_f32();
         let f16_ty = self.b.ty_f16();

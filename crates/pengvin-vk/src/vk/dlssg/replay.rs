@@ -14,7 +14,7 @@ use crate::vk::ffi::*;
 
 use super::capture::{CapturedFrame, FileHeader, readback_buffer};
 use super::{
-    COLOUR, Generation, Generator, IDENTITY_CAMERA, Inputs, Mode, OwnImage, Shown, apply_switch, barrier, buffer_region, camera_matrices,
+    COLOUR, Generation, Generator, Inputs, Mode, OwnImage, Shown, apply_switch, barrier, buffer_region,
     image_barrier, switch,
 };
 
@@ -271,14 +271,13 @@ pub fn run_backend(
         )?;
 
         let first_flags = frames.first().map_or(0, |f| f.meta.values.upscaler_flags);
-        let ready_res = g.ready([w, h], header.color_format, [rw, rh], first_flags, false, header.color_format);
+        let ready_res = g.ready([w, h], header.color_format, [rw, rh], first_flags, header.pq, header.color_format);
         let init_ms = init_start.elapsed().as_secs_f64() * 1000.0;
         ready_res.map_err(|why| format!("{} feature creation failed: {why}", spec.display_name()))?;
 
         let mut quality = Quality::default();
         let mut generated_total = 0usize;
         let mut prev_prepare = None;
-        let aspect_ratio = w as f32 / h.max(1) as f32;
 
         for (step, cap_idx) in (0..frames.len()).step_by(stride).enumerate() {
             let frame = &frames[cap_idx];
@@ -289,12 +288,14 @@ pub fn run_backend(
                 values.motion_scale[0] *= stride as f32;
                 values.motion_scale[1] *= stride as f32;
             }
-            let reset = step == 0;
-            let camera = if spec.mode == Mode::Xefg {
-                IDENTITY_CAMERA
-            } else {
-                camera_matrices(&values, prev_prepare.as_ref(), aspect_ratio)
-            };
+            let reset = step == 0 || frames[cap_idx - stride..=cap_idx].windows(2).any(|pair| {
+                pair[1].meta.values.reset || pair[0].meta.title_frame.checked_add(1) != Some(pair[1].meta.title_frame)
+            });
+            if reset {
+                prev_prepare = None;
+            }
+            values.reset = reset;
+            let camera = g.ngx_camera(&values, prev_prepare.as_ref(), [w, h]);
             prev_prepare = Some(values);
 
             let generation = Generation {
@@ -303,11 +304,11 @@ pub fn run_backend(
                 inputs: Arc::clone(&inputs),
                 values,
                 camera,
-                reset,
+                pq: header.pq,
             };
             let planes = [frame.color.as_slice(), &frame.depth, &frame.motion];
             let (all, gpu_ms) = replay.submit(step, planes, |cmd| {
-                let record_targets = if g.warming_up(&generation) { &[][..] } else { &targets };
+                let record_targets = if reset { &[][..] } else { &targets };
                 g.record(cmd, 0, generation, Some(real.image), record_targets, None)
             })
             .map_err(|why| format!("{} step {step} submission failed: {why}", spec.display_name()))?;

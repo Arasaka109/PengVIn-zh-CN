@@ -213,6 +213,18 @@ impl HandleViews {
 
     pub(super) fn changes<'a>(
         &self,
+        mut updates: impl ExactSizeIterator<Item = (u64, Option<Show<'a>>)>,
+        pending: bool,
+    ) {
+        if self.card.native().is_some() {
+            slot_map::with_rewrite_batch(|| self.apply_changes(&mut updates, pending));
+        } else {
+            self.apply_changes(updates, pending);
+        }
+    }
+
+    fn apply_changes<'a>(
+        &self,
         updates: impl ExactSizeIterator<Item = (u64, Option<Show<'a>>)>,
         pending: bool,
     ) {

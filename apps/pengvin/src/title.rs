@@ -608,10 +608,12 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
         resolution::apply_scale(base, size, scale, plan.display.menu.is_some())
     });
     let scaling = Scaling { external: fsr4.filter(|_| fsr4_applied), own: own_scale };
-    let renderer = crate::frame_input::session(pengvin_gpu::frame::DisplayState { listed_wide: applied.listed_wide, interval_ms: interval }, scaling)
-        .begin().context("a renderer is already active").inspect_err(startup_error(StartupStep::Renderer))?;
     let report = display_report(applied_output, scaling, &settings.display);
     let output = (report.output[0], report.output[1]);
+    let renderer = crate::frame_input::session(
+        pengvin_gpu::frame::DisplayState { listed_wide: applied.listed_wide, interval_ms: interval },
+        scaling, display.upscaler, output,
+    ).begin().context("a renderer is already active").inspect_err(startup_error(StartupStep::Renderer))?;
     let boot_render = scaling.reserve(output, plan.display.menu.is_some());
     let render = if shared && fsr4_applied {
         Some(output)
@@ -750,7 +752,10 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
         pengvin_game::table_copies::issued,
     );
     pengvin_gpu::set_pool_table_scan(pengvin_game::table_copies::scan_pool_writes);
-    pengvin_gpu::set_table_copy_hold(pengvin_game::table_copies::try_rewrite);
+    pengvin_gpu::set_table_copy_hold(
+        pengvin_game::table_copies::try_rewrite,
+        pengvin_game::table_copies::with_rewrite_batch,
+    );
     pengvin_gpu::start_slot_map();
     pengvin_game::table_copies::set_worker_pin(pengvin_gpu::topology::pin_background_worker);
     let tables_seen = unsafe {
@@ -1067,6 +1072,7 @@ fn bind(exe: &Path, bytes: Vec<u8>, mode: Mode) -> Result<pengvin_loader::Native
 }
 
 fn play(Prepared { title, graphics: _graphics, services }: Prepared) -> Result<()> {
+    title.main.promote_code_pages();
     let base = title.main.image_base as usize;
     let entry = base + title.main.info.entry_rva as usize;
     let stack = usize::try_from(title.main.info.stack_reserve).unwrap_or(usize::MAX).max(8 << 20);

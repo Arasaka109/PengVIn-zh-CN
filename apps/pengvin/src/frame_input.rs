@@ -2,13 +2,13 @@ use pengvin_gpu::frame::{Capture, DisplayState, FrameContext, Notice, Panels, Se
 use pengvin_gpu::hud::{FrameInput, OverlayDraw};
 use rico::keyboard_events as keys;
 use std::sync::{Arc, LazyLock};
-use pengvin_game::render_phases;
+use pengvin_game::{render_phases, resolution::{Scaling, Upscaler}};
 use pengvin_runtime::{mods, route::scene::{MARKS, PHOTOS, SHOTS}, script_hook};
 
-pub fn session(display: DisplayState, scaling: pengvin_game::resolution::Scaling) -> Session {
+pub fn session(display: DisplayState, scaling: Scaling, upscaler: Upscaler, output: (u32, u32)) -> Session {
     Session {
         display,
-        render_scale: Box::new(move || crate::pengvin_menu::ultrawide::effective_scale(scaling).external.map(|preset| preset.scale())),
+        world_mip_bias: Box::new(move || crate::pengvin_menu::ultrawide::world_mip_bias(scaling, upscaler, output)),
         input,
         hud: pengvin_runtime::hud::status,
         hud_inset: pengvin_game::ultrawide::hud_inset,

@@ -811,18 +811,13 @@ impl Lanes {
             .filter_map(|(&id, l)| {
                 let (seq, read) = l.reads.front()?;
                 let seq = *seq;
-                let span = match &read.into {
-                    Destination::Buffer(hold) if !hold.is_empty() => {
-                        let start = hold.at().addr();
-                        let end = start + hold.len();
-                        if self.writes.iter().any(|(_, r)| r.start < end && start < r.end) {
-                            self.starved = true;
-                            return None;
-                        }
-                        Some(start..end)
-                    }
-                    _ => None,
-                };
+                let span = read.write_span();
+                if let Some(span) = &span
+                    && self.writes.iter().any(|(_, r)| r.start < span.end && span.start < r.end)
+                {
+                    self.starved = true;
+                    return None;
+                }
                 if let Some(frame) = frame
                     && !l.waiting
                     && !waited_on
@@ -1065,6 +1060,19 @@ struct Read {
     into: Destination,
     /// A title-memory address lease; read buffers use `into` and page lists need a separate contract.
     destination: Option<destinations::Lease>,
+}
+
+impl Read {
+    fn write_span(&self) -> Option<std::ops::Range<usize>> {
+        let (start, len) = match &self.into {
+            Destination::Buffer(hold) if !hold.is_empty() => (hold.at().addr(), hold.len()),
+            Destination::Title if self.destination.is_some() => {
+                (self.request.destination.addr(), self.request.destination_size as usize)
+            }
+            _ => return None,
+        };
+        Some(start..start + len)
+    }
 }
 
 /// A reference on a request's file held until the request ends: the console's last release waits for outstanding I/O, so a title may release a file it just enqueued reads of.

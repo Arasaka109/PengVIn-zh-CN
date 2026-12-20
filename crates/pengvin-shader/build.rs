@@ -1,93 +1,69 @@
+use std::fs;
 use std::path::PathBuf;
 
 #[path = "build/source.rs"]
 mod source;
+#[path = "build/trace.rs"]
+mod trace;
 
 fn feed(state: &mut blake3::Hasher, name: &str, text: &str) {
     state.update(name.as_bytes()).update(&[0]);
     state.update(blake3::hash(source::code(text).as_bytes()).as_bytes());
 }
 
-fn paths(
-    tokens: proc_macro2::TokenStream,
-    text: &str,
-    ranges: &mut Vec<(std::ops::Range<usize>, usize)>,
-) {
-    for token in tokens {
-        let proc_macro2::TokenTree::Group(group) = token else {
-            continue;
-        };
-        if group.delimiter() == proc_macro2::Delimiter::Brace {
-            let range = group.span().byte_range();
-            let body = text[range.clone()].strip_prefix('{').unwrap().trim_start();
-            if let Some(start) = body.strip_prefix("crate::dependencies::record(") {
-                let (index, _) = start.split_once(");").unwrap();
-                ranges.push((range, index.parse().unwrap()));
-                continue;
-            }
-        }
-        paths(group.stream(), text, ranges);
-    }
-}
-
 fn main() {
     let root = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
     let src = root.join("src");
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     println!("cargo:rerun-if-changed=src");
     println!("cargo:rerun-if-changed=Cargo.toml");
-    let mut list = source::rust(&src);
-    list.retain(|file| !file.path.starts_with(src.join("harness")));
-    let mut state = blake3::Hasher::new();
-    let mut parts = std::collections::BTreeMap::new();
-    let manifest = source::manifest(&std::fs::read_to_string(root.join("Cargo.toml")).unwrap());
-    state.update(manifest.as_bytes());
-    let mut common = state.clone();
-    for file in list {
-        let rel = file
-            .path
-            .strip_prefix(&src)
-            .unwrap()
-            .to_string_lossy()
-            .replace('\\', "/");
-        let mut text = file.text;
-        if rel != "dependencies.rs" {
-            let kept: String = text
-                .split_inclusive('\n')
-                .filter(|line| {
-                    line.trim() != "pub mod dependencies;"
-                        && !line
-                            .trim_start()
-                            .starts_with("crate::dependencies::record(")
-                })
-                .collect();
-            feed(&mut state, &rel, &kept);
+    let mut common = blake3::Hasher::new();
+    common.update(b"pengvin-trace-v1");
+    feed(&mut common, "trace", include_str!("build/trace.rs"));
+    feed(&mut common, "source", include_str!("build/source.rs"));
+    common
+        .update(source::manifest(&fs::read_to_string(root.join("Cargo.toml")).unwrap()).as_bytes());
+    common.update(&[u8::from(cfg!(feature = "op-tally"))]);
+    let mut state = common.clone();
+    let mut program = trace::Program::default();
+    let mut parsed = Vec::new();
+    for file in source::rust(&src) {
+        let rel = file.path.strip_prefix(&src).unwrap();
+        if rel.starts_with("harness") {
+            continue;
         }
-        if text.contains("crate::dependencies::record(") {
-            let mut ranges = Vec::new();
-            paths(text.parse().unwrap(), &text, &mut ranges);
-            assert_eq!(
-                ranges.len(),
-                text.matches("crate::dependencies::record(").count()
-            );
-            for (range, index) in ranges.into_iter().rev() {
-                let mut hash = blake3::Hasher::new();
-                let body = &text[range.clone()];
-                feed(&mut hash, &rel, body);
-                assert!(index < 64 && parts.insert(index, *hash.finalize().as_bytes()).is_none());
-                text.replace_range(range, &format!("{{record({index})}}"));
-            }
+        let name = rel.to_str().unwrap().replace('\\', "/");
+        feed(&mut state, &name, &file.text);
+        if matches!(name.as_str(), "dependencies.rs" | "lib.rs") {
+            feed(&mut common, &name, &file.text);
+            continue;
         }
-        feed(&mut common, &rel, &text);
+        let syntax = program.parse(&name, &file.text);
+        parsed.push((name, file, syntax));
     }
-    let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
-    std::fs::write(out.join("source_hash"), state.finalize().to_hex().as_str()).unwrap();
-    let common = *common.finalize().as_bytes();
-    let parts: Vec<_> = (0..parts.len()).map(|i| parts[&i]).collect();
-    std::fs::write(
-        out.join("dependencies.rs"),
-        format!(
-            "pub const COMMON: [u8; 32] = {common:?};\npub const PATHS: &[[u8; 32]] = &{parts:?};\n"
-        ),
-    )
-    .unwrap();
+    let mut files = std::collections::HashMap::new();
+    for (name, file, syntax) in parsed {
+        let mut code = fs::read_to_string(&file.path).unwrap();
+        program.instrument(&name, &syntax, &file.text, &mut code);
+        files.insert(file.path, code);
+    }
+    for item in walkdir::WalkDir::new(&src) {
+        let path = item.unwrap().into_path();
+        let rel = path.strip_prefix(&src).unwrap();
+        if path.extension().is_none_or(|x| x != "rs") || rel.starts_with("harness") {
+            continue;
+        }
+        let dest = out.join(rel);
+        fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        if let Some(code) = files.remove(&path) {
+            fs::write(dest, code).unwrap();
+        } else if rel.components().count() > 1 {
+            fs::copy(path, dest).unwrap();
+        }
+    }
+    fs::write(out.join("translator.rs"), "pub mod dxbc; pub mod gfx10; pub mod linkage; pub mod merge; pub mod native; pub mod spirv;").unwrap();
+    fs::write(out.join("source_hash"), state.finalize().to_hex().as_str()).unwrap();
+    let units = program.finish(&mut common);
+    fs::write(out.join("layout"), common.finalize().as_bytes()).unwrap();
+    fs::write(out.join("units"), units.as_flattened()).unwrap();
 }

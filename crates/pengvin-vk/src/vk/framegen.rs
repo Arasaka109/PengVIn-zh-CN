@@ -118,6 +118,10 @@ pub(crate) fn switched_on() -> bool {
 
 static GAVE_UP: AtomicBool = AtomicBool::new(false);
 
+pub fn needs_inputs() -> bool {
+    switched_on() || super::dlssg::generating()
+}
+
 pub fn can_stand() -> bool {
     !super::dlssg::wanted()
         && KEPT.load(Ordering::Acquire)
@@ -385,6 +389,22 @@ struct ConfigureFrameGeneration {
     rect: [i32; 4],
     frame: u64,
 }
+
+#[repr(C)]
+struct DispatchFrameGeneration {
+    header: Header,
+    command_buffer: *mut c_void,
+    present_color: Resource,
+    outputs: [Resource; 4],
+    count: u32,
+    reset: bool,
+    transfer: u32,
+    luminance: [f32; 2],
+    rect: [i32; 4],
+    frame: u64,
+}
+
+const _: () = assert!(size_of::<DispatchFrameGeneration>() == 312);
 
 #[repr(C)]
 struct PrepareV2 {
@@ -747,7 +767,7 @@ struct Display {
 }
 
 struct Effect {
-    resume: bool,
+    reset_pending: bool,
     context: *mut c_void,
     display: Display,
     born: u64,
@@ -810,8 +830,34 @@ pub struct Prepare {
     pub far: f32,
     pub fov: f32,
     pub metres: f32,
-    /// The camera in world space: position, up, right, forward (unit vectors); zeros when it is not known.
-    pub camera: [[f32; 3]; 4],
+    pub camera: Option<[[f32; 3]; 4]>,
+    pub upscaler_flags: u32,
+}
+
+impl Prepare {
+    fn dispatch(self, frame: u64, cmd: VkCommandBuffer, depth: (VkImage, [u32; 8]), motion: (VkImage, [u32; 8])) -> PrepareV2 {
+        let input = |(image, description): (VkImage, [u32; 8])| Resource {
+            resource: image as usize as *mut c_void, description, state: STATE_COMMON,
+        };
+        PrepareV2 {
+            header: Header { kind: PREPARE_V2, next: null_mut() },
+            frame,
+            flags: 0,
+            command_buffer: cmd as *mut c_void,
+            render: self.render,
+            jitter: self.jitter,
+            motion_scale: self.motion_scale,
+            frame_ms: self.frame_ms,
+            reset: self.reset,
+            near: self.near,
+            far: self.far,
+            fov: self.fov,
+            metres: if self.metres.is_finite() && self.metres > 0.0 { self.metres } else { 1.0 },
+            depth: input(depth),
+            motion: input(motion),
+            camera: self.camera.unwrap_or_default(),
+        }
+    }
 }
 
 pub fn prepare(cmd: VkCommandBuffer, depth: &crate::upscaler::Image, motion: &crate::upscaler::Image, values: Prepare) {
@@ -833,10 +879,12 @@ pub fn prepare(cmd: VkCommandBuffer, depth: &crate::upscaler::Image, motion: &cr
         return;
     };
     if rate_paused() {
-        e.resume = true;
+        e.reset_pending = true;
         return;
     }
     let frame = COUNTS.prepared.load(Ordering::Relaxed) + 1;
+    e.reset_pending |= values.reset;
+    let values = Prepare { reset: e.reset_pending, ..values };
     // AMD's order: the frame is configured, then prepared. Not while a present of the frame before is under way,
     // which takes the frame configured at its start.
     let configured = {
@@ -844,39 +892,21 @@ pub fn prepare(cmd: VkCommandBuffer, depth: &crate::upscaler::Image, motion: &cr
         configure_effect(fns, e, swapchain as VkSwapchainKHR, true, frame)
     };
     if !configured {
+        e.reset_pending = true;
         return;
     }
-    let resource = |i: &crate::upscaler::Image| Resource { resource: i.image as usize as *mut c_void, description: i.description, state: STATE_COMMON };
-    let mut prepare = PrepareV2 {
-        header: Header { kind: PREPARE_V2, next: null_mut() },
-        frame,
-        flags: 0,
-        command_buffer: cmd as *mut c_void,
-        render: values.render,
-        jitter: values.jitter,
-        motion_scale: values.motion_scale,
-        frame_ms: values.frame_ms,
-        reset: values.reset || e.resume,
-        near: values.near,
-        far: values.far,
-        fov: values.fov,
-        // The title gives its upscaler 0; its world (and view space) is in metres.
-        metres: if values.metres > 0.0 { values.metres } else { 1.0 },
-        depth: resource(depth),
-        motion: resource(motion),
-        camera: values.camera,
-    };
+    let mut prepare = values.dispatch(frame, cmd, (depth.image, depth.description), (motion.image, motion.description));
     // SAFETY: a preparation on the effect's context, into the command buffer the title's list records into.
     let code = {
         let _one = DISPATCH.lock().unwrap_or_else(|e| e.into_inner());
         calling("prepare", || unsafe { (fns.dispatch)(&mut e.context, &mut prepare.header) })
     };
     if code != OK {
+        e.reset_pending = true;
         once!(warn, code, "frame generation: AMD's DLL refused a preparation; frames are not generated");
         return;
     }
     once!(info, frame, ?values, "frame generation: the first preparation");
-    e.resume = false;
     COUNTS.prepared.store(frame, Ordering::Relaxed);
 }
 
@@ -888,7 +918,11 @@ fn configure_effect(fns: &Fns, e: &mut Effect, swapchain: VkSwapchainKHR, enable
         present_callback: SHOWS_OVER.load(Ordering::Acquire).then_some(show_frame as PresentCallback),
         present_context: null_mut(),
         generation_callback: Some(generate),
-        generation_context: null_mut(),
+        generation_context: if enabled && e.reset_pending {
+            std::ptr::without_provenance_mut(frame as usize)
+        } else {
+            null_mut()
+        },
         enabled,
         async_workloads: false,
         hudless: NO_RESOURCE,
@@ -954,7 +988,7 @@ fn make_effect(fns: &Fns, screen: Display) -> Option<Effect> {
     log_memory(fns, &mut context, FRAMEGENERATION_MEMORY, "the effect's context");
     let _one = DISPATCH.lock().unwrap_or_else(|e| e.into_inner());
     EFFECT_CONTEXT.store(context as u64, Ordering::Release);
-    Some(Effect { resume: false, context, display: screen, born, _chain: (backend, version) })
+    Some(Effect { reset_pending: true, context, display: screen, born, _chain: (backend, version) })
 }
 
 fn wait_for_presents(fns: &Fns, mut context: *mut c_void) {
@@ -981,7 +1015,7 @@ fn retire_effect(effect: Option<Effect>) {
     crate::console_side::retire_since(e, born);
 }
 
-unsafe extern "win64" fn generate(params: *mut Header, _: *mut c_void) -> u32 {
+unsafe extern "win64" fn generate(params: *mut Header, reset_frame: *mut c_void) -> u32 {
     let Some(fns) = FNS.get() else {
         return 1;
     };
@@ -990,9 +1024,11 @@ unsafe extern "win64" fn generate(params: *mut Header, _: *mut c_void) -> u32 {
     if context.is_null() {
         return 1;
     }
-    // `ffxDispatchDescFrameGeneration.frameID`, after the generation rectangle.
-    // SAFETY: the swapchain's own description, laid out so.
-    GENERATED.store(unsafe { params.cast::<u8>().add(304).cast::<u64>().read_unaligned() }, Ordering::Relaxed);
+    let dispatch = unsafe { &mut *params.cast::<DispatchFrameGeneration>() };
+    GENERATED.store(dispatch.frame, Ordering::Relaxed);
+    if !reset_frame.is_null() && reset_frame.addr() as u64 == dispatch.frame {
+        dispatch.reset = true;
+    }
     // SAFETY: the swapchain's dispatch description, on the effect's context, which is not destroyed while
     // `DISPATCH` is held.
     let result = calling("generate", || unsafe { (fns.dispatch)(&mut context, params) });
@@ -1176,9 +1212,9 @@ impl Swapchain {
         }
         let frame = if enabled { prepared } else { self.configured };
         // The preparation configured its frame before it was prepared, as AMD asks.
-        if !(enabled && CONFIGURED.load(Ordering::Relaxed) == frame) {
-            configure_effect(fns, e, swapchain, enabled, frame);
-        }
+        let configured = (enabled && CONFIGURED.load(Ordering::Relaxed) == frame)
+            || configure_effect(fns, e, swapchain, enabled, frame);
+        e.reset_pending = !enabled || !configured;
         self.called_back = CALLED_BACK.load(Ordering::Relaxed);
         self.configured = frame;
         presenting

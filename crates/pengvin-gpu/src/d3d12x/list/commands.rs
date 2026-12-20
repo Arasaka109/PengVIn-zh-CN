@@ -101,6 +101,12 @@ pub(super) struct Predicate {
     open: bool,
 }
 
+impl Predicate {
+    pub(super) fn new(value: u64) -> Self {
+        Self { value, open: false }
+    }
+}
+
 pub(super) struct Recorded {
     kernel: Kernel,
     args: [u8; kernels::RECORD_ROW as usize],
@@ -555,7 +561,7 @@ impl CommandList {
     }
 
     fn open_predicate(&mut self) {
-        if self.predicate.value == 0 || self.predicate.open {
+        if !self.has_predicate() || self.predicate.open {
             return;
         }
         self.predicate.open = begin_predicate(self.cmd, self.predicate.value);
@@ -669,6 +675,10 @@ impl CommandList {
 
     pub(super) fn counting_statistics(&self) -> bool {
         !self.queries.statistics.is_empty()
+    }
+
+    pub(super) fn has_predicate(&self) -> bool {
+        self.predicate.value != 0
     }
 
     pub(super) fn predicating(&self) -> bool {
@@ -943,7 +953,7 @@ impl CommandList {
             backend::VK_ACCESS_2_CONDITIONAL_RENDERING_READ_BIT_EXT,
         );
         self.compute_clobbered();
-        self.predicate.value = value;
+        self.predicate = Predicate::new(value);
     }
 
     pub(super) fn wait_memory(&mut self, at: u64, func: u32, reference: u64, mask: u64, wide: bool) {

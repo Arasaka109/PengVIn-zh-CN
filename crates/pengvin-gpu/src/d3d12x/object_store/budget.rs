@@ -4,7 +4,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use super::{catalog, idle_directory};
+use super::{ObjectStore, catalog, idle_directory, receipts::Stages};
 
 type Key = [u8; 32];
 type Inode = (u64, u64);
@@ -15,6 +15,35 @@ struct Group {
     bytes: u64,
     value: u64,
     protected: bool,
+    active: Option<Key>,
+}
+
+pub(super) struct Active {
+    stages: std::sync::Arc<Stages>,
+    dirs: [File; 3],
+}
+
+impl Active {
+    pub(super) fn of(store: &ObjectStore) -> Option<Self> {
+        let stages = store.catalog.as_ref()?.receipts.stages.clone();
+        if stages.retired().is_empty() {
+            return None;
+        }
+        let lease = |i: usize| store.leases[i].as_ref()?.try_clone().ok();
+        Some(Self { stages, dirs: [lease(0)?, lease(1)?, lease(2)?] })
+    }
+
+    fn exclusive(self) -> Option<Self> {
+        self.dirs.iter().all(|dir| dir.try_lock().is_ok()).then_some(self)
+    }
+}
+
+impl Drop for Active {
+    fn drop(&mut self) {
+        for dir in &self.dirs {
+            let _ = dir.lock_shared();
+        }
+    }
 }
 
 fn directories(base: &Path) -> Vec<(String, Vec<PathBuf>)> {
@@ -55,7 +84,7 @@ pub(super) fn last_size(base: &Path) -> Option<u64> {
     Some(u64::from_le_bytes(bytes.get(8..)?.try_into().ok()?))
 }
 
-pub(super) fn maintain(base: &Path, open: &[String], limit: u64) {
+pub(super) fn maintain(base: &Path, open: &[String], limit: u64, active: Option<Active>) {
     let last = base.join("budget.bin");
     if last
         .metadata()
@@ -67,10 +96,10 @@ pub(super) fn maintain(base: &Path, open: &[String], limit: u64) {
     {
         return;
     }
-    prune(base, open, limit);
+    prune(base, open, limit, active);
 }
 
-pub(super) fn prune(base: &Path, open: &[String], limit: u64) {
+pub(super) fn prune(base: &Path, open: &[String], limit: u64, current: Option<Active>) {
     let Some(_guard) = idle_directory(base) else { return };
     let now = SystemTime::now();
     for name in open {
@@ -131,7 +160,14 @@ pub(super) fn prune(base: &Path, open: &[String], limit: u64) {
                     0,
                     0,
                 ));
-                group.protected |= protected || (ext == "zst" && now.saturating_sub(used) < 60);
+                if active && current.is_some() && ext == "sobj"
+                    && path.parent().is_some_and(|dir| dirs.iter().any(|root| dir == root))
+                    && let Some(key) = key
+                {
+                    group.protected |= group.active.replace(*key.as_bytes()).is_some_and(|old| old != *key.as_bytes());
+                } else {
+                    group.protected |= protected || (ext == "zst" && now.saturating_sub(used) < 60);
+                }
                 group.value = group.value.max(priority(used.max(recent), cost, hits, now));
                 group.names.push(file);
             }
@@ -153,11 +189,22 @@ pub(super) fn prune(base: &Path, open: &[String], limit: u64) {
     }
     let mut candidates: Vec<_> = groups.into_values().filter(|g| !g.protected).collect();
     candidates.sort_unstable_by_key(|g| g.value.saturating_mul(g.names.len() as u64));
+    let current = current.and_then(Active::exclusive);
     let mut removed = HashSet::<Key>::new();
     for group in candidates {
         if total <= limit {
             break;
         }
+        let _lease = if let Some(key) = group.active {
+            let Some(active) = &current else { continue };
+            let retired = active.stages.retired();
+            if !retired.contains(&key) {
+                continue;
+            }
+            Some(retired)
+        } else {
+            None
+        };
         let mut freed = true;
         for file in group.names {
             if std::fs::remove_file(&file).is_err() {
@@ -176,6 +223,7 @@ pub(super) fn prune(base: &Path, open: &[String], limit: u64) {
             total = total.saturating_sub(group.bytes);
         }
     }
+    drop(current);
     for dir in idle {
         for sub in dir.read_dir().into_iter().flatten().flatten() {
             let _ = std::fs::remove_dir(sub.path());

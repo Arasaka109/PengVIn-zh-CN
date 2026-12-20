@@ -2087,7 +2087,7 @@ fn session_settings(s: &Settings) -> (pengvin_runtime::settings::Settings, pengv
         first_person: s.title.first_person,
     };
     let runtime = pengvin_runtime::settings::Settings {
-        frame_generation: amd_fg || ngx_fg || s.amd_ray_regeneration()
+        frame_generation: amd_fg || ngx_fg || s.prepare_xefg() || s.amd_ray_regeneration()
             || (s.display.ray_reconstruction != dlss::Reconstruction::Off && s.display.upscaler == Upscaler::Dlss)
             || (s.live_upscaling() && s.paths.dlss().join(dlss::ENGINE).is_file()),
         // A folder with nothing to load keeps the plain run's loader.

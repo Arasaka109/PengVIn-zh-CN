@@ -83,10 +83,11 @@ fn border_code(color: [f32; 4]) -> u32 {
     BORDERS.iter().position(|&b| b == color).map_or(0, |i| i as u32)
 }
 
-fn world_bias(desc: &SamplerDesc, scale: Option<f32>) -> f32 {
-    match scale {
-        Some(scale) if desc.min >= 2 && desc.mip >= 2 && scale > 0.0 && scale < 1.0 => desc.bias + scale.log2(),
-        _ => desc.bias,
+fn world_bias(desc: &SamplerDesc, offset: impl FnOnce() -> f32) -> f32 {
+    if desc.min >= 2 && desc.mip >= 2 && !desc.unnormalized {
+        desc.bias + offset()
+    } else {
+        desc.bias
     }
 }
 
@@ -106,7 +107,7 @@ pub(crate) fn to_vk_sampler_desc(desc: &SamplerDesc) -> crate::vk::SamplerDesc {
         address_u: vk_addr(0),
         address_v: vk_addr(1),
         address_w: vk_addr(2),
-        mip_lod_bias_bits: crate::vk::descriptors::canonical_f32_bits(world_bias(desc, crate::frame::render_scale())),
+        mip_lod_bias_bits: crate::vk::descriptors::canonical_f32_bits(world_bias(desc, crate::frame::world_mip_bias)),
         anisotropy_enable: desc.anisotropy > 1 && (desc.mag >= 2 || desc.min >= 2),
         max_anisotropy_bits: crate::vk::descriptors::canonical_f32_bits(
             desc.anisotropy.clamp(1, 16) as f32,
@@ -408,16 +409,21 @@ mod tests {
 
     #[test]
     fn only_anisotropic_mipmapped_samplers_follow_the_render_scale() {
-        let at = |min, mip| SamplerDesc { min, mip, bias: 0.25, ..d_base() };
-        assert_eq!(world_bias(&at(3, 2), Some(0.5)), -0.75);
-        // A two-thirds render scale shifts the mip bias by about -0.585.
-        // Constant folding and the runtime log2 can round differently.
-        let bias = world_bias(&at(2, 2), Some(2.0 / 3.0));
-        assert!((bias - (-0.334_962_5)).abs() <= f32::EPSILON, "two-thirds bias {bias}");
-        assert_eq!(world_bias(&at(1, 2), Some(0.5)), 0.25, "trilinear: post and UI");
-        assert_eq!(world_bias(&at(3, 1), Some(0.5)), 0.25, "no mip blending");
-        assert_eq!(world_bias(&at(3, 2), None), 0.25);
-        assert_eq!(world_bias(&at(3, 2), Some(1.0)), 0.25, "native");
+        use pengvin_game::resolution::{Fsr4Preset, Scaling, Upscaler};
+
+        let bias = |min, mip, external| {
+            let desc = SamplerDesc { min, mip, bias: 0.25, ..d_base() };
+            let scaling = Scaling { external, own: None };
+            world_bias(&desc, || scaling.mip_bias(Upscaler::Fsr4, (1920, 1080)))
+        };
+        let half = Some(Fsr4Preset::Performance);
+        assert_eq!(bias(3, 2, half), -1.75);
+        let quality = bias(2, 2, Some(Fsr4Preset::Quality));
+        assert!((quality - (-1.334_962_5)).abs() <= f32::EPSILON, "two-thirds bias {quality}");
+        assert_eq!(bias(1, 2, half), 0.25, "trilinear: post and UI");
+        assert_eq!(bias(3, 1, half), 0.25, "no mip blending");
+        assert_eq!(bias(3, 2, None), 0.25);
+        assert_eq!(bias(3, 2, Some(Fsr4Preset::NativeAA)), 0.25, "native");
     }
 
     fn d_base() -> SamplerDesc {

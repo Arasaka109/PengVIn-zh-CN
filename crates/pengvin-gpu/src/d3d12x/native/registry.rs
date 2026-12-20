@@ -75,13 +75,10 @@ macro_rules! variants {
             Rebased(".rebased", ["-DREBASED"], None, Plain) => $modes,
         }
     };
-    (@Wave64 [$(($suffix:literal, $ftz:expr)),+], $emit:ident, $($shader:tt)*) => {
+    (@Paired $modes:tt, $emit:ident, $($shader:tt)*) => {
         $emit! {
             $($shader)*;
-            Identity(".identity.native", ["-DPENGVIN_GFX12"], Some(Wave64::Native), Plain) => [$(($suffix, $ftz, ".validation")),+],
-            Identity(".identity.paired", ["-DPAIRED"], Some(Wave64::Paired), Plain) => [$(($suffix, $ftz)),+],
-            Rebased(".rebased.native", ["-DREBASED"], Some(Wave64::Native), Plain) => [$(($suffix, $ftz)),+],
-            Rebased(".rebased.paired", ["-DPAIRED", "-DREBASED"], Some(Wave64::Paired), Plain) => [$(($suffix, $ftz)),+],
+            Rebased(".rebased.paired", ["-DPAIRED", "-DREBASED"], Some(Wave64::Paired), Plain) => $modes,
         }
     };
 }
@@ -168,11 +165,18 @@ shaders! {
     }
 
     ray_bin_offsets("ray_bin_offsets.comp", []) {
-        stage: Compute(Wave64, Integer),
+        stage: Compute(Raw, Integer),
         matches: ray_bin_offsets::matches,
         architectures: &[Architecture::Rdna3],
         lds_dwords: 0,
         uses_raw_desc: true,
+    }
+    ray_bin_offsets_nvidia("ray_bin_offsets.comp", []) {
+        stage: Compute(Paired, Integer),
+        matches: ray_bin_offsets::matches,
+        architectures: &[Architecture::Nvidia],
+        lds_dwords: 8 * (2 * 2 + 1),
+        uses_raw_desc: false,
     }
     ray_bin_offsets_gfx12("ray_bin_offsets.comp", ["-DPARALLEL_TILES"]) {
         stage: Compute(Raw, Integer),

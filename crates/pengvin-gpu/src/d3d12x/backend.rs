@@ -526,7 +526,7 @@ fn make_backend(why: &mut String) -> Option<VkBackend> {
     let object_store = crate::d3d12x::object_store::ObjectStore::open(base, identity);
     let shader_families = (shader_target.nvidia_shapes && props.vendor_id == 0x10de)
         .then(|| Box::new(families::Families::new(&object_store, identity, props.driver_version)));
-    super::pipeline::load_outputs(object_store.root());
+    super::pipeline::load_outputs(&object_store);
     tracing::info!(
         dir = %object_store.root().display(),
         shader_binary_version = ctx.shader_binary_version,
@@ -643,8 +643,14 @@ impl VkBackend {
         self.object_store.save_with_spirv(key, spirv_key, replace_spirv, binary)
     }
 
-    pub(crate) fn store_merged(&self, key: &[u8; 32], merged: &[u8; 32], variant: u32) -> std::io::Result<()> {
-        self.object_store.save_merged(key, merged, variant).map(|_| ())
+    pub(crate) fn store_merged(
+        &self,
+        key: &[u8; 32],
+        merged: &[u8; 32],
+        variant: u32,
+        proof: Option<&[u8; 32]>,
+    ) -> std::io::Result<()> {
+        self.object_store.save_merged(key, merged, variant, proof).map(drop)
     }
 
     pub(crate) fn stored_merged(&self, key: &[u8; 32]) -> Option<([u8; 32], u32)> {

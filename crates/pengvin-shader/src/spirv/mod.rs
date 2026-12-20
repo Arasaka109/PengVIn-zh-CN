@@ -1150,6 +1150,7 @@ pub fn translate_gfx10_to_spirv(
 }
 
 pub struct Decoded {
+    dependencies: crate::dependencies::Trace,
     code: Box<[u8]>,
     wave64: bool,
     vgprs: u16,
@@ -1213,11 +1214,22 @@ fn lift<'a>(
     use std::borrow::Cow;
     let (wave64, vgprs) = (options.wave64, options.vgprs);
     let mut cfg = if let Some(slot) = previous.filter(|_| code.len() <= 256 << 10 && options.variants.is_none()) {
+        let recording = crate::dependencies::Recording::start();
         if !slot.as_ref().is_some_and(|d| d.wave64 == wave64 && d.vgprs == vgprs && &*d.code == code) {
             let cfg = cfg::Cfg::build(code, wave64, vgprs)?;
-            *slot = Some(Box::new(Decoded { code: code.into(), wave64, vgprs, cfg }));
+            *slot = Some(Box::new(Decoded {
+                code: code.into(),
+                wave64,
+                vgprs,
+                cfg,
+                dependencies: recording.finish(),
+            }));
+        } else {
+            drop(recording);
         }
-        Cow::Borrowed(&slot.as_ref().unwrap().cfg)
+        let decoded = slot.as_ref().unwrap();
+        decoded.dependencies.replay();
+        Cow::Borrowed(&decoded.cfg)
     } else {
         Cow::Owned(cfg::Cfg::build(code, wave64, vgprs)?)
     };

@@ -49,6 +49,7 @@ static INDEXED: AtomicBool = AtomicBool::new(false);
 /// so a block with no stamp `>= prev_epoch` is exact in the ring's CPU-cached `(dst, words)` and needs no PCIe WC readback.
 static DRAIN_EPOCH: AtomicU64 = AtomicU64::new(1);
 static TABLE_DRAIN: OnceLock<(fn(), fn() -> u64)> = OnceLock::new();
+static TABLE_COPY_BATCH: OnceLock<crate::TableCopyBatch> = OnceLock::new();
 static MAP: OnceLock<Box<SlotMap>> = OnceLock::new();
 static LOOKS: OnceLock<std::thread::Thread> = OnceLock::new();
 
@@ -246,8 +247,16 @@ pub(crate) fn set_table_drain(drain: fn(), issued: fn() -> u64) {
     let _ = TABLE_DRAIN.set((drain, issued));
 }
 
-pub(crate) fn set_table_copy_hold(hold: crate::TableCopyHold) {
+pub(crate) fn set_table_copy_hold(hold: crate::TableCopyHold, batch: crate::TableCopyBatch) {
     let _ = map().table_copy_hold.set(hold);
+    let _ = TABLE_COPY_BATCH.set(batch);
+}
+
+pub(crate) fn with_rewrite_batch(mut rewrite: impl FnMut()) {
+    match TABLE_COPY_BATCH.get() {
+        Some(batch) => batch(&mut rewrite),
+        None => rewrite(),
+    }
 }
 
 fn issued() -> Option<u64> {

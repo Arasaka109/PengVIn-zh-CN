@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 mod budget;
 pub(super) mod catalog;
 pub(super) mod family;
+mod receipts;
 pub(super) mod translation;
 
 const FILE_MAGIC: &[u8; 8] = b"PVSHOBJ\0";
@@ -96,7 +97,7 @@ pub(crate) struct ObjectStoreIdentity {
     pub device: (u32, u32),
     pub shader_binary_uuid: [u8; 16],
     pub shader_binary_version: u32,
-    pub translator: [u8; 32],
+    pub bindings: [u8; 32],
     pub layout: [u8; 32],
 }
 
@@ -111,7 +112,7 @@ impl ObjectStoreIdentity {
             device,
             shader_binary_uuid,
             shader_binary_version,
-            translator: *blake3::hash(pengvin_shader::SOURCE_HASH.as_bytes()).as_bytes(),
+            bindings: *blake3::hash(b"pengvin-stage-content-v1").as_bytes(),
             layout: *blake3::hash(layout).as_bytes(),
         }
     }
@@ -128,7 +129,7 @@ impl ObjectStoreIdentity {
         let mut h = blake3::Hasher::new();
         h.update(b"pengvin-shader-objects-v2");
         self.hash_device(&mut h);
-        h.update(&self.translator);
+        h.update(&self.bindings);
         h.update(&self.layout);
         let digest = h.finalize();
         let hex: String = digest.as_bytes()[..8]
@@ -222,7 +223,7 @@ pub(crate) struct ObjectStore {
     merged_root: PathBuf,
     leases: [Option<File>; 3],
     pub(super) catalog: Option<catalog::Catalog>,
-    peers: [Vec<catalog::Peer>; 2],
+    peers: Vec<PathBuf>,
     pub(super) identity: ObjectStoreIdentity,
     hits: AtomicU64,
     delta_hits: AtomicU64,
@@ -245,17 +246,17 @@ impl ObjectStore {
                 None
             }
         });
-        if read_ahead::on() {
-            read_ahead::start(&root);
-        } else {
-            report_cache_opened(&root, || read_ahead::listed_count(&root));
-        }
         let catalog = catalog::Catalog::open(&base_dir, identity)
             .inspect_err(|why| {
                 tracing::warn!(%why, "shader catalog not opened; using individual entries");
             })
             .ok();
-        let peers = [false, true].map(|spirv| catalog.as_ref().map(|c| c.peers(spirv)).unwrap_or_default());
+        if read_ahead::on() {
+            read_ahead::start(&root, catalog.as_ref().map(|c| c.receipts.stages.clone()).unwrap_or_default());
+        } else {
+            report_cache_opened(&root, || read_ahead::listed_count(&root));
+        }
+        let peers = catalog.as_ref().map(catalog::Catalog::peers).unwrap_or_default();
         Self {
             catalog,
             peers,
@@ -284,9 +285,10 @@ impl ObjectStore {
         };
         let open = self.dir_names();
         let budget = crate::settings::settings().shader_cache_bytes;
+        let active = budget::Active::of(self);
         let pruned = std::thread::Builder::new()
             .name("shader-objects-prune".into())
-            .spawn(move || budget::maintain(&base, &open, budget));
+            .spawn(move || budget::maintain(&base, &open, budget, active));
         if let Err(err) = pruned {
             tracing::warn!(%err, "shader objects of other identities left on disk");
         }
@@ -313,8 +315,12 @@ impl ObjectStore {
         dir.join(&hex[..2]).join(format!("{hex}.{ENTRY_EXT}"))
     }
 
+    fn content(&self, key: &[u8; 32]) -> [u8; 32] {
+        self.catalog.as_ref().map_or_else(|| receipts::exact(key), |c| c.receipts.stages.resolve(key))
+    }
+
     fn entry_path(&self, key: &[u8; 32]) -> PathBuf {
-        Self::entry_path_in(&self.root, key)
+        Self::entry_path_in(&self.root, &self.content(key))
     }
 
     pub(crate) fn load_spirv(&self, spirv_key: &[u8; 32]) -> Option<Vec<u8>> {
@@ -322,7 +328,12 @@ impl ObjectStore {
         if SET_ASIDE.load(Ordering::Relaxed) {
             return None;
         }
-        let path = Self::entry_path_in(&self.spirv_root, spirv_key);
+        self.read_content(&self.spirv_root, spirv_key)
+            .or_else(|| self.read_content(&self.root, spirv_key))
+    }
+
+    fn read_content(&self, dir: &Path, spirv_key: &[u8; 32]) -> Option<Vec<u8>> {
+        let path = Self::entry_path_in(dir, spirv_key);
         let start = pengvin_probe::ON.then(std::time::Instant::now);
         let mut raw = match std::fs::read(&path) {
             Ok(bytes) => bytes,
@@ -352,7 +363,7 @@ impl ObjectStore {
         &self,
         vk: &super::backend::VkBackend,
         input: &super::objects::StageInput,
-        spirv: Option<&[u8; 32]>,
+        spirv: &[u8; 32],
     ) -> Option<crate::vk::ffi::VkShaderEXT> {
         use super::backend::{ShaderCode, ShaderError};
         if !Self::keeps() {
@@ -360,44 +371,18 @@ impl ObjectStore {
         }
         let catalog = self.catalog.as_ref()?;
         let object = input.key();
-        for peer in &self.peers[usize::from(spirv.is_some())] {
-            let dir = &peer.path;
-            let Ok(raw) = std::fs::read(Self::entry_path_in(dir, spirv.unwrap_or(&object))) else {
+        for dir in &self.peers {
+            let Ok(raw) = std::fs::read(Self::entry_path_in(dir, spirv)) else {
                 continue;
             };
             let Ok(digest) = check_entry(&raw) else { continue };
             if catalog.rejected(digest.as_bytes()) {
                 continue;
             }
-            let slots = if peer.check_slots {
-                let Some(bytes) = catalog.bindings(dir, &object) else {
-                    continue;
-                };
-                let (records, tail) = bytes.as_chunks::<21>();
-                if !tail.is_empty()
-                    || !records.iter().all(|record| {
-                        let word = |i: usize| u32::from_le_bytes(record[4 * i..4 * i + 4].try_into().unwrap());
-                        record[20] <= 1
-                            && vk
-                                .descriptors
-                                .literal_sampler_slot(std::array::from_fn(word), record[20] != 0)
-                                == Some(word(4))
-                    })
-                {
-                    continue;
-                }
-                Some(bytes)
-            } else {
-                None
-            };
             match vk.create_shader_object(&input.desc(ShaderCode::Binary(&raw[HEADER_LEN..]))) {
                 Ok(shader) => {
                     if let Ok(binary) = vk.shader_object_binary(shader) {
-                        if self.save_with_spirv(&object, spirv, true, &binary).is_ok()
-                            && let Some(slots) = slots.or_else(|| catalog.bindings(dir, &object))
-                        {
-                            catalog.bind(&object, &slots);
-                        }
+                        let _ = self.save_with_spirv(&object, Some(spirv), true, &binary);
                     }
                     catalog::recovered();
                     catalog.recovered.fetch_add(1, Ordering::Relaxed);
@@ -418,19 +403,42 @@ impl ObjectStore {
     }
 
     pub(crate) fn contains_spirv(&self, spirv_key: &[u8; 32]) -> bool {
-        !SET_ASIDE.load(Ordering::Relaxed) && Self::entry_path_in(&self.spirv_root, spirv_key).is_file()
+        !SET_ASIDE.load(Ordering::Relaxed)
+            && (Self::entry_path_in(&self.spirv_root, spirv_key).is_file()
+                || Self::entry_path_in(&self.root, spirv_key).is_file())
     }
 
     pub(crate) fn save_spirv(&self, spirv_key: &[u8; 32], binary: &[u8]) -> std::io::Result<usize> {
         self.save_in(&self.spirv_root, spirv_key, binary)
     }
 
+    fn merged_input(key: &[u8; 32]) -> [u8; 32] {
+        *blake3::keyed_hash(key, b"merged").as_bytes()
+    }
+
     /// Records that the object `key` is the merged object of translation `merged` run as
     /// program `variant` ([`pengvin_shader::merge`]).
-    pub(crate) fn save_merged(&self, key: &[u8; 32], merged: &[u8; 32], variant: u32) -> std::io::Result<usize> {
+    pub(crate) fn save_merged(
+        &self,
+        key: &[u8; 32],
+        merged: &[u8; 32],
+        variant: u32,
+        proof: Option<&[u8; 32]>,
+    ) -> std::io::Result<usize> {
         let mut record = merged.to_vec();
         record.extend_from_slice(&variant.to_le_bytes());
-        self.save_in(&self.merged_root, key, &record)
+        let input = Self::merged_input(key);
+        let content = if let (Some(catalog), Some(proof)) = (&self.catalog, proof) {
+            let content = *blake3::hash(&record).as_bytes();
+            catalog.associate(&input, std::slice::from_ref(proof), &content);
+            content
+        } else {
+            receipts::exact(&input)
+        };
+        if self.content(&input) != content {
+            return Err(std::io::Error::other("merged program mapping unavailable"));
+        }
+        self.save_in(&self.merged_root, &content, &record)
     }
 
     /// The merged translation and the variant the object `key` runs as, when one was recorded.
@@ -438,7 +446,8 @@ impl ObjectStore {
         if SET_ASIDE.load(Ordering::Relaxed) {
             return None;
         }
-        let raw = std::fs::read(Self::entry_path_in(&self.merged_root, key)).ok()?;
+        let content = self.content(&Self::merged_input(key));
+        let raw = std::fs::read(Self::entry_path_in(&self.merged_root, &content)).ok()?;
         check_entry(&raw).ok()?;
         let record = raw.get(HEADER_LEN..).filter(|r| r.len() == 36)?;
         let merged: [u8; 32] = record[..32].try_into().ok()?;
@@ -496,7 +505,7 @@ impl ObjectStore {
     }
 
     pub(crate) fn save(&self, key: &[u8; 32], binary: &[u8]) -> std::io::Result<usize> {
-        self.save_in(&self.root, key, binary)
+        self.save_in(&self.root, &self.content(key), binary)
     }
 
     fn save_in(&self, dir: &Path, key: &[u8; 32], binary: &[u8]) -> std::io::Result<usize> {
@@ -663,10 +672,10 @@ impl ObjectStore {
         if Self::holds_entry(&spirv_path, &header, binary) {
             return self.adopt_spirv_entry(key, &spirv_path, &header, binary, link);
         }
-        if replace_spirv || !self.contains_spirv(spirv_key) {
+        if replace_spirv || !spirv_path.is_file() {
             return self.store_pair(key, spirv_key, &header, binary, link);
         }
-        self.store_plain(&self.root, key, &header, binary).map(drop)
+        self.store_plain(&self.root, &self.content(key), &header, binary).map(drop)
     }
 
     /// Whether the file at `path` is exactly the entry of `binary`, every byte.
@@ -694,7 +703,7 @@ impl ObjectStore {
         let tmp_path = Self::tmp_beside(&object_path)?;
         if Self::make_tmp(&tmp_path, || link(spirv_path, &tmp_path)).is_err() {
             let _ = std::fs::remove_file(&tmp_path);
-            return self.store_plain(&self.root, key, header, binary).map(drop);
+            return self.store_plain(&self.root, &self.content(key), header, binary).map(drop);
         }
         Self::rename_tmp(&tmp_path, &object_path)?;
         // Renaming a name onto another name of the same file does nothing and keeps both.
@@ -877,7 +886,7 @@ impl ObjectStoreIdentity {
     pub(super) fn with_samplers(mut self, root: &Path) -> Self {
         match std::fs::read(root.join("literal-generation")) {
             Ok(bytes) if bytes.len() == 32 => {
-                self.translator = *blake3::keyed_hash(&self.translator, &bytes).as_bytes()
+                self.bindings = *blake3::keyed_hash(&self.bindings, &bytes).as_bytes()
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             _ => forget_here(),
@@ -920,7 +929,7 @@ mod read_ahead {
         warm::listing()
     }
 
-    pub(super) fn start(root: &Path) {
+    pub(super) fn start(root: &Path, stages: std::sync::Arc<super::receipts::Stages>) {
         if STARTED.set(()).is_err() {
             return;
         }
@@ -929,7 +938,8 @@ mod read_ahead {
             let listed = listed_keys(&of);
             super::report_cache_opened(&of, || listed.len());
             let started = std::time::Instant::now();
-            let (read, bytes) = read(&of, &listed, CAP_BYTES);
+            let keys: Vec<_> = listed.iter().map(|k| stages.resolve(k)).collect();
+            let (read, bytes) = read(&of, &keys, CAP_BYTES);
             tracing::info!(listed = listed.len(), read, mb = bytes >> 20, ms = started.elapsed().as_millis() as u64, "shader objects: read ahead");
         };
         if let Err(why) = pengvin_linux::thread::spawn(pengvin_linux::thread::Class::Background, "pengvin-objects-ahead", 0, run) {
@@ -983,7 +993,7 @@ mod tests {
             device: (0x1002, 0x7550),
             shader_binary_uuid: [0x11; 16],
             shader_binary_version: 3,
-            translator: [0x22; 32],
+            bindings: [0x22; 32],
             layout: [0x33; 32],
         }
     }
@@ -1009,7 +1019,7 @@ mod tests {
         let (k, merged) = (key(0x5a, 0x01), key(0x77, 0x01));
         store.save(&k, b"radv-shader-binary-bytes").unwrap();
         store.save_spirv(&k, b"spirv-bytes").unwrap();
-        store.save_merged(&k, &merged, 3).unwrap();
+        store.save_merged(&k, &merged, 3, None).unwrap();
         let open = store.dir_names();
         for name in &open {
             age(&root.join(name), 5);
@@ -1033,7 +1043,7 @@ mod tests {
         }
         std::fs::write(root.join("v2-a-file"), b"x").unwrap();
 
-        budget::prune(root, &open, 1 << 20);
+        budget::prune(root, &open, 1 << 20, budget::Active::of(&store));
 
         for name in &open {
             assert!(root.join(name).is_dir(), "the open store's {name}");
@@ -1042,7 +1052,7 @@ mod tests {
         for (name, _, kept) in others {
             assert_eq!(root.join(name).is_dir(), kept, "{name}");
         }
-        budget::prune(root, &open, 0);
+        budget::prune(root, &open, 0, budget::Active::of(&store));
         assert!(!root.join("v2-bbbbbbbbbbbbbbbb").exists());
         assert!(store.contains(&k));
         assert!(root.join("v2-a-file").is_file());
@@ -1079,6 +1089,7 @@ mod tests {
         let (old, new, gone) = (key(1, 1), key(2, 2), key(3, 3));
         store.save(&old, &[1; 1000]).unwrap();
         store.save(&new, &[2; 10]).unwrap();
+        let [old, gone, new] = [old, gone, new].map(|key| store.content(&key));
         let one = (HEADER_LEN + 10) as u64;
         assert_eq!(read_ahead::read(store.root(), &[old, gone, new], 1), (1, one), "the cap is met by the newest");
         assert_eq!(read_ahead::read(store.root(), &[old, gone, new], 1 << 20), (2, one + (HEADER_LEN + 1000) as u64));
@@ -1098,8 +1109,8 @@ mod tests {
             // Arrange
             let member = key(0x10, k as u8);
             match extra {
-                None => store.save_merged(&member, &merged, variant).map(drop),
-                Some(extra) => store.save_in(&store.merged_root, &member, &[merged.as_slice(), &variant.to_le_bytes(), extra].concat()).map(drop),
+                None => store.save_merged(&member, &merged, variant, None).map(drop),
+                Some(extra) => store.save_in(&store.merged_root, &store.content(&ObjectStore::merged_input(&member)), &[merged.as_slice(), &variant.to_le_bytes(), extra].concat()).map(drop),
             }
             .expect("saved");
 
@@ -1112,7 +1123,7 @@ mod tests {
     }
 
     #[test]
-    fn a_translator_update_keeps_priorities_until_the_new_store_observes_the_variant() {
+    fn a_sampler_reset_keeps_priorities_until_the_new_store_observes_the_variant() {
         let (scratch, old) = fresh();
         let id = test_identity();
         let variant = key(1, 2);
@@ -1125,7 +1136,7 @@ mod tests {
 
         let other = ObjectStore::open(scratch.path().to_path_buf(), ObjectStoreIdentity { device: (0x1002, 0x73df), ..id });
         assert!(other.catalog.as_ref().unwrap().history().is_empty());
-        let new = ObjectStore::open(scratch.path().to_path_buf(), ObjectStoreIdentity { translator: [0x44; 32], ..id });
+        let new = ObjectStore::open(scratch.path().to_path_buf(), ObjectStoreIdentity { bindings: [0x44; 32], ..id });
         let catalog = new.catalog.as_ref().unwrap();
         assert_eq!(catalog.history()[&variant].waits, 80_000);
         assert!(!catalog.covered(&variant));
@@ -1135,7 +1146,7 @@ mod tests {
     }
 
     #[test]
-    fn another_identity_sees_no_object_and_only_another_translator_shares_the_spirv_entries() {
+    fn another_identity_sees_no_object_and_only_another_sampler_generation_shares_spirv() {
         let (dir, store) = fresh();
         let (k, sk) = (key(0x01, 0x02), key(0x99, 0x01));
         store.save(&k, b"driver-a").expect("save");
@@ -1146,7 +1157,7 @@ mod tests {
             ("another driver build", ObjectStoreIdentity { shader_binary_uuid: [0x44; 16], ..id }, false),
             ("another binary version", ObjectStoreIdentity { shader_binary_version: 4, ..id }, false),
             ("another layout", ObjectStoreIdentity { layout: [0x44; 32], ..id }, false),
-            ("another translator", ObjectStoreIdentity { translator: [0x44; 32], ..id }, true),
+            ("another sampler generation", ObjectStoreIdentity { bindings: [0x44; 32], ..id }, true),
         ];
         for (what, other, shares_spirv) in cases {
             let other = ObjectStore::open(dir.path().to_path_buf(), other);

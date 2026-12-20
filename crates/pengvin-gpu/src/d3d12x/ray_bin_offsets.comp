@@ -60,18 +60,44 @@ uint stride(uvec4 d) {
     return bitfieldExtract(d.y, 16, 14);
 }
 
-// The three typed views are R32_UINT. Their limits count records.
-// The counter and constants use byte offsets into the whole view.
+// The three typed views are R32_UINT. The counter and constants use byte offsets.
 Words record(uvec4 d, uint i) {
     return address(base(d) + uint64_t(i) * stride(d), 4);
 }
+
+#ifdef REBASED
+bool inRange(uvec4 d, uint i) {
+    // Indexed accesses have byte offset zero. OOB_SELECT 2 and 3 ignore the index.
+    uint mode = bitfieldExtract(d.w, 28, 2);
+    if (mode == 3) return d.z >= 4;
+    if (mode == 2) return d.z != 0;
+    if (mode == 0 && stride(d) < 4) return false;
+    return i < d.z;
+}
+
+uint loadCount(uvec4 d, uint i) {
+    uint sel = d.w & 7u;
+    // Explicit one survives an out-of-bounds load, the implicit W does not.
+    if (sel == 1) return 1;
+    if (!inRange(d, i)) return 0;
+    return sel == 4 ? record(d, i).data[0] : uint(sel == 7);
+}
+#else
+#define inRange(d, i) ((i) < (d).z)
+#endif
 
 uint bytes(uvec4 d) {
     return d.z * max(1u, stride(d));
 }
 
 uint constantAt(uvec4 d, uint offset) {
+#ifdef REBASED
+    uint64_t va = (base(d) & ~3ul) + offset;
+    uint64_t limit = uint64_t(d.z) * max(1u, stride(d));
+    return offset + 4 <= limit && va + 4 <= globals.size ? Words(globals.arena + va).data[0] : 0;
+#else
     return offset + 4 <= bytes(d) ? address(base(d) + offset, 4).data[0] : 0;
+#endif
 }
 
 uint reserve(uvec4 counter, uint jobs) {
@@ -98,6 +124,10 @@ uint jobIndex(uvec4 counter, uint bin, uint count, out uvec4 pending) {
 #ifdef PAIRED
     if (gl_SubgroupInvocationID == 31)
         halves[bin][gl_SubgroupID] = Half(end, pending.x);
+    // A short counter restarts every bin at job zero. Order the previous
+    // bin's buffer stores before either half reuses those slots.
+    if (bytes(counter) < 4u)
+        groupMemoryBarrier();
     barrier();
     if (gl_SubgroupID == 0 && gl_SubgroupInvocationID == 0)
         first[bin] = reserve(counter, halves[bin][0].total + halves[bin][1].total);
@@ -129,7 +159,7 @@ void emitJobs(uvec4 jobs, uint index, uint count, uint baseRay, uint rays, uvec4
         uint tail = subgroupShuffle(rays, owner) << 27;
         for (uint j = lane; j < jobCount; j += gl_SubgroupSize) {
             uint ray = (firstRay + 32 * j) & 0x07ffffffu;
-            if (firstJob + j < jobs.z)
+            if (inRange(jobs, firstJob + j))
                 record(jobs, firstJob + j).data[0] = ray | (j + 1 == jobCount ? tail : 0);
         }
         pending[owner / 32] &= ~(1u << (owner & 31));
@@ -162,7 +192,7 @@ void main() {
     uint offset = 0;
     for (uint bin = 0; bin < 8; ++bin) {
         uint i = tile * 8 + bin;
-        if (tile < tiles && i < offsets.z)
+        if (tile < tiles && inRange(offsets, i))
             record(offsets, i).data[0] = offset;
 #ifdef PENGVIN_GFX12
         uint rays = 0;
@@ -172,7 +202,7 @@ void main() {
             if (bins.fillW && off == 0x80000000u) rays = 0;
         }
 #else
-        uint rays = tile < tiles && i < counts.z ? record(counts, i).data[0] : 0;
+        uint rays = tile < tiles ? loadCount(counts, i) : 0;
 #endif
         uint count = (rays + 31) >> 5;
         uvec4 pending;

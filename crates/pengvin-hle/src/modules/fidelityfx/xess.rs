@@ -342,6 +342,7 @@ fn dispatch(
     ctx: &mut Context,
     d: &DispatchUpscale,
 ) -> Result<(), String> {
+    let reset = ctx.frames == 0 || d.settings[4] & 255 != 0;
     let resource = |i: usize| d.resources[i].resource.cast_const();
     if ctx.velocity != Some(d.motion_scale) {
         let [x, y] = d.motion_scale;
@@ -372,7 +373,7 @@ fn dispatch(
                 output,
                 jitter: d.jitter,
                 exposure_scale: 1.0,
-                reset: u32::from(ctx.frames == 0 || d.settings[4] & 255 != 0),
+                reset: u32::from(reset),
                 input: d.render_size,
                 ..Execute::default()
             };
@@ -381,7 +382,7 @@ fn dispatch(
                 (api.execute)(handle, cmd, &exec)
             })
         },
-        |cmd, depth, motion| super::prepare_generation(d, ctx.flags, cmd, depth, motion),
+        |cmd, depth, motion| super::prepare_generation(d, ctx.flags, reset, cmd, depth, motion),
     )?;
     if ctx.frames == 0
         || pengvin_gpu::upscaler::dispatch().provider() != pengvin_gpu::upscaler::Provider::Xess

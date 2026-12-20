@@ -1,6 +1,7 @@
 
 mod waterfall;
 mod family;
+mod gather;
 
 use crate::spirv::cfg::Cond;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -288,6 +289,8 @@ pub(crate) struct LoweringCtx<'a> {
     s83_bloom: bool,
     s49_injection: bool,
     s28_exposure: Option<[u32; 7]>,
+    gather_entry: Option<usize>,
+    gather: Option<Box<gather::Gather>>,
     lds_sink: bool,
     scratch_var: Option<u32>,
     scratch_dwords: u32,
@@ -497,8 +500,15 @@ struct ComputeProgram {
 
 impl ComputeProgram {
     fn is(&self, program: &[u8], opts: &ShaderOptions) -> bool {
-        use crate::native::{ResourceType, RootType, UsedResource};
         use sha2::Digest;
+
+        opts.variants.is_none()
+            && self.matches_abi(program, opts)
+            && sha2::Sha256::digest(program)[..] == self.sha256
+    }
+
+    fn matches_abi(&self, program: &[u8], opts: &ShaderOptions) -> bool {
+        use crate::native::{ResourceType, RootType, UsedResource};
 
         opts.target.fast_shaders
             && program.len() == self.len
@@ -514,7 +524,6 @@ impl ComputeProgram {
             && opts.entry_point == "main"
             && !opts.dispatch_threads
             && !opts.full_buffers
-            && opts.variants.is_none()
             && fast_lds_ray_nodes(&opts.target)
             && opts.table_cbvs.len() == self.cbvs.len()
             && opts.table_cbvs.iter().zip(self.cbvs).all(|(used, &(table_offset_dwords, lower_bound, slot))| {
@@ -530,7 +539,6 @@ impl ComputeProgram {
                         slot,
                     }
             })
-            && sha2::Sha256::digest(program)[..] == self.sha256
     }
 }
 
@@ -976,6 +984,8 @@ pub(crate) fn lower_program<'a>(
         lds_var: None,
         lds_dwords,
         s28_exposure: None,
+        gather_entry: None,
+        gather: None,
         s45_material: native_lanes && !nvidia_shapes && !wave_halves && is_s45_material(&plan.program, opts),
         s46_raymarch: fast_lds_wave32 && lds_dwords == 512 && S46_RAYMARCH.is(&plan.program, opts),
         s83_bloom: fast_lds_bloom && lds_dwords == 2048 && opts.wave64 && S83_BLOOM.is(&plan.program, opts),
@@ -1341,6 +1351,9 @@ pub(crate) fn lower_program<'a>(
                 ctx.emit_epilogue_return();
             }
             CfgPlan::Structured(region) => {
+                if nvidia_compute_returns {
+                    ctx.gather_entry = gather::entry(cfg, &region, &ctx.plan.program, opts);
+                }
                 let ended = match (mesh, &region) {
                     (Some(plan), Region::Seq(items)) => ctx.lower_ngg_mesh(items, plan)?,
                     _ if opts.stage == ShaderStage::Compute
@@ -3300,13 +3313,20 @@ impl<'a> LoweringCtx<'a> {
                 Some(out)
             }
             TableCbvSlot::Software { base_var, limit_var } => {
+                let read_only = self.scalar_cache_only && !self.coherent;
+                let no_fault = self.reads_cannot_fault();
+                if no_fault
+                    && let Some(cache) = &self.gather
+                    && let Some(words) = cache.load(&mut self.b, read_only, slot, imm_aligned / 4, dwords)
+                {
+                    return Some(words);
+                }
                 let u32_ty = self.b.ty_u32();
                 let u64_ty = self.b.ty_u64();
                 let bool_ty = self.b.ty_bool();
                 let zero = self.b.const_u32(0);
                 let base = self.b.load(u64_ty, base_var);
                 let valid_bytes = self.b.load(u32_ty, limit_var);
-                let read_only = self.scalar_cache_only && !self.coherent;
                 let tag = word_tag(read_only);
                 let first = if imm_aligned == 0 {
                     base
@@ -3315,7 +3335,7 @@ impl<'a> LoweringCtx<'a> {
                     self.b.emit_res(OP_I_ADD, u64_ty, &[base, delta])
                 };
 
-                if self.reads_cannot_fault() {
+                if no_fault {
                     let (arena, _) = self.b.arena_and_size();
                     let mut out = Vec::with_capacity(usize::from(dwords));
                     for k in 0..u32::from(dwords) {
@@ -5033,6 +5053,10 @@ impl<'a> LoweringCtx<'a> {
         if self.loops.is_empty() && is_s28_grid(&self.plan.program, self.opts) {
             self.preload_s28_exposure()?;
         }
+        let preload_gather = self.loops.is_empty() && self.gather_entry.is_some();
+        if preload_gather {
+            self.gather = self.gather_constants(body).map(Box::new);
+        }
         let outer_format = self.loop_format;
         self.loop_format = self.invariant_format(body);
         let outer_xor = self.loop_xor;
@@ -5058,6 +5082,9 @@ impl<'a> LoweringCtx<'a> {
         let body_res = lower_body(self);
         self.loop_xor = outer_xor;
         self.loop_format = outer_format;
+        if preload_gather {
+            self.gather = None;
+        }
         let ended = body_res?;
         if !ended {
             self.b.branch(cont);

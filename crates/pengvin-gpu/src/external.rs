@@ -9,6 +9,7 @@ use crate::object::This;
 use crate::vk::NativeImage;
 use crate::vk::ffi::*;
 
+pub mod camera;
 pub mod capture;
 mod e5b9;
 pub mod dlss;
@@ -154,6 +155,17 @@ pub struct Upscale {
     pub output: Image,
     inputs: Option<[Arc<NativeImage>; 3]>,
     output_view: VkImageView,
+}
+
+fn words<const N: usize>(at: u64) -> Option<[u32; N]> {
+    let mut data = [0u32; N];
+    let bytes = unsafe { std::slice::from_raw_parts_mut(data.as_mut_ptr().cast::<u8>(), N * 4) };
+    crate::d3d12x::crumbs::peek(at, bytes).then_some(data)
+}
+
+fn constants(table: u32, slot: u64) -> Option<u64> {
+    let [lo, hi] = words(u64::from(table) + slot * 32)?;
+    (lo != 0).then_some(u64::from(lo) | (u64::from(hi & 0xffff) << 32))
 }
 
 fn texture(resource: *const c_void) -> Result<(u64, NativeImageHandle, Arc<NativeImage>), String> {

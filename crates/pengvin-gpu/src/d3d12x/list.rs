@@ -37,7 +37,7 @@ use crate::object::{
 };
 use crate::resource::{self, PAGEABLE_IIDS};
 use crate::um::to_gpu_va;
-use crate::vk::NativeImage;
+use crate::vk::{NativeImage, VkContext};
 
 const ALLOCATOR_IIDS: [Iid; 4] = [
     guid(
@@ -493,10 +493,10 @@ fn rendering_info(
     }
 }
 
-fn clear_pass(vk: &backend::VkBackend, cmd: VkCommandBuffer, info: &VkRenderingInfo, inside: impl FnOnce()) {
-    unsafe { (vk.ctx.dev.cmd_begin_rendering)(cmd, info) };
+fn clear_pass(ctx: &VkContext, cmd: VkCommandBuffer, info: &VkRenderingInfo, inside: impl FnOnce()) {
+    unsafe { (ctx.dev.cmd_begin_rendering)(cmd, info) };
     inside();
-    unsafe { (vk.ctx.dev.cmd_end_rendering)(cmd) };
+    unsafe { (ctx.dev.cmd_end_rendering)(cmd) };
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -718,6 +718,7 @@ fn absorb_pending_clears(
 }
 
 fn begin_rendering(
+    ctx: &VkContext,
     cmd: VkCommandBuffer,
     rtvs: &[Option<BoundAttachment>],
     dsv: Option<BoundAttachment>,
@@ -727,9 +728,6 @@ fn begin_rendering(
     if rtvs.len() == 6 && crate::external::dlss::guides::enabled() {
         track_materials(rtvs, dsv);
     }
-    let Some(vk) = backend::get() else {
-        return;
-    };
     let color_count = rtvs.len().min(8);
     let mut colors = [attachment(VK_NULL_HANDLE, None); 8];
     for ((dst, att), &clear) in colors.iter_mut().zip(&rtvs[..color_count]).zip(color_clears) {
@@ -748,11 +746,12 @@ fn begin_rendering(
     if w == u32::MAX {
         // No target: the pixel program only writes memory, so the viewport and scissor alone
         // bound the pixels. The area must not cut them (see `no_target_area`).
+        let Some(vk) = backend::get() else { return };
         (w, h) = vk.no_target_area();
         layers = 1;
     }
     let info = rendering_info((w.max(1), h.max(1), layers.max(1)), &colors[..color_count], depth.as_ref(), stencil.as_ref());
-    unsafe { (vk.ctx.dev.cmd_begin_rendering)(cmd, &info) };
+    unsafe { (ctx.dev.cmd_begin_rendering)(cmd, &info) };
 }
 
 fn bind_index(cmd: VkCommandBuffer, ib: BoundIndexBuffer) {
@@ -1809,6 +1808,8 @@ impl CommandList {
     }
 
     fn flush_pending_clears(&mut self) {
+        // Packed clears already reached the native image. Only the next matching pass needs them.
+        self.pending_clears.retain(|pc| pc.att.packed4.is_none());
         if self.pending_clears.is_empty() {
             return;
         }
@@ -1816,7 +1817,7 @@ impl CommandList {
         if self.cmd == 0 {
             return;
         }
-        let Some(vk) = backend::get() else {
+        let Ok(ctx) = VkContext::global() else {
             return;
         };
         let mut rest = &clears[..];
@@ -1837,7 +1838,7 @@ impl CommandList {
                 }
             }
             let info = rendering_info((w, h, layers), &colors[..color_count], depth.as_ref(), stencil.as_ref());
-            clear_pass(vk, self.cmd, &info, || {});
+            clear_pass(ctx, self.cmd, &info, || {});
         }
     }
 
@@ -1882,15 +1883,17 @@ impl CommandList {
             if let Some(dsv) = self.dsv {
                 self.twin_to(&dsv, false);
             }
-            self.packed4_to(false);
+            self.sync_packed4(&[None; 8], |cmd, att| commands::sync_packed4(cmd, att, false));
         }
         self.rendering = false;
     }
 
-    fn packed4_to(&mut self, to_proxy: bool) {
+    fn sync_packed4(&mut self, clears: &[Option<VkClearValue>; 8], mut sync: impl FnMut(VkCommandBuffer, &BoundAttachment) -> bool) {
         let mut bound = false;
-        for att in drawn_targets(&self.rtvs[..self.rtv_count], None) {
-            bound |= commands::sync_packed4(self.cmd, &att, to_proxy);
+        for (slot, clear) in self.rtvs[..self.rtv_count].iter().zip(clears) {
+            if clear.is_none() && let Some(att) = slot.filter(BoundAttachment::drawn) {
+                bound |= sync(self.cmd, &att);
+            }
         }
         if bound {
             self.compute_clobbered();
@@ -1903,9 +1906,13 @@ impl CommandList {
             return;
         }
         self.seg_work = true;
-        if backend::get().is_none() {
+        let Some(vk) = backend::get() else {
             return;
-        }
+        };
+        self.begin_pass(vk.ctx, |cmd, att| commands::sync_packed4(cmd, att, true));
+    }
+
+    fn begin_pass(&mut self, ctx: &VkContext, unpack: impl FnMut(VkCommandBuffer, &BoundAttachment) -> bool) {
         mark_rendered_inner(&self.rtvs[..self.rtv_count], self.dsv, !self.targets_dirty_cleared);
         if super::readback::has_targets() {
             for i in 0..self.rtv_count {
@@ -1928,9 +1935,18 @@ impl CommandList {
         }
         self.before_rendering();
         // After predication closes: a false predicate must not skip the unpack's kernel (#573).
-        self.packed4_to(true);
+        self.sync_packed4(&color_clears, unpack);
         self.pass_begins(depth);
-        begin_rendering(self.cmd, &self.rtvs[..self.rtv_count], depth, &color_clears, depth_clear);
+        if self.rtv_count == 6 && crate::vk::framegen::needs_inputs()
+            && let Some(dsv) = depth
+            && let Some(z) = dsv.native
+            && let Some(motion) = self.rtvs[4].and_then(|m| m.native)
+            && motion.format == crate::vk::ffi::VK_FORMAT_R16G16_SFLOAT
+        {
+            let images = [z.image, dsv.twin.map_or(0, |t| t.image)];
+            crate::external::camera::observe(self.graphics_user[9], images, motion.image);
+        }
+        begin_rendering(ctx, self.cmd, &self.rtvs[..self.rtv_count], depth, &color_clears, depth_clear);
         self.rendering = true;
         if self.targets.stencil != 0 {
             self.dynamic_dirty |= DYN_STENCIL;
@@ -4280,6 +4296,24 @@ fn clear_rects(rect_count: u32, rects: *const [i32; 4], w: u32, h: u32) -> Vec<V
         .collect()
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum Packed4Clear {
+    Native,
+    ClearProxy,
+    UnpackAndClearProxy,
+}
+
+fn packed4_clear(full: bool, predicated: bool, color: [f32; 4]) -> Packed4Clear {
+    if !full || predicated {
+        Packed4Clear::UnpackAndClearProxy
+    } else if color.iter().all(|&c| c == 0.0 || c == 1.0) {
+        // Only endpoints are guaranteed to round identically through the RGBA8 proxy.
+        Packed4Clear::Native
+    } else {
+        Packed4Clear::ClearProxy
+    }
+}
+
 fn clear_attachment(
     l: &mut CommandList,
     att: BoundAttachment,
@@ -4291,16 +4325,17 @@ fn clear_attachment(
     if rects.is_empty() {
         return false;
     }
-    let Some(vk) = backend::get() else {
+    let Ok(ctx) = VkContext::global() else {
         return false;
     };
     l.run_batch();
     let full = matches!(rects, [r] if r.offset.x == 0 && r.offset.y == 0 && r.extent.width == att.width && r.extent.height == att.height);
     let layers = att.layer_count.max(1);
     let packed4 = att.packed4.is_some();
+    let predicated = l.has_predicate();
     let has_twin = att.shared_shadow || att.twin.is_some() || att.stencil_twin.is_some();
     let drawn = if depth { barriers::DirtyStages::DEPTH_ATT } else { barriers::DirtyStages::COLOR_ATT };
-    if full && !packed4 && !l.predicating() && att.native.is_some() && (!depth || !has_twin) {
+    if full && !packed4 && !predicated && att.native.is_some() && (!depth || !has_twin) {
         l.pause_rendering_keep_clears();
         let img = att.native.map_or(0, |n| n.image);
         if let Some(existing) = l
@@ -4332,20 +4367,39 @@ fn clear_attachment(
     l.pause_rendering();
     let need_twin_in = att.shared_shadow
         || !full
+        || predicated
         || (att.twin.is_some() && aspect & VK_IMAGE_ASPECT_DEPTH_BIT == 0)
         || (att.stencil_twin.is_some() && aspect & VK_IMAGE_ASPECT_STENCIL_BIT == 0);
     if depth && need_twin_in {
         l.twin_to(&att, true);
     }
     l.twin_same = None;
-    let predicated = packed4 && l.predicating();
     let mut packed4_bound = false;
     if packed4 {
         l.quiesce();
-        packed4_bound = commands::sync_packed4(l.cmd, &att, true);
-        if predicated {
-            l.title_work_outside();
+        let color = unsafe { value.color };
+        match packed4_clear(full, predicated, unsafe { color.float32 }) {
+            Packed4Clear::Native => 'native: {
+                let Some(native) = att.native else { break 'native };
+                let range = att.range(VK_IMAGE_ASPECT_COLOR_BIT);
+                ctx.memory_barrier(l.cmd);
+                marked(l.cmd, InternalSite::ClearColorImage, || unsafe {
+                    (ctx.dev.cmd_clear_color_image)(l.cmd, native.image, VK_IMAGE_LAYOUT_GENERAL, &color, 1, &range);
+                });
+                ctx.memory_barrier(l.cmd);
+                l.dirty_stages.mark(barriers::DirtyStages::TRANSFER);
+                // Endpoint colours survive the round trip, so LOAD_OP_CLEAR can initialise the proxy.
+                l.pending_clears.push(PendingClear { att, depth, aspect, value });
+                return true;
+            }
+            Packed4Clear::ClearProxy => {}
+            Packed4Clear::UnpackAndClearProxy => {
+                packed4_bound = commands::sync_packed4(l.cmd, &att, true);
+            }
         }
+    }
+    if predicated {
+        l.title_work_outside();
     }
     let clear = (full && !predicated).then_some((aspect, value));
     let area = (att.width, att.height, layers);
@@ -4361,7 +4415,7 @@ fn clear_attachment(
     };
     let cmd = l.cmd;
     if clear.is_some() {
-        clear_pass(vk, cmd, &info, || {});
+        clear_pass(ctx, cmd, &info, || {});
     } else {
         let cleared = VkClearAttachment {
             aspectMask: aspect,
@@ -4376,9 +4430,9 @@ fn clear_attachment(
                 layerCount: layers,
             })
             .collect();
-        clear_pass(vk, cmd, &info, || {
+        clear_pass(ctx, cmd, &info, || {
             marked(cmd, InternalSite::ClearAttachments, || unsafe {
-                (vk.ctx.dev.cmd_clear_attachments)(cmd, 1, &cleared, clear_rects.len() as u32, clear_rects.as_ptr());
+                (ctx.dev.cmd_clear_attachments)(cmd, 1, &cleared, clear_rects.len() as u32, clear_rects.as_ptr());
             });
         });
     }
@@ -5272,6 +5326,27 @@ mod shadow_tests;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn packed4_clears_preserve_untouched_texels_and_proxy_rounding() {
+        use super::{CommandList, Packed4Clear::*, commands::Predicate, packed4_clear};
+
+        let mut list = CommandList::new_boxed(0);
+        list.predicate = Predicate::new(0x1000);
+        assert!(!list.predicating());
+        let endpoints = [0.0, 1.0, -0.0, 1.0];
+        for (full, predicated, color, expected) in [
+            (true, false, endpoints, Native),
+            (true, false, [0.0, 1.0, 0.0, 0.5], ClearProxy),
+            (true, false, [0.0, 1.0, f32::NAN, 1.0], ClearProxy),
+            (true, false, [0.0, 2.0, 0.0, 1.0], ClearProxy),
+            (true, false, [-1.0, 0.0, 0.0, 1.0], ClearProxy),
+            (false, false, endpoints, UnpackAndClearProxy),
+            (true, list.has_predicate(), endpoints, UnpackAndClearProxy),
+        ] {
+            assert_eq!(packed4_clear(full, predicated, color), expected, "full={full} predicated={predicated} {color:?}");
+        }
+    }
+
     #[test]
     fn a_leading_memory_wait_keeps_previous_lists_before_the_gate() {
         use super::*;

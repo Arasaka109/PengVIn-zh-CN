@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
+use pengvin_shader::dependencies::{self, Trace};
 use pengvin_shader::spirv::family::{ComputeFamily, LinkedFamily, resolve_prefix};
 use pengvin_shader::spirv::program_id;
 use pengvin_shader::{ShaderOptions, ShaderStage};
@@ -131,12 +132,13 @@ fn build(members: &[&NativeProgram]) -> Result<Built, Why> {
         ));
     }
     let started = Instant::now();
+    let (linked, trace) = dependencies::trace(|| link(members, options));
     let LinkedFamily {
         mut words,
         table,
         literal_samplers,
         ..
-    } = link(members, options)?;
+    } = linked?;
     for literal in literal_samplers {
         let dest = words
             .get_mut(literal.word_offset)
@@ -158,7 +160,7 @@ fn build(members: &[&NativeProgram]) -> Result<Built, Why> {
             programs(members)
         )
     });
-    let stage = family_object(vk, &family.input, words, program_id(&members[0].code), started)?;
+    let stage = family_object(vk, &family.input, words, trace, program_id(&members[0].code), started)?;
     let made = stage.made;
     store_objects(vk, &[stage]).map_err(|why| {
         tracing::warn!(%why, "a compute family binary was not stored");
@@ -197,6 +199,7 @@ pub(crate) fn keep_pixel_family(
     layout: &[u8; 32],
     mut linked: LinkedFamily,
     program: u32,
+    trace: Trace,
 ) -> Result<(), Why> {
     let started = Instant::now();
     graphics_samplers(vk, &mut linked)?;
@@ -205,7 +208,7 @@ pub(crate) fn keep_pixel_family(
         .pixel_family(inputs, &words, &table, layout)
         .map_err(|error| Why::Translation(error.to_string()))?;
     drop(table);
-    let stage = family_object(vk, &family.input, words, program, started)?;
+    let stage = family_object(vk, &family.input, words, trace, program, started)?;
     store_objects(vk, &[stage])
         .map_err(|_| Why::NotStored("a pixel family binary was not stored"))?;
     vk.store_pixel_family(&family)
@@ -217,6 +220,7 @@ pub(crate) fn keep_mesh_family(
     inputs: &[StageInput],
     mut linked: LinkedFamily,
     program: u32,
+    trace: Trace,
 ) -> Result<(), Why> {
     let started = Instant::now();
     if linked.words.len() > MAX_WORDS {
@@ -228,7 +232,7 @@ pub(crate) fn keep_mesh_family(
         .mesh_family(inputs, &words, &table)
         .map_err(|error| Why::Translation(error.to_string()))?;
     drop(table);
-    let stage = family_object(vk, &family.input, words, program, started)?;
+    let stage = family_object(vk, &family.input, words, trace, program, started)?;
     store_objects(vk, &[stage])
         .map_err(|_| Why::NotStored("a mesh family binary was not stored"))?;
     vk.store_mesh_family(&family)
@@ -239,12 +243,13 @@ fn family_object(
     vk: &backend::VkBackend,
     input: &StageInput,
     words: Vec<u32>,
+    trace: Trace,
     program: u32,
     started: Instant,
 ) -> Result<MadeStage, Why> {
-    let spirv = Arc::new(Ok(words));
+    let spirv = objects::Spirv::recorded(words, trace, &[]);
     let (object, made) =
-        objects::stage(vk, input, &|key| vk.stored_object(key), &|_| None, &|| {
+        objects::stage(vk, input, &|key| vk.stored_object(key), &|key| vk.stored_object_by_spirv(key), &|| {
             Arc::clone(&spirv)
         })
         .map_err(Why::Driver)?;

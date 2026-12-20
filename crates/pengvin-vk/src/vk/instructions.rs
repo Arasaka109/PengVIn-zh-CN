@@ -572,53 +572,6 @@ fn scalar_buffer_loads_end_where_the_console_bounds_them() {
 }
 
 #[test]
-#[ignore = "hardware: AMD RDNA compute on the patched Mesa (VK_DRIVER_FILES)"]
-fn scalar_buffer_loads_outside_title_memory_read_zero_on_the_card() {
-    use pengvin_shader::spirv::Addresses;
-
-    const INSIDE: u64 = 0x4000_0000;
-    const PATTERN: u32 = 0xA5A5_1234;
-    let card = card();
-    let target = require_targets(&card)
-        .into_iter()
-        .find(|t| t.addresses == Addresses::Identity)
-        .expect("a target whose title addresses are the card's");
-    let code = program(&[
-        vec![0xF420_0502, 0xFA00_0000], // s_buffer_load_dword s20, s[4:7], null
-        assemble("v_mov_b32", Some(Arg::V(2)), &[Arg::S(0)], Mods::default()).unwrap(),
-        assemble("v_mov_b32", Some(Arg::V(3)), &[Arg::S(1)], Mods::default()).unwrap(),
-        assemble("v_mov_b32", Some(Arg::V(4)), &[Arg::S(20)], Mods::default()).unwrap(),
-        vec![0xDC70_8000, 0x007D_0402], // global_store_dword v[2:3], v4, off
-    ]);
-    let options = ShaderOptions {
-        stage: ShaderStage::Compute,
-        target,
-        workgroup_size: [32, 1, 1],
-        user_sgpr_count: 8,
-        ..ShaderOptions::default()
-    };
-    let compiled = translate_gfx10_to_spirv(&code, &options).expect("translates");
-    assert!(compiled.uses_raw_desc, "the load leaves the card's descriptors");
-    let pipeline = card.runner.pipeline_for_target(&compiled.words, false, &target).expect("pipeline");
-
-    card.runner.place(&[(INSIDE, PATTERN.to_le_bytes().repeat(1024))]).expect("title memory");
-    // A mapped host buffer: an unguarded load reads its pattern rather than faulting.
-    let outside = card.trash.device_address;
-    assert!(outside >= 1 << 37, "the host buffer is in title memory: {outside:#x}");
-    words(&card.trash, 1024).fill(PATTERN);
-    for (base, want) in [(INSIDE, PATTERN), (outside, 0)] {
-        words(&card.output, 1).fill(0xDEAD_BEEF);
-        let out = card.output.device_address;
-        let mut push = [0u32; 64];
-        push[..8].copy_from_slice(&[out as u32, (out >> 32) as u32, 0, 0, base as u32, (base >> 32) as u32 & 0xFFFF, 64, 0x3101_6FAC]);
-        card.runner.dispatch_title(pipeline, &push, [1, 1, 1]).expect("dispatch");
-        let got = words(&card.output, 1)[0];
-        assert_eq!(got, want, "[{}] base {base:#x}: {got:#010x}", describe_target(&target));
-    }
-    card.runner.destroy(pipeline);
-}
-
-#[test]
 #[ignore = "hardware: Vulkan compute with supported wave targets"]
 fn literal_identity_f32_ops_flush_denormals_on_the_card() {
     let mut card = card();

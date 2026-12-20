@@ -1,11 +1,6 @@
 pub mod dependencies;
-pub mod dxbc;
-pub mod gfx10;
 pub mod harness;
-pub mod linkage;
-pub mod merge;
-pub mod native;
-pub mod spirv;
+include!(concat!(env!("OUT_DIR"), "/translator.rs"));
 
 pub use dxbc::{Container, FourCC, Part, selected_native_part};
 pub use native::{

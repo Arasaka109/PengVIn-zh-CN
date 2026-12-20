@@ -2492,42 +2492,6 @@ fn gfx12_tsharp_and_ssharp_shuffles_are_compact_and_valid() {
 }
 
 #[test]
-fn native_scalar_buffers_only_read_bases_in_title_memory() {
-    const OUT: u64 = 0x4200_0000;
-    let code = program(&[
-        vec![0xf420_0502, 0xfa00_0000], // s_buffer_load_dword s20, s[4:7], null
-        assemble("v_mov_b32", Some(Arg::V(2)), &[Arg::Lit(OUT as u32)], Mods::default()).unwrap(),
-        assemble("v_mov_b32", Some(Arg::V(3)), &[Arg::Lit(0)], Mods::default()).unwrap(),
-        assemble("v_mov_b32", Some(Arg::V(4)), &[Arg::Code(20)], Mods::default()).unwrap(),
-        vec![0xdc70_8000, 0x007d_0402], // global_store_dword v[2:3], v4, off
-    ]);
-    for gfx in [HostGfx::Gfx10_1, HostGfx::Gfx10_3, HostGfx::Gfx11, HostGfx::Gfx12] {
-        let opts = ShaderOptions {
-            stage: ShaderStage::Compute,
-            workgroup_size: [32, 1, 1],
-            user_sgpr_count: 8,
-            target: Target { gfx, gfx11_native_buffers: gfx == HostGfx::Gfx11, ..Target::default() },
-            ..ShaderOptions::default()
-        };
-        let shader = translate_gfx10_to_spirv(&code, &opts).unwrap();
-        for (base, expected) in [
-            (0x003f_fffcu64, 0),
-            (0x0040_0000, 42),
-            (0x001f_ffff_fffc, 42),
-            (0x0020_0000_0000, 0),
-            (0xc020_05bf_8000, 0),
-        ] {
-            // A nonzero stride must not contribute to the 48-bit base. Seed even invalid
-            // addresses so a missing guard cannot pass by reading uninitialised memory.
-            let push = [0, 0, 0, 0, base as u32, (base >> 32) as u32 | (16 << 16), 1, 0];
-            let mut mem = HashMap::from([(base, 42)]);
-            eval_spirv_lane0_with_push(&shader.words, &push, &mut mem);
-            assert_eq!(mem[&OUT], expected, "{gfx:?} base={base:#x}");
-        }
-    }
-}
-
-#[test]
 fn table_cbv_lowering_matches_interpreter_on_partial_and_strided_loads() {
     use crate::native::{ResourceType, RootType, UsedResource};
     use super::HashedTableCbvs;

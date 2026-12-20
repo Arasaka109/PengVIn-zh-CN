@@ -5002,7 +5002,6 @@ impl<'a> LoweringCtx<'a> {
     }
 
     fn get_or_emit_w64_pair_sync_fn(&mut self) -> u32 {
-        crate::dependencies::record(8);
         if let Some(fn_id) = self.w64_pair_sync_fn {
             return fn_id;
         }
@@ -5466,7 +5465,6 @@ impl<'a> LoweringCtx<'a> {
         cont_live: Option<Continuation<'_>>,
         coop_loops: &mut Vec<(u32, u32, bool)>,
     ) -> Result<bool, SpirvError> {
-        crate::dependencies::record(9);
         let single = std::slice::from_ref(region);
         if region_is_coop_inlineable(region, walk.yields, 0) {
             return self.coop_inline(single, None);
@@ -5633,7 +5631,6 @@ impl<'a> LoweringCtx<'a> {
     /// With `maxPreferredMeshWorkGroupInvocations == 32`, multi-subgroup Mesh/Task workgroups run their subgroups serially between
     /// workgroup barriers: spin-waiting between warps deadlocks and non-uniform `OpControlBarrier(Workgroup)` is miscompiled.
     pub(crate) fn lower_coop_state_machine(&mut self) -> Result<(), SpirvError> {
-        crate::dependencies::record(10);
         self.cooperative_machine(None)
     }
 
@@ -6965,7 +6962,6 @@ impl<'a> LoweringCtx<'a> {
         &mut self,
         plan: &UniformW64Plan,
     ) -> Result<(), SpirvError> {
-        crate::dependencies::record(11);
         let u32_ty = self.b.ty_u32();
         let bool_ty = self.b.ty_bool();
         let ptr_wg_u32 = self.b.ty_ptr(SC_WORKGROUP, u32_ty);
@@ -7463,7 +7459,6 @@ impl<'a> LoweringCtx<'a> {
         &mut self,
         plan: &MaskedComputePlan,
     ) -> Result<(), SpirvError> {
-        crate::dependencies::record(12);
         let u32_ty = self.b.ty_u32();
         let bool_ty = self.b.ty_bool();
         let wg = self.b.const_u32(SCOPE_WORKGROUP);
@@ -7587,7 +7582,6 @@ impl<'a> LoweringCtx<'a> {
         &mut self,
         region: &Region,
     ) -> Result<bool, SpirvError> {
-        crate::dependencies::record(13);
         let block_yields = self.w64_block_yields();
         if !region_has_yield(region, &block_yields) {
             return self.lower_region(region);

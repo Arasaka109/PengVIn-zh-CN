@@ -256,11 +256,14 @@ fn choice(backend: i32, quality: i32) -> Scaling {
 }
 
 pub(super) fn running_scale(boot: &super::Boot) -> Scaling {
-    effective_scale(boot.scaling)
+    live_selection().map_or(boot.scaling, |(backend, quality)| choice(backend, quality))
 }
 
-pub(crate) fn effective_scale(boot: Scaling) -> Scaling {
-    live_selection().map_or(boot, |(backend, quality)| choice(backend, quality))
+pub(crate) fn world_mip_bias(boot: Scaling, upscaler: Upscaler, output: (u32, u32)) -> f32 {
+    let (upscaler, scaling) = live_selection().map_or((upscaler, boot), |(backend, quality)| {
+        (gpu_caps::upscaler(backend), choice(backend, quality))
+    });
+    scaling.mip_bias(upscaler, super::boot_state().map_or(output, scene_output))
 }
 
 pub(super) fn fits(capacity: Option<pengvin_game::pool_sizes::Capacity>, output: (u32, u32), scaling: Scaling) -> bool {

@@ -493,13 +493,17 @@ pub(crate) extern "win64" fn XApuConnect(
         let (sender, jobs) = mpsc::channel();
         let shared = Arc::clone(&connection.shared);
         let count = (streams - i).div_ceil(DECODERS);
-        let worker = std::thread::Builder::new()
-            .name(format!("pengvin-apu-{i}"))
-            .spawn(move || {
+        let worker = pengvin_linux::thread::spawn(
+            pengvin_linux::thread::Class::Audio,
+            &format!("pengvin-apu-{i}"),
+            0,
+            move || {
+                pengvin_gpu::topology::pin_background_worker();
                 if std::panic::catch_unwind(|| decode_streams(&shared, count, jobs)).is_err() {
                     shared.fail_decoder(i);
                 }
-            });
+            },
+        );
         let Ok(worker) = worker else {
             return E_OUTOFMEMORY;
         };

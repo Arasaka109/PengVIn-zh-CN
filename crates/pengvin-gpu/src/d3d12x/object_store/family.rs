@@ -193,7 +193,7 @@ impl Store {
         });
         identity.hash_device(&mut h);
         h.update(&driver.to_le_bytes());
-        h.update(&identity.translator);
+        h.update(&identity.bindings);
         h.update(&identity.layout);
         let domain = *h.finalize().as_bytes();
         let path = store

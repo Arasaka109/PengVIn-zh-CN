@@ -9,7 +9,7 @@ use std::sync::{Arc, mpsc};
 use crate::vk::context::{VkBufferAlloc, VkContext};
 use crate::vk::ffi::*;
 
-use super::{COLOUR, Inputs, OwnImage, Prepare, barrier, buffer_region};
+use super::{COLOUR, Generation, OwnImage, Prepare, barrier, buffer_region};
 
 const MAGIC: &[u8; 8] = b"PVFG0001";
 
@@ -25,6 +25,7 @@ pub struct FileHeader {
     pub motion_format: VkFormat,
     pub frame_count: u32,
     pub duration_ms: u32,
+    pub pq: bool,
 }
 
 impl FileHeader {
@@ -46,7 +47,7 @@ impl FileHeader {
             self.motion_format as u32,
             self.frame_count,
             self.duration_ms,
-            0,
+            u32::from(self.pq),
             0,
         ];
         for (i, v) in fields.iter().enumerate() {
@@ -71,6 +72,7 @@ impl FileHeader {
             motion_format: u(9) as VkFormat,
             frame_count: u(10),
             duration_ms: u(11),
+            pq: u(12) != 0,
         })
     }
 
@@ -109,7 +111,7 @@ impl FrameMeta {
         let v = &self.values;
         let floats = v.jitter.into_iter().chain(v.motion_scale).chain([v.near, v.far, v.fov]).map(f32::to_bits);
         let camera = v.camera.unwrap_or_default().into_iter().flatten().map(f32::to_bits);
-        let words = v.render.into_iter().chain(floats).chain([v.upscaler_flags, u32::from(v.camera.is_some())]).chain(camera);
+        let words = v.render.into_iter().chain(floats).chain([v.upscaler_flags, u32::from(v.camera.is_some())]).chain(camera).chain([u32::from(v.reset)]);
         let mut buf = [0u8; Self::SIZE];
         buf[0..8].copy_from_slice(&self.title_frame.to_le_bytes());
         for (at, word) in buf[8..].chunks_exact_mut(4).zip(words) {
@@ -138,6 +140,7 @@ impl FrameMeta {
                 fov,
                 upscaler_flags,
                 camera: has_camera.then_some(camera),
+                reset: next() != 0,
                 // Not in the capture format: what FSR frame generation alone reads.
                 frame_ms: 0.0,
                 metres: 0.0,
@@ -391,7 +394,8 @@ impl Recorder {
         }
     }
 
-    pub(super) fn record(&mut self, cmd: VkCommandBuffer, slot: usize, back: &OwnImage, inputs: &Inputs, values: Prepare, title_frame: u64) {
+    pub(super) fn record(&mut self, cmd: VkCommandBuffer, slot: usize, back: &OwnImage, generation: &Generation) {
+        let inputs = &generation.inputs;
         let rec = &mut self.recording;
         let now = crate::frame::hud().capture_toggles;
         if now != self.last_toggles {
@@ -411,11 +415,11 @@ impl Recorder {
         let header = FileHeader {
             width: back.size[0], height: back.size[1], depth_size: inputs.depth.size, motion_size: inputs.motion.size,
             color_format: back.format, depth_format: inputs.depth.format, depth_aspect: inputs.depth.aspect,
-            motion_format: inputs.motion.format, frame_count: 0, duration_ms: 0,
+            motion_format: inputs.motion.format, frame_count: 0, duration_ms: 0, pq: generation.pq,
         };
         let (cb, db) = (header.color_bytes(), header.depth_bytes());
         let total = cb + db + header.motion_bytes();
-        let meta = FrameMeta { title_frame, values };
+        let meta = FrameMeta { title_frame: generation.title_frame, values: generation.values };
         let Some(frame) = rec.next(header, meta.to_bytes(), total, 64, |h, frame_count, duration_ms| {
             FileHeader { frame_count, duration_ms, ..h }.to_bytes()
         }) else { return };

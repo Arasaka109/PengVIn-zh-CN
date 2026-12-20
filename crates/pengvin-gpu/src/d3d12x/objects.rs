@@ -427,12 +427,42 @@ pub(super) fn family_stage(
     }).ok()
 }
 
+pub(crate) struct Spirv {
+    pub words: Result<Vec<u32>, String>,
+    pub proofs: smallvec::SmallVec<[[u8; 32]; 1]>,
+}
+
+impl Spirv {
+    pub(super) fn plain(words: Result<Vec<u32>, String>) -> Arc<Self> {
+        Arc::new(Self { words, proofs: Default::default() })
+    }
+
+    pub(super) fn recorded(
+        words: Vec<u32>,
+        trace: pengvin_shader::dependencies::Trace,
+        parents: &[Arc<Self>],
+    ) -> Arc<Self> {
+        let mut module = Self { words: Ok(words), proofs: Default::default() };
+        if parents.iter().all(|parent| !parent.proofs.is_empty())
+            && let Some(vk) = backend::initialized()
+            && vk.keeps_objects()
+            && let Some(proof) = vk.object_store.catalog.as_ref().and_then(|c| c.retain(&trace))
+        {
+            module.proofs.push(proof);
+            for parent in parents {
+                module.proofs.extend_from_slice(&parent.proofs);
+            }
+        }
+        Arc::new(module)
+    }
+}
+
 pub(crate) fn stage(
     maker: &dyn Maker,
     input: &StageInput,
     stored: &dyn Fn(&[u8; 32]) -> Option<Vec<u8>>,
     stored_spirv: &dyn Fn(&[u8; 32]) -> Option<Vec<u8>>,
-    translate: &dyn Fn() -> Arc<Result<Vec<u32>, String>>,
+    translate: &dyn Fn() -> Arc<Spirv>,
 ) -> Result<(Arc<StageObject>, Made), String> {
     staged(Registry::global(), maker, input, stored, stored_spirv, translate, &warm::asked)
 }
@@ -445,7 +475,7 @@ fn staged(
     input: &StageInput,
     stored: &dyn Fn(&[u8; 32]) -> Option<Vec<u8>>,
     stored_spirv: &dyn Fn(&[u8; 32]) -> Option<Vec<u8>>,
-    translate: &dyn Fn() -> Arc<Result<Vec<u32>, String>>,
+    translate: &dyn Fn() -> Arc<Spirv>,
     asked: &dyn Fn(&StageInput, &Arc<StageObject>),
 ) -> Result<(Arc<StageObject>, Made), String> {
     let made = stage_in(registry, maker, input, stored, stored_spirv, translate, Asker::Title);
@@ -476,7 +506,7 @@ fn stage_in(
     input: &StageInput,
     stored: &dyn Fn(&[u8; 32]) -> Option<Vec<u8>>,
     stored_spirv: &dyn Fn(&[u8; 32]) -> Option<Vec<u8>>,
-    translate: &dyn Fn() -> Arc<Result<Vec<u32>, String>>,
+    translate: &dyn Fn() -> Arc<Spirv>,
     asker: Asker,
 ) -> Result<(Arc<StageObject>, Made), String> {
     use pengvin_core::measurement::instruments::timed;
@@ -500,22 +530,12 @@ fn stage_in(
             }
         }
         let vk = maker.device().filter(|vk| vk.keeps_objects());
-        if let Some(vk) = vk
-            && let Some(shader) = vk.object_store.recover(vk, input, None)
-        {
-            *unstored = !vk.object_is_stored(&key);
-            return Ok((registry.compiled(shader, None), Made::Binary));
-        }
         let spirv = timed("shader.translate_ns", translate);
-        let words = (*spirv).as_ref().map_err(String::clone)?;
-        if let Some(catalog) = vk
-            .filter(|vk| vk.ctx.host().descriptors() == crate::vk::host::Descriptors::Indexed)
-            .and_then(|vk| vk.object_store.catalog.as_ref())
-            && let Some(slots) = super::pipeline::bindings(&input.translation, &spirv)
-        {
-            catalog.bind(&key, &slots);
-        }
+        let words = spirv.words.as_ref().map_err(String::clone)?;
         let spirv_key = input.spirv_key(words);
+        if let Some(catalog) = vk.and_then(|vk| vk.object_store.catalog.as_ref()) {
+            catalog.associate(&key, &spirv.proofs, &spirv_key);
+        }
         let made = registry.compiled.get_or_make(spirv_key, registry, || {
             let claim = vk.and_then(|vk| vk.object_store.catalog.as_ref())
                 .and_then(|catalog| catalog.claim("driver", &spirv_key));
@@ -530,7 +550,7 @@ fn stage_in(
                 }
             }
             if let Some(vk) = vk
-                && let Some(shader) = vk.object_store.recover(vk, input, Some(&spirv_key))
+                && let Some(shader) = vk.object_store.recover(vk, input, &spirv_key)
             {
                 *unstored = !vk.object_is_stored(&key);
                 return Ok((registry.compiled(shader, Some(spirv_key)), Made::DeltaBinary));
@@ -582,7 +602,7 @@ pub(crate) fn internal_compute(vk: &backend::VkBackend, words: &[u32]) -> Result
         subgroups,
     };
     // Not through `stage`: an object of ours has no stored binary, so it is not listed for the warm-up.
-    let (object, _) = stage_in(Registry::global(), vk, &input, &|_| None, &|_| None, &|| Arc::new(Ok(words.to_vec())), Asker::Title)?;
+    let (object, _) = stage_in(Registry::global(), vk, &input, &|_| None, &|_| None, &|| Spirv::plain(Ok(words.to_vec())), Asker::Title)?;
     Bound::compute(object).map(Arc::new)
 }
 
@@ -873,8 +893,8 @@ mod tests {
         StageInput { translation: [translation; 32], stage, link: link(next_stage, 0), subgroups: StageSubgroups::default() }
     }
 
-    fn spirv() -> Arc<Result<Vec<u32>, String>> {
-        Arc::new(Ok(vec![0x0723_0203, 1, 2]))
+    fn spirv() -> Arc<Spirv> {
+        Spirv::plain(Ok(vec![0x0723_0203, 1, 2]))
     }
 
     #[test]
@@ -972,7 +992,7 @@ mod tests {
                     registry.await_waiting(1);
                     Some(vec![1; 16])
                 };
-                stage_in(&registry, &fake, &input, &stored, &none, &|| Arc::new(Err(String::new())), Asker::WarmUp)
+                stage_in(&registry, &fake, &input, &stored, &none, &|| Spirv::plain(Err(String::new())), Asker::WarmUp)
             });
             ready.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
             let title = stage_in(&registry, &fake, &input, &none, &none, &spirv, Asker::Title).unwrap();

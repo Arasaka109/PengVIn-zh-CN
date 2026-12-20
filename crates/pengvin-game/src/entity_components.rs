@@ -7,6 +7,11 @@ const INACTIVE: Site = Site {
     what: "an entity's inactive component test",
     bytes: &[0xf6, 0x40, 0x20, 1, 0x0f, 0x94, 0xc0],
 };
+const WRITHE: Site = Site {
+    at: 0x44f_41a4,
+    what: "a ped's writhing state",
+    bytes: &[0x8a, 0x80, 0x5d, 0x0e, 0, 0, 0x24, 0x40, 0xc0, 0xe8, 6],
+};
 const INHERIT: Site = Site {
     at: 0x8_f25b,
     what: "an entity's source for inherited opacity",
@@ -20,9 +25,9 @@ const LOCAL: Site = Site {
     bytes: &[0x48, 0x85, 0xf6, 0x0f, 0x84, 0xec, 0, 0, 0],
 };
 
-fn inactive() -> Vec<u8> {
-    let mut code = vec![0x48, 0x85, 0xc0, 0x74, 4];
-    code.extend(INACTIVE.bytes);
+fn component_test(site: &Site, read_len: u8) -> Vec<u8> {
+    let mut code = vec![0x48, 0x85, 0xc0, 0x74, read_len];
+    code.extend(site.bytes);
     code.push(0xc3);
     code
 }
@@ -41,14 +46,21 @@ fn opacity(base: usize) -> Vec<u8> {
 }
 
 pub unsafe fn install(base: usize, size: usize) {
-    for site in [&INACTIVE, &INHERIT, &LOCAL] {
+    for (site, read_len) in [(&INACTIVE, 4), (&WRITHE, 6)] {
+        if unsafe { matches(base, size, site) } != Patched::Done {
+            tracing::warn!(what = site.what, "entity components: the title's instructions were not recognized");
+            continue;
+        }
+        let code = component_test(site, read_len);
+        if let Err(error) = unsafe { detour::call_stub(base + site.at, site.bytes, &code) } {
+            tracing::warn!(?error, what = site.what, "entity components: could not check for a missing component");
+        }
+    }
+    for site in [&INHERIT, &LOCAL] {
         if unsafe { matches(base, size, site) } != Patched::Done {
             tracing::warn!(what = site.what, "entity components: the title's instructions were not recognized");
             return;
         }
-    }
-    if let Err(error) = unsafe { detour::call_stub(base + INACTIVE.at, INACTIVE.bytes, &inactive()) } {
-        tracing::warn!(?error, "entity components: could not check for a missing component");
     }
     if let Err(error) = unsafe { detour::jump_stub(base + INHERIT.at, INHERIT.bytes, &opacity(base)) } {
         tracing::warn!(?error, "entity components: could not check for a missing opacity source");

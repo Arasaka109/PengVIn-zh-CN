@@ -174,8 +174,10 @@ pub fn set_table_drain(drain: fn(), issued: fn() -> u64) {
 
 pub type TableCopyHold = fn(u64, &mut dyn FnMut() -> Option<bool>) -> Option<bool>;
 
-pub fn set_table_copy_hold(hold: TableCopyHold) {
-    d3d12x::slot_map::set_table_copy_hold(hold);
+pub type TableCopyBatch = fn(&mut dyn FnMut());
+
+pub fn set_table_copy_hold(hold: TableCopyHold, batch: TableCopyBatch) {
+    d3d12x::slot_map::set_table_copy_hold(hold, batch);
 }
 
 /// A table scan over a pool: its start and end, what marks a write and what ends the scan.

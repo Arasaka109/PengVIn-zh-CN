@@ -25,6 +25,28 @@ pub struct NativeLoadedImage {
 }
 
 impl NativeLoadedImage {
+    pub fn promote_code_pages(&self) {
+        use object::pe::{IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_WRITE};
+        const LARGE_PAGE: usize = 2 << 20;
+        let mask = (IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_WRITE).0;
+        for section in &self.info.sections {
+            if section.characteristics & mask != IMAGE_SCN_MEM_EXECUTE.0 {
+                continue;
+            }
+            let offset = section.rva as usize;
+            let bytes = section.file_size.min(section.virtual_size) as usize;
+            if offset + bytes > self.size_of_image {
+                continue;
+            }
+            let at = self.reservation.0 + offset;
+            let start = at.next_multiple_of(LARGE_PAGE);
+            let end = (at + bytes) / LARGE_PAGE * LARGE_PAGE;
+            if start < end {
+                unsafe { libc::madvise(start as *mut c_void, end - start, libc::MADV_COLLAPSE) };
+            }
+        }
+    }
+
     fn export(&self, symbol: &ImportSymbol) -> Option<Result<usize, String>> {
         let found = self.info.exports.iter().find(|e| match symbol {
             ImportSymbol::Name { name, .. } => e.name.as_deref() == Some(name.as_str()),

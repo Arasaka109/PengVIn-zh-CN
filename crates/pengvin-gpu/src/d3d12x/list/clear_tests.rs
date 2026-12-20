@@ -129,6 +129,60 @@ fn one_clear_pass_holds_only_targets_of_one_shape_each_image_once() {
 }
 
 #[test]
+fn packed4_reuses_only_an_uninterrupted_native_clear() {
+    use super::{textures::{PACKED4_DXGI, Packed4Target}, whole_rect};
+    use crate::vk::VkContext;
+
+    let ctx = VkContext::global().unwrap();
+    let runner = Runner::new(ctx).unwrap();
+    let native = runner.written(NativeImageDesc::tex2d(PACKED4_DXGI, 2, 1, 1), &[0; 4]).unwrap();
+    let proxy = runner.written(NativeImageDesc::render_target(28, 2, 1), &[0; 8]).unwrap();
+    let range = VkImageSubresourceRange::whole(VK_IMAGE_ASPECT_COLOR_BIT, 1, 1);
+    let format = proxy.format_info.vk_format;
+    let view = proxy.create_custom_view(VK_IMAGE_VIEW_TYPE_2D, format, VkComponentMapping::default(), range).unwrap();
+    let att = BoundAttachment {
+        native: Some(handle(&native)),
+        dxgi_format: PACKED4_DXGI,
+        packed4: Some(Packed4Target { proxy: handle(&proxy), view, format, scratch: 0, scratch_va: 0, packed_at: 0 }),
+        ..target(view, 0, 2, 1, 1, 1)
+    };
+
+    for interrupted in [false, true] {
+        let mut unpack_requested = false;
+        ctx.submit_one_shot(ctx.graphics_queue(), |cmd| {
+            let mut list = CommandList::new_boxed(0);
+            list.cmd = cmd;
+            list.rtvs[1] = Some(att);
+            list.rtv_count = 2;
+            let value = colour(att, if interrupted { RED } else { GREEN }).value;
+            assert!(clear_attachment(&mut list, att, false, VK_IMAGE_ASPECT_COLOR_BIT, value, &[whole_rect(2, 1)]));
+            if interrupted {
+                // Give each image a distinct colour so replaying the red clear on either is visible.
+                let blue = VkClearColorValue { float32: BLUE };
+                unsafe { (ctx.dev.cmd_clear_color_image)(cmd, native.image, VK_IMAGE_LAYOUT_GENERAL, &blue, 1, &range) };
+                ctx.memory_barrier(cmd);
+                list.barrier_point();
+            }
+
+            // Leave the proxy untouched on LOAD so a stray flush remains visible.
+            list.begin_pass(ctx, |_, _| {
+                unpack_requested = true;
+                false
+            });
+            unsafe { (ctx.dev.cmd_end_rendering)(cmd) };
+            ctx.memory_barrier(cmd);
+            Ok(())
+        }).unwrap();
+
+        assert_eq!(unpack_requested, interrupted);
+        let packed = if interrupted { 0xf00fu16 } else { 0xf0f0 };
+        assert_eq!(runner.read_image(&native).unwrap(), packed.to_le_bytes().repeat(2));
+        assert_eq!(runner.read_image(&proxy).unwrap(), texel(GREEN).to_le_bytes().repeat(2));
+    }
+    unsafe { (ctx.dev.destroy_image_view)(ctx.device, view, std::ptr::null()) };
+}
+
+#[test]
 #[ignore = "hardware: RADV with the backend's device extensions and glslangValidator"]
 fn deferred_clears_land_before_the_compute_and_the_pass_recorded_after_them() {
     let vk = backend::get().expect("D3D12 backend");
