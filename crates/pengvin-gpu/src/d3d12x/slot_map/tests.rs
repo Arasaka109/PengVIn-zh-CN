@@ -209,6 +209,74 @@ fn clamped_views_follow_their_own_slots_when_a_finer_mip_arrives() {
     assert_eq!(take_view(&mut held, &fine, promoted).as_slice(), [held_slot(b, fine, promoted)]);
 }
 
+/// The title's table writers store into a slot without the shard's lock. A rewrite that has
+/// compared the slot and not yet stored must not write over such a store: once both are done the
+/// slot holds the title's words, whichever came first. Each round the slot is given a streamed
+/// view, then it is rewritten (to a new view, or cleared) while a title thread copies a constant
+/// buffer view into it through its table writer's stub, at a delay that sweeps over the rewrite.
+#[test]
+fn a_rewrite_does_not_write_over_a_title_copy_made_without_the_lock() {
+    use std::sync::atomic::{AtomicBool, AtomicU64};
+    use std::time::{Duration, Instant};
+
+    let m = SlotMap::new();
+    m.table_copy_hold.set(pengvin_game::table_copies::try_rewrite).unwrap();
+    let h = handle_image(HANDLE_IMAGE | 0x1260_0031);
+    let old = [0x4e06_0031, 0x4e06_1031, 0x4e06_2031, 0x9000_0041, 1, 2, 3, 4];
+    let new = [0x4e06_0032, 0x4e06_1032, 0x4e06_2032, 0x9000_0041, 1, 2, 3, 4];
+    // A constant buffer view as `encode_cbv_vsharp` writes it.
+    let cbv = [0x05b0_1000u32, 0x0010_0000, 0x40, 0x0002_403c, 0, 0, 0, 0];
+    view_written(&old, 0x6_4000, 0, h);
+    let mut mem = vec![AlignedSlot([0u32; 8]); 64];
+    let base = mem.as_mut_ptr() as u64;
+    heap(&m, base, 64 * 32);
+    let at = base as *mut [u32; 8];
+    let (go, done, stop) = (AtomicU64::new(0), AtomicU64::new(0), AtomicBool::new(false));
+    let (mut rounds, mut stored, mut lost) = (0u64, 0u64, 0u64);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let title = pengvin_game::table_copies::testing::TitleCopier::enter();
+            let mut seen = 0;
+            while !stop.load(Ordering::Acquire) {
+                let round = go.load(Ordering::Acquire);
+                if round == seen {
+                    std::hint::spin_loop();
+                    continue;
+                }
+                seen = round;
+                for _ in 0..round % 4096 {
+                    std::hint::spin_loop();
+                }
+                // SAFETY: `base` is the test's heap, alive for the scope.
+                unsafe { title.copy(base as *mut [u32; 8], &raw const cbv) };
+                done.store(round, Ordering::Release);
+            }
+        });
+        let begun = Instant::now();
+        while begun.elapsed() < Duration::from_secs(2) {
+            rounds += 1;
+            // A rewrite to a new view and the clear of a view let go, in turn.
+            let (words, now) = if rounds.is_multiple_of(2) { (new, Some((slot(0x6_4000, h, 0), 0))) } else { ([0; 8], None) };
+            // SAFETY (all three): `at` is the test's heap, alive for the scope.
+            assert!(m.publish_view_impl(base, 0x6_4000, 0, h, || unsafe { at.write_volatile(old) }));
+            go.store(rounds, Ordering::Release);
+            stored += u64::from(m.rewrite_impl(&held_slot(base, old, 0), h, now, || {
+                unsafe { at.write_volatile(words) };
+                true
+            }));
+            while done.load(Ordering::Acquire) != rounds {
+                std::hint::spin_loop();
+            }
+            lost += u64::from(unsafe { at.read_volatile() } != cbv);
+        }
+        stop.store(true, Ordering::Release);
+    });
+    m.heap_gone_impl(base);
+    forget(&[h]);
+    assert!(stored != 0, "no rewrite stored in {rounds} rounds: nothing was raced");
+    assert_eq!(lost, 0, "of {rounds} rounds ({stored} rewritten): the title's constant buffer view did not stay in the slot");
+}
+
 #[test]
 fn a_holder_is_rewritten_only_while_it_holds_the_old_view() {
     let m = SlotMap::new();

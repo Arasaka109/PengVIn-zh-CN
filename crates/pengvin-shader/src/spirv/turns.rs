@@ -17,10 +17,11 @@ fn ds_split(v: f64) -> (f32, f32) {
 /// Taylor coefficients for `cos(2*pi*s)` and `sin(2*pi*s) / s` on `s in [0, 1/8]`,
 /// split into double-single `(hi, lo)` pairs (zero `f64`, zero `u64`, zero 128-bit integer ops).
 ///
-/// Relies on single-rounded `GLSL.std.450 Fma` (NVIDIA FFMA / AMD V_FMA_F32) and f32 RNE; stays
-/// within `<= 1 ULP` of `turns_fixed` across all normal f32 angles (363 reduced args in `(0, 1/8]`
-/// differ by 1 ULP from `turns_fixed`), and rounds `TURNS_HALF` results to exact `f16` RNE inside
-/// the helper so callers under 16-bit `RoundingModeRTZ` convert losslessly.
+/// Relies on single-rounded `GLSL.std.450 Fma` (NVIDIA FFMA / AMD V_FMA_F32) and f32 RNE.
+/// Stays within 1 ULP of `turns_fixed` across all normal f32 angles. In `(0, 1/8]`,
+/// 362 reduced arguments differ by 1 ULP (65 sine, 297 cosine).
+/// The helper rounds `TURNS_HALF` results to `f16` RNE so callers under 16-bit
+/// `RoundingModeRTZ` convert losslessly.
 fn turns_ds_coeffs() -> ([(f32, f32); 7], [(f32, f32); 7]) {
     let tau = std::f64::consts::TAU;
     let mut fact = 1.0f64;
@@ -65,38 +66,11 @@ impl Emit<'_> {
     fn fma(&mut self, a: u32, b: u32, c: u32) -> u32 {
         self.b.glsl(self.f32_ty, GLSL_FMA, &[a, b, c])
     }
-    fn two_sum(&mut self, a: u32, b: u32) -> (u32, u32) {
-        let s = self.fop(OP_F_ADD, a, b);
-        let v = self.fop(OP_F_SUB, s, a);
-        let sv = self.fop(OP_F_SUB, s, v);
-        let ea = self.fop(OP_F_SUB, a, sv);
-        let eb = self.fop(OP_F_SUB, b, v);
-        let e = self.fop(OP_F_ADD, ea, eb);
-        (s, e)
-    }
-    fn fast_two_sum(&mut self, a: u32, b: u32) -> (u32, u32) {
-        let s = self.fop(OP_F_ADD, a, b);
-        let sa = self.fop(OP_F_SUB, s, a);
-        let e = self.fop(OP_F_SUB, b, sa);
-        (s, e)
-    }
     fn two_prod(&mut self, a: u32, b: u32) -> (u32, u32) {
         let p = self.fop(OP_F_MUL, a, b);
         let np = self.b.emit_res(OP_F_NEGATE, self.f32_ty, &[p]);
         let e = self.fma(a, b, np);
         (p, e)
-    }
-    fn ds_mul(&mut self, a: (u32, u32), b: (u32, u32)) -> (u32, u32) {
-        let (p, e) = self.two_prod(a.0, b.0);
-        let e = self.fma(a.1, b.0, e);
-        let e = self.fma(a.0, b.1, e);
-        self.fast_two_sum(p, e)
-    }
-    fn ds_add(&mut self, a: (u32, u32), b: (u32, u32)) -> (u32, u32) {
-        let (s, e) = self.two_sum(a.0, b.0);
-        let e = self.fop(OP_F_ADD, e, a.1);
-        let e = self.fop(OP_F_ADD, e, b.1);
-        self.fast_two_sum(s, e)
     }
     fn pick_f(&mut self, cond: u32, a: f32, b: f32) -> u32 {
         let ca = self.b.const_f32(a);
@@ -138,7 +112,7 @@ impl Emit<'_> {
 
         // For tiny angles (< 2^-27), n^2 < 2^-54 so higher Taylor terms cannot affect f32
         // rounding (even at double-single precision) and squaring n directly would produce
-        // subnormal intermediates in two_prod / ds_mul. Zero the squaring operand before two_prod
+        // subnormal intermediates in the polynomial. Zero the squaring operand before two_prod
         // and scale s up by 2^56 during the final product so every intermediate stays strictly
         // normal (or exact zero) across all f32 exponents.
         let tiny_cut = self.b.const_f32_bits(0x3200_0000); // 2^-27
@@ -151,24 +125,33 @@ impl Emit<'_> {
         let u = self.two_prod(u_arg, u_arg);
 
         let (cos_c, sin_c) = turns_ds_coeffs();
-        let mut pf = self.pick_f(use_cos, cos_c[6].0, sin_c[6].0);
+        let mut q = self.pick_f(use_cos, cos_c[6].0, sin_c[6].0);
         for k in (3..=5).rev() {
             let ck = self.pick_f(use_cos, cos_c[k].0, sin_c[k].0);
-            pf = self.fma(pf, u.0, ck);
-        }
-        let mut q = (pf, fzero);
-        for k in (0..=2).rev() {
-            let ck = (
-                self.pick_f(use_cos, cos_c[k].0, sin_c[k].0),
-                self.pick_f(use_cos, cos_c[k].1, sin_c[k].1),
-            );
-            let qu = self.ds_mul(q, u);
-            q = self.ds_add(qu, ck);
+            q = self.fma(q, u.0, ck);
         }
 
-        let cos_val = self.fop(OP_F_ADD, q.0, q.1);
-        let (sp, sep) = self.two_prod(s_scaled, q.0);
-        let slo = self.fma(s_scaled, q.1, sep);
+        // The coefficients alternate and |c[k+1]/c[k]| <= 20. With u <= 1/64,
+        // |q * u.0| <= 20/64 * |hi| and the signs oppose, so hi - sum is exact
+        // by Sterbenz's lemma. Two FMAs recover the residual of the fused sum
+        // and fold in the low part of u.
+        let mut error: Option<u32> = None;
+        for k in (0..=2).rev() {
+            let hi = self.pick_f(use_cos, cos_c[k].0, sin_c[k].0);
+            let lo = self.pick_f(use_cos, cos_c[k].1, sin_c[k].1);
+            let sum = self.fma(q, u.0, hi);
+            let diff = self.fop(OP_F_SUB, hi, sum);
+            let residual = self.fma(q, u.0, diff);
+            let residual = self.fma(q, u.1, residual);
+            let local = self.fop(OP_F_ADD, residual, lo);
+            error = Some(error.map_or(local, |prev| self.fma(prev, u.0, local)));
+            q = sum;
+        }
+        let error = error.expect("three compensated Horner steps");
+
+        let cos_val = self.fop(OP_F_ADD, q, error);
+        let (sp, sep) = self.two_prod(s_scaled, q);
+        let slo = self.fma(s_scaled, error, sep);
         let sin_raw = self.fop(OP_F_ADD, sp, slo);
         let sin_dn = self.fop(OP_F_MUL, sin_raw, scale_dn);
         let sin_val = self.b.select(f32_ty, small, sin_dn, sin_raw);

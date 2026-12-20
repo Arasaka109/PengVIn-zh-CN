@@ -727,11 +727,14 @@ pub fn last(last: &Last) -> LastRun {
         Outcome::DeviceLost => match last.cause {
             Some(record::Cause::GpuMemoryRebarOff) => "GPU out of memory: Resizable BAR off".to_owned(),
             Some(record::Cause::GpuMemory) => "GPU out of memory".to_owned(),
-            Some(record::Cause::SystemMemory) | None => "GPU device lost".to_owned(),
+            _ => "GPU device lost".to_owned(),
         },
         Outcome::Killed => "Stopped".to_owned(),
         Outcome::Interrupted => "Interrupted".to_owned(),
-        Outcome::Failed => format!("Failed (exit {})", last.exit_code),
+        Outcome::Failed => match last.cause {
+            Some(cause @ record::Cause::Display(_)) => cause.said(),
+            _ => format!("Failed (exit {})", last.exit_code),
+        },
     };
     let started: String = last.started.replace('T', " ").chars().take(16).collect();
     let mut detail = vec![outcome];

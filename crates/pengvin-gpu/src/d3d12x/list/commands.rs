@@ -1003,10 +1003,9 @@ impl CommandList {
         let (true, Some(vk)) = (self.cmd != 0, backend::get()) else {
             return false;
         };
-        let next = allocator(self.allocator).map_or(0, |a| a.acquire_cmd());
-        if next == 0 {
+        let Some(next) = self.continuation(vk) else {
             return false;
-        }
+        };
         self.pause_rendering();
         self.quiesce();
         self.seg_work = true;
@@ -1058,7 +1057,7 @@ impl CommandList {
             streams.run(cmd, vk);
             self.stream_rows.recycle(streams.draws, vk.rdna1() && crate::settings::settings().rdna1_reuse_batches);
         }
-        vk.end_command_buffer(cmd);
+        self.record_result(vk.try_end_command_buffer(cmd));
         crate::d3d12x::sync::closed(cmd);
         batch.records.clear();
         self.spare_records = batch.records;

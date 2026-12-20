@@ -246,6 +246,10 @@ pub(crate) fn set_table_drain(drain: fn(), issued: fn() -> u64) {
     let _ = TABLE_DRAIN.set((drain, issued));
 }
 
+pub(crate) fn set_table_copy_hold(hold: crate::TableCopyHold) {
+    let _ = map().table_copy_hold.set(hold);
+}
+
 fn issued() -> Option<u64> {
     let (_, issued) = TABLE_DRAIN.get()?;
     std::sync::atomic::fence(Ordering::SeqCst);
@@ -1271,6 +1275,7 @@ struct Tallies {
 
 struct SlotMap {
     region_shift: u32,
+    table_copy_hold: OnceLock<crate::TableCopyHold>,
     meta: Mutex<Meta>,
     slots: Box<[Padded<ShardCell>; SHARDS]>,
     handles: Box<[Padded<RwLock<FastMap<u64, u64>>>; SHARDS]>,
@@ -1310,6 +1315,7 @@ impl SlotMap {
         let floor_lowered = Arc::new(AtomicBool::new(false));
         Box::new(Self {
             region_shift: if spread { 12 } else { 15 },
+            table_copy_hold: OnceLock::new(),
             meta: Mutex::new(Meta::default()),
             slots: Box::new(std::array::from_fn(|shard| {
                 Padded(ShardCell {
@@ -1529,24 +1535,31 @@ impl SlotMap {
         old: &HeldSlot,
         id: u64,
         now: Option<(Slot, VkImageView)>,
-        store: impl FnOnce() -> bool,
+        mut store: impl FnMut() -> bool,
     ) -> bool {
         let at = old.at;
         let s = self.slot_shard(at);
         let mut shard = self.lock_slot(s);
-        if shard.get(at).is_none_or(|slot| slot.image != id) {
+        if shard.get(at).is_none_or(|slot| slot.image != id) || shard.view(at) != old.view {
             return false;
         }
-        let Some(words) = peek_words(at) else {
-            shard.unsure_of(at);
-            return false;
+        let mut replace = || {
+            if peek_words(at)? != old.words {
+                return Some(false);
+            }
+            store().then_some(true)
         };
-        if words != old.words || shard.view(at) != old.view {
-            return false;
-        }
-        if !store() {
-            shard.unsure_of(at);
-            return false;
+        let wrote = match self.table_copy_hold.get() {
+            Some(hold) => hold(at, &mut replace),
+            None => replace(),
+        };
+        match wrote {
+            Some(true) => {}
+            Some(false) => return false,
+            None => {
+                shard.unsure_of(at);
+                return false;
+            }
         }
         let in_heap = shard.in_heap(at);
         let mut counts = Counts::default();
@@ -2541,12 +2554,11 @@ pub(crate) fn publish_handle_view(
 
 /// Under the shard lock check both the words and the view we read. The title
 /// can have copied a different view there since. A refused store marks it unknown.
-/// The title's table writers store without our lock, so a store of theirs between the compare and `store` is overwritten (not seen in any run; the bound checker reports such a slot).
 pub(crate) fn rewrite_handle_slot(
     old: &HeldSlot,
     now: Option<HandleSlot>,
     handle: u64,
-    store: impl FnOnce() -> bool,
+    store: impl FnMut() -> bool,
 ) -> bool {
     let now = now.map(|slot| (slot.record(handle), slot.view));
     map().rewrite_impl(old, handle_image(handle), now, store)

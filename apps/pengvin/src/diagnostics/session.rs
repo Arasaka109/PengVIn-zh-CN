@@ -1,10 +1,11 @@
 use std::os::fd::RawFd;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use pengvin_core::diagnostics::{
-    Envelope, Environment, Outcome, Payload, PerformanceReport, SCHEMA, Stability, gpu::Title,
+    Envelope, Environment, Outcome, Payload, PerformanceReport, SCHEMA, Stability, StartupStep, gpu::Title,
     perf::Performance,
 };
 use serde::{Deserialize, Serialize};
@@ -58,6 +59,7 @@ struct Logs {
     environment: Arc<Mutex<Environment>>,
     pending: Arc<Mutex<Vec<marker::Mark>>>,
     started: Instant,
+    elapsed: Option<Duration>,
     shaders_ms: Option<u32>,
 }
 
@@ -78,6 +80,7 @@ fn stability(outcome: Outcome) -> Stability {
         duration_secs: 0,
         shaders_ms: None,
         startup_ms: None,
+        startup_step: None,
         first_frame_ms: None,
         exit_code: None,
         signal: None,
@@ -168,7 +171,7 @@ impl Logs {
 
     fn stability(&self, mut report: Stability, complete: bool) {
         if let Some(id) = &self.stability {
-            report.duration_secs = self.started.elapsed().as_secs() as u32;
+            report.duration_secs = self.elapsed.unwrap_or_else(|| self.started.elapsed()).as_secs() as u32;
             report.shaders_ms = self.shaders_ms;
             self.record(id, Payload::Stability(report), complete);
         }
@@ -196,7 +199,8 @@ pub struct Recorder {
     logs: Logs,
     crash: Option<Arc<crash::Collector>>,
     worker: Option<Worker>,
-    finished: bool,
+    spawned: AtomicBool,
+    frames: Option<Box<perf::Collector>>,
 }
 
 fn supervise(
@@ -214,12 +218,13 @@ fn supervise(
     }
     let mut last = Instant::now();
     let mut recorded = None;
-    let mut perf_saved = None;
+    let mut stalled = false;
     let mut captured = false;
     let cadence = Duration::from_millis(150);
     loop {
+        let mut incident = false;
         if let Some(faults) = &faults {
-            faults.serve(cadence);
+            incident = faults.serve(cadence);
             if !matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)) {
                 break;
             }
@@ -236,6 +241,9 @@ fn supervise(
             } else {
                 stats.poll()
             };
+            let stalling = stats.stall().is_some();
+            incident |= hang.is_some() || stalled != stalling;
+            stalled = stalling;
             if let Some(faults) = &faults {
                 if let Some(hang) = hang {
                     captured = faults.hang(hang.gpu);
@@ -253,13 +261,13 @@ fn supervise(
             Some(stats) => (stats.first_frame_ms(), stats.first_gameplay_ms()),
             None => (faults.as_ref().and_then(|c| c.first_frame_ms()), None),
         };
-        if due || (logs.stability.is_some() && recorded != Some(progress)) {
+        let milestone = recorded != Some(progress) && progress != (None, None);
+        if due || incident || milestone || recorded.is_none() {
             let mut report = stability(Outcome::Incomplete);
             if let Some(stats) = &mut frames {
                 logs.update(stats, &mut report);
-                if due && perf_saved.is_none_or(|at: Instant| at.elapsed() >= Duration::from_secs(300)) {
+                if due || incident || milestone {
                     logs.performance(stats.summary(), false);
-                    perf_saved = Some(Instant::now());
                 }
             } else {
                 report.first_frame_ms = progress.0;
@@ -275,7 +283,7 @@ fn supervise(
 }
 
 impl Recorder {
-    pub fn refused(failure: &Failure) {
+    pub fn refused(failure: &Failure, step: StartupStep) {
         if run::child::stopped() || matches!(failure, Failure::Locked(_)) {
             return;
         }
@@ -287,6 +295,7 @@ impl Recorder {
         }
         let mut report = stability(Outcome::StartupFailed);
         report.exit_code = Some(i32::from(failure.code()));
+        report.startup_step = Some(step);
         let env = Environment {
             revision: crate::revision::COMMIT.into(),
             version: env!("CARGO_PKG_VERSION").into(),
@@ -333,6 +342,7 @@ impl Recorder {
             environment: Arc::new(Mutex::new(env)),
             pending: Arc::default(),
             started,
+            elapsed: None,
             shaders_ms: None,
         };
         Some(Self {
@@ -340,7 +350,8 @@ impl Recorder {
             logs,
             crash: None,
             worker: None,
-            finished: false,
+            spawned: AtomicBool::new(false),
+            frames: None,
         })
     }
 
@@ -357,9 +368,22 @@ impl Recorder {
         let stability = current.stability && self.logs.stability.is_some();
         let dumps = current.dumps && self.consent.dumps;
         if stability || dumps {
+            use pengvin_gpu::{external::rr, vk::dlssg::{apex, xefg}};
+            use pengvin_hle::modules::fidelityfx;
+
+            let paths = &plan.settings.paths;
             let options = crash::Options {
                 exe: plan.exe.clone(),
-                game: plan.game.exe(),
+                title_dir: plan.game.path().to_owned(),
+                providers: vec![
+                    paths.fsr4().join(fidelityfx::DLL),
+                    paths.fsr4().join(fidelityfx::FRAMEGEN_DLL),
+                    paths.fsr4().join(fidelityfx::MFG_DLL),
+                    paths.xess().join(fidelityfx::xess::DLL),
+                    paths.xefg().join(xefg::DLL),
+                    paths.ray_regeneration().join(rr::DLL),
+                    paths.apex_nr().join(apex::DLL),
+                ],
                 mods: plan.settings.title.mods.as_ref().map(|m| m.to_path_buf()),
                 dumps: dumps.then(|| home().join("evidence")),
             };
@@ -420,6 +444,7 @@ impl Recorder {
     }
 
     pub fn spawned(&self, pid: i32) {
+        self.spawned.store(true, Ordering::Relaxed);
         if let Some(faults) = &self.crash {
             faults.attach(pid);
         }
@@ -460,17 +485,30 @@ impl Recorder {
         self.crash.as_ref()?.interrupted(code)
     }
 
-    pub fn finish(mut self, exit: Exit, outcome: run::Outcome, evidence: &gpu::Evidence<'_>) {
-        self.finished = true;
-        let mut frames = self.stop();
-        if let Some(stats) = &mut frames {
+    pub fn ended(&mut self, exit: Option<Exit>) {
+        self.logs.elapsed = Some(self.logs.started.elapsed());
+        let mut report = stability(Outcome::Incomplete);
+        if let Some(exit) = exit {
+            record_exit(&mut report, exit);
+        }
+        if let Some(mut stats) = self.stop() {
             stats.drain();
-            if stats.stall().is_none()
-                && let Some(collector) = &self.crash
-            {
+            if stats.stall().is_none() && let Some(collector) = &self.crash {
                 collector.recovered();
             }
+            self.logs.update(&stats, &mut report);
+            self.frames = Some(Box::new(stats));
+        } else if let Some(collector) = &self.crash {
+            report.first_frame_ms = collector.first_frame_ms();
         }
+        self.logs.stability(report, false);
+        if let Some(stats) = &self.frames {
+            self.logs.performance(stats.summary(), false);
+        }
+    }
+
+    pub fn finish(mut self, exit: Exit, outcome: run::Outcome, evidence: &gpu::Evidence<'_>) {
+        let frames = self.frames.take();
         let gpu = if self.logs.stability.is_some() {
             gpu::collect(evidence)
         } else {
@@ -484,10 +522,7 @@ impl Recorder {
             run::Outcome::DeviceLost => Outcome::DeviceLost,
         };
         let mut report = stability(outcome);
-        match exit {
-            Exit::Code(code) => report.exit_code = Some(code),
-            Exit::Signal(signal) => report.signal = Some(signal),
-        }
+        record_exit(&mut report, exit);
         report.gpu = gpu.fault;
         if let Some(collector) = self.crash.take() {
             if frames.is_none() {
@@ -523,6 +558,18 @@ impl Recorder {
             }
             report.crash = details.crash;
         }
+        if outcome == Outcome::Failed
+            && report.signal.is_none()
+            && report.gpu.is_none()
+            && report.crash.as_ref().is_none_or(|c| c.kind == pengvin_core::diagnostics::crash::Kind::Interrupted)
+            && let Some(step) = evidence.said.iter().find_map(|message| match message {
+                Message::StartupError { step } => Some(*step),
+                _ => None,
+            })
+        {
+            report.outcome = Outcome::StartupFailed;
+            report.startup_step = Some(step);
+        }
         if let Some(frames) = frames {
             self.logs.update(&frames, &mut report);
             self.logs.save_marks(&frames, true);
@@ -535,9 +582,21 @@ impl Recorder {
     }
 }
 
+fn record_exit(report: &mut Stability, exit: Exit) {
+    match exit {
+        Exit::Code(code) => report.exit_code = Some(code),
+        Exit::Signal(signal) => report.signal = Some(signal),
+    }
+}
+
 impl Drop for Recorder {
     fn drop(&mut self) {
-        if !self.finished {
+        if self.logs.elapsed.is_some() {
+            return;
+        }
+        if self.spawned.load(Ordering::Relaxed) {
+            self.ended(None);
+        } else {
             self.stop();
             let outcome = if run::child::stopped() {
                 Outcome::Interrupted

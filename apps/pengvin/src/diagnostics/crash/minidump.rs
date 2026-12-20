@@ -2,7 +2,7 @@ use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-use pengvin_linux::crash::external::{Reported, Source};
+use pengvin_linux::crash::external::{Operation, Reported, Source};
 
 use super::modules::{Code, Modules};
 use super::process::{Region, Snapshot};
@@ -246,12 +246,15 @@ fn build(
                 event.address,
                 Vec::new(),
             ),
-            Source::Exception => (
-                event.code,
-                0,
-                rip,
-                vec![event.operation as u64, event.address],
-            ),
+            Source::Exception => {
+                let parameters = match event.operation {
+                    Operation::None => Vec::new(),
+                    Operation::Read => vec![0, event.address],
+                    Operation::Write => vec![1, event.address],
+                    Operation::Execute => vec![8, event.address],
+                };
+                (event.code, 0, rip, parameters)
+            }
             Source::Panic => (0xe06d_7363, 0, rip, Vec::new()),
         };
         let mut stream = Out::default();

@@ -1292,6 +1292,7 @@ pub(crate) struct CommandList {
     allocator: This,
     cmd: VkCommandBuffer,
     closed: bool,
+    recording_error: HRESULT,
     rendering: bool,
     twin_same: Option<TwinSame>,
     targets: pipeline::Targets,
@@ -1487,15 +1488,44 @@ impl CommandList {
         self.opened.push((cmd, turn));
     }
 
-    fn begin(&self, vk: &backend::VkBackend, cmd: VkCommandBuffer) {
-        vk.begin_command_buffer_for(cmd, self.owner(), || {
+    fn record_result(&mut self, result: Result<(), backend::VkResult>) -> bool {
+        let Err(res) = result else { return true };
+        tracing::error!(res, kind = self.kind, "command list: the driver refused the recording");
+        self.recording_error = match res {
+            backend::VK_ERROR_OUT_OF_HOST_MEMORY | backend::VK_ERROR_OUT_OF_DEVICE_MEMORY => object::E_OUTOFMEMORY,
+            _ => E_INVALIDARG,
+        };
+        if res == backend::VK_ERROR_DEVICE_LOST {
+            super::report_failure("VK_ERROR_DEVICE_LOST recording a command list", true);
+        }
+        false
+    }
+
+    fn begin(&self, vk: &backend::VkBackend, cmd: VkCommandBuffer) -> Result<(), backend::VkResult> {
+        vk.try_begin_command_buffer_for(cmd, self.owner(), || {
             let family = allocator(self.allocator).and_then(CommandAllocator::family)?;
             if !vk.supports_clock_query(family) {
                 return None;
             }
             super::sync::clock_query_recorded(cmd);
             Some(family)
-        });
+        })
+    }
+
+    fn continuation(&self, vk: &backend::VkBackend) -> Option<VkCommandBuffer> {
+        let cmd = allocator(self.allocator)?.acquire_cmd();
+        if cmd == 0 {
+            return None;
+        }
+        match self.begin(vk, cmd) {
+            Ok(()) => Some(cmd),
+            Err(res) => {
+                if res == backend::VK_ERROR_DEVICE_LOST {
+                    super::report_failure("VK_ERROR_DEVICE_LOST continuing a command list", true);
+                }
+                None
+            }
+        }
     }
 
     fn note_readback_image(&mut self, img: backend::VkImage) {
@@ -1581,6 +1611,7 @@ impl CommandList {
         self.limit_api = std::ptr::null_mut();
         self.unbiased = std::ptr::null_mut();
         self.closed = false;
+        self.recording_error = S_OK;
         self.rendering = false;
         self.pending_clears.clear();
         self.c2_pass = None;
@@ -1599,12 +1630,19 @@ impl CommandList {
             return;
         }
         self.cmd = allocator(alloc).map_or(0, |a| a.acquire_cmd());
+        if self.cmd == 0 && allocator(alloc).and_then(CommandAllocator::family).is_some() {
+            self.recording_error = object::E_OUTOFMEMORY;
+            return;
+        }
         if self.cmd != 0
             && let Some(vk) = backend::get()
         {
             self.calls = 0;
             self.recording = pengvin_probe::id();
-            self.begin(vk, self.cmd);
+            if !self.record_result(self.begin(vk, self.cmd)) {
+                self.cmd = 0;
+                return;
+            }
             self.quad_on_card = sample_mask::ALL;
             self.open(self.cmd);
         }
@@ -2269,13 +2307,15 @@ impl CommandList {
         let heaps = root.heap_words(self.descriptor_heaps);
         let n = usize::from(root.spilled_heaps);
         let base = self.transient((lead + dwords + n).max(1) * 4);
-        let va = if base != 0 { base + 4 * lead as u64 } else { 0 };
-        if base != 0 {
-            let data = self.user(graphics);
-            unsafe {
-                std::ptr::copy_nonoverlapping(data[start - lead..].as_ptr(), base as *mut u32, lead + dwords);
-                std::ptr::copy_nonoverlapping(heaps.as_ptr(), (va as *mut u32).add(dwords), n);
-            }
+        if base == 0 {
+            self.recording_error = object::E_OUTOFMEMORY;
+            return 0;
+        }
+        let va = base + 4 * lead as u64;
+        let data = self.user(graphics);
+        unsafe {
+            std::ptr::copy_nonoverlapping(data[start - lead..].as_ptr(), base as *mut u32, lead + dwords);
+            std::ptr::copy_nonoverlapping(heaps.as_ptr(), (va as *mut u32).add(dwords), n);
         }
         let point = self.point_mut(graphics);
         point.spill_dirty = false;
@@ -3324,14 +3364,13 @@ impl CommandList {
         let Some(vk) = backend::get() else {
             return false;
         };
-        let next = allocator(self.allocator).map_or(0, |a| a.acquire_cmd());
-        if next == 0 {
+        let Some(next) = self.continuation(vk) else {
             return false;
-        }
+        };
         self.end_rendering();
         self.quiesce();
         self.record_readbacks();
-        vk.end_command_buffer(self.cmd);
+        self.record_result(vk.try_end_command_buffer(self.cmd));
         crate::d3d12x::sync::closed(self.cmd);
         self.gates.push((self.opened.len(), hold));
         self.go_on(next);
@@ -3339,9 +3378,6 @@ impl CommandList {
     }
 
     fn go_on(&mut self, next: VkCommandBuffer) {
-        if let Some(vk) = backend::get() {
-            self.begin(vk, next);
-        }
         self.switch_cmd(next, |list, cmd| {
             list.open(cmd);
             crate::vk::probe::tag(cmd, list.calls);
@@ -3552,6 +3588,7 @@ impl CommandList {
             allocator: std::ptr::null(),
             cmd: 0,
             closed: true,
+            recording_error: S_OK,
             rendering: false,
             twin_same: None,
             targets: pipeline::Targets::default(),
@@ -3640,6 +3677,9 @@ pub(crate) extern "win64" fn create_list(
     }
     let mut l = CommandList::new_boxed(kind);
     l.reset_state(allocator_ptr, initial_pso);
+    if l.recording_error != S_OK {
+        return l.recording_error;
+    }
     object::hand_out(LIST, l, iid, &LIST_IIDS, out)
 }
 
@@ -3689,7 +3729,7 @@ extern "win64" fn close(this: This) -> HRESULT {
     if l.cmd != 0
         && let Some(vk) = backend::get()
     {
-        vk.end_command_buffer(l.cmd);
+        l.record_result(vk.try_end_command_buffer(l.cmd));
     }
     if !l.closed {
         crate::d3d12x::count_draws(l.draws_recorded);
@@ -3699,6 +3739,11 @@ extern "win64" fn close(this: This) -> HRESULT {
     l.compute.clear_pipeline();
     l.upload_cur = [(0, 0); 2];
     l.stream_rows = commands::StreamRows::default();
+    if l.recording_error != S_OK {
+        l.abandon();
+        l.cmd = 0;
+        return l.recording_error;
+    }
     let mut kept = std::mem::take(&mut l.kept);
     kept.reserve((l.compute_resolved.occupied.count_ones() + l.graphics_resolved.occupied.count_ones()) as usize);
     l.compute_resolved.empty_into(&mut kept);
@@ -3734,7 +3779,7 @@ extern "win64" fn reset(this: This, allocator_ptr: This, pipeline_ptr: This) -> 
         }
     }
     l.reset_state(allocator_ptr, pipeline_ptr);
-    S_OK
+    l.recording_error
 }
 
 extern "win64" fn reset_x(this: This, allocator_ptr: This, pipeline_ptr: This, _flags: u32) -> HRESULT {

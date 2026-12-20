@@ -1900,10 +1900,18 @@ impl VkContext {
     }
 
     pub fn wait_fence(&self, fence: VkFence) -> Result<(), VkError> {
-        let res = wait_gpu(u64::MAX, "VK_ERROR_DEVICE_LOST in vkWaitForFences", |ns| unsafe {
+        self.wait_fence_for(fence, u64::MAX).map(|_| ())
+    }
+
+    pub(super) fn wait_fence_for(&self, fence: VkFence, timeout_ns: u64) -> Result<bool, VkError> {
+        let res = wait_gpu(timeout_ns, "VK_ERROR_DEVICE_LOST in vkWaitForFences", |ns| unsafe {
             (self.dev.wait_for_fences)(self.device, 1, &fence, VK_TRUE, ns)
         });
-        VkError::check("vkWaitForFences", res)
+        match res {
+            VK_SUCCESS => Ok(true),
+            VK_TIMEOUT => Ok(false),
+            other => Err(VkError::Vulkan("vkWaitForFences", other)),
+        }
     }
 
     pub fn wait_timeline(

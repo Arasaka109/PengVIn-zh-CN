@@ -94,15 +94,13 @@ pub fn ready(steps: &Steps, wanted: Precompile) -> bool {
         }
 }
 
-fn choose(wanted: Precompile, left: &Left, nvidia: bool, reporter: &Reporter) -> Option<Pass> {
+fn choose(wanted: Precompile, left: &Left, reporter: &Reporter) -> Option<Pass> {
     match wanted {
         Precompile::Off => {
-            if nvidia && left.first_uses {
+            if left.first_uses {
                 reporter.note(
-                    "shaders: first-use precompilation is out of date. Building shaders on demand \
-                     can cause long pauses on NVIDIA. Try --precompile first. With a cold cache, \
-                     this can take multiple hours. Later runs reuse the results while the cache \
-                     is up to date.",
+                    "shaders: loading can pause for minutes while new shaders build; \
+                     \"Previously used shaders\" (--precompile first) builds them before launch.",
                 );
             }
             None
@@ -268,7 +266,7 @@ pub fn pass(
         }
     };
     let left = inspect(steps, wanted == Precompile::Smart);
-    let Some(chosen) = choose(wanted, &left, steps.stamp.nvidia, reporter) else {
+    let Some(chosen) = choose(wanted, &left, reporter) else {
         if let Some(poisoned) = &left.poisoned {
             reporter.note(poisoned);
         }
@@ -337,21 +335,22 @@ mod tests {
     use crate::run::channel::Progress;
 
     #[test]
-    fn off_warns_only_for_pending_first_uses_on_nvidia() {
-        let reporter = Reporter::recording();
+    fn only_off_with_pending_first_uses_warns() {
         let stale = Left { first_uses: true, all: false, poisoned: None };
         let current = Left { first_uses: false, all: true, poisoned: None };
-
-        assert_eq!(choose(Precompile::Off, &stale, true, &reporter), None);
-        let notes = reporter.take_recorded();
-        assert_eq!(notes.len(), 1);
-        assert_eq!(notes[0]["event"], "note");
-        assert!(notes[0]["text"].as_str().unwrap().contains("--precompile first"));
-
-        choose(Precompile::Off, &current, true, &reporter);
-        choose(Precompile::Off, &stale, false, &reporter);
-        choose(Precompile::First, &stale, true, &reporter);
-        assert!(reporter.take_recorded().is_empty());
+        let cases = [
+            (Precompile::Off, &stale, 1),
+            (Precompile::Off, &current, 0),
+            (Precompile::First, &stale, 0),
+            (Precompile::Smart, &stale, 0),
+        ];
+        for (wanted, left, notes) in cases {
+            let reporter = Reporter::recording();
+            choose(wanted, left, &reporter);
+            let said = reporter.take_recorded();
+            assert_eq!(said.len(), notes, "{wanted:?} first_uses={}", left.first_uses);
+            assert!(said.iter().all(|n| n["event"] == "note"));
+        }
     }
 
     #[test]

@@ -37,6 +37,7 @@ pub use pengvin_core::measurement::Progress;
 #[serde(tag = "message", rename_all = "snake_case")]
 pub enum Message {
     Diagnostic(crate::diagnostics::Runtime),
+    StartupError { step: pengvin_core::diagnostics::StartupStep },
     Coverage {
         first: bool,
         all: bool,

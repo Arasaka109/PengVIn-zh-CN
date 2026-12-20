@@ -1,7 +1,7 @@
 // `pengvin gui`. Rust fills the App global from the settings, the plan of a run and what is installed.
 import { Ink, Motion, Modal, Theme, Tone, Locale, Pressable, Glyph, Action, Button, ActionKind, Card, Toggle, Select, ChoiceList, MenuCard, Slider, Pill, PillVariant, Icon, TextLink, MonoText, TextField, PrimaryButton, Segmented, Row, Tab, IconButton, PageTitle, SectionTitle, BodyText, Caption } from "kit.slint";
-import { ModsPage, DropFolderModal, Mods, ModEntry, StylePack, KeroseneSettings, BlockKind, ReadmeBlock, ModPicture, BrowserMod, BrowserDep, BrowserStatus, BrowserSource } from "mods.slint";
-export { Mods, ModEntry, StylePack, KeroseneSettings, BlockKind, ReadmeBlock, ModPicture, BrowserMod, BrowserDep, BrowserStatus, BrowserSource }
+import { ModsPage, DropFolderModal, Mods, ModEntry, ModSetting, ModSettingKind, StylePack, KeroseneSettings, BlockKind, ReadmeBlock, ModPicture, BrowserMod, BrowserDep, BrowserStatus, BrowserSource } from "mods.slint";
+export { Mods, ModEntry, ModSetting, ModSettingKind, StylePack, KeroseneSettings, BlockKind, ReadmeBlock, ModPicture, BrowserMod, BrowserDep, BrowserStatus, BrowserSource }
 import { ScrollView, ListView } from "kit.slint";
 import { BenchmarkDetailsPage, StatTile, FrametimeGraph, FactsCard, RunStat, RunFact, RunScene, FrameBand } from "details.slint";
 import { ExperimentsIntro } from "experiments-intro.slint";
@@ -17,7 +17,7 @@ export { AskWindow } from "ask.slint";
 export { PickWindow, SaveRow } from "pick.slint";
 export { ShaderWindow, ShaderTotals } from "shaders.slint";
 
-export enum Page { home, mods, profiles, settings, logs, setup, updates, benchmark, details, bindings, captures, experiments, privacy, reports }
+export enum Page { home, mods, profiles, settings, logs, setup, updates, benchmark, details, bindings, captures, experiments, privacy, reports, photos }
 export enum Activity { idle, playing, setting-up, updating, benchmarking }
 export enum ControllerFamily { disconnected, xbox, play-station, nintendo }
 export global Nav {
@@ -56,6 +56,9 @@ export struct Place { label: string, icon: string, shown: string, path: string }
 export struct TransferItem { group: string, key: string, title: string, detail: string, heading: bool, on: bool, some: bool, open: bool }
 export struct Override { key: string, title: string, value: string }
 export struct LogItem { name: string, path: string, when: string, live: bool }
+// A photo the title's photo mode saved: its picture small, empty until it is read.
+// `own` for a file photo mode saved, which the launcher may delete; the phone camera's photos are the title's.
+export struct PhotoItem { path: string, when: string, thumb: image, own: bool }
 export struct BenchmarkSummary { shown: bool, fps: string, low: string, when: string, setup: string, best: string, best-when: string }
 export struct BenchmarkRunItem { id: string, name: string, when: string, preset: string, output: string, fps: string, low: string, delta: string, baseline: string, problem: string }
 
@@ -91,7 +94,7 @@ export global App {
     callback save-bindings();
     callback discard-bindings();
     in-out property <Page> page;
-    out property <int> main-tab: root.page == Page.experiments ? 0 : root.page == Page.mods ? 3 : root.page == Page.benchmark || root.page == Page.details ? 4 : root.page == Page.home ? 2 : 1;
+    out property <int> main-tab: root.page == Page.experiments ? 0 : root.page == Page.mods ? 3 : root.page == Page.benchmark || root.page == Page.details ? 4 : root.page == Page.home || root.page == Page.photos ? 2 : 1;
     in property <Activity> activity;
     in property <bool> switching-profile;
     out property <bool> free: root.activity == Activity.idle && !root.switching-profile && !Mods.assets-busy && !Mods.build-busy && !root.cleaning;
@@ -309,6 +312,19 @@ export global App {
     in property <string> capture-peak;
     callback open-capture(string);
     callback export-capture();
+    in property <string> photo-count;
+    in property <[PhotoItem]> photos;
+    // Whether any of them is a file in the photos folder.
+    in property <bool> photo-files;
+    // The photo shown large, by its place in the list; none below zero. Its full picture follows once it is read.
+    in property <int> photo-zoomed: -1;
+    in property <image> photo-full;
+    in property <bool> photo-failed;
+    in property <bool> photo-saving;
+    callback show-photo(int);
+    callback save-photo(int);
+    callback delete-photo(int);
+    callback open-photos();
     in property <string> log-text;
     in property <string> log-status;
     // Changes when log-text comes from another log, search or level, rather than from the same one growing.
@@ -694,7 +710,7 @@ component Header inherits Rectangle {
     callback switch(Page);
     // The tab a switch lands on lights up at once, while the page still fades.
     property <int> tab: !Nav.leaving ? App.main-tab : Nav.target == Page.experiments ? 0 : Nav.target == Page.mods ? 3
-        : Nav.target == Page.benchmark || Nav.target == Page.details ? 4 : Nav.target == Page.home ? 2 : 1;
+        : Nav.target == Page.benchmark || Nav.target == Page.details ? 4 : Nav.target == Page.home || Nav.target == Page.photos ? 2 : 1;
     height: Ink.header-height; background: Ink.page;
     // It covers the window's top corners, so it rounds them as the window does.
     border-top-left-radius: Ink.window-radius; border-top-right-radius: Ink.window-radius;
@@ -1368,6 +1384,21 @@ component HomePage inherits Rectangle {
                                             clicked => { App.open-achievements(); }
                                         }
                                     }
+                                        VerticalLayout { padding-top: 8px; padding-bottom: 8px; Rectangle { width: 1px; background: Ink.line-soft.transparentize(20%); } }
+                                        Rectangle {
+                                            horizontal-stretch: 0;
+                                            HorizontalLayout {
+                                                padding-left: 10px; padding-right: 10px;
+                                                padding-top: 8px; padding-bottom: 8px;
+                                                PlayStat { label: "Photos"; value: App.photo-count; }
+                                            }
+                                            Pressable {
+                                                width: 100%; height: 100%;
+                                                feedback-radius: Ink.control-radius - 1px;
+                                                accessible-role: button; accessible-label: "Photos";
+                                                activate => { Nav.go(Page.photos); }
+                                            }
+                                        }
                                 }
                                 // Fades in on hover and stays while the pointer crosses the gap onto it, so Open log can be clicked;
                                 // it fades out a moment after the pointer leaves both.
@@ -3071,6 +3102,122 @@ component CapturesPage inherits Rectangle {
     }
 }
 
+// One photo in the grid: its picture, and under it when it was taken.
+component PhotoTile inherits Pressable {
+    in property <PhotoItem> photo;
+    property <length> caption: 28px;
+    feedback: false; focus-ring: false;
+    accessible-role: button; accessible-label: "Photo from " + root.photo.when;
+    Rectangle {
+        x: 0px; y: 0px; height: parent.height - root.caption;
+        border-radius: Ink.card-radius; clip: true; background: Ink.well;
+        if root.photo.thumb.width > 0: Image { width: 100%; height: 100%; source: root.photo.thumb; image-fit: cover; }
+        if root.photo.thumb.width == 0: Glyph { name: "image"; colour: Ink.disabled; width: Ink.icon-size-large; height: Ink.icon-size-large; }
+        Rectangle { background: root.pressed ? #00000030 : root.hovered ? #ffffff0c : transparent; }
+        Rectangle {
+            border-radius: Ink.card-radius;
+            border-width: Ink.focus-visible && root.has-focus ? 2px : 0px; border-color: Ink.focus;
+        }
+    }
+    Caption { x: 2px; y: parent.height - root.caption; width: parent.width - 4px; height: root.caption; text: root.photo.when; wrap: no-wrap; overflow: elide; vertical-alignment: center; }
+}
+
+// The photos the title's photo mode saved, newest first.
+component PhotosPage inherits Rectangle {
+    property <length> gap: Ink.space-4;
+    VerticalLayout {
+        padding-left: Ink.page-padding; padding-right: Ink.page-padding; padding-top: Ink.space-6; padding-bottom: Ink.page-padding;
+        spacing: Ink.space-5;
+        PageHeader { title: "Photos"; back: "Home"; go-back => { Nav.go(Page.home); }
+            if App.photo-files: Action { label: "Open folder"; icon: "folder"; activate => { App.open-photos(); } }
+        }
+        if App.photos.length == 0: Card {
+            vertical-stretch: 1;
+            VerticalLayout { alignment: center; spacing: Ink.space-2;
+                HorizontalLayout { alignment: center; Glyph { name: "image"; colour: Ink.muted; width: Ink.icon-size-large; height: Ink.icon-size-large; } }
+                SectionTitle { text: "No photos yet"; horizontal-alignment: center; }
+                Caption { text: "Photos you take in the title show up here."; horizontal-alignment: center; }
+            }
+        }
+        if App.photos.length > 0: ScrollView {
+            vertical-stretch: 1; content-width: self.visible-width; content-height: grid.height;
+            grid := Rectangle {
+                // Room on the right for the scroll bar.
+                x: 0px; y: 0px; width: parent.width - 16px;
+                property <int> columns: max(1, floor((self.width + root.gap) / (220px + root.gap)));
+                property <length> wide: (self.width - (self.columns - 1) * root.gap) / self.columns;
+                // Square, as the phone camera's photos are; a wider photo shows its middle here and whole when opened.
+                property <length> tall: self.wide + 28px;
+                height: ceil(App.photos.length / self.columns) * (self.tall + root.gap) - root.gap;
+                for photo[i] in App.photos: PhotoTile {
+                    x: mod(i, grid.columns) * (grid.wide + root.gap); y: floor(i / grid.columns) * (grid.tall + root.gap);
+                    width: grid.wide; height: grid.tall;
+                    photo: photo;
+                    activate => { App.show-photo(i); }
+                }
+            }
+        }
+    }
+}
+
+// One photo over the window, as large as fits, with what can be done with it under it.
+component PhotoView inherits Rectangle {
+    property <int> at: App.photo-zoomed;
+    property <PhotoItem> photo: App.photos[root.at];
+    property <image> shown: App.photo-full.width > 0 ? App.photo-full : root.photo.thumb;
+    property <float> ratio: root.shown.height > 0 ? root.shown.width / root.shown.height : 16 / 9;
+    property <length> bar: Ink.control-height + Ink.space-5;
+    property <string> deleting;
+    property <bool> confirming: root.deleting != "" && root.deleting == root.photo.path;
+    changed at => { root.deleting = ""; }
+    border-radius: Ink.window-radius;
+    background: #000000d9;
+    FocusScope {
+        init => { self.focus(); }
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                if root.confirming { root.deleting = ""; } else { App.show-photo(-1); }
+                return accept;
+            }
+            if event.text == Key.LeftArrow { if root.at > 0 { App.show-photo(root.at - 1); } return accept; }
+            if event.text == Key.RightArrow { if root.at < App.photos.length - 1 { App.show-photo(root.at + 1); } return accept; }
+            reject
+        }
+        TouchArea { clicked => { App.show-photo(-1); } }
+        Rectangle {
+            width: round(min(parent.width - 176px, (parent.height - root.bar - 96px) * root.ratio) / 1px) * 1px;
+            height: round(self.width / root.ratio / 1px) * 1px;
+            x: round((parent.width - self.width) / 2 / 1px) * 1px;
+            y: round((parent.height - root.bar - self.height) / 2 / 1px) * 1px;
+            background: Ink.well; border-radius: Ink.card-radius; clip: true;
+            if App.photo-failed: BodyText { text: "Couldn’t open this photo"; horizontal-alignment: center; vertical-alignment: center; }
+            if !App.photo-failed: Image { width: 100%; height: 100%; source: root.shown; image-fit: fill;
+                accessible-role: AccessibleRole.image; accessible-label: "Photo from " + root.photo.when; }
+            // A click on the photo keeps it open.
+            TouchArea {}
+        }
+        IconButton { x: Ink.space-5; y: (parent.height - root.bar - self.height) / 2; icon: "arrow-left"; enabled: root.at > 0;
+            accessible-label: "Previous photo"; activate => { App.show-photo(root.at - 1); } }
+        IconButton { x: parent.width - self.width - Ink.space-5; y: (parent.height - root.bar - self.height) / 2; icon: "arrow-right"; enabled: root.at < App.photos.length - 1;
+            accessible-label: "Next photo"; activate => { App.show-photo(root.at + 1); } }
+        IconButton { x: parent.width - self.width - Ink.space-5; y: Ink.space-5; icon: "x";
+            accessible-label: "Close"; activate => { App.show-photo(-1); } }
+        HorizontalLayout {
+            x: 0px; y: parent.height - root.bar - Ink.space-5; width: parent.width; height: Ink.control-height;
+            alignment: center; spacing: Ink.space-3;
+            VerticalLayout { alignment: center; padding-right: Ink.space-3; Text { text: root.photo.when; color: #ffffffb0; font-size: Ink.label-size; } }
+            if !root.confirming && !App.photo-failed: Action {
+                label: App.photo-saving ? "Saving photo…" : "Save a copy"; icon: "download";
+                enabled: !App.photo-saving && App.photo-full.width > 0;
+                activate => { App.save-photo(root.at); }
+            }
+            if !root.confirming && root.photo.own: Action { enabled: !App.photo-saving; label: "Delete"; icon: "trash"; kind: ActionKind.danger; activate => { root.deleting = root.photo.path; } }
+            if root.confirming: Action { label: "Keep"; activate => { root.deleting = ""; } }
+            if root.confirming: Action { label: "Delete this photo"; icon: "trash"; kind: ActionKind.danger; activate => { root.deleting = ""; App.delete-photo(root.at); } }
+        }
+    }
+}
+
 component LogsPage inherits Rectangle {
     ToolPage {
         title: "Diagnostics";
@@ -4032,6 +4179,7 @@ export component AppWindow inherits Window {
     property <int> nav-requests: Nav.requests;
     changed nav-requests => { root.switch-tab(Nav.asked); }
     switching := Timer { interval: 220ms; running: false; triggered => { self.running = false; App.navigate(Nav.target); Nav.leaving = false; } }
+    property <bool> viewing-photo: App.page == Page.photos && App.photo-zoomed >= 0 && App.photo-zoomed < App.photos.length;
     frame := Rectangle {
     border-radius: Ink.window-radius;
     background: Ink.page;
@@ -4040,6 +4188,7 @@ export component AppWindow inherits Window {
     // A click anywhere the launcher does not take ends the opening.
     if !root.intro-over: TouchArea { clicked => { root.intro-done = true; } }
     VerticalLayout {
+        visible: !root.viewing-photo;
         Header { opacity: root.intro-home ? root.part(root.bar-run) : root.shell; pressed-empty => { root.intro-done = true; } switch(page) => { root.switch-tab(page); } }
         Rectangle { vertical-stretch: 1;
             opacity: root.shell;
@@ -4059,6 +4208,7 @@ export component AppWindow inherits Window {
             if App.page == Page.bindings: PageIn { BindingsPage {} }
             if App.page == Page.settings || App.page == Page.profiles || App.page == Page.logs || App.page == Page.captures
                 || App.page == Page.updates || App.page == Page.privacy: PageIn { SettingsShell {} }
+            if App.page == Page.photos: PageIn { PhotosPage {} }
             if App.page == Page.reports: PageIn { ReportsPage {
                 free: App.free;
                 privacy => { Nav.go(Page.privacy); }
@@ -4170,6 +4320,18 @@ export component AppWindow inherits Window {
     }
     if App.cleanup-open: CleanupModal {
         width: parent.width; height: parent.height;
+    }
+    if root.viewing-photo: VerticalLayout {
+        width: parent.width; height: parent.height;
+        PhotoView { vertical-stretch: 1; }
+        if App.success != "": Banner {
+            icon: "check"; tone: Ink.ok; detail: App.success;
+            VerticalLayout { alignment: center; IconButton { icon: "x"; quiet: true; accessible-label: "Dismiss"; activate => { App.success = ""; } } }
+        }
+        if App.message != "": Banner {
+            icon: "alert"; tone: Ink.warn; detail: App.message;
+            VerticalLayout { alignment: center; IconButton { icon: "x"; quiet: true; accessible-label: "Dismiss"; activate => { App.message = ""; } } }
+        }
     }
     if Mods.drop-open: DropFolderModal {
         cancel: Nav.cancel;

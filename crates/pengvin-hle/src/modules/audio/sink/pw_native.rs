@@ -37,6 +37,17 @@ struct StreamStatus {
     state: c_int,
 }
 
+impl StreamStatus {
+    fn fail(&self, generation: u64, failed: &AtomicBool) {
+        failed.store(true, Ordering::Release);
+        if self.generation == generation {
+            ACTIVE.store(false, Ordering::Release);
+            FAILED.store(true, Ordering::Release);
+        }
+        tick_quantum();
+    }
+}
+
 static STREAM_STATE: (Mutex<StreamStatus>, Condvar) = (
     Mutex::new(StreamStatus {
         generation: 0,
@@ -139,6 +150,7 @@ impl Pacer {
 }
 
 fn notify_loop(
+    generation: u64,
     sinks: Arc<Mutex<Vec<Arc<SharedState>>>>,
     stop: Arc<AtomicBool>,
     failed: Arc<AtomicBool>,
@@ -147,13 +159,32 @@ fn notify_loop(
     let mut seen_quantum = QUANTUM.load(Ordering::Acquire);
     let mut ticks: u32 = 0;
     let mut reported_skips = RT_SKIPS.load(Ordering::Relaxed);
-    let mut deadline = clock::Deadline::Never;
+    let mut playing = false;
+    let mut check = clock::monotonic() + STREAMING_TIMEOUT;
+    let mut deadline = check;
     while !stop.load(Ordering::Acquire) && !failed.load(Ordering::Acquire) {
-        futex::wait(&QUANTUM, seen_quantum, deadline);
+        futex::wait(&QUANTUM, seen_quantum, clock::Deadline::Monotonic(deadline));
         let now_quantum = QUANTUM.load(Ordering::Acquire);
         if stop.load(Ordering::Acquire) || failed.load(Ordering::Acquire) {
             break;
         }
+        let snapshot = lock(&sinks).clone();
+        let active = snapshot.iter().any(|sink| sink.wakes());
+        let now = clock::monotonic();
+        if now_quantum != seen_quantum || !active || !playing {
+            check = now + STREAMING_TIMEOUT;
+        } else if now >= check {
+            let status = lock(&STREAM_STATE.0);
+            if QUANTUM.load(Ordering::Acquire) != seen_quantum {
+                continue;
+            }
+            if !stop.load(Ordering::Acquire) {
+                status.fail(generation, &failed);
+                tracing::warn!(state = status.state, "audio pw-native: no playback for two seconds; switching output");
+            }
+            break;
+        }
+        playing = active;
         if now_quantum != seen_quantum {
             seen_quantum = now_quantum;
             ticks = ticks.wrapping_add(1);
@@ -169,24 +200,23 @@ fn notify_loop(
                 }
             }
         }
-        let snapshot = lock(&sinks).clone();
-        let mut until = None::<Duration>;
+        deadline = check;
         for shared in snapshot {
             let mut pacer = lock(&shared.pw_pacer);
             let now = clock::monotonic();
             let wake = pacer.request(&shared, now);
             if pacer.next > now {
-                until = Some(until.map_or(pacer.next, |at| at.min(pacer.next)));
+                deadline = deadline.min(pacer.next);
             }
             drop(pacer);
             if wake {
                 shared.call_back();
             }
         }
-        deadline = until.map_or(clock::Deadline::Never, clock::Deadline::Monotonic);
     }
     if failed.load(Ordering::Acquire) {
-        for shared in lock(&sinks).iter() {
+        let detached = std::mem::take(&mut *lock(&sinks));
+        for shared in detached {
             let _ctrl = lock(&shared.ctrl_lock);
             shared.ctrl_cv.notify_all();
         }
@@ -429,19 +459,12 @@ unsafe extern "C" fn on_state(data: *mut c_void, old: c_int, state: c_int, error
         let lost = state == PW_STREAM_STATE_ERROR
             || (current && state == PW_STREAM_STATE_UNCONNECTED && ACTIVE.load(Ordering::Acquire));
         if lost {
-            cb.failed.store(true, Ordering::Release);
+            status.fail(cb.generation, &cb.failed);
         }
         if !current {
-            if lost {
-                tick_quantum();
-            }
             return;
         }
         status.state = state;
-        if lost {
-            ACTIVE.store(false, Ordering::Release);
-            FAILED.store(true, Ordering::Release);
-        }
         cv.notify_all();
         lost
     };
@@ -453,7 +476,6 @@ unsafe extern "C" fn on_state(data: *mut c_void, old: c_int, state: c_int, error
     };
     tracing::debug!(old, state, error = %msg, "audio pw-native: stream state");
     if failed {
-        tick_quantum();
         tracing::warn!(state, error = %msg, "audio pw-native: lost stream; the worker backend takes over");
     }
 }
@@ -482,9 +504,11 @@ unsafe extern "C" fn on_process(data: *mut c_void) {
         return;
     }
     // SAFETY: PipeWire hands a valid buffer between dequeue and queue.
-    unsafe { fill(st, buf) };
+    let filled = unsafe { fill(st, buf) };
     // SAFETY: the buffer is still ours; queue it back to PipeWire.
-    unsafe { (f.queue)(st.stream, buf) };
+    if unsafe { (f.queue)(st.stream, buf) } >= 0 && filled {
+        tick_quantum();
+    }
 }
 
 /// # Safety
@@ -540,18 +564,18 @@ fn mix_sinks(sinks: &[Arc<SharedState>], frames: usize, ch: usize, scratch: &mut
 /// contended locks give silence for this quantum.
 /// # Safety
 /// `buf` must be a buffer dequeued from `st.stream` and not yet queued.
-unsafe fn fill(st: &mut RtState, buf: *mut PwBuffer) {
+unsafe fn fill(st: &mut RtState, buf: *mut PwBuffer) -> bool {
     // SAFETY: caller contract; the spa buffer is valid for the quantum.
     let sb = unsafe { (*buf).buffer };
     if sb.is_null() {
-        return;
+        return false;
     }
     // SAFETY: caller contract; `n_datas` and `datas` describe the buffer.
     let n_datas = unsafe { (*sb).n_datas } as usize;
     if n_datas != st.channels || unsafe { (*sb).datas.is_null() } {
         // SAFETY: as above.
         unsafe { empty_chunks(sb) };
-        return;
+        return false;
     }
     let ch = st.channels;
     // SAFETY: `n_datas == ch` entries were checked above.
@@ -569,6 +593,10 @@ unsafe fn fill(st: &mut RtState, buf: *mut PwBuffer) {
         .min()
         .unwrap_or(0);
     let frames = max_frames.min(want).min(SCRATCH_FRAMES);
+    if frames == 0 || datas.iter().any(|d| d.data.is_null() || d.chunk.is_null()) {
+        unsafe { empty_chunks(sb) };
+        return false;
+    }
     let samples = frames * ch;
     st.callbacks += 1;
 
@@ -579,24 +607,16 @@ unsafe fn fill(st: &mut RtState, buf: *mut PwBuffer) {
     }
 
     for (c, d) in datas.iter_mut().enumerate() {
-        if !d.data.is_null() {
-            // SAFETY: PipeWire maps `maxsize` bytes per planar data; `frames * 4 <= maxsize`.
-            let out = unsafe { std::slice::from_raw_parts_mut(d.data as *mut f32, frames) };
-            for (i, sample) in out.iter_mut().enumerate() {
-                *sample = st.mix[i * ch + c];
-            }
+        let out = unsafe { std::slice::from_raw_parts_mut(d.data as *mut f32, frames) };
+        for (i, sample) in out.iter_mut().enumerate() {
+            *sample = st.mix[i * ch + c];
         }
-        if !d.chunk.is_null() {
-            // SAFETY: the chunk belongs to this buffer for this callback.
-            let chunk = unsafe { &mut *d.chunk };
-            chunk.offset = 0;
-            chunk.stride = 4;
-            chunk.size = (frames * 4) as u32;
-        }
+        let chunk = unsafe { &mut *d.chunk };
+        chunk.offset = 0;
+        chunk.stride = 4;
+        chunk.size = (frames * 4) as u32;
     }
-    // Tick only after the mix: the notifier and the title's pump wake on it and take the sink
-    // list and ring locks, which would otherwise collide with this quantum's `try_lock`s.
-    tick_quantum();
+    true
 }
 
 /// Built as little-endian words: pod header, object header, then five properties of 6 words each,
@@ -678,42 +698,63 @@ fn open_with(
         Arc<Mutex<Vec<Arc<SharedState>>>>,
     ) -> Result<StreamGuard, String>,
 ) -> Result<Handle, String> {
+    connect(spec, lock(&HUB), make_stream)?.attach(shared)
+}
+
+pub(super) struct Connection(Arc<StreamGuard>);
+
+impl Connection {
+    pub(super) fn attach(self, shared: Arc<SharedState>) -> Result<Handle, String> {
+        let stream = self.0;
+        let sink_id = shared.id;
+        let mut list = lock(&stream.sinks);
+        if stream.failed.load(Ordering::Acquire) {
+            return Err("stream stopped before attaching the sink".into());
+        }
+        list.push(shared);
+        let sinks = list.len();
+        drop(list);
+        tracing::info!(id = sink_id, sinks, "audio pw-native: attached sink");
+        Ok(Handle { sink_id, stream })
+    }
+}
+
+pub(super) fn retry(spec: AudioSpec) -> Option<JoinHandle<Option<Connection>>> {
+    std::thread::Builder::new()
+        .name("pengvin audio reopen".into())
+        .spawn(move || connect(spec, try_lock(&HUB)?, open_stream).ok())
+        .ok()
+}
+
+fn connect(
+    spec: AudioSpec,
+    mut hub: MutexGuard<'_, Option<Weak<StreamGuard>>>,
+    make_stream: impl FnOnce(
+        AudioSpec,
+        Arc<Mutex<Vec<Arc<SharedState>>>>,
+    ) -> Result<StreamGuard, String>,
+) -> Result<Connection, String> {
     if !(1..=8).contains(&spec.channels) {
         return Err(format!("{} channels: up to 8 are native", spec.channels));
     }
-    let mut hub = lock(&HUB);
     if !native_failed()
         && let Some(stream) = hub.as_ref().and_then(Weak::upgrade)
     {
         drop(hub);
         format_matches(stream.rate, stream.channel_mask, spec)?;
-        let sink_id = shared.id;
-        let count = {
-            let mut list = lock(&stream.sinks);
-            list.push(shared);
-            list.len()
-        };
-        tracing::info!(
-            id = sink_id,
-            rate = spec.sample_rate,
-            channels = spec.channels,
-            sinks = count,
-            "audio pw-native: attached sink to shared stream"
-        );
-        return Ok(Handle { sink_id, stream });
+        return Ok(Connection(stream));
     }
-
     *hub = None;
-    let sink_id = shared.id;
-    let stream = Arc::new(make_stream(spec, Arc::new(Mutex::new(vec![shared])))?);
+    let stream = Arc::new(make_stream(spec, Arc::new(Mutex::new(Vec::new())))?);
     *hub = Some(Arc::downgrade(&stream));
-    Ok(Handle { sink_id, stream })
+    Ok(Connection(stream))
 }
 
 fn open_stream(spec: AudioSpec, sinks: Arc<Mutex<Vec<Arc<SharedState>>>>) -> Result<StreamGuard, String> {
-    let name = CString::new("libpipewire-0.3.so.0").map_err(|e| e.to_string())?;
-    // SAFETY: NUL-terminated library name.
-    let lib = unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+    static LIB: OnceLock<usize> = OnceLock::new();
+    let lib = *LIB.get_or_init(|| unsafe {
+        libc::dlopen(c"libpipewire-0.3.so.0".as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) as usize
+    }) as *mut c_void;
     if lib.is_null() {
         return Err("libpipewire-0.3.so.0 not found".into());
     }
@@ -852,7 +893,7 @@ fn open_stream(spec: AudioSpec, sinks: Arc<Mutex<Vec<Arc<SharedState>>>>) -> Res
         let notify_failed = Arc::clone(&failed);
         std::thread::Builder::new()
             .name("pengvin audio notify".into())
-            .spawn(move || notify_loop(notify_sinks, stop, notify_failed))
+            .spawn(move || notify_loop(generation, notify_sinks, stop, notify_failed))
             .map_err(|e| format!("notifier thread: {e}"))?
     };
     guard.notifier = Some((stop, notifier));

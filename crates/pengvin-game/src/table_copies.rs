@@ -97,6 +97,8 @@ const LANE_OWNER: usize = 16;
 const LANE_SHARED: usize = 24;
 const LANE_LOCK: usize = 32;
 const LANE_INDEX: usize = 40;
+const LANE_SOURCE: usize = 48;
+const LANE_DESTINATION: usize = 56;
 const LANE_LINE: usize = 64;
 const LANE_DSTS: usize = LANE_LINE;
 const LANE_WORDS: usize = LANE_DSTS + 8 * DESTINATIONS;
@@ -109,7 +111,7 @@ const INITIAL_CAP: usize = 16_384;
 
 const _: () = assert!(LANE_WORDS.is_multiple_of(32) && 4096usize.is_multiple_of(LANE_LINE));
 const _: () = assert!(4096 - LANE_LINE + LANE_WORDS + 32 * LANE_RECORDS <= LANE_BYTES);
-const _: () = assert!(TEB_LANE + 8 <= 0x2000 && LANE_INDEX + 8 <= LANE_DSTS);
+const _: () = assert!(TEB_LANE + 8 <= 0x2000 && LANE_DESTINATION + 8 <= LANE_DSTS);
 
 fn store_len(site: &Site) -> usize {
     if site.bytes[site.store] == 0xc5 { 5 } else { 6 }
@@ -125,13 +127,22 @@ fn lea_rcx(base: u8, index: u8) -> Option<[u8; 4]> {
 
 #[derive(Clone, Copy)]
 enum Label {
+    Publish,
+    Check,
     Claim,
     Done,
     Unlock,
     Shared,
     Spin,
     Pause,
+    Gated,
+    GateSpin,
 }
+
+const SLOT_LAST: u8 = 31;
+const PAGE_MASK: u64 = pengvin_linux::mem::PAGE as u64 - 1;
+static REWRITING: AtomicU64 = AtomicU64::new(0);
+static REWRITE_ORDER: pengvin_probe::Mutex<()> = pengvin_probe::Mutex::new(());
 
 const JZ: &[u8] = &[0x0f, 0x84];
 const JNE: &[u8] = &[0x0f, 0x85];
@@ -140,7 +151,7 @@ const JMP: &[u8] = &[0xe9];
 #[derive(Default)]
 struct Code {
     bytes: Vec<u8>,
-    labels: [Option<usize>; 6],
+    labels: [Option<usize>; 10],
     jumps: Vec<(usize, Label)>,
 }
 
@@ -182,13 +193,14 @@ impl Code {
 }
 
 fn stub_code(site: &Site, at: usize, stub: usize, shared: usize) -> Option<Vec<u8>> {
-    if [site.base, site.index, site.source].contains(&RSP) {
+    if [site.base, site.index].contains(&RSP) || !matches!(site.source, RAX | R10 | RSI) {
         return None;
     }
     let len = site.store + store_len(site);
     let disp8 = |field: usize| u8::try_from(field).ok();
     let mut c = Code::default();
     c.put(&[0x50, 0x51, 0x52]);
+    c.put(&lea_rcx(site.base, site.index)?);
     c.put(&[0x65, 0x48, 0x8b, 0x14, 0x25]);
     c.put_u32(TEB_LANE)?;
     c.put(&[0x48, 0x85, 0xd2]);
@@ -196,6 +208,17 @@ fn stub_code(site: &Site, at: usize, stub: usize, shared: usize) -> Option<Vec<u
     c.put(&[0x64, 0x48, 0x8b, 0x04, 0x25, 0, 0, 0, 0]);
     c.put(&[0x48, 0x3b, 0x42, disp8(LANE_OWNER)?]);
     c.jump(JNE, Label::Shared);
+    c.mark(Label::Publish);
+    if site.source == RAX {
+        c.put(&[0x48, 0x8b, 0x44, 0x24, 0x10]);
+    }
+    c.put(&[0x48 | ((site.source >> 3) << 2), 0x89, 0x42 | ((site.source & 7) << 3), disp8(LANE_SOURCE)?]);
+    c.put(&[0x48, 0x87, 0x4a, disp8(LANE_DESTINATION)?]);
+    c.mark(Label::Check);
+    c.put(&[0x48, 0xa1]);
+    c.put(&(&raw const REWRITING as u64).to_le_bytes());
+    c.put(&[0x48, 0x85, 0xc0]);
+    c.jump(JNE, Label::Gated);
     c.mark(Label::Claim);
     c.put(&[0x48, 0xff, 0x42, disp8(LANE_CLAIMED)?]);
     c.put(&[0x52]);
@@ -203,8 +226,8 @@ fn stub_code(site: &Site, at: usize, stub: usize, shared: usize) -> Option<Vec<u
     c.put(&[0x48, 0x8b, 0x4c, 0x24, 0x10]);
     c.put(&[0x48, 0x8b, 0x54, 0x24, 0x08]);
     c.put(&site.bytes[..len]);
-    c.put(&lea_rcx(site.base, site.index)?);
     c.put(&[0x48, 0x8b, 0x14, 0x24]);
+    c.put(&[0x48, 0x8b, 0x4a, disp8(LANE_DESTINATION)?]);
     c.put(&[0x48, 0x8b, 0x42, disp8(LANE_PUBLISHED)?]);
     c.put(&[0x25]);
     c.put_u32(DEST_MASK)?;
@@ -216,6 +239,7 @@ fn stub_code(site: &Site, at: usize, stub: usize, shared: usize) -> Option<Vec<u
     c.put(&[0xc5, 0xfc, 0x11, 0x84, 0x02]);
     c.put_u32(LANE_WORDS)?;
     c.put(&[0x48, 0xff, 0x42, disp8(LANE_PUBLISHED)?]);
+    c.put(&[0x48, 0xc7, 0x42, disp8(LANE_DESTINATION)?, 0, 0, 0, 0]);
     c.put(&[0x80, 0x7a, disp8(LANE_SHARED)?, 0]);
     c.jump(JNE, Label::Unlock);
     c.mark(Label::Done);
@@ -233,11 +257,57 @@ fn stub_code(site: &Site, at: usize, stub: usize, shared: usize) -> Option<Vec<u
     c.put(&[0xb8, 1, 0, 0, 0]);
     c.put(&[0x87, 0x42, disp8(LANE_LOCK)?]);
     c.put(&[0x85, 0xc0]);
-    c.jump(JZ, Label::Claim);
+    c.jump(JZ, Label::Publish);
     c.mark(Label::Pause);
     c.put(&[0xf3, 0x90]);
     c.jump(JMP, Label::Spin);
+    c.mark(Label::Gated);
+    c.put(&[0x48, 0x83, 0xe8, SLOT_LAST]);
+    for slot in [LANE_SOURCE, LANE_DESTINATION] {
+        c.put(&[0x48, 0x8b, 0x4a, disp8(slot)?]);
+        c.put(&[0x48, 0x29, 0xc1, 0x81, 0xe1]);
+        c.put_u32(PAGE_MASK as usize)?;
+        c.put(&[0x83, 0xf9, 2 * SLOT_LAST]);
+        c.jump(&[0x0f, 0x86], Label::GateSpin);
+    }
+    c.jump(JMP, Label::Claim);
+    c.mark(Label::GateSpin);
+    c.put(&[0xf3, 0x90]);
+    c.jump(JMP, Label::Check);
     c.finish()
+}
+
+struct Gate {
+    _order: pengvin_probe::MutexGuard<'static, ()>,
+}
+
+impl Drop for Gate {
+    fn drop(&mut self) {
+        REWRITING.store(0, Ordering::Release);
+    }
+}
+
+fn close_in(lanes: &Lanes, at: u64) -> Option<Gate> {
+    if at == 0 || at & PAGE_MASK > PAGE_MASK - u64::from(SLOT_LAST) {
+        return None;
+    }
+    let first = at.wrapping_sub(u64::from(SLOT_LAST));
+    let overlaps_page_offset = |address: u64| address.wrapping_sub(first) & PAGE_MASK <= u64::from(2 * SLOT_LAST);
+    let gate = Gate { _order: REWRITE_ORDER.lock().unwrap_or_else(|e| e.into_inner()) };
+    REWRITING.store(at, Ordering::SeqCst);
+    for l in 0..lanes.made() {
+        let lane = lanes.lane(l);
+        let dst = field(lane, LANE_DESTINATION).load(Ordering::Acquire);
+        if dst != 0 && (overlaps_page_offset(dst) || overlaps_page_offset(field(lane, LANE_SOURCE).load(Ordering::Relaxed))) {
+            return None;
+        }
+    }
+    Some(gate)
+}
+
+pub fn try_rewrite(at: u64, write: &mut dyn FnMut() -> Option<bool>) -> Option<bool> {
+    let _gate = close_in(&LANES, at)?;
+    write()
 }
 
 pub type CompactCopy = (u64, [u32; 8]);
@@ -385,12 +455,11 @@ pub unsafe fn watch(
     size: usize,
     sink: CompactSink,
     begin_epoch: fn() -> u64,
-) -> bool {
+) -> Result<bool, &'static str> {
     use crate::frame_rate::Patched;
 
     let Some(shared) = LANES.shared() else {
-        tracing::warn!("table copies: no memory for the lanes; the table writers are left alone");
-        return false;
+        return Err("Not enough memory to track texture changes.");
     };
     let mut hooked = 0;
     for site in &SITES {
@@ -436,8 +505,8 @@ pub unsafe fn watch(
         of = SITES.len(),
         "table copies: the title's table writers hand what they copy to the slot map"
     );
-    if hooked == 0 {
-        return false;
+    if hooked != SITES.len() {
+        return Err("Could not track texture changes in this build of the title.");
     }
     *DRAIN.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(CompactDrain::new(&LANES, sink, begin_epoch)));
     let worker =
@@ -459,9 +528,9 @@ pub unsafe fn watch(
         });
     if let Err(why) = worker {
         tracing::warn!(%why, "no table copy reader");
-        return false;
+        return Ok(false);
     }
-    hooked == SITES.len()
+    Ok(true)
 }
 
 static WORKER_PIN: AtomicUsize = AtomicUsize::new(0);
@@ -717,48 +786,15 @@ pub fn drain_now() {
     let _ = drain_now_paced();
 }
 
-#[cfg(test)]
-mod tests {
+/// A stand-in for a title thread and its table writer, for tests here and in the crates that write
+/// the slots the title copies into.
+#[cfg(any(test, feature = "testing"))]
+pub mod testing {
     use super::*;
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-    const TEB_WORDS: usize = 0x2000 / 8;
+    pub(super) const TEB_WORDS: usize = 0x2000 / 8;
 
-    struct TitleThread<'a> {
-        teb: Box<[u64; TEB_WORDS]>,
-        lanes: &'a Lanes,
-    }
-
-    impl<'a> TitleThread<'a> {
-        fn enter(lanes: &'a Lanes) -> Self {
-            let mut teb = Box::new([0u64; TEB_WORDS]);
-            teb[0x48 / 8] = u64::from(pengvin_linux::thread::tid());
-            lanes.take(teb.as_ptr() as usize, this_thread());
-            set_gs(teb.as_ptr() as usize);
-            Self { teb, lanes }
-        }
-
-        fn at(&self) -> usize {
-            self.teb.as_ptr() as usize
-        }
-
-        fn lane(&self) -> usize {
-            self.teb[TEB_LANE / 8] as usize
-        }
-
-        fn current(&self) {
-            set_gs(self.at());
-        }
-    }
-
-    impl Drop for TitleThread<'_> {
-        fn drop(&mut self) {
-            set_gs(0);
-            self.lanes.give(self.at());
-        }
-    }
-
-    fn set_gs(base: usize) {
+    pub(super) fn set_gs(base: usize) {
         const ARCH_SET_GS: libc::c_int = 0x1001;
         // SAFETY: the test thread's own `GS:`, which nothing else of it uses on Linux.
         let done = unsafe { libc::syscall(libc::SYS_arch_prctl, ARCH_SET_GS, base) };
@@ -771,7 +807,7 @@ mod tests {
         code.extend([rex, 0x89, modrm]);
     }
 
-    fn build_trampoline(
+    pub(super) fn build_trampoline(
         site: &Site,
         stub_fn: impl FnOnce(usize, usize) -> Option<Vec<u8>>,
     ) -> extern "win64" fn(usize, usize, usize) {
@@ -812,6 +848,83 @@ mod tests {
         let code = pengvin_linux::mem::code(&page).unwrap().as_ptr();
         // SAFETY: the entry above is win64 code taking three registers.
         unsafe { std::mem::transmute(code) }
+    }
+
+    /// The calling thread as a title thread with a lane of its own, and the first table writer's
+    /// stub as the title runs it. The lane is given back when this is dropped, on the same thread.
+    pub struct TitleCopier {
+        teb: Box<[u64; TEB_WORDS]>,
+        call: extern "win64" fn(usize, usize, usize),
+    }
+
+    impl TitleCopier {
+        pub fn enter() -> Self {
+            let mut teb = Box::new([0u64; TEB_WORDS]);
+            teb[0x48 / 8] = u64::from(pengvin_linux::thread::tid());
+            let at = teb.as_mut_ptr() as usize;
+            LANES.take(at, this_thread());
+            set_gs(at);
+            let shared = LANES.shared().expect("a shared lane");
+            let site = &SITES[0];
+            let call = build_trampoline(site, |at, stub| stub_code(site, at, stub, shared));
+            Self { teb, call }
+        }
+
+        /// Copies the eight words at `src` to `dst` as the title's table writer does.
+        ///
+        /// # Safety
+        /// `src` is readable and `dst` writable for 32 bytes.
+        pub unsafe fn copy(&self, dst: *mut [u32; 8], src: *const [u32; 8]) {
+            (self.call)(dst as usize, 0, src as usize);
+        }
+    }
+
+    impl Drop for TitleCopier {
+        fn drop(&mut self) {
+            set_gs(0);
+            LANES.give(self.teb.as_mut_ptr() as usize);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::testing::{TEB_WORDS, build_trampoline, set_gs};
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    struct TitleThread<'a> {
+        teb: Box<[u64; TEB_WORDS]>,
+        lanes: &'a Lanes,
+    }
+
+    impl<'a> TitleThread<'a> {
+        fn enter(lanes: &'a Lanes) -> Self {
+            let mut teb = Box::new([0u64; TEB_WORDS]);
+            teb[0x48 / 8] = u64::from(pengvin_linux::thread::tid());
+            lanes.take(teb.as_ptr() as usize, this_thread());
+            set_gs(teb.as_ptr() as usize);
+            Self { teb, lanes }
+        }
+
+        fn at(&self) -> usize {
+            self.teb.as_ptr() as usize
+        }
+
+        fn lane(&self) -> usize {
+            self.teb[TEB_LANE / 8] as usize
+        }
+
+        fn current(&self) {
+            set_gs(self.at());
+        }
+    }
+
+    impl Drop for TitleThread<'_> {
+        fn drop(&mut self) {
+            set_gs(0);
+            self.lanes.give(self.at());
+        }
     }
 
     fn copier(lanes: &Lanes, site: &Site) -> extern "win64" fn(usize, usize, usize) {
@@ -1056,6 +1169,68 @@ mod tests {
         );
         drop(newer);
         older.current();
+    }
+
+    #[test]
+    fn a_copy_that_meets_the_closed_gate_stores_only_once_it_opens() {
+        let lanes = Box::new(Lanes::new());
+        let lanes: &Lanes = &lanes;
+        lanes.shared().expect("a shared lane");
+        let call = copier(lanes, &SITES[0]) as usize;
+        let src = [0x6a7e_0000u32, 1, 2, 3, 4, 5, 6, 7];
+        #[repr(align(32))]
+        struct Slot([u32; 8]);
+        let mut dest = Slot([0u32; 8]);
+        let slot = &mut dest.0;
+        let at = &raw mut *slot as usize;
+        let (lane_of, returned) = (AtomicU64::new(0), AtomicBool::new(false));
+        std::thread::scope(|s| {
+            let gate = close_in(lanes, at as u64).unwrap();
+            s.spawn(|| {
+                let thread = TitleThread::enter(lanes);
+                lane_of.store(thread.lane() as u64, Ordering::Release);
+                let f: extern "win64" fn(usize, usize, usize) = unsafe { std::mem::transmute(call) };
+                f(at, 0, &raw const src as usize);
+                returned.store(true, Ordering::Release);
+            });
+            let start = std::time::Instant::now();
+            loop {
+                let lane = lane_of.load(Ordering::Acquire) as usize;
+                if lane != 0 && field(lane, LANE_DESTINATION).load(Ordering::Acquire) == at as u64 {
+                    break;
+                }
+                assert!(!returned.load(Ordering::Acquire) && start.elapsed().as_secs() < 5);
+                std::thread::yield_now();
+            }
+            let lane = lane_of.load(Ordering::Acquire) as usize;
+            assert!(!returned.load(Ordering::Acquire), "the copy went through the closed gate");
+            // SAFETY: the test's own slot, which only the stub writes.
+            assert_eq!(unsafe { (at as *const [u32; 8]).read_volatile() }, [0; 8], "stored while the gate was closed");
+            assert_eq!((claimed(lane).load(Ordering::SeqCst), published(lane)), (0, 0), "a waiting copy holds no claim");
+            drop(gate);
+        });
+        assert!(returned.load(Ordering::Acquire));
+        assert_eq!(*slot, src);
+        let mut drain = CompactDrain::new(lanes, noop_compact_sink, noop_begin_epoch);
+        let drained = drain.drain_batch();
+        assert_eq!((drained.lost, drained.next, drained.pending), (0, 1, false));
+        assert_eq!(drain.records, vec![(at as u64, src)]);
+    }
+
+    #[test]
+    fn an_active_copy_refuses_rewrites_of_either_page_offset() {
+        let lanes = Box::new(Lanes::new());
+        let thread = TitleThread::enter(&lanes);
+        let lane = thread.lane();
+        field(lane, LANE_SOURCE).store(0x20a0, Ordering::Relaxed);
+        field(lane, LANE_DESTINATION).store(0x1000, Ordering::SeqCst);
+        for at in [0x1000, 0x20a0, 0x30a0] {
+            assert!(close_in(&lanes, at).is_none());
+            assert!(close_in(&lanes, at + 31).is_none());
+            assert!(close_in(&lanes, at - 32).is_some());
+        }
+        field(lane, LANE_DESTINATION).store(0, Ordering::Release);
+        assert!(close_in(&lanes, 0x1000).is_some());
     }
 
     #[test]

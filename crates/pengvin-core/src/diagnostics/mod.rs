@@ -97,12 +97,46 @@ pub struct Stability {
     pub duration_secs: u32,
     pub shaders_ms: Option<u32>,
     pub startup_ms: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub startup_step: Option<StartupStep>,
     pub first_frame_ms: Option<u32>,
     pub exit_code: Option<i32>,
     pub signal: Option<i32>,
     pub outcome: Outcome,
     pub crash: Option<crash::Crash>,
     pub gpu: Option<gpu::GpuFault>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum StartupStep {
+    Settings,
+    Requirements,
+    RunLock,
+    SettingsMigration,
+    Setup,
+    Mesa,
+    Fsr4,
+    FsrMfg,
+    RayRegeneration,
+    Dlss,
+    Dlssg,
+    Xess,
+    Xefg,
+    ApexNr,
+    Directories,
+    Executable,
+    Cpu,
+    ThreadWait,
+    Network,
+    Display,
+    Adapter,
+    TitleSettings,
+    Storage,
+    Instance,
+    Upscaler,
+    TitleLoad,
+    Renderer,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

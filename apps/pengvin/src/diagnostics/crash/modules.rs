@@ -161,18 +161,35 @@ fn library(path: &str, options: &Options, exe: Option<&Path>) -> (String, Origin
 }
 
 fn image(path: &Path, options: &Options) -> (String, Origin) {
-    let name = file_name(&path.to_string_lossy());
-    if path.starts_with(&options.game)
-        && !name.is_empty()
-        && !options
-            .mods
-            .as_deref()
-            .is_some_and(|mods| path.starts_with(mods))
-    {
-        (name, Origin::Title)
-    } else {
-        ("mod".to_owned(), Origin::Mod)
+    use crate::run::plan::{GAME_EXE, TITLE_DLLS};
+
+    if options.mods.as_deref().is_some_and(|mods| path.starts_with(mods)) {
+        return ("mod".to_owned(), Origin::Mod);
     }
+    if options.providers.iter().any(|provider| provider == path) {
+        return (file_name(&path.to_string_lossy()), Origin::Library);
+    }
+    if path.parent() == Some(options.title_dir.as_path()) {
+        let name = file_name(&path.to_string_lossy());
+        let known = [
+            GAME_EXE,
+            "amd_fidelityfx_loader_xbox.dll",
+            "amd_fidelityfx_upscaler_xbox.dll",
+            "concrt140.dll",
+            "msvcp140_1.dll",
+            "msvcp140_2.dll",
+            "msvcp140_atomic_wait.dll",
+            "msvcp140_codecvt_ids.dll",
+            "vccorlib140.dll",
+            "vcomp140.dll",
+            "XboxBvhBuilder.dll",
+            "XCurl.dll",
+        ];
+        if let Some(original) = known.into_iter().chain(TITLE_DLLS).find(|dll| dll.eq_ignore_ascii_case(&name)) {
+            return (original.to_owned(), Origin::Title);
+        }
+    }
+    ("mod".to_owned(), Origin::Mod)
 }
 
 fn mod_copies(pid: i32) -> HashMap<PathBuf, PathBuf> {

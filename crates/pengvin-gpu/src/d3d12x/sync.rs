@@ -1,5 +1,5 @@
 use std::any::Any;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use pengvin_probe::{Condvar, Mutex};
@@ -24,7 +24,40 @@ pub(crate) const LANES: usize =
 
 static LAST: [AtomicU64; LANES] = [const { AtomicU64::new(0) }; LANES];
 type Lists = HashMap<VkCommandBuffer, Recording>;
-static LISTS: std::sync::LazyLock<Mutex<Lists>> = std::sync::LazyLock::new(Mutex::default);
+
+#[derive(Default)]
+struct Recordings {
+    live: Lists,
+    recent: [VecDeque<(u64, u64)>; LANES],
+}
+
+impl Recordings {
+    fn submitted(&mut self, closed: u64, lane: usize, value: u64) {
+        if closed == 0 || closed == RECORDING {
+            return;
+        }
+        let recent = &mut self.recent[lane];
+        if recent.len() == 256 {
+            recent.pop_front();
+        }
+        recent.push_back((closed, value));
+    }
+
+    fn unconfirmed(&self, completed: Points) -> HashMap<u64, u16> {
+        const { assert!(LANES <= u16::BITS as usize) }
+        let mut mask = HashMap::new();
+        for (lane, sent) in self.recent.iter().enumerate() {
+            for &(closed, value) in sent {
+                if value > completed[lane] {
+                    *mask.entry(closed).or_default() |= 1 << lane;
+                }
+            }
+        }
+        mask
+    }
+}
+
+static LISTS: std::sync::LazyLock<Mutex<Recordings>> = std::sync::LazyLock::new(Mutex::default);
 static OPENED: AtomicU64 = AtomicU64::new(0);
 static SEQ: AtomicU64 = AtomicU64::new(0);
 const RECORDING: u64 = u64::MAX;
@@ -70,7 +103,6 @@ struct Recording {
     things: Vec<Box<dyn Any + Send>>,
     pending: usize,
     sent: Points,
-    submitted_close: u64,
     /// Let go while submissions of it were queued, by its list (`Some(false)`) or by its allocator (`Some(true)`): the last of
     /// them ends it.
     gone: Option<bool>,
@@ -82,7 +114,7 @@ impl Recording {
     }
 }
 
-fn lists() -> pengvin_probe::MutexGuard<'static, Lists> {
+fn lists() -> pengvin_probe::MutexGuard<'static, Recordings> {
     LISTS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -486,7 +518,7 @@ pub(super) fn opened_in(cmd: VkCommandBuffer, list_start: Option<u64>) -> u64 {
     }
     let mut lists = lists();
     let turn = OPENED.fetch_add(1, Ordering::AcqRel) + 1;
-    let list = lists.entry(cmd).or_default();
+    let list = lists.live.entry(cmd).or_default();
     if list.id == 0 { list.id = turn; }
     list.turn = turn;
     list.list_start = list_start.unwrap_or(turn);
@@ -503,7 +535,7 @@ pub(crate) fn closed(cmd: VkCommandBuffer) -> u64 {
     }
     let (closed, scratch) = {
         let mut lists = lists();
-        let Some(list) = lists.get_mut(&cmd).filter(|l| l.turn != 0) else {
+        let Some(list) = lists.live.get_mut(&cmd).filter(|l| l.turn != 0) else {
             return 0;
         };
         list.closed = SEQ.fetch_add(1, Ordering::AcqRel) + 1;
@@ -517,11 +549,11 @@ pub(crate) fn take_scratch(cmd: VkCommandBuffer) -> (u64, Option<crate::host_rt:
     if cmd == 0 {
         return (0, None);
     }
-    lists().get_mut(&cmd).filter(|l| l.closed == RECORDING).map_or((0, None), |l| (l.turn, l.scratch.take()))
+    lists().live.get_mut(&cmd).filter(|l| l.closed == RECORDING).map_or((0, None), |l| (l.turn, l.scratch.take()))
 }
 
 pub(crate) fn keep_scratch(cmd: VkCommandBuffer, turn: u64, scratch: crate::host_rt::ListScratch) {
-    let refused = match lists().get_mut(&cmd) {
+    let refused = match lists().live.get_mut(&cmd) {
         Some(l) if l.turn == turn && l.closed == RECORDING => l.scratch.replace(scratch),
         _ => Some(scratch),
     };
@@ -529,7 +561,7 @@ pub(crate) fn keep_scratch(cmd: VkCommandBuffer, turn: u64, scratch: crate::host
 }
 
 pub(crate) fn turn(cmd: VkCommandBuffer) -> u64 {
-    lists().get(&cmd).map_or(0, |l| l.turn)
+    lists().live.get(&cmd).map_or(0, |l| l.turn)
 }
 
 pub(crate) fn now() -> u64 {
@@ -549,7 +581,7 @@ pub(super) fn abandon_list(recordings: &mut Vec<(VkCommandBuffer, u64)>) {
     before_end();
     let ended = {
         let mut lists = lists();
-        recordings.retain(|&(cmd, turn)| match lists.get_mut(&cmd).filter(|l| l.turn == turn) {
+        recordings.retain(|&(cmd, turn)| match lists.live.get_mut(&cmd).filter(|l| l.turn == turn) {
             Some(list) if list.queued() => {
                 list.gone.get_or_insert(false);
                 false
@@ -557,7 +589,7 @@ pub(super) fn abandon_list(recordings: &mut Vec<(VkCommandBuffer, u64)>) {
             found => found.is_some(),
         });
         let cmds: SmallVec<[VkCommandBuffer; 4]> = recordings.drain(..).map(|(cmd, _)| cmd).collect();
-        end(&mut lists, &cmds, false)
+        end(&mut lists.live, &cmds, false)
     };
     let_go(ended);
 }
@@ -594,7 +626,7 @@ pub(super) fn defer_batches<'a>(batches: impl IntoIterator<Item = (&'a mut Batch
     let mut lists = lists();
     for (batch, dependencies) in batches {
         for &cmd in &batch.cmds {
-            let list = attached(&mut lists, cmd);
+            let list = attached(&mut lists.live, cmd);
             list.pending += 1;
             batch.recordings.push((list.id, list.closed));
             dependencies.gpu_wait |= list.dependencies.gpu_wait;
@@ -609,19 +641,15 @@ pub(crate) fn hold<T: Send + 'static>(cmd: VkCommandBuffer, thing: T) {
         return;
     }
     let thing = Box::new(thing);
-    attached(&mut lists(), cmd).things.push(thing);
+    attached(&mut lists().live, cmd).things.push(thing);
 }
 
-pub(super) fn unfinished_closes() -> std::collections::HashSet<u64> {
+pub(super) fn unconfirmed_closes() -> HashMap<u64, u16> {
     let lanes = active_lanes();
     let Ok(lists) = LISTS.try_lock() else { return Default::default() };
-    let completed: Points = std::array::from_fn(|i| {
+    lists.unconfirmed(std::array::from_fn(|i| {
         lanes.get(i).map_or(u64::MAX, |lane| lane.completed.load(Ordering::Acquire))
-    });
-    lists.values()
-        .filter(|l| l.submitted_close != 0 && l.sent.iter().zip(&completed).any(|(sent, done)| sent > done))
-        .map(|l| l.submitted_close)
-        .collect()
+    }))
 }
 
 pub(crate) fn progress(execution: &mut pengvin_core::diagnostics::gpu::Execution) {
@@ -659,19 +687,19 @@ pub(crate) fn lane_reached(lane: usize) -> Option<Result<u64, VkResult>> {
 
 pub(crate) fn retile_after(cmd: VkCommandBuffer, jobs: Vec<RetileJob>) {
     if cmd != 0 && !jobs.is_empty() {
-        attached(&mut lists(), cmd).after.extend(jobs);
+        attached(&mut lists().live, cmd).after.extend(jobs);
     }
 }
 
 pub(crate) fn marked(cmd: VkCommandBuffer, mark: Marked) {
     if cmd != 0 {
-        attached(&mut lists(), cmd).dependencies.marks.push(mark);
+        attached(&mut lists().live, cmd).dependencies.marks.push(mark);
     }
 }
 
 pub(crate) fn gpu_wait(cmd: VkCommandBuffer) {
     if cmd != 0 {
-        attached(&mut lists(), cmd).dependencies.gpu_wait = true;
+        attached(&mut lists().live, cmd).dependencies.gpu_wait = true;
     }
 }
 
@@ -820,17 +848,17 @@ pub(crate) fn clock_query_recorded(cmd: VkCommandBuffer) {
 #[cfg(test)]
 fn marks_in(cmds: &[VkCommandBuffer]) -> Vec<Marked> {
     let lists = lists();
-    cmds.iter().filter_map(|c| lists.get(c)).flat_map(|l| &l.dependencies.marks).copied().collect()
+    cmds.iter().filter_map(|c| lists.live.get(c)).flat_map(|l| &l.dependencies.marks).copied().collect()
 }
 
 fn retiles_after(cmds: &[VkCommandBuffer]) -> Vec<RetileJob> {
     let lists = lists();
-    cmds.iter().filter_map(|c| lists.get(c)).flat_map(|l| &l.after).cloned().collect()
+    cmds.iter().filter_map(|c| lists.live.get(c)).flat_map(|l| &l.after).cloned().collect()
 }
 
 #[cfg(test)]
 pub(crate) fn discarded(cmds: &[VkCommandBuffer]) {
-    let ended = end(&mut lists(), cmds, true);
+    let ended = end(&mut lists().live, cmds, true);
     let_go(ended);
 }
 
@@ -839,14 +867,14 @@ pub(super) fn recycle<T: Send + Sync + 'static>(cmds: &[VkCommandBuffer], take: 
         return true;
     }
     let mut lists = lists();
-    let ready = cmds.iter().filter_map(|c| lists.get(c)).all(|l| !l.queued() && confirmed(&l.sent));
+    let ready = cmds.iter().filter_map(|c| lists.live.get(c)).all(|l| !l.queued() && confirmed(&l.sent));
     let ended = if ready {
-        end(&mut lists, cmds, true)
+        end(&mut lists.live, cmds, true)
     } else {
         let batch = Arc::new(take());
         let mut immediate = SmallVec::<[VkCommandBuffer; 8]>::new();
         for &cmd in cmds {
-            if let Some(list) = lists.get_mut(&cmd) {
+            if let Some(list) = lists.live.get_mut(&cmd) {
                 list.things.push(Box::new(batch.clone()));
                 if list.queued() {
                     list.gone = Some(true);
@@ -855,7 +883,7 @@ pub(super) fn recycle<T: Send + Sync + 'static>(cmds: &[VkCommandBuffer], take: 
             }
             immediate.push(cmd);
         }
-        end(&mut lists, &immediate, true)
+        end(&mut lists.live, &immediate, true)
     };
     drop(lists);
     let_go(ended);
@@ -883,7 +911,7 @@ fn end(lists: &mut Lists, cmds: &[VkCommandBuffer], discard: bool) -> Ended {
     let ended = cmds.iter().filter_map(|cmd| {
         let list = lists.remove(cmd)?;
         if !discard && list.sent != [0; LANES] {
-            lists.insert(*cmd, Recording { sent: list.sent, submitted_close: list.submitted_close, ..Recording::default() });
+            lists.insert(*cmd, Recording { sent: list.sent, ..Recording::default() });
         }
         Some(list)
     }).collect();
@@ -990,7 +1018,7 @@ fn two_lanes(
 fn passed_points(cmds: &[VkCommandBuffer]) -> Result<Points, ()> {
     let lists = lists();
     let mut last = [0; LANES];
-    for list in cmds.iter().filter_map(|c| lists.get(c)) {
+    for list in cmds.iter().filter_map(|c| lists.live.get(c)) {
         if list.pending > 0 {
             return Err(());
         }
@@ -1199,7 +1227,7 @@ pub(crate) fn retiring() -> u64 {
 pub(crate) fn retire_passed<T: 'static>(cmds: &[VkCommandBuffer], ours: impl Fn(&T) -> bool) {
     let mut entries: Vec<(u64, u64)> = {
         let lists = lists();
-        cmds.iter().filter_map(|c| lists.get(c)).filter(|l| l.turn != 0).map(|l| (l.list_start, l.closed)).collect()
+        cmds.iter().filter_map(|c| lists.live.get(c)).filter(|l| l.turn != 0).map(|l| (l.list_start, l.closed)).collect()
     };
     OpenSnapshot::build(&mut entries);
     let snapshot = OpenSnapshot { watermark: OPENED.load(Ordering::Acquire), entries };
@@ -1244,14 +1272,11 @@ impl Drop for Batch {
             let mut lists = lists();
             let mut gone: [SmallVec<[VkCommandBuffer; 4]>; 2] = Default::default();
             for (&cmd, &(id, closed)) in self.cmds.iter().zip(&self.recordings) {
-                let Some(list) = lists.get_mut(&cmd).filter(|l| l.id == id) else {
+                let Some(list) = lists.live.get_mut(&cmd).filter(|l| l.id == id) else {
                     continue;
                 };
                 list.pending -= 1;
                 if let Some((lane, value)) = self.sent {
-                    if closed != 0 && closed != RECORDING {
-                        list.submitted_close = closed;
-                    }
                     if let Some(before) = list.submitted(lane, value) {
                         second.push((cmd, before));
                     }
@@ -1259,10 +1284,13 @@ impl Drop for Batch {
                 if !list.queued() && let Some(discarded) = list.gone {
                     gone[usize::from(discarded)].push(cmd);
                 }
+                if let Some((lane, value)) = self.sent {
+                    lists.submitted(closed, lane, value);
+                }
             }
             [false, true].map(|discard| {
                 let cmds = &gone[usize::from(discard)];
-                (!cmds.is_empty()).then(|| end(&mut lists, cmds, discard))
+                (!cmds.is_empty()).then(|| end(&mut lists.live, cmds, discard))
             })
         };
         ended.into_iter().flatten().for_each(let_go);
@@ -1333,7 +1361,7 @@ fn snapshot_open(scratch: &mut Vec<(u64, u64)>) -> OpenSnapshot {
     scratch.clear();
     let watermark = {
         let lists = lists();
-        scratch.extend(lists.values().filter(|l| l.turn != 0).map(|l| (l.list_start, l.closed)));
+        scratch.extend(lists.live.values().filter(|l| l.turn != 0).map(|l| (l.list_start, l.closed)));
         OPENED.load(Ordering::Acquire)
     };
     OpenSnapshot::build(scratch);

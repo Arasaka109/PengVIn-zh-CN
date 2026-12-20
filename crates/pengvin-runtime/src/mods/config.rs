@@ -513,6 +513,13 @@ impl ConfigRegistry {
         rows
     }
 
+    pub(super) fn save_records<'a>(&self, root: &Path, loaded: impl IntoIterator<Item = &'a str>) {
+        let rows = self.rows();
+        for id in loaded {
+            super::saved_settings::write(root, id, rows.get(id).map_or(&[], Vec::as_slice));
+        }
+    }
+
     pub(super) fn kind(&self, id: ConfigId) -> Option<ConfigKind> {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.entries.iter().find(|e| e.id == id).map(|e| e.kind.view())

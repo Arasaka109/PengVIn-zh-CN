@@ -7,6 +7,7 @@ pub(crate) use pengvin_canvas::font;
 mod layout;
 mod model;
 mod overlay;
+mod overlay_worker;
 pub(crate) mod paint;
 mod results;
 mod stats;
@@ -303,6 +304,7 @@ pub type OverlayDraw = Arc<dyn Fn(&Overlay) + Send + Sync>;
 pub struct FrameInput {
     pub level: Level,
     pub overlay: Option<OverlayDraw>,
+    pub controls: Option<OverlayDraw>,
     pub layer: BenchmarkLayer,
 }
 
@@ -324,10 +326,12 @@ impl BenchmarkLayer {
 pub(crate) struct Hud {
     worker: Option<Worker>,
     worker_refused: bool,
-    mods: ModCanvas,
+    indicators: ModCanvas,
+    overlays: overlay_worker::Queue,
     worker_on: bool,
     perf: Layer<Weak<SampledPanel>>,
     overlay: Layer<Weak<SampledPanel>>,
+    controls: Layer<Weak<SampledPanel>>,
     benchmark_panel: Option<BenchmarkPanel>,
     benchmark_uploaded: Vec<Option<Encoding>>,
     staging_gen: Vec<Option<u64>>,
@@ -342,6 +346,7 @@ pub(crate) struct Hud {
     /// present's, so the next present's copy into it waits for them with a barrier.
     shown: Option<VkBufferAlloc>,
     mod_shown: Option<VkBufferAlloc>,
+    controls_shown: Option<VkBufferAlloc>,
 }
 
 /// The panel `Hud::record_held` left on the card, for `copy` onto each frame shown.
@@ -357,12 +362,13 @@ pub(crate) struct Held {
 #[derive(Default)]
 pub(crate) struct HeldPanels {
     pub mod_overlay: Option<Held>,
+    pub controls: Option<Held>,
     pub perf_hud: Option<Held>,
 }
 
 impl HeldPanels {
     pub(crate) fn iter(&self) -> impl Iterator<Item = &Held> {
-        self.mod_overlay.iter().chain(self.perf_hud.iter())
+        self.mod_overlay.iter().chain(&self.controls).chain(&self.perf_hud)
     }
 }
 
@@ -478,10 +484,12 @@ impl Hud {
         Hud {
             worker: None,
             worker_refused: false,
-            mods: ModCanvas::default(),
+            indicators: ModCanvas::default(),
+            overlays: overlay_worker::Queue::default(),
             worker_on: false,
             perf: Layer::new(frames_in_flight),
             overlay: Layer::new(frames_in_flight),
+            controls: Layer::new(frames_in_flight),
             benchmark_panel: None,
             benchmark_uploaded: vec![None; frames_in_flight],
             staging_gen: vec![None; frames_in_flight],
@@ -493,6 +501,7 @@ impl Hud {
             frame: 0,
             shown: None,
             mod_shown: None,
+            controls_shown: None,
         }
     }
 
@@ -522,24 +531,40 @@ impl Hud {
         self.perf.panel(pass, panel);
     }
 
-    pub(crate) fn prepare_mod_overlay(&mut self, pass: Pass, picture: &Picture, layer: &BenchmarkLayer, input: &FrameInput) {
-        let output = picture.output();
-        let panel = input.overlay.as_deref().filter(|_| matches!(layer, BenchmarkLayer::None))
-            .and_then(|draw| self.mods.render(output, draw))
-            .map(|frame| Arc::new(SampledPanel::from_frame(frame, output)));
-        self.overlay.panel(pass, panel.as_ref());
+    pub(crate) fn request_mod_overlay(&mut self, extent: VkExtent2D, copy: bool, input: &FrameInput) {
+        let draw = input.overlay.as_ref().filter(|_| copy || matches!(input.layer, BenchmarkLayer::None));
+        self.overlays.request((extent.width, extent.height), copy, draw);
     }
 
-    pub(crate) fn planes(&self) -> (Option<Plane<'_>>, Option<Plane<'_>>) {
-        (self.perf.plane(), self.overlay.plane())
+    fn indicators(&mut self, picture: &Picture, input: &FrameInput) -> Option<ModFrame> {
+        self.indicators.render(picture.output(), input.controls.as_deref()?)
+    }
+
+    pub(crate) fn prepare_mod_overlay(&mut self, pass: Pass, picture: &Picture, layer: &BenchmarkLayer, input: &FrameInput) {
+        let ready = self.overlays.latest(picture.output(), false);
+        let panel = match ready.as_deref() {
+            Some(overlay_worker::Frame::Sampled(panel)) => Some(panel),
+            _ => None,
+        };
+        self.overlay.panel(pass, panel);
+        let controls = if matches!(layer, BenchmarkLayer::None) {
+            self.indicators(picture, input).map(|frame| Arc::new(SampledPanel::from_frame(frame, picture.output())))
+        } else {
+            None
+        };
+        self.controls.panel(pass, controls.as_ref());
+    }
+
+    pub(crate) fn planes(&self) -> (Option<Plane<'_>>, Option<Plane<'_>>, Option<Plane<'_>>) {
+        (self.perf.plane(), self.overlay.plane(), self.controls.plane())
     }
 
     /// One presented frame: records the mod overlay and performance HUD copies into `cmd`, which the caller has
     /// left with the image ready to present. The slot's fence must have been waited for.
     pub(crate) fn record(&mut self, ctx: &'static VkContext, cmd: VkCommandBuffer, slot: usize, picture: &Picture, input: &FrameInput) {
-        let (mod_overlay, perf_hud) = self.paint(ctx, slot, picture, input);
+        let (mod_overlay, controls, perf_hud) = self.paint(ctx, slot, picture, input);
         let output = (picture.extent.width, picture.extent.height);
-        for painted in mod_overlay.into_iter().chain(perf_hud) {
+        for painted in mod_overlay.into_iter().chain(controls).chain(perf_hud) {
             if let Some(at) = painted.place.at(painted.size, output) {
                 copy(ctx, cmd, painted.buffer, picture.image, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, at, painted.size, output, painted.regions.as_deref());
             }
@@ -549,10 +574,11 @@ impl Hud {
     /// One presented frame whose shown frames AMD draws later on the same queue: records each panel's copy into
     /// its device-local buffer in `cmd`, for `copy` onto each of them. The slot's fence must have been waited for.
     pub(crate) fn record_held(&mut self, ctx: &'static VkContext, cmd: VkCommandBuffer, slot: usize, picture: &Picture, input: &FrameInput) -> HeldPanels {
-        let (mod_painted, perf_painted) = self.paint(ctx, slot, picture, input);
+        let (mod_painted, controls, perf_painted) = self.paint(ctx, slot, picture, input);
         let mod_overlay = mod_painted.and_then(|p| Self::copy_to_held(ctx, cmd, &mut self.mod_shown, p, "mod overlay"));
         let perf_hud = perf_painted.and_then(|p| Self::copy_to_held(ctx, cmd, &mut self.shown, p, "performance HUD"));
-        HeldPanels { mod_overlay, perf_hud }
+        let controls = controls.and_then(|p| Self::copy_to_held(ctx, cmd, &mut self.controls_shown, p, "controls"));
+        HeldPanels { mod_overlay, controls, perf_hud }
     }
 
     fn copy_to_held(
@@ -601,24 +627,27 @@ impl Hud {
 
     /// Counts the frame and paints both the mod overlay (if active) and the F3 performance HUD (if enabled)
     /// into their own staging buffers for `slot`.
-    fn paint(&mut self, ctx: &'static VkContext, slot: usize, picture: &Picture, input: &FrameInput) -> (Option<Painted>, Option<Painted>) {
+    fn paint(&mut self, ctx: &'static VkContext, slot: usize, picture: &Picture, input: &FrameInput) -> (Option<Painted>, Option<Painted>, Option<Painted>) {
         let now = crate::frame::monotonic_ns();
         self.frames.frame(now, picture.shown, picture.made);
         self.frame += 1;
         let encoding = picture.encoding();
         let panel = self.sample(ctx, now, picture.request(input.level), Some(encoding));
-        let mod_overlay = input.overlay.as_deref().and_then(|draw| self.paint_mod_overlay(ctx, slot, picture, draw));
+        let mod_overlay = self.overlays.latest(picture.output(), true).and_then(|ready| match ready.as_ref() {
+            overlay_worker::Frame::Copy(frame) => Self::paint_overlay(ctx, slot, picture, &mut self.overlay, frame),
+            _ => None,
+        });
+        let controls = self.indicators(picture, input).and_then(|frame| Self::paint_overlay(ctx, slot, picture, &mut self.controls, &frame));
         let perf_hud = panel.and_then(|p| self.paint_perf(ctx, slot, &p, encoding));
-        (mod_overlay, perf_hud)
+        (mod_overlay, controls, perf_hud)
     }
 
-    fn paint_mod_overlay(&mut self, ctx: &'static VkContext, slot: usize, picture: &Picture, draw: impl FnOnce(&Overlay)) -> Option<Painted> {
-        let panel = self.mods.render(picture.output(), draw)?;
+    fn paint_overlay(ctx: &'static VkContext, slot: usize, picture: &Picture, layer: &mut Layer<Weak<SampledPanel>>, panel: &ModFrame) -> Option<Painted> {
         let bytes = panel.pixels.len() as u64 * 4;
-        let buffer = Self::buffer(ctx, self.overlay.staging(slot)?, bytes, "mod overlay")?;
+        let buffer = Self::buffer(ctx, layer.staging(slot)?, bytes, "mod overlay")?;
         // SAFETY: the slot fence has completed and the staging allocation holds the whole crop.
         let dest = unsafe { std::slice::from_raw_parts_mut(buffer.mapped.cast::<u32>(), panel.pixels.len()) };
-        overlay::for_copy(&panel, picture.encoding(), buffer.buffer, dest)
+        overlay::for_copy(panel, picture.encoding(), buffer.buffer, dest)
     }
 
     fn paint_perf(&mut self, ctx: &'static VkContext, slot: usize, ready: &Panel, encoding: Encoding) -> Option<Painted> {
@@ -790,14 +819,17 @@ impl Hud {
     pub(crate) fn destroy(&mut self) {
         self.perf.destroy();
         self.overlay.destroy();
+        self.controls.destroy();
         self.benchmark_staging.clear();
         self.shown = None;
         self.mod_shown = None;
+        self.controls_shown = None;
     }
 
     pub(crate) fn invalidate_upload(&mut self) {
         self.perf.invalidate();
         self.overlay.invalidate();
+        self.controls.invalidate();
     }
 }
 
@@ -1080,9 +1112,8 @@ mod tests {
 
     #[test]
     fn mod_overlay_and_performance_hud_do_not_suppress_each_other() {
-        let mut hud = Hud::new(2);
         let output = (1920, 1080);
-        let mod_panel = hud.mods.render(output, |d| unsafe {
+        let mod_panel = ModCanvas::default().render(output, |d| unsafe {
             (d.rect)(d.ctx, 40.0, 40.0, 20.0, 10.0, 1.0, 0.0, 0.0, 1.0, 0.0);
         })
         .expect("mod overlay renders a panel");
@@ -1114,6 +1145,7 @@ mod tests {
 
         // Act: collect both panels into HeldPanels as record_held does for framegen / direct copy.
         let both = HeldPanels {
+            controls: None,
             mod_overlay: Some(Held {
                 buffer: mod_painted.buffer,
                 place: mod_painted.place,
@@ -1134,12 +1166,14 @@ mod tests {
 
         // Also check single-panel cases work independently.
         let mod_only = HeldPanels {
+            controls: None,
             mod_overlay: both.mod_overlay,
             perf_hud: None,
         };
         assert_eq!(mod_only.iter().map(|h| h.buffer).collect::<Vec<_>>(), [101]);
 
         let perf_only = HeldPanels {
+            controls: None,
             mod_overlay: None,
             perf_hud: both.perf_hud,
         };

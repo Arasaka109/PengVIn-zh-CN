@@ -3,6 +3,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use pengvin_win32::settings::WindowSystem;
+
 use super::child::Exit;
 use super::driver::Gpu;
 use super::plan::sudo;
@@ -97,6 +99,7 @@ pub enum Cause {
     /// As `GpuMemory`, on a card whose resizable BAR is off, which puts the title's memory there.
     GpuMemoryRebarOff,
     SystemMemory,
+    Display(WindowSystem),
 }
 
 impl Cause {
@@ -108,11 +111,15 @@ impl Cause {
                  and Re-Size BAR (Smart Access Memory) in the BIOS, with CSM off"
             }
             Self::SystemMemory => "the computer was about to run out of memory",
+            Self::Display(WindowSystem::Wayland) => "Wayland failed: set Window system to Auto.",
+            Self::Display(WindowSystem::X11) => "X11 failed: set Window system to Auto.",
+            Self::Display(WindowSystem::Auto) => "Could not connect to Wayland or X11.",
         }
     }
 
     pub fn said(self) -> String {
         match self {
+            Self::Display(_) => self.message().to_owned(),
             Self::SystemMemory => format!("PengVIn ended the title: {}", self.message()),
             Self::GpuMemory | Self::GpuMemoryRebarOff => format!("GPU device lost: {}", self.message()),
         }

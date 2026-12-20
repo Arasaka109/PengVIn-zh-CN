@@ -13,7 +13,7 @@ use crate::settings::{Decided, Family, Launch, Resolved, Settings};
 
 pub const GAME_EXE: &str = "game_scarlett_master.exe";
 pub const SHADERS: &str = "shaders.rpf";
-const TITLE_DLLS: [&str; 5] = [
+pub(crate) const TITLE_DLLS: [&str; 5] = [
     "msvcp140.dll",
     "vcruntime140.dll",
     "vcruntime140_1.dll",
@@ -185,7 +185,7 @@ impl GameDir {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Stamp {
     pub(crate) digest: String,
-    pub(super) nvidia: bool,
+    nvidia: bool,
 }
 
 impl Stamp {

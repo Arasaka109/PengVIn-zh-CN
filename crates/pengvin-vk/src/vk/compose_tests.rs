@@ -1057,6 +1057,7 @@ fn the_performance_hud_blends_over_mods_and_under_the_menu_only_in_its_rectangle
     let mut hud = plane(&overlay, [0.25, 0.25, 0.75, 0.75]);
     hud.query = Some(query.pool());
     let layers = Overlays {
+        controls: None,
         mod_overlay: Some(plane(&red, [0.0, 0.0, 0.5, 1.0])),
         perf_hud: Some(hud),
         layered: Some(plane(&green, [0.0, 0.5, 1.0, 0.75])),

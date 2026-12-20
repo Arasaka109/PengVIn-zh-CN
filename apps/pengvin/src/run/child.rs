@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::{PipeReader, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::ExitCode;
@@ -194,6 +194,48 @@ pub(crate) struct Supervision<'a> {
     pub stop: &'a dyn Fn() -> Option<Stop>,
 }
 
+struct ChildPipe<'a> {
+    input: PipeReader,
+    ended: &'a PipeReader,
+    remaining: Option<usize>,
+}
+
+impl<'a> ChildPipe<'a> {
+    fn new(input: PipeReader, ended: &'a PipeReader) -> Self {
+        Self { input, ended, remaining: None }
+    }
+}
+
+impl Read for ChildPipe<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        if buffer.is_empty() {
+            return Ok(0);
+        }
+        if self.remaining.is_none() {
+            let mut fds = [&self.input, self.ended].map(|pipe| libc::pollfd {
+                fd: pipe.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+            if unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if fds[1].revents == 0 {
+                return self.input.read(buffer);
+            }
+            self.remaining = Some(rustix::io::ioctl_fionread(&self.input)? as usize);
+        }
+        let left = self.remaining.as_mut().unwrap();
+        let len = buffer.len().min(*left);
+        if len == 0 {
+            return Ok(0);
+        }
+        let n = self.input.read(&mut buffer[..len])?;
+        *left -= n;
+        Ok(n)
+    }
+}
+
 pub fn run<H: Serialize>(
     spec: &Spec<H>,
     reporter: &Reporter,
@@ -254,7 +296,8 @@ fn supervise<H: Serialize>(
     if let Some(note) = note {
         reporter.note(note);
     }
-    let (mut output, sink) = std::io::pipe().at("a pipe")?;
+    let (output, sink) = std::io::pipe().at("a pipe")?;
+    let (ended, live) = std::io::pipe().at("child exit notification")?;
     command.stdout(sink.try_clone().at("a pipe")?).stderr(sink);
     let held = stop.is_none().then(Held::signals);
     if stopped() {
@@ -291,6 +334,8 @@ fn supervise<H: Serialize>(
     let mut said = Vec::new();
     let mut transport_errors = 0;
     let waited = std::thread::scope(|scope| {
+        let notify = live;
+        let mut output = ChildPipe::new(output, &ended);
         let mut log = log.and_then(|file| file.try_clone().ok()).map(PlainLog::new);
         scope.spawn(move || {
             let mut chunk = [0u8; 16384];
@@ -312,6 +357,7 @@ fn supervise<H: Serialize>(
             }
         });
         let heard = listened.map(|reader| {
+            let reader = ChildPipe::new(reader, &ended);
             scope.spawn(move || {
                 let mut heard = Vec::new();
                 let lost = channel::listen(reader, |message, lost| {
@@ -340,6 +386,7 @@ fn supervise<H: Serialize>(
             unsafe { libc::kill(-pid, libc::SIGKILL) };
             status.map(|status| (status, None))
         };
+        drop(notify);
         if let Some(heard) = heard {
             (said, transport_errors) = heard.join().unwrap_or_else(|_| (Vec::new(), 1));
         }

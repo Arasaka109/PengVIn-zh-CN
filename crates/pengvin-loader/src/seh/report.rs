@@ -66,7 +66,18 @@ unsafe fn thrown(p: &[usize]) -> Option<String> {
 /// # Safety
 /// `record` and `context` describe an exception of this thread.
 pub(crate) unsafe fn describe(what: &str, record: &ExceptionRecord, context: &Context, reason: Option<&str>) -> String {
-    let p = &record.information[..record.count as usize];
+    let count = (record.count as usize).min(record.information.len());
+    let p = &record.information[..count];
+    let inferred;
+    let p = if record.code == EXCEPTION_ACCESS_VIOLATION && p == [0, usize::MAX] {
+        let bytes = pengvin_linux::crash::instruction_bytes_in_page(record.address);
+        inferred = memory_access(context.rip, &context.gpr, &bytes)
+            .filter(|_| record.address == context.rip as usize)
+            .map(|(kind, at)| [usize::from(kind == Operation::Write), at as usize]);
+        inferred.as_ref().map_or(&[][..], |p| p.as_slice())
+    } else {
+        p
+    };
     let detail = match record.code {
         EXCEPTION_ACCESS_VIOLATION | EXCEPTION_IN_PAGE_ERROR if p.len() >= 2 => {
             let kind = match p[0] {
@@ -116,7 +127,7 @@ pub(crate) unsafe fn describe(what: &str, record: &ExceptionRecord, context: &Co
 
 static WATCHDOG_STACKS_DUMPED: AtomicBool = AtomicBool::new(false);
 
-use pengvin_linux::crash::external::Watchdog;
+use pengvin_linux::crash::external::{Operation, Reported, Source, Watchdog};
 
 pub(super) fn watchdog_reason(record: &ExceptionRecord, context: &Context) -> Option<(Watchdog, String)> {
     let count = (record.count as usize).min(record.information.len());
@@ -139,6 +150,40 @@ pub(super) fn watchdog_reason(record: &ExceptionRecord, context: &Context) -> Op
 fn collect_watchdog_stacks() -> String {
     super::stacks::register();
     pengvin_linux::thread::collect::report(Some("title hang watchdog"))
+}
+
+fn memory_access(pc: u64, gpr: &[u64; 16], bytes: &[u8]) -> Option<(Operation, u64)> {
+    use iced_x86::{Decoder, DecoderOptions, FlowControl, InstructionInfoFactory, OpAccess, OpKind, Register};
+
+    let instruction = Decoder::with_ip(64, bytes, pc, DecoderOptions::NONE).decode();
+    if instruction.is_invalid() || instruction.flow_control() != FlowControl::Next
+        || !instruction.op_kinds().any(|kind| kind == OpKind::Memory)
+    {
+        return None;
+    }
+    let mut info = InstructionInfoFactory::new();
+    let [operand] = info.info(&instruction).used_memory() else { return None };
+    let operation = match operand.access() {
+        OpAccess::Read => Operation::Read,
+        OpAccess::Write | OpAccess::ReadWrite => Operation::Write,
+        _ => return None,
+    };
+    let address = operand.virtual_address(0, |reg, _, _| match reg {
+        Register::DS | Register::ES | Register::SS | Register::CS => Some(0),
+        r if r.is_gpr64() || r.is_gpr32() => gpr.get(r.number()).copied(),
+        _ => None,
+    })?;
+    Some((operation, address))
+}
+
+pub fn resolve_exception_access(event: &mut Reported, instruction: impl FnOnce(u64) -> Vec<u8>) {
+    if event.source == Source::Exception && event.code == EXCEPTION_ACCESS_VIOLATION
+        && event.operation == Operation::Read && event.address == u64::MAX
+    {
+        (event.operation, event.address) = event.registers
+            .and_then(|r| memory_access(r.rip, &r.gpr, &instruction(r.rip)))
+            .unwrap_or((Operation::None, 0));
+    }
 }
 
 /// # Safety
@@ -166,7 +211,7 @@ pub(crate) unsafe fn unhandled(pointers: *const ExceptionPointers) {
 }
 
 fn publish(record: &ExceptionRecord, context: &Context, watchdog: Watchdog) {
-    use pengvin_linux::crash::external::{Operation, Thrown, exception};
+    use pengvin_linux::crash::external::{Thrown, exception};
     let count = (record.count as usize).min(record.information.len());
     let p = &record.information[..count];
     let access = matches!(record.code, EXCEPTION_ACCESS_VIOLATION | EXCEPTION_IN_PAGE_ERROR) && p.len() >= 2;

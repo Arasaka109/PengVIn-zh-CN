@@ -5,6 +5,7 @@ mod rr;
 mod sdk;
 pub mod tool;
 
+use pengvin_core::diagnostics::StartupStep;
 use pengvin_game::resolution::Upscaler;
 use sdk::Sdk;
 
@@ -267,6 +268,17 @@ fn setup(args: &Args, reporter: &Reporter) -> Result<(), Failure> {
 }
 
 pub fn install(resolved: &Resolved, steps: &[Step], command: &str, reporter: &Reporter) -> Result<(), Failure> {
+    installing(resolved, steps, command, reporter, &mut StartupStep::Setup)
+}
+
+pub(crate) fn installing(
+    resolved: &Resolved,
+    steps: &[Step],
+    command: &str,
+    reporter: &Reporter,
+    current: &mut StartupStep,
+) -> Result<(), Failure> {
+    *current = StartupStep::Setup;
     let settings = &resolved.settings;
     let deps = &settings.paths.deps;
     if unsafe { libc::geteuid() } == 0 && std::env::var_os("SUDO_UID").is_some() {
@@ -287,6 +299,17 @@ pub fn install(resolved: &Resolved, steps: &[Step], command: &str, reporter: &Re
         if crate::run::child::stopped() {
             return Err(Failure::Tool("Installation cancelled".into()));
         }
+        *current = match step {
+            Step::Mesa => StartupStep::Mesa,
+            Step::Fsr4 => StartupStep::Fsr4,
+            Step::FsrMfg => StartupStep::FsrMfg,
+            Step::RayRegeneration => StartupStep::RayRegeneration,
+            Step::Dlss => StartupStep::Dlss,
+            Step::Dlssg => StartupStep::Dlssg,
+            Step::Xess => StartupStep::Xess,
+            Step::Xefg => StartupStep::Xefg,
+            Step::ApexNr => StartupStep::ApexNr,
+        };
         match step {
             Step::Mesa => mesa::Mesa::of(settings).run(reporter)?,
             Step::Fsr4 => Sdk::fsr4(settings).run(reporter)?,

@@ -36,6 +36,7 @@ tempfile.workspace = true
 [dev-dependencies]
 libc.workspace = true
 pengvin-pe.workspace = true
+pengvin-game = { workspace = true, features = ["testing"] }
 
 [features]
 # Debugging switches (frame capture, the host debug layer, per-draw data).

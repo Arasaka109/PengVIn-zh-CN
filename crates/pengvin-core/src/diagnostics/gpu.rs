@@ -306,6 +306,8 @@ pub struct Bind {
     pub graphics: bool,
     pub list: u16,
     pub recording: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unconfirmed_lanes: Option<u16>,
     pub draws: u32,
     pub programs: [u32; 4],
 }

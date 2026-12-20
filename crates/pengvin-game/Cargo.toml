@@ -24,5 +24,9 @@ tracing.workspace = true
 blake3.workspace = true
 libc.workspace = true
 
+[features]
+# `table_copies::testing`: a title thread and its table writer for other crates' tests.
+testing = []
+
 [lints]
 workspace = true

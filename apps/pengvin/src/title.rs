@@ -6,6 +6,7 @@ use std::sync::Mutex;
 
 use anyhow::{Context, Result};
 use pengvin_core::bench_stats::{Segment, Summary};
+use pengvin_core::diagnostics::StartupStep;
 use pengvin_core::hud::Level;
 use pengvin_gpu::hud::{Report, Results, ResultsExport, ResultsSettings, SystemInfo};
 use pengvin_game::{frame_rate, resolution::{self, Fsr4Preset, Scaling, Upscaler}};
@@ -274,9 +275,17 @@ struct Prepared {
     services: ServicePlan,
 }
 
+fn startup_error<E>(step: StartupStep) -> impl FnOnce(&E) {
+    move |_| {
+        if let Some(channel) = crate::CHANNEL.get() {
+            channel.send(&crate::run::channel::Message::StartupError { step });
+        }
+    }
+}
+
 pub fn run(exe: &Path, mode: Mode) -> Result<()> {
     let discovery = discover(exe, mode)?;
-    let (plan, bytes) = resolve(discovery)?;
+    let (plan, bytes) = resolve(discovery).inspect_err(startup_error(StartupStep::TitleSettings))?;
     match prepare(plan, bytes)? {
         Some(session) => play(session),
         None => Ok(()),
@@ -287,7 +296,7 @@ fn discover(exe: &Path, mode: Mode) -> Result<Discovery<'_>> {
     let settings = crate::settings::get();
     let execute = matches!(mode, Mode::Execute { .. });
     let route = execute && route_run();
-    let bytes = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
+    let bytes = std::fs::read(exe).with_context(|| format!("reading {}", exe.display())).inspect_err(startup_error(StartupStep::Executable))?;
     let hash = blake3::hash(&bytes).to_hex().to_string();
     // A pool view's hole is allocated in the title's cgroup while dumped, and the OOM cuts the core.
     if !settings.dev.dump_shared
@@ -296,8 +305,8 @@ fn discover(exe: &Path, mode: Mode) -> Result<Discovery<'_>> {
         tracing::warn!("core dumps keep shared memory: {why}");
     }
     if execute {
-        check_cpu_features()?;
-        pengvin_linux::wait::supported().map_err(anyhow::Error::msg)?;
+        check_cpu_features().inspect_err(startup_error(StartupStep::Cpu))?;
+        pengvin_linux::wait::supported().map_err(anyhow::Error::msg).inspect_err(startup_error(StartupStep::ThreadWait))?;
         // Before the network is cut, so programs started for mods can be given it.
         if let Some(folder) = settings.title.mods.as_deref()
             && !route
@@ -306,17 +315,17 @@ fn discover(exe: &Path, mode: Mode) -> Result<Discovery<'_>> {
         }
         pengvin_win32::steam_overlay::keep_sockets_on_host();
         // Must run before any thread starts: `unshare(CLONE_NEWUSER | CLONE_NEWNET)` needs a single thread.
-        pengvin_linux::net::isolate_loopback_only().map_err(anyhow::Error::msg)?;
+        pengvin_linux::net::isolate_loopback_only().map_err(anyhow::Error::msg).inspect_err(startup_error(StartupStep::Network))?;
         // Timer slack and nice are set before any thread spawns so every thread inherits them.
         pengvin_hle::runtime::use_console_timers();
         pengvin_gpu::d3d12x::draw_probe::start(settings.dev.draw_probe.clone().map(Into::into));
     }
     crate::logging::start_writer();
     if execute {
-        pengvin_win32::window::connect_display().map_err(anyhow::Error::msg)?;
+        pengvin_win32::window::connect_display().map_err(anyhow::Error::msg).inspect_err(startup_error(StartupStep::Display))?;
     }
     let fsr_files = execute && settings.paths.fsr4().join(pengvin_hle::modules::fidelityfx::DLL).is_file();
-    let selection = execute.then(pengvin_gpu::vk::VkContext::select).transpose()?;
+    let selection = execute.then(pengvin_gpu::vk::VkContext::select).transpose().inspect_err(startup_error(StartupStep::Adapter))?;
     Ok(Discovery { exe, bytes, hash, selection, fsr_files, route, mode })
 }
 
@@ -387,7 +396,7 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
     let saves = &plan.services.saves;
     let data_subdir = |sub: String| -> Result<std::path::PathBuf> {
         let dir = saves.join(sub);
-        std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+        std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display())).inspect_err(startup_error(StartupStep::Storage))?;
         Ok(dir)
     };
     let title_dir = exe.parent().unwrap_or(Path::new("."));
@@ -406,7 +415,7 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
         pengvin_loader::log_crashes_to(temp.with_file_name("crashes.log"))
             .map_err(anyhow::Error::msg)?;
         pengvin_win32::psm::hold_instance(&temp.with_file_name("instance.lock"))
-            .map_err(anyhow::Error::msg)?;
+            .map_err(anyhow::Error::msg).inspect_err(startup_error(StartupStep::Instance))?;
         pengvin_win32::psm::after_suspend(finish_play);
         pengvin_win32::psm::end_on_signals().map_err(anyhow::Error::msg)?;
         let run = &settings.run;
@@ -434,11 +443,11 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
             display.upscaler, display.upscaler_quality,
             settings.dlss_files(),
             settings.verified_xess().then(|| settings.paths.xess()),
-        ).map_err(anyhow::Error::msg)?;
+        ).map_err(anyhow::Error::msg).inspect_err(startup_error(StartupStep::Upscaler))?;
     }
     let fsr4 = if xess && !shared {
         pengvin_hle::modules::fidelityfx::xess::ask(&settings.paths.xess(), &settings.paths.fsr4(), display.upscaler_quality)
-            .map_err(anyhow::Error::msg)?;
+            .map_err(anyhow::Error::msg).inspect_err(startup_error(StartupStep::Upscaler))?;
         Some(display.upscaler_quality)
     } else if execute {
         attach_fsr(plan.display.scaling.external, plan.display.menu.is_some())
@@ -456,7 +465,7 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
             println!("ray tracing    the console's BVH, built by the title's XboxBvhBuilder.dll");
         }
     }
-    let title = bind(exe, bytes, plan.services.mode)?;
+    let title = bind(exe, bytes, plan.services.mode).inspect_err(startup_error(StartupStep::TitleLoad))?;
     if !execute {
         return Ok(None);
     }
@@ -600,7 +609,7 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
     });
     let scaling = Scaling { external: fsr4.filter(|_| fsr4_applied), own: own_scale };
     let renderer = crate::frame_input::session(pengvin_gpu::frame::DisplayState { listed_wide: applied.listed_wide, interval_ms: interval }, scaling)
-        .begin().context("a renderer is already active")?;
+        .begin().context("a renderer is already active").inspect_err(startup_error(StartupStep::Renderer))?;
     let report = display_report(applied_output, scaling, &settings.display);
     let output = (report.output[0], report.output[1]);
     let boot_render = scaling.reserve(output, plan.display.menu.is_some());
@@ -741,6 +750,7 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
         pengvin_game::table_copies::issued,
     );
     pengvin_gpu::set_pool_table_scan(pengvin_game::table_copies::scan_pool_writes);
+    pengvin_gpu::set_table_copy_hold(pengvin_game::table_copies::try_rewrite);
     pengvin_gpu::start_slot_map();
     pengvin_game::table_copies::set_worker_pin(pengvin_gpu::topology::pin_background_worker);
     let tables_seen = unsafe {
@@ -750,7 +760,8 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
             pengvin_gpu::table_copies_compact,
             pengvin_gpu::begin_table_drain,
         )
-    };
+    }
+    .map_err(anyhow::Error::msg)?;
     let frees_seen = unsafe { pengvin_game::title_frees::watch(base, size, pengvin_gpu::title_freed) };
     unsafe { pengvin_game::fence_polls::install(base, size, pengvin_gpu::title_fence_polled) };
     pengvin_gpu::slot_sources_seen(frees_seen, tables_seen);

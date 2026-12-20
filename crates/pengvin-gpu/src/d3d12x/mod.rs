@@ -409,13 +409,13 @@ fn report_diagnostics(
         }
     }
     if device_lost {
-        title.shaders = last_binds::tell(why);
         if fault::enabled() {
             title.execution = Some(fault::execution());
             if let Some(memory) = &mut title.memory {
                 memory.budget = fault::budget();
             }
         }
+        title.shaders = last_binds::tell(why);
     }
     title.resources = looked.then_some(found);
     title.finished = true;

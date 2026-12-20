@@ -1386,6 +1386,10 @@ fn turns_sin_and_cos_stay_subnormal_free_across_small_exponents() {
             0x31ff_ffff,
             0x3200_0000,
             0x3200_0001,
+            // Near rounding midpoints, even the first Horner correction changes the last bit.
+            0x3dff_e336,
+            0x3dfe_e097,
+            0x3dff_f949,
             0x3e80_0000, // 0.25
             0x3e7f_ffff,
             0x3e80_0001,

@@ -626,14 +626,6 @@ unsafe fn install(host: Host, data_dir: PathBuf) {
     ));
 
     cac_ui::app::set_version(env!("CARGO_PKG_VERSION"));
-    match guard::self_test() {
-        Ok(line) => log(&format!("guard self-test: {line}")),
-        Err(e) => {
-            log(&format!("guard self-test FAILED: {e}; Villain Wear stays off"));
-            return;
-        }
-    }
-
     GAME_BASE.store(game, Ordering::Release);
     ensure_default_render_config(&data_dir);
     PREBOOT_OK.store(true, Ordering::Release);
@@ -756,6 +748,7 @@ impl NativeMod for VillainWearMod {
     const HAS_GAMEPAD_LISTENER: bool = true;
 
     fn init(host: Host) -> Result<Self, String> {
+        host.memory_ext().run_guarded(|| ()).map_err(|_| "PengVIn could not enable fault recovery for this mod.")?;
         let _ = HOST.set(host);
         let data_dir = PathBuf::from(host.data_dir());
         let mod_dir = PathBuf::from(host.mod_dir());

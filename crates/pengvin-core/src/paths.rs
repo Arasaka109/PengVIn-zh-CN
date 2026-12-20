@@ -32,6 +32,11 @@ pub fn mods() -> PathBuf {
     data_home().join("mods")
 }
 
+/// Where the title's photo mode saves its photos.
+pub fn photos() -> PathBuf {
+    data_home().join("photos")
+}
+
 pub fn cache_home() -> PathBuf {
     xdg("XDG_CACHE_HOME", ".cache")
 }

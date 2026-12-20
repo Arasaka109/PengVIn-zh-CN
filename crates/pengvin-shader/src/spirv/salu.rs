@@ -1202,6 +1202,8 @@ impl<'a> LoweringCtx<'a> {
             (base_va, soff, offset)
         };
         let soff64 = self.b.emit_res(OP_U_CONVERT, u64_ty, &[soff]);
+        let addr0 = self.b.emit_res(OP_I_ADD, u64_ty, &[base_va, soff64]);
+        let mut subtracted_from = None;
         let imm64 = if let Some((site, value)) = self.selected_addend
             && site == inst.offset
         {
@@ -1215,9 +1217,9 @@ impl<'a> LoweringCtx<'a> {
             let bytes = self.b.emit_res(OP_SHIFT_LEFT_LOGICAL, u32_ty, &[slot, five]);
             self.b.emit_res(OP_U_CONVERT, u64_ty, &[bytes])
         } else {
+            subtracted_from = (offset < 0).then_some(addr0);
             self.b.const_u64(i64::from(offset) as u64)
         };
-        let addr0 = self.b.emit_res(OP_I_ADD, u64_ty, &[base_va, soff64]);
         let addr_base = self.b.emit_res(OP_I_ADD, u64_ty, &[addr0, imm64]);
 
         if name.starts_with("s_atomic_") {
@@ -1226,7 +1228,7 @@ impl<'a> LoweringCtx<'a> {
             let vals: Vec<u32> = (0..dwords).map(|k| self.read_sgpr(dst_code.saturating_add(k))).collect();
             self.store_words(addr_base, &vals);
         } else {
-            let mut words = self.direct_scalar_words(addr_base, usize::from(dwords));
+            let mut words = self.direct_scalar_words(addr_base, usize::from(dwords), subtracted_from);
             self.loaded_tsharps(inst.offset, dst_code, &mut words);
             for (k, val) in words.iter().copied().enumerate() {
                 let reg = dst_code.saturating_add(k as u8);
@@ -1240,13 +1242,25 @@ impl<'a> LoweringCtx<'a> {
         Ok(())
     }
 
-    pub(super) fn direct_scalar_words(&mut self, address: u32, count: usize) -> Vec<u32> {
+    pub(super) fn direct_scalar_words(&mut self, address: u32, count: usize, subtracted_from: Option<u32>) -> Vec<u32> {
         if self.opts.target.gfx != HostGfx::Gfx12
             || self.opts.target.addresses != Addresses::Identity
             || self.harness.is_some()
             || !self.title_space()
         {
-            return self.load_words(address, count, true);
+            let Some(base) = subtracted_from else {
+                return self.load_words(address, count, true);
+            };
+            let bool_ty = self.b.ty_bool();
+            let valid = self.b.emit_res(OP_U_LESS_THAN, bool_ty, &[address, base]);
+            let before = self.b.current_label();
+            let end = self.open_if(valid);
+            let words = self.load_words(address, count, true);
+            let read = self.b.current_label();
+            self.close_if(end);
+            let ty = self.b.ty_u32();
+            let zero = self.b.const_u32(0);
+            return words.into_iter().map(|word| self.b.phi(ty, &[(word, read), (zero, before)])).collect();
         }
         let u32_ty = self.b.ty_u32();
         let u64_ty = self.b.ty_u64();

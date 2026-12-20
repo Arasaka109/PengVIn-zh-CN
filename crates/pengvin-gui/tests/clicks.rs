@@ -242,6 +242,40 @@ fn fluxer_modal_distinguishes_temporary_and_permanent_dismissal() {
 }
 
 #[test]
+fn each_link_under_the_mods_list_stays_inside_the_list() {
+    let surface = Offscreen::new(1280, 800).expect("offscreen window");
+    let ui = AppWindow::new().expect("window");
+    ui.global::<Ink>().set_motion(false);
+    ui.invoke_skip_intro();
+    ui.global::<App>().set_page(Page::Mods);
+    let mods = ui.global::<Mods>();
+    mods.set_folder("/home/player/mods".into());
+    mods.set_items(ModelRc::new(VecModel::from(vec![ModEntry::default()])));
+    ui.show().expect("show");
+    // (whether the profile names the folder, whether it is the profile's own, the links under the list)
+    let cases: [(bool, bool, &[&str]); 3] = [
+        (false, false, &["Choose folder", "Run logs"]),
+        (true, false, &["Change folder", "Run logs"]),
+        (true, true, &["Change folder", "Stop using folder", "Run logs"]),
+    ];
+    // The window's usual size and its smallest, where the list is narrowest.
+    for (wide, high) in [(1280, 800), (1100, 700)] {
+        surface.resize(wide, high);
+        for (in_profile, own, links) in cases {
+            mods.set_in_profile(in_profile);
+            mods.set_own_folder(own);
+            surface.frame();
+            // The refresh button stands at the list's right edge.
+            let (x, _, width, _) = common::button_rects(&ui, "Refresh list")[0];
+            for link in links {
+                let (left, _, span, _) = *common::button_rects(&ui, link).first().unwrap_or_else(|| panic!("{link}: not shown"));
+                assert!(left + span <= x + width + 0.5, "{wide}x{high}, own folder {own}: {link} ends at {} past the list's edge at {}", left + span, x + width);
+            }
+        }
+    }
+}
+
+#[test]
 fn stop_using_folder_leaves_the_folder_only_once_asked_to() {
     let surface = Offscreen::new(1280, 800).expect("offscreen window");
     let ui = AppWindow::new().expect("window");

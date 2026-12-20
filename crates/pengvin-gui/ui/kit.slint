@@ -912,11 +912,15 @@ export component Slider inherits FocusScope {
     in property <float> maximum: 1;
     in property <float> step: 0.1;
     in property <string> label;
+    // A tick on the groove at `mark`, for the value a setting starts at.
+    in property <bool> marked;
+    in property <float> mark;
     callback committed(float);
     property <bool> dragging;
     property <float> held;
     property <float> shown: root.dragging ? root.held : root.value;
-    property <int> decimals: root.step >= 1 ? 0 : root.step >= 0.1 ? 1 : 2;
+    in property <int> decimals: root.step >= 1 ? 0 : root.step >= 0.1 ? 1 : 2;
+    in property <length> value-width: 40px;
     property <length> knob-size: 18px;
     property <length> travel: groove.width - root.knob-size;
     property <float> fraction: clamp((root.shown - root.minimum) / max(root.maximum - root.minimum, 0.0001), 0, 1);
@@ -960,6 +964,11 @@ export component Slider inherits FocusScope {
                 x: root.knob-size / 2; y: (parent.height - self.height) / 2; width: root.fraction * root.travel; height: 4px; border-radius: 2px;
                 background: root.enabled ? Ink.accent : Ink.disabled;
             }
+            if root.marked: Rectangle {
+                x: root.knob-size / 2 + clamp((root.mark - root.minimum) / max(root.maximum - root.minimum, 0.0001), 0, 1) * root.travel - self.width / 2;
+                y: (parent.height - self.height) / 2; width: 2px; height: 12px; border-radius: 1px;
+                background: root.enabled ? Ink.muted : Ink.disabled;
+            }
             if Ink.focus-visible && root.has-focus: Rectangle {
                 x: root.fraction * root.travel - 3px; y: (parent.height - self.height) / 2;
                 width: root.knob-size + 6px; height: self.width; border-radius: self.width / 2;
@@ -995,7 +1004,7 @@ export component Slider inherits FocusScope {
             }
         }
         Text {
-            width: 40px; text: root.shown.to-fixed(root.decimals);
+            width: root.value-width; text: root.shown.to-fixed(root.decimals);
             color: root.enabled ? Ink.text : Ink.disabled; font-size: Ink.label-size;
             horizontal-alignment: right; vertical-alignment: center; accessible-role: AccessibleRole.none;
         }

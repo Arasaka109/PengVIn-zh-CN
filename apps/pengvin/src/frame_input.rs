@@ -25,9 +25,11 @@ fn input(extent: Option<(u32, u32)>) -> FrameContext {
     })).or_else(|| MARKS.due()?.wanted().map(|(turn, path)| Capture {
         path, turn, complete: |turn, result| MARKS.taken(turn, result),
     }));
+    static MODS: LazyLock<OverlayDraw> = LazyLock::new(|| Arc::new(mods::overlay));
     let hud = FrameInput {
         level: pengvin_runtime::hud::level(),
-        overlay: overlay(),
+        overlay: mods::has_overlay().then(|| Arc::clone(&MODS)),
+        controls: controls(),
         layer: pengvin_runtime::hud::benchmark_layer(),
     };
     let mut frame = FrameContext {
@@ -46,17 +48,13 @@ fn input(extent: Option<(u32, u32)>) -> FrameContext {
     frame
 }
 
-fn overlay() -> Option<OverlayDraw> {
-    static MODS: LazyLock<OverlayDraw> = LazyLock::new(|| Arc::new(mods::overlay));
-    let mods = mods::has_overlay();
+fn controls() -> Option<OverlayDraw> {
     let route = keys::capture();
-    if (!route.menu || route.trigger_minigame) && let Some(view) = keys::partial_press_view() {
-        return Some(Arc::new(move |surface| {
-            if mods { mods::overlay(surface); }
-            partial_press(surface, &view);
-        }));
+    if route.menu && !route.trigger_minigame {
+        return None;
     }
-    mods.then(|| Arc::clone(&MODS))
+    let view = keys::partial_press_view()?;
+    Some(Arc::new(move |surface| partial_press(surface, &view)))
 }
 
 fn partial_press(surface: &mods::Overlay, view: &keys::PartialPressView) {

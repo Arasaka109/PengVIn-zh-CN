@@ -12,6 +12,7 @@ pub(crate) use mods::keep_one_kerosene;
 #[cfg(test)]
 pub(crate) use mods::kerosene_test_library;
 mod notices;
+mod photos;
 mod privacy;
 mod reports;
 mod transfer;
@@ -157,6 +158,7 @@ struct State {
     revealed_achievements: std::collections::HashSet<String>,
     /// Achievement icons by file, decoded once off the window's thread; None for a file that would not decode.
     achievement_icons: std::collections::HashMap<String, Option<slint::Image>>,
+    photos: photos::Photos,
     /// Icons are being decoded: the list fills in as they arrive.
     icons_loading: bool,
     space: space::Space,
@@ -454,6 +456,7 @@ impl App {
         }
         self.fill();
         self.fill_mods(None);
+        self.fill_photos(false);
         self.show_draft();
         self.welcome_if_new();
     }
@@ -1425,6 +1428,9 @@ impl App {
                         state.output.line(&format!("ended: {outcome} (exit {code}), record {}", short(&record)));
                         if let Some(cause) = cause {
                             state.output.line(&cause.said());
+                            if let crate::run::record::Cause::Display(_) = cause {
+                                app.set_message(s(cause.message()));
+                            }
                         }
                     }
                     Said::Event(Event::Refused { kind, message, .. }) => {
@@ -1452,7 +1458,8 @@ impl App {
         self.drain();
         let app = self.app();
         let restart = matches!(&done, Done::Updated(Ok(Updated::To(_)))) && !stopped;
-        let recorded = matches!(&done, Done::Played | Done::Benchmarked(_));
+        let recorded = matches!(&done, Done::Played | Done::Benchmarked(_))
+            || matches!(&done, Done::Panicked) && self.state.borrow().activity == Activity::Playing;
         let closing = {
             let mut state = self.state.borrow_mut();
             self.update_timer.stop();
@@ -1531,8 +1538,13 @@ impl App {
         self.show_draft();
         if app.get_page() == Page::Captures && !closing { self.fill_captures(false); }
         if closing && (saved || signalled) {
+            if recorded {
+                crate::diagnostics::deliver_after_exit();
+            }
             let _ = slint::quit_event_loop();
-        } else if closing {
+            return;
+        }
+        if closing {
             self.state.borrow_mut().closing = false;
             self.ask_discard();
             let _ = self.ui.show();
@@ -1541,9 +1553,9 @@ impl App {
                 self.restart();
             }
             self.refresh();
-            if recorded {
-                self.read_diagnostics(true);
-            }
+        }
+        if recorded {
+            self.read_diagnostics(true);
         }
     }
 
@@ -2118,6 +2130,9 @@ impl App {
             if me.app().get_page() == Page::Experiments {
                 me.dismiss_experiment_detail();
             }
+            if me.app().get_page() == Page::Photos {
+                me.show_photo(-1, false);
+            }
             let access = me.read_access();
             me.app().set_page(page);
             if matches!(page, Page::Settings | Page::Experiments | Page::Profiles) {
@@ -2130,6 +2145,7 @@ impl App {
                 }
                 Page::Mods => me.fill_mods(None),
                 Page::Captures => me.fill_captures(false),
+                Page::Photos => me.fill_photos(false),
                 Page::Privacy | Page::Reports => me.read_diagnostics(false),
                 Page::Setup => me.show_output(),
                 Page::Updates => {
@@ -2424,6 +2440,13 @@ impl App {
         let me = self.clone();
         app.on_export_capture(move || me.export_capture());
         let me = self.clone();
+        app.on_show_photo(move |row| me.show_photo(row, false));
+        let me = self.clone();
+        app.on_save_photo(move |row| me.save_photo(row));
+        let me = self.clone();
+        app.on_delete_photo(move |row| me.delete_photo(row, false));
+        app.on_open_photos(photos::open_folder);
+        let me = self.clone();
         app.on_open_log(move |item| {
             {
                 let mut state = me.state.borrow_mut();
@@ -2637,6 +2660,7 @@ fn screenshots(app: &App, surface: &pengvin_gui::Offscreen, folder: &Path) -> st
         ("settings", Page::Settings),
         ("logs", Page::Logs),
         ("captures", Page::Captures),
+        ("photos", Page::Photos),
         ("updates", Page::Updates),
         ("benchmark", Page::Benchmark),
         ("experiments", Page::Experiments),
@@ -2653,6 +2677,15 @@ fn screenshots(app: &App, surface: &pengvin_gui::Offscreen, folder: &Path) -> st
         surface.save(&path)?;
         println!("{}", path.display());
     }
+    // The newest photo shown large, when there is one.
+    app.app().set_page(Page::Photos);
+    app.show_photo(0, true);
+    if app.app().get_photo_zoomed() == 0 {
+        let path = folder.join("photo-view.png");
+        surface.save(&path)?;
+        println!("{}", path.display());
+    }
+    app.show_photo(-1, true);
     // The Controls section is not out yet; its picture goes with the work in progress.
     app.app().set_page(Page::Settings);
     app.app().set_controls_ready(true);
@@ -2885,6 +2918,7 @@ fn assemble(ui: AppWindow, preferences: Preferences, config: Option<PathBuf>, pr
             achievements_filter: 0,
             revealed_achievements: std::collections::HashSet::new(),
             achievement_icons: std::collections::HashMap::new(),
+            photos: photos::Photos::default(),
             icons_loading: false,
             space: space::Space::default(),
             first_run: true,
@@ -2969,6 +3003,7 @@ fn opened(args: Args) -> Result<(), String> {
         let (config, profile) = { let state = app.state.borrow(); (state.config.clone(), state.profile.clone()) };
         app.state.borrow_mut().snapshot = Some(Snapshot::read_from(config.as_deref(), profile));
         app.fill();
+        app.fill_photos(true);
         // Captures show settled frames: no opening, no transition caught halfway.
         app.ui.global::<Ink>().set_motion(false);
         app.ui.invoke_skip_intro();

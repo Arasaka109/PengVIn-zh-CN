@@ -1,4 +1,4 @@
-import { TextField, Ink, Motion, Theme, Pressable, Glyph, Action, ActionKind, Card, Toggle, Select, Segmented, Pill, PillVariant, TextLink, IconButton, PageTitle, SectionTitle, BodyText, Caption } from "kit.slint";
+import { TextField, Ink, Motion, Theme, Pressable, Glyph, Action, ActionKind, Card, Toggle, Select, Segmented, Pill, PillVariant, TextLink, IconButton, PageTitle, SectionTitle, BodyText, Caption, Slider } from "kit.slint";
 import { ListView, ScrollView, Modal, MonoText } from "kit.slint";
 
 // Kerosene's own settings.ini, for its row: the choices and what each is now.
@@ -7,6 +7,19 @@ export struct KeroseneSettings {
     languages: [string], language: int,
     keys: [string], key: int,
     first: int, second: int,
+}
+
+// One of a mod's own settings, as it registered them the last time the title started with it.
+export enum ModSettingKind { toggle, number, choice }
+export struct ModSetting {
+    key: string, label: string, help: string, kind: ModSettingKind,
+    // The switch it belongs to is off: it shows greyed out.
+    held: bool,
+    on: bool,
+    // A number: its value, range and step, the value it starts at, and whether it is whole.
+    number: float, low: float, high: float, step: float, start: float, whole: bool, decimals: int,
+    // A choice: its options and the one chosen.
+    options: [string], chosen: int,
 }
 
 export enum StylePack { unavailable, missing, outdated, current, other, external }
@@ -72,6 +85,8 @@ export struct ModEntry {
     // Optional downloadable asset pack (e.g. Villain Wear styles & fursuit mesh patches).
     styles: StylePack,
     kerosene: bool, settings: KeroseneSettings,
+    // Its own settings, for the title's next start, and the name the title keeps them under.
+    options: [ModSetting], id: string,
     // Where its README is, if it has one.
     readme: string,
     // Its programs may use the network.
@@ -167,6 +182,10 @@ export global Mods {
     callback set-menu-key(string, string);
     callback set-menu-pad(string, int, string);
     callback open-settings(string);
+    // One of a mod's own settings: the row's file, the setting's key and its new value.
+    callback set-switch(string, string, bool);
+    callback set-number(string, string, float);
+    callback set-choice(string, string, int);
     // Community Mod Browser state (GTAHub for public, GitHub for devs).
     in-out property <bool> browsing;
     in property <string> browser-source;
@@ -308,12 +327,17 @@ component Library inherits Card {
             for item[i] in Mods.items: ModRow { entry: item; editable: root.editable; width: parent.width - Ink.space-3;
                 headed: item.offered && (i == 0 || !Mods.items[i - 1].offered); }
         }
-        // Where the list comes from, and what it left in the logs: quiet, under the list.
-        HorizontalLayout { padding-top: Ink.space-1; spacing: Ink.space-1; alignment: start;
-            Action { kind: ActionKind.quiet; icon: "folder"; label: Mods.in-profile ? "Change folder" : "Choose folder"; enabled: root.editable;
-                activate => { Mods.choose-folder(); } }
-            if Mods.own-folder: Action { kind: ActionKind.quiet; label: "Stop using folder"; enabled: root.editable; activate => { Mods.drop-open = true; Mods.ask-drop-folder(); } }
-            Action { kind: ActionKind.quiet; icon: "terminal"; label: "Run logs"; activate => { root.logs(); } }
+        // Where the list comes from, and what it left in the logs: quiet, under the list. The three are wider
+        // than the list, so Stop using folder takes a row of its own under Change folder.
+        VerticalLayout { padding-top: Ink.space-1;
+            HorizontalLayout { spacing: Ink.space-1; alignment: start;
+                Action { kind: ActionKind.quiet; icon: "folder"; label: Mods.in-profile ? "Change folder" : "Choose folder"; enabled: root.editable;
+                    activate => { Mods.choose-folder(); } }
+                Action { kind: ActionKind.quiet; icon: "terminal"; label: "Run logs"; activate => { root.logs(); } }
+            }
+            if Mods.own-folder: HorizontalLayout { alignment: start;
+                Action { kind: ActionKind.quiet; label: "Stop using folder"; enabled: root.editable; activate => { Mods.drop-open = true; Mods.ask-drop-folder(); } }
+            }
         }
     }
 }
@@ -360,9 +384,11 @@ component Hero inherits Rectangle {
 component SettingLine inherits HorizontalLayout {
     in property <string> icon;
     in property <string> title;
+    // For a setting that does nothing for now.
+    in property <bool> dim;
     spacing: 12px; height: Ink.control-height;
-    VerticalLayout { alignment: center; Glyph { name: root.icon; colour: Ink.muted; } }
-    Text { text: root.title; font-size: Ink.body-size; color: Ink.text; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+    VerticalLayout { alignment: center; Glyph { name: root.icon; colour: root.dim ? Ink.disabled : Ink.muted; } }
+    Text { text: root.title; font-size: Ink.body-size; color: root.dim ? Ink.disabled : Ink.text; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
     @children
 }
 
@@ -655,7 +681,29 @@ component Detail inherits Card {
                             }
                         }
                     }
-                    if (Mods.chosen.kerosene || Mods.chosen.offered || Mods.chosen.folder != "") && Mods.readme.length > 0: Rectangle { height: 11px; Rectangle { y: 10px; height: 1px; background: Ink.line-soft; } }
+                    if Mods.chosen.options.length > 0: VerticalLayout { spacing: 4px; max-width: 860px;
+                        for option in Mods.chosen.options: VerticalLayout {
+                            SettingLine { icon: "sliders"; title: option.label; dim: option.held;
+                                if option.kind == ModSettingKind.toggle: VerticalLayout { alignment: center;
+                                    Toggle { checked: option.on; label: option.label; enabled: root.editable && !option.held;
+                                        toggled(on) => { Mods.set-switch(Mods.chosen.file, option.key, on); } }
+                                }
+                                if option.kind == ModSettingKind.number: VerticalLayout { alignment: center; width: 232px;
+                                    Slider { value: option.number; minimum: option.low; maximum: option.high; step: option.step;
+                                        value-width: 76px; decimals: option.decimals;
+                                        marked: true; mark: option.start; label: option.label; enabled: root.editable && !option.held;
+                                        committed(value) => { Mods.set-number(Mods.chosen.file, option.key, value); } }
+                                }
+                                if option.kind == ModSettingKind.choice: VerticalLayout { alignment: center;
+                                    Select { width: 232px; enabled: root.editable && !option.held; model: option.options; current-index: option.chosen;
+                                        picked(i) => { Mods.set-choice(Mods.chosen.file, option.key, i); } }
+                                }
+                            }
+                            // Under its title, past the line's icon.
+                            if option.help != "": HorizontalLayout { padding-left: 32px; padding-right: 244px; Caption { text: option.help; } }
+                        }
+                    }
+                    if (Mods.chosen.kerosene || Mods.chosen.offered || Mods.chosen.folder != "" || Mods.chosen.options.length > 0) && Mods.readme.length > 0: Rectangle { height: 11px; Rectangle { y: 10px; height: 1px; background: Ink.line-soft; } }
                     if !root.beside && Mods.gallery.length > 0: Showcase { max-width: 860px;
                         limit: clamp(view.visible-height * 0.75, 220px, 340px); thumbnails: 72px; }
                     readme := FocusScope {

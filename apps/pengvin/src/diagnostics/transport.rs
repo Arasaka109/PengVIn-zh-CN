@@ -179,7 +179,7 @@ const READY: &str =
 
 fn pending(db: &Connection) -> Result<bool> {
     Ok(db.query_row(
-        &format!("SELECT EXISTS(SELECT 1 FROM reports WHERE {READY} AND retry<=?2)"),
+        &format!("SELECT EXISTS(SELECT 1 FROM reports WHERE ({READY} AND retry<=?2) OR (target=?1 AND status='recording'))"),
         params![CHANNEL, now()],
         |r| r.get(0),
     )?)

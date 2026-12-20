@@ -18,8 +18,9 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, UNIX_EPOCH};
 
-use pengvin_gui::slint::{ComponentHandle, Image, ModelRc, SharedString};
-use pengvin_gui::{ModEntry, ModPicture, Mods, StylePack};
+use pengvin_gui::slint::{ComponentHandle, Image, Model, ModelRc, SharedString};
+use pengvin_gui::{ModEntry, ModPicture, ModSetting, ModSettingKind, Mods, StylePack};
+use pengvin_runtime::mods::{ConfigKind, SavedSetting, SavedValue, save_setting};
 
 use super::{Activity, App, open, post, s, view};
 
@@ -116,6 +117,58 @@ fn drop_question(mods: i32, shown: Option<&Path>, next: Option<&Path>) -> Option
     })
 }
 
+/// One of a mod's own settings as a row: a switch, a slider with a tick where it starts, or a
+/// choice.
+fn option(setting: SavedSetting) -> ModSetting {
+    let mut row = ModSetting {
+        key: s(setting.key),
+        label: s(setting.label),
+        help: s(setting.description),
+        held: setting.switched_off,
+        ..ModSetting::default()
+    };
+    // A slider needs a step to move by.
+    let slider = |row: &mut ModSetting, value: f64, start: f64, low: f64, high: f64, step: f64| {
+        row.kind = ModSettingKind::Number;
+        row.step = if step > 0.0 { step as f32 } else { ((high - low) / 100.0).max(1e-4) as f32 };
+        (row.number, row.start, row.low, row.high) = (value as f32, start as f32, low as f32, high as f32);
+    };
+    match setting.kind {
+        ConfigKind::Bool { value, .. } => {
+            row.kind = ModSettingKind::Toggle;
+            row.on = value;
+        }
+        ConfigKind::Int { value, default, min, max, step } => {
+            slider(&mut row, value as f64, default as f64, min as f64, max as f64, step.max(1) as f64);
+            row.whole = true;
+        }
+        ConfigKind::Float { value, default, min, max, step } => {
+            slider(&mut row, value, default, min, max, step);
+            row.decimals = [row.step, row.low, row.high, row.start]
+                .map(|value| value.to_string().split_once('.').map_or(0, |(_, fraction)| fraction.len() as i32))
+                .into_iter().max().unwrap_or(0).min(6);
+        }
+        ConfigKind::Choice { value, options, .. } => {
+            row.kind = ModSettingKind::Choice;
+            row.chosen = i32::try_from(value).unwrap_or(0);
+            row.options = view::strings(options);
+        }
+        // The title's record leaves buttons out: they act in the running title only.
+        ConfigKind::Button => {}
+    }
+    row
+}
+
+/// What a slider's new value is kept as: a whole number, or one without the noise of a float
+/// that was a step away from another.
+fn number(option: &ModSetting, value: f32) -> SavedValue {
+    if option.whole {
+        SavedValue::Int(value.round() as i64)
+    } else {
+        SavedValue::Float(value.to_string().parse().unwrap_or(f64::from(value)))
+    }
+}
+
 impl library::Entry {
     fn row(self) -> ModEntry {
         let stem = Path::new(&self.file)
@@ -163,6 +216,8 @@ impl library::Entry {
             kerosene: wordmark,
             readme: s(self.readme.and_then(|path| path.into_os_string().into_string().ok()).unwrap_or_default()),
             settings,
+            id: s(self.id),
+            options: view::model(self.settings.into_iter().map(option).collect()),
             folder: s(self.data.map(|data| data.display().to_string()).unwrap_or_default()),
             network: self.network,
             ..ModEntry::default()
@@ -488,6 +543,35 @@ impl App {
         self.switch_library(&root, file, enable);
     }
 
+    /// Keeps a new value of the setting `key` of the row `file` for the title's next start.
+    fn save_option(&self, file: &str, key: &str, value: impl FnOnce(&ModSetting) -> SavedValue) {
+        let ui = self.mods_ui();
+        if !self.app().get_free() || ui.get_busy() {
+            return;
+        }
+        let chosen = ui.get_chosen();
+        if chosen.file != file || chosen.id.is_empty() {
+            return;
+        }
+        let Some(row) = chosen.options.iter().find(|row| row.key == key && !row.held) else { return };
+        let Some(root) = self.mods.borrow().root.clone() else { return };
+        let _lock = match crate::run::session::take_run_lock(&pengvin_core::paths::state_home(), "pengvin gui", None) {
+            Ok(lock) => lock,
+            Err(why) => return self.app().set_message(s(why.message())),
+        };
+        if let Err(why) = save_setting(&root, &chosen.id, key, value(&row)) {
+            return self.app().set_message(s(format!("Couldn’t save the setting: {why:#}")));
+        }
+        self.app().set_message(SharedString::default());
+        let saved = pengvin_runtime::mods::saved_settings(&root, &chosen.id);
+        if saved.len() != chosen.options.row_count() {
+            return self.fill_mods(Some(file.to_owned()));
+        }
+        for (i, setting) in saved.into_iter().enumerate() {
+            chosen.options.set_row_data(i, option(setting));
+        }
+    }
+
     /// Switches the library `file` of the mods folder `root`.
     fn switch_library(&self, root: &Path, file: &str, enable: bool) {
         match library::toggle(root, file, enable) {
@@ -651,6 +735,14 @@ impl App {
         });
         let me = self.clone();
         ui.on_download_assets(move |row| me.download_assets(&row));
+        let me = self.clone();
+        ui.on_set_switch(move |file, key, on| me.save_option(&file, &key, |_| SavedValue::Bool(on)));
+        let me = self.clone();
+        ui.on_set_number(move |file, key, value| me.save_option(&file, &key, |option| number(option, value)));
+        let me = self.clone();
+        ui.on_set_choice(move |file, key, index| {
+            me.save_option(&file, &key, |_| SavedValue::Choice(u32::try_from(index).unwrap_or(u32::MAX)));
+        });
         self.wire_kerosene();
         self.wire_browser();
         let me = self.clone();

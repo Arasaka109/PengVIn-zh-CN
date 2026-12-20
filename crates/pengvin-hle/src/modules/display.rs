@@ -129,10 +129,6 @@ const FORMAT_SDR: u16 = 1;
 /// How long the title's call waits for its picture. A frame read back and written took 120 ms at 1920x1080.
 const PHOTO_MOST: Duration = Duration::from_secs(5);
 
-fn photos() -> PathBuf {
-    pengvin_core::paths::data_home().join("photos")
-}
-
 /// The local time as `20261212-163811`.
 fn stamp() -> String {
     // SAFETY: `time` takes a null pointer, and `localtime_r` fills the zeroed `tm` it is given.
@@ -181,7 +177,7 @@ extern "win64" fn take_screenshot(_: This, _user: *const c_void, result: *mut Sc
     if result.is_null() {
         return E_INVALIDARG;
     }
-    match PHOTOS.ask_and_wait(free_photo(&photos(), &stamp()), PHOTO_MOST) {
+    match PHOTOS.ask_and_wait(free_photo(&pengvin_core::paths::photos(), &stamp()), PHOTO_MOST) {
         Ok(path) => {
             tracing::info!(path = %path.display(), "screenshot taken");
             // SAFETY: the title supplies the result to fill.

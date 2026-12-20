@@ -4732,6 +4732,7 @@ dependencies = [
  "md-5",
  "pengvin-core",
  "pengvin-formats",
+ "pengvin-game",
  "pengvin-linux",
  "pengvin-mod",
  "pengvin-pe",

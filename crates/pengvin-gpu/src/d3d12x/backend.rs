@@ -2409,7 +2409,7 @@ impl UnifiedArena {
                 return Some(at);
             }
         }
-        let (base, size) = alloc_unified(bytes.saturating_add(align).max(self.chunk), self.card)?;
+        let (base, size) = alloc_unified(bytes, align, self.chunk, self.card)?;
         let at = base.next_multiple_of(align);
         slabs.push(Slab {
             base,
@@ -2427,29 +2427,38 @@ impl UnifiedArena {
 
 }
 
-fn alloc_unified(bytes: usize, card: bool) -> Option<(usize, usize)> {
-    let whole = bytes.next_multiple_of(crate::um::CELL);
-    let at = if card {
-        let at = crate::um::own_low_card(whole);
-        if let Some(at) = at {
-            tracing::info!(at = format_args!("{at:#x}"), mb = whole >> 20, "an arena of ours for the card takes a slab");
+fn alloc_unified(bytes: usize, align: usize, chunk: usize, card: bool) -> Option<(usize, usize)> {
+    let cell = crate::um::CELL;
+    let need = bytes.checked_add(align.saturating_sub(cell))?.checked_next_multiple_of(cell)?;
+    let preferred = need.max(chunk.checked_next_multiple_of(cell)?);
+    let take = |size| {
+        if card {
+            crate::um::own_low_card(size)
+        } else {
+            crate::um::own(size, false, crate::um::Origin::Ours)
         }
-        at
-    } else {
-        crate::um::own(whole, false, crate::um::Origin::Ours)
     };
-    if let Some(at) = at {
-        return Some((at, whole));
+    let mut size = preferred;
+    let mut base = take(size);
+    if base.is_none() && need < preferred {
+        size = need;
+        base = take(size);
     }
-    assert!(
-        !crate::um::up(),
-        "unified memory is up but gave no {whole}-byte slab for an arena of ours; one in host memory would fault the card later"
-    );
+    if let Some(at) = base {
+        if card {
+            tracing::info!(at = format_args!("{at:#x}"), mb = size >> 20, "an arena of ours for the card takes a slab");
+        }
+        return Some((at, size));
+    }
+    if crate::um::up() {
+        tracing::error!(need, preferred, card, "unified memory refused an arena allocation");
+        return None;
+    }
     tracing::warn!(bytes, "an arena of ours is in host memory the card cannot reach: unified memory gave none");
-    let bytes = bytes.next_multiple_of(4096);
-    let layout = std::alloc::Layout::from_size_align(bytes, 4096).ok()?;
+    let size = bytes.max(chunk).checked_next_multiple_of(4096)?;
+    let layout = std::alloc::Layout::from_size_align(size, align.max(4096)).ok()?;
     let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
-    (!ptr.is_null()).then_some((ptr as usize, bytes))
+    (!ptr.is_null()).then_some((ptr as usize, size))
 }
 
 pub(crate) fn dxgi_to_vk_format(dxgi: u32) -> VkFormat {

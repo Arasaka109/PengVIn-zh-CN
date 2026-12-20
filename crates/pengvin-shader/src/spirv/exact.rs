@@ -1434,7 +1434,7 @@ impl super::lower::LoweringCtx<'_> {
         let base = self.b.emit_res(OP_BITWISE_AND, ty, &[pointer, align]);
         let offset = self.b.const_u64(i64::from(delta & !3) as u64);
         let address = self.b.emit_res(OP_I_ADD, ty, &[base, offset]);
-        let words = self.direct_scalar_words(address, 4);
+        let words = self.direct_scalar_words(address, 4, (delta < 0).then_some(base));
         std::array::from_fn(|i| words[i])
     }
 

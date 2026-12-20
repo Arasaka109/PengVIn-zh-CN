@@ -16,6 +16,7 @@ use crate::vk::image::NativeImage;
 use pengvin_win32::window::NativeWindow;
 
 const FRAMES_IN_FLIGHT: usize = 3;
+const PRESENT_WAIT_NS: u64 = 100_000_000;
 
 /// Live VSync override (`0` = default / follow `display.vsync`, `1` = off / mailbox or immediate, `2` = on / FIFO).
 static LIVE_VSYNC: AtomicU8 = AtomicU8::new(0);
@@ -310,17 +311,21 @@ impl FrameSlot {
         })
     }
 
-    fn reuse(&mut self) -> Result<(), VkError> {
+    fn reuse(&mut self) -> Result<bool, VkError> {
         if self.pending.is_some() {
             let wait = crate::light::start();
             {
                 let _waiting = pengvin_core::diagnostics::perf::title::waiting(pengvin_core::diagnostics::perf::Subsystem::Fence);
-                self.fence.ctx.wait_fence(self.fence.raw)?;
+                while !self.fence.ctx.wait_fence_for(self.fence.raw, PRESENT_WAIT_NS)? {
+                    if pengvin_win32::psm::ending() {
+                        return Ok(false);
+                    }
+                }
             }
             crate::light::Counter::Fence.since(wait);
             self.pending = None;
         }
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -458,12 +463,11 @@ impl Chain {
     }
 
     fn acquire(&self, ready: VkSemaphore, index: &mut u32) -> VkResult {
-        const SLICE_NS: u64 = 100_000_000;
         let _presenting = super::shown::presenting();
         unsafe {
             match &self.amd {
-                Some(amd) => amd.acquire(self.ctx.device, self.raw, SLICE_NS, ready, index),
-                None => (self.ctx.dev.acquire_next_image_khr.unwrap())(self.ctx.device, self.raw, SLICE_NS, ready, VK_NULL_HANDLE, index),
+                Some(amd) => amd.acquire(self.ctx.device, self.raw, PRESENT_WAIT_NS, ready, index),
+                None => (self.ctx.dev.acquire_next_image_khr.unwrap())(self.ctx.device, self.raw, PRESENT_WAIT_NS, ready, VK_NULL_HANDLE, index),
             }
         }
     }
@@ -1117,9 +1121,12 @@ impl SwapchainPresenter {
         if self.needs_recreate && !self.recreate_swapchain()? {
             return Ok(false);
         }
+        self.hud.request_mod_overlay(self.extent, self.amd().is_some(), &frame.hud);
         let slot = self.frame_index;
         let flight = &mut self.frames[slot];
-        flight.reuse()?;
+        if !flight.reuse()? {
+            return Ok(false);
+        }
         let fence = flight.fence.raw;
         let acquire_sem = flight.acquired;
         let cmd = flight.cmd;
@@ -1281,23 +1288,25 @@ impl SwapchainPresenter {
                 },
                 made: counts.map(|(_, made)| made),
             };
-            let (perf_hud, mod_overlay) = if chain.amd.is_none() {
+            let (perf_hud, mod_overlay, controls) = if chain.amd.is_none() {
                 let pass = crate::layers::Pass { ctx: self.ctx, cmd, slot, extent: self.extent };
                 self.hud.prepare(pass, &picture, &layer, level);
                 hud.cpu_ns = started.map(|start| start.elapsed().as_nanos() as u64);
                 hud.no_plane = !crate::hud::enabled(level);
                 self.hud.prepare_mod_overlay(pass, &picture, &layer, &frame.hud);
-                let (perf, overlay) = self.hud.planes();
+                let (perf, overlay, controls) = self.hud.planes();
                 (
                     perf.map(|plane| PerfHud { plane, query: query.as_ref().map(|query| query.pool()) }),
                     overlay.map(|plane| PerfHud { plane, query: None }),
+                    controls.map(|plane| PerfHud { plane, query: None }),
                 )
             } else {
-                (None, None)
+                (None, None, None)
             };
             let banners = self.layers.banners();
             let overlays = Overlays {
                 mod_overlay,
+                controls,
                 perf_hud,
                 layered: self.layers.surface(),
                 banners: &banners,

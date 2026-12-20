@@ -2374,8 +2374,8 @@ impl ScriptLock {
         let held = self.depth().saturating_sub(before);
         let args = [(self.base + SCRIPT_LOCK) as u64, 0, 0, 0, 0, 0, 0, 0];
         for done in 0..held {
-            if let Err(signal) = unsafe { pengvin_loader::title_read::call_win64_guarded(self.base + LOCK_LEAVE, &args) } {
-                tracing::error!(signal, done, before, "script hook: failed to restore the script lock");
+            if let Err(fault) = unsafe { crate::mods::guard::call_title(self.base + LOCK_LEAVE, &args) } {
+                tracing::error!(signal = fault.sig, done, before, "script hook: failed to restore the script lock");
                 return done;
             }
         }
@@ -2430,7 +2430,7 @@ pub(crate) unsafe fn call_title_guarded(
     args: &[u64; 8],
 ) -> std::result::Result<u64, pengvin_loader::title_read::GuardedFault> {
     let mark = ScriptLockMark::take();
-    let returned = unsafe { pengvin_loader::title_read::call_win64_guarded_at(address, args) };
+    let returned = unsafe { crate::mods::guard::call_title(address, args) };
     if returned.is_err()
         && let Some(mark) = mark
     {

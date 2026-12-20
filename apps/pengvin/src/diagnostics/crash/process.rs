@@ -15,6 +15,8 @@ const ANSWER_WITHIN: Duration = Duration::from_millis(150);
 pub struct Region {
     pub start: u64,
     pub end: u64,
+    pub read: bool,
+    pub write: bool,
     pub execute: bool,
     pub shared: bool,
     pub offset: u64,
@@ -34,6 +36,8 @@ pub fn regions(maps: &str) -> Vec<Region> {
         Some(Region {
             start: u64::from_str_radix(start, 16).ok()?,
             end: u64::from_str_radix(end, 16).ok()?,
+            read: perms.first() == Some(&b'r'),
+            write: perms.get(1) == Some(&b'w'),
             execute: perms.get(2) == Some(&b'x'),
             shared: perms.get(3) == Some(&b's'),
             offset: u64::from_str_radix(offset, 16).ok()?,

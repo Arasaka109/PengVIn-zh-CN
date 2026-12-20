@@ -423,19 +423,15 @@ impl Policy {
             if r.presented {
                 break r.point;
             }
-            if poll {
+            if poll || pengvin_win32::psm::ending() {
                 return TIMEOUT;
             }
-            st = match deadline {
-                None => self.presented.wait(st).unwrap_or_else(|e| e.into_inner()),
-                Some(deadline) => {
-                    let left = deadline.saturating_sub(self.clock.now());
-                    if left == 0 {
-                        return TIMEOUT;
-                    }
-                    self.presented.wait_timeout(st, std::time::Duration::from_nanos(left)).unwrap_or_else(|e| e.into_inner()).0
-                }
-            };
+            let left = deadline.map_or(u64::MAX, |d| d.saturating_sub(self.clock.now()));
+            if left == 0 {
+                return TIMEOUT;
+            }
+            let slice = std::time::Duration::from_nanos(left.min(100_000_000));
+            st = self.presented.wait_timeout(st, slice).unwrap_or_else(|e| e.into_inner()).0;
         };
         // Then until every present authorised before is settled on the screen: no frame is queued behind one not shown.
         // With this many frames allowed on the card, that many presents may be outstanding: one less than it holds.

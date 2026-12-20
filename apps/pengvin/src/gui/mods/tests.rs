@@ -17,6 +17,8 @@ fn entry(file: &str, name: &str, author: &str, version: &str) -> Entry {
         data: None,
         network: false,
         icon: None,
+        id: String::new(),
+        settings: Vec::new(),
     }
 }
 
@@ -1051,4 +1053,32 @@ fn stop_using_folder_asks_only_when_the_list_would_leave_a_folder_it_shows() {
     for (shown, next, asks) in cases {
         assert_eq!(super::drop_question(3, shown, next).is_some(), asks, "{shown:?} to {next:?}");
     }
+}
+
+#[test]
+fn a_mods_settings_are_rows_and_a_slider_keeps_the_kind_the_title_reads() {
+    use pengvin_gui::slint::Model;
+    use pengvin_runtime::mods::{ConfigKind, SavedSetting, SavedValue};
+    let setting = |key: &str, kind| SavedSetting {
+        key: key.into(),
+        label: key.into(),
+        description: String::new(),
+        kind,
+        switched_off: key == "side",
+    };
+
+    // Neither mod gave a step: a slider still needs one to move by.
+    let whole = super::option(setting("count", ConfigKind::Int { value: 3, default: 2, min: 1, max: 9, step: 0 }));
+    let part = super::option(setting("scale", ConfigKind::Float { value: 0.75, default: 1.0, min: 0.5, max: 2.0, step: 0.0 }));
+    let options = vec!["Left".to_owned(), "Right".to_owned()];
+    let side = super::option(setting("side", ConfigKind::Choice { value: 1, default: 0, options }));
+
+    assert_eq!((whole.number, whole.start, whole.step, whole.whole), (3.0, 2.0, 1.0, true));
+    assert_eq!((part.number, part.start, part.low, part.high, part.whole), (0.75, 1.0, 0.5, 2.0, false));
+    assert!(part.step > 0.0);
+    assert_eq!((side.chosen, side.options.row_count()), (1, 2));
+    assert_eq!((whole.held, side.held), (false, true), "greyed out with its switch");
+    assert_eq!(super::number(&whole, 3.6), SavedValue::Int(4));
+    // 0.35 as the slider's f32 is 0.3499999940395355.
+    assert_eq!(super::number(&part, 0.35), SavedValue::Float(0.35));
 }

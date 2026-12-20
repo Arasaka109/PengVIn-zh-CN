@@ -10,10 +10,6 @@ pub struct Fault {
 
 pub const PANIC: u32 = pengvin_mod::hooks::GUARD_PANIC;
 
-pub fn install() -> bool {
-    crate::host().is_some()
-}
-
 pub fn guarded<F: FnOnce() -> R, R>(f: F) -> Result<R, Fault> {
     if let Some(h) = crate::host() {
         return h
@@ -26,21 +22,4 @@ pub fn guarded<F: FnOnce() -> R, R>(f: F) -> Result<R, Fault> {
         address: 0,
         data: 0,
     })
-}
-
-pub fn self_test() -> Result<String, String> {
-    if !install() {
-        return Err("host memory_ext unavailable".to_owned());
-    }
-    let r = guarded(|| unsafe {
-        let p: *const u8 = std::ptr::null();
-        std::ptr::read_volatile(p)
-    });
-    match r {
-        Err(f) if f.code == libc::SIGSEGV as u32 => {
-            Ok(format!("ok (caught SIGSEGV at {:#x})", f.address))
-        }
-        Err(f) => Ok(format!("ok (caught signal {} at {:#x})", f.code, f.address)),
-        Ok(_) => Err("null dereference did not fault".to_owned()),
-    }
 }

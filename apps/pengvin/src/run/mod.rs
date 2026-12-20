@@ -413,22 +413,21 @@ pub(crate) fn gpu_flags(card: (u32, u32)) -> Result<Vec<Flag>, Failure> {
 
 fn started(asked: &Asked, command: &str, wanted: &Wanted<'_>, reporter: &Reporter) -> ExitCode {
     let play = !wanted.evidence && wanted.bench.is_none() && wanted.scene.is_none();
+    let mut step = pengvin_core::diagnostics::StartupStep::Settings;
     let opened = if wanted.evidence {
         Session::measurement(asked)
     } else {
-        Session::open(asked, command, session::Setup::Gameplay(reporter))
+        Session::opening(asked, command, session::Setup::Gameplay(reporter), &mut step)
     };
-    let session = match opened {
-        Ok(session) => session,
+    let code = match opened {
+        Ok(session) => played(&session, wanted, reporter).unwrap_or_else(|failure| refused(reporter, &[failure])),
         Err(failures) => {
             if play && let Some(first) = failures.first() {
-                crate::diagnostics::Recorder::refused(first);
+                crate::diagnostics::Recorder::refused(first, step);
             }
-            return refused(reporter, &failures);
+            refused(reporter, &failures)
         }
     };
-    let code = played(&session, wanted, reporter).unwrap_or_else(|failure| refused(reporter, &[failure]));
-    drop(session);
     if play && command == "pengvin run" {
         crate::diagnostics::deliver_after_exit();
     }
@@ -581,6 +580,9 @@ fn played(session: &Session, wanted: &Wanted<'_>, reporter: &Reporter) -> Result
     );
     drop(counting);
     if title_pid.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+        if let Some(recorder) = &mut diagnostics {
+            recorder.ended(result.as_ref().ok().and_then(Option::as_ref).map(|ran| ran.exit));
+        }
         dumps.collect(&plan.gpus, &dump_path, false, |message| reporter.note(message));
     }
     history.into_inner().unwrap_or_else(|e| e.into_inner()).finish(reporter);
@@ -621,9 +623,15 @@ fn played(session: &Session, wanted: &Wanted<'_>, reporter: &Reporter) -> Result
         .collect();
     let rebar_off = plan.bus.as_ref().and_then(bus::Bus::rebar) == Some(false);
     let ended_for_memory = ran.said.iter().any(|message| matches!(message, Message::OutOfMemory { .. }));
-    let cause = ended_for_memory
-        .then_some(record::Cause::SystemMemory)
-        .or_else(|| record::cause(outcome, &kernel_report, &lost_why, rebar_off));
+    let cause = if ended_for_memory {
+        Some(record::Cause::SystemMemory)
+    } else if outcome == Outcome::Failed && ran.said.iter().any(|message| {
+        matches!(message, Message::StartupError { step: pengvin_core::diagnostics::StartupStep::Display })
+    }) {
+        Some(record::Cause::Display(plan.settings.display.window_system))
+    } else {
+        record::cause(outcome, &kernel_report, &lost_why, rebar_off)
+    };
     if let Some(recorder) = diagnostics {
         recorder.finish(exit, outcome, &crate::diagnostics::gpu::Evidence {
             said: &ran.said,

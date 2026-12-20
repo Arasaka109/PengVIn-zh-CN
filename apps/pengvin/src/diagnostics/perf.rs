@@ -112,12 +112,10 @@ impl Collector {
     }
 
     pub fn finish(mut self, abnormal: bool) -> Performance {
-        let now_ns = self.collect();
-        self.resumed();
         if let Some(stall) = self.stall.take() {
             self.aggregate.stalled(stall);
         }
-        self.aggregate.finish(now_ns, abnormal);
+        self.aggregate.finish(self.checked_ns, abnormal);
         self.aggregate.summary()
     }
 

@@ -4547,7 +4547,7 @@ impl<'a> LoweringCtx<'a> {
 }
 
 impl LoweringCtx<'_> {
-    fn open_if(&mut self, cond: u32) -> u32 {
+    pub(super) fn open_if(&mut self, cond: u32) -> u32 {
         let (then, end) = (self.b.alloc_id(), self.b.alloc_id());
         self.b.selection_merge(end);
         self.b.branch_cond(cond, then, end);
@@ -4571,7 +4571,7 @@ impl LoweringCtx<'_> {
         self.invalidate_cache();
     }
 
-    fn close_if(&mut self, end: u32) {
+    pub(super) fn close_if(&mut self, end: u32) {
         self.b.branch(end);
         self.b.label(end);
         self.invalidate_cache();

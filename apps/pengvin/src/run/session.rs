@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use pengvin_core::bench_stats::ShaderObjectCache;
+use pengvin_core::diagnostics::StartupStep;
 use pengvin_core::measurement::benchmark::{ResultsExport, export_name};
 use pengvin_runtime::settings::SessionView;
 use pengvin_core::paths::{self, Place};
@@ -65,8 +66,19 @@ impl Session {
     }
 
     pub fn open(asked: &Asked, command: &str, setup: Setup<'_>) -> Result<Self, Vec<Failure>> {
-        let mut resolved = asked.resolve().map_err(|failure| vec![failure])?;
-        let mut plan = Plan::new(&resolved)?;
+        Self::opening(asked, command, setup, &mut StartupStep::Settings)
+    }
+
+    pub(super) fn opening(asked: &Asked, command: &str, setup: Setup<'_>, step: &mut StartupStep) -> Result<Self, Vec<Failure>> {
+        let resolve = |step: &mut StartupStep| {
+            *step = StartupStep::Settings;
+            let resolved = asked.resolve().map_err(|failure| vec![failure])?;
+            *step = StartupStep::Requirements;
+            let plan = Plan::new(&resolved)?;
+            Ok::<_, Vec<Failure>>((resolved, plan))
+        };
+        let (mut resolved, mut plan) = resolve(step)?;
+        *step = StartupStep::RunLock;
         let lock = take_run_lock(
             &pengvin_core::paths::state_home(),
             command,
@@ -76,6 +88,7 @@ impl Session {
         // Under the lock, so no running title's menu writes config.toml at the same time. An ini that cannot be
         // read stops the run, as a later menu save would replace it unread; a config.toml or saves folder that
         // cannot be written only leaves the move to the next run.
+        *step = StartupStep::SettingsMigration;
         if let Some(planned) = crate::pengvin_menu::config::ini_move(&resolved).map_err(|failure| vec![failure])? {
             let ini = planned.ini.clone();
             let note = match crate::pengvin_menu::config::apply_ini_move(&resolved.file, planned) {
@@ -87,13 +100,12 @@ impl Session {
                     failure.message()
                 ),
             };
-            resolved = asked.resolve().map_err(|failure| vec![failure])?;
-            plan = Plan::new(&resolved)?;
+            (resolved, plan) = resolve(step)?;
             plan.notes.push(Note::Settings(note));
         }
         let watch = child::watch();
         if let Setup::Gameplay(reporter) | Setup::Benchmark(reporter) = setup {
-            use crate::setup::{Step, install};
+            use crate::setup::{Step, installing};
 
             let mut pending: Vec<_> = plan.notes.iter().filter_map(|note| match note {
                 Note::Graphics(step, _) => Some(*step),
@@ -104,9 +116,9 @@ impl Session {
                 pending.retain(|step| *step != Step::RayRegeneration);
             }
             if !pending.is_empty() {
-                install(&resolved, &pending, command, reporter).map_err(|failure| vec![failure])?;
+                installing(&resolved, &pending, command, reporter, step).map_err(|failure| vec![failure])?;
             }
-            if optional && let Err(failure) = install(&resolved, &[Step::RayRegeneration], command, reporter) {
+            if optional && let Err(failure) = installing(&resolved, &[Step::RayRegeneration], command, reporter, step) {
                 if child::stopped() || matches!(failure, Failure::Config(_) | Failure::Locked(_)) {
                     return Err(vec![failure]);
                 }
@@ -116,6 +128,7 @@ impl Session {
             }
             plan.notes.retain(|note| !matches!(note, Note::Graphics(..)));
         }
+        *step = StartupStep::Directories;
         let paths = &plan.settings.paths;
         for dir in [
             paths.saves.to_path_buf(),

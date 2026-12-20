@@ -29,7 +29,8 @@ const MAIN_THREAD: &str = "title main";
 
 pub struct Options {
     pub exe: PathBuf,
-    pub game: PathBuf,
+    pub title_dir: PathBuf,
+    pub providers: Vec<PathBuf>,
     pub mods: Option<PathBuf>,
     pub dumps: Option<PathBuf>,
 }
@@ -190,6 +191,22 @@ fn memory(snapshot: &Snapshot, oom_kills: u32) -> Memory {
     }
 }
 
+fn nearby_mapping(regions: &[Region], event: &Reported) -> Option<String> {
+    let space = pengvin_linux::mem::SPACE;
+    let high = event.address & !(space.end as u64 - 1);
+    let low = event.address ^ high;
+    if !high.is_power_of_two() || !space.contains(&(low as usize)) || process::within(regions, event.address).is_some() {
+        return None;
+    }
+    let region = process::within(regions, low)?;
+    let access = match event.operation {
+        external::Operation::Read if region.read => "readable",
+        external::Operation::Write if region.write => "writable",
+        _ => return None,
+    };
+    Some(format!("Clearing bit {} reaches a {access} mapping in title space", high.trailing_zeros()))
+}
+
 fn target(regions: &[Region], modules: &Modules, event: &Reported) -> (Target, String) {
     let at = event.address;
     if event.operation == external::Operation::None {
@@ -198,7 +215,7 @@ fn target(regions: &[Region], modules: &Modules, event: &Reported) -> (Target, S
     if at < 0x1_0000 {
         return (Target::Null, String::new());
     }
-    if at >= 0x8000_0000_0000 {
+    if at >= 0xff00_0000_0000_0000 {
         return (Target::Kernel, String::new());
     }
     let Some(region) = process::within(regions, at) else {
@@ -624,7 +641,7 @@ impl Collector {
         let host = &self.host;
         let pid = self.pid(state);
         let live = running && process::alive(pid, state.born);
-        let (event, mut panic, when) = match lead {
+        let (mut event, mut panic, when) = match lead {
             Lead::Hang(_) => (None, None, clock::monotonic()),
             Lead::Event(_, event) => (Some(event.clone()), None, event.at),
             Lead::Panic(panic) => (Some(panic.reported()), Some(panic.clone()), panic.at),
@@ -645,6 +662,15 @@ impl Collector {
             }
         }
         let regions = process::regions(&snapshot.maps);
+        if let Some(event) = &mut event {
+            pengvin_loader::resolve_exception_access(event, |pc| {
+                if live && process::within(&regions, pc).is_some_and(|r| r.execute) {
+                    process::read(pid, pc, 15)
+                } else {
+                    Vec::new()
+                }
+            });
+        }
         let modules = Modules::load(&regions, &snapshot.images, pid, &self.options);
         if let Lead::Event(index, event) = lead {
             host.serve(index);
@@ -894,6 +920,7 @@ impl Collector {
         };
         let mut related = state.related.clone();
         related.extend(self.bystander(captured.panic.as_ref(), captured.when, before));
+        related.extend(captured.event.as_ref().and_then(|event| nearby_mapping(&regions, event)));
         let crash = Crash {
             kind,
             signature: safe::signature(

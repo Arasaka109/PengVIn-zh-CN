@@ -6,9 +6,10 @@
 
 use std::cell::Cell;
 use std::mem::offset_of;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
 
 use pengvin_linux::fault::{self, Order};
+use pengvin_loader::title_read::{GuardedFault, call_win64_guarded_at};
 use pengvin_mod::hooks::GuardedFn;
 
 /// Saved SysV AMD64 callee-saved state for fault recovery.
@@ -44,6 +45,19 @@ const _: () = {
 
 thread_local! {
     static ACTIVE: Cell<*mut JmpBuf> = const { Cell::new(std::ptr::null_mut()) };
+}
+
+struct Restore(*mut JmpBuf);
+
+impl Drop for Restore {
+    fn drop(&mut self) {
+        ACTIVE.set(self.0);
+    }
+}
+
+pub(crate) unsafe fn call_title(address: usize, args: &[u64; 8]) -> Result<u64, GuardedFault> {
+    let _restore = Restore(ACTIVE.replace(std::ptr::null_mut()));
+    unsafe { call_win64_guarded_at(address, args) }
 }
 
 core::arch::global_asm!(
@@ -119,25 +133,17 @@ unsafe fn on_signal(
     true
 }
 
-static INSTALLED: AtomicBool = AtomicBool::new(false);
-
 fn ensure_installed() -> bool {
-    if INSTALLED.load(Ordering::Acquire) {
-        return true;
-    }
-    let _ = fault::install();
-    if fault::register(
-        Order::ModGuard,
-        &[libc::SIGSEGV, libc::SIGBUS, libc::SIGILL, libc::SIGFPE],
-        on_signal,
-    )
-    .is_ok()
-    {
-        INSTALLED.store(true, Ordering::Release);
-        true
-    } else {
-        false
-    }
+    static READY: OnceLock<bool> = OnceLock::new();
+    *READY.get_or_init(|| {
+        fault::register(
+            Order::ModGuard,
+            &[libc::SIGSEGV, libc::SIGBUS, libc::SIGILL, libc::SIGFPE],
+            on_signal,
+        )
+        .inspect_err(|why| tracing::error!(%why, "mods: cannot guard callbacks"))
+        .is_ok()
+    })
 }
 
 /// Executes `func(arg)` under the host's `Order::ModGuard` hardware fault handler.
@@ -147,15 +153,17 @@ fn ensure_installed() -> bool {
 /// # Safety
 /// `func` must not unwind across the C ABI boundary and must be valid to call with `arg`.
 pub(crate) unsafe fn run_guarded(func: GuardedFn, arg: usize) -> Result<(), (u32, usize)> {
-    let _ = ensure_installed();
+    if !ensure_installed() {
+        return Err((0, 0));
+    }
     let mut buf = JmpBuf::new();
-    let prev = ACTIVE.with(|c| c.replace(&raw mut buf));
+    let restore = Restore(ACTIVE.replace(&raw mut buf));
     // SAFETY: `buf` stays pinned on this thread's stack until `pengvin_mod_guard_enter` returns
     // (either normally or via `pengvin_mod_guard_land`).
     unsafe {
         pengvin_mod_guard_enter(&raw mut buf, func, arg);
     }
-    ACTIVE.with(|c| c.set(prev));
+    drop(restore);
     if buf.faulted != 0 {
         Err((buf.signal, buf.rip))
     } else {

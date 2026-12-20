@@ -34,7 +34,7 @@ pub use teb_peb::{
 pub use seh::fault::install_signal_handlers;
 
 pub use seh::dispatch::set_unhandled_exception_filter;
-pub use seh::report::report_unhandled;
+pub use seh::report::{report_unhandled, resolve_exception_access};
 pub use crash::{locate, log_crash, log_crashes_to, memory_at, note_title_output, report_crashes, save_on_crash, set_crash_supplement};
 pub use seh::table::{FunctionCallback, add_function_table, delete_function_table, install_function_table_callback};
 pub use seh::RuntimeFunction;

@@ -15,7 +15,7 @@ mod input_ext;
 mod natives_ext;
 mod texture_layers;
 mod file_hooks;
-mod guard;
+pub(crate) mod guard;
 mod input;
 mod last_load;
 mod menu;
@@ -23,6 +23,7 @@ pub(crate) mod natives;
 pub mod packages;
 mod patches;
 mod programs;
+mod saved_settings;
 mod screens;
 mod graphics;
 pub use graphics::prepare_frame;
@@ -44,6 +45,7 @@ use libloading::os::unix::{Library, RTLD_LOCAL, RTLD_NOW};
 use callbacks::{Callbacks, HookKind};
 pub use callbacks::Callback;
 pub use config::ConfigKind;
+pub use saved_settings::{SavedSetting, SavedValue, save_setting, saved_settings};
 pub use input_ext::{PAD_MASK_LEFT_TRIGGER, PAD_MASK_RIGHT_TRIGGER};
 pub use last_load::{LastLoad, last_loads};
 pub use packages::{
@@ -1686,6 +1688,7 @@ impl<'a> InitEnv<'a> {
 
         // Complete init-time cross-mod event handshakes (e.g. add-on discovery) before the title boots.
         self.session.events_bus.drain_init();
+        self.session.config.save_records(self.root, loaded.iter().map(|m| m.ctx.identity.id.as_str()));
 
         let has_mod_overlays = loaded.iter().any(|m| m.callbacks.overlay.is_some());
 

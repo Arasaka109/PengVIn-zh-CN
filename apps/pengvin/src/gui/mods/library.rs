@@ -53,6 +53,10 @@ pub(super) struct Entry {
     pub network: bool,
     /// Its package's icon, or the one PengVIn keeps for a mod it builds.
     pub icon: Option<super::icon::Icon>,
+    /// The name the title keeps its settings under, when it has one.
+    pub id: String,
+    /// Its own settings, as it registered them at the title's last start with it.
+    pub settings: Vec<mods::SavedSetting>,
 }
 
 fn regular(path: &Path) -> Result<File> {
@@ -195,7 +199,9 @@ fn entry(root: &Path, item: ModFile, records: &[LastLoad]) -> Entry {
             .filter(|spec| matches!(spec.form, crate::mod_builds::Form::Package { .. })),
     };
     let icon = own.or_else(|| built_in.map(|spec| super::icon::Icon::built_in(spec.icon)));
-    Entry { file: file.into(), label, meta, problem, enabled: item.enabled, switchable, last, kerosene, readme, data, network, icon }
+    let id = item.mod_id.unwrap_or_default();
+    let settings = mods::saved_settings(root, &id);
+    Entry { file: file.into(), label, meta, problem, enabled: item.enabled, switchable, last, kerosene, readme, data, network, icon, id, settings }
 }
 
 #[derive(Default)]

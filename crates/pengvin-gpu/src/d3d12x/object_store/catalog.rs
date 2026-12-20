@@ -655,13 +655,23 @@ pub(super) fn discard_missing(base: &Path, removed: &std::collections::HashSet<K
     let discard = || -> rusqlite::Result<()> {
         let mut db = connect(base)?;
         let tx = db.transaction()?;
+        // `binaries` is keyed by (root,key): a key alone would walk the whole table once per removed key, so each
+        // key is looked up under every root instead.
+        let roots: Vec<String> = tx
+            .prepare("SELECT DISTINCT root FROM binaries")?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()?
+            .into_iter()
+            .filter(|root| valid_root(root))
+            .collect();
         for key in removed {
-            let roots: Vec<String> = tx
-                .prepare_cached("SELECT root FROM binaries WHERE key=?")?
-                .query_map([key], |r| r.get(0))?
-                .collect::<rusqlite::Result<_>>()?;
-            for root in roots {
-                if valid_root(&root) && !ObjectStore::entry_path_in(&base.join(&root), key).exists() {
+            for root in &roots {
+                let listed = tx
+                    .prepare_cached("SELECT 1 FROM binaries WHERE root=? AND key=?")?
+                    .query_row(params![root, key], |_| Ok(()))
+                    .optional()?
+                    .is_some();
+                if listed && !ObjectStore::entry_path_in(&base.join(root), key).exists() {
                     tx.prepare_cached("DELETE FROM binaries WHERE root=? AND key=?")?
                         .execute(params![root, key])?;
                 }
@@ -818,5 +828,64 @@ impl Catalog {
                 .optional()
         })??;
         (blake3::keyed_hash(object, &slots).as_bytes() == &digest).then_some(slots)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(n: u32) -> Key {
+        let mut key = [0x5a; 32];
+        key[..4].copy_from_slice(&n.to_le_bytes());
+        key
+    }
+
+    #[test]
+    fn discarding_missing_objects_drops_only_the_rows_whose_files_are_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let (a, b) = ("v2-aaaaaaaaaaaaaaaa", "v2-bbbbbbbbbbbbbbbb");
+        let db = connect(base).unwrap();
+        for root in [a, b] {
+            for n in 0..3 {
+                db.execute("INSERT INTO binaries(root,key,digest) VALUES (?,?,?)", params![root, key(n), [0u8; 32]])
+                    .unwrap();
+            }
+        }
+        db.execute("INSERT INTO translations(recipe,signature,digest) VALUES (?,?,?)", params![[1u8], [1u8], key(0)])
+            .unwrap();
+        db.execute("INSERT INTO translations(recipe,signature,digest) VALUES (?,?,?)", params![[2u8], [2u8], key(1)])
+            .unwrap();
+        // Key 1 is still on disk under b and has its translation; key 2 was never removed.
+        let kept = ObjectStore::entry_path_in(&base.join(b), &key(1));
+        std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
+        std::fs::write(&kept, b"x").unwrap();
+        let translation = hex_32(&key(1));
+        let translation = base.join("translations-v1").join(&translation[..2]).join(format!("{translation}.zst"));
+        std::fs::create_dir_all(translation.parent().unwrap()).unwrap();
+        std::fs::write(&translation, b"x").unwrap();
+
+        discard_missing(base, &[key(0), key(1)].into_iter().collect());
+
+        let rows: Vec<(String, u32)> = db
+            .prepare("SELECT root,key FROM binaries ORDER BY root,key")
+            .unwrap()
+            .query_map([], |r| {
+                let key: Vec<u8> = r.get(1)?;
+                Ok((r.get(0)?, u32::from_le_bytes(key[..4].try_into().unwrap())))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(rows, [(a.to_owned(), 2), (b.to_owned(), 1), (b.to_owned(), 2)]);
+        let translations: Vec<Vec<u8>> = db
+            .prepare("SELECT digest FROM translations")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(translations, [key(1).to_vec()]);
     }
 }

@@ -87,6 +87,7 @@ pub(crate) struct PerfHud<'a> {
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Overlays<'a> {
     pub mod_overlay: Option<PerfHud<'a>>,
+    pub controls: Option<PerfHud<'a>>,
     pub perf_hud: Option<PerfHud<'a>>,
     pub layered: Option<PerfHud<'a>>,
     pub banners: &'a [Option<PerfHud<'a>>],
@@ -94,7 +95,7 @@ pub(crate) struct Overlays<'a> {
 
 impl Overlays<'_> {
     fn is_empty(&self) -> bool {
-        self.mod_overlay.is_none() && self.perf_hud.is_none() && self.layered.is_none()
+        self.mod_overlay.is_none() && self.controls.is_none() && self.perf_hud.is_none() && self.layered.is_none()
             && self.banners.iter().all(Option::is_none)
     }
 }
@@ -793,6 +794,9 @@ impl Composer {
     fn draw_overlays(&self, cmd: VkCommandBuffer, onto: usize, extent: VkExtent2D, overlays: Overlays<'_>) -> OverlayTimes {
         let draw = |overlay| self.draw_overlay(cmd, onto, extent, overlay);
         if let Some(layer) = overlays.mod_overlay {
+            draw(layer);
+        }
+        if let Some(layer) = overlays.controls {
             draw(layer);
         }
         let hud = overlays.perf_hud.map(draw);

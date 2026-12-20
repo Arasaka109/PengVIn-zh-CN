@@ -1071,7 +1071,7 @@ pub struct AudioSink {
     spec: AudioSpec,
     shared: Arc<SharedState>,
     worker: Option<JoinHandle<()>>,
-    native: Option<pw_native::Handle>,
+    native: Arc<Mutex<Option<pw_native::Handle>>>,
 }
 
 const INITIAL_REOPEN_BACKOFF: Duration = Duration::from_millis(100);
@@ -1351,7 +1351,9 @@ impl AudioSink {
             None
         };
         let native_on = native.is_some();
-        let pw_failed = native.as_ref().map(pw_native::Handle::failed_flag);
+        let mut pw_failed = native.as_ref().map(pw_native::Handle::failed_flag);
+        let native = Arc::new(Mutex::new(native));
+        let thread_native = Arc::clone(&native);
         let backend = if native_on { None } else { Some(open()?) };
         let initial_kind = backend
             .as_ref()
@@ -1396,28 +1398,33 @@ impl AudioSink {
                 let mut backoff = INITIAL_REOPEN_BACKOFF;
                 let mut next_reopen = (initial_kind == SinkBackend::Null && reopen.is_some())
                     .then(|| Instant::now() + backoff);
-                let mut backend = match backend {
-                    Some(backend) => backend,
-                    None => {
-                        let ctrl = thread_shared.ctrl_cv.wait_while(lock(&thread_shared.ctrl_lock), |ctrl| {
-                            !ctrl.shutdown && !pw_failed.as_ref().is_some_and(|flag| flag.load(Ordering::Acquire))
-                        }).unwrap_or_else(|e| e.into_inner());
-                        if ctrl.shutdown {
-                            return;
-                        }
-                        drop(ctrl);
-                        tracing::warn!("audio pw-native: stream failed; continuing on the worker backend");
-                        next_reopen = Some(Instant::now());
-                        *lock(&thread_shared.backend_kind) = SinkBackend::Null;
-                        Box::new(NullBackend::new(spec))
-                    }
-                };
+                let mut backend = backend.unwrap_or_else(|| Box::new(NullBackend::new(spec)));
+                let mut probe: Option<JoinHandle<Option<pw_native::Connection>>> = None;
                 let period_frames = spec.period_frames as usize;
                 let channels = spec.channels as usize;
                 let mut period_buf = vec![0.0_f32; period_frames * channels];
                 let mut was_running = false;
 
                 loop {
+                    if let Some(failed) = pw_failed.take() {
+                        let ctrl = thread_shared.ctrl_cv.wait_while(lock(&thread_shared.ctrl_lock), |ctrl| {
+                            !ctrl.shutdown && !failed.load(Ordering::Acquire)
+                        }).unwrap_or_else(|e| e.into_inner());
+                        if ctrl.shutdown {
+                            break;
+                        }
+                        drop(ctrl);
+                        let lost = lock(&thread_native).take();
+                        drop(lost);
+                        {
+                            let mut ring = lock(&thread_shared.ring);
+                            ring.cycle_extra = 0;
+                            ring.spatial_pass = SpatialPass::Quiet;
+                        }
+                        next_reopen = Some(Instant::now());
+                        *lock(&thread_shared.backend_kind) = SinkBackend::Null;
+                        backend.flush();
+                    }
                     {
                         let mut ctrl = lock(&thread_shared.ctrl_lock);
                         while !ctrl.running && !ctrl.shutdown {
@@ -1437,8 +1444,20 @@ impl AudioSink {
                     }
                     was_running = true;
 
+                    if probe.as_ref().is_some_and(JoinHandle::is_finished)
+                        && let Some(attempt) = probe.take()
+                        && let Ok(Some(ready)) = attempt.join()
+                        && let Ok(handle) = ready.attach(Arc::clone(&thread_shared))
+                    {
+                        pw_failed = Some(handle.failed_flag());
+                        *lock(&thread_native) = Some(handle);
+                        *lock(&thread_shared.backend_kind) = SinkBackend::PipeWirePulse;
+                        backoff = INITIAL_REOPEN_BACKOFF;
+                        next_reopen = None;
+                        continue;
+                    }
                     if let Some(deadline) = next_reopen
-                        && Instant::now() >= deadline
+                        && probe.is_none() && Instant::now() >= deadline
                     {
                         if let Some(factory) = reopen.as_mut() {
                             if let Some(recovered) = factory() {
@@ -1449,6 +1468,9 @@ impl AudioSink {
                                 next_reopen = None;
                                 backoff = INITIAL_REOPEN_BACKOFF;
                             } else {
+                                if want_native {
+                                    probe = pw_native::retry(spec);
+                                }
                                 backoff = (backoff.saturating_mul(2)).min(MAX_REOPEN_BACKOFF);
                                 next_reopen = Some(Instant::now() + backoff);
                             }
@@ -1488,6 +1510,9 @@ impl AudioSink {
                     thread_shared
                         .frames_played
                         .fetch_add(period_frames as u64, Ordering::Relaxed);
+                }
+                if let Some(attempt) = probe {
+                    let _ = attempt.join();
                 }
             },
         ) {
@@ -1575,7 +1600,7 @@ impl AudioSink {
     pub fn write_f32(&self, interleaved: &[f32]) -> usize {
         let spatial = self.shared.source == "spatial";
         // A replacement stream can be healthy while this sink is already on its worker.
-        let native = self.native.as_ref().is_some_and(pw_native::Handle::is_live);
+        let native = spatial && lock(&self.native).as_ref().is_some_and(pw_native::Handle::is_live);
         let check_silence = spatial
             && native
             && self.spec.reserve_frames > 0
@@ -1663,10 +1688,11 @@ impl Drop for AudioSink {
         let callers = sink_callers();
         let live = LIVE_SINKS.fetch_sub(1, Ordering::Relaxed).saturating_sub(1);
         self.shared.control(false, true);
-        self.native.take();
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
+        let native = lock(&self.native).take();
+        drop(native);
         tracing::info!(
             id = self.shared.id,
             source = %self.shared.source,

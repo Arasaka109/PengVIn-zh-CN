@@ -143,8 +143,8 @@ pub fn end_title_then(why: &'static str, then: Then) {
     external::stage(Stage::Suspending);
     *THEN.lock().unwrap_or_else(|e| e.into_inner()) = Some(then);
     let exit_by = Instant::now() + EXIT_DEADLINE;
-    let constrain = constrained().clone();
-    let suspend = routines().clone();
+    let constrain: Vec<_> = constrained().iter().map(|r| r.0).collect();
+    let suspend: Vec<_> = routines().iter().map(|r| r.0).collect();
     tracing::info!(
         constrained = constrain.len(),
         routines = suspend.len(),
@@ -215,7 +215,7 @@ fn finish(how: &str, done: bool, exit_by: Instant) {
     }
     let mut status = then.status(complete);
     tracing::info!(status, "{how}; ending the title");
-    if let Then::Exec(args) = &then {
+    if remaining == 0 && let Then::Exec(args) = &then {
         use std::os::unix::process::CommandExt;
         let error = std::env::current_exe()
             .map(|exe| {
@@ -398,8 +398,15 @@ fn lock_instance(path: &std::path::Path) -> Result<std::fs::File, Refused> {
 /// console does when it suspends a title. The title's suspend routine waits
 /// for a state that only its constrained routine brings about; called alone
 /// it never returns.
-fn constrain_then_suspend(constrain: &[Registration], suspend: &[Registration]) {
-    for &(_, routine, context) in constrain.iter().chain(suspend) {
+fn constrain_then_suspend(constrain: &[usize], suspend: &[usize]) {
+    notify(constrained, constrain);
+    notify(routines, suspend);
+}
+
+fn notify(registered: fn() -> MutexGuard<'static, Vec<Registration>>, ids: &[usize]) {
+    for id in ids {
+        let current = registered().iter().find(|r| r.0 == *id).copied();
+        let Some((_, routine, context)) = current else { continue };
         // SAFETY: a routine the title registered, with its own context.
         unsafe { routine(1, context as *mut c_void) };
     }
