@@ -28,11 +28,14 @@ include!("src/vk/retile/variants.rs");
 fn main() {
     retile();
     println!("cargo:rerun-if-changed=src/vk/compose/pq.glsl");
+    println!("cargo:rerun-if-changed=src/vk/compose/colour.glsl");
     let shader = |name: &str, source: &str, defines: &[&str]| {
         let source = format!("src/vk/{source}");
         println!("cargo:rerun-if-changed={source}");
         glsl::compile(name, &source, &["--target-env", "spirv1.5", "-Os"], defines);
     };
+    shader("neural_input", "dlssnr/hdr.comp", &[]);
+    shader("neural_restore", "dlssnr/hdr.comp", &["-DRESTORE"]);
     shader("flow", "dlssg/xefg/flow.comp", &[]);
     // Built without -Os: its float steps must reach the driver exactly as written, so nothing folds or reorders them first.
     let mod_layer = "src/hud/mod_layer.comp";

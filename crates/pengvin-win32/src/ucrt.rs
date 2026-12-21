@@ -411,7 +411,7 @@ unsafe fn normalized(
         // SAFETY: as above.
         unsafe { *tm = WinTm::from_host(&t) };
     }
-    r as i64
+    r
 }
 
 pub(crate) unsafe extern "win64" fn _mktime64(tm: *mut WinTm) -> i64 {

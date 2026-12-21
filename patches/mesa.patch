@@ -3079,7 +3079,7 @@ index 06dcc25..1c4ebb7 100644
  
        radv_rmv_log_buffer_bind(device, pBindInfos[i].buffer);
 diff --git a/src/amd/vulkan/radv_cmd_buffer.c b/src/amd/vulkan/radv_cmd_buffer.c
-index 6abb751..6cf9a09 100644
+index 6abb751..3881791 100644
 --- a/src/amd/vulkan/radv_cmd_buffer.c
 +++ b/src/amd/vulkan/radv_cmd_buffer.c
 @@ -9,6 +9,7 @@
@@ -3850,19 +3850,31 @@ index 6abb751..6cf9a09 100644
  {
     VK_FROM_HANDLE(radv_cmd_buffer, cmd_buffer, commandBuffer);
     struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
-@@ -8334,6 +8833,11 @@ radv_BeginCommandBuffer(VkCommandBuffer commandBuffer, const VkCommandBufferBegi
+@@ -8334,6 +8833,7 @@ radv_BeginCommandBuffer(VkCommandBuffer commandBuffer, const VkCommandBufferBegi
        return result;
  
     cmd_buffer->usage_flags = pBeginInfo->flags;
 +   cmd_buffer->edge = (struct radv_edge_ib){0};
-+   if (pdev->info.gfx_level == GFX11 && pdev->info.compiler_info.is_navi3x && cmd_buffer->qf == RADV_QUEUE_GENERAL &&
-+       cmd_buffer->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY && !device->sqtt.bo && !device->utrace.context &&
-+       !radv_device_fault_detection_enabled(device) && !radv_spm_trace_enabled(pdev))
-+      cmd_buffer->edge.words = cmd_buffer->cs->b->buf;
  
     radv_init_default_state(cmd_buffer);
  
-@@ -8544,6 +9048,19 @@ radv_BeginCommandBuffer(VkCommandBuffer commandBuffer, const VkCommandBufferBegi
+@@ -8428,6 +8928,15 @@ radv_BeginCommandBuffer(VkCommandBuffer commandBuffer, const VkCommandBufferBegi
+       }
+    }
+ 
++   if ((pdev->info.gfx_level == GFX10_3 ||
++        (pdev->info.gfx_level == GFX11 && pdev->info.compiler_info.is_navi3x)) &&
++       cmd_buffer->qf == RADV_QUEUE_GENERAL &&
++       cmd_buffer->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY && !device->sqtt.bo && !device->utrace.context &&
++       !radv_device_fault_detection_enabled(device) && !radv_spm_trace_enabled(pdev)) {
++      cmd_buffer->edge.words = cmd_buffer->cs->b->buf;
++      cmd_buffer->edge.prologue = cmd_buffer->cs->b->cdw;
++   }
++
+    if (cmd_buffer->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY) {
+       const VkCommandBufferInheritanceDescriptorHeapInfoEXT *heap_info =
+          vk_find_struct_const(pBeginInfo->pInheritanceInfo->pNext, COMMAND_BUFFER_INHERITANCE_DESCRIPTOR_HEAP_INFO_EXT);
+@@ -8544,6 +9053,19 @@ radv_BeginCommandBuffer(VkCommandBuffer commandBuffer, const VkCommandBufferBegi
     return result;
  }
  
@@ -3882,7 +3894,7 @@ index 6abb751..6cf9a09 100644
  VKAPI_ATTR void VKAPI_CALL
  radv_CmdBindVertexBuffers2(VkCommandBuffer commandBuffer, uint32_t firstBinding, uint32_t bindingCount,
                             const VkBuffer *pBuffers, const VkDeviceSize *pOffsets, const VkDeviceSize *pSizes,
-@@ -8932,14 +9449,15 @@ radv_CmdPushConstants2(VkCommandBuffer commandBuffer, const VkPushConstantsInfo
+@@ -8932,14 +9454,15 @@ radv_CmdPushConstants2(VkCommandBuffer commandBuffer, const VkPushConstantsInfo
     cmd_buffer->push_constant_stages |= pPushConstantsInfo->stageFlags;
  }
  
@@ -3900,7 +3912,7 @@ index 6abb751..6cf9a09 100644
  
     if (cmd_buffer->qf == RADV_QUEUE_SPARSE)
        return vk_command_buffer_end(&cmd_buffer->vk);
-@@ -8961,6 +9479,16 @@ radv_EndCommandBuffer(VkCommandBuffer commandBuffer)
+@@ -8961,6 +9484,16 @@ radv_EndCommandBuffer(VkCommandBuffer commandBuffer)
           cmd_buffer->state.flush_bits |= radv_src_access_flush(cmd_buffer, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
                                                                 VK_ACCESS_2_TRANSFER_WRITE_BIT, 0, NULL, NULL);
  
@@ -3917,11 +3929,12 @@ index 6abb751..6cf9a09 100644
        /* Since NGG streamout uses GDS, we need to make GDS idle when
         * we leave the IB, otherwise another process might overwrite
         * it while our shaders are busy.
-@@ -8995,12 +9523,28 @@ radv_EndCommandBuffer(VkCommandBuffer commandBuffer)
+@@ -8995,12 +9528,29 @@ radv_EndCommandBuffer(VkCommandBuffer commandBuffer)
         */
        cmd_buffer->state.flush_bits |= AC_BARRIER_SYNC_CP_DMA;
  
-+      if (cmd_buffer->edge.words && cs->b->buf == cmd_buffer->edge.words && cs->b->cdw &&
++      if (cmd_buffer->edge.words && cs->b->buf == cmd_buffer->edge.words &&
++          cs->b->cdw > cmd_buffer->edge.prologue &&
 +          !ace_cs && !cmd_buffer->edge.dma && !cmd_buffer->state.dma_is_busy &&
 +          (cmd_buffer->state.flush_bits & ~AC_BARRIER_SYNC_CP_DMA)) {
 +         const unsigned mask = pdev->info.ip[AMD_IP_GFX].ib_pad_dw_mask;
@@ -3946,7 +3959,7 @@ index 6abb751..6cf9a09 100644
     VkResult result = radv_finalize_cmd_stream(device, cs);
     if (result != VK_SUCCESS)
        return vk_error(cmd_buffer, result);
-@@ -9008,6 +9552,19 @@ radv_EndCommandBuffer(VkCommandBuffer commandBuffer)
+@@ -9008,6 +9558,19 @@ radv_EndCommandBuffer(VkCommandBuffer commandBuffer)
     return vk_command_buffer_end(&cmd_buffer->vk);
  }
  
@@ -3966,7 +3979,7 @@ index 6abb751..6cf9a09 100644
  static void
  radv_emit_ray_tracing_pipeline(struct radv_cmd_buffer *cmd_buffer, struct radv_ray_tracing_pipeline *pipeline)
  {
-@@ -9062,7 +9619,8 @@ radv_emit_compute_pipeline(struct radv_cmd_buffer *cmd_buffer, struct radv_compu
+@@ -9062,7 +9625,8 @@ radv_emit_compute_pipeline(struct radv_cmd_buffer *cmd_buffer, struct radv_compu
  
     radeon_check_space(device->ws, cs->b, pdev->info.gfx_level >= GFX10 ? 28 : 25);
  
@@ -3976,7 +3989,7 @@ index 6abb751..6cf9a09 100644
  
     if (radv_device_fault_detection_enabled(device))
        radv_save_pipeline(cmd_buffer, &pipeline->base);
-@@ -10526,6 +11084,8 @@ radv_invalidate_state(struct radv_cmd_buffer *cmd_buffer)
+@@ -10526,6 +11090,8 @@ radv_invalidate_state(struct radv_cmd_buffer *cmd_buffer)
     bool cp_dma_realignment_busy = cmd_buffer->state.cp_dma_realignment_is_busy;
     uint32_t perfect_occlusion_queries_enabled_save = cmd_buffer->state.perfect_occlusion_queries_enabled;
     bool uses_draw_indirect = cmd_buffer->state.uses_draw_indirect;
@@ -3985,7 +3998,7 @@ index 6abb751..6cf9a09 100644
  
     /* From the Vulkan spec 1.4.349:
      *
-@@ -10545,6 +11105,8 @@ radv_invalidate_state(struct radv_cmd_buffer *cmd_buffer)
+@@ -10545,6 +11111,8 @@ radv_invalidate_state(struct radv_cmd_buffer *cmd_buffer)
     cmd_buffer->state.cp_dma_realignment_is_busy = cp_dma_realignment_busy;
     cmd_buffer->state.perfect_occlusion_queries_enabled = perfect_occlusion_queries_enabled_save;
     cmd_buffer->state.uses_draw_indirect = uses_draw_indirect;
@@ -3994,7 +4007,7 @@ index 6abb751..6cf9a09 100644
  
     radv_mark_descriptors_dirty(cmd_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS);
     radv_mark_descriptors_dirty(cmd_buffer, VK_PIPELINE_BIND_POINT_COMPUTE);
-@@ -10560,6 +11122,7 @@ VKAPI_ATTR void VKAPI_CALL
+@@ -10560,6 +11128,7 @@ VKAPI_ATTR void VKAPI_CALL
  radv_CmdExecuteCommands(VkCommandBuffer commandBuffer, uint32_t commandBufferCount, const VkCommandBuffer *pCmdBuffers)
  {
     VK_FROM_HANDLE(radv_cmd_buffer, primary, commandBuffer);
@@ -4002,7 +4015,7 @@ index 6abb751..6cf9a09 100644
     struct radv_device *device = radv_cmd_buffer_device(primary);
     const struct radv_physical_device *pdev = radv_device_physical(device);
     const bool is_gfx_or_ace = primary->qf == RADV_QUEUE_GENERAL || primary->qf == RADV_QUEUE_COMPUTE;
-@@ -10572,6 +11135,9 @@ radv_CmdExecuteCommands(VkCommandBuffer commandBuffer, uint32_t commandBufferCou
+@@ -10572,6 +11141,9 @@ radv_CmdExecuteCommands(VkCommandBuffer commandBuffer, uint32_t commandBufferCou
        /* Make sure CP DMA is idle on primary prior to executing secondary. */
        primary->state.flush_bits |= AC_BARRIER_SYNC_CP_DMA;
  
@@ -4012,7 +4025,7 @@ index 6abb751..6cf9a09 100644
        /* Emit pending flushes on primary prior to executing secondary */
        radv_emit_cache_flush(primary, false);
     }
-@@ -11387,6 +11953,27 @@ radv_cmd_buffer_begin_rendering(struct radv_cmd_buffer *cmd_buffer, const VkRend
+@@ -11387,6 +11959,27 @@ radv_cmd_buffer_begin_rendering(struct radv_cmd_buffer *cmd_buffer, const VkRend
  
     radv_emit_framebuffer_state(cmd_buffer);
  
@@ -4040,7 +4053,7 @@ index 6abb751..6cf9a09 100644
     radv_cmd_buffer_clear_rendering(cmd_buffer, pRenderingInfo);
  }
  
-@@ -11483,8 +12070,10 @@ radv_cmd_buffer_end_rendering(struct radv_cmd_buffer *cmd_buffer, const VkRender
+@@ -11483,8 +12076,10 @@ radv_cmd_buffer_end_rendering(struct radv_cmd_buffer *cmd_buffer, const VkRender
  
     radv_cmd_buffer_reset_rendering(cmd_buffer);
  
@@ -4052,7 +4065,7 @@ index 6abb751..6cf9a09 100644
  }
  
  VKAPI_ATTR void VKAPI_CALL
-@@ -13685,6 +14274,10 @@ radv_emit_msaa_state(struct radv_cmd_buffer *cmd_buffer)
+@@ -13685,6 +14280,10 @@ radv_emit_msaa_state(struct radv_cmd_buffer *cmd_buffer)
     const struct radv_rendering_state *render = &cmd_buffer->state.render;
     const struct radv_dynamic_state *d = &cmd_buffer->state.dynamic;
     const uint32_t sample_mask = d->vk.ms.sample_mask | ((uint32_t)d->vk.ms.sample_mask << 16);
@@ -4063,7 +4076,7 @@ index 6abb751..6cf9a09 100644
     const bool enable_1x_user_sample_locs =
        d->vk.ms.sample_locations_enable && d->sample_location.count > 0 && d->sample_location.per_pixel == 1;
     const VkLineRasterizationModeEXT line_rast_mode = cmd_buffer->state.line_rast_mode;
-@@ -13800,8 +14393,8 @@ radv_emit_msaa_state(struct radv_cmd_buffer *cmd_buffer)
+@@ -13800,8 +14399,8 @@ radv_emit_msaa_state(struct radv_cmd_buffer *cmd_buffer)
     radeon_begin(cmd_buffer->cs);
     if (pdev->info.gfx_level >= GFX12) {
        gfx12_begin_context_regs();
@@ -4074,7 +4087,7 @@ index 6abb751..6cf9a09 100644
        gfx12_opt_set_context_reg(R_028BE0_PA_SC_AA_CONFIG, AC_TRACKED_PA_SC_AA_CONFIG, pa_sc_aa_config);
        gfx12_opt_set_context_reg(
           R_028A48_PA_SC_MODE_CNTL_0, AC_TRACKED_PA_SC_MODE_CNTL_0,
-@@ -13816,8 +14409,8 @@ radv_emit_msaa_state(struct radv_cmd_buffer *cmd_buffer)
+@@ -13816,8 +14415,8 @@ radv_emit_msaa_state(struct radv_cmd_buffer *cmd_buffer)
        gfx12_end_context_regs();
     } else if (pdev->info.has_set_context_pairs_packed) {
        gfx11_begin_packed_context_regs();
@@ -4085,7 +4098,7 @@ index 6abb751..6cf9a09 100644
        gfx11_opt_set_context_reg(R_028BE0_PA_SC_AA_CONFIG, AC_TRACKED_PA_SC_AA_CONFIG, pa_sc_aa_config);
        gfx11_opt_set_context_reg(
           R_028A48_PA_SC_MODE_CNTL_0, AC_TRACKED_PA_SC_MODE_CNTL_0,
-@@ -13831,8 +14424,8 @@ radv_emit_msaa_state(struct radv_cmd_buffer *cmd_buffer)
+@@ -13831,8 +14430,8 @@ radv_emit_msaa_state(struct radv_cmd_buffer *cmd_buffer)
           gfx11_opt_set_context_reg(R_028040_DB_Z_INFO, AC_TRACKED_DB_Z_INFO, gfx11_null_db_z_info);
        gfx11_end_packed_context_regs();
     } else {
@@ -4096,7 +4109,7 @@ index 6abb751..6cf9a09 100644
        radeon_opt_set_context_reg(R_028BE0_PA_SC_AA_CONFIG, AC_TRACKED_PA_SC_AA_CONFIG, pa_sc_aa_config);
        radeon_opt_set_context_reg(
           R_028A48_PA_SC_MODE_CNTL_0, AC_TRACKED_PA_SC_MODE_CNTL_0,
-@@ -14448,7 +15041,15 @@ radv_before_draw(struct radv_cmd_buffer *cmd_buffer, const struct radv_draw_info
+@@ -14448,7 +15047,15 @@ radv_before_draw(struct radv_cmd_buffer *cmd_buffer, const struct radv_draw_info
     const struct radv_physical_device *pdev = radv_device_physical(device);
     struct radv_cmd_stream *cs = cmd_buffer->cs;
  
@@ -4113,7 +4126,7 @@ index 6abb751..6cf9a09 100644
  
     if (likely(!info->indirect_va)) {
        /* GFX6-GFX7 treat instance_count==0 as instance_count==1. There is
-@@ -14466,6 +15067,9 @@ radv_before_draw(struct radv_cmd_buffer *cmd_buffer, const struct radv_draw_info
+@@ -14466,6 +15073,9 @@ radv_before_draw(struct radv_cmd_buffer *cmd_buffer, const struct radv_draw_info
           return false;
     }
  
@@ -4123,7 +4136,7 @@ index 6abb751..6cf9a09 100644
     if (!info->indexed && pdev->info.gfx_level >= GFX7) {
        /* On GFX7 and later, non-indexed draws overwrite VGT_INDEX_TYPE,
         * so the state must be re-emitted before the next indexed
-@@ -14484,19 +15088,19 @@ radv_before_draw(struct radv_cmd_buffer *cmd_buffer, const struct radv_draw_info
+@@ -14484,19 +15094,19 @@ radv_before_draw(struct radv_cmd_buffer *cmd_buffer, const struct radv_draw_info
      * to draw before prefetches because we want to start fetching indices before shaders. The idea
      * is to minimize the time when the CUs are idle.
      */
@@ -4147,7 +4160,7 @@ index 6abb751..6cf9a09 100644
  
     /* A graphics draw consumes this flush, so the PWS acquire point may defer to PRE_DEPTH. DGC is
      * excluded because the pending flush also makes the generated commands visible to the CP, which
-@@ -14508,7 +15112,7 @@ radv_before_draw(struct radv_cmd_buffer *cmd_buffer, const struct radv_draw_info
+@@ -14508,7 +15118,7 @@ radv_before_draw(struct radv_cmd_buffer *cmd_buffer, const struct radv_draw_info
     /* <-- CUs are idle here if shaders are synchronized. */
  
     /* Only prefetch the vertex shader in order to start the draw as soon as possible. */
@@ -4156,7 +4169,7 @@ index 6abb751..6cf9a09 100644
  
     if (device->sqtt.bo && !dgc)
        radv_describe_draw(cmd_buffer, *info, false);
-@@ -14525,6 +15129,7 @@ radv_before_draw(struct radv_cmd_buffer *cmd_buffer, const struct radv_draw_info
+@@ -14525,6 +15135,7 @@ radv_before_draw(struct radv_cmd_buffer *cmd_buffer, const struct radv_draw_info
     }
     assert(cs->b->cdw <= cdw_max);
  
@@ -4164,7 +4177,7 @@ index 6abb751..6cf9a09 100644
     return true;
  }
  
-@@ -14535,12 +15140,20 @@ radv_before_taskmesh_draw(struct radv_cmd_buffer *cmd_buffer, const struct radv_
+@@ -14535,12 +15146,20 @@ radv_before_taskmesh_draw(struct radv_cmd_buffer *cmd_buffer, const struct radv_
     const struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
     struct radv_cmd_stream *cs = cmd_buffer->cs;
  
@@ -4185,7 +4198,7 @@ index 6abb751..6cf9a09 100644
     if (cmd_buffer->state.dirty & RADV_CMD_DIRTY_GRAPHICS_SHADERS) {
        radv_bind_graphics_shaders(cmd_buffer);
     }
-@@ -14557,11 +15170,13 @@ radv_before_taskmesh_draw(struct radv_cmd_buffer *cmd_buffer, const struct radv_
+@@ -14557,11 +15176,13 @@ radv_before_taskmesh_draw(struct radv_cmd_buffer *cmd_buffer, const struct radv_
     ASSERTED const unsigned cdw_max = radeon_check_space(device->ws, cs->b, 4096);
     ASSERTED const unsigned ace_cdw_max = !ace_cs ? 0 : radeon_check_space(device->ws, ace_cs->b, 4096);
  
@@ -4200,7 +4213,7 @@ index 6abb751..6cf9a09 100644
     if (descriptors_state->dirty) {
        radv_flush_descriptors(cmd_buffer, stages, VK_PIPELINE_BIND_POINT_GRAPHICS);
        descriptors_state->dirty = 0;
-@@ -14580,18 +15195,24 @@ radv_before_taskmesh_draw(struct radv_cmd_buffer *cmd_buffer, const struct radv_
+@@ -14580,18 +15201,24 @@ radv_before_taskmesh_draw(struct radv_cmd_buffer *cmd_buffer, const struct radv_
     const VkShaderStageFlags pc_stages = radv_must_flush_constants(cmd_buffer, stages, VK_PIPELINE_BIND_POINT_GRAPHICS);
     if (pc_stages)
        radv_flush_constants(cmd_buffer, pc_stages, VK_PIPELINE_BIND_POINT_GRAPHICS);
@@ -4227,7 +4240,7 @@ index 6abb751..6cf9a09 100644
  
     /* The mesh shader reaches the fragment/depth stage, so PRE_DEPTH deferral is legal here. DGC is
      * excluded because the pending flush also makes the generated commands visible to the CP, which
-@@ -14627,6 +15248,7 @@ radv_before_taskmesh_draw(struct radv_cmd_buffer *cmd_buffer, const struct radv_
+@@ -14627,6 +15254,7 @@ radv_before_taskmesh_draw(struct radv_cmd_buffer *cmd_buffer, const struct radv_
  
     cmd_buffer->state.last_index_type = -1;
  
@@ -4235,7 +4248,7 @@ index 6abb751..6cf9a09 100644
     return true;
  }
  
-@@ -14639,7 +15261,9 @@ radv_after_draw(struct radv_cmd_buffer *cmd_buffer)
+@@ -14639,7 +15267,9 @@ radv_after_draw(struct radv_cmd_buffer *cmd_buffer)
     /* Start prefetches after the draw has been started. Both will run in parallel, but starting the
      * draw first is more important.
      */
@@ -4245,7 +4258,7 @@ index 6abb751..6cf9a09 100644
  
     /* Workaround for a VGT hang when streamout is enabled.
      * It must be done after drawing.
-@@ -14650,6 +15274,8 @@ radv_after_draw(struct radv_cmd_buffer *cmd_buffer)
+@@ -14650,6 +15280,8 @@ radv_after_draw(struct radv_cmd_buffer *cmd_buffer)
  
     if (device->debug_after_draw)
        radv_cmd_buffer_debug_after_draw(cmd_buffer, AC_BARRIER_SYNC_VS | AC_BARRIER_SYNC_PS);
@@ -4254,10 +4267,10 @@ index 6abb751..6cf9a09 100644
  }
  
  VKAPI_ATTR void VKAPI_CALL
-@@ -15001,6 +15627,58 @@ radv_CmdDrawMeshTasksIndirect2EXT(VkCommandBuffer commandBuffer, const VkDrawInd
+@@ -15001,6 +15633,58 @@ radv_CmdDrawMeshTasksIndirect2EXT(VkCommandBuffer commandBuffer, const VkDrawInd
     radv_after_draw(cmd_buffer);
  }
-
+ 
 +VKAPI_ATTR void VKAPI_CALL
 +radv_CmdDrawMeshBatchPENGVIN(VkCommandBuffer commandBuffer, uint32_t drawCount,
 +                             const struct radv_mesh_batch_draw *draws, const uint32_t *words)
@@ -4313,7 +4326,7 @@ index 6abb751..6cf9a09 100644
  VKAPI_ATTR void VKAPI_CALL
  radv_CmdDrawMeshTasksIndirectCountEXT(VkCommandBuffer commandBuffer, VkBuffer _buffer, VkDeviceSize offset,
                                        VkBuffer _countBuffer, VkDeviceSize countBufferOffset, uint32_t maxDrawCount,
-@@ -15106,6 +15784,7 @@ radv_CmdExecuteGeneratedCommandsEXT(VkCommandBuffer commandBuffer, VkBool32 isPr
+@@ -15106,6 +15790,7 @@ radv_CmdExecuteGeneratedCommandsEXT(VkCommandBuffer commandBuffer, VkBool32 isPr
     VK_FROM_HANDLE(radv_indirect_command_layout, layout, pGeneratedCommandsInfo->indirectCommandsLayout);
     VK_FROM_HANDLE(radv_indirect_execution_set, ies, pGeneratedCommandsInfo->indirectExecutionSet);
     VK_FROM_HANDLE(radv_cmd_buffer, cmd_buffer, commandBuffer);
@@ -4321,7 +4334,7 @@ index 6abb751..6cf9a09 100644
     const struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
     const struct radv_physical_device *pdev = radv_device_physical(device);
     const bool use_predication = radv_use_dgc_predication(cmd_buffer, pGeneratedCommandsInfo);
-@@ -15129,6 +15808,9 @@ radv_CmdExecuteGeneratedCommandsEXT(VkCommandBuffer commandBuffer, VkBool32 isPr
+@@ -15129,6 +15814,9 @@ radv_CmdExecuteGeneratedCommandsEXT(VkCommandBuffer commandBuffer, VkBool32 isPr
     /* Secondary command buffers are banned. */
     assert(cmd_buffer->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY);
  
@@ -4331,7 +4344,7 @@ index 6abb751..6cf9a09 100644
     if (use_predication) {
        const uint64_t va = pGeneratedCommandsInfo->sequenceCountAddress;
        radv_begin_conditional_rendering(cmd_buffer, va, true);
-@@ -15610,18 +16292,21 @@ radv_before_dispatch(struct radv_cmd_buffer *cmd_buffer, struct radv_compute_pip
+@@ -15610,18 +16298,21 @@ radv_before_dispatch(struct radv_cmd_buffer *cmd_buffer, struct radv_compute_pip
     const bool pipeline_is_dirty = !!(cmd_buffer->state.dirty & RADV_CMD_DIRTY_COMPUTE_PIPELINE);
     const struct radv_shader *compute_shader = cmd_buffer->state.shaders[MESA_SHADER_COMPUTE];
  
@@ -4356,7 +4369,7 @@ index 6abb751..6cf9a09 100644
  
     if (cs == cmd_buffer->cs)
        radv_emit_cache_flush(cmd_buffer, false);
-@@ -15642,6 +16327,8 @@ radv_before_dispatch(struct radv_cmd_buffer *cmd_buffer, struct radv_compute_pip
+@@ -15642,6 +16333,8 @@ radv_before_dispatch(struct radv_cmd_buffer *cmd_buffer, struct radv_compute_pip
        cmd_buffer->push_constant_stages |= RADV_RT_STAGE_BITS;
        cmd_buffer->state.dirty |= RADV_CMD_DIRTY_RAY_TRACING_PIPELINE;
     }
@@ -4365,7 +4378,7 @@ index 6abb751..6cf9a09 100644
  }
  
  static void
-@@ -15655,8 +16342,11 @@ radv_after_dispatch(struct radv_cmd_buffer *cmd_buffer)
+@@ -15655,8 +16348,11 @@ radv_after_dispatch(struct radv_cmd_buffer *cmd_buffer)
     /* Start prefetches after the dispatch has been started. Both will run in parallel, but
      * starting the dispatch first is more important.
      */
@@ -4378,7 +4391,7 @@ index 6abb751..6cf9a09 100644
  
     if (device->debug_after_draw)
        radv_cmd_buffer_debug_after_draw(cmd_buffer, AC_BARRIER_SYNC_CS);
-@@ -15671,9 +16361,15 @@ radv_compute_dispatch(struct radv_cmd_buffer *cmd_buffer, const struct radv_disp
+@@ -15671,9 +16367,15 @@ radv_compute_dispatch(struct radv_cmd_buffer *cmd_buffer, const struct radv_disp
  
     radv_get_dispatch_params(cmd_buffer, compute_shader, info, &params);
  
@@ -4394,7 +4407,7 @@ index 6abb751..6cf9a09 100644
  }
  
  static void
-@@ -15929,6 +16625,9 @@ radv_trace_rays(struct radv_cmd_buffer *cmd_buffer, VkTraceRaysIndirectCommand2K
+@@ -15929,6 +16631,9 @@ radv_trace_rays(struct radv_cmd_buffer *cmd_buffer, VkTraceRaysIndirectCommand2K
     if (RADV_DEBUG(instance, NO_RT))
        return;
  
@@ -4404,7 +4417,7 @@ index 6abb751..6cf9a09 100644
     radv_suspend_conditional_rendering(cmd_buffer);
  
     if (unlikely(device->rra_trace.ray_history_addr))
-@@ -15965,6 +16664,7 @@ radv_trace_rays(struct radv_cmd_buffer *cmd_buffer, VkTraceRaysIndirectCommand2K
+@@ -15965,6 +16670,7 @@ radv_trace_rays(struct radv_cmd_buffer *cmd_buffer, VkTraceRaysIndirectCommand2K
     radv_before_trace_rays(cmd_buffer, rt_pipeline, &info, &params);
     radv_emit_dispatch_packets(cmd_buffer, rt_prolog, &info, &params);
     radv_after_trace_rays(cmd_buffer);
@@ -4412,7 +4425,7 @@ index 6abb751..6cf9a09 100644
  
     radv_resume_conditional_rendering(cmd_buffer);
  }
-@@ -16489,8 +17189,8 @@ radv_handle_image_transition(struct radv_cmd_buffer *cmd_buffer, struct radv_ima
+@@ -16489,8 +17195,8 @@ radv_handle_image_transition(struct radv_cmd_buffer *cmd_buffer, struct radv_ima
     radv_utrace_end_image_transition(cmd_buffer);
  }
  
@@ -4423,7 +4436,7 @@ index 6abb751..6cf9a09 100644
  {
     struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
     const struct radv_physical_device *pdev = radv_device_physical(device);
-@@ -16526,16 +17226,41 @@ radv_emit_cache_flush(struct radv_cmd_buffer *cmd_buffer, bool pws_defer_allowed
+@@ -16526,16 +17232,41 @@ radv_emit_cache_flush(struct radv_cmd_buffer *cmd_buffer, bool pws_defer_allowed
     if (pws_acquire_point == AC_PWS_ACQUIRE_POINT_PRE_DEPTH && !pws_defer_allowed)
        pws_acquire_point = AC_PWS_ACQUIRE_POINT_ME;
  
@@ -4439,7 +4452,7 @@ index 6abb751..6cf9a09 100644
 +         .bits = cmd_buffer->state.flush_bits,
 +         .point = pws_acquire_point,
 +      };
-+      if (!first_dw)
++      if (first_dw == cmd_buffer->edge.prologue)
 +         cmd_buffer->edge.head = issued;
 +      cmd_buffer->edge.tail = issued;
 +   }
@@ -4465,7 +4478,7 @@ index 6abb751..6cf9a09 100644
     /* Clear the caches that have been flushed to avoid syncing too much
      * when there is some pending active queries.
      */
-@@ -16552,6 +17277,23 @@ radv_emit_cache_flush(struct radv_cmd_buffer *cmd_buffer, bool pws_defer_allowed
+@@ -16552,6 +17283,23 @@ radv_emit_cache_flush(struct radv_cmd_buffer *cmd_buffer, bool pws_defer_allowed
     radv_describe_barrier_end_delayed(cmd_buffer);
  }
  
@@ -4489,7 +4502,9 @@ index 6abb751..6cf9a09 100644
  static enum ac_barrier_flags
  radv_get_src_access_flush(struct radv_cmd_buffer *cmd_buffer, VkPipelineStageFlags2 src_stage_mask,
                            VkAccessFlags2 src_access_mask, const struct radv_image *image,
-@@ -16576,7 +17318,13 @@ radv_get_dst_access_flush(struct radv_cmd_buffer *cmd_buffer, VkPipelineStageFla
+@@ -16574,9 +17322,15 @@ radv_get_dst_access_flush(struct radv_cmd_buffer *cmd_buffer, VkPipelineStageFla
+    return radv_dst_access_flush(cmd_buffer, dst_stage_mask, dst_access_mask, dst3_flags, image, range);
+ }
  
 +enum radv_buffer_scope_mode {
 +   RADV_BUFFER_SCOPE_NONE = 0,
@@ -4504,7 +4519,7 @@ index 6abb751..6cf9a09 100644
  {
     struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
     struct radv_cmd_stream *cs = cmd_buffer->cs;
-@@ -16598,11 +17346,35 @@ radv_barrier(struct radv_cmd_buffer *cmd_buffer, uint32_t dep_count, const VkDep
+@@ -16598,11 +17352,35 @@ radv_barrier(struct radv_cmd_buffer *cmd_buffer, uint32_t dep_count, const VkDep
        for (uint32_t i = 0; i < dep_info->memoryBarrierCount; i++) {
           const VkMemoryBarrier2 *barrier = &dep_info->pMemoryBarriers[i];
           src_stage_mask |= barrier->srcStageMask;
@@ -4544,7 +4559,7 @@ index 6abb751..6cf9a09 100644
        }
  
        for (uint32_t i = 0; i < dep_info->bufferMemoryBarrierCount; i++) {
-@@ -16645,6 +17417,12 @@ radv_barrier(struct radv_cmd_buffer *cmd_buffer, uint32_t dep_count, const VkDep
+@@ -16645,6 +17423,12 @@ radv_barrier(struct radv_cmd_buffer *cmd_buffer, uint32_t dep_count, const VkDep
        }
     }
  
@@ -4557,7 +4572,7 @@ index 6abb751..6cf9a09 100644
     /* Only optimize BOTTOM_OF_PIPE/NONE as dst when there is no image layout transitions because it might
      * need to synchronize.
      */
-@@ -16728,10 +17506,82 @@ radv_barrier(struct radv_cmd_buffer *cmd_buffer, uint32_t dep_count, const VkDep
+@@ -16728,10 +17512,82 @@ radv_barrier(struct radv_cmd_buffer *cmd_buffer, uint32_t dep_count, const VkDep
     radv_describe_barrier_end(cmd_buffer);
  }
  
@@ -4640,7 +4655,7 @@ index 6abb751..6cf9a09 100644
     enum rgp_barrier_reason barrier_reason;
  
     if (cmd_buffer->vk.runtime_rp_barrier) {
-@@ -16740,7 +17590,7 @@ radv_CmdPipelineBarrier2(VkCommandBuffer commandBuffer, const VkDependencyInfo *
+@@ -16740,7 +17596,7 @@ radv_CmdPipelineBarrier2(VkCommandBuffer commandBuffer, const VkDependencyInfo *
        barrier_reason = RGP_BARRIER_EXTERNAL_CMD_PIPELINE_BARRIER;
     }
  
@@ -4649,7 +4664,7 @@ index 6abb751..6cf9a09 100644
  }
  
  static void
-@@ -16860,7 +17710,7 @@ radv_CmdWaitEvents2(VkCommandBuffer commandBuffer, uint32_t eventCount, const Vk
+@@ -16860,7 +17716,7 @@ radv_CmdWaitEvents2(VkCommandBuffer commandBuffer, uint32_t eventCount, const Vk
        assert(cs->b->cdw <= cdw_max);
     }
  
@@ -4658,7 +4673,7 @@ index 6abb751..6cf9a09 100644
  }
  
  void
-@@ -17023,6 +17873,7 @@ radv_CmdBeginConditionalRendering2EXT(VkCommandBuffer commandBuffer,
+@@ -17023,6 +17879,7 @@ radv_CmdBeginConditionalRendering2EXT(VkCommandBuffer commandBuffer,
        draw_visible = false;
     }
  
@@ -4666,7 +4681,7 @@ index 6abb751..6cf9a09 100644
     radv_begin_conditional_rendering(cmd_buffer, va, draw_visible);
  }
  
-@@ -17553,6 +18404,11 @@ radv_CmdWriteMarkerToMemoryAMD(VkCommandBuffer commandBuffer, const VkMemoryMark
+@@ -17553,6 +18410,11 @@ radv_CmdWriteMarkerToMemoryAMD(VkCommandBuffer commandBuffer, const VkMemoryMark
        return;
     }
  
@@ -4678,7 +4693,7 @@ index 6abb751..6cf9a09 100644
     radv_emit_cache_flush(cmd_buffer, false);
  
     ASSERTED unsigned cdw_max = radeon_check_space(device->ws, cs->b, 12);
-@@ -17569,6 +18425,120 @@ radv_CmdWriteMarkerToMemoryAMD(VkCommandBuffer commandBuffer, const VkMemoryMark
+@@ -17569,6 +18431,120 @@ radv_CmdWriteMarkerToMemoryAMD(VkCommandBuffer commandBuffer, const VkMemoryMark
     assert(cs->b->cdw <= cdw_max);
  }
  
@@ -4799,7 +4814,7 @@ index 6abb751..6cf9a09 100644
  /* VK_EXT_descriptor_buffer */
  VKAPI_ATTR void VKAPI_CALL
  radv_CmdBindDescriptorBuffersEXT(VkCommandBuffer commandBuffer, uint32_t bufferCount,
-@@ -17689,6 +18659,7 @@ radv_bind_compute_shader(struct radv_cmd_buffer *cmd_buffer, struct radv_shader_
+@@ -17689,6 +18665,7 @@ radv_bind_compute_shader(struct radv_cmd_buffer *cmd_buffer, struct radv_shader_
     ASSERTED const unsigned cdw_max = radeon_check_space(device->ws, cs->b, 128);
  
     radv_emit_compute_shader(pdev, cs, shader, true);
@@ -6602,7 +6617,7 @@ index 4042dcd..1451e99 100644
  
     ASSERTED unsigned cdw_max = radeon_check_space(device->ws, cs->b, 6 * accelerationStructureCount);
 diff --git a/src/amd/vulkan/radv_queue.c b/src/amd/vulkan/radv_queue.c
-index 80cfc66..8a2958e 100644
+index 80cfc66..0a71b57 100644
 --- a/src/amd/vulkan/radv_queue.c
 +++ b/src/amd/vulkan/radv_queue.c
 @@ -9,6 +9,12 @@
@@ -6851,13 +6866,15 @@ index 80cfc66..8a2958e 100644
  
     struct ac_cmdbuf **cs_array = malloc(sizeof(struct ac_cmdbuf *) * cs_array_size);
     if (!cs_array)
-@@ -1761,12 +1921,17 @@ radv_queue_submit_normal(struct radv_queue *queue, struct vk_queue_submit *submi
+@@ -1761,12 +1921,19 @@ radv_queue_submit_normal(struct radv_queue *queue, struct vk_queue_submit *submi
        const bool last_submit = j + advance == cmd_buffer_count;
        bool submit_ace = false;
        unsigned num_submitted_cs = 0;
 +      const struct radv_edge_ib *edges[128] = {0};
++      const struct radv_physical_device *pdev = radv_device_physical(device);
 +      const bool track_edges = queue->state.qf == RADV_QUEUE_GENERAL && !use_ace && !use_perf_counters &&
-+                               !submission->is_protected && radv_device_physical(device)->info.compiler_info.is_navi3x;
++                               !submission->is_protected &&
++                               (pdev->info.gfx_level == GFX10_3 || pdev->info.compiler_info.is_navi3x);
  
        if (radv_device_fault_detection_enabled(device))
           device->trace_data->primary_id = 0;
@@ -6869,7 +6886,7 @@ index 80cfc66..8a2958e 100644
  
        /* Add CS from submitted command buffers. */
        for (unsigned c = 0; c < advance; ++c) {
-@@ -1776,6 +1941,18 @@ radv_queue_submit_normal(struct radv_queue *queue, struct vk_queue_submit *submi
+@@ -1776,6 +1943,18 @@ radv_queue_submit_normal(struct radv_queue *queue, struct vk_queue_submit *submi
           struct radv_cmd_stream *cs = cmd_buffer->cs;
           struct radv_cmd_stream *ace_cs = cmd_buffer->gang.cs;
  
@@ -6888,7 +6905,7 @@ index 80cfc66..8a2958e 100644
           /* Follower needs to be before the gang leader because the last CS must match the queue's IP type. */
           if (ace_cs) {
              device->ws->cs_unchain(ace_cs->b);
-@@ -1795,13 +1972,44 @@ radv_queue_submit_normal(struct radv_queue *queue, struct vk_queue_submit *submi
+@@ -1795,13 +1974,44 @@ radv_queue_submit_normal(struct radv_queue *queue, struct vk_queue_submit *submi
           device->ws->cs_unchain(cs->b);
           if (!chainable || !device->ws->cs_chain(chainable, cs->b, queue->state.uses_shadow_regs)) {
              /* don't submit empty command buffers to the kernel. */
@@ -6934,7 +6951,7 @@ index 80cfc66..8a2958e 100644
        submit.cs_count = num_submitted_cs;
        submit.initial_preamble_count = submit_ace ? num_initial_preambles : num_1q_initial_preambles;
        submit.continue_preamble_count = submit_ace ? num_continue_preambles : num_1q_continue_preambles;
-@@ -1988,6 +2196,13 @@ radv_queue_init(struct radv_device *device, struct radv_queue *queue, int idx,
+@@ -1988,6 +2198,13 @@ radv_queue_init(struct radv_device *device, struct radv_queue *queue, int idx,
           goto fail;
     }
  
@@ -6948,7 +6965,7 @@ index 80cfc66..8a2958e 100644
     if (queue->state.qf == RADV_QUEUE_SPARSE) {
        queue->vk.driver_submit = radv_queue_sparse_submit;
        vk_queue_enable_submit_thread(&queue->vk);
-@@ -2035,6 +2250,8 @@ radv_queue_state_finish(struct radv_queue_state *queue, struct radv_device *devi
+@@ -2035,6 +2252,8 @@ radv_queue_state_finish(struct radv_queue_state *queue, struct radv_device *devi
        radv_destroy_cmd_stream(device, queue->gang_wait_postamble_cs);
     if (queue->flush_postamble_cs)
        radv_destroy_cmd_stream(device, queue->flush_postamble_cs);
@@ -6970,13 +6987,13 @@ index bb4b494..64175c5 100644
     /* the uses_shadow_regs here will be set only for general queue */
     bool uses_shadow_regs;
 diff --git a/src/amd/vulkan/radv_radeon_winsys.h b/src/amd/vulkan/radv_radeon_winsys.h
-index e200bcb..e745fa1 100644
+index e200bcb..17addd8 100644
 --- a/src/amd/vulkan/radv_radeon_winsys.h
 +++ b/src/amd/vulkan/radv_radeon_winsys.h
-@@ -174,7 +174,21 @@ struct radeon_winsys_bo {
+@@ -174,7 +174,22 @@ struct radeon_winsys_bo {
     uint64_t obj_id;
  };
-
+ 
 +struct radv_edge_flush {
 +   unsigned first, last;
 +   uint32_t bits;
@@ -6986,6 +7003,7 @@ index e200bcb..e745fa1 100644
 +struct radv_edge_ib {
 +   const uint32_t *words;
 +   struct radv_edge_flush head, tail;
++   unsigned prologue;
 +   unsigned used;
 +   bool dma;
 +};
@@ -6995,7 +7013,7 @@ index e200bcb..e745fa1 100644
     enum amd_ip_type ip_type;
     int queue_index;
     unsigned cs_count;
-@@ -224,6 +238,17 @@ enum radv_cs_dump_type {
+@@ -224,6 +239,17 @@ enum radv_cs_dump_type {
     RADV_CS_DUMP_TYPE_CTX_ROLLS,
  };
  
@@ -7013,7 +7031,7 @@ index e200bcb..e745fa1 100644
  struct radeon_winsys {
     void (*destroy)(struct radeon_winsys *ws);
  
-@@ -261,11 +286,32 @@ struct radeon_winsys {
+@@ -261,11 +287,32 @@ struct radeon_winsys {
  
     VkResult (*buffer_make_resident)(struct radeon_winsys *ws, struct radeon_winsys_bo *bo, bool resident);
  
@@ -7046,14 +7064,14 @@ index e200bcb..e745fa1 100644
     int (*ctx_set_pstate)(struct radeon_winsys_ctx *ctx, uint32_t pstate, uint64_t timeout);
  
     enum radeon_bo_domain (*cs_domain)(const struct radeon_winsys *ws);
-@@ -280,6 +326,8 @@ struct radeon_winsys {
-
+@@ -280,6 +327,8 @@ struct radeon_winsys {
+ 
     void (*cs_unchain)(struct ac_cmdbuf *cs);
-
+ 
 +   void (*cs_recorded_work)(struct ac_cmdbuf *cs, uint64_t work[259]);
 +
     VkResult (*cs_finalize)(struct ac_cmdbuf *cs);
-
+ 
     void (*cs_grow)(struct ac_cmdbuf *cs, size_t min_size);
 diff --git a/src/amd/vulkan/radv_shader.c b/src/amd/vulkan/radv_shader.c
 index a47775a..139bbc6 100644
@@ -10318,7 +10336,7 @@ index 5458cf064..2be478429 100644
  
  #endif /* RADV_AMDGPU_BO_H */
 diff --git a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_cs.c b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_cs.c
-index 7c01a41..6c42292 100644
+index 7c01a41..24c4075 100644
 --- a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_cs.c
 +++ b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_cs.c
 @@ -6,15 +6,23 @@
@@ -10719,7 +10737,7 @@ index 7c01a41..6c42292 100644
     cs->ib.ib_mc_address = radv_amdgpu_winsys_bo(cs->ib_buffer)->base.va;
     cs->base.buf = (uint32_t *)cs->ib_mapped;
     cs->base.cdw = 0;
-@@ -273,18 +558,21 @@ radv_amdgpu_cs_get_new_ib(struct ac_cmdbuf *_cs, uint32_t ib_size)
+@@ -273,18 +558,23 @@ radv_amdgpu_cs_get_new_ib(struct ac_cmdbuf *_cs, uint32_t ib_size)
  }
 
  static unsigned
@@ -10729,8 +10747,10 @@ index 7c01a41..6c42292 100644
     const uint32_t ib_alignment = ws->info.ip[ip_type].ib_alignment;
     assert(util_is_power_of_two_nonzero(ib_alignment));
 -   return align(20 * 1024 * 4, ib_alignment);
-+   const bool packs = primary && ip_type == AMD_IP_GFX && ws->info.gfx_level == GFX11 &&
-+                      ws->info.compiler_info.is_navi3x && !ws->dump_ibs;
++   const bool packs = primary && ip_type == AMD_IP_GFX &&
++                      (ws->info.gfx_level == GFX10_3 ||
++                       (ws->info.gfx_level == GFX11 && ws->info.compiler_info.is_navi3x)) &&
++                      !ws->dump_ibs;
 +   const unsigned base_bytes = ip_type == AMDGPU_HW_IP_DMA ? 4 * 1024 : packs ? 64 * 1024 : 8 * 1024;
 +   return align(base_bytes, ib_alignment);
  }
@@ -10744,7 +10764,7 @@ index 7c01a41..6c42292 100644
 
     cs = calloc(1, sizeof(struct radv_amdgpu_cs));
     if (!cs)
-@@ -410,29 +698,30 @@ radv_amdgpu_cs_grow(struct ac_cmdbuf *_cs, size_t min_size)
+@@ -410,29 +700,30 @@ radv_amdgpu_cs_grow(struct ac_cmdbuf *_cs, size_t min_size)
 
     const uint32_t ib_alignment = cs->ws->info.ip[cs->hw_ip].ib_alignment;
 
@@ -10790,7 +10810,7 @@ index 7c01a41..6c42292 100644
 
     cs->ws->base.cs_add_buffer(&cs->base, cs->ib_buffer);
 
-@@ -501,6 +790,9 @@ radv_amdgpu_cs_finalize(struct ac_cmdbuf *_cs)
+@@ -501,6 +792,9 @@ radv_amdgpu_cs_finalize(struct ac_cmdbuf *_cs)
  {
     struct radv_amdgpu_cs *cs = radv_amdgpu_cs(_cs);
 
@@ -10800,7 +10820,7 @@ index 7c01a41..6c42292 100644
     assert(cs->base.cdw <= cs->base.reserved_dw);
 
     if (cs->chain_ib) {
-@@ -520,6 +812,9 @@ radv_amdgpu_cs_finalize(struct ac_cmdbuf *_cs)
+@@ -520,6 +814,9 @@ radv_amdgpu_cs_finalize(struct ac_cmdbuf *_cs)
     radv_amdgpu_cs_add_ib_buffer(cs, cs->ib_buffer, cs->ib_buffer->va,
                                  cs->chain_ib ? G_3F3_IB_SIZE(*cs->ib_size_ptr) : cs->base.cdw);
 
@@ -10810,7 +10830,7 @@ index 7c01a41..6c42292 100644
     /* Prevent freeing this BO twice. */
     cs->ib_buffer = NULL;
 
-@@ -530,13 +825,61 @@ radv_amdgpu_cs_finalize(struct ac_cmdbuf *_cs)
+@@ -530,13 +827,61 @@ radv_amdgpu_cs_finalize(struct ac_cmdbuf *_cs)
     return cs->status;
  }
 
@@ -10872,7 +10892,7 @@ index 7c01a41..6c42292 100644
     cs->last_cp_dma_header = NULL;
 
     for (unsigned i = 0; i < cs->num_buffers; ++i) {
-@@ -546,17 +889,20 @@ radv_amdgpu_cs_reset(struct ac_cmdbuf *_cs)
+@@ -546,17 +891,20 @@ radv_amdgpu_cs_reset(struct ac_cmdbuf *_cs)
 
     cs->num_buffers = 0;
 
@@ -10901,7 +10921,7 @@ index 7c01a41..6c42292 100644
     cs->ib.ib_mc_address = radv_amdgpu_winsys_bo(cs->ib_buffer)->base.va;
 
     cs->ib.size = 0;
-@@ -605,6 +951,15 @@ radv_amdgpu_cs_chain(struct ac_cmdbuf *cs, struct ac_cmdbuf *next_cs, bool pre_e
+@@ -605,6 +953,15 @@ radv_amdgpu_cs_chain(struct ac_cmdbuf *cs, struct ac_cmdbuf *next_cs, bool pre_e
 
     acs->chained_to = next_acs;
 
@@ -10917,7 +10937,7 @@ index 7c01a41..6c42292 100644
     cs->buf[cs->cdw - 4] = PKT3(PKT3_INDIRECT_BUFFER, 2, 0);
     cs->buf[cs->cdw - 3] = next_acs->ib.ib_mc_address;
     cs->buf[cs->cdw - 2] = next_acs->ib.ib_mc_address >> 32;
-@@ -678,6 +1033,14 @@ radv_amdgpu_cs_add_buffer(struct ac_cmdbuf *_cs, struct radeon_winsys_bo *_bo)
+@@ -678,6 +1035,14 @@ radv_amdgpu_cs_add_buffer(struct ac_cmdbuf *_cs, struct radeon_winsys_bo *_bo)
     if (bo->base.is_virtual)
        return;
 
@@ -10932,7 +10952,7 @@ index 7c01a41..6c42292 100644
     radv_amdgpu_cs_add_buffer_internal(cs, bo->bo_handle, bo->priority);
  }
 
-@@ -699,14 +1062,20 @@ radv_amdgpu_cs_emit_secondary_ib2(struct radv_amdgpu_cs *parent, struct radv_amd
+@@ -699,14 +1064,20 @@ radv_amdgpu_cs_emit_secondary_ib2(struct radv_amdgpu_cs *parent, struct radv_amd
     assert(parent->ws->info.can_chain_ib2 || !child->chain_ib);
     const uint32_t num_ib2 = child->chain_ib ? 1 : child->num_ib_buffers;
 
@@ -10953,7 +10973,7 @@ index 7c01a41..6c42292 100644
 
        /* Not setting the CHAIN bit will launch an IB2. */
        ac_emit_cp_indirect_buffer(&parent->base, va, size, 0, false);
-@@ -730,6 +1099,7 @@ radv_amdgpu_cs_execute_secondary(struct ac_cmdbuf *_parent, struct ac_cmdbuf *_c
+@@ -730,6 +1101,7 @@ radv_amdgpu_cs_execute_secondary(struct ac_cmdbuf *_parent, struct ac_cmdbuf *_c
        radv_amdgpu_cs_add_buffer_internal(parent, child->handles[i].bo_handle, child->handles[i].bo_priority);
     }
 
@@ -10961,7 +10981,7 @@ index 7c01a41..6c42292 100644
     if (use_ib2) {
        radv_amdgpu_cs_emit_secondary_ib2(parent, child);
     } else {
-@@ -747,6 +1117,8 @@ radv_amdgpu_cs_execute_secondary(struct ac_cmdbuf *_parent, struct ac_cmdbuf *_c
+@@ -747,6 +1119,8 @@ radv_amdgpu_cs_execute_secondary(struct ac_cmdbuf *_parent, struct ac_cmdbuf *_c
 
           if (parent->base.cdw + cdw > parent->base.max_dw)
              radv_amdgpu_cs_grow(&parent->base, cdw);
@@ -10970,7 +10990,7 @@ index 7c01a41..6c42292 100644
 
           parent->base.reserved_dw = MAX2(parent->base.reserved_dw, parent->base.cdw + cdw);
 
-@@ -775,6 +1147,7 @@ radv_amdgpu_cs_execute_ib(struct ac_cmdbuf *_cs, struct radeon_winsys_bo *bo, ui
+@@ -775,6 +1149,7 @@ radv_amdgpu_cs_execute_ib(struct ac_cmdbuf *_cs, struct radeon_winsys_bo *bo, ui
     assert(ib_va && ib_va % cs->ws->info.ip[cs->hw_ip].ib_alignment == 0);
     assert(cs->hw_ip == AMD_IP_GFX && cdw <= ~C_3F3_IB_SIZE);
 
@@ -10978,7 +10998,7 @@ index 7c01a41..6c42292 100644
     ac_emit_cp_indirect_buffer(&cs->base, ib_va, cdw, 0, predicate);
  }
 
-@@ -819,7 +1192,8 @@ radv_amdgpu_cs_chain_dgc_ib(struct ac_cmdbuf *_cs, uint64_t va, uint32_t cdw, ui
+@@ -819,7 +1194,8 @@ radv_amdgpu_cs_chain_dgc_ib(struct ac_cmdbuf *_cs, uint64_t va, uint32_t cdw, ui
        }
 
        /* Finalize the current CS. */
@@ -10988,7 +11008,7 @@ index 7c01a41..6c42292 100644
 
        /* Chain the current CS to the DGC CS. */
        _cs->buf[_cs->cdw - 4] = PKT3(PKT3_INDIRECT_BUFFER, 2, 0);
-@@ -828,22 +1202,15 @@ radv_amdgpu_cs_chain_dgc_ib(struct ac_cmdbuf *_cs, uint64_t va, uint32_t cdw, ui
+@@ -828,22 +1204,15 @@ radv_amdgpu_cs_chain_dgc_ib(struct ac_cmdbuf *_cs, uint64_t va, uint32_t cdw, ui
        _cs->buf[_cs->cdw - 1] = S_3F3_CHAIN(1) | S_3F3_VALID(1) | cdw;
 
        /* Allocate a new CS BO with initial size. */
@@ -11013,7 +11033,7 @@ index 7c01a41..6c42292 100644
        cs->ws->base.cs_add_buffer(&cs->base, cs->ib_buffer);
 
        /* Chain back the trailer (DGC CS) to the newly created one. */
-@@ -940,19 +1307,29 @@ radv_amdgpu_get_bo_list(struct radv_amdgpu_winsys *ws, struct ac_cmdbuf **cs_arr
+@@ -940,19 +1309,29 @@ radv_amdgpu_get_bo_list(struct radv_amdgpu_winsys *ws, struct ac_cmdbuf **cs_arr
                          struct ac_cmdbuf **initial_preamble_array, unsigned num_initial_preambles,
                          struct ac_cmdbuf **continue_preamble_array, unsigned num_continue_preambles,
                          struct ac_cmdbuf **postamble_array, unsigned num_postambles, unsigned *rnum_handles,
@@ -11046,7 +11066,7 @@ index 7c01a41..6c42292 100644
        struct radv_amdgpu_cs *cs = (struct radv_amdgpu_cs *)cs_array[0];
        if (cs->num_buffers == 0)
           return VK_SUCCESS;
-@@ -960,11 +1337,12 @@ radv_amdgpu_get_bo_list(struct radv_amdgpu_winsys *ws, struct ac_cmdbuf **cs_arr
+@@ -960,11 +1339,12 @@ radv_amdgpu_get_bo_list(struct radv_amdgpu_winsys *ws, struct ac_cmdbuf **cs_arr
        handles = malloc(sizeof(handles[0]) * cs->num_buffers);
        if (!handles)
           return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -11060,7 +11080,7 @@ index 7c01a41..6c42292 100644
        total_buffer_count += radv_amdgpu_count_cs_array_bo(cs_array, count);
        total_buffer_count += radv_amdgpu_count_cs_array_bo(initial_preamble_array, num_initial_preambles);
        total_buffer_count += radv_amdgpu_count_cs_array_bo(continue_preamble_array, num_continue_preambles);
-@@ -976,8 +1354,10 @@ radv_amdgpu_get_bo_list(struct radv_amdgpu_winsys *ws, struct ac_cmdbuf **cs_arr
+@@ -976,8 +1356,10 @@ radv_amdgpu_get_bo_list(struct radv_amdgpu_winsys *ws, struct ac_cmdbuf **cs_arr
        handles = malloc(sizeof(handles[0]) * total_buffer_count);
        if (!handles)
           return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -11071,7 +11091,7 @@ index 7c01a41..6c42292 100644
        num_handles = radv_amdgpu_add_cs_array_to_bo_list(cs_array, count, handles, num_handles);
        num_handles =
           radv_amdgpu_add_cs_array_to_bo_list(initial_preamble_array, num_initial_preambles, handles, num_handles);
-@@ -988,6 +1368,7 @@ radv_amdgpu_get_bo_list(struct radv_amdgpu_winsys *ws, struct ac_cmdbuf **cs_arr
+@@ -988,6 +1370,7 @@ radv_amdgpu_get_bo_list(struct radv_amdgpu_winsys *ws, struct ac_cmdbuf **cs_arr
 
     *rhandles = handles;
     *rnum_handles = num_handles;
@@ -11079,7 +11099,7 @@ index 7c01a41..6c42292 100644
 
     return VK_SUCCESS;
  }
-@@ -998,6 +1379,187 @@ radv_assign_last_submit(struct radv_amdgpu_ctx *ctx, struct radv_amdgpu_cs_reque
+@@ -998,6 +1381,187 @@ radv_assign_last_submit(struct radv_amdgpu_ctx *ctx, struct radv_amdgpu_cs_reque
     radv_amdgpu_request_to_fence(ctx, &ctx->last_submission[request->ip_type][request->ring], request);
  }
 
@@ -11267,7 +11287,7 @@ index 7c01a41..6c42292 100644
  static unsigned
  radv_amdgpu_submitted_ibs_per_cs(const struct radv_amdgpu_cs *cs)
  {
-@@ -1019,13 +1581,297 @@ radv_amdgpu_count_submitted_ibs(struct ac_cmdbuf **cs_array, unsigned cs_count,
+@@ -1019,13 +1583,326 @@ radv_amdgpu_count_submitted_ibs(struct ac_cmdbuf **cs_array, unsigned cs_count,
     return MAX2(initial_preamble_count, continue_preamble_count) + num_ibs + postamble_count;
  }
 
@@ -11352,7 +11372,7 @@ index 7c01a41..6c42292 100644
 +}
 +
 +static uint32_t
-+radv_edge_coverage(const struct radv_edge_flush *f)
++radv_edge_coverage(const struct radv_edge_flush *f, enum amd_gfx_level gfx_level)
 +{
 +   const uint32_t rb = AC_BARRIER_SYNC_AND_INV_CB | AC_BARRIER_SYNC_AND_INV_DB;
 +   const uint32_t shaders = AC_BARRIER_SYNC_VS | AC_BARRIER_SYNC_PS | AC_BARRIER_SYNC_CS;
@@ -11360,13 +11380,17 @@ index 7c01a41..6c42292 100644
 +                            AC_BARRIER_PFP_SYNC_ME | AC_BARRIER_INV_SMEM | AC_BARRIER_INV_VMEM |
 +                            AC_BARRIER_INV_L2 | AC_BARRIER_WB_L2 | AC_BARRIER_INV_L2_METADATA;
 +   uint32_t bits = f->bits;
-+   if (!bits || (bits & ~allowed) ||
-+       (f->point != AC_PWS_ACQUIRE_POINT_ME && f->point != AC_PWS_ACQUIRE_POINT_PFP))
++   if (!bits || (bits & ~allowed))
 +      return 0;
-+   if (bits & AC_BARRIER_SYNC_AND_INV_DB)
++   if (gfx_level >= GFX11 &&
++       f->point != AC_PWS_ACQUIRE_POINT_ME && f->point != AC_PWS_ACQUIRE_POINT_PFP)
++      return 0;
++   if (gfx_level == GFX11 && (bits & AC_BARRIER_SYNC_AND_INV_DB))
 +      bits |= AC_BARRIER_SYNC_AND_INV_CB;
++   if (bits & (AC_BARRIER_SYNC_AND_INV_CB | AC_BARRIER_SYNC_AND_INV_DB))
++      bits |= AC_BARRIER_SYNC_BOTTOM_OF_PIPE;
 +   if (bits & AC_BARRIER_SYNC_AND_INV_CB)
-+      bits |= AC_BARRIER_SYNC_AND_INV_CB_META | AC_BARRIER_SYNC_BOTTOM_OF_PIPE;
++      bits |= AC_BARRIER_SYNC_AND_INV_CB_META;
 +   if (bits & AC_BARRIER_SYNC_BOTTOM_OF_PIPE)
 +      bits |= shaders;
 +   if (bits & AC_BARRIER_INV_L2)
@@ -11382,13 +11406,17 @@ index 7c01a41..6c42292 100644
 +{
 +   if (!info || info->dma || !info->words || info->words != cs->base.buf || cs->num_ib_buffers != 1 || cs->chained_to ||
 +       cs->ib_buffer || cs->nested || cs->is_secondary || cs->status != VK_SUCCESS || cs->hw_ip != AMD_IP_GFX ||
-+       ib->ip_type != AMD_IP_GFX || !ib->size || info->used > ib->size || ib->size != cs->base.cdw)
++       ib->ip_type != AMD_IP_GFX || !ib->size || info->used > ib->size || ib->size != cs->base.cdw ||
++       info->prologue > info->used)
 +      return false;
 +   const unsigned mask = cs->ws->info.ip[AMD_IP_GFX].ib_pad_dw_mask;
 +   const unsigned n = cs->chain_ib ? info->used + 4 : MAX2(info->used, 1u);
-+   if (((n + mask) & ~mask) != ib->size || info->head.first || info->head.last > info->used ||
-+       info->tail.last > info->used || (info->tail.last && info->tail.first >= info->tail.last) ||
-+       (!info->tail.first && info->tail.last != info->head.last))
++   if (((n + mask) & ~mask) != ib->size ||
++       (info->head.last && info->head.first != info->prologue) ||
++       info->head.last > info->used ||
++       info->tail.last > info->used ||
++       (info->tail.last && info->tail.first >= info->tail.last) ||
++       (info->tail.last && info->tail.first == info->prologue && info->tail.last != info->head.last))
 +      return false;
 +   const struct radv_amdgpu_ib *one = &cs->ib_buffers[0];
 +   return one->bo && one->bo->va == one->va && one->va == ib->ib_mc_address && one->cdw == ib->size;
@@ -11398,7 +11426,9 @@ index 7c01a41..6c42292 100644
 +radv_edge_trim(const struct radv_edge_ib *const *edges, struct ac_cmdbuf **streams,
 +               struct radv_amdgpu_cs_ib_info *ibs, unsigned count)
 +{
-+   const unsigned mask = radv_amdgpu_cs(streams[0])->ws->info.ip[AMD_IP_GFX].ib_pad_dw_mask;
++   const struct radv_amdgpu_winsys *ws = radv_amdgpu_cs(streams[0])->ws;
++   const enum amd_gfx_level gfx_level = ws->info.gfx_level;
++   const unsigned mask = ws->info.ip[AMD_IP_GFX].ib_pad_dw_mask;
 +   unsigned left = count;
 +   for (unsigned i = 0; i < count; ++i) {
 +      const struct radv_edge_ib *info = edges[i];
@@ -11406,22 +11436,33 @@ index 7c01a41..6c42292 100644
 +         left = count;
 +         continue;
 +      }
-+      if (!info->used)
++      if (info->used == info->prologue)
 +         continue;
 +
 +      const bool head = info->head.last && info->head.last <= info->used;
 +      const bool tail = info->tail.last == info->used;
-+      const bool solo = tail && !info->tail.first && head && info->head.last == info->used;
++      const bool solo = tail && info->tail.first == info->prologue && head && info->head.last == info->used;
 +      if (left < i && head) {
-+         const struct radv_edge_flush *previous = &edges[left]->tail;
-+         const uint32_t a = radv_edge_coverage(previous);
-+         const uint32_t b = radv_edge_coverage(&info->head);
-+         if (solo && a && b && !(b & ~a) && previous->point >= info->head.point) {
++         const struct radv_edge_ib *prev_info = edges[left];
++         const struct radv_edge_flush *previous = &prev_info->tail;
++         const uint32_t a = radv_edge_coverage(previous, gfx_level);
++         const uint32_t b = radv_edge_coverage(&info->head, gfx_level);
++         const bool prev_point_ge = gfx_level < GFX11 || previous->point >= info->head.point;
++         const bool head_point_ge = gfx_level < GFX11 || info->head.point >= previous->point;
++         if (solo && a && b && !(b & ~a) && prev_point_ge) {
 +            ibs[i].size = 0;
 +            continue;
 +         }
-+         if (a && b && !(a & ~b) && info->head.point >= previous->point && !(previous->first & mask))
-+            ibs[left].size = previous->first;
++         if (a && b && !(a & ~b) && head_point_ge) {
++            const bool prev_solo = previous->first == prev_info->prologue &&
++                                   prev_info->head.last == prev_info->used &&
++                                   previous->last == prev_info->used;
++            if (prev_solo)
++               ibs[left].size = 0;
++            else if (!(previous->first & mask) && previous->first > prev_info->prologue &&
++                     (gfx_level >= GFX11 || streams[left] != streams[i]))
++               ibs[left].size = previous->first;
++         }
 +      }
 +      left = tail ? i : count;
 +   }
@@ -11463,7 +11504,8 @@ index 7c01a41..6c42292 100644
 +         const struct radv_edge_ib *info = direct ? direct[i] : NULL;
 +         if (!info) {
 +            ac_emit_cp_indirect_buffer(&table, ibs[i].ib_mc_address, ibs[i].size, 0, false);
-+         } else if (info->used) {
++         } else if (info->used > info->prologue) {
++            const unsigned payload = info->used - info->prologue;
 +            const struct ac_barrier_state state = {
 +               .flags = info->head.bits,
 +               .pws_acquire_point = info->head.point,
@@ -11471,8 +11513,8 @@ index 7c01a41..6c42292 100644
 +            uint32_t scratch[128];
 +            struct ac_cmdbuf packet = {.buf = scratch, .max_dw = 128, .reserved_dw = 128};
 +            enum ac_rgp_flush_bits rgp = 0;
-+            ac_emit_barrier(&packet, GFX11, AMD_IP_GFX, &state, NULL, &rgp);
-+            if (packet.cdw != info->used || packet.cdw > dw - table.cdw) {
++            ac_emit_barrier(&packet, ws->info.gfx_level, AMD_IP_GFX, &state, NULL, &rgp);
++            if (packet.cdw != payload || packet.cdw > dw - table.cdw) {
 +               return false;
 +            }
 +            memcpy(table.buf + table.cdw, scratch, packet.cdw * sizeof(uint32_t));
@@ -11494,25 +11536,32 @@ index 7c01a41..6c42292 100644
 +                     struct radv_amdgpu_cs_ib_info *ibs, unsigned count)
 +{
 +   const struct radeon_info *gpu = &radv_amdgpu_cs(streams[0])->ws->info;
-+   if (gpu->family != CHIP_NAVI31 || gpu->num_tcc_blocks != 24 || gpu->enabled_rb_mask != 0xffffff)
++   const bool inline_direct =
++      gpu->gfx_level == GFX10_3 ||
++      (gpu->family == CHIP_NAVI31 && gpu->num_tcc_blocks == 24 && gpu->enabled_rb_mask == 0xffffff);
++   if (!inline_direct)
 +      return radv_amdgpu_pack_table(streams, ibs, count, NULL, count * 4);
 +
++   const uint32_t eop_bits =
++      AC_BARRIER_SYNC_AND_INV_CB | AC_BARRIER_SYNC_AND_INV_DB | AC_BARRIER_SYNC_BOTTOM_OF_PIPE;
 +   const struct radv_edge_ib *direct[RADV_MAX_GFX_IBS_PER_SUBMIT];
 +   unsigned blank = 0, pure = 0, words = 0;
 +   for (unsigned i = 0; i < count; i++) {
 +      const struct radv_edge_ib *info = edges[i];
 +      direct[i] = NULL;
 +      if (radv_edge_known(radv_amdgpu_cs(streams[i]), &ibs[i], info)) {
-+         if (!info->used) {
++         if (info->used == info->prologue) {
 +            direct[i] = info;
 +            blank++;
-+         } else if (!info->tail.first && info->head.last == info->used && info->tail.last == info->used &&
-+                    info->used <= 128 && radv_edge_coverage(&info->head)) {
++         } else if (info->tail.first == info->prologue && info->head.last == info->used &&
++                    info->tail.last == info->used && info->used - info->prologue <= 128 &&
++                    radv_edge_coverage(&info->head, gpu->gfx_level) &&
++                    (gpu->gfx_level >= GFX11 || !(info->head.bits & eop_bits))) {
 +            direct[i] = info;
 +            pure++;
 +         }
 +      }
-+      words += direct[i] ? direct[i]->used : 4;
++      words += direct[i] ? (direct[i]->used - direct[i]->prologue) : 4;
 +   }
 +
 +   if ((blank || pure) && radv_amdgpu_pack_table(streams, ibs, count, direct, words))
@@ -11566,7 +11615,7 @@ index 7c01a41..6c42292 100644
  {
     VkResult result;
 
-@@ -1035,20 +1881,34 @@ radv_amdgpu_winsys_cs_submit_internal(struct radv_amdgpu_ctx *ctx, int queue_idx
+@@ -1035,20 +1912,34 @@ radv_amdgpu_winsys_cs_submit_internal(struct radv_amdgpu_ctx *ctx, int queue_idx
 
     const unsigned num_ibs = radv_amdgpu_count_submitted_ibs(cs_array, cs_count, initial_preamble_count,
                                                              continue_preamble_count, postamble_count);
@@ -11604,7 +11653,7 @@ index 7c01a41..6c42292 100644
 
     /* Configure the CS request. */
     const uint32_t *max_ib_per_ip = ws->info.max_submitted_ibs;
-@@ -1058,14 +1918,33 @@ radv_amdgpu_winsys_cs_submit_internal(struct radv_amdgpu_ctx *ctx, int queue_idx
+@@ -1058,14 +1949,33 @@ radv_amdgpu_winsys_cs_submit_internal(struct radv_amdgpu_ctx *ctx, int queue_idx
        .ring = queue_idx,
        .handles = handles,
        .num_handles = num_handles,
@@ -11639,7 +11688,7 @@ index 7c01a41..6c42292 100644
        unsigned num_submitted_ibs = 0;
        unsigned ibs_per_ip[AMD_NUM_IP_TYPES] = {0};
 
-@@ -1144,7 +2023,18 @@ radv_amdgpu_winsys_cs_submit_internal(struct radv_amdgpu_ctx *ctx, int queue_idx
+@@ -1144,7 +2054,19 @@ radv_amdgpu_winsys_cs_submit_internal(struct radv_amdgpu_ctx *ctx, int queue_idx
           ibs_per_ip[cs->hw_ip]++;
        }
 
@@ -11650,7 +11699,8 @@ index 7c01a41..6c42292 100644
 +      }
 +
 +      const unsigned main_ibs = num_submitted_ibs - preamble_count;
-+      if (edges && last_cs->hw_ip == AMD_IP_GFX && ws->info.gfx_level == GFX11 && follower_ip < 0 && !secure &&
++      if (edges && last_cs->hw_ip == AMD_IP_GFX &&
++          (ws->info.gfx_level == GFX10_3 || ws->info.gfx_level == GFX11) && follower_ip < 0 && !secure &&
 +          !ws->dump_ibs && first_job && main_ibs == cs_count && cs_idx == cs_count && !cs_ib_idx && main_ibs > 1 &&
 +          main_ibs <= RADV_MAX_GFX_IBS_PER_SUBMIT) {
 +         num_submitted_ibs = preamble_count +
@@ -11659,7 +11709,7 @@ index 7c01a41..6c42292 100644
 
        /* Copy postambles to the submission. */
        for (unsigned i = 0; i < postamble_count; ++i) {
-@@ -1164,15 +2054,29 @@ radv_amdgpu_winsys_cs_submit_internal(struct radv_amdgpu_ctx *ctx, int queue_idx
+@@ -1164,15 +2086,29 @@ radv_amdgpu_winsys_cs_submit_internal(struct radv_amdgpu_ctx *ctx, int queue_idx
 
        /* Submit the CS. */
        request.number_of_ibs = num_submitted_ibs;
@@ -11689,7 +11739,7 @@ index 7c01a41..6c42292 100644
     u_rwlock_rdunlock(&ws->global_bo_list.lock);
     STACK_ARRAY_FINISH(ibs);
     return result;
-@@ -1336,7 +2240,7 @@ radv_amdgpu_winsys_cs_submit(struct radeon_winsys_ctx *_ctx, const struct radv_w
+@@ -1336,7 +2272,7 @@ radv_amdgpu_winsys_cs_submit(struct radeon_winsys_ctx *_ctx, const struct radv_w
        result = radv_amdgpu_winsys_cs_submit_internal(
           ctx, submit->queue_index, &sem_info, submit->cs_array, submit->cs_count, submit->initial_preamble_cs,
           submit->initial_preamble_count, submit->continue_preamble_cs, submit->continue_preamble_count,
@@ -11698,7 +11748,7 @@ index 7c01a41..6c42292 100644
     }
 
  out:
-@@ -1566,6 +2470,9 @@ radv_amdgpu_ctx_create(struct radeon_winsys *_ws, enum radeon_ctx_priority prior
+@@ -1566,6 +2502,9 @@ radv_amdgpu_ctx_create(struct radeon_winsys *_ws, enum radeon_ctx_priority prior
     if (result != VK_SUCCESS) {
        goto fail_alloc;
     }
@@ -11708,7 +11758,7 @@ index 7c01a41..6c42292 100644
 
     *rctx = (struct radeon_winsys_ctx *)ctx;
     return VK_SUCCESS;
-@@ -1590,6 +2497,15 @@ radv_amdgpu_ctx_destroy(struct radeon_winsys_ctx *rwctx)
+@@ -1590,6 +2529,15 @@ radv_amdgpu_ctx_destroy(struct radeon_winsys_ctx *rwctx)
     }
 
     ctx->ws->base.buffer_destroy(&ctx->ws->base, ctx->fence_bo);
@@ -11724,7 +11774,7 @@ index 7c01a41..6c42292 100644
     ac_drm_cs_ctx_free(ctx->ws->dev, ctx->ctx_handle);
     FREE(ctx);
  }
-@@ -1624,6 +2540,18 @@ radv_amdgpu_ctx_wait_idle(struct radeon_winsys_ctx *rwctx, enum amd_ip_type ip_t
+@@ -1624,6 +2572,18 @@ radv_amdgpu_ctx_wait_idle(struct radeon_winsys_ctx *rwctx, enum amd_ip_type ip_t
     return true;
  }
 
@@ -11743,7 +11793,7 @@ index 7c01a41..6c42292 100644
  static uint32_t
  radv_to_amdgpu_pstate(enum radeon_ctx_pstate radv_pstate)
  {
-@@ -1862,6 +2790,14 @@ radv_amdgpu_cs_submit(struct radv_amdgpu_ctx *ctx, struct radv_amdgpu_cs_request
+@@ -1862,6 +2822,14 @@ radv_amdgpu_cs_submit(struct radv_amdgpu_ctx *ctx, struct radv_amdgpu_cs_request
      * using NGG streamout.
      */
     uint64_t abs_timeout_ns = os_time_get_absolute_timeout(1000000000ull); /* 1s */
@@ -11758,7 +11808,7 @@ index 7c01a41..6c42292 100644
 
     r = 0;
     do {
-@@ -1869,9 +2805,22 @@ radv_amdgpu_cs_submit(struct radv_amdgpu_ctx *ctx, struct radv_amdgpu_cs_request
+@@ -1869,9 +2837,22 @@ radv_amdgpu_cs_submit(struct radv_amdgpu_ctx *ctx, struct radv_amdgpu_cs_request
        if (r == -ENOMEM)
           os_time_sleep(1000);
 
@@ -11781,7 +11831,7 @@ index 7c01a41..6c42292 100644
     if (r) {
        if (r == -ENOMEM) {
           fprintf(stderr, "radv/amdgpu: Not enough memory for command submission.\n");
-@@ -1911,6 +2860,7 @@ radv_amdgpu_cs_init_functions(struct radv_amdgpu_winsys *ws)
+@@ -1911,6 +2892,7 @@ radv_amdgpu_cs_init_functions(struct radv_amdgpu_winsys *ws)
     ws->base.ctx_create = radv_amdgpu_ctx_create;
     ws->base.ctx_destroy = radv_amdgpu_ctx_destroy;
     ws->base.ctx_wait_idle = radv_amdgpu_ctx_wait_idle;
@@ -11789,7 +11839,7 @@ index 7c01a41..6c42292 100644
     ws->base.ctx_set_pstate = radv_amdgpu_ctx_set_pstate;
     ws->base.cs_domain = radv_amdgpu_cs_domain;
     ws->base.cs_create = radv_amdgpu_cs_create;
-@@ -1918,6 +2868,7 @@ radv_amdgpu_cs_init_functions(struct radv_amdgpu_winsys *ws)
+@@ -1918,6 +2900,7 @@ radv_amdgpu_cs_init_functions(struct radv_amdgpu_winsys *ws)
     ws->base.cs_grow = radv_amdgpu_cs_grow;
     ws->base.cs_set_last_cp_dma_header = radv_amdgpu_cs_set_last_cp_dma_header;
     ws->base.cs_get_last_cp_dma_header = radv_amdgpu_cs_get_last_cp_dma_header;

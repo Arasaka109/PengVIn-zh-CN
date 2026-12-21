@@ -814,10 +814,16 @@ impl Table {
                 // (`holding` checked it) and that are not committed, so nothing else lives there.
                 let got =
                     unsafe { libc::mmap(start as *mut c_void, n, access.bits(), flags, -1, 0) };
-                if got as usize == start
-                    && let Some(watch) = held.watch
-                {
-                    refused = dirty::committed(start, run.end, watch, access);
+                if got as usize == start {
+                    if let Some(watch) = held.watch {
+                        refused = dirty::committed(start, run.end, watch, access);
+                    } else if n >= (2 << 20) {
+                        // SAFETY: `start..start + n` was just mapped anonymously and is not
+                        // watched for 4 KiB dirty tracking; `MADV_HUGEPAGE` is a best-effort hint.
+                        unsafe {
+                            libc::madvise(start as *mut c_void, n, libc::MADV_HUGEPAGE);
+                        }
+                    }
                 }
                 (got as usize == start).then_some(()).ok_or_else(Refused::kernel)
             };

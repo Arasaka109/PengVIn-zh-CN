@@ -50,16 +50,16 @@ PATH="$HOME/.radicle/bin:$PATH" rad clone --seed z6MkoD4tKh4U8QKLQi5c91QMrAPJNVK
 
 ## DLSSNR-AMD
 
-PengVIn can run DLSSNR-AMD neural rendering on an AMD RDNA 4 GPU with RADV. It runs on the SDR scene after upscaling, before the title's separate UI and the PengVIn overlay are blended. Use SDR output and leave frame generation off. The first activation builds the network in the background.
+PengVIn can run DLSSNR-AMD neural rendering on an AMD RDNA 4 GPU with RADV. It processes each real scene after upscaling and before frame generation, leaving the title's separate UI and PengVIn overlays untouched. Both SDR and HDR10 work. For HDR10, PengVIn applies the model's changes to the original 10-bit scene in linear light. The first activation builds the network in the background.
 
-Install it with your own `nvngx_dlssnr.dll` (310.9.16 or 310.8.0), or a ZIP containing that DLL. Setup builds the native Vulkan adapter, verifies the release files, and extracts the model weights without loading the DLL. It needs a C++ compiler, Vulkan headers and loader development files, and Python 3.
+In **Graphics Components → Neural rendering**, choose your own `nvngx_dlssnr.dll` (310.9.16 or 310.8.0) or a ZIP containing it. Enable and tune DLSSNR-AMD under **Graphics → Neural rendering**. Setup builds the native Vulkan adapter, verifies the release files, and extracts the model weights without loading the DLL. It needs a C++ compiler, Vulkan headers and loader development files, and Python 3.
 
 ```sh
 pengvin setup --dlssnr-model /path/to/nvngx_dlssnr.dll
 pengvin run --set display.neural_rendering=true
 ```
 
-The 310.9.16 DLL supplies the faster `CC_SMALL_FP8` model. PengVIn uses `CC_SILVER_AARDWOLD` when only the 310.8.0 model is installed. See the [DLSSNR-AMD release](https://gitlab.com/mochizuki0323/DLSSNR-AMD/-/releases/v0.1.1-alpha-hotfix) for model and driver details.
+When both models are installed, you can choose `CC_SMALL_FP8` or `CC_SILVER_AARDWOLD` for the next launch. PengVIn selects the available model automatically if only one is installed. See the [DLSSNR-AMD release](https://gitlab.com/mochizuki0323/DLSSNR-AMD/-/releases/v0.1.1-alpha-hotfix) for model and driver details.
 
 ## Credits
 

@@ -307,6 +307,12 @@ fn held_timer(anchor_t: u32, anchor_real: u64, now: u64, percent: u64) -> u32 {
     anchor_t.wrapping_add(adv as u32)
 }
 
+fn behind_player(heading: f32) -> [f32; 3] {
+    // The native heading is in radians, from +Y towards -X.
+    let (sin, cos) = heading.sin_cos();
+    [sin * 4.2, -cos * 4.2, 2.0]
+}
+
 /// Offset from the target for an orbit radius/elevation/yaw (radians).
 fn orbit_offset(radius: f32, yaw: f32, pitch: f32) -> [f32; 3] {
     let horizontal = radius * pitch.cos();
@@ -760,8 +766,7 @@ impl WastedExtender {
                     .call::<1>(H_GET_ENTITY_HEADING, &[ped[0], ped[1]])
             }
             .map_or(0.0, |r| f32::from_bits(r[0] as u32));
-            let h = heading.to_radians();
-            offset = [-h.sin() * 4.2, -h.cos() * 4.2, 2.0];
+            offset = behind_player(heading);
         }
         if !offset[2].is_finite() || !(0.3..=8.0).contains(&offset[2]) {
             offset[2] = 1.9;
@@ -2418,6 +2423,23 @@ mod tests {
         // the timer/UI hooks happen to pass.
         assert_eq!(native_prologue_len(&TIMER_PROLOGUE), Some(5));
         assert_eq!(native_prologue_len(&UI_NOTIFY_PROLOGUE), Some(6));
+    }
+
+    #[test]
+    fn fallback_camera_is_behind_the_player_in_world_space() {
+        use std::f32::consts::{FRAC_PI_2, PI};
+        // The last case pairs a recorded native heading with the figure's forward row.
+        for (heading, [east, north]) in [
+            (0.0, [0.0, 1.0]),
+            (FRAC_PI_2, [-1.0, 0.0]),
+            (PI, [0.0, -1.0]),
+            (6.206867, [0.076244, 0.997089]),
+        ] {
+            let [x, y, z] = behind_player(heading);
+            assert!((x * east + y * north + 4.2).abs() < 0.0001, "{heading}: {x}, {y}");
+            assert!((x * north - y * east).abs() < 0.0001);
+            assert_eq!(z, 2.0);
+        }
     }
 
     #[test]

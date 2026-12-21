@@ -211,7 +211,7 @@ fn until(word: &AtomicU32, span: Duration, done: impl Fn(u32) -> bool) -> u32 {
         if done(seen) || now >= deadline {
             return seen;
         }
-        wait(word, seen, deadline - now);
+        wait(word, seen, deadline.saturating_sub(now));
     }
 }
 

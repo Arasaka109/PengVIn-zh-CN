@@ -246,6 +246,31 @@ pub(super) const CLOUDS: Kernel = Kernel {
     supports: |o| raw(&o.target),
 };
 
+pub(super) const PRIMARY_SHADE: Kernel = Kernel {
+    bytes: 110_848,
+    digest: [
+        0x61, 0x64, 0xe1, 0x64, 0x56, 0xea, 0xbb, 0x8e, 0xa8, 0x30, 0x04, 0x5c, 0x45, 0xd0, 0x91,
+        0x8c, 0x1b, 0xe3, 0x0e, 0x4e, 0xb7, 0x2c, 0xab, 0x0e, 0xac, 0x8e, 0x54, 0xda, 0x69, 0xb0,
+        0xad, 0x78,
+    ],
+    vgprs: 112,
+    sgprs: 7,
+    group: [8, 4, 1],
+    rsrc2: 0x88e,
+    lds: 0,
+    wave64: false,
+    constants: &[
+        cbv(4, 0, 0xb80, 10),
+        cbv(4, 0, 0xba0, 12),
+        cbv(4, 0, 0xbc0, 11),
+        cbv(4, 0, 0xc00, 13),
+        cbv(5, 1, 0x1e0, 19),
+        cbv(5, 1, 0x200, 0),
+        cbv(5, 1, 0x220, 3),
+    ],
+    supports: |o| irradiance(&o.target) && o.target.turns,
+};
+
 #[cfg(test)]
 mod tests {
     use super::super::{Architecture, SHADERS, select};
@@ -539,5 +564,44 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn primary_shade_checks_target_and_bound_tables() {
+        let mut opts = skinning();
+        opts.vgprs = 112;
+        opts.user_sgpr_count = 7;
+        opts.workgroup_size = [8, 4, 1];
+        opts.compute_rsrc2 = 0x88e;
+        opts.table_cbvs = vec![
+            binding(0, 736, 10),
+            binding(0, 744, 12),
+            binding(0, 752, 11),
+            binding(0, 768, 13),
+            binding(1, 120, 19),
+            binding(1, 128, 0),
+            binding(1, 136, 3),
+        ]
+        .into();
+        check(
+            &PRIMARY_SHADE,
+            &opts,
+            &[
+                |o| o.target.log2 = false,
+                |o| o.target.turns = false,
+                |o| o.target.f2i_sat = false,
+                |o| o.target.flushes_f32_denormals = false,
+                |o| o.workgroup_size = [32, 1, 1],
+                |o| o.compute_rsrc2 = 0x8e,
+                |o| o.table_cbvs.0[4].table_offset_dwords += 8,
+            ],
+        );
+        let shader = SHADERS
+            .iter()
+            .find(|s| s.name == "primary_shade_gfx103")
+            .unwrap();
+        assert!(shader.architectures == [Architecture::Rdna2]);
+        assert!(shader.uses_raw_desc);
+        assert!(shader.automatic);
     }
 }

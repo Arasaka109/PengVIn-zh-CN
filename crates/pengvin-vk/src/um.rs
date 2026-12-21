@@ -1007,7 +1007,26 @@ impl Um {
         let Some(kind) = self.vram else {
             return false;
         };
-        let fits = self.ctx.device_local_fits(kind, bytes.saturating_add(spare));
+        let need = bytes.saturating_add(spare);
+        let mut fits = self.ctx.device_local_fits(kind, need);
+        if !fits && WAITING.busy() {
+            // Reclaim deferred unmaps and dead VRAM pools (e.g. after a render-target resize)
+            // before permanently placing new GPU-hot pools in system RAM.
+            flush_pending_reveals();
+            fits = self.ctx.device_local_fits(kind, need);
+        }
+        if !fits
+            && let Some(mt) = self.ctx.memory_properties.memoryTypes.get(kind as usize)
+            && crate::console_side::trim_heap(mt.heapIndex, true)
+        {
+            fits = self.ctx.device_local_fits(kind, need);
+        }
+        if !fits && crate::vk::memory::reclaim_card_spares() {
+            fits = self.ctx.device_local_fits(kind, need);
+        }
+        if !fits && VRAM_RECLAIMER.get().is_some_and(|reclaim| reclaim()) {
+            fits = self.ctx.device_local_fits(kind, need);
+        }
         if !fits {
             static LEFT: [AtomicU64; ORIGINS.len()] = [const { AtomicU64::new(0) }; ORIGINS.len()];
             let times = LEFT[origin_index(origin)].fetch_add(1, Ordering::Relaxed) + 1;
@@ -3776,6 +3795,31 @@ fn bind_staged_in(
 fn bind_staged(order: binds::Order, dead: Vec<Pool>, site: bind_stats::Site) -> bool {
     let bind = |batch: &[binds::Bind]| bind_batch(batch, bind_stats::Why::List(site));
     bind_staged_in(&WAITING, order, dead, bind, bound)
+}
+
+static VRAM_RECLAIMER: OnceLock<fn() -> bool> = OnceLock::new();
+
+pub fn set_vram_reclaimer(f: fn() -> bool) {
+    let _ = VRAM_RECLAIMER.set(f);
+}
+
+/// Synchronously reclaims deferred pool frees, idle streamed-texture VRAM,
+/// empty card-only heap spares, and idle stream-pager VRAM slabs before a
+/// live render-target resize.
+pub fn reclaim_vram_for_resize() {
+    if WAITING.busy() {
+        flush_pending_reveals();
+    }
+    if let Some(um) = get()
+        && let Some(kind) = um.vram
+        && let Some(mt) = um.ctx.memory_properties.memoryTypes.get(kind as usize)
+    {
+        let _ = crate::console_side::trim_heap(mt.heapIndex, true);
+    }
+    let _ = crate::vk::memory::reclaim_card_spares();
+    if let Some(reclaim) = VRAM_RECLAIMER.get() {
+        let _ = reclaim();
+    }
 }
 
 /// Entries a mapping thread staged to bind at once are bound here too: `card_shows` counts them as shown from staging,

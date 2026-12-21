@@ -39,7 +39,8 @@ pub struct Loaded {
     pub resettable: BTreeSet<String>,
     pub plan: Result<Vec<Note>, Vec<Failure>>,
     pub driver: Driver,
-    pub neural_supported: bool,
+    pub neural_candidate: bool,
+    pub neural_installed: bool,
     /// How the card the title runs on reaches the CPU, when it hangs off a PCIe link.
     pub bus: Option<Bus>,
     pub components: [Status; Step::ALL.len()],
@@ -83,7 +84,8 @@ impl Snapshot {
                     && driver::rdna4(gpu)
             });
             Loaded {
-                neural_supported: supported,
+                neural_candidate: supported,
+                neural_installed: pengvin_gpu::vk::dlssnr::installed(&resolved.settings.paths.dlssnr()),
                 entries,
                 resettable,
                 inherited_monitor,
@@ -192,18 +194,11 @@ pub(super) fn group(entry: &Entry) -> &'static str {
     layout::find(&entry.key).map_or(entry.group, |(row, _)| row.group)
 }
 
-pub(super) fn neural_rendering_issue(settings: &settings::Settings, supported: bool) -> Option<&'static str> {
+pub(super) fn neural_rendering_issue(loaded: &Loaded, supported: bool) -> Option<&'static str> {
     use crate::pengvin_menu::shared::{NeuralIssue, neural_issue};
-    neural_issue(
-        supported,
-        pengvin_gpu::vk::dlssnr::installed(&settings.paths.dlssnr()),
-        settings.display.hdr,
-        settings.display.frame_generation != settings::FrameGeneration::Off,
-    ).map(|issue| match issue {
+    neural_issue(supported, loaded.neural_installed).map(|issue| match issue {
         NeuralIssue::Gpu => "Requires an AMD Radeon RX 9000 card on RADV.",
-        NeuralIssue::Model => "Install the model with pengvin setup --dlssnr-model and your nvngx_dlssnr.dll or ZIP.",
-        NeuralIssue::Hdr => "Switch to SDR output.",
-        NeuralIssue::Generation => "Turn off frame generation.",
+        NeuralIssue::Model => "Choose nvngx_dlssnr.dll or its ZIP in Graphics Components.",
     })
 }
 
@@ -211,10 +206,19 @@ fn entries(resolved: &Resolved, mut entries: Vec<Entry>, connectors: &[pengvin_l
     use crate::settings::FrameGeneration;
     let display = &resolved.settings.display;
     let fsr_path = resolved.settings.paths.fsr4();
+    let neural = pengvin_gpu::vk::dlssnr::inspect(&resolved.settings.paths.dlssnr());
+    let adjustable = display.neural_rendering && neural.as_ref().is_some_and(|install| install.adjustable);
     let fsr_gen = display.frame_generation == FrameGeneration::Fsr;
     let mfg = fsr_gen && display.frame_generation_frames.get() >= 3;
     entries.retain(|entry| match entry.key.as_str() {
         key if layout::find(key).is_some_and(|(row, _)| row.ui == layout::Ui::Hidden) => false,
+        shared::NEURAL_RENDERING => true,
+        shared::NEURAL_MODEL => display.neural_rendering && neural.as_ref().is_some_and(|install| install.selectable),
+        shared::NEURAL_STYLE_GRADE => adjustable && display.neural_style != settings::NeuralStyle::Standard,
+        shared::NEURAL_GRADE_ACCELERATION => adjustable && display.neural_style != settings::NeuralStyle::Standard && display.neural_style_grade,
+        shared::NEURAL_SKIN_LINKED => adjustable && display.neural_automatic_mask,
+        shared::NEURAL_SKIN_STRUCTURE => adjustable && display.neural_automatic_mask && !display.neural_skin_linked,
+        key if key.starts_with("display.neural_") => adjustable,
         "display.dlss_preset" | "display.ray_reconstruction" => display.upscaler == Upscaler::Dlss,
         "display.ray_regeneration" => display.can_regenerate(),
         "display.fsr4_model" => display.upscaler == Upscaler::Fsr4,
@@ -265,7 +269,12 @@ fn entries(resolved: &Resolved, mut entries: Vec<Entry>, connectors: &[pengvin_l
                 }
                 entry.shape = Shape::Choice { options, open: true };
             }
-            shared::PERF_HUD_ALPHA | shared::PERF_HUD_BACKGROUND | shared::PERF_HUD_SCALE | shared::HUD_SCALE | shared::LIGHT_BAR_BRIGHTNESS => {
+            shared::NEURAL_RENDERING if neural.as_ref().is_some_and(|install| !install.adjustable) => {
+                entry.help = "Choose the model again in Graphics Components to unlock tuning.";
+            }
+            shared::NEURAL_INTENSITY | shared::NEURAL_LOCAL_TONE | shared::NEURAL_LOCAL_STRUCTURE
+            | shared::NEURAL_SKIN_STRUCTURE | shared::NEURAL_HISTORY_STRENGTH
+            | shared::PERF_HUD_ALPHA | shared::PERF_HUD_BACKGROUND | shared::PERF_HUD_SCALE | shared::HUD_SCALE | shared::LIGHT_BAR_BRIGHTNESS => {
                 let steps = match entry.key.as_str() {
                     shared::PERF_HUD_ALPHA => Shape::Slider { min: 0.1, max: 1.0, step: 0.05 },
                     shared::PERF_HUD_BACKGROUND => Shape::Slider { min: 0.0, max: 1.0, step: 0.05 },
@@ -1053,6 +1062,22 @@ pub fn component(step: Step) -> Component {
     }
 }
 
+pub fn neural_step(root: &std::path::Path) -> StepItem {
+    use pengvin_gpu::vk::dlssnr;
+    let (state, meta) = match dlssnr::inspect(root) {
+        None => (StepState::Optional, "Choose a local nvngx_dlssnr.dll or its ZIP."),
+        Some(install) if !install.adjustable => (StepState::Needed, "Choose the model again to unlock tuning."),
+        Some(_) => (StepState::Done, "Adjust neural rendering in Graphics settings."),
+    };
+    StepItem {
+        component: Component::Dlssnr,
+        title: s(format!("{} {}", super::Setup::Dlssnr.title(), dlssnr::RELEASE)),
+        state,
+        meta: s(meta),
+        ..Default::default()
+    }
+}
+
 pub fn step(status: &Status) -> StepItem {
     let title = status.step.title();
     let (state, meta) = match (status.step, &status.state) {
@@ -1240,7 +1265,7 @@ mod tests {
         assert_eq!(sections(&overlays), ["Performance overlay", "MangoHud", "Achievements"]);
         // The title's own graphics settings wait for "Show advanced"; a search finds them anyway.
         let graphics = super::rows(entries, &["Graphics"], "Graphics", "");
-        assert_eq!(sections(&graphics), ["Preset", "Upscaling", "Frame generation", "Ray tracing", "Detail", "Effects", "Advanced"]);
+        assert_eq!(sections(&graphics), ["Preset", "Upscaling", "Neural rendering", "Frame generation", "Ray tracing", "Detail", "Effects", "Advanced"]);
         assert!(keys(&super::rows(entries, &["Graphics"], "Graphics", "shadow")).iter().any(|key| key == "graphics.local_shadow_quality"));
         // Spaces alone are no search.
         assert!(!searching("  "));

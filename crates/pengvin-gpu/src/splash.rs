@@ -304,7 +304,7 @@ pub(crate) fn planes<'a>(
         let shown = SHOWN.lock().unwrap_or_else(|p| p.into_inner()).clone();
         match shown {
             Some((image, place, size)) if size == [tw, th] => {
-                let image: &'a NativeImage = &**prompt_slot.insert(image);
+                let image: &'a NativeImage = prompt_slot.insert(image);
                 out.push(Plane {
                     placement: Some(place),
                     ..whole(image)

@@ -220,7 +220,7 @@ fn write_and_read_back(ctx: &'static VkContext, images: &[&(Texture, HeapImage)]
                 VK_PIPELINE_STAGE_2_COPY_BIT,
                 VK_ACCESS_2_TRANSFER_WRITE_BIT,
             );
-            unsafe { ctx.buffer_to_image(cmd, staging.buffer, (*image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL), &regions) };
+            unsafe { ctx.buffer_to_image(cmd, staging.buffer, (*image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL), regions) };
         }
         for (image, regions) in &copies {
             cmd_transition_image(
@@ -235,7 +235,7 @@ fn write_and_read_back(ctx: &'static VkContext, images: &[&(Texture, HeapImage)]
                 VK_PIPELINE_STAGE_2_COPY_BIT,
                 VK_ACCESS_2_TRANSFER_READ_BIT,
             );
-            unsafe { ctx.image_to_buffer(cmd, (*image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL), readback.buffer, &regions) };
+            unsafe { ctx.image_to_buffer(cmd, (*image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL), readback.buffer, regions) };
         }
         let to_host = VkMemoryBarrier2::between(
             (VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT),

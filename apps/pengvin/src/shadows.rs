@@ -430,9 +430,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let exe = dir.path().join("game.exe");
         std::fs::write(&exe, b"not the retail build").unwrap();
-        let mut graphics = Graphics::default();
-        graphics.sun_shadow_quality = Some(Quality::Ultra);
-        graphics.shadow_long_shadows = Some(true);
+        let graphics = Graphics {
+            sun_shadow_quality: Some(Quality::Ultra),
+            shadow_long_shadows: Some(true),
+            ..Graphics::default()
+        };
         assert!(Preset::from_graphics(&graphics).needs_hooks());
         assert_eq!(Preset::for_precompile(&graphics, &exe), Preset::default());
         assert_eq!(Preset::for_precompile(&graphics, &dir.path().join("missing.exe")), Preset::default());
@@ -440,8 +442,7 @@ mod tests {
 
     #[test]
     fn only_explicit_enhanced_quality_changes_map_layout() {
-        let mut settings = Graphics::default();
-        settings.local_shadow_quality = Some(Quality::Ultra);
+        let mut settings = Graphics { local_shadow_quality: Some(Quality::Ultra), ..Graphics::default() };
         for (quality, maps, native) in [
             (None, SunMaps::Native, None),
             (Some(Quality::Low), SunMaps::Native, Some(0)),

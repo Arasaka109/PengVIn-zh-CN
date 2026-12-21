@@ -617,4 +617,13 @@ shaders! {
         uses_raw_desc: true,
         automatic: true,
     }
+
+    primary_shade_gfx103("primary_shade.comp", []) {
+        stage: Compute(Raw, F32),
+        matches: compute::PRIMARY_SHADE,
+        architectures: &[Architecture::Rdna2],
+        lds_dwords: 0,
+        uses_raw_desc: true,
+        automatic: true,
+    }
 }

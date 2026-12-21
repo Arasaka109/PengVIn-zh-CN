@@ -265,7 +265,7 @@ fn render_as<T: Copy>(
             at += 1;
             continue;
         }
-        let (spec, next) = parse(&ch, at, &mut args)?;
+        let (spec, next) = parse(ch, at, &mut args)?;
         at = next;
         // In the wide functions with the legacy specifiers (the default), `%s`/`%c` are wide
         // and `%S`/`%C` narrow; in the narrow ones the other way round.

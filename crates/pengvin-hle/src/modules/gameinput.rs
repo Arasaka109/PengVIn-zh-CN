@@ -1042,7 +1042,7 @@ impl Hub {
         let in_menu = rico::keyboard_events::capture().menu;
         pengvin_gpu::splash::first_screen(in_menu);
         report_frontend_menu(in_menu);
-        let landing = poll_landing_benchmark(landing_key, in_menu, &keys, &pads);
+        let landing = poll_landing(landing_key, in_menu, &keys, &pads);
         let landing_accept = landing.apply_keys(&mut keys, &mut marked);
         {
             static CONFIRM_WAS: pengvin_probe::Mutex<[bool; PADS + 1]> =
@@ -2449,8 +2449,10 @@ const LANDING_START_LIMIT: Duration = Duration::from_secs(120);
 const LANDING_REASON: &str = "benchmark_landing_shortcut";
 
 #[derive(Default)]
-struct LandingBenchmark {
+struct Landing {
     page: Option<usize>,
+    benchmark: bool,
+    play: Option<LandingAccept>,
     shortcut_held: bool,
     shortcut_captured: bool,
     pending: Option<LandingRequest>,
@@ -2474,6 +2476,7 @@ enum LandingEvent {
     #[default]
     Idle,
     Armed,
+    Play,
     Pulse,
     Holding,
     Start,
@@ -2487,6 +2490,7 @@ struct LandingInput {
     in_menu: bool,
     back: bool,
     native_accept: bool,
+    manual: bool,
 }
 
 struct LandingPoll {
@@ -2503,14 +2507,23 @@ impl LandingPoll {
     }
 }
 
-impl LandingBenchmark {
+impl Landing {
     /// Nothing armed or held: outside the menu, a poll without the shortcut changes nothing.
     fn idle(&self) -> bool {
         self.pending.is_none() && !self.shortcut_held && !self.shortcut_captured
+            && !matches!(self.play, Some(LandingAccept::Holding(_)))
     }
 
-    fn attach(&mut self, page: usize) -> LandingEvent {
-        if self.page.replace(page) != Some(page) {
+    fn attach(&mut self, page: usize, benchmark: bool, skip: bool) -> LandingEvent {
+        self.benchmark = benchmark;
+        if skip && self.play.is_none() {
+            self.play = Some(LandingAccept::Waiting);
+        }
+        let previous = self.page.replace(page);
+        if previous != Some(page) {
+            if previous.is_some() {
+                self.play = Some(LandingAccept::Sent);
+            }
             let reason = match &self.pending {
                 Some(pending) if pending.accept == LandingAccept::Waiting => {
                     "landing_changed_before_accept"
@@ -2528,6 +2541,7 @@ impl LandingBenchmark {
             return LandingEvent::Idle;
         }
         self.page = None;
+        self.play = Some(LandingAccept::Sent);
         if self
             .pending
             .as_ref()
@@ -2557,9 +2571,14 @@ impl LandingBenchmark {
     ) -> LandingPoll {
         use pengvin_runtime::script_hook::BenchmarkAvailability;
 
-        let at_landing = self.page.is_some() && input.in_menu;
+        let at_landing = self.benchmark && self.page.is_some() && input.in_menu;
         self.shortcut_captured = input.shortcut_down && (at_landing || self.shortcut_captured);
         let held = std::mem::replace(&mut self.shortcut_held, input.shortcut_down);
+        // Yield to a manual choice, including the benchmark shortcut. A later
+        // landing or an alert must never receive a delayed confirmation.
+        if self.play.is_some() && (input.manual || input.shortcut_down || input.back || input.native_accept) {
+            self.play = Some(LandingAccept::Sent);
+        }
         let event = if self.pending.is_none()
             && input.shortcut_down
             && !held
@@ -2575,8 +2594,12 @@ impl LandingBenchmark {
                 left_menu: false,
             });
             LandingEvent::Armed
-        } else {
+        } else if self.pending.is_some() {
             self.poll_pending(input)
+        } else if let Some(play) = &mut self.play {
+            play.poll(input.now, input.in_menu && input.focused, LandingEvent::Play)
+        } else {
+            LandingEvent::Idle
         };
         LandingPoll {
             capture_shortcut: at_landing || self.shortcut_captured,
@@ -2602,22 +2625,7 @@ impl LandingBenchmark {
             pending.accept = LandingAccept::Sent;
             return LandingEvent::Idle;
         }
-        match pending.accept {
-            LandingAccept::Waiting if input.focused && !input.native_accept => {
-                pending.accept = LandingAccept::Holding(input.now + LANDING_ACCEPT_HOLD);
-                LandingEvent::Pulse
-            }
-            LandingAccept::Holding(until)
-                if input.focused && !input.native_accept && input.now < until =>
-            {
-                LandingEvent::Holding
-            }
-            LandingAccept::Holding(_) => {
-                pending.accept = LandingAccept::Sent;
-                LandingEvent::Idle
-            }
-            _ => LandingEvent::Idle,
-        }
+        pending.accept.poll(input.now, input.focused && !input.native_accept, LandingEvent::Pulse)
     }
 
     fn gameplay(&mut self, now: Instant, in_menu: bool, ready: bool) -> LandingEvent {
@@ -2635,9 +2643,26 @@ impl LandingBenchmark {
     }
 }
 
+impl LandingAccept {
+    fn poll(&mut self, now: Instant, ready: bool, press: LandingEvent) -> LandingEvent {
+        match *self {
+            Self::Waiting if ready => {
+                *self = Self::Holding(now + LANDING_ACCEPT_HOLD);
+                press
+            }
+            Self::Holding(until) if ready && now < until => LandingEvent::Holding,
+            Self::Holding(_) => {
+                *self = Self::Sent;
+                LandingEvent::Idle
+            }
+            _ => LandingEvent::Idle,
+        }
+    }
+}
+
 impl LandingEvent {
     fn apply_key(self, keys: &mut Vec<KeyState>, marked: &mut Vec<u8>) -> bool {
-        if !matches!(self, Self::Pulse | Self::Holding) {
+        if !matches!(self, Self::Play | Self::Pulse | Self::Holding) {
             return false;
         }
         keys.push(KeyState {
@@ -2659,6 +2684,7 @@ impl LandingEvent {
                 tracing::info!(target: HOST_LOG, reason = LANDING_REASON, "armed the landing benchmark request");
                 pengvin_runtime::script_hook::arm_benchmark();
             }
+            Self::Play => tracing::info!(target: HOST_LOG, "starting play from the landing page"),
             Self::Pulse => {
                 tracing::info!(target: HOST_LOG, reason = LANDING_REASON, "scripted Enter on the landing page")
             }
@@ -2675,26 +2701,31 @@ impl LandingEvent {
     }
 }
 
-static LANDING_BENCHMARK: LazyLock<Mutex<LandingBenchmark>> = LazyLock::new(Mutex::default);
-/// `LandingBenchmark::idle` after the last poll, so gameplay input skips the lock.
+static LANDING: LazyLock<Mutex<Landing>> = LazyLock::new(Mutex::default);
+/// `Landing::idle` after the last poll, so gameplay input skips the lock.
 static LANDING_IDLE: AtomicBool = AtomicBool::new(true);
 
-pub fn benchmark_landing_attached(page: usize) {
+/// The title's Play page. The F6 shortcut and automatic play are independent.
+pub fn landing_attached(page: usize, benchmark: bool, skip: bool) {
     use pengvin_runtime::script_hook::{benchmark_availability, observe_landing_gameplay};
 
-    observe_landing_gameplay(
-        landing_benchmark_armed,
-        landing_benchmark_awaits_gameplay,
-        confirm_landing_benchmark_gameplay,
-    );
-    let mut landing = lock(&LANDING_BENCHMARK);
-    let event = landing.attach(page);
-    pengvin_runtime::hud::set_landing_hint(Some(benchmark_availability()));
+    if benchmark {
+        observe_landing_gameplay(
+            landing_benchmark_armed,
+            landing_benchmark_awaits_gameplay,
+            confirm_landing_benchmark_gameplay,
+        );
+    }
+    let mut landing = lock(&LANDING);
+    let event = landing.attach(page, benchmark, skip);
+    if benchmark {
+        pengvin_runtime::hud::set_landing_hint(Some(benchmark_availability()));
+    }
     event.finish(pengvin_runtime::script_hook::request_benchmark_from);
 }
 
-pub fn benchmark_landing_detached(page: usize) {
-    let mut landing = lock(&LANDING_BENCHMARK);
+pub fn landing_detached(page: usize) {
+    let mut landing = lock(&LANDING);
     if landing.page != Some(page) {
         return;
     }
@@ -2704,18 +2735,18 @@ pub fn benchmark_landing_detached(page: usize) {
 }
 
 fn landing_benchmark_armed() -> bool {
-    lock(&LANDING_BENCHMARK).pending.is_some()
+    lock(&LANDING).pending.is_some()
 }
 
 fn landing_benchmark_awaits_gameplay() -> bool {
-    lock(&LANDING_BENCHMARK)
+    lock(&LANDING)
         .pending
         .as_ref()
         .is_some_and(|pending| pending.left_menu)
 }
 
 fn confirm_landing_benchmark_gameplay(ready: bool) {
-    let event = lock(&LANDING_BENCHMARK).gameplay(
+    let event = lock(&LANDING).gameplay(
         Instant::now(),
         rico::keyboard_events::capture().menu,
         ready,
@@ -2723,7 +2754,7 @@ fn confirm_landing_benchmark_gameplay(ready: bool) {
     event.finish(pengvin_runtime::script_hook::request_benchmark_from);
 }
 
-fn poll_landing_benchmark(
+fn poll_landing(
     shortcut_down: bool,
     in_menu: bool,
     keys: &[KeyState],
@@ -2736,7 +2767,7 @@ fn poll_landing_benchmark(
     }
     let key_held = |vk| keys.iter().any(|key| key.virtual_key == vk);
     let pad_held = |button| pads.iter().flatten().any(|pad| pad.buttons & button != 0);
-    let mut landing = lock(&LANDING_BENCHMARK);
+    let mut landing = lock(&LANDING);
     let poll = landing.poll(
         LandingInput {
             now: Instant::now(),
@@ -2745,6 +2776,10 @@ fn poll_landing_benchmark(
             in_menu,
             back: key_held(PAUSE_DISMISS_KEY) || pad_held(B),
             native_accept: key_held(LANDING_ACCEPT_KEY) || pad_held(A),
+            manual: !keys.is_empty() || pengvin_gpu::splash::modal_open()
+                || pads.iter().flatten().any(|pad| {
+                    pad.buttons != 0 || pad.left_x.abs() > 0.5 || pad.left_y.abs() > 0.5
+                }),
         },
         || {
             let availability = benchmark_availability();
@@ -3523,14 +3558,86 @@ mod tests {
             in_menu: true,
             back: false,
             native_accept: false,
+            manual: false,
         }
+    }
+
+    #[test]
+    fn skip_press_play_waits_for_the_focused_landing_and_confirms_only_once() {
+        let now = Instant::now();
+        let input = || LandingInput { shortcut_down: false, ..landing_input(now) };
+        let mut landing = Landing::default();
+        assert_eq!(landing.poll(input(), || Available).event, LandingEvent::Idle);
+        landing.attach(1, false, true);
+        for pending in [
+            LandingInput { focused: false, ..input() },
+            LandingInput { in_menu: false, ..input() },
+        ] {
+            assert_eq!(landing.poll(pending, || Available).event, LandingEvent::Idle);
+        }
+
+        let press = landing.poll(input(), || Available);
+        let (mut keys, mut marked) = (Vec::new(), Vec::new());
+        assert_eq!(press.event, LandingEvent::Play);
+        assert!(press.apply_keys(&mut keys, &mut marked));
+        assert_eq!(keys[0].virtual_key, LANDING_ACCEPT_KEY);
+        assert_eq!(marked, [LANDING_ACCEPT_KEY]);
+        assert!(!landing.idle());
+        assert_eq!(landing.poll(input(), || Available).event, LandingEvent::Holding);
+
+        let released = || LandingInput { now: now + LANDING_ACCEPT_HOLD, ..input() };
+        assert_eq!(landing.poll(released(), || Available).event, LandingEvent::Idle);
+        assert!(landing.idle());
+        landing.detach(1);
+        landing.attach(2, false, true);
+        assert_eq!(landing.poll(released(), || Available).event, LandingEvent::Idle);
+    }
+
+    #[test]
+    fn skip_press_play_never_resumes_an_interrupted_press() {
+        let now = Instant::now();
+        let input = || LandingInput { shortcut_down: false, ..landing_input(now) };
+        let mut landing = Landing::default();
+        landing.attach(1, true, false);
+        assert_eq!(landing.poll(input(), || Available).event, LandingEvent::Idle);
+
+        for interruption in [
+            LandingInput { focused: false, ..input() },
+            LandingInput { in_menu: false, ..input() },
+        ] {
+            let mut landing = Landing::default();
+            landing.attach(1, true, true);
+            assert_eq!(landing.poll(input(), || Available).event, LandingEvent::Play);
+            assert_eq!(landing.poll(interruption, || Available).event, LandingEvent::Idle);
+            assert_eq!(landing.poll(input(), || Available).event, LandingEvent::Idle);
+        }
+    }
+
+    #[test]
+    fn skip_press_play_yields_to_manual_input_and_the_benchmark() {
+        let now = Instant::now();
+        let input = || LandingInput { shortcut_down: false, ..landing_input(now) };
+        for action in [
+            LandingInput { manual: true, ..input() },
+            LandingInput { back: true, ..input() },
+            LandingInput { native_accept: true, ..input() },
+        ] {
+            let mut landing = Landing::default();
+            landing.attach(1, true, true);
+            assert_eq!(landing.poll(action, || Available).event, LandingEvent::Idle);
+            assert_eq!(landing.poll(input(), || Available).event, LandingEvent::Idle);
+        }
+        let mut landing = Landing::default();
+        landing.attach(1, true, true);
+        assert_eq!(landing.poll(landing_input(now), || Available).event, LandingEvent::Armed);
+        assert_eq!(landing.poll(input(), || Available).event, LandingEvent::Pulse);
     }
 
     #[test]
     fn an_idle_landing_polled_in_gameplay_without_the_shortcut_stays_idle() {
         // Arrange: an idle landing, polled as gameplay input without the shortcut.
-        let mut landing = LandingBenchmark::default();
-        landing.attach(1);
+        let mut landing = Landing::default();
+        landing.attach(1, true, false);
         let gameplay = LandingInput { shortcut_down: false, in_menu: false, ..landing_input(Instant::now()) };
 
         // Act
@@ -3546,8 +3653,8 @@ mod tests {
     fn a_held_or_armed_landing_is_not_idle() {
         // Arrange + Act: the shortcut held at the landing, then armed.
         let now = Instant::now();
-        let mut landing = LandingBenchmark::default();
-        landing.attach(1);
+        let mut landing = Landing::default();
+        landing.attach(1, true, false);
         landing.poll(LandingInput { focused: false, ..landing_input(now) }, || Available);
         let held = landing.idle();
         landing.poll(LandingInput { shortcut_down: false, ..landing_input(now) }, || Available);
@@ -3561,8 +3668,8 @@ mod tests {
     #[test]
     fn landing_request_pulses_once_and_starts_once_after_loading() {
         let now = Instant::now();
-        let mut landing = LandingBenchmark::default();
-        landing.attach(1);
+        let mut landing = Landing::default();
+        landing.attach(1, true, false);
         assert_eq!(
             landing.poll(landing_input(now), || Available).event,
             LandingEvent::Armed
@@ -3626,8 +3733,8 @@ mod tests {
             "back_out",
             "timeout",
         ] {
-            let mut landing = LandingBenchmark::default();
-            landing.attach(1);
+            let mut landing = Landing::default();
+            landing.attach(1, true, false);
             assert_eq!(
                 landing.poll(landing_input(now), || Available).event,
                 LandingEvent::Armed
@@ -3680,8 +3787,8 @@ mod tests {
     #[test]
     fn landing_ignores_unfocused_input_and_capture_blocks_unavailable_f6() {
         let now = Instant::now();
-        let mut landing = LandingBenchmark::default();
-        landing.attach(1);
+        let mut landing = Landing::default();
+        landing.attach(1, true, false);
         let unfocused = LandingInput {
             focused: false,
             ..landing_input(now)
@@ -3713,8 +3820,8 @@ mod tests {
     #[test]
     fn native_enter_passes_through_the_landing_page_without_arming() {
         let now = Instant::now();
-        let mut landing = LandingBenchmark::default();
-        landing.attach(1);
+        let mut landing = Landing::default();
+        landing.attach(1, true, false);
         let input = LandingInput {
             native_accept: true,
             shortcut_down: false,

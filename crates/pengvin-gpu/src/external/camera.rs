@@ -28,7 +28,7 @@ fn read(table: u32) -> Option<(Pose, f32, [f32; 2])> {
         return None;
     }
     let [right, up, back] = [0, 1, 2].map(|i| [data[i], data[4 + i], data[8 + i]]);
-    for (axis, inverse) in [right, up, back].iter().zip(data[32..44].chunks_exact(4)) {
+    for (axis, inverse) in [right, up, back].iter().zip(data[32..44].as_chunks::<4>().0) {
         if (axis.iter().map(|v| v * v).sum::<f32>() - 1.0).abs() > 0.001
             || axis.iter().zip(inverse).any(|(a, b)| (a - b).abs() > 0.001)
         {

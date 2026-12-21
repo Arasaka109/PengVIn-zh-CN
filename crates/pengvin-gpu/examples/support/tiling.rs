@@ -93,8 +93,7 @@ pub fn read_back(
         unsafe { ctx.image_to_buffer(cmd, (image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL), back.buffer, &regions) };
         Ok(())
     });
-    let got = copied
+    copied
         .map(|()| unsafe { std::slice::from_raw_parts(back.mapped, total) }.to_vec())
-        .map_err(|e| format!("the image does not read back: {e}"));
-    got
+        .map_err(|e| format!("the image does not read back: {e}"))
 }

@@ -197,7 +197,11 @@ fn apply_selection() {
     };
     fidelityfx::switch(backend, quality, config::dlss_selection());
     remember(picked, level);
-    if let Some((request, renderer)) = refresh { request(renderer); }
+    if let Some((request, renderer)) = refresh {
+        pengvin_gpu::external::finish_submitted();
+        pengvin_gpu::um::reclaim_vram_for_resize();
+        request(renderer);
+    }
 }
 
 const DEVICE_RESET_RVA: usize = 0x75DE420;

@@ -57,10 +57,10 @@ impl Backing for VkBacking {
             && let Some(kind) = self.0.find_memory_type(u32::MAX, LOCAL, 0)
             && self.fits(kind, size)
             && let Ok(b) = self.0.create_shared_buffer_in(size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, LOCAL, true, 1 << kind)
+            && !b.mapped.is_null()
+            && b.device_address != 0
         {
-            if !b.mapped.is_null() && b.device_address != 0 {
-                return Some(b);
-            }
+            return Some(b);
         }
         let host = HOST;
         let usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;

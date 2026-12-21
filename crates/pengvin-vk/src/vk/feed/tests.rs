@@ -1173,8 +1173,7 @@ mod on_the_card {
             for_the_cpu(ctx, cmd);
         });
         finish(lane);
-        let bytes = read(&back, len).to_vec();
-        bytes
+        read(&back, len).to_vec()
     }
 
     fn fed(

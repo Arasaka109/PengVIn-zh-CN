@@ -267,6 +267,16 @@ fn setup(args: &Args, reporter: &Reporter) -> Result<(), Failure> {
                 Step::Fsr4 => Sdk::fsr4(settings).plan(),
                 Step::Xess => Sdk::xess(settings).plan(),
                 Step::Xefg => Sdk::xefg(settings).plan(),
+                Step::Dlss => {
+                    let files = dlss_files(settings);
+                    if nvidia::dlss_current(&files) {
+                        "current".into()
+                    } else {
+                        let action = if files.native_only() { "fetch" } else { "build d4r and prepare" };
+                        let models = files.requested().map(|p| p.name()).collect::<Vec<_>>().join(", ");
+                        format!("would {action} {models} in {}", files.folder().display())
+                    }
+                }
                 _ if step.installed(settings) => "current".into(),
                 Step::ApexNr => format!(
                     "would fetch Apex NR FG V.B20 from Apex Compute into {}",
@@ -274,12 +284,6 @@ fn setup(args: &Args, reporter: &Reporter) -> Result<(), Failure> {
                 ),
                 Step::RayRegeneration => format!("would fetch AMD Ray Regeneration and build its Vulkan bridge in {}", settings.paths.ray_regeneration().display()),
                 Step::FsrMfg => format!("would build the multi-frame generation shim in {}", settings.paths.fsr4().display()),
-                Step::Dlss => {
-                    let files = dlss_files(settings);
-                    let action = if files.native_only() { "fetch" } else { "build d4r and prepare" };
-                    let models = files.requested().map(|p| p.name()).collect::<Vec<_>>().join(", ");
-                    format!("would {action} {models} in {}", files.folder().display())
-                }
                 Step::Dlssg => format!(
                     "would fetch DLSS-G and build nvxrt and its kernel cache in {}",
                     settings.paths.dlssg().display()
@@ -290,6 +294,10 @@ fn setup(args: &Args, reporter: &Reporter) -> Result<(), Failure> {
         return Ok(());
     }
     install_with_model(&resolved, &steps, "pengvin setup", reporter, &mut StartupStep::Setup, args.dlssnr_model.as_deref())
+}
+
+pub fn install_model(resolved: &Resolved, model: &Path, reporter: &Reporter) -> Result<(), Failure> {
+    install_with_model(resolved, &[], "pengvin gui", reporter, &mut StartupStep::Setup, Some(model))
 }
 
 pub fn install(resolved: &Resolved, steps: &[Step], command: &str, reporter: &Reporter) -> Result<(), Failure> {

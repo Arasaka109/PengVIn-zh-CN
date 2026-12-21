@@ -87,16 +87,16 @@ impl Composer {
         })
     }
 
-    pub(crate) fn cache_layer(&self, over: &mut Over, extent: VkExtent2D, amd: bool) -> Option<()> {
+    pub(crate) fn cache_layer(&self, over: &mut Over, extent: VkExtent2D, in_place: bool) -> Option<()> {
         let (image, view, copy) = match self.output {
-            Output::Sdr if amd => return Some(()),
+            Output::Sdr if in_place => return Some(()),
             Output::Sdr => {
                 let (image, view, _) = self.intermediate(&self.staging, extent, self.format)?;
                 (image, view, None)
             }
             Output::Hdr10 => {
                 let (image, view, _) = self.grid(extent)?;
-                let copy = if amd {
+                let copy = if in_place {
                     let (source, view, _) =
                         self.intermediate(&self.staging, extent, self.format)?;
                     Some((source, view))
@@ -161,6 +161,15 @@ impl Composer {
         over: &Over,
         overlays: Overlays<'_>,
     ) -> Option<u64> {
+        // A PQ attachment cannot blend sRGB overlays directly. Combine the
+        // linear layer with a sampled copy just as on the generated frames.
+        if let Some((source, source_view)) = over.cached.as_ref().and_then(|layer| layer.copy) {
+            let elapsed = self.record_layer(cmd, extent, over, overlays, 0.0);
+            let layout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+            copy_shown(self.ctx, cmd, (image, layout), (source, SAMPLED), extent);
+            self.combine_layer(cmd, (source_view, SAMPLED.0), (image, view, layout), extent, over);
+            return elapsed;
+        }
         let presented = (VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT);
         self.barrier(cmd, None, &[transition(image, presented, DRAWN)]);
         self.begin(cmd, view, extent, VK_ATTACHMENT_LOAD_OP_LOAD);

@@ -175,6 +175,9 @@ Exit codes: 10 a tool failed, 12 missing requirement, 14 another update holds th
     #[cfg(feature = "launcher")]
     ShadersProgress,
     #[command(hide = true)]
+    #[cfg(feature = "launcher")]
+    ProbeDlssnr { card: Option<String> },
+    #[command(hide = true)]
     Title {
         #[arg(long)]
         handoff_fd: RawFd,
@@ -351,6 +354,14 @@ fn dispatch(command: Command) -> Result<ExitCode> {
         Command::PickSave(args) => return Ok(gui::pick::run(&args)),
         #[cfg(feature = "launcher")]
         Command::ShadersProgress => return Ok(gui::shaders::window()),
+        #[cfg(feature = "launcher")]
+        Command::ProbeDlssnr { card } => {
+            let mut settings = pengvin_gpu::settings::Settings::for_tools();
+            settings.card = card.map(pengvin_gpu::settings::Card::try_from).transpose().map_err(anyhow::Error::msg)?;
+            pengvin_gpu::settings::install(settings);
+            let supported = pengvin_gpu::vk::VkContext::select()?.supports_dlssnr()?;
+            return Ok(if supported { ExitCode::SUCCESS } else { ExitCode::FAILURE });
+        }
         #[cfg(feature = "launcher")]
         Command::Install(args) => {
             let done = install::install(&args).map(|installed| {

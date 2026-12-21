@@ -8,10 +8,11 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use pengvin_game::frame_rate::Interval;
 use pengvin_game::graphics_settings::Graphics;
 use pengvin_game::resolution::{Output, Upscaler};
+use pengvin_gpu::vk::dlssnr;
 use pengvin_gpu::settings::FrameStart;
 use pengvin_gpu::external::dlss::{Active, Preset, Reconstruction};
 use pengvin_probe::Mutex;
-use crate::settings::{AntiAliasing, AspectRatio, FrameGeneration, RayTracing, SmallObjects, TextureDetail};
+use crate::settings::{AntiAliasing, AspectRatio, FrameGeneration, NeuralHistory, NeuralModel, NeuralStrength, NeuralStyle, RayTracing, SmallObjects, TextureDetail};
 use pengvin_game::{haptics, pad_effects};
 use crate::tree_lod;
 pub use crate::tree_lod::scale as tree_lod_distance;
@@ -143,6 +144,7 @@ static RAY_TRACING: AtomicI32 = AtomicI32::new(0);
 static RAY_TRACED: [AtomicBool; 3] = [AtomicBool::new(true), AtomicBool::new(true), AtomicBool::new(true)];
 /// The Small Objects row: an index into `SmallObjects::ALL`.
 static SMALL_OBJECTS_ROW: AtomicI32 = AtomicI32::new(0);
+static NEURAL_MODEL: AtomicI32 = AtomicI32::new(0);
 static HDR_MODE: AtomicI32 = AtomicI32::new(0);
 
 static VERBOSE_LOGGING: AtomicBool = AtomicBool::new(false);
@@ -282,6 +284,7 @@ pub(super) fn seed() {
         UPSCALER_QUALITY.store(of.upscaler_quality(), Ordering::SeqCst);
         FG_BACKEND.store(display.frame_generation as i32, Ordering::SeqCst);
         FG_MODE.store(of.frame_gen_mode(), Ordering::SeqCst);
+        NEURAL_MODEL.store(of.neural_model(), Ordering::SeqCst);
         HDR_MODE.store(of.hdr_mode(), Ordering::SeqCst);
         FRAME_START.store(display.frame_start as i32, Ordering::SeqCst);
         crate::vignette::set(of.vignette());
@@ -995,6 +998,48 @@ live! {
         bool, crate::vignette::enabled(), Some, crate::vignette::set;
     NEURAL_RENDERING: neural_rendering, set_neural_rendering,
         bool, pengvin_gpu::vk::dlssnr::requested(), Some, pengvin_gpu::vk::dlssnr::set_enabled;
+    NEURAL_MODEL: neural_model, set_neural_model,
+        i32, NEURAL_MODEL.load(Ordering::Relaxed), |v| NeuralModel::ALL.get(v as usize).copied(),
+        |v| NEURAL_MODEL.store(v as i32, Ordering::SeqCst);
+    NEURAL_STYLE: neural_style, set_neural_style,
+        i32, dlssnr::controls().style as i32, |v| NeuralStyle::ALL.get(v as usize).copied(),
+        |v| dlssnr::edit_controls(|c| c.style = v as u32);
+    NEURAL_INTENSITY: neural_intensity, set_neural_intensity,
+        f32 as NeuralStrength, dlssnr::controls().intensity, |v| NeuralStrength::new(v).ok(),
+        |v: NeuralStrength| dlssnr::edit_controls(|c| c.intensity = v.get());
+    NEURAL_LOCAL_TONE: neural_local_tone, set_neural_local_tone,
+        f32 as NeuralStrength, dlssnr::controls().local_tone, |v| NeuralStrength::new(v).ok(),
+        |v: NeuralStrength| dlssnr::edit_controls(|c| c.local_tone = v.get());
+    NEURAL_LOCAL_STRUCTURE: neural_local_structure, set_neural_local_structure,
+        f32 as NeuralStrength, dlssnr::controls().local_structure, |v| NeuralStrength::new(v).ok(),
+        |v: NeuralStrength| dlssnr::edit_controls(|c| c.local_structure = v.get());
+    NEURAL_AUTOMATIC_MASK: neural_automatic_mask, set_neural_automatic_mask,
+        bool, dlssnr::controls().automatic_mask, Some,
+        |v| dlssnr::edit_controls(|c| c.automatic_mask = v);
+    NEURAL_SKIN_LINKED: neural_skin_linked, set_neural_skin_linked,
+        bool, dlssnr::controls().skin_linked, Some,
+        |v| dlssnr::edit_controls(|c| c.skin_linked = v);
+    NEURAL_SKIN_STRUCTURE: neural_skin_structure, set_neural_skin_structure,
+        f32 as NeuralStrength, dlssnr::controls().skin_structure, |v| NeuralStrength::new(v).ok(),
+        |v: NeuralStrength| dlssnr::edit_controls(|c| c.skin_structure = v.get());
+    NEURAL_SEED_FIXED: neural_seed_fixed, set_neural_seed_fixed,
+        bool, dlssnr::controls().seed_fixed, Some,
+        |v| dlssnr::edit_controls(|c| c.seed_fixed = v);
+    NEURAL_PRE_HISTORY: neural_pre_history, set_neural_pre_history,
+        bool, dlssnr::controls().pre_history, Some,
+        |v| dlssnr::edit_controls(|c| c.pre_history = v);
+    NEURAL_HISTORY_STRENGTH: neural_history_strength, set_neural_history_strength,
+        f32 as NeuralHistory, dlssnr::controls().history_strength, |v| NeuralHistory::new(v).ok(),
+        |v: NeuralHistory| dlssnr::edit_controls(|c| c.history_strength = v.get());
+    NEURAL_STYLE_GRADE: neural_style_grade, set_neural_style_grade,
+        bool, dlssnr::controls().style_grade, Some,
+        |v| dlssnr::edit_controls(|c| c.style_grade = v);
+    NEURAL_GRADE_ACCELERATION: neural_grade_acceleration, set_neural_grade_acceleration,
+        bool, dlssnr::controls().grade_acceleration, Some,
+        |v| dlssnr::edit_controls(|c| c.grade_acceleration = v);
+    NEURAL_HISTORY_F16: neural_history_f16, set_neural_history_f16,
+        bool, dlssnr::controls().history_f16, Some,
+        |v| dlssnr::edit_controls(|c| c.history_f16 = v);
     COLOUR_FILTER: colour_filter, set_colour_filter,
         bool, pengvin_gpu::vk::compose::grade::enabled(), Some, pengvin_gpu::vk::compose::grade::set;
     REFRESH_SLOTS: refresh_slots, set_refresh_slots,

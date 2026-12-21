@@ -235,7 +235,7 @@ fn run(native: bool, triples: &[[u32; 3]]) -> Result<Report, String> {
                 // A single just under the smallest normal rounds up to it on the card and is flushed by the interpreter.
                 let rounded_up = k / VARIANTS.len() == 2 && hw == interp | 0x0080_0000 && interp & 0x7FFF_FFFF == 0;
                 hw == interp || rounded_up
-            } else if masks.iter().any(|&m| m == UNKNOWN) && masks.iter().all(|&m| m != UNTOUCHED) {
+            } else if masks.contains(&UNKNOWN) && masks.iter().all(|&m| m != UNTOUCHED) {
                 // The interpreter does not claim a NaN payload: what is written must be a NaN, the rest preserved.
                 match k / VARIANTS.len() {
                     0 => is_nan16(hw & 0xFFFF) && hw >> 16 == PRESET >> 16,

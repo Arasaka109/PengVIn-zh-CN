@@ -833,7 +833,7 @@ impl SwapchainPresenter {
         }
         self.drop_dlssg_given_up()?;
         let mut neural = super::dlssnr::Session::for_surface(
-            self.ctx, stands || self.dlssg.is_some(), chosen_format, caps.supportedUsageFlags, extent,
+            self.ctx, chosen_format, caps.supportedUsageFlags, extent,
         );
         let dlssg_extra = self.dlssg.as_ref().map_or(0, super::dlssg::Generator::extra_swapchain_images);
         let mut image_count = (caps.minImageCount + 1 + dlssg_extra).max(FRAMES_IN_FLIGHT as u32);
@@ -1375,32 +1375,33 @@ impl SwapchainPresenter {
         let hdr_composition = hdr10.then(|| composer.prepare_hdr10(planes, self.extent)).transpose()?;
         // Also discard completed builds on surfaces where neural rendering is unavailable.
         let available = self.neural_build.reap();
-        let neural = active.neural.as_mut().and_then(|session| {
-            let split = (available && generation.is_none() && chain.amd.is_none() && super::dlssnr::enabled())
-                .then(|| composer.split(planes, self.extent, sdr_output)).flatten();
-            if let Some(split) = split
-                && session.ready(&mut self.neural_build, self.ctx)
-            {
-                Some((session, split))
-            } else {
-                session.pause();
-                None
-            }
-        });
         let amd_over = chain.amd.as_ref().is_some_and(|fg| fg.shows_over());
-        let over = (amd_over || generation.is_some()).then_some(composer).and_then(|composer| {
+        let generating = amd_over || generation.is_some();
+        let requested = available && active.neural.is_some() && super::dlssnr::enabled();
+        // Both effects need the same unadorned real frame. Keep the HUD separate
+        // through interpolation and composite it once for each displayed frame.
+        let split = (generating || requested).then_some(composer).and_then(|composer| {
             let mut over = composer.split(planes, self.extent, sdr_output)?;
-            composer.cache_layer(&mut over, self.extent, amd_over)?;
-            if title_has_ui {
+            composer.cache_layer(&mut over, self.extent, generation.is_none())?;
+            if generating && title_has_ui {
                 over.track_hud(title_frame, planes.len());
             }
-            if planes.len() > 1 {
+            if generating && planes.len() > 1 {
                 static FIRST: std::sync::Once = std::sync::Once::new();
                 FIRST.call_once(|| tracing::info!(hdr10, amd_over, planes = planes.len(),
                     "frame generation: interpolating the scene without the title's UI"));
             }
             Some(over)
         });
+        let neural = active.neural.as_mut().and_then(|session| {
+            if requested && split.is_some() && session.ready(&mut self.neural_build, self.ctx) {
+                Some(session)
+            } else {
+                session.pause();
+                None
+            }
+        });
+        let (over, standalone) = if generating { (split, None) } else { (None, split) };
         let warped = active.warp.as_mut().and_then(|warp| {
             if !allow_dlssg || neural.is_some() || over.is_some() || !super::dlssg::warp_enabled() {
                 warp.clear();
@@ -1470,11 +1471,22 @@ impl SwapchainPresenter {
                 warp.record(composer, cmd, planes, (picture.image, image.view), split, overlays)
             } else if let Some(over) = &over {
                 let direct = generation.as_ref().and(self.dlssg.as_ref()).and_then(|g| g.scene_target(cmd, self.format.format));
-                if let Some((target, view)) = direct {
-                    composer.record_scene(cmd, planes, target, view, picture.extent, VK_IMAGE_LAYOUT_GENERAL);
-                    scene_copy = None;
+                let (target, view) = direct.unwrap_or((picture.image, image.view));
+                let layout = if direct.is_some() && neural.is_none() {
+                    VK_IMAGE_LAYOUT_GENERAL
                 } else {
-                    composer.record_scene(cmd, planes, picture.image, image.view, picture.extent, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+                    VK_IMAGE_LAYOUT_PRESENT_SRC_KHR
+                };
+                composer.record_scene(cmd, planes, target, view, picture.extent, layout);
+                if let Some(session) = neural {
+                    session.record(cmd, target, title_frame);
+                    if direct.is_some() {
+                        use super::dlssg::{barrier, image_barrier, COLOUR};
+                        barrier(self.ctx, cmd, &[image_barrier(target, COLOUR, layout, VK_IMAGE_LAYOUT_GENERAL)]);
+                    }
+                }
+                if direct.is_some() {
+                    scene_copy = None;
                 }
                 // Static UI is composed once. With motion each output needs
                 // its own layer, including the final unshifted real frame.
@@ -1483,7 +1495,7 @@ impl SwapchainPresenter {
                 } else {
                     composer.record_layer(cmd, self.extent, over, overlays, 0.0)
                 }
-            } else if let Some((session, split)) = neural {
+            } else if let (Some(session), Some(split)) = (neural, standalone) {
                 composer.record_scene(cmd, planes, picture.image, image.view, picture.extent, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
                 session.record(cmd, picture.image, title_frame);
                 composer.record_over_scene(cmd, (picture.image, image.view), picture.extent, &split, overlays)

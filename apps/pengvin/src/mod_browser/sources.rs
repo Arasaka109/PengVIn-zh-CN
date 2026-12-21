@@ -1284,7 +1284,7 @@ mod tests {
         ] {
             let listed = write(&format!("library = 'libthing.so'\nabi = '{abi}'\n{extra}"));
             if let Some(reason) = refusal {
-                let why = listed.err().expect("offered an incompatible mod");
+                let why = listed.expect_err("offered an incompatible mod");
                 assert!(format!("{why:#}").contains(reason), "abi {abi} {extra}: {why:#}");
             } else {
                 assert_eq!(listed.unwrap().mods.len(), 1, "abi {abi}");

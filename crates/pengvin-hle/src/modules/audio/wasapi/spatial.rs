@@ -1187,7 +1187,7 @@ mod tests {
         // answer.
         unsafe {
             assert_eq!(
-                ((*(*enumerator).vtable).GetDefaultAudioEndpoint)(
+                ((*enumerator).vtable.GetDefaultAudioEndpoint)(
                     enumerator,
                     E_RENDER,
                     0,
@@ -1195,14 +1195,14 @@ mod tests {
                 ),
                 S_OK
             );
-            ((*(*enumerator).vtable).Release)(enumerator);
+            ((*enumerator).vtable.Release)(enumerator);
         }
         let device = device.cast::<IMMDevice>();
         let mut client = ptr::null_mut();
         // SAFETY: `device` is the live endpoint `GetDefaultAudioEndpoint` gave; `client` is room
         // for it.
         let hr = unsafe {
-            ((*(*device).vtable).Activate)(
+            ((*device).vtable.Activate)(
                 device,
                 &IID_ISPATIAL_AUDIO_CLIENT,
                 0x17,
@@ -1465,7 +1465,7 @@ mod tests {
         assert_eq!((scalls.Reset)(stream), S_OK);
         // SAFETY: `clock` is the live `IAudioClock` `GetService` just gave; released once.
         unsafe {
-            ((*(*clock.cast::<IAudioClock>()).vtable).Release)(clock.cast());
+            ((*clock.cast::<IAudioClock>()).vtable.Release)(clock.cast());
         }
         assert_eq!((ocalls.Release)(left), 0);
         assert_eq!((ocalls.Release)(right), 0);
@@ -1474,7 +1474,7 @@ mod tests {
         assert_eq!((calls.Release)(client), 0);
         assert_eq!(pengvin_win32::sync::CloseHandle(event), 1);
         // SAFETY: `device` is the live endpoint from `spatial_client`; released once.
-        unsafe { ((*(*device).vtable).Release)(device) };
+        unsafe { ((*device).vtable.Release)(device) };
     }
 
 }

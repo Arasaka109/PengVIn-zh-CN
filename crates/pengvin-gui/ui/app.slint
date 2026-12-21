@@ -43,7 +43,7 @@ export struct UpdateProgress { stage: UpdateStage, detail: string, count: string
 export enum Mark { ok, problem, note }
 export enum CheckAction { none, choose-game, setup, settings, bindings, lanes }
 export enum StepState { done, needed, optional, skipped, running, failed }
-export enum Component { mesa, fsr4, fsr-mfg, ray-regeneration, dlss, dlssg, xess, xefg, apex-nr }
+export enum Component { mesa, fsr4, fsr-mfg, ray-regeneration, dlss, dlssg, xess, xefg, apex-nr, dlssnr }
 export enum SettingKind { toggle, choice, text, path, bindings, slider }
 
 export struct ProfileItem { name: string, colour: color, active: bool, overrides: int }
@@ -2397,8 +2397,8 @@ component StepRow inherits Rectangle {
         }
         VerticalLayout { alignment: center;
             Action {
-                label: root.item.state == StepState.done ? "Check files" : root.item.state == StepState.failed ? "Retry" : "Install";
-                icon: root.item.state == StepState.failed ? "refresh" : "download";
+                label: root.item.component == Component.dlssnr ? "Choose model…" : root.item.state == StepState.done ? "Check files" : root.item.state == StepState.failed ? "Retry" : "Install";
+                icon: root.item.component == Component.dlssnr ? "folder" : root.item.state == StepState.failed ? "refresh" : "download";
                 enabled: App.free; activate => { App.setup(root.item.component); }
             }
         }
@@ -2984,6 +2984,7 @@ component WelcomeComponent inherits Rectangle {
         : root.item.component == Component.dlss ? "NVIDIA's upscaler, for GeForce RTX cards."
         : root.item.component == Component.dlssg ? "NVIDIA's frame generation, for GeForce RTX 40 cards and newer."
         : root.item.component == Component.xess ? "Intel's upscaler, for most recent cards."
+        : root.item.component == Component.dlssnr ? (root.running || root.item.state == StepState.failed ? "Refines detail on Radeon RX 9000 cards." : root.item.meta)
         : root.item.component == Component.xefg ? "Intel's frame generation."
         : "Frame generation for any card, in beta.";
     property <bool> running: root.item.state == StepState.running;
@@ -3008,8 +3009,8 @@ component WelcomeComponent inherits Rectangle {
             }
             VerticalLayout { alignment: center;
                 Action {
-                    label: root.done ? "Installed" : root.item.state == StepState.failed ? "Retry" : "Install";
-                    icon: root.done ? "check" : root.item.state == StepState.failed ? "refresh" : "download";
+                    label: root.done ? "Installed" : root.item.component == Component.dlssnr ? "Choose model…" : root.item.state == StepState.failed ? "Retry" : "Install";
+                    icon: root.done ? "check" : root.item.component == Component.dlssnr ? "folder" : root.item.state == StepState.failed ? "refresh" : "download";
                     kind: root.amd-driver && !root.done ? ActionKind.primary : ActionKind.secondary;
                     enabled: App.free && !root.done; activate => { App.setup(root.item.component); }
                 }

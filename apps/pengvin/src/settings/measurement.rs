@@ -192,7 +192,7 @@ impl Settings {
                 && !(entry.key == "display.frame_warp" && !settings.display.frame_warp)
                 && !(entry.key == "display.frame_generation_guard" && !settings.display.frame_generation_guard)
                 && !(entry.key == "display.hud_placement" && settings.display.hud_placement == HudPlacement::Edges)
-                && !(entry.key == "display.neural_rendering" && !settings.display.neural_rendering)
+                && !(entry.key.starts_with("display.neural_") && !settings.display.neural_rendering)
                 && !(entry.key == "display.colour_filter" && !settings.display.colour_filter)
                 && !(legacy
                     && (entry.diagnostic

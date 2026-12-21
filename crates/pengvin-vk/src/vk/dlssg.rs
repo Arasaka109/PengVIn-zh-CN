@@ -812,7 +812,7 @@ fn copy(ctx: &VkContext, cmd: VkCommandBuffer, from: VkImage, to: VkImage, aspec
 }
 
 /// A same-size blit, which also swaps channel order (the swapchain's BGRA against the library's RGBA).
-fn blit(ctx: &VkContext, cmd: VkCommandBuffer, (from, from_layout): (VkImage, VkImageLayout), (to, to_layout): (VkImage, VkImageLayout), size: [u32; 2]) {
+pub(super) fn blit(ctx: &VkContext, cmd: VkCommandBuffer, (from, from_layout): (VkImage, VkImageLayout), (to, to_layout): (VkImage, VkImageLayout), size: [u32; 2]) {
     blit_images(ctx, cmd, (from, from_layout, size), (to, to_layout, size), VK_FILTER_NEAREST);
 }
 

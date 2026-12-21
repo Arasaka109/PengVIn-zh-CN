@@ -11,6 +11,7 @@ mod mods;
 pub(crate) use mods::keep_one_kerosene;
 #[cfg(test)]
 pub(crate) use mods::kerosene_test_library;
+mod neural;
 mod notices;
 mod photos;
 mod privacy;
@@ -74,10 +75,32 @@ pub struct Args {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Setup {
+    Component(Step),
+    Dlssnr,
+}
+
+impl Setup {
+    fn title(self) -> &'static str {
+        match self {
+            Self::Component(step) => step.title(),
+            Self::Dlssnr => "Neural rendering (DLSSNR-AMD)",
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Component(step) => step.name(),
+            Self::Dlssnr => "--dlssnr-model",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Activity {
     Idle,
     Playing,
-    SettingUp(Step),
+    SettingUp(Setup),
     Updating,
     Benchmarking(BenchmarkMode),
 }
@@ -91,7 +114,7 @@ enum Opened {
 
 enum Done {
     Played,
-    SetUp(Step, Result<(), Failure>),
+    SetUp(Setup, Result<(), Failure>),
     Updated(Result<Updated, Failure>),
     Benchmarked(Result<ExitCode, String>),
     Panicked,
@@ -134,7 +157,7 @@ struct State {
     output: Output,
     progress: f32,
     shaders: shaders::Preparation,
-    failed: Option<(Step, Failure)>,
+    failed: Option<(Setup, Failure)>,
     group: String,
     diagnostics: bool,
     /// The Settings search; while it holds a word, Settings lists the matching rows of every group.
@@ -151,6 +174,7 @@ struct State {
     log_view: Option<(Opened, String, usize)>,
     notices: Notices,
     preferences: Preferences,
+    neural: Option<Arc<neural::Check>>,
     /// The cards Play can run on, best first, and the one picked.
     gpus: Vec<Adapter>,
     gpu: usize,
@@ -655,21 +679,25 @@ impl App {
             self.app().set_steps_installed(0);
             return self.app().set_steps(view::model(Vec::new()));
         };
-        let steps = loaded
-            .components
-            .iter()
-            .map(|status| {
-                let mut step = view::step(status);
-                if state.activity == Activity::SettingUp(status.step) {
-                    step.state = StepState::Running;
-                    step.meta = self.app().get_job();
-                    step.progress = state.progress;
-                } else if let Some((_, why)) = state.failed.as_ref().filter(|(failed, _)| *failed == status.step) {
-                    view::setup_failure(&mut step, why);
-                }
-                step
-            })
-            .collect::<Vec<_>>();
+        let root = loaded.resolved.settings.paths.dlssnr();
+        let show_neural = loaded.neural_installed || neural::candidate(loaded, state.gpus.get(state.gpu));
+        let mut steps = Vec::new();
+        let mut add = |setup, mut step: pengvin_gui::StepItem| {
+            if state.activity == Activity::SettingUp(setup) {
+                step.state = StepState::Running;
+                step.meta = self.app().get_job();
+                step.progress = state.progress;
+            } else if let Some((_, why)) = state.failed.as_ref().filter(|(failed, _)| *failed == setup) {
+                view::setup_failure(&mut step, why);
+            }
+            steps.push(step);
+        };
+        for status in &loaded.components {
+            add(Setup::Component(status.step), view::step(status));
+            if status.step == Step::RayRegeneration && show_neural {
+                add(Setup::Dlssnr, view::neural_step(&root));
+            }
+        }
         let installed = steps.iter().filter(|step| step.state == StepState::Done).count();
         self.app().set_steps_installed(installed as i32);
         self.app().set_steps(view::model(steps));
@@ -678,6 +706,7 @@ impl App {
     fn fill_settings(&self) {
         let app = self.app();
         let mut state = self.state.borrow_mut();
+        let state = &mut *state;
         let Some(snapshot) = &state.snapshot else { return };
         let groups = snapshot.groups(state.diagnostics);
         let group = if groups.contains(&state.group.as_str()) {
@@ -691,18 +720,17 @@ impl App {
             snapshot.reset(&group).iter().any(|key| loaded.resettable.contains(key))
         }));
         let diagnostics = state.diagnostics;
-        // Play chooses the driver from the picked card, overriding the saved driver.
-        let neural_supported = snapshot.loaded.as_ref().is_ok_and(|loaded| {
-            use pengvin_gpu::vk::host::{MenuFacts, Rdna};
-            state.gpus.get(state.gpu).map_or(loaded.neural_supported, |card| {
-                card.vendor == run::driver::AMD
-                    && MenuFacts::resolve(card.vendor, card.device, &card.name).rdna == Rdna::Rdna4
-            })
+        let (neural_visible, neural_issue) = snapshot.loaded.as_ref().map_or((false, None), |loaded| {
+            neural::Check::status(&mut state.neural, loaded, state.gpus.get(state.gpu))
         });
         let entries = snapshot.loaded.iter().flat_map(|loaded| {
-            let show_neural = neural_supported || loaded.resolved.settings.display.neural_rendering
+            let show_neural = neural_visible || loaded.resolved.settings.display.neural_rendering
                 || loaded.resettable.contains(shared::NEURAL_RENDERING);
-            loaded.entries.iter().filter(move |entry| show_neural || entry.key != shared::NEURAL_RENDERING)
+            loaded.entries.iter().filter(move |entry| match entry.key.as_str() {
+                shared::NEURAL_RENDERING => show_neural,
+                key if key.starts_with("display.neural_") => neural_visible && neural_issue.is_none(),
+                _ => true,
+            })
         }).filter(|entry| diagnostics || !entry.diagnostic);
         let monitors = state.monitors.clone();
         let current_monitor = self.ui.window().with_winit_window(|window| {
@@ -735,11 +763,10 @@ impl App {
                         != pengvin_game::pad_effects::LightBarLevel::Custom,
                     "input.mouse_tune" | "input.mouse_sensitivity" | "input.mouse_aim_sensitivity" => !loaded.resolved.settings.input.keyboard_mouse,
                     shared::NEURAL_RENDERING => {
-                        let issue = view::neural_rendering_issue(&loaded.resolved.settings, neural_supported);
-                        if let Some(reason) = issue {
+                        if let Some(reason) = neural_issue {
                             item.help = s(reason);
                         }
-                        !display.neural_rendering && issue.is_some()
+                        !display.neural_rendering && neural_issue.is_some()
                     }
                     "display.frame_generation" => display.fidelityfx().preset().is_none()
                         && display.frame_generation == crate::settings::FrameGeneration::Off,
@@ -1288,6 +1315,12 @@ impl App {
 
     fn start_job(&self, activity: Activity, restore: Option<String>, flags: Vec<settings::Flag>) {
         if !self.flush_quick(false) { return; }
+        let model = if activity == Activity::SettingUp(Setup::Dlssnr) {
+            let Some(file) = pengvin_gui::pick_file("Choose nvngx_dlssnr.dll or its ZIP") else { return };
+            Some(file)
+        } else {
+            None
+        };
         let (profile, gpu, config) = {
             let mut state = self.state.borrow_mut();
             if !self.app().get_free() || state.activity != Activity::Idle || self.app().get_restart_offered() && activity == Activity::Updating {
@@ -1353,7 +1386,10 @@ impl App {
                     };
                     let result = asked
                         .resolve()
-                        .and_then(|resolved| setup::install(&resolved, &[step], "pengvin gui", &reporter));
+                        .and_then(|resolved| match step {
+                            Setup::Component(step) => setup::install(&resolved, &[step], "pengvin gui", &reporter),
+                            Setup::Dlssnr => setup::install_model(&resolved, model.as_deref().expect("model chosen"), &reporter),
+                        });
                     Done::SetUp(step, result)
                 });
             }
@@ -1520,7 +1556,10 @@ impl App {
             state.progress = 0.0;
             match done {
                 Done::Played => {}
-                Done::SetUp(step, Ok(())) => self.desk.borrow_mut().mended(Some(step)),
+                Done::SetUp(step, Ok(())) => {
+                    state.neural = None;
+                    self.desk.borrow_mut().mended(Some(step));
+                }
                 Done::SetUp(_, Err(_)) if stopped => state.output.line("cancelled"),
                 Done::SetUp(step, Err(failure)) => {
                     let trouble = reports::Trouble::new(
@@ -2375,15 +2414,16 @@ impl App {
         let me = self.clone();
         app.on_setup(move |component| {
             me.start(Activity::SettingUp(match component {
-                Component::Mesa => Step::Mesa,
-                Component::Fsr4 => Step::Fsr4,
-                Component::FsrMfg => Step::FsrMfg,
-                Component::RayRegeneration => Step::RayRegeneration,
-                Component::Dlss => Step::Dlss,
-                Component::Dlssg => Step::Dlssg,
-                Component::Xess => Step::Xess,
-                Component::Xefg => Step::Xefg,
-                Component::ApexNr => Step::ApexNr,
+                Component::Mesa => Setup::Component(Step::Mesa),
+                Component::Fsr4 => Setup::Component(Step::Fsr4),
+                Component::FsrMfg => Setup::Component(Step::FsrMfg),
+                Component::RayRegeneration => Setup::Component(Step::RayRegeneration),
+                Component::Dlss => Setup::Component(Step::Dlss),
+                Component::Dlssg => Setup::Component(Step::Dlssg),
+                Component::Xess => Setup::Component(Step::Xess),
+                Component::Xefg => Setup::Component(Step::Xefg),
+                Component::ApexNr => Setup::Component(Step::ApexNr),
+                Component::Dlssnr => Setup::Dlssnr,
             }));
         });
         let me = self.clone();
@@ -3128,6 +3168,7 @@ fn assemble(ui: AppWindow, preferences: Preferences, config: Option<PathBuf>, pr
             log_view: None,
             notices,
             preferences,
+            neural: None,
             gpus: Vec::new(),
             gpu: 0,
             closing: false,
@@ -3544,6 +3585,104 @@ mod tests {
     }
 
     #[test]
+    fn neural_setup_unlocks_tuning_without_overwriting_inherited_choices() {
+        use pengvin_gpu::vk::dlssnr;
+        let deps = tempfile::tempdir().unwrap();
+        let root = deps.path().join(format!("dlssnr-{}", dlssnr::RELEASE));
+        let config = format!(
+            "[paths]\ndeps = {:?}\n[display]\nneural_rendering = true\nneural_style = 'natural'\n[profile.a.display]\nhdr = true\nframe_generation = 'xefg'\nframe_generation_frames = 3\nupscaler = 'fsr4'\n",
+            deps.path(),
+        );
+        let (_surface, _folder, file, app) = settings_window(&config, Some("a"), "Graphics");
+        app.state.borrow_mut().gpus = vec![Adapter {
+            vendor: 0x1002, device: 0x7550, name: String::new(), integrated: false, local_vram_mib: 0, preference: 0,
+        }];
+        let visible = |key: &str| app.settings.iter().any(|row| row.key == key);
+        let stage = || {
+            refreshed(&app, &file);
+            app.fill_steps();
+            app.app().get_steps().iter().find(|row| row.component == Component::Dlssnr).unwrap().state
+        };
+        assert_eq!(stage(), StepState::Optional);
+        assert!(!visible(shared::NEURAL_STYLE));
+
+        // A pre-controls adapter still works, but cannot apply a style.
+        let data = root.join("dlssnr-amd");
+        std::fs::create_dir_all(data.join("shaders/temporal")).unwrap();
+        std::fs::write(root.join(dlssnr::LIBRARY), []).unwrap();
+        std::fs::File::create(data.join(dlssnr::MODEL_SILVER)).unwrap().set_len(147_756_560).unwrap();
+        assert_eq!(stage(), StepState::Needed);
+        assert!(!visible(shared::NEURAL_STYLE));
+        std::fs::write(root.join(dlssnr::BUILD_STAMP), "current").unwrap();
+        assert_eq!(stage(), StepState::Done);
+        assert!(!visible(shared::NEURAL_GRADE_ACCELERATION));
+        assert!(!item(&app, shared::NEURAL_RENDERING).unavailable);
+        app.state.borrow().neural.as_ref().unwrap().supported.set(true).unwrap();
+        app.fill_settings();
+        assert!(!visible(shared::NEURAL_MODEL));
+        assert!(visible(shared::NEURAL_GRADE_ACCELERATION));
+        assert!(!visible(shared::NEURAL_SKIN_STRUCTURE));
+
+        std::fs::File::create(data.join(dlssnr::MODEL_SMALL)).unwrap().set_len(113_917_248).unwrap();
+        app.app().invoke_set_switch(shared::NEURAL_SKIN_LINKED.into(), false);
+        refreshed(&app, &file);
+        assert!(visible(shared::NEURAL_MODEL));
+        assert!(!item(&app, shared::NEURAL_INTENSITY).unavailable);
+        assert_eq!(written(&file, Some("a"), shared::FRAME_GENERATION), Some("xefg".into()));
+        let detail = shared::NEURAL_SKIN_STRUCTURE;
+        let half = choices(&item(&app, detail)).iter().position(|choice| choice == "50%").unwrap();
+        app.choose(detail, half);
+        refreshed(&app, &file);
+        app.choose(shared::NEURAL_STYLE, 0);
+        refreshed(&app, &file);
+        assert!(!visible(shared::NEURAL_STYLE_GRADE));
+        assert!(!visible(shared::NEURAL_GRADE_ACCELERATION));
+        assert_eq!(written(&file, Some("a"), detail), Some(0.5.into()));
+        assert_eq!(written(&file, None, shared::NEURAL_STYLE), Some("natural".into()));
+        app.app().invoke_set_switch("display.hdr".into(), false);
+        refreshed(&app, &file);
+        assert_eq!(written(&file, Some("a"), "display.hdr"), Some(false.into()));
+        assert_eq!(written(&file, Some("a"), shared::FRAME_GENERATION), Some("xefg".into()));
+        assert!(!item(&app, shared::NEURAL_INTENSITY).unavailable);
+        app.app().invoke_set_switch(shared::NEURAL_AUTOMATIC_MASK.into(), false);
+        refreshed(&app, &file);
+        assert!(!visible(detail) && !visible(shared::NEURAL_SKIN_LINKED));
+        assert_eq!(written(&file, Some("a"), detail), Some(0.5.into()));
+    }
+
+    #[test]
+    fn neural_rendering_only_accepts_a_positive_probe_for_the_picked_card() {
+        let (_surface, _folder, _file, app) = settings_window("", None, "Graphics");
+        let key = shared::NEURAL_RENDERING;
+        {
+            let mut state = app.state.borrow_mut();
+            let loaded = state.snapshot.as_mut().unwrap().loaded.as_mut().unwrap();
+            loaded.neural_installed = true;
+            loaded.driver.family = crate::settings::Family::Nvidia;
+            state.gpus = [0x7550, 0x7590].map(|device| Adapter {
+                vendor: 0x1002, device, name: String::new(), integrated: false, local_vram_mib: 0, preference: 0,
+            }).into();
+        }
+        let pick = |index| {
+            app.state.borrow_mut().gpu = index;
+            app.fill_settings();
+            app.state.borrow().neural.clone().unwrap()
+        };
+        let first = pick(0);
+        assert!(item(&app, key).unavailable);
+        let second = pick(1);
+        first.supported.set(true).unwrap();
+        app.fill_settings();
+        assert!(item(&app, key).unavailable, "late result for the previous card");
+        second.supported.set(false).unwrap();
+        app.fill_settings();
+        assert!(item(&app, key).unavailable);
+        pick(0).supported.set(true).unwrap();
+        app.fill_settings();
+        assert!(!item(&app, key).unavailable);
+    }
+
+    #[test]
     fn neural_rendering_follows_the_card_picked_for_play() {
         let (_surface, _folder, _file, app) = settings_window("", None, "Graphics");
         let card = |vendor, device| Adapter {
@@ -3558,6 +3697,7 @@ mod tests {
             app.state.borrow_mut().gpu = gpu;
             app.fill_settings();
             assert_eq!(app.settings.iter().any(|row| row.key == shared::NEURAL_RENDERING), supported);
+            assert_eq!(app.settings.iter().any(|row| row.section == "Neural rendering"), supported);
         }
     }
 
@@ -3909,6 +4049,10 @@ mod tests {
     fn graphics_rows_show_what_the_open_layer_leaves_and_when_it_applies() {
         let (_surface, _folder, _file, app) = settings_window(LAYERS, Some("p"), "Graphics");
 
+        // Keep the section list independent of the test host's graphics card.
+        app.state.borrow_mut().snapshot.as_mut().unwrap().loaded.as_mut().unwrap().neural_candidate = true;
+        app.fill_settings();
+
         // Inherited from the base file: the first entry is picked, and the value in effect is warned about.
         let inherited = item(&app, "graphics.local_shadow_quality");
         assert_eq!(inherited.kind, pengvin_gui::SettingKind::Choice);
@@ -3927,7 +4071,7 @@ mod tests {
 
         let mut sections: Vec<String> = app.settings.iter().map(|item| item.section.to_string()).collect();
         sections.dedup();
-        let mut expected = vec!["Preset", "Upscaling", "Frame generation", "Ray tracing", "Detail", "Effects", "Advanced"];
+        let mut expected = vec!["Preset", "Upscaling", "Neural rendering", "Frame generation", "Ray tracing", "Detail", "Effects", "Advanced"];
         expected.extend(graphics_ui::GROUPS[1..].iter().map(|group| group.title));
         assert_eq!(sections, expected);
         let listed: Vec<String> = app.settings.iter().map(|item| item.key.to_string()).filter(|key| key.starts_with("graphics.")).collect();

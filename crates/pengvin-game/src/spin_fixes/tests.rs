@@ -276,7 +276,7 @@ fn the_lcm_is_the_titles_without_a_div() {
 fn alignment_matches_the_titles_leaves() {
     let up = |off: u64, delta: u64, a: u64| {
         let r9 = delta.wrapping_add(off);
-        if r9 % a == 0 { off } else { a.wrapping_add(off).wrapping_sub(1).wrapping_sub(a.wrapping_add(r9).wrapping_sub(1) % a) }
+        if r9.is_multiple_of(a) { off } else { a.wrapping_add(off).wrapping_sub(1).wrapping_sub(a.wrapping_add(r9).wrapping_sub(1) % a) }
     };
     for a in [0x10u64, 0x30, 0x60, 0x100, 7] {
         for off in (0..5000u64).step_by(37) {

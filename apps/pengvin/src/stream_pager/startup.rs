@@ -366,7 +366,33 @@ const RECLAIM_TICKS: u32 = 5;
 const RECLAIM_PER_HOLD: usize = 8;
 const RECLAIM_PER_TICK: usize = 64;
 
+fn reclaim_vram_now() -> bool {
+    let Some(runtime) = RUNTIME.get() else {
+        return false;
+    };
+    let mut reclaimed = 0usize;
+    loop {
+        let unbound = match runtime.owner.try_lock() {
+            Ok(mut guard) => match guard.as_mut() {
+                Some(owner) => owner
+                    .pager
+                    .host_mut()
+                    .reclaim_vram(std::time::Instant::now(), RECLAIM_PER_HOLD, Pressure::Drain),
+                None => break,
+            },
+            Err(_) => break,
+        };
+        reclaimed += unbound;
+        if unbound < RECLAIM_PER_HOLD {
+            break;
+        }
+    }
+    let freed = pager_vram::release_free_slabs(0, usize::MAX);
+    reclaimed > 0 || freed > 0
+}
+
 fn start_vram_reclaimer(runtime: &'static Runtime, pager_card: bool) {
+    pengvin_gpu::um::set_vram_reclaimer(reclaim_vram_now);
     let spawned = std::thread::Builder::new()
         .name("pengvin-pager-reclaim".into())
         .spawn(move || {

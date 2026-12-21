@@ -160,10 +160,8 @@ menu_text! {
     H_DIS_NEED_FSR = 0x5056_0705, c"Requires AMD FSR.";
     H_DIS_NEED_MBLUR = 0x5056_0708, c"Requires Motion Blur.";
     H_DIS_BUILTIN_FIXED = 0x5056_0709, c"Requires upscaling.";
-    H_DIS_NR_SETUP = 0x5056_0720, c"Install the DLSSNR-AMD model and restart.";
+    H_DIS_NR_SETUP = 0x5056_0720, c"Choose a model in Graphics Components and restart.";
     H_DIS_NR_GPU = 0x5056_0721, c"Requires an AMD Radeon RX 9000 card on RADV.";
-    H_DIS_NR_HDR = 0x5056_0722, c"Switch to SDR and restart.";
-    H_DIS_NR_FG = 0x5056_0723, c"Turn off Frame Generation.";
     H_DIS_FG_OFF = 0x5056_070a, c"Requires Frame Generation.";
     H_DIS_FSR3_2X_ONLY = 0x5056_070b, c"This provider adds one frame per rendered frame.";
     H_DIS_UPS_OFF = 0x5056_070c, c"Requires upscaling.";

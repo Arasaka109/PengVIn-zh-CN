@@ -581,6 +581,48 @@ fn srgb_light(rgb: [u8; 3]) -> [f32; 3] {
 }
 
 #[test]
+fn the_neural_hdr_round_trip_keeps_pq_detail_and_draws_the_hud_in_linear_light() {
+    use crate::vk::dlssg::{COLOUR, barrier, image_barrier};
+    use crate::vk::dlssnr::Conversion;
+
+    let ctx = VkContext::global().unwrap();
+    let runner = Runner::new(ctx).unwrap();
+    let composer = Composer::new(ctx, VK_FORMAT_A2B10G10R10_UNORM_PACK32, Output::Hdr10).unwrap();
+    let extent = VkExtent2D { width: W, height: H };
+    let conversion = Conversion::new(ctx, extent).unwrap();
+    let codes = |x: u32| [x * 8, 1023 - x * 8, x * 5];
+    let scene = pq_columns(ctx, &runner, codes);
+    let hud = upload(ctx, &runner, NativeImageDesc::tex2d(28, W, H, 1), &[112u8, 88, 52, 255].repeat((W * H) as usize));
+    let planes = [
+        Plane { image: &scene, space: Space::Pq, source: None, placement: None, key: None },
+        Plane { image: &hud, space: Space::Srgb, source: None, placement: Some([0.75, 0.0, 1.0, 1.0]), key: None },
+    ];
+    let mut over = composer.split(&planes, extent, false).unwrap();
+    composer.cache_layer(&mut over, extent, true).unwrap();
+    let draw = |with_hud| runner.canvas(&[24], None, W, H).unwrap().capture(|cmd, image, view, extent| {
+        let present = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+        composer.record_scene(cmd, &planes, image, view, extent, present);
+        // An unchanged model input must not quantize the 10-bit scene, even outside Rec. 709.
+        conversion.prepare(cmd, image);
+        conversion.finish(cmd, image, true);
+        if with_hud {
+            composer.record_over_scene(cmd, (image, view), extent, &over, Overlays::default());
+        }
+        barrier(ctx, cmd, &[image_barrier(image, COLOUR, present, READ)]);
+    });
+    let input = draw(false);
+    for x in 0..W {
+        assert_eq!(rgb10(&input, x), codes(x), "frame generation input at {x}");
+    }
+    let shown = draw(true);
+    let expected = hdr10_codes(srgb_light([112, 88, 52]));
+    for x in [W / 2, W * 7 / 8] {
+        let want = if x == W / 2 { codes(x) } else { expected };
+        assert!(rgb10(&shown, x).iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 2), "shown at {x}");
+    }
+}
+
+#[test]
 fn the_colour_filter_corrects_an_hdr10_scene_on_every_path_and_leaves_the_hud_alone() {
     use std::sync::atomic::{AtomicBool, Ordering};
 

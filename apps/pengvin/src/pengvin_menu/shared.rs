@@ -13,32 +13,13 @@ use pengvin_game::resolution::{Fsr4Preset, Output, Upscaler, common_sizes};
 pub(crate) enum NeuralIssue {
     Gpu,
     Model,
-    Hdr,
-    Generation,
 }
 
-pub(crate) fn neural_issue(supported: bool, installed: bool, hdr: bool, generation: bool) -> Option<NeuralIssue> {
-    match (supported, installed, hdr, generation) {
-        (false, _, _, _) => Some(NeuralIssue::Gpu),
-        (_, false, _, _) => Some(NeuralIssue::Model),
-        (_, _, true, _) => Some(NeuralIssue::Hdr),
-        (_, _, _, true) => Some(NeuralIssue::Generation),
-        _ => None,
-    }
-}
-
-#[test]
-fn neural_rendering_checks_hardware_before_setup_and_output() {
-    use NeuralIssue::*;
-    for (gpu, model, hdr, generation, expected) in [
-        (false, false, true, true, Some(Gpu)),
-        (false, true, false, false, Some(Gpu)),
-        (true, false, true, true, Some(Model)),
-        (true, true, true, true, Some(Hdr)),
-        (true, true, false, true, Some(Generation)),
-        (true, true, false, false, None),
-    ] {
-        assert_eq!(neural_issue(gpu, model, hdr, generation), expected);
+pub(crate) fn neural_issue(supported: bool, installed: bool) -> Option<NeuralIssue> {
+    match (supported, installed) {
+        (false, _) => Some(NeuralIssue::Gpu),
+        (true, false) => Some(NeuralIssue::Model),
+        (true, true) => None,
     }
 }
 
@@ -65,6 +46,20 @@ keys! {
     UPSCALER = "display.upscaler";
     UPSCALER_QUALITY = "display.upscaler_quality";
     NEURAL_RENDERING = "display.neural_rendering";
+    NEURAL_MODEL = "display.neural_model";
+    NEURAL_STYLE = "display.neural_style";
+    NEURAL_INTENSITY = "display.neural_intensity";
+    NEURAL_LOCAL_TONE = "display.neural_local_tone";
+    NEURAL_LOCAL_STRUCTURE = "display.neural_local_structure";
+    NEURAL_AUTOMATIC_MASK = "display.neural_automatic_mask";
+    NEURAL_SKIN_LINKED = "display.neural_skin_linked";
+    NEURAL_SKIN_STRUCTURE = "display.neural_skin_structure";
+    NEURAL_SEED_FIXED = "display.neural_seed_fixed";
+    NEURAL_PRE_HISTORY = "display.neural_pre_history";
+    NEURAL_HISTORY_STRENGTH = "display.neural_history_strength";
+    NEURAL_STYLE_GRADE = "display.neural_style_grade";
+    NEURAL_GRADE_ACCELERATION = "display.neural_grade_acceleration";
+    NEURAL_HISTORY_F16 = "display.neural_history_f16";
     FSR4_MODEL = "display.fsr4_model";
     FSR_SHARPNESS = "display.fsr_sharpness";
     FRAME_GENERATION = crate::settings::FrameGeneration::KEY;

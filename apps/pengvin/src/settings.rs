@@ -152,6 +152,9 @@ pengvin_core::section! {
         #[title = "Skip videos"]
         #[help = "Skipping more than the intro can leave TVs blank."]
         pub skip_bink: SkipBink = SkipBink::Intro,
+        #[title = "Skip Press Play"]
+        #[help = "Starts the title automatically when the window has focus."]
+        pub skip_press_play: bool = false,
         #[title = "All add-ons"]
         #[help = "Every add-on reads as owned. Off, none does."]
         pub add_ons: bool = true,
@@ -253,9 +256,51 @@ pengvin_core::section! {
         #[title = "Upscaler quality"]
         #[help = "Lower is faster but blurrier."]
         pub upscaler_quality: Fsr4Preset = Fsr4Preset::Quality,
-        #[title = "Neural rendering (DLSSNR-AMD)"]
+        #[title = "DLSSNR-AMD"]
         #[help = "Refines fine detail at the cost of GPU time."]
         pub neural_rendering: bool = false,
+        #[title = "Model"]
+        #[help = "Changes the neural rendering model on the next launch."]
+        pub neural_model: NeuralModel = NeuralModel::Small,
+        #[title = "Style"]
+        #[help = "Changes the colour and contrast of the picture."]
+        pub neural_style: NeuralStyle = NeuralStyle::Standard,
+        #[title = "Style grading"]
+        #[help = "Applies the selected style's colour grade."]
+        pub neural_style_grade: bool = true,
+        #[title = "Accelerated grading"]
+        #[help = "Reduces the cost of colour grading."]
+        pub neural_grade_acceleration: bool = true,
+        #[title = "Intensity"]
+        #[help = "Higher values make the effect stronger."]
+        pub neural_intensity: NeuralStrength = NeuralStrength::default(),
+        #[title = "Local tone"]
+        #[help = "Adjusts the contrast between nearby light and dark areas."]
+        pub neural_local_tone: NeuralStrength = NeuralStrength::default(),
+        #[title = "Local detail"]
+        #[help = "Adjusts the definition of fine textures."]
+        pub neural_local_structure: NeuralStrength = NeuralStrength::default(),
+        #[title = "Detect skin"]
+        #[help = "Lets you adjust skin detail separately."]
+        pub neural_automatic_mask: bool = true,
+        #[title = "Match local detail"]
+        #[help = "Keeps skin detail at the same strength as other textures."]
+        pub neural_skin_linked: bool = true,
+        #[title = "Skin detail"]
+        #[help = "Lower values soften skin textures."]
+        pub neural_skin_structure: NeuralStrength = NeuralStrength::default(),
+        #[title = "Fixed noise pattern"]
+        #[help = "Keeps the grain pattern steady across frames."]
+        pub neural_seed_fixed: bool = false,
+        #[title = "Input history"]
+        #[help = "Uses previous frames to stabilise detail."]
+        pub neural_pre_history: bool = true,
+        #[title = "16-bit history"]
+        #[help = "Uses less video memory for previous frames."]
+        pub neural_history_f16: bool = true,
+        #[title = "Frame blending"]
+        #[help = "Higher values reduce flicker but can leave trails in motion."]
+        pub neural_history_strength: NeuralHistory = NeuralHistory::default(),
         #[title = "FSR 4 model"]
         #[help = "Auto runs AMD's choice for the card. INT8 and Lite cost less on cards without FP8."]
         pub fsr4_model: pengvin_hle::modules::fidelityfx::models::Fsr4Model = pengvin_hle::modules::fidelityfx::models::Fsr4Model::Auto,
@@ -447,6 +492,37 @@ macro_rules! menu_choice {
 }
 
 menu_choice! {
+    #[derive(Deserialize)]
+    NeuralModel("display.neural_model", rows) {
+        Small: "small_fp8" => "Small FP8",
+        Silver: "silver_aardwold" => "Silver Aardwold",
+    }
+}
+
+menu_choice! {
+    #[derive(Deserialize)]
+    NeuralStyle("display.neural_style", rows) {
+        Standard: "standard" => "Standard",
+        Natural: "natural" => "Natural",
+        Cinematic: "cinematic" => "Cinematic",
+    }
+}
+
+pengvin_core::bounded!(
+    pub struct NeuralStrength(f32) = 1.0,
+    value if (0.0..=2.0).contains(&value),
+    "a strength from 0 to 2",
+    slider 0.0 ..= 2.0 by 0.05
+);
+
+pengvin_core::bounded!(
+    pub struct NeuralHistory(f32) = 1.0,
+    value if (0.0..=1.0).contains(&value),
+    "a history weight from 0 to 1",
+    slider 0.0 ..= 1.0 by 0.05
+);
+
+menu_choice! {
     /// `display.aspect_ratio`: the shape of the output resolutions the pause menu lists, in its rows' order.
     #[derive(Deserialize)]
     AspectRatio("display.aspect_ratio", rows) {
@@ -524,6 +600,24 @@ menu_choice! {
 }
 
 impl Display {
+    fn neural_controls(&self) -> pengvin_gpu::vk::dlssnr::Controls {
+        pengvin_gpu::vk::dlssnr::Controls {
+            style: self.neural_style as u32,
+            style_grade: self.neural_style_grade,
+            grade_acceleration: self.neural_grade_acceleration,
+            intensity: self.neural_intensity.get(),
+            local_tone: self.neural_local_tone.get(),
+            local_structure: self.neural_local_structure.get(),
+            automatic_mask: self.neural_automatic_mask,
+            skin_linked: self.neural_skin_linked,
+            skin_structure: self.neural_skin_structure.get(),
+            seed_fixed: self.neural_seed_fixed,
+            pre_history: self.neural_pre_history,
+            history_f16: self.neural_history_f16,
+            history_strength: self.neural_history_strength.get(),
+        }
+    }
+
     pub fn can_regenerate(&self) -> bool {
         let enabled = match self.ray_tracing {
             RayTracing::On => true,
@@ -2377,7 +2471,12 @@ pub fn install_title(settings: &Settings, decided: &Decided, measurement: bool) 
     pengvin_runtime::settings::install(runtime, title);
     pengvin_game::ultrawide::center_hud(s.display.hud_placement == HudPlacement::Centered);
     pengvin_gpu::settings::install(gpu);
-    pengvin_gpu::vk::dlssnr::configure(s.paths.dlssnr(), s.display.neural_rendering);
+    pengvin_gpu::vk::dlssnr::configure(
+        s.paths.dlssnr(),
+        s.display.neural_rendering,
+        s.display.neural_model == NeuralModel::Silver,
+        s.display.neural_controls(),
+    );
     pengvin_hle::settings::install(pengvin_hle::settings::Settings {
         skip_bink: s.title.skip_bink,
         add_ons: s.title.add_ons,
@@ -2557,6 +2656,26 @@ mod tests {
     fn resolved(text: &str, profile: Option<&str>, flags: &[Flag]) -> Resolved {
         let (_dir, file) = config(text);
         resolve(Some(&file), profile, flags).expect("the config resolves")
+    }
+
+    #[test]
+    fn neural_controls_preserve_upstream_defaults_and_route_independent_profile_values() {
+        use pengvin_gpu::vk::dlssnr::Controls;
+        assert_eq!(Settings::default().display.neural_controls(), Controls::DEFAULT);
+        let display = resolve_text(
+            "[display]\nneural_style = 'cinematic'\nneural_local_tone = 1.25\nneural_history_strength = 0.75\n\
+             [profile.p.display]\nneural_intensity = 2.0\nneural_local_structure = 0.5\nneural_skin_linked = false\n\
+             neural_skin_structure = 0.25\nneural_seed_fixed = true\nneural_pre_history = false\nneural_history_f16 = false\n",
+            Some("p"),
+        );
+        assert_eq!(display.neural_controls(), Controls {
+            style: 2, local_tone: 1.25, history_strength: 0.75, intensity: 2.0, local_structure: 0.5,
+            skin_linked: false, skin_structure: 0.25, seed_fixed: true, pre_history: false, history_f16: false,
+            ..Controls::DEFAULT
+        });
+        for (key, value) in [("neural_intensity", "2.01"), ("neural_skin_structure", "-1.0"), ("neural_history_strength", "1.05")] {
+            assert!(parsed(&format!("display.{key}"), value).is_err(), "{key}");
+        }
     }
 
     #[test]

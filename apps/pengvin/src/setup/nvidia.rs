@@ -13,8 +13,8 @@ use crate::run::driver::{Gpu, gpus};
 use crate::run::failure::{At, Failure};
 use crate::run::{Reporter, child};
 
-const D4R: &str = "https://codeload.github.com/HoppCX/d4r/tar.gz/e57ad1d69ae4d7a1b2b7e138073076c2d82dfe8b";
-const KIT: &str = "https://github.com/countervolts/d4r/releases/download/v0.1.5/d4r-0.1.5-linux.zip";
+const D4R: &str = "https://codeload.github.com/countervolts/d4r/tar.gz/251130e35b25ab23ca7c306470b0bc10dc3ab2b3";
+const KIT: &str = "https://github.com/countervolts/d4r/releases/download/v0.2.0/d4r-0.2.0-linux.zip";
 const PROTON: &str =
     "https://github.com/GloriousEggroll/proton-ge-custom/releases/download/GE-Proton11-3/GE-Proton11-3.tar.gz";
 const NVXRT: &str = "https://codeload.github.com/HoppCX/dlssg-amd/tar.gz/784abb8c43f1d0086690fdb0406feb8958f9b88e";
@@ -196,6 +196,29 @@ pub fn dlss_ready(files: &Files) -> bool {
     files.requested().all(|p| {
         files.native_hint(p).is_some() || (engine(dir, p) && models(dir, p) && receipt_matches(dir))
     })
+}
+
+// A compatible installation can still run offline. Only setup needs to refresh it.
+// Each preset can have been built separately, even though all share one engine.
+const D4R_STAMP: &str = ".pengvin-d4r";
+
+fn d4r_stamp() -> String {
+    tool::sha256(format!("{D4R}\n{KIT}").as_bytes())
+}
+
+fn current_build(dir: &Path) -> bool {
+    fs::read_to_string(dir.join(D4R_STAMP)).is_ok_and(|saved| saved == d4r_stamp())
+}
+
+fn current_variants(dir: &Path, preset: Active) -> bool {
+    preset.variants().iter().all(|name| current_build(&dir.join(name)))
+}
+
+pub(super) fn dlss_current(files: &Files) -> bool {
+    let dir = files.folder();
+    dlss_ready(files) && (files.native_only() || (current_build(dir)
+        && binary(&dir.join(ENGINE))
+        && files.requested().all(|p| files.native_hint(p).is_some() || current_variants(dir, p))))
 }
 
 pub fn cache(dir: &Path) -> PathBuf {
@@ -404,7 +427,7 @@ fn build_models(
     let zip = work.join("kit.zip");
     fetch(
         KIT,
-        "a9c2e455c8eca286cd11bae73061411a2668e9505365b831375331765b4733df",
+        "82cd057afe0f066de3603f4e613eb19c7440b9457cc3275b1a1e26d34e338d26",
         &zip,
         reporter,
     )?;
@@ -433,7 +456,13 @@ fn build_models(
     reporter.installing("Preparing NVIDIA DLSS and NGX…");
     run(
         Command::new("bash")
-            .args(["install.sh", "--no-engine"])
+            .args([
+                "install.sh",
+                "--no-engine",
+                "--no-fg",
+                "--no-fsr-rr",
+                "--no-optipatcher",
+            ])
             .current_dir(work)
             .env("TMPDIR", work),
         reporter,
@@ -547,7 +576,9 @@ fn build_models(
             }
             _ => {
                 let mut cmd = script("compile_m.py");
-                cmd.arg(&capture).arg(stage.join(&name));
+                cmd.arg(&capture)
+                    .arg(stage.join(&name))
+                    .env("M_RELAXED", "1");
                 cmd
             }
         };
@@ -690,6 +721,8 @@ fn build_engine(src: &Path, stage: &Path, reporter: &Reporter) -> Result<(), Fai
         ("dlss.cpp", include_str!("dlss.cpp")),
         ("guides.h", include_str!("guides.h")),
         ("guides.comp", include_str!("guides.comp")),
+        ("engine/capi.h", include_str!("capi.h")),
+        ("engine/capi.cpp", include_str!("capi.cpp")),
     ] {
         fs::write(src.join(name), bytes).at(name)?;
     }
@@ -737,7 +770,7 @@ fn build_engine(src: &Path, stage: &Path, reporter: &Reporter) -> Result<(), Fai
 }
 
 pub fn dlss(files: &Files, reporter: &Reporter) -> Result<(), Failure> {
-    if dlss_ready(files) {
+    if dlss_current(files) {
         reporter.note("DLSS is up to date.");
         return Ok(());
     }
@@ -754,12 +787,14 @@ pub fn dlss(files: &Files, reporter: &Reporter) -> Result<(), Failure> {
             fetch(&file.url, file.sha256, &path, reporter)?;
             fs::rename(&path, dir.join(&file.name)).at(path.display())?;
         }
-        if dlss_ready(files) {
+        if dlss_current(files) {
             return Ok(());
         }
     }
     tool::require("DLSS", BUILD)?;
-    let needed: Vec<_> = files.requested().filter(|&p| files.native_hint(p).is_none() && !models(dir, p)).collect();
+    let needed: Vec<_> = files.requested().filter(|&p| {
+        files.native_hint(p).is_none() && (!current_variants(dir, p) || !models(dir, p))
+    }).collect();
     if !needed.is_empty() {
         requirements(needed.iter().any(|p| !p.ray()))?;
     }
@@ -771,7 +806,7 @@ pub fn dlss(files: &Files, reporter: &Reporter) -> Result<(), Failure> {
     let src = unpack(
         &work,
         D4R,
-        "d7fb70b83a151d9ffcf2d81516fb8c2ae7d70f0943a0cb16ee25d0cda61fe949",
+        "9924a3f4eaaa1a296a30db7a069d336424ff7558aab309e97898e51509327257",
         "source",
         reporter,
     )?;
@@ -779,6 +814,8 @@ pub fn dlss(files: &Files, reporter: &Reporter) -> Result<(), Failure> {
     if !binary(&stage.join(ENGINE)) {
         return Err(Failure::Build("DLSS engine verification failed".into()));
     }
+    let stamp = d4r_stamp();
+    fs::write(stage.join(D4R_STAMP), &stamp).at(stage.display())?;
     for preset in needed {
         if preset.ray() {
             build_ray(&work, &stage, preset, reporter)?;
@@ -790,6 +827,10 @@ pub fn dlss(files: &Files, reporter: &Reporter) -> Result<(), Failure> {
                 "{} verification failed",
                 preset.name()
             )));
+        }
+        for name in preset.variants() {
+            let path = stage.join(name).join(D4R_STAMP);
+            fs::write(&path, &stamp).at(path.display())?;
         }
     }
     publish(&stage, dir)
@@ -949,6 +990,42 @@ mod tests {
             boot,
             memory,
         }
+    }
+
+    #[test]
+    fn setup_refreshes_an_old_d4r_variant_without_blocking_offline_use() {
+        use pengvin_gpu::external::dlss::{Files, Preset, Reconstruction};
+        use std::fs;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let files = Files::new(root, Preset::M, Reconstruction::Off);
+        let mut elf = [0; 20];
+        elf[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        elf[16..].copy_from_slice(&[3, 0, 62, 0]);
+        fs::write(root.join(super::ENGINE), elf).unwrap();
+        for name in ["m", "m-ldr"] {
+            let path = root.join(name);
+            fs::create_dir(&path).unwrap();
+            let mut hashes = serde_json::Map::new();
+            for file in ["offsets.bin", "weights16.bin", "weights8.bin", "enc0_m.spv", "dec0_m.spv"] {
+                fs::write(path.join(file), file).unwrap();
+                hashes.insert(file.into(), super::tool::sha256(file.as_bytes()).into());
+            }
+            let model = serde_json::json!({"format": "D4RM0007", "preset": "M", "files": hashes});
+            fs::write(path.join("model.json"), model.to_string()).unwrap();
+        }
+        assert!(super::dlss_ready(&files));
+        assert!(!super::dlss_current(&files));
+        for path in [root.join("m"), root.join("m-ldr")] {
+            fs::write(path.join(super::D4R_STAMP), super::d4r_stamp()).unwrap();
+        }
+        assert!(!super::dlss_current(&files));
+        fs::write(root.join(super::D4R_STAMP), super::d4r_stamp()).unwrap();
+        assert!(super::dlss_current(&files));
+        fs::write(root.join("m-ldr").join(super::D4R_STAMP), "old").unwrap();
+        assert!(!super::dlss_current(&files));
+        assert!(super::dlss_ready(&files));
     }
 
     #[test]

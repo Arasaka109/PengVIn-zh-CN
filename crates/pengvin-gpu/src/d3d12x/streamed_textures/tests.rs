@@ -1091,7 +1091,10 @@ fn a_level_change_cannot_be_kept_with_a_partial_source_or_a_missing_new_level() 
         } else {
             read_whole(&m, h, 1 << 16);
         }
-        assert_eq!(names(&m.take()), ["U1:1", "C2>1[(2, 0), (3, 0)]", "S1@1"]);
+        // A complete texture stays shown when the growth misses its new level.
+        let expected: &[&str] =
+            if missing == 1 { &["U1:1"] } else { &["U1:1", "C2>1[(2, 0), (3, 0)]", "S1@1"] };
+        assert_eq!(names(&m.take()), expected, "missing level {missing}");
         assert_eq!(m.kept_stats().unwrap().entered, kept, "missing level {missing}");
         m.release(h);
         assert!(m.hand_out_kept(&range(Kind::InPlace, 1, 1 << 16, 2), CONTENT).is_none());
@@ -1315,5 +1318,103 @@ fn a_restage_shows_a_new_texture_only_on_a_quiet_handle_that_shows_its_levels() 
     m.set_levels(h, 0, tex(3));
     assert!(!m.restage(h, 0, Arc::new(Tex(4)), 4), "a change open: left for later");
     assert!(m.take().is_empty());
+    m.release(h);
+}
+
+#[test]
+fn incomplete_growth_keeps_the_complete_texture_shown() {
+    let m = Model::default();
+    let mut r = range(Kind::InPlace, 2, 4096, 15);
+    r.desc[0] = 3;
+    r.levels = 4;
+    r.slices = 2;
+    let h = m.hand_out(&r, tex(1));
+    let at = m.read_into(h, 0, 4096) as usize;
+    m.issued(h);
+    let landed = m.landed(m.destination(at, 4096), true).unwrap();
+    m.detiled(landed, [(2, 0), (2, 1), (3, 0), (3, 1)], Some(1));
+    assert_eq!(names(&m.take()), ["U1:1", "S1@2"]);
+    assert_eq!(m.shown(h), Some((2, Arc::new(Tex(1)))));
+
+    // Growth to level 1 misses slice 1: complete texture 1 stays shown without copy/show.
+    m.set_levels(h, 1, tex(2));
+    let at = m.read_into(h, 0, 2048) as usize;
+    m.issued(h);
+    let landed = m.landed(m.destination(at, 2048), true).unwrap();
+    m.detiled(landed, [(1, 0)], Some(2));
+    assert_eq!(names(&m.take()), ["U2:2"]);
+    assert_eq!(m.shown(h), Some((2, Arc::new(Tex(1)))));
+    assert_eq!(count(&m, Premise::Place), 1);
+    m.release(h);
+}
+
+#[test]
+fn full_2d_in_place_read_repairs_an_incomplete_texture() {
+    let m = Model::default();
+    let mut r = range(Kind::InPlace, 2, 4096, 16);
+    r.desc[0] = 3;
+    r.levels = 4;
+    r.slices = 1;
+    let h = m.hand_out(&r, tex(1));
+    let at = m.read_into(h, 0, 2048) as usize;
+    m.issued(h);
+    let landed = m.landed(m.destination(at, 2048), true).unwrap();
+    m.detiled(landed, [(2, 0)], Some(1));
+    assert_eq!(m.shown(h), Some((2, Arc::new(Tex(1)))));
+    let _ = m.take();
+
+    // A full unshifted 2D read brings all levels 0..4 and clears the incomplete state.
+    m.set_levels(h, 0, tex(2));
+    let at = m.read_into(h, 0, 4096) as usize;
+    m.issued(h);
+    let landed = m.landed(m.destination(at, 4096), true).unwrap();
+    assert_eq!(landed.new, (0, 4));
+    m.detiled(landed, [(0, 0), (1, 0), (2, 0), (3, 0)], Some(2));
+    assert_eq!(names(&m.take()), ["U2:2", "S2@0"]);
+    assert_eq!(m.shown(h), Some((0, Arc::new(Tex(2)))));
+    m.release(h);
+}
+
+fn read_landing(m: &Model, h: u64, size: u64, pieces: &[(u32, u32)], name: u64) {
+    let at = m.read_into(h, 0, size) as usize;
+    m.issued(h);
+    let landed = m.landed(m.destination(at, size as usize), true).unwrap();
+    // As the staging path does: only the pieces of the levels the change brings, and no
+    // upload when none of them landed.
+    let (first, end) = landed.new;
+    let held: Vec<_> = pieces.iter().copied().filter(|&(l, _)| l >= first && l < end).collect();
+    let upload = (!held.is_empty()).then_some(name);
+    m.detiled(landed, held, upload);
+}
+
+#[test]
+fn a_second_growth_keeps_the_complete_texture_while_a_retained_level_is_missing() {
+    let m = Model::default();
+    let mut r = range(Kind::InPlace, 2, 4096, 17);
+    r.desc[0] = 3;
+    r.levels = 4;
+    r.slices = 1;
+    let h = m.hand_out(&r, tex(1));
+    read_landing(&m, h, 4096, &[(2, 0), (3, 0)], 1);
+    assert_eq!(names(&m.take()), ["U1:1", "S1@2"]);
+
+    // Level 1 lands nothing: texture 1 stays shown.
+    m.set_levels(h, 1, tex(2));
+    read_landing(&m, h, 2048, &[], 2);
+    assert_eq!(names(&m.take()), Vec::<String>::new());
+    assert_eq!(m.shown(h), Some((2, Arc::new(Tex(1)))));
+
+    // Level 0 lands, but level 1 is still missing between it and the shown levels.
+    m.set_levels(h, 0, tex(3));
+    read_landing(&m, h, 2048, &[(0, 0)], 3);
+    assert_eq!(names(&m.take()), ["U3:3"]);
+    assert_eq!(m.shown(h), Some((2, Arc::new(Tex(1)))));
+
+    // The same first level asked again still brings the levels below the shown ones, so a
+    // full read repairs the gap and shows.
+    m.set_levels(h, 0, tex(4));
+    read_landing(&m, h, 4096, &[(0, 0), (1, 0), (2, 0), (3, 0)], 4);
+    assert_eq!(names(&m.take()), ["U4:4", "C1>4[(2, 0), (3, 0)]", "S4@0"]);
+    assert_eq!(m.shown(h), Some((0, Arc::new(Tex(4)))));
     m.release(h);
 }

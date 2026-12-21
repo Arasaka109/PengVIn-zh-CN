@@ -91,11 +91,7 @@ pub struct AchievementSummary {
 
 impl AchievementSummary {
     pub fn percent(self) -> u32 {
-        if self.total == 0 {
-            0
-        } else {
-            ((self.unlocked * 100) / self.total) as u32
-        }
+        (self.unlocked * 100).checked_div(self.total).unwrap_or(0) as u32
     }
 }
 
@@ -618,10 +614,10 @@ fn shown_toast_at(now: Instant) -> (Option<ToastView>, bool) {
             let ease = 1.0 - (1.0 - t).powi(3);
             (ease, 1.0 - ease, 1.0)
         } else if elapsed < TOAST_IN + TOAST_HOLD {
-            let t = (elapsed - TOAST_IN).as_secs_f32() / TOAST_HOLD.as_secs_f32();
+            let t = elapsed.checked_sub(TOAST_IN).unwrap().as_secs_f32() / TOAST_HOLD.as_secs_f32();
             (1.0, 0.0, (1.0 - t).clamp(0.0, 1.0))
         } else {
-            let t = (elapsed - TOAST_IN - TOAST_HOLD).as_secs_f32() / TOAST_OUT.as_secs_f32();
+            let t = elapsed.checked_sub(TOAST_IN).unwrap().checked_sub(TOAST_HOLD).unwrap().as_secs_f32() / TOAST_OUT.as_secs_f32();
             let ease = t.clamp(0.0, 1.0);
             (1.0 - ease, ease * 0.5, 0.0)
         };

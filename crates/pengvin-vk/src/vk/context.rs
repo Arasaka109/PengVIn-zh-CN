@@ -13,6 +13,8 @@ use super::ffi::*;
 use super::feed::{self, Dirty, Feed, VkCopies};
 use super::provider::{ArenaMemory, Driver, Provider};
 
+mod neural;
+
 fn fsr_int8_matrix(lib: &VulkanLibrary, instance: VkInstance, physical: VkPhysicalDevice) -> bool {
     let Some(query) = (unsafe {
         lib.load_instance_fn::<PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR>(
@@ -922,9 +924,7 @@ impl VkContext {
             ..Default::default()
         }, dlss && avail_dev_exts.contains_key("VK_VALVE_shader_mixed_float_dot_product"));
         let has_matrix = avail_dev_exts.contains_key("VK_KHR_cooperative_matrix");
-        let neural = super::dlssnr::configured() && driver_id == VK_DRIVER_ID_MESA_RADV
-            && MenuFacts::resolve(props.vendor_id, props.device_id, "").rdna == super::host::Rdna::Rdna4
-            && avail_dev_exts.contains_key("VK_KHR_workgroup_memory_explicit_layout");
+        let neural = super::dlssnr::configured() && neural::candidate(&props, driver_id, &avail_dev_exts);
         let robustness = avail_dev_exts.contains_key("VK_EXT_pipeline_robustness");
         query!(q_workgroup, vk::PhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR::default(), neural);
         query!(q_robustness, vk::PhysicalDevicePipelineRobustnessFeaturesEXT::default(),
@@ -1066,10 +1066,8 @@ impl VkContext {
             storage_buffer16_bit_access, uniform_and_storage_buffer16_bit_access,
             storage_push_constant16, storage_input_output16, shader_draw_parameters, multiview,
         );
-        let matrix = coop_ext && q_coop.cooperative_matrix != 0
-            && q_vk11.variable_pointers != 0
-            && q_vk11.variable_pointers_storage_buffer != 0;
-        let have_float8 = matrix && request_float8 && q_float8.enabled != 0 && q_float8.second != 0;
+        // Queries left out of the chain retain their zero feature bits.
+        let (matrix, have_float8) = neural::matrix_features(&q_vk11, &q_coop, &q_float8);
         let fp8 = have_float8 && fp8_exts;
         if matrix {
             en_vk11.variable_pointers_storage_buffer = VK_TRUE;
@@ -1319,13 +1317,7 @@ impl VkContext {
             exts.fp8_cooperative_matrix = fp8;
             chain_en!(q_float8);
         }
-        if neural && have_float8 && en_vk11.storage_buffer16_bit_access != 0
-            && en_vk12.storage_buffer8_bit_access != 0 && en_vk12.shader_float16 != 0
-            && en_vk12.shader_int8 != 0 && en_vk12.vulkan_memory_model != 0
-            && en_vk13.subgroup_size_control != 0 && q_workgroup.workgroup_memory_explicit_layout != 0
-            && q_workgroup.workgroup_memory_explicit_layout8_bit_access != 0
-            && q_workgroup.workgroup_memory_explicit_layout16_bit_access != 0
-        {
+        if neural && neural::supported(have_float8, &en_features, &en_vk11, &en_vk12, &en_vk13, &q_workgroup) {
             enabled_dev_exts.push(c"VK_KHR_workgroup_memory_explicit_layout".as_ptr());
             q_workgroup.workgroup_memory_explicit_layout_scalar_block_layout = VK_FALSE;
             chain_en!(q_workgroup);

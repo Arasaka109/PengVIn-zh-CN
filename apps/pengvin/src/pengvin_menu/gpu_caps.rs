@@ -52,11 +52,11 @@ pub(super) fn neural_gpu() -> bool {
     })
 }
 
-pub(super) fn neural_issue(hdr: bool, generation: bool) -> Option<super::shared::NeuralIssue> {
+pub(super) fn neural_issue() -> Option<super::shared::NeuralIssue> {
     use pengvin_gpu::vk::{VkContext, dlssnr};
     let installed = dlssnr::configured();
     let supported = neural_gpu() && (!installed || VkContext::global().is_ok_and(|ctx| ctx.extensions.dlssnr));
-    super::shared::neural_issue(supported, installed, hdr, generation)
+    super::shared::neural_issue(supported, installed)
 }
 
 fn query_primary_gpu() -> (String, MenuFacts, Card) {

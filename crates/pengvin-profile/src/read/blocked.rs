@@ -233,7 +233,7 @@ pub fn syscalls(recording: &Recording, ask: &Ask<'_>) -> Result<String, String> 
                 "slow": row.slow.len(),
                 "slow_p99_ms": (!row.slow.is_empty()).then(|| percentile(&row.slow, 99) as f64 / 1e6),
                 "slow_max_ms": row.slow.last().map(|&took| took as f64 / 1e6),
-                "threads": top(&row.threads, row.took, &name, 3),
+                "threads": top(&row.threads, row.took, name, 3),
             })).collect::<Vec<_>>(),
         });
         return Ok(format!("{value}\n"));
@@ -252,7 +252,7 @@ pub fn syscalls(recording: &Recording, ask: &Ask<'_>) -> Result<String, String> 
             row.took as f64 / row.count.max(1) as f64 / 1e3,
             row.slow.len(),
             p99,
-            top(&row.threads, row.took, &name, 2)
+            top(&row.threads, row.took, name, 2)
         );
     }
     if sorted.len() > ask.limit {

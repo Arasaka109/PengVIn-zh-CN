@@ -799,6 +799,16 @@ unsafe extern "win64" fn hk_page_on_attach(page: usize) {
 
     let id = read64(page + 0x80).unwrap_or(0) as u64;
     pace_page(page, Some(id));
+    if id == LANDING_PAGE_ID && PAGE_DETACH_HOOKED.load(Ordering::Acquire) {
+        let settings = crate::settings::get();
+        let skip = settings.title.skip_press_play
+            && settings.dev.script.benchmark_flight.is_none()
+            && settings.dev.keys.menu.is_none()
+            && settings.dev.keys.always.is_none();
+        if super::enabled() || skip {
+            pengvin_hle::landing_attached(page, super::enabled(), skip);
+        }
+    }
     if !super::enabled() {
         return;
     }
@@ -809,9 +819,6 @@ unsafe extern "win64" fn hk_page_on_attach(page: usize) {
     if id == LANDING_PAGE_ID {
         retarget_account_picker(page);
         inject_landing_exit_prompt(page);
-        if PAGE_DETACH_HOOKED.load(Ordering::Acquire) {
-            pengvin_hle::benchmark_landing_attached(page);
-        }
     }
     if id == PAUSE_PAGE_ID {
         let open_gen = on_pause_page_attach(page);
@@ -900,18 +907,20 @@ unsafe extern "win64" fn hk_page_on_detach(page: usize) {
     pace_page(page, None);
     let orig: extern "win64" fn(usize) =
         unsafe { std::mem::transmute(ORIG_PAGE_ON_DETACH.load(Ordering::Acquire)) };
+    let id = read64(page + 0x80).unwrap_or(0) as u64;
+    if id == LANDING_PAGE_ID {
+        pengvin_hle::landing_detached(page);
+    }
     if !super::enabled() {
         orig(page);
         return;
     }
-    let id = read64(page + 0x80).unwrap_or(0) as u64;
     if id == SETTINGS_PAGE_ID {
         rico::prompts::set_control_scheme_page(false);
     }
     let is_landing = id == LANDING_PAGE_ID;
     if is_landing {
         pengvin_gpu::splash::set_modal_open(false);
-        pengvin_hle::benchmark_landing_detached(page);
         tracing::info!(target: "pengvin_menu", page = format_args!("{page:#x}"), "landing page detached from the tree");
     }
     if id == PAUSE_PAGE_ID {

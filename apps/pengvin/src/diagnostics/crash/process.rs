@@ -188,8 +188,8 @@ pub fn capture(
     } else {
         Vec::new()
     };
-    let maps = Some(pid)
-        .filter(|_| live)
+    let maps = live
+        .then_some(pid)
         .and_then(maps)
         .or_else(|| kept.map(str::to_owned))
         .unwrap_or_default();
@@ -246,8 +246,8 @@ pub fn capture(
         .map(|(_, registers)| registers.rip.saturating_sub(CODE))
         .map(|from| (from, read(pid, from, CODE * 2)))
         .filter(|(_, bytes)| !bytes.is_empty());
-    let status = Some(pid)
-        .filter(|_| live)
+    let status = live
+        .then_some(pid)
         .and_then(|pid| file(pid, "status"))
         .unwrap_or_default();
     host.release();

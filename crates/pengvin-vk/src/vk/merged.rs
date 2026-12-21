@@ -73,10 +73,9 @@ fn run(runner: &Runner, pipeline: VkPipeline, code: &[u8], variant: u32) -> Vec<
     push[VARIANT as usize] = variant;
     runner.dispatch_title(pipeline, &push, [1, 1, 1]).expect("dispatched");
     let record = Record { layout: &layout, words: &words(&output, layout.out_dwords())[..] };
-    let lanes = (0..LANES)
+    (0..LANES)
         .map(|lane| std::array::from_fn(|reg| record.vector(lane, reg as u8).unwrap_or(wave.v[reg][lane])))
-        .collect();
-    lanes
+        .collect()
 }
 
 #[test]

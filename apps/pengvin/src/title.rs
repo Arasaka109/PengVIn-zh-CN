@@ -838,6 +838,9 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
     unsafe {
         pengvin_game::spin_fixes::install(base, size);
         pengvin_game::tupdate::install(base, size);
+        if hooks.is_some() {
+            pengvin_game::water_order::install(base);
+        }
     }
     // SAFETY: `for_build` found the table's bytes in the mapped image, and no title thread runs yet.
     match hooks.and_then(|h| h.frame_trace).map(|trace| unsafe { crate::frame_trace::place(base, &trace) }) {

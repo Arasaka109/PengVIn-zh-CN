@@ -90,7 +90,7 @@ fn mod_hotkey_cstr(action_id: u32, text: &str) -> &'static [u8] {
         text.to_owned()
     };
     let mut cache = MOD_HOTKEY_CSTRS.lock().unwrap_or_else(|e| e.into_inner());
-    *cache
+    cache
         .entry((action_id, clean.clone()))
         .or_insert_with(|| leak_cstr(clean))
 }

@@ -208,6 +208,20 @@ rows! {
     SID_UPS_ACTIVE = 10: upscaler_backend, set_upscaler_backend, i32, [UPSCALER] s => super::on_this_gpu(s.display.upscaler as i32);
     SID_UPS_QUAL = 11: upscaler_quality, set_upscaler_quality, i32, [UPSCALER_QUALITY] s => shared::quality_index(s.display.upscaler_quality);
     SID_NEURAL_RENDERING = 86: neural_rendering, set_neural_rendering, bool, [NEURAL_RENDERING] s => s.display.neural_rendering;
+    SID_NEURAL_MODEL = 87: neural_model, set_neural_model, i32, [NEURAL_MODEL] s => s.display.neural_model as i32;
+    SID_NEURAL_STYLE = 88: neural_style, set_neural_style, i32, [NEURAL_STYLE] s => s.display.neural_style as i32;
+    SID_NEURAL_INTENSITY = 89: neural_intensity, set_neural_intensity, f32, [NEURAL_INTENSITY] s => s.display.neural_intensity.get();
+    SID_NEURAL_LOCAL_TONE = 91: neural_local_tone, set_neural_local_tone, f32, [NEURAL_LOCAL_TONE] s => s.display.neural_local_tone.get();
+    SID_NEURAL_LOCAL_STRUCTURE = 92: neural_local_structure, set_neural_local_structure, f32, [NEURAL_LOCAL_STRUCTURE] s => s.display.neural_local_structure.get();
+    SID_NEURAL_AUTOMATIC_MASK = 93: neural_automatic_mask, set_neural_automatic_mask, bool, [NEURAL_AUTOMATIC_MASK] s => s.display.neural_automatic_mask;
+    SID_NEURAL_SKIN_LINKED = 94: neural_skin_linked, set_neural_skin_linked, bool, [NEURAL_SKIN_LINKED] s => s.display.neural_skin_linked;
+    SID_NEURAL_SKIN_STRUCTURE = 95: neural_skin_structure, set_neural_skin_structure, f32, [NEURAL_SKIN_STRUCTURE] s => s.display.neural_skin_structure.get();
+    SID_NEURAL_SEED_FIXED = 96: neural_seed_fixed, set_neural_seed_fixed, bool, [NEURAL_SEED_FIXED] s => s.display.neural_seed_fixed;
+    SID_NEURAL_PRE_HISTORY = 97: neural_pre_history, set_neural_pre_history, bool, [NEURAL_PRE_HISTORY] s => s.display.neural_pre_history;
+    SID_NEURAL_HISTORY_STRENGTH = 98: neural_history_strength, set_neural_history_strength, f32, [NEURAL_HISTORY_STRENGTH] s => s.display.neural_history_strength.get();
+    SID_NEURAL_STYLE_GRADE = 83: neural_style_grade, set_neural_style_grade, bool, [NEURAL_STYLE_GRADE] s => s.display.neural_style_grade;
+    SID_NEURAL_GRADE_ACCELERATION = 84: neural_grade_acceleration, set_neural_grade_acceleration, bool, [NEURAL_GRADE_ACCELERATION] s => s.display.neural_grade_acceleration;
+    SID_NEURAL_HISTORY_F16 = 85: neural_history_f16, set_neural_history_f16, bool, [NEURAL_HISTORY_F16] s => s.display.neural_history_f16;
     SID_FSR4_MODEL = 65: fsr4_model, set_fsr4_model, i32, [FSR4_MODEL] s => s.display.fsr4_model.row();
     SID_DLSS_PRESET = 12: dlss_preset, set_dlss_preset, i32, [DLSS_PRESET, RECONSTRUCTION] s => super::model_index(s.display.dlss_preset, s.display.ray_reconstruction);
     SID_SHARPNESS = 13: fsr_sharpness, set_fsr_sharpness, f32, [FSR_SHARPNESS] s => s.display.fsr_sharpness.get();
@@ -398,6 +412,12 @@ fn preview_light_bar() {
 /// and putting it back to the running value does not require a restart.
 pub fn needs_restart() -> bool {
     let boot = crate::settings::get();
+    let model = neural_model();
+    if model != super::neural_model() && model != boot.display.neural_model as i32
+        && neural_rendering() && !super::pinned(shared::NEURAL_MODEL)
+    {
+        return true;
+    }
     let picked = hdr_mode();
     let saved = super::hdr_mode();
     if picked != saved && !super::pinned(shared::HDR) {
@@ -463,6 +483,43 @@ pub fn finish() {
     if pacing != (super::frame_rate_interval(), super::vsync_enabled()) {
         engine::sync_gpu_pacing();
     }
+}
+
+#[test]
+fn neural_draft_applies_the_saved_steps_and_reset_restores_the_inherited_style() {
+    use pengvin_gpu::vk::dlssnr;
+    let original = dlssnr::controls();
+    let keys = [shared::NEURAL_STYLE, shared::NEURAL_INTENSITY, shared::NEURAL_HISTORY_STRENGTH];
+    let saved = keys.map(|key| super::PENDING.lock().unwrap().changes.remove(key));
+    let draft = Draft {
+        neural_style: Edit::Set(2),
+        neural_intensity: Edit::Set(1.249),
+        neural_history_strength: Edit::Set(0.751),
+        ..Draft::default()
+    };
+    draft.apply();
+    let live = dlssnr::controls();
+    assert_eq!((live.style, live.intensity, live.history_strength), (2, 1.25, 0.75));
+    {
+        let pending = super::PENDING.lock().unwrap();
+        assert_eq!(keys.map(|key| pending.changes[key].clone()), [
+            Some("cinematic".into()), Some(1.25.into()), Some(0.75.into()),
+        ]);
+    }
+
+    let mut draft = Draft::default();
+    draft.reset(ids::SID_NEURAL_STYLE);
+    draft.apply();
+    assert_eq!(dlssnr::controls().style as i32, inherited().neural_style());
+    let mut pending = super::PENDING.lock().unwrap();
+    assert_eq!(pending.changes[shared::NEURAL_STYLE], None);
+    for (key, old) in keys.into_iter().zip(saved) {
+        pending.changes.remove(key);
+        if let Some(value) = old {
+            pending.changes.insert(key, value);
+        }
+    }
+    dlssnr::edit_controls(|c| *c = original);
 }
 
 #[test]

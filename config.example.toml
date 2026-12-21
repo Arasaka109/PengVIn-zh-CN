@@ -18,7 +18,7 @@
 # refresh_slots = true           # frame generation presents one frame per refresh, mid-slot, so a compositor that keeps only the newest frame (niri) shows them all; default: false
 # upscaler = "fsr4"              # "title" (the title's own), "fsr4", "fsr3" or "off"; default: "title"; FSR needs AMD's DLLs: pengvin setup fsr4
 # upscaler_quality = "quality"   # "native", "ultra_quality", "quality", "balanced", "performance" or "ultra_performance"; default: "quality"
-# neural_rendering = false      # DLSSNR-AMD on RDNA 4 with SDR output; see README for model setup
+# neural_rendering = false      # DLSSNR-AMD on RDNA 4 with SDR or HDR10. See README for model setup.
 # vignette = false               # false removes both the vignette and the screen colour gradient; default: true
 # depth_of_field = false         # blur outside the camera's focus; default: true; changes apply on the next launch
 # fast_shaders = true            # "auto" (default) uses selected replacements; true enables all compatible replacements; false disables them

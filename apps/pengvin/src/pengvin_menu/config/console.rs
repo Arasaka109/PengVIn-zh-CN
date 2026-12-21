@@ -80,6 +80,34 @@ bindings! { s;
         draft::set_upscaler_quality, shared::quality_index(s.display.upscaler_quality);
     SID_NEURAL_RENDERING, shared::NEURAL_RENDERING, super::neural_rendering() =>
         draft::set_neural_rendering, s.display.neural_rendering;
+    SID_NEURAL_MODEL, shared::NEURAL_MODEL, crate::settings::NeuralModel::at(super::neural_model()) =>
+        draft::set_neural_model, s.display.neural_model as i32;
+    SID_NEURAL_STYLE, shared::NEURAL_STYLE, crate::settings::NeuralStyle::at(super::neural_style()) =>
+        draft::set_neural_style, s.display.neural_style as i32;
+    SID_NEURAL_INTENSITY, shared::NEURAL_INTENSITY, super::neural_intensity() =>
+        draft::set_neural_intensity, step(s.display.neural_intensity.get(), crate::settings::NeuralStrength::STEPS[2])?;
+    SID_NEURAL_LOCAL_TONE, shared::NEURAL_LOCAL_TONE, super::neural_local_tone() =>
+        draft::set_neural_local_tone, step(s.display.neural_local_tone.get(), crate::settings::NeuralStrength::STEPS[2])?;
+    SID_NEURAL_LOCAL_STRUCTURE, shared::NEURAL_LOCAL_STRUCTURE, super::neural_local_structure() =>
+        draft::set_neural_local_structure, step(s.display.neural_local_structure.get(), crate::settings::NeuralStrength::STEPS[2])?;
+    SID_NEURAL_AUTOMATIC_MASK, shared::NEURAL_AUTOMATIC_MASK, super::neural_automatic_mask() =>
+        draft::set_neural_automatic_mask, s.display.neural_automatic_mask;
+    SID_NEURAL_SKIN_LINKED, shared::NEURAL_SKIN_LINKED, super::neural_skin_linked() =>
+        draft::set_neural_skin_linked, s.display.neural_skin_linked;
+    SID_NEURAL_SKIN_STRUCTURE, shared::NEURAL_SKIN_STRUCTURE, super::neural_skin_structure() =>
+        draft::set_neural_skin_structure, step(s.display.neural_skin_structure.get(), crate::settings::NeuralStrength::STEPS[2])?;
+    SID_NEURAL_SEED_FIXED, shared::NEURAL_SEED_FIXED, super::neural_seed_fixed() =>
+        draft::set_neural_seed_fixed, s.display.neural_seed_fixed;
+    SID_NEURAL_PRE_HISTORY, shared::NEURAL_PRE_HISTORY, super::neural_pre_history() =>
+        draft::set_neural_pre_history, s.display.neural_pre_history;
+    SID_NEURAL_HISTORY_STRENGTH, shared::NEURAL_HISTORY_STRENGTH, super::neural_history_strength() =>
+        draft::set_neural_history_strength, step(s.display.neural_history_strength.get(), crate::settings::NeuralHistory::STEPS[2])?;
+    SID_NEURAL_STYLE_GRADE, shared::NEURAL_STYLE_GRADE, super::neural_style_grade() =>
+        draft::set_neural_style_grade, s.display.neural_style_grade;
+    SID_NEURAL_GRADE_ACCELERATION, shared::NEURAL_GRADE_ACCELERATION, super::neural_grade_acceleration() =>
+        draft::set_neural_grade_acceleration, s.display.neural_grade_acceleration;
+    SID_NEURAL_HISTORY_F16, shared::NEURAL_HISTORY_F16, super::neural_history_f16() =>
+        draft::set_neural_history_f16, s.display.neural_history_f16;
     SID_FSR4_MODEL, shared::FSR4_MODEL, Fsr4Model::ALL[super::fsr4_model() as usize] =>
         draft::set_fsr4_model, s.display.fsr4_model.row();
     SID_DLSS_PRESET, shared::DLSS_PRESET, super::dlss_selection().0 =>
@@ -231,15 +259,10 @@ fn validate(sid: u32, settings: &Settings) -> Result<(), String> {
         }
         SID_NEURAL_RENDERING if display.neural_rendering => {
             use shared::NeuralIssue;
-            if let Some(issue) = gpu_caps::neural_issue(
-                crate::settings::get().display.hdr,
-                display.frame_generation != FrameGeneration::Off,
-            ) {
+            if let Some(issue) = gpu_caps::neural_issue() {
                 let reason = match issue {
                     NeuralIssue::Gpu => "Requires an AMD Radeon RX 9000 card on RADV.",
                     NeuralIssue::Model => "Install the DLSSNR-AMD model and restart.",
-                    NeuralIssue::Hdr => "Switch to SDR output.",
-                    NeuralIssue::Generation => "Turn off frame generation.",
                 };
                 return Err(reason.into());
             }

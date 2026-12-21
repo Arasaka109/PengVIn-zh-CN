@@ -323,9 +323,9 @@ fn chunk(base: usize, taken: usize) -> Option<(usize, usize)> {
         extern "win64" fn(*mut c_void, usize, *const usize) -> *mut c_void,
     ) = unsafe {
         (
-            std::mem::transmute(base + VIRTUAL_ALLOC.at),
-            std::mem::transmute(base + ALLOCATE_PAGES.at),
-            std::mem::transmute(base + MAP_PAGES.at),
+            std::mem::transmute::<usize, extern "win64" fn(*mut c_void, usize, u32, u64, u32) -> *mut c_void>(base + VIRTUAL_ALLOC.at),
+            std::mem::transmute::<usize, extern "win64" fn(u64, *mut usize, *mut usize) -> i32>(base + ALLOCATE_PAGES.at),
+            std::mem::transmute::<usize, extern "win64" fn(*mut c_void, usize, *const usize) -> *mut c_void>(base + MAP_PAGES.at),
         )
     };
     if part(at as *mut c_void, CHUNK, ARENA_KIND, GRAPHICS_HEAP, ARENA_PROTECTION) as usize != at {

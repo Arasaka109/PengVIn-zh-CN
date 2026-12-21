@@ -92,8 +92,8 @@ fn set_refresh(generation: u64, refresh: Option<Refresh>, extent: (u32, u32)) {
     drop(seen);
     let Some(refresh) = refresh else { return };
     let period = refresh.period.as_nanos() as u64;
-    if period != 0 {
-        pengvin_core::diagnostics::perf::title::refresh(1_000_000_000_000 / period);
+    if let Some(rate) = 1_000_000_000_000u64.checked_div(period) {
+        pengvin_core::diagnostics::perf::title::refresh(rate);
     }
     crate::pacing::policy().set_display(crate::pacing::Display {
         refresh: refresh.period.as_nanos() as u64,

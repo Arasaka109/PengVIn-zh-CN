@@ -23,7 +23,7 @@ use crate::diagnostics::{
 };
 use crate::revision;
 use crate::run::failure::Failure;
-use crate::setup::Step;
+use super::Setup;
 
 const CATEGORIES: [(Category, &str, &str); 9] = [
     (Category::Graphics, "graphics", "Graphics"),
@@ -144,7 +144,7 @@ enum Body {
 }
 
 pub(super) struct Trouble {
-    step: Option<Step>,
+    step: Option<Setup>,
     id: String,
     title: String,
     name: &'static str,
@@ -224,7 +224,7 @@ impl Desk {
         self.trouble = Some(trouble);
     }
 
-    pub(super) fn mended(&mut self, step: Option<Step>) {
+    pub(super) fn mended(&mut self, step: Option<Setup>) {
         if self
             .trouble
             .as_ref()
@@ -281,7 +281,7 @@ fn scrub(line: &str, home: &str) -> String {
 
 impl Trouble {
     pub(super) fn new(
-        step: Option<Step>,
+        step: Option<Setup>,
         stage: &str,
         target: &str,
         failure: &Failure,
@@ -1989,7 +1989,7 @@ pub(super) fn screenshots(
         desk.files.clear();
         desk.context = None;
         desk.failed(Trouble::new(
-            Some(Step::RayRegeneration),
+            Some(Setup::Component(crate::setup::Step::RayRegeneration)),
             stage,
             "",
             &failure,

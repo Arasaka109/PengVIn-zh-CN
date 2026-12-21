@@ -22,7 +22,7 @@ fn player() -> [u8; 1644] {
     put(&mut data, 0, settings.len() as u32);
     put(&mut data, 4, 3);
     let records = &mut data[12..12 + settings.len() * 8];
-    for (pair, (key, value)) in records.chunks_exact_mut(8).zip(settings) {
+    for (pair, (key, value)) in records.as_chunks_mut::<8>().0.iter_mut().zip(settings) {
         put(pair, 0, key);
         put(pair, 4, value);
     }
@@ -43,7 +43,7 @@ fn record(name: &str, label: &str, kind: u32, payload: &[u8]) -> (Vec<u8>, [u8; 
     put(&mut data, 20, PREFIX as u32);
     put(&mut data, 28, size);
     data[32..40].copy_from_slice(&time.to_le_bytes());
-    for (pair, ch) in data[40..296].chunks_exact_mut(2).zip(label.encode_utf16()) {
+    for (pair, ch) in data[40..296].as_chunks_mut::<2>().0.iter_mut().zip(label.encode_utf16()) {
         pair.copy_from_slice(&ch.to_le_bytes());
     }
     data[296..296 + name.len()].copy_from_slice(name.as_bytes());

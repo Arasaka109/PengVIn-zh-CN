@@ -11,7 +11,7 @@ use crate::run::Reporter;
 use crate::run::failure::{At, Failure};
 
 const COMMIT: &str = "94190508acf079c8aa330c7bd2d778fdc0ca24b9";
-const SOURCE_SHA: &str = "d03920f721ed1ca0aaf71a8c6d0bfd49ba9fe33deee4091aed1ed5af194003c8";
+const SOURCE_SHA: &str = "14af6ba92cb4ff3e87918278bbb9d72dfc14c7d286d1bc3fa20a36879781dec3";
 const RELEASE_SHA: &str = "d68af89d679b77299e7554256717c7a66b256a7e439983c9b2631f5022764b13";
 const BRIDGE: &str = include_str!("../../../../crates/pengvin-vk/src/vk/dlssnr/bridge.cpp");
 const NEEDS: &[tool::Need] = &[
@@ -46,7 +46,7 @@ pub fn install(dir: &Path, model: &Path, reporter: &Reporter) -> Result<(), Fail
     }
     let stamp = build_stamp(&tool::sha256_of(&model).at(model.display())?, BRIDGE);
     if dlssnr::installed(dir)
-        && fs::read_to_string(dir.join("build.sha256")).is_ok_and(|hash| hash == stamp)
+        && fs::read_to_string(dir.join(dlssnr::BUILD_STAMP)).is_ok_and(|hash| hash == stamp)
     {
         reporter.note(&format!("DLSSNR-AMD: current in {}", dir.display()));
         return Ok(());
@@ -58,27 +58,28 @@ pub fn install(dir: &Path, model: &Path, reporter: &Reporter) -> Result<(), Fail
     let release = work.path().join("release.tar.gz");
     let ready = work.path().join("install");
     fs::create_dir(&ready).at(ready.display())?;
-    let base = "https://gitlab.com/mochizuki0323/DLSSNR-AMD";
+    let base = "https://gitlab.com/api/v4/projects/88319462";
     let version = dlssnr::RELEASE;
     let archive = format!("DLSSNR-AMD-Vulkan-Linux-{version}-x86_64.tar.gz");
     reporter.installing("Downloading DLSSNR-AMD…");
     sdk::fetch(
-        &format!("{base}/-/archive/{COMMIT}/DLSSNR-AMD-{COMMIT}.tar.gz"),
+        &format!("{base}/repository/archive.tar.gz?sha={COMMIT}"),
         SOURCE_SHA,
         &source,
         reporter,
     )?;
     sdk::fetch(
         &format!(
-            "https://gitlab.com/api/v4/projects/88319462/packages/generic/dlssnr-amd/{version}/{archive}"
+            "{base}/packages/generic/dlssnr-amd/{version}/{archive}"
         ),
         RELEASE_SHA,
         &release,
         reporter,
     )?;
-    let core = format!("DLSSNR-AMD-{COMMIT}/linux/src/core");
-    let license = format!("DLSSNR-AMD-{COMMIT}/LICENSE");
-    let target = format!("DLSSNR-AMD-{COMMIT}/linux/build/arch/rdna4.sh");
+    let root = format!("DLSSNR-AMD-{COMMIT}-{COMMIT}");
+    let core = format!("{root}/linux/src/core");
+    let license = format!("{root}/LICENSE");
+    let target = format!("{root}/linux/build/arch/rdna4.sh");
     tool::shows(
         Command::new("tar")
             .arg("-xf")
@@ -142,7 +143,7 @@ pub fn install(dir: &Path, model: &Path, reporter: &Reporter) -> Result<(), Fail
         reporter,
     )
     .map_err(Failure::Build)?;
-    fs::write(ready.join("build.sha256"), stamp).at(ready.display())?;
+    fs::write(ready.join(dlssnr::BUILD_STAMP), stamp).at(ready.display())?;
     if !dlssnr::installed(&ready) || crate::run::child::stopped() {
         return Err(Failure::Build(
             "DLSSNR-AMD installation did not complete".into(),

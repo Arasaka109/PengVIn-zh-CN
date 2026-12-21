@@ -2,7 +2,7 @@
 //! and scratch space are used in submission order. The presenter drains the queue
 //! before dropping a runtime or replacing its swapchain.
 
-use pengvin_probe::MutexGuard;
+use pengvin_probe::{Mutex, MutexGuard};
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -15,48 +15,149 @@ use super::VkContext;
 use super::context::VkQueueHandle;
 use super::ffi::*;
 
+mod hdr;
+#[cfg(test)]
+pub(super) use hdr::Conversion;
+
 pub const LIBRARY: &str = "libpengvin-dlssnr.so";
 pub const RELEASE: &str = "0.1.1-alpha-hotfix";
 pub const MODEL_SMALL: &str = "CC_SMALL_FP8.bin";
 pub const MODEL_SILVER: &str = "CC_SILVER_AARDWOLD.bin";
 
-static ROOT: OnceLock<PathBuf> = OnceLock::new();
+// Setup writes this stamp only for adapters with the v2 controls export.
+pub const BUILD_STAMP: &str = "build-v2.sha256";
+
+// Keep in sync with PengvinControls in bridge.cpp.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Controls {
+    pub style: u32,
+    pub intensity: f32,
+    pub local_tone: f32,
+    pub local_structure: f32,
+    pub skin_structure: f32,
+    pub history_strength: f32,
+    pub automatic_mask: bool,
+    pub skin_linked: bool,
+    pub seed_fixed: bool,
+    pub pre_history: bool,
+    pub style_grade: bool,
+    pub grade_acceleration: bool,
+    pub history_f16: bool,
+}
+
+const _: () = assert!(std::mem::size_of::<Controls>() == 32);
+
+impl Controls {
+    pub const DEFAULT: Self = Self {
+        style: 0,
+        intensity: 1.0,
+        local_tone: 1.0,
+        local_structure: 1.0,
+        skin_structure: 1.0,
+        history_strength: 1.0,
+        automatic_mask: true,
+        skin_linked: true,
+        seed_fixed: false,
+        pre_history: true,
+        style_grade: true,
+        grade_acceleration: true,
+        history_f16: true,
+    };
+}
+
+static CONTROLS: Mutex<Controls> = Mutex::new(Controls::DEFAULT);
+
+pub fn controls() -> Controls {
+    *CONTROLS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub fn edit_controls(edit: impl FnOnce(&mut Controls)) {
+    edit(&mut CONTROLS.lock().unwrap_or_else(|e| e.into_inner()));
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Models {
+    small: bool,
+    silver: bool,
+}
+
+impl Models {
+    fn installed(root: &Path) -> Self {
+        let data = root.join("dlssnr-amd");
+        let has = |name: &str, bytes| {
+            data.join(name)
+                .metadata()
+                .is_ok_and(|f| f.is_file() && f.len() == bytes)
+        };
+        Self {
+            small: has(MODEL_SMALL, 113_917_248),
+            silver: has(MODEL_SILVER, 147_756_560),
+        }
+    }
+
+    fn network(self, prefer_silver: bool) -> Option<i32> {
+        match (self.small, self.silver) {
+            (false, false) => None,
+            (false, true) => Some(0),
+            (true, true) if prefer_silver => Some(0),
+            _ => Some(1),
+        }
+    }
+}
+
+pub struct Installation {
+    root: PathBuf,
+    network: i32,
+    pub selectable: bool,
+    pub adjustable: bool,
+}
+
+static INSTALLATION: OnceLock<Installation> = OnceLock::new();
 static ENABLED: AtomicBool = AtomicBool::new(false);
 
-pub fn model(root: &Path) -> Option<i32> {
-    let data = root.join("dlssnr-amd");
-    [
-        (MODEL_SMALL, 113_917_248, 1),
-        (MODEL_SILVER, 147_756_560, 0),
-    ]
-    .into_iter()
-    .find_map(|(name, bytes, network)| {
-        data.join(name)
-            .metadata()
-            .ok()
-            .filter(|file| file.is_file() && file.len() == bytes)
-            .map(|_| network)
+fn installation(root: &Path, prefer_silver: bool) -> Option<Installation> {
+    if !root.join(LIBRARY).is_file() || !root.join("dlssnr-amd/shaders/temporal").is_dir() {
+        return None;
+    }
+    let models = Models::installed(root);
+    Some(Installation {
+        root: root.into(),
+        network: models.network(prefer_silver)?,
+        selectable: models.small && models.silver,
+        adjustable: root.join(BUILD_STAMP).is_file(),
     })
 }
 
-pub fn installed(root: &Path) -> bool {
-    root.join(LIBRARY).is_file()
-        && root.join("dlssnr-amd/shaders/temporal").is_dir()
-        && model(root).is_some()
+pub fn inspect(root: &Path) -> Option<Installation> {
+    installation(root, false)
 }
 
-pub fn configure(root: PathBuf, enabled: bool) {
-    if installed(&root) {
-        let _ = ROOT.set(root);
+pub fn installed(root: &Path) -> bool {
+    inspect(root).is_some()
+}
+
+pub fn configure(root: PathBuf, enabled: bool, prefer_silver: bool, controls: Controls) {
+    if let Some(install) = installation(&root, prefer_silver) {
+        let _ = INSTALLATION.set(install);
     } else if enabled {
         tracing::warn!("DLSSNR-AMD needs setup with a local nvngx_dlssnr.dll or ZIP");
     }
+    edit_controls(|current| *current = controls);
     // Preserve the saved choice so it can still be switched off if setup went away.
     set_enabled(enabled);
 }
 
 pub fn configured() -> bool {
-    ROOT.get().is_some()
+    INSTALLATION.get().is_some()
+}
+
+pub fn adjustable() -> bool {
+    INSTALLATION.get().is_some_and(|install| install.adjustable)
+}
+
+pub fn selectable() -> bool {
+    INSTALLATION.get().is_some_and(|install| install.selectable)
 }
 
 pub fn set_enabled(enabled: bool) {
@@ -72,12 +173,13 @@ pub(super) fn enabled() -> bool {
 }
 
 pub(crate) fn supports_surface(format: VkSurfaceFormatKHR, usage: VkFlags) -> bool {
-    format.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR
+    let sdr = format.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR
         && matches!(
             format.format,
             VK_FORMAT_B8G8R8A8_UNORM | VK_FORMAT_R8G8B8A8_UNORM
-        )
-        && usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT != 0
+        );
+    let transfer = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    usage & transfer == transfer && (sdr || super::hdr_surface::hdr10_format(&[format]).is_some())
 }
 
 type LockQueue = unsafe extern "C" fn(*const c_void) -> *mut c_void;
@@ -100,7 +202,7 @@ type Create = unsafe extern "C" fn(
     *mut c_char,
     usize,
 ) -> *mut c_void;
-type Record = unsafe extern "C" fn(
+type LegacyRecord = unsafe extern "C" fn(
     *mut c_void,
     VkCommandBuffer,
     VkImage,
@@ -111,6 +213,24 @@ type Record = unsafe extern "C" fn(
     *mut c_char,
     usize,
 ) -> i32;
+type TunedRecord = unsafe extern "C" fn(
+    *mut c_void,
+    VkCommandBuffer,
+    VkImage,
+    VkFormat,
+    u32,
+    u32,
+    bool,
+    *const Controls,
+    *mut c_char,
+    usize,
+) -> i32;
+
+enum Record {
+    Legacy(LegacyRecord),
+    Tuned(TunedRecord),
+}
+
 type Destroy = unsafe extern "C" fn(*mut c_void);
 
 struct Library(NonNull<c_void>);
@@ -212,19 +332,17 @@ pub(super) struct Session {
 impl Session {
     pub(super) fn for_surface(
         ctx: &VkContext,
-        interpolating: bool,
         format: VkSurfaceFormatKHR,
         usage: VkFlags,
         extent: VkExtent2D,
     ) -> Option<Self> {
         let supported = supports_surface(format, usage);
-        if !ctx.extensions.dlssnr || interpolating || !supported {
+        if !ctx.extensions.dlssnr || !supported {
             if enabled() {
                 tracing::warn!(
                     device = ctx.extensions.dlssnr,
-                    interpolating,
                     surface = supported,
-                    "DLSSNR-AMD needs a supported device, SDR output and frame generation off"
+                    "DLSSNR-AMD needs a supported device and a readable SDR or HDR10 surface"
                 );
             }
             return None;
@@ -303,7 +421,9 @@ pub(super) struct Runtime {
     destroy: Destroy,
     format: VkFormat,
     extent: VkExtent2D,
+    hdr: Option<hdr::Conversion>,
     last_frame: Option<u64>,
+    last_controls: Controls,
 }
 
 // SAFETY: the presenter owns the runtime and serializes all access and graphics submissions.
@@ -315,18 +435,33 @@ fn reset_history(last: Option<u64>, next: u64) -> bool {
 
 impl Runtime {
     fn new(ctx: &'static VkContext, extent: VkExtent2D, format: VkFormat) -> Result<Self, String> {
-        let root = ROOT.get().ok_or("DLSSNR-AMD is not installed")?;
-        let network = model(root).ok_or("DLSSNR-AMD model is missing")?;
+        let install = INSTALLATION.get().ok_or("DLSSNR-AMD is not installed")?;
+        let root = &install.root;
         let library = Library::open(root)?;
         // SAFETY: the versioned exports use the signatures in bridge.cpp.
         let (create, record, destroy): (Create, Record, Destroy) = unsafe {
             (
                 std::mem::transmute(library.symbol(c"pengvin_dlssnr_create_v1")?.as_ptr()),
-                std::mem::transmute(library.symbol(c"pengvin_dlssnr_record_v1")?.as_ptr()),
+                if install.adjustable {
+                    Record::Tuned(std::mem::transmute::<*mut c_void, TunedRecord>(
+                        library.symbol(c"pengvin_dlssnr_record_v2")?.as_ptr(),
+                    ))
+                } else {
+                    Record::Legacy(std::mem::transmute::<*mut c_void, LegacyRecord>(
+                        library.symbol(c"pengvin_dlssnr_record_v1")?.as_ptr(),
+                    ))
+                },
                 std::mem::transmute(library.symbol(c"pengvin_dlssnr_destroy_v1")?.as_ptr()),
             )
         };
         let path = CString::new(root.as_os_str().as_bytes()).map_err(|why| why.to_string())?;
+        let (format, hdr) = match format {
+            VK_FORMAT_A2B10G10R10_UNORM_PACK32 | VK_FORMAT_A2R10G10B10_UNORM_PACK32 => (
+                VK_FORMAT_R8G8B8A8_UNORM,
+                Some(hdr::Conversion::new(ctx, extent)?),
+            ),
+            _ => (format, None),
+        };
         let queue = ctx.graphics_queue();
         let mut error = [0; 512];
         let handle = *queue.lock();
@@ -345,7 +480,7 @@ impl Runtime {
                 extent.width,
                 extent.height,
                 format,
-                network,
+                install.network,
                 error.as_mut_ptr(),
                 error.len(),
             )
@@ -359,7 +494,9 @@ impl Runtime {
             destroy,
             format,
             extent,
+            hdr,
             last_frame: None,
+            last_controls: Controls::DEFAULT,
         })
     }
 
@@ -370,21 +507,46 @@ impl Runtime {
         title_frame: u64,
     ) -> Result<(), String> {
         let mut error = [0; 512];
-        let reset = reset_history(self.last_frame, title_frame);
-        // SAFETY: the presenter provides a recording command buffer and a compatible image for this runtime.
+        let current = controls();
+        let reset = reset_history(self.last_frame, title_frame) || current != self.last_controls;
+        let (width, height) = (self.extent.width, self.extent.height);
+        let runtime = self.inner.as_ptr();
+        let target = self
+            .hdr
+            .as_ref()
+            .map_or(image, |hdr| hdr.prepare(cmd, image));
+        // SAFETY: the presenter provides a recording command buffer and a compatible image.
+        // The v2 adapter only borrows this frame's snapshot for the duration of the call.
         let result = unsafe {
-            (self.record)(
-                self.inner.as_ptr(),
-                cmd,
-                image,
-                self.format,
-                self.extent.width,
-                self.extent.height,
-                reset,
-                error.as_mut_ptr(),
-                error.len(),
-            )
+            match self.record {
+                Record::Tuned(record) => record(
+                    runtime,
+                    cmd,
+                    target,
+                    self.format,
+                    width,
+                    height,
+                    reset,
+                    &current,
+                    error.as_mut_ptr(),
+                    error.len(),
+                ),
+                Record::Legacy(record) => record(
+                    runtime,
+                    cmd,
+                    target,
+                    self.format,
+                    width,
+                    height,
+                    reset,
+                    error.as_mut_ptr(),
+                    error.len(),
+                ),
+            }
         };
+        if let Some(hdr) = &self.hdr {
+            hdr.finish(cmd, image, result > 0);
+        }
         if result < 0 {
             return Err(message(&error));
         }
@@ -393,6 +555,7 @@ impl Runtime {
                 tracing::info!(title_frame, "DLSSNR-AMD recorded neural rendering");
             }
             self.last_frame = Some(title_frame);
+            self.last_controls = current;
         }
         Ok(())
     }
@@ -411,6 +574,20 @@ impl Drop for Runtime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_selection_falls_back_to_the_only_installed_network() {
+        for (small, silver, standard, preferred) in [
+            (false, false, None, None),
+            (false, true, Some(0), Some(0)),
+            (true, false, Some(1), Some(1)),
+            (true, true, Some(1), Some(0)),
+        ] {
+            let models = Models { small, silver };
+            assert_eq!(models.network(false), standard);
+            assert_eq!(models.network(true), preferred);
+        }
+    }
 
     #[test]
     fn history_only_survives_consecutive_frames() {
@@ -466,18 +643,37 @@ mod tests {
     }
 
     #[test]
-    fn neural_rendering_requires_an_sdr_surface_that_can_be_read() {
+    fn neural_rendering_requires_matching_transfer_function_and_read_write_access() {
+        let transfer = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
         let cases = [
+            (
+                VK_FORMAT_A2B10G10R10_UNORM_PACK32,
+                VK_COLOR_SPACE_HDR10_ST2084_EXT,
+                transfer,
+                true,
+            ),
+            (
+                VK_FORMAT_A2R10G10B10_UNORM_PACK32,
+                VK_COLOR_SPACE_HDR10_ST2084_EXT,
+                transfer,
+                true,
+            ),
+            (
+                VK_FORMAT_A2B10G10R10_UNORM_PACK32,
+                VK_COLOR_SPACE_HDR10_ST2084_EXT,
+                VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                false,
+            ),
             (
                 VK_FORMAT_B8G8R8A8_UNORM,
                 VK_COLOR_SPACE_SRGB_NONLINEAR_KHR,
-                VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                transfer,
                 true,
             ),
             (
                 VK_FORMAT_R8G8B8A8_UNORM,
                 VK_COLOR_SPACE_SRGB_NONLINEAR_KHR,
-                VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                transfer,
                 true,
             ),
             (
@@ -489,13 +685,13 @@ mod tests {
             (
                 VK_FORMAT_B8G8R8A8_UNORM,
                 VK_COLOR_SPACE_HDR10_ST2084_EXT,
-                VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                transfer,
                 false,
             ),
             (
                 VK_FORMAT_A2B10G10R10_UNORM_PACK32,
                 VK_COLOR_SPACE_SRGB_NONLINEAR_KHR,
-                VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                transfer,
                 false,
             ),
         ];
@@ -522,9 +718,10 @@ fn offscreen_capture() {
     let root = deps.join(format!("dlssnr-{RELEASE}"));
     assert!(installed(&root));
     crate::settings::install(crate::settings::Settings::for_tools());
-    configure(root, false);
+    configure(root, false, false, Controls::DEFAULT);
     let ctx = VkContext::global().unwrap();
     assert!(ctx.extensions.dlssnr);
+    assert!(adjustable(), "update the DLSSNR-AMD adapter with setup");
     assert!(!ctx.extensions.fp8_cooperative_matrix);
     set_enabled(true);
     let mut build = Build::default();
@@ -537,6 +734,14 @@ fn offscreen_capture() {
     for (name, width, height, color, format) in [
         ("output", 1280, 720, sdr, bgra),
         ("resized", 960, 540, sdr, rgba),
+        ("pq", 1280, 720, hdr, VK_FORMAT_A2B10G10R10_UNORM_PACK32),
+        (
+            "pq reverse",
+            960,
+            540,
+            hdr,
+            VK_FORMAT_A2R10G10B10_UNORM_PACK32,
+        ),
         ("unsupported", 960, 540, hdr, rgba),
         ("returned", 1280, 720, sdr, bgra),
     ] {
@@ -545,8 +750,8 @@ fn offscreen_capture() {
             colorSpace: color,
         };
         let extent = VkExtent2D { width, height };
-        let mut session = Session::for_surface(ctx, false, surface, transfer, extent);
-        assert_eq!(session.is_some(), color == sdr);
+        let mut session = Session::for_surface(ctx, surface, transfer, extent);
+        assert_eq!(session.is_some(), name != "unsupported");
         if let Some(s) = &mut session {
             assert!(!s.ready(&mut build, ctx));
             s.runtime = Some(build.worker.take().unwrap().join().unwrap().unwrap());
@@ -556,7 +761,14 @@ fn offscreen_capture() {
             .flat_map(|i| {
                 let x = i % width;
                 let y = i / width;
-                [x as u8, y as u8, ((x ^ y) & 32) as u8 * 7, 255]
+                if color == hdr {
+                    let red = 80 + x * 800 / width;
+                    let green = 80 + y * 800 / height;
+                    let blue = 200 + ((x ^ y) & 32) * 12;
+                    (red | green << 10 | blue << 20 | (i % 4) << 30).to_le_bytes()
+                } else {
+                    [x as u8, y as u8, ((x ^ y) & 32) as u8 * 7, 255]
+                }
             })
             .collect();
         let colour = VK_IMAGE_ASPECT_COLOR_BIT;
@@ -584,7 +796,11 @@ fn offscreen_capture() {
             VkImageSubresourceLayers::single(colour, 0, 0),
             [width, height, 1],
         );
-        for frame in 1..=if session.is_some() { 2 } else { 1 } {
+        let frames = if session.is_some() { 3 } else { 1 };
+        for frame in 1..=frames {
+            // The identical third frame should pass through when intensity goes to zero,
+            // even though the previous frame was rendered at full strength.
+            edit_controls(|c| c.intensity = if frame == 3 { 0.0 } else { 1.0 });
             ctx.submit_one_shot(ctx.graphics_queue(), |cmd| {
                 let transition = |a, b| barrier(ctx, cmd, &[image_barrier(img, COLOUR, a, b)]);
                 transition(
@@ -632,10 +848,25 @@ fn offscreen_capture() {
                 .zip(result.chunks_exact(4))
                 .filter(|(a, b)| a[..3] != b[..3])
                 .count();
-            if color == hdr {
-                assert_eq!(data, result);
+            if session.is_none() || frame == 3 {
+                assert!(
+                    data == result,
+                    "{name} frame {frame}: {changed} changed pixels"
+                );
             } else {
-                assert!(!session.as_ref().unwrap().failed);
+                if color == hdr {
+                    assert!(
+                        data.chunks_exact(4)
+                            .zip(result.chunks_exact(4))
+                            .all(|(a, b)| a[3] >> 6 == b[3] >> 6),
+                        "{name} alpha"
+                    );
+                    let highlights = result
+                        .chunks_exact(4)
+                        .filter(|px| u16::from_le_bytes([px[0], px[1]]) & 1023 > 700)
+                        .count();
+                    assert!(highlights > data.len() / 100, "{name} lost HDR highlights");
+                }
                 assert!(changed > data.len() / 80, "{name} frame {frame}: {changed}");
             }
         }

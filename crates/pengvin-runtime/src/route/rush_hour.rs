@@ -332,7 +332,7 @@ fn nearby(n: &Natives<'_>, ped: Ped, kind: Native, mut visit: impl FnMut(Ped)) {
     if !pengvin_loader::title_read::read(array.saturating_add(40), data) {
         return;
     }
-    for item in data.chunks_exact(16) {
+    for item in data.as_chunks::<16>().0 {
         let entity = [
             u64::from_le_bytes(item[..8].try_into().unwrap()),
             u64::from_le_bytes(item[8..].try_into().unwrap()),

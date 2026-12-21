@@ -126,8 +126,36 @@ static PLACED: &[Setting] = &[
         .mapped(Map::Upscalers).then(Then::Dependents).noted(upscaler_note),
     choice(SID_UPS_QUAL.showing(draft::quality), (0x5056_0303, c"Upscaler Quality"), (0x5056_0304, c"Lower is faster but blurrier."), Last::Live(draft::quality_last), Label::Each(quality_label))
         .locked(|| (upscaler() == Upscaler::Off as i32).then_some(H_DIS_UPS_OFF)).noted(quality_note),
-    toggle(SID_NEURAL_RENDERING, (0x5056_0397, c"Neural rendering (DLSSNR-AMD)"), (0x5056_0398, c"Refines fine detail at the cost of GPU time."))
-        .when(|| draft::neural_rendering() || gpu_caps::neural_gpu()).locked(neural_rendering_lock),
+    toggle(SID_NEURAL_RENDERING, (0x5056_0397, c"DLSSNR-AMD"), (0x5056_0398, c"Refines fine detail at the cost of GPU time."))
+        .when(|| draft::neural_rendering() || gpu_caps::neural_gpu()).locked(neural_rendering_lock).then(Then::Rebuild),
+    list(SID_NEURAL_MODEL, (0x5056_0901, c"Model"), (0x5056_0902, c"Changes the neural rendering model on the next launch."), crate::settings::NeuralModel::MENU)
+        .when(|| draft::neural_rendering() && gpu_caps::neural_gpu() && pengvin_gpu::vk::dlssnr::selectable()).locked(neural_controls_lock),
+    list(SID_NEURAL_STYLE, (0x5056_0903, c"Style"), (0x5056_0904, c"Changes the colour and contrast of the picture."), crate::settings::NeuralStyle::MENU)
+        .when(neural_controls).locked(neural_controls_lock).then(Then::Rebuild),
+    toggle(SID_NEURAL_STYLE_GRADE, (0x5056_0917, c"Style grading"), (0x5056_0918, c"Applies the selected style's colour grade."))
+        .when(|| neural_controls() && draft::neural_style() != 0).locked(neural_controls_lock).then(Then::Rebuild),
+    toggle(SID_NEURAL_GRADE_ACCELERATION, (0x5056_0919, c"Accelerated grading"), (0x5056_091a, c"Reduces the cost of colour grading."))
+        .when(|| neural_controls() && draft::neural_style() != 0 && draft::neural_style_grade()).locked(neural_controls_lock),
+    percent(SID_NEURAL_INTENSITY, (0x5056_0905, c"Intensity"), (0x5056_0906, c"Higher values make the effect stronger."), crate::settings::NeuralStrength::STEPS)
+        .when(neural_controls).locked(neural_controls_lock),
+    percent(SID_NEURAL_LOCAL_TONE, (0x5056_0907, c"Local tone"), (0x5056_0908, c"Adjusts the contrast between nearby light and dark areas."), crate::settings::NeuralStrength::STEPS)
+        .when(neural_controls).locked(neural_controls_lock),
+    percent(SID_NEURAL_LOCAL_STRUCTURE, (0x5056_0909, c"Local detail"), (0x5056_090a, c"Adjusts the definition of fine textures."), crate::settings::NeuralStrength::STEPS)
+        .when(neural_controls).locked(neural_controls_lock),
+    toggle(SID_NEURAL_AUTOMATIC_MASK, (0x5056_090b, c"Detect skin"), (0x5056_090c, c"Lets you adjust skin detail separately."))
+        .when(neural_controls).locked(neural_controls_lock).then(Then::Rebuild),
+    toggle(SID_NEURAL_SKIN_LINKED, (0x5056_090d, c"Match local detail"), (0x5056_090e, c"Keeps skin detail at the same strength as other textures."))
+        .when(|| neural_controls() && draft::neural_automatic_mask()).locked(neural_controls_lock).then(Then::Rebuild),
+    percent(SID_NEURAL_SKIN_STRUCTURE, (0x5056_090f, c"Skin detail"), (0x5056_0910, c"Lower values soften skin textures."), crate::settings::NeuralStrength::STEPS)
+        .when(|| neural_controls() && draft::neural_automatic_mask() && !draft::neural_skin_linked()).locked(neural_controls_lock),
+    toggle(SID_NEURAL_SEED_FIXED, (0x5056_0911, c"Fixed noise pattern"), (0x5056_0912, c"Keeps the grain pattern steady across frames."))
+        .when(neural_controls).locked(neural_controls_lock),
+    toggle(SID_NEURAL_PRE_HISTORY, (0x5056_0913, c"Input history"), (0x5056_0914, c"Uses previous frames to stabilise detail."))
+        .when(neural_controls).locked(neural_controls_lock),
+    toggle(SID_NEURAL_HISTORY_F16, (0x5056_091b, c"16-bit history"), (0x5056_091c, c"Uses less video memory for previous frames."))
+        .when(neural_controls).locked(neural_controls_lock),
+    percent(SID_NEURAL_HISTORY_STRENGTH, (0x5056_0915, c"Frame blending"), (0x5056_0916, c"Higher values reduce flicker but can leave trails in motion."), crate::settings::NeuralHistory::STEPS)
+        .when(neural_controls).locked(neural_controls_lock),
     list(SID_FSR4_MODEL, (0x5056_0309, c"FSR 4 Model"), (0x5056_030a, c"Auto runs AMD's choice for this card. INT8 and Lite cost less on cards without FP8."), Fsr4Model::MENU)
         .when(|| fidelityfx::models::hooked() || fidelityfx::serving()).locked(|| (upscaler() != Upscaler::Fsr4 as i32).then_some(H_DIS_NEED_FSR4)),
     percent(SID_SHARPNESS, (0x5056_0307, c"FSR Sharpness"), (0x5056_0308, c"Higher is crisper. Too high adds halos."), pengvin_hle::settings::FsrSharpness::STEPS)
@@ -602,6 +630,9 @@ unsafe fn push_layout(base: usize, items: usize, group: &str) {
         if keys.is_empty() {
             continue;
         }
+        if keys.first() == Some(&shared::NEURAL_RENDERING) && !draft::neural_rendering() && !gpu_caps::neural_gpu() {
+            continue;
+        }
         let section = unsafe { open_section(base, items, H_SECTION + index as u32, order) };
         order -= 2;
         for key in keys {
@@ -772,20 +803,23 @@ fn choose_output(row: i32) {
     }
 }
 
+fn neural_controls() -> bool {
+    draft::neural_rendering() && gpu_caps::neural_gpu() && pengvin_gpu::vk::dlssnr::adjustable()
+}
+
 fn neural_rendering_lock() -> Option<u32> {
-    use shared::NeuralIssue;
     // A saved choice must still be switchable after a change of GPU or output.
     if draft::neural_rendering() {
         return None;
     }
-    gpu_caps::neural_issue(
-        crate::settings::get().display.hdr,
-        draft::generation() != FrameGeneration::Off as i32,
-    ).map(|issue| match issue {
+    neural_controls_lock()
+}
+
+fn neural_controls_lock() -> Option<u32> {
+    use shared::NeuralIssue;
+    gpu_caps::neural_issue().map(|issue| match issue {
         NeuralIssue::Gpu => H_DIS_NR_GPU,
         NeuralIssue::Model => H_DIS_NR_SETUP,
-        NeuralIssue::Hdr => H_DIS_NR_HDR,
-        NeuralIssue::Generation => H_DIS_NR_FG,
     })
 }
 

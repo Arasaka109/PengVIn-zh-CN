@@ -1729,6 +1729,33 @@ impl InUse {
     }
 }
 
+pub(crate) fn reclaim_card_spares() -> bool {
+    let Some(heap) = HEAP.get() else {
+        return false;
+    };
+    let mut freed = false;
+    for (kind, lock) in heap.kinds.iter().enumerate() {
+        let kind = kind as u32;
+        if !device_local(heap.ctx, kind) {
+            continue;
+        }
+        let gone = {
+            let mut k = locked(lock);
+            if k.capacity == 0 {
+                continue;
+            }
+            k.surplus(0, true)
+        };
+        if !gone.is_empty() {
+            freed = true;
+            for backing in gone {
+                heap.release(kind, backing);
+            }
+        }
+    }
+    freed
+}
+
 pub(crate) fn tell_images(when: &str) {
     for what in ImageUse::ALL {
         let classes: Vec<_> = (0..SIZE_CLASSES.len()).map(|class| IN_USE.get(what, class)).collect();

@@ -175,11 +175,15 @@ fn release_with(t: &At, tex: usize) -> Done<u64> {
         let memory = get::<u64>(tex + 0x18);
         // 0x4FB0465
         if get::<u8>(tex + 0x44) & 0x40 != 0 && memory != 0 {
-            return Err(Unreached {
-                at: 0x4FB_0508,
-                what: "tex_release of a texture with description flag 0x40 and memory",
-                refused: None,
-            });
+            static WARNED: AtomicBool = AtomicBool::new(false);
+            if !WARNED.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    memory = format_args!("{memory:#x}"),
+                    "mips: tex_release of a texture with description flag 0x40 and memory \
+                     (the title's assert at 0x4fb0508); released as the title goes on after it, \
+                     the memory left to its owner"
+                );
+            }
         }
         // 0x4FB0479
         let mut parts = Block::<32>::new();

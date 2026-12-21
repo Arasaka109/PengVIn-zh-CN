@@ -138,6 +138,10 @@ impl Driver {
         }
     }
 
+    pub(crate) fn radv(settings: &Settings) -> Self {
+        Self { family: Family::Radv, icd: Some(settings.paths.radv_icd()), reason: "driver.vulkan".to_owned() }
+    }
+
     pub fn preferred(settings: &Settings, gpus: &[Gpu]) -> Self {
         let named = |family, icd, reason: &str| Self {
             family,
@@ -147,7 +151,7 @@ impl Driver {
         let has_nvidia = || gpus.iter().any(|gpu| gpu.vendor == NVIDIA) || nvidia_version().is_some();
         let patched = Some(settings.paths.radv_icd());
         match &settings.driver.vulkan {
-            Vulkan::Radv => named(Family::Radv, patched, "driver.vulkan"),
+            Vulkan::Radv => Self::radv(settings),
             Vulkan::Host if has_nvidia() => Self::nvidia("driver.vulkan"),
             Vulkan::Host => named(Family::Radv, patched, "no NVIDIA GPU for driver.vulkan = host"),
             Vulkan::Manifest { icd, family } => named(*family, Some(icd.to_path_buf()), "driver.vulkan"),

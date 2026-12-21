@@ -1793,7 +1793,7 @@ mod tests {
         let mut dev_raw = ptr::null_mut();
         unsafe {
             assert_eq!(
-                ((*(*enumerator).vtable).GetDefaultAudioEndpoint)(
+                ((*enumerator).vtable.GetDefaultAudioEndpoint)(
                     enumerator,
                     E_RENDER,
                     0,
@@ -1806,7 +1806,7 @@ mod tests {
         let mut client_raw = ptr::null_mut();
         unsafe {
             assert_eq!(
-                ((*(*dev).vtable).Activate)(
+                ((*dev).vtable.Activate)(
                     dev,
                     &IID_IAUDIO_CLIENT,
                     0x17,
@@ -1848,7 +1848,7 @@ mod tests {
         assert!(!raw.is_null());
         let enumerator = raw.cast::<IMMDeviceEnumerator>();
         unsafe {
-            assert_eq!(((*(*enumerator).vtable).Release)(enumerator), 0);
+            assert_eq!(((*enumerator).vtable.Release)(enumerator), 0);
         }
     }
 
@@ -1858,7 +1858,7 @@ mod tests {
         unsafe {
             let mut col_raw = ptr::null_mut();
             assert_eq!(
-                ((*(*enumerator).vtable).EnumAudioEndpoints)(
+                ((*enumerator).vtable.EnumAudioEndpoints)(
                     enumerator,
                     E_RENDER,
                     DEVICE_STATE_ACTIVE,
@@ -1868,35 +1868,35 @@ mod tests {
             );
             let col = col_raw.cast::<IMMDeviceCollection>();
             let mut count = 0;
-            assert_eq!(((*(*col).vtable).GetCount)(col, &mut count), S_OK);
+            assert_eq!(((*col).vtable.GetCount)(col, &mut count), S_OK);
             assert_eq!(count, 1);
 
             let mut dev_raw = ptr::null_mut();
-            assert_eq!(((*(*col).vtable).Item)(col, 1, &mut dev_raw), E_INVALIDARG);
-            assert_eq!(((*(*col).vtable).Item)(col, 0, &mut dev_raw), S_OK);
+            assert_eq!(((*col).vtable.Item)(col, 1, &mut dev_raw), E_INVALIDARG);
+            assert_eq!(((*col).vtable.Item)(col, 0, &mut dev_raw), S_OK);
             let dev = dev_raw.cast::<IMMDevice>();
 
             let mut state = 0;
-            assert_eq!(((*(*dev).vtable).GetState)(dev, &mut state), S_OK);
+            assert_eq!(((*dev).vtable.GetState)(dev, &mut state), S_OK);
             assert_eq!(state, DEVICE_STATE_ACTIVE);
 
             let mut id_ptr = ptr::null_mut();
-            assert_eq!(((*(*dev).vtable).GetId)(dev, &mut id_ptr), S_OK);
+            assert_eq!(((*dev).vtable.GetId)(dev, &mut id_ptr), S_OK);
             assert_eq!(read_utf16_lossy(id_ptr), DEFAULT_DEVICE_ID);
 
             let mut dev2_raw = ptr::null_mut();
             assert_eq!(
-                ((*(*enumerator).vtable).GetDevice)(enumerator, id_ptr, &mut dev2_raw),
+                ((*enumerator).vtable.GetDevice)(enumerator, id_ptr, &mut dev2_raw),
                 S_OK
             );
             assert!(!dev2_raw.is_null());
             let dev2 = dev2_raw.cast::<IMMDevice>();
-            assert_eq!(((*(*dev2).vtable).Release)(dev2), 0);
+            assert_eq!(((*dev2).vtable.Release)(dev2), 0);
             libc::free(id_ptr.cast());
 
             let mut ps_raw = ptr::null_mut();
             assert_eq!(
-                ((*(*dev).vtable).OpenPropertyStore)(dev, 0, &mut ps_raw),
+                ((*dev).vtable.OpenPropertyStore)(dev, 0, &mut ps_raw),
                 S_OK
             );
             let ps = ps_raw.cast::<IPropertyStore>();
@@ -1909,7 +1909,7 @@ mod tests {
                 data1: 0,
             };
             assert_eq!(
-                ((*(*ps).vtable).GetValue)(ps, &PKEY_DEVICE_FRIENDLY_NAME, &mut pv),
+                ((*ps).vtable.GetValue)(ps, &PKEY_DEVICE_FRIENDLY_NAME, &mut pv),
                 S_OK
             );
             assert_eq!(pv.vt, VT_LPWSTR);
@@ -1918,7 +1918,7 @@ mod tests {
             libc::free(name_ptr.cast());
 
             assert_eq!(
-                ((*(*ps).vtable).GetValue)(ps, &PKEY_AUDIO_ENGINE_DEVICE_FORMAT, &mut pv),
+                ((*ps).vtable.GetValue)(ps, &PKEY_AUDIO_ENGINE_DEVICE_FORMAT, &mut pv),
                 S_OK
             );
             assert_eq!(pv.vt, VT_BLOB);
@@ -1926,7 +1926,7 @@ mod tests {
             libc::free(pv.data1 as usize as *mut c_void);
 
             assert_eq!(
-                ((*(*ps).vtable).GetValue)(ps, &PKEY_AUDIO_ENDPOINT_FORM_FACTOR, &mut pv),
+                ((*ps).vtable.GetValue)(ps, &PKEY_AUDIO_ENDPOINT_FORM_FACTOR, &mut pv),
                 S_OK
             );
             assert_eq!((pv.vt, pv.data0), (VT_UI4, u64::from(FORM_FACTOR_SPEAKERS)));
@@ -1935,12 +1935,12 @@ mod tests {
                 fmtid: IID_IUNKNOWN,
                 pid: 99,
             };
-            assert_eq!(((*(*ps).vtable).GetValue)(ps, &unknown_key, &mut pv), S_OK);
+            assert_eq!(((*ps).vtable.GetValue)(ps, &unknown_key, &mut pv), S_OK);
             assert_eq!(pv.vt, VT_EMPTY);
 
             let mut cap_raw = ptr::null_mut();
             assert_eq!(
-                ((*(*enumerator).vtable).GetDefaultAudioEndpoint)(
+                ((*enumerator).vtable.GetDefaultAudioEndpoint)(
                     enumerator,
                     E_CAPTURE,
                     0,
@@ -1949,10 +1949,10 @@ mod tests {
                 E_NOTFOUND
             );
 
-            assert_eq!(((*(*ps).vtable).Release)(ps), 0);
-            assert_eq!(((*(*dev).vtable).Release)(dev), 0);
-            assert_eq!(((*(*col).vtable).Release)(col), 0);
-            assert_eq!(((*(*enumerator).vtable).Release)(enumerator), 0);
+            assert_eq!(((*ps).vtable.Release)(ps), 0);
+            assert_eq!(((*dev).vtable.Release)(dev), 0);
+            assert_eq!(((*col).vtable.Release)(col), 0);
+            assert_eq!(((*enumerator).vtable.Release)(enumerator), 0);
         }
     }
 
@@ -1960,7 +1960,7 @@ mod tests {
     fn event_driven_wasapi_render_loop_with_n04_event_handle() {
         let (enumerator, dev, client) = activate_null_client();
         unsafe {
-            let vtbl = &*(*client).vtable;
+            let vtbl = (*client).vtable;
             let mut mix_ptr = ptr::null_mut();
             assert_eq!((vtbl.GetMixFormat)(client, &mut mix_ptr), S_OK);
             assert!(!mix_ptr.is_null());
@@ -2039,15 +2039,15 @@ mod tests {
             let vol = vol_raw.cast::<ISimpleAudioVolume>();
 
             assert_eq!(
-                ((*(*vol).vtable).SetMasterVolume)(vol, 1.5, ptr::null()),
+                ((*vol).vtable.SetMasterVolume)(vol, 1.5, ptr::null()),
                 E_INVALIDARG
             );
             assert_eq!(
-                ((*(*vol).vtable).SetMasterVolume)(vol, 0.5, ptr::null()),
+                ((*vol).vtable.SetMasterVolume)(vol, 0.5, ptr::null()),
                 S_OK
             );
             let mut level = 0.0;
-            assert_eq!(((*(*vol).vtable).GetMasterVolume)(vol, &mut level), S_OK);
+            assert_eq!(((*vol).vtable.GetMasterVolume)(vol, &mut level), S_OK);
             assert!((level - 0.5).abs() < 1e-6);
 
             assert_eq!((vtbl.Start)(client), S_OK);
@@ -2065,14 +2065,14 @@ mod tests {
 
                 let mut data = ptr::null_mut();
                 assert_eq!(
-                    ((*(*render).vtable).GetBuffer)(render, to_write, &mut data),
+                    ((*render).vtable.GetBuffer)(render, to_write, &mut data),
                     S_OK
                 );
                 assert!(!data.is_null());
 
                 let mut data2 = ptr::null_mut();
                 assert_eq!(
-                    ((*(*render).vtable).GetBuffer)(render, 1, &mut data2),
+                    ((*render).vtable.GetBuffer)(render, 1, &mut data2),
                     AUDCLNT_E_OUT_OF_ORDER
                 );
 
@@ -2086,10 +2086,10 @@ mod tests {
                         samples[i * 2] = s;
                         samples[i * 2 + 1] = s;
                     }
-                    assert_eq!(((*(*render).vtable).ReleaseBuffer)(render, to_write, 0), S_OK);
+                    assert_eq!(((*render).vtable.ReleaseBuffer)(render, to_write, 0), S_OK);
                 } else {
                     assert_eq!(
-                        ((*(*render).vtable).ReleaseBuffer)(
+                        ((*render).vtable.ReleaseBuffer)(
                             render,
                             to_write,
                             AUDCLNT_BUFFERFLAGS_SILENT
@@ -2102,10 +2102,10 @@ mod tests {
             let mut freq = 0;
             let mut pos = 0;
             let mut qpc = 0;
-            assert_eq!(((*(*clock).vtable).GetFrequency)(clock, &mut freq), S_OK);
+            assert_eq!(((*clock).vtable.GetFrequency)(clock, &mut freq), S_OK);
             assert_eq!(freq, 48_000);
             assert_eq!(
-                ((*(*clock).vtable).GetPosition)(clock, &mut pos, &mut qpc),
+                ((*clock).vtable.GetPosition)(clock, &mut pos, &mut qpc),
                 S_OK
             );
             assert!(pos >= 480, "expected >= 480 frames played, got {pos}");
@@ -2115,17 +2115,17 @@ mod tests {
             assert_eq!((vtbl.Stop)(client), S_OK);
             assert_eq!((vtbl.Reset)(client), S_OK);
             assert_eq!(
-                ((*(*clock).vtable).GetPosition)(clock, &mut pos, ptr::null_mut()),
+                ((*clock).vtable.GetPosition)(clock, &mut pos, ptr::null_mut()),
                 S_OK
             );
             assert_eq!(pos, 0);
 
-            assert_eq!(((*(*vol).vtable).Release)(vol), 0);
-            assert_eq!(((*(*clock).vtable).Release)(clock), 0);
-            assert_eq!(((*(*render).vtable).Release)(render), 0);
+            assert_eq!(((*vol).vtable.Release)(vol), 0);
+            assert_eq!(((*clock).vtable.Release)(clock), 0);
+            assert_eq!(((*render).vtable.Release)(render), 0);
             assert_eq!((vtbl.Release)(client), 0);
-            assert_eq!(((*(*dev).vtable).Release)(dev), 0);
-            assert_eq!(((*(*enumerator).vtable).Release)(enumerator), 0);
+            assert_eq!(((*dev).vtable.Release)(dev), 0);
+            assert_eq!(((*enumerator).vtable.Release)(enumerator), 0);
             assert_ne!(pengvin_win32::sync::CloseHandle(event), 0);
         }
     }
@@ -2136,7 +2136,7 @@ mod tests {
         unsafe {
             let mut client3_raw = ptr::null_mut();
             assert_eq!(
-                ((*(*client).vtable).QueryInterface)(client, &IID_IAUDIO_CLIENT3, &mut client3_raw),
+                ((*client).vtable.QueryInterface)(client, &IID_IAUDIO_CLIENT3, &mut client3_raw),
                 S_OK
             );
             let client3 = client3_raw.cast::<IAudioClient>();
@@ -2153,7 +2153,7 @@ mod tests {
 
             let (mut def_p, mut fund_p, mut min_p, mut max_p) = (0, 0, 0, 0);
             assert_eq!(
-                ((*(*client3).vtable).GetSharedModeEnginePeriod)(
+                ((*client3).vtable.GetSharedModeEnginePeriod)(
                     client3,
                     &pcm16,
                     &mut def_p,
@@ -2166,7 +2166,7 @@ mod tests {
             assert!(min_p > 0 && def_p >= min_p && max_p >= def_p);
 
             assert_eq!(
-                ((*(*client3).vtable).InitializeSharedAudioStream)(
+                ((*client3).vtable.InitializeSharedAudioStream)(
                     client3,
                     0,
                     def_p,
@@ -2177,43 +2177,43 @@ mod tests {
             );
 
             assert_eq!(
-                ((*(*client3).vtable).SetEventHandle)(client3, ptr::dangling_mut::<c_void>()),
+                ((*client3).vtable.SetEventHandle)(client3, ptr::dangling_mut::<c_void>()),
                 AUDCLNT_E_EVENTHANDLE_NOT_EXPECTED
             );
 
             let mut buf_size = 0;
-            assert_eq!(((*(*client3).vtable).GetBufferSize)(client3, &mut buf_size), S_OK);
+            assert_eq!(((*client3).vtable.GetBufferSize)(client3, &mut buf_size), S_OK);
 
             let mut render_raw = ptr::null_mut();
             assert_eq!(
-                ((*(*client3).vtable).GetService)(client3, &IID_IAUDIO_RENDER_CLIENT, &mut render_raw),
+                ((*client3).vtable.GetService)(client3, &IID_IAUDIO_RENDER_CLIENT, &mut render_raw),
                 S_OK
             );
             let render = render_raw.cast::<IAudioRenderClient>();
 
             let mut data = ptr::null_mut();
             assert_eq!(
-                ((*(*render).vtable).GetBuffer)(render, buf_size + 1, &mut data),
+                ((*render).vtable.GetBuffer)(render, buf_size + 1, &mut data),
                 AUDCLNT_E_BUFFER_TOO_LARGE
             );
 
-            assert_eq!(((*(*render).vtable).GetBuffer)(render, 64, &mut data), S_OK);
+            assert_eq!(((*render).vtable.GetBuffer)(render, 64, &mut data), S_OK);
             assert_eq!(
-                ((*(*render).vtable).ReleaseBuffer)(render, 65, 0),
+                ((*render).vtable.ReleaseBuffer)(render, 65, 0),
                 AUDCLNT_E_INVALID_SIZE
             );
-            assert_eq!(((*(*render).vtable).ReleaseBuffer)(render, 0, 0), S_OK);
+            assert_eq!(((*render).vtable.ReleaseBuffer)(render, 0, 0), S_OK);
 
             let padding = || {
                 let mut padding = 0;
-                assert_eq!(((*(*client3).vtable).GetCurrentPadding)(client3, &mut padding), S_OK);
+                assert_eq!(((*client3).vtable.GetCurrentPadding)(client3, &mut padding), S_OK);
                 padding
             };
             let write = |frames: u32| {
                 let mut data = ptr::null_mut();
-                assert_eq!(((*(*render).vtable).GetBuffer)(render, frames, &mut data), S_OK);
+                assert_eq!(((*render).vtable.GetBuffer)(render, frames, &mut data), S_OK);
                 std::slice::from_raw_parts_mut(data.cast::<i16>(), frames as usize * 2).fill(16_384);
-                assert_eq!(((*(*render).vtable).ReleaseBuffer)(render, frames, 0), S_OK);
+                assert_eq!(((*render).vtable.ReleaseBuffer)(render, frames, 0), S_OK);
             };
             // The sink's reserve (40 ms at the stream's 44.1 kHz) fills first, unseen: the title is told
             // the queue is empty and has its whole buffer to write, however much of it fills the reserve.
@@ -2227,11 +2227,11 @@ mod tests {
             write(64);
             assert_eq!(padding(), 64);
 
-            assert_eq!(((*(*render).vtable).Release)(render), 0);
-            assert_eq!(((*(*client3).vtable).Release)(client3), 1);
-            assert_eq!(((*(*client).vtable).Release)(client), 0);
-            assert_eq!(((*(*dev).vtable).Release)(dev), 0);
-            assert_eq!(((*(*enumerator).vtable).Release)(enumerator), 0);
+            assert_eq!(((*render).vtable.Release)(render), 0);
+            assert_eq!(((*client3).vtable.Release)(client3), 1);
+            assert_eq!(((*client).vtable.Release)(client), 0);
+            assert_eq!(((*dev).vtable.Release)(dev), 0);
+            assert_eq!(((*enumerator).vtable.Release)(enumerator), 0);
         }
     }
 
@@ -2253,13 +2253,13 @@ mod tests {
             let mut hr = E_FAIL;
             let mut iface = ptr::null_mut();
             unsafe {
-                if ((*(*op).vtable).GetActivateResult)(op, &mut hr, &mut iface) == S_OK
+                if ((*op).vtable.GetActivateResult)(op, &mut hr, &mut iface) == S_OK
                     && hr == S_OK
                     && !iface.is_null()
                 {
                     handler.got_client.store(true, Ordering::SeqCst);
                     let client = iface.cast::<IAudioClient>();
-                    let _ = ((*(*client).vtable).Release)(client);
+                    let _ = ((*client).vtable.Release)(client);
                 }
             }
             S_OK
@@ -2298,7 +2298,7 @@ mod tests {
         assert!(!op_raw.is_null());
         unsafe {
             let op = op_raw.cast::<IActivateAudioInterfaceAsyncOperation>();
-            assert_eq!(((*(*op).vtable).Release)(op), 0);
+            assert_eq!(((*op).vtable.Release)(op), 0);
         }
     }
 }

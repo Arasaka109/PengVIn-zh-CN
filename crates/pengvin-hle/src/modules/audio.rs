@@ -1037,7 +1037,7 @@ mod tests {
     /// Two packets of two tone frames each.
     fn tone_stream() -> Vec<u8> {
         let mut data = vec![0xffu8; 2 * xma::PACKET_BYTES];
-        for packet in data.chunks_exact_mut(xma::PACKET_BYTES) {
+        for packet in data.as_chunks_mut::<{ xma::PACKET_BYTES }>().0 {
             packet[..4].copy_from_slice(&(2u32 << 26).to_be_bytes());
             packet[4..4 + 69].copy_from_slice(&TONE_FRAME);
             packet[73..73 + 69].copy_from_slice(&TONE_FRAME);

@@ -164,6 +164,9 @@ struct Record<T, D> {
     range: Range,
     shown: Option<(u32, Arc<T>)>,
     shown_whole: bool,
+    /// A growth was dropped to keep the complete texture shown: the levels between `target`
+    /// and the shown ones are held by no texture.
+    dropped_growth: bool,
     target: u32,
     changes: VecDeque<Change<T>>,
     next_change: u64,
@@ -177,6 +180,7 @@ impl<T, D> Record<T, D> {
             range,
             shown: None,
             shown_whole: false,
+            dropped_growth: false,
             target: range.levels,
             changes: VecDeque::new(),
             next_change: 0,
@@ -190,11 +194,32 @@ impl<T, D> Record<T, D> {
         self.content.map(|content| Name { content, first })
     }
 
+    fn level_delta(&self, first: u32) -> (u32, u32) {
+        let before = self.target;
+        if first < before
+            && self.range.desc[0] == 4
+            && (!self.shown_whole
+                || self.shown.as_ref().is_none_or(|(base, _)| *base > before)
+                || self.changes.iter().any(|c| c.new.0 > before))
+        {
+            return (first, self.range.levels.max(first));
+        }
+        // After a dropped growth, the next change also brings the levels it never delivered,
+        // even when it asks for the same first level again.
+        let held = match &self.shown {
+            Some((base, _)) if self.dropped_growth && *base > first => {
+                (*base).min(self.range.levels)
+            }
+            _ => before,
+        };
+        (first, held.max(first))
+    }
+
     fn begin(&mut self, first: u32, texture: Option<Arc<T>>, found: bool) {
-        let end = if found { first } else { self.target.max(first) };
+        let new = if found { (first, first) } else { self.level_delta(first) };
         self.changes.push_back(Change {
             id: self.next_change,
-            new: (first, end),
+            new,
             texture,
             open: Default::default(),
             phase: Phase::Reading,
@@ -321,6 +346,54 @@ fn locked<X>(lock: &Mutex<X>) -> MutexGuard<'_, X> {
 impl<T, U, D: Default> Default for Streamed<T, U, D> {
     fn default() -> Self {
         Self::with_limit(1 << 24)
+    }
+}
+
+fn missing_pieces(done: &BTreeSet<(u32, u32)>, (first, end): (u32, u32), slices: u32) -> usize {
+    (first..end)
+        .flat_map(|level| (0..slices).map(move |slice| (level, slice)))
+        .filter(|p| !done.contains(p))
+        .count()
+}
+
+// A complete, unshifted 2D read can replace missing retained mips or slices.
+// Keep the normal delta until all replacement pieces have landed.
+fn read_levels<T>(
+    range: &Range,
+    shown_whole: bool,
+    shown_first: Option<u32>,
+    front_id: Option<u64>,
+    c: &Change<T>,
+    offset: u64,
+    len: usize,
+) -> (u32, u32) {
+    if offset == 0
+        && len as u64 >= range.size
+        && range.kind == Kind::InPlace
+        && !range.shifted
+        && !c.found
+        && c.new.0 < c.new.1
+        && c.new.1 < range.levels
+        && range.desc[0] == 3
+        && (!shown_whole
+            || shown_first.is_none_or(|base| base > c.new.1)
+            || front_id.is_some_and(|id| id != c.id))
+    {
+        return (c.new.0, range.levels);
+    }
+    c.new
+}
+
+fn record_pieces<T>(
+    c: &mut Change<T>,
+    new: (u32, u32),
+    levels: u32,
+    slices: u32,
+    done: impl IntoIterator<Item = (u32, u32)>,
+) {
+    c.done.extend(done);
+    if new.1 > c.new.1 && missing_pieces(&c.done, (new.0, new.1.min(levels)), slices) == 0 {
+        c.new = new;
     }
 }
 
@@ -910,19 +983,32 @@ impl<T, U, D: Default> Streamed<T, U, D> {
         self.drain_unrun();
         let at = memory.at as usize;
         let mut memory = Some(memory);
-        self.finish(handle, change, |c, _| {
-            if !failed && let Some(texture) = &c.texture {
-                return Some(Landed {
+        self.visit(handle, |h| {
+            let r = h.slots.get(handle).ok()?;
+            let ops = Vec::new();
+            let range = r.range;
+            let shown_whole = r.shown_whole;
+            let shown_first = r.shown.as_ref().map(|(base, _)| *base);
+            let front_id = r.changes.front().map(|front| front.id);
+            let c = r.change(change)?;
+            let result = if !failed && let Some(texture) = &c.texture {
+                // SAFETY: `memory` is whole and unaliased (checked in `landed` above).
+                let len = memory.as_ref().map_or(0, |m| unsafe { m.bytes().len() });
+                let new = read_levels(&range, shown_whole, shown_first, front_id, c, offset, len);
+                Some(Landed {
                     handle,
                     texture: texture.clone(),
-                    new: c.new,
+                    new,
                     offset,
                     change,
                     memory: memory.take()?,
-                });
-            }
-            c.closed(at);
-            None
+                })
+            } else {
+                c.closed(at);
+                None
+            };
+            self.advance(handle, r, &mut h.gone_textures, ops);
+            Some(result)
         })?
     }
 
@@ -945,19 +1031,24 @@ impl<T, U, D: Default> Streamed<T, U, D> {
         done: Option<impl IntoIterator<Item = (u32, u32)>>,
         mut upload: Option<U>,
     ) {
-        let Landed { handle, change, memory, texture, .. } = landed;
+        let Landed { handle, change, memory, texture, new, .. } = landed;
         let at = memory.at as usize;
         self.drain_unrun();
-        self.finish(handle, change, |c, ops| {
+        self.visit(handle, |h| {
+            let Ok(r) = h.slots.get(handle) else { return };
+            let (levels, slices) = (r.range.levels, r.range.slices);
+            let mut ops = Vec::new();
+            let Some(c) = r.change(change) else { return };
             if let Some(upload) = upload.take() {
                 ops.push(Op::Upload { into: texture.clone(), upload });
             }
             if let Some(done) = done {
-                c.done.extend(done);
+                record_pieces(c, new, levels, slices, done);
             } else {
                 c.lost = true;
             }
             c.closed(at);
+            self.advance(handle, r, &mut h.gone_textures, ops);
         });
     }
 
@@ -1011,11 +1102,7 @@ impl<T, U, D: Default> Streamed<T, U, D> {
             return self.complete_found(handle, r, c.new.0, texture, gone, pending);
         }
         let (levels, slices) = (r.range.levels, r.range.slices);
-        let pieces =
-            |from: u32, to: u32| (from..to).flat_map(move |l| (0..slices).map(move |s| (l, s)));
-        let missing = pieces(c.new.0, c.new.1.min(levels))
-            .filter(|p| !c.done.contains(p))
-            .count();
+        let missing = missing_pieces(&c.done, (c.new.0, c.new.1.min(levels)), slices);
         if missing > 0 {
             self.premise(Premise::Place, || {
                 format!(
@@ -1030,6 +1117,9 @@ impl<T, U, D: Default> Streamed<T, U, D> {
             return;
         }
         let mut whole = missing == 0;
+        let mut copy = None;
+        // Levels between this change and the shown ones that no texture holds.
+        let mut gap = false;
         let lowest = c.new.1;
         if lowest < levels && slices != 0 {
             match &r.shown {
@@ -1038,6 +1128,7 @@ impl<T, U, D: Default> Streamed<T, U, D> {
                     let start = lowest.max(shown_first);
                     if lowest < shown_first {
                         whole = false;
+                        gap = r.dropped_growth;
                         let n = u64::from(start.min(levels) - lowest) * u64::from(slices);
                         self.premise(Premise::Place, || {
                             format!(
@@ -1049,11 +1140,7 @@ impl<T, U, D: Default> Streamed<T, U, D> {
                     }
                     if start < levels {
                         whole &= r.shown_whole;
-                        pending.push(Op::Copy {
-                            from: old.clone(),
-                            into: texture.clone(),
-                            range: CopyRange { levels: start..levels, slices },
-                        });
+                        copy = Some((old.clone(), CopyRange { levels: start..levels, slices }));
                     }
                 }
                 None => {
@@ -1067,6 +1154,23 @@ impl<T, U, D: Default> Streamed<T, U, D> {
                     });
                 }
             }
+        }
+        // Preserve a complete texture when a growth missed a requested level or slice, or
+        // leaves a retained level no texture holds (and for 3D volumes, whenever the result
+        // would be incomplete). Initial 2D uploads can still show.
+        let keep_existing = (r.shown_whole && (missing > 0 || gap || c.new.0 >= levels))
+            || (r.range.desc[0] == 4 && (!whole || c.new.0 >= levels));
+        if keep_existing {
+            r.dropped_growth |= c.new.0 < c.new.1;
+            gone.push(texture);
+            return;
+        }
+        if let Some((from, range)) = copy {
+            pending.push(Op::Copy {
+                from,
+                into: texture.clone(),
+                range,
+            });
         }
         pending.push(Op::Shows {
             handle,
@@ -1125,6 +1229,7 @@ impl<T, U, D: Default> Streamed<T, U, D> {
         gone: &mut Vec<Arc<T>>,
     ) {
         r.shown_whole = whole;
+        r.dropped_growth = false;
         if let Some((old_first, old)) = r.shown.replace((first, texture)) {
             if let Some(name) = r.name(old_first) {
                 self.with_kept(|store| store.release(name, &old, gone));

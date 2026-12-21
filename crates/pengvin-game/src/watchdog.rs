@@ -95,6 +95,40 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
     }
 }
 
+pub fn reason(
+    module: &str,
+    offset: usize,
+    bytes: &[u8],
+    rbx: u64,
+    rbp: u64,
+) -> Option<(Watchdog, String)> {
+    const STORE_TO_ZERO: [u8; 7] = [0xc7, 0x04, 0x25, 0, 0, 0, 0];
+    let value = match offset {
+        GPU_WAIT_STORE => 0x4d8b_d421u32,
+        0x258b000 => 0x2ef1_e94b,
+        0x29e0880 => 0x4d79_5ee1,
+        0x390e0c0 => 0xb90e_e778,
+        0x402ac70 => 0x1828_3088,
+        0x2215c35 | 0x2215da9 => 0,
+        _ => return None,
+    };
+    let site_bytes = [&STORE_TO_ZERO[..], &value.to_le_bytes()[..]].concat();
+    if !module.eq_ignore_ascii_case("game_scarlett_master.exe") || !bytes.starts_with(&site_bytes) {
+        return None;
+    }
+    let why = if rbx == 0 && rbp == 0 {
+        "no frame heartbeat for 30 s".to_owned()
+    } else {
+        format!("a watched entry 300 s old (countdown {rbp})")
+    };
+    let (kind, during) = if offset == GPU_WAIT_STORE {
+        (Watchdog::GpuWait, ", a thread in the title's GPU wait (+0x23cf6a0)")
+    } else {
+        (Watchdog::Frames, "")
+    };
+    Some((kind, format!("the title's hang watchdog: {why}{during}; the cause is the thread that stopped, not this one")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -128,38 +162,4 @@ mod tests {
             assert_eq!(h.code.len(), h.site.bytes.len(), "{}", h.site.what);
         }
     }
-}
-
-pub fn reason(
-    module: &str,
-    offset: usize,
-    bytes: &[u8],
-    rbx: u64,
-    rbp: u64,
-) -> Option<(Watchdog, String)> {
-    const STORE_TO_ZERO: [u8; 7] = [0xc7, 0x04, 0x25, 0, 0, 0, 0];
-    let value = match offset {
-        GPU_WAIT_STORE => 0x4d8b_d421u32,
-        0x258b000 => 0x2ef1_e94b,
-        0x29e0880 => 0x4d79_5ee1,
-        0x390e0c0 => 0xb90e_e778,
-        0x402ac70 => 0x1828_3088,
-        0x2215c35 | 0x2215da9 => 0,
-        _ => return None,
-    };
-    let site_bytes = [&STORE_TO_ZERO[..], &value.to_le_bytes()[..]].concat();
-    if !module.eq_ignore_ascii_case("game_scarlett_master.exe") || !bytes.starts_with(&site_bytes) {
-        return None;
-    }
-    let why = if rbx == 0 && rbp == 0 {
-        "no frame heartbeat for 30 s".to_owned()
-    } else {
-        format!("a watched entry 300 s old (countdown {rbp})")
-    };
-    let (kind, during) = if offset == GPU_WAIT_STORE {
-        (Watchdog::GpuWait, ", a thread in the title's GPU wait (+0x23cf6a0)")
-    } else {
-        (Watchdog::Frames, "")
-    };
-    Some((kind, format!("the title's hang watchdog: {why}{during}; the cause is the thread that stopped, not this one")))
 }

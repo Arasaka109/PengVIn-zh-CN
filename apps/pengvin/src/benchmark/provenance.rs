@@ -466,6 +466,13 @@ fn setting_rule(key: &str) -> Option<Rule> {
         | "display.heat_haze"
         | "display.colour_filter"
         | "display.depth_of_field"
+        | "display.neural_automatic_mask"
+        | "display.neural_skin_linked"
+        | "display.neural_seed_fixed"
+        | "display.neural_pre_history"
+        | "display.neural_style_grade"
+        | "display.neural_grade_acceleration"
+        | "display.neural_history_f16"
         | "display.neural_rendering"
         | "display.hud"
         | "display.hdr"
@@ -505,6 +512,11 @@ fn setting_rule(key: &str) -> Option<Rule> {
         | "profiling.deep_slow_ms"
         | "profiling.bare_every" => Rule::Unsigned,
         "dev.lod_scale" | "dev.fsr_sharpness" => Rule::OptionalNumber,
+        "display.neural_intensity"
+        | "display.neural_local_tone"
+        | "display.neural_local_structure"
+        | "display.neural_skin_structure"
+        | "display.neural_history_strength" => Rule::Number,
         "dev.mip_bias" | "display.perf_hud_scale" | "display.perf_hud_background" | "display.fsr_sharpness" => Rule::Number,
         // Exports from before HDR10 passed through carry this key; they stay readable.
         "display.hdr_paper_white" => Rule::Number,
@@ -549,6 +561,8 @@ fn setting_rule(key: &str) -> Option<Rule> {
         "display.hud_placement" => Rule::Choice(&["edges", "centered"]),
         "display.gamma" | "display.fov_third_person_foot" | "display.fov_third_person_vehicle"
         | "display.fov_first_person_foot" | "display.fov_first_person_vehicle" => Rule::OptionalNumber,
+        crate::settings::NeuralModel::KEY => Rule::Choice(crate::settings::NeuralModel::NAMES),
+        crate::settings::NeuralStyle::KEY => Rule::Choice(crate::settings::NeuralStyle::NAMES),
         crate::settings::AspectRatio::KEY => Rule::Choice(crate::settings::AspectRatio::NAMES),
         crate::settings::AntiAliasing::KEY => Rule::Choice(crate::settings::AntiAliasing::NAMES),
         // Exports from before display.upscaler name the upscaler by this key; they stay readable.

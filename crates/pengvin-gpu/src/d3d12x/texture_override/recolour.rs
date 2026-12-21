@@ -554,10 +554,12 @@ pub fn recolour(
                 (orig, iw, mask.eye.map_or(100.0, |e| e.reference))
             };
             let mut out = c;
-            if stamped.is_none() && zones_on && in_eye < 1.0 {
-                if let Some(z) = zone_colour(&mask.zones, colours, c, u, v, boxed) {
-                    out = mix(z, c, in_eye);
-                }
+            if stamped.is_none()
+                && zones_on
+                && in_eye < 1.0
+                && let Some(z) = zone_colour(&mask.zones, colours, c, u, v, boxed)
+            {
+                out = mix(z, c, in_eye);
             }
             if let Some(rgb) = colours.eye
                 && mask.eye.is_some()

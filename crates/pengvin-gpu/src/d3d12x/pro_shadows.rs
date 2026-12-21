@@ -180,7 +180,7 @@ fn vop3(op: u32, dst: u32, a: u32, b: u32, c: u32) -> [u32; 2] {
 }
 
 fn write(code: &mut [u8], at: usize, words: &[u32]) {
-    for (bytes, word) in code[at..at + words.len() * 4].chunks_exact_mut(4).zip(words) {
+    for (bytes, word) in code[at..at + words.len() * 4].as_chunks_mut::<4>().0.iter_mut().zip(words) {
         bytes.copy_from_slice(&word.to_le_bytes());
     }
 }
@@ -190,7 +190,7 @@ fn replace(code: &mut [u8], start: usize, end: usize, words: &[u32]) {
     assert!(at + 4 <= end);
     write(code, start, words);
     write(code, at, &[0xbf82_0000 | ((end - at - 4) / 4) as u32]);
-    for bytes in code[at + 4..end].chunks_exact_mut(4) {
+    for bytes in code[at + 4..end].as_chunks_mut::<4>().0 {
         bytes.copy_from_slice(&NOP.to_le_bytes());
     }
 }

@@ -304,8 +304,10 @@ pub fn recompose(capture: &Path, output: Option<&Path>) -> Result<usize, Box<dyn
     }
     let reference = &bytes[layout.reference..];
     if let Some(pixel) = actual
-        .chunks_exact(4)
-        .zip(reference.chunks_exact(4))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(reference.as_chunks::<4>().0)
         .position(|(a, b)| a != b)
     {
         let width = layout.extent.width as usize;

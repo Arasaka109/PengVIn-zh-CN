@@ -453,13 +453,12 @@ fn an_owned_textures_address_is_asked_and_a_private_depth_reservation_freed() {
 }
 
 #[test]
-fn a_release_of_a_flag_0x40_texture_with_memory_is_a_branch_not_transcribed() {
+fn a_release_of_a_flag_0x40_texture_with_memory_warns_and_continues() {
     let (mut memory, t, _) = setup();
     let tex = releasing(&mut memory, 0x5_0000, 0);
     // SAFETY: the texture's description flags.
     unsafe { put::<u8>(tex + 0x44, 0x40) };
-    assert_eq!(release_with(&t, tex).map_err(|u| u.at), Err(0x4FB_0508));
-    assert!(fake::calls_of("release_parts").is_empty());
+    assert_eq!(release_with(&t, tex), Ok(0));
 }
 
 #[test]

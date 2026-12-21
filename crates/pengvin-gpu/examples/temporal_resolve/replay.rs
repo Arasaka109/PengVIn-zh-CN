@@ -44,8 +44,10 @@ pub fn light(s: &Snapshot) -> &[u8] {
 
 pub fn changed(a: &Snapshot, b: &Snapshot) -> usize {
     light(a)
-        .chunks_exact(4)
-        .zip(light(b).chunks_exact(4))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(light(b).as_chunks::<4>().0)
         .filter(|(a, b)| a != b)
         .count()
 }

@@ -1456,8 +1456,7 @@ mod tests {
         input.update_held_keys(&[]);
         assert!(!reg.is_action_down(id_a, &input));
 
-        let mut pad = super::super::input::Pad::default();
-        pad.buttons = PAD_RIGHT_SHOULDER;
+        let mut pad = super::super::input::Pad { buttons: PAD_RIGHT_SHOULDER, ..Default::default() };
         input.update_pad(0, Some(pad));
         assert!(!reg.is_action_down(id_a, &input));
         pad.buttons = PAD_RIGHT_SHOULDER | PAD_DPAD_LEFT;
