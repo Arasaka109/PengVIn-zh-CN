@@ -4,7 +4,7 @@
 use std::ffi::{CStr, c_char, c_void};
 
 mod draw;
-pub use draw::{BufferScope, DrawCommands, SetValue};
+pub use draw::{BufferScope, BufferScopeDep, DrawCommands, SetValue};
 
 pub type VkBool32 = u32;
 pub type VkFlags = u32;
@@ -783,6 +783,18 @@ const _: () = assert!(size_of::<VkUnifiedMemoryFactsPENGVIN>() == 64);
 
 pub const VK_UNIFIED_MEMORY_ABI_VERSION_PENGVIN: u32 = 3;
 
+#[repr(C)]
+pub struct MeshBatchDraw {
+    pub address: u64,
+    pub tag: u32,
+    pub offset: u16,
+    pub size: u16,
+}
+
+const _: () = assert!(size_of::<MeshBatchDraw>() == 16);
+
+pub type PFN_vkCmdDrawMeshBatchPENGVIN = unsafe extern "system" fn(VkCommandBuffer, u32, *const MeshBatchDraw, *const u32);
+
 /// The title's `PA_SC_AA_MASK` for the draws that follow: bits `16 * pixel ..` are the samples kept for the pixel at
 /// `(x & 1) + 2 * (y & 1)` of each 2x2 quad (patches/mesa.patch, `radv_um.h`).
 pub type PFN_vkCmdSetQuadMaskPENGVIN = unsafe extern "system" fn(VkCommandBuffer, u64);
@@ -885,6 +897,25 @@ pub fn unified_memory_pages(get_device_proc_addr: PFN_vkGetDeviceProcAddr, devic
         free: unsafe { std::mem::transmute::<PFN_vkVoidFunction, PFN_vkFreeUnifiedMemoryPagesPENGVIN>(free) },
     })
 }
+
+#[repr(C)]
+pub struct VkImportMemoryFdInfoKHR {
+    pub sType: VkStructureType,
+    pub pNext: *const c_void,
+    pub handleType: VkFlags,
+    pub fd: i32,
+}
+
+#[repr(C)]
+pub struct VkMemoryFdPropertiesKHR {
+    pub sType: VkStructureType,
+    pub pNext: *mut c_void,
+    pub memoryTypeBits: u32,
+}
+
+pub const VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR: VkStructureType = 1_000_074_000;
+pub const VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR: VkStructureType = 1_000_074_001;
+pub type PFN_vkGetMemoryFdPropertiesKHR = unsafe extern "system" fn(VkDevice, VkFlags, i32, *mut VkMemoryFdPropertiesKHR) -> VkResult;
 
 #[repr(C)]
 pub struct VkMemoryGetFdInfoKHR {

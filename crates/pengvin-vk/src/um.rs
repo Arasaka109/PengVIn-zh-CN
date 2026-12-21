@@ -13,6 +13,7 @@ use pengvin_win32::winmem as mem;
 
 pub mod bind_stats;
 pub(crate) mod binds;
+mod dense;
 #[cfg(test)]
 mod tests;
 
@@ -1135,7 +1136,10 @@ fn pool_leaving(bytes: u64, combined: bool, paged: bool, spare: u64, origin: Ori
     {
         Some((name, cpu, true))
     } else {
-        um.made(bytes, false, paged).map(|(name, cpu)| (name, cpu, false))
+        let dense = !paged && !combined && origin == Origin::TitleCommitted;
+        dense.then(|| um.dense_heap(bytes)).flatten()
+            .or_else(|| um.made(bytes, false, paged))
+            .map(|(name, cpu)| (name, cpu, false))
     };
     let Some((name, cpu, vram)) = made else {
         if paged {

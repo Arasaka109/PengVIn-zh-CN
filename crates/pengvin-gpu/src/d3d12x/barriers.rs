@@ -22,8 +22,9 @@ use crate::d3d12x::backend::{
     VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT, VK_PIPELINE_STAGE_2_NONE,
     VK_PIPELINE_STAGE_2_RESOLVE_BIT, VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT,
     VkAccessFlags2,
-    VkClearColorValue, VkCommandBuffer, VkImageLayout, VkImageMemoryBarrier2,
+    VkClearColorValue, VkCommandBuffer, VkDependencyInfo, VkImageLayout, VkImageMemoryBarrier2,
     VkImageSubresourceRange, VkMemoryBarrier2, VkPipelineStageFlags2,
+    VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
 };
 use crate::object::This;
 use crate::settings::DiscardZero;
@@ -476,8 +477,8 @@ const RECORD_SRC_WRITES: VkAccessFlags2 = VK_ACCESS_2_SHADER_WRITE_BIT
 /// Computes the narrowed barrier before internal indirect-record packing compute dispatches.
 /// Indirect argument buffers are written by shader UAVs or transfers, never by color/depth
 /// attachments, so CB/DB/metadata flushes are skipped and `COLOR_ATT`/`DEPTH_ATT` stay dirty.
-fn before_records_masks(dirty: &mut DirtyStages) -> Option<Masks> {
-    let masks = dirty.prune_and_update(
+fn before_records_pruned(dirty: DirtyStages) -> Option<Masks> {
+    let masks = dirty.prune(
         RECORD_SRC_STAGES,
         RECORD_SRC_WRITES,
         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
@@ -486,10 +487,42 @@ fn before_records_masks(dirty: &mut DirtyStages) -> Option<Masks> {
     (masks.0 != VK_PIPELINE_STAGE_2_NONE || masks.1 != VK_ACCESS_2_NONE).then_some(masks)
 }
 
+#[cfg(test)]
+fn before_records_masks(dirty: &mut DirtyStages) -> Option<Masks> {
+    let masks = before_records_pruned(*dirty)?;
+    dirty.update_after_emit(masks.0, masks.1);
+    Some(masks)
+}
+
 pub(crate) fn before_records(cmd: VkCommandBuffer, dirty: &mut DirtyStages) {
-    if let Some((ss, sa, ds, da)) = before_records_masks(dirty) {
-        emit(cmd, ss, sa, ds, da);
+    let Some((ss, sa, ds, da)) = before_records_pruned(*dirty) else {
+        return;
+    };
+    if cmd != 0
+        && sa & VK_ACCESS_2_TRANSFER_WRITE_BIT == 0
+        && let Some(scope_dep) = backend::initialized()
+            .filter(|vk| vk.ctx.host().generation() == Some(pengvin_shader::HostGfx::Gfx10_3))
+            .and_then(|vk| vk.fns.cmd_buffer_scope_dep)
+    {
+        let barrier = VkMemoryBarrier2::between((ss, sa), (ds, da));
+        let dep = VkDependencyInfo {
+            sType: VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            pNext: std::ptr::null(),
+            dependencyFlags: 0,
+            memoryBarrierCount: 1,
+            pMemoryBarriers: &barrier,
+            bufferMemoryBarrierCount: 0,
+            pBufferMemoryBarriers: std::ptr::null(),
+            imageMemoryBarrierCount: 0,
+            pImageMemoryBarriers: std::ptr::null(),
+        };
+        if unsafe { scope_dep(cmd, &dep) } != 0 {
+            dirty.update_after_image_emit(ss);
+            return;
+        }
     }
+    dirty.update_after_emit(ss, sa);
+    emit(cmd, ss, sa, ds, da);
 }
 
 pub(crate) fn order_attachments(cmd: VkCommandBuffer) {
@@ -838,8 +871,8 @@ pub(super) fn record_resource_barriers(
             };
             let [ss, sa, ds, da] = resource_scope(queue, crate::host_rt::active(), b.ty, before, after);
             let transition = b.ty == 0 && before != STATE_COMMON;
-            if gathered.buffer_scope.is_some() && (transition || b.ty == 2) && title_buffer(b.transition.resource) {
-                gathered.merge((ss, sa, ds, da));
+            if gathered.has_buffer_scope() && (transition || b.ty == 2) && title_buffer(b.transition.resource) {
+                gathered.buffer((ss, sa, ds, da));
             } else if transition {
                 gathered.texture(b.transition.resource, (ss, sa, ds, da));
             } else {
@@ -1032,24 +1065,38 @@ struct Gather<'a> {
     snap: DirtyStages,
     unlooked: bool,
     mem: Option<Masks>,
+    buf_mem: Option<Masks>,
     buffer_scope: Option<backend::BufferScope>,
+    buffer_scope_dep: Option<backend::BufferScopeDep>,
     img_ss: VkPipelineStageFlags2,
     images: &'a mut Vec<VkImageMemoryBarrier2>,
     textures: &'a mut Vec<(usize, Option<Texture>, Option<usize>)>,
 }
 
+fn merge_masks(slot: &mut Option<Masks>, (ss, sa, ds, da): Masks) {
+    let mem = slot.get_or_insert(NO_MASKS);
+    mem.0 |= ss;
+    mem.1 |= sa;
+    mem.2 |= ds;
+    mem.3 |= da;
+}
+
 impl Gather<'_> {
-    fn global(&mut self, masks: Masks) {
-        self.buffer_scope = None;
-        self.merge(masks);
+    fn has_buffer_scope(&self) -> bool {
+        self.buffer_scope.is_some() || self.buffer_scope_dep.is_some()
     }
 
-    fn merge(&mut self, (ss, sa, ds, da): Masks) {
-        let mem = self.mem.get_or_insert(NO_MASKS);
-        mem.0 |= ss;
-        mem.1 |= sa;
-        mem.2 |= ds;
-        mem.3 |= da;
+    fn global(&mut self, masks: Masks) {
+        self.buffer_scope = None;
+        merge_masks(&mut self.mem, masks);
+    }
+
+    fn buffer(&mut self, masks: Masks) {
+        if self.has_buffer_scope() {
+            merge_masks(&mut self.buf_mem, masks);
+        } else {
+            merge_masks(&mut self.mem, masks);
+        }
     }
 
     fn texture(&mut self, res: This, masks: Masks) {
@@ -1114,24 +1161,92 @@ impl Gather<'_> {
         self.images.push(VkImageMemoryBarrier2 { oldLayout: VK_IMAGE_LAYOUT_UNDEFINED, ..image_barrier(ss, sa, ds, da, image, range) });
     }
 
-    fn emit(self, dirty: &mut DirtyStages) {
-        let pruned = self.mem.and_then(|(ss, sa, ds, da)| self.snap.prune(ss, sa, ds, da));
-        #[cfg(feature = "frame-work")]
-        if let (Some(log), Some((ss, sa, ds, da))) = (self.work, self.mem) {
-            log.prune(self.cmd, self.snap, false, [ss, sa, ds, da], pruned);
+    fn emit(mut self, dirty: &mut DirtyStages) {
+        let can_use_dep = self.buffer_scope_dep.is_some()
+            && self.buf_mem.is_some()
+            && self.mem.is_none_or(|(_, sa, _, da)| sa == VK_ACCESS_2_NONE && da == VK_ACCESS_2_NONE);
+        let can_use_single = self.buffer_scope.is_some()
+            && self.buf_mem.is_some()
+            && self.mem.is_none()
+            && self.images.is_empty();
+        if !can_use_dep
+            && !can_use_single
+            && let Some(bm) = self.buf_mem.take()
+        {
+            merge_masks(&mut self.mem, bm);
         }
-        let mem = pruned.map(|(ss, sa, ds, da)| VkMemoryBarrier2::between((ss, sa), (ds, da)));
-        if mem.is_none() && self.images.is_empty() {
+        let pruned_mem = self.mem.and_then(|(ss, sa, ds, da)| self.snap.prune(ss, sa, ds, da));
+        #[cfg(feature = "frame-work")]
+        if let (Some(log), Some((ss, sa, ds, da))) = (&mut self.work, self.mem) {
+            log.prune(self.cmd, self.snap, false, [ss, sa, ds, da], pruned_mem);
+        }
+        let mem = pruned_mem.map(|(ss, sa, ds, da)| VkMemoryBarrier2::between((ss, sa), (ds, da)));
+        let pruned_buf = self.buf_mem.and_then(|(ss, sa, ds, da)| self.snap.prune(ss, sa, ds, da));
+        #[cfg(feature = "frame-work")]
+        if let (Some(log), Some((ss, sa, ds, da))) = (&mut self.work, self.buf_mem) {
+            log.prune(self.cmd, self.snap, false, [ss, sa, ds, da], pruned_buf);
+        }
+        let buf_mem = pruned_buf.map(|(ss, sa, ds, da)| VkMemoryBarrier2::between((ss, sa), (ds, da)));
+        if mem.is_none() && buf_mem.is_none() && self.images.is_empty() {
+            return;
+        }
+        if let Some(bm) = buf_mem {
+            if let Some(scope_dep) = self.buffer_scope_dep {
+                let mut mems = [bm, bm];
+                let mem_count = if let Some(m) = mem {
+                    mems[1] = m;
+                    2
+                } else {
+                    1
+                };
+                let dep = VkDependencyInfo {
+                    sType: VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+                    pNext: std::ptr::null(),
+                    dependencyFlags: 0,
+                    memoryBarrierCount: mem_count,
+                    pMemoryBarriers: mems.as_ptr(),
+                    bufferMemoryBarrierCount: 0,
+                    pBufferMemoryBarriers: std::ptr::null(),
+                    imageMemoryBarrierCount: self.images.len() as u32,
+                    pImageMemoryBarriers: self.images.as_ptr(),
+                };
+                if unsafe { scope_dep(self.cmd, &dep) } != 0 {
+                    // Narrowed buffer scope skips L2 invalidation for other non-coherent images,
+                    // so keep SHADER_WRITE dirty until a regular global barrier runs.
+                    let mut ss = bm.srcStageMask | self.img_ss;
+                    if let Some(m) = mem {
+                        ss |= m.srcStageMask;
+                    }
+                    dirty.update_after_image_emit(ss);
+                    return;
+                }
+            } else if let Some(scope) = self.buffer_scope
+                && self.images.is_empty()
+                && mem.is_none()
+                && unsafe { scope(self.cmd, &bm) } != 0
+            {
+                dirty.update_after_image_emit(bm.srcStageMask);
+                return;
+            }
+            // Driver declined the narrowed buffer scope: fall back to a regular memory barrier.
+            let combined = match mem {
+                Some(mut m) => {
+                    m.srcStageMask |= bm.srcStageMask;
+                    m.srcAccessMask |= bm.srcAccessMask;
+                    m.dstStageMask |= bm.dstStageMask;
+                    m.dstAccessMask |= bm.dstAccessMask;
+                    m
+                }
+                None => bm,
+            };
+            dirty.update_after_emit(combined.srcStageMask, combined.srcAccessMask);
+            if self.img_ss != VK_PIPELINE_STAGE_2_NONE {
+                dirty.update_after_image_emit(self.img_ss);
+            }
+            emit_dependency(self.cmd, Some(combined), self.images);
             return;
         }
         if let Some(m) = &mem {
-            if let Some(scope) = self.buffer_scope
-                && self.images.is_empty()
-                && unsafe { scope(self.cmd, m) } != 0
-            {
-                dirty.update_after_image_emit(m.srcStageMask);
-                return;
-            }
             dirty.update_after_emit(m.srcStageMask, m.srcAccessMask);
         }
         if self.img_ss != VK_PIPELINE_STAGE_2_NONE {
@@ -1150,6 +1265,13 @@ fn gather(
     SCRATCH.with_borrow_mut(|scratch| {
         scratch.images.clear();
         scratch.textures.clear();
+        let host = backend::initialized().filter(|_| cmd != 0);
+        let buffer_scope = host
+            .filter(|vk| vk.ctx.host().gfx11_0())
+            .and_then(|vk| vk.fns.cmd_buffer_scope);
+        let buffer_scope_dep = host
+            .filter(|vk| vk.ctx.host().generation() == Some(pengvin_shader::HostGfx::Gfx10_3))
+            .and_then(|vk| vk.fns.cmd_buffer_scope_dep);
         let mut gathered = Gather {
             #[cfg(feature = "frame-work")]
             work,
@@ -1157,9 +1279,9 @@ fn gather(
             snap: *dirty,
             unlooked: backend::texture_sweep_policy().is_none(),
             mem: None,
-            buffer_scope: backend::initialized()
-                .filter(|vk| cmd != 0 && vk.ctx.host().gfx11_0())
-                .and_then(|vk| vk.fns.cmd_buffer_scope),
+            buf_mem: None,
+            buffer_scope,
+            buffer_scope_dep,
             img_ss: VK_PIPELINE_STAGE_2_NONE,
             images: &mut scratch.images,
             textures: &mut scratch.textures,
@@ -1426,10 +1548,10 @@ pub(super) fn record_barrier_groups(
                     } else if g.ty == 1 {
                         let res = unsafe { entry_ptr.add(TEXTURE_BARRIER_RESOURCE).cast::<This>().read_unaligned() };
                         gathered.texture(res, (bs, ba, ds, da));
-                    } else if g.ty == 2 && gathered.buffer_scope.is_some()
+                    } else if g.ty == 2 && gathered.has_buffer_scope()
                         && title_buffer(unsafe { entry_ptr.add(BUFFER_BARRIER_RESOURCE).cast::<This>().read_unaligned() })
                     {
-                        gathered.merge((bs, ba, ds, da));
+                        gathered.buffer((bs, ba, ds, da));
                     } else {
                         gathered.global((bs, ba, ds, da));
                     }
@@ -2590,5 +2712,170 @@ mod tests {
         assert!(before_records_masks(&mut color_only).is_none());
         assert_ne!(color_only.0 & DirtyStages::COLOR_ATT, 0);
         assert_ne!(color_only.0 & DirtyStages::DEPTH_ATT, 0);
+    }
+
+    #[test]
+    fn gfx10_3_buffer_scope_dep_combines_images_and_exec_only_mem() {
+        use std::cell::Cell;
+
+        thread_local! {
+            static SEEN_SINGLE: Cell<Option<VkMemoryBarrier2>> = const { Cell::new(None) };
+            static SEEN_DEP: Cell<Option<(u32, u32, VkMemoryBarrier2)>> = const { Cell::new(None) };
+            static ACCEPT: Cell<u32> = const { Cell::new(1) };
+        }
+        unsafe extern "system" fn record_scope(_cmd: VkCommandBuffer, m: *const VkMemoryBarrier2) -> u32 {
+            // SAFETY: Gather::emit passes a valid reference to a stack VkMemoryBarrier2.
+            SEEN_SINGLE.set(Some(unsafe { *m }));
+            ACCEPT.get()
+        }
+        unsafe extern "system" fn record_scope_dep(_cmd: VkCommandBuffer, dep: *const VkDependencyInfo) -> u32 {
+            // SAFETY: Gather::emit passes a valid reference to a stack VkDependencyInfo with >= 1 memory barrier.
+            let d = unsafe { &*dep };
+            let first = unsafe { *d.pMemoryBarriers };
+            SEEN_DEP.set(Some((d.memoryBarrierCount, d.imageMemoryBarrierCount, first)));
+            ACCEPT.get()
+        }
+
+        let range = VkImageSubresourceRange::whole(VK_IMAGE_ASPECT_COLOR_BIT, 1, 1);
+        let cs = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        let ps = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+        let cs_uav = (cs, UAV, cs, VK_ACCESS_2_SHADER_READ_BIT);
+
+        // 1. On GFX10.3, a mixed image + execution-only WAR + buffer call goes through a single
+        //    `buffer_scope_dep` call with both memory barriers and the image barrier, keeping
+        //    SHADER_WRITE dirty until a true global barrier runs.
+        SEEN_DEP.set(None);
+        ACCEPT.set(1);
+        let mut dirty = DirtyStages::NONE;
+        dirty.mark(DirtyStages::COMPUTE | DirtyStages::GFX_EXEC);
+        let mut images = Vec::new();
+        let mut textures = Vec::new();
+        let mut g = Gather {
+            #[cfg(feature = "frame-work")]
+            work: None,
+            cmd: 0,
+            snap: dirty,
+            unlooked: true,
+            mem: None,
+            buf_mem: None,
+            buffer_scope: None,
+            buffer_scope_dep: Some(record_scope_dep),
+            img_ss: VK_PIPELINE_STAGE_2_NONE,
+            images: &mut images,
+            textures: &mut textures,
+        };
+        g.image(cs_uav, 1, range, None);
+        g.global((ps, VK_ACCESS_2_NONE, cs, VK_ACCESS_2_NONE));
+        g.buffer(cs_uav);
+        g.emit(&mut dirty);
+        let (mem_count, img_count, first) =
+            SEEN_DEP.get().expect("GFX10.3 mixed call must invoke buffer_scope_dep once");
+        assert_eq!(mem_count, 2);
+        assert_eq!(img_count, 1);
+        assert_eq!((first.srcStageMask, first.srcAccessMask, first.dstStageMask, first.dstAccessMask), cs_uav);
+        assert_eq!(dirty.0 & DirtyStages::CS_EXEC, 0, "CS_EXEC cleared");
+        assert_ne!(dirty.0 & DirtyStages::SHADER_WRITE, 0, "SHADER_WRITE stays dirty for other non-coherent images");
+
+        // 2. When driver declines `buffer_scope_dep`, fallback updates dirty via `update_after_emit`.
+        SEEN_DEP.set(None);
+        ACCEPT.set(0);
+        let mut dirty = DirtyStages::NONE;
+        dirty.mark(DirtyStages::COMPUTE);
+        images.clear();
+        textures.clear();
+        let mut g = Gather {
+            #[cfg(feature = "frame-work")]
+            work: None,
+            cmd: 0,
+            snap: dirty,
+            unlooked: true,
+            mem: None,
+            buf_mem: None,
+            buffer_scope: None,
+            buffer_scope_dep: Some(record_scope_dep),
+            img_ss: VK_PIPELINE_STAGE_2_NONE,
+            images: &mut images,
+            textures: &mut textures,
+        };
+        g.buffer(cs_uav);
+        g.emit(&mut dirty);
+        assert!(SEEN_DEP.get().is_some());
+        assert_eq!(dirty, DirtyStages::NONE, "declined fallback emits regular global barrier and clears SHADER_WRITE");
+
+        // 3. A real memory-access global barrier merges buf_mem into global instead of calling buffer_scope_dep.
+        SEEN_DEP.set(None);
+        ACCEPT.set(1);
+        let mut dirty = DirtyStages::NONE;
+        dirty.mark(DirtyStages::COMPUTE);
+        images.clear();
+        textures.clear();
+        let mut g = Gather {
+            #[cfg(feature = "frame-work")]
+            work: None,
+            cmd: 0,
+            snap: dirty,
+            unlooked: true,
+            mem: None,
+            buf_mem: None,
+            buffer_scope: None,
+            buffer_scope_dep: Some(record_scope_dep),
+            img_ss: VK_PIPELINE_STAGE_2_NONE,
+            images: &mut images,
+            textures: &mut textures,
+        };
+        g.global(cs_uav);
+        g.buffer(cs_uav);
+        g.emit(&mut dirty);
+        assert!(SEEN_DEP.get().is_none(), "global write barrier should fold buf_mem instead of calling buffer_scope_dep");
+
+        // 4. On GFX11 (Navi 31), adding an image barrier disables buffer_scope as before,
+        //    and a pure buffer call keeps SHADER_WRITE dirty via update_after_image_emit.
+        SEEN_SINGLE.set(None);
+        let mut dirty = DirtyStages::NONE;
+        dirty.mark(DirtyStages::COMPUTE);
+        images.clear();
+        textures.clear();
+        let mut g = Gather {
+            #[cfg(feature = "frame-work")]
+            work: None,
+            cmd: 0,
+            snap: dirty,
+            unlooked: true,
+            mem: None,
+            buf_mem: None,
+            buffer_scope: Some(record_scope),
+            buffer_scope_dep: None,
+            img_ss: VK_PIPELINE_STAGE_2_NONE,
+            images: &mut images,
+            textures: &mut textures,
+        };
+        g.buffer(cs_uav);
+        g.image(cs_uav, 1, range, None);
+        g.emit(&mut dirty);
+        assert!(SEEN_SINGLE.get().is_none(), "GFX11 must not use buffer_scope when images are present");
+
+        SEEN_SINGLE.set(None);
+        let mut dirty = DirtyStages::NONE;
+        dirty.mark(DirtyStages::COMPUTE);
+        images.clear();
+        textures.clear();
+        let mut g = Gather {
+            #[cfg(feature = "frame-work")]
+            work: None,
+            cmd: 0,
+            snap: dirty,
+            unlooked: true,
+            mem: None,
+            buf_mem: None,
+            buffer_scope: Some(record_scope),
+            buffer_scope_dep: None,
+            img_ss: VK_PIPELINE_STAGE_2_NONE,
+            images: &mut images,
+            textures: &mut textures,
+        };
+        g.buffer(cs_uav);
+        g.emit(&mut dirty);
+        assert!(SEEN_SINGLE.get().is_some(), "GFX11 pure buffer call must use buffer_scope");
+        assert_ne!(dirty.0 & DirtyStages::SHADER_WRITE, 0, "GFX11 keeps SHADER_WRITE dirty");
     }
 }

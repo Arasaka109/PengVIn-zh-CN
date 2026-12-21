@@ -13,6 +13,10 @@ pub(super) struct Readback {
 }
 
 impl Readback {
+    pub fn is_done(&self) -> bool {
+        self.next >= self.runs.len()
+    }
+
     pub fn submitted(&mut self, recording: u64, list: u64, count: u32) {
         let remaining = &mut self.runs[self.next..];
         if let Some(index) = remaining.iter_mut().position(|run| run.submitted(recording, list, count)) {

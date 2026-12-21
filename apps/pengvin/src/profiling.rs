@@ -188,6 +188,12 @@ enum Command {
     },
     /// What a recording holds: each table, its rows and its size in the file.
     Tables,
+    Tasks {
+        #[command(flatten)]
+        stretch: Stretch,
+        #[arg(long, value_name = "RVA")]
+        family: Option<String>,
+    },
     /// What holds the frame time: from each frame's end back through who woke whom, the card included.
     Holds {
         /// Only these frames, like 4211 or 4200..4300.
@@ -505,6 +511,12 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
         }
         Some(Command::Install) => install()?,
         Some(Command::Tables) => open(run)?.held(),
+        Some(Command::Tasks { stretch, family }) => {
+            let recording = open(run)?;
+            let family = family.as_deref().map(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16)).transpose()?;
+            let frames = within(&recording, &stretch.frames, &stretch.at)?;
+            read::tasks::show(&recording, frames, family, stretch.limit, json).map_err(failed)?
+        }
         Some(Command::Holds { frames: only, at }) => read::holds::show(&open(run)?, frames(&only)?, at.as_deref(), json).map_err(failed)?,
         Some(Command::Mem { frames: only, at, by, filters, deep, limit }) => {
             let filters = filters.iter().map(|text| read::query::parse(text)).collect::<Result<Vec<_>, _>>().map_err(failed)?;

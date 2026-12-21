@@ -131,6 +131,7 @@ pub mod work;
 #[cfg(feature = "frame-work")]
 use work::Input;
 mod mesh_stream;
+mod template;
 pub(crate) mod deferred;
 pub(super) mod stock;
 
@@ -1330,7 +1331,7 @@ fn push_diff_range<const N: usize>(cmd_pushed: &[u32; 64], valid_bytes: u32, nex
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct RootPlan {
     spill: u32,
     end: u8,
@@ -1401,6 +1402,7 @@ pub(crate) struct CommandList {
     cmd_pushed_bytes: u32,
     cmd_pushed_pso: usize,
     mesh_rows: Option<MeshRows>,
+    mesh_batch: MeshBatch,
     applied_dynamic: AppliedDynamic,
     dynamic_dirty: u16,
     upload_cur: [(usize, usize); 2],
@@ -1484,6 +1486,28 @@ pub(super) fn shadow_draws_saved() -> Option<u64> {
         .then(|| SHADOW_DRAWS_SAVED.load(std::sync::atomic::Ordering::Relaxed))
 }
 
+#[derive(Default)]
+struct MeshBatch {
+    plan: Option<template::Program>,
+    dirty: u32,
+    invalid: bool,
+    emit: Option<backend::PFN_vkCmdDrawMeshBatchPENGVIN>,
+    draws: Vec<backend::MeshBatchDraw>,
+    constants: Vec<u32>,
+    serial: usize,
+    resolved: u8,
+    quad_mask: u64,
+}
+
+impl MeshBatch {
+    fn flush(&mut self, cmd: VkCommandBuffer) {
+        let Some(emit) = self.emit.take() else { return };
+        unsafe { emit(cmd, self.draws.len() as u32, self.draws.as_ptr(), self.constants.as_ptr()) };
+        self.draws.clear();
+        self.constants.clear();
+    }
+}
+
 struct MeshRows {
     vk: &'static backend::VkBackend,
     address: u64,
@@ -1498,7 +1522,7 @@ struct MeshRows {
 
 fn list<'a>(this: This) -> &'a mut CommandList {
     let l = staging(this);
-    if l.mesh_rows.is_some() {
+    if l.mesh_rows.is_some() || l.mesh_batch.emit.is_some() {
         l.flush_mesh_rows();
     }
     l
@@ -1710,7 +1734,7 @@ impl CommandList {
         self.readback.clear();
         self.batch = None;
         self.spare_records.clear();
-        self.stream_rows = commands::StreamRows::default();
+        self.stream_rows.reset();
         self.allocator = alloc;
         self.upload_cur = [(0, 0); 2];
         self.used_pages = [0; USED_PAGE_SLOTS];
@@ -2417,6 +2441,7 @@ impl CommandList {
         point.given = 0;
         self.cmd_pushed_pso = 0;
         if graphics {
+            self.mesh_batch.invalid = true;
             self.graphics_layout = layout;
         } else {
             self.compute_layout = layout;
@@ -2440,6 +2465,9 @@ impl CommandList {
         let changed = n != 0 && data[start..start + n].iter().zip(values).any(|(held, value)| held != value);
         if changed {
             data[start..start + n].copy_from_slice(&values[..n]);
+            if graphics && start < 32 && self.mesh_batch.emit.is_some() {
+                self.mesh_batch.dirty |= (u32::MAX >> (32 - n.min(32))) << start;
+            }
             self.cmd_pushed_pso = 0;
         }
         let point = self.point_mut(graphics);
@@ -2714,7 +2742,14 @@ impl CommandList {
 
     #[inline]
     fn push_at(&mut self, vk: &backend::VkBackend, at: usize, words: &[u32]) {
-        push_words(vk, self.cmd, 4 * at as u32, words);
+        if let Some(draw) = self.mesh_batch.draws.last_mut() {
+            debug_assert_eq!(draw.size, 0);
+            draw.offset = (4 * at) as u16;
+            draw.size = size_of_val(words) as u16;
+            self.mesh_batch.constants.extend_from_slice(words);
+        } else {
+            push_words(vk, self.cmd, 4 * at as u32, words);
+        }
         self.cmd_pushed[at..at + words.len()].copy_from_slice(words);
     }
 
@@ -2828,6 +2863,7 @@ impl CommandList {
     fn flush_mesh_rows(&mut self) {
         use pengvin_shader::spirv::{MATERIAL_PREFIX, MESH_ROW_PREFIX};
         let mut max = 1;
+        self.mesh_batch.flush(self.cmd);
         let Some(mut rows) = self.mesh_rows.take() else { return };
         let address = if let Some(grid) = rows.grid {
             let (address, ends) = self.finish_mesh_grid(grid, rows.count);
@@ -3045,6 +3081,19 @@ impl CommandList {
         self.graphics.pso = Some(pso);
     }
 
+    fn batch_mesh_draw(&mut self, vk: &backend::VkBackend, pso: &pipeline::PipelineState, address: u64) {
+        self.mesh_batch.draws.push(backend::MeshBatchDraw {
+            address: crate::um::to_gpu_va(address),
+            tag: self.calls,
+            offset: 0,
+            size: 0,
+        });
+        self.patch_mesh(vk, pso);
+        if self.mesh_batch.draws.len() == 32 {
+            self.mesh_batch.flush(self.cmd);
+        }
+    }
+
     fn draw_bound(&mut self, pso: &pipeline::PipelineState, mesh: bool, call: DrawCall) {
         if pso.mesh != mesh {
             if mesh {
@@ -3060,6 +3109,28 @@ impl CommandList {
         let Some(vk) = backend::get() else {
             return;
         };
+        let indirect_mesh = match call {
+            DrawCall::Indirect { kind: indirect::ARG_DISPATCH_MESH, range, count, max: 1 }
+                if count.address == 0 && range.size == 12 => Some(range.address),
+            _ => None,
+        };
+        let quad_mask = if self.pipeline_after_mask { sample_mask::ALL } else { self.sample_mask };
+        if self.mesh_batch.emit.is_some() {
+            if let Some(address) = indirect_mesh
+                && self.mesh_batch.serial == pso.serial
+                && self.mesh_batch.resolved == self.graphics.resolved
+                && self.mesh_batch.quad_mask == quad_mask
+                && self.rendering && self.dynamic_dirty & !self.deferred_dynamic(true) == 0
+                && self.mesh_rows_allowed()
+            {
+                if bound::sampling(self.draws_recorded, pso.serial) {
+                    self.bound_work(bound::Stage::Mesh, pso, false);
+                }
+                self.batch_mesh_draw(vk, pso, address);
+                return;
+            }
+            self.mesh_batch.flush(self.cmd);
+        }
         if self.mesh_rows.is_some() {
             if self.append_mesh_row(pso, call) {
                 if bound::sampling(self.draws_recorded, pso.serial) {
@@ -3099,7 +3170,6 @@ impl CommandList {
             self.bound_work(stage, pso, call.indexed());
         }
         // The pipeline's own sample mask is written to the same register as the title's mask.
-        let quad_mask = if self.pipeline_after_mask { sample_mask::ALL } else { self.sample_mask };
         let quad_on_card = vk.quad_mask_on_card();
         let new_quad_hidden = if quad_mask == sample_mask::ALL { 0 } else { sample_mask::hidden_pixels(quad_mask, self.targets.samples) };
         if self.quad_hidden != new_quad_hidden {
@@ -3109,13 +3179,13 @@ impl CommandList {
             }
         }
         let masked = quad_on_card.is_none() && self.quad_hidden != 0;
-        let packed = match call {
-            DrawCall::Indirect { kind: indirect::ARG_DISPATCH_MESH, range, count, max: 1 }
-                if count.address == 0 && range.size == 12 && (self.targets.count == 6 || quad_mask == sample_mask::ALL)
-                    && self.targets.mesh_pass(vk.host_gfx) && self.mesh_rows_allowed()
-                    && pso.batches_mesh(&self.targets) => Some(range.address),
-            _ => None,
-        };
+        let packed = indirect_mesh.filter(|_| {
+            (self.targets.count == 6 || quad_mask == sample_mask::ALL)
+                && self.targets.mesh_pass(vk.host_gfx) && self.mesh_rows_allowed()
+                && pso.batches_mesh(&self.targets)
+                && (self.targets.count != 0 || self.targets.stencil == 0
+                    || self.stencil_ref_front == self.stencil_ref_back || !pso.writes_stencil())
+        });
         self.select_read_depth(
             || vk.ctx.extensions.maintenance8 && pso.tests_equal_depth_only(),
             textures::read_depth,
@@ -3162,6 +3232,19 @@ impl CommandList {
                 tag: self.calls,
                 words,
             });
+            return;
+        }
+        if let Some(address) = indirect_mesh
+            && let Some(emit) = vk.fns.cmd_draw_mesh_batch
+            && vk.host_gfx == pengvin_shader::HostGfx::Gfx12
+            && programs.is_none() && !super::dispatch_time::draws_active()
+            && self.rendering && self.mesh_rows_allowed()
+        {
+            self.mesh_batch.emit = Some(emit);
+            self.mesh_batch.serial = pso.serial;
+            self.mesh_batch.resolved = self.graphics.resolved;
+            self.mesh_batch.quad_mask = quad_mask;
+            self.batch_mesh_draw(vk, pso, address);
             return;
         }
         self.push(vk, true, pso, None, None);
@@ -3528,7 +3611,7 @@ impl CommandList {
     }
 
     pub(crate) fn record_indirect(&mut self, kind: u32, va: u64, stride: u32, max: u32, count_va: u64) {
-        if self.mesh_rows.is_some() && (kind != indirect::ARG_DISPATCH_MESH || max != 1) {
+        if (self.mesh_rows.is_some() || self.mesh_batch.emit.is_some()) && (kind != indirect::ARG_DISPATCH_MESH || max != 1) {
             self.flush_mesh_rows();
         }
         self.mark_used_range(va, u64::from(stride) * u64::from(max.max(1)));
@@ -4018,6 +4101,7 @@ impl CommandList {
             cmd_pushed_bytes: 0,
             cmd_pushed_pso: 0,
             mesh_rows: None,
+            mesh_batch: MeshBatch::default(),
             applied_dynamic: AppliedDynamic::default(),
             dynamic_dirty: DYN_ALL,
             upload_cur: [(0, 0); 2],
@@ -4157,7 +4241,7 @@ extern "win64" fn close(this: This) -> HRESULT {
     l.graphics.clear_pipeline();
     l.compute.clear_pipeline();
     l.upload_cur = [(0, 0); 2];
-    l.stream_rows = commands::StreamRows::default();
+    l.stream_rows.reset();
     if l.recording_error != S_OK {
         l.abandon();
         l.cmd = 0;
@@ -4328,6 +4412,7 @@ extern "win64" fn descriptor_heaps(this: This, n: u32, heaps_ptr: *const This) {
     if changed {
         l.graphics.spill_dirty = true;
         l.compute.spill_dirty = true;
+        l.mesh_batch.invalid = true;
         l.cmd_pushed_pso = 0;
     }
 }
@@ -4367,11 +4452,12 @@ extern "win64" fn viewports(this: This, n: u32, vp_ptr: *const D3d12Viewport) {
     if vp_ptr.is_null() {
         return;
     }
-    let l = list(this);
+    let l = staging(this);
     let n = (n as usize).min(16);
     let slice = unsafe { std::slice::from_raw_parts(vp_ptr, n) };
+    let mut next = [VkViewport::default(); 16];
     for (k, v) in slice.iter().enumerate() {
-        l.viewports[k] = VkViewport {
+        next[k] = VkViewport {
             x: v.x,
             y: v.y + v.h,
             width: v.w,
@@ -4380,6 +4466,11 @@ extern "win64" fn viewports(this: This, n: u32, vp_ptr: *const D3d12Viewport) {
             maxDepth: v.max,
         };
     }
+    if viewports_eq(&l.viewports[..l.viewport_count], &next[..n]) {
+        return;
+    }
+    l.flush_mesh_rows();
+    l.viewports[..n].copy_from_slice(&next[..n]);
     l.viewport_count = n;
     l.dynamic_dirty |= DYN_VIEWPORT;
 }
@@ -4388,13 +4479,14 @@ extern "win64" fn scissors(this: This, n: u32, rect_ptr: *const [i32; 4]) {
     if rect_ptr.is_null() {
         return;
     }
-    let l = list(this);
+    let l = staging(this);
     let n = (n as usize).min(16);
     let slice = unsafe { std::slice::from_raw_parts(rect_ptr, n) };
+    let mut next = [VkRect2D::default(); 16];
     for (k, r) in slice.iter().enumerate() {
         let x0 = r[0].max(0);
         let y0 = r[1].max(0);
-        l.scissors[k] = VkRect2D {
+        next[k] = VkRect2D {
             offset: VkOffset2D { x: x0, y: y0 },
             extent: VkExtent2D {
                 width: (r[2] - x0).max(0) as u32,
@@ -4402,13 +4494,23 @@ extern "win64" fn scissors(this: This, n: u32, rect_ptr: *const [i32; 4]) {
             },
         };
     }
+    if rects_eq(&l.scissors[..l.scissor_count], &next[..n]) {
+        return;
+    }
+    l.flush_mesh_rows();
+    l.scissors[..n].copy_from_slice(&next[..n]);
     l.scissor_count = n;
     l.dynamic_dirty |= DYN_SCISSOR;
 }
 
 extern "win64" fn blend_factor(this: This, factor: *const [f32; 4]) {
-    let l = list(this);
-    l.blend_constants = unsafe { factor.as_ref() }.copied().unwrap_or([1.0; 4]);
+    let l = staging(this);
+    let next = unsafe { factor.as_ref() }.copied().unwrap_or([1.0; 4]);
+    if l.blend_constants.map(f32::to_bits) == next.map(f32::to_bits) {
+        return;
+    }
+    l.flush_mesh_rows();
+    l.blend_constants = next;
     l.dynamic_dirty |= DYN_BLEND;
 }
 
@@ -4426,8 +4528,9 @@ extern "win64" fn stencil_refs(this: This, front: u32, back: u32) {
 }
 
 extern "win64" fn depth_bounds(this: This, min: f32, max: f32) {
-    let l = list(this);
+    let l = staging(this);
     if l.depth_bounds_min.to_bits() != min.to_bits() || l.depth_bounds_max.to_bits() != max.to_bits() {
+        l.flush_mesh_rows();
         l.depth_bounds_min = min;
         l.depth_bounds_max = max;
         l.dynamic_dirty |= DYN_DEPTH_BOUNDS;

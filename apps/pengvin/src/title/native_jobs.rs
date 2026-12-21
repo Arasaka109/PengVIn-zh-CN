@@ -1,3 +1,7 @@
+mod ready;
+mod simulation;
+mod visibility;
+
 use pengvin_game::hooks::{Function, Hooks};
 use pengvin_loader::replace::{Entry, ReplaceError, replace_all};
 use std::arch::x86_64::*;
@@ -22,8 +26,18 @@ pub(super) unsafe fn install(base: usize, hooks: &Hooks) -> Result<(), ReplaceEr
     if let Some(job) = hooks.index_lookup {
         place("index_lookup", job, lookup as *const () as usize)?;
     }
+    if hooks.blake3 == pengvin_game::RETAIL_BLAKE3 {
+        unsafe { ready::install(base) }?;
+        unsafe { simulation::install(base) }?;
+    }
     if !is_x86_feature_detected!("avx2") {
         return Ok(());
+    }
+    if hooks.blake3 == pengvin_game::RETAIL_BLAKE3 {
+        unsafe { install_dependency_updates(base) }?;
+        if is_x86_feature_detected!("popcnt") {
+            unsafe { visibility::install(base) }?;
+        }
     }
     if let Some(job) = hooks.sphere_select
         && is_x86_feature_detected!("fma")
@@ -304,10 +318,21 @@ unsafe extern "win64" fn lookup(map: *const Indices, key: u32, result: *mut u32)
 
 #[target_feature(enable = "avx2")]
 unsafe extern "win64" fn release_dependencies(graph: *mut u8, job: i16) {
-    const STRIDE: usize = 0x220;
+    unsafe { update_dependencies::<false>(graph, job as u32) };
+}
+
+#[target_feature(enable = "avx2")]
+unsafe extern "win64" fn add_dependencies(graph: *mut u8, job: u32) {
+    unsafe { update_dependencies::<true>(graph, job) };
+}
+
+const STRIDE: usize = 0x220;
+
+#[inline(always)]
+unsafe fn update_dependencies<const ADD: bool>(graph: *mut u8, job: u32) {
     unsafe {
         let rows = graph.add(0x1aa0).cast::<*const u8>().read();
-        let row = rows.add(job as u32 as usize * STRIDE);
+        let row = rows.add(job as usize * STRIDE);
         let counts = graph.add(0x310);
         let update = |offset: usize, half: bool| {
             let load = |p: *const u8| {
@@ -324,13 +349,24 @@ unsafe extern "win64" fn release_dependencies(graph: *mut u8, job: i16) {
                     _mm256_storeu_si256(p.cast(), value);
                 }
             };
-            let mut borrow = load(row.add(offset));
+            let mut carry = load(row.add(offset));
             let mut pending = _mm256_setzero_si256();
+            if _mm256_testz_si256(carry, carry) != 0 {
+                for bit in 0..7 {
+                    pending = _mm256_or_si256(pending, load(counts.add(bit * STRIDE + offset)));
+                }
+                store(counts.add(7 * STRIDE + offset), pending);
+                return;
+            }
             for bit in 0..7 {
                 let plane = counts.add(bit * STRIDE + offset);
                 let old = load(plane);
-                let next = _mm256_xor_si256(old, borrow);
-                borrow = _mm256_andnot_si256(old, borrow);
+                let next = _mm256_xor_si256(old, carry);
+                carry = if ADD {
+                    _mm256_and_si256(old, carry)
+                } else {
+                    _mm256_andnot_si256(old, carry)
+                };
                 pending = _mm256_or_si256(pending, next);
                 store(plane, next);
             }
@@ -346,6 +382,66 @@ unsafe extern "win64" fn release_dependencies(graph: *mut u8, job: i16) {
         if head != 0 {
             update(STRIDE - 16, true);
         }
-        graph.add(0x1850).write(1);
+        if !ADD {
+            graph.add(0x1850).write(1);
+        }
+    }
+}
+
+#[target_feature(enable = "avx2")]
+unsafe extern "win64" fn merge_pending(out: *mut u8, pending: *const u8) {
+    unsafe {
+        for offset in (0..STRIDE).step_by(32) {
+            let active = _mm256_loadu_si256(pending.add(offset).cast());
+            let blocked = _mm256_loadu_si256(out.add(STRIDE + offset).cast());
+            _mm256_storeu_si256(out.add(offset).cast(), _mm256_or_si256(active, blocked));
+        }
+    }
+}
+
+unsafe fn install_dependency_updates(base: usize) -> Result<(), ReplaceError> {
+    use pengvin_loader::{near, replace::patch_group};
+
+    let increment = base + 0x4e5_4025;
+    let combine = base + 0x4e5_421e;
+    let matches = |at: usize, len: usize, digest: &str| {
+        let original = unsafe { std::slice::from_raw_parts(at as *const u8, len) };
+        blake3::hash(original).to_hex().as_str() == digest
+    };
+    if !matches(
+        increment,
+        0x110,
+        "3a4b78fb2563100f6be6e4e2d8270e01d4f676c85fb86f05776803399c2a5c70",
+    ) || !matches(
+        combine,
+        0x3aa,
+        "d1adfa199fa78e72c655613be52b0135679f6a102fbbd861927ec96e4b34f38c",
+    ) {
+        tracing::warn!("job dependencies: keeping the title's loops, instructions differ");
+        return Ok(());
+    }
+    let mut add = vec![
+        0x50, 0x51, 0x52, 0x41, 0x50, 0x41, 0x51, 0x48, 0x83, 0xec, 0x28, 0x89, 0xc2, 0x48, 0xb8,
+    ];
+    add.extend((add_dependencies as *const () as usize).to_le_bytes());
+    add.extend([
+        0xff, 0xd0, 0x48, 0x83, 0xc4, 0x28, 0x41, 0x59, 0x41, 0x58, 0x5a, 0x59, 0x58,
+    ]);
+    add.extend(near::jump(increment + add.len(), increment + 0x110).unwrap());
+    let mut merge = vec![0x48, 0xb8];
+    merge.extend((merge_pending as *const () as usize).to_le_bytes());
+    merge.extend([
+        0xff, 0xd0, 0x4c, 0x89, 0xf1, 0x4c, 0x89, 0xe2, 0x49, 0x89, 0xd8, 0x45, 0x89, 0xe9, 0x48,
+        0x89, 0xf8,
+    ]);
+    merge.extend(near::jump(combine + merge.len(), combine + 0x3aa).unwrap());
+    let loops = [(increment, add.as_slice()), (combine, merge.as_slice())];
+    match unsafe { patch_group("job dependencies", loops) } {
+        Ok(()) => Ok(()),
+        Err(error @ ReplaceError::NotPutBack { .. }) => Err(error),
+        Err(error) => {
+            tracing::warn!(%error, "job dependencies: keeping the title's loops");
+            Ok(())
+        }
     }
 }

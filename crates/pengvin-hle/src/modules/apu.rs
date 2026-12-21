@@ -342,14 +342,33 @@ struct Voice {
     history: History,
 }
 
+const DECODER_POOL_MAX: usize = 32;
+
 impl Voice {
-    fn new(channels: u32) -> Result<Self, Error> {
-        let layout = Mapping::family0(u8::try_from(channels).map_err(|_| Error::BadArg)?)?;
+    fn acquire(channels: u32, pool: &mut [Vec<Decoder>; 2]) -> Result<Self, Error> {
+        let ch = channels as usize;
+        let decoder = if let Some(bucket) = pool.get_mut(ch.wrapping_sub(1))
+            && let Some(mut existing) = bucket.pop()
+            && existing.reset().is_ok()
+        {
+            existing
+        } else {
+            let layout = Mapping::family0(u8::try_from(channels).map_err(|_| Error::BadArg)?)?;
+            Decoder::new(48_000, &layout)?
+        };
         Ok(Self {
-            channels: channels as usize,
-            decoder: Decoder::new(48_000, &layout)?,
+            channels: ch,
+            decoder,
             history: History::default(),
         })
+    }
+
+    fn release(self, pool: &mut [Vec<Decoder>; 2]) {
+        if let Some(bucket) = pool.get_mut(self.channels.wrapping_sub(1))
+            && bucket.len() < DECODER_POOL_MAX
+        {
+            bucket.push(self.decoder);
+        }
     }
 }
 
@@ -357,6 +376,7 @@ fn decode_streams(shared: &Shared, streams: usize, jobs: mpsc::Receiver<Job>) {
     pengvin_linux::thread::prefer_latency();
     let mut clips = Clips::new();
     let mut voices: Vec<Option<Voice>> = (0..streams).map(|_| None).collect();
+    let mut free_decoders: [Vec<Decoder>; 2] = [Vec::new(), Vec::new()];
     let mut pcm_scratch = Vec::new();
     for Job { seq, id, work } in jobs {
         let voice = &mut voices[id.stream as usize / DECODERS];
@@ -367,7 +387,7 @@ fn decode_streams(shared: &Shared, streams: usize, jobs: mpsc::Receiver<Job>) {
         };
         match work {
             Work::Activate(_) if voice.is_some() => result.error = ALREADY_ACTIVE,
-            Work::Activate(channels) => match Voice::new(channels) {
+            Work::Activate(channels) => match Voice::acquire(channels, &mut free_decoders) {
                 Ok(v) => *voice = Some(v),
                 Err(Error::AllocFail) => result.error = E_OUTOFMEMORY,
                 Err(_) => result.error = E_INVALIDARG,
@@ -375,6 +395,7 @@ fn decode_streams(shared: &Shared, streams: usize, jobs: mpsc::Receiver<Job>) {
             Work::Deactivate => {
                 if let Some(mut v) = voice.take() {
                     clips.finish(&mut v.history);
+                    v.release(&mut free_decoders);
                 }
             }
             Work::Reset => {

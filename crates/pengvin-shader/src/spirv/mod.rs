@@ -967,6 +967,20 @@ impl ShaderOptions {
             && mem::native_buffers_allowed(self)
     }
 
+    fn supports_mesh_draws(&self) -> bool {
+        self.native_rdna3()
+            || (self.target.gfx == HostGfx::Gfx10_3
+                && self.target.native_lanes()
+                && self.target.fast_shaders
+                && !self.target.nvidia_shapes
+                && matches!(self.stage, ShaderStage::Mesh | ShaderStage::Pixel | ShaderStage::Compute)
+                && self.harness.is_none()
+                && self.probe.is_none()
+                && self.card_check.is_none()
+                && self.card_range.is_none()
+                && mem::native_buffers_allowed(self))
+    }
+
     fn supports_mesh_grid(&self, plan: &task::MeshPlan<'_>) -> bool {
         match self.target.gfx {
             HostGfx::Gfx10_1 => false,
@@ -1129,7 +1143,7 @@ fn grid_reads_only(cfg: &cfg::Cfg, wave64: bool) -> bool {
 
 pub fn mesh_grid_pixel_supported(code: &[u8], opts: &ShaderOptions) -> bool {
     use crate::gfx10::{Dpp, Fields};
-    if opts.stage != ShaderStage::Pixel || !opts.native_rdna3()
+    if opts.stage != ShaderStage::Pixel || !opts.supports_mesh_draws()
         || opts.user_sgpr_base != 0 || usize::from(opts.user_sgpr_count) > MATERIAL_WORDS.end
     {
         return false;

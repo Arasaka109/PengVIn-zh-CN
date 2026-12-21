@@ -300,6 +300,12 @@ pub(super) struct StreamRows {
 }
 
 impl StreamRows {
+    pub(super) fn reset(&mut self) {
+        self.table = 0;
+        self.records = 0;
+        self.used = 0;
+    }
+
     fn recycle(&mut self, mut draws: Vec<StreamDraw>, reuse: bool) {
         if reuse && draws.capacity() <= kernels::REGION_ROWS as usize {
             draws.clear();
@@ -1125,7 +1131,7 @@ impl CommandList {
         );
         if let Some(mut streams) = streams {
             streams.run(cmd, vk);
-            self.stream_rows.recycle(streams.draws, vk.rdna1() && crate::settings::settings().rdna1_reuse_batches);
+            self.stream_rows.recycle(streams.draws, !vk.rdna1() || crate::settings::settings().rdna1_reuse_batches);
         }
         self.record_result(vk.try_end_command_buffer(cmd));
         crate::d3d12x::sync::closed(cmd);
@@ -1307,7 +1313,13 @@ impl CommandList {
             // SAFETY: `take` gave this batch its rows next to each other, and `row` is one of them.
             unsafe { (streams.table as *mut kernels::RegionArgs).add(row as usize).write_unaligned(args) };
         }
-        streams.draws.push(StreamDraw { shader, words: *words, rows: first..streams.rows });
+        if let Some(previous) = streams.draws.last_mut()
+            && previous.shader == shader && previous.words == *words
+        {
+            previous.rows.end = streams.rows;
+        } else {
+            streams.draws.push(StreamDraw { shader, words: *words, rows: first..streams.rows });
+        }
         Some((streams.record(first), max))
     }
 

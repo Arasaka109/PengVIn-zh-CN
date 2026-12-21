@@ -295,6 +295,8 @@ pub(crate) struct VkBackend {
     families: Option<Box<families::Families>>,
     stage_set: crate::d3d12x::objects::StageSet,
     mesh_scratch: OnceLock<Option<crate::vk::VkBufferAlloc>>,
+    lane_barriers: [Mutex<Option<(VkCommandPool, VkCommandBuffer)>>; super::sync::LANES],
+    lane_barrier_cmds: [AtomicU64; super::sync::LANES],
     presenter: Mutex<NativePresentation>,
 }
 
@@ -354,8 +356,15 @@ static SUBMISSION_QUERIES: [Mutex<SubmissionQueries>; super::sync::LANES] = [con
 }; super::sync::LANES];
 
 #[derive(Clone, Copy)]
+pub(crate) struct SubmitSegment<'a> {
+    pub(crate) cmds: &'a [VkCommandBuffer],
+    pub(crate) signals: &'a [(VkSemaphore, u64)],
+}
+
+#[derive(Clone, Copy)]
 struct TitleBatch {
     index: usize,
+    count: usize,
     prefix_cmds: usize,
     completion: Option<(VkSemaphore, u64)>,
     /// The sampled run and present boundary the batch was enqueued under, not the ones current
@@ -366,33 +375,82 @@ struct TitleBatch {
 impl TitleBatch {
     fn new(
         inline_prologue: bool,
-        signals: &[(VkSemaphore, u64)],
+        count: usize,
+        completion: Option<(VkSemaphore, u64)>,
         mark: Option<crate::frame::PresentMark>,
     ) -> Self {
         Self {
             index: usize::from(inline_prologue),
+            count,
             prefix_cmds: 0,
-            completion: signals.last().copied(),
+            completion,
             mark,
         }
+    }
+
+    fn range(self) -> std::ops::Range<usize> {
+        self.index..self.index + self.count
+    }
+
+    fn cmd_bounds(self, batches: &[Submission<'_>]) -> Option<(usize, usize)> {
+        let has_title = |offset: usize, batch: &Submission<'_>| {
+            let prefix = if offset == 0 { self.prefix_cmds } else { 0 };
+            batch.cmds.len() > prefix
+        };
+        let slice = &batches[self.range()];
+        let first = slice.iter().enumerate().position(|(o, b)| has_title(o, b))?;
+        let last = slice.iter().enumerate().rposition(|(o, b)| has_title(o, b))?;
+        Some((self.index + first, self.index + last))
     }
 
     fn timestamp_commands(
         self,
         batches: &[Submission<'_>],
         [start, end]: [VkCommandBuffer; 2],
-    ) -> SmallVec<[VkCommandBufferSubmitInfo; 8]> {
-        let (before, title) = batches[self.index].cmds.split_at(self.prefix_cmds);
-        let mut commands = SmallVec::with_capacity(before.len() + title.len() + 2);
-        commands.extend_from_slice(before);
-        commands.push(VkCommandBufferSubmitInfo::command(start));
-        commands.extend_from_slice(title);
-        commands.push(VkCommandBufferSubmitInfo::command(end));
-        commands
+    ) -> (usize, SmallVec<[VkCommandBufferSubmitInfo; 8]>, usize, SmallVec<[VkCommandBufferSubmitInfo; 8]>) {
+        let (first_idx, last_idx) = self.cmd_bounds(batches).unwrap_or((self.index, self.index));
+        let prefix = if first_idx == self.index { self.prefix_cmds } else { 0 };
+        let (before, first_title) = batches[first_idx].cmds.split_at(prefix);
+        if first_idx == last_idx {
+            let mut commands = SmallVec::with_capacity(before.len() + first_title.len() + 2);
+            commands.extend_from_slice(before);
+            commands.push(VkCommandBufferSubmitInfo::command(start));
+            commands.extend_from_slice(first_title);
+            commands.push(VkCommandBufferSubmitInfo::command(end));
+            return (first_idx, commands, last_idx, SmallVec::new());
+        }
+        let mut first = SmallVec::with_capacity(before.len() + first_title.len() + 1);
+        first.extend_from_slice(before);
+        first.push(VkCommandBufferSubmitInfo::command(start));
+        first.extend_from_slice(first_title);
+        let tail = batches[last_idx].cmds;
+        let mut last = SmallVec::with_capacity(tail.len() + 1);
+        last.extend_from_slice(tail);
+        last.push(VkCommandBufferSubmitInfo::command(end));
+        (first_idx, first, last_idx, last)
     }
 
-    fn install<'a>(self, batches: &mut [Submission<'a>], commands: &'a [VkCommandBufferSubmitInfo]) {
-        batches[self.index].cmds = commands;
+    fn install_markers<'a>(
+        batches: &mut [Submission<'a>],
+        first_idx: usize,
+        first: &'a [VkCommandBufferSubmitInfo],
+        last_idx: usize,
+        last: &'a [VkCommandBufferSubmitInfo],
+    ) {
+        batches[first_idx].cmds = first;
+        if last_idx != first_idx {
+            batches[last_idx].cmds = last;
+        }
+    }
+}
+
+impl Drop for VkBackend {
+    fn drop(&mut self) {
+        for slot in &self.lane_barriers {
+            if let Some((pool, _)) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                self.destroy_command_pool(pool);
+            }
+        }
     }
 }
 
@@ -566,6 +624,8 @@ fn make_backend(why: &mut String) -> Option<VkBackend> {
             ctx.extensions.mesh_shader,
         ),
         mesh_scratch: OnceLock::new(),
+        lane_barriers: [const { Mutex::new(None) }; super::sync::LANES],
+        lane_barrier_cmds: [const { AtomicU64::new(0) }; super::sync::LANES],
         presenter: Mutex::new(NativePresentation::default()),
     })
 }
@@ -984,6 +1044,39 @@ impl VkBackend {
         self.copies_on_dma() && self.lane_family(lane) == self.transfer_family
     }
 
+    /// Reusable `SIMULTANEOUS_USE` command buffer holding a full `ALL_COMMANDS` memory barrier for `lane`.
+    pub(crate) fn lane_barrier_cmd(&self, lane: usize) -> Option<VkCommandBuffer> {
+        let cached = self.lane_barrier_cmds.get(lane)?.load(Ordering::Acquire);
+        if cached != 0 {
+            return Some(cached as VkCommandBuffer);
+        }
+        let mut slot = self.lane_barriers.get(lane)?.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, cmd)) = *slot {
+            return Some(cmd);
+        }
+        let family = self.lane_family(lane);
+        let pool = self.create_family_pool(family)?;
+        let Some(cmd) = self.allocate_command_buffer(pool, false) else {
+            self.destroy_command_pool(pool);
+            return None;
+        };
+        // Use `VkContext::begin_commands` directly rather than `try_begin_command_buffer_for`:
+        // probing records single-use `Stamper::Driver` chunks that are recycled on end, which is
+        // invalid for a reusable `SIMULTANEOUS_USE` command buffer.
+        if self.ctx.begin_commands(cmd, VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT).is_err() {
+            self.destroy_command_pool(pool);
+            return None;
+        }
+        self.ctx.memory_barrier(cmd);
+        if unsafe { (self.ctx.dev.end_command_buffer)(cmd) } != VK_SUCCESS {
+            self.destroy_command_pool(pool);
+            return None;
+        }
+        *slot = Some((pool, cmd));
+        self.lane_barrier_cmds[lane].store(cmd as u64, Ordering::Release);
+        Some(cmd)
+    }
+
     pub(crate) fn queue_submit2_with_card(
         &self,
         lane: usize,
@@ -992,9 +1085,39 @@ impl VkBackend {
         signals: &[(VkSemaphore, u64)],
         card_waits: &[(VkSemaphore, u64)],
     ) -> Result<(), VkResult> {
-        self.queue_submit_batches(lane, cmds, waits, signals, card_waits, false, false, None)
+        let segments = [SubmitSegment { cmds, signals }];
+        self.queue_submit_segments(lane, &segments, waits, card_waits, false, false, None)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn queue_submit_batches(
+        &self,
+        lane: usize,
+        cmds: &[VkCommandBuffer],
+        waits: &[(VkSemaphore, u64)],
+        signals: &[(VkSemaphore, u64)],
+        card_waits: &[(VkSemaphore, u64)],
+        ordered_completion: bool,
+        title: bool,
+        mark: Option<crate::frame::PresentMark>,
+    ) -> Result<(), VkResult> {
+        let segments = [SubmitSegment { cmds, signals }];
+        self.queue_submit_segments(lane, &segments, waits, card_waits, ordered_completion, title, mark)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn queue_submit_title_batch(
+        &self,
+        lane: usize,
+        segments: &[SubmitSegment<'_>],
+        waits: &[(VkSemaphore, u64)],
+        card_waits: &[(VkSemaphore, u64)],
+        ordered_completion: bool,
+        title: bool,
+        mark: Option<crate::frame::PresentMark>,
+    ) -> Result<(), VkResult> {
+        self.queue_submit_segments(lane, segments, waits, card_waits, ordered_completion, title, mark)
+    }
     fn merge_prologue_submission(
         prologue_cmds: &[VkCommandBuffer],
         prologue_waits: &[(VkSemaphore, u64)],
@@ -1039,79 +1162,115 @@ impl VkBackend {
         prologue_waits: &[(VkSemaphore, u64)],
         prologue_signals: &[(VkSemaphore, u64)],
         ready: Option<(VkSemaphore, u64)>,
-        cmds: &[VkCommandBuffer],
+        segments: &[SubmitSegment<'_>],
         waits: &[(VkSemaphore, u64)],
-        signals: &[(VkSemaphore, u64)],
         ordered_completion: bool,
         card_waits: &[(VkSemaphore, u64)],
         title: bool,
         mark: Option<crate::frame::PresentMark>,
     ) -> Result<bool, VkResult> {
+        let first = segments.first().ok_or(VK_ERROR_INITIALIZATION_FAILED)?;
+        let completion = segments.last().and_then(|s| s.signals.last().copied());
         if !super::queue::card_waits_running() {
             let (merged_cmds, merged_waits, merged_signals) = Self::merge_prologue_submission(
                 prologue_cmds,
                 prologue_waits,
                 prologue_signals,
-                cmds,
+                first.cmds,
                 waits,
-                signals,
+                first.signals,
             );
             if let Some(release) = ready {
                 let release = [release];
                 let copy = SubmitBatch::new(prologue_cmds, &merged_waits, &release, card_waits);
-                let main = SubmitBatch::new(cmds, &[], &merged_signals, &[]);
-                let timing = title.then(|| TitleBatch::new(true, &merged_signals, mark));
-                return self.send_batches_inner(lane, Some(&copy), &main, ordered_completion, timing, true).map(|_| true);
+                let mut main = SmallVec::<[SubmitBatch; 4]>::with_capacity(segments.len());
+                main.push(SubmitBatch::new(first.cmds, &[], &merged_signals, &[]));
+                for seg in &segments[1..] {
+                    main.push(SubmitBatch::new(seg.cmds, &[], seg.signals, &[]));
+                }
+                let timing = title.then(|| TitleBatch::new(true, segments.len(), completion, mark));
+                return self
+                    .send_segments_inner(lane, Some(&copy), &main, ordered_completion, timing, true)
+                    .map(|_| true);
             }
-            let main = SubmitBatch::new(&merged_cmds, &merged_waits, &merged_signals, card_waits);
+            let mut main = SmallVec::<[SubmitBatch; 4]>::with_capacity(segments.len());
+            main.push(SubmitBatch::new(&merged_cmds, &merged_waits, &merged_signals, card_waits));
+            for seg in &segments[1..] {
+                main.push(SubmitBatch::new(seg.cmds, &[], seg.signals, &[]));
+            }
             let timing = title.then(|| TitleBatch {
                 prefix_cmds: prologue_cmds.len(),
-                ..TitleBatch::new(false, &merged_signals, mark)
+                ..TitleBatch::new(false, segments.len(), completion, mark)
             });
-            return self.send_batches_inner(lane, None, &main, ordered_completion, timing, true).map(|_| false);
+            return self
+                .send_segments_inner(lane, None, &main, ordered_completion, timing, true)
+                .map(|_| false);
         }
         let prologue = SubmitBatch::new(prologue_cmds, prologue_waits, prologue_signals, card_waits);
-        let main = SubmitBatch::new(cmds, waits, signals, card_waits);
-        let timing = title.then(|| TitleBatch::new(true, signals, mark));
-        self.send_batches_inner(lane, Some(&prologue), &main, ordered_completion, timing, true).map(|_| false)
+        let mut main = SmallVec::<[SubmitBatch; 4]>::with_capacity(segments.len());
+        main.push(SubmitBatch::new(first.cmds, waits, first.signals, card_waits));
+        for seg in &segments[1..] {
+            main.push(SubmitBatch::new(seg.cmds, &[], seg.signals, &[]));
+        }
+        let timing = title.then(|| TitleBatch::new(true, segments.len(), completion, mark));
+        self.send_segments_inner(lane, Some(&prologue), &main, ordered_completion, timing, true)
+            .map(|_| false)
     }
 
-    pub(crate) fn queue_submit_batches(
+    #[allow(clippy::too_many_arguments)]
+    fn queue_submit_segments(
         &self,
         lane: usize,
-        cmds: &[VkCommandBuffer],
+        segments: &[SubmitSegment<'_>],
         waits: &[(VkSemaphore, u64)],
-        signals: &[(VkSemaphore, u64)],
         card_waits: &[(VkSemaphore, u64)],
         ordered_completion: bool,
         title: bool,
         mark: Option<crate::frame::PresentMark>,
     ) -> Result<(), VkResult> {
         let _submitting = pengvin_probe::span!("vk: work is submitted", lane);
-        let main = SubmitBatch::new(cmds, waits, signals, card_waits);
-        let timing = title.then(|| TitleBatch::new(false, signals, mark));
-        self.send_batches_inner(lane, None, &main, ordered_completion, timing, false)?;
+        let first = segments.first().ok_or(VK_ERROR_INITIALIZATION_FAILED)?;
+        let completion = segments.last().and_then(|s| s.signals.last().copied());
+        let mut main = SmallVec::<[SubmitBatch; 4]>::with_capacity(segments.len());
+        main.push(SubmitBatch::new(first.cmds, waits, first.signals, card_waits));
+        for seg in &segments[1..] {
+            main.push(SubmitBatch::new(seg.cmds, &[], seg.signals, &[]));
+        }
+        let timing = title.then(|| TitleBatch::new(false, segments.len(), completion, mark));
+        self.send_segments_inner(lane, None, &main, ordered_completion, timing, false)?;
         #[cfg(feature = "frame-work")]
         if !title && let Some(mark) = mark {
-            super::work::submitted(mark, lane, &[main.view()], false);
+            let views: SmallVec<[Submission<'_>; 4]> = main.iter().map(SubmitBatch::view).collect();
+            super::work::submitted(mark, lane, &views, false);
         }
         Ok(())
     }
 
-    fn send_batches_inner(
+    fn send_segments_inner(
         &self,
         lane: usize,
         prologue: Option<&SubmitBatch>,
-        main: &SubmitBatch,
+        segments: &[SubmitBatch],
         ordered_completion: bool,
         timing: Option<TitleBatch>,
         inline_prologue: bool,
     ) -> Result<(), VkResult> {
-        let [submit, after] = Self::split_completion(main.view(), ordered_completion)?;
-        let batches = [prologue.map(SubmitBatch::view).unwrap_or_default(), submit, after];
-        let from = usize::from(prologue.is_none());
-        let to = 2 + usize::from(ordered_completion);
-        self.submit_raw(lane, &batches[from..to], inline_prologue, timing)
+        let (last_batch, head) = segments.split_last().ok_or(VK_ERROR_INITIALIZATION_FAILED)?;
+        let [last, after] = Self::split_completion(last_batch.view(), ordered_completion)?;
+        let mut batches = SmallVec::<[Submission<'_>; 6]>::with_capacity(
+            usize::from(prologue.is_some()) + segments.len() + usize::from(ordered_completion),
+        );
+        if let Some(p) = prologue {
+            batches.push(p.view());
+        }
+        for seg in head {
+            batches.push(seg.view());
+        }
+        batches.push(last);
+        if ordered_completion {
+            batches.push(after);
+        }
+        self.submit_raw(lane, &batches, inline_prologue, timing)
     }
 
     fn split_completion(mut work: Submission<'_>, ordered: bool) -> Result<[Submission<'_>; 2], VkResult> {
@@ -1213,23 +1372,25 @@ impl VkBackend {
             return Err(crate::vk::ffi::VK_ERROR_INITIALIZATION_FAILED);
         };
         let queue = queue_handle.lock();
-        let command_infos;
+        let first_commands;
+        let last_commands;
         let mut timed_batches;
         use crate::light::Stage;
         let mut light = None;
         let graphics = lane == super::sync::GRAPHICS;
         let stage = if graphics { Stage::GraphicsBatch } else { Stage::ComputeBatch };
         let submission = if let Some(title) = title_timing
-            && !batches[title.index].cmds.is_empty()
+            && title.cmd_bounds(batches).is_some()
             && (title.mark.is_some() || (title.completion.is_some() && crate::light::sample_gpu(stage)))
         {
             if let Some((markers, query)) = title
                 .completion
                 .and_then(|point| self.submission_markers(lane, point, title.mark.map_or(crate::light::QUERY_EPOCH, |m| m.epoch)))
             {
-                timed_batches = SmallVec::<[_; 3]>::from_slice(batches);
-                command_infos = title.timestamp_commands(batches, markers);
-                title.install(&mut timed_batches, &command_infos);
+                timed_batches = SmallVec::<[_; 6]>::from_slice(batches);
+                let (first_idx, last_idx);
+                (first_idx, first_commands, last_idx, last_commands) = title.timestamp_commands(batches, markers);
+                TitleBatch::install_markers(&mut timed_batches, first_idx, &first_commands, last_idx, &last_commands);
                 if let Some(mark) = title.mark {
                     if crate::frame::record_title_submission(mark, graphics, Some(query)) { &timed_batches } else { batches }
                 } else {
@@ -1243,19 +1404,30 @@ impl VkBackend {
         } else {
             batches
         };
-        let measured_commands;
+        let mut measured_commands = SmallVec::<[(usize, Vec<VkCommandBufferSubmitInfo>); 4]>::new();
         let mut measured;
-        let mut readback = None;
+        let mut readbacks: Option<(u64, SmallVec<[timestamps::Readback; 4]>)> = None;
         let submission = if pengvin_probe::ON
             && let Some(title) = title_timing
             && let Some((_, point)) = title.completion
-            && let Some((commands, pending)) = timestamps::prepare(self, lane, submission[title.index].cmds)
         {
-            measured_commands = commands;
-            measured = SmallVec::<[_; 3]>::from_slice(submission);
-            title.install(&mut measured, &measured_commands);
-            readback = Some((point, pending));
-            &measured
+            let mut pending = SmallVec::<[timestamps::Readback; 4]>::new();
+            for index in title.range() {
+                if let Some((commands, rb)) = timestamps::prepare(self, lane, submission[index].cmds) {
+                    measured_commands.push((index, commands));
+                    pending.push(rb);
+                }
+            }
+            if !pending.is_empty() {
+                measured = SmallVec::<[_; 6]>::from_slice(submission);
+                for (index, commands) in &measured_commands {
+                    measured[*index].cmds = commands;
+                }
+                readbacks = Some((point, pending));
+                &measured
+            } else {
+                submission
+            }
         } else {
             submission
         };
@@ -1266,11 +1438,17 @@ impl VkBackend {
             }
             super::sends::sent(lane, batches, inline);
             if crate::vk::probe::on() {
+                let mut cursor = 0usize;
                 crate::vk::probe::submitted_with_copies(
                     *queue, self.lane_family(lane), lane as u32, batches,
                     |recording, list, count| {
-                        if let Some((_, pending)) = &mut readback {
-                            pending.submitted(recording, list, count);
+                        if let Some((_, pending)) = &mut readbacks {
+                            while cursor + 1 < pending.len() && pending[cursor].is_done() {
+                                cursor += 1;
+                            }
+                            if let Some(rb) = pending.get_mut(cursor) {
+                                rb.submitted(recording, list, count);
+                            }
                         }
                     },
                 );
@@ -1281,7 +1459,7 @@ impl VkBackend {
         if res == VK_SUCCESS && let Some(mark) = title_timing.and_then(|t| t.mark) {
             super::work::submitted(mark, lane, batches, true);
         }
-        if res == VK_SUCCESS && let Some((point, pending)) = readback {
+        if res == VK_SUCCESS && let Some((point, pending)) = readbacks {
             super::sync::retire_at(lane, point, pending);
         }
         if res == crate::vk::ffi::VK_ERROR_DEVICE_LOST {
@@ -2762,16 +2940,34 @@ mod tests {
         title.cmds[0].deviceMask = 1;
         let original = [prologue.view(), title.view(), Submission::default()];
         for (inline, batches) in [(true, &original[..]), (false, &original[1..])] {
-            let batch = TitleBatch::new(inline, &[(1, 2), (3, 4)], None);
-            let commands = batch.timestamp_commands(batches, [30, 31]);
+            let batch = TitleBatch::new(inline, 1, Some((3, 4)), None);
+            let (first_idx, first, last_idx, last) = batch.timestamp_commands(batches, [30, 31]);
             assert_eq!(batch.completion, Some((3, 4)));
             let mut measured = batches.to_vec();
-            batch.install(&mut measured, &commands);
+            TitleBatch::install_markers(&mut measured, first_idx, &first, last_idx, &last);
             assert_eq!(measured.iter().flat_map(|b| b.cmds).map(|c| c.commandBuffer).collect::<Vec<_>>(),
                 if inline { vec![10, 30, 20, 21, 31] } else { vec![30, 20, 21, 31] });
             assert_eq!(measured[usize::from(inline)].cmds[1].deviceMask, 1);
             assert!(measured.last().unwrap().cmds.is_empty());
         }
+
+        // Multi-segment title batch places start before the first non-empty title segment and end
+        // after the last non-empty title segment, leaving trailing signal-only segments empty.
+        let seg0 = SubmitBatch::new(&[20, 21], &[], &[(1, 1)], &[]);
+        let sig_only = SubmitBatch::new(&[], &[], &[(2, 1)], &[]);
+        let seg1 = SubmitBatch::new(&[22], &[], &[(1, 2)], &[]);
+        let tail_sig = SubmitBatch::new(&[], &[], &[(3, 1)], &[]);
+        let multi = [prologue.view(), seg0.view(), sig_only.view(), seg1.view(), tail_sig.view(), Submission::default()];
+        let batch = TitleBatch::new(true, 4, Some((3, 4)), None);
+        let (first_idx, first, last_idx, last) = batch.timestamp_commands(&multi, [30, 31]);
+        let mut measured = multi.to_vec();
+        TitleBatch::install_markers(&mut measured, first_idx, &first, last_idx, &last);
+        assert_eq!(measured[0].cmds.iter().map(|c| c.commandBuffer).collect::<Vec<_>>(), vec![10]);
+        assert_eq!(measured[1].cmds.iter().map(|c| c.commandBuffer).collect::<Vec<_>>(), vec![30, 20, 21]);
+        assert!(measured[2].cmds.is_empty());
+        assert_eq!(measured[3].cmds.iter().map(|c| c.commandBuffer).collect::<Vec<_>>(), vec![22, 31]);
+        assert!(measured[4].cmds.is_empty(), "trailing signal-only segment stays command-free");
+        assert!(measured[5].cmds.is_empty());
     }
 
     use super::*;

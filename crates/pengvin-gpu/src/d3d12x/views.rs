@@ -161,7 +161,8 @@ pub(super) fn build_image_view_key(
     })
 }
 
-struct PreparedView {
+#[derive(Clone, Copy)]
+pub(super) struct PreparedView {
     words: ImageSlotWords,
     first: u32,
     id: u64,
@@ -227,9 +228,17 @@ fn publish_image(
             && super::bindless_split::contains(handle)
             && super::sync::has_urgent_lane();
         let alias = atomic_key.filter(|&alias| alias != key);
-        let got = textures::with_view(resource, key, alias, want_urgent, |native, image_view, vk_format, alias_view| {
-            let atomic_view = if atomic_key == Some(key) { Some(image_view) } else { alias_view };
-            prepare_view_descriptor(vk, key, vk_format, samples, uav, native, image_view, atomic_view)
+        let got = textures::with_view(resource, key, alias, want_urgent, |native, view, alias_view| {
+            let cache = matches!(vk.descriptors, descriptors::DescriptorBackend::Native(_));
+            if cache && let Some(prepared) = view.native.get() {
+                return Some(*prepared);
+            }
+            let atomic_view = if atomic_key == Some(key) { Some(view.raw) } else { alias_view };
+            let prepared = prepare_view_descriptor(vk, key, view.format, samples, uav, native, view.raw, atomic_view)?;
+            if cache && prepared.id != 0 {
+                let _ = view.native.set(prepared);
+            }
+            Some(prepared)
         });
         if let Some((prepared, urgent)) = got {
             if let Some(job) = urgent {

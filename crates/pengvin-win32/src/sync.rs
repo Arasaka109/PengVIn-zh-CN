@@ -190,6 +190,7 @@ impl HandleTable {
             return None;
         }
         let entry = slot.entry.take();
+        waitable_epoch(h).fetch_add(1, Ordering::Release);
         slot.generation = (slot.generation % 0x7FF) + 1;
         self.free.push(idx);
         entry
@@ -215,8 +216,44 @@ pub(crate) fn lookup_thread_handle(h: HANDLE) -> Option<Arc<crate::thread::Threa
     }
 }
 
+fn waitable_epoch(h: HANDLE) -> &'static AtomicUsize {
+    static CLOSED: [AtomicUsize; 4096] = [const { AtomicUsize::new(0) }; 4096];
+    &CLOSED[(h.addr() >> 2) & (CLOSED.len() - 1)]
+}
+
+struct CachedWaitable {
+    handle: usize,
+    epoch: usize,
+    object: Weak<WaitableObject>,
+}
+
 fn lookup_waitable(h: HANDLE) -> Option<Arc<WaitableObject>> {
-    lookup_handle(h)?.into_waitable()
+    thread_local! {
+        static RECENT: RefCell<[Option<CachedWaitable>; 32]> = const { RefCell::new([const { None }; 32]) };
+    }
+    let index = (h.addr() >> 2) & 31;
+    let epoch = waitable_epoch(h).load(Ordering::Acquire);
+    let hit = RECENT.try_with(|recent| {
+        let entries = recent.borrow();
+        let found = entries[index].as_ref()?;
+        if found.handle == h.addr() && found.epoch == epoch {
+            found.object.upgrade()
+        } else {
+            None
+        }
+    });
+    if let Ok(Some(object)) = hit {
+        return Some(object);
+    }
+    let object = lookup_handle(h)?.into_waitable()?;
+    let _ = RECENT.try_with(|recent| {
+        recent.borrow_mut()[index] = Some(CachedWaitable {
+            handle: h.addr(),
+            epoch,
+            object: Arc::downgrade(&object),
+        });
+    });
+    Some(object)
 }
 
 pub fn register_external_handle<T: Send + Sync + 'static>(obj: Arc<T>) -> Option<HANDLE> {
@@ -812,7 +849,13 @@ fn wait_for<const N: usize>(
     let count = handles.len();
     let mut held: [Option<Arc<WaitableObject>>; N] = [const { None }; N];
     let mut names = [0u64; N];
-    {
+    if N == 1 {
+        let Some(found) = lookup_waitable(handles[0]) else {
+            return fail(ERROR_INVALID_HANDLE, WAIT_FAILED);
+        };
+        held[0] = Some(found);
+        names[0] = handles[0] as u64;
+    } else {
         let table = reading(&HANDLES);
         for ((obj, name), &handle) in held.iter_mut().zip(&mut names).zip(handles) {
             let Some(found) = table.get(handle).and_then(HandleEntry::into_waitable) else {

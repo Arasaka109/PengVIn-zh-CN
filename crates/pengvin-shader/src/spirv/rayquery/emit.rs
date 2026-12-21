@@ -14,6 +14,388 @@ fn slot(slots: &mut Vec<Option<u32>>, at: usize) -> &mut Option<u32> {
     &mut slots[at]
 }
 
+fn cb_exec_within_entry(cb: &Callback, wave64: bool) -> bool {
+    use crate::gfx10::effects::{self, Sgprs};
+    let is_exec = |op: &Operand| match *op {
+        Operand::Scalar { code: 126, dwords } => dwords == if wave64 { 2 } else { 1 },
+        Operand::Scalar { code: 127, dwords: 1 } => wave64,
+        _ => false,
+    };
+    let is_zero = |op: &Operand| matches!(*op, Operand::Const(128) | Operand::Literal(0));
+    let is_sub = |op: &Operand, sub: Sgprs| -> bool {
+        if is_exec(op) || is_zero(op) {
+            return true;
+        }
+        if let Operand::Scalar { code, dwords } = *op {
+            let need = if wave64 { 2 } else { 1 };
+            if dwords == need && usize::from(code) + usize::from(dwords) <= 108 {
+                let m = Sgprs::pair(code, wave64);
+                return sub.and(m) == m;
+            }
+        }
+        false
+    };
+    let step_inst = |inst: &Instruction, sub: &mut Sgprs| -> bool {
+        let name = inst.name().unwrap_or("");
+        if name.starts_with("s_movrel") || name.starts_with("s_set_gpr_idx") {
+            return false;
+        }
+        let fields = inst.fields(wave64);
+        let e = effects::Effects::of(inst, &fields, wave64);
+        let base = name
+            .strip_suffix(if wave64 { "_b64" } else { "_b32" })
+            .unwrap_or("");
+        if e.exec.write || e.sgpr.write.has(126) || (wave64 && e.sgpr.write.has(127)) {
+            let safe_exec = if e.exec.narrows {
+                true
+            } else if let Fields::Sop { src, .. } = &fields {
+                match base {
+                    "s_mov" | "s_andn2_wrexec" => src.first().is_some_and(|s| is_sub(s, *sub)),
+                    "s_and" => src.len() >= 2 && (is_sub(&src[0], *sub) || is_sub(&src[1], *sub)),
+                    "s_andn2" => src.len() >= 2 && is_sub(&src[0], *sub),
+                    "s_or" | "s_xor" => {
+                        src.len() >= 2 && is_sub(&src[0], *sub) && is_sub(&src[1], *sub)
+                    }
+                    _ => false,
+                }
+            } else {
+                false
+            };
+            if !safe_exec {
+                return false;
+            }
+        }
+        let written = e.sgpr.write.minus(Sgprs::EXEC);
+        let produces_sub = match &fields {
+            Fields::Valu(v)
+                if name.starts_with("v_cmp_") || name.starts_with("v_cmpx_") =>
+            {
+                match v.dst {
+                    Some(Operand::Scalar { code, dwords })
+                        if dwords == if wave64 { 2 } else { 1 }
+                            && usize::from(code) + usize::from(dwords) <= 108 =>
+                    {
+                        Sgprs::pair(code, wave64)
+                    }
+                    _ => Sgprs::NONE,
+                }
+            }
+            Fields::Sop {
+                dst: Some(Operand::Scalar { code, dwords }),
+                src,
+                ..
+            } if *dwords == if wave64 { 2 } else { 1 }
+                && usize::from(*code) + usize::from(*dwords) <= 108 =>
+            {
+                let ok = match base {
+                    "s_and_saveexec" | "s_andn1_saveexec" | "s_andn2_saveexec" => true,
+                    "s_mov" | "s_andn2_wrexec" => src.first().is_some_and(|s| is_sub(s, *sub)),
+                    "s_and" => src.len() >= 2 && (is_sub(&src[0], *sub) || is_sub(&src[1], *sub)),
+                    "s_andn2" => src.len() >= 2 && is_sub(&src[0], *sub),
+                    "s_or" | "s_xor" | "s_cselect" => {
+                        src.len() >= 2 && is_sub(&src[0], *sub) && is_sub(&src[1], *sub)
+                    }
+                    _ => false,
+                };
+                if ok {
+                    Sgprs::pair(*code, wave64)
+                } else {
+                    Sgprs::NONE
+                }
+            }
+            _ => Sgprs::NONE,
+        };
+        *sub = sub.minus(written).or(produces_sub);
+        true
+    };
+
+    let mut entry = Sgprs::NONE;
+    for &(sr, _) in &cb.prebound_sgpr_masks {
+        entry = entry.or(Sgprs::pair(sr, wave64));
+    }
+    match &cb.body {
+        CallbackBody::Inline { insts, .. } => {
+            let mut sub = entry;
+            insts.iter().all(|inst| step_inst(inst, &mut sub))
+        }
+        CallbackBody::Blocks { sub_cfg } => {
+            let n = sub_cfg.cfg.blocks.len();
+            if n == 0 {
+                return true;
+            }
+            let all_mask = Sgprs((1u128 << 108) - 1);
+            let mut in_sub = vec![all_mask; n];
+            let mut seen = vec![false; n];
+            in_sub[0] = entry;
+            seen[0] = true;
+            let mut changed = true;
+            while changed {
+                changed = false;
+                for b in 0..n {
+                    if !seen[b] {
+                        continue;
+                    }
+                    let mut sub = in_sub[b];
+                    for inst in &sub_cfg.cfg.blocks[b].insts {
+                        if !step_inst(inst, &mut sub) {
+                            return false;
+                        }
+                    }
+                    for s in sub_cfg.cfg.successors(b) {
+                        if s >= n {
+                            continue;
+                        }
+                        if !seen[s] {
+                            seen[s] = true;
+                            in_sub[s] = sub;
+                            changed = true;
+                        } else {
+                            let next = in_sub[s].and(sub);
+                            if next != in_sub[s] {
+                                in_sub[s] = next;
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+            true
+        }
+    }
+}
+
+/// VGPRs that may be read inside `cb.body` (or as an accumulator's `next_reg`
+/// right after `cb.body`) before being unconditionally written on all currently
+/// active callback lanes, starting from `setup_written`.
+fn cb_uninit_read_vgprs(
+    cb: &Callback,
+    accs: &[Accumulator],
+    setup_written: crate::gfx10::effects::Vgprs,
+    wave64: bool,
+) -> crate::gfx10::effects::Vgprs {
+    use crate::gfx10::effects::{self, Sgprs, Vgprs};
+
+    let need = if wave64 { 2 } else { 1 };
+    let is_entry_sgpr = |op: &Operand, entry_sgprs: Sgprs| -> bool {
+        if let Operand::Scalar { code, dwords } = *op
+            && dwords == need
+            && usize::from(code) + usize::from(dwords) <= 108
+        {
+            let m = Sgprs::pair(code, wave64);
+            return entry_sgprs.and(m) == m;
+        }
+        false
+    };
+    let is_exec = |op: &Operand| match *op {
+        Operand::Scalar { code: 126, dwords } => dwords == need,
+        Operand::Scalar { code: 127, dwords: 1 } => wave64,
+        _ => false,
+    };
+
+    let step_inst = |inst: &Instruction,
+                     full_def: &mut Vgprs,
+                     cur_def: &mut Vgprs,
+                     exec_is_entry: &mut bool,
+                     entry_sgprs: &mut Sgprs,
+                     uninit: &mut Vgprs|
+     -> bool {
+        let name = inst.name().unwrap_or("");
+        let fields = inst.fields(wave64);
+        let e = effects::Effects::of(inst, &fields, wave64);
+        if e.vgpr.relative {
+            return false;
+        }
+        let reads = e.vgpr.read.or(e.vgpr.write.minus(e.vgpr.def));
+        *uninit = uninit.or(reads.minus(*cur_def));
+
+        let base = name
+            .strip_suffix(if wave64 { "_b64" } else { "_b32" })
+            .unwrap_or("");
+        let written_s = e.sgpr.write.minus(Sgprs::EXEC);
+        let new_entry_s = match &fields {
+            Fields::Sop {
+                dst: Some(Operand::Scalar { code, dwords }),
+                src,
+                ..
+            } if *dwords == need && usize::from(*code) + usize::from(*dwords) <= 108 => {
+                let saves_entry = match base {
+                    "s_and_saveexec" | "s_andn1_saveexec" | "s_andn2_saveexec" => *exec_is_entry,
+                    "s_mov" => src.first().is_some_and(|s| {
+                        (*exec_is_entry && is_exec(s)) || is_entry_sgpr(s, *entry_sgprs)
+                    }),
+                    _ => false,
+                };
+                if saves_entry {
+                    Sgprs::pair(*code, wave64)
+                } else {
+                    Sgprs::NONE
+                }
+            }
+            _ => Sgprs::NONE,
+        };
+        let restores_entry_exec = match &fields {
+            Fields::Sop { src, .. } => match base {
+                "s_mov" => src.first().is_some_and(|s| is_entry_sgpr(s, *entry_sgprs)),
+                "s_or" => {
+                    src.len() >= 2
+                        && (is_entry_sgpr(&src[0], *entry_sgprs)
+                            || is_entry_sgpr(&src[1], *entry_sgprs))
+                }
+                _ => false,
+            },
+            _ => false,
+        };
+
+        if e.exec.write || e.sgpr.write.has(126) || (wave64 && e.sgpr.write.has(127)) {
+            if !e.exec.narrows {
+                *cur_def = *full_def;
+            }
+            *exec_is_entry = restores_entry_exec;
+        }
+        *entry_sgprs = entry_sgprs.minus(written_s).or(new_entry_s);
+
+        *cur_def = cur_def.or(e.vgpr.def);
+        if *exec_is_entry {
+            *full_def = full_def.or(e.vgpr.def);
+        }
+        true
+    };
+
+    let check_accs = |full_def: Vgprs, uninit: &mut Vgprs| {
+        for acc in accs {
+            if let Reg::V(v) = acc.next_reg
+                && !full_def.contains(v)
+            {
+                uninit.insert(v);
+            }
+        }
+    };
+
+    let mut uninit = Vgprs::NONE;
+    match &cb.body {
+        CallbackBody::Inline { insts, .. } => {
+            let mut full_def = setup_written;
+            let mut cur_def = setup_written;
+            let mut exec_is_entry = true;
+            let mut entry_sgprs = Sgprs::NONE;
+            for inst in insts {
+                if !step_inst(
+                    inst,
+                    &mut full_def,
+                    &mut cur_def,
+                    &mut exec_is_entry,
+                    &mut entry_sgprs,
+                    &mut uninit,
+                ) {
+                    return Vgprs::ALL;
+                }
+            }
+            check_accs(full_def, &mut uninit);
+            uninit
+        }
+        CallbackBody::Blocks { sub_cfg } => {
+            let n = sub_cfg.cfg.blocks.len();
+            if n == 0 {
+                check_accs(setup_written, &mut uninit);
+                return uninit;
+            }
+            let all_s = Sgprs((1u128 << 108) - 1);
+            let mut in_full = vec![Vgprs::ALL; n];
+            let mut in_cur = vec![Vgprs::ALL; n];
+            let mut in_entry = vec![true; n];
+            let mut in_es = vec![all_s; n];
+            let mut seen = vec![false; n];
+            in_full[0] = setup_written;
+            in_cur[0] = setup_written;
+            in_entry[0] = true;
+            in_es[0] = Sgprs::NONE;
+            seen[0] = true;
+
+            let mut changed = true;
+            while changed {
+                changed = false;
+                for b in 0..n {
+                    if !seen[b] {
+                        continue;
+                    }
+                    let mut full_def = in_full[b];
+                    let mut cur_def = in_cur[b];
+                    let mut exec_is_entry = in_entry[b];
+                    let mut entry_sgprs = in_es[b];
+                    let mut dummy = Vgprs::NONE;
+                    for inst in &sub_cfg.cfg.blocks[b].insts {
+                        if !step_inst(
+                            inst,
+                            &mut full_def,
+                            &mut cur_def,
+                            &mut exec_is_entry,
+                            &mut entry_sgprs,
+                            &mut dummy,
+                        ) {
+                            return Vgprs::ALL;
+                        }
+                    }
+                    for s in sub_cfg.cfg.successors(b) {
+                        if s >= n {
+                            continue;
+                        }
+                        if !seen[s] {
+                            seen[s] = true;
+                            in_full[s] = full_def;
+                            in_cur[s] = cur_def;
+                            in_entry[s] = exec_is_entry;
+                            in_es[s] = entry_sgprs;
+                            changed = true;
+                        } else {
+                            let nf = in_full[s].and(full_def);
+                            let nc = in_cur[s].and(cur_def);
+                            let ne = in_entry[s] && exec_is_entry;
+                            let nes = in_es[s].and(entry_sgprs);
+                            if nf != in_full[s]
+                                || nc != in_cur[s]
+                                || ne != in_entry[s]
+                                || nes != in_es[s]
+                            {
+                                in_full[s] = nf;
+                                in_cur[s] = nc;
+                                in_entry[s] = ne;
+                                in_es[s] = nes;
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+            for b in 0..n {
+                if !seen[b] {
+                    continue;
+                }
+                let mut full_def = in_full[b];
+                let mut cur_def = in_cur[b];
+                let mut exec_is_entry = in_entry[b];
+                let mut entry_sgprs = in_es[b];
+                for inst in &sub_cfg.cfg.blocks[b].insts {
+                    if !step_inst(
+                        inst,
+                        &mut full_def,
+                        &mut cur_def,
+                        &mut exec_is_entry,
+                        &mut entry_sgprs,
+                        &mut uninit,
+                    ) {
+                        return Vgprs::ALL;
+                    }
+                }
+                let succs = sub_cfg.cfg.successors(b);
+                if succs.is_empty() || succs.iter().any(|&s| s >= n) {
+                    check_accs(full_def, &mut uninit);
+                }
+            }
+            uninit
+        }
+    }
+}
+
 impl<'a> LoweringCtx<'a> {
     fn rq_enable_ray_query(&mut self) {
         self.b.add_capability(CAP_RAY_QUERY_KHR);
@@ -410,6 +792,28 @@ impl<'a> LoweringCtx<'a> {
             .iter()
             .map(|acc| self.rq_stash(acc.header_reg))
             .collect();
+        let acc_restores_header: Vec<bool> = q
+            .accumulators
+            .iter()
+            .enumerate()
+            .map(|(k, acc)| {
+                q.callback.is_some()
+                    && (acc.out_regs.contains(&acc.header_reg)
+                        || q.live_outs.iter().any(|&(r, kind)| {
+                            r == acc.header_reg
+                                && matches!(kind, LiveOutKind::Accumulator(j) if j == k)
+                        }))
+                    && !q.live_outs.iter().any(|&(r, kind)| {
+                        r == acc.header_reg
+                            && !matches!(kind, LiveOutKind::Accumulator(j) if j == k)
+                    })
+                    && !q
+                        .accumulators
+                        .iter()
+                        .enumerate()
+                        .any(|(j, other)| j != k && other.out_regs.contains(&acc.header_reg))
+            })
+            .collect();
 
         if let Some(cb) = &q.callback {
             let saved_exec_lo_var = self.b.local_var_init(u32_ty, c0);
@@ -448,6 +852,107 @@ impl<'a> LoweringCtx<'a> {
             let lane_more_var = self.rq_local(bool_ty, c_false, can_trace);
             let cand_is_tri_var = self.b.local_var_init(bool_ty, c_false);
             let commit_var = self.b.local_var_init(bool_ty, c_false);
+
+            let cb_clobber_vgprs: Vec<u8> = if self.can_clobber_dead_vgprs() {
+                let mut always_restored = crate::gfx10::effects::Vgprs::NONE;
+                for &(r, _) in &inv_vars {
+                    if let Reg::V(v) = r {
+                        always_restored.insert(v);
+                    }
+                }
+                for (acc, &restore) in q.accumulators.iter().zip(&acc_restores_header) {
+                    if restore
+                        && let Reg::V(v) = acc.header_reg
+                    {
+                        always_restored.insert(v);
+                    }
+                }
+                let extra = if !self.vgpr_live_in.is_empty() && cb_exec_within_entry(cb, self.wave64)
+                {
+                    let pixel = self.opts.stage == super::super::ShaderStage::Pixel;
+                    let mut cross_lane_vgprs = crate::gfx10::effects::Vgprs::NONE;
+                    let mut setup_written = always_restored;
+                    let mut mark_setup = |r: Reg| {
+                        if let Reg::V(v) = r {
+                            setup_written.insert(v);
+                        }
+                    };
+                    for &(r, _) in &fwd_vars {
+                        mark_setup(r);
+                    }
+                    for r in cb.bound_regs(self.wave64) {
+                        mark_setup(r);
+                    }
+                    for acc in &q.accumulators {
+                        mark_setup(acc.header_reg);
+                        for &r in &acc.in_loop_regs {
+                            mark_setup(r);
+                        }
+                    }
+                    let mut written = setup_written;
+                    for inst in cb.body.instructions() {
+                        let fields = inst.fields(self.wave64);
+                        let name = inst.name().unwrap_or("");
+                        let e = crate::gfx10::effects::Effects::of(inst, &fields, self.wave64);
+                        written = written.or(e.vgpr.write);
+                        if name != "v_readfirstlane_b32" && e.cross_lane(pixel) {
+                            cross_lane_vgprs = cross_lane_vgprs.or(e.vgpr.read).or(e.vgpr.write);
+                        }
+                    }
+                    let uninit_read =
+                        cb_uninit_read_vgprs(cb, &q.accumulators, setup_written, self.wave64);
+                    let exit_live = self.vgpr_live_in[q.exit];
+                    let mut safe_overwrite = always_restored;
+                    if self.exec_all && q.active_mask_sgpr.is_none() {
+                        for &(r, kind) in &q.live_outs {
+                            if let Reg::V(v) = r
+                                && matches!(
+                                    kind,
+                                    LiveOutKind::CommittedHitSentinel
+                                        | LiveOutKind::IterOverflowZero
+                                        | LiveOutKind::Accumulator(_)
+                                        | LiveOutKind::CommittedRayT
+                                )
+                            {
+                                safe_overwrite.insert(v);
+                            }
+                        }
+                        for acc in &q.accumulators {
+                            for &r in &acc.out_regs {
+                                if let Reg::V(v) = r {
+                                    safe_overwrite.insert(v);
+                                }
+                            }
+                        }
+                    }
+                    written
+                        .minus(exit_live.minus(safe_overwrite))
+                        .minus(cross_lane_vgprs)
+                        .minus(uninit_read)
+                } else {
+                    crate::gfx10::effects::Vgprs::NONE
+                };
+                always_restored
+                    .or(extra)
+                    .regs()
+                    .filter(|&v| !self.is_shared_vgpr(v) && !self.lane_regs.contains_key(&v))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let cb_clobber_val = (!cb_clobber_vgprs.is_empty()).then(|| {
+                if self.opts.target.nvidia_shapes {
+                    c0
+                } else {
+                    self.b.undef(u32_ty)
+                }
+            });
+            if let Some(val) = cb_clobber_val {
+                for &v in &cb_clobber_vgprs {
+                    let var = self.vgpr_var(v);
+                    self.b.assign(var, val);
+                }
+            }
 
             let loop_hdr = self.b.alloc_id();
             let loop_body = self.b.alloc_id();
@@ -541,17 +1046,26 @@ impl<'a> LoweringCtx<'a> {
                 }
             }
 
-            let restored = |scalar: bool| {
-                inv_vars
-                    .iter()
-                    .chain(&fwd_vars)
-                    .filter(move |(r, _)| matches!(r, Reg::S(_)) == scalar)
-                    .copied()
-                    .collect::<Vec<(Reg, u32)>>()
-            };
-            for (r, var) in restored(true) {
+            for &(r, var) in &inv_vars {
                 let v = self.b.load(u32_ty, var);
                 self.rq_write_reg_raw(r, v);
+            }
+            for &(r, var) in &fwd_vars {
+                if matches!(r, Reg::S(_)) {
+                    let v = self.b.load(u32_ty, var);
+                    self.rq_write_reg_raw(r, v);
+                }
+            }
+            for ((acc, &var), &restore) in q
+                .accumulators
+                .iter()
+                .zip(&acc_vars)
+                .zip(&acc_restores_header)
+            {
+                if restore {
+                    let v = self.b.load(u32_ty, var);
+                    self.rq_write_reg_raw(acc.header_reg, v);
+                }
             }
 
             let is_cand_setup = self.b.load(bool_ty, cand_is_tri_var);
@@ -562,13 +1076,22 @@ impl<'a> LoweringCtx<'a> {
 
             self.b.label(setup_lbl);
             self.invalidate_cache();
-            for (r, var) in restored(false) {
-                let v = self.b.load(u32_ty, var);
-                self.rq_write_reg_raw(r, v);
+            for &(r, var) in &fwd_vars {
+                if !matches!(r, Reg::S(_)) {
+                    let v = self.b.load(u32_ty, var);
+                    self.rq_write_reg_raw(r, v);
+                }
             }
-            for (acc, &var) in q.accumulators.iter().zip(&acc_vars) {
+            for ((acc, &var), &restore) in q
+                .accumulators
+                .iter()
+                .zip(&acc_vars)
+                .zip(&acc_restores_header)
+            {
                 let v = self.b.load(u32_ty, var);
-                self.rq_write_reg_raw(acc.header_reg, v);
+                if !restore {
+                    self.rq_write_reg_raw(acc.header_reg, v);
+                }
                 for &ir in &acc.in_loop_regs {
                     self.rq_write_reg_raw(ir, v);
                 }
@@ -717,6 +1240,12 @@ impl<'a> LoweringCtx<'a> {
 
             self.b.label(loop_cont);
             self.invalidate_cache();
+            if let Some(val) = cb_clobber_val {
+                for &v in &cb_clobber_vgprs {
+                    let var = self.vgpr_var(v);
+                    self.b.assign(var, val);
+                }
+            }
             self.b.branch(loop_hdr);
 
             self.b.label(loop_merge);
@@ -725,6 +1254,17 @@ impl<'a> LoweringCtx<'a> {
             for &(r, var) in &inv_vars {
                 let v = self.b.load(u32_ty, var);
                 self.rq_write_reg_raw(r, v);
+            }
+            for ((acc, &var), &restore) in q
+                .accumulators
+                .iter()
+                .zip(&acc_vars)
+                .zip(&acc_restores_header)
+            {
+                if restore {
+                    let v = self.b.load(u32_ty, var);
+                    self.rq_write_reg_raw(acc.header_reg, v);
+                }
             }
         } else {
             let trace_lbl = self.b.alloc_id();
@@ -789,15 +1329,26 @@ impl<'a> LoweringCtx<'a> {
                     self.rq_write_reg_raw(reg, c0);
                 }
                 LiveOutKind::Accumulator(k) => {
-                    let v = self.b.load(u32_ty, acc_vars[k]);
-                    self.rq_write_reg_raw(reg, v);
+                    if !(acc_restores_header[k] && reg == q.accumulators[k].header_reg) {
+                        let v = self.b.load(u32_ty, acc_vars[k]);
+                        self.rq_write_reg_raw(reg, v);
+                    }
                 }
                 _ => {}
             }
         }
-        for (acc, &var) in q.accumulators.iter().zip(&acc_vars) {
-            let v = self.b.load(u32_ty, var);
+        for ((acc, &var), &restore) in q
+            .accumulators
+            .iter()
+            .zip(&acc_vars)
+            .zip(&acc_restores_header)
+        {
+            let mut loaded = None;
             for &r in &acc.out_regs {
+                if restore && r == acc.header_reg {
+                    continue;
+                }
+                let v = *loaded.get_or_insert_with(|| self.b.load(u32_ty, var));
                 self.rq_write_reg_raw(r, v);
             }
         }

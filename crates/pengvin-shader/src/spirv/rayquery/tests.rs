@@ -1536,3 +1536,132 @@ fn enclosing_loop_preserves_lifted_ray_query_vgpr_inputs() {
         }
     }
 }
+
+/// Returns `(header_phi_count, header_undef_phi_inputs)` for the
+/// `OpRayQueryProceedKHR` callback loop in `words`.
+fn proceed_loop_header_phis(words: &[u32]) -> (usize, usize) {
+    let ins = spirv_insts(words);
+    let undef_ids: HashSet<u32> = ins
+        .iter()
+        .filter(|&&(op, o)| op == OP_UNDEF && o.len() >= 2)
+        .map(|&(_, o)| o[1])
+        .collect();
+    let mut cur_block = 0u32;
+    let mut active_hdr = None;
+    let mut loop_hdr_for_proceed = None;
+    let mut block_phis: HashMap<u32, Vec<usize>> = HashMap::new();
+    for &(op, o) in &ins {
+        match op {
+            OP_LABEL if !o.is_empty() => cur_block = o[0],
+            OP_LOOP_MERGE => active_hdr = Some(cur_block),
+            OP_RAY_QUERY_PROCEED_KHR => {
+                if loop_hdr_for_proceed.is_none() {
+                    loop_hdr_for_proceed = active_hdr;
+                }
+            }
+            OP_PHI if o.len() >= 2 => {
+                let undefs = o[2..]
+                    .iter()
+                    .step_by(2)
+                    .filter(|id| undef_ids.contains(id))
+                    .count();
+                block_phis.entry(cur_block).or_default().push(undefs);
+            }
+            _ => {}
+        }
+    }
+    let hdr = loop_hdr_for_proceed.expect("expected OpRayQueryProceedKHR inside loop");
+    let phis = block_phis.get(&hdr).map(Vec::as_slice).unwrap_or(&[]);
+    (phis.len(), phis.iter().sum())
+}
+
+#[test]
+fn callback_loop_clobbers_dead_scratch_and_deduped_accumulators_on_amd_only() {
+    let code = build_synthetic_bvh64_callback_cand_attrs_shader(false);
+    for nvidia_shapes in [false, true] {
+        let mut opts = structures_compute_options();
+        opts.target.nvidia_shapes = nvidia_shapes;
+        let compiled =
+            translate_gfx10_to_spirv(&code, &opts).expect("translate callback candidate attrs");
+        assert!(!compiled.uses_bvh64);
+        spirv_val(&compiled.words).expect("spirv-val callback candidate attrs");
+        let (hdr_phis, undef_inputs) = proceed_loop_header_phis(&compiled.words);
+        // `commit_candidate_attrs` writes 15 dead scratch VGPRs (v80..v94) plus accumulator v32.
+        // Clobbering them before `loop_hdr` and at `loop_cont` keeps `loop_hdr` free of their phis.
+        assert!(
+            hdr_phis <= 8,
+            "nvidia_shapes={nvidia_shapes}: expected <= 8 loop-header phis across Proceed(), got {hdr_phis}"
+        );
+        if nvidia_shapes {
+            assert_eq!(
+                undef_inputs, 0,
+                "nvidia_shapes=true must zero-clobber rather than feed OpUndef into loop-header phis"
+            );
+        }
+    }
+}
+
+fn callback_writes_dead_v80(a: &mut Gfx10Asm) {
+    a.vop1(0x01, 80, iconst(7), None); // dead scratch VGPR v80, unconditionally written
+    a.vop2(0x25, 32, iconst(1), 32, None);
+    a.vop3_lit(0x006, 20, 0, vreg(57), 0xFF, 0, 0.3f32.to_bits());
+    commit_where(a, 20);
+}
+
+fn callback_widens_exec(a: &mut Gfx10Asm) {
+    a.sop1(0x03, 126, 0xFF, Some(u32::MAX)); // s_mov_b32 exec_lo, -1
+    a.vop1(0x01, 80, iconst(7), None); // dead scratch VGPR v80
+    a.vop2(0x25, 32, iconst(1), 32, None);
+    a.vop3_lit(0x006, 20, 0, vreg(57), 0xFF, 0, 0.3f32.to_bits());
+    commit_where(a, 20);
+}
+
+fn callback_cond_write_then_read_v80(a: &mut Gfx10Asm) {
+    // Narrow EXEC, conditionally write v80, restore EXEC, then read v80 into accumulator v32.
+    a.vop3(0x0C5, 22, 0, iconst(0), vreg(57), 0, 0); // v_cmp_ne_u32 s22, 0, v57
+    a.sop1(0x3c, 24, 22, None); // s_and_saveexec_b32 s24, s22
+    a.vop1(0x01, 80, iconst(7), None); // v80 written only on narrowed lanes
+    a.sop1(0x03, 126, 24, None); // s_mov_b32 exec_lo, s24
+    a.vop2(0x25, 32, vreg(80), 32, None); // reads v80 on all callback lanes (uninit on skipped lanes)
+    a.vop3_lit(0x006, 20, 0, vreg(57), 0xFF, 0, 0.3f32.to_bits());
+    commit_where(a, 20);
+}
+
+#[test]
+fn callback_clobber_guards_block_exec_widening_and_uninit_reads() {
+    let build = |body: fn(&mut Gfx10Asm)| {
+        let mut a = walk_inputs(&[32, 80]);
+        walk(&mut a, 2, 6, [24, 25], Accept::Callback { wave64: false, body });
+        a.global_store(0x1C, 1, 24, 0, 32);
+        a.global_store(0x1C, 1, 32, 0, 36);
+        a.sopp(0x01, 0);
+        a.bytes()
+    };
+
+    let mut opts = structures_compute_options();
+    opts.vgprs = 96;
+
+    let normal =
+        translate_gfx10_to_spirv(&build(callback_writes_dead_v80), &opts).expect("normal");
+    let widened = translate_gfx10_to_spirv(&build(callback_widens_exec), &opts).expect("widened");
+    let cond_rw =
+        translate_gfx10_to_spirv(&build(callback_cond_write_then_read_v80), &opts).expect("cond_rw");
+
+    for (label, c) in [("normal", &normal), ("widened", &widened), ("cond_rw", &cond_rw)] {
+        assert!(!c.uses_bvh64, "{label}");
+        spirv_val(&c.words).unwrap_or_else(|e| panic!("{label}: spirv-val failed: {e}"));
+    }
+
+    let (normal_phis, _) = proceed_loop_header_phis(&normal.words);
+    let (widened_phis, _) = proceed_loop_header_phis(&widened.words);
+    let (cond_phis, _) = proceed_loop_header_phis(&cond_rw.words);
+
+    assert!(
+        widened_phis > normal_phis,
+        "exec widening must keep callback-written VGPRs live at loop_hdr (widened={widened_phis} vs normal={normal_phis})"
+    );
+    assert!(
+        cond_phis > normal_phis,
+        "conditionally written VGPR read after EXEC restore must stay live at loop_hdr (cond={cond_phis} vs normal={normal_phis})"
+    );
+}

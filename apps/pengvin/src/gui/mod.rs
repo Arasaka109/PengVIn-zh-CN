@@ -3779,6 +3779,28 @@ mod tests {
     }
 
     #[test]
+    fn output_resolutions_follow_the_chosen_aspect() {
+        let cases = [
+            ("16:9", "", &["1600 × 900", "2560 × 1440"][..], &["1440 × 900", "1920 × 1200"][..]),
+            ("4:3", "", &["1024 × 768", "1600 × 1200"], &["1920 × 1080"]),
+            ("a set size of another aspect stays", "output = \"1920x1200\"\n", &["1920 × 1080", "1920 × 1200"], &["1680 × 1050"]),
+        ];
+        let (_surface, _folder, file, app) = settings_window("", None, "Display");
+        for (name, extra, listed, unlisted) in cases {
+            let aspect = if name.contains(':') { name } else { "16:9" };
+            std::fs::write(&file, format!("[display]\naspect_ratio = \"{aspect}\"\n{extra}")).unwrap();
+            refreshed(&app, &file);
+            let shown = choices(&item(&app, "display.output"));
+            for size in listed {
+                assert!(shown.iter().any(|c| c == size), "case {name}: {size} listed in {shown:?}");
+            }
+            for size in unlisted {
+                assert!(!shown.iter().any(|c| c == size), "case {name}: {size} not listed in {shown:?}");
+            }
+        }
+    }
+
+    #[test]
     fn light_bar_presets_preserve_custom_brightness() {
         let (_surface, _folder, file, app) = settings_window(
             "[input]\nlight_bar_brightness = 0.7\n",

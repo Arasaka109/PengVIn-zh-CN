@@ -279,6 +279,20 @@ fn entries(resolved: &Resolved, mut entries: Vec<Entry>, connectors: &[pengvin_l
                     _ => {}
                 }
             }
+            "display.output" => {
+                if let Some(aspect) = crate::pengvin_menu::config::aspect_ratio_value(display.aspect_ratio.row())
+                    && let Shape::Choice { options, .. } = &mut entry.shape
+                {
+                    use pengvin_game::resolution::{Output, common_sizes};
+                    let current = entry.value.as_ref().and_then(|value| options.iter().find(|option| &option.value == value)).cloned();
+                    *options = common_sizes(aspect).iter().rev()
+                        .map(|&(w, h)| Choice::new(&Output::Size(w, h), format!("{w} × {h}")))
+                        .collect();
+                    if let Some(current) = current && !options.contains(&current) {
+                        options.push(current);
+                    }
+                }
+            }
             shared::GAMMA => entry.shape = whole_steps(&entry.shape, None, |step| step.to_string()),
             key if key.starts_with("display.fov_") => {
                 let current = entry.value.as_ref().and_then(toml::Value::as_integer);

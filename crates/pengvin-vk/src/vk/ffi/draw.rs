@@ -96,6 +96,8 @@ impl VkContext {
 }
 
 pub type BufferScope = unsafe extern "system" fn(VkCommandBuffer, *const VkMemoryBarrier2) -> u32;
+pub type BufferScopeDep =
+    unsafe extern "system" fn(VkCommandBuffer, *const VkDependencyInfo) -> u32;
 pub type SetValue = unsafe extern "system" fn(VkCommandBuffer, u32);
 type SetFaces = unsafe extern "system" fn(VkCommandBuffer, u32, u32);
 type SetColors = unsafe extern "system" fn(VkCommandBuffer, u32, u32, *const u32);
@@ -138,6 +140,7 @@ commands! {
     cmd_draw_indexed: unsafe extern "system" fn(VkCommandBuffer, u32, u32, u32, i32, u32) = c"vkCmdDrawIndexed" => "Vulkan 1.0",
     cmd_draw_mesh_tasks_ext: unsafe extern "system" fn(VkCommandBuffer, u32, u32, u32) = c"vkCmdDrawMeshTasksEXT",
     cmd_buffer_scope: BufferScope = c"vkCmdBufferScopePENGVIN",
+    cmd_buffer_scope_dep: BufferScopeDep = c"vkCmdBufferScopeDepPENGVIN",
     cmd_set_viewport_with_count: unsafe extern "system" fn(VkCommandBuffer, u32, *const VkViewport) = c"vkCmdSetViewportWithCount" or c"vkCmdSetViewportWithCountEXT",
     cmd_set_scissor_with_count: unsafe extern "system" fn(VkCommandBuffer, u32, *const VkRect2D) = c"vkCmdSetScissorWithCount" or c"vkCmdSetScissorWithCountEXT",
 
@@ -164,6 +167,7 @@ commands! {
     cmd_set_alpha_to_coverage_enable: SetValue = c"vkCmdSetAlphaToCoverageEnableEXT" => DYNAMIC3,
     cmd_set_logic_op_enable: SetValue = c"vkCmdSetLogicOpEnableEXT" => DYNAMIC3,
     cmd_set_sample_mask: unsafe extern "system" fn(VkCommandBuffer, u32, *const u32) = c"vkCmdSetSampleMaskEXT" => DYNAMIC3,
+    cmd_draw_mesh_batch: PFN_vkCmdDrawMeshBatchPENGVIN = c"vkCmdDrawMeshBatchPENGVIN",
     cmd_set_quad_mask: PFN_vkCmdSetQuadMaskPENGVIN = c"vkCmdSetQuadMaskPENGVIN",
     cmd_set_color_blend_enable: SetColors = c"vkCmdSetColorBlendEnableEXT" => DYNAMIC3,
     cmd_set_color_blend_equation: SetEquations = c"vkCmdSetColorBlendEquationEXT" => DYNAMIC3,

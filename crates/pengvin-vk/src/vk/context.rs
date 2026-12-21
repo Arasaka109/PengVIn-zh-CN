@@ -95,6 +95,7 @@ pub struct VkExtensions {
     pub surface: bool,
     pub hdr_metadata: bool,
     pub external_memory: bool,
+    pub dma_buf: bool,
     pub external_semaphore: bool,
     pub device_address_commands: bool,
     pub buffer_marker: bool,
@@ -902,7 +903,8 @@ impl VkContext {
             && subgroup.supported_stages.as_raw() & VK_SHADER_STAGE_FRAGMENT_BIT != 0
             && subgroup.supported_operations.as_raw() & pixel_ops == pixel_ops;
         let rdna3_mesh = driver_id == VK_DRIVER_ID_MESA_RADV
-            && MenuFacts::discrete_rdna3(props.vendor_id, props.device_id);
+            && (MenuFacts::discrete_rdna3(props.vendor_id, props.device_id)
+                || props.vendor_id == 0x1002 && MenuFacts::discrete_rdna2(props.device_id));
         let quad_exts = (pixel_packets || rdna3_mesh)
             && avail_dev_exts.contains_key("VK_KHR_shader_quad_control")
             && avail_dev_exts.contains_key("VK_KHR_shader_maximal_reconvergence");
@@ -1415,6 +1417,10 @@ impl VkContext {
             if avail_dev_exts.contains_key("VK_KHR_external_memory_fd") {
                 enabled_dev_exts.push(c"VK_KHR_external_memory_fd".as_ptr());
                 exts.external_memory = true;
+                if driver_id == VK_DRIVER_ID_MESA_RADV && avail_dev_exts.contains_key("VK_EXT_external_memory_dma_buf") {
+                    enabled_dev_exts.push(c"VK_EXT_external_memory_dma_buf".as_ptr());
+                    exts.dma_buf = true;
+                }
             }
             if avail_dev_exts.contains_key("VK_KHR_external_semaphore_fd") {
                 enabled_dev_exts.push(c"VK_KHR_external_semaphore_fd".as_ptr());

@@ -345,7 +345,7 @@ pub(crate) struct LoweringCtx<'a> {
     pub(crate) at: u32,
     pub(crate) valu_name: &'static str,
     pub(crate) exec_in: Vec<super::execflow::ExecState>,
-    vgpr_live_in: Vec<effects::Vgprs>,
+    pub(super) vgpr_live_in: Vec<effects::Vgprs>,
     vgpr_live_out: Vec<effects::Vgprs>,
     vgpr_obs_out: Vec<effects::Vgprs>,
     sgpr_live_out: Vec<super::cfg::LiveScalars>,
@@ -514,8 +514,7 @@ impl ComputeProgram {
     fn matches_abi(&self, program: &[u8], opts: &ShaderOptions) -> bool {
         use crate::native::{ResourceType, RootType, UsedResource};
 
-        opts.target.fast_shaders
-            && program.len() == self.len
+        program.len() == self.len
             && opts.stage == ShaderStage::Compute
             && opts.workgroup_size == self.workgroup_size
             && opts.compute_rsrc2 == self.rsrc2
@@ -528,7 +527,6 @@ impl ComputeProgram {
             && opts.entry_point == "main"
             && !opts.dispatch_threads
             && !opts.full_buffers
-            && fast_lds_ray_nodes(&opts.target)
             && opts.table_cbvs.len() == self.cbvs.len()
             && opts.table_cbvs.iter().zip(self.cbvs).all(|(used, &(table_offset_dwords, lower_bound, slot))| {
                 *used
@@ -655,7 +653,9 @@ const S28_GRID: ComputeProgram = ComputeProgram {
 };
 
 fn is_s28_grid(program: &[u8], opts: &ShaderOptions) -> bool {
-    matches!(opts.target.gfx, super::HostGfx::Gfx10_3 | super::HostGfx::Gfx12)
+    opts.target.fast_shaders
+        && fast_lds_ray_nodes(&opts.target)
+        && matches!(opts.target.gfx, super::HostGfx::Gfx10_3 | super::HostGfx::Gfx12)
         && opts.target.native_lanes()
         && !opts.target.nvidia_shapes
         && opts.wave64
@@ -697,8 +697,7 @@ pub(super) fn fast_lds_gates(
     if !clean_lanes {
         return (false, false);
     }
-    let native_amd =
-        target.native_lanes() && target.gfx != super::HostGfx::Gfx11 && !target.nvidia_shapes;
+    let native_amd = target.native_lanes() && !target.nvidia_shapes;
     let wave32 = (native_amd || target.nvidia_shapes) && plain_wave32;
     // Paired wave64 mbcnt(-1) uses LocalInvocationIndex & 63, so bloom's i <= 255 bound still holds.
     let bloom = (native_amd || (target.nvidia_shapes && w64_paired)) && !quad_derivatives;
@@ -942,6 +941,9 @@ pub(crate) fn lower_program<'a>(
         super::tsharp::Tsharps::default()
     };
 
+    let fast_lds = opts.target.fast_shaders
+        && fast_lds_ray_nodes(&opts.target)
+        && (opts.target.gfx != super::HostGfx::Gfx11 || opts.target.nvidia_shapes);
     let (fast_lds_wave32, fast_lds_bloom) = fast_lds_gates(
         &opts.target,
         clean_lanes,
@@ -993,8 +995,8 @@ pub(crate) fn lower_program<'a>(
         gather: None,
         s45_material: native_lanes && !nvidia_shapes && !wave_halves && is_s45_material(&plan.program, opts),
         s46_raymarch: fast_lds_wave32 && lds_dwords == 512 && S46_RAYMARCH.is(&plan.program, opts),
-        s83_bloom: fast_lds_bloom && lds_dwords == 2048 && opts.wave64 && S83_BLOOM.is(&plan.program, opts),
-        s49_injection: fast_lds_wave32 && lds_dwords == 768 && S49_INJECTION.is(&plan.program, opts),
+        s83_bloom: fast_lds && fast_lds_bloom && lds_dwords == 2048 && opts.wave64 && S83_BLOOM.is(&plan.program, opts),
+        s49_injection: fast_lds && fast_lds_wave32 && lds_dwords == 768 && S49_INJECTION.is(&plan.program, opts),
         lds_sink: lds_dwords.max(1) < max_lds_bytes / 4,
         tree_key: None,
         child_secondary: None,
@@ -1237,7 +1239,7 @@ pub(crate) fn lower_program<'a>(
     };
     let paired_mesh = paired_mesh.filter(|_| plan.is_none() && trace.is_none());
     let exact_mesh = matches!(mesh.as_ref().and_then(|p| p.counts), Some(Counts::Exact(_)));
-    if opts.mesh_draws && (!opts.native_rdna3() || opts.mesh_statistics
+    if opts.mesh_draws && (!opts.supports_mesh_draws() || opts.mesh_statistics
         || opts.mesh_rows && opts.target.quad_mask_word
         || opts.stage != ShaderStage::Pixel && (opts.stage != ShaderStage::Mesh || mesh.is_none()))
     {
@@ -1945,7 +1947,7 @@ impl<'a> LoweringCtx<'a> {
         self.cache.insert(RegKey::Scc, val_bool);
     }
 
-    fn can_clobber_dead_vgprs(&self) -> bool {
+    pub(super) fn can_clobber_dead_vgprs(&self) -> bool {
         self.harness.is_none()
             && !self.cfg.uses_dynamic_vgprs
             && self.opts.probe.is_none()
@@ -2116,7 +2118,7 @@ impl<'a> LoweringCtx<'a> {
         }
     }
 
-    fn vgpr_var(&mut self, reg: u8) -> u32 {
+    pub(super) fn vgpr_var(&mut self, reg: u8) -> u32 {
         let idx = reg as usize;
         if let Some(id) = self.vgpr_vars[idx] {
             return id;

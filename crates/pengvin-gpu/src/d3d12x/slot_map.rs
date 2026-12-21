@@ -1678,9 +1678,11 @@ impl SlotMap {
         Self::for_device(None, false)
     }
 
-    fn for_device(generation: Option<pengvin_shader::HostGfx>, enabled: bool) -> Box<Self> {
-        let spread = generation == Some(pengvin_shader::HostGfx::Gfx10_3)
-            || (enabled && generation == Some(pengvin_shader::HostGfx::Gfx10_1));
+    fn for_device(generation: Option<pengvin_shader::HostGfx>, spread_rdna1: bool) -> Box<Self> {
+        use pengvin_shader::HostGfx;
+
+        let spread = matches!(generation, Some(HostGfx::Gfx10_3 | HostGfx::Gfx12))
+            || (spread_rdna1 && generation == Some(HostGfx::Gfx10_1));
         let blocks = Arc::new(BlockIndex::new());
         let holder_shards = Arc::new(HolderShards::new());
         let unknown = Arc::new(AtomicUsize::new(0));
@@ -2206,11 +2208,33 @@ impl SlotMap {
         }
         let mut moved: SmallVec<[u8; 1024]> = SmallVec::from_elem(0, n * SLOT as usize);
         unsafe { std::ptr::copy_nonoverlapping(src as *const u8, moved.as_mut_ptr(), moved.len()) };
-        let resolved: SmallVec<[Option<(Slot, VkImageView)>; 32]> = moved
+        let mut resolved: SmallVec<[Option<(Slot, VkImageView)>; 32]> = moved
             .chunks_exact(SLOT as usize)
-            .enumerate()
-            .map(|(k, piece)| self.copied_slot(src + k as u64 * SLOT, &words_of(piece)))
+            .map(|piece| resolve(&words_of(piece)).map(|slot| (slot, 0)))
             .collect();
+        let mut start = 0;
+        while start < n {
+            let from = src + start as u64 * SLOT;
+            let end = (start + 64 - slot_index(from)).min(n);
+            let source = self.slot_shard(from);
+            let copies = &mut resolved[start..end];
+            start = end;
+            if self.slots[source].0.view_count.load(Ordering::Acquire) == 0 {
+                continue;
+            }
+            let mut held = None;
+            for (i, copy) in copies.iter_mut().enumerate() {
+                let Some((slot, view)) = copy else { continue };
+                if slot.image & HANDLE_IMAGE == 0 {
+                    continue;
+                }
+                let at = from + i as u64 * SLOT;
+                let shard = held.get_or_insert_with(|| self.lock_slot(source));
+                if shard.get(at).is_some_and(|old| old.image == slot.image) {
+                    *view = shard.view(at);
+                }
+            }
+        }
         self.copy_resolved(dst, src, &moved, &resolved);
     }
 

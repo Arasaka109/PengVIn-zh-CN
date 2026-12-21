@@ -607,6 +607,27 @@ impl From<Vec<VkCommandBuffer>> for Batch {
     }
 }
 
+impl Batch {
+    pub(super) fn push_barrier(&mut self, cmd: VkCommandBuffer) {
+        if !self.recordings.is_empty() {
+            self.recordings.push((0, 0));
+        }
+        self.cmds.push(cmd);
+    }
+
+    pub(super) fn extend(&mut self, mut other: Batch) {
+        if !self.recordings.is_empty() && other.recordings.is_empty() && !other.cmds.is_empty() {
+            self.recordings.resize(self.cmds.len() + other.cmds.len(), (0, 0));
+        } else if self.recordings.is_empty() && !other.recordings.is_empty() {
+            self.recordings.resize(self.cmds.len(), (0, 0));
+            self.recordings.extend(other.recordings.drain(..));
+        } else {
+            self.recordings.extend(other.recordings.drain(..));
+        }
+        self.cmds.append(&mut other.cmds);
+    }
+}
+
 impl std::ops::Deref for Batch {
     type Target = [VkCommandBuffer];
 
@@ -2554,16 +2575,28 @@ pub(super) fn enqueue_urgent(job: RetileJob, slot: Option<(u64, [u32; 8])>) {
     URGENT_QUEUE.push(UrgentItem { job, slot });
 }
 
+pub(super) struct SignalSegment<'a> {
+    pub(super) cmd_end: usize,
+    pub(super) signals: &'a [(VkSemaphore, u64)],
+}
+
 pub(crate) fn submit_tracked_signal(
     lane: usize,
     waits: &[(VkSemaphore, u64)],
     signal: (VkSemaphore, u64),
 ) -> Result<Option<(VkSemaphore, u64)>, VkResult> {
-    submit_inner(lane, Batch::default(), waits, &[signal], true, Vec::new(), false, None, false, None, None)
+    let seg = [SignalSegment { cmd_end: 0, signals: std::slice::from_ref(&signal) }];
+    submit_inner(lane, Batch::default(), waits, &seg, true, Vec::new(), false, None, false, None, None)
 }
 
 pub(super) fn submit_empty() -> Result<Option<(VkSemaphore, u64)>, VkResult> {
-    submit_inner(GRAPHICS, Batch::default(), &[], &[], false, Vec::new(), false, None, false, None, None)
+    let seg = [SignalSegment { cmd_end: 0, signals: &[] }];
+    submit_inner(GRAPHICS, Batch::default(), &[], &seg, false, Vec::new(), false, None, false, None, None)
+}
+
+pub(super) fn lane_semaphore(lane: usize) -> Option<VkSemaphore> {
+    let clocks = clocks()?;
+    Some(clocks.lanes[lane.min(clocks.lanes.len() - 1)].sem)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2573,12 +2606,12 @@ pub(super) fn submit_retaining_fences(
     waits: &[(VkSemaphore, u64)],
     fences: Vec<super::fence::FenceRef>,
     staged: Option<Arc<super::list::a8_copy::Copy>>,
-    signal: Option<(VkSemaphore, u64)>,
+    segments: &[SignalSegment<'_>],
     mark: Option<crate::frame::PresentMark>,
     feed: QueuedFeed,
 ) -> Result<Option<(VkSemaphore, u64)>, VkResult> {
-    let ordered = !fences.is_empty() || signal.is_some();
-    submit_inner(lane, cmds, waits, signal.as_slice(), ordered, fences, false, staged, true, mark, Some(feed))
+    let ordered = !fences.is_empty() || segments.iter().any(|s| !s.signals.is_empty());
+    submit_inner(lane, cmds, waits, segments, ordered, fences, false, staged, true, mark, Some(feed))
 }
 
 pub(crate) fn submit_present(
@@ -2587,7 +2620,8 @@ pub(crate) fn submit_present(
     fences: Vec<super::fence::FenceRef>,
     feed: QueuedFeed,
 ) -> Result<Option<(VkSemaphore, u64)>, VkResult> {
-    submit_inner(lane, Batch::default(), waits, &[], !fences.is_empty(), fences, true, None, false, None, Some(feed))
+    let seg = [SignalSegment { cmd_end: 0, signals: &[] }];
+    submit_inner(lane, Batch::default(), waits, &seg, !fences.is_empty(), fences, true, None, false, None, Some(feed))
 }
 
 fn can_inline_prologue(
@@ -2607,7 +2641,7 @@ fn submit_inner(
     lane: usize,
     mut batch: Batch,
     waits: &[(VkSemaphore, u64)],
-    signals: &[(VkSemaphore, u64)],
+    segments: &[SignalSegment<'_>],
     ordered_completion: bool,
     wait_fences: Vec<super::fence::FenceRef>,
     present: bool,
@@ -2620,10 +2654,11 @@ fn submit_inner(
         return Ok(None);
     };
     let cmds = batch.cmds.as_slice();
+    let has_signals = segments.iter().any(|s| !s.signals.is_empty());
     super::readback::submitting(cmds);
     let _named = super::sends::naming(if present {
         super::sends::Kind::Present
-    } else if cmds.is_empty() && staged.is_none() && !signals.is_empty() {
+    } else if cmds.is_empty() && staged.is_none() && has_signals {
         super::sends::Kind::Signal
     } else {
         super::sends::Kind::Title
@@ -2733,8 +2768,27 @@ fn submit_inner(
         all_waits.extend(urgent_pending(clocks, vk));
     }
     let value = *lane_last + 1;
-    let mut all_signals = SmallVec::<[(VkSemaphore, u64); 2]>::from_slice(signals);
-    all_signals.push((lane_sem, value));
+    let last_signals_raw = segments.last().map_or(&[][..], |s| s.signals);
+    let mut last_signals = SmallVec::<[(VkSemaphore, u64); 2]>::from_slice(last_signals_raw);
+    last_signals.push((lane_sem, value));
+    let mut submit_segments = SmallVec::<[backend::SubmitSegment<'_>; 4]>::with_capacity(segments.len().max(1));
+    if segments.len() <= 1 {
+        submit_segments.push(backend::SubmitSegment {
+            cmds: submission_cmds,
+            signals: &last_signals,
+        });
+    } else {
+        let prefix = usize::from(transient.is_some());
+        let mut start = 0usize;
+        let last_idx = segments.len() - 1;
+        for (i, seg) in segments.iter().enumerate() {
+            let end = (seg.cmd_end + prefix).min(submission_cmds.len());
+            let seg_cmds = &submission_cmds[start..end];
+            let seg_signals = if i == last_idx { &last_signals[..] } else { seg.signals };
+            submit_segments.push(backend::SubmitSegment { cmds: seg_cmds, signals: seg_signals });
+            start = end;
+        }
+    }
 
     let clock_held = if !cmds.is_empty() && !CLOCK_IN_FLIGHT.is_empty() {
         let (clock_waits, held) = CLOCK_IN_FLIGHT.begin(cmds, lane);
@@ -2780,9 +2834,8 @@ fn submit_inner(
             &p_waits,
             &p_signals,
             ready.map(|sem| (sem, point)),
-            submission_cmds,
+            &submit_segments,
             &all_waits,
-            &all_signals,
             ordered_completion,
             &card_waits,
             title,
@@ -2814,9 +2867,8 @@ fn submit_inner(
         inline_retire = Some((rec.inits, rec.used, rec.compacts, rec.commits, rec.vram));
     } else {
         crate::host_rt::submitting(lane, cmds, value);
-        sent_res = vk.queue_submit_batches(
-            lane, submission_cmds, &all_waits, &all_signals, &card_waits, ordered_completion, title,
-            mark,
+        sent_res = vk.queue_submit_title_batch(
+            lane, &submit_segments, &all_waits, &card_waits, ordered_completion, title, mark,
         );
         if sent_res.is_ok() {
             *lane_last = value;
@@ -2832,6 +2884,7 @@ fn submit_inner(
         }
         drop(lane_last);
     }
+    drop(submit_segments);
 
     if sent_res.is_ok() {
         batch.sent = Some((lane, value));
@@ -4133,5 +4186,58 @@ mod recording_generation_tests {
                 "case {name}"
             );
         }
+    }
+
+    #[test]
+    fn batch_push_barrier_and_extend_keep_recordings_aligned_for_drop() {
+        let cmd_a = 0x2196_0001;
+        let cmd_b = 0x2196_0002;
+        let cmd_c = 0x2196_0003;
+        let barrier = 0x2196_beef;
+        opened(cmd_a);
+        opened(cmd_b);
+        opened(cmd_c);
+        closed(cmd_a);
+        closed(cmd_b);
+        closed(cmd_c);
+
+        // Case 1: both batches carry recordings with a barrier inserted between them.
+        let mut a = deferred(&[cmd_a]);
+        let b = deferred(&[cmd_b]);
+        a.push_barrier(barrier);
+        a.extend(b);
+        assert_eq!(&*a, &[cmd_a, barrier, cmd_b]);
+        assert_eq!(a.recordings.len(), a.cmds.len());
+        assert_eq!(a.recordings[1], (0, 0), "barrier carries sentinel (0, 0) recording");
+        assert_ne!(a.recordings[0], (0, 0));
+        assert_ne!(a.recordings[2], (0, 0));
+        a.submitted(0, (0, 77));
+        assert_eq!(passed_points(&[cmd_a]).map(|p| p[0]), Ok(77));
+        assert_eq!(passed_points(&[cmd_b]).map(|p| p[0]), Ok(77));
+
+        // Case 2: empty-recordings lhs extended with recorded rhs, then cancelled (unsubmitted drop).
+        let mut plain: Batch = vec![0x2196_f00d].into();
+        plain.push_barrier(barrier);
+        assert!(plain.recordings.is_empty());
+        let recorded = deferred(&[cmd_c]);
+        plain.extend(recorded);
+        assert_eq!(plain.cmds, vec![0x2196_f00d, barrier, cmd_c]);
+        assert_eq!(plain.recordings.len(), 3);
+        assert_eq!(plain.recordings[0], (0, 0));
+        assert_eq!(plain.recordings[1], (0, 0));
+        assert_ne!(plain.recordings[2], (0, 0));
+        drop(plain);
+        assert_eq!(passed_points(&[cmd_c]).map(|p| p[0]), Ok(0), "cancelled drop releases pending on cmd_c only");
+
+        // Case 3: recorded lhs extended with plain rhs.
+        let mut rec_lhs = deferred(&[cmd_a]);
+        let plain_rhs: Batch = vec![0x2196_cafe].into();
+        rec_lhs.extend(plain_rhs);
+        assert_eq!(rec_lhs.recordings.len(), 2);
+        assert_ne!(rec_lhs.recordings[0], (0, 0));
+        assert_eq!(rec_lhs.recordings[1], (0, 0));
+        drop(rec_lhs);
+
+        discarded(&[cmd_a, cmd_b, cmd_c]);
     }
 }

@@ -24,6 +24,7 @@ pub mod query;
 mod show;
 mod spans;
 pub mod stretch;
+pub mod tasks;
 mod text;
 pub mod whose;
 

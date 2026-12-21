@@ -261,9 +261,9 @@ impl Targets {
     pub(super) fn mesh_pass(&self, gfx: pengvin_shader::HostGfx) -> bool {
         use crate::vk::ffi::{VK_FORMAT_D16_UNORM, VK_FORMAT_D32_SFLOAT_S8_UINT};
         self.samples == 1
-            && (self.count == 0 && self.depth == VK_FORMAT_D16_UNORM
-                || matches!(self.count, 0 | 6) && self.depth == VK_FORMAT_D32_SFLOAT_S8_UINT
-                    && gfx == pengvin_shader::HostGfx::Gfx11)
+            && (self.count == 0 && matches!(self.depth, VK_FORMAT_D16_UNORM | VK_FORMAT_D32_SFLOAT_S8_UINT)
+                || self.count == 6 && self.depth == VK_FORMAT_D32_SFLOAT_S8_UINT
+                    && matches!(gfx, pengvin_shader::HostGfx::Gfx10_3 | pengvin_shader::HostGfx::Gfx11))
     }
 }
 
@@ -793,18 +793,18 @@ struct GraphicsTemplate {
     tables: Arc<super::crumbs::Tables>,
     programs: GraphicsPrograms,
     state: FixedStateRef,
-    first: OnceLock<Variant>,
-    variants: Mutex<Vec<Arc<Variant>>>,
+    first: OnceLock<Box<Variant>>,
 }
 
 struct Variant {
     targets: Targets,
     cell: ObjectCell,
+    next: OnceLock<Box<Variant>>,
 }
 
 impl Variant {
     fn new(targets: Targets) -> Self {
-        Self { targets, cell: ObjectCell::empty() }
+        Self { targets, cell: ObjectCell::empty(), next: OnceLock::new() }
     }
 }
 
@@ -891,6 +891,7 @@ pub(crate) struct PipelineState {
     derived_parts: Option<u8>,
     depth_flags: u8,
     mesh_batch_depth: bool,
+    mesh_batch_depth_stencil: bool,
     mesh_batch_color_limit: u8,
     pub strip_cut: u32,
     pub cull: (u32, u32),
@@ -935,10 +936,10 @@ impl PipelineState {
 
     #[inline]
     pub(super) fn batches_mesh(&self, targets: &Targets) -> bool {
-        if targets.count == 0 {
-            self.mesh_batch_depth
-        } else {
-            targets.count <= self.mesh_batch_color_limit
+        match (targets.count, targets.stencil) {
+            (0, 0) => self.mesh_batch_depth,
+            (0, _) => self.mesh_batch_depth_stencil,
+            (count, _) => count <= self.mesh_batch_color_limit,
         }
     }
 
@@ -1059,15 +1060,7 @@ impl PipelineState {
 
     pub(super) fn graphics_bound(&self, targets: &Targets) -> Option<Arc<Binding>> {
         let t = self.graphics_template()?;
-        let first = t.first.get_or_init(|| Variant::new(*targets));
-        let other;
-        let variant: &Variant = if first.targets == *targets {
-            first
-        } else {
-            other = t.other_variant(targets);
-            &other
-        };
-        variant.cell.get_or_make(|| {
+        t.variant(*targets).cell.get_or_make(|| {
             let staging = t.staging(targets);
             let key = staging.key();
             if !targets.mesh_rows {
@@ -1111,7 +1104,6 @@ impl GraphicsTemplate {
             programs,
             state,
             first: OnceLock::new(),
-            variants: Mutex::new(Vec::new()),
         }
     }
 
@@ -1119,14 +1111,15 @@ impl GraphicsTemplate {
         Staging::new(&self.programs, &self.state, targets)
     }
 
-    fn other_variant(&self, targets: &Targets) -> Arc<Variant> {
-        let mut variants = self.variants.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(variant) = variants.iter().find(|v| v.targets == *targets) {
-            return Arc::clone(variant);
+    fn variant(&self, targets: Targets) -> &Variant {
+        let mut slot = &self.first;
+        loop {
+            let variant = slot.get_or_init(|| Box::new(Variant::new(targets)));
+            if variant.targets == targets {
+                return variant;
+            }
+            slot = &variant.next;
         }
-        let variant = Arc::new(Variant::new(*targets));
-        variants.push(Arc::clone(&variant));
-        variant
     }
 }
 
@@ -1187,6 +1180,7 @@ impl PipelineState {
             derived_parts: None,
             depth_flags: DEPTH_FLAGS_ALL,
             mesh_batch_depth: false,
+            mesh_batch_depth_stencil: false,
             mesh_batch_color_limit: 0,
         }
     }
@@ -1210,6 +1204,7 @@ impl PipelineState {
             | (u8::from(depth_test || stencil_test) * DEPTH_OR_STENCIL_TESTS);
         let mesh_batch_depth =
             matches!(&*template.programs, [(HwStage::Ms, _, opts)] if opts.mesh_rows) && writes_depth;
+        let mesh_batch_depth_stencil = mesh_batch_depth && (!writes_stencil || template.state.replaces_stencil_on_depth_pass());
         let mesh_batch_color_limit = if depth_test
             && template.programs.len() == 2
             && template.programs.iter().any(|(stage, _, opts)| *stage == HwStage::Ms && opts.mesh_rows)
@@ -1239,6 +1234,7 @@ impl PipelineState {
             derived_parts,
             depth_flags,
             mesh_batch_depth,
+            mesh_batch_depth_stencil,
             mesh_batch_color_limit,
             ..Self::new(&PIPELINE_FUNCTIONS, PipelineKind::Graphics(template))
         }
@@ -1627,6 +1623,18 @@ impl FixedState {
 
         let _ = (col_format, shader_mask, z_format);
         s
+    }
+
+    fn replaces_stencil_on_depth_pass(&self) -> bool {
+        const KEEP: u32 = 1;
+        const REPLACE: u32 = 3;
+        const ALWAYS: u32 = 8;
+        self.depth[20..36] == self.depth[36..52]
+            && self.stencil_back_masks.is_none_or(|masks| masks[1] == self.depth[17])
+            && u32_at(&self.depth, 20) == KEEP
+            && u32_at(&self.depth, 24) == KEEP
+            && u32_at(&self.depth, 28) == REPLACE
+            && u32_at(&self.depth, 32) == ALWAYS
     }
 
     fn read_only_equal(&self) -> bool {
@@ -3503,7 +3511,7 @@ fn mesh_batch_allowed(
     match stages.as_slice() {
         [(HwStage::Ms, code, ms)] => grid(code, ms, None),
         [(HwStage::Ms, code, ms), (HwStage::Ps, frag, ps)]
-        | [(HwStage::Ps, frag, ps), (HwStage::Ms, code, ms)] if shared_multi_draw && host_gfx == Gfx11 => {
+        | [(HwStage::Ps, frag, ps), (HwStage::Ms, code, ms)] if shared_multi_draw && matches!(host_gfx, Gfx10_3 | Gfx11) => {
             grid(code, ms, Some((frag, ps)))
         }
         _ => false,

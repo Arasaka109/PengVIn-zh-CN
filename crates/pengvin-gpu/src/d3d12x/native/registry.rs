@@ -271,7 +271,7 @@ shaders! {
     fluid_projection("fluid_projection.comp", []) {
         stage: Compute(Raw, F32),
         matches: fluid_projection::matches,
-        architectures: &[Architecture::Rdna3, Architecture::Rdna4],
+        architectures: &[Architecture::Rdna2, Architecture::Rdna3, Architecture::Rdna4],
         lds_dwords: 216,
         uses_raw_desc: true,
     }

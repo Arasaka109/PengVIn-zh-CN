@@ -533,6 +533,12 @@ facts! {
         { list: u64 = Id("lists"), ordinal: u32 = Count, top: bool = Count, structures: u32 = Count, updates: u32 = Count, rehydrated: u32 = Count, primitives: u64 = Count, scratch: u64 = Bytes };
     59 QueryStamps "query stamps" Probe false false "timestamp query support by queue family"
         { family: u32 = Count, valid_bits: u32 = Count };
+    60 TaskReady "ready tasks" Probe false false "a task becomes runnable after publication or its final dependency"
+        { task: usize = Handle, parent: usize = Handle };
+    61 TaskRun "worker tasks" Probe false false "one execution attempt, with the callback inside a known dispatcher"
+        { task: usize = Handle, family: usize = Number, began: u64 = At, queue: u8 = Count, priority: u8 = Count, done: bool = Count, objects: u32 = Count, reused: u32 = Count };
+    62 TaskEdge "task edges" Probe false false "a completed task releases one dependency of another task"
+        { parent: usize = Handle, child: usize = Handle };
     45 Syscalls "syscall totals" Recorder false false "a thread's system calls of one kind over a tenth of a second: how many, how long in all"
         { number: u32 = Number, ioctl: u64 = Number, count: u64 = Count, took: u64 = Took };
 }

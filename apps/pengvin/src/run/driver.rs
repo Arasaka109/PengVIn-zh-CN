@@ -8,7 +8,10 @@ use pengvin_gpu::vk::host::{MenuFacts, Rdna};
 use crate::settings::{Family, Settings, Vulkan};
 
 const NVIDIA_VERSION: &str = "/proc/driver/nvidia/version";
-const NVIDIA_ICD: &str = "/usr/share/vulkan/icd.d/nvidia_icd.json";
+// System directories the Vulkan loader searches, in its order. Distros differ in where they put the
+// proprietary manifest and what they call it, so it is found by the library it loads.
+const ICD_DIRS: [&str; 3] = ["/etc/vulkan/icd.d", "/usr/local/share/vulkan/icd.d", "/usr/share/vulkan/icd.d"];
+const NVIDIA_LIBRARY: &str = "libGLX_nvidia.so.0";
 const VM_UPDATE_MODE: &str = "/sys/module/amdgpu/parameters/vm_update_mode";
 
 pub use pengvin_core::gpu::{AMD, Gpu, NVIDIA, gpus};
@@ -81,7 +84,7 @@ impl Driver {
         if settings.driver.gpu.is_some_and(|card| card.vendor != NVIDIA) {
             return false;
         }
-        let nvidia = |path: &Path| icd_library(path).is_some_and(|lib| lib.ends_with("libGLX_nvidia.so.0"));
+        let nvidia = |path: &Path| icd_library(path).is_some_and(|lib| lib.ends_with(NVIDIA_LIBRARY));
         let all_nvidia = |paths: &str| !paths.is_empty() && std::env::split_paths(paths).all(|path| nvidia(&path));
         let override_paths = |name: &str| settings.driver.env.iter().find_map(|(key, value)| (key.as_str() == name).then_some(value));
         if override_paths("VK_ADD_DRIVER_FILES").is_some_and(|paths| !all_nvidia(paths)) {
@@ -130,7 +133,7 @@ impl Driver {
     fn nvidia(reason: &str) -> Self {
         Self {
             family: Family::Nvidia,
-            icd: Some(PathBuf::from(NVIDIA_ICD)).filter(|icd| icd.is_file()),
+            icd: nvidia_icd(&ICD_DIRS.map(Path::new)),
             reason: reason.to_owned(),
         }
     }
@@ -247,6 +250,28 @@ impl Driver {
     }
 }
 
+fn nvidia_icd(dirs: &[&Path]) -> Option<PathBuf> {
+    dirs.iter().find_map(|dir| {
+        let mut manifests: Vec<_> = std::fs::read_dir(dir).ok()?
+            .filter_map(|entry| Some(entry.ok()?.path()))
+            .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+            .collect();
+        manifests.sort();
+        manifests.into_iter().find(|path| {
+            icd_library(path).is_some_and(|lib| lib.ends_with(NVIDIA_LIBRARY)) && runs_here(path)
+        })
+    })
+}
+
+// A manifest may declare the word size of its library; one built for another (a multilib i686 copy) can't load here.
+fn runs_here(manifest: &Path) -> bool {
+    let Some(json) = std::fs::read_to_string(manifest).ok().and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok()) else {
+        return false;
+    };
+    json.get("ICD").and_then(|icd| icd.get("library_arch")).and_then(|arch| arch.as_str())
+        .is_none_or(|arch| arch == (usize::BITS).to_string())
+}
+
 fn icd_library(manifest: &Path) -> Option<PathBuf> {
     let text = std::fs::read_to_string(manifest).ok()?;
     let json: serde_json::Value = serde_json::from_str(&text).ok()?;
@@ -291,6 +316,27 @@ pub fn mangohud_layer() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_nvidia_manifest_is_found_by_library_in_any_loader_directory() {
+        let manifest = |lib: &str, arch: Option<&str>| {
+            let arch = arch.map(|a| format!(r#","library_arch":"{a}""#)).unwrap_or_default();
+            format!(r#"{{"file_format_version":"1.0.1","ICD":{{"library_path":"{lib}"{arch}}}}}"#)
+        };
+        let root = tempfile::tempdir().unwrap();
+        let (etc, share) = (root.path().join("etc"), root.path().join("share"));
+        std::fs::create_dir_all(&etc).unwrap();
+        std::fs::create_dir_all(&share).unwrap();
+        let other = (usize::BITS / 2).to_string();
+        std::fs::write(etc.join("radeon_icd.json"), manifest("libvulkan_radeon.so", None)).unwrap();
+        std::fs::write(etc.join("nvidia_icd.i686.json"), manifest(NVIDIA_LIBRARY, Some(&other))).unwrap();
+        assert_eq!(nvidia_icd(&[&etc, &share]), None, "only another word size's manifest");
+        std::fs::write(share.join("nvidia_icd.i686.json"), manifest(NVIDIA_LIBRARY, Some(&other))).unwrap();
+        std::fs::write(share.join("nvidia_icd.x86_64.json"), manifest(NVIDIA_LIBRARY, Some(&usize::BITS.to_string()))).unwrap();
+        assert_eq!(nvidia_icd(&[&etc, &share]), Some(share.join("nvidia_icd.x86_64.json")), "multilib pair after a foreign-only directory");
+        std::fs::write(etc.join("nvidia_icd.json"), manifest(NVIDIA_LIBRARY, None)).unwrap();
+        assert_eq!(nvidia_icd(&[&etc, &share]), Some(etc.join("nvidia_icd.json")), "no declared word size, earlier directory");
+    }
 
     #[test]
     fn native_dlss_requires_a_supported_driver_core_and_selected_rtx() {

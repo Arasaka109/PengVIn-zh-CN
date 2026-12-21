@@ -571,6 +571,33 @@ impl Recorder {
             },
         ))
     }
+    fn update(
+        &mut self,
+        mark: PresentMark,
+        apply: impl FnOnce(&mut Pending),
+    ) -> Option<(mpsc::SyncSender<WriteJob>, WriteJob)> {
+        let pending = self.pending.get_mut(&mark)?;
+        apply(pending);
+        if !pending.presented || pending.remaining != 0 {
+            return None;
+        }
+        let pending = self.pending.remove(&mark).unwrap();
+        let (writer, path, mut frame) = pending.capture?;
+        if self.images && pending.picture.is_none() {
+            return None;
+        }
+        frame.lanes = pending.lanes;
+        Some((writer, WriteJob(path, frame, pending.picture)))
+    }
+
+    fn coalesced(&mut self, mark: PresentMark, merged: u64) {
+        if merged == 0 {
+            return;
+        }
+        if let Some(pending) = self.pending.get_mut(&mark) {
+            pending.remaining = pending.remaining.saturating_sub(merged);
+        }
+    }
 }
 
 pub(in crate::d3d12x) fn present() -> Option<crate::frame::PresentCall> {
@@ -604,26 +631,26 @@ pub(in crate::d3d12x) fn present() -> Option<crate::frame::PresentCall> {
 
 fn update(mark: PresentMark, apply: impl FnOnce(&mut Pending)) {
     let Some(session) = SESSION.get() else { return };
-    let mut session = session.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(pending) = session.pending.get_mut(&mark) else {
-        return;
+    let job = {
+        let mut session = session.lock().unwrap_or_else(|e| e.into_inner());
+        session.update(mark, apply)
     };
-    apply(pending);
-    if !pending.presented || pending.remaining != 0 {
-        return;
-    }
-    let pending = session.pending.remove(&mark).unwrap();
-    let Some((writer, path, mut frame)) = pending.capture else {
-        return;
-    };
-    if session.images && pending.picture.is_none() {
-        return;
-    }
-    frame.lanes = pending.lanes;
-    drop(session);
-    if writer.send(WriteJob(path, frame, pending.picture)).is_err() {
+    if let Some((writer, job)) = job
+        && writer.send(job).is_err()
+    {
         tracing::error!("frame work: writer disconnected");
     }
+}
+
+/// Releases `merged` pending batch counts that were coalesced into a single physical submit under
+/// `mark`, leaving the remaining count to be decremented when `submitted` records that submit.
+pub(in crate::d3d12x) fn coalesced(mark: PresentMark, merged: u64) {
+    if merged == 0 {
+        return;
+    }
+    let Some(session) = SESSION.get() else { return };
+    let mut session = session.lock().unwrap_or_else(|e| e.into_inner());
+    session.coalesced(mark, merged);
 }
 
 pub(in crate::d3d12x) fn prologue<T, E>(
@@ -856,5 +883,169 @@ impl Frame {
         let frame: Self = serde_json::from_slice(&data)?;
         frame.validate().map_err(std::io::Error::other)?;
         Ok((frame, hash.to_hex().to_string()))
+    }
+}
+
+#[cfg(test)]
+pub(in crate::d3d12x) fn seed_selected_frame_for_test(mark: PresentMark, execute_count: u64) {
+    let session = SESSION.get().expect("frame-work session started");
+    let mut r = session.lock().unwrap_or_else(|e| e.into_inner());
+    // Advance past frame 0 so frame 1 is the active selected frame.
+    assert!(r.advance().is_none());
+    r.current = Some(mark);
+    for i in 0..execute_count {
+        r.pending.entry(mark).or_default().remaining += 1;
+        r.lists.push(List {
+            kind: 0,
+            queue: backend::QueueKind::Graphics,
+            rt: false,
+            serial: i + 1,
+            cursor: None,
+            inputs: vec![Input::Begin, Input::Close],
+            stream: Stream {
+                buffers: vec![None],
+                ..Stream::default()
+            },
+        });
+        r.steps.push(Step::Execute {
+            queue: 0,
+            lane: 0,
+            batches: 1,
+            draws: 0,
+            lists: vec![i as u32],
+        });
+    }
+    let (path, frame) = r.advance().expect("selected frame 1 captured");
+    let send = r.writer.as_ref().expect("writer running").send.clone();
+    r.pending.entry(mark).or_default().capture = Some((send, path, frame));
+}
+
+#[cfg(test)]
+pub(in crate::d3d12x) fn finish_present_for_test(mark: PresentMark) {
+    update(mark, |pending| {
+        pending.presented = true;
+    });
+}
+
+#[cfg(test)]
+pub(in crate::d3d12x) fn read_saved_summary_for_test(path: &Path) -> (u64, u64, usize, Vec<Vec<u32>>) {
+    let (frame, _) = Frame::read(path).expect("valid saved pvwork frame");
+    let submits = frame
+        .lanes
+        .get(&0)
+        .map(|d| d.submits.iter().map(|s| s.iter().map(|b| b.commands).collect()).collect())
+        .unwrap_or_default();
+    (frame.number, frame.boundary, frame.steps.len(), submits)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_recorder(mark: PresentMark, batches: u64) -> (Recorder, mpsc::Receiver<WriteJob>) {
+        let (send, rx) = mpsc::sync_channel(1);
+        let frame = Frame {
+            lanes: BTreeMap::new(),
+            number: 1,
+            elapsed_ns: 0,
+            boundary: mark.boundary(),
+            lists: vec![List {
+                kind: 0,
+                queue: backend::QueueKind::Graphics,
+                rt: false,
+                serial: 1,
+                cursor: None,
+                inputs: vec![Input::Begin, Input::Close],
+                stream: Stream { buffers: vec![None], ..Stream::default() },
+            }],
+            steps: vec![Step::Execute { queue: 0, lane: 0, batches, draws: 0, lists: vec![0] }],
+        };
+        let mut pending = BTreeMap::new();
+        pending.insert(
+            mark,
+            Pending {
+                remaining: batches,
+                capture: Some((send, PathBuf::from("frame-000001.pvwork"), frame)),
+                ..Pending::default()
+            },
+        );
+        let recorder = Recorder {
+            writer: None,
+            dir: PathBuf::new(),
+            current: None,
+            pending,
+            selected: BTreeSet::new(),
+            times: BTreeMap::new(),
+            start: None,
+            images: false,
+            number: 2,
+            requested: 1,
+            steps: Vec::new(),
+            lists: Vec::new(),
+            generations: BTreeMap::new(),
+            objects: BTreeMap::new(),
+            count: 0,
+            incomplete: None,
+        };
+        (recorder, rx)
+    }
+
+    #[test]
+    fn coalesced_executes_save_frame_whether_presented_before_or_after_submit() {
+        let _guard = crate::d3d12x::queue::PRESENT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        fn next_seq() -> u64 {
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        }
+        let _ = crate::frame::stop_present_sampling("frame-work-order");
+        assert!(crate::frame::start_present_sampling("frame-work-order", 1, 0, next_seq));
+        let mark = crate::frame::present_boundary(3, 0).expect("sampled mark");
+        let _ = crate::frame::stop_present_sampling("frame-work-order");
+
+        let cmd_infos = [
+            crate::vk::ffi::VkCommandBufferSubmitInfo::command(101),
+            crate::vk::ffi::VkCommandBufferSubmitInfo::command(102),
+            crate::vk::ffi::VkCommandBufferSubmitInfo::command(103),
+        ];
+        let sub = crate::vk::Submission { cmds: &cmd_infos, waits: &[], signals: &[] };
+
+        // Case 1: Present finishes before the coalesced batch is submitted (deferred batch).
+        let (mut r, _rx) = test_recorder(mark, 3);
+        assert!(r.update(mark, |p| p.presented = true).is_none(), "3 batches still pending");
+        r.coalesced(mark, 2);
+        assert_eq!(r.pending[&mark].remaining, 1, "coalesced leaves 1 count for the physical submit");
+        let (_, job) = r
+            .update(mark, |p| {
+                p.remaining = p.remaining.saturating_sub(1);
+                p.lanes.entry(0).or_default().submits.push(vec![Batch {
+                    commands: sub.cmds.len() as u32,
+                    waits: Vec::new(),
+                    signals: Vec::new(),
+                }]);
+            })
+            .expect("physical submit releases the deferred frame");
+        assert!(r.pending.is_empty());
+        assert_eq!(job.1.lanes[&0].submits.len(), 1);
+        assert_eq!(job.1.lanes[&0].submits[0][0].commands, 3);
+
+        // Case 2: Coalesced batch is submitted before present finishes.
+        let (mut r, _rx) = test_recorder(mark, 3);
+        r.coalesced(mark, 2);
+        assert!(
+            r.update(mark, |p| {
+                p.remaining = p.remaining.saturating_sub(1);
+                p.lanes.entry(0).or_default().submits.push(vec![Batch {
+                    commands: sub.cmds.len() as u32,
+                    waits: Vec::new(),
+                    signals: Vec::new(),
+                }]);
+            })
+            .is_none(),
+            "not presented yet"
+        );
+        let (_, job) = r.update(mark, |p| p.presented = true).expect("present finishes and saves frame");
+        assert!(r.pending.is_empty());
+        assert_eq!(job.1.lanes[&0].submits.len(), 1);
+        assert_eq!(job.1.lanes[&0].submits[0][0].commands, 3);
     }
 }

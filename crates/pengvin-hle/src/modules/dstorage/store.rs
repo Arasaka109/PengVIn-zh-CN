@@ -685,6 +685,8 @@ fn write(store: &Store, mut files: Files) {
 pub(super) struct FileId {
     path: Box<str>,
     path_hash: u64,
+    dev: u64,
+    ino: u64,
     size: u64,
     time: u64,
 }
@@ -696,9 +698,15 @@ impl FileId {
         Some(FileId {
             path_hash: path.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)),
             path,
+            dev: meta.dev(),
+            ino: meta.ino(),
             size: meta.size(),
             time: (meta.mtime() as u64).wrapping_mul(1_000_000_000).wrapping_add(meta.mtime_nsec() as u64),
         })
+    }
+
+    pub(super) fn identity(&self) -> (u64, u64, u64, u64) {
+        (self.dev, self.ino, self.size, self.time)
     }
 }
 
@@ -902,7 +910,7 @@ mod tests {
 
     #[test]
     fn a_key_tells_apart_everything_that_decides_the_bytes() {
-        let file = FileId { path: "a".into(), path_hash: 1, size: 2, time: 3 };
+        let file = FileId { path: "a".into(), path_hash: 1, dev: 0, ino: 0, size: 2, time: 3 };
         let base = Key::of(&file, &request(ZLIB | BCPACK, 4096, 100, 200, 300));
         for other in [
             request(ZLIB | BCPACK, 4097, 100, 200, 300),
@@ -913,14 +921,14 @@ mod tests {
         ] {
             assert!(Key::of(&file, &other) != base);
         }
-        let moved = FileId { path: "a".into(), path_hash: 1, size: 2, time: 4 };
+        let moved = FileId { path: "a".into(), path_hash: 1, dev: 0, ino: 0, size: 2, time: 4 };
         assert!(Key::of(&moved, &request(ZLIB | BCPACK, 4096, 100, 200, 300)) != base, "a file changed since");
         assert!(Key::of(&file, &request(BCPACK, 4096, 100, 999, 300)) == Key::of(&file, &request(BCPACK, 4096, 100, 0, 300)), "without zlib the intermediate size decides nothing");
     }
 
     #[test]
     fn shards_spread_keys_and_a_write_blocks_only_its_own_shard() {
-        let file = FileId { path: "a".into(), path_hash: 0x1234_5678_9abc_def0, size: 2, time: 3 };
+        let file = FileId { path: "a".into(), path_hash: 0x1234_5678_9abc_def0, dev: 0, ino: 0, size: 2, time: 3 };
         let keys: Vec<Key> = (0..256u64)
             .map(|i| Key::of(&file, &request(ZLIB | BCPACK, i << 16, 100, 200, 300)))
             .collect();

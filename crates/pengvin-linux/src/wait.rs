@@ -6,6 +6,8 @@ use std::time::Duration;
 use crate::clock;
 use crate::futex;
 
+mod handoff;
+pub use handoff::enable_worker_handoffs;
 mod standing;
 pub use standing::{pass_wakes_before_suspend, standing};
 
@@ -51,6 +53,9 @@ impl Kind {
 
 pub trait Waitable: Sync {
     fn word(&self) -> &AtomicU32;
+    fn sleepers(&self) -> Option<&AtomicU32> {
+        None
+    }
     fn kind(&self) -> Kind {
         Kind::Other
     }
@@ -86,6 +91,7 @@ impl Notification {
 #[derive(Debug)]
 pub struct Event {
     set: AtomicU32,
+    sleepers: AtomicU32,
     manual: bool,
     by: pengvin_probe::By,
 }
@@ -94,6 +100,7 @@ impl Event {
     pub const fn new(manual: bool, set: bool) -> Self {
         Self {
             set: AtomicU32::new(set as u32),
+            sleepers: AtomicU32::new(0),
             manual,
             by: pengvin_probe::By::new(),
         }
@@ -101,7 +108,9 @@ impl Event {
 
     pub fn set(&self) {
         self.by.note();
-        if self.set.fetch_or(1, Ordering::Release) & 1 == 0 {
+        if self.set.fetch_or(1, Ordering::SeqCst) & 1 == 0
+            && self.sleepers.load(Ordering::SeqCst) != 0
+        {
             futex::wake(&self.set, if self.manual { u32::MAX } else { 1 });
         }
     }
@@ -128,6 +137,10 @@ impl Event {
 }
 
 impl Waitable for Event {
+    fn sleepers(&self) -> Option<&AtomicU32> {
+        Some(&self.sleepers)
+    }
+
     fn word(&self) -> &AtomicU32 {
         &self.set
     }
@@ -478,6 +491,7 @@ fn wait_on<const N: usize>(
     let mut on = [0usize; N];
     let mut slept = false;
     let mut asleep = None;
+    let mut handoff = N == 1 && timeout.is_none() && handoff::enabled();
     let mut probed: Option<pengvin_probe::Waiting> = None;
     loop {
         for (i, value) in seen[..words].iter_mut().enumerate() {
@@ -495,6 +509,12 @@ fn wait_on<const N: usize>(
             }
             return ended;
         }
+        if handoff {
+            handoff = false;
+            if objects[0].kind() == Kind::AutoEvent && handoff::changed(word(0), seen[0]) {
+                continue;
+            }
+        }
         let mut sleeping = 0;
         for (i, object) in objects.iter().enumerate() {
             if !all || !object.ready() {
@@ -510,7 +530,16 @@ fn wait_on<const N: usize>(
             on[sleeping] = objects.len();
             sleeping += 1;
         }
-        asleep.get_or_insert_with(|| standing::enter(objects, names, all, alert.is_some()));
+        if asleep.is_none() {
+            let registrations = std::array::from_fn::<_, N, _>(|i| {
+                let object = objects.get(i).copied().or(alert.filter(|_| i == objects.len()))?;
+                object.sleepers().map(handoff::Registered::new)
+            });
+            asleep = Some((registrations, standing::enter(objects, names, all, alert.is_some())));
+            if (0..words).any(|i| word(i).load(Ordering::SeqCst) != seen[i]) {
+                continue;
+            }
+        }
         if pengvin_probe::ON {
             probed.get_or_insert_with(|| waiting(objects, names));
         }

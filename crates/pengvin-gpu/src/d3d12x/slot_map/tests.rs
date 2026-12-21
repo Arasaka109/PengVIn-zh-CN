@@ -970,7 +970,7 @@ fn separate_descriptor_blocks_spread_without_splitting_a_block_across_locks() {
         (Some(HostGfx::Gfx10_3), true, 16),
         (Some(HostGfx::Gfx10_3), false, 16),
         (Some(HostGfx::Gfx11), true, 2),
-        (Some(HostGfx::Gfx12), true, 2),
+        (Some(HostGfx::Gfx12), true, 16),
         (None, true, 2),
     ];
     for (generation, enabled, distinct) in cases {

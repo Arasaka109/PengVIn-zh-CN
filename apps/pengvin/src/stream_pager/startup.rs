@@ -351,7 +351,7 @@ fn start_pool_maker() {
                 "NV05: the backing is grown ahead of the hand-outs"
             );
             loop {
-                if stock.refill(0, runtime.integrated) == 0 {
+                if !stock.refill(0, runtime.integrated) {
                     std::thread::sleep(std::time::Duration::from_millis(20));
                 }
             }

@@ -562,6 +562,9 @@ impl DecodeLimit {
             }
             Self::Shared(n) => inflating >= n,
             Self::Ramping => {
+                if blocks::decoded_active() {
+                    return inflating >= 2;
+                }
                 let Some(extra) = inflating.checked_sub(4) else {
                     return false;
                 };
@@ -681,6 +684,9 @@ fn work(scheduler: &'static Scheduler, index: usize) {
                 drop(lanes);
                 let (_, available) = blocks::available();
                 idle.trim(now, available, &buffers::LARGE);
+                if available <= blocks::RESERVE {
+                    blocks::trim_decoded(available);
+                }
                 lanes = scheduler.lock();
                 continue;
             }
@@ -1330,7 +1336,7 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
     execute_into(request, Target::Title).map(|pending| assert!(pending.is_none()))
 }
 
-fn execute_into(request: &Request, target: Target<'_>) -> Delivery {
+fn execute_into(request: &Request, mut target: Target<'_>) -> Delivery {
     let options = request.options;
     let fail = |hr: HRESULT, why: &str| {
         tracing::warn!(
@@ -1436,8 +1442,62 @@ fn execute_into(request: &Request, target: Target<'_>) -> Delivery {
             .after(out, filled, out.len(), INVALID_DATA)
             .map_err(|hr| fail(hr, WATCHERS_FAILED))
     };
+    let file_identity = if claimed.is_none() {
+        file_id(request)
+    } else {
+        None
+    };
+    let ram_key = file_identity
+        .filter(|_| blocks::decoded_eligible(size))
+        .map(|id| {
+            let decoding = options & (ZLIB | BCPACK);
+            let intermediate = if decoding & ZLIB != 0 {
+                request.intermediate_size
+            } else {
+                0
+            };
+            blocks::DecodedKey::new(
+                id.identity(),
+                request.offset,
+                request.source_size,
+                intermediate,
+                request.destination_size,
+                decoding as u32,
+            )
+        });
+    if let Some(key) = ram_key {
+        let hit = match &mut target {
+            Target::Title => buffers::with(&buffers::STAGING, size, |staged| {
+                if blocks::get_decoded_into(key, staged) {
+                    Some(land_slice(request, staged))
+                } else {
+                    None
+                }
+            }),
+            Target::Buffer(out) => {
+                let dst = out.get_mut(..size).ok_or(E_INVALIDARG)?;
+                if blocks::get_decoded_into(key, dst) {
+                    out[size..].fill(0);
+                    Some(Ok(None))
+                } else {
+                    None
+                }
+            }
+        };
+        if let Some(delivery) = hit {
+            pengvin_probe::tally!("streaming: decoded RAM cache hit", size as u64);
+            let pending = delivery?;
+            tracing::trace!(
+                options = format_args!("{options:#x}"),
+                offset = request.offset,
+                size,
+                "dstorage: request done (ram cache)"
+            );
+            return Ok(pending);
+        }
+    }
     let wanted = if claimed.is_none() {
-        store::wanted(request, || file_id(request))
+        store::wanted(request, || file_identity)
     } else {
         None
     };
@@ -1447,12 +1507,23 @@ fn execute_into(request: &Request, target: Target<'_>) -> Delivery {
                 with_payload(request, bc, skip, &fail, |source| decode(source, out))?;
                 wanted.keep(out);
             }
+            if let Some(key) = ram_key {
+                blocks::put_decoded(key, out);
+            }
             Ok(out.len())
         })?
     } else {
         with_payload(request, bc, skip, &fail, |source| {
             let zlib = (options == ZLIB && claimed.is_none()).then_some(source);
-            into_target(request, target, size, zlib, |out| decode(source, out))
+            into_target(request, target, size, zlib, |out| {
+                let n = decode(source, out)?;
+                if let Some(key) = ram_key
+                    && n == size
+                {
+                    blocks::put_decoded(key, &out[..n]);
+                }
+                Ok(n)
+            })
         })?
     };
     tracing::trace!(
@@ -1923,6 +1994,22 @@ fn read_from(request: &Request, out: &mut [u8], short: bool) -> Result<usize, HR
         ov.splice(request.offset, &mut out[..done]);
     }
     Ok(done)
+}
+
+fn land_slice(request: &Request, data: &[u8]) -> Delivery {
+    if request.options & PAGE_DESTINATION != 0 {
+        return Pending::deliver(request, Cow::Borrowed(data), Vec::new(), None);
+    }
+    let at = request.destination as usize;
+    let landed = {
+        let _landing = pengvin_probe::tally!("streaming: a request lands");
+        pengvin_gpu::texture_write(at as u64, data)
+    };
+    if !landed {
+        return Err(unmapped(at, data.len()));
+    }
+    destinations::landed(at, data.len());
+    Ok(None)
 }
 
 fn into_target(

@@ -857,6 +857,26 @@ impl PresentMark {
     }
 }
 
+/// Releases `merged` outstanding title submissions that were coalesced into a single submit under `mark`.
+pub fn coalesce_title_submissions(mark: PresentMark, merged: u64) {
+    if merged == 0 {
+        return;
+    }
+    let mut slot = present_sampler();
+    let Some(sampler) = slot
+        .as_mut()
+        .filter(|sampler| sampler.run.generation == mark.epoch)
+    else {
+        return;
+    };
+    if let Some(outstanding) = sampler.title_outstanding.get_mut(&mark.boundary) {
+        *outstanding = outstanding.saturating_sub(merged);
+        if *outstanding == 0 {
+            sampler.title_outstanding.remove(&mark.boundary);
+        }
+    }
+}
+
 pub fn record_title_submission(
     mark: PresentMark,
     graphics: bool,
@@ -1809,6 +1829,21 @@ mod tests {
         assert_eq!(stopped.samples.len(), 2);
         assert_eq!(stopped.samples[0].timing.title_queries_lost, 1);
         assert_eq!(stopped.samples[1].timing.title_queries_lost, 0);
+    }
+
+    #[test]
+    fn coalesced_title_submissions_release_extra_outstanding_counts() {
+        let _exclusive = SAMPLE_TEST.lock().unwrap();
+        start_test_run("coalesced", 79);
+        let captured = present_boundary(3, 0).expect("sampled");
+        coalesce_title_submissions(captured, 2);
+        assert!(record_title_submission(captured, true, None));
+        let outstanding = present_sampler()
+            .as_ref()
+            .and_then(|s| s.title_outstanding.get(&captured.boundary).copied())
+            .unwrap_or(0);
+        assert_eq!(outstanding, 0, "all 3 enqueued batches are accounted for once 2 coalesce and 1 submits");
+        let _ = stop_present_sampling("coalesced");
     }
 
     #[test]

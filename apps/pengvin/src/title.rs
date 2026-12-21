@@ -680,8 +680,6 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
     unsafe {
         pengvin_game::job_workers::install(base, size);
         pengvin_game::x3d_fixes::install(base, size);
-        pengvin_game::spin_fixes::install(base, size);
-        pengvin_game::tupdate::install(base, size);
         pengvin_game::watchdog::apply_asked(base, size);
         pengvin_game::weather::apply(base, size);
         pengvin_game::cull_area::apply(base, size);
@@ -836,6 +834,10 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
             %hash,
             "this build is not the retail one: the title's own stores to its memory-gate word are not hooked and nothing else watches them, so a wait on memory that only the title's CPU releases can stand forever"
         ),
+    }
+    unsafe {
+        pengvin_game::spin_fixes::install(base, size);
+        pengvin_game::tupdate::install(base, size);
     }
     // SAFETY: `for_build` found the table's bytes in the mapped image, and no title thread runs yet.
     match hooks.and_then(|h| h.frame_trace).map(|trace| unsafe { crate::frame_trace::place(base, &trace) }) {

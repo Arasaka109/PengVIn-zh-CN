@@ -96,12 +96,14 @@ pub(super) struct StockPlan {
     budget: pengvin_gpu::pager_vram::StockBudget,
     target: [usize; 2],
     started: bool,
+    adaptive: bool,
+    previous_blocks: Option<usize>,
 }
 
 impl StockPlan {
     pub(super) fn new(adaptive: bool) -> Self {
         let target = if adaptive { [512, 64] } else { STOCK_TARGET };
-        Self { budget: Default::default(), target, started: false }
+        Self { budget: Default::default(), target, started: false, adaptive, previous_blocks: None }
     }
 
     fn refill_target(&mut self, have: [usize; 2]) -> [usize; 2] {
@@ -116,7 +118,7 @@ impl StockPlan {
         self.target
     }
 
-    pub(super) fn refill(&mut self, extra_blocks: usize, integrated: bool) -> usize {
+    pub(super) fn refill(&mut self, extra_blocks: usize, integrated: bool) -> bool {
         let have = stock_levels();
         let idle = have[0] * PAGE + have[1] * GRAIN;
         let budget = self.budget.limit(idle, integrated);
@@ -137,18 +139,31 @@ impl StockPlan {
                 um::pool_gone(id);
             }
         }
-        let mut made = 0;
-        let target = [page_limit, (blocks + extra_blocks).min(block_limit)];
+        let mut made = false;
+        let mut target = [page_limit, (blocks + extra_blocks).min(block_limit)];
+        let mut available = have[1].min(block_limit);
+        if let Some(previous) = self.previous_blocks {
+            let demand = previous.saturating_sub(have[1]);
+            let reserve = (blocks / 4).max(demand.saturating_mul(2));
+            let step = demand.clamp(1, blocks / 16);
+            target[1] = target[1].min(reserve).min(have[1] + step);
+        }
         for (slot, len) in [(0, PAGE), (1, GRAIN)] {
             for _ in have[slot]..target[slot] {
                 let Some((id, _)) = um::pool(len as u64, false, true, um::Origin::TitlePages) else {
                     break;
                 };
                 STOCK.lock().unwrap_or_else(|e| e.into_inner())[slot].push(id);
-                made += 1;
+                made = true;
+                if slot == 1 {
+                    available += 1;
+                }
             }
         }
-        made
+        if self.previous_blocks.is_some() || (self.adaptive && extra_blocks != 0 && !integrated && available > blocks) {
+            self.previous_blocks = Some(available);
+        }
+        made && (self.previous_blocks.is_none() || available < blocks / 8 || have[0] < page_limit)
     }
 }
 

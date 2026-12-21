@@ -60,12 +60,22 @@ impl Drop for ResidencyPins {
     }
 }
 
-struct View(VkImageView, VkFormat);
+pub(super) struct View {
+    pub raw: VkImageView,
+    pub format: VkFormat,
+    pub native: OnceLock<super::views::PreparedView>,
+}
+
+impl View {
+    fn new(raw: VkImageView, format: VkFormat) -> Self {
+        Self { raw, format, native: OnceLock::new() }
+    }
+}
 
 impl Drop for View {
     fn drop(&mut self) {
         if let Some(vk) = backend::get() {
-            vk.destroy_image_view(self.0);
+            vk.destroy_image_view(self.raw);
         }
     }
 }
@@ -1922,7 +1932,7 @@ pub(super) fn read_depth(va: u64, image: VkImage) -> Option<(NativeImageHandle, 
             return None;
         }
         if let Some(depth) = &entry.read_depth {
-            return Some((depth.handle, depth.view.0));
+            return Some((depth.handle, depth.view.raw));
         }
         (id, ResourceDesc { format: 40, flags: 2, mip_levels: 1, depth_or_array_size: 1, ..entry.desc })
     };
@@ -1932,7 +1942,7 @@ pub(super) fn read_depth(va: u64, image: VkImage) -> Option<(NativeImageHandle, 
         VkImageSubresourceRange::whole(VK_IMAGE_ASPECT_DEPTH_BIT, 1, 1),
         VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, 0., false,
     )?;
-    let fresh = ReadDepth { view: View(view, handle.format), handle, image: keep };
+    let fresh = ReadDepth { view: View::new(view, handle.format), handle, image: keep };
     let mut store = write_store();
     let entry = store.entries.get_mut(&id)?;
     if entry.native?.image != image {
@@ -1942,7 +1952,7 @@ pub(super) fn read_depth(va: u64, image: VkImage) -> Option<(NativeImageHandle, 
         sync::init_image(fresh.image.clone());
         Box::new(fresh)
     });
-    Some((depth.handle, depth.view.0))
+    Some((depth.handle, depth.view.raw))
 }
 
 struct Packed4 {
@@ -2000,8 +2010,8 @@ pub(crate) fn packed4_target(va: u64, image: VkImage, key: ImageViewKey) -> Opti
             let alloc = &p.scratch;
             return Some(Packed4Target {
                 proxy: p.handle,
-                view: view.0,
-                format: view.1,
+                view: view.raw,
+                format: view.format,
                 scratch: alloc.buffer,
                 scratch_va: alloc.device_address,
                 packed_at,
@@ -2088,14 +2098,14 @@ pub(crate) fn packed4_target(va: u64, image: VkImage, key: ImageViewKey) -> Opti
             ..key
         };
         let (view, format) = make_view(p.handle, &p.image, dimension, proxy_key, true, false)?;
-        p.views.insert(key, View(view, format));
+        p.views.insert(key, View::new(view, format));
     }
     let view = p.views.get(&key)?;
     let alloc = &p.scratch;
     Some(Packed4Target {
         proxy: p.handle,
-        view: view.0,
-        format: view.1,
+        view: view.raw,
+        format: view.format,
         scratch: alloc.buffer,
         scratch_va: alloc.device_address,
         packed_at,
@@ -2801,15 +2811,15 @@ pub(crate) fn ensure_view(
     key: ImageViewKey,
 ) -> Option<(NativeImageHandle, VkImageView, VkFormat)> {
     let id = ensure_reaching(resource, key.first_read(), view_claim(key), true)?;
-    view_of(id, &resource.desc, key, None, |native, view, format, _| (native, view, format))
+    view_of(id, &resource.desc, key, None, |native, view, _| (native, view.raw, view.format))
 }
 
-pub(crate) fn with_view<R>(
+pub(super) fn with_view<R>(
     resource: &Made,
     key: ImageViewKey,
     alias: Option<ImageViewKey>,
     want_urgent: bool,
-    use_view: impl FnOnce(NativeImageHandle, VkImageView, VkFormat, Option<VkImageView>) -> R,
+    use_view: impl FnOnce(NativeImageHandle, &View, Option<VkImageView>) -> R,
 ) -> Option<(R, Option<RetileJob>)> {
     let (id, urgent) = ensure_reaching_urgent(resource, key.first_read(), view_claim(key), want_urgent, false)?;
     if let Some(value) = view_of(id, &resource.desc, key, alias, use_view) {
@@ -2839,7 +2849,7 @@ fn view_of<R>(
     desc: &ResourceDesc,
     key: ImageViewKey,
     alias: Option<ImageViewKey>,
-    use_view: impl FnOnce(NativeImageHandle, VkImageView, VkFormat, Option<VkImageView>) -> R,
+    use_view: impl FnOnce(NativeImageHandle, &View, Option<VkImageView>) -> R,
 ) -> Option<R> {
     {
         let store = read_store();
@@ -2861,7 +2871,7 @@ fn view_of<R>(
             if super::slot_map::rules() {
                 image.keep_levels(key.base_mip);
             }
-            return Some(use_view(owner, view.0, view.1, alias_view));
+            return Some(use_view(owner, view, alias_view));
         }
     }
     if key.usage & crate::vk::ffi::VK_IMAGE_USAGE_STORAGE_BIT != 0 && !whole_entry(id) {
@@ -2876,19 +2886,19 @@ fn view_of<R>(
     if super::slot_map::rules() {
         image.keep_levels(key.base_mip);
     }
-    let (view, format) = entry.view(desc, native, &image, key, attachment, stencil)?;
+    entry.view(desc, native, &image, key, attachment, stencil)?;
     let alias = alias.and_then(|alias| {
         entry.alias(alias, |entry| {
             entry.view(desc, native, &image, alias, attachment, stencil)
         })
     });
-    Some(use_view(native, view, format, alias))
+    Some(use_view(native, entry.views.get(&key)?, alias))
 }
 
 impl TrackedTexture {
     fn alias_held(&self, key: ImageViewKey) -> Option<Option<VkImageView>> {
         if let Some(view) = self.views.get(&key) {
-            return Some(Some(view.0));
+            return Some(Some(view.raw));
         }
         self.unmade_aliases.contains(&key).then_some(None)
     }
@@ -2899,7 +2909,7 @@ impl TrackedTexture {
         make: impl FnOnce(&mut Self) -> Option<(VkImageView, VkFormat)>,
     ) -> Option<VkImageView> {
         if let Some(view) = self.views.get(&key) {
-            return Some(view.0);
+            return Some(view.raw);
         }
         if self.unmade_aliases.contains(&key) {
             return None;
@@ -2921,7 +2931,7 @@ impl TrackedTexture {
         stencil: bool,
     ) -> Option<(VkImageView, VkFormat)> {
         if let Some(view) = self.views.get(&key) {
-            return Some((view.0, view.1));
+            return Some((view.raw, view.format));
         }
         if !attachment && !stencil && self.twin.is_some() {
             twin_view_resized(desc, image, key.dxgi_format);
@@ -2933,7 +2943,7 @@ impl TrackedTexture {
     }
 
     fn made(&mut self, key: ImageViewKey, view: VkImageView, format: VkFormat) {
-        self.views.insert(key, View(view, format));
+        self.views.insert(key, View::new(view, format));
         self.unmade_aliases.remove(&key);
     }
 
@@ -3161,10 +3171,10 @@ pub(crate) fn zero_view(desc: &ResourceDesc, key: ImageViewKey) -> Option<VkImag
         ..key
     };
     if let Some(view) = zero.views.get(&key) {
-        return Some(view.0);
+        return Some(view.raw);
     }
     let (view, format) = make_view(zero.native, &zero.image, desc.dimension, key, false, key.is_stencil())?;
-    zero.views.insert(key, View(view, format));
+    zero.views.insert(key, View::new(view, format));
     Some(view)
 }
 
