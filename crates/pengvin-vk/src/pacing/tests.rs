@@ -31,6 +31,85 @@ fn policy_at(start: u64) -> (Policy, Arc<AtomicU64>) {
 }
 
 #[test]
+fn menu_presents_use_one_refresh_then_the_latest_gameplay_cap_on_the_first_frame_back() {
+    const R: u64 = 8_333_333;
+    let (policy, now) = policy_at(1_000 * MS);
+    policy.set_display(Display { refresh: R, variable: false, surface: 1 });
+    policy.aimed(1, &Plan::default());
+    policy.scanned_out(1, now.load(Ordering::Relaxed));
+    assert_ne!(policy.authorize(0).target.scanout, 0);
+    let start = now.load(Ordering::Relaxed);
+
+    policy.set_menu_open(true);
+    assert!(policy.menu_open());
+    policy.authorize(0);
+    assert_eq!(now.load(Ordering::Relaxed), start + R);
+    policy.set_asked(Some(2 * R));
+    policy.authorize(0);
+    assert_eq!(now.load(Ordering::Relaxed), start + 2 * R);
+    policy.set_menu_open(false);
+    assert!(!policy.menu_open());
+    policy.authorize(0);
+    assert_eq!(now.load(Ordering::Relaxed), start + 4 * R);
+}
+
+#[test]
+fn closing_the_menu_during_a_present_wait_applies_the_gameplay_deadline() {
+    struct CloseOnWake(Hand, std::sync::Weak<Policy>);
+    impl Clock for CloseOnWake {
+        fn now(&self) -> u64 { self.0.now() }
+        fn qpc(&self) -> u64 { self.0.qpc() }
+        fn sleep_until(&self, t: u64) {
+            self.0.sleep_until(t);
+            let policy = self.1.upgrade().unwrap();
+            if policy.menu_open() {
+                policy.set_menu_open(false);
+            }
+        }
+    }
+
+    let now = Arc::new(AtomicU64::new(1_000 * MS));
+    let policy = Arc::new_cyclic(|weak| {
+        Policy::with(Box::new(CloseOnWake(Hand(now.clone()), weak.clone())))
+    });
+    policy.set_asked(Some(THIRTY));
+    policy.set_menu_refresh(8_333_333);
+    policy.set_menu_open(true);
+    policy.authorize(0);
+    policy.authorize(0);
+    assert_eq!(now.load(Ordering::Relaxed), 1_000 * MS + THIRTY);
+}
+
+#[test]
+fn menu_uses_the_current_vrr_period_even_without_vsync_and_preserves_uncapped_and_title_modes() {
+    let (policy, now) = policy_at(1_000 * MS);
+    policy.set_aim(false);
+    policy.pace_sim_origin(1);
+    policy.set_menu_open(true);
+    assert!(policy.menu_open(), "generation pauses even before refresh is known");
+    assert_eq!(policy.interval(), THIRTY);
+    policy.set_display(Display { refresh: 6_944_444, variable: true, surface: 1 });
+    policy.pace_sim_origin(2);
+    policy.pace_sim_origin(3);
+    assert_eq!(now.load(Ordering::Relaxed), 1_000 * MS + 6_944_444);
+    policy.set_menu_refresh(16_683_350);
+    policy.set_asked(Some(0));
+    assert_eq!(policy.interval(), 16_683_350);
+    policy.set_menu_open(false);
+    assert_eq!(policy.interval(), 0);
+
+    policy.set_asked(None);
+    policy.set_menu_open(true);
+    policy.set_frame_interval(16_667);
+    policy.set_benchmark_uncapped(true);
+    assert_eq!(policy.interval(), 0);
+    policy.set_benchmark_uncapped(false);
+    assert_eq!(policy.interval(), 16_683_350);
+    policy.set_menu_open(false);
+    assert_eq!(policy.interval(), 16_666_667);
+}
+
+#[test]
 fn the_title_s_interval_is_its_rate_recovered_and_rounded_up() {
     // (case, the title's microseconds, interval in nanoseconds)
     let cases = [

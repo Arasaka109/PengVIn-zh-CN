@@ -489,6 +489,8 @@ struct Active {
     neural: Option<super::dlssnr::Session>,
     /// The swapchain's paced presents ran on `ctx.framegen_present_queue()`.
     dedicated_present: bool,
+    /// The swapchain images were created with `VK_SHARING_MODE_CONCURRENT` including `ctx.compute_queue()`.
+    concurrent_with_compute: bool,
 }
 
 pub struct SwapchainPresenter {
@@ -762,6 +764,9 @@ impl SwapchainPresenter {
             return Ok(false);
         }
         self.ctx.graphics_queue().wait_idle(self.ctx)?;
+        if self.dlssg.is_some() {
+            self.ctx.compute_queue().wait_idle(self.ctx)?;
+        }
         if self.active.as_ref().is_some_and(|a| a.dedicated_present)
             && let Some(pq) = self.ctx.framegen_present_queue()
         {
@@ -921,6 +926,8 @@ impl SwapchainPresenter {
         };
         let chain = Chain::replace(self.ctx, old, ci, timing_surface.is_ok(), stands.then_some(pace_amd), format_changed)?;
         let dedicated = dedicated_present_family.is_some() && chain.amd.is_none();
+        let concurrent_with_compute = chain.amd.is_none()
+            && concurrent_families.is_some_and(|f| f.contains(&self.ctx.compute_queue().family()));
         if let Some(dlssg) = &self.dlssg {
             dlssg.set_dedicated_present(dedicated);
             if dedicated {
@@ -945,6 +952,11 @@ impl SwapchainPresenter {
             (false, Ok(_)) => self.time_domain(chain.raw),
         };
         self.present_at = matches!(timing_surface, Ok(true)) && self.present_timing.is_ok();
+        // Start each swapchain with the active mode where DRM can identify it. Presentation
+        // feedback supersedes it with the exact period, but some presenters never report one.
+        let monitor = pengvin_win32::settings::settings().monitor.as_ref().map(|m| m.as_str());
+        let refresh = menu_refresh_ns(&pengvin_linux::drm::connected_connectors(), monitor);
+        crate::pacing::policy().set_menu_refresh(refresh);
         if let Err(why) = self.present_timing {
             static TOLD: pengvin_probe::Mutex<Vec<&'static str>> = pengvin_probe::Mutex::new(Vec::new());
             let mut told = TOLD.lock().unwrap_or_else(|e| e.into_inner());
@@ -969,7 +981,18 @@ impl SwapchainPresenter {
         };
         let refresh = warp.as_ref().filter(|_| acquirable > 0)
             .and_then(|_| warp::Refresh::new(self.ctx, &chain, present_mode, self.present_timing.is_ok()));
-        self.active = Some(Active { images, acquirable, chain, composer, neural, warp, paced_warp, refresh, dedicated_present: dedicated });
+        self.active = Some(Active {
+            images,
+            acquirable,
+            chain,
+            composer,
+            neural,
+            warp,
+            paced_warp,
+            refresh,
+            dedicated_present: dedicated,
+            concurrent_with_compute,
+        });
         self.format = chosen_format;
         self.composite_alpha = composite_alpha;
         self.extent = extent;
@@ -1229,7 +1252,10 @@ impl SwapchainPresenter {
 
         let layer = frame.hud.layer.clone();
         let active = self.active.as_ref().expect("created before acquisition");
-        let allow_dlssg = active.chain.amd.is_none() && matches!(layer, crate::hud::BenchmarkLayer::None);
+        // Flush the old gameplay batch before the first native menu frame. Direct
+        // presents also keep the menu cadence out of the generator's smoothing history.
+        let menu_open = crate::pacing::policy().menu_open();
+        let allow_dlssg = !menu_open && active.chain.amd.is_none() && matches!(layer, crate::hud::BenchmarkLayer::None);
         let mut generation = None;
         let mut planned_frames = 0usize;
         if let Some(dlssg) = self.dlssg.as_mut() {
@@ -1244,6 +1270,9 @@ impl SwapchainPresenter {
                 dlssg.take_pacing_error()?;
                 generation = dlssg.begin(slot, title_frame, self.extent, self.format)?;
             } else {
+                if menu_open {
+                    dlssg.suspend_for_menu();
+                }
                 if dlssg.flush() {
                     self.needs_recreate = true;
                 }
@@ -1396,6 +1425,7 @@ impl SwapchainPresenter {
         } else {
             None
         };
+        let mut async_fsr_pending = None;
         {
             let started = attempt.is_some().then(std::time::Instant::now);
             let picture = crate::hud::Picture {
@@ -1466,36 +1496,85 @@ impl SwapchainPresenter {
             let drawn = std::cell::Cell::new(drawn);
             if let (Some(generation), Some(dlssg)) = (generation.take(), self.dlssg.as_mut()) {
                 let targets: Vec<_> = generated_images.iter().map(|a| active.images[a.index as usize].image).collect();
-                let (ready, values) = (generation.ready, generation.values);
                 let pair = active.paced_warp.as_mut().filter(|_| super::dlssg::warp_enabled())
                     .and_then(|warp| warp.sample(title_frame, &generation, planes, over.as_ref()?));
-                let combine = over.as_ref().map(|over| |k: usize, source, remaining| {
-                    if over.moving() {
-                        let real = k == generated_images.len();
-                        let mut layers = overlays;
-                        if !real && let Some(hud) = &mut layers.perf_hud {
-                            hud.query = None;
+                let moving = over.as_ref().is_some_and(|o| o.moving());
+                let mut async_hud_layers = None;
+                if pair.is_none()
+                    && dlssg.can_async_fsr(self.format, active.concurrent_with_compute, targets.len())
+                    && scene_copy.is_some()
+                {
+                    if moving {
+                        if let Some(over) = &over {
+                            let mut layers_out = Vec::with_capacity(targets.len());
+                            let mut ok = true;
+                            for k in 0..targets.len() {
+                                let remaining = (targets.len() - k) as f32 / (targets.len() + 1) as f32;
+                                let mut gen_overlays = overlays;
+                                if let Some(hud) = &mut gen_overlays.perf_hud {
+                                    hud.query = None;
+                                }
+                                if let Some(view) = composer.record_phase_layer(cmd, self.extent, over, gen_overlays, remaining, k) {
+                                    layers_out.push(Some(view));
+                                } else {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            if ok {
+                                let cost = composer.record_layer(cmd, self.extent, over, overlays, 0.0);
+                                drawn.set(cost);
+                                async_hud_layers = Some(layers_out);
+                            }
                         }
-                        let cost = composer.record_layer(cmd, self.extent, over, layers, remaining);
-                        if real {
-                            drawn.set(cost);
-                        }
+                    } else {
+                        async_hud_layers = Some(vec![over.as_ref().and_then(|o| o.cached_view()); targets.len()]);
                     }
-                    let target = generated_images.get(k).map_or(image, |a| &active.images[a.index as usize]);
-                    if let Some(pair) = &pair && pair.draw(composer, cmd, (target.image, target.view), source, remaining) {
-                        return;
-                    }
-                    composer.combine_layer(
-                        cmd, (source, VK_IMAGE_LAYOUT_GENERAL),
-                        (target.image, target.view, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR), self.extent, over,
-                    );
-                });
-                let made = dlssg.record(cmd, slot, generation, scene_copy, &targets,
-                    combine.as_ref().map(|draw| draw as &dyn Fn(usize, VkImageView, f32)));
-                if let Some(cap) = &mut dlssg.capture {
-                    cap.composed(slot, cmd, self.format.format, &targets, picture.image, made);
                 }
-                recorded = Some((ready, values, made));
+                if let (Some(hud_layers), Some(real_img)) = (async_hud_layers, scene_copy) {
+                    let compose_real = over.as_ref().map(|over| |source: VkImageView| {
+                        composer.combine_layer(
+                            cmd, (source, VK_IMAGE_LAYOUT_GENERAL),
+                            (image.image, image.view, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR), self.extent, over,
+                        );
+                    });
+                    if let Some((timeline, prev_done, v_scene)) = dlssg.record_async_fsr_gfx(
+                        cmd,
+                        real_img,
+                        compose_real.as_ref().map(|f| f as &dyn Fn(VkImageView)),
+                    ) {
+                        async_fsr_pending = Some((generation, targets, hud_layers, timeline, prev_done, v_scene));
+                    }
+                } else {
+                    let (ready, values) = (generation.ready, generation.values);
+                    let combine = over.as_ref().map(|over| |k: usize, source, remaining| {
+                        if over.moving() {
+                            let real = k == generated_images.len();
+                            let mut layers = overlays;
+                            if !real && let Some(hud) = &mut layers.perf_hud {
+                                hud.query = None;
+                            }
+                            let cost = composer.record_layer(cmd, self.extent, over, layers, remaining);
+                            if real {
+                                drawn.set(cost);
+                            }
+                        }
+                        let target = generated_images.get(k).map_or(image, |a| &active.images[a.index as usize]);
+                        if let Some(pair) = &pair && pair.draw(composer, cmd, (target.image, target.view), source, remaining) {
+                            return;
+                        }
+                        composer.combine_layer(
+                            cmd, (source, VK_IMAGE_LAYOUT_GENERAL),
+                            (target.image, target.view, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR), self.extent, over,
+                        );
+                    });
+                    let made = dlssg.record(cmd, slot, generation, scene_copy, &targets,
+                        combine.as_ref().map(|draw| draw as &dyn Fn(usize, VkImageView, f32)));
+                    if let Some(cap) = &mut dlssg.capture {
+                        cap.composed(slot, cmd, self.format.format, &targets, picture.image, made);
+                    }
+                    recorded = Some((ready, values, made));
+                }
             }
             if let Some(draw) = drawn.get() {
                 hud.cpu_ns = hud.cpu_ns.map(|prepare| prepare + draw);
@@ -1517,11 +1596,12 @@ impl SwapchainPresenter {
             }
         }
         crate::vk::probe::ending(cmd);
+        let async_recorded = async_fsr_pending.is_some();
         let mut discard = |generator: &mut Option<super::dlssg::Generator>| {
             if let Some(session) = &mut active.neural {
                 session.pause();
             }
-            if recorded.is_some() && let Some(dlssg) = generator {
+            if (recorded.is_some() || async_recorded) && let Some(dlssg) = generator {
                 dlssg.discard_recording(slot);
             }
         };
@@ -1537,22 +1617,6 @@ impl SwapchainPresenter {
         }
         let mut generated = Vec::new();
         let mut batch_done = None;
-        if let (Some(((producer, value), _, _)), Some(dlssg)) = (recorded, self.dlssg.as_mut()) {
-            batch.waits.push(VkSemaphoreSubmitInfo::point(producer, value));
-            for &Acquired { index, ready: semaphore } in generated_images {
-                let done = active.images[index as usize].done;
-                generated.push((index, done));
-                batch.waits.push(VkSemaphoreSubmitInfo::point(semaphore, 0));
-                batch.signals.push(VkSemaphoreSubmitInfo::point(done, 0));
-            }
-            if !generated_images.is_empty() {
-                let done_sig = dlssg.next_signal();
-                batch_done = Some(done_sig);
-                batch.signals.push(VkSemaphoreSubmitInfo::point(done_sig.0, done_sig.1));
-            }
-        } else {
-            batch.waits[0].stageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
-        }
         let composition = match query {
             Some(query) => CompositionTiming::Pending { query, submitted_ns: crate::frame::monotonic_ns(), with_hud: hud_query },
             None if attempt.is_some()
@@ -1565,13 +1629,80 @@ impl SwapchainPresenter {
         VkError::check("vkResetFences(present)", unsafe {
             (self.ctx.dev.reset_fences)(self.ctx.device, 1, &fence)
         }).inspect_err(|_| discard(&mut self.dlssg))?;
-        self.ctx.graphics_queue().submit_marked(self.ctx, batch.view(), fence, true)
-            .inspect_err(|_| discard(&mut self.dlssg))?;
-        self.frames[slot].pending = Some(std::mem::take(retired));
-        if recorded.is_some() {
+        if let Some((generation, targets, hud_layers, timeline, prev_done, v_scene)) = async_fsr_pending {
+            let (ready, values) = (generation.ready, generation.values);
+            let mut gen_waits = Vec::with_capacity(generated_images.len());
+            let mut gen_signals = Vec::with_capacity(generated_images.len());
+            for &Acquired { index, ready: semaphore } in generated_images {
+                let done = active.images[index as usize].done;
+                generated.push((index, done));
+                gen_waits.push(semaphore);
+                gen_signals.push(done);
+            }
+            if prev_done > 0 {
+                batch.waits.push(VkSemaphoreSubmitInfo::point(timeline, prev_done));
+            }
+            batch.signals.push(VkSemaphoreSubmitInfo::point(timeline, v_scene));
+            self.ctx.graphics_queue().submit_marked(self.ctx, batch.view(), VK_NULL_HANDLE, true)
+                .inspect_err(|_| discard(&mut self.dlssg))?;
+            // Graphics has consumed `self.held[0].ready`; drop it now so a compute failure
+            // cannot make `invalidate_held()` double-wait on the already-consumed semaphore.
+            let _ = self.held.remove(0);
+            let done_sig = self.dlssg.as_mut().unwrap().next_signal();
+            batch_done = Some(done_sig);
+            let made = self.dlssg.as_mut().unwrap().submit_async_fsr_compute(
+                slot,
+                generation,
+                &targets,
+                &gen_waits,
+                &gen_signals,
+                batch_done,
+                &hud_layers,
+                v_scene,
+                fence,
+            ).inspect_err(|_| {
+                let wait = [VkSemaphoreSubmitInfo::point(timeline, v_scene)];
+                let empty = super::Submission { waits: &wait, ..Default::default() };
+                if self.ctx.compute_queue().submit2(self.ctx, empty, fence).is_ok() {
+                    self.frames[slot].pending = Some(std::mem::take(retired));
+                } else {
+                    let _ = self.ctx.graphics_queue().wait_idle(self.ctx);
+                }
+                discard(&mut self.dlssg);
+            })?;
+            recorded = Some((ready, values, made));
+            self.frames[slot].pending = Some(std::mem::take(retired));
             self.held.clear();
         } else {
-            self.held.remove(0);
+            if let Some(dlssg) = self.dlssg.as_mut()
+                && let Some((sem, val)) = dlssg.take_async_fsr_wait()
+            {
+                batch.waits.push(VkSemaphoreSubmitInfo::point(sem, val));
+            }
+            if let (Some(((producer, value), _, _)), Some(dlssg)) = (recorded, self.dlssg.as_mut()) {
+                batch.waits.push(VkSemaphoreSubmitInfo::point(producer, value));
+                for &Acquired { index, ready: semaphore } in generated_images {
+                    let done = active.images[index as usize].done;
+                    generated.push((index, done));
+                    batch.waits.push(VkSemaphoreSubmitInfo::point(semaphore, 0));
+                    batch.signals.push(VkSemaphoreSubmitInfo::point(done, 0));
+                }
+                if !generated_images.is_empty() {
+                    let done_sig = dlssg.next_signal();
+                    batch_done = Some(done_sig);
+                    batch.signals.push(VkSemaphoreSubmitInfo::point(done_sig.0, done_sig.1));
+                }
+            } else {
+                batch.waits[0].stageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+            }
+            self.ctx.graphics_queue().submit_marked(self.ctx, batch.view(), fence, true)
+                .inspect_err(|_| discard(&mut self.dlssg))?;
+            self.frames[slot].pending = Some(std::mem::take(retired));
+            if recorded.is_some() {
+                self.held.clear();
+            } else {
+                self.held.remove(0);
+            }
         }
 
         if !benchmark && let CompositionTiming::Pending { query, .. } = &composition {
@@ -1647,10 +1778,17 @@ impl SwapchainPresenter {
         };
         drop(handing);
         if present_accepted(pres_res) {
+            // When the generator normally owns presentation there is no present-wait
+            // thread to report a mode change or a new swapchain's refresh in the menu.
+            if menu_open && direct && present_id.is_none() && self.present_timing.is_ok()
+                && let Some(period) = guard.as_ref().and_then(|g| super::shown::refresh_period(g, self.ctx, swapchain))
+            {
+                crate::pacing::policy().set_menu_refresh(period.as_nanos() as u64);
+            }
             crate::light::history();
             if crate::settings::settings().frame_generation_guard {
                 if chain.amd.is_some() || self.dlssg.is_some() {
-                    self.base_rate.presented(std::time::Instant::now());
+                    self.base_rate.presented(std::time::Instant::now(), menu_open);
                 } else {
                     self.base_rate.clear();
                 }
@@ -1716,6 +1854,17 @@ impl SwapchainPresenter {
 
         self.frame_index = (self.frame_index + 1) % FRAMES_IN_FLIGHT;
         Ok(present_accepted(pres_res))
+    }
+}
+
+fn menu_refresh_ns(screens: &[pengvin_linux::drm::ConnectorInfo], monitor: Option<&str>) -> u64 {
+    let mut rates = screens.iter()
+        .filter(|s| monitor.is_none_or(|name| s.name.eq_ignore_ascii_case(name)))
+        .map(|s| s.refresh_hz.unwrap_or(0));
+    // An unreadable output can still host the window. Every candidate must agree.
+    match rates.next() {
+        Some(hz) if hz != 0 && rates.all(|other| other == hz) => 1_000_000_000u64.div_ceil(u64::from(hz)),
+        _ => 0,
     }
 }
 
@@ -1801,6 +1950,27 @@ mod tests {
     use super::{hud_after_generation, present_timing};
     use crate::pacing::schedule::{Display, Schedule};
     use crate::vk::ffi::VK_PRESENT_TIMING_INFO_PRESENT_AT_NEAREST_REFRESH_CYCLE_BIT_EXT;
+
+    #[test]
+    fn menu_refresh_fallback_never_picks_a_faster_neighbouring_screen() {
+        use pengvin_linux::drm::ConnectorInfo;
+        let mut screens = [
+            ConnectorInfo { name: "DP-1".into(), refresh_hz: Some(165), vrr_capable: Some(true) },
+            ConnectorInfo { name: "HDMI-A-1".into(), refresh_hz: Some(60), vrr_capable: None },
+        ];
+        assert_eq!(super::menu_refresh_ns(&screens, None), 0);
+        assert_eq!(super::menu_refresh_ns(&screens, Some("hdmi-a-1")), 16_666_667);
+        assert_eq!(super::menu_refresh_ns(&screens, Some("DP-2")), 0);
+        assert_eq!(super::menu_refresh_ns(&screens[..1], None), 6_060_607);
+        screens[1].refresh_hz = None;
+        assert_eq!(super::menu_refresh_ns(&screens, None), 0);
+        assert_eq!(super::menu_refresh_ns(&screens, Some("DP-1")), 6_060_607);
+        assert_eq!(super::menu_refresh_ns(&screens, Some("HDMI-A-1")), 0);
+        screens[1].refresh_hz = Some(0);
+        assert_eq!(super::menu_refresh_ns(&screens, None), 0);
+        screens[1].refresh_hz = Some(165);
+        assert_eq!(super::menu_refresh_ns(&screens, None), 6_060_607);
+    }
 
     #[test]
     fn a_present_aimed_at_a_refresh_goes_out_on_it_and_never_the_refresh_before() {

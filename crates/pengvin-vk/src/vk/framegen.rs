@@ -62,8 +62,13 @@ pub(crate) fn wanted() -> bool {
 static ON: AtomicBool = AtomicBool::new(false);
 static RATE_PAUSED: AtomicBool = AtomicBool::new(false);
 
-pub(crate) fn rate_paused() -> bool {
+fn rate_paused() -> bool {
     RATE_PAUSED.load(Ordering::Acquire)
+}
+
+/// Suspend interpolation without changing the selected provider or retiring its swapchain.
+pub(crate) fn paused() -> bool {
+    crate::pacing::policy().menu_open() || rate_paused() || crate::frame::pauses_frame_generation()
 }
 
 #[derive(Default)]
@@ -80,7 +85,12 @@ impl BaseRate {
         RATE_PAUSED.store(false, Ordering::Release);
     }
 
-    pub(crate) fn presented(&mut self, now: std::time::Instant) {
+    pub(crate) fn presented(&mut self, now: std::time::Instant, menu_open: bool) {
+        if menu_open {
+            // Neither menu FPS nor time spent paused should trip or release the gameplay guard.
+            self.last = None;
+            return;
+        }
         let Some(last) = self.last.replace(now) else { return };
         let delta = now.duration_since(last);
         if delta >= std::time::Duration::from_millis(250) {
@@ -119,7 +129,8 @@ pub(crate) fn switched_on() -> bool {
 static GAVE_UP: AtomicBool = AtomicBool::new(false);
 
 pub fn needs_inputs() -> bool {
-    switched_on() || super::dlssg::generating() || super::dlssg::warp_enabled()
+    !crate::pacing::policy().menu_open()
+        && (switched_on() || super::dlssg::generating() || super::dlssg::warp_enabled())
 }
 
 pub fn can_stand() -> bool {
@@ -202,7 +213,7 @@ fn state_of(on: bool, can_stand: bool, sampled: bool, taken: bool) -> FrameGen {
 pub(crate) fn generated() -> u64 { COUNTS.generated.load(Ordering::Relaxed) }
 
 pub(crate) fn state() -> (FrameGen, u64) {
-    let state = state_of(switched_on(), can_stand(), crate::frame::pauses_frame_generation() || rate_paused(), holds_queue());
+    let state = state_of(switched_on(), can_stand(), paused(), holds_queue());
     (state, COUNTS.generated.load(Ordering::Relaxed))
 }
 
@@ -890,7 +901,7 @@ pub fn prepare(cmd: VkCommandBuffer, depth: &crate::upscaler::Image, motion: &cr
     let Some(e) = effect.as_mut() else {
         return;
     };
-    if rate_paused() {
+    if paused() {
         e.reset_pending = true;
         return;
     }
@@ -1217,12 +1228,15 @@ impl Swapchain {
         };
         let screen = *DISPLAY.lock().unwrap_or_else(|e| e.into_inner());
         let prepared = COUNTS.prepared.load(Ordering::Relaxed);
-        let enabled = prepared > self.configured && screen == Some(e.display);
+        // A gameplay preparation can race the menu opening. Consume it disabled so it
+        // cannot be reused on return, and reset interpolation on the next preparation.
+        let menu = crate::pacing::policy().menu_open();
+        let enabled = !menu && prepared > self.configured && screen == Some(e.display);
         let skipped = prepared.saturating_sub(self.configured);
         if skipped > 1 {
             once!(info, skipped, "frame generation: more than one preparation between two presents");
         }
-        let frame = if enabled { prepared } else { self.configured };
+        let frame = if enabled || menu { prepared } else { self.configured };
         // The preparation configured its frame before it was prepared, as AMD asks.
         let configured = (enabled && CONFIGURED.load(Ordering::Relaxed) == frame)
             || configure_effect(fns, e, swapchain, enabled, frame);
@@ -1266,6 +1280,17 @@ pub mod mfg;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn menu_frames_and_the_gap_back_to_play_do_not_count_towards_the_base_rate_guard() {
+        use std::time::{Duration, Instant};
+        let mut rate = super::BaseRate::default();
+        let start = Instant::now();
+        for (ms, menu) in [(0, false), (40, false), (50, true), (60, true), (210, false), (250, false)] {
+            rate.presented(start + Duration::from_millis(ms), menu);
+        }
+        assert_eq!((rate.frames, rate.elapsed), (2, Duration::from_millis(80)));
+    }
+
     #[test]
     fn generation_counts_only_successful_callbacks_and_leaves_preparation_intact() {
         let counts = super::FrameCounts::new();

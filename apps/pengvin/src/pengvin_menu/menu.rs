@@ -36,6 +36,8 @@ const FN_MEM_ALLOC_RVA: usize = 0x4d9c140;
 
 const PAUSE_APP_HASH: u32 = 0x770f1a11;
 const PAUSE_PAGE_ID: u64 = 0xf513ba6d_770f1a11;
+/// The page attached when the map actions become active, including the direct map shortcut.
+const MAP_PAGE_ID: u64 = 0x9273ee38_8646b488;
 /// The settings page, opened on its CONTROL SCHEME tab (the controller diagram).
 const SETTINGS_PAGE_ID: u64 = 0xea876174_2e95ba1e;
 const LANDING_PAGE_ID: u64 = 0x44b19b07_9837fb2e;
@@ -85,7 +87,7 @@ pub static EXIT_LABEL_CSTR: &[u8] = b"Exit Game\0";
 static GAME_BASE: AtomicUsize = AtomicUsize::new(0);
 static ORIG_PAGE_ON_ATTACH: AtomicUsize = AtomicUsize::new(0);
 static ORIG_PAGE_ON_DETACH: AtomicUsize = AtomicUsize::new(0);
-static LANDING_HOOKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static PAGE_DETACH_HOOKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static ORIG_GRID_DTOR: AtomicUsize = AtomicUsize::new(0);
 static ORIG_TRIGGER_FLOW: AtomicUsize = AtomicUsize::new(0);
 static ORIG_ALERT_ON_ACTION: AtomicUsize = AtomicUsize::new(0);
@@ -745,12 +747,61 @@ fn restore_landing_component_bag(page: usize) {
     }
 }
 
+/// Pages may overlap as the title moves between them. A late detach of an old
+/// instance must not uncap its replacement. PengVIn uses the title's Settings page.
+#[derive(Default)]
+struct PacedPages {
+    pause: usize,
+    map: usize,
+    settings: usize,
+}
+
+impl PacedPages {
+    fn open(&self) -> bool {
+        self.pause != 0 || self.map != 0 || self.settings != 0
+    }
+
+    fn transition(&mut self, page: usize, attached: Option<u64>) -> Option<bool> {
+        let before = self.open();
+        match attached {
+            Some(PAUSE_PAGE_ID) => self.pause = page,
+            Some(MAP_PAGE_ID) => self.map = page,
+            Some(SETTINGS_PAGE_ID) => self.settings = page,
+            Some(_) => return None,
+            None => {
+                for slot in [&mut self.pause, &mut self.map, &mut self.settings] {
+                    if *slot == page {
+                        *slot = 0;
+                    }
+                }
+            }
+        }
+        let open = self.open();
+        (before != open).then_some(open)
+    }
+}
+
+fn pace_page(page: usize, attached: Option<u64>) {
+    static PAGES: std::sync::Mutex<PacedPages> = std::sync::Mutex::new(PacedPages { pause: 0, map: 0, settings: 0 });
+    if !PAGE_DETACH_HOOKED.load(Ordering::Acquire) {
+        return;
+    }
+    let mut pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(open) = pages.transition(page, attached) {
+        pengvin_gpu::pacing::policy().set_menu_open(open);
+    }
+}
+
 unsafe extern "win64" fn hk_page_on_attach(page: usize) {
     let orig_addr = ORIG_PAGE_ON_ATTACH.load(Ordering::Acquire);
     let orig: extern "win64" fn(usize) = unsafe { std::mem::transmute(orig_addr) };
     orig(page);
 
     let id = read64(page + 0x80).unwrap_or(0) as u64;
+    pace_page(page, Some(id));
+    if !super::enabled() {
+        return;
+    }
     report_page_attach(page, id);
     if id == SETTINGS_PAGE_ID {
         rico::prompts::set_control_scheme_page(true);
@@ -758,7 +809,7 @@ unsafe extern "win64" fn hk_page_on_attach(page: usize) {
     if id == LANDING_PAGE_ID {
         retarget_account_picker(page);
         inject_landing_exit_prompt(page);
-        if LANDING_HOOKED.load(Ordering::Acquire) {
+        if PAGE_DETACH_HOOKED.load(Ordering::Acquire) {
             pengvin_hle::benchmark_landing_attached(page);
         }
     }
@@ -822,6 +873,7 @@ fn clear_active_pause_grid(grid: usize) -> bool {
         state.active_grid_page = 0;
         state.active_grid_gen = 0;
         if matches_current {
+            pace_page(state.current_page, None);
             state.current_page = 0;
             state.current_gen = 0;
             PAUSE_PAGE_NODE.store(0, Ordering::Release);
@@ -845,6 +897,13 @@ fn clear_active_pause_grid(grid: usize) -> bool {
 }
 
 unsafe extern "win64" fn hk_page_on_detach(page: usize) {
+    pace_page(page, None);
+    let orig: extern "win64" fn(usize) =
+        unsafe { std::mem::transmute(ORIG_PAGE_ON_DETACH.load(Ordering::Acquire)) };
+    if !super::enabled() {
+        orig(page);
+        return;
+    }
     let id = read64(page + 0x80).unwrap_or(0) as u64;
     if id == SETTINGS_PAGE_ID {
         rico::prompts::set_control_scheme_page(false);
@@ -859,8 +918,6 @@ unsafe extern "win64" fn hk_page_on_detach(page: usize) {
         on_pause_page_detach(page);
         forget_store_row();
     }
-    let orig: extern "win64" fn(usize) =
-        unsafe { std::mem::transmute(ORIG_PAGE_ON_DETACH.load(Ordering::Acquire)) };
     orig(page);
     if is_landing {
         restore_landing_component_bag(page);
@@ -1695,9 +1752,7 @@ unsafe extern "win64" fn hk_trigger_flow_action(hash_ptr: *const u32, flow_ctx: 
     result
 }
 
-pub fn install(base: usize, cave_cursor: &mut usize) {
-    GAME_BASE.store(base, Ordering::SeqCst);
-
+pub(super) fn install_page_hooks(base: usize) {
     let detached = hook_vtable_slot(
         "fwuiPage::OnDetachFromTree",
         base + VT_FWUI_PAGE_RVA,
@@ -1706,7 +1761,7 @@ pub fn install(base: usize, cave_cursor: &mut usize) {
         hk_page_on_detach as *const () as usize,
         &ORIG_PAGE_ON_DETACH,
     );
-    LANDING_HOOKED.store(detached, Ordering::Release);
+    PAGE_DETACH_HOOKED.store(detached, Ordering::Release);
     hook_vtable_slot(
         "fwuiPage::OnAttachToTree",
         base + VT_FWUI_PAGE_RVA,
@@ -1715,7 +1770,11 @@ pub fn install(base: usize, cave_cursor: &mut usize) {
         hk_page_on_attach as *const () as usize,
         &ORIG_PAGE_ON_ATTACH,
     );
+}
 
+pub fn install(base: usize, cave_cursor: &mut usize) {
+    GAME_BASE.store(base, Ordering::SeqCst);
+    install_page_hooks(base);
     hook_vtable_slot(
         "fwuiGrid::dtor",
         base + VT_FWUI_GRID_RVA,
@@ -1791,6 +1850,24 @@ pub fn install(base: usize, cave_cursor: &mut usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pacing_follows_only_the_last_attached_pause_map_or_settings_page() {
+        let mut pages = PacedPages::default();
+        assert_eq!(pages.transition(1, Some(LANDING_PAGE_ID)), None);
+        for id in [PAUSE_PAGE_ID, MAP_PAGE_ID, SETTINGS_PAGE_ID] {
+            assert_eq!(pages.transition(2, Some(id)), Some(true));
+            assert_eq!(pages.transition(3, Some(id)), None);
+            assert_eq!(pages.transition(2, None), None, "old instance");
+            assert_eq!(pages.transition(3, None), Some(false));
+        }
+        assert_eq!(pages.transition(4, Some(PAUSE_PAGE_ID)), Some(true));
+        assert_eq!(pages.transition(5, Some(MAP_PAGE_ID)), None);
+        assert_eq!(pages.transition(4, None), None, "map still attached");
+        assert_eq!(pages.transition(6, Some(SETTINGS_PAGE_ID)), None);
+        assert_eq!(pages.transition(5, None), None, "settings still attached");
+        assert_eq!(pages.transition(6, None), Some(false));
+    }
 
     #[test]
     fn prompt_desc_label_matches_inline_and_heap_strings() {

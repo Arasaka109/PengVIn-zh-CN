@@ -608,4 +608,13 @@ shaders! {
         lds_dwords: 0,
         uses_raw_desc: false,
     }
+
+    irradiance_cache_shade_gfx103("irradiance_cache_shade_verify.comp", ["-DIRRADIANCE_CACHE_SHADE"]) {
+        stage: Compute(Raw, F32),
+        matches: compute::SHADE,
+        architectures: &[Architecture::Rdna2],
+        lds_dwords: 0,
+        uses_raw_desc: true,
+        automatic: true,
+    }
 }

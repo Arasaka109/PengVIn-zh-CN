@@ -308,7 +308,8 @@ impl CardBuffers {
         let host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
         let local = host | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
         let mapped = || {
-            if !vk.ctx.host().gfx11_0() {
+            let host_info = vk.ctx.host();
+            if !host_info.gfx11_0() && host_info.generation() != Some(pengvin_shader::HostGfx::Gfx10_3) {
                 return None;
             }
             let kind = vk.ctx.find_memory_type(u32::MAX, local, 0)?;

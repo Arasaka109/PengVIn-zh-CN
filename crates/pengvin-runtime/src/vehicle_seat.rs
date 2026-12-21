@@ -28,11 +28,11 @@ pub(crate) fn due(frame: u32) -> bool {
 pub(crate) fn tick(frame: u32, ped_exists: bool, n: &Natives<'_>) {
     LAST_READ.store(frame, Ordering::Relaxed);
     let ped = if ped_exists { call(n, Native::PlayerPedId, &[], 2) } else { [0; 16] };
-    let (in_vehicle, driver, aircraft) = read(n, &ped[..2]);
+    let (in_vehicle, driver, aircraft, nitrous) = read(n, &ped[..2]);
     let on_foot = ped[0] != 0 && !in_vehicle;
     let weapon = on_foot.then(|| call(n, Native::GetSelectedPedWeapon, &ped[..2], 1)[0] as u32);
     rico::keyboard_events::set_selected_weapon(weapon);
-    rico::keyboard_events::set_vehicle(in_vehicle, driver, aircraft);
+    rico::keyboard_events::set_vehicle(in_vehicle, driver, aircraft, nitrous);
     WASHER.store(on_foot && has_pressure_washer(n, &ped[..2]), Ordering::Relaxed);
 }
 
@@ -45,14 +45,14 @@ fn has_pressure_washer(n: &Natives<'_>, ped: &[u64]) -> bool {
     })
 }
 
-/// (in a vehicle, in its driver's seat, the vehicle is a helicopter or a plane).
-fn read(n: &Natives<'_>, ped: &[u64]) -> (bool, bool, bool) {
+/// (in a vehicle, in its driver's seat, the vehicle is a helicopter or a plane, fitted with nitrous).
+fn read(n: &Natives<'_>, ped: &[u64]) -> (bool, bool, bool, bool) {
     if ped[0] == 0 {
-        return (false, false, false);
+        return (false, false, false, false);
     }
     let vehicle = call(n, Native::GetVehiclePedIsUsing, &[ped[0], ped[1], 0], 2);
     if vehicle[0] == 0 {
-        return (false, false, false);
+        return (false, false, false, false);
     }
     let driver = call(
         n,
@@ -64,7 +64,9 @@ fn read(n: &Natives<'_>, ped: &[u64]) -> (bool, bool, bool) {
     let yes = |native| call(n, native, &[model], 1)[0] as u32 != 0;
     let aircraft = yes(Native::IsThisModelAHeli) || yes(Native::IsThisModelAPlane);
     // Distinct entities can share the first cell of the handle.
-    (true, driver[..2] == ped[..2], aircraft)
+    let driving = driver[..2] == ped[..2];
+    let nitrous = driving && !aircraft && call(n, Native::HasNitrous, &vehicle[..2], 1)[0] as u32 != 0;
+    (true, driving, aircraft, nitrous)
 }
 
 fn call(n: &Natives<'_>, native: Native, args: &[u64], returns: usize) -> [u64; 16] {

@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 
 use pengvin_core::config::{Entry, Source};
-use pengvin_core::gpu::{AMD, INTEL, NVIDIA};
+use pengvin_core::gpu::{AMD, INTEL, NVIDIA, pci_table};
 use pengvin_game::resolution::{Fsr4Preset, Output, Upscaler};
 use pengvin_runtime::script_hook::{
     BENCHMARK_CLOCK, BENCHMARK_INVINCIBLE, BENCHMARK_MAX_WANTED_LEVEL, BENCHMARK_WEATHER,
@@ -14,7 +14,6 @@ use super::{Provenance, RunId};
 use crate::run::driver::{self, Driver, Gpu};
 use crate::settings::{Decided, Family, FrameGeneration, Resolved, Settings};
 
-const PCI_IDS: [&str; 2] = ["/usr/share/hwdata/pci.ids", "/usr/share/misc/pci.ids"];
 const MAX_FACT: usize = 120;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -748,10 +747,6 @@ fn title_gpu<'a>(cards: &'a [Gpu], driver: &Driver) -> Option<&'a Gpu> {
 
 fn gpu_name(gpu: Option<&Gpu>) -> Option<String> {
     gpu_label(gpu, pci_table().as_deref())
-}
-
-fn pci_table() -> Option<String> {
-    PCI_IDS.iter().find_map(|path| std::fs::read_to_string(path).ok())
 }
 
 fn gpu_label(gpu: Option<&Gpu>, table: Option<&str>) -> Option<String> {

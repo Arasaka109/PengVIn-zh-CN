@@ -34,6 +34,10 @@ spirv_instruction(set = "RADV.raw_desc", id = 2) vec4 rawFetchF(
 spirv_instruction(set = "RADV.raw_desc", id = 2) uvec4 rawFetchU(
     uint f, TSharp t, ivec4 coords, int lod, int sampleIdx);
 
+#ifdef IRRADIANCE_CACHE_SHADE
+spirv_instruction(set = "RADV.raw_desc", id = 5) void rawImageStoreF(
+    uint f, TSharp t, ivec4 coords, int sampleIdx, vec4 data);
+#endif
 spirv_instruction(set = "RADV.raw_desc", id = 7) uint rawBufLoad1(
     uint f, uvec4 d, uint vo, uint so, uint ix, uint b);
 spirv_instruction(set = "RADV.raw_desc", id = 7) uvec2 rawBufLoad2(
@@ -66,6 +70,14 @@ const uint F_SAMPLE_2D_ARR_LZ   = 0x00000015u; // dim=2DA(5),  op=txl(1)
 const uint F_SAMPLE_2D_ARR_C_LZ = 0x00000115u; // dim=2DA(5),  op=txl(1), shadow
 const uint F_FETCH_2D_F32       = 0x00000001u; // dim=2D(1),   op=txf(0), f32
 const uint F_FETCH_3D_U32       = 0x00004002u; // dim=3D(2),   op=txf(0), ret=u32(1<<14)
+#ifdef IRRADIANCE_CACHE_SHADE
+const uint F_STORE_2D_F32       = 0x00000001u; // dim=2D(1),   ret=f32
+const uint CB_S5_SUN_OFF        = 0x01c0u;
+const uint TEX_S5_PROJ_OFF      = 0x0160u;
+#else
+const uint CB_S5_SUN_OFF        = 0x0200u;
+const uint TEX_S5_PROJ_OFF      = 0x0180u;
+#endif
 
 const uint F_BUF_RAW            = 0x00000009u; // dim=BUFFER(9)
 const uint F_BUF_SCALAR         = 0x00080009u; // dim=BUFFER(9) | SCALAR
@@ -93,7 +105,11 @@ const uvec4 S_CLAMP_POINT_14 = uvec4(0x00000092u, SAMPLER_MAX_LOD, SAMPLER_CUBE_
 
 const uint RAW_W3_OOB = 0x30000000u;
 
+#ifdef IRRADIANCE_CACHE_SHADE
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+#else
 layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+#endif
 
 layout(push_constant, std430) uniform Inputs {
     uint p[64];
@@ -1112,7 +1128,7 @@ void eval_surface_lights(
             }
             float cur_vis = back_lit ? sun_vis_back : sun_vis_front;
 
-            uvec4 cb_s5_200 = table_vsharp(5u, 0x0200u);
+            uvec4 cb_s5_200 = table_vsharp(5u, CB_S5_SUN_OFF);
             vec4 m0 = sbuf_f4(cb_s5_200, 0x0210u);
             vec4 m1 = sbuf_f4(cb_s5_200, 0x0220u);
             vec4 m2 = sbuf_f4(cb_s5_200, 0x0230u);
@@ -1817,7 +1833,7 @@ void eval_surface_lights(
                         float ws = scale_b * lut.y;
 
                         if ((d28 & 0xffu) != 0xffu) {
-                            TSharp tex_s5_180 = table_tsharp(5u, 0x0180u);
+                            TSharp tex_s5_180 = table_tsharp(5u, TEX_S5_PROJ_OFF);
                             vec3 v70 = uintBitsToFloat(buf_u3(raw_080, off + 16u));
                             vec4 v76 = uintBitsToFloat(buf_u4(raw_080, off + 32u));
                             float v33_s = uintBitsToFloat(buf_u1(raw_080, off + 48u));
@@ -2132,7 +2148,7 @@ void eval_atmo_segment(
     // Outdoor sun/sky volumetric scattering
     vec3 L_scat = vec3(0.0);
     if (v33 == 0.0) {
-        uvec4 cb_s5_200 = table_vsharp(5u, 0x0200u);
+        uvec4 cb_s5_200 = table_vsharp(5u, CB_S5_SUN_OFF);
         vec4 m0 = sbuf_f4(cb_s5_200, 0x0210u);
         vec4 m1 = sbuf_f4(cb_s5_200, 0x0220u);
         vec4 m2 = sbuf_f4(cb_s5_200, 0x0230u);
@@ -2820,6 +2836,487 @@ vec3 eval_sky_ray(
     }
 }
 
+#ifdef IRRADIANCE_CACHE_SHADE
+void main() {
+    uvec4 srv_s5_0 = table_vsharp(5u, 0x0000u);
+    uvec4 cb_s5_200 = table_vsharp(5u, 0x0200u);
+    uvec4 srv_s4_2c0 = table_vsharp(4u, 0x02c0u);
+
+    uvec2 item = fmt_u2(srv_s5_0, gl_WorkGroupID.x);
+    uint packed = subgroupBroadcastFirst(item.x);
+    uint probe_id = subgroupBroadcastFirst(item.y);
+    uint cascade = packed >> 29;
+    uint probe_in_casc = packed & 0x0fffffffu;
+
+    uvec4 cb_08 = sbuf_u4(cb_s5_200, 0x0008u);
+    float jitter_scale = uintBitsToFloat(cb_08.x);
+    float cb200_0c = uintBitsToFloat(cb_08.y);
+    uint s28_div = cb_08.w;
+
+    uint flat_slot = cascade * s28_div + probe_in_casc;
+    uint v1_raw = subgroupBroadcastFirst(fmt_u1(srv_s4_2c0, flat_slot));
+
+    uint lane = gl_LocalInvocationID.x;
+    uint v5_cx = lane & 7u;
+    uint v6_cy = lane >> 3;
+    uint v16_hash = 0x00c083c5u * lane + 0x3c6ef35fu;
+
+    uvec4 srv_s5_0e0 = table_vsharp(5u, 0x00e0u);
+    uint vb_base = ((probe_id << 6) + lane) * 6u;
+    uint b0 = fmt_u1(srv_s5_0e0, vb_base + 0u);
+    uint b1 = fmt_u1(srv_s5_0e0, vb_base + 1u);
+    uint b2 = fmt_u1(srv_s5_0e0, vb_base + 2u);
+    uint b3 = fmt_u1(srv_s5_0e0, vb_base + 3u);
+    uint b4 = fmt_u1(srv_s5_0e0, vb_base + 4u);
+    uint b5 = fmt_u1(srv_s5_0e0, vb_base + 5u);
+
+    uvec4 cb_s5_1e0 = table_vsharp(5u, 0x01e0u);
+    TSharp tex_s5_120 = table_tsharp(5u, 0x0120u);
+    uvec4 buf_s4_280 = table_vsharp(4u, 0x0280u);
+    uvec4 raw_s4_280 = struct_to_raw(buf_s4_280);
+    uvec4 srv_s4_040 = table_vsharp(4u, 0x0040u);
+
+    uint casc_off = cascade << 4;
+    uvec2 grid_xy = sbuf_u2(buf_s4_280, 0x058cu);
+    vec4 casc_bounds = sbuf_f4(buf_s4_280, casc_off + 0x0594u);
+    float casc_z_ext = sbuf_f1(buf_s4_280, casc_off + 0x05f0u);
+
+    uint tile_x = (probe_id & 0x7fu) * 10u;
+    uint tile_x1 = tile_x | 1u;
+    uint tile_y = (probe_id >> 7) * 10u;
+    uint tile_y1 = tile_y | 1u;
+    uint atlas_x = tile_x1 + v5_cx;
+    uint atlas_y = tile_y1 + v6_cy;
+    float hit_dist_raw = rawFetchF(F_FETCH_2D_F32, tex_s5_120, ivec4(int(atlas_x), int(atlas_y), 0, 0), 0, 0).x;
+
+    vec4 world_origin = sbuf_f4(cb_s5_1e0, 0x00c0u);
+
+    uint gx = grid_xy.x;
+    uint gy = grid_xy.y;
+    uint gxy = gx * gy;
+    uint px_i = probe_in_casc / gxy;
+    uint pyz_q = probe_in_casc / gy;
+    uint pz_i = probe_in_casc - pyz_q * gy;
+    uint py_i = pyz_q % gx;
+
+    float inv_gx = 1.0 / float(gx);
+    float inv_gy = 1.0 / float(gy);
+    vec3 probe_pos;
+    probe_pos.x = fma(casc_bounds.w, fma((0.5 + float(px_i)) * 2.0, inv_gx, -1.0), casc_bounds.x);
+    probe_pos.y = fma(casc_bounds.w, fma((0.5 + float(py_i)) * 2.0, inv_gx, -1.0), casc_bounds.y);
+    probe_pos.z = fma(casc_z_ext, fma((0.5 + float(pz_i)) * 2.0, inv_gy, -1.0), casc_bounds.z);
+
+    // 24-bit spatial jitter hash (0x0031c..0x00414)
+    uint m24 = 0x00ffffffu;
+    uint k_mul = 0x00c083c5u;
+    uint k_add = 0x3c6ef35fu;
+    uint hx = (floatBitsToUint(floor((probe_pos.x - 0.25) - world_origin.x)) & m24) * k_mul + k_add;
+    uint hy = (floatBitsToUint(floor((probe_pos.y - 0.25) - world_origin.y)) & m24) * k_mul + k_add;
+    uint hz = (floatBitsToUint(floor((probe_pos.z - 0.25) - world_origin.z)) & m24) * k_mul + k_add;
+    uint t50 = (hy & m24) * (v16_hash & m24) + hx;
+    uint t51 = (t50 & m24) * (hz & m24) + hy;
+    uint t52 = (t50 & m24) * (t51 & m24) + hz;
+    uint t53 = (t51 & m24) * (t52 & m24) + v16_hash;
+    uint t55 = (t50 >> 12) ^ t50;
+    uint t56 = (t51 >> 12) ^ t51;
+    uint t57 = ((t52 >> 12) ^ t52) & m24;
+    uint t58 = ((t53 >> 12) ^ t53) & m24;
+    uint t59 = ((t56 & m24) * t58 + t55) & m24;
+    uint t57b = (t59 * t57 + t56) & m24;
+
+    float jx = fma(uintBitsToFloat(0x33800000u), float(t59), -0.5);
+    float jy = fma(uintBitsToFloat(0x33800000u), float(t57b), -0.5);
+    float ou = fma(uintBitsToFloat(0x3e800000u), fma(jitter_scale, jx, 0.5 + float(v5_cx)), -1.0);
+    float ov = fma(uintBitsToFloat(0x3e800000u), fma(jitter_scale, jy, 0.5 + float(v6_cy)), -1.0);
+
+    // Equal-area octahedral decode -> ray direction (0x00424..0x004dc)
+    float oz = (1.0 - abs(ou)) - abs(ov);
+    float rad = 1.0 - abs(oz);
+    float phi = (rad == 0.0) ? 0.0 : (fma(abs(ov) - abs(ou), 1.0 / rad, 1.0) * uintBitsToFloat(0x3e000000u));
+    float rad_xy = sqrt(fma(-rad, rad, 2.0)) * rad;
+    float dz_mag = fma(-rad, rad, 1.0);
+    float cos_a = cosine_turns(phi);
+    float sin_a = sine_turns(phi);
+    cos_a = (ou >= 0.0) ? abs(cos_a) : -abs(cos_a);
+    sin_a = (ov >= 0.0) ? abs(sin_a) : -abs(sin_a);
+    vec3 ray_dir = vec3(cos_a * rad_xy, sin_a * rad_xy, (oz >= 0.0) ? abs(dz_mag) : -abs(dz_mag));
+
+    // Unpack 6-byte VBuffer sample (0x0047c..0x006a0)
+    uint w01 = (b1 << 8) | b0;
+    uint w012 = (b2 << 16) | w01;
+    uint w0123 = (b3 << 24) | w012;
+
+    vec3 surf_n = vec3(0.0);
+    vec3 surf_albedo = vec3(0.0);
+    vec3 emissive = vec3(0.0);
+    float surf_rough = 0.0;
+    uint flag15 = 0u, flag17 = 0u;
+    bool active_sample = false;
+
+    if ((b0 & 1u) == 0u) {
+        float nx = fma(uintBitsToFloat(0x3d842108u), float(bitfieldExtract(w01, 6, 5)), -1.0);
+        float ny = fma(uintBitsToFloat(0x3d842108u), float(bitfieldExtract(w01, 11, 5)), -1.0);
+        float nz = (1.0 - abs(ny)) - abs(nx);
+        float fold = clamp(-nz, 0.0, 1.0);
+        float fnx = nx + ((nx >= 0.0) ? -fold : fold);
+        float fny = ny + ((ny >= 0.0) ? -fold : fold);
+        float inv_n = inversesqrt(fma(fny, fny, fma(nz, nz, fnx * fnx)));
+        surf_n = vec3(fny * inv_n, fnx * inv_n, nz * inv_n);
+        surf_albedo = vec3(
+            float(bitfieldExtract(w012, 16, 5)) * uintBitsToFloat(0x3d042108u),
+            float(bitfieldExtract(w0123, 21, 5)) * uintBitsToFloat(0x3d042108u),
+            float(bitfieldExtract(w0123, 26, 5)) * uintBitsToFloat(0x3d042108u)
+        );
+        surf_rough = float(bitfieldExtract(b0, 3, 3)) * uintBitsToFloat(0x3e124925u);
+        flag17 = bitfieldExtract(b0, 1, 1);
+        flag15 = bitfieldExtract(b0, 2, 1);
+        active_sample = int(w0123) < 0;
+    } else {
+        uvec4 buf_220 = table_vsharp(4u, 0x0220u);
+        float exposure = sbuf_f1(buf_220, 0x0008u);
+        float em_scale = sbuf_f1(buf_s4_280, 0x0724u);
+        uint er = (w0123 >> 17) & 0x7fe0u;
+        uint eg = (w012 >> 7) & 0x7fe0u;
+        uint eb = (w01 << 3) & 0x7fe0u;
+        emissive = vec3(
+            fma(exposure, unpackHalf2x16(er).x, -0.0),
+            fma(exposure, unpackHalf2x16(eg).x, -0.0),
+            fma(exposure, unpackHalf2x16(eb).x, -0.0)
+        ) * em_scale;
+        active_sample = (abs(emissive.x) + abs(emissive.y) + abs(emissive.z)) != 0.0;
+    }
+
+    uint interior_id = ((b5 << 6) & 0x1fc0u) | (b4 & 63u);
+    bool is_interior = (interior_id != 0u) && (interior_id != 0x1ffdu);
+
+    // Per-lane validity/mismatch score summed across the 64-lane wave (0x006dc..0x007c4)
+    uint probe_interior_id = bitfieldExtract(v1_raw, 17, 12);
+    uint lane_score = 0u;
+    if (active_sample) {
+        TSharp tex_760 = table_tsharp(4u, 0x0760u);
+        float exp_scale = rawFetchF(F_FETCH_2D_F32, tex_760, ivec4(0, 0, 0, 0), 0, 0).x;
+        lane_score = bitfieldExtract(b5, 7, 1);
+        if (probe_interior_id != interior_id) lane_score += 1u;
+        float lum_b = (uintBitsToFloat(0x3d93a92au) * exp_scale) * emissive.z;
+        float lum = fma(uintBitsToFloat(0x3e59999au) * exp_scale, emissive.x,
+                    fma(uintBitsToFloat(0x3f372474u) * exp_scale, emissive.y, lum_b));
+        if (0.25 < lum) lane_score += 1u;
+    }
+    uint probe_score = subgroupAdd(lane_score);
+
+    vec3 out_rgb = vec3(0.0);
+    if (active_sample) {
+        uvec4 srv_s5_060 = table_vsharp(5u, 0x0060u);
+        float water_h = unpackHalf2x16(fmt_u1(srv_s5_060, probe_id)).x;
+        if (water_h == uintBitsToFloat(0xc47a0000u)) {
+            water_h = sbuf_f1(cb_s5_200, 0x013cu);
+        }
+        uint hmap_idx = sbuf_u1(buf_s4_280, 0x07ecu);
+        float pos_z_rel = probe_pos.z - world_origin.z;
+        bool under_water = (water_h != uintBitsToFloat(0xc47a0000u)) && (pos_z_rel < water_h);
+
+        uvec4 cb_bc0 = table_vsharp(4u, 0x0bc0u);
+        float vis_atten = 1.0;
+        if (!under_water && hmap_idx != 0u) {
+            vec2 hm_scale = sbuf_f2(cb_bc0, 0x0210u);
+            vec2 hm_off = sbuf_f2(cb_bc0, 0x0220u);
+            TSharp tex_hm = bindless_tsharp(hmap_idx);
+            vec2 uv = vec2(
+                fma(hm_scale.x, probe_pos.x - world_origin.x, hm_off.x),
+                fma(-hm_scale.y, probe_pos.y - world_origin.y, 1.0 - hm_off.y)
+            );
+            float hm_z = sample2D_lz(tex_hm, S_BORDER_LIN_18, uv).x;
+            float hm_fade = sbuf_f1(cb_bc0, 0x0b30u);
+            vis_atten = clamp(rcp_posinf_mul2(hm_fade) * (hm_fade + (pos_z_rel - hm_z)), 0.0, 1.0);
+        }
+
+        uint s30 = sbuf_u1(cb_s5_200, 0x0054u);
+        bool s35_ok = int(s30) >= 0;
+        uint s53_flags = (s35_ok && sbuf_u1(cb_s5_200, 0x0220u) != 0u) ? s30 : (s30 & ~4u);
+        bool s56_tint_flag = probe_interior_id != 0u;
+        float hit_dist = max(0.0, abs(hit_dist_raw));
+
+        vec3 pos_rel = vec3(probe_pos.x - world_origin.x, probe_pos.y - world_origin.y, pos_z_rel);
+
+        vec3 atmo_col = vec3(0.0);
+        float atmo_max_dist = 0.0;
+        bool atmo_hit_uw = false;
+        uint atmo_flags = s53_flags;
+        bool atmo_is_sky = false;
+        float atmo_hit_vis = 1.0;
+        vec3 atmo_hit_pos_rel = vec3(0.0);
+        uint shading_kind = 2u; // 0 = fast_foliage, 1 = full_surf, 2 = sky
+
+        if (hit_dist < 10000.0) {
+            vec3 hit_pos = fma(vec3(hit_dist), ray_dir, probe_pos);
+            vec3 hit_pos_rel = hit_pos - world_origin.xyz;
+
+            bool hit_water_valid = (water_h != uintBitsToFloat(0xc47a0000u)) && (((b4 & 0x40u) != 0u) || under_water);
+            float water_depth = hit_water_valid ? max(0.0, water_h - hit_pos_rel.z) : 0.0;
+            bool hit_under_water = water_depth > 0.0;
+
+            float rdotn = fma(ray_dir.x, surf_n.x, fma(ray_dir.y, surf_n.y, ray_dir.z * surf_n.z));
+            float ndotv = fma(-ray_dir.x, surf_n.x, fma(-ray_dir.y, surf_n.y, -(ray_dir.z * surf_n.z)));
+            vec3 refl_dir = fma(vec3(-(2.0 * rdotn)), surf_n, ray_dir);
+
+            float v23_bias = 0.0;
+            if (((s30 >> 20) & 1u) != 0u) {
+                v23_bias = max(sbuf_f1(cb_s5_200, 0x0214u), sbuf_f1(cb_s5_200, 0x0064u) * hit_dist);
+            }
+
+            float surf_rough_c = 0.0;
+            float v39_sss = 0.0;
+            float v42_diff_k = 0.0;
+            uint v43_sss_flag = 0u;
+            if (surf_rough > 0.0) {
+                surf_rough_c = clamp(surf_rough + 0.0, 0.0, 1.0);
+                float r02 = uintBitsToFloat(0x3e4ccccdu) * surf_rough_c;
+                float r2 = clamp(2.0 * surf_rough_c, 0.0, 1.0);
+                if (r02 > 0.0) {
+                    float e = exp2((1.0 / max(uintBitsToFloat(0x38d1b717u), r02))
+                                 * fma(uintBitsToFloat(0x3dbb208eu) * r2, r2, uintBitsToFloat(0xbdc4f9d9u)));
+                    v39_sss = (0.25 * e) * fma(e, e, 3.0);
+                }
+                v42_diff_k = fma(uintBitsToFloat(0xbf19999au), r2, 1.0);
+                v43_sss_flag = 16u;
+            }
+
+            float s57_d = sbuf_f1(cb_s5_200, 0x0034u);
+            float v15_dist_fade = clamp(rcp_posinf_mul2(s57_d) * fma(s57_d, -0.5, hit_dist), 0.0, 1.0);
+
+            bool fast_foliage = (flag15 != 0u) && !is_interior;
+            atmo_max_dist = hit_dist;
+            atmo_hit_uw = hit_under_water;
+            atmo_hit_pos_rel = hit_pos_rel;
+
+            if (fast_foliage) {
+                shading_kind = 0u;
+                atmo_flags = s30;
+                atmo_col = eval_probe_pre_A(
+                    hit_pos, ray_dir, surf_albedo, interior_id, s35_ok,
+                    cb_s5_200, buf_s4_280, raw_s4_280, srv_s4_040, gx, gy, inv_gx, inv_gy
+                );
+                if ((s30 & 0x00400020u) != 0u && !hit_under_water && hmap_idx != 0u) {
+                    vec2 hm_s = sbuf_f2(cb_bc0, 0x0210u);
+                    vec2 hm_o = sbuf_f2(cb_bc0, 0x0220u);
+                    TSharp tex_hm = bindless_tsharp(hmap_idx);
+                    vec2 uv = vec2(fma(hm_s.x, hit_pos_rel.x, hm_o.x), fma(-hm_s.y, hit_pos_rel.y, 1.0 - hm_o.y));
+                    float hm_z = sample2D_lz(tex_hm, S_BORDER_LIN_18, uv).x;
+                    float hm_fade = sbuf_f1(cb_bc0, 0x0b30u);
+                    atmo_hit_vis = clamp(rcp_posinf_mul2(hm_fade) * (hm_fade + (hit_pos_rel.z - hm_z)), 0.0, 1.0);
+                }
+            } else {
+                shading_kind = 1u;
+                float bias_d = min(hit_dist, fma(uintBitsToFloat(0x3e4ccccdu), clamp(4.0 * hit_dist, 0.0, 1.0), uintBitsToFloat(0x3d4ccccdu)));
+                vec3 n_m_r = surf_n - ray_dir;
+                vec3 p_bias = fma(vec3(inversesqrt(fma(n_m_r.x, n_m_r.x, fma(n_m_r.z, n_m_r.z, n_m_r.y * n_m_r.y)))), n_m_r * bias_d, hit_pos);
+                vec3 rnd = hash_3d_u24(-ray_dir);
+
+                float hit_vis = 1.0;
+                if (!under_water && hmap_idx != 0u) {
+                    vec2 hm_s = sbuf_f2(cb_bc0, 0x0210u);
+                    vec2 hm_o = sbuf_f2(cb_bc0, 0x0220u);
+                    TSharp tex_hm = bindless_tsharp(hmap_idx);
+                    vec2 uv = vec2(fma(hm_s.x, hit_pos_rel.x, hm_o.x), fma(-hm_s.y, hit_pos_rel.y, 1.0 - hm_o.y));
+                    float hm_z = sample2D_lz(tex_hm, S_BORDER_LIN_18, uv).x;
+                    float hm_fade = sbuf_f1(cb_bc0, 0x0b30u);
+                    hit_vis = clamp(rcp_posinf_mul2(hm_fade) * (hm_fade + (hit_pos_rel.z - hm_z)), 0.0, 1.0);
+                }
+                atmo_hit_vis = hit_vis;
+
+                vec3 sh_front, spec_front;
+                eval_probe_indirect(
+                    p_bias, hit_pos, surf_n, false, true, refl_dir, rnd,
+                    interior_id, is_interior, (interior_id == 0u) && !under_water,
+                    hit_vis, p_bias.xy, buf_s4_280, raw_s4_280, srv_s4_040,
+                    gx, gy, inv_gx, inv_gy, sh_front, spec_front
+                );
+
+                float sun_vis_front = eval_probe_vis(
+                    p_bias, hit_pos, surf_n, false, rnd,
+                    interior_id, is_interior, interior_id != 0x1ffdu,
+                    hit_vis, buf_s4_280, raw_s4_280, srv_s4_2c0,
+                    gx, gy, inv_gx, inv_gy
+                );
+
+                vec3 canopy_ao = vec3(1.0);
+                vec3 diff_acc = vec3(0.0);
+                vec3 spec_acc = vec3(0.0);
+                float sun_vis_back = 0.0;
+
+                if (((s53_flags >> 2) & 1u) != 0u) {
+                    TSharp tex_900 = table_tsharp(4u, 0x0900u);
+                    vec3 brdf3 = sample2D_lz(tex_900, S_CLAMP_LIN_18, vec2(clamp(ndotv, uintBitsToFloat(0x38d1b717u), 1.0), 0.5)).rgb;
+                    vec3 sh_scaled = sh_front * uintBitsToFloat(0x3ea2f983u);
+                    diff_acc = sh_scaled * brdf3.z;
+
+                    if (v43_sss_flag != 0u && sbuf_f1(buf_s4_280, 0x07dcu) < surf_rough_c) {
+                        vec3 p_back = fma(ray_dir - surf_n, vec3(0.25), hit_pos);
+                        uint back_int_id = (flag17 != 0u) ? 0x1ffeu : interior_id;
+                        vec3 sh_back, unused_sp;
+                        eval_probe_indirect(
+                            p_back, hit_pos, surf_n, true, false, vec3(0.0), rnd,
+                            back_int_id, is_interior, !is_interior && (back_int_id == 0u) && !under_water,
+                            hit_vis, hit_pos.xy, buf_s4_280, raw_s4_280, srv_s4_040,
+                            gx, gy, inv_gx, inv_gy, sh_back, unused_sp
+                        );
+                        diff_acc = fma(vec3(uintBitsToFloat(0x3d9ba11bu) * v39_sss), sh_back, diff_acc);
+                        sun_vis_back = eval_probe_vis(
+                            p_back, hit_pos, -surf_n, true, rnd,
+                            back_int_id, is_interior, back_int_id != 0x1ffdu,
+                            hit_vis, buf_s4_280, raw_s4_280, srv_s4_2c0,
+                            gx, gy, inv_gx, inv_gy
+                        );
+                    }
+
+                    uvec4 buf_2e0 = table_vsharp(4u, 0x02e0u);
+                    TSharp tex_4c0 = table_tsharp(4u, 0x04c0u);
+                    TSharp tex_a00 = table_tsharp(4u, 0x0a00u);
+                    vec4 c7b8 = sbuf_f4(buf_s4_280, 0x07b8u);
+                    vec4 c798 = sbuf_f4(buf_s4_280, 0x0798u);
+                    vec4 c7a8 = sbuf_f4(buf_s4_280, 0x07a8u);
+                    vec4 e6d8 = sbuf_f4(buf_2e0, 0x06d8u);
+                    vec2 e6ec = sbuf_f2(buf_2e0, 0x06ecu);
+                    vec2 ao_uv = vec2(fma(e6d8.z, hit_pos_rel.x, e6ec.x), fma(e6d8.w, hit_pos_rel.y, e6ec.y));
+                    float s4c0 = sample2D_lz(tex_4c0, S_CLAMP_LIN_14, ao_uv).x;
+                    float sa00 = sample2D_lz(tex_a00, S_CLAMP_LIN_14, ao_uv).x;
+                    float e6d0 = sbuf_f1(buf_2e0, 0x06d0u);
+
+                    float f0_spec = uintBitsToFloat(0x3d23d70au) * (brdf3.y - brdf3.x);
+                    spec_acc = sh_scaled * f0_spec;
+                    diff_acc *= (1.0 - f0_spec);
+
+                    float dist_h = sqrt(fma(hit_pos.z, hit_pos.z, fma(hit_pos.x, hit_pos.x, hit_pos.y * hit_pos.y)));
+                    float ext_w = clamp((is_interior ? 0.0 : 1.0) - clamp(fma(c798.x, dist_h, c798.y), 0.0, 1.0), 0.0, 1.0);
+                    vec3 ao_base = vec3(
+                        fma(c7a8.w - c7a8.x, ext_w, c7a8.x),
+                        fma(c7b8.x - c7a8.y, ext_w, c7a8.y),
+                        fma(c7b8.y - c7a8.z, ext_w, c7a8.z)
+                    );
+                    float h_diff = fma(-c798.z, sa00, fma(-(e6d8.y - e6d0), s4c0, hit_pos_rel.z - e6d0) - c7b8.w);
+                    float h_f = clamp(rcp_posinf(c798.z) * h_diff, 0.0, 1.0);
+                    float cov = clamp(c7b8.z * sa00, 0.0, 1.0);
+                    canopy_ao = fma(fma(1.0 - ao_base, vec3(h_f), ao_base - 1.0), vec3(cov), vec3(1.0));
+                    diff_acc *= canopy_ao;
+                    spec_acc *= canopy_ao;
+                }
+
+                eval_surface_lights(
+                    hit_pos, hit_pos_rel, surf_n, hit_dist, water_depth, hit_vis,
+                    sun_vis_front, sun_vis_back, surf_rough_c, v39_sss, v42_diff_k, v43_sss_flag,
+                    v15_dist_fade, v23_bias, canopy_ao, interior_id, is_interior, s53_flags,
+                    cb200_0c, world_origin.xyz, buf_s4_280, cb_bc0, diff_acc
+                );
+
+                atmo_col = fma(diff_acc, surf_albedo, spec_acc);
+            }
+        } else {
+            float s20_fade_base = sbuf_f1(buf_s4_280, 0x071cu);
+            vec2 s22_planet = sbuf_f2(cb_bc0, 0x0918u);
+            vec4 s28_atmo = sbuf_f4(cb_bc0, 0x03e0u);
+            float dist0 = sqrt(fma(probe_pos.z, probe_pos.z, fma(probe_pos.x, probe_pos.x, probe_pos.y * probe_pos.y)));
+
+            atmo_col = eval_sky_ray(
+                pos_rel, probe_pos, ray_dir, cos_a, sin_a, rad_xy, dist0,
+                cb_bc0, buf_s4_280, s20_fade_base, s22_planet, s28_atmo
+            );
+            atmo_max_dist = s22_planet.y * 2.0;
+            atmo_hit_uw = ray_dir.z < 0.0;
+            atmo_is_sky = true;
+        }
+
+        atmo_col = apply_atmosphere(
+            atmo_col, probe_pos, pos_rel, ray_dir, atmo_max_dist,
+            water_h, under_water, atmo_hit_uw, atmo_flags, atmo_is_sky,
+            atmo_hit_vis, atmo_hit_pos_rel, world_origin.xyz, cb_bc0, buf_s4_280
+        );
+
+        out_rgb = atmo_col;
+        if (shading_kind == 1u) {
+            if (s56_tint_flag) {
+                uvec4 buf_s5_020 = table_vsharp(5u, 0x0020u);
+                vec3 tint_v = sbuf_f4(buf_s5_020, 0x0148u).rgb;
+                float tf = is_interior ? 0.0 : 1.0;
+                out_rgb *= fma(tint_v, vec3(tf), vec3(1.0 - tf));
+            }
+        } else if (shading_kind == 2u) {
+            uvec4 buf_s5_020 = table_vsharp(5u, 0x0020u);
+            vec4 tint_v = sbuf_f4(buf_s5_020, 0x0148u);
+            float tf = s56_tint_flag ? 1.0 : 0.0;
+            float tf_inv = 1.0 - tf;
+            vec3 tinted = vec3(
+                fma(tint_v.x, tf, tf_inv) * atmo_col.x,
+                fma(tint_v.y, tf, tf_inv) * atmo_col.y,
+                fma(tint_v.z, tf, tf_inv) * atmo_col.z
+            );
+
+            if (ray_dir.z < 0.0 && !under_water) {
+                float s20_fade_base = sbuf_f1(buf_s4_280, 0x071cu);
+                vec2 s22_planet = sbuf_f2(cb_bc0, 0x0918u);
+                vec4 s28_atmo = sbuf_f4(cb_bc0, 0x03e0u);
+                vec3 refl_dir = vec3(ray_dir.x, ray_dir.y, fma(-2.0, ray_dir.z, ray_dir.z));
+                vec3 refl_pos_rel = vec3(10000.0) - world_origin.xyz;
+                vec3 refl_col = eval_sky_ray(
+                    refl_pos_rel, vec3(10000.0), refl_dir, cos_a, sin_a, rad_xy,
+                    uintBitsToFloat(0x46875104u),
+                    cb_bc0, buf_s4_280, s20_fade_base, s22_planet, s28_atmo
+                );
+                float ndotv = clamp(-ray_dir.z, uintBitsToFloat(0x38d1b717u), 1.0);
+                float om = 1.0 - ndotv;
+                float om2 = om * om;
+                float fresnel = fma((uintBitsToFloat(0x3f7ae148u) * om2) * om2, om, uintBitsToFloat(0x3ca3d70au));
+                tinted = fma(vec3(fresnel), refl_col - tinted, tinted);
+            }
+
+            out_rgb = (surf_albedo * vis_atten) * tinted;
+        }
+        if (shading_kind != 2u && ((s30 >> 6) & 1u) != 0u && (abs(emissive.x) + abs(emissive.y) + abs(emissive.z)) != 0.0) {
+            out_rgb = emissive;
+        }
+    }
+
+    // Epilogue (0x15050..0x151f8): pre-expose, store 8x8 interior + 1px octahedral gutter, store probe validity
+    uvec4 buf_220 = table_vsharp(4u, 0x0220u);
+    TSharp uav_atlas = table_tsharp(5u, 0x01a0u);
+    float inv_exposure = sbuf_f1(buf_220, 0x000cu);
+    vec4 stored = vec4(inv_exposure * out_rgb, 0.0);
+
+    rawImageStoreF(F_STORE_2D_F32, uav_atlas, ivec4(int(atlas_x), int(atlas_y), 0, 0), 0, stored);
+
+    if (v5_cx == 0u) {
+        rawImageStoreF(F_STORE_2D_F32, uav_atlas, ivec4(int(tile_x), int(tile_y1 + (7u - v6_cy)), 0, 0), 0, stored);
+        if (v6_cy == 0u) {
+            rawImageStoreF(F_STORE_2D_F32, uav_atlas, ivec4(int(tile_x1 + 8u), int(tile_y1 + 8u), 0, 0), 0, stored);
+        }
+        if (v6_cy == 7u) {
+            rawImageStoreF(F_STORE_2D_F32, uav_atlas, ivec4(int(tile_x1 + 8u), int(tile_y), 0, 0), 0, stored);
+        }
+    }
+    if (v6_cy == 0u) {
+        rawImageStoreF(F_STORE_2D_F32, uav_atlas, ivec4(int(tile_x1 + (7u ^ v5_cx)), int(tile_y), 0, 0), 0, stored);
+    }
+    if (v5_cx == 7u) {
+        rawImageStoreF(F_STORE_2D_F32, uav_atlas, ivec4(int(tile_x1 + 8u), int(tile_y1 + (7u - v6_cy)), 0, 0), 0, stored);
+        if (v6_cy == 7u) {
+            rawImageStoreF(F_STORE_2D_F32, uav_atlas, ivec4(int(tile_x), int(tile_y), 0, 0), 0, stored);
+        }
+        if (v6_cy == 0u) {
+            rawImageStoreF(F_STORE_2D_F32, uav_atlas, ivec4(int(tile_x), int(tile_y1 + 8u), 0, 0), 0, stored);
+        }
+    }
+    if (v6_cy == 7u) {
+        rawImageStoreF(F_STORE_2D_F32, uav_atlas, ivec4(int(tile_x1 + (7u ^ v5_cx)), int(tile_y1 + 8u), 0, 0), 0, stored);
+    }
+
+    if (lane == 0u) {
+        uint val = active_sample
+            ? f2uSat(clamp(uintBitsToFloat(0x3d800000u) * float(probe_score), 0.0, 1.0) * 255.0)
+            : 0u;
+        uvec4 uav_180 = table_vsharp(5u, 0x0180u);
+        rawBufStore4(F_BUF_FMT, uav_180, 0u, 0u, probe_id, 0u, uvec4(val));
+    }
+}
+#else
 void main() {
     uvec4 uav_1e0 = table_vsharp(5u, 0x01e0u);
     uint item_count = fmt_u1(uav_1e0, 19u);
@@ -3334,3 +3831,4 @@ void main() {
 #endif
     }
 }
+#endif

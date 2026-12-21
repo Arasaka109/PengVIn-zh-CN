@@ -2019,7 +2019,10 @@ impl CommandList {
         eligible: impl FnOnce() -> bool,
         read_depth: impl FnOnce(u64, backend::VkImage) -> Option<(NativeImageHandle, VkImageView)>,
     ) {
-        use crate::vk::ffi::{VK_FORMAT_D32_SFLOAT_S8_UINT, VK_FORMAT_R32_SFLOAT};
+        use crate::vk::ffi::{
+            VK_FORMAT_D16_UNORM_S8_UINT, VK_FORMAT_D32_SFLOAT_S8_UINT, VK_FORMAT_R16_UNORM,
+            VK_FORMAT_R32_SFLOAT,
+        };
 
         if self.read_depth.is_some() {
             if !eligible() {
@@ -2028,7 +2031,12 @@ impl CommandList {
             }
             return;
         }
-        if self.rendering || self.targets.depth != VK_FORMAT_D32_SFLOAT_S8_UINT || !eligible() {
+        let (expected_twin, read_dxgi) = match self.targets.depth {
+            VK_FORMAT_D32_SFLOAT_S8_UINT => (VK_FORMAT_R32_SFLOAT, 40),
+            VK_FORMAT_D16_UNORM_S8_UINT => (VK_FORMAT_R16_UNORM, 55),
+            _ => return,
+        };
+        if self.rendering || !eligible() {
             return;
         }
         let Some(att) = self.dsv else { return };
@@ -2036,7 +2044,7 @@ impl CommandList {
         if att.dxgi_format != 118 || !att.drawn() || att.stencil_twin.is_none() || att.shared_shadow
             || native.dimension != 3 || native.samples != 1
             || att.mip != 0 || att.first_layer != 0 || att.layer_count != 1
-            || twin.format != VK_FORMAT_R32_SFLOAT
+            || twin.format != expected_twin
             || self.twin_same == TwinSame::of(self.cmd, &att)
         {
             return;
@@ -2051,7 +2059,7 @@ impl CommandList {
             native: Some(depth),
             view,
             format: depth.format,
-            dxgi_format: 40,
+            dxgi_format: read_dxgi,
             stencil_twin: None,
             ..att
         });

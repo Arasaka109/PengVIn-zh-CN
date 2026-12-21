@@ -373,6 +373,7 @@ pub struct Composer {
     unchanged: VkPipeline,
     combine: VkPipeline,
     staging: Mutex<Grids>,
+    phase_layers: Mutex<Vec<Grids>>,
     limit: u32,
     grids: Mutex<Grids>,
 }
@@ -475,6 +476,7 @@ impl Composer {
             unchanged: VK_NULL_HANDLE,
             combine: VK_NULL_HANDLE,
             staging: Mutex::new(Grids::default()),
+            phase_layers: Mutex::new(Vec::new()),
             limit: ctx.properties.limits.max_image_dimension2_d,
             grids: Mutex::new(Grids::default()),
         };
@@ -566,6 +568,48 @@ impl Composer {
 
     fn grid(&self, want: VkExtent2D) -> Option<(VkImage, VkImageView, VkExtent2D)> {
         self.intermediate(&self.grids, want, self.grid_format)
+    }
+
+    pub(super) fn phase_layer(&self, index: usize, want: VkExtent2D) -> Option<(VkImage, VkImageView)> {
+        let format = match self.output {
+            Output::Sdr => self.format,
+            Output::Hdr10 => self.grid_format,
+        };
+        let mut layers = self.phase_layers.lock().unwrap_or_else(|e| e.into_inner());
+        if layers.len() <= index {
+            layers.resize_with(index + 1, Grids::default);
+        }
+        let slot = &mut layers[index];
+        let covers = |g: &Grid| g.extent().width >= want.width && g.extent().height >= want.height;
+        if let Some(g) = slot.held.as_ref().filter(|g| covers(g)) {
+            return Some((g.image, g.view));
+        }
+        if slot.refused == Some(want) {
+            return None;
+        }
+        let extent = slot.held.as_ref().map_or(want, |g| VkExtent2D {
+            width: g.extent().width.max(want.width),
+            height: g.extent().height.max(want.height),
+        });
+        if slot.held.is_some() {
+            let _ = self.ctx.graphics_queue().wait_idle(self.ctx);
+            let _ = self.ctx.compute_queue().wait_idle(self.ctx);
+            slot.held = None;
+        }
+        match Grid::make(self.ctx, [extent.width, extent.height], format, RenderUse::Composite) {
+            Ok(g) => {
+                let made = (g.image, g.view);
+                slot.held = Some(g);
+                slot.refused = None;
+                Some(made)
+            }
+            Err(why) => {
+                tracing::warn!(?why, index, width = extent.width, height = extent.height,
+                    "the moving-HUD phase layer could not be made");
+                slot.refused = Some(want);
+                None
+            }
+        }
     }
 
     fn intermediate(&self, grids: &Mutex<Grids>, want: VkExtent2D, format: VkFormat) -> Option<(VkImage, VkImageView, VkExtent2D)> {

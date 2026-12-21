@@ -487,6 +487,8 @@ fn compose_shaders_valid() {
         ("unchanged".to_string(), builtin!("unchanged")),
         ("SDR".to_string(), builtin!("combine")),
         ("HDR".to_string(), builtin!("combine_hdr")),
+        ("combine compute SDR".to_string(), builtin!("combine_comp")),
+        ("combine compute HDR".to_string(), builtin!("combine_comp_hdr")),
         ("cut vertex".to_string(), builtin!("cut_vertex")),
         ("cut fragment".to_string(), builtin!("cut_pixel")),
         ("motion".to_string(), builtin!("flow")),

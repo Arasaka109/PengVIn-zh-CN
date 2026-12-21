@@ -146,7 +146,7 @@ impl RenderImage {
             ),
             RenderUse::Sampled { usage, aspect, layers } => (usage | VK_IMAGE_USAGE_SAMPLED_BIT, aspect, layers, Site::FrameGeneration),
         };
-        let families: &[u32] = if matches!(target, RenderUse::Sampled { .. }) { &ctx.shared_families } else { &[] };
+        let families: &[u32] = if matches!(target, RenderUse::Sampled { .. } | RenderUse::Composite) { &ctx.shared_families } else { &[] };
         let owned = SingleLevel {
             size, format, usage, layers,
             flags: if format == VK_FORMAT_R8G8_SINT { VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT } else { 0 },

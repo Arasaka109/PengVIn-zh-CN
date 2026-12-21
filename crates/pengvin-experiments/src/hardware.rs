@@ -1,14 +1,10 @@
 use crate::model::{Architecture, Hardware, Vendor};
 use anyhow::{Context, Result};
-use pengvin_core::gpu::{AMD, INTEL, NVIDIA};
+use pengvin_core::gpu::{AMD, INTEL, NVIDIA, pci_table};
 use std::path::PathBuf;
 
-const PCI_IDS: [&str; 2] = ["/usr/share/hwdata/pci.ids", "/usr/share/misc/pci.ids"];
-
 fn model(vendor: u32, device: u32) -> Option<String> {
-    let table = PCI_IDS
-        .iter()
-        .find_map(|path| std::fs::read_to_string(path).ok())?;
+    let table = pci_table()?;
     let mut current = None;
     for line in table.lines() {
         if line.is_empty() || line.starts_with('#') || line.starts_with("\t\t") {

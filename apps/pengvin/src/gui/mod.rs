@@ -1961,7 +1961,7 @@ impl App {
         let last = state.preferences.gpu().as_deref().and_then(parse_gpu);
         state.gpu = last.and_then(|ids| gpus.iter().position(|card| (card.vendor, card.device) == ids)).unwrap_or(0);
         let app = self.app();
-        let pci_ids = std::fs::read_to_string("/usr/share/hwdata/pci.ids").or_else(|_| std::fs::read_to_string("/usr/share/misc/pci.ids")).ok();
+        let pci_ids = pengvin_core::gpu::pci_table();
         let labels: Vec<String> = gpus.iter().map(|card| gpu_label(card, pci_ids.as_deref())).collect();
         app.set_gpus(strings(labels.iter().cloned()));
         app.set_gpu(i32::try_from(state.gpu).unwrap_or(0));

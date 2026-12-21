@@ -812,11 +812,18 @@ export component Select inherits Pressable {
     callback picked(int);
     property <int> popup-token: -1;
     property <bool> menu-open: Ink.active-popup != 0 && Ink.active-popup == root.popup-token;
-    // At most eight rows show; longer lists scroll.
-    property <length> list-height: min(root.model.length, 8) * 36px - 2px;
+    // At most eight rows show, fewer when the window has no room for them; longer lists scroll.
+    property <length> rows-height: min(root.model.length, 8) * 36px - 2px;
+    // The room for the list below the field and above it, inside the window and under the header.
+    property <length> room-below: Ink.window-height - Ink.space-4 - root.absolute-position.y - root.height - Ink.space-1 * 2;
+    property <length> room-above: root.absolute-position.y - Ink.header-height - Ink.space-1 * 2;
+    property <length> list-height: Ink.window-height <= 0px ? root.rows-height
+        : min(root.rows-height, max(34px, root.upward ? root.room-above : root.room-below));
+    // How many rows show at once, for Page Up and Page Down.
+    property <int> page-rows: max(1, floor((root.list-height + 2px) / 36px));
     // What the field grows by: the list and its margins.
     property <length> block: root.list-height + Ink.space-1 * 2;
-    // Too little room below: it grows upward.
+    // Too little room below: it grows toward the side with more.
     property <bool> upward;
     // The choice the keys have reached in the open list.
     property <int> hot: -1;
@@ -848,8 +855,7 @@ export component Select inherits Pressable {
     accessible-role: combobox; accessible-value: Locale.t(root.display-value);
     activate => {
         root.hot = max(0, root.current-index);
-        root.upward = Ink.window-height > 0px && root.absolute-position.y + root.height + root.block > Ink.window-height - Ink.space-4
-            && root.absolute-position.y - root.block > Ink.header-height;
+        root.upward = Ink.window-height > 0px && root.room-below < root.rows-height && root.room-above > root.room-below;
         root.popup-token = Ink.popup-seq; Ink.popup-seq += 1; Ink.active-popup = root.popup-token;
         root.folding = false; root.landing = -1; folded.running = false; vanished.running = false; root.vanishing = false;
         menu.show(); root.unfolded = true; Ink.popup-shown();
@@ -878,6 +884,10 @@ export component Select inherits Pressable {
             key-pressed(event) => {
                 if event.text == Key.DownArrow { root.hot = min(root.hot + 1, root.model.length - 1); return accept; }
                 if event.text == Key.UpArrow { root.hot = max(root.hot - 1, 0); return accept; }
+                if event.text == Key.PageDown { root.hot = min(root.hot + root.page-rows, root.model.length - 1); return accept; }
+                if event.text == Key.PageUp { root.hot = max(root.hot - root.page-rows, 0); return accept; }
+                if event.text == Key.End { root.hot = root.model.length - 1; return accept; }
+                if event.text == Key.Home { root.hot = 0; return accept; }
                 if event.text == Key.Return || event.text == " " { root.fold(root.hot); root.focus(); return accept; }
                 // Backing out closes it at once, so the next key already reaches the page.
                 if event.text == Key.Escape { root.close-menu(); root.focus(); return accept; }
@@ -908,13 +918,17 @@ export component Select inherits Pressable {
                         x: 0px; y: 0px; width: parent.width; height: parent.height;
                         vertical-scrollbar-policy: root.unfold >= 1 ? ScrollBarPolicy.as-needed : ScrollBarPolicy.always-off;
                         content-width: self.visible-width;
-                        init => { self.content-y = max(self.visible-height - (root.model.length * 36px - 2px), min(0px, -(root.current-index - 3) * 36px)); }
+                        // The list is no layout, so Slint would size the content to the view and leave nothing to scroll.
+                        content-height: choices.height;
+                        accessible-role: list;
+                        // It opens with the chosen row in view: the fourth from the top, or higher in a shorter view.
+                        init => { self.content-y = max(self.visible-height - choices.height, min(0px, -(root.current-index - min(3, root.page-rows - 1)) * 36px)); }
                         // The choice the keys reach stays in view.
                         property <int> hot: root.hot;
                         changed hot => { self.content-y = max(min(self.content-y, -(self.hot + 1) * 36px + self.visible-height), -self.hot * 36px); }
                         property <int> shown-row: max(0, root.folding && root.landing >= 0 ? root.landing : root.current-index);
                         property <length> row-y: self.shown-row * 36px + self.content-y;
-                        ChoiceList {
+                        choices := ChoiceList {
                             width: scroller.visible-width; soft: true; resting: !root.folding && root.unfold >= 1; wash: Ink.control-hover;
                             model: root.model; current: root.folding && root.landing >= 0 ? root.landing : root.current-index; hot: root.hot; reached(index) => { root.hot = index; } enabled: root.enabled;
                             // The chosen row starts next to the field and slides to its place.

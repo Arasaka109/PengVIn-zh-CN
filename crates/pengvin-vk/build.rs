@@ -48,6 +48,8 @@ fn main() {
     shader("unchanged", "compose/pixel.frag", &[]);
     shader("combine", "compose/pixel.frag", &["-DCOMBINE"]);
     shader("combine_hdr", "compose/pixel.frag", &["-DCOMBINE", "-DHDR"]);
+    shader("combine_comp", "compose/combine.comp", &[]);
+    shader("combine_comp_hdr", "compose/combine.comp", &["-DHDR"]);
     for taps in -1..=5 {
         shader(&format!("plane{taps}"), "compose/plane.frag", &[&format!("-DTAPS={taps}")]);
     }

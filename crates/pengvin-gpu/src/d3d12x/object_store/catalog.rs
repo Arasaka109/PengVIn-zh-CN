@@ -47,10 +47,52 @@ CREATE TABLE IF NOT EXISTS sequence(
 ) WITHOUT ROWID;
 ";
 
+/// Atomically pre-creates a new SQLite file (`O_CREAT | O_EXCL`) and sets `FS_NOCOW_FL` on Btrfs
+/// so random-write database and WAL pages avoid CoW write-amplification without disabling
+/// compression/checksumming on the surrounding immutable shader-object directories. Existing files
+/// are never opened or closed (avoiding releasing another connection's process-wide POSIX locks).
+fn disable_cow_if_new(path: &Path) {
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    {
+        use std::fs::OpenOptions;
+        use std::os::fd::AsRawFd;
+        const FS_IOC_GETFLAGS: libc::Ioctl = 0x8008_6601u32 as libc::Ioctl;
+        const FS_IOC_SETFLAGS: libc::Ioctl = 0x4008_6602u32 as libc::Ioctl;
+        const FS_NOCOW_FL: libc::c_long = 0x0080_0000;
+        let Ok(file) = OpenOptions::new().create_new(true).write(true).open(path) else {
+            return;
+        };
+        let fd = file.as_raw_fd();
+        let mut flags: libc::c_long = 0;
+        // SAFETY: `fd` is a live newly created empty file descriptor and `flags` is writable.
+        if unsafe { libc::ioctl(fd, FS_IOC_GETFLAGS, &mut flags) } != 0 {
+            return;
+        }
+        if flags & FS_NOCOW_FL != 0 {
+            return;
+        }
+        flags |= FS_NOCOW_FL;
+        // SAFETY: as above; non-CoW filesystems return EOPNOTSUPP/EINVAL and are ignored.
+        let _ = unsafe { libc::ioctl(fd, FS_IOC_SETFLAGS, &flags) };
+    }
+    #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+    let _ = path;
+}
+
 fn connect(base: &Path) -> rusqlite::Result<Connection> {
+    disable_cow_if_new(&base.join(DATABASE));
+    disable_cow_if_new(&base.join(format!("{DATABASE}-wal")));
+    disable_cow_if_new(&base.join(format!("{DATABASE}-shm")));
     let db = Connection::open(base.join(DATABASE))?;
     db.busy_timeout(Duration::from_secs(2))?;
-    db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA trusted_schema=OFF;")?;
+    db.execute_batch(
+        "PRAGMA journal_mode=WAL;
+         PRAGMA synchronous=NORMAL;
+         PRAGMA wal_autocheckpoint=8192;
+         PRAGMA cache_size=-16384;
+         PRAGMA temp_store=MEMORY;
+         PRAGMA trusted_schema=OFF;",
+    )?;
     db.execute_batch(SCHEMA)?;
     db.execute_batch(receipts::SCHEMA)?;
     Ok(db)
@@ -863,5 +905,15 @@ mod tests {
             .collect::<rusqlite::Result<_>>()
             .unwrap();
         assert_eq!(translations, [key(1).to_vec()]);
+    }
+
+    #[test]
+    fn catalog_connect_configures_wal_checkpoint_and_cache_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = connect(dir.path()).unwrap();
+        let wal_pages: i64 = db.query_row("PRAGMA wal_autocheckpoint", [], |r| r.get(0)).unwrap();
+        let cache_size: i64 = db.query_row("PRAGMA cache_size", [], |r| r.get(0)).unwrap();
+        assert_eq!(wal_pages, 8192);
+        assert_eq!(cache_size, -16384);
     }
 }

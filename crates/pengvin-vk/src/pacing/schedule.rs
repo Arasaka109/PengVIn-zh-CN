@@ -111,6 +111,10 @@ impl Schedule {
         self.aim_enabled
     }
 
+    pub(super) fn clear_target(&mut self) {
+        self.last_target = 0;
+    }
+
     /// n when n refreshes are `interval` within a sixteenth of a refresh on a fixed refresh, and not shorter than it
     /// beyond rounding (a thousandth): the interval is the title's step floor, and a faster cadence runs its time fast.
     fn locked_refreshes(&self, interval: u64) -> u64 {

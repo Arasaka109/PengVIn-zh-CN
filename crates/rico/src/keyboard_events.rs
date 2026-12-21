@@ -386,9 +386,10 @@ impl Line {
         sources
     }
 
-    fn press(&self, in_menu: bool) -> Option<(u32, Sources)> {
-        let (id, sources) = resolve_active_sources(&self.actions(in_menu))?;
-        Some((id, self.signed(id, sources)))
+    fn press(&self, route: Capture) -> Option<(u32, Sources)> {
+        resolve_active_sources(&self.actions(route.menu))
+            .map(|(id, sources)| (id, self.signed(id, sources)))
+            .or_else(|| scripted_move(route, free_move_stick(self.key), active_actions))
     }
 }
 
@@ -976,15 +977,28 @@ const AIRCRAFT_ID: u32 = joaat("RICO_AIRCRAFT");
 
 static SEAT: AtomicU8 = AtomicU8::new(SEAT_NONE);
 const AIR: u8 = 4;
+const NITROUS: u8 = 8;
+const NITROUS_ID: u32 = joaat("RICO_NITROUS");
 const SEAT_NONE: u8 = 0;
 const SEAT_DRIVER: u8 = 1;
 const SEAT_PASSENGER: u8 = 2;
 
-pub fn set_vehicle(in_vehicle: bool, driver: bool, aircraft: bool) {
-    let seat = seat_of(in_vehicle, driver);
-    let state = if in_vehicle && aircraft { seat | AIR } else { seat };
+pub fn set_vehicle(in_vehicle: bool, driver: bool, aircraft: bool, nitrous: bool) {
+    let state = vehicle_state(in_vehicle, driver, aircraft, nitrous);
+    let seat = state & !(AIR | NITROUS);
     if SEAT.swap(state, Relaxed) != state {
-        tracing::info!(target: "keyboard_events", seat, aircraft = state & AIR != 0, "player's seat");
+        tracing::info!(target: "keyboard_events", seat, aircraft = state & AIR != 0, nitrous, "player's seat");
+    }
+}
+
+fn vehicle_state(in_vehicle: bool, driver: bool, aircraft: bool, nitrous: bool) -> u8 {
+    let seat = seat_of(in_vehicle, driver);
+    if in_vehicle && aircraft {
+        seat | AIR
+    } else if nitrous && seat == SEAT_DRIVER {
+        seat | NITROUS
+    } else {
+        seat
     }
 }
 
@@ -998,11 +1012,13 @@ fn seat_of(in_vehicle: bool, driver: bool) -> u8 {
 
 /// The seat conditions ([`DRIVER_ID`], [`PASSENGER_ID`], [`AIRCRAFT_ID`]) for a seat and vehicle;
 /// None for any other condition.
-fn seat_condition(id: u32, seat: u8, aircraft: bool) -> Option<bool> {
+fn seat_condition(id: u32, state: u8, accelerating: impl FnOnce() -> bool) -> Option<bool> {
+    let seat = state & !(AIR | NITROUS);
     match id {
         DRIVER_ID => Some(seat == SEAT_DRIVER),
         PASSENGER_ID => Some(seat == SEAT_PASSENGER),
-        AIRCRAFT_ID => Some(seat != SEAT_NONE && aircraft),
+        AIRCRAFT_ID => Some(state & AIR != 0),
+        NITROUS_ID => Some(state & NITROUS != 0 && accelerating()),
         _ => None,
     }
 }
@@ -1033,7 +1049,8 @@ fn cond_active(id: u32) -> bool {
         WHEEL_OPEN_ID => weapon_wheel_open(),
         RADIO_WHEEL_OPEN_ID => radio_wheel_open(),
         AIMING_ID => crate::turn::aiming_now(),
-        _ => seat_condition(id, seat & !AIR, seat & AIR != 0).unwrap_or_else(|| active(id)),
+        _ => seat_condition(id, seat, || base() != 0 && key_down_in_title(move_keys()[0]))
+            .unwrap_or_else(|| active(id)),
     }
 }
 
@@ -1199,6 +1216,8 @@ pub(crate) fn note_shown_picture(picture: u32, shown: i32) {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct KeyPrompt {
     action: Option<u32>,
+    /// Action that supplied the binding when the displayed row borrows another prompt's picture.
+    borrowed: Option<u32>,
     source: Option<u32>,
     /// Drawn in full, not greyed out: the pad's button would do it now.
     usable: bool,
@@ -1321,11 +1340,31 @@ fn prompt_showing(vk: u32) -> Option<KeyPrompt> {
 
 fn prompt_for_cap(cap: u32, shown: Vec<(u32, u32, bool)>) -> Option<KeyPrompt> {
     let (_, action, usable) = shown.into_iter().filter(|p| p.0 == cap).max_by_key(|p| p.2)?;
-    let source = first_pad_source(find_action(action)).or_else(|| {
-        let (id, source) = crate::prompts::action::cap_action(cap)?;
-        source.filter(|_| id == action)
-    });
-    Some(KeyPrompt { action: Some(action), source, usable })
+    Some(resolve_prompt(action, usable, first_pad_source(find_action(action)), || {
+        crate::prompts::action::cap_action(cap)
+    }))
+}
+
+fn resolve_prompt(
+    action: u32,
+    usable: bool,
+    direct: Option<u32>,
+    picture: impl FnOnce() -> Option<(u32, Option<u32>)>,
+) -> KeyPrompt {
+    // With a target, the phone scanner replaces the grey Study row but keeps
+    // its picture. The new row has no binding of its own. Only inherit Study's
+    // shoulder button for that pair, never an unrelated action on the same key.
+    let (source, borrowed) = match direct {
+        Some(_) => (direct, None),
+        None => match picture() {
+            Some((id, source)) if id == action => (source, None),
+            Some((STUDY, Some(button))) if action == SCAN_TARGET && button == STUDY_ANIMAL.button => {
+                (Some(button), Some(STUDY))
+            }
+            _ => (None, None),
+        },
+    };
+    KeyPrompt { action: Some(action), borrowed, source, usable }
 }
 
 pub(crate) fn cap_source(cap: u32, vk: u32) -> Option<u32> {
@@ -1358,7 +1397,7 @@ fn picture_prompt(picture: u32) -> Option<KeyPrompt> {
         let (code, a, b) = crate::prompts::pad_source_of_picture(i32::try_from(picture).ok()?)?;
         (crate::prompts::action::source_action(code, a, b), Some(code))
     };
-    Some(KeyPrompt { action, source, usable: true })
+    Some(KeyPrompt { action, borrowed: None, source, usable: true })
 }
 
 fn recent_pictures() -> Vec<(u32, u32)> {
@@ -1513,10 +1552,11 @@ fn dpad_arrow(key: u32) -> bool {
     ARROWS.contains(&key) && move_direction(key).is_none() && arrows_are_dpad()
 }
 
-/// Whether the phone is up (its zoom action is on): the mouse wheel then works its d-pad up / down,
-/// as the arrows do, so it zooms the camera; the wheel's own keys reach only the sniper zoom actions.
-pub fn phone_up() -> bool {
-    crate::enabled() && capture().phone
+/// The phone's home screen shows Reminders alongside Select and Exit. The
+/// camera shares the phone's zoom action but has no Reminders prompt.
+pub fn phone_app_grid() -> bool {
+    const REMINDERS: u32 = 0x8bc2_dc0b;
+    typing::read_labels(base()).is_some_and(|labels| labels.contains(&REMINDERS))
 }
 
 /// A key the binds give the minigames' quit: the typing test leaves it to the screen, so a quit
@@ -1875,6 +1915,24 @@ fn free_move_stick(key: u32) -> Option<(u32, f32)> {
         2 => (0x3010, -1.0),
         _ => (0x3010, 1.0),
     })
+}
+
+/// The electrical box asks for left stick X to switch shoulders. Its only left-stick
+/// actions are the menu axes, though the menu is closed. Keep the key's usual action
+/// wherever it has one.
+fn scripted_move<I: Iterator<Item = u32>>(
+    route: Capture,
+    stick: Option<(u32, f32)>,
+    actions: impl Fn(u32) -> I,
+) -> Option<(u32, Sources)> {
+    let (source, value) = stick?;
+    let x = joaat("INPUT_GAME_MENU_LEFT_AXIS_X");
+    let y = joaat("INPUT_GAME_MENU_LEFT_AXIS_Y");
+    if !route.scripted() || !actions(0x3010).eq([x]) || !actions(0x3011).eq([y]) {
+        return None;
+    }
+    let id = if source == 0x3010 { x } else { y };
+    Some((id, vec![(source, true, value)]))
 }
 
 static NUMPAD: AtomicU8 = AtomicU8::new(0);
@@ -2577,6 +2635,7 @@ pub fn camera_key_poll() {
 }
 
 const PICKUP: u32 = joaat("INPUT_PICKUP");
+const SCAN_TARGET: u32 = 0x113b_9618;
 const STUDY: u32 = joaat("INPUT_INTERACT_LOCKON_STUDY_BINOCULARS");
 const BINOCULARS: u32 = 0x9b1c_613c;
 static STUDY_ALLOWED: AtomicBool = AtomicBool::new(false);
@@ -2638,8 +2697,24 @@ fn available_interactions() -> impl Iterator<Item = Interaction> {
     interactions(STUDY_ALLOWED.load(Relaxed)).filter(move |_| !route.menu && !route.wheel && !route.vehicle)
 }
 
+// The scanner can keep the plain RB picture even when Cover Aim last asked for it.
+// Only the usable target row owns that button. It is a phone menu, so the usual
+// on-foot weapon check for studying an animal does not apply.
+fn scan_button(row: DrawnPrompt) -> Option<u32> {
+    if row.live && row.usable && row.action == SCAN_TARGET
+        && crate::prompts::pad_source_of_picture(row.picture as i32) == Some((STUDY_ANIMAL.button, 0, 0))
+    {
+        Some(STUDY_ANIMAL.button)
+    } else {
+        None
+    }
+}
+
 pub(crate) fn interaction_picture_key(picture: u32) -> Option<u32> {
     let (button, 0, 0) = crate::prompts::pad_source_of_picture(picture as i32)? else { return None };
+    if button == STUDY_ANIMAL.button && drawn_prompts()?.any(|p| p.picture == picture && scan_button(p).is_some()) {
+        return own_key(STUDY);
+    }
     let interaction = available_interactions().find(|i| i.button == button)?;
     let action = find_action(interaction.action);
     let offered = interaction.picture(drawn_prompts()?, picture, || action_active(action) && exclusive::now(action));
@@ -2655,6 +2730,12 @@ fn release_lost_interactions(deep: &[DeepPress], held: &mut Vec<HeldKey>, mut se
 }
 
 fn interaction_button(key: u32) -> Option<u32> {
+    if key_drives(key, STUDY)
+        && let Some(button) = drawn_prompts()?.find_map(scan_button)
+        && pad_ready("interaction")
+    {
+        return Some(button);
+    }
     available_interactions().find_map(|i| {
         if !key_drives(key, i.action) {
             return None;
@@ -2722,6 +2803,19 @@ fn prompt_source(prompt: KeyPrompt) -> Option<u32> {
     prompt.source.filter(|s| (0x3000..=0x300d).contains(s))
 }
 
+/// A key bound to the prompt can hold its button even while the key has
+/// other actions. A greyed prompt never takes a button.
+fn prompt_hold(
+    prompt: Option<KeyPrompt>,
+    drives: impl FnOnce(u32) -> bool,
+    busy: impl FnOnce() -> bool,
+) -> (Option<u32>, bool) {
+    let Some(prompt) = prompt.filter(|p| p.usable) else { return (None, false) };
+    let source = prompt_source(prompt);
+    let blocked = source.is_some() && !prompt.borrowed.or(prompt.action).is_some_and(drives) && busy();
+    (source.filter(|_| !blocked), blocked)
+}
+
 /// A key of the binds pressed or released while a prompt shows it: the prompt's button is held for
 /// as long as the key is, so the key shown does what the prompt says, as the button would. Esc does
 /// it always (its pause gives way, `RICO_ESC_PROMPT`); another key only while none of its own
@@ -2732,13 +2826,9 @@ fn prompt_button(me: Relay, key: u32, prompt: Option<KeyPrompt>, gave_way: bool)
     } else if prompt.is_none() {
         return;
     }
-    // A greyed-out prompt's button does nothing on the pad either: the key does nothing there.
-    let wanted = prompt.filter(|p| p.usable).and_then(prompt_source);
-    // A key the binds give the prompt's action does that action; its other actions being on does not
-    // keep it off the prompt's button. Another key only takes the button while none of its own is on.
-    let drives_it = prompt.and_then(|p| p.action).is_some_and(|id| key_drives(key, id));
-    let busy = key != ESC && !drives_it && !gave_way && wanted.is_some() && key_busy(key, &[]);
-    let source = wanted.filter(|_| !busy);
+    let (source, busy) = prompt_hold(prompt, |id| key_drives(key, id), || {
+        key != ESC && !gave_way && key_busy(key, &[])
+    });
     if let Some(prompt) = prompt {
         controls::prompted(prompt.action, prompt.source, busy);
     }
@@ -2992,24 +3082,54 @@ fn is_stick(source: u32) -> bool {
     matches!(source, 0x3010..=0x3013)
 }
 
+const PITCH_UP: u32 = joaat("INPUT_VEH_FLY_PITCH_UP_ONLY");
+const PITCH_DOWN: u32 = joaat("INPUT_VEH_FLY_PITCH_DOWN_ONLY");
+
+// The remote drone exposes only whole flight axes. Its throttle already takes W/S.
+fn drone_axes<I: Iterator<Item = u32>>(route: Capture, actions: impl Fn(u32) -> I) -> bool {
+    route.scripted()
+        && actions(0x3011).eq([joaat("INPUT_VEH_FLY_PITCH_UD")])
+        && actions(0x3010).eq([joaat("INPUT_VEH_FLY_ROLL_LR")])
+}
+
+fn pitch_value(ids: &[u32]) -> Option<f32> {
+    ids.iter().find_map(|&id| match id {
+        PITCH_UP => Some(1.0),
+        PITCH_DOWN => Some(-1.0),
+        _ => None,
+    })
+}
+
 fn key_stick(vk: u32) -> Option<(u32, bool, f32)> {
     if base() == 0 || matches!(real_key(vk), 0x81 | 0x82) {
         return None;
     }
-    profile().actions(vk).iter().find_map(|&id| {
+    let ids = profile().actions(vk);
+    ids.iter().find_map(|&id| {
         let (_, sources) = resolve_active_sources(&[id])?;
         match sources[..] {
             [stick] if is_stick(stick.0) => Some(stick),
             _ => None,
         }
+    }).or_else(|| {
+        let value = pitch_value(ids)?;
+        drone_axes(capture(), active_actions).then_some((0x3011, true, value))
     })
 }
 
-/// In a vehicle, the keys that hold a left-stick axis now through their stick lines (the forklift's
+/// In a vehicle or remote flight, the keys holding a left-stick axis (the forklift's
 /// forks, a plane's pitch: Shift and Ctrl on the stick's Y), as (the key pushing it negative, the key
 /// pushing it positive). Elsewhere, or for another source: none.
 pub(crate) fn vehicle_stick_keys(code: u32) -> (Option<u32>, Option<u32>) {
-    if base() == 0 || !capture().vehicle || !is_left_stick(code) {
+    if base() == 0 || !is_left_stick(code) {
+        return (None, None);
+    }
+    let route = capture();
+    if !route.vehicle {
+        if code == 0x3011 && drone_axes(route, active_actions) {
+            let key = |id| profile().keys(id).first().copied();
+            return (key(PITCH_DOWN), key(PITCH_UP));
+        }
         return (None, None);
     }
     let candidates = source_actions(code);
@@ -3402,7 +3522,7 @@ fn native_key(me: Relay, key: u32, kind: u32, route: Capture) {
                 open_wheel(key, RADIO_HOLD + Duration::from_millis(160), false);
                 return;
             }
-            let Some((id, sources)) = line.press(in_menu) else {
+            let Some((id, sources)) = line.press(route) else {
                 return;
             };
             if WHEEL_ACTIONS.contains(&id) && wheel_key_opens() {
@@ -3584,7 +3704,7 @@ fn holds_home_button(key: u32, from: &[u32], actions: &[u32]) -> bool {
         })
 }
 
-fn retranslate_held(in_menu: bool) {
+fn retranslate_held(route: Capture) {
     if relay_target().is_none() {
         return;
     }
@@ -3603,7 +3723,7 @@ fn retranslate_held(in_menu: bool) {
         };
         // As the press sent it: an axis the native keys negate for this key ("-ACTION") pushed the
         // other way. Unsigned, A held on the excavator's turn was re-sent pushing right.
-        let Some((id, new_sources)) = line.press(in_menu) else {
+        let Some((id, new_sources)) = line.press(route) else {
             continue;
         };
         let old_sources: Sources = held.iter().filter(|h| h.key == key).map(|h| (h.source, h.axis, h.value)).collect();
@@ -3617,7 +3737,7 @@ fn retranslate_held(in_menu: bool) {
         }
         let from: Vec<u32> = old_sources.iter().map(|s| s.0).collect();
         let to: Vec<u32> = new_sources.iter().map(|s| s.0).collect();
-        if holds_home_button(key, &from, &line.actions(in_menu)) || !moves.may_move(key, &from, &to, Instant::now()) {
+        if holds_home_button(key, &from, &line.actions(route.menu)) || !moves.may_move(key, &from, &to, Instant::now()) {
             continue;
         }
         tracing::info!(target: "keyboard_events", key = format_args!("{key:#x}"), from = ?from.iter().map(|s| format!("{s:#x}")).collect::<Vec<_>>(), to = ?to.iter().map(|s| format!("{s:#x}")).collect::<Vec<_>>(), action = format_args!("{id:#010x}"), bounced = moves.bounced.iter().any(|(k, _)| *k == key), "held key re-sent: its line's active action changed");
@@ -3626,7 +3746,7 @@ fn retranslate_held(in_menu: bool) {
     }
 }
 
-fn press_again(veh: bool) {
+fn press_again(route: Capture) {
     if SETTINGS_MENU_OPEN.load(Relaxed) || relay_target().is_none() {
         return;
     }
@@ -3642,10 +3762,10 @@ fn press_again(veh: bool) {
         if matches!(line.play.first(), Some(&WALK_TOGGLE | &WALK_HOLD)) {
             continue;
         }
-        let Some((id, sources)) = line.press(false) else {
+        let Some((id, sources)) = line.press(route) else {
             continue;
         };
-        if WHEEL_ACTIONS.contains(&id) || (is_radio(id) && veh) {
+        if WHEEL_ACTIONS.contains(&id) || (is_radio(id) && route.vehicle) {
             continue;
         }
         apply_press_many(&mut held, key, &sources, queue);
@@ -3876,6 +3996,11 @@ fn log_unseen_right_stick(bound: &[u32], look: bool) {
     );
 }
 
+// The cue stays active for aiming too. Only placement draws the left stick to reposition the ball.
+fn cue_placement_prompt(row: DrawnPrompt) -> bool {
+    row.live && row.usable && row.action == 0x8758_867d && row.picture == 17
+}
+
 // The fishing axes are active even before casting. Only the live Lure Fish
 // prompt asks for a circle while the grip and camera look are still active.
 fn lure_stick(bound: &[u32], mut prompts: impl Iterator<Item = DrawnPrompt>) -> bool {
@@ -3925,7 +4050,7 @@ fn watch_menus() {
         if actions.find(PLAY_ACTION) == 0 {
             report_phase(false, false, false);
             bend_latched = false;
-            let _ = Capture { lure: false, trigger_minigame: false, script_stick: false, ..start }
+            let _ = Capture { cue_placement: false, lure: false, trigger_minigame: false, script_stick: false, ..start }
                 .publish(start);
             continue;
         }
@@ -3973,6 +4098,8 @@ fn watch_menus() {
         let gym = !menu && !wheel && typing_screen(walking, SCRIPT_TRIGGERS.into_iter().all(on), pad_first());
         next.tabs = tabs;
         next.cue = sticks && bound.contains(&CUE_AIM);
+        next.cue_placement = next.cue && next.scripted()
+            && drawn_prompts().is_some_and(|mut rows| rows.any(cue_placement_prompt));
         next.rotate = rotate;
         next.gym = gym;
         next.preview = menu && !map && !next.free_move && !wheel && screen::shop_preview();
@@ -4012,7 +4139,7 @@ fn watch_menus() {
             release_all_held(false);
             *lock(&TAP_LEVEL) = (0.0, None);
             if !minigame && !menu {
-                press_again(veh);
+                press_again(next);
             }
         }
         if start.map != map {
@@ -4040,7 +4167,7 @@ fn watch_menus() {
                 release_all_held_into_menu();
             } else if !wheel {
                 release_all_held(false);
-                press_again(veh);
+                press_again(next);
             }
         } else if veh != start.vehicle {
             if veh {
@@ -4048,13 +4175,13 @@ fn watch_menus() {
             } else {
                 *lock(&STEER_RAMP) = SteerRamp::IDLE;
             }
-            retranslate_held(menu);
+            retranslate_held(next);
         } else if !menu && !wheel && !veh && !minigame {
             // On foot a held key follows its line: an action that comes on while the key is down
             // (walking, a few seconds after a save loads) takes the key from the one it went to.
             retranslate_tick += 1;
             if retranslate_tick.is_multiple_of(5) {
-                retranslate_held(false);
+                retranslate_held(next);
             }
         }
         if listen {
@@ -4810,7 +4937,7 @@ mod tests {
         let melee = 0x1111;
         let stash = 0x2222;
         let own = |id| id == melee;
-        let prompt = |action, usable, source| Some(KeyPrompt { action: Some(action), source: Some(source), usable });
+        let prompt = |action, usable, source| Some(KeyPrompt { action: Some(action), borrowed: None, source: Some(source), usable });
         assert!(gives_way(prompt(stash, true, 0x3002), own), "F at a stash: the stash's button, no swing");
         assert!(!gives_way(prompt(melee, true, 0x3002), own), "a melee prompt is the own input's");
         assert!(!gives_way(prompt(stash, false, 0x3002), own), "greyed out: the key is the key");
@@ -4884,6 +5011,20 @@ mod tests {
     }
 
     #[test]
+    fn cue_placement_needs_the_live_reposition_prompt() {
+        for (action, picture, live, usable, expected) in [
+            (0x8758_867d, 17, true, true, true),
+            (0x8758_867d, 17, false, true, false),
+            (0x8758_867d, 17, true, false, false),
+            (0x8758_867d, 29, true, true, false),
+            (0x76a2_73f9, 17, true, true, false),
+        ] {
+            let row = DrawnPrompt { action, picture, live, usable };
+            assert_eq!(cue_placement_prompt(row), expected);
+        }
+    }
+
+    #[test]
     fn only_a_live_lure_prompt_with_both_fishing_axes_takes_the_mouse() {
         let cast = [0x4fd4_e558, 0x95f2_f193, 0xa987_235f, 0xd204_7988];
         let lure = || DrawnPrompt { picture: 29, action: 0x2d1c_8549, live: true, usable: true };
@@ -4913,17 +5054,21 @@ mod tests {
 
     #[test]
     fn the_seat_conditions_follow_the_seat_and_vehicle_read() {
-        for (in_vehicle, driver, aircraft, expect) in [
-            (true, true, false, [true, false, false]),
-            (true, false, true, [false, true, true]),
-            // On foot: no seat, and no aircraft whatever the last vehicle was.
-            (false, true, true, [false, false, false]),
+        for (in_vehicle, driver, aircraft, fitted, forward, expect) in [
+            (true, true, false, false, true, [true, false, false, false]),
+            (true, true, false, true, false, [true, false, false, false]),
+            (true, true, false, true, true, [true, false, false, true]),
+            (true, false, false, true, true, [false, true, false, false]),
+            (true, false, true, false, false, [false, true, true, false]),
+            (true, true, true, true, true, [true, false, true, false]),
+            (false, true, true, true, true, [false, false, false, false]),
         ] {
-            let seat = seat_of(in_vehicle, driver);
-            let got = [DRIVER_ID, PASSENGER_ID, AIRCRAFT_ID].map(|id| seat_condition(id, seat, aircraft));
-            assert_eq!(got, expect.map(Some), "in_vehicle={in_vehicle} driver={driver} aircraft={aircraft}");
+            let state = vehicle_state(in_vehicle, driver, aircraft, fitted);
+            let got = [DRIVER_ID, PASSENGER_ID, AIRCRAFT_ID, NITROUS_ID]
+                .map(|id| seat_condition(id, state, || forward));
+            assert_eq!(got, expect.map(Some), "state={state} forward={forward}");
         }
-        assert_eq!(seat_condition(AIMING_ID, SEAT_DRIVER, false), None, "not a seat condition");
+        assert_eq!(seat_condition(AIMING_ID, SEAT_DRIVER, || false), None, "not a seat condition");
     }
 
     #[test]
@@ -5364,6 +5509,50 @@ mod tests {
     }
 
     #[test]
+    fn remote_flight_uses_the_pitch_binds_only_on_the_isolated_flight_axes() {
+        let remote = Capture { valid: true, ..Capture::default() };
+        let axes = |code| match code {
+            0x3010 => vec![joaat("INPUT_VEH_FLY_ROLL_LR")],
+            0x3011 => vec![joaat("INPUT_VEH_FLY_PITCH_UD")],
+            _ => vec![],
+        }.into_iter();
+        assert!(drone_axes(remote, axes));
+        assert!(!drone_axes(Capture { menu: true, ..remote }, axes));
+        assert!(!drone_axes(Capture { vehicle: true, ..remote }, axes));
+        assert!(!drone_axes(remote, |code| axes(code).chain([joaat("INPUT_MOVE_UD")])));
+        assert!(!drone_axes(remote, |code| axes(code).filter(move |_| code != 0x3010)));
+
+        let keys = parse_key_binds_file(DEFAULT_KEY_BINDS, &[]);
+        assert_eq!(pitch_value(keys.actions(0xa0)), Some(1.0));
+        assert_eq!(pitch_value(keys.actions(0xa2)), Some(-1.0));
+        assert_eq!(pitch_value(keys.actions(0x57)), None);
+        assert_eq!(pitch_value(keys.actions(0x53)), None);
+        let custom = parse_key_binds_file("INPUT_VEH_FLY_PITCH_UP_ONLY = K", &[]);
+        assert_eq!(pitch_value(custom.actions(0x4b)), Some(1.0));
+        assert_eq!(pitch_value(custom.actions(0xa0)), None);
+    }
+
+    #[test]
+    fn scripted_menu_axes_take_both_shoulders_only_outside_navigation() {
+        let route = Capture { valid: true, ..Capture::default() };
+        let actions = |code| match code {
+            0x3010 => [0xf431d57a],
+            0x3011 => [0x226eb1ef],
+            _ => unreachable!(),
+        }.into_iter();
+        for (axis, value, id) in [
+            (0x3010, -1.0, 0xf431d57a),
+            (0x3010, 1.0, 0xf431d57a),
+            (0x3011, -1.0, 0x226eb1ef),
+        ] {
+            let stick = Some((axis, value));
+            assert_eq!(scripted_move(route, stick, actions), Some((id, vec![(axis, true, value)])));
+            assert_eq!(scripted_move(Capture { menu: true, ..route }, stick, actions), None);
+            assert_eq!(scripted_move(route, stick, |code| actions(code).chain([0x1f8eef84])), None);
+        }
+    }
+
+    #[test]
     fn a_scripted_screen_takes_the_stick_before_the_dpad() {
         // W's line: the script's d-pad up first, then the stick's Y (the borescope's push / pull).
         let found = [(0usize, 0x3000u32), (1, 0x3011)];
@@ -5644,6 +5833,45 @@ mod tests {
     }
 
     #[test]
+    fn only_a_live_phone_target_can_take_the_plain_shoulder_picture() {
+        let scan = 0x113b_9618;
+        for (picture, action, live, usable, expected) in [
+            (36, scan, true, true, Some(0x300b)),
+            (36, scan, false, true, None),
+            (36, scan, true, false, None),
+            (34, scan, true, true, None),
+            (143, scan, true, true, None),
+            (36, 0x16f0_c00f, true, true, None),
+            (36, 0xb3f3_88bc, true, false, None),
+        ] {
+            assert_eq!(scan_button(DrawnPrompt { picture, action, live, usable }), expected);
+        }
+    }
+
+    #[test]
+    fn the_phone_scan_borrows_only_the_study_binding() {
+        let scan = 0x113b_9618;
+        let study = 0xb3f3_88bc;
+        let rb = Some(0x300b);
+        let other = joaat("INPUT_COVER_AIM");
+        for (row, usable, direct, picture, button, bound, sent) in [
+            (scan, true, None, study, rb, study, rb),
+            (scan, false, None, study, rb, study, None),
+            (scan, true, None, study, rb, other, None),
+            (scan, true, None, study, Some(0x300d), scan, None),
+            (scan, true, None, other, rb, scan, None),
+            (other, true, None, study, rb, other, None),
+            (0x7f8d_09b8, true, Some(0x3007), study, rb, study, None),
+            (other, true, None, other, rb, other, rb),
+            (scan, true, Some(0x3008), study, rb, scan, Some(0x3008)),
+        ] {
+            let prompt = resolve_prompt(row, usable, direct, || Some((picture, button)));
+            let (held, _) = prompt_hold(Some(prompt), |id| id == bound, || true);
+            assert_eq!((prompt.action, held), (Some(row), sent), "{row:x} {picture:x}");
+        }
+    }
+
+    #[test]
     fn study_requires_its_own_usable_shoulder_prompt() {
         let generic = 0x76a2_73f9;
         for (picture, action, usable, exclusive, want) in [
@@ -5754,7 +5982,7 @@ mod tests {
         let back = joaat("INPUT_GAME_MENU_CANCEL");
         let exit = joaat("INPUT_CURSOR_CANCEL_HOLD");
         let pause = joaat("INPUT_FRONTEND_PAUSE");
-        let p = |action: Option<u32>, source: Option<u32>| KeyPrompt { action, source, usable: true };
+        let p = |action: Option<u32>, source: Option<u32>| KeyPrompt { action, borrowed: None, source, usable: true };
         let cases = [
             ("action Esc does: its button too", p(Some(back), Some(0x3005)), true, Some(0x3005)),
             ("action Esc misses: its button", p(Some(exit), Some(0x3005)), true, Some(0x3005)),

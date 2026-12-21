@@ -518,12 +518,18 @@ component QuickSettingsPicker inherits Pressable {
         key-pressed(event) => { if event.text == Key.Escape { gone.running = false; root.leaving = false; if Ink.active-popup == root.popup-token { Ink.active-popup = 0; } menu.close(); return accept; } reject }
         TouchArea { clicked => { root.leave(); } }
         MenuCard {
-            width: 316px; height: self.preferred-height;
+            // It ends above the window's bottom edge; with more displays and cards than fit, it scrolls.
+            width: 316px; height: min(body.preferred-height, max(120px, Ink.window-height - self.y - Ink.space-4));
             // On whole pixels: its fade draws it on a layer that snaps to them, so it would shift a hair as it ends.
             x: round((root.absolute-position.x + (root.width - self.width) / 2) / 1px) * 1px; y: round((root.absolute-position.y + root.height + Ink.space-2) / 1px) * 1px;
             grow-x: self.width / 2; grow-y: 0px; leaving: root.leaving;
             TouchArea {}
-            VerticalLayout {
+            scroll := ScrollView {
+            width: parent.width; height: parent.height;
+            content-width: self.visible-width;
+            body := VerticalLayout {
+                // Its own width, not the content's: the console switch sizes itself from it.
+                width: scroll.visible-width;
                 padding: Ink.space-2; spacing: Ink.space-2;
                 // 1. Output display
                 VerticalLayout {
@@ -561,6 +567,7 @@ component QuickSettingsPicker inherits Pressable {
                         picked(index) => { App.select-console(index); }
                     }
                 }
+            }
             }
         }
         }
@@ -605,7 +612,7 @@ component ProfileSwitcher inherits Pressable {
         // Backing out closes it at once, so the next key already reaches the page.
         key-pressed(event) => { if event.text == Key.Escape { gone.running = false; root.leaving = false; if Ink.active-popup == root.popup-token { Ink.active-popup = 0; } menu.close(); return accept; } reject }
         TouchArea { clicked => { root.leave(); } }
-        MenuCard {
+        card := MenuCard {
             width: 280px; height: self.preferred-height;
             // On whole pixels: its fade draws it on a layer that snaps to them, so it would shift a hair as it ends.
             x: round(root.absolute-position.x / 1px) * 1px; y: round((root.absolute-position.y + root.height + Ink.space-2) / 1px) * 1px;
@@ -614,10 +621,13 @@ component ProfileSwitcher inherits Pressable {
             VerticalLayout {
                 padding: Ink.space-1 + 2px; spacing: 2px;
                 HorizontalLayout { padding-left: Ink.space-3; height: 30px; Text { text: "Profiles"; color: Ink.muted; font-size: Ink.caption-size; font-weight: Ink.medium; vertical-alignment: center; } }
-                // At most seven at a time; more profiles scroll, so the popup never runs past the window.
+                // At most seven at a time, fewer when the window has no room; more profiles scroll, so the popup never
+                // runs past the window. What is around the list: the padding, the title, the line and Manage profiles.
                 ScrollView {
-                    height: min(App.profiles.length, 7) * 42px - 2px;
+                    property <length> around: (Ink.space-1 + 2px) * 2 + 30px + 2px * 3 + 1px + 40px;
+                    height: min(min(App.profiles.length, 7) * 42px - 2px, max(40px, Ink.window-height - card.y - Ink.space-4 - self.around));
                     content-width: self.visible-width;
+                    accessible-role: list;
                     VerticalLayout {
                         spacing: 2px; alignment: start;
                         for p[i] in App.profiles: Pressable {
@@ -2218,14 +2228,25 @@ component SettingsPage inherits Rectangle {
                                             VerticalLayout {
                                                 padding: Ink.space-1 + 2px; spacing: 2px;
                                                 HorizontalLayout { padding-left: Ink.space-3; height: 30px; Text { text: "Opens to"; color: Ink.muted; font-size: Ink.caption-size; font-weight: Ink.medium; vertical-alignment: center; } }
-                                                for p[i] in App.profiles: Pressable {
-                                                    height: 40px;
-                                                    accessible-role: AccessibleRole.button; accessible-label: p.name;
-                                                    activate => { open-to.close(); App.add-to-steam(false, i); }
-                                                    HorizontalLayout {
-                                                        padding-left: Ink.space-3; padding-right: Ink.space-3; spacing: Ink.space-3;
-                                                        VerticalLayout { alignment: center; Dot { colour: p.colour; } }
-                                                        Text { text: p.name; color: Ink.text; font-size: Ink.label-size; font-weight: p.active ? Ink.semibold : Ink.regular; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
+                                                // At most seven at a time, fewer when the window has no room below; more profiles scroll.
+                                                ScrollView {
+                                                    property <length> around: (Ink.space-1 + 2px) * 2 + 30px + 2px;
+                                                    property <length> room: Ink.window-height - launcher.absolute-position.y - launcher.height - Ink.space-1 - Ink.space-4 - self.around;
+                                                    height: min(min(App.profiles.length, 7) * 42px - 2px, max(40px, self.room));
+                                                    content-width: self.visible-width;
+                                                    accessible-role: list;
+                                                    VerticalLayout {
+                                                        spacing: 2px; alignment: start;
+                                                        for p[i] in App.profiles: Pressable {
+                                                            height: 40px;
+                                                            accessible-role: AccessibleRole.button; accessible-label: p.name;
+                                                            activate => { open-to.close(); App.add-to-steam(false, i); }
+                                                            HorizontalLayout {
+                                                                padding-left: Ink.space-3; padding-right: Ink.space-3; spacing: Ink.space-3;
+                                                                VerticalLayout { alignment: center; Dot { colour: p.colour; } }
+                                                                Text { text: p.name; color: Ink.text; font-size: Ink.label-size; font-weight: p.active ? Ink.semibold : Ink.regular; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
+                                                            }
+                                                        }
                                                     }
                                                 }
                                             }

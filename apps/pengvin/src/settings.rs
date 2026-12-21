@@ -233,7 +233,7 @@ pengvin_core::section! {
         #[help = "Spaces generated frames across display refreshes."]
         pub refresh_slots: bool = false,
         #[title = "Frame rate limit"]
-        #[help = "Caps FPS. Lower saves power and heat."]
+        #[help = "Caps gameplay FPS while pause, map and settings menus use the display refresh rate."]
         pub frame_interval: Interval = Interval::Ms(10.0),
         #[title = "Low latency"]
         #[help = "GPU Wait can reduce input lag at the cost of frame rate."]

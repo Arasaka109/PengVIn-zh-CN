@@ -189,6 +189,8 @@ pub fn resolve_output(data_dir: &Path, fsr_files: bool, shared: bool, scaling: r
 }
 
 pub fn install_graphics(image_base: usize) {
+    // Observe native menus for pacing even when PengVIn's custom page is disabled.
+    menu::install_page_hooks(image_base);
     // Without the page, config.toml's values still reach the title's settings.
     config::seed();
     if crate::run::console::enabled() || config::small_objects_scale() != 1.0 || config::title_gi_off() || config::overrides() != 0 {

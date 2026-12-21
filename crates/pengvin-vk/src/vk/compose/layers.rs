@@ -30,7 +30,7 @@ impl Over<'_> {
         }
     }
 
-    pub(super) fn cached_view(&self) -> Option<VkImageView> {
+    pub(crate) fn cached_view(&self) -> Option<VkImageView> {
         Some(self.cached.as_ref()?.view)
     }
 
@@ -179,17 +179,43 @@ impl Composer {
         remaining: f32,
     ) -> Option<u64> {
         let layer = over.cached.as_ref()?;
+        self.record_layer_into(cmd, (layer.image, layer.view), extent, over, overlays, remaining)
+    }
+
+    pub(crate) fn record_phase_layer(
+        &self,
+        cmd: VkCommandBuffer,
+        extent: VkExtent2D,
+        over: &Over,
+        overlays: Overlays<'_>,
+        remaining: f32,
+        index: usize,
+    ) -> Option<VkImageView> {
+        let target = self.phase_layer(index, extent)?;
+        self.record_layer_into(cmd, target, extent, over, overlays, remaining);
+        Some(target.1)
+    }
+
+    fn record_layer_into(
+        &self,
+        cmd: VkCommandBuffer,
+        (image, view): (VkImage, VkImageView),
+        extent: VkExtent2D,
+        over: &Over,
+        overlays: Overlays<'_>,
+        remaining: f32,
+    ) -> Option<u64> {
         let onto = usize::from(self.output == Output::Hdr10);
         self.barrier(
             cmd,
             Some(&WRITTEN),
-            &[transition(layer.image, DISCARD, DRAWN)],
+            &[transition(image, DISCARD, DRAWN)],
         );
-        self.begin_clearing(cmd, layer.view, extent, VK_ATTACHMENT_LOAD_OP_CLEAR, 0.0);
+        self.begin_clearing(cmd, view, extent, VK_ATTACHMENT_LOAD_OP_CLEAR, 0.0);
         self.draw_over(cmd, onto, over, remaining);
         let elapsed = self.draw_overlays(cmd, onto, extent, overlays);
         unsafe { (self.ctx.dev.cmd_end_rendering)(cmd) };
-        self.barrier(cmd, None, &[transition(layer.image, DRAWN, SAMPLED)]);
+        self.barrier(cmd, None, &[transition(image, DRAWN, SAMPLED)]);
         elapsed.hud.map(|hud| hud + elapsed.banners)
     }
 

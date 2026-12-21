@@ -243,13 +243,24 @@ impl GpuRetiler {
         })?;
         let buf = self.flips[pattern.slot()].get_or_try_init(|| {
             let table = split_flips(pattern.axes().as_flattened());
-            let buf = self.ctx.create_shared_buffer(
-                size_of_val(&table) as u64,
-                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                true,
-            )?;
-            unsafe { std::ptr::copy_nonoverlapping(table.as_ptr().cast::<u8>(), buf.mapped, size_of_val(&table)) };
+            let bytes = size_of_val(&table) as u64;
+            let host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+            let local = host | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+            let buf = self
+                .ctx
+                .find_memory_type(u32::MAX, local, 0)
+                .filter(|&kind| self.ctx.device_local_fits(kind, bytes))
+                .and_then(|kind| {
+                    self.ctx
+                        .create_shared_buffer_in(bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, local, true, 1u32 << kind)
+                        .ok()
+                        .filter(|b| !b.mapped.is_null())
+                })
+                .map_or_else(
+                    || self.ctx.create_shared_buffer(bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, host, true),
+                    Ok,
+                )?;
+            unsafe { std::ptr::copy_nonoverlapping(table.as_ptr().cast::<u8>(), buf.mapped, bytes as usize) };
             Ok::<_, VkError>(buf)
         })?;
         Ok(buf.device_address)

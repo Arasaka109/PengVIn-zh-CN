@@ -132,22 +132,37 @@ void main() {
 #endif
     } else {
         uint ty = y + tail_y;
-        uint flip = pc.block_xor ^ axis(2, ty);
+        uint flip = pc.block_xor;
 #ifndef MULTI
         flip ^= axis(4, z);
 #endif
+        flip ^= axis(2, ty);
         Row row = Row(base, (ty >> height_bits) * pitch, width_bits, block_bits, flip);
         uint tx = x + tail_x;
-        a = tiled(row, tx);
 #ifdef STRIP
-        b = tiled(row, tx + 1u);
-        c = tiled(row, tx + 2u);
-        d = tiled(row, tx + 3u);
+        if ((tail_x & 3u) == 0u && width_bits >= 2u) {
+            uint64_t blk = row.base + (uint64_t(row.blocks + (tx >> width_bits)) << block_bits);
+            uint off0 = flip ^ axis(0, tx);
+            uint f1 = pc.flips.v[1];
+            uint f2 = pc.flips.v[2];
+            uint f3 = pc.flips.v[3];
+            a = blk + off0;
+            b = blk + (off0 ^ f1);
+            c = blk + (off0 ^ f2);
+            d = blk + (off0 ^ f3);
+        } else {
+            a = tiled(row, tx);
+            b = tiled(row, tx + 1u);
+            c = tiled(row, tx + 2u);
+            d = tiled(row, tx + 3u);
+        }
+#else
+        a = tiled(row, tx);
 #endif
     }
 
-    uvec4 value = load_texel(a);
 #ifdef MULTI
+    uvec4 value = load_texel(a);
     ivec2 at = ivec2(x, y);
     switch (slot) {
         case 0: imageStore(targets[0], at, value); break;
@@ -159,19 +174,95 @@ void main() {
     }
 #elif defined(STRIP)
     if (full) {
-        uvec4 second = load_texel(b);
-        uvec4 third = load_texel(c);
-        uvec4 fourth = load_texel(d);
-        store(x, value);
+#if BYTES == 1
+        if (b == a + 1ul && c == a + 2ul && d == a + 3ul && (uint(a) & 3u) == 0u) {
+            uint w = Words(a).v[0];
+            store(x,      uvec4(w & 0xffu, 0, 0, 0));
+            store(x + 1u, uvec4((w >> 8u) & 0xffu, 0, 0, 0));
+            store(x + 2u, uvec4((w >> 16u) & 0xffu, 0, 0, 0));
+            store(x + 3u, uvec4(w >> 24u, 0, 0, 0));
+        } else {
+            uvec4 first  = load_texel(a);
+            uvec4 second = load_texel(b);
+            uvec4 third  = load_texel(c);
+            uvec4 fourth = load_texel(d);
+            store(x, first);
+            store(x + 1u, second);
+            store(x + 2u, third);
+            store(x + 3u, fourth);
+        }
+#elif BYTES == 2
+        if (b == a + 2ul && c == a + 4ul && d == a + 6ul && (uint(a) & 7u) == 0u) {
+            uvec2 p = Pair(a).v;
+            store(x,      uvec4(p.x & 0xffffu, 0, 0, 0));
+            store(x + 1u, uvec4(p.x >> 16u, 0, 0, 0));
+            store(x + 2u, uvec4(p.y & 0xffffu, 0, 0, 0));
+            store(x + 3u, uvec4(p.y >> 16u, 0, 0, 0));
+        } else {
+            uvec4 first  = load_texel(a);
+            uvec4 second = load_texel(b);
+            uvec4 third  = load_texel(c);
+            uvec4 fourth = load_texel(d);
+            store(x, first);
+            store(x + 1u, second);
+            store(x + 2u, third);
+            store(x + 3u, fourth);
+        }
+#elif BYTES == 4
+        if (b == a + 4ul && c == a + 8ul && d == a + 12ul && (uint(a) & 15u) == 0u) {
+            uvec4 q = Quad(a).v;
+            store(x,      uvec4(q.x, 0, 0, 0));
+            store(x + 1u, uvec4(q.y, 0, 0, 0));
+            store(x + 2u, uvec4(q.z, 0, 0, 0));
+            store(x + 3u, uvec4(q.w, 0, 0, 0));
+        } else {
+            uvec4 first  = load_texel(a);
+            uvec4 second = load_texel(b);
+            uvec4 third  = load_texel(c);
+            uvec4 fourth = load_texel(d);
+            store(x, first);
+            store(x + 1u, second);
+            store(x + 2u, third);
+            store(x + 3u, fourth);
+        }
+#elif BYTES == 8
+        uvec4 first, second, third, fourth;
+        if (b == a + 8ul && (uint(a) & 15u) == 0u) {
+            uvec4 q0 = Quad(a).v;
+            first = uvec4(q0.xy, 0, 0);
+            second = uvec4(q0.zw, 0, 0);
+        } else {
+            first = load_texel(a);
+            second = load_texel(b);
+        }
+        if (d == c + 8ul && (uint(c) & 15u) == 0u) {
+            uvec4 q1 = Quad(c).v;
+            third = uvec4(q1.xy, 0, 0);
+            fourth = uvec4(q1.zw, 0, 0);
+        } else {
+            third = load_texel(c);
+            fourth = load_texel(d);
+        }
+        store(x, first);
         store(x + 1u, second);
         store(x + 2u, third);
         store(x + 3u, fourth);
+#else
+        uvec4 first  = load_texel(a);
+        uvec4 second = load_texel(b);
+        uvec4 third  = load_texel(c);
+        uvec4 fourth = load_texel(d);
+        store(x, first);
+        store(x + 1u, second);
+        store(x + 2u, third);
+        store(x + 3u, fourth);
+#endif
     } else {
-        store(x, value);
+        store(x, load_texel(a));
         if (x + 1u < pc.width) store(x + 1u, load_texel(b));
         if (x + 2u < pc.width) store(x + 2u, load_texel(c));
     }
 #else
-    store(x, value);
+    store(x, load_texel(a));
 #endif
 }

@@ -806,7 +806,19 @@ pub(super) fn running_generation() -> (i32, usize) {
 }
 
 pub fn generation_note(selected: i32, multiplier: i32) -> Option<String> {
-    let (backend, shown) = running_generation();
+    use pengvin_gpu::vk::dlssg;
+    let paused = if pengvin_gpu::pacing::policy().menu_open() {
+        dlssg::paused_provider().map(|mode| generation_backend(mode, false))
+    } else {
+        None
+    };
+    generation_note_for(selected, multiplier, paused, running_generation())
+}
+
+fn generation_note_for(selected: i32, multiplier: i32, paused: Option<i32>, (backend, shown): (i32, usize)) -> Option<String> {
+    if paused == Some(selected) {
+        return Some("Frame generation is paused here.".to_owned());
+    }
     if backend == selected && (backend < 2 || shown == multiplier as usize + 2) {
         return None;
     }
@@ -1467,6 +1479,18 @@ pub fn summary() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_selected_resumable_provider_gets_the_pause_note() {
+        let off = (FrameGeneration::Off as i32, 0);
+        for selected in [FrameGeneration::Lite as i32, FrameGeneration::Full as i32] {
+            let failed = generation_note_for(selected, 0, None, off).expect("report the inactive provider");
+            let paused = generation_note_for(selected, 0, Some(selected), off).expect("report the temporary pause");
+            assert_ne!(failed, paused);
+            assert_eq!(generation_note_for(selected, 0, Some(FrameGeneration::Fsr as i32), off), Some(failed));
+        }
+        assert_eq!(generation_note_for(off.0, 0, None, off), None);
+    }
 
     #[test]
     fn an_upscaler_keeps_the_titles_taa_on() {

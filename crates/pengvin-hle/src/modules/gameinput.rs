@@ -552,6 +552,19 @@ fn pad_claims(seen: &mut PadSeen, now: Option<&PadState>) -> bool {
     claims
 }
 
+// Cue-ball placement ignores a push when either component is exactly zero. Match the
+// centre of a signed 16-bit stick (0 in -32768..32767, with Y inverted) on the other
+// axis only while moving. A released stick must still report exact zero.
+fn cue_ball_stick(mut pad: PadState) -> PadState {
+    const CENTRE: f32 = 1.0 / u16::MAX as f32;
+    match (pad.left_x, pad.left_y) {
+        (0.0, y) if y != 0.0 => pad.left_x = CENTRE,
+        (x, 0.0) if x != 0.0 => pad.left_y = -CENTRE,
+        _ => {}
+    }
+    pad
+}
+
 fn with_held_axes(pad: PadState, [lx, ly, rx, ry, lt, rt]: [f32; 6]) -> PadState {
     let further = |a: f32, b: f32| if b.abs() > a.abs() { b } else { a };
     PadState {
@@ -570,14 +583,16 @@ fn with_held_axes(pad: PadState, [lx, ly, rx, ry, lt, rt]: [f32; 6]) -> PadState
 /// a quick spin kept the camera zooming for seconds after the wheel stopped).
 const PHONE_WHEEL_NOTCH_US: u64 = 150_000;
 
-fn phone_zoom(held: (u32, u64), active: bool, wheel: i32, now: u64) -> (u32, u64) {
+fn phone_wheel(held: (u32, u64), active: bool, grid: bool, wheel: i32, now: u64) -> (u32, u64) {
     if !active {
         return (0, 0);
     }
     if wheel == 0 {
         return if now < held.1 { held } else { (0, 0) };
     }
-    (if wheel > 0 { UP } else { DOWN }, now + PHONE_WHEEL_NOTCH_US)
+    // The title wraps left and right between rows, including the short last row.
+    let (up, down) = if grid { (LEFT, RIGHT) } else { (UP, DOWN) };
+    (if wheel > 0 { up } else { down }, now + PHONE_WHEEL_NOTCH_US)
 }
 
 fn arrows_dpad(keys: &[KeyState]) -> u32 {
@@ -858,7 +873,7 @@ struct State {
     flick: rico::turn::Flick,
     /// Latched scroll wheel key (0x81 up / 0x82 down) and expiry timestamp (us).
     wheel_hold: (u8, u64),
-    /// With the phone up, the d-pad button the wheel holds (UP / DOWN) and until when.
+    /// With the phone up, the d-pad button the wheel holds and until when.
     phone_wheel: (u32, u64),
     zoom_hold: (u8, u64),
     radio_tabs: (i32, f32, u64, u64),
@@ -1181,8 +1196,9 @@ impl State {
             let phone = !in_map && !in_menu && !in_wheel && !minigame && alt.is_none()
                 && !rico::keyboard_events::SETTINGS_MENU_OPEN.load(Ordering::Relaxed)
                 && (nm.wheel != 0 || self.phone_wheel.0 != 0 || self.wheel_hold.0 != 0)
-                && rico::keyboard_events::phone_up();
-            self.phone_wheel = phone_zoom(self.phone_wheel, phone, nm.wheel, now);
+                && rico::enabled() && route.phone;
+            let grid = phone && nm.wheel != 0 && rico::keyboard_events::phone_app_grid();
+            self.phone_wheel = phone_wheel(self.phone_wheel, phone, grid, nm.wheel, now);
             // Latched briefly so 20-30 FPS polls never miss notches (0x81/0x82 outside map).
             if !in_map && !phone {
                 if nm.wheel > 0 {
@@ -1379,6 +1395,7 @@ impl State {
             }
         }
         let pad = pads.into_iter().flatten().fold(stand_in, merged);
+        let pad = if route.cue_placement { cue_ball_stick(pad) } else { pad };
         self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         self.slots[KEYBOARD].benchmark_escape = benchmark_escape;
@@ -3253,6 +3270,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cue_ball_stick_keeps_rest_and_diagonals_and_centres_only_the_unused_axis() {
+        // Resting component observed on a horizontal Xbox stick push.
+        let centre = 1.5259022e-5;
+        for (x, y, expected) in [
+            (0.0, 0.0, [0.0, 0.0]),
+            (-1.0, 0.0, [-1.0, -centre]),
+            (0.5, -0.0, [0.5, -centre]),
+            (0.0, 1.0, [centre, 1.0]),
+            (-0.0, -0.5, [centre, -0.5]),
+            (-0.6, 0.8, [-0.6, 0.8]),
+            (1.0, -centre, [1.0, -centre]),
+        ] {
+            let pad = PadState { left_x: x, left_y: y, right_x: 0.25, buttons: A, ..Default::default() };
+            let actual = cue_ball_stick(pad);
+            assert_eq!([actual.left_x, actual.left_y], expected);
+            assert_eq!((actual.right_x, actual.buttons), (0.25, A));
+        }
+    }
+
+    #[test]
     fn a_mod_can_take_one_button_or_the_whole_pad_without_disconnects() {
         let pad = PadState {
             buttons: A | B,
@@ -3969,20 +4006,29 @@ mod tests {
     }
 
     #[test]
+    fn the_phone_grid_steps_across_apps_instead_of_zooming() {
+        let next = phone_wheel((0, 0), true, true, -1, 0);
+        assert_eq!(next.0, RIGHT);
+        assert_eq!(phone_wheel(next, true, false, 0, 1).0, RIGHT);
+        assert_eq!(phone_wheel(next, true, true, 1, 2).0, LEFT);
+        assert_eq!(phone_wheel(next, true, false, -1, 3).0, DOWN);
+    }
+
+    #[test]
     fn a_wheel_spin_holds_the_phone_d_pad_only_until_a_notch_after_it_stops() {
         let notch = PHONE_WHEEL_NOTCH_US;
         let mut held = (0, 0);
         for i in 0..20 {
-            held = phone_zoom(held, true, 3, i * 10_000);
+            held = phone_wheel(held, true, false, 3, i * 10_000);
         }
         let stopped = 19 * 10_000;
         assert_eq!(held, (UP, stopped + notch), "a fast spin: held a notch past its last one");
-        assert_eq!(phone_zoom(held, true, 0, stopped + notch), (0, 0), "then let go");
+        assert_eq!(phone_wheel(held, true, false, 0, stopped + notch), (0, 0), "then let go");
 
-        let reversed = phone_zoom(held, true, -1, stopped + 1);
+        let reversed = phone_wheel(held, true, false, -1, stopped + 1);
         assert_eq!(reversed, (DOWN, stopped + 1 + notch), "turned back: the other way at once");
-        assert_eq!(phone_zoom(reversed, true, 0, stopped + 1 + notch), (0, 0), "and nothing of the spin after");
-        assert_eq!(phone_zoom(held, false, 1, stopped), (0, 0), "phone down: nothing");
+        assert_eq!(phone_wheel(reversed, true, false, 0, stopped + 1 + notch), (0, 0), "and nothing of the spin after");
+        assert_eq!(phone_wheel(held, false, false, 1, stopped), (0, 0), "phone down: nothing");
     }
 
     #[test]

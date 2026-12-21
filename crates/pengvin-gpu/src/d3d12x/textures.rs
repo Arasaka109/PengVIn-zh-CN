@@ -1934,7 +1934,8 @@ pub(super) fn read_depth(va: u64, image: VkImage) -> Option<(NativeImageHandle, 
         if let Some(depth) = &entry.read_depth {
             return Some((depth.handle, depth.view.raw));
         }
-        (id, ResourceDesc { format: 40, flags: 2, mip_levels: 1, depth_or_array_size: 1, ..entry.desc })
+        let read_dxgi = if entry.native?.format == crate::vk::ffi::VK_FORMAT_D16_UNORM_S8_UINT { 55 } else { 40 };
+        (id, ResourceDesc { format: read_dxgi, flags: 2, mip_levels: 1, depth_or_array_size: 1, ..entry.desc })
     };
     let (handle, keep) = allocate_native_image(&desc, None, false, false)?;
     let view = backend::get()?.create_image_view(

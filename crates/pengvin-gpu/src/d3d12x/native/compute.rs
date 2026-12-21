@@ -1,5 +1,5 @@
 use pengvin_shader::{
-    HostGfx, RayNodes, ResourceType, RootType, ShaderOptions, Target, UsedResource,
+    HostGfx, RayNodes, ResourceType, RootType, ShaderOptions, Target, UsedResource, Wave64,
 };
 use sha2::{Digest, Sha256};
 
@@ -174,6 +174,31 @@ pub(super) const SHADE_VERIFY: Kernel = Kernel {
         cbv(5, 1, 0x240, 3),
     ],
     supports: |o| irradiance(&o.target) && o.target.turns,
+};
+
+pub(super) const SHADE: Kernel = Kernel {
+    bytes: 86_720,
+    digest: [
+        0x98, 0x8b, 0xb5, 0xcd, 0x25, 0xe0, 0x8f, 0xd7, 0x95, 0xb8, 0xe9, 0x25, 0x78, 0x53, 0xb1,
+        0xc8, 0x26, 0xd1, 0x57, 0xef, 0x8f, 0x8b, 0xa0, 0x19, 0x39, 0x19, 0x7a, 0x7b, 0x1d, 0x91,
+        0x06, 0x32,
+    ],
+    vgprs: 128,
+    sgprs: 8,
+    group: [64, 1, 1],
+    rsrc2: 0x8090,
+    lds: 512,
+    wave64: true,
+    constants: &[
+        cbv(4, 0, 0xb80, 10),
+        cbv(4, 0, 0xba0, 12),
+        cbv(4, 0, 0xbc0, 11),
+        cbv(4, 0, 0xc00, 13),
+        cbv(5, 1, 0x1c0, 19),
+        cbv(5, 1, 0x1e0, 0),
+        cbv(5, 1, 0x200, 3),
+    ],
+    supports: |o| irradiance(&o.target) && o.target.turns && o.target.wave64 == Wave64::Native,
 };
 
 pub(super) const RAY_BINNING: Kernel = Kernel {
@@ -402,6 +427,36 @@ mod tests {
                 |o| o.target.turns = false,
                 |o| o.target.f2i_sat = false,
                 |o| o.table_cbvs.0[6].table_offset_dwords += 4,
+            ],
+        );
+        let mut shade = opts.clone();
+        shade.wave64 = true;
+        shade.vgprs = 128;
+        shade.user_sgpr_count = 8;
+        shade.workgroup_size = [64, 1, 1];
+        shade.lds_bytes = 512;
+        shade.compute_rsrc2 = 0x8090;
+        shade.table_cbvs = vec![
+            binding(0, 736, 10),
+            binding(0, 744, 12),
+            binding(0, 752, 11),
+            binding(0, 768, 13),
+            binding(1, 112, 19),
+            binding(1, 120, 0),
+            binding(1, 128, 3),
+        ]
+        .into();
+        check(
+            &SHADE,
+            &shade,
+            &[
+                |o| o.target.log2 = false,
+                |o| o.target.turns = false,
+                |o| o.target.f2i_sat = false,
+                |o| o.target.wave64 = Wave64::Paired,
+                |o| o.wave64 = false,
+                |o| o.lds_bytes = 0,
+                |o| o.table_cbvs.0[4].table_offset_dwords += 4,
             ],
         );
         opts.target.ray_nodes = RayNodes::Structures;

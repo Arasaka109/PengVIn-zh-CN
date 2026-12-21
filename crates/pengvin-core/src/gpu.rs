@@ -8,6 +8,12 @@ pub const AMD: u32 = 0x1002;
 pub const NVIDIA: u32 = 0x10de;
 pub const INTEL: u32 = 0x8086;
 
+pub fn pci_table() -> Option<String> {
+    ["/usr/share/hwdata/pci.ids", "/usr/share/misc/pci.ids"]
+        .iter()
+        .find_map(|path| std::fs::read_to_string(path).ok())
+}
+
 #[derive(Debug, Clone)]
 pub struct Gpu {
     pub sysfs: PathBuf,
