@@ -472,6 +472,13 @@ pub fn take_pointer_delta() -> Option<(i32, i32)> {
     }
 }
 
+pub(crate) fn pending_pointer_delta() -> Option<[f64; 2]> {
+    match display().ok()? {
+        DisplayServer::Wayland(d) => d.pending_pointer_delta(),
+        DisplayServer::X11(_) => Some([0.0; 2]),
+    }
+}
+
 /// Whether display queries (`focused`, `pointer`, `keys_down`) block on a synchronous round-trip.
 pub fn queries_block() -> bool {
     matches!(display().ok(), Some(DisplayServer::X11(_)))

@@ -11,6 +11,7 @@ struct View {
     vertical_scale: f32,
     jitter_ndc: [f32; 2],
     pose: Pose,
+    look: Option<pengvin_win32::look::Origin>,
 }
 
 static VIEW: Mutex<Option<View>> = Mutex::new(None);
@@ -71,6 +72,7 @@ pub(crate) fn observe(table: u32, depth: [VkImage; 2], motion: VkImage) {
             vertical_scale,
             jitter_ndc,
             pose,
+            look: pengvin_win32::look::origin(),
         });
     }
 }
@@ -81,7 +83,7 @@ pub fn take(
     render: [u32; 2],
     jitter: [f32; 2],
     fov: f32,
-) -> Option<Pose> {
+) -> Option<(Pose, Option<pengvin_win32::look::Origin>)> {
     let v = VIEW.lock().unwrap_or_else(|e| e.into_inner()).take()?;
     (v.sequence == upscaler_dispatches()
         && depth != 0
@@ -90,5 +92,5 @@ pub fn take(
         && v.motion == motion
         && (0..2).all(|i| (v.jitter_ndc[i] * render[i] as f32 * 0.5 - jitter[i]).abs() < 0.001)
         && (v.vertical_scale * (0.5 * fov).tan() - 1.0).abs() < 0.001)
-        .then_some(v.pose)
+        .then_some((v.pose, v.look))
 }

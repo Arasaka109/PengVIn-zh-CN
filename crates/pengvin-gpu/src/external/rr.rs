@@ -453,7 +453,7 @@ impl Effect {
         let part = self.part;
         let ctx = backend::get().ok_or("Vulkan device unavailable")?.ctx;
         let e = &ctx.extensions;
-        if ctx.properties.vendor_id != 0x1002
+        if ctx.properties.vendor_id != pengvin_core::gpu::AMD
             || !e.fp8_cooperative_matrix
             || !e.dlss_matrix
             || !e.push_descriptor

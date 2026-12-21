@@ -337,6 +337,7 @@ pub fn run_backend(
 
             let generation = Generation {
                 ready: (0, 0),
+                origin: None,
                 title_frame: frame.meta.title_frame,
                 inputs: Arc::clone(&inputs),
                 values,

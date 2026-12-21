@@ -6,7 +6,7 @@ use std::sync::LazyLock;
 use pengvin_probe::Mutex;
 use std::time::{Duration, Instant};
 
-use pengvin_win32::window;
+use pengvin_win32::{look, window};
 use pengvin_win32::x11::Pointer;
 
 use super::{
@@ -124,6 +124,7 @@ fn release(state: &mut Capture, reason: &'static str) {
         keys_seq,
         ..Capture::default()
     };
+    look::capture(None);
     CAPTURED.store(false, Relaxed);
 }
 
@@ -255,7 +256,7 @@ fn gather_host(
             down: window::keys_down(),
         })
     };
-    let delta = window::take_pointer_delta();
+    let delta = (!look::enabled()).then(window::take_pointer_delta).flatten();
     HostSnapshot {
         seq,
         kind: HostState::Active {
@@ -377,11 +378,12 @@ fn apply_look(
             release(state, "let go");
             return (None, None);
         }
-        if state.captured
-            && state.active
-            && let Some(delta) = delta
-        {
-            record_motion_delta(state, &pointer, delta, keyboard_mouse, now);
+        if state.captured && state.active {
+            look::deliver(delta, |delta| {
+                if let Some(delta) = delta {
+                    record_motion_delta(state, &pointer, delta, keyboard_mouse, now);
+                }
+            });
         }
         return (state.active.then_some(state.held), None);
     }
@@ -414,16 +416,24 @@ fn apply_look(
     if keyboard_mouse {
         wheel_arrow(state, &pointer, now);
     }
-    let (delta, warp) = motion(state, &pointer, delta);
     let suppressed = !keyboard_mouse
         || (pengvin_runtime::mods::is_active() && pengvin_runtime::mods::mouse_suppressed());
     let route = rico::keyboard_events::capture();
+    if look::enabled() {
+        let direct = !suppressed && !state.wheel_free && !route.menu && !route.wheel && !route.cue
+            && !route.phone && !route.lure && !route.script_stick && !route.minigame();
+        look::capture(direct.then(|| [super::sensitivity(), crate::settings::settings().mouse_aim_sensitivity.get()]));
+    }
     let preview = route.preview && route.menu && !route.map && !route.wheel
         && !state.wheel_free && !suppressed && !super::menu_mouse_step();
     if preview != state.motion.preview.is_some() {
         state.motion = Motion { preview: preview.then(super::Preview::default), ..Motion::default() };
     }
-    record_motion_delta(state, &pointer, delta, keyboard_mouse, now);
+    let warp = look::deliver(delta, |delta| {
+        let (counts, warp) = motion(state, &pointer, delta);
+        record_motion_delta(state, &pointer, counts, keyboard_mouse, now);
+        warp
+    });
     state.wheel = state.wheel.saturating_add(wheel);
     (Some(held), warp)
 }

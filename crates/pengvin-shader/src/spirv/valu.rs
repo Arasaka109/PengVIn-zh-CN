@@ -693,7 +693,7 @@ impl<'a> LoweringCtx<'a> {
             | "v_med3_i16" | "v_med3_u16" => {
                 let kind = Num::of(name);
                 let [a, b, c] = [0, 1, 2].map(|i| self.read_num(v, i, kind));
-                let r = if name == "v_med3_f32" && self.opts.native_rdna3() && !self.flush_f32_inputs {
+                let r = if name == "v_med3_f32" && self.opts.native_rdna2_or_3() && !self.flush_f32_inputs {
                     self.native_med3_f32(a, b, c)
                 } else {
                     let ty = self.num_ty(kind);

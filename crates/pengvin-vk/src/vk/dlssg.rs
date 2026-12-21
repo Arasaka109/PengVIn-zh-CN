@@ -876,7 +876,7 @@ struct Inputs {
     descriptions: [[u32; 8]; 2],
 }
 
-struct Prepared<T> {
+struct Prepared<T, M> {
     // When the title records ahead of presentation, only queue order
     // identifies the present that consumes this submission.
     awaiting_present: Option<usize>,
@@ -887,7 +887,7 @@ struct Prepared<T> {
     ready: Option<(VkSemaphore, u64)>,
     title_frame: u64,
     inputs: Arc<T>,
-    values: Prepare,
+    values: M,
 }
 
 const RING: usize = 6;
@@ -897,17 +897,17 @@ const RING: usize = 6;
 /// inputs by then loses them (that present is shown as it is), and a slot a present still reads (the presenter
 /// holds it until its frame's fence has passed) is replaced by fresh images instead of written over. So a present
 /// never pairs a frame's values with another frame's depth and motion vectors, nor reads images being written.
-struct Ring<T> {
+struct Ring<T, M = Prepare> {
     slots: [Option<Arc<T>>; RING],
     next: usize,
-    frames: Vec<Prepared<T>>,
+    frames: Vec<Prepared<T, M>>,
     /// Frames whose inputs were taken back before their present asked for them.
     lost: u64,
     /// Recordings enqueued so far, which orders those waiting on one queue.
     enqueues: u64,
 }
 
-impl<T> Ring<T> {
+impl<T, M: Copy> Ring<T, M> {
     const fn new() -> Self {
         Self { slots: [const { None }; RING], next: 0, frames: Vec::new(), lost: 0, enqueues: 0 }
     }
@@ -917,7 +917,7 @@ impl<T> Ring<T> {
     fn prepare(
         &mut self,
         title_frame: u64,
-        values: Prepare,
+        values: M,
         fits: impl Fn(&T) -> bool,
         make: impl FnOnce() -> Result<T, String>,
         retire: impl FnOnce(Arc<T>),
@@ -980,8 +980,21 @@ impl<T> Ring<T> {
         p.title_frame = title_frame;
     }
 
+    fn submitted(&mut self, cmds: &[VkCommandBuffer], point: (VkSemaphore, u64)) -> bool {
+        for frame in &mut self.frames {
+            if let Some((cmd, turn)) = frame.producer
+                && cmds.contains(&cmd)
+                && crate::console_side::turn(cmd) == turn
+            {
+                frame.ready = Some(point);
+                frame.producer = None;
+            }
+        }
+        self.frames.iter().any(|frame| frame.producer.is_some())
+    }
+
     /// `title_frame`'s inputs for its present, taken out of the ring with every older frame's.
-    fn take(&mut self, title_frame: u64) -> Option<(Arc<T>, Prepare, (VkSemaphore, u64))> {
+    fn take(&mut self, title_frame: u64) -> Option<(Arc<T>, M, (VkSemaphore, u64))> {
         let taken = self.frames.iter().rev().filter(|p| p.awaiting_present.is_none() && p.title_frame == title_frame)
             .find_map(|p| Some((Arc::clone(&p.inputs), p.values, p.ready?)));
         self.frames.retain(|p| p.title_frame > title_frame || p.awaiting_present.is_some() || p.producer.is_some());
@@ -1021,7 +1034,8 @@ impl<T> Retired<T> {
 }
 
 static RECORDING: AtomicBool = AtomicBool::new(false);
-static RING_STATE: Mutex<Ring<Inputs>> = Mutex::new(Ring::new());
+type FrameValues = (Prepare, Option<pengvin_win32::look::Origin>);
+static RING_STATE: Mutex<Ring<Inputs, FrameValues>> = Mutex::new(Ring::new());
 static RETIRED: Mutex<Retired<Inputs>> = Mutex::new(Retired::new());
 static CTX: OnceLock<&'static VkContext> = OnceLock::new();
 
@@ -1053,8 +1067,20 @@ fn release_inputs() {
 /// Copies the depth and motion vectors the title gave its upscaler into images of ours, in the title's command
 /// buffer right after the upscaling, for the present of this title frame. The images are the title's, in GENERAL.
 /// The copies run in the title's list, before the present that reads them waits for that frame's work.
-pub fn prepare(cmd: VkCommandBuffer, depth: &crate::upscaler::Image, motion: &crate::upscaler::Image, values: Prepare) {
-    if !generating() || paused() {
+pub fn prepare(
+    cmd: VkCommandBuffer,
+    depth: &crate::upscaler::Image,
+    motion: &crate::upscaler::Image,
+    values: Prepare,
+    origin: Option<pengvin_win32::look::Origin>,
+) {
+    if !generating() {
+        if warp_enabled() && !super::framegen::switched_on() {
+            warp::prepare_warp(cmd, depth, values, origin);
+        }
+        return;
+    }
+    if paused() {
         return;
     }
     let Some(ctx) = crate::console_side::made_context() else {
@@ -1081,7 +1107,7 @@ pub fn prepare(cmd: VkCommandBuffer, depth: &crate::upscaler::Image, motion: &cr
     let lost = ring.lost;
     let made = ring.prepare(
         title_frame,
-        values,
+        (values, origin),
         |i| i.depth.fits(depth_size, depth_format) && i.motion.fits(motion_size, motion_format),
         || {
             let usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
@@ -1119,37 +1145,41 @@ pub fn prepare(cmd: VkCommandBuffer, depth: &crate::upscaler::Image, motion: &cr
     once!(info, title_frame, ?values, "Frame generation: the first title frame prepared");
 }
 
+mod warp;
+pub(super) use warp::warp_enabled;
+pub(super) use warp::{WarpInput, take_warp};
+
 pub fn enqueued(queue: usize, cmds: &[VkCommandBuffer]) {
+    if warp::RECORDING.load(Ordering::Acquire) {
+        lock(&warp::DEPTH).enqueued(queue, cmds, |cmd, turn| crate::console_side::turn(cmd) == turn);
+    }
     if RECORDING.load(Ordering::Acquire) {
         lock(&RING_STATE).enqueued(queue, cmds, |cmd, turn| crate::console_side::turn(cmd) == turn);
     }
 }
 
 pub fn present_enqueued(queue: usize, title_frame: u64) {
+    if pengvin_win32::look::enabled() {
+        lock(&warp::DEPTH).presented_on(queue, title_frame);
+    }
     if generating() {
         lock(&RING_STATE).presented_on(queue, title_frame);
     }
 }
 
 pub fn submitted(cmds: &[VkCommandBuffer], point: (VkSemaphore, u64)) {
-    if cmds.is_empty() || !RECORDING.load(Ordering::Acquire) {
-        return;
+    if cmds.is_empty() { return; }
+    if warp::RECORDING.load(Ordering::Acquire) {
+        let mut ring = lock(&warp::DEPTH);
+        warp::RECORDING.store(ring.submitted(cmds, point), Ordering::Release);
     }
-    let mut ring = lock(&RING_STATE);
-    for frame in &mut ring.frames {
-        if let Some((cmd, turn)) = frame.producer
-            && cmds.contains(&cmd)
-            && crate::console_side::turn(cmd) == turn
-        {
-            once!(info, title_frame = frame.title_frame, turn, ?point, "Frame generation: first producer submitted");
-            frame.ready = Some(point);
-            frame.producer = None;
-        }
+    if RECORDING.load(Ordering::Acquire) {
+        let mut ring = lock(&RING_STATE);
+        RECORDING.store(ring.submitted(cmds, point), Ordering::Release);
     }
-    RECORDING.store(ring.frames.iter().any(|frame| frame.producer.is_some()), Ordering::Release);
 }
 
-fn prepared(title_frame: u64) -> Option<(Arc<Inputs>, Prepare, (VkSemaphore, u64))> {
+fn prepared(title_frame: u64) -> Option<(Arc<Inputs>, FrameValues, (VkSemaphore, u64))> {
     let mut ring = lock(&RING_STATE);
     if !ring.frames.is_empty() && !ring.frames.iter().any(|f| f.title_frame == title_frame && f.ready.is_some()) {
         once!(info, title_frame, lost = ring.lost,
@@ -1249,7 +1279,7 @@ struct Camera {
 
 const IDENTITY_CAMERA: Camera = Camera { view_to_clip: IDENTITY, clip_to_view: IDENTITY, clip_to_prev_clip: IDENTITY, prev_clip_to_clip: IDENTITY };
 
-fn projection(p: &Prepare, aspect: f32) -> Option<M4> {
+pub(super) fn projection(p: &Prepare, aspect: f32) -> Option<M4> {
     if !(p.fov > 0.0 && p.fov < std::f32::consts::PI && aspect.is_finite() && aspect > 0.0) {
         return None;
     }
@@ -2025,8 +2055,20 @@ pub(crate) struct Generation {
     title_frame: u64,
     inputs: Arc<Inputs>,
     pub(crate) values: Prepare,
+    origin: Option<pengvin_win32::look::Origin>,
     camera: Camera,
     pq: bool,
+}
+
+impl Generation {
+    pub(super) fn warp_inputs(&self) -> Option<(pengvin_win32::look::Origin, VkImageView)> {
+        let depth = &self.inputs.depth;
+        let render = self.values.render;
+        if self.values.reset || render.contains(&0) || (0..2).any(|i| render[i] > depth.size[i]) {
+            return None;
+        }
+        Some((self.origin?, depth.view))
+    }
 }
 
 /// Swapchain images beyond the surface's minimum plus one, for a title frame of `frames` generated frames. A title
@@ -2259,7 +2301,7 @@ impl Generator {
         if !generating() || paused() {
             return Ok(None);
         }
-        let Some((inputs, values, ready)) = prepared(title_frame) else {
+        let Some((inputs, (values, origin), ready)) = prepared(title_frame) else {
             NO_INPUTS.fetch_add(1, Ordering::Relaxed);
             once!(info, title_frame, "Frame generation: a present with no prepared frame (no upscaling this frame); presented as it is");
             return Ok(None);
@@ -2291,7 +2333,7 @@ impl Generator {
         }
         let values = Prepare { reset, ..values };
         let camera = self.ngx_camera(&values, before, size);
-        Ok(Some(Generation { ready, title_frame, inputs, values, camera, pq }))
+        Ok(Some(Generation { ready, title_frame, inputs, values, origin, camera, pq }))
     }
 
     fn ngx_camera(&self, values: &Prepare, before: Option<&Prepare>, size: [u32; 2]) -> Camera {
@@ -3449,7 +3491,7 @@ mod tests {
                             bytes[at + 2..at + 4].copy_from_slice(&0u16.to_le_bytes());
                         }
                     }
-                    let generation = Generation { ready: (0, 0), title_frame: u64::from(frame), inputs: Arc::clone(&inputs), values: Prepare { reset: frame == 0, ..values }, camera: IDENTITY_CAMERA, pq: false };
+                    let generation = Generation { ready: (0, 0), origin: None, title_frame: u64::from(frame), inputs: Arc::clone(&inputs), values: Prepare { reset: frame == 0, ..values }, camera: IDENTITY_CAMERA, pq: false };
                     let real_from = if first_record { VK_IMAGE_LAYOUT_UNDEFINED } else { VK_IMAGE_LAYOUT_PRESENT_SRC_KHR };
                     first_record = false;
                     ctx.submit_one_shot(ctx.graphics_queue(), |cmd| {

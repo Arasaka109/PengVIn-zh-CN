@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 
 use pengvin_core::config::{Entry, Source};
+use pengvin_core::gpu::{AMD, INTEL, NVIDIA};
 use pengvin_game::resolution::{Fsr4Preset, Output, Upscaler};
 use pengvin_runtime::script_hook::{
     BENCHMARK_CLOCK, BENCHMARK_INVINCIBLE, BENCHMARK_MAX_WANTED_LEVEL, BENCHMARK_WEATHER,
@@ -10,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{Provenance, RunId};
-use crate::run::driver::{self, AMD, Driver, Gpu, NVIDIA};
+use crate::run::driver::{self, Driver, Gpu};
 use crate::settings::{Decided, Family, FrameGeneration, Resolved, Settings};
 
 const PCI_IDS: [&str; 2] = ["/usr/share/hwdata/pci.ids", "/usr/share/misc/pci.ids"];
@@ -460,6 +461,7 @@ fn setting_rule(key: &str) -> Option<Rule> {
         | "display.vsync"
         | "display.refresh_slots"
         | "display.frame_generation_guard"
+        | "display.frame_warp"
         | "display.ray_regeneration"
         | "display.vignette"
         | "display.heat_haze"
@@ -780,7 +782,7 @@ fn vendor_name(vendor: u32) -> &'static str {
     match vendor {
         AMD => "AMD",
         NVIDIA => "NVIDIA",
-        0x8086 => "Intel",
+        INTEL => "Intel",
         _ => "PCI",
     }
 }

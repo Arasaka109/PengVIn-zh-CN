@@ -1198,8 +1198,8 @@ fn prepare_generation(
         return;
     }
     let f = |i: usize| f32::from_bits(title.settings[i]);
-    let camera = pengvin_gpu::external::camera::take(depth.image, motion.image, title.render_size, title.jitter, f(7))
-        .or_else(pengvin_runtime::script_hook::camera);
+    let view = pengvin_gpu::external::camera::take(depth.image, motion.image, title.render_size, title.jitter, f(7));
+    let camera = view.map(|(pose, _)| pose).or_else(pengvin_runtime::script_hook::camera);
     let values = pengvin_gpu::vk::framegen::Prepare {
         render: title.render_size,
         jitter: title.jitter,
@@ -1214,7 +1214,7 @@ fn prepare_generation(
         upscaler_flags: flags,
     };
     pengvin_gpu::vk::framegen::prepare(cmd, depth, motion, values);
-    pengvin_gpu::vk::dlssg::prepare(cmd, depth, motion, values);
+    pengvin_gpu::vk::dlssg::prepare(cmd, depth, motion, values, view.and_then(|(_, look)| look));
 }
 
 pub(crate) fn module() -> HleModule {

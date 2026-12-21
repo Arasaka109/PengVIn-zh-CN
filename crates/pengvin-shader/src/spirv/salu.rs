@@ -1023,7 +1023,7 @@ impl<'a> LoweringCtx<'a> {
                 }
                 let share_offset = dwords >= 8
                     && !self.coherent
-                    && self.opts.native_rdna3()
+                    && self.opts.native_rdna2_or_3()
                     && matches!(self.opts.stage, super::ShaderStage::Mesh | super::ShaderStage::Pixel);
                 for first in (0..usize::from(dwords)).step_by(4) {
                     let n = (usize::from(dwords) - first).min(4);

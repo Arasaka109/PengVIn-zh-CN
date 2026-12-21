@@ -4469,7 +4469,7 @@ impl<'a> LoweringCtx<'a> {
         } else {
             counts
         };
-        let sizes = if self.opts.native_rdna3() && self.wave64 && self.scalar_cache_only && !self.coherent {
+        let sizes = if self.opts.native_rdna2_or_3() && self.wave64 && self.scalar_cache_only && !self.coherent {
             counts.map(|n| self.b.workgroup_uniform_u32(n))
         } else {
             counts

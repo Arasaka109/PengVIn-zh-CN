@@ -14,6 +14,7 @@ use smallvec::SmallVec;
 pub(crate) use crate::vk::ffi::*;
 
 mod families;
+mod refresh;
 mod timestamps;
 
 static COMPILE_GATE: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
@@ -583,7 +584,7 @@ fn make_backend(why: &mut String) -> Option<VkBackend> {
         identity
     };
     let object_store = crate::d3d12x::object_store::ObjectStore::open(base, identity);
-    let shader_families = (shader_target.nvidia_shapes && props.vendor_id == 0x10de)
+    let shader_families = (shader_target.nvidia_shapes && props.vendor_id == pengvin_core::gpu::NVIDIA)
         .then(|| Box::new(families::Families::new(&object_store, identity, props.driver_version)));
     super::pipeline::load_outputs(&object_store);
     tracing::info!(
@@ -2040,7 +2041,12 @@ impl VkBackend {
                 presenter.resize(w, h);
             }
             return match presenter.present_sampled(frame, planes, output, title_frame, &mut attempt, retired) {
-                Ok(true) => Some(presenter.is_opaque()),
+                Ok(true) => {
+                    if let Some(at) = presenter.start_refreshes() {
+                        refresh::schedule(at);
+                    }
+                    Some(presenter.is_opaque())
+                }
                 Ok(false) => None,
                 Err(why) => {
                     tracing::warn!(%why, "SwapchainPresenter::present failed");

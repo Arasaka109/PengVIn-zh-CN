@@ -1673,7 +1673,15 @@ fn tick(hook: &Hook, thread: usize) -> Option<crate::route::flight::BenchmarkExi
             }
         }
         if tick_world && hook.presence && rico::enabled() {
-            rico::turn::set_camera_control(frame, camera_control(&natives, ped != 0));
+            let control = camera_control(&natives, ped != 0);
+            rico::turn::set_camera_control(frame, control);
+            if pengvin_win32::look::enabled() {
+                let player = (ped != 0 && control == rico::turn::CameraControl::Player).then(|| {
+                    let handle = crate::route::call(&natives, Native::PlayerPedId, &[], 2);
+                    crate::route::located(&natives, handle, true)
+                });
+                pengvin_win32::look::player(player);
+            }
         }
         if hook.camera && (!mods_ticking || tick_world) {
             *CAMERA.lock().unwrap_or_else(|e| e.into_inner()) = rendered_camera(&natives);

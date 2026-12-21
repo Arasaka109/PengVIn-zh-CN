@@ -140,6 +140,7 @@ pub mod fs;
 pub mod keys;
 mod keyboard_layout;
 pub mod loader;
+pub mod look;
 pub mod media;
 pub mod nt;
 pub mod printf;

@@ -238,6 +238,9 @@ pengvin_core::section! {
         #[title = "Low latency"]
         #[help = "GPU Wait can reduce input lag at the cost of frame rate."]
         pub frame_start: FrameStart = FrameStart::default(),
+        #[title = "Frame Warp"]
+        #[help = "Makes mouse turns feel more immediate, with some distortion at the edges."]
+        pub frame_warp: bool = false,
         #[title = "Frame latency"]
         #[help = "2 can raise the frame rate at one frame more input latency."]
         pub frame_latency: FrameLatency = FrameLatency::default(),
@@ -528,6 +531,11 @@ impl Display {
             RayTracing::Minimal => false,
         };
         self.load_ray_tracing && enabled && (self.upscaler != Upscaler::Dlss || self.ray_reconstruction.active().is_none())
+    }
+
+    pub fn supports_frame_warp(&self) -> bool {
+        let internal = self.frame_generation != FrameGeneration::Fsr || self.hud || self.fsr_paced || self.frame_generation_frames.get() >= 3;
+        internal && self.fidelityfx().preset().is_some() && !self.neural_rendering
     }
 
     pub fn conflicts(&self) -> Vec<&'static str> {
@@ -2257,6 +2265,7 @@ fn gpu_settings(
             .then_some(s.display.frame_generation_frames),
         fsr_presenter,
         frame_generation_guard: s.display.frame_generation_guard,
+        frame_warp: s.display.frame_warp && s.display.supports_frame_warp() && s.input.keyboard_mouse,
         hdr: pengvin_gpu::settings::Hdr {
             on: s.display.hdr,
             peak: s.display.hdr_peak,

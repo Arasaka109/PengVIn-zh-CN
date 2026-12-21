@@ -30,6 +30,10 @@ impl Over<'_> {
         }
     }
 
+    pub(super) fn cached_view(&self) -> Option<VkImageView> {
+        Some(self.cached.as_ref()?.view)
+    }
+
     pub(crate) fn moving(&self) -> bool {
         self.motion.is_some()
     }
@@ -259,7 +263,7 @@ impl Composer {
         self.finish_frame(cmd, image, layout);
     }
 
-    fn finish_frame(
+    pub(super) fn finish_frame(
         &self,
         cmd: VkCommandBuffer,
         image: VkImage,

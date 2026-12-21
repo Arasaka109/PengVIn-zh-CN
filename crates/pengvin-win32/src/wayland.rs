@@ -2356,6 +2356,11 @@ impl Display {
         self.submit(PendingOp::SetFullscreen(fullscreen));
     }
 
+    pub(crate) fn pending_pointer_delta(&self) -> Option<[f64; 2]> {
+        let state = self.inner.state();
+        (state.pointer_locked && state.keyboard_focus).then(|| [state.rel_dx.trunc(), state.rel_dy.trunc()])
+    }
+
     pub fn take_pointer_delta(&self) -> (i32, i32) {
         self.inner.state().take_pointer_delta()
     }

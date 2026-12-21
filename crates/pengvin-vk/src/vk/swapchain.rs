@@ -15,6 +15,8 @@ use super::hdr_surface::hdr10_format;
 use crate::vk::image::NativeImage;
 use pengvin_win32::window::NativeWindow;
 
+mod warp;
+
 const FRAMES_IN_FLIGHT: usize = 3;
 const PRESENT_WAIT_NS: u64 = 100_000_000;
 
@@ -298,6 +300,7 @@ struct FrameSlot {
     fence: Fence<'static>,
     query: Option<Arc<CompositionQuery>>,
     pending: Option<Vec<Arc<NativeImage>>>,
+    depth: Option<Arc<super::compose::Grid>>,
 }
 
 impl FrameSlot {
@@ -308,6 +311,7 @@ impl FrameSlot {
             acquired: ctx.create_binary_semaphore()?,
             query: None,
             pending: None,
+            depth: None,
         })
     }
 
@@ -324,6 +328,7 @@ impl FrameSlot {
             }
             crate::light::Counter::Fence.since(wait);
             self.pending = None;
+            self.depth = None;
         }
         Ok(true)
     }
@@ -478,6 +483,9 @@ struct Active {
     acquirable: usize,
     chain: Chain,
     composer: Composer,
+    warp: Option<super::compose::warp::Warp>,
+    paced_warp: Option<super::compose::warp::Paced>,
+    refresh: Option<warp::Refresh>,
     neural: Option<super::dlssnr::Session>,
     /// The swapchain's paced presents ran on `ctx.framegen_present_queue()`.
     dedicated_present: bool,
@@ -946,7 +954,22 @@ impl SwapchainPresenter {
             }
         }
         self.set_hdr_metadata(&chain);
-        self.active = Some(Active { images, acquirable, chain, composer, neural, dedicated_present: dedicated });
+        let warping = super::dlssg::warp_enabled() && chain.amd.is_none();
+        let paced_warp = if warping && self.dlssg.is_some() {
+            super::compose::warp::Paced::new(&composer, extent)
+                .inspect_err(|why| tracing::warn!(%why, "Frame Warp: using normal interpolation")).ok()
+        } else {
+            None
+        };
+        let warp = if warping && self.dlssg.is_none() {
+            super::compose::warp::Warp::new(&composer, extent)
+                .inspect_err(|why| tracing::warn!(%why, "Frame Warp: using normal presentation")).ok()
+        } else {
+            None
+        };
+        let refresh = warp.as_ref().filter(|_| acquirable > 0)
+            .and_then(|_| warp::Refresh::new(self.ctx, &chain, present_mode, self.present_timing.is_ok()));
+        self.active = Some(Active { images, acquirable, chain, composer, neural, warp, paced_warp, refresh, dedicated_present: dedicated });
         self.format = chosen_format;
         self.composite_alpha = composite_alpha;
         self.extent = extent;
@@ -1349,6 +1372,13 @@ impl SwapchainPresenter {
             }
             Some(over)
         });
+        let warped = active.warp.as_mut().and_then(|warp| {
+            if !allow_dlssg || neural.is_some() || over.is_some() || !super::dlssg::warp_enabled() {
+                warp.clear();
+                return None;
+            }
+            warp.prepare(composer, title_frame, planes, sdr_output)
+        });
         let curtain;
         let mut hud = PresentMetrics {
             sim_to_present_ns: plan.and_then(|p| p.sim_to_present_ns),
@@ -1406,7 +1436,9 @@ impl SwapchainPresenter {
                 banners: &banners,
             };
             let mut scene_copy = Some(picture.image);
-            let drawn = if let Some(over) = &over {
+            let drawn = if let (Some(warp), Some(split)) = (&mut active.warp, warped.as_ref()) {
+                warp.record(composer, cmd, planes, (picture.image, image.view), split, overlays)
+            } else if let Some(over) = &over {
                 let direct = generation.as_ref().and(self.dlssg.as_ref()).and_then(|g| g.scene_target(cmd, self.format.format));
                 if let Some((target, view)) = direct {
                     composer.record_scene(cmd, planes, target, view, picture.extent, VK_IMAGE_LAYOUT_GENERAL);
@@ -1435,6 +1467,8 @@ impl SwapchainPresenter {
             if let (Some(generation), Some(dlssg)) = (generation.take(), self.dlssg.as_mut()) {
                 let targets: Vec<_> = generated_images.iter().map(|a| active.images[a.index as usize].image).collect();
                 let (ready, values) = (generation.ready, generation.values);
+                let pair = active.paced_warp.as_mut().filter(|_| super::dlssg::warp_enabled())
+                    .and_then(|warp| warp.sample(title_frame, &generation, planes, over.as_ref()?));
                 let combine = over.as_ref().map(|over| |k: usize, source, remaining| {
                     if over.moving() {
                         let real = k == generated_images.len();
@@ -1448,6 +1482,9 @@ impl SwapchainPresenter {
                         }
                     }
                     let target = generated_images.get(k).map_or(image, |a| &active.images[a.index as usize]);
+                    if let Some(pair) = &pair && pair.draw(composer, cmd, (target.image, target.view), source, remaining) {
+                        return;
+                    }
                     composer.combine_layer(
                         cmd, (source, VK_IMAGE_LAYOUT_GENERAL),
                         (target.image, target.view, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR), self.extent, over,
@@ -1494,6 +1531,10 @@ impl SwapchainPresenter {
 
         let render_done_sem = image.done;
         let mut batch = super::SubmitBatch::new(&[cmd], &[(acquire_sem, 0)], &[(render_done_sem, 0)], &[]);
+        if let Some(warp) = &active.warp && let Some((producer, value)) = warp.ready() {
+            batch.waits.push(VkSemaphoreSubmitInfo::point(producer, value));
+            self.frames[slot].depth = warp.depth();
+        }
         let mut generated = Vec::new();
         let mut batch_done = None;
         if let (Some(((producer, value), _, _)), Some(dlssg)) = (recorded, self.dlssg.as_mut()) {
@@ -1527,7 +1568,7 @@ impl SwapchainPresenter {
         self.ctx.graphics_queue().submit_marked(self.ctx, batch.view(), fence, true)
             .inspect_err(|_| discard(&mut self.dlssg))?;
         self.frames[slot].pending = Some(std::mem::take(retired));
-        if batch.waits.len() > 1 {
+        if recorded.is_some() {
             self.held.clear();
         } else {
             self.held.remove(0);

@@ -39,6 +39,10 @@ fn main() {
     println!("cargo:rerun-if-changed={mod_layer}");
     glsl::compile("mod_layer", mod_layer, &["--target-env", "spirv1.5"], &[]);
     shader("quad", "compose/quad.vert", &[]);
+    shader("warp_vertex", "compose/quad.vert", &["-DWARP"]);
+    shader("warp", "compose/warp.frag", &[]);
+    shader("warp_hdr", "compose/warp.frag", &["-DHDR"]);
+    shader("warp_pq", "compose/warp.frag", &["-DHDR", "-DPACED"]);
     shader("cut_vertex", "compose/quad.vert", &["-DCUT"]);
     shader("cut_pixel", "compose/pixel.frag", &["-DCUT"]);
     shader("unchanged", "compose/pixel.frag", &[]);

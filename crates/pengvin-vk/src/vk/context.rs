@@ -141,6 +141,10 @@ impl VkQueueHandle {
         self.index
     }
 
+    pub(super) fn try_lock(&self) -> Option<MutexGuard<'_, VkQueue>> {
+        self.queue.try_lock().ok()
+    }
+
     pub fn lock(&self) -> MutexGuard<'_, VkQueue> {
         self.queue.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -835,7 +839,7 @@ impl VkContext {
             want_as && avail_dev_exts.contains_key("VK_KHR_ray_tracing_position_fetch");
 
         let has_pci_bus_info = avail_dev_exts.contains_key("VK_EXT_pci_bus_info");
-        let nvidia = props.vendor_id == 0x10de;
+        let nvidia = props.vendor_id == pengvin_core::gpu::NVIDIA;
         let mut next_ptr: *mut c_void = std::ptr::null_mut();
         macro_rules! query {
             ($slot:ident, $value:expr $(, $when:expr)?) => {
@@ -904,7 +908,7 @@ impl VkContext {
             && subgroup.supported_operations.as_raw() & pixel_ops == pixel_ops;
         let rdna3_mesh = driver_id == VK_DRIVER_ID_MESA_RADV
             && (MenuFacts::discrete_rdna3(props.vendor_id, props.device_id)
-                || props.vendor_id == 0x1002 && MenuFacts::discrete_rdna2(props.device_id));
+                || props.vendor_id == pengvin_core::gpu::AMD && MenuFacts::discrete_rdna2(props.device_id));
         let quad_exts = (pixel_packets || rdna3_mesh)
             && avail_dev_exts.contains_key("VK_KHR_shader_quad_control")
             && avail_dev_exts.contains_key("VK_KHR_shader_maximal_reconvergence");
@@ -2396,7 +2400,7 @@ impl VkContext {
         let host = self.host();
         self.driver_id == VK_DRIVER_ID_MESA_RADV
             && self.um_caps.features.is_some_and(|f| f.gfx_version == 0x0b05)
-            && host.card.vendor == 0x1002 && host.card.device == 0x1586
+            && host.card.vendor == pengvin_core::gpu::AMD && host.card.device == 0x1586
             && host.amdgpu_info.is_some_and(|info| {
                 info.device_id == host.card.device && info.family == 0x96 && (0xc0..0xd0).contains(&info.external_rev)
             })

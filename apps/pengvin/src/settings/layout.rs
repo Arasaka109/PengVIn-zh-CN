@@ -86,6 +86,7 @@ rows! {
             "display.frame_interval" Both Live,
             "display.vsync" Both Live,
             "display.frame_start" Both Live,
+            "display.frame_warp" Launcher NextLaunch,
             "display.frame_latency" Both NextLaunch,
         ],
         "Picture": [

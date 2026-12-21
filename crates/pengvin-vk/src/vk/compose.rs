@@ -7,6 +7,7 @@ use pengvin_probe::Mutex;
 pub mod floating;
 pub mod grade;
 mod layers;
+pub(crate) mod warp;
 pub(crate) use grade::Grade;
 pub(crate) use layers::Over;
 
@@ -412,19 +413,13 @@ impl Composer {
         Self::create(ctx, VK_FORMAT_R8G8B8A8_UNORM, Output::Sdr, grade, &FIXED)
     }
 
-    fn create(
-        ctx: &'static VkContext,
-        format: VkFormat,
-        output: Output,
-        grade: Option<[u32; 7]>,
-        colour_filter: &'static std::sync::atomic::AtomicBool,
-    ) -> Result<Self, VkError> {
+    fn sampler(ctx: &'static VkContext, filter: u32) -> Result<Sampler<'static>, VkError> {
         let sampler_info = VkSamplerCreateInfo {
             sType: VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
             pNext: std::ptr::null(),
             flags: 0,
-            magFilter: VK_FILTER_LINEAR,
-            minFilter: VK_FILTER_LINEAR,
+            magFilter: filter,
+            minFilter: filter,
             mipmapMode: VK_SAMPLER_MIPMAP_MODE_NEAREST,
             addressModeU: VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
             addressModeV: VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
@@ -439,7 +434,17 @@ impl Composer {
             borderColor: VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK,
             unnormalizedCoordinates: VK_FALSE,
         };
-        let sampler = ctx.sampler(&sampler_info)?;
+        ctx.sampler(&sampler_info)
+    }
+
+    fn create(
+        ctx: &'static VkContext,
+        format: VkFormat,
+        output: Output,
+        grade: Option<[u32; 7]>,
+        colour_filter: &'static std::sync::atomic::AtomicBool,
+    ) -> Result<Self, VkError> {
+        let sampler = Self::sampler(ctx, VK_FILTER_LINEAR)?;
         let bindings = [0, 1].map(|binding| VkDescriptorSetLayoutBinding {
             binding,
             descriptorType: VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,

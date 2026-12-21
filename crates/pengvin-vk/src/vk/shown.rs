@@ -51,6 +51,10 @@ pub(crate) fn presenting() -> Presenting {
     Presenting { _held: PRESENTING.lock().unwrap_or_else(|e| e.into_inner()) }
 }
 
+pub(super) fn try_presenting() -> Option<Presenting> {
+    Some(Presenting { _held: PRESENTING.try_lock().ok()? })
+}
+
 /// [`presenting`] held.
 pub(crate) struct Presenting {
     _held: pengvin_probe::MutexGuard<'static, ()>,

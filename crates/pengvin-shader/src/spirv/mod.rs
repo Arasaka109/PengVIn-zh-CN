@@ -967,6 +967,10 @@ impl ShaderOptions {
             && mem::native_buffers_allowed(self)
     }
 
+    fn native_rdna2_or_3(&self) -> bool {
+        self.supports_mesh_draws()
+    }
+
     fn supports_mesh_draws(&self) -> bool {
         self.native_rdna3()
             || (self.target.gfx == HostGfx::Gfx10_3
@@ -991,14 +995,14 @@ impl ShaderOptions {
 
     fn share_wave_headers(&self) -> bool {
         self.stage == ShaderStage::Compute
-            && self.native_rdna3()
+            && self.native_rdna2_or_3()
             && !self.dispatch_threads
             && self.variants.is_none()
             && whole_waves(self).is_none()
     }
 
     fn hardware_pixel_quads(&self) -> bool {
-        self.stage == ShaderStage::Pixel && self.native_rdna3() && !self.target.quad_mask_word
+        self.stage == ShaderStage::Pixel && self.native_rdna2_or_3() && !self.target.quad_mask_word
     }
 
     fn opaque_gbuffer(&self) -> bool {

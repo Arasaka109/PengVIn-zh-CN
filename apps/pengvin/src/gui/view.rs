@@ -221,6 +221,7 @@ fn entries(resolved: &Resolved, mut entries: Vec<Entry>, connectors: &[pengvin_l
         "display.anti_aliasing" => display.upscaler == Upscaler::Off,
         "display.fsr_sharpness" => matches!(display.upscaler, Upscaler::Fsr4 | Upscaler::Fsr3),
         "display.frame_generation_frames" | "display.frame_generation_guard" => display.frame_generation != FrameGeneration::Off,
+        "display.frame_warp" => display.supports_frame_warp() && resolved.settings.input.keyboard_mouse,
         "display.fsr_paced" => fsr_gen && !mfg && !display.hud,
         "display.mfg_lean" | "display.mfg_decisive" => mfg,
         "discord.custom_icon" | "discord.custom_small_icon" => {

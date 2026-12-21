@@ -119,7 +119,7 @@ pub(crate) fn switched_on() -> bool {
 static GAVE_UP: AtomicBool = AtomicBool::new(false);
 
 pub fn needs_inputs() -> bool {
-    switched_on() || super::dlssg::generating()
+    switched_on() || super::dlssg::generating() || super::dlssg::warp_enabled()
 }
 
 pub fn can_stand() -> bool {

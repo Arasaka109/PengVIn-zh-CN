@@ -33,6 +33,7 @@ pub struct Settings {
     pub fsr_frames: Option<crate::vk::dlssg::Shown>,
     pub fsr_presenter: FsrPresenter,
     pub frame_generation_guard: bool,
+    pub frame_warp: bool,
     pub hdr: Hdr,
     pub present_limit: Option<NonZeroU64>,
     pub kept_mb: KeptMb,
@@ -96,7 +97,7 @@ impl Card {
                 .filter(|gpu| gpu.vendor == card.vendor && gpu.device_id() == Some(card.device))
                 .min_by_key(|gpu| gpu.memory);
         }
-        if cards.iter().any(|gpu| gpu.vendor != 0x1002) {
+        if cards.iter().any(|gpu| gpu.vendor != pengvin_core::gpu::AMD) {
             return None;
         }
         let gpu = cards.iter().max_by_key(|gpu| (gpu.memory, gpu.boot))?;
@@ -331,6 +332,7 @@ impl Settings {
             fsr_frames: None,
             fsr_presenter: FsrPresenter::Amd,
             frame_generation_guard: false,
+            frame_warp: false,
             hdr: Hdr::default(),
             present_limit: None,
             kept_mb: KeptMb::default(),
@@ -374,6 +376,9 @@ impl Settings {
 static SETTINGS: Installed<Settings> = Installed::new();
 
 pub fn install(settings: Settings) {
+    if settings.frame_warp {
+        pengvin_win32::look::enable();
+    }
     SETTINGS.install(settings);
 }
 

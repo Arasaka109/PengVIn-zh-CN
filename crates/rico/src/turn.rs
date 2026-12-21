@@ -70,6 +70,7 @@ impl Motion {
         if self.route != route {
             tracing::info!(target: "turn", ?route, "mouse turn: camera control changed");
             *self = Self { route, ..Self::default() };
+            pengvin_win32::look::changed_route();
         }
     }
 }
@@ -127,6 +128,7 @@ pub fn feed(dx: f32, dy: f32, sens: f32, aim_sens: f32) {
     if route.turns_camera() {
         motion.turn.0 += dx * sens * aim;
         motion.turn.1 += dy * sens * aim;
+        pengvin_win32::look::pending(motion.turn);
     }
 }
 
@@ -189,16 +191,22 @@ extern "win64" fn after_aggregate(agg: usize) {
         }
     }
     let t = crate::mouse_tune::current();
-    let (dx, dy) = {
+    let aim = aiming(base);
+    let k = f64::from(t.turn_deg_per_count).to_radians() * if aim { f64::from(t.turn_aim_mult) } else { 1.0 };
+    let vertical = f64::from(t.turn_y_ratio) * if t.turn_invert_y { -1.0 } else { 1.0 };
+    let ((dx, dy), yaw, pitch) = {
         let route = mouse_route();
         let mut motion = MOTION.lock().unwrap_or_else(|e| e.into_inner());
         motion.select(route);
-        std::mem::take(&mut motion.turn)
+        let (dx, dy) = std::mem::take(&mut motion.turn);
+        let yaw = (-dx * k) as f32;
+        let pitch = (-dy * k * vertical) as f32;
+        if pengvin_win32::look::enabled() {
+            let direct = agg == player_agg && route == MouseRoute::Direct && owns_mouse() && !alt_feeding();
+            pengvin_win32::look::turn(direct, aim, [yaw, pitch], [-k, -k * vertical]);
+        }
+        ((dx, dy), yaw, pitch)
     };
-    let aim = aiming(base);
-    let k = f64::from(t.turn_deg_per_count).to_radians() * if aim { f64::from(t.turn_aim_mult) } else { 1.0 };
-    let yaw = (-dx * k) as f32;
-    let pitch = (-dy * k * f64::from(t.turn_y_ratio) * if t.turn_invert_y { -1.0 } else { 1.0 }) as f32;
     let delta = agg as *mut f32;
     // The aggregator's factors (agg+0x20, +0x30: it multiplies the delta by them in place).
     // SAFETY: the game's aggregator object, on the game's thread, inside the update using it.
