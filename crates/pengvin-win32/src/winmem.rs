@@ -199,6 +199,7 @@ pub const MEM_RELEASE: VIRTUAL_FREE_TYPE = 32768u32;
 pub const MEM_FREE: VIRTUAL_ALLOCATION_TYPE = 65536u32;
 pub const MEM_PRIVATE: PAGE_TYPE = 131072u32;
 pub const MEM_IMAGE: PAGE_TYPE = 16777216u32;
+pub const MEM_MAPPED: PAGE_TYPE = 262144u32;
 pub const MEM_RESERVE_PLACEHOLDER: VIRTUAL_ALLOCATION_TYPE = 262144u32;
 pub const MEM_REPLACE_PLACEHOLDER: VIRTUAL_ALLOCATION_TYPE = 16384u32;
 pub const MEM_PRESERVE_PLACEHOLDER: UNMAP_VIEW_OF_FILE_FLAGS = 2u32;
@@ -861,9 +862,29 @@ pub unsafe extern "win64" fn VirtualQuery(
         set_errno(libc::EINVAL);
         return 0;
     }
+    let (info, _) = describe(at);
+    // SAFETY: the caller's promise; the length was checked above.
+    unsafe { lpbuffer.write(info) };
+    size_of::<MEMORY_BASIC_INFORMATION>()
+}
+
+/// Who a region [`describe_all`] answers for belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Holder {
+    Free,
+    /// The title's own reservations.
+    Title,
+    /// The title's image, the host's images, PengVIn's own code near the title.
+    Image,
+    /// Any other mapping: the heap, stacks, the drivers' memory.
+    Host,
+}
+
+/// What the title's `VirtualQuery` answers for `at`, below `USER_END`.
+fn describe(at: usize) -> (MEMORY_BASIC_INFORMATION, Holder) {
     let page = at - at % PAGE;
-    let info = match mem::query(at) {
-        Some(info) => MEMORY_BASIC_INFORMATION {
+    match mem::query(at) {
+        Some(info) => (MEMORY_BASIC_INFORMATION {
             BaseAddress: page as *mut c_void,
             AllocationBase: info.reservation.range.start as *mut c_void,
             // An image's is PAGE_EXECUTE_WRITECOPY whatever its sections have, as Wine reports.
@@ -887,10 +908,13 @@ pub unsafe extern "win64" fn VirtualQuery(
                 MEM_PRIVATE
             },
             ..Default::default()
-        },
+        }, match info.reservation.owner {
+            Owner::Title => Holder::Title,
+            Owner::Image | Owner::Ours => Holder::Image,
+        }),
         None => match mem::host_run(at) {
             // Our DLLs are code and tables of the host's images.
-            Some(host) => MEMORY_BASIC_INFORMATION {
+            Some(host) => (MEMORY_BASIC_INFORMATION {
                 BaseAddress: page as *mut c_void,
                 AllocationBase: host.image.start as *mut c_void,
                 AllocationProtect: PAGE_EXECUTE_WRITECOPY,
@@ -899,8 +923,8 @@ pub unsafe extern "win64" fn VirtualQuery(
                 Protect: protection_of(host.access),
                 Type: MEM_IMAGE,
                 ..Default::default()
-            },
-            None => MEMORY_BASIC_INFORMATION {
+            }, Holder::Image),
+            None => (MEMORY_BASIC_INFORMATION {
                 BaseAddress: page as *mut c_void,
                 RegionSize: [mem::next_reservation(at), mem::next_host_segment(at)]
                     .into_iter()
@@ -910,12 +934,89 @@ pub unsafe extern "win64" fn VirtualQuery(
                 State: MEM_FREE,
                 Protect: PAGE_NOACCESS,
                 ..Default::default()
-            },
+            }, Holder::Free),
         },
+    }
+}
+
+/// `VirtualQuery` over the whole process: the title's memory as [`VirtualQuery`] answers it, and
+/// every other mapping the kernel has as Windows would show it. `None` past user space.
+///
+/// Space held for the title but not reserved by it is free, as the title sees it.
+pub fn describe_all(at: usize) -> Option<(MEMORY_BASIC_INFORMATION, Holder)> {
+    if at >= USER_END {
+        return None;
+    }
+    let (info, holder) = describe(at);
+    if holder != Holder::Free {
+        return Some((info, holder));
+    }
+    let page = info.BaseAddress as usize;
+    let around = mem::around(page);
+    let mapping = around.held.is_none().then(|| mem::mapping_at(page)).flatten();
+    let Some(mapping) = mapping else {
+        return Some((
+            MEMORY_BASIC_INFORMATION {
+                RegionSize: free_end(page) - page,
+                ..info
+            },
+            Holder::Free,
+        ));
     };
-    // SAFETY: the caller's promise; the length was checked above.
-    unsafe { lpbuffer.write(info) };
-    size_of::<MEMORY_BASIC_INFORMATION>()
+    // The kernel merges neighbouring mappings alike, ours among them: the host's part is what
+    // lies between the table's and the images' edges.
+    let gap = mem::host_gap(page);
+    let start = mapping.range.start.max(around.before).max(gap.start);
+    let end = [mapping.range.end, around.after, gap.end, USER_END]
+        .into_iter()
+        .fold(usize::MAX, usize::min);
+    let protect = protection_of(mapping.access());
+    let committed = mapping.prot != libc::PROT_NONE;
+    let info = MEMORY_BASIC_INFORMATION {
+        BaseAddress: page as *mut c_void,
+        AllocationBase: start as *mut c_void,
+        AllocationProtect: protect,
+        RegionSize: end - page,
+        State: if committed { MEM_COMMIT } else { MEM_RESERVE },
+        Protect: if committed { protect } else { 0 },
+        Type: if mapping.shared || mapping.inode != 0 {
+            MEM_MAPPED
+        } else {
+            MEM_PRIVATE
+        },
+        ..Default::default()
+    };
+    Some((info, Holder::Host))
+}
+
+/// The end of the free run from `page`, which nothing holds: the first reservation, host image
+/// segment or kernel mapping after it, past space held for the title.
+fn free_end(page: usize) -> usize {
+    let mut at = page;
+    loop {
+        if at >= USER_END {
+            return USER_END;
+        }
+        if at != page && (mem::reservation(at).is_some() || mem::host_run(at).is_some()) {
+            return at;
+        }
+        let around = mem::around(at);
+        if let Some(hold) = around.held {
+            at = hold.end.min(around.after);
+            continue;
+        }
+        if at != page && mem::mapping_at(at).is_some() {
+            return at;
+        }
+        let stop = [around.after, mem::host_gap(at).end, USER_END]
+            .into_iter()
+            .fold(usize::MAX, usize::min);
+        let next = mem::next_mapping(at).map_or(USER_END, |mapping| mapping.range.start);
+        if next < stop {
+            return next;
+        }
+        at = stop;
+    }
 }
 
 /// # Safety
@@ -2271,5 +2372,199 @@ pub(crate) mod tests {
         let (n, error, _) = query_ex(usize::MAX, len - 1);
         assert_eq!((n, error), (0, 24));
         assert_eq!(free(base, 0, MEM_RELEASE), 1);
+    }
+
+    type Fields = (usize, usize, u32, usize, u32, u32, u32);
+
+    fn fields(info: &MEMORY_BASIC_INFORMATION) -> Fields {
+        (
+            info.BaseAddress as usize,
+            info.AllocationBase as usize,
+            info.AllocationProtect,
+            info.RegionSize,
+            info.State,
+            info.Protect,
+            info.Type,
+        )
+    }
+
+    fn all(at: usize) -> (Fields, Holder) {
+        let (info, holder) = describe_all(at).expect("below the end of user space");
+        (fields(&info), holder)
+    }
+
+    /// Maps `len` bytes at `at` with `prot` and `flags` over nothing else.
+    fn map_at(at: usize, len: usize, prot: i32, flags: i32, fd: i32) {
+        // SAFETY: FIXED_NOREPLACE never maps over anything.
+        let got = unsafe {
+            libc::mmap(
+                at as *mut c_void,
+                len,
+                prot,
+                flags | libc::MAP_FIXED_NOREPLACE,
+                fd,
+                0,
+            )
+        };
+        assert_eq!(got as usize, at);
+    }
+
+    fn unmap(at: usize, len: usize) {
+        // SAFETY: test mappings nothing refers into.
+        assert_eq!(unsafe { libc::munmap(at as *mut c_void, len) }, 0);
+    }
+
+    #[test]
+    fn the_title_s_regions_read_as_virtual_query_has_them() {
+        let _serial = serial();
+        let k = GRANULARITY;
+        let len = 8 * k;
+        let lo = quiet_range(len);
+        mem::hold(lo..lo + len).unwrap();
+        let image = mem::reserve(Place::At(lo + 2 * k), k, k, Owner::Image).unwrap();
+        mem::commit(image, PAGE, Access::ReadExecute).unwrap();
+        let reserved = alloc(lo + 4 * k, k, MEM_RESERVE, PAGE_NOACCESS);
+        assert_eq!(reserved, lo + 4 * k);
+        let committed = alloc(lo + 6 * k, k, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        assert_eq!(committed, lo + 6 * k);
+        assert_eq!(free(committed + PAGE, PAGE, MEM_DECOMMIT), 1);
+        let cases = [
+            ("image code", image + 5, Holder::Image, MEM_COMMIT),
+            ("image reserved", image + PAGE, Holder::Image, MEM_RESERVE),
+            ("reserved", reserved + 9, Holder::Title, MEM_RESERVE),
+            ("committed", committed, Holder::Title, MEM_COMMIT),
+            ("decommitted", committed + PAGE + 1, Holder::Title, MEM_RESERVE),
+            ("committed after", committed + 2 * PAGE, Holder::Title, MEM_COMMIT),
+        ];
+        for (name, at, holder, state) in cases {
+            let title = fields(&query(at));
+            assert_eq!(title.4, state, "{name}");
+            assert_eq!(all(at), (title, holder), "{name}");
+        }
+        assert_eq!(free(committed, 0, MEM_RELEASE), 1);
+        assert_eq!(free(reserved, 0, MEM_RELEASE), 1);
+        assert_eq!(free(image, 0, MEM_RELEASE), 1);
+    }
+
+    #[test]
+    fn space_held_for_the_title_is_free_up_to_its_next_reservation() {
+        let _serial = serial();
+        let k = GRANULARITY;
+        let len = 8 * k;
+        let lo = quiet_range(len);
+        mem::hold(lo..lo + len).unwrap();
+        assert!(mem::mapping_at(lo).is_some(), "held space is mapped");
+        let base = alloc(lo + 3 * k, k, MEM_RESERVE, PAGE_NOACCESS);
+        assert_eq!(base, lo + 3 * k);
+        let (info, holder) = all(lo + 5);
+        assert_eq!(holder, Holder::Free);
+        assert_eq!(
+            (info.0, info.1, info.3, info.4, info.6),
+            (lo, 0, 3 * k, MEM_FREE, 0)
+        );
+        assert_eq!(free(base, 0, MEM_RELEASE), 1);
+    }
+
+    #[test]
+    fn host_memory_the_title_reads_as_free_has_its_mapping_s_kind() {
+        let _serial = serial();
+        // glibc serves a block this large with a mapping of its own.
+        let len = 64 << 20;
+        // SAFETY: a plain allocation, freed below.
+        let block = unsafe { libc::malloc(len) } as usize;
+        assert_ne!(block, 0);
+        let at = block + len / 2;
+        assert_eq!(query(at).State, MEM_FREE, "the title's VirtualQuery is unchanged");
+        let ((base, start, _, size, state, protect, kind), holder) = all(at);
+        assert_eq!(holder, Holder::Host);
+        assert_eq!(
+            (state, protect, kind),
+            (MEM_COMMIT, PAGE_READWRITE, MEM_PRIVATE)
+        );
+        assert_eq!(base, at - at % PAGE);
+        assert!(start <= block && base + size >= block + len, "{start:#x} {size:#x}");
+        // SAFETY: allocated above.
+        unsafe { libc::free(block as *mut c_void) };
+    }
+
+    #[test]
+    fn host_mappings_read_by_access_and_kind_and_a_hole_runs_to_the_next() {
+        let _serial = serial();
+        let at = quiet_range(4 * PAGE);
+        let private = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS;
+        map_at(at, 3 * PAGE, libc::PROT_READ | libc::PROT_WRITE, private, -1);
+        unmap(at + PAGE, PAGE);
+        // SAFETY: our own page.
+        let none = unsafe { libc::mprotect((at + 2 * PAGE) as *mut c_void, PAGE, libc::PROT_NONE) };
+        assert_eq!(none, 0);
+        // SAFETY: a name and no flags.
+        let fd = unsafe { libc::memfd_create(c"regions".as_ptr(), libc::MFD_CLOEXEC) };
+        assert!(fd >= 0);
+        // SAFETY: our own descriptor.
+        assert_eq!(unsafe { libc::ftruncate(fd, PAGE as i64) }, 0);
+        map_at(at + 3 * PAGE, PAGE, libc::PROT_READ, libc::MAP_SHARED, fd);
+        // SAFETY: the mapping holds the file.
+        unsafe { libc::close(fd) };
+        let host = Holder::Host;
+        let cases: [(usize, Fields, Holder); 4] = [
+            (
+                at + 7,
+                (at, at, PAGE_READWRITE, PAGE, MEM_COMMIT, PAGE_READWRITE, MEM_PRIVATE),
+                host,
+            ),
+            (
+                at + PAGE + 7,
+                (at + PAGE, 0, 0, PAGE, MEM_FREE, PAGE_NOACCESS, 0),
+                Holder::Free,
+            ),
+            (
+                at + 2 * PAGE,
+                (at + 2 * PAGE, at + 2 * PAGE, PAGE_NOACCESS, PAGE, MEM_RESERVE, 0, MEM_PRIVATE),
+                host,
+            ),
+            (
+                at + 4 * PAGE - 1,
+                (at + 3 * PAGE, at + 3 * PAGE, PAGE_READONLY, PAGE, MEM_COMMIT, PAGE_READONLY, MEM_MAPPED),
+                host,
+            ),
+        ];
+        for (addr, want, holder) in cases {
+            assert_eq!(all(addr), (want, holder), "{addr:#x}");
+        }
+        assert_eq!(describe_all(USER_END).map(|(_, holder)| holder), None);
+        assert_eq!(all(USER_END - 1).0.3, PAGE);
+        unmap(at, PAGE);
+        unmap(at + 2 * PAGE, 2 * PAGE);
+    }
+
+    #[test]
+    fn a_walk_from_the_bottom_ends_at_the_top_of_user_space_and_passes_a_mapping_once() {
+        let _serial = serial();
+        let at = quiet_range(2 * PAGE);
+        let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS;
+        map_at(at, 2 * PAGE, libc::PROT_READ, flags, -1);
+        let mut cursor = 0x10000;
+        let mut seen = Vec::new();
+        let mut steps = 0;
+        while cursor < USER_END {
+            let (info, holder) = describe_all(cursor).expect("below the end");
+            assert_eq!(info.BaseAddress as usize, cursor);
+            assert!(info.RegionSize > 0 && info.RegionSize % PAGE == 0, "{cursor:#x}");
+            if (at..at + 2 * PAGE).contains(&cursor) {
+                seen.push((fields(&info), holder));
+            }
+            cursor += info.RegionSize;
+            steps += 1;
+            assert!(steps < 1 << 20, "the walk does not end");
+        }
+        assert_eq!(cursor, USER_END);
+        assert_eq!(
+            seen,
+            [(
+                (at, at, PAGE_READONLY, 2 * PAGE, MEM_COMMIT, PAGE_READONLY, MEM_PRIVATE),
+                Holder::Host
+            )]
+        );
+        unmap(at, 2 * PAGE);
     }
 }

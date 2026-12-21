@@ -690,11 +690,42 @@ fn emit_thunk(
 // Runtime dynamic detours
 // ---------------------------------------------------------------------------
 
+/// The owner of PengVIn's own links: no mod id holds a `/`, so no mod can remove or turn them off.
+pub(crate) const BUILTIN_OWNER: &str = "PengVIn/built-in";
+
 /// Error returned when [`install_runtime_detour`] rejects a detour request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RuntimeDetourError {
     Collision(HookCollision),
     Invalid(&'static str),
+    /// `expected` is not what the function starts with.
+    BytesDiffer,
+    /// The first instructions cannot be moved.
+    Unsupported,
+    /// No memory within reach of the target.
+    NoMemory,
+    /// The function's bytes could not be written now.
+    Busy,
+    /// Another hook of this mod covers the bytes.
+    Taken,
+    /// No such link or detour of this mod.
+    NotFound,
+}
+
+impl RuntimeDetourError {
+    /// The `PENGVIN_HOOK_*` answer for this refusal.
+    pub(crate) fn status(&self) -> u32 {
+        use pengvin_mod::detours as hook;
+        match self {
+            Self::Invalid(_) => hook::HOOK_INVALID,
+            Self::BytesDiffer => hook::HOOK_BYTES_DIFFER,
+            Self::Unsupported => hook::HOOK_UNSUPPORTED,
+            Self::NoMemory => hook::HOOK_NO_MEMORY,
+            Self::Busy => hook::HOOK_BUSY,
+            Self::Collision(_) | Self::Taken => hook::HOOK_TAKEN,
+            Self::NotFound => hook::HOOK_NOT_FOUND,
+        }
+    }
 }
 
 impl fmt::Display for RuntimeDetourError {
@@ -706,25 +737,123 @@ impl fmt::Display for RuntimeDetourError {
                 col.address, col.owner, col.requester
             ),
             Self::Invalid(msg) => f.write_str(msg),
+            Self::BytesDiffer => f.write_str("target bytes do not match expected prologue"),
+            Self::Unsupported => f.write_str("prologue cannot be relocated"),
+            Self::NoMemory => f.write_str("no memory within reach of the target"),
+            Self::Busy => f.write_str("failed to patch target code"),
+            Self::Taken => f.write_str("target overlaps another hook of this mod"),
+            Self::NotFound => f.write_str("no such detour of this mod"),
         }
     }
 }
 
 impl std::error::Error for RuntimeDetourError {}
 
+/// A detour that holds a function alone (`install_detour`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct RuntimeDetour {
     owner: String,
     target: usize,
     trampoline: usize,
     original_bytes: Vec<u8>,
+    /// The jump written over `original_bytes`.
+    patch_bytes: Vec<u8>,
+    /// Off: the function's own bytes are back until it is turned on again.
+    enabled: bool,
+}
+
+/// A function that chained detours share. Its jump lands on a head that jumps through
+/// `head_slot` to the newest link's entry, or to `trampoline` (the moved first instructions)
+/// when no link is left. Every change is one aligned store into a slot of a writable data page.
+#[derive(Debug)]
+struct Chain {
+    target: usize,
+    original_bytes: Vec<u8>,
+    patch_bytes: Vec<u8>,
+    trampoline: usize,
+    head_slot: usize,
+    /// Newest first.
+    links: Vec<Link>,
+    /// Unlinked links: their originals still lead down the chain.
+    retired: Vec<Link>,
+}
+
+/// One detour in a [`Chain`]. Its block is never freed.
+#[derive(Debug)]
+struct Link {
+    handle: u64,
+    owner: String,
+    /// `jmp [detour_slot]`: where the link before it (or the head) jumps.
+    entry: usize,
+    /// `jmp [next_slot]`: the original this link's detour calls.
+    original: usize,
+    detour: usize,
+    detour_slot: usize,
+    next_slot: usize,
+}
+
+enum Entry {
+    Exclusive(RuntimeDetour),
+    Chain(Chain),
+}
+
+impl Entry {
+    fn bytes(&self) -> Range<usize> {
+        let (target, len) = match self {
+            Entry::Exclusive(d) => (d.target, d.original_bytes.len()),
+            Entry::Chain(c) => (c.target, c.original_bytes.len()),
+        };
+        target..target.saturating_add(len)
+    }
+
+    /// The mod a request from `mod_id` collides with; `mod_id` itself when it holds a link.
+    fn owner_for<'a>(&'a self, mod_id: &'a str) -> &'a str {
+        match self {
+            Entry::Exclusive(d) => &d.owner,
+            Entry::Chain(c) if c.links.iter().any(|l| l.owner == mod_id) => mod_id,
+            Entry::Chain(c) => c.links.last().map_or("", |l| l.owner.as_str()),
+        }
+    }
+}
+
+impl Chain {
+    /// Whether `expected` is what the function starts with: the saved bytes, then its own.
+    fn starts_with(&self, expected: &[u8]) -> bool {
+        let saved = self.original_bytes.len().min(expected.len());
+        expected[..saved] == self.original_bytes[..saved]
+            && (expected.len() == saved || matches_title(self.target + saved, &expected[saved..]))
+    }
+}
+
+/// A slot of a chain block's data page, which the block's jumps read.
+fn slot(at: usize) -> &'static AtomicUsize {
+    // SAFETY: chain data pages are never freed and stay writable; their slots are 8-aligned.
+    unsafe { AtomicUsize::from_ptr(at as *mut usize) }
+}
+
+/// `jmp [rip + disp32]` at `at`, through the slot at `slot`.
+fn jump_through(at: usize, slot: usize) -> Option<[u8; 6]> {
+    let rel = i32::try_from(slot as i64 - (at as i64 + 6)).ok()?;
+    let [a, b, c, d] = rel.to_le_bytes();
+    Some([0xFF, 0x25, a, b, c, d])
+}
+
+/// Whether code can run at `at`, as the table or else the kernel has it.
+fn executable(at: usize) -> bool {
+    use pengvin_linux::mem::{Access, State};
+    let runs = |access| matches!(access, Access::ReadExecute | Access::ReadWriteExecute);
+    match pengvin_linux::mem::query(at) {
+        Some(info) => info.state == State::Committed && runs(info.access),
+        None => pengvin_linux::mem::kernel_access(at).is_some_and(runs),
+    }
 }
 
 /// Thread-safe registry of dynamically installed runtime function detours with per-mod
 /// ownership and cross-mod collision tracking.
 pub(crate) struct RuntimeHooks {
-    active: Mutex<HashMap<usize, RuntimeDetour>>,
+    active: Mutex<HashMap<usize, Entry>>,
     collisions: Mutex<Vec<HookCollision>>,
+    next_handle: AtomicU64,
 }
 
 impl RuntimeHooks {
@@ -732,28 +861,28 @@ impl RuntimeHooks {
         Self {
             active: Mutex::new(HashMap::new()),
             collisions: Mutex::new(Vec::new()),
+            next_handle: AtomicU64::new(1),
         }
     }
 
     fn check_overlap(
         &self,
-        active: &HashMap<usize, RuntimeDetour>,
+        active: &HashMap<usize, Entry>,
         mod_id: &str,
         target: usize,
         end: usize,
     ) -> std::result::Result<(), RuntimeDetourError> {
         let Some(existing) = active.values().find(|existing| {
-            let existing_end = existing
-                .target
-                .saturating_add(existing.original_bytes.len());
-            target < existing_end && existing.target < end
+            let bytes = existing.bytes();
+            target < bytes.end && bytes.start < end
         }) else {
             return Ok(());
         };
-        if !existing.owner.is_empty() && !mod_id.is_empty() && existing.owner != mod_id {
+        let owner = existing.owner_for(mod_id);
+        if !owner.is_empty() && !mod_id.is_empty() && owner != mod_id {
             let collision = HookCollision {
                 address: target,
-                owner: existing.owner.clone(),
+                owner: owner.to_owned(),
                 requester: mod_id.to_owned(),
                 kind: "detour",
             };
@@ -857,19 +986,21 @@ impl RuntimeHooks {
 
         active.insert(
             target,
-            RuntimeDetour {
+            Entry::Exclusive(RuntimeDetour {
                 owner: mod_id.to_owned(),
                 target,
                 trampoline: tramp_addr,
                 original_bytes,
-            },
+                patch_bytes,
+                enabled: true,
+            }),
         );
         Ok(tramp_addr)
     }
 
     pub(crate) fn remove(&self, mod_id: &str, target: usize) -> bool {
         let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(existing) = active.get(&target) else {
+        let Some(Entry::Exclusive(existing)) = active.get(&target) else {
             return false;
         };
         if existing.owner != mod_id {
@@ -878,31 +1009,44 @@ impl RuntimeHooks {
         let Some(record) = active.remove(&target) else {
             return false;
         };
+        let Entry::Exclusive(detour) = &record else {
+            unreachable!("checked above");
+        };
         // SAFETY: restoring the exact bytes originally displaced at `target`.
-        if unsafe { patch_code_atomic(target, &record.original_bytes) }.is_err() {
+        if unsafe { patch_code_atomic(target, &detour.original_bytes) }.is_err() {
             active.insert(target, record);
             return false;
         }
         true
     }
 
+    /// Unlinks every link of `mod_id` and removes its `install_detour` detours.
     pub(crate) fn remove_all_for_mod(&self, mod_id: &str) -> usize {
         let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
         let targets: Vec<usize> = active
             .values()
-            .filter(|d| d.owner == mod_id)
-            .map(|d| d.target)
+            .filter_map(|e| match e {
+                Entry::Exclusive(d) if d.owner == mod_id => Some(d.target),
+                _ => None,
+            })
             .collect();
         let mut removed = 0;
         for target in targets {
             if let Some(record) = active.remove(&target) {
+                let Entry::Exclusive(detour) = &record else {
+                    unreachable!("collected above");
+                };
                 // SAFETY: restoring the exact bytes originally displaced at `target`.
-                if unsafe { patch_code_atomic(target, &record.original_bytes) }.is_ok() {
+                if unsafe { patch_code_atomic(target, &detour.original_bytes) }.is_ok() {
                     removed += 1;
                 } else {
                     active.insert(target, record);
                 }
             }
+        }
+        while let Some((target, at)) = Self::find_link(&active, |l| l.owner == mod_id) {
+            Self::unlink(&mut active, target, at);
+            removed += 1;
         }
         removed
     }
@@ -912,7 +1056,269 @@ impl RuntimeHooks {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&target)
-            .map(|d| d.trampoline)
+            .map(|e| match e {
+                Entry::Exclusive(d) => d.trampoline,
+                Entry::Chain(c) => c.trampoline,
+            })
+    }
+
+    /// Turns `mod_id`'s `install_detour` detour on `target` off (the function's own bytes come
+    /// back) or on (its jump is written again).
+    pub(crate) fn set_target_enabled(
+        &self,
+        mod_id: &str,
+        target: usize,
+        enabled: bool,
+    ) -> std::result::Result<(), RuntimeDetourError> {
+        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(Entry::Exclusive(detour)) = active.get_mut(&target) else {
+            return Err(RuntimeDetourError::NotFound);
+        };
+        if detour.owner != mod_id {
+            return Err(RuntimeDetourError::NotFound);
+        }
+        if detour.enabled == enabled {
+            return Ok(());
+        }
+        let bytes = if enabled { &detour.patch_bytes } else { &detour.original_bytes };
+        // SAFETY: `target` holds either of the two byte runs this record wrote or saved there.
+        unsafe { patch_code_atomic(target, bytes) }.map_err(|error| {
+            tracing::warn!(%error, target = format_args!("{target:#x}"), "mods: a detour could not be turned on or off");
+            RuntimeDetourError::Busy
+        })?;
+        detour.enabled = enabled;
+        Ok(())
+    }
+
+    /// Links `detour` in front of the detours chained on `target`, chaining it first if no one
+    /// has. Answers the link's handle and its original, which `original` holds before the link
+    /// goes live.
+    pub(crate) fn install_chained(
+        &self,
+        mod_id: &str,
+        target: usize,
+        expected: Option<&[u8]>,
+        detour: usize,
+        original: Option<&AtomicUsize>,
+    ) -> std::result::Result<(u64, usize), RuntimeDetourError> {
+        use RuntimeDetourError as E;
+        if target < MIN_VALID_ADDR
+            || detour < MIN_VALID_ADDR
+            || !executable(target)
+            || !executable(detour)
+        {
+            return Err(E::Invalid("target or detour is not code"));
+        }
+        let expected = expected.filter(|slice| !slice.is_empty());
+        if let Some(exp) = expected
+            && !(5..=MAX_ENTRY_PROLOGUE).contains(&exp.len())
+        {
+            return Err(E::Invalid("invalid prologue length"));
+        }
+
+        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+
+        if let Some(Entry::Chain(chain)) = active.get_mut(&target) {
+            // The jump covers the function's first bytes: compare against the saved ones.
+            if let Some(exp) = expected
+                && !chain.starts_with(exp)
+            {
+                return Err(E::BytesDiffer);
+            }
+            let next = slot(chain.head_slot).load(Ordering::Acquire);
+            let link = self.link(mod_id, target, detour, next)?;
+            if let Some(original) = original {
+                original.store(link.original, Ordering::SeqCst);
+            }
+            slot(chain.head_slot).store(link.entry, Ordering::Release);
+            let made = (link.handle, link.original);
+            chain.links.insert(0, link);
+            return Ok(made);
+        }
+
+        let taken = |error| match error {
+            E::Invalid(_) => E::Taken,
+            other => other,
+        };
+        let probe_len = expected.map_or(5, <[u8]>::len);
+        let probe_end = target
+            .checked_add(probe_len)
+            .ok_or(E::Invalid("target range overflow"))?;
+        self.check_overlap(&active, mod_id, target, probe_end)
+            .map_err(taken)?;
+
+        let (original_bytes, prologue) = match expected {
+            Some(exp) => {
+                if !matches_title(target, exp) {
+                    return Err(E::BytesDiffer);
+                }
+                (exp.to_vec(), Prologue::decode(target, exp).ok_or(E::Unsupported)?)
+            }
+            None => Prologue::read(target).map_err(|_why| E::Unsupported)?,
+        };
+        // A thread inside a moved call's callee would return into the jump.
+        if prologue.calls() {
+            return Err(E::Unsupported);
+        }
+        let len = original_bytes.len();
+        let end = target
+            .checked_add(len)
+            .ok_or(E::Invalid("target range overflow"))?;
+        self.check_overlap(&active, mod_id, target, end)
+            .map_err(taken)?;
+
+        // Head: `jmp [head_slot]`, then the moved first instructions and a jump back.
+        let mut trampoline = 0;
+        let (head, head_slot) =
+            near::emit_near_with_data("detour chain", target, prologue.reach.clone(), |code, data| {
+                let mut c = jump_through(code, data)?.to_vec();
+                c.resize(8, 0xCC);
+                trampoline = code + c.len();
+                prologue.emit(code, &mut c)?;
+                c.extend_from_slice(&near::absolute_jump(end));
+                Some(c)
+            })
+            .ok_or(E::NoMemory)?;
+        let mut patch_bytes = near::jump(target, head).ok_or(E::NoMemory)?.to_vec();
+        patch_bytes.resize(len, 0x90);
+        slot(head_slot).store(trampoline, Ordering::Release);
+
+        let link = self.link(mod_id, target, detour, trampoline)?;
+        if let Some(original) = original {
+            original.store(link.original, Ordering::SeqCst);
+        }
+        slot(head_slot).store(link.entry, Ordering::Release);
+        // SAFETY: `target..end` is verified readable code; `patch_code_atomic` temporarily opens
+        // RWX, writes the leading jump atomically, flushes ordering, and restores RX.
+        if unsafe { patch_code_atomic(target, &patch_bytes) }.is_err() {
+            if let Some(original) = original {
+                original.store(0, Ordering::SeqCst);
+            }
+            return Err(E::Busy);
+        }
+        let made = (link.handle, link.original);
+        active.insert(
+            target,
+            Entry::Chain(Chain {
+                target,
+                original_bytes,
+                patch_bytes,
+                trampoline,
+                head_slot,
+                links: vec![link],
+                retired: Vec::new(),
+            }),
+        );
+        Ok(made)
+    }
+
+    /// A new link's block: `entry` jumps to `detour`, `original` to `next`.
+    fn link(
+        &self,
+        mod_id: &str,
+        target: usize,
+        detour: usize,
+        next: usize,
+    ) -> std::result::Result<Link, RuntimeDetourError> {
+        let (entry, data) =
+            near::emit_near_with_data("detour chain link", target, target..target + 5, |code, data| {
+                let mut c = jump_through(code, data)?.to_vec();
+                c.resize(8, 0xCC);
+                c.extend_from_slice(&jump_through(code + 8, data + 8)?);
+                Some(c)
+            })
+            .ok_or(RuntimeDetourError::NoMemory)?;
+        let link = Link {
+            handle: self.next_handle.fetch_add(1, Ordering::Relaxed),
+            owner: mod_id.to_owned(),
+            entry,
+            original: entry + 8,
+            detour,
+            detour_slot: data,
+            next_slot: data + 8,
+        };
+        slot(link.detour_slot).store(detour, Ordering::Release);
+        slot(link.next_slot).store(next, Ordering::Release);
+        Ok(link)
+    }
+
+    /// The chain and place of the first live link that `pick` accepts.
+    fn find_link(
+        active: &HashMap<usize, Entry>,
+        pick: impl Fn(&Link) -> bool,
+    ) -> Option<(usize, usize)> {
+        active.iter().find_map(|(&target, entry)| match entry {
+            Entry::Chain(chain) => chain.links.iter().position(&pick).map(|at| (target, at)),
+            Entry::Exclusive(_) => None,
+        })
+    }
+
+    /// Takes the link at `at` out of `target`'s chain: every slot that jumps to its entry jumps
+    /// where its original does. With the last link gone the function's own bytes come back,
+    /// unless something else has written over the chain's jump since.
+    fn unlink(active: &mut HashMap<usize, Entry>, target: usize, at: usize) {
+        let Some(Entry::Chain(chain)) = active.get_mut(&target) else {
+            return;
+        };
+        let link = chain.links.remove(at);
+        let next = slot(link.next_slot).load(Ordering::Acquire);
+        let slots = chain
+            .links
+            .iter()
+            .chain(&chain.retired)
+            .map(|l| l.next_slot)
+            .chain([chain.head_slot]);
+        for jump in slots {
+            let _ = slot(jump).compare_exchange(link.entry, next, Ordering::AcqRel, Ordering::Relaxed);
+        }
+        chain.retired.push(link);
+        if !chain.links.is_empty() {
+            return;
+        }
+        let ours = matches_title(target, &chain.patch_bytes);
+        // SAFETY: the chain's jump is still at `target`; these are the bytes it displaced.
+        if ours && unsafe { patch_code_atomic(target, &chain.original_bytes) }.is_err() {
+            tracing::warn!(
+                target = format_args!("{target:#x}"),
+                "mods: a detour chain's function could not be restored; calls go straight to it"
+            );
+            return;
+        }
+        active.remove(&target);
+    }
+
+    /// Unlinks `mod_id`'s link `handle`.
+    pub(crate) fn remove_link(
+        &self,
+        mod_id: &str,
+        handle: u64,
+    ) -> std::result::Result<(), RuntimeDetourError> {
+        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        let (target, at) =
+            Self::find_link(&active, |l| l.handle == handle && l.owner == mod_id)
+                .ok_or(RuntimeDetourError::NotFound)?;
+        Self::unlink(&mut active, target, at);
+        Ok(())
+    }
+
+    /// Off: calls through `mod_id`'s link `handle` go straight on down the chain.
+    pub(crate) fn set_link_enabled(
+        &self,
+        mod_id: &str,
+        handle: u64,
+        enabled: bool,
+    ) -> std::result::Result<(), RuntimeDetourError> {
+        let active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        let (target, at) =
+            Self::find_link(&active, |l| l.handle == handle && l.owner == mod_id)
+                .ok_or(RuntimeDetourError::NotFound)?;
+        let Some(Entry::Chain(chain)) = active.get(&target) else {
+            unreachable!("found above");
+        };
+        let link = &chain.links[at];
+        let to = if enabled { link.detour } else { link.original };
+        slot(link.detour_slot).store(to, Ordering::Release);
+        Ok(())
     }
 
     pub(crate) fn collisions(&self) -> Vec<HookCollision> {
@@ -954,6 +1360,45 @@ pub(crate) fn install_runtime_detour(
 /// Removes a runtime detour at `target` if and only if it is owned by `mod_id`.
 pub(crate) fn remove_runtime_detour(mod_id: &str, target: usize) -> bool {
     runtime_hooks().remove(mod_id, target)
+}
+
+/// [`RuntimeHooks::install_chained`] on the process's detours.
+pub(crate) fn install_chained_detour(
+    mod_id: &str,
+    target: usize,
+    expected: Option<&[u8]>,
+    detour: usize,
+    original: Option<&AtomicUsize>,
+) -> std::result::Result<u64, RuntimeDetourError> {
+    runtime_hooks()
+        .install_chained(mod_id, target, expected, detour, original)
+        .map(|(handle, _)| handle)
+}
+
+/// [`RuntimeHooks::remove_link`] on the process's detours.
+pub(crate) fn remove_chained_detour(
+    mod_id: &str,
+    handle: u64,
+) -> std::result::Result<(), RuntimeDetourError> {
+    runtime_hooks().remove_link(mod_id, handle)
+}
+
+/// [`RuntimeHooks::set_link_enabled`] on the process's detours.
+pub(crate) fn set_chained_detour_enabled(
+    mod_id: &str,
+    handle: u64,
+    enabled: bool,
+) -> std::result::Result<(), RuntimeDetourError> {
+    runtime_hooks().set_link_enabled(mod_id, handle, enabled)
+}
+
+/// [`RuntimeHooks::set_target_enabled`] on the process's detours.
+pub(crate) fn set_runtime_detour_enabled(
+    mod_id: &str,
+    target: usize,
+    enabled: bool,
+) -> std::result::Result<(), RuntimeDetourError> {
+    runtime_hooks().set_target_enabled(mod_id, target, enabled)
 }
 
 /// Removes every runtime detour owned by `mod_id`, restoring original bytes.
@@ -1834,6 +2279,387 @@ mod tests {
         // Cleanup `gamma`.
         assert_eq!(hooks.remove_all_for_mod("gamma"), 1);
         assert_eq!(hooks.trampoline(target2), None);
+    }
+
+    /// `lea eax, [rcx + rdx]; nop; nop; ret`
+    const ADD: [u8; 6] = [0x8D, 0x04, 0x11, 0x90, 0x90, 0xC3];
+
+    /// A fresh copy of [`ADD`] on its own code page: its address and the function.
+    fn add_fn() -> (usize, extern "win64" fn(u32, u32) -> u32) {
+        let at = pengvin_linux::mem::code(&ADD).unwrap().as_ptr() as usize;
+        // SAFETY: a Win64 `fn(u32, u32) -> u32` on an RX page that lives for the process.
+        (at, unsafe { std::mem::transmute::<usize, extern "win64" fn(u32, u32) -> u32>(at) })
+    }
+
+    /// Calls the original whose address `slot` holds.
+    fn via(slot: &AtomicUsize, a: u32, b: u32) -> u32 {
+        // SAFETY: the slot holds an original a detour install wrote, a Win64 add function.
+        let f = unsafe {
+            std::mem::transmute::<usize, extern "win64" fn(u32, u32) -> u32>(
+                slot.load(Ordering::Acquire),
+            )
+        };
+        f(a, b)
+    }
+
+    fn bytes_at(at: usize) -> [u8; 6] {
+        // SAFETY: a readable test code page.
+        unsafe { (at as *const [u8; 6]).read() }
+    }
+
+    #[test]
+    fn chained_detours_run_newest_first_and_unlinking_any_keeps_every_original_working() {
+        static A: AtomicUsize = AtomicUsize::new(0);
+        static B: AtomicUsize = AtomicUsize::new(0);
+        static C: AtomicUsize = AtomicUsize::new(0);
+        extern "win64" fn plus_100(a: u32, b: u32) -> u32 {
+            via(&A, a, b) + 100
+        }
+        extern "win64" fn times_10(a: u32, b: u32) -> u32 {
+            via(&B, a, b) * 10
+        }
+        extern "win64" fn plus_1000(a: u32, b: u32) -> u32 {
+            via(&C, a, b) + 1000
+        }
+        let (target, call) = add_fn();
+        let hooks = RuntimeHooks::new();
+        let install = |owner, detour: usize, slot| {
+            hooks
+                .install_chained(owner, target, None, detour, Some(slot))
+                .unwrap()
+                .0
+        };
+
+        let a = install("mod-a", plus_100 as *const () as usize, &A);
+        assert_eq!(call(2, 5), 107);
+        let b = install("mod-b", times_10 as *const () as usize, &B);
+        // B runs first and its original is A, whose original is the function.
+        assert_eq!(call(2, 5), 1070);
+        assert_eq!(via(&A, 2, 5), 7);
+        assert_eq!(via(&B, 2, 5), 107);
+        let trampoline = hooks.trampoline(target).unwrap();
+        assert_eq!(via(&AtomicUsize::new(trampoline), 2, 5), 7);
+        let c = install("mod-c", plus_1000 as *const () as usize, &C);
+        assert_eq!(call(2, 5), 2070);
+
+        // Unlinking the middle link keeps the chain, and its original still runs what was below.
+        hooks.remove_link("mod-b", b).unwrap();
+        assert_eq!(call(2, 5), 1107);
+        assert_eq!(via(&B, 2, 5), 107);
+        assert_eq!(via(&C, 2, 5), 107);
+
+        // Unlinking what a removed link's original led to moves that original on as well.
+        hooks.remove_link("mod-a", a).unwrap();
+        assert_eq!(call(2, 5), 1007);
+        assert_eq!(via(&B, 2, 5), 7);
+        assert_eq!(via(&A, 2, 5), 7);
+
+        // The last link brings back the function's exact bytes.
+        hooks.remove_link("mod-c", c).unwrap();
+        assert_eq!(call(2, 5), 7);
+        assert_eq!(bytes_at(target), ADD);
+        assert_eq!(hooks.trampoline(target), None);
+        for slot in [&A, &B, &C] {
+            assert_eq!(via(slot, 2, 5), 7, "originals stay callable");
+        }
+        assert_eq!(
+            hooks.remove_link("mod-c", c),
+            Err(RuntimeDetourError::NotFound)
+        );
+    }
+
+    #[test]
+    fn a_link_turned_off_is_skipped_and_only_its_own_mod_can_change_it() {
+        static A: AtomicUsize = AtomicUsize::new(0);
+        static B: AtomicUsize = AtomicUsize::new(0);
+        extern "win64" fn plus_100(a: u32, b: u32) -> u32 {
+            via(&A, a, b) + 100
+        }
+        extern "win64" fn times_10(a: u32, b: u32) -> u32 {
+            via(&B, a, b) * 10
+        }
+        let (target, call) = add_fn();
+        let hooks = RuntimeHooks::new();
+        let a = hooks
+            .install_chained("mod-a", target, None, plus_100 as *const () as usize, Some(&A))
+            .unwrap()
+            .0;
+        let b = hooks
+            .install_chained("mod-b", target, None, times_10 as *const () as usize, Some(&B))
+            .unwrap()
+            .0;
+        assert_eq!(call(2, 5), 1070);
+
+        let not_found = Err(RuntimeDetourError::NotFound);
+        let steps = [
+            ("b off", "mod-b", b, false, Ok(()), 107),
+            ("a off", "mod-a", a, false, Ok(()), 7),
+            ("a on by another mod", "mod-b", a, true, not_found.clone(), 7),
+            ("b on", "mod-b", b, true, Ok(()), 70),
+            ("a on", "mod-a", a, true, Ok(()), 1070),
+            ("b off again", "mod-b", b, false, Ok(()), 107),
+        ];
+        for (name, owner, handle, enabled, want, result) in steps {
+            assert_eq!(hooks.set_link_enabled(owner, handle, enabled), want, "{name}");
+            assert_eq!(call(2, 5), result, "{name}");
+        }
+        assert_eq!(
+            hooks.set_link_enabled("mod-a", 0xDEAD, true),
+            Err(RuntimeDetourError::NotFound)
+        );
+        assert_eq!(hooks.remove_link("mod-a", b), Err(RuntimeDetourError::NotFound));
+        assert_eq!(hooks.remove_all_for_mod("mod-a"), 1);
+        assert_eq!(hooks.remove_all_for_mod("mod-b"), 1);
+        assert_eq!(bytes_at(target), ADD);
+    }
+
+    #[test]
+    fn chains_and_exclusive_detours_refuse_each_other() {
+        extern "win64" fn detour(a: u32, b: u32) -> u32 {
+            a + b + 1
+        }
+        let detour = detour as *const () as usize;
+        let (held, held_call) = add_fn();
+        let (chained, _) = add_fn();
+        let hooks = RuntimeHooks::new();
+        hooks.install("alpha", held, None, detour, None).unwrap();
+        hooks.install_chained("alpha", chained, None, detour, None).unwrap();
+
+        // A chain on an exclusive detour, by any mod, is taken.
+        for owner in ["alpha", "beta"] {
+            let got = hooks.install_chained(owner, held, None, detour, None).unwrap_err();
+            assert_eq!(got.status(), pengvin_mod::detours::HOOK_TAKEN, "{owner}");
+        }
+        // Inside an exclusive detour's bytes too.
+        let got = hooks.install_chained("beta", held + 2, None, detour, None).unwrap_err();
+        assert_eq!(got.status(), pengvin_mod::detours::HOOK_TAKEN);
+        assert_eq!(held_call(2, 5), 8);
+
+        // `install_detour` on a chained function keeps failing as before.
+        assert!(matches!(
+            hooks.install("alpha", chained, None, detour, None),
+            Err(RuntimeDetourError::Invalid(_))
+        ));
+        assert!(matches!(
+            hooks.install("beta", chained, None, detour, None),
+            Err(RuntimeDetourError::Collision(HookCollision { ref owner, .. })) if owner == "alpha"
+        ));
+        assert!(!hooks.remove("alpha", chained), "remove_detour does not unlink chains");
+        assert_eq!(hooks.remove_all_for_mod("alpha"), 2);
+        assert_eq!((bytes_at(held), bytes_at(chained)), (ADD, ADD));
+    }
+
+    #[test]
+    fn expected_bytes_of_a_chained_function_are_its_own_not_the_jump() {
+        extern "win64" fn detour(a: u32, b: u32) -> u32 {
+            a + b + 1
+        }
+        let detour = detour as *const () as usize;
+        let (target, call) = add_fn();
+        let hooks = RuntimeHooks::new();
+        hooks
+            .install_chained("alpha", target, Some(&ADD[..5]), detour, None)
+            .unwrap();
+        let live = bytes_at(target);
+        assert_eq!(live[0], 0xE9);
+
+        let cases: &[(&str, &[u8], bool)] = &[
+            ("saved bytes", &ADD[..5], true),
+            ("saved bytes and the function's own after them", &ADD, true),
+            ("the jump now there", &live[..5], false),
+            ("a wrong byte after the saved ones", &[0x8D, 0x04, 0x11, 0x90, 0x90, 0xCC], false),
+        ];
+        for &(name, expected, ok) in cases {
+            let got = hooks.install_chained("beta", target, Some(expected), detour, None);
+            match got {
+                Ok((handle, _)) => {
+                    assert!(ok, "{name}");
+                    hooks.remove_link("beta", handle).unwrap();
+                }
+                Err(error) => {
+                    assert!(!ok, "{name}");
+                    assert_eq!(error, RuntimeDetourError::BytesDiffer, "{name}");
+                }
+            }
+        }
+        assert_eq!(call(2, 5), 8);
+        hooks.remove_all_for_mod("alpha");
+        assert_eq!(bytes_at(target), ADD);
+    }
+
+    /// The title's alert-button function's 16-byte prologue (eight REX and plain pushes, then
+    /// `sub rsp, 0x38`), here around `lea eax, [rcx + rdx]` with the matching epilogue.
+    const PUSHES_ADD: [u8; 36] = [
+        0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x38,
+        0x8D, 0x04, 0x11, // lea eax, [rcx + rdx]
+        0x48, 0x83, 0xC4, 0x38, // add rsp, 0x38
+        0x5B, 0x5D, 0x5F, 0x5E, // pop rbx, rbp, rdi, rsi
+        0x41, 0x5C, 0x41, 0x5D, 0x41, 0x5E, 0x41, 0x5F, // pop r12, r13, r14, r15
+        0xC3,
+    ];
+
+    #[test]
+    fn a_mod_checks_the_whole_prologue_in_front_of_pengvins_builtin_link() {
+        static PENGVIN: AtomicUsize = AtomicUsize::new(0);
+        static MOD: AtomicUsize = AtomicUsize::new(0);
+        extern "win64" fn pengvin(a: u32, b: u32) -> u32 {
+            via(&PENGVIN, a, b) + 100
+        }
+        extern "win64" fn vise(a: u32, b: u32) -> u32 {
+            via(&MOD, a, b) * 10
+        }
+        let target = pengvin_linux::mem::code(&PUSHES_ADD).unwrap().as_ptr() as usize;
+        // SAFETY: a Win64 `fn(u32, u32) -> u32` on an RX page that lives for the process.
+        let call = unsafe { std::mem::transmute::<usize, extern "win64" fn(u32, u32) -> u32>(target) };
+        assert_eq!(call(2, 5), 7);
+        let hooks = RuntimeHooks::new();
+
+        // PengVIn's menu checks the first eight bytes, as its direct patch did.
+        hooks
+            .install_chained(BUILTIN_OWNER, target, Some(&PUSHES_ADD[..8]), pengvin as *const () as usize, Some(&PENGVIN))
+            .unwrap();
+        assert_eq!(call(2, 5), 107);
+        // A mod expecting all sixteen prologue bytes still finds them, behind PengVIn's jump.
+        let link = hooks
+            .install_chained("vise", target, Some(&PUSHES_ADD[..16]), vise as *const () as usize, Some(&MOD))
+            .unwrap()
+            .0;
+        assert_eq!(call(2, 5), 1070);
+
+        // The mod going leaves PengVIn's link working.
+        hooks.remove_link("vise", link).unwrap();
+        assert_eq!(call(2, 5), 107);
+        assert_eq!(via(&PENGVIN, 2, 5), 7);
+    }
+
+    #[test]
+    fn no_mod_id_can_own_pengvins_builtin_links() {
+        // A mod holding this id could unlink or turn off PengVIn's own hooks when it closes.
+        assert!(!super::super::packages::is_valid_mod_id(BUILTIN_OWNER));
+    }
+
+    #[test]
+    fn removing_a_mod_unlinks_only_its_own_links_and_detours() {
+        static B: AtomicUsize = AtomicUsize::new(0);
+        extern "win64" fn plus_100(a: u32, b: u32) -> u32 {
+            a + b + 100
+        }
+        extern "win64" fn times_10(a: u32, b: u32) -> u32 {
+            via(&B, a, b) * 10
+        }
+        let (target, call) = add_fn();
+        let (held, held_call) = add_fn();
+        let hooks = RuntimeHooks::new();
+        hooks
+            .install_chained("mod-b", target, None, times_10 as *const () as usize, Some(&B))
+            .unwrap();
+        hooks
+            .install_chained("mod-a", target, None, plus_100 as *const () as usize, None)
+            .unwrap();
+        hooks
+            .install("mod-a", held, None, plus_100 as *const () as usize, None)
+            .unwrap();
+        assert_eq!((call(2, 5), held_call(2, 5)), (107, 107));
+
+        assert_eq!(hooks.remove_all_for_mod("mod-a"), 2);
+        assert_eq!((call(2, 5), held_call(2, 5)), (70, 7));
+        assert_eq!(bytes_at(held), ADD);
+        assert_eq!(hooks.remove_all_for_mod("mod-b"), 1);
+        assert_eq!(bytes_at(target), ADD);
+    }
+
+    #[test]
+    fn an_exclusive_detour_turned_off_restores_the_function_until_turned_on() {
+        static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+        extern "win64" fn detour(a: u32, b: u32) -> u32 {
+            via(&ORIGINAL, a, b) * 10 + 3
+        }
+        let (target, call) = add_fn();
+        let hooks = RuntimeHooks::new();
+        hooks
+            .install("mod-a", target, None, detour as *const () as usize, Some(&ORIGINAL))
+            .unwrap();
+        let hooked = bytes_at(target);
+
+        let steps: &[(&str, &str, bool, std::result::Result<(), RuntimeDetourError>, u32)] = &[
+            ("off", "mod-a", false, Ok(()), 7),
+            ("off again", "mod-a", false, Ok(()), 7),
+            ("on by another mod", "mod-b", true, Err(RuntimeDetourError::NotFound), 7),
+            ("on", "mod-a", true, Ok(()), 73),
+            ("off before removal", "mod-a", false, Ok(()), 7),
+        ];
+        for (name, owner, enabled, want, result) in steps {
+            assert_eq!(&hooks.set_target_enabled(owner, target, *enabled), want, "{name}");
+            assert_eq!(call(2, 5), *result, "{name}");
+            let bytes = if *result == 7 { ADD } else { hooked };
+            assert_eq!(bytes_at(target), bytes, "{name}");
+            assert_eq!(via(&ORIGINAL, 2, 5), 7, "{name}: the original stays callable");
+        }
+        assert!(hooks.remove("mod-a", target));
+        assert_eq!(bytes_at(target), ADD);
+        assert_eq!(
+            hooks.set_target_enabled("mod-a", target, true),
+            Err(RuntimeDetourError::NotFound)
+        );
+        assert_eq!(call(2, 5), 7);
+    }
+
+    #[test]
+    fn chained_install_refusals_answer_their_own_status() {
+        use pengvin_mod::detours::*;
+        extern "win64" fn detour(a: u32, b: u32) -> u32 {
+            a + b
+        }
+        let detour = detour as *const () as usize;
+        let data = Box::new([0u8; 16]);
+        let data = data.as_ptr() as usize;
+        let (target, _) = add_fn();
+        // `call next; ret`: a moved call.
+        let calls = pengvin_linux::mem::code(&[0xE8, 0, 0, 0, 0, 0xC3]).unwrap().as_ptr() as usize;
+        // `ret` inside the first five bytes cannot be moved.
+        let returns = pengvin_linux::mem::code(&[0xC3, 0x90, 0x90, 0x90, 0x90, 0x90])
+            .unwrap()
+            .as_ptr() as usize;
+        let hooks = RuntimeHooks::new();
+
+        let cases: &[(&str, usize, Option<&[u8]>, usize, u32)] = &[
+            ("null target", 0, None, detour, HOOK_INVALID),
+            ("target not code", data, None, detour, HOOK_INVALID),
+            ("detour not code", target, None, data, HOOK_INVALID),
+            ("expected too short", target, Some(&ADD[..4]), detour, HOOK_INVALID),
+            ("expected too long", target, Some(&[0x90; 33]), detour, HOOK_INVALID),
+            ("expected differs", target, Some(&[0x90; 5]), detour, HOOK_BYTES_DIFFER),
+            ("moved call", calls, None, detour, HOOK_UNSUPPORTED),
+            ("moved ret", returns, None, detour, HOOK_UNSUPPORTED),
+        ];
+        for &(name, at, expected, detour, want) in cases {
+            let got = hooks.install_chained("alpha", at, expected, detour, None);
+            assert_eq!(got.map(|_| HOOK_OK).unwrap_or_else(|e| e.status()), want, "{name}");
+        }
+        assert_eq!(bytes_at(target), ADD);
+        assert_eq!(hooks.trampoline(target), None);
+
+        for (name, got) in [
+            ("remove", hooks.remove_link("alpha", 1)),
+            ("set_enabled", hooks.set_link_enabled("alpha", 1, false)),
+            ("set_target_enabled", hooks.set_target_enabled("alpha", target, false)),
+        ] {
+            assert_eq!(got.unwrap_err().status(), HOOK_NOT_FOUND, "{name}");
+        }
+
+        // The ABI's codes, one per refusal.
+        let codes = [
+            (RuntimeDetourError::Invalid(""), 1),
+            (RuntimeDetourError::BytesDiffer, 2),
+            (RuntimeDetourError::Unsupported, 3),
+            (RuntimeDetourError::NoMemory, 4),
+            (RuntimeDetourError::Busy, 5),
+            (RuntimeDetourError::Taken, 6),
+            (RuntimeDetourError::NotFound, 7),
+        ];
+        for (error, want) in codes {
+            assert_eq!(error.status(), want, "{error}");
+        }
     }
 
     #[test]

@@ -932,11 +932,8 @@ pub(crate) fn lower_program<'a>(
     let first_user_sgpr: u8 = if opts.stage == ShaderStage::Mesh && opts.ngg_es_verts != 0 { 8 } else { 0 };
     let table_cbv = super::table_cbv::analyze(cfg, opts, first_user_sgpr);
     let table_cbv_slots = Vec::with_capacity(table_cbv.slot_count);
-    let tsharps = if opts.target.gfx == super::HostGfx::Gfx12
-        && opts.target.descriptors == super::Descriptors::Raw
-        && harness.is_none()
-    {
-        super::tsharp::find(cfg, opts.wave64)
+    let tsharps = if opts.target.moves_tsharp_words() && harness.is_none() {
+        rq.tsharps.clone().unwrap_or_else(|| super::tsharp::find(cfg, opts.wave64))
     } else {
         super::tsharp::Tsharps::default()
     };

@@ -1568,7 +1568,14 @@ impl VkContext {
         };
         VkError::check("vkCreatePipelineCache", cache_res)?;
 
-        let descriptors = DescriptorExtractor::new(device, dev.get_descriptor_ext, dev.create_sampler, dev.destroy_sampler, &desc_buf_props);
+        let descriptors = DescriptorExtractor::new(
+            device,
+            dev.get_descriptor_ext,
+            dev.create_sampler,
+            dev.destroy_sampler,
+            &desc_buf_props,
+            props.limits.max_sampler_anisotropy,
+        );
         let sparse_images_missing = super::sparse_image::sparse_images_missing(
             q_features2.features.sparse_binding != 0,
             q_features2.features.sparse_residency_image2_d != 0,

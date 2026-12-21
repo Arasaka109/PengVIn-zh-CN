@@ -146,6 +146,7 @@ extern "win64" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out:
         return E_INVALIDARG;
     };
     let files = Files::new(file);
+    let told = claims.clone();
     let file = Instance::create(
         Object::new("dstorage file", &FILE_VTABLE),
         File {
@@ -160,6 +161,9 @@ extern "win64" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out:
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .push((file as usize, kept));
+    if let Some(claims) = told {
+        claims.object(file as usize);
+    }
     put(out, file)
 }
 
@@ -3229,9 +3233,15 @@ mod tests {
             after: AfterFn,
             seen: std::sync::Mutex<Vec<Seen>>,
             calls: std::sync::Mutex<Vec<&'static str>>,
+            /// (token, object) per `object`.
+            objects: std::sync::Mutex<Vec<(u64, usize)>>,
         }
 
         impl FileWatch for Edits {
+            fn object(&self, token: u64, object: usize) {
+                self.objects.lock().unwrap().push((token, object));
+            }
+
             fn open(&self, path: &str, _len: u64) -> u64 {
                 u64::from(path == self.path)
             }
@@ -3296,9 +3306,28 @@ mod tests {
                 after,
                 seen: Default::default(),
                 calls: Default::default(),
+                objects: Default::default(),
             });
             let handle = file_hooks::watch(edits.clone());
             Watching(edits, handle)
+        }
+
+        #[test]
+        fn a_claim_is_told_each_file_object_open_file_makes_for_it() {
+            let dir = tempfile::tempdir().unwrap();
+            let claimed = data_file(&dir, "claimed.bin", &[1, 2, 3]);
+            let other = data_file(&dir, "other.bin", &[4, 5, 6]);
+            let watching = watch(&claimed, as_usual, serve_filled);
+            let first = open(&claimed) as usize;
+            let unclaimed = open(&other) as usize;
+            let second = open(&claimed) as usize;
+            assert_ne!(first, second);
+            assert_ne!(unclaimed, 0);
+            assert_eq!(
+                *watching.0.objects.lock().unwrap(),
+                [(1, first), (1, second)],
+                "once per open of the claimed file, with the object the title got"
+            );
         }
 
         fn data_file(dir: &tempfile::TempDir, name: &str, bytes: &[u8]) -> std::path::PathBuf {

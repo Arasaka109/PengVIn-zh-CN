@@ -5,7 +5,7 @@
 //! an image instruction writes the console's words to the registers and keeps the card's beside them, and an image
 //! instruction takes the card's words where every path to it carries them.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use smallvec::SmallVec;
 
@@ -30,6 +30,29 @@ pub(crate) struct Tsharps {
     /// Vector loads of a word an image instruction takes as its descriptor's, which are not followed.
     pub unknown: BTreeSet<usize>,
     pub native: BTreeSet<usize>,
+}
+
+impl Tsharps {
+    /// Forgets the words kept beside registers if one of `regs`, written without them, ever holds a moved word: every
+    /// image instruction then takes the registers' words, which convert back without loss.
+    pub(super) fn written_without_kept(&mut self, cfg: &Cfg, wave64: bool, regs: &HashSet<u8>) {
+        let loaded = |inst: &Instruction, reg: u8| {
+            let (Some(starts), Fields::Smem { data: Some(data), .. }) = (self.loads.get(&inst.offset), inst.fields(wave64))
+            else {
+                return false;
+            };
+            scalar(&data).is_some_and(|(first, _)| {
+                starts.iter().any(|&start| MOVED.iter().any(|&word| first + usize::from(start + word) == usize::from(reg)))
+            })
+        };
+        let holds = |reg: u8| {
+            self.moves.values().any(|to| to.contains(&reg))
+                || cfg.blocks.iter().flat_map(|b| &b.insts).any(|inst| loaded(inst, reg))
+        };
+        if regs.iter().any(|&reg| holds(reg)) {
+            self.direct.clear();
+        }
+    }
 }
 
 /// Which moved words of a T# (bit k for word k) an image instruction below wants from each register.

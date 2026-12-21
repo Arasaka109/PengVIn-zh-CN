@@ -2452,6 +2452,9 @@ pub(crate) fn present_planes(
         for request in frame.readbacks {
             crate::card_grab::serve(request, &shown, ready.as_ref().ok().map(Option::as_slice));
         }
+        for request in frame.samples {
+            crate::card_grab::sample(request, &shown, ready.as_ref().ok().map(Option::as_slice));
+        }
         clock.mark("splash");
         let emptied = crate::d3d12x::sync::submit_empty().is_ok();
         clock.mark("empty_submit");

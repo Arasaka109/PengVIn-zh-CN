@@ -858,7 +858,19 @@ pub fn install(base: usize, cave_cursor: &mut usize) -> bool {
     let exit = hook_vtable_slot("SettingsApp::OnExit", base + VT_SETTINGS_APP_RVA, SLOT_SETTINGS_ON_EXIT, base + FN_SETTINGS_ON_EXIT_RVA, hk_settings_on_exit as *const () as usize, &ORIG_ON_EXIT);
     let update = hook_vtable_slot("SettingsApp::Update", base + VT_SETTINGS_APP_RVA, SLOT_SETTINGS_UPDATE, base + FN_SETTINGS_UPDATE_RVA, hk_settings_update as *const () as usize, &ORIG_UPDATE);
 
-    let text = hook_inline_n("CText::Get", base + FN_CTEXT_GET_RVA, &[0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x40], hk_ctext_get as *const () as usize, &ORIG_CTEXT_GET, cave_cursor);
+    // On the detour chains, so a mod's own link on the title's text lookup runs before PengVIn's.
+    let text = match pengvin_runtime::mods::chain_builtin_detour(
+        base + FN_CTEXT_GET_RVA,
+        &[0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x40],
+        hk_ctext_get as *const () as usize,
+        &ORIG_CTEXT_GET,
+    ) {
+        Ok(()) => true,
+        Err(why) => {
+            super::log(&format!("hook CText::Get: not chained at {:#x}: {why}", base + FN_CTEXT_GET_RVA));
+            false
+        }
+    };
     hook_inline_n("UIFlow::TriggerEvent", base + FN_UIFLOW_TRIGGER_EVENT_RVA, &[0x56, 0x57, 0x48, 0x83, 0xec, 0x28], hk_uiflow_trigger_event as *const () as usize, &ORIG_UIFLOW_TRIGGER, cave_cursor);
     hook_inline_n("SettingsVM::PopulateTabs", base + FN_POPULATE_TABS_RVA, &[0x56, 0x57, 0x48, 0x83, 0xec, 0x58], hk_populate_tabs as *const () as usize, &ORIG_POPULATE_TABS, cave_cursor);
     hook_inline_n("SettingsItems::PopulateForTab", base + FN_POPULATE_FOR_TAB_RVA, &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54], hk_populate_for_tab as *const () as usize, &ORIG_POPULATE_FOR_TAB, cave_cursor);

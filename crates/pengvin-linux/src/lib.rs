@@ -6,6 +6,8 @@ pub mod crash;
 pub mod drm;
 pub mod fault;
 pub mod futex;
+pub mod host_fetch;
+pub mod host_sockets;
 pub mod input;
 pub mod mem;
 pub mod net;

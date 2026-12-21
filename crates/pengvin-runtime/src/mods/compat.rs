@@ -498,7 +498,8 @@ const _: () = {
     assert!(size_of::<V2FileHooks>() == 24);
     assert!(size_of::<V2Session>() == 848);
     assert!(size_of::<PreUpscaleFrame>() == 80);
-    assert!(size_of::<FileWatcher>() == 40);
+    // Legacy watchers are the 40-byte ABI v1 table; the host reads only what `size` covers.
+    assert!(offset_of!(FileWatcher, on_object) == FileWatcher::SIZE_V1 as usize);
     assert!(size_of::<ReadInfo>() == 64);
     assert!(offset_of!(V2Install, context) == 0);
     assert!(offset_of!(V2Install, stage) == 8);

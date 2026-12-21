@@ -5,11 +5,12 @@
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use pengvin_mod::input::{
     BLOCK_ALL_PAD, BLOCK_KEYBOARD, BLOCK_MOUSE, BLOCK_PAD_NAV, InputApi, MOD_ALT, MOD_CTRL,
-    MOD_SHIFT, PAD_NAV_MASK, VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_MENU, VK_RCONTROL,
-    VK_RMENU, VK_RSHIFT, VK_SHIFT,
+    MOD_SHIFT, PAD_NAV_MASK, POINTER_IN_PICTURE, POINTER_IN_WINDOW, VK_CONTROL, VK_LCONTROL,
+    VK_LMENU, VK_LSHIFT, VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_SHIFT,
 };
 
 pub use pengvin_mod::input::{Pad, PadVendor};
@@ -17,6 +18,30 @@ pub use pengvin_mod::input::{Pad, PadVendor};
 pub const MAX_PAD_SLOTS: usize = 8;
 const INJECTED_KEYS_CAP: usize = 256;
 const TYPED_CAP: usize = 256;
+/// The longest a mod's rumble request runs.
+pub(crate) const RUMBLE_MOST: Duration = Duration::from_secs(10);
+
+/// The pointer over the whole window: where it is as fractions of the window, `POINTER_IN_*`,
+/// and the title's picture in the window (left, top, right, bottom fractions).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct WindowPointer {
+    pub flags: u32,
+    pub x: f32,
+    pub y: f32,
+    pub picture: [f32; 4],
+}
+
+/// One mod's rumble on one slot: the two motors' levels until `until`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Shake {
+    pub low: u16,
+    pub high: u16,
+    pub until: Instant,
+}
+
+/// What the pointer slot holds: the title-frame position `pointer_pos` answers, and the
+/// window view beside it (`None` only from the tests' `set_pointer_abs`).
+type PointerSlot = Option<((f32, f32), Option<WindowPointer>)>;
 
 const VALID_BLOCK_MASK: u32 = BLOCK_KEYBOARD | BLOCK_PAD_NAV | BLOCK_ALL_PAD | BLOCK_MOUSE;
 
@@ -40,8 +65,15 @@ struct InputInner {
     held_keys: [AtomicU64; 4],
     pads: Mutex<[Option<Pad>; MAX_PAD_SLOTS]>,
     pad_vendors: [AtomicU8; MAX_PAD_SLOTS],
-    pointer: Mutex<Option<(f32, f32)>>,
+    pad_extras: [AtomicU32; MAX_PAD_SLOTS],
+    mouse_buttons: AtomicU8,
+    pointer: Mutex<PointerSlot>,
+    /// Each mod's rumble per slot. `rumble_pending` stays set until the host has read the table
+    /// once after its last request went away, so the host also hears the stop.
+    rumble: Mutex<HashMap<usize, [Option<Shake>; MAX_PAD_SLOTS]>>,
+    rumble_pending: AtomicBool,
     cursor_visible_owners: Mutex<BTreeSet<usize>>,
+    cursor_hidden_owners: Mutex<BTreeSet<usize>>,
     client_flags: Mutex<Vec<Arc<AtomicBool>>>,
     frame_block_keys: [AtomicU64; 4],
     active_block_keys: [AtomicU64; 4],
@@ -76,8 +108,13 @@ impl InputState {
             held_keys: std::array::from_fn(|_| AtomicU64::new(0)),
             pads: Mutex::new([None; MAX_PAD_SLOTS]),
             pad_vendors: std::array::from_fn(|_| AtomicU8::new(PadVendor::Generic as u8)),
+            pad_extras: std::array::from_fn(|_| AtomicU32::new(0)),
+            mouse_buttons: AtomicU8::new(0),
             pointer: Mutex::new(None),
+            rumble: Mutex::new(HashMap::new()),
+            rumble_pending: AtomicBool::new(false),
             cursor_visible_owners: Mutex::new(BTreeSet::new()),
+            cursor_hidden_owners: Mutex::new(BTreeSet::new()),
             client_flags: Mutex::new(Vec::new()),
             frame_block_keys: std::array::from_fn(|_| AtomicU64::new(0)),
             active_block_keys: std::array::from_fn(|_| AtomicU64::new(0)),
@@ -342,13 +379,93 @@ impl InputState {
 
     /// Updates the window-relative pointer position in output pixels. Passing `visible == false`
     /// or non-finite coordinates marks the pointer position unavailable.
+    #[cfg(test)]
     pub(crate) fn set_pointer_abs(&self, x: f32, y: f32, visible: bool) {
-        let next = (visible && x.is_finite() && y.is_finite()).then_some((x, y));
+        let next = (visible && x.is_finite() && y.is_finite()).then_some(((x, y), None));
+        *self.0.pointer.lock().unwrap_or_else(|e| e.into_inner()) = next;
+    }
+
+    /// Sets the title-frame position and the window view together, so `pointer_view` answers
+    /// exactly when `pointer_pos` does. Non-finite positions mark both unavailable.
+    pub(crate) fn set_pointer(&self, now: Option<((f32, f32), WindowPointer)>) {
+        let next = now
+            .filter(|((x, y), _)| x.is_finite() && y.is_finite())
+            .map(|(pos, view)| (pos, Some(view)));
         *self.0.pointer.lock().unwrap_or_else(|e| e.into_inner()) = next;
     }
 
     pub(crate) fn pointer_pos(&self) -> Option<(f32, f32)> {
-        *self.0.pointer.lock().unwrap_or_else(|e| e.into_inner())
+        self.0.pointer.lock().unwrap_or_else(|e| e.into_inner()).map(|(pos, _)| pos)
+    }
+
+    pub(crate) fn pointer_view(&self) -> Option<WindowPointer> {
+        self.0.pointer.lock().unwrap_or_else(|e| e.into_inner()).and_then(|(_, view)| view)
+    }
+
+    /// `MOUSE_*` held now, as the mouse poll last saw them.
+    pub(crate) fn set_mouse_buttons(&self, buttons: u8) {
+        self.0.mouse_buttons.store(buttons, Ordering::Release);
+    }
+
+    pub(crate) fn mouse_buttons(&self) -> u8 {
+        self.0.mouse_buttons.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_pad_extras(&self, slot: usize, extras: u32) {
+        if let Some(cell) = self.0.pad_extras.get(slot) {
+            cell.store(extras, Ordering::Release);
+        }
+    }
+
+    pub(crate) fn pad_extras(&self, slot: usize) -> u32 {
+        self.0.pad_extras.get(slot).map_or(0, |cell| cell.load(Ordering::Acquire))
+    }
+
+    /// Starts, replaces or (with `duration` zero or both levels zero) stops `owner`'s rumble on
+    /// `slot`; false for a slot past the last.
+    pub(crate) fn rumble(&self, owner: usize, slot: usize, levels: (u16, u16), duration: Duration, now: Instant) -> bool {
+        if slot >= MAX_PAD_SLOTS {
+            return false;
+        }
+        let mut table = self.0.rumble.lock().unwrap_or_else(|e| e.into_inner());
+        if duration.is_zero() || levels == (0, 0) {
+            if let Some(slots) = table.get_mut(&owner) {
+                slots[slot] = None;
+                if slots.iter().all(Option::is_none) {
+                    table.remove(&owner);
+                }
+            }
+        } else {
+            table.entry(owner).or_insert([None; MAX_PAD_SLOTS])[slot] = Some(Shake {
+                low: levels.0,
+                high: levels.1,
+                until: now + duration.min(RUMBLE_MOST),
+            });
+        }
+        self.0.rumble_pending.store(true, Ordering::Release);
+        true
+    }
+
+    /// The most each motor of each slot is asked by mods at `now`; `None` while no mod asked since
+    /// the last answer that had nothing left. Expired requests are dropped.
+    pub(crate) fn mod_rumble(&self, now: Instant) -> Option<[(u16, u16); MAX_PAD_SLOTS]> {
+        if !self.0.rumble_pending.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut table = self.0.rumble.lock().unwrap_or_else(|e| e.into_inner());
+        let levels = merge_requests(table.values(), now);
+        table.retain(|_, slots| {
+            for shake in slots.iter_mut() {
+                if shake.is_some_and(|s| s.until <= now) {
+                    *shake = None;
+                }
+            }
+            slots.iter().any(Option::is_some)
+        });
+        if table.is_empty() {
+            self.0.rumble_pending.store(false, Ordering::Release);
+        }
+        Some(levels)
     }
 
     pub(crate) fn set_cursor_visible(&self, owner: usize, visible: bool) {
@@ -373,6 +490,31 @@ impl InputState {
             .is_empty()
     }
 
+    pub(crate) fn set_cursor_hidden(&self, owner: usize, hidden: bool) {
+        let mut owners = self
+            .0
+            .cursor_hidden_owners
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if hidden {
+            owners.insert(owner);
+        } else {
+            owners.remove(&owner);
+        }
+    }
+
+    /// Whether the pointer is hidden over the title window for mods: some mod asks it hidden
+    /// and none asks it visible.
+    pub(crate) fn cursor_hidden(&self) -> bool {
+        let asked = !self
+            .0
+            .cursor_hidden_owners
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty();
+        asked && !self.cursor_forced_visible()
+    }
+
     pub(crate) fn client(&self, owner_id: usize) -> Client {
         let closed = Arc::new(AtomicBool::new(false));
         {
@@ -395,7 +537,12 @@ impl InputState {
     fn release_owner(&self, owner: usize) {
         self.release_focus(owner);
         self.set_cursor_visible(owner, false);
+        self.set_cursor_hidden(owner, false);
         self.set_want_text(owner, false);
+        // The host hears the stop at its next read of the table.
+        if self.0.rumble.lock().unwrap_or_else(|e| e.into_inner()).remove(&owner).is_some() {
+            self.0.rumble_pending.store(true, Ordering::Release);
+        }
         let mut table = self.0.blocks.lock().unwrap_or_else(|e| e.into_inner());
         table.frame.remove(&owner);
         table.active.remove(&owner);
@@ -425,9 +572,25 @@ impl InputState {
         for cell in &self.0.pad_vendors {
             cell.store(PadVendor::Generic as u8, Ordering::Release);
         }
+        for cell in &self.0.pad_extras {
+            cell.store(0, Ordering::Release);
+        }
+        self.0.mouse_buttons.store(0, Ordering::Release);
         *self.0.pointer.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        {
+            let mut table = self.0.rumble.lock().unwrap_or_else(|e| e.into_inner());
+            if !table.is_empty() {
+                table.clear();
+                self.0.rumble_pending.store(true, Ordering::Release);
+            }
+        }
         self.0
             .cursor_visible_owners
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.0
+            .cursor_hidden_owners
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
@@ -482,6 +645,12 @@ impl Client {
     pub(crate) fn set_cursor_visible(&self, visible: bool) {
         if !self.is_closed() {
             self.state.set_cursor_visible(self.owner_id, visible);
+        }
+    }
+
+    pub(crate) fn set_cursor_hidden(&self, hidden: bool) {
+        if !self.is_closed() {
+            self.state.set_cursor_hidden(self.owner_id, hidden);
         }
     }
 
@@ -542,6 +711,57 @@ pub(crate) fn unmap_letterbox_pointer(
     let fx = ((x - ox) / shown_w).clamp(0.0, 1.0);
     let fy = ((y - oy) / shown_h).clamp(0.0, 1.0);
     Some((fx * out_w, fy * out_h))
+}
+
+/// The title's picture fitted into a `win_w` x `win_h` window, centred, as `unmap_letterbox_pointer`
+/// fits it: left, top, right, bottom fractions. The whole window without a known output size.
+pub(crate) fn fit_picture(win_w: f32, win_h: f32, out_w: f32, out_h: f32) -> [f32; 4] {
+    let valid = |v: f32| v.is_finite() && v > 0.0;
+    if !(valid(win_w) && valid(win_h) && valid(out_w) && valid(out_h)) {
+        return [0.0, 0.0, 1.0, 1.0];
+    }
+    let scale = (win_w / out_w).min(win_h / out_h);
+    let (shown_w, shown_h) = (out_w * scale / win_w, out_h * scale / win_h);
+    let (left, top) = ((1.0 - shown_w) * 0.5, (1.0 - shown_h) * 0.5);
+    [left, top, left + shown_w, top + shown_h]
+}
+
+/// The pointer at window pixels `(x, y)` in a `win_w` x `win_h` window, with the picture at
+/// `picture`. `None` exactly when `unmap_letterbox_pointer` gives `None`. `same_screen`: whether
+/// the pointer is on the window's screen at all.
+pub(crate) fn window_pointer(
+    x: f32,
+    y: f32,
+    win_w: f32,
+    win_h: f32,
+    same_screen: bool,
+    picture: [f32; 4],
+) -> Option<WindowPointer> {
+    if !(x.is_finite() && y.is_finite() && win_w.is_finite() && win_h.is_finite() && win_w > 0.0 && win_h > 0.0) {
+        return None;
+    }
+    let (fx, fy) = (x / win_w, y / win_h);
+    let in_window = same_screen && (0.0..win_w).contains(&x) && (0.0..win_h).contains(&y);
+    let [left, top, right, bottom] = picture;
+    let in_picture = in_window && (left..right).contains(&fx) && (top..bottom).contains(&fy);
+    let flags = if in_window { POINTER_IN_WINDOW } else { 0 } | if in_picture { POINTER_IN_PICTURE } else { 0 };
+    Some(WindowPointer { flags, x: fx, y: fy, picture })
+}
+
+/// The most each motor of each slot is asked by `requests` at `now`; expired ones count nothing.
+pub(crate) fn merge_requests<'a>(
+    requests: impl IntoIterator<Item = &'a [Option<Shake>; MAX_PAD_SLOTS]>,
+    now: Instant,
+) -> [(u16, u16); MAX_PAD_SLOTS] {
+    let mut levels = [(0u16, 0u16); MAX_PAD_SLOTS];
+    for slots in requests {
+        for (level, shake) in levels.iter_mut().zip(slots) {
+            if let Some(s) = shake.filter(|s| s.until > now) {
+                *level = (level.0.max(s.low), level.1.max(s.high));
+            }
+        }
+    }
+    levels
 }
 
 fn key_bits(held: &[u8]) -> [u64; 4] {
@@ -844,6 +1064,104 @@ mod tests {
         set_cursor_visible_ffi(0, true);
 
         global.clear();
+    }
+
+    #[test]
+    fn mouse_buttons_and_pad_extras_round_trip_and_clear() {
+        let state = InputState::new();
+        state.set_mouse_buttons(0b1_0010);
+        assert_eq!(state.mouse_buttons(), 0b1_0010);
+        state.set_pad_extras(0, 0b101);
+        state.set_pad_extras(MAX_PAD_SLOTS - 1, 0b010);
+        state.set_pad_extras(MAX_PAD_SLOTS, 0b111);
+        assert_eq!(
+            (state.pad_extras(0), state.pad_extras(1), state.pad_extras(MAX_PAD_SLOTS - 1), state.pad_extras(MAX_PAD_SLOTS)),
+            (0b101, 0, 0b010, 0)
+        );
+        state.clear();
+        assert_eq!(state.mouse_buttons(), 0);
+        assert_eq!(state.pad_extras(0), 0);
+    }
+
+    #[test]
+    fn fit_picture_and_window_pointer_place_the_pointer_over_the_whole_window() {
+        let whole = [0.0, 0.0, 1.0, 1.0];
+        // A 2560x1440 picture in a 1920x1440 window: 1080 high, 180 bars above and below.
+        let letter = fit_picture(1920.0, 1440.0, 2560.0, 1440.0);
+        let want = [0.0, 0.125, 1.0, 0.875];
+        for (got, want) in letter.iter().zip(want) {
+            assert!((got - want).abs() < 1e-6, "letterbox {letter:?}");
+        }
+        let side = fit_picture(2000.0, 1000.0, 1000.0, 1000.0);
+        assert_eq!(side, [0.25, 0.0, 0.75, 1.0], "pillarbox");
+        assert_eq!(fit_picture(1920.0, 1080.0, 1920.0, 1080.0), whole, "1:1");
+        assert_eq!(fit_picture(1920.0, 1080.0, 0.0, 1080.0), whole, "no output size known");
+
+        // (x, y, w, h, same screen, picture) -> (flags, x, y) or None
+        type Case = ((f32, f32, f32, f32, bool, [f32; 4]), Option<(u32, f32, f32)>);
+        let cases: [Case; 8] = [
+            ((1000.0, 500.0, 2000.0, 1000.0, true, side), Some((POINTER_IN_WINDOW | POINTER_IN_PICTURE, 0.5, 0.5))),
+            ((100.0, 500.0, 2000.0, 1000.0, true, side), Some((POINTER_IN_WINDOW, 0.05, 0.5))),
+            ((1500.0, 500.0, 2000.0, 1000.0, true, side), Some((POINTER_IN_WINDOW, 0.75, 0.5))),
+            ((960.0, 540.0, 1920.0, 1080.0, true, whole), Some((POINTER_IN_WINDOW | POINTER_IN_PICTURE, 0.5, 0.5))),
+            ((-10.0, 540.0, 1920.0, 1080.0, true, whole), Some((0, -10.0 / 1920.0, 0.5))),
+            ((960.0, 1080.0, 1920.0, 1080.0, true, whole), Some((0, 0.5, 1.0))),
+            ((960.0, 540.0, 1920.0, 1080.0, false, whole), Some((0, 0.5, 0.5))),
+            ((f32::NAN, 540.0, 1920.0, 1080.0, true, whole), None),
+        ];
+        for ((x, y, w, h, same, picture), want) in cases {
+            let got = window_pointer(x, y, w, h, same, picture);
+            assert_eq!(got.map(|v| (v.flags, v.x, v.y)), want, "at ({x}, {y}) in {w}x{h}");
+            assert_eq!(got.is_some(), unmap_letterbox_pointer(x, y, w, h, 1920.0, 1080.0).is_some());
+            if let Some(v) = got {
+                assert_eq!(v.picture, picture);
+            }
+        }
+        assert_eq!(window_pointer(10.0, 10.0, 0.0, 1080.0, true, whole), None);
+    }
+
+    #[test]
+    fn merged_rumble_takes_each_motors_most_and_drops_expired_requests() {
+        let now = Instant::now();
+        let later = now + Duration::from_millis(100);
+        let shake = |low, high, until| Some(Shake { low, high, until });
+        let mut a = [None; MAX_PAD_SLOTS];
+        let mut b = [None; MAX_PAD_SLOTS];
+        a[0] = shake(0x8000, 0x1000, later);
+        b[0] = shake(0x2000, 0x9000, later);
+        a[1] = shake(0xFFFF, 0xFFFF, now);
+        b[2] = shake(0x0100, 0x0200, later);
+        let levels = merge_requests([&a, &b], now);
+        assert_eq!(levels[0], (0x8000, 0x9000), "each motor its own most");
+        assert_eq!(levels[1], (0, 0), "a request ends at its deadline");
+        assert_eq!(levels[2], (0x0100, 0x0200));
+        assert_eq!(merge_requests([&a, &b], later), [(0, 0); MAX_PAD_SLOTS]);
+    }
+
+    #[test]
+    fn mod_rumble_answers_until_the_stop_is_heard_then_costs_one_load() {
+        let state = InputState::new();
+        let now = Instant::now();
+        assert_eq!(state.mod_rumble(now), None, "nobody asked");
+        assert!(!state.rumble(1, MAX_PAD_SLOTS, (1, 1), Duration::from_secs(1), now));
+        assert_eq!(state.mod_rumble(now), None, "a refused request asks nothing");
+        assert!(state.rumble(1, 0, (0x4000, 0x4000), Duration::from_secs(60), now));
+        assert_eq!(state.mod_rumble(now).unwrap()[0], (0x4000, 0x4000));
+        assert_eq!(
+            state.mod_rumble(now + Duration::from_millis(9_999)).unwrap()[0],
+            (0x4000, 0x4000)
+        );
+        assert_eq!(state.mod_rumble(now + RUMBLE_MOST).unwrap()[0], (0, 0), "capped at 10 s");
+        assert_eq!(state.mod_rumble(now + RUMBLE_MOST), None);
+
+        // A zero duration stops this mod's shaking only.
+        assert!(state.rumble(1, 0, (0x4000, 0), Duration::from_secs(1), now));
+        assert!(state.rumble(2, 0, (0, 0x2000), Duration::from_secs(1), now));
+        assert!(state.rumble(1, 0, (0x4000, 0), Duration::ZERO, now));
+        assert_eq!(state.mod_rumble(now).unwrap()[0], (0, 0x2000));
+        state.clear();
+        assert_eq!(state.mod_rumble(now).unwrap()[0], (0, 0), "clearing is heard as a stop");
+        assert_eq!(state.mod_rumble(now), None);
     }
 
     #[test]

@@ -20,7 +20,17 @@ pub struct ControllerState {
     pub left_y: f32,
     pub right_x: f32,
     pub right_y: f32,
+    /// Buttons the title never sees (`GUIDE`, `TOUCHPAD`, `CREATE`), for mods.
+    pub extras: u32,
 }
+
+// Extra buttons, as `PENGVIN_PAD_EXTRA_*`.
+/// Guide, PS or Home.
+pub const GUIDE: u32 = 1 << 0;
+/// The touchpad's click.
+pub const TOUCHPAD: u32 = 1 << 1;
+/// The pad's own Back, View, Create or Share button, before the touchpad is made View.
+pub const CREATE: u32 = 1 << 2;
 
 // Face buttons are positions: A bottom, B right, X left, Y top.
 pub const MENU: u32 = 0x1;

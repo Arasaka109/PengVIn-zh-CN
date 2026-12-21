@@ -49,7 +49,7 @@ pengvin-profile = { path = "crates/pengvin-profile" }
 pengvin-gui = { path = "crates/pengvin-gui" }
 
 # External crates
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "gif", "webp"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "gif", "webp", "tiff"] }
 # Pure-Rust font outlines for the DirectWrite slice's text rasterization
 # (pengvin-win32); already transitive via the GUI stack.
 ab_glyph = "0.2"

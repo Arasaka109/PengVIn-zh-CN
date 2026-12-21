@@ -8,4 +8,5 @@ pub mod console_overlay;
 pub mod hud;
 pub mod measurement;
 pub mod paths;
+pub mod picture;
 pub mod radv;

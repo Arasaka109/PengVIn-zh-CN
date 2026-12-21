@@ -995,6 +995,7 @@ fn held(order: &mut Order, key: usize, by: Holds) {
 }
 
 fn drain(mut order: OrderGuard) {
+    let _work = crate::frame::FrameWork::enter();
     #[cfg(test)]
     let _purge_guard = PURGE_TEST_LOCK.read().unwrap_or_else(|e| e.into_inner());
     order.purge_freed();

@@ -43,6 +43,11 @@ impl Class {
         }
     }
 
+    /// Whether threads of the class run the title's own code.
+    pub fn runs_title(self) -> bool {
+        matches!(self, Class::Title { .. } | Class::TitleRecording)
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Class::Title { .. } => "title",
@@ -221,9 +226,37 @@ fn enter(class: Class, name: &str) -> Registration {
     log('+', tid, class, name);
     pengvin_probe::enter(name);
     CURRENT.with_borrow_mut(|current| *current = Some((number, class, name.to_string())));
+    if class.runs_title() {
+        wait_while_title_starts_held();
+    }
     Registration {
         number,
         _on_this_thread: PhantomData,
+    }
+}
+
+/// 1 while title threads are stopped for a patch ([`hold_title_starts`]).
+static TITLE_STARTS_HELD: AtomicU32 = AtomicU32::new(0);
+
+/// A title thread that registers from here on waits, before it runs anything, until
+/// [`release_title_starts`]; one already registered is in [`live`] for whoever called this. One
+/// holder at a time.
+pub fn hold_title_starts() {
+    TITLE_STARTS_HELD.store(1, Ordering::SeqCst);
+    // Pairs with the fence in `wait_while_title_starts_held`: either that thread sees the hold, or
+    // the holder's next look at the registry sees that thread live.
+    fence(Ordering::SeqCst);
+}
+
+pub fn release_title_starts() {
+    TITLE_STARTS_HELD.store(0, Ordering::Release);
+    crate::futex::wake(&TITLE_STARTS_HELD, u32::MAX);
+}
+
+fn wait_while_title_starts_held() {
+    fence(Ordering::SeqCst);
+    while TITLE_STARTS_HELD.load(Ordering::Acquire) != 0 {
+        crate::futex::wait(&TITLE_STARTS_HELD, 1, clock::Deadline::Never);
     }
 }
 
@@ -837,4 +870,29 @@ mod tests {
         });
     }
 
+    #[test]
+    fn a_title_thread_that_registers_while_starts_are_held_runs_nothing_until_they_are_released() {
+        static RAN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        hold_title_starts();
+        let other = spawn(Class::Io, "not held", 0, || ()).unwrap();
+        let held = spawn(Class::Title { priority: 0 }, "held start", 0, || RAN.store(true, Ordering::SeqCst)).unwrap();
+        other.join().expect("a thread of another class runs");
+        let until = clock::monotonic() + std::time::Duration::from_secs(10);
+        let asleep = |tid: u32| {
+            std::fs::read_to_string(format!("/proc/self/task/{tid}/syscall"))
+                .is_ok_and(|line| line.split(' ').next() == Some(libc::SYS_futex.to_string().as_str()))
+        };
+        loop {
+            // Registered, then asleep at the hold.
+            if live().find(|i| i.name() == "held start").is_some_and(|i| asleep(i.tid)) {
+                break;
+            }
+            assert!(clock::monotonic() < until, "the title thread never waited at the hold");
+            std::thread::yield_now();
+        }
+        assert!(!RAN.load(Ordering::SeqCst), "ran while starts were held");
+        release_title_starts();
+        held.join().unwrap();
+        assert!(RAN.load(Ordering::SeqCst));
+    }
 }

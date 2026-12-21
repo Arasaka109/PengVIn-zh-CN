@@ -83,10 +83,7 @@ impl NativeDescriptors {
         desc: &SamplerDesc,
         fallback_ssharp: [u32; 4],
     ) -> (VkSampler, [u32; 4]) {
-        let vk_desc = crate::vk::SamplerDesc {
-            reduction_mode: VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE,
-            ..to_vk_sampler_desc(desc)
-        };
+        let vk_desc = native_vk_sampler_desc(desc);
         match self.ctx.sampler_ssharp(&vk_desc) {
             Ok((sampler, ssharp)) if self.ctx.descriptors().is_supported() => {
                 (sampler, merge_guest_ssharp_bits(ssharp, fallback_ssharp))
@@ -104,6 +101,16 @@ impl NativeDescriptors {
     ) -> NativeImageHandle {
         let descriptor_va = read_tsharp_base_va(cpu_handle);
         textures::twin_for_descriptor(address, primary.image, descriptor_va).unwrap_or(primary)
+    }
+}
+
+#[inline]
+fn native_vk_sampler_desc(desc: &SamplerDesc) -> crate::vk::SamplerDesc {
+    let base = to_vk_sampler_desc(desc);
+    crate::vk::SamplerDesc {
+        reduction_mode: VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE,
+        preserve_anisotropy: base.reduction_mode != VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE,
+        ..base
     }
 }
 
@@ -565,5 +572,36 @@ mod tests {
         };
         let words = encode_offline_image_tsharp(va, &res, key);
         assert_eq!(decode_tsharp_base_va([words[0], words[1]]), va);
+    }
+
+    #[test]
+    fn native_sampler_preserves_anisotropy_for_min_max_reduction_modes() {
+        let make = |mode: u32| SamplerDesc {
+            mag: 3,
+            min: 3,
+            mip: 2,
+            z: 0,
+            mode,
+            address: [0, 0, 0],
+            min_lod: 0.0,
+            max_lod: 1000.0,
+            bias: 0.0,
+            bias_secondary: 0.0,
+            anisotropy: 4,
+            compare: 0,
+            border: [0.0; 4],
+            unnormalized: false,
+            truncate: false,
+            cube_wrap: true,
+            aniso_override: false,
+            perf_mip: None,
+            perf_z: 0,
+        };
+        let weighted = native_vk_sampler_desc(&make(0)).to_vk_create_info_with_anisotropy(16.0);
+        let min_red = native_vk_sampler_desc(&make(1)).to_vk_create_info_with_anisotropy(16.0);
+        let max_red = native_vk_sampler_desc(&make(2)).to_vk_create_info_with_anisotropy(16.0);
+        assert_eq!(weighted.maxAnisotropy, 16.0);
+        assert_eq!(min_red.maxAnisotropy, 4.0);
+        assert_eq!(max_red.maxAnisotropy, 4.0);
     }
 }

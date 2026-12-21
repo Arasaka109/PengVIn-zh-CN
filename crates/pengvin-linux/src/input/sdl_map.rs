@@ -19,8 +19,8 @@ use std::sync::LazyLock;
 use crate::input::pad::AbsInfo;
 
 use super::{
-    A, B, DOWN, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, ControllerState, RIGHT, RIGHT_SHOULDER, RIGHT_STICK, UP, VIEW, X,
-    Y,
+    A, B, CREATE, DOWN, GUIDE, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, ControllerState, RIGHT, RIGHT_SHOULDER,
+    RIGHT_STICK, TOUCHPAD, UP, VIEW, X, Y,
 };
 
 const DATABASE: &str = include_str!("../../../../config/gamecontrollerdb.txt");
@@ -55,7 +55,8 @@ enum Stick {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Output {
-    Button(u32),
+    /// Title buttons and the extras (`GUIDE`, `TOUCHPAD`, `CREATE`) the input holds.
+    Button(u32, u32),
     Trigger { right: bool },
     Axis { stick: Stick, half: Half },
 }
@@ -119,17 +120,18 @@ fn parse_output(text: &str) -> Option<Output> {
         b'-' => (Half::Negative, &text[1..]),
         _ => (Half::Full, text),
     };
-    let button = |bit| Some(Output::Button(bit));
+    let button = |bit| Some(Output::Button(bit, 0));
     let axis = |stick| Some(Output::Axis { stick, half });
     match name {
         "a" => button(A),
         "b" => button(B),
         "x" => button(X),
         "y" => button(Y),
-        "back" => button(VIEW),
+        "back" => Some(Output::Button(VIEW, CREATE)),
         "start" => button(MENU),
+        "guide" => Some(Output::Button(0, GUIDE)),
         // A PlayStation pad's touchpad press is its map, as View is on an Xbox pad.
-        "touchpad" => button(VIEW),
+        "touchpad" => Some(Output::Button(VIEW, TOUCHPAD)),
         "leftshoulder" => button(LEFT_SHOULDER),
         "rightshoulder" => button(RIGHT_SHOULDER),
         "leftstick" => button(LEFT_STICK),
@@ -335,9 +337,10 @@ pub(super) fn apply(
         // A whole axis read as 0..1 where the output takes a press (a button or a trigger).
         let level = if whole { (value + 1.0) / 2.0 } else { value };
         match output {
-            Output::Button(bit) => {
+            Output::Button(bit, extra) => {
                 if level > 0.5 {
                     pad.buttons |= bit;
+                    pad.extras |= extra;
                 }
             }
             Output::Trigger { right } => {
@@ -489,6 +492,27 @@ mod tests {
         assert_eq!(pad.buttons, LEFT_SHOULDER | VIEW | DOWN);
         assert_eq!((pad.left_trigger, pad.right_trigger), (0.0, 1.0));
         assert_eq!(pad.left_y, 1.0, "the stick pushed up reads up");
+    }
+
+    #[test]
+    fn guide_back_and_touchpad_are_extras_beside_the_title_buttons() {
+        let (_, xbox) = parse_line(XBOX_ONE_S_BT).unwrap();
+        let (_, ps) = parse_line("03000000aaaa0000bbbb000000000000,Touch,a:b0,back:b1,guide:b2,touchpad:b3,").unwrap();
+        let n = numbering(|c| (0x130..=0x13f).contains(&c), pad_axes(&[0x00, 0x01, 0x02, 0x03, 0x04, 0x05], &[0x10, 0x11], &[]));
+        // (mapping, buttons held by SDL index, title buttons, extras)
+        let cases: [(&Mapping, &[u16], u32, u32); 7] = [
+            (&xbox, &[10], 0, GUIDE),
+            (&xbox, &[6], VIEW, CREATE),
+            (&xbox, &[6, 10, 0], VIEW | A, CREATE | GUIDE),
+            (&xbox, &[0], A, 0),
+            (&ps, &[3], VIEW, TOUCHPAD),
+            (&ps, &[1, 3], VIEW, CREATE | TOUCHPAD),
+            (&ps, &[2], 0, GUIDE),
+        ];
+        for (m, held, buttons, extras) in cases {
+            let pad = apply(m, &n, |c| held.iter().any(|&i| 0x130 + i == c), |_| Some(0.0));
+            assert_eq!((pad.buttons, pad.extras), (buttons, extras), "{} {held:?}", m.name);
+        }
     }
 
     #[test]

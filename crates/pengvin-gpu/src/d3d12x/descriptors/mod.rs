@@ -123,6 +123,7 @@ pub(crate) fn to_vk_sampler_desc(desc: &SamplerDesc) -> crate::vk::SamplerDesc {
             2 => VK_SAMPLER_REDUCTION_MODE_MAX,
             _ => VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE,
         },
+        preserve_anisotropy: false,
     }
 }
 

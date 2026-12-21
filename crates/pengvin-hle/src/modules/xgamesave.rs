@@ -10,6 +10,8 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use pengvin_probe::{Condvar, Mutex};
+use pengvin_runtime::mods::api::saves::{SAVE_ABSENT, SAVE_FAILED};
+use pengvin_runtime::mods::saves::{self as mod_saves, SaveWatchers};
 
 use super::xasync::{self, AsyncBlock, E_INVALIDARG};
 use super::xgameruntime::{
@@ -930,6 +932,7 @@ impl Provider {
         containers(&root);
         *ROOT.lock().unwrap_or_else(|e| e.into_inner()) = Some(root.clone());
         drop(saves);
+        mod_saves::serve_read_now(read_now);
         // Once a launch, before the title lists a save: Start on the boot screen loads the newest save it sees.
         if !CONTINUED.swap(true, std::sync::atomic::Ordering::SeqCst) {
             match continue_in(&root) {
@@ -1067,16 +1070,45 @@ fn delete(root: &Path, name: &str) -> HRESULT {
 }
 
 fn read(c: &Container, names: Option<Vec<String>>) -> Result<Vec<(String, Vec<u8>)>, HRESULT> {
+    read_version(c, names, false).map(|(blobs, _)| blobs)
+}
+
+/// Every blob of a version, open: files are never changed in place, so they read as the version
+/// was even once a later save removes it. `None` for one that did not open.
+struct Kept(Vec<(String, Option<std::fs::File>)>);
+
+impl Kept {
+    fn read(&self, name: &str, out: &mut [u8]) -> i64 {
+        use std::os::unix::fs::FileExt as _;
+        let Some((_, file)) = self.0.iter().find(|(n, _)| n == name) else {
+            return SAVE_ABSENT;
+        };
+        let mut data = Vec::new();
+        let whole = file.as_ref().and_then(|f| {
+            data.resize(usize::try_from(f.metadata().ok()?.len()).ok()?, 0);
+            f.read_exact_at(&mut data, 0).ok()
+        });
+        match whole {
+            Some(()) => mod_saves::copy_out(&data, out),
+            None => SAVE_FAILED,
+        }
+    }
+}
+
+/// The title's read, and with `keep` the version it read, kept open.
+type Blobs = Vec<(String, Vec<u8>)>;
+
+fn read_version(c: &Container, names: Option<Vec<String>>, keep: bool) -> Result<(Blobs, Kept), HRESULT> {
     let _saves = saves_lock();
     let version = current_named(&c.dir, &c.name)
         .map_err(|e| io_error(&c.dir, &e))
         .and_then(|v| v.ok_or(BLOB_NOT_FOUND))?;
-    let names = names.unwrap_or_else(|| version.blobs.clone());
+    let names = names.unwrap_or_else(|| version.blobs.iter().filter(|n| !mod_saves::is_mods(n)).cloned().collect());
     if story_save(&c.name) && names.iter().any(|name| name == "Save Game Data") {
         tracing::info!(slot = %c.name, "game save: reading story data");
         pengvin_runtime::script_hook::story_save_loaded();
     }
-    names
+    let blobs = names
         .into_iter()
         .map(|name| {
             version
@@ -1087,7 +1119,88 @@ fn read(c: &Container, names: Option<Vec<String>>) -> Result<Vec<(String, Vec<u8
                 .and_then(|i| std::fs::read(version.blob(i)).map_err(|e| io_error(&c.dir, &e)))
                 .map(|data| (name, data))
         })
-        .collect()
+        .collect::<Result<_, _>>()?;
+    let kept = keep.then(|| {
+        let all = version.blobs.iter().enumerate();
+        all.map(|(i, n)| (n.clone(), std::fs::File::open(version.blob(i)).ok())).collect()
+    });
+    Ok((blobs, Kept(kept.unwrap_or_default())))
+}
+
+/// The title's read of `c`: watching mods hear of it before, and after it can read their blobs
+/// as it found them.
+fn read_watched(
+    c: &Container,
+    names: Option<Vec<String>>,
+    watchers: &SaveWatchers,
+) -> Result<Vec<(String, Vec<u8>)>, HRESULT> {
+    if !watchers.any() {
+        return read(c, names);
+    }
+    watchers.read_begins(&c.name);
+    let asked = names.clone();
+    let (blobs, kept) = read_version(c, names, true)?;
+    // A read asking for no names asks for every blob of the version.
+    let asked = |name: &str| match &asked {
+        Some(asked) => asked.iter().any(|n| n == name),
+        None => !mod_saves::is_mods(name) && kept.0.iter().any(|(n, _)| n == name),
+    };
+    watchers.read_done(&c.name, &asked, &|name, out| kept.read(name, out));
+    Ok(blobs)
+}
+
+/// One blob of the stored container `name` in `dir`, read now, as a mod reads it.
+fn read_stored(dir: &Path, name: &str, blob: &str, out: &mut [u8]) -> i64 {
+    let data = {
+        let _saves = saves_lock();
+        let version = match current_named(dir, name) {
+            Ok(Some(version)) => version,
+            Ok(None) => return SAVE_ABSENT,
+            Err(_) => return SAVE_FAILED,
+        };
+        let Some(i) = version.blobs.iter().position(|b| b == blob) else {
+            return SAVE_ABSENT;
+        };
+        std::fs::read(version.blob(i))
+    };
+    data.map_or(SAVE_FAILED, |data| mod_saves::copy_out(&data, out))
+}
+
+/// A mod's read of the stored container `container` in the save folder `root`, outside the title's reads.
+fn read_now_in(root: &Path, container: &str, blob: &str, out: &mut [u8]) -> i64 {
+    if !valid_container(container) {
+        return SAVE_FAILED;
+    }
+    read_stored(&container_dir(&home(root, container), container), container, blob, out)
+}
+
+fn read_now(container: &str, blob: &str, out: &mut [u8]) -> i64 {
+    let root = ROOT.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    root.map_or(SAVE_FAILED, |root| read_now_in(&root, container, blob, out))
+}
+
+/// Watching mods' writes and erases join the title's update as it is submitted. Whether any mod
+/// watched.
+fn join_watchers(update: &mut Update, watchers: &SaveWatchers) -> bool {
+    if !watchers.any() {
+        return false;
+    }
+    let title_writes = |name: &str| update.changes.iter().any(|(n, _)| n == name);
+    let stored = |blob: &str, out: &mut [u8]| read_stored(&update.dir, &update.name, blob, out);
+    let joined = watchers.write(&update.name, &title_writes, &stored);
+    update.changes.extend(joined.into_iter().map(|(name, data)| (name, data.map(Arc::from))));
+    true
+}
+
+/// The title submits `update`: watching mods join it, `submit` hands it on, and they hear whether
+/// it was accepted.
+fn submit_watched(mut update: Update, watchers: &SaveWatchers, submit: impl FnOnce(Update) -> HRESULT) -> HRESULT {
+    let watched = join_watchers(&mut update, watchers).then(|| update.name.clone());
+    let hr = submit(update);
+    if let Some(name) = watched {
+        watchers.write_done(&name, hr >= 0);
+    }
+    hr
 }
 
 /// One blob as the public API lays it out: name, size, data.
@@ -1158,8 +1271,8 @@ fn report(
                     .ok()
                     .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                     .map_or(0, |d| d.as_secs() as i64);
-                let size = v.sizes().iter().map(|(_, s)| s).sum();
-                let count = v.blobs.len() as u32;
+                let titles = v.sizes().into_iter().filter(|(n, _)| !mod_saves::is_mods(n));
+                let (count, size) = titles.fold((0, 0), |(c, t), (_, s)| (c + 1, t + s));
                 (cstring(&v.name), cstring(&v.display), count, size, modified)
             })
             .collect()
@@ -1312,7 +1425,8 @@ extern "win64" fn enumerate_blobs(
         let version = current_named(&c.dir, &c.name).ok().flatten();
         version.map(|v| v.sizes()).unwrap_or_default()
     };
-    for (name, size) in blobs.into_iter().filter(|(n, _)| n.starts_with(&prefix)) {
+    let titles = blobs.into_iter().filter(|(n, _)| !mod_saves::is_mods(n));
+    for (name, size) in titles.filter(|(n, _)| n.starts_with(&prefix)) {
         let name = cstring(&name);
         let info = BlobInfo {
             name: name.as_ptr(),
@@ -1338,7 +1452,7 @@ extern "win64" fn read_blobs(
     };
     // SAFETY: the title passes its count.
     let wanted = unsafe { count.as_ref() }.copied().unwrap_or(0);
-    let blobs = match read(c, names(blob_names, wanted)) {
+    let blobs = match read_watched(c, names(blob_names, wanted), mod_saves::watchers()) {
         Ok(blobs) => blobs,
         Err(hr) => return hr,
     };
@@ -1360,7 +1474,7 @@ extern "win64" fn read_async(
     block: *mut AsyncBlock,
 ) -> HRESULT {
     let result = match get(container) {
-        Some(c) => read(c, names(blob_names, count)).map(|blobs| layout(&blobs, 0)),
+        Some(c) => read_watched(c, names(blob_names, count), mod_saves::watchers()).map(|blobs| layout(&blobs, 0)),
         None => Err(E_INVALIDARG),
     };
     xasync::finished_with(block, (&raw const READ).cast(), result)
@@ -1475,20 +1589,22 @@ extern "win64" fn submit_async(_: This, update: *const Update, block: *mut Async
         );
         return xasync::finished(block, identity, S_OK);
     }
-    let Some(deferral) = pengvin_win32::psm::defer_exit() else {
-        return xasync::E_ABORT;
-    };
-    let call = match xasync::PendingCommit::begin(block, identity) {
-        Ok(call) => call,
-        Err(hr) => return hr,
-    };
-    PendingSave {
-        call,
-        update,
-        deferral,
-    }
-    .enqueue();
-    S_OK
+    submit_watched(update, mod_saves::watchers(), |update| {
+        let Some(deferral) = pengvin_win32::psm::defer_exit() else {
+            return xasync::E_ABORT;
+        };
+        let call = match xasync::PendingCommit::begin(block, identity) {
+            Ok(call) => call,
+            Err(hr) => return hr,
+        };
+        PendingSave {
+            call,
+            update,
+            deferral,
+        }
+        .enqueue();
+        S_OK
+    })
 }
 extern "win64" fn submit_result(_: This, block: *mut AsyncBlock) -> HRESULT {
     let none = std::ptr::null_mut();
@@ -2469,5 +2585,163 @@ mod tests {
         }
         assert_eq!(header_facts(&header), Some(("Gone Fishing".to_owned(), 1_800_000_000)));
         assert_eq!(header_facts(&header[..0x100]), None, "a short header");
+    }
+
+    mod watched {
+        use std::cell::RefCell;
+
+        use pengvin_runtime::mods::api::saves::{SaveBlobs, SaveWatcher};
+        use pengvin_runtime::mods::api::Utf8;
+
+        use super::*;
+
+        thread_local! {
+            static SEEN: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+        }
+
+        fn seen() -> Vec<String> {
+            SEEN.with_borrow_mut(std::mem::take)
+        }
+
+        fn read_text(blobs: &SaveBlobs, name: &str) -> String {
+            let mut out = [0u8; 16];
+            // SAFETY: the blobs lent for the callback under way; `out` is ours.
+            let len = unsafe { (blobs.read)(blobs.ctx, Utf8::new(name), out.as_mut_ptr(), out.len()) };
+            match usize::try_from(len) {
+                Ok(len) => String::from_utf8_lossy(&out[..len]).into_owned(),
+                Err(_) => len.to_string(),
+            }
+        }
+
+        unsafe extern "C" fn begins(_: usize, c: Utf8) {
+            // SAFETY: the host lends the name for the call.
+            let c = unsafe { c.text(256) }.unwrap().to_owned();
+            SEEN.with_borrow_mut(|s| s.push(format!("begins {c}")));
+        }
+
+        unsafe extern "C" fn on_read(_: usize, _: Utf8, blobs: *const SaveBlobs) {
+            // SAFETY: lent for the call.
+            let blobs = unsafe { &*blobs };
+            // SAFETY: lent for the call.
+            let asked = unsafe { (blobs.title_touches)(blobs.ctx, Utf8::new("Save Game Data")) };
+            let line = format!(
+                "read note={} title={} asked={asked}",
+                read_text(blobs, "mod.note"),
+                read_text(blobs, "Save Game Data")
+            );
+            SEEN.with_borrow_mut(|s| s.push(line));
+        }
+
+        unsafe extern "C" fn on_write(_: usize, _: Utf8, blobs: *const SaveBlobs) {
+            // SAFETY: lent for the call.
+            let blobs = unsafe { &*blobs };
+            let write = |name: &str, data: &[u8]| unsafe { (blobs.write)(blobs.ctx, Utf8::new(name), data.as_ptr(), data.len()) };
+            // SAFETY: lent for the call.
+            let data = unsafe { (blobs.title_touches)(blobs.ctx, Utf8::new("Save Game Data")) };
+            let line = format!(
+                "write note={} title={} data={data}",
+                write("mod.note", b"kept"),
+                write("Save Game Data", b"mine")
+            );
+            SEEN.with_borrow_mut(|s| s.push(line));
+        }
+
+        unsafe extern "C" fn write_done(_: usize, _: Utf8, accepted: bool) {
+            SEEN.with_borrow_mut(|s| s.push(format!("done {accepted}")));
+        }
+
+        fn title_update(root: &Path, data: &str) -> Update {
+            Update {
+                name: "Slot".into(),
+                root: root.into(),
+                dir: container_dir(root, "Slot"),
+                display: Some("d".into()),
+                changes: vec![("Save Game Data".into(), Some(Arc::from(data.as_bytes())))],
+            }
+        }
+
+        #[test]
+        fn a_mods_blob_joins_the_titles_update_and_reads_back_as_it_was_saved() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let watchers = SaveWatchers::default();
+            let watcher = SaveWatcher {
+                size: SaveWatcher::SIZE_V1_6,
+                on_read_begins: Some(begins),
+                on_read: Some(on_read),
+                on_write: Some(on_write),
+                on_write_done: Some(write_done),
+            };
+            let handle = watchers.watch(1, "m", &watcher, 0);
+
+            let refused = submit_watched(title_update(root, "refused"), &watchers, |_| xasync::E_ABORT);
+            assert_eq!(refused, xasync::E_ABORT);
+            assert_eq!(seen(), ["write note=true title=true data=true", "done false"]);
+            let hr = submit_watched(title_update(root, "first"), &watchers, |update| {
+                assert_eq!(update.changes.len(), 3, "the mod's blobs joined");
+                update.commit(saves_lock())
+            });
+            assert_eq!(hr, S_OK);
+            assert_eq!(seen(), ["write note=true title=true data=true", "done true"], "a name the title uses is the mod's own too");
+
+            let c = Provider { root: root.into() }.container("Slot");
+            let title_read = read_watched(&c, Some(vec!["Save Game Data".into()]), &watchers).unwrap();
+            assert_eq!(title_read, [("Save Game Data".to_owned(), b"first".to_vec())]);
+            assert_eq!(seen(), ["begins Slot", "read note=kept title=mine asked=true"]);
+            read_watched(&c, Some(vec!["Other".into()]), &watchers).unwrap_err();
+            assert_eq!(seen(), ["begins Slot"], "a read that fails tells no mod it was done");
+            read_watched(&c, None, &watchers).unwrap();
+            assert_eq!(seen(), ["begins Slot", "read note=kept title=mine asked=true"], "no names asks for all");
+            let titles = read(&c, None).unwrap();
+            let names: Vec<&str> = titles.iter().map(|(n, _)| n.as_str()).collect();
+            assert_eq!(names, ["Save Game Data"], "the title never sees a mod's blob");
+            let note = "~pengvin/mods/m/mod.note";
+            assert_eq!(read(&c, Some(vec![note.into()])).unwrap(), [(note.to_owned(), b"kept".to_vec())]);
+            extern "win64" fn counted(info: *const ContainerInfo, context: *mut c_void) -> bool {
+                // SAFETY: valid during the callback; the context is the test's vector.
+                let (info, out) = unsafe { (&*info, &mut *context.cast::<Vec<(u32, u64)>>()) };
+                out.push((info.blob_count, info.total_size));
+                true
+            }
+            let mut found: Vec<(u32, u64)> = Vec::new();
+            report(root, |_| true, (&raw mut found).cast(), counted);
+            assert_eq!(found, [(1, 5)], "the title's listing counts only its own blobs");
+
+            let cases = [("Slot", note, 4, b"ke"), ("Slot", "mod.note", SAVE_ABSENT, b"\0\0"), ("Other", note, SAVE_ABSENT, b"\0\0")];
+            for (container, blob, want, bytes) in cases {
+                let mut out = [0u8; 2];
+                assert_eq!(read_now_in(root, container, blob, &mut out), want, "{container} {blob}");
+                assert_eq!(&out, bytes, "{container} {blob}");
+            }
+
+            // Unwatched: the title's next save is its own and still carries the mod's blob.
+            assert!(watchers.unwatch(1, handle));
+            let hr = submit_watched(title_update(root, "second"), &watchers, |update| {
+                assert_eq!(update.changes.len(), 1);
+                update.commit(saves_lock())
+            });
+            assert_eq!(hr, S_OK);
+            assert_eq!(read_watched(&c, None, &watchers).unwrap(), [("Save Game Data".to_owned(), b"second".to_vec())]);
+            assert_eq!(read(&c, Some(vec![note.into()])).unwrap(), [(note.to_owned(), b"kept".to_vec())]);
+            assert!(seen().is_empty(), "no callback without a watcher");
+        }
+
+        #[test]
+        fn a_mod_reads_the_version_the_title_read_even_once_a_later_save_replaced_it() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let mut update = title_update(root, "old");
+            update.changes.push(("mod.note".into(), Some(Arc::from(&b"old"[..]))));
+            assert_eq!(update.commit(saves_lock()), S_OK);
+            let c = Provider { root: root.into() }.container("Slot");
+            let (_, kept) = read_version(&c, None, true).unwrap();
+            let mut newer = title_update(root, "new");
+            newer.changes.push(("mod.note".into(), Some(Arc::from(&b"new"[..]))));
+            assert_eq!(newer.commit(saves_lock()), S_OK);
+            let mut out = [0u8; 3];
+            assert_eq!(kept.read("mod.note", &mut out), 3);
+            assert_eq!(&out, b"old");
+            assert_eq!(kept.read("absent", &mut out), SAVE_ABSENT);
+        }
     }
 }

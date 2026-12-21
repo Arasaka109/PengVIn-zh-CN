@@ -27,6 +27,9 @@ pub trait FileWatch: Send + Sync {
         filled: usize,
         cookie: u64,
     ) -> Option<usize>;
+    /// A DirectStorage open of the claimed file made `object`, the file object the title gets
+    /// back. Once per such open, on the opening thread; not for other opens.
+    fn object(&self, _token: u64, _object: usize) {}
 }
 
 /// One read of a claimed file.
@@ -224,6 +227,15 @@ impl Claims {
                 .filter(|&n| n <= out.len())?;
         }
         Some(served)
+    }
+
+    /// Tells every claim, in order, the DirectStorage file object made for the file.
+    pub fn object(&self, object: usize) {
+        for (watched, token) in &self.held {
+            if let Some(watcher) = watched.get() {
+                watcher.object(*token, object);
+            }
+        }
     }
 }
 

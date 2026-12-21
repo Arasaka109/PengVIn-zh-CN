@@ -129,6 +129,14 @@ impl Prologue {
         Some((decoder.position(), Self { reach, steps }))
     }
 
+    /// Whether a moved instruction is a call: a thread inside its callee when the jump is written
+    /// returns into the middle of the jump.
+    pub fn calls(&self) -> bool {
+        self.steps
+            .iter()
+            .any(|step| matches!(step, PrologueInsn::Call { .. }))
+    }
+
     pub fn emit(&self, stub_base: usize, c: &mut Vec<u8>) -> Option<()> {
         for insn in &self.steps {
             let emit_ip = stub_base.checked_add(c.len())?;
@@ -227,6 +235,20 @@ mod tests {
         );
         assert!(relocated(&[0xFF, 0x15, 0x40, 0, 0, 0], 0x5000).is_none());
         assert!(relocated(&[0xF3, 0xC3], 0x6000).is_none());
+    }
+
+    #[test]
+    fn only_a_moved_direct_call_counts_as_a_call() {
+        let cases: &[(&str, &[u8], bool)] = &[
+            ("call rel32", &[0xE8, 0x10, 0, 0, 0], true),
+            ("call after sub", &[0x48, 0x83, 0xEC, 0x28, 0xE8, 0x10, 0, 0, 0], true),
+            ("jmp rel32", &[0xE9, 0x10, 0, 0, 0], false),
+            ("jne rel32", &[0x0F, 0x85, 0x10, 0, 0, 0], false),
+            ("plain", &[0x48, 0x83, 0xEC, 0x28, 0x90], false),
+        ];
+        for &(name, bytes, want) in cases {
+            assert_eq!(Prologue::decode(0x1000, bytes).unwrap().calls(), want, "{name}");
+        }
     }
 
     #[test]

@@ -237,6 +237,9 @@ fn main() -> ExitCode {
     if helper.as_ref().is_some_and(|command| command == pengvin_win32::steam_overlay::HELPER) {
         pengvin_win32::steam_overlay::serve();
     }
+    if helper.as_ref().is_some_and(|command| command == pengvin_linux::host_sockets::HELPER) {
+        pengvin_linux::host_sockets::serve();
+    }
     if helper.is_some_and(|command| command == pengvin_linux::programs::HELPER) {
         let offline = std::env::args_os().nth(2);
         let offline = offline.is_some_and(|o| o == pengvin_linux::programs::OFFLINE);

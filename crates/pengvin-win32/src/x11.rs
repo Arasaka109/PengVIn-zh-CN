@@ -662,6 +662,14 @@ impl Display {
         unsafe { crate::keyboard_layout::x11_character(self.connection(), vk) }
     }
 
+    /// `None` without XKB on the server or xkbcommon-x11 here.
+    pub fn key_text(&self, vk: u8, shift: bool, ctrl: bool, alt: bool) -> Option<String> {
+        // SAFETY: this display owns a live, thread-safe XCB connection.
+        unsafe {
+            crate::keyboard_layout::x11_layout(self.connection(), |layout| layout.text(vk, shift, ctrl, alt))
+        }
+    }
+
     /// The keyboard: bit `k % 8` of byte `k / 8` is set while key code `k` is down
     /// (`xcb_query_keymap`). Xwayland knows keys only while one of its windows
     /// has the compositor's keyboard focus.

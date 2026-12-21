@@ -5,6 +5,7 @@ use crate::gfx10::effects::{self, Sgprs, Vgprs};
 use crate::gfx10::{Encoding, Fields, Instruction, NULL, Operand};
 
 use super::cfg::{BasicBlock, Cfg, Terminator};
+use super::tsharp::{self, Tsharps};
 
 mod attrs;
 mod callback;
@@ -88,6 +89,8 @@ struct Accumulator {
 struct CallbackSubCfg {
     cfg: Cfg,
     orig_block_ids: Vec<usize>,
+    /// The blocks of `cfg` whose branch each lane decides by its own candidate.
+    lane_branches: HashSet<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -193,6 +196,8 @@ pub(crate) struct Plan {
     pub(crate) unrewritten_hit_loads: Vec<(usize, usize, String)>,
     /// The RayQuery variable each walk uses, from `apply_to_cfg`.
     query_slot: Vec<usize>,
+    /// The image descriptors of the whole program, callbacks with it, from `follow_tsharps`.
+    pub(super) tsharps: Option<Tsharps>,
 }
 
 fn vector_regs(op: &Operand) -> Vec<u8> {
@@ -418,6 +423,22 @@ impl Plan {
             }
         }
         written.0 & Sgprs::ALLOCATABLE.0
+    }
+
+    /// Follows the image descriptors while `cfg` still holds the walks: `apply_to_cfg` takes the callbacks out of it,
+    /// and a T# may be loaded before a walk and sampled in its callback.
+    pub(crate) fn follow_tsharps(&mut self, cfg: &Cfg, wave64: bool) {
+        let mut found = tsharp::find(cfg, wave64);
+        // A register a callback is handed back has the console's word again, but not the card's beside it.
+        let restored: HashSet<u8> = self
+            .query_list
+            .iter()
+            .filter_map(|q| q.callback.as_ref())
+            .flat_map(|cb| cb.saved_invariants.iter().copied().chain(cb.forwarded_regs.iter().map(|&(dst, _)| dst)))
+            .filter_map(|r| if let Reg::S(c) = r { Some(c) } else { None })
+            .collect();
+        found.written_without_kept(cfg, wave64, &restored);
+        self.tsharps = Some(found);
     }
 
     pub(crate) fn apply_to_cfg(&mut self, cfg: &mut Cfg, wave64: bool) {
@@ -912,7 +933,7 @@ pub(crate) fn analyze(cfg: &Cfg, wave64: bool) -> Plan {
         let callback = cand
             .tri_info
             .callback
-            .map(|rcb| lower_raw_callback(cfg, &ir, &rcb, &cand.loop_blocks, &accumulators));
+            .map(|rcb| lower_raw_callback(cfg, &ir, &ex, &rcb, &cand.loop_blocks, &accumulators));
 
         let mut live_outs: Vec<(Reg, LiveOutKind)> = Vec::new();
         for &(val, kind) in &fin.live_outs {
@@ -1007,6 +1028,7 @@ pub(crate) fn analyze(cfg: &Cfg, wave64: bool) -> Plan {
 fn lower_raw_callback(
     cfg: &Cfg,
     ir: &SsaProg,
+    ex: &ExecInfo,
     rcb: &RawCallback,
     loop_blocks: &HashSet<usize>,
     accumulators: &[Accumulator],
@@ -1020,7 +1042,8 @@ fn lower_raw_callback(
             blocks,
             merge_block,
         } => {
-            let sub_cfg = build_callback_sub_cfg(cfg, blocks, *merge_block);
+            let mut sub_cfg = build_callback_sub_cfg(cfg, blocks, *merge_block);
+            sub_cfg.lane_branches = (0..blocks.len()).filter(|&k| branches_on_shared_candidate(ir, ex, blocks[k])).collect();
             CallbackBody::Blocks {
                 sub_cfg: Box::new(sub_cfg),
             }
@@ -1225,5 +1248,6 @@ fn build_callback_sub_cfg(cfg: &Cfg, blocks: &[usize], merge_block: usize) -> Ca
     CallbackSubCfg {
         cfg: sub_cfg,
         orig_block_ids,
+        lane_branches: HashSet::new(),
     }
 }

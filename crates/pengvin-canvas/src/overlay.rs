@@ -2719,6 +2719,26 @@ mod tests {
     }
 
     #[test]
+    fn tiff_images_decode_from_file_and_memory_within_the_size_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let red = RgbaImage::from_pixel(2, 2, image::Rgba([255, 0, 0, 255]));
+        let small = encode_image_bytes(&red, image::ImageFormat::Tiff);
+        let mut images = ModCanvas::with_cache_limit(1 << 20);
+        assert_eq!(images.load_image_memory(1, &small), Some((2, 2)));
+        assert_eq!(images.get_memory(1).unwrap().as_raw(), &[255, 0, 0, 255].repeat(4));
+        let path = dir.path().join("red.tiff");
+        std::fs::write(&path, &small).unwrap();
+        let decoded = images.get(path.to_str().unwrap()).unwrap();
+        assert_eq!(decoded.as_raw(), &[255, 0, 0, 255].repeat(4));
+
+        // One pixel past the cap in either direction is refused.
+        for (w, h) in [(4097, 1), (1, 4097)] {
+            let wide = encode_image_bytes(&RgbaImage::new(w, h), image::ImageFormat::Tiff);
+            assert_eq!(images.load_image_memory(2, &wide), None, "{w}x{h}");
+        }
+    }
+
+    #[test]
     fn lru_image_cache_evicts_oldest_entry_and_handles_release_and_memory_decode() {
         let dir = tempfile::tempdir().unwrap();
         let path_a = dir.path().join("a.png");

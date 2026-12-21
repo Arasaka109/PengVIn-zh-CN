@@ -7,14 +7,16 @@
 
 use std::ffi::{c_int, c_void};
 
-use super::{PAGE, host};
+use super::PAGE;
 use crate::{fault, sys};
 
 /// The end of what may be copied through the guard from `at` on, up to `end`.
 fn allowed(at: usize, end: usize, access: c_int) -> Option<usize> {
-    match host::mapping_at(at) {
-        Ok((mapped, prot)) => (prot & access != 0).then(|| mapped.min(end)),
-        Err(error) if error.raw_os_error() == Some(libc::ENOENT) => None,
+    match super::queried_from(at) {
+        Ok(Some(mapping)) if mapping.range.start <= at => {
+            (mapping.prot & access != 0).then(|| mapping.range.end.min(end))
+        }
+        Ok(_) => None,
         // A kernel that does not answer for one mapping: the guard alone decides.
         Err(_) => Some(end),
     }

@@ -2,11 +2,7 @@
 //! as the dynamic loader mapped them.
 
 use std::ffi::{c_int, c_void};
-use std::fs::File;
-use std::io;
 use std::ops::Range;
-use std::os::fd::AsRawFd;
-use std::sync::OnceLock;
 
 use super::{Access, PAGE, Refused};
 
@@ -66,68 +62,13 @@ fn image_at(at: usize) -> Option<(Range<usize>, Range<usize>)> {
     found
 }
 
-/// `struct procmap_query` of `linux/fs.h`.
-#[repr(C)]
-#[derive(Default)]
-struct ProcmapQuery {
-    size: u64,
-    query_flags: u64,
-    query_addr: u64,
-    vma_start: u64,
-    vma_end: u64,
-    vma_flags: u64,
-    vma_page_size: u64,
-    vma_offset: u64,
-    inode: u64,
-    dev_major: u32,
-    dev_minor: u32,
-    vma_name_size: u32,
-    build_id_size: u32,
-    vma_name_addr: u64,
-    build_id_addr: u64,
-}
-const _: () = assert!(size_of::<ProcmapQuery>() == 104);
-
-/// `PROCMAP_QUERY`: `_IOWR('f', 17, struct procmap_query)`.
-const PROCMAP_QUERY: libc::c_ulong = 0xC068_6611;
-
-/// The end and access of the mapping at `at`, from a kernel that answers for one (6.11 on):
-/// `ENOENT` where nothing is mapped.
-pub(super) fn mapping_at(at: usize) -> io::Result<(usize, c_int)> {
-    static MAPS: OnceLock<Option<File>> = OnceLock::new();
-    let maps = MAPS
-        .get_or_init(|| File::open("/proc/self/maps").ok())
-        .as_ref()
-        .ok_or(io::ErrorKind::Unsupported)?;
-    let mut query = ProcmapQuery {
-        size: size_of::<ProcmapQuery>() as u64,
-        query_addr: at as u64,
-        ..Default::default()
-    };
-    // SAFETY: the call reads and writes `query`, whose size it is told.
-    if unsafe { libc::ioctl(maps.as_raw_fd(), PROCMAP_QUERY, &raw mut query) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let prot = [libc::PROT_READ, libc::PROT_WRITE, libc::PROT_EXEC]
-        .iter()
-        .enumerate()
-        .filter(|&(bit, _)| query.vma_flags & (1 << bit) != 0)
-        .fold(libc::PROT_NONE, |prot, (_, &bit)| prot | bit);
-    Ok((query.vma_end as usize, prot))
-}
-
-/// The end and access of the run of pages at `page`, up to `end`. The list of all mappings is
-/// tens of thousands of lines long in a running title, so it is read only where the kernel
-/// answers no single one.
+/// The end and access of the run of pages at `page`, up to `end`.
 fn run_at(page: usize, end: usize) -> Option<(usize, Access)> {
-    let Ok((first, prot)) = mapping_at(page) else {
-        let parts = super::protections(&(page..end)).ok()?;
-        return Some((parts.first()?.0.end, access_of(parts.first()?.1)));
-    };
-    Some((first.min(end), access_of(prot)))
+    let mapping = super::mapping_at(page)?;
+    Some((mapping.range.end.min(end), access_of(mapping.prot)))
 }
 
-fn access_of(prot: c_int) -> Access {
+pub(super) fn access_of(prot: c_int) -> Access {
     let has = |bit| prot & bit != 0;
     match (
         has(libc::PROT_READ),
@@ -155,6 +96,12 @@ pub fn host_run(at: usize) -> Option<HostRun> {
     })
 }
 
+/// The access the kernel gives the page at `at`, for memory the table does not hold: the host's
+/// images and what the host or a mod mapped itself. `None` where nothing is mapped.
+pub fn kernel_access(at: usize) -> Option<Access> {
+    super::mapping_at(at - at % PAGE).map(|mapping| access_of(mapping.prot))
+}
+
 /// The start of the first segment of a host image after `at`. Some images have holes between
 /// theirs.
 pub fn next_host_segment(at: usize) -> Option<usize> {
@@ -164,6 +111,22 @@ pub fn next_host_segment(at: usize) -> Option<usize> {
         next = starts.filter(|&start| start > at).chain(next).min();
     });
     next
+}
+
+/// From the end of the last host image segment at or before `at` to the start of the first one
+/// after it: the span around `at` no segment is in, when none holds `at`.
+pub fn host_gap(at: usize) -> Range<usize> {
+    let (mut start, mut end) = (0, usize::MAX);
+    images(|segments| {
+        for segment in segments {
+            if segment.end <= at {
+                start = start.max(segment.end);
+            } else if segment.start > at {
+                end = end.min(segment.start);
+            }
+        }
+    });
+    start..end
 }
 
 /// Changes the access of pages of one segment of a host image, and answers the first page's
@@ -228,6 +191,21 @@ mod tests {
         let heap = Box::new(0u8);
         assert_eq!(host_run(&raw const *heap as usize), None);
         assert_eq!(host_run(0), None);
+    }
+
+    #[test]
+    fn the_kernel_answers_the_access_of_any_mapping_and_none_where_nothing_is() {
+        let code = crate::mem::code(&[0xC3]).unwrap().as_ptr() as usize;
+        let heap = Box::new(0u8);
+        let cases = [
+            ("our own code", host_run as *const () as usize, Some(Access::ReadExecute)),
+            ("a page mapped outside the table", code + 1, Some(Access::ReadExecute)),
+            ("the heap", &raw const *heap as usize, Some(Access::ReadWrite)),
+            ("nothing", 0x1000, None),
+        ];
+        for (name, at, want) in cases {
+            assert_eq!(kernel_access(at), want, "{name}");
+        }
     }
 
     #[test]

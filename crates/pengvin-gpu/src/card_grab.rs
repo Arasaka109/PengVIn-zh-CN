@@ -33,6 +33,23 @@ fn crop_planes<'a>(planes: &[Plane<'a>], fw: u32, fh: u32, rect: [u32; 4]) -> Op
     Some(out)
 }
 
+/// Reads `request`'s texels of `planes` composed at the first plane's size, as `serve` reads the
+/// whole frame.
+pub(crate) fn sample(request: crate::frame::Samples, planes: &[Plane<'_>], waits: Option<&[(VkSemaphore, u64)]>) {
+    let (Some(waits), Some(first)) = (waits, planes.first()) else {
+        request.answer(None);
+        return;
+    };
+    let extent = VkExtent2D { width: first.image.desc.width, height: first.image.desc.height };
+    let mut request = request;
+    let texels = std::mem::take(&mut request.texels);
+    // Unanswered when the read fails or comes too late: dropping the request answers nothing.
+    let done = Box::new(move |rgba: &[u8]| request.answer(Some(rgba)));
+    if let Err(why) = crate::d3d12x::capture::read_texels(planes, extent, &texels, waits, done) {
+        tracing::warn!(%why, "samples: frame not read");
+    }
+}
+
 pub(crate) fn serve(
     request: crate::frame::Readback,
     planes: &[Plane<'_>],

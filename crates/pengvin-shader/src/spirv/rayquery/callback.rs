@@ -988,6 +988,83 @@ fn jump_targets(term: &Terminator) -> Option<Vec<usize>> {
     }
 }
 
+/// Whether block `b` ends in a branch on VCC that every active lane of the console's wave decides alike: its compares
+/// read only scalars and what the wave loaded through scalars, as the one instance the wave walks at a time. A
+/// structure of the host gives each lane its own candidate, so there each lane has to take its own way.
+pub(super) fn branches_on_shared_candidate(ir: &SsaProg, ex: &ExecInfo, b: usize) -> bool {
+    let blk = &ir.blocks[b];
+    if !matches!(blk.term, Terminator::Branch { cond_op: Cond::Op("s_cbranch_vccz" | "s_cbranch_vccnz"), .. }) {
+        return false;
+    }
+    let Some((inst, vcc)) = blk.insts.iter().rev().find_map(|inst| Some((inst, inst.write(Reg::S(VCC))?))) else {
+        return false;
+    };
+    let masks_exec = matches!(inst.name(), "s_and_b32" | "s_and_b64") && inst.reads.iter().any(|&(r, _)| r.is_exec());
+    (masks_exec || inst.name().starts_with("v_cmp_"))
+        && WaveShared { ir, ex, exec: ex.out_exec[b], meets: Meets::new(), seen: HashMap::new() }.mask(vcc)
+}
+
+/// What all lanes of `exec` hold alike on the console.
+struct WaveShared<'a> {
+    ir: &'a SsaProg,
+    ex: &'a ExecInfo,
+    exec: Bool,
+    meets: Meets,
+    seen: HashMap<Value, bool>,
+}
+
+impl WaveShared<'_> {
+    /// Whether the instruction ran for every lane of `exec`, so that none of them keeps an older value.
+    fn ran_for_all(&mut self, site: Site) -> bool {
+        self.ex.guards[site.0][site.1]
+            .is_none_or(|guard| !self.ex.bdd.sat_cached(&[(self.exec, true), (guard, false)], &mut self.meets))
+    }
+
+    /// A lane mask: the same bit for every lane.
+    fn mask(&mut self, v: Value) -> bool {
+        let ir = self.ir;
+        let Some(&site) = ir.def_inst.get(&v) else { return false };
+        let inst = ir.inst(site);
+        let name = inst.name();
+        if name.starts_with("v_cmp_") {
+            return self.ran_for_all(site) && self.reads(inst);
+        }
+        let base = name.strip_suffix("_b32").or_else(|| name.strip_suffix("_b64"));
+        if !matches!(base, Some("s_mov" | "s_not" | "s_and" | "s_or" | "s_xor" | "s_andn2" | "s_orn2" | "s_nand" | "s_nor" | "s_xnor")) {
+            return false;
+        }
+        inst.srcs().iter().all(|op| match *op {
+            Operand::Scalar { code: EXEC, .. } => true,
+            Operand::Scalar { .. } => read_op(inst, op).is_some_and(|v| self.mask(v)),
+            _ => matches!(const_u32(op), Some(0 | u32::MAX)),
+        })
+    }
+
+    fn reads(&mut self, inst: &SsaInst) -> bool {
+        let dpp = matches!(&inst.fields, Fields::Valu(v) if v.dpp.is_some());
+        !dpp && inst.reads.iter().all(|&(r, v)| !matches!(r, Reg::V(_)) || self.vector(v))
+    }
+
+    fn vector(&mut self, v: Value) -> bool {
+        if let Some(&known) = self.seen.get(&v) {
+            return known;
+        }
+        self.seen.insert(v, false);
+        let ir = self.ir;
+        let Some(&site) = ir.def_inst.get(&v) else { return false };
+        let inst = ir.inst(site);
+        let name = inst.name();
+        let by_lane = ["mbcnt", "cndmask", "_co_ci_", "div_fmas", "lane", "movrel", "interp"];
+        let shared = match &inst.fields {
+            Fields::Valu(_) => !by_lane.iter().any(|part| name.contains(part)),
+            _ => name.starts_with("global_load_") || name.starts_with("buffer_load_"),
+        } && self.ran_for_all(site)
+            && self.reads(inst);
+        self.seen.insert(v, shared);
+        shared
+    }
+}
+
 fn callback_blocks(ir: &SsaProg, blocks: HashSet<usize>, merge_block: usize) -> RawCallbackKind {
     let mut blocks: Vec<usize> = blocks.into_iter().collect();
     blocks.sort_by_key(|&b| ir.rpo[b]);

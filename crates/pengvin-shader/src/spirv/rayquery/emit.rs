@@ -1,5 +1,5 @@
 
-use super::super::cfg::{CfgPlan, Region, Terminator};
+use super::super::cfg::{CfgPlan, Cond, Region, Terminator};
 use super::super::lower::LoweringCtx;
 use super::super::ops::*;
 use super::super::SpirvError;
@@ -694,7 +694,15 @@ impl<'a> LoweringCtx<'a> {
             }
         };
 
-        let const_flags = self.b.const_u32(q.const_ray_flags);
+        // The console walks the nearest box first, so the first hit it accepts is as a rule the nearest. The host may
+        // return any hit (RADV on GFX11+ walks the largest box first): a program that reads how far it is needs the
+        // nearest.
+        let mut const_ray_flags = q.const_ray_flags;
+        let nearest_needed = q.live_outs.iter().any(|&(_, kind)| kind == LiveOutKind::CommittedRayT);
+        if nearest_needed {
+            const_ray_flags &= !ray_flag::ACCEPT_FIRST_HIT_AND_END_SEARCH;
+        }
+        let const_flags = self.b.const_u32(const_ray_flags);
         let ray_flags = if let Some(df_reg) = q.dyn_ray_flags {
             let mut dyn_mask: u32 = 0xF7;
             for (set, conflicting) in [
@@ -714,6 +722,9 @@ impl<'a> LoweringCtx<'a> {
                 if (q.const_ray_flags & set) != 0 {
                     dyn_mask &= !conflicting;
                 }
+            }
+            if nearest_needed {
+                dyn_mask &= !ray_flag::ACCEPT_FIRST_HIT_AND_END_SEARCH;
             }
             let dyn_raw = self.rq_read_reg(df_reg);
             let mask_flags = self.b.const_u32(dyn_mask);
@@ -1463,6 +1474,50 @@ impl<'a> LoweringCtx<'a> {
         Ok(())
     }
 
+    /// The condition of the branch that ends `sub_b`. Where each lane decides by its own candidate, a lane that is off
+    /// goes with lanes that are on. Paired lanes trade masks across barriers, which all of them have to reach, so they
+    /// stay together.
+    fn callback_branch_cond(&mut self, sub: &CallbackSubCfg, sub_b: usize, cond_op: &Cond) -> u32 {
+        if !sub.lane_branches.contains(&sub_b) || self.w64.active() {
+            return self.eval_branch_cond(cond_op);
+        }
+        let bool_ty = self.b.ty_bool();
+        let lo = self.read_sgpr(VCC);
+        let hi = if self.wave64 { self.read_sgpr(VCC + 1) } else { self.b.const_u32(0) };
+        let on = self.exec_active();
+        let mine = self.lane_bit_from_mask(lo, hi);
+        let any = self.eval_branch_cond(&Cond::Op("s_cbranch_vccnz"));
+        let set = self.b.select(bool_ty, on, mine, any);
+        if matches!(cond_op, Cond::Op("s_cbranch_vccz")) {
+            self.b.emit_res(OP_LOGICAL_NOT, bool_ty, &[set])
+        } else {
+            set
+        }
+    }
+
+    /// Before lanes part or meet: keeps whether this lane is on.
+    fn callback_leave(&mut self, on_var: Option<u32>) {
+        if let Some(on_var) = on_var {
+            let on = self.exec_active();
+            self.b.store(on_var, on);
+        }
+    }
+
+    /// After it: makes EXEC the lanes that are here and on. Each way keeps a mask of its own lanes; where ways meet, a
+    /// lane would bring that of its own way, and a mask has to be the same for every lane that reads it.
+    fn callback_join(&mut self, on_var: Option<u32>) -> Result<(), SpirvError> {
+        if let Some(on_var) = on_var {
+            let bool_ty = self.b.ty_bool();
+            let on = self.b.load(bool_ty, on_var);
+            let (lo, hi) = self.rq_wave_ballot(on)?;
+            self.write_sgpr(EXEC, lo);
+            if self.wave64 {
+                self.write_sgpr(EXEC + 1, hi);
+            }
+        }
+        Ok(())
+    }
+
     fn lower_callback_sub_cfg(&mut self, sub: &CallbackSubCfg) -> Result<(), SpirvError> {
         if sub.cfg.blocks.is_empty() {
             return Ok(());
@@ -1471,6 +1526,12 @@ impl<'a> LoweringCtx<'a> {
             self.lower_callback_block(sub, 0)?;
             return Ok(());
         }
+
+        let on_var = (!sub.lane_branches.is_empty() && !self.w64.active()).then(|| {
+            let bool_ty = self.b.ty_bool();
+            let off = self.b.const_bool(false);
+            self.b.local_var_init(bool_ty, off)
+        });
 
         let plan = sub.cfg.plan();
         if let CfgPlan::Structured(region) = plan
@@ -1488,7 +1549,7 @@ impl<'a> LoweringCtx<'a> {
             self.b.label(wrap_body);
             self.invalidate_cache();
 
-            let ended = self.lower_cb_region(&region, sub, cb_done)?;
+            let ended = self.lower_cb_region(&region, sub, cb_done, on_var)?;
             if !ended {
                 self.b.branch(cb_done);
             }
@@ -1507,6 +1568,7 @@ impl<'a> LoweringCtx<'a> {
         let end_pc = self.b.const_u32(u32::MAX);
         let cb_pc_var = self.b.local_var_init(u32_ty, c0);
         self.b.store(cb_pc_var, c0);
+        self.callback_leave(on_var);
 
         let loop_hdr = self.b.alloc_id();
         let loop_body = self.b.alloc_id();
@@ -1538,7 +1600,9 @@ impl<'a> LoweringCtx<'a> {
         for (i, blk) in sub.cfg.blocks.iter().enumerate() {
             self.b.label(case_lbls[i]);
             self.invalidate_cache();
+            self.callback_join(on_var)?;
             self.lower_callback_block(sub, i)?;
+            self.callback_leave(on_var);
             match blk.term {
                 Terminator::Jump(t) => {
                     let tc = self.b.const_u32(t as u32);
@@ -1549,7 +1613,7 @@ impl<'a> LoweringCtx<'a> {
                     taken,
                     not_taken,
                 } => {
-                    let cond = self.eval_branch_cond(&cond_op);
+                    let cond = self.callback_branch_cond(sub, i, &cond_op);
                     let tc = self.b.const_u32(taken as u32);
                     let fc = self.b.const_u32(not_taken as u32);
                     let next = self.b.select(u32_ty, cond, tc, fc);
@@ -1582,6 +1646,7 @@ impl<'a> LoweringCtx<'a> {
         region: &Region,
         sub: &CallbackSubCfg,
         cb_done: u32,
+        on_var: Option<u32>,
     ) -> Result<bool, SpirvError> {
         match region {
             Region::Block(b) => {
@@ -1595,7 +1660,7 @@ impl<'a> LoweringCtx<'a> {
             }
             Region::Seq(items) => {
                 for item in items {
-                    if self.lower_cb_region(item, sub, cb_done)? {
+                    if self.lower_cb_region(item, sub, cb_done, on_var)? {
                         return Ok(true);
                     }
                 }
@@ -1608,7 +1673,9 @@ impl<'a> LoweringCtx<'a> {
                 else_body,
             } => {
                 self.lower_callback_block(sub, *header)?;
-                let cond = self.eval_branch_cond(cond_op);
+                let joined = on_var.filter(|_| sub.lane_branches.contains(header));
+                self.callback_leave(joined);
+                let cond = self.callback_branch_cond(sub, *header, cond_op);
                 let merge_lbl = self.b.alloc_id();
                 let then_lbl = self.b.alloc_id();
                 if let Some(else_r) = else_body {
@@ -1618,15 +1685,19 @@ impl<'a> LoweringCtx<'a> {
 
                     self.b.label(then_lbl);
                     self.invalidate_cache();
-                    let t_ended = self.lower_cb_region(then_body, sub, cb_done)?;
+                    self.callback_join(joined)?;
+                    let t_ended = self.lower_cb_region(then_body, sub, cb_done, on_var)?;
                     if !t_ended {
+                        self.callback_leave(joined);
                         self.b.branch(merge_lbl);
                     }
 
                     self.b.label(else_lbl);
                     self.invalidate_cache();
-                    let e_ended = self.lower_cb_region(else_r, sub, cb_done)?;
+                    self.callback_join(joined)?;
+                    let e_ended = self.lower_cb_region(else_r, sub, cb_done, on_var)?;
                     if !e_ended {
+                        self.callback_leave(joined);
                         self.b.branch(merge_lbl);
                     }
 
@@ -1636,21 +1707,26 @@ impl<'a> LoweringCtx<'a> {
                         self.b.unreachable();
                         return Ok(true);
                     }
+                    self.callback_join(joined)?;
                 } else {
                     self.b.selection_merge(merge_lbl);
                     self.b.branch_cond(cond, then_lbl, merge_lbl);
                     self.b.label(then_lbl);
                     self.invalidate_cache();
-                    let t_ended = self.lower_cb_region(then_body, sub, cb_done)?;
+                    self.callback_join(joined)?;
+                    let t_ended = self.lower_cb_region(then_body, sub, cb_done, on_var)?;
                     if !t_ended {
+                        self.callback_leave(joined);
                         self.b.branch(merge_lbl);
                     }
                     self.b.label(merge_lbl);
                     self.invalidate_cache();
+                    self.callback_join(joined)?;
                 }
                 Ok(false)
             }
             Region::Loop(body) => {
+                let joined = on_var.filter(|_| cb_region_splits_lanes(body, &sub.lane_branches));
                 let hdr = self.b.alloc_id();
                 let entry = self.b.alloc_id();
                 let cont = self.b.alloc_id();
@@ -1663,17 +1739,20 @@ impl<'a> LoweringCtx<'a> {
                 self.b.label(entry);
                 self.invalidate_cache();
                 self.loops.push((merge, cont, false));
-                let ended = self.lower_cb_region(body, sub, cb_done)?;
+                let ended = self.lower_cb_region(body, sub, cb_done, on_var)?;
                 if !ended {
+                    self.callback_leave(joined);
                     self.b.branch(cont);
                 }
                 let (_, _, broke) = self.loops.pop().unwrap_or((merge, cont, true));
                 self.b.label(cont);
                 self.invalidate_cache();
+                self.callback_join(joined)?;
                 self.b.branch(hdr);
                 self.b.label(merge);
                 self.invalidate_cache();
                 if broke {
+                    self.callback_join(joined)?;
                     Ok(false)
                 } else {
                     self.b.unreachable();
@@ -1687,6 +1766,7 @@ impl<'a> LoweringCtx<'a> {
                     .ok_or_else(|| SpirvError::Lowering("callback break outside loop".into()))?;
                 top.2 = true;
                 let merge = top.0;
+                self.callback_leave(on_var);
                 self.b.branch(merge);
                 Ok(true)
             }
@@ -1696,6 +1776,7 @@ impl<'a> LoweringCtx<'a> {
                     .last()
                     .ok_or_else(|| SpirvError::Lowering("callback continue outside loop".into()))?
                     .1;
+                self.callback_leave(on_var);
                 self.b.branch(cont);
                 Ok(true)
             }
@@ -1713,6 +1794,7 @@ impl<'a> LoweringCtx<'a> {
                     .ok_or_else(|| SpirvError::Lowering("callback exit outside loop".into()))?;
                 top.2 = true;
                 let merge = top.0;
+                self.callback_leave(on_var);
                 self.b.branch(merge);
                 Ok(true)
             }
@@ -1726,15 +1808,18 @@ impl<'a> LoweringCtx<'a> {
                 let cases: Vec<(u32, u32)> = (1..arms.len())
                     .map(|i| (i as u32, labels[i]))
                     .collect();
+                self.callback_leave(on_var);
                 self.b.selection_merge(merge_lbl);
                 self.b.switch(sel, def_lbl, &cases);
                 let mut all_ended = true;
                 for (i, arm) in arms.iter().enumerate() {
                     self.b.label(labels[i]);
                     self.invalidate_cache();
-                    let ended = self.lower_cb_region(arm, sub, cb_done)?;
+                    self.callback_join(on_var)?;
+                    let ended = self.lower_cb_region(arm, sub, cb_done, on_var)?;
                     if !ended {
                         all_ended = false;
+                        self.callback_leave(on_var);
                         self.b.branch(merge_lbl);
                     }
                 }
@@ -1744,6 +1829,7 @@ impl<'a> LoweringCtx<'a> {
                     self.b.unreachable();
                     Ok(true)
                 } else {
+                    self.callback_join(on_var)?;
                     Ok(false)
                 }
             }
@@ -2011,6 +2097,20 @@ impl<'a> LoweringCtx<'a> {
                 self.b.store(out_vars[0], kv);
             }
         }
+    }
+}
+
+/// Whether lanes part inside `region` by their own candidates.
+fn cb_region_splits_lanes(region: &Region, lane_branches: &HashSet<usize>) -> bool {
+    match region {
+        Region::Seq(items) | Region::Dispatch(items) => items.iter().any(|r| cb_region_splits_lanes(r, lane_branches)),
+        Region::If { header, then_body, else_body, .. } => {
+            lane_branches.contains(header)
+                || cb_region_splits_lanes(then_body, lane_branches)
+                || else_body.as_ref().is_some_and(|e| cb_region_splits_lanes(e, lane_branches))
+        }
+        Region::Loop(body) => cb_region_splits_lanes(body, lane_branches),
+        _ => false,
     }
 }
 

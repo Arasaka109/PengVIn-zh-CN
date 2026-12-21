@@ -25,13 +25,28 @@ pub(crate) const LANES: usize =
 static LAST: [AtomicU64; LANES] = [const { AtomicU64::new(0) }; LANES];
 type Lists = HashMap<VkCommandBuffer, Recording>;
 
+const LIST_SHARDS: usize = 16;
+
+#[repr(align(64))]
+struct ListShard(Mutex<Lists>);
+
+#[inline]
+fn list_shard_index(cmd: VkCommandBuffer) -> usize {
+    let h = (cmd as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    ((h >> 56) as usize) & (LIST_SHARDS - 1)
+}
+
+#[inline]
+fn list_shard(cmd: VkCommandBuffer) -> pengvin_probe::MutexGuard<'static, Lists> {
+    LISTS[list_shard_index(cmd)].0.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[derive(Default)]
-struct Recordings {
-    live: Lists,
+struct RecentCloses {
     recent: [VecDeque<(u64, u64)>; LANES],
 }
 
-impl Recordings {
+impl RecentCloses {
     fn submitted(&mut self, closed: u64, lane: usize, value: u64) {
         if closed == 0 || closed == RECORDING {
             return;
@@ -57,7 +72,9 @@ impl Recordings {
     }
 }
 
-static LISTS: std::sync::LazyLock<Mutex<Recordings>> = std::sync::LazyLock::new(Mutex::default);
+static LISTS: std::sync::LazyLock<[ListShard; LIST_SHARDS]> =
+    std::sync::LazyLock::new(|| std::array::from_fn(|_| ListShard(Mutex::new(HashMap::new()))));
+static RECENT: std::sync::LazyLock<Mutex<RecentCloses>> = std::sync::LazyLock::new(Mutex::default);
 static OPENED: AtomicU64 = AtomicU64::new(0);
 static SEQ: AtomicU64 = AtomicU64::new(0);
 const RECORDING: u64 = u64::MAX;
@@ -112,10 +129,6 @@ impl Recording {
     fn queued(&self) -> bool {
         self.pending != 0
     }
-}
-
-fn lists() -> pengvin_probe::MutexGuard<'static, Recordings> {
-    LISTS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// The recording `cmd` names; a handle this module was not told of gets one that was never opened.
@@ -516,15 +529,15 @@ pub(super) fn opened_in(cmd: VkCommandBuffer, list_start: Option<u64>) -> u64 {
     if cmd == 0 {
         return 0;
     }
-    let mut lists = lists();
+    let mut shard = list_shard(cmd);
     let turn = OPENED.fetch_add(1, Ordering::AcqRel) + 1;
-    let list = lists.live.entry(cmd).or_default();
+    let list = shard.entry(cmd).or_default();
     if list.id == 0 { list.id = turn; }
     list.turn = turn;
     list.list_start = list_start.unwrap_or(turn);
     list.closed = RECORDING;
     let before = list.scratch.take();
-    drop(lists);
+    drop(shard);
     drop(before);
     turn
 }
@@ -534,8 +547,8 @@ pub(crate) fn closed(cmd: VkCommandBuffer) -> u64 {
         return 0;
     }
     let (closed, scratch) = {
-        let mut lists = lists();
-        let Some(list) = lists.live.get_mut(&cmd).filter(|l| l.turn != 0) else {
+        let mut shard = list_shard(cmd);
+        let Some(list) = shard.get_mut(&cmd).filter(|l| l.turn != 0) else {
             return 0;
         };
         list.closed = SEQ.fetch_add(1, Ordering::AcqRel) + 1;
@@ -549,11 +562,11 @@ pub(crate) fn take_scratch(cmd: VkCommandBuffer) -> (u64, Option<crate::host_rt:
     if cmd == 0 {
         return (0, None);
     }
-    lists().live.get_mut(&cmd).filter(|l| l.closed == RECORDING).map_or((0, None), |l| (l.turn, l.scratch.take()))
+    list_shard(cmd).get_mut(&cmd).filter(|l| l.closed == RECORDING).map_or((0, None), |l| (l.turn, l.scratch.take()))
 }
 
 pub(crate) fn keep_scratch(cmd: VkCommandBuffer, turn: u64, scratch: crate::host_rt::ListScratch) {
-    let refused = match lists().live.get_mut(&cmd) {
+    let refused = match list_shard(cmd).get_mut(&cmd) {
         Some(l) if l.turn == turn && l.closed == RECORDING => l.scratch.replace(scratch),
         _ => Some(scratch),
     };
@@ -561,7 +574,7 @@ pub(crate) fn keep_scratch(cmd: VkCommandBuffer, turn: u64, scratch: crate::host
 }
 
 pub(crate) fn turn(cmd: VkCommandBuffer) -> u64 {
-    lists().live.get(&cmd).map_or(0, |l| l.turn)
+    list_shard(cmd).get(&cmd).map_or(0, |l| l.turn)
 }
 
 pub(crate) fn now() -> u64 {
@@ -579,19 +592,31 @@ pub(super) fn abandon_list(recordings: &mut Vec<(VkCommandBuffer, u64)>) {
     }
     #[cfg(test)]
     before_end();
-    let ended = {
-        let mut lists = lists();
-        recordings.retain(|&(cmd, turn)| match lists.live.get_mut(&cmd).filter(|l| l.turn == turn) {
-            Some(list) if list.queued() => {
-                list.gone.get_or_insert(false);
-                false
+    let mut readbacks = Vec::new();
+    let mut ended = Vec::new();
+    for (cmd, turn) in recordings.drain(..) {
+        {
+            let mut shard = list_shard(cmd);
+            match shard.get_mut(&cmd).filter(|l| l.turn == turn) {
+                Some(list) if list.queued() => {
+                    list.gone.get_or_insert(false);
+                }
+                Some(_) => {
+                    let (rb, list) = remove_cmd(&mut shard, cmd, false);
+                    readbacks.push(rb);
+                    if let Some(list) = list {
+                        ended.push(list);
+                    }
+                }
+                None => {}
             }
-            found => found.is_some(),
-        });
-        let cmds: SmallVec<[VkCommandBuffer; 4]> = recordings.drain(..).map(|(cmd, _)| cmd).collect();
-        end(&mut lists.live, &cmds, false)
-    };
-    let_go(ended);
+        }
+        #[cfg(test)]
+        between_shards();
+    }
+    if !readbacks.is_empty() || !ended.is_empty() {
+        let_go_many(readbacks, ended);
+    }
 }
 
 #[derive(Default)]
@@ -644,10 +669,10 @@ pub(super) fn deferred(cmds: &[VkCommandBuffer]) -> Batch {
 }
 
 pub(super) fn defer_batches<'a>(batches: impl IntoIterator<Item = (&'a mut Batch, &'a mut Dependencies)>) {
-    let mut lists = lists();
     for (batch, dependencies) in batches {
         for &cmd in &batch.cmds {
-            let list = attached(&mut lists.live, cmd);
+            let mut shard = list_shard(cmd);
+            let list = attached(&mut shard, cmd);
             list.pending += 1;
             batch.recordings.push((list.id, list.closed));
             dependencies.gpu_wait |= list.dependencies.gpu_wait;
@@ -662,13 +687,13 @@ pub(crate) fn hold<T: Send + 'static>(cmd: VkCommandBuffer, thing: T) {
         return;
     }
     let thing = Box::new(thing);
-    attached(&mut lists().live, cmd).things.push(thing);
+    attached(&mut list_shard(cmd), cmd).things.push(thing);
 }
 
 pub(super) fn unconfirmed_closes() -> HashMap<u64, u16> {
     let lanes = active_lanes();
-    let Ok(lists) = LISTS.try_lock() else { return Default::default() };
-    lists.unconfirmed(std::array::from_fn(|i| {
+    let Ok(recent) = RECENT.try_lock() else { return Default::default() };
+    recent.unconfirmed(std::array::from_fn(|i| {
         lanes.get(i).map_or(u64::MAX, |lane| lane.completed.load(Ordering::Acquire))
     }))
 }
@@ -708,19 +733,19 @@ pub(crate) fn lane_reached(lane: usize) -> Option<Result<u64, VkResult>> {
 
 pub(crate) fn retile_after(cmd: VkCommandBuffer, jobs: Vec<RetileJob>) {
     if cmd != 0 && !jobs.is_empty() {
-        attached(&mut lists().live, cmd).after.extend(jobs);
+        attached(&mut list_shard(cmd), cmd).after.extend(jobs);
     }
 }
 
 pub(crate) fn marked(cmd: VkCommandBuffer, mark: Marked) {
     if cmd != 0 {
-        attached(&mut lists().live, cmd).dependencies.marks.push(mark);
+        attached(&mut list_shard(cmd), cmd).dependencies.marks.push(mark);
     }
 }
 
 pub(crate) fn gpu_wait(cmd: VkCommandBuffer) {
     if cmd != 0 {
-        attached(&mut lists().live, cmd).dependencies.gpu_wait = true;
+        attached(&mut list_shard(cmd), cmd).dependencies.gpu_wait = true;
     }
 }
 
@@ -868,52 +893,84 @@ pub(crate) fn clock_query_recorded(cmd: VkCommandBuffer) {
 
 #[cfg(test)]
 fn marks_in(cmds: &[VkCommandBuffer]) -> Vec<Marked> {
-    let lists = lists();
-    cmds.iter().filter_map(|c| lists.live.get(c)).flat_map(|l| &l.dependencies.marks).copied().collect()
+    let mut out = Vec::new();
+    for &c in cmds {
+        if let Some(l) = list_shard(c).get(&c) {
+            out.extend_from_slice(&l.dependencies.marks);
+        }
+    }
+    out
 }
 
 fn retiles_after(cmds: &[VkCommandBuffer]) -> Vec<RetileJob> {
-    let lists = lists();
-    cmds.iter().filter_map(|c| lists.live.get(c)).flat_map(|l| &l.after).cloned().collect()
+    let mut out = Vec::new();
+    for &c in cmds {
+        if let Some(l) = list_shard(c).get(&c) {
+            out.extend(l.after.iter().cloned());
+        }
+    }
+    out
 }
 
 #[cfg(test)]
 pub(crate) fn discarded(cmds: &[VkCommandBuffer]) {
-    let ended = end(&mut lists().live, cmds, true);
-    let_go(ended);
+    let (readbacks, ended) = end_sharded(cmds, true);
+    let_go_many(readbacks, ended);
 }
 
 pub(super) fn recycle<T: Send + Sync + 'static>(cmds: &[VkCommandBuffer], take: impl FnOnce() -> T) -> bool {
     if cmds.is_empty() {
         return true;
     }
-    let mut lists = lists();
-    let ready = cmds.iter().filter_map(|c| lists.live.get(c)).all(|l| !l.queued() && confirmed(&l.sent));
-    let ended = if ready {
-        end(&mut lists.live, cmds, true)
+    let mut mask = 0u16;
+    for &cmd in cmds {
+        mask |= 1u16 << list_shard_index(cmd);
+    }
+    // Lock distinct shards in ascending index order to preserve atomic recycle semantics without deadlock.
+    let mut guards: [Option<pengvin_probe::MutexGuard<'static, Lists>>; LIST_SHARDS] =
+        std::array::from_fn(|i| ((mask & (1u16 << i)) != 0).then(|| LISTS[i].0.lock().unwrap_or_else(|e| e.into_inner())));
+    let ready = cmds.iter().filter_map(|c| guards[list_shard_index(*c)].as_ref().unwrap().get(c))
+        .all(|l| !l.queued() && confirmed(&l.sent));
+    let (to_end, ended_lists) = if ready {
+        let mut ended = Vec::new();
+        for &cmd in cmds {
+            if let Some(list) = remove_one(guards[list_shard_index(cmd)].as_mut().unwrap(), cmd, true) {
+                ended.push(list);
+            }
+        }
+        (SmallVec::<[VkCommandBuffer; 8]>::from_slice(cmds), ended)
     } else {
         let batch = Arc::new(take());
         let mut immediate = SmallVec::<[VkCommandBuffer; 8]>::new();
+        let mut ended = Vec::new();
         for &cmd in cmds {
-            if let Some(list) = lists.live.get_mut(&cmd) {
+            let shard = guards[list_shard_index(cmd)].as_mut().unwrap();
+            if let Some(list) = shard.get_mut(&cmd) {
                 list.things.push(Box::new(batch.clone()));
                 if list.queued() {
                     list.gone = Some(true);
                     continue;
                 }
             }
+            if let Some(list) = remove_one(shard, cmd, true) {
+                ended.push(list);
+            }
             immediate.push(cmd);
         }
-        end(&mut lists.live, &immediate, true)
+        (immediate, ended)
     };
-    drop(lists);
-    let_go(ended);
+    let readbacks = super::readback::take_discarded_cmds(&to_end);
+    CLOCK_IN_FLIGHT.remove(&to_end);
+    drop(guards);
+    let_go((readbacks, ended_lists));
     ready
 }
 
 #[cfg(test)]
 thread_local! {
     static BEFORE_END: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    static BETWEEN_SHARDS: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    static BEFORE_SNAPSHOT_SHARD: std::cell::RefCell<Option<Box<dyn FnMut(usize)>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Where a test has the handles of recordings about to end handed out again.
@@ -924,18 +981,59 @@ fn before_end() {
     }
 }
 
+/// Where a test interleaves handle reuse after one shard unlocks and before the next shard is visited.
+#[cfg(test)]
+fn between_shards() {
+    if let Some(hook) = BETWEEN_SHARDS.with(|hook| hook.borrow_mut().take()) {
+        hook();
+    }
+}
+
+/// Where a test observes or interleaves work right before `snapshot_open` locks shard `i`.
+#[cfg(test)]
+fn before_snapshot_shard(shard: usize) {
+    BEFORE_SNAPSHOT_SHARD.with(|hook| {
+        if let Some(f) = hook.borrow_mut().as_mut() {
+            f(shard);
+        }
+    });
+}
+
 type Ended = (super::readback::DiscardedReadbacks, Vec<Recording>);
 
-fn end(lists: &mut Lists, cmds: &[VkCommandBuffer], discard: bool) -> Ended {
-    let readbacks = super::readback::take_discarded_cmds(cmds);
-    CLOCK_IN_FLIGHT.remove(cmds);
-    let ended = cmds.iter().filter_map(|cmd| {
-        let list = lists.remove(cmd)?;
-        if !discard && list.sent != [0; LANES] {
-            lists.insert(*cmd, Recording { sent: list.sent, ..Recording::default() });
+fn remove_one(lists: &mut Lists, cmd: VkCommandBuffer, discard: bool) -> Option<Recording> {
+    let list = lists.remove(&cmd)?;
+    if !discard && list.sent != [0; LANES] {
+        lists.insert(cmd, Recording { sent: list.sent, ..Recording::default() });
+    }
+    Some(list)
+}
+
+/// Removes a recording and its handle-keyed readback and clock state while its shard lock is held
+/// so another thread cannot reopen `cmd` before cleanup removes the old handle-keyed entries.
+fn remove_cmd(
+    lists: &mut Lists,
+    cmd: VkCommandBuffer,
+    discard: bool,
+) -> (super::readback::DiscardedReadbacks, Option<Recording>) {
+    let list = remove_one(lists, cmd, discard);
+    let readbacks = super::readback::take_discarded_cmds(&[cmd]);
+    CLOCK_IN_FLIGHT.remove(&[cmd]);
+    (readbacks, list)
+}
+
+#[cfg(test)]
+fn end_sharded(cmds: &[VkCommandBuffer], discard: bool) -> (Vec<super::readback::DiscardedReadbacks>, Vec<Recording>) {
+    let mut readbacks = Vec::with_capacity(cmds.len());
+    let mut ended = Vec::with_capacity(cmds.len());
+    for &cmd in cmds {
+        let mut shard = list_shard(cmd);
+        let (rb, list) = remove_cmd(&mut shard, cmd, discard);
+        readbacks.push(rb);
+        if let Some(list) = list {
+            ended.push(list);
         }
-        Some(list)
-    }).collect();
+    }
     (readbacks, ended)
 }
 
@@ -954,6 +1052,15 @@ fn extend_points(dst: &mut Points, src: &Points) {
 
 fn let_go((readbacks, ended): Ended) {
     drop(readbacks);
+    let_go_lists(ended);
+}
+
+fn let_go_many(readbacks: Vec<super::readback::DiscardedReadbacks>, ended: Vec<Recording>) {
+    drop(readbacks);
+    let_go_lists(ended);
+}
+
+fn let_go_lists(ended: Vec<Recording>) {
     let mut points = [0; LANES];
     let mut held = Vec::new();
     for list in ended {
@@ -1037,13 +1144,14 @@ fn two_lanes(
 
 #[cfg(test)]
 fn passed_points(cmds: &[VkCommandBuffer]) -> Result<Points, ()> {
-    let lists = lists();
     let mut last = [0; LANES];
-    for list in cmds.iter().filter_map(|c| lists.live.get(c)) {
-        if list.pending > 0 {
-            return Err(());
+    for &c in cmds {
+        if let Some(list) = list_shard(c).get(&c) {
+            if list.pending > 0 {
+                return Err(());
+            }
+            extend_points(&mut last, &list.sent);
         }
-        extend_points(&mut last, &list.sent);
     }
     Ok(last)
 }
@@ -1246,12 +1354,18 @@ pub(crate) fn retiring() -> u64 {
 
 #[cfg(test)]
 pub(crate) fn retire_passed<T: 'static>(cmds: &[VkCommandBuffer], ours: impl Fn(&T) -> bool) {
-    let mut entries: Vec<(u64, u64)> = {
-        let lists = lists();
-        cmds.iter().filter_map(|c| lists.live.get(c)).filter(|l| l.turn != 0).map(|l| (l.list_start, l.closed)).collect()
-    };
+    let watermark = OPENED.load(Ordering::Acquire);
+    let mut entries: Vec<(u64, u64)> = cmds
+        .iter()
+        .filter_map(|&c| {
+            list_shard(c)
+                .get(&c)
+                .filter(|l| l.turn != 0)
+                .map(|l| (l.list_start, l.closed))
+        })
+        .collect();
     OpenSnapshot::build(&mut entries);
-    let snapshot = OpenSnapshot { watermark: OPENED.load(Ordering::Acquire), entries };
+    let snapshot = OpenSnapshot { watermark, entries };
     let picked = |thing: &(dyn Any + Send)| thing.downcast_ref::<RetireGuard<T>>().is_some_and(|g| ours(&g.0));
     let mut gone: Vec<Box<dyn Any + Send>> = Vec::new();
     {
@@ -1289,11 +1403,13 @@ impl Drop for Batch {
         #[cfg(test)]
         before_end();
         let mut second = Vec::new();
-        let ended = {
-            let mut lists = lists();
-            let mut gone: [SmallVec<[VkCommandBuffer; 4]>; 2] = Default::default();
-            for (&cmd, &(id, closed)) in self.cmds.iter().zip(&self.recordings) {
-                let Some(list) = lists.live.get_mut(&cmd).filter(|l| l.id == id) else {
+        let mut readbacks = Vec::new();
+        let mut ended_lists = Vec::new();
+        let mut recent_updates: SmallVec<[(u64, usize, u64); 4]> = SmallVec::new();
+        for (&cmd, &(id, closed)) in self.cmds.iter().zip(&self.recordings) {
+            {
+                let mut shard = list_shard(cmd);
+                let Some(list) = shard.get_mut(&cmd).filter(|l| l.id == id) else {
                     continue;
                 };
                 list.pending -= 1;
@@ -1301,20 +1417,28 @@ impl Drop for Batch {
                     if let Some(before) = list.submitted(lane, value) {
                         second.push((cmd, before));
                     }
+                    recent_updates.push((closed, lane, value));
                 }
                 if !list.queued() && let Some(discarded) = list.gone {
-                    gone[usize::from(discarded)].push(cmd);
-                }
-                if let Some((lane, value)) = self.sent {
-                    lists.submitted(closed, lane, value);
+                    let (rb, removed) = remove_cmd(&mut shard, cmd, discarded);
+                    readbacks.push(rb);
+                    if let Some(removed) = removed {
+                        ended_lists.push(removed);
+                    }
                 }
             }
-            [false, true].map(|discard| {
-                let cmds = &gone[usize::from(discard)];
-                (!cmds.is_empty()).then(|| end(&mut lists.live, cmds, discard))
-            })
-        };
-        ended.into_iter().flatten().for_each(let_go);
+            #[cfg(test)]
+            between_shards();
+        }
+        if !recent_updates.is_empty() {
+            let mut recent = RECENT.lock().unwrap_or_else(|e| e.into_inner());
+            for (closed, lane, value) in recent_updates {
+                recent.submitted(closed, lane, value);
+            }
+        }
+        if !readbacks.is_empty() || !ended_lists.is_empty() {
+            let_go_many(readbacks, ended_lists);
+        }
         if second.is_empty() || two_lanes_told() {
             return;
         }
@@ -1380,11 +1504,20 @@ fn promote_pending_since_with(
 
 fn snapshot_open(scratch: &mut Vec<(u64, u64)>) -> OpenSnapshot {
     scratch.clear();
-    let watermark = {
-        let lists = lists();
-        scratch.extend(lists.live.values().filter(|l| l.turn != 0).map(|l| (l.list_start, l.closed)));
-        OPENED.load(Ordering::Acquire)
-    };
+    // Lock all shards in ascending index order (matching `recycle`) so a continuation opened
+    // on a lower shard with an inherited `list_start` cannot slip past while its predecessor
+    // on a higher shard is concurrently removed.
+    let guards: [pengvin_probe::MutexGuard<'static, Lists>; LIST_SHARDS] =
+        std::array::from_fn(|i| {
+            #[cfg(test)]
+            before_snapshot_shard(i);
+            LISTS[i].0.lock().unwrap_or_else(|e| e.into_inner())
+        });
+    let watermark = OPENED.load(Ordering::Acquire);
+    for lists in &guards {
+        scratch.extend(lists.values().filter(|l| l.turn != 0).map(|l| (l.list_start, l.closed)));
+    }
+    drop(guards);
     OpenSnapshot::build(scratch);
     OpenSnapshot {
         watermark,
@@ -3127,6 +3260,83 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_open_keeps_cross_shard_continuation() {
+        let cmd_low: VkCommandBuffer = (1..=LIST_SHARDS * 4)
+            .map(|i| 0x2195_1000 + (i << 6))
+            .find(|&c| list_shard_index(c) == 0)
+            .expect("shard 0 handle");
+        let cmd_high: VkCommandBuffer = (1..=LIST_SHARDS * 4)
+            .map(|i| 0x2195_2000 + (i << 6))
+            .find(|&c| list_shard_index(c) == LIST_SHARDS - 1)
+            .expect("last shard handle");
+
+        // 1. Deterministic proof: at the exact moment `snapshot_open` is about to acquire the last
+        // shard, shard 0 must still be locked so a continuation cannot be inserted on shard 0 while
+        // its predecessor on shard 15 is removed. (Under the old per-shard scan, shard 0 was already
+        // unlocked here and inserting the continuation + discarding cmd_high would make the snapshot
+        // miss both recordings.)
+        let start_a = opened(cmd_high);
+        let born = now();
+        let max_turn = OPENED.load(Ordering::Acquire);
+        let checked_last = std::rc::Rc::new(std::cell::Cell::new(false));
+        let checked_in_hook = checked_last.clone();
+        BEFORE_SNAPSHOT_SHARD.with(|hook| {
+            hook.replace(Some(Box::new(move |shard| {
+                if shard == LIST_SHARDS - 1 {
+                    checked_in_hook.set(true);
+                    assert!(
+                        LISTS[0].0.try_lock().is_err(),
+                        "shard 0 must stay locked while snapshot_open advances to the last shard"
+                    );
+                }
+            })));
+        });
+        let mut scratch = Vec::new();
+        let snap = snapshot_open(&mut scratch);
+        BEFORE_SNAPSHOT_SHARD.with(|hook| {
+            hook.replace(None);
+        });
+        assert!(checked_last.get(), "snapshot_open must visit the last shard");
+        assert!(
+            !snap.is_clear(born, max_turn),
+            "open recording on last shard must block retirement"
+        );
+
+        // 2. Concurrent continuation handoff: A on shard 15 closes and continues as B on shard 0
+        // inheriting A's list_start, then A is discarded while B remains open.
+        let done = Arc::new(AtomicBool::new(false));
+        let snapshots = Arc::new(AtomicUsize::new(0));
+        let done_reader = Arc::clone(&done);
+        let snaps_reader = Arc::clone(&snapshots);
+        let reader = std::thread::spawn(move || {
+            let mut scratch = Vec::new();
+            while !done_reader.load(Ordering::Acquire) || snaps_reader.load(Ordering::Acquire) < 10 {
+                let snap = snapshot_open(&mut scratch);
+                assert!(
+                    !snap.is_clear(born, max_turn),
+                    "retirement allowed while cross-shard continuation is still live"
+                );
+                snaps_reader.fetch_add(1, Ordering::Release);
+                scratch = snap.entries;
+            }
+        });
+        let mut rounds = 0usize;
+        while rounds < 200 || snapshots.load(Ordering::Acquire) < 10 {
+            let _ = closed(cmd_high);
+            let _ = opened_in(cmd_low, Some(start_a));
+            discarded(&[cmd_high]);
+            let _ = closed(cmd_low);
+            let _ = opened_in(cmd_high, Some(start_a));
+            discarded(&[cmd_low]);
+            rounds += 1;
+        }
+        done.store(true, Ordering::Release);
+        reader.join().unwrap();
+        assert!(snapshots.load(Ordering::Acquire) >= 10);
+        discarded(&[cmd_low, cmd_high]);
+    }
+
+    #[test]
     fn promote_pending_since_defers_blocked_and_promotes_clear_items() {
         let mut entries = vec![(10, 50), (25, RECORDING)];
         OpenSnapshot::build(&mut entries);
@@ -4085,6 +4295,68 @@ mod recording_generation_tests {
                 "allocator discarded: {allocator_discarded}"
             );
         }
+    }
+
+    #[test]
+    fn cross_shard_cleanup_preserves_reused_clock_and_readback_state() {
+        let cmd_a: VkCommandBuffer = 0x2195_0100;
+        let cmd_b: VkCommandBuffer = (1..=LIST_SHARDS)
+            .map(|i| cmd_a + (i << 6))
+            .find(|&c| list_shard_index(c) != list_shard_index(cmd_a))
+            .expect("distinct shard handle");
+
+        // 1. Batch::drop across two shards: cmd_a is recycled and reopened right after its shard unlocks.
+        let turn_a = opened(cmd_a);
+        let turn_b = opened(cmd_b);
+        clock_query_recorded(cmd_a);
+        let batch = deferred(&[cmd_a, cmd_b]);
+        abandoned(cmd_a, turn_a);
+        abandoned(cmd_b, turn_b);
+
+        let next_turn = std::rc::Rc::new(std::cell::Cell::new(0));
+        let next_in_hook = next_turn.clone();
+        BETWEEN_SHARDS.with(|hook| {
+            hook.replace(Some(Box::new(move || {
+                next_in_hook.set(opened(cmd_a));
+                super::super::readback::record_pair(cmd_a, cmd_a as u64 + 0x100, cmd_a as u64 + 0x200);
+                clock_query_recorded(cmd_a);
+                let (_, held) = CLOCK_IN_FLIGHT.begin(&[cmd_a], 0);
+                CLOCK_IN_FLIGHT.finish(&held, 0, 77, true);
+            })));
+        });
+        batch.submitted(0, (0, 42));
+
+        assert!(next_turn.get() > turn_a && turn(cmd_a) == next_turn.get());
+        assert!(super::super::readback::recorded_on(&[cmd_a]));
+        let (waits, held) = CLOCK_IN_FLIGHT.begin(&[cmd_a], 1);
+        assert_eq!(waits[0], 77, "Batch::drop must not erase reused cmd_a clock dependency");
+        CLOCK_IN_FLIGHT.finish(&held, 1, 78, true);
+        discarded(&[cmd_a, cmd_b]);
+
+        // 2. abandon_list across two shards: same interleaving right after cmd_a's shard unlocks.
+        let turn_a = opened(cmd_a);
+        let turn_b = opened(cmd_b);
+        clock_query_recorded(cmd_a);
+
+        let next_turn = std::rc::Rc::new(std::cell::Cell::new(0));
+        let next_in_hook = next_turn.clone();
+        BETWEEN_SHARDS.with(|hook| {
+            hook.replace(Some(Box::new(move || {
+                next_in_hook.set(opened(cmd_a));
+                super::super::readback::record_pair(cmd_a, cmd_a as u64 + 0x300, cmd_a as u64 + 0x400);
+                clock_query_recorded(cmd_a);
+                let (_, held) = CLOCK_IN_FLIGHT.begin(&[cmd_a], 0);
+                CLOCK_IN_FLIGHT.finish(&held, 0, 88, true);
+            })));
+        });
+        abandon_list(&mut vec![(cmd_a, turn_a), (cmd_b, turn_b)]);
+
+        assert!(next_turn.get() > turn_a && turn(cmd_a) == next_turn.get());
+        assert!(super::super::readback::recorded_on(&[cmd_a]));
+        let (waits, held) = CLOCK_IN_FLIGHT.begin(&[cmd_a], 1);
+        assert_eq!(waits[0], 88, "abandon_list must not erase reused cmd_a clock dependency");
+        CLOCK_IN_FLIGHT.finish(&held, 1, 89, true);
+        discarded(&[cmd_a, cmd_b]);
     }
 
     #[test]

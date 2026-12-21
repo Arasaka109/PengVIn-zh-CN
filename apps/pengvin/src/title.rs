@@ -985,6 +985,7 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
             if let Err(why) = unsafe {
                 pengvin_runtime::mods::load(
                     mods_root,
+                    exe,
                     base,
                     &title.main.info,
                     pengvin_runtime::mods::HostServices {
@@ -1000,6 +1001,7 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
                         unregister_pre_upscale: pengvin_gpu::external::unregister_pre_upscale_hook,
                         clear_pre_upscale: pengvin_gpu::external::clear_pre_upscale_hooks,
                         notify_vram_write: crate::stream_pager::vram::written,
+                        exit_game: Some(crate::pengvin_menu::menu::exit_game),
                         graphics: true,
                     },
                 )

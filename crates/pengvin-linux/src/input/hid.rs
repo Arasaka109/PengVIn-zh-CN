@@ -1,6 +1,6 @@
 use super::{
-    A, B, DOWN, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, ControllerState, RIGHT, RIGHT_SHOULDER,
-    RIGHT_STICK, UP, VIEW, X, Y,
+    A, B, CREATE, DOWN, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, ControllerState, RIGHT,
+    RIGHT_SHOULDER, RIGHT_STICK, UP, VIEW, X, Y,
 };
 
 const SONY: u16 = 0x054C;
@@ -101,6 +101,8 @@ pub(super) fn generic(g: &Generic) -> ControllerState {
         left_y: -y.unwrap_or(0.0),
         right_x: right_x.unwrap_or(0.0),
         right_y: -right_y.unwrap_or(0.0),
+        // Select is the pad's own Back.
+        extras: if held(DIRECTINPUT[8]) { CREATE } else { 0 },
     }
 }
 

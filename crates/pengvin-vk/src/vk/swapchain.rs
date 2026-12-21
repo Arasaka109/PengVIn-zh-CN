@@ -1372,6 +1372,11 @@ impl SwapchainPresenter {
         } else {
             planes
         };
+        if pengvin_core::picture::wanted()
+            && let Some(rect) = planes.first().and_then(|base| super::compose::picture_in(base, self.extent))
+        {
+            pengvin_core::picture::publish(rect, (self.extent.width, self.extent.height));
+        }
         let hdr_composition = hdr10.then(|| composer.prepare_hdr10(planes, self.extent)).transpose()?;
         // Also discard completed builds on surfaces where neural rendering is unavailable.
         let available = self.neural_build.reap();

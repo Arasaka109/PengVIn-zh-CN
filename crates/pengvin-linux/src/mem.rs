@@ -11,17 +11,17 @@ mod own;
 mod read;
 mod table;
 
-pub use host::{HostRun, host_run, next_host_segment, protect_host};
+pub use host::{HostRun, host_gap, host_run, kernel_access, next_host_segment, protect_host};
 pub use mapping::Mapping;
 pub use own::{copy_from, copy_to};
 pub(crate) use read::title;
 pub use read::{Unmapped, read, read_slots32, read_words, readable, shown, shown_any, shown_runs};
 pub use table::{
-    Access, Anonymous, Claim, Info, Kind, Owner, PAGE, Pages, Pin, Place, Refused, Released, Reservation, Row,
-    SPACE, Source, State, Store, Table, claim, close, commit, decommit, hold,
+    Access, Anonymous, Around, Claim, Info, Kind, Owner, PAGE, Pages, Pin, Place, Refused, Released, Reservation, Row,
+    SPACE, Source, State, Store, Table, around, claim, close, commit, decommit, hold,
     holds, map, map_unpublished, next_reservation, page_back, page_gone, pin, protect,
     publish, query, ram, release, reservation, reserve, rows, showing, shown_bytes, store,
-    transact, unmap, window,
+    transact, unmap, window, with_table_held,
 };
 
 pub use crate::sys::page_size;
@@ -75,6 +75,153 @@ pub fn available() -> usize {
     free
 }
 
+/// One mapping as the kernel lists it in `/proc/self/maps`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KernelMapping {
+    pub range: Range<usize>,
+    /// `PROT_*` bits.
+    pub prot: i32,
+    /// Mapped shared, not copy-on-write.
+    pub shared: bool,
+    /// The inode of the file behind it; 0 for anonymous memory.
+    pub inode: u64,
+}
+
+impl KernelMapping {
+    /// Its access; write or execute alone reads as with read, as on x86 they let reads through.
+    pub fn access(&self) -> Access {
+        host::access_of(self.prot)
+    }
+}
+
+/// `struct procmap_query` of `linux/fs.h`.
+#[repr(C)]
+#[derive(Default)]
+struct ProcmapQuery {
+    size: u64,
+    query_flags: u64,
+    query_addr: u64,
+    vma_start: u64,
+    vma_end: u64,
+    vma_flags: u64,
+    vma_page_size: u64,
+    vma_offset: u64,
+    inode: u64,
+    dev_major: u32,
+    dev_minor: u32,
+    vma_name_size: u32,
+    build_id_size: u32,
+    vma_name_addr: u64,
+    build_id_addr: u64,
+}
+const _: () = assert!(size_of::<ProcmapQuery>() == 104);
+
+/// `PROCMAP_QUERY`: `_IOWR('f', 17, struct procmap_query)`.
+const PROCMAP_QUERY: libc::c_ulong = 0xC068_6611;
+/// Answers the mapping after the address when none holds it.
+const PROCMAP_QUERY_COVERING_OR_NEXT_VMA: u64 = 0x10;
+const PROCMAP_VMA_SHARED: u64 = 1 << 3;
+
+/// The mapping holding `at`, else the first one after it, from a kernel that answers for one
+/// (6.11 on). `Unsupported` from an older kernel.
+fn queried_from(at: usize) -> io::Result<Option<KernelMapping>> {
+    use std::os::fd::AsRawFd;
+    static MAPS: std::sync::OnceLock<Option<std::fs::File>> = std::sync::OnceLock::new();
+    // `File::open` opens it close-on-exec.
+    let maps = MAPS
+        .get_or_init(|| std::fs::File::open("/proc/self/maps").ok())
+        .as_ref()
+        .ok_or(io::ErrorKind::Unsupported)?;
+    let mut query = ProcmapQuery {
+        size: size_of::<ProcmapQuery>() as u64,
+        query_flags: PROCMAP_QUERY_COVERING_OR_NEXT_VMA,
+        query_addr: at as u64,
+        ..Default::default()
+    };
+    // SAFETY: the call reads and writes `query`, whose size it is told; it asks for no name and
+    // no build id, so it writes nowhere else.
+    if unsafe { libc::ioctl(maps.as_raw_fd(), PROCMAP_QUERY, &raw mut query) } != 0 {
+        let error = io::Error::last_os_error();
+        return match error.raw_os_error() {
+            Some(libc::ENOENT) => Ok(None),
+            Some(libc::ENOTTY | libc::EINVAL) => Err(io::ErrorKind::Unsupported.into()),
+            _ => Err(error),
+        };
+    }
+    let prot = [libc::PROT_READ, libc::PROT_WRITE, libc::PROT_EXEC]
+        .iter()
+        .enumerate()
+        .filter(|&(bit, _)| query.vma_flags & (1 << bit) != 0)
+        .fold(libc::PROT_NONE, |prot, (_, &bit)| prot | bit);
+    Ok(Some(KernelMapping {
+        range: query.vma_start as usize..query.vma_end as usize,
+        prot,
+        shared: query.vma_flags & PROCMAP_VMA_SHARED != 0,
+        inode: query.inode,
+    }))
+}
+
+/// One line of `/proc/self/maps`.
+fn listed(line: &str) -> Option<KernelMapping> {
+    let mut fields = line.split_whitespace();
+    let (lo, hi) = fields.next()?.split_once('-')?;
+    let perms = fields.next()?.as_bytes();
+    let inode = fields.nth(2)?.parse().ok()?;
+    let prot = [
+        (b'r', libc::PROT_READ),
+        (b'w', libc::PROT_WRITE),
+        (b'x', libc::PROT_EXEC),
+    ]
+    .iter()
+    .enumerate()
+    .filter(|&(i, &(c, _))| perms.get(i) == Some(&c))
+    .fold(libc::PROT_NONE, |p, (_, &(_, bit))| p | bit);
+    Some(KernelMapping {
+        range: usize::from_str_radix(lo, 16).ok()?..usize::from_str_radix(hi, 16).ok()?,
+        prot,
+        shared: perms.get(3) == Some(&b's'),
+        inode,
+    })
+}
+
+/// As [`queried_from`], read from the whole list.
+fn listed_from(at: usize) -> io::Result<Option<KernelMapping>> {
+    let maps = std::fs::read_to_string("/proc/self/maps")?;
+    Ok(maps
+        .lines()
+        .filter_map(listed)
+        .find(|mapping| mapping.range.end > at))
+}
+
+/// The mapping holding `at`, else the first one after it. The list of all mappings is tens of
+/// thousands of lines long in a running title, so it is read only where the kernel answers no
+/// single one.
+fn mapping_from(at: usize) -> Option<KernelMapping> {
+    match queried_from(at) {
+        Ok(found) => found,
+        Err(_) => listed_from(at).ok().flatten(),
+    }
+}
+
+/// The kernel's mapping holding `at`, whoever made it.
+pub fn mapping_at(at: usize) -> Option<KernelMapping> {
+    mapping_from(at).filter(|mapping| mapping.range.start <= at)
+}
+
+/// The first kernel mapping that starts after `at`.
+pub fn next_mapping(at: usize) -> Option<KernelMapping> {
+    let mut from = at;
+    loop {
+        let mapping = mapping_from(from)?;
+        if mapping.range.start > at {
+            return Some(mapping);
+        }
+        // It holds `at`, or (another thread mapping or merging meanwhile) starts before it: look
+        // past its end. Each answer ends past `from`, so this moves on.
+        from = mapping.range.end;
+    }
+}
+
 fn protections(pages: &Range<usize>) -> io::Result<Vec<(Range<usize>, i32)>> {
     let maps = std::fs::read_to_string("/proc/self/maps")?;
     let mut out = Vec::new();
@@ -118,6 +265,12 @@ fn protections(pages: &Range<usize>) -> io::Result<Vec<(Range<usize>, i32)>> {
         io::ErrorKind::NotFound,
         format!("{at:#x} is not mapped"),
     ))
+}
+
+/// The kernel's protection (`PROT_*` bits) of every part of `pages`, whole pages, in order; an
+/// error when a page there is not mapped.
+pub fn kernel_protections(pages: &Range<usize>) -> io::Result<Vec<(Range<usize>, i32)>> {
+    protections(pages)
 }
 
 fn set_protection(range: &Range<usize>, prot: i32) -> io::Result<()> {
@@ -520,6 +673,119 @@ mod tests {
             near(range, 0).unwrap_err().kind(),
             io::ErrorKind::InvalidInput
         );
+    }
+
+    /// A range far above where the kernel places mappings, nothing mapped there.
+    fn quiet(len: usize) -> usize {
+        static SLOT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE;
+        loop {
+            let slot = SLOT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            assert!(slot < 64, "no quiet range");
+            let at = (1usize << 45) + slot * (1 << 36);
+            // SAFETY: FIXED_NOREPLACE never maps over anything.
+            let got = unsafe { libc::mmap(at as *mut libc::c_void, len, libc::PROT_NONE, flags, -1, 0) };
+            if got as usize == at {
+                return at;
+            }
+        }
+    }
+
+    #[test]
+    fn the_kernel_s_answer_and_the_list_agree_on_mappings_and_holes() {
+        let page = page_size();
+        let at = quiet(4 * page);
+        let rw = libc::PROT_READ | libc::PROT_WRITE;
+        // SAFETY: pages of our own mapping, which nothing refers into.
+        unsafe {
+            assert_eq!(libc::mprotect(at as *mut libc::c_void, page, rw), 0);
+            assert_eq!(libc::munmap((at + page) as *mut libc::c_void, page), 0);
+        }
+        // SAFETY: a name and a flag.
+        let fd = unsafe { libc::memfd_create(c"maps".as_ptr(), libc::MFD_CLOEXEC) };
+        assert!(fd >= 0);
+        // SAFETY: our own descriptor and a stat buffer.
+        let inode = unsafe {
+            assert_eq!(libc::ftruncate(fd, page as i64), 0);
+            let mut stat: libc::stat = std::mem::zeroed();
+            assert_eq!(libc::fstat(fd, &mut stat), 0);
+            stat.st_ino
+        };
+        // SAFETY: MAP_FIXED over the last page of our own mapping.
+        let got = unsafe {
+            libc::mmap(
+                (at + 3 * page) as *mut libc::c_void,
+                page,
+                libc::PROT_READ | libc::PROT_EXEC,
+                libc::MAP_SHARED | libc::MAP_FIXED,
+                fd,
+                0,
+            )
+        };
+        assert_eq!(got as usize, at + 3 * page);
+        // SAFETY: the mapping holds the file.
+        unsafe { libc::close(fd) };
+        let first = KernelMapping {
+            range: at..at + page,
+            prot: rw,
+            shared: false,
+            inode: 0,
+        };
+        let none = KernelMapping {
+            range: at + 2 * page..at + 3 * page,
+            prot: libc::PROT_NONE,
+            shared: false,
+            inode: 0,
+        };
+        let file = KernelMapping {
+            range: at + 3 * page..at + 4 * page,
+            prot: libc::PROT_READ | libc::PROT_EXEC,
+            shared: true,
+            inode,
+        };
+        let cases = [
+            (at + 5, &first),
+            (at + page, &none),
+            (at + 2 * page + 9, &none),
+            (at + 4 * page - 1, &file),
+        ];
+        for (addr, want) in cases {
+            let kernel = queried_from(addr).expect("PROCMAP_QUERY, Linux 6.11 on");
+            assert_eq!(kernel.as_ref(), Some(want), "{addr:#x}");
+            assert_eq!(listed_from(addr).unwrap().as_ref(), Some(want), "{addr:#x}");
+        }
+        assert_eq!(mapping_at(at + page), None);
+        assert_eq!(mapping_at(at + page - 1), Some(first.clone()));
+        assert_eq!(next_mapping(at), Some(none.clone()));
+        assert_eq!(next_mapping(at + page), Some(none));
+        assert_eq!(next_mapping(at + 2 * page), Some(file.clone()));
+        assert_eq!(file.access(), Access::ReadExecute);
+        assert_eq!(first.access(), Access::ReadWrite);
+        // SAFETY: our own pages.
+        unsafe { libc::munmap(at as *mut libc::c_void, 4 * page) };
+    }
+
+    #[test]
+    fn a_list_line_reads_its_range_access_sharing_and_inode() {
+        let cases = [
+            (
+                "7f00-7f10 rw-p 00000000 00:00 0 ",
+                Some((0x7f00..0x7f10, libc::PROT_READ | libc::PROT_WRITE, false, 0)),
+            ),
+            (
+                "1000-3000 r-xs 00001000 fd:01 4242   /usr/lib/x.so",
+                Some((0x1000..0x3000, libc::PROT_READ | libc::PROT_EXEC, true, 4242)),
+            ),
+            (
+                "a000-b000 ---p 00000000 00:00 0      [anon:guard]",
+                Some((0xa000..0xb000, libc::PROT_NONE, false, 0)),
+            ),
+            ("not a line", None),
+        ];
+        for (line, want) in cases {
+            let got = listed(line).map(|m| (m.range, m.prot, m.shared, m.inode));
+            assert_eq!(got, want, "{line}");
+        }
     }
 
     #[test]

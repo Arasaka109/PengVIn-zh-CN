@@ -1,6 +1,6 @@
 //! On X11 the wheel's pointer stays locked and hidden (Xwayland lets a client warp only a hidden pointer), so it is ours alone.
 
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::LazyLock;
 use pengvin_probe::Mutex;
@@ -33,6 +33,8 @@ struct Capture {
     held: u8,
     snap_seq: u64,
     keys_seq: u64,
+    /// The buttons mods last heard as held (`input_more.mouse_buttons`).
+    mod_buttons: u8,
 }
 
 static CAPTURE: LazyLock<Mutex<Capture>> = LazyLock::new(|| Mutex::new(Capture::default()));
@@ -103,6 +105,7 @@ fn acquire(state: &mut Capture, held: u8) {
         held: last,
         snap_seq,
         keys_seq,
+        mod_buttons: state.mod_buttons,
         ..Capture::default()
     };
     CAPTURED.store(true, Relaxed);
@@ -114,6 +117,10 @@ fn release(state: &mut Capture, reason: &'static str) {
     }
     if state.captured {
         window::set_pointer_locked(false);
+        // Letting go shows the pointer: hide it again while something still asks.
+        if HIDDEN.load(Relaxed) != 0 {
+            window::hide_cursor(true);
+        }
         tracing::info!(reason, "mouse look capture let go");
     }
     let (keys, held, snap_seq, keys_seq) = (state.keys, state.held, state.snap_seq, state.keys_seq);
@@ -122,10 +129,32 @@ fn release(state: &mut Capture, reason: &'static str) {
         held,
         snap_seq,
         keys_seq,
+        mod_buttons: state.mod_buttons,
         ..Capture::default()
     };
     look::capture(None);
     CAPTURED.store(false, Relaxed);
+}
+
+/// Tells mods which mouse buttons are held: those over the window while it has focus and the
+/// mouse is on, else none.
+fn publish_buttons(state: &mut Capture, buttons: u8) {
+    state.mod_buttons = buttons;
+    if pengvin_runtime::mods::is_active() {
+        pengvin_runtime::mods::set_mouse_buttons(buttons);
+    }
+}
+
+fn publish_pointer(pointer: &Pointer) {
+    if pengvin_runtime::mods::is_active() {
+        pengvin_runtime::mods::set_pointer_window(
+            pointer.x as f32,
+            pointer.y as f32,
+            pointer.width as f32,
+            pointer.height as f32,
+            pointer.same_screen,
+        );
+    }
 }
 
 fn motion(
@@ -148,32 +177,50 @@ fn motion(
     }
 }
 
-/// Whether the pointer is hidden over the title window because keyboard and mouse are off.
-static HIDDEN_FOR_PAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Why the pointer is hidden over the title window, apart from mouse look's lock: keyboard and
+/// mouse are off, or mods ask it hidden.
+const HIDE_FOR_PAD: u8 = 1 << 0;
+const HIDE_FOR_MODS: u8 = 1 << 1;
+static HIDDEN: AtomicU8 = AtomicU8::new(0);
+
+/// Sets or clears `reason` in `hidden`; answers the window's new state when it changes, that is
+/// when the first reason comes or the last one goes.
+fn hide_change(hidden: &AtomicU8, reason: u8, on: bool) -> Option<bool> {
+    let before = if on {
+        hidden.fetch_or(reason, Relaxed)
+    } else {
+        hidden.fetch_and(!reason, Relaxed)
+    };
+    let after = if on { before | reason } else { before & !reason };
+    ((before != 0) != (after != 0)).then_some(after != 0)
+}
+
+fn hide_for(reason: u8, on: bool) -> bool {
+    let change = hide_change(&HIDDEN, reason, on);
+    if let Some(hidden) = change {
+        window::hide_cursor(hidden);
+    }
+    change == Some(true)
+}
 
 fn allow_look(state: &mut Capture, capture: bool, mod_cursor: bool) -> bool {
     if mod_cursor {
         if state.captured {
             release(state, "mod cursor visible");
         }
-        if HIDDEN_FOR_PAD.swap(false, Relaxed) {
-            window::hide_cursor(false);
-        }
+        hide_for(HIDE_FOR_PAD, false);
         return true;
     }
     if !capture {
         release(state, "keyboard_mouse off");
         // With keyboard and mouse off nothing locks the pointer, so nothing hid it: hide it here,
         // once, so it does not sit over the picture while a pad plays.
-        if !HIDDEN_FOR_PAD.swap(true, Relaxed) {
-            window::hide_cursor(true);
+        if hide_for(HIDE_FOR_PAD, true) {
             tracing::info!("mouse: the pointer is hidden over the window, keyboard and mouse are off");
         }
         return false;
     }
-    if HIDDEN_FOR_PAD.swap(false, Relaxed) {
-        window::hide_cursor(false);
-    }
+    hide_for(HIDE_FOR_PAD, false);
     true
 }
 
@@ -185,6 +232,8 @@ struct KeySnapshot {
 struct HostSnapshot {
     seq: u64,
     kind: HostState,
+    /// Mods ask the pointer hidden over the window (and none asks it visible).
+    mod_hidden: bool,
 }
 
 enum HostState {
@@ -210,37 +259,36 @@ fn gather_host(
     keys_hint: Option<(u64, &[u8])>,
     read_keys: bool,
 ) -> HostSnapshot {
+    // Read whatever the focus: a hidden pointer stays hidden over the window when it loses focus.
+    let mod_hidden = pengvin_runtime::mods::is_active() && pengvin_runtime::mods::cursor_hidden();
+    let (seq, kind) = gather_state(focused_hint, keys_hint, read_keys);
+    HostSnapshot { seq, kind, mod_hidden }
+}
+
+fn gather_state(
+    focused_hint: Option<(u64, bool)>,
+    keys_hint: Option<(u64, &[u8])>,
+    read_keys: bool,
+) -> (u64, HostState) {
     let (focus_seq, focused) = focused_hint.unwrap_or_else(|| {
         let seq = next_snapshot_seq();
         (seq, window::focused())
     });
     if !focused {
-        return HostSnapshot {
-            seq: focus_seq,
-            kind: HostState::Unfocused,
-        };
+        return (focus_seq, HostState::Unfocused);
     }
     let wheel = window::take_wheel();
     let mod_cursor = pengvin_runtime::mods::is_active() && pengvin_runtime::mods::cursor_visible();
     let settings = crate::settings::settings();
     if !mod_cursor && !(settings.keyboard_mouse || settings.mouse_capture) {
-        return HostSnapshot {
-            seq: next_snapshot_seq(),
-            kind: HostState::Disabled,
-        };
+        return (next_snapshot_seq(), HostState::Disabled);
     }
     let seq = next_snapshot_seq();
     let Some(pointer) = window::pointer().filter(|p| p.width >= 64 && p.height >= 64) else {
-        return HostSnapshot {
-            seq,
-            kind: HostState::Unfocused,
-        };
+        return (seq, HostState::Unfocused);
     };
     if mod_cursor {
-        return HostSnapshot {
-            seq,
-            kind: HostState::ModCursor { pointer, wheel },
-        };
+        return (seq, HostState::ModCursor { pointer, wheel });
     }
     let keys = if !read_keys {
         None
@@ -257,16 +305,16 @@ fn gather_host(
         })
     };
     let delta = (!look::enabled()).then(window::take_pointer_delta).flatten();
-    HostSnapshot {
+    (
         seq,
-        kind: HostState::Active {
+        HostState::Active {
             pointer,
             wheel,
             keyboard_mouse: settings.keyboard_mouse,
             keys,
             delta,
         },
-    }
+    )
 }
 
 fn finish_warp(warp: Option<(i32, i32)>) {
@@ -320,6 +368,7 @@ fn apply_look(
     let stale_snap = snap.seq <= state.snap_seq;
     if !stale_snap {
         state.snap_seq = snap.seq;
+        hide_for(HIDE_FOR_MODS, snap.mod_hidden);
     }
     let (pointer, wheel, keyboard_mouse, keys, delta) = match snap.kind {
         HostState::Unfocused => {
@@ -327,6 +376,7 @@ fn apply_look(
                 return (state.active.then_some(state.held), None);
             }
             release(state, "focus lost");
+            publish_buttons(state, 0);
             return (None, None);
         }
         HostState::Disabled => {
@@ -334,6 +384,7 @@ fn apply_look(
                 return (state.active.then_some(state.held), None);
             }
             allow_look(state, false, false);
+            publish_buttons(state, 0);
             return (None, None);
         }
         HostState::ModCursor { pointer, wheel } => {
@@ -342,15 +393,9 @@ fn apply_look(
                 return (state.active.then_some(state.held), None);
             }
             allow_look(state, true, true);
-            if pengvin_runtime::mods::is_active() {
-                pengvin_runtime::mods::set_pointer_abs(
-                    pointer.x as f32,
-                    pointer.y as f32,
-                    pointer.width as f32,
-                    pointer.height as f32,
-                );
-            }
+            publish_pointer(&pointer);
             let held = buttons(&pointer);
+            publish_buttons(state, held);
             if state.captured {
                 release(state, "mod cursor visible");
             }
@@ -388,15 +433,9 @@ fn apply_look(
         return (state.active.then_some(state.held), None);
     }
     allow_look(state, true, false);
-    if pengvin_runtime::mods::is_active() {
-        pengvin_runtime::mods::set_pointer_abs(
-            pointer.x as f32,
-            pointer.y as f32,
-            pointer.width as f32,
-            pointer.height as f32,
-        );
-    }
+    publish_pointer(&pointer);
     let held = buttons(&pointer);
+    publish_buttons(state, held);
     let inside = pointer.same_screen
         && (0..pointer.width).contains(&pointer.x)
         && (0..pointer.height).contains(&pointer.y);
@@ -694,6 +733,55 @@ mod tests {
     }
 
     #[test]
+    fn the_window_hides_the_pointer_from_the_first_reason_to_the_last() {
+        let hidden = AtomicU8::new(0);
+        let steps = [
+            (HIDE_FOR_MODS, true, Some(true)),
+            (HIDE_FOR_MODS, true, None),
+            (HIDE_FOR_PAD, true, None),
+            (HIDE_FOR_MODS, false, None),
+            (HIDE_FOR_PAD, false, Some(false)),
+            (HIDE_FOR_PAD, false, None),
+            (HIDE_FOR_PAD, true, Some(true)),
+            (HIDE_FOR_MODS, false, None),
+            (HIDE_FOR_PAD, false, Some(false)),
+        ];
+        for (step, (reason, on, want)) in steps.into_iter().enumerate() {
+            assert_eq!(hide_change(&hidden, reason, on), want, "step {step}");
+        }
+        assert_eq!(hidden.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn mods_hear_the_buttons_held_over_a_focused_window_and_none_otherwise() {
+        let pointer = |buttons: [bool; 3], side: [bool; 2]| Pointer {
+            x: 10,
+            y: 10,
+            width: 1280,
+            height: 720,
+            buttons,
+            side,
+            same_screen: true,
+        };
+        let mut state = Capture { mod_buttons: 0xFF, ..Capture::default() };
+        let now = Instant::now();
+        let cases = [
+            (1, HostState::ModCursor { pointer: pointer([false, true, false], [false; 2]), wheel: 0 }, 0b0_0010),
+            (2, HostState::Unfocused, 0),
+            (3, HostState::ModCursor { pointer: pointer([true, false, true], [false, true]), wheel: 0 }, 0b1_0101),
+            (4, HostState::Disabled, 0),
+            (5, HostState::ModCursor { pointer: pointer([false; 3], [true, false]), wheel: 0 }, 0b0_1000),
+        ];
+        for (seq, kind, want) in cases {
+            apply_look(&mut state, HostSnapshot { seq, kind, mod_hidden: false }, now);
+            assert_eq!(state.mod_buttons, want, "snapshot {seq}");
+        }
+        // A late, older snapshot changes nothing mods heard.
+        apply_look(&mut state, HostSnapshot { seq: 4, kind: HostState::Unfocused, mod_hidden: false }, now);
+        assert_eq!(state.mod_buttons, 0b0_1000);
+    }
+
+    #[test]
     fn stale_key_snapshots_do_not_double_toggle_driving_or_drop_capture() {
         struct RestoreStatics {
             driving: bool,
@@ -735,6 +823,7 @@ mod tests {
                 }),
                 delta: Some((0, 0)),
             },
+            mod_hidden: false,
         };
 
         let mut state = Capture {
@@ -769,6 +858,7 @@ mod tests {
             HostSnapshot {
                 seq: 2,
                 kind: HostState::Unfocused,
+                mod_hidden: false,
             },
             now,
         );

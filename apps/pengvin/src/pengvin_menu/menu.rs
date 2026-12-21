@@ -111,6 +111,16 @@ fn forget_store_row() {
     STORE_ITEM_NODE.store(0, Ordering::Release);
     STORE_TEXT_NODE.store(0, Ordering::Release);
     STORE_HIDDEN.store(false, Ordering::Relaxed);
+    publish_host_rows();
+}
+
+/// Tells mods which rows of the Pause page are PengVIn's (`pause_menu.row_owner`).
+fn publish_host_rows() {
+    pengvin_runtime::mods::pause_rows::set_host_rows(
+        PENGVIN_ITEM_NODE.load(Ordering::Acquire),
+        EXIT_ITEM_NODE.load(Ordering::Acquire),
+        STORE_ITEM_NODE.load(Ordering::Acquire),
+    );
 }
 
 static EXIT_ALERT_HANDLE: AtomicU64 = AtomicU64::new(0);
@@ -445,6 +455,7 @@ fn inject_pengvin_entry(page: usize, open_gen: u64) {
             let text = find_node_dfs(item, VT_FWUI_TEXT_RVA, 0, 8, &mut visited).unwrap_or(0);
             STORE_ITEM_NODE.store(item, Ordering::Release);
             STORE_TEXT_NODE.store(text, Ordering::Release);
+            publish_host_rows();
         }
         if id == SETTINGS_ITEM_ID {
             settings_found = Some((i, item));
@@ -522,6 +533,7 @@ fn inject_pengvin_entry(page: usize, open_gen: u64) {
         super::icon::set_icon_nodes(icon_unfoc, icon_foc);
         PENGVIN_ITEM_NODE.store(clone, Ordering::Release);
         PENGVIN_TEXT_NODE.store(text_node, Ordering::Release);
+        publish_host_rows();
         let ok_ins = insert_child(grid, clone, (settings_idx + 1) as i32);
         let new_nch = read32(grid + 0x16c).unwrap_or(0);
         super::log(&format!(
@@ -538,6 +550,7 @@ fn inject_pengvin_entry(page: usize, open_gen: u64) {
         super::icon::set_exit_icon_nodes(icon_unfoc, icon_foc);
         EXIT_ITEM_NODE.store(clone, Ordering::Release);
         EXIT_TEXT_NODE.store(text_node, Ordering::Release);
+        publish_host_rows();
         let ok_ins = insert_child(grid, clone, -1);
         let new_nch = read32(grid + 0x16c).unwrap_or(0);
         super::log(&format!(
@@ -842,6 +855,7 @@ fn on_pause_page_attach(page: usize) -> u64 {
     state.current_page = page;
     state.current_gen = open_gen;
     PAUSE_PAGE_NODE.store(page, Ordering::Release);
+    pengvin_runtime::mods::pause_rows::page_attached();
     open_gen
 }
 
@@ -861,6 +875,7 @@ fn on_pause_page_detach(page: usize) {
         state.current_page = 0;
         state.current_gen = 0;
         PAUSE_PAGE_NODE.store(0, Ordering::Release);
+        pengvin_runtime::mods::pause_rows::page_detached();
     }
 }
 
@@ -884,6 +899,7 @@ fn clear_active_pause_grid(grid: usize) -> bool {
             state.current_page = 0;
             state.current_gen = 0;
             PAUSE_PAGE_NODE.store(0, Ordering::Release);
+            pengvin_runtime::mods::pause_rows::page_detached();
         }
     }
     super::log(&format!(
@@ -899,6 +915,7 @@ fn clear_active_pause_grid(grid: usize) -> bool {
     EXIT_TEXT_NODE.store(0, Ordering::Release);
     super::icon::set_icon_nodes(0, 0);
     super::icon::set_exit_icon_nodes(0, 0);
+    // Also tells mods PengVIn's rows are gone.
     forget_store_row();
     true
 }
@@ -1625,13 +1642,18 @@ fn push_exit_confirm_modal() {
     let handle = push_confirm_alert(H_EXIT_TITLE, H_EXIT_BODY);
     if handle == 0 {
         super::log("menu: CAlertScreenManager is null -> falling back to direct clean exit");
-        let _ = super::config::write_back();
-        pengvin_win32::psm::end_title("Exit Game from Pause menu");
+        exit_game("Exit Game from Pause menu");
         return;
     }
     EXIT_ALERT_HANDLE.store(handle, Ordering::Release);
     pengvin_gpu::splash::set_modal_open(true);
     super::log(&format!("[PengVIn] Exit Game confirmation modal pushed (handle={handle:#x})"));
+}
+
+/// The pause menu's Exit Game: saves PengVIn's settings, then ends the title.
+pub(crate) fn exit_game(reason: &'static str) {
+    let _ = super::config::write_back();
+    pengvin_win32::psm::end_title(reason);
 }
 
 unsafe extern "win64" fn hk_alert_on_action(mgr: usize, event_obj: usize) {
@@ -1707,13 +1729,11 @@ unsafe extern "win64" fn hk_alert_on_action(mgr: usize, event_obj: usize) {
         restart::leave(true);
     }
     if confirmed {
-        let _ = super::config::write_back();
-        let reason = if LANDING_EXIT_BAG.load(Ordering::Acquire) != 0 {
+        exit_game(if LANDING_EXIT_BAG.load(Ordering::Acquire) != 0 {
             "Exit Game confirmed from splash screen"
         } else {
             "Exit Game confirmed from Pause menu"
-        };
-        pengvin_win32::psm::end_title(reason);
+        });
     }
 }
 
@@ -1838,14 +1858,22 @@ pub fn install(base: usize, cave_cursor: &mut usize) {
         cave_cursor,
     );
 
-    let actions = hook_inline_n(
-        "CAlertScreenManager::OnAlertAction",
+    // On the detour chains, so a mod's own link on the title's alert buttons runs before PengVIn's.
+    let actions = match pengvin_runtime::mods::chain_builtin_detour(
         base + FN_ALERT_ON_ACTION_RVA,
         &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54],
         hk_alert_on_action as *const () as usize,
         &ORIG_ALERT_ON_ACTION,
-        cave_cursor,
-    );
+    ) {
+        Ok(()) => true,
+        Err(why) => {
+            super::log(&format!(
+                "hook CAlertScreenManager::OnAlertAction: not chained at {:#x}: {why}",
+                base + FN_ALERT_ON_ACTION_RVA
+            ));
+            false
+        }
+    };
 
     super::display::install();
     super::icon::install(base);
@@ -1909,6 +1937,13 @@ mod tests {
         PENGVIN_TEXT_NODE.store(0x2000_3010, Ordering::Release);
         EXIT_ITEM_NODE.store(0x2000_4000, Ordering::Release);
         EXIT_TEXT_NODE.store(0x2000_4010, Ordering::Release);
+        STORE_ITEM_NODE.store(0x2000_7000, Ordering::Release);
+        publish_host_rows();
+        assert_eq!(
+            pengvin_runtime::mods::pause_rows::reported(),
+            ([0x2000_3000, 0x2000_4000, 0x2000_7000], true),
+            "mods hear PengVIn's rows while the page is up"
+        );
         super::super::icon::set_icon_nodes(0x2000_5000, 0x2000_5010);
         super::super::icon::set_exit_icon_nodes(0x2000_6000, 0x2000_6010);
         LOGGED_EXIT_LAYOUT.store(true, Ordering::Relaxed);
@@ -1927,14 +1962,17 @@ mod tests {
         assert_eq!(EXIT_TEXT_NODE.load(Ordering::Acquire), 0);
         assert_eq!(super::super::icon::icon_nodes(), (0, 0));
         assert!(!LOGGED_EXIT_LAYOUT.load(Ordering::Relaxed));
+        assert_eq!(pengvin_runtime::mods::pause_rows::reported(), ([0; 3], false), "and hear they are gone");
 
         // Detaching the pause page clears PAUSE_PAGE_NODE even when inject_pengvin_entry returned early.
         let _ = on_pause_page_attach(page);
         assert!(pause_is_open());
         on_pause_page_detach(page + 0x100);
         assert!(pause_is_open(), "detaching an unrelated page must not clear PAUSE_PAGE_NODE");
+        assert!(pengvin_runtime::mods::pause_rows::reported().1);
         on_pause_page_detach(page);
         assert!(!pause_is_open(), "detaching the pause page must clear PAUSE_PAGE_NODE");
+        assert!(!pengvin_runtime::mods::pause_rows::reported().1, "mods hear the page closed");
 
         // Delayed grid destructor from page A must not clear a newly attached page B whose
         // injection failed (even if page B reuses page A's address).

@@ -2316,6 +2316,15 @@ impl Display {
             .map(|layout| layout.character(vk))
     }
 
+    /// `None` until the compositor sent a keymap.
+    pub fn key_text(&self, vk: u8, shift: bool, ctrl: bool, alt: bool) -> Option<String> {
+        let state = self.inner.state();
+        state
+            .keyboard_layout
+            .as_ref()
+            .map(|layout| layout.text(vk, shift, ctrl, alt))
+    }
+
     pub fn key_down(&self, vk: u8) -> bool {
         let state = self.inner.state();
         state.keyboard_focus

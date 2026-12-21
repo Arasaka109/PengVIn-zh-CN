@@ -1,7 +1,7 @@
 use super::*;
 use crate::spirv::ops::*;
 use crate::spirv::tests::{spirv_insts, spirv_ops};
-use crate::spirv::{RayNodes, ShaderOptions, Target, translate_gfx10_to_spirv};
+use crate::spirv::{HostGfx, RayNodes, ShaderOptions, Target, translate_gfx10_to_spirv};
 
 fn spirv_val(words: &[u32]) -> Result<(), String> {
     use crate::spirv::tests::{validate_spirv, words_to_bytes};
@@ -119,6 +119,8 @@ const fn iconst(n: u32) -> u32 {
 enum Accept {
     Closest,
     Callback { wave64: bool, body: fn(&mut Gfx10Asm) },
+    /// An opaque hit ends the search, a non-opaque one where `body` commits it.
+    FirstHit { body: fn(&mut Gfx10Asm) },
 }
 
 fn walk_inputs(zeroed: &[u32]) -> Gfx10Asm {
@@ -196,6 +198,17 @@ fn walk(a: &mut Gfx10Asm, tlas_srsrc: u32, shr8_s: u32, [hit_inst_v, hit_tri_v]:
             let after = a.pos();
             a.patch_branch(skip, after);
             a.sop2(if wave64 { 0x11 } else { 0x10 }, 126, 126, 18, None);
+        }
+        Accept::FirstHit { body } => {
+            a.vop1(0x01, 61, iconst(0), None);
+            a.sop1(0x03, 18, 126, None);
+            a.vop3(0x0D5, 126, 0, iconst(1), vreg(46), 0, 0);
+            let skip = a.sopp(0x08, 0);
+            body(a);
+            let after = a.pos();
+            a.patch_branch(skip, after);
+            a.sop2(0x10, 126, 126, 18, None);
+            a.vop3(0x0C5, 106, 0, iconst(3), vreg(61), 0, 0); // v_cmp_ne_u32 vcc_lo, 3, v61
         }
     }
     let latch = a.sopp(0x09, 0);
@@ -449,8 +462,9 @@ fn dyn_ray_flags_strips_primitive_culling_and_conflicting_bits() {
         .map(|(_, a)| a[2])
         .collect();
     assert!(
-        consts.contains(&0xF5),
-        "expected dyn_ray_flags mask 0xF5 (strips 0x08/0x100/0x200 and conflicting FORCE_NON_OPAQUE=0x02)"
+        consts.contains(&0xF1),
+        "expected dyn_ray_flags mask 0xF1 (strips 0x08/0x100/0x200, conflicting FORCE_NON_OPAQUE=0x02 \
+         and ACCEPT_FIRST_HIT_AND_END_SEARCH=0x04, because the committed hit's distance is read)"
     );
     assert!(
         !consts.contains(&0x1FF),
@@ -1664,4 +1678,163 @@ fn callback_clobber_guards_block_exec_widening_and_uninit_reads() {
         cond_phis > normal_phis,
         "conditionally written VGPR read after EXEC restore must stay live at loop_hdr (cond={cond_phis} vs normal={normal_phis})"
     );
+}
+
+/// Loads a word through scalars, as a word of the instance the wave is in, and skips a write by it.
+fn callback_branches_on_the_instance(a: &mut Gfx10Asm) {
+    a.vop1(0x01, 80, 4, None);
+    a.vop1(0x01, 81, 5, None);
+    a.global_load(0x0C, 82, 80, 0x7D, 52);
+    skip_an_add_where_v_is_not_s4(a, 82);
+}
+
+/// The same with a barycentric, which differs by lane on the console too.
+fn callback_branches_if_any_lane(a: &mut Gfx10Asm) {
+    skip_an_add_where_v_is_not_s4(a, 57);
+}
+
+fn skip_an_add_where_v_is_not_s4(a: &mut Gfx10Asm, v: u32) {
+    a.vop3(0x0C5, 20, 0, 4, vreg(v), 0, 0); // v_cmp_ne_u32 s20, s4, v
+    a.sop2(0x0E, 106, 126, 20, None); // s_and_b32 vcc_lo, exec_lo, s20
+    let skip = a.sopp(0x07, 0); // s_cbranch_vccnz
+    a.vop2(0x25, 32, iconst(1), 32, None);
+    let after = a.pos();
+    a.patch_branch(skip, after);
+    a.vop3_lit(0x006, 20, 0, vreg(57), 0xFF, 0, 0.3f32.to_bits());
+    commit_where(a, 20);
+}
+
+/// The lanes of a console's wave are in one instance at a time, those of a host's query each in their own: one lane on
+/// another instance must not send the whole wave past a test of the instance.
+#[test]
+fn each_lane_takes_a_branch_on_the_instance_by_its_own_candidate() {
+    let build = |body: fn(&mut Gfx10Asm)| {
+        let mut a = walk_inputs(&[32]);
+        walk(&mut a, 2, 6, [24, 25], Accept::Callback { wave64: false, body });
+        a.global_store(0x1C, 1, 24, 0, 32);
+        a.global_store(0x1C, 1, 32, 0, 36);
+        a.sopp(0x01, 0);
+        a.bytes()
+    };
+    for (body, lanes) in [(callback_branches_on_the_instance as fn(&mut Gfx10Asm), 1), (callback_branches_if_any_lane, 0)] {
+        let code = build(body);
+        let cfg = Cfg::build(&code, false, 0).expect("cfg");
+        let plan = analyze(&cfg, false);
+        let callback = plan.query_list[0].callback.as_ref().expect("callback");
+        let CallbackBody::Blocks { sub_cfg } = &callback.body else { panic!("a callback of blocks") };
+        assert_eq!(sub_cfg.lane_branches.len(), lanes);
+        let compiled = translate_gfx10_to_spirv(&code, &structures_compute_options()).expect("translate");
+        spirv_val(&compiled.words).expect("spirv-val");
+    }
+}
+
+/// Each way out of such a branch leaves EXEC with its own lanes, and a lane mask is read as one value for all lanes: it
+/// has to be made anew from every lane on each way and where the ways meet, or the code after it runs for one way only.
+#[test]
+fn lanes_that_part_in_a_callback_share_one_exec_where_they_meet() {
+    let mut a = walk_inputs(&[32]);
+    walk(&mut a, 2, 6, [24, 25], Accept::Callback { wave64: false, body: callback_branches_on_the_instance });
+    a.global_store(0x1C, 1, 24, 0, 32);
+    a.global_store(0x1C, 1, 32, 0, 36);
+    a.sopp(0x01, 0);
+    let compiled = translate_gfx10_to_spirv(&a.bytes(), &structures_compute_options()).expect("translate");
+    spirv_val(&compiled.words).expect("spirv-val");
+
+    // A block that makes EXEC anew takes a ballot before it reads any mask.
+    let ops: Vec<_> = spirv_ops(&compiled.words).collect();
+    let mut remade = HashSet::new();
+    let mut fresh = None;
+    for (op, args) in &ops {
+        match *op {
+            OP_LABEL => fresh = Some(args[0]),
+            OP_GROUP_NON_UNIFORM_BALLOT => remade.extend(fresh.take()),
+            OP_GROUP_NON_UNIFORM_INVERSE_BALLOT => fresh = None,
+            _ => {}
+        }
+    }
+    let split = ops.windows(2).any(|w| {
+        w[0].0 == OP_SELECTION_MERGE
+            && w[1].0 == OP_BRANCH_CONDITIONAL
+            && remade.contains(&w[0].1[0])
+            && w[1].1[1..3].iter().all(|way| remade.contains(way))
+    });
+    assert!(split, "a branch whose ways and meeting point each make EXEC anew");
+}
+
+/// The console's first hit is as a rule its nearest, a host's any: only a program that does not read how far the hit is
+/// may leave the choice to the host.
+#[test]
+fn a_first_hit_whose_distance_is_read_is_the_nearest() {
+    for (stored, first_hit) in [(23, false), (24, true)] {
+        let mut a = walk_inputs(&[32]);
+        walk(&mut a, 2, 6, [24, 25], Accept::FirstHit { body: commit_above_0_3 });
+        a.global_store(0x1C, 1, stored, 0, 32);
+        a.sopp(0x01, 0);
+        let code = a.bytes();
+        let cfg = Cfg::build(&code, false, 0).expect("cfg");
+        let plan = analyze(&cfg, false);
+        assert_ne!(plan.query_list[0].const_ray_flags & ray_flag::ACCEPT_FIRST_HIT_AND_END_SEARCH, 0);
+
+        let compiled = translate_gfx10_to_spirv(&code, &structures_compute_options()).expect("translate");
+        spirv_val(&compiled.words).expect("spirv-val");
+        let flags = spirv_ops(&compiled.words)
+            .find(|(op, _)| *op == OP_RAY_QUERY_INITIALIZE_KHR)
+            .map(|(_, args)| args[2])
+            .expect("a query");
+        let value = spirv_ops(&compiled.words)
+            .find(|(op, args)| *op == OP_CONSTANT && args[1] == flags)
+            .map(|(_, args)| args[2])
+            .expect("constant ray flags");
+        assert_eq!(value & ray_flag::ACCEPT_FIRST_HIT_AND_END_SEARCH != 0, first_hit, "v{stored} read");
+    }
+}
+
+/// A slot holds its T# in the card's layout. The load of one in a callback has to be known as such like any other, or
+/// the sample moves the mip bits of words that already are the card's: a texture whose last level is odd then starts
+/// past its end and reads as nothing, and the leaves that ask it for their alpha cast no shadow.
+#[test]
+fn a_texture_loaded_for_a_callback_keeps_the_cards_words_on_gfx12() {
+    fn load(a: &mut Gfx10Asm) {
+        a.push(0xF40C_0404); // s_load_dwordx8 s[16:23], s[8:9], 0
+        a.push(0xFA00_0000);
+    }
+    fn sample(a: &mut Gfx10Asm) {
+        a.push(0xF090_0808); // image_sample_l v61, v[57:59], s[16:23], s[0:3] dmask:0x8 dim:2D
+        a.push(0x0004_3D39);
+        a.vop3_lit(0x006, 24, 0, vreg(61), 0xFF, 0, 0.125f32.to_bits()); // v_cmp_ge_f32 s24
+        commit_where(a, 24);
+    }
+    fn load_and_sample(a: &mut Gfx10Asm) {
+        load(a);
+        sample(a);
+    }
+    let gfx12 = {
+        let mut options = structures_compute_options();
+        options.target.gfx = HostGfx::Gfx12;
+        ShaderOptions { strip_custom_ext_for_validation: true, ..options }
+    };
+    for (name, before, body) in [
+        ("loaded in the callback", None, load_and_sample as fn(&mut Gfx10Asm)),
+        ("loaded before the walk", Some(load as fn(&mut Gfx10Asm)), sample),
+    ] {
+        let mut a = walk_inputs(&[32]);
+        if let Some(before) = before {
+            before(&mut a);
+        }
+        walk(&mut a, 2, 6, [24, 25], Accept::Callback { wave64: false, body });
+        a.global_store(0x1C, 1, 24, 0, 32);
+        a.sopp(0x01, 0);
+        let code = a.bytes();
+        let (_, plan) = crate::spirv::lifted(&code, &gfx12).expect("lift");
+        assert!(plan.query_list[0].callback.is_some(), "{name}: a callback");
+        let found = plan.tsharps.as_ref().expect("the descriptors are followed");
+        assert_eq!((found.loads.len(), found.direct.len()), (1, 1), "{name}");
+        let compiled = translate_gfx10_to_spirv(&code, &gfx12).expect("translate");
+        spirv_val(&compiled.words).expect("spirv-val");
+        // The console's words are made for the registers (last level's top bit), and none of the sample's are made
+        // back from them (base level's low bits).
+        let constant = |value: u32| spirv_ops(&compiled.words).any(|(op, args)| op == OP_CONSTANT && args.get(2) == Some(&value));
+        assert!(constant(1 << 19), "{name}: the load makes the console's words");
+        assert!(!constant(0xF000), "{name}: the sample makes the card's words again");
+    }
 }

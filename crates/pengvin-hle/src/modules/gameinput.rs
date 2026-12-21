@@ -3016,6 +3016,75 @@ impl Rumble {
     }
 }
 
+/// Each motor runs at the most the title or any mod asks (`input_more.rumble`). The title's levels
+/// come scaled by the player's rumble strength; mods' are scaled here.
+fn merge_rumble(title: (u16, u16), mods: (u16, u16), strength: f32) -> (u16, u16) {
+    let scale = |level: u16| (f32::from(level) * strength.clamp(0.0, 1.0)) as u16;
+    (title.0.max(scale(mods.0)), title.1.max(scale(mods.1)))
+}
+
+/// What each seat's motors were last sent, with the title's last levels and mods' last asked
+/// levels, so a mod's pulse starts and stops without the title asking again.
+#[derive(Default)]
+struct Shaking {
+    title: (u16, u16),
+    mods: [(u16, u16); PADS],
+    sent: [Option<(u64, (u16, u16))>; PADS],
+}
+
+impl Shaking {
+    /// Levels for `slot`'s motors now.
+    fn levels(&self, slot: usize, strength: f32) -> (u16, u16) {
+        merge_rumble(self.title, self.mods[slot], strength)
+    }
+
+    /// The title asked for `title`: every seat gets it (raised by mods' requests), as before mods.
+    fn title(
+        &mut self,
+        title: (u16, u16),
+        seats: &[Option<u64>; PADS],
+        strength: f32,
+        mut send: impl FnMut(usize, u64, (u16, u16)) -> bool,
+    ) {
+        self.title = title;
+        for (slot, seat) in seats.iter().enumerate() {
+            if let Some(id) = *seat {
+                let levels = self.levels(slot, strength);
+                if send(slot, id, levels) {
+                    self.sent[slot] = Some((id, levels));
+                }
+            }
+        }
+    }
+
+    /// Mods' requests changed (`mods` from `mods::mod_rumble`): sends only to seats whose levels
+    /// differ from what they were last sent.
+    fn mods(
+        &mut self,
+        mods: [(u16, u16); pengvin_runtime::mods::MAX_PAD_SLOTS],
+        seats: &[Option<u64>; PADS],
+        strength: f32,
+        mut send: impl FnMut(usize, u64, (u16, u16)) -> bool,
+    ) {
+        for (slot, levels) in self.mods.iter_mut().enumerate() {
+            *levels = mods.get(slot).copied().unwrap_or_default();
+        }
+        for (slot, seat) in seats.iter().enumerate() {
+            let Some(id) = *seat else { continue };
+            let levels = self.levels(slot, strength);
+            let was = self.sent[slot].filter(|(sent_id, _)| *sent_id == id).map_or((0, 0), |(_, l)| l);
+            if levels != was && send(slot, id, levels) {
+                self.sent[slot] = Some((id, levels));
+            }
+        }
+    }
+
+    /// Rumble was switched off and every running motor stopped.
+    fn stopped(&mut self) {
+        self.sent = [None; PADS];
+    }
+}
+
 mod x11_host {
     use std::time::Instant;
 
@@ -3028,6 +3097,7 @@ mod x11_host {
         pads: pengvin_linux::input::Controllers,
         pad_slots: [Option<u64>; PADS],
         rumble: Rumble,
+        shaking: Shaking,
         results_nav: ResultsNav,
         benchmark_input: BenchmarkInputLatch,
         mark_held: bool,
@@ -3072,13 +3142,23 @@ mod x11_host {
             let pad_active = focused || crate::settings::try_settings().is_some_and(|s| s.background_gamepad);
             let host = self.pads.in_use(pad_active);
             // A sustained effect may have no further requests after the switch.
-            self.rumble.poll(rumble_enabled(), |id| {
+            let rumble_on = rumble_enabled();
+            self.rumble.poll(rumble_on, |id| {
                 self.pads.rumble(id, 0, 0);
             });
+            if !rumble_on {
+                self.shaking.stopped();
+            }
             let keys_seq = mouse::next_snapshot_seq();
             let mut real = if focused { window::keys_down() } else { Vec::new() };
             let host_keys = focused.then(|| (keys_seq, real.clone()));
             self.held_exit(focused, &real, &host);
+            // Buttons the title never sees, per pad, for mods.
+            let extras: Vec<(u64, u32)> = if pengvin_runtime::mods::is_active() {
+                host.iter().map(|(id, state)| (*id, state.extras)).collect()
+            } else {
+                Vec::new()
+            };
             let connected: Vec<_> = host.into_iter()
                 .map(|(id, state)| (id, title_pad(rico::pad::layout::remap(state)))).collect();
             let touring = pengvin_runtime::tour_pad();
@@ -3121,6 +3201,11 @@ mod x11_host {
             if mods_active {
                 for (slot, vendor) in vendors.into_iter().enumerate() {
                     pengvin_runtime::mods::set_pad_vendor(slot, vendor);
+                    let held = self.pad_slots[slot]
+                        .filter(|_| seated[slot])
+                        .and_then(|seat| extras.iter().find(|(id, _)| *id == seat))
+                        .map_or(0, |(_, held)| *held);
+                    pengvin_runtime::mods::set_pad_extras(slot, held);
                 }
                 if !results {
                     for (slot, pad) in pads.iter_mut().enumerate() {
@@ -3250,6 +3335,18 @@ mod x11_host {
                     ..Default::default()
                 })
                 .collect();
+            // Mods' rumble: one atomic load while no mod asks.
+            if let Some(asked) = pengvin_runtime::mods::mod_rumble(Instant::now()) {
+                let strength = rumble_strength().get();
+                let (rumble, pads) = (&mut self.rumble, &mut self.pads);
+                self.shaking.mods(asked, &self.pad_slots, strength, |slot, id, levels| {
+                    let sent = rumble.request(slot, id, levels, rumble_on);
+                    if sent {
+                        pads.rumble(id, levels.0, levels.1);
+                    }
+                    sent
+                });
+            }
             Sample {
                 pads: filtered,
                 own,
@@ -3264,11 +3361,15 @@ mod x11_host {
 
         fn rumble(&mut self, low: u16, high: u16) {
             let active = rumble_enabled();
-            for (slot, seat) in self.pad_slots.into_iter().enumerate() {
-                if let Some(id) = seat && self.rumble.request(slot, id, (low, high), active) {
-                    self.pads.rumble(id, low, high);
+            let strength = rumble_strength().get();
+            let (rumble, pads) = (&mut self.rumble, &mut self.pads);
+            self.shaking.title((low, high), &self.pad_slots, strength, |slot, id, levels| {
+                let sent = rumble.request(slot, id, levels, active);
+                if sent {
+                    pads.rumble(id, levels.0, levels.1);
                 }
-            }
+                sent
+            });
         }
     }
 }
@@ -3291,9 +3392,78 @@ mod host_snapshot_tests {
             assert_eq!(title_pad(host::ControllerState { buttons: button, ..Default::default() }).buttons, expected);
         }
         let pad = title_pad(host::ControllerState { buttons: u32::MAX, left_trigger: 0.25, right_trigger: 0.75,
-            left_x: -0.5, left_y: 0.5, right_x: -1.0, right_y: 1.0 });
-        assert_eq!(pad.buttons, 0x3fff);
+            left_x: -0.5, left_y: 0.5, right_x: -1.0, right_y: 1.0, extras: u32::MAX });
+        assert_eq!(pad.buttons, 0x3fff, "extras never reach the title");
         assert_eq!([pad.left_trigger, pad.right_trigger, pad.left_x, pad.left_y, pad.right_x, pad.right_y], [0.25, 0.75, -0.5, 0.5, -1.0, 1.0]);
+    }
+}
+
+#[cfg(test)]
+mod rumble_merge_tests {
+    use super::*;
+
+    #[test]
+    fn each_motor_runs_at_the_most_the_title_or_a_scaled_mod_asks() {
+        for (title, mods, strength, want) in [
+            ((0x1000, 0x1000), (0, 0), 1.0, (0x1000, 0x1000)),
+            ((0x1000, 0x9000), (0x8000, 0x2000), 1.0, (0x8000, 0x9000)),
+            ((0x1000, 0x1000), (0x8000, 0x8000), 0.5, (0x4000, 0x4000)),
+            ((0x1000, 0x1000), (0xFFFF, 0xFFFF), 0.0, (0x1000, 0x1000)),
+            ((0, 0), (0xFFFF, 0), 1.0, (0xFFFF, 0)),
+        ] {
+            assert_eq!(merge_rumble(title, mods, strength), want, "{title:?} {mods:?} at {strength}");
+        }
+    }
+
+    #[test]
+    fn a_mods_pulse_sends_once_stops_at_its_deadline_and_leaves_the_titles_level() {
+        let mut shaking = Shaking::default();
+        let seats = [Some(7), None, Some(9), None];
+        type Sent = Vec<(usize, u64, (u16, u16))>;
+        fn send(sent: &mut Sent, ok: bool) -> impl FnMut(usize, u64, (u16, u16)) -> bool + '_ {
+            move |slot, id, levels| {
+                sent.push((slot, id, levels));
+                ok
+            }
+        }
+        let mut sent = Sent::new();
+        let mut mods = [(0, 0); pengvin_runtime::mods::MAX_PAD_SLOTS];
+
+        // The title's request reaches every seat, as before mods.
+        shaking.title((0x1000, 0x1000), &seats, 1.0, send(&mut sent, true));
+        assert_eq!(sent, [(0, 7, (0x1000, 0x1000)), (2, 9, (0x1000, 0x1000))]);
+        sent.clear();
+
+        // A pulse on slot 0 is sent once, and only there.
+        mods[0] = (0x8000, 0);
+        shaking.mods(mods, &seats, 1.0, send(&mut sent, true));
+        shaking.mods(mods, &seats, 1.0, send(&mut sent, true));
+        assert_eq!(sent, [(0, 7, (0x8000, 0x1000))]);
+        sent.clear();
+
+        // The title asking again keeps the pulse on its seat.
+        shaking.title((0x2000, 0), &seats, 1.0, send(&mut sent, true));
+        assert_eq!(sent, [(0, 7, (0x8000, 0)), (2, 9, (0x2000, 0))]);
+        sent.clear();
+
+        // At its deadline the mods' levels drop and the seat goes back to the title's.
+        shaking.mods([(0, 0); pengvin_runtime::mods::MAX_PAD_SLOTS], &seats, 1.0, send(&mut sent, true));
+        assert_eq!(sent, [(0, 7, (0x2000, 0))]);
+        sent.clear();
+
+        // Refused while rumble is off: tried again on the next change, after a stop.
+        shaking.stopped();
+        mods[2] = (0x4000, 0x4000);
+        shaking.mods(mods, &seats, 1.0, send(&mut sent, false));
+        assert_eq!(sent.len(), 2, "both seats differ from stopped motors");
+        sent.clear();
+        shaking.mods(mods, &seats, 1.0, send(&mut sent, true));
+        assert_eq!(sent, [(0, 7, (0x8000, 0)), (2, 9, (0x4000, 0x4000))]);
+        sent.clear();
+
+        // A new pad in a seat is sent its levels.
+        shaking.mods(mods, &[Some(8), None, Some(9), None], 1.0, send(&mut sent, true));
+        assert_eq!(sent, [(0, 8, (0x8000, 0))]);
     }
 }
 

@@ -5,6 +5,8 @@
 
 pub mod audio;
 mod actions;
+mod canvases;
+mod code;
 mod commands;
 mod compat;
 use pengvin_core::callback as callbacks;
@@ -13,19 +15,29 @@ mod draw2d;
 mod events;
 mod fibers;
 mod input_ext;
+mod native_watch;
 mod natives_ext;
 mod texture_layers;
 mod file_hooks;
 pub(crate) mod guard;
+mod host_net;
+mod http;
 mod input;
+mod input_more;
+mod keyboard;
 mod last_load;
 mod menu;
+mod own_bytes;
+pub mod pause_rows;
 pub(crate) mod natives;
 pub mod packages;
 mod patches;
 mod programs;
 mod saved_settings;
+pub mod saves;
 mod screens;
+mod session;
+mod window;
 mod graphics;
 pub use graphics::prepare_frame;
 use pengvin_gpu::d3d12x::{texture_layers as layers, texture_override as tex};
@@ -132,6 +144,8 @@ pub struct HostServices {
     pub unregister_pre_upscale: fn(u64) -> bool,
     pub clear_pre_upscale: fn(),
     pub notify_vram_write: fn(usize, usize) -> u64,
+    /// Ends the title as the pause menu's Exit Game does; `None` where nothing can.
+    pub exit_game: Option<fn(&'static str)>,
     pub graphics: bool,
 }
 
@@ -193,6 +207,7 @@ impl HostServices {
             unregister_pre_upscale: noop_unreg_u64,
             clear_pre_upscale: noop_clear,
             notify_vram_write: noop_vram_write,
+            exit_game: None,
             graphics: false,
         }
     }
@@ -408,6 +423,8 @@ struct Session {
     input_state: input::InputState,
     log_worker: LogWorker,
     extent: AtomicU64,
+    canvases: canvases::Registry,
+    exit_requested: AtomicBool,
 }
 
 impl Session {
@@ -435,6 +452,7 @@ struct ModContext {
     identity: LoadedMod,
     data_dir: String,
     mod_dir: String,
+    title_dir: String,
     commands: commands::Pending,
     draw2d: draw2d::Client,
     input: input::Client,
@@ -443,8 +461,11 @@ struct ModContext {
     watchers: file_hooks::Watchers,
     screens: screens::Watchers,
     graphics: graphics::Graphics,
+    code: code::Code,
     /// Its programs may have the network: see [`DiscoveredMod::network`].
     network: bool,
+    host_net: host_net::Listeners,
+    http: http::Requests,
     session: std::sync::Weak<Session>,
     faults_left_script_lock: AtomicUsize,
     ticks_left_script_lock: AtomicUsize,
@@ -609,6 +630,48 @@ impl ModContext {
                 run: programs::run,
             },
             register_command: Some(commands::register),
+            title_dir: Utf8::new(&self.title_dir),
+            session: session::api(ctx_ptr),
+            regions: pengvin_mod::regions::RegionsApi {
+                ctx: ctx_ptr,
+                query: regions_query_ffi,
+            },
+            detours: pengvin_mod::detours::DetoursApi {
+                ctx: ctx_ptr,
+                install: detours_install_ffi,
+                remove: detours_remove_ffi,
+                set_enabled: detours_set_enabled_ffi,
+                set_target_enabled: detours_set_target_enabled_ffi,
+            },
+            code: code::api(ctx_ptr),
+            input_more: unsafe { input_more::api(&self.input) },
+            pause_menu: unsafe { pause_rows::api(ctx_ptr) },
+            native_watch: pengvin_mod::native_watch::NativeWatchApi {
+                ctx: ctx_ptr,
+                watch: native_watch::watch_ffi,
+                unwatch: native_watch::unwatch_ffi,
+            },
+            keyboard: keyboard::api(ctx_ptr),
+            net: pengvin_mod::net::HostNetApi {
+                ctx: ctx_ptr,
+                listen_host_loopback: host_net::listen_host_loopback_ffi,
+            },
+            saves: pengvin_mod::saves::SavesApi {
+                ctx: ctx_ptr,
+                watch: saves::watch_ffi,
+                unwatch: saves::unwatch_ffi,
+                read_now: saves::read_now_ffi,
+            },
+            detours_more: pengvin_mod::detours::DetoursMoreApi {
+                ctx: ctx_ptr,
+                original_bytes: own_bytes::original_bytes_ffi,
+            },
+            window: unsafe { window::api(&self.input) },
+            http: pengvin_mod::net::HttpApi {
+                ctx: ctx_ptr,
+                get: http::get_ffi,
+                cancel: http::cancel_ffi,
+            },
         }
     }
 
@@ -624,7 +687,10 @@ impl ModContext {
         self.watchers.unwatch_all();
         self.audio.stop_taps();
         session.script_observers.edit(|e| e.retain(|r| r.owner != self.owner()));
+        saves::watchers().close_owner(self.owner());
+        native_watch::close_owner(self.owner());
         self.graphics.close();
+        self.http.close();
         services.stop_upscale(&self.calls);
         if let Some(cb) = callbacks {
             if let Some(stop) = cb.shutdown {
@@ -638,6 +704,8 @@ impl ModContext {
             session.config.rollback_mod(&self.identity.id);
         }
         self.calls.retire();
+        session.canvases.close(self.owner());
+        pause_rows::release_owner(self.owner());
         for handle in self.calls.close(HookKind::Override) {
             (services.unregister_vfs_override)(handle);
         }
@@ -646,6 +714,8 @@ impl ModContext {
         if services.graphics { layers::clear_owner(self.owner()); }
         self.input.close();
         self.audio.close();
+        self.code.close();
+        self.host_net.close();
         let _ = patches::remove_all_for_mod(&self.identity.id);
     }
 }
@@ -881,6 +951,61 @@ extern "C" fn memory_title_tls_block_ffi() -> usize {
 
 extern "C" fn memory_win32_tid_ffi() -> u32 {
     pengvin_loader::title_read::win32_tid()
+}
+
+// --- Regions FFI trampoline (ABI v1.6) ---
+
+/// The answer for `at`, as `pengvin_memory_region_t` lays it out.
+fn region_at(at: usize) -> Option<pengvin_mod::regions::MemoryRegion> {
+    use pengvin_mod::regions as r;
+    use pengvin_win32::winmem::{self, Holder};
+    let (info, holder) = winmem::describe_all(at)?;
+    Some(r::MemoryRegion {
+        size: r::MemoryRegion::SIZE_V1_6,
+        owner: match holder {
+            Holder::Free => 0,
+            Holder::Title => r::OWNER_TITLE,
+            Holder::Image => r::OWNER_IMAGE,
+            Holder::Host => r::OWNER_HOST,
+        },
+        base: info.BaseAddress as usize,
+        allocation_base: info.AllocationBase as usize,
+        region_size: info.RegionSize as u64,
+        state: info.State,
+        protect: if info.State == r::MEM_COMMIT {
+            info.Protect
+        } else {
+            0
+        },
+        allocation_protect: info.AllocationProtect,
+        kind: info.Type,
+    })
+}
+
+unsafe extern "C" fn regions_query_ffi(
+    _ctx: usize,
+    addr: usize,
+    out: *mut pengvin_mod::regions::MemoryRegion,
+) -> bool {
+    if out.is_null() {
+        return false;
+    }
+    // SAFETY: the caller lends `out` with at least its `size` field.
+    let size = unsafe { out.cast::<u32>().read_unaligned() };
+    if size < pengvin_mod::regions::MemoryRegion::SIZE_V1_6 {
+        return false;
+    }
+    let Some(region) = region_at(addr) else {
+        return false;
+    };
+    let len = (size as usize).min(size_of::<pengvin_mod::regions::MemoryRegion>());
+    // SAFETY: the caller's `size` says `out` holds at least `len` bytes; only those are written,
+    // and `size` itself is left as the caller set it.
+    unsafe {
+        let from = (&raw const region).cast::<u8>().add(4);
+        std::ptr::copy_nonoverlapping(from, out.cast::<u8>().add(4), len - 4);
+    }
+    true
 }
 
 // --- MemoryExt FFI trampolines (ABI v1.1) ---
@@ -1373,6 +1498,72 @@ unsafe extern "C" fn hooks_remove_detour_ffi(ctx: usize, target: usize) -> bool 
     patches::remove_runtime_detour(&c.identity.id, target)
 }
 
+fn hook_status(answer: std::result::Result<(), patches::RuntimeDetourError>) -> u32 {
+    answer.map_or_else(|e| e.status(), |()| pengvin_mod::detours::HOOK_OK)
+}
+
+unsafe extern "C" fn detours_install_ffi(
+    ctx: usize,
+    desc: *const pengvin_mod::detours::DetourDesc,
+    out_handle: *mut u64,
+) -> u32 {
+    use pengvin_mod::detours::{DetourDesc, HOOK_INVALID, HOOK_OK};
+    let Some(c) = (unsafe { mod_ctx(ctx) }) else {
+        return HOOK_INVALID;
+    };
+    if desc.is_null() || out_handle.is_null() || !out_handle.is_aligned() {
+        return HOOK_INVALID;
+    }
+    // SAFETY: a live request lent for the call; its `size` comes first and says how long it is.
+    if unsafe { desc.cast::<u32>().read_unaligned() } < DetourDesc::SIZE_V1_6 {
+        return HOOK_INVALID;
+    }
+    // SAFETY: as above, at least a v1.6 request long.
+    let d = unsafe { desc.read_unaligned() };
+    let length_ok = d.expected_len == 0 || (5..=32).contains(&d.expected_len);
+    if d.flags != 0
+        || !length_ok
+        || (d.expected_len > 0 && d.expected.is_null())
+        || (!d.out_original.is_null() && !d.out_original.is_aligned())
+    {
+        return HOOK_INVALID;
+    }
+    let expected = (d.expected_len > 0)
+        .then(|| unsafe { std::slice::from_raw_parts(d.expected, d.expected_len) });
+    // SAFETY: aligned writable slot lent by the caller, whose detour may read it as an atomic.
+    let original = (!d.out_original.is_null())
+        .then(|| unsafe { std::sync::atomic::AtomicUsize::from_ptr(d.out_original) });
+    match patches::install_chained_detour(&c.identity.id, d.target, expected, d.detour, original) {
+        Ok(handle) => {
+            // SAFETY: checked non-null and aligned above; the caller's answer slot.
+            unsafe { out_handle.write(handle) };
+            HOOK_OK
+        }
+        Err(error) => error.status(),
+    }
+}
+
+unsafe extern "C" fn detours_remove_ffi(ctx: usize, handle: u64) -> u32 {
+    let Some(c) = (unsafe { mod_ctx(ctx) }) else {
+        return pengvin_mod::detours::HOOK_NOT_FOUND;
+    };
+    hook_status(patches::remove_chained_detour(&c.identity.id, handle))
+}
+
+unsafe extern "C" fn detours_set_enabled_ffi(ctx: usize, handle: u64, enabled: bool) -> u32 {
+    let Some(c) = (unsafe { mod_ctx(ctx) }) else {
+        return pengvin_mod::detours::HOOK_NOT_FOUND;
+    };
+    hook_status(patches::set_chained_detour_enabled(&c.identity.id, handle, enabled))
+}
+
+unsafe extern "C" fn detours_set_target_enabled_ffi(ctx: usize, target: usize, enabled: bool) -> u32 {
+    let Some(c) = (unsafe { mod_ctx(ctx) }) else {
+        return pengvin_mod::detours::HOOK_NOT_FOUND;
+    };
+    hook_status(patches::set_runtime_detour_enabled(&c.identity.id, target, enabled))
+}
+
 extern "C" fn hooks_trampoline_for_ffi(addr: usize) -> usize {
     patches::trampoline_for(addr).unwrap_or(0)
 }
@@ -1549,6 +1740,8 @@ struct InitEnv<'a> {
     timestamp: u32,
     next_owner_id: usize,
     session: Arc<Session>,
+    /// The title's folder, as mods see it; empty offline.
+    title_dir: String,
 }
 
 impl<'a> InitEnv<'a> {
@@ -1578,9 +1771,18 @@ impl<'a> InitEnv<'a> {
                 input_state,
                 log_worker: LogWorker::new(root.to_path_buf()),
                 extent: AtomicU64::new(0),
+                canvases: canvases::Registry::default(),
+                exit_requested: AtomicBool::new(false),
             }),
             next_owner_id: 1,
+            title_dir: String::new(),
         }
+    }
+
+    /// Absolute, as the G: drive is; empty when not UTF-8.
+    fn set_title_dir(&mut self, dir: &Path) {
+        let dir = std::path::absolute(dir).unwrap_or_else(|_| dir.to_owned());
+        dir.to_str().unwrap_or_default().clone_into(&mut self.title_dir);
     }
 
     fn init(&mut self, package: &DiscoveredMod, entry: Entry) -> std::result::Result<Loaded, String> {
@@ -1604,6 +1806,7 @@ impl<'a> InitEnv<'a> {
             },
             data_dir,
             mod_dir: mod_dir.to_string_lossy().into_owned(),
+            title_dir: self.title_dir.clone(),
             commands: Mutex::new(Some(Vec::new())),
             draw2d,
             input: self.session.input_state.client(owner_id),
@@ -1612,7 +1815,10 @@ impl<'a> InitEnv<'a> {
             watchers: file_hooks::Watchers(calls.clone()),
             screens: screens::Watchers(calls),
             network: package.network,
+            host_net: host_net::Listeners::new(package.network),
+            http: http::Requests::new(package.network),
             graphics: graphics::Graphics::default(),
+            code: code::Code::new(self.base, self.image_size as usize),
             session: Arc::downgrade(&self.session),
             faults_left_script_lock: AtomicUsize::new(0),
             ticks_left_script_lock: AtomicUsize::new(0),
@@ -1867,12 +2073,16 @@ impl ModRuntime {
     }
 
     fn render_overlay(&self, surface: &Overlay) {
+        // Canvases released since the last pass, or left by a closed mod, go first.
+        self.session.canvases.destroy_released(surface);
         let Some(_guard) = self.enter() else { return };
         for m in &self.loaded {
             m.ctx.draw2d.render(surface);
             if let Some(draw) = m.callbacks.overlay {
-                // SAFETY: `surface` is valid for this synchronous call; `user` is mod-owned.
-                unsafe { draw(m.callbacks.user, surface) };
+                self.session.canvases.draw_as(m.ctx.owner(), surface, |own| {
+                    // SAFETY: `own` is valid for this synchronous call; `user` is mod-owned.
+                    unsafe { draw(m.callbacks.user, own) };
+                });
             }
         }
         self.session.toasts.render(surface);
@@ -1997,6 +2207,13 @@ impl ModRuntime {
             return false;
         }
         self.session.input_state.cursor_forced_visible()
+    }
+
+    fn cursor_hidden(&self) -> bool {
+        if self.stopped.load(Ordering::Acquire) {
+            return false;
+        }
+        self.session.input_state.cursor_hidden()
     }
 
     fn process_gamepad_mut(&self, slot: usize, pad: &mut Option<Pad>) -> u32 {
@@ -2145,9 +2362,15 @@ impl InitEnv<'_> {
 
 /// Starts the helper that starts programs for mods, if `folder` holds any to load. Called before
 /// the title cuts its network, so programs of a mod that asks for it in its package can have it;
-/// [`load`] calls it otherwise. Once.
+/// [`load`] calls it otherwise. Once. Also starts the helper that makes listeners on the machine's
+/// loopback, if a mod to load asks for them in its package: only here, as one started after the
+/// cut would be inside the title's network.
 pub fn start_programs(folder: &Path) {
-    discover_packages(folder).start_programs();
+    let plan = discover_packages(folder);
+    plan.start_programs();
+    if plan.load_order.iter().any(|&i| plan.all[i].library.is_some() && plan.all[i].network) {
+        host_net::start();
+    }
 }
 
 impl PackagePlan {
@@ -2159,14 +2382,31 @@ impl PackagePlan {
     }
 }
 
+/// Hooks the title function `target` for PengVIn itself on the detour chains mods use, so their
+/// links (`detours.install`) run in front of it and call it as their original. `expected` is what
+/// the function starts with; `original` holds where `detour` goes on before the hook goes live.
+/// PengVIn's link is never removed. Before the title starts, serially, like every built-in hook.
+pub fn chain_builtin_detour(
+    target: usize,
+    expected: &[u8],
+    detour: usize,
+    original: &std::sync::atomic::AtomicUsize,
+) -> std::result::Result<(), String> {
+    patches::install_chained_detour(patches::BUILTIN_OWNER, target, Some(expected), detour, Some(original))
+        .map(|_handle| ())
+        .map_err(|why| why.to_string())
+}
+
 /// Discovers native Linux mods in `folder`, loads valid mods in dependency order with per-mod
-/// fault isolation, seals registration, and applies staged title patches.
+/// fault isolation, seals registration, and applies staged title patches. `exe` is the title's
+/// executable, mapped at `base` as `info` describes it.
 ///
 /// # Safety
 /// The main image is mapped at `base`, all built-in hooks are installed, and no title thread
 /// can run until this returns. Called once, serially, before the title starts.
 pub unsafe fn load(
     folder: &Path,
+    exe: &Path,
     base: usize,
     info: &pengvin_pe::ImageInfo,
     services: HostServices,
@@ -2180,6 +2420,8 @@ pub unsafe fn load(
     plan.start_programs();
     TITLE_BASE.store(base, Ordering::Release);
     TITLE_IMAGE_SIZE.store(info.size_of_image as usize, Ordering::Release);
+    own_bytes::set_title(exe, base, info);
+    let title_dir = exe.parent().unwrap_or(Path::new("."));
     NOTIFY_VRAM_WRITE.store(services.notify_vram_write as usize, Ordering::Release);
 
     // Prepare verified title script natives before calling mod entry points so mods can resolve
@@ -2188,7 +2430,8 @@ pub unsafe fn load(
         tracing::warn!(%why, "mods: script native discovery unavailable for this build");
     }
 
-    let env = InitEnv::new(folder, base, info.size_of_image, info.timestamp, services, input::state().clone());
+    let mut env = InitEnv::new(folder, base, info.size_of_image, info.timestamp, services, input::state().clone());
+    env.set_title_dir(title_dir);
     let runtime = env.load(
         plan,
         true,
@@ -2202,6 +2445,8 @@ pub unsafe fn load(
         },
     )?;
     ensure!(MODS.set(runtime).is_ok(), "native mods already loaded");
+    // Mods may ask where the picture sits in the window (`pointer_view`).
+    pengvin_core::picture::want();
     // Only the process-resident runtime publishes commands. Offline runs remain isolated.
     let runtime = MODS.get().unwrap();
     for module in &runtime.loaded {
@@ -2383,19 +2628,46 @@ pub fn set_pad_vendor(slot: usize, vendor: PadVendor) {
     input::state().set_pad_vendor(slot, vendor);
 }
 
-pub fn set_pointer_abs(x: f32, y: f32, w: f32, h: f32) {
+/// The pointer at window pixels `(x, y)` of a `w` x `h` window: the title-frame position
+/// `pointer_pos` answers and the whole-window view `pointer_view` answers, set together.
+/// `same_screen`: whether the pointer is on the window's screen at all.
+pub fn set_pointer_window(x: f32, y: f32, w: f32, h: f32, same_screen: bool) {
     let (out_w, out_h) = pengvin_game::resolution::output();
-    if let Some((px, py)) =
-        input::unmap_letterbox_pointer(x, y, w, h, out_w as f32, out_h as f32)
-    {
-        input::state().set_pointer_abs(px, py, true);
-    } else {
-        input::state().set_pointer_abs(0.0, 0.0, false);
-    }
+    let (out_w, out_h) = (out_w as f32, out_h as f32);
+    let now = input::unmap_letterbox_pointer(x, y, w, h, out_w, out_h).and_then(|pos| {
+        let picture = pengvin_core::picture::shown()
+            .unwrap_or_else(|| input::fit_picture(w, h, out_w, out_h));
+        input::window_pointer(x, y, w, h, same_screen, picture).map(|view| (pos, view))
+    });
+    input::state().set_pointer(now);
+}
+
+pub use input::MAX_PAD_SLOTS;
+
+/// `MOUSE_*` held now; 0 while the window is unfocused or the mouse is off.
+pub fn set_mouse_buttons(buttons: u8) {
+    input::state().set_mouse_buttons(buttons);
+}
+
+/// Pad buttons the title never sees (`PAD_EXTRA_*`) held on `slot`.
+pub fn set_pad_extras(slot: usize, extras: u32) {
+    input::state().set_pad_extras(slot, extras);
+}
+
+/// The most each motor of each pad slot is asked by mods now; `None` while no mod asked since
+/// the last answer that had nothing left (one atomic load then).
+pub fn mod_rumble(now: Instant) -> Option<[(u16, u16); MAX_PAD_SLOTS]> {
+    input::state().mod_rumble(now)
 }
 
 pub fn cursor_visible() -> bool {
     MODS.get().is_some_and(ModRuntime::cursor_visible)
+}
+
+/// Whether mods ask the pointer hidden over the title window (`window.set_cursor_hidden`) and
+/// none asks it visible.
+pub fn cursor_hidden() -> bool {
+    MODS.get().is_some_and(ModRuntime::cursor_hidden)
 }
 
 pub fn keys(down: &[u8]) {
@@ -2773,6 +3045,97 @@ mod tests {
             package.network = id == "asked";
             loaded.push(env.init(&package, Entry::Native(entry)).unwrap());
             assert_eq!(ANSWER.load(Ordering::Acquire), want, "{id}");
+        }
+    }
+
+    #[test]
+    fn a_mod_s_detour_chain_calls_check_the_request_and_answer_hook_statuses() {
+        use pengvin_mod::detours::{
+            DetourDesc, DetoursApi, HOOK_INVALID, HOOK_NOT_FOUND, HOOK_OK,
+        };
+        use std::sync::atomic::AtomicUsize;
+        static API: Mutex<Option<DetoursApi>> = Mutex::new(None);
+        static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+
+        unsafe extern "C" fn entry(host: *const HostApi, _: *mut ModCallbacks) -> bool {
+            // SAFETY: the host table lent for the call.
+            *API.lock().unwrap() = Some(unsafe { (*host).detours });
+            true
+        }
+        extern "win64" fn plus_100(a: u32, b: u32) -> u32 {
+            // SAFETY: the chain's original, a Win64 add function.
+            let original = unsafe {
+                std::mem::transmute::<usize, extern "win64" fn(u32, u32) -> u32>(
+                    ORIGINAL.load(Ordering::Acquire),
+                )
+            };
+            original(a, b) + 100
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let image = [0x90u8; 64];
+        let mut env = InitEnv::new(
+            dir.path(),
+            image.as_ptr() as usize,
+            image.len() as u32,
+            0,
+            HostServices::noop(),
+            input::InputState::new(),
+        );
+        let _loaded = env
+            .init(&discovered("chainer", &dir.path().join("chainer")), Entry::Native(entry))
+            .unwrap();
+        let api = API.lock().unwrap().unwrap();
+
+        // `lea eax, [rcx + rdx]; nop; nop; ret`
+        let code = [0x8D, 0x04, 0x11, 0x90, 0x90, 0xC3];
+        let target = pengvin_linux::mem::code(&code).unwrap().as_ptr() as usize;
+        // SAFETY: a Win64 add function on an RX page that lives for the process.
+        let call = unsafe { std::mem::transmute::<usize, extern "win64" fn(u32, u32) -> u32>(target) };
+        let good = DetourDesc {
+            size: DetourDesc::SIZE_V1_6,
+            flags: 0,
+            target,
+            expected: std::ptr::null(),
+            expected_len: 0,
+            detour: plus_100 as *const () as usize,
+            out_original: ORIGINAL.as_ptr(),
+        };
+        let refused = [
+            ("short request", DetourDesc { size: 40, ..good }),
+            ("flags", DetourDesc { flags: 1, ..good }),
+            ("expected shorter than a jump", DetourDesc { expected: code.as_ptr(), expected_len: 4, ..good }),
+            ("expected too long", DetourDesc { expected: code.as_ptr(), expected_len: 33, ..good }),
+            ("no expected bytes", DetourDesc { expected_len: 5, ..good }),
+            ("misaligned original", DetourDesc { out_original: (ORIGINAL.as_ptr() as usize + 1) as *mut usize, ..good }),
+        ];
+        let mut handle = 0u64;
+        for (name, desc) in refused {
+            // SAFETY: a live request and answer slot, for the call.
+            assert_eq!(unsafe { (api.install)(api.ctx, &desc, &mut handle) }, HOOK_INVALID, "{name}");
+        }
+        // SAFETY: as above, with a missing request or answer slot.
+        unsafe {
+            assert_eq!((api.install)(api.ctx, std::ptr::null(), &mut handle), HOOK_INVALID);
+            assert_eq!((api.install)(api.ctx, &good, std::ptr::null_mut()), HOOK_INVALID);
+        }
+        assert_eq!((handle, call(2, 5)), (0, 7));
+
+        // SAFETY: as above.
+        assert_eq!(unsafe { (api.install)(api.ctx, &good, &mut handle) }, HOOK_OK);
+        assert_ne!(handle, 0);
+        assert_eq!(call(2, 5), 107);
+        // SAFETY: plain values to the mod's own table.
+        unsafe {
+            assert_eq!((api.set_enabled)(api.ctx, handle, false), HOOK_OK);
+            assert_eq!(call(2, 5), 7);
+            assert_eq!((api.set_enabled)(api.ctx, handle, true), HOOK_OK);
+            assert_eq!(call(2, 5), 107);
+            assert_eq!((api.set_target_enabled)(api.ctx, target, false), HOOK_NOT_FOUND);
+            assert_eq!((api.remove)(api.ctx, handle), HOOK_OK);
+            assert_eq!(call(2, 5), 7);
+            assert_eq!((api.remove)(api.ctx, handle), HOOK_NOT_FOUND);
+            assert_eq!((api.set_enabled)(api.ctx, handle, true), HOOK_NOT_FOUND);
         }
     }
 
@@ -3413,5 +3776,58 @@ mod tests {
         );
         assert_eq!(parse_spawn_vehicle("12345 1 2 3"), None);
         assert_eq!(parse_spawn_vehicle("12345 nan 0 0 0"), None);
+    }
+
+    #[test]
+    fn regions_query_writes_only_the_caller_s_size_and_refuses_what_it_cannot_answer() {
+        use pengvin_mod::regions::{self as r, MemoryRegion};
+        let block = vec![7u8; 64 << 20];
+        let at = block.as_ptr() as usize + (32 << 20);
+        let query = |addr: usize, out: *mut MemoryRegion| {
+            // SAFETY: `out` is null or a buffer of at least its `size`.
+            unsafe { regions_query_ffi(0, addr, out) }
+        };
+
+        // A bigger buffer: the bytes past the 48 the host knows stay as they were.
+        #[repr(C)]
+        struct Wider {
+            region: MemoryRegion,
+            tail: u64,
+        }
+        let mut wide = Wider {
+            region: MemoryRegion {
+                size: 56,
+                ..Default::default()
+            },
+            tail: 0x5a5a,
+        };
+        assert!(query(at, &raw mut wide.region));
+        let got = wide.region;
+        assert_eq!((got.size, wide.tail), (56, 0x5a5a));
+        assert_eq!(got.owner, r::OWNER_HOST);
+        assert_eq!(
+            (got.state, got.protect, got.kind),
+            (r::MEM_COMMIT, 0x04, r::MEM_PRIVATE)
+        );
+        assert!(got.allocation_base <= at && at < got.base + got.region_size as usize);
+
+        let mut top = MemoryRegion {
+            size: MemoryRegion::SIZE_V1_6,
+            ..Default::default()
+        };
+        assert!(query((1 << 47) - 1, &mut top));
+        assert_eq!((top.owner, top.state, top.protect, top.kind), (0, r::MEM_FREE, 0, 0));
+        assert_eq!(top.base + top.region_size as usize, 1 << 47);
+
+        for (addr, size) in [(1usize << 47, 48), (at, 47), (at, 0)] {
+            let mut out = MemoryRegion {
+                size,
+                ..Default::default()
+            };
+            assert!(!query(addr, &mut out), "{addr:#x} {size}");
+            assert_eq!(out, MemoryRegion { size, ..Default::default() });
+        }
+        assert!(!query(at, std::ptr::null_mut()));
+        drop(block);
     }
 }

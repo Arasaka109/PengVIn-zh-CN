@@ -30,6 +30,9 @@ use pengvin_linux::clock::Deadline;
 use pengvin_linux::futex;
 use pengvin_linux::thread::Class;
 
+mod pause;
+pub use pause::{Patch, Refused, patch_paused};
+
 pub type HRESULT = i32;
 pub const S_OK: HRESULT = 0;
 pub const E_INVALIDARG: HRESULT = 0x8007_0057u32 as i32;
@@ -338,6 +341,10 @@ const _: () = assert!(size_of::<RtSigInfo>() == size_of::<libc::siginfo_t>());
 struct SuspendSlot {
     tid: AtomicU32,
     count: AtomicU32,
+    /// 1 while the thread waits in the handler for its count to fall to 0.
+    parked: AtomicU32,
+    /// Where the thread was stopped, while `parked`.
+    rip: AtomicU64,
 }
 
 impl SuspendSlot {
@@ -345,7 +352,59 @@ impl SuspendSlot {
         Self {
             tid: AtomicU32::new(0),
             count: AtomicU32::new(0),
+            parked: AtomicU32::new(0),
+            rip: AtomicU64::new(0),
         }
+    }
+}
+
+/// The suspend slot of thread `tid`, if it has one.
+fn suspend_slot_of(tid: u32) -> Option<usize> {
+    let limit = SUSPEND_HIGH_WATER.load(Ordering::Acquire).min(MAX_SUSPEND_SLOTS);
+    SUSPEND_SLOTS[..limit]
+        .iter()
+        .position(|slot| slot.tid.load(Ordering::Acquire) == tid)
+}
+
+/// Whether thread `tid` waits in the handler for a `ResumeThread`, parked in slot `idx`.
+fn parked_in(idx: usize, tid: u32) -> bool {
+    SUSPEND_SLOTS.get(idx).is_some_and(|slot| {
+        slot.parked.load(Ordering::SeqCst) == 1 && slot.tid.load(Ordering::Acquire) == tid
+    })
+}
+
+/// Where the thread of slot `idx` was stopped when it last parked.
+fn parked_rip(idx: usize) -> u64 {
+    SUSPEND_SLOTS.get(idx).map_or(0, |slot| slot.rip.load(Ordering::Relaxed))
+}
+
+/// Queues a `SIGUSR2` carrying `value` to thread `tid` of this process; the errno on failure.
+fn queue_sigusr2(tid: u32, value: usize) -> Result<(), i32> {
+    let pid = std::process::id() as libc::pid_t;
+    let info = RtSigInfo {
+        si_signo: libc::SIGUSR2,
+        si_errno: 0,
+        si_code: libc::SI_QUEUE,
+        _pad0: 0,
+        si_pid: pid,
+        si_uid: pengvin_linux::sys::uid(),
+        si_value: value,
+        _pad: [0; 128 - 32],
+    };
+    // SAFETY: a queued signal to a thread of our own process.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_rt_tgsigqueueinfo,
+            pid,
+            tid as libc::c_int,
+            libc::SIGUSR2,
+            &info as *const RtSigInfo,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0))
     }
 }
 
@@ -380,8 +439,10 @@ fn free_suspend_slot(idx: usize) {
 
 /// Async-signal-safe `SIGUSR2` handler: saves/restores `errno`, parks the
 /// signaled thread in raw `SYS_futex(FUTEX_WAIT_PRIVATE)` while its suspend
-/// count is > 0 when tagged with [`SUSPEND_SIG_TAG`], and chains only foreign
-/// `SIGUSR2` signals to any previously installed handler.
+/// count is > 0 when tagged with [`SUSPEND_SIG_TAG`] or a [`pause`] tag, holds it
+/// while a pause that stops it is in force, and chains only foreign `SIGUSR2`
+/// signals to any previously installed handler. Either of our signals does both:
+/// `SIGUSR2` is not queued twice, so one sent while the other is pending is lost.
 extern "C" fn suspend_signal_handler(
     sig: libc::c_int,
     info: *mut libc::siginfo_t,
@@ -392,21 +453,37 @@ extern "C" fn suspend_signal_handler(
     let is_ours = if !info.is_null() {
         // SAFETY: `info` is the kernel-provided `siginfo_t` for `SA_SIGINFO`.
         let rt = unsafe { &*(info as *const RtSigInfo) };
-        rt.si_code == libc::SI_QUEUE && rt.si_value == SUSPEND_SIG_TAG
+        rt.si_code == libc::SI_QUEUE
+            && (rt.si_value == SUSPEND_SIG_TAG || pause::is_pause(rt.si_value))
     } else {
         false
     };
 
     if is_ours {
         let tid = pengvin_linux::sys::tid();
+        let rip = if ucontext.is_null() {
+            0
+        } else {
+            // SAFETY: the kernel's `ucontext_t` for an `SA_SIGINFO` handler.
+            let uc = unsafe { &*(ucontext as *const libc::ucontext_t) };
+            uc.uc_mcontext.gregs[libc::REG_RIP as usize] as u64
+        };
         let limit = SUSPEND_HIGH_WATER
             .load(Ordering::Acquire)
             .min(MAX_SUSPEND_SLOTS);
-        for slot in &SUSPEND_SLOTS[..limit] {
-            if slot.tid.load(Ordering::Acquire) == tid {
+        let own = SUSPEND_SLOTS[..limit]
+            .iter()
+            .find(|slot| slot.tid.load(Ordering::Acquire) == tid);
+        let mut waited = false;
+        loop {
+            if let Some(slot) = own {
                 let mut c = slot.count.load(Ordering::Acquire);
                 if c > 0 {
+                    slot.rip.store(rip, Ordering::Relaxed);
+                    slot.parked.store(1, Ordering::SeqCst);
+                    pause::parked();
                     pengvin_linux::wait::pass_wakes_before_suspend(tid);
+                    waited = true;
                 }
                 while c > 0 {
                     // SAFETY: `SYS_futex` is a raw syscall (async-signal-safe)
@@ -424,8 +501,17 @@ extern "C" fn suspend_signal_handler(
                     }
                     c = slot.count.load(Ordering::Acquire);
                 }
+                // Before the pause looks: a pause that counted this thread parked holds it.
+                slot.parked.store(0, Ordering::SeqCst);
+            }
+            if !pause::hold(tid, rip) {
                 break;
             }
+            waited = true;
+        }
+        if waited {
+            // Code may have been rewritten while it waited: no instruction fetched before runs.
+            pause::serialize();
         }
         // SAFETY: restore `errno` before returning.
         unsafe { *libc::__errno_location() = saved_errno };
@@ -4274,9 +4360,9 @@ mod tests {
 
     static HOOK_TEST_LOCK: Mutex<()> = Mutex::new(());
 
-    type Start = unsafe extern "win64" fn(*mut c_void) -> u32;
+    pub(super) type Start = unsafe extern "win64" fn(*mut c_void) -> u32;
 
-    fn start<T>(routine: Start, param: *const T, flags: u32) -> (HANDLE, u32) {
+    pub(super) fn start<T>(routine: Start, param: *const T, flags: u32) -> (HANDLE, u32) {
         let mut tid = 0u32;
         let param = param.cast_mut().cast();
         let thread = unsafe { CreateThread(ptr::null(), 0, Some(routine), param, flags, &mut tid) };
@@ -4284,7 +4370,7 @@ mod tests {
         (thread, tid)
     }
 
-    fn joined(thread: HANDLE) -> u32 {
+    pub(super) fn joined(thread: HANDLE) -> u32 {
         assert_eq!(WaitForSingleObject(thread, INFINITE), WAIT_OBJECT_0);
         let mut code = 0u32;
         assert_eq!(unsafe { GetExitCodeThread(thread, &mut code) }, TRUE);

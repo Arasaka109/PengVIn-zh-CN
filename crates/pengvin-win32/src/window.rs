@@ -361,6 +361,29 @@ pub fn key_text(vk: u8, shift: bool) -> Option<char> {
     }
 }
 
+/// The text `vk` types in the desktop's layout with these Windows modifiers held instead of the
+/// real ones (Ctrl with Alt is AltGr), keeping the layout's locks. Without layout data, US
+/// QWERTY: Shift only, nothing with Ctrl or Alt.
+pub fn key_text_with(vk: u8, shift: bool, ctrl: bool, alt: bool) -> String {
+    let text = match display().ok() {
+        Some(DisplayServer::Wayland(d)) => d.key_text(vk, shift, ctrl, alt),
+        Some(DisplayServer::X11(d)) => d.key_text(vk, shift, ctrl, alt),
+        None => None,
+    };
+    text.unwrap_or_else(|| {
+        if ctrl || alt {
+            String::new()
+        } else {
+            char_for(vk, shift).map(String::from).unwrap_or_default()
+        }
+    })
+}
+
+/// Whether the title's window is shown, as `IsWindowVisible` answers for it.
+pub fn title_shown() -> bool {
+    title(TITLE_HWND).is_some() && SHOWN.load(Ordering::Relaxed)
+}
+
 fn layout_character(vk: u8) -> Option<u32> {
     match display().ok() {
         Some(DisplayServer::Wayland(d)) => d.key_character(vk),

@@ -16,8 +16,8 @@ use crate::input::steam;
 use super::sdl_map;
 use super::hid::{Generic, Sony, generic, normalise, pedal};
 use super::{
-    A, B, DOWN, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, ControllerState, RIGHT, RIGHT_SHOULDER,
-    RIGHT_STICK, UP, VIEW, X, Y,
+    A, B, CREATE, DOWN, GUIDE, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, ControllerState, RIGHT,
+    RIGHT_SHOULDER, RIGHT_STICK, TOUCHPAD, UP, VIEW, X, Y,
 };
 
 const EV_KEY: u16 = 0x01;
@@ -182,6 +182,7 @@ fn steam_state(report: steam::Report) -> ControllerState {
         left_y,
         right_x,
         right_y,
+        extras: if buttons & VIEW != 0 { CREATE } else { 0 },
     }
 }
 
@@ -270,6 +271,11 @@ fn read(layout: Layout, rx_ry_triggers: bool, s: &Snapshot) -> ControllerState {
     ];
     let table: &[(u16, u32)] = if layout == Layout::Gapless { &gapless } else { &named };
     let keys: &[(u16, u32)] = if layout == Layout::Classic { &classic } else { &[] };
+    // The Classic Controller's Home is its left stick click for the title, so it is no Guide.
+    let guide = layout != Layout::Classic && s.held(BTN_MODE);
+    let back = if layout == Layout::Gapless { BTN_TL } else { BTN_SELECT };
+    let create = s.held(back) || (layout == Layout::Classic && s.held(KEY_PREVIOUS));
+    let extras = if guide { GUIDE } else { 0 } | if create { CREATE } else { 0 };
     let buttons = table
         .iter()
         .chain(keys)
@@ -306,6 +312,7 @@ fn read(layout: Layout, rx_ry_triggers: bool, s: &Snapshot) -> ControllerState {
         left_y: up * s.axis(left.1).unwrap_or(0.0),
         right_x: s.axis(right.0).unwrap_or(0.0),
         right_y: up * s.axis(right.1).unwrap_or(0.0),
+        extras,
     }
 }
 
@@ -606,8 +613,10 @@ impl Pad {
             None => read(self.layout, self.rx_ry_triggers, &snapshot),
         };
         let touchpad = self.pad.has_touchpad().then(|| self.pad.touchpad_state());
-        let (buttons, pressed) = create_and_touchpad(self.last.buttons, &mut self.create_down, touchpad);
+        let (buttons, extras, pressed) =
+            create_and_touchpad((self.last.buttons, self.last.extras), &mut self.create_down, touchpad);
         self.last.buttons = buttons;
+        self.last.extras = extras;
         self.create_pressed = pressed;
         self.activity.observe(before, self.last, pressed);
         Some(self.last)
@@ -627,17 +636,22 @@ impl Pad {
 /// View and Create's press asks a camera change; without a touchpad, or when this read of it failed,
 /// Create stays View (the map stays reachable) and asks nothing. `touchpad`: `None` without one,
 /// `Some(None)` for a failed read. Create's edge is tracked on every read, so a press held across a
-/// failed read or a block is not taken again when the touchpad reads again.
-fn create_and_touchpad(buttons: u32, create_down: &mut bool, touchpad: Option<Option<bool>>) -> (u32, bool) {
+/// failed read or a block is not taken again when the touchpad reads again. The click also shows
+/// in `extras` as `TOUCHPAD`; Create's own `CREATE` there stays as read.
+fn create_and_touchpad(
+    (buttons, extras): (u32, u32),
+    create_down: &mut bool,
+    touchpad: Option<Option<bool>>,
+) -> (u32, u32, bool) {
     let down = buttons & VIEW != 0;
     let pressed = down && !*create_down;
     *create_down = down;
     match touchpad {
         Some(Some(clicked)) => {
             let buttons = buttons & !VIEW | if clicked { VIEW } else { 0 };
-            (buttons, pressed)
+            (buttons, extras | if clicked { TOUCHPAD } else { 0 }, pressed)
         }
-        _ => (buttons, false),
+        _ => (buttons, extras, false),
     }
 }
 
@@ -910,19 +924,27 @@ impl Controllers {
 
 #[cfg(test)]
 mod tests {
-    use super::{VIEW, create_and_touchpad};
+    use super::create_and_touchpad;
 
     #[test]
     fn create_is_the_camera_while_the_touchpad_reads_and_the_map_otherwise() {
         let mut down = false;
-        assert_eq!(create_and_touchpad(VIEW, &mut down, None), (VIEW, false), "no touchpad");
-        assert_eq!(create_and_touchpad(0, &mut down, Some(Some(true))), (VIEW, false));
-        assert_eq!(create_and_touchpad(VIEW, &mut down, Some(Some(false))), (0, true));
-        assert_eq!(create_and_touchpad(VIEW, &mut down, Some(Some(false))), (0, false), "a hold is one press");
-        assert_eq!(create_and_touchpad(VIEW, &mut down, Some(None)), (VIEW, false), "failed read: Create is View");
-        assert_eq!(create_and_touchpad(VIEW, &mut down, Some(Some(false))), (0, false), "still held: no camera change");
-        assert_eq!(create_and_touchpad(0, &mut down, Some(Some(false))), (0, false));
-        assert_eq!(create_and_touchpad(VIEW, &mut down, Some(Some(false))), (0, true), "a new press after recovery");
+        // (buttons read, extras read, touchpad) -> (buttons, extras, camera press)
+        type Step = ((u32, u32), Option<Option<bool>>, (u32, u32, bool), &'static str);
+        let steps: [Step; 9] = [
+            ((VIEW, CREATE), None, (VIEW, CREATE, false), "no touchpad"),
+            ((0, 0), Some(Some(true)), (VIEW, TOUCHPAD, false), "the click is View and the touchpad"),
+            ((VIEW, CREATE), Some(Some(false)), (0, CREATE, true), "Create alone"),
+            ((VIEW, CREATE), Some(Some(false)), (0, CREATE, false), "a hold is one press"),
+            ((VIEW, CREATE), Some(None), (VIEW, CREATE, false), "failed read: Create is View"),
+            ((VIEW, CREATE), Some(Some(false)), (0, CREATE, false), "still held: no camera change"),
+            ((0, 0), Some(Some(false)), (0, 0, false), "let go"),
+            ((VIEW, CREATE | GUIDE), Some(Some(true)), (VIEW, CREATE | GUIDE | TOUCHPAD, true), "all at once"),
+            ((0, GUIDE), Some(Some(false)), (0, GUIDE, false), "Guide passes through"),
+        ];
+        for (read, touchpad, want, why) in steps {
+            assert_eq!(create_and_touchpad(read, &mut down, touchpad), want, "{why}");
+        }
     }
 
     use super::*;
@@ -991,6 +1013,23 @@ mod tests {
         assert_eq!(read(BTN_TR), MENU);
         assert_eq!(read(BTN_TL2), LEFT_STICK);
         assert_eq!(read(BTN_TR2), RIGHT_STICK);
+    }
+
+    #[test]
+    fn guide_and_the_pads_own_back_button_are_extras_and_buttons_stay_as_they_were() {
+        for (layout, held, buttons, extras) in [
+            (Layout::Xbox, &[BTN_MODE][..], 0, GUIDE),
+            (Layout::Gamepad, &[BTN_MODE, BTN_SELECT], VIEW, GUIDE | CREATE),
+            (Layout::Gapless, &[BTN_MODE], 0, GUIDE),
+            (Layout::Gapless, &[BTN_TL], VIEW, CREATE),
+            (Layout::Gapless, &[BTN_SELECT], 0, 0),
+            (Layout::Classic, &[BTN_MODE], LEFT_STICK, 0),
+            (Layout::Classic, &[KEY_PREVIOUS], VIEW, CREATE),
+            (Layout::Xbox, &[BTN_SOUTH], A, 0),
+        ] {
+            let pad = snapshot_read(layout, held, &[]);
+            assert_eq!((pad.buttons, pad.extras), (buttons, extras), "{layout:?} {held:?}");
+        }
     }
 
     #[test]

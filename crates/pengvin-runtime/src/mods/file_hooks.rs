@@ -97,11 +97,19 @@ impl FileWatch for Ffi {
         // A negative count fails the read; the registry refuses one past `out`.
         usize::try_from(served).ok()
     }
+
+    fn object(&self, token: u64, object: usize) {
+        // `on_object` stays `None` for a mod whose `size` does not cover it.
+        if let (Some(on_object), Some(_call)) = (self.w.on_object, self.calls.enter()) {
+            // SAFETY: `user` is mod-owned and valid for the watcher's lifetime.
+            unsafe { on_object(self.user, token, object) };
+        }
+    }
 }
 
-// A grown `FileWatcher` needs a read of only the fields a mod's `size` covers.
-const _: () = assert!(size_of::<FileWatcher>() == FileWatcher::SIZE_V1 as usize);
+const _: () = assert!(size_of::<FileWatcher>() == FileWatcher::SIZE_V1_6 as usize);
 
+/// Copies only the fields a mod's `size` covers; the rest stay `None`.
 unsafe fn copy_watcher(watcher: *const FileWatcher) -> Option<FileWatcher> {
     if watcher.is_null() {
         return None;
@@ -111,8 +119,14 @@ unsafe fn copy_watcher(watcher: *const FileWatcher) -> Option<FileWatcher> {
     if size < FileWatcher::SIZE_V1 {
         return None;
     }
-    // SAFETY: `size` says the ABI v1 fields are present; they are copied before returning.
-    Some(unsafe { watcher.read_unaligned() })
+    let mut copy = FileWatcher { size, ..FileWatcher::default() };
+    let len = (size as usize).min(size_of::<FileWatcher>());
+    // SAFETY: `size` says the mod lent at least `len` bytes; every bit pattern the ABI allows in
+    // them is a valid `Option` of a function pointer.
+    unsafe {
+        std::ptr::copy_nonoverlapping(watcher.cast::<u8>(), (&raw mut copy).cast::<u8>(), len);
+    }
+    Some(copy)
 }
 
 /// Per-mod tracker for active file watcher handles, enforcing ownership on `unwatch` and
@@ -174,6 +188,8 @@ mod tests {
         path: String,
         reads: Mutex<Vec<ReadRecord>>,
         closed: AtomicU64,
+        /// (token, object) per `on_object`.
+        objects: Mutex<Vec<(u64, usize)>>,
     }
 
     fn probe(path: &Path) -> &'static Probe {
@@ -181,7 +197,17 @@ mod tests {
             path: path.to_str().unwrap().into(),
             reads: Mutex::default(),
             closed: AtomicU64::new(0),
+            objects: Mutex::default(),
         }))
+    }
+
+    unsafe extern "C" fn note_object(user: usize, token: u64, object: usize) {
+        // SAFETY: `user` is a leaked Probe.
+        unsafe { probe_of(user) }
+            .objects
+            .lock()
+            .unwrap()
+            .push((token, object));
     }
 
     /// # Safety
@@ -545,6 +571,34 @@ mod tests {
             0,
             "a null watcher is refused"
         );
+    }
+
+    #[test]
+    fn on_object_reaches_a_watcher_whose_size_covers_it_and_no_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let cases = [
+            ("v1.6", FileWatcher::SIZE_V1_6, vec![(TOKEN, 0x5000)]),
+            ("v1, with bytes past its size", FileWatcher::SIZE_V1, vec![]),
+        ];
+        for (case, size, want) in cases {
+            let path = data_file(&dir, &format!("object-{size}.bin"));
+            let probe = probe(&path);
+            // The whole table is filled; a v1 mod's `size` says only the first 40 bytes are its.
+            let w = FileWatcher {
+                size,
+                on_open: Some(claim_own),
+                on_object: Some(note_object),
+                ..watcher()
+            };
+            let watchers = Watchers::default();
+            // SAFETY: `w` is a live FileWatcher; `user` is a leaked Probe.
+            let handle = unsafe { watchers.watch(&w, std::ptr::from_ref(probe) as usize) };
+            assert_ne!(handle, 0, "case {case}");
+            let claims = file_hooks::claim(probe.path.as_str(), 32).expect(case);
+            claims.object(0x5000);
+            drop(claims);
+            assert_eq!(*probe.objects.lock().unwrap(), want, "case {case}");
+        }
     }
 
     #[test]

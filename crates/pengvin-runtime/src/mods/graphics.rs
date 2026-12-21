@@ -160,6 +160,7 @@ fn layers(w: u32, h: u32) -> Frames {
 }
 
 pub fn prepare_frame(frame: &mut FrameContext, extent: Option<(u32, u32)>) {
+    super::window::prepare(&mut frame.samples, extent);
     let Some(mods) = super::live() else {
         return;
     };

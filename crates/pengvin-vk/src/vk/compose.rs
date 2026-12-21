@@ -181,6 +181,16 @@ fn content(canvas: (f32, f32), extent: VkExtent2D) -> ((f32, f32), (f32, f32)) {
     (origin, size)
 }
 
+/// The title's picture in a window of `extent`: left, top, right and bottom as fractions, as
+/// `content` places it. `None` when the first plane has no canvas.
+pub(crate) fn picture_in(base: &Plane, extent: VkExtent2D) -> Option<[f32; 4]> {
+    let (origin, size) = content(canvas(&base.shape())?, extent);
+    let (w, h) = (extent.width as f32, extent.height as f32);
+    (w > 0.0 && h > 0.0).then(|| {
+        [origin.0 / w, origin.1 / h, (origin.0 + size.0) / w, (origin.1 + size.1) / h]
+    })
+}
+
 /// From larp's `planes::place` (GIMZZY's build, after Darner; GPL-3.0-or-later).
 fn spot_on(plane: &Shape, canvas: (f32, f32)) -> [f32; 4] {
     let spot = plane.spot();

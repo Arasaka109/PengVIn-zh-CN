@@ -64,6 +64,38 @@ pub fn emit_near_stub_reaching(
     made
 }
 
+/// Builds a page of code within reach of `at` and `reach`, followed by a page of data that stays
+/// writable and starts zeroed, so the code can jump through slots changed later by one store.
+/// `build` gets the code's and the data's addresses. Answers both; nothing is ever given back.
+pub fn emit_near_with_data(
+    what: &str,
+    at: usize,
+    reach: std::ops::Range<usize>,
+    build: impl FnOnce(usize, usize) -> Option<Vec<u8>>,
+) -> Option<(usize, usize)> {
+    let page = pengvin_linux::mem::PAGE;
+    let reach = reach.start.min(at)..reach.end.max(at + 5);
+    let place = pengvin_linux::mem::near(reach, 2 * page).ok()?;
+    let code = place.as_ptr() as usize;
+    let made = build(code, code + page)
+        .filter(|body| body.len() <= page)
+        .and_then(|body| {
+            // SAFETY: the fresh mapping above, writable and two pages long, which nothing runs yet.
+            unsafe { std::ptr::copy_nonoverlapping(body.as_ptr(), place.as_ptr(), body.len()) };
+            pengvin_linux::mem::seal(place, page).ok()
+        });
+    match made {
+        Some(()) => {
+            pengvin_probe::code(code, page, at, what);
+            Some((code, code + page))
+        }
+        None => {
+            pengvin_linux::mem::unmap_near(place);
+            None
+        }
+    }
+}
+
 pub fn absolute_jump(to: usize) -> [u8; 14] {
     let mut jump = [0; 14];
     jump[..2].copy_from_slice(&[0xff, 0x25]);
@@ -222,6 +254,32 @@ mod tests {
             "long stub reservation was given back: asked={asked:#x} query={got:?} maps={:?}",
             mapping(asked)
         );
+    }
+
+    #[test]
+    fn code_with_data_is_sealed_reached_and_reads_its_writable_slot() {
+        let at = pengvin_linux::mem::code(&[0xc3; 16]).unwrap().as_ptr() as usize;
+        let (code, data) = emit_near_with_data("test", at, at..at + 5, |code, data| {
+            // mov rax, [rip + data - (code + 7)]; ret
+            let rel = i32::try_from(data as i64 - (code as i64 + 7)).ok()?;
+            let mut c = vec![0x48, 0x8b, 0x05];
+            c.extend(rel.to_le_bytes());
+            c.push(0xc3);
+            Some(c)
+        })
+        .expect("memory within reach");
+        assert!(jump(at, code).is_some());
+        assert_eq!(mapping(code).unwrap().1, "r-xp");
+        assert_eq!(mapping(data).unwrap().1, "rw-p");
+        // SAFETY: the sealed code above, a function of no arguments reading the slot at `data`.
+        let read = unsafe { std::mem::transmute::<usize, extern "C" fn() -> u64>(code) };
+        assert_eq!(read(), 0, "the data page starts zeroed");
+        for value in [42, 7] {
+            // SAFETY: the data page stays writable and is ours.
+            unsafe { (data as *mut u64).write_volatile(value) };
+            assert_eq!(read(), value);
+        }
+        assert!(emit_near_with_data("test", at, at..at + 5, |_, _| None).is_none());
     }
 
     #[test]

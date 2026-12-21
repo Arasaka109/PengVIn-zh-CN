@@ -34,6 +34,7 @@ pub struct SamplerDesc {
     pub border_color: u32,
     pub unnormalized_coordinates: bool,
     pub reduction_mode: u32,
+    pub preserve_anisotropy: bool,
 }
 
 impl Default for SamplerDesc {
@@ -55,6 +56,7 @@ impl Default for SamplerDesc {
             border_color: VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK,
             unnormalized_coordinates: false,
             reduction_mode: VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE,
+            preserve_anisotropy: false,
         }
     }
 }
@@ -115,6 +117,7 @@ pub struct DescriptorExtractor {
     sampled_size: usize,
     storage_size: usize,
     sampler_size: usize,
+    max_anisotropy: f32,
     samplers: Mutex<HashMap<SamplerDesc, (VkSampler, [u32; 4])>>,
 }
 
@@ -130,6 +133,7 @@ impl DescriptorExtractor {
         create_sampler: PFN_vkCreateSampler,
         destroy_sampler: PFN_vkDestroySampler,
         props: &ash::vk::PhysicalDeviceDescriptorBufferPropertiesEXT<'_>,
+        max_anisotropy: f32,
     ) -> Self {
         Self {
             device,
@@ -139,6 +143,7 @@ impl DescriptorExtractor {
             sampled_size: props.sampled_image_descriptor_size,
             storage_size: props.storage_image_descriptor_size,
             sampler_size: props.sampler_descriptor_size,
+            max_anisotropy: max_anisotropy.clamp(1.0, 16.0),
             samplers: Mutex::new(HashMap::new()),
         }
     }
@@ -238,7 +243,7 @@ impl DescriptorExtractor {
             pNext: std::ptr::null(),
             reductionMode: info.reduction_mode,
         };
-        let mut create_info = info.to_vk_create_info();
+        let mut create_info = info.to_vk_create_info_with_anisotropy(self.max_anisotropy);
         if info.reduction_mode != VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE {
             create_info.pNext = std::ptr::from_ref(&reduction).cast();
         }
@@ -273,5 +278,54 @@ impl DescriptorExtractor {
                 unsafe { (self.destroy_sampler)(self.device, sampler, std::ptr::null()) };
             }
         }
+    }
+}
+
+impl SamplerDesc {
+    pub fn to_vk_create_info_with_anisotropy(&self, max_anisotropy: f32) -> VkSamplerCreateInfo {
+        let mut create_info = self.to_vk_create_info();
+        if !self.preserve_anisotropy
+            && create_info.anisotropyEnable == VK_TRUE
+            && create_info.unnormalizedCoordinates == VK_FALSE
+            && self.reduction_mode == VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE
+        {
+            create_info.maxAnisotropy = max_anisotropy.clamp(1.0, 16.0);
+        }
+        create_info
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn anisotropy_upgrade_raises_anisotropic_weighted_samplers_within_device_limit() {
+        let aniso = SamplerDesc {
+            anisotropy_enable: true,
+            max_anisotropy_bits: canonical_f32_bits(4.0),
+            ..SamplerDesc::default()
+        };
+        assert_eq!(aniso.to_vk_create_info_with_anisotropy(16.0).maxAnisotropy, 16.0);
+        assert_eq!(aniso.to_vk_create_info_with_anisotropy(8.0).maxAnisotropy, 8.0);
+
+        let preserved = SamplerDesc {
+            preserve_anisotropy: true,
+            ..aniso
+        };
+        assert_eq!(preserved.to_vk_create_info_with_anisotropy(16.0).maxAnisotropy, 4.0);
+
+        let plain = SamplerDesc::default();
+        let plain_ci = plain.to_vk_create_info_with_anisotropy(16.0);
+        assert_eq!(plain_ci.anisotropyEnable, VK_FALSE);
+        assert_eq!(plain_ci.maxAnisotropy, 1.0);
+
+        let unnorm = SamplerDesc {
+            anisotropy_enable: true,
+            unnormalized_coordinates: true,
+            max_anisotropy_bits: canonical_f32_bits(4.0),
+            ..SamplerDesc::default()
+        };
+        assert_eq!(unnorm.to_vk_create_info_with_anisotropy(16.0).maxAnisotropy, 4.0);
     }
 }

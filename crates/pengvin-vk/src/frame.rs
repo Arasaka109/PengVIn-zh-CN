@@ -40,6 +40,63 @@ pub struct Readback {
     pub complete: Arc<dyn Fn(u32, u32, Option<[u32; 4]>, &[u8]) + Send + Sync>,
 }
 
+/// The answer to [`Samples`]: 4 RGBA8 bytes per texel, in order; `None` when nothing was read.
+pub type SamplesAnswer = Box<dyn FnOnce(Option<&[u8]>) + Send>;
+
+/// Texels of the title's frame as presented (its planes composed at the first plane's size), each
+/// read back as RGBA8. Answered exactly once: with nothing if dropped unanswered.
+pub struct Samples {
+    pub texels: Vec<[u32; 2]>,
+    answer: Option<SamplesAnswer>,
+}
+
+impl Samples {
+    pub fn new(texels: Vec<[u32; 2]>, answer: SamplesAnswer) -> Self {
+        Self { texels, answer: Some(answer) }
+    }
+
+    pub fn answer(mut self, rgba: Option<&[u8]>) {
+        if let Some(answer) = self.answer.take() {
+            answer(rgba);
+        }
+    }
+}
+
+impl Drop for Samples {
+    fn drop(&mut self) {
+        if let Some(answer) = self.answer.take() {
+            answer(None);
+        }
+    }
+}
+
+thread_local! {
+    static FRAME_WORK: Cell<u32> = const { Cell::new(0) };
+}
+
+/// Marks this thread as handing the title's work and presents to the GPU while it lives.
+#[must_use]
+pub struct FrameWork(());
+
+impl FrameWork {
+    pub fn enter() -> Self {
+        FRAME_WORK.with(|n| n.set(n.get() + 1));
+        Self(())
+    }
+}
+
+impl Drop for FrameWork {
+    fn drop(&mut self) {
+        FRAME_WORK.with(|n| n.set(n.get().saturating_sub(1)));
+    }
+}
+
+/// Whether this thread is handing the title's work or a present to the GPU now: waiting here for a
+/// present would wait for itself.
+pub fn frame_work_here() -> bool {
+    FRAME_WORK.with(Cell::get) != 0
+}
+
 pub use crate::{layers::Panels, menu_overlay::Notice};
 
 #[derive(Default)]
@@ -47,6 +104,7 @@ pub struct FrameContext {
     pub panels: Option<fn() -> Panels>,
     pub overlays: Option<crate::layers::Layers>,
     pub readbacks: smallvec::SmallVec<[Readback; 1]>,
+    pub samples: Vec<Samples>,
     pub hud: crate::hud::FrameInput,
     pub capture: Option<Capture>,
 }

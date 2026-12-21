@@ -185,6 +185,11 @@ impl Target {
         self.gfx == HostGfx::Gfx10_1 && self.mesh_via_compute && self.rdna1_compact_streams
     }
 
+    /// Whether the title's slots hold T#s whose moved words (`tsharp`) the translation has to follow.
+    pub(super) fn moves_tsharp_words(&self) -> bool {
+        self.gfx == HostGfx::Gfx12 && self.descriptors == Descriptors::Raw
+    }
+
     pub fn native(&self) -> bool {
         self.native_lanes() && self.ray_nodes == RayNodes::Native
     }

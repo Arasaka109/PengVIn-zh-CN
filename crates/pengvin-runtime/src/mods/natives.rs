@@ -63,6 +63,18 @@ pub(super) fn during_tick(run: impl FnOnce()) {
     }
 }
 
+/// Runs `run` as on the script thread, also when already there (a watched native's callback).
+pub(super) fn as_script_thread<R>(run: impl FnOnce() -> R) -> R {
+    struct Scope(bool);
+    impl Drop for Scope {
+        fn drop(&mut self) {
+            IN_TICK.set(self.0);
+        }
+    }
+    let _scope = Scope(IN_TICK.replace(true));
+    run()
+}
+
 pub(super) extern "C" fn on_script_thread() -> bool {
     IN_TICK.get()
 }

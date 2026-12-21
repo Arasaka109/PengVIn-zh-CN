@@ -637,3 +637,15 @@ from VISE (<https://github.com/letilav0/VISE>, MIT license).
 `crates/pengvin-gui/assets/fluxer-logo.svg` is the Fluxer color logo from Fluxer
 (<https://github.com/fluxerapp/fluxer>, `fluxer_app/src/media/images/fluxer-logo-color.svg`,
 CC-BY-SA-4.0, copyright Fluxer Platform AB).
+
+## RT local shadow faults (stenvro's Radicle patch)
+
+The two fixes for ray-traced local shadows in `crates/pengvin-shader/src/spirv/{lower,mod}.rs`
+and `crates/pengvin-shader/src/spirv/rayquery/{callback,emit,mod,tsharp}.rs` are adapted from
+stenvro's Radicle patch `4c3fc095c85485a0c5fc6ac2fb3d615b31133e52` ("Fix two faults in
+ray-traced local shadows: 8x8 blocks, and plants without a shadow on RDNA 4", commits
+`7f1493f19d8baebe2eac5f787bac5bebedf79438` and `a9fab1f7867ee47c368272e9d4eb8867fca2ff50`,
+GPL-3.0-or-later, on `rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b` at
+<https://iris.radicle.network/rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b>), cherry-picked onto PengVIn
+main with the tests adapted to main's tree. The dynamic-flags half of the nearest-hit clearing
+is PengVIn's own addition on top of the patch.

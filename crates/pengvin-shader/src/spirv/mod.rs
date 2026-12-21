@@ -1320,6 +1320,9 @@ fn lift<'a>(
         }
         if rq.is_active() {
             rq.share_gather_stacks(&cfg, code, options);
+            if options.target.moves_tsharp_words() {
+                rq.follow_tsharps(&cfg, options.wave64);
+            }
             rq.apply_to_cfg(cfg.to_mut(), options.wave64);
         }
         rq
