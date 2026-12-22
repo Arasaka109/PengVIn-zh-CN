@@ -1384,6 +1384,9 @@ impl<NextSequence: FnMut() -> u64> PresentSampler<NextSequence> {
             pending
                 .title
                 .summarize(now_ns, pending.complete_window, timing);
+            if let Some(busy) = timing.gpu_busy_ns {
+                crate::frame_cost::card_worked(busy + timing.composition_gpu_span_ns.unwrap_or(0));
+            }
             self.samples
                 .push(self.pending.pop_front().expect("pending front").sample);
         }
@@ -1463,6 +1466,7 @@ pub extern "win64" fn wait(
         FLIP => {
             // SAFETY: as above.
             let flip = unsafe { token.read() };
+            let _waiting = crate::frame_cost::wait();
             policy.flip(flip, timeout_ms, flags, |point, left| {
                 crate::console_side::wait(&[point], left.unwrap_or(u64::MAX)).unwrap_or(true)
             })

@@ -2009,6 +2009,7 @@ extern "win64" fn present(
         super::objects::warm::present();
     }
     let mut timing = if planes != 0 && !parameters.is_null() {
+        crate::frame_cost::presented();
         #[cfg(feature = "frame-work")]
         let timing = super::work::present();
         #[cfg(not(feature = "frame-work"))]

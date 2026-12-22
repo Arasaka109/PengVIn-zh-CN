@@ -73,6 +73,7 @@ pub mod device;
 pub mod external;
 pub(crate) use pengvin_vk::fast_hash;
 pub use pengvin_vk::frame;
+pub(crate) use pengvin_vk::frame_cost;
 pub mod host_rt;
 pub(crate) mod host_thread;
 pub use pengvin_vk::hud;

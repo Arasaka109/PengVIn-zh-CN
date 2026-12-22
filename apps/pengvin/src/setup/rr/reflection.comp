@@ -5,27 +5,32 @@
 #include "light.glsl"
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(binding = 0) uniform texture2D filtered;
-layout(binding = 1) uniform texture2D noisy;
+layout(binding = 1) uniform texture2D normals;
 layout(binding = 2) uniform texture2D depth;
 layout(binding = 3) uniform utexture2D rays;
 layout(binding = 4) uniform texture2D light;
 layout(binding = 5, r32ui) writeonly uniform uimage2D reflection;
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Exposure { float read; float write; };
-layout(push_constant) uniform Constants { Exposure exposure; };
+layout(push_constant) uniform Constants { Exposure exposure; uint layered; };
 
 const uint UNTRACED = 1u << 29;
 const uint NONE = 0xffffffffu;
+const vec2 MIRROR = vec2(0.05, 0.2);
 
 void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
     if (any(greaterThanEqual(p, imageSize(reflection)))) return;
     uint ray = texelFetch(rays, p, 0).x;
     vec3 color = vec3(0.0);
-    if (ray == NONE) {
+    if (ray == NONE && layered == 0u) {
         color = texelFetch(light, p, 0).rgb;
-    } else if ((ray & UNTRACED) == 0u) {
-        color = texelFetch(filtered, p, 0).rgb;
-        if (!all(greaterThanEqual(color, vec3(0.0))) || any(isinf(color))) color = texelFetch(noisy, p, 0).rgb;
+    } else if (ray != NONE && (ray & UNTRACED) == 0u) {
+        bool cleaned = texelFetch(depth, p, 0).x > 0.0;
+        vec3 raw = texelFetch(light, p, 0).rgb;
+        raw = any(isnan(raw)) || any(isinf(raw)) ? vec3(0.0) : max(raw, vec3(0.0));
+        color = cleaned ? texelFetch(filtered, p, 0).rgb : raw;
+        if (!all(greaterThanEqual(color, vec3(0.0))) || any(isinf(color))) color = raw;
+        if (cleaned) color = mix(raw, color, smoothstep(MIRROR.x, MIRROR.y, texelFetch(normals, p, 0).z));
         float scale = exposure.read * exposure.write;
         color *= scale > 0.0 && scale < 1e30 ? scale : 1.0;
     }

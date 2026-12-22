@@ -164,7 +164,7 @@ impl VkQueueHandle {
     ) -> Result<(), VkError> {
         let q = self.lock();
         let paced = ctx.is_graphics_queue(self.family, self.index).then_some(composition);
-        let res = Self::deliver(ctx, &q, &[batch], fence, paced);
+        let res = self.deliver(ctx, &q, &[batch], fence, paced);
         if res == VK_SUCCESS {
             super::probe::submitted_batches(*q, self.family, self.index, &[batch]);
         }
@@ -172,17 +172,21 @@ impl VkQueueHandle {
     }
 
     pub fn deliver(
+        &self,
         ctx: &VkContext,
         queue: &MutexGuard<'_, VkQueue>,
         batches: &[Submission<'_>],
         fence: VkFence,
         composition: Option<bool>,
     ) -> VkResult {
-        if let Some(composition) = composition && super::anti_lag::pacer_active() {
-            super::frame_pacer::submit_marked(ctx, queue, batches, fence, composition)
-        } else {
-            Self::issue(ctx, queue, batches, fence, None)
-        }
+        let send = |batches: &[Submission<'_>]| {
+            if let Some(composition) = composition && super::anti_lag::pacer_active() {
+                super::frame_pacer::submit_marked(ctx, queue, batches, fence, composition)
+            } else {
+                Self::issue(ctx, queue, batches, fence, None)
+            }
+        };
+        if super::card_clock::on() { super::card_clock::timed(ctx, self, batches, send) } else { send(batches) }
     }
 
     pub fn wait_idle(&self, ctx: &VkContext) -> Result<(), VkError> {
@@ -2057,7 +2061,6 @@ impl VkContext {
         VkError::check("vkSignalSemaphore", res)
     }
 
-    #[cfg(test)]
     pub fn get_timeline_value(&self, sem: VkSemaphore) -> Result<u64, VkError> {
         let mut val = 0u64;
         let res = unsafe { (self.dev.get_semaphore_counter_value)(self.device, sem, &mut val) };

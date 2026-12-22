@@ -7,6 +7,7 @@ pub mod console;
 pub(crate) mod encode;
 pub(crate) use pengvin_canvas::font;
 mod layout;
+mod load;
 mod mod_layer;
 mod model;
 mod overlay;
@@ -263,8 +264,16 @@ impl Worker {
         std::thread::Builder::new().name("performance-hud".into()).spawn(move || {
             let mut stats = stats::Sampler::default();
             let mut frames = model::Frames::default();
+            let mut load = load::Sampler::default();
             let mut frame = 0;
             while let Ok((now, request, encoding)) = input.recv() {
+                let watched = request.level > Level::Mini;
+                crate::frame_cost::watch(watched.then_some(ctx));
+                if watched {
+                    load.frame();
+                } else {
+                    load = load::Sampler::default();
+                }
                 if request.level == Level::Off {
                     publish.store(None);
                     stats = stats::Sampler::default();
@@ -278,7 +287,10 @@ impl Worker {
                 }
                 let measurement = crate::frame::begin_hud_sample();
                 let times = frames.times();
-                let figures = stats.gather(ctx, request.output, request.pq, request.level);
+                let figures = layout::Stats {
+                    load: load.read(times.frame_ms),
+                    ..stats.gather(ctx, request.output, request.pq, request.level)
+                };
                 let layout = layout::lay_out(request.level, font::atlas_for_rows(request.output.1), &times, &figures);
                 let content = layout.render(request, encoding, &frames, times, frame);
                 publish.store(content.map(|content| Arc::new(Panel { request, encoding, built: now, content })));

@@ -1,0 +1,29 @@
+#version 450
+layout(local_size_x = 64) in;
+layout(binding = 0, std430) buffer Mask { uint bits[]; };
+layout(push_constant) uniform Constants { uint stride; uint rows; };
+
+const int REACH_X = 2, REACH_Y = 4;
+
+uint seen(int row, int word) {
+    if (row < 0 || word < 0 || row >= int(rows) || word >= int(stride)) return 0u;
+    uint size = rows * stride, at = stride + size + uint(row) * stride + uint(word);
+    return bits[at] | bits[at + size] | bits[at + size * 2u];
+}
+
+void main() {
+    uint at = gl_GlobalInvocationID.x;
+    if (at >= rows * stride) return;
+    int row = int(at / stride), word = int(at % stride);
+    uint left = 0u, own = 0u, right = 0u;
+    for (int y = -REACH_Y; y <= REACH_Y; ++y) {
+        left |= seen(row + y, word - 1);
+        own |= seen(row + y, word);
+        right |= seen(row + y, word + 1);
+    }
+    uint open = own;
+    for (int x = 1; x <= REACH_X; ++x)
+        open |= own << x | own >> x | left >> (32 - x) | right << (32 - x);
+    bits[stride + at] = open;
+    if (open != 0u) atomicOr(bits[0], 0xffffffffu);
+}

@@ -6,6 +6,7 @@ pub mod cpu_only;
 pub mod fast_hash;
 pub mod footprint;
 pub mod frame;
+pub mod frame_cost;
 pub mod gpu_only;
 pub mod hud;
 pub mod light;

@@ -1,6 +1,7 @@
 #pragma once
 #include <vulkan/vulkan.h>
 #include "dxil_spirv_c.h"
+#include "gate.hpp"
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -22,7 +23,7 @@ struct Binding {
     u32 index;
     u32 count{1};
     u32 first{};
-    bool wide{};
+    bool wide{}, mask{};
 };
 
 struct Translation {
@@ -132,6 +133,7 @@ struct Pipeline {
     VkPipelineLayout layout{};
     VkPipeline pipeline{};
     std::vector<Binding> bindings;
+    bool gated{};
 
     explicit Pipeline(VkDevice device) : device(device) {}
     Pipeline(const Pipeline &) = delete;
@@ -143,6 +145,16 @@ struct Pipeline {
 
     void init(const void *code, size_t bytes, u32 wave, u32 pushBytes = 0,
               const VkSpecializationInfo *constants = nullptr) {
+        std::vector<u32> gate;
+        if (gated) {
+            Binding mask{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, DXIL_SPV_RESOURCE_CLASS_UAV, 0};
+            mask.mask = true;
+            gate = Gate{}.close(static_cast<const u32 *>(code), bytes / sizeof(u32), bindings.size());
+            bindings.push_back(mask);
+            code = gate.data();
+            bytes = gate.size() * sizeof(u32);
+            pushBytes = sizeof(Cells);
+        }
         std::vector<VkDescriptorSetLayoutBinding> slots;
         u32 offset = 0;
         for (auto &b : bindings) {
@@ -150,6 +162,7 @@ struct Pipeline {
             slots.push_back({u32(slots.size()), b.type, b.count, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
             offset += b.count;
         }
+        if (offset > 32) throw std::runtime_error("Too many denoiser descriptors");
         VkDescriptorSetLayoutCreateInfo sets{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
         sets.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
         sets.bindingCount = slots.size();

@@ -43,6 +43,8 @@ inline VkFormat format(u32 dxgi) {
     }
 }
 
+inline bool isHalf(u32 dxgi) { return dxgi == 10 || dxgi == 34 || dxgi == 54; }
+
 struct Device;
 struct Resource {
     const void *methods;
@@ -54,13 +56,18 @@ struct Resource {
     VkImage image{};
     VkImageView view{};
     Resource *wide{};
+    bool borrowed{}, seeded{};
     Bytes upload;
     static constexpr VkImageSubresourceRange color{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
 
     Resource(const void *methods, Device *owner, VkDevice device, ResourceDesc desc)
         : methods(methods), owner(owner), device(device), desc(desc) {}
     Resource(const Resource &) = delete;
+    Resource(Device *owner, const Resource &lender)
+        : methods(lender.methods), owner(owner), device(lender.device), desc(lender.desc), buffer(lender.buffer),
+          image(lender.image), view(lender.view), borrowed(true) {}
     ~Resource() {
+        if (borrowed) return;
         vkDestroyImageView(device, view, nullptr);
         vkDestroyImage(device, image, nullptr);
         vkDestroyBuffer(device, buffer, nullptr);
@@ -167,6 +174,8 @@ struct Dispatch {
     u32 x, y, z;
     std::array<Resource *, 32> resources{};
     std::array<u64, 2> constants{};
+    const Layer *layer{};
+    Cells cells{};
 };
 
 struct Commands {
@@ -203,6 +212,8 @@ struct Commands {
             else
                 passBarrier(cmd);
             descriptors.bind(cmd, push, *job.pass);
+            if (job.pass->gated)
+                vkCmdPushConstants(cmd, job.pass->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Cells), &job.cells);
             if (const auto *network = job.network) {
                 const auto groups = network->groups(uniforms->upload.data() + job.constants[0]);
                 vkCmdDispatch(cmd, groups.x, groups.y, 1);

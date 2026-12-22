@@ -6,6 +6,7 @@ macro_rules! builtin {
 
 pub mod anti_lag;
 pub mod arena;
+pub(crate) mod card_clock;
 mod commands;
 pub(crate) use commands::Timestamps;
 pub use commands::{Submission, SubmitBatch, Submitted};

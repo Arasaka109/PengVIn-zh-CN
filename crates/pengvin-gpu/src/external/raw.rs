@@ -15,9 +15,11 @@ const DISTANCE: &[u32] = &[34];
 const RAYS: &[u32] = &[42];
 const LAYER: &[u32] = &[17];
 const LIGHT: &[u32] = &[2, 10, 26];
-const SURFACE: &[u32] = &[28, 87];
+pub(super) const SURFACE: &[u32] = &[28, 87];
 
 const SCALES: u64 = 22;
+const SCENE: u64 = 56;
+const MOTION: u64 = 66;
 const EXPOSURE: u64 = 86;
 const GLASS: u64 = 117;
 const FRAME: u64 = 129;
@@ -28,6 +30,7 @@ const PAUSE: u64 = 600;
 const SURFACES: usize = 4;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u32)]
 pub(crate) enum Layer {
     Opaque,
     Water,
@@ -159,6 +162,7 @@ struct Guide {
 #[derive(Default)]
 struct State {
     traced: [Option<Traced>; 3],
+    scene: Option<[Arc<NativeImage>; 2]>,
     /// Water surfaces and the depths drawn with them, the newest last.
     surfaces: VecDeque<[Arc<NativeImage>; 2]>,
     guides: [Option<Guide>; 3],
@@ -167,6 +171,7 @@ struct State {
 
 static STATE: Mutex<State> = Mutex::new(State {
     traced: [None, None, None],
+    scene: None,
     surfaces: VecDeque::new(),
     guides: [None, None, None],
     merged: None,
@@ -254,10 +259,12 @@ fn resolve(ctx: &'static VkContext, layer: Layer) -> Result<&'static Resolve, St
         .map_err(Clone::clone)
 }
 
-fn replace(cmd: VkCommandBuffer, global: u32, pass: u32, layer: Layer) -> Result<(), String> {
-    let ctx = backend::get().ok_or("no Vulkan device")?.ctx;
-    let mut state = state();
-    let traced = resolved(&state, layer, pass)
+fn scene(global: u32, size: [u32; 2]) -> Option<[Arc<NativeImage>; 2]> {
+    Some([image(global, SCENE, DEPTH, Some(size))?, image(global, MOTION, DISTANCE, Some(size))?])
+}
+
+fn found(state: &State, global: u32, pass: u32, layer: Layer) -> Result<rr::Traced, String> {
+    let traced = resolved(state, layer, pass)
         .or_else(|| state.traced[layer as usize].clone())
         .ok_or("its rays were not seen")?;
     let size = [traced.rays.desc.width, traced.rays.desc.height];
@@ -274,13 +281,32 @@ fn replace(cmd: VkCommandBuffer, global: u32, pass: u32, layer: Layer) -> Result
         (Layer::Opaque, _) => (bound(pass, 12, SURFACE, "material")?, traced.distance.clone()),
         (Layer::Glass, _) => (bound(global, GLASS, LAYER, "surface")?, traced.distance.clone()),
     };
-    let light = bound(pass, light, LIGHT, "light")?;
+    let [low, high] = address(global, SCALES, 0).ok_or("no exposure scale")?;
+    Ok(rr::Traced {
+        light: bound(pass, light, LIGHT, "light")?,
+        output: bound(pass, output, RAYS, "output")?,
+        rays: traced.rays,
+        distance: traced.distance,
+        surface,
+        depth,
+        scene: match layer {
+            Layer::Glass => scene(global, size).or_else(|| state.scene.clone()),
+            Layer::Opaque | Layer::Water => None,
+        },
+        exposure: u64::from(low) | u64::from(high) << 32,
+    })
+}
+
+fn replace(cmd: VkCommandBuffer, global: u32, pass: u32, layer: Layer) -> Result<(), String> {
+    let ctx = backend::get().ok_or("no Vulkan device")?.ctx;
+    let mut state = state();
+    let rr::Traced { light, output, rays, distance, surface, depth, exposure: scale, .. } = found(&state, global, pass, layer)?;
+    let size = [rays.desc.width, rays.desc.height];
     let exposure = image(global, EXPOSURE, &[], None).ok_or("no exposure")?;
-    let output = bound(pass, output, RAYS, "output")?;
     let lit = output.typed_storage_view().map_err(|why| why.to_string())?;
-    let [a, b] = address(global, SCALES, 0).ok_or("no exposure scale")?;
+    let [a, b] = [scale as u32, (scale >> 32) as u32];
     let [c, d] = address(global, FRAME, WEIGHT).ok_or("no frame constants")?;
-    let inputs = [light, traced.rays.clone(), traced.distance.clone(), exposure, surface, depth];
+    let inputs = [light, rays, distance, exposure, surface, depth];
     let guide = match &state.guides[layer as usize] {
         Some(guide) if guide.size == size => guide.image.clone(),
         _ => own(size, VK_FORMAT_R32G32B32A32_UINT, "raw reflection guide")?,
@@ -294,15 +320,6 @@ fn replace(cmd: VkCommandBuffer, global: u32, pass: u32, layer: Layer) -> Result
     sync::hold(cmd, (inputs, output, guide.clone()));
     state.guides[layer as usize] = Some(Guide { dispatch: super::upscaler_dispatches(), size, image: guide });
     Ok(())
-}
-
-fn traced(global: u32, pass: u32) -> Result<rr::Traced, &'static str> {
-    let Traced { distance, rays, .. } = state().traced[Layer::Opaque as usize].clone().ok_or("its rays were not seen")?;
-    let size = Some([rays.desc.width, rays.desc.height]);
-    let light = image(pass, 6, LIGHT, size).ok_or("its light does not match its rays")?;
-    let output = image(pass, 17, RAYS, size).ok_or("its output does not match its rays")?;
-    let [low, high] = address(global, SCALES, 0).ok_or("its exposure is not bound")?;
-    Ok(rr::Traced { light, rays, distance, output, exposure: u64::from(low) | u64::from(high) << 32 })
 }
 
 pub(crate) fn record(cmd: VkCommandBuffer, global: u32, pass: u32, step: Step) -> bool {
@@ -324,11 +341,17 @@ pub(crate) fn record(cmd: VkCommandBuffer, global: u32, pass: u32, step: Step) -
             false
         }
         Step::Resolve(layer) if cleaned_by(Cleaner::Regeneration) => {
-            if layer != Layer::Opaque {
-                return false;
+            let done = rr::rebuild(cmd, global, pass, layer, || {
+                let mut state = state();
+                let traced = found(&state, global, pass, layer)?;
+                if layer == Layer::Opaque {
+                    state.scene = scene(global, [traced.rays.desc.width, traced.rays.desc.height]);
+                }
+                Ok(traced)
+            });
+            if layer == Layer::Opaque {
+                regenerated(done);
             }
-            let done = rr::rebuild(cmd, global, pass, || traced(global, pass));
-            regenerated(done);
             done
         }
         Step::Resolve(layer) => {

@@ -1,4 +1,5 @@
 #include "geometry.glsl"
+#include "travel.glsl"
 
 layout(binding = 0) uniform utexture2D signal;
 layout(binding = 2) uniform texture2D depth;
@@ -14,13 +15,17 @@ Point surfaceAt(ivec2 q, vec2 invSize) {
                  direction(octahedron(texelFetch(normalGloss, q, 0))));
 }
 
-void storeSurface(ivec2 p, ivec2 q, vec2 invSize) {
+void storeSurface(ivec2 p, ivec2 q, vec2 invSize, vec2 facing, float roughness) {
     float d = texelFetch(depth, q, 0).x;
     float z = d > 0.0 ? projection.w / (d - projection.z) : 0.0;
-    vec2 xy = (((vec2(q) + 0.5) * invSize) * 2.0 - 1.0) * vec2(1.0, -1.0) * projection.xy;
-    float dz = dot(previousZ, vec4(xy * z, z, 1.0)) - z;
-    vec4 material = texelFetch(normalGloss, q, 0);
+    vec2 moved = texelFetch(motion, q, 0).xy * invSize;
+    float dz = depthChange(p, (vec2(q) + 0.5) * invSize, moved, z, invSize);
     imageStore(linearDepth, p, vec4(z));
-    imageStore(motionVectors, p, vec4(texelFetch(motion, q, 0).xy * invSize, dz, 0.0));
-    imageStore(normals, p, vec4(octahedron(material), 1.0 - material.r, 0.0));
+    imageStore(motionVectors, p, vec4(moved, dz, 0.0));
+    imageStore(normals, p, vec4(facing, roughness, 0.0));
+}
+
+void storeSurface(ivec2 p, ivec2 q, vec2 invSize) {
+    vec4 material = texelFetch(normalGloss, q, 0);
+    storeSurface(p, q, invSize, octahedron(material), 1.0 - material.r);
 }

@@ -1,10 +1,13 @@
 layout(push_constant) uniform Constants {
     vec4 projection;
+    vec4 previousX;
+    vec4 previousY;
     vec4 previousZ;
     vec4 right;
     vec4 up;
     vec4 forward;
     uint pattern;
+    uint restarted;
 };
 
 vec2 octahedron(vec4 material) {

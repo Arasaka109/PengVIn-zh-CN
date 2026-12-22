@@ -479,6 +479,7 @@ extern "win64" fn set_event_on_completion(this: This, value: u64, event: *mut c_
             && let Some(vk) = backend::get()
         {
             return wait_for_fence_value(f, value, || {
+                let _waiting = crate::frame_cost::wait();
                 if !vk.wait_semaphores(&[(f.semaphore, value)], false, u64::MAX) {
                     return None;
                 }
@@ -552,7 +553,7 @@ pub(crate) fn wait_polled(address: u64, target: u64) -> bool {
             "title fence polls: recognized",
             target.saturating_sub(f.value.load(Ordering::Acquire))
         );
-        wait_signaled(f, target)
+        crate::frame_cost::poll(address, target, || wait_signaled(f, target))
     });
     if waited {
         pengvin_probe::tally!("title fence polls: signaled", 1);

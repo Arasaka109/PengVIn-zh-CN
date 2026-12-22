@@ -330,7 +330,7 @@ pengvin_core::section! {
         pub ray_regeneration: bool = false,
         #[title = "Full-resolution reflections"]
         #[help = "Sharper reflections, at a lower frame rate."]
-        pub full_reflections: bool = false,
+        pub full_reflections: bool = true,
         #[title = "Ray Reconstruction"]
         pub ray_reconstruction: dlss::Reconstruction = dlss::Reconstruction::Off,
         #[title = "Frames per rendered frame"]
@@ -2166,7 +2166,7 @@ impl Settings {
 
     pub(crate) fn apply_gpu_defaults(&mut self, origins: &Origins, card: Option<Card>) {
         use crate::run::driver::AMD;
-        use pengvin_gpu::vk::host::{MenuFacts, Rdna};
+        use pengvin_gpu::vk::host::MenuFacts;
         let selected = Card::for_defaults(card);
         let card = card.or_else(|| {
             let gpu = selected?;
@@ -2182,9 +2182,6 @@ impl Settings {
                     })
             });
             self.display.frame_start = if gpu_timed { FrameStart::GpuTimed } else { FrameStart::default() };
-        }
-        if matches!(origins.of("display.full_reflections"), Source::Default) {
-            self.display.full_reflections = card.is_some_and(|card| MenuFacts::resolve(card.vendor, card.device, "").rdna == Rdna::Rdna4);
         }
         if matches!(origins.of("dev.compute_lanes"), Source::Default) {
             self.dev.compute_lanes = !rdna2 || self.display.frame_generation == FrameGeneration::Fsr;

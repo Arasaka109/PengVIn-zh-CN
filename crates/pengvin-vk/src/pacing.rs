@@ -550,7 +550,9 @@ impl Policy {
         let mut st = loop {
             if at < deadline {
                 let start = crate::light::start();
+                let waiting = crate::frame_cost::wait();
                 self.clock.sleep_until(deadline);
+                drop(waiting);
                 crate::light::Counter::Limiter.since(start);
                 pengvin_core::diagnostics::perf::title::held(deadline - at);
                 at = deadline;
@@ -806,10 +808,17 @@ pub fn simulation_frame() -> Option<u64> {
 pub fn frame_trace_mark(frame: u64, phase: u8) -> bool {
     const SIMULATION_START: u8 = 1;
     const SIMULATION_END: u8 = 2;
+    const RECORDING_START: u8 = 3;
+    const RECORDING_END: u8 = 4;
     const PACE_WAIT: u8 = 0x0b;
     match phase {
-        SIMULATION_START => SIMULATION.store(frame, Ordering::Relaxed),
+        SIMULATION_START => {
+            SIMULATION.store(frame, Ordering::Relaxed);
+            crate::frame_cost::simulation_began();
+        }
         SIMULATION_END | PACE_WAIT => SIMULATION.store(u64::MAX, Ordering::Relaxed),
+        RECORDING_START => crate::frame_cost::recording_began(),
+        RECORDING_END => crate::frame_cost::recording_ended(),
         _ => return false,
     }
     if phase != PACE_WAIT || frame == u64::MAX {
@@ -818,6 +827,7 @@ pub fn frame_trace_mark(frame: u64, phase: u8) -> bool {
     pengvin_core::diagnostics::perf::title::step(pengvin_core::diagnostics::perf::Subsystem::Simulation);
     let start = crate::light::start();
     if start.is_some() { crate::light::simulation(); }
+    let _held = crate::frame_cost::start();
     match frame_start_running() {
         mode @ (FrameStart::AntiLag | FrameStart::GpuTimed | FrameStart::GpuWait) => {
             policy().gpu_input(frame, mode);

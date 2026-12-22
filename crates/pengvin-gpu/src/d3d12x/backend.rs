@@ -1432,7 +1432,7 @@ impl VkBackend {
         } else {
             submission
         };
-        let res = crate::vk::VkQueueHandle::deliver(self.ctx, &queue, submission, VK_NULL_HANDLE, graphics.then_some(false));
+        let res = queue_handle.deliver(self.ctx, &queue, submission, VK_NULL_HANDLE, graphics.then_some(false));
         if res == VK_SUCCESS {
             if let Some(query) = light {
                 crate::light::query(stage, query);

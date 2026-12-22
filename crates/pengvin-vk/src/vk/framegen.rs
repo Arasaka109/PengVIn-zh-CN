@@ -771,7 +771,7 @@ fn submit_locked(
     };
     let queue = queue(ctx);
     let q = queue.lock();
-    if super::anti_lag::pacer_active() && ctx.is_graphics_queue(queue.family(), queue.index()) {
+    if (super::anti_lag::pacer_active() || super::card_clock::on()) && ctx.is_graphics_queue(queue.family(), queue.index()) {
         return unsafe {
             super::frame_pacer::submit1(ctx, &q, count, submits.cast::<VkSubmitInfo>(), fence, submit)
         };

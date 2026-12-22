@@ -1,4 +1,4 @@
-use super::{constants, dlss::guides, words};
+use super::{constants, dlss::guides, raw::{Layer, SURFACE}, words};
 use crate::d3d12x::{backend, release_slots, sync, textures};
 use crate::host_rt::{
     self,
@@ -23,7 +23,7 @@ pub(crate) struct Light {
 pub(crate) enum Role {
     Rays(Part),
     Reflections,
-    RawReflections,
+    Raw(Layer),
     Light(Light),
     Shadows,
 }
@@ -47,17 +47,36 @@ impl Role {
     fn part(self) -> Part {
         match self {
             Self::Rays(part) => part,
-            Self::Reflections | Self::RawReflections => Part::Reflections,
+            Self::Reflections | Self::Raw(_) => Part::Reflections,
             Self::Light(_) => Part::Lighting,
             Self::Shadows => Part::Shadows,
         }
     }
+
+    fn slot(self) -> usize {
+        match self {
+            Self::Raw(Layer::Water) => 3,
+            Self::Raw(Layer::Glass) => 4,
+            role => role.part() as usize,
+        }
+    }
 }
+
+const SIGNALS: [(Part, &str); 5] = [
+    (Part::Reflections, "reflections"),
+    (Part::Lighting, "indirect light"),
+    (Part::Shadows, "distant shadows"),
+    (Part::Reflections, "water reflections"),
+    (Part::Reflections, "glass reflections"),
+];
 
 pub(super) struct Traced {
     pub light: Arc<NativeImage>,
     pub rays: Arc<NativeImage>,
     pub distance: Arc<NativeImage>,
+    pub surface: Arc<NativeImage>,
+    pub depth: Arc<NativeImage>,
+    pub scene: Option<[Arc<NativeImage>; 2]>,
     pub output: Arc<NativeImage>,
     pub exposure: u64,
 }
@@ -146,6 +165,7 @@ type Create = unsafe extern "C" fn(
     u32,
     u32,
     u32,
+    usize,
     &mut usize,
 ) -> *const c_char;
 type Plan = unsafe extern "C" fn(usize, &Frame, &mut u32) -> *const c_char;
@@ -189,7 +209,7 @@ impl Bridge {
         PROVIDER
             .set(Mutex::new(Provider {
                 bridge: self,
-                effects: Part::ALL.map(|part| Effect::new(part, api)),
+                effects: std::array::from_fn(|slot| Effect::new(slot, api)),
                 measured: None,
                 _tracking: guides::track(),
             }))
@@ -212,8 +232,8 @@ impl Drop for Context {
 
 struct Provider {
     bridge: Bridge,
-    effects: [Effect; 3],
-    measured: Option<[Tally; 3]>,
+    effects: [Effect; SIGNALS.len()],
+    measured: Option<[Tally; SIGNALS.len()]>,
     _tracking: guides::Tracking,
 }
 
@@ -230,6 +250,7 @@ struct Tally {
     traced: u64,
     seen: u64,
     filtered: u64,
+    restarted: u64,
 }
 
 impl Tally {
@@ -238,6 +259,7 @@ impl Tally {
             traced: self.traced - start.traced,
             seen: self.seen - start.seen,
             filtered: self.filtered - start.filtered,
+            restarted: self.restarted - start.restarted,
         }
     }
 
@@ -259,14 +281,16 @@ fn recent(last: &AtomicU64) -> bool {
     last != 0 && (crate::frame::current() + 1).saturating_sub(last) <= PATIENCE
 }
 
-static TRACED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
-static FILTERED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static TRACED: [AtomicU64; SIGNALS.len()] = [const { AtomicU64::new(0) }; SIGNALS.len()];
+static FILTERED: [AtomicU64; SIGNALS.len()] = [const { AtomicU64::new(0) }; SIGNALS.len()];
 static UNAVAILABLE: AtomicBool = AtomicBool::new(false);
 static SHORTFALL: Mutex<Option<String>> = Mutex::new(None);
 
 struct Effect {
     api: Result<Api, Refusal>,
     part: Part,
+    name: &'static str,
+    slot: usize,
     current: Option<Arc<Context>>,
     previous: Option<Camera>,
     tally: Tally,
@@ -274,14 +298,13 @@ struct Effect {
     refused: u64,
     why: Option<Refusal>,
     reported: Option<Refusal>,
+    restarts: Restarts,
 }
 
-fn named(part: Part) -> &'static str {
-    match part {
-        Part::Reflections => "reflections",
-        Part::Lighting => "indirect light",
-        Part::Shadows => "distant shadows",
-    }
+#[derive(Default)]
+struct Restarts {
+    unreported: u64,
+    quiet_until: u64,
 }
 
 pub fn unavailable() {
@@ -293,8 +316,9 @@ fn shown() -> Option<(&'static str, &'static str)> {
     if PROVIDER.get().is_none() {
         return UNAVAILABLE.load(Ordering::Relaxed).then_some(("Unavailable", ""));
     }
-    let traced = Part::ALL.map(|part| active(part) && recent(&TRACED[part as usize]));
-    let filtered = Part::ALL.map(|part| traced[part as usize] && recent(&FILTERED[part as usize]));
+    let live = |part: Part| (0..SIGNALS.len()).filter(move |&slot| SIGNALS[slot].0 == part && recent(&TRACED[slot]));
+    let traced = Part::ALL.map(|part| active(part) && live(part).next().is_some());
+    let filtered = Part::ALL.map(|part| traced[part as usize] && live(part).all(|slot| recent(&FILTERED[slot])));
     let state = match (traced, filtered) {
         ([false, false, false], _) => "Idle",
         (_, [false, false, false]) => "Unavailable",
@@ -325,13 +349,13 @@ pub fn end_measurement() -> Option<String> {
     let missed = match provider() {
         Some(mut state) => {
             let started = state.measured.take()?;
-            let tallies: [_; 3] = std::array::from_fn(|i| state.effects[i].tally.since(started[i]));
-            tracing::info!(reflections = ?tallies[0], lighting = ?tallies[1], shadows = ?tallies[2], "AMD Ray Regeneration: measured coverage");
+            let tallies: [_; SIGNALS.len()] = std::array::from_fn(|i| state.effects[i].tally.since(started[i]));
+            tracing::info!(reflections = ?tallies[0], lighting = ?tallies[1], shadows = ?tallies[2], water = ?tallies[3], glass = ?tallies[4], "AMD Ray Regeneration: measured coverage");
             let missed: Vec<_> = state.effects.iter().zip(tallies)
                 .filter(|(effect, tally)| active(effect.part) && tally.missed())
                 .map(|(effect, tally)| {
                     let why = effect.why.as_deref().unwrap_or("no reason recorded");
-                    format!("{} in {} of {} passes ({why})", named(effect.part), tally.filtered, tally.seen)
+                    format!("{} in {} of {} passes ({why})", effect.name, tally.filtered, tally.seen)
                 })
                 .collect();
             (!missed.is_empty()).then(|| format!("AMD Ray Regeneration filtered {}", missed.join(", ")))
@@ -349,29 +373,29 @@ pub fn shortfall() -> Option<String> {
 type Matrix = [[f32; 4]; 4];
 #[repr(C)]
 struct Frame {
-    inputs: [VkImageView; 7],
+    inputs: [VkImageView; 8],
     output: VkImageView,
     view: Matrix,
     projection: Matrix,
     camera_delta: [f32; 3],
     jitter: [f32; 2],
-    previous_z: [f32; 4],
+    previous: [[f32; 4]; 3],
     reset: u32,
     pattern: u32,
     exposure: u64,
 }
 
 const _: () = {
-    assert!(size_of::<Frame>() == 248);
-    assert!(std::mem::offset_of!(Frame, output) == 56);
-    assert!(std::mem::offset_of!(Frame, view) == 64);
-    assert!(std::mem::offset_of!(Frame, projection) == 128);
-    assert!(std::mem::offset_of!(Frame, camera_delta) == 192);
-    assert!(std::mem::offset_of!(Frame, jitter) == 204);
-    assert!(std::mem::offset_of!(Frame, previous_z) == 212);
-    assert!(std::mem::offset_of!(Frame, reset) == 228);
-    assert!(std::mem::offset_of!(Frame, pattern) == 232);
-    assert!(std::mem::offset_of!(Frame, exposure) == 240);
+    assert!(size_of::<Frame>() == 288);
+    assert!(std::mem::offset_of!(Frame, output) == 64);
+    assert!(std::mem::offset_of!(Frame, view) == 72);
+    assert!(std::mem::offset_of!(Frame, projection) == 136);
+    assert!(std::mem::offset_of!(Frame, camera_delta) == 200);
+    assert!(std::mem::offset_of!(Frame, jitter) == 212);
+    assert!(std::mem::offset_of!(Frame, previous) == 220);
+    assert!(std::mem::offset_of!(Frame, reset) == 268);
+    assert!(std::mem::offset_of!(Frame, pattern) == 272);
+    assert!(std::mem::offset_of!(Frame, exposure) == 280);
 };
 
 /// How far apart the frame counts of two consecutive passes may be. The count moves when the title starts a frame
@@ -379,6 +403,7 @@ const _: () = {
 /// the next after it has moved twice. Asking for exactly one apart threw the history away many times a second, and
 /// the indirect light jumped brighter with each reset and settled again over seconds.
 const FRAME_JITTER: u64 = 2;
+const QUIET: u64 = 600;
 
 /// Whether a pass at frame count `next` can take on the history of the pass at `last`.
 fn follows(last: u64, next: u64) -> bool {
@@ -387,11 +412,80 @@ fn follows(last: u64, next: u64) -> bool {
 
 struct Camera {
     number: u64,
-    basis: [[f32; 3]; 4],
+    position: Option<[f32; 3]>,
+    axes: [[f32; 3]; 3],
     scale: [f32; 2],
     near: f32,
     far: f32,
     jitter: [f32; 2],
+}
+
+#[derive(Clone, Copy)]
+struct Before {
+    axes: [[f32; 3]; 3],
+    scale: [f32; 2],
+    moved: [f32; 3],
+}
+
+const REPROJECTION: u64 = 0x1a0;
+
+impl Before {
+    fn read(view: u64) -> Option<Self> {
+        Self::decode(words(view + REPROJECTION)?.map(f32::from_bits))
+    }
+
+    fn decode(m: [f32; 16]) -> Option<Self> {
+        let column = |i: usize| ([m[i], m[i + 4], m[i + 8]], m[i + 12]);
+        let (forward, depth) = column(3);
+        let unit = dot(forward, forward);
+        let centred = |i| {
+            let (axis, shift) = column(i);
+            let skew = dot(axis, forward) / unit;
+            let axis: [f32; 3] = std::array::from_fn(|k| axis[k] - skew * forward[k]);
+            (axis, shift - skew * depth, dot(axis, axis))
+        };
+        let ((right, x, wide), (up, y, tall)) = (centred(0), centred(1));
+        let ahead = [
+            up[1] * right[2] - up[2] * right[1],
+            up[2] * right[0] - up[0] * right[2],
+            up[0] * right[1] - up[1] * right[0],
+        ];
+        let sound = m.iter().all(|v| v.is_finite())
+            && (unit - 1.0).abs() < 0.01
+            && wide > 0.0
+            && tall > 0.0
+            && dot(right, up).abs() < 0.01 * (wide * tall).sqrt()
+            && dot(ahead, forward) > 0.0;
+        sound.then(|| Self {
+            axes: [up.map(|v| v / tall.sqrt()), right.map(|v| v / wide.sqrt()), forward],
+            scale: [1.0 / wide.sqrt(), 1.0 / tall.sqrt()],
+            moved: std::array::from_fn(|k| forward[k] * depth + right[k] * x / wide + up[k] * y / tall),
+        })
+    }
+
+    fn tracked(last: &Camera, now: &Camera) -> Option<Self> {
+        let (from, to) = (last.position?, now.position?);
+        Some(Self { axes: last.axes, scale: last.scale, moved: std::array::from_fn(|k| to[k] - from[k]) })
+    }
+
+    fn follows(&self, last: &Camera) -> bool {
+        dot(self.axes[2], last.axes[2]) > 0.9998
+            && dot(self.axes[0], last.axes[0]) > 0.9998
+            && (0..2).all(|i| (self.scale[i] / last.scale[i] - 1.0).abs() < 0.01)
+    }
+
+    fn cut(&self, now: &Camera) -> Option<&'static str> {
+        let [up, _, forward] = now.axes;
+        if dot(self.moved, self.moved) > 400.0 {
+            Some("the camera jumped")
+        } else if dot(self.axes[2], forward) < 0.94 || dot(self.axes[0], up) < 0.94 {
+            Some("the camera turned away")
+        } else if (0..2).any(|i| (now.scale[i] / self.scale[i] - 1.0).abs() > 0.25) {
+            Some("the field of view jumped")
+        } else {
+            None
+        }
+    }
 }
 
 fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
@@ -405,10 +499,10 @@ fn bound(table: u32, slot: u64) -> Option<Arc<NativeImage>> {
     textures::from_slot(va, id)
 }
 
-fn image(table: u32, slot: u64, format: u32, size: [u32; 2], what: &str) -> Result<Arc<NativeImage>, Refusal> {
+fn image(table: u32, slot: u64, formats: &[u32], size: [u32; 2], what: &str) -> Result<Arc<NativeImage>, Refusal> {
     let native = bound(table, slot).ok_or_else(|| format!("its {what} is not bound"))?;
     let d = &native.desc;
-    if d.dxgi_format != format
+    if !formats.contains(&d.dxgi_format)
         || [d.width, d.height] != size
         || d.samples != 1
         || d.array_layers != 1
@@ -416,7 +510,7 @@ fn image(table: u32, slot: u64, format: u32, size: [u32; 2], what: &str) -> Resu
         || native.default_view == 0
         || native.effective_usage & VK_IMAGE_USAGE_SAMPLED_BIT == 0
     {
-        return Err(format!("its {what} is {}x{} in format {}, not {}x{} in format {format}", d.width, d.height, d.dxgi_format, size[0], size[1]).into());
+        return Err(format!("its {what} is {}x{} in format {}, not {}x{} in one of {formats:?}", d.width, d.height, d.dxgi_format, size[0], size[1]).into());
     }
     Ok(native)
 }
@@ -429,7 +523,8 @@ struct Inputs {
     signal: u32,
     size: [u32; 2],
     camera: Camera,
-    images: [Arc<NativeImage>; 7],
+    before: Option<Before>,
+    images: [Arc<NativeImage>; 8],
     output: VkImageView,
     written: Option<Arc<NativeImage>>,
     pattern: u32,
@@ -440,7 +535,8 @@ impl Inputs {
     fn read(global: u32, pass: u32, role: Role, traced: Option<Traced>) -> Result<Self, Refusal> {
         let (projection, view_slot) = match role {
             Role::Reflections => (1, 11),
-            Role::RawReflections => (1, 18),
+            Role::Raw(Layer::Opaque) => (1, 18),
+            Role::Raw(_) => (1, 12),
             Role::Light(light) => (0, light.view),
             Role::Shadows => (4, 12),
             Role::Rays(_) => return Err("it only traces".into()),
@@ -459,63 +555,84 @@ impl Inputs {
             return Err(format!("its projection is not one of a {}x{} view", cb[17], cb[18]).into());
         }
         let full = [w, h];
-        let size = if role == Role::RawReflections { full } else { [w / 2, h / 2] };
+        let size = if matches!(role, Role::Raw(_)) { full } else { [w / 2, h / 2] };
         let number = crate::frame::current();
         let (surface, velocity) = match role {
-            Role::Light(_) => (Some(image(global, 86, 20, full, "scene depth")?), None),
-            Role::Shadows => (None, Some(image(pass, 9, 34, full, "motion")?)),
-            _ => (Some(image(global, 56, 20, full, "scene depth")?), Some(image(global, 66, 34, full, "motion")?)),
+            Role::Raw(Layer::Water | Layer::Glass) => (None, None),
+            Role::Light(_) => (Some(image(global, 86, &[20], full, "scene depth")?), None),
+            Role::Shadows => (None, Some(image(pass, 9, &[34], full, "motion")?)),
+            _ => (Some(image(global, 56, &[20], full, "scene depth")?), Some(image(global, 66, &[34], full, "motion")?)),
         };
-        let [base, normal, specular, motion] = guides::lighting_materials(
-            number,
-            surface.as_ref().map(|s| s.image),
-            velocity.as_ref().map(|v| v.image),
-            full,
-        )
-        .ok_or("no materials were drawn with its depth and motion")?;
+        let materials = || {
+            guides::lighting_materials(
+                number,
+                surface.as_ref().map(|s| s.image),
+                velocity.as_ref().map(|v| v.image),
+                full,
+            )
+            .ok_or("no materials were drawn with its depth and motion")
+        };
         let mut pattern = 0;
         let mut exposure = 0;
         let mut written = None;
-        let images = match (role, surface) {
-            (Role::RawReflections, Some(depth)) => {
-                let Traced { light, rays, distance, output, exposure: scale } = traced.ok_or("its rays were not seen")?;
+        let images = match (role, &surface) {
+            (Role::Raw(layer), _) => {
+                let Traced { light, rays, distance, surface: facing, depth, scene, output, exposure: scale } = traced.ok_or("its rays were not seen")?;
                 if [light.desc.width, light.desc.height] != full {
                     return Err(format!("its rays are {}x{}, not {}x{}", light.desc.width, light.desc.height, full[0], full[1]).into());
                 }
                 (exposure, written) = (scale, Some(output));
-                [rays, specular, depth, motion, normal, distance, light]
+                match (layer, &surface) {
+                    (Layer::Glass, _) => {
+                        let [scene, motion] = scene.ok_or("the scene behind it was not seen")?;
+                        [rays, facing, scene, distance, light.clone(), motion, light.clone(), light]
+                    }
+                    (Layer::Opaque, Some(depth)) => {
+                        let [_, normal, specular, motion] = materials()?;
+                        [rays, specular, depth.clone(), motion, normal, distance, light, facing]
+                    }
+                    _ => [rays, facing, depth, distance, light.clone(), light.clone(), light.clone(), light],
+                }
             }
             (Role::Light(light), Some(depth)) => {
-                let radiance = match image(pass, light.radiance, 42, full, "light") {
-                    Err(_) if light.checkerboard => image(pass, light.radiance, 42, [w, h / 2], "light")?,
+                let [base, normal, specular, motion] = materials()?;
+                let radiance = match image(pass, light.radiance, &[42], full, "light") {
+                    Err(_) if light.checkerboard => image(pass, light.radiance, &[42], [w, h / 2], "light")?,
                     other => other?,
                 };
                 pattern = u32::from(light.checkerboard);
-                [radiance, specular, depth, motion, normal.clone(), base, normal]
+                [radiance, specular, depth.clone(), motion, normal.clone(), base, normal.clone(), normal]
             }
             (Role::Shadows, _) => {
+                let [base, normal, specular, motion] = materials()?;
                 pattern = frame_parity(global).ok_or("its frame constants are not bound")?;
-                let mask = image(pass, 10, 57, size, "mask")?;
-                let depth = image(pass, 7, 41, full, "depth")?;
-                [mask, specular, depth, motion, normal.clone(), base, normal]
+                let mask = image(pass, 10, &[57], size, "mask")?;
+                let depth = image(pass, 7, &[41], full, "depth")?;
+                [mask, specular, depth, motion, normal.clone(), base, normal.clone(), normal]
             }
-            _ => [
-                image(pass, 8, 26, size, "light")?,
-                image(pass, 2, 34, size, "hit distance")?,
-                image(pass, 7, 41, size, "depth")?,
-                motion,
-                normal,
-                specular,
-                image(pass, 4, 42, size, "rays")?,
-            ],
+            _ => {
+                let [_, normal, specular, motion] = materials()?;
+                let rays = image(pass, 4, &[42], size, "rays")?;
+                let facing = image(pass, 6, SURFACE, full, "reflecting surface")?;
+                [
+                    image(pass, 8, &[26], size, "light")?,
+                    image(pass, 2, &[34], size, "hit distance")?,
+                    image(pass, 7, &[41], size, "depth")?,
+                    motion,
+                    normal,
+                    specular,
+                    rays,
+                    facing,
+                ]
+            }
         };
         let output = written.as_ref().unwrap_or(&images[0]).typed_storage_view().map_err(|why| format!("its output cannot be written: {why}"))?;
-        let view = constants(pass, view_slot).and_then(words::<12>).ok_or("its view is not bound")?.map(f32::from_bits);
+        let viewport = constants(pass, view_slot).ok_or("its view is not bound")?;
+        let view = words::<12>(viewport).ok_or("its view is not bound")?.map(f32::from_bits);
         let right = [view[0], view[4], view[8]];
         let up = [view[1], view[5], view[9]];
         let forward = [-view[2], -view[6], -view[10]];
-        let position = crate::frame::camera().ok_or("the camera is not known yet")?;
-        if !position.iter().chain(view.iter()).all(|v| v.is_finite()) {
+        if !view.iter().all(|v| v.is_finite()) {
             return Err("its view is not finite".into());
         }
         let ray = [cb[6], cb[9], cb[12]];
@@ -528,16 +645,21 @@ impl Inputs {
         }
         let camera = Camera {
             number,
-            basis: [position, up, right, forward],
+            position: crate::frame::camera().filter(|p| p.iter().all(|v| v.is_finite())),
+            axes: [up, right, forward],
             scale: [cb[0], cb[1]],
             near: cb[13],
             far: cb[14],
             jitter,
         };
         Ok(Self {
-            signal: if role == Role::RawReflections { RAYS } else { role.part() as u32 },
+            signal: match role {
+                Role::Raw(layer) => RAYS + layer as u32,
+                role => role.part() as u32,
+            },
             size,
             camera,
+            before: Before::read(viewport),
             images,
             output,
             written,
@@ -546,15 +668,29 @@ impl Inputs {
         })
     }
 
-    fn frame(&self, last: Option<&Camera>) -> Option<Frame> {
-        let curr = &self.camera;
-        let [position, up, right, forward] = curr.basis;
-        let view = dlssg::invert(&dlssg::view_to_world(&curr.basis, [0.0; 3]))?;
+    fn history(&self, last: Option<&Camera>) -> Result<Before, &'static str> {
+        let now = &self.camera;
+        let last = last.ok_or("nothing was filtered before")?;
+        if !follows(last.number, now.number) {
+            return Err("frames were missed");
+        }
+        let before = self
+            .before
+            .filter(|before| before.follows(last))
+            .or_else(|| Before::tracked(last, now))
+            .ok_or("the last camera is not known")?;
+        before.cut(now).map_or(Ok(before), Err)
+    }
+
+    fn frame(&self, last: Option<&Camera>) -> Option<(Frame, Option<&'static str>)> {
+        let now = &self.camera;
+        let [up, right, forward] = now.axes;
+        let view = dlssg::invert(&dlssg::view_to_world(&[[0.0; 3], up, right, forward], [0.0; 3]))?;
         let projection = dlssg::view_to_clip(
-            2.0 * curr.scale[1].atan(),
-            curr.scale[0] / curr.scale[1],
-            curr.near,
-            curr.far,
+            2.0 * now.scale[1].atan(),
+            now.scale[0] / now.scale[1],
+            now.near,
+            now.far,
             true,
             false,
         );
@@ -566,20 +702,15 @@ impl Inputs {
         {
             return None;
         }
-        let last = last.filter(|p| {
-            let delta = std::array::from_fn(|i| p.basis[0][i] - position[i]);
-            follows(p.number, curr.number)
-                && (curr.near / p.near - 1.0).abs() < 0.01
-                && (curr.far / p.far - 1.0).abs() < 0.01
-                && dot(delta, delta) < 25.0
-                && dot(p.basis[3], forward) > 0.94
-                && dot(p.basis[1], up) > 0.94
-                && (0..2).all(|i| (curr.scale[i] / p.scale[i] - 1.0).abs() < 0.05)
-        });
-        let prev = last.unwrap_or(curr);
-        let delta = std::array::from_fn(|i| prev.basis[0][i] - position[i]);
-        let z = prev.basis[3];
-        Some(Frame {
+        let (before, lost) = match self.history(last) {
+            Ok(before) => (before, None),
+            Err(why) => (Before { axes: now.axes, scale: now.scale, moved: [0.0; 3] }, Some(why)),
+        };
+        let row = |axis: [f32; 3], scale: f32| {
+            [dot(right, axis), dot(up, axis), dot(forward, axis), dot(before.moved, axis)].map(|v| v / scale)
+        };
+        let [above, aside, ahead] = before.axes;
+        let frame = Frame {
             inputs: self
                 .images
                 .each_ref()
@@ -587,13 +718,14 @@ impl Inputs {
             output: self.output,
             view,
             projection,
-            camera_delta: delta,
-            jitter: curr.jitter,
-            previous_z: [dot(right, z), dot(up, z), dot(forward, z), -dot(delta, z)],
-            reset: u32::from(last.is_none()),
+            camera_delta: before.moved.map(|v| -v),
+            jitter: now.jitter,
+            previous: [row(aside, before.scale[0]), row(above, before.scale[1]), row(ahead, 1.0)],
+            reset: u32::from(lost.is_some()),
             pattern: self.pattern,
             exposure: self.exposure,
-        })
+        };
+        Some((frame, lost))
     }
 }
 
@@ -606,10 +738,13 @@ fn check(error: *const c_char) -> Result<(), Refusal> {
 }
 
 impl Effect {
-    fn new(part: Part, api: Api) -> Self {
+    fn new(slot: usize, api: Api) -> Self {
+        let (part, name) = SIGNALS[slot];
         Self {
             api: Ok(api),
             part,
+            name,
+            slot,
             current: None,
             previous: None,
             tally: Tally::default(),
@@ -617,15 +752,26 @@ impl Effect {
             refused: 0,
             why: None,
             reported: None,
+            restarts: Restarts::default(),
+        }
+    }
+
+    fn restart(&mut self, why: &'static str) {
+        self.tally.restarted += 1;
+        self.restarts.unreported += 1;
+        let now = crate::frame::current();
+        if now >= self.restarts.quiet_until {
+            tracing::info!(part = self.name, why, times = self.restarts.unreported, "AMD Ray Regeneration started over");
+            self.restarts = Restarts { unreported: 0, quiet_until: now + QUIET };
         }
     }
 
     fn settle(&mut self, result: Result<(), Refusal>) {
-        let part = named(self.part);
+        let part = self.name;
         match result {
             Ok(()) => {
                 self.tally.filtered += 1;
-                stamp(&FILTERED[self.part as usize]);
+                stamp(&FILTERED[self.slot]);
                 self.refused = 0;
                 if self.reported.take().is_some() {
                     tracing::info!(part, "AMD Ray Regeneration filters this signal again");
@@ -649,7 +795,7 @@ impl Effect {
     }
 
     fn trace(&mut self) {
-        if !stamp(&TRACED[self.part as usize]) {
+        if !stamp(&TRACED[self.slot]) {
             return;
         }
         self.tally.traced += 1;
@@ -669,10 +815,11 @@ impl Effect {
         bridge: &Bridge,
         cmd: VkCommandBuffer,
         input: Inputs,
+        sibling: Option<Arc<Context>>,
         retrace: impl FnOnce(),
     ) -> Result<(), Refusal> {
         let api = self.api.as_ref().map_err(Clone::clone)?;
-        let part = self.part;
+        let part = self.name;
         let ctx = backend::get().ok_or("Vulkan device unavailable")?.ctx;
         let e = &ctx.extensions;
         let matrices = e.fp8_cooperative_matrix && e.dlss_matrix;
@@ -687,7 +834,7 @@ impl Effect {
         let Inputs { size, signal, .. } = input;
         if self.current.as_ref().is_none_or(|c| c.size != size || c.signal != signal) {
             let mut handle = 0;
-            tracing::info!(?size, ?part, matrices, "AMD Ray Regeneration: creating context");
+            tracing::info!(?size, part, matrices, "AMD Ray Regeneration: creating context");
             let created = check(unsafe {
                 (bridge.create)(
                     ctx.physical_device,
@@ -697,6 +844,7 @@ impl Effect {
                     size[1],
                     signal,
                     u32::from(matrices),
+                    sibling.map_or(0, |context| context.handle),
                     &mut handle,
                 )
             });
@@ -707,7 +855,10 @@ impl Effect {
             self.current = Some(Arc::new(Context { handle, destroy: bridge.destroy, signal, size }));
             self.previous = None;
         }
-        let frame = input.frame(self.previous.as_ref()).ok_or("its camera cannot be inverted")?;
+        let (frame, lost) = input.frame(self.previous.as_ref()).ok_or("its camera cannot be inverted")?;
+        if let Some(why) = lost.filter(|_| self.previous.is_some()) {
+            self.restart(why);
+        }
         let context = self.current.as_ref().ok_or("Missing denoiser context")?;
         let mut passes = 0;
         if let Err(why) = check(unsafe { (bridge.plan)(context.handle, &frame, &mut passes) }) {
@@ -717,7 +868,7 @@ impl Effect {
         retrace();
         unsafe { (bridge.record)(context.handle, cmd, &frame) };
         if self.previous.is_none() {
-            tracing::info!(?size, ?part, passes, "AMD Ray Regeneration active");
+            tracing::info!(?size, part, passes, "AMD Ray Regeneration active");
         }
         sync::hold(cmd, (Arc::clone(context), input.images, input.written));
         self.previous = Some(input.camera);
@@ -732,11 +883,11 @@ fn capture_hit(cmd: VkCommandBuffer, global: u32, pass: u32) -> Option<()> {
         return None;
     }
     let half = full.map(|d| d / 2);
-    let motion = image(global, 66, 34, full, "motion").ok()?;
+    let motion = image(global, 66, &[34], full, "motion").ok()?;
     let inputs = [
-        image(pass, 2, 34, half, "hit distance").ok()?,
-        image(pass, 4, 42, half, "rays").ok()?,
-        image(pass, 7, 41, half, "depth").ok()?,
+        image(pass, 2, &[34], half, "hit distance").ok()?,
+        image(pass, 4, &[42], half, "rays").ok()?,
+        image(pass, 7, &[41], half, "depth").ok()?,
     ];
     guides::capture_hit(cmd, motion.image, full, inputs)
 }
@@ -745,8 +896,8 @@ pub(super) fn rebuilds() -> bool {
     provider().is_some_and(|state| state.effects[Part::Reflections as usize].api.is_ok())
 }
 
-pub(super) fn rebuild(cmd: VkCommandBuffer, global: u32, pass: u32, traced: impl FnOnce() -> Result<Traced, &'static str>) -> bool {
-    filter(cmd, Role::RawReflections, Ok(None::<fn()>), || Inputs::read(global, pass, Role::RawReflections, Some(traced()?)))
+pub(super) fn rebuild(cmd: VkCommandBuffer, global: u32, pass: u32, layer: Layer, traced: impl FnOnce() -> Result<Traced, String>) -> bool {
+    filter(cmd, Role::Raw(layer), Ok(None::<fn()>), || Inputs::read(global, pass, Role::Raw(layer), Some(traced()?)))
 }
 
 pub(crate) fn traced(part: Part) {
@@ -767,13 +918,15 @@ fn filter(cmd: VkCommandBuffer, role: Role, retrace: Result<Option<impl FnOnce()
         return false;
     };
     let Provider { bridge, effects, .. } = &mut *state;
-    let effect = &mut effects[role.part() as usize];
-    if role == Role::Shadows {
+    let slot = role.slot();
+    let sibling = effects.iter().enumerate().filter(|&(at, _)| at != slot).find_map(|(_, effect)| effect.current.clone().filter(|c| c.signal >= RAYS));
+    let effect = &mut effects[slot];
+    if matches!(role, Role::Shadows | Role::Raw(Layer::Water | Layer::Glass)) {
         effect.trace();
     }
     effect.resolve();
     let result = retrace.map_err(Refusal::from).and_then(|retrace| {
-        effect.record(bridge, cmd, read()?, || {
+        effect.record(bridge, cmd, read()?, sibling, || {
             if let Some(retrace) = retrace {
                 retrace();
             }

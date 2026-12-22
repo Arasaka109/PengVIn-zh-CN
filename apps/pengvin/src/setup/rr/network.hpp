@@ -15,33 +15,36 @@ struct Layer {
     Kind kind;
     u32 inputs, outputs, mixed, base, map, skip;
     bool residual;
+    u32 rows;
+
+    u32 level() const { return inputs == 16 ? 0 : inputs == 32 ? 1 : inputs == 48 ? 2 : inputs == 64 ? 3 : 4; }
 };
 
 inline constexpr Layer layers[] = {
-    {0x81a472e3111691bb, Block, 16, 16, 16, 0, 62, 0, false},
-    {0x211ff2da13bf224b, Block, 16, 16, 16, 7424, 63, 0, true},
-    {0x2d00cf7e3f1b6d27, Block, 16, 16, 16, 14848, 64, 0, true},
-    {0xb0fe05bceabc09d8, Block, 16, 16, 16, 22272, 65, 0, true},
-    {0xcbf48d16c2570dc0, Shrink, 16, 32, 0, 29696, 66, 0, false},
-    {0xdb611de9c05874ad, Block, 32, 32, 16, 33792, 67, 0, true},
-    {0xf6cc3770c0459f24, Shrink, 32, 48, 0, 47360, 68, 0, false},
-    {0x6e016c3fe0b2a15d, Block, 48, 48, 16, 56576, 69, 0, true},
-    {0xd79d1cd70bfa9c45, Shrink, 48, 64, 0, 78336, 70, 0, false},
-    {0x9adfca10bf16fd71, Block, 64, 64, 32, 94720, 71, 0, true},
-    {0x22f4415cdb2860d1, Shrink, 64, 128, 0, 134656, 72, 0, false},
-    {0x83852f22bcee1696, Block, 128, 128, 32, 175616, 73, 0, true},
-    {0x6c2980a769c6868a, Block, 128, 128, 32, 276992, 74, 0, true},
-    {0x3426e3adc5a92125, Block, 128, 128, 32, 378368, 75, 0, true},
-    {0x1e412c469470fce7, Block, 128, 128, 32, 479744, 76, 0, true},
-    {0x797a2eea3d46abfe, Block, 128, 128, 32, 581120, 77, 73, true},
-    {0x96360d95bc407f2f, Grow, 128, 64, 0, 682496, 78, 0, false},
-    {0x39ee6035ba69eb88, Block, 64, 64, 16, 719360, 79, 71, true},
-    {0x46fe8f20ce3c271d, Grow, 64, 48, 0, 751360, 80, 0, false},
-    {0x5a4c012a5df04ab8, Block, 48, 48, 16, 766720, 81, 69, true},
-    {0x2ae39ea5183a9217, Grow, 48, 32, 0, 788480, 82, 0, false},
-    {0xd69d33b7abd9e320, Block, 32, 32, 16, 796672, 83, 67, true},
-    {0x6b1afe8c63d214fa, Grow, 32, 16, 0, 810240, 84, 0, false},
-    {0x33a03260c72e3ceb, Block, 16, 16, 16, 813312, 85, 0, true},
+    {0x81a472e3111691bb, Block, 16, 16, 16, 0, 62, 0, false, 8},
+    {0x211ff2da13bf224b, Block, 16, 16, 16, 7424, 63, 0, true, 8},
+    {0x2d00cf7e3f1b6d27, Block, 16, 16, 16, 14848, 64, 0, true, 8},
+    {0xb0fe05bceabc09d8, Block, 16, 16, 16, 22272, 65, 0, true, 8},
+    {0xcbf48d16c2570dc0, Shrink, 16, 32, 0, 29696, 66, 0, false, 8},
+    {0xdb611de9c05874ad, Block, 32, 32, 16, 33792, 67, 0, true, 8},
+    {0xf6cc3770c0459f24, Shrink, 32, 48, 0, 47360, 68, 0, false, 8},
+    {0x6e016c3fe0b2a15d, Block, 48, 48, 16, 56576, 69, 0, true, 1},
+    {0xd79d1cd70bfa9c45, Shrink, 48, 64, 0, 78336, 70, 0, false, 2},
+    {0x9adfca10bf16fd71, Block, 64, 64, 32, 94720, 71, 0, true, 1},
+    {0x22f4415cdb2860d1, Shrink, 64, 128, 0, 134656, 72, 0, false, 2},
+    {0x83852f22bcee1696, Block, 128, 128, 32, 175616, 73, 0, true, 1},
+    {0x6c2980a769c6868a, Block, 128, 128, 32, 276992, 74, 0, true, 1},
+    {0x3426e3adc5a92125, Block, 128, 128, 32, 378368, 75, 0, true, 1},
+    {0x1e412c469470fce7, Block, 128, 128, 32, 479744, 76, 0, true, 1},
+    {0x797a2eea3d46abfe, Block, 128, 128, 32, 581120, 77, 73, true, 1},
+    {0x96360d95bc407f2f, Grow, 128, 64, 0, 682496, 78, 0, false, 1},
+    {0x39ee6035ba69eb88, Block, 64, 64, 16, 719360, 79, 71, true, 1},
+    {0x46fe8f20ce3c271d, Grow, 64, 48, 0, 751360, 80, 0, false, 1},
+    {0x5a4c012a5df04ab8, Block, 48, 48, 16, 766720, 81, 69, true, 1},
+    {0x2ae39ea5183a9217, Grow, 48, 32, 0, 788480, 82, 0, false, 1},
+    {0xd69d33b7abd9e320, Block, 32, 32, 16, 796672, 83, 67, true, 4},
+    {0x6b1afe8c63d214fa, Grow, 32, 16, 0, 810240, 84, 0, false, 1},
+    {0x33a03260c72e3ceb, Block, 16, 16, 16, 813312, 85, 0, true, 8},
 };
 
 inline const Layer *layer(const void *shader, size_t size) {

@@ -12,10 +12,15 @@ inline void WIN dispatch(List *list, u32 x, u32 y, u32 z) {
         return;
     }
     Dispatch job{pass, list->network, x, y, z};
+    job.layer = list->layer;
     for (u32 i = 0; i < pass->bindings.size(); ++i) {
         auto &binding = pass->bindings[i];
         auto slot = binding.index;
         if (binding.space == DXIL_SPV_RESOURCE_CLASS_SAMPLER) continue;
+        if (binding.mask) {
+            job.resources[binding.first] = device.mask;
+            continue;
+        }
         if (binding.space == DXIL_SPV_RESOURCE_CLASS_CBV) {
             if (binding.count != 1 || slot >= 2 || !list->constants[slot]) {
                 device.error = "Missing root constant buffer";
@@ -61,7 +66,13 @@ inline void WIN dispatch(List *list, u32 x, u32 y, u32 z) {
             }
         }
     }
-    device.create([&] { commands.dispatches.push_back(job); });
+    device.create([&] {
+        if (!list->state->code.empty()) {
+            list->state->finish(job.resources);
+            if (pass->gated) job.resources[pass->bindings.back().first] = device.mask;
+        }
+        commands.dispatches.push_back(job);
+    });
 }
 
 inline Methods listMethods() {
@@ -94,11 +105,16 @@ inline Methods listMethods() {
             l->device->error = "Unsupported initial texture";
             return;
         }
-        l->device->create([&] { l->commands.copies.push_back({src->resource, dst->resource, 0, 0, 8}); });
+        l->device->create([&] {
+            dst->resource->seeded = true;
+            l->commands.copies.push_back({src->resource, dst->resource, 0, 0, 8});
+        });
     });
     m.set(25, [] WIN(List *l, State *p) {
+        l->state = p;
         l->pass = p ? &p->pipeline : nullptr;
         l->network = p && p->network.layer ? &p->network : nullptr;
+        l->layer = p ? p->layer : nullptr;
     });
     m.set(26, [] WIN(List *, u32, const void *) {});
     m.set(28, [] WIN(List *, u32, const void *) {});
@@ -118,8 +134,8 @@ inline Methods listMethods() {
     return m;
 }
 
-inline Device::Device(VkPhysicalDevice gpu, VkDevice vk, bool matrices)
-    : vk(vk), matrices(matrices), list{nullptr, this} {
+inline Device::Device(VkPhysicalDevice gpu, VkDevice vk, bool matrices, bool sparse, std::shared_ptr<Pool> pool)
+    : vk(vk), matrices(matrices), pool(std::move(pool)), sparse(sparse), list{nullptr, this} {
     static const Methods deviceTable = deviceMethods();
     static const Methods commands = listMethods();
     methods = &deviceTable;

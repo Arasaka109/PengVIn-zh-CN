@@ -8,6 +8,13 @@ layout(binding = 3) uniform utexture2D rays;
 layout(binding = 4) uniform texture2D depth;
 layout(binding = 5, r11f_g11f_b10f) writeonly uniform image2D radiance;
 
+vec4 nearest(vec3 color) {
+    precise vec3 scaled = color * vec3(131073.0, 131073.0, 262145.0);
+    precise vec3 rest = scaled - color;
+    precise vec3 rounded = scaled - rest;
+    return vec4(rounded, 1.0);
+}
+
 void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
     ivec2 size = imageSize(radiance);
@@ -18,7 +25,7 @@ void main() {
     if (z == 0.0) return;
     vec3 source = texelFetch(noisy, p, 0).rgb;
     if (guide.z <= 0.18) {
-        imageStore(radiance, p, vec4(source, 1.0));
+        imageStore(radiance, p, nearest(source));
         return;
     }
     vec3 clean = texelFetch(filtered, p, 0).rgb;
@@ -35,5 +42,5 @@ void main() {
         high = max(high, sampleColor);
     }
     vec3 result = mix(source, clamp(clean, low, high), smoothstep(0.18, 0.52, guide.z));
-    imageStore(radiance, p, vec4(result, 1.0));
+    imageStore(radiance, p, nearest(result));
 }
