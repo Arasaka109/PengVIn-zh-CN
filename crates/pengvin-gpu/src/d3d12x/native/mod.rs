@@ -197,7 +197,6 @@ mod deferred_textured_alpha_clip_pixel;
 mod deferred_textured_terrain_normal_tint_mesh;
 mod fluid_projection;
 mod foliage;
-mod lighting_outputs_no_half;
 mod prop_foliage_deferred_mesh_gfx103;
 mod radix_scatter;
 mod ray_bin_offsets;
@@ -321,12 +320,6 @@ fn select_in(shaders: &'static [Shader], code: &[u8], opts: &ShaderOptions) -> O
 
 pub(super) fn select(code: &[u8], opts: &ShaderOptions) -> Option<Module> {
     select_in(SHADERS, code, opts)
-}
-
-pub(super) fn lighting_outputs(code: &[u8], opts: &ShaderOptions) -> Option<Module> {
-    let architecture = Architecture::of(&opts.target)?;
-    SHADERS.iter().filter(|shader| shader.explicit && shader.stage == ShaderStage::Compute)
-        .find_map(|shader| select_shader(shader, architecture, code, opts))
 }
 
 fn select_pair_in(

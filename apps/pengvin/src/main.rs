@@ -299,7 +299,10 @@ fn route_ended(end: &pengvin_runtime::route::End) {
         channel.send(&match end {
             #[cfg(feature = "frame-work")]
             End::Done if capture.is_err() => run::channel::Message::RouteLost { why: capture.unwrap_err() },
-            End::Done => run::channel::Message::RouteDone,
+            End::Done => match pengvin_gpu::external::rr::shortfall() {
+                Some(why) => run::channel::Message::RouteLost { why },
+                None => run::channel::Message::RouteDone,
+            },
             End::Lost(why) => run::channel::Message::RouteLost { why: why.clone() },
         });
     }

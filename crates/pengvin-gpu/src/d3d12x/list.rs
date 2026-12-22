@@ -3385,30 +3385,34 @@ impl CommandList {
         true
     }
 
-    fn lighting(&mut self, pso: &pipeline::PipelineState, part: crate::host_rt::parts::Part, call: DrawCall) -> bool {
-        use crate::external::rr;
+    fn regenerate(&mut self, pso: &pipeline::PipelineState, role: crate::external::rr::Role, call: DrawCall) -> bool {
+        use crate::external::rr::{self, Role};
+        if let Role::Rays(part) = role {
+            rr::traced(part);
+            return false;
+        }
         let Some(vk) = backend::get() else { return false };
-        let Some(held) = pso.lighting_bound() else { return false };
+        let trace = if role == Role::Shadows { pso.trace_bound().map(Some) } else { Ok(None) };
         self.end_rendering();
         self.title_work_outside();
         let cmd = self.cmd;
-        let global = self.compute_user[4];
-        let pass = self.compute_user[5];
-        let replaced = rr::record(cmd, global, pass, part, |lighting| {
-            self.compute_clobbered();
+        let [global, pass] = [self.compute_user[4], self.compute_user[5]];
+        let list = &mut *self;
+        let retrace = trace.map(|trace| trace.map(|held| move || {
+            list.compute_clobbered();
             held.bound.bind(vk, cmd);
             vk.descriptors.bind(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, vk.pipeline_layout);
-            self.push(vk, false, pso, None, None);
-            if let Some(descriptors) = lighting {
-                push_words(vk, cmd, 8 * 4, descriptors);
-            }
+            list.push(vk, false, pso, None, None);
             let programs = marks::enabled().then(|| held.bound.programs());
-            let root = programs.map(|_| compute_push_words_from(&self.cmd_pushed, None));
-            self.emit_call(vk, cmd, call, programs, root.as_ref());
-            self.kept.push(held);
-        });
-        if replaced { self.compute_clobbered(); }
-        replaced
+            let root = programs.map(|_| compute_push_words_from(&list.cmd_pushed, None));
+            list.emit_call(vk, cmd, call, programs, root.as_ref());
+            list.kept.push(held);
+        }));
+        let filtered = rr::record(cmd, global, pass, role, retrace);
+        if filtered {
+            self.compute_clobbered();
+        }
+        filtered && role == Role::Shadows
     }
 
     fn dispatch(&mut self, threads: Option<[u32; 3]>, call: DrawCall) {
@@ -3432,9 +3436,9 @@ impl CommandList {
         let empty = matches!(call, DrawCall::Dispatch(groups) if groups.contains(&0))
             || matches!(call, DrawCall::DispatchIndirect { count: 0, .. });
         if !empty && threads.is_none()
-            && let Some(part) = pso.lighting_part
-            && crate::external::rr::lighting_part_active(part)
-            && self.lighting(pso, part, call)
+            && let Some(role) = pso.regeneration
+            && crate::external::rr::wants(role)
+            && self.regenerate(pso, role, call)
         {
             return;
         }
@@ -3459,15 +3463,6 @@ impl CommandList {
         {
             self.compute_clobbered();
             return;
-        }
-        if special
-            && c2_program == crate::external::rr::REFLECTIONS
-            && crate::external::rr::record(self.cmd, self.compute_user[4], self.compute_user[5], crate::host_rt::parts::Part::Reflections, |_| {})
-        {
-            self.compute.bound = None;
-            self.cmd_pushed_bytes = 0;
-            self.cmd_pushed_pso = 0;
-            self.dirty_stages.mark_all();
         }
         if !same || self.compute.bound.is_none() {
             let id = held.bound.id();

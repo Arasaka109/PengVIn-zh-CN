@@ -769,7 +769,7 @@ struct ComputeTemplate {
     program: Arc<CompactCompute>,
     plain: ObjectCell,
     counted: ObjectCell,
-    lighting: ObjectCell,
+    trace: Arc<TraceCell>,
 }
 
 impl ComputeTemplate {
@@ -779,13 +779,19 @@ impl ComputeTemplate {
             tables: Arc::default(),
             plain: ObjectCell::empty(),
             counted: ObjectCell::empty(),
-            lighting: ObjectCell::empty(),
+            trace: Arc::default(),
         }
     }
 
     fn cell(&self, counted: bool) -> &ObjectCell {
         if counted { &self.counted } else { &self.plain }
     }
+}
+
+#[derive(Default)]
+struct TraceCell {
+    asked: AtomicBool,
+    bound: OnceLock<Option<Arc<Binding>>>,
 }
 
 struct GraphicsTemplate {
@@ -887,7 +893,7 @@ pub(crate) struct PipelineState {
     pub mesh: bool,
     pub wave32: bool,
     pub depth_bounds: bool,
-    pub lighting_part: Option<crate::host_rt::parts::Part>,
+    pub regeneration: Option<crate::external::rr::Role>,
     derived_parts: Option<u8>,
     depth_flags: u8,
     mesh_batch_depth: bool,
@@ -1026,25 +1032,20 @@ impl PipelineState {
         (ids, self.source.as_ref().map(|o| o.id))
     }
 
-    pub(super) fn lighting_bound(&self) -> Option<Arc<Binding>> {
-        let c = self.compute_template()?;
-        c.lighting.get_or_make(|| {
-            let vk = backend::get()?;
-            let id = c.program.code.program_id();
-            let mut code = c.program.patched();
-            let distant = id == crate::external::rr::DISTANT_SHADOWS;
-            if distant {
-                crate::external::rr::trace_only(code.to_mut())?;
-            }
-            let mut recipe = Recipe::resolve(code, c.program.stage, compute_options(&c.program, false));
-            if !distant {
-                recipe.program = Program::Native(super::native::lighting_outputs(&recipe.code, &recipe.options)?);
-            }
-            let maker = ComputeMaker { vk, refused_code: Cell::new(false) };
-            let stage = try_compute(&maker, &recipe, &mut |_| {}).ok()?;
-            let bound = Bound::compute(stage.object).ok()?.of_programs([id, 0, 0, 0]);
-            Some(Binding::new_compute(bound))
-        })
+    pub(super) fn trace_bound(&self) -> Result<Arc<Binding>, &'static str> {
+        let c = self.compute_template().ok_or("it is not a compute program")?;
+        if !c.trace.asked.swap(true, Ordering::Relaxed) {
+            let (program, trace) = (Arc::clone(&c.program), Arc::clone(&c.trace));
+            super::compiler::specialize(move || {
+                let bound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| trace_binding(&program))).ok().flatten();
+                let _ = trace.bound.set(bound);
+            });
+        }
+        match c.trace.bound.get() {
+            Some(Some(bound)) => Ok(Arc::clone(bound)),
+            Some(None) => Err("its trace is not one that can leave the filtering out"),
+            None => Err("its trace is still compiling"),
+        }
     }
 
     fn first_compute(&self, c: &ComputeTemplate, counted: bool) {
@@ -1172,7 +1173,7 @@ impl PipelineState {
             draw_offsets: [0; 2],
             strip_cut: 0,
             root_flags: None,
-            lighting_part: None,
+            regeneration: None,
             compute: false,
             mesh: false,
             wave32: false,
@@ -2306,6 +2307,18 @@ fn use_merged(
     Some(bound)
 }
 
+fn trace_binding(cs: &CompactCompute) -> Option<Arc<Binding>> {
+    let vk = backend::get()?;
+    let id = cs.code.program_id();
+    let mut code = cs.patched();
+    crate::external::rr::trace_only(code.to_mut())?;
+    let stage = Recipe::resolve(code, cs.stage, compute_options(cs, false)).make(vk, &mut |_| {}).ok()?;
+    if let Err(why) = store_objects(vk, std::slice::from_ref(&stage)) {
+        tracing::warn!(%why, "the unfiltered distant shadow trace could not be saved");
+    }
+    Some(Binding::new_compute(Bound::compute(stage.object).ok()?.of_programs([id, 0, 0, 0])))
+}
+
 fn use_compute(cs: &CompactCompute, counted: bool) -> Option<Bound> {
     let vk = backend::get()?;
     let mut recipe = Recipe::compute(cs, counted);
@@ -2691,17 +2704,21 @@ fn build_compute_pso(mut cs: NativeProgram, compact: bool) -> PipelineState {
     };
     let wave32 = !cs.wave64;
     let program = Arc::new(cs.map_code(|code| CodeBlob::new(code, compact)));
-    let lighting_part = crate::external::rr::lighting_part_for_program(program.code.program_id());
-    PipelineState {
+    let regeneration = crate::external::rr::Role::of(super::pro_shadows::shipped_id(program.code.program_id()));
+    let state = PipelineState {
         dispatch: Some(DispatchArgs {
             threads,
             user: StageUser { kind: StageKind::Compute, sgprs },
         }),
-        lighting_part,
+        regeneration,
         compute: true,
         wave32,
         ..PipelineState::new(&PIPELINE_FUNCTIONS, PipelineKind::Compute(ComputeTemplate::new(program)))
+    };
+    if regeneration == Some(crate::external::rr::Role::Shadows) && crate::external::rr::installed() {
+        let _ = state.trace_bound();
     }
+    state
 }
 
 fn output_kinds(targets: &Targets, written: u8) -> [u8; 8] {

@@ -2,13 +2,44 @@
 #extension GL_EXT_samplerless_texture_functions : require
 #extension GL_GOOGLE_include_directive : require
 #include "light.glsl"
-layout(local_size_x = 8, local_size_y = 8) in;
-layout(binding = 11, rgba16f) writeonly uniform image2D noisy;
-void storeSignal(ivec2 p, ivec2 q);
-const int sampleStride = 4;
 #include "surface.glsl"
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 5) uniform texture2D base;
+layout(binding = 10, rgba16f) writeonly uniform image2D albedo;
+layout(binding = 11, rgba16f) writeonly uniform image2D noisy;
 
-void storeSignal(ivec2 p, ivec2 q) {
-    vec3 color = unpackLight(texelFetch(radiance, q, 0).x);
-    imageStore(noisy, p, vec4(color, 65504.0));
+const int REACH = 2;
+
+vec3 lightAt(ivec2 q) {
+    return unpackLight(texelFetch(signal, pattern == 1u ? ivec2(q.x, q.y >> 1) : q, 0).x);
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, imageSize(noisy)))) return;
+    ivec2 size = textureSize(depth, 0);
+    vec2 invSize = 1.0 / vec2(size);
+    ivec2 q = p * 4;
+    storeSurface(p, q, invSize);
+    imageStore(albedo, p, texelFetch(base, q, 0));
+
+    Point own = surfaceAt(q, invSize);
+    vec3 total = lightAt(q);
+    float mass = 1.0;
+    if (own.inverseDepth > 0.0) {
+        for (int y = -REACH; y <= REACH; ++y) {
+            for (int x = -REACH; x <= REACH; ++x) {
+                ivec2 at = q + ivec2(x, y);
+                if ((x == 0 && y == 0) || any(lessThan(at, ivec2(0))) || any(greaterThanEqual(at, size))) continue;
+                if (pattern == 1u && ((x ^ y) & 1) != 0) continue;
+                Point other = surfaceAt(at, invSize);
+                if (!sameSurface(own, other.inverseDepth, other.ray)) continue;
+                float weight = (abs(x) == REACH ? 0.5 : 1.0) * (abs(y) == REACH ? 0.5 : 1.0)
+                    * smoothstep(0.95, 1.0, dot(own.normal, other.normal));
+                total += lightAt(at) * weight;
+                mass += weight;
+            }
+        }
+    }
+    imageStore(noisy, p, vec4(total / mass, 65504.0));
 }

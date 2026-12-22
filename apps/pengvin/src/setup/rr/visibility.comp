@@ -1,19 +1,46 @@
 #version 450
 #extension GL_EXT_samplerless_texture_functions : require
+#extension GL_GOOGLE_include_directive : require
+#include "geometry.glsl"
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(binding = 0) uniform texture2D filtered;
 layout(binding = 1) uniform texture2D noisy;
+layout(binding = 2) uniform texture2D normals;
+layout(binding = 3) uniform texture2D linearDepth;
 layout(binding = 4, r16ui) uniform uimage2D shadow;
+
+const int REACH = 2;
+const float SPREAD = 1.0;
 
 void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
-    if (any(greaterThanEqual(p, imageSize(shadow)))) return;
+    ivec2 size = imageSize(shadow);
+    if (any(greaterThanEqual(p, size))) return;
     uint mask = imageLoad(shadow, p).r;
-    if ((mask & 0xf00u) == 0u) return;
+    float z = texelFetch(linearDepth, p, 0).x;
+    if ((mask & 0xf00u) == 0u || z <= 0.0) return;
     float source = texelFetch(noisy, p, 0).r;
     float clean = texelFetch(filtered, p, 0).r;
     if (isnan(clean) || isinf(clean)) return;
-    float light = clamp(clean, max(0.0, source - 0.2), min(1.0, source + 0.2));
+    vec2 invSize = 1.0 / vec2(size);
+    Point own = Point(1.0 / z, viewRay((vec2(p) + 0.5) * invSize), direction(texelFetch(normals, p, 0).xy));
+    float sum = source, squares = source * source, count = 1.0;
+    for (int y = -REACH; y <= REACH; ++y) {
+        for (int x = -REACH; x <= REACH; ++x) {
+            ivec2 q = p + ivec2(x, y);
+            if ((x == 0 && y == 0) || any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, size))) continue;
+            if ((imageLoad(shadow, q).r & 0xf00u) == 0u) continue;
+            float other = texelFetch(linearDepth, q, 0).x;
+            if (other <= 0.0 || !sameSurface(own, 1.0 / other, viewRay((vec2(q) + 0.5) * invSize))) continue;
+            float value = texelFetch(noisy, q, 0).r;
+            sum += value;
+            squares += value * value;
+            count += 1.0;
+        }
+    }
+    float mean = sum / count;
+    float spread = SPREAD * sqrt(max(squares / count - mean * mean, 0.0));
+    float light = clamp(clean, max(mean - spread, 0.0), min(mean + spread, 1.0));
     uint encoded = uint(round(sqrt(light) * 255.0));
     imageStore(shadow, p, uvec4((mask & 0xff00u) | encoded));
 }

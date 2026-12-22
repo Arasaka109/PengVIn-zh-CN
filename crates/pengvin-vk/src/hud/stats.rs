@@ -61,6 +61,7 @@ impl Sampler {
         }
         let appearance = super::appearance();
         stats.ray_tracing = appearance.ray_tracing;
+        stats.ray_regeneration = super::RAY_REGENERATION.get().and_then(|state| state());
         stats.build = appearance.build;
         stats.upscaler = upscaling(crate::upscaler::runs(), crate::d3d12x::discard_zero::sizes());
         stats.frame_generation = crate::upscaler::frame_generation().map(|runs| (runs.name, runs.note));

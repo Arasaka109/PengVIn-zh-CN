@@ -1,0 +1,44 @@
+layout(push_constant) uniform Constants {
+    vec4 projection;
+    vec4 previousZ;
+    vec4 right;
+    vec4 up;
+    vec4 forward;
+    uint pattern;
+};
+
+vec2 octahedron(vec4 material) {
+    uvec3 bytes = uvec3(round(material.gba * 255.0));
+    uint bits = bytes.x | (bytes.y << 8) | (bytes.z << 16);
+    return vec2(bits & 4095u, bits >> 12) / 4095.0;
+}
+
+vec3 direction(vec2 octahedral) {
+    vec2 xy = octahedral * 2.0 - 1.0;
+    vec3 n = vec3(xy, 1.0 - abs(xy.x) - abs(xy.y));
+    n.xy += mix(vec2(1.0), vec2(-1.0), greaterThanEqual(xy, vec2(0.0))) * max(-n.z, 0.0);
+    return normalize(n);
+}
+
+float inverseZ(float deviceDepth) {
+    return (deviceDepth - projection.z) / projection.w;
+}
+
+vec3 viewRay(vec2 uv) {
+    vec2 clip = (uv * 2.0 - 1.0) * vec2(1.0, -1.0);
+    return clip.x * right.xyz + clip.y * up.xyz + forward.xyz;
+}
+
+struct Point {
+    float inverseDepth;
+    vec3 ray;
+    vec3 normal;
+};
+
+bool sameSurface(Point a, float inverseDepth, vec3 ray) {
+    if (inverseDepth <= 0.0) return false;
+    float reach = 0.02 * a.inverseDepth;
+    if (abs(a.inverseDepth - inverseDepth) <= reach) return true;
+    float own = dot(a.normal, a.ray), other = dot(a.normal, ray);
+    return own * other > 0.0 && abs(a.inverseDepth * other - inverseDepth * own) <= reach * abs(other);
+}

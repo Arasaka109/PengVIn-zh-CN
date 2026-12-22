@@ -50,6 +50,7 @@ pub(crate) struct Stats {
     pub frame_generation: Option<(String, String)>,
     /// `display.ray_tracing` as it is now, "On", "Minimal" or "Custom", and Custom's traced parts.
     pub ray_tracing: (&'static str, &'static str),
+    pub ray_regeneration: Option<(&'static str, &'static str)>,
     /// The build's short revision.
     pub build: &'static str,
 }
@@ -410,6 +411,9 @@ pub(crate) fn lay_out(level: Level, atlas: &'static Atlas, times: &Times, stats:
             }
             if !stats.ray_tracing.0.is_empty() {
                 line(&mut c, "Ray tracing", stats.ray_tracing.0, stats.ray_tracing.1);
+            }
+            if let Some((state, parts)) = stats.ray_regeneration {
+                line(&mut c, "Ray regen", state, parts);
             }
             if !stats.build.is_empty() {
                 line(&mut c, "Build", stats.build, "");

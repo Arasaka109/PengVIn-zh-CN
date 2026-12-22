@@ -118,6 +118,7 @@ rows! {
             "display.dlss_preset" Both Live,
             "display.ray_reconstruction" Both NextLaunch,
             "display.ray_regeneration" Launcher NextLaunch,
+            "display.full_reflections" Launcher NextLaunch,
             "display.anti_aliasing" Both Live,
         ],
         "Neural rendering": [

@@ -478,7 +478,7 @@ impl Upscaler {
             && let Some(mut guides) = guides::take(u, frame, &raw)
         {
             raw.reset = (frame.reset || self.previous != Some(rr.active)).into();
-            if super::raw::word() != 0
+            if super::raw::reconstructs()
                 && let Err(why) = guides.merge(u, frame)
             {
                 static REFUSED: std::sync::Once = std::sync::Once::new();

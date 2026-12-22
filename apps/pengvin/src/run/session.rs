@@ -148,7 +148,7 @@ impl Session {
                     return Err(vec![failure]);
                 }
                 tracing::warn!(reason = failure.message(), "AMD Ray Regeneration setup failed");
-                reporter.note("AMD Ray Regeneration is unavailable, so the title will use its original reflection filter.");
+                reporter.note("AMD Ray Regeneration is unavailable, so the title will use its own noise filters.");
                 plan.settings.display.ray_regeneration = false;
             }
             plan.notes.retain(|note| !matches!(note, Note::Graphics(..)));

@@ -785,8 +785,8 @@ fn take_session_event(run: &mut Producer, at_ns: u64, event: BenchmarkSessionEve
                         use pengvin_gpu::external::rr;
                         if started {
                             rr::begin_measurement();
-                        } else if !rr::measurement_complete() {
-                            tracing::warn!("AMD Ray Regeneration did not cover the measured segment");
+                        } else if let Some(missed) = rr::end_measurement() {
+                            tracing::warn!("{missed}");
                         }
                     }
                 }

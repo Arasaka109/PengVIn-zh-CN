@@ -317,7 +317,8 @@ fn sync_upscaler_scale() {
         super::log(&format!("ultrawide: upscaler {} chosen; it applies on next launch", names()));
         return;
     }
-    let full = gpu_caps::upscaler(picked) == Upscaler::Dlss && config::dlss_selection().1.active().is_some();
+    let reconstructs = gpu_caps::upscaler(picked) == Upscaler::Dlss && config::dlss_selection().1.active().is_some();
+    let full = reconstructs || pengvin_gpu::external::raw::regenerates();
     let regrid = raw_reflections::full_grid().is_some_and(|grid| grid != full);
     if !regrid && fidelityfx::switching() && external(picked) && running_upscaler().is_some_and(|(backend, _)| external(backend)) {
         UPSCALER_ASKED.store(false, Ordering::Release);

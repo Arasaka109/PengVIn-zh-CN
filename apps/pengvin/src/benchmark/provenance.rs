@@ -462,6 +462,7 @@ fn setting_rule(key: &str) -> Option<Rule> {
         | "display.frame_generation_guard"
         | "display.frame_warp"
         | "display.ray_regeneration"
+        | "display.full_reflections"
         | "display.vignette"
         | "display.heat_haze"
         | "display.colour_filter"

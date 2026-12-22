@@ -284,24 +284,6 @@ shaders! {
         uses_raw_desc: true,
     }
 
-    lighting_outputs("temporal_resolve.comp", ["-DNEURAL_DIFFUSE"]) {
-        stage: Compute(Raw, F32),
-        matches: compute::TEMPORAL,
-        architectures: &[Architecture::Rdna4],
-        lds_dwords: 0,
-        uses_raw_desc: true,
-        explicit: true,
-    }
-
-    lighting_outputs_no_half("temporal_resolve.comp", ["-DNEURAL_DIFFUSE", "-DNO_HALF_RES"]) {
-        stage: Compute(Raw, F32),
-        matches: lighting_outputs_no_half::matches,
-        architectures: &[Architecture::Rdna4],
-        lds_dwords: 0,
-        uses_raw_desc: true,
-        explicit: true,
-    }
-
     temporal_resolve_gfx103("temporal_resolve.comp", ["-DPENGVIN_GFX103"]) {
         stage: Compute(Raw, F32),
         matches: compute::TEMPORAL,

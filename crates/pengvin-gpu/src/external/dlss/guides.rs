@@ -387,7 +387,7 @@ impl Native {
     ) -> Result<Option<Reconstruction>, String> {
         let size = frame.render;
         let materials = || take(u, frame, raw);
-        let (inputs, hit) = if reflections::word() != 0 {
+        let (inputs, hit) = if reflections::reconstructs() {
             let Some(mut inputs) = materials() else {
                 return Ok(None);
             };

@@ -472,6 +472,9 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
     }
     if settings.raw_reflections() {
         pengvin_gpu::external::raw::offer();
+        if settings.regenerates_raw_reflections() {
+            pengvin_gpu::external::raw::allow_regeneration();
+        }
     }
     let fsr4 = if xess && !shared {
         pengvin_hle::modules::fidelityfx::xess::ask(&settings.paths.xess(), &settings.paths.fsr4(), display.upscaler_quality)
@@ -690,7 +693,8 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
         pengvin_game::weather::apply(base, size);
         pengvin_game::cull_area::apply(base, size);
         if pengvin_gpu::external::raw::offered() {
-            let full = display.upscaler == Upscaler::Dlss && display.ray_reconstruction.active().is_some();
+            let settings = crate::settings::get();
+            let full = settings.reconstructs_rays() || settings.regenerates_raw_reflections();
             pengvin_game::raw_reflections::install(base, size, full, pengvin_gpu::external::raw::begin);
         }
         pengvin_game::entity_components::install(base, size);
@@ -1190,6 +1194,8 @@ fn play(Prepared { title, graphics: _graphics, services }: Prepared) -> Result<(
                             anyhow::bail!("AMD Ray Regeneration unavailable: {why}");
                         }
                         tracing::warn!(%why, "AMD Ray Regeneration unavailable");
+                        pengvin_gpu::external::rr::unavailable();
+                        pengvin_game::raw_reflections::set_grid(crate::settings::get().reconstructs_rays());
                     }
                 }
                 if let Some(what) = pengvin_hle::modules::fidelityfx::attach().map_err(|why| anyhow::anyhow!("upscaler: {why}"))? {

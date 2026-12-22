@@ -18,7 +18,7 @@ pub(crate) mod theme;
 
 pub use results::{Report, Results, ResultsExport, ResultsSettings, SystemInfo};
 
-use std::sync::{Arc, Mutex, Weak, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, Weak, mpsc};
 
 use crate::layers::{Layer, Pass};
 
@@ -88,6 +88,8 @@ static APPEARANCE: Mutex<Appearance> = Mutex::new(Appearance {
     ray_tracing: ("", ""),
     build: "",
 });
+
+pub static RAY_REGENERATION: OnceLock<fn() -> Option<(&'static str, &'static str)>> = OnceLock::new();
 
 fn appearance() -> Appearance {
     *APPEARANCE.lock().unwrap_or_else(|error| error.into_inner())

@@ -1,16 +1,35 @@
 #version 450
 #extension GL_EXT_samplerless_texture_functions : require
 #extension GL_GOOGLE_include_directive : require
-#include "light.glsl"
+#include "surface.glsl"
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(binding = 11, r16f) writeonly uniform image2D noisy;
-void storeSignal(ivec2 p, ivec2 q);
-const int sampleStride = 2;
-#define SHADOW
-#include "surface.glsl"
 
-void storeSignal(ivec2 p, ivec2 q) {
-    uint mask = texelFetch(radiance, p, 0).r;
-    float visible = float(mask & 255u) / 255.0;
+ivec2 tracedPixel(ivec2 p, vec2 invSize) {
+    ivec2 corner = p * 2;
+    bool nearest = ((p.x ^ p.y ^ int(pattern)) & 1) != 0;
+    float first = texelFetch(depth, corner, 0).x;
+    float empty = nearest ? -1.0 : 2.0;
+    float best = first > 0.0 ? first : empty;
+    ivec2 chosen = corner;
+    for (int i = 1; i < 4; ++i) {
+        ivec2 q = corner + ivec2(i & 1, i >> 1);
+        float d = texelFetch(depth, q, 0).x;
+        if (d <= 0.0 || (nearest ? d <= best : d >= best)) continue;
+        best = d;
+        chosen = q;
+    }
+    if (chosen == corner) return corner;
+    Point own = surfaceAt(corner, invSize);
+    float grazing = 1.0 - abs(dot(own.normal, normalize(own.ray)));
+    return abs(1.0 - first / best) >= 0.025 + 0.01 * grazing * grazing ? chosen : corner;
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, imageSize(noisy)))) return;
+    vec2 invSize = 1.0 / vec2(textureSize(depth, 0));
+    storeSurface(p, tracedPixel(p, invSize), invSize);
+    float visible = float(texelFetch(signal, p, 0).r & 255u) / 255.0;
     imageStore(noisy, p, vec4(visible * visible));
 }

@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use super::{constants, rr, words};
@@ -24,6 +24,7 @@ const FRAME: u64 = 129;
 const WEIGHT: u64 = 0x90;
 
 const RECENT: u32 = 4;
+const PAUSE: u64 = 600;
 const SURFACES: usize = 4;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -53,9 +54,21 @@ pub(crate) fn step(program: u32) -> Option<Step> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u32)]
+enum Cleaner {
+    Title,
+    Reconstruction,
+    Regeneration,
+}
+
 static OFFERED: OnceLock<()> = OnceLock::new();
+static REGENERATION: OnceLock<()> = OnceLock::new();
 static WORD: AtomicU32 = AtomicU32::new(0);
+static CLEANER: AtomicU32 = AtomicU32::new(Cleaner::Title as u32);
 static RECONSTRUCTED: AtomicU32 = AtomicU32::new(0);
+static REFUSALS: AtomicU32 = AtomicU32::new(0);
+static RETRY: AtomicU64 = AtomicU64::new(0);
 
 pub fn offer() {
     let _ = OFFERED.set(());
@@ -63,6 +76,27 @@ pub fn offer() {
 
 pub fn offered() -> bool {
     OFFERED.get().is_some()
+}
+
+pub fn allow_regeneration() {
+    let _ = REGENERATION.set(());
+}
+
+pub fn regenerates() -> bool {
+    REGENERATION.get().is_some() && rr::rebuilds()
+}
+
+fn regenerating() -> bool {
+    regenerates() && crate::frame::current() >= RETRY.load(Ordering::Relaxed)
+}
+
+fn regenerated(done: bool) {
+    if done {
+        REFUSALS.store(0, Ordering::Relaxed);
+    } else if REFUSALS.fetch_add(1, Ordering::Relaxed) + 1 >= RECENT {
+        REFUSALS.store(0, Ordering::Relaxed);
+        RETRY.store(crate::frame::current() + PAUSE, Ordering::Relaxed);
+    }
 }
 
 fn now() -> u32 {
@@ -79,10 +113,19 @@ fn recent(last: u32, now: u32) -> bool {
 
 pub fn begin(full: bool) -> bool {
     let now = now();
-    let raw = full && rr::active(Part::Reflections) && recent(RECONSTRUCTED.load(Ordering::Relaxed), now);
-    let before = WORD.swap(if raw { now } else { 0 }, Ordering::Relaxed);
-    if raw != (before != 0) {
-        tracing::info!(raw, "ray reconstruction: raw reflections");
+    let cleaner = if !full || !rr::active(Part::Reflections) {
+        Cleaner::Title
+    } else if recent(RECONSTRUCTED.load(Ordering::Relaxed), now) {
+        Cleaner::Reconstruction
+    } else if regenerating() {
+        Cleaner::Regeneration
+    } else {
+        Cleaner::Title
+    };
+    let raw = cleaner != Cleaner::Title;
+    WORD.store(if raw { now } else { 0 }, Ordering::Relaxed);
+    if CLEANER.swap(cleaner as u32, Ordering::Relaxed) != cleaner as u32 {
+        tracing::info!(?cleaner, "raw reflections");
         *state() = State::default();
     }
     raw
@@ -90,6 +133,14 @@ pub fn begin(full: bool) -> bool {
 
 pub(crate) fn word() -> u32 {
     WORD.load(Ordering::Relaxed)
+}
+
+fn cleaned_by(cleaner: Cleaner) -> bool {
+    CLEANER.load(Ordering::Relaxed) == cleaner as u32
+}
+
+pub(super) fn reconstructs() -> bool {
+    word() != 0 && cleaned_by(Cleaner::Reconstruction)
 }
 
 #[derive(Clone)]
@@ -245,6 +296,15 @@ fn replace(cmd: VkCommandBuffer, global: u32, pass: u32, layer: Layer) -> Result
     Ok(())
 }
 
+fn traced(global: u32, pass: u32) -> Result<rr::Traced, &'static str> {
+    let Traced { distance, rays, .. } = state().traced[Layer::Opaque as usize].clone().ok_or("its rays were not seen")?;
+    let size = Some([rays.desc.width, rays.desc.height]);
+    let light = image(pass, 6, LIGHT, size).ok_or("its light does not match its rays")?;
+    let output = image(pass, 17, RAYS, size).ok_or("its output does not match its rays")?;
+    let [low, high] = address(global, SCALES, 0).ok_or("its exposure is not bound")?;
+    Ok(rr::Traced { light, rays, distance, output, exposure: u64::from(low) | u64::from(high) << 32 })
+}
+
 pub(crate) fn record(cmd: VkCommandBuffer, global: u32, pass: u32, step: Step) -> bool {
     if word() == 0 {
         return false;
@@ -262,6 +322,14 @@ pub(crate) fn record(cmd: VkCommandBuffer, global: u32, pass: u32, step: Step) -
             }
             state.traced[layer as usize] = traced;
             false
+        }
+        Step::Resolve(layer) if cleaned_by(Cleaner::Regeneration) => {
+            if layer != Layer::Opaque {
+                return false;
+            }
+            let done = rr::rebuild(cmd, global, pass, || traced(global, pass));
+            regenerated(done);
+            done
         }
         Step::Resolve(layer) => {
             let result = replace(cmd, global, pass, layer);

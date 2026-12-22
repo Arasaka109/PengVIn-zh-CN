@@ -328,6 +328,9 @@ pengvin_core::section! {
         #[title = "AMD Ray Regeneration"]
         #[help = "Reduces noise in reflections, indirect light and distant shadows on Radeon RX 6000 cards and newer."]
         pub ray_regeneration: bool = false,
+        #[title = "Full-resolution reflections"]
+        #[help = "Sharper reflections, at a lower frame rate."]
+        pub full_reflections: bool = false,
         #[title = "Ray Reconstruction"]
         pub ray_reconstruction: dlss::Reconstruction = dlss::Reconstruction::Off,
         #[title = "Frames per rendered frame"]
@@ -2163,7 +2166,7 @@ impl Settings {
 
     pub(crate) fn apply_gpu_defaults(&mut self, origins: &Origins, card: Option<Card>) {
         use crate::run::driver::AMD;
-        use pengvin_gpu::vk::host::MenuFacts;
+        use pengvin_gpu::vk::host::{MenuFacts, Rdna};
         let selected = Card::for_defaults(card);
         let card = card.or_else(|| {
             let gpu = selected?;
@@ -2179,6 +2182,9 @@ impl Settings {
                     })
             });
             self.display.frame_start = if gpu_timed { FrameStart::GpuTimed } else { FrameStart::default() };
+        }
+        if matches!(origins.of("display.full_reflections"), Source::Default) {
+            self.display.full_reflections = card.is_some_and(|card| MenuFacts::resolve(card.vendor, card.device, "").rdna == Rdna::Rdna4);
         }
         if matches!(origins.of("dev.compute_lanes"), Source::Default) {
             self.dev.compute_lanes = !rdna2 || self.display.frame_generation == FrameGeneration::Fsr;
@@ -2315,11 +2321,18 @@ impl Settings {
         self.title.menu && self.display.fidelityfx().preset().is_some()
     }
 
-    pub fn raw_reflections(&self) -> bool {
+    pub fn regenerates_raw_reflections(&self) -> bool {
         let display = &self.display;
-        let chosen = display.upscaler == Upscaler::Dlss && display.ray_reconstruction.active().is_some();
-        display.load_ray_tracing
-            && (chosen || self.live_upscaling() && crate::setup::dlss_models(self, true).iter().any(|model| model.ray()))
+        display.full_reflections && self.amd_ray_regeneration() && display.ray_tracing_parts_off() & pengvin_gpu::host_rt::parts::Part::Reflections.bit() == 0
+    }
+
+    pub fn reconstructs_rays(&self) -> bool {
+        self.display.upscaler == Upscaler::Dlss && self.display.ray_reconstruction.active().is_some()
+    }
+
+    pub fn raw_reflections(&self) -> bool {
+        self.display.load_ray_tracing
+            && (self.reconstructs_rays() || self.regenerates_raw_reflections() || self.live_upscaling() && crate::setup::dlss_models(self, true).iter().any(|model| model.ray()))
     }
 
     pub fn verified_xess(&self) -> bool {
