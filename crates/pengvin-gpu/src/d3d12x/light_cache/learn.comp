@@ -1,0 +1,84 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x = 64) in;
+
+uint claim(uint first, uint key, uint mark) {
+    uint spare = ~0u;
+    uint oldest = 3u;
+    for (uint way = 0u; way < WAYS; ++way) {
+        uvec2 held = frame.slots.at[first + way];
+        if (held.x == key) return first + way;
+        uint idle = held.x == 0u ? 0x10000u : (frame.now - held.y) & 0xffffu;
+        if (idle > oldest) {
+            oldest = idle;
+            spare = first + way;
+        }
+    }
+    if (spare == ~0u) return spare;
+    if ((atomicOr(frame.sums.at[spare].w, NEW) & NEW) != 0u) {
+        for (uint tries = 0u; tries < 16u; ++tries) {
+            if (atomicOr(frame.slots.at[spare].x, 0u) == key) return spare;
+        }
+        return ~0u;
+    }
+    atomicExchange(frame.slots.at[spare].x, key);
+    memoryBarrierBuffer();
+    atomicExchange(frame.slots.at[spare].y, mark);
+    return spare;
+}
+
+void compare(uint slot, float value) {
+    if ((frame.sums.at[slot].w & NEW) != 0u) return;
+    Cell cell = frame.cells.at[slot];
+    if ((cell.state & SAMPLES) < TRUSTED) return;
+    float dark = darkness();
+    float ratio = (value * frame.exposure.at[0] + dark) / (luma(cell.light) + dark);
+    if (ratio < 0.5) atomicAdd(frame.sides.at[slot], 1u);
+    if (ratio > 2.0) atomicAdd(frame.sides.at[slot], 0x10000u);
+}
+
+uint learn(uvec2 spot, uint region, vec3 light) {
+    uint mark = region << 16u | (frame.now & 0xffffu);
+    uint slot = claim(spot.x, spot.y, mark);
+    if (slot == ~0u) return slot;
+    frame.slots.at[slot].y = mark;
+    if ((frame.sums.at[slot].w & COUNT) >= FULL) return ~0u;
+    if (max(light.r, max(light.g, light.b)) > BRIGHTEST) {
+        atomicOr(frame.sums.at[slot].w, BRIGHT);
+        light = vec3(0.0);
+    } else {
+        compare(slot, luma(light));
+    }
+    uint had = atomicAdd(frame.sums.at[slot].w, 1u) & COUNT;
+    if (had >= FULL) return ~0u;
+    uvec3 bits = uvec3(light * UNIT + 0.5);
+    atomicAdd(frame.sums.at[slot].x, bits.r);
+    atomicAdd(frame.sums.at[slot].y, bits.g);
+    atomicAdd(frame.sums.at[slot].z, bits.b);
+    return had == 0u ? slot : ~0u;
+}
+
+void settle(uint slot) {
+    uint at = append(slot != ~0u, true);
+    if (slot != ~0u && at < frame.touchedLength) frame.touched.at[at] = slot;
+}
+
+void main() {
+    uint n = gl_GlobalInvocationID.x;
+    uvec2 slots = uvec2(~0u);
+    if (n < min(frame.counters.learnt, frame.queueLength)) {
+        Learnt found = frame.queue.at[n];
+        uint packed = frame.radiance.at[found.ray];
+        bool shaded = packed != UNLIT;
+        if (frame.kind != REFLECTED) shaded = uint(frame.distances.at[found.ray]) != 0u;
+        if (shaded) {
+            vec3 light = unpackLight(packed);
+            slots.x = learn(found.fine, found.region, light);
+            if (found.coarse.y != 0u) slots.y = learn(found.coarse, found.region, light);
+        }
+    }
+    settle(slots.x);
+    settle(slots.y);
+}

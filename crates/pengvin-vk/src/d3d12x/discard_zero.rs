@@ -3,7 +3,7 @@
 //! (`discard_classes.txt`), the poison that finds them (`dev.discard_poison`), and the tally of what the title
 //! discards (`dev.discard_tally`).
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::settings::{DiscardPoison, DiscardZero};
@@ -252,6 +252,10 @@ fn resolve(rows: &[Row], render: (u32, u32), output: (u32, u32)) -> HashMap<Clas
     out
 }
 
+fn full_radiance(render: (u32, u32)) -> Class {
+    Class { format: 26, extent: (render.0, render.1, 1), mips: 1, layers: 1, layout_after: 0x3 }
+}
+
 /// What to do with one discard.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum Act {
@@ -311,12 +315,13 @@ type Resolved = HashMap<Class, (u32, bool)>;
 struct Extents {
     /// Render and output sizes, 16 bits each (0: unknown).
     sizes: AtomicU64,
-    resolved: Mutex<Option<(u64, Arc<Resolved>)>>,
+    full_reflections: AtomicBool,
+    resolved: Mutex<Option<((u64, bool), Arc<Resolved>)>>,
 }
 
 impl Extents {
     const fn new() -> Self {
-        Self { sizes: AtomicU64::new(0), resolved: Mutex::new(None) }
+        Self { sizes: AtomicU64::new(0), full_reflections: AtomicBool::new(false), resolved: Mutex::new(None) }
     }
 
     fn publish(&self, render: (u32, u32), output: (u32, u32)) {
@@ -328,15 +333,19 @@ impl Extents {
     }
 
     fn resolved(&self) -> Arc<Resolved> {
-        let key = self.sizes.load(Ordering::Relaxed);
+        let key = (self.sizes.load(Ordering::Relaxed), self.full_reflections.load(Ordering::Relaxed));
         let mut held = self.resolved.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((at, map)) = held.as_ref()
             && *at == key
         {
             return map.clone();
         }
-        let (render, output) = unpack(key);
-        let map = Arc::new(resolve(built_in(), render, output));
+        let (render, output) = unpack(key.0);
+        let mut map = resolve(built_in(), render, output);
+        if key.1 {
+            map.entry(full_radiance(render)).and_modify(|row| row.1 = true);
+        }
+        let map = Arc::new(map);
         let need: Vec<String> = map.iter().filter(|(_, (_, need))| *need).map(|(c, (id, _))| format!("{id}: dxgi {} {}x{}", c.format, c.extent.0, c.extent.1)).collect();
         tracing::info!(
             render = ?render,
@@ -356,6 +365,10 @@ static TITLE: Extents = Extents::new();
 /// The sizes of the title's upscaling, from FidelityFX's dispatch or the built-in upscaler's size query; zeros forget them.
 pub fn upscaling(render: [u32; 2], output: [u32; 2]) {
     TITLE.publish((render[0], render[1]), (output[0], output[1]));
+}
+
+pub fn full_reflections(on: bool) {
+    TITLE.full_reflections.store(on, Ordering::Relaxed);
 }
 
 pub fn sizes() -> ((u32, u32), (u32, u32)) {

@@ -752,6 +752,7 @@ impl App {
                         matches!(display.perf_hud, pengvin_core::hud::Level::Off | pengvin_core::hud::Level::Mini)
                     }
                     "display.hud_config" => !display.hud,
+                    "display.full_reflections" => !display.traces_reflections(),
                     "display.radiance_cache" => !display.load_ray_tracing
                         || display.ray_tracing == crate::settings::RayTracing::Minimal
                         || (display.ray_tracing == crate::settings::RayTracing::Custom && !display.ray_traced_lighting),

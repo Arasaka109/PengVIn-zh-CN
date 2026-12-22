@@ -171,8 +171,8 @@ impl Preferences {
         match self.stored.theme.as_str() {
             "light" => Theme::Light,
             "dark" => Theme::Dark,
-            "christmas" => Theme::Christmas,
-            _ => Theme::Original,
+            "original" => Theme::Original,
+            _ => Theme::Christmas,
         }
     }
 
@@ -275,7 +275,7 @@ mod tests {
         let file = folder.path().join("gui.json");
 
         let mut preferences = Preferences::load_from(file.clone()).unwrap();
-        assert_eq!(preferences.theme(), Theme::Original, "no file");
+        assert_eq!(preferences.theme(), Theme::Christmas, "no file");
         preferences.set_notify_updates(false).unwrap();
         preferences.set_theme(Theme::Light).unwrap();
         let reloaded = Preferences::load_from(file.clone()).unwrap();
@@ -287,7 +287,7 @@ mod tests {
 
         std::fs::write(&file, r#"{"notify_updates": false, "theme": "neon"}"#).unwrap();
         let mut unknown = Preferences::load_from(file.clone()).unwrap();
-        assert_eq!(unknown.theme(), Theme::Original, "unknown value");
+        assert_eq!(unknown.theme(), Theme::Christmas, "unknown value");
         assert!(!unknown.notify_updates());
         assert!(!unknown.fluxer_dismissed());
         assert_eq!(unknown.card_dismissed(), None);
@@ -340,6 +340,7 @@ mod tests {
     fn christmas_day_puts_the_theme_on_once_a_year_and_a_later_pick_stays() {
         let folder = tempfile::tempdir().unwrap();
         let mut preferences = Preferences::fresh(folder.path().join("gui.json"));
+        preferences.set_theme(Theme::Original).unwrap();
         assert!(!preferences.christmas_day((2026, 12, 24)).unwrap(), "not yet");
         assert_eq!(preferences.theme(), Theme::Original);
         assert!(preferences.christmas_day((2026, 12, 25)).unwrap());

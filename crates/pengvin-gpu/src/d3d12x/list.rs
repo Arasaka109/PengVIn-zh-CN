@@ -3464,6 +3464,15 @@ impl CommandList {
             self.compute_clobbered();
             return;
         }
+        if special
+            && let Some(step) = super::light_cache::step(c2_program)
+            && super::light_cache::record(vk, self.cmd, step, [4, 5, 6].map(|at| self.compute_user[at]))
+        {
+            self.compute.bound = None;
+            self.cmd_pushed_bytes = 0;
+            self.cmd_pushed_pso = 0;
+            self.dirty_stages.mark_all();
+        }
         if !same || self.compute.bound.is_none() {
             let id = held.bound.id();
             let changed = self.compute.bound != Some(id);
@@ -3545,13 +3554,6 @@ impl CommandList {
             if let Some(mark) = mark { super::dispatch_time::end(vk, self.cmd, mark); }
         } else {
             self.emit_call(vk, self.cmd, call, programs, root_args.as_ref());
-        }
-        if special
-            && c2_program == super::radiance::EVALUATE
-            && let DrawCall::Dispatch([groups, 1, 1]) = call
-            && super::radiance::record(vk, self.cmd, self.compute_user[4], self.compute_user[5], groups)
-        {
-            self.compute_clobbered();
         }
     }
 

@@ -28,11 +28,11 @@ pub use floating_ui::{WorldWidget, begin_world_widget, end_world_widget};
 pub(crate) mod heap;
 pub(crate) mod card_formats;
 pub(crate) mod indirect;
+mod light_cache;
 pub(crate) mod list;
 #[cfg(feature = "frame-work")]
 pub use list::work;
 mod native;
-mod radiance;
 pub(crate) mod object_store;
 pub(crate) mod objects;
 pub use objects::warm::{frontend as shader_frontend, start as warm_objects};

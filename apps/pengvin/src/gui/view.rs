@@ -13,7 +13,6 @@ use pengvin_hle::modules::fidelityfx::{DLL, FRAMEGEN_DLL};
 use pengvin_game::frame_rate::Interval;
 use pengvin_game::resolution::{Fsr4Preset, Upscaler};
 use pengvin_gpu::external::dlss::Reconstruction;
-use pengvin_gpu::host_rt::parts::Part;
 
 use crate::graphics_ui;
 use crate::install::{self, Installed};
@@ -223,9 +222,7 @@ fn entries(resolved: &Resolved, mut entries: Vec<Entry>, connectors: &[pengvin_l
         key if key.starts_with("display.neural_") => adjustable,
         "display.dlss_preset" | "display.ray_reconstruction" => display.upscaler == Upscaler::Dlss,
         "display.ray_regeneration" => display.can_regenerate(),
-        "display.full_reflections" => {
-            display.ray_regeneration && display.can_regenerate() && display.ray_tracing_parts_off() & Part::Reflections.bit() == 0
-        }
+        "display.full_reflections" => !resolved.settings.reconstructs_rays(),
         "display.fsr4_model" => display.upscaler == Upscaler::Fsr4,
         "display.anti_aliasing" => display.upscaler == Upscaler::Off,
         "display.fsr_sharpness" => matches!(display.upscaler, Upscaler::Fsr4 | Upscaler::Fsr3),

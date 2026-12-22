@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use super::{constants, rr, words};
-use crate::d3d12x::{backend, release_slots, sync, textures};
+use crate::d3d12x::{backend, discard_zero, release_slots, sync, textures};
 use crate::host_rt::parts::Part;
 use crate::vk::compute::Storage;
 use crate::vk::dlssg::{OwnImage, barrier};
@@ -85,12 +85,8 @@ pub fn allow_regeneration() {
     let _ = REGENERATION.set(());
 }
 
-pub fn regenerates() -> bool {
-    REGENERATION.get().is_some() && rr::rebuilds()
-}
-
 fn regenerating() -> bool {
-    regenerates() && crate::frame::current() >= RETRY.load(Ordering::Relaxed)
+    REGENERATION.get().is_some() && rr::rebuilds() && crate::frame::current() >= RETRY.load(Ordering::Relaxed)
 }
 
 fn regenerated(done: bool) {
@@ -115,6 +111,7 @@ fn recent(last: u32, now: u32) -> bool {
 }
 
 pub fn begin(full: bool) -> bool {
+    discard_zero::full_reflections(full);
     let now = now();
     let cleaner = if !full || !rr::active(Part::Reflections) {
         Cleaner::Title
@@ -181,7 +178,7 @@ fn state() -> MutexGuard<'static, State> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn image(table: u32, slot: u64, formats: &[u32], size: Option<[u32; 2]>) -> Option<Arc<NativeImage>> {
+pub(crate) fn image(table: u32, slot: u64, formats: &[u32], size: Option<[u32; 2]>) -> Option<Arc<NativeImage>> {
     let (va, 0, id) = release_slots::view_of(&words(u64::from(table) + slot * 32)?)? else {
         return None;
     };

@@ -328,9 +328,6 @@ pengvin_core::section! {
         #[title = "AMD Ray Regeneration"]
         #[help = "Reduces noise in reflections, indirect light and distant shadows on Radeon RX 6000 cards and newer."]
         pub ray_regeneration: bool = false,
-        #[title = "Full-resolution reflections"]
-        #[help = "Sharper reflections, at a lower frame rate."]
-        pub full_reflections: bool = true,
         #[title = "Ray Reconstruction"]
         pub ray_reconstruction: dlss::Reconstruction = dlss::Reconstruction::Off,
         #[title = "Frames per rendered frame"]
@@ -386,8 +383,11 @@ pengvin_core::section! {
         #[title = "Ray-traced lighting"]
         #[help = "With Ray tracing on Custom: global illumination, light bouncing off nearby surfaces."]
         pub ray_traced_lighting: bool = true,
+        #[title = "Full-resolution reflections"]
+        #[help = "Sharper reflections, at a lower frame rate."]
+        pub full_reflections: bool = false,
         #[title = "Radiance cache"]
-        #[help = "Reuse nearby lighting samples within each frame."]
+        #[help = "Reuses ray-traced light from earlier frames, in lighting and rough reflections."]
         pub radiance_cache: bool = false,
         #[title = "Ray-traced shadows"]
         #[help = "With Ray tracing on Custom: the sun's and lights' ray-traced shadows, where the title casts them."]
@@ -628,6 +628,14 @@ impl Display {
             RayTracing::Minimal => false,
         };
         self.load_ray_tracing && enabled && (self.upscaler != Upscaler::Dlss || self.ray_reconstruction.active().is_none())
+    }
+
+    pub fn traces_reflections(&self) -> bool {
+        self.load_ray_tracing && self.ray_tracing_parts_off() & pengvin_gpu::host_rt::parts::Part::Reflections.bit() == 0
+    }
+
+    pub fn traces_full_reflections(&self) -> bool {
+        self.full_reflections && self.traces_reflections()
     }
 
     pub fn supports_frame_warp(&self) -> bool {
@@ -2319,12 +2327,15 @@ impl Settings {
     }
 
     pub fn regenerates_raw_reflections(&self) -> bool {
-        let display = &self.display;
-        display.full_reflections && self.amd_ray_regeneration() && display.ray_tracing_parts_off() & pengvin_gpu::host_rt::parts::Part::Reflections.bit() == 0
+        self.display.traces_full_reflections() && self.amd_ray_regeneration()
     }
 
     pub fn reconstructs_rays(&self) -> bool {
         self.display.upscaler == Upscaler::Dlss && self.display.ray_reconstruction.active().is_some()
+    }
+
+    pub fn full_reflections(&self) -> bool {
+        self.display.traces_full_reflections() || self.display.load_ray_tracing && self.reconstructs_rays()
     }
 
     pub fn raw_reflections(&self) -> bool {

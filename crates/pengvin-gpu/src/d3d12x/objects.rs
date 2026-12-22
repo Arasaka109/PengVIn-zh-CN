@@ -712,7 +712,7 @@ pub(super) fn special_compute_program(p: u32) -> bool {
             || super::c2::resolve(p)
             || super::c2::long_program(p)
             || matches!(p, COUNT_LUMINANCE | REDUCE_LUMINANCE)
-            || p == super::radiance::EVALUATE)
+            || super::light_cache::step(p).is_some())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1211,7 +1211,7 @@ mod tests {
             pengvin_shader::spirv::CHILD_CULL,
             COUNT_LUMINANCE,
             REDUCE_LUMINANCE,
-            crate::d3d12x::radiance::EVALUATE,
+            0x7092_fb0d,
         ] {
             assert!(special_compute_program(program), "program {program:#x}");
         }

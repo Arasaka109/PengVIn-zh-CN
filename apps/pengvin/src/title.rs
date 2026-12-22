@@ -692,9 +692,8 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
         pengvin_game::watchdog::apply_asked(base, size);
         pengvin_game::weather::apply(base, size);
         pengvin_game::cull_area::apply(base, size);
-        if pengvin_gpu::external::raw::offered() {
-            let settings = crate::settings::get();
-            let full = settings.reconstructs_rays() || settings.regenerates_raw_reflections();
+        let full = crate::settings::get().full_reflections();
+        if full || pengvin_gpu::external::raw::offered() {
             pengvin_game::raw_reflections::install(base, size, full, pengvin_gpu::external::raw::begin);
         }
         pengvin_game::entity_components::install(base, size);
@@ -1195,7 +1194,6 @@ fn play(Prepared { title, graphics: _graphics, services }: Prepared) -> Result<(
                         }
                         tracing::warn!(%why, "AMD Ray Regeneration unavailable");
                         pengvin_gpu::external::rr::unavailable();
-                        pengvin_game::raw_reflections::set_grid(crate::settings::get().reconstructs_rays());
                     }
                 }
                 if let Some(what) = pengvin_hle::modules::fidelityfx::attach().map_err(|why| anyhow::anyhow!("upscaler: {why}"))? {

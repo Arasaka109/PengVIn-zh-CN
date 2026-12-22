@@ -242,6 +242,8 @@ fn builtins(jobs: &mut Vec<Job<'static>>) {
     }
     println!("cargo:rerun-if-changed=src/external/reflection.glsl");
     println!("cargo:rerun-if-changed=src/external/raw.comp");
+    println!("cargo:rerun-if-changed=src/d3d12x/light_cache/common.glsl");
+    println!("cargo:rerun-if-changed=src/d3d12x/light_cache/recall.glsl");
     for (name, glass, water) in [
         ("raw_opaque", "-DGLASS=0", "-DWATER=0"),
         ("raw_water", "-DGLASS=0", "-DWATER=1"),
@@ -258,7 +260,12 @@ fn builtins(jobs: &mut Vec<Job<'static>>) {
         ("external", "hit"),
         ("external", "materials"),
         ("external", "layers"),
-        ("d3d12x", "radiance"),
+        ("d3d12x/light_cache", "lookup"),
+        ("d3d12x/light_cache", "learn"),
+        ("d3d12x/light_cache", "settle"),
+        ("d3d12x/light_cache", "regions"),
+        ("d3d12x/light_cache", "reflect"),
+        ("d3d12x/light_cache", "fill"),
         ("d3d12x", "screen_look"),
     ] {
         let source = format!("src/{dir}/{name}.comp");

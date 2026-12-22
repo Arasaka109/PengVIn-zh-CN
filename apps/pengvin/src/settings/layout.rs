@@ -118,7 +118,6 @@ rows! {
             "display.dlss_preset" Both Live,
             "display.ray_reconstruction" Both NextLaunch,
             "display.ray_regeneration" Launcher NextLaunch,
-            "display.full_reflections" Launcher NextLaunch,
             "display.anti_aliasing" Both Live,
         ],
         "Neural rendering": [
@@ -153,6 +152,7 @@ rows! {
             "display.ray_traced_reflections" Both Live,
             "display.ray_traced_lighting" Both Live,
             "display.ray_traced_shadows" Both Live,
+            "display.full_reflections" Launcher NextLaunch,
             "display.radiance_cache" Launcher NextLaunch,
         ],
         "Detail": [
