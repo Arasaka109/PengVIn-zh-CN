@@ -27,6 +27,7 @@ mod openxbl;
 mod pengvin_menu;
 mod playtime;
 mod policy;
+#[cfg(feature = "profiling")]
 mod profiling;
 mod replay;
 mod revision;
@@ -102,6 +103,7 @@ Exit codes: 10 a tool failed, 12 missing requirement, 14 another update holds th
     #[cfg(feature = "launcher")]
     Update,
     /// What a run recorded with --profiling: with no command, the recordings there are.
+    #[cfg(feature = "profiling")]
     Profiling(profiling::Cli),
     #[command(about = "Read a .pvlight capture, or list local captures.")]
     Light(light::Cli),
@@ -397,6 +399,7 @@ fn dispatch(command: Command) -> Result<ExitCode> {
                 });
             return Ok(installed(updated));
         }
+        #[cfg(feature = "profiling")]
         Command::Profiling(cli) => return profiling::run(cli),
         Command::Light(cli) => light::read(cli)?,
         Command::Shaders { config, command } => {
@@ -516,6 +519,7 @@ fn dispatch(command: Command) -> Result<ExitCode> {
                     tracing::warn!(%error, "in-game benchmarking unavailable");
                 }
             }
+            #[cfg(feature = "profiling")]
             if let Some(fd) = handoff.probes {
                 profiling::attach(fd)?;
             }

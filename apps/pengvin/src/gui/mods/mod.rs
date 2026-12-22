@@ -750,7 +750,7 @@ impl App {
         let me = self.clone();
         ui.on_launch(move |with_mods| {
             let flags = if with_mods { Vec::new() } else { vec![crate::settings::Flag::without_mods()] };
-            me.start_job(Activity::Playing, None, flags);
+            me.start_job(Activity::Playing, None, flags, None);
         });
     }
 }

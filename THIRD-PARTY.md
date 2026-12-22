@@ -552,7 +552,7 @@ Copyright (C) Valve Corporation
 
 ## DLSSNR-AMD
 
-Optional neural rendering uses [DLSSNR-AMD v0.1.1-alpha-hotfix](https://gitlab.com/mochizuki0323/DLSSNR-AMD/-/releases/v0.1.1-alpha-hotfix), copyright (c) 2026 mochizuki0323, under the MIT license. Setup installs the upstream license beside the adapter it builds. Model weights come from the user's NVIDIA DLL.
+Optional neural rendering uses [DLSSNR-AMD v0.1.1-alpha-hotfix](https://gitlab.com/mochizuki0323/DLSSNR-AMD/-/releases/v0.1.1-alpha-hotfix), copyright (c) 2026 mochizuki0323, under the MIT license. Setup installs the upstream license beside the adapter it builds. Model weights come from NVIDIA's `nvngx_dlssnr.dll`, which setup downloads from [RankFTW/rhi-repo](https://github.com/RankFTW/rhi-repo) or takes from the user.
 
 ## Spotify Radio
 

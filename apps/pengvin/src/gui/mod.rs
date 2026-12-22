@@ -75,32 +75,10 @@ pub struct Args {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Setup {
-    Component(Step),
-    Dlssnr,
-}
-
-impl Setup {
-    fn title(self) -> &'static str {
-        match self {
-            Self::Component(step) => step.title(),
-            Self::Dlssnr => "Neural rendering (DLSSNR-AMD)",
-        }
-    }
-
-    fn name(self) -> &'static str {
-        match self {
-            Self::Component(step) => step.name(),
-            Self::Dlssnr => "--dlssnr-model",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Activity {
     Idle,
     Playing,
-    SettingUp(Setup),
+    SettingUp(Step),
     Updating,
     Benchmarking(BenchmarkMode),
 }
@@ -114,7 +92,7 @@ enum Opened {
 
 enum Done {
     Played,
-    SetUp(Setup, Result<(), Failure>),
+    SetUp(Step, Result<(), Failure>),
     Updated(Result<Updated, Failure>),
     Benchmarked(Result<ExitCode, String>),
     Panicked,
@@ -157,7 +135,7 @@ struct State {
     output: Output,
     progress: f32,
     shaders: shaders::Preparation,
-    failed: Option<(Setup, Failure)>,
+    failed: Option<(Step, Failure)>,
     group: String,
     diagnostics: bool,
     /// The Settings search; while it holds a word, Settings lists the matching rows of every group.
@@ -679,24 +657,18 @@ impl App {
             self.app().set_steps_installed(0);
             return self.app().set_steps(view::model(Vec::new()));
         };
-        let root = loaded.resolved.settings.paths.dlssnr();
         let show_neural = loaded.neural_installed || neural::candidate(loaded, state.gpus.get(state.gpu));
         let mut steps = Vec::new();
-        let mut add = |setup, mut step: pengvin_gui::StepItem| {
-            if state.activity == Activity::SettingUp(setup) {
+        for status in loaded.components.iter().filter(|status| status.step != Step::Dlssnr || show_neural) {
+            let mut step = view::step(status);
+            if state.activity == Activity::SettingUp(status.step) {
                 step.state = StepState::Running;
                 step.meta = self.app().get_job();
                 step.progress = state.progress;
-            } else if let Some((_, why)) = state.failed.as_ref().filter(|(failed, _)| *failed == setup) {
+            } else if let Some((_, why)) = state.failed.as_ref().filter(|(failed, _)| *failed == status.step) {
                 view::setup_failure(&mut step, why);
             }
             steps.push(step);
-        };
-        for status in &loaded.components {
-            add(Setup::Component(status.step), view::step(status));
-            if status.step == Step::RayRegeneration && show_neural {
-                add(Setup::Dlssnr, view::neural_step(&root));
-            }
         }
         let installed = steps.iter().filter(|step| step.state == StepState::Done).count();
         self.app().set_steps_installed(installed as i32);
@@ -1310,17 +1282,11 @@ impl App {
     }
 
     fn start(&self, activity: Activity) {
-        self.start_job(activity, None, Vec::new());
+        self.start_job(activity, None, Vec::new(), None);
     }
 
-    fn start_job(&self, activity: Activity, restore: Option<String>, flags: Vec<settings::Flag>) {
+    fn start_job(&self, activity: Activity, restore: Option<String>, flags: Vec<settings::Flag>, model: Option<PathBuf>) {
         if !self.flush_quick(false) { return; }
-        let model = if activity == Activity::SettingUp(Setup::Dlssnr) {
-            let Some(file) = pengvin_gui::pick_file("Choose nvngx_dlssnr.dll or its ZIP") else { return };
-            Some(file)
-        } else {
-            None
-        };
         let (profile, gpu, config) = {
             let mut state = self.state.borrow_mut();
             if !self.app().get_free() || state.activity != Activity::Idle || self.app().get_restart_offered() && activity == Activity::Updating {
@@ -1386,10 +1352,7 @@ impl App {
                     };
                     let result = asked
                         .resolve()
-                        .and_then(|resolved| match step {
-                            Setup::Component(step) => setup::install(&resolved, &[step], "pengvin gui", &reporter),
-                            Setup::Dlssnr => setup::install_model(&resolved, model.as_deref().expect("model chosen"), &reporter),
-                        });
+                        .and_then(|resolved| setup::install(&resolved, &[step], model.as_deref(), "pengvin gui", &reporter));
                     Done::SetUp(step, result)
                 });
             }
@@ -2391,17 +2354,24 @@ impl App {
         let me = self.clone();
         app.on_setup(move |component| {
             me.start(Activity::SettingUp(match component {
-                Component::Mesa => Setup::Component(Step::Mesa),
-                Component::Fsr4 => Setup::Component(Step::Fsr4),
-                Component::FsrMfg => Setup::Component(Step::FsrMfg),
-                Component::RayRegeneration => Setup::Component(Step::RayRegeneration),
-                Component::Dlss => Setup::Component(Step::Dlss),
-                Component::Dlssg => Setup::Component(Step::Dlssg),
-                Component::Xess => Setup::Component(Step::Xess),
-                Component::Xefg => Setup::Component(Step::Xefg),
-                Component::ApexNr => Setup::Component(Step::ApexNr),
-                Component::Dlssnr => Setup::Dlssnr,
+                Component::Mesa => Step::Mesa,
+                Component::Fsr4 => Step::Fsr4,
+                Component::FsrMfg => Step::FsrMfg,
+                Component::RayRegeneration => Step::RayRegeneration,
+                Component::Dlss => Step::Dlss,
+                Component::Dlssg => Step::Dlssg,
+                Component::Xess => Step::Xess,
+                Component::Xefg => Step::Xefg,
+                Component::ApexNr => Step::ApexNr,
+                Component::Dlssnr => Step::Dlssnr,
             }));
+        });
+        let me = self.clone();
+        app.on_choose_model(move || {
+            let title = format!("Choose nvngx_dlssnr.dll {}, or its ZIP", setup::dlssnr::VERSIONS);
+            if let Some(file) = pengvin_gui::pick_file(&title) {
+                me.start_job(Activity::SettingUp(Step::Dlssnr), None, Vec::new(), Some(file));
+            }
         });
         let me = self.clone();
         app.on_update(move || me.start(Activity::Updating));
@@ -2414,7 +2384,7 @@ impl App {
         let me = self.clone();
         app.on_restore_build(move |index| {
             if let Some(build) = me.app().get_previous_builds().row_data(index as usize) {
-                me.start_job(Activity::Updating, Some(build.id.to_string()), Vec::new());
+                me.start_job(Activity::Updating, Some(build.id.to_string()), Vec::new(), None);
             }
         });
         let me = self.clone();

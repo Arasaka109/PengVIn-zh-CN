@@ -1,4 +1,4 @@
-use super::{Job, Queue, RENDER_WORKERS, Ring, SIGNALS, SLOTS};
+use super::{Job, Queue, RENDER_WORKERS, Ring, SIGNALS, SIM_WORKERS, SLOTS};
 use pengvin_loader::{
     near,
     replace::{ReplaceError, patch_group},
@@ -253,30 +253,24 @@ unsafe fn push(queue: *mut Queue, job: *mut Job, lane: usize) {
 }
 
 #[cold]
-fn bind_helper(lane: usize) {
-    use pengvin_linux::cpu;
-    let Some(render) = pengvin_gpu::topology::plan().render else {
+unsafe fn settle(own: *mut Queue, queues: *mut u8, lane: usize, split: bool) {
+    let plan = pengvin_gpu::topology::plan();
+    let count = unsafe { (*own).count };
+    let cores = if own == queues.cast() && count == SIM_WORKERS {
+        plan.sim_workers.as_ref().map(|cores| &cores[..])
+    } else if own == queues.wrapping_add(64).cast() && count == RENDER_WORKERS {
+        plan.render_workers.as_ref().map(|cores| &cores[..])
+    } else {
+        None
+    };
+    let Some(core) = cores.and_then(|cores| cores.get(lane)) else {
         return;
     };
-    if cpu::allowed() != render {
-        return;
+    if let Err(error) = pengvin_gpu::topology::pin_title_worker(core) {
+        tracing::debug!(%core, %error, "job queue: keeping the worker on its side's CPUs");
     }
-    let mut cores = cpu::host()
-        .0
-        .cpus
-        .iter()
-        .filter_map(|c| {
-            let siblings = c.siblings.and(&render);
-            (siblings.first() == Some(c.id)).then_some((c.highest_perf, siblings))
-        })
-        .collect::<Vec<_>>();
-    if cores.len() < RENDER_WORKERS as usize {
-        return;
-    }
-    cores.sort_by_key(|&(perf, _)| std::cmp::Reverse(perf));
-    let core = &cores[lane % RENDER_WORKERS as usize].1;
-    if let Err(error) = cpu::pin_current(core) {
-        tracing::debug!(%core, %error, "job queue: keeping the render worker on its group");
+    if split {
+        pengvin_linux::wait::enable_worker_handoffs();
     }
 }
 
@@ -286,14 +280,8 @@ unsafe extern "win64" fn execute(mut job: *mut Job, worker: *const u8, queues: *
     unsafe {
         let own = worker.add(8).cast::<*mut Queue>().read();
         let lane = (worker.add(0x20).cast::<u32>().read() as usize).min(LOCAL);
-        if LOCAL_ID.replace(lane) == LOCAL && lane < LOCAL && signals.split {
-            if own == queues.cast() {
-                pengvin_linux::wait::enable_worker_handoffs();
-            } else if own == queues.wrapping_add(64).cast() && (*own).count == RENDER_WORKERS
-            {
-                bind_helper(lane);
-                pengvin_linux::wait::enable_worker_handoffs();
-            }
+        if LOCAL_ID.replace(lane) == LOCAL && lane < LOCAL {
+            settle(own, queues, lane, signals.split);
         }
         loop {
             let queue = (*job).queue;

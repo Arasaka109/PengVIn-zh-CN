@@ -1,4 +1,4 @@
-mod dlssnr;
+pub mod dlssnr;
 pub mod mesa;
 mod mfg;
 mod nvidia;
@@ -27,6 +27,7 @@ pub enum Step {
     Fsr4,
     FsrMfg,
     RayRegeneration,
+    Dlssnr,
     Dlss,
     Dlssg,
     Xess,
@@ -35,7 +36,7 @@ pub enum Step {
 }
 
 impl Step {
-    pub const ALL: [Self; 9] = [Self::Mesa, Self::Fsr4, Self::FsrMfg, Self::RayRegeneration, Self::Dlss, Self::Dlssg, Self::Xess, Self::Xefg, Self::ApexNr];
+    pub const ALL: [Self; 10] = [Self::Mesa, Self::Fsr4, Self::FsrMfg, Self::RayRegeneration, Self::Dlssnr, Self::Dlss, Self::Dlssg, Self::Xess, Self::Xefg, Self::ApexNr];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -43,6 +44,7 @@ impl Step {
             Self::Fsr4 => "fsr4",
             Self::FsrMfg => "fsr-mfg",
             Self::RayRegeneration => "ray-regeneration",
+            Self::Dlssnr => "dlssnr",
             Self::Dlss => "dlss",
             Self::Dlssg => "dlssg",
             Self::Xess => "xess",
@@ -57,6 +59,7 @@ impl Step {
             Self::Fsr4 => "AMD FSR",
             Self::FsrMfg => "FSR Multi-Frame Generation",
             Self::RayRegeneration => "AMD Ray Regeneration",
+            Self::Dlssnr => "Neural rendering (DLSSNR-AMD)",
             Self::Dlss => "DLSS",
             Self::Dlssg => "DLSS Frame Generation",
             Self::Xess => "Intel XeSS",
@@ -69,7 +72,7 @@ impl Step {
         let display = &settings.display;
         let upscaler = display.upscaler;
         match self {
-            Self::Mesa => false,
+            Self::Mesa | Self::Dlssnr => false,
             Self::Fsr4 => {
                 display.frame_generation == FrameGeneration::Fsr
                     || (display.fidelityfx().preset().is_some()
@@ -99,6 +102,7 @@ impl Step {
             Self::Mesa => matches!(mesa::Mesa::of(settings).installed(), mesa::Installed::Current),
             Self::Fsr4 => Sdk::fsr4(settings).installed(),
             Self::RayRegeneration => rr::installed(&settings.paths.ray_regeneration()),
+            Self::Dlssnr => neural(settings) == State::Current,
             Self::FsrMfg => mfg::installed(&settings.paths.fsr4()),
             Self::Xess => Sdk::xess(settings).installed(),
             Self::Xefg => Sdk::xefg(settings).installed(),
@@ -160,7 +164,7 @@ pub struct Args {
     /// internet.
     #[arg(long, value_name = "DIR")]
     save: Option<PathBuf>,
-    /// Install DLSSNR-AMD using a local nvngx_dlssnr.dll or its ZIP.
+    /// Install DLSSNR-AMD from this nvngx_dlssnr.dll, or its ZIP, instead of downloading it.
     #[arg(long, value_name = "FILE", conflicts_with = "save")]
     dlssnr_model: Option<PathBuf>,
 }
@@ -181,6 +185,7 @@ fn downloads(settings: &Settings, step: Step) -> Result<Vec<sdk::Download>, &'st
         Step::Xess => Ok(Sdk::xess(settings).downloads()),
         Step::Xefg => Ok(Sdk::xefg(settings).downloads()),
         Step::RayRegeneration => Ok(rr::downloads()),
+        Step::Dlssnr => Ok(dlssnr::downloads().into()),
         Step::ApexNr => Ok(vec![sdk::apex_download()]),
         Step::Dlssg => Ok(nvidia::dlssg_downloads().into()),
     }
@@ -244,13 +249,15 @@ fn setup(args: &Args, reporter: &Reporter) -> Result<(), Failure> {
         return save(settings, &args.steps, dir, args.dry_run, reporter);
     }
     let driver = Driver::preferred(settings, &driver::gpus());
-    let steps = if args.steps.is_empty() && args.dlssnr_model.is_none() {
-        used(settings, &driver)
-    } else {
-        args.steps.clone()
-    };
+    let model = args.dlssnr_model.as_deref();
+    let mut steps = args.steps.clone();
+    if model.is_some() {
+        steps.push(Step::Dlssnr);
+    } else if steps.is_empty() {
+        steps = used(settings, &driver);
+    }
     let chosen = format!("{}: {}", pengvin_core::config::name(&driver.family), driver.reason);
-    if steps.is_empty() && args.dlssnr_model.is_none() {
+    if steps.is_empty() {
         println!("nothing to set up for the driver chosen ({chosen})");
         return Ok(());
     }
@@ -258,9 +265,6 @@ fn setup(args: &Args, reporter: &Reporter) -> Result<(), Failure> {
         let mesa = mesa::Mesa::of(settings);
         println!("deps     {}", settings.paths.deps);
         println!("driver   {chosen}");
-        if let Some(model) = &args.dlssnr_model {
-            println!("dlssnr   would build the Vulkan adapter in {} using {}", settings.paths.dlssnr().display(), model.display());
-        }
         for step in expanded(settings, &steps) {
             let plan = match step {
                 Step::Mesa => mesa.plan()?,
@@ -277,6 +281,7 @@ fn setup(args: &Args, reporter: &Reporter) -> Result<(), Failure> {
                         format!("would {action} {models} in {}", files.folder().display())
                     }
                 }
+                Step::Dlssnr => dlssnr::plan(&settings.paths.dlssnr(), model)?,
                 _ if step.installed(settings) => "current".into(),
                 Step::ApexNr => format!(
                     "would fetch Apex NR FG V.B20 from Apex Compute into {}",
@@ -293,15 +298,11 @@ fn setup(args: &Args, reporter: &Reporter) -> Result<(), Failure> {
         }
         return Ok(());
     }
-    install_with_model(&resolved, &steps, "pengvin setup", reporter, &mut StartupStep::Setup, args.dlssnr_model.as_deref())
+    install(&resolved, &steps, model, "pengvin setup", reporter)
 }
 
-pub fn install_model(resolved: &Resolved, model: &Path, reporter: &Reporter) -> Result<(), Failure> {
-    install_with_model(resolved, &[], "pengvin gui", reporter, &mut StartupStep::Setup, Some(model))
-}
-
-pub fn install(resolved: &Resolved, steps: &[Step], command: &str, reporter: &Reporter) -> Result<(), Failure> {
-    installing(resolved, steps, command, reporter, &mut StartupStep::Setup)
+pub fn install(resolved: &Resolved, steps: &[Step], model: Option<&Path>, command: &str, reporter: &Reporter) -> Result<(), Failure> {
+    install_with_model(resolved, steps, command, reporter, &mut StartupStep::Setup, model)
 }
 
 pub(crate) fn installing(
@@ -339,14 +340,12 @@ fn install_with_model(
     };
     let _lock = lock::acquire(&deps.join("setup.lock"), &holder, "setup")?;
     sdk::look_in(settings);
-    if let Some(model) = model {
-        dlssnr::install(&settings.paths.dlssnr(), model, reporter)?;
-    }
     for step in expanded(settings, steps) {
         if crate::run::child::stopped() {
             return Err(Failure::Tool("Installation cancelled".into()));
         }
         *current = match step {
+            Step::Dlssnr => StartupStep::Setup,
             Step::Mesa => StartupStep::Mesa,
             Step::Fsr4 => StartupStep::Fsr4,
             Step::FsrMfg => StartupStep::FsrMfg,
@@ -361,6 +360,7 @@ fn install_with_model(
             Step::Mesa => mesa::Mesa::of(settings).run(reporter)?,
             Step::Fsr4 => Sdk::fsr4(settings).run(reporter)?,
             Step::RayRegeneration => rr::build(&settings.paths.ray_regeneration(), reporter)?,
+            Step::Dlssnr => dlssnr::install(&settings.paths.dlssnr(), model, reporter)?,
             Step::FsrMfg => mfg::build(&settings.paths.fsr4(), reporter)?,
             Step::Xess => Sdk::xess(settings).run(reporter)?,
             Step::Xefg => Sdk::xefg(settings).run(reporter)?,
@@ -388,6 +388,14 @@ pub struct Status {
     pub step: Step,
     pub state: State,
     pub place: PathBuf,
+}
+
+fn neural(settings: &Settings) -> State {
+    match pengvin_gpu::vk::dlssnr::inspect(&settings.paths.dlssnr()) {
+        None => State::Unused,
+        Some(install) if !install.adjustable => State::Stale,
+        Some(_) => State::Current,
+    }
 }
 
 pub fn status(settings: &Settings, driver: &Driver) -> [Status; Step::ALL.len()] {
@@ -418,6 +426,11 @@ pub fn status(settings: &Settings, driver: &Driver) -> [Status; Step::ALL.len()]
         graphics(Step::Fsr4, settings.paths.fsr4()),
         graphics(Step::FsrMfg, settings.paths.fsr4()),
         graphics(Step::RayRegeneration, settings.paths.ray_regeneration()),
+        Status {
+            step: Step::Dlssnr,
+            state: neural(settings),
+            place: settings.paths.dlssnr(),
+        },
         graphics(Step::Dlss, settings.paths.dlss()),
         graphics(Step::Dlssg, settings.paths.dlssg()),
         graphics(Step::Xess, settings.paths.xess()),

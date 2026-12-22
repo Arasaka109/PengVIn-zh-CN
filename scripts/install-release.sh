@@ -8,7 +8,7 @@ progress() {
 
 progress build
 printf '\n==> Building PengVIn\n'
-cargo build --target-dir "$target" --release --locked -p pengvin || exit 40
+cargo build --target-dir "$target" --release --locked -p pengvin --no-default-features --features launcher || exit 40
 exe=$target/release/pengvin
 "$exe" --version >/dev/null || exit 40
 progress install

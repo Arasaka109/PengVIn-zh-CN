@@ -4,7 +4,7 @@ set -euo pipefail
 rid=z2K8fticzSEZb5PF9YDFk2GHY3V3b
 delegate=z6MkkqggdCL9gzKmDcrEYVjT4NW5TbB8E6jmkrnW34sj9oih
 stable_base=2aba0df3a036603e61fdfbdd8408781f5c2bd4c9
-unstable_base=23f454b718b3e9f0790fcb9f9f5c67c0ee3b780e
+unstable_base=af25956564cb311e8a4e5ed79bb190a049624806
 box=pengvin
 box_image=docker.io/library/archlinux:latest
 box_mark=/etc/pengvin-installer-box
@@ -446,7 +446,9 @@ build_release() {
     if ((count > 8)); then count=8; fi
     if ((count < $(nproc))); then jobs=(--jobs "$count"); fi
   fi
-  (cd "$build" && CARGO_TARGET_DIR=$target cargo build --release --locked -p pengvin "${jobs[@]}") || stop "Build failed." 40
+  local features=()
+  if grep -q '^interpreted = ' "$build/apps/pengvin/Cargo.toml"; then features=(--no-default-features --features launcher); fi
+  (cd "$build" && CARGO_TARGET_DIR=$target cargo build --release --locked -p pengvin "${features[@]}" "${jobs[@]}") || stop "Build failed." 40
   "$target/release/pengvin" --version >/dev/null || stop "The new build does not start." 40
   progress install
   # Cheat Menu and Villain Wear build here only when switched on; the launcher builds the others

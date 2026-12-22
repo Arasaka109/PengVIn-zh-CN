@@ -1,12 +1,15 @@
 use std::ffi::CString;
 use std::fs;
+use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::process::Command;
 
 use pengvin_gpu::vk::dlssnr;
+use pengvin_win32::version;
 
-use super::{sdk, tool};
+use super::sdk::{self, Download};
+use super::tool;
 use crate::run::Reporter;
 use crate::run::failure::{At, Failure};
 
@@ -14,9 +17,43 @@ const COMMIT: &str = "94190508acf079c8aa330c7bd2d778fdc0ca24b9";
 const SOURCE_SHA: &str = "14af6ba92cb4ff3e87918278bbb9d72dfc14c7d286d1bc3fa20a36879781dec3";
 const RELEASE_SHA: &str = "d68af89d679b77299e7554256717c7a66b256a7e439983c9b2631f5022764b13";
 const BRIDGE: &str = include_str!("../../../../crates/pengvin-vk/src/vk/dlssnr/bridge.cpp");
+const PROJECT: &str = "https://gitlab.com/api/v4/projects/88319462";
+const MODEL: &str = "https://github.com/RankFTW/rhi-repo/releases/download/dlssnr-310.9.16-nvidia/nvngx_dlssnr_310.9.16-nvidia.zip";
+const MODEL_SHA: &str = "5277355f0578d36f2a25413d8c7ff4c6f9966cea5bad714305f23b20173e09f6";
+
+pub const VERSIONS: &str = "310.9.16 or 310.8.0";
+const ORIGINALS: [(&str, &str); 2] = [
+    (
+        "310.9.16",
+        "2bc19bc09a7b89dd44f73e2ac0108fcc586e2154bdd0830f242f4f040e28789f",
+    ),
+    (
+        "310.8.0",
+        "e16bcf15e16e13f527491cdf7845b2fe6521a738d8f7c9c721866a8496e1fc8e",
+    ),
+];
+const DLL_BYTES: u64 = 1 << 30;
+const UNZIP: &str = r#"
+import sys, zipfile
+from pathlib import PurePath
+path, most = sys.argv[1], int(sys.argv[2])
+if not zipfile.is_zipfile(path):
+    sys.exit()
+try:
+    with zipfile.ZipFile(path) as archive:
+        found = [entry for entry in archive.infolist() if PurePath(entry.filename).name.lower() == "nvngx_dlssnr.dll"]
+        if len(found) != 1:
+            sys.exit("This ZIP has more than one nvngx_dlssnr.dll." if found else "This ZIP has no nvngx_dlssnr.dll.")
+        with archive.open(found[0]) as dll:
+            sys.stdout.buffer.write(dll.read(most))
+except Exception:
+    sys.exit("This ZIP can't be read.")
+"#;
+
+const PYTHON: tool::Need = tool::tool("python3", "python", "python3", "python3");
 const NEEDS: &[tool::Need] = &[
     tool::tool("tar", "tar", "tar", "tar"),
-    tool::tool("python3", "python", "python3", "python3"),
+    PYTHON,
     tool::tool("c++", "gcc", "gcc-c++", "g++"),
     tool::header(
         "vulkan/vulkan.h",
@@ -36,18 +73,131 @@ fn build_stamp(model_hash: &str, bridge: &str) -> String {
     tool::sha256(format!("{model_hash}\n{SOURCE_SHA}\n{RELEASE_SHA}\n{bridge}").as_bytes())
 }
 
-pub fn install(dir: &Path, model: &Path, reporter: &Reporter) -> Result<(), Failure> {
-    let model = model.canonicalize().at(model.display())?;
+fn current(dir: &Path, model_hash: Option<&str>) -> bool {
+    let Ok(stamp) = fs::read_to_string(dir.join(dlssnr::BUILD_STAMP)) else {
+        return false;
+    };
+    let built_from = |hash: &str| stamp == build_stamp(hash, BRIDGE);
+    dlssnr::installed(dir)
+        && match model_hash {
+            Some(hash) => built_from(hash),
+            None => ORIGINALS.iter().any(|(_, original)| built_from(original)),
+        }
+}
+
+pub fn downloads() -> [Download; 3] {
+    let version = dlssnr::RELEASE;
+    let release = format!("DLSSNR-AMD-Vulkan-Linux-{version}-x86_64.tar.gz");
+    [
+        Download {
+            name: MODEL.rsplit('/').next().unwrap_or(MODEL).to_owned(),
+            url: MODEL.to_owned(),
+            sha256: MODEL_SHA,
+        },
+        Download {
+            name: format!("DLSSNR-AMD-{COMMIT}.tar.gz"),
+            url: format!("{PROJECT}/repository/archive.tar.gz?sha={COMMIT}"),
+            sha256: SOURCE_SHA,
+        },
+        Download {
+            url: format!("{PROJECT}/packages/generic/dlssnr-amd/{version}/{release}"),
+            name: release,
+            sha256: RELEASE_SHA,
+        },
+    ]
+}
+
+fn original(hash: &str) -> bool {
+    ORIGINALS.iter().any(|(_, known)| *known == hash)
+}
+
+fn unzipped(zip: &Path) -> Result<Vec<u8>, Failure> {
+    tool::require("read the ZIP", &[PYTHON])?;
+    let read = Command::new("python3")
+        .args(["-c", UNZIP])
+        .arg(zip)
+        .arg(DLL_BYTES.to_string())
+        .output()
+        .at("python3")?;
+    if read.status.success() {
+        Ok(read.stdout)
+    } else {
+        let why = String::from_utf8_lossy(&read.stderr);
+        Err(Failure::Requirement(why.trim().to_owned()))
+    }
+}
+
+fn refusal(dll: &[u8]) -> String {
+    let name: Vec<u8> = "DLSSNR".encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let named = version::resource(dll)
+        .is_ok_and(|info| info.windows(name.len()).any(|bytes| bytes == name));
+    let Some(version) = version::file_version(dll).filter(|_| named) else {
+        return format!("This file isn't nvngx_dlssnr.dll. Choose version {VERSIONS}, or its ZIP.");
+    };
+    let version = version.strip_suffix(".0").unwrap_or(&version);
+    if ORIGINALS.iter().any(|(known, _)| *known == version) {
+        format!(
+            "This nvngx_dlssnr.dll {version} is modified or damaged. Choose NVIDIA's original file."
+        )
+    } else {
+        format!("This nvngx_dlssnr.dll is version {version}. Choose version {VERSIONS}.")
+    }
+}
+
+fn check(model: &Path) -> Result<String, Failure> {
     if !model.is_file() {
         return Err(Failure::Config(format!(
             "DLSSNR-AMD model input is not a file: {}",
             model.display()
         )));
     }
-    let stamp = build_stamp(&tool::sha256_of(&model).at(model.display())?, BRIDGE);
-    if dlssnr::installed(dir)
-        && fs::read_to_string(dir.join(dlssnr::BUILD_STAMP)).is_ok_and(|hash| hash == stamp)
-    {
+    let hash = tool::sha256_of(model).at(model.display())?;
+    if original(&hash) {
+        return Ok(hash);
+    }
+    let mut dll = Vec::new();
+    let mut file = fs::File::open(model).at(model.display())?;
+    file.by_ref()
+        .take(2)
+        .read_to_end(&mut dll)
+        .at(model.display())?;
+    if dll == b"MZ" {
+        file.take(DLL_BYTES)
+            .read_to_end(&mut dll)
+            .at(model.display())?;
+    } else {
+        dll = unzipped(model)?;
+        let inside = tool::sha256(&dll);
+        if original(&inside) {
+            return Ok(inside);
+        }
+    }
+    Err(Failure::Requirement(refusal(&dll)))
+}
+
+pub fn plan(dir: &Path, model: Option<&Path>) -> Result<String, Failure> {
+    let hash = model.map(check).transpose()?;
+    if current(dir, hash.as_deref()) {
+        return Ok(format!("current in {}", dir.display()));
+    }
+    let source = model.map_or_else(|| MODEL.to_owned(), |file| file.display().to_string());
+    Ok(format!(
+        "would build the Vulkan adapter in {} using {source}",
+        dir.display()
+    ))
+}
+
+pub fn install(dir: &Path, model: Option<&Path>, reporter: &Reporter) -> Result<(), Failure> {
+    let chosen = match model {
+        Some(file) => {
+            let file = file.canonicalize().at(file.display())?;
+            reporter.installing("Checking nvngx_dlssnr.dll…");
+            let hash = check(&file)?;
+            Some((file, hash))
+        }
+        None => None,
+    };
+    if current(dir, chosen.as_ref().map(|(_, hash)| hash.as_str())) {
         reporter.note(&format!("DLSSNR-AMD: current in {}", dir.display()));
         return Ok(());
     }
@@ -58,24 +208,20 @@ pub fn install(dir: &Path, model: &Path, reporter: &Reporter) -> Result<(), Fail
     let release = work.path().join("release.tar.gz");
     let ready = work.path().join("install");
     fs::create_dir(&ready).at(ready.display())?;
-    let base = "https://gitlab.com/api/v4/projects/88319462";
-    let version = dlssnr::RELEASE;
-    let archive = format!("DLSSNR-AMD-Vulkan-Linux-{version}-x86_64.tar.gz");
+    let [published, code, package] = downloads();
+    let (model, hash) = match chosen {
+        Some(chosen) => chosen,
+        None => {
+            let zip = work.path().join(&published.name);
+            reporter.installing("Downloading nvngx_dlssnr.dll…");
+            sdk::fetch(&published.url, published.sha256, &zip, reporter)?;
+            let hash = check(&zip)?;
+            (zip, hash)
+        }
+    };
     reporter.installing("Downloading DLSSNR-AMD…");
-    sdk::fetch(
-        &format!("{base}/repository/archive.tar.gz?sha={COMMIT}"),
-        SOURCE_SHA,
-        &source,
-        reporter,
-    )?;
-    sdk::fetch(
-        &format!(
-            "{base}/packages/generic/dlssnr-amd/{version}/{archive}"
-        ),
-        RELEASE_SHA,
-        &release,
-        reporter,
-    )?;
+    sdk::fetch(&code.url, code.sha256, &source, reporter)?;
+    sdk::fetch(&package.url, package.sha256, &release, reporter)?;
     let root = format!("DLSSNR-AMD-{COMMIT}-{COMMIT}");
     let core = format!("{root}/linux/src/core");
     let license = format!("{root}/LICENSE");
@@ -143,7 +289,7 @@ pub fn install(dir: &Path, model: &Path, reporter: &Reporter) -> Result<(), Fail
         reporter,
     )
     .map_err(Failure::Build)?;
-    fs::write(ready.join(dlssnr::BUILD_STAMP), stamp).at(ready.display())?;
+    fs::write(ready.join(dlssnr::BUILD_STAMP), build_stamp(&hash, BRIDGE)).at(ready.display())?;
     if !dlssnr::installed(&ready) || crate::run::child::stopped() {
         return Err(Failure::Build(
             "DLSSNR-AMD installation did not complete".into(),

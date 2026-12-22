@@ -276,12 +276,12 @@ fn a_previous_build_is_restored_only_after_it_is_confirmed() {
     surface.frame();
 
     press(&surface, &ui, &[Action::Activate]);
-    press(&surface, &ui, &[DOWN; 11]);
+    press(&surface, &ui, &[DOWN; 12]);
     press(&surface, &ui, &[Action::Activate]);
     let after_selecting = restored.borrow().clone();
     press(&surface, &ui, &[RIGHT, Action::Activate]);
 
-    assert_eq!(after_selecting, []);
+    assert!(after_selecting.is_empty(), "{after_selecting:?}");
     assert_eq!(*restored.borrow(), [9]);
 }
 

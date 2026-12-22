@@ -141,7 +141,7 @@ pub fn configure(root: PathBuf, enabled: bool, prefer_silver: bool, controls: Co
     if let Some(install) = installation(&root, prefer_silver) {
         let _ = INSTALLATION.set(install);
     } else if enabled {
-        tracing::warn!("DLSSNR-AMD needs setup with a local nvngx_dlssnr.dll or ZIP");
+        tracing::warn!("DLSSNR-AMD is not installed");
     }
     edit_controls(|current| *current = controls);
     // Preserve the saved choice so it can still be switched off if setup went away.

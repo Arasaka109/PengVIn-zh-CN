@@ -6,13 +6,12 @@ use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicPtr, AtomicU16, AtomicU32, Ordering};
 
+use pengvin_gpu::topology::{RENDER_WORKERS, SIM_WORKERS};
 use pengvin_loader::replace::{Entry, ReplaceError, replace_all};
 
 const SLOTS: usize = 2048;
 const GROUP: usize = 1024;
 const BATCH: usize = 16;
-const SIM_WORKERS: u32 = 8;
-const RENDER_WORKERS: u32 = 5;
 
 #[repr(C)]
 struct Ring {
@@ -106,16 +105,6 @@ struct Signals {
 }
 
 static SIGNALS: OnceLock<Signals> = OnceLock::new();
-
-fn split_workers() -> bool {
-    use pengvin_linux::cpu::{self, Why};
-    let plan = pengvin_gpu::topology::plan();
-    let (Why::Domains { .. }, Some(sim), Some(render)) = (plan.why, plan.sim, plan.render) else {
-        return false;
-    };
-    let host = &cpu::host().0;
-    sim.and(&render).is_empty() && host.cores_in(&sim) == 8 && host.cores_in(&render) >= 8
-}
 
 unsafe fn backlog(queue: *mut Queue, limit: u32) -> u32 {
     unsafe {
@@ -295,7 +284,7 @@ pub(super) unsafe fn install(base: usize) -> Result<(), ReplaceError> {
         return Ok(());
     }
     let signal = base + 0x4da_4200;
-    let split = split_workers();
+    let split = pengvin_gpu::topology::plan().shares_render_workers();
     let publisher = body[..16].to_vec();
     let dispatcher = body[0xf0..0x101].to_vec();
     let rows = unsafe { std::slice::from_raw_parts((base + 0x527_18e0) as *const u8, 0x92) };

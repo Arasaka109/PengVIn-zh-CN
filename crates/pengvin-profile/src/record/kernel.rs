@@ -105,7 +105,7 @@ fn symbols(fd: OwnedFd) -> Vec<(u64, String)> {
 
 pub fn open(pid: i32, asks: &[u8]) -> Result<Opened, String> {
     use std::os::unix::process::CommandExt;
-    let helper = helper().ok_or("no kernel helper: `pengvin profiling install` puts one in with sudo")?;
+    let helper = helper().ok_or("no kernel helper: `cargo profiling profiling install` puts one in with sudo")?;
     let mut pair = [0i32; 2];
     // SAFETY: `socketpair` writes the two ints of `pair`.
     if unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0, pair.as_mut_ptr()) } != 0 {

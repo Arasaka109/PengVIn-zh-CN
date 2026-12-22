@@ -150,7 +150,7 @@ mod on {
                         String::new()
                     };
                     reporter.note(&format!(
-                        "profiling: {} ({:.1} MB, {} frames, {} events{lost}, {} samples{sampler}); read it with pengvin profiling show",
+                        "profiling: {} ({:.1} MB, {} frames, {} events{lost}, {} samples{sampler}); read it with cargo profiling profiling show",
                         done.path.display(),
                         done.bytes as f64 / 1_048_576.0,
                         done.frames,

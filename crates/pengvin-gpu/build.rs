@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 #[path = "../pengvin-shader/glsl.rs"]
 mod glsl;
-use glsl::compile;
+use glsl::{Job, compile};
 
 const UNDEF: u32 = 1;
 const EXT_INST_IMPORT: u32 = 11;
@@ -182,18 +182,20 @@ fn write(name: &str, bytes: &[u8], modes: &FloatModes, strip: bool) {
 }
 
 macro_rules! build {
-    ($name:ident, $source:literal, $args:expr, $stage:ident;
+    ($jobs:ident, $name:ident, $source:literal, $args:expr, $stage:ident;
         $($address:ident($stem:literal, $defines:expr, $wave64:expr, $push:ident) => [$(($suffix:literal, $ftz:expr $(, $strip:literal)?)),+],)+
     ) => {{
         let source = concat!("src/d3d12x/", $source);
         println!("cargo:rerun-if-changed={source}");
         $(
-            let bytes = compile(concat!(stringify!($name), $stem), source, &$args, &$defines);
-            $(
-                let modes = float_modes(stringify!($stage), $ftz);
-                write(concat!(stringify!($name), $stem, $suffix), &bytes, &modes, false);
-                $(write(concat!(stringify!($name), $stem, $suffix, $strip), &bytes, &modes, true);)?
-            )+
+            $jobs.push(Box::new(move || {
+                let bytes = compile(concat!(stringify!($name), $stem), source, &$args, &$defines);
+                $(
+                    let modes = float_modes(stringify!($stage), $ftz);
+                    write(concat!(stringify!($name), $stem, $suffix), &bytes, &modes, false);
+                    $(write(concat!(stringify!($name), $stem, $suffix, $strip), &bytes, &modes, true);)?
+                )+
+            }));
         )+
     }};
 }
@@ -205,31 +207,49 @@ macro_rules! programs {
     ($vis:vis enum $kind:ident in $folder:literal;
      $($(#[$doc:meta])* pub const $key:ident: $ty:ty = $value:expr;)*
      => $($name:ident($source:literal, $label:literal $(, $flag:literal)*),)*) => {{
-        let constants = [$(format!("-D{}={}u", stringify!($key), $value)),*];
-        let args = ["--target-env", "spirv1.5"];
+        let constants = std::sync::Arc::new([$(format!("-D{}={}u", stringify!($key), $value)),*]);
+        let mut jobs: Vec<Job<'static>> = Vec::new();
         $(
             let source = concat!("src/", $folder, "/", $source, ".comp");
             println!("cargo:rerun-if-changed={source}");
-            let defines = [$(concat!("-D", $flag),)*];
-            let options: Vec<_> = constants.iter().map(String::as_str).chain(defines).collect();
-            compile(stringify!($name), source, &args, &options);
+            jobs.push({
+                let constants = constants.clone();
+                Box::new(move || {
+                    let defines = [$(concat!("-D", $flag),)*];
+                    let options: Vec<_> = constants.iter().map(String::as_str).chain(defines).collect();
+                    compile(stringify!($name), source, &["--target-env", "spirv1.5"], &options);
+                })
+            });
         )*
+        jobs
     }};
 }
 
-fn builtins() {
+fn builtins(jobs: &mut Vec<Job<'static>>) {
     println!("cargo:rerun-if-changed=src/host_rt/prep.rs");
     println!("cargo:rerun-if-changed=src/d3d12x/kernels/programs.rs");
     println!("cargo:rerun-if-changed=src/d3d12x/records.glsl");
-    include!("src/host_rt/prep.rs");
-    include!("src/d3d12x/kernels/programs.rs");
-    let resolve = "src/rt_shadow_composite/resolve.comp";
-    compile("unpack", resolve, &[], &["-DPLAIN"]);
-    compile("resolve_pow2", resolve, &[], &["-DPOWER_OF_TWO_PITCHES"]);
+    jobs.extend(include!("src/host_rt/prep.rs"));
+    jobs.extend(include!("src/d3d12x/kernels/programs.rs"));
+    const RESOLVE: &str = "src/rt_shadow_composite/resolve.comp";
+    for (name, define) in [
+        ("unpack", "-DPLAIN"),
+        ("resolve_pow2", "-DPOWER_OF_TWO_PITCHES"),
+    ] {
+        jobs.push(Box::new(move || {
+            compile(name, RESOLVE, &[], &[define]);
+        }));
+    }
     println!("cargo:rerun-if-changed=src/external/reflection.glsl");
     println!("cargo:rerun-if-changed=src/external/raw.comp");
-    for (name, glass, water) in [("raw_opaque", "0", "0"), ("raw_water", "0", "1"), ("raw_glass", "1", "0")] {
-        compile(name, "src/external/raw.comp", &[], &[&format!("-DGLASS={glass}"), &format!("-DWATER={water}")]);
+    for (name, glass, water) in [
+        ("raw_opaque", "-DGLASS=0", "-DWATER=0"),
+        ("raw_water", "-DGLASS=0", "-DWATER=1"),
+        ("raw_glass", "-DGLASS=1", "-DWATER=0"),
+    ] {
+        jobs.push(Box::new(move || {
+            compile(name, "src/external/raw.comp", &[], &[glass, water]);
+        }));
     }
     for (dir, name) in [
         ("rt_shadow_composite", "resolve"),
@@ -243,7 +263,7 @@ fn builtins() {
     ] {
         let source = format!("src/{dir}/{name}.comp");
         println!("cargo:rerun-if-changed={source}");
-        compile(name, &source, &[], &[]);
+        jobs.push(Box::new(move || drop(compile(name, &source, &[], &[]))));
     }
 }
 
@@ -253,7 +273,8 @@ macro_rules! shaders {
     })*) => {
         fn main() {
             println!("cargo:rerun-if-changed=build.rs");
-            builtins();
+            let mut jobs = Vec::new();
+            builtins(&mut jobs);
             println!("cargo:rerun-if-changed=src/d3d12x/native/registry.rs");
             println!("cargo:rerun-if-changed=src/d3d12x/mesh_buffers.glsl");
             println!("cargo:rerun-if-changed=src/d3d12x/turns.glsl");
@@ -262,8 +283,9 @@ macro_rules! shaders {
             let mut modules = BTreeSet::new();
             $(
                 assert!(modules.insert(stringify!($name)), "duplicate native shader: {}", stringify!($name));
-                variants!($stage $(($lanes, $math))?, build, $name, $source, $args, $stage);
+                variants!($stage $(($lanes, $math))?, build, jobs, $name, $source, $args, $stage);
             )*
+            glsl::run(jobs);
         }
     };
 }

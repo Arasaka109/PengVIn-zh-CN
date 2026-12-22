@@ -362,6 +362,7 @@ export global App {
     callback stop();
     callback force-stop();
     callback setup(Component);
+    callback choose-model();
     callback update();
     callback restore-build(int);
     callback check-updates();
@@ -2371,10 +2372,13 @@ component StepRow inherits Rectangle {
                 Rectangle { height: Ink.space-1; border-radius: self.height / 2; background: Ink.control; clip: true;
                     Rectangle { x: 0; width: parent.width * root.item.progress; border-radius: parent.height / 2; background: Ink.accent; } } }
         }
+        if root.item.component == Component.dlssnr: VerticalLayout { alignment: center;
+            Action { label: "Choose file…"; icon: "folder"; kind: ActionKind.quiet; enabled: App.free; activate => { App.choose-model(); } }
+        }
         VerticalLayout { alignment: center;
             Action {
-                label: root.item.component == Component.dlssnr ? "Choose model…" : root.item.state == StepState.done ? "Check files" : root.item.state == StepState.failed ? "Retry" : "Install";
-                icon: root.item.component == Component.dlssnr ? "folder" : root.item.state == StepState.failed ? "refresh" : "download";
+                label: root.item.state == StepState.done ? "Check files" : root.item.state == StepState.failed ? "Retry" : "Install";
+                icon: root.item.state == StepState.failed ? "refresh" : "download";
                 enabled: App.free; activate => { App.setup(root.item.component); }
             }
         }
@@ -2852,7 +2856,7 @@ component WelcomeComponent inherits Rectangle {
         : root.item.component == Component.dlss ? "NVIDIA's upscaler, for GeForce RTX cards."
         : root.item.component == Component.dlssg ? "NVIDIA's frame generation, for GeForce RTX 40 cards and newer."
         : root.item.component == Component.xess ? "Intel's upscaler, for most recent cards."
-        : root.item.component == Component.dlssnr ? (root.running || root.item.state == StepState.failed ? "Refines detail on Radeon RX 9000 cards." : root.item.meta)
+        : root.item.component == Component.dlssnr ? "Refines detail on Radeon RX 9000 cards."
         : root.item.component == Component.xefg ? "Intel's frame generation."
         : "Frame generation for any card, in beta.";
     property <bool> running: root.item.state == StepState.running;
@@ -2877,8 +2881,8 @@ component WelcomeComponent inherits Rectangle {
             }
             VerticalLayout { alignment: center;
                 Action {
-                    label: root.done ? "Installed" : root.item.component == Component.dlssnr ? "Choose model…" : root.item.state == StepState.failed ? "Retry" : "Install";
-                    icon: root.done ? "check" : root.item.component == Component.dlssnr ? "folder" : root.item.state == StepState.failed ? "refresh" : "download";
+                    label: root.done ? "Installed" : root.item.state == StepState.failed ? "Retry" : "Install";
+                    icon: root.done ? "check" : root.item.state == StepState.failed ? "refresh" : "download";
                     kind: root.amd-driver && !root.done ? ActionKind.primary : ActionKind.secondary;
                     enabled: App.free && !root.done; activate => { App.setup(root.item.component); }
                 }
