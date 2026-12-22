@@ -321,11 +321,8 @@ fn place(what: &str, calls: &[Call<'_>]) -> Result<bool, ReplaceError> {
 }
 
 unsafe fn rate_of(title: &Title, director: *const u8) -> *mut u8 {
-    unsafe { part_of(director, ((title.base + 0xabb_e8d0) as *const u8).read()) }
-}
-
-unsafe fn part_of(director: *const u8, kind: u8) -> *mut u8 {
     unsafe {
+        let kind = ((title.base + 0xabb_e8d0) as *const u8).read();
         let first = director.add(0x18 + usize::from(kind) * 6);
         for i in 0..6 {
             let slot = first.add(i).read();

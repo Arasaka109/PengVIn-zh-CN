@@ -1,28 +1,33 @@
 use super::{DUE, FORCED, FRAME, HIDDEN, PED, RATES, TITLE, VIEWS, last_seen};
-use super::{part_of, player, rate_of, read, same};
+use super::{player, rate_of, read, same};
 use pengvin_loader::replace::{Call, ReplaceError, replace_all};
 use std::sync::OnceLock;
 
 const AFTER_PHYSICS: u8 = 0x4;
-const POSE: usize = 0x92e_3528;
-const GROUP: usize = 0xe8;
+const GROUPS: usize = 0xab7_ef10;
 
 type AfterPhysics = unsafe extern "win64" fn(*const u8, usize, usize, usize) -> u64;
 type AfterCamera = unsafe extern "win64" fn(*mut u8, f32, usize) -> u64;
+type GroupOf = unsafe extern "win64" fn(*const u8, u32) -> *const u8;
 
 struct Passes {
     after_physics: AfterPhysics,
     after_camera: AfterCamera,
+    group_of: GroupOf,
 }
 
 static PASSES: OnceLock<Passes> = OnceLock::new();
 
 /// People posed together wait for each other's update, so skipping one stops the frame for good.
-unsafe fn grouped(director: *const u8, pose: u8) -> bool {
+unsafe fn grouped(id: u32) -> bool {
     unsafe {
-        let pose = part_of(director, pose);
-        !pose.is_null() && read::<usize>(pose, GROUP) != 0
+        let groups: *const u8 = TITLE.get().unwrap().global(GROUPS);
+        !groups.is_null() && shared((PASSES.get().unwrap().group_of)(groups.add(0x280), id))
     }
+}
+
+unsafe fn shared(group: *const u8) -> bool {
+    unsafe { !group.is_null() && read::<u32>(group, 4) > 1 }
 }
 
 unsafe fn unwatched(director: *const u8, rate: *const u8, frame: u32) -> bool {
@@ -34,7 +39,7 @@ unsafe fn unwatched(director: *const u8, rate: *const u8, frame: u32) -> bool {
             && read::<u8>(rate, 0xe8) & VIEWS == 0
             && read::<u8>(rate, 0x119) & FORCED == 0
             && last_seen(read(entity, 0x9c)).is_some_and(|last| frame.wrapping_sub(last) > HIDDEN)
-            && !grouped(director, TITLE.get().unwrap().global(POSE))
+            && !grouped(read(entity, 0x9c))
     }
 }
 
@@ -82,9 +87,13 @@ pub(super) unsafe fn install(base: usize) -> Result<(), ReplaceError> {
         0x500_1cab,
         "85775994050069c31343b4feb3dd52de67f4c236af213a74b07ef8b9ed797779",
     ) && same(
-        0x4ed_e945,
-        0x4ed_e9ae,
-        "9c3f532edef22e0c18ca6ea9de7683d487c1a722db215bc0fcc15bf933fcb83e",
+        0x4ec_a690,
+        0x4ec_a72f,
+        "1e42eccef081453658741f1edb9fdd4d7f2b767caab5a5db079d99622d1a20fa",
+    ) && same(
+        0x4ec_a8c0,
+        0x4ec_aa05,
+        "1a3eef293eaea2056edc964f213bf414d5671a79f5c365f66966dccaf7ebb6cb",
     );
     if !known {
         tracing::warn!("unwatched people: keeping the title's own");
@@ -94,6 +103,7 @@ pub(super) unsafe fn install(base: usize) -> Result<(), ReplaceError> {
         Passes {
             after_physics: std::mem::transmute::<usize, AfterPhysics>(base + 0x506_4f50),
             after_camera: std::mem::transmute::<usize, AfterCamera>(base + 0x500_1b40),
+            group_of: std::mem::transmute::<usize, GroupOf>(base + 0x4ec_a8c0),
         }
     };
     if PASSES.set(passes).is_err() {
@@ -128,23 +138,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_people_posed_together_are_grouped() {
-        const KIND: u8 = 2;
-        const SLOT: u8 = 3;
-        let mut pose = [0u64; 0x20];
-        let mut director = [0u64; 0x40];
-        let at = director.as_mut_ptr().cast::<u8>();
-        let row = 0x18 + usize::from(KIND) * 6;
+    fn a_group_of_one_waits_for_nobody() {
         unsafe {
-            at.add(row).write_bytes(0x1e, 6);
-            assert!(!grouped(at, KIND), "no pose");
-            at.add(row + 1).write(SLOT);
-            let held = at.add(0xa0 + usize::from(SLOT) * 8).cast::<*mut u64>();
-            held.write(pose.as_mut_ptr());
-            assert!(!grouped(at, KIND), "a pose of their own");
-            pose[GROUP / 8] = 1;
-            held.write(pose.as_mut_ptr());
-            assert!(grouped(at, KIND), "a pose shared with others");
+            assert!(!shared(std::ptr::null()));
+            assert!(!shared([4u32, 1].as_ptr().cast()));
+            assert!(shared([4u32, 2].as_ptr().cast()));
         }
     }
 }
