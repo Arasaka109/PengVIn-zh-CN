@@ -103,6 +103,10 @@ unsafe extern "win64" fn launch(dispatch: *const Dispatch) -> u8 {
     }
 }
 
+pub(super) fn ranges() -> usize {
+    drain as *const () as usize
+}
+
 unsafe extern "win64" fn drain(ranges: *const Ranges, job: *const u8) {
     unsafe {
         let title = TITLE.get().unwrap();

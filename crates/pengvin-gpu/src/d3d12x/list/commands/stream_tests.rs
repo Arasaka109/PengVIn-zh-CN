@@ -5,6 +5,7 @@ use pengvin_shader::spirv::STREAM_BASE;
 
 fn draw(shader: u64, rows: std::ops::Range<u32>) -> StreamDraw {
     StreamDraw {
+        indirect: None,
         shader,
         words: std::array::from_fn(|i| i as u32 + 100),
         rows,

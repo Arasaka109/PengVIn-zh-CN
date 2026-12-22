@@ -15,6 +15,8 @@ use crate::object::{
 use crate::resource::{self, PAGEABLE_IIDS};
 use crate::vk::compose::Space;
 
+mod sender;
+
 const QUEUE_IIDS: [Iid; 4] = [
     guid(
         0x0ec870a6,
@@ -29,6 +31,7 @@ const QUEUE_IIDS: [Iid; 4] = [
 
 const TIMESTAMP_FREQUENCY: u64 = 100_000_000;
 const PAGE: u64 = 64 << 10;
+const SIGNALS_SLIDE_OVER: usize = 12;
 
 #[repr(C)]
 struct CommandQueue {
@@ -42,6 +45,9 @@ struct CommandQueue {
 impl Drop for CommandQueue {
     fn drop(&mut self) {
         let key = self as *const Self as usize;
+        if sender::on() {
+            sender::hand_and_wait(key, self.lane, SmallVec::new());
+        }
         let mut order = order();
         let line = order.lines.remove(&key);
         if let Some(line) = &line {
@@ -65,7 +71,8 @@ impl Drop for CommandQueue {
                 "a command queue released with work still waiting on fences no queue has signaled"
             );
         }
-        drain(order);
+        drop(order);
+        cpu_signaled();
         drop(line);
         sync::unassign(self.lane);
     }
@@ -346,6 +353,24 @@ impl Order {
         }
     }
 
+    fn graphics_starves(&self) -> bool {
+        let fronts = || self.lines.values().filter_map(|line| Some((line.lane == sync::GRAPHICS, line.ops.front()?)));
+        fronts().any(|(graphics, front)| graphics && front.structures.is_none())
+            && fronts().any(|(graphics, _)| !graphics)
+            && sync::lane_backlog(sync::GRAPHICS) < 2
+    }
+
+    fn worth_waiting(&self) -> Option<sender::Linger> {
+        let mut lines = self.lines.values().filter(|line| !line.ops.is_empty());
+        let line = lines.next()?;
+        let alone = line.ops.len() == 1 && lines.next().is_none();
+        let joins = matches!(line.ops.front()?.op, Op::Execute(_)) && sync::lane_joins(line.lane);
+        if !alone || !joins || self.holding(line).is_some() {
+            return None;
+        }
+        Some(if sync::lane_backlog(line.lane) > 2 { sender::Linger::Whole } else { sender::Linger::Next })
+    }
+
     fn earlier_in_flight(&self, key: usize, given: u64) -> bool {
         self.lines
             .iter()
@@ -540,6 +565,23 @@ impl Order {
         })
     }
 
+    fn structures_before(&self, key: usize, given: u64) -> bool {
+        self.lines.iter().any(|(&k, line)| {
+            k != key && line.ops.iter().take_while(|op| op.given < given).any(|op| op.structures.is_some())
+        })
+    }
+
+    fn awaited_elsewhere(&self, key: usize, marks: &[sync::Marked]) -> bool {
+        !marks.is_empty()
+            && self.lines.iter().any(|(&k, line)| {
+                k != key
+                    && matches!(
+                        line.ops.front().and_then(|f| f.hold.as_ref()),
+                        Some(Hold::Memory(gate)) if self.gate_in_batch(gate, marks).is_some_and(|w| w.in_batch)
+                    )
+            })
+    }
+
     /// Resolves `gate` against both already-sent `self.marks` and `pending_marks` from earlier
     /// command buffers accumulated into the same unsubmitted batch.
     fn gate_in_batch(&self, gate: &Gate, pending_marks: &[sync::Marked]) -> Option<GateWriters> {
@@ -607,8 +649,14 @@ impl Order {
         mut invalidate: impl FnMut(),
         mut recorded_readback: impl FnMut(&[VkCommandBuffer]) -> bool,
     ) {
-        while let Some(front) = self.lines.get(&key).and_then(|l| l.ops.front()) {
+        let covered = |sem: VkSemaphore, point: u64| waits.iter().any(|&(ws, wv)| ws == sem && wv >= point);
+        while let Some((lane, front)) = self.lines.get(&key).and_then(|l| Some((l.lane, l.ops.front()?))) {
             if !self.mappings.passed(front.after) || self.held_for_apply(front) {
+                break;
+            }
+            if self.awaited_elsewhere(key, &acc.marks)
+                || (front.structures.is_some() && self.structures_before(key, front.given))
+            {
                 break;
             }
             match &front.op {
@@ -643,15 +691,10 @@ impl Order {
                     if front.dependencies.gpu_wait || front.mark != mark {
                         break;
                     }
-                    let starting_new_segment = !acc.segments.last().expect("at least one segment").signals.is_empty();
-                    if starting_new_segment {
-                        // Conservatively keep wait-bearing ops at segment 0 of their own submit,
-                        // even though vkQueueSubmit2's ALL_COMMANDS wait scope extends in
-                        // submission order to subsequent segments.
-                        if !front.waits.is_empty() {
-                            break;
-                        }
-                    } else if !front.waits.iter().all(|w| waits.iter().any(|&(ws, wv)| ws == w.sem && wv >= w.value)) {
+                    let after_signal = !acc.segments.last().expect("at least one segment").signals.is_empty();
+                    let slides = after_signal && lane != sync::GRAPHICS && acc.merged_ops < SIGNALS_SLIDE_OVER;
+                    let starting_new_segment = after_signal && !slides;
+                    if !front.waits.iter().all(|w| covered(w.sem, w.value)) {
                         break;
                     }
                     let next_readback = recorded_readback(next_cmds);
@@ -663,20 +706,18 @@ impl Order {
                         Some(Hold::A8Copy(_)) => break,
                         Some(Hold::Memory(gate)) => match self.gate_in_batch(gate, &acc.marks) {
                             Some(writers) => {
+                                let mut flush = writers.in_batch;
                                 let all_covered = writers.external.iter().all(|&(sem, pt)| {
-                                    Some(sem) == lane_sem
-                                        || (!starting_new_segment
-                                            && waits.iter().any(|&(ws, wv)| ws == sem && wv >= pt))
+                                    if Some(sem) != lane_sem && covered(sem, pt) {
+                                        return true;
+                                    }
+                                    flush = true;
+                                    Some(sem) == lane_sem || sync::lane_passed(sem, pt)
                                 });
-                                if !all_covered {
+                                if !all_covered || (flush && barrier_cmd.is_none()) {
                                     break;
                                 }
-                                let same_lane = writers.in_batch
-                                    || writers.external.iter().any(|&(sem, _)| Some(sem) == lane_sem);
-                                if same_lane && barrier_cmd.is_none() {
-                                    break;
-                                }
-                                same_lane
+                                flush
                             }
                             None if published_meets(gate) => false,
                             None => break,
@@ -703,7 +744,11 @@ impl Order {
                         acc.counted_marks += 1;
                     }
                     acc.cmds.extend(next_cmds);
-                    acc.segments.last_mut().expect("at least one segment").cmd_end = acc.cmds.len();
+                    let end = acc.cmds.len();
+                    let slid = if slides { 0 } else { acc.segments.len() - 1 };
+                    for segment in &mut acc.segments[slid..] {
+                        segment.cmd_end = end;
+                    }
                     acc.merged_ops += 1;
                     acc.wait_fences.extend(popped_waits.into_iter().map(|w| w.fence));
                     acc.marks.extend(dependencies.marks);
@@ -901,7 +946,7 @@ impl std::ops::DerefMut for OrderGuard {
 
 fn order() -> OrderGuard {
     let mut g = ORDER.lock().unwrap_or_else(|e| e.into_inner());
-    g.get_or_insert_with(Order::default);
+    sender::take(g.get_or_insert_with(Order::default));
     OrderGuard(g)
 }
 
@@ -917,6 +962,17 @@ fn enqueue(q: &CommandQueue, waits: Vec<FenceWait>, op: Op) {
     enqueue_all(q, SmallVec::from_buf([Pending::new(waits, None, op)]));
 }
 
+/// Preserve the boundary at enqueue, even if a worker delays submission.
+fn note_boundaries(key: usize, pending: &[Pending]) {
+    for item in pending {
+        match &item.op {
+            Op::Execute(cmds) => crate::vk::dlssg::enqueued(key, cmds),
+            Op::Present(_, frame, ..) => crate::vk::dlssg::present_enqueued(key, *frame),
+            _ => {}
+        }
+    }
+}
+
 fn enqueue_all(q: &CommandQueue, mut pending: SmallVec<[Pending; 1]>) {
     for item in &mut pending {
         if let Op::Execute(cmds) = &item.op
@@ -926,9 +982,25 @@ fn enqueue_all(q: &CommandQueue, mut pending: SmallVec<[Pending; 1]>) {
         }
     }
     let key = q as *const CommandQueue as usize;
+    note_boundaries(key, &pending);
+    if sender::on() {
+        sender::hand(key, q.lane, pending);
+        return;
+    }
     let mut order = order();
     take_in(&mut order, key, q.lane, pending);
-    drain(order);
+    drain(order, false);
+}
+
+fn enqueue_now(q: &CommandQueue, waits: Vec<FenceWait>, op: Op) -> u64 {
+    if sender::on() {
+        let key = q as *const CommandQueue as usize;
+        let pending = SmallVec::from_buf([Pending::new(waits, None, op)]);
+        note_boundaries(key, &pending);
+        return sender::hand_and_wait(key, q.lane, pending);
+    }
+    enqueue(q, waits, op);
+    0
 }
 
 fn take_in(order: &mut Order, key: usize, lane: usize, pending: impl IntoIterator<Item = Pending>) {
@@ -952,12 +1024,6 @@ fn take_in(order: &mut Order, key: usize, lane: usize, pending: impl IntoIterato
                 mappings.unapplied.insert(mappings.asked);
             }
         }
-        // Preserve the boundary at enqueue, even if a worker delays submission.
-        match &p.op {
-            Op::Execute(cmds) => crate::vk::dlssg::enqueued(key, cmds),
-            Op::Present(_, frame, ..) => crate::vk::dlssg::present_enqueued(key, *frame),
-            _ => {}
-        }
         p.after = p.barrier.map_or(mappings.asked, |n| n - 1);
         if let Op::Present(_, _, Some(timing), _, _) = &mut p.op {
             timing.queued_at_ns = crate::frame::monotonic_ns();
@@ -969,7 +1035,11 @@ fn take_in(order: &mut Order, key: usize, lane: usize, pending: impl IntoIterato
 }
 
 pub(crate) fn cpu_signaled() {
-    drain(order());
+    if sender::on() {
+        sender::call();
+        return;
+    }
+    drain(order(), false);
 }
 
 /// Lists with a memory wait the card runs, being sent or sent and not seen passed: such a list
@@ -994,7 +1064,7 @@ fn held(order: &mut Order, key: usize, by: Holds) {
     }
 }
 
-fn drain(mut order: OrderGuard) {
+fn drain(mut order: OrderGuard, sender: bool) {
     let _work = crate::frame::FrameWork::enter();
     #[cfg(test)]
     let _purge_guard = PURGE_TEST_LOCK.read().unwrap_or_else(|e| e.into_inner());
@@ -1002,20 +1072,31 @@ fn drain(mut order: OrderGuard) {
     #[cfg(test)]
     drop(_purge_guard);
     let mut keys = SmallVec::<[usize; 8]>::new();
+    let mut lingered = !sender;
     loop {
+        if !std::mem::replace(&mut lingered, true)
+            && let Some(until) = order.worth_waiting()
+        {
+            drop(order);
+            sender::linger(until);
+            order = self::order();
+        }
         let mut progressed = false;
         keys.clear();
         keys.extend(order.lines.keys().copied());
         // Check queues with a ready page-mapping copy at the front first so `pengvin-remaps`
         // receives the next legal copy (once earlier-given work is sent) before this drain
         // blocks in prologue recording or `vkQueueSubmit2` for later work.
+        let graphics_first = order.graphics_starves();
         keys.sort_by_key(|key| {
-            !matches!(
-                order.lines.get(key).and_then(|l| l.ops.front()).map(|f| &f.op),
-                Some(Op::Mappings(..))
-            )
+            let line = order.lines.get(key);
+            let front = line.and_then(|l| l.ops.front());
+            let first = line.is_some_and(|l| l.lane == sync::GRAPHICS) && front.is_some_and(|f| f.structures.is_none());
+            let later = graphics_first && !first;
+            let given = front.map_or(0, |f| f.given);
+            (!matches!(front.map(|f| &f.op), Some(Op::Mappings(..))), later, given)
         });
-        for &key in &keys {
+        'lines: for &key in &keys {
             while let Some(line) = order.lines.get(&key) {
                 let Some(front) = line.ops.front() else {
                     break;
@@ -1142,6 +1223,7 @@ fn drain(mut order: OrderGuard) {
                     }
                     Op::Present(planes, title_frame, timing, token, plan) => {
                         pengvin_core::diagnostics::perf::title::step(pengvin_core::diagnostics::perf::Subsystem::Queue);
+                        sender::presenting();
                         let timing = timing.map(|call| {
                             let hold_ns = crate::frame::monotonic_ns() - call.queued_at_ns;
                             crate::light::Counter::Queue.add(hold_ns);
@@ -1191,6 +1273,10 @@ fn drain(mut order: OrderGuard) {
                         }
                     }
                 }
+                if sender {
+                    lingered = false;
+                    break 'lines;
+                }
             }
         }
         if !progressed {
@@ -1207,6 +1293,7 @@ pub(crate) fn start_drain() {
     static DRAINER: Once = Once::new();
     DRAINER.call_once(|| {
         reserve_published();
+        sender::start();
         let spawned = crate::host_thread::spawn(pengvin_linux::thread::Class::Present, "pengvin-drain", || {
             crate::topology::pin_background_worker();
             let (pending, wake) = &POST_REMAP_DRAIN;
@@ -1221,7 +1308,7 @@ pub(crate) fn start_drain() {
                     }
                     *p = false;
                 }
-                drain(order());
+                cpu_signaled();
             }
         });
         if let Err(error) = spawned {
@@ -1231,6 +1318,10 @@ pub(crate) fn start_drain() {
 }
 
 fn wake_drain() {
+    if sender::on() {
+        sender::call();
+        return;
+    }
     let (pending, wake) = &POST_REMAP_DRAIN;
     let mut p = pending.lock().unwrap_or_else(|e| e.into_inner());
     if !*p {
@@ -1782,6 +1873,7 @@ extern "win64" fn execute(this: This, count: u32, lists_ptr: *const This) {
         return;
     }
     let _executing = pengvin_probe::span!("d3d12x: command lists are handed to the queue", count);
+    sender::rouse();
     let q = queue(this);
     let lists = unsafe { std::slice::from_raw_parts(lists_ptr, count as usize) };
     let mut pending = SmallVec::<[Pending; 1]>::new();
@@ -2055,7 +2147,11 @@ extern "win64" fn present(
         let waits = q.drain_waits();
         // Authorised on the title's thread: held here, it runs no frame ahead.
         let plan = crate::pacing::policy().authorize(token);
-        enqueue(q, waits, Op::Present(resolved, title_frame, timing.as_mut().and_then(crate::frame::PresentCall::queued).or_else(crate::frame::QueuedPresent::light), token, Some(plan)));
+        let call = timing.as_mut().and_then(crate::frame::PresentCall::queued).or_else(crate::frame::QueuedPresent::light);
+        let sending_ns = enqueue_now(q, waits, Op::Present(resolved, title_frame, call, token, Some(plan)));
+        if let Some(timing) = &mut timing {
+            timing.count_as_busy(sending_ns);
+        }
         return S_OK;
     }
     // Nothing made to hand over: its present is done all the same, so that its flip wait ends.
@@ -3022,8 +3118,6 @@ mod tests {
         );
         assert_eq!(ok_marked, vec![(true, 1), (false, 1), (true, 2), (false, 2)]);
 
-        // Conservatively stop before starting a new segment when the next Execute carries explicit
-        // waits or a cross-lane memory gate (kept at segment 0 of its own submit).
         order.lines.get_mut(&1).unwrap().ops.clear();
         order.lines.get_mut(&1).unwrap().ops.extend([
             sig(&f1, 100, 1),
@@ -3042,9 +3136,9 @@ mod tests {
             false,
         );
         order.coalesce_execute(1, &[(other_sem, 7)], None, Some(20), Some(999), &mut acc_wait, || {}, |_| false);
-        assert_eq!(&*acc_wait.cmds, &[10]);
-        assert_eq!(acc_wait.segments.len(), 1);
-        assert_eq!(order.lines[&1].ops.len(), 1, "new segment stopped before Execute with explicit waits");
+        assert_eq!(&*acc_wait.cmds, &[10, 20]);
+        assert_eq!(acc_wait.segments.len(), 2);
+        assert!(order.lines[&1].ops.is_empty(), "covered explicit waits join the batch in a new segment");
 
         order.lines.get_mut(&1).unwrap().ops.clear();
         order.lines.get_mut(&1).unwrap().ops.extend([
@@ -3064,8 +3158,8 @@ mod tests {
             false,
         );
         order.coalesce_execute(1, &[(other_sem, 7)], None, Some(20), Some(999), &mut acc_x, || {}, |_| false);
-        assert_eq!(&*acc_x.cmds, &[11]);
-        assert_eq!(order.lines[&1].ops.len(), 1, "new segment stopped before cross-lane Hold::Memory");
+        assert_eq!(&*acc_x.cmds, &[11, 21]);
+        assert!(order.lines[&1].ops.is_empty(), "a covered cross-lane gate joins the batch without a barrier");
 
         // When another queue waits on a signaled fence, stop right after taking that Signal so it wakes early.
         order.lines.get_mut(&1).unwrap().ops.clear();

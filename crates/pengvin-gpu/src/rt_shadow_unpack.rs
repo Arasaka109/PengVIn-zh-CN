@@ -99,9 +99,10 @@ static RESOLVE_POW2_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/resol
 /// Atlas slots and tile maps are 8x8 texels per tile.
 const TILE: u32 = 8;
 const SCAN_GROUP: u32 = 16;
-/// Work items the list holds (8 MiB): one per atlas slot up to 8192 x 8192 atlases; the Pro preset's has 294,912 slots
-/// (Hufflez's build sizes it `max(max_slots, 262144)` each time).
-const WORK_ITEMS: u64 = 1 << 20;
+/// Work items the list holds (16 MiB): one per atlas slot; the Pro preset's atlas has 294,912 slots, and four times
+/// that at native 4K (Hufflez's build sizes it `max(max_slots, 262144)` each time).
+const WORK_ITEMS: u64 = 1 << 21;
+const _: () = assert!(WORK_ITEMS >= 4 * 294_912);
 /// The resolve's fixed group count; each group walks the list in strides of it.
 const RESOLVE_GROUPS: u32 = 4096;
 

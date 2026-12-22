@@ -2961,6 +2961,7 @@ pub fn resolve(_dll: &str, name: &str) -> Option<usize> {
         // `api-ms-win-core-file-l1-1-0` exports them; `time` has them.
         "FileTimeToLocalFileTime" => crate::time::FileTimeToLocalFileTime as *const () as usize,
         "LocalFileTimeToFileTime" => crate::time::LocalFileTimeToFileTime as *const () as usize,
+        "CompareFileTime" => crate::time::CompareFileTime as *const () as usize,
         "NtReadFile" => crate::nt::NtReadFile as *const () as usize,
         "NtWriteFile" => crate::nt::NtWriteFile as *const () as usize,
         _ => return None,

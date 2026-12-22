@@ -130,7 +130,7 @@ fn model(dir: &Path, preset: Active) -> bool {
                 Active::RayF => (
                     "rr.txt",
                     "D4RR0002",
-                    &["rr.txt", "enc0.spv", "enc0-aux.bin", "post.spv"],
+                    &["rr.txt", "enc0.spv", "enc0-aux.bin", "post.spv", "post32.spv"],
                 ),
                 _ => (
                     "rr.txt",
@@ -621,14 +621,20 @@ fn manifest(src: &Path, dir: &Path, reporter: &Reporter) -> Result<(), Failure> 
 
 fn ray_options(preset: Active, card: Arithmetic) -> &'static [(&'static str, &'static str)] {
     match (preset, card) {
+        (Active::RayF, Arithmetic::Fp8) => &[("D4R_RR_GFX11", "0"), ("D4R_RR_POST_3_2", "1")],
         (_, Arithmetic::Fp8) => &[("D4R_RR_GFX11", "0")],
-        (Active::RayF, Arithmetic::Half) => &[("D4R_RR_GFX11", "1"), ("D4R_RR_ULTRA", "1")],
+        (Active::RayF, Arithmetic::Half) => &[
+            ("D4R_RR_GFX11", "1"),
+            ("D4R_RR_ULTRA", "1"),
+            ("D4R_RR_POST_3_2", "1"),
+        ],
         (_, Arithmetic::Half) => &[("D4R_RR_GFX11", "1")],
         (_, Arithmetic::Dot2) => &[
             ("D4R_RR_GFX10", "1"),
             ("D4R_RR_GFX10_INT8", "1"),
             ("D4R_RR_G10_QK16", "enc0 dec0_0 dec0_1"),
             ("D4R_RR_G10_ACC16", "enc3 enc4 enc5 dec4_0 dec4_1 dec3_0 dec3_1"),
+            ("D4R_RR_POST_3_2", "1"),
         ],
     }
 }
@@ -1082,6 +1088,49 @@ mod tests {
 
         files.reconstruction = Reconstruction::Off;
         assert!(super::native_ready(&files, saved).unwrap().reconstruction);
+    }
+
+    #[test]
+    fn ray_f_requires_post32_for_native_scaling() {
+        use pengvin_gpu::external::dlss::{Active, Arithmetic};
+        use std::fs;
+
+        for card in Arithmetic::ALL {
+            assert!(
+                super::ray_options(Active::RayF, card).contains(&("D4R_RR_POST_3_2", "1")),
+                "preset F on {card:?} must build post32.spv"
+            );
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let variant = dir.path().join("rr-f-gfx10");
+        fs::create_dir(&variant).unwrap();
+        let rr_txt = "D4RR0002\npreset 6\narithmetic gfx10\n";
+        let mut hashes = serde_json::Map::new();
+        for (name, body) in [
+            ("rr.txt", rr_txt),
+            ("enc0.spv", "enc0"),
+            ("enc0-aux.bin", "aux"),
+            ("post.spv", "post"),
+        ] {
+            fs::write(variant.join(name), body).unwrap();
+            hashes.insert(name.into(), super::tool::sha256(body.as_bytes()).into());
+        }
+        fs::write(
+            variant.join("files.sha256.json"),
+            serde_json::Value::Object(hashes.clone()).to_string(),
+        )
+        .unwrap();
+        assert!(!super::models(dir.path(), Active::RayF, &[Arithmetic::Dot2]));
+
+        fs::write(variant.join("post32.spv"), "post32").unwrap();
+        hashes.insert("post32.spv".into(), super::tool::sha256(b"post32").into());
+        fs::write(
+            variant.join("files.sha256.json"),
+            serde_json::Value::Object(hashes).to_string(),
+        )
+        .unwrap();
+        assert!(super::models(dir.path(), Active::RayF, &[Arithmetic::Dot2]));
     }
 
     #[test]

@@ -50,6 +50,7 @@ pub struct Device {
     pub physical_device: VkPhysicalDevice,
     pub get_device_proc_addr: PFN_vkGetDeviceProcAddr,
     pub fp8: bool,
+    pub emulated_fp8: bool,
     pub kmd_adapter: Option<(u32, u32)>,
     pub missing: Vec<&'static str>,
 }
@@ -77,6 +78,7 @@ pub fn device() -> Option<Device> {
         physical_device: ctx.physical_device,
         get_device_proc_addr: ctx.inst.get_device_proc_addr,
         fp8: e.fp8_cooperative_matrix,
+        emulated_fp8: e.fp8_emulated,
         kmd_adapter: ctx.host().amdgpu_info.map(|info| (info.external_rev, info.family)),
         missing,
     })
@@ -127,7 +129,7 @@ fn run_pre_upscale_hooks(args: &Upscale) {
         device: dev.device,
         physical_device: dev.physical_device,
         get_device_proc_addr: Some(dev.get_device_proc_addr),
-        cmd: args.cmd,
+        cmd: crate::vk::tape::driver(args.cmd),
         color_image: args.color.image,
         color_width: args.color.description[2],
         color_height: args.color.description[3],

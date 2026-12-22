@@ -6,12 +6,15 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_spirv_intrinsics : require
+#extension GL_GOOGLE_include_directive : require
 
 #ifdef REBASED
-#extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
 #extension GL_EXT_shader_8bit_storage : require
 #extension GL_EXT_control_flow_attributes : require
+#endif
+#include "buffer_format.glsl"
+#ifdef REBASED
 spirv_execution_mode(capabilities = [4466], 4461, 32);
 spirv_execution_mode(capabilities = [4466], 4461, 16);
 #include "turns.glsl"
@@ -624,7 +627,7 @@ uint meshletIndex(uint mode, uint group) {
     uvec4 d = descriptor(indexTable, (mode & 1023) * 32);
     uint index = ((mode >> 6) & 0x1ffff0u) + group;
     uint stride = bitfieldExtract(d.y, 16, 14);
-    uint format = bitfieldExtract(d.w, 12, 7);
+    uint format = bufferFormat(d.w);
     uint bytes = format <= 6 ? 1 : format <= 19 ? 2 : format <= 61 ? 4 : format <= 71 ? 8 : format <= 74 ? 12 : 16;
     uint bounds = bitfieldExtract(d.w, 28, 2);
     if (d.z == 0 || (bounds < 2 && index >= d.z) || (bounds == 0 && stride < bytes)) {

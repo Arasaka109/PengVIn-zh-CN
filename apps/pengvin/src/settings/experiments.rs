@@ -87,6 +87,8 @@ pub struct Decided {
     pub discard_zero: Option<DiscardZero>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub recording_stock_fallback: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub recording_wide: bool,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -99,6 +101,7 @@ pub struct Launch<'a> {
     pub gpus: &'a [Gpu],
     pub recording_defaulted: bool,
     pub retail_build: bool,
+    pub recording_cores: usize,
 }
 
 impl Decided {
@@ -128,6 +131,13 @@ impl Decided {
                 launch.recording_defaulted
                     && !launch.retail_build
                     && (asked.recording_threads.0 != 5 || !asked.recording_async_compute)
+            }),
+            recording_wide: launch.is_some_and(|launch| {
+                launch.recording_defaulted
+                    && asked.recording_threads.0 == 5
+                    && asked.recording_async_compute
+                    && asked.lighting_first != Switch::On
+                    && launch.recording_cores >= pengvin_game::recording_threads::WIDEST
             }),
         }
     }
@@ -161,6 +171,8 @@ impl Decided {
                     "experiments.recording_async_compute" => entry.value = Some(true.into()),
                     _ => {}
                 }
+            } else if self.recording_wide && entry.key == "experiments.recording_threads" {
+                entry.value = Some((pengvin_game::recording_threads::WIDEST as i64).into());
             }
         }
         entries
@@ -282,6 +294,7 @@ mod tests {
                 gpus: &gpus,
                 recording_defaulted: true,
                 retail_build: true,
+                recording_cores: 5,
             });
             assert_eq!(decided.shadow_batch.on, Some(want), "{case}");
         }
@@ -293,6 +306,7 @@ mod tests {
             gpus: &[rtx_4090()],
             recording_defaulted: true,
             retail_build: true,
+            recording_cores: 5,
         });
         assert!(decided.shadow_batch.is_on());
     }
@@ -353,6 +367,7 @@ mod tests {
                 gpus: &gpus,
                 recording_defaulted: true,
                 retail_build: true,
+                recording_cores: 5,
             });
             assert_eq!(decided.discard_zero, want, "{case}");
 
@@ -389,6 +404,7 @@ mod tests {
                 gpus: &rx_6750_xt,
                 recording_defaulted,
                 retail_build,
+                recording_cores: 5,
             });
             assert_eq!(decided.recording_stock_fallback, want_fallback, "{case}: fallback");
 

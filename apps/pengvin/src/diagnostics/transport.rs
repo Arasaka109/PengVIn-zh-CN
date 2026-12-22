@@ -185,6 +185,7 @@ fn pending(db: &Connection) -> Result<bool> {
     )?)
 }
 
+#[cfg(feature = "launcher")]
 pub fn retry_in() -> Option<Duration> {
     if !storage::exists() || running() || Access::current() == Access::Blocked {
         return None;

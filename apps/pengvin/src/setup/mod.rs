@@ -55,7 +55,7 @@ impl Step {
 
     pub fn title(self) -> &'static str {
         match self {
-            Self::Mesa => "Patched RADV",
+            Self::Mesa => pengvin_core::mesa::Driver::Radv.title(),
             Self::Fsr4 => "AMD FSR",
             Self::FsrMfg => "FSR Multi-Frame Generation",
             Self::RayRegeneration => "AMD Ray Regeneration",
@@ -228,7 +228,7 @@ fn save(settings: &Settings, steps: &[Step], dir: &Path, dry_run: bool, reporter
 }
 
 fn used(settings: &Settings, driver: &Driver) -> Vec<Step> {
-    let ours = driver.icd.as_deref() == Some(settings.paths.radv_icd().as_path());
+    let ours = driver.mesa(settings).is_some();
     Step::ALL
         .into_iter()
         .filter(|s| {
@@ -385,6 +385,7 @@ pub enum State {
 
 #[derive(Debug, Clone)]
 pub struct Status {
+    pub title: &'static str,
     pub step: Step,
     pub state: State,
     pub place: PathBuf,
@@ -400,11 +401,11 @@ fn neural(settings: &Settings) -> State {
 
 pub fn status(settings: &Settings, driver: &Driver) -> [Status; Step::ALL.len()] {
     let mesa = mesa::Mesa::of(settings);
-    let ours = driver.icd.as_deref() == Some(settings.paths.radv_icd().as_path());
-    let radv = match mesa.installed() {
+    let kind = driver.mesa(settings);
+    let state = match mesa.installed() {
         mesa::Installed::Current => State::Current,
         mesa::Installed::Stale | mesa::Installed::Broken { .. } => State::Stale,
-        mesa::Installed::Missing if ours => State::Missing,
+        mesa::Installed::Missing if kind.is_some() => State::Missing,
         mesa::Installed::Missing => State::Unused,
     };
     let graphics = |step: Step, place| {
@@ -415,18 +416,20 @@ pub fn status(settings: &Settings, driver: &Driver) -> [Status; Step::ALL.len()]
         } else {
             State::Unused
         };
-        Status { step, state, place }
+        Status { title: step.title(), step, state, place }
     };
     [
         Status {
+            title: kind.unwrap_or(pengvin_core::mesa::Driver::Radv).title(),
             step: Step::Mesa,
-            state: radv,
+            state,
             place: mesa.place().to_path_buf(),
         },
         graphics(Step::Fsr4, settings.paths.fsr4()),
         graphics(Step::FsrMfg, settings.paths.fsr4()),
         graphics(Step::RayRegeneration, settings.paths.ray_regeneration()),
         Status {
+            title: Step::Dlssnr.title(),
             step: Step::Dlssnr,
             state: neural(settings),
             place: settings.paths.dlssnr(),

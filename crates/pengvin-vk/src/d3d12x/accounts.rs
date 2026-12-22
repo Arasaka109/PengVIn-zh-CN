@@ -28,6 +28,7 @@ pub(crate) struct Process {
     /// Card-preferred buffers the kernel holds elsewhere: `amd-evicted-vram`, else `drm-total-vram` minus `drm-resident-vram` (amdgpu on 7.3 prints evicted unsigned, wrapped ~2^54 KiB).
     pub evicted_vram: Option<u64>,
     pub pdev: Option<String>,
+    device: Option<BudgetSample>,
 }
 
 fn kib(value: &str) -> Option<u64> {
@@ -62,7 +63,19 @@ fn parse_fdinfo(texts: impl IntoIterator<Item = String>, pdev: &str) -> Process 
         p.vram += field("drm-memory-vram:").and_then(kib).unwrap_or(0);
         p.gtt += field("drm-memory-gtt:").and_then(kib).unwrap_or(0);
         p.cpu += field("drm-memory-cpu:").and_then(kib).unwrap_or(0);
-        let evicted = field("amd-evicted-vram:").and_then(kib).or_else(|| {
+        if let Some(used) = field("nouveau-vram-used:").and_then(kib)
+            && let Some(total) = field("nouveau-vram-total:").and_then(kib)
+            && total > 0
+        {
+            p.device = Some(BudgetSample {
+                vram_used: used,
+                vram_total: total,
+                gtt_used: field("nouveau-gtt-used:").and_then(kib).unwrap_or(0),
+                gtt_total: field("nouveau-gtt-total:").and_then(kib).unwrap_or(0),
+                evicted_vram: 0,
+            });
+        }
+        let evicted = field("amd-evicted-vram:").or_else(|| field("nouveau-evicted-vram:")).and_then(kib).or_else(|| {
             let total = field("drm-total-vram:").and_then(kib)?;
             let resident = field("drm-resident-vram:").and_then(kib)?;
             Some(total.saturating_sub(resident))
@@ -187,25 +200,53 @@ fn capture(min_interval: Duration, measured: Option<(Instant, &Process)>) -> Arc
     if last.is_some_and(|t| now < t || now.duration_since(t) < min_interval) {
         return CACHED_BUDGET.load_full();
     }
-    let Some(pdev) = opened_pdev() else {
+    let Some(ctx) = crate::console_side::context() else {
         return CACHED_BUDGET.load_full();
     };
     *last = Some(now);
-    let Some(mut card) = device(pdev) else {
+    let fd = (ctx.driver_id == crate::vk::ffi::VK_DRIVER_ID_MESA_NVK)
+        .then(|| ctx.title_provider().ok()?.drm_fd())
+        .flatten();
+    let pdev = ctx.host().pci_pdev.as_deref();
+    let sysfs = pdev.and_then(device);
+    if sysfs.is_none() && fd.is_none() {
         return CACHED_BUDGET.load_full();
-    };
-    let evicted = match measured {
-        Some((_, process)) => process.evicted_vram,
-        None => {
+    }
+    let sampled;
+    let process = match (measured, fd, pdev) {
+        (Some((_, process)), _, _) => process,
+        (None, Some(fd), _) => {
+            let text = std::fs::read_to_string(format!("/proc/self/fdinfo/{fd}")).ok();
+            sampled = parse_fdinfo(text, pdev.unwrap_or_default());
+            &sampled
+        }
+        (None, None, Some(pdev)) => {
             let mut fds = FDS.lock().unwrap_or_else(|e| e.into_inner());
             let kept = (!fds.kept.is_empty()).then(|| {
                 fds.kept.iter().map(|f| read_card_fdinfo(f, pdev)).collect::<Option<Vec<_>>>()
             });
             let texts = kept.flatten().unwrap_or_else(|| read_fdinfo(Path::new("/proc/self/fdinfo"), &mut fds, pdev).0);
-            parse_fdinfo(texts, pdev).evicted_vram
+            sampled = parse_fdinfo(texts, pdev);
+            &sampled
         }
+        (None, None, None) => return CACHED_BUDGET.load_full(),
     };
-    card.evicted_vram = evicted.unwrap_or_else(|| cached_budget_sample().evicted_vram);
+    let Some(mut card) = sysfs.or(process.device).or_else(|| {
+        let props = &ctx.memory_properties;
+        let total = props.memoryHeaps[..props.memoryHeapCount as usize]
+            .iter()
+            .filter(|h| h.flags & HEAP_DEVICE_LOCAL != 0)
+            .map(|h| h.size)
+            .max()?;
+        Some(BudgetSample {
+            vram_used: pengvin_linux::drm::nouveau_vram_used(fd?)?,
+            vram_total: total,
+            ..Default::default()
+        })
+    }) else {
+        return CACHED_BUDGET.load_full();
+    };
+    card.evicted_vram = process.evicted_vram.unwrap_or_else(|| cached_budget_sample().evicted_vram);
     let sample = Arc::new(card);
     CACHED_BUDGET.store(sample.clone());
     sample

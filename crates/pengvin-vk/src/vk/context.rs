@@ -100,6 +100,7 @@ pub struct VkExtensions {
     pub dma_buf: bool,
     pub external_semaphore: bool,
     pub device_address_commands: bool,
+    pub generated_compute: bool,
     pub buffer_marker: bool,
     pub unified_image_layouts: bool,
     pub fragment_shader_barycentric: bool,
@@ -116,6 +117,8 @@ pub struct VkExtensions {
     pub memory_budget: bool,
     pub conditional_rendering: bool,
     pub fp8_cooperative_matrix: bool,
+    /// FP8 matrices the driver lowers to FP16: enough for frame generation, too slow for everything else.
+    pub fp8_emulated: bool,
     pub dlssnr: bool,
     pub fsr_int8_matrix: bool,
     pub dlss_dot2: bool,
@@ -259,12 +262,17 @@ impl Subgroups {
         self.stages & stage != 0 && (self.min..=self.max).contains(&lanes)
     }
 
+    pub fn fixed(self, lanes: u32) -> bool {
+        self.min == lanes && self.max == lanes && lanes != 0
+    }
+
     pub fn required(self, stage: VkFlags, lanes: u32) -> Option<u32> {
         (self.control && self.supports(stage, lanes)).then_some(lanes)
     }
 }
 
 pub struct DescriptorIndexing {
+    pub texel_buffers: bool,
     pub missing: Vec<&'static str>,
     pub limits: vk::PhysicalDeviceDescriptorIndexingProperties<'static>,
 }
@@ -288,6 +296,7 @@ pub struct UmCaps {
     pub bvh64: bool,
     pub low_half_structures: bool,
     pub smem_shadow_bit: u64,
+    pub shader_module: u32,
 }
 
 impl UmCaps {
@@ -300,6 +309,7 @@ impl UmCaps {
         bvh64: false,
         low_half_structures: false,
         smem_shadow_bit: 0,
+        shader_module: 0,
     };
 
     pub fn read(answer: UnifiedMemoryFacts) -> Result<Self, VkError> {
@@ -323,6 +333,7 @@ impl UmCaps {
                 bvh64: f.bvh64 != 0,
                 low_half_structures: f.lowHalfStructures != 0,
                 smem_shadow_bit: f.smemShadowBit,
+                shader_module: f.shaderModule,
             }),
         }
     }
@@ -330,7 +341,7 @@ impl UmCaps {
     pub fn line(&self, driver_id: u32) -> String {
         match self.abi {
             Some(abi) => format!(
-                "unified memory caps: from vkGetUnifiedMemoryFactsPENGVIN abi {abi}: gfx {:#06x}, smem shadow {}, native mix f16 {}, timestamp {}, give pages {}, bvh64 {}, low half structures {}",
+                "unified memory caps: from vkGetUnifiedMemoryFactsPENGVIN abi {abi}: gfx {:#06x}, smem shadow {}, native mix f16 {}, timestamp {}, give pages {}, bvh64 {}, low half structures {}, shader modules v{}",
                 self.features.map_or(0, |f| f.gfx_version),
                 match self.smem_shadow_bit {
                     0 => "none".to_string(),
@@ -341,6 +352,7 @@ impl UmCaps {
                 self.give_pages,
                 self.bvh64,
                 self.low_half_structures,
+                self.shader_module,
             ),
             None if driver_id == VK_DRIVER_ID_MESA_RADV => "unified memory caps: none: this RADV has no vkGetUnifiedMemoryFactsPENGVIN, \
                  so it is not built from this tree's patches/mesa.patch"
@@ -374,6 +386,7 @@ pub struct VkContext {
     pub format_support: super::image::FormatSupport,
     pub sparse_images: bool,
     pub driver_id: u32,
+    pub storage_input_output16: bool,
     pub shader_rounding_mode_rtz_f16: bool,
     /// A shader may declare `RoundingModeRTE` and `SignedZeroInfNanPreserve` for 16-, 32- and 64-bit floats: it then
     /// rounds every float step to nearest even and keeps infinities, NaN and signed zeros (`hud/mod_layer.comp`).
@@ -404,6 +417,7 @@ pub struct VkContext {
     urgent_lane: Option<usize>,
     framegen_present: Option<VkQueueHandle>,
     framegen_acquire: Option<VkQueueHandle>,
+    present_overlay: bool,
     pub shared_families: Vec<u32>,
     sparse_queue: Option<VkQueueHandle>,
     title_provider: Result<Provider, Refusal>,
@@ -455,6 +469,115 @@ fn async_reprojection_loaded() -> bool {
         i32::from(path.rsplit(|&b| b == b'/').next() == Some(b"libasync_reproj_layer.so"))
     }
     unsafe { libc::dl_iterate_phdr(Some(visit), std::ptr::null_mut()) != 0 }
+}
+
+fn driver_version(id: vk::DriverId, version: u32) -> (&'static str, String) {
+    match id {
+        vk::DriverId::NVIDIA_PROPRIETARY => ("nvidia", format!(
+            "{}.{}.{}.{}",
+            version >> 22,
+            (version >> 14) & 255,
+            (version >> 6) & 255,
+            version & 63,
+        )),
+        vk::DriverId::MESA_NVK | vk::DriverId::MESA_RADV => {
+            let name = if id == vk::DriverId::MESA_NVK { "nvk" } else { "radv" };
+            let major = vk::api_version_major(version);
+            let minor = vk::api_version_minor(version);
+            let patch = vk::api_version_patch(version);
+            (name, format!("{major}.{minor}.{patch}"))
+        }
+        _ => ("vulkan", version.to_string()),
+    }
+}
+
+fn is_vulkan_loader_or_icd(base: &str) -> bool {
+    base.starts_with("libvulkan.so")
+        || base.starts_with("libvulkan_")
+        || base.starts_with("amdvlk")
+        || base.starts_with("libGLX_nvidia.so")
+        || base.starts_with("libEGL_nvidia.so")
+        || base.starts_with("libnvidia-glcore.so")
+}
+
+fn is_benign_vulkan_layer(base: &str) -> bool {
+    base.starts_with("libVkLayer_MESA_device_select")
+        || base.starts_with("libVkLayer_FROG_gamescope_wsi")
+        || base.starts_with("libVkLayer_nvxrt")
+        || base.starts_with("libVkLayer_MESA_anti_lag")
+        || base.starts_with("libVkLayer_khronos_validation")
+        || base.starts_with("libVkLayer_khronos_synchronization")
+        || base.starts_with("libasync_reproj_layer")
+        || base.contains("fossilize")
+}
+
+fn is_known_overlay_layer_name(base: &str) -> bool {
+    let lower = base.to_ascii_lowercase();
+    lower.contains("mangohud")
+        || lower.contains("steamoverlay")
+        || lower.contains("vkbasalt")
+        || lower.contains("vkcapture")
+        || lower.contains("reshade")
+        || lower.contains("goverlay")
+        || lower.contains("lsfgvk")
+        || lower.contains("vklayer")
+}
+
+fn present_dso_is_overlay(base: &str) -> bool {
+    !base.is_empty() && !is_vulkan_loader_or_icd(base) && !is_benign_vulkan_layer(base)
+}
+
+fn loaded_dso_is_overlay(base: &str, exports_vk_layer_negotiate: bool) -> bool {
+    if !present_dso_is_overlay(base) {
+        return false;
+    }
+    exports_vk_layer_negotiate || is_known_overlay_layer_name(base)
+}
+
+/// Detects whether a Vulkan graphics overlay or unknown present-intercepting layer is loaded in
+/// this process (e.g. MangoHud, Steam overlay, OBS vkcapture, vkBasalt, Mesa overlay).
+fn detect_present_overlay(present_fn: Option<PFN_vkQueuePresentKHR>) -> Option<String> {
+    if let Some(f) = present_fn {
+        let mut info: libc::Dl_info = unsafe { std::mem::zeroed() };
+        if unsafe { libc::dladdr(f as *const c_void, &mut info) } != 0 && !info.dli_fname.is_null() {
+            let path = unsafe { CStr::from_ptr(info.dli_fname) }.to_string_lossy();
+            let base = path.rsplit('/').next().unwrap_or(&path);
+            if present_dso_is_overlay(base) {
+                return Some(base.to_owned());
+            }
+        }
+    }
+    unsafe extern "C" fn collect(info: *mut libc::dl_phdr_info, _: usize, data: *mut c_void) -> libc::c_int {
+        let name = unsafe { (*info).dlpi_name };
+        if !name.is_null() && unsafe { *name } != 0 {
+            let paths = unsafe { &mut *data.cast::<Vec<std::ffi::CString>>() };
+            paths.push(unsafe { CStr::from_ptr(name) }.to_owned());
+        }
+        0
+    }
+    let mut paths: Vec<std::ffi::CString> = Vec::new();
+    unsafe { libc::dl_iterate_phdr(Some(collect), (&raw mut paths).cast()) };
+    for path in paths {
+        let text = path.to_string_lossy();
+        let base = text.rsplit('/').next().unwrap_or(&text);
+        if !present_dso_is_overlay(base) {
+            continue;
+        }
+        let exports_negotiate = unsafe {
+            let handle = libc::dlopen(path.as_ptr(), libc::RTLD_LAZY | libc::RTLD_NOLOAD);
+            if handle.is_null() {
+                false
+            } else {
+                let found = !libc::dlsym(handle, c"vkNegotiateLoaderLayerInterfaceVersion".as_ptr()).is_null();
+                libc::dlclose(handle);
+                found
+            }
+        };
+        if loaded_dso_is_overlay(base, exports_negotiate) {
+            return Some(base.to_owned());
+        }
+    }
+    None
 }
 
 struct Physical {
@@ -666,6 +789,10 @@ impl VkContext {
         GLOBAL.get_or_init(Self::create).as_ref().map_err(Clone::clone)
     }
 
+    pub(super) fn is_global(&self) -> bool {
+        matches!(GLOBAL.get(), Some(Ok(ctx)) if std::ptr::eq(ctx, self))
+    }
+
     pub fn select() -> Result<Selection, VkError> {
         let lib = VulkanLibrary::load().map_err(VkError::Loader)?;
 
@@ -811,23 +938,19 @@ impl VkContext {
     }
 
     pub fn open(selected: Selection, portable: Portable) -> Result<Self, VkError> {
-        if let Some(observe) = super::OPENED.get()
-            && let Some(adapter) = selected.adapter()
-        {
-            observe(&adapter, selected.card.props.driver_version);
-        }
         let Selection {
             ngx,
             lib,
             inst,
             instance: pending_instance,
-            card: Physical { device: physical_device, props, memory: memory_properties },
+            card,
             requested_api,
             has_surface,
             hdr_requested,
             hdr10_colorspace,
             surface_capabilities2,
         } = selected;
+        let Physical { device: physical_device, props, memory: memory_properties } = card;
         let instance = pending_instance.0;
         let device_name = device_name(&props);
         let api_version = props.api_version.min(requested_api);
@@ -856,6 +979,8 @@ impl VkContext {
                 }
             };
         }
+        let generated = nvidia && avail_dev_exts.contains_key("VK_EXT_device_generated_commands");
+        query!(generated_props, super::generated::Properties::new(), generated);
         query!(maintenance4, vk::PhysicalDeviceMaintenance4Properties::default());
         query!(pci_props, vk::PhysicalDevicePCIBusInfoPropertiesEXT::default(), has_pci_bus_info);
         query!(minmax_props, vk::PhysicalDeviceSamplerFilterMinmaxProperties::default());
@@ -881,6 +1006,12 @@ impl VkContext {
         };
         unsafe { (inst.get_physical_device_properties2)(physical_device, &mut props2) };
         let driver_id = driver_props.driver_id.as_raw() as u32;
+        let (driver_name, version) = driver_version(driver_props.driver_id, props.driver_version);
+        if let Some(observe) = super::OPENED.get()
+            && let Some(adapter) = card.adapter()
+        {
+            observe(&adapter, format!("{driver_name} {version}"));
+        }
         let pci_address = has_pci_bus_info.then_some([pci_props.pci_domain, pci_props.pci_bus, pci_props.pci_device, pci_props.pci_function]);
         next_ptr = std::ptr::null_mut();
         query!(mutable, vk::PhysicalDeviceMutableDescriptorTypeFeaturesEXT::default(),
@@ -937,6 +1068,9 @@ impl VkContext {
         let float8 = has_matrix && avail_dev_exts.contains_key("VK_EXT_shader_float8");
         let fp8_exts = float8 && crate::upscaler::fp8_wanted();
         let request_float8 = fp8_exts || (float8 && neural);
+        // RDNA 3 has no FP8: when RADV lists it, it is emulated.
+        let fp8_emulated = fp8_exts
+            && MenuFacts::resolve(props.vendor_id, props.device_id, "").rdna == super::host::Rdna::Rdna3;
         let fsr_matrix = has_matrix && driver_id == VK_DRIVER_ID_MESA_RADV
             && props.driver_version == vk_make_api_version(0, 26, 3, 1)
             && MenuFacts::discrete_rdna3(props.vendor_id, props.device_id)
@@ -997,6 +1131,7 @@ impl VkContext {
             avail_dev_exts.contains_key("VK_KHR_maintenance8"));
         query!(q_fault, vk::PhysicalDeviceFaultFeaturesEXT::default(),
             avail_dev_exts.contains_key("VK_EXT_device_fault"));
+        query!(q_generated, VkExtensionFeatures::new(1_000_572_000), generated);
         query!(q_maint5, vk::PhysicalDeviceMaintenance5FeaturesKHR::default(),
             avail_dev_exts.contains_key("VK_KHR_maintenance5"));
         query!(q_mesh, vk::PhysicalDeviceMeshShaderFeaturesEXT::default(),
@@ -1094,6 +1229,12 @@ impl VkContext {
             shader_output_layer, subgroup_broadcast_dynamic_id,
         );
         if Descriptors::of(driver_maps_title_memory, portable) == Descriptors::Indexed {
+            if driver_id == VK_DRIVER_ID_MESA_NVK {
+                en_vk12.shader_uniform_texel_buffer_array_dynamic_indexing = q_vk12.shader_uniform_texel_buffer_array_dynamic_indexing;
+                en_vk12.shader_uniform_texel_buffer_array_non_uniform_indexing = q_vk12.shader_uniform_texel_buffer_array_non_uniform_indexing;
+                en_vk12.shader_storage_texel_buffer_array_dynamic_indexing = q_vk12.shader_storage_texel_buffer_array_dynamic_indexing;
+                en_vk12.shader_storage_texel_buffer_array_non_uniform_indexing = q_vk12.shader_storage_texel_buffer_array_non_uniform_indexing;
+            }
             en_vk12.descriptor_binding_sampled_image_update_after_bind =
                 q_vk12.descriptor_binding_sampled_image_update_after_bind;
             en_vk12.descriptor_binding_storage_image_update_after_bind =
@@ -1217,6 +1358,12 @@ impl VkContext {
             exts.maintenance5 = true;
             chain_en!(q_maint5);
         }
+        if exts.maintenance5 && q_generated.enabled != 0 && generated_props.supports_compute() {
+            enabled_dev_exts.push(c"VK_EXT_device_generated_commands".as_ptr());
+            exts.generated_compute = true;
+            q_generated.second = 0;
+            chain_en!(q_generated);
+        }
         if avail_dev_exts.contains_key("VK_KHR_device_address_commands") && q_addr_cmds.enabled != 0 {
             enabled_dev_exts.push(c"VK_KHR_device_address_commands".as_ptr());
             exts.device_address_commands = true;
@@ -1313,12 +1460,13 @@ impl VkContext {
             chain_en!(q_coop);
             exts.fsr_int8_matrix = fsr_matrix && en_vk12.vulkan_memory_model != 0
                 && en_vk12.shader_int8 != 0 && en_vk13.shader_integer_dot_product != 0;
-            exts.dlss_matrix = (fp8_exts || dlss) && exts.dlss_basic && en_vk12.vulkan_memory_model != 0
+            exts.dlss_matrix = ((fp8_exts && !fp8_emulated) || dlss) && exts.dlss_basic && en_vk12.vulkan_memory_model != 0
                 && en_vk12.storage_buffer8_bit_access != 0 && (!fp8 || en_vk12.shader_int8 != 0);
         }
         if have_float8 {
             enabled_dev_exts.push(c"VK_EXT_shader_float8".as_ptr());
-            exts.fp8_cooperative_matrix = fp8;
+            exts.fp8_cooperative_matrix = fp8 && !fp8_emulated;
+            exts.fp8_emulated = fp8 && fp8_emulated;
             chain_en!(q_float8);
         }
         if neural && neural::supported(have_float8, &en_features, &en_vk11, &en_vk12, &en_vk13, &q_workgroup) {
@@ -1605,6 +1753,10 @@ impl VkContext {
             [graphics_queue.family(), compute_queue.family(), transfer_queue.family()],
             queue_plan.arena.map(|(family, _)| family),
         );
+        let control = um_caps.abi.and_then(|_| unified_memory_control(inst.get_device_proc_addr, device));
+        let driver_maps_title_memory = driver_maps_title_memory || control.is_some_and(|ops| {
+            ops.buffer.is_some() && (ops.flags & VK_UNIFIED_MEMORY_DEVICE_VIEWS_PENGVIN == 0 || ops.window.is_some())
+        });
         let arena_facts = (!driver_maps_title_memory).then(|| ArenaFacts {
             sparse_binding: q_features2.features.sparse_binding != 0,
             sparse_residency_buffer: q_features2.features.sparse_residency_buffer != 0,
@@ -1631,6 +1783,7 @@ impl VkContext {
                 dev.set_debug_utils_object_tag,
                 unified_memory_bind(inst.get_device_proc_addr, device),
                 unified_memory_pages(inst.get_device_proc_addr, device),
+                control,
                 memory_fd.map(|f| unsafe { std::mem::transmute::<PFN_vkVoidFunction, PFN_vkGetMemoryFdKHR>(f) }),
             )
         });
@@ -1689,11 +1842,11 @@ impl VkContext {
             }
         });
 
+        let present_overlay_layer = detect_present_overlay(dev.queue_present_khr);
+        let present_overlay = present_overlay_layer.is_some();
+
         pengvin_probe::context("card", &device_name);
-        pengvin_probe::context(
-            "driver version",
-            &format!("{}.{}.{}", props.driver_version >> 22, (props.driver_version >> 12) & 0x3ff, props.driver_version & 0xfff),
-        );
+        pengvin_probe::context("driver version", &version);
         tracing::info!(
             device = %device_name,
             vendor = format_args!("{:#06x}", props.vendor_id),
@@ -1705,6 +1858,7 @@ impl VkContext {
             urgent_lane = ?urgent_lane,
             framegen_present = framegen_present.is_some(),
             framegen_acquire = ?framegen_acquire.as_ref().map(|q| (q.family(), q.index())),
+            present_overlay = ?present_overlay_layer,
             transfer_lanes = lanes.iter().filter(|q| q.family() == transfer_queue.family() && q.family() != compute_queue.family()).count(),
             desc_buf = exts.descriptor_buffer,
             eds3 = exts.extended_dynamic_state3,
@@ -1754,6 +1908,7 @@ impl VkContext {
             format_support,
             sparse_images,
             driver_id,
+            storage_input_output16: en_vk11.storage_input_output16 != 0,
             shader_rounding_mode_rtz_f16: float_controls_props.shader_rounding_mode_rtz_float16 != 0,
             exact_floats: [
                 float_controls_props.shader_rounding_mode_rte_float16,
@@ -1777,6 +1932,10 @@ impl VkContext {
                 && mesh_shader_props.max_mesh_work_group_total_count >= pengvin_shader::spirv::MESH_GROUPS * pengvin_shader::spirv::MESH_ROW_COUNT,
             max_task_lds: mesh_shader_props.max_task_shared_memory_size,
             descriptor_indexing: DescriptorIndexing {
+                texel_buffers: en_vk12.shader_uniform_texel_buffer_array_dynamic_indexing != 0
+                    && en_vk12.shader_uniform_texel_buffer_array_non_uniform_indexing != 0
+                    && en_vk12.shader_storage_texel_buffer_array_dynamic_indexing != 0
+                    && en_vk12.shader_storage_texel_buffer_array_non_uniform_indexing != 0,
                 missing: [
                     (en_vk12.descriptor_binding_sampled_image_update_after_bind, "descriptorBindingSampledImageUpdateAfterBind"),
                     (en_vk12.descriptor_binding_storage_image_update_after_bind, "descriptorBindingStorageImageUpdateAfterBind"),
@@ -1823,6 +1982,7 @@ impl VkContext {
             urgent_lane,
             framegen_present,
             framegen_acquire,
+            present_overlay,
             pipeline_cache,
             descriptors,
             um_anchor: OnceLock::new(),
@@ -1878,6 +2038,10 @@ impl VkContext {
 
     pub(crate) fn framegen_acquire_queue(&self) -> Option<&VkQueueHandle> {
         self.framegen_acquire.as_ref()
+    }
+
+    pub(crate) fn present_overlay(&self) -> bool {
+        self.present_overlay
     }
 
     pub fn pipeline_cache(&self) -> VkPipelineCache {
@@ -2191,7 +2355,14 @@ impl VkContext {
         } else {
             usage
         };
-        let buf_info = buffer_create_info(size, full_usage, families, std::ptr::null());
+        let usage2 = ash::vk::BufferUsageFlags2CreateInfoKHR::default()
+            .usage(ash::vk::BufferUsageFlags2KHR::from_raw(u64::from(full_usage)));
+        let next = if full_usage & super::generated::PREPROCESS_BUFFER != 0 {
+            (&raw const usage2).cast()
+        } else {
+            std::ptr::null()
+        };
+        let buf_info = buffer_create_info(size, full_usage, families, next);
         let mut buffer = VK_NULL_HANDLE;
         let res = unsafe {
             (self.dev.create_buffer)(self.device, &buf_info, std::ptr::null(), &mut buffer)
@@ -2211,7 +2382,16 @@ impl VkContext {
         let mut reqs = VkMemoryRequirements::default();
         unsafe { (self.dev.get_buffer_memory_requirements)(self.device, buffer, &mut reqs) };
 
-        let Some(mem_type) = self.find_memory_type(reqs.memoryTypeBits & allowed_types, memory_props, 0) else {
+        let preferred = if self.driver_id == VK_DRIVER_ID_MESA_NVK
+            && usage == VK_BUFFER_USAGE_TRANSFER_DST_BIT
+            && memory_props & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT != 0
+            && memory_props & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT == 0
+        {
+            VK_MEMORY_PROPERTY_HOST_CACHED_BIT
+        } else {
+            0
+        };
+        let Some(mem_type) = self.find_memory_type(reqs.memoryTypeBits & allowed_types, memory_props, preferred) else {
             return Err(VkError::Unsupported(format!(
                 "no Vulkan memory type matching bits={:#x} props={:#x}",
                 reqs.memoryTypeBits, memory_props
@@ -2268,7 +2448,7 @@ impl VkContext {
         submit: impl FnOnce(bool, &[(VkSemaphore, u64)]) -> Result<T, VkError>,
     ) -> Result<T, VkError> {
         title_submission(
-            self.title_provider.as_ref().ok().and_then(Provider::arena).is_some(),
+            self.title_provider.as_ref().is_ok_and(Provider::queues_bindings),
             &crate::console_side::lanes_stopped,
             &|| self.card_waits(),
             &|sem, val| self.wait_card(sem, val),
@@ -2483,6 +2663,9 @@ impl VkContext {
     }
 
     pub fn cmd_wait_memory(&self, cmd: VkCommandBuffer, wait: VkUmWaitTagRADV) -> Result<(), VkError> {
+        if let Ok(provider) = self.title_provider() && let Some(record) = provider.memory_wait() {
+            return VkError::check("vkCmdWaitUnifiedMemoryPENGVIN", unsafe { record(super::tape::driver(cmd), &wait) });
+        }
         let set_tag = self
             .dev
             .set_debug_utils_object_tag
@@ -2491,7 +2674,7 @@ impl VkContext {
             sType: VK_STRUCTURE_TYPE_DEBUG_UTILS_OBJECT_TAG_INFO_EXT,
             pNext: std::ptr::null(),
             objectType: VK_OBJECT_TYPE_COMMAND_BUFFER,
-            objectHandle: cmd as u64,
+            objectHandle: super::tape::driver(cmd) as u64,
             tagName: VK_UM_WAIT_TAG_RADV,
             tagSize: size_of::<VkUmWaitTagRADV>(),
             pTag: (&raw const wait).cast(),
@@ -2513,17 +2696,27 @@ impl VkContext {
                 "this RADV build does not answer the radv_um timestamp tag".into(),
             ));
         }
-        let tag = VkUmTimestampTagRADV { address };
-        let info = VkDebugUtilsObjectTagInfoEXT {
-            sType: VK_STRUCTURE_TYPE_DEBUG_UTILS_OBJECT_TAG_INFO_EXT,
-            pNext: std::ptr::null(),
-            objectType: VK_OBJECT_TYPE_COMMAND_BUFFER,
-            objectHandle: cmd as u64,
-            tagName: VK_UM_TIMESTAMP_TAG_RADV,
-            tagSize: size_of::<VkUmTimestampTagRADV>(),
-            pTag: (&raw const tag).cast(),
+        let device = self.device;
+        let write = move |cmd: VkCommandBuffer| {
+            let tag = VkUmTimestampTagRADV { address };
+            let info = VkDebugUtilsObjectTagInfoEXT {
+                sType: VK_STRUCTURE_TYPE_DEBUG_UTILS_OBJECT_TAG_INFO_EXT,
+                pNext: std::ptr::null(),
+                objectType: VK_OBJECT_TYPE_COMMAND_BUFFER,
+                objectHandle: cmd as u64,
+                tagName: VK_UM_TIMESTAMP_TAG_RADV,
+                tagSize: size_of::<VkUmTimestampTagRADV>(),
+                pTag: (&raw const tag).cast(),
+            };
+            unsafe { set_tag(device, &info) }
         };
-        VkError::check("vkSetDebugUtilsObjectTagEXT(radv_um timestamp)", unsafe { set_tag(self.device, &info) })
+        if address.is_multiple_of(8) && super::tape::writes(cmd) {
+            super::tape::run(cmd, move |cmd| {
+                let _ = write(cmd);
+            });
+            return Ok(());
+        }
+        VkError::check("vkSetDebugUtilsObjectTagEXT(radv_um timestamp)", write(super::tape::driver(cmd)))
     }
 
     fn um_tag(&self, memory: VkDeviceMemory, tag: VkUmTagRADV) -> Result<(), VkError> {
@@ -3107,7 +3300,7 @@ pub fn report_device_fault(facts: &mut pengvin_core::diagnostics::gpu::Vulkan) -
 }
 
 fn title_submission<T>(
-    arena: bool,
+    queued_bindings: bool,
     stopped: arena::Stopped<'_>,
     card_waits: &dyn Fn() -> Result<super::provider::CardWaits, VkResult>,
     wait_card: &dyn Fn(VkSemaphore, u64) -> Result<(), VkResult>,
@@ -3116,7 +3309,7 @@ fn title_submission<T>(
     use std::ops::ControlFlow::{Break, Continue};
     use super::provider::CardWaits;
 
-    if !arena {
+    if !queued_bindings {
         return submit(false, &[]);
     }
     let mut submit = Some(submit);
@@ -3350,6 +3543,40 @@ mod um_caps_tests {
         ];
         for (name, ext, domains, want) in cases {
             assert_eq!(probe_clock_for(ext, domains), want, "case {name}");
+        }
+    }
+
+    #[test]
+    fn present_overlay_classification_distinguishes_overlays_from_benign_layers_and_icds() {
+        let present_cases = [
+            ("vulkan loader", "libvulkan.so.1", false),
+            ("radv icd", "libvulkan_radeon.so", false),
+            ("gamescope wsi", "libVkLayer_FROG_gamescope_wsi_x86_64.so", false),
+            ("mesa device select", "libVkLayer_MESA_device_select.so", false),
+            ("nvxrt", "libVkLayer_nvxrt.so", false),
+            ("mangohud", "libMangoHud.so", true),
+            ("custom layer", "libcustom_overlay.so", true),
+        ];
+        for (name, base, want) in present_cases {
+            assert_eq!(present_dso_is_overlay(base), want, "present dso: {name}");
+        }
+
+        let loaded_cases = [
+            ("system lib", "libc.so.6", false, false),
+            ("radv icd", "libvulkan_radeon.so", false, false),
+            ("mesa device select", "libVkLayer_MESA_device_select.so", true, false),
+            ("gamescope wsi", "libVkLayer_FROG_gamescope_wsi_x86_64.so", true, false),
+            ("nvxrt", "libVkLayer_nvxrt.so", true, false),
+            ("mesa anti-lag", "libVkLayer_MESA_anti_lag.so", true, false),
+            ("steam fossilize", "libVkLayer_VALVE_steam_fossilize_64.so", true, false),
+            ("mangohud", "libMangoHud.so", true, true),
+            ("mesa overlay", "libVkLayer_MESA_overlay.so", true, true),
+            ("steam overlay prefixed", "steamoverlayvulkanlayer.so", false, true),
+            ("vkbasalt prefixed", "libvkbasalt.so", false, true),
+            ("unknown vk layer", "libmy_hud.so", true, true),
+        ];
+        for (name, base, exports_negotiate, want) in loaded_cases {
+            assert_eq!(loaded_dso_is_overlay(base, exports_negotiate), want, "loaded dso: {name}");
         }
     }
 }

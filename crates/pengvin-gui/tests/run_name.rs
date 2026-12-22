@@ -177,3 +177,22 @@ fn a_typed_name_is_saved_when_another_row_is_clicked() {
     assert_eq!(open_editors(&ui), 1);
 }
 
+#[test]
+fn clicking_a_runs_delete_button_requests_deletion_without_opening_it() {
+    let (_surface, ui, _named) = list();
+    let app = ui.global::<App>();
+    let deleted = Rc::new(RefCell::new(Vec::new()));
+    let opened = Rc::new(RefCell::new(Vec::new()));
+    let seen_deleted = deleted.clone();
+    let seen_opened = opened.clone();
+    app.on_delete_benchmark(move |run| seen_deleted.borrow_mut().push(run.to_string()));
+    app.on_open_benchmark(move |run| seen_opened.borrow_mut().push(run.to_string()));
+
+    let buttons = common::button_rects(&ui, "Delete run");
+    assert_eq!(buttons.len(), 2);
+    let (x, y, w, h) = buttons[1];
+    press(&ui, (x + w / 2.0, y + h / 2.0));
+
+    assert_eq!(*deleted.borrow(), ["b".repeat(32)]);
+    assert!(opened.borrow().is_empty(), "deleting a row must not open its details");
+}

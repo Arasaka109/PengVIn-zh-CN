@@ -1,11 +1,13 @@
 use std::any::Any;
 use std::collections::{HashMap, VecDeque};
+use std::hash::BuildHasherDefault;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use pengvin_probe::{Condvar, Mutex};
 use smallvec::SmallVec;
 
 use crate::d3d12x::textures::RetileJob;
+use crate::fast_hash::FastHasher;
 use crate::vk::NativeImage;
 
 use crate::d3d12x::backend::{
@@ -23,7 +25,8 @@ pub(crate) const LANES: usize =
     1 + crate::vk::context::MAX_FAMILY_QUEUES as usize + crate::vk::context::MAX_TRANSFER_QUEUES as usize;
 
 static LAST: [AtomicU64; LANES] = [const { AtomicU64::new(0) }; LANES];
-type Lists = HashMap<VkCommandBuffer, Recording>;
+type ByBuffer<T> = HashMap<VkCommandBuffer, T, BuildHasherDefault<FastHasher<32>>>;
+type Lists = ByBuffer<Recording>;
 
 const LIST_SHARDS: usize = 16;
 
@@ -73,7 +76,7 @@ impl RecentCloses {
 }
 
 static LISTS: std::sync::LazyLock<[ListShard; LIST_SHARDS]> =
-    std::sync::LazyLock::new(|| std::array::from_fn(|_| ListShard(Mutex::new(HashMap::new()))));
+    std::sync::LazyLock::new(|| std::array::from_fn(|_| ListShard(Mutex::default())));
 static RECENT: std::sync::LazyLock<Mutex<RecentCloses>> = std::sync::LazyLock::new(Mutex::default);
 static OPENED: AtomicU64 = AtomicU64::new(0);
 static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -757,7 +760,7 @@ struct ClockOrderEntry {
 
 struct ClockOrderState {
     next_gen: u64,
-    map: HashMap<VkCommandBuffer, ClockOrderEntry>,
+    map: ByBuffer<ClockOrderEntry>,
 }
 
 struct ClockOrderTracker {
@@ -771,7 +774,7 @@ impl ClockOrderTracker {
         Self {
             state: std::sync::Mutex::new(ClockOrderState {
                 next_gen: 1,
-                map: HashMap::new(),
+                map: ByBuffer::default(),
             }),
             len: AtomicUsize::new(0),
             cv: std::sync::Condvar::new(),
@@ -1003,6 +1006,7 @@ type Ended = (super::readback::DiscardedReadbacks, Vec<Recording>);
 
 fn remove_one(lists: &mut Lists, cmd: VkCommandBuffer, discard: bool) -> Option<Recording> {
     let list = lists.remove(&cmd)?;
+    crate::vk::tape::cancel(cmd);
     if !discard && list.sent != [0; LANES] {
         lists.insert(cmd, Recording { sent: list.sent, ..Recording::default() });
     }
@@ -1576,6 +1580,9 @@ fn collect_into(clocks: &Clocks, dead: &mut Vec<Retired>) {
         extract_completed(&mut retired, &done, dead);
         RETIRED_COUNT.store(retired.len(), Ordering::Release);
     }
+    if !dead.is_empty() {
+        crate::vk::tape::drain();
+    }
     dead.clear();
 }
 
@@ -1618,6 +1625,7 @@ fn wake_reaper() {
 }
 
 const REAPER_POLL: std::time::Duration = std::time::Duration::from_millis(2);
+const REAPER_POLL_FEWER: std::time::Duration = std::time::Duration::from_millis(4);
 
 fn reaper_loop() {
     crate::topology::pin_background_worker();
@@ -1646,7 +1654,7 @@ fn reaper_loop() {
             }
             r.parked.store(false, Ordering::Release);
         } else {
-            std::thread::sleep(REAPER_POLL);
+            std::thread::sleep(if super::readback::needs_reaper() { REAPER_POLL } else { REAPER_POLL_FEWER });
         }
     }
 }
@@ -1668,6 +1676,26 @@ pub(crate) fn last_point(lane: usize) -> Option<(VkSemaphore, u64)> {
     let l = clocks.lanes.get(lane)?;
     let last = LAST[lane].load(Ordering::Acquire);
     (last != 0).then_some((l.sem, last))
+}
+
+pub(super) fn lane_passed(sem: VkSemaphore, point: u64) -> bool {
+    let Some(vk) = backend::get() else {
+        return false;
+    };
+    let mut lanes = vk.clocks.lanes.iter().enumerate();
+    lanes.any(|(k, lane)| lane.sem == sem && !vk.lane_is_dma(k) && lane.through(vk, point) >= point)
+}
+
+pub(super) fn lane_joins(lane: usize) -> bool {
+    backend::get().is_some_and(|vk| !vk.lane_is_dma(lane))
+}
+
+pub(super) fn lane_backlog(lane: usize) -> u64 {
+    let Some((vk, clock)) = backend::get().and_then(|vk| Some((vk, vk.clocks.lanes.get(lane)?))) else {
+        return 0;
+    };
+    let last = LAST[lane].load(Ordering::Acquire);
+    last.saturating_sub(clock.through(vk, last))
 }
 
 pub(crate) fn assign(kind: QueueKind) -> usize {
@@ -2788,6 +2816,13 @@ fn submit_inner(
     };
     let cmds = batch.cmds.as_slice();
     let has_signals = segments.iter().any(|s| !s.signals.is_empty());
+    if let Err(res) = crate::vk::tape::settle(cmds.iter().copied()) {
+        tracing::error!(res, lane, "the driver refused a list recorded on tape");
+        if res == crate::vk::ffi::VK_ERROR_DEVICE_LOST {
+            super::report_failure("VK_ERROR_DEVICE_LOST recording a command list", true);
+        }
+        return Err(res);
+    }
     super::readback::submitting(cmds);
     let _named = super::sends::naming(if present {
         super::sends::Kind::Present
@@ -3153,7 +3188,7 @@ mod tests {
     #[test]
     fn completion_keeps_an_earlier_submission_on_another_lane() {
         let cmd = 1;
-        let mut points = Lists::new();
+        let mut points = Lists::default();
         record_points(&mut points, &[cmd], 0, 9);
         record_points(&mut points, &[cmd], 1, 5);
         let last = submitted_points(&points, &[cmd]);
@@ -3165,7 +3200,7 @@ mod tests {
     #[test]
     fn a_second_lane_is_told_with_the_points_held_on_the_first_and_whether_they_were_reached() {
         let cmd = 1;
-        let mut points = Lists::new();
+        let mut points = Lists::default();
         assert!(
             record_points(&mut points, &[cmd], 0, 9).is_empty(),
             "a first lane"
@@ -3197,7 +3232,7 @@ mod tests {
 
     #[test]
     fn completion_combines_latest_points_for_the_selected_buffers() {
-        let mut points = Lists::new();
+        let mut points = Lists::default();
         record_points(&mut points, &[1, 2], 0, 8);
         record_points(&mut points, &[1], 0, 9);
         record_points(&mut points, &[2], 0, 10);

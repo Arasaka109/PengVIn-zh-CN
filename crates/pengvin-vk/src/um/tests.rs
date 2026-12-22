@@ -44,6 +44,32 @@ fn a_discrete_card_with_a_small_bar_is_unreached_and_an_apu_carve_out_is_not() {
 }
 
 #[test]
+fn graphics_parameters_follow_the_live_five_part_reservation() {
+    use ash::vk::PhysicalDeviceType as Device;
+    use crate::vk::host::MenuFacts;
+
+    let mut asked = Requested::default();
+    let mut at = 108 * MIB;
+    for size in [10, 1, 27, 47, 100] {
+        asked.ask(at, size * MIB, false, true);
+        at += size * MIB;
+    }
+    for (vendor, device, kind, expected) in [
+        (0x1002, 0x73bf, Device::DISCRETE_GPU, Some(193 * MIB)),
+        (0x1002, 0x744c, Device::DISCRETE_GPU, Some(193 * MIB)),
+        (0x1002, 0x7550, Device::DISCRETE_GPU, Some(193 * MIB)),
+        (0x1002, 0x1681, Device::INTEGRATED_GPU, None),
+        (0x1002, 0x15bf, Device::INTEGRATED_GPU, None),
+        (0x10de, 0x2684, Device::DISCRETE_GPU, None),
+    ] {
+        let rdna = MenuFacts::resolve(vendor, device, "").rdna;
+        assert_eq!(asked.parameter_arena(rdna, kind), expected, "device {device:#x}");
+    }
+    asked.ask(120 * MIB, MIB, false, false);
+    assert_eq!(asked.parameter_arena(Rdna::Rdna3, Device::DISCRETE_GPU), None);
+}
+
+#[test]
 fn a_later_ask_replaces_only_the_part_it_covers() {
     let mut asked = Requested::default();
     asked.ask(0x4000_0000, 0x40_0000, false, false);

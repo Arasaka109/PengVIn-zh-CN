@@ -1,3 +1,4 @@
+mod order;
 mod scanout;
 
 use pengvin_probe::Mutex;
@@ -742,23 +743,29 @@ fn queue_submit(ctx: &VkContext) -> Option<unsafe extern "system" fn(VkQueue, u3
 }
 
 unsafe extern "win64" fn submit_on_graphics(count: u32, submits: *const c_void, fence: VkFence) -> VkResult {
-    submit_locked(|ctx| ctx.graphics_queue(), count, submits, fence)
+    submit_locked(QueueRole::Game, count, submits, fence)
 }
 
 unsafe extern "win64" fn submit_on_present(count: u32, submits: *const c_void, fence: VkFence) -> VkResult {
-    submit_locked(|ctx| ctx.framegen_present_queue().unwrap(), count, submits, fence)
+    submit_locked(QueueRole::Present, count, submits, fence)
 }
 
 unsafe extern "win64" fn submit_on_acquire(count: u32, submits: *const c_void, fence: VkFence) -> VkResult {
-    submit_locked(acquire_queue, count, submits, fence)
+    submit_locked(QueueRole::Acquire, count, submits, fence)
 }
 
 fn acquire_queue(ctx: &VkContext) -> &super::context::VkQueueHandle {
     ctx.framegen_acquire_queue().unwrap_or_else(|| ctx.compute_queue())
 }
 
+enum QueueRole {
+    Game,
+    Present,
+    Acquire,
+}
+
 fn submit_locked(
-    queue: impl Fn(&VkContext) -> &super::context::VkQueueHandle,
+    role: QueueRole,
     count: u32,
     submits: *const c_void,
     fence: VkFence,
@@ -769,15 +776,33 @@ fn submit_locked(
     let Some(submit) = queue_submit(ctx) else {
         return VK_ERROR_INITIALIZATION_FAILED;
     };
-    let queue = queue(ctx);
-    let q = queue.lock();
-    if (super::anti_lag::pacer_active() || super::card_clock::on()) && ctx.is_graphics_queue(queue.family(), queue.index()) {
-        return unsafe {
-            super::frame_pacer::submit1(ctx, &q, count, submits.cast::<VkSubmitInfo>(), fence, submit)
-        };
+    let queue = match role {
+        QueueRole::Game => ctx.graphics_queue(),
+        QueueRole::Present => ctx.framegen_present_queue().unwrap(),
+        QueueRole::Acquire => acquire_queue(ctx),
+    };
+    let track = order::active(ctx);
+    let producer = matches!(role, QueueRole::Present);
+    // The presenter needs both queues to make progress. Wait before locking either.
+    if track && !producer && !unsafe { order::before_submit(count, submits) } {
+        return VK_ERROR_DEVICE_LOST;
     }
-    // SAFETY: the swapchain's submits, on a queue held.
-    unsafe { submit(*q, count, submits, fence) }
+    let q = queue.lock();
+    let result = if (super::anti_lag::pacer_active() || super::card_clock::on())
+        && ctx.is_graphics_queue(queue.family(), queue.index())
+    {
+        unsafe {
+            super::frame_pacer::submit1(ctx, &q, count, submits.cast::<VkSubmitInfo>(), fence, submit)
+        }
+    } else {
+        // SAFETY: the swapchain's submits, on a queue held.
+        unsafe { submit(*q, count, submits, fence) }
+    };
+    if track && result == VK_SUCCESS {
+        // Publish in submission order while the queue is still held.
+        unsafe { order::submitted(producer, count, submits) };
+    }
+    result
 }
 
 static CTX: OnceLock<&'static VkContext> = OnceLock::new();
@@ -866,7 +891,7 @@ impl Prepare {
             header: Header { kind: PREPARE_V2, next: null_mut() },
             frame,
             flags: 0,
-            command_buffer: cmd as *mut c_void,
+            command_buffer: super::tape::driver(cmd) as *mut c_void,
             render: self.render,
             jitter: self.jitter,
             motion_scale: self.motion_scale,
@@ -1096,6 +1121,7 @@ impl Swapchain {
         let _ = CTX.set(ctx);
         let queue = |h: &super::context::VkQueueHandle, submit: Option<SubmitFn>| QueueInfo { queue: *h.lock(), family: h.family(), submit };
         let mut version = Version { header: Header { kind: SWAPCHAIN_VERSION_VK, next: null_mut() }, version: SWAPCHAIN_API };
+        order::reset();
         let mut create = CreateSwapchain {
             header: Header { kind: CREATE_SWAPCHAIN_VK, next: &raw mut version.header },
             physical_device: ctx.physical_device,
@@ -1204,6 +1230,7 @@ impl Swapchain {
         let res = scanout::creating(ctx, ci.surface, self.shows_over, pace, || unsafe {
             create(ctx.device, &ci, null(), swapchain, *swapchain as *mut c_void)
         });
+        order::reset();
         drop_views(ctx);
         self.called_back = false;
         // The present after it configures again, whatever a preparation configured before it.
@@ -1270,6 +1297,7 @@ impl Swapchain {
             (fns.destroy)(&mut context, null());
             (self.functions.destroy.expect("checked when made"))(ctx.device, swapchain, null(), swapchain as *mut c_void);
         }
+        order::reset();
         retire_effect(effect);
         drop_views(ctx);
         tracing::info!("frame generation: AMD's swapchain and contexts are destroyed");

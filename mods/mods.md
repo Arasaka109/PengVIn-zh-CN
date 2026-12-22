@@ -223,6 +223,7 @@ cc -shared -fPIC -O2 -Icrates/pengvin-mod/include my_mod.c -o libmy_mod.so
 - **Audio (`host.audio()`):** 8-slot clip channels, streaming PCM, 3D spatial voices, and APU PCM taps.
 - **Events (`host.events()`):** Cross-mod pub/sub bus (`EVENT_DEFERRED`, `EVENT_EXCLUDE_SELF`).
 - **World (`host.world()`):** File read watchers (`watch_files`), DirectStorage VFS overrides (`register_vfs_override`), and pre-upscale Vulkan render hooks (`register_pre_upscale`).
+- **Phone (`host.phone()`, ABI v1.7):** Apps on the in-game phone's home screen, added, changed, locked, marked and removed at any time once `add` or `prepare` was called during `pengvin_mod_entry`. An app paints the phone's 512x1024 screen and gets the player's presses, draws itself as an overlay, or opens one of the title's apps. `mods/phone-app` is an example.
 
 ### Thread-Safety & ABI Rules
 
@@ -232,6 +233,7 @@ cc -shared -fPIC -O2 -Icrates/pengvin-mod/include my_mod.c -o libmy_mod.so
 | `tick`, action callbacks, config `on_change` / button callbacks, deferred events | Title script thread | **Only** thread where `natives.invoke` is permitted (`natives.on_script_thread() == true`). |
 | `overlay` | HUD compositing thread | `Overlay` pointer is borrowed only for the callback; leave `overlay = None` (`HAS_OVERLAY = false`) when unused. |
 | `on_key`, `on_mouse`, `on_gamepad` | Input thread | Skipped while a hotkey rebind is being captured or another mod holds exclusive focus. |
+| Phone app callbacks (`on_chosen`, `on_opened`, `on_press`, `on_wheel`, `on_closed`) | Title script thread | Return at once; `phone.paint` can come later from any thread. |
 | `FileWatcher` (`on_open`, `before_read`, `after_read`, `on_close`) | Title I/O & DirectStorage threads | Can run concurrently across multiple threads. |
 | `shutdown` | Shutdown thread | Stop worker threads and unregister watchers before returning. `HostApi` stays pinned until after `shutdown` returns. |
 

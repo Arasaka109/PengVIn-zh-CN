@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::builder::SpirvBuilder;
+use super::builder::Builder;
 use super::ops::*;
 
 const VERTICES: u32 = 6;
@@ -243,23 +243,23 @@ struct Chan {
     copy: bool,
 }
 
-fn eq(b: &mut SpirvBuilder, bool_ty: u32, p: u32, q: u32) -> u32 {
+fn eq(b: &mut Builder, bool_ty: u32, p: u32, q: u32) -> u32 {
     b.emit_res(OP_F_ORD_EQUAL, bool_ty, &[p, q])
 }
 
-fn and(b: &mut SpirvBuilder, bool_ty: u32, p: u32, q: u32) -> u32 {
+fn and(b: &mut Builder, bool_ty: u32, p: u32, q: u32) -> u32 {
     b.emit_res(OP_LOGICAL_AND, bool_ty, &[p, q])
 }
 
-fn or(b: &mut SpirvBuilder, bool_ty: u32, p: u32, q: u32) -> u32 {
+fn or(b: &mut Builder, bool_ty: u32, p: u32, q: u32) -> u32 {
     b.emit_res(OP_LOGICAL_OR, bool_ty, &[p, q])
 }
 
-fn not(b: &mut SpirvBuilder, bool_ty: u32, p: u32) -> u32 {
+fn not(b: &mut Builder, bool_ty: u32, p: u32) -> u32 {
     b.emit_res(OP_LOGICAL_NOT, bool_ty, &[p])
 }
 
-fn opposite(b: &mut SpirvBuilder, ty: u32, a: u32, c: u32, at: u32) -> u32 {
+fn opposite(b: &mut Builder, ty: u32, a: u32, c: u32, at: u32) -> u32 {
     let sum = b.emit_res(OP_F_ADD, ty, &[a, c]);
     b.emit_res(OP_F_SUB, ty, &[sum, at])
 }
@@ -267,7 +267,7 @@ fn opposite(b: &mut SpirvBuilder, ty: u32, a: u32, c: u32, at: u32) -> u32 {
 pub fn rect_list_gs(vs_words: &[u32], copy_locations: &[u32]) -> Result<Vec<u32>, RectGsError> {
     let outs = scan(vs_words)?;
 
-    let mut b = SpirvBuilder::new(EXEC_MODEL_GEOMETRY, "main");
+    let mut b = Builder::new(EXEC_MODEL_GEOMETRY, "main");
     b.add_capability(CAP_GEOMETRY);
     b.add_execution_mode(EXEC_MODE_TRIANGLES, &[]);
     b.add_execution_mode(EXEC_MODE_OUTPUT_TRIANGLE_STRIP, &[]);
@@ -550,10 +550,10 @@ mod tests {
     }
 
     fn vertex_stage(locations: &[(u32, bool)], clip: u32, cull: u32, position: bool) -> Vec<u32> {
-        let mut b = SpirvBuilder::new(EXEC_MODEL_VERTEX, "main");
+        let mut b = Builder::new(EXEC_MODEL_VERTEX, "main");
         let entry = b.alloc_id();
         b.enter_entry_block(entry);
-        let declare = |b: &mut SpirvBuilder, ty: u32| {
+        let declare = |b: &mut Builder, ty: u32| {
             let ptr_ty = b.ty_ptr(SC_OUTPUT, ty);
             let var = b.global_var(ptr_ty, SC_OUTPUT);
             b.add_interface_var(var);
@@ -868,7 +868,7 @@ mod tests {
     }
 
     fn pixel_stage(inputs: &[(u32, &[u32])], arrayed: bool) -> Vec<u32> {
-        let mut b = SpirvBuilder::new(EXEC_MODEL_FRAGMENT, "main");
+        let mut b = Builder::new(EXEC_MODEL_FRAGMENT, "main");
         b.add_execution_mode(EXEC_MODE_ORIGIN_UPPER_LEFT, &[]);
         let entry = b.alloc_id();
         b.enter_entry_block(entry);

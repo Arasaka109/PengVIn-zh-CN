@@ -1,6 +1,6 @@
 //! Keep C2 and C3 caster coverage and receiver selection in sync.
 //! Ultra also samples a double-resolution private C2 tile.
-use super::builder::SpirvBuilder;
+use super::builder::Builder;
 use super::ops::*;
 use crate::gfx10::Operand;
 
@@ -75,7 +75,7 @@ pub(super) fn mask_operand(ctx: &mut super::lower::LoweringCtx<'_>, original: u3
     b.select(float, extended, edge, original)
 }
 
-fn depth_factor(b: &mut SpirvBuilder) -> u32 {
+fn depth_factor(b: &mut Builder) -> u32 {
     let uint = b.ty_u32();
     let float = b.ty_f32();
     let pc = b.push_constants_var();
@@ -104,7 +104,7 @@ pub(super) fn edge_registers(code: &[u8], at: u32) -> Option<[u8; 3]> {
     selector(super::program_id(code), at)
 }
 
-pub(super) fn handoff(b: &mut SpirvBuilder, mask: u32, selected: u32, scores: [u32; 3]) -> u32 {
+pub(super) fn handoff(b: &mut Builder, mask: u32, selected: u32, scores: [u32; 3]) -> u32 {
     let uint = b.ty_u32();
     let float = b.ty_f32();
     let boolean = b.ty_bool();
@@ -189,7 +189,7 @@ pub(super) fn caster_site(code: &[u8], at: usize) -> Option<Containment> {
 impl Containment {
     pub(super) fn distance(
         self,
-        b: &mut SpirvBuilder,
+        b: &mut Builder,
         distance: u32,
         count: u32,
         flags: u32,
@@ -248,7 +248,7 @@ pub(super) fn bias_load(code: &[u8], at: usize, offset: u16) -> bool {
 // All three terms are normalized depth distances. Scaling them together
 // preserves both the slope response and its clamp in world units. The
 // register used to address each array is four times the selected cascade.
-pub(super) fn receiver_bias(b: &mut SpirvBuilder, byte_index: u32, value: u32) -> u32 {
+pub(super) fn receiver_bias(b: &mut Builder, byte_index: u32, value: u32) -> u32 {
     let uint = b.ty_u32();
     let float = b.ty_f32();
     let boolean = b.ty_bool();
@@ -303,8 +303,7 @@ pub(super) fn atlas_center(code: &[u8], offset: usize, rsrc: Operand) -> Option<
 }
 
 pub(super) fn sample(
-    b: &mut SpirvBuilder,
-    ext: u32,
+    b: &mut Builder,
     args: [u32; 8],
     mut coord: [u32; 4],
     center: [u32; 2],
@@ -316,7 +315,7 @@ pub(super) fn sample(
     let pc = b.push_constants_var();
     let ptr = b.ty_ptr(SC_PUSH_CONSTANT, uint);
     let zero = b.const_u32(0);
-    let word = |b: &mut SpirvBuilder, i: u32| {
+    let word = |b: &mut Builder, i: u32| {
         let index = b.const_u32(DESCRIPTOR + i);
         let at = b.access_chain(ptr, pc, &[zero, index]);
         b.load(uint, at)
@@ -359,10 +358,10 @@ pub(super) fn sample(
     let uvec8 = b.ty_uvec8();
     other[1] = b.composite_construct(uvec8, &desc);
     other[3] = b.composite_construct(vec4, &coord);
-    let separate = b.ext_inst(vec4, ext, RADV_RAW_DESC_SAMPLE, &other);
+    let separate = b.emit_res(OP_TEX_SAMPLE, vec4, &other);
     b.branch(merge);
     b.label(atlas);
-    let original = b.ext_inst(vec4, ext, RADV_RAW_DESC_SAMPLE, &args);
+    let original = b.emit_res(OP_TEX_SAMPLE, vec4, &args);
     b.branch(merge);
     b.label(merge);
     b.phi(vec4, &[(separate, tile), (original, atlas)])

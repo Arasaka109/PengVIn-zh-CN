@@ -1161,6 +1161,9 @@ impl State {
             } else if mods && pengvin_runtime::mods::wheel(nm.wheel) {
                 nm.wheel = 0;
             }
+            if pengvin_runtime::phone::holds() {
+                (nm.buttons, nm.wheel) = pengvin_runtime::phone::mouse(nm.buttons, nm.wheel);
+            }
             let in_menu = route.menu;
             let in_map = route.map;
             let in_wheel = route.wheel;
@@ -3263,6 +3266,17 @@ mod x11_host {
             } else {
                 (pads, own)
             };
+            let (filtered, own) = if pengvin_runtime::phone::holds() {
+                let stick = [results_pad.left_x, results_pad.left_y];
+                let (mask, stick) = pengvin_runtime::phone::pad(results_pad.buttons, stick);
+                let (mut pads, own) = filter_pads(filtered, own, mask);
+                for pad in pads.iter_mut().flatten().filter(|_| stick) {
+                    (pad.left_x, pad.left_y) = (0.0, 0.0);
+                }
+                (pads, own)
+            } else {
+                (filtered, own)
+            };
             if pad_active && !dismissing_pause && !benchmark_accept && touring.is_none()
                 && camera_step_asked(self.pads.create_pressed(&self.pad_slots), blocked)
             {
@@ -3309,6 +3323,9 @@ mod x11_host {
                         real.push(vk);
                     }
                 }
+            }
+            if pengvin_runtime::phone::holds() {
+                pengvin_runtime::phone::keyboard(&mut real);
             }
             let landing_key = real.contains(&LANDING_SHORTCUT_KEY);
             if pengvin_probe::attached() {

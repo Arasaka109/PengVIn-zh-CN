@@ -170,6 +170,9 @@ static PLACED: &[Setting] = &[
         .then(Then::Dependents).noted(generation_note),
     choice(SID_FG_MODE.showing(draft::multiplier), (0x5056_0321, c"Multiplier"), (0x5056_0322, c"Shown frames per rendered frame. FSR: 2x only."), Last::Live(|| draft::multiplier_top(draft::generation())), Label::List(MULTIPLIERS))
         .locked(multiplier_lock).noted(generation_note),
+    toggle(SID_XEFG_ASYNC, (0x5056_046f, c"XeFG Async Compute"), (0x5056_0470, c"Can raise the frame rate when the graphics card is the limit."))
+        .when(|| crate::settings::get().dev.compute_lanes)
+        .locked(|| (draft::generation() != FrameGeneration::Xefg as i32).then_some(H_DIS_NEED_XEFG)),
     toggle(SID_REFRESH_SLOTS, (0x5056_046b, c"Refresh-Slot Pacing"), (0x5056_046c, c"Spaces generated frames across display refreshes.")),
     list(SID_RAY_TRACING.showing(ray_tracing_shown), (0x5056_0430, c"Ray Tracing"), (0x5056_0431, c"Ray-traced lighting, shadows and reflections. Minimal turns off most of them. Custom picks the parts below."), RayTracing::MENU)
         .locked(|| (!pengvin_gpu::host_rt::ray_tracing_loaded()).then_some(H_DIS_RT_NOT_LOADED)).then(Then::Dependents),
@@ -577,7 +580,9 @@ unsafe fn fill_saves(base: usize, items: usize) {
         let pick = open_section(base, items, save_names::H_SEC_PLAYTHROUGH, 100);
         let stuck = (last == 0).then_some(save_names::H_PICK_DESC);
         push_item_to_section(base, pick, int_item(save_names::H_PICK, save_names::H_PICK_DESC, Source::Playthrough, [rows.shown, 0, last, 1], stuck));
+        #[cfg(feature = "launcher")]
         push_item_to_section(base, pick, action_item(save_names::H_NEW, save_names::H_NEW_DESC, save_names::ACT_NEW, None));
+        #[cfg(feature = "launcher")]
         push_item_to_section(base, pick, action_item(save_names::H_RENAME, save_names::H_RENAME_DESC, save_names::ACT_RENAME, None));
         if rows.startable {
             push_item_to_section(base, pick, action_item(save_names::H_START, save_names::H_START_DESC, save_names::ACT_START, None));

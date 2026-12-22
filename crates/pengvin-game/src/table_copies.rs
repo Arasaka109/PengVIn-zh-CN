@@ -1,4 +1,4 @@
-use std::sync::LazyLock;
+use std::sync::{LazyLock, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
 
 use pengvin_linux::sys::process_barrier;
@@ -109,6 +109,8 @@ const LANE_WORDS: usize = LANE_DSTS + 8 * DESTINATIONS;
 const LANE_BYTES: usize = (LANE_WORDS + 32 * LANE_RECORDS).next_multiple_of(4096);
 const MAX_LANES: usize = 1024;
 const SHARED_LANE: usize = 0;
+const BATCHED: u64 = 1;
+const BATCH_SPINS: u32 = 1 << 14;
 pub(crate) const TEB_LANE: usize = 0x1ff8;
 const DRAIN_CHUNK: u64 = 1024;
 const INITIAL_CAP: usize = 16_384;
@@ -335,12 +337,16 @@ impl Drop for SlotGuard {
     }
 }
 
+#[inline]
+fn overlaps_page_offset(slot: u64, address: u64) -> bool {
+    let first = slot.wrapping_sub(u64::from(SLOT_LAST));
+    address.wrapping_sub(first) & PAGE_MASK <= u64::from(2 * SLOT_LAST)
+}
+
 fn close_in(lanes: &Lanes, at: u64) -> Option<SlotGuard> {
     if at == 0 || at & PAGE_MASK > PAGE_MASK - u64::from(SLOT_LAST) {
         return None;
     }
-    let first = at.wrapping_sub(u64::from(SLOT_LAST));
-    let overlaps_page_offset = |address: u64| address.wrapping_sub(first) & PAGE_MASK <= u64::from(2 * SLOT_LAST);
     let gate = SlotGuard { batches: rewrite_order() };
     if *ASYMMETRIC && !COPY_GATE.fenced.load(Ordering::Relaxed) {
         COPY_GATE.fenced.store(true, Ordering::Release);
@@ -352,8 +358,17 @@ fn close_in(lanes: &Lanes, at: u64) -> Option<SlotGuard> {
     COPY_GATE.slot.store(at, Ordering::SeqCst);
     for l in 0..lanes.made() {
         let lane = lanes.lane(l);
-        let dst = field(lane, LANE_DESTINATION).load(Ordering::Acquire);
-        if dst != 0 && (overlaps_page_offset(dst) || overlaps_page_offset(field(lane, LANE_SOURCE).load(Ordering::Relaxed))) {
+        let mut dst = field(lane, LANE_DESTINATION).load(Ordering::Acquire);
+        let mut spins = 0;
+        while dst == BATCHED {
+            spins += 1;
+            if spins > BATCH_SPINS {
+                return None;
+            }
+            std::hint::spin_loop();
+            dst = field(lane, LANE_DESTINATION).load(Ordering::Acquire);
+        }
+        if dst != 0 && (overlaps_page_offset(at, dst) || overlaps_page_offset(at, field(lane, LANE_SOURCE).load(Ordering::Relaxed))) {
             return None;
         }
     }
@@ -365,9 +380,89 @@ pub fn try_rewrite(at: u64, write: &mut dyn FnMut() -> Option<bool>) -> Option<b
     write()
 }
 
+pub struct OwnLane(usize);
+
+#[allow(clippy::missing_safety_doc)]
+impl OwnLane {
+    #[inline]
+    pub unsafe fn get() -> Option<Self> {
+        let lane: usize;
+        unsafe {
+            std::arch::asm!("mov {}, gs:[{}]", out(reg) lane, const TEB_LANE, options(nostack, readonly, preserves_flags));
+        }
+        (lane != 0 && field(lane, LANE_OWNER).load(Ordering::Relaxed) == this_thread()).then_some(Self(lane))
+    }
+
+    #[inline]
+    fn enter(&self, sources: &[usize], slots: &[usize]) {
+        let batch = field(self.0, LANE_DESTINATION);
+        if *ASYMMETRIC {
+            batch.store(BATCHED, Ordering::Relaxed);
+            std::sync::atomic::compiler_fence(Ordering::SeqCst);
+            if !COPY_GATE.fenced.load(Ordering::Relaxed) {
+                return;
+            }
+        }
+        self.enter_fenced(sources.as_ptr(), slots.as_ptr(), sources.len().min(slots.len()));
+    }
+
+    #[cold]
+    #[inline(never)]
+    extern "win64" fn enter_fenced(&self, sources: *const usize, slots: *const usize, count: usize) {
+        let [sources, slots] = [sources, slots].map(|at| unsafe { std::slice::from_raw_parts(at, count) });
+        let batch = field(self.0, LANE_DESTINATION);
+        loop {
+            batch.swap(BATCHED, Ordering::SeqCst);
+            let closed = COPY_GATE.slot.load(Ordering::SeqCst);
+            if closed == 0 || !sources.iter().chain(slots).any(|&at| overlaps_page_offset(closed, at as u64)) {
+                return;
+            }
+            batch.store(0, Ordering::Release);
+            while COPY_GATE.slot.load(Ordering::Relaxed) == closed {
+                std::hint::spin_loop();
+            }
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn copy(&self, sources: &[usize], slots: &[usize]) {
+        use std::arch::x86_64::{__m256i, _mm256_loadu_si256, _mm256_storeu_si256};
+
+        let count = sources.len().min(slots.len());
+        self.enter(sources, slots);
+        let claimed = field(self.0, LANE_CLAIMED);
+        claimed.store(claimed.load(Ordering::Relaxed) + count as u64, Ordering::Relaxed);
+        std::sync::atomic::compiler_fence(Ordering::SeqCst);
+        let published = field(self.0, LANE_PUBLISHED);
+        let first = published.load(Ordering::Relaxed);
+        for (i, (&source, &slot)) in sources.iter().zip(slots).enumerate() {
+            let index = first as usize + i;
+            field(self.0, LANE_DSTS + 8 * (index & DEST_MASK)).store(slot as u64, Ordering::Relaxed);
+            unsafe {
+                let words = _mm256_loadu_si256(source as *const __m256i);
+                _mm256_storeu_si256(slot as *mut __m256i, words);
+                _mm256_storeu_si256((self.0 + LANE_WORDS + 32 * (index & LANE_MASK)) as *mut __m256i, words);
+            }
+        }
+        published.store(first + count as u64, Ordering::Release);
+        field(self.0, LANE_DESTINATION).store(0, Ordering::Release);
+    }
+}
+
 pub type CompactCopy = (u64, [u32; 8]);
 
-pub type CompactSink = fn(&[CompactCopy], u64, u64, u64, &[u64]);
+pub type CompactSink = fn(&[CompactCopy], &[u64], u64, u64, u64, &[u64]);
+
+static PLAIN_BY_SIGN: OnceLock<fn() -> bool> = OnceLock::new();
+
+pub fn set_plain_by_sign(sure: fn() -> bool) {
+    let _ = PLAIN_BY_SIGN.set(sure);
+}
+
+fn plain_by_sign() -> bool {
+    PLAIN_BY_SIGN.get().is_some_and(|sure| sure())
+}
 
 pub(crate) struct Lanes {
     at: [AtomicUsize; MAX_LANES],
@@ -579,6 +674,9 @@ pub unsafe fn watch(
                     }
                 }
                 pace = drain_background_paced();
+                if let Some(scan) = SCAN_AHEAD.get() {
+                    scan();
+                }
             }
         });
     if let Err(why) = worker {
@@ -615,6 +713,7 @@ struct CompactDrain<'a> {
     sink: CompactSink,
     begin_epoch: fn() -> u64,
     records: Vec<CompactCopy>,
+    plain: Vec<u64>,
     stragglers: Vec<u64>,
     prev_epoch: u64,
 }
@@ -623,7 +722,6 @@ struct Drained {
     lost: u64,
     unmapped: u64,
     next: u64,
-    pending: bool,
     epoch: u64,
 }
 
@@ -677,40 +775,72 @@ fn scan_lanes_for_pool(
     mark_slot: fn(u64),
     mark_all: fn(),
 ) {
-    let mut dsts = [0u64; DRAIN_CHUNK as usize];
     for (l, cursor) in cursors.iter().enumerate().take(lanes.made()) {
-        let lane = lanes.lane(l);
-        let published = field(lane, LANE_PUBLISHED).load(Ordering::Acquire);
-        let mut next = cursor.load(Ordering::Relaxed);
-        if published == next {
+        scan_lane_for_pool(lanes.lane(l), cursor, pool_start, pool_bytes, mark_slot, mark_all);
+    }
+}
+
+fn scan_lane_for_pool(
+    lane: usize,
+    cursor: &AtomicU64,
+    pool_start: u64,
+    pool_bytes: u64,
+    mark_slot: fn(u64),
+    mark_all: fn(),
+) {
+    let published = field(lane, LANE_PUBLISHED).load(Ordering::Acquire);
+    let mut next = cursor.load(Ordering::Relaxed);
+    if published == next {
+        return;
+    }
+    let mut dsts = [0u64; DRAIN_CHUNK as usize];
+    let mut lost = published - next > DESTINATIONS as u64;
+    next = next.max(published.saturating_sub(DESTINATIONS as u64));
+    let mut marked = u64::MAX;
+    while next < published {
+        let end = published.min(next + DRAIN_CHUNK);
+        for i in next..end {
+            dsts[(i - next) as usize] = record_dst(lane, i);
+        }
+        let whole = first_whole(lane, next, DESTINATIONS);
+        lost |= whole > next;
+        for i in whole..end {
+            let dst = dsts[(i - next) as usize];
+            let off = dst.wrapping_sub(pool_start);
+            if off < pool_bytes && (off >> 11 != marked || off & 31 != 0) {
+                mark_slot(dst);
+                marked = off >> 11;
+            }
+        }
+        next = end;
+    }
+    if lost {
+        mark_all();
+    }
+    // Release store after all `mark_slot` / `mark_all` calls so the lock-free fast path never
+    // returns before every scanned record's dirty bit is visible.
+    cursor.store(next, Ordering::Release);
+}
+
+static SCAN_AHEAD: OnceLock<fn()> = OnceLock::new();
+
+pub fn set_scan_ahead(scan: fn()) {
+    let _ = SCAN_AHEAD.set(scan);
+}
+
+pub fn scan_pool_writes_ahead(pool_start: u64, pool_bytes: u64, mark_slot: fn(u64), mark_all: fn()) {
+    if pool_start == 0 || pool_bytes == 0 {
+        return;
+    }
+    for (l, cursor) in POOL_SCAN.iter().enumerate().take(LANES.made()) {
+        let lane = LANES.lane(l);
+        if field(lane, LANE_PUBLISHED).load(Ordering::Acquire) == cursor.load(Ordering::Acquire) {
             continue;
         }
-        let mut lost = published - next > DESTINATIONS as u64;
-        next = next.max(published.saturating_sub(DESTINATIONS as u64));
-        let mut marked = u64::MAX;
-        while next < published {
-            let end = published.min(next + DRAIN_CHUNK);
-            for i in next..end {
-                dsts[(i - next) as usize] = record_dst(lane, i);
-            }
-            let whole = first_whole(lane, next, DESTINATIONS);
-            lost |= whole > next;
-            for i in whole..end {
-                let dst = dsts[(i - next) as usize];
-                let off = dst.wrapping_sub(pool_start);
-                if off < pool_bytes && (off >> 11 != marked || off & 31 != 0) {
-                    mark_slot(dst);
-                    marked = off >> 11;
-                }
-            }
-            next = end;
-        }
-        if lost {
-            mark_all();
-        }
-        // Release store after all `mark_slot` / `mark_all` calls so the lock-free fast path never
-        // returns before every scanned record's dirty bit is visible.
-        cursor.store(next, Ordering::Release);
+        let Ok(_guard) = POOL_SCAN_LOCK.try_lock() else {
+            return;
+        };
+        scan_lane_for_pool(lane, cursor, pool_start, pool_bytes, mark_slot, mark_all);
     }
 }
 
@@ -737,9 +867,27 @@ impl<'a> CompactDrain<'a> {
             sink,
             begin_epoch,
             records: Vec::with_capacity(INITIAL_CAP),
+            plain: Vec::with_capacity(INITIAL_CAP),
             stragglers: Vec::new(),
             prev_epoch: 0,
         }
+    }
+
+    fn part(&mut self, start: usize, bare: usize) {
+        let taken = self.records.len() - start;
+        self.plain.resize(bare + taken, 0);
+        let (records, plain) = (&mut self.records[start..], &mut self.plain[bare..]);
+        let (mut images, mut others) = (0, 0);
+        for i in 0..taken {
+            let record = records[i];
+            let image = (record.1[3] >> 31) as usize;
+            plain[others] = record.0;
+            records[images] = record;
+            others += 1 - image;
+            images += image;
+        }
+        self.records.truncate(start + images);
+        self.plain.truncate(bare + others);
     }
 
     fn drain_batch(&mut self) -> Drained {
@@ -764,14 +912,14 @@ impl<'a> CompactDrain<'a> {
         }
         // Claims read once all lanes were: a record claimed below this second reading may predate one this drain takes, so the next drain hands it over as a straggler.
         let made = self.lanes.made();
-        let mut pending = false;
         for l in 0..made {
             self.claimed[l] = field(self.lanes.lane(l), LANE_CLAIMED).load(Ordering::SeqCst);
-            pending |= self.claimed[l] != self.taken[l];
         }
         let mut lost = 0u64;
         let mut unmapped = 0;
-        for &(l, mut next) in &self.advanced[..advanced] {
+        let apart = plain_by_sign();
+        for k in 0..advanced {
+            let (l, mut next) = self.advanced[k];
             let taken = self.taken[l];
             let lane = self.lanes.lane(l);
             if taken - next > LANE_RECORDS as u64 {
@@ -797,11 +945,14 @@ impl<'a> CompactDrain<'a> {
                 for i in whole..late.min(end) {
                     self.stragglers.push(self.records[start + (i - whole) as usize].0);
                 }
+                if apart {
+                    self.part(start, self.plain.len());
+                }
                 next = end;
             }
         }
         std::mem::swap(&mut self.prev_claimed, &mut self.claimed);
-        Drained { lost, unmapped, next: total, pending, epoch }
+        Drained { lost, unmapped, next: total, epoch }
     }
 }
 
@@ -819,18 +970,17 @@ fn drain_with_guard(mut guard: MutexGuard<'static, Option<Box<CompactDrain<'stat
     let Some(d) = guard.as_mut() else {
         return DrainPace::Idle;
     };
-    let Drained { lost, unmapped, next, pending, epoch } = d.drain_batch();
-    let count = d.records.len();
+    let Drained { lost, unmapped, next, epoch } = d.drain_batch();
+    let count = d.records.len() + d.plain.len();
     if count != 0 || lost != 0 {
-        (d.sink)(&d.records, unmapped, next, d.prev_epoch, &d.stragglers);
+        (d.sink)(&d.records, &d.plain, unmapped, next, d.prev_epoch, &d.stragglers);
         d.records.clear();
+        d.plain.clear();
         d.stragglers.clear();
     }
     d.prev_epoch = if unmapped == 0 { epoch } else { 0 };
     if lost != 0 || count >= LANE_RECORDS / 4 {
         DrainPace::Immediate
-    } else if count != 0 || pending {
-        DrainPace::Short
     } else {
         DrainPace::Idle
     }
@@ -999,7 +1149,11 @@ mod tests {
         build_trampoline(site, |at, stub| stub_code(site, at, stub, shared))
     }
 
-    fn noop_compact_sink(_: &[CompactCopy], _: u64, _: u64, _: u64, _: &[u64]) {}
+    fn in_flight(drain: &CompactDrain) -> bool {
+        (0..drain.lanes.made()).any(|l| drain.prev_claimed[l] != drain.taken[l])
+    }
+
+    fn noop_compact_sink(_: &[CompactCopy], _: &[u64], _: u64, _: u64, _: u64, _: &[u64]) {}
 
     fn noop_begin_epoch() -> u64 {
         1
@@ -1042,7 +1196,7 @@ mod tests {
 
         let drained = drain.drain_batch();
         assert_eq!(drained.lost, 0);
-        assert!(!drained.pending);
+        assert!(!in_flight(&drain));
         assert_eq!(drained.next, SITES.len() as u64);
         assert_eq!(lanes.issued(), SITES.len() as u64);
         assert_eq!(published(thread.lane()), SITES.len() as u64, "the thread's own lane took every copy");
@@ -1079,7 +1233,7 @@ mod tests {
                     drain.records.clear();
                     drain.stragglers.clear();
                     if finished {
-                        assert!(!drained.pending, "a claim is left after all writers joined");
+                        assert!(!in_flight(&drain), "a claim is left after all writers joined");
                         return (drained.next, records, lost);
                     }
                     std::thread::yield_now();
@@ -1134,7 +1288,7 @@ mod tests {
         let drained = drain.drain_batch();
         assert_eq!((drained.lost, drained.unmapped), (29, 0));
         assert_eq!(drain.stragglers, vec![dst.as_ptr() as u64; 29]);
-        assert!(!drained.pending);
+        assert!(!in_flight(&drain));
         assert_eq!(drain.records.len(), LANE_RECORDS);
         assert_eq!(drained.next, total as u64);
         drain.records.clear();
@@ -1145,7 +1299,7 @@ mod tests {
         call(&mut dst as *mut [u32; 8] as usize, 0, &other as *const [u32; 8] as usize);
         let drained = drain.drain_batch();
         assert_eq!(drained.lost, 0);
-        assert!(drained.pending, "the first lane's claim is in flight");
+        assert!(in_flight(&drain), "the first lane's claim is in flight");
         assert_eq!(drained.next, total as u64 + 1);
         assert_eq!(drain.records, vec![(&dst as *const [u32; 8] as u64, other)]);
         assert!(drained.next < lanes.issued());
@@ -1186,7 +1340,7 @@ mod tests {
         let held = claimed(lane).fetch_add(1, Ordering::AcqRel);
         let mut drain = CompactDrain::new(&lanes, noop_compact_sink, noop_begin_epoch);
         let drained = drain.drain_batch();
-        assert!(drained.pending, "the drain sees the claim in flight");
+        assert!(in_flight(&drain), "the drain sees the claim in flight");
         assert_eq!(drain.records, vec![(base as u64, src)]);
         assert!(drain.stragglers.is_empty());
         drain.records.clear();
@@ -1195,7 +1349,7 @@ mod tests {
         field(lane, LANE_PUBLISHED).store(held + 1, Ordering::Release);
         copy(3);
         let drained = drain.drain_batch();
-        assert_eq!((drained.lost, drained.next, drained.pending), (0, 3, false));
+        assert_eq!((drained.lost, drained.next, in_flight(&drain)), (0, 3, false));
         assert_eq!(drain.records, vec![(held_dst, src), (base as u64 + 96, src)]);
         assert_eq!(drain.stragglers, vec![held_dst]);
     }
@@ -1280,7 +1434,7 @@ mod tests {
         assert_eq!(*slot, src);
         let mut drain = CompactDrain::new(lanes, noop_compact_sink, noop_begin_epoch);
         let drained = drain.drain_batch();
-        assert_eq!((drained.lost, drained.next, drained.pending), (0, 1, false));
+        assert_eq!((drained.lost, drained.next, in_flight(&drain)), (0, 1, false));
         assert_eq!(drain.records, vec![(at as u64, src)]);
     }
 
@@ -1321,7 +1475,7 @@ mod tests {
         assert_eq!(published(lanes.lane(SHARED_LANE)), 1, "the borrower took the shared lane");
         let mut drain = CompactDrain::new(&lanes, noop_compact_sink, noop_begin_epoch);
         let drained = drain.drain_batch();
-        assert_eq!((drained.lost, drained.next, drained.pending), (0, 2, false));
+        assert_eq!((drained.lost, drained.next, in_flight(&drain)), (0, 2, false));
         let mut got = drain.records.clone();
         got.sort_unstable();
         assert_eq!(got, vec![(base as u64, src), (base as u64 + 32, src)]);

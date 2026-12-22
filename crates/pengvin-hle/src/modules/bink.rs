@@ -3,6 +3,7 @@
 //! Wraps imports bound by the loader, not exports looked up with `GetProcAddress`.
 
 use std::collections::HashMap;
+use std::ffi::{CStr, c_char};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::OnceLock;
 use pengvin_probe::Mutex;
@@ -49,11 +50,37 @@ struct Movie {
 const _: () = assert!(std::mem::offset_of!(Movie, open_flags) == 0x20);
 
 const WILL_LOOP: u32 = 0x80;
+const BINK_FROM_MEMORY: u32 = 0x0400_0000;
 
 const INTRO: (u32, u32, u32) = (3840, 2160, 450);
 const TENEBRAE_LUX_OPENING: (u32, u32, u32) = (2560, 1440, 2177);
 
-const NAMES: [&str; 9] = [
+/// Directories under `*/movies/<dir>/` that carry phone screens, cutscene screens, mission/CCTV
+/// screens, arcade minigames, or HUD effects and must keep playing even when skipping videos.
+const PROTECTED_DIRS: &[&[u8]] = &[
+    b"snapmatic",
+    b"text_messages",
+    b"cutscene_exclusive",
+    b"design_content_exclusive",
+    b"cctv",
+    b"misc",
+    b"arcadegames",
+    b"ffx",
+];
+
+/// Descriptor passed as the `name` argument to `BinkOpenWithOptions` once the title installs its
+/// own OS file callbacks (`+0x442ea70`, `+0x199ef20`, `+0x1946480`).
+#[repr(C)]
+struct TitleOpenInfo {
+    folder: *const c_char,
+    index: u32,
+    _pad: u32,
+    full_path: *const c_char,
+    movie: usize,
+}
+const _: () = assert!(std::mem::offset_of!(TitleOpenInfo, full_path) == 0x10);
+
+const NAMES: [&str; 12] = [
     "BinkClose",
     "BinkWait",
     "BinkShouldSkip",
@@ -63,14 +90,20 @@ const NAMES: [&str; 9] = [
     "BinkDoFrameAsyncWait",
     "BinkNextFrame",
     "BinkGoto",
+    "BinkOpen",
+    "BinkOpenWithOptions",
+    "BinkSetOSFileCallbacks",
 ];
 const CLOSE: usize = 0;
 const NEXT_FRAME: usize = 7;
 const GOTO: usize = 8;
+const OPEN: usize = 9;
+const OPEN_WITH_OPTIONS: usize = 10;
+const SET_OS_FILE_CALLBACKS: usize = 11;
 
 type Export = extern "win64" fn(*mut Movie, usize, usize, usize) -> usize;
 
-const WRAPPERS: [Export; 9] = [
+const WRAPPERS: [Export; 12] = [
     close,
     wait,
     should_skip,
@@ -80,13 +113,35 @@ const WRAPPERS: [Export; 9] = [
     do_frame_async_wait,
     next_frame,
     goto,
+    open,
+    open_with_options,
+    set_os_file_callbacks,
 ];
 
-static ORIGINALS: [AtomicUsize; 9] = [const { AtomicUsize::new(0) }; 9];
+static ORIGINALS: [AtomicUsize; 12] = [const { AtomicUsize::new(0) }; 12];
 static MODE: AtomicU8 = AtomicU8::new(SkipBink::Off as u8);
-static MOVIES: Mutex<Option<HashMap<usize, bool>>> = Mutex::new(None);
+static HAS_OS_FILE_CALLBACKS: AtomicBool = AtomicBool::new(false);
+static MOVIES: Mutex<Option<HashMap<usize, MovieState>>> = Mutex::new(None);
 /// A new playthrough's opening: the movies it opens play, skipped or not, until its first story save.
 static OPENING: AtomicBool = AtomicBool::new(false);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OpenSource {
+    /// Opened from disk under one of `PROTECTED_DIRS`.
+    Protected,
+    /// Opened from an in-memory buffer (`BINK_FROM_MEMORY`): used by the startup intro, HUD/UI
+    /// effects, and preloaded interactive/phone clips.
+    Memory,
+    /// Opened from disk outside `PROTECTED_DIRS` (TV broadcasts, set dressing, credits, stinger).
+    Disk,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct MovieState {
+    open: Option<OpenSource>,
+    path: Option<Box<str>>,
+    skip: Option<bool>,
+}
 
 /// The title starts a new playthrough: its opening movies play until the first story save.
 pub fn play_opening_movies() {
@@ -142,8 +197,107 @@ fn forward(i: usize, movie: *mut Movie, a: usize, b: usize, c: usize) -> usize {
     original(movie, a, b, c)
 }
 
-fn movies() -> pengvin_probe::MutexGuard<'static, Option<HashMap<usize, bool>>> {
+fn movies() -> pengvin_probe::MutexGuard<'static, Option<HashMap<usize, MovieState>>> {
     MOVIES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn classify_path_bytes(path: &[u8]) -> OpenSource {
+    let mut parts = path
+        .split(|&b| b == b'/' || b == b'\\')
+        .filter(|segment| !segment.is_empty());
+    while let Some(segment) = parts.next() {
+        if segment.eq_ignore_ascii_case(b"movies") {
+            if let Some(category) = parts.next()
+                && PROTECTED_DIRS
+                    .iter()
+                    .any(|dir| category.eq_ignore_ascii_case(dir))
+            {
+                return OpenSource::Protected;
+            }
+            return OpenSource::Disk;
+        }
+    }
+    OpenSource::Disk
+}
+
+/// Classifies a Bink open call from its `name` argument and `flags`.
+///
+/// # Safety
+/// When `flags & BINK_FROM_MEMORY == 0` and `name_or_info` is non-null:
+/// - if `os_callbacks` is true, `name_or_info` must point to a valid `TitleOpenInfo` whose
+///   `full_path` (when non-null) is a NUL-terminated C string;
+/// - otherwise, `name_or_info` must point to a NUL-terminated C string.
+unsafe fn classify_open(
+    name_or_info: usize,
+    flags: u32,
+    os_callbacks: bool,
+) -> (OpenSource, Option<Box<str>>) {
+    if flags & BINK_FROM_MEMORY != 0 {
+        return (OpenSource::Memory, None);
+    }
+    if name_or_info == 0 {
+        return (OpenSource::Disk, None);
+    }
+    let path_ptr = if os_callbacks {
+        // SAFETY: caller contract above; the title's OS file open callback reads `full_path` at +0x10.
+        unsafe { (*(name_or_info as *const TitleOpenInfo)).full_path }
+    } else {
+        name_or_info as *const c_char
+    };
+    if path_ptr.is_null() {
+        return (OpenSource::Disk, None);
+    }
+    // SAFETY: valid NUL-terminated C string per caller contract.
+    let bytes = unsafe { CStr::from_ptr(path_ptr).to_bytes() };
+    let path = String::from_utf8_lossy(bytes).into_owned().into_boxed_str();
+    (classify_path_bytes(bytes), Some(path))
+}
+
+fn record_open_in(
+    movies: &mut Option<HashMap<usize, MovieState>>,
+    movie: usize,
+    source: OpenSource,
+    path: Option<Box<str>>,
+) {
+    movies.get_or_insert_with(HashMap::new).insert(
+        movie,
+        MovieState {
+            open: Some(source),
+            path,
+            skip: None,
+        },
+    );
+}
+
+fn should_skip_movie(
+    width: u32,
+    height: u32,
+    frames: u32,
+    looping: bool,
+    source: Option<OpenSource>,
+    asked: Asked,
+) -> bool {
+    let shape = (width, height, frames);
+    if asked.opening {
+        return false;
+    }
+    if asked.mode == SkipBink::Intro as u8 {
+        return !looping && shape == INTRO;
+    }
+    if frames == 0 {
+        return false;
+    }
+    let asked_for = !looping || asked.mode == SkipBink::All as u8;
+    if !asked_for {
+        return false;
+    }
+    if !looping && shape == INTRO {
+        return true;
+    }
+    if shape == TENEBRAE_LUX_OPENING || width < height {
+        return false;
+    }
+    !matches!(source, Some(OpenSource::Protected | OpenSource::Memory))
 }
 
 impl Movie {
@@ -185,38 +339,44 @@ struct Asked {
 
 impl Asked {
     fn now() -> Self {
-        Self { mode: MODE.load(Ordering::Relaxed), opening: OPENING.load(Ordering::Relaxed) }
+        Self {
+            mode: MODE.load(Ordering::Relaxed),
+            opening: OPENING.load(Ordering::Relaxed),
+        }
     }
 }
 
 /// Whether `movie` is skipped, decided once, on the first call that asks.
-fn decide(movies: &mut Option<HashMap<usize, bool>>, movie: *mut Movie, asked: Asked) -> bool {
-    *movies.get_or_insert_with(HashMap::new).entry(movie as usize).or_insert_with(|| {
-        // SAFETY: the title passes the handle the DLL opened; it points at
-        // the movie structure, which starts with `Movie`.
-        let m = unsafe { &*movie };
-        let looping = m.open_flags & WILL_LOOP != 0;
-        let Asked { mode, opening } = asked;
-        let shape = (m.width, m.height, m.frames);
-        let skip = if opening {
-            false
-        } else if mode == SkipBink::Intro as u8 {
-            !looping && shape == INTRO
-        } else {
-            let asked = !looping || mode == SkipBink::All as u8;
-            m.frames > 0 && asked && shape != TENEBRAE_LUX_OPENING
-        };
-        tracing::info!(
-            width = m.width,
-            height = m.height,
-            frames = m.frames,
-            looping,
-            opening,
-            skip,
-            "Bink movie"
-        );
-        skip
-    })
+fn decide(
+    movies: &mut Option<HashMap<usize, MovieState>>,
+    movie: *mut Movie,
+    asked: Asked,
+) -> bool {
+    let state = movies
+        .get_or_insert_with(HashMap::new)
+        .entry(movie as usize)
+        .or_default();
+    if let Some(skip) = state.skip {
+        return skip;
+    }
+    // SAFETY: the title passes the handle the DLL opened; it points at
+    // the movie structure, which starts with `Movie`.
+    let m = unsafe { &*movie };
+    let looping = m.open_flags & WILL_LOOP != 0;
+    let skip = should_skip_movie(m.width, m.height, m.frames, looping, state.open, asked);
+    tracing::info!(
+        width = m.width,
+        height = m.height,
+        frames = m.frames,
+        looping,
+        opening = asked.opening,
+        source = ?state.open,
+        path = state.path.as_deref(),
+        skip,
+        "Bink movie"
+    );
+    state.skip = Some(skip);
+    skip
 }
 
 fn skipped(movie: *mut Movie, export: usize, arg: usize) -> bool {
@@ -231,6 +391,53 @@ fn skipped(movie: *mut Movie, export: usize, arg: usize) -> bool {
         unsafe { (*movie).skip_frame(export, arg) };
     }
     skip
+}
+
+extern "win64" fn set_os_file_callbacks(
+    open_cb: *mut Movie,
+    close_cb: usize,
+    read_cb: usize,
+    seek_cb: usize,
+) -> usize {
+    // Bink2Scarlett.dll (+0x4a60) takes four register arguments and falls back to its built-in
+    // OS file callbacks if any of the four is null.
+    HAS_OS_FILE_CALLBACKS.store(
+        !open_cb.is_null() && close_cb != 0 && read_cb != 0 && seek_cb != 0,
+        Ordering::Release,
+    );
+    forward(SET_OS_FILE_CALLBACKS, open_cb, close_cb, read_cb, seek_cb)
+}
+
+extern "win64" fn open(name: *mut Movie, flags: usize, b: usize, c: usize) -> usize {
+    // The title only imports BinkOpenWithOptions; treat plain BinkOpen as taking a C path string.
+    // SAFETY: `name` and `flags` come directly from the caller's `BinkOpen` call.
+    let (source, path) = unsafe { classify_open(name as usize, flags as u32, false) };
+    let result = forward(OPEN, name, flags, b, c);
+    if result != 0 {
+        record_open_in(&mut movies(), result, source, path);
+    }
+    result
+}
+
+extern "win64" fn open_with_options(
+    name_or_info: *mut Movie,
+    options: usize,
+    flags: usize,
+    c: usize,
+) -> usize {
+    // SAFETY: `name_or_info` and `flags` come directly from the caller's `BinkOpenWithOptions` call.
+    let (source, path) = unsafe {
+        classify_open(
+            name_or_info as usize,
+            flags as u32,
+            HAS_OS_FILE_CALLBACKS.load(Ordering::Acquire),
+        )
+    };
+    let result = forward(OPEN_WITH_OPTIONS, name_or_info, options, flags, c);
+    if result != 0 {
+        record_open_in(&mut movies(), result, source, path);
+    }
+    result
 }
 
 extern "win64" fn close(movie: *mut Movie, a: usize, b: usize, c: usize) -> usize {
@@ -250,7 +457,9 @@ fn will_skip(movie: *mut Movie) -> bool {
 fn skips(movie: *mut Movie) -> bool {
     // The wrapped decode has already recorded the decision.
     MODE.load(Ordering::Relaxed) != SkipBink::Off as u8
-        && movies().as_ref().is_some_and(|m| m.get(&(movie as usize)) == Some(&true))
+        && movies()
+            .as_ref()
+            .is_some_and(|m| m.get(&(movie as usize)).and_then(|s| s.skip) == Some(true))
 }
 
 macro_rules! wrapper {
@@ -332,5 +541,97 @@ mod tests {
         assert!(!begin_opening(&opening, SkipBink::All as u8), "already begun");
         assert!(end_opening(&opening));
         assert!(!end_opening(&opening), "already ended");
+    }
+
+    #[test]
+    fn path_classification_protects_phone_and_interactive_movies_only() {
+        use OpenSource::{Disk, Protected};
+        let cases = [
+            ("cutscene phone", "story000:/movies/cutscene_exclusive/clb_steal_mcs1_buddy_shows_video_tmi_phone.bk2", Protected),
+            ("snapmatic", "common:/movies/snapmatic/SM_V_GECO_SG1079_VIDEO.bk2", Protected),
+            ("text message", "story000:/movies/text_messages/txt_bil_motel_int_jason.bk2", Protected),
+            ("mission screen", "story000:/movies/design_content_exclusive/air_tail_hack.bk2", Protected),
+            ("cctv", "story000:/movies/cctv/clb_twr_raid.bk2", Protected),
+            ("story social", "story000:/movies/misc/misc_v_sg3281_video.bk2", Protected),
+            ("arcade", "common:/movies/ArcadeGames/TL_INTRO_BINK_1440.bk2", Protected),
+            ("hud ffx", "common:/movies/FFX/FFX_DirectionalAudio_Wave.bk2", Protected),
+            ("backslashes/case", r"STORY000:\MOVIES\Cutscene_Exclusive\air_train_int_phone.bk2", Protected),
+            ("tv commercial", "common:/movies/TV/AD_ANGS.bk2", Disk),
+            ("tv nested", "common:/movies/TV/SPRT/BSKT/B_COA_WIN_01.bk2", Disk),
+            ("story tv", "story000:/movies/tv/news_nar_wzl_banana.bk2", Disk),
+            ("set dressing", "common:/movies/set_dressing/BILL_SPR_0512.bk2", Disk),
+            ("stinger", "common:/movies/Stinger/RSG_STINGER.bk2", Disk),
+            ("credits", "story000:/movies/credits/intro_mgfx_sequence_01.bk2", Disk),
+            ("no movies segment", "other/snapmatic/clip.bk2", Disk),
+        ];
+        for (name, path, want) in cases {
+            assert_eq!(classify_path_bytes(path.as_bytes()), want, "case {name}");
+        }
+    }
+
+    #[test]
+    fn skip_decision_keeps_phone_and_interactive_screens_while_skipping_intro_and_tv() {
+        use OpenSource::{Disk, Memory, Protected};
+        use SkipBink::{All, Intro, NotLooping};
+        let mode = |m: SkipBink| Asked { mode: m as u8, opening: false };
+        let cases = [
+            // (name, w, h, frames, looping, source, mode, want_skip)
+            ("intro under Intro", 3840, 2160, 450, false, Some(Memory), Intro, true),
+            ("intro under NotLooping", 3840, 2160, 450, false, Some(Memory), NotLooping, true),
+            ("intro under All", 3840, 2160, 450, false, Some(Memory), All, true),
+            ("cutscene phone under NotLooping", 1920, 1080, 300, false, Some(Protected), NotLooping, false),
+            ("cutscene phone under All", 1920, 1080, 300, false, Some(Protected), All, false),
+            ("memory UI clip under NotLooping", 512, 512, 150, false, Some(Memory), NotLooping, false),
+            ("memory UI clip under All", 512, 512, 150, true, Some(Memory), All, false),
+            ("portrait fallback under NotLooping", 720, 1280, 245, false, None, NotLooping, false),
+            ("portrait fallback under All", 720, 1280, 245, true, None, All, false),
+            ("tv show under Intro", 1920, 1080, 900, false, Some(Disk), Intro, false),
+            ("tv show under NotLooping", 1920, 1080, 900, false, Some(Disk), NotLooping, true),
+            ("tv show under All", 1920, 1080, 900, false, Some(Disk), All, true),
+            ("looping billboard under NotLooping", 512, 256, 361, true, Some(Disk), NotLooping, false),
+            ("looping billboard under All", 512, 256, 361, true, Some(Disk), All, true),
+            ("tenebrae lux fallback under All", 2560, 1440, 2177, false, None, All, false),
+        ];
+        for (name, w, h, frames, looping, source, skip_mode, want) in cases {
+            let mut movie = Movie {
+                width: w,
+                height: h,
+                frames,
+                frame_num: 0,
+                last_frame_num: 0,
+                frame_rate: 30,
+                frame_rate_div: 1,
+                read_error: 0,
+                open_flags: if looping { WILL_LOOP } else { 0 },
+            };
+            let mut movies = None;
+            if let Some(src) = source {
+                record_open_in(&mut movies, &mut movie as *mut Movie as usize, src, None);
+            }
+            assert_eq!(decide(&mut movies, &mut movie, mode(skip_mode)), want, "case {name}");
+        }
+    }
+
+    #[test]
+    fn classify_open_reads_title_open_info_only_when_os_callbacks_are_installed() {
+        let phone = "story000:/movies/cutscene_exclusive/int_prolo_int_phone.bk2";
+        let tv = "common:/movies/TV/AD_ANGS.bk2";
+        let phone_path = std::ffi::CString::new(phone).unwrap();
+        let tv_path = std::ffi::CString::new(tv).unwrap();
+        let info = TitleOpenInfo { folder: std::ptr::null(), index: 0, _pad: 0, full_path: phone_path.as_ptr(), movie: 0 };
+        let null_info = TitleOpenInfo { folder: std::ptr::null(), index: 0, _pad: 0, full_path: std::ptr::null(), movie: 0 };
+
+        // SAFETY: pointers match each branch's contract; BINK_FROM_MEMORY never dereferences its pointer.
+        unsafe {
+            assert_eq!(classify_open(0xdead_beef, BINK_FROM_MEMORY, true), (OpenSource::Memory, None));
+            assert_eq!(
+                classify_open(&info as *const TitleOpenInfo as usize, 0, true),
+                (OpenSource::Protected, Some(phone.into())),
+            );
+            assert_eq!(classify_open(&null_info as *const TitleOpenInfo as usize, 0, true), (OpenSource::Disk, None));
+            assert_eq!(classify_open(phone_path.as_ptr() as usize, 0, false), (OpenSource::Protected, Some(phone.into())));
+            assert_eq!(classify_open(tv_path.as_ptr() as usize, 0, false), (OpenSource::Disk, Some(tv.into())));
+            assert_eq!(classify_open(0, 0, true), (OpenSource::Disk, None));
+        }
     }
 }

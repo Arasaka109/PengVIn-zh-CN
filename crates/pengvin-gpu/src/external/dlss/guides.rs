@@ -11,8 +11,8 @@ use crate::vk::ffi::{
 };
 use crate::vk::ngx::{NgxImageViewInfoVk, Reconstruction};
 use crate::vk::{NativeImage, VkContext, dlssg};
+use pengvin_probe::MutexGuard;
 use std::collections::VecDeque;
-use std::sync::MutexGuard;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 static USERS: AtomicUsize = AtomicUsize::new(0);

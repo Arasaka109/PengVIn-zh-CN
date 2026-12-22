@@ -1,0 +1,116 @@
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_spirv_intrinsics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#include "indexed_buffers.glsl"
+
+layout(push_constant, std430) uniform Root {
+    uint sgpr[64];
+} root;
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer ProbeWords {
+    uint words[];
+};
+
+uvec4 scene(uint offset) { return loadDesc(root.sgpr[4], offset); }
+uvec4 pass(uint offset) { return loadDesc(root.sgpr[5], offset); }
+uint word(uvec4 d, uint off) { return rawBufLoad1(0u, d, off, 0u, 0u, 0u); }
+float scalarAt(uvec4 d, uint off) { return uintBitsToFloat(word(d, off)); }
+vec3 pointAt(uvec4 d, uint off) { return uintBitsToFloat(rawBufLoad3(0u, d, off, 0u, 0u, 0u)); }
+vec4 vectorAt(uvec4 d, uint off) { return uintBitsToFloat(rawBufLoad4(0u, d, off, 0u, 0u, 0u)); }
+uint64_t recordAt(uvec4 d, uint i, uint width) {
+    uint stride = bitfieldExtract(d.y, 16, 14);
+    uint mode = bitfieldExtract(d.w, 28, 2);
+    i += bitfieldExtract(d.w, 23, 1) * gl_SubgroupInvocationID;
+    if (mode < 2u && i >= d.z) return 0ul;
+    if ((mode == 0u && width > stride) || (mode == 3u && width > d.z) || (mode == 2u && d.z == 0u)) return 0ul;
+    uint64_t va = packUint2x32(uvec2(d.x, d.y & 65535u)) + uint64_t(i) * stride;
+    if ((va & uint64_t(min(width, 4u) - 1u)) != 0ul || va == 0ul || !va_in_arena(va, width)) return 0ul;
+    return globals.arena + va;
+}
+uint recordWord(uvec4 d, uint i) {
+    uint64_t addr = recordAt(d, i, 4u);
+    return addr == 0ul ? 0u : ReadWords(addr).w[0];
+}
+void writeWord(uvec4 d, uint i, uint value) {
+    uint64_t addr = recordAt(d, i, 4u);
+    if (addr != 0ul) ProbeWords(addr).words[0] = value;
+}
+uint64_t structureAt(uint offset) {
+    uint64_t va = packUint2x32(pass(offset).xy) & 0xffffffff00ul;
+    if (va == 0ul || !va_in_arena(va, 256ul)) {
+        atomicAdd(ProbeWords(globals.arena + 0x1ffec00000ul).words[0], 1u);
+        return 0ul;
+    }
+    if ((ReadWords(globals.arena + 0x1ffec00040ul).w[0] & 2u) != 0u) return 0ul;
+    return globals.arena + va;
+}
+float exitSphere(vec3 origin, vec3 direction, float radius) {
+    float height = radius * radius - dot(origin, origin);
+    if (height <= 0.0) return 0.0;
+    float along = dot(origin, direction);
+    return max(0.0, sqrt(fma(along, along, height)) - along);
+}
+void storeNarrow(uint64_t addr, uint width, uint bits) {
+    uint last = width == 1u ? 255u : 65535u;
+    uint shift = uint(addr & 3ul) * 8u;
+    ProbeWords dst = ProbeWords(addr & ~3ul);
+    uint old = atomicAdd(dst.words[0], 0u);
+    for (;;) {
+        uint changed = (old & ~(last << shift)) | ((bits & last) << shift);
+        if (changed == old) break;
+        uint seen = atomicCompSwap(dst.words[0], old, changed);
+        if (seen == old) break;
+        old = seen;
+    }
+}
+
+struct Surface {
+    float distance;
+    uint material;
+    uint geometry;
+    uint instance;
+    uint primitive;
+    vec2 uv;
+    bool front;
+    bool distant;
+};
+
+void putScalar(uvec4 desc, uint index, uint bits) {
+    uint fmt = bitfieldExtract(desc.w, 12, 7);
+    if (fmt >= 20u && fmt <= 22u) {
+        writeWord(desc, index, bits);
+        return;
+    }
+    uint width = fmt <= 6u ? 1u : 2u;
+    uint stride = bitfieldExtract(desc.y, 16, 14);
+    uint mode = bitfieldExtract(desc.w, 28, 2);
+    if (fmt == 0u || fmt > 13u || (mode < 2u && index >= desc.z)) return;
+    if ((mode == 0u && stride < width) || (mode == 3u && desc.z < width) || (mode == 2u && desc.z == 0u)) return;
+    uint64_t va = packUint2x32(uvec2(desc.x, desc.y & 65535u)) + uint64_t(index) * stride;
+    if (va == 0ul || (va & uint64_t(width - 1u)) != 0ul || !va_in_arena(va, width)) return;
+    uint last = width == 1u ? 255u : 65535u;
+    uint numeric = fmt - (width == 1u ? 1u : 7u);
+    float f = uintBitsToFloat(bits);
+    if (numeric == 0u) bits = uint(roundEven(nclamp(f, 0.0, 1.0) * float(last)));
+    if (numeric == 1u) bits = uint(int(roundEven(nclamp(f, -1.0, 1.0) * float(last >> 1))));
+    if (numeric == 2u) bits = uint(roundEven(nclamp(f, 0.0, float(last))));
+    if (numeric == 3u) bits = uint(int(roundEven(nclamp(f, -float((last >> 1) + 1u), float(last >> 1)))));
+    if (numeric == 6u) bits = packHalf2x16(vec2(f, 0.0));
+    storeNarrow(globals.arena + va, width, bits);
+}
+
+uvec4 grid;
+
+vec3 cascadeCoord(vec3 p, bool coarse, out uint level) {
+    uint levels = word(grid, coarse ? 0x730u : 0x72cu);
+    level = 0u;
+    for (;;) {
+        vec4 m = vectorAt(grid, (coarse ? 0x634u : 0x4b0u) + 16u * level);
+        float z = scalarAt(grid, (coarse ? 0x690u : 0x50cu) + 16u * level);
+        vec3 coord = fma(p, vec3(m.ww, z), m.xyz);
+        if (level + 1u >= levels || (coarse ? all(lessThan(abs(coord), vec3(1.0))) : all(lessThanEqual(abs(coord), vec3(1.0))))) return coord;
+        level++;
+    }
+}

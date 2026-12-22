@@ -3,7 +3,7 @@
 
 use std::cell::Cell;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::OnceLock;
 use pengvin_probe::Mutex;
 
@@ -323,14 +323,23 @@ struct Region {
     start: usize,
     end: usize,
     exit: usize,
+    caught: usize,
 }
 
-const REGIONS: usize = 16;
+const REGIONS: usize = 128;
 
-static REGION_TABLE: [[AtomicUsize; 3]; REGIONS] =
-    [const { [const { AtomicUsize::new(0) }; 3] }; REGIONS];
+static REGION_TABLE: [[AtomicUsize; 4]; REGIONS] =
+    [const { [const { AtomicUsize::new(0) }; 4] }; REGIONS];
 
 pub fn guard(start: usize, end: usize, exit: usize) -> Result<(), String> {
+    guard_region(start, end, exit, 0)
+}
+
+pub fn guard_counted(start: usize, end: usize, exit: usize, caught: &'static AtomicU32) -> Result<(), String> {
+    guard_region(start, end, exit, caught.as_ptr() as usize)
+}
+
+fn guard_region(start: usize, end: usize, exit: usize, caught: usize) -> Result<(), String> {
     install()?;
     let _held = REGISTERING.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(region) = regions().find(|r| r.start == start) {
@@ -352,17 +361,19 @@ pub fn guard(start: usize, end: usize, exit: usize) -> Result<(), String> {
     };
     slot[1].store(end, Ordering::Release);
     slot[2].store(exit, Ordering::Release);
+    slot[3].store(caught, Ordering::Release);
     slot[0].store(start, Ordering::Release);
     Ok(())
 }
 
 fn regions() -> impl Iterator<Item = Region> {
-    REGION_TABLE.iter().filter_map(|slot| {
+    REGION_TABLE.iter().map_while(|slot| {
         let start = slot[0].load(Ordering::Acquire);
         (start != 0).then(|| Region {
             start,
             end: slot[1].load(Ordering::Acquire),
             exit: slot[2].load(Ordering::Acquire),
+            caught: slot[3].load(Ordering::Acquire),
         })
     })
 }
@@ -391,6 +402,9 @@ unsafe fn guarded(sig: c_int, info: &siginfo_t, uc: &mut ucontext_t) -> bool {
                 && unsafe { offer_at(Order::Dirty as usize, sig, info, uc) }
             {
                 return true;
+            }
+            if region.caught != 0 {
+                unsafe { &*(region.caught as *const AtomicU32) }.fetch_add(1, Ordering::Relaxed);
             }
             uc.uc_mcontext.gregs[libc::REG_RIP as usize] = region.exit as i64;
             true

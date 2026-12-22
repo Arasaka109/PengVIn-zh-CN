@@ -80,6 +80,7 @@ fn progress(ui: &Installer, event: &str) {
         }
         "warning" => ui.set_warning(value.into()),
         "existing" => ui.set_existing(true),
+        "command" => ui.set_command(value.into()),
         "packages" => {
             ui.set_packages(value.into());
             ui.set_detail(value.into());
@@ -297,6 +298,7 @@ impl Controller {
         ui.set_existing(false);
         ui.set_rust("".into());
         ui.set_packages("".into());
+        ui.set_command("".into());
         stage(ui, 0, "Checking this computer");
         match Run::start(check) {
             Ok(run) => self.run.replace(Some(run)),
@@ -340,12 +342,23 @@ impl Controller {
     }
 }
 
+// COMMIT: the commit the installer is built from, written by build.rs.
+include!(concat!(env!("OUT_DIR"), "/commit.rs"));
+
+/// The release and the commit the installer is built from, as `v0.3.1 · 2fcd3478`; the release alone without a commit.
+fn version() -> String {
+    match COMMIT {
+        "" => format!("v{}", env!("CARGO_PKG_VERSION")),
+        commit => format!("v{} · {commit}", env!("CARGO_PKG_VERSION")),
+    }
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     match env::args().nth(1).as_deref() {
         None | Some("install") => {}
         Some("--check") => std::process::exit(setup(true).status()?.code().unwrap_or(1)),
         Some("--version") => {
-            println!("PengVIn Installer {}", env!("CARGO_PKG_VERSION"));
+            println!("PengVIn Installer {}", version());
             return Ok(());
         }
         _ => {
@@ -354,6 +367,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     let ui = Installer::new()?;
+    ui.set_version(version().into());
     ui.on_minimize_requested(window::minimize(ui.as_weak()));
     let controller = Rc::new(Controller::default());
     let weak = ui.as_weak();
@@ -364,6 +378,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 job.approved.set(true);
             }
             job.begin(&ui, !job.approved.get());
+        }
+    });
+    let weak = ui.as_weak();
+    let job = controller.clone();
+    ui.on_check(move || {
+        if let Some(ui) = weak.upgrade()
+            && matches!(ui.get_state(), State::Ready | State::Failed | State::Stopped)
+        {
+            job.approved.set(false);
+            job.begin(&ui, true);
         }
     });
     let weak = ui.as_weak();

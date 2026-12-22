@@ -1,6 +1,6 @@
 use std::fs::File;
 use std::mem::size_of;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, RawFd};
 use std::path::{Path, PathBuf};
 
 /// `_IOW('d', 0x45, struct drm_amdgpu_info)` from `<drm/amdgpu_drm.h>`.
@@ -21,6 +21,14 @@ const DRM_MODE_OBJECT_CONNECTOR: u32 = 0xc0c0_c0c0;
 const DRM_MODE_CONNECTED: u32 = 1;
 const DRM_PROP_NAME_LEN: usize = 32;
 const DRM_DISPLAY_MODE_LEN: usize = 32;
+
+pub fn nouveau_vram_used(fd: RawFd) -> Option<u64> {
+    const DRM_IOCTL_NOUVEAU_GETPARAM: libc::c_ulong = 0xc010_6440;
+    const NOUVEAU_GETPARAM_VRAM_USED: u64 = 19;
+    let mut query = [NOUVEAU_GETPARAM_VRAM_USED, 0];
+    let result = unsafe { libc::ioctl(fd, DRM_IOCTL_NOUVEAU_GETPARAM, query.as_mut_ptr()) };
+    (result == 0).then_some(query[1])
+}
 
 #[repr(C)]
 struct DrmAmdgpuInfo {

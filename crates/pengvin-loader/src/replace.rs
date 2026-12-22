@@ -274,7 +274,6 @@ unsafe fn replace_reporting(
             } {
                 Some(rel) => rel,
                 None => {
-                    give_back_relays(&writes, &[]);
                     return Err(ReplaceError::NoRoom {
                         name: name.to_owned(),
                         at,
@@ -396,30 +395,11 @@ fn give_back(text: &mut impl Text, left: &[(Range<usize>, i32)], writable: &mut 
     }
 }
 
-fn unused_relays(writes: &[Write], live: &[usize]) -> Vec<usize> {
-    writes
-        .iter()
-        .enumerate()
-        .filter(|(j, _)| !live.contains(j))
-        .filter_map(|(_, w)| w.relay)
-        .collect()
-}
-
-fn give_back_relays(writes: &[Write], live: &[usize]) {
-    for relay in unused_relays(writes, live)
-        .into_iter()
-        .filter_map(|r| std::ptr::NonNull::new(r as *mut u8))
-    {
-        pengvin_linux::mem::unmap_near(relay);
-    }
-}
-
 fn failure(
     writes: &[Write],
     failed: Failed,
     placed: &mut Vec<(Range<usize>, String)>,
 ) -> ReplaceError {
-    give_back_relays(writes, &failed.live);
     let live: Vec<(String, usize)> = failed
         .live
         .iter()
@@ -1040,41 +1020,6 @@ mod tests {
                 "{page:#x}: {again:?}"
             );
         }
-    }
-
-    #[test]
-    fn a_failed_group_gives_back_every_relay_but_those_of_writes_still_in() {
-        // Which relays go back is decided as data: whether an address is still mapped cannot be
-        // asked here, since another test's stub may take a page the moment it is given back.
-        let mut writes = three();
-        for (w, relay) in writes.iter_mut().zip([0x1000, 0x2000, 0x3000]) {
-            w.relay = Some(relay);
-        }
-        assert_eq!(unused_relays(&writes, &[1]), [0x1000, 0x3000]);
-        assert_eq!(unused_relays(&writes, &[]), [0x1000, 0x2000, 0x3000]);
-        writes[0].relay = None;
-        assert_eq!(unused_relays(&writes, &[2]), [0x2000]);
-    }
-
-    #[test]
-    fn a_relay_given_back_is_unmapped() {
-        let at = title();
-        let relay = Cell::new(0);
-        // SAFETY: a stub of our own, which nothing jumps to.
-        unsafe {
-            emit_near_stub("test", at + CALLEE, |stub| {
-                relay.set(stub);
-                Some(absolute_jump(ours()).to_vec())
-            })
-        }
-        .unwrap();
-        let mut writes = three();
-        writes[0].relay = Some(relay.get());
-        writes[1].relay = None;
-        writes[2].relay = None;
-        give_back_relays(&writes, &[0]);
-        assert!(pengvin_linux::mem::query(relay.get()).is_some());
-        give_back_relays(&writes, &[]);
     }
 
     #[test]

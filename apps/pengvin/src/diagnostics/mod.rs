@@ -30,7 +30,9 @@ pub use environment::manual;
 pub use environment::{Runtime, display};
 pub use pengvin_core::diagnostics::{Category, FILE_BYTES, MAX_FILES, TOTAL_BYTES};
 pub use session::{Handoff, Recorder};
-pub use transport::{Delivery, deliver_after_exit, retry_in};
+pub use transport::{Delivery, deliver_after_exit};
+#[cfg(feature = "launcher")]
+pub use transport::retry_in;
 
 pub const EXTENSIONS: &[&str] = &[
     "png", "jpg", "jpeg", "pvlight", "pvprof", "json", "dmp", "log", "txt",

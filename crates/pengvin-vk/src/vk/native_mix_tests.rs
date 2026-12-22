@@ -6,7 +6,7 @@ use std::sync::{Mutex, OnceLock};
 use pengvin_shader::harness::asm::{Arg, Mods, assemble};
 use pengvin_shader::harness::silicon::program::{KNOWN, STEPS, UNKNOWN, UNTOUCHED, Whole, rsrc1};
 use pengvin_shader::native::FLOAT_MODE;
-use pengvin_shader::translate_gfx10_to_spirv;
+use pengvin_shader::{Target, translate_gfx10_to_spirv};
 
 use super::harness::Runner;
 use super::VkContext;
@@ -209,7 +209,8 @@ fn run(native: bool, triples: &[[u32; 3]]) -> Result<Report, String> {
     let mut target = ctx.host().base_target();
     target.native_mix_f16 = native;
     let compiled = translate_gfx10_to_spirv(&w.code_bytes(), &w.options(target)).map_err(|e| format!("translation: {e}"))?;
-    let bytes: Vec<u8> = compiled.words.iter().flat_map(|x| x.to_le_bytes()).collect();
+    let spirv = translate_gfx10_to_spirv(&w.code_bytes(), &w.options(Target { nir: false, ..target })).map_err(|e| format!("translation: {e}"))?;
+    let bytes: Vec<u8> = spirv.words.iter().flat_map(|x| x.to_le_bytes()).collect();
     let imported = bytes.windows(8).any(|x| x == b"RADV.alu");
     if imported != native {
         return Err(format!("the SPIR-V {} the RADV.alu import with native_mix_f16={native}: the test would not exercise the path it names", if imported { "has" } else { "lacks" }));

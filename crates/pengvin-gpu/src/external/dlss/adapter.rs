@@ -234,8 +234,8 @@ impl Slot {
             sync::hold(cmd, Arc::clone(instance));
         }
         let recorded = match self.api.record_v2 {
-            Some(record) => unsafe { record(instance.raw, cmd, &InputV2 { v1: input, specular_hit_distance }) },
-            None => unsafe { (self.api.record)(instance.raw, cmd, &input) },
+            Some(record) => unsafe { record(instance.raw, crate::vk::tape::driver(cmd), &InputV2 { v1: input, specular_hit_distance }) },
+            None => unsafe { (self.api.record)(instance.raw, crate::vk::tape::driver(cmd), &input) },
         };
         if let Some(why) = error(recorded) {
             return Err(why);

@@ -960,8 +960,8 @@ impl<'a> LoweringCtx<'a> {
             });
             if let Some(val) = cb_clobber_val {
                 for &v in &cb_clobber_vgprs {
-                    let var = self.vgpr_var(v);
-                    self.b.assign(var, val);
+                    let slot = self.vgpr_var(v);
+                    self.b.write_register(slot, val);
                 }
             }
 
@@ -1253,8 +1253,8 @@ impl<'a> LoweringCtx<'a> {
             self.invalidate_cache();
             if let Some(val) = cb_clobber_val {
                 for &v in &cb_clobber_vgprs {
-                    let var = self.vgpr_var(v);
-                    self.b.assign(var, val);
+                    let slot = self.vgpr_var(v);
+                    self.b.write_register(slot, val);
                 }
             }
             self.b.branch(loop_hdr);

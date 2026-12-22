@@ -30,6 +30,7 @@ pub(crate) mod card_formats;
 pub(crate) mod indirect;
 mod light_cache;
 pub(crate) mod list;
+pub use list::aside;
 #[cfg(feature = "frame-work")]
 pub use list::work;
 mod native;
@@ -61,7 +62,7 @@ pub(crate) mod slot_map;
 pub(crate) mod ui_layouts;
 pub(crate) mod code_layouts;
 pub(crate) mod views;
-pub use descriptors::{encode_typed_buffer_vsharp, encode_vertex_buffer_vsharp};
+pub use descriptors::{encode_typed_buffer_vsharp, encode_vertex_buffer_vsharp, staged};
 
 #[cfg(test)]
 mod tests;

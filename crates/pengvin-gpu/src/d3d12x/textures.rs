@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::hash::BuildHasherDefault;
 use std::sync::{Arc, OnceLock, RwLock};
 use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 use pengvin_probe::Mutex;
@@ -10,6 +11,7 @@ use crate::d3d12x::backend::{
     VkImageView,
 };
 use crate::d3d12x::sync;
+use crate::fast_hash::FastHasher;
 use crate::resource::{self, Made, ResourceDesc};
 use crate::vk::NativeImage;
 
@@ -36,6 +38,8 @@ pub(crate) struct Claim {
 pub(crate) fn mip_of(desc: &ResourceDesc, subresource: u32) -> u32 {
     subresource % mip_count(desc).max(1)
 }
+
+type ByView<T> = HashMap<ImageViewKey, T, BuildHasherDefault<FastHasher<32>>>;
 
 impl ImageViewKey {
     pub(crate) fn first_read(&self) -> u32 {
@@ -348,8 +352,8 @@ pub(crate) struct TrackedTexture {
     shared_shadow: bool,
     packed4: Option<Packed4>,
     read_depth: Option<Box<ReadDepth>>,
-    views: HashMap<ImageViewKey, View>,
-    unmade_aliases: HashSet<ImageViewKey>,
+    views: ByView<View>,
+    unmade_aliases: HashSet<ImageViewKey, BuildHasherDefault<FastHasher<32>>>,
     levels: Box<[Level]>,
     defer_floor: std::sync::atomic::AtomicU32,
     direct: std::sync::atomic::AtomicBool,
@@ -417,8 +421,8 @@ impl TrackedTexture {
             shared_shadow: false,
             packed4: None,
             read_depth: None,
-            views: HashMap::new(),
-            unmade_aliases: HashSet::new(),
+            views: ByView::default(),
+            unmade_aliases: HashSet::default(),
             levels: (0..shape.mips as usize * shape.layers() as usize)
                 .map(|_| Level(AtomicU8::new(Level::MARKED)))
                 .collect(),
@@ -1957,7 +1961,7 @@ pub(super) fn read_depth(va: u64, image: VkImage) -> Option<(NativeImageHandle, 
 }
 
 struct Packed4 {
-    views: HashMap<ImageViewKey, View>,
+    views: ByView<View>,
     handle: NativeImageHandle,
     image: Arc<NativeImage>,
     scratch: crate::vk::VkBufferAlloc,
@@ -2057,7 +2061,7 @@ pub(crate) fn packed4_target(va: u64, image: VkImage, key: ImageViewKey) -> Opti
         let (handle, image) = allocate_native_image(&proxy_desc, None, false, false)?;
         Some((
             Packed4 {
-                views: HashMap::new(),
+                views: ByView::default(),
                 handle,
                 image,
                 scratch,
@@ -2204,11 +2208,12 @@ fn consider_alias_candidate(
 
 fn allocate_native_image_aliased_from(
     desc: &ResourceDesc,
+    place: Option<(u64, u64)>,
     allocation: crate::vk::memory::ImageMemory,
     twin: bool,
 ) -> Option<(NativeImageHandle, Arc<NativeImage>)> {
     let vk = backend::get()?;
-    let img = vk.create_native_image_aliased_from(desc, allocation)?;
+    let img = vk.create_native_image_aliased_from(desc, allocation, place)?;
     backend::note_target_place(desc, &img, "aliased");
     Some(finish_native_image(desc, img, twin))
 }
@@ -2630,7 +2635,7 @@ fn ensure_reaching_urgent(
         (Some(depth), Some(twin), "bound")
     } else {
         let made_with_reason = if let Some(alloc) = alias_primary
-            && let Some((h, i)) = allocate_native_image_aliased_from(&image_desc, alloc, false)
+            && let Some((h, i)) = allocate_native_image_aliased_from(&image_desc, place, alloc, false)
         {
             Some((h, i, "aliased_dsv"))
         } else if !sib_descs.is_empty() {
@@ -2642,7 +2647,7 @@ fn ensure_reaching_urgent(
         let made = made_with_reason.map(|(h, i, _)| (h, i));
         let twin = made.as_ref().and_then(|_| twin_desc(&image_desc)).and_then(|d| {
             if let Some(alloc) = alias_twin
-                && let Some(aliased) = allocate_native_image_aliased_from(&d, alloc, true)
+                && let Some(aliased) = allocate_native_image_aliased_from(&d, None, alloc, true)
             {
                 return Some(aliased);
             }
@@ -3129,7 +3134,7 @@ pub(crate) fn view_mapping(format_info: &crate::vk::image::FormatInfo, key: &Ima
 struct Zero {
     native: NativeImageHandle,
     image: Arc<NativeImage>,
-    views: HashMap<ImageViewKey, View>,
+    views: ByView<View>,
 }
 
 /// By format, dimension and whether it is depth.
@@ -3152,7 +3157,7 @@ fn make_zero(desc: &ResourceDesc, depth: bool) -> Option<Zero> {
     let (image, _) = backend::get()?.create_native_image(&tiny, None, false)?;
     let (native, image) = finish_native_image(&tiny, image, false);
     sync::zero_image(image.clone());
-    Some(Zero { native, image, views: HashMap::new() })
+    Some(Zero { native, image, views: ByView::default() })
 }
 
 pub(crate) fn zero_view(desc: &ResourceDesc, key: ImageViewKey) -> Option<VkImageView> {
@@ -3275,9 +3280,13 @@ pub(crate) fn from_slot(va: u64, id: u64) -> Option<Arc<NativeImage>> {
 }
 
 pub(crate) fn native_at(va: u64, image: VkImage) -> Option<(Arc<NativeImage>, u64)> {
+    native_at_with_flags(va, image).map(|(native, size, _)| (native, size))
+}
+
+pub(super) fn native_at_with_flags(va: u64, image: VkImage) -> Option<(Arc<NativeImage>, u64, u32)> {
     let store = read_store();
     let e = store.at.get(&va)?.iter().filter_map(|id| store.entries.get(id)).find(|e| e.native.is_some_and(|n| n.image == image))?;
-    Some((e.vk_image.clone()?, e.size))
+    Some((e.vk_image.clone()?, e.size, e.desc.flags))
 }
 
 pub(crate) fn lookup(resource: &Made) -> Option<(NativeImageHandle, ResourceDesc)> {
@@ -4983,8 +4992,8 @@ pub(crate) fn record_compactions(cmd: VkCommandBuffer, jobs: &mut [CompactDone])
             .copies()
             .iter()
             .map(|&(src_va, dst_va, size)| {
-                let (src_buf, src_offset) = crate::um::identity_buffer_at(src_va, size)?;
-                let (dst_buf, dst_offset) = crate::um::identity_buffer_at(dst_va, size)?;
+                let (src_buf, src_offset) = crate::um::transfer_buffer_at(src_va, size)?;
+                let (dst_buf, dst_offset) = crate::um::transfer_buffer_at(dst_va, size)?;
                 Some((
                     src_buf,
                     dst_buf,

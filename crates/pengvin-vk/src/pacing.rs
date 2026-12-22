@@ -812,11 +812,12 @@ pub fn frame_trace_mark(frame: u64, phase: u8) -> bool {
     const RECORDING_END: u8 = 4;
     const PACE_WAIT: u8 = 0x0b;
     match phase {
-        SIMULATION_START => {
-            SIMULATION.store(frame, Ordering::Relaxed);
-            crate::frame_cost::simulation_began();
+        SIMULATION_START => SIMULATION.store(frame, Ordering::Relaxed),
+        SIMULATION_END => {
+            SIMULATION.store(u64::MAX, Ordering::Relaxed);
+            crate::frame_cost::simulation_ended();
         }
-        SIMULATION_END | PACE_WAIT => SIMULATION.store(u64::MAX, Ordering::Relaxed),
+        PACE_WAIT => SIMULATION.store(u64::MAX, Ordering::Relaxed),
         RECORDING_START => crate::frame_cost::recording_began(),
         RECORDING_END => crate::frame_cost::recording_ended(),
         _ => return false,
@@ -827,7 +828,7 @@ pub fn frame_trace_mark(frame: u64, phase: u8) -> bool {
     pengvin_core::diagnostics::perf::title::step(pengvin_core::diagnostics::perf::Subsystem::Simulation);
     let start = crate::light::start();
     if start.is_some() { crate::light::simulation(); }
-    let _held = crate::frame_cost::start();
+    let _held = crate::frame_cost::wait();
     match frame_start_running() {
         mode @ (FrameStart::AntiLag | FrameStart::GpuTimed | FrameStart::GpuWait) => {
             policy().gpu_input(frame, mode);

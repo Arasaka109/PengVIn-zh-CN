@@ -151,8 +151,12 @@ pub fn plan() -> &'static Plan {
 static WORKERS: Mutex<Vec<(i32, &'static CpuSet)>> = Mutex::new(Vec::new());
 
 pub fn pin_title_worker(core: &'static CpuSet) -> io::Result<()> {
+    let tid = pengvin_linux::sys::tid() as i32;
     let mut workers = WORKERS.lock().unwrap_or_else(|e| e.into_inner());
-    workers.push((pengvin_linux::sys::tid() as i32, core));
+    match workers.iter_mut().find(|(worker, _)| *worker == tid) {
+        Some((_, cpus)) => *cpus = core,
+        None => workers.push((tid, core)),
+    }
     cpu::pin_current(core)
 }
 
@@ -161,6 +165,18 @@ pub fn pin_title_thread(tid: i32, side: &CpuSet) -> io::Result<()> {
     let workers = WORKERS.lock().unwrap_or_else(|e| e.into_inner());
     let core = workers.iter().find(|(worker, core)| *worker == tid && core.without(side).is_empty());
     cpu::pin(tid, core.map_or(side, |(_, core)| core))
+}
+
+pub fn pin_title_driver() -> io::Result<()> {
+    plan().sim.as_ref().map_or(Ok(()), cpu::pin_current)
+}
+
+pub fn pin_free_thread(tid: i32, side: &CpuSet) -> io::Result<()> {
+    let workers = WORKERS.lock().unwrap_or_else(|e| e.into_inner());
+    if workers.iter().any(|(worker, _)| *worker == tid) {
+        return Ok(());
+    }
+    cpu::pin(tid, side)
 }
 
 pub fn worker_cpus() -> Option<CpuSet> {

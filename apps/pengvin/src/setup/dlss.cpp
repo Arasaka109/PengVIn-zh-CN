@@ -83,6 +83,8 @@ extern "C" const char *pengvin_dlss_create_v1(VkPhysicalDevice gpu, VkDevice dev
             ctx->ray = std::make_unique<RModel>(gpu, device, dir);
             if (ctx->ray->preset() + 100 != preset)
                 throw std::runtime_error("wrong Ray Reconstruction preset");
+            if (ctx->ray->preset() == 6 && (3ull * ow < 4ull * w || 3ull * oh < 4ull * h) && !ctx->ray->hasPost32())
+                throw std::runtime_error("Ray Reconstruction preset F below 4/3 scaling requires post32.spv");
             ctx->guides = std::make_unique<Guides>(gpu, device, w, h);
             ctx->rr = std::make_unique<GameDenoiser>(*ctx->ray, gpu, device, ow, oh, w, h);
         }

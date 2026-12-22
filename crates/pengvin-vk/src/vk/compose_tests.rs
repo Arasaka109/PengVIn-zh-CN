@@ -789,7 +789,7 @@ fn a_reused_xefg_scene_keeps_its_channels_and_survives_the_layout_check() {
     let extent = VkExtent2D { width: W, height: H };
     let format = VK_FORMAT_B8G8R8A8_UNORM;
     let composer = Composer::new(ctx, format, Output::Sdr).unwrap();
-    let target = xefg::scene_image(ctx, [W, H], format).unwrap();
+    let target = xefg::scene_image(ctx, [W, H], format, true).unwrap();
     let scene = |rgba: [u8; 4]| {
         upload(ctx, &runner, NativeImageDesc::tex2d(28, W, H, 1), &rgba.repeat((W * H) as usize))
     };

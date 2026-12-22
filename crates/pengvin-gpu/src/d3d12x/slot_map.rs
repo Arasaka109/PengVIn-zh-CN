@@ -3,18 +3,22 @@ use crate::d3d12x::backend::VkImageView;
 use crate::d3d12x::streamed_textures::handles;
 use pengvin_probe::Mutex;
 use smallvec::{SmallVec, smallvec};
+#[cfg(test)]
 use std::cell::RefCell;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::BuildHasherDefault;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, OnceLock, RwLock};
 use std::time::Duration;
 
+mod heads;
 mod owed;
 #[cfg(test)]
 mod tests;
 
+use crate::d3d12x::release_slots::{ViewGens, half, view_hash, view_shard_of};
+use heads::Heads;
 use owed::{Owed, Owing};
 
 pub(crate) use crate::fast_hash::{FastHasher, FastMap};
@@ -37,7 +41,8 @@ const HOLDER_PAGE: usize = 1 << 12;
 const INDEX_LEVEL: u32 = 12;
 const INDEX_FAN: usize = 1 << INDEX_LEVEL;
 const INDEX_BLOCKS: u64 = 1 << (3 * INDEX_LEVEL);
-const CACHE_SETS: usize = 2048;
+const CACHE_SETS: usize = 4096;
+const TOGETHER: usize = 16;
 const _: () = assert!(SHARDS <= u64::BITS as usize);
 
 pub(crate) const GRACE: Duration = Duration::from_secs(1);
@@ -107,7 +112,6 @@ impl Drop for FastWriterClaim {
 }
 
 thread_local! {
-    static DRAIN_SCRATCH: RefCell<DrainScratch> = RefCell::new(DrainScratch::default());
     static FAST_WRITER_ID: FastWriterClaim = FastWriterClaim(
         FAST_WRITER_IDS
             .lock()
@@ -277,6 +281,15 @@ enum Why {
     Scan(u64),
 }
 
+#[inline]
+pub(crate) fn unnamed(at: u64) -> bool {
+    MAP.get().is_some_and(|map| {
+        keyed(at)
+            && map.unknown.load(Ordering::Acquire) == 0
+            && map.blocks.named(slot_block(at)) & slot_bit(at) == 0
+    })
+}
+
 pub(crate) fn begin_table_drain() -> u64 {
     DRAIN_EPOCH.fetch_add(1, Ordering::SeqCst) + 1
 }
@@ -354,6 +367,18 @@ pub(crate) fn heaps_hold_indexed_handles() {
 
 pub(crate) fn heaps_hold_indexed() -> bool {
     INDEXED.load(Ordering::Relaxed)
+}
+
+pub(crate) fn plain_by_sign() -> bool {
+    crate::d3d12x::backend::initialized().is_some() && !heaps_hold_indexed()
+}
+
+#[inline]
+fn ahead<T>(at: *const T) {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(at.cast());
+    }
 }
 
 /// Maps a 32-byte slot address to one of `SHARDS` buckets: all 64 slots in an aligned 2 KiB block share a shard, so contiguous descriptor writes lock one shard per block.
@@ -510,9 +535,10 @@ impl SlotEntry {
     };
 }
 
+#[repr(C, align(64))]
 struct SlotRow {
-    blk: u64,
     entries: [SlotEntry; 64],
+    blk: u64,
 }
 
 impl SlotRow {
@@ -530,10 +556,13 @@ type SlotBlocks = Vec<Box<SlotRow>>;
 #[repr(align(64))]
 struct IndexBlock {
     named: AtomicU64,
-    row: OnceLock<usize>,
+    row: OnceLock<u32>,
+    entries: AtomicPtr<SlotEntry>,
     ours: [AtomicU64; 4],
     spill: AtomicU64,
 }
+
+const _: () = assert!(std::mem::size_of::<IndexBlock>() == 64);
 
 type Page<T> = OnceLock<Box<[T]>>;
 struct BlockIndex(Box<[Page<Page<IndexBlock>>]>);
@@ -548,7 +577,7 @@ impl IndexBlock {
     }
 
     fn get(&self, rows: &[Box<SlotRow>], i: usize) -> Option<Slot> {
-        rows[*self.row.get()?].entries[i].slot
+        rows[*self.row.get()? as usize].entries[i].slot
     }
 
     fn put(
@@ -559,15 +588,12 @@ impl IndexBlock {
         now: Option<Slot>,
     ) -> (Option<Slot>, Option<u32>) {
         let row = match self.row.get() {
-            Some(&row) => row,
+            Some(&row) => row as usize,
             None => {
                 if now.is_none() {
                     return (None, None);
                 }
-                *self.row.get_or_init(|| {
-                    rows.push(SlotRow::new(blk));
-                    rows.len() - 1
-                })
+                self.row_made(rows, blk)
             }
         };
         let old = std::mem::replace(&mut rows[row].entries[i].slot, now);
@@ -580,6 +606,15 @@ impl IndexBlock {
             self.named.store(self.named() ^ (1 << i), ord);
         }
         (old, Some(((row as u32) << 6) | (i as u32)))
+    }
+
+    fn row_made(&self, rows: &mut SlotBlocks, blk: u64) -> usize {
+        *self.row.get_or_init(|| {
+            let row = SlotRow::new(blk);
+            self.entries.store(row.entries.as_ptr().cast_mut(), Ordering::Relaxed);
+            rows.push(row);
+            (rows.len() - 1) as u32
+        }) as usize
     }
 
     fn mark(&self, ep: u64, bits: u64) {
@@ -612,6 +647,7 @@ impl BlockIndex {
         Self(level())
     }
 
+    #[inline]
     fn block(&self, blk: u64) -> Option<&IndexBlock> {
         let mid = self.0.get((blk >> (2 * INDEX_LEVEL)) as usize)?.get()?;
         let leaf = mid[(blk >> INDEX_LEVEL) as usize & (INDEX_FAN - 1)].get()?;
@@ -624,6 +660,7 @@ impl BlockIndex {
         &leaf[blk as usize & (INDEX_FAN - 1)]
     }
 
+    #[inline]
     fn named(&self, blk: u64) -> u64 {
         self.block(blk).map_or(0, IndexBlock::named)
     }
@@ -728,7 +765,7 @@ struct SlotShard {
     written_all: u64,
     unknown: FastSet<u64>,
     unknown_count: Arc<AtomicUsize>,
-    holders: FastMap<u64, u32>,
+    holders: Heads,
     loose_holders: FastMap<u64, SmallVec<[u64; 2]>>,
     views: HashMap<u64, VkImageView, BuildHasherDefault<FastHasher<5>>>,
     view_count: Arc<AtomicUsize>,
@@ -756,7 +793,7 @@ impl SlotShard {
             written_all: 0,
             unknown: FastSet::default(),
             unknown_count,
-            holders: FastMap::default(),
+            holders: Heads::new(),
             loose_holders: FastMap::default(),
             views: HashMap::default(),
             view_count,
@@ -795,7 +832,7 @@ impl SlotShard {
 
     fn holders_of(&self, id: u64) -> SmallVec<[u64; 4]> {
         let mut out = SmallVec::new();
-        if let Some(&head) = self.holders.get(&id) {
+        if let Some(head) = self.holders.get(id) {
             let mut cur = head;
             while cur != NONE_NODE {
                 let row = &self.rows[(cur >> 6) as usize];
@@ -855,7 +892,7 @@ impl SlotShard {
             let node = if old != stored {
                 block.put(&mut self.rows, blk, i, stored).1
             } else {
-                block.row.get().map(|&r| ((r as u32) << 6) | (i as u32))
+                block.row.get().map(|&r| (r << 6) | (i as u32))
             };
             (old, stored, node)
         } else {
@@ -960,14 +997,9 @@ impl SlotShard {
 
     #[inline]
     fn hold_node(&mut self, handle: u64, node: u32) {
-        let prev_head = match self.holders.entry(handle) {
-            Entry::Occupied(mut e) => {
-                let old = *e.get();
-                *e.get_mut() = node;
-                old
-            }
-            Entry::Vacant(e) => {
-                e.insert(node);
+        let prev_head = match self.holders.set(handle, node) {
+            Some(old) => old,
+            None => {
                 if self.loose_holders.is_empty() || !self.loose_holders.contains_key(&handle) {
                     self.mark_held_gained(handle);
                 }
@@ -991,10 +1023,10 @@ impl SlotShard {
         if prev != NONE_NODE {
             self.rows[(prev >> 6) as usize].entries[(prev & 63) as usize].next = next;
         } else if next != NONE_NODE {
-            if let Some(head) = self.holders.get_mut(&handle) {
-                *head = next;
+            if self.holders.contains(handle) {
+                self.holders.set(handle, next);
             }
-        } else if self.holders.remove(&handle).is_some()
+        } else if self.holders.remove(handle)
             && (self.loose_holders.is_empty() || !self.loose_holders.contains_key(&handle))
         {
             self.mark_held_lost(handle);
@@ -1011,7 +1043,7 @@ impl SlotShard {
             return;
         }
         self.loose_holders.insert(handle, smallvec![at]);
-        if !self.holders.contains_key(&handle) {
+        if !self.holders.contains(handle) {
             self.mark_held_gained(handle);
         }
     }
@@ -1028,7 +1060,7 @@ impl SlotShard {
             return;
         }
         self.loose_holders.remove(&handle);
-        if !self.holders.contains_key(&handle) {
+        if !self.holders.contains(handle) {
             self.mark_held_lost(handle);
         }
     }
@@ -1294,15 +1326,17 @@ impl Meta {
 }
 
 #[derive(Clone, Copy)]
+#[repr(align(64))]
 struct Cached {
     words: Tsharp,
     epoch: u64,
     slot: Option<Slot>,
 }
 
+const _: () = assert!(std::mem::size_of::<Option<Cached>>() == 64);
+
 struct ResolveCache {
-    gens: (u64, u64),
-    last: Option<Cached>,
+    gens: ViewGens,
     way: usize,
     sets: Box<[[Option<Cached>; 2]]>,
 }
@@ -1310,21 +1344,16 @@ struct ResolveCache {
 impl Default for ResolveCache {
     fn default() -> Self {
         Self {
-            gens: (0, 0),
-            last: None,
+            gens: ViewGens::NONE,
             way: 0,
             sets: vec![[None; 2]; CACHE_SETS].into_boxed_slice(),
         }
     }
 }
 
-fn cache_index(w: &Tsharp) -> usize {
-    let word = |i: usize| u64::from(w[i]) | (u64::from(w[i + 1]) << 32);
-    let x = word(0)
-        ^ word(2).wrapping_mul(0x9e37_79b9_7f4a_7c15)
-        ^ word(4).wrapping_mul(0xbf58_476d_1ce4_e5b9)
-        ^ word(6).wrapping_mul(0x94d0_49bb_1331_11eb);
-    ((x.wrapping_mul(0x517c_c1b7_2722_0a95) >> 53) as usize) & (CACHE_SETS - 1)
+fn cache_index(w: &Tsharp, hash: u64) -> usize {
+    let rest = (u64::from(w[4] ^ w[6]) | u64::from(w[5] ^ w[7]) << 32).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    ((hash >> 40) ^ (rest >> 48)) as usize & (CACHE_SETS - 1)
 }
 
 impl ResolveCache {
@@ -1340,11 +1369,14 @@ impl ResolveCache {
     }
 
     fn sync(&mut self) {
-        let gens = crate::d3d12x::release_slots::view_gens();
-        if gens != self.gens {
-            self.gens = gens;
-            self.last = None;
-        }
+        self.gens.read();
+    }
+
+    #[inline]
+    fn ahead(&self, words: &Tsharp) {
+        let set = &raw const self.sets[cache_index(words, view_hash(&half(words)))];
+        ahead(set);
+        ahead(set.cast::<Cached>().wrapping_add(1));
     }
 
     #[inline]
@@ -1352,41 +1384,28 @@ impl ResolveCache {
         if !crate::d3d12x::descriptors::held_by(words, indexed).is_image() {
             return None;
         }
-        if let Some(last) = &self.last
-            && last.words == *words
-        {
-            return last.slot;
-        }
-        let set = &mut self.sets[cache_index(words)];
-        let epoch = |slot: &Option<Slot>| {
-            if slot.is_some() {
-                self.gens.0
-            } else {
-                self.gens.1
-            }
-        };
+        let hash = view_hash(&half(words));
+        let shard = view_shard_of(hash);
+        let (known, any) = (self.gens.known[shard], self.gens.any[shard]);
+        let current = |entry: &Cached| entry.epoch == if entry.slot.is_some() { known } else { any };
+        let set = &mut self.sets[cache_index(words, hash)];
         for entry in set.iter().flatten() {
-            if entry.epoch == epoch(&entry.slot) && entry.words == *words {
-                self.last = Some(*entry);
+            if entry.words == *words && current(entry) {
                 return entry.slot;
             }
         }
         let slot = crate::d3d12x::release_slots::view_of(words)
             .map(|(va, first, image)| Slot::new(va, image, first));
-        let way = if set[0].is_none() {
-            0
-        } else if set[1].is_none() {
-            1
-        } else {
+        let free = |entry: &Option<Cached>| entry.as_ref().is_none_or(|e| e.words == *words || !current(e));
+        let way = set.iter().position(free).unwrap_or_else(|| {
             self.way ^= 1;
             self.way
-        };
+        });
         set[way] = Some(Cached {
             words: *words,
-            epoch: epoch(&slot),
+            epoch: if slot.is_some() { known } else { any },
             slot,
         });
-        self.last = set[way];
         slot
     }
 }
@@ -1430,6 +1449,12 @@ impl BlockWrites {
             retry: 0,
             pool_idx: u32::MAX,
         }
+    }
+
+    #[inline]
+    fn plain(&mut self, bits: u64) {
+        self.retry |= self.images & bits;
+        self.seen |= bits;
     }
 
     #[inline]
@@ -1661,6 +1686,7 @@ struct SlotMap {
     owed: Owed,
     drained: AtomicU64,
     tallies: Tallies,
+    scratch: Mutex<DrainScratch>,
 }
 
 fn map() -> &'static SlotMap {
@@ -1727,6 +1753,7 @@ impl SlotMap {
             owed: Owed::new(),
             drained: AtomicU64::new(0),
             tallies: Tallies::default(),
+            scratch: Mutex::default(),
         })
     }
 
@@ -2486,6 +2513,7 @@ impl SlotMap {
     fn table_copied_impl(
         &self,
         copies: &[(u64, Tsharp)],
+        plain: &[u64],
         lost: u64,
         next: u64,
         prev_epoch: u64,
@@ -2497,18 +2525,17 @@ impl SlotMap {
             self.owed.whole();
             wake();
         }
-        let reread = if copies.is_empty() && stragglers.is_empty() {
+        let reread = if copies.is_empty() && plain.is_empty() && stragglers.is_empty() {
             0
         } else {
-            DRAIN_SCRATCH.with(|scratch| {
-                self.drain(copies, prev_epoch, stragglers, &mut scratch.borrow_mut())
-            })
+            let mut scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+            self.drain(copies, plain, prev_epoch, stragglers, &mut scratch)
         };
         self.drained.store(next, Ordering::Release);
         if let Some(started) = started {
             let t = &self.tallies;
             t.table_copies
-                .fetch_add(copies.len() as u64, Ordering::Relaxed);
+                .fetch_add((copies.len() + plain.len()) as u64, Ordering::Relaxed);
             t.table_reread.fetch_add(reread as u64, Ordering::Relaxed);
             t.drains.fetch_add(1, Ordering::Relaxed);
             t.drain_ns
@@ -2520,6 +2547,7 @@ impl SlotMap {
     fn drain(
         &self,
         copies: &[(u64, Tsharp)],
+        plain: &[u64],
         prev_epoch: u64,
         stragglers: &[u64],
         scratch: &mut DrainScratch,
@@ -2530,10 +2558,11 @@ impl SlotMap {
                 copies
                     .iter()
                     .map(|copy| copy.0)
+                    .chain(plain.iter().copied())
                     .chain(stragglers.iter().copied()),
             );
         } else {
-            self.apply_copies(copies, prev_epoch, stragglers, scratch);
+            self.apply_copies(copies, plain, prev_epoch, stragglers, scratch);
         }
         let DrainScratch {
             again,
@@ -2552,6 +2581,7 @@ impl SlotMap {
     fn apply_copies(
         &self,
         copies: &[(u64, Tsharp)],
+        plain: &[u64],
         prev_epoch: u64,
         stragglers: &[u64],
         scratch: &mut DrainScratch,
@@ -2569,20 +2599,43 @@ impl SlotMap {
         slot_pool.reset();
         cache.sync();
         let indexed = heaps_hold_indexed();
-        for batch in copies.chunk_by(|a, b| slot_block(a.0) == slot_block(b.0)) {
-            let blk = slot_block(batch[0].0);
-            let s = self.slot_shard(batch[0].0);
-            let index = *block_index
-                .entry(blk)
-                .or_insert_with(|| blocks.push(s, BlockWrites::new(blk)));
-            let writes = &mut blocks.shards[s][index];
-            for (at, words) in batch {
-                if keyed(*at) {
-                    writes.record(*at, cache.lookup(words, || indexed), slot_pool);
-                } else {
-                    again.push(*at);
+        let mut opened = |blocks: &mut Buckets<BlockWrites>, at: u64| {
+            let (blk, s) = (slot_block(at), self.slot_shard(at));
+            let index = *block_index.entry(blk).or_insert_with(|| {
+                if let Some(block) = self.blocks.block(blk) {
+                    ahead(block);
                 }
+                blocks.push(s, BlockWrites::new(blk))
+            });
+            (s, index)
+        };
+        let (mut blk, mut place) = (u64::MAX, (0, 0));
+        for together in copies.chunks(TOGETHER) {
+            together.iter().for_each(|(_, words)| cache.ahead(words));
+            for (at, words) in together {
+                if !keyed(*at) {
+                    again.push(*at);
+                    continue;
+                }
+                if slot_block(*at) != blk {
+                    blk = slot_block(*at);
+                    place = opened(blocks, *at);
+                }
+                blocks.shards[place.0][place.1].record(*at, cache.lookup(words, || indexed), slot_pool);
             }
+        }
+        for run in plain.chunk_by(|a, b| slot_block(*a) == slot_block(*b)) {
+            let (mut mask, mut off) = (0, 0);
+            for &at in run {
+                mask |= slot_bit(at);
+                off |= at & (SLOT - 1);
+            }
+            if off != 0 || slot_block(run[0]) >= INDEX_BLOCKS {
+                again.extend_from_slice(run);
+                continue;
+            }
+            let (s, index) = opened(blocks, run[0]);
+            blocks.shards[s][index].plain(mask);
         }
         for &dst in stragglers {
             match block_index.get(&slot_block(dst)) {
@@ -2594,6 +2647,18 @@ impl SlotMap {
         }
         self.drain_fast_spills();
         let unknown_empty = self.unknown.load(Ordering::Acquire) == 0;
+        for writes in bits(blocks.used).flat_map(|s| &blocks.shards[s]) {
+            let Some(block) = self.blocks.block(writes.blk) else {
+                continue;
+            };
+            let entries = block.entries.load(Ordering::Relaxed);
+            if entries.is_null() {
+                continue;
+            }
+            let touched = writes.images | writes.seen & block.named();
+            let lines = (touched | touched >> 1) & 0x5555_5555_5555_5555;
+            bits(lines).for_each(|i| ahead(entries.wrapping_add(i)));
+        }
         let mut active_blocks: SmallVec<[(usize, Option<&IndexBlock>); 16]> = SmallVec::new();
         let mut newly_named_blocks: SmallVec<[(u64, u64); 32]> = SmallVec::new();
         for s in bits(std::mem::take(&mut blocks.used)) {
@@ -2642,15 +2707,12 @@ impl SlotMap {
                     );
                     let (block_ref, row) = if writes_images != 0 {
                         let b = block.unwrap_or_else(|| self.blocks.block_made(writes.blk));
-                        let r = *b.row.get_or_init(|| {
-                            shard.rows.push(SlotRow::new(writes.blk));
-                            shard.rows.len() - 1
-                        });
+                        let r = b.row_made(&mut shard.rows, writes.blk);
                         (b, r)
                     } else if let Some(b) = block
                         && let Some(&r) = b.row.get()
                     {
-                        (b, r)
+                        (b, r as usize)
                     } else {
                         for i in bits(active) {
                             shard.sure_of(base + i as u64 * SLOT);
@@ -2662,6 +2724,21 @@ impl SlotMap {
                     let mut new_named = named;
                     let mut newly_named = 0u64;
                     let node_base = (row as u32) << 6;
+                    if let Some(slots) = pool_slots {
+                        for i in bits(writes_images) {
+                            if slots[i].image & HANDLE_IMAGE != 0 {
+                                ahead(shard.holders.line(slots[i].image));
+                            }
+                        }
+                    }
+                    for i in bits(active & named) {
+                        let entry = &shard.rows[row].entries[i];
+                        for node in [entry.prev, entry.next] {
+                            if node != NONE_NODE {
+                                ahead(&shard.rows[(node >> 6) as usize].entries[(node & 63) as usize]);
+                            }
+                        }
+                    }
                     for i in bits(active) {
                         let at = base + i as u64 * SLOT;
                         if !shard_known {
@@ -3237,9 +3314,9 @@ impl SlotMap {
         let mut slots = 0;
         for s in 0..SHARDS {
             let shard = self.lock_slot(s);
-            ids.extend(shard.holders.keys().copied());
+            ids.extend(shard.holders.iter().map(|(handle, _)| handle));
             ids.extend(shard.loose_holders.keys().copied());
-            for &head in shard.holders.values() {
+            for (_, head) in shard.holders.iter() {
                 let mut cur = head;
                 while cur != NONE_NODE {
                     slots += 1;
@@ -3440,6 +3517,7 @@ pub(crate) fn heap_gone(kind: u32, start: u64) {
 
 pub(crate) fn table_copied_compact(
     copies: &[(u64, Tsharp)],
+    plain: &[u64],
     lost: u64,
     next: u64,
     prev_epoch: u64,
@@ -3451,10 +3529,10 @@ pub(crate) fn table_copied_compact(
             bindless_split::mark_all_dirty();
         }
         bindless_split::mark_dirty_slots(
-            copies.iter().map(|r| r.0).chain(stragglers.iter().copied()),
+            copies.iter().map(|r| r.0).chain(plain.iter().copied()).chain(stragglers.iter().copied()),
         );
     }
-    map().table_copied_impl(copies, lost, next, prev_epoch, stragglers);
+    map().table_copied_impl(copies, plain, lost, next, prev_epoch, stragglers);
 }
 
 fn next_rescan_delay(streak: u32, pressured: bool) -> Duration {

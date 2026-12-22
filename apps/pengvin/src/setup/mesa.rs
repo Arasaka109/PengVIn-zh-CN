@@ -5,7 +5,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use pengvin_core::radv::{COMMIT, TAG, meson as build_options, options};
+use pengvin_core::mesa::{COMMIT, TAG, Driver};
 use serde::{Deserialize, Serialize};
 
 use super::tool::{self, Need, module, tool};
@@ -55,6 +55,22 @@ const NEEDS: [Need; 22] = [
     module("wayland-server >= 1.18", "wayland", "wayland-devel", "libwayland-dev"),
 ];
 
+fn requirements(driver: Driver) -> Vec<Need> {
+    let mut needs = Vec::from(NEEDS);
+    if driver == Driver::Nvk {
+        needs.extend([
+            tool("rustc", "rust", "rust", "rustc"),
+            tool("bindgen", "rust-bindgen", "rust-bindgen-cli", "bindgen"),
+            tool("cbindgen", "cbindgen", "cbindgen", "cbindgen"),
+            tool("llvm-config", "llvm clang", "llvm-devel clang-devel", "llvm-dev libclang-dev libclang-cpp-dev"),
+            module("libelf", "libelf", "elfutils-libelf-devel", "libelf-dev"),
+            module("LLVMSPIRVLib", "spirv-llvm-translator", "spirv-llvm-translator-devel", "libllvmspirvlib-dev"),
+            module("SPIRV-Tools", "spirv-tools", "spirv-tools-devel", "spirv-tools"),
+        ]);
+    }
+    needs
+}
+
 fn replace(path: &Path, bytes: &[u8]) -> Result<(), Failure> {
     let dir = path.parent().unwrap();
     std::fs::create_dir_all(dir).at(dir.display())?;
@@ -77,15 +93,15 @@ struct Built {
 }
 
 impl Built {
-    fn of(&self, tree: &str) -> bool {
-        self.tree == tree && self.options.as_deref() == Some(options().as_str())
+    fn of(&self, tree: &str, driver: Driver) -> bool {
+        self.tree == tree && self.options.as_deref() == Some(driver.options().as_str())
     }
 
-    fn outdated(&self) -> Option<&'static str> {
+    fn outdated(&self, driver: Driver) -> Option<&'static str> {
         if self.pin.as_ref().is_some_and(|built| *built != pin()) {
             return Some("from another Mesa patch than this pengvin carries");
         }
-        if self.options.as_deref() != Some(options().as_str()) {
+        if self.options.as_deref() != Some(driver.options().as_str()) {
             return Some("with other compiler options than this pengvin gives it");
         }
         None
@@ -152,6 +168,7 @@ fn source_failure(why: String) -> Failure {
 }
 
 pub struct Mesa {
+    driver: Driver,
     source: PathBuf,
     build: PathBuf,
     install: PathBuf,
@@ -163,13 +180,20 @@ pub struct Mesa {
 impl Mesa {
     pub fn of(settings: &Settings) -> Self {
         let deps = &settings.paths.deps;
+        let choice = crate::run::driver::Driver::preferred(settings, &pengvin_core::gpu::gpus());
+        let driver = choice.mesa(settings).unwrap_or(Driver::Radv);
+        let (build, install, icd) = match driver {
+            Driver::Radv => (deps.join("mesa/build"), settings.paths.radv(), settings.paths.radv_icd()),
+            Driver::Nvk => (deps.join("nvk-build"), settings.paths.nvk(), settings.paths.nvk_icd()),
+        };
         Self {
+            driver,
             source: deps.join("mesa"),
-            build: deps.join("mesa/build"),
-            install: settings.paths.radv(),
+            build,
+            install,
             venv: deps.join("venv"),
             log: deps.join("mesa.log"),
-            icd: settings.paths.radv_icd(),
+            icd,
         }
     }
 
@@ -275,7 +299,7 @@ impl Mesa {
         let built = Built {
             tree: tree.to_owned(),
             pin: patched.then(pin),
-            options: Some(options()),
+            options: Some(self.driver.options()),
             probe_schema: self.probe_schema(),
         };
         let path = self.install.join(BUILT);
@@ -435,7 +459,7 @@ impl Mesa {
             reporter.note("mesa: configuring");
             meson.arg("setup").arg(&self.build).arg(&self.source).arg("--prefix").arg(&self.install);
         }
-        meson.args(build_options(&id));
+        meson.args(self.driver.meson(&id));
         tool::logged(meson, log, "mesa", reporter).map_err(failed)?;
         reporter.note(&format!("mesa: building, log in {}", self.log.display()));
         let mut install = self.module(MESON);
@@ -455,7 +479,7 @@ impl Mesa {
         let source = self.source()?;
         let built = self.built();
         let lost = built.as_ref().and_then(|_| self.missing_library());
-        let current = |tree: &str| lost.is_none() && built.as_ref().is_some_and(|built| built.of(tree));
+        let current = |tree: &str| lost.is_none() && built.as_ref().is_some_and(|built| built.of(tree, self.driver));
         let (at, to) = (self.source.display(), self.install.display());
         let text = match &source {
             Source::Patched(tree) if current(tree) => {
@@ -472,7 +496,7 @@ impl Mesa {
             },
             Source::Edited(_) => format!("would build {at} as it is, which has changes the patch does not, into {to}"),
         };
-        Ok(match tool::missing(&NEEDS) {
+        Ok(match tool::missing(&requirements(self.driver)) {
             Some(missing) => format!("{text}\n{missing}"),
             None => text,
         })
@@ -486,7 +510,10 @@ impl Mesa {
         if built.is_some()
             && let Some(library) = self.missing_library()
         {
-            reporter.installing("Rebuilding Patched RADV after a system update…");
+            reporter.installing(match self.driver {
+                Driver::Radv => "Rebuilding Patched RADV after a system update…",
+                Driver::Nvk => "Rebuilding Patched NVK after a system update…",
+            });
             reporter.note(&format!("mesa: the driver in {to} needs {library}, which is gone from this system"));
             built = None;
             if self.build.exists() {
@@ -494,14 +521,14 @@ impl Mesa {
             }
         }
         match (&source, &built) {
-            (Source::Patched(tree), Some(built)) if built.of(tree) => {
+            (Source::Patched(tree), Some(built)) if built.of(tree, self.driver) => {
                 if built.pin != Some(pin()) || built.probe_schema.is_none() {
                     self.record(tree, true)?;
                 }
                 reporter.note(&format!("mesa: current in {to}"));
                 return Ok(());
             }
-            (Source::Edited(tree), Some(built)) if built.of(tree) => {
+            (Source::Edited(tree), Some(built)) if built.of(tree, self.driver) => {
                 if built.probe_schema.is_none() && self.probe_schema().is_some() {
                     self.record(tree, false)?;
                 }
@@ -510,7 +537,7 @@ impl Mesa {
             }
             _ => {}
         }
-        let pkg = tool::require("mesa", &NEEDS)?;
+        let pkg = tool::require("mesa", &requirements(self.driver))?;
         let (tree, patched) = match source {
             Source::Missing | Source::Outdated => (self.patch(reporter)?, true),
             Source::Patched(tree) => (tree, true),
@@ -543,7 +570,7 @@ impl Mesa {
         if let Some(library) = self.missing_library() {
             return Installed::Broken { library };
         }
-        if built.outdated().is_some() { Installed::Stale } else { Installed::Current }
+        if built.outdated(self.driver).is_some() { Installed::Stale } else { Installed::Current }
     }
 
     pub fn place(&self) -> &Path {
@@ -563,9 +590,10 @@ pub fn probe_mismatch(settings: &Settings) -> Option<String> {
 
 pub fn stale(settings: &Settings) -> Option<String> {
     let mesa = Mesa::of(settings);
-    let why = mesa.built()?.outdated()?;
+    let why = mesa.built()?.outdated(mesa.driver)?;
+    let name = if mesa.driver == Driver::Nvk { "NVK" } else { "RADV" };
     Some(format!(
-        "mesa: the RADV in {} was built {why}: pengvin setup rebuilds it",
+        "mesa: the {name} in {} was built {why}: pengvin setup rebuilds it",
         mesa.install.display()
     ))
 }

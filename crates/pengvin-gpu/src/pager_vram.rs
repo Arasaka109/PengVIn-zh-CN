@@ -1032,7 +1032,7 @@ pub unsafe fn place(a: usize, b: usize, len: usize) -> Placed {
         if crate::um::cpu_only_touches(at, len) {
             return None;
         }
-        crate::um::identity_buffer_at(at as u64, len as u64)
+        crate::um::transfer_buffer_at(at as u64, len as u64)
     };
     store(|s| {
         // SAFETY: the caller's; slabs' CPU mappings are writable for the process.

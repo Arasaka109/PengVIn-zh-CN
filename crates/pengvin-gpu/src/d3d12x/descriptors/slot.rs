@@ -68,6 +68,10 @@ pub(crate) fn publish_cbv_slot(handle: u64, va: u64, size: u32) {
     write_non_image_slot32(handle, &widen(encode_cbv_vsharp(va, size)));
 }
 
+pub(crate) fn publish_words(handle: u64, words: [u32; 4]) {
+    write_non_image_slot32(handle, &widen(words));
+}
+
 pub(crate) fn publish_buffer_slot(handle: u64, info: Option<&BufferPublication>) {
     write_non_image_slot32(handle, &info.map_or([0; 8], |info| info.words));
 }

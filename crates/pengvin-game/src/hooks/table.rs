@@ -809,6 +809,10 @@ pub(crate) const HOOKS: &[Hooks] = &[Hooks {
     }),
     frame_trace: Some(FrameTrace {
         mark: function(0xA1_C290, &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x30]),
+        render_wait: [
+            (0x23C_F6EA, &[0x48, 0x89, 0x05, 0xA7, 0x16, 0xE4, 0x07]),
+            (0x23C_F76E, &[0x48, 0x89, 0x05, 0x2B, 0x16, 0xE4, 0x07]),
+        ],
     }),
     // Retail render-phase table and invoke prologue ported from gamingwithhomie/larp.
     render_phases: Some(RenderPhases {

@@ -1,5 +1,5 @@
 use pengvin_shader::spirv::MeshTopology;
-use pengvin_shader::{Addresses, Descriptors, ShaderOptions, Wave64};
+use pengvin_shader::{ShaderOptions, Wave64};
 use sha2::{Digest, Sha256};
 
 const TRANSFORM_SKIN: [u8; 32] = [
@@ -9,11 +9,8 @@ const TRANSFORM_SKIN: [u8; 32] = [
 
 pub(super) fn mesh_abi(opts: &ShaderOptions, vgprs: u16) -> bool {
     let target = &opts.target;
-    let supported = if target.nvidia_shapes {
-        target.addresses == Addresses::Rebased
-            && target.descriptors == Descriptors::Indexed
-            && target.wave64 == Wave64::Paired
-            && !target.mesh_via_compute
+    let supported = if opts.target.indexed_nvidia() {
+        target.wave64 == Wave64::Paired && !target.mesh_via_compute
     } else {
         target.native_lanes() && target.native_mix_f16 && target.turns && target.f2i_sat
     };
@@ -53,6 +50,8 @@ pub(super) fn matches(code: &[u8], opts: &ShaderOptions) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use pengvin_shader::{Addresses, Descriptors};
+
     use super::super::tests::nvidia_vehicle_opts;
     use super::*;
 

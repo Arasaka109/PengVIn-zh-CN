@@ -489,9 +489,12 @@ pub fn began_ordered(cmd: VkCommandBuffer, owner: u64, flags: u32, order_queries
         forget(probe, old);
     }
     probe.open[shard(id)].lock().unwrap_or_else(|e| e.into_inner()).insert(id, Open { bank, builds: 0, chunks: Vec::new() });
-    pengvin_probe::emit!(List { id, frame, driver: cmd as u64, owner });
+    pengvin_probe::emit!(List { id, frame, driver: super::tape::handle(cmd) as u64, owner });
     match &probe.stamper {
-        Stamper::Driver { begin, .. } => unsafe { begin(cmd, id) },
+        Stamper::Driver { begin, .. } => {
+            let begin = *begin;
+            super::tape::run(cmd, move |cmd| unsafe { begin(cmd, id) });
+        }
         Stamper::Queries(queries) => {
             let usage = if flags == super::ffi::VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT {
                 queries::Usage::Single
@@ -555,7 +558,7 @@ pub fn tag(cmd: VkCommandBuffer, call: u32) {
         && cmd != 0
     {
         match &probe.stamper {
-            Stamper::Driver { tag, .. } => unsafe { tag(cmd, call) },
+            Stamper::Driver { tag, .. } => super::tape::tag(cmd, *tag, call),
             Stamper::Queries(queries) => queries.tag(cmd, call),
         }
     }
@@ -569,12 +572,16 @@ pub fn ending(cmd: VkCommandBuffer) {
     if list == 0 {
         return;
     }
+    super::tape::run(cmd, move |driver| ended(probe, cmd, driver, list));
+}
+
+fn ended(probe: &Probe, cmd: VkCommandBuffer, driver: VkCommandBuffer, list: u64) {
     let Some(open) = probe.open[shard(list)].lock().unwrap_or_else(|e| e.into_inner()).remove(&list) else {
         return;
     };
     let (mut stamped, mut unstamped) = (0u32, 0u32);
     match &probe.stamper {
-        Stamper::Driver { end, .. } => unsafe { end(cmd, &mut stamped, &mut unstamped) },
+        Stamper::Driver { end, .. } => unsafe { end(driver, &mut stamped, &mut unstamped) },
         Stamper::Queries(queries) => (stamped, unstamped) = queries.ending(cmd, list),
     }
     pengvin_probe::emit!(Recorded { list, commands: stamped + unstamped, stamped, unstamped });

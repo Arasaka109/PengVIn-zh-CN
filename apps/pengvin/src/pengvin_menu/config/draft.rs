@@ -228,6 +228,7 @@ rows! {
     SID_FG_BACKEND = 20: frame_gen_backend, set_frame_gen_backend, i32, [FRAME_GENERATION] s => supported_generation(s.display.frame_generation as i32);
     SID_FG_MODE = 19: frame_gen_mode, set_frame_gen_mode, i32, [MULTIPLIER] s => s.display.frame_generation_frames.get() as i32 - 2;
     SID_REFRESH_SLOTS = 73: refresh_slots, set_refresh_slots, bool, [REFRESH_SLOTS] s => s.display.refresh_slots;
+    SID_XEFG_ASYNC = 99: xefg_async, set_xefg_async, bool, [XEFG_ASYNC] s => s.display.xefg_async;
     SID_FRAME_START = 23: frame_start, set_frame_start, i32, [FRAME_START] s => super::available_frame_start(s.display.frame_start as i32);
     SID_TAA = 30: taa_mode, set_taa_mode, i32, [ANTI_ALIASING] s => s.display.anti_aliasing.map_or_else(engine::boot_taa, |aa| aa as i32);
     SID_MBLUR = 31: motion_blur, set_motion_blur, bool, [MOTION_BLUR] s => super::picture_of(s).blur;

@@ -39,7 +39,7 @@ export global Nav {
     out property <string> left-shoulder: root.controller-family == ControllerFamily.play-station ? "L1" : root.controller-family == ControllerFamily.nintendo ? "L" : "LB";
     out property <string> right-shoulder: root.controller-family == ControllerFamily.play-station ? "R1" : root.controller-family == ControllerFamily.nintendo ? "R" : "RB";
 }
-export struct PreviousBuild { id: string, short: string, date: string, subject: string }
+export struct PreviousBuild { id: string, short: string, date: string, subject: string, notes: string }
 export enum UpdateStage { sync, verify, build, install }
 export struct UpdateProgress { stage: UpdateStage, detail: string, count: string, target: string }
 export enum Mark { ok, problem, note }
@@ -244,6 +244,7 @@ export global App {
     in property <bool> unstable-updates;
     in property <string> update-offer;
     in property <string> update-notes;
+    in property <string> installed-notes;
     in-out property <string> dismissed-update;
     out property <bool> announce-update: root.update-offer != "" && root.update-offer != root.dismissed-update;
     in property <[PreviousBuild]> previous-builds;
@@ -358,6 +359,7 @@ export global App {
     callback export-benchmark(string);
     callback open-benchmark(string);
     callback rename-benchmark(string, string);
+    callback delete-benchmark(string);
     callback back-to-benchmark();
     callback stop();
     callback force-stop();
@@ -3119,6 +3121,24 @@ component ProgressStep inherits Rectangle {
 }
 
 
+component BuildNotes inherits VerticalLayout {
+    in property <string> heading;
+    in property <string> notes;
+    in property <length> max-body-height;
+    min-width: 0px; preferred-width: 0px; horizontal-stretch: 1;
+    spacing: Ink.space-1;
+    Caption { text: root.heading; }
+    scroll := ScrollView {
+        height: min(body.preferred-height, root.max-body-height);
+        content-width: self.visible-width;
+        content-height: body.preferred-height;
+        body := BodyText {
+            x: 0; y: 0; width: max(0px, scroll.visible-width - Ink.space-3);
+            text: root.notes; line-height-factor: 1.25;
+        }
+    }
+}
+
 component PreviousBuilds inherits Card {
     in-out property <int> selected: -1;
     VerticalLayout {
@@ -3182,16 +3202,20 @@ component UpdatesPage inherits Rectangle {
         : root.busy && App.update-progress.stage == UpdateStage.install ? "box" : "download";
     property <bool> recheck: root.current || (root.failed && App.has-install);
     property <bool> history: App.has-install && !App.restart-offered && !root.busy && !root.show-log && !App.checking;
+    property <bool> show-offer-notes: root.history && !root.restoring && App.update-offer != "" && App.update-notes != "";
+    property <bool> show-installed-notes: root.history && !root.restoring && App.installed-notes != "";
+    property <bool> show-restore-notes: root.restoring && App.previous-builds[root.selected].notes != "";
+    property <bool> has-notes: root.show-offer-notes || root.show-installed-notes || root.show-restore-notes;
     changed busy => { if root.busy { root.hide-log = false; } }
     VerticalLayout {
         padding-left: Ink.page-padding; padding-right: Ink.page-padding; padding-top: Ink.space-6; padding-bottom: Ink.page-padding;
-        spacing: App.update-notes != "" && root.height < 700px ? Ink.space-4 : Ink.space-5;
+        spacing: root.has-notes && root.height < 920px ? Ink.space-4 : Ink.space-5;
         PageHeader { title: "Updates";
         }
         Card {
             vertical-stretch: 0;
             VerticalLayout {
-                padding: Ink.space-5; spacing: Ink.space-5;
+                padding: Ink.space-5; spacing: root.has-notes ? Ink.space-3 : Ink.space-5;
                 HorizontalLayout {
                     height: Ink.space-8; spacing: Ink.space-4;
                     VerticalLayout { alignment: center;
@@ -3229,16 +3253,23 @@ component UpdatesPage inherits Rectangle {
                         }
                     }
                 }
-                if !root.restoring && App.update-notes != "": HorizontalLayout {
+                if root.has-notes: HorizontalLayout {
                     padding-left: Ink.space-8 + Ink.space-4;
-                    scroll := ScrollView {
-                        height: min(notes.preferred-height, root.height * 0.15);
-                        content-width: self.visible-width;
-                        content-height: notes.preferred-height;
-                        notes := BodyText {
-                            x: 0; y: 0; width: scroll.visible-width;
-                            text: App.update-notes; line-height-factor: 1.25;
-                        }
+                    spacing: Ink.space-5;
+                    if root.show-offer-notes: BuildNotes {
+                        heading: "What’s new in " + App.update-offer;
+                        notes: App.update-notes;
+                        max-body-height: root.height * 0.11;
+                    }
+                    if root.show-installed-notes: BuildNotes {
+                        heading: "What’s in this build";
+                        notes: App.installed-notes;
+                        max-body-height: root.height * 0.11;
+                    }
+                    if root.show-restore-notes: BuildNotes {
+                        heading: "What’s in this build";
+                        notes: App.previous-builds[root.selected].notes;
+                        max-body-height: root.height * 0.11;
                     }
                 }
                 if root.busy: HorizontalLayout {
@@ -3612,6 +3643,12 @@ component HistoryCells inherits Rectangle {
         if root.heading || !root.item.instrumented: Text { text: root.heading ? "Avg change" : root.item.delta != "" ? root.item.delta : "—"; width: 104px;
             color: root.heading || root.item.delta != "" ? root.tone : Ink.disabled; font-size: root.size; horizontal-alignment: right; vertical-alignment: center;
             if root.item.baseline != "": Tooltip { text: @markdown("Compared with \{root.item.baseline}"); }
+        }
+        VerticalLayout { width: 36px; alignment: center;
+            if !root.heading: IconButton { icon: "trash"; size: 36px; quiet: true; colour: Ink.muted; accessible-label: "Delete run";
+                activate => { App.delete-benchmark(root.item.id); }
+                Tooltip { text: @markdown("Delete run"); }
+            }
         }
         VerticalLayout { width: Ink.icon-size; alignment: center; if !root.heading: Glyph { name: "chevron-right"; colour: Ink.muted; } }
     }

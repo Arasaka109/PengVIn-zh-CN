@@ -7,7 +7,10 @@ use crate::clock;
 use crate::futex;
 
 mod handoff;
-pub use handoff::enable_worker_handoffs;
+pub use handoff::{
+    changed, drives, enable_driver_handoffs, enable_worker_handoffs, on_driver_stall, set_handoff_windows, skip_handoff,
+    watch, worker_window,
+};
 mod standing;
 pub use standing::{pass_wakes_before_suspend, standing};
 
@@ -491,7 +494,12 @@ fn wait_on<const N: usize>(
     let mut on = [0usize; N];
     let mut slept = false;
     let mut asleep = None;
-    let mut handoff = N == 1 && timeout.is_none() && handoff::enabled();
+    let role = if N == 1 && timeout.is_none() {
+        handoff::role()
+    } else {
+        handoff::Role::None
+    };
+    let mut handoff = handoff::left(role);
     let mut probed: Option<pengvin_probe::Waiting> = None;
     loop {
         for (i, value) in seen[..words].iter_mut().enumerate() {
@@ -509,9 +517,18 @@ fn wait_on<const N: usize>(
             }
             return ended;
         }
-        if handoff {
-            handoff = false;
-            if objects[0].kind() == Kind::AutoEvent && handoff::changed(word(0), seen[0]) {
+        if handoff != 0 {
+            let ticks = std::mem::take(&mut handoff);
+            let driver = role == handoff::Role::Driver;
+            let watched = match objects[0].kind() {
+                Kind::AutoEvent => true,
+                Kind::ManualEvent => driver,
+                _ => false,
+            };
+            if watched && driver && pengvin_probe::ON {
+                probed.get_or_insert_with(|| waiting(objects, names));
+            }
+            if watched && handoff::changed(word(0), seen[0], ticks) {
                 continue;
             }
         }
@@ -544,7 +561,15 @@ fn wait_on<const N: usize>(
             probed.get_or_insert_with(|| waiting(objects, names));
         }
         if sleeping == 1 {
-            futex::wait(word(on[0]), seen[on[0]], until);
+            let rescue = handoff::stall().filter(|_| role == handoff::Role::Driver);
+            if let Some(rescue) = rescue {
+                let look = clock::Deadline::Monotonic(clock::monotonic() + handoff::STALL_AFTER);
+                if futex::wait(word(on[0]), seen[on[0]], look) == futex::Woke::TimedOut {
+                    rescue();
+                }
+            } else {
+                futex::wait(word(on[0]), seen[on[0]], until);
+            }
         } else {
             futex::wait_any(
                 sleeping,

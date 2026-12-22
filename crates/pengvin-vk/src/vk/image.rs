@@ -870,6 +870,7 @@ struct Paged {
     tally: Option<Tally>,
     space: super::memory::Allocation,
     from: Vec<u64>,
+    suffix: bool,
     state: PagedHeld,
 }
 
@@ -1181,26 +1182,55 @@ fn kept_after_failed_mapping(at: u64, runs: impl IntoIterator<Item = super::memo
 }
 
 impl Paged {
+    fn suffixes(levels: PFN_vkGetUnifiedMemoryLevelsPENGVIN, image: VkImage, mips: u32, size: u64) -> Option<Vec<u64>> {
+        let total = size.checked_next_multiple_of(PAGE)?;
+        let mut from = vec![0; mips as usize];
+        if unsafe { levels(image, mips, from.as_mut_ptr()) } != VK_SUCCESS
+            || from.first() != Some(&0)
+            || from.last().is_none_or(|&at| at >= size)
+            || from.windows(2).any(|pair| pair[0] >= pair[1])
+        {
+            return None;
+        }
+        for at in &mut from {
+            *at = total - *at / PAGE * PAGE;
+        }
+        from.push(0);
+        Some(from)
+    }
+
+    fn offset(&self, lo: u64, hi: u64) -> u64 {
+        if self.suffix { self.from[0] - hi } else { lo }
+    }
+
     fn new(
         ctx: &'static VkContext,
         desc: &NativeImageDesc,
         info: FormatInfo,
+        image: VkImage,
         reqs: &VkMemoryRequirements,
     ) -> Option<(Paged, VkDeviceMemory, VkDeviceSize)> {
         use std::sync::atomic::Ordering;
+        let levels = ctx.title_provider().ok().and_then(|provider| provider.image_levels());
+        let suffix = levels.is_some();
         let plain = desc.image_type == VK_IMAGE_TYPE_2D
             && desc.array_layers == 1
             && desc.samples <= VK_SAMPLE_COUNT_1_BIT
             && !desc.is_cube
             && !info.is_depth_stencil()
-            && reqs.alignment >= PAGE
+            && (reqs.alignment >= PAGE || suffix)
+            && desc.mip_levels != 0
             && super::memory::sparse(ctx);
         if !plain {
             return None;
         }
         let side = |texels: u32| texels.max(1).div_ceil(info.block_dim.max(1));
-        let from = super::layout::prefixes(side(desc.width), side(desc.height), desc.mip_levels, info.element_bytes, reqs.alignment)
-            .filter(|from| from[0].next_multiple_of(reqs.alignment) == reqs.size);
+        let from = if let Some(levels) = levels {
+            Self::suffixes(levels, image, desc.mip_levels, reqs.size)
+        } else {
+            super::layout::prefixes(side(desc.width), side(desc.height), desc.mip_levels, info.element_bytes, reqs.alignment)
+                .filter(|from| from[0].next_multiple_of(reqs.alignment) == reqs.size)
+        };
         let Some(from) = from else {
             if PAGED[1].fetch_add(1, Ordering::Relaxed) == 0 {
                 tracing::warn!(
@@ -1222,7 +1252,7 @@ impl Paged {
         }
         noted(&PAGED[0], 1);
         let tally = Tally::record(true, reqs.size, || (from[0], false));
-        Some((Paged { space, from, tally, state: PagedHeld::new(reqs.size < SMALL) }, memory, offset))
+        Some((Paged { space, from, suffix, tally, state: PagedHeld::new(reqs.size < SMALL) }, memory, offset))
     }
 
     fn set_bytes(&self, held: &mut Held, to: u64) {
@@ -1650,7 +1680,7 @@ impl NativeImage {
         let info = Self::format(desc.dxgi_format)?;
         let params = Self::compute_create_params(&desc, info, false);
         let image = Unbound::create(ctx, desc, info, params, true, "vkCreateImage")?;
-        if by_level && let Some((paged, memory, offset)) = Paged::new(ctx, &desc, info, &image.reqs) {
+        if by_level && let Some((paged, memory, offset)) = Paged::new(ctx, &desc, info, image.image, &image.reqs) {
             let mut made = image.bind(memory, offset, None, "vkBindImageMemory(paged)")?;
             made.paged = Some(paged);
             return Ok(made);
@@ -1979,7 +2009,8 @@ impl NativeImage {
 
     pub fn address(&self) -> Option<(u64, u64)> {
         if let Some(paged) = &self.paged {
-            return Some((paged.space.address, paged.held_bytes().max(PAGE)));
+            let bytes = paged.held_bytes().max(PAGE);
+            return Some((paged.space.address + paged.offset(0, bytes), bytes));
         }
         self.allocation.as_ref().filter(|a| a.address != 0).map(|a| (a.address, a.size))
     }
@@ -2077,94 +2108,52 @@ impl NativeImage {
             return None;
         };
         let base = paged.space.address;
-        if runs.len() > 1 {
-            let start_at = held.bytes;
-            let entries = Self::build_reach_batch(base, start_at, &runs);
-            let mapped = crate::um::show_image_pages_batch(&entries);
-            if let Err(keep_indices) = mapped {
+        let mut at = paged.offset(held.bytes, want);
+        if let [run] = runs.as_slice() {
+            if !crate::um::show_image_pages(
+                run.memory as u32, run.offset, run.size as usize, (base + at) as usize, run.window == 0,
+            ) {
+                noted(&PAGED[3], 1);
+                kept_after_failed_mapping(base + at, runs);
+                return None;
+            }
+        } else {
+            let entries = Self::build_reach_batch(base, at, &runs);
+            if let Err(keep_indices) = crate::um::show_image_pages_batch(&entries) {
                 noted(&PAGED[3], 1);
                 let (keep_runs, release_runs) = Self::split_failed_reach_runs(runs, &keep_indices);
                 if !keep_runs.is_empty() {
-                    kept_after_failed_mapping(base + start_at, keep_runs);
+                    kept_after_failed_mapping(base + at, keep_runs);
                 }
                 drop(release_runs);
                 return None;
             }
-            for mut run in runs {
-                let at = held.bytes;
-                run.mark_dirty();
-                let size = run.size;
-                let mut zeroed = 0;
-                if !run.unknown().is_empty() {
-                    let zero_base = if run.window != 0 { run.window } else { (base + at) as usize };
-                    for &(offset, bytes) in run.unknown() {
-                        unsafe {
-                            std::ptr::write_bytes(
-                                (zero_base + offset as usize) as *mut u8,
-                                0,
-                                bytes as usize,
-                            )
-                        };
-                        zeroed += bytes;
-                    }
-                }
-                noted(&ZERO[0], size);
-                noted(&ZERO[1], zeroed);
-                if let Some((prev_at, prev_run)) = held.runs.last_mut()
-                    && *prev_at + prev_run.size == at
-                    && prev_run.can_merge_with(&run)
-                {
-                    prev_run.merge_adjacent(run);
-                } else {
-                    held.runs.push((at, run));
-                }
-                paged.set_bytes(&mut held, at + size);
-            }
-        } else {
-            for mut run in runs {
-                let at = held.bytes;
-                run.mark_dirty();
-                let cpu_map = run.window == 0;
-                let mapped = crate::um::show_image_pages(
-                    run.memory as u32,
-                    run.offset,
-                    run.size as usize,
-                    (base + at) as usize,
-                    cpu_map,
-                );
-                if !mapped {
-                    noted(&PAGED[3], 1);
-                    kept_after_failed_mapping(base + at, [run]);
-                    return None;
-                }
-                let size = run.size;
-                let mut zeroed = 0;
-                if !run.unknown().is_empty() {
-                    let zero_base = if run.window != 0 { run.window } else { (base + at) as usize };
-                    for &(offset, bytes) in run.unknown() {
-                        unsafe {
-                            std::ptr::write_bytes(
-                                (zero_base + offset as usize) as *mut u8,
-                                0,
-                                bytes as usize,
-                            )
-                        };
-                        zeroed += bytes;
-                    }
-                }
-                noted(&ZERO[0], size);
-                noted(&ZERO[1], zeroed);
-                if let Some((prev_at, prev_run)) = held.runs.last_mut()
-                    && *prev_at + prev_run.size == at
-                    && prev_run.can_merge_with(&run)
-                {
-                    prev_run.merge_adjacent(run);
-                } else {
-                    held.runs.push((at, run));
-                }
-                paged.set_bytes(&mut held, at + size);
-            }
         }
+        for mut run in runs {
+            run.mark_dirty();
+            let size = run.size;
+            let zero_base = if run.window != 0 { run.window } else { (base + at) as usize };
+            let mut zeroed = 0;
+            for &(offset, bytes) in run.unknown() {
+                unsafe { std::ptr::write_bytes((zero_base + offset as usize) as *mut u8, 0, bytes as usize) };
+                zeroed += bytes;
+            }
+            noted(&ZERO[0], size);
+            noted(&ZERO[1], zeroed);
+            if let Some((prev_at, prev_run)) = held.runs.last_mut()
+                && *prev_at + prev_run.size == at
+                && prev_run.can_merge_with(&run)
+            {
+                prev_run.merge_adjacent(run);
+            } else {
+                held.runs.push((at, run));
+            }
+            at += size;
+        }
+        if paged.suffix {
+            held.runs.sort_unstable_by_key(|(from, _)| *from);
+        }
+        paged.set_bytes(&mut held, want);
         let newly_mask = mip_range_mask(mip, to);
         if stash_uncovered {
             held.uncovered_pending |= newly_mask;
@@ -2218,12 +2207,14 @@ impl NativeImage {
             held.ticket += 1;
             return None;
         }
-        let at = paged.space.address + want;
+        let lo = paged.offset(want, held.bytes);
+        let at = paged.space.address + lo;
         let bytes = held.bytes - want;
+        let hi = lo + bytes;
         for &(from, ref run) in &held.runs {
-            if run.window == 0 && from + run.size > want {
-                let slice_from = from.max(want);
-                let slice_len = from + run.size - slice_from;
+            if run.window == 0 && from < hi && from + run.size > lo {
+                let slice_from = from.max(lo);
+                let slice_len = (from + run.size).min(hi) - slice_from;
                 unsafe {
                     std::ptr::write_bytes(
                         (paged.space.address + slice_from) as *mut u8,
@@ -2249,26 +2240,24 @@ impl NativeImage {
         });
         let mut gone = Vec::new();
         for (from, mut run) in std::mem::take(&mut held.runs) {
-            if from >= want {
-                if run.window != 0 {
-                    unsafe { std::ptr::write_bytes(run.window as *mut u8, 0, run.size as usize) };
-                    noted(&ZERO[2], run.size);
-                }
-                run.zeroed();
-                gone.push(run);
+            if from >= hi || from + run.size <= lo {
+                held.runs.push((from, run));
                 continue;
             }
-            if from + run.size > want
-                && let Some(mut rest) = run.split(want - from)
-            {
-                if rest.window != 0 {
-                    unsafe { std::ptr::write_bytes(rest.window as *mut u8, 0, rest.size as usize) };
-                    noted(&ZERO[2], rest.size);
-                }
-                rest.zeroed();
-                gone.push(rest);
+            if from < lo {
+                let rest = run.split(lo - from).unwrap();
+                held.runs.push((from, run));
+                run = rest;
+            } else if from + run.size > hi {
+                let rest = run.split(hi - from).unwrap();
+                held.runs.push((hi, rest));
             }
-            held.runs.push((from, run));
+            if run.window != 0 {
+                unsafe { std::ptr::write_bytes(run.window as *mut u8, 0, run.size as usize) };
+                noted(&ZERO[2], run.size);
+            }
+            run.zeroed();
+            gone.push(run);
         }
         paged.set_bytes(&mut held, want);
         held.uncovered_pending &= !mip_range_mask(0, mip);
@@ -2661,7 +2650,7 @@ impl Drop for NativeImage {
             let mut held = paged.held();
             let runs = std::mem::take(&mut held.runs);
             let hidden = held.bytes == 0
-                || crate::um::hide_image_pages(paged.space.address as usize, held.bytes as usize);
+                || crate::um::hide_image_pages((paged.space.address + paged.offset(0, held.bytes)) as usize, held.bytes as usize);
             self.note_destroyed(
                 paged.space.address,
                 paged.space.size,

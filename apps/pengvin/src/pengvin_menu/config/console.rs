@@ -122,6 +122,8 @@ bindings! { s;
         draft::set_frame_gen_mode, s.display.frame_generation_frames.get() as i32 - 2;
     SID_REFRESH_SLOTS, shared::REFRESH_SLOTS, super::refresh_slots() =>
         draft::set_refresh_slots, s.display.refresh_slots;
+    SID_XEFG_ASYNC, shared::XEFG_ASYNC, super::xefg_async() =>
+        draft::set_xefg_async, s.display.xefg_async;
     SID_FRAME_START, shared::FRAME_START, shared::frame_start_of(super::frame_start()) =>
         draft::set_frame_start, s.display.frame_start as i32;
     SID_TAA, shared::ANTI_ALIASING, AntiAliasing::ALL[super::taa_mode() as usize] =>

@@ -1460,6 +1460,24 @@ mod tests {
             S_OK
         );
         assert!(!clock.is_null());
+        let mut clock2 = ptr::null_mut();
+        assert_eq!(
+            (scalls.GetService)(stream, &IID_IAUDIO_CLOCK2, &mut clock2),
+            S_OK
+        );
+        assert!(!clock2.is_null());
+        // SAFETY: `clock2` is a live `IAudioClock2` returned by `GetService`.
+        unsafe {
+            let c2 = clock2.cast::<super::IAudioClock2>();
+            let mut dev_pos = u64::MAX;
+            let mut qpc = 0u64;
+            assert_eq!(
+                ((*c2).vtable.GetDevicePosition)(c2, &mut dev_pos, &mut qpc),
+                S_OK
+            );
+            assert!(qpc > 0);
+            assert_eq!(((*c2).vtable.Release)(c2), 0);
+        }
         assert_eq!((scalls.Reset)(stream), SPTLAUDCLNT_E_STREAM_NOT_STOPPED);
         assert_eq!((scalls.Stop)(stream), S_OK);
         assert_eq!((scalls.Reset)(stream), S_OK);

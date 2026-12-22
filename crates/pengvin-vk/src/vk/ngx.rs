@@ -779,7 +779,7 @@ impl Device {
         let feature_id = desc.configure(&params.map());
         let mut handle = null_mut();
         check("CreateFeature1", unsafe {
-            (self.api.create)(self.device, cmd, feature_id, params.raw, &mut handle)
+            (self.api.create)(self.device, super::tape::driver(cmd), feature_id, params.raw, &mut handle)
         })?;
         Ok(Feature {
             device: self,
@@ -881,7 +881,7 @@ impl Feature {
         p.set_u32(c"DLSS.Render.Subrect.Dimensions.Width", frame.render[0]);
         p.set_u32(c"DLSS.Render.Subrect.Dimensions.Height", frame.render[1]);
         check("EvaluateFeature", unsafe {
-            (self.device.api.evaluate)(cmd, self.handle, self.params.raw, null())
+            (self.device.api.evaluate)(super::tape::driver(cmd), self.handle, self.params.raw, null())
         })
     }
 }

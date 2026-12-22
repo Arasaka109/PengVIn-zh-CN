@@ -166,6 +166,7 @@ menu_text! {
     H_DIS_FSR3_2X_ONLY = 0x5056_070b, c"This provider adds one frame per rendered frame.";
     H_DIS_UPS_OFF = 0x5056_070c, c"Requires upscaling.";
     H_DIS_NEED_FSR4 = 0x5056_0718, c"Requires AMD FSR 4.";
+    H_DIS_NEED_XEFG = 0x5056_0719, c"Requires Intel XeFG.";
     H_DIS_FRAME_GEN = 0x5056_070f, c"Choose FSR, DLSS or XeSS upscaling.";
     H_DIS_UPS_ACTIVE_AA = 0x5056_070d, c"Controlled by the upscaler.";
     H_DIS_RT_NOT_LOADED = 0x5056_0710, c"Requires Load Ray Tracing in the PengVIn launcher.";
@@ -235,6 +236,7 @@ fn own_text(hash: u32) -> Option<&'static [u8]> {
         save_names::TEXT | save_names::SAVE_TITLE | save_names::SAVE_DESC => save_names::text(hash),
         mods::H_MOD_HOTKEY_TITLE_BASE => mods::mod_hotkey_title_bytes(hash),
         mods::H_MOD_TEXT_BASE => mods::mod_text_bytes(hash),
+        pengvin_runtime::phone::LABEL_BASE => pengvin_runtime::phone::label(hash),
         0x5056_0000 => gameplay_fov::text(hash).map(|text| intern(&text)).or_else(|| built_in(hash)),
         _ => graphics_text(hash),
     }

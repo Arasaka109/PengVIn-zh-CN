@@ -253,6 +253,45 @@ pub(crate) fn console_linear_layout(desc: &ResourceDesc) -> Option<ConsoleLinear
     })
 }
 
+/// The phone camera's photo target, when the title would read its rows wrong: the layout to copy it
+/// into title memory with, rows packed (`width` texels apart) instead of at the console's linear pitch.
+///
+/// The target is 536 texels tall and as wide as the output's shape makes it: 960 at 16:9, 864 at
+/// 16:10. The title's JPEG encoder reads it straight from the target's memory with rows packed. On
+/// the console the photo is always 960 wide, whose 3840-byte rows are already the linear pitch, so
+/// the two never differ there. At 864 the pitch is 896 texels (3584 bytes), so the encoder read the
+/// rows 3456 bytes apart and saved photos came out as diagonal streaks.
+///
+/// The photo: a single-level, single-sample linear 2D RGBA8 (format 28) render target 536 tall, a
+/// multiple of 8 wide within 704..=1920 (4:3 to 32:9). `None` for every other texture, and for a
+/// photo whose rows are packed already.
+pub(crate) fn phone_photo_packed_layout(desc: &ResourceDesc) -> Option<ConsoleLinearLayout> {
+    let photo = desc.dimension == TEXTURE_2D
+        && desc.format == 28
+        && desc.height == 536
+        && desc.mip_levels <= 1
+        && desc.depth_or_array_size <= 1
+        && desc.flags & 0x1 != 0
+        && desc.width.is_multiple_of(8)
+        && (704..=1920).contains(&desc.width);
+    if !photo {
+        return None;
+    }
+    let layout = console_linear_layout(desc)?;
+    if layout.pitch_texels == layout.width {
+        return None;
+    }
+    let row_bytes = u64::from(layout.width) * u64::from(layout.element_bytes);
+    let bytes = row_bytes.checked_mul(u64::from(layout.height))?;
+    Some(ConsoleLinearLayout {
+        pitch_texels: layout.width,
+        pitch_bytes: row_bytes,
+        copy_bytes: bytes,
+        buffer_bytes: bytes,
+        ..layout
+    })
+}
+
 pub(crate) fn console_linear_row_pitch(desc: &ResourceDesc) -> Option<u64> {
     // A storage view may be the CPU's linear volume. Its rows must reach the
     // shader in source order. The 2D readback path does not handle depth slices.
@@ -1301,6 +1340,67 @@ mod tests {
             mip_levels: mips,
             layout: 0,
             ..buffer(0)
+        }
+    }
+
+    /// A single-level linear 2D render target, as the phone camera makes its photo.
+    fn photo_target(width: u64, height: u32, format: u32) -> ResourceDesc {
+        ResourceDesc {
+            layout: 0x100,
+            flags: 0x1,
+            depth_or_array_size: 1,
+            ..texture(width, height, format, 1)
+        }
+    }
+
+    #[test]
+    fn non_packed_phone_photos_go_to_title_memory_packed() {
+        let cases = [
+            ("4:3", 712u64, 768u32),
+            ("16:10", 864, 896),
+            ("21:9", 1272, 1280),
+            ("32:9", 1912, 1920),
+        ];
+        for (name, width, linear_pitch) in cases {
+            let d = photo_target(width, 536, 28);
+            let linear = console_linear_layout(&d).expect("a linear target");
+            assert_eq!(
+                (linear.pitch_texels, linear.pitch_bytes),
+                (linear_pitch, u64::from(linear_pitch) * 4),
+                "{name}"
+            );
+            let packed = phone_photo_packed_layout(&d).expect("a packed photo layout");
+            let row_bytes = width * 4;
+            let total = row_bytes * 536;
+            assert_eq!(
+                (packed.width, packed.height, packed.pitch_texels, packed.pitch_bytes),
+                (width as u32, 536, width as u32, row_bytes),
+                "{name}"
+            );
+            assert_eq!((packed.copy_bytes, packed.buffer_bytes), (total, total), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_16_9_photo_and_other_targets_keep_their_place() {
+        let d = photo_target(864, 536, 28);
+        let cases = [
+            ("16:9 already packed", photo_target(960, 536, 28)),
+            ("64-aligned wide already packed", photo_target(1280, 536, 28)),
+            ("wrong height", photo_target(864, 540, 28)),
+            ("wrong format", photo_target(864, 536, 87)),
+            ("below 4:3 range", photo_target(696, 536, 28)),
+            ("above 32:9 range", photo_target(1928, 536, 28)),
+            ("not multiple of 8", photo_target(860, 536, 28)),
+            ("not a render target", ResourceDesc { flags: 0, ..d }),
+            ("depth-stencil flag", ResourceDesc { flags: 0x3, ..d }),
+            ("multi-mip", ResourceDesc { mip_levels: 2, ..d }),
+            ("multisampled", ResourceDesc { sample_count: 2, ..d }),
+            ("array", ResourceDesc { depth_or_array_size: 2, ..d }),
+            ("tiled layout", ResourceDesc { layout: 0, ..d }),
+        ];
+        for (name, other) in cases {
+            assert_eq!(phone_photo_packed_layout(&other), None, "{name}");
         }
     }
 

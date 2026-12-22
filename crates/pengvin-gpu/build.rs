@@ -69,7 +69,7 @@ fn float_modes(stage: &str, ftz: Option<bool>) -> FloatModes {
     }
 }
 
-fn module(bytes: &[u8], modes: &FloatModes, strip_radv: bool) -> Vec<u8> {
+fn module(bytes: &[u8], modes: &FloatModes, strip_custom: bool) -> Vec<u8> {
     let (chunks, tail) = bytes.as_chunks::<4>();
     assert!(tail.is_empty());
     let words: Vec<_> = chunks.iter().copied().map(u32::from_le_bytes).collect();
@@ -78,7 +78,7 @@ fn module(bytes: &[u8], modes: &FloatModes, strip_radv: bool) -> Vec<u8> {
     let mut capabilities = BTreeSet::new();
     let mut declared = BTreeSet::new();
     let mut glsl = None;
-    let mut radv = BTreeSet::new();
+    let mut custom = BTreeSet::new();
     let mut void = None;
     let mut uint = None;
     let mut wide = BTreeSet::new();
@@ -101,14 +101,14 @@ fn module(bytes: &[u8], modes: &FloatModes, strip_radv: bool) -> Vec<u8> {
                 let name = import.split(|&b| b == 0).next().unwrap();
                 match name {
                     b"GLSL.std.450" => glsl = Some(args[0]),
-                    b"RADV.raw_desc" | b"RADV.alu" if strip_radv => {
-                        radv.insert(args[0]);
+                    b"RADV.raw_desc" | b"RADV.alu" | b"NVK.pengvin.1" if strip_custom => {
+                        custom.insert(args[0]);
                         continue;
                     }
                     _ => {}
                 }
             }
-            EXT_INST if radv.contains(&args[2]) => {
+            EXT_INST if custom.contains(&args[2]) => {
                 if Some(args[0]) != void {
                     module.extend([3 << 16 | UNDEF, args[0], args[1]]);
                 }
@@ -129,7 +129,7 @@ fn module(bytes: &[u8], modes: &FloatModes, strip_radv: bool) -> Vec<u8> {
             EXECUTION_MODE if args.len() == 3 => {
                 declared.insert((args[1], args[2]));
             }
-            TYPE_VECTOR if strip_radv && Some(args[1]) == uint && args[2] == 8 => {
+            TYPE_VECTOR if strip_custom && Some(args[1]) == uint && args[2] == 8 => {
                 wide.insert(args[0]);
                 let length = module[3];
                 module[3] += 1;
@@ -225,10 +225,37 @@ macro_rules! programs {
     }};
 }
 
+fn sm120() {
+    use std::process::Command;
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    println!("cargo:rerun-if-changed=sm120.py");
+    let available = Command::new("ptxas").arg("--version").output().is_ok_and(|o| o.status.success());
+    for (name, transmission) in [("gather", false), ("transmission", true)] {
+        let native = out.join(format!("{name}.sm120"));
+        std::fs::write(&native, []).unwrap();
+        if !available {
+            continue;
+        }
+        let input = out.join(format!("{name}.input"));
+        let mut glsl = Command::new("glslangValidator");
+        glsl.args(["-V", "-Os", "--target-env", "vulkan1.2", "-DREBASED", "-DSM120"]);
+        if transmission {
+            glsl.arg("-DFINAL_GATHER_TRANSMISSION");
+        }
+        let built = glsl.args(["src/d3d12x/final_gather.comp", "-o"]).arg(&input).status().is_ok_and(|s| s.success())
+            && Command::new("python3").args(["-I", "-B", "sm120.py"]).arg(&input).status().is_ok_and(|s| s.success());
+        if !built {
+            std::fs::write(native, []).unwrap();
+            println!("cargo:warning={name} could not be assembled for sm120, using Vulkan SPIR-V");
+        }
+    }
+}
+
 fn builtins(jobs: &mut Vec<Job<'static>>) {
     println!("cargo:rerun-if-changed=src/host_rt/prep.rs");
     println!("cargo:rerun-if-changed=src/d3d12x/kernels/programs.rs");
     println!("cargo:rerun-if-changed=src/d3d12x/records.glsl");
+    println!("cargo:rerun-if-changed=src/d3d12x/queued.glsl");
     jobs.extend(include!("src/host_rt/prep.rs"));
     jobs.extend(include!("src/d3d12x/kernels/programs.rs"));
     const RESOLVE: &str = "src/rt_shadow_composite/resolve.comp";
@@ -280,11 +307,17 @@ macro_rules! shaders {
     })*) => {
         fn main() {
             println!("cargo:rerun-if-changed=build.rs");
+            sm120();
             let mut jobs = Vec::new();
             builtins(&mut jobs);
             println!("cargo:rerun-if-changed=src/d3d12x/native/registry.rs");
             println!("cargo:rerun-if-changed=src/d3d12x/mesh_buffers.glsl");
             println!("cargo:rerun-if-changed=src/d3d12x/turns.glsl");
+            println!("cargo:rerun-if-changed=src/d3d12x/buffer_format.glsl");
+            println!("cargo:rerun-if-changed=src/d3d12x/probe_trace.glsl");
+            println!("cargo:rerun-if-changed=src/d3d12x/indexed_buffers.glsl");
+            println!("cargo:rerun-if-changed=src/d3d12x/indexed_math.glsl");
+            println!("cargo:rerun-if-changed=src/d3d12x/indexed_irradiance.glsl");
             println!("cargo:rerun-if-changed=src/d3d12x/typed_buffer_gfx12.glsl");
             println!("cargo:rerun-if-changed=src/d3d12x/texture_gfx12.glsl");
             let mut modules = BTreeSet::new();

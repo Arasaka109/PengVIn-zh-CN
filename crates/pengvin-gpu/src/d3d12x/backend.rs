@@ -136,7 +136,7 @@ impl Drop for CompilePermit {
     }
 }
 
-const SHARED_PUSH_RANGE_BYTES: u32 = 256;
+pub(super) const SHARED_PUSH_RANGE_BYTES: u32 = 256;
 
 pub(crate) const TITLE_ADDRESS: u32 = 0x0000_0008;
 
@@ -498,7 +498,7 @@ fn make_backend(why: &mut String) -> Option<VkBackend> {
             return None;
         }
     };
-    let Some(shader_target) = host.shader_target() else {
+    let Some(mut shader_target) = host.shader_target() else {
         tracing::error!("{}: {}", ctx.device_name, crate::vk::host::Refusal::NoTarget);
         return None;
     };
@@ -518,6 +518,8 @@ fn make_backend(why: &mut String) -> Option<VkBackend> {
             return None;
         }
     };
+    shader_target.texel_windows = matches!(&descriptors,
+        crate::d3d12x::descriptors::DescriptorBackend::Indexed(indexed) if indexed.texel_windows());
     let set_layouts = descriptors.set_layouts();
 
     let push_range = VkPushConstantRange {
@@ -562,6 +564,8 @@ fn make_backend(why: &mut String) -> Option<VkBackend> {
         descriptor_buffer = ctx.descriptors().is_supported(),
         mesh_shader = fns.cmd_draw_mesh_tasks_ext.is_some(),
         mesh_via_compute = shader_target.mesh_via_compute,
+        nvk_ir = shader_target.nvk_ir,
+        texel_windows = shader_target.texel_windows,
         module_identifiers = ctx.module_identifier_fn().is_some(),
         ?host_gfx,
         shader_target = crate::vk::host::describe_target(&shader_target),
@@ -945,6 +949,7 @@ impl VkBackend {
             flags: VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT,
             pInheritanceInfo: std::ptr::null(),
         };
+        crate::vk::tape::open(cmd);
         let res = unsafe { (self.ctx.dev.begin_command_buffer)(cmd, &info) };
         if res != VK_SUCCESS {
             return Err(res);
@@ -1469,6 +1474,11 @@ impl VkBackend {
         if res == VK_SUCCESS { Ok(()) } else { Err(res) }
     }
 
+    pub(crate) fn keeps_buffer_scopes(&self) -> bool {
+        let host = self.ctx.host();
+        host.gfx11_0() || host.generation() == Some(pengvin_shader::HostGfx::Gfx10_3)
+    }
+
     pub(crate) fn rdna1(&self) -> bool {
         self.shader_target.gfx == pengvin_shader::HostGfx::Gfx10_1
     }
@@ -1480,8 +1490,12 @@ impl VkBackend {
     pub(crate) fn mesh_scratch(&self) -> Option<&crate::vk::VkBufferAlloc> {
         use crate::vk::ffi::{VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT};
         self.mesh_scratch.get_or_init(|| {
+            let mut usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+            if self.shader_target.nvk_ir {
+                usage |= crate::vk::ffi::VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
+            }
             for &mib in mesh_stream_mib(self.ctx.local_vram_mib()) {
-                if let Ok(alloc) = self.ctx.create_buffer(mib << 20, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, true) {
+                if let Ok(alloc) = self.ctx.create_buffer(mib << 20, usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, true) {
                     return Some(alloc);
                 }
             }
@@ -1530,7 +1544,11 @@ impl VkBackend {
     pub(crate) fn shader_object_subgroups(&self, stage_bit: u32, wave64: bool) -> StageSubgroups {
         let required_size = self.subgroup_size_for_stage(stage_bit, wave64);
         let stage_flags = if stage_bit == VK_SHADER_STAGE_COMPUTE_BIT {
-            compute_stage_flags(self.ctx.subgroups.full, required_size.is_some(), self.shader_target.wave64)
+            compute_stage_flags(
+                self.ctx.subgroups.full,
+                required_size.is_some() || self.ctx.subgroups.fixed(32),
+                self.shader_target.wave64,
+            )
         } else {
             0
         };
@@ -1815,88 +1833,71 @@ impl VkBackend {
         Some(pair)
     }
 
+    fn bind_native_image(
+        &self,
+        desc: &crate::resource::ResourceDesc,
+        img_desc: crate::vk::NativeImageDesc,
+        place: Option<(u64, u64)>,
+    ) -> Result<(Arc<crate::vk::NativeImage>, &'static str), &'static str> {
+        use crate::vk::{NativeImage, VkError};
+        let (va, room) = bound_image_placement(self.ctx.host().provider, place)?;
+        if !crate::um::mapped(va as usize, room as usize) {
+            return Err("unmapped");
+        }
+        if crate::resource::phone_photo_packed_layout(desc).is_some() {
+            return Err("held_phone_photo");
+        }
+        let (memory, offset, kind) = crate::um::identity_memory_at(va, room).ok_or("no_identity")?;
+        if let Some(pitch) = crate::resource::console_linear_row_pitch(desc) {
+            return NativeImage::create_bound_linear(self.ctx, img_desc, memory, offset, room, kind, pitch)
+                .map(|image| (Arc::new(image), "bound_linear"))
+                .map_err(|why| {
+                    linear_refused(va, desc, &why);
+                    if img_desc.image_type == crate::vk::ffi::VK_IMAGE_TYPE_3D {
+                        "held_linear_volume"
+                    } else {
+                        "held_linear_target"
+                    }
+                });
+        }
+        NativeImage::create_bound(self.ctx, img_desc, memory, offset, room, kind)
+            .map(|image| (Arc::new(image), "bound"))
+            .map_err(|why| {
+                tracing::debug!(%why, va = format_args!("{va:#x}"), "target kept apart from title memory");
+                match why {
+                    VkError::Unsupported(why) if why.contains("aligned") => "bound_fit_err",
+                    VkError::Unsupported(_) => "bound_unsupported",
+                    _ => "bound_vk_err",
+                }
+            })
+    }
+
     fn create_native_image_placed(
         &self,
         desc: &crate::resource::ResourceDesc,
         place: Option<(u64, u64)>,
         by_level: bool,
-    ) -> Option<(std::sync::Arc<crate::vk::NativeImage>, &'static str)> {
+    ) -> Option<(Arc<crate::vk::NativeImage>, &'static str)> {
         let img_desc = Self::native_image_desc(desc)?;
-        let held = |reason| {
-            crate::vk::NativeImage::create_held(self.ctx, img_desc, by_level)
-                .ok()
-                .map(|image| (std::sync::Arc::new(image), reason))
-        };
-        if targets_on_card::kept_off_title_address(desc) {
-            return held("held_for_the_card");
-        }
-        let reason = match bound_image_placement(self.ctx.host().provider, place) {
-            Err(why) => {
-                if let Some((va, room, layout)) =
-                    console_linear_readback_target(self.ctx.host().provider, place, desc)
-                {
-                    let image = std::sync::Arc::new(
-                        crate::vk::NativeImage::create_held(self.ctx, img_desc, by_level).ok()?,
-                    );
-                    match crate::d3d12x::readback::register(&image, va, room, desc, layout) {
-                        Ok(()) => return Some((image, "held_readback")),
-                        Err(err_why) => {
-                            tracing::error!(
-                                va = format_args!("{va:#x}"),
-                                room,
-                                width = desc.width,
-                                height = desc.height,
-                                format = desc.format,
-                                flags = format_args!("{:#x}", desc.flags),
-                                why = err_why,
-                                "a console-linear target could not register for readback on this host (#853)"
-                            );
-                            return Some((image, why));
-                        }
-                    }
-                }
-                why
-            }
-            Ok((va, room)) => {
-                if !crate::um::mapped(va as usize, room as usize) {
-                    "unmapped"
-                } else if let Some((memory, offset, kind)) = crate::um::identity_memory_at(va, room) {
-                    // The CPU reads linear targets and writes linear volumes at this address.
-                    if let Some(pitch) = crate::resource::console_linear_row_pitch(desc) {
-                        match crate::vk::NativeImage::create_bound_linear(self.ctx, img_desc, memory, offset, room, kind, pitch) {
-                            Ok(image) => return Some((std::sync::Arc::new(image), "bound_linear")),
-                            Err(why) => {
-                                linear_refused(va, desc, &why);
-                                // An optimal image bound here would misread the title's linear rows.
-                                // The title writes these volumes on the CPU and reads them on the GPU.
-                                // This upload does not copy GPU writes back to title memory.
-                                if img_desc.image_type == crate::vk::ffi::VK_IMAGE_TYPE_3D {
-                                    return held("held_linear_volume");
-                                }
-                            }
-                        }
-                    }
-                    match crate::vk::NativeImage::create_bound(self.ctx, img_desc, memory, offset, room, kind) {
-                        Ok(image) => return Some((std::sync::Arc::new(image), "bound")),
-                        Err(crate::vk::VkError::Unsupported(why)) => {
-                            tracing::debug!(%why, va = format_args!("{va:#x}"), "target kept apart from title memory");
-                            if why.contains("aligned") {
-                                "bound_fit_err"
-                            } else {
-                                "bound_unsupported"
-                            }
-                        }
-                        Err(why) => {
-                            tracing::debug!(%why, va = format_args!("{va:#x}"), "target kept apart from title memory");
-                            "bound_vk_err"
-                        }
-                    }
-                } else {
-                    "no_identity"
-                }
+        let private_depth = matches!(self.ctx.host().shader_facts.nvk_shader_version, 6 | 7)
+            && desc.flags & 2 != 0
+            && img_desc.image_type == crate::vk::ffi::VK_IMAGE_TYPE_2D
+            && img_desc.array_layers == 1
+            && img_desc.mip_levels == 1
+            && img_desc.samples == 1
+            && u64::from(img_desc.width) * u64::from(img_desc.height) >= 512 * 512
+            && crate::resource::console_linear_row_pitch(desc).is_none();
+        let reason = if private_depth || targets_on_card::kept_off_title_address(desc) {
+            "held_for_the_card"
+        } else {
+            match self.bind_native_image(desc, img_desc, place) {
+                Ok(bound) => return Some(bound),
+                Err(why) => why,
             }
         };
-        held(reason)
+        let image = Arc::new(crate::vk::NativeImage::create_held(self.ctx, img_desc, by_level).ok()?);
+        let reason = register_linear_target(&image, place, desc, reason);
+        Some((image, reason))
     }
 
     /// Aliases an existing shared `kind 7` allocation for placed resources whose `create_bound` fell back (HTILE/metadata size).
@@ -1904,11 +1905,12 @@ impl VkBackend {
         &self,
         desc: &crate::resource::ResourceDesc,
         allocation: crate::vk::memory::ImageMemory,
+        place: Option<(u64, u64)>,
     ) -> Option<std::sync::Arc<crate::vk::NativeImage>> {
         let img_desc = Self::native_image_desc(desc)?;
-        crate::vk::NativeImage::create_aliased_from(self.ctx, img_desc, allocation)
-            .ok()
-            .map(std::sync::Arc::new)
+        let image = Arc::new(crate::vk::NativeImage::create_aliased_from(self.ctx, img_desc, allocation).ok()?);
+        register_linear_target(&image, place, desc, "aliased");
+        Some(image)
     }
 
     pub(crate) fn create_native_image_aliased_min(
@@ -1918,27 +1920,9 @@ impl VkBackend {
         sibling_descs: &[crate::resource::ResourceDesc],
     ) -> Option<(std::sync::Arc<crate::vk::NativeImage>, &'static str)> {
         let img_desc = Self::native_image_desc(desc)?;
-        let reason = match bound_image_placement(self.ctx.host().provider, place) {
+        let reason = match self.bind_native_image(desc, img_desc, place) {
+            Ok(bound) => return Some(bound),
             Err(why) => why,
-            Ok((va, room)) => {
-                if !crate::um::mapped(va as usize, room as usize) {
-                    "unmapped"
-                } else if let Some((memory, offset, kind)) = crate::um::identity_memory_at(va, room) {
-                    match crate::vk::NativeImage::create_bound(self.ctx, img_desc, memory, offset, room, kind) {
-                        Ok(image) => return Some((std::sync::Arc::new(image), "bound")),
-                        Err(crate::vk::VkError::Unsupported(why)) => {
-                            tracing::debug!(%why, va = format_args!("{va:#x}"), "target kept apart from title memory");
-                            if why.contains("aligned") { "bound_fit_err" } else { "bound_unsupported" }
-                        }
-                        Err(why) => {
-                            tracing::debug!(%why, va = format_args!("{va:#x}"), "target kept apart from title memory");
-                            "bound_vk_err"
-                        }
-                    }
-                } else {
-                    "no_identity"
-                }
-            }
         };
         let mut min_size = 0u64;
         let mut min_align = 0u64;
@@ -1961,25 +1945,7 @@ impl VkBackend {
         )
         .ok()
         .map(std::sync::Arc::new)?;
-        if let Some((va, room, layout)) =
-            console_linear_readback_target(self.ctx.host().provider, place, desc)
-        {
-            match crate::d3d12x::readback::register(&image, va, room, desc, layout) {
-                Ok(()) => return Some((image, "held_readback")),
-                Err(err_why) => {
-                    tracing::error!(
-                        va = format_args!("{va:#x}"),
-                        room,
-                        width = desc.width,
-                        height = desc.height,
-                        format = desc.format,
-                        flags = format_args!("{:#x}", desc.flags),
-                        why = err_why,
-                        "an aliased console-linear target could not register for readback on this host (#853)"
-                    );
-                }
-            }
-        }
+        let reason = register_linear_target(&image, place, desc, reason);
         Some((image, reason))
     }
 
@@ -2137,6 +2103,12 @@ impl<'a> Recipe<'a> {
         if let Program::Native(module) = self.program {
             return Ok(module.compile(options));
         }
+        if options.target.recodes() {
+            match pengvin_shader::recode::recode(self.source(), options) {
+                Ok(module) => return Ok(module),
+                Err(why) => tracing::debug!(program = format_args!("{:08x}", self.id), stage = ?self.stage, %why, "translated instead of recoded"),
+            }
+        }
         pengvin_shader::spirv::translate_variant(self.source(), options, previous).map_err(|e| e.to_string())
     }
 }
@@ -2257,10 +2229,13 @@ pub(crate) fn shader_target() -> pengvin_shader::Target {
             ..pengvin_shader::Target::default()
         },
     };
+    let recode = target.recode && crate::settings::settings().recoded_shaders;
     let target = pengvin_shader::Target {
         gfx11_native_buffers: crate::d3d12x::card_formats::gfx11_native(),
         fast_shaders: crate::settings::settings().fast_shaders == Some(true),
         automatic_shaders: crate::settings::settings().fast_shaders.is_none(),
+        recode,
+        card_formats: recode,
         rdna1_box_unroll: crate::settings::settings().rdna1_box_unroll,
         rdna1_box_keys: crate::settings::settings().rdna1_box_keys,
         rdna1_compact_streams: crate::settings::settings().rdna1_compact_streams,
@@ -2774,17 +2749,41 @@ mod mesh_stream_tests {
     }
 }
 
-fn console_linear_readback_target(
-    provider: crate::vk::host::ProviderFacts,
+fn linear_readback(
     place: Option<(u64, u64)>,
     desc: &crate::resource::ResourceDesc,
-) -> Option<(u64, u64, crate::resource::ConsoleLinearLayout)> {
-    if provider.shows_device_memory {
-        return None;
-    }
+    shown: impl FnOnce(u64, u64) -> bool,
+) -> Option<(u64, u64, crate::resource::ConsoleLinearLayout, bool)> {
     let (va, room) = place?;
-    let layout = crate::resource::console_linear_layout(desc)?;
-    Some((va, room, layout))
+    if let Some(layout) = crate::resource::phone_photo_packed_layout(desc) {
+        return Some((va, room, layout, shown(va, room)));
+    }
+    Some((va, room, crate::resource::console_linear_layout(desc)?, false))
+}
+
+fn register_linear_target(
+    image: &Arc<crate::vk::NativeImage>,
+    place: Option<(u64, u64)>,
+    desc: &crate::resource::ResourceDesc,
+    reason: &'static str,
+) -> &'static str {
+    let shown = |va, room| crate::um::mapped(va as usize, room as usize) && crate::um::identity_buffer_at(va, room).is_some();
+    let Some((va, room, layout, direct)) = linear_readback(place, desc, shown) else { return reason };
+    let registered = if direct {
+        super::readback::register_phone_photo(image, va, room, desc, layout)
+    } else {
+        super::readback::register(image, va, room, desc, layout)
+    };
+    match registered {
+        Ok(()) if direct => "held_phone_photo",
+        Ok(()) => "held_readback",
+        Err(why) => {
+            tracing::error!(va = format_args!("{va:#x}"), room, width = desc.width, height = desc.height,
+                format = desc.format, flags = format_args!("{:#x}", desc.flags), why,
+                "a console-linear target could not register for readback");
+            reason
+        }
+    }
 }
 
 /// Targets on card ([`crate::vk::memory::targets_on_card`]): which render targets and depth buffers went to card-only memory, and which stayed in
@@ -3193,6 +3192,30 @@ mod tests {
         assert_eq!(crate::d3d12x::sends::predicted_cs(&batches), 1);
     }
 
+    #[test]
+    fn phone_photos_that_are_not_16_9_land_with_packed_rows() {
+        let photo = |width| crate::resource::ResourceDesc {
+            dimension: crate::resource::TEXTURE_2D,
+            alignment: 0,
+            width,
+            height: 536,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 28,
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 0x100,
+            flags: 0x1,
+        };
+        let place = Some((0x2000_0000, 4 << 20));
+        for shown in [false, true] {
+            let (_, _, packed, direct) = linear_readback(place, &photo(864), |_, _| shown).unwrap();
+            assert_eq!((packed.pitch_texels, packed.pitch_bytes, direct), (864, 864 * 4, shown));
+            let (_, _, wide, direct) = linear_readback(place, &photo(960), |_, _| shown).unwrap();
+            assert_eq!((wide.pitch_texels, wide.pitch_bytes, direct), (960, 960 * 4, false));
+        }
+        assert!(linear_readback(None, &photo(864), |_, _| true).is_none());
+    }
 }
 
 /// Whether `vkCmdWriteTimestamp2` + `vkCmdCopyQueryPoolResultsToMemoryKHR` is valid on a queue

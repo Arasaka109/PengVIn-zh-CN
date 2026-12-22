@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 use std::hash::BuildHasherDefault;
 use crate::d3d12x::slot_map::FastHasher;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{OnceLock, mpsc};
 use smallvec::SmallVec;
 use pengvin_probe::Mutex;
@@ -47,8 +47,7 @@ const fn binding(kind: usize) -> Binding {
     }
 }
 
-const SLICES: u8 = 32;
-const FULL: u8 = u8::MAX;
+const FULL: u32 = u32::MAX;
 const EVERY: Duration = Duration::from_secs(1);
 const CAP: u64 = 256 << 20;
 const ROOT: u64 = 4 << 10;
@@ -75,8 +74,8 @@ pub(crate) fn sampling(ordinal: u64, pipeline: usize) -> bool {
     if slice == FULL {
         return true;
     }
-    let phase = (pipeline as u32).wrapping_mul(0x9e37_79b9) >> (32 - SLICES.ilog2());
-    (ordinal as u8).wrapping_add(phase as u8) % SLICES == slice - 1 || DEEP.active()
+    let phase = (pipeline as u32).wrapping_mul(0x9e37_79b9) >> (32 - u32::BITS.ilog2());
+    slice & 1u32.wrapping_shl((ordinal as u32).wrapping_add(phase)) != 0 || DEEP.active()
 }
 
 #[derive(Default)]
@@ -141,16 +140,16 @@ struct Lane {
 }
 
 struct Capture {
-    slice: AtomicU8,
+    slice: AtomicU32,
     lanes: [Mutex<Lane>; LANES],
 }
 
 impl Capture {
     const fn new() -> Self {
-        Self { slice: AtomicU8::new(0), lanes: [const { Mutex::new(Lane { current: None, spare: None }) }; LANES] }
+        Self { slice: AtomicU32::new(0), lanes: [const { Mutex::new(Lane { current: None, spare: None }) }; LANES] }
     }
 
-    fn slice(&self) -> u8 {
+    fn slice(&self) -> u32 {
         self.slice.load(Ordering::Acquire)
     }
 
@@ -158,7 +157,7 @@ impl Capture {
         self.slice() != 0
     }
 
-    fn open(&self, slice: u8) {
+    fn open(&self, slice: u32) {
         self.slice.store(slice, Ordering::Release);
     }
 
@@ -245,9 +244,9 @@ impl Window {
         true
     }
 
-    fn gather(&mut self, s: usize, slice: u8, given: &Given<'_>) {
+    fn gather(&mut self, s: usize, slice: u32, given: &Given<'_>) {
         for (table, offsets) in &given.tables {
-            let key = (s + STAGES * usize::from(slice), *table, offsets.id);
+            let key = (s + STAGES * slice.trailing_zeros() as usize, *table, offsets.id);
             let offsets = &offsets.words;
             if !self.seen.insert(key) {
                 continue;
@@ -303,9 +302,17 @@ pub(crate) fn deep_frame(frame: u64, chosen: bool) {
 
 struct State {
     started: Option<Instant>,
+    previous: Option<Instant>,
 }
 
-static STATE: Mutex<State> = Mutex::new(State { started: None });
+static STATE: Mutex<State> = Mutex::new(State { started: None, previous: None });
+
+fn next_slice(previous: u32, frame: Duration) -> u32 {
+    let frames = (EVERY.as_nanos() / frame.as_nanos().max(1)).clamp(1, u128::from(u32::BITS)) as u32;
+    let width = u32::BITS.div_ceil(frames);
+    let first = u32::BITS - previous.leading_zeros();
+    (FULL >> (u32::BITS - width)) << first
+}
 
 pub(crate) fn presented() {
     if !crate::um::pressed()
@@ -316,13 +323,14 @@ pub(crate) fn presented() {
     }
     let now = Instant::now();
     let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let frame = s.previous.replace(now).map_or(Duration::ZERO, |last| now.saturating_duration_since(last));
     let wanted = crate::um::pressed() || crate::d3d12x::textures::covering();
     let slice = SAMPLING.slice();
     let spread = wanted && can_spread();
-    let interrupted = (1..=SLICES).contains(&slice) && !spread;
+    let interrupted = slice != 0 && slice != FULL && !spread;
     if slice != 0 {
-        if spread && slice < SLICES {
-            SAMPLING.open(slice + 1);
+        if spread && slice.leading_zeros() != 0 {
+            SAMPLING.open(next_slice(slice, frame));
             return;
         }
         let w = SAMPLING.close();
@@ -332,7 +340,7 @@ pub(crate) fn presented() {
     }
     if wanted && (interrupted || s.started.is_none_or(|t| now.duration_since(t) >= EVERY)) {
         s.started = Some(now);
-        SAMPLING.open(if spread { 1 } else { FULL });
+        SAMPLING.open(if spread { next_slice(0, frame) } else { FULL });
     }
 }
 

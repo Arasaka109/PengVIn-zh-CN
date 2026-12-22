@@ -15,10 +15,11 @@ use super::first_use::{self, Use};
 use super::object_store::catalog::Outcome;
 use super::objects::StageInput;
 use super::pipeline::{self, Built, PipelineState, ShippedGraphics, Targets};
-use super::shipped::Shipped;
+use super::shipped::{ShaderSize, Shipped, Sources};
 use crate::vk::host::PrecompileBuckets;
 
 mod graphics;
+pub(super) mod lookahead;
 pub(super) mod smart;
 
 const STATE: &str = "precompile.state";
@@ -1076,36 +1077,42 @@ fn graphics_has_barrier(g: &super::shipped::Graphics<'_>) -> bool {
         || g.pixel.is_some_and(|(c, _)| compiler::gfx10_has_barrier(c))
 }
 
-fn estimate_graphics(db: &Shipped, k: usize) -> JobComplexity {
-    let Ok(g) = db.graphics(k) else {
-        return UNKNOWN;
-    };
-    let primitive = g.primitive.is_some();
+fn graphics_size(g: &super::shipped::Graphics<'_>) -> ShaderSize {
     let geom = g.primitive.or(g.vertex);
     let geom_len = geom.map_or(0, |(c, _)| c.len());
     let px_len = g.pixel.map_or(0, |(c, _)| c.len());
-    let geom_mult = if primitive { 5 } else { 2 };
-    let px_mult = if pixel_wave64(&g) { 4 } else { 2 };
-    let estimated_spirv_words = geom_len
-        .saturating_mul(geom_mult)
-        .saturating_add(px_len.saturating_mul(px_mult));
-    JobComplexity {
-        weight: compiler::classify_estimated(estimated_spirv_words, graphics_has_barrier(&g)),
-        estimated_spirv_words,
+    let geom_mult = if g.primitive.is_some() { 5 } else { 2 };
+    let px_mult = if pixel_wave64(g) { 4 } else { 2 };
+    ShaderSize {
+        words: geom_len.saturating_mul(geom_mult).saturating_add(px_len.saturating_mul(px_mult)),
+        barrier: graphics_has_barrier(g),
     }
+}
+
+fn compute_size(code: &[u8], wave64: bool) -> ShaderSize {
+    ShaderSize {
+        words: code.len().saturating_mul(if wave64 { 4 } else { 2 }),
+        barrier: compiler::gfx10_has_barrier(code),
+    }
+}
+
+fn estimate(size: ShaderSize) -> JobComplexity {
+    JobComplexity {
+        weight: compiler::classify_estimated(size.words, size.barrier),
+        estimated_spirv_words: size.words,
+    }
+}
+
+fn estimate_graphics(db: &Shipped, k: usize) -> JobComplexity {
+    db.graphics_size(k).map_or_else(|| db.graphics(k).map_or(UNKNOWN, |g| estimate(graphics_size(&g))), estimate)
 }
 
 fn estimate_compute(db: &Shipped, k: usize) -> JobComplexity {
-    db.compute(k).map_or(UNKNOWN, |c| estimate_cs(c.code, compute_wave64(c.packet)))
+    db.compute_size(k).map_or_else(|| db.compute(k).map_or(UNKNOWN, |c| estimate_cs(c.code, compute_wave64(c.packet))), estimate)
 }
 
 fn estimate_cs(code: &[u8], wave64: bool) -> JobComplexity {
-    let estimated_spirv_words = code.len().saturating_mul(if wave64 { 4 } else { 2 });
-    let has_barrier = compiler::gfx10_has_barrier(code);
-    JobComplexity {
-        weight: compiler::classify_estimated(estimated_spirv_words, has_barrier),
-        estimated_spirv_words,
-    }
+    estimate(compute_size(code, wave64))
 }
 
 fn classify_job(programs: &Programs, job: Job) -> JobComplexity {
@@ -1929,9 +1936,34 @@ impl Programs {
     }
 
     fn open(db: Shipped, uses: Vec<Use>) -> Result<(Self, Vec<(usize, [u8; 32])>), String> {
+        let ids = sources(&db)?;
+        Ok(Self::identified(db, uses, ids))
+    }
+
+    fn identified(db: Shipped, uses: Vec<Use>, (graphics, compute): (Sources, Sources)) -> (Self, Vec<(usize, [u8; 32])>) {
         let roots = first_use::roots();
-        let (by_source, unrooted) = entry_jobs(&db, &roots)?;
-        Ok((Self::new(db, roots, by_source, uses, first_use::origins()), unrooted))
+        let (by_source, unrooted) = jobs_by_source(graphics, compute, &roots, None);
+        (Self::new(db, roots, by_source, uses, first_use::origins()), unrooted)
+    }
+
+    fn prediction(game: &Path, uses: Vec<Use>, only_requested: bool) -> Result<Self, String> {
+        let origins = first_use::origins();
+        let wanted = only_requested.then(|| {
+            let mut native = HashSet::new();
+            for id in uses.iter().filter_map(|u| u.origin) {
+                if let first_use::Walked::Lost(base) = first_use::walk(id, &origins, |_| None::<()>, |_, _| {}) {
+                    native.insert(base);
+                }
+            }
+            native
+        });
+        if wanted.as_ref().is_some_and(HashSet::is_empty) {
+            return Ok(Self::new(Shipped::empty()?, HashMap::new(), HashMap::new(), uses, origins));
+        }
+        let (db, (graphics, compute)) = Shipped::prediction(game, prediction_sources)?;
+        let roots = first_use::roots();
+        let (by_source, _) = jobs_by_source(graphics, compute, &roots, wanted.as_ref());
+        Ok(Self::new(db, roots, by_source, uses, origins))
     }
 
     fn bare(db: Shipped) -> Self {
@@ -2659,8 +2691,22 @@ pub fn first_use_merge(game: &Path, out: &Path, inputs: &[&Path]) -> Result<Vec<
     first_use::merge_journals(inputs, &graphics, &compute, out)
 }
 
-/// Each shipped program's source hash, or why it has none.
-type Sources = Vec<Result<[u8; 32], String>>;
+fn prediction_sources(db: &Shipped) -> Result<(Sources, Sources, Vec<ShaderSize>), String> {
+    let graphics = chunked(&(0..db.graphics_count()).collect::<Vec<_>>(), |&k| match db.graphics(k) {
+        Ok(g) => (Ok(g.source()), graphics_size(&g)),
+        Err(why) => (Err(why), ShaderSize::default()),
+    })?;
+    let (graphics, mut sizes): (Sources, Vec<_>) = graphics.into_iter().unzip();
+    let compute = chunked(&(0..db.compute_count()).collect::<Vec<_>>(), |&k| match db.compute(k) {
+        Ok(c) => (Ok(c.source()), compute_size(c.code, compute_wave64(c.packet))),
+        Err(why) => (Err(why), ShaderSize::default()),
+    })?;
+    let compute = compute.into_iter().map(|(source, size)| {
+        sizes.push(size);
+        source
+    }).collect();
+    Ok((graphics, compute, sizes))
+}
 
 fn sources(db: &Shipped) -> Result<(Sources, Sources), String> {
     let graphics = chunked(&(0..db.graphics_count()).collect::<Vec<_>>(), |&k| db.graphics(k).map(|g| g.source()))?;
@@ -2669,11 +2715,16 @@ fn sources(db: &Shipped) -> Result<(Sources, Sources), String> {
 }
 
 #[allow(clippy::type_complexity)]
-fn entry_jobs(db: &Shipped, roots: &HashMap<[u8; 32], Option<u32>>) -> Result<(HashMap<[u8; 32], Job>, Vec<(usize, [u8; 32])>), String> {
-    let (graphics, compute) = sources(db)?;
+fn jobs_by_source(
+    graphics: Sources,
+    compute: Sources,
+    roots: &HashMap<[u8; 32], Option<u32>>,
+    wanted: Option<&HashSet<[u8; 32]>>,
+) -> (HashMap<[u8; 32], Job>, Vec<(usize, [u8; 32])>) {
     let (mut by_source, mut unrooted) = (HashMap::new(), Vec::new());
     for (k, source) in compute.into_iter().enumerate() {
         match source {
+            Ok(s) if wanted.is_some_and(|ids| !ids.contains(&s)) => continue,
             Ok(s) if roots.contains_key(&s) => {
                 by_source.entry(s).or_insert(Job::Compute(k, false));
             }
@@ -2682,9 +2733,11 @@ fn entry_jobs(db: &Shipped, roots: &HashMap<[u8; 32], Option<u32>>) -> Result<(H
         }
     }
     for (k, s) in graphics.into_iter().enumerate().filter_map(|(k, s)| Some((k, s.ok()?))) {
-        by_source.entry(s).or_insert(Job::Graphics(k));
+        if wanted.is_none_or(|ids| ids.contains(&s)) {
+            by_source.entry(s).or_insert(Job::Graphics(k));
+        }
     }
-    Ok((by_source, unrooted))
+    (by_source, unrooted)
 }
 
 fn replay(programs: &Programs, id: [u8; 32]) -> Result<PipelineState, String> {
@@ -2936,6 +2989,9 @@ fn reuse_groups(vk: &super::backend::VkBackend, programs: &Programs, jobs: &[Job
     let mut candidates = HashMap::<_, Vec<(Job, StageInput, u32)>>::new();
     let mut uncovered = HashSet::new();
     for (i, &job) in jobs.iter().enumerate() {
+        if i >= planned && candidates.is_empty() {
+            break;
+        }
         let Job::Compute(k, counted) = job else { continue };
         let Some(cs) = shipped_compute(programs, k) else {
             continue;
@@ -4310,7 +4366,12 @@ pub fn run(
     }
     use pengvin_core::measurement::instruments::span_us;
     let reading = span_us("prep.open_us");
-    let db = Shipped::open(game)?;
+    let (db, known) = if first_uses_only && vk.keeps_objects() && super::backend::shader_target().nvk_ir {
+        let (db, ids) = Shipped::prediction(game, prediction_sources)?;
+        (db, Some(ids))
+    } else {
+        (Shipped::open(game)?, None)
+    };
     drop(reading);
     let planning = span_us("prep.plan_us");
     let read = t0.elapsed();
@@ -4339,7 +4400,10 @@ pub fn run(
         ));
     }
     let retargeted = first_use::to_host(&mut uses);
-    let (mut programs, unrooted) = Programs::open(db, uses)?;
+    let (mut programs, unrooted) = match known {
+        Some(ids) => Programs::identified(db, uses, ids),
+        None => Programs::open(db, uses)?,
+    };
 
     let mut report = Report {
         graphics_entries: programs.db.graphics_count(),
@@ -4631,11 +4695,11 @@ pub fn run(
     if complete && let Err(why) = first_use::keep_stamp(cache, COMPLETE, &stamp, descriptors) {
         note(&format!("{COMPLETE}: {why}; the next run rechecks the catalog"));
     }
-    shared.guard.state.record([FINISHED]);
     conclude(&mut report, vk, &shared.counts, &mut note);
     let builds = std::mem::take(&mut *shared.builds());
     let mut listed = HashSet::new();
     let mut kept = Vec::new();
+    let mut carried = HashMap::new();
     let mut covered_keys = Vec::new();
     let own_key = |k, counted| prepare(&shared.programs, Job::Compute(k, counted)).ok()?.key();
     for (u, job) in shared.programs.uses.iter().zip(&use_jobs) {
@@ -4643,6 +4707,9 @@ pub fn run(
             report.first_uses_dropped += 1;
             continue;
         };
+        if !smart && key != u.key && !history.contains_key(&key) && let Some(&past) = history.get(&u.key) {
+            carried.entry(key).or_insert(past).merge(past);
+        }
         if !listed.insert(key) {
             report.first_uses_folded += 1;
             continue;
@@ -4661,13 +4728,21 @@ pub fn run(
         kept.push(Use { key, ..*u });
     }
     report.first_uses = kept.len();
+    if !shared.programs.db.intact(game) {
+        return Err("shader archive could not be read consistently; keeping the previous journal".into());
+    }
+    shared.guard.state.record([FINISHED]);
     if smart {
         if let Err(why) = first_use::keep_stamp(cache, smart::ESSENTIAL, &stamp, descriptors) {
             note(&format!("essential coverage not saved: {why}"));
         }
     } else {
         match first_use::rewrite_uses(cache, &kept, &use_snapshot, &stamp, descriptors) {
-            Ok(true) => {}
+            Ok(true) => {
+                if let Some(catalog) = vk.object_store.catalog.as_ref().filter(|_| vk.keeps_objects()) {
+                    catalog.carry_history(&carried);
+                }
+            }
             Ok(false) => note(
                 "the first-use journal changed while precompiling; its rekey was skipped and will be done on a later run",
             ),

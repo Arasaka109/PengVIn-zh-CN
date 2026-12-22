@@ -182,14 +182,33 @@ pub(crate) unsafe extern "win64" fn calloc(count: usize, size: usize) -> *mut c_
 }
 
 pub(crate) unsafe extern "win64" fn realloc(ptr: *mut c_void, size: usize) -> *mut c_void {
+    let saved = crate::winmem::take_heap_size(ptr);
     // SAFETY: standard libc allocator call.
-    unsafe { libc::realloc(ptr, size) }
+    let next = unsafe { libc::realloc(ptr, size) };
+    if next.is_null()
+        && size > 0
+        && let Some(old) = saved
+    {
+        crate::winmem::restore_heap_size(ptr, old);
+    }
+    next
 }
 
 pub(crate) unsafe fn resize(ptr: *mut c_void, size: usize, zero_growth: bool) -> *mut c_void {
-    let old = unsafe { libc::malloc_usable_size(ptr) };
+    let saved = crate::winmem::take_heap_size(ptr);
+    let old = if ptr.is_null() {
+        0
+    } else {
+        saved.unwrap_or_else(|| unsafe { libc::malloc_usable_size(ptr) })
+    };
     let next = unsafe { libc::realloc(ptr, size.max(1)) };
-    if zero_growth && !next.is_null() && size > old {
+    if next.is_null() {
+        if let Some(prev) = saved {
+            crate::winmem::restore_heap_size(ptr, prev);
+        }
+        return null_mut();
+    }
+    if zero_growth && size > old {
         unsafe { std::ptr::write_bytes(next.cast::<u8>().add(old), 0, size - old) };
     }
     next
@@ -205,6 +224,7 @@ pub(crate) unsafe extern "win64" fn _recalloc(ptr: *mut c_void, count: usize, si
 
 pub(crate) unsafe extern "win64" fn free(ptr: *mut c_void) {
     if !ptr.is_null() {
+        let _ = crate::winmem::take_heap_size(ptr);
         // SAFETY: caller passes a pointer returned by `malloc`/`calloc`/`realloc`.
         unsafe { libc::free(ptr) };
     }

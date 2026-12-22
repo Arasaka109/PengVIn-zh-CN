@@ -1215,7 +1215,7 @@ pub(crate) fn services(config: Option<PathBuf>, cards: Vec<(u32, u32)>) -> pengv
 fn experiment_profile(config: Option<&Path>, profile: Option<&str>, card: Option<(u32, u32)>) -> anyhow::Result<pengvin_experiments::Profile> {
     let mut flags = vec![Flag::without_mods()];
     if let Some(card) = card {
-        flags.extend(run::gpu_flags(card).map_err(|error| anyhow::anyhow!("{}", error.message()))?);
+        flags.push(run::gpu_flag(card).map_err(|error| anyhow::anyhow!("{}", error.message()))?);
     }
     let resolved = crate::settings::resolve(config, profile.filter(|p| *p != "default"), &flags)
         .map_err(|error| anyhow::anyhow!("{error}"))?;
@@ -1230,13 +1230,7 @@ fn experiment_profile(config: Option<&Path>, profile: Option<&str>, card: Option
         .gpu
         .map(|card| [card.vendor, card.device])
         .or_else(|| {
-            cards
-                .iter()
-                .filter(|card| {
-                    (card.vendor == run::driver::NVIDIA)
-                        == (driver.family == crate::settings::Family::Nvidia)
-                })
-                .max_by_key(|card| (card.boot, card.memory))
+            driver.selected_gpu(settings, &cards)
                 .and_then(|card| card.device_id().map(|device| [card.vendor, device]))
         });
     if matches!(
@@ -1260,7 +1254,7 @@ fn experiment_profile(config: Option<&Path>, profile: Option<&str>, card: Option
     Ok(pengvin_experiments::Profile {
         install_profile: pengvin_hle::modules::install_experiment_profile,
         gpu,
-        nvidia: driver.family == crate::settings::Family::Nvidia,
+        mesa: driver.mesa(settings),
         game: game.to_path_buf(),
         shader_cache: settings.paths.cache.to_path_buf(),
         deps: settings.paths.deps.to_path_buf(),

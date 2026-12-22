@@ -561,10 +561,10 @@ fn clamp(pool: u64, start: u64, bytes: u64) -> Option<(u64, u64)> {
     (from < to).then(|| (from - pool, to - pool))
 }
 
-static POOL_TABLE_SCAN: OnceLock<crate::PoolTableScan> = OnceLock::new();
+static POOL_TABLE_SCAN: OnceLock<[crate::PoolTableScan; 2]> = OnceLock::new();
 
-pub(crate) fn set_pool_table_scan(scan: crate::PoolTableScan) {
-    let _ = POOL_TABLE_SCAN.set(scan);
+pub(crate) fn set_pool_table_scan(scan: crate::PoolTableScan, ahead: crate::PoolTableScan) {
+    let _ = POOL_TABLE_SCAN.set([scan, ahead]);
 }
 
 #[inline]
@@ -577,10 +577,19 @@ pub(crate) fn sync_table_writes() {
     if start == 0 {
         return;
     }
-    if let Some(scan) = POOL_TABLE_SCAN.get() {
+    if let Some([scan, _]) = POOL_TABLE_SCAN.get() {
         scan(start, BINDLESS_POOL_BYTES, mark_dirty_slot, mark_all_dirty);
     } else {
         crate::d3d12x::slot_map::drain_tables();
+    }
+}
+
+pub(crate) fn scan_table_writes_ahead() {
+    let start = POOL_START.load(Ordering::Acquire);
+    if start != 0
+        && let Some([_, ahead]) = POOL_TABLE_SCAN.get()
+    {
+        ahead(start, BINDLESS_POOL_BYTES, mark_dirty_slot, mark_all_dirty);
     }
 }
 

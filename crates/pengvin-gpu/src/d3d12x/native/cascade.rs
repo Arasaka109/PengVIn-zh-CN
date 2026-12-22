@@ -16,7 +16,7 @@ const _: () = {
 
 fn matches_abi(code: &[u8], opts: &ShaderOptions) -> bool {
     let target = &opts.target;
-    let supported = target.nvidia_shapes
+    let supported = target.indexed_nvidia()
         || opts.mesh_rows
             && target.native_lanes()
             && !target.uniform_mesh_outputs

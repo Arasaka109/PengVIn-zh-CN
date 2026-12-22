@@ -8,10 +8,10 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 
-use kodecs_opus::{Decoder, Error, Mapping};
+use kodecs_opus::{Decoder, Error};
 
 mod short;
-use short::{Clips, History};
+use short::{Clips, Decoders, History};
 
 use super::audio::wasapi::{E_FAIL, E_OUTOFMEMORY};
 use super::audio::xaudio2::title_in;
@@ -266,6 +266,7 @@ struct State {
     first: u64,
     commands: u32,
     dequeued: u32,
+    waiting: u32,
 }
 
 /// A queued command's result, made by its decoder thread.
@@ -312,8 +313,11 @@ impl Shared {
         if state.ready == before {
             return;
         }
+        let waiting = state.waiting != 0;
         drop(state);
-        self.made.notify_all();
+        if waiting {
+            self.made.notify_all();
+        }
         if signal && let Some(event) = &self.event {
             event.signal();
         }
@@ -338,45 +342,39 @@ impl Shared {
 
 struct Voice {
     channels: usize,
-    decoder: Decoder,
+    decoder: Option<Decoder>,
     history: History,
 }
 
-const DECODER_POOL_MAX: usize = 32;
-
 impl Voice {
-    fn acquire(channels: u32, pool: &mut [Vec<Decoder>; 2]) -> Result<Self, Error> {
-        let ch = channels as usize;
-        let decoder = if let Some(bucket) = pool.get_mut(ch.wrapping_sub(1))
-            && let Some(mut existing) = bucket.pop()
-            && existing.reset().is_ok()
-        {
-            existing
-        } else {
-            let layout = Mapping::family0(u8::try_from(channels).map_err(|_| Error::BadArg)?)?;
-            Decoder::new(48_000, &layout)?
-        };
-        Ok(Self {
-            channels: ch,
-            decoder,
-            history: History::default(),
-        })
+    fn acquire(channels: u32, decoders: &mut Decoders) -> Result<Self, Error> {
+        let channels = channels as usize;
+        let mut voice = Self { channels, decoder: None, history: History::default() };
+        if !(1..=2).contains(&channels) {
+            voice.live(decoders)?;
+        }
+        Ok(voice)
     }
 
-    fn release(self, pool: &mut [Vec<Decoder>; 2]) {
-        if let Some(bucket) = pool.get_mut(self.channels.wrapping_sub(1))
-            && bucket.len() < DECODER_POOL_MAX
-        {
-            bucket.push(self.decoder);
+    fn live(&mut self, decoders: &mut Decoders) -> Result<&mut Decoder, Error> {
+        if self.decoder.is_none() {
+            self.decoder = Some(decoders.acquire(self.channels)?);
+        }
+        self.decoder.as_mut().ok_or(Error::BadArg)
+    }
+
+    fn release(self, decoders: &mut Decoders) {
+        if let Some(decoder) = self.decoder {
+            decoders.release(self.channels, decoder);
         }
     }
 }
 
 fn decode_streams(shared: &Shared, streams: usize, jobs: mpsc::Receiver<Job>) {
     pengvin_linux::thread::prefer_latency();
-    let mut clips = Clips::new();
+    let mut clips = Clips::default();
     let mut voices: Vec<Option<Voice>> = (0..streams).map(|_| None).collect();
-    let mut free_decoders: [Vec<Decoder>; 2] = [Vec::new(), Vec::new()];
+    let mut decoders = Decoders::new();
     let mut pcm_scratch = Vec::new();
     for Job { seq, id, work } in jobs {
         let voice = &mut voices[id.stream as usize / DECODERS];
@@ -387,21 +385,21 @@ fn decode_streams(shared: &Shared, streams: usize, jobs: mpsc::Receiver<Job>) {
         };
         match work {
             Work::Activate(_) if voice.is_some() => result.error = ALREADY_ACTIVE,
-            Work::Activate(channels) => match Voice::acquire(channels, &mut free_decoders) {
+            Work::Activate(channels) => match Voice::acquire(channels, &mut decoders) {
                 Ok(v) => *voice = Some(v),
                 Err(Error::AllocFail) => result.error = E_OUTOFMEMORY,
                 Err(_) => result.error = E_INVALIDARG,
             },
             Work::Deactivate => {
                 if let Some(mut v) = voice.take() {
-                    clips.finish(&mut v.history);
-                    v.release(&mut free_decoders);
+                    clips.finish(&mut v.history, id.stream);
+                    v.release(&mut decoders);
                 }
             }
             Work::Reset => {
                 if let Some(v) = voice {
-                    if v.decoder.reset().is_ok() {
-                        clips.finish(&mut v.history);
+                    if v.decoder.as_mut().is_none_or(|decoder| decoder.reset().is_ok()) {
+                        clips.finish(&mut v.history, id.stream);
                     } else {
                         result.error = E_FAIL;
                     }
@@ -409,7 +407,7 @@ fn decode_streams(shared: &Shared, streams: usize, jobs: mpsc::Receiver<Job>) {
             }
             Work::Notify => {}
             Work::Process(command) => match voice {
-                Some(v) => process(v, &mut clips, &mut pcm_scratch, shared, &command, &mut result),
+                Some(v) => process(v, &mut clips, &mut decoders, &mut pcm_scratch, shared, &command, &mut result),
                 None => result.error = INVALID_STREAM,
             },
         }
@@ -503,6 +501,7 @@ pub(crate) extern "win64" fn XApuConnect(
             first: 0,
             commands: 0,
             dequeued: 0,
+            waiting: 0,
         }),
         made: std::sync::Condvar::new(),
     });
@@ -633,6 +632,7 @@ fn packet_frames(packet: &[u8]) -> Option<usize> {
 fn process(
     voice: &mut Voice,
     clips: &mut Clips,
+    decoders: &mut Decoders,
     pcm_scratch: &mut Vec<f32>,
     shared: &Shared,
     command: &Process,
@@ -681,7 +681,7 @@ fn process(
         }
         &mut pcm_scratch[..need]
     };
-    let Ok(decoded) = clips.decode(voice, packet, pcm) else {
+    let Ok(decoded) = clips.decode(voice, stream_id, packet, pcm, decoders) else {
         result.error = BAD_PACKET;
         return;
     };
@@ -729,7 +729,9 @@ pub(crate) extern "win64" fn XApuDequeueResult(
     };
     let mut state = lock(&shared);
     while state.ready == 0 && !state.results.is_empty() && !state.decoders.is_empty() {
+        state.waiting += 1;
         state = shared.made.wait(state).unwrap_or_else(|e| e.into_inner());
+        state.waiting -= 1;
     }
     if state.decoders.is_empty() {
         return E_INVALIDARG;

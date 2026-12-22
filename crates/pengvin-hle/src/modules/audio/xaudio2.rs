@@ -853,40 +853,52 @@ impl Graph {
         Ok(())
     }
 
-    fn buffer_starts(&mut self) -> Vec<Event> {
+    fn buffer_starts(&mut self) -> Vec<(u64, Event)> {
         self.voices
-            .values_mut()
-            .filter_map(|v| match &mut v.kind {
+            .iter_mut()
+            .filter_map(|(&id, v)| match &mut v.kind {
                 Kind::Source(s) if s.running => {
                     let q = s.queue.front_mut()?;
                     if q.started {
                         return None;
                     }
                     q.started = true;
-                    (s.callback != 0).then_some(Event::BufferStart(s.callback, q.context))
+                    (s.callback != 0).then_some((id, Event::BufferStart(s.callback, q.context)))
                 }
                 _ => None,
             })
             .collect()
     }
 
-    fn calling_back(&self) -> impl Iterator<Item = &Source> {
-        self.voices.values().filter_map(|v| match &v.kind {
-            Kind::Source(s) if s.running && s.callback != 0 => Some(&**s),
+    fn calling_back(&self) -> impl Iterator<Item = (u64, &Source)> {
+        self.voices.iter().filter_map(|(&id, v)| match &v.kind {
+            Kind::Source(s) if s.running && s.callback != 0 => Some((id, &**s)),
             _ => None,
         })
     }
 
-    fn pass_starts(&self, frames: usize) -> Vec<Event> {
+    fn pass_starts(&self, frames: usize) -> Vec<(u64, Event)> {
         let Some(rate) = self.master_rate() else {
             return Vec::new();
         };
         self.calling_back()
-            .map(|s| Event::PassStart(s.callback, s.bytes_wanted(frames, rate)))
+            .map(|(id, s)| (id, Event::PassStart(s.callback, s.bytes_wanted(frames, rate))))
             .collect()
     }
 
+    #[cfg(test)]
     fn render(&mut self, frames: usize, events: &mut Vec<Event>) -> Option<Vec<f32>> {
+        let mut tagged = Vec::new();
+        let out = self.render_tagged(frames, &mut tagged);
+        events.extend(tagged.into_iter().map(|(_, event)| event));
+        out
+    }
+
+    fn render_tagged(
+        &mut self,
+        frames: usize,
+        events: &mut Vec<(u64, Event)>,
+    ) -> Option<Vec<f32>> {
         let master = self.master?;
         let rate = self.master_rate()?;
         let mut inputs: HashMap<u64, (usize, Vec<f32>)> = self
@@ -912,7 +924,12 @@ impl Graph {
             let voice = self.voices.get_mut(&id)?;
             let n = voice.channels as usize;
             let mut signal = match &mut voice.kind {
-                Kind::Source(s) => s.render(frames, rate, events),
+                Kind::Source(s) => {
+                    let mut voice_events = Vec::new();
+                    let rendered = s.render(frames, rate, &mut voice_events);
+                    events.extend(voice_events.into_iter().map(|event| (id, event)));
+                    rendered
+                }
                 _ => inputs
                     .remove(&id)
                     .map_or_else(|| vec![0.0; frames * n], |(_, signal)| signal),
@@ -1040,21 +1057,34 @@ impl Engine {
         self.wake.notify_all();
     }
 
+    fn engine_cb_live(&self, cb: usize) -> bool {
+        self.lock().engine_callbacks.contains(&cb)
+    }
+
+    fn voice_live(&self, id: u64) -> bool {
+        self.lock().voices.contains_key(&id)
+    }
+
     fn pass(&self, frames: usize) {
         let (engine_callbacks, starts) = {
             let g = self.lock();
             (g.engine_callbacks.clone(), g.pass_starts(frames))
         };
         for &cb in &engine_callbacks {
-            // SAFETY: a registered engine callback stays live until `UnregisterForCallbacks`, which
-            // waits for the `dispatch` lock this pass runs under (`mix`); slot 0 is
-            // OnProcessingPassStart.
+            if !self.engine_cb_live(cb) {
+                continue;
+            }
+            // SAFETY: `cb` is still registered, and non-mixer threads wait on `dispatch`
+            // (`mix` holds it for this pass); slot 0 is OnProcessingPassStart.
             unsafe { call0(cb, 0) };
         }
-        let fire = |events: Vec<Event>| {
-            for event in events {
-                // SAFETY: callbacks of live voices, which cannot be destroyed while this pass holds
-                // `dispatch` (`DestroyVoice` waits for it too).
+        let fire = |events: Vec<(u64, Event)>| {
+            for (id, event) in events {
+                if !self.voice_live(id) {
+                    continue;
+                }
+                // SAFETY: voice `id` is still live (`DestroyVoice` waits on `dispatch` off-mixer
+                // and removes `id` synchronously on-mixer).
                 unsafe { dispatch(event) };
             }
         };
@@ -1063,18 +1093,21 @@ impl Engine {
         fire(buffer_starts);
         let events = {
             let mut g = self.lock();
-            let mut events: Vec<Event> = g.flushed.drain(..).map(|(_, e)| e).collect();
-            if let Some(out) = g.render(frames, &mut events)
+            let mut events = std::mem::take(&mut g.flushed);
+            if let Some(out) = g.render_tagged(frames, &mut events)
                 && let Some(sink) = &g.sink
             {
                 sink.write_f32(&out);
             }
-            events.extend(g.calling_back().map(|s| Event::PassEnd(s.callback)));
+            events.extend(g.calling_back().map(|(id, s)| (id, Event::PassEnd(s.callback))));
             events
         };
         fire(events);
         for &cb in &engine_callbacks {
-            // SAFETY: as above, a registered engine callback; slot 1 is OnProcessingPassEnd.
+            if !self.engine_cb_live(cb) {
+                continue;
+            }
+            // SAFETY: `cb` is still registered; slot 1 is OnProcessingPassEnd.
             unsafe { call0(cb, 1) };
         }
     }
@@ -2148,7 +2181,7 @@ mod tests {
         let (mut g, id) = graph(2, Format::pcm16(2, 48_000));
         g.source(id).unwrap().callback = 0x40;
         assert_eq!(g.submit(id, &pcm16(&SAMPLES)), Ok(()));
-        assert_eq!(g.buffer_starts(), [Event::BufferStart(0x40, 0x77)]);
+        assert_eq!(g.buffer_starts(), [(id, Event::BufferStart(0x40, 0x77))]);
         assert_eq!(g.buffer_starts(), []);
         let mut events = Vec::new();
         g.render(4, &mut events);
@@ -2466,6 +2499,173 @@ mod tests {
         DestroyVoice(voice);
         DestroyVoice(master);
         assert_slot(xa, &ENGINE_VTBL.0, 2, Release as *const ());
+        assert_eq!(Release(xa.cast()), 0);
+    }
+
+    #[test]
+    fn reentrant_unregister_and_destroy_during_mixer_pass_skips_dead_callbacks() {
+        use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+
+        static ENGINE_PTR: AtomicUsize = AtomicUsize::new(0);
+        static VOICE_PTR: AtomicUsize = AtomicUsize::new(0);
+        static ENG_CB_PTR: AtomicUsize = AtomicUsize::new(0);
+        static ENG_STARTS: AtomicU32 = AtomicU32::new(0);
+        static ENG_ENDS_AFTER_UNREG: AtomicU32 = AtomicU32::new(0);
+        static VOICE_BUF_ENDS: AtomicU32 = AtomicU32::new(0);
+        static VOICE_DEAD_CALLS: AtomicU32 = AtomicU32::new(0);
+        static VOICE_DESTROYED: AtomicBool = AtomicBool::new(false);
+        static PASS_ENDS_AFTER_DESTROY: Count = Count::new();
+
+        #[repr(C)]
+        struct EngCb {
+            vtbl: *const Table<3>,
+        }
+        // SAFETY: static vtable pointer only.
+        unsafe impl Sync for EngCb {}
+
+        extern "win64" fn eng_pass_start(_: *mut c_void) {
+            ENG_STARTS.fetch_add(1, Ordering::SeqCst);
+            let xa = ENGINE_PTR.load(Ordering::Acquire) as *mut XAudio2;
+            let cb = ENG_CB_PTR.load(Ordering::Acquire) as *mut c_void;
+            UnregisterForCallbacks(xa, cb);
+        }
+        extern "win64" fn eng_pass_end(_: *mut c_void) {
+            ENG_ENDS_AFTER_UNREG.fetch_add(1, Ordering::SeqCst);
+        }
+        extern "win64" fn eng_critical(_: *mut c_void, _: HRESULT) {}
+        static ENG_VTBL: Table<3> = Table([
+            eng_pass_start as *const (),
+            eng_pass_end as *const (),
+            eng_critical as *const (),
+        ]);
+        static ENG_CB: EngCb = EngCb { vtbl: &ENG_VTBL };
+
+        extern "win64" fn sentinel_pass_start(_: *mut c_void) {}
+        extern "win64" fn sentinel_pass_end(_: *mut c_void) {
+            if VOICE_DESTROYED.load(Ordering::Acquire) {
+                PASS_ENDS_AFTER_DESTROY.add();
+            }
+        }
+        static SENTINEL_VTBL: Table<3> = Table([
+            sentinel_pass_start as *const (),
+            sentinel_pass_end as *const (),
+            eng_critical as *const (),
+        ]);
+        static SENTINEL_CB: EngCb = EngCb {
+            vtbl: &SENTINEL_VTBL,
+        };
+
+        #[repr(C)]
+        struct VoiceCb {
+            vtbl: *const Table<7>,
+        }
+        // SAFETY: static vtable pointer only.
+        unsafe impl Sync for VoiceCb {}
+
+        extern "win64" fn v_pass_start(_: *mut c_void, _: u32) {}
+        extern "win64" fn v_pass_end(_: *mut c_void) {
+            if VOICE_DESTROYED.load(Ordering::Acquire) {
+                VOICE_DEAD_CALLS.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        extern "win64" fn v_stream_end(_: *mut c_void) {
+            if VOICE_DESTROYED.load(Ordering::Acquire) {
+                VOICE_DEAD_CALLS.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        extern "win64" fn v_buf_start(_: *mut c_void, _: *mut c_void) {}
+        extern "win64" fn v_buf_end(_: *mut c_void, _: *mut c_void) {
+            VOICE_BUF_ENDS.fetch_add(1, Ordering::SeqCst);
+            VOICE_DESTROYED.store(true, Ordering::Release);
+            let v = VOICE_PTR.load(Ordering::Acquire) as *mut VoiceObject;
+            DestroyVoice(v);
+        }
+        extern "win64" fn v_loop_end(_: *mut c_void, _: *mut c_void) {}
+        extern "win64" fn v_error(_: *mut c_void, _: *mut c_void, _: HRESULT) {}
+        static VOICE_VTBL: Table<7> = Table([
+            v_pass_start as *const (),
+            v_pass_end as *const (),
+            v_stream_end as *const (),
+            v_buf_start as *const (),
+            v_buf_end as *const (),
+            v_loop_end as *const (),
+            v_error as *const (),
+        ]);
+        static VOICE_CB: VoiceCb = VoiceCb { vtbl: &VOICE_VTBL };
+
+        ENG_STARTS.store(0, Ordering::SeqCst);
+        ENG_ENDS_AFTER_UNREG.store(0, Ordering::SeqCst);
+        VOICE_BUF_ENDS.store(0, Ordering::SeqCst);
+        VOICE_DEAD_CALLS.store(0, Ordering::SeqCst);
+        VOICE_DESTROYED.store(false, Ordering::SeqCst);
+
+        let mut xa: *mut c_void = ptr::null_mut();
+        // SAFETY: valid out-pointer for engine creation.
+        assert_eq!(unsafe { create(Some(SinkBackend::Null), &mut xa) }, S_OK);
+        ENGINE_PTR.store(xa as usize, Ordering::Release);
+        ENG_CB_PTR.store(&ENG_CB as *const EngCb as usize, Ordering::Release);
+        assert_eq!(
+            RegisterForCallbacks(xa.cast(), &ENG_CB as *const EngCb as *mut c_void),
+            S_OK
+        );
+        assert_eq!(
+            RegisterForCallbacks(xa.cast(), &SENTINEL_CB as *const EngCb as *mut c_void),
+            S_OK
+        );
+
+        let mut master = ptr::null_mut();
+        assert_eq!(
+            CreateMasteringVoice(xa.cast(), &mut master, 2, 48_000, 0, ptr::null(), ptr::null(), 6),
+            S_OK
+        );
+        let format = WaveFormatEx {
+            tag: WAVE_FORMAT_PCM,
+            channels: 2,
+            rate: 48_000,
+            bytes_per_second: 192_000,
+            block_align: 4,
+            bits: 16,
+            extra: 0,
+        };
+        let mut voice = ptr::null_mut();
+        assert_eq!(
+            CreateSourceVoice(
+                xa.cast(),
+                &mut voice,
+                &format,
+                0,
+                2.0,
+                (&VOICE_CB as *const VoiceCb).cast_mut().cast(),
+                ptr::null(),
+                ptr::null(),
+            ),
+            S_OK
+        );
+        VOICE_PTR.store(voice as usize, Ordering::Release);
+        static SAMPLES: [i16; 960] = [0; 960];
+        let mut buf = pcm16(&SAMPLES);
+        buf.flags = END_OF_STREAM;
+        assert_eq!(SubmitSourceBuffer(voice, &buf, ptr::null()), S_OK);
+        assert_eq!(Start(voice, 0, 0), S_OK);
+
+        // Wait deterministically for the destroy pass and one subsequent pass to finish.
+        assert!(PASS_ENDS_AFTER_DESTROY.wait_for(2) >= 2);
+
+        assert_eq!(ENG_STARTS.load(Ordering::Acquire), 1);
+        assert_eq!(
+            ENG_ENDS_AFTER_UNREG.load(Ordering::Acquire),
+            0,
+            "OnProcessingPassEnd must not run after reentrant UnregisterForCallbacks"
+        );
+        assert_eq!(VOICE_BUF_ENDS.load(Ordering::Acquire), 1);
+        assert_eq!(
+            VOICE_DEAD_CALLS.load(Ordering::Acquire),
+            0,
+            "OnStreamEnd / OnVoiceProcessingPassEnd must not run after reentrant DestroyVoice"
+        );
+
+        UnregisterForCallbacks(xa.cast(), &SENTINEL_CB as *const EngCb as *mut c_void);
+        DestroyVoice(master);
         assert_eq!(Release(xa.cast()), 0);
     }
 }

@@ -82,7 +82,7 @@ pub(super) const GATHER: Kernel = Kernel {
         cbv(5, 1, 0x240, 3),
     ],
     supports: |o| {
-        if o.target.nvidia_shapes {
+        if o.target.indexed_nvidia() {
             !o.target.log2
         } else {
             irradiance(&o.target)
@@ -120,7 +120,7 @@ pub(super) const TEMPORAL: Kernel = Kernel {
         cbv(5, 1, 0x360, 0),
         cbv(5, 1, 0x380, 3),
     ],
-    supports: |o| o.target.nvidia_shapes || (raw(&o.target) && o.target.f2i_sat),
+    supports: |o| o.target.indexed_nvidia() || (raw(&o.target) && o.target.f2i_sat),
 };
 
 pub(super) const SKINNING: Kernel = Kernel {
@@ -173,7 +173,85 @@ pub(super) const SHADE_VERIFY: Kernel = Kernel {
         cbv(5, 1, 0x220, 0),
         cbv(5, 1, 0x240, 3),
     ],
-    supports: |o| irradiance(&o.target) && o.target.turns,
+    supports: |o| {
+        if o.target.indexed_nvidia() {
+            o.target.nvk_ir && !o.target.log2 && !o.target.turns
+        } else {
+            irradiance(&o.target) && o.target.turns
+        }
+    },
+};
+
+fn probe_rays(o: &ShaderOptions) -> bool {
+    o.target.indexed_nvidia()
+        && o.target.nvk_ir
+        && o.target.ray_nodes == RayNodes::Structures
+        && o.rq_null_tlas_counter == Some(0x1f_fec0_0000)
+        && o.rq_part_off == Some((0x1f_fec0_0040, 2))
+}
+
+pub(super) const PROBE_SHADOW: Kernel = Kernel {
+    bytes: 5_248,
+    digest: [
+        0x50, 0x34, 0x71, 0x80, 0xda, 0xcb, 0x7d, 0x5e, 0x44, 0xd3, 0xe8, 0x48, 0x0a, 0x1b, 0x75, 0x3a,
+        0x50, 0x2f, 0xfd, 0xb1, 0xe7, 0x7d, 0xc4, 0xba, 0x37, 0xc6, 0x1c, 0x0e, 0x38, 0xd7, 0x0f, 0x00,
+    ],
+    vgprs: 64,
+    sgprs: 12,
+    group: [32, 1, 1],
+    rsrc2: 0x20098,
+    lds: 2048,
+    wave64: false,
+    constants: &[cbv(5, 1, 0xe0, 3)],
+    supports: probe_rays,
+};
+
+pub(super) const SCREEN_PROBES: Kernel = Kernel {
+    bytes: 21_056,
+    digest: [
+        0x23, 0xf8, 0x14, 0xe7, 0x2f, 0xad, 0x88, 0xd4, 0x47, 0xa2, 0xad, 0xdb, 0x29, 0x62, 0x51, 0x97,
+        0xf9, 0x2c, 0x12, 0x32, 0x74, 0xb1, 0x9f, 0x86, 0x37, 0x58, 0x4d, 0xf9, 0x61, 0xd1, 0xe2, 0xf9,
+    ],
+    vgprs: 64,
+    sgprs: 8,
+    group: [32, 1, 1],
+    rsrc2: 0x20090,
+    lds: 2048,
+    wave64: false,
+    constants: &[cbv(5, 1, 0x1c0, 3)],
+    supports: probe_rays,
+};
+
+pub(super) const PROBE_GATHER_PRIMARY: Kernel = Kernel {
+    bytes: 39_936,
+    digest: [
+        0xd1, 0x22, 0xc5, 0xe0, 0xdf, 0x6c, 0xc0, 0xcb, 0xf6, 0x1d, 0xad, 0x02, 0x23, 0x74, 0x2a, 0xa7,
+        0xb6, 0xb5, 0xd2, 0x8d, 0x2e, 0xf6, 0xf7, 0x6f, 0x0f, 0x06, 0x08, 0x34, 0x19, 0xfb, 0xac, 0x4e,
+    ],
+    vgprs: 64,
+    sgprs: 12,
+    group: [8, 4, 1],
+    rsrc2: 0x20898,
+    lds: 2048,
+    wave64: false,
+    constants: &[cbv(5, 1, 0x200, 0), cbv(5, 1, 0x220, 3)],
+    supports: probe_rays,
+};
+
+pub(super) const PROBE_GATHER_CACHE: Kernel = Kernel {
+    bytes: 37_824,
+    digest: [
+        0x30, 0xa0, 0x79, 0x80, 0x62, 0xd5, 0x2d, 0x3b, 0xd5, 0x82, 0xb5, 0x53, 0x4c, 0x87, 0xe2, 0xfc,
+        0x80, 0x96, 0x98, 0x3f, 0x38, 0x8c, 0x9f, 0x53, 0x0d, 0xf9, 0x60, 0xc1, 0xdb, 0x88, 0xe7, 0xda,
+    ],
+    vgprs: 80,
+    sgprs: 12,
+    group: [32, 1, 1],
+    rsrc2: 0x20098,
+    lds: 2048,
+    wave64: false,
+    constants: &[cbv(5, 1, 0x200, 0), cbv(5, 1, 0x220, 3)],
+    supports: probe_rays,
 };
 
 pub(super) const SHADE: Kernel = Kernel {

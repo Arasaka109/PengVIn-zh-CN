@@ -58,6 +58,7 @@ macro_rules! commands {
                                 found
                             }
                         } $(, $cached)?);
+                        let found = crate::vk::tape::laid(found, $name);
                         found$(.ok_or_else(|| Refusal::NoEntry {
                             device: label.to_owned(),
                             entry: $name,

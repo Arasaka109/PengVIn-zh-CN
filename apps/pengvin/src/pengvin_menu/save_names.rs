@@ -395,7 +395,7 @@ pub(super) fn is_save_row(hash: u32) -> bool {
 
 /// X or F on a save row names it.
 pub(super) fn rename_row(hash: u32) -> bool {
-    save_row(hash).is_some() && ask(hash)
+    cfg!(feature = "launcher") && save_row(hash).is_some() && ask(hash)
 }
 
 /// The Load, Delete or Start Playthrough alert's answer.
@@ -529,6 +529,7 @@ static BOOT_SLOT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::n
 
 /// The boot screen's SAVES: a picker of every playthrough and its saves. The one picked becomes the active
 /// playthrough, and the title starts from it instead of the newest save.
+#[cfg(feature = "launcher")]
 pub(super) fn pick_at_boot() {
     if ASKING.swap(true, Ordering::SeqCst) {
         return;
@@ -556,6 +557,7 @@ pub(super) fn pick_at_boot() {
 }
 
 /// Whether the title's window has the focus back within `wait`.
+#[cfg(feature = "launcher")]
 fn focus_returns(wait: Duration) -> bool {
     let until = Instant::now() + wait;
     loop {
@@ -580,6 +582,7 @@ pub(super) fn take_boot_slot() -> Option<u32> {
 }
 
 /// Every playthrough and its story saves, as `pengvin pick-save` reads them; a save's key is `<page>:<slot>`.
+#[cfg(feature = "launcher")]
 fn boot_listing() -> String {
     let clean = |s: &str| s.replace(['\t', '\n', '\r'], " ");
     let mut out = String::new();
@@ -636,7 +639,7 @@ fn ask(hash: u32) -> bool {
         max: 64,
     };
     std::thread::spawn(move || {
-        let answer = crate::gui::ask::from_the_title(&asked);
+        let answer = (pengvin_hle::settings::settings().text_entry)(&asked);
         // A playthrough made or renamed is the one shown after.
         let done = match (answer, hash, key) {
             (None, ..) => Ok(()),

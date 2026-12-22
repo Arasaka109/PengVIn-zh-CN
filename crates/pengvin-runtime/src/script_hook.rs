@@ -113,6 +113,7 @@ pub(crate) enum Native {
     SetCamCoord,
     SetCamRot,
     SetCamFov,
+    IsCamRendering,
     IsScreenFadedIn,
     GetIsLoadingScreenActive,
     IsLoadSceneActive,
@@ -480,6 +481,9 @@ const FLIGHT_NATIVES: [(Native, &str, u64, usize); 5] = [
     (Native::SetCamRot, "SET_CAM_ROT", 0xF528_78E6_9C20_597E, 0x3CD_67E0),
     (Native::SetCamFov, "SET_CAM_FOV", 0x7726_2BD6_D899_91A6, 0x3CD_6640),
 ];
+const VIEW_PHASE_NATIVES: [(Native, &str, u64, usize); 1] = [
+    (Native::IsCamRendering, "IS_CAM_RENDERING", 0x3AC9_2C60_BBEA_0759, 0x03CD_3BA0),
+];
 const LOADING_NATIVES: [(Native, &str, u64, usize); 3] = [
     (Native::IsScreenFadedIn, "IS_SCREEN_FADED_IN", 0x0430_B50D_C806_5BD9, 0x3CD_48C0),
     (Native::GetIsLoadingScreenActive, "GET_IS_LOADING_SCREEN_ACTIVE", 0x6F9A_64F3_8E2B_40A7, 0x3CC_E040),
@@ -610,6 +614,7 @@ const TOTAL_NATIVES: usize = NATIVES.len()
     + DOWNTOWN_NATIVES.len()
     + MENU_NATIVES.len()
     + FLIGHT_NATIVES.len()
+    + VIEW_PHASE_NATIVES.len()
     + LOADING_NATIVES.len()
     + STARTUP_NATIVES.len()
     + CAMERA_NATIVES.len()
@@ -623,6 +628,7 @@ fn native_labels() -> impl Iterator<Item = (Native, &'static str)> {
         .chain(&DOWNTOWN_NATIVES)
         .chain(&MENU_NATIVES)
         .chain(&FLIGHT_NATIVES)
+        .chain(&VIEW_PHASE_NATIVES)
         .chain(&LOADING_NATIVES)
         .chain(&STARTUP_NATIVES)
         .chain(&CAMERA_NATIVES)
@@ -1089,6 +1095,19 @@ impl Natives<'_> {
     }
     pub(crate) fn title_base(&self) -> usize {
         self.0.base
+    }
+    pub(crate) fn is_script_camera_rendering(&self, handle: i32) -> bool {
+        self.0.handlers[Native::IsCamRendering as usize] != 0
+            && self
+                .call(
+                    Native::IsCamRendering,
+                    &mut crate::route::cells(&[u64::from(handle as u32)]),
+                    1,
+                    1,
+                )
+                .0[0]
+                & 0xff
+                != 0
     }
     pub(crate) fn call(&self, native: Native, args: &mut Cells, argc: usize, retc: usize) -> Cells {
         let mut ret = Cells([0; 16]);
@@ -1803,7 +1822,7 @@ fn once_rot(rot: [f32; 3]) {
 
 /// Up, right and forward of a camera turned by (pitch, roll, heading) in rotation order 2: heading about z, then
 /// pitch about x, then roll about y, applied to the camera's own right x, forward y and up z.
-fn axes([pitch, roll, heading]: [f32; 3]) -> [[f32; 3]; 3] {
+pub(crate) fn axes([pitch, roll, heading]: [f32; 3]) -> [[f32; 3]; 3] {
     let ((sp, cp), (sr, cr), (sh, ch)) = (pitch.sin_cos(), roll.sin_cos(), heading.sin_cos());
     let forward = [-sh * cp, ch * cp, sp];
     let right = [ch * cr - sh * sp * sr, sh * cr + ch * sp * sr, -cp * sr];
@@ -2100,7 +2119,9 @@ unsafe fn install(
         .iter()
         .chain(&STARTUP_NATIVES)
         .filter(|native| phases && !startup && !player_camera(native.0) && PHASE_NATIVES.contains(&native.0));
-    let active = active.chain(reads);
+    let active = active
+        .chain(reads)
+        .chain(VIEW_PHASE_NATIVES.iter().filter(|_| flight));
     let ids: Vec<u64> = active.clone().map(|n| n.2).collect();
     let title_functions = functions(base, pdata);
     let found = find_handlers(bytes, text_range.clone(), &title_functions, &ids);
@@ -2111,6 +2132,9 @@ unsafe fn install(
         let missing = if index < required { &mut refused } else { &mut unread };
         match found {
             Ok(at) if at == expected => handlers[native as usize] = base + at,
+            _ if native == Native::IsCamRendering => {
+                tracing::warn!("camera flight: IS_CAM_RENDERING did not match");
+            }
             Ok(at) => missing.push(format!(
                 "{name} found at +{at:#x}, 1.0.2.1 has it at +{expected:#x}"
             )),
@@ -2199,6 +2223,12 @@ unsafe fn install(
         // SAFETY: the caller's promise; StopRendering's bytes were compared just above.
         unsafe { crate::route::flight::install_guard(base) }
             .map_err(|e| anyhow::anyhow!("camera flight: the guard on StopRendering: {e}"))?;
+        if handlers[Native::IsCamRendering as usize] != 0 {
+            // SAFETY: title threads have not started and the hook verifies its own call bytes.
+            if let Err(why) = unsafe { crate::route::view_phase::install(base, bytes) } {
+                tracing::warn!(%why, "camera flight: view-phase sampling unavailable");
+            }
+        }
     }
     tracing::info!(
         "script hook: {} natives found by their ids in {} ms",
@@ -2274,6 +2304,7 @@ pub(crate) fn known_natives() -> impl Iterator<Item = (&'static str, u64, usize)
         .chain(&DOWNTOWN_NATIVES)
         .chain(&MENU_NATIVES)
         .chain(&FLIGHT_NATIVES)
+        .chain(&VIEW_PHASE_NATIVES)
         .chain(&LOADING_NATIVES)
         .chain(&STARTUP_NATIVES)
         .chain(&CAMERA_NATIVES)
@@ -2576,6 +2607,7 @@ mod tests {
             .chain(&DOWNTOWN_NATIVES)
             .chain(&MENU_NATIVES)
             .chain(&FLIGHT_NATIVES)
+            .chain(&VIEW_PHASE_NATIVES)
             .chain(&LOADING_NATIVES)
             .chain(&STARTUP_NATIVES)
             .chain(&CAMERA_NATIVES)

@@ -553,9 +553,10 @@ pub(in crate::modules::gameinput) fn read_with(
         let pad = match held {
             None => pc_keyboard(keys, driving),
             Some(held) => {
+                let wheel = state.wheel;
                 let suppressed = if pengvin_runtime::mods::is_active() {
                     let raw = std::mem::take(&mut state.raw_delta);
-                    let wheel = std::mem::take(&mut state.wheel);
+                    state.wheel = 0;
                     pengvin_runtime::mods::mouse(held, raw, wheel)
                         || pengvin_runtime::mods::mouse_suppressed()
                 } else {
@@ -564,6 +565,15 @@ pub(in crate::modules::gameinput) fn read_with(
                 if suppressed || !crate::settings::settings().keyboard_mouse {
                     pc_keyboard(keys, driving)
                 } else {
+                    let held = if pengvin_runtime::phone::holds() {
+                        let (held, left) = pengvin_runtime::phone::mouse(held, wheel);
+                        if left == 0 {
+                            state.wheel = 0;
+                        }
+                        held
+                    } else {
+                        held
+                    };
                     let pressed = unblocked(&mut state.blocked, held);
                     pc_pad(keys, pressed, state.motion.last_stick, driving)
                 }

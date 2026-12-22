@@ -15,6 +15,21 @@ pub enum FsrPresenter {
     PacedOnly,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FsrMotion {
+    #[default]
+    Off,
+    Standard,
+    Adaptive,
+}
+
+pengvin_core::choices!(FsrMotion {
+    FsrMotion::Off => "Off",
+    FsrMotion::Standard => "Standard",
+    FsrMotion::Adaptive => "Adaptive",
+});
+
 impl FsrPresenter {
     pub fn paced(self, shown: u32) -> bool {
         shown >= 3 || self != Self::Amd
@@ -30,8 +45,13 @@ pub struct Settings {
     /// `display.refresh_slots` at launch: frame generation presents one frame per refresh, mid-slot, VRR or not (the
     /// menu switches it live, [`crate::vk::dlssg::set_refresh_slots`]).
     pub refresh_slots: bool,
+    /// `display.xefg_async` at launch: XeFG runs on the compute queue where it can (the menu switches it live,
+    /// [`crate::vk::dlssg::set_xefg_async`]).
+    pub xefg_async: bool,
     pub fsr_frames: Option<crate::vk::dlssg::Shown>,
     pub fsr_presenter: FsrPresenter,
+    pub fsr_graphics_present: bool,
+    pub fsr_motion: FsrMotion,
     pub frame_generation_guard: bool,
     pub frame_warp: bool,
     pub hdr: Hdr,
@@ -63,6 +83,7 @@ pub struct Settings {
     /// `dev.marks`: per-call GPU breadcrumbs (`VK_AMD_buffer_marker`) and hung-call sampler.
     pub marks: bool,
     pub fast_shaders: Option<bool>,
+    pub recoded_shaders: bool,
     pub rdna1_spread_slots: bool,
     pub rdna1_parallel_regions: bool,
     pub rdna1_box_unroll: bool,
@@ -101,7 +122,10 @@ impl Card {
             return None;
         }
         let gpu = cards.iter().max_by_key(|gpu| (gpu.memory, gpu.boot))?;
-        (cards.len() == 1 || crate::vk::host::MenuFacts::discrete_rdna3(gpu.vendor, gpu.device_id()?)).then_some(gpu)
+        use crate::vk::host::{MenuFacts, Rdna};
+        let id = gpu.device_id()?;
+        (cards.len() == 1 || MenuFacts::discrete_rdna3(gpu.vendor, id)
+            || MenuFacts::resolve(gpu.vendor, id, "").rdna == Rdna::Rdna4).then_some(gpu)
     }
 }
 
@@ -329,8 +353,11 @@ impl Settings {
             splash: false,
             vsync: false,
             refresh_slots: false,
+            xefg_async: true,
             fsr_frames: None,
             fsr_presenter: FsrPresenter::Amd,
+            fsr_graphics_present: false,
+            fsr_motion: FsrMotion::Off,
             frame_generation_guard: false,
             frame_warp: false,
             hdr: Hdr::default(),
@@ -357,6 +384,7 @@ impl Settings {
             discard: Discard::default(),
             marks: false,
             fast_shaders: Some(true),
+            recoded_shaders: true,
             rdna1_spread_slots: true,
             rdna1_parallel_regions: true,
             rdna1_box_unroll: true,

@@ -532,6 +532,7 @@ fn dispatch(command: Command) -> Result<ExitCode> {
             }
             pengvin_gpu::splash::set_commit(revision::SHORT.to_owned());
             // The title started straight away, without the launcher, also turns the Christmas theme on on December 25.
+            #[cfg(feature = "launcher")]
             pengvin_gpu::splash::set_christmas(gui::preferences::Preferences::load().is_ok_and(|mut preferences| {
                 if let Err(failure) = preferences.christmas_day(gui::local_date()) {
                     tracing::warn!(why = %failure.message(), "christmas theme not saved");

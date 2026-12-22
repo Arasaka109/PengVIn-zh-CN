@@ -2,6 +2,8 @@ pub(crate) mod handle_views;
 pub(crate) mod indexed;
 pub(crate) mod native;
 pub(crate) mod slot;
+#[allow(clippy::missing_safety_doc)]
+pub mod staged;
 
 use std::sync::Arc;
 
@@ -15,8 +17,9 @@ use crate::vk::ffi::{VkDescriptorSetLayout, VkFlags, VkImageViewCreateInfo};
 use crate::vk::host::Descriptors;
 use crate::vk::{VkContext, VkError};
 
+pub(crate) use native::encode_cbv_vsharp;
 #[cfg(test)]
-pub(crate) use native::{encode_cbv_vsharp, encode_structured_buffer_vsharp};
+pub(crate) use native::encode_structured_buffer_vsharp;
 pub(crate) use native::{
     encode_buffer_view, encode_offline_image_tsharp, encode_structure_view, read_uav_buffer_range,
 };

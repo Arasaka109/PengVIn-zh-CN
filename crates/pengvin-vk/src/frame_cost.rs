@@ -1,10 +1,16 @@
 use std::cell::Cell;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering::Relaxed};
+
+use pengvin_probe::Mutex;
+use pengvin_win32::time::{QPC_FREQUENCY, QueryPerformanceCounter};
 
 use crate::frame::monotonic_ns;
 use crate::vk::VkContext;
 
 const LONGEST_FRAME_NS: u64 = 1_000_000_000;
+const NS_PER_COUNT: u64 = 1_000_000_000 / QPC_FREQUENCY as u64;
+const MOST_HOLDS: usize = 256;
 
 static WATCHED: AtomicBool = AtomicBool::new(false);
 static ROUND: AtomicU64 = AtomicU64::new(0);
@@ -12,11 +18,13 @@ static ROUND: AtomicU64 = AtomicU64::new(0);
 static FRAMES: AtomicU64 = AtomicU64::new(0);
 static ELAPSED: AtomicU64 = AtomicU64::new(0);
 static HELD_AT_PRESENT: AtomicU64 = AtomicU64::new(0);
-static HELD_AT_START: AtomicU64 = AtomicU64::new(0);
+static HELD_AT_SIMULATION: AtomicU64 = AtomicU64::new(0);
 static RECORDING: AtomicU64 = AtomicU64::new(0);
-static SIMULATION: AtomicU64 = AtomicU64::new(0);
 static CARD_FRAMES: AtomicU64 = AtomicU64::new(0);
 static CARD: AtomicU64 = AtomicU64::new(0);
+
+static RENDER_WAIT: OnceLock<[usize; 2]> = OnceLock::new();
+static HOLDS: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 
 #[derive(Clone, Copy)]
 struct Since {
@@ -51,7 +59,7 @@ pub struct Wait(Option<u64>);
 impl Drop for Wait {
     fn drop(&mut self) {
         if let Some(began) = self.0 {
-            waited(monotonic_ns().saturating_sub(began));
+            held(began, monotonic_ns());
         }
     }
 }
@@ -60,12 +68,34 @@ pub fn wait() -> Wait {
     Wait(watched().then(monotonic_ns))
 }
 
-fn waited(ns: u64) {
-    WAITED.set(WAITED.get() + ns);
+fn held(began: u64, ended: u64) {
+    WAITED.set(WAITED.get() + ended.saturating_sub(began));
+    let mut holds = HOLDS.lock().unwrap_or_else(|e| e.into_inner());
+    if holds.len() == MOST_HOLDS {
+        holds.remove(0);
+    }
+    holds.push((began, ended));
 }
 
-pub fn poll<T>(address: u64, target: u64, look: impl FnOnce() -> T) -> T {
-    if !watched() {
+fn held_between(began: u64, ended: u64) -> u64 {
+    let mut holds = HOLDS.lock().unwrap_or_else(|e| e.into_inner());
+    holds.sort_unstable();
+    let mut counted = began;
+    let mut held = 0;
+    for &(from, to) in holds.iter() {
+        let (from, to) = (from.max(counted), to.min(ended));
+        if from < to {
+            held += to - from;
+            counted = to;
+        }
+    }
+    holds.retain(|&(_, to)| to > ended);
+    held
+}
+
+pub fn poll<T>(address: u64, target: u64, submitted: bool, look: impl FnOnce() -> T) -> T {
+    if !submitted || !watched() {
+        POLLED.set(None);
         return look();
     }
     let began = match POLLED.get() {
@@ -74,7 +104,7 @@ pub fn poll<T>(address: u64, target: u64, look: impl FnOnce() -> T) -> T {
     };
     let found = look();
     let now = monotonic_ns();
-    waited(now.saturating_sub(began));
+    held(began, now);
     POLLED.set(Some((address, target, now)));
     found
 }
@@ -102,24 +132,27 @@ pub fn presented() {
     }
 }
 
-pub(crate) struct Start(Option<u64>);
+pub fn watch_render_wait(counters: [usize; 2]) {
+    let _ = RENDER_WAIT.set(counters);
+}
 
-impl Drop for Start {
-    fn drop(&mut self) {
-        if let Some(began) = self.0 {
-            HELD_AT_START.fetch_add(monotonic_ns().saturating_sub(began), Relaxed);
-        }
+fn render_wait() -> Option<(u64, u64)> {
+    let counts = RENDER_WAIT.get()?.map(|at| unsafe { AtomicI64::from_ptr(at as *mut i64) }.load(Relaxed));
+    let mut count = 0;
+    unsafe { QueryPerformanceCounter(&mut count) };
+    let now = monotonic_ns();
+    let [began, ended] = counts.map(|then| now.saturating_sub((count - then).max(0) as u64 * NS_PER_COUNT));
+    Some((began, ended))
+}
+
+pub(crate) fn simulation_ended() {
+    if !watched() {
+        return;
     }
-}
-
-pub(crate) fn start() -> Start {
-    Start(watched().then(monotonic_ns))
-}
-
-pub(crate) fn simulation_began() {
-    let Some(now) = watched().then(thread_cpu_ns).flatten().map(Since::now) else { return };
-    if let Some((took, _)) = SIMULATED.replace(Some(now)).and_then(|before| before.until(now)) {
-        SIMULATION.fetch_add(took, Relaxed);
+    let held = render_wait().map_or(0, |(began, ended)| held_between(began, ended));
+    let now = Since::now(monotonic_ns());
+    if let Some((_, waited)) = SIMULATED.replace(Some(now)).and_then(|before| before.until(now)) {
+        HELD_AT_SIMULATION.fetch_add(waited + held, Relaxed);
     }
 }
 
@@ -138,12 +171,6 @@ pub(crate) fn card_worked(ns: u64) {
     CARD.fetch_add(ns, Relaxed);
 }
 
-fn thread_cpu_ns() -> Option<u64> {
-    let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-    (unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) } == 0)
-        .then(|| t.tv_sec as u64 * 1_000_000_000 + t.tv_nsec as u64)
-}
-
 fn ms_a_frame(ns: u64, frames: u64) -> f32 {
     (ns as f64 * 1e-6 / frames as f64) as f32
 }
@@ -153,9 +180,8 @@ pub(crate) struct Totals {
     frames: u64,
     elapsed: u64,
     held_at_present: u64,
-    held_at_start: u64,
+    held_at_simulation: u64,
     recording: u64,
-    simulation: u64,
     card_frames: u64,
     card: u64,
 }
@@ -165,9 +191,8 @@ pub(crate) fn totals() -> Totals {
         frames: FRAMES.load(Relaxed),
         elapsed: ELAPSED.load(Relaxed),
         held_at_present: HELD_AT_PRESENT.load(Relaxed),
-        held_at_start: HELD_AT_START.load(Relaxed),
+        held_at_simulation: HELD_AT_SIMULATION.load(Relaxed),
         recording: RECORDING.load(Relaxed),
-        simulation: SIMULATION.load(Relaxed),
         card_frames: CARD_FRAMES.load(Relaxed),
         card: CARD.load(Relaxed),
     }
@@ -180,12 +205,9 @@ impl Totals {
             return None;
         }
         let elapsed = self.elapsed - before.elapsed;
-        let held = (self.held_at_present - before.held_at_present).max(self.held_at_start - before.held_at_start);
-        let busy = elapsed
-            .saturating_sub(held)
-            .max(self.recording - before.recording)
-            .max(self.simulation - before.simulation)
-            .min(elapsed);
+        let held = (self.held_at_present - before.held_at_present)
+            .max(self.held_at_simulation - before.held_at_simulation);
+        let busy = elapsed.saturating_sub(held).max(self.recording - before.recording).min(elapsed);
         Some(ms_a_frame(busy, frames))
     }
 

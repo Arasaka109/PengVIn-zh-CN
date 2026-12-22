@@ -12,6 +12,7 @@ pub enum Descriptors {
 pub enum Addresses {
     Identity,
     Rebased,
+    Direct,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,6 +67,9 @@ impl Default for LdsLimits {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Target {
     pub gfx: HostGfx,
+    pub nir: bool,
+    pub recode: bool,
+    pub card_formats: bool,
     pub mesh_via_compute: bool,
     pub rdna1_compact_streams: bool,
     pub rdna1_box_unroll: bool,
@@ -78,6 +82,7 @@ pub struct Target {
     /// `PackHalf2x16` may not round toward zero (Vulkan leaves it to the driver; RADV's does), so results are corrected.
     pub pack_half_not_rtz: bool,
     pub native_mix_f16: bool,
+    pub storage_input_output16: bool,
     /// `shaderRoundingModeRTZFloat16`; without it an all-RTZ program is translated as mixed (host nearest, `v_cvt_f16_f32` RTZ itself).
     pub rounds_halves_toward_zero: bool,
     /// Linked half inputs fall back to packed per-vertex reads for local P2 rounding only with fragment shader barycentrics.
@@ -96,6 +101,13 @@ pub struct Target {
     /// NVIDIA's analyses that shrink the module: the dominator cache across diamonds, branchless lane regions and
     /// hoisted exports (#755 U14). Hashed only when set, as `f2i_sat` is.
     pub nvidia_shapes: bool,
+    pub compute_ssa: bool,
+    pub nvk_ir: bool,
+    pub nvk_constants: bool,
+    pub nvk_blocks: bool,
+    pub nvk_vectors: bool,
+    pub nvk_texel_slots: bool,
+    pub texel_windows: bool,
     /// RADV's sine and cosine of turns (`RADV.alu`); without them the translation computes them itself (`turns.rs`).
     pub turns: bool,
     /// Use the host's `Log2` for `v_log_f32` on RADV. Other drivers use compensated f32 arithmetic.
@@ -137,6 +149,9 @@ impl Default for Target {
     fn default() -> Self {
         Self {
             gfx: HostGfx::Gfx10_3,
+            nir: false,
+            recode: false,
+            card_formats: false,
             mesh_via_compute: false,
             rdna1_compact_streams: true,
             rdna1_box_unroll: true,
@@ -148,6 +163,7 @@ impl Default for Target {
             compute_derivative_groups: [false; 2],
             pack_half_not_rtz: false,
             native_mix_f16: false,
+            storage_input_output16: true,
             rounds_halves_toward_zero: true,
             fragment_barycentric: true,
             gfx11_native_buffers: false,
@@ -158,6 +174,13 @@ impl Default for Target {
             guarded_lane_shuffle: false,
             widen_rcp_f16: false,
             nvidia_shapes: false,
+            compute_ssa: false,
+            nvk_ir: false,
+            nvk_constants: false,
+            nvk_blocks: false,
+            nvk_vectors: false,
+            nvk_texel_slots: false,
+            texel_windows: false,
             turns: true,
             log2: true,
             flushes_f32_denormals: true,
@@ -182,7 +205,8 @@ impl Target {
     }
 
     pub(super) fn compact_mesh_streams(&self) -> bool {
-        self.gfx == HostGfx::Gfx10_1 && self.mesh_via_compute && self.rdna1_compact_streams
+        self.mesh_via_compute
+            && (self.nvk_ir || self.gfx == HostGfx::Gfx10_1 && self.rdna1_compact_streams)
     }
 
     /// Whether the title's slots hold T#s whose moved words (`tsharp`) the translation has to follow.
@@ -200,10 +224,21 @@ impl Target {
             && self.wave64 == Wave64::Native
     }
 
+    pub fn indexed_nvidia(&self) -> bool {
+        self.descriptors == Descriptors::Indexed
+            && match self.addresses {
+                Addresses::Rebased => self.nvidia_shapes,
+                Addresses::Direct => self.nvk_ir,
+                Addresses::Identity => false,
+            }
+    }
+
     pub fn unported(&self) -> Option<&'static str> {
         if self.addresses == Addresses::Rebased && self.descriptors == Descriptors::Raw {
             // The card reads title addresses in its own descriptor words unrebased; the arena's base and size are in set 0, which only indexed descriptors declare.
             Some("rebased addresses with raw descriptors (#755 U10: rebased takes indexed descriptors)")
+        } else if self.nir && self.descriptors == Descriptors::Indexed {
+            Some("indexed descriptors in a NIR module, whose image instructions take the card's descriptors")
         } else {
             None
         }
@@ -228,6 +263,31 @@ impl Target {
             self.wave64 as u8,
             self.ray_nodes as u8,
         ]);
+    }
+
+    pub(super) fn hash_nir<H: std::hash::Hasher>(&self, state: &mut H) {
+        if self.nir {
+            state.write(b"pengvin-nir");
+            state.write(&crate::ir::nir::VERSION.to_le_bytes());
+        }
+    }
+
+    pub fn recodes(&self) -> bool {
+        self.recode && self.native_lanes() && !self.nvidia_shapes && !self.mesh_via_compute
+    }
+
+    pub fn card_buffers(&self) -> bool {
+        self.card_formats && matches!(self.gfx, HostGfx::Gfx11 | HostGfx::Gfx12)
+    }
+
+    pub(super) fn hash_recode<H: std::hash::Hasher>(&self, state: &mut H) {
+        if self.recodes() {
+            state.write(b"pengvin-recode");
+            state.write(&crate::recode::VERSION.to_le_bytes());
+        }
+        if self.card_buffers() {
+            state.write(b"pengvin-card-formats");
+        }
     }
 
     pub(super) fn hash_f2i_sat<H: std::hash::Hasher>(&self, state: &mut H) {
@@ -475,6 +535,7 @@ mod tests {
             mesh_statistics: false,
             mesh_rows: false,
             mesh_draws: false,
+            dispatch_grid: false,
             ngg_es_verts: 97,
             payload_bytes: 101,
             dispatch_threads: true,
@@ -512,6 +573,16 @@ mod tests {
                 user_data: 5,
                 slot: 6,
             }]),
+            table_views: vec![UsedResource {
+                kind: ResourceType::Srv,
+                root: RootType::Table,
+                table_offset_dwords: 337,
+                lower_bound: 347,
+                stride: 349,
+                dwords: 8,
+                user_data: 7,
+                slot: 8,
+            }],
             rq_null_tlas_counter: None,
             rq_part_off: None,
             variants: None,

@@ -135,6 +135,25 @@ pub mod fw_pool_guard {
         0x48,
     ];
 
+    pub const EMPTY_TEST_RVA: usize = FWPOOL_RVA + 0x10;
+    pub const EMPTY_TEST: [u8; 40] = [
+        0x48, 0x8B, 0x05, 0x61, 0x53, 0x56, 0x02, 0x41, 0x89, 0xCC, 0x41, 0xC1, 0xEC, 0x05, 0x42,
+        0x8B, 0x04, 0xA0, 0x0F, 0xA3, 0xC8, 0x72, 0x11, 0x48, 0x83, 0xC4, 0x48, 0x5B, 0x5D, 0x5F,
+        0x5E, 0x41, 0x5C, 0x41, 0x5D, 0x41, 0x5E, 0x41, 0x5F, 0xC3,
+    ];
+    pub const PENDING_RVA: usize = 0x77A_CCD8;
+
+    static PENDING: AtomicUsize = AtomicUsize::new(0);
+
+    fn empty(slot_idx: u32) -> bool {
+        let pending = PENDING.load(Ordering::Relaxed) as *const *const u32;
+        if pending.is_null() {
+            return false;
+        }
+        let word = unsafe { pending.read().add(slot_idx as usize >> 5).read() };
+        word >> (slot_idx & 31) & 1 == 0
+    }
+
     struct RecursiveMutex(UnsafeCell<std::mem::MaybeUninit<libc::pthread_mutex_t>>);
 
     // SAFETY: `pthread_mutex_t` is initialized exactly once in-place under `Once` before its
@@ -190,6 +209,9 @@ pub mod fw_pool_guard {
     }
 
     extern "win64" fn guarded_fw_pool_worker(slot_idx: u32) {
+        if empty(slot_idx) {
+            return;
+        }
         let lock = mutex();
         // SAFETY: initialized before the detour is placed; recursive on the owning thread.
         unsafe {
@@ -229,6 +251,16 @@ pub mod fw_pool_guard {
                 "fwPool guard: not placed, prologue bytes differ"
             );
             return;
+        }
+        if EMPTY_TEST_RVA + EMPTY_TEST.len() <= size && PENDING_RVA + 8 <= size {
+            let test = unsafe {
+                std::slice::from_raw_parts((base + EMPTY_TEST_RVA) as *const u8, EMPTY_TEST.len())
+            };
+            if test == EMPTY_TEST {
+                PENDING.store(base + PENDING_RVA, Ordering::Relaxed);
+            } else {
+                tracing::warn!("fwPool guard: empty slots still take the lock, instructions differ");
+            }
         }
         // Pre-initialize the recursive mutex before patching so workers never race on init.
         let _ = mutex();

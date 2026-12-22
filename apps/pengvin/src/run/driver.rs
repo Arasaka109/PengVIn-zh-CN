@@ -6,7 +6,7 @@ use pengvin_gpu::external::dlss::Arithmetic;
 use pengvin_gpu::settings::Card;
 use pengvin_gpu::vk::host::{MenuFacts, Rdna};
 
-use crate::settings::{Family, Settings, Vulkan};
+use crate::settings::{Family, FrameGeneration, Settings, Vulkan};
 
 const NVIDIA_VERSION: &str = "/proc/driver/nvidia/version";
 // System directories the Vulkan loader searches, in its order. Distros differ in where they put the
@@ -16,6 +16,17 @@ const NVIDIA_LIBRARY: &str = "libGLX_nvidia.so.0";
 const VM_UPDATE_MODE: &str = "/sys/module/amdgpu/parameters/vm_update_mode";
 
 pub use pengvin_core::gpu::{AMD, Gpu, NVIDIA, gpus};
+use pengvin_core::mesa::Driver as MesaDriver;
+
+fn pick_gpu<'a>(settings: &Settings, gpus: &'a [Gpu], vendor: u32) -> Option<&'a Gpu> {
+    gpus.iter()
+        .filter(|gpu| gpu.vendor == vendor)
+        .filter(|gpu| settings.driver.gpu.is_none_or(|card| {
+            card.vendor == gpu.vendor && Some(card.device) == gpu.device_id()
+        }))
+        .max_by_key(|gpu| (gpu.boot, gpu.memory))
+}
+
 pub(crate) fn discrete_rdna2(gpu: &Gpu) -> bool {
     gpu.vendor == AMD && gpu.device_id().is_some_and(MenuFacts::discrete_rdna2)
 }
@@ -85,8 +96,7 @@ impl Driver {
         if settings.driver.gpu.is_some_and(|card| card.vendor != NVIDIA) {
             return false;
         }
-        let nvidia = |path: &Path| icd_library(path).is_some_and(|lib| lib.ends_with(NVIDIA_LIBRARY));
-        let all_nvidia = |paths: &str| !paths.is_empty() && std::env::split_paths(paths).all(|path| nvidia(&path));
+        let all_nvidia = |paths: &str| !paths.is_empty() && std::env::split_paths(paths).all(|path| is_nvidia_icd(&path));
         let override_paths = |name: &str| settings.driver.env.iter().find_map(|(key, value)| (key.as_str() == name).then_some(value));
         if override_paths("VK_ADD_DRIVER_FILES").is_some_and(|paths| !all_nvidia(paths)) {
             return false;
@@ -96,7 +106,7 @@ impl Driver {
             return all_nvidia(paths);
         }
         if let Some(path) = &self.icd {
-            return nvidia(path);
+            return is_nvidia_icd(path);
         }
         override_paths("VK_ICD_FILENAMES").is_some_and(|paths| all_nvidia(paths))
     }
@@ -164,6 +174,31 @@ impl Driver {
         }
     }
 
+    pub fn mesa(&self, settings: &Settings) -> Option<MesaDriver> {
+        let icd = self.icd.as_ref()?;
+        match self.family {
+            Family::Radv if *icd == settings.paths.radv_icd() => Some(MesaDriver::Radv),
+            Family::Nvidia if *icd == settings.paths.nvk_icd() => Some(MesaDriver::Nvk),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn label(&self, settings: &Settings) -> &'static str {
+        match self.family {
+            Family::Radv => "radv",
+            Family::Nvidia if self.mesa(settings) == Some(MesaDriver::Nvk) => "nvk",
+            Family::Nvidia => "nvidia",
+        }
+    }
+
+    pub(crate) fn selected_gpu<'a>(&self, settings: &Settings, gpus: &'a [Gpu]) -> Option<&'a Gpu> {
+        let vendor = match self.family {
+            Family::Radv => AMD,
+            Family::Nvidia => NVIDIA,
+        };
+        pick_gpu(settings, gpus, vendor)
+    }
+
     pub(crate) fn radv(settings: &Settings) -> Self {
         Self { family: Family::Radv, icd: Some(settings.paths.radv_icd()), reason: "driver.vulkan".to_owned() }
     }
@@ -176,6 +211,14 @@ impl Driver {
         };
         let has_nvidia = || gpus.iter().any(|gpu| gpu.vendor == NVIDIA) || nvidia_version().is_some();
         let patched = Some(settings.paths.radv_icd());
+        let nvidia = |reason: &str| {
+            let selected = pick_gpu(settings, gpus, NVIDIA);
+            if selected.is_some_and(|gpu| gpu.sysfs.join("driver").read_link().is_ok_and(|p| p.ends_with("nouveau"))) {
+                named(Family::Nvidia, Some(settings.paths.nvk_icd()), reason)
+            } else {
+                Self::nvidia(reason)
+            }
+        };
         match &settings.driver.vulkan {
             Vulkan::Radv => Self::radv(settings),
             Vulkan::Host if has_nvidia() => Self::nvidia("driver.vulkan"),
@@ -183,7 +226,7 @@ impl Driver {
             Vulkan::Manifest { icd, family } => named(*family, Some(icd.to_path_buf()), "driver.vulkan"),
             Vulkan::Auto => {
                 match settings.driver.gpu.map(|card| card.vendor) {
-                    Some(NVIDIA) => return Self::nvidia("driver.gpu"),
+                    Some(NVIDIA) => return nvidia("driver.gpu"),
                     Some(AMD) => return named(Family::Radv, patched, "driver.gpu"),
                     _ => {}
                 }
@@ -194,11 +237,11 @@ impl Driver {
                     .max_by_key(|gpu| gpu.memory)
                     .map(|gpu| gpu.vendor);
                 match (boot, largest) {
-                    (Some(NVIDIA), _) => Self::nvidia("primary NVIDIA GPU"),
+                    (Some(NVIDIA), _) => nvidia("primary NVIDIA GPU"),
                     (Some(AMD), _) => named(Family::Radv, patched, "primary AMD GPU"),
-                    (_, Some(NVIDIA)) => Self::nvidia("largest GPU is NVIDIA"),
+                    (_, Some(NVIDIA)) => nvidia("largest GPU is NVIDIA"),
                     (_, Some(AMD)) => named(Family::Radv, patched, "largest GPU is AMD"),
-                    _ if has_nvidia() => Self::nvidia("NVIDIA GPU detected"),
+                    _ if has_nvidia() => nvidia("NVIDIA GPU detected"),
                     _ => named(Family::Radv, patched, "no NVIDIA GPU detected"),
                 }
             }
@@ -212,6 +255,7 @@ impl Driver {
         }
         Some(match (&settings.driver.vulkan, self.family) {
             (Vulkan::Manifest { .. }, _) => format!("no Vulkan driver manifest at {}", icd.display()),
+            (_, Family::Nvidia) if self.mesa(settings).is_some() => format!("pengvin setup builds the missing NVK driver at {}", icd.display()),
             (_, Family::Radv) => format!("no patched RADV at {}: pengvin setup builds it", icd.display()),
             _ => format!("no Vulkan driver manifest at {}", icd.display()),
         })
@@ -225,14 +269,22 @@ impl Driver {
         if let Some(icd) = &self.icd {
             set("VK_DRIVER_FILES", icd.to_string_lossy().into_owned());
         }
+        let nvk = self.mesa(settings) == Some(MesaDriver::Nvk);
+        if self.family == Family::Radv || nvk {
+            set("MESA_SHADER_CACHE_DIR", settings.paths.mesa_cache().to_string_lossy().into_owned());
+            set("MESA_SHADER_CACHE_MAX_SIZE", "32G".to_owned());
+        }
         match self.family {
             Family::Radv => {
-                set("MESA_SHADER_CACHE_DIR", settings.paths.mesa_cache().to_string_lossy().into_owned());
-                set("MESA_SHADER_CACHE_MAX_SIZE", "32G".to_owned());
                 set("RADV_EXPERIMENTAL", "transfer_queue".to_owned());
                 set("radv_gfx12_hiz_wa", "partial".to_owned());
                 set("RADV_PERFTEST", "localbos".to_owned());
+                // Only RDNA 3 acts on it: AMD's frame generation network is FP8, which that hardware lacks.
+                if settings.display.frame_generation == FrameGeneration::Fsr {
+                    set("radv_fp8_emulation", "1".to_owned());
+                }
             }
+            Family::Nvidia if nvk => {}
             Family::Nvidia => {
                 let cache = settings.paths.nvidia_cache().to_string_lossy().into_owned();
                 set("__GL_SHADER_DISK_CACHE", "1".to_owned());
@@ -251,12 +303,18 @@ impl Driver {
     pub fn cache(&self, settings: &Settings) -> PathBuf {
         match self.family {
             Family::Radv => settings.paths.mesa_cache(),
+            Family::Nvidia if self.mesa(settings).is_some() => settings.paths.mesa_cache(),
             Family::Nvidia => settings.paths.nvidia_cache(),
         }
     }
 
+    pub(crate) fn uses_nvrm(&self) -> bool {
+        self.family == Family::Nvidia
+            && self.icd.as_deref().is_none_or(is_nvidia_icd)
+    }
+
     pub fn identity(&self, gpus: &[Gpu]) -> std::io::Result<String> {
-        if self.family == Family::Nvidia
+        if self.uses_nvrm()
             && let Some(version) = nvidia_version()
         {
             let devices: Vec<String> = gpus
@@ -280,6 +338,10 @@ impl Driver {
     }
 }
 
+fn is_nvidia_icd(path: &Path) -> bool {
+    icd_library(path).is_some_and(|lib| lib.ends_with(NVIDIA_LIBRARY))
+}
+
 fn nvidia_icd(dirs: &[&Path]) -> Option<PathBuf> {
     dirs.iter().find_map(|dir| {
         let mut manifests: Vec<_> = std::fs::read_dir(dir).ok()?
@@ -288,7 +350,7 @@ fn nvidia_icd(dirs: &[&Path]) -> Option<PathBuf> {
             .collect();
         manifests.sort();
         manifests.into_iter().find(|path| {
-            icd_library(path).is_some_and(|lib| lib.ends_with(NVIDIA_LIBRARY)) && runs_here(path)
+            is_nvidia_icd(path) && runs_here(path)
         })
     })
 }

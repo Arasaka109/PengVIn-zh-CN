@@ -638,9 +638,14 @@ impl LiteralFile<'_> {
     }
 }
 
+mod texels;
+
+pub(in crate::d3d12x) const TEXEL_LAYOUT_REVISION: u8 = 3;
+
 pub(crate) struct IndexedDescriptors {
     ctx: &'static VkContext,
-    set_layout: VkDescriptorSetLayout,
+    layouts: [VkDescriptorSetLayout; 2],
+    texels: Option<texels::Table>,
     set: VkDescriptorSet,
     dummies: Vec<VkImageView>,
     pool: VkDescriptorPool,
@@ -660,7 +665,17 @@ impl IndexedDescriptors {
             held_elsewhere: crate::d3d12x::object_store::forget_here,
             stopped: crate::d3d12x::object_store::stop_keeping,
         });
-        Self::with_most(ctx, u32::MAX, literals)
+        let mut descriptors = Self::with_most(ctx, u32::MAX, literals)?;
+        if ctx.host().shader_target().is_some_and(|target| target.nvk_ir && target.addresses == pengvin_shader::spirv::Addresses::Direct) {
+            match texels::Table::new(ctx) {
+                Ok(table) => {
+                    descriptors.layouts[1] = table.layout;
+                    descriptors.texels = Some(table);
+                }
+                Err(why) => tracing::info!(%why, "formatted loads stay on device addresses"),
+            }
+        }
+        Ok(descriptors)
     }
 
     fn with_most(
@@ -682,7 +697,8 @@ impl IndexedDescriptors {
         let mut set_0 = Self {
             ctx,
             globals,
-            set_layout: set_layout(ctx, most)?,
+            layouts: [set_layout(ctx, most)?, VK_NULL_HANDLE],
+            texels: None,
             pool: VK_NULL_HANDLE,
             set: VK_NULL_HANDLE,
             dummies: Vec::new(),
@@ -692,7 +708,7 @@ impl IndexedDescriptors {
             ledger: LiteralLedger::default(),
         };
         set_0.pool = pool(ctx, most)?;
-        set_0.set = allocate_set(ctx, set_0.pool, set_0.set_layout)?;
+        set_0.set = allocate_set(ctx, set_0.pool, set_0.layouts[0])?;
         set_0.populate()?;
         tracing::info!(bindings = TOTAL_BINDINGS, "indexed descriptors: set 0 made");
         if let Some(literals) = literals {
@@ -738,12 +754,20 @@ impl IndexedDescriptors {
     }
 
     pub(crate) fn set_layouts(&self) -> &[VkDescriptorSetLayout] {
-        std::slice::from_ref(&self.set_layout)
+        &self.layouts[..1 + usize::from(self.texels.is_some())]
     }
 
     pub(crate) fn layout_description(&self) -> Vec<u8> {
         let most = self.slots.lock().unwrap_or_else(|e| e.into_inner()).most;
-        layout_description(most)
+        let mut bytes = layout_description(most);
+        if self.texels.is_some() {
+            bytes.extend_from_slice(format!("texel-windows-v{TEXEL_LAYOUT_REVISION}").as_bytes());
+        }
+        bytes
+    }
+
+    pub(crate) fn texel_windows(&self) -> bool {
+        self.texels.is_some()
     }
 
     #[inline]
@@ -754,8 +778,8 @@ impl IndexedDescriptors {
                 bind_point,
                 layout,
                 0,
-                1,
-                &self.set,
+                self.set_layouts().len() as u32,
+                [self.set, self.texels.as_ref().map_or(0, |t| t.set)].as_ptr(),
                 0,
                 std::ptr::null(),
             );
@@ -1692,7 +1716,7 @@ impl Drop for IndexedDescriptors {
         let ctx = self.ctx;
         unsafe {
             (ctx.dev.destroy_descriptor_pool)(ctx.device, self.pool, std::ptr::null());
-            (ctx.dev.destroy_descriptor_set_layout)(ctx.device, self.set_layout, std::ptr::null());
+            (ctx.dev.destroy_descriptor_set_layout)(ctx.device, self.layouts[0], std::ptr::null());
             for view in self.dummies.drain(..) {
                 (ctx.dev.destroy_image_view)(ctx.device, view, std::ptr::null());
             }

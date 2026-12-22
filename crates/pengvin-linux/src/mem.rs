@@ -6,12 +6,14 @@ use std::ptr::NonNull;
 
 pub mod dirty;
 mod host;
+mod large;
 mod mapping;
 mod own;
 mod read;
 mod table;
 
 pub use host::{HostRun, host_gap, host_run, kernel_access, next_host_segment, protect_host};
+pub use large::{Large, make_large};
 pub use mapping::Mapping;
 pub use own::{copy_from, copy_to};
 pub(crate) use read::title;

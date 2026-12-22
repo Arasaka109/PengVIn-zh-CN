@@ -121,8 +121,11 @@ pub fn detect(gpu: Option<[u32; 2]>) -> Result<Hardware> {
     } else {
         None
     };
+    let info = vulkan(vendor_id, device);
     let vram = if vendor == Vendor::Nvidia {
-        nvidia_memory(dir.file_name().and_then(|n| n.to_str()).unwrap_or_default())
+        info.vram.unwrap_or_else(|| {
+            nvidia_memory(dir.file_name().and_then(|n| n.to_str()).unwrap_or_default())
+        })
     } else {
         read(dir.join("mem_info_vram_total"))
             .and_then(|s| s.parse().ok())
@@ -150,7 +153,6 @@ pub fn detect(gpu: Option<[u32; 2]>) -> Result<Hardware> {
     let rebar = pengvin_core::gpu::pci_window(&dir)
         .filter(|_| vram > 512 << 20)
         .map(|n| n > 256 << 20 && n >= vram * 9 / 10);
-    let info = vulkan(vendor_id, device);
     // After the kernel driver, so a target's driver filter that names it still matches.
     let driver = match &info.mesa {
         Some(mesa) if !driver.contains(mesa.as_str()) => format!("{driver} · {mesa}"),
@@ -182,6 +184,7 @@ pub fn detect(gpu: Option<[u32; 2]>) -> Result<Hardware> {
 #[derive(Clone, Default)]
 struct VulkanInfo {
     name: Option<String>,
+    vram: Option<u64>,
     extensions: Vec<String>,
     /// The Mesa release the driver came from, as "Mesa 26.0.1", where it is Mesa's.
     mesa: Option<String>,
@@ -252,7 +255,14 @@ fn vulkan(vendor: u32, device: u32) -> VulkanInfo {
                         .map(str::trim)
                         .filter(|info| info.starts_with("Mesa ") && info.len() <= 64 && !info.chars().any(char::is_control))
                         .map(str::to_owned);
+                    let memory = instance.get_physical_device_memory_properties(card);
+                    let vram = memory.memory_heaps_as_slice().iter()
+                        .filter(|heap| heap.flags.contains(ash::vk::MemoryHeapFlags::DEVICE_LOCAL))
+                        .map(|heap| heap.size)
+                        .max()
+                        .filter(|size| *size > 0);
                     Some(VulkanInfo {
+                        vram,
                         mesa,
                         name,
                         extensions: instance

@@ -25,6 +25,7 @@
 //! when that is not enough it goes past the cap, counted, rather than be refused.
 
 use super::{BTreeMap, Host, PAGE, StreamPagerOwner};
+use crate::title::assets;
 use std::ops::Range;
 use std::time::Instant;
 use pengvin_game::pager::Kind;
@@ -37,6 +38,9 @@ pub(crate) const GRAIN: usize = 2 << 20;
 
 pub(crate) trait Views {
     fn pool(&mut self, len: usize) -> Option<u32>;
+    fn shared_streaming_pool(&mut self, _len: usize) -> Option<u32> {
+        None
+    }
     /// Shows bytes `[offset, offset + len)` of `pool` at `at`.
     fn show(&mut self, pool: u32, offset: usize, at: usize, len: usize) -> bool;
     fn hide(&mut self, at: usize, len: usize) -> bool;
@@ -223,6 +227,10 @@ pub(crate) fn stock_counts() -> ([usize; 2], [u64; 2]) {
 }
 
 impl Views for UnifiedMemory {
+    fn shared_streaming_pool(&mut self, len: usize) -> Option<u32> {
+        um::shared_streaming_pool(len as u64)
+    }
+
     fn pool(&mut self, len: usize) -> Option<u32> {
         if let Some(slot) = stock_slot(len)
             && let Some(id) = STOCK.lock().unwrap_or_else(|e| e.into_inner())[slot].pop()
@@ -314,6 +322,7 @@ struct PagePool {
 #[derive(Clone, Copy, Debug)]
 struct Block {
     pool: u32,
+    shared_streaming: bool,
     /// 64 KiB pages of live extents in it.
     live: u32,
     /// When it last became unused, by the backing's own clock.
@@ -604,7 +613,8 @@ impl<V: Views> ProviderBacking<V> {
     fn make(&mut self, index: usize, kind: Kind) -> bool {
         let len = self.block_range(index).len();
         self.counts.calls += 1;
-        let Some(pool) = self.views.pool(len) else {
+        let shared = self.wants_vram(kind).then(|| self.views.shared_streaming_pool(len)).flatten();
+        let Some(pool) = shared.or_else(|| self.views.pool(len)) else {
             self.counts.refused_pools += 1;
             return false;
         };
@@ -614,6 +624,7 @@ impl<V: Views> ProviderBacking<V> {
             index,
             Block {
                 pool,
+                shared_streaming: shared.is_some(),
                 live: 0,
                 idle_since: self.clock,
                 kind,
@@ -654,6 +665,9 @@ impl<V: Views> ProviderBacking<V> {
     /// block whose bind the driver refused is stuck: the redirect may still land at a later flush
     /// of the card's binds, so what the card reads there is not known.
     fn bind_block(&mut self, index: usize) -> bool {
+        if self.blocks[&index].shared_streaming {
+            return true;
+        }
         use pengvin_gpu::pager_vram::Bind;
         let range = self.block_range(index);
         let paused = self.bind_refused.is_some_and(|at| at.elapsed() < VRAM_BIND_PAUSE);
@@ -792,6 +806,12 @@ impl<V: Views> ProviderBacking<V> {
                     "stream pager: a commit into a block holding live chunks of the other memory is refused"
                 );
                 return false;
+            }
+            if block.shared_streaming && !want {
+                if !self.trim(Victim::Block(index, block.idle_since)) {
+                    return false;
+                }
+                continue;
             }
             if block.vram && !want && !self.unbind_block(index) {
                 return false;
@@ -1364,7 +1384,6 @@ impl<V: Views> ProviderBacking<V> {
     /// Gives back `victim` if it is still idle since the same time: hidden at both windows, its
     /// pool freed, all under the caller's hold ([`Self::detach`], [`retire`], [`Self::reattach`]
     /// in one). True when it went.
-    #[cfg(test)]
     pub(crate) fn trim(&mut self, victim: Victim) -> bool {
         let Some(detached) = self.detach(victim) else {
             return false;
@@ -1697,6 +1716,7 @@ impl StreamPagerOwner<ProviderBacking> {
             }
             return Err(Refusal::Registration);
         }
+        assets::open(cpu);
         Ok(owner)
     }
 }
@@ -1774,7 +1794,9 @@ impl<V: Views> Host for ProviderBacking<V> {
                 .any(|index| self.blocks.get(&index).is_some_and(|block| block.stuck))
     }
 
-    fn released(&mut self, _: usize, _: usize) {}
+    fn released(&mut self, at: usize, len: usize) {
+        assets::released(at, len);
+    }
 
     fn unmapped(&mut self, _: usize, _: usize) {}
 }

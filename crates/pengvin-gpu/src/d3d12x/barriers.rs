@@ -1637,7 +1637,7 @@ fn fill_span(d: &Discard, gfx12: bool) -> Option<(u64, u64)> {
     let whole = d.mips_layers() == (0, desc.mip_levels, 0, desc.array_layers);
     let (start, end) = super::discard_zero::fill_span(whole, at, d.native.memory_size)?;
     let bytes = end - start;
-    (crate::um::mapped(start as usize, bytes as usize) && crate::um::identity_buffer_at(start, bytes).is_some()).then_some((start, end))
+    (crate::um::mapped(start as usize, bytes as usize) && crate::um::transfer_buffer_at(start, bytes).is_some()).then_some((start, end))
 }
 
 /// `fill` and `need`: every range `fill_span` takes is zeroed through its bytes at the title address: the spans
@@ -1654,11 +1654,11 @@ fn zero_discards_filled(cmd: VkCommandBuffer, discards: &[Discard], spans: &[Opt
         dirty.clear_all();
         return (0, 0);
     };
-    let fits = |start: u64, end: u64| crate::um::identity_buffer_at(start, end - start).is_some();
+    let fits = |start: u64, end: u64| crate::um::transfer_buffer_at(start, end - start).is_some();
     let fills = super::discard_zero::merged(spans.iter().flatten().copied().collect(), fits);
     let buffers: Option<Vec<(u64, u64, u64)>> = fills
         .iter()
-        .map(|&(start, end)| crate::um::identity_buffer_at(start, end - start).map(|(buffer, offset)| (buffer, offset, end - start)))
+        .map(|&(start, end)| crate::um::transfer_buffer_at(start, end - start).map(|(buffer, offset)| (buffer, offset, end - start)))
         .collect();
     // `fill_span` found a buffer for every span and `merged` joins only what one buffer takes: without them, as `each`.
     let Some(buffers) = buffers else {

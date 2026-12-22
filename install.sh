@@ -4,7 +4,7 @@ set -euo pipefail
 rid=z2K8fticzSEZb5PF9YDFk2GHY3V3b
 delegate=z6MkkqggdCL9gzKmDcrEYVjT4NW5TbB8E6jmkrnW34sj9oih
 stable_base=2aba0df3a036603e61fdfbdd8408781f5c2bd4c9
-unstable_base=4310c02a498b15b41cf692ffa2e4392aa3b43dc9
+unstable_base=8c15f8748c80d16492563b81069091075a3f1b8f
 box=pengvin
 box_image=docker.io/library/archlinux:latest
 box_mark=/etc/pengvin-installer-box
@@ -606,10 +606,8 @@ main() {
   if [[ $mode == --check ]]; then
     echo "$release"
     if [[ $history == true ]]; then
-      git -C "$store" log --first-parent --skip=1 --no-show-signature --format='%H%x09%cs%x09%s' "$release" -- ||
+      git -C "$store" log -z --first-parent --no-show-signature --format='%H%x09%cs%x09%s%x09%b' "$release" -- ||
         stop "Cannot read the $branch history." 30
-      git -C "$store" show --no-patch --no-show-signature --format='%x00%B' "$release" -- ||
-        stop "Cannot read the $branch release notes." 30
     fi
     return
   fi

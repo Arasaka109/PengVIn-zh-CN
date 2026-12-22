@@ -45,6 +45,7 @@ fn main() {
     shader("neural_input", "dlssnr/hdr.comp", &[]);
     shader("neural_restore", "dlssnr/hdr.comp", &["-DRESTORE"]);
     shader("flow", "dlssg/xefg/flow.comp", &[]);
+    shader("edge_guard", "dlssg/edge_guard.comp", &[]);
     // Built without -Os: its float steps must reach the driver exactly as written, so nothing folds or reorders them first.
     let mod_layer = "src/hud/mod_layer.comp";
     println!("cargo:rerun-if-changed={mod_layer}");

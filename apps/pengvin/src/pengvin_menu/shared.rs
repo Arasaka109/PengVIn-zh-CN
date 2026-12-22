@@ -95,6 +95,7 @@ keys! {
     MINIMAP_ZOOM = "display.minimap_zoom";
     MENU_VERBOSE = "dev.menu_verbose";
     REFRESH_SLOTS = "display.refresh_slots";
+    XEFG_ASYNC = "display.xefg_async";
     TREE_LOD = "display.tree_lod_distance";
     MOUSE_SENSITIVITY = "input.mouse_sensitivity";
     AIM_SENSITIVITY = "input.mouse_aim_sensitivity";

@@ -343,6 +343,7 @@ pub(super) struct Trace {
     pub(super) mesh_stores: HashMap<u32, Vec<(usize, usize, Vec<u32>)>>,
     pub(super) loads: Vec<(u64, u64)>,
     pub(super) undefined: BTreeSet<u64>,
+    pub(super) workgroup_accesses: Vec<(u32, usize)>,
     stores: HashMap<u64, usize>,
 }
 
@@ -711,6 +712,11 @@ impl Lane {
                 let n = count(types, a[0]);
                 match ptrs[&a[2]] {
                     Ptr::Var { var, at, shared: group, .. } => {
+                        if group {
+                            for k in 0..n {
+                                trace.workgroup_accesses.push((OP_LOAD, at + k));
+                            }
+                        }
                         let data = if group { &shared[&var] } else { &vars[&var] };
                         data[at..at + n].to_vec()
                     }
@@ -733,6 +739,11 @@ impl Lane {
                 let value = v(&a[1]);
                 match ptrs[&a[0]] {
                     Ptr::Var { var, at, shared: group, .. } => {
+                        if group {
+                            for k in 0..value.len() {
+                                trace.workgroup_accesses.push((OP_STORE, at + k));
+                            }
+                        }
                         let store = if group { shared } else { vars };
                         store.get_mut(&var).unwrap()[at..at + value.len()].copy_from_slice(value);
                     }
@@ -767,7 +778,9 @@ impl Lane {
                 }
                 return;
             }
-            OP_ATOMIC_COMPARE_EXCHANGE | OP_ATOMIC_I_ADD | OP_ATOMIC_OR => {
+            OP_ATOMIC_COMPARE_EXCHANGE | OP_ATOMIC_I_ADD | OP_ATOMIC_I_SUB | OP_ATOMIC_EXCHANGE
+            | OP_ATOMIC_AND | OP_ATOMIC_OR | OP_ATOMIC_XOR | OP_ATOMIC_U_MIN | OP_ATOMIC_U_MAX
+            | OP_ATOMIC_S_MIN | OP_ATOMIC_S_MAX => {
                 let exchange = |old: Value| {
                     assert!(!old.undefined(), "atomic on undefined bits");
                     if op == OP_ATOMIC_COMPARE_EXCHANGE {
@@ -776,16 +789,31 @@ impl Lane {
                         if old.bits == comparator.bits { s(&a[6]) } else { old }
                     } else {
                         let value = s(&a[5]);
-                        let bits = if op == OP_ATOMIC_I_ADD {
-                            old.bits.wrapping_add(value.bits)
-                        } else {
-                            old.bits | value.bits
+                        let width = rw(a[0]);
+                        let m = mask(width);
+                        let old_u = old.bits & m;
+                        let arg_u = value.bits & m;
+                        let bits = match op {
+                            OP_ATOMIC_I_ADD => old_u.wrapping_add(arg_u),
+                            OP_ATOMIC_I_SUB => old_u.wrapping_sub(arg_u),
+                            OP_ATOMIC_EXCHANGE => arg_u,
+                            OP_ATOMIC_AND => old_u & arg_u,
+                            OP_ATOMIC_OR => old_u | arg_u,
+                            OP_ATOMIC_XOR => old_u ^ arg_u,
+                            OP_ATOMIC_U_MIN => old_u.min(arg_u),
+                            OP_ATOMIC_U_MAX => old_u.max(arg_u),
+                            OP_ATOMIC_S_MIN => (sext(old_u, width).min(sext(arg_u, width))) as u64,
+                            OP_ATOMIC_S_MAX => (sext(old_u, width).max(sext(arg_u, width))) as u64,
+                            _ => unreachable!(),
                         };
-                        Value::new(bits & mask(rw(a[0])), value.undefined())
+                        Value::new(bits & m, value.undefined())
                     }
                 };
                 let old = match ptrs[&a[2]] {
                     Ptr::Var { var, at, shared: group, .. } => {
+                        if group {
+                            trace.workgroup_accesses.push((op, at));
+                        }
                         let store = if group { shared } else { vars };
                         let word = &mut store.get_mut(&var).unwrap()[at];
                         let new = exchange(*word);

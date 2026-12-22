@@ -1,11 +1,10 @@
-mod builder;
+mod masked_exits;
 mod c2;
 pub use c2::{SUN_BIAS_WORD, SUN_INSET, sun_caster_program, sun_mask_program};
 mod cfg;
 pub use cfg::BarrierPaths;
 mod addresses;
 mod check;
-mod dead_code;
 mod exact;
 mod execflow;
 mod float_mode;
@@ -14,13 +13,12 @@ mod fuse_waterfalls;
 pub mod fsr4;
 pub mod ftz_probe;
 pub use float_mode::{FloatModeRoute, unsupported_float_mode};
-mod gvn;
-mod mem2reg;
-mod module;
+mod nvk;
 mod harness;
 mod image;
 mod image_indexed;
 pub mod indexed_abi;
+pub mod texel;
 mod lower;
 mod raw_reflections;
 mod tree;
@@ -32,12 +30,14 @@ pub mod family;
 mod mem;
 pub mod merged;
 use mem::CARD_CHECK_SCALAR_LOAD;
+pub(crate) use mem::{format_bytes, format_channels};
 pub use mem::{
     CARD_CHECK_HEAD, CARD_CHECK_KEPT, CARD_CHECK_KINDS, CARD_CHECK_RECORD, CARD_FORMATS_GFX12,
     card_format_candidates, gfx11_buffer_format,
 };
 pub mod op_tally;
-pub(crate) mod ops;
+pub(crate) use crate::ir::ops;
+use crate::ir::builder;
 mod pcrel;
 mod psin;
 pub use psin::{PixelIo, pixel_io};
@@ -52,15 +52,15 @@ pub use rt_census::{Lift, ProgramCensus, Site, Totals, Verdict, rt_census};
 pub use rounding::{HalfRounding, follows as follows_half_rounding, rounds_by_mode};
 mod salu;
 mod shape;
-mod simplify;
 pub use shape::{SpirvShape, spirv_shape};
 mod table_cbv;
-pub use table_cbv::table_cbv_resources;
+pub use table_cbv::{table_cbv_resources, table_views};
 mod target;
 pub use target::{Addresses, DenormIndependence, Descriptors, LdsLimits, RayNodes, Target, Wave64};
 mod buffer_modes;
 pub use buffer_modes::census as buffer_modes_census;
 mod mesh_stream;
+pub(crate) use mesh_stream::writes_memory;
 pub use mesh_stream::{MeshStream, STREAM_ADDRESS, STREAM_BASE, STREAM_FIRST_GROUP};
 mod task;
 #[cfg(test)]
@@ -158,6 +158,55 @@ impl HostGfx {
 }
 
 pub const DISPATCH_THREADS: u32 = 32;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct DispatchRows {
+    width: usize,
+}
+
+impl DispatchRows {
+    pub const COMMON: usize = 4;
+
+    pub const fn new(user: u8) -> Self {
+        Self { width: if user > 10 { 7 } else { 6 } }
+    }
+
+    pub const fn count(self) -> usize {
+        if self.width == 6 { 7 } else { 6 }
+    }
+
+    pub const fn starts(self) -> std::ops::Range<usize> {
+        Self::COMMON + self.width..16
+    }
+
+    pub const fn words(self, index: usize) -> std::ops::Range<usize> {
+        let start = match index {
+            0 => Self::COMMON,
+            1 | 2 => 8 + index * 8,
+            _ => DISPATCH_THREADS as usize + 3 + (index - 3) * (self.width + 1),
+        };
+        start..start + self.width
+    }
+
+    pub const fn threads(self, index: usize) -> usize {
+        if index == 0 { DISPATCH_THREADS as usize } else { self.words(index).end }
+    }
+}
+
+const _: () = {
+    let mut user = 5;
+    while user <= 11 {
+        let layout = DispatchRows::new(user);
+        assert!(layout.words(0).end >= user as usize);
+        assert!(layout.starts().end - layout.starts().start == layout.count() - 1);
+        assert!(layout.starts().end <= layout.words(1).start);
+        assert!(layout.threads(1) < layout.words(2).start);
+        assert!(layout.threads(2) < layout.threads(0));
+        assert!(layout.threads(0) + 2 < layout.words(3).start);
+        assert!(layout.threads(layout.count() - 1) < 64);
+        user += 1;
+    }
+};
 
 pub const QUAD_HIDDEN: u32 = 63;
 pub const PIXEL_OFFSETS: u32 = 32;
@@ -359,6 +408,8 @@ pub fn checked_pixel_splits(
     Ok(psin::splits_wanted(cfg, cntl, in_control, opts))
 }
 
+pub use psin::unlinked_reads;
+
 pub fn pixel_reads(code: &[u8], opts: &ShaderOptions) -> Option<[u64; 4]> {
     psin::reads(code, opts).map(|(mask, _)| mask)
 }
@@ -472,6 +523,7 @@ pub struct StageInputs {
     pub ps_per_sample: bool,
     pub ps_dual_source: bool,
     pub table_cbvs: Vec<crate::native::UsedResource>,
+    pub table_views: Vec<crate::native::UsedResource>,
     pub pixel_offsets: Option<PixelOffsets>,
     pub mesh_offset: Option<MeshOffset>,
     pub raw_reflections: bool,
@@ -568,6 +620,7 @@ impl StageInputs {
             mesh_draws: self.mesh_draws,
             mesh_topology: self.mesh_topology,
             table_cbvs: self.table_cbvs.into(),
+            table_views: self.table_views,
             pixel_offsets: self.pixel_offsets,
             mesh_offset: self.mesh_offset,
             raw_reflections: self.raw_reflections,
@@ -619,6 +672,7 @@ pub struct ShaderOptions {
     pub mesh_statistics: bool,
     pub mesh_rows: bool,
     pub mesh_draws: bool,
+    pub dispatch_grid: bool,
     pub ngg_es_verts: u32,
     pub payload_bytes: u32,
     pub dispatch_threads: bool,
@@ -641,6 +695,7 @@ pub struct ShaderOptions {
     pub card_check_takes: bool,
     pub vertex_buffer_extents: HashedVertexExtents,
     pub table_cbvs: HashedTableCbvs,
+    pub table_views: Vec<crate::native::UsedResource>,
     pub rq_null_tlas_counter: Option<u64>,
     /// A ray-tracing part's switch: the word's address and the part's bit. While the bit is set, this
     /// program's ray queries see no TLAS, so its rays miss; the host flips it live, with no new build.
@@ -686,6 +741,7 @@ impl std::hash::Hash for ShaderOptions {
             mesh_statistics,
             mesh_rows,
             mesh_draws,
+            dispatch_grid,
             ngg_es_verts,
             payload_bytes,
             dispatch_threads,
@@ -704,6 +760,7 @@ impl std::hash::Hash for ShaderOptions {
             card_check_takes,
             vertex_buffer_extents,
             table_cbvs,
+            table_views,
             rq_null_tlas_counter,
             rq_part_off,
             variants,
@@ -743,6 +800,9 @@ impl std::hash::Hash for ShaderOptions {
         }
         let Target {
             gfx,
+            nir: _,
+            recode: _,
+            card_formats: _,
             descriptors: _,
             addresses: _,
             wave64: _,
@@ -750,6 +810,7 @@ impl std::hash::Hash for ShaderOptions {
             compute_derivative_groups,
             pack_half_not_rtz,
             native_mix_f16,
+            storage_input_output16,
             rounds_halves_toward_zero,
             fragment_barycentric,
             gfx11_native_buffers,
@@ -764,6 +825,13 @@ impl std::hash::Hash for ShaderOptions {
             guarded_lane_shuffle: _,
             widen_rcp_f16: _,
             nvidia_shapes: _,
+            compute_ssa: _,
+            nvk_ir: _,
+            nvk_constants: _,
+            nvk_blocks: _,
+            nvk_vectors: _,
+            nvk_texel_slots: _,
+            texel_windows: _,
             turns: _,
             log2: _,
             flushes_f32_denormals: _,
@@ -779,7 +847,10 @@ impl std::hash::Hash for ShaderOptions {
             fast_shaders,
             automatic_shaders: _,
         } = target;
-        if *mesh_via_compute && matches!(stage, ShaderStage::Mesh | ShaderStage::Pixel) {
+        if *mesh_via_compute
+            && (*stage == ShaderStage::Mesh
+                || *stage == ShaderStage::Pixel && (!target.nvk_ir || psin::primitive_count(*ps_in_control) != 0))
+        {
             state.write(b"mesh-stream-v1");
         }
         if *stage == ShaderStage::Mesh && pixel_reads.0.is_some() && target.compact_mesh_streams() {
@@ -821,6 +892,9 @@ impl std::hash::Hash for ShaderOptions {
         if *mesh_draws {
             state.write(b"pengvin-mesh-materials-v1");
         }
+        if *dispatch_grid {
+            state.write(b"pengvin-dispatch-grid-v2");
+        }
         if *mesh_statistics {
             state.write(b"pengvin-mesh-statistics-v1");
         }
@@ -830,6 +904,9 @@ impl std::hash::Hash for ShaderOptions {
         std::hash::Hash::hash(gfx, state);
         std::hash::Hash::hash(pack_half_not_rtz, state);
         std::hash::Hash::hash(native_mix_f16, state);
+        if !storage_input_output16 {
+            state.write(b"wide-half-interface-v1");
+        }
         std::hash::Hash::hash(float_mode, state);
         std::hash::Hash::hash(rounds_halves_toward_zero, state);
         std::hash::Hash::hash(fragment_barycentric, state);
@@ -855,8 +932,57 @@ impl std::hash::Hash for ShaderOptions {
         target.hash_seams(state);
         target.hash_extra_facts(state);
         target.hash_nvidia_shapes(state);
+        if self.compute_ssa() {
+            state.write(b"pengvin-compute-ssa-v1");
+        }
+        if self.nvk_ir() {
+            state.write(b"pengvin-nvk-ir-v2");
+            if self.target.nvk_blocks {
+                state.write(b"pengvin-nvk-block-reads-v2");
+            }
+            if !self.wave64 {
+                state.write(b"pengvin-nvk-lane-masks-v4");
+            }
+        }
+        if self.nvk_pixel() {
+            state.write(b"pengvin-nvk-pixel-predicates-v3");
+        }
+        if self.nvk_vectors() {
+            state.write(b"pengvin-nvk-vectors-v3");
+        }
+        if self.nvk_resources() {
+            state.write(b"pengvin-nvk-resource-flow-v1");
+        }
+        if self.nvk_constants() {
+            state.write(b"pengvin-nvk-warp-constants-v2");
+        }
+        if self.nvk_views() {
+            state.write(b"pengvin-nvk-table-views-v2");
+            if self.target.texel_windows {
+                if self.target.nvk_texel_slots {
+                    state.write(b"pengvin-nvk-texel-slots-v1");
+                } else {
+                    state.write(b"pengvin-nvk-texel-windows-v4");
+                }
+            }
+            std::hash::Hash::hash(table_views, state);
+        }
+        if target.nvk_ir && rq_part_off.is_some() {
+            state.write(b"pengvin-nvk-rt-pages-v1");
+        }
+        if target.nvk_ir && self.compute_ssa() && *wave64 && *compute_rsrc2 == 0x194 && *vgprs == 72 {
+            state.write(b"pengvin-nvk-material-class-v1");
+        }
+        if self.nvk_mesh() {
+            state.write(b"pengvin-nvk-mesh-v3");
+        }
+        if self.nvk_waves() {
+            state.write(b"pengvin-nvk-waves-v4");
+        }
         target.hash_partial_hw_f32_flush(state);
         target.hash_f2i_sat(state);
+        target.hash_nir(state);
+        target.hash_recode(state);
         target.hash_abs_as_select(state);
         target.hash_rtz_f32(state);
         if target.rdna1_boxes() {
@@ -935,6 +1061,7 @@ impl Default for ShaderOptions {
             mesh_statistics: false,
             mesh_rows: false,
             mesh_draws: false,
+            dispatch_grid: false,
             ngg_es_verts: 0,
             payload_bytes: 0,
             dispatch_threads: false,
@@ -952,6 +1079,7 @@ impl Default for ShaderOptions {
             card_check_program: 0,
             card_check_takes: false,
             table_cbvs: HashedTableCbvs::default(),
+            table_views: Vec::new(),
             rq_null_tlas_counter: None,
             rq_part_off: None,
             variants: None,
@@ -963,6 +1091,85 @@ impl Default for ShaderOptions {
 }
 
 impl ShaderOptions {
+    fn nvk_material(&self, code: &[u8]) -> bool {
+        self.target.nvk_ir && self.target.wave64 == Wave64::Paired && lower::is_s45_material(code, self)
+    }
+
+    fn compute_ssa(&self) -> bool {
+        self.target.compute_ssa
+            && self.stage == ShaderStage::Compute
+            && self.harness.is_none()
+            && self.probe.is_none()
+    }
+
+    fn nvk_pixel(&self) -> bool {
+        self.target.nvk_ir
+            && self.target.compute_ssa
+            && self.target.wave64 == Wave64::Paired
+            && self.target.descriptors == Descriptors::Indexed
+            && self.stage == ShaderStage::Pixel
+            && self.harness.is_none()
+            && self.probe.is_none()
+            && self.card_check.is_none()
+            && self.card_range.is_none()
+    }
+
+    fn nvk_vectors(&self) -> bool {
+        self.target.nvk_vectors && self.nvk_constants()
+    }
+
+    fn nvk_resources(&self) -> bool {
+        self.target.nvk_texel_slots && self.nvk_vectors()
+    }
+
+    fn nvk_constants(&self) -> bool {
+        self.target.nvk_constants && (self.nvk_ir() || self.nvk_pixel())
+            && self.target.addresses == Addresses::Direct && !self.strip_custom_ext_for_validation
+    }
+
+    fn nvk_views(&self) -> bool {
+        !self.table_views.is_empty()
+            && self.target.nvk_ir
+            && (self.nvk_pixel() || self.compute_ssa() || self.target.mesh_via_compute && self.nvk_mesh())
+            && self.target.descriptors == Descriptors::Indexed
+            && self.card_check.is_none()
+            && self.target.addresses == Addresses::Direct
+            && self.variants.is_none()
+            && self.card_range.is_none()
+    }
+
+    fn nvk_mesh(&self) -> bool {
+        self.target.compute_ssa
+            && self.target.nvk_ir
+            && self.target.wave64 == Wave64::Paired
+            && self.stage == ShaderStage::Mesh
+            && self.wave64
+            && self.workgroup_size == [128, 1, 1]
+            && self.ngg_es_verts != 0
+            && self.payload_bytes == 0
+            && self.harness.is_none()
+            && self.probe.is_none()
+            && self.card_check.is_none()
+    }
+
+    fn nvk_waves(&self) -> bool {
+        self.target.nvk_ir
+            && self.compute_ssa()
+            && self.wave64
+            && self.target.wave64 == Wave64::Paired
+            && self.card_check.is_none()
+            && !self.strip_custom_ext_for_validation
+    }
+
+    fn nvk_ir(&self) -> bool {
+        self.target.nvk_ir
+            && (self.compute_ssa() || self.target.mesh_via_compute && self.nvk_mesh())
+            && self.card_check.is_none()
+            && self.target.addresses == Addresses::Direct
+            && self.target.descriptors == Descriptors::Indexed
+            && !self.strip_custom_ext_for_validation
+    }
+
     fn native_rdna3(&self) -> bool {
         self.target.gfx == HostGfx::Gfx11
             && self.target.gfx11_native_buffers
@@ -1239,7 +1446,8 @@ fn emit(
     // The group keeps `Paired`'s flat shape; the lowering is the one for a host's own waves.
     let flat = flat_local_size(options);
     let halves;
-    let wave = wave64::Wave64Vars::analyze(&cfg, options, &rq_plan);
+    let mut wave = wave64::Wave64Vars::analyze(&cfg, options, &rq_plan);
+    wave.halves |= options.nvk_material(code);
     let options = if wave.halves {
         halves = ShaderOptions {
             target: Target { wave64: Wave64::Native, ..options.target },
@@ -1264,7 +1472,16 @@ fn lift<'a>(
 ) -> Result<(std::borrow::Cow<'a, cfg::Cfg>, rayquery::Plan, Option<task::PairedMesh>), SpirvError> {
     use std::borrow::Cow;
     let (wave64, vgprs) = (options.wave64, options.vgprs);
-    let mut cfg = if let Some(slot) = previous.filter(|_| code.len() <= 256 << 10 && options.variants.is_none()) {
+    let mut cfg = if options.nvk_material(code) {
+        let mut list = crate::gfx10::decode(code)?;
+        list.retain(|inst| !matches!(inst.offset, 0x23c..0x520 | 0x86c..0xb50));
+        for inst in &mut list {
+            if matches!(inst.offset, 0x520 | 0xb50) {
+                inst.words[0] = (inst.words[0] & !511) | (256 + 11);
+            }
+        }
+        Cow::Owned(cfg::Cfg::from_decoded(list, code.len(), wave64, vgprs)?)
+    } else if let Some(slot) = previous.filter(|_| code.len() <= 256 << 10 && options.variants.is_none()) {
         let recording = crate::dependencies::Recording::start();
         if !slot.as_ref().is_some_and(|d| d.wave64 == wave64 && d.vgprs == vgprs && &*d.code == code) {
             let cfg = cfg::Cfg::build(code, wave64, vgprs)?;
@@ -1341,6 +1558,7 @@ fn lift<'a>(
     };
     if !rq_plan.is_active() {
         fuse_waterfalls::fuse(&mut cfg, options);
+        masked_exits::simplify(&mut cfg, options);
     }
     Ok((cfg, rq_plan, paired_mesh))
 }
@@ -1430,8 +1648,35 @@ pub fn full_compute_waves([x, y, z]: [u32; 3]) -> bool {
     threads != 0 && threads.is_multiple_of(64)
 }
 
+pub fn is_module(words: &[u32]) -> bool {
+    matches!(words, [ops::SPIRV_MAGIC | crate::ir::nir::MAGIC, _, _, _, _, ..]) || crate::recode::is_module(words)
+}
+
+pub fn has_control_barrier(words: &[u32]) -> bool {
+    use crate::ir::nir;
+    match words {
+        &[nir::MAGIC, _, _, _, facts, ..] => facts & nir::HAS_BARRIER != 0,
+        &[crate::recode::MAGIC, _, _, _, facts, ..] => facts & crate::recode::HAS_BARRIER != 0,
+        [ops::SPIRV_MAGIC, _, _, _, _, body @ ..] => {
+            let mut rest = body;
+            while let Some(&head) = rest.first() {
+                if head & 0xffff == ops::OP_CONTROL_BARRIER {
+                    return true;
+                }
+                rest = rest.get((head >> 16).max(1) as usize..).unwrap_or(&[]);
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
 pub fn independent_lanes(words: &[u32]) -> bool {
+    use crate::ir::nir;
     use ops::*;
+    if let &[nir::MAGIC, _, _, _, facts, ..] = words {
+        return facts & nir::LANES_APART != 0;
+    }
     let [SPIRV_MAGIC, _, _, _, _, body @ ..] = words else { return false };
     let mut instructions = body;
     let mut whole = false;
@@ -1446,7 +1691,7 @@ pub fn independent_lanes(words: &[u32]) -> bool {
         match (inst & 0xffff, op) {
             (OP_EXT_INST_IMPORT, [_, id, name @ ..]) => {
                 let bytes = name.iter().flat_map(|word| word.to_le_bytes()).take_while(|&b| b != 0);
-                if bytes.clone().eq(RADV_RAW_DESC_EXT_NAME.bytes()) {
+                if bytes.clone().eq(crate::ir::spirv::RAW_DESC.bytes()) {
                     raw = Some(*id);
                 } else if bytes.eq("GLSL.std.450".bytes()) {
                     glsl = Some(*id);
@@ -1455,8 +1700,8 @@ pub fn independent_lanes(words: &[u32]) -> bool {
                 }
             }
             (OP_EXT_INST, [_, _, _, set, _, ..]) if glsl == Some(*set) => {}
-            (OP_EXT_INST, [_, _, _, set, RADV_RAW_DESC_SAMPLE..=RADV_RAW_DESC_UAV_STORE
-                | RADV_RAW_DESC_BUFFER_LOAD | RADV_RAW_DESC_BUFFER_STORE, ..]) if raw == Some(*set) => {}
+            (OP_EXT_INST, [_, _, _, set, op, ..])
+                if raw == Some(*set) && !matches!(crate::ir::spirv::raw_desc(*op), OP_UAV_ATOMIC | OP_BUFFER_ATOMIC) => {}
             (OP_CAPABILITY, [_, CAP_SHADER | CAP_FLOAT16 | CAP_FLOAT64 | CAP_INT64 | CAP_INT16 | CAP_INT8
                 | CAP_STORAGE_BUFFER_16BIT_ACCESS | CAP_STORAGE_BUFFER_8BIT_ACCESS | CAP_DENORM_FLUSH_TO_ZERO
                 | CAP_SIGNED_ZERO_INF_NAN_PRESERVE | CAP_PHYSICAL_STORAGE_BUFFER_ADDRESSES]) => {}

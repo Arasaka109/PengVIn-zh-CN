@@ -113,6 +113,8 @@ fn in_family(family: &str, name: &str) -> bool {
 }
 
 const NAME_RULES: &[(&[&str], &[&str], Slice)] = &[
+    // `FreeLibraryWhenCallbackReturns` lives in threadpool (`N04`), not loader (`N02`).
+    (&["FreeLibraryWhenCallbackReturns"], &[], Slice::N04),
     (
         &[
             "LoadLibrary",
@@ -126,6 +128,7 @@ const NAME_RULES: &[(&[&str], &[&str], Slice)] = &[
             "SetUnhandledExceptionFilter",
             "UnhandledExceptionFilter",
             "RaiseException",
+            "RaiseFailFastException",
             "GetLastError",
             "SetLastError",
             "Wer",
@@ -158,12 +161,18 @@ const NAME_RULES: &[(&[&str], &[&str], Slice)] = &[
             "GetTickCount",
             "Sleep",
             "SwitchToThread",
+            // Must precede N05's `"File"` substring rule (`K32GetModuleFileNameEx*`).
+            "K32",
+            "WakeByAddress",
+            "QueueUserWorkItem",
+            "GetNativeSystemInfo",
+            "NtDelayExecution",
         ],
         &["Time"],
         Slice::N04,
     ),
     (
-        &[],
+        &["FindClose", "CreateHardLink", "CreateSymbolicLink"],
         &[
             "File",
             "Directory",
@@ -203,7 +212,6 @@ const NAME_RULES: &[(&[&str], &[&str], Slice)] = &[
             "QueueUserAPC",
             "CallbackMayRunLong",
             "GetStartupInfo",
-            "K32",
             "Module32",
         ],
         &[
@@ -229,6 +237,10 @@ const NAME_RULES: &[(&[&str], &[&str], Slice)] = &[
 ];
 
 fn by_name(function: &str) -> Slice {
+    // Exact `Ex` form only: `GetDateFormatW` (and any other `GetDateFormat*`) live in `stubs` (`N08`).
+    if function == "GetDateFormatEx" {
+        return Slice::N04;
+    }
     NAME_RULES
         .iter()
         .find(|(prefixes, contains, _)| {
@@ -236,4 +248,163 @@ fn by_name(function: &str) -> Slice {
                 || contains.iter().any(|c| function.contains(c))
         })
         .map_or(Slice::N08, |&(_, _, slice)| slice)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn extract_resolve_exports(src: &str) -> Vec<&str> {
+        let start = src
+            .find("pub fn resolve(")
+            .expect("module should define pub fn resolve");
+        let after = &src[start..];
+        let macro_start = after
+            .find("resolve_exports!")
+            .expect("resolve should use resolve_exports!");
+        let body = &after[macro_start..];
+        let semi_after_name = body
+            .find(';')
+            .expect("resolve_exports! should name its match scrutinee");
+        let body = &body[semi_after_name + 1..];
+        let end = body
+            .find("_ => return None")
+            .or_else(|| body.find('}'))
+            .expect("resolve_exports! should end with `_ => return None` or `}`");
+        let section = &body[..end];
+        let (idents, arms) = match section.find(';') {
+            Some(semi) => (&section[..semi], &section[semi + 1..]),
+            None => (section, ""),
+        };
+        let mut names = Vec::new();
+        for line in idents.lines() {
+            let code = line.split("//").next().unwrap_or("");
+            for token in code.split(',') {
+                let ident = token.trim();
+                if !ident.is_empty() {
+                    names.push(ident);
+                }
+            }
+        }
+        for line in arms.lines() {
+            let code = line.split("//").next().unwrap_or("");
+            let Some((lhs, _)) = code.split_once("=>") else {
+                continue;
+            };
+            let mut rest = lhs;
+            while let Some(open) = rest.find('"') {
+                let after_open = &rest[open + 1..];
+                let Some(close) = after_open.find('"') else {
+                    break;
+                };
+                names.push(&after_open[..close]);
+                rest = &after_open[close + 1..];
+            }
+        }
+        assert!(!names.is_empty(), "expected at least one exported symbol");
+        names
+    }
+
+    fn resolve_in_slice(slice: Slice, dll: &str, name: &str) -> Option<usize> {
+        match slice {
+            Slice::N02 => crate::loader::resolve(dll, name),
+            Slice::N03 => crate::winmem::resolve(dll, name),
+            Slice::N04 => crate::sync::resolve(dll, name)
+                .or_else(|| crate::thread::resolve(dll, name))
+                .or_else(|| crate::time::resolve(dll, name)),
+            Slice::N05 => crate::fs::resolve(dll, name),
+            Slice::N08 => crate::stubs::resolve(dll, name),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn mixed_dll_exports_route_to_implementing_slice() {
+        let sources: &[(Slice, &str, &str)] = &[
+            (Slice::N02, "loader.rs", include_str!("loader.rs")),
+            (Slice::N03, "winmem.rs", include_str!("winmem.rs")),
+            (Slice::N04, "sync.rs", include_str!("sync.rs")),
+            (Slice::N04, "thread.rs", include_str!("thread.rs")),
+            (Slice::N04, "time.rs", include_str!("time.rs")),
+            (Slice::N05, "fs.rs", include_str!("fs.rs")),
+        ];
+
+        // Intentional dual-slice shims where `api-ms-win-*` routes to one slice
+        // while `kernel32`/`kernelbase`/`ntdll` route to the canonical slice.
+        let dual_slice_aliases: &[(&str, Slice, Slice)] = &[
+            ("GlobalMemoryStatusEx", Slice::N04, Slice::N03),
+            ("FileTimeToLocalFileTime", Slice::N05, Slice::N04),
+            ("LocalFileTimeToFileTime", Slice::N05, Slice::N04),
+            ("CompareFileTime", Slice::N05, Slice::N04),
+        ];
+
+        for &(expected_slice, module, src) in sources {
+            let exports = extract_resolve_exports(src);
+            for name in exports {
+                assert!(
+                    resolve_in_slice(expected_slice, "kernel32.dll", name).is_some(),
+                    "extracted symbol {name} did not resolve in {module} ({expected_slice})"
+                );
+                for dll in MIXED {
+                    let routed = owner(dll, name);
+                    let allowed_alias = dual_slice_aliases.iter().any(|&(sym, from, to)| {
+                        sym == name && from == expected_slice && to == routed
+                    });
+                    assert!(
+                        routed == expected_slice || allowed_alias,
+                        "{dll}!{name} ({module}) routed to {routed}, expected {expected_slice}"
+                    );
+                    assert!(
+                        resolve_in_slice(routed, dll, name).is_some(),
+                        "{dll}!{name} routed to {routed}, which does not resolve it"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn previously_misrouted_and_hazard_symbols() {
+        let cases: &[(&str, Slice)] = &[
+            ("FindClose", Slice::N05),
+            ("CreateHardLinkW", Slice::N05),
+            ("CreateSymbolicLinkW", Slice::N05),
+            ("WakeByAddressSingle", Slice::N04),
+            ("WakeByAddressAll", Slice::N04),
+            ("K32GetModuleFileNameExW", Slice::N04),
+            ("K32GetModuleFileNameExA", Slice::N04),
+            ("FreeLibraryWhenCallbackReturns", Slice::N04),
+            ("QueueUserWorkItem", Slice::N04),
+            ("GetNativeSystemInfo", Slice::N04),
+            ("NtDelayExecution", Slice::N04),
+            ("GetDateFormatEx", Slice::N04),
+            // Must remain on N08 (`stubs.rs`) and N02 (`loader.rs`).
+            ("GetDateFormatW", Slice::N08),
+            ("GetSystemInfo", Slice::N08),
+            ("FreeLibraryAndExitThread", Slice::N02),
+        ];
+
+        for &(name, expected) in cases {
+            for dll in MIXED {
+                assert_eq!(owner(dll, name), expected, "{dll}!{name}");
+                assert!(
+                    resolve_in_slice(expected, dll, name).is_some(),
+                    "{dll}!{name} must resolve in {expected}"
+                );
+            }
+        }
+
+        // Stale no-op FindClose stub must be gone so N05's real FindClose is sole owner.
+        assert!(crate::stubs::resolve("kernel32.dll", "FindClose").is_none());
+        // Exact match on `GetDateFormatEx`: suffixed variants stay on N08.
+        assert_eq!(owner("kernel32.dll", "GetDateFormatExExtra"), Slice::N08);
+        // `RaiseFailFastException` is implemented in `pengvin-loader::seh` (N02).
+        for dll in MIXED {
+            assert_eq!(
+                owner(dll, "RaiseFailFastException"),
+                Slice::N02,
+                "{dll}!RaiseFailFastException"
+            );
+        }
+    }
 }

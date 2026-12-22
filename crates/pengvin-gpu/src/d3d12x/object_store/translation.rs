@@ -45,7 +45,7 @@ impl Module {
             .map(u32::from_le_bytes)
             .collect();
         let (slots, tail) = slots.as_chunks::<21>();
-        if words.len() < 5 || words[0] != 0x07230203 || !tail.is_empty() || slots.len() > words.len() {
+        if !pengvin_shader::spirv::is_module(&words) || !tail.is_empty() || slots.len() > words.len() {
             return None;
         }
         let mut literal_samplers = Vec::with_capacity(slots.len());
@@ -130,6 +130,25 @@ impl Catalog {
             return None;
         }
         Some((Module::decode(&bytes, sig)?, cost, sig))
+    }
+
+    pub(in crate::d3d12x) fn replay(&self, input: &super::super::objects::StageInput) -> Option<(Key, Vec<u32>)> {
+        let previous = self.previous_spirv(&input.key())?;
+        let (mut module, _, proof) = self.lookup_translation(&input.translation)?;
+        if !super::layout::set_zero_only(&module.words) {
+            return None;
+        }
+        let mut bound = 0;
+        super::super::backend::bind_literals(&mut module.words, &module.literal_samplers, |_, _| bound += 1);
+        if bound != module.literal_samplers.len() {
+            return None;
+        }
+        let key = input.spirv_key(&module.words);
+        if key != previous {
+            return None;
+        }
+        self.associate(&input.key(), &[proof], &key);
+        Some((key, module.words))
     }
 
     pub(in crate::d3d12x) fn translation_shape(&self, recipe: &Key) -> Option<pengvin_shader::SpirvShape> {

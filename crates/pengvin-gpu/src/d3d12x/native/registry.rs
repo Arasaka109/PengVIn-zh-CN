@@ -65,6 +65,15 @@ macro_rules! variants {
             ],
         }
     };
+    (Compute(Nvk, F32), $emit:ident, $($shader:tt)*) => {
+        $emit! {
+            $($shader)*;
+            Rebased(".nvk", ["-DREBASED"], None, Plain) => [
+                ("", Some(false), ".validation"),
+                (".ftz", Some(true), ".validation")
+            ],
+        }
+    };
     (Compute(Rebased, F32), $emit:ident, $($shader:tt)*) => {
         $emit! {
             $($shader)*;
@@ -336,6 +345,44 @@ shaders! {
         uses_raw_desc: true,
     }
 
+    probe_shadow("probe_shadow.comp", []) {
+        stage: Compute(Nvk, F32),
+        matches: compute::PROBE_SHADOW,
+        architectures: &[Architecture::Nvidia],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+        automatic: true,
+    }
+
+    screen_probes("screen_probes.comp", []) {
+        stage: Compute(Nvk, F32),
+        matches: compute::SCREEN_PROBES,
+        architectures: &[Architecture::Nvidia],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+        automatic: true,
+    }
+
+    probe_gather_primary("probe_gather.comp", ["-DPRIMARY"]) {
+        stage: Compute(Nvk, F32),
+        literal_samplers: [(0, [0x0000_0092, 0x00c0_0000, 0x1850_0000, 0], false)],
+        matches: compute::PROBE_GATHER_PRIMARY,
+        architectures: &[Architecture::Nvidia],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+        automatic: true,
+    }
+
+    probe_gather_cache("probe_gather.comp", []) {
+        stage: Compute(Nvk, F32),
+        literal_samplers: [(0, [0x0000_0092, 0x00c0_0000, 0x1850_0000, 0], false)],
+        matches: compute::PROBE_GATHER_CACHE,
+        architectures: &[Architecture::Nvidia],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+        automatic: true,
+    }
+
     ray_binning_gfx103("ray_binning.comp", []) {
         stage: Compute(Raw, F32),
         matches: compute::RAY_BINNING,
@@ -520,6 +567,24 @@ shaders! {
         architectures: &[Architecture::Rdna4],
         lds_dwords: 0,
         uses_raw_desc: true,
+        automatic: true,
+    }
+
+    irradiance_cache_shade_verify_nvk("irradiance_cache_shade_verify.comp", []) {
+        stage: Compute(Nvk, F32),
+        literal_samplers: [
+            (0, [0x0000_0092, 0x00c0_0000, 0x1450_0000, 0], false),
+            (1, [0x0000_0092, 0x00c0_0000, 0x1850_0000, 0], false),
+            (2, [0x0000_01b6, 0x00c0_0000, 0x1850_0000, 0], false),
+            (3, [0, 0x00c0_0000, 0x1450_0000, 0], false),
+            (4, [0, 0x00c0_0000, 0x1850_0000, 0], false),
+            (5, [0x0000_3092, 0x00c0_0000, 0x1850_0000, 0], true),
+            (6, [0x0000_0092, 0x00c0_0000, 0x1400_0000, 0], false),
+        ],
+        matches: compute::SHADE_VERIFY,
+        architectures: &[Architecture::Nvidia],
+        lds_dwords: 0,
+        uses_raw_desc: false,
         automatic: true,
     }
 

@@ -1,4 +1,5 @@
 use super::backend::{NativeImageHandle, PresentPlane, VkViewport};
+use super::descriptors::encode_cbv_vsharp;
 use super::descriptors::native::decode_vsharp_range;
 use super::pipeline::PipelineState;
 use crate::vk::compose::{
@@ -317,7 +318,8 @@ fn constants(table: usize, textures: usize, batch_rows: Option<u32>) -> Option<u
     // clip-space rows. The texture descriptors precede the constant buffer.
     let cb = read::<[u32; 4]>(table + textures * 32)?;
     let valid_rows = batch_rows.map_or(matches!(cb[2], 4 | 6), |rows| cb[2] == rows);
-    if cb[3] != 0x2403c || !valid_rows {
+    // Word 3 is in the card's numbering where our recoded shaders read it so.
+    if cb[3] != encode_cbv_vsharp(0, 16)[3] || !valid_rows {
         return None;
     }
     let (address, _, 16) = decode_vsharp_range(cb)? else {

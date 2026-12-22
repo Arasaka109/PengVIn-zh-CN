@@ -1,7 +1,7 @@
 //! No 64-bit float anywhere: NVIDIA's compiler (620.85.02, Ada) refuses a pipeline where an f64-derived value
 //! reaches an integer clamp to [-1, 1].
 
-use super::builder::SpirvBuilder as Builder;
+use super::builder::Builder;
 use super::lower::LoweringCtx;
 use super::ops::*;
 

@@ -15,7 +15,7 @@ mod draw2d;
 mod events;
 mod fibers;
 mod input_ext;
-mod native_watch;
+pub(crate) mod native_watch;
 mod natives_ext;
 mod texture_layers;
 mod file_hooks;
@@ -32,6 +32,7 @@ pub mod pause_rows;
 pub(crate) mod natives;
 pub mod packages;
 mod patches;
+mod phone;
 mod programs;
 mod saved_settings;
 pub mod saves;
@@ -672,6 +673,7 @@ impl ModContext {
                 get: http::get_ffi,
                 cancel: http::cancel_ffi,
             },
+            phone: phone::api(ctx_ptr),
         }
     }
 
@@ -683,6 +685,7 @@ impl ModContext {
         if !self.events.close() { return; }
         let services = &session.services;
         self.screens.close();
+        phone::close_owner(&self.calls);
         if services.graphics { tex::release_custom_bc7(&self.calls, callbacks.is_some()); }
         self.watchers.unwatch_all();
         self.audio.stop_taps();
@@ -2429,6 +2432,7 @@ pub unsafe fn load(
     if let Err(why) = unsafe { natives::prepare(folder, base, info) } {
         tracing::warn!(%why, "mods: script native discovery unavailable for this build");
     }
+    crate::phone::start(base);
 
     let mut env = InitEnv::new(folder, base, info.size_of_image, info.timestamp, services, input::state().clone());
     env.set_title_dir(title_dir);
@@ -2444,6 +2448,14 @@ pub unsafe fn load(
             Ok(())
         },
     )?;
+    let ended = native_watch::loaded();
+    if !ended.is_empty() {
+        let watching = runtime.loaded.iter().filter(|m| ended.contains(&m.ctx.owner()));
+        let mods: Vec<_> = watching.map(|m| m.ctx.identity.id.as_str()).collect();
+        tracing::warn!(?mods, "mods: these mods' native watches ended: another mod changed the title's script interpreter");
+        crate::phone::unwatched();
+    }
+    crate::phone::seal();
     ensure!(MODS.set(runtime).is_ok(), "native mods already loaded");
     // Mods may ask where the picture sits in the window (`pointer_view`).
     pengvin_core::picture::want();
@@ -2616,6 +2628,7 @@ pub(crate) fn tick(frame: u32, player: bool) {
     if let Some(mods) = MODS.get() {
         mods.run_tick(frame, player);
     }
+    crate::phone::deliver();
 }
 
 // --- Input entry points for `pengvin-hle` ---

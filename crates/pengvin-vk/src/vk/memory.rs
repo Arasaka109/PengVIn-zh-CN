@@ -1855,7 +1855,7 @@ fn heap(ctx: &'static VkContext) -> &'static Heap {
         let card_block = ctx.host().pool.card_block;
         let heap = Heap {
             ctx,
-            title: crate::um::identity_type(),
+            title: if ctx.is_global() { crate::um::identity_type() } else { None },
             pages: count as u32,
             space: count as u32 + 1,
             kinds: (0..count + 2).map(|_| Mutex::new(Kind::default())).collect(),
@@ -3210,7 +3210,7 @@ impl Heap {
                 }
                 let limit = self.spare_limit(kind);
                 let physical = kind == self.pages || self.title == Some(kind) || device_local(self.ctx, kind);
-                let quiet_below = if self.ctx.host().unified_memory() && physical { pool.low_water / 2 } else { 0 };
+                let quiet_below = if self.title.is_some() && physical { pool.low_water / 2 } else { 0 };
                 k.pace(limit, quiet_below);
                 let want = k.spare_wanted(pool.low_water).min(limit);
                 let keep = k.reserve(&pool, limit);

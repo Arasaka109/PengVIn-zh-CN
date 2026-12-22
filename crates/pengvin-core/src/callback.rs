@@ -8,6 +8,7 @@ pub enum HookKind {
     Audio,
     Upscale,
     Override,
+    Phone,
 }
 
 #[derive(Clone)]
@@ -50,7 +51,7 @@ impl<T> From<(T, usize)> for Callback<T> {
 
 #[derive(Default)]
 struct State {
-    handles: [Vec<u64>; 5],
+    handles: [Vec<u64>; 6],
     running: usize,
 }
 

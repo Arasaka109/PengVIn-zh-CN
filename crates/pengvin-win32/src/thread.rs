@@ -562,7 +562,6 @@ pub(crate) struct ThreadObj {
     /// only while it is the tid's, so a handle to an exited thread never reaches a later one the
     /// kernel gave its tid.
     registration: AtomicU64,
-    pthread: AtomicUsize,
     suspend_slot: usize,
     running: AtomicBool,
     priority: AtomicI32,
@@ -571,6 +570,7 @@ pub(crate) struct ThreadObj {
     description: Mutex<String>,
     pub(crate) waitable: Arc<WaitableObject>,
     startup_ready: AtomicU32,
+    start: std::sync::OnceLock<(usize, usize)>,
     pub(crate) apc: crate::apc::ApcQueue,
 }
 
@@ -579,7 +579,6 @@ impl ThreadObj {
         Self {
             tid: AtomicU32::new(0),
             registration: AtomicU64::new(pengvin_linux::thread::NO_REGISTRATION),
-            pthread: AtomicUsize::new(0),
             suspend_slot,
             running: AtomicBool::new(false),
             priority: AtomicI32::new(THREAD_PRIORITY_NORMAL),
@@ -588,20 +587,18 @@ impl ThreadObj {
             description: Mutex::new(String::new()),
             waitable: Arc::new(WaitableObject::thread()),
             startup_ready: AtomicU32::new(0),
+            start: std::sync::OnceLock::new(),
             apc: crate::apc::ApcQueue::new(),
         }
     }
 
     fn adopt_current(&self) -> u32 {
         let tid = GetCurrentThreadId();
-        // SAFETY: `pthread_self` has no preconditions.
-        let pthread = unsafe { libc::pthread_self() } as usize;
         self.registration.store(
             pengvin_linux::thread::current_registration(),
             Ordering::Release,
         );
         self.tid.store(tid, Ordering::Release);
-        self.pthread.store(pthread, Ordering::Release);
         SUSPEND_SLOTS[self.suspend_slot]
             .tid
             .store(tid, Ordering::Release);
@@ -894,6 +891,7 @@ unsafe fn create_thread_with(
         let handle =
             insert_handle(HandleEntry::Thread(Arc::clone(&obj))).ok_or(ERROR_NOT_ENOUGH_MEMORY)?;
         let param_raw = lpParameter as usize;
+        let _ = obj.start.set((start_fn as usize, param_raw));
         let affinity_mask = start_attrs.affinity_mask;
         let child_obj = Arc::clone(&obj);
         let spawned = pengvin_linux::thread::spawn(TITLE, "title thread", stack, move || {
@@ -911,7 +909,19 @@ unsafe fn create_thread_with(
             child_obj.startup_ready.store(1, Ordering::Release);
             futex::wake(&child_obj.startup_ready, 1);
             child_obj.wait_resumed();
-            child_obj.running.store(true, Ordering::Release);
+            // Dekker-pair with `SuspendThread` (`SeqCst` on both sides): publish
+            // `running = true` before re-checking `suspend_counter`. If a concurrent
+            // `SuspendThread` incremented `count` (`SeqCst`) and observed `running == false`
+            // (`SeqCst`), skipping `SIGUSR2`, this re-check observes `count > 0` and parks.
+            child_obj.running.store(true, Ordering::SeqCst);
+            let suspend_counter = &SUSPEND_SLOTS[child_obj.suspend_slot].count;
+            loop {
+                let c = suspend_counter.load(Ordering::SeqCst);
+                if c == 0 {
+                    break;
+                }
+                let _ = futex::wait(suspend_counter, c, Deadline::Never);
+            }
             let mut life = ThreadLife::enter();
             // SAFETY: `run_start_catching_exit` installs a `_setjmp` landing pad
             // for `ExitThread` before invoking `start_fn`.
@@ -1015,7 +1025,7 @@ pub extern "win64" fn SuspendThread(hThread: HANDLE) -> u32 {
         obj.wait_resumed();
         return prev;
     }
-    if prev == 0 && obj.running.load(Ordering::Acquire) {
+    if prev == 0 && obj.running.load(Ordering::SeqCst) {
         ensure_suspend_signal_handler();
         // SAFETY: sending a tagged `SIGUSR2` via `SYS_rt_tgsigqueueinfo` to a
         // live thread in our own process; `suspend_signal_handler` checks
@@ -1083,6 +1093,10 @@ pub struct PROCESSOR_NUMBER {
     pub Group: u16,
     pub Number: u8,
     pub Reserved: u8,
+}
+
+pub fn start_of(hThread: HANDLE) -> Option<(usize, usize)> {
+    live_thread_obj(hThread)?.start.get().copied()
 }
 
 pub fn linux_tid(hThread: HANDLE) -> Option<libc::pid_t> {
@@ -1281,10 +1295,38 @@ pub unsafe extern "win64" fn SetThreadDescription(
         .filter(|&b| b != 0)
         .collect();
     if let Ok(cstr) = CString::new(clean) {
-        let pthread = obj.pthread.load(Ordering::Acquire) as libc::pthread_t;
-        if pthread != 0 && !obj.exited() {
-            // SAFETY: live pthread and NUL-terminated <= 15-byte string.
-            let _ = unsafe { libc::pthread_setname_np(pthread, cstr.as_ptr()) };
+        let tid = obj.tid.load(Ordering::Acquire);
+        if tid != 0 && !obj.exited() {
+            if tid == GetCurrentThreadId() {
+                // SAFETY: `PR_SET_NAME` copies up to 15 bytes from a NUL-terminated string.
+                unsafe {
+                    libc::prctl(
+                        libc::PR_SET_NAME,
+                        cstr.as_ptr() as libc::c_ulong,
+                        0 as libc::c_ulong,
+                        0 as libc::c_ulong,
+                        0 as libc::c_ulong,
+                    );
+                }
+            } else {
+                // Open `/proc/self/task/{tid}/comm` under `THREADS_BY_TID` read lock so the
+                // target cannot finish exiting (and have its TID recycled) before the fd binds
+                // to the task, then drop the lock before writing.
+                let comm = {
+                    let live = reading(&THREADS_BY_TID);
+                    if live.get(&tid).is_some_and(|cur| Arc::ptr_eq(cur, &obj)) {
+                        std::fs::OpenOptions::new()
+                            .write(true)
+                            .open(format!("/proc/self/task/{tid}/comm"))
+                            .ok()
+                    } else {
+                        None
+                    }
+                };
+                if let Some(mut file) = comm {
+                    let _ = std::io::Write::write_all(&mut file, cstr.as_bytes_with_nul());
+                }
+            }
         }
     }
     S_OK
@@ -4020,6 +4062,7 @@ pub unsafe extern "win64" fn K32GetModuleInformation(
         unsafe {
             (info as *mut usize).write_unaligned(base);
             (info.add(8) as *mut u32).write_unaligned(image.size);
+            (info.add(12) as *mut u32).write_unaligned(0);
             (info.add(16) as *mut usize).write_unaligned(entry);
         }
         Ok(1)
@@ -6072,5 +6115,205 @@ mod tests {
         };
         assert_eq!(refused, 0);
         assert_eq!(last_error(), 120);
+    }
+
+    #[test]
+    fn k32_get_module_information_zeros_padding_and_writes_64bit_entry_point() {
+        const MAP: usize = 4 * IMAGE_ALIGNMENT;
+        // SAFETY: anonymous private mapping, unmapped below before assertions.
+        let map = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                MAP,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        } as usize;
+        assert_ne!(map, libc::MAP_FAILED as usize);
+
+        // Leave at least one RW page before `base_nonzero` so `mprotect(..., PROT_READ)`
+        // always starts a distinct 64 KiB-aligned VMA for both test PE headers.
+        let base_nonzero = (map + 0x1000).next_multiple_of(IMAGE_ALIGNMENT);
+        let base_zero = base_nonzero + IMAGE_ALIGNMENT;
+        let entry_rva = 0x1234u32;
+        let image_size = 0x4000u32;
+        let opt = 0x80 + 24;
+
+        for (base, rva) in [(base_nonzero, entry_rva), (base_zero, 0u32)] {
+            // SAFETY: both aligned pages lie inside the `MAP` region above.
+            unsafe {
+                let pe = std::slice::from_raw_parts_mut(base as *mut u8, 0x1000);
+                // DOS header: 'MZ' + e_lfanew = 0x80.
+                pe[0..2].copy_from_slice(&0x5A4Du16.to_le_bytes());
+                pe[0x3C..0x40].copy_from_slice(&0x80i32.to_le_bytes());
+                // PE signature + COFF Machine = AMD64 (0x8664).
+                pe[0x80..0x84].copy_from_slice(&0x0000_4550u32.to_le_bytes());
+                pe[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes());
+                pe[opt + 16..opt + 20].copy_from_slice(&rva.to_le_bytes());
+                pe[opt + 56..opt + 60].copy_from_slice(&image_size.to_le_bytes());
+                assert_eq!(
+                    libc::mprotect(base as *mut c_void, 0x1000, libc::PROT_READ),
+                    0
+                );
+            }
+        }
+
+        // Pre-poison all 24 bytes so any unwritten upper dword or padding stands out.
+        let mut info_nonzero = [0xCCu8; 24];
+        let mut info_zero = [0xCCu8; 24];
+        // SAFETY: both bases are live readable PE headers and buffers are 24 writable bytes.
+        let ok_nonzero = unsafe {
+            K32GetModuleInformation(
+                GetCurrentProcess(),
+                base_nonzero as *mut c_void,
+                info_nonzero.as_mut_ptr(),
+                24,
+            )
+        };
+        let ok_zero = unsafe {
+            K32GetModuleInformation(
+                GetCurrentProcess(),
+                base_zero as *mut c_void,
+                info_zero.as_mut_ptr(),
+                24,
+            )
+        };
+        // SAFETY: `map` was returned by `mmap` with length `MAP`.
+        unsafe { libc::munmap(map as *mut c_void, MAP) };
+
+        assert_eq!(ok_nonzero, 1);
+        assert_eq!(
+            usize::from_ne_bytes(info_nonzero[0..8].try_into().unwrap()),
+            base_nonzero
+        );
+        assert_eq!(
+            u32::from_ne_bytes(info_nonzero[8..12].try_into().unwrap()),
+            image_size
+        );
+        assert_eq!(u32::from_ne_bytes(info_nonzero[12..16].try_into().unwrap()), 0);
+        assert_eq!(
+            usize::from_ne_bytes(info_nonzero[16..24].try_into().unwrap()),
+            base_nonzero + entry_rva as usize
+        );
+
+        // Zero AddressOfEntryPoint must yield EntryPoint == 0 (not base) and zeroed padding.
+        assert_eq!(ok_zero, 1);
+        assert_eq!(u32::from_ne_bytes(info_zero[12..16].try_into().unwrap()), 0);
+        assert_eq!(
+            usize::from_ne_bytes(info_zero[16..24].try_into().unwrap()),
+            0
+        );
+    }
+
+    #[test]
+    fn set_thread_description_sets_procfs_comm_and_survives_exiting_threads() {
+        // Live thread: verify procfs comm reflects the 15-byte truncated name.
+        static HOLD: AtomicU32 = AtomicU32::new(0);
+        unsafe extern "win64" fn wait_hold(_: *mut c_void) -> u32 {
+            while HOLD.load(Ordering::Acquire) == 0 {
+                std::thread::yield_now();
+            }
+            0
+        }
+        HOLD.store(0, Ordering::Release);
+        let mut tid = 0u32;
+        let th = unsafe { CreateThread(ptr::null(), 0, Some(wait_hold), ptr::null_mut(), 0, &mut tid) };
+        assert!(!th.is_null());
+        let name: Vec<u16> = "worker-thread-alpha\0".encode_utf16().collect();
+        assert_eq!(unsafe { SetThreadDescription(th, name.as_ptr()) }, S_OK);
+        let comm = std::fs::read_to_string(format!("/proc/self/task/{tid}/comm")).unwrap();
+        assert_eq!(comm.trim_end(), "worker-thread-a");
+        HOLD.store(1, Ordering::Release);
+        assert_eq!(WaitForSingleObject(th, INFINITE), WAIT_OBJECT_0);
+        // Calling SetThreadDescription after exit must never touch a freed pthread_t.
+        assert_eq!(unsafe { SetThreadDescription(th, name.as_ptr()) }, S_OK);
+        assert_eq!(CloseHandle(th), TRUE);
+
+        // Self-thread `prctl(PR_SET_NAME)` path on a dedicated worker thread.
+        unsafe extern "win64" fn set_self_name(_: *mut c_void) -> u32 {
+            let self_name: Vec<u16> = "self-prctl-name-long\0".encode_utf16().collect();
+            assert_eq!(
+                unsafe { SetThreadDescription(GetCurrentThread(), self_name.as_ptr()) },
+                S_OK
+            );
+            let self_tid = GetCurrentThreadId();
+            let comm =
+                std::fs::read_to_string(format!("/proc/self/task/{self_tid}/comm")).unwrap();
+            assert_eq!(comm.trim_end(), "self-prctl-name");
+            0
+        }
+        let self_th = unsafe {
+            CreateThread(
+                ptr::null(),
+                0,
+                Some(set_self_name),
+                ptr::null_mut(),
+                0,
+                ptr::null_mut(),
+            )
+        };
+        assert!(!self_th.is_null());
+        assert_eq!(WaitForSingleObject(self_th, INFINITE), WAIT_OBJECT_0);
+        assert_eq!(CloseHandle(self_th), TRUE);
+
+        // Race SetThreadDescription against immediately exiting detached threads.
+        unsafe extern "win64" fn exit_fast(_: *mut c_void) -> u32 {
+            0
+        }
+        for _ in 0..32 {
+            let h = unsafe {
+                CreateThread(ptr::null(), 0, Some(exit_fast), ptr::null_mut(), 0, ptr::null_mut())
+            };
+            assert!(!h.is_null());
+            assert_eq!(unsafe { SetThreadDescription(h, name.as_ptr()) }, S_OK);
+            assert_eq!(WaitForSingleObject(h, INFINITE), WAIT_OBJECT_0);
+            assert_eq!(CloseHandle(h), TRUE);
+        }
+    }
+
+    #[test]
+    fn immediate_suspend_after_create_thread_never_loses_suspend() {
+        static STOP: AtomicU32 = AtomicU32::new(0);
+        static TICKS: AtomicU32 = AtomicU32::new(0);
+        unsafe extern "win64" fn spin_ticks(_: *mut c_void) -> u32 {
+            while STOP.load(Ordering::Acquire) == 0 {
+                TICKS.fetch_add(1, Ordering::Relaxed);
+                std::thread::yield_now();
+            }
+            0
+        }
+        for _ in 0..24 {
+            STOP.store(0, Ordering::Release);
+            TICKS.store(0, Ordering::Relaxed);
+            let mut tid = 0u32;
+            let h = unsafe {
+                CreateThread(
+                    ptr::null(),
+                    0,
+                    Some(spin_ticks),
+                    ptr::null_mut(),
+                    0,
+                    &mut tid,
+                )
+            };
+            assert!(!h.is_null());
+            assert_eq!(SuspendThread(h), 0);
+            // The spinner makes no futex call of its own; parking on futex proves
+            // either the Dekker startup check or SIGUSR2 caught the thread.
+            parked::on_futex(tid);
+            let t1 = TICKS.load(Ordering::Relaxed);
+            for _ in 0..100 {
+                std::thread::yield_now();
+            }
+            let t2 = TICKS.load(Ordering::Relaxed);
+            assert_eq!(t1, t2, "suspended thread kept running after SuspendThread");
+
+            STOP.store(1, Ordering::Release);
+            assert_eq!(ResumeThread(h), 1);
+            assert_eq!(WaitForSingleObject(h, INFINITE), WAIT_OBJECT_0);
+            assert_eq!(CloseHandle(h), TRUE);
+        }
     }
 }

@@ -1044,6 +1044,8 @@ live! {
         bool, pengvin_gpu::vk::compose::grade::enabled(), Some, pengvin_gpu::vk::compose::grade::set;
     REFRESH_SLOTS: refresh_slots, set_refresh_slots,
         bool, pengvin_gpu::vk::dlssg::refresh_slots(), Some, pengvin_gpu::vk::dlssg::set_refresh_slots;
+    XEFG_ASYNC: xefg_async, set_xefg_async,
+        bool, pengvin_gpu::vk::dlssg::xefg_async(), Some, pengvin_gpu::vk::dlssg::set_xefg_async;
     DEPTH_OF_FIELD: depth_of_field, set_depth_of_field,
         bool, DEPTH_OF_FIELD.load(Ordering::Relaxed), Some, |v| DEPTH_OF_FIELD.store(v, Ordering::SeqCst);
     ADVANCED_GRAPHICS: advanced_graphics, set_advanced_graphics,

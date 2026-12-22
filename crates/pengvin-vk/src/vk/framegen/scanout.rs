@@ -153,6 +153,11 @@ unsafe fn present(queue: usize, info: *const c_void) -> Option<i32> {
     let send = ctx.dev.queue_present_khr?;
     let present = ctx.queue_by_handle(queue)?;
     let send = |pi: &VkPresentInfoKHR| {
+        // MangoHud can submit on graphics inside the native present. Lock graphics
+        // first, matching wait_device, and never lock an aliased queue twice.
+        let _graphics = (super::order::active(ctx)
+            && !ctx.is_graphics_queue(present.family(), present.index()))
+            .then(|| ctx.graphics_queue().lock());
         let q = present.lock();
         unsafe { send(*q, pi) }
     };

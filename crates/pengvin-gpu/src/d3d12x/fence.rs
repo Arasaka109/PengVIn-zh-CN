@@ -122,14 +122,8 @@ pub(crate) fn track_submitted_fences(fences: Vec<FenceRef>, point: Option<(VkSem
     if let Some(point) = point
         && let Some(w) = watcher()
     {
-        let first = {
-            let mut incoming = w.incoming.lock().unwrap_or_else(|e| e.into_inner());
-            incoming.push(SubmittedFences { _fences: fences, point });
-            incoming.len() == 1
-        };
-        if first {
-            wake(w);
-        }
+        let mut incoming = w.incoming.lock().unwrap_or_else(|e| e.into_inner());
+        incoming.push(SubmittedFences { _fences: fences, point });
     } else {
         super::sync::retire_submitted(fences);
     }
@@ -173,6 +167,10 @@ impl WatchState {
             }
         }
         points
+    }
+
+    fn signal_due(&self) -> bool {
+        self.fences.iter().any(|f| fence(f.ptr as This).submitted_value.load(Ordering::Acquire) > f.seen)
     }
 
     fn take_completed_submissions(&mut self, mut complete: impl FnMut(VkSemaphore, u64) -> bool) -> Vec<SubmittedFences> {
@@ -293,12 +291,14 @@ fn watch_loop() {
         if w.stopping.load(Ordering::Acquire) {
             break;
         }
-        let (mut points, lanes) = {
+        let (mut points, lanes, signal_due) = {
             let mut state = w.state.lock().unwrap_or_else(|e| e.into_inner());
             state.submissions.append(&mut *w.incoming.lock().unwrap_or_else(|e| e.into_inner()));
-            (state.begin_wait((w.wake, next_wake)), state.fences.len() + 1)
+            let signal_due = state.signal_due();
+            (state.begin_wait((w.wake, next_wake)), state.fences.len() + 1, signal_due)
         };
-        if !vk.wait_semaphores(&points, true, u64::MAX) {
+        let waited = if signal_due { &points[..lanes] } else { &points[..] };
+        if !vk.wait_semaphores(waited, true, u64::MAX) {
             super::report_failure("fence watcher: vkWaitSemaphores failed", false);
             return;
         }
@@ -553,7 +553,8 @@ pub(crate) fn wait_polled(address: u64, target: u64) -> bool {
             "title fence polls: recognized",
             target.saturating_sub(f.value.load(Ordering::Acquire))
         );
-        crate::frame_cost::poll(address, target, || wait_signaled(f, target))
+        let submitted = f.submitted_value.load(Ordering::Acquire) >= target;
+        crate::frame_cost::poll(address, target, submitted, || wait_signaled(f, target))
     });
     if waited {
         pengvin_probe::tally!("title fence polls: signaled", 1);

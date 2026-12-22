@@ -211,6 +211,8 @@ fn entries(resolved: &Resolved, mut entries: Vec<Entry>, connectors: &[pengvin_l
     let adjustable = display.neural_rendering && neural.as_ref().is_some_and(|install| install.adjustable);
     let fsr_gen = display.frame_generation == FrameGeneration::Fsr;
     let mfg = fsr_gen && display.frame_generation_frames.get() >= 3;
+    let fsr_motion_on = display.fsr_motion_available()
+        && display.fsr_motion != pengvin_gpu::settings::FsrMotion::Off;
     entries.retain(|entry| match entry.key.as_str() {
         key if layout::find(key).is_some_and(|(row, _)| row.ui == layout::Ui::Hidden) => false,
         shared::NEURAL_RENDERING => true,
@@ -228,7 +230,12 @@ fn entries(resolved: &Resolved, mut entries: Vec<Entry>, connectors: &[pengvin_l
         "display.fsr_sharpness" => matches!(display.upscaler, Upscaler::Fsr4 | Upscaler::Fsr3),
         "display.frame_generation_frames" | "display.frame_generation_guard" => display.frame_generation != FrameGeneration::Off,
         "display.frame_warp" => display.supports_frame_warp() && resolved.settings.input.keyboard_mouse,
-        "display.fsr_paced" => fsr_gen && !mfg && !display.hud,
+        shared::XEFG_ASYNC => display.frame_generation == FrameGeneration::Xefg && resolved.settings.dev.compute_lanes,
+        "display.fsr_graphics_present" => {
+            fsr_gen && (display.fsr_paced || fsr_motion_on || mfg || display.hud)
+        }
+        "display.fsr_paced" => fsr_gen && !mfg && !display.hud && !fsr_motion_on,
+        "display.fsr_motion" => display.fsr_motion_available(),
         "display.mfg_lean" | "display.mfg_decisive" => mfg,
         "discord.custom_icon" | "discord.custom_small_icon" => {
             resolved.settings.discord.icon == settings::DiscordIcon::Custom
@@ -561,10 +568,15 @@ pub fn group_of<'a>(entries: &'a [Entry], key: &str) -> Option<(&'a str, bool)> 
 
 pub const RADV_MISSING: &str = "Install Patched RADV in the DLL Manager.";
 
-/// Whether a run refused for its driver lacks the patched RADV: the only driver it can lack but a manifest
-/// the config names, which the DLL Manager cannot install.
-pub fn lacks_radv(settings: &settings::Settings) -> bool {
-    !matches!(settings.driver.vulkan, settings::Vulkan::Manifest { .. }) && !settings.paths.radv_icd().is_file()
+pub fn driver_refusal(loaded: &Loaded) -> Option<&'static str> {
+    let settings = &loaded.resolved.settings;
+    if matches!(settings.driver.vulkan, settings::Vulkan::Manifest { .. }) || loaded.driver.icd.as_ref()?.is_file() {
+        return None;
+    }
+    Some(match loaded.driver.mesa(settings)? {
+        pengvin_core::mesa::Driver::Radv => RADV_MISSING,
+        pengvin_core::mesa::Driver::Nvk => "Install Patched NVK in the DLL Manager.",
+    })
 }
 
 pub fn checks(snapshot: &Snapshot) -> Vec<CheckItem> {
@@ -602,6 +614,9 @@ pub fn checks(snapshot: &Snapshot) -> Vec<CheckItem> {
             Failure::Config(message) if let Some(why) = message.strip_prefix("input.key_binds: ") => {
                 ("Key bindings", why.to_owned(), CheckAction::Bindings)
             }
+            Failure::Driver(_) if loaded.driver.mesa(settings) == Some(pengvin_core::mesa::Driver::Nvk) => {
+                ("Vulkan driver", "Patched NVK not installed.".to_owned(), CheckAction::Setup)
+            }
             Failure::Driver(_) if loaded.driver.icd.as_deref() == Some(settings.paths.radv_icd().as_path()) => {
                 ("Vulkan driver", "Patched RADV not installed.".to_owned(), CheckAction::Setup)
             }
@@ -612,7 +627,13 @@ pub fn checks(snapshot: &Snapshot) -> Vec<CheckItem> {
     }).collect();
     for note in loaded.plan.iter().flatten() {
         let (title, detail, action) = match note {
+            Note::Mesa(_) if loaded.driver.mesa(settings) == Some(pengvin_core::mesa::Driver::Nvk) => {
+                ("Vulkan driver", "Patched NVK needs an update.", CheckAction::Setup)
+            }
             Note::Mesa(_) => ("Vulkan driver", "Patched RADV needs an update.", CheckAction::Setup),
+            Note::Graphics(Step::Mesa, _) if loaded.driver.mesa(settings) == Some(pengvin_core::mesa::Driver::Nvk) => {
+                ("Vulkan driver", "Patched NVK rebuilds before launch.", CheckAction::Setup)
+            }
             Note::Graphics(Step::Mesa, _) => ("Vulkan driver", "Patched RADV rebuilds before launch.", CheckAction::Setup),
             Note::Graphics(step, _) => (step.title(), "Installs before launch.", CheckAction::Setup),
             Note::Hud => ("MangoHud", "Overlay not installed.", CheckAction::None),
@@ -1074,7 +1095,6 @@ pub fn component(step: Step) -> Component {
 }
 
 pub fn step(status: &Status) -> StepItem {
-    let title = status.step.title();
     let (state, meta) = match (status.step, &status.state) {
         (Step::Dlssnr, Kept::Current) => (StepState::Done, "Adjust it in Graphics settings.".to_owned()),
         (_, Kept::Current) => (StepState::Done, short(&status.place)),
@@ -1086,7 +1106,7 @@ pub fn step(status: &Status) -> StepItem {
     };
     StepItem {
         component: component(status.step),
-        title: s(title),
+        title: s(status.title),
         state,
         meta: s(meta),
         install_command: SharedString::default(),
@@ -1361,5 +1381,29 @@ mod tests {
             step.meta.as_str(),
             "Missing: c++, ninja\nRun PengVIn in a Distrobox (install.sh sets one up)."
         );
+    }
+
+    #[test]
+    fn fsr_graphics_present_shows_only_for_paced_fsr_modes() {
+        let cases = [
+            ("framegen off", "[display]\nupscaler = \"fsr4\"\nframe_generation = \"off\"\n", false),
+            ("unpaced fsr 2x", "[display]\nupscaler = \"fsr4\"\nframe_generation = \"fsr\"\n", false),
+            ("paced fsr 2x", "[display]\nupscaler = \"fsr4\"\nframe_generation = \"fsr\"\nfsr_paced = true\n", true),
+            ("fsr 3x mfg", "[display]\nupscaler = \"fsr4\"\nframe_generation = \"fsr\"\nframe_generation_frames = 3\n", true),
+            ("fsr 2x with mangohud", "[display]\nupscaler = \"fsr4\"\nframe_generation = \"fsr\"\nhud = true\n", true),
+            ("fsr 2x with motion reduction", "[display]\nupscaler = \"fsr4\"\nframe_generation = \"fsr\"\nfsr_motion = \"standard\"\n", true),
+            ("hdr fsr 2x with motion reduction", "[display]\nupscaler = \"fsr4\"\nframe_generation = \"fsr\"\nhdr = true\nfsr_motion = \"adaptive\"\n", false),
+            ("non-fsr provider", "[display]\nupscaler = \"fsr4\"\nframe_generation = \"xefg\"\nfsr_paced = true\n", false),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.toml");
+        for (name, toml, want) in cases {
+            std::fs::write(&file, toml).unwrap();
+            let resolved = settings::resolve(Some(&file), None, &[]).unwrap();
+            let shown = super::entries(&resolved, resolved.entries(), &[])
+                .iter()
+                .any(|entry| entry.key == "display.fsr_graphics_present");
+            assert_eq!(shown, want, "case {name}");
+        }
     }
 }

@@ -866,7 +866,7 @@ impl Effect {
             return Err(why);
         }
         retrace();
-        unsafe { (bridge.record)(context.handle, cmd, &frame) };
+        unsafe { (bridge.record)(context.handle, crate::vk::tape::driver(cmd), &frame) };
         if self.previous.is_none() {
             tracing::info!(?size, part, passes, "AMD Ray Regeneration active");
         }

@@ -602,7 +602,7 @@ impl Transformer {
         }
         // SAFETY: the engine records into the title's open list; the images are the title's, alive while it runs, and
         // in GENERAL. The engine orders its work against everything before and after it with its own barriers.
-        if let Some(why) = error(unsafe { (lib.upscaler_record)(engine.raw, u.cmd, &raw) }) {
+        if let Some(why) = error(unsafe { (lib.upscaler_record)(engine.raw, crate::vk::tape::driver(u.cmd), &raw) }) {
             return Err(why);
         }
         Ok(())

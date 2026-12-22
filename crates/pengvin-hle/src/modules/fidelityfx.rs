@@ -673,6 +673,9 @@ fn make_amd_now(host: &Host, title: CreateUpscale, fsr3: bool, dropped: Vec<Stri
         once!(error, missing = ?device.missing, "FidelityFX: PengVIn's device was made without what AMD's upscaler DLL needs");
         return Err(NO_PROVIDER);
     }
+    // Frame generation needs FP8. The upscaler has a native INT8 network
+    // and chooses it by enumerating extensions during context creation.
+    let _int8 = device.emulated_fp8.then(|| pengvin_win32::vk_thunk::prefer_int8(device.physical_device));
     // AMD's DLL lists its FSR 4.1.2 only for a device that can run it: the version is chosen with PengVIn's.
     let offered = offered(host.query, device_context()).unwrap_or_default();
     let Some((version_id, name)) = pick(&offered, fsr3) else {
@@ -1118,7 +1121,7 @@ extern "win64" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u
             };
             let none = Resource { resource: null_mut(), description: [0; 8], state: read };
             let mut dispatch = DispatchUpscale {
-                list: u.cmd as *mut c_void,
+                list: pengvin_gpu::vk::tape::driver(u.cmd) as *mut c_void,
                 resources: [
                     input(&u.color),
                     input(&u.depth),

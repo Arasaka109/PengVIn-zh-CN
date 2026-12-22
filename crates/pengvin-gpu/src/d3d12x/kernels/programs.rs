@@ -31,6 +31,7 @@ programs! {
     Unpack4("transfer", "texels unpacked from 4 bits"),
     MeshStreams("records", "mesh stream dispatches and draws", "STREAM"),
     MeshRegions("regions", "batched mesh draws placed in the stream"),
+    QueuedRegions("regions", "geometry records and producer dispatches", "PARALLEL", "QUEUED"),
     ParallelRegions("regions", "batched mesh draws placed in the stream", "PARALLEL"),
     StreamTable("records", "mesh stream dispatches and draws, a batch at once", "STREAM", "TABLE"),
     MeshGrid("records", "mesh grid records", "GRID"),
@@ -42,5 +43,6 @@ programs! {
     DrawPacked("records", "small draw records packed", "DRAW", "PACKED"),
     MeshPacked("records", "small mesh records packed", "PACKED"),
     GridPacked("records", "mesh grid records", "GRID", "PACKED"),
+    MaterialQueue("material_queue", "compact material dispatches"),
     ParallelGrids("mesh_grid", "parallel mesh grid records"),
 }

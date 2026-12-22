@@ -123,13 +123,16 @@ impl Stages {
         self.retired.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub(super) fn resolve(&self, input: &Key) -> Key {
+    pub(super) fn verified(&self, input: &Key) -> Option<Key> {
         self.current
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .get(input)
             .copied()
-            .unwrap_or_else(|| exact(input))
+    }
+
+    pub(super) fn resolve(&self, input: &Key) -> Key {
+        self.verified(input).unwrap_or_else(|| exact(input))
     }
 }
 
@@ -141,6 +144,7 @@ pub(super) struct Receipts {
     id: Key,
     registered: OnceLock<()>,
     valid: RwLock<HashSet<Key>>,
+    previous: OnceLock<HashMap<Key, Key>>,
     pub stages: std::sync::Arc<Stages>,
 }
 
@@ -153,6 +157,7 @@ impl Receipts {
             id,
             registered: OnceLock::new(),
             valid: RwLock::new(valid),
+            previous: OnceLock::new(),
             stages,
         })
     }
@@ -166,6 +171,26 @@ impl Receipts {
 }
 
 impl Catalog {
+    pub(in crate::d3d12x) fn previous_spirv(&self, input: &Key) -> Option<Key> {
+        let previous = self.receipts.previous.get_or_init(|| {
+            let stores = self.previous_stores();
+            self.access(|db| {
+                let valid = self.receipts.valid.read().unwrap_or_else(|e| e.into_inner());
+                let mut previous = HashMap::new();
+                for (path, changed) in stores.into_iter().rev() {
+                    let Some(root) = path.file_name().and_then(|name| name.to_str()) else { continue };
+                    if changed {
+                        let stages = Stages::load(db, root, &valid)?;
+                        previous.extend(stages.current.into_inner().unwrap_or_else(|e| e.into_inner()));
+                    }
+                }
+                Ok(previous)
+            })
+            .unwrap_or_default()
+        });
+        previous.get(input).copied()
+    }
+
     pub(in crate::d3d12x) fn accepts(&self, proof: &Key) -> bool {
         self.receipts.accepts(proof)
     }
@@ -196,7 +221,7 @@ impl Catalog {
     }
 
     pub(in crate::d3d12x) fn associate(&self, input: &Key, proofs: &[Key], content: &Key) {
-        if proofs.is_empty() {
+        if proofs.is_empty() || self.receipts.stages.verified(input).as_ref() == Some(content) {
             return;
         }
         self.receipts.stages.retired().remove(content);

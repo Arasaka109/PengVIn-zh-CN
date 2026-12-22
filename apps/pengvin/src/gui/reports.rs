@@ -1337,7 +1337,7 @@ impl App {
                     let loaded = state.snapshot.as_ref()?.loaded.as_ref().ok()?;
                     Some(diagnostics::manual(
                         &loaded.resolved.settings,
-                        loaded.driver.family,
+                        &loaded.driver,
                         state.gpus.get(state.gpu),
                     ))
                 })

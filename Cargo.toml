@@ -13,8 +13,8 @@ members = [
     "mods/wasted-extender",
 ]
 # Fixtures are standalone crates built on demand by integration tests;
-# example-mod stays standalone to demonstrate out-of-tree native mod builds.
-exclude = ["tests/fixtures", "mods/example-mod"]
+# the example mods stay standalone to demonstrate out-of-tree native mod builds.
+exclude = ["tests/fixtures", "mods/example-mod", "mods/phone-app"]
 
 [workspace.package]
 version = "0.3.1"

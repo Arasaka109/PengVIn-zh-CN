@@ -511,14 +511,18 @@ fn set_thread_group_affinity(
     1
 }
 
+mod free_threads;
+pub use free_threads::{Awaited, await_thread, set_awaited};
+
 fn move_to_side(sides: Sides, call: &str, thread: *mut c_void, mask: usize) -> Option<GroupAffinity> {
     let mut had = GroupAffinity::default();
     if host::get_thread_group_affinity(thread, &mut had) == 0 {
         return None;
     }
-    let side = side_of(mask);
+    let free = free_threads::asked(mask);
+    let side = if free { free_threads::side() } else { side_of(mask) };
     let cpus = sides.cpus(side);
-    if cpus.is_some_and(|cpus| !host::set_thread_cpus(thread, cpus)) {
+    if cpus.is_some_and(|cpus| !host::set_thread_cpus(thread, cpus, free)) {
         return None;
     }
     affinity_asks::note(call, mask as u64, side, cpus);
@@ -673,12 +677,21 @@ mod host {
         ok
     }
 
-    pub(super) fn set_thread_cpus(thread: *mut c_void, cpus: &pengvin_linux::cpu::CpuSet) -> bool {
+    pub(super) fn set_thread_cpus(thread: *mut c_void, cpus: &pengvin_linux::cpu::CpuSet, free: bool) -> bool {
         let Some(tid) = pengvin_win32::thread::linux_tid(thread) else {
             set_last_error(super::ERROR_INVALID_HANDLE);
             return false;
         };
-        if pengvin_gpu::topology::pin_title_thread(tid, cpus).is_err() {
+        let tid = if tid == 0 { pengvin_linux::sys::tid() as i32 } else { tid };
+        let pinned = if free {
+            pengvin_gpu::topology::pin_free_thread(tid, cpus)
+        } else {
+            pengvin_gpu::topology::pin_title_thread(tid, cpus)
+        };
+        if super::free_threads::awaited(thread) {
+            super::free_threads::await_thread(tid);
+        }
+        if pinned.is_err() {
             set_last_error(super::ERROR_INVALID_PARAMETER);
             return false;
         }

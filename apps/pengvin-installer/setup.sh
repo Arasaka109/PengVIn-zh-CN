@@ -62,7 +62,7 @@ packages() {
         break ;;
       fedora|nobara|rhel|centos)
         required=("${common[@]}" xz gcc-c++ pkgconf-pkg-config glslang vulkan-headers vulkan-loader-devel alsa-lib-devel libxkbcommon-x11
-          libX11 libXcursor libXi libXrandr libXScrnSaver libXshmfence libxcb wayland-libs fontconfig pulseaudio-libs pipewire-libs)
+          libX11 libXcursor libXi libXrandr libXScrnSaver libxshmfence libxcb libwayland-client fontconfig pulseaudio-libs pipewire-libs)
         command=(/usr/bin/dnf install -y)
         break ;;
       debian|ubuntu|linuxmint|pop)
@@ -85,10 +85,19 @@ packages() {
   if ((${#missing[@]})); then
     report packages "${#missing[@]} packages to install"
     printf 'System packages: %s\n' "${missing[*]}"
+    # By hand the package manager lists what it adds and asks first, so the shown command leaves out -y and --noconfirm.
+    local shown=() part
+    for part in "${command[@]}"; do
+      [[ $part == -y || $part == --noconfirm ]] || shown+=("$part")
+    done
+    shown[0]=${shown[0]##*/}
+    printf 'To install them yourself: sudo %s %s\n' "${shown[*]}" "${missing[*]}"
+    report command "sudo ${shown[*]} ${missing[*]}"
     [[ $mode != check ]] || return 0
     command -v pkexec >/dev/null || fail 'Install the packages listed in the log and try again.'
     pkexec "${command[@]}" "${missing[@]}" || fail 'System packages were not installed. Check the log and try again.'
     report packages 'Installed'
+    report command
   else
     report packages 'Already installed'
   fi

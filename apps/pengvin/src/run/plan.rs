@@ -490,6 +490,9 @@ fn stamp(game: &GameDir, driver: &Driver, gpus: &[Gpu], settings: &Settings, dec
     if settings.raw_reflections() {
         field(b"raw_reflections");
     }
+    if !settings.dev.recoded_shaders {
+        field(b"translated_shaders");
+    }
     let shaders = settings.display.fast_shaders;
     if shaders != FastShaders::Set(false)
         && let Some(hash) = pengvin_gpu::d3d12x::precompile::native_shader_hash(shaders == FastShaders::Auto)
@@ -521,9 +524,8 @@ fn stamp(game: &GameDir, driver: &Driver, gpus: &[Gpu], settings: &Settings, dec
         if driver.family == Family::Nvidia && key == "__GL_SHADER_DISK_CACHE_PATH" {
             continue;
         }
-        if driver.family == Family::Radv
-            && (key == "MESA_SHADER_CACHE_DIR"
-                || (key == "VK_DRIVER_FILES" && driver.icd.as_deref() == Some(&settings.paths.radv_icd())))
+        if ((key == "MESA_SHADER_CACHE_DIR" && (driver.family == Family::Radv || driver.mesa(settings).is_some()))
+            || (key == "VK_DRIVER_FILES" && driver.mesa(settings).is_some()))
             && !settings.driver.env.keys().any(|name| name.as_str() == key)
         {
             continue;
@@ -536,6 +538,11 @@ fn stamp(game: &GameDir, driver: &Driver, gpus: &[Gpu], settings: &Settings, dec
         field(hash.as_bytes());
     }
     Ok(Stamp { digest: hasher.finalize().to_hex().to_string(), nvidia: driver.family == crate::settings::Family::Nvidia })
+}
+
+fn recording_cores() -> usize {
+    let (host, placement) = pengvin_linux::cpu::host();
+    host.cores(&placement.render).len()
 }
 
 impl Plan {
@@ -583,10 +590,10 @@ impl Plan {
         if !lacking.is_empty() {
             notes.push(Note::files(&game, &lacking));
         }
-        if driver.icd.as_deref() == Some(settings.paths.radv_icd().as_path()) {
+        if let Some(kind) = driver.mesa(settings) {
             use crate::setup::{Step, mesa};
             if let mesa::Installed::Broken { library } = mesa::Mesa::of(settings).installed() {
-                let title = Step::Mesa.title();
+                let title = kind.title();
                 notes.push(Note::Graphics(Step::Mesa, format!("{title} needs {library}, which is gone from this system, and will be built again before launch")));
             } else if let Some(note) = mesa::stale(settings) {
                 notes.push(Note::Mesa(note));
@@ -638,6 +645,7 @@ impl Plan {
             gpus: &gpus,
             recording_defaulted,
             retail_build,
+            recording_cores: recording_cores(),
         });
         let exe = std::env::current_exe().at("this program's own file").map_err(|failure| vec![failure])?;
         let stamp = stamp(&game, &driver, &gpus, &settings, &decided).map_err(|failure| vec![failure])?;

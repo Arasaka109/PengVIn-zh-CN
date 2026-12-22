@@ -52,6 +52,14 @@ weather IDs, an airport waypoint, and Hail precipitation research from [Kerosene
 The menu also uses the story wallet inventory layout documented by
 [gta6-mod-sdk](https://github.com/KillianG/gta6-mod-sdk) and VISE.
 
+## Phone apps
+
+The layout of the phone's home, its grid and its events, the steps that change the grid, and the
+title functions in `crates/pengvin-runtime/src/phone` follow the phone research and code of
+[VISE](https://github.com/letilav0/VISE). Copyright (c) 2026 letilav0. The MIT permission notice
+reproduced above applies to this work with letilav0 as the copyright holder in place of the holder
+named there.
+
 ## VISE native catalog
 
 `crates/pengvin-loader/src/native_catalog.rs` is generated from VISE's
@@ -614,3 +622,19 @@ daniel's Radicle patch `93c508efe121` ("Refuse 2 MiB pages to textures smaller t
 commit `d4e4040e2c9a9aeb26aa9022571a32876c5b9371`, GPL-3.0-or-later, on
 `rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b`), cherry-picked onto PengVIn main with the one conflict
 against the host-window rework resolved by keeping both guards.
+
+## Experimental FP8 frame generation on GFX11.0 (sn0w's Radicle patch)
+
+The FP8 emulation for ML frame generation on RDNA 3 in `patches/mesa.patch`
+(the FP8 exposure and FP8-to-FP16 widening, here behind the `radv_fp8_emulation` option) and in
+`crates/pengvin-gpu/src/external.rs`, `crates/pengvin-hle/src/modules/fidelityfx.rs`, and
+`crates/pengvin-win32/src/vk_thunk.rs` (hiding emulated FP8 from the upscaler so it keeps
+its INT8 network) is adapted from sn0w's Radicle patch
+`bae89ce03068c7d73ac6de677cda543c420435f9` ("Enable experimental FSR ML frame generation on
+GFX11.0 with patched RADV", latest commit
+`5d9677481598947df389784e5af9d29ccf9f8362`, GPL-3.0-or-later, on
+`rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b` at
+<https://iris.radicle.network/rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b>), based on PengVIn main at
+`23376d0` and ported onto current main here: the host conflicts are resolved as unions with
+main's swapchain hooks and model reporting, and the six Mesa files' sections in
+`patches/mesa.patch` are regenerated from the merged Mesa tree.

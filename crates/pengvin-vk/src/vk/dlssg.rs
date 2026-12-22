@@ -18,6 +18,7 @@
 pub mod apex;
 pub mod capture;
 mod cut;
+mod edge_guard;
 pub mod replay;
 pub mod xefg;
 
@@ -211,6 +212,10 @@ pub(crate) fn provisioned() -> bool {
     crate::settings::settings().dlssg.is_some() && !GAVE_UP.load(Ordering::Acquire)
 }
 
+fn prefer_dedicated(mode: Mode, graphics_present: bool) -> bool {
+    mode != Mode::Fsr || !graphics_present
+}
+
 static GAVE_UP: AtomicBool = AtomicBool::new(false);
 static GENERATED: AtomicU64 = AtomicU64::new(0);
 static PRESENTED: AtomicUsize = AtomicUsize::new(0);
@@ -229,6 +234,22 @@ pub fn refresh_slots() -> bool {
 /// The menu switches refresh-slot pacing; the pacer reads it at its next frame.
 pub fn set_refresh_slots(on: bool) {
     REFRESH_SLOTS.store(1 + u8::from(on), Ordering::Relaxed);
+}
+
+/// `display.xefg_async` as the menu last set it: 0 not set (the launch setting holds), 1 off, 2 on.
+static XEFG_ASYNC: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// XeFG runs on the compute queue where it can; off, it holds the graphics queue.
+pub fn xefg_async() -> bool {
+    match XEFG_ASYNC.load(Ordering::Relaxed) {
+        0 => crate::settings::settings().xefg_async,
+        v => v == 2,
+    }
+}
+
+/// The menu switches XeFG's queue; the presenter reads it at its next frame.
+pub fn set_xefg_async(on: bool) {
+    XEFG_ASYNC.store(1 + u8::from(on), Ordering::Relaxed);
 }
 static DEVICE_READY: AtomicBool = AtomicBool::new(false);
 
@@ -1361,7 +1382,7 @@ impl Feature {
         let started = Instant::now();
         let submitted = ctx.submit_one_shot(ctx.graphics_queue(), |cmd| {
             // SAFETY: NGX's create on PengVIn's device, recording into a command buffer of ours.
-            code = unsafe { (library.create)(ctx.device, cmd, NGX_FEATURE_FRAME_GENERATION, params.as_ptr(), &mut handle) };
+            code = unsafe { (library.create)(ctx.device, super::tape::driver(cmd), NGX_FEATURE_FRAME_GENERATION, params.as_ptr(), &mut handle) };
             if let Some(cut) = &cut {
                 cut.clear(cmd);
             }
@@ -2022,12 +2043,18 @@ impl Pacer {
             .then(|| ctx.framegen_present_queue())
             .flatten()
             .unwrap_or_else(|| ctx.graphics_queue());
+        // A layer can submit graphics work inside a dedicated-queue present.
+        // Follow wait_device's lock order.
+        let graphics = (ctx.present_overlay()
+            && !ctx.is_graphics_queue(present_queue.family(), present_queue.index()))
+            .then(|| ctx.graphics_queue().lock());
         let q = present_queue.lock();
         let locked = Instant::now();
         // SAFETY: an image of a live swapchain (swapchains are made again or destroyed only after `flush`), acquired
         // and rendered to, waiting on its render semaphore.
         let r = unsafe { present(*q, &info) };
         drop(q);
+        drop(graphics);
         if r == VK_ERROR_DEVICE_LOST {
             drop(guard);
             crate::console_side::report_failure("VK_ERROR_DEVICE_LOST in vkQueuePresentKHR", true);
@@ -2144,6 +2171,7 @@ impl Backend {
     }
 }
 
+/// Generation on the compute queue while the title's next frame renders, for FSR and XeFG (all compute).
 struct AsyncFsr {
     ctx: &'static VkContext,
     pool: VkCommandPool,
@@ -2209,7 +2237,7 @@ impl AsyncFsr {
             unsafe { (ctx.dev.destroy_command_pool)(ctx.device, pool, std::ptr::null()) };
             return None;
         };
-        tracing::info!(compute_family, "FSR frame generation: async compute overlap enabled");
+        tracing::info!(compute_family, "Frame generation: async compute overlap enabled");
         Some(Self { ctx, pool, cmds, timeline, seq: 0, last_done: 0, layout, combine_sdr, combine_hdr })
     }
 }
@@ -2226,6 +2254,7 @@ impl Drop for AsyncFsr {
 pub(crate) struct Generator {
     ctx: &'static VkContext,
     library: Option<&'static Library>,
+    edge_guard: Option<edge_guard::Pipeline>,
     mode: Mode,
     backend: Option<Backend>,
     async_fsr: Option<AsyncFsr>,
@@ -2298,10 +2327,14 @@ impl Generator {
                 return None;
             }
         };
-        let async_fsr = (mode == Mode::Fsr).then(|| AsyncFsr::new(ctx, slots)).flatten();
+        let async_fsr = (matches!(mode, Mode::Fsr | Mode::Xefg)
+            && prefer_dedicated(mode, crate::settings::settings().fsr_graphics_present))
+            .then(|| AsyncFsr::new(ctx, slots))
+            .flatten();
         Some(Self {
             ctx,
             library,
+            edge_guard: None,
             mode,
             backend: None,
             async_fsr,
@@ -2412,6 +2445,9 @@ impl Generator {
     pub(crate) fn discard_recording(&mut self, slot: usize) {
         self.unsubmitted = true;
         self.last = None;
+        if let Some(guard) = &mut self.edge_guard {
+            guard.discard();
+        }
         if let Some(capture) = self.capture.as_mut() {
             capture.discard(slot);
         }
@@ -2425,6 +2461,9 @@ impl Generator {
             cap.collect(slot);
         }
         self.in_flight[slot] = None;
+        if let Some(guard) = &mut self.edge_guard {
+            guard.release(slot);
+        }
         free_retired(title_frame);
         let previous = self.last.take();
         if !generating() || paused() {
@@ -2437,7 +2476,7 @@ impl Generator {
         };
         let size = [extent.width, extent.height];
         let pq = surface.colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT;
-        let format = if self.mode == Mode::Fsr && self.async_fsr.is_some() && self.capture.is_none()
+        let format = if self.async_fsr.is_some() && self.capture.is_none()
             && Self::fsr_copy_format(self.ctx, surface.format, pq)
         {
             surface.format
@@ -2487,6 +2526,7 @@ impl Generator {
         // Match the composer's attachment format for the two sampled XeFG inputs.
         // Generated storage images and capture files still use the library format.
         let scene = self.scene_format(surface).unwrap_or(format);
+        let drawn_into = self.scene_format(surface).is_some();
         let outputs = if self.mode == Mode::Fsr { self.frames.max(1) } else { 1 };
         let images_fit = !self.unsubmitted
             && self.backbuffer.as_ref().is_some_and(|b| b.fits(size, scene))
@@ -2505,13 +2545,14 @@ impl Generator {
             self.ctx.compute_queue().wait_idle(self.ctx)?;
         }
         self.backend = None;
+        self.edge_guard = None;
         drain_retired();
         if !images_fit {
             self.backbuffer = None;
             self.outputs.clear();
             let usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
             self.backbuffer = Some(if self.mode == Mode::Xefg {
-                xefg::scene_image(self.ctx, size, scene).map_err(VkError::Unsupported)?
+                xefg::scene_image(self.ctx, size, scene, drawn_into).map_err(VkError::Unsupported)?
             } else {
                 OwnImage::new(self.ctx, size, format, usage, VK_IMAGE_ASPECT_COLOR_BIT, "backbuffer copy").map_err(VkError::Unsupported)?
             });
@@ -2523,8 +2564,26 @@ impl Generator {
         self.backend = Some(match (self.mode, self.library) {
             (Mode::Fsr, _) => Backend::Fsr(super::framegen::mfg::Engine::new(self.ctx, size, format, render, pq).map_err(VkError::Unsupported)?),
             (_, Some(library)) => Backend::Ngx(Feature::create(self.ctx, library, self.mode, size, format, render, pq).map_err(VkError::Unsupported)?),
-            _ => Backend::Xe(xefg::Engine::new(self.ctx, size, scene, render, flags, self.in_flight.len()).map_err(VkError::Unsupported)?),
+            _ => Backend::Xe(xefg::Engine::new(self.ctx, size, (scene, drawn_into), format, render, flags, self.in_flight.len()).map_err(VkError::Unsupported)?),
         });
+        use crate::settings::FsrMotion;
+        let correction = crate::settings::settings().fsr_motion;
+        if correction != FsrMotion::Off
+            && self.mode == Mode::Fsr
+            && self.frames == 1
+            && !pq
+            && matches!(format, VK_FORMAT_R8G8B8A8_UNORM | VK_FORMAT_B8G8R8A8_UNORM)
+        {
+            match edge_guard::Pipeline::new(self.ctx) {
+                Ok(mut guard) => {
+                    if correction == FsrMotion::Adaptive {
+                        guard.enable_history(self.in_flight.len());
+                    }
+                    self.edge_guard = Some(guard);
+                }
+                Err(why) => tracing::warn!(%why, "FSR motion correction unavailable, keeping normal interpolation"),
+            }
+        }
         self.unsubmitted = false;
         Ok(true)
     }
@@ -2569,7 +2628,7 @@ impl Generator {
         } else {
             matches!(surface.format, VK_FORMAT_B8G8R8A8_UNORM | VK_FORMAT_R8G8B8A8_UNORM)
         };
-        self.mode == Mode::Fsr
+        (self.mode != Mode::Xefg || xefg_async())
             && concurrent_with_compute
             && format_matches
             && self.capture.is_none()
@@ -2578,9 +2637,6 @@ impl Generator {
             && self.outputs.first().is_some_and(|o| o.format == surface.format)
     }
 
-    /// Graphics-queue half of async compute FSR FG: copies the hudless scene into `backbuffer`
-    /// and finishes composing the real frame so `graphics_queue` is immediately free for the next frame.
-    /// Returns `(timeline, prev_compute_done, v_scene)`.
     /// Returns any pending async-compute timeline point that a synchronous graphics fallback
     /// must wait on before overwriting `backbuffer`/`outputs`, clearing it once consumed.
     pub(crate) fn take_async_fsr_wait(&mut self) -> Option<(VkSemaphore, u64)> {
@@ -2593,10 +2649,13 @@ impl Generator {
         Some(wait)
     }
 
+    /// Graphics-queue half of async compute FG: copies the hudless scene into `backbuffer` (`real` is `None` when the
+    /// compositor drew it there) and finishes composing the real frame so `graphics_queue` is immediately free for
+    /// the next frame. Returns `(timeline, prev_compute_done, v_scene)`.
     pub(crate) fn record_async_fsr_gfx(
         &mut self,
         cmd: VkCommandBuffer,
-        real: VkImage,
+        real: Option<VkImage>,
         compose_real: Option<&dyn Fn(VkImageView)>,
     ) -> Option<(VkSemaphore, u64, u64)> {
         let ctx = self.ctx;
@@ -2607,13 +2666,17 @@ impl Generator {
             .chain(self.outputs.iter().map(OwnImage::to_general))
             .flatten()
             .collect();
-        first.push(image_barrier(real, COLOUR, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL));
+        if let Some(real) = real {
+            first.push(image_barrier(real, COLOUR, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL));
+        }
         barrier(ctx, cmd, &first);
-        blit(ctx, cmd, (real, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL), (back.image, VK_IMAGE_LAYOUT_GENERAL), size);
-        barrier(ctx, cmd, &[]);
+        if let Some(real) = real {
+            blit(ctx, cmd, (real, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL), (back.image, VK_IMAGE_LAYOUT_GENERAL), size);
+            barrier(ctx, cmd, &[]);
+        }
         if let Some(compose_real) = compose_real {
             compose_real(back.view);
-        } else {
+        } else if let Some(real) = real {
             let back_present = image_barrier(real, COLOUR, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
             barrier(ctx, cmd, &[back_present]);
         }
@@ -2622,7 +2685,7 @@ impl Generator {
         Some((async_fsr.timeline, async_fsr.last_done, v_scene))
     }
 
-    /// Compute-queue half of async compute FSR FG: runs AMD's frame generation, blends the static HUD
+    /// Compute-queue half of async compute FG: runs the network, blends the static HUD
     /// layer in compute, and copies each generated image straight into its swapchain image.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn submit_async_fsr_compute(
@@ -2638,8 +2701,8 @@ impl Generator {
         fence: VkFence,
     ) -> Result<usize, VkError> {
         let ctx = self.ctx;
-        let (Some(back), Some(Backend::Fsr(engine)), Some(async_fsr)) =
-            (self.backbuffer.as_ref(), self.backend.as_mut(), self.async_fsr.as_mut())
+        let (Some(back), Some(backend), Some(async_fsr)) =
+            (self.backbuffer.as_mut(), self.backend.as_mut(), self.async_fsr.as_mut())
         else {
             return Ok(0);
         };
@@ -2658,25 +2721,10 @@ impl Generator {
             (ctx.dev.begin_command_buffer)(cmd, &begin_info)
         })?;
         let sources: Vec<&OwnImage> = self.outputs.iter().take(generated.len().max(1)).collect();
-        let images: Vec<VkImage> = sources.iter().map(|s| s.image).collect();
-        let frame = super::framegen::mfg::Frame {
-            depth: (g.inputs.depth.image, g.inputs.descriptions[0]),
-            motion: (g.inputs.motion.image, g.inputs.descriptions[1]),
-            values: g.values,
-            back: back.image,
-            outputs: &images,
-        };
-        let made = match engine.generate(cmd, &frame) {
-            Ok(()) => generated.len(),
-            Err(why) => {
-                super::framegen::mfg::failed(&why);
-                0
-            }
-        };
-        barrier(ctx, cmd, &[]);
         let layers = VkImageSubresourceLayers::single(VK_IMAGE_ASPECT_COLOR_BIT, 0, 0);
         let region = VkImageCopy2::whole(layers, layers, [size[0], size[1], 1]);
-        let mut fallback = back;
+        let back_image = back.image;
+        let mut fallback = back_image;
         let combine_hud = |target: &OwnImage, ui_view: VkImageView| {
             let pipe = if g.pq { async_fsr.combine_hdr.raw } else { async_fsr.combine_sdr.raw };
             let gx = size[0].div_ceil(16);
@@ -2724,47 +2772,88 @@ impl Generator {
                 (ctx.dev.cmd_dispatch)(cmd, gx, gy, 1);
             }
         };
-        if made > 0 && hud_layers.iter().take(made).any(Option::is_some) {
-            for (k, source) in sources.iter().take(made).enumerate() {
-                if let Some(ui_view) = hud_layers.get(k).copied().flatten() {
-                    combine_hud(source, ui_view);
-                }
-            }
-            barrier(ctx, cmd, &[]);
-        } else if made == 0
-            && let Some(ui_view) = hud_layers.first().copied().flatten()
-            && let Some(&scratch) = sources.first()
-        {
-            // Substitute frames still carry the HUD when generation fails so the HUD does not flicker out.
-            // SAFETY: matching formats and extents, both images in GENERAL layout.
-            unsafe {
-                ctx.copy_image(
-                    cmd,
-                    (back.image, VK_IMAGE_LAYOUT_GENERAL),
-                    (scratch.image, VK_IMAGE_LAYOUT_GENERAL),
-                    &[region],
-                );
-            }
-            barrier(ctx, cmd, &[]);
-            combine_hud(scratch, ui_view);
-            barrier(ctx, cmd, &[]);
-            fallback = scratch;
-        }
         let to_dst: Vec<_> = generated
             .iter()
             .map(|&img| image_barrier(img, COLOUR, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL))
             .collect();
         barrier(ctx, cmd, &to_dst);
-        for (k, &gen_img) in generated.iter().enumerate() {
-            let source = sources.get(k).filter(|_| k < made).copied().unwrap_or(fallback);
-            // SAFETY: matching formats and extents, images in GENERAL / TRANSFER_DST_OPTIMAL.
-            unsafe {
-                ctx.copy_image(
-                    cmd,
-                    (source.image, VK_IMAGE_LAYOUT_GENERAL),
-                    (gen_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL),
-                    &[region],
-                );
+        let copy = |from: VkImage, to: VkImage, layout| {
+            // SAFETY: matching formats and extents, images in GENERAL / `layout`.
+            unsafe { ctx.copy_image(cmd, (from, VK_IMAGE_LAYOUT_GENERAL), (to, layout), &[region]) };
+        };
+        let ui = |k: usize| hud_layers.get(k).copied().flatten();
+        let made = match backend {
+            Backend::Fsr(engine) => {
+                let images: Vec<VkImage> = sources.iter().map(|s| s.image).collect();
+                let frame = super::framegen::mfg::Frame {
+                    depth: (g.inputs.depth.image, g.inputs.descriptions[0]),
+                    motion: (g.inputs.motion.image, g.inputs.descriptions[1]),
+                    values: g.values,
+                    back: back_image,
+                    outputs: &images,
+                };
+                let made = match engine.generate(cmd, &frame) {
+                    Ok(()) => generated.len(),
+                    Err(why) => {
+                        super::framegen::mfg::failed(&why);
+                        0
+                    }
+                };
+                barrier(ctx, cmd, &[]);
+                // Only a successfully generated SDR midpoint, before HUD composition and copy to swapchain.
+                if let Some(guard) = &mut self.edge_guard
+                    && made == 1
+                    && !g.values.reset
+                    && generated.len() == 1
+                    && let Some(&out) = sources.first()
+                    && let Some(params) = edge_guard::Params::new(size, &g.inputs, &g.values)
+                {
+                    guard.record_frame(cmd, out, back, &g.inputs, params, g.title_frame);
+                    barrier(ctx, cmd, &[]);
+                }
+                for (k, source) in sources.iter().take(made).enumerate() {
+                    if let Some(view) = ui(k) {
+                        combine_hud(source, view);
+                    }
+                }
+                barrier(ctx, cmd, &[]);
+                for (source, &target) in sources.iter().zip(generated).take(made) {
+                    copy(source.image, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+                }
+                made
+            }
+            Backend::Xe(xe) => {
+                // One output image serves every generated frame in turn.
+                let out = sources[0];
+                let mut made = 0;
+                if let Err(why) = xe.generate(cmd, &g, back, out, generated.len(), || {
+                    barrier(ctx, cmd, &[]);
+                    if let Some(view) = ui(made) {
+                        combine_hud(out, view);
+                        barrier(ctx, cmd, &[]);
+                    }
+                    copy(out.image, generated[made], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+                    barrier(ctx, cmd, &[]);
+                    made += 1;
+                }) {
+                    xefg::failed(&why);
+                }
+                made
+            }
+            Backend::Ngx(_) => 0,
+        };
+        if made < generated.len() {
+            // Substitute frames still carry the HUD when generation fails so the HUD does not flicker out.
+            if let (Some(view), Some(&scratch)) = (ui(made), sources.first()) {
+                barrier(ctx, cmd, &[]);
+                copy(back_image, scratch.image, VK_IMAGE_LAYOUT_GENERAL);
+                barrier(ctx, cmd, &[]);
+                combine_hud(scratch, view);
+                barrier(ctx, cmd, &[]);
+                fallback = scratch.image;
+            }
+            for &target in &generated[made..] {
+                copy(fallback, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
             }
         }
         let to_present: Vec<_> = generated
@@ -2772,9 +2861,14 @@ impl Generator {
             .map(|&img| image_barrier(img, COLOUR, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR))
             .collect();
         barrier(ctx, cmd, &to_present);
-        VkError::check("vkEndCommandBuffer(async_fsr)", unsafe {
+        if let Err(err) = VkError::check("vkEndCommandBuffer(async_fsr)", unsafe {
             (ctx.dev.end_command_buffer)(cmd)
-        })?;
+        }) {
+            if let Some(guard) = &mut self.edge_guard {
+                guard.discard();
+            }
+            return Err(err);
+        }
         let v_done = v_scene + 1;
         let mut waits = vec![
             VkSemaphoreSubmitInfo::point(async_fsr.timeline, v_scene),
@@ -2793,8 +2887,19 @@ impl Generator {
         signals.push(VkSemaphoreSubmitInfo::point(async_fsr.timeline, v_done));
         let cmds_sub = [VkCommandBufferSubmitInfo::command(cmd)];
         let submission = super::Submission { waits: &waits, cmds: &cmds_sub, signals: &signals };
-        ctx.compute_queue().submit2(ctx, submission, fence)?;
+        if let Err(err) = ctx.compute_queue().submit2(ctx, submission, fence) {
+            if let Some(guard) = &mut self.edge_guard {
+                guard.discard();
+            }
+            return Err(err);
+        }
         async_fsr.last_done = v_done;
+        if let Backend::Xe(xe) = backend {
+            xe.remember(slot, &g, back);
+        }
+        if let Some(guard) = &mut self.edge_guard {
+            guard.finish(slot, &g.inputs);
+        }
         self.in_flight[slot] = Some(g.inputs);
         Ok(made)
     }
@@ -2870,6 +2975,17 @@ impl Generator {
                         0
                     }
                 };
+                // Only a successfully generated midpoint. emit_from synchronizes
+                // these writes before copying or compositing, including the HUD.
+                if let Some(guard) = &mut self.edge_guard
+                    && made == 1
+                    && !g.values.reset
+                    && generated.len() == 1
+                    && let Some(params) = edge_guard::Params::new(size, &g.inputs, &g.values)
+                {
+                    barrier(ctx, cmd, &[]);
+                    guard.record_frame(cmd, out, back, &g.inputs, params, g.title_frame);
+                }
                 for (k, &image) in generated.iter().enumerate() {
                     emit_from(k, image, sources.get(k).filter(|_| k < made).copied().unwrap_or(&*back));
                 }
@@ -2904,6 +3020,9 @@ impl Generator {
         }
         if let Some(Backend::Xe(xe)) = &mut self.backend {
             xe.remember(slot, &g, back);
+        }
+        if let Some(guard) = &mut self.edge_guard {
+            guard.finish(slot, &g.inputs);
         }
         self.in_flight[slot] = Some(g.inputs);
         made
@@ -2981,7 +3100,7 @@ impl Generator {
         for k in 0..count {
             if k < made {
                 p.u32(c"DLSSG.MultiFrameIndex", k as u32 + 1);
-                let code = unsafe { (feature.library.evaluate)(cmd, feature.handle, params_ptr, std::ptr::null()) };
+                let code = unsafe { (feature.library.evaluate)(super::tape::driver(cmd), feature.handle, params_ptr, std::ptr::null()) };
                 if apex && (!ngx_ok(code) || k + 1 == count) {
                     apex::transition(cmd, back, &g.inputs, false);
                 }
@@ -3029,6 +3148,10 @@ impl Generator {
         self.pacer.enqueue(swapchain, generated, made, real, timing, batch_done, step, now)
     }
 
+    pub(crate) fn prefers_dedicated_present(&self) -> bool {
+        prefer_dedicated(self.mode, crate::settings::settings().fsr_graphics_present)
+    }
+
     pub(crate) fn set_dedicated_present(&self, on: bool) {
         self.pacer.dedicated_present.store(on, Ordering::Release);
     }
@@ -3071,6 +3194,7 @@ impl Generator {
             cap.finish();
         }
         self.backend = None;
+        self.edge_guard = None;
         self.in_flight.clear();
         drain_retired();
         for s in self.acquire.drain(..) {
@@ -3542,6 +3666,18 @@ mod tests {
             assert_eq!(kept_frames(Duration::from_secs_f64(1.0 / fps), gap, shown, Duration::ZERO).frames, shown, "{fps} fps x{shown}");
         }
         assert_eq!(kept_frames(Duration::from_secs_f64(1.0 / 60.0), gap, 4, gap / 2).frames, 2, "60 fps x4 still squeezes to the screen");
+    }
+
+    #[test]
+    fn graphics_present_only_overrides_paced_fsr() {
+        for mode in CODED {
+            assert!(prefer_dedicated(mode, false), "{mode:?} default must prefer dedicated");
+            assert_eq!(
+                prefer_dedicated(mode, true),
+                mode != Mode::Fsr,
+                "{mode:?} with graphics_present enabled"
+            );
+        }
     }
 
     /// With the refresh known, no two frames that each count as shown are queued closer than a refresh apart.

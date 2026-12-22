@@ -47,6 +47,26 @@ fn shows_badge(frame: &pengvin_gpu::hud::ModFrame) -> bool {
 }
 
 #[test]
+#[ignore = "requires prebuilt mods/phone-app cdylib"]
+fn the_phone_app_example_has_its_app_while_it_runs() {
+    let source = repo_root().join("mods/phone-app");
+    let mods = tempfile::tempdir().unwrap();
+    let package = mods.path().join("phone-app");
+    std::fs::create_dir_all(&package).unwrap();
+    std::fs::copy(source.join("mod.toml"), package.join("mod.toml")).unwrap();
+    let library = find_built_so(&source, "libphone_app.so");
+    std::fs::copy(library, package.join("libphone_app.so")).unwrap();
+    save_enabled_override(mods.path(), "phone-app", true).unwrap();
+    // SAFETY: `mods` contains only the freshly built `phone-app` ABI v1 cdylib.
+    let runtime = unsafe { load_offline(mods.path(), HostServices::noop()) }.unwrap();
+    assert_eq!(runtime.active_mod_ids(), ["phone-app"]);
+    let there = || pengvin_runtime::phone::app_of("phone-app/list").is_some();
+    assert!(there());
+    runtime.shutdown();
+    assert!(!there());
+}
+
+#[test]
 #[ignore = "requires prebuilt mods/example-mod cdylib"]
 fn loads_real_example_mod_cdylib_end_to_end() {
     let root = repo_root();

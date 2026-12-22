@@ -117,6 +117,48 @@ forward_as_is!(
     *const usize, *mut c_void, *mut *mut c_void, *mut u32, *mut u64, *mut usize
 );
 
+thread_local! {
+    static INT8_DEVICE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Hide emulated FP8 only during the calling thread's upscaler setup.
+/// The same Vulkan function pointers can later be used by frame generation.
+#[must_use]
+pub fn prefer_int8(physical_device: usize) -> impl Drop {
+    struct Restore(usize, std::marker::PhantomData<*mut ()>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            INT8_DEVICE.set(self.0);
+        }
+    }
+    Restore(INT8_DEVICE.replace(physical_device), std::marker::PhantomData)
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VkExtensionProperties {
+    name: [u8; 256],
+    spec_version: u32,
+}
+
+// SAFETY: count must be writable and, for a fill query, props must hold
+// the number of VkExtensionProperties initially specified by count.
+unsafe fn copy_int8_extensions(mut list: Vec<VkExtensionProperties>, count: *mut u32, props: *mut VkExtensionProperties) -> i32 {
+    list.retain(|ext| !ext.name.starts_with(b"VK_EXT_shader_float8\0"));
+    // SAFETY: count is writable and, for a fill query, specifies the
+    // capacity of the caller's array of VkExtensionProperties.
+    unsafe {
+        if props.is_null() {
+            *count = list.len() as u32;
+            return 0;
+        }
+        let copied = list.len().min(*count as usize);
+        std::ptr::copy_nonoverlapping(list.as_ptr(), props, copied);
+        *count = copied as u32;
+        if copied < list.len() { 5 /* VK_INCOMPLETE */ } else { 0 }
+    }
+}
+
 macro_rules! def_vk_thunks {
     (
         $( $name:ident ( $( $arg:ident : $ty:ty ),* ) -> $ret:ty ; )*
@@ -162,6 +204,7 @@ macro_rules! def_vk_thunks {
                 "vkQueuePresentKHR" => Some(counted_present as *const ()),
                 "vkDeviceWaitIdle" => Some(wait_device as *const ()),
                 "vkQueueWaitIdle" => Some(wait_idle as *const ()),
+                "vkEnumerateDeviceExtensionProperties" => Some(device_extensions as *const ()),
                 // RADV leaves `deviceLUIDValid` zero; Windows FidelityFX DLLs check it before `D3DKMT*`.
                 "vkGetPhysicalDeviceProperties2" => Some(props2_with_luid as *const ()),
                 "vkGetPhysicalDeviceProperties2KHR" => Some(props2_khr_with_luid as *const ()),
@@ -201,6 +244,30 @@ macro_rules! def_vk_thunks {
         unsafe extern "win64" fn wait_idle(queue: usize) -> i32 {
             SWAPCHAIN_HOOKS.get().and_then(|h| (h.wait_idle)(queue))
                 .unwrap_or_else(|| unsafe { wrappers::vkQueueWaitIdle(queue) })
+        }
+
+        unsafe extern "win64" fn device_extensions(phys: usize, layer: *const c_char, count: *mut u32, props: *mut c_void) -> i32 {
+            if !layer.is_null() || INT8_DEVICE.get() != phys {
+                // SAFETY: forward the DLL's arguments unchanged.
+                return unsafe { wrappers::vkEnumerateDeviceExtensionProperties(phys, layer, count, props) };
+            }
+            // Obtain the full list even for a count query. The caller may
+            // allocate exactly the filtered size or request a shorter prefix.
+            let mut n = 0;
+            // SAFETY: count-only query on the DLL's physical device.
+            let result = unsafe { wrappers::vkEnumerateDeviceExtensionProperties(phys, layer, &mut n, std::ptr::null_mut()) };
+            if result != 0 {
+                return result;
+            }
+            let mut list = vec![VkExtensionProperties { name: [0; 256], spec_version: 0 }; n as usize];
+            // SAFETY: the array has space for n Vulkan extension properties.
+            let result = unsafe { wrappers::vkEnumerateDeviceExtensionProperties(phys, layer, &mut n, list.as_mut_ptr().cast()) };
+            if result != 0 {
+                return result;
+            }
+            list.truncate(n as usize);
+            // SAFETY: the DLL supplies Vulkan's count and optional output array.
+            unsafe { copy_int8_extensions(list, count, props.cast()) }
         }
 
         unsafe extern "win64" fn counted_present(queue: usize, info: *const c_void) -> i32 {
@@ -769,6 +836,45 @@ pub fn resolve_dll(dll: &str, name: &str) -> Option<usize> {
 #[cfg(test)]
 mod placement_tests {
     use super::{VkMemoryHeap, VkMemoryType, VkPhysicalDeviceMemoryProperties, prefer_device_local_host_memory};
+
+    #[test]
+    fn int8_selection_is_scoped_and_filters_count_and_short_enumerations() {
+        use super::{INT8_DEVICE, VkExtensionProperties, copy_int8_extensions, prefer_int8};
+
+        assert_eq!(INT8_DEVICE.get(), 0);
+        {
+            let _guard = prefer_int8(1);
+            {
+                let _nested = prefer_int8(2);
+                assert_eq!(INT8_DEVICE.get(), 2);
+            }
+            assert_eq!(INT8_DEVICE.get(), 1);
+        }
+        assert_eq!(INT8_DEVICE.get(), 0);
+
+        let ext = |name: &[u8]| {
+            let mut item = VkExtensionProperties { name: [0; 256], spec_version: 1 };
+            item.name[..name.len()].copy_from_slice(name);
+            item
+        };
+        let list = vec![ext(b"VK_EXT_shader_float8"), ext(b"VK_EXT_shader_float8_extra"), ext(b"VK_KHR_cooperative_matrix")];
+        let mut count = 0;
+        let mut out = [ext(b""); 2];
+        // SAFETY: the output array holds both visible entries.
+        unsafe {
+            assert_eq!(copy_int8_extensions(list.clone(), &mut count, std::ptr::null_mut()), 0);
+            assert_eq!(count, 2);
+            count = 1;
+            assert_eq!(copy_int8_extensions(list.clone(), &mut count, out.as_mut_ptr()), 5);
+            assert_eq!(count, 1);
+            assert_eq!(out[0].name, list[1].name);
+            assert_eq!(out[1].name[0], 0);
+            count = 2;
+            assert_eq!(copy_int8_extensions(list.clone(), &mut count, out.as_mut_ptr()), 0);
+            assert_eq!(count, 2);
+            assert_eq!(out[1].name, list[2].name);
+        }
+    }
 
     #[test]
     fn only_uncached_host_coherent_system_memory_with_a_device_local_twin_is_hidden() {

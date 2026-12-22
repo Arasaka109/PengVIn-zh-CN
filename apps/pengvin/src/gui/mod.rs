@@ -101,6 +101,7 @@ enum Done {
 enum Confirmation {
     Preset(Option<String>, Vec<(&'static str, toml::Value)>),
     Discard(u64),
+    DeleteBenchmark(PathBuf, String),
 }
 
 struct State {
@@ -1184,6 +1185,59 @@ impl App {
         }
     }
 
+    /// Deleting a run asks first on the confirm banner, since the removed export cannot be recovered.
+    fn ask_delete_benchmark(&self, run_id: &str) {
+        self.ask_delete_benchmark_in(&benchmark::folder(), run_id);
+    }
+
+    fn ask_delete_benchmark_in(&self, dir: &Path, run_id: &str) {
+        if !benchmark::run_id_shaped(run_id) {
+            return;
+        }
+        let name = benchmark::names(dir).remove(run_id);
+        let question = if let Some(name) = name.filter(|name| !name.is_empty()) {
+            format!("Delete “{name}” permanently?")
+        } else {
+            let path = benchmark::export_path(dir, run_id);
+            let when = std::fs::metadata(&path)
+                .and_then(|data| data.modified())
+                .map(benchmark::when)
+                .unwrap_or_default();
+            if when.is_empty() {
+                "Delete this benchmark run permanently?".to_owned()
+            } else {
+                format!("Delete the benchmark run from {when} permanently?")
+            }
+        };
+        self.state.borrow_mut().confirming =
+            Some(Confirmation::DeleteBenchmark(dir.to_path_buf(), run_id.to_owned()));
+        self.app().set_confirm_action(s("Delete"));
+        self.app().set_confirm(s(question));
+    }
+
+    fn delete_benchmark_in(&self, dir: &Path, run_id: &str) {
+        let app = self.app();
+        let viewing = app.get_page() == Page::Details && app.get_benchmark_detail_id().as_str() == run_id;
+        if viewing {
+            self.reset_replay();
+        }
+        match benchmark::delete_export(dir, run_id) {
+            Ok(()) => {
+                if viewing {
+                    app.set_page(Page::Benchmark);
+                }
+                self.success("Benchmark run deleted".into());
+            }
+            Err(error) => {
+                if viewing && !benchmark::export_path(dir, run_id).exists() {
+                    app.set_page(Page::Benchmark);
+                }
+                app.set_message(s(format!("Couldn’t delete the run: {error}")));
+            }
+        }
+        self.fill_benchmarks();
+    }
+
     fn back_to_benchmark(&self) {
         self.reset_replay();
         self.app().set_page(Page::Benchmark);
@@ -1242,6 +1296,7 @@ impl App {
             }
             state.notices.check = Check::Checking;
             self.app().set_previous_builds(Default::default());
+            self.app().set_installed_notes(s(""));
             self.app().set_update_message(s(""));
             self.app().set_update_error(s(""));
             state.notices.check_id += 1;
@@ -1265,9 +1320,11 @@ impl App {
                                 short: s(install::short(&build.commit)),
                                 date: s(build.date),
                                 subject: s(build.subject),
+                                notes: s(build.notes),
                             })
                             .collect();
                         app.app().set_previous_builds(view::model(builds));
+                        app.app().set_installed_notes(s(releases.installed_notes));
                         releases.offer.map_or(Check::Current, Check::Available)
                     }
                     Err(failure) => {
@@ -1322,6 +1379,7 @@ impl App {
         app.set_message(s(""));
         if activity == Activity::Updating {
             app.set_previous_builds(Default::default());
+            app.set_installed_notes(s(""));
             self.start_update(restore.as_deref());
         }
         app.set_output(s(""));
@@ -1479,13 +1537,10 @@ impl App {
                         state.output.line(&format!("pengvin: {message}"));
                         app.set_message(s(match kind {
                             "game" => "Title files missing",
-                            "driver"
-                                if state.snapshot.as_ref().and_then(|snapshot| snapshot.loaded.as_ref().ok())
-                                    .is_some_and(|loaded| view::lacks_radv(&loaded.resolved.settings)) =>
-                            {
-                                view::RADV_MISSING
-                            }
-                            "driver" => "Vulkan driver unavailable",
+                            "driver" => state.snapshot.as_ref()
+                                .and_then(|snapshot| snapshot.loaded.as_ref().ok())
+                                .and_then(view::driver_refusal)
+                                .unwrap_or("Vulkan driver unavailable"),
                             "requirement" => message.lines().next().unwrap_or(&message),
                             "build" => "Build failed",
                             "fetch" => "Download failed",
@@ -1738,6 +1793,10 @@ impl App {
                     self.close_experiments();
                     let _ = slint::quit_event_loop();
                 }
+                return;
+            }
+            Some(Confirmation::DeleteBenchmark(dir, run_id)) => {
+                self.delete_benchmark_in(&dir, &run_id);
                 return;
             }
         };
@@ -2176,6 +2235,7 @@ impl App {
         drop(state);
         if switched {
             self.app().set_previous_builds(Default::default());
+            self.app().set_installed_notes(s(""));
             self.app().set_update_message(s(""));
             self.app().set_update_error(s(""));
         }
@@ -2328,6 +2388,8 @@ impl App {
         app.on_open_benchmark(move |id| me.show_details(&id, false));
         let me = self.clone();
         app.on_rename_benchmark(move |id, name| me.rename_benchmark(&id, &name));
+        let me = self.clone();
+        app.on_delete_benchmark(move |id| me.ask_delete_benchmark(&id));
         let me = self.clone();
         app.on_back_to_benchmark(move || me.back_to_benchmark());
         let me = self.clone();
@@ -3429,9 +3491,11 @@ mod tests {
     const CONTROLS: u32 = WIDTH - 64 - 280 + 4;
 
     /// The heights at which a control box covers that column, below the header.
-    fn control_boxes(surface: &pengvin_gui::Offscreen) -> Vec<u32> {
+    fn control_boxes(app: &App, surface: &pengvin_gui::Offscreen) -> Vec<u32> {
         let frame = settled(surface);
-        let control = |pixel: &slint::Rgb8Pixel| (pixel.r, pixel.g, pixel.b) == (0x22, 0x1f, 0x23);
+        let shown = app.ui.global::<Ink>().get_control();
+        let wanted = (shown.red(), shown.green(), shown.blue());
+        let control = |pixel: &slint::Rgb8Pixel| (pixel.r, pixel.g, pixel.b) == wanted;
         (150..HEIGHT).filter(|y| control(&frame[(y * WIDTH + CONTROLS) as usize])).collect()
     }
 
@@ -3805,7 +3869,7 @@ mod tests {
 
         // The choice box's last entry, Custom…, opens the value editor: the box clicked open, then picked with the
         // keys, as the list scrolls past the window.
-        let choice = control_boxes(&surface)[0];
+        let choice = control_boxes(&app, &surface)[0];
         click(&app, (CONTROLS as f32 + 100.0, (choice + 16) as f32));
         settled(&surface);
         for _ in 0..app.settings.row_data(0).unwrap().choices.row_count() {
@@ -3813,7 +3877,7 @@ mod tests {
         }
         pressed(&app, slint::platform::Key::Return.into());
         // The editor is the second control box down the control column, under the choice box.
-        let boxes = control_boxes(&surface);
+        let boxes = control_boxes(&app, &surface);
         let starts: Vec<u32> = boxes.iter().copied().filter(|y| !boxes.contains(&(y - 1))).collect();
         assert_eq!(starts.len(), 2, "the choice box and the editor under it: {starts:?}");
         let editor = (CONTROLS as f32 + 40.0, (starts[1] + 20) as f32);
@@ -4215,7 +4279,7 @@ mod tests {
         click(&app, SEARCH_FIELD);
         typed(&app, "graphics.manual_mip_bias");
         assert_eq!(app.settings.row_count(), 1);
-        let field = (CONTROLS as f32 + 40.0, (control_boxes(&surface)[0] + 20) as f32);
+        let field = (CONTROLS as f32 + 40.0, (control_boxes(&app, &surface)[0] + 20) as f32);
 
         // A draft survives a read that finds another key changed.
         click(&app, field);
@@ -4344,6 +4408,48 @@ mod tests {
             assert_eq!(row.help.starts_with("Not recommended:"), expect_not_rec, "{case}: help={:?}", row.help);
             assert_eq!(row.warn, expect_warn, "{case}: warn");
         }
+    }
+
+    #[test]
+    fn deleting_a_benchmark_run_waits_for_confirm_and_closes_its_details_page() {
+        const RUN: &str = "0123456789abcdef0123456789abcdef";
+        let _surface = pengvin_gui::Offscreen::new(1100, 700).expect("offscreen window");
+        let folder = tempfile::tempdir().unwrap();
+        let benchmarks = folder.path().join("benchmarks");
+        std::fs::create_dir(&benchmarks).unwrap();
+        let export = benchmark::export_path(&benchmarks, RUN);
+        std::fs::write(&export, "{}").unwrap();
+        benchmark::name_run(&benchmarks, RUN, "baseline").unwrap();
+        let app = assemble(
+            AppWindow::new().unwrap(),
+            Preferences::fresh(folder.path().join("gui.json")),
+            None,
+            None,
+            None,
+        );
+
+        app.ask_delete_benchmark_in(&benchmarks, "../escape");
+        assert!(app.app().get_confirm().is_empty(), "non-run IDs never prompt");
+
+        app.ask_delete_benchmark_in(&benchmarks, RUN);
+        assert_eq!(app.app().get_confirm_action().as_str(), "Delete");
+        assert!(app.app().get_confirm().contains("baseline"));
+        assert!(export.exists(), "nothing is deleted before confirm");
+
+        app.cancel_confirm();
+        assert!(app.app().get_confirm().is_empty());
+        assert!(export.exists(), "cancel leaves the export intact");
+
+        app.app().set_page(Page::Details);
+        app.app().set_benchmark_detail_id(s(RUN));
+        app.ask_delete_benchmark_in(&benchmarks, RUN);
+        app.accept_confirm();
+
+        assert!(app.app().get_confirm().is_empty());
+        assert!(!export.exists());
+        assert!(benchmark::names(&benchmarks).is_empty());
+        assert_eq!(app.app().get_page(), Page::Benchmark);
+        assert!(!app.app().get_success().is_empty());
     }
 }
 

@@ -47,7 +47,7 @@ fn held_by(m: &SlotMap, id: u64) -> HeldSlots {
 }
 
 fn drained(m: &SlotMap, copies: &[(u64, Tsharp)], next: u64, prev_epoch: u64) -> usize {
-    m.table_copied_impl(copies, 0, next, prev_epoch, &[])
+    m.table_copied_impl(copies, &[], 0, next, prev_epoch, &[])
 }
 
 fn reread_dsts(m: &SlotMap, dsts: &[u64], next: u64) {
@@ -635,7 +635,7 @@ fn claim_all_returns_named_and_recent_before_behind() {
 fn rescan_clears_lost_destinations_after_table_loss() {
     let m = SlotMap::new();
     m.image_born_impl(0x7001);
-    m.table_copied_impl(&[], 1_199, 100, 0, &[]);
+    m.table_copied_impl(&[], &[], 1_199, 100, 0, &[]);
     assert!(!m.sure());
     assert_eq!(m.claim_all_impl(&[0x7001], 1, 1), Verdict::Unsure);
 
@@ -734,7 +734,7 @@ fn a_drain_rereads_the_slots_we_wrote_and_late_records() {
     drained(&m, &[(base, t2)], 3, prev);
     let before = m.named_of_impl(&[0x9901, 0x9902]);
     assert_eq!(before, vec![(1, false, Some(0)), (2, false, Some(1))]);
-    m.table_copied_impl(&[(base, t1)], 0, 4, prev, &[base]);
+    m.table_copied_impl(&[(base, t1)], &[], 0, 4, prev, &[base]);
     assert_eq!(m.named_of_impl(&[0x9901, 0x9902]), before, "a late record cannot replace a newer one");
     forget(&[id1, id2]);
 }
@@ -948,7 +948,7 @@ fn rescan_repairs_a_lost_slot_and_marks_only_it_raced() {
     let ep = begin_table_drain();
 
     mem[7] = AlignedSlot(tsharp);
-    m.table_copied_impl(&[], 42, 10, 0, &[]);
+    m.table_copied_impl(&[], &[], 42, 10, 0, &[]);
     assert!(m.rescan_impl());
     assert_eq!(m.named_of_impl(&[0x8101]), vec![(1, false, Some(0))]);
     let at = base + 7 * SLOT;
@@ -956,7 +956,7 @@ fn rescan_repairs_a_lost_slot_and_marks_only_it_raced() {
     assert_eq!(raced, slot_bit(at), "only the repaired slot is marked");
 
     mem[7] = AlignedSlot([0u32; 8]);
-    m.table_copied_impl(&[], 1, 11, 0, &[]);
+    m.table_copied_impl(&[], &[], 1, 11, 0, &[]);
     assert!(m.rescan_impl());
     assert_eq!(m.named_of_impl(&[0x8101]), vec![(0, false, None)]);
     forget(&[id]);
@@ -1174,7 +1174,7 @@ fn lock_free_non_image_writes_race_cleanly_with_drains_and_rewrites() {
             let ep = begin_table_drain();
             go.store(round, Ordering::Release);
             seq += 1;
-            m.table_copied_impl(&[(at, words)], 0, seq, prev, &[]);
+            m.table_copied_impl(&[(at, words)], &[], 0, seq, prev, &[]);
             prev = ep;
             while done.load(Ordering::Acquire) != round && !stop.load(Ordering::Acquire) {
                 std::hint::spin_loop();
@@ -1334,7 +1334,7 @@ fn fast_spill_ring_overflow_and_shard_view_count_stay_exact() {
     // Stale table copy for the 319th slot (written past FAST_SPILL_CAP = 256) must be reread
     // and see VSHARP rather than installing `born`.
     let last_at = base + 319 * SLOT;
-    let rereads = m.table_copied_impl(&[(last_at, t_born)], 0, 1, ep_before, &[]);
+    let rereads = m.table_copied_impl(&[(last_at, t_born)], &[], 0, 1, ep_before, &[]);
     assert_eq!(rereads, 1);
     assert_eq!(slots_for(&m, born), 0);
     assert_eq!(m.lock_slot(m.slot_shard(last_at)).get(last_at), None);
@@ -1409,7 +1409,7 @@ fn drain_rechecks_missing_block_published_before_shard_lock() {
             }));
         });
         unsafe { (slot_a as *mut Tsharp).write_volatile(t_a) };
-        let rereads = m.table_copied_impl(&[(slot_a, t_a)], 0, 1, ep1, &[]);
+        let rereads = m.table_copied_impl(&[(slot_a, t_a)], &[], 0, 1, ep1, &[]);
         assert_eq!(rereads, 0);
     }
     assert!(fired.load(Ordering::Acquire), "hook must have fired before lock_slot");
@@ -1462,7 +1462,7 @@ fn drain_rechecks_missing_block_published_before_shard_lock() {
             }));
         });
         unsafe { (slot_a as *mut Tsharp).write_volatile(t_a) };
-        let rereads = m2.table_copied_impl(&[(slot_a, t_a)], 0, 1, ep2, &[]);
+        let rereads = m2.table_copied_impl(&[(slot_a, t_a)], &[], 0, 1, ep2, &[]);
         assert_eq!(rereads, 1);
     }
     assert!(fired2.load(Ordering::Acquire));

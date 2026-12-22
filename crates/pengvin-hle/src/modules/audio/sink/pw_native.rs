@@ -149,9 +149,24 @@ impl Pacer {
     }
 }
 
+fn sync_sinks(
+    sinks: &Mutex<Vec<Arc<SharedState>>>,
+    sinks_gen: &AtomicU64,
+    seen_gen: &mut u64,
+    snapshot: &mut Vec<Arc<SharedState>>,
+) {
+    if sinks_gen.load(Ordering::Acquire) == *seen_gen {
+        return;
+    }
+    let list = lock(sinks);
+    snapshot.clone_from(&list);
+    *seen_gen = sinks_gen.load(Ordering::Relaxed);
+}
+
 fn notify_loop(
     generation: u64,
     sinks: Arc<Mutex<Vec<Arc<SharedState>>>>,
+    sinks_gen: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
     failed: Arc<AtomicBool>,
 ) {
@@ -162,13 +177,15 @@ fn notify_loop(
     let mut playing = false;
     let mut check = clock::monotonic() + STREAMING_TIMEOUT;
     let mut deadline = check;
+    let mut snapshot: Vec<Arc<SharedState>> = Vec::with_capacity(4);
+    let mut seen_sinks_gen: u64 = 0;
     while !stop.load(Ordering::Acquire) && !failed.load(Ordering::Acquire) {
         futex::wait(&QUANTUM, seen_quantum, clock::Deadline::Monotonic(deadline));
         let now_quantum = QUANTUM.load(Ordering::Acquire);
         if stop.load(Ordering::Acquire) || failed.load(Ordering::Acquire) {
             break;
         }
-        let snapshot = lock(&sinks).clone();
+        sync_sinks(&sinks, &sinks_gen, &mut seen_sinks_gen, &mut snapshot);
         let active = snapshot.iter().any(|sink| sink.wakes());
         let now = clock::monotonic();
         if now_quantum != seen_quantum || !active || !playing {
@@ -201,10 +218,10 @@ fn notify_loop(
             }
         }
         deadline = check;
-        for shared in snapshot {
+        for shared in &snapshot {
             let mut pacer = lock(&shared.pw_pacer);
             let now = clock::monotonic();
-            let wake = pacer.request(&shared, now);
+            let wake = pacer.request(shared, now);
             if pacer.next > now {
                 deadline = deadline.min(pacer.next);
             }
@@ -215,7 +232,12 @@ fn notify_loop(
         }
     }
     if failed.load(Ordering::Acquire) {
-        let detached = std::mem::take(&mut *lock(&sinks));
+        let detached = {
+            let mut list = lock(&sinks);
+            let detached = std::mem::take(&mut *list);
+            sinks_gen.fetch_add(1, Ordering::Release);
+            detached
+        };
         for shared in detached {
             let _ctrl = lock(&shared.ctrl_lock);
             shared.ctrl_cv.notify_all();
@@ -395,6 +417,7 @@ struct CallbackData {
 
 struct StreamGuard {
     sinks: Arc<Mutex<Vec<Arc<SharedState>>>>,
+    sinks_gen: Arc<AtomicU64>,
     rate: u32,
     channel_mask: u32,
     generation: u64,
@@ -439,6 +462,7 @@ impl Drop for Handle {
     fn drop(&mut self) {
         let mut list = lock(&self.stream.sinks);
         list.retain(|s| s.id != self.sink_id);
+        self.stream.sinks_gen.fetch_add(1, Ordering::Release);
         let remaining = list.len();
         drop(list);
         tracing::debug!(id = self.sink_id, remaining, "audio pw-native: detached sink");
@@ -712,6 +736,7 @@ impl Connection {
             return Err("stream stopped before attaching the sink".into());
         }
         list.push(shared);
+        stream.sinks_gen.fetch_add(1, Ordering::Release);
         let sinks = list.len();
         drop(list);
         tracing::info!(id = sink_id, sinks, "audio pw-native: attached sink");
@@ -861,8 +886,10 @@ fn open_stream(spec: AudioSpec, sinks: Arc<Mutex<Vec<Arc<SharedState>>>>) -> Res
         }
     };
 
+    let sinks_gen = Arc::new(AtomicU64::new(1));
     let mut guard = StreamGuard {
         sinks: Arc::clone(&sinks),
+        sinks_gen: Arc::clone(&sinks_gen),
         rate: spec.sample_rate,
         channel_mask: spec.channel_mask,
         generation,
@@ -890,10 +917,13 @@ fn open_stream(spec: AudioSpec, sinks: Arc<Mutex<Vec<Arc<SharedState>>>>) -> Res
     let notifier = {
         let stop = Arc::clone(&stop);
         let notify_sinks = Arc::clone(&sinks);
+        let notify_sinks_gen = Arc::clone(&sinks_gen);
         let notify_failed = Arc::clone(&failed);
         std::thread::Builder::new()
             .name("pengvin audio notify".into())
-            .spawn(move || notify_loop(generation, notify_sinks, stop, notify_failed))
+            .spawn(move || {
+                notify_loop(generation, notify_sinks, notify_sinks_gen, stop, notify_failed)
+            })
             .map_err(|e| format!("notifier thread: {e}"))?
     };
     guard.notifier = Some((stop, notifier));
@@ -1170,6 +1200,7 @@ mod tests {
         let state = make_test_state(generation, Arc::clone(&failed), Arc::clone(&sinks));
         StreamGuard {
             sinks,
+            sinks_gen: Arc::new(AtomicU64::new(1)),
             rate: AudioSpec::default().sample_rate,
             channel_mask: AudioSpec::default().channel_mask,
             generation,
@@ -1371,5 +1402,53 @@ mod tests {
             assert!(lock(&HUB).is_none());
             assert!(!native_active());
         }
+    }
+
+    #[test]
+    fn sync_sinks_skips_lock_in_steady_state_and_reuses_buffer() {
+        let sinks = Mutex::new(vec![make_test_shared(1)]);
+        let sinks_gen = AtomicU64::new(1);
+        let mut seen_gen = 0;
+        let mut snapshot = Vec::with_capacity(4);
+        let initial_ptr = snapshot.as_ptr();
+        let initial_cap = snapshot.capacity();
+
+        // Initial sync picks up the attached sink without reallocating.
+        sync_sinks(&sinks, &sinks_gen, &mut seen_gen, &mut snapshot);
+        assert_eq!(seen_gen, 1);
+        assert_eq!(snapshot.len(), 1);
+        assert_eq!(snapshot[0].id, 1);
+        assert_eq!(snapshot.as_ptr(), initial_ptr);
+        assert_eq!(snapshot.capacity(), initial_cap);
+
+        // In steady state (same generation), sync_sinks must not lock `sinks`.
+        {
+            let _held = lock(&sinks);
+            sync_sinks(&sinks, &sinks_gen, &mut seen_gen, &mut snapshot);
+            assert_eq!(seen_gen, 1);
+            assert_eq!(snapshot.len(), 1);
+        }
+
+        // Attach + detach refresh snapshot in place while reusing buffer capacity.
+        {
+            let mut list = lock(&sinks);
+            list.push(make_test_shared(2));
+            sinks_gen.fetch_add(1, Ordering::Release);
+        }
+        sync_sinks(&sinks, &sinks_gen, &mut seen_gen, &mut snapshot);
+        assert_eq!(seen_gen, 2);
+        assert_eq!(snapshot.len(), 2);
+        assert_eq!(snapshot.as_ptr(), initial_ptr);
+
+        {
+            let mut list = lock(&sinks);
+            list.retain(|s| s.id != 1);
+            sinks_gen.fetch_add(1, Ordering::Release);
+        }
+        sync_sinks(&sinks, &sinks_gen, &mut seen_gen, &mut snapshot);
+        assert_eq!(seen_gen, 3);
+        assert_eq!(snapshot.len(), 1);
+        assert_eq!(snapshot[0].id, 2);
+        assert_eq!(snapshot.as_ptr(), initial_ptr);
     }
 }

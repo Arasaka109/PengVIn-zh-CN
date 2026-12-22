@@ -372,6 +372,24 @@ fn read_patch(path: &Path) -> Result<Vec<u8>> {
     Ok(patch)
 }
 
+const RUSH_HOUR_FILES: [&str; 5] = [
+    "crates/pengvin-runtime/src/route/rush_hour.rs",
+    "crates/pengvin-runtime/src/route/rush_hour/pursuit.rs",
+    "crates/pengvin-runtime/src/route/rush_hour/gear.rs",
+    "crates/pengvin-runtime/src/route/rush_hour/lane.rs",
+    "crates/pengvin-core/src/measurement/rush_hour.rs",
+];
+
+fn rush_hour_digest(file: impl Fn(&str) -> Result<Vec<u8>>) -> Result<String> {
+    let mut route_hash = blake3::Hasher::new();
+    for path in RUSH_HOUR_FILES {
+        let bytes = file(path)
+            .context("This build does not have Rush hour. Apply a compatible --instrument revision to every setup.")?;
+        route_hash.update(blake3::hash(&bytes).as_bytes());
+    }
+    Ok(route_hash.finalize().to_hex().to_string())
+}
+
 impl Spec {
     fn sweep(&mut self, settings: &[String], params: &[String]) -> Result<()> {
         if settings.is_empty() && params.is_empty() {
@@ -537,18 +555,7 @@ impl Spec {
                 None => tree,
             };
             if self.settings.scenario == model::Scenario::RushHour {
-                let mut route_hash = blake3::Hasher::new();
-                for path in [
-                    "crates/pengvin-loader/src/route/rush_hour.rs",
-                    "crates/pengvin-loader/src/route/rush_hour/pursuit.rs",
-                    "crates/pengvin-loader/src/route/rush_hour/gear.rs",
-                    "crates/pengvin-core/src/measurement/rush_hour.rs",
-                ] {
-                    let bytes = sources.file(&tree, path)
-                        .context("This build does not have Rush hour. Apply a compatible --instrument revision to every setup.")?;
-                    route_hash.update(blake3::hash(&bytes).as_bytes());
-                }
-                let digest = route_hash.finalize().to_hex().to_string();
+                let digest = rush_hour_digest(|path| sources.file(&tree, path))?;
                 ensure!(
                     route.get_or_insert_with(|| digest.clone()) == &digest,
                     "Rush hour differs between setups"
@@ -1111,5 +1118,28 @@ async fn dispatch(
         ),
         Command::Move { id, before } => host::Host::open(&path)?.move_before(id, before),
         Command::Close { id } => host::Host::open(&path)?.close(id),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rush_hour_digest_reads_every_route_file_of_this_tree() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let route = "crates/pengvin-runtime/src/route";
+        let shipped = std::fs::read_dir(root.join(route).join("rush_hour"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .map(|name| format!("{route}/rush_hour/{name}"))
+            .chain([format!("{route}/rush_hour.rs")]);
+
+        let digest = rush_hour_digest(|path| Ok(std::fs::read(root.join(path))?));
+
+        assert!(digest.is_ok(), "{digest:?}");
+        for path in shipped {
+            assert!(RUSH_HOUR_FILES.contains(&path.as_str()), "{path} is not part of the digest");
+        }
     }
 }

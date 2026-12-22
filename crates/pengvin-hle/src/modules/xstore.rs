@@ -158,10 +158,14 @@ pub(crate) struct GameLicense {
     pub is_trial_owned_by_this_user: bool,
     pub is_disc_license: bool,
     pub is_trial: bool,
+    _pad0: [u8; 2],
     pub trial_seconds_remaining: u32,
     pub trial_unique_id: [u8; 64],
+    _pad1: [u8; 4],
     pub expiration: i64,
 }
+
+const _: () = assert!(std::mem::size_of::<GameLicense>() == 104);
 
 /// A full, active licence for the game's SKU (`<store id>/0010`, the store's first SKU), not a trial, without expiry.
 fn game_license() -> GameLicense {
@@ -175,8 +179,10 @@ fn game_license() -> GameLicense {
         is_trial_owned_by_this_user: false,
         is_disc_license: false,
         is_trial: false,
+        _pad0: [0; 2],
         trial_seconds_remaining: 0,
         trial_unique_id: [0; 64],
+        _pad1: [0; 4],
         expiration: 0,
     }
 }
@@ -433,5 +439,34 @@ mod tests {
 
             assert_eq!(is_license_valid(&OBJECT, license), add_ons, "title.add_ons = {add_ons}");
         }
+    }
+
+    #[test]
+    fn game_license_bytes_have_no_uninitialized_padding() {
+        assert_eq!(std::mem::offset_of!(GameLicense, is_active), 18);
+        assert_eq!(std::mem::offset_of!(GameLicense, trial_seconds_remaining), 24);
+        assert_eq!(std::mem::offset_of!(GameLicense, trial_unique_id), 28);
+        assert_eq!(std::mem::offset_of!(GameLicense, expiration), 96);
+
+        let raw = xasync::bytes(game_license());
+        assert_eq!(raw.len(), 104);
+        assert_eq!(&raw[22..24], &[0, 0]);
+        assert_eq!(&raw[92..96], &[0, 0, 0, 0]);
+
+        let mut block = AsyncBlock {
+            queue: std::ptr::null(),
+            context: std::ptr::null_mut(),
+            callback: None,
+            internal: [0; 4],
+        };
+        assert_eq!(game_license_async(&OBJECT, std::ptr::null(), &mut block), S_OK);
+        let mut out_bytes = [0xAAu8; 104];
+        assert_eq!(
+            game_license_result(&OBJECT, &mut block, out_bytes.as_mut_ptr().cast()),
+            S_OK
+        );
+        assert_eq!(out_bytes[18], 1);
+        assert_eq!(&out_bytes[22..24], &[0, 0]);
+        assert_eq!(&out_bytes[92..96], &[0, 0, 0, 0]);
     }
 }

@@ -13,6 +13,7 @@ pub(crate) mod gameinput;
 pub use gameinput::{rumble_strength, set_rumble_strength};
 pub(crate) mod gdi32;
 pub(crate) mod kernel;
+pub use kernel::{Awaited, await_thread, set_awaited};
 pub(crate) mod rpcrt4;
 pub(crate) mod speech;
 pub(crate) mod storage;

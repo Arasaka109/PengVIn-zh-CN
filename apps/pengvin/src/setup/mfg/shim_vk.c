@@ -7,8 +7,9 @@
 //     -> outputs[k] = generated frame at time (k+1)/(N+1) between the previous and the current frame
 //
 // The ML network runs once per real frame (t = 1/2, as AMD's provider does). Only the final compositor
-// (mlfi_*_pass190) runs again per extra frame, as a SPIR-V variant that scales the network's flows to
-// time t and tilts the blend weights toward the nearer frame (variants_vk.h, build_variants_vk.py).
+// (mlfi_*_pass190) runs again per extra frame, as a SPIR-V variant that reads the network's outputs where
+// each pixel's point is at t = 1/2, follows its flows to time t, and tilts the blend weights toward the
+// nearer frame (variants_vk.h, build_variants_vk.py, make_pass190_spv.py).
 // AMD's VK backend loads its device functions through the vkGetDeviceProcAddr of the backend
 // description; the shim hands it its own, which wraps vkCreateShaderModule, vkCreateComputePipelines,
 // vkCmdBindPipeline and vkCmdDispatch. The variants are re-dispatched right after the provider's own

@@ -1,5 +1,15 @@
 use std::{fs, io, path::Path};
 
+mod index;
+
+pub(super) type Sources = Vec<Result<[u8; 32], String>>;
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct ShaderSize {
+    pub words: usize,
+    pub barrier: bool,
+}
+
 pub(crate) fn collect_chunks<T>(parts: Vec<std::thread::ScopedJoinHandle<'_, Vec<T>>>) -> Result<Vec<T>, String> {
     let mut rows = Ok(Vec::new());
     for part in parts {
@@ -29,6 +39,9 @@ const SOURCE_HASH: usize = 28;
 
 pub struct Shipped {
     data: Vec<u8>,
+    index: Option<Box<index::Pages>>,
+    stamp: Option<[u8; 32]>,
+    total: usize,
     graphics: usize,
     compute: usize,
     data_table: usize,
@@ -64,12 +77,24 @@ impl Shipped {
         let path = game.join("shaders.rpf");
         let archive = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         let start = find(&archive).ok_or_else(|| format!("{}: no pipeline database", path.display()))?;
-        let data = inflate(&archive, start)?;
+        let size = decoded_size(&archive[start..])?;
+        let data = inflate(size, start, |at, out| block(archive.get(at..).unwrap_or(&[]), at, out))?;
         drop(archive);
         Self::parse(data)
     }
 
     fn parse(data: Vec<u8>) -> Result<Self, String> {
+        let db = Self::tables(data.len(), data)?;
+        for k in 0..db.blobs {
+            db.blob(k as u32)?;
+        }
+        for k in 0..db.codes {
+            db.code(k as u32)?;
+        }
+        Ok(db)
+    }
+
+    fn tables(total: usize, data: Vec<u8>) -> Result<Self, String> {
         if data.len() < HEADER || &data[..4] != MAGIC {
             return Err("pipeline database: unknown header".into());
         }
@@ -80,15 +105,18 @@ impl Shipped {
         let code_table = data_table + 8 * blobs;
         let data_section = code_table + 8 * codes;
         let code_section = data_section + data_size;
-        if code_section + code_size != data.len() {
+        if code_section + code_size != total || data_section > data.len() {
             return Err(format!(
                 "pipeline database: its tables end at {:#x}, the data at {:#x}",
                 code_section + code_size,
-                data.len()
+                total
             ));
         }
-        let db = Self {
+        Ok(Self {
             data,
+            index: None,
+            stamp: None,
+            total,
             graphics,
             compute,
             data_table,
@@ -97,14 +125,7 @@ impl Shipped {
             code_section,
             blobs,
             codes,
-        };
-        for k in 0..blobs {
-            db.blob(k as u32)?;
-        }
-        for k in 0..codes {
-            db.code(k as u32)?;
-        }
-        Ok(db)
+        })
     }
 
     pub fn graphics_count(&self) -> usize {
@@ -126,6 +147,9 @@ impl Shipped {
         if to > end {
             return Err(format!("pipeline database: blob {k} past its section"));
         }
+        if let Some(pages) = &self.index {
+            return pages.piece(at, from, to).inspect_err(|_| pages.invalidate());
+        }
         Ok(&self.data[from..to])
     }
 
@@ -134,7 +158,7 @@ impl Shipped {
     }
 
     fn code(&self, k: u32) -> Result<&[u8], String> {
-        self.table(self.code_table, self.code_section, self.data.len(), self.codes, k)
+        self.table(self.code_table, self.code_section, self.total, self.codes, k)
     }
 
     pub fn graphics(&self, k: usize) -> Result<Graphics<'_>, String> {
@@ -154,14 +178,19 @@ impl Shipped {
         for j in 3..STAGE_PAIRS {
             other_stages |= pair(j)?.is_some();
         }
-        Ok(Graphics {
+        let entry = Graphics {
             header: self.blob(u32_at(e, 8))?,
             targets: self.blob(u32_at(e, 12))?,
             pixel: pair(0)?,
             vertex: pair(1)?,
             primitive: pair(2)?,
             other_stages,
-        })
+        };
+        if let Some(pages) = &self.index && pages.graphics[k] != entry.source() {
+            pages.invalidate();
+            return Err(format!("pipeline database: graphics entry {k} changed"));
+        }
+        Ok(entry)
     }
 
     pub(crate) fn graphics_stage_metas(&self, k: usize) -> Result<Vec<&[u8]>, String> {
@@ -202,12 +231,17 @@ impl Shipped {
         }
         let at = HEADER + GRAPHICS_ENTRY * self.graphics + COMPUTE_ENTRY * k;
         let e = &self.data[at..at + COMPUTE_ENTRY];
-        Ok(Compute {
+        let entry = Compute {
             packet: self.blob(u32_at(e, 8))?,
             hash: self.blob(u32_at(e, 12))?,
             code: self.code(u32_at(e, 16))?,
             meta: self.blob(u32_at(e, 20))?,
-        })
+        };
+        if let Some(pages) = &self.index && pages.compute[k] != entry.source() {
+            pages.invalidate();
+            return Err(format!("pipeline database: compute entry {k} changed"));
+        }
+        Ok(entry)
     }
 }
 
@@ -735,9 +769,27 @@ fn stream(input: &[u8], out: &mut [u8]) -> Option<(usize, usize)> {
     (done || z.total_out() as usize == out.len()).then(|| (z.total_in() as usize, z.total_out() as usize))
 }
 
-fn inflate(archive: &[u8], start: usize) -> Result<Vec<u8>, String> {
-    let mut head = vec![0u8; HEADER];
-    stream(&archive[start..], &mut head).ok_or("pipeline database: its first stream does not inflate")?;
+fn block(input: &[u8], at: usize, out: &mut [u8]) -> Result<usize, String> {
+    let want = out.len();
+    let mut z = zlib_rs::Inflate::new(true, 15);
+    let mut status = z
+        .decompress(input, out, zlib_rs::InflateFlush::NoFlush)
+        .map_err(|e| format!("pipeline database: stream at {at:#x}: {e:?}"))?;
+    if status != zlib_rs::Status::StreamEnd && z.total_out() as usize == want {
+        let used = z.total_in() as usize;
+        status = z
+            .decompress(&input[used..], &mut [0u8; 1], zlib_rs::InflateFlush::NoFlush)
+            .map_err(|e| format!("pipeline database: stream at {at:#x}: {e:?}"))?;
+    }
+    if status != zlib_rs::Status::StreamEnd || z.total_out() as usize != want {
+        return Err(format!("pipeline database: stream at {at:#x} gives {} of {want} bytes", z.total_out()));
+    }
+    Ok(z.total_in() as usize)
+}
+
+fn decoded_size(input: &[u8]) -> Result<usize, String> {
+    let mut head = [0u8; HEADER];
+    stream(input, &mut head).ok_or("pipeline database: its first stream does not inflate")?;
     let n = |at: usize| u32_at(&head, at) as usize;
     let total = HEADER
         + n(0x50) * GRAPHICS_ENTRY
@@ -745,27 +797,13 @@ fn inflate(archive: &[u8], start: usize) -> Result<Vec<u8>, String> {
         + 8 * (n(0x58) + n(0x5c))
         + n(0x60)
         + n(0x64);
+    Ok(total)
+}
+
+fn inflate(total: usize, mut at: usize, mut read: impl FnMut(usize, &mut [u8]) -> Result<usize, String>) -> Result<Vec<u8>, String> {
     let mut data = vec![0u8; total];
-    let mut at = start;
-    let mut done = 0;
-    while done < total {
-        let want = CHUNK.min(total - done);
-        let input = archive.get(at..).unwrap_or(&[]);
-        let mut z = zlib_rs::Inflate::new(true, 15);
-        let mut status = z
-            .decompress(input, &mut data[done..done + want], zlib_rs::InflateFlush::NoFlush)
-            .map_err(|e| format!("pipeline database: stream at {at:#x}: {e:?}"))?;
-        if status != zlib_rs::Status::StreamEnd && z.total_out() as usize == want {
-            let used = z.total_in() as usize;
-            status = z
-                .decompress(&input[used..], &mut [0u8; 1], zlib_rs::InflateFlush::NoFlush)
-                .map_err(|e| format!("pipeline database: stream at {at:#x}: {e:?}"))?;
-        }
-        if status != zlib_rs::Status::StreamEnd || z.total_out() as usize != want {
-            return Err(format!("pipeline database: stream at {at:#x} gives {} of {want} bytes", z.total_out()));
-        }
-        done += want;
-        at = (at + z.total_in() as usize).next_multiple_of(NEXT_ALIGN);
+    for out in data.chunks_mut(CHUNK) {
+        at = (at + read(at, out)?).next_multiple_of(NEXT_ALIGN);
     }
     Ok(data)
 }

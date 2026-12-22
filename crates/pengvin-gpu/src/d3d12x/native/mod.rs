@@ -18,8 +18,10 @@ impl Architecture {
         if !target.fast_shaders && !target.automatic_shaders {
             return None;
         }
+        if target.indexed_nvidia() {
+            return Some(Self::Nvidia);
+        }
         match (target.nvidia_shapes, target.addresses, target.descriptors) {
-            (true, Addresses::Rebased, Descriptors::Indexed) => Some(Self::Nvidia),
             (false, Addresses::Identity, Descriptors::Raw) => Some(match target.gfx {
                 HostGfx::Gfx10_1 => return None,
                 HostGfx::Gfx10_3 => Self::Rdna2,
@@ -276,6 +278,7 @@ fn select_shader(
     if code.is_empty()
         || opts.entry_point != "main"
         || opts.dispatch_threads
+        || opts.stage == ShaderStage::Mesh && opts.target.mesh_via_compute
         || opts.mesh_draws
         || opts.variants.is_some()
         || opts.harness.is_some()
@@ -299,8 +302,12 @@ fn select_shader(
     {
         return None;
     }
+    let addresses = match architecture {
+        Architecture::Nvidia => Addresses::Rebased,
+        _ => opts.target.addresses,
+    };
     let variant = shader.variants.iter().find(|v| {
-        v.addresses == opts.target.addresses
+        v.addresses == addresses
             && v.push == push
             && v.wave64
                 .is_none_or(|wave| opts.wave64 && wave == opts.target.wave64)
@@ -383,6 +390,15 @@ pub(super) fn hash(automatic: bool) -> Option<blake3::Hash> {
 }
 
 impl Module {
+    pub(super) fn sm120(&self) -> Option<(&'static str, &'static [u8], &'static [LiteralSamplerSlot])> {
+        let data: &[u8] = match self.shader.name {
+            "final_gather_nvidia" => include_bytes!(concat!(env!("OUT_DIR"), "/gather.sm120")),
+            "final_gather_transmission_nvidia" => include_bytes!(concat!(env!("OUT_DIR"), "/transmission.sm120")),
+            _ => return None,
+        };
+        (!data.is_empty()).then_some((self.shader.name, data, self.variant.samplers))
+    }
+
     pub(super) fn hash(&self) -> blake3::Hash {
         **self.variant.hash
     }

@@ -1228,6 +1228,7 @@ pub fn graphics_stages(
 
 pub const PS_INPUT_FLAT: u32 = 1 << 10;
 pub const PS_INPUT_FP16: u32 = 1 << 19;
+pub const PS_INPUT_ATTR0_VALID: u32 = 1 << 24;
 pub const PS_INPUT_ATTR1_VALID: u32 = 1 << 25;
 
 pub fn interpolation_matches(code: &[u8], cntl: &[u32], in_control: u32, wave64: bool) -> Result<(), ShaderError> {

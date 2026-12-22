@@ -852,7 +852,9 @@ impl SwapchainPresenter {
             || self.format.colorSpace != chosen_format.colorSpace;
         let next_composer = (format_changed || self.active.is_none())
             .then(|| Composer::new(self.ctx, chosen_format.format, self.output)).transpose()?;
-        let dedicated_present_family = (self.dlssg.is_some() && !stands)
+        // Use the same decision for image sharing and the pacing thread's queue.
+        let prefer_dedicated = self.dlssg.as_ref().is_some_and(|g| g.prefers_dedicated_present());
+        let supported_present_family = (prefer_dedicated && !stands)
             .then(|| self.ctx.framegen_present_queue())
             .flatten()
             .filter(|pq| {
@@ -867,9 +869,8 @@ impl SwapchainPresenter {
             })
             .map(|pq| pq.family());
         let gfx_family = self.ctx.graphics_queue().family();
-        let concurrent_families = dedicated_present_family
-            .filter(|&f| f != gfx_family)
-            .map(|f| [gfx_family, f]);
+        let (dedicated_present_family, concurrent_families) =
+            dedicated_present_sharing(prefer_dedicated, stands, supported_present_family, gfx_family);
         let ci = VkSwapchainCreateInfoKHR {
             sType: VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
             pNext: std::ptr::null(),
@@ -930,6 +931,9 @@ impl SwapchainPresenter {
             && concurrent_families.is_some_and(|f| f.contains(&self.ctx.compute_queue().family()));
         if let Some(dlssg) = &self.dlssg {
             dlssg.set_dedicated_present(dedicated);
+            if !prefer_dedicated && !stands && chain.amd.is_none() {
+                tracing::info!(gfx_family, "Frame generation: paced FSR presents use the graphics queue");
+            }
             if dedicated {
                 tracing::info!(
                     present_family = dedicated_present_family.unwrap(),
@@ -1519,7 +1523,7 @@ impl SwapchainPresenter {
                 let mut async_hud_layers = None;
                 if pair.is_none()
                     && dlssg.can_async_fsr(self.format, active.concurrent_with_compute, targets.len())
-                    && scene_copy.is_some()
+                    && (scene_copy.is_some() || over.is_some())
                 {
                     if moving {
                         if let Some(over) = &over {
@@ -1548,7 +1552,7 @@ impl SwapchainPresenter {
                         async_hud_layers = Some(vec![over.as_ref().and_then(|o| o.cached_view()); targets.len()]);
                     }
                 }
-                if let (Some(hud_layers), Some(real_img)) = (async_hud_layers, scene_copy) {
+                if let Some(hud_layers) = async_hud_layers {
                     let compose_real = over.as_ref().map(|over| |source: VkImageView| {
                         composer.combine_layer(
                             cmd, (source, VK_IMAGE_LAYOUT_GENERAL),
@@ -1557,7 +1561,7 @@ impl SwapchainPresenter {
                     });
                     if let Some((timeline, prev_done, v_scene)) = dlssg.record_async_fsr_gfx(
                         cmd,
-                        real_img,
+                        scene_copy,
                         compose_real.as_ref().map(|f| f as &dyn Fn(VkImageView)),
                     ) {
                         async_fsr_pending = Some((generation, targets, hud_layers, timeline, prev_done, v_scene));
@@ -1962,6 +1966,19 @@ fn hud_after_generation(shows_over: bool, split: bool) -> bool {
     shows_over || split
 }
 
+fn dedicated_present_sharing(
+    prefer_dedicated: bool,
+    stands: bool,
+    present_family: Option<u32>,
+    gfx_family: u32,
+) -> (Option<u32>, Option<[u32; 2]>) {
+    let dedicated_family = (prefer_dedicated && !stands).then_some(present_family).flatten();
+    let concurrent = dedicated_family
+        .filter(|&f| f != gfx_family)
+        .map(|f| [gfx_family, f]);
+    (dedicated_family, concurrent)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{hud_after_generation, present_timing};
@@ -2041,6 +2058,24 @@ mod tests {
         for (case, wayland, modes, want) in cases {
             let caps = surface_present_caps(wayland, modes);
             assert_eq!(caps_have_wayland_mailbox(caps), want, "{case}");
+        }
+    }
+
+    #[test]
+    fn dedicated_present_sharing_keeps_queue_and_sharing_mode_aligned() {
+        let cases = [
+            ("dedicated compute present", true, false, Some(1), 0, (Some(1), Some([0, 1]))),
+            ("graphics present override", false, false, Some(1), 0, (None, None)),
+            ("amd swapchain stands", true, true, Some(1), 0, (None, None)),
+            ("same queue family", true, false, Some(0), 0, (Some(0), None)),
+            ("no dedicated queue", true, false, None, 0, (None, None)),
+        ];
+        for (case, prefer, stands, present, gfx, want) in cases {
+            assert_eq!(
+                super::dedicated_present_sharing(prefer, stands, present, gfx),
+                want,
+                "{case}"
+            );
         }
     }
 
