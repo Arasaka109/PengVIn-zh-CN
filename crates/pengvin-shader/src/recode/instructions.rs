@@ -241,7 +241,11 @@ fn one(cx: &mut Context<'_>, i: &Instruction, out: &mut Vec<Inst>) -> Result<(),
                 return Err("ray walk".into());
             }
             let (store, atomic) = (matches!(op, ImageOp::Store { .. }), matches!(op, ImageOp::Atomic));
-            let data = plain(&data)?;
+            let (data, dmask) = if store && cx.card == Card::Rdna4 {
+                every_channel(cx, plain(&data)?, dmask, d16, out)?
+            } else {
+                (plain(&data)?, dmask)
+            };
             let returns = !store && (!atomic || c.glc);
             let mut args = vec![
                 plain(&rsrc)?,
@@ -315,6 +319,24 @@ fn one(cx: &mut Context<'_>, i: &Instruction, out: &mut Vec<Inst>) -> Result<(),
         }
         _ => Err("memory space".into()),
     }
+}
+
+/// A store leaves zero in the channels its mask omits. RDNA 4 puts the first channel of the mask there instead, so it is
+/// given all four.
+fn every_channel(cx: &mut Context<'_>, data: Arg, dmask: u8, d16: bool, out: &mut Vec<Inst>) -> Result<(Arg, u8), String> {
+    if matches!(dmask, 0 | 0xf) {
+        return Ok((data, dmask));
+    }
+    if d16 {
+        return Err("a store of some channels in halves".into());
+    }
+    let to = cx.spare(8, 4);
+    let mut from = data.vgprs();
+    for (channel, r) in to.vgprs().enumerate() {
+        let value = if dmask >> channel & 1 != 0 { v(from.next().ok_or("too little data")?, 1) } else { k(0) };
+        out.push(mov(v(r, 1), value));
+    }
+    Ok((to, 0xf))
 }
 
 fn whole_texel(cx: &mut Context<'_>, n: &str, data: Arg, opcode: u16, out: &mut Vec<Inst>) -> Result<(Arg, u16), String> {
@@ -429,6 +451,10 @@ fn scalar_constant(
     out: &mut Vec<Inst>,
 ) -> Result<(), String> {
     if n.starts_with("s_waitcnt_") || n == "s_version" {
+        // The card's other waits are made from the registers alone, which say nothing of the writes the title waits for.
+        if n == "s_waitcnt_vscnt" {
+            out.push(Inst::card(Format::Barrier, "memory", &[], &[]).with([imm.min(63).into(), 0, 0]));
+        }
         return Ok(());
     }
     let signed = imm as i16 as i32 as u32;
@@ -552,6 +578,9 @@ fn vector(
     if matches!(n, "v_nop" | "v_pipeflush" | "v_clrexcp") {
         return Ok(());
     }
+    if n == "v_movrels_b32" && a.sdwa.is_none() && a.dpp.is_none() {
+        return from_one_of(cx, i, a, out);
+    }
     if n.starts_with("v_movrel") || n.starts_with("v_swaprel") {
         return Err("relative register".into());
     }
@@ -660,6 +689,24 @@ fn vector(
         apply_lanes(&mut x, dpp)?;
     }
     out.push(x);
+    Ok(())
+}
+
+/// A read of the register `m0` places after the one named. It can be any the program has from there on, so all of them are its arguments.
+fn from_one_of(cx: &Context<'_>, i: &Instruction, a: &Valu, out: &mut Vec<Inst>) -> Result<(), String> {
+    const MOST: u16 = 16;
+    let Some(&Operand::Vector { reg, .. }) = a.src.first() else {
+        return Err("a relative register that is not a vector's".into());
+    };
+    let first = u16::from(reg);
+    let to = plain(&a.dst.ok_or("no destination")?)?;
+    let mut args = vec![v(first, 1), s(M0, 1)];
+    let rest: Vec<u16> = (first + 1..cx.scratch).collect();
+    args.extend(rest.chunks(MOST.into()).map(|part| v(part[0], part.len() as u8)));
+    if args.len() > 8 {
+        return Err("a relative register among too many".into());
+    }
+    out.push(Inst::new(Format::Vop1, Code::Console(i.opcode), &[to], &args));
     Ok(())
 }
 
@@ -882,4 +929,37 @@ fn half_interpolation(cx: &mut Context<'_>, i: &Instruction, n: &str, a: &Valu, 
     x.e64 = true;
     out.push(x);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::spirv::Target;
+
+    #[test]
+    fn a_store_of_some_channels_gives_zero_to_the_others() {
+        // image_store v[2:4], [v0,v1], s[8:15] dmask:0xd dim:2D; s_endpgm
+        let code: Vec<u8> = [0xf020_0d08, 0x0002_0200, 0xbf81_0000u32].iter().flat_map(|w| w.to_le_bytes()).collect();
+        let stored = |card: Card, gfx| {
+            let options = ShaderOptions {
+                stage: ShaderStage::Compute,
+                wave64: false,
+                vgprs: 8,
+                target: Target { gfx, recode: true, ..Target::default() },
+                ..ShaderOptions::default()
+            };
+            let decoded = gfx10::decode(&code).unwrap();
+            let program = flow::arrange(card, &code, &options, &decoded).unwrap();
+            let insts: Vec<Inst> = program.blocks.iter().flat_map(|b| b.insts.iter().cloned()).collect();
+            let store = insts.iter().find(|x| x.format == Format::Mimg).unwrap().clone();
+            let given: Vec<Arg> = store.args[2]
+                .vgprs()
+                .map(|r| insts.iter().find(|x| x.defs.contains(&v(r, 1))).map_or(v(r, 1), |x| x.args[0]))
+                .collect();
+            (store.extra.0[0] & 0xf, given)
+        };
+        use crate::spirv::HostGfx;
+        assert_eq!(stored(Card::Rdna4, HostGfx::Gfx12), (0xf, vec![v(2, 1), k(0), v(3, 1), v(4, 1)]));
+        assert_eq!(stored(Card::Rdna3, HostGfx::Gfx11), (0xd, vec![v(2, 1), v(3, 1), v(4, 1)]));
+    }
 }

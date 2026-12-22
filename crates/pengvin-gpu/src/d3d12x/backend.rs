@@ -2230,10 +2230,13 @@ pub(crate) fn shader_target() -> pengvin_shader::Target {
         },
     };
     let recode = target.recode && crate::settings::settings().recoded_shaders;
+    let asked = crate::settings::settings().fast_shaders;
     let target = pengvin_shader::Target {
         gfx11_native_buffers: crate::d3d12x::card_formats::gfx11_native(),
-        fast_shaders: crate::settings::settings().fast_shaders == Some(true),
-        automatic_shaders: crate::settings::settings().fast_shaders.is_none(),
+        // Unset, the translator paths this opens on GFX12 are ones timed faster there, so a new one behind
+        // `fast_shaders` must check `automatic_shaders` until it is timed. Native shaders are chosen one by one.
+        fast_shaders: asked.unwrap_or(target.gfx == pengvin_shader::HostGfx::Gfx12 && !target.nvidia_shapes),
+        automatic_shaders: asked.is_none(),
         recode,
         card_formats: recode,
         rdna1_box_unroll: crate::settings::settings().rdna1_box_unroll,

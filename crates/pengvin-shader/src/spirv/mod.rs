@@ -845,7 +845,7 @@ impl std::hash::Hash for ShaderOptions {
             abs_as_select: _,
             quad_mask_word,
             fast_shaders,
-            automatic_shaders: _,
+            automatic_shaders,
         } = target;
         if *mesh_via_compute
             && (*stage == ShaderStage::Mesh
@@ -998,6 +998,10 @@ impl std::hash::Hash for ShaderOptions {
         }
         if !*fast_shaders {
             state.write(b"pengvin-fast-shaders-off-v1");
+        }
+        // Auto and On translate this one program apart, so they may not share its key.
+        if *automatic_shaders && lower::s45_material_options(self) {
+            state.write(b"pengvin-s45-on-only-v1");
         }
         if let Some(va) = rq_null_tlas_counter {
             state.write(b"pengvin-rq-null-tlas-v1");

@@ -45,6 +45,7 @@ const SOURCES: &[(&str, &str)] = &[
     ("block.comp", include_str!("rr/block.comp")),
     ("shrink.comp", include_str!("rr/shrink.comp")),
     ("grow.comp", include_str!("rr/grow.comp")),
+    ("wide.comp", include_str!("rr/wide.comp")),
     ("resources.hpp", include_str!("rr/resources.hpp")),
     ("prepare.comp", include_str!("rr/prepare.comp")),
     ("compose.comp", include_str!("rr/compose.comp")),

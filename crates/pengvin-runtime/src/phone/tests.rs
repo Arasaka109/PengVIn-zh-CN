@@ -494,6 +494,16 @@ fn phone_with(count: usize) -> (Script, Vec<u32>) {
     (script, own)
 }
 
+/// Has news for app `id`: chosen, opened, a press and the wheel.
+pub(crate) fn open_and_use(id: u32) {
+    open_apps(|o| {
+        o.chosen(id);
+        assert!(o.open(id, Instant::now()));
+        o.press(ACCEPT);
+        assert!(o.wheel(1));
+    });
+}
+
 #[test]
 fn apps_go_after_the_title_s_on_a_grid_with_room_for_them() {
     let _one = alone();

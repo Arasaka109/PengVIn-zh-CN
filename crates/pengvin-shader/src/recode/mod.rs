@@ -3,12 +3,14 @@ pub(crate) mod entry;
 pub(crate) mod exports;
 mod fit;
 pub(crate) mod flow;
+mod fresh;
 pub(crate) mod images;
 pub(crate) mod instructions;
 pub(crate) mod interpolation;
 pub(crate) mod live;
 pub(crate) mod module;
 mod opcodes;
+mod origin;
 pub(crate) mod scalars;
 
 use std::collections::BTreeMap;
@@ -534,6 +536,7 @@ pub(crate) fn build<'a>(code: &'a [u8], options: &'a ShaderOptions) -> Result<Pr
     let stores = options.stage == ShaderStage::Pixel
         && options.db_shader_control == 0
         && decoded.iter().any(crate::spirv::writes_memory);
+    fresh::mark(&mut program, &decoded);
     drop(decoded);
     scalars::unswap(&mut program);
     scalars::code_addresses(&mut program)?;

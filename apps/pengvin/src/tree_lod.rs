@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 use pengvin_game::hooks::TreeLod;
 use pengvin_loader::detour::{DetourError, call_site, detour};
+use pengvin_loader::replace::chain_call;
 
 pub const DEFAULT: f32 = 1.0;
 pub const MIN: f32 = DEFAULT;
@@ -781,11 +782,8 @@ pub unsafe fn place(base: usize, sites: TreeLod) -> Result<(), DetourError> {
     textures::RESET.store(base + sites.texture_reset.target(), Ordering::Release);
     MAP_STORE.store(base + 0xA02_4230, Ordering::Relaxed);
     CLASSIFY.store(base + sites.classify.target(), Ordering::Release);
-    APPROACH.store(base + sites.approach.target(), Ordering::Release);
     GROUP_VTABLE.store(base + 0x62E_6BF0, Ordering::Relaxed);
     TYPES.store(base + 0x767_65A8, Ordering::Relaxed);
-    ACTIVATION.store(base + sites.activation.target(), Ordering::Release);
-    occlusion::VIEW.store(base + sites.tree_view.target(), Ordering::Release);
     TREE_VTABLE.store(base + 0x646_D6D0, Ordering::Relaxed);
     DRAWABLE.store(base + sites.mesh.target(), Ordering::Release);
     COVERAGE.store(base + sites.coverage.target(), Ordering::Release);
@@ -794,6 +792,8 @@ pub unsafe fn place(base: usize, sites: TreeLod) -> Result<(), DetourError> {
     ORIGINAL.store(base + sites.batches.target(), Ordering::Release);
     // SAFETY: each call site has a build-specific signature and checked
     // destination. Until all bindings are installed each path uses stock.
+    // The native jobs may have taken the chained calls first. They keep the
+    // title's arguments and reject masks, so ours run them in its place.
     unsafe {
         detour(
             base + sites.mesh_bands.rva,
@@ -824,21 +824,24 @@ pub unsafe fn place(base: usize, sites: TreeLod) -> Result<(), DetourError> {
             sites.classify.bytes,
             classify as *const () as usize,
         )?;
-        call_site(
+        let reached = chain_call(
             base + sites.approach.rva,
             sites.approach.bytes,
             approach as *const () as usize,
         )?;
-        call_site(
+        APPROACH.store(reached, Ordering::Release);
+        let reached = chain_call(
             base + sites.activation.rva,
             sites.activation.bytes,
             activation as *const () as usize,
         )?;
-        call_site(
+        ACTIVATION.store(reached, Ordering::Release);
+        let reached = chain_call(
             base + sites.tree_view.rva,
             sites.tree_view.bytes,
             occlusion::filter as *const () as usize,
         )?;
+        occlusion::VIEW.store(reached, Ordering::Release);
         // Leave model and refresh untouched. The type cache is the native
         // fallback. The selected instance supplies its own billboard end.
         call_site(

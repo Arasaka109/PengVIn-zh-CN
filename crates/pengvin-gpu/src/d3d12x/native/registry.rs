@@ -119,6 +119,20 @@ shaders! {
         lds_dwords: 0,
         uses_raw_desc: true,
     }
+    vehicle_skin4("vehicle.mesh", ["-DPENGVIN_SKIN4"]) {
+        stage: Mesh,
+        matches: vehicle_skin4_gfx103::matches,
+        architectures: &[Architecture::Rdna4],
+        lds_dwords: 0,
+        uses_raw_desc: true,
+    }
+    vehicle_nodeform("vehicle.mesh", ["-DPENGVIN_NO_DEFORM"]) {
+        stage: Mesh,
+        matches: vehicle_nodeform_gfx103::matches,
+        architectures: &[Architecture::Rdna4],
+        lds_dwords: 0,
+        uses_raw_desc: true,
+    }
     vehicle_gfx103("vehicle.mesh", ["-DPENGVIN_GFX103"]) {
         stage: Mesh,
         matches: vehicle::matches,
@@ -291,6 +305,7 @@ shaders! {
         architectures: &[Architecture::Rdna4],
         lds_dwords: 0,
         uses_raw_desc: true,
+        automatic: true,
     }
 
     temporal_resolve_gfx103("temporal_resolve.comp", ["-DPENGVIN_GFX103"]) {
@@ -533,6 +548,7 @@ shaders! {
         architectures: &[Architecture::Rdna4],
         lds_dwords: 0,
         uses_raw_desc: true,
+        automatic: true,
     }
 
     final_gather_gfx12("final_gather.comp", ["-DPENGVIN_GFX12", "-DFINAL_GATHER_TRANSMISSION"]) {
@@ -541,6 +557,7 @@ shaders! {
         architectures: &[Architecture::Rdna4],
         lds_dwords: 0,
         uses_raw_desc: true,
+        automatic: true,
     }
 
     irradiance_cache_shade_verify_gfx103("irradiance_cache_shade_verify.comp", []) {
@@ -665,10 +682,28 @@ shaders! {
         automatic: true,
     }
 
+    irradiance_cache_shade_gfx12("irradiance_cache_shade_verify.comp", ["-DPENGVIN_GFX12", "-DIRRADIANCE_CACHE_SHADE"]) {
+        stage: Compute(Raw, F32),
+        matches: compute::SHADE,
+        architectures: &[Architecture::Rdna4],
+        lds_dwords: 0,
+        uses_raw_desc: true,
+        automatic: true,
+    }
+
     primary_shade_gfx103("primary_shade.comp", []) {
         stage: Compute(Raw, F32),
         matches: compute::PRIMARY_SHADE,
         architectures: &[Architecture::Rdna2],
+        lds_dwords: 0,
+        uses_raw_desc: true,
+        automatic: true,
+    }
+
+    primary_shade_gfx12("primary_shade.comp", ["-DPENGVIN_GFX12"]) {
+        stage: Compute(Raw, F32),
+        matches: compute::PRIMARY_SHADE,
+        architectures: &[Architecture::Rdna4],
         lds_dwords: 0,
         uses_raw_desc: true,
         automatic: true,

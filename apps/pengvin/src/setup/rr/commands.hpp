@@ -13,6 +13,7 @@ inline void WIN dispatch(List *list, u32 x, u32 y, u32 z) {
     }
     Dispatch job{pass, list->network, x, y, z};
     job.layer = list->layer;
+    job.clears = device.dots && clears(*pass);
     for (u32 i = 0; i < pass->bindings.size(); ++i) {
         auto &binding = pass->bindings[i];
         auto slot = binding.index;
@@ -134,8 +135,8 @@ inline Methods listMethods() {
     return m;
 }
 
-inline Device::Device(VkPhysicalDevice gpu, VkDevice vk, bool matrices, bool sparse, std::shared_ptr<Pool> pool)
-    : vk(vk), matrices(matrices), pool(std::move(pool)), sparse(sparse), list{nullptr, this} {
+inline Device::Device(VkPhysicalDevice gpu, VkDevice vk, bool matrices, bool dots, bool sparse, std::shared_ptr<Pool> pool)
+    : vk(vk), matrices(matrices), dots(dots), pool(std::move(pool)), sparse(sparse), list{nullptr, this} {
     static const Methods deviceTable = deviceMethods();
     static const Methods commands = listMethods();
     methods = &deviceTable;

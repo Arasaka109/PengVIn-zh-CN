@@ -2970,6 +2970,9 @@ impl<'a> Linked<'a> {
         }
     }
 
+    /// Every parameter at the location of its own number, for a recoded pixel program. It reads the
+    /// title's parameters, so neither the translator's layout, nor its idea of what the pixel program
+    /// reads, nor a program written for either may stay.
     fn unlink(&mut self) {
         let recipe = &mut self.recipe;
         let opts = &mut recipe.options;
@@ -2992,6 +2995,22 @@ impl<'a> Linked<'a> {
             opts.pixel_reads.0 = link.reads;
             self.recipe.program = link.program;
         }
+    }
+
+    /// Takes our own program off a pixel stage whose title program is recoded. Kept, it would have its producer
+    /// translated, whose positions differ in their last bits from those the depth pass has of the recoded one,
+    /// and a draw that tests for equal depth then loses pixels.
+    fn drop_native(&mut self) -> bool {
+        if !matches!(self.recipe.program, Program::Native(_)) {
+            return false;
+        }
+        let (native, key) = (std::mem::replace(&mut self.recipe.program, Program::Title), self.key);
+        self.key = self.recipe.translation();
+        let recodes = self.recodes();
+        if !recodes {
+            (self.recipe.program, self.key) = (native, key);
+        }
+        recodes
     }
 
     fn recodes(&self) -> bool {
@@ -3154,7 +3173,7 @@ fn pair_recodes(stages: &mut [Linked<'_>], state: &FixedState, targets: &Targets
     }
     let linked = |s: &Linked<'_>| matches!(s.recipe.stage, HwStage::Vs | HwStage::Ms) && !s.recipe.options.ps_input_cntl.is_empty();
     let Some(producer) = stages.iter().position(linked) else { return };
-    if pixel.is_some_and(|at| stages[at].recodes()) {
+    if pixel.is_some_and(|at| stages[at].recodes() || stages[at].drop_native()) {
         stages[producer].unlink();
     } else {
         stages[producer].translate();
@@ -5672,7 +5691,8 @@ fn compile_dump_graphics(
             opts.ps_dual_source = state.dual_source(&targets);
         }
     }
-    let stages = link(stages);
+    let mut stages = link(stages);
+    pair_recodes(&mut stages, &state, &targets);
     let stage_hashes: Vec<_> = stages.iter().map(Linked::descriptor).collect();
     let key = hash_graphics_vk(&stage_hashes, &state);
     if let Some(cached) = cached_dump(key, kind) {
@@ -5799,6 +5819,30 @@ pub fn create_dump_pso(dir: &std::path::Path) -> Result<PooledPso, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_recoded_pixel_program_is_offered_every_parameter() {
+        use crate::d3d12x::native::tests::nvidia_vehicle_opts;
+
+        // The translator's split of a packed half moves what it says the pixel program reads.
+        let mut options = nvidia_vehicle_opts(72);
+        options.ps_input_cntl = vec![0x0308_0000];
+        options.pixel_reads.0 = Some([0x30; 4]);
+        let mut producer = Linked::new(Recipe {
+            code: Cow::Borrowed(&[1]),
+            options,
+            program: Program::Title,
+            stage: HwStage::Ms,
+            id: 1,
+            full_groups: false,
+        });
+        producer.unlink();
+        assert!(producer.recipe.options.ps_input_cntl.is_empty());
+        assert_ne!(producer.recipe.options.pixel_reads.0, Some([0x30; 4]));
+        producer.relink();
+        assert_eq!(producer.recipe.options.ps_input_cntl, [0x0308_0000]);
+        assert_eq!(producer.recipe.options.pixel_reads.0, Some([0x30; 4]));
+    }
 
     #[test]
     fn nvidia_mesh_link_keeps_exact_channels_only_for_native_programs() {

@@ -80,11 +80,11 @@ struct Context {
     Resource *depths[2]{}, *depth{}, *motion{}, *normals{}, *albedo{}, *noisy{}, *filtered{};
     u32 index{}, stride, rows;
 
-    Context(VkPhysicalDevice gpu, VkDevice vk, Api api, u32 width, u32 height, Signal signal, bool matrices, const Context *sibling)
+    Context(VkPhysicalDevice gpu, VkDevice vk, Api api, u32 width, u32 height, Signal signal, bool matrices, bool dots, const Context *sibling)
         : signal(signal),
-          device(gpu, vk, matrices, signal >= Signal::Rays,
+          device(gpu, vk, matrices, dots, signal >= Signal::Rays,
                  sibling && signal >= Signal::Rays && sibling->signal >= Signal::Rays && sibling->device.matrices == matrices &&
-                         sibling->size.width == width && sibling->size.height == height
+                         sibling->device.dots == dots && sibling->size.width == width && sibling->size.height == height
                      ? sibling->device.pool
                      : std::make_shared<Pool>()),
           api(api), full{width * 2, height * 2}, size{width, height}, prepare(vk), compose(vk), mark(vk), spread(vk),
@@ -351,13 +351,13 @@ template <class F> const char *run(F body) noexcept {
 }
 
 extern "C" const char *rr_create(VkPhysicalDevice gpu, VkDevice vk, const Api *api, u32 width, u32 height,
-                                 Signal signal, u32 matrices, const Context *sibling, Context **out) {
+                                 Signal signal, u32 network, const Context *sibling, Context **out) {
     if (out) *out = nullptr;
     if (!gpu || !vk || !api || !api->create || !api->destroy || !api->dispatch || !api->configure || !width || !height || !out ||
         signal > Signal::Glass)
         return "Invalid denoiser context parameters";
     return run([&] {
-        auto ctx = std::make_unique<Context>(gpu, vk, *api, width, height, signal, matrices, sibling);
+        auto ctx = std::make_unique<Context>(gpu, vk, *api, width, height, signal, network & 1, network & 2, sibling);
         ctx->init();
         *out = ctx.release();
     });

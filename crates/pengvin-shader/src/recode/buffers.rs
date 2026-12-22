@@ -2,7 +2,8 @@ use crate::spirv::{format_bytes, format_channels, gfx11_buffer_format};
 
 use super::images::{restore_scc, save_scc};
 use super::live::{Free, Set};
-use super::scalars::{AND, BFE, Bits, OR, SELECT, evaluate, is_move, is_select, lane_masks};
+use super::origin::{FROM_ELSEWHERE, FROM_MEMORY, Origins};
+use super::scalars::{AND, BFE, Bits, OR, PACK_LL, SELECT, evaluate, is_move, is_select, lane_masks};
 use super::*;
 
 const ADDRESS_BIT: u32 = 14;
@@ -25,13 +26,16 @@ struct State {
     plain_kind: Set,
     card: Set,
     title: Set,
+    /// Upper halves of code addresses that may have lost their sign, as a buffer's word needs them.
+    bare: Set,
     card_vectors: Set,
     title_vectors: Set,
     held_code: Set,
     bits: Vec<Option<Bits>>,
     low: Vec<Option<u8>>,
     reach: [u16; 128],
-    lanes: Option<BTreeMap<(u16, u32), ([bool; 7], Bits)>>,
+    lanes: Option<BTreeMap<(u16, u32), ([bool; 8], Bits)>>,
+    origins: Option<Origins>,
 }
 
 impl State {
@@ -44,6 +48,7 @@ impl State {
             plain_kind: Set::ALL,
             card: Set::default(),
             title: Set::default(),
+            bare: Set::default(),
             card_vectors: Set::default(),
             title_vectors: Set::default(),
             held_code: Set::default(),
@@ -51,10 +56,11 @@ impl State {
             low: vec![None; 512],
             reach: [u16::MAX; 128],
             lanes: None,
+            origins: None,
         }
     }
 
-    fn start(inputs: &[Input]) -> Self {
+    fn start(inputs: &[Input], wave64: bool) -> Self {
         let mut state = Self {
             marked: Set::default(),
             moved: Set::default(),
@@ -63,6 +69,7 @@ impl State {
             plain_kind: Set::default(),
             card: Set::default(),
             title: Set::ALL,
+            bare: Set::default(),
             card_vectors: Set::default(),
             title_vectors: Set::ALL,
             held_code: Set::default(),
@@ -70,6 +77,7 @@ impl State {
             low: vec![Some(0); 512],
             reach: [0; 128],
             lanes: Some(BTreeMap::new()),
+            origins: Some(Origins::start(wave64)),
         };
         for i in inputs.iter().filter(|i| matches!(i.source, Source::PushAddress | Source::AttributeRing)) {
             for r in i.to.sgprs() {
@@ -91,6 +99,7 @@ impl State {
         self.plain_kind.meet(&other.plain_kind);
         self.card.join(&other.card);
         self.title.join(&other.title);
+        self.bare.join(&other.bare);
         self.card_vectors.join(&other.card_vectors);
         self.title_vectors.join(&other.title_vectors);
         self.held_code.join(&other.held_code);
@@ -108,6 +117,7 @@ impl State {
             }
             (own, theirs) => own.or_else(|| theirs.clone()),
         };
+        self.join_origins(other);
         for (a, b) in self.reach.iter_mut().zip(other.reach) {
             *a = (*a).min(b);
         }
@@ -127,6 +137,14 @@ impl State {
                 (Some(x), Some(y)) => Some(x.min(y)),
                 (x, y) => x.or(y),
             };
+        }
+    }
+
+    fn join_origins(&mut self, other: &Self) {
+        match (&mut self.origins, &other.origins) {
+            (Some(own), Some(theirs)) => own.join(theirs),
+            (own @ None, theirs) => own.clone_from(theirs),
+            _ => {}
         }
     }
 
@@ -212,7 +230,7 @@ fn widens(x: &Inst) -> bool {
 
 fn transfer(x: &Inst, state: &mut State) {
     let copies = if is_move(x) { 1 } else if is_select(x) { 2 } else { 0 };
-    let mut changes: Vec<(u16, [bool; 7], Bits)> = vec![];
+    let mut changes: Vec<(u16, [bool; 8], Bits)> = vec![];
     let lane = x.args.get(1).and_then(Arg::constant);
     let origin = state.origin_of(x);
     let picks_lane = x.is(Format::Vop3, READ_LANE) || x.is(Format::Vop1, READ_FIRST_LANE) || x.is(Format::Vop3, 0x180 + READ_FIRST_LANE);
@@ -230,9 +248,9 @@ fn transfer(x: &Inst, state: &mut State) {
                 None if q < 2 => evaluate(x, |a, w| state.bits_of(a, w), q),
                 None => Bits::UNKNOWN,
             };
-            let mut flags = [false; 7];
+            let mut flags = [false; 8];
             if copies > 0 {
-                flags = [true, true, true, true, true, false, false];
+                flags = [true, true, true, true, true, false, false, false];
                 for a in &x.args[..copies] {
                     let from = match *a {
                         Arg::Reg(f, n) if f < V0 && q < u16::from(n) => {
@@ -245,12 +263,13 @@ fn transfer(x: &Inst, state: &mut State) {
                                 &state.plain_kind,
                                 &state.card,
                                 &state.title,
+                                &state.bare,
                             ];
                             sets.map(|set| set.has(f))
                         }
                         _ => {
                             let own = state.bits_of(a, q);
-                            [false, false, false, own.clear(SWIZZLE), plain_kind(own), false, true]
+                            [false, false, false, own.clear(SWIZZLE), plain_kind(own), false, true, false]
                         }
                     };
                     for (i, (flag, one)) in flags.iter_mut().zip(from).enumerate() {
@@ -258,13 +277,21 @@ fn transfer(x: &Inst, state: &mut State) {
                     }
                 }
             } else if x.format == Format::Smem {
-                flags = [false, false, true, true, true, false, true];
+                flags = [false, false, true, true, true, false, true, false];
             } else if let Some(&(own, _)) = kept.as_ref() {
                 flags = own;
+            } else if x.is(Format::Vop1, READ_FIRST_LANE) {
+                let from = |r| state.origins.as_ref().map_or(0, |o| o.of(r));
+                flags[2] = x.args[0].vgpr().is_some_and(|r| from(r) & FROM_ELSEWHERE == 0);
+                flags[5] = origin.0;
+                flags[6] = !origin.0 || origin.1;
+                flags[7] = origin.0;
             } else if x.format == Format::CodeAddress {
-                flags = [false, false, false, true, false, true, false];
+                flags = [false, false, false, false, false, true, false, false];
             } else {
-                let from_code = (x.format.scalar() || picks_lane) && origin.0;
+                let has = |set: &Set| x.args.iter().any(|a| a.sgprs().any(|f| set.has(f)));
+                let scalar = x.format.scalar();
+                let from_code = (scalar || picks_lane) && origin.0;
                 let through = |set: &Set, clear: u32| {
                     let keeps = |a: &Arg| match *a {
                         Arg::Reg(f, _) if f < V0 => set.has(f + q),
@@ -276,15 +303,22 @@ fn transfer(x: &Inst, state: &mut State) {
                         _ => false,
                     }
                 };
-                flags[3] = bits.clear(SWIZZLE) || through(&state.plain_base, SWIZZLE) || from_code;
+                let mut both = state.card;
+                both.meet(&state.plain_base);
+                flags[3] = bits.clear(SWIZZLE) || through(&state.plain_base, SWIZZLE) || scalar && has(&both);
                 flags[4] = plain_kind(bits) || through(&state.plain_kind, LEVEL | FORMAT);
                 flags[5] = from_code;
                 flags[6] = !from_code || origin.1;
+                flags[7] = scalar && has(&state.bare) || picks_lane && origin.0;
             }
             changes.push((r, flags, bits));
         }
     }
     let low = aligned(x, state);
+    if let Some(origins) = &mut state.origins {
+        let loaded = state.loaded;
+        origins.step(x, |r| if loaded.has(r) { FROM_MEMORY } else { FROM_MEMORY | FROM_ELSEWHERE });
+    }
     for (r, flags, bits) in changes {
         let sets = [
             &mut state.marked,
@@ -294,6 +328,7 @@ fn transfer(x: &Inst, state: &mut State) {
             &mut state.plain_kind,
             &mut state.card,
             &mut state.title,
+            &mut state.bare,
         ];
         for (set, on) in sets.into_iter().zip(flags) {
             if on { set.put(r) } else { set.cut(r) }
@@ -308,7 +343,7 @@ fn transfer(x: &Inst, state: &mut State) {
     let writes_lane = x.is(Format::Vop3, WRITE_LANE);
     let put = match (writes_lane, x.defs.first().and_then(Arg::vgpr).zip(lane), x.args.first()) {
         (true, Some(place), Some(&Arg::Reg(r, _))) if r < V0 => {
-            let sets = [&state.marked, &state.moved, &state.loaded, &state.plain_base, &state.plain_kind, &state.card, &state.title];
+            let sets = [&state.marked, &state.moved, &state.loaded, &state.plain_base, &state.plain_kind, &state.card, &state.title, &state.bare];
             Some((place, (sets.map(|set| set.has(r)), state.bits_of(&x.args[0], 0))))
         }
         _ => None,
@@ -439,6 +474,29 @@ impl Pass<'_> {
         self.note("scalar addresses unmarked");
     }
 
+    /// The driver keeps programs where an address has its upper bits set. In a buffer's second word those are its
+    /// stride and swizzle, which the title, whose own are clear, never sets for a table in its code.
+    fn code_buffer(&mut self, out: &mut Vec<Inst>, state: &mut State, r: u16, at: usize) {
+        if !state.card.has(r) || state.plain_base.has(r) {
+            return;
+        }
+        out.push(Inst::new(Format::Sop2, Code::Console(PACK_LL), &[s(r, 1)], &[s(r, 1), k(0)]).at(at));
+        state.plain_base.put(r);
+        state.bare.put(r);
+        self.note("code addresses made buffers");
+    }
+
+    /// Gives a code address the sign [`Self::code_buffer`] took from it, for a use as an address.
+    fn code_pointer(&mut self, out: &mut Vec<Inst>, state: &mut State, r: u16, at: usize) {
+        if !state.card.has(r) || !state.bare.has(r) {
+            return;
+        }
+        out.push(Inst::card(Format::Sop1, "s_sext_i32_i16", &[s(r, 1)], &[s(r, 1)]).at(at));
+        state.plain_base.cut(r);
+        state.bare.cut(r);
+        self.note("code addresses made pointers again");
+    }
+
     fn put_back(&mut self, out: &mut Vec<Inst>, state: &mut State, r: u16, at: usize) -> Result<(), Refused> {
         let Some(x) = state.bits[usize::from(r)].and_then(Bits::value) else {
             state.moved.cut(r);
@@ -492,9 +550,19 @@ impl Pass<'_> {
                 }
             }
         }
+        if x.format.vector() || x.format == Format::Global {
+            for r in x.args.iter().flat_map(Arg::sgprs) {
+                self.code_pointer(out, state, r, at);
+            }
+        }
         match x.format {
             Format::Smem => {
                 let base = x.args[0].sgpr().unwrap_or(0) + 1;
+                if x.args[0].dwords() == 4 {
+                    self.code_buffer(out, state, base, at);
+                } else {
+                    self.code_pointer(out, state, base, at);
+                }
                 match (state.card.has(base), state.title.has(base)) {
                     (true, true) => return refuse(at, "an address in the title's memory on one path and the card's on another"),
                     (false, _) if !state.marked.has(base) => self.mark(out, state, base, at),
@@ -525,14 +593,15 @@ impl Pass<'_> {
         if (0..4).all(|w| state.loaded.has(q + w)) {
             return Ok(());
         }
-        let values: Vec<_> = (0..4).map(|w| state.bits[usize::from(q + w)].and_then(Bits::value)).collect();
         if (0..4).any(|w| state.bits[usize::from(q + w)].is_none()) {
             return Ok(());
         }
-        let Some(was) = values.into_iter().collect::<Option<Vec<_>>>() else {
+        // The first word is the same on both cards, so its value does not have to be known.
+        let value = |w: u16| state.bits[usize::from(q + w)].and_then(Bits::value);
+        let (Some(b), Some(c), Some(d)) = (value(1), value(2), value(3)) else {
             return if self.real { refuse(x.at, "a sampler made by the program") } else { Ok(()) };
         };
-        let was = [was[0], was[1], was[2], was[3]];
+        let was = [0, b, c, d];
         for (w, (now, was)) in card_sampler(was).into_iter().zip(was).enumerate() {
             let r = q + w as u16;
             if now != was && !state.moved.has(r) {
@@ -550,6 +619,7 @@ impl Pass<'_> {
         if state.marked.has(r + 1) {
             self.unmark(out, state, r + 1, at);
         }
+        self.code_buffer(out, state, r + 1, at);
         if self.card == Card::Rdna2 {
             return Ok(());
         }
@@ -683,6 +753,14 @@ fn settle_exit(out: &mut State, next: &[(&Set, &State)]) -> (Vec<u16>, Vec<u16>)
     (unmark, restore)
 }
 
+/// Whether no lane runs on the way from one block to another.
+fn idle(blocks: &[Block], from: usize, to: usize) -> bool {
+    let Some(last) = blocks[from].insts.last() else { return false };
+    let taken = last.target == Some(to);
+    let falls = blocks[from].next.iter().filter(|&&n| n == to).count() == 1 && blocks[from].next.len() == 2;
+    falls && (last.named("s_cbranch_execz") && taken || last.named("s_cbranch_execnz") && !taken)
+}
+
 pub(crate) fn settle(program: &mut Program<'_>) -> Result<(), Refused> {
     let count = program.blocks.len();
     let lives = live::entries(&program.blocks, live::back);
@@ -690,7 +768,7 @@ pub(crate) fn settle(program: &mut Program<'_>) -> Result<(), Refused> {
     let after: Vec<Vec<Set>> = (0..count)
         .map(|b| live::after(&program.blocks[b].insts, live::exits(&program.blocks, &lives, b), live::back))
         .collect();
-    let start = State::start(&program.inputs);
+    let start = State::start(&program.inputs, program.wave64());
     let reached = live::reached(&program.blocks);
     let mut entry = vec![State::unseen(); count];
     entry[0] = start.clone();
@@ -718,11 +796,20 @@ pub(crate) fn settle(program: &mut Program<'_>) -> Result<(), Refused> {
         for b in (0..count).filter(|&b| reached[b]) {
             let mut state = if b == 0 { start.clone() } else { State::unseen() };
             for &p in preceding[b].iter().filter(|&&p| known[p]) {
-                state.join(&exit[p]);
+                let mut from = exit[p].clone();
+                if let Some(origins) = &mut from.origins {
+                    origins.keep(&lives[b]);
+                    if idle(&program.blocks, p, b) {
+                        origins.stop();
+                    }
+                }
+                state.join(&from);
             }
             if b != 0 && !preceding[b].iter().any(|&p| known[p]) {
                 continue;
             }
+            // What the vector registers hold is only ever added to, so that this ends.
+            state.join_origins(&entry[b]);
             entry[b] = state.clone();
             run(b, &program.blocks[b].insts, &mut state, false)?;
             let next: Vec<_> = program.blocks[b].next.iter().map(|&n| (&lives[n], &entry[n])).collect();
@@ -773,5 +860,41 @@ impl Program<'_> {
             *a &= !b;
         }
         held
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::spirv::Target;
+
+    /// Two loads from a table after the program, through a buffer made of its address, then one from the address itself.
+    const TABLE: [u32; 14] = [
+        0xbe84_1f00, 0xb006_0060, 0xbe87_03ff, 0x3101_6fac, 0x8004_ff04, 0x0000_0030, 0xe030_1000, 0x8001_0100, 0xe030_1020,
+        0x8001_0200, 0xf400_0202, 0xfa00_0000, 0xbf8c_0000, 0xbf81_0000,
+    ];
+
+    #[test]
+    fn a_table_in_the_code_is_a_buffer_without_a_stride() {
+        let code: Vec<u8> = TABLE.iter().flat_map(|w| w.to_le_bytes()).collect();
+        for gfx in [HostGfx::Gfx10_3, HostGfx::Gfx11, HostGfx::Gfx12] {
+            let options = ShaderOptions {
+                stage: ShaderStage::Compute,
+                wave64: true,
+                vgprs: 8,
+                workgroup_size: [64, 1, 1],
+                target: Target { gfx, recode: true, ..Target::default() },
+                ..ShaderOptions::default()
+            };
+            let program = build(&code, &options).unwrap();
+            let insts: Vec<_> = program.blocks.iter().flat_map(|b| &b.insts).collect();
+            let place = |f: &dyn Fn(&Inst) -> bool| insts.iter().enumerate().filter(|(_, x)| f(x)).map(|(i, _)| i).collect::<Vec<_>>();
+            let cut = place(&|x| x.is(Format::Sop2, PACK_LL) && x.defs[0] == s(5, 1) && x.args[..] == [s(5, 1), k(0)]);
+            let given = place(&|x| x.named("s_sext_i32_i16") && x.defs[0] == s(5, 1));
+            let reads = place(&|x| x.format == Format::Mubuf);
+            let load = place(&|x| x.format == Format::Smem && x.args[0] == s(4, 2));
+            assert_eq!((cut.len(), given.len(), reads.len(), load.len()), (1, 1, 2, 1), "{gfx:?}");
+            assert!(cut[0] < reads[0] && reads[1] < given[0] && given[0] < load[0], "{gfx:?}");
+        }
     }
 }

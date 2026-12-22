@@ -820,9 +820,11 @@ impl Effect {
     ) -> Result<(), Refusal> {
         let api = self.api.as_ref().map_err(Clone::clone)?;
         let part = self.name;
-        let ctx = backend::get().ok_or("Vulkan device unavailable")?.ctx;
+        let vk = backend::get().ok_or("Vulkan device unavailable")?;
+        let ctx = vk.ctx;
         let e = &ctx.extensions;
         let matrices = e.fp8_cooperative_matrix && e.dlss_matrix;
+        let dots = matrices && e.fp8_dot4 && ctx.subgroups.full && vk.host_gfx == pengvin_shader::HostGfx::Gfx12;
         if ctx.properties.vendor_id != pengvin_core::gpu::AMD
             || !(matrices || e.dlss_dot2 && ctx.vulkan_memory_model && ctx.subgroups.full)
             || !e.push_descriptor
@@ -843,7 +845,7 @@ impl Effect {
                     size[0],
                     size[1],
                     signal,
-                    u32::from(matrices),
+                    u32::from(matrices) | u32::from(dots) << 1,
                     sibling.map_or(0, |context| context.handle),
                     &mut handle,
                 )
@@ -852,6 +854,12 @@ impl Effect {
                 self.fail(&why);
                 return Err(why);
             }
+            let wide_layers = match (matrices, dots) {
+                (_, true) => "FP8 dot products",
+                (true, false) => "AMD's FP8 matrices",
+                (false, false) => "16-bit dot products",
+            };
+            tracing::info!(part, wide_layers, "AMD Ray Regeneration: the 128-channel layers");
             self.current = Some(Arc::new(Context { handle, destroy: bridge.destroy, signal, size }));
             self.previous = None;
         }

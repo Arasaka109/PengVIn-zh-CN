@@ -23605,10 +23605,10 @@ index 3169dea..c4473f2 100644
 +}
 diff --git a/src/amd/compiler/aco_recoded.cpp b/src/amd/compiler/aco_recoded.cpp
 new file mode 100644
-index 0000000..33a75d3
+index 0000000..6e97c23
 --- /dev/null
 +++ b/src/amd/compiler/aco_recoded.cpp
-@@ -0,0 +1,1045 @@
+@@ -0,0 +1,1051 @@
 +#include "aco_recoded.h"
 +#include "aco_builder.h"
 +#include "aco_ir.h"
@@ -23894,7 +23894,8 @@ index 0000000..33a75d3
 +      }
 +      const bool atomic = flags & m_atomic;
 +      if (gfx >= GFX12) {
-+         cache.gfx12.scope = flags & m_glc || atomic ? gfx12_scope_device : gfx12_scope_cu;
++         /* A write of the title's leaves every cache on its way. Here one of a unit's scope would end in the unit's own. */
++         cache.gfx12.scope = flags & (m_glc | m_dlc | m_store) || atomic ? gfx12_scope_device : gfx12_scope_cu;
 +         if (flags & m_returns)
 +            cache.gfx12.temporal_hint = gfx12_atomic_return;
 +         else if (flags & m_slc && !atomic && !scalar)
@@ -23921,13 +23922,18 @@ index 0000000..33a75d3
 +      return memory_sync_info(storage, flags & m_atomic ? semantic_atomicrmw : semantic_none);
 +   }
 +
-+   bool barrier(uint32_t code)
++   bool barrier(uint32_t code, uint16_t imm)
 +   {
 +      Builder bld(program, block);
 +      if (names_is(code, "attributes")) {
 +         bld.barrier(aco_opcode::p_barrier,
 +                     memory_sync_info(storage_buffer | storage_vmem_output, semantic_release, scope_device),
 +                     scope_invocation);
++      } else if (names_is(code, "memory")) {
++         if (program->gfx_level >= GFX12)
++            bld.sopp(aco_opcode::s_wait_storecnt, imm);
++         else
++            bld.sopk(aco_opcode::s_waitcnt_vscnt, Operand(sgpr_null, s1), imm);
 +      } else {
 +         bld.barrier(aco_opcode::p_barrier,
 +                     memory_sync_info(storage_buffer | storage_image | storage_shared, semantic_acqrel, scope_workgroup),
@@ -24010,7 +24016,7 @@ index 0000000..33a75d3
 +         return fail("the module ends early");
 +      const module_format f = (module_format)kind;
 +      if (f == f_barrier)
-+         return barrier(code);
++         return barrier(code, extra[0]);
 +      if (f == f_code_address) {
 +         const Definition to(program->allocateTmp(s2), defs[0].physReg());
 +         Instruction* instr = create_instruction(aco_opcode::p_constaddr, Format::PSEUDO, 1, 2);
@@ -24656,7 +24662,7 @@ index 0000000..33a75d3
 +}
 diff --git a/src/amd/compiler/aco_recoded.h b/src/amd/compiler/aco_recoded.h
 new file mode 100644
-index 0000000..555d025
+index 0000000..e941b85
 --- /dev/null
 +++ b/src/amd/compiler/aco_recoded.h
 @@ -0,0 +1,135 @@
@@ -24674,7 +24680,7 @@ index 0000000..555d025
 +#endif
 +
 +#define PVCC_MAGIC 0x43435650u
-+#define PVCC_VERSION 1u
++#define PVCC_VERSION 2u
 +
 +enum pvcc_stage {
 +   pvcc_compute,

@@ -6,6 +6,7 @@ use pengvin_probe::Mutex;
 
 use pengvin_linux::mem::{Left, PatchError};
 
+use crate::detour::{DetourError, call_site};
 use crate::near::{absolute_jump, emit_near_stub, jump};
 
 const JMP: u8 = 0xE9;
@@ -115,6 +116,15 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 static PLACED: Mutex<Vec<(Range<usize>, String)>> = Mutex::new(Vec::new());
+
+/// A call `replace_all` rewrote: where it is, its bytes now and the function they reach.
+struct Rewritten {
+    at: usize,
+    now: [u8; 5],
+    with: usize,
+}
+
+static REWRITTEN: Mutex<Vec<Rewritten>> = Mutex::new(Vec::new());
 
 struct Write<'a> {
     name: &'a str,
@@ -301,6 +311,16 @@ unsafe fn replace_reporting(
             .iter()
             .map(|w| (w.at..w.at + w.new.len(), w.name.to_owned())),
     );
+    REWRITTEN
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .extend(writes.iter().zip(&plan).filter(|(w, _)| w.new[0] == CALL).map(
+            |(w, &(.., with, _))| Rewritten {
+                at: w.at,
+                now: std::array::from_fn(|i| w.new[i]),
+                with,
+            },
+        ));
     drop(placed);
     for w in &writes {
         report(w);
@@ -460,6 +480,35 @@ pub unsafe fn rewrite_call(
     unsafe { replace_all(&[], &[call]) }.map(|r| r[0])
 }
 
+/// Points the title's direct call at `at` to `hook`, also when [`replace_all`] rewrote it before,
+/// and returns the function it reached until now, for `hook` to call.
+///
+/// # Safety
+/// As [`call_site`], with `expected` the title's own bytes there.
+pub unsafe fn chain_call(
+    at: usize,
+    expected: &[u8; 5],
+    hook: usize,
+) -> Result<usize, DetourError> {
+    // SAFETY: mapped code, by contract.
+    let found = unsafe { (at as *const [u8; 5]).read() };
+    let reached = if found == *expected {
+        let [_, a, b, c, d] = found;
+        (at + 5).wrapping_add_signed(i32::from_le_bytes([a, b, c, d]) as isize)
+    } else {
+        REWRITTEN
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .find(|r| r.at == at && r.now == found)
+            .ok_or(DetourError::OtherCode(at))?
+            .with
+    };
+    // SAFETY: as this function's contract; `found` was read above.
+    unsafe { call_site(at, &found, hook) }?;
+    Ok(reached)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -562,6 +611,30 @@ mod tests {
         call[0] = CALL;
         assert_eq!(bytes(at + SITE, 5), call);
         assert_eq!(perms(at), "r-xp");
+    }
+
+    #[test]
+    fn a_chained_call_returns_what_it_reached_and_refuses_code_of_others() {
+        extern "win64" fn sum(rcx: usize, rdx: usize) -> usize {
+            rcx + rdx
+        }
+        let hook = sum as *const () as usize;
+        let (stock, taken, other) = (title(), title(), title());
+        // SAFETY: the callers' direct calls, which nothing runs now.
+        unsafe {
+            rewrite_call("taken", taken + SITE, CALL_BYTES, ours()).unwrap();
+            call_site(other + SITE, &CALL_BYTES, ours()).unwrap();
+            assert_eq!(
+                chain_call(stock + SITE, &CALL_BYTES, hook).unwrap(),
+                stock + CALLEE
+            );
+            assert_eq!(chain_call(taken + SITE, &CALL_BYTES, hook).unwrap(), ours());
+            assert!(matches!(
+                chain_call(other + SITE, &CALL_BYTES, hook),
+                Err(DetourError::OtherCode(at)) if at == other + SITE
+            ));
+        }
+        assert_eq!([stock, taken, other].map(|at| run(at, 6, 7)), [13, 13, 42]);
     }
 
     #[test]

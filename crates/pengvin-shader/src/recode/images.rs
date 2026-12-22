@@ -194,6 +194,7 @@ pub(crate) fn follow(program: &mut Program<'_>) -> Result<(), Refused> {
         let insts = std::mem::take(&mut program.blocks[b].insts);
         let after = live::after(&insts, end, live::back);
         let mut out = Vec::with_capacity(insts.len());
+        let mut gone: Vec<Gone> = vec![];
         for (i, mut x) in insts.into_iter().enumerate() {
             let levels = |r: u16| -> Option<Word> {
                 let origin = held.scalars.get(&r)?;
@@ -219,7 +220,9 @@ pub(crate) fn follow(program: &mut Program<'_>) -> Result<(), Refused> {
                 let pairs = |o: &Origin| o.always && o.word + 2 == word.1 && o.loads == own.loads;
                 let near = r.checked_sub(2).filter(|low| held.scalars.get(low).is_some_and(pairs));
                 let apart = || held.scalars.iter().find(|(_, o)| own.loads.len() == 1 && pairs(o)).map(|(low, _)| *low);
-                let Some(low) = near.or_else(apart) else {
+                let needed = level_field(&x) != Some(LAST_LEVEL);
+                let mut kept = || gone.iter().rposition(|g| pairs(&g.origin)).and_then(|at| keep_word(&mut gone, at, &mut out));
+                let Some(low) = near.or_else(apart).or_else(|| if needed { kept() } else { Some(r) }) else {
                     return refuse(x.at, "a texture's mip range is read apart from its first words");
                 };
                 if let Some(field) = level_field(&x) {
@@ -234,6 +237,17 @@ pub(crate) fn follow(program: &mut Program<'_>) -> Result<(), Refused> {
                 }
                 converted += 1;
             }
+            for r in x.defs.iter().flat_map(Arg::sgprs) {
+                if let Some(origin) = held.scalars.get(&r)
+                    && origin.always
+                    && origin.word % 8 == 1
+                {
+                    gone.push(Gone { origin: origin.clone(), register: r, before: out.len(), live: after[i] });
+                }
+            }
+            if x.format == Format::Smem {
+                gone.retain(|g| !g.origin.loads.contains(&x.at));
+            }
             step(&mut held, &x);
             out.push(x);
         }
@@ -244,6 +258,28 @@ pub(crate) fn follow(program: &mut Program<'_>) -> Result<(), Refused> {
     }
     program.mark_taken();
     Ok(())
+}
+
+/// A texture's word that an instruction of this block writes over.
+struct Gone {
+    origin: Origin,
+    register: u16,
+    before: usize,
+    live: Set,
+}
+
+/// Copies a word to a register that nothing uses from where it is written over to the end of `out`.
+fn keep_word(gone: &mut [Gone], at: usize, out: &mut Vec<Inst>) -> Option<u16> {
+    let (register, before) = (gone[at].register, gone[at].before);
+    let mut busy = gone[at].live;
+    out[before..].iter().flat_map(|x| x.defs.iter().chain(&x.args)).flat_map(Arg::sgprs).for_each(|r| busy.put(r));
+    let to = Free::new(&busy, &Set::default(), SGPRS).one()?;
+    let copy = mov(s(to, 1), s(register, 1)).at(out.get(before).map_or(0, |x| x.at));
+    out.insert(before, copy);
+    for other in gone.iter_mut().filter(|g| g.before >= before) {
+        other.before += 1;
+    }
+    Some(to)
 }
 
 fn title_word(x: &mut Inst, q: usize, [r, low]: [u16; 2], free: &mut Free, scc: bool, out: &mut Vec<Inst>) -> Result<(), Refused> {

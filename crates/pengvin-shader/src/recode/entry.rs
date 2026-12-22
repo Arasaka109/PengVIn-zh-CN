@@ -221,6 +221,13 @@ fn pixel(program: &mut Program<'_>) -> Result<(), Refused> {
 const FIRST_USER: u16 = 8;
 const GROUP_VERTEX: u16 = 5;
 const MESH_INFO: u16 = 3;
+/// Words read before a row's own. A load is of eight words, and of the last row's no more than its own are left before the end of
+/// the push constants, where the driver's memory can end as well.
+const ROW_LEAD: u16 = 8 - (MESH_ROW_WORDS.end - MESH_ROW_WORDS.start) as u16;
+
+const fn row_start(row: u32) -> u32 {
+    4 * (mesh_row(row).start as u32 - ROW_LEAD as u32)
+}
 
 fn mesh(program: &mut Program<'_>) -> Result<(), Refused> {
     let options = program.options;
@@ -281,17 +288,17 @@ fn mesh(program: &mut Program<'_>) -> Result<(), Refused> {
     insts.push(jump("s_cbranch_scc1", &[SCC_BIT], 4));
     let empty = vec![compare("s_cmp_eq_u32", s(wave, 1), k(0)), jump("s_cbranch_scc0", &[SCC_BIT], 3)];
     let nothing = vec![mov(s(M0, 1), k(0)), allocate()];
-    let mut choose = vec![mov(s(base, 1), k(0)), mov(s(row, 1), k(4 * mesh_row(0).start as u32))];
+    let mut choose = vec![mov(s(base, 1), k(0)), mov(s(row, 1), k(row_start(0)))];
     for j in 0..last {
         choose.push(compare("s_cmp_ge_u32", s(x, 1), s(ends + j as u16, 1)));
-        choose.push(pick(row, k(4 * mesh_row(j + 1).start as u32), s(row, 1)));
+        choose.push(pick(row, k(row_start(j + 1)), s(row, 1)));
         choose.push(pick(base, s(ends + j as u16, 1), s(base, 1)));
     }
     choose.push(two(SUB, x, s(x, 1), s(base, 1)));
     choose.push(product(x, x, k(options.ngg_es_verts)));
     choose.push(load(LOAD8, s(ends, 8), s(push, 2), s(row, 1)));
     for &r in &rows {
-        let word = r - FIRST_USER - MESH_ROW_WORDS.start as u16;
+        let word = r - FIRST_USER - MESH_ROW_WORDS.start as u16 + ROW_LEAD;
         choose.push(mov(s(r, 1), s(ends + word, 1)));
     }
     choose.push(info);
@@ -424,4 +431,44 @@ fn vertex(program: &mut Program<'_>) -> Result<(), Refused> {
     program.blocks.push(block(vec![export], vec![last + 2]));
     program.blocks.push(block(vec![end()], vec![]));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::spirv::Target;
+
+    #[test]
+    fn a_mesh_row_is_read_within_the_push_constants() {
+        const PUSH_BYTES: u32 = 256;
+        // s_add_u32 s0, s17, s22; s_endpgm: the first and the last word of a row
+        let code: Vec<u8> = [0x8000_1611, 0xbf81_0000u32].iter().flat_map(|w| w.to_le_bytes()).collect();
+        let options = ShaderOptions {
+            stage: ShaderStage::Mesh,
+            wave64: false,
+            vgprs: 8,
+            user_sgpr_count: 15,
+            ngg_es_verts: 3,
+            mesh_rows: true,
+            target: Target { gfx: HostGfx::Gfx12, recode: true, ..Target::default() },
+            ..ShaderOptions::default()
+        };
+        let decoded = gfx10::decode(&code).unwrap();
+        let mut program = flow::arrange(Card::Rdna4, &code, &options, &decoded).unwrap();
+        mesh(&mut program).unwrap();
+        let push = program.inputs.iter().find(|i| i.source == Source::PushAddress).unwrap().to;
+        let insts: Vec<&Inst> = program.blocks.iter().flat_map(|b| &b.insts).collect();
+        let load = insts.iter().find(|x| x.format == Format::Smem && x.args[0] == push).unwrap();
+        let rows: Vec<u32> =
+            insts.iter().filter(|x| x.defs.first() == Some(&load.args[1])).filter_map(|x| x.args[0].constant()).collect();
+        assert_eq!(rows.len(), MESH_ROW_COUNT as usize);
+        for (row, at) in rows.into_iter().enumerate() {
+            assert!(at + 32 <= PUSH_BYTES, "row {row} is read to byte {}", at + 32);
+        }
+        let first = load.defs[0].sgpr().unwrap();
+        for r in [17, 22] {
+            let from = insts.iter().find(|x| x.defs.first() == Some(&s(r, 1))).unwrap().args[0].sgpr().unwrap();
+            assert_eq!(row_start(0) / 4 + u32::from(from - first), u32::from(r - FIRST_USER));
+        }
+    }
 }

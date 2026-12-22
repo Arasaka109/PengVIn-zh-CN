@@ -3,7 +3,8 @@
 //! An app is a tile after the title's own. Choosing one gives it the phone's screen and the player's
 //! presses until Back; one with [`PhoneApp::OVERLAY`] only hears that it was chosen, and one with a
 //! `title_app` opens that app of the title's. Every callback comes on the title's script thread and
-//! must return at once. Everything else is for any thread.
+//! must return at once. It can call natives, as whichever script runs then: what has to belong to one
+//! script is for the mod's tick. Everything else is for any thread.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;

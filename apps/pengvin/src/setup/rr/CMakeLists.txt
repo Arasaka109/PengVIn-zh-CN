@@ -4,7 +4,7 @@ set(DXIL_SPIRV_CLI OFF)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 add_subdirectory(dxil-spirv EXCLUDE_FROM_ALL)
 find_package(Vulkan REQUIRED)
-foreach(shader prepare compose rays water glass mark spread reflection diffuse relight shadow visibility block shrink grow)
+foreach(shader prepare compose rays water glass mark spread reflection diffuse relight shadow visibility block shrink grow wide)
     add_custom_command(OUTPUT ${shader}.h
         COMMAND glslangValidator -V --target-env vulkan1.2 --vn ${shader}_spv -o ${shader}.h ${CMAKE_CURRENT_SOURCE_DIR}/${shader}.comp
         DEPENDS ${shader}.comp light.glsl geometry.glsl travel.glsl surface.glsl mask.glsl layer.glsl reflectance.glsl coat.glsl network.glsl VERBATIM)

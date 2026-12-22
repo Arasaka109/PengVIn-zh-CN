@@ -597,15 +597,23 @@ const S83_BLOOM: ComputeProgram = ComputeProgram {
 };
 
 pub(super) fn is_s45_material(program: &[u8], opts: &ShaderOptions) -> bool {
-    use crate::native::{ResourceType, RootType, UsedResource};
     use sha2::{Digest, Sha256};
 
     const SHA256: [u8; 32] = [
         0xaf, 0x5c, 0x80, 0x36, 0x6b, 0xdb, 0xfe, 0x97, 0x20, 0xe4, 0x34, 0x94, 0x25, 0xad, 0xad, 0x3b,
         0xcf, 0x33, 0x57, 0xdb, 0x68, 0x9a, 0x81, 0x98, 0x02, 0xaa, 0x93, 0x10, 0xb1, 0xab, 0x04, 0xe1,
     ];
-    opts.target.fast_shaders
+    !opts.target.automatic_shaders
+        && s45_material_options(opts)
         && program.len() == 14528
+        && Sha256::digest(program)[..] == SHA256
+}
+
+/// What the material translation asks of its options. Under Auto it stays out: it is not timed there.
+pub(super) fn s45_material_options(opts: &ShaderOptions) -> bool {
+    use crate::native::{ResourceType, RootType, UsedResource};
+
+    opts.target.fast_shaders
         && opts.stage == ShaderStage::Compute
         && opts.workgroup_size == [64, 1, 1]
         && opts.compute_rsrc2 == 0x194
@@ -639,7 +647,6 @@ pub(super) fn is_s45_material(program: &[u8], opts: &ShaderOptions) -> bool {
                     slot,
                 },
             )
-        && Sha256::digest(program)[..] == SHA256
 }
 
 // CS_ReconstructRaymarchClassifiedNoAlpha (5633f1ab), including both offset tables.

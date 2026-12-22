@@ -145,9 +145,9 @@ fn pixel(program: &mut Program<'_>) -> Result<(), Refused> {
             let first = insts.iter().position(|x| is_export(x) && target(x) == 0 && x.extra.0[0] & 15 != 0);
             let second = insts.iter().position(|x| is_export(x) && target(x) == 1);
             if let (Some(first), Some(second)) = (first, second) {
-                if second != first + 1 {
+                let Some(first) = bring_together(&mut insts, first, second) else {
                     return refuse(insts[second].at, "two colors that blend together are exported apart");
-                }
+                };
                 let end = live::exits(&program.blocks, &lives, b);
                 let after = live::after(&insts, end, live::back)[second + 1];
                 if after.has(SCC) || after.has(VCC) || after.has(VCC + 1) {
@@ -160,6 +160,24 @@ fn pixel(program: &mut Program<'_>) -> Result<(), Refused> {
         program.blocks[b].insts = insts;
     }
     Ok(())
+}
+
+/// Moves the first of two exports down to the second, where nothing between them changes what it sends.
+fn bring_together(insts: &mut Vec<Inst>, first: usize, second: usize) -> Option<usize> {
+    if first > second {
+        return None;
+    }
+    let sent = insts[first].args.clone();
+    let writes = |x: &Inst, a: &Arg| x.defs.iter().flat_map(Arg::vgprs).any(|r| a.vgprs().contains(&r));
+    let stays = |x: &Inst| {
+        let lanes = x.writes(EXEC) || x.writes(EXEC + 1);
+        !lanes && !is_export(x) && !sent.iter().any(|a| writes(x, a))
+    };
+    if !insts[first + 1..second].iter().all(stays) {
+        return None;
+    }
+    insts[first..second].rotate_left(1);
+    Some(second - 1)
 }
 
 fn blend_pair(program: &mut Program<'_>, a: &Inst, b: &Inst, after: Set) -> Result<Vec<Inst>, Refused> {

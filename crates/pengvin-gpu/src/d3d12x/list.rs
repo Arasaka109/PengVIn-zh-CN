@@ -1478,6 +1478,7 @@ pub(crate) struct CommandList {
     kept: Vec<Arc<Binding>>,
     gates: Vec<(usize, Hold)>,
     batch: Option<commands::Batch>,
+    builds: Vec<crate::host_rt::OwnedBuild>,
     spare_records: Vec<commands::Recorded>,
     stream_rows: commands::StreamRows,
     seg_work: bool,
@@ -1570,10 +1571,37 @@ fn staging<'a>(this: This) -> &'a mut CommandList {
 fn accessed<'a>(this: This) -> &'a mut CommandList {
     aside::settle(this);
     let list = unsafe { &mut *(this as *mut CommandList) };
+    if !list.builds.is_empty() {
+        let builds = std::mem::take(&mut list.builds);
+        record_joined(this, &builds);
+    }
     if pengvin_probe::ON {
         list.called();
     }
     list
+}
+
+/// The title splits one frame's structures over calls of 16 at most. They are kept back until its next other call on the
+/// list, so that one command builds them all and the card works on them together.
+pub(crate) fn join_builds(this: This, builds: Vec<crate::host_rt::OwnedBuild>) {
+    aside::settle(this);
+    let list = unsafe { &mut *(this as *mut CommandList) };
+    if list.cmd == 0 || list.closed {
+        return;
+    }
+    if pengvin_probe::ON {
+        list.called();
+    }
+    if list.builds.is_empty() {
+        list.builds = builds;
+    } else {
+        list.builds.extend(builds);
+    }
+}
+
+#[cold]
+fn record_joined(this: This, builds: &[crate::host_rt::OwnedBuild]) {
+    crate::host_rt::record_builds_runtime(this.cast_mut().cast(), builds);
 }
 
 pub(crate) fn record_foreign<R>(this: This, f: impl FnOnce(VkCommandBuffer) -> R) -> Option<R> {
@@ -4241,6 +4269,7 @@ impl CommandList {
             kept: Vec::new(),
             gates: Vec::new(),
             batch: None,
+            builds: Vec::new(),
             spare_records: Vec::new(),
             stream_rows: commands::StreamRows::default(),
             seg_work: false,

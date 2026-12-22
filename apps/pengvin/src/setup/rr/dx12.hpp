@@ -231,7 +231,7 @@ struct Pool {
 struct Device {
     const Methods *methods;
     VkDevice vk;
-    bool matrices;
+    bool matrices, dots;
     VkPhysicalDeviceMemoryProperties memory;
     PFN_vkCmdPushDescriptorSetKHR push;
     VkSampler sampler{};
@@ -246,7 +246,7 @@ struct Device {
     size_t initialized{};
     std::vector<VkImageMemoryBarrier> transitions;
 
-    Device(VkPhysicalDevice gpu, VkDevice vk, bool matrices, bool sparse, std::shared_ptr<Pool> pool);
+    Device(VkPhysicalDevice gpu, VkDevice vk, bool matrices, bool dots, bool sparse, std::shared_ptr<Pool> pool);
     ~Device() { vkDestroySampler(vk, sampler, nullptr); }
     template <class F> u32 create(F body) noexcept {
         try {
@@ -379,8 +379,8 @@ inline Methods deviceMethods() {
             State &state = d->pool->states.emplace_back(&object, d->vk);
             state.pipeline.gated = d->sparse;
             state.layer = layer(desc->code, desc->size);
-            if (state.layer && !d->matrices) {
-                state.network.init(state.pipeline, *state.layer);
+            if (state.layer && (!d->matrices || d->dots && wide(*state.layer))) {
+                state.network.init(state.pipeline, *state.layer, d->matrices);
                 d->pool->programs.emplace_back(digest, &state);
                 *out = &state;
                 return;

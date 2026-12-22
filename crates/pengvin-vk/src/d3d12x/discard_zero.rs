@@ -249,11 +249,24 @@ fn resolve(rows: &[Row], render: (u32, u32), output: (u32, u32)) -> HashMap<Clas
             }
         }
     }
+    for rt_local_shadows in [false, true] {
+        let (w, h) = shadow_atlas(render.1, rt_local_shadows);
+        for (id, layout_after) in [(167, 0x3), (170, 0x6)] {
+            out.entry(Class { format: 62, extent: (w, h, 1), mips: 1, layers: 1, layout_after }).or_insert((id, false));
+        }
+    }
     out
 }
 
 fn full_radiance(render: (u32, u32)) -> Class {
     Class { format: 26, extent: (render.0, render.1, 1), mips: 1, layers: 1, layout_after: 0x3 }
+}
+
+fn shadow_atlas(render_height: u32, rt_local_shadows: bool) -> (u32, u32) {
+    let texels = if rt_local_shadows { render_height * 3 / 2 } else { render_height } * 4096;
+    let (across, down) = (texels / 1080, texels / 2160);
+    let width = across.next_power_of_two() / 2;
+    (width, (across * down / width * width.div_ceil(16384)).next_multiple_of(8))
 }
 
 /// What to do with one discard.
@@ -758,6 +771,25 @@ mod tests {
                         "{side:?} at render {w}x{h} output {output:?}"
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn the_shadow_atlas_is_named_at_every_render_height() {
+        let cases = [
+            ((1280, 720), (2048, 1824)),
+            ((2258, 1270), (4096, 2832)),
+            ((1920, 1080), (4096, 4608)),
+            ((3840, 2160), (8192, 9216)),
+            ((2560, 1440), (4096, 3640)),
+            ((3440, 1440), (4096, 3640)),
+            ((1280, 800), (4096, 2528)),
+        ];
+        for (render, extent) in cases {
+            let map = resolve(built_in(), render, render);
+            for layout_after in [0x3, 0x6] {
+                assert_eq!(map.get(&class(62, extent, 1, layout_after)).map(|row| row.1), Some(false), "{extent:?} at {render:?}");
             }
         }
     }

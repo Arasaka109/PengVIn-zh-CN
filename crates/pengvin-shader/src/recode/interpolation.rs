@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use super::images::{restore_scc, save_scc};
 use super::live::{Free, Set};
 use super::*;
-use crate::native::{PS_INPUT_ATTR0_VALID, PS_INPUT_ATTR1_VALID, PS_INPUT_FP16};
+use crate::native::{PS_INPUT_ATTR0_VALID, PS_INPUT_ATTR1_VALID, PS_INPUT_FLAT, PS_INPUT_FP16};
 
 const AHEAD: usize = 24;
 const TOGETHER: usize = 8;
@@ -32,24 +32,32 @@ fn covers_quads(x: &Inst, exec: Arg) -> Option<bool> {
     Some(x.defs.contains(&exec) && (x.is(Format::Sop1, 9) || x.is(Format::Sop1, 10)))
 }
 
-fn wakes_quads(x: &Inst, exec: Arg) -> bool {
-    const AND: [u16; 2] = [0x0e, 0x0f];
-    const AND_NOT: [u16; 2] = [0x14, 0x15];
-    const WHOLE: [u16; 2] = [0x09, 0x0a];
-    const AND_SAVE: [u16; 2] = [0x24, 0x3c];
-    if !x.defs.iter().any(|d| d.sgpr() == Some(EXEC)) {
+/// Whether lanes that were off can be on after `x`: what was loaded before it is not theirs. Whole quads are loaded, so
+/// the lanes of a quad that was partly on have theirs.
+fn wakes_lanes(x: &Inst, exec: Arg) -> bool {
+    if !x.defs.iter().any(|d| matches!(d.sgpr(), Some(r) if r == EXEC || r == EXEC + 1 && exec.dwords() == 2)) {
         return false;
     }
     let Code::Console(code) = x.code else { return true };
-    let stays = match x.format {
-        Format::Vopc => true,
-        Format::Sop2 if AND.contains(&code) => x.args.contains(&exec),
-        Format::Sop2 if AND_NOT.contains(&code) => x.args[0] == exec,
-        Format::Sop1 if WHOLE.contains(&code) => x.args[0] == exec,
-        Format::Sop1 => AND_SAVE.contains(&code),
+    let first = x.args.first() == Some(&exec);
+    let second = x.args.get(1) == Some(&exec);
+    let whole = x.defs.contains(&exec);
+    let narrows = match x.format {
+        Format::Vopc | Format::Vop3 => true,
+        Format::Sop2 => match code {
+            14 | 15 => first || second,
+            20 | 21 => first,
+            _ => false,
+        },
+        Format::Sop1 => match code {
+            9 | 10 => first,
+            // s_and_saveexec, s_andn1_saveexec, s_andn1_wrexec
+            0x24 | 0x37 | 0x39 | 0x3c | 0x44 | 0x46 => true,
+            _ => false,
+        },
         _ => false,
     };
-    !(stays && x.defs.contains(&exec))
+    !(whole && narrows)
 }
 
 fn rounding(x: &Inst, mode: Option<u32>) -> Option<u32> {
@@ -98,6 +106,54 @@ pub(super) fn forward<T: Clone + PartialEq>(
     entry
 }
 
+const CORNER: u32 = 2;
+const DEFAULTED: u32 = 0x20;
+const MOST: usize = 32;
+
+/// The corner of the triangle `x` reads an attribute at, uninterpolated.
+fn corner(x: &Inst) -> Option<u32> {
+    let mov = !x.e64 && matches!(x.code, Code::Console(VALUE)) && wanted(x).is_some();
+    if mov { x.args[0].constant() } else { None }
+}
+
+/// The card turns the corners of a triangle for an attribute it interpolates, so its first corner is not the triangle's.
+/// A read of the first corner gets an input of its own, of the same output and flat.
+fn first_corners(program: &mut Program<'_>) {
+    let mut turned: BTreeMap<u8, bool> = BTreeMap::new();
+    for x in program.blocks.iter().flat_map(|b| &b.insts) {
+        let Some((index, _)) = wanted(x) else { continue };
+        let control = program.interpolants[usize::from(index)];
+        if let Some(at) = corner(x)
+            && control & (PS_INPUT_FLAT | DEFAULTED) == 0
+        {
+            *turned.entry(index).or_insert(true) &= at == CORNER;
+        }
+    }
+    let mut placed: BTreeMap<u8, u8> = BTreeMap::new();
+    for (index, _) in turned.into_iter().filter(|t| t.1) {
+        if program.interpolants.len() == MOST {
+            program.note("no input is free for a first corner");
+            break;
+        }
+        placed.insert(index, program.interpolants.len() as u8);
+        let flat = program.interpolants[usize::from(index)] & (DEFAULTED - 1) | PS_INPUT_FLAT;
+        program.interpolants.push(flat);
+    }
+    if placed.is_empty() {
+        return;
+    }
+    program.note("first corners read from a flat input");
+    for x in program.blocks.iter_mut().flat_map(|b| &mut b.insts).filter(|x| corner(x).is_some()) {
+        for a in &mut x.args {
+            if let Arg::Attribute(index, ..) = a
+                && let Some(&to) = placed.get(index)
+            {
+                *index = to;
+            }
+        }
+    }
+}
+
 fn controls(program: &Program<'_>) -> Result<Vec<u32>, Refused> {
     let given = &program.options.ps_input_cntl;
     let mut controls: Vec<u32> = vec![];
@@ -135,6 +191,7 @@ pub(crate) fn load(program: &mut Program<'_>) -> Result<(), Refused> {
     if program.card == Card::Rdna2 {
         return Ok(());
     }
+    first_corners(program);
     let exec = program.exec();
     let lanes = program.lanes();
     let quads = forward(&program.blocks, false, |x, on| covers_quads(x, exec).unwrap_or(on), |a, b| a && b);
@@ -163,7 +220,7 @@ pub(crate) fn load(program: &mut Program<'_>) -> Result<(), Refused> {
             {
                 let mut batch: Vec<Key> = vec![];
                 for y in insts.iter().skip(i).take(AHEAD) {
-                    if y.writes(M0) || wakes_quads(y, exec) || batch.len() == TOGETHER {
+                    if y.writes(M0) || batch.len() == TOGETHER {
                         break;
                     }
                     if let Some(key) = wanted(y)
@@ -171,6 +228,9 @@ pub(crate) fn load(program: &mut Program<'_>) -> Result<(), Refused> {
                         && !batch.contains(&key)
                     {
                         batch.push(key);
+                    }
+                    if wakes_lanes(y, exec) {
+                        break;
                     }
                 }
                 let mut loads = vec![];
@@ -211,14 +271,17 @@ pub(crate) fn load(program: &mut Program<'_>) -> Result<(), Refused> {
                     *program.notes.entry("attributes loaded outside whole quads").or_default() += 1;
                 }
             }
-            if wakes_quads(x, exec) {
-                held.clear();
-            }
             on = covers_quads(x, exec).unwrap_or(on);
             mode = rounding(x, mode);
             match wanted(x) {
                 Some(key) => out.push(evaluate(x, held[&key].0, mode)?),
                 None => out.push(x.clone()),
+            }
+            if !held.is_empty() && wakes_lanes(x, exec) {
+                if held.values().any(|v| v.1 > i) {
+                    *program.notes.entry("attributes loaded again for lanes turned on").or_default() += 1;
+                }
+                held.clear();
             }
         }
         program.blocks[b].insts = out;
@@ -270,5 +333,48 @@ fn evaluate(x: &Inst, r: u16, mode: Option<u32>) -> Result<Inst, Refused> {
             Ok(inst(name, &[from, x.args[0], x.args[2]], u8::from(high) | opsel & 8, clamp))
         }
         _ => refuse(x.at, "a half interpolation form"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::spirv::Target;
+
+    fn loaded(code: &[u32], cntl: Vec<u32>) -> (Vec<u32>, Vec<&'static str>) {
+        let code: Vec<u8> = code.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let options = ShaderOptions {
+            stage: ShaderStage::Pixel,
+            wave64: false,
+            vgprs: 8,
+            ps_input_addr: 2,
+            ps_input_cntl: cntl,
+            target: Target { gfx: HostGfx::Gfx12, recode: true, ..Target::default() },
+            ..ShaderOptions::default()
+        };
+        let decoded = gfx10::decode(&code).unwrap();
+        let mut program = flow::arrange(Card::Rdna4, &code, &options, &decoded).unwrap();
+        load(&mut program).unwrap();
+        let loads = program.blocks.iter().flat_map(|b| &b.insts).filter(|x| x.format == Format::LdsDirect);
+        (loads.map(|x| x.extra.0[0]).collect(), program.notes.keys().copied().collect())
+    }
+
+    // v_interp_p1_f32 v2, v0, attr1.x; v_interp_p2_f32 v2, v1, attr1.x; v_interp_mov_f32 v3, p0, attr1.y; s_endpgm
+    const MIXED: [u32; 4] = [0xc808_0400, 0xc809_0401, 0xc80e_0502, 0xbf81_0000];
+
+    #[test]
+    fn a_first_corner_is_read_from_a_flat_input() {
+        let (loads, notes) = loaded(&MIXED, vec![0, 5]);
+        assert_eq!(loads, [1, 2 | 1 << 8]);
+        assert!(notes.contains(&"first corners read from a flat input"));
+        assert_eq!(loaded(&MIXED[2..], vec![0, 5 | PS_INPUT_FLAT]).0, [1 | 1 << 8]);
+    }
+
+    #[test]
+    fn lanes_turned_on_load_again() {
+        // The same, between them s_mov_b32 exec_lo, -1 or s_and_b32 exec_lo, exec_lo, s0
+        let between = |x| loaded(&[MIXED[0], x, MIXED[1], 0xbf81_0000], vec![0, 1]).0.len();
+        assert_eq!(between(0xbefe_03c1), 2);
+        assert_eq!(between(0x877e_007e), 1);
     }
 }

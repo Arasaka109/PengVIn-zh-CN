@@ -176,7 +176,15 @@ struct Dispatch {
     std::array<u64, 2> constants{};
     const Layer *layer{};
     Cells cells{};
+    bool clears{};
 };
+
+// The network's shaders that zero the edges of a map: no other binds the maps and the constants alone.
+inline bool clears(const Pipeline &pass) {
+    const auto &b = pass.bindings;
+    return b.size() == (pass.gated ? 3 : 2) && b[0].space == DXIL_SPV_RESOURCE_CLASS_UAV && b[0].index == 53 &&
+           b[0].type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER && b[1].space == DXIL_SPV_RESOURCE_CLASS_CBV;
+}
 
 struct Commands {
     std::vector<Copy> copies;
@@ -188,6 +196,7 @@ struct Commands {
         for (const auto &copy : copies)
             copy.record(cmd);
         update(cmd, uniforms->buffer, begin, uniforms->upload.data() + begin, end - begin);
+        const Dispatch *last{};
         for (const auto &job : dispatches) {
             Descriptors descriptors;
             for (u32 i = 0; i < job.pass->bindings.size(); ++i) {
@@ -207,10 +216,11 @@ struct Commands {
                     }
                 }
             }
-            if (&job == &dispatches.front())
+            if (!last)
                 barrier(cmd);
-            else
+            else if (!job.clears || !last->clears || job.resources != last->resources)
                 passBarrier(cmd);
+            last = &job;
             descriptors.bind(cmd, push, *job.pass);
             if (job.pass->gated)
                 vkCmdPushConstants(cmd, job.pass->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Cells), &job.cells);

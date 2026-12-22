@@ -5,7 +5,7 @@ use crate::spirv::MeshTopology;
 use super::*;
 
 pub const MAGIC: u32 = 0x4343_5650;
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 pub const HAS_BARRIER: u32 = 1 << 1;
 
@@ -51,7 +51,7 @@ pub(crate) fn encode(program: &Program<'_>) -> Vec<u32> {
         body.extend([b.kind, b.depth, b.next.len() as u32, b.insts.len() as u32]);
         body.extend(b.next.iter().map(|&n| n as u32));
         for x in &b.insts {
-            barrier |= x.format == Format::Barrier;
+            barrier |= x.format == Format::Barrier && !x.named("memory");
             body.push(
                 x.format as u32
                     | u32::from(x.e64) << 8

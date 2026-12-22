@@ -3,6 +3,7 @@
 #include "block.h"
 #include "grow.h"
 #include "shrink.h"
+#include "wide.h"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -58,6 +59,10 @@ inline const Layer *layer(const void *shader, size_t size) {
 inline constexpr u32 weightBytes = 820736, pairBytes = 2 * 3 * 16 * 16 * 2;
 inline constexpr u32 wideBytes = weightBytes * 2 + std::size(layers) * pairBytes;
 
+// `wide.comp` takes these sizes as given.
+constexpr bool wide(const Layer &layer) {
+    return layer.kind == Block && layer.inputs == 128 && layer.outputs == 128 && layer.mixed == 32 && layer.residual;
+}
 constexpr bool paired(const Layer &layer) { return layer.kind == Block && layer.inputs < 48; }
 constexpr u32 pairs(const Layer &layer) { return weightBytes * 2 + (&layer - layers) * pairBytes; }
 
@@ -78,7 +83,7 @@ struct Network {
         return {over(over(shape[0], block) * block, columns * scale), over(shape[1], rows * scale)};
     }
 
-    void init(Pipeline &pass, const Layer &source) {
+    void init(Pipeline &pass, const Layer &source, bool matrices) {
         layer = &source;
         const u32 widest = std::max(source.inputs, source.outputs);
         const u32 lines = widest < 64 ? 2 : 1;
@@ -93,10 +98,11 @@ struct Network {
         const VkSpecializationInfo constants{entries.size(), entries.data(), sizeof(values), values.data()};
         pass.bindings = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, DXIL_SPV_RESOURCE_CLASS_SRV, 45},
                          {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, DXIL_SPV_RESOURCE_CLASS_UAV, 53},
-                         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, DXIL_SPV_RESOURCE_CLASS_CBV, 0},
-                         {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, DXIL_SPV_RESOURCE_CLASS_SRV, 45}};
-        pass.bindings.back().wide = true;
+                         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, DXIL_SPV_RESOURCE_CLASS_CBV, 0}};
         const auto build = [&](const auto &code) { pass.init(code, sizeof(code), columns, 0, &constants); };
+        if (matrices) return build(wide_spv);
+        pass.bindings.push_back({VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, DXIL_SPV_RESOURCE_CLASS_SRV, 45});
+        pass.bindings.back().wide = true;
         if (source.kind == Block) build(block_spv);
         else if (source.kind == Shrink) build(shrink_spv);
         else build(grow_spv);

@@ -1385,7 +1385,8 @@ typedef struct pengvin_window_api {
 
 /* An app: a tile on the home screen. Choosing it gives it the phone's screen and the player's presses
    until Back. Every callback is optional, comes on the title's script thread and must return at
-   once. */
+   once. It can call natives, as whichever script runs then: what has to belong to one script is for
+   the mod's tick. */
 typedef struct pengvin_phone_app {
     uint32_t size; /* sizeof(pengvin_phone_app_t) */
     uint32_t flags; /* PENGVIN_PHONE_APP_* */

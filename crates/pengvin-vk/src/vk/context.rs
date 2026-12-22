@@ -122,6 +122,7 @@ pub struct VkExtensions {
     pub dlssnr: bool,
     pub fsr_int8_matrix: bool,
     pub dlss_dot2: bool,
+    pub fp8_dot4: bool,
     pub dlss_basic: bool,
     pub dlss_matrix: bool,
     pub acceleration_structure: bool,
@@ -1439,6 +1440,7 @@ impl VkContext {
         let mut en_dot2 = VkPhysicalDeviceShaderMixedFloatDotProductFeaturesVALVE {
             sType: q_dot2.sType,
             shaderMixedFloatDotProductFloat16AccFloat32: VK_TRUE,
+            shaderMixedFloatDotProductFloat8AccFloat32: if fp8 { q_dot2.shaderMixedFloatDotProductFloat8AccFloat32 } else { VK_FALSE },
             ..Default::default()
         };
         if q_dot2.shaderMixedFloatDotProductFloat16AccFloat32 != 0
@@ -1452,6 +1454,7 @@ impl VkContext {
             enabled_dev_exts.push(c"VK_VALVE_shader_mixed_float_dot_product".as_ptr());
             chain_en!(en_dot2);
             exts.dlss_dot2 = true;
+            exts.fp8_dot4 = en_dot2.shaderMixedFloatDotProductFloat8AccFloat32 != 0;
         }
         exts.dlss_basic = en_vk12.shader_float16 != 0 && en_features.shader_int16 != 0 && en_features.shader_int64 != 0
             && en_vk11.storage_buffer16_bit_access != 0 && en_features.shader_storage_image_extended_formats != 0;

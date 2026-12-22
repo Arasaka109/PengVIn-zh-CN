@@ -7,7 +7,7 @@ use pengvin_mod::phone::{
     PhoneTile,
 };
 
-use super::{ModContext, mod_ctx};
+use super::{ModContext, mod_ctx, natives};
 use super::callbacks::{Callbacks, HookKind};
 use crate::phone::{self, Does, Face, Icon, Kind, Listing, Why};
 
@@ -33,8 +33,10 @@ unsafe impl Send for Ffi {}
 unsafe impl Sync for Ffi {}
 
 impl Ffi {
+    /// The callback can call natives, whether a watched native or the tick brings the news.
     fn call<R: Default>(&self, call: impl FnOnce(&PhoneApp) -> R) -> R {
-        self.calls.enter().map(|_call| call(&self.app)).unwrap_or_default()
+        let call = || call(&self.app);
+        self.calls.enter().map(|_call| natives::as_script_thread(call)).unwrap_or_default()
     }
 }
 
@@ -280,6 +282,54 @@ mod tests {
 
     fn there() -> bool {
         phone::app_of(&format!("{ID}/app")).is_some()
+    }
+
+    #[test]
+    fn an_app_told_from_the_tick_can_call_natives() {
+        type Told = Mutex<Vec<(&'static str, bool)>>;
+        /// Notes in `user` that `what` was told, and whether natives can be called there.
+        fn note(user: usize, what: &'static str) {
+            // SAFETY: the test's own, which outlives the app.
+            unsafe { &*(user as *const Told) }.lock().unwrap().push((what, natives::on_script_thread()));
+        }
+        unsafe extern "C" fn chosen(user: usize) {
+            note(user, "chosen");
+        }
+        unsafe extern "C" fn opened(user: usize) {
+            note(user, "opened");
+        }
+        unsafe extern "C" fn press(user: usize, _: u32, _: bool) -> bool {
+            note(user, "press");
+            true
+        }
+        unsafe extern "C" fn wheel(user: usize, _: i32) {
+            note(user, "wheel");
+        }
+        unsafe extern "C" fn closed(user: usize, _: u32) {
+            note(user, "closed");
+        }
+
+        let _one = phone::tests::alone();
+        let told = Told::default();
+        let app = PhoneApp {
+            on_chosen: Some(chosen),
+            on_opened: Some(opened),
+            on_press: Some(press),
+            on_wheel: Some(wheel),
+            on_closed: Some(closed),
+            user: &raw const told as usize,
+            ..app("app", "App")
+        };
+        let app = Arc::new(Ffi { calls: Arc::default(), app });
+        let id = phone::add_app("app", phone::Listing::default(), app).unwrap();
+        phone::tests::open_and_use(id);
+        super::super::tick(0, false);
+        assert!(phone::close_app(id));
+        super::super::tick(1, false);
+        let all = ["chosen", "opened", "press", "wheel", "closed"].map(|what| (what, true));
+        assert_eq!(*told.lock().unwrap(), all);
+        assert!(!natives::on_script_thread(), "only during a callback");
+        assert!(phone::remove_app(id));
     }
 
     #[test]
