@@ -23,7 +23,7 @@ pub(crate) mod guides;
 mod ngx;
 pub use crate::vk::ngx::Quality;
 pub use crate::settings::Dlss;
-pub use crate::upscaler::presets::{Active, Preset, Reconstruction};
+pub use crate::upscaler::presets::{Active, Arithmetic, Preset, Reconstruction};
 
 pub const ENGINE: &str = "libpengvin_dlss.so.2";
 
@@ -56,6 +56,7 @@ pub struct Files {
     pub preset: Preset,
     pub native: bool,
     pub reconstruction: Reconstruction,
+    pub arithmetic: Vec<Arithmetic>,
 }
 
 impl Files {
@@ -65,11 +66,16 @@ impl Files {
             native: false,
             preset,
             reconstruction,
+            arithmetic: Arithmetic::ALL.to_vec(),
         }
     }
 
     pub fn folder(&self) -> &Path {
         &self.folder
+    }
+
+    pub fn supports(&self, preset: Active) -> bool {
+        self.native_hint(preset).is_some() || self.arithmetic.iter().any(|&card| preset.runs_on(card))
     }
 
     pub fn native_hint(&self, preset: Active) -> Option<u32> {
@@ -85,7 +91,7 @@ impl Files {
     }
 
     pub fn requested(&self) -> impl Iterator<Item = Active> {
-        std::iter::once(self.preset.active()).chain(self.reconstruction.active())
+        std::iter::once(self.preset.active()).chain(self.reconstruction.active().filter(|&p| self.supports(p)))
     }
 }
 
@@ -469,9 +475,15 @@ impl Upscaler {
         let _serial = RECORD.lock().unwrap_or_else(|e| e.into_inner());
         let mut active = self.preset;
         if let Some(rr) = self.rr.as_mut()
-            && let Some(guides) = guides::take(u, frame, &raw)
+            && let Some(mut guides) = guides::take(u, frame, &raw)
         {
             raw.reset = (frame.reset || self.previous != Some(rr.active)).into();
+            if super::raw::word() != 0
+                && let Err(why) = guides.merge(u, frame)
+            {
+                static REFUSED: std::sync::Once = std::sync::Once::new();
+                REFUSED.call_once(|| tracing::warn!(%why, "DLSS RR: water and glass keep the scene's materials"));
+            }
             match rr.record(u.cmd, frame, raw, Some(guides)) {
                 Ok(()) => active = rr.active,
                 Err(why) => {
@@ -498,6 +510,9 @@ impl Upscaler {
                 Resolution::Transformer(engine) => engine.record(u, frame, raw)?,
                 Resolution::Adapter(slot) => slot.record(u.cmd, frame, raw, None)?,
             }
+        }
+        if active.ray() {
+            super::raw::reconstructed();
         }
         if self.previous != Some(active) {
             if !active.ray() && self.needs_camera() {

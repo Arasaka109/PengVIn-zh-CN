@@ -32,6 +32,7 @@ pub mod model_lists;
 pub mod native_pause;
 pub mod pad_effects;
 pub mod phone_exposure;
+pub mod raw_reflections;
 pub mod recording_threads;
 pub mod pool_sizes;
 pub mod render_phases;

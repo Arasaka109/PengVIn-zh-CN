@@ -3269,19 +3269,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "kerosene"
-version = "0.3.0"
-dependencies = [
- "cc",
- "image",
- "object",
- "pengvin-canvas",
- "pengvin-mod",
- "serde_json",
- "tempfile",
-]
-
-[[package]]
 name = "keyboard-types"
 version = "0.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4603,7 +4590,7 @@ dependencies = [
 
 [[package]]
 name = "pengvin"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4653,7 +4640,7 @@ dependencies = [
 
 [[package]]
 name = "pengvin-canvas"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "image",
  "pengvin-mod",
@@ -4662,7 +4649,7 @@ dependencies = [
 
 [[package]]
 name = "pengvin-core"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "libc",
  "schemars",
@@ -4674,7 +4661,7 @@ dependencies = [
 
 [[package]]
 name = "pengvin-experiments"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "ash",
@@ -4702,14 +4689,14 @@ dependencies = [
 
 [[package]]
 name = "pengvin-formats"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "fast-bcpack",
 ]
 
 [[package]]
 name = "pengvin-game"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "blake3",
  "iced-x86",
@@ -4730,7 +4717,7 @@ dependencies = [
 
 [[package]]
 name = "pengvin-gpu"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "blake3",
  "bytemuck",
@@ -4763,7 +4750,7 @@ dependencies = [
 
 [[package]]
 name = "pengvin-gui"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "fontique",
  "i-slint-core",
@@ -4776,7 +4763,7 @@ dependencies = [
 
 [[package]]
 name = "pengvin-hle"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "blake3",
  "kodecs-opus",
@@ -4800,15 +4787,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "pengvin-installer"
+version = "0.3.1"
+dependencies = [
+ "libc",
+ "slint",
+ "slint-build",
+]
+
+[[package]]
 name = "pengvin-kernel"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "pengvin-link"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "iroh",
@@ -4821,7 +4817,7 @@ dependencies = [
 
 [[package]]
 name = "pengvin-linux"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "gimli",
  "libc",
@@ -4832,7 +4828,7 @@ dependencies = [
 
 [[package]]
 name = "pengvin-loader"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "blake3",
@@ -4852,11 +4848,11 @@ dependencies = [
 
 [[package]]
 name = "pengvin-mod"
-version = "0.3.0"
+version = "0.3.1"
 
 [[package]]
 name = "pengvin-mod-sdk"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -4868,11 +4864,11 @@ dependencies = [
 
 [[package]]
 name = "pengvin-nvml"
-version = "0.3.0"
+version = "0.3.1"
 
 [[package]]
 name = "pengvin-pe"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "object",
  "thiserror 2.0.21",
@@ -4880,11 +4876,11 @@ dependencies = [
 
 [[package]]
 name = "pengvin-probe"
-version = "0.3.0"
+version = "0.3.1"
 
 [[package]]
 name = "pengvin-profile"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "flate2",
  "gimli",
@@ -4901,7 +4897,7 @@ dependencies = [
 
 [[package]]
 name = "pengvin-runtime"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "blake3",
@@ -4929,7 +4925,7 @@ dependencies = [
 
 [[package]]
 name = "pengvin-shader"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "blake3",
  "bumpalo",
@@ -4946,7 +4942,7 @@ dependencies = [
 
 [[package]]
 name = "pengvin-vk"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "arc-swap",
  "ash",
@@ -4974,7 +4970,7 @@ dependencies = [
 
 [[package]]
 name = "pengvin-win32"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "ab_glyph",
  "image",
@@ -5609,7 +5605,7 @@ dependencies = [
 
 [[package]]
 name = "rico"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "pengvin-core",
  "pengvin-linux",
@@ -7338,7 +7334,7 @@ dependencies = [
 
 [[package]]
 name = "vise-bridge"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "pengvin-mod",
  "serde_json",

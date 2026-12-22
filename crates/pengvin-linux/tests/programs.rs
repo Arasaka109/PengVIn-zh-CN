@@ -5,6 +5,7 @@ use std::ffi::OsStr;
 use std::io::{Read, Write};
 use std::os::fd::AsFd;
 
+use pengvin_linux::net::NetworkIsolation;
 use pengvin_linux::programs::{HELPER, Helper, OFFLINE};
 
 fn read(mut file: std::fs::File) -> String {
@@ -21,8 +22,8 @@ fn can_cut_network() -> bool {
     let child = unsafe { libc::fork() };
     if child == 0 {
         let code = match pengvin_linux::net::isolate_loopback_only() {
+            Ok(NetworkIsolation::SocketsRefused) => 1,
             Ok(_) => 0,
-            Err(why) if why.contains("Operation not permitted") || why.contains("Permission denied") => 1,
             Err(why) => {
                 eprintln!("programs: isolate_loopback_only failed: {why}");
                 2

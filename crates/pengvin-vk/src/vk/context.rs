@@ -922,7 +922,7 @@ impl VkContext {
         query!(q_dot2, VkPhysicalDeviceShaderMixedFloatDotProductFeaturesVALVE {
             sType: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MIXED_FLOAT_DOT_PRODUCT_FEATURES_VALVE,
             ..Default::default()
-        }, dlss && avail_dev_exts.contains_key("VK_VALVE_shader_mixed_float_dot_product"));
+        }, (dlss || crate::upscaler::fp8_wanted()) && avail_dev_exts.contains_key("VK_VALVE_shader_mixed_float_dot_product"));
         let has_matrix = avail_dev_exts.contains_key("VK_KHR_cooperative_matrix");
         let neural = super::dlssnr::configured() && neural::candidate(&props, driver_id, &avail_dev_exts);
         let robustness = avail_dev_exts.contains_key("VK_EXT_pipeline_robustness");

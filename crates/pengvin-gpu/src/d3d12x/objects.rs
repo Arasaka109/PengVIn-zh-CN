@@ -706,6 +706,8 @@ pub(super) const REDUCE_LUMINANCE: u32 = 0x8f65_b62d;
 pub(super) fn special_compute_program(p: u32) -> bool {
     p != 0
         && (p == crate::external::rr::REFLECTIONS
+            || crate::external::raw::step(p).is_some()
+            || pengvin_shader::spirv::raw_reflection_program(p)
             || p == BVH_DECOMPRESS
             || matches!(p, pengvin_shader::spirv::TREE_CULL | pengvin_shader::spirv::CHILD_CULL)
             || super::c2::resolve(p)

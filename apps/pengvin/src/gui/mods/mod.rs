@@ -404,9 +404,11 @@ impl App {
                 Some(checkout) => update::built(&root, entries, checkout, &refusals),
                 None => Vec::new(),
             };
+            // The catalog has updates for what it installed, and Kerosene for PengVIn's old build of it.
             let catalogued = !now && entries.iter().any(|entry| {
-                entry.data.is_some()
-                    && entry.file.split_once('/').is_some_and(|(id, _)| crate::mod_browser::read_record(&root, id).is_some())
+                (entry.data.is_some()
+                    && entry.file.split_once('/').is_some_and(|(id, _)| crate::mod_browser::read_record(&root, id).is_some()))
+                    || (entry.kerosene.is_some() && crate::mod_browser::OLD_KEROSENE.contains(&entry.file.as_str()))
             });
             Listed { listing, offers, styles, refusals: Some(refusals), updates, catalogued }
         };

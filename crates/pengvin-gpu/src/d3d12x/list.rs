@@ -3454,6 +3454,13 @@ impl CommandList {
         let c2_program = if special { held.bound.programs()[0] } else { 0 };
         let programs = marks::enabled().then(|| held.bound.programs());
         if special
+            && let Some(step) = crate::external::raw::step(c2_program)
+            && crate::external::raw::record(self.cmd, self.compute_user[4], self.compute_user[5], step)
+        {
+            self.compute_clobbered();
+            return;
+        }
+        if special
             && c2_program == crate::external::rr::REFLECTIONS
             && crate::external::rr::record(self.cmd, self.compute_user[4], self.compute_user[5], crate::host_rt::parts::Part::Reflections, |_| {})
         {
@@ -3491,6 +3498,9 @@ impl CommandList {
             .then(|| super::dispatch_time::binding(&held.bound));
         self.push(vk, false, pso, threads, self.compute_variant);
         if special {
+            if crate::external::raw::offered() && pengvin_shader::spirv::raw_reflection_program(c2_program) {
+                self.push_at(vk, pengvin_shader::spirv::RAW_REFLECTION_FRAME as usize, &[crate::external::raw::word()]);
+            }
             if matches!(c2_program, pengvin_shader::spirv::TREE_CULL | pengvin_shader::spirv::CHILD_CULL) {
                 const AT: u32 = pengvin_shader::spirv::TREE_FADE_WORD;
                 let pair = super::TREE_HANDOFF.load(std::sync::atomic::Ordering::Relaxed);

@@ -1,6 +1,6 @@
 pub const TAG: &str = "mesa-26.3.1";
 pub const COMMIT: &str = "fec8830e9c94b1d67f3d8469467d5529fb2978cd";
-const OPTIONS: [&str; 20] = [
+const OPTIONS: [&str; 22] = [
     "--buildtype",
     "release",
     "-Dc_args=-march=native",
@@ -19,6 +19,8 @@ const OPTIONS: [&str; 20] = [
     "-Dvideo-codecs=",
     "-Dvulkan-layers=",
     "-Dtools=",
+    "-Ddisplay-info=disabled",
+    "-Dspirv-tools=disabled",
     "-Dallow-fallback-for=libdrm",
     "-Dlibdrm:default_library=static",
 ];

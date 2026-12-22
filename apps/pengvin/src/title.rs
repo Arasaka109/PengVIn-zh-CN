@@ -314,8 +314,11 @@ fn discover(exe: &Path, mode: Mode) -> Result<Discovery<'_>> {
             pengvin_runtime::mods::start_programs(folder);
         }
         pengvin_win32::steam_overlay::keep_sockets_on_host();
-        // Must run before any thread starts: `unshare(CLONE_NEWUSER | CLONE_NEWNET)` needs a single thread.
-        pengvin_linux::net::isolate_loopback_only().map_err(anyhow::Error::msg).inspect_err(startup_error(StartupStep::Network))?;
+        // Must run before any thread starts.
+        let network = pengvin_linux::net::isolate_loopback_only().map_err(anyhow::Error::msg).inspect_err(startup_error(StartupStep::Network))?;
+        if network == pengvin_linux::net::NetworkIsolation::SocketsRefused {
+            tracing::info!("this host keeps programs from a network of their own; the title's network sockets are refused instead");
+        }
         // Timer slack and nice are set before any thread spawns so every thread inherits them.
         pengvin_hle::runtime::use_console_timers();
         if let Some(dir) = settings.dev.frame_work.as_ref() {
@@ -466,6 +469,9 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
             settings.dlss_files(pengvin_gpu::settings::settings().ngx.is_some()),
             settings.verified_xess().then(|| settings.paths.xess()),
         ).map_err(anyhow::Error::msg).inspect_err(startup_error(StartupStep::Upscaler))?;
+    }
+    if settings.raw_reflections() {
+        pengvin_gpu::external::raw::offer();
     }
     let fsr4 = if xess && !shared {
         pengvin_hle::modules::fidelityfx::xess::ask(&settings.paths.xess(), &settings.paths.fsr4(), display.upscaler_quality)
@@ -683,6 +689,10 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
         pengvin_game::watchdog::apply_asked(base, size);
         pengvin_game::weather::apply(base, size);
         pengvin_game::cull_area::apply(base, size);
+        if pengvin_gpu::external::raw::offered() {
+            let full = display.upscaler == Upscaler::Dlss && display.ray_reconstruction.active().is_some();
+            pengvin_game::raw_reflections::install(base, size, full, pengvin_gpu::external::raw::begin);
+        }
         pengvin_game::entity_components::install(base, size);
         pengvin_game::console_preset::apply(base, size, graphics.preset.key());
     }

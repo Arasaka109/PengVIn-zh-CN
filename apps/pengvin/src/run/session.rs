@@ -137,6 +137,11 @@ impl Session {
             }
             if !pending.is_empty() {
                 installing(&resolved, &pending, command, reporter, step).map_err(|failure| vec![failure])?;
+                if pending.contains(&Step::Mesa) {
+                    let moved = plan.notes.extract_if(.., |note| matches!(note, Note::Settings(_))).collect::<Vec<_>>();
+                    (resolved, plan) = resolve(step)?;
+                    plan.notes.extend(moved);
+                }
             }
             if optional && let Err(failure) = installing(&resolved, &[Step::RayRegeneration], command, reporter, step) {
                 if child::stopped() || matches!(failure, Failure::Config(_) | Failure::Locked(_)) {

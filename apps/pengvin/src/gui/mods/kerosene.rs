@@ -1,7 +1,9 @@
 //! Kerosene's own settings on the Mods page: its banner, its language and the keys that open its
 //! menu. They live in `settings.ini` in the folder the host gives Kerosene. An edit rewrites the
 //! one setting it changes, read the way Kerosene reads the file, and keeps every other byte.
-//! The names and rules are Kerosene's (mods/kerosene/upstream/src: i18n.cpp, settings.cpp, ui.cpp).
+//! The names and rules are Kerosene's (its port in the community mods, `kerosene/upstream/src`:
+//! i18n.cpp, settings.cpp, ui.cpp). The row is for any build that carries Kerosene's metadata,
+//! the community package and a `Kerosene.so` PengVIn built before Kerosene moved there.
 use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Read, Write};
@@ -17,7 +19,7 @@ use tempfile::NamedTempFile;
 use super::library::{self, Metadata};
 use super::{Activity, App, open, s, view};
 
-/// The `.pengvin.mod` metadata of the build `mods/kerosene` makes.
+/// The `.pengvin.mod` metadata a Kerosene build carries (the port's `port/kerosene.cpp`).
 const NAME: &str = "Kerosene";
 const AUTHOR: &str = "ACDevkit";
 const SETTINGS: &str = "settings.ini";

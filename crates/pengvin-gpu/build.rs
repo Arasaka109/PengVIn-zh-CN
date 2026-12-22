@@ -226,12 +226,18 @@ fn builtins() {
     let resolve = "src/rt_shadow_composite/resolve.comp";
     compile("unpack", resolve, &[], &["-DPLAIN"]);
     compile("resolve_pow2", resolve, &[], &["-DPOWER_OF_TWO_PITCHES"]);
+    println!("cargo:rerun-if-changed=src/external/reflection.glsl");
+    println!("cargo:rerun-if-changed=src/external/raw.comp");
+    for (name, glass, water) in [("raw_opaque", "0", "0"), ("raw_water", "0", "1"), ("raw_glass", "1", "0")] {
+        compile(name, "src/external/raw.comp", &[], &[&format!("-DGLASS={glass}"), &format!("-DWATER={water}")]);
+    }
     for (dir, name) in [
         ("rt_shadow_composite", "resolve"),
         ("rt_shadow_composite", "scan"),
         ("external", "e5b9"),
         ("external", "hit"),
         ("external", "materials"),
+        ("external", "layers"),
         ("d3d12x", "radiance"),
         ("d3d12x", "screen_look"),
     ] {

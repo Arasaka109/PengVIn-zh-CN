@@ -334,6 +334,30 @@ unsafe fn patch_functions_static(
     counts
 }
 
+/// Lower unsupported CLWB instructions in a known leaf without a PE unwind entry.
+/// Returns the number of replacements, zero on a CPU with CLWB. Call after any
+/// hooks that validate the original function. If decoding or patching fails,
+/// the illegal instruction handler remains the fallback.
+///
+/// # Safety
+/// `at..at + len` is one mapped function made of complete instructions.
+/// No thread may be running it yet.
+pub unsafe fn patch_leaf_clwb(at: usize, len: usize) -> usize {
+    if !detect_missing_features().clwb {
+        return 0;
+    }
+    let missing = MissingFeatures {
+        clwb: true,
+        ..Default::default()
+    };
+    // SAFETY: the caller supplies the exact bounds of the idle function.
+    let nops = unsafe { patch_functions_static(at, len, &[(0, len)], &[], missing, false) }.nops;
+    if nops == 0 {
+        tracing::warn!(at = format_args!("{at:#x}"), len, "patch_leaf_clwb: no CLWB replaced on a CPU without it; the illegal-instruction handler remains the fallback");
+    }
+    nops
+}
+
 /// Reads up to 16 code bytes at `at` through `pengvin_linux::fault::read`, falling back to the
 /// remainder of `at`'s 4 KiB page if `at + 16` crosses into an unmapped page.
 fn read_code(at: usize, out: &mut [u8; 16]) -> usize {

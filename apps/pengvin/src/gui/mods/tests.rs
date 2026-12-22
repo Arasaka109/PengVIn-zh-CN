@@ -219,7 +219,7 @@ fn a_mod_pengvin_builds_is_offered_in_the_listed_folder_until_it_is_there_then_s
         // Without a source, each says why and none can be switched on.
         app.mods.borrow_mut().source = Some(Err("No source here.".into()));
         app.fill_mods_now();
-        for key in ["/cheat-menu", "/villain-wear", "/spotify-radio", "/wasted-extender", "/radio-volume", "/kerosene"] {
+        for key in ["/cheat-menu", "/villain-wear", "/spotify-radio", "/wasted-extender", "/radio-volume"] {
             let offer = row(key).unwrap_or_else(|| panic!("{case}: no {key} row"));
             assert!(offer.offered && !offer.switchable && offer.problem == "No source here.", "{case}: {offer:?}");
         }
@@ -327,7 +327,7 @@ fn an_offer_can_be_switched_on_to_build_it_unless_this_program_says_why_not() {
 
     let offered = rows(Ok(None));
     let files: Vec<_> = offered.iter().map(|row| row.file.as_str()).collect();
-    assert_eq!(files, ["/cheat-menu", "/villain-wear", "/spotify-radio", "/wasted-extender", "/radio-volume", "/kerosene"]);
+    assert_eq!(files, ["/cheat-menu", "/villain-wear", "/spotify-radio", "/wasted-extender", "/radio-volume"]);
     // Nothing is wrong with one that only needs building: it says what switching it on means.
     assert!(offered.iter().all(|row| row.switchable && !row.enabled && row.problem.is_empty() && !row.note.is_empty()), "{offered:?}");
 
@@ -335,15 +335,14 @@ fn an_offer_can_be_switched_on_to_build_it_unless_this_program_says_why_not() {
     let refused = rows(Err(another_build.into()));
     assert!(refused.iter().all(|row| !row.switchable && row.problem == another_build && row.note.is_empty()), "{refused:?}");
 
-    // Each shows its own icon before it is built, whether or not it can be; Kerosene its banner's letter.
+    // Each shows its own icon before it is built, whether or not it can be.
     for row in offered.iter().chain(&refused) {
         assert!(row.icon.size().width > 0, "{}: no icon", row.file);
-        assert_eq!(row.wordmark, row.file == "/kerosene", "{}", row.file);
+        assert!(!row.wordmark, "{}", row.file);
     }
 
     // Each in the folder, switched off: offered no more.
     std::fs::create_dir_all(root.join("villain-wear")).unwrap();
-    std::fs::write(root.join("Kerosene.so.disabled"), b"").unwrap();
     let files: Vec<_> = rows(Ok(None)).into_iter().map(|row| row.file.to_string()).collect();
     assert_eq!(files, ["/cheat-menu", "/spotify-radio", "/wasted-extender", "/radio-volume"]);
 
@@ -644,7 +643,6 @@ fn villain_wears_package_row_reports_its_optional_assets_in_its_data_folder() {
     assert_eq!(wear.styles, pengvin_gui::StylePack::Missing);
     assert_eq!(wear.folder.as_str(), data.to_str().unwrap());
     assert_eq!(row(&menu_file).styles, pengvin_gui::StylePack::Unavailable);
-    assert_eq!(row("/kerosene").styles, pengvin_gui::StylePack::Unavailable);
 
     app.mods_ui().set_chosen(wear);
     app.show_readme(true);

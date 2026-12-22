@@ -1,5 +1,5 @@
 #pragma once
-#include "pipeline.hpp"
+#include "network.hpp"
 #include <algorithm>
 #include <cstring>
 #include <deque>
@@ -53,6 +53,7 @@ struct Resource {
     VkBuffer buffer{};
     VkImage image{};
     VkImageView view{};
+    Resource *wide{};
     Bytes upload;
     static constexpr VkImageSubresourceRange color{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
 
@@ -143,7 +144,12 @@ struct Copy {
     u64 srcOffset, dstOffset, size;
     void record(VkCommandBuffer cmd) const {
         if (dst->buffer) {
-            update(cmd, dst->buffer, dstOffset, src->upload.data() + srcOffset, size);
+            const auto *bytes = src->upload.data() + srcOffset;
+            update(cmd, dst->buffer, dstOffset, bytes, size);
+            if (dst->wide) {
+                const auto weights = widened(bytes);
+                update(cmd, dst->wide->buffer, 0, reinterpret_cast<const uint8_t *>(weights.data()), wideBytes);
+            }
         } else {
             update(cmd, src->buffer, 0, src->upload.data() + srcOffset, size);
             barrier(cmd);
@@ -157,6 +163,7 @@ struct Copy {
 
 struct Dispatch {
     const Pipeline *pass;
+    const Network *network;
     u32 x, y, z;
     std::array<Resource *, 32> resources{};
     std::array<u64, 2> constants{};
@@ -185,7 +192,7 @@ struct Commands {
                         descriptors.buffers[at] = {uniforms->buffer, offset,
                                                    std::min<u64>(4096, uniforms->desc.width - offset)};
                     } else if (r->buffer) {
-                        descriptors.buffers[at] = {r->buffer, 0, VK_WHOLE_SIZE};
+                        descriptors.buffers[at] = {b.wide ? r->wide->buffer : r->buffer, 0, VK_WHOLE_SIZE};
                     } else {
                         descriptors.images[at] = {VK_NULL_HANDLE, r->view, VK_IMAGE_LAYOUT_GENERAL};
                     }
@@ -196,7 +203,12 @@ struct Commands {
             else
                 passBarrier(cmd);
             descriptors.bind(cmd, push, *job.pass);
-            vkCmdDispatch(cmd, job.x, job.y, job.z);
+            if (const auto *network = job.network) {
+                const auto groups = network->groups(uniforms->upload.data() + job.constants[0]);
+                vkCmdDispatch(cmd, groups.x, groups.y, 1);
+            } else {
+                vkCmdDispatch(cmd, job.x, job.y, job.z);
+            }
         }
         barrier(cmd);
     }

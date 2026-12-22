@@ -158,6 +158,7 @@ struct Location {
 struct State {
     const Methods *methods;
     Pipeline pipeline;
+    Network network;
     State(const Methods *m, VkDevice d) : methods(m), pipeline(d) {}
 };
 struct ComputeDesc {
@@ -171,6 +172,7 @@ struct List {
     Device *device;
     Commands commands;
     Pipeline *pass{};
+    const Network *network{};
     Root *root{};
     Resource **tables[2]{};
     u64 constants[2]{};
@@ -187,6 +189,7 @@ struct Error {
 struct Device {
     const Methods *methods;
     VkDevice vk;
+    bool matrices;
     VkPhysicalDeviceMemoryProperties memory;
     PFN_vkCmdPushDescriptorSetKHR push;
     VkSampler sampler{};
@@ -199,7 +202,7 @@ struct Device {
     size_t initialized{};
     std::vector<VkImageMemoryBarrier> transitions;
 
-    Device(VkPhysicalDevice gpu, VkDevice vk);
+    Device(VkPhysicalDevice gpu, VkDevice vk, bool matrices);
     ~Device() { vkDestroySampler(vk, sampler, nullptr); }
     template <class F> u32 create(F body) noexcept {
         try {
@@ -301,11 +304,16 @@ inline Methods deviceMethods() {
     m.set(11, [] WIN(Device *d, const ComputeDesc *desc, const Guid *, State **out) {
         return d->create([&] {
             State &state = d->states.emplace_back(&object, d->vk);
+            if (const auto *found = d->matrices ? nullptr : layer(desc->code, desc->size)) {
+                state.network.init(state.pipeline, *found);
+                *out = &state;
+                return;
+            }
             Translation translator;
             u32 wave{};
-            auto spv = translator.compile(desc->code, desc->size, wave);
+            auto spv = translator.compile(desc->code, desc->size, wave, d->matrices);
             state.pipeline.bindings = std::move(translator.bindings);
-            state.pipeline.init(spv.data, spv.size, wave);
+            state.pipeline.init(spv.data(), spv.size() * sizeof(u32), wave);
             *out = &state;
         });
     });

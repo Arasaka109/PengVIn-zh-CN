@@ -35,6 +35,16 @@ pub(super) struct BrowserState {
     pub icons: HashMap<String, Image>,
 }
 
+/// What an install from the catalog does.
+#[derive(Clone, Copy)]
+enum Action {
+    Install(InstallMode),
+    /// Over the one in the folder, which keeps its switch.
+    Update,
+    /// In place of PengVIn's old build of Kerosene ([`mod_browser::migrate_old_kerosene`]).
+    MoveKerosene,
+}
+
 /// What a load's thread works from.
 pub(super) struct BrowserLoad {
     pub id: u64,
@@ -471,11 +481,20 @@ impl App {
 
     /// Installs the catalog entry `key` over the one in the folder, which keeps its switch.
     pub(super) fn browser_update(&self, key: &str) {
-        self.browser_install(key, None);
+        self.browser_run(key, Action::Update);
+    }
+
+    /// Installs the catalog entry `key`, Kerosene, in place of PengVIn's old build of it.
+    pub(super) fn browser_move_kerosene(&self, key: &str) {
+        self.browser_run(key, Action::MoveKerosene);
     }
 
     /// Installs the catalog entry `key` ([`CatalogMod::key`]) in `mode`, or, without one, updates it.
     pub(super) fn browser_install(&self, key: &str, mode: Option<InstallMode>) {
+        self.browser_run(key, mode.map_or(Action::Update, Action::Install));
+    }
+
+    fn browser_run(&self, key: &str, action: Action) {
         // While sources are fetched, an install would wait on the build lock behind them.
         let ui = self.mods_ui();
         if !self.app().get_free() || ui.get_browser_loading() {
@@ -499,9 +518,10 @@ impl App {
             false,
             move || {
                 let progress = |msg: String| post(move |app| app.mods_ui().set_browser_status(s(msg)));
-                match mode {
-                    Some(mode) => mod_browser::install_mod(&snapshot, &target_key, &root, mode, progress),
-                    None => mod_browser::update_mod(&snapshot, &target_key, &root, progress),
+                match action {
+                    Action::Install(mode) => mod_browser::install_mod(&snapshot, &target_key, &root, mode, progress),
+                    Action::Update => mod_browser::update_mod(&snapshot, &target_key, &root, progress),
+                    Action::MoveKerosene => mod_browser::migrate_old_kerosene(&snapshot, &target_key, &root, progress),
                 }
                 .map_err(|why| format!("{why:#}"))
             },
@@ -512,7 +532,7 @@ impl App {
                 ui.set_browser_status(s(""));
                 match result {
                     Ok(names) => {
-                        let done = if mode.is_some() { "Installed" } else { "Updated" };
+                        let done = if matches!(action, Action::Install(_)) { "Installed" } else { "Updated" };
                         app.app().set_success(s(format!("{done} {}.", names.join(", "))));
                         app.fill_mods(None);
                     }

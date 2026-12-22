@@ -184,7 +184,7 @@ pub fn serve(offline: bool) -> ! {
     if offline && crate::net::isolate_loopback_only().is_err() {
         std::process::exit(1);
     }
-    let online = crate::net::is_loopback_only().is_ok_and(|only| !only);
+    let online = crate::net::is_isolated().is_ok_and(|isolated| !isolated);
     let mut running: Vec<Child> = Vec::new();
     let mut request = vec![0u8; MOST_ARGUMENTS + 1];
     loop {

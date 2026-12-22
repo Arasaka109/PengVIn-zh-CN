@@ -487,6 +487,9 @@ fn stamp(game: &GameDir, driver: &Driver, gpus: &[Gpu], settings: &Settings, dec
     if let Some(sun) = crate::shadows::Preset::from_graphics(&settings.graphics).shader_key() {
         field(&sun);
     }
+    if settings.raw_reflections() {
+        field(b"raw_reflections");
+    }
     let shaders = settings.display.fast_shaders;
     if shaders != FastShaders::Set(false)
         && let Some(hash) = pengvin_gpu::d3d12x::precompile::native_shader_hash(shaders == FastShaders::Auto)
@@ -580,10 +583,14 @@ impl Plan {
         if !lacking.is_empty() {
             notes.push(Note::files(&game, &lacking));
         }
-        if driver.icd.as_deref() == Some(settings.paths.radv_icd().as_path())
-            && let Some(note) = crate::setup::mesa::stale(settings)
-        {
-            notes.push(Note::Mesa(note));
+        if driver.icd.as_deref() == Some(settings.paths.radv_icd().as_path()) {
+            use crate::setup::{Step, mesa};
+            if let mesa::Installed::Broken { library } = mesa::Mesa::of(settings).installed() {
+                let title = Step::Mesa.title();
+                notes.push(Note::Graphics(Step::Mesa, format!("{title} needs {library}, which is gone from this system, and will be built again before launch")));
+            } else if let Some(note) = mesa::stale(settings) {
+                notes.push(Note::Mesa(note));
+            }
         }
         for step in crate::setup::pending(settings) {
             notes.push(Note::Graphics(step, format!("{} will be installed before launch", step.title())));

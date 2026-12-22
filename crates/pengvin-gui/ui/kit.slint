@@ -128,7 +128,8 @@ export global Ink {
     // Off for offscreen captures, so every frame shows a settled state.
     in-out property <bool> motion: true;
     // The window's corners: round while it floats, square when it fills the screen. The window sets it.
-    in-out property <length> window-radius: 20px;
+    in-out property <bool> window-maximized;
+    out property <length> window-radius: root.window-maximized ? 0px : 20px;
     // Active popup tracking so dropdown triggers keep their hover fill while open without getting stuck.
     in-out property <int> active-popup: 0;
     // The window's size, for popups that cover it.

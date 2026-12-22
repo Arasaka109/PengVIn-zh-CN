@@ -1,5 +1,6 @@
 pub mod controller;
 pub mod navigation;
+pub mod window;
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;

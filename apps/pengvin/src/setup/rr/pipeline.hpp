@@ -1,6 +1,7 @@
 #pragma once
 #include <vulkan/vulkan.h>
 #include "dxil_spirv_c.h"
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <stdexcept>
@@ -21,12 +22,14 @@ struct Binding {
     u32 index;
     u32 count{1};
     u32 first{};
+    bool wide{};
 };
 
 struct Translation {
     dxil_spv_parsed_blob blob{};
     dxil_spv_converter converter{};
     std::vector<Binding> bindings;
+    static constexpr u32 cooperativeMatrix = 4456;
 
     u32 descriptors{};
 
@@ -71,7 +74,7 @@ struct Translation {
         return true;
     }
 
-    dxil_spv_compiled_spirv compile(const void *data, size_t size, u32 &wave) {
+    std::vector<u32> compile(const void *data, size_t size, u32 &wave, bool matrices) {
         verify(dxil_spv_parse_dxil_blob(data, size, &blob));
         verify(dxil_spv_create_converter(blob, &converter));
         bindings.reserve(32);
@@ -108,13 +111,18 @@ struct Translation {
         option(dxil_spv_option_ssbo_alignment{{DXIL_SPV_OPTION_SSBO_ALIGNMENT}, 8});
         option(dxil_spv_option_subgroup_properties{{DXIL_SPV_OPTION_SUBGROUP_PROPERTIES}, 32, 64});
         option(dxil_spv_option_compute_shader_derivatives{{DXIL_SPV_OPTION_COMPUTE_SHADER_DERIVATIVES}, false, true});
-        option(dxil_spv_option_float8_support{{DXIL_SPV_OPTION_FLOAT8_SUPPORT}, true, false});
+        option(dxil_spv_option_float8_support{{DXIL_SPV_OPTION_FLOAT8_SUPPORT}, matrices, false});
         option(dxil_spv_option_vulkan_memory_model{{DXIL_SPV_OPTION_VULKAN_MEMORY_MODEL}, true});
         verify(dxil_spv_converter_run(converter));
         dxil_spv_compiled_spirv result{};
         verify(dxil_spv_converter_get_compiled_spirv(converter, &result));
         verify(dxil_spv_converter_get_compute_required_wave_size(converter, &wave));
-        return result;
+        const auto *words = static_cast<const u32 *>(result.data);
+        const size_t count = result.size / sizeof(u32);
+        if (!matrices)
+            for (size_t at = 5; at < count; at += std::max(words[at] >> 16, 1u))
+                if ((words[at] & 0xffff) == cooperativeMatrix) throw std::runtime_error("Unknown denoiser layer");
+        return {words, words + count};
     }
 };
 
@@ -133,7 +141,8 @@ struct Pipeline {
         vkDestroyDescriptorSetLayout(device, set, nullptr);
     }
 
-    void init(const void *code, size_t bytes, u32 wave, u32 pushBytes = 0) {
+    void init(const void *code, size_t bytes, u32 wave, u32 pushBytes = 0,
+              const VkSpecializationInfo *constants = nullptr) {
         std::vector<VkDescriptorSetLayoutBinding> slots;
         u32 offset = 0;
         for (auto &b : bindings) {
@@ -164,11 +173,11 @@ struct Pipeline {
         create.layout = layout;
         create.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
                         wave ? &subgroup : nullptr,
-                        0,
+                        constants ? u32(VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT) : 0,
                         VK_SHADER_STAGE_COMPUTE_BIT,
                         module,
                         "main",
-                        nullptr};
+                        constants};
         auto status = vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &create, nullptr, &pipeline);
         vkDestroyShaderModule(device, module, nullptr);
         check(status, "compute pipeline");

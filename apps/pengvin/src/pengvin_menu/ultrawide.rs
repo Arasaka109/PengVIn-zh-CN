@@ -5,6 +5,7 @@ use super::gpu_caps;
 use super::hook::{hook_inline_n, hook_vtable_slot, read32, read64};
 use super::sys;
 use pengvin_hle::modules::fidelityfx;
+use pengvin_game::raw_reflections;
 use pengvin_game::resolution::{self, Fsr4Preset, Scaling, Upscaler};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
@@ -217,8 +218,13 @@ fn remember(backend: i32, quality: i32) {
 /// Whether the title can switch to `picked` at `quality` while it runs. Every upscaler is rebuilt by the title's
 /// reset, but FSR needs AMD's DLL served from boot, and an ultrawide boot that sized its pools for a scaled FSR
 /// render (`small_pool`) has no room for a full-size one: Off, the title's own (it allocates 1.0x targets) or
-/// FSR's Native AA.
-pub fn upscaler_swaps_live(fsr_served: bool, small_pool: bool, picked: i32, quality: i32) -> bool {
+/// FSR's Native AA. A saved render scale overrides only the built-in upscaler's quality.
+fn upscaler_swaps_live(
+    fsr_served: bool, small_pool: bool, picked: i32, quality: i32, render_scale: Option<resolution::RenderScale>,
+) -> bool {
+    if gpu_caps::upscaler(picked) == Upscaler::Title && render_scale.is_some() {
+        return false;
+    }
     let fsr = external(picked);
     (fsr_served || !fsr) && (!small_pool || (fsr && quality != 0))
 }
@@ -289,11 +295,9 @@ pub fn picked_upscaler_swaps_live(picked: i32, quality: i32) -> bool {
     }
     let small_pool = !st.native_pool && (st.use_vi_ultrawide || !fits(boot.capacity, output, choice(Upscaler::Off as i32, 0)));
     GAME_BASE.load(Ordering::Relaxed) != 0
-        // A `display.render_scale` the user gave wins over the menu (not the 1.0 the loader takes for Off), and a
-        // mismatched OWN_SCALE left it at 0.
+        // A mismatched OWN_SCALE prevents a live switch.
         && boot.scaling.own.is_some()
-        && settings.display.render_scale.is_none()
-        && upscaler_swaps_live(pengvin_hle::modules::fidelityfx::serving(), small_pool, picked, quality)
+        && upscaler_swaps_live(fidelityfx::serving(), small_pool, picked, quality, settings.display.render_scale)
 }
 
 /// Switches the running title to the menu's upscaler when it can (`picked_upscaler_swaps_live`). The title's reset
@@ -313,13 +317,15 @@ fn sync_upscaler_scale() {
         super::log(&format!("ultrawide: upscaler {} chosen; it applies on next launch", names()));
         return;
     }
-    if fidelityfx::switching() && external(picked) && running_upscaler().is_some_and(|(backend, _)| external(backend)) {
+    let full = gpu_caps::upscaler(picked) == Upscaler::Dlss && config::dlss_selection().1.active().is_some();
+    let regrid = raw_reflections::full_grid().is_some_and(|grid| grid != full);
+    if !regrid && fidelityfx::switching() && external(picked) && running_upscaler().is_some_and(|(backend, _)| external(backend)) {
         UPSCALER_ASKED.store(false, Ordering::Release);
         REFRESH_PENDING.store(true, Ordering::Release);
         return;
     }
     REFRESH_PENDING.store(false, Ordering::Release);
-    if running_upscaler() == Some((picked, quality)) {
+    if !regrid && running_upscaler() == Some((picked, quality)) {
         return;
     }
     let base = GAME_BASE.load(Ordering::Relaxed);
@@ -336,6 +342,9 @@ fn sync_upscaler_scale() {
     if !unsafe { resolution::apply_live_upscaler(base, fsr, scale) } {
         super::log(&format!("ultrawide: upscaler {} not switched live: the title's bytes refused it", names()));
         return;
+    }
+    if regrid {
+        raw_reflections::set_grid(full);
     }
     if let Some(preset) = fsr {
         fidelityfx::switch(gpu_caps::upscaler(picked), preset, config::dlss_selection());
@@ -646,9 +655,20 @@ mod tests {
             (true, true, B::Title, 4, false),
         ];
         for (served, small, picked, quality, live) in cases {
-            assert_eq!(upscaler_swaps_live(served, small, picked as i32, quality), live, "served={served} small={small} {picked:?} q{quality}");
+            assert_eq!(upscaler_swaps_live(served, small, picked as i32, quality, None), live, "served={served} small={small} {picked:?} q{quality}");
         }
         assert_eq!(super::super::shared::quality_of(0), pengvin_game::resolution::Fsr4Preset::NativeAA, "quality 0 is the full-size one");
+    }
+
+    #[test]
+    fn a_saved_render_scale_overrides_only_the_builtin_upscalers_quality() {
+        for value in [0.75, 1.0] {
+            let scale = Some(resolution::RenderScale::new(value).unwrap());
+            for picked in Upscaler::ALL {
+                let live = upscaler_swaps_live(true, false, picked as i32, 2, scale);
+                assert_eq!(live, picked != Upscaler::Title, "{picked:?} at {value}");
+            }
+        }
     }
 
     #[test]

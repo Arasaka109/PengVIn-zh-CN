@@ -482,6 +482,7 @@ mod tests {
             long_sun_depth: false,
             tree_fade: false,
             child_fade: false,
+            raw_reflections: false,
             float_mode: 0xc3,
             entry_point: "entry".to_string(),
             strip_custom_ext_for_validation: true,

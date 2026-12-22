@@ -7,7 +7,7 @@ use pengvin_gui::ModEntry;
 
 use super::icon::{self, Icon};
 use super::s;
-use crate::mod_builds::{self, Form, Source, Spec};
+use crate::mod_builds::{self, Source, Spec};
 
 /// Names an offer's row: no file the loader lists starts with `/`.
 fn key(spec: &Spec) -> String {
@@ -96,7 +96,6 @@ impl Offer {
             note: s(if buildable { SWITCH_ON_TO_BUILD } else { "" }),
             problem: s(self.refused.unwrap_or_default()),
             icon: Icon::built_in(self.spec.icon).image(),
-            wordmark: matches!(self.spec.form, Form::Kerosene),
             initial: s(icon::initial(self.spec.name)),
             tint: icon::tint(self.spec.name),
             enabled: false,

@@ -27,6 +27,7 @@ impl Interface {
 pub enum NetworkIsolation {
     AlreadyIsolated,
     EnteredNamespace,
+    SocketsRefused,
 }
 
 pub fn interfaces() -> Result<Vec<Interface>, String> {
@@ -84,6 +85,10 @@ pub fn is_loopback_only() -> Result<bool, String> {
     Ok(interfaces_are_loopback_only(&interfaces()?))
 }
 
+pub fn is_isolated() -> Result<bool, String> {
+    Ok(sys::ip_sockets_refused() || is_loopback_only()?)
+}
+
 pub fn loopback_is_up() -> Result<bool, String> {
     Ok(loopback_interface_is_up(&interfaces()?))
 }
@@ -106,6 +111,9 @@ pub fn bring_loopback_up() -> Result<(), String> {
 }
 
 pub fn isolate_loopback_only() -> Result<NetworkIsolation, String> {
+    if sys::ip_sockets_refused() {
+        return Ok(NetworkIsolation::AlreadyIsolated);
+    }
     let ifaces = interfaces()?;
     if interfaces_are_loopback_only(&ifaces) {
         if !loopback_interface_is_up(&ifaces) {
@@ -115,19 +123,30 @@ pub fn isolate_loopback_only() -> Result<NetworkIsolation, String> {
         return Ok(NetworkIsolation::AlreadyIsolated);
     }
 
+    let threads = std::fs::read_dir("/proc/self/task")
+        .map_err(|err| format!("reading /proc/self/task failed: {err}"))?
+        .count();
+    if threads != 1 {
+        return Err(format!("the network can only be cut before other threads start, and {threads} run"));
+    }
+    let namespace_usable =
+        sys::succeeds_in_child(|| enter_namespace().is_ok()).map_err(|err| format!("trying a network namespace failed: {err}"))?;
+    if namespace_usable {
+        enter_namespace()?;
+        return Ok(NetworkIsolation::EnteredNamespace);
+    }
+    sys::refuse_ip_sockets().map_err(|err| format!("refusing network sockets failed: {err}"))?;
+    if !sys::ip_sockets_refused() {
+        return Err("network sockets still open after being refused".into());
+    }
+    Ok(NetworkIsolation::SocketsRefused)
+}
+
+fn enter_namespace() -> Result<(), String> {
     let euid = sys::euid();
     let egid = sys::egid();
 
-    if let Err(err) = sys::unshare_user_net() {
-        let hint = match err.raw_os_error() {
-            Some(libc::EINVAL) => " (process is already multi-threaded; isolate before spawning threads or launch via unshare -rnm)",
-            Some(libc::EPERM | libc::EACCES) => " (unprivileged user namespaces are restricted on this host; launch via unshare -rnm)",
-            _ => "",
-        };
-        return Err(format!(
-            "unshare(CLONE_NEWUSER | CLONE_NEWNET) failed: {err}{hint}"
-        ));
-    }
+    sys::unshare_user_net().map_err(|err| format!("unshare(CLONE_NEWUSER | CLONE_NEWNET) failed: {err}"))?;
 
     // Kernel requires writing "deny" to setgroups before unprivileged gid_map updates.
     if let Err(err) = std::fs::write("/proc/self/setgroups", "deny\n")
@@ -141,8 +160,7 @@ pub fn isolate_loopback_only() -> Result<NetworkIsolation, String> {
         .map_err(|err| format!("writing /proc/self/gid_map failed: {err}"))?;
 
     bring_loopback_up()?;
-    verify_isolated()?;
-    Ok(NetworkIsolation::EnteredNamespace)
+    verify_isolated()
 }
 
 fn verify_isolated() -> Result<(), String> {

@@ -20,6 +20,7 @@ mod seh;
 pub use seh::dispatch::{caller, title_callers};
 mod iat_resolver;
 
+pub use console_insn::patch_leaf_clwb;
 pub use prepare::{PrepareError, PreparedImage, prepare};
 pub use resolve::{ImportResolver, Provenance, Resolution};
 pub use native_loader::{

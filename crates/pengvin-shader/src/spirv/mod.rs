@@ -22,8 +22,10 @@ mod image;
 mod image_indexed;
 pub mod indexed_abi;
 mod lower;
+mod raw_reflections;
 mod tree;
 mod tree_child;
+pub use raw_reflections::{FRAME_WORD as RAW_REFLECTION_FRAME, varies as raw_reflection_program};
 pub use tree_child::{CHILD_CULL, CHILD_HASH, CHILD_PROBES, CHILD_SLOTS, child_cull};
 pub use tree::{PACKED_PROBES, PACKED_SLOTS, TREE_CULL, TREE_FADE_WORD, tree_cull};
 pub mod family;
@@ -472,6 +474,7 @@ pub struct StageInputs {
     pub table_cbvs: Vec<crate::native::UsedResource>,
     pub pixel_offsets: Option<PixelOffsets>,
     pub mesh_offset: Option<MeshOffset>,
+    pub raw_reflections: bool,
 }
 
 impl StageInputs {
@@ -567,6 +570,7 @@ impl StageInputs {
             table_cbvs: self.table_cbvs.into(),
             pixel_offsets: self.pixel_offsets,
             mesh_offset: self.mesh_offset,
+            raw_reflections: self.raw_reflections,
             ..ShaderOptions::default()
         }
     }
@@ -581,6 +585,7 @@ pub struct ShaderOptions {
     /// Blend the packed tree billboard at its near edge when mesh range is extended.
     pub tree_fade: bool,
     pub child_fade: bool,
+    pub raw_reflections: bool,
     pub stage: ShaderStage,
     pub target: Target,
     pub wave64: bool,
@@ -709,6 +714,7 @@ impl std::hash::Hash for ShaderOptions {
             long_sun_depth,
             tree_fade,
             child_fade,
+            raw_reflections,
         } = self;
         if let Some(offsets) = pixel_offsets {
             state.write(b"pengvin-pixel-offsets-v1");
@@ -717,6 +723,9 @@ impl std::hash::Hash for ShaderOptions {
         if let Some(offset) = mesh_offset {
             state.write(b"pengvin-mesh-offset-v1");
             std::hash::Hash::hash(offset, state);
+        }
+        if *raw_reflections {
+            state.write(b"raw-reflections-v1");
         }
         if *child_fade {
             state.write(b"tree-linked-child-endpoints-v2");
@@ -893,6 +902,7 @@ impl Default for ShaderOptions {
             long_sun_depth: false,
             tree_fade: false,
             child_fade: false,
+            raw_reflections: false,
             stage: ShaderStage::Compute,
             target: Target::default(),
             wave64: true,

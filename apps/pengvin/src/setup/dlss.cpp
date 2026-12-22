@@ -15,7 +15,12 @@ struct Frame {
     float view[16], projection[16];
     D4rMImage material[3];
 };
+struct FrameV2 {
+    Frame v1;
+    D4rMImage specularHitDistance;
+};
 static_assert(sizeof(Frame) == 464);
+static_assert(sizeof(FrameV2) == 504);
 
 struct Context {
     std::unique_ptr<EModel> cnn;
@@ -85,7 +90,7 @@ extern "C" const char *pengvin_dlss_create_v1(VkPhysicalDevice gpu, VkDevice dev
     });
 }
 
-extern "C" const char *pengvin_dlss_record_v1(Context *ctx, VkCommandBuffer cmd, const Frame *input) {
+static const char *record(Context *ctx, VkCommandBuffer cmd, const Frame *input, const D4rMImage *hitDistance) {
     return run([&] {
         const auto &src = input->base;
         if (ctx->sr3) {
@@ -116,10 +121,21 @@ extern "C" const char *pengvin_dlss_record_v1(Context *ctx, VkCommandBuffer cmd,
             s.hardwareDepth = true;
             std::copy_n(input->view, 16, s.worldToView);
             std::copy_n(input->projection, 16, s.viewToClip);
+            if (hitDistance && hitDistance->image)
+                frame.specularHitDistance = image(*hitDistance);
             ctx->guides->prepare(cmd, input->material, frame);
             ctx->rr->record(cmd, frame);
         }
     });
+}
+
+extern "C" const char *pengvin_dlss_record_v1(Context *ctx, VkCommandBuffer cmd, const Frame *input) {
+    return record(ctx, cmd, input, nullptr);
+}
+
+// v2 adds the reflections' hit distance; without an image it is left out.
+extern "C" const char *pengvin_dlss_record_v2(Context *ctx, VkCommandBuffer cmd, const FrameV2 *input) {
+    return record(ctx, cmd, &input->v1, &input->specularHitDistance);
 }
 
 extern "C" void pengvin_dlss_destroy_v1(Context *ctx) { delete ctx; }

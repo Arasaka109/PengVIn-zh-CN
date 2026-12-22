@@ -444,6 +444,13 @@ pub(crate) unsafe fn install(base: usize, w: &TitleWrites) -> anyhow::Result<()>
     let sites = w.sites().map(|(name, site)| (name, base + site.site(), site));
     // SAFETY: the checked retail sites (`pengvin_game::hooks` documents each), not running.
     unsafe { place_all(&sites) }?;
+    // This leaf has no .pdata entry. The hook table checks the whole function
+    // before place_all replaces its opening LEA with the observer call.
+    let site = w.explicit_writeback;
+    // SAFETY: the table covers the complete leaf and no title thread runs yet.
+    if unsafe { pengvin_loader::patch_leaf_clwb(base + site.rva, site.code.len()) } != 0 {
+        tracing::info!("lowered the explicit writeback leaf for a CPU without CLWB");
+    }
     tracing::info!(
         "title writes: the explicit writeback, three record stores, three cracked-glass vertex builds, \
          the CPU map unmap and two software stream decoders tell the card copy"
@@ -849,18 +856,32 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "hardware: runs the retail writeback's clwb, which Skylake clients and Zen 1 lack"]
-    fn the_explicit_writeback_tells_its_range_and_still_writes_it_back() {
+    fn the_explicit_writeback_tells_its_range_and_keeps_native_clwb_when_supported() {
         let w = sites().explicit_writeback;
         let page = hooked(w.code, 0, &w, 0);
+        // SAFETY: the whole idle retail leaf, with the same observer as in play.
+        let patched = unsafe { pengvin_loader::patch_leaf_clwb(page, w.code.len()) };
+        let native = std::arch::x86_64::__cpuid(0).eax >= 7
+            && std::arch::x86_64::__cpuid_count(7, 0).ebx & (1 << 24) != 0;
+        assert_eq!(patched, usize::from(!native));
+        let mut expected = w.code.to_vec();
+        if !native {
+            expected[0x10..0x14].fill(0x90); // Only CLWB, leaving the loop intact.
+        }
+        // SAFETY: the hooked page still holds the whole readable leaf.
+        let code = unsafe { std::slice::from_raw_parts(page as *const u8, w.code.len()) };
+        assert_eq!(code[w.len..], expected[w.len..]);
+
         // SAFETY: the retail leaf `fn(address, bytes)`, which returns the last byte's address.
         let f: extern "win64" fn(*const u8, usize) -> usize = unsafe { std::mem::transmute(page) };
         let buf = [0u8; 300];
         let at = buf.as_ptr();
         assert_eq!(f(at, 200), at as usize + 199, "the replayed lea's inclusive end");
         assert_eq!(told(), [(at as usize, 200)]);
+        assert_eq!(WRITEBACKS.take(), [(at as u64, 200)]);
         assert_eq!(f(at, 0), at as usize - 1);
         assert_eq!(told(), [], "a count of zero tells nothing");
+        assert!(WRITEBACKS.take().is_empty());
     }
 
     #[test]

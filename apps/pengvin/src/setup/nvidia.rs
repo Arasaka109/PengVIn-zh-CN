@@ -2,7 +2,7 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
-use pengvin_gpu::external::dlss::{Active, ENGINE, Files, LEGACY, engine_path};
+use pengvin_gpu::external::dlss::{Active, Arithmetic, ENGINE, Files, LEGACY, engine_path};
 use pengvin_gpu::vk::dlssg::{self, NVML};
 use pengvin_gpu::vk::host::MenuFacts;
 use pengvin_gpu::vk::ngx;
@@ -13,7 +13,7 @@ use crate::run::driver::{Gpu, gpus};
 use crate::run::failure::{At, Failure};
 use crate::run::{Reporter, child};
 
-const D4R: &str = "https://codeload.github.com/countervolts/d4r/tar.gz/251130e35b25ab23ca7c306470b0bc10dc3ab2b3";
+const D4R: &str = "https://codeload.github.com/countervolts/d4r/tar.gz/c55fb50ff5c85736693b2010c79c94457baac3f7";
 const KIT: &str = "https://github.com/countervolts/d4r/releases/download/v0.2.0/d4r-0.2.0-linux.zip";
 const PROTON: &str =
     "https://github.com/GloriousEggroll/proton-ge-custom/releases/download/GE-Proton11-3/GE-Proton11-3.tar.gz";
@@ -143,18 +143,20 @@ fn model(dir: &Path, preset: Active) -> bool {
             };
             text.starts_with(&format!("{version}\npreset {}\n", preset as u8 % 100))
                 && (!preset.ray()
-                    || text.lines().any(|s| s == "arithmetic gfx11")
-                        == dir
-                            .file_name()
-                            .is_some_and(|n| n.as_encoded_bytes().ends_with(b"-gfx11")))
+                    || text
+                        .lines()
+                        .find_map(|line| line.strip_prefix("arithmetic "))
+                        .map_or_else(|| preset.folder().to_owned(), |kind| format!("{}-{kind}", preset.folder()))
+                        .as_str()
+                        == dir.file_name().unwrap_or_default())
                 && validated(dir, &json("files.sha256.json"), required)
         }
     }
 }
 
-fn models(dir: &Path, preset: Active) -> bool {
+fn models(dir: &Path, preset: Active, cards: &[Arithmetic]) -> bool {
     preset
-        .variants()
+        .variants(cards)
         .iter()
         .all(|name| model(&dir.join(name), preset))
 }
@@ -170,7 +172,7 @@ pub(super) fn installed_models(files: &Files) -> Vec<Active> {
     let valid = receipt_matches(dir);
     Active::ALL.into_iter().rev().filter(|&p| {
         native.as_ref().is_some_and(|libs| files.native_hint(p).is_some() && (!p.ray() || libs.reconstruction))
-            || (valid && engine(dir, p) && models(dir, p))
+            || (valid && files.supports(p) && engine(dir, p) && models(dir, p, &files.arithmetic))
     }).collect()
 }
 
@@ -194,7 +196,7 @@ pub fn dlss_ready(files: &Files) -> bool {
     }
     let dir = files.folder();
     files.requested().all(|p| {
-        files.native_hint(p).is_some() || (engine(dir, p) && models(dir, p) && receipt_matches(dir))
+        files.native_hint(p).is_some() || (engine(dir, p) && models(dir, p, &files.arithmetic) && receipt_matches(dir))
     })
 }
 
@@ -203,22 +205,22 @@ pub fn dlss_ready(files: &Files) -> bool {
 const D4R_STAMP: &str = ".pengvin-d4r";
 
 fn d4r_stamp() -> String {
-    tool::sha256(format!("{D4R}\n{KIT}").as_bytes())
+    tool::sha256(format!("{D4R}\n{KIT}\n{}", include_str!("dlss.cpp")).as_bytes())
 }
 
 fn current_build(dir: &Path) -> bool {
     fs::read_to_string(dir.join(D4R_STAMP)).is_ok_and(|saved| saved == d4r_stamp())
 }
 
-fn current_variants(dir: &Path, preset: Active) -> bool {
-    preset.variants().iter().all(|name| current_build(&dir.join(name)))
+fn current_variants(dir: &Path, preset: Active, cards: &[Arithmetic]) -> bool {
+    preset.variants(cards).iter().all(|name| current_build(&dir.join(name)))
 }
 
 pub(super) fn dlss_current(files: &Files) -> bool {
     let dir = files.folder();
     dlss_ready(files) && (files.native_only() || (current_build(dir)
         && binary(&dir.join(ENGINE))
-        && files.requested().all(|p| files.native_hint(p).is_some() || current_variants(dir, p))))
+        && files.requested().all(|p| files.native_hint(p).is_some() || current_variants(dir, p, &files.arithmetic))))
 }
 
 pub fn cache(dir: &Path) -> PathBuf {
@@ -481,6 +483,18 @@ fn build_models(
     }
     reporter.installing("Preparing the DLSS model…");
     let model_tools = src.join("packaging/model_tools.py");
+    let stubs = work.join("stubs");
+    let stubbed = !matches!(preset, Active::E | Active::F);
+    if stubbed {
+        run(
+            Command::new("python3")
+                .arg(&model_tools)
+                .arg("stub-ptx")
+                .arg(work.join("d4r/nvngx_dlss.dll"))
+                .arg(&stubs),
+            reporter,
+        )?;
+    }
     let windows = |path: &Path| format!("Z:{}", path.to_string_lossy().replace('/', "\\"));
     let steam = proton
         .ancestors()
@@ -521,7 +535,8 @@ fn build_models(
             .env("D4R_CUDA_TRACE", windows(&capture.join("cuda.log")))
             .env("D4R_CUDA_VERBOSE", "1")
             .env("D4R_CUDA_REPLAY_DUMP_DIR", capture.join("replay"))
-            .env("D4R_CUDA_REPLAY_DUMP_LIMIT", "60"),
+            .env("D4R_CUDA_REPLAY_DUMP_LIMIT", "60")
+            .envs(stubbed.then_some(("D4R_CUDA_REPLACE_DIR", &stubs))),
         reporter,
     )?;
     run(
@@ -529,7 +544,8 @@ fn build_models(
             .arg(&model_tools)
             .arg("capture")
             .arg(&capture)
-            .arg(if preset.pwin() { "k" } else { preset.folder() }),
+            .arg(if preset.pwin() { "k" } else { preset.folder() })
+            .args(stubbed.then_some("--stubbed")),
         reporter,
     )?;
     let path = std::env::var_os("PATH").unwrap_or_default();
@@ -556,7 +572,7 @@ fn build_models(
             reporter,
         )?;
     }
-    for name in preset.variants() {
+    for name in preset.variants(&[]) {
         let mut compile = match preset {
             Active::E | Active::F => {
                 let mut cmd = script("compile_sr_e.py");
@@ -603,10 +619,25 @@ fn manifest(src: &Path, dir: &Path, reporter: &Reporter) -> Result<(), Failure> 
     )
 }
 
+fn ray_options(preset: Active, card: Arithmetic) -> &'static [(&'static str, &'static str)] {
+    match (preset, card) {
+        (_, Arithmetic::Fp8) => &[("D4R_RR_GFX11", "0")],
+        (Active::RayF, Arithmetic::Half) => &[("D4R_RR_GFX11", "1"), ("D4R_RR_ULTRA", "1")],
+        (_, Arithmetic::Half) => &[("D4R_RR_GFX11", "1")],
+        (_, Arithmetic::Dot2) => &[
+            ("D4R_RR_GFX10", "1"),
+            ("D4R_RR_GFX10_INT8", "1"),
+            ("D4R_RR_G10_QK16", "enc0 dec0_0 dec0_1"),
+            ("D4R_RR_G10_ACC16", "enc3 enc4 enc5 dec4_0 dec4_1 dec3_0 dec3_1"),
+        ],
+    }
+}
+
 fn build_ray(
     work: &Path,
     stage: &Path,
     preset: Active,
+    cards: &[Arithmetic],
     reporter: &Reporter,
 ) -> Result<(), Failure> {
     let (revision, digest) = if preset.legacy_ray() {
@@ -640,7 +671,8 @@ fn build_ray(
         )?;
     }
     reporter.installing("Building DLSS Ray Reconstruction…");
-    for name in preset.variants() {
+    for &card in cards.iter().filter(|&&card| preset.runs_on(card)) {
+        let name = preset.variant(card);
         let out = work.join(&name);
         let mut cmd = if preset == Active::RayF {
             let mut cmd = Command::new("python3");
@@ -660,13 +692,7 @@ fn build_ray(
                 .arg(&out);
             cmd
         };
-        run(
-            cmd.env(
-                "D4R_RR_GFX11",
-                if name.ends_with("-gfx11") { "1" } else { "0" },
-            ),
-            reporter,
-        )?;
+        run(cmd.envs(ray_options(preset, card).iter().copied()), reporter)?;
         let dest = stage.join(name);
         fs::create_dir(&dest).at(dest.display())?;
         for item in fs::read_dir(&out).at(out.display())? {
@@ -793,7 +819,8 @@ pub fn dlss(files: &Files, reporter: &Reporter) -> Result<(), Failure> {
     }
     tool::require("DLSS", BUILD)?;
     let needed: Vec<_> = files.requested().filter(|&p| {
-        files.native_hint(p).is_none() && (!current_variants(dir, p) || !models(dir, p))
+        files.native_hint(p).is_none()
+            && (!current_variants(dir, p, &files.arithmetic) || !models(dir, p, &files.arithmetic))
     }).collect();
     if !needed.is_empty() {
         requirements(needed.iter().any(|p| !p.ray()))?;
@@ -806,7 +833,7 @@ pub fn dlss(files: &Files, reporter: &Reporter) -> Result<(), Failure> {
     let src = unpack(
         &work,
         D4R,
-        "9924a3f4eaaa1a296a30db7a069d336424ff7558aab309e97898e51509327257",
+        "ff74dc1cdbef47de31ae73e2d36143dcf9a098492e6e735bee3cf2b04ce78b2d",
         "source",
         reporter,
     )?;
@@ -818,17 +845,17 @@ pub fn dlss(files: &Files, reporter: &Reporter) -> Result<(), Failure> {
     fs::write(stage.join(D4R_STAMP), &stamp).at(stage.display())?;
     for preset in needed {
         if preset.ray() {
-            build_ray(&work, &stage, preset, reporter)?;
+            build_ray(&work, &stage, preset, &files.arithmetic, reporter)?;
         } else {
             build_models(&work, &stage, preset, reporter)?;
         }
-        if !models(&stage, preset) {
+        if !models(&stage, preset, &files.arithmetic) {
             return Err(Failure::Build(format!(
                 "{} verification failed",
                 preset.name()
             )));
         }
-        for name in preset.variants() {
+        for name in preset.variants(&files.arithmetic) {
             let path = stage.join(name).join(D4R_STAMP);
             fs::write(&path, &stamp).at(path.display())?;
         }

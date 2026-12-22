@@ -3,6 +3,8 @@ import { Ink, Motion, Modal, Theme, Tone, Locale, Pressable, Glyph, Action, Butt
 import { ModsPage, DropFolderModal, Mods, ModEntry, ModSetting, ModSettingKind, StylePack, KeroseneSettings, BlockKind, ReadmeBlock, ModPicture, BrowserMod, BrowserDep, BrowserStatus, BrowserSource } from "mods.slint";
 export { Mods, ModEntry, ModSetting, ModSettingKind, StylePack, KeroseneSettings, BlockKind, ReadmeBlock, ModPicture, BrowserMod, BrowserDep, BrowserStatus, BrowserSource }
 import { ScrollView, ListView } from "kit.slint";
+import { LogPane } from "log.slint";
+import { FramedWindow, TitleBar, WindowAction } from "window.slint";
 import { Replay, ReplayFigure, ReplayMetric, ReplayScene } from "replay.slint";
 export { Replay, ReplayFigure, ReplayMetric, ReplayScene }
 import { BenchmarkDetailsPage, StatTile, FrametimeGraph, FactsCard, RunStat, RunFact, RunScene, FrameBand } from "details.slint";
@@ -143,13 +145,6 @@ export global App {
     in-out property <bool> checks-open;
     in-out property <bool> lanes-open;
     in-out property <bool> update-open;
-    // PengVIn draws its own title bar: the header moves the window, and these do what the window's buttons did.
-    in property <bool> window-maximized;
-    callback minimize-window();
-    callback toggle-maximize-window();
-    callback close-window();
-    // 0 to 7: north, north-east, east, south-east, south, south-west, west, north-west.
-    callback resize-window(int);
     // The first run, held in PengVIn until Finish: the title folder, saves to bring, and the graphics Quick settings
     // holds.
     in-out property <bool> welcome-open;
@@ -179,8 +174,6 @@ export global App {
     callback open-checks();
     callback open-setup();
     callback open-fluxer();
-    callback join-fluxer();
-    callback dismiss-fluxer-forever();
     callback dismiss-card-warning();
     callback hide-card-warning();
     in property <string> last-title;
@@ -882,9 +875,7 @@ component Snow inherits Rectangle {
     }
 }
 
-component Header inherits Rectangle {
-    // A press on the header's empty space, which ends the opening as a press anywhere else does.
-    callback pressed-empty();
+component Header inherits TitleBar {
     callback switch(Page);
     // The tab a switch lands on lights up at once, while the page still fades.
     property <int> tab: !Nav.leaving ? App.main-tab : Nav.target == Page.experiments ? 0 : Nav.target == Page.mods ? 3
@@ -895,22 +886,12 @@ component Header inherits Rectangle {
     property <bool> showing-job: (App.page == Page.updates && App.activity == Activity.updating)
         || (App.setup-open && App.activity == Activity.setting-up)
         || (App.preparing && ((App.page == Page.home && App.activity == Activity.playing) || (App.page == Page.benchmark && App.benchmarking)));
-    property <length> pad: Ink.space-3;
     property <bool> tight: root.width < 1180px;
     // Center PengVIn in the header while preventing the right wing from colliding with active job/profile pills on narrow windows.
     property <length> ideal-home-x: (root.width - tab-home.preferred-width) / 2;
     property <length> min-home-x: root.pad + profiles.preferred-width + Ink.space-4 + left-wing.preferred-width;
     property <length> max-home-x: max(root.min-home-x, root.width - root.pad - utils.preferred-width - Ink.space-4 - right-wing.preferred-width - tab-home.preferred-width);
     property <length> home-x: clamp(root.ideal-home-x, root.min-home-x, root.max-home-x);
-    // Empty header space moves the window, and a double click maximizes it; the tabs and buttons above take their own
-    // clicks.
-    WindowMoveArea {
-        width: parent.width; height: parent.height;
-        TouchArea {
-            double-clicked => { App.toggle-maximize-window(); }
-            pointer-event(e) => { if e.kind == PointerEventKind.down { root.pressed-empty(); } }
-        }
-    }
     Rectangle { y: parent.height - 1px; height: 1px; background: Ink.line-soft; }
     left-wing := HorizontalLayout {
         x: root.home-x - self.width; y: 0px; width: self.preferred-width; height: parent.height;
@@ -955,12 +936,7 @@ component Header inherits Rectangle {
             VerticalLayout { alignment: center; UpdateButton {} }
             VerticalLayout { alignment: center; HeaderDivider {} }
         }
-        HorizontalLayout {
-            spacing: Ink.space-1;
-            VerticalLayout { alignment: center; IconButton { icon: "minus"; quiet: true; size: 32px; colour: Ink.muted; accessible-label: "Minimize"; activate => { App.minimize-window(); } } }
-            VerticalLayout { alignment: center; IconButton { icon: App.window-maximized ? "squares" : "square"; quiet: true; size: 32px; colour: Ink.muted; accessible-label: App.window-maximized ? "Restore" : "Maximize"; activate => { App.toggle-maximize-window(); } } }
-            VerticalLayout { alignment: center; IconButton { icon: "x"; quiet: true; size: 32px; colour: Ink.muted; accessible-label: "Close window"; activate => { App.close-window(); } } }
-        }
+        Rectangle { width: root.controls-width; }
     }
     // One accent underline that slides to the chosen tab.
     property <{x: length, w: length}> indicator: tab-home.selected ? tab-home.indicator : tab-mods.selected ? tab-mods.indicator : tab-settings.selected ? tab-settings.indicator : tab-experiments.selected ? tab-experiments.indicator : tab-benchmark.indicator;
@@ -2405,114 +2381,6 @@ component StepRow inherits Rectangle {
     }
 }
 
-// What a job prints, or a log: a dark well that follows the end. The text and its name select with the mouse for
-// Ctrl+C; Copy puts every line shown on the clipboard.
-component LogPane inherits Rectangle {
-    in property <string> name;
-    in property <string> text;
-    in property <string> empty;
-    // Changes when `text` comes from somewhere else (another job, log or filter) rather than from the same one
-    // growing: what was selected then means nothing, so the pane drops it and shows the new text.
-    in property <int> source;
-    property <bool> copied;
-    // What the pane shows. A selection is byte offsets into it, so while one exists the shown text stays as it
-    // was: a capped log drops its oldest lines as new ones come, which would slide other text under the
-    // selection. The latest text shows once the selection clears.
-    property <string> shown;
-    property <bool> holding: body.has-selection;
-    // Where the (hidden) cursor is, from the text's top.
-    property <length> cursor-y;
-    // Shows the latest text. `follow`: the view goes on following the end if it sat there. Otherwise (the user's
-    // click just cleared a selection, and may be the first of a double click) it stays where it is.
-    function take(follow: bool) {
-        if root.shown == root.text { return; }
-        let at-end = log.content-y <= log.visible-height - log.content-height + 1px;
-        root.shown = root.text;
-        if !follow {
-            log.last-height = log.content-height;
-            return;
-        }
-        // A focused TextInput scrolls its cursor into view whenever its text changes. When the view follows the
-        // end past the cursor, the cursor goes to the end too, or it would pull the view back to where the user
-        // last clicked. A cursor still in view stays: it may be the first press of a double click.
-        let top = log.content-height - log.visible-height - body.y;
-        if at-end && body.has-focus && !body.has-selection && root.cursor-y < top {
-            body.select-all(); body.clear-selection();
-        }
-    }
-    init => { root.take(true); }
-    changed text => { if !root.holding { root.take(true); } }
-    changed holding => { if !root.holding { root.take(false); } }
-    changed source => { body.clear-selection(); root.take(true); }
-    border-radius: Ink.card-radius; background: Ink.well; clip: true;
-    Timer { interval: 1500ms; running: root.copied; triggered => { root.copied = false; } }
-    VerticalLayout {
-        HorizontalLayout {
-            height: Ink.control-height; padding-left: Ink.space-4; padding-right: Ink.space-2; spacing: Ink.space-2;
-            VerticalLayout { alignment: center; Glyph { name: "list"; colour: Ink.muted; } }
-            if root.name == "": MonoText { text: root.empty; color: Ink.muted; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
-            if root.name != "": Rectangle { horizontal-stretch: 1; clip: true;
-                TextInput {
-                    x: 0; width: max(parent.width, self.preferred-width); height: parent.height;
-                    text: root.name; read-only: true; single-line: true; vertical-alignment: center;
-                    color: Ink.muted; font-size: Ink.mono-size; font-family: Ink.mono-family;
-                    selection-background-color: Ink.accent.transparentize(60%); selection-foreground-color: Ink.text;
-                    // Read, not typed in: no caret.
-                    text-cursor-width: 0px;
-                }
-            }
-            VerticalLayout { alignment: center;
-                Action {
-                    label: root.copied ? "Copied" : "Copy"; icon: root.copied ? "check" : "copy"; kind: ActionKind.quiet;
-                    target-height: 32px; enabled: root.text != "";
-                    // The click has already taken focus from the text, and with it the user's selection, so the
-                    // latest text is the one to copy.
-                    activate => {
-                        root.take(false);
-                        body.select-all(); body.copy(); body.clear-selection();
-                        root.copied = true;
-                    }
-                }
-            }
-        }
-        Rectangle { height: 1px; background: Ink.line-soft; }
-        log := ScrollView { vertical-stretch: 1;
-            content-width: max(self.visible-width, body.preferred-width + Ink.space-4 * 2);
-            content-height: max(self.visible-height, body.preferred-height + Ink.space-4 * 2);
-            // Follows the end, as tail -f does, while the view sat at the end: a scroll up holds the view still
-            // (and a selection holds the shown text). New text shorter than the last always goes to its end.
-            property <length> last-height;
-            property <length> last-visible;
-            // A pane that opens on text already there starts at its end too.
-            init => {
-                self.content-y = min(0px, self.visible-height - self.content-height);
-                self.last-height = self.content-height;
-                self.last-visible = self.visible-height;
-            }
-            function follow-end() {
-                let was-at-end = log.content-y <= log.last-visible - log.last-height + 1px;
-                if log.content-height < log.last-height || was-at-end {
-                    log.content-y = min(0px, log.visible-height - log.content-height);
-                }
-                log.last-height = log.content-height;
-                log.last-visible = log.visible-height;
-            }
-            changed content-height => { self.follow-end(); }
-            changed visible-height => { self.follow-end(); }
-            body := TextInput {
-                x: Ink.space-4; y: Ink.space-4;
-                width: max(self.preferred-width, log.visible-width - Ink.space-4 * 2); height: self.preferred-height;
-                text: root.shown; read-only: true; single-line: false; wrap: no-wrap;
-                cursor-position-changed(point) => { root.cursor-y = point.y; }
-                color: Ink.muted; font-size: Ink.mono-size; font-family: Ink.mono-family;
-                selection-background-color: Ink.accent.transparentize(60%); selection-foreground-color: Ink.text;
-                text-cursor-width: 0px;
-                page-height: log.visible-height;
-            }
-        }
-    }
-}
-
 component ToolPage inherits Rectangle {
     in property <string> title;
     in property <string> log-name;
@@ -2980,7 +2848,7 @@ component WelcomeComponent inherits Rectangle {
         root.item.component == Component.mesa ? "The graphics driver the title runs on. Required on AMD cards."
         : root.item.component == Component.fsr4 ? "AMD's upscaler: a sharper picture from a lower render resolution."
         : root.item.component == Component.fsr-mfg ? "Adds up to three generated frames for each one rendered."
-        : root.item.component == Component.ray-regeneration ? "Cleaner reflections and shadows on Radeon RX 9000 cards."
+        : root.item.component == Component.ray-regeneration ? "Cleaner reflections and shadows on Radeon RX 6000 cards and newer."
         : root.item.component == Component.dlss ? "NVIDIA's upscaler, for GeForce RTX cards."
         : root.item.component == Component.dlssg ? "NVIDIA's frame generation, for GeForce RTX 40 cards and newer."
         : root.item.component == Component.xess ? "Intel's upscaler, for most recent cards."
@@ -3022,21 +2890,13 @@ component WelcomeComponent inherits Rectangle {
 
 // The first run: five steps on one quiet page, nothing written until Finish.
 component WelcomePage inherits Rectangle {
+    callback window-action(WindowAction);
     property <int> steps: 5;
     property <int> installed: App.steps-installed;
     property <bool> can-continue: App.welcome-step != 0 || App.welcome-game-ok;
     background: Ink.page;
     border-radius: Ink.window-radius;
-    // Background touch area for focus/escape handling (drawn first so it's behind WindowMoveArea)
     TouchArea {}
-    // WindowMoveArea for dragging the frameless window; minimize/maximize/close buttons.
-    // Placed after TouchArea so it receives pointer events (later children stack on top).
-    WindowMoveArea {
-        x: 0px; y: 0px; width: parent.width; height: 48px;
-        TouchArea {
-            double-clicked => { App.toggle-maximize-window(); }
-        }
-    }
     FocusScope {
         init => { self.focus(); }
         key-pressed(event) => {
@@ -3218,13 +3078,9 @@ component WelcomePage inherits Rectangle {
             }
         }
     }
-    // Window controls at top right (y=0 so they sit above the step content)
-    HorizontalLayout {
-        x: parent.width - 120px; y: 0px; width: 120px; height: 48px;
-        spacing: Ink.space-1; alignment: end;
-        VerticalLayout { alignment: center; IconButton { icon: "minus"; quiet: true; size: 32px; colour: Ink.muted; accessible-label: "Minimize"; activate => { App.minimize-window(); } } }
-        VerticalLayout { alignment: center; IconButton { icon: App.window-maximized ? "squares" : "square"; quiet: true; size: 32px; colour: Ink.muted; accessible-label: App.window-maximized ? "Restore" : "Maximize"; activate => { App.toggle-maximize-window(); } } }
-        VerticalLayout { alignment: center; IconButton { icon: "x"; quiet: true; size: 32px; colour: Ink.muted; accessible-label: "Close window"; activate => { App.close-window(); } } }
+    TitleBar {
+        x: 0; y: 0; width: parent.width;
+        action(command) => { root.window-action(command); }
     }
 }
 
@@ -4540,14 +4396,9 @@ component FluxerModal inherits Modal {
                 }
                 HorizontalLayout {
                     spacing: Ink.space-2;
-                    Action {
-                        label: "Never show again";
-                        kind: ActionKind.quiet;
-                        activate => { App.dismiss-fluxer-forever(); }
-                    }
                     Rectangle { horizontal-stretch: 1; }
                     Action {
-                        label: "Later";
+                        label: "Not now";
                         activate => { App.fluxer-open = false; }
                     }
                     Action {
@@ -4555,7 +4406,7 @@ component FluxerModal inherits Modal {
                         kind: ActionKind.primary;
                         icon: "external";
                         icon-after: true;
-                        activate => { App.join-fluxer(); }
+                        activate => { App.fluxer-open = false; App.open-fluxer(); }
                     }
                 }
             }
@@ -4563,15 +4414,11 @@ component FluxerModal inherits Modal {
     }
 }
 
-export component AppWindow inherits Window {
+export component AppWindow inherits FramedWindow {
+    callback minimize-requested <=> root.request-minimize;
     title: "PengVIn Launcher";
-    icon: @image-url("../assets/icon-256.png");
     preferred-width: 1360px; preferred-height: 860px;
     min-width: 1100px; min-height: 700px;
-    // Frameless with rounded corners, as round as the requirements button on Home; square when maximized.
-    no-frame: true;
-    background: transparent;
-    default-font-family: "Inter";
     // The opening, started by Rust once the first frame shows. On Home it plays in place: the sun with the penguin
     // and palms rises into place, the horizon draws out leftward from it, then the top bar, text and buttons fade up
     // one after another, and the card last, once the horizon is drawn. On any other page the launcher just fades in. A
@@ -4609,13 +4456,6 @@ export component AppWindow inherits Window {
     property <bool> notice-news: root.notices && !root.notice-changed && Reports.news-id != "";
     property <bool> notice-offer: root.notices && !root.notice-changed && !root.notice-news && Reports.offer-title != "";
     property <bool> notice-invite: root.notices && !root.notice-changed && !root.notice-news && !root.notice-offer && Privacy.invite && !Privacy.changed && !Privacy.notice-hidden;
-    // Rounded through its background only: femtovg draws a rounded clip into a layer of its own on every frame, so the
-    // pages keep clear of the corners instead.
-    property <bool> square: App.window-maximized;
-    init => { Ink.window-radius = root.square ? 0px : 20px; Ink.window-width = root.width; Ink.window-height = root.height; }
-    changed width => { Ink.window-width = self.width; }
-    changed height => { Ink.window-height = self.height; }
-    changed square => { Ink.window-radius = root.square ? 0px : 20px; }
     // A switch between the header's tabs: the page fades out, then the asked one fades in. Asking again while it
     // fades only changes where it lands.
     public function switch-tab(page: Page) {
@@ -4652,16 +4492,18 @@ export component AppWindow inherits Window {
         interval: 50ms; running: Ink.festive > 0 && Ink.motion;
         triggered => { Ink.clock += 0.05; }
     }
-    frame := Rectangle {
-    border-radius: Ink.window-radius;
-    background: Ink.page;
     // A click on empty space leaves the field being typed in, as the field takes the focus back on its next click.
     TouchArea { pointer-event(e) => { if e.kind == PointerEventKind.down { blur.focus(); } } }
     // A click anywhere the launcher does not take ends the opening.
     if !root.intro-over: TouchArea { clicked => { root.intro-done = true; } }
     VerticalLayout {
         visible: !root.viewing-photo;
-        header := Header { opacity: root.intro-home ? root.part(root.bar-run) : root.shell; pressed-empty => { root.intro-done = true; } switch(page) => { root.switch-tab(page); } }
+        header := Header {
+            opacity: root.intro-home ? root.part(root.bar-run) : root.shell;
+            pressed-empty => { root.intro-done = true; }
+            switch(page) => { root.switch-tab(page); }
+            action(command) => { root.handle-window-action(command); }
+        }
         Rectangle { vertical-stretch: 1;
             opacity: root.shell;
             Rectangle {
@@ -4791,6 +4633,7 @@ export component AppWindow inherits Window {
     }
     if App.welcome-open: WelcomePage {
         width: parent.width; height: parent.height;
+        window-action(command) => { root.handle-window-action(command); }
     }
     if App.setup-open: SetupModal {
         width: parent.width; height: parent.height;
@@ -4841,19 +4684,5 @@ export component AppWindow inherits Window {
             root.intro-done = true;
             reject
         }
-    }
-    }
-    // The edges resize the window, as the frame did.
-    if !App.window-maximized: grips := Rectangle {
-        property <length> edge: 6px;
-        property <length> corner: 16px;
-        TouchArea { x: grips.corner; y: 0; width: parent.width - grips.corner * 2; height: grips.edge; mouse-cursor: ns-resize; pointer-event(e) => { if e.kind == PointerEventKind.down && e.button == PointerEventButton.left { App.resize-window(0); } } }
-        TouchArea { x: parent.width - grips.corner; y: 0; width: grips.corner; height: grips.corner; mouse-cursor: nesw-resize; pointer-event(e) => { if e.kind == PointerEventKind.down && e.button == PointerEventButton.left { App.resize-window(1); } } }
-        TouchArea { x: parent.width - grips.edge; y: grips.corner; width: grips.edge; height: parent.height - grips.corner * 2; mouse-cursor: ew-resize; pointer-event(e) => { if e.kind == PointerEventKind.down && e.button == PointerEventButton.left { App.resize-window(2); } } }
-        TouchArea { x: parent.width - grips.corner; y: parent.height - grips.corner; width: grips.corner; height: grips.corner; mouse-cursor: nwse-resize; pointer-event(e) => { if e.kind == PointerEventKind.down && e.button == PointerEventButton.left { App.resize-window(3); } } }
-        TouchArea { x: grips.corner; y: parent.height - grips.edge; width: parent.width - grips.corner * 2; height: grips.edge; mouse-cursor: ns-resize; pointer-event(e) => { if e.kind == PointerEventKind.down && e.button == PointerEventButton.left { App.resize-window(4); } } }
-        TouchArea { x: 0; y: parent.height - grips.corner; width: grips.corner; height: grips.corner; mouse-cursor: nesw-resize; pointer-event(e) => { if e.kind == PointerEventKind.down && e.button == PointerEventButton.left { App.resize-window(5); } } }
-        TouchArea { x: 0; y: grips.corner; width: grips.edge; height: parent.height - grips.corner * 2; mouse-cursor: ew-resize; pointer-event(e) => { if e.kind == PointerEventKind.down && e.button == PointerEventButton.left { App.resize-window(6); } } }
-        TouchArea { x: 0; y: 0; width: grips.corner; height: grips.corner; mouse-cursor: nwse-resize; pointer-event(e) => { if e.kind == PointerEventKind.down && e.button == PointerEventButton.left { App.resize-window(7); } } }
     }
 }

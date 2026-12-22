@@ -86,7 +86,7 @@ abi = "1.4"                      # optional: the mod interface it needs (ABI_MIN
 
 Unknown fields are rejected, except that a mod whose `abi` is newer than PengVIn's mod interface fails as needing a newer PengVIn. `library` must be a plain filename inside the package folder with no path separators.
 
-For the mods PengVIn builds itself, `version` is what tells players about an update: the **Mods** tab offers to build one again when its source declares a later version than the build in the folder carries (Kerosene's is `KEROSENE_VERSION_STRING` in `kerosene/upstream/src/version.h`). Raise it when a change should reach them. Versions compare part by part as numbers (`1.10.0` is after `1.9.0`), and a release is after its pre-releases (`0.13.1` is after `0.13.1-alpha`).
+For the mods PengVIn builds itself, `version` is what tells players about an update: the **Mods** tab offers to build one again when its source declares a later version than the build in the folder carries. Raise it when a change should reach them. Versions compare part by part as numbers (`1.10.0` is after `1.9.0`), and a release is after its pre-releases (`0.13.1` is after `0.13.1-alpha`).
 
 ### Icon, README and pictures
 

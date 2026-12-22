@@ -25,8 +25,6 @@ pub enum Form {
     /// folder. The loader takes the package's id from the folder's name, so the folder's switch
     /// (`.pengvin/state.toml`) and data (`.pengvin/data/<id>/`) are keyed by it.
     Package { extras: &'static [&'static str] },
-    /// Kerosene's own: `Kerosene.so`, switched by its name, with its data (see `install::kerosene`).
-    Kerosene,
 }
 
 pub struct Spec {
@@ -35,8 +33,7 @@ pub struct Spec {
     pub name: &'static str,
     pub author: &'static str,
     pub description: &'static str,
-    /// Its icon on the Mods page before it is built (the `icon.svg` a package carries); Kerosene's
-    /// banner, which the page cuts to its first letter.
+    /// Its icon on the Mods page before it is built (the `icon.svg` a package carries).
     pub icon: &'static [u8],
     /// Cargo's name for it.
     package: &'static str,
@@ -58,9 +55,7 @@ pub struct Spec {
     pub form: Form,
 }
 
-pub const KEROSENE: &str = "kerosene";
-
-pub static SPECS: [Spec; 6] = [
+pub static SPECS: [Spec; 5] = [
     Spec {
         id: "cheat-menu",
         name: "Cheat Menu",
@@ -141,22 +136,6 @@ pub static SPECS: [Spec; 6] = [
         legacy_package: None,
         form: Form::Package { extras: &["mod.toml", "icon.svg"] },
     },
-    Spec {
-        id: KEROSENE,
-        name: "Kerosene",
-        author: "ACDevkit",
-        description: "A trainer and sandbox menu that F4 opens.",
-        icon: include_bytes!("../../../mods/kerosene/upstream/data/banner.png"),
-        package: "kerosene",
-        library: "libkerosene.so",
-        artifact: "libkerosene.so",
-        folder: "mods/kerosene",
-        depends: &["crates/pengvin-mod", "Cargo.lock", "Cargo.toml", "rust-toolchain.toml", ".cargo"],
-        cxx: true,
-        build_check: None,
-        legacy_package: None,
-        form: Form::Kerosene,
-    },
 ];
 
 /// The file in a package folder that marks the package as PengVIn's build of the mod.
@@ -169,10 +148,7 @@ pub fn spec(id: &str) -> Option<&'static Spec> {
 impl Spec {
     /// Whether it is in the mods folder `mods`, switched on or off.
     pub fn present(&self, mods: &Path) -> bool {
-        match self.form {
-            Form::Package { .. } => mods.join(self.id).symlink_metadata().is_ok() || self.loose(mods),
-            Form::Kerosene => crate::install::kerosene::present(mods),
-        }
+        mods.join(self.id).symlink_metadata().is_ok() || self.loose(mods)
     }
 
     /// Whether its library is loose in `mods`, switched on or off, as a player who built it
@@ -186,19 +162,13 @@ impl Spec {
 
     /// Whether the mods folder `mods` has it switched on, whether or not it is there.
     pub fn switched_on(&self, mods: &Path) -> bool {
-        match self.form {
-            Form::Package { .. } => pengvin_runtime::mods::switched_on(mods, self.id),
-            Form::Kerosene => crate::install::kerosene::switched_on(mods),
-        }
+        pengvin_runtime::mods::switched_on(mods, self.id)
     }
 
     /// The file a mods folder lists for it once it is there, switched off: what the Mods page
     /// switches on after building it.
     pub fn listed(&self) -> String {
-        match self.form {
-            Form::Package { .. } => format!("{}/{}", self.id, self.library),
-            Form::Kerosene => crate::install::kerosene::SWITCHED_OFF.to_owned(),
-        }
+        format!("{}/{}", self.id, self.library)
     }
 
     /// Whether `file`, as the mods folder `mods` lists it, is PengVIn's build of it there, which
@@ -213,21 +183,16 @@ impl Spec {
     /// of its own. Without a package, PengVIn may add one unless the mod is there loose.
     fn ours(&self, mods: &Path) -> bool {
         let folder = mods.join(self.id);
-        match self.form {
-            Form::Package { .. } => match folder.symlink_metadata() {
-                Err(why) => why.kind() == io::ErrorKind::NotFound && !self.loose(mods),
-                Ok(meta) => meta.is_dir() && (folder.join(MARK).is_file()
-                    || self.legacy_package.is_some_and(|owns| owns(&folder))),
-            },
-            Form::Kerosene => true,
+        match folder.symlink_metadata() {
+            Err(why) => why.kind() == io::ErrorKind::NotFound && !self.loose(mods),
+            Ok(meta) => meta.is_dir() && (folder.join(MARK).is_file()
+                || self.legacy_package.is_some_and(|owns| owns(&folder))),
         }
     }
 
     /// Takes the files it put into `mods` out of it, and leaves its data and its switch.
     fn remove(&self, mods: &Path) -> Result<()> {
-        let Form::Package { extras } = self.form else {
-            return crate::install::kerosene::remove_switched_off(mods);
-        };
+        let Form::Package { extras } = self.form;
         if !self.ours(mods) {
             return Ok(());
         }
@@ -431,12 +396,11 @@ impl Source {
         let _ = fs::remove_dir_all(&partial);
         fs::create_dir_all(&partial).with_context(|| partial.display().to_string())?;
         fs::copy(library, partial.join(spec.library)).with_context(|| library.display().to_string())?;
-        if let Form::Package { extras } = spec.form {
-            for extra in extras {
-                let from = self.folder(spec).join(extra);
-                if from.is_file() {
-                    fs::copy(&from, partial.join(extra)).with_context(|| from.display().to_string())?;
-                }
+        let Form::Package { extras } = spec.form;
+        for extra in extras {
+            let from = self.folder(spec).join(extra);
+            if from.is_file() {
+                fs::copy(&from, partial.join(extra)).with_context(|| from.display().to_string())?;
             }
         }
         let kept = folder.join(key);
@@ -463,11 +427,7 @@ impl Source {
 
     /// Puts `built` into the mods folder `mods`, in the state the player left it.
     fn place(&self, spec: &Spec, built: &Built, mods: &Path) -> Result<()> {
-        let Form::Package { extras } = spec.form else {
-            let folder = self.folder(spec);
-            let data = [folder.join("upstream/data"), folder.join("data")];
-            return crate::install::kerosene::install(&built.library, data, mods).map(drop);
-        };
+        let Form::Package { extras } = spec.form;
         let dest = mods.join(spec.id);
         ensure!(spec.ours(mods), "{} has someone else's {}, so it is left as it is", mods.display(), spec.name);
         fs::create_dir_all(&dest).with_context(|| dest.display().to_string())?;
@@ -485,22 +445,10 @@ impl Source {
 }
 
 /// The version the source of `spec` in the checkout `root` declares, which its build carries: its
-/// `mod.toml`'s, or Kerosene's own (`upstream/src/version.h`).
+/// `mod.toml`'s.
 pub fn declared(root: &Path, spec: &Spec) -> Option<String> {
-    let folder = root.join(spec.folder);
-    let version = match spec.form {
-        Form::Package { .. } => {
-            let manifest = fs::read_to_string(folder.join("mod.toml")).ok()?;
-            manifest.parse::<toml::Table>().ok()?.get("version")?.as_str()?.to_owned()
-        }
-        Form::Kerosene => {
-            let header = fs::read_to_string(folder.join("upstream/src/version.h")).ok()?;
-            header.lines().find_map(|line| {
-                let value = line.trim().strip_prefix("#define")?.trim_start().strip_prefix("KEROSENE_VERSION_STRING")?;
-                value.trim().strip_prefix('"')?.split('"').next().map(str::to_owned)
-            })?
-        }
-    };
+    let manifest = fs::read_to_string(root.join(spec.folder).join("mod.toml")).ok()?;
+    let version = manifest.parse::<toml::Table>().ok()?.get("version")?.as_str()?.to_owned();
     (!version.is_empty()).then_some(version)
 }
 
@@ -1004,19 +952,6 @@ mod tests {
     }
 
     #[test]
-    fn a_switched_off_kerosene_built_from_other_source_leaves_the_mods_folder_and_its_data_stays() {
-        let checkout = Checkout::new(&[KEROSENE]);
-        write(&checkout.mods.join("Kerosene.so.disabled"), "old library");
-        write(&checkout.mods.join(".pengvin/data/Kerosene/settings.ini"), "language=fr-FR\n");
-
-        checkout.install(None);
-
-        assert!(!checkout.mods.join("Kerosene.so.disabled").exists());
-        assert!(!crate::install::kerosene::present(&checkout.mods), "so the Mods page offers a new build");
-        assert_eq!(read(&checkout.mods.join(".pengvin/data/Kerosene/settings.ini")).as_deref(), Some("language=fr-FR\n"));
-    }
-
-    #[test]
     fn a_mod_the_checkout_lacks_is_left_alone() {
         let checkout = Checkout::new(&["cheat-menu"]);
         write(&checkout.mods.join("Kerosene.so.disabled"), "a library");
@@ -1151,7 +1086,7 @@ mod tests {
     #[test]
     fn a_later_version_has_higher_numbers_or_is_the_release_of_a_pre_release() {
         let cases = [
-            // Kerosene 0.12.0 installed, 0.13.1 in the source.
+            // 0.12.0 installed, 0.13.1 in the source.
             ("0.13.1-alpha", "0.12.0-alpha", true),
             ("0.12.0-alpha", "0.12.0-alpha", false),
             ("0.12.0-alpha", "0.13.1-alpha", false),
@@ -1176,13 +1111,8 @@ mod tests {
 
     #[test]
     fn a_mod_s_version_is_the_one_its_source_declares() {
-        let kerosene = spec(KEROSENE).unwrap();
         let menu = spec("cheat-menu").unwrap();
-        let header = |version: &str| format!("#pragma once\n#define KEROSENE_VERSION_TAG    \"alpha\"\n#define KEROSENE_VERSION_STRING {version} // shown\n");
-        let cases: [(&Spec, &str, String, Option<&str>); 6] = [
-            (kerosene, "upstream/src/version.h", header("\"0.13.1-alpha\""), Some("0.13.1-alpha")),
-            (kerosene, "upstream/src/version.h", header("\"\""), None),
-            (kerosene, "upstream/src/version.h", "#define KEROSENE_VERSION_STRINGS \"9.9.9\"\n".to_owned(), None),
+        let cases: [(&Spec, &str, String, Option<&str>); 3] = [
             (menu, "mod.toml", "name = 'Cheat Menu'\nversion = '0.2.0'\nlibrary = 'libcheat_menu.so'\n".to_owned(), Some("0.2.0")),
             (menu, "mod.toml", "name = 'Cheat Menu'\nlibrary = 'libcheat_menu.so'\n".to_owned(), None),
             (menu, "mod.toml", "version = \n".to_owned(), None),
@@ -1192,15 +1122,13 @@ mod tests {
             write(&root.path().join(spec.folder).join(file), &text);
             assert_eq!(declared(root.path(), spec).as_deref(), want, "{text:?}");
         }
-        assert_eq!(declared(tempfile::tempdir().unwrap().path(), kerosene), None, "no source");
+        assert_eq!(declared(tempfile::tempdir().unwrap().path(), menu), None, "no source");
     }
 
     #[test]
     fn building_a_mod_again_replaces_its_build_and_keeps_its_switch_and_data_unless_it_fails() {
         // (mod, switched on, the library a build replaces, a file of the player's in its data)
         let cases = [
-            (KEROSENE, true, "Kerosene.so", ".pengvin/data/Kerosene/settings.ini"),
-            (KEROSENE, false, "Kerosene.so.disabled", ".pengvin/data/Kerosene/settings.ini"),
             ("cheat-menu", true, "cheat-menu/libcheat_menu.so", ".pengvin/data/cheat-menu/config.toml"),
             ("cheat-menu", false, "cheat-menu/libcheat_menu.so", ".pengvin/data/cheat-menu/config.toml"),
         ];
@@ -1208,15 +1136,12 @@ mod tests {
             let checkout = Checkout::new(&[id]);
             let spec = spec(id).unwrap();
             let folder = checkout.source.folder(spec);
-            write(&folder.join("upstream/data/locations.txt"), "shipped\n");
             write(&folder.join("data/README.md"), "shipped\n");
             checkout.commit();
             let mods = &checkout.mods;
             write(&mods.join(library), "0.12.0");
-            if let Form::Package { .. } = spec.form {
-                write(&mods.join(id).join(MARK), "");
-                save_enabled_override(mods, id, on).unwrap();
-            }
+            write(&mods.join(id).join(MARK), "");
+            save_enabled_override(mods, id, on).unwrap();
             write(&mods.join(data), "mine\n");
             assert!(spec.built(mods, library), "{id} on {on}: PengVIn's build");
             let state = || (read(&mods.join(library)), spec.switched_on(mods), read(&mods.join(data)));

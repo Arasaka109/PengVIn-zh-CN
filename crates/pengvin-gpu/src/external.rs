@@ -13,6 +13,7 @@ pub mod camera;
 pub mod capture;
 mod e5b9;
 pub mod dlss;
+pub mod raw;
 pub mod replay;
 pub mod rr;
 pub mod xess;

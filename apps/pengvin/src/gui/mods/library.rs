@@ -193,11 +193,7 @@ fn entry(root: &Path, item: ModFile, records: &[LastLoad]) -> Entry {
     let network = item.network;
     let own = item.packaged.then(|| path.parent().and_then(super::icon::Icon::find)).flatten();
     // A build placed before PengVIn's own mods carried their icons.
-    let built_in = match &kerosene {
-        Some(_) => crate::mod_builds::spec(crate::mod_builds::KEROSENE),
-        None => item.mod_id.as_deref().filter(|_| item.packaged).and_then(crate::mod_builds::spec)
-            .filter(|spec| matches!(spec.form, crate::mod_builds::Form::Package { .. })),
-    };
+    let built_in = item.mod_id.as_deref().filter(|_| item.packaged).and_then(crate::mod_builds::spec);
     let icon = own.or_else(|| built_in.map(|spec| super::icon::Icon::built_in(spec.icon)));
     let id = item.mod_id.unwrap_or_default();
     let settings = mods::saved_settings(root, &id);
@@ -272,12 +268,14 @@ fn switch_off_kerosene_but(root: &Path, kept: &Path) -> Result<Vec<PathBuf>> {
     Ok(off)
 }
 
+/// With more than one Kerosene switched on, keeps one and switches the others off: any but
+/// PengVIn's old `Kerosene.so`, which nothing updates now.
 pub(crate) fn keep_one_kerosene(root: &Path) -> Result<Vec<PathBuf>> {
     let on = kerosene_on(root)?;
-    let launchers = root.join(crate::install::kerosene::LIBRARY);
+    let old = root.join(crate::mod_browser::OLD_KEROSENE[0]);
     match on.as_slice() {
         [] | [_] => Ok(Vec::new()),
-        [first, ..] => switch_off_kerosene_but(root, if on.contains(&launchers) { &launchers } else { first }),
+        [first, ..] => switch_off_kerosene_but(root, on.iter().find(|path| **path != old).unwrap_or(first)),
     }
 }
 
@@ -389,6 +387,28 @@ mod tests {
             .filter(|n| n != ".pengvin")
             .collect();
         assert_eq!(names, ["Tool.so.disabled"]);
+    }
+
+    #[test]
+    fn with_two_kerosenes_on_the_old_build_is_the_one_switched_off() {
+        let library = || super::super::kerosene::tests::library("Kerosene", "ACDevkit");
+        let [old, _] = crate::mod_browser::OLD_KEROSENE;
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        std::fs::write(root.join(old), library()).unwrap();
+        mods::save_enabled_override(root, "Kerosene", true).unwrap();
+        let package = root.join("kerosene");
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(package.join("mod.toml"), "name = 'Kerosene'\nlibrary = 'libkerosene.so'\nenabled = true\n").unwrap();
+        std::fs::write(package.join("libkerosene.so"), library()).unwrap();
+        mods::save_enabled_override(root, "kerosene", true).unwrap();
+        assert_eq!(kerosene_on(root).unwrap().len(), 2);
+
+        assert_eq!(keep_one_kerosene(root).unwrap(), [root.join(old)]);
+
+        assert_eq!(kerosene_on(root).unwrap(), [package.join("libkerosene.so")]);
+        assert!(root.join("Kerosene.so.disabled").is_file());
+        assert!(keep_one_kerosene(root).unwrap().is_empty(), "one is left");
     }
 
     #[test]

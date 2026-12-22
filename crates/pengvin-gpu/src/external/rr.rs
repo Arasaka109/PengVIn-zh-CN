@@ -73,6 +73,7 @@ type Create = unsafe extern "C" fn(
     u32,
     u32,
     u32,
+    u32,
     &mut usize,
     &mut [VkImageView; 2],
 ) -> *const c_char;
@@ -96,7 +97,7 @@ impl Bridge {
         unsafe {
             Ok(Self {
                 create: std::mem::transmute::<*mut c_void, Create>(symbol(
-                    c"rr_create_lighting_v1",
+                    c"rr_create_lighting_v2",
                 )?),
                 plan: std::mem::transmute::<*mut c_void, Plan>(symbol(c"rr_plan")?),
                 record: std::mem::transmute::<*mut c_void, Record>(symbol(c"rr_record")?),
@@ -453,20 +454,20 @@ impl Effect {
         let part = self.part;
         let ctx = backend::get().ok_or("Vulkan device unavailable")?.ctx;
         let e = &ctx.extensions;
+        let matrices = e.fp8_cooperative_matrix && e.dlss_matrix;
         if ctx.properties.vendor_id != pengvin_core::gpu::AMD
-            || !e.fp8_cooperative_matrix
-            || !e.dlss_matrix
+            || !(matrices || e.dlss_dot2 && ctx.vulkan_memory_model && ctx.subgroups.full)
             || !e.push_descriptor
             || !e.compute_derivative_groups[0]
             || !ctx.subgroups.control
         {
-            return Err("Requires RDNA 4 with FP8 cooperative matrices, linear derivatives, subgroup size control and push descriptors".into());
+            return Err("Requires FP8 cooperative matrices or mixed dot products, linear derivatives, full subgroups of a chosen size and push descriptors".into());
         }
         let size = input.size;
         if self.current.as_ref().is_none_or(|c| c.size != size) {
             let mut handle = 0;
             let mut views = [0; 2];
-            tracing::info!(?size, ?part, "AMD Ray Regeneration: creating context");
+            tracing::info!(?size, ?part, matrices, "AMD Ray Regeneration: creating context");
             check(unsafe {
                 (bridge.create)(
                     ctx.physical_device,
@@ -479,6 +480,7 @@ impl Effect {
                         Part::Lighting => 1,
                         Part::Shadows => 2,
                     },
+                    u32::from(matrices),
                     &mut handle,
                     &mut views,
                 )

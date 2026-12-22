@@ -1,12 +1,12 @@
 //! Uses `harness = false` so the process stays strictly single-threaded before calling
 //! `unshare(CLONE_NEWUSER | CLONE_NEWNET)` (just like `apps/pengvin/src/main.rs`).
 
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
 use pengvin_linux::host_sockets::{self, HostSockets};
 use pengvin_linux::net::{
-    NetworkIsolation, is_loopback_only, isolate_loopback_only, loopback_is_up,
+    NetworkIsolation, is_isolated, is_loopback_only, isolate_loopback_only, loopback_is_up,
 };
 
 fn main() {
@@ -20,24 +20,19 @@ fn main() {
     let on_host = unsafe {
         OwnedFd::from_raw_fd(libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0))
     };
-    match isolate_loopback_only() {
-        Ok(mode) => {
-            if was_isolated {
-                assert_eq!(mode, NetworkIsolation::AlreadyIsolated);
-            } else {
-                assert_eq!(mode, NetworkIsolation::EnteredNamespace);
-            }
-        }
-        Err(why)
-            if why.contains("Operation not permitted") || why.contains("Permission denied") =>
-        {
-            eprintln!(
-                "net_isolate: unprivileged user namespaces restricted on this host ({why}); skipping"
-            );
-            return;
-        }
-        Err(why) => panic!("isolate_loopback_only failed in single-threaded process: {why}"),
+    let mode = isolate_loopback_only().expect("isolate in a single-threaded process");
+    assert!(is_isolated().expect("is_isolated after isolate"));
+    if mode == NetworkIsolation::SocketsRefused {
+        let refused = |made: std::io::Result<()>| assert_eq!(made.unwrap_err().raw_os_error(), Some(libc::ENETDOWN));
+        refused(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).map(|_| ()));
+        refused(TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).map(|_| ()));
+        std::os::unix::net::UnixDatagram::unbound().expect("local sockets stay");
+        assert_eq!(isolate_loopback_only(), Ok(NetworkIsolation::AlreadyIsolated));
+        host.listen(0, 4).expect("listen on the machine's loopback");
+        return;
     }
+    let expected = if was_isolated { NetworkIsolation::AlreadyIsolated } else { NetworkIsolation::EnteredNamespace };
+    assert_eq!(mode, expected);
 
     assert!(is_loopback_only().expect("is_loopback_only after isolate"));
     assert!(loopback_is_up().expect("loopback_is_up after isolate"));

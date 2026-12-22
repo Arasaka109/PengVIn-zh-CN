@@ -1013,7 +1013,7 @@ mod tests {
             "https://github.com/a/b/tree/--upload-pack=x",
             "https://github.com/a/b/tree/main/../../etc",
             "https://github.com/../b",
-            "https://github.com/%6cobomfz/PengVIn",
+            "https://github.com/%65xample/project",
             "rad:notarid",
             "rad:z3gqcJUoA1n9HaHKufZs5FCSGazv5/extra",
             "https://github.com/a/b c",

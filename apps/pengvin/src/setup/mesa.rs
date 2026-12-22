@@ -1,5 +1,7 @@
+use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::io::Write;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -129,6 +131,22 @@ fn same(a: &Path, b: &Path) -> bool {
     real(a) == real(b)
 }
 
+fn missing_library(driver: &Path) -> Option<String> {
+    let path = CString::new(driver.as_os_str().as_bytes()).ok()?;
+    let handle = unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL) };
+    if !handle.is_null() {
+        unsafe { libc::dlclose(handle) };
+        return None;
+    }
+    let error = unsafe { libc::dlerror() };
+    if error.is_null() {
+        return None;
+    }
+    let error = unsafe { CStr::from_ptr(error) }.to_string_lossy();
+    let (library, _) = error.split_once(": cannot open shared object file")?;
+    Some(library.to_owned())
+}
+
 fn source_failure(why: String) -> Failure {
     Failure::Source(format!("mesa: {why}"))
 }
@@ -241,6 +259,10 @@ impl Mesa {
             return None;
         }
         serde_json::from_str(&std::fs::read_to_string(self.install.join(BUILT)).ok()?).ok()
+    }
+
+    fn missing_library(&self) -> Option<String> {
+        missing_library(&crate::run::driver::library_of(&self.icd)?)
     }
 
     fn probe_schema(&self) -> Option<u64> {
@@ -423,13 +445,17 @@ impl Mesa {
         if !self.icd.is_file() {
             return Err(failed(format!("the build left no {}", self.icd.display())));
         }
+        if let Some(library) = self.missing_library() {
+            return Err(failed(format!("the driver built needs {library}, which this system does not have")));
+        }
         Ok(())
     }
 
     pub fn plan(&self) -> Result<String, Failure> {
         let source = self.source()?;
         let built = self.built();
-        let current = |tree: &str| built.as_ref().is_some_and(|built| built.of(tree));
+        let lost = built.as_ref().and_then(|_| self.missing_library());
+        let current = |tree: &str| lost.is_none() && built.as_ref().is_some_and(|built| built.of(tree));
         let (at, to) = (self.source.display(), self.install.display());
         let text = match &source {
             Source::Patched(tree) if current(tree) => {
@@ -440,7 +466,10 @@ impl Mesa {
             }
             Source::Missing => format!("would fetch {TAG} into {at}, patch it and build it into {to}"),
             Source::Outdated => format!("would bring {at} to {TAG} with this build's patch and build it into {to}"),
-            Source::Patched(_) => format!("would build {at} into {to}"),
+            Source::Patched(_) => match &lost {
+                Some(library) => format!("would build {at} into {to} again: the driver there needs {library}, which is gone"),
+                None => format!("would build {at} into {to}"),
+            },
             Source::Edited(_) => format!("would build {at} as it is, which has changes the patch does not, into {to}"),
         };
         Ok(match tool::missing(&NEEDS) {
@@ -452,8 +481,18 @@ impl Mesa {
     pub fn run(&self, reporter: &Reporter) -> Result<(), Failure> {
         tool::require("mesa", &GIT)?;
         let source = self.source()?;
-        let built = self.built();
+        let mut built = self.built();
         let (at, to) = (self.source.display(), self.install.display());
+        if built.is_some()
+            && let Some(library) = self.missing_library()
+        {
+            reporter.installing("Rebuilding Patched RADV after a system update…");
+            reporter.note(&format!("mesa: the driver in {to} needs {library}, which is gone from this system"));
+            built = None;
+            if self.build.exists() {
+                std::fs::remove_dir_all(&self.build).at(self.build.display())?;
+            }
+        }
         match (&source, &built) {
             (Source::Patched(tree), Some(built)) if built.of(tree) => {
                 if built.pin != Some(pin()) || built.probe_schema.is_none() {
@@ -491,17 +530,20 @@ impl Mesa {
 
 pub enum Installed {
     Missing,
+    Broken { library: String },
     Stale,
     Current,
 }
 
 impl Mesa {
     pub fn installed(&self) -> Installed {
-        match self.built() {
-            None => Installed::Missing,
-            Some(built) if built.outdated().is_some() => Installed::Stale,
-            Some(_) => Installed::Current,
+        let Some(built) = self.built() else {
+            return Installed::Missing;
+        };
+        if let Some(library) = self.missing_library() {
+            return Installed::Broken { library };
         }
+        if built.outdated().is_some() { Installed::Stale } else { Installed::Current }
     }
 
     pub fn place(&self) -> &Path {

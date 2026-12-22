@@ -25,8 +25,8 @@ const VW_MIGRATED_MARKER: &str = ".migrated";
 /// 2. When `<mods>/.pengvin/state.toml` does not exist yet and legacy signals are present,
 ///    seeds it once with every library/package `main` would have loaded switched on plus
 ///    `villain-wear` / `cheat-menu` from the retired settings.
-/// 3. With more than one Kerosene switched on, keeps the launcher's `Kerosene.so`, or else the first,
-///    and switches the others off, like a `plugins/kerosene.so` built by hand before the launcher did.
+/// 3. With more than one Kerosene switched on, keeps one and switches the others off: the
+///    community package over the `Kerosene.so` PengVIn used to build, which nothing updates now.
 pub fn migrate_legacy_setup(
     mods_root: &Path,
     default_mods: &Path,

@@ -2425,6 +2425,64 @@ pub fn update_mod(
     Ok(names)
 }
 
+/// The built-in catalog's key for Kerosene, whose port moved from PengVIn to the community mods.
+pub const KEROSENE: &str = "kerosene";
+/// The files PengVIn's own build of Kerosene had in a mods folder, switched on and switched off.
+/// Nothing updates them now: [`migrate_old_kerosene`] replaces them with the catalog's Kerosene.
+pub const OLD_KEROSENE: [&str; 2] = ["Kerosene.so", "Kerosene.so.disabled"];
+
+/// Moves `mods_root` from PengVIn's old build of Kerosene to the catalog entry `target`: installs
+/// it, switched on or off as the old build was, then removes the old build. Both keep Kerosene's
+/// settings in `.pengvin/data/Kerosene/`, so they stay. One that fails to install leaves the old
+/// build as it was.
+pub fn migrate_old_kerosene(
+    snapshot: &CatalogSnapshot,
+    target: &str,
+    mods_root: &Path,
+    on_progress: impl FnMut(String),
+) -> Result<Vec<String>> {
+    move_off_old_kerosene(mods_root, key_id(target), || {
+        install_mod(snapshot, target, mods_root, InstallMode::PrebuiltPreferred, on_progress)
+    })
+}
+
+/// [`migrate_old_kerosene`] with the install step as `install`, which puts the package `id` in
+/// `mods_root`.
+fn move_off_old_kerosene(
+    mods_root: &Path,
+    id: &str,
+    install: impl FnOnce() -> Result<Vec<String>>,
+) -> Result<Vec<String>> {
+    let was_on = old_kerosene_on(mods_root);
+    let names = install()?;
+    retire_old_kerosene(mods_root, id, was_on)?;
+    Ok(names)
+}
+
+/// Whether the title loads PengVIn's old build of Kerosene from `mods_root`, as discovery sees it:
+/// `Kerosene.so` there and `Kerosene = true` in `.pengvin/state.toml`. The Mods page seeds that
+/// file before it lists the old build, so one the title loads has its switch there.
+fn old_kerosene_on(mods_root: &Path) -> bool {
+    let old = mods_root.join(OLD_KEROSENE[0]);
+    pengvin_runtime::mods::discover_packages(mods_root).all.iter().any(|found| {
+        found.status == pengvin_runtime::mods::ModStatus::Active && found.library.as_ref() == Some(&old)
+    })
+}
+
+/// After the package `id` is installed: switches it as the old build was (`on`), and removes the
+/// old build.
+fn retire_old_kerosene(mods_root: &Path, id: &str, on: bool) -> Result<()> {
+    pengvin_runtime::mods::save_enabled_override(mods_root, id, on).with_context(|| format!("switching {id}"))?;
+    for name in OLD_KEROSENE {
+        let file = mods_root.join(name);
+        match fs::remove_file(&file) {
+            Err(why) if why.kind() != io::ErrorKind::NotFound => return Err(why).with_context(|| file.display().to_string()),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// The mods [`update_mod`] leaves switched off after installing the entry `target` in `mods_root`:
 /// with it switched off, it and each mod it needs that is there switched off.
 fn kept_off(catalog: &Catalog, target: &str, mods_root: &Path) -> Result<Vec<String>> {
@@ -2747,6 +2805,75 @@ mod tests {
         };
         assert_eq!(dependents("vise"), [("palmshift".to_owned(), "palmshift".to_owned())]);
         assert_eq!(dependents(&on_branch("vise")), [(on_branch("palmshift"), "palmshift".to_owned())]);
+    }
+
+    #[test]
+    fn the_old_kerosene_goes_and_the_package_takes_its_switch_and_settings() {
+        for on in [true, false] {
+            let tmp = tempfile::tempdir().unwrap();
+            let mods = tmp.path();
+            let [switched_on, switched_off] = OLD_KEROSENE;
+            fs::write(mods.join(if on { switched_on } else { switched_off }), b"old build").unwrap();
+            let settings = mods.join(".pengvin/data/Kerosene/settings.ini");
+            fs::create_dir_all(settings.parent().unwrap()).unwrap();
+            fs::write(&settings, "language=fr-FR\n").unwrap();
+            // The install switched the package on.
+            pengvin_runtime::mods::save_enabled_override(mods, KEROSENE, true).unwrap();
+
+            retire_old_kerosene(mods, KEROSENE, on).unwrap();
+
+            assert_eq!(pengvin_runtime::mods::switched_on(mods, KEROSENE), on, "on {on}");
+            assert!(OLD_KEROSENE.iter().all(|name| !mods.join(name).exists()), "on {on}");
+            assert_eq!(fs::read_to_string(&settings).unwrap(), "language=fr-FR\n", "on {on}");
+        }
+    }
+
+    #[test]
+    fn migration_preserves_the_old_kerosene_enabled_state() {
+        // (old file, `Kerosene` in state.toml, whether the title loaded it)
+        let cases = [
+            // Discovery loads a loose library only when state.toml switches it on.
+            ("Kerosene.so", None, false),
+            ("Kerosene.so", Some(true), true),
+            ("Kerosene.so", Some(false), false),
+            ("Kerosene.so.disabled", None, false),
+            ("Kerosene.so.disabled", Some(true), false),
+        ];
+        for (file, saved, on) in cases {
+            let tmp = tempfile::tempdir().unwrap();
+            let mods = tmp.path();
+            fs::write(mods.join(file), b"old build").unwrap();
+            if let Some(saved) = saved {
+                pengvin_runtime::mods::save_enabled_override(mods, "Kerosene", saved).unwrap();
+            }
+            let case = format!("{file} saved {saved:?}");
+
+            let names = move_off_old_kerosene(mods, KEROSENE, || {
+                // What an install leaves: the package, switched on.
+                fs::create_dir(mods.join(KEROSENE)).unwrap();
+                pengvin_runtime::mods::save_enabled_override(mods, KEROSENE, true).unwrap();
+                Ok(vec!["Kerosene".to_owned()])
+            })
+            .unwrap();
+
+            assert_eq!(names, ["Kerosene"], "{case}");
+            assert_eq!(pengvin_runtime::mods::switched_on(mods, KEROSENE), on, "{case}");
+            assert!(OLD_KEROSENE.iter().all(|name| !mods.join(name).exists()), "{case}");
+        }
+    }
+
+    #[test]
+    fn a_failed_install_leaves_the_old_kerosene_as_it_was() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mods = tmp.path();
+        fs::write(mods.join("Kerosene.so"), b"old build").unwrap();
+        pengvin_runtime::mods::save_enabled_override(mods, "Kerosene", false).unwrap();
+
+        assert!(move_off_old_kerosene(mods, KEROSENE, || anyhow::bail!("offline")).is_err());
+
+        assert_eq!(fs::read(mods.join("Kerosene.so")).unwrap(), b"old build");
+        assert!(!pengvin_runtime::mods::switched_on(mods, "Kerosene"));
+        assert!(!pengvin_runtime::mods::switched_on(mods, KEROSENE));
     }
 
     #[test]

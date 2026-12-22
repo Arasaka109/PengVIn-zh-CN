@@ -1,7 +1,7 @@
 use super::*;
 use crate::d3d12x::backend::NativeImageHandle;
 use crate::d3d12x::textures;
-use crate::external::rr;
+use crate::external::{raw as reflections, rr};
 use crate::host_rt::parts::Part;
 use crate::vk::compute::Storage;
 use crate::vk::dlssg::OwnImage;
@@ -11,10 +11,13 @@ use crate::vk::ffi::{
 };
 use crate::vk::ngx::{NgxImageViewInfoVk, Reconstruction};
 use crate::vk::{NativeImage, VkContext, dlssg};
+use std::collections::VecDeque;
+use std::sync::MutexGuard;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 static USERS: AtomicUsize = AtomicUsize::new(0);
-static MATERIAL: Mutex<Option<Material>> = Mutex::new(None);
+static MATERIALS: Mutex<VecDeque<Material>> = Mutex::new(VecDeque::new());
+const VIEWS: usize = 4;
 
 pub(crate) struct Tracking;
 
@@ -31,7 +34,7 @@ pub(crate) fn track() -> Tracking {
 impl Drop for Tracking {
     fn drop(&mut self) {
         if USERS.fetch_sub(1, Ordering::Relaxed) == 1 {
-            MATERIAL.lock().unwrap_or_else(|e| e.into_inner()).take();
+            materials().clear();
             HIT.lock().unwrap_or_else(|e| e.into_inner()).take();
         }
     }
@@ -41,6 +44,7 @@ pub(crate) fn enabled() -> bool {
     USERS.load(Ordering::Relaxed) != 0
 }
 
+#[derive(Clone, Copy)]
 struct Material {
     frame: u64,
     sequence: u64,
@@ -49,10 +53,19 @@ struct Material {
     targets: [(u64, NativeImageHandle); 3],
 }
 
+fn materials() -> MutexGuard<'static, VecDeque<Material>> {
+    MATERIALS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 pub(crate) fn observe(depth: [u64; 2], motion: (u64, u64), targets: [(u64, NativeImageHandle); 3]) {
     let frame = crate::frame::current();
     let sequence = crate::external::upscaler_dispatches();
-    *MATERIAL.lock().unwrap_or_else(|e| e.into_inner()) = Some(Material {
+    let mut materials = materials();
+    materials.retain(|m| m.depth != depth || m.motion != motion);
+    if materials.len() == VIEWS {
+        materials.pop_front();
+    }
+    materials.push_back(Material {
         frame,
         sequence,
         depth,
@@ -63,6 +76,7 @@ pub(crate) fn observe(depth: [u64; 2], motion: (u64, u64), targets: [(u64, Nativ
 
 pub(super) struct Inputs {
     pub images: [RawImage; 3],
+    pub hit_distance: RawImage,
     pub view: [[f32; 4]; 4],
     pub projection: [[f32; 4]; 4],
     resources: Resources,
@@ -70,6 +84,7 @@ pub(super) struct Inputs {
 
 pub(super) struct Resources {
     _held: [Arc<NativeImage>; 3],
+    _merged: Option<reflections::Merged>,
     sources: [Option<Arc<NativeImage>>; 3],
 }
 
@@ -110,11 +125,13 @@ impl Borrowed {
 }
 
 pub(super) fn take(u: &Upscale, frame: &Frame, raw: &RawFrame) -> Option<Inputs> {
-    let material = MATERIAL.lock().unwrap_or_else(|e| e.into_inner()).take()?;
-    if material.sequence != crate::external::upscaler_dispatches()
-        || !material.depth.contains(&u.depth.image)
-        || u.depth.image == 0
-        || material.motion.1 != u.motion.image
+    let dispatch = crate::external::upscaler_dispatches();
+    let material = *materials().iter().rev().find(|m| {
+        dispatch.wrapping_sub(m.sequence) <= 1
+            && m.depth.contains(&u.depth.image)
+            && m.motion.1 == u.motion.image
+    })?;
+    if u.depth.image == 0
         || u.motion.image == 0
         || !(frame.fov > 0.0
             && frame.fov < std::f32::consts::PI
@@ -180,13 +197,49 @@ pub(super) fn take(u: &Upscale, frame: &Frame, raw: &RawFrame) -> Option<Inputs>
     });
     Some(Inputs {
         images,
+        hit_distance: RawImage::default(),
         view,
         projection,
         resources: Resources {
             sources,
             _held: held,
+            _merged: None,
         },
     })
+}
+
+impl Inputs {
+    pub(super) fn merge(&mut self, u: &Upscale, frame: &Frame) -> Result<Option<Arc<OwnImage>>, String> {
+        let (Some(camera), Some([_, _, depth])) = (frame.camera, &u.inputs) else {
+            return Ok(None);
+        };
+        let tall = (0.5 * frame.fov).tan();
+        let scene = reflections::Scene {
+            normal: self.images[1].view,
+            specular: self.images[2].view,
+            depth: depth.clone(),
+            camera,
+            scale: [tall * frame.output[0] as f32 / frame.output[1] as f32, tall],
+        };
+        let Some(merged) = reflections::merge(u.cmd, frame.render, scene)? else {
+            return Ok(None);
+        };
+        for (to, from) in self.images[1..].iter_mut().zip([&merged.normal, &merged.specular]) {
+            (to.image, to.view, to.format) = (from.image, from.view, VK_FORMAT_R8G8B8A8_UNORM as i32);
+        }
+        let distance = merged.distance.clone();
+        self.hit_distance = RawImage {
+            image: distance.image,
+            view: distance.view,
+            format: VK_FORMAT_R16_SFLOAT as i32,
+            layout: VK_IMAGE_LAYOUT_GENERAL as i32,
+            aspect: VK_IMAGE_ASPECT_COLOR_BIT,
+            x: 0,
+            y: 0,
+        };
+        self.resources._merged = Some(merged);
+        Ok(Some(distance))
+    }
 }
 
 pub(crate) fn lighting_materials(
@@ -196,15 +249,14 @@ pub(crate) fn lighting_materials(
     size: [u32; 2],
 ) -> Option<[Arc<NativeImage>; 4]> {
     let ([(ba, b), (na, n), (sa, s)], (ma, motion)) = {
-        let material = MATERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        let m = material.as_ref()?;
-        if frame.wrapping_sub(m.frame) > 1
-            || crate::external::upscaler_dispatches().wrapping_sub(m.sequence) > 1
-            || depth.is_some_and(|d| !m.depth.contains(&d))
-            || motion.is_some_and(|v| v != m.motion.1)
-        {
-            return None;
-        }
+        let dispatch = crate::external::upscaler_dispatches();
+        let materials = materials();
+        let m = materials.iter().rev().find(|m| {
+            frame.wrapping_sub(m.frame) <= 1
+                && dispatch.wrapping_sub(m.sequence) <= 1
+                && depth.is_none_or(|d| m.depth.contains(&d))
+                && motion.is_none_or(|v| v == m.motion.1)
+        })?;
         (m.targets, m.motion)
     };
     Some([
@@ -335,7 +387,13 @@ impl Native {
     ) -> Result<Option<Reconstruction>, String> {
         let size = frame.render;
         let materials = || take(u, frame, raw);
-        let (inputs, hit) = if rr::active(Part::Reflections) {
+        let (inputs, hit) = if reflections::word() != 0 {
+            let Some(mut inputs) = materials() else {
+                return Ok(None);
+            };
+            let hit = inputs.merge(u, frame)?;
+            (inputs, hit)
+        } else if rr::active(Part::Reflections) {
             let dispatch = crate::external::upscaler_dispatches();
             let Some((inputs, hit)) = take_with_hit(&HIT, dispatch, u.motion.image, size, materials)
             else {

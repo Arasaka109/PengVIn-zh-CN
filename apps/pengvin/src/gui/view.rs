@@ -12,6 +12,7 @@ use pengvin_gui::{
 use pengvin_hle::modules::fidelityfx::{DLL, FRAMEGEN_DLL};
 use pengvin_game::frame_rate::Interval;
 use pengvin_game::resolution::{Fsr4Preset, Upscaler};
+use pengvin_gpu::external::dlss::Reconstruction;
 
 use crate::graphics_ui;
 use crate::install::{self, Installed};
@@ -75,7 +76,7 @@ impl Snapshot {
             let inherited_monitor = values.inherited.iter().find(|entry| entry.key == "display.monitor")
                 .and_then(|entry| entry.value.as_ref()?.as_str()).map(str::to_owned);
             let mut entries = entries(&resolved, values.current, &connectors);
-            if !resolved.settings.display.ray_regeneration && !driver.supports_ray_regeneration(&gpus) {
+            if !resolved.settings.display.ray_regeneration && !driver.supports_ray_regeneration(&resolved.settings, &gpus) {
                 entries.retain(|entry| entry.key != "display.ray_regeneration");
             }
             let selected = resolved.settings.driver.gpu;
@@ -326,10 +327,17 @@ fn entries(resolved: &Resolved, mut entries: Vec<Entry>, connectors: &[pengvin_l
                 };
             }
             "display.ray_reconstruction" => {
-                if setup::dlss_files(&resolved.settings).native && let Shape::Choice { options, .. } = &mut entry.shape {
-                    options.retain(|option| !matches!(option.value.as_str(), Some("a" | "b" | "c")));
+                let files = setup::dlss_files(&resolved.settings);
+                if let Shape::Choice { options, .. } = &mut entry.shape {
+                    options.retain(|option| {
+                        option.value.clone().try_into::<Reconstruction>().is_ok_and(|choice| {
+                            choice.active().is_none_or(|preset| {
+                                files.supports(preset) && (!files.native || !preset.legacy_ray())
+                            })
+                        })
+                    });
                 }
-                entry.help = "After restart, reduces ray tracing noise on GeForce RTX or RDNA 3 and newer.";
+                entry.help = "After restart, reduces ray tracing noise on GeForce RTX or RDNA 2 and newer.";
             }
             "display.dlss_preset" if display.ray_reconstruction.active().is_some() => entry.title = "Fallback DLSS preset".into(),
             shared::UPSCALER_QUALITY => {
@@ -604,6 +612,7 @@ pub fn checks(snapshot: &Snapshot) -> Vec<CheckItem> {
     for note in loaded.plan.iter().flatten() {
         let (title, detail, action) = match note {
             Note::Mesa(_) => ("Vulkan driver", "Patched RADV needs an update.", CheckAction::Setup),
+            Note::Graphics(Step::Mesa, _) => ("Vulkan driver", "Patched RADV rebuilds before launch.", CheckAction::Setup),
             Note::Graphics(step, _) => (step.title(), "Installs before launch.", CheckAction::Setup),
             Note::Hud => ("MangoHud", "Overlay not installed.", CheckAction::None),
             Note::Memory => ("Memory limit unavailable", "Requires systemd-run.", CheckAction::None),
@@ -642,7 +651,7 @@ pub fn checks(snapshot: &Snapshot) -> Vec<CheckItem> {
         });
     }
     if !problems.iter().any(|problem| matches!(problem, Failure::Driver(_)))
-        && !loaded.plan.iter().flatten().any(|note| matches!(note, Note::Mesa(_)))
+        && !loaded.plan.iter().flatten().any(|note| matches!(note, Note::Mesa(_) | Note::Graphics(Step::Mesa, _)))
     {
         let (driver, mark) = driver(loaded.driver.family);
         checks.push(check("Vulkan driver", driver.to_owned(), mark, CheckAction::None));

@@ -326,7 +326,7 @@ pengvin_core::section! {
         #[help = "M/L: sharpest, slowest. K: balanced. J: less ghosting, more flicker. E/F: fastest, softest."]
         pub dlss_preset: dlss::Preset = dlss::Preset::M,
         #[title = "AMD Ray Regeneration"]
-        #[help = "Reduces noise in reflections, indirect light and distant shadows on Radeon RX 9000 cards."]
+        #[help = "Reduces noise in reflections, indirect light and distant shadows on Radeon RX 6000 cards and newer."]
         pub ray_regeneration: bool = false,
         #[title = "Ray Reconstruction"]
         pub ray_reconstruction: dlss::Reconstruction = dlss::Reconstruction::Off,
@@ -2300,17 +2300,26 @@ impl Settings {
             return false;
         }
         let gpus = crate::run::driver::gpus();
-        crate::run::driver::Driver::choose(self, &gpus).supports_ray_regeneration(&gpus)
+        crate::run::driver::Driver::choose(self, &gpus).supports_ray_regeneration(self, &gpus)
     }
 
     pub fn dlss_files(&self, native: bool) -> dlss::Files {
         let mut files = dlss::Files::new(&self.paths.dlss(), self.display.dlss_preset, self.display.ray_reconstruction);
         files.native = native;
+        let gpus = crate::run::driver::gpus();
+        files.arithmetic = crate::run::driver::Driver::choose(self, &gpus).dlss_arithmetic(self, &gpus);
         files
     }
 
     pub fn live_upscaling(&self) -> bool {
         self.title.menu && self.display.fidelityfx().preset().is_some()
+    }
+
+    pub fn raw_reflections(&self) -> bool {
+        let display = &self.display;
+        let chosen = display.upscaler == Upscaler::Dlss && display.ray_reconstruction.active().is_some();
+        display.load_ray_tracing
+            && (chosen || self.live_upscaling() && crate::setup::dlss_models(self, true).iter().any(|model| model.ray()))
     }
 
     pub fn verified_xess(&self) -> bool {

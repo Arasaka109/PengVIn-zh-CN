@@ -186,6 +186,10 @@
       packages.${system} = {
         default = pengvin;
         inherit pengvin;
+        appimage = import ./nix/appimage.nix {
+          inherit pkgs cargoDeps rustPlatform;
+          source = self;
+        };
       };
 
       devShells.${system}.default = pkgs.mkShell {

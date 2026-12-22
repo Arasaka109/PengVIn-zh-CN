@@ -2283,6 +2283,7 @@ fn options_for(id: u32, code: &[u8], stage: HwStage, input: StageInputs) -> Shad
         long_sun_depth: super::c2::long_program(id),
         tree_fade: pengvin_shader::spirv::tree_cull(id, code),
         child_fade: pengvin_shader::spirv::child_cull(id, code),
+        raw_reflections: crate::external::raw::offered() && pengvin_shader::spirv::raw_reflection_program(id),
         target,
         gfx1151_buffers: initialized().is_some_and(|vk| vk.gfx1151_buffers),
         card_formats: super::card_formats::formats(),

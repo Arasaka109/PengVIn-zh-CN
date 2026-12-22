@@ -395,7 +395,7 @@ pub fn status(settings: &Settings, driver: &Driver) -> [Status; Step::ALL.len()]
     let ours = driver.icd.as_deref() == Some(settings.paths.radv_icd().as_path());
     let radv = match mesa.installed() {
         mesa::Installed::Current => State::Current,
-        mesa::Installed::Stale => State::Stale,
+        mesa::Installed::Stale | mesa::Installed::Broken { .. } => State::Stale,
         mesa::Installed::Missing if ours => State::Missing,
         mesa::Installed::Missing => State::Unused,
     };

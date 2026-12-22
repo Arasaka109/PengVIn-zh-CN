@@ -1,0 +1,401 @@
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+
+use super::{constants, rr, words};
+use crate::d3d12x::{backend, release_slots, sync, textures};
+use crate::host_rt::parts::Part;
+use crate::vk::compute::Storage;
+use crate::vk::dlssg::{OwnImage, barrier};
+use crate::vk::ffi::*;
+use crate::vk::{NativeImage, VkContext};
+
+const DEPTH: &[u32] = &[20, 40, 41];
+const DISTANCE: &[u32] = &[34];
+const RAYS: &[u32] = &[42];
+const LAYER: &[u32] = &[17];
+const LIGHT: &[u32] = &[2, 10, 26];
+const SURFACE: &[u32] = &[28, 87];
+
+const SCALES: u64 = 22;
+const EXPOSURE: u64 = 86;
+const GLASS: u64 = 117;
+const FRAME: u64 = 129;
+const WEIGHT: u64 = 0x90;
+
+const RECENT: u32 = 4;
+const SURFACES: usize = 4;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Layer {
+    Opaque,
+    Water,
+    Glass,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Step {
+    Rays(Layer),
+    Resolve(Layer),
+}
+
+pub(crate) fn step(program: u32) -> Option<Step> {
+    use Layer::*;
+    use Step::*;
+    match program {
+        0x8ca1_c13c | 0xef45_7212 => Some(Rays(Opaque)),
+        0x1f9c_dd18 | 0x3c96_0bd5 => Some(Rays(Water)),
+        0xe958_f61e | 0xf023_00a7 => Some(Rays(Glass)),
+        0x0e62_5660 | 0x69fb_d5de => Some(Resolve(Opaque)),
+        0xeb85_3a8f => Some(Resolve(Water)),
+        0xd1f7_f58d => Some(Resolve(Glass)),
+        _ => None,
+    }
+}
+
+static OFFERED: OnceLock<()> = OnceLock::new();
+static WORD: AtomicU32 = AtomicU32::new(0);
+static RECONSTRUCTED: AtomicU32 = AtomicU32::new(0);
+
+pub fn offer() {
+    let _ = OFFERED.set(());
+}
+
+pub fn offered() -> bool {
+    OFFERED.get().is_some()
+}
+
+fn now() -> u32 {
+    (crate::frame::current() as u32) << 1 | 1
+}
+
+pub(super) fn reconstructed() {
+    RECONSTRUCTED.store(now(), Ordering::Relaxed);
+}
+
+fn recent(last: u32, now: u32) -> bool {
+    last != 0 && now.wrapping_sub(last) <= RECENT << 1
+}
+
+pub fn begin(full: bool) -> bool {
+    let now = now();
+    let raw = full && rr::active(Part::Reflections) && recent(RECONSTRUCTED.load(Ordering::Relaxed), now);
+    let before = WORD.swap(if raw { now } else { 0 }, Ordering::Relaxed);
+    if raw != (before != 0) {
+        tracing::info!(raw, "ray reconstruction: raw reflections");
+        *state() = State::default();
+    }
+    raw
+}
+
+pub(crate) fn word() -> u32 {
+    WORD.load(Ordering::Relaxed)
+}
+
+#[derive(Clone)]
+struct Traced {
+    distance: Arc<NativeImage>,
+    rays: Arc<NativeImage>,
+    water: Option<[Arc<NativeImage>; 2]>,
+}
+
+struct Guide {
+    dispatch: u64,
+    size: [u32; 2],
+    image: Arc<OwnImage>,
+}
+
+#[derive(Default)]
+struct State {
+    traced: [Option<Traced>; 3],
+    /// Water surfaces and the depths drawn with them, the newest last.
+    surfaces: VecDeque<[Arc<NativeImage>; 2]>,
+    guides: [Option<Guide>; 3],
+    merged: Option<([u32; 2], [Arc<OwnImage>; 3])>,
+}
+
+static STATE: Mutex<State> = Mutex::new(State {
+    traced: [None, None, None],
+    surfaces: VecDeque::new(),
+    guides: [None, None, None],
+    merged: None,
+});
+
+fn state() -> MutexGuard<'static, State> {
+    STATE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn image(table: u32, slot: u64, formats: &[u32], size: Option<[u32; 2]>) -> Option<Arc<NativeImage>> {
+    let (va, 0, id) = release_slots::view_of(&words(u64::from(table) + slot * 32)?)? else {
+        return None;
+    };
+    let native = textures::from_slot(va, id)?;
+    let d = &native.desc;
+    ((formats.is_empty() || formats.contains(&d.dxgi_format))
+        && size.is_none_or(|size| [d.width, d.height] == size)
+        && d.samples == 1
+        && d.array_layers == 1
+        && d.image_type == VK_IMAGE_TYPE_2D
+        && native.default_view != 0
+        && native.effective_usage & VK_IMAGE_USAGE_SAMPLED_BIT != 0)
+        .then_some(native)
+}
+
+fn rays(layer: Layer, pass: u32) -> Option<Traced> {
+    let rays = image(pass, 17, RAYS, None)?;
+    let size = Some([rays.desc.width, rays.desc.height]);
+    Some(Traced {
+        distance: image(pass, 15, DISTANCE, size)?,
+        water: match layer {
+            Layer::Water => Some([image(pass, 9, SURFACE, size)?, image(pass, 3, DEPTH, size)?]),
+            _ => None,
+        },
+        rays,
+    })
+}
+
+/// What a water or glass resolve reads itself. Its list can be recorded before its own prepass, whose images are
+/// then not the last seen.
+fn resolved(state: &State, layer: Layer, pass: u32) -> Option<Traced> {
+    let rays = image(pass, 5, RAYS, None)?;
+    let size = Some([rays.desc.width, rays.desc.height]);
+    let water = match layer {
+        Layer::Opaque => return None,
+        Layer::Water => {
+            let depth = image(pass, 4, DEPTH, size)?;
+            let [surface, _] = state.surfaces.iter().find(|[_, known]| known.image == depth.image)?;
+            Some([surface.clone(), depth])
+        }
+        Layer::Glass => None,
+    };
+    Some(Traced { distance: image(pass, 2, DISTANCE, size)?, rays, water })
+}
+
+fn own(size: [u32; 2], format: VkFormat, what: &str) -> Result<Arc<OwnImage>, String> {
+    let ctx = backend::get().ok_or("no Vulkan device")?.ctx;
+    let usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
+    OwnImage::new(ctx, size, format, usage, VK_IMAGE_ASPECT_COLOR_BIT, what).map(Arc::new)
+}
+
+fn address(table: u32, slot: u64, at: u64) -> Option<[u32; 2]> {
+    let va = constants(table, slot)? + at;
+    if !va.is_multiple_of(4) || !crate::um::mapped(va as usize, 8) {
+        return None;
+    }
+    let va = crate::um::to_gpu_va(va);
+    Some([va as u32, (va >> 32) as u32])
+}
+
+type Resolve = Storage<8, 0, 4, 6>;
+
+fn resolve(ctx: &'static VkContext, layer: Layer) -> Result<&'static Resolve, String> {
+    static PASSES: [OnceLock<Result<Resolve, String>>; 3] = [const { OnceLock::new() }; 3];
+    PASSES[layer as usize]
+        .get_or_init(|| {
+            let code: &[u8] = match layer {
+                Layer::Opaque => include_bytes!(concat!(env!("OUT_DIR"), "/raw_opaque.raw.spv")),
+                Layer::Water => include_bytes!(concat!(env!("OUT_DIR"), "/raw_water.raw.spv")),
+                Layer::Glass => include_bytes!(concat!(env!("OUT_DIR"), "/raw_glass.raw.spv")),
+            };
+            Storage::new(ctx, code, "raw reflections").map_err(|why| why.to_string())
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
+fn replace(cmd: VkCommandBuffer, global: u32, pass: u32, layer: Layer) -> Result<(), String> {
+    let ctx = backend::get().ok_or("no Vulkan device")?.ctx;
+    let mut state = state();
+    let traced = resolved(&state, layer, pass)
+        .or_else(|| state.traced[layer as usize].clone())
+        .ok_or("its rays were not seen")?;
+    let size = [traced.rays.desc.width, traced.rays.desc.height];
+    let bound = |table, slot, formats, what: &str| {
+        image(table, slot, formats, Some(size)).ok_or_else(|| format!("its {what} is not one of {formats:?} at {size:?}"))
+    };
+    let (light, output) = match layer {
+        Layer::Opaque => (6, 17),
+        Layer::Water | Layer::Glass => (9, 11),
+    };
+    let (surface, depth) = match (layer, &traced.water) {
+        (Layer::Water, Some([surface, depth])) => (surface.clone(), depth.clone()),
+        (Layer::Water, None) => return Err("its surface was not seen".into()),
+        (Layer::Opaque, _) => (bound(pass, 12, SURFACE, "material")?, traced.distance.clone()),
+        (Layer::Glass, _) => (bound(global, GLASS, LAYER, "surface")?, traced.distance.clone()),
+    };
+    let light = bound(pass, light, LIGHT, "light")?;
+    let exposure = image(global, EXPOSURE, &[], None).ok_or("no exposure")?;
+    let output = bound(pass, output, RAYS, "output")?;
+    let lit = output.typed_storage_view().map_err(|why| why.to_string())?;
+    let [a, b] = address(global, SCALES, 0).ok_or("no exposure scale")?;
+    let [c, d] = address(global, FRAME, WEIGHT).ok_or("no frame constants")?;
+    let inputs = [light, traced.rays.clone(), traced.distance.clone(), exposure, surface, depth];
+    let guide = match &state.guides[layer as usize] {
+        Some(guide) if guide.size == size => guide.image.clone(),
+        _ => own(size, VK_FORMAT_R32G32B32A32_UINT, "raw reflection guide")?,
+    };
+    let run = resolve(ctx, layer)?;
+    barrier(ctx, cmd, guide.to_general().as_slice());
+    let [light, rays, distance, exposure, surface, depth] = inputs.each_ref().map(|i| i.default_view);
+    let views = [light, rays, distance, exposure, surface, depth, lit, guide.view];
+    unsafe { run.dispatch(cmd, views, [], [a, b, c, d], [size[0].div_ceil(8), size[1].div_ceil(8), 1]) };
+    barrier(ctx, cmd, &[]);
+    sync::hold(cmd, (inputs, output, guide.clone()));
+    state.guides[layer as usize] = Some(Guide { dispatch: super::upscaler_dispatches(), size, image: guide });
+    Ok(())
+}
+
+pub(crate) fn record(cmd: VkCommandBuffer, global: u32, pass: u32, step: Step) -> bool {
+    if word() == 0 {
+        return false;
+    }
+    match step {
+        Step::Rays(layer) => {
+            let traced = rays(layer, pass);
+            let mut state = state();
+            if let Some([surface, depth]) = traced.as_ref().and_then(|t| t.water.as_ref()) {
+                state.surfaces.retain(|[_, known]| known.image != depth.image);
+                if state.surfaces.len() == SURFACES {
+                    state.surfaces.pop_front();
+                }
+                state.surfaces.push_back([surface.clone(), depth.clone()]);
+            }
+            state.traced[layer as usize] = traced;
+            false
+        }
+        Step::Resolve(layer) => {
+            let result = replace(cmd, global, pass, layer);
+            if let Err(why) = &result {
+                static REFUSED: [std::sync::Once; 3] = [const { std::sync::Once::new() }; 3];
+                REFUSED[layer as usize].call_once(|| tracing::warn!(?layer, %why, "ray reconstruction: the title's reflection filter stays"));
+            }
+            result.is_ok()
+        }
+    }
+}
+
+pub(super) struct Merged {
+    pub normal: Arc<OwnImage>,
+    pub specular: Arc<OwnImage>,
+    pub distance: Arc<OwnImage>,
+}
+
+pub(super) struct Scene {
+    pub normal: VkImageView,
+    pub specular: VkImageView,
+    pub depth: Arc<NativeImage>,
+    pub camera: [[f32; 3]; 4],
+    pub scale: [f32; 2],
+}
+
+pub(super) fn merge(cmd: VkCommandBuffer, size: [u32; 2], scene: Scene) -> Result<Option<Merged>, String> {
+    let ctx = backend::get().ok_or("no Vulkan device")?.ctx;
+    let mut state = state();
+    let dispatch = super::upscaler_dispatches();
+    let [opaque, water, glass] = state.guides.each_ref().map(|guide| {
+        guide.as_ref().filter(|g| g.size == size && dispatch.wrapping_sub(g.dispatch) <= 1).map(|g| g.image.clone())
+    });
+    let Some(opaque) = opaque else {
+        return Ok(None);
+    };
+    let layers = u32::from(water.is_some()) | u32::from(glass.is_some()) << 1;
+    let guides = [opaque.clone(), water.unwrap_or_else(|| opaque.clone()), glass.unwrap_or(opaque)];
+    if state.merged.as_ref().is_none_or(|(old, _)| *old != size) {
+        state.merged = Some((size, [
+            own(size, VK_FORMAT_R8G8B8A8_UNORM, "ray reconstruction normals")?,
+            own(size, VK_FORMAT_R8G8B8A8_UNORM, "ray reconstruction specular")?,
+            own(size, VK_FORMAT_R16_SFLOAT, "ray reconstruction distance")?,
+        ]));
+    }
+    static PASS: OnceLock<Result<Storage<9, 0, 12, 6>, String>> = OnceLock::new();
+    let pass = PASS
+        .get_or_init(|| {
+            Storage::new(ctx, include_bytes!(concat!(env!("OUT_DIR"), "/layers.raw.spv")), "ray reconstruction layers")
+                .map_err(|why| why.to_string())
+        })
+        .as_ref()
+        .map_err(Clone::clone)?;
+    let (_, [normal, specular, distance]) = state.merged.clone().unwrap();
+    let fresh: smallvec::SmallVec<[_; 3]> = [&normal, &specular, &distance].into_iter().filter_map(|i| i.to_general()).collect();
+    barrier(ctx, cmd, &fresh);
+    let [_, up, right, forward] = scene.camera;
+    let row = |v: [f32; 3], w: f32| [v[0], v[1], v[2], w].map(f32::to_bits);
+    let mut push = [0; 12];
+    for (to, from) in push.as_chunks_mut::<4>().0.iter_mut().zip([row(right, scene.scale[0]), row(up, scene.scale[1]), row(forward, layers as f32)]) {
+        *to = from;
+    }
+    let [opaque, water, glass] = guides.each_ref().map(|g| g.view);
+    let views = [scene.normal, scene.specular, scene.depth.default_view, opaque, water, glass, normal.view, specular.view, distance.view];
+    unsafe { pass.dispatch(cmd, views, [], push, [size[0].div_ceil(8), size[1].div_ceil(8), 1]) };
+    barrier(ctx, cmd, &[]);
+    sync::hold(cmd, (guides, scene.depth, normal.clone(), specular.clone(), distance.clone()));
+    Ok(Some(Merged { normal, specular, distance }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "hardware: a Vulkan GPU"]
+    fn the_water_resolve_scales_its_light_and_clears_texels_without_a_ray() {
+        let ctx = VkContext::global().expect("Vulkan");
+        let host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        let color = VK_IMAGE_ASPECT_COLOR_BIT;
+        let size = [2u32, 1];
+        let floats = |v: &[f32]| v.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
+        let words = |v: &[u32]| v.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
+        let light = [0.5, 0.25, 0.125, 1.0];
+        let inputs = [
+            (VK_FORMAT_R32G32B32A32_SFLOAT, floats(&[light, light].concat())),
+            (VK_FORMAT_R32_UINT, words(&[0, u32::MAX])),
+            (VK_FORMAT_R32_SFLOAT, floats(&[8.0; 2])),
+            (VK_FORMAT_R32_SFLOAT, floats(&[1.0; 2])),
+            (VK_FORMAT_R8G8B8A8_UNORM, [128, 128, 128, 16].repeat(2)),
+            (VK_FORMAT_R32_SFLOAT, floats(&[0.5; 2])),
+            // The output and the guide, as an earlier frame left them.
+            (VK_FORMAT_R32_UINT, words(&[0xdead_beef; 2])),
+            (VK_FORMAT_R32G32B32A32_UINT, words(&[7; 8])),
+        ];
+        let usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        let images = inputs.each_ref().map(|(format, bytes)| {
+            let more = match *format {
+                VK_FORMAT_R32_UINT | VK_FORMAT_R32G32B32A32_UINT => VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                _ => 0,
+            };
+            let image = OwnImage::new(ctx, size, *format, usage | more, color, "test").unwrap();
+            let from = ctx.create_buffer(bytes.len() as u64, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, host, false).unwrap();
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), from.mapped, bytes.len()) };
+            (image, from)
+        });
+        let scales = ctx.create_buffer(16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, host, true).unwrap();
+        unsafe { scales.mapped.cast::<[f32; 4]>().write_unaligned([4.0, 0.5, 1.0, 0.0]) };
+        let lit = ctx.create_buffer(8, VK_BUFFER_USAGE_TRANSFER_DST_BIT, host, false).unwrap();
+        let guide = ctx.create_buffer(32, VK_BUFFER_USAGE_TRANSFER_DST_BIT, host, false).unwrap();
+        let whole = VkBufferImageCopy2::packed(0, VkImageSubresourceLayers::single(color, 0, 0), [size[0], size[1], 1]);
+        let pass = resolve(ctx, Layer::Water).unwrap();
+        ctx.submit_one_shot(ctx.compute_queue(), |cmd| {
+            barrier(ctx, cmd, &images.iter().filter_map(|(image, _)| image.to_general()).collect::<Vec<_>>());
+            for (image, from) in &images {
+                unsafe { ctx.buffer_to_image(cmd, from.buffer, (image.image, VK_IMAGE_LAYOUT_GENERAL), &[whole]) };
+            }
+            barrier(ctx, cmd, &[]);
+            let [a, b] = [scales.device_address, scales.device_address + 8].map(|at| [at as u32, (at >> 32) as u32]);
+            unsafe { pass.dispatch(cmd, images.each_ref().map(|(i, _)| i.view), [], [a[0], a[1], b[0], b[1]], [1; 3]) };
+            barrier(ctx, cmd, &[]);
+            for (from, to) in [(&images[6].0, &lit), (&images[7].0, &guide)] {
+                unsafe { ctx.image_to_buffer(cmd, (from.image, VK_IMAGE_LAYOUT_GENERAL), to.buffer, &[whole]) };
+            }
+            barrier(ctx, cmd, &[]);
+            Ok(())
+        })
+        .unwrap();
+        let [traced, bare] = unsafe { lit.mapped.cast::<[u32; 2]>().read_unaligned() };
+        let guide = unsafe { guide.mapped.cast::<[[u32; 4]; 2]>().read_unaligned() };
+        let unit = 2f32.powi((traced >> 27) as i32 - 24);
+        assert_eq!([0, 9, 18].map(|at| ((traced >> at) & 511) as f32 * unit), [1.0, 0.5, 0.25], "four times a half");
+        assert_eq!(bare, 0, "no ray");
+        assert_eq!(guide[0][1..3], [0.5f32.to_bits(), 8.0f32.to_bits()], "depth and distance");
+        assert_eq!(guide[1], [0; 4]);
+    }
+}

@@ -61,6 +61,9 @@ pub fn step(handoff: StepHandoff, channel: &Channel) -> ExitCode {
     if handoff.decided.shadow_batch.is_on() {
         pengvin_gpu::d3d12x::enable_shadow_batch();
     }
+    if handoff.settings.raw_reflections() {
+        pengvin_gpu::external::raw::offer();
+    }
     let said = match handoff.work {
         Work::Inspect { smart } => {
             precompile::inspect(&handoff.settings.paths.cache, handoff.stamp.inputs(game), smart).map_or_else(

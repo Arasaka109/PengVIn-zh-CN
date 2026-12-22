@@ -1,0 +1,194 @@
+import { Ink, Action, ActionKind, Icon, Glyph, PageTitle, SectionTitle, BodyText, Caption, MonoText } from "../../crates/pengvin-gui/ui/kit.slint";
+import { FramedWindow, TitleBar } from "../../crates/pengvin-gui/ui/window.slint";
+import { LogPane } from "../../crates/pengvin-gui/ui/log.slint";
+
+export enum State { checking, ready, running, stopping, stopped, failed, installed }
+
+component Step inherits HorizontalLayout {
+    in property <string> label;
+    in property <string> detail;
+    in property <string> machine;
+    in property <string> graphics;
+    in property <bool> done;
+    in property <bool> active;
+    in property <bool> failed;
+    spacing: 12px;
+    height: 62px;
+    VerticalLayout {
+        padding-top: 1px; alignment: start;
+        Icon {
+            name: root.done ? "check" : root.failed ? "cross" : root.active ? "active-dot" : "pending-ring";
+            colour: root.done ? Ink.ok : root.failed ? Ink.link : root.active ? Ink.accent : Ink.line;
+        }
+    }
+    VerticalLayout {
+        spacing: 3px; alignment: start; horizontal-stretch: 1;
+        Text {
+            text: root.label; color: root.active || root.done || root.failed ? Ink.text : Ink.muted;
+            font-size: Ink.body-size; font-weight: Ink.semibold; overflow: elide;
+        }
+        if root.detail != "": Caption { text: root.detail; }
+        if root.machine != "": HorizontalLayout {
+            spacing: 9px;
+            Caption { text: root.machine; overflow: elide; wrap: no-wrap; }
+            Caption { text: "AVX2"; }
+            if root.graphics != "": Caption { text: root.graphics; }
+            Rectangle { horizontal-stretch: 1; }
+        }
+    }
+}
+
+component Note inherits HorizontalLayout {
+    in property <string> icon;
+    in property <string> label;
+    in property <string> detail;
+    spacing: 14px;
+    VerticalLayout { alignment: start; padding-top: 2px; Glyph { name: root.icon; colour: Ink.muted; width: 18px; height: 18px; } }
+    VerticalLayout {
+        spacing: 5px; horizontal-stretch: 1;
+        Text { text: root.label; font-size: Ink.body-size; font-weight: Ink.semibold; color: Ink.text; }
+        BodyText { text: root.detail; color: Ink.muted; }
+    }
+}
+
+export component Installer inherits FramedWindow {
+    callback minimize-requested <=> root.request-minimize;
+    title: "Install PengVIn";
+    preferred-width: 1010px; preferred-height: 680px;
+    min-width: 800px; min-height: 530px;
+    in property <State> state;
+    in property <int> step;
+    in property <string> machine;
+    in property <string> graphics;
+    in property <string> packages;
+    in property <string> rust;
+    in property <bool> existing;
+    in property <string> warning;
+    in property <string> failure;
+    in property <string> detail;
+    in property <string> elapsed;
+    in property <int> percent: -1;
+    in property <string> transfer;
+    in property <string> speed;
+    in property <string> output;
+    in property <int> attempt;
+    in property <bool> can-stop;
+    in-out property <bool> show-log;
+    callback start();
+    callback stop();
+    callback open();
+    private property <bool> running: root.state == State.running || root.state == State.stopping;
+    private property <bool> finished: root.state == State.installed;
+    private property <bool> retry: root.state == State.failed || root.state == State.stopped;
+    private property <bool> welcome: root.state == State.ready;
+    private property <bool> compact: self.width < 920px;
+    private property <string> heading: root.state == State.checking ? "Checking this computer"
+        : root.welcome ? "Install PengVIn" : root.finished ? "PengVIn is installed"
+        : root.state == State.stopped ? "Installation stopped" : root.state == State.stopping ? "Stopping installation"
+        : root.state == State.failed ? "Installation failed" : root.step == 1 ? "Installing system packages"
+        : root.step == 2 ? "Setting up Rust" : root.step == 3 ? "Setting up Radicle"
+        : root.step == 4 ? "Downloading PengVIn" : root.step == 5 ? "Building PengVIn" : "Checking this computer";
+    private property <string> summary: root.failure != "" ? root.failure
+        : root.welcome ? "The stable release will be built on this computer and added to your applications."
+        : root.finished ? "Open PengVIn here or from your applications menu."
+        : root.state == State.stopped ? "You can reuse the files already downloaded."
+        : !root.running ? "" : root.step == 1 ? "Your system may ask for permission to install missing packages."
+        : root.step == 2 ? "The build uses the Rust version selected by PengVIn."
+        : root.step == 3 ? "Radicle will keep the signed source available for updates."
+        : root.step == 4 ? "PengVIn checks the maintainer’s signature before building the downloaded source."
+        : root.step == 5 ? "The first build can take several minutes. You can leave this window in the background." : "";
+    HorizontalLayout {
+        init => { Ink.focus-visible = true; }
+        x: 0; y: 0; width: root.width; height: root.height;
+        Rectangle {
+            width: root.compact ? 236px : 268px; background: Ink.raised;
+            border-top-left-radius: Ink.window-radius; border-bottom-left-radius: Ink.window-radius;
+            VerticalLayout {
+                padding: root.compact ? 18px : 24px;
+                brand := HorizontalLayout {
+                    height: 42px; spacing: 14px;
+                    VerticalLayout { alignment: center; Image { source: root.icon; width: 34px; height: 34px; } }
+                    VerticalLayout {
+                        spacing: 1px;
+                        SectionTitle { text: "PengVIn"; }
+                        Caption { text: "Installer"; }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+                Rectangle { height: 25px; }
+                for label[index] in ["Check this computer", "System packages", "Rust", "Radicle", "Download PengVIn", "Build and install"]: Step {
+                    label: label;
+                    active: root.step == index && !root.retry && !root.welcome;
+                    failed: root.step == index && root.state == State.failed;
+                    done: root.step > index || (root.welcome && index == 1 && root.packages == "Already installed");
+                    machine: index == 0 ? root.machine : "";
+                    graphics: index == 0 ? root.graphics : "";
+                    detail: index == 1 ? root.packages : index == 2 ? root.rust : index == 3 && self.done ? "Identity and node ready"
+                        : index == 4 && self.done ? "Signature verified" : index == 5 && self.done ? "Added to applications" : "";
+                }
+                Rectangle { vertical-stretch: 1; }
+            }
+            Rectangle { x: parent.width - 1px; width: 1px; background: Ink.line-soft; }
+        }
+        VerticalLayout {
+            padding: root.compact ? 24px : 32px; spacing: 16px;
+            HorizontalLayout {
+                PageTitle { text: root.heading; horizontal-stretch: 1; }
+                Rectangle { width: bar.controls-width; }
+            }
+            if root.summary != "": BodyText { text: root.summary; }
+            if root.welcome && root.warning != "": BodyText { text: root.warning; color: Ink.warn-text; }
+            if root.welcome && !root.show-log: VerticalLayout {
+                padding-top: 12px; spacing: 24px;
+                Note { icon: "cpu"; label: "Local build"; detail: "Installing the build tools and compiling PengVIn can take several minutes."; }
+                Note { icon: "shield"; label: "Signed updates"; detail: "The launcher gets future releases directly from Radicle."; }
+                Note { icon: "globe"; label: "Peer connections"; detail: root.existing ? "Radicle will use your existing identity. Peers can see your IP address." : "Radicle will create a random alias on this computer. Peers can see your IP address."; }
+            }
+            if root.welcome && root.show-log: Caption { text: root.existing ? "Radicle peers see your existing identity and IP address." : "Radicle peers see a new random alias and your IP address."; }
+            if root.running: VerticalLayout {
+                vertical-stretch: 0; spacing: 8px;
+                Rectangle {
+                    height: 6px; border-radius: 3px; background: Ink.line-soft;
+                    accessible-role: progress-indicator; accessible-label: root.heading;
+                    accessible-value: root.percent >= 0 ? "\{root.percent}%" : "Step \{root.step + 1} of 6";
+                    Rectangle {
+                        x: 0; width: parent.width * (root.percent >= 0 ? root.percent / 100 : root.step / 6);
+                        border-radius: 3px; background: Ink.accent;
+                    }
+                }
+                HorizontalLayout {
+                    height: 20px; spacing: 12px;
+                    Caption { text: root.detail; wrap: no-wrap; overflow: elide; horizontal-stretch: 1; }
+                    if root.transfer != "": MonoText { text: root.transfer; color: Ink.muted; }
+                    if root.speed != "": MonoText { text: root.speed; color: Ink.muted; }
+                    MonoText { text: root.elapsed; color: Ink.muted; }
+                    if root.percent >= 0: MonoText { text: "\{root.percent}%"; }
+                }
+            }
+            if root.show-log: LogPane { name: "Installation log"; text: root.output; source: root.attempt; vertical-stretch: 1; min-height: 80px; }
+            if !root.show-log: Rectangle { vertical-stretch: 1; }
+            HorizontalLayout {
+                spacing: 8px; height: 42px;
+                if root.output != "": Action {
+                    icon: "terminal"; label: root.show-log ? "Hide log" : "Show log";
+                    kind: ActionKind.quiet; target-height: 42px; horizontal-padding: 12px;
+                    activate => { root.show-log = !root.show-log; }
+                }
+                Rectangle { horizontal-stretch: 1; }
+                if root.running && root.can-stop: Action { label: "Stop"; kind: ActionKind.quiet; activate => { root.stop(); } }
+                if root.finished || root.retry: Action { label: "Close"; kind: ActionKind.quiet; activate => { root.close(); } }
+                if root.welcome || root.retry || root.finished: Action {
+                    label: root.welcome ? "Install PengVIn" : root.finished ? "Open PengVIn" : "Try again";
+                    icon: root.welcome ? "download" : root.finished ? "arrow-up-right" : "refresh";
+                    kind: ActionKind.primary; target-height: 42px; horizontal-padding: 18px;
+                    activate => { if root.finished { root.open(); } else { root.start(); } }
+                }
+            }
+        }
+    }
+    bar := TitleBar {
+        x: 0; y: 0; width: root.width;
+        height: 2 * brand.absolute-position.y + brand.height;
+        action(command) => { root.handle-window-action(command); }
+    }
+}

@@ -11,7 +11,7 @@ inline void WIN dispatch(List *list, u32 x, u32 y, u32 z) {
         device.error = "Incomplete compute pass";
         return;
     }
-    Dispatch job{pass, x, y, z};
+    Dispatch job{pass, list->network, x, y, z};
     for (u32 i = 0; i < pass->bindings.size(); ++i) {
         auto &binding = pass->bindings[i];
         auto slot = binding.index;
@@ -52,7 +52,8 @@ inline void WIN dispatch(List *list, u32 x, u32 y, u32 z) {
             }
             for (u32 j = 0; j < binding.count; ++j) {
                 auto *r = list->tables[table][slot + j];
-                if (!r || bool(r->buffer) != (binding.type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)) {
+                if (!r || bool(r->buffer) != (binding.type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) ||
+                    (binding.wide && !r->wide)) {
                     device.error = "Missing denoiser resource";
                     return;
                 }
@@ -72,7 +73,15 @@ inline Methods listMethods() {
             l->device->error = "Unsupported buffer copy";
             return;
         }
-        l->device->create([&] { l->commands.copies.push_back({src, dst, from, to, bytes}); });
+        l->device->create([&] {
+            if (!l->device->matrices) {
+                if (dst->wide || to || bytes < weightBytes) throw std::runtime_error("Unexpected denoiser weights");
+                ResourceDesc wide = dst->desc;
+                wide.width = wideBytes;
+                dst->wide = l->device->allocate(wide);
+            }
+            l->commands.copies.push_back({src, dst, from, to, bytes});
+        });
     });
     m.set(16, [] WIN(List *l, const Location *dst, u32, u32, u32, const Location *src, const void *) {
         if (!dst || !src || !dst->resource || !src->resource) {
@@ -87,7 +96,10 @@ inline Methods listMethods() {
         }
         l->device->create([&] { l->commands.copies.push_back({src->resource, dst->resource, 0, 0, 8}); });
     });
-    m.set(25, [] WIN(List *l, State *p) { l->pass = p ? &p->pipeline : nullptr; });
+    m.set(25, [] WIN(List *l, State *p) {
+        l->pass = p ? &p->pipeline : nullptr;
+        l->network = p && p->network.layer ? &p->network : nullptr;
+    });
     m.set(26, [] WIN(List *, u32, const void *) {});
     m.set(28, [] WIN(List *, u32, const void *) {});
     m.set(29, [] WIN(List *l, Root *root) {
@@ -106,7 +118,8 @@ inline Methods listMethods() {
     return m;
 }
 
-inline Device::Device(VkPhysicalDevice gpu, VkDevice vk) : vk(vk), list{nullptr, this} {
+inline Device::Device(VkPhysicalDevice gpu, VkDevice vk, bool matrices)
+    : vk(vk), matrices(matrices), list{nullptr, this} {
     static const Methods deviceTable = deviceMethods();
     static const Methods commands = listMethods();
     methods = &deviceTable;

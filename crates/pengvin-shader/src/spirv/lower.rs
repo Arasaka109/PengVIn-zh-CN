@@ -295,6 +295,8 @@ pub(crate) struct LoweringCtx<'a> {
     pub(super) tree_key: Option<u32>,
     pub(super) child_secondary: Option<u32>,
     pub(super) child_root: Option<[u32; 5]>,
+    pub(super) raw_reflections: Option<&'static super::raw_reflections::Edits>,
+    pub(super) raw_tile: Option<u32>,
     pub(super) tree_near: Option<u32>,
     scratch_var: Option<u32>,
     scratch_dwords: u32,
@@ -998,6 +1000,11 @@ pub(crate) fn lower_program<'a>(
         tree_key: None,
         child_secondary: None,
         child_root: None,
+        raw_reflections: opts
+            .raw_reflections
+            .then(|| super::raw_reflections::edits(super::program_id(&plan.program), &plan.program))
+            .flatten(),
+        raw_tile: None,
         tree_near: None,
         scratch_var: None,
         scratch_dwords,
@@ -6403,6 +6410,7 @@ impl<'a> LoweringCtx<'a> {
         } else {
             self.plan.space(inst.offset)
         };
+        self.raw_reflections();
         if self.opts.child_fade && self.opts.stage == super::ShaderStage::Compute {
             super::tree_child::fade(self);
         }

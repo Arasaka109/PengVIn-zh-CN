@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+use pengvin_gpu::external::dlss::Arithmetic;
 use pengvin_gpu::settings::Card;
 use pengvin_gpu::vk::host::{MenuFacts, Rdna};
 
@@ -108,8 +109,33 @@ impl Driver {
         settings.dlss_files(native)
     }
 
-    pub fn supports_ray_regeneration(&self, gpus: &[Gpu]) -> bool {
-        self.family == Family::Radv && gpus.iter().any(rdna4)
+    fn card(&self, settings: &Settings, gpus: &[Gpu]) -> Option<(u32, u32)> {
+        if let Some(card) = settings.driver.gpu {
+            return Some((card.vendor, card.device));
+        }
+        let vendor = if self.family == Family::Nvidia { NVIDIA } else { AMD };
+        let gpu = gpus.iter().filter(|gpu| gpu.vendor == vendor).max_by_key(|gpu| gpu.memory)?;
+        Some((vendor, gpu.device_id()?))
+    }
+
+    pub fn dlss_arithmetic(&self, settings: &Settings, gpus: &[Gpu]) -> Vec<Arithmetic> {
+        let Some((vendor, device)) = self.card(settings, gpus) else {
+            return Arithmetic::ALL.to_vec();
+        };
+        match MenuFacts::resolve(vendor, device, "").rdna {
+            Rdna::Rdna2 => vec![Arithmetic::Dot2],
+            Rdna::Rdna3 => vec![Arithmetic::Half],
+            Rdna::Rdna4 => vec![Arithmetic::Fp8, Arithmetic::Half],
+            Rdna::None if vendor == AMD => Arithmetic::ALL.to_vec(),
+            Rdna::None => vec![Arithmetic::Fp8, Arithmetic::Half],
+        }
+    }
+
+    pub fn supports_ray_regeneration(&self, settings: &Settings, gpus: &[Gpu]) -> bool {
+        self.family == Family::Radv
+            && self
+                .card(settings, gpus)
+                .is_some_and(|(vendor, device)| MenuFacts::resolve(vendor, device, "").rdna != Rdna::None)
     }
 
     pub fn choose(settings: &Settings, gpus: &[Gpu]) -> Self {
@@ -282,7 +308,7 @@ fn icd_library(manifest: &Path) -> Option<PathBuf> {
     Some(PathBuf::from(json.get("ICD")?.get("library_path")?.as_str()?))
 }
 
-fn library_of(manifest: &Path) -> Option<PathBuf> {
+pub(crate) fn library_of(manifest: &Path) -> Option<PathBuf> {
     let library = icd_library(manifest)?;
     if library.is_absolute() {
         Some(library)

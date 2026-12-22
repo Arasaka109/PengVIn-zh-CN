@@ -20,6 +20,8 @@ pub(super) enum Via {
     Build(&'static Spec),
     /// Installed again from the catalog, by its entry's key there.
     Catalog(String),
+    /// PengVIn's old build of Kerosene, replaced by the catalog's, by its entry's key there.
+    Kerosene(String),
 }
 
 pub(super) struct Update {
@@ -73,12 +75,33 @@ fn catalogued(rows: &[ModEntry], statuses: &HashMap<String, ModStatus>) -> Vec<U
         .collect()
 }
 
+/// The catalog's Kerosene as the update to PengVIn's old build of it among `rows`, while the
+/// catalog's isn't in the folder. Kerosene's port moved from PengVIn to the community mods, so
+/// nothing else updates the old build.
+fn kerosene_moved(rows: &[ModEntry], snapshot: Option<&mod_browser::CatalogSnapshot>, statuses: &HashMap<String, ModStatus>) -> Option<Update> {
+    let item = snapshot?.catalog.entry(mod_browser::KEROSENE)?;
+    if !matches!(statuses.get(mod_browser::KEROSENE), Some(ModStatus::NotInstalled)) {
+        return None;
+    }
+    let row = rows.iter().find(|row| row.kerosene && mod_browser::OLD_KEROSENE.contains(&row.file.as_str()))?;
+    Some(Update {
+        file: row.file.to_string(),
+        from: String::new(),
+        to: item.version.clone(),
+        via: Via::Kerosene(mod_browser::KEROSENE.to_owned()),
+    })
+}
+
 impl Update {
     /// Puts it on its row: the version it updates to under the title, and what updating changes.
     pub(super) fn mark(&self, row: &mut ModEntry) {
         let to = Some(self.to.as_str()).filter(|to| !to.is_empty() && *to != self.from);
         if row.problem.is_empty() {
             row.caption = s(to.map_or_else(|| "Update available".to_owned(), |to| format!("Update to {to}")));
+        }
+        if let Via::Kerosene(_) = self.via {
+            row.update = s("Switch to the community version of Kerosene and keep your settings.".to_owned());
+            return;
         }
         row.update = s(match to {
             Some(to) if !self.from.is_empty() => format!("Updates {} to {to} and keeps your settings.", self.from),
@@ -96,6 +119,7 @@ impl App {
         let shelf = &mut *shelf;
         shelf.updates.retain(|update| matches!(update.via, Via::Build(_)));
         shelf.updates.extend(catalogued(&shelf.all, &shelf.browser.statuses));
+        shelf.updates.extend(kerosene_moved(&shelf.all, shelf.browser.snapshot.as_ref(), &shelf.browser.statuses));
     }
 
     /// Updates the row `file`, when it has an update and nothing else is running.
@@ -112,6 +136,7 @@ impl App {
         match via {
             Via::Build(spec) => self.rebuild_mod(spec, root, file.to_owned(), to),
             Via::Catalog(id) => self.browser_update(&id),
+            Via::Kerosene(id) => self.browser_move_kerosene(&id),
         }
     }
 
@@ -168,7 +193,8 @@ mod tests {
         let root = home.path().join("mods");
         let checkout = home.path().join("checkout");
         let config = home.path().join("config.toml");
-        // Kerosene 0.12.0 as PengVIn built it, with the player's settings.
+        // Kerosene 0.12.0 as PengVIn built it before Kerosene moved to the community mods, with the
+        // player's settings: nothing updates it now.
         write(&root.join("Kerosene.so"), library_at("Kerosene", "ACDevkit", "0.12.0-alpha"));
         write(&root.join(".pengvin/data/Kerosene/settings.ini"), "language=fr-FR\n");
         // Cheat Menu 0.1.0 as PengVIn built it, and a Villain Wear 0.1.0 a player built.
@@ -189,16 +215,16 @@ mod tests {
             files
         };
 
-        // (what the source declares for Kerosene and for the others, whether it can build, the rows with an update)
-        let cases: [(&str, &str, Result<(), &str>, &[&str]); 5] = [
-            ("0.13.1-alpha", "0.2.0", Ok(()), &["Kerosene.so", "cheat-menu/libcheat_menu.so"]),
-            ("0.13.1-alpha", "0.1.0", Ok(()), &["Kerosene.so"]),
-            ("0.12.0-alpha", "0.1.0", Ok(()), &[]),
-            ("0.11.0-alpha", "0.0.9", Ok(()), &[]),
-            ("0.13.1-alpha", "0.2.0", Err("No source here."), &[]),
+        // A checkout from before the move, with a later Kerosene in it.
+        write(&checkout.join("mods/kerosene/upstream/src/version.h"), "#define KEROSENE_VERSION_STRING \"0.13.1-alpha\"\n");
+        // (what the source declares for the others, whether it can build, the rows with an update)
+        let cases: [(&str, Result<(), &str>, &[&str]); 4] = [
+            ("0.2.0", Ok(()), &["cheat-menu/libcheat_menu.so"]),
+            ("0.1.0", Ok(()), &[]),
+            ("0.0.9", Ok(()), &[]),
+            ("0.2.0", Err("No source here."), &[]),
         ];
-        for (kerosene, others, source, want) in cases {
-            write(&checkout.join("mods/kerosene/upstream/src/version.h"), format!("#define KEROSENE_VERSION_STRING \"{kerosene}\"\n"));
+        for (others, source, want) in cases {
             for id in ["cheat-menu", "villain-wear"] {
                 write(&checkout.join("mods").join(id).join("mod.toml"), format!("name = '{id}'\nversion = '{others}'\n"));
             }
@@ -208,7 +234,7 @@ mod tests {
                 shelf.checkout = Some(checkout.clone());
             }
             app.fill_mods_now();
-            assert_eq!(updated(), want, "Kerosene {kerosene}, others {others}, {source:?}");
+            assert_eq!(updated(), want, "others {others}, {source:?}");
             if let Some(&first) = want.first() {
                 app.mods_ui().set_chosen(app.mods_ui().get_items().iter().find(|row| row.file == first).unwrap());
                 app.fill_mods_now();
@@ -274,5 +300,41 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!((found[0].file.as_str(), found[0].to.as_str()), ("vise/libvise.so", "1.1.0"));
         assert!(matches!(&found[0].via, Via::Catalog(key) if *key == branch));
+    }
+
+    #[test]
+    fn the_old_kerosene_is_offered_the_catalog_s_until_that_is_installed() {
+        let json = r#"{"schema": 1, "mods": [{"id": "kerosene", "name": "Kerosene", "version": "0.14.1-alpha",
+            "library": "libkerosene.so", "path": "kerosene"}]}"#;
+        let snapshot = mod_browser::CatalogSnapshot::builtin(
+            mod_browser::SourceKind::GtaHub,
+            String::new(),
+            mod_browser::Catalog::parse(json).unwrap(),
+        );
+        let row = |file: &str, kerosene: bool| ModEntry { file: s(file), kerosene, ..ModEntry::default() };
+        let status = |status: ModStatus| HashMap::from([(mod_browser::KEROSENE.to_owned(), status)]);
+        let missing = status(ModStatus::NotInstalled);
+        let there = status(ModStatus::Installed { version: "0.14.1-alpha".into(), managed: true });
+        // (rows, the catalog, its status, the row offered the catalog's Kerosene)
+        let cases: [(Vec<ModEntry>, Option<&mod_browser::CatalogSnapshot>, &HashMap<String, ModStatus>, Option<&str>); 6] = [
+            (vec![row("Menu.so", false), row("Kerosene.so", true)], Some(&snapshot), &missing, Some("Kerosene.so")),
+            (vec![row("Kerosene.so.disabled", true)], Some(&snapshot), &missing, Some("Kerosene.so.disabled")),
+            (vec![row("Kerosene.so", true)], Some(&snapshot), &there, None),
+            (vec![row("Kerosene.so", true)], None, &missing, None),
+            (vec![row("Kerosene.so", false)], Some(&snapshot), &missing, None),
+            (vec![row("MyKerosene.so", true)], Some(&snapshot), &missing, None),
+        ];
+        for (rows, snapshot, statuses, want) in cases {
+            let found = kerosene_moved(&rows, snapshot, statuses);
+            assert_eq!(found.as_ref().map(|update| update.file.as_str()), want);
+            if let Some(update) = found {
+                assert_eq!(update.to, "0.14.1-alpha");
+                assert!(matches!(&update.via, Via::Kerosene(key) if key == mod_browser::KEROSENE));
+                let mut marked = ModEntry::default();
+                update.mark(&mut marked);
+                assert_eq!(marked.caption.as_str(), "Update to 0.14.1-alpha");
+                assert!(marked.update.contains("community"), "{}", marked.update);
+            }
+        }
     }
 }

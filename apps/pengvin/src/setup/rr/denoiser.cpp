@@ -46,8 +46,8 @@ struct Context {
     Resource *depth{}, *motion{}, *normals{}, *albedo{}, *noisy{}, *filtered{};
     u32 index{};
 
-    Context(VkPhysicalDevice gpu, VkDevice vk, Api api, u32 width, u32 height, Signal signal)
-        : signal(signal), device(gpu, vk), api(api), size{width, height}, prepare(vk), compose(vk) {
+    Context(VkPhysicalDevice gpu, VkDevice vk, Api api, u32 width, u32 height, Signal signal, bool matrices)
+        : signal(signal), device(gpu, vk, matrices), api(api), size{width, height}, prepare(vk), compose(vk) {
         if (signal == Signal::Diffuse) size = {(width + 1) / 2, (height + 1) / 2};
     }
     ~Context() {
@@ -210,14 +210,15 @@ template <class F> const char *run(F body) noexcept {
     }
 }
 
-extern "C" const char *rr_create_lighting_v1(VkPhysicalDevice gpu, VkDevice vk, const Api *api, u32 width,
-                                             u32 height, Signal signal, Context **out, VkImageView *views) {
+extern "C" const char *rr_create_lighting_v2(VkPhysicalDevice gpu, VkDevice vk, const Api *api, u32 width,
+                                             u32 height, Signal signal, u32 matrices, Context **out,
+                                             VkImageView *views) {
     if (out) *out = nullptr;
     if (!gpu || !vk || !api || !api->create || !api->destroy || !api->dispatch || !width || !height || !out ||
         !views || signal > Signal::Shadows)
         return "Invalid denoiser context parameters";
     return run([&] {
-        auto ctx = std::make_unique<Context>(gpu, vk, *api, width, height, signal);
+        auto ctx = std::make_unique<Context>(gpu, vk, *api, width, height, signal, matrices);
         ctx->init();
         views[0] = ctx->filtered->view;
         views[1] = ctx->noisy->view;

@@ -14,7 +14,6 @@ use crate::run::Reporter;
 use crate::run::failure::{At, Failure};
 use crate::setup::tool;
 
-pub mod kerosene;
 pub mod steam;
 
 const EXE: &str = "pengvin";
@@ -37,8 +36,8 @@ pub fn current() -> PathBuf {
 
 #[derive(clap::Args)]
 pub struct Args {
-    /// The checkout this program was built from, as install.sh's. Cheat Menu, Villain Wear and
-    /// Kerosene are built from it into the mods folders that switch them on, unless an earlier
+    /// The checkout this program was built from, as install.sh's. Cheat Menu, Villain Wear and the
+    /// other mods PengVIn builds are built from it into the mods folders that switch them on, unless an earlier
     /// build of the same source is kept; one switched off waits until a player switches it on.
     #[arg(long, value_name = "FOLDER")]
     pub source: Option<PathBuf>,

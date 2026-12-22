@@ -1469,6 +1469,9 @@ impl App {
                     }
                     Said::Event(Event::Note { text }) => state.output.line(&text),
                     Said::Event(Event::Phase { phase, state: stage, code }) => {
+                        if (phase, stage) == (Phase::Title, Stage::Started) {
+                            pengvin_gui::controller::title_running(true);
+                        }
                         if (phase, stage) == (Phase::Shaders, Stage::Finished) && !app.get_stopping() {
                             state.shaders.finish(&app, code.is_some_and(|c| c != 0));
                         }
@@ -1551,6 +1554,10 @@ impl App {
         let closing = {
             let mut state = self.state.borrow_mut();
             self.update_timer.stop();
+            // Cancellation and failures can skip the title's Finished event.
+            if matches!(state.activity, Activity::Playing | Activity::Benchmarking(_)) {
+                pengvin_gui::controller::title_running(false);
+            }
             state.activity = Activity::Idle;
             state.watch = None;
             state.progress = 0.0;
@@ -1651,17 +1658,6 @@ impl App {
     }
 
     fn window_event(&self, event: &winit::event::WindowEvent) {
-        if matches!(event, winit::event::WindowEvent::Resized(_) | winit::event::WindowEvent::Moved(_)) {
-            self.app().set_window_maximized(self.ui.window().is_maximized() || self.ui.window().is_fullscreen());
-            // A maximize from the compositor (a drag to the top, a shortcut) can settle after its resize: look again.
-            let weak = self.ui.as_weak();
-            slint::Timer::single_shot(std::time::Duration::from_millis(150), move || {
-                if let Some(ui) = weak.upgrade() {
-                    let window = ui.window();
-                    ui.global::<Ui>().set_window_maximized(window.is_maximized() || window.is_fullscreen());
-                }
-            });
-        }
         if matches!(event, winit::event::WindowEvent::Focused(true)) && self.state.borrow().pending_quick.is_empty() {
             self.refresh();
         }
@@ -2126,6 +2122,7 @@ impl App {
         }
         drop(state);
         self.close_experiments();
+        pengvin_gui::controller::window_hidden();
         let _ = self.ui.hide();
         std::thread::spawn(move || {
             let result = open_next(next, &target.exe);
@@ -2341,21 +2338,7 @@ impl App {
             me.app().set_setup_open(true);
             me.show_output();
         });
-        let me = self.clone();
-        app.on_open_fluxer(move || {
-            open(FLUXER_URL);
-            if !me.state.borrow().preferences.fluxer_dismissed() {
-                let saved = me.state.borrow_mut().preferences.dismiss_fluxer();
-                me.preference_saved(saved);
-            }
-        });
-        let me = self.clone();
-        app.on_join_fluxer(move || {
-            me.app().set_fluxer_open(false);
-            open(FLUXER_URL);
-            let saved = me.state.borrow_mut().preferences.dismiss_fluxer();
-            me.preference_saved(saved);
-        });
+        app.on_open_fluxer(|| open(FLUXER_URL));
         let me = self.clone();
         app.on_hide_card_warning(move || {
             let warning = me.app().get_card_warning();
@@ -2367,12 +2350,6 @@ impl App {
             let warning = me.app().get_card_warning();
             me.app().set_card_warning(s(""));
             let saved = me.state.borrow_mut().preferences.dismiss_card(&warning);
-            me.preference_saved(saved);
-        });
-        let me = self.clone();
-        app.on_dismiss_fluxer_forever(move || {
-            me.app().set_fluxer_open(false);
-            let saved = me.state.borrow_mut().preferences.dismiss_fluxer();
             me.preference_saved(saved);
         });
         let me = self.clone();
@@ -2759,29 +2736,7 @@ impl App {
             }
             EventResult::Propagate
         });
-        let me = self.clone();
-        self.app().on_minimize_window(move || me.ui.window().set_minimized(true));
-        let me = self.clone();
-        self.app().on_toggle_maximize_window(move || {
-            let window = me.ui.window();
-            window.set_maximized(!window.is_maximized());
-        });
-        let me = self.clone();
-        self.app().on_close_window(move || me.ui.window().dispatch_event(slint::platform::WindowEvent::CloseRequested));
-        let me = self.clone();
-        self.app().on_resize_window(move |edge| {
-            use winit::window::ResizeDirection::*;
-            let direction = [North, NorthEast, East, SouthEast, South, SouthWest, West, NorthWest][usize::try_from(edge).unwrap_or(0) % 8];
-            me.ui.window().with_winit_window(|window| {
-                let _ = window.drag_resize_window(direction);
-            });
-            let weak = me.ui.as_weak();
-            slint::Timer::single_shot(std::time::Duration::ZERO, move || {
-                if let Some(ui) = weak.upgrade() {
-                    ui.window().dispatch_event(slint::platform::WindowEvent::PointerExited);
-                }
-            });
-        });
+        self.ui.on_minimize_requested(pengvin_gui::window::minimize(self.ui.as_weak()));
         let me = self.clone();
         self.ui.window().on_close_requested(move || {
             if me.app().get_page() == Page::Bindings && me.app().get_bindings_dirty() {
@@ -2801,6 +2756,7 @@ impl App {
                     me.app().invoke_stop();
                 }
             }
+            pengvin_gui::controller::window_hidden();
             CloseRequestResponse::HideWindow
         });
     }
@@ -3313,6 +3269,10 @@ fn opened(args: Args) -> Result<(), String> {
         }
     });
     app.ui.show().map_err(failed)?;
+    if show_fluxer {
+        let saved = app.state.borrow_mut().preferences.dismiss_fluxer();
+        app.preference_saved(saved);
+    }
     // A renderer without frame notifications plays it straight away.
     if notified.is_err() {
         if report { slint::Timer::single_shot(std::time::Duration::ZERO, report_opened); }
