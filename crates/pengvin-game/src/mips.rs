@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 use pengvin_probe::{Mutex, MutexGuard};
 
 use crate::hooks::{CallSite, Function, Mips};
@@ -11,6 +12,7 @@ use pengvin_loader::replace::{Call, Entry as Replacement, ReplaceError};
 
 mod loaded;
 mod lod_scale;
+mod pace;
 mod readback;
 mod readers;
 mod residency;
@@ -27,6 +29,7 @@ pub(crate) struct State {
     slot_drop: Box<[AtomicU8]>,
     texinfo_drop: Mutex<HashMap<usize, u8>>,
     texinfo_drop_len: AtomicUsize,
+    pace: pace::Pace,
 }
 
 impl Default for State {
@@ -42,6 +45,7 @@ impl Default for State {
                 .into_boxed_slice(),
             texinfo_drop: Mutex::default(),
             texinfo_drop_len: AtomicUsize::new(0),
+            pace: pace::Pace::default(),
         }
     }
 }
@@ -52,6 +56,7 @@ pub(crate) struct At {
     layer: &'static dyn MipStream,
     tls_block: fn() -> Option<usize>,
     launch_lod: fn() -> Option<f32>,
+    render_room: fn(Duration) -> Option<Duration>,
     state: State,
 }
 
@@ -616,6 +621,7 @@ pub unsafe fn install(
     m: &'static Mips,
     start: fn() -> Result<&'static dyn MipStream, String>,
     launch_lod: fn() -> Option<f32>,
+    render_room: fn(Duration) -> Option<Duration>,
 ) -> Result<usize, NotPlaced> {
     if let Some(why) = refusal(pengvin_loader::title_tls_index()) {
         return Err(NotPlaced::Refused(why));
@@ -639,6 +645,7 @@ pub unsafe fn install(
                     layer,
                     tls_block: pengvin_loader::title_tls_block,
                     launch_lod,
+                    render_room,
                     state: State::default(),
                 });
             }
@@ -677,6 +684,7 @@ fn group_of(base: usize, m: &Mips) -> Group {
         .collect();
     let calls = readers::calls(m)
         .into_iter()
+        .chain(pace::calls(m))
         .map(|(name, site, with)| Call {
             name,
             at: base + site.rva,

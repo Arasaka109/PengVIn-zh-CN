@@ -443,6 +443,7 @@ pub(crate) struct LoweringCtx<'a> {
     pub(crate) rq_cb_orig_block: Option<usize>,
     pub(crate) rq_cb_commit_capture: Option<(u8, usize, bool, u32)>,
     pub(crate) rq_cb_cand_tri_var: Option<u32>,
+    pub(super) sun: Option<super::sun_alpha::SunTrace>,
     pub(crate) w64_local_scc64: HashSet<usize>,
     pub(crate) w64_guarded_waterfalls: HashSet<usize>,
     pub(crate) w64_local_vcc_branches: HashSet<usize>,
@@ -1230,6 +1231,10 @@ pub(crate) fn lower_program<'a>(
         rq_cb_orig_block: None,
         rq_cb_commit_capture: None,
         rq_cb_cand_tri_var: None,
+        sun: opts
+            .sun_alpha
+            .then(|| super::sun_alpha::SunTrace::of(cfg.blocks.iter().flat_map(|block| &block.insts), opts.wave64))
+            .flatten(),
         last_block: None,
     };
 
@@ -6776,6 +6781,7 @@ impl<'a> LoweringCtx<'a> {
             self.plan.space(inst.offset)
         };
         self.raw_reflections();
+        self.sun_cone();
         if self.opts.child_fade && self.opts.stage == super::ShaderStage::Compute {
             super::tree_child::fade(self);
         }

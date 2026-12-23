@@ -175,6 +175,7 @@ fn mips(memory: &mut Memory) -> Mips {
         classes: memory.alloc(56 * 16),
         slots: memory.alloc(8),
         jobs_pending: memory.alloc(8),
+        tick: memory.alloc(4),
         jobs_reading: memory.alloc(8),
         jobs_reading_tail: memory.alloc(8),
         tracked: memory.alloc(2),
@@ -252,6 +253,7 @@ pub(super) fn title() -> (Memory, At) {
         layer: &Fake,
         tls_block,
         launch_lod: || None,
+        render_room: |_| None,
         state: State::default(),
     };
     (memory, t)

@@ -14,6 +14,7 @@ pub enum Skip {
     Gi,
     Denoise,
     Hair,
+    Sun,
     All,
 }
 
@@ -24,6 +25,7 @@ pengvin_core::choices!(Skip {
     Skip::Gi => "Indirect lighting",
     Skip::Denoise => "Shadow filtering",
     Skip::Hair => "Hair shadows",
+    Skip::Sun => "Sun shadow alpha test",
     Skip::All => "All",
 });
 
@@ -58,14 +60,16 @@ impl Passes {
         let active = match pass {
             Skip::Lights | Skip::Denoise | Skip::Hair => self.local,
             Skip::Lod => self.distant,
+            Skip::Sun => self.sun,
             Skip::Gi => self.local || self.sun || self.distant,
             Skip::None | Skip::All => false,
         };
         active && self.skip.allows(pass)
     }
 
-    pub fn shader_key(self) -> [u8; 5] {
-        [self.local, self.enabled(Skip::Lights), self.enabled(Skip::Denoise), self.enabled(Skip::Lod), self.enabled(Skip::Gi)].map(u8::from)
+    pub fn shader_key(self) -> [u8; 6] {
+        let [lights, denoise, lod, gi, sun] = [Skip::Lights, Skip::Denoise, Skip::Lod, Skip::Gi, Skip::Sun].map(|pass| self.enabled(pass));
+        [self.local, lights, denoise, lod, gi, sun].map(u8::from)
     }
 }
 
@@ -108,6 +112,10 @@ impl Program {
             && blake3::hash(&cs.code).to_hex().as_str() == digest)
             .then_some(program)
     }
+}
+
+pub(super) fn sun_alpha(id: u32) -> bool {
+    PASSES.get().is_some_and(|passes| passes.enabled(Skip::Sun)) && pengvin_shader::spirv::sun_trace(id)
 }
 
 pub(super) fn shipped_id(id: u32) -> u32 {
@@ -218,5 +226,18 @@ fn classifier(code: &mut [u8]) {
             ops.extend([0xd800_0000 | READ_B32 << 18, ADDRESS | 27 << 24, WAIT_LGKM]);
         }
         replace(code, start, end, &ops);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn leaving_out_the_sun_alpha_test_needs_other_shaders_only_with_ray_traced_sun_shadows() {
+        for sun in [true, false] {
+            let key = |skip| Passes { local: true, distant: false, sun, skip }.shader_key();
+            assert_eq!(key(Skip::Sun) != key(Skip::None), sun, "sun {sun}");
+        }
     }
 }

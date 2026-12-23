@@ -310,6 +310,17 @@ impl Plan {
         out
     }
 
+    /// Which walk of a sun trace `qidx` is, where they come in near / continuation / far triples and only the far ones
+    /// have no code for a triangle.
+    pub(crate) fn sun_walk(&self, qidx: usize) -> Option<super::sun_alpha::SunWalk> {
+        let chooses = |q: &Query| q.callback.as_ref().is_some_and(|cb| matches!(cb.commit_decision, CommitDecision::Mask { .. }));
+        let (triples, rest) = self.query_list.as_chunks::<3>();
+        if !rest.is_empty() || !triples.iter().all(|[near, on, far]| chooses(near) && chooses(on) && far.callback.is_none()) {
+            return None;
+        }
+        [Some(super::sun_alpha::SunWalk::Near), Some(super::sun_alpha::SunWalk::Continuation), None][qidx % 3]
+    }
+
     pub(crate) fn has_any_callback(&self) -> bool {
         self.query_list.iter().any(|q| q.callback.is_some())
     }

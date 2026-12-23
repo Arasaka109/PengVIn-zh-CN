@@ -231,6 +231,7 @@ pub(crate) const HOOKS: &[Hooks] = &[Hooks {
         mip_ready: function(0x55C_C120, &[0x48, 0x8B, 0x05, 0xE1, 0x1F, 0x67, 0x04]).rip(&[3]),
         ramp_address: call(0x77_A75D, &[0xE8, 0xDE, 0x81, 0x85, 0x04]),
         ramp_layout: call(0x77_A876, &[0xE8, 0x45, 0xF3, 0x1F, 0x00]),
+        append_change: call(0x4F9_A598, &[0xE8, 0x13, 0x2A, 0x16, 0xFB]),
         calls: MipsCalls {
             pool_release: 0x221_C130,
             round_size: 0x4FD_2840,
@@ -286,6 +287,7 @@ pub(crate) const HOOKS: &[Hooks] = &[Hooks {
             classes: 0x9C3_E1D0,
             slots: 0x9C3_E108,
             jobs_pending: 0x9C3_D808,
+            tick: 0xA94_37AC,
             jobs_reading: 0x9C3_D818,
             jobs_reading_tail: 0x9C3_D820,
             tracked: 0xA94_3AB8,

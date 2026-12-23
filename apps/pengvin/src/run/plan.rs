@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use pengvin_linux::input::pad;
 
 use super::bus::Bus;
-use super::driver::{Driver, Gpu};
+use super::driver::{Driver, Gpu, NVIDIA_CACHE_COMPATIBILITY};
 use super::failure::{At, Failure};
 use super::spec::driver_variable;
 use crate::settings::{Decided, Family, FastShaders, Launch, Resolved, Settings};
@@ -521,7 +521,7 @@ fn stamp(game: &GameDir, driver: &Driver, gpus: &[Gpu], settings: &Settings, dec
         field(format!("{:#x} {} {}", gpu.vendor, gpu.device, gpu.revision).as_bytes());
     }
     for (key, value) in env(settings, driver, false, false) {
-        if driver.family == Family::Nvidia && key == "__GL_SHADER_DISK_CACHE_PATH" {
+        if driver.family == Family::Nvidia && matches!(key.as_str(), "__GL_SHADER_DISK_CACHE_PATH" | NVIDIA_CACHE_COMPATIBILITY) {
             continue;
         }
         if ((key == "MESA_SHADER_CACHE_DIR" && (driver.family == Family::Radv || driver.mesa(settings).is_some()))

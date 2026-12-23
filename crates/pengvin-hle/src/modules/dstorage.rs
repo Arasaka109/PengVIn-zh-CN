@@ -441,6 +441,27 @@ struct Scheduler {
 const COST: [u64; 3] = [100, 10, 1];
 const STAGING: u64 = 32 << 20;
 
+const WHILE_DRAWING: usize = 2;
+const PATIENCE: Duration = Duration::from_millis(80);
+const PATIENCE_STEP: Duration = Duration::from_millis(40);
+const HELD_RECHECK: Duration = Duration::from_millis(4);
+
+fn while_drawing(waited: Duration) -> usize {
+    let late = waited.checked_sub(PATIENCE).map_or(0, |over| 1 + (over.as_millis() / PATIENCE_STEP.as_millis()) as usize);
+    WHILE_DRAWING + late
+}
+
+static HELD: AtomicBool = AtomicBool::new(false);
+
+pub fn drawing_ended() {
+    if HELD.load(Ordering::SeqCst)
+        && HELD.swap(false, Ordering::SeqCst)
+        && let Some(Some(scheduler)) = SCHEDULER.get()
+    {
+        scheduler.work.notify_all();
+    }
+}
+
 struct Lanes {
     writes: Vec<(u64, std::ops::Range<usize>)>,
     parked: VecDeque<Job>,
@@ -452,6 +473,8 @@ struct Lanes {
     starved: bool,
     limit: DecodeLimit,
     deferred: Option<u64>,
+    drawing: fn() -> bool,
+    held: bool,
     /// Compressed requests running now, every lane together.
     inflating: usize,
     /// Weighted round robin: each class's virtual time (bytes × cost) and the lane clock of the last start.
@@ -593,7 +616,7 @@ fn scheduler() -> Option<&'static Scheduler> {
     let scheduler = SCHEDULER
         .get_or_init(|| {
             Some(Scheduler {
-                lanes: Mutex::new(Lanes::new(STAGING, DecodeLimit::current())),
+                lanes: Mutex::new(Lanes::new(STAGING, DecodeLimit::current(), pengvin_gpu::pacing::drawing)),
                 work: Condvar::new(),
                 finished: Condvar::new(),
             })
@@ -630,7 +653,7 @@ impl Scheduler {
     ) -> MutexGuard<'a, Lanes> {
         if let Some(lane) = lanes.lanes.get_mut(&id) {
             lane.waiting = true;
-            if lanes.limit.shared() {
+            if lanes.limit.shared() || lanes.held {
                 // Workers held back by the budget take the waited-on requests first.
                 self.work.notify_all();
             }
@@ -642,6 +665,7 @@ impl Scheduler {
         match lanes.submit(id) {
             0 => {}
             1 => self.work.notify_one(),
+            _ if lanes.inflating >= WHILE_DRAWING && lanes.hold_until_drawn() => self.work.notify_one(),
             _ => self.work.notify_all(),
         }
     }
@@ -682,6 +706,10 @@ fn work(scheduler: &'static Scheduler, index: usize) {
     let mut lanes = scheduler.lock();
     loop {
         let Some(mut job) = lanes.start(pengvin_gpu::pacing::simulation_frame()) else {
+            let held = lanes.held;
+            if held && !lanes.hold_until_drawn() {
+                continue;
+            }
             let now = Instant::now();
             let idle = idle.get_or_insert_with(|| buffers::Idle::new(now, &buffers::LARGE));
             if idle.check.is_some_and(|at| now >= at) {
@@ -695,7 +723,7 @@ fn work(scheduler: &'static Scheduler, index: usize) {
                 continue;
             }
             let parked = lanes.parked.front().map(|job| job.pending.as_ref().unwrap().check);
-            lanes = match parked.into_iter().chain(idle.check).min() {
+            lanes = match parked.into_iter().chain(idle.check).chain(held.then(|| now + HELD_RECHECK)).min() {
                 Some(at) => {
                     let wait = at.saturating_duration_since(now);
                     scheduler.work.wait_timeout(lanes, wait).unwrap_or_else(|e| e.into_inner()).0
@@ -793,7 +821,7 @@ fn record_read(request: &Request, asked: u64) {
 }
 
 impl Lanes {
-    fn new(staging: u64, limit: DecodeLimit) -> Self {
+    fn new(staging: u64, limit: DecodeLimit, drawing: fn() -> bool) -> Self {
         Self {
             parked: VecDeque::new(),
             writes: Vec::with_capacity(WORKERS),
@@ -805,11 +833,21 @@ impl Lanes {
             starved: false,
             limit,
             deferred: None,
+            drawing,
+            held: false,
             inflating: 0,
             clock: [0; 3],
             now: 0,
             lane_now: [0; 3],
         }
+    }
+
+    fn hold_until_drawn(&mut self) -> bool {
+        self.held = (self.drawing)() && {
+            HELD.store(true, Ordering::SeqCst);
+            (self.drawing)()
+        };
+        self.held
     }
 
     // A worker finishing a request can normally take the next one itself.
@@ -833,6 +871,8 @@ impl Lanes {
         let across = limit.shared();
         let waited_on = across && self.lanes.values().any(|l| l.waiting);
         let inflating = self.inflating;
+        let drawing = (self.drawing)().then(Instant::now);
+        self.held = false;
         let ((_, _, class, _, _, id), span) = self
             .lanes
             .iter_mut()
@@ -846,10 +886,20 @@ impl Lanes {
                     self.starved = true;
                     return None;
                 }
+                let packed = read.request.options & (ZLIB | BCPACK) != 0;
+                if let Some(now) = drawing
+                    && packed
+                    && !l.waiting
+                    && inflating >= while_drawing(now.saturating_duration_since(read.asked))
+                {
+                    pengvin_probe::tally!("streaming: a request waits while the title draws", 1);
+                    self.held = true;
+                    return None;
+                }
                 if let Some(frame) = frame
                     && !l.waiting
                     && !waited_on
-                    && read.request.options & (ZLIB | BCPACK) != 0
+                    && packed
                     && limit.full(l, inflating, frame)
                 {
                     self.deferred = Some(frame);
@@ -1088,6 +1138,7 @@ struct Read {
     into: Destination,
     /// A title-memory address lease; read buffers use `into` and page lists need a separate contract.
     destination: Option<destinations::Lease>,
+    asked: Instant,
 }
 
 impl Read {
@@ -1201,6 +1252,7 @@ extern "win64" fn enqueue_request(this: QueueRef, request: *const Request) {
             file,
             into,
             destination,
+            asked: Instant::now(),
         }),
     );
 }
@@ -2499,7 +2551,7 @@ mod tests {
     }
 
     fn lanes(staging: u64) -> Lanes {
-        Lanes::new(staging, DecodeLimit::PerLane(WORKERS))
+        Lanes::new(staging, DecodeLimit::PerLane(WORKERS), || false)
     }
 
     fn read(lanes: &mut Lanes, id: u64, options: u64, size: u32) {
@@ -2512,6 +2564,7 @@ mod tests {
                 file: None,
                 into: Destination::Title,
                 destination: None,
+                asked: Instant::now(),
             }));
     }
 
@@ -2569,6 +2622,7 @@ mod tests {
                 file: None,
                 into: Destination::Title,
                 destination,
+                asked: Instant::now(),
             }));
             lanes.lanes.insert(0, lane);
             lanes.submit(0);

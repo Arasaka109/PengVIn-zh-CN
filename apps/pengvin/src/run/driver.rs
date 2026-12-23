@@ -6,6 +6,7 @@ use pengvin_gpu::external::dlss::Arithmetic;
 use pengvin_gpu::settings::Card;
 use pengvin_gpu::vk::host::{MenuFacts, Rdna};
 
+use super::nvidia_cache;
 use crate::settings::{Family, FrameGeneration, Settings, Vulkan};
 
 const NVIDIA_VERSION: &str = "/proc/driver/nvidia/version";
@@ -13,6 +14,8 @@ const NVIDIA_VERSION: &str = "/proc/driver/nvidia/version";
 // proprietary manifest and what they call it, so it is found by the library it loads.
 const ICD_DIRS: [&str; 3] = ["/etc/vulkan/icd.d", "/usr/local/share/vulkan/icd.d", "/usr/share/vulkan/icd.d"];
 const NVIDIA_LIBRARY: &str = "libGLX_nvidia.so.0";
+pub(crate) const NVIDIA_CACHE_COMPATIBILITY: &str = "__GL_SHADER_DISK_CACHE_FORMAT_COMPATIBILITY";
+const WIDE_CACHE_RELEASE: u32 = 580;
 const VM_UPDATE_MODE: &str = "/sys/module/amdgpu/parameters/vm_update_mode";
 
 pub use pengvin_core::gpu::{AMD, Gpu, NVIDIA, gpus};
@@ -45,6 +48,10 @@ pub(crate) fn nvidia_version_text() -> Option<String> {
     std::fs::read_to_string(NVIDIA_VERSION).ok()
 }
 
+fn nvidia_release() -> Option<u32> {
+    std::fs::read_to_string("/sys/module/nvidia/version").ok()?.split('.').next()?.parse().ok()
+}
+
 fn nvidia_version() -> Option<String> {
     let text = nvidia_version_text()?;
     let line = text
@@ -69,8 +76,7 @@ struct Ngx {
 
 impl Ngx {
     fn probe(gpus: &[Gpu]) -> Self {
-        let driver = std::fs::read_to_string("/sys/module/nvidia/version").ok()
-            .and_then(|v| v.split('.').next()?.parse().ok()).unwrap_or_default();
+        let driver = nvidia_release().unwrap_or_default();
         let cards = gpus.iter().filter(|gpu| gpu.vendor == NVIDIA).filter_map(|gpu| {
             let device = gpu.device_id()?;
             let info = Path::new("/proc/driver/nvidia/gpus").join(gpu.sysfs.file_name()?).join("information");
@@ -297,7 +303,26 @@ impl Driver {
         for (key, value) in &settings.driver.env {
             set(key.as_str(), value.clone());
         }
+        if self.family == Family::Nvidia
+            && !nvk
+            && !env.contains_key(NVIDIA_CACHE_COMPATIBILITY)
+            && env.get("__GL_SHADER_DISK_CACHE_PATH").is_some_and(|cache| nvidia_cache::takes_wide_index(Path::new(cache)))
+        {
+            env.insert(NVIDIA_CACHE_COMPATIBILITY.to_owned(), "0".to_owned());
+        }
         env
+    }
+
+    pub(crate) fn widen_cache(&self, settings: &Settings) {
+        let cache = settings.paths.nvidia_cache();
+        if self.cache(settings) != cache || nvidia_release().is_none_or(|release| release < WIDE_CACHE_RELEASE) {
+            return;
+        }
+        match nvidia_cache::widen(&cache) {
+            Ok(None) => {}
+            Ok(Some(widened)) => tracing::info!(?widened, "NVIDIA's shader cache passed 4 GiB and has a 64-bit index now"),
+            Err(why) => tracing::warn!(%why, "NVIDIA's shader cache keeps its 32-bit index: shaders past 4 GiB are not found again"),
+        }
     }
 
     pub fn cache(&self, settings: &Settings) -> PathBuf {

@@ -1209,6 +1209,11 @@ impl<'a> LoweringCtx<'a> {
 
             self.b.label(post_lbl);
             self.invalidate_cache();
+            if self.sun.is_some()
+                && let Some(walk) = self.rq.sun_walk(qidx)
+            {
+                self.sun_decide(walk, rq_var, commit_var)?;
+            }
             let should_commit = match cb.commit_decision {
                 CommitDecision::Always => c_true,
                 CommitDecision::Never => c_false,

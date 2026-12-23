@@ -577,7 +577,7 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
         Some(m) => match unsafe { crate::mips::install(base, m, pengvin_gpu::streamed::start, || {
             use crate::pengvin_menu::config;
             (!config::picked_lod_scale()).then(config::lod_scale)
-        }) } {
+        }, pengvin_gpu::pacing::render_room) } {
             Ok(sites) => println!("streamed       the mips group placed: {sites} sites"),
             Err(crate::mips::NotPlaced::Refused(why)) => {
                 println!("streamed       the mips group is not placed: {why}")

@@ -1128,6 +1128,41 @@ pub(super) mod tests {
         assert_eq!(wrong, 0, "shipped ray programs that do not lower to valid SPIR-V; the rows say which and why");
     }
 
+    #[test]
+    #[ignore = "reads the title's shaders.rpf from config.toml's game"]
+    fn every_shipped_sun_trace_takes_the_alpha_test_and_validates() {
+        use pengvin_shader::spirv::{Addresses, Descriptors, RayNodes, ShaderOptions, Target, Wave64, program_id, sun_trace, translate_gfx10_to_spirv};
+        let amd = Target { ray_nodes: RayNodes::Structures, ..Target::default() };
+        let indexed = Target { descriptors: Descriptors::Indexed, ..amd };
+        let nvidia = Target { addresses: Addresses::Rebased, wave64: Wave64::Paired, nvidia_shapes: true, ..indexed };
+        let game = pengvin_core::paths::configured("game").expect("game in config.toml");
+        let db = Shipped::open(Path::new(&game)).unwrap();
+        let mut programs = std::collections::HashMap::new();
+        for k in 0..db.compute_count() {
+            let c = db.compute(k).unwrap();
+            let id = program_id(c.code);
+            if sun_trace(id) {
+                programs.entry(id).or_insert_with(|| pengvin_shader::fspx_compute_slices(c.packet, c.hash, c.code, c.meta, None).unwrap());
+            }
+        }
+        assert_eq!(programs.len(), 10);
+        std::thread::scope(|scope| {
+            for (id, p) in &programs {
+                for (name, target) in [("raw", amd), ("indexed", indexed), ("nvidia", nvidia)] {
+                    scope.spawn(move || {
+                        let words = |sun_alpha| {
+                            let opts = ShaderOptions { sun_alpha, strip_custom_ext_for_validation: true, target, ..ShaderOptions::from_native(p) };
+                            translate_gfx10_to_spirv(&p.code, &opts).unwrap_or_else(|e| panic!("{id:08x} {name}: {e}")).words
+                        };
+                        let tested = words(true);
+                        assert_ne!(tested, words(false), "{id:08x} {name}: the test was left out");
+                        spirv_val(&tested).unwrap_or_else(|e| panic!("{id:08x} {name}: {e}"));
+                    });
+                }
+            }
+        });
+    }
+
     /// `spirv-val` on `words`, for Vulkan 1.4 as the ray-query tests ask. A validator that cannot
     /// be run is an error, not a pass.
     fn spirv_val(words: &[u32]) -> Result<(), String> {

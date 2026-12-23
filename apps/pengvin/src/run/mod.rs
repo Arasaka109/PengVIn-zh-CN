@@ -7,6 +7,7 @@ pub mod console;
 pub mod driver;
 pub mod failure;
 pub mod lock;
+mod nvidia_cache;
 pub mod plan;
 pub mod precompile;
 pub mod record;

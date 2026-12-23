@@ -1944,7 +1944,7 @@ mod tests {
             fd: ram.pools[&pool].fd.as_raw_fd(),
             card: false,
         };
-        let store = mem::store(crate::um::pool_pages(from, 2 * GRAIN, &pages))
+        let store = mem::store(crate::um::pool_pages(from, 2 * GRAIN, GRAIN, &pages))
             .expect("the table takes the pool");
         let at = mem::reserve(
             Place::Anywhere,

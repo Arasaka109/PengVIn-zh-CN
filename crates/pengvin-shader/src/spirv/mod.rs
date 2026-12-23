@@ -21,8 +21,10 @@ pub mod indexed_abi;
 pub mod texel;
 mod lower;
 mod raw_reflections;
+mod sun_alpha;
 mod tree;
 mod tree_child;
+pub use sun_alpha::sun_trace;
 pub use raw_reflections::{FRAME_WORD as RAW_REFLECTION_FRAME, varies as raw_reflection_program};
 pub use tree_child::{CHILD_CULL, CHILD_HASH, CHILD_PROBES, CHILD_SLOTS, child_cull};
 pub use tree::{PACKED_PROBES, PACKED_SLOTS, TREE_CULL, TREE_FADE_WORD, tree_cull};
@@ -638,6 +640,8 @@ pub struct ShaderOptions {
     /// Blend the packed tree billboard at its near edge when mesh range is extended.
     pub tree_fade: bool,
     pub child_fade: bool,
+    /// Alpha-test the leaves the sun shadow rays meet, as the PS5 Pro does (`sun_alpha`).
+    pub sun_alpha: bool,
     pub raw_reflections: bool,
     pub stage: ShaderStage,
     pub target: Target,
@@ -771,6 +775,7 @@ impl std::hash::Hash for ShaderOptions {
             long_sun_depth,
             tree_fade,
             child_fade,
+            sun_alpha,
             raw_reflections,
         } = self;
         if let Some(offsets) = pixel_offsets {
@@ -783,6 +788,9 @@ impl std::hash::Hash for ShaderOptions {
         }
         if *raw_reflections {
             state.write(b"raw-reflections-v1");
+        }
+        if *sun_alpha {
+            state.write(b"sun-alpha-v1");
         }
         if *child_fade {
             state.write(b"tree-linked-child-endpoints-v2");
@@ -1032,6 +1040,7 @@ impl Default for ShaderOptions {
             long_sun_depth: false,
             tree_fade: false,
             child_fade: false,
+            sun_alpha: false,
             raw_reflections: false,
             stage: ShaderStage::Compute,
             target: Target::default(),

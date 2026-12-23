@@ -63,6 +63,8 @@ const HOST_VISIBLE: u32 = 2;
 const HOST_COHERENT: u32 = 4;
 const HOST_CACHED: u32 = 8;
 const GRAIN: u64 = 2 << 20;
+const GTT_PAGE: u64 = 1 << 20;
+const ROOMY_MAPS: u64 = 1 << 18;
 
 
 #[derive(Clone, Copy)]
@@ -798,6 +800,7 @@ fn load() -> Result<Um, String> {
 pub(crate) fn pool_pages(
     from: crate::vk::provider::PagesFrom,
     bytes: u64,
+    grain: u64,
     described: &[crate::vk::ffi::VkUnifiedMemoryPagePENGVIN],
 ) -> pengvin_linux::mem::Pages {
     pengvin_linux::mem::Pages {
@@ -805,7 +808,7 @@ pub(crate) fn pool_pages(
         fd: from.fd,
         ours: false,
         bytes: bytes as usize,
-        grain: GRAIN as usize,
+        grain: grain as usize,
         offsets: described.iter().map(|page| (page.present != 0).then_some(page.mapOffset)).collect(),
         whole: from.card,
         window: true,
@@ -916,22 +919,35 @@ impl Um {
         shown
     }
 
+    fn backing_grain(&self, card: bool) -> u64 {
+        static ROOMY: OnceLock<bool> = OnceLock::new();
+        let gtt = !card
+            && self.ctx.driver_id == crate::vk::ffi::VK_DRIVER_ID_MESA_RADV
+            && matches!(self.door, crate::vk::provider::Provider::Driver(_));
+        if gtt && *ROOMY.get_or_init(|| pengvin_linux::mem::most_maps().is_some_and(|most| most >= ROOMY_MAPS)) {
+            GTT_PAGE
+        } else {
+            GRAIN
+        }
+    }
+
     fn paged(&self, bytes: u64, card: bool) -> Option<(binds::Name, usize)> {
         use crate::vk::ffi::{VK_SUCCESS, VkUnifiedMemoryPagePENGVIN};
         let mut name = 0u64;
-        let made = self.door.make_pages(GRAIN, bytes, card, &mut name);
+        let grain = self.backing_grain(card);
+        let made = self.door.make_pages(grain, bytes, card, &mut name);
         if made != VK_SUCCESS || name == 0 {
             tracing::warn!(mb = bytes >> 20, card, result = made, "unified memory: the driver gave no pool of pages");
             return None;
         }
-        let count = bytes.div_ceil(GRAIN) as usize;
+        let count = bytes.div_ceil(grain) as usize;
         let mut described = vec![VkUnifiedMemoryPagePENGVIN::default(); count];
         let got = self.door.pages(name, 0, &mut described);
         let store = self
             .door
             .pages_from(name)
             .filter(|_| got == VK_SUCCESS)
-            .map(|from| pengvin_linux::mem::store(pool_pages(from, bytes, &described)));
+            .map(|from| pengvin_linux::mem::store(pool_pages(from, bytes, grain, &described)));
         let cpu = match store {
             Some(Ok(store)) => pengvin_linux::mem::window(store).map(|cpu| (store, cpu)),
             _ => None,
@@ -2180,10 +2196,21 @@ pub(crate) fn gives_image_pages() -> bool {
     get().is_some_and(|um| um.gives)
 }
 
-fn whole_grains(pool: &Pool, offset: u64, len: u64) -> Option<std::ops::Range<usize>> {
-    let end = offset.checked_add(len)?;
-    let whole = len != 0 && offset.is_multiple_of(GRAIN) && end <= pool.bytes && (end % GRAIN == 0 || end == pool.bytes);
-    (whole && pool.paged() && !pool.dead).then(|| (offset / GRAIN) as usize..end.div_ceil(GRAIN) as usize)
+struct PoolRange {
+    grains: std::ops::Range<usize>,
+    backing: std::ops::Range<usize>,
+}
+
+impl Um {
+    fn whole_grains(&self, pool: &Pool, offset: u64, len: u64) -> Option<PoolRange> {
+        let end = offset.checked_add(len)?;
+        let whole = len != 0 && offset.is_multiple_of(GRAIN) && end <= pool.bytes && (end % GRAIN == 0 || end == pool.bytes);
+        let pages = |grain| (offset / grain) as usize..end.div_ceil(grain) as usize;
+        (whole && pool.paged() && !pool.dead).then(|| PoolRange {
+            grains: pages(GRAIN),
+            backing: pages(self.backing_grain(pool.vram)),
+        })
+    }
 }
 
 /// Gives the whole 2 MiB pages `[offset, offset + len)` of a pool back to the system: what they held is gone.
@@ -2193,17 +2220,17 @@ pub(crate) fn give_image_pages(id: u32, offset: u64, len: u64) -> bool {
         return false;
     };
     // The state's lock is not held over the driver's call (closing buffers takes milliseconds); the caller owns the range meanwhile and the driver refuses a give while an address shows part of it.
-    let (name, grains, want_card) = {
+    let (name, range, want_card) = {
         let state = um.state();
         let Some(Some(pool)) = state.pools.get(id as usize) else {
             return false;
         };
-        let Some(grains) = whole_grains(pool, offset, len) else {
+        let Some(range) = um.whole_grains(pool, offset, len) else {
             return false;
         };
-        (pool.name, grains, pool.want_card)
+        (pool.name, range, pool.want_card)
     };
-    if !um.pages_gone(name, grains.clone()) {
+    if !um.pages_gone(name, range.backing.clone()) {
         return false;
     }
     let pool = name.id();
@@ -2212,11 +2239,11 @@ pub(crate) fn give_image_pages(id: u32, offset: u64, len: u64) -> bool {
         if !um.change(PageAction::Restore { pool, card: want_card }, offset, len) {
             tracing::warn!(id, offset, len, "unified memory: pages of a pool neither given back nor made again");
         }
-        um.pages_back(name, grains);
+        um.pages_back(name, range.backing);
         return false;
     }
     if let Some(Some(pool)) = um.state().pools.get_mut(id as usize) {
-        for page in pool.pages.iter_mut().take(grains.end).skip(grains.start) {
+        for page in &mut pool.pages[range.grains] {
             page.card = false;
             page.gone = true;
         }
@@ -2266,30 +2293,30 @@ pub(crate) fn take_image_pages(id: u32, offset: u64, len: u64) -> bool {
     let card = want_card && um.card_room(len, card_reserve(), origin);
     let room = since();
     let mut state = um.state();
-    let (pool, pages) = loop {
+    let (pool, range) = loop {
         let Some(Some(pool)) = state.pools.get_mut(id as usize) else {
             return false;
         };
-        let Some(pages) = whole_grains(pool, offset, len) else {
+        let Some(range) = um.whole_grains(pool, offset, len) else {
             return false;
         };
-        if !pool.pages[pages.clone()].iter().any(|p| p.gone && p.moving) {
-            break (pool, pages);
+        if !pool.pages[range.grains.clone()].iter().any(|p| p.gone && p.moving) {
+            break (pool, range);
         }
         state = um.moved.wait(state).unwrap_or_else(|e| e.into_inner());
     };
     let locked = since();
     let us = |d: std::time::Duration| d.as_micros() as u64;
     let _parts = began.map(|began| TakeParts { began, lock: us(first_lock) + us(locked.saturating_sub(room)), room: us(room.saturating_sub(first_lock)), locked: us(locked) });
-    if pool.pages[pages.clone()].iter().all(|p| !p.gone) {
+    if pool.pages[range.grains.clone()].iter().all(|p| !p.gone) {
         return true;
     }
     if !um.change(PageAction::Restore { pool: pool.name.id(), card }, offset, len) {
         return false;
     }
-    um.pages_back(pool.name, pages.clone());
+    um.pages_back(pool.name, range.backing);
     let tick = TICK.load(Ordering::Relaxed);
-    for page in pool.pages.iter_mut().take(pages.end).skip(pages.start) {
+    for page in &mut pool.pages[range.grains] {
         if !page.gone {
             continue;
         }

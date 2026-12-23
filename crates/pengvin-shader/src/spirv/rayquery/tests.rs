@@ -1838,3 +1838,32 @@ fn a_texture_loaded_for_a_callback_keeps_the_cards_words_on_gfx12() {
         assert!(!constant(0xF000), "{name}: the sample makes the card's words again");
     }
 }
+
+#[test]
+fn a_sun_trace_is_only_whole_triples_whose_far_walk_alone_has_no_triangle_code() {
+    use crate::spirv::sun_alpha::SunWalk::{Continuation, Near};
+
+    let (code, none) = (true, false);
+    let triple = [Some(Near), Some(Continuation), None];
+    let cases: [(&str, &[bool], Vec<_>); 6] = [
+        ("one triple", &[code, code, none], triple.to_vec()),
+        ("two triples", &[code, code, none, code, code, none], triple.repeat(2)),
+        ("no far walk", &[code, code], vec![None; 2]),
+        ("a walk past the triple", &[code, code, none, code], vec![None; 4]),
+        ("code in the far walk", &[code, code, code], vec![None; 3]),
+        ("no code in the continuation", &[code, none, none], vec![None; 3]),
+    ];
+    for (name, walks, want) in cases {
+        let mut a = walk_inputs(&[32]);
+        for &has_code in walks {
+            let accept = if has_code { Accept::Callback { wave64: false, body: commit_above_0_3 } } else { Accept::Closest };
+            walk(&mut a, 2, 6, [24, 25], accept);
+            a.global_store(0x1C, 1, 24, 0, 32);
+        }
+        a.sopp(0x01, 0);
+        let plan = analyze(&Cfg::build(&a.bytes(), false, 0).expect("cfg"), false);
+        assert_eq!(plan.query_list.len(), walks.len(), "{name}: every walk is found");
+        let found: Vec<_> = (0..walks.len()).map(|qidx| plan.sun_walk(qidx)).collect();
+        assert_eq!(found, want, "{name}");
+    }
+}

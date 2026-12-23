@@ -165,6 +165,7 @@ impl Session {
                 .at(dir.display())
                 .map_err(|failure| vec![failure])?;
         }
+        plan.driver.widen_cache(&plan.settings);
         Ok(Self {
             resolved,
             plan,

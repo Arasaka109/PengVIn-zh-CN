@@ -451,7 +451,7 @@ fn setting_rule(key: &str) -> Option<Rule> {
         | "dev.script.route" | "dev.audio_capture" | "dev.title_set" | "dev.fg_capture" | "dev.upscaler_capture" | "dev.frame_work" => Rule::Path,
         "dev.frame_work_at" => Rule::Present,
         "graphics.rt_local_shadow_fix" => Rule::Bool,
-        "dev.parity_off" => Rule::Choice(&["none", "lights", "lod", "gi", "denoise", "hair", "all"]),
+        "dev.parity_off" => Rule::Choice(&["none", "lights", "lod", "gi", "denoise", "hair", "sun", "all"]),
         "title.splash"
         | "title.menu"
         | "title.mod_menu"

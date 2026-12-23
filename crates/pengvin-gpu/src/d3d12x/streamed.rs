@@ -51,6 +51,14 @@ pub fn start() -> Result<&'static dyn MipStream, String> {
         front.keep(kept_cap(), share_shown, card_room);
         Box::new(front)
     });
+    let hosts = service.hosts.clone();
+    let ahead = pengvin_linux::thread::spawn(pengvin_linux::thread::Class::Io, "texture staging", 0, move || {
+        crate::topology::pin_background_worker();
+        hosts.stage_ahead();
+    });
+    if let Err(why) = ahead {
+        tracing::warn!(%why, "streamed: no thread makes staging blocks ahead; each is made when it is first needed");
+    }
     Ok(service.as_ref())
 }
 

@@ -38,6 +38,10 @@ fn counter(text: &str, name: &str) -> Option<usize> {
     })
 }
 
+pub fn most_maps() -> Option<u64> {
+    std::fs::read_to_string("/proc/sys/vm/max_map_count").ok()?.trim().parse().ok()
+}
+
 pub fn available() -> usize {
     let info = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
     let mut free = counter(&info, "MemAvailable:")

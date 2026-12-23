@@ -802,6 +802,49 @@ pub fn simulation_frame() -> Option<u64> {
     (frame != u64::MAX).then_some(frame)
 }
 
+static DRAWING_SINCE: AtomicU64 = AtomicU64::new(0);
+static DREW_FROM: AtomicU64 = AtomicU64::new(0);
+static DREW_UNTIL: AtomicU64 = AtomicU64::new(0);
+static RESTED_NS: AtomicU64 = AtomicU64::new(0);
+static FRAME_NS: AtomicU64 = AtomicU64::new(0);
+const STALLED_NS: u64 = 100_000_000;
+const SPARE_NS: u64 = 1_000_000;
+
+fn drawing_began(now: u64) {
+    RESTED_NS.store(now.saturating_sub(DREW_UNTIL.load(Ordering::Relaxed)), Ordering::Relaxed);
+    let took = now.saturating_sub(DREW_FROM.swap(now, Ordering::Relaxed));
+    if took < STALLED_NS {
+        let usual = FRAME_NS.load(Ordering::Relaxed);
+        FRAME_NS.store(if usual == 0 { took } else { (usual * 7 + took) / 8 }, Ordering::Relaxed);
+    }
+    DRAWING_SINCE.store(now, Ordering::SeqCst);
+}
+
+fn drawing_ended(now: u64) {
+    DREW_UNTIL.store(now, Ordering::Relaxed);
+    DRAWING_SINCE.store(0, Ordering::SeqCst);
+}
+
+pub fn drawing() -> bool {
+    let since = DRAWING_SINCE.load(Ordering::SeqCst);
+    since != 0 && crate::frame::monotonic_ns().saturating_sub(since) < STALLED_NS
+}
+
+pub fn render_room(spent: std::time::Duration) -> Option<std::time::Duration> {
+    let since = DRAWING_SINCE.load(Ordering::Relaxed);
+    let last = if since != 0 { since } else { DREW_UNTIL.load(Ordering::Relaxed) };
+    let (rested, frame) = (RESTED_NS.load(Ordering::Relaxed), FRAME_NS.load(Ordering::Relaxed));
+    if last == 0
+        || frame == 0
+        || rested >= STALLED_NS
+        || crate::frame::monotonic_ns().saturating_sub(last) >= STALLED_NS
+    {
+        return None;
+    }
+    let idle = (spent.as_nanos() as u64 + rested).saturating_sub(SPARE_NS);
+    Some(std::time::Duration::from_nanos(idle.clamp(frame / 8, frame / 4)))
+}
+
 /// The title's `gfxFrameTrace_Mark(frame, phase, value)`, which its frame-start hook calls before the title's own: at
 /// its pace wait (phase 0xb), the frame's beginning is held as `display.frame_start` says. A choice for NVIDIA Reflex
 /// (`VK_NV_low_latency2`'s sleep) would go in here, as Hufflez's does.
@@ -818,8 +861,14 @@ pub fn frame_trace_mark(frame: u64, phase: u8) -> bool {
             crate::frame_cost::simulation_ended();
         }
         PACE_WAIT => SIMULATION.store(u64::MAX, Ordering::Relaxed),
-        RECORDING_START => crate::frame_cost::recording_began(),
-        RECORDING_END => crate::frame_cost::recording_ended(),
+        RECORDING_START => {
+            drawing_began(crate::frame::monotonic_ns());
+            crate::frame_cost::recording_began();
+        }
+        RECORDING_END => {
+            drawing_ended(crate::frame::monotonic_ns());
+            crate::frame_cost::recording_ended();
+        }
         _ => return false,
     }
     if phase != PACE_WAIT || frame == u64::MAX {
