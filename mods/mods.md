@@ -224,6 +224,7 @@ cc -shared -fPIC -O2 -Icrates/pengvin-mod/include my_mod.c -o libmy_mod.so
 - **Events (`host.events()`):** Cross-mod pub/sub bus (`EVENT_DEFERRED`, `EVENT_EXCLUDE_SELF`).
 - **World (`host.world()`):** File read watchers (`watch_files`), DirectStorage VFS overrides (`register_vfs_override`), and pre-upscale Vulkan render hooks (`register_pre_upscale`).
 - **Phone (`host.phone()`, ABI v1.7):** Apps on the in-game phone's home screen, added, changed, locked, marked and removed at any time once `add` or `prepare` was called during `pengvin_mod_entry`. An app paints the phone's 512x1024 screen and gets the player's presses, draws itself as an overlay, or opens one of the title's apps. The player can put apps in folders, which `tiles` lists too; an app's `key` keeps its place from run to run. `mods/phone-app` is an example.
+- **Files (`host.files()`, ABI v1.8):** The mod's own files in the title's folder, read-only, without touching the folder on disk. `overlay("common.rpf", "common.rpf")` replaces a file of the title's, `overlay("pack", "pack")` joins a folder with the title's, and `overlay("", "files")` lays one over its whole folder; `remove` takes it away. Do it during `pengvin_mod_entry` for files the title opens at its start. Sources are in `mod_dir` or `data_dir`, and are listed once, by `overlay`: a file added later is not shown, and one deleted later is not found, nor is the title's own file it stands for. The first mod to show a file keeps it; a later one is refused, with both named in the log. The title's executable, DLLs, and shader warm-up read the real folder directly; `session.to_host_path` resolves overlaid paths to the mod's file, and file watchers / VFS overrides still match the title's path.
 
 ### Thread-Safety & ABI Rules
 
@@ -235,6 +236,7 @@ cc -shared -fPIC -O2 -Icrates/pengvin-mod/include my_mod.c -o libmy_mod.so
 | `on_key`, `on_mouse`, `on_gamepad` | Input thread | Skipped while a hotkey rebind is being captured or another mod holds exclusive focus. |
 | Phone app callbacks (`on_chosen`, `on_opened`, `on_press`, `on_wheel`, `on_closed`) | Title script thread | Return at once; `phone.paint` can come later from any thread. |
 | `FileWatcher` (`on_open`, `before_read`, `after_read`, `on_close`) | Title I/O & DirectStorage threads | Can run concurrently across multiple threads. |
+| `files.overlay`, `files.remove` | Any thread | `files.overlay` lists the whole source folder on disk before it returns, so call it during `pengvin_mod_entry` or from a thread of the mod's own. |
 | `shutdown` | Shutdown thread | Stop worker threads and unregister watchers before returning. `HostApi` stays pinned until after `shutdown` returns. |
 
 - **Never unwind across `extern "C"` boundaries:** `declare_mod!` wraps `NativeMod` callbacks in `catch_unwind` automatically; wrap any standalone `extern "C"` callbacks (actions, configs, hooks, events, file watchers) in `catch_unwind` in Rust or `noexcept` / `try { ... } catch (...)` in C++.

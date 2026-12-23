@@ -1134,6 +1134,8 @@ pub fn step(status: &Status) -> StepItem {
         progress: 0.0,
         rate: SharedString::default(),
         size: SharedString::default(),
+        removable: status.removable,
+        remove_failed: false,
     }
 }
 
@@ -1169,6 +1171,15 @@ pub fn setup_failure(step: &mut StepItem, failure: &Failure) {
         Failure::Build(_) => s("Build failed"),
         Failure::Locked(_) => s("Installation already in progress"),
         _ => s("Installation failed"),
+    };
+}
+
+pub fn remove_failure(step: &mut StepItem, failure: &Failure) {
+    step.state = StepState::Failed;
+    step.remove_failed = true;
+    step.meta = match failure {
+        Failure::Locked(_) => s("Close the title or wait for setup to finish."),
+        _ => s("Removal failed"),
     };
 }
 

@@ -2220,6 +2220,11 @@ pub(crate) fn translate_for(target: pengvin_shader::Target) {
     TRANSLATED_FOR.set(target).expect("the target a tool translates for is set once");
 }
 
+/// Auto uses every fast shader only on NVK's Ada cards, where they were timed.
+fn asked_fast_shaders(setting: Option<bool>, nvk_ada: bool) -> Option<bool> {
+    setting.or(nvk_ada.then_some(true))
+}
+
 pub(crate) fn shader_target() -> pengvin_shader::Target {
     if let Some(&target) = TRANSLATED_FOR.get() {
         return target;
@@ -2232,7 +2237,8 @@ pub(crate) fn shader_target() -> pengvin_shader::Target {
         },
     };
     let recode = target.recode && crate::settings::settings().recoded_shaders;
-    let asked = crate::settings::settings().fast_shaders;
+    let nvk_ada = get().is_some_and(|vk| vk.ctx.host().shader_facts.nvk_ada);
+    let asked = asked_fast_shaders(crate::settings::settings().fast_shaders, nvk_ada);
     let target = pengvin_shader::Target {
         gfx11_native_buffers: crate::d3d12x::card_formats::gfx11_native(),
         // Unset, the translator paths this opens on GFX12 are ones timed faster there, so a new one behind
@@ -2392,11 +2398,9 @@ pub(crate) fn present_planes(
             .iter()
             .map_while(|p| {
                 p.image.as_deref().map(|image| crate::vk::Plane {
-                    image,
-                    space: p.space,
                     source: p.source,
                     placement: p.placement,
-                    key: None,
+                    ..crate::vk::Plane::new(image, p.space)
                 })
             })
             .collect();
@@ -2923,6 +2927,16 @@ const fn should_query_bound_target_requirements(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn auto_uses_every_fast_shader_only_on_nvk_ada() {
+        use super::asked_fast_shaders;
+
+        assert_eq!(asked_fast_shaders(None, true), Some(true));
+        assert_eq!(asked_fast_shaders(None, false), None);
+        assert_eq!(asked_fast_shaders(Some(false), true), Some(false));
+        assert_eq!(asked_fast_shaders(Some(true), false), Some(true));
+    }
+
     #[test]
     fn a_lost_surface_can_rebind_without_retrying_every_frame() {
         use crate::vk::{VkError, ffi::{VK_ERROR_OUT_OF_HOST_MEMORY, VK_ERROR_SURFACE_LOST_KHR}};

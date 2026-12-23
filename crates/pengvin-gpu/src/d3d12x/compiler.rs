@@ -255,7 +255,15 @@ pub fn on_urgent_compile(heartbeat: extern "win64" fn()) {
     let _ = URGENT_COMPILE.set(heartbeat);
 }
 
+static TITLE_SHADERS: AtomicU64 = AtomicU64::new(0);
+
+/// The shaders the title waited for and got, counted since the start.
+pub fn title_shaders() -> u64 {
+    TITLE_SHADERS.load(Ordering::Relaxed)
+}
+
 pub(super) fn title_shader_ready() {
+    TITLE_SHADERS.fetch_add(1, Ordering::Relaxed);
     if let Some(heartbeat) = URGENT_COMPILE.get() {
         heartbeat();
     }

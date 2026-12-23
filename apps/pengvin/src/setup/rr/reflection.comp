@@ -25,42 +25,17 @@ const uint UNTRACED = 1u << 29;
 const uint NONE = 0xffffffffu;
 const vec2 MIRROR = vec2(0.02, 0.08);
 const int AROUND = 3;
-const int REACH = 6;
+// The share of traced pixels around one from which it takes the filter's light alone.
 const float ENOUGH = 0.08;
 const float SLIDE = 4.0;
 const float LONGEST = 16.0;
 
-// Texels are read several at once, before any is looked at: one that waits for another costs far more than one too many.
-bool inside(ivec2 q, ivec2 size) {
-    return all(greaterThanEqual(q, ivec2(0))) && all(lessThan(q, size));
-}
-
-// How much of the surface around a pixel is traced, from none to enough to take the filter's light.
-float tracedAround(ivec2 p) {
-    ivec2 size = textureSize(rays, 0);
-    float z = texelFetch(depth, p, 0).x, traced = 0.0, all = 0.0;
-    [[dont_unroll]] for (int y = -REACH; y <= REACH; y += 2) {
-        uint ray[REACH + 1];
-        float there[REACH + 1];
-        [[unroll]] for (int i = 0; i <= REACH; ++i) {
-            ivec2 q = p + ivec2(2 * i - REACH + (y >> 1 & 1), y);
-            ray[i] = texelFetch(rays, q, 0).x;
-            there[i] = texelFetch(depth, q, 0).x;
-        }
-        [[unroll]] for (int i = 0; i <= REACH; ++i) {
-            int x = 2 * i - REACH;
-            if (!inside(p + ivec2(x + (y >> 1 & 1), y), size)) continue;
-            float weight = max(1.0 - float(x * x + y * y) / float((REACH + 1) * (REACH + 1)), 0.0);
-            all += weight;
-            if (ray[i] != NONE && abs(there[i] - z) <= 0.02 * z) traced += weight;
-        }
-    }
-    return smoothstep(0.0, ENOUGH, traced / max(all, 1e-3));
-}
+#define TAPS dont_unroll
+#include "traced.glsl"
 
 // The filter drifts where a few rays carry most of the light, so its output is averaged for as long as that moves the
 // picture by no more than a few pixels.
-vec3 steadied(ivec2 p, vec3 now) {
+vec3 steadied(ivec2 p, vec3 now, float k) {
     ivec2 size = textureSize(before, 0);
     vec3 moved = texelFetch(motionVectors, p, 0).xyz;
     float z = texelFetch(depth, p, 0).x + moved.z;
@@ -82,7 +57,7 @@ vec3 steadied(ivec2 p, vec3 now) {
         vec2 share = mix(1.0 - f, f, vec2(offset));
         float weight = share.x * share.y;
         if (!inside(corner + offset, size) || old.a <= 0.0 || abs(depths[i] - z) > 0.02 * z) continue;
-        sum += old * weight;
+        sum += vec4(holdDown(old.rgb, k), old.a) * weight;
         total += weight;
     }
     float frames = 1.0;
@@ -91,7 +66,9 @@ vec3 steadied(ivec2 p, vec3 now) {
         frames = min(sum.a + 1.0, clamp(SLIDE / max(length(moved.xy * vec2(size)), 1e-3), 1.0, LONGEST));
         now = mix(sum.rgb, now, 1.0 / frames);
     }
-    imageStore(after, p, vec4(now, frames));
+    // Kept without the exposure, which moves: held down for another one it would come out far too bright.
+    now = letGo(now, k);
+    imageStore(after, p, vec4(min(now, vec3(65504.0)), frames));
     return now;
 }
 
@@ -124,17 +101,17 @@ void main() {
     float k = layered == 0u ? glareWeight(exposure, weight, texelFetch(adapted, ivec2(0), 0).x) : 0.0;
     if (ray == NONE && layered == 0u) {
         color = texelFetch(light, p, 0).rgb;
-        float share = closed(textureSize(rays, 0), 1u) ? 0.0 : tracedAround(p);
+        float share = closed(textureSize(rays, 0), 1u) ? 0.0 : smoothstep(0.0, ENOUGH, tracedAround(p));
         vec3 cleaned = texelFetch(filtered, p, 0).rgb;
         if (share > 0.0 && texelFetch(depth, p, 0).x > 0.0 && all(greaterThanEqual(cleaned, vec3(0.0))) && !any(isinf(cleaned)))
-            color = mix(color, letGo(steadied(p, cleaned), k) * scale, share);
+            color = mix(color, steadied(p, cleaned, k) * scale, share);
     } else if (ray != NONE && (ray & UNTRACED) == 0u) {
         bool cleaned = texelFetch(depth, p, 0).x > 0.0;
         vec3 raw = texelFetch(light, p, 0).rgb;
         raw = any(isnan(raw)) || any(isinf(raw)) ? vec3(0.0) : max(raw, vec3(0.0));
         color = raw;
         vec3 clean = texelFetch(filtered, p, 0).rgb;
-        if (cleaned && all(greaterThanEqual(clean, vec3(0.0))) && !any(isinf(clean))) color = layered != 0u ? clean : letGo(steadied(p, clean), k);
+        if (cleaned && all(greaterThanEqual(clean, vec3(0.0))) && !any(isinf(clean))) color = layered != 0u ? clean : steadied(p, clean, k);
         if (cleaned) color = mix(color, raw, mirrored(p));
         color *= scale;
     }

@@ -247,11 +247,13 @@ fn sm120() {
     let available = ptxas.is_some();
     std::fs::write(out.join("ptxas.version"), ptxas.unwrap_or_default()).unwrap();
     if !available {
-        println!("cargo:warning=ptxas not found: NVK uses SPIR-V for final gather on RTX 50. If you install ptxas without changing PATH, run `touch crates/pengvin-gpu/sm120.py` before rebuilding.");
+        println!("cargo:warning=ptxas not found: NVK uses SPIR-V for final gather on RTX 40 and 50. If you install ptxas without changing PATH, run `touch crates/pengvin-gpu/sm120.py` before rebuilding.");
     }
     for (name, transmission) in [("gather", false), ("transmission", true)] {
-        let native = out.join(format!("{name}.sm120"));
-        std::fs::write(&native, []).unwrap();
+        let natives = ["89", "120"].map(|sm| out.join(format!("{name}.sm{sm}")));
+        for native in &natives {
+            std::fs::write(native, []).unwrap();
+        }
         if !available {
             continue;
         }
@@ -262,10 +264,12 @@ fn sm120() {
             glsl.arg("-DFINAL_GATHER_TRANSMISSION");
         }
         let built = glsl.args(["src/d3d12x/final_gather.comp", "-o"]).arg(&input).status().is_ok_and(|s| s.success())
-            && Command::new("python3").args(["-I", "-B", "sm120.py"]).arg(&input).status().is_ok_and(|s| s.success());
+            && Command::new("python3").args(["-I", "-B", "sm120.py"]).arg(&input).args(["89", "120"]).status().is_ok_and(|s| s.success());
         if !built {
-            std::fs::write(native, []).unwrap();
-            println!("cargo:warning={name} could not be assembled for sm120, using Vulkan SPIR-V");
+            for native in natives {
+                std::fs::write(native, []).unwrap();
+            }
+            println!("cargo:warning={name} could not be assembled with ptxas, using Vulkan SPIR-V");
         }
     }
 }

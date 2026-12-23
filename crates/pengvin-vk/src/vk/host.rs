@@ -980,6 +980,7 @@ pub struct ShaderFacts {
     pub nvidia_shapes: bool,
     pub compute_ssa: bool,
     pub nvk_shader_version: u32,
+    pub nvk_ada: bool,
     pub flushes_f32_denormals: bool,
     pub keeps_f32_denormals: bool,
     pub denorm_independence: pengvin_shader::spirv::DenormIndependence,
@@ -1019,6 +1020,7 @@ impl ShaderFacts {
             nvidia_shapes: rules.nvidia_shapes,
             compute_ssa: rules.compute_ssa,
             nvk_shader_version: 0,
+            nvk_ada: false,
             flushes_f32_denormals: f32_denormals.flush_to_zero,
             keeps_f32_denormals: f32_denormals.preserve,
             denorm_independence: f32_denormals.independence(),
@@ -1304,6 +1306,10 @@ impl Host {
                 )
                 .map_or(0, |version| version(ctx.device))
             };
+            shader_facts.nvk_ada = unsafe {
+                (ctx.inst.get_device_proc_addr)(ctx.device, c"vkCreateComputeSm89PENGVIN".as_ptr())
+            }
+            .is_some();
         }
         if driver::rules(ctx.driver_id).probes_f32_flush
             && !ctx.f32_denormals.flush_to_zero

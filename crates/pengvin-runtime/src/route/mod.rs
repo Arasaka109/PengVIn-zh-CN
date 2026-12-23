@@ -178,6 +178,7 @@ static LISTENER: OnceLock<fn(&End)> = OnceLock::new();
 static ENDED: AtomicBool = AtomicBool::new(false);
 static GRAPHICS_STAMP: OnceLock<fn() -> String> = OnceLock::new();
 static COUNTERS: OnceLock<fn() -> (u64, u64)> = OnceLock::new();
+static TITLE_SHADERS: OnceLock<fn() -> u64> = OnceLock::new();
 static STRETCH_END: OnceLock<fn()> = OnceLock::new();
 
 pub fn on_view(listener: fn(View)) {
@@ -202,6 +203,15 @@ pub fn set_graphics_stamp(stamp: fn() -> String) {
 
 pub fn set_counters(counters: fn() -> (u64, u64)) {
     let _ = COUNTERS.set(counters);
+}
+
+/// `count` gives the shaders the title waited for and got, since the start.
+pub fn set_title_shaders(count: fn() -> u64) {
+    let _ = TITLE_SHADERS.set(count);
+}
+
+fn title_shaders() -> u64 {
+    TITLE_SHADERS.get().map_or(0, |count| count())
 }
 
 pub fn set_stretch_end(end: fn()) {
@@ -356,6 +366,10 @@ pub(crate) fn vehicle_of(n: &Natives<'_>, [a, b]: Ped) -> Ped {
     call(n, Native::GetVehiclePedIsUsing, &[a, b, 0], 2)
 }
 
+/// Places `ped` directly into the driver's seat via `SET_PED_INTO_VEHICLE`.
+/// Only call when the ped is not already running an enter-vehicle task: cutting an
+/// active entry animation short aborts its action/task state mid-transition and faults
+/// inside the title.
 pub(crate) fn seat(n: &Natives<'_>, [a, b]: Ped, [c, d]: Ped) {
     call(n, Native::SetPedIntoVehicle, &[a, b, c, d, u64::from(u32::MAX)], 0);
 }
@@ -404,6 +418,10 @@ pub(crate) trait World {
     fn unshown(&self) -> Option<u64> {
         None
     }
+    /// Shaders the title waited for and got, counted since the start.
+    fn title_shaders(&self) -> u64 {
+        0
+    }
     /// The simulation's speed: 1 is normal, 0 stands it still.
     fn time_scale(&self, _scale: f32) {}
     /// The wind's speed; a negative one hands the wind back to the title.
@@ -426,6 +444,9 @@ pub(crate) trait World {
 impl World for Natives<'_> {
     fn scene_wait(&self) -> Option<&'static str> {
         downtown::scene_wait(self)
+    }
+    fn title_shaders(&self) -> u64 {
+        title_shaders()
     }
     fn observe(&self, scene: Scene) -> Result<(), String> {
         observe(self, scene, None)

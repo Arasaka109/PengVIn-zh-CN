@@ -70,7 +70,7 @@ mod tests;
 #[doc(hidden)]
 pub use backend::set_compile_concurrency;
 #[doc(hidden)]
-pub use compiler::{drain_pool, on_urgent_compile, set_pool_workers};
+pub use compiler::{drain_pool, on_urgent_compile, set_pool_workers, title_shaders};
 #[doc(hidden)]
 pub use pipeline::{
     DumpCompile, DumpStage, PooledPso, census_shipped_stencil_back_masks,

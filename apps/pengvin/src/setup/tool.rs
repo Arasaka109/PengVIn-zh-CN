@@ -15,6 +15,7 @@ use crate::run::plan::on_path;
 
 const TAIL: usize = 30;
 
+#[derive(Clone, Copy)]
 pub struct Need {
     what: &'static str,
     kind: Kind,
@@ -23,8 +24,10 @@ pub struct Need {
     debian: &'static str,
 }
 
+#[derive(Clone, Copy)]
 enum Kind {
     Tool,
+    Python,
     Module,
     Library,
     Header,
@@ -32,6 +35,10 @@ enum Kind {
 
 pub const fn tool(what: &'static str, arch: &'static str, fedora: &'static str, debian: &'static str) -> Need {
     Need { what, kind: Kind::Tool, arch, fedora, debian }
+}
+
+pub const fn python(what: &'static str, arch: &'static str, fedora: &'static str, debian: &'static str) -> Need {
+    Need { what, kind: Kind::Python, arch, fedora, debian }
 }
 
 pub const fn module(what: &'static str, arch: &'static str, fedora: &'static str, debian: &'static str) -> Need {
@@ -55,6 +62,7 @@ impl Need {
     fn there(&self, config: &PkgConfig) -> bool {
         match self.kind {
             Kind::Tool => on_path(self.what),
+            Kind::Python => quiet(Command::new("python3").args(["-c", &format!("import {}", self.what)])),
             Kind::Module => {
                 let mut probe = Command::new("pkg-config");
                 config.apply(&mut probe);

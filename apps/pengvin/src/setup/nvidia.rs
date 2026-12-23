@@ -390,9 +390,10 @@ fn unpack(work: &Path, url: &str, sha: &str, name: &str, reporter: &Reporter) ->
     Ok(dir)
 }
 
-fn requirements(sr: bool) -> Result<(), Failure> {
+fn model_needs(sr: bool) -> Vec<tool::Need> {
+    let mut needs = vec![tool::python("numpy", "python-numpy", "python3-numpy", "python3-numpy")];
     if sr {
-        tool::require("DLSS", &[tool("unzip", "unzip", "unzip", "unzip")])?;
+        needs.push(tool("unzip", "unzip", "unzip", "unzip"));
         let cache = std::env::var_os("D4R_CACHE_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| {
@@ -404,20 +405,10 @@ fn requirements(sr: bool) -> Result<(), Failure> {
         if !cache.join("nvidia/_nvngx.dll").is_file()
             && !["7zz", "7za"].into_iter().any(crate::run::plan::on_path)
         {
-            tool::require("DLSS", &[tool("7z", "7zip", "7zip", "7zip")])?;
+            needs.push(tool("7z", "7zip", "7zip", "7zip"));
         }
     }
-    if !Command::new("python3")
-        .args(["-c", "import numpy"])
-        .status()
-        .at("python3")?
-        .success()
-    {
-        return Err(Failure::Requirement(
-            "DLSS requires Python NumPy (python-numpy or python3-numpy).".into(),
-        ));
-    }
-    Ok(())
+    needs
 }
 
 fn build_models(
@@ -824,14 +815,15 @@ pub fn dlss(files: &Files, reporter: &Reporter) -> Result<(), Failure> {
             return Ok(());
         }
     }
-    tool::require("DLSS", BUILD)?;
     let needed: Vec<_> = files.requested().filter(|&p| {
         files.native_hint(p).is_none()
             && (!current_variants(dir, p, &files.arithmetic) || !models(dir, p, &files.arithmetic))
     }).collect();
+    let mut needs = BUILD.to_vec();
     if !needed.is_empty() {
-        requirements(needed.iter().any(|p| !p.ray()))?;
+        needs.extend(model_needs(needed.iter().any(|p| !p.ray())));
     }
+    tool::require("DLSS", &needs)?;
     let temp = tempfile::tempdir_in(dir.parent().unwrap()).at(dir.display())?;
     let work = temp.path().canonicalize().at(dir.display())?;
     let stage = work.join("install");
@@ -917,18 +909,13 @@ pub fn dlssg(dir: &Path, reporter: &Reporter) -> Result<(), Failure> {
         reporter.note("DLSS Frame Generation is up to date.");
         return Ok(());
     }
-    tool::require("DLSS Frame Generation", BUILD)?;
-    tool::require(
-        "DLSS Frame Generation",
-        &[
-            tool("make", "make", "make", "make"),
-            tool("rustc", "rust", "rust", "rustc"),
-        ],
-    )?;
     let mma = Mma::of(&gpus());
+    let mut needs = BUILD.to_vec();
+    needs.extend([tool("make", "make", "make", "make"), tool("rustc", "rust", "rust", "rustc")]);
     if !mma.scalar.is_empty() {
-        tool::require("DLSS Frame Generation", &[tool("patch", "patch", "patch", "patch")])?;
+        needs.push(tool("patch", "patch", "patch", "patch"));
     }
+    tool::require("DLSS Frame Generation", &needs)?;
     let temp = tempfile::tempdir_in(dir.parent().unwrap()).at(dir.display())?;
     let work = temp.path().canonicalize().at(dir.display())?;
     let stage = work.join("install");

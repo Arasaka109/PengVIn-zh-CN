@@ -1,3 +1,4 @@
+use crate::run::driver::NVIDIA;
 use crate::settings::{FrameGeneration, Settings};
 use crate::setup::Step;
 use pengvin_game::{
@@ -64,6 +65,8 @@ impl Setup {
 #[derive(Clone)]
 pub struct Machine {
     pub gpu: Adapter,
+    /// `Driver::label` of the driver that runs the title on this card.
+    pub driver: &'static str,
     pub monitor: (u32, u32),
     pub threads: usize,
     pub upscalers: Vec<Upscaler>,
@@ -72,7 +75,7 @@ pub struct Machine {
 }
 
 impl Machine {
-    pub fn detect(gpu: Adapter, monitor: (u32, u32), s: &Settings) -> Self {
+    pub fn detect(gpu: Adapter, driver: &'static str, monitor: (u32, u32), s: &Settings) -> Self {
         let caps = MenuFacts::resolve(gpu.vendor, gpu.device, &gpu.name);
         let fsr = Step::Fsr4.installed(s);
         let mut upscalers = vec![Upscaler::Title, Upscaler::Off];
@@ -111,6 +114,7 @@ impl Machine {
         Self {
             regeneration: caps.rdna != Rdna::None && Step::RayRegeneration.installed(s),
             gpu,
+            driver,
             monitor,
             upscalers,
             generators,
@@ -162,11 +166,38 @@ impl Machine {
         match (self.gpu.vendor, self.gpu.device) {
             (0x1002, 0x7550) => 1.0,
             (0x1002, 0x744c) => 0.9,
+            (NVIDIA, device) => nvidia_capacity(self.driver, device),
             _ if vram >= 20 * 1024 => 1.12,
             _ if vram >= 14 * 1024 => 0.82,
             _ if vram >= 10 * 1024 => 0.65,
             _ => 0.45,
         }
+    }
+
+    /// Whether the first estimate can be far off, so that only a test tells.
+    pub(super) fn rough(&self) -> bool {
+        self.gpu.vendor == NVIDIA
+    }
+}
+
+// Provisional factors for NVIDIA cards, one set per driver. Each is this model's frame time for the RX 9070 XT
+// over a posted one for the card, both with the Series X preset. One run or a few stand behind each, so expect
+// 25 % either way. The cards get faster with almost every merge: put a newer result in here and in the test
+// `nvidia_estimates_stay_near_the_posted_results`.
+fn nvidia_capacity(driver: &str, device: u32) -> f64 {
+    match (driver, device) {
+        // RTX 5070 Ti: 44.2 ms at 1280 × 720 (1080p DLSS Quality), four stops (`main` in #74).
+        ("nvidia", 0x2c05) => 0.25,
+        // RTX 4060 Ti 16 GB: 70.0 ms at 1920 × 1080, seven stops (`main` in #74).
+        ("nvidia", 0x2805) => 0.21,
+        // RTX 5070 Ti: 70.6 ms at 1920 × 1080, busy downtown only (#98).
+        ("nvk", 0x2c05) => 0.20,
+        // RTX 4070, on either of its two chips: 84.1 ms at 1920 × 1080, seven stops (#98).
+        ("nvk", 0x2709 | 0x2786) => 0.17,
+        // No result posted. Lower than every card that has one: too slow a guess costs image detail until the
+        // first test, too fast a guess costs the test.
+        ("nvk", _) => 0.14,
+        _ => 0.17,
     }
 }
 
@@ -296,7 +327,7 @@ impl Reading {
 #[derive(Clone)]
 pub struct Search {
     pub goal: Goal,
-    candidates: Vec<Candidate>,
+    pub(super) candidates: Vec<Candidate>,
     vram_mib: u64,
     pub original: Option<Candidate>,
     pub results: Vec<(Candidate, Reading)>,

@@ -1197,6 +1197,7 @@ fn prepare_generation(
     depth: &pengvin_gpu::external::Image,
     motion: &pengvin_gpu::external::Image,
 ) {
+    pengvin_gpu::vk::dlssg::prepare_motion(cmd, motion, title.render_size, title.motion_scale, flags, reset);
     if !pengvin_gpu::vk::framegen::needs_inputs() {
         return;
     }

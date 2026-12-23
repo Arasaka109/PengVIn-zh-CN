@@ -71,13 +71,11 @@ impl Observed {
         used.is_file().then_some(used)
     }
 
-    fn sample_card(&mut self) {
-        if let Some(path) = &self.card_usage
-            && let Ok(text) = std::fs::read_to_string(path)
-            && let Ok(bytes) = text.trim().parse::<u64>()
-        {
-            self.card_peak_mib = self.card_peak_mib.max(Some(bytes >> 20));
-        }
+    /// `reported` is the title's own reading, for a kernel driver without the card's `mem_info_vram_used`.
+    fn sample_card(&mut self, reported: Option<u64>) {
+        let read = |path| std::fs::read_to_string(path).ok()?.trim().parse::<u64>().ok();
+        let used = self.card_usage.as_ref().map_or(reported, read);
+        self.card_peak_mib = self.card_peak_mib.max(used.map(|bytes| bytes >> 20));
     }
 
     fn matches_generation(&self, reported: Option<bool>) -> bool {
@@ -100,10 +98,10 @@ impl Trial<'_> {
             }
             Message::BenchmarkRun { payload, .. } => match payload.as_ref() {
                 Message::BenchmarkStarted { .. } => self.observed.lock().unwrap().started = true,
-                Message::BenchmarkEvent { event }
-                    if matches!(event.kind, super::EventKind::Resources { .. }) =>
-                {
-                    self.observed.lock().unwrap().sample_card();
+                Message::BenchmarkEvent { event } => {
+                    if let super::EventKind::Resources { card_vram_bytes, .. } = event.kind {
+                        self.observed.lock().unwrap().sample_card(card_vram_bytes);
+                    }
                 }
                 _ => {}
             },
@@ -303,12 +301,18 @@ mod tests {
             card_usage: Observed::card_usage(gpu, &cards[..1]),
             ..Default::default()
         };
-        observed.sample_card();
+        observed.sample_card(None);
         for sample in ["unavailable", "10737418240"] {
             std::fs::write(&file, sample).unwrap();
-            observed.sample_card();
+            observed.sample_card(None);
         }
         assert_eq!(observed.card_peak_mib, Some(15 * 1024));
+
+        let mut reported = Observed::default();
+        for sample in [Some(11 << 30), Some(9 << 30), None] {
+            reported.sample_card(sample);
+        }
+        assert_eq!(reported.card_peak_mib, Some(11 * 1024), "without the file, the title's own reading");
     }
 
     #[test]

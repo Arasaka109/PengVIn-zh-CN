@@ -538,7 +538,7 @@ impl StageInput {
     }
 }
 
-pub(super) fn sm120_stage(
+pub(super) fn assembled_stage(
     vk: &backend::VkBackend,
     input: &StageInput,
     module: &super::native::Module,
@@ -547,12 +547,14 @@ pub(super) fn sm120_stage(
     type Create = unsafe extern "system" fn(
         VkDevice, VkDescriptorSetLayout, *const u32, u32, *const u8, u32, *mut VkShaderEXT,
     ) -> i32;
-    let (name, image, slots) = module.sm120()?;
+    let find = |name: &std::ffi::CStr| unsafe { (vk.ctx.inst.get_device_proc_addr)(vk.device, name.as_ptr()) };
+    let found = [(89, c"vkCreateComputeSm89PENGVIN"), (120, c"vkCreateComputeSm120PENGVIN")]
+        .into_iter().find_map(|(sm, name)| Some((sm, find(name)?)));
+    let (name, image, slots) = module.assembled(found.map_or(120, |(sm, _)| sm))?;
     let [first, second] = slots else { return None };
-    let raw = unsafe { (vk.ctx.inst.get_device_proc_addr)(vk.device, c"vkCreateComputeSm120PENGVIN".as_ptr()) };
-    let (Some(raw), Some((count, code))) = (raw, image.split_first_chunk::<4>()) else {
+    let (Some((sm, raw)), Some((count, code))) = (found, image.split_first_chunk::<4>()) else {
         if first_refusal(blake3::hash(name.as_bytes()).as_bytes()) {
-            tracing::info!(name, card_takes_ptxas = raw.is_some(), build_has_ptxas = !image.is_empty(), "NVK selected SPIR-V compute");
+            tracing::info!(name, card_takes_ptxas = found.is_some(), build_has_ptxas = !image.is_empty(), "NVK selected SPIR-V compute");
         }
         return None;
     };
@@ -583,7 +585,7 @@ pub(super) fn sm120_stage(
             create(vk.device, layout, samplers.as_ptr(), code.len() as u32, code.as_ptr(), registers, &mut shader)
         };
         if result != 0 || shader == VK_NULL_HANDLE {
-            return Err(format!("{name}: sm120 import failed ({result})"));
+            return Err(format!("{name}: sm{sm} import failed ({result})"));
         }
         let ptxas = include_str!(concat!(env!("OUT_DIR"), "/ptxas.version"));
         tracing::info!(name, ptxas, registers, bytes = code.len(), "NVK selected ptxas compute");

@@ -692,9 +692,24 @@ pub(super) struct FileId {
 }
 
 impl FileId {
-    pub(super) fn of(path: &str, file: &std::fs::File) -> Option<FileId> {
+    pub(super) fn of(path: &str, file: &std::fs::File, shown: bool) -> Option<FileId> {
         let meta = file.metadata().ok()?;
-        let path: Box<str> = path.to_lowercase().into();
+        let lower = path.to_lowercase();
+        // Overlaid mod files share the title's path with stock files (and across mod versions), so
+        // mix the host identity (dev/ino/ctime) into the stored path and key hash while leaving
+        // stock entries unchanged.
+        let path: Box<str> = if shown {
+            format!(
+                "{lower}\0overlay:{:x}:{:x}:{:x}:{:x}",
+                meta.dev(),
+                meta.ino(),
+                meta.ctime(),
+                meta.ctime_nsec()
+            )
+            .into()
+        } else {
+            lower.into()
+        };
         Some(FileId {
             path_hash: path.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)),
             path,
@@ -924,6 +939,40 @@ mod tests {
         let moved = FileId { path: "a".into(), path_hash: 1, dev: 0, ino: 0, size: 2, time: 4 };
         assert!(Key::of(&moved, &request(ZLIB | BCPACK, 4096, 100, 200, 300)) != base, "a file changed since");
         assert!(Key::of(&file, &request(BCPACK, 4096, 100, 999, 300)) == Key::of(&file, &request(BCPACK, 4096, 100, 0, 300)), "without zlib the intermediate size decides nothing");
+    }
+
+    #[test]
+    fn overlaid_files_with_same_size_and_mtime_get_distinct_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let a_path = dir.path().join("stock.rpf");
+        let b_path = dir.path().join("mod_v1.rpf");
+        let c_path = dir.path().join("mod_v2.rpf");
+        std::fs::write(&a_path, b"aaaa").unwrap();
+        std::fs::write(&b_path, b"bbbb").unwrap();
+        std::fs::write(&c_path, b"cccc").unwrap();
+        let same_time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        for p in [&a_path, &b_path, &c_path] {
+            let f = std::fs::OpenOptions::new().write(true).open(p).unwrap();
+            f.set_modified(same_time).unwrap();
+        }
+        let fa = std::fs::File::open(&a_path).unwrap();
+        let fb = std::fs::File::open(&b_path).unwrap();
+        let fc = std::fs::File::open(&c_path).unwrap();
+
+        let id_stock = FileId::of(r"G:\common.rpf", &fa, false).unwrap();
+        let id_v1 = FileId::of(r"G:\common.rpf", &fb, true).unwrap();
+        let id_v2 = FileId::of(r"G:\common.rpf", &fc, true).unwrap();
+
+        let req = request(ZLIB | BCPACK, 4096, 100, 200, 300);
+        let k_stock = Key::of(&id_stock, &req);
+        let k_v1 = Key::of(&id_v1, &req);
+        let k_v2 = Key::of(&id_v2, &req);
+        assert!(k_stock != k_v1, "stock and overlaid must not share a disk store key");
+        assert!(k_stock != k_v2, "stock and overlaid v2 must not share a disk store key");
+        assert!(k_v1 != k_v2, "distinct overlaid files must not share a disk store key");
+        assert_eq!(&*id_stock.path, r"g:\common.rpf");
+        assert_ne!(id_stock.path, id_v1.path);
+        assert_ne!(id_v1.path, id_v2.path);
     }
 
     #[test]

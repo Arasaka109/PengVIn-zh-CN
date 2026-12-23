@@ -58,7 +58,7 @@ const BEFORE_SCHEMA_5_STATISTICS_KEYS: [&str; 1] = ["diagnostic"];
 const BEFORE_SCHEMA_5_REQUIREMENTS_KEYS: [&str; 2] = ["route_hash", "qualification"];
 const BEFORE_SCHEMA_5_QUALIFICATION_KEYS: [&str; 3] = ["status", "geometry_hash", "offline_report_digest"];
 const BEFORE_SCHEMA_5_VERDICT_KEYS: [&str; 2] = ["status", "reasons"];
-const EVENT_KEYS: [&str; 16] = [
+const EVENT_KEYS: [&str; 18] = [
     "seq",
     "at_ns",
     "event",
@@ -67,6 +67,8 @@ const EVENT_KEYS: [&str; 16] = [
     "outcome",
     "ram_bytes",
     "vram_bytes",
+    "vram_estimated",
+    "card_vram_bytes",
     "lost_events",
     "work",
     "timing",
@@ -130,7 +132,7 @@ const SEGMENT_KEYS: [&str; 8] = [
     "timing",
 ];
 const FRAME_KEYS: [&str; 4] = ["present_id", "at_ns", "interval_ns", "work"];
-const STATISTICS_KEYS: [&str; 10] = [
+const STATISTICS_KEYS: [&str; 11] = [
     "interval_count",
     "mean_fps",
     "low_1_percent_fps",
@@ -141,6 +143,7 @@ const STATISTICS_KEYS: [&str; 10] = [
     "max_frame_ms",
     "sampled_peak_ram_bytes",
     "sampled_peak_vram_bytes",
+    "sampled_peak_vram_estimated",
 ];
 const MAX_TEXT: usize = 160;
 const NOT_AN_EXPORT: &str = "not a shareable benchmark export";

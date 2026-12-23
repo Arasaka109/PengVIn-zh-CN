@@ -1,4 +1,4 @@
-use super::{constants, dlss::guides, raw::{Layer, SURFACE}, words};
+use super::{constants, dlss::guides, raw::{self, Layer, SURFACE}, words};
 use crate::d3d12x::{backend, release_slots, sync, textures};
 use crate::host_rt::{
     self,
@@ -17,23 +17,33 @@ pub(crate) struct Light {
     radiance: u64,
     view: u64,
     checkerboard: bool,
+    thin: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Role {
     Rays(Part),
     Reflections,
+    /// What the title does to half size reflections at full size: its resolve, which the filter stands in for, and its
+    /// own filters after it.
+    Resolving,
+    Settling,
     Raw(Layer),
+    /// Half size reflections of glass.
+    Panes,
     Light(Light),
     Shadows,
 }
 
 impl Role {
     pub(crate) fn of(program: u32) -> Option<Self> {
-        let light = |radiance, view, checkerboard| Self::Light(Light { radiance, view, checkerboard });
+        let light = |radiance, view, checkerboard| Self::Light(Light { radiance, view, checkerboard, thin: (radiance == 15).then_some(3) });
         Some(match program {
             0xf5ac_780e | 0x7530_5ff8 | 0x7aeb_02d1 | 0x8654_95e4 | 0xa550_0c72 | 0xc1c1_0d9b => Self::Rays(Part::Reflections),
             0xffe0_c0cb => Self::Reflections,
+            0x47d5_ac13 => Self::Resolving,
+            0xb4ff_554d | 0x1c6b_5e12 => Self::Settling,
+            0xcf9a_cf21 => Self::Panes,
             0x0fd6_e973 | 0xebd6_852d | 0xec00_f895 | 0x106b_e9ce | 0x49fe_ac3c | 0x7092_fb0d | 0x6214_2fc4
             | 0x07a7_2baf => Self::Rays(Part::Lighting),
             0x845c_3237 | 0x20bf_e5a6 => light(15, 27, false),
@@ -47,7 +57,7 @@ impl Role {
     fn part(self) -> Part {
         match self {
             Self::Rays(part) => part,
-            Self::Reflections | Self::Raw(_) => Part::Reflections,
+            Self::Reflections | Self::Resolving | Self::Settling | Self::Raw(_) | Self::Panes => Part::Reflections,
             Self::Light(_) => Part::Lighting,
             Self::Shadows => Part::Shadows,
         }
@@ -56,7 +66,7 @@ impl Role {
     fn slot(self) -> usize {
         match self {
             Self::Raw(Layer::Water) => 3,
-            Self::Raw(Layer::Glass) => 4,
+            Self::Raw(Layer::Glass) | Self::Panes => 4,
             role => role.part() as usize,
         }
     }
@@ -146,6 +156,7 @@ pub(super) fn active(part: Part) -> bool {
 }
 
 const RAYS: u32 = 3;
+const PANES: u32 = 6;
 
 type Refusal = Cow<'static, str>;
 
@@ -302,6 +313,8 @@ struct Effect {
     reported: Option<Refusal>,
     restarts: Restarts,
     batches: Batches,
+    /// What the last dispatch of an unfinished frame was given.
+    unfinished: Option<Inputs>,
 }
 
 /// The title traces its distant shadows in several dispatches a frame, each for some of the tiles, and only the
@@ -411,10 +424,11 @@ struct Frame {
     exposure: u64,
     glare: VkImageView,
     weight: u64,
+    enlarged: [VkImageView; 2],
 }
 
 const _: () = {
-    assert!(size_of::<Frame>() == 304);
+    assert!(size_of::<Frame>() == 320);
     assert!(std::mem::offset_of!(Frame, output) == 64);
     assert!(std::mem::offset_of!(Frame, view) == 72);
     assert!(std::mem::offset_of!(Frame, projection) == 136);
@@ -425,6 +439,7 @@ const _: () = {
     assert!(std::mem::offset_of!(Frame, pattern) == 272);
     assert!(std::mem::offset_of!(Frame, exposure) == 280);
     assert!(std::mem::offset_of!(Frame, glare) == 288);
+    assert!(std::mem::offset_of!(Frame, enlarged) == 304);
 };
 
 /// How far apart the frame counts of two consecutive passes may be. The count moves when the title starts a frame
@@ -572,6 +587,10 @@ struct Inputs {
     pattern: u32,
     exposure: u64,
     glare: Option<(Arc<NativeImage>, u64)>,
+    /// What bringing half size reflections to full size reads and writes besides, or the light in thin surfaces.
+    enlarged: Option<([VkImageView; 2], Arc<NativeImage>)>,
+    /// The title's own light where it sent no ray.
+    own: Option<Arc<NativeImage>>,
 }
 
 impl Inputs {
@@ -580,9 +599,10 @@ impl Inputs {
             Role::Reflections => (1, 11),
             Role::Raw(Layer::Opaque) => (1, 18),
             Role::Raw(_) => (1, 12),
+            Role::Panes => (1, 20),
             Role::Light(light) => (0, light.view),
             Role::Shadows => (4, 12),
-            Role::Rays(_) => return Err("it only traces".into()),
+            Role::Rays(_) | Role::Resolving | Role::Settling => return Err("it only traces".into()),
         };
         let cb = constants(pass, projection).and_then(words::<19>).ok_or("its projection is not bound")?.map(f32::from_bits);
         let [w, h] = [cb[17] as u32, cb[18] as u32];
@@ -601,7 +621,7 @@ impl Inputs {
         let size = if matches!(role, Role::Raw(_)) { full } else { [w / 2, h / 2] };
         let number = crate::frame::current();
         let (surface, velocity) = match role {
-            Role::Raw(Layer::Water | Layer::Glass) => (None, None),
+            Role::Raw(Layer::Water | Layer::Glass) | Role::Panes => (None, None),
             Role::Light(_) => (Some(image(global, 86, &[20], full, "scene depth")?), None),
             Role::Shadows => (None, Some(image(pass, 9, &[34], full, "motion")?)),
             _ => (Some(image(global, 56, &[20], full, "scene depth")?), Some(image(global, 66, &[34], full, "motion")?)),
@@ -619,6 +639,8 @@ impl Inputs {
         let mut exposure = 0;
         let mut glare = None;
         let mut written = None;
+        let mut enlarged = None;
+        let storage = |image: &NativeImage| image.typed_storage_view().map_err(|why| format!("its output cannot be written: {why}"));
         let images = match (role, &surface) {
             (Role::Raw(layer), _) => {
                 let Traced { light, rays, distance, surface: facing, depth, scene, output, exposure: scale, glare: held } = traced.ok_or("its rays were not seen")?;
@@ -638,6 +660,25 @@ impl Inputs {
                     _ => [rays, facing, depth, distance, light.clone(), light.clone(), light.clone(), light],
                 }
             }
+            (Role::Panes, _) => {
+                let [scene, motion] = raw::behind(global, full).ok_or("the scene behind it was not seen")?;
+                let (scale, held) = raw::exposure(global)?;
+                let output = image(pass, 17, &[42], full, "output")?;
+                let surface = raw::panes(global, full).ok_or("its surface is not bound")?;
+                let light = image(pass, 14, &[26], size, "light")?;
+                enlarged = Some(([scene.default_view, motion.default_view], scene.clone()));
+                (exposure, glare, written) = (scale, Some(held), Some(output));
+                [
+                    image(pass, 6, &[42], size, "rays")?,
+                    surface.clone(),
+                    scene,
+                    motion,
+                    light.clone(),
+                    image(pass, 2, &[34], size, "hit distance")?,
+                    light,
+                    surface,
+                ]
+            }
             (Role::Light(light), Some(depth)) => {
                 let [base, normal, specular, motion] = materials()?;
                 let radiance = match image(pass, light.radiance, &[42], full, "light") {
@@ -645,7 +686,12 @@ impl Inputs {
                     other => other?,
                 };
                 pattern = u32::from(light.checkerboard);
-                [radiance, specular, depth.clone(), motion, normal.clone(), base, normal.clone(), normal]
+                // The light of both sides of thin cloth and leaves, which the title lights with it instead.
+                let held = [radiance.desc.width, radiance.desc.height];
+                let thin = light.thin.and_then(|slot| image(pass, slot, &[26], held, "light in thin surfaces").ok());
+                enlarged = thin.as_ref().and_then(|thin| Some(([0, thin.typed_storage_view().ok()?], thin.clone())));
+                let thin = thin.unwrap_or_else(|| normal.clone());
+                [radiance, specular, depth.clone(), motion, normal.clone(), base, thin, normal]
             }
             (Role::Shadows, _) => {
                 let [base, normal, specular, motion] = materials()?;
@@ -654,23 +700,28 @@ impl Inputs {
                 let depth = image(pass, 7, &[41], full, "depth")?;
                 [mask, specular, depth, motion, normal.clone(), base, normal.clone(), normal]
             }
-            _ => {
+            (_, Some(surface)) => {
                 let [_, normal, specular, motion] = materials()?;
-                let rays = image(pass, 4, &[42], size, "rays")?;
-                let facing = image(pass, 6, SURFACE, full, "reflecting surface")?;
+                raw::behind(global, full);
+                let (scale, held) = raw::exposure(global)?;
+                let light = image(pass, 8, &[26], size, "light")?;
+                enlarged = Some(([surface.default_view, 0], surface.clone()));
+                (exposure, glare) = (scale, Some(held));
                 [
-                    image(pass, 8, &[26], size, "light")?,
-                    image(pass, 2, &[34], size, "hit distance")?,
+                    image(pass, 4, &[42], size, "rays")?,
+                    specular,
                     image(pass, 7, &[41], size, "depth")?,
                     motion,
                     normal,
-                    specular,
-                    rays,
-                    facing,
+                    image(pass, 2, &[34], size, "hit distance")?,
+                    light,
+                    image(pass, 6, SURFACE, full, "reflecting surface")?,
                 ]
             }
+            _ => return Err("the scene's depth is not bound".into()),
         };
-        let output = written.as_ref().unwrap_or(&images[0]).typed_storage_view().map_err(|why| format!("its output cannot be written: {why}"))?;
+        // Half size reflections are written by the resolve.
+        let output = if role == Role::Reflections { 0 } else { storage(written.as_ref().unwrap_or(&images[0]))? };
         let viewport = constants(pass, view_slot).ok_or("its view is not bound")?;
         let view = words::<12>(viewport).ok_or("its view is not bound")?.map(f32::from_bits);
         let (mut right, mut up) = ([view[0], view[4], view[8]], [view[1], view[5], view[9]]);
@@ -703,6 +754,7 @@ impl Inputs {
         Ok(Self {
             signal: match role {
                 Role::Raw(layer) => RAYS + layer as u32,
+                Role::Panes => PANES,
                 role => role.part() as u32,
             },
             size,
@@ -714,6 +766,8 @@ impl Inputs {
             pattern,
             exposure,
             glare,
+            enlarged,
+            own: None,
         })
     }
 
@@ -775,6 +829,7 @@ impl Inputs {
             exposure: self.exposure,
             glare: self.glare.as_ref().map_or(self.images[0].default_view, |(image, _)| image.default_view),
             weight: self.glare.as_ref().map_or(0, |&(_, weight)| weight),
+            enlarged: self.enlarged.as_ref().map_or_else(Default::default, |&(views, _)| views),
         };
         Some((frame, lost))
     }
@@ -805,6 +860,7 @@ impl Effect {
             reported: None,
             restarts: Restarts::default(),
             batches: Batches::default(),
+            unfinished: None,
         }
     }
 
@@ -919,7 +975,7 @@ impl Effect {
         if self.previous.is_none() {
             tracing::info!(?size, part, passes, "AMD Ray Regeneration active");
         }
-        sync::hold(cmd, (Arc::clone(context), input.images, input.written, input.glare));
+        sync::hold(cmd, (Arc::clone(context), input.images, input.written, input.glare, input.enlarged, input.own));
         self.previous = Some(input.camera);
         Ok(())
     }
@@ -955,9 +1011,66 @@ pub(crate) fn traced(part: Part) {
     }
 }
 
+/// Whether the title's own pass has nothing left to do after the filter.
+pub(crate) fn replaces(role: Role) -> bool {
+    matches!(role, Role::Shadows | Role::Resolving | Role::Panes) || role == Role::Reflections && !guides::native_enabled()
+}
+
+/// The rays of half size reflections, or why they cannot be filtered, until the title has added its own light where it sent
+/// none.
+static HALVED: Mutex<Option<Result<Inputs, Refusal>>> = Mutex::new(None);
+/// The last reflections the filter brought to full size.
+static ENLARGED: Mutex<Option<VkImage>> = Mutex::new(None);
+
+fn halved() -> MutexGuard<'static, Option<Result<Inputs, Refusal>>> {
+    HALVED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn enlarged() -> MutexGuard<'static, Option<VkImage>> {
+    ENLARGED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The title's resolve averages the picture with the last frames' and the pixels around whatever surface they show, and
+/// brightens rough ones and edges by up to twelve times.
+fn resolve(pass: u32) -> Result<Inputs, Refusal> {
+    let mut input = halved().take().ok_or("its rays were not seen")??;
+    let full = input.size.map(|side| side * 2);
+    let (own, output) = (image(pass, 13, &[26], full, "picture")?, image(pass, 18, &[42], full, "output")?);
+    input.output = output.typed_storage_view().map_err(|why| format!("its output cannot be written: {why}"))?;
+    if let Some((views, _)) = &mut input.enlarged {
+        views[1] = own.default_view;
+    }
+    input.written = Some(output);
+    input.own = Some(own);
+    Ok(input)
+}
+
+/// Whether a later filter of the title reads or writes reflections that need no more of it.
+pub(crate) fn settled(pass: u32) -> bool {
+    let done = *enlarged();
+    done.is_some() && [2, 6].into_iter().any(|slot| raw::image(pass, slot, &[42], None).is_some_and(|image| Some(image.image) == done))
+}
+
 pub(crate) fn record(cmd: VkCommandBuffer, global: u32, pass: u32, role: Role, retrace: Result<Option<impl FnOnce()>, &'static str>) -> bool {
     if role == Role::Reflections && guides::native_enabled() {
         return capture_hit(cmd, global, pass).is_some();
+    }
+    if role == Role::Reflections {
+        let read = Inputs::read(global, pass, role, None);
+        // The title's copy to full size is only for its own resolve.
+        let spare = read.is_ok() && enlarged().is_some();
+        *halved() = Some(read);
+        return spare;
+    }
+    if role == Role::Resolving {
+        if halved().is_none() {
+            *enlarged() = None;
+            return false;
+        }
+        let mut written = None;
+        let done = filter(cmd, role, retrace, || resolve(pass).inspect(|input| written = input.written.as_ref().map(|image| image.image)));
+        *enlarged() = written.filter(|_| done);
+        return done;
     }
     filter(cmd, role, retrace, || Inputs::read(global, pass, role, None))
 }
@@ -968,9 +1081,9 @@ fn filter(cmd: VkCommandBuffer, role: Role, retrace: Result<Option<impl FnOnce()
     };
     let Provider { bridge, effects, .. } = &mut *state;
     let slot = role.slot();
-    let sibling = effects.iter().enumerate().filter(|&(at, _)| at != slot).find_map(|(_, effect)| effect.current.clone().filter(|c| c.signal >= RAYS));
+    let sibling = effects.iter().enumerate().filter(|&(at, _)| at != slot).find_map(|(_, effect)| effect.current.clone().filter(|c| c.signal >= RAYS || c.signal == 0));
     let effect = &mut effects[slot];
-    if matches!(role, Role::Shadows | Role::Raw(Layer::Water | Layer::Glass)) {
+    if matches!(role, Role::Shadows | Role::Raw(Layer::Water | Layer::Glass) | Role::Panes) {
         effect.trace();
     }
     effect.unresolved = 0;
@@ -983,8 +1096,10 @@ fn filter(cmd: VkCommandBuffer, role: Role, retrace: Result<Option<impl FnOnce()
         };
         if role == Role::Shadows && !effect.batches.last((input.camera.view(), input.pattern)) && effect.previous.is_some() {
             retrace();
+            effect.unfinished = Some(input);
             return Ok(false);
         }
+        effect.unfinished = None;
         effect.record(bridge, cmd, input, sibling, retrace).map(|()| true)
     });
     let recorded = result.is_ok();
@@ -993,6 +1108,23 @@ fn filter(cmd: VkCommandBuffer, role: Role, retrace: Result<Option<impl FnOnce()
         effect.tally.seen += 1;
         effect.settle(result.map(|_| ()));
     }
+    recorded
+}
+
+/// Filters a frame that ended with fewer dispatches than the one before, once the title goes on to other work.
+pub(crate) fn finish(cmd: VkCommandBuffer) -> bool {
+    let Some(mut state) = provider() else {
+        return false;
+    };
+    let Provider { bridge, effects, .. } = &mut *state;
+    let effect = &mut effects[Role::Shadows.slot()];
+    let Some(input) = effect.unfinished.take() else {
+        return false;
+    };
+    let result = effect.record(bridge, cmd, input, None, || {});
+    let recorded = result.is_ok();
+    effect.tally.seen += 1;
+    effect.settle(result);
     recorded
 }
 

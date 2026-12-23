@@ -1032,7 +1032,9 @@ impl Catalog {
         hash.update(pengvin_shader::SOURCE_HASH.as_bytes());
         let mode = crate::settings::settings().fast_shaders;
         hash.update(&[mode.map_or(2, u8::from)]);
-        if mode != Some(false) && let Some(native) = super::super::precompile::native_shader_hash(mode.is_none()) {
+        // Auto can use every native shader on NVK, so a change to any of them counts there.
+        let selected = mode.is_none() && generation == 0;
+        if mode != Some(false) && let Some(native) = super::super::precompile::native_shader_hash(selected) {
             hash.update(native.as_bytes());
         }
         *hash.finalize().as_bytes()

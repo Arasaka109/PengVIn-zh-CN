@@ -207,15 +207,9 @@ fn effective_discard_zero(launch: &Launch<'_>) -> Option<DiscardZero> {
     {
         return None;
     }
-    let primary_amd = launch
-        .gpus
-        .iter()
-        .filter(|gpu| gpu.vendor == AMD)
-        .filter(|gpu| launch.settings.driver.gpu.is_none_or(|card| {
-            gpu.vendor == card.vendor && gpu.device_id() == Some(card.device)
-        }))
-        .max_by_key(|gpu| (gpu.memory, gpu.boot));
-    primary_amd
+    launch
+        .driver
+        .selected_gpu(launch.settings, launch.gpus)
         .is_some_and(crate::run::driver::rdna3)
         .then_some(DiscardZero::Fill)
 }
@@ -345,6 +339,14 @@ mod tests {
         let rdna3_igpu = || gpu(AMD, "0x15bf", 1, false);
         let rx_9070_xt = || gpu(AMD, "0x7550", 16, true);
         let rtx_4090 = || gpu(0x10de, "0x2684", 24, true);
+        let slots = tempfile::tempdir().unwrap();
+        let on = |driver: &str, gpu: Gpu| {
+            let sysfs = slots.path().join(driver);
+            std::fs::create_dir(&sysfs).unwrap();
+            std::os::unix::fs::symlink(std::path::Path::new("../drivers").join(driver), sysfs.join("driver")).unwrap();
+            Gpu { sysfs, ..gpu }
+        };
+        let kept_for_a_vm = vec![on("vfio-pci", rx_7900_xt()), on("amdgpu", gpu(AMD, "0x73bf", 16, false))];
 
         let base = Settings::default();
         let cases = [
@@ -352,6 +354,7 @@ mod tests {
             ("RDNA 3 dGPU + RDNA 2 iGPU", &radv, vec![rdna2_igpu(), rx_7900_xt()], DiscardZero::Need, DiscardPoison::None, Some(DiscardZero::Fill)),
             ("RDNA 4 dGPU + RDNA 3 iGPU", &radv, vec![rdna3_igpu(), rx_9070_xt()], DiscardZero::Need, DiscardPoison::None, None),
             ("NVIDIA dGPU + RDNA 3 iGPU", &nvidia, vec![rdna3_igpu(), rtx_4090()], DiscardZero::Need, DiscardPoison::None, None),
+            ("RDNA 3 kept for a virtual machine + RDNA 2", &radv, kept_for_a_vm, DiscardZero::Need, DiscardPoison::None, None),
             ("explicit fill", &radv, vec![rx_7900_xt()], DiscardZero::Fill, DiscardPoison::None, None),
             ("explicit each", &radv, vec![rx_7900_xt()], DiscardZero::Each, DiscardPoison::None, None),
             ("need with poison", &radv, vec![rx_7900_xt()], DiscardZero::Need, DiscardPoison::Skipped, None),

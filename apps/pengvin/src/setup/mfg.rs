@@ -3,7 +3,7 @@
 //! user's own copy rather than carried here.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use pengvin_hle::modules::fidelityfx::{FRAMEGEN_DLL, MFG_DLL};
@@ -30,6 +30,10 @@ const STAMP: &str = "amd_fidelityfx_framegeneration_vk_mfg.source";
 
 fn source() -> String {
     tool::sha1(&SOURCES.map(|(_, text)| text.as_bytes()))
+}
+
+pub fn files(dir: &Path) -> [PathBuf; 2] {
+    [dir.join(MFG_DLL), dir.join(STAMP)]
 }
 
 pub fn installed(dir: &Path) -> bool {

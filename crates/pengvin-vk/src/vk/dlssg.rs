@@ -1179,6 +1179,10 @@ pub fn prepare(
     once!(info, title_frame, ?values, "Frame generation: the first title frame prepared");
 }
 
+mod motion;
+pub use motion::prepare_motion;
+pub(super) use motion::{TitleMotion, take_motion};
+
 mod warp;
 pub(super) use warp::warp_enabled;
 pub(super) use warp::{WarpInput, take_warp};
@@ -1186,6 +1190,9 @@ pub(super) use warp::{WarpInput, take_warp};
 pub fn enqueued(queue: usize, cmds: &[VkCommandBuffer]) {
     if warp::RECORDING.load(Ordering::Acquire) {
         lock(&warp::DEPTH).enqueued(queue, cmds, |cmd, turn| crate::console_side::turn(cmd) == turn);
+    }
+    if motion::RECORDING.load(Ordering::Acquire) {
+        lock(&motion::MOTION).enqueued(queue, cmds, |cmd, turn| crate::console_side::turn(cmd) == turn);
     }
     if RECORDING.load(Ordering::Acquire) {
         lock(&RING_STATE).enqueued(queue, cmds, |cmd, turn| crate::console_side::turn(cmd) == turn);
@@ -1195,6 +1202,9 @@ pub fn enqueued(queue: usize, cmds: &[VkCommandBuffer]) {
 pub fn present_enqueued(queue: usize, title_frame: u64) {
     if pengvin_win32::look::enabled() {
         lock(&warp::DEPTH).presented_on(queue, title_frame);
+    }
+    if super::dlssnr::takes_motion() {
+        lock(&motion::MOTION).presented_on(queue, title_frame);
     }
     if generating() {
         lock(&RING_STATE).presented_on(queue, title_frame);
@@ -1206,6 +1216,10 @@ pub fn submitted(cmds: &[VkCommandBuffer], point: (VkSemaphore, u64)) {
     if warp::RECORDING.load(Ordering::Acquire) {
         let mut ring = lock(&warp::DEPTH);
         warp::RECORDING.store(ring.submitted(cmds, point), Ordering::Release);
+    }
+    if motion::RECORDING.load(Ordering::Acquire) {
+        let mut ring = lock(&motion::MOTION);
+        motion::RECORDING.store(ring.submitted(cmds, point), Ordering::Release);
     }
     if RECORDING.load(Ordering::Acquire) {
         let mut ring = lock(&RING_STATE);
@@ -1442,6 +1456,8 @@ struct Pending {
     /// The gap kept after this frame before the next one is presented, carried across batch boundaries: its batch's
     /// step, or zero for a frame that gets no refresh of its own and goes out just before the frame after it.
     step: Duration,
+    /// The most each `step` of its batch may shrink by when the batch waits for its turn.
+    spare: Duration,
     due: Instant,
 }
 
@@ -1458,6 +1474,9 @@ struct Stats {
     /// Frames presented ahead of their time, complete and a refresh after the one before, while the title's thread
     /// waited for a swapchain image.
     forced: u64,
+    /// How long complete batches waited for the frames before them; at most the step before, as a batch is looked at
+    /// once those are out.
+    waited: Gaps,
     /// Frames presented at once, complete or not: the swapchain goes, generation stops, or the title's thread waited
     /// [`RESERVE_PATIENCE`] for an image.
     flushed: u64,
@@ -1620,10 +1639,10 @@ fn frame_interval(mode: Mode, previous: f64, elapsed: Duration, slow_for: &mut D
     let mut sample = elapsed.as_secs_f64();
     let limit = previous * 1.5;
     *slow_for = if sample > limit { *slow_for + elapsed } else { Duration::ZERO };
-    // A hitch can otherwise space out many subsequent XeFG batches. Limit the
+    // A hitch can otherwise space out many subsequent batches. Limit the
     // increase to 5% per batch until the slow frames in a row add up to a loading
     // gap. By then they are the title's pace and set it at the usual rate.
-    if mode == Mode::Xefg && *slow_for < LOADING_GAP {
+    if matches!(mode, Mode::Xefg | Mode::Apex) && *slow_for < LOADING_GAP {
         sample = sample.min(limit);
     }
     previous + (sample - previous) * 0.1
@@ -1725,18 +1744,22 @@ impl Pacer {
     }
 
     /// Schedules all queued frames belonging to `ready` once its GPU batch has completed at `now`,
-    /// preserving `state.next_due` across batch boundaries.
+    /// preserving `state.next_due` across batch boundaries. A batch that waits for its turn is behind, up to an
+    /// extra title frame: it gives back half of its wait, as far as its `spare` goes. One on time keeps its steps.
     fn schedule_ready(state: &mut PacerState, ready: (VkSemaphore, u64), now: Instant) {
-        let Some(front_delay) = state.queue.iter().find(|p| p.ready == Some(ready)).map(|p| p.delay) else {
+        let Some((front_delay, spare)) = state.queue.iter().find(|p| p.ready == Some(ready)).map(|p| (p.delay, p.spare)) else {
             return;
         };
         let earliest = now + front_delay;
         let front_due = state.next_due.map_or(earliest, |next| earliest.max(next));
-        for p in state.queue.iter_mut() {
-            if p.ready == Some(ready) {
-                p.ready = None;
-                p.due = front_due + p.delay.saturating_sub(front_delay);
-            }
+        let waited = front_due.saturating_duration_since(earliest);
+        state.stats.waited.add(waited, None);
+        let shown = state.queue.iter().filter(|p| p.ready == Some(ready)).count() as u32;
+        let cut = spare.min(waited / (2 * shown));
+        for (k, p) in (0..).zip(state.queue.iter_mut().filter(|p| p.ready == Some(ready))) {
+            p.ready = None;
+            p.due = front_due + p.delay.saturating_sub(front_delay + cut * k);
+            p.step = p.step.saturating_sub(cut);
         }
     }
 
@@ -1804,14 +1827,11 @@ impl Pacer {
         let r = if self.stale.swap(false, Ordering::AcqRel) { VK_SUBOPTIMAL_KHR } else { VK_SUCCESS };
         let shown = generated.len() + 1;
         let gap = state.min_gap(swapchain);
-        let Kept { frames: kept, step: mut kept_step, late } = kept_frames(step * shown as u32, gap, shown, state.late);
-        // A whole batch ahead can keep the real frame an extra title frame behind. Recover
-        // at most 7% per interval, without squeezing out a frame or borrowing a refresh slot.
-        if self.mode == Mode::Xefg && state.queue.len() >= shown && shown > 1 && made == shown - 1
-            && kept == shown && !gap.is_zero() && !refresh_slots()
-        {
-            kept_step = (kept_step - kept_step * 7 / 100).max(gap);
-        }
+        let Kept { frames: kept, step: kept_step, late } = kept_frames(step * shown as u32, gap, shown, state.late);
+        // At most 7% per interval, without squeezing out a frame or borrowing a refresh slot.
+        let recovers = matches!(self.mode, Mode::Xefg | Mode::Apex) && shown > 1 && made == shown - 1
+            && kept == shown && !gap.is_zero() && !refresh_slots();
+        let spare = if recovers { (kept_step * 7 / 100).min(kept_step.saturating_sub(gap)) } else { Duration::ZERO };
         state.late = late;
         state.stats.step = step;
         state.stats.squeezed += (shown - kept) as u64;
@@ -1834,6 +1854,7 @@ impl Pacer {
                 ready: batch_done,
                 delay,
                 step: if own { kept_step } else { Duration::ZERO },
+                spare,
                 due: base + delay,
             });
         }
@@ -1957,6 +1978,7 @@ impl Pacer {
                 forced = s.forced,
                 flushed = s.flushed,
                 title_waits_ms = ms(&s.held),
+                batch_waits_ms = ms(&s.waited),
                 timed = s.asked,
                 untimed = s.unasked,
                 not_shown_generated = s.not_shown[1],
@@ -3412,6 +3434,7 @@ mod tests {
             ready: None,
             delay: Duration::ZERO,
             step: Duration::ZERO,
+            spare: Duration::ZERO,
             due: later,
         });
         pacer.wake.notify_one();
@@ -3508,25 +3531,30 @@ mod tests {
     }
 
     #[test]
-    fn xefg_catches_up_only_with_a_full_batch_ahead_and_spare_refresh_time() {
+    fn a_batch_that_waited_gives_back_half_of_it_within_its_spare_time() {
         let now = Instant::now();
         let us = Duration::from_micros;
-        for (mode, made, step, expected) in [
-            (Mode::Xefg, 2, 5000, 4650),
-            (Mode::Xefg, 2, 4500, 4300), // the refresh plus its margin
-            (Mode::Xefg, 1, 5000, 5000), // a substitute output
-            (Mode::Lite, 2, 5000, 5000),
+        for (name, mode, made, step, waited, expected) in [
+            ("far behind", Mode::Xefg, 2, 5000, 10_000, 4650),
+            ("far behind", Mode::Apex, 2, 5000, 10_000, 4650),
+            ("a little behind", Mode::Apex, 2, 5000, 600, 4900),
+            ("on time", Mode::Apex, 2, 5000, 0, 5000),
+            ("on time", Mode::Xefg, 2, 5000, 0, 5000),
+            ("down to the refresh plus its margin", Mode::Apex, 2, 4500, 10_000, 4300),
+            ("a substitute output", Mode::Xefg, 1, 5000, 10_000, 5000),
+            ("another provider", Mode::Lite, 2, 5000, 10_000, 5000),
         ] {
             let mut pacer = idle_pacer();
             pacer.mode = mode;
             pacer.state.lock().unwrap().refresh = Some((1, us(4000)));
-            for i in [0, 3] {
-                pacer.enqueue(1, &[(i, 0), (i + 1, 0)], made, (i + 2, 0), (None, false), None, us(step), now);
-            }
-            let state = pacer.state.lock().unwrap();
-            assert_eq!(state.queue[2].delay, us(2 * step));
-            assert_eq!(state.queue[5].delay, us(2 * expected));
-            assert_eq!(state.queue[5].step, us(expected));
+            pacer.enqueue(1, &[(0, 0), (1, 0)], made, (2, 0), (None, false), Some((1, 1)), us(step), now);
+            let mut state = pacer.state.lock().unwrap();
+            let turn = now + us(waited);
+            state.next_due = Some(turn);
+            Pacer::schedule_ready(&mut state, (1, 1), now);
+            let due: Vec<_> = state.queue.iter().map(|p| p.due - turn).collect();
+            assert_eq!(due, [us(0), us(expected), us(2 * expected)], "{name}, {mode:?}");
+            assert_eq!(state.queue[2].step, us(expected), "{name}, {mode:?}");
         }
     }
 
@@ -3584,9 +3612,10 @@ mod tests {
     }
 
     #[test]
-    fn xefg_limits_a_hitch_but_follows_a_slowdown_that_lasts() {
-        let cases: [(&str, Mode, f64, &[u64], std::ops::RangeInclusive<f64>); 6] = [
+    fn xefg_and_apex_limit_a_hitch_but_follow_a_slowdown_that_lasts() {
+        let cases: [(&str, Mode, f64, &[u64], std::ops::RangeInclusive<f64>); 7] = [
             ("one hitch", Mode::Xefg, 0.014, &[94], 0.0146..=0.0148),
+            ("one hitch", Mode::Apex, 0.014, &[94], 0.0146..=0.0148),
             ("two hitches in a row", Mode::Xefg, 0.014, &[94, 94], 0.0154..=0.0155),
             ("another provider", Mode::Lite, 0.014, &[94], 0.0219..=0.0221),
             ("half the frame rate", Mode::Xefg, 0.014, &[28; 40], 0.027..=0.028),
@@ -3808,6 +3837,7 @@ mod tests {
                 ready: Some((1, 1)),
                 delay: Duration::ZERO,
                 step: Duration::from_millis(8),
+                spare: Duration::ZERO,
                 due: later,
             });
             state.queue.push_back(Pending {
@@ -3820,6 +3850,7 @@ mod tests {
                 ready: Some((1, 1)),
                 delay: Duration::from_millis(8),
                 step: Duration::from_millis(8),
+                spare: Duration::ZERO,
                 due: later,
             });
             pacer.test_result.store(VK_ERROR_SURFACE_LOST_KHR, Ordering::Release);

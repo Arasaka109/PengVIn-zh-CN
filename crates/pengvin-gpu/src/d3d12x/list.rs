@@ -1439,6 +1439,8 @@ pub(crate) struct CommandList {
     index_buffer: BoundIndexBuffer,
     ib_dirty: bool,
     stream_index_bound: bool,
+    /// Distant shadows were traced here and may still have to be filtered.
+    shadows_traced: bool,
 
     rtvs: [Option<BoundAttachment>; 8],
     rtv_count: usize,
@@ -3158,6 +3160,9 @@ impl CommandList {
             return;
         }
         let Some(pso) = self.graphics.pso.take() else { return };
+        if self.shadows_traced {
+            self.finish_shadows();
+        }
         self.draw_bound(&pso, mesh, call);
         self.graphics.pso = Some(pso);
     }
@@ -3465,6 +3470,9 @@ impl CommandList {
             rr::traced(part);
             return false;
         }
+        if role == Role::Settling {
+            return rr::settled(self.compute_user[5]);
+        }
         let Some(vk) = backend::get() else { return false };
         let trace = if role == Role::Shadows { pso.trace_bound().map(Some) } else { Ok(None) };
         self.end_rendering();
@@ -3486,7 +3494,18 @@ impl CommandList {
         if filtered {
             self.compute_clobbered();
         }
-        filtered && role == Role::Shadows
+        self.shadows_traced |= filtered && role == Role::Shadows;
+        filtered && rr::replaces(role)
+    }
+
+    fn finish_shadows(&mut self) {
+        self.shadows_traced = false;
+        self.flush_compute_pass();
+        self.end_rendering();
+        self.title_work_outside();
+        if crate::external::rr::finish(self.cmd) {
+            self.compute_clobbered();
+        }
     }
 
     fn dispatch(&mut self, threads: Option<[u32; 3]>, call: DrawCall) {
@@ -3498,6 +3517,9 @@ impl CommandList {
         if super::draw_probe::active() && pso.compute_program_id().is_some_and(super::draw_probe::skips_dispatch) {
             self.compute.pso = Some(pso);
             return;
+        }
+        if self.shadows_traced && pso.regeneration != Some(crate::external::rr::Role::Shadows) {
+            self.finish_shadows();
         }
         let queued = match call {
             DrawCall::Dispatch(groups) if groups.into_iter().all(|n| (1..=65535).contains(&n)) => {
@@ -4240,6 +4262,7 @@ impl CommandList {
             index_buffer: BoundIndexBuffer::default(),
             ib_dirty: true,
             stream_index_bound: false,
+            shadows_traced: false,
             rtvs: [None; 8],
             rtv_count: 0,
             dsv: None,
@@ -4362,6 +4385,9 @@ fn close_now(this: This) -> HRESULT {
     let l = list(this);
     screen_finished(l);
     l.run_batch();
+    if l.shadows_traced {
+        l.finish_shadows();
+    }
     l.gather_queries();
     l.end_rendering();
     l.quiesce();

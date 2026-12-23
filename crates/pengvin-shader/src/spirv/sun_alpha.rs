@@ -607,12 +607,15 @@ impl LoweringCtx<'_> {
         }
     }
 
+    /// An image instruction on the texture [`Self::sun_bind`] put in place: a heap slot's T#, in the card's layout.
     fn sun_image(&mut self, opcode: u16) -> Instruction {
         let made = self.sun.as_mut().map_or(0, |sun| {
             sun.made += 1;
             sun.made
         });
-        Instruction::new(MADE + 4 * made, Encoding::Mimg, opcode, vec![0, 0])
+        let offset = MADE + 4 * made;
+        self.tsharps.native.insert(offset);
+        Instruction::new(offset, Encoding::Mimg, opcode, vec![0, 0])
     }
 
     /// The level for the bound texture: the cone's at distance `t`, but never under 64 texels a side.

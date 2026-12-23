@@ -274,6 +274,34 @@ fn scene(global: u32, size: [u32; 2]) -> Option<[Arc<NativeImage>; 2]> {
     Some([image(global, SCENE, DEPTH, Some(size))?, image(global, MOTION, DISTANCE, Some(size))?])
 }
 
+/// The depth and motion of the scene. Where they are not bound, they are those last seen.
+pub(super) fn behind(global: u32, size: [u32; 2]) -> Option<[Arc<NativeImage>; 2]> {
+    let mut state = state();
+    if let Some(bound) = scene(global, size) {
+        state.scene = Some(bound);
+    }
+    state.scene.clone().filter(|[depth, _]| [depth.desc.width, depth.desc.height] == size)
+}
+
+pub(super) fn panes(global: u32, size: [u32; 2]) -> Option<Arc<NativeImage>> {
+    image(global, GLASS, LAYER, Some(size))
+}
+
+fn whole([low, high]: [u32; 2]) -> u64 {
+    u64::from(low) | u64::from(high) << 32
+}
+
+fn scale(global: u32) -> Result<u64, &'static str> {
+    address(global, SCALES, 0).map(whole).ok_or("no exposure scale")
+}
+
+/// Where the title keeps the scale of its light, and by what it holds bright rays down.
+pub(super) fn exposure(global: u32) -> Result<(u64, (Arc<NativeImage>, u64)), &'static str> {
+    let adapted = image(global, EXPOSURE, &[], None).ok_or("no exposure")?;
+    let weight = address(global, FRAME, WEIGHT).ok_or("no frame constants")?;
+    Ok((scale(global)?, (adapted, whole(weight))))
+}
+
 fn found(state: &State, global: u32, pass: u32, layer: Layer) -> Result<rr::Traced, String> {
     let traced = resolved(state, layer, pass)
         .or_else(|| state.traced[layer as usize].clone())
@@ -292,11 +320,9 @@ fn found(state: &State, global: u32, pass: u32, layer: Layer) -> Result<rr::Trac
         (Layer::Opaque, _) => (bound(pass, 12, SURFACE, "material")?, traced.distance.clone()),
         (Layer::Glass, _) => (bound(global, GLASS, LAYER, "surface")?, traced.distance.clone()),
     };
-    let [low, high] = address(global, SCALES, 0).ok_or("no exposure scale")?;
-    let whole = |[low, high]: [u32; 2]| u64::from(low) | u64::from(high) << 32;
-    let glare = match layer {
-        Layer::Opaque => Some((image(global, EXPOSURE, &[], None).ok_or("no exposure")?, whole(address(global, FRAME, WEIGHT).ok_or("no frame constants")?))),
-        Layer::Water | Layer::Glass => None,
+    let (exposure, glare) = match layer {
+        Layer::Opaque => exposure(global).map(|(scale, held)| (scale, Some(held)))?,
+        Layer::Water | Layer::Glass => (scale(global)?, None),
     };
     Ok(rr::Traced {
         light: bound(pass, light, LIGHT, "light")?,
@@ -309,7 +335,7 @@ fn found(state: &State, global: u32, pass: u32, layer: Layer) -> Result<rr::Trac
             Layer::Glass => scene(global, size).or_else(|| state.scene.clone()),
             Layer::Opaque | Layer::Water => None,
         },
-        exposure: whole([low, high]),
+        exposure,
         glare,
     })
 }

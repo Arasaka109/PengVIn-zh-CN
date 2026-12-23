@@ -18,23 +18,10 @@ const uint UNTRACED = 1u << 29;
 const uint NONE = 0xffffffffu;
 const float FAR = 65504.0;
 
-struct Layer {
-    uint facing;
-    float roughness;
-    float depth;
-};
+#include "pane.glsl"
 
 Layer layerAt(ivec2 p);
 vec2 drift(ivec2 p, vec2 uv, float z, vec2 invSize);
-
-float linear(float deviceDepth) {
-    return projection.w / (deviceDepth - projection.z);
-}
-
-vec2 steady(vec2 uv, float z) {
-    vec4 point = vec4((uv * 2.0 - 1.0) * vec2(1.0, -1.0) * projection.xy * z, z, 1.0);
-    return vec2(dot(previousX, point), dot(previousY, point)) / dot(previousZ, point) * vec2(0.5, -0.5) + 0.5 - uv;
-}
 
 Seen store(float f0, ivec2 size) {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
@@ -55,7 +42,7 @@ Seen store(float f0, ivec2 size) {
     vec2 invSize = 1.0 / vec2(size);
     vec2 uv = (vec2(p) + 0.5) * invSize;
     vec2 moved = steady(uv, z) + drift(p, uv, z, invSize);
-    vec2 octahedral = vec2(layer.facing & 4095u, (layer.facing >> 12) & 4095u) / 4095.0;
+    vec2 octahedral = octahedronOf(layer);
     vec3 normal = direction(octahedral);
     float facing = clamp(-dot(normal, normalize(viewRay(uv))), 0.0, 1.0);
     float distance = texelFetch(hit, p, 0).x;

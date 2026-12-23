@@ -34,6 +34,8 @@ inline VkFormat format(u32 dxgi) {
         return VK_FORMAT_R8G8B8A8_SNORM;
     case 34:
         return VK_FORMAT_R16G16_SFLOAT;
+    case 57:
+        return VK_FORMAT_R16_UINT;
     case 62:
         return VK_FORMAT_R8_UINT;
     case 41:

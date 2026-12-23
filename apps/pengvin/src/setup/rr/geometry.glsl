@@ -18,6 +18,9 @@ uint octahedronBits(vec4 material) {
     return bytes.x | (bytes.y << 8) | (bytes.z << 16);
 }
 
+// How much a surface shows its own rays, which the filter would blur, instead of the filter's light.
+float mirror(float roughness) { return 1.0 - smoothstep(0.02, 0.08, roughness); }
+
 vec2 octahedron(uint bits) {
     return vec2(bits & 4095u, bits >> 12) / 4095.0;
 }
@@ -40,6 +43,11 @@ float inverseZ(float deviceDepth) {
 vec3 viewRay(vec2 uv) {
     vec2 clip = (uv * 2.0 - 1.0) * vec2(1.0, -1.0);
     return clip.x * right.xyz + clip.y * up.xyz + forward.xyz;
+}
+
+vec2 steady(vec2 uv, float z) {
+    vec4 point = vec4((uv * 2.0 - 1.0) * vec2(1.0, -1.0) * projection.xy * z, z, 1.0);
+    return vec2(dot(previousX, point), dot(previousY, point)) / dot(previousZ, point) * vec2(0.5, -0.5) + 0.5 - uv;
 }
 
 struct Point {

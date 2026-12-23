@@ -166,6 +166,7 @@ fn parse_fopen_mode(raw: &str) -> Option<(CString, ResolveMode)> {
         }
     }
     let resolve_mode = match posix.as_bytes().first().copied()? {
+        b'r' if posix.contains('+') => ResolveMode::Change,
         b'r' => ResolveMode::Existing,
         b'w' | b'a' => ResolveMode::Create,
         _ => return None,
@@ -237,8 +238,10 @@ fn open_inner(path: &str, flags: i32, mode: i32) -> i32 {
     }
     let resolve_mode = if creates {
         ResolveMode::Create
-    } else {
+    } else if posix_flags == libc::O_RDONLY {
         ResolveMode::Existing
+    } else {
+        ResolveMode::Change
     };
     let (host, c_path) = match resolve_c_path(path, resolve_mode) {
         Ok(pair) => pair,
@@ -491,7 +494,7 @@ pub(crate) extern "win64" fn remove(path: *const c_char) -> i32 {
         set_errno(libc::EINVAL);
         return -1;
     };
-    let host = match resolve_c_path(&path, ResolveMode::Existing) {
+    let host = match resolve_c_path(&path, ResolveMode::Change) {
         Ok((host, _)) => host,
         Err(err) => {
             set_errno(err);
@@ -516,7 +519,7 @@ pub(crate) extern "win64" fn _wchmod(path: *const u16, mode: i32) -> i32 {
         set_errno(libc::EINVAL);
         return -1;
     };
-    let host = match resolve_c_path(&path, ResolveMode::Existing) {
+    let host = match resolve_c_path(&path, ResolveMode::Change) {
         Ok((host, _)) => host,
         Err(err) => {
             set_errno(err);
@@ -550,7 +553,7 @@ pub(crate) extern "win64" fn _wutime64(path: *const u16, times: *mut c_void) -> 
         set_errno(libc::EINVAL);
         return -1;
     };
-    let (_, c_path) = match resolve_c_path(&path, ResolveMode::Existing) {
+    let (_, c_path) = match resolve_c_path(&path, ResolveMode::Change) {
         Ok(pair) => pair,
         Err(err) => {
             set_errno(err);
@@ -784,6 +787,45 @@ mod tests {
         assert_ne!(removed, 0);
 
         fs::unmount(letter);
+    }
+
+    #[test]
+    fn crt_calls_read_a_file_a_mod_shows_and_cannot_change_it() {
+        use pengvin_win32::file_overlay::{self, Layer};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (title, shown) = (dir.path().join("title"), dir.path().join("a.rpf"));
+        std::fs::create_dir(&title).unwrap();
+        std::fs::write(&shown, b"shown").unwrap();
+        let modified = std::fs::metadata(&shown).unwrap().modified().unwrap();
+        let handle = file_overlay::add(Layer::read(&title, "a.rpf", &shown).unwrap(), "mod").unwrap();
+        let path = title.join("A.rpf");
+        let (wide, narrow) = (w(path.to_str().unwrap()), CString::new(path.to_str().unwrap()).unwrap());
+
+        let mut stat = WinStat64::default();
+        assert_eq!(_wstat64(wide.as_ptr(), (&raw mut stat).cast()), 0);
+        assert_eq!(stat.st_size, 5);
+        for (mode, opens) in [(c"rb", true), (c"r+b", false), (c"wb", false), (c"ab", false)] {
+            let fp = fopen(narrow.as_ptr(), mode.as_ptr());
+            assert_eq!(!fp.is_null(), opens, "{mode:?}");
+            if opens {
+                // SAFETY: just opened, closed once.
+                unsafe { libc::fclose(fp.cast()) };
+            }
+        }
+        for flags in [WIN_O_RDWR, WIN_O_WRONLY | WIN_O_APPEND, WIN_O_TRUNC, WIN_O_WRONLY | WIN_O_CREAT] {
+            assert_eq!(_wopen(wide.as_ptr(), flags, 0), -1, "{flags:#x}");
+        }
+        assert_eq!(remove(narrow.as_ptr()), -1);
+        assert_eq!(_wchmod(wide.as_ptr(), 0), -1);
+        assert_eq!(_wutime64(wide.as_ptr(), std::ptr::null_mut()), -1);
+        assert!(file_overlay::remove(handle));
+
+        assert_eq!(std::fs::read(&shown).unwrap(), b"shown");
+        let after = std::fs::metadata(&shown).unwrap();
+        assert_eq!(after.modified().unwrap(), modified);
+        assert_ne!(after.mode() & 0o200, 0);
+        assert_eq!(std::fs::read_dir(&title).unwrap().count(), 0);
     }
 
     #[test]

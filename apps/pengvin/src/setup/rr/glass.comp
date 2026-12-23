@@ -6,20 +6,10 @@ layout(binding = 1) uniform utexture2D surfaces;
 layout(binding = 2) uniform texture2D scene;
 layout(binding = 5) uniform texture2D motion;
 
-const float INTERIOR = 2.5;
-
-Layer layerAt(ivec2 p) {
-    uvec2 layer = texelFetch(surfaces, p, 0).xy;
-    return Layer(layer.x & 0xffffffu, float((layer.x >> 24) & 31u) / 31.0, uintBitsToFloat(layer.y));
-}
+Layer layerAt(ivec2 p) { return layerOf(texelFetch(surfaces, p, 0).xy); }
 
 vec2 drift(ivec2 p, vec2 uv, float z, vec2 invSize) {
-    float d = texelFetch(scene, p, 0).x;
-    float behind = d > 0.0 ? linear(d) : 0.0;
-    if (behind < z || behind > z + INTERIOR) return vec2(0.0);
-    vec2 whole = texelFetch(motion, p, 0).xy;
-    vec2 own = whole - steady(uv, behind) / invSize;
-    return length(own) < 0.1 + 0.002 * length(whole) ? vec2(0.0) : own * invSize * behind / z;
+    return drift(texelFetch(scene, p, 0).x, texelFetch(motion, p, 0).xy, uv, z, invSize);
 }
 
 void main() {

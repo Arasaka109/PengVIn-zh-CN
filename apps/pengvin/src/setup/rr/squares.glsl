@@ -1,4 +1,5 @@
 #extension GL_KHR_shader_subgroup_ballot : require
+#include "packable.glsl"
 // What the filter wants to know of each pixel, pair and square of four before anything else. Its own first pass reads
 // back for this what was just written.
 layout(binding = 16) writeonly uniform image2D halfNormals;
@@ -21,13 +22,6 @@ struct Seen {
 
 const float DARK = 1.1035200259357225149869918823242e-05;
 const Seen NOTHING = Seen(0.0, vec3(0.0, 0.0, 1.0), 1.0, 0.0, vec3(0.0));
-
-// Images of small floats round towards zero as well.
-vec3 packable(vec3 v) {
-    v = min(v, vec3(64512.0));
-    precise vec3 scaled = v * vec3(131073.0, 131073.0, 262145.0), rest = scaled - v, rounded = scaled - rest;
-    return rounded;
-}
 
 // Light that comes from near counts for more.
 float nearer(vec4 far) {

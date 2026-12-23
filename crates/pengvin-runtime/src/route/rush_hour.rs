@@ -11,7 +11,7 @@ use pengvin_probe::Mutex;
 
 use super::downtown::{self, Spawning};
 use super::flight::{BENCHMARK_CLOCK, BENCHMARK_WEATHER};
-use super::{DENSITY, Ped, World, call, cells, f, flag, seat, vector, vehicle_of};
+use super::{DENSITY, Ped, World, call, cells, f, flag, vector, vehicle_of};
 use crate::script_hook::{Native, Natives, rendered_camera};
 
 mod gear;
@@ -30,7 +30,10 @@ const FAST_KMH: f32 = 300.;
 const FAST_SECONDS: u32 = 12;
 const CAR: [f32; 3] = [-792.8, -17.5, 2.15];
 const DOOR: [f32; 3] = [-794.45, -17.35, 2.2];
+const ENTER: f32 = 13.35;
+const ENTER_REACH: f32 = 1.8;
 const DEPARTURE: f32 = DRIVE as f32 - 0.2;
+const ENTRY_GRACE: f32 = 1.5;
 const PARK: f32 = EXIT as f32 - 0.4;
 const STOP: [f32; 3] = [-446.9, -149., 2.2];
 
@@ -510,9 +513,40 @@ fn on_foot(t: f32) -> [f32; 3] {
         (4.6, [-790., -10., 2.4]),
         (10.9, [-790., -10., 2.4]),
         (12.35, [-794., -13.8, 2.4]),
-        (13.95, DOOR),
+        (ENTER, DOOR),
     ];
     path(&stops, t)
+}
+
+pub(super) fn press_enter(last: f32, t: f32, start: f32) -> bool {
+    (last < start && t >= start) || (start..start + 0.4).contains(&t)
+}
+
+fn trigger_enter(entered_at: &mut Option<f32>, last: f32, t: f32, at: [f32; 3]) -> bool {
+    if entered_at.is_none() && t >= ENTER && distance(at, DOOR) <= ENTER_REACH {
+        *entered_at = Some(t);
+    }
+    entered_at.is_some_and(|start| press_enter(last, t, start))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Boarding {
+    Seated,
+    Wait,
+    MissedDoor,
+    TimedOut,
+}
+
+fn boarding_state(in_car: bool, at: [f32; 3], parked: [f32; 3], t: f32, start: f32) -> Boarding {
+    if in_car {
+        Boarding::Seated
+    } else if distance(at, parked) > 4. {
+        Boarding::MissedDoor
+    } else if t >= start + ENTRY_GRACE {
+        Boarding::TimedOut
+    } else {
+        Boarding::Wait
+    }
 }
 
 fn path(stops: &[(f32, [f32; 3])], t: f32) -> [f32; 3] {
@@ -561,6 +595,7 @@ struct LookStick {
     x: f32,
     y: f32,
     vault: Option<f32>,
+    entered_at: Option<f32>,
 }
 
 impl LookStick {
@@ -598,6 +633,7 @@ fn reset_movement(n: &Natives<'_>, ped: Ped) {
 fn walk(
     n: &Natives<'_>,
     ped: Ped,
+    last: f32,
     t: f32,
     at: [f32; 3],
     stick: &mut LookStick,
@@ -621,11 +657,11 @@ fn walk(
         if shots.into_iter().any(|at| (at..at + 0.21).contains(&t)) {
             input.right_trigger = 1.;
         }
-    } else if (13.85..14.25).contains(&t) {
+    } else if trigger_enter(&mut stick.entered_at, last, t, at) {
         input.buttons |= PAD_Y;
     }
 
-    if t < 13.85 {
+    if stick.entered_at.is_none() {
         let to = on_foot(t + 0.35);
         let (dx, dy) = (to[0] - at[0], to[1] - at[1]);
         let running = (-6.65..4.1).contains(&t) || (11.1..12.95).contains(&t);
@@ -682,6 +718,10 @@ pub(super) struct Run {
     pursuit: Pursuit,
     /// The on-foot view is held: the player is out of the route's car.
     view_held: bool,
+    /// The player finished entering the active car for the current driving leg.
+    boarded: bool,
+    /// Waiting for an in-progress natural entry animation to finish past departure.
+    waiting_entry: bool,
 }
 
 impl Run {
@@ -719,6 +759,8 @@ impl Run {
             },
             pursuit: Pursuit::new(n, ped),
             view_held: true,
+            boarded: false,
+            waiting_entry: false,
         }
     }
 
@@ -773,15 +815,42 @@ impl Run {
         self.needs_car()
     }
 
-    fn board(&self, n: &Natives<'_>, car: Ped, at: [f32; 3]) -> Result<(), String> {
-        if vehicle_of(n, self.ped) != car {
-            if distance(at, n.coords(car)) > 4. {
-                return Err(format!("Missed the driver's door at {at:?}"));
-            }
-            tracing::info!(?at, parked=?n.coords(car), "Rush hour: completing entry");
-            seat(n, self.ped, car);
+    fn await_boarding(
+        &mut self,
+        n: &Natives<'_>,
+        car: Ped,
+        at: [f32; 3],
+        t: f32,
+        start: f32,
+        in_car: bool,
+    ) -> Result<bool, String> {
+        if self.boarded {
+            return Ok(true);
         }
-        Ok(())
+        let parked = n.coords(car);
+        match boarding_state(in_car, at, parked, t, start) {
+            Boarding::Seated => {
+                if self.waiting_entry {
+                    tracing::info!(t, wait = t - start, "Rush hour: entry finished");
+                }
+                self.boarded = true;
+                self.waiting_entry = false;
+                self.driver = Driver::default();
+                Ok(true)
+            }
+            Boarding::Wait => {
+                if !self.waiting_entry {
+                    self.waiting_entry = true;
+                    tracing::info!(t, ?at, ?parked, "Rush hour: waiting for entry");
+                }
+                controls(Some(Pad::default()));
+                Ok(false)
+            }
+            Boarding::MissedDoor => Err(format!("Missed the driver's door at {at:?}")),
+            Boarding::TimedOut => Err(format!(
+                "Did not finish entering the car by {t:.1} s at {at:?}"
+            )),
+        }
     }
 
     fn load(&mut self, n: &Natives<'_>) -> Result<Step, String> {
@@ -898,8 +967,10 @@ impl Run {
             n.max_wanted_level(5);
         }
         let target = if t < DEPARTURE {
+            self.boarded = false;
+            self.waiting_entry = false;
             let [_, _, _, forward] = rendered_camera(n).ok_or("Missing gameplay camera")?;
-            if t < 13.85
+            if t < ENTER
                 && !self.stick.vault.is_some_and(|start| t - start < 2.4)
                 && [Native::IsPedJumping, Native::IsVaulting]
                     .into_iter()
@@ -907,21 +978,19 @@ impl Run {
             {
                 return Err(format!("The player jumped at {t:.1} s near {at:?}"));
             }
-            walk(n, self.ped, t, at, &mut self.stick, dt, forward);
-            if last < 17.6 && t >= 17.6 {
-                self.board(n, car, at)?;
-            }
+            walk(n, self.ped, last, t, at, &mut self.stick, dt, forward);
             on_foot(t)
         } else if (PARK..LAUNCH).contains(&t) {
+            self.boarded = false;
+            self.waiting_entry = false;
             self.pursuit.tick(n, first, at, last, t)?;
             pursuit::target(t)
         } else {
-            if last < LAUNCH && t >= LAUNCH {
-                self.board(n, car, at)?;
-                self.driver = Driver::default();
-            }
+            let start = if t >= LAUNCH { LAUNCH } else { DEPARTURE };
             let goal = road(t);
-            self.driver.steer(n, car, t, dt, goal)?;
+            if self.await_boarding(n, car, at, t, start, !out)? {
+                self.driver.steer(n, car, t, dt, goal)?;
+            }
             goal.at
         };
         if t >= DURATION {
@@ -980,7 +1049,7 @@ impl Run {
             );
             if !view.valid()
                 || !downtown::visible(n, true)
-                || (driving && !in_car)
+                || (driving && !in_car && !self.waiting_entry)
                 || ((53.0..APPROACH).contains(&t) && in_car)
             {
                 return Err(format!(
@@ -1022,5 +1091,103 @@ impl Run {
             n.invincible(car, false);
             call(n, Native::ReleaseEntity, &[(&raw mut car) as u64], 0);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn route_timeline_passes_check_and_leaves_entry_margin() {
+        let report = check().expect("rush hour timeline is consistent");
+        assert!(report.passes());
+        assert!(
+            DEPARTURE - ENTER >= 4.0,
+            "garage entry window must leave at least 4 s before departure"
+        );
+        assert_eq!(on_foot(ENTER), DOOR);
+        // After sprinting past [-794, -13.8] at 12.35, the target must stay ahead of
+        // the player (southward toward DOOR) rather than pulling backwards.
+        assert!(on_foot(13.0 + 0.35)[1] <= DOOR[1] + 0.01);
+    }
+
+    #[test]
+    fn press_enter_handles_normal_window_and_long_frame_hitch() {
+        assert!(!press_enter(13.20, 13.34, ENTER));
+        assert!(press_enter(13.34, 13.35, ENTER));
+        assert!(press_enter(13.50, 13.55, ENTER));
+        assert!(!press_enter(13.74, 13.75, ENTER));
+        // A long frame hitch crossing the entire 0.4 s window must still press once.
+        assert!(press_enter(13.30, 13.90, ENTER));
+        assert!(!press_enter(13.90, 13.95, ENTER));
+    }
+
+    #[test]
+    fn trigger_enter_waits_until_player_reaches_door() {
+        let far = [-790.89, -10.69, 2.52];
+        let near = [-794.2, -16.8, 2.6];
+        let mut entered_at = None;
+        // A hitch jumping past ENTER while still far from DOOR must not press PAD_Y early.
+        assert!(!trigger_enter(&mut entered_at, 11.0, 13.6, far));
+        assert!(entered_at.is_none());
+        // Once the player walks up to DOOR, PAD_Y triggers once for 0.4 s and stays latched.
+        assert!(trigger_enter(&mut entered_at, 14.1, 14.2, near));
+        assert_eq!(entered_at, Some(14.2));
+        assert!(trigger_enter(&mut entered_at, 14.2, 14.5, far));
+        assert!(!trigger_enter(&mut entered_at, 14.5, 14.65, near));
+    }
+
+    #[test]
+    fn boarding_state_waits_for_entry_instead_of_forcing_seat() {
+        let parked = CAR;
+        let near = [-793.3, -17.48, 2.6];
+        let far = [-798.0, -17.5, 2.2];
+
+        assert_eq!(
+            boarding_state(true, near, parked, DEPARTURE, DEPARTURE),
+            Boarding::Seated
+        );
+        assert_eq!(
+            boarding_state(true, far, parked, DEPARTURE + 5.0, DEPARTURE),
+            Boarding::Seated
+        );
+        assert_eq!(
+            boarding_state(false, near, parked, DEPARTURE, DEPARTURE),
+            Boarding::Wait
+        );
+        assert_eq!(
+            boarding_state(
+                false,
+                near,
+                parked,
+                DEPARTURE + ENTRY_GRACE - 0.05,
+                DEPARTURE
+            ),
+            Boarding::Wait
+        );
+        assert_eq!(
+            boarding_state(false, near, parked, DEPARTURE + ENTRY_GRACE, DEPARTURE),
+            Boarding::TimedOut
+        );
+        assert_eq!(
+            boarding_state(false, far, parked, DEPARTURE, DEPARTURE),
+            Boarding::MissedDoor
+        );
+        // Same state machine guards the getaway car transition at LAUNCH.
+        assert_eq!(
+            boarding_state(false, PICKUP, PICKUP, LAUNCH + 0.2, LAUNCH),
+            Boarding::Wait
+        );
+        assert_eq!(
+            boarding_state(false, PICKUP, PICKUP, LAUNCH + ENTRY_GRACE, LAUNCH),
+            Boarding::TimedOut
+        );
+    }
+
+    #[test]
+    fn grace_window_keeps_target_within_view_bounds() {
+        assert!(distance(road(DEPARTURE + ENTRY_GRACE).at, CAR) < 10.);
+        assert!(distance(road(LAUNCH + ENTRY_GRACE).at, PICKUP) < 10.);
     }
 }

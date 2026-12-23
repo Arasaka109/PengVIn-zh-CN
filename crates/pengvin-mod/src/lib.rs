@@ -18,6 +18,7 @@ pub mod config;
 pub mod detours;
 pub mod events;
 pub mod ext;
+pub mod files;
 pub mod gate;
 pub mod gpu;
 pub mod hooks;
@@ -53,9 +54,9 @@ use overlay::Overlay;
 pub const ABI_VERSION: u32 = 1;
 
 /// Newest minor ABI version this crate describes: its [`HostApi`] is the 1.`ABI_MINOR` table. A mod
-/// names the interface it needs as `abi = "1.7"` in `mod.toml`; a host refuses one newer than this.
+/// names the interface it needs as `abi = "1.8"` in `mod.toml`; a host refuses one newer than this.
 /// Raise it with the `// ABI v1.N` fields appended to [`HostApi`].
-pub const ABI_MINOR: u32 = 7;
+pub const ABI_MINOR: u32 = 8;
 
 /// NUL-terminated dynamic symbol name exported by native Linux mods.
 pub const ENTRY_SYMBOL: &[u8] = b"pengvin_mod_entry\0";
@@ -226,6 +227,8 @@ pub struct HostApi {
     pub http: net::HttpApi,
     // ABI v1.7
     pub phone: phone::PhoneApi,
+    // ABI v1.8
+    pub files: files::FilesApi,
 }
 
 /// Callback table populated by a mod inside `pengvin_mod_entry`.
@@ -318,7 +321,10 @@ impl Host {
         let v1_4 = std::mem::offset_of!(HostApi, register_command);
         let v1_5 = std::mem::offset_of!(HostApi, title_dir);
         let v1_6 = std::mem::offset_of!(HostApi, phone);
-        let known = if size >= v1_6 {
+        let v1_7 = std::mem::offset_of!(HostApi, files);
+        let known = if size >= v1_7 {
+            v1_7
+        } else if size >= v1_6 {
             v1_6
         } else if size >= v1_5 {
             v1_5
@@ -359,7 +365,10 @@ impl Host {
                 (&raw mut (*full).window).write(window::WindowApi::unsupported(0));
                 (&raw mut (*full).http).write(net::HttpApi::unsupported(0));
             }
-            (&raw mut (*full).phone).write(phone::PhoneApi::unsupported(0));
+            if known < v1_7 {
+                (&raw mut (*full).phone).write(phone::PhoneApi::unsupported(0));
+            }
+            (&raw mut (*full).files).write(files::FilesApi::unsupported(0));
             table.assume_init()
         };
         Some((Self { raw: Arc::as_ptr(&table) }, Some(table)))
@@ -494,6 +503,10 @@ impl Host {
 
     pub fn phone(&self) -> phone::Phone<'_> {
         phone::Phone { api: &self.raw().phone }
+    }
+
+    pub fn files(&self) -> files::Files<'_> {
+        files::Files { api: &self.raw().files }
     }
 }
 
@@ -716,7 +729,7 @@ mod tests {
     fn rust_and_c_mods_see_the_published_abi_v1_layout() {
         assert_eq!(ABI_VERSION, 1);
         // Appending to HostApi changes the size pinned below and means raising ABI_MINOR with it.
-        assert_eq!(ABI_MINOR, 7);
+        assert_eq!(ABI_MINOR, 8);
         assert_eq!(ENTRY_SYMBOL, b"pengvin_mod_entry\0");
 
         let mut header = String::from("#include <stddef.h>\n#include \"pengvin_mod.h\"\n");
@@ -737,7 +750,7 @@ mod tests {
         assert_eq!(align_of::<HostApi>(), 8);
         assert_eq!(align_of::<ModCallbacks>(), 8);
         assert_eq!(align_of::<Regs>(), 8);
-        layout!(HostApi, pengvin_host_api_t, 1704,
+        layout!(HostApi, pengvin_host_api_t, 1728,
             abi_version: 0, size: 4, title_base: 8, title_image_size: 16, title_timestamp: 20,
             mod_id: 24, data_dir: 40, ctx: 56, log: 64, toast: 72, actions: 80, config: 96,
             natives: 208, memory: 248, hooks: 304, input: 368, audio: 440, events: 616,
@@ -746,8 +759,9 @@ mod tests {
             programs: 1200, register_command: 1216, title_dir: 1224, session: 1240, regions: 1280,
             detours: 1296, code: 1336, input_more: 1392, pause_menu: 1432, native_watch: 1456,
             keyboard: 1480, net: 1512, saves: 1528, detours_more: 1560, window: 1576, http: 1600,
-            phone: 1624,
+            phone: 1624, files: 1704,
         );
+        layout!(files::FilesApi, pengvin_files_api_t, 24, overlay: 8, remove: 16);
         layout!(phone::PhoneApi, pengvin_phone_api_t, 80,
             prepare: 8, add: 16, remove: 24, mark: 32, paint: 40, open: 48, close: 56, state: 64,
             tiles: 72,

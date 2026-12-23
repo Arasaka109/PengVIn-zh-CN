@@ -77,6 +77,12 @@ pub enum EventKind {
     Resources {
         ram_bytes: Option<u64>,
         vram_bytes: Option<u64>,
+        /// `vram_bytes` is Vulkan's estimate: the card's kernel driver does not say.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        vram_estimated: bool,
+        /// What every program together uses on the card, where the title's own card file says so (NVK).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        card_vram_bytes: Option<u64>,
     },
     HudRun {
         levels: Vec<HudLevel>,
@@ -299,6 +305,8 @@ pub struct Statistics {
     pub max_frame_ms: f64,
     pub sampled_peak_ram_bytes: Option<u64>,
     pub sampled_peak_vram_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sampled_peak_vram_estimated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

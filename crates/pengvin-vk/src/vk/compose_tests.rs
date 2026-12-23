@@ -92,12 +92,22 @@ fn the_colour_filter_corrects_only_the_scene_on_direct_and_scaled_outputs() {
     let swatch = |width, height, rgba: [u8; 4]| {
         upload(ctx, &runner, NativeImageDesc::tex2d(28, width, height, 1), &rgba.repeat((width * height) as usize))
     };
+    // The splash fill and the opaque background baked into the logo must meet without a seam.
+    ENABLED.store(true, std::sync::atomic::Ordering::SeqCst);
+    let red = [58, 21, 25, 255];
+    let background = swatch(W, H, red);
+    let splash = Plane::ui(&background, Space::Srgb);
+    let logo = Plane { placement: Some([0.25, 0.0, 0.75, 1.0]), ..splash };
+    let frame = render(&runner, &composer, &[splash, logo], Composition::PreserveNativeSdr, 28);
+    assert_eq!(pixel(&frame, W / 8, H / 2), red);
+    assert_eq!(pixel(&frame, W / 2, H / 2), red);
+
     let hud = swatch(W, H, [112, 88, 52, 255]);
     for rgb in [[132u8, 112, 88], [236, 226, 206], [190, 200, 214], [0; 3], [255; 3]] {
         let scene = swatch(W * 2, H * 2, [rgb[0], rgb[1], rgb[2], 255]);
         let planes = [
-            Plane { image: &scene, space: Space::Srgb, source: None, placement: None, key: None },
-            Plane { image: &hud, space: Space::Srgb, source: None, placement: Some([0.5, 0.0, 1.0, 1.0]), key: None },
+            Plane::new(&scene, Space::Srgb),
+            Plane { placement: Some([0.5, 0.0, 1.0, 1.0]), ..Plane::new(&hud, Space::Srgb) },
         ];
         let want = grade.apply(rgb.map(|c| f32::from(c) / 255.0)).map(|v| (v * 255.0).round() as u8);
         for (enabled, expected) in [(true, want), (false, rgb)] {
@@ -145,20 +155,8 @@ fn present_direct_keeps_native_sdr_pixels_with_a_visible_hud() {
     );
     for placement in [None, Some([0.25 + 0.5 / W as f32, 0.125, 0.95, 0.875])] {
         let planes = [
-            Plane {
-                image: &scene,
-                space: Space::Srgb,
-                source: None,
-                placement: None,
-                key: None,
-            },
-            Plane {
-                image: &hud,
-                space: Space::Srgb,
-                source: None,
-                placement,
-                key: None,
-            },
+            Plane::new(&scene, Space::Srgb),
+            Plane { placement, ..Plane::new(&hud, Space::Srgb) },
         ];
         let before = render(&runner, &composer, &planes, Composition::Legacy, 87);
         let after = render(&runner, &composer, &planes, Composition::PreserveNativeSdr, 87);
@@ -220,20 +218,8 @@ fn present_mixed_sdr_pq_keeps_the_existing_grid_path() {
         &pq,
     );
     let planes = [
-        Plane {
-            image: &hud,
-            space: Space::Srgb,
-            source: None,
-            placement: None,
-            key: None,
-        },
-        Plane {
-            image: &scene,
-            space: Space::Pq,
-            source: None,
-            placement: None,
-            key: None,
-        },
+        Plane::new(&hud, Space::Srgb),
+        Plane::new(&scene, Space::Pq),
     ];
     for (vk_format, dxgi) in [
         (VK_FORMAT_B8G8R8A8_UNORM, 87),
@@ -280,9 +266,7 @@ fn moving_hud_uses_the_presented_pair_and_leaves_no_copy_at_the_real_position() 
     let before = layer(&[91]);
     let marker = layer(&[57, 63, 68]);
     let after = layer(&[109]);
-    let [widget, fixed] = [&marker, &after].map(|image| Plane {
-        image, space: Space::Srgb, source: None, placement: None, key: None,
-    });
+    let [widget, fixed] = [&marker, &after].map(|image| Plane::new(image, Space::Srgb));
     let placed = place(&[widget.shape()], extent)[0].unwrap();
     let phases = floating::Motion::allocate(ctx, &hud, 2).unwrap();
     ctx.submit_one_shot(ctx.graphics_queue(), |cmd| {
@@ -305,7 +289,7 @@ fn moving_hud_uses_the_presented_pair_and_leaves_no_copy_at_the_real_position() 
         }
         Ok(())
     }).unwrap();
-    let planes = [&scene, &hud].map(|image| Plane { image, space: Space::Srgb, source: None, placement: None, key: None });
+    let planes = [&scene, &hud].map(|image| Plane::new(image, Space::Srgb));
     let mut over = composer.split(&planes, extent, true).unwrap();
     composer.cache_layer(&mut over, extent, false).unwrap();
     floating::publish(&hud, 502, 2);
@@ -340,8 +324,8 @@ fn a_frame_shown_after_generation_holds_what_the_composer_draws_whole() {
     let extent = VkExtent2D { width: W, height: H };
     for placement in [None, Some([0.25 + 0.5 / W as f32, 0.125, 0.95, 0.875])] {
         let planes = [
-            Plane { image: &scene, space: Space::Srgb, source: None, placement: None, key: None },
-            Plane { image: &hud, space: Space::Srgb, source: None, placement, key: None },
+            Plane::new(&scene, Space::Srgb),
+            Plane { placement, ..Plane::new(&hud, Space::Srgb) },
         ];
         let whole = render(&runner, &composer, &planes, Composition::PreserveNativeSdr, 87);
         let over = composer.split(&planes, extent, true).expect("two SDR planes over a whole-screen scene split");
@@ -390,8 +374,8 @@ fn a_frame_shown_after_generation_carries_the_mods_overlay() {
     let mod_image = upload(ctx, &runner, NativeImageDesc::tex2d(28, mod_w, mod_h, 1), &mod_bytes);
     let extent = VkExtent2D { width: W, height: H };
     let planes = [
-        Plane { image: &scene, space: Space::Srgb, source: None, placement: None, key: None },
-        Plane { image: &hud, space: Space::Srgb, source: None, placement: Some([0.25, 0.125, 0.95, 0.875]), key: None },
+        Plane::new(&scene, Space::Srgb),
+        Plane { placement: Some([0.25, 0.125, 0.95, 0.875]), ..Plane::new(&hud, Space::Srgb) },
     ];
     let (x, y) = (W / 8, H / 4);
     let placement = [
@@ -401,14 +385,14 @@ fn a_frame_shown_after_generation_carries_the_mods_overlay() {
         (y + mod_h) as f32 / H as f32,
     ];
     let mod_overlay = Some(PerfHud {
-        plane: Plane { image: &mod_image, space: Space::Srgb, source: None, placement: Some(placement), key: None },
+        plane: Plane { placement: Some(placement), ..Plane::new(&mod_image, Space::Srgb) },
         query: None,
     });
     // The controls' feedback: the same panel moved half its width right, over the mods' overlay.
     let shift = (mod_w / 2) as f32 / W as f32;
     let moved = [placement[0] + shift, placement[1], placement[2] + shift, placement[3]];
     let controls = Some(PerfHud {
-        plane: Plane { image: &mod_image, space: Space::Srgb, source: None, placement: Some(moved), key: None },
+        plane: Plane { placement: Some(moved), ..Plane::new(&mod_image, Space::Srgb) },
         query: None,
     });
     let whole = runner.canvas(&[87], None, W, H).unwrap().capture(|cmd, output, view, extent| {
@@ -487,7 +471,7 @@ fn a_native_hdr10_plane_preserves_every_pq_code_without_a_grid() {
         .flat_map(|x| (x | (1023 - x) << 10 | (x ^ 0x155) << 20 | 3 << 30).to_le_bytes())
         .collect();
     let image = upload(ctx, &runner, NativeImageDesc::tex2d(24, 32, 32, 1), &codes);
-    let plane = Plane { image: &image, space: Space::Pq, source: None, placement: None, key: None };
+    let plane = Plane::new(&image, Space::Pq);
 
     let got = runner.canvas(&[24], None, 32, 32).unwrap().capture(|cmd, target, view, extent| {
         let composition = composer.prepare_hdr10(&[plane], extent).unwrap();
@@ -507,8 +491,10 @@ fn a_pq_plane_on_an_sdr_output_reads_as_the_srgb_it_shows_beside_sdr_planes() {
     // PQ 10-bit codes: 594 is 203 nits (SDR white), 520 is 100 nits (linear 0.49 of it).
     let bands = [("SDR white", [594; 3], [255, 255, 255]), ("100 nits", [520; 3], [187, 187, 187]), ("black", [0; 3], [0, 0, 0]), ("BT.2020 red", [594, 0, 0], [255, 0, 0])];
     let image = pq_columns(ctx, &runner, |x| bands[(x * 4 / W) as usize].1);
-    let composer = Composer::new(ctx, VK_FORMAT_R8G8B8A8_UNORM, Output::Sdr).unwrap();
-    let plane = Plane { image: &image, space: Space::Pq, source: None, placement: None, key: None };
+    static FILTER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+    let mut composer = Composer::new(ctx, VK_FORMAT_R8G8B8A8_UNORM, Output::Sdr).unwrap();
+    composer.colour_filter = &FILTER;
+    let plane = Plane::ui(&image, Space::Pq);
     let got = runner.canvas(&[28], None, W, H).unwrap().capture(|cmd, output, view, extent| {
         composer.record_alone(cmd, &[plane], (output, view), extent, READ);
     });
@@ -536,7 +522,7 @@ fn an_hdr10_output_takes_sdr_planes_alone_and_keys_a_pq_plane_by_its_sdr_colour(
     let near = |got: [u32; 3], want: u32| got.iter().all(|c| c.abs_diff(want) <= 3);
 
     let white = fill([255, 255, 255, 255]);
-    let sdr = Plane { image: &white, space: Space::Srgb, source: None, placement: None, key: None };
+    let sdr = Plane::ui(&white, Space::Srgb);
     let got = rgb10(&compose(&[sdr]), W / 2);
     assert!(near(got, 594), "SDR white alone is 203 nits (PQ 594): {got:?}");
 
@@ -552,7 +538,7 @@ fn an_hdr10_output_takes_sdr_planes_alone_and_keys_a_pq_plane_by_its_sdr_colour(
     let frame = pq_columns(ctx, &runner, |x| if x < W / 2 { [594; 3] } else { [520; 3] });
     let planes = [
         Plane { image: &black, ..sdr },
-        Plane { image: &frame, space: Space::Pq, source: None, placement: None, key: Some([1.0, 1.0, 1.0, 0.03]) },
+        Plane { key: Some([1.0, 1.0, 1.0, 0.03]), ..Plane::ui(&frame, Space::Pq) },
     ];
     let shown = compose(&planes);
     let (keyed, kept) = (rgb10(&shown, W / 4), rgb10(&shown, W * 3 / 4));
@@ -594,8 +580,8 @@ fn the_neural_hdr_round_trip_keeps_pq_detail_and_draws_the_hud_in_linear_light()
     let scene = pq_columns(ctx, &runner, codes);
     let hud = upload(ctx, &runner, NativeImageDesc::tex2d(28, W, H, 1), &[112u8, 88, 52, 255].repeat((W * H) as usize));
     let planes = [
-        Plane { image: &scene, space: Space::Pq, source: None, placement: None, key: None },
-        Plane { image: &hud, space: Space::Srgb, source: None, placement: Some([0.75, 0.0, 1.0, 1.0]), key: None },
+        Plane::new(&scene, Space::Pq),
+        Plane { placement: Some([0.75, 0.0, 1.0, 1.0]), ..Plane::new(&hud, Space::Srgb) },
     ];
     let mut over = composer.split(&planes, extent, false).unwrap();
     composer.cache_layer(&mut over, extent, true).unwrap();
@@ -642,9 +628,9 @@ fn the_colour_filter_corrects_an_hdr10_scene_on_every_path_and_leaves_the_hud_al
     let columns = 8;
     let codes: Vec<_> = (0..columns).map(|i| hdr10_codes(lights[(i as usize).min(lights.len() - 1)])).collect();
     let scene = pq_columns(ctx, &runner, |x| codes[(x * columns / W) as usize]);
-    let pq_scene = Plane { image: &scene, space: Space::Pq, source: None, placement: None, key: None };
+    let pq_scene = Plane::new(&scene, Space::Pq);
     let panel = upload(ctx, &runner, NativeImageDesc::tex2d(28, W, H, 1), &[112u8, 88, 52, 255].repeat((W * H) as usize));
-    let hud = Plane { image: &panel, space: Space::Srgb, source: None, placement: Some([0.75, 0.0, 1.0, 1.0]), key: None };
+    let hud = Plane { placement: Some([0.75, 0.0, 1.0, 1.0]), ..Plane::new(&panel, Space::Srgb) };
     let at = |i: u32| (i * W / columns + W / columns / 2, H / 2);
     let px = |bytes: &[u8], i: u32| rgb10(bytes, at(i).0);
     let near = |got: [u32; 3], want: [u32; 3]| got.iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 3);
@@ -695,11 +681,13 @@ fn the_colour_filter_corrects_an_hdr10_scene_on_every_path_and_leaves_the_hud_al
 
     // An SDR scene, as a title that draws SDR on an HDR10 output has, is corrected the same way.
     let warm = upload(ctx, &runner, NativeImageDesc::tex2d(28, W, H, 1), &[132u8, 112, 88, 255].repeat((W * H) as usize));
-    let sdr_scene = Plane { image: &warm, space: Space::Srgb, source: None, placement: None, key: None };
+    let sdr_scene = Plane::new(&warm, Space::Srgb);
     let relative = srgb_light([132, 112, 88]);
     let got = rgb10(&shown(&[sdr_scene]), W / 4);
+    let splash = rgb10(&shown(&[Plane::ui(&warm, Space::Srgb)]), W / 4);
     FILTER.store(false, Ordering::SeqCst);
     let was = rgb10(&shown(&[sdr_scene]), W / 4);
+    assert_eq!(splash, was);
     assert!(near(was, hdr10_codes(relative)), "off: {was:?}");
     assert!(near(got, hdr10_codes(grade.apply_light(relative))), "on: {got:?}");
     assert!(!near(got, was));
@@ -722,23 +710,11 @@ fn an_hdr10_composition_draws_a_layered_overlay_on_the_grid() {
     let black = fill([0, 0, 0, 255]);
     let white = fill([255, 255, 255, 255]);
     let overlay = PerfHud {
-        plane: Plane {
-            image: &white,
-            space: Space::Srgb,
-            source: None,
-            placement: Some([0.25, 0.25, 0.75, 0.75]),
-            key: None,
-        },
+        plane: Plane { placement: Some([0.25, 0.25, 0.75, 0.75]), ..Plane::new(&white, Space::Srgb) },
         query: None,
     };
     let near = |got: [u32; 3], want: u32| got.iter().all(|c| c.abs_diff(want) <= 3);
-    let black_plane = Plane {
-        image: &black,
-        space: Space::Srgb,
-        source: None,
-        placement: None,
-        key: None,
-    };
+    let black_plane = Plane::new(&black, Space::Srgb);
     let grid = runner.canvas(&[24], None, W, H).unwrap().capture(|cmd, output, view, extent| {
         let composition = composer
             .prepare_hdr10(&[black_plane], extent)
@@ -757,13 +733,7 @@ fn an_hdr10_composition_draws_a_layered_overlay_on_the_grid() {
     );
 
     let scene = pq_columns(ctx, &runner, |_| [520; 3]);
-    let scene_plane = Plane {
-        image: &scene,
-        space: Space::Pq,
-        source: None,
-        placement: None,
-        key: None,
-    };
+    let scene_plane = Plane::new(&scene, Space::Pq);
     let unchanged = runner.canvas(&[24], None, W, H).unwrap().capture(|cmd, output, view, extent| {
         let composition = composer.prepare_hdr10(&[scene_plane], extent).unwrap();
         composer.record_with_overlays(cmd, &[], (output, view, READ), extent, false, Some(&composition), layer(overlay));
@@ -796,7 +766,7 @@ fn a_reused_xefg_scene_keeps_its_channels_and_survives_the_layout_check() {
     let red = scene([231, 90, 12, 255]);
     let blue = scene([15, 42, 221, 255]);
     for image in [&red, &blue] {
-        let planes = [Plane { image, space: Space::Srgb, source: None, placement: None, key: None }];
+        let planes = [Plane::new(image, Space::Srgb)];
         let mut over = composer.split(&planes, extent, true).unwrap();
         composer.cache_layer(&mut over, extent, false).unwrap();
         let expected = render(&runner, &composer, &planes, Composition::Scene, 87);
@@ -839,21 +809,9 @@ fn a_layered_overlay_blends_once_on_combined_and_direct_shown_frames() {
         &[128, 128, 128, 128].repeat((W * H) as usize),
     );
     let extent = VkExtent2D { width: W, height: H };
-    let scene_plane = Plane {
-        image: &black,
-        space: Space::Srgb,
-        source: None,
-        placement: None,
-        key: None,
-    };
+    let scene_plane = Plane::new(&black, Space::Srgb);
     let layered = PerfHud {
-        plane: Plane {
-            image: &overlay,
-            space: Space::Srgb,
-            source: None,
-            placement: Some([0.0, 0.0, 1.0, 1.0]),
-            key: None,
-        },
+        plane: Plane { placement: Some([0.0, 0.0, 1.0, 1.0]), ..Plane::new(&overlay, Space::Srgb) },
         query: None,
     };
     let once = [128u8, 128, 128, 255];
@@ -949,20 +907,8 @@ fn a_layered_overlay_with_a_clipped_source_matches_the_normal_plane_render() {
         NativeImageDesc::tex2d(28, 4, 4, 1),
         &overlay_bytes,
     );
-    let scene_plane = Plane {
-        image: &scene,
-        space: Space::Srgb,
-        source: None,
-        placement: None,
-        key: None,
-    };
-    let overlay_plane = Plane {
-        image: &overlay,
-        space: Space::Srgb,
-        source: Some([2, 0, 4, 4]),
-        placement: Some([0.0, 0.0, 0.5, 1.0]),
-        key: None,
-    };
+    let scene_plane = Plane::new(&scene, Space::Srgb);
+    let overlay_plane = Plane { source: Some([2, 0, 4, 4]), placement: Some([0.0, 0.0, 0.5, 1.0]), ..Plane::new(&overlay, Space::Srgb) };
     let layered = PerfHud {
         plane: overlay_plane,
         query: None,
@@ -1002,7 +948,7 @@ fn three_to_two_preserves_both_phases_of_linear_light_coverage() {
         })
         .collect();
     let image = upload(ctx, &runner, NativeImageDesc::tex2d(28, HUD_W, HUD_H, 1), &stripes);
-    let plane = Plane { image: &image, space: Space::Srgb, source: None, placement: None, key: None };
+    let plane = Plane::new(&image, Space::Srgb);
 
     let pixels = render(&runner, &composer, &[plane], Composition::Scene, 28);
 
@@ -1023,7 +969,7 @@ fn reduced_hud_coverage_matches_counting_equal_subpixels() {
     let composer = Composer::new(ctx, VK_FORMAT_R8G8B8A8_UNORM, Output::Sdr).unwrap();
     let blue = [0, 0, 255, 255].repeat((W * H) as usize);
     let scene = upload(ctx, &runner, NativeImageDesc::tex2d(28, W, H, 1), &blue);
-    let base = Plane { image: &scene, space: Space::Srgb, source: None, placement: None, key: None };
+    let base = Plane::new(&scene, Space::Srgb);
 
     for (m, d) in [(2, 1), (3, 1), (4, 1), (4, 3), (5, 4), (6, 5), (12, 5), (5, 2), (7, 2)] {
         // Two groups in each direction exercise every phase and the next group's origin.
@@ -1076,9 +1022,7 @@ fn three_to_two_places_translucent_hud_details_over_a_native_scene() {
     marks[glow + 1] = 135;
     let scene = upload(ctx, &runner, NativeImageDesc::tex2d(28, W, H, 1), &blue);
     let hud = upload(ctx, &runner, NativeImageDesc::tex2d(28, HUD_W, HUD_H, 1), &marks);
-    let planes = [&scene, &hud].map(|image| Plane {
-        image, space: Space::Srgb, source: None, placement: None, key: None,
-    });
+    let planes = [&scene, &hud].map(|image| Plane::new(image, Space::Srgb));
 
     let pixels = render(&runner, &composer, &planes, Composition::PreserveNativeSdr, 28);
 
@@ -1163,8 +1107,8 @@ fn mod_overlay_composites_after_frame_generation_in_sdr_and_hdr10() {
     }
     let hud_img = upload(ctx, &runner, NativeImageDesc::tex2d(28, W, H, 1), &hud_bytes);
     let base_planes = [
-        Plane { image: &scene, space: Space::Srgb, source: None, placement: None, key: None },
-        Plane { image: &hud_img, space: Space::Srgb, source: None, placement: None, key: None },
+        Plane::new(&scene, Space::Srgb),
+        Plane::new(&hud_img, Space::Srgb),
     ];
 
     let whole_sdr = runner.canvas(&[87], None, W, H).unwrap().capture(|cmd, output, view, extent| {
@@ -1241,8 +1185,8 @@ fn mod_overlay_composites_after_frame_generation_in_sdr_and_hdr10() {
     let hdr = Composer::new(ctx, VK_FORMAT_A2B10G10R10_UNORM_PACK32, Output::Hdr10).unwrap();
     let pq_scene = pq_columns(ctx, &runner, |_| [420, 420, 420]);
     let hdr_base = [
-        Plane { image: &pq_scene, space: Space::Pq, source: None, placement: None, key: None },
-        Plane { image: &hud_img, space: Space::Srgb, source: None, placement: None, key: None },
+        Plane::new(&pq_scene, Space::Pq),
+        Plane::new(&hud_img, Space::Srgb),
     ];
 
     let whole_hdr = runner.canvas(&[24], None, W, H).unwrap().capture(|cmd, output, view, extent| {
@@ -1300,7 +1244,7 @@ fn the_performance_hud_blends_over_mods_and_under_the_menu_only_in_its_rectangle
     let clock = crate::frame::CompositionClock::for_queue(ctx, ctx.graphics_queue().family()).unwrap();
     let mut query = clock.allocate_present().unwrap();
     clock.reset(std::sync::Arc::get_mut(&mut query).unwrap(), 1);
-    let base = Plane { image: &scene, space: Space::Srgb, source: None, placement: None, key: None };
+    let base = Plane::new(&scene, Space::Srgb);
     let plane = |image, area| PerfHud {
         plane: Plane { image, placement: Some(area), ..base },
         query: None,
@@ -1370,7 +1314,7 @@ fn present_linear(
             retiler.record_retile(cmd, buffer.device_address, image, 0, 0, 1,
                 RetileParams::linear(image.desc.width * 4, buffer.size),
             ).unwrap();
-            planes.push(Plane { image, space: *space, source: None, placement: None, key: None });
+            planes.push(Plane::new(image, *space));
         }
         scene_first(&mut planes);
         let hdr = (composer.output == Output::Hdr10).then(|| composer.prepare_hdr10(&planes, extent).unwrap());
@@ -1534,13 +1478,7 @@ fn empty_and_letterboxed_outputs_keep_their_opaque_black_background() {
         upload(ctx, &runner, NativeImageDesc::tex2d(28, W, H * 2, 1), &data)
     };
     let (scene, hud) = (solid(255), solid(0));
-    let planes = [&scene, &hud].map(|image| Plane {
-        image,
-        space: Space::Srgb,
-        source: None,
-        placement: None,
-        key: None,
-    });
+    let planes = [&scene, &hud].map(|image| Plane::new(image, Space::Srgb));
     let black = [0, 0, 0, 255];
     let empty = render(&runner, &composer, &[], Composition::Scene, 87);
     assert!(empty.chunks_exact(4).all(|p| p == black));

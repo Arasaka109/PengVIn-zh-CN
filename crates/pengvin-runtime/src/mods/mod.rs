@@ -19,6 +19,7 @@ pub(crate) mod native_watch;
 mod natives_ext;
 mod texture_layers;
 mod file_hooks;
+mod files;
 pub(crate) mod guard;
 mod host_net;
 mod http;
@@ -472,6 +473,17 @@ struct ModContext {
     ticks_left_script_lock: AtomicUsize,
 }
 
+/// Where `raw`, relative to `mod_dir` or absolute, leads with links followed; `None` if nothing is
+/// there or it is in neither of a mod's two folders.
+fn own_path(mod_dir: &Path, data_dir: &Path, raw: &str) -> Option<PathBuf> {
+    if raw.is_empty() || raw.contains('\0') {
+        return None;
+    }
+    let path = mod_dir.join(raw.replace('\\', "/")).canonicalize().ok()?;
+    let own = |dir: &Path| dir.canonicalize().is_ok_and(|dir| path.starts_with(dir));
+    (own(mod_dir) || own(data_dir)).then_some(path)
+}
+
 fn worth_a_warning(count: &AtomicUsize) -> Option<usize> {
     let times = count.fetch_add(1, Ordering::Relaxed) + 1;
     (times <= 8 || times.is_power_of_two()).then_some(times)
@@ -674,6 +686,7 @@ impl ModContext {
                 cancel: http::cancel_ffi,
             },
             phone: phone::api(ctx_ptr),
+            files: files::api(ctx_ptr),
         }
     }
 
@@ -712,6 +725,7 @@ impl ModContext {
         for handle in self.calls.close(HookKind::Override) {
             (services.unregister_vfs_override)(handle);
         }
+        files::close_owner(&self.calls);
         session.fibers.cancel_owner(self.owner());
         self.draw2d.close();
         if services.graphics { layers::clear_owner(self.owner()); }

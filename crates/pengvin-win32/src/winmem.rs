@@ -598,15 +598,16 @@ pub unsafe extern "win64" fn CreateFileMappingW(
         }
         (fd, len)
     } else {
-        let Some(path) = crate::fs::handle_path(file) else {
-            return fail(ERROR_INVALID_HANDLE, std::ptr::null_mut());
+        // `PAGE_WRITECOPY` / `PAGE_EXECUTE_WRITECOPY` views map `MAP_PRIVATE`, so the
+        // backing file must be opened read-only and never truncated or mutated.
+        let writable_file = !copy_on_write && (max_prot & libc::PROT_WRITE != 0);
+        let path = match crate::fs::handle_path(file, writable_file) {
+            Ok(path) => path,
+            Err(code) => return fail(code, std::ptr::null_mut()),
         };
         let Ok(cpath) = CString::new(path.as_os_str().as_bytes()) else {
             return fail(ERROR_INVALID_PARAMETER, std::ptr::null_mut());
         };
-        // `PAGE_WRITECOPY` / `PAGE_EXECUTE_WRITECOPY` views map `MAP_PRIVATE`, so the
-        // backing file must be opened read-only and never truncated or mutated.
-        let writable_file = !copy_on_write && (max_prot & libc::PROT_WRITE != 0);
         let open_flags =
             (if writable_file { libc::O_RDWR } else { libc::O_RDONLY }) | libc::O_CLOEXEC;
         // SAFETY: `cpath` is a valid C string for the call.

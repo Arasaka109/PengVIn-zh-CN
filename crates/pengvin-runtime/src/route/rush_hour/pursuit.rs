@@ -3,7 +3,7 @@ use pengvin_mod::input::{PAD_DPAD_RIGHT, PAD_X, PAD_Y, Pad};
 
 use super::{
     LAUNCH, LookStick, Native, Natives, PARK, PICKUP, Ped, STOP, World, call, controls, distance,
-    f, flag, nearby, path, rendered_camera, reset_movement, turn, vector,
+    f, flag, nearby, path, press_enter, rendered_camera, reset_movement, turn, vector,
 };
 
 use super::gear::{C4, PISTOL, Weapon, current, select};
@@ -325,7 +325,7 @@ impl Pursuit {
             if last < BOARD {
                 reset_movement(n, self.ped);
             }
-            if t < BOARD + 0.4 {
+            if press_enter(last, t, BOARD) {
                 pad.buttons = PAD_Y;
             }
             controls(Some(pad));

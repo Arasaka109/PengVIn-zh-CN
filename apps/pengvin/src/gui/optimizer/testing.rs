@@ -259,6 +259,7 @@ mod tests {
                 local_vram_mib: 16384,
                 preference: 0,
             },
+            driver: "radv",
             monitor: (3840, 2160),
             threads: 16,
             upscalers: vec![Upscaler::Title, Upscaler::Off, Upscaler::Fsr4],
@@ -635,6 +636,36 @@ mod tests {
     }
 
     #[test]
+    fn an_estimated_peak_alone_can_offer_a_streaming_trial() {
+        use crate::benchmark::{EventKind, cli, stats::test_fixture::complete_run};
+
+        let temp = tempfile::tempdir().unwrap();
+        let job = job(temp.path());
+        let c = job.review.shown;
+        let mut display = job.source.display.clone();
+        (display.upscaler, display.upscaler_quality) = (c.upscaler, c.quality);
+        let intervals: Vec<u32> = (0..600).map(|n| if n % 100 == 50 { 200 } else { 17 }).collect();
+        for (gib, offers) in [(12, false), (15, true)] {
+            let mut evidence = complete_run(&intervals);
+            for event in &mut evidence.events {
+                if let EventKind::Resources { vram_bytes, vram_estimated, .. } = &mut event.kind {
+                    (*vram_bytes, *vram_estimated) = (Some(gib << 30), true);
+                }
+            }
+            let p = &mut evidence.provenance;
+            p.output_extent_px = Some(c.size.into());
+            p.render_extent_px = Some(c.render.into());
+            p.upscaler = Some(benchmark::provenance::upscaler_name(&display, display.fidelityfx().preset()));
+            p.frame_generation = Some(c.generation != FrameGeneration::Off);
+            let report = cli::report(evidence);
+            assert!(report.statistics.as_ref().unwrap().sampled_peak_vram_estimated);
+            let reading = c.reading(&job.source, &report, None).unwrap();
+            assert_eq!(reading.peak_vram_mib, Some(gib * 1024));
+            assert_eq!(job.review.search.lighter_trial(c, reading).is_some(), offers, "{gib} GiB");
+        }
+    }
+
+    #[test]
     fn full_route_pressure_can_offer_a_streaming_trial_without_rescoring_the_city() {
         let temp = tempfile::tempdir().unwrap();
         let mut job = job(temp.path());
@@ -814,6 +845,54 @@ mod tests {
                 .iter()
                 .any(|(k, v)| *k == "graphics.texture_quality" && v.as_str() == Some("medium"))
         );
+    }
+
+    /// The estimated frame time with settings close to the Series X preset: medium quality with ray-traced
+    /// lighting and reflections.
+    fn series_x_ms(driver: &'static str, device: u32, output: (u32, u32), upscaler: Upscaler) -> f64 {
+        let mut s = source();
+        s.display.output = Some(Output::Size(output.0, output.1));
+        s.display.upscaler = upscaler;
+        s.display.upscaler_quality = Fsr4Preset::Quality;
+        s.display.frame_generation = FrameGeneration::Off;
+        let mut machine = machine();
+        machine.gpu = Adapter { vendor: 0x10de, device, name: "GeForce RTX".into(), ..machine.gpu };
+        machine.driver = driver;
+        machine.upscalers = vec![Upscaler::Off, Upscaler::Dlss];
+        let search = Search::new(&s, &machine, Setup::from_settings(&s), Goal::default()).unwrap();
+        1000. / search.candidates.iter().find(|c| c.level == 6).unwrap().predicted
+    }
+
+    #[test]
+    fn nvidia_estimates_stay_near_the_posted_results() {
+        // Single runs, and the scene, the resolution and the build all move them: 25 % either way.
+        for (driver, device, output, upscaler, posted) in [
+            ("nvidia", 0x2c05, (1920, 1080), Upscaler::Dlss, 44.2), // RTX 5070 Ti, four stops (`main` in #74)
+            ("nvidia", 0x2805, (1920, 1080), Upscaler::Off, 70.0),  // RTX 4060 Ti 16 GB, seven stops (`main` in #74)
+            ("nvk", 0x2c05, (1920, 1080), Upscaler::Off, 70.6),     // RTX 5070 Ti, busy downtown (#98)
+            ("nvk", 0x2709, (1920, 1080), Upscaler::Off, 84.1),     // RTX 4070, seven stops (#98)
+        ] {
+            let ms = series_x_ms(driver, device, output, upscaler);
+            assert!((0.75..=1.25).contains(&(ms / posted)), "{driver} {device:04x}: {ms:.1} for {posted}");
+        }
+    }
+
+    #[test]
+    fn an_nvidia_card_without_a_result_is_not_taken_for_a_fast_one() {
+        let ms = |driver, device| series_x_ms(driver, device, (1920, 1080), Upscaler::Off);
+        assert!(ms("nvk", 0x2c05) > 1.1 * ms("nvidia", 0x2c05), "the driver counts");
+        for (driver, known) in [("nvidia", [0x2c05, 0x2805]), ("nvk", [0x2c05, 0x2786])] {
+            // An RTX 4090 with 24 GB: more memory than any card with a result, and no result.
+            assert!(known.iter().all(|&card| ms(driver, 0x2684) > ms(driver, card)), "{driver}");
+        }
+    }
+
+    #[test]
+    fn the_first_suggestion_for_an_rx_9070_xt_stays() {
+        let s = source();
+        let goal = Goal { priority: 2, ..Goal::default() };
+        let c = Search::new(&s, &machine(), Setup::from_settings(&s), goal).unwrap().next().unwrap();
+        assert_eq!((c.level, c.render, format!("{:.2}", c.predicted)), (6, (2256, 1264), "51.05".into()));
     }
 
     #[test]

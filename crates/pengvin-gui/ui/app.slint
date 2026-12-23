@@ -56,7 +56,7 @@ export struct ProfileItem { name: string, colour: color, active: bool, overrides
 // One of the things a check row sums up, shown when the row is opened.
 export struct CheckPart { title: string, detail: string, mark: Mark }
 export struct CheckItem { title: string, detail: string, mark: Mark, action: CheckAction, parts: [CheckPart], command: string }
-export struct StepItem { component: Component, title: string, state: StepState, meta: string, install-command: string, progress: float, rate: string, size: string }
+export struct StepItem { component: Component, title: string, state: StepState, meta: string, install-command: string, progress: float, rate: string, size: string, removable: bool, remove-failed: bool }
 export struct SettingItem { key: string, section: string, section-note: string, title: string, help: string, problem: string, kind: SettingKind, on: bool, number: float, low: float, high: float, step: float, text: string, placeholder: string, choices: [string], chosen: int, shown: string, open: bool, here: bool, resettable: bool, unavailable: bool, warn: bool }
 export struct Place { label: string, icon: string, shown: string, path: string }
 // A row of the export and import picker: a group's heading (`some` when only part of it is on), or one setting of an
@@ -373,6 +373,7 @@ export global App {
     callback stop();
     callback force-stop();
     callback setup(Component);
+    callback remove-component(Component);
     callback choose-model();
     callback update();
     callback restore-build(int);
@@ -2476,8 +2477,12 @@ component StepRow inherits Rectangle {
     in property <StepItem> item;
     in property <bool> has-log;
     in property <bool> log-shown;
+    in property <bool> asking;
     callback toggle-log();
+    callback ask-remove();
+    callback cancel-remove();
     property <bool> running: item.state == StepState.running;
+    property <bool> confirming: root.asking && !root.running && root.item.removable;
     property <bool> quiet: item.state == StepState.needed || item.state == StepState.skipped || item.state == StepState.optional;
     HorizontalLayout {
         padding-top: Ink.space-4; padding-bottom: Ink.space-4; spacing: Ink.space-4;
@@ -2500,12 +2505,12 @@ component StepRow inherits Rectangle {
             if root.item.state == StepState.failed: Caption { text: root.item.meta; min-height: self.preferred-height; min-width: 0; }
         }
         // The model can also come from a file of one's own instead of the download.
-        if root.item.component == Component.dlssnr && !root.running: VerticalLayout { alignment: center;
-            Action { label: "Choose file…"; icon: "folder"; kind: ActionKind.quiet; enabled: App.free; activate => { App.choose-model(); } }
+        if root.item.component == Component.dlssnr && !root.running && !root.confirming: VerticalLayout { alignment: center;
+            Action { label: "Choose file…"; icon: "folder"; kind: ActionKind.quiet; enabled: App.free; activate => { root.cancel-remove(); App.choose-model(); } }
         }
         // While it runs: the download's speed over a "Show log" link, and a ring that fills with the step's progress,
         // its percent inside (the size done would repeat it); without a percent yet, a short arc turns.
-        if root.running || (root.item.state == StepState.failed && root.has-log): VerticalLayout {
+        if root.running || (root.item.state == StepState.failed && root.has-log && !root.confirming): VerticalLayout {
             alignment: center; spacing: 2px;
             if root.running && root.item.rate != "": Text { text: root.item.rate; color: Ink.text; font-size: Ink.caption-size;
                 font-weight: Ink.medium; horizontal-alignment: right; }
@@ -2513,13 +2518,33 @@ component StepRow inherits Rectangle {
                 TextLink { label: root.log-shown ? "Hide log" : "Show log"; activate => { root.toggle-log(); } } }
         }
         if root.running: VerticalLayout { alignment: center; ProgressRing { value: root.item.progress; } }
-        // The step's own button: Install, and Cancel while it runs.
-        VerticalLayout { alignment: center;
+        if root.confirming: VerticalLayout { alignment: center;
+            Action { label: "Cancel"; kind: ActionKind.quiet; enabled: App.free; activate => { root.cancel-remove(); } }
+        }
+        if root.confirming: VerticalLayout { alignment: center;
+            Action {
+                label: "Remove"; icon: "trash"; kind: ActionKind.danger; enabled: App.free;
+                activate => { root.cancel-remove(); App.remove-component(root.item.component); }
+            }
+        }
+        if !root.running && !root.confirming && !root.log-shown && !root.item.remove-failed && root.item.removable: VerticalLayout { alignment: center;
+            IconButton {
+                icon: "trash"; quiet: true; size: 36px; colour: Ink.muted; enabled: App.free;
+                accessible-label: "Remove " + root.item.title;
+                activate => { root.ask-remove(); }
+            }
+        }
+        // The step's own button: Install, Retry (retrying removal when removal failed), and Cancel while it runs.
+        if !root.confirming: VerticalLayout { alignment: center;
             if root.running: StopAction {}
-            if !root.running: Action {
+            if !root.running && root.item.state == StepState.failed && root.item.remove-failed: Action {
+                label: "Retry"; icon: "refresh";
+                enabled: App.free; activate => { root.cancel-remove(); App.remove-component(root.item.component); }
+            }
+            if !root.running && !(root.item.state == StepState.failed && root.item.remove-failed): Action {
                 label: root.item.state == StepState.done ? "Check files" : root.item.state == StepState.failed ? "Retry" : "Install";
                 icon: root.item.state == StepState.failed ? "refresh" : "download";
-                enabled: App.free; activate => { App.setup(root.item.component); }
+                enabled: App.free; activate => { root.cancel-remove(); App.setup(root.item.component); }
             }
         }
     }
@@ -2848,12 +2873,17 @@ component ChecksModal inherits Modal {
 
 component SetupModal inherits Modal {
     property <bool> show-log;
+    property <int> removing-row: -1;
     property <bool> has-log: App.output-name.starts-with("pengvin setup") && App.output != "";
     TouchArea { clicked => { root.leave(); } }
     FocusScope {
         init => { self.focus(); }
         key-pressed(event) => {
             if event.text == Key.Escape {
+                if root.removing-row >= 0 {
+                    root.removing-row = -1;
+                    return accept;
+                }
                 root.leave();
                 return accept;
             }
@@ -2922,7 +2952,13 @@ component SetupModal inherits Modal {
                         padding-left: Ink.space-5; padding-right: Ink.space-5;
                         for step[i] in App.steps: VerticalLayout {
                             if i > 0: Rectangle { height: 1px; background: Ink.line-soft; }
-                            StepRow { item: step; has-log: root.has-log; toggle-log => { root.show-log = true; } }
+                            StepRow {
+                                item: step; has-log: root.has-log;
+                                asking: root.removing-row == i;
+                                toggle-log => { root.removing-row = -1; root.show-log = true; }
+                                ask-remove => { root.removing-row = i; }
+                                cancel-remove => { root.removing-row = -1; }
+                            }
                             if step.install-command != "": VerticalLayout {
                                 padding-bottom: Ink.space-4;
                                 InstallCommand { command: step.install-command; }

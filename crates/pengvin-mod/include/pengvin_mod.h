@@ -24,9 +24,9 @@ extern "C" {
 #endif
 
 #define PENGVIN_MOD_ABI_VERSION 1u
-/* Newest minor ABI version this header describes (1.7); a mod names the one it needs as
- * `abi = "1.7"` in mod.toml, and a host refuses one newer than its own. */
-#define PENGVIN_MOD_ABI_MINOR 7u
+/* Newest minor ABI version this header describes (1.8); a mod names the one it needs as
+ * `abi = "1.8"` in mod.toml, and a host refuses one newer than its own. */
+#define PENGVIN_MOD_ABI_MINOR 8u
 #define PENGVIN_MOD_ENTRY_SYMBOL "pengvin_mod_entry"
 
 /* Borrowed UTF-8 byte view (no trailing NUL required). */
@@ -1477,6 +1477,37 @@ typedef struct pengvin_phone_api {
     uint32_t (*tiles)(uintptr_t ctx, pengvin_phone_tile_t *out, uint32_t stride, uint32_t cap);
 } pengvin_phone_api_t;
 
+/* --- ABI v1.8: a mod's files shown in the title's folder --- */
+
+/* Any thread. Nothing is written to the title's folder. */
+typedef struct pengvin_files_api {
+    uintptr_t ctx;
+    /* Shows source, a file or a folder with all that is in it now, at path in the title's folder.
+       The title opens, stats and lists the mod's files there in place of its own files of those
+       names in any case, and beside the others; its folders and the mod's join. It cannot change,
+       move or delete them, or make files in a folder only a mod has: ERROR_ACCESS_DENIED. Files the
+       title opened before this stay as they are, so replace what it opens at its start during
+       pengvin_mod_entry. The title's executable, its DLLs, and shader warm-up read the real folder
+       directly without this. session.to_host_path returns the overlaid file, and file watchers /
+       VFS overrides continue to match the title's path.
+       path has names with '/' or '\\' between them, as "common.rpf" or "pack/mine"; empty, for a
+       folder, is the title's folder itself. source is inside the mod's folder or its data folder:
+       absolute, or relative to the mod's folder. What is in it is listed once, by this call, and is
+       to stay where it is while shown: a file added later is not shown, and one deleted later is
+       neither listed nor found, nor is the title's own file it stands for. To show what is in it
+       now, remove the overlay and add it again.
+       A handle for remove, or 0 if refused, with the reason in PengVIn's log: a path that is
+       absolute or has "..", a source elsewhere, one that is a link or goes through one in those
+       folders, a link or a special file in it, more than 65535 files and folders, a file for a
+       folder of the title's or a folder for a file, or a file that is shown there already. The
+       first mod to show a file keeps it, and mods start in the same order every time; one file
+       refused refuses all of source. */
+    uint64_t (*overlay)(uintptr_t ctx, pengvin_utf8_t path, pengvin_utf8_t source);
+    /* Takes one of this mod's overlays away; files the title has open stay open. All go when the
+       mod shuts down, after its shutdown callback. */
+    bool (*remove)(uintptr_t ctx, uint64_t handle);
+} pengvin_files_api_t;
+
 /* --- Root HostApi & ModCallbacks --- */
 
 typedef struct pengvin_host_api {
@@ -1533,6 +1564,8 @@ typedef struct pengvin_host_api {
     pengvin_http_api_t http;
     /* ABI v1.7 */
     pengvin_phone_api_t phone;
+    /* ABI v1.8 */
+    pengvin_files_api_t files;
 } pengvin_host_api_t;
 
 typedef struct pengvin_mod_callbacks {
@@ -1615,7 +1648,8 @@ PENGVIN_STATIC_ASSERT(sizeof(pengvin_phone_app_t) == 120, "pengvin_phone_app_t s
 PENGVIN_STATIC_ASSERT(sizeof(pengvin_phone_state_t) == 24, "pengvin_phone_state_t size mismatch");
 PENGVIN_STATIC_ASSERT(sizeof(pengvin_phone_tile_t) == 120, "pengvin_phone_tile_t size mismatch");
 PENGVIN_STATIC_ASSERT(sizeof(pengvin_phone_api_t) == 80, "pengvin_phone_api_t size mismatch");
-PENGVIN_STATIC_ASSERT(sizeof(pengvin_host_api_t) == 1704, "pengvin_host_api_t size mismatch");
+PENGVIN_STATIC_ASSERT(sizeof(pengvin_files_api_t) == 24, "pengvin_files_api_t size mismatch");
+PENGVIN_STATIC_ASSERT(sizeof(pengvin_host_api_t) == 1728, "pengvin_host_api_t size mismatch");
 #endif
 
 #ifdef __cplusplus

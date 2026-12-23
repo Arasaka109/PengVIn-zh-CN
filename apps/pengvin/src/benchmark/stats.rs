@@ -207,7 +207,7 @@ fn rush_hour(evidence: &Evidence) -> Option<pengvin_core::measurement::rush_hour
     }
     let window = measured_window(evidence)?;
     let samples = frames(evidence, window).map(|(_, sample)| sample).collect::<Vec<_>>();
-    Some(pengvin_core::measurement::rush_hour::breakdown(&samples, window, peaks(evidence, window).1))
+    Some(pengvin_core::measurement::rush_hour::breakdown(&samples, window, peaks(evidence, window).vram))
 }
 
 fn per_segment(evidence: &Evidence) -> Vec<SegmentSummary> {
@@ -223,10 +223,10 @@ fn segment_summary(evidence: &Evidence, window: Window) -> SegmentSummary {
     frames.sort_unstable_by_key(|frame| {
         (frame.interval_ns, std::cmp::Reverse(frame.present_id.0))
     });
-    let (ram, vram) = peaks(evidence, window);
+    let peaks = peaks(evidence, window);
     let stats = bench_stats::segment_stats(&samples, segment);
     let stutter_count = stats.as_ref().map(|stats| stats.hitches.len() as u64);
-    let statistics = stats.map(|stats| statistics(stats.summary, ram, vram));
+    let statistics = stats.map(|stats| statistics(stats.summary, peaks));
     let mut present_attempts = 0;
     let mut work_samples = 0;
     let mut observed_work = PresentWork {
@@ -277,24 +277,33 @@ fn segment_summary(evidence: &Evidence, window: Window) -> SegmentSummary {
     }
 }
 
-fn peaks(evidence: &Evidence, window: Window) -> (Option<u64>, Option<u64>) {
-    let mut ram = None;
-    let mut vram = None;
+#[derive(Default)]
+struct Peaks {
+    ram: Option<u64>,
+    vram: Option<u64>,
+    vram_estimated: bool,
+}
+
+fn peaks(evidence: &Evidence, window: Window) -> Peaks {
+    let mut peaks = Peaks::default();
     for event in &evidence.events {
         if let EventKind::Resources {
             ram_bytes,
             vram_bytes,
+            vram_estimated,
+            ..
         } = event.kind
             && window.contains(event.at_ns.0)
         {
-            ram = ram.max(ram_bytes);
-            vram = vram.max(vram_bytes);
+            peaks.ram = peaks.ram.max(ram_bytes);
+            peaks.vram = peaks.vram.max(vram_bytes);
+            peaks.vram_estimated |= vram_estimated;
         }
     }
-    (ram, vram)
+    peaks
 }
 
-fn statistics(summary: Summary, ram_bytes: Option<u64>, vram_bytes: Option<u64>) -> Statistics {
+fn statistics(summary: Summary, peaks: Peaks) -> Statistics {
     Statistics {
         interval_count: summary.interval_count,
         mean_fps: summary.mean_fps,
@@ -304,8 +313,9 @@ fn statistics(summary: Summary, ram_bytes: Option<u64>, vram_bytes: Option<u64>)
         p99_frame_ms: summary.p99_frame_ms,
         p999_frame_ms: summary.p999_frame_ms,
         max_frame_ms: summary.max_frame_ms,
-        sampled_peak_ram_bytes: ram_bytes,
-        sampled_peak_vram_bytes: vram_bytes,
+        sampled_peak_ram_bytes: peaks.ram,
+        sampled_peak_vram_bytes: peaks.vram,
+        sampled_peak_vram_estimated: peaks.vram_estimated,
     }
 }
 
@@ -535,6 +545,8 @@ pub(crate) mod test_fixture {
         EventKind::Resources {
             ram_bytes: Some(ram),
             vram_bytes: Some(vram),
+            vram_estimated: false,
+            card_vram_bytes: None,
         }
     }
 

@@ -33,7 +33,7 @@ ARITHMETIC = {
 }
 SLOTS = [0, 1, 3, 12, 30, 37]
 HEADER = '''.version 8.8
-.target sm_120, texmode_independent
+.target sm_{sm}, texmode_independent
 .address_size 64
 .visible .entry gather(.param .align 8 .b8 root[80]) .reqntid 128,1,1 {
 .reg .u32 gx, lane, lx, ly, limit, base, warp, cta;
@@ -57,8 +57,9 @@ ld.param.u32 base, [root+16];
 cvt.u64.u32 scratch, base;
 add.u64 scratch, table, scratch;
 ld.global.nc.u64 globals, [scratch];
-bfe.u64 globals, globals, 0, 51;
-shl.b64 globals, globals, 6;'''
+bfe.u64 globals, globals, 0, {bits};
+shl.b64 globals, globals, {shift};'''
+CBUF_ADDRESS = {'89': ('45', '4'), '120': ('51', '6')}
 
 
 def constants(module):
@@ -75,7 +76,7 @@ def constants(module):
     return result
 
 
-def lower(module, assembly):
+def lower(module, assembly, sm):
     bits = constants(module)
     declaration, init, code, program = [], [], [], []
     kind, widths, variables, regs, types = {}, {}, {}, {}, {}
@@ -337,18 +338,20 @@ def lower(module, assembly):
                 else:
                     ins = ARITHMETIC[op]
                     output(ins.replace('32', '64') if wide else ins, dst, *args)
-    return '\n'.join([HEADER, *declaration, PROLOGUE, *init, *code, '}', ''])
+    size, shift = CBUF_ADDRESS[sm]
+    prologue = PROLOGUE.replace('{bits}', size).replace('{shift}', shift)
+    return '\n'.join([HEADER.replace('{sm}', sm), *declaration, prologue, *init, *code, '}', ''])
 
 
-def assemble(name):
+def assemble(name, sm):
     ptx = name.with_suffix('.ptx')
     module = name.with_suffix('.spv')
     subprocess.run(['spirv-opt', '-O', '--scalar-replacement=400', '--ssa-rewrite', '--simplify-instructions',
                     '--eliminate-dead-code-aggressive', '--compact-ids', name, '-o', module], check=True)
     asm = subprocess.check_output(['spirv-dis', '--raw-id', '--no-header', module], text=True)
-    ptx.write_text(lower(module.read_bytes(), asm))
+    ptx.write_text(lower(module.read_bytes(), asm, sm))
     cubin = name.with_suffix('.cubin')
-    p = subprocess.run(['ptxas', '-arch=sm_120', '--fmad=false', '-v', ptx, '-o', cubin], stderr=subprocess.PIPE, text=True)
+    p = subprocess.run(['ptxas', f'-arch=sm_{sm}', '--fmad=false', '-v', ptx, '-o', cubin], stderr=subprocess.PIPE, text=True)
     if p.returncode or '0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads' not in p.stderr:
         raise ValueError(p.stderr[:1200])
     gprs, barriers = map(int, re.search(r'Used (\d+) registers, used (\d+) barriers', p.stderr).groups())
@@ -367,8 +370,9 @@ def assemble(name):
         if label.startswith('.nv.shared.') and s[5] > 1024:
             raise ValueError(s[5])
     assert 0 < len(code) <= 4194304 and len(code) % 128 == 0 and not barriers and 4 <= gprs <= 255
-    name.with_suffix('.sm120').write_bytes(struct.pack('<I', gprs) + code)
+    name.with_suffix(f'.sm{sm}').write_bytes(struct.pack('<I', gprs) + code)
 
 
 if __name__ == '__main__':
-    assemble(Path(sys.argv[1]))
+    for sm in sys.argv[2:]:
+        assemble(Path(sys.argv[1]), sm)

@@ -2463,7 +2463,7 @@ fn use_compute(cs: &CompactCompute, counted: bool) -> Option<(Bound, bool)> {
     if recipe.options.target.nvk_ir
         && !recipe.options.dispatch_grid
         && let Program::Native(module) = &recipe.program
-        && let Some(stage) = objects::sm120_stage(vk, &recipe.input(vk), module)
+        && let Some(stage) = objects::assembled_stage(vk, &recipe.input(vk), module)
     {
         return recipe.bind(stage, programs).map(|bound| (bound, false));
     }

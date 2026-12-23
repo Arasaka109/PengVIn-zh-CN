@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use pengvin_core::config::Source;
+use pengvin_core::mesa::Driver as MesaDriver;
 use serde::{Deserialize, Serialize};
 
 use pengvin_linux::input::pad;
@@ -491,11 +492,15 @@ fn stamp(game: &GameDir, driver: &Driver, gpus: &[Gpu], settings: &Settings, dec
     if !settings.dev.recoded_shaders {
         field(b"translated_shaders");
     }
-    let shaders = settings.display.fast_shaders;
+    let shaders = match settings.display.fast_shaders {
+        FastShaders::Auto if driver.mesa(settings) == Some(MesaDriver::Nvk) => FastShaders::Set(true),
+        shaders => shaders,
+    };
     if shaders != FastShaders::Set(false)
         && let Some(hash) = pengvin_gpu::d3d12x::precompile::native_shader_hash(shaders == FastShaders::Auto)
     {
-        if shaders == FastShaders::Auto {
+        // On NVK only Ada cards use every fast shader on Auto, so Auto and On never share a stamp.
+        if settings.display.fast_shaders == FastShaders::Auto {
             field(b"automatic_shaders");
         }
         field(hash.as_bytes());
@@ -769,6 +774,25 @@ mod tests {
 
         decided.shadow_batch = Decision { on: Some(true), why: String::new() };
         assert_ne!(stamp(&game, &driver, &[], &settings, &decided).unwrap(), plain);
+    }
+
+    #[test]
+    fn turning_fast_shaders_from_auto_to_on_precompiles_again_on_nvk() {
+        use super::{Driver, Family, FastShaders, GAME_EXE, GameDir, SHADERS, stamp};
+
+        let temp = tempfile::tempdir().unwrap();
+        let game = GameDir(temp.path().to_owned());
+        std::fs::write(game.path().join(SHADERS), []).unwrap();
+        std::fs::write(game.path().join(GAME_EXE), []).unwrap();
+        let mut settings = Settings::default();
+        settings.paths.cache = Place::new(temp.path());
+        let driver = Driver { family: Family::Nvidia, icd: Some(settings.paths.nvk_icd()), reason: String::new() };
+        let decided = Decided::outside_a_run(&settings.experiments);
+        settings.display.fast_shaders = FastShaders::Auto;
+        let auto = stamp(&game, &driver, &[], &settings, &decided).unwrap();
+
+        settings.display.fast_shaders = FastShaders::Set(true);
+        assert_ne!(stamp(&game, &driver, &[], &settings, &decided).unwrap(), auto);
     }
 
     #[test]

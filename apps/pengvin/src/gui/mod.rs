@@ -81,6 +81,7 @@ enum Activity {
     Idle,
     Playing,
     SettingUp(Step),
+    Removing(Step),
     Updating,
     Benchmarking(BenchmarkMode),
 }
@@ -95,10 +96,17 @@ enum Opened {
 enum Done {
     Played,
     SetUp(Step, Result<(), Failure>),
+    Removed(Step, Result<(), Failure>),
     Updated(Result<Updated, Failure>),
     Benchmarked(Result<ExitCode, String>),
     Tuned(Box<optimizer::Outcome>),
     Panicked,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FailedAction {
+    Setup,
+    Remove,
 }
 
 enum Confirmation {
@@ -139,7 +147,7 @@ struct State {
     output: Output,
     progress: f32,
     shaders: shaders::Preparation,
-    failed: Option<(Step, Failure)>,
+    failed: Option<(Step, FailedAction, Failure)>,
     group: String,
     diagnostics: bool,
     /// The Settings search; while it holds a word, Settings lists the matching rows of every group.
@@ -677,15 +685,18 @@ impl App {
         let mut steps = Vec::new();
         for status in loaded.components.iter().filter(|status| status.step != Step::Dlssnr || show_neural) {
             let mut step = view::step(status);
-            if state.activity == Activity::SettingUp(status.step) {
+            if state.activity == Activity::SettingUp(status.step) || state.activity == Activity::Removing(status.step) {
                 step.state = StepState::Running;
                 let (words, size, rate) = view::step_job(&self.app().get_job());
                 step.meta = s(&words);
                 step.size = s(&size);
                 step.rate = s(&rate);
                 step.progress = state.progress;
-            } else if let Some((_, why)) = state.failed.as_ref().filter(|(failed, _)| *failed == status.step) {
-                view::setup_failure(&mut step, why);
+            } else if let Some((_, action, why)) = state.failed.as_ref().filter(|(failed, _, _)| *failed == status.step) {
+                match action {
+                    FailedAction::Setup => view::setup_failure(&mut step, why),
+                    FailedAction::Remove => view::remove_failure(&mut step, why),
+                }
             }
             steps.push(step);
         }
@@ -1291,6 +1302,7 @@ impl App {
             Activity::Idle => (Shown::Idle, "", app.get_output_name().to_string()),
             Activity::Playing => (Shown::Playing, "Starting…", "pengvin run".to_owned()),
             Activity::SettingUp(step) => (Shown::SettingUp, "Installing…", format!("pengvin setup {}", step.name())),
+            Activity::Removing(step) => (Shown::SettingUp, "Removing…", format!("pengvin setup --remove {}", step.name())),
             Activity::Updating => (Shown::Updating, "Syncing with Radicle", "pengvin update".to_owned()),
             Activity::Benchmarking(_) => (Shown::Benchmarking, "Starting benchmark…", "pengvin benchmark".to_owned()),
         };
@@ -1426,6 +1438,17 @@ impl App {
                         .and_then(|asked| asked.resolve())
                         .and_then(|resolved| setup::install(&resolved, &[step], model.as_deref(), "pengvin gui", &reporter));
                     Done::SetUp(step, result)
+                });
+            }
+            Activity::Removing(step) => {
+                app.set_checks_open(false);
+                app.set_setup_open(true);
+                work(move || {
+                    let _watch = child::watch();
+                    let result = setup_asked(config, profile, gpu)
+                        .and_then(|asked| asked.resolve())
+                        .and_then(|resolved| setup::remove(&resolved, &[step], "pengvin gui", &reporter));
+                    Done::Removed(step, result)
                 });
             }
             Activity::Updating => {
@@ -1626,6 +1649,19 @@ impl App {
                     state.neural = None;
                     self.desk.borrow_mut().mended(Some(step));
                 }
+                Done::Removed(step, Ok(())) => {
+                    if step == Step::Dlssnr {
+                        state.neural = None;
+                    }
+                    self.desk.borrow_mut().mended(Some(step));
+                    if state.failed.as_ref().is_some_and(|(failed, _, _)| *failed == step) {
+                        state.failed = None;
+                    }
+                }
+                Done::Removed(step, Err(failure)) => {
+                    state.output.line(&format!("pengvin: {failure}"));
+                    state.failed = Some((step, FailedAction::Remove, failure));
+                }
                 Done::SetUp(_, Err(_)) if stopped => state.output.line("cancelled"),
                 Done::SetUp(step, Err(failure)) => {
                     let trouble = reports::Trouble::new(
@@ -1637,7 +1673,7 @@ impl App {
                     );
                     self.desk.borrow_mut().failed(trouble);
                     state.output.line(&format!("pengvin: {failure}"));
-                    state.failed = Some((step, failure));
+                    state.failed = Some((step, FailedAction::Setup, failure));
                 }
                 Done::Updated(Ok(updated)) => {
                     self.desk.borrow_mut().mended(None);
@@ -2461,20 +2497,25 @@ impl App {
                 child::stop();
             }
         });
+        let step_of = |component| match component {
+            Component::Mesa => Step::Mesa,
+            Component::Fsr4 => Step::Fsr4,
+            Component::FsrMfg => Step::FsrMfg,
+            Component::RayRegeneration => Step::RayRegeneration,
+            Component::Dlss => Step::Dlss,
+            Component::Dlssg => Step::Dlssg,
+            Component::Xess => Step::Xess,
+            Component::Xefg => Step::Xefg,
+            Component::ApexNr => Step::ApexNr,
+            Component::Dlssnr => Step::Dlssnr,
+        };
         let me = self.clone();
         app.on_setup(move |component| {
-            me.start(Activity::SettingUp(match component {
-                Component::Mesa => Step::Mesa,
-                Component::Fsr4 => Step::Fsr4,
-                Component::FsrMfg => Step::FsrMfg,
-                Component::RayRegeneration => Step::RayRegeneration,
-                Component::Dlss => Step::Dlss,
-                Component::Dlssg => Step::Dlssg,
-                Component::Xess => Step::Xess,
-                Component::Xefg => Step::Xefg,
-                Component::ApexNr => Step::ApexNr,
-                Component::Dlssnr => Step::Dlssnr,
-            }));
+            me.start(Activity::SettingUp(step_of(component)));
+        });
+        let me = self.clone();
+        app.on_remove_component(move |component| {
+            me.start(Activity::Removing(step_of(component)));
         });
         let me = self.clone();
         app.on_choose_model(move || {
@@ -3738,6 +3779,39 @@ mod tests {
     }
 
     #[test]
+    fn optimizer_calls_an_estimate_for_an_nvidia_card_rough_and_knows_the_driver() {
+        let shown = |icd: &std::path::Path| {
+            let deps = tempfile::tempdir().unwrap();
+            let config = format!(
+                "[paths]\ndeps = {:?}\n[driver]\nvulkan = {{ icd = {:?}, family = 'nvidia' }}\n\
+                 [display]\noutput = '1920x1080'\nupscaler = 'off'\n",
+                deps.path(),
+                deps.path().join(icd)
+            );
+            let (_surface, _folder, _file, app) = settings_window(&config, None, "Graphics");
+            app.state.borrow_mut().gpus.push(Adapter {
+                vendor: 0x10de,
+                device: 0x2c05,
+                name: "GeForce RTX 5070 Ti".into(),
+                integrated: false,
+                local_vram_mib: 16384,
+                preference: 0,
+            });
+            let ui = app.ui.global::<pengvin_gui::Optimizer>();
+            ui.invoke_open();
+            ui.set_priority(4);
+            ui.invoke_suggest();
+            assert!(ui.get_note().contains("rough"), "{}", ui.get_note());
+            ui.get_estimate().to_string()
+        };
+        // A thread can open one offscreen window.
+        let nvidia = std::thread::scope(|scope| scope.spawn(|| shown("nvidia_icd.json".as_ref())).join().unwrap());
+        let nvk = shown(&pengvin_core::mesa::Driver::Nvk.icd());
+        assert!(nvk.starts_with("Roughly ") && nvidia.starts_with("Roughly "), "{nvk} / {nvidia}");
+        assert_ne!(nvk, nvidia);
+    }
+
+    #[test]
     fn optimizer_exposes_force_quit_only_after_the_stop_grace_period() {
         let (surface, _folder, _file, app) = settings_window("", None, "Graphics");
         let ui = app.ui.global::<pengvin_gui::Optimizer>();
@@ -4745,6 +4819,40 @@ mod tests {
         assert!(benchmark::names(&benchmarks).is_empty());
         assert_eq!(app.app().get_page(), Page::Benchmark);
         assert!(!app.app().get_success().is_empty());
+    }
+
+    #[test]
+    fn graphics_components_marks_present_steps_removable_and_refreshes_after_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let deps = dir.path().join("deps");
+        let fsr4 = deps.join("fsr4");
+        let xess = deps.join("xess");
+        std::fs::create_dir_all(&fsr4).unwrap();
+        std::fs::create_dir_all(&xess).unwrap();
+        std::fs::write(fsr4.join("marker"), b"fsr4").unwrap();
+        std::fs::write(xess.join("marker"), b"xess").unwrap();
+
+        let config = format!("[paths]\ndeps = \"{}\"\n", deps.display());
+        let (_surface, _folder, file, app) = settings_window(&config, None, "Graphics");
+        app.fill_steps();
+        let row = |component| app.app().get_steps().iter().find(|item| item.component == component).unwrap();
+        assert!(row(Component::Fsr4).removable);
+        assert!(row(Component::Xess).removable);
+        assert!(!row(Component::Dlss).removable);
+
+        let resolved = settings::resolve(Some(&file), None, &[]).unwrap();
+        setup::remove_in_state(&resolved, &[Step::Xess], _folder.path(), "test", &Reporter::new(false)).unwrap();
+        app.state.borrow_mut().snapshot = Some(Snapshot::read_from(Some(&file), None));
+        app.fill_steps();
+        assert!(!row(Component::Xess).removable);
+        assert!(row(Component::Fsr4).removable);
+
+        // A failed removal reports a removal failure instead of an installation failure.
+        app.finished(Done::Removed(Step::Fsr4, Err(Failure::Locked("one run at a time".into()))), false, false);
+        let failed = row(Component::Fsr4);
+        assert_eq!(failed.state, StepState::Failed);
+        assert!(failed.remove_failed);
+        assert_eq!(failed.meta, "Close the title or wait for setup to finish.");
     }
 }
 

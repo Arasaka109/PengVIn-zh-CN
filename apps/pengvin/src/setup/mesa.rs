@@ -214,9 +214,12 @@ pub struct Mesa {
 
 impl Mesa {
     pub fn of(settings: &Settings) -> Self {
-        let deps = &settings.paths.deps;
         let choice = crate::run::driver::Driver::preferred(settings, &pengvin_core::gpu::gpus());
-        let driver = choice.mesa(settings).unwrap_or(Driver::Radv);
+        Self::for_driver(settings, choice.mesa(settings).unwrap_or(Driver::Radv))
+    }
+
+    pub fn for_driver(settings: &Settings, driver: Driver) -> Self {
+        let deps = &settings.paths.deps;
         let (build, install, icd) = match driver {
             Driver::Radv => (deps.join("mesa/build"), settings.paths.radv(), settings.paths.radv_icd()),
             Driver::Nvk => (deps.join("nvk-build"), settings.paths.nvk(), settings.paths.nvk_icd()),
@@ -230,6 +233,109 @@ impl Mesa {
             log: deps.join("mesa.log"),
             icd,
         }
+    }
+
+    fn other_present(&self, settings: &Settings) -> bool {
+        let (other_install, other_build) = match self.driver {
+            Driver::Radv => (settings.paths.nvk(), settings.paths.deps.join("nvk-build")),
+            Driver::Nvk => (settings.paths.radv(), settings.paths.deps.join("mesa/build")),
+        };
+        other_install.symlink_metadata().is_ok() || other_build.symlink_metadata().is_ok()
+    }
+
+    fn own_source(&self) -> bool {
+        if !self.source.join(".git").is_dir() || !self.source.join(APPLIED).is_file() {
+            return false;
+        }
+        if self.rev("refs/stash").is_some() {
+            return false;
+        }
+        let mut branches = self.git();
+        branches.args(["for-each-ref", "--format=%(refname)", "refs/heads"]).stderr(Stdio::null());
+        if !tool::output(branches).is_ok_and(|out| out.is_empty()) {
+            return false;
+        }
+        let Ok(applied) = std::fs::read_to_string(self.source.join(APPLIED)) else {
+            return false;
+        };
+        let applied = applied.trim();
+        if applied.is_empty() {
+            return false;
+        }
+        let Ok(scratch) = Scratch::new() else {
+            return false;
+        };
+        let Ok(tree) = self.working_tree(&scratch) else {
+            return false;
+        };
+        if tree != applied || self.rev("HEAD^{tree}").as_deref() == Some(tree.as_str()) {
+            return false;
+        }
+        if !matches!(self.source(), Ok(Source::Patched(_) | Source::Outdated)) {
+            return false;
+        }
+        let mut status = self.git();
+        status.args(["status", "--porcelain", "--untracked-files=normal"]).stderr(Stdio::null());
+        let Ok(porcelain) = tool::output(status) else {
+            return false;
+        };
+        porcelain.lines().all(|line| {
+            let Some(path) = line.strip_prefix("?? ") else {
+                return true;
+            };
+            path == "build/" || path == "subprojects/" || path.starts_with("subprojects/")
+        })
+    }
+
+    fn own_venv(&self) -> bool {
+        self.venv.join("bin/meson").symlink_metadata().is_ok()
+    }
+
+    pub fn removal_plan(&self, settings: &Settings) -> (Vec<PathBuf>, Option<PathBuf>) {
+        let mut paths = Vec::new();
+        let mut kept_source = None;
+        if self.install.symlink_metadata().is_ok() {
+            paths.push(self.install.clone());
+        }
+        if self.build.symlink_metadata().is_ok() {
+            paths.push(self.build.clone());
+        }
+        if !self.other_present(settings) {
+            if self.own_source() {
+                paths.push(self.source.clone());
+            } else if self.source.symlink_metadata().is_ok() {
+                kept_source = Some(self.source.clone());
+            }
+            if !paths.is_empty() {
+                if self.own_venv() {
+                    paths.push(self.venv.clone());
+                }
+                if self.log.symlink_metadata().is_ok() {
+                    paths.push(self.log.clone());
+                }
+            }
+        }
+        (paths, kept_source)
+    }
+
+    pub fn removable(&self, settings: &Settings) -> bool {
+        self.install.symlink_metadata().is_ok()
+            || self.build.symlink_metadata().is_ok()
+            || (!self.other_present(settings) && self.own_source())
+    }
+
+    pub fn remove(&self, settings: &Settings, reporter: &Reporter) -> Result<(), Failure> {
+        let (paths, kept_source) = self.removal_plan(settings);
+        for path in &paths {
+            super::remove_path(path)?;
+        }
+        if let Some(source) = kept_source && !paths.is_empty() {
+            reporter.note(&format!(
+                "mesa: kept {} (not managed by PengVIn or has local changes)",
+                source.display()
+            ));
+        }
+        Ok(())
     }
 
     fn git(&self) -> Command {

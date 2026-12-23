@@ -7,12 +7,13 @@ use std::ffi::{CStr, CString, c_char, c_void};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Once, OnceLock};
 use std::thread::{self, JoinHandle};
 
 use super::VkContext;
 use super::context::VkQueueHandle;
+use super::dlssg::TitleMotion;
 use super::ffi::*;
 
 mod hdr;
@@ -115,6 +116,8 @@ pub struct Installation {
 
 static INSTALLATION: OnceLock<Installation> = OnceLock::new();
 static ENABLED: AtomicBool = AtomicBool::new(false);
+/// The installed adapter takes the title's motion vectors.
+static TAKES_MOTION: AtomicBool = AtomicBool::new(false);
 
 fn installation(root: &Path, prefer_silver: bool) -> Option<Installation> {
     if !root.join(LIBRARY).is_file() || !root.join("dlssnr-amd/shaders/temporal").is_dir() {
@@ -172,6 +175,10 @@ pub(super) fn enabled() -> bool {
     configured() && requested()
 }
 
+pub(super) fn takes_motion() -> bool {
+    enabled() && TAKES_MOTION.load(Ordering::Acquire)
+}
+
 pub(crate) fn supports_surface(format: VkSurfaceFormatKHR, usage: VkFlags) -> bool {
     let sdr = format.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR
         && matches!(
@@ -226,9 +233,36 @@ type TunedRecord = unsafe extern "C" fn(
     usize,
 ) -> i32;
 
+type MotionRecord = unsafe extern "C" fn(
+    *mut c_void,
+    VkCommandBuffer,
+    VkImage,
+    VkFormat,
+    u32,
+    u32,
+    bool,
+    *const Controls,
+    *const Motion,
+    *mut c_char,
+    usize,
+) -> i32;
+
+// Keep in sync with PengvinMotion in bridge.cpp.
+#[repr(C)]
+struct Motion {
+    image: VkImage,
+    format: VkFormat,
+    width: u32,
+    height: u32,
+    scale: [f32; 2],
+}
+
+const _: () = assert!(std::mem::size_of::<Motion>() == 32);
+
 enum Record {
     Legacy(LegacyRecord),
     Tuned(TunedRecord),
+    Motion(MotionRecord),
 }
 
 type Destroy = unsafe extern "C" fn(*mut c_void);
@@ -397,9 +431,15 @@ impl Session {
         self.runtime.is_some()
     }
 
-    pub(super) fn record(&mut self, cmd: VkCommandBuffer, image: VkImage, frame: u64) {
+    pub(super) fn record(
+        &mut self,
+        cmd: VkCommandBuffer,
+        image: VkImage,
+        frame: u64,
+        motion: Option<&TitleMotion>,
+    ) {
         if let Some(runtime) = &mut self.runtime
-            && let Err(why) = runtime.record(cmd, image, frame)
+            && let Err(why) = runtime.record(cmd, image, frame, motion)
         {
             // Earlier submissions may still reference the runtime.
             self.failed = true;
@@ -424,13 +464,23 @@ pub(super) struct Runtime {
     hdr: Option<hdr::Conversion>,
     last_frame: Option<u64>,
     last_controls: Controls,
+    last_estimated: bool,
 }
 
 // SAFETY: the presenter owns the runtime and serializes all access and graphics submissions.
 unsafe impl Send for Runtime {}
 
+static FOLLOWED: Once = Once::new();
+static ESTIMATED: Once = Once::new();
+
 fn reset_history(last: Option<u64>, next: u64) -> bool {
     last.and_then(|frame| frame.checked_add(1)) != Some(next)
+}
+
+/// `motion` is whether the title started over, when its vectors are used. Estimating compares with the previous
+/// picture, which the runtime keeps only while it estimates.
+fn restarts(motion: Option<bool>, last_estimated: bool) -> bool {
+    motion.unwrap_or(!last_estimated)
 }
 
 impl Runtime {
@@ -442,7 +492,11 @@ impl Runtime {
         let (create, record, destroy): (Create, Record, Destroy) = unsafe {
             (
                 std::mem::transmute(library.symbol(c"pengvin_dlssnr_create_v1")?.as_ptr()),
-                if install.adjustable {
+                if let Ok(record) = library.symbol(c"pengvin_dlssnr_record_v3") {
+                    Record::Motion(std::mem::transmute::<*mut c_void, MotionRecord>(
+                        record.as_ptr(),
+                    ))
+                } else if install.adjustable {
                     Record::Tuned(std::mem::transmute::<*mut c_void, TunedRecord>(
                         library.symbol(c"pengvin_dlssnr_record_v2")?.as_ptr(),
                     ))
@@ -486,6 +540,7 @@ impl Runtime {
             )
         };
         let inner = NonNull::new(inner).ok_or_else(|| message(&error))?;
+        TAKES_MOTION.store(matches!(record, Record::Motion(_)), Ordering::Release);
         tracing::info!(extent = ?(extent.width, extent.height), "DLSSNR-AMD initialized");
         Ok(Self {
             _library: library,
@@ -497,6 +552,7 @@ impl Runtime {
             hdr,
             last_frame: None,
             last_controls: Controls::DEFAULT,
+            last_estimated: false,
         })
     }
 
@@ -505,10 +561,21 @@ impl Runtime {
         cmd: VkCommandBuffer,
         image: VkImage,
         title_frame: u64,
+        motion: Option<&TitleMotion>,
     ) -> Result<(), String> {
         let mut error = [0; 512];
         let current = controls();
-        let reset = reset_history(self.last_frame, title_frame) || current != self.last_controls;
+        let motion = motion.filter(|_| matches!(self.record, Record::Motion(_)));
+        let reset = reset_history(self.last_frame, title_frame)
+            || current != self.last_controls
+            || restarts(motion.map(|motion| motion.reset), self.last_estimated);
+        let vectors = motion.map(|motion| Motion {
+            image: motion.image.image,
+            format: motion.image.format,
+            width: motion.image.size[0],
+            height: motion.image.size[1],
+            scale: motion.scale,
+        });
         let (width, height) = (self.extent.width, self.extent.height);
         let runtime = self.inner.as_ptr();
         let target = self
@@ -516,9 +583,24 @@ impl Runtime {
             .as_ref()
             .map_or(image, |hdr| hdr.prepare(cmd, image));
         // SAFETY: the presenter provides a recording command buffer and a compatible image.
-        // The v2 adapter only borrows this frame's snapshot for the duration of the call.
+        // The adapter only borrows this frame's snapshots for the duration of the call.
         let result = unsafe {
             match self.record {
+                Record::Motion(record) => record(
+                    runtime,
+                    cmd,
+                    target,
+                    self.format,
+                    width,
+                    height,
+                    reset,
+                    &current,
+                    vectors
+                        .as_ref()
+                        .map_or(std::ptr::null(), std::ptr::from_ref),
+                    error.as_mut_ptr(),
+                    error.len(),
+                ),
                 Record::Tuned(record) => record(
                     runtime,
                     cmd,
@@ -556,6 +638,19 @@ impl Runtime {
             }
             self.last_frame = Some(title_frame);
             self.last_controls = current;
+            self.last_estimated = motion.is_none();
+            let told = if motion.is_some() {
+                &FOLLOWED
+            } else {
+                &ESTIMATED
+            };
+            told.call_once(|| {
+                tracing::info!(
+                    title_frame,
+                    title_motion = motion.is_some(),
+                    "DLSSNR-AMD motion"
+                );
+            });
         }
         Ok(())
     }
@@ -600,6 +695,23 @@ mod tests {
             (Some(u64::MAX), 0, true),
         ] {
             assert_eq!(reset_history(last, next), reset, "{last:?} to {next}");
+        }
+    }
+
+    #[test]
+    fn history_restarts_with_the_title_and_when_estimating_takes_over() {
+        for (motion, last_estimated, restart) in [
+            (Some(false), false, false),
+            (Some(false), true, false),
+            (Some(true), false, true),
+            (None, true, false),
+            (None, false, true),
+        ] {
+            assert_eq!(
+                restarts(motion, last_estimated),
+                restart,
+                "{motion:?} after {last_estimated}"
+            );
         }
     }
 
@@ -709,21 +821,64 @@ mod tests {
     }
 }
 
-#[test]
-#[ignore = "hardware: RDNA 4, RADV and the installed DLSSNR-AMD model"]
-fn offscreen_capture() {
-    use super::dlssg::{COLOUR, OwnImage, barrier, image_barrier};
+/// The settings and the controls are the process's, so one test at a time has them.
+#[cfg(test)]
+fn installed_context() -> (std::sync::MutexGuard<'static, ()>, &'static VkContext) {
+    static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    static SETTINGS: Once = Once::new();
+    let turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
     let deps = pengvin_core::paths::configured("paths.deps")
         .unwrap_or_else(|| pengvin_core::paths::data_home().join("deps"));
     let root = deps.join(format!("dlssnr-{RELEASE}"));
     assert!(installed(&root));
-    crate::settings::install(crate::settings::Settings::for_tools());
+    SETTINGS.call_once(|| crate::settings::install(crate::settings::Settings::for_tools()));
     configure(root, false, false, Controls::DEFAULT);
     let ctx = VkContext::global().unwrap();
     assert!(ctx.extensions.dlssnr);
     assert!(adjustable(), "update the DLSSNR-AMD adapter with setup");
     assert!(!ctx.extensions.fp8_cooperative_matrix);
     set_enabled(true);
+    (turn, ctx)
+}
+
+/// Uploads into `image`, records on it as the presenter does and reads it back.
+#[cfg(test)]
+fn through(
+    ctx: &'static VkContext,
+    image: &super::dlssg::OwnImage,
+    upload: &super::context::Buffer<'_>,
+    out: &super::context::Buffer<'_>,
+    record: impl FnOnce(VkCommandBuffer),
+) {
+    use super::dlssg::{COLOUR, barrier, image_barrier};
+    let region = VkBufferImageCopy2::packed(
+        0,
+        VkImageSubresourceLayers::single(VK_IMAGE_ASPECT_COLOR_BIT, 0, 0),
+        [image.size[0], image.size[1], 1],
+    );
+    let (written, read) = (
+        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+    );
+    ctx.submit_one_shot(ctx.graphics_queue(), |cmd| {
+        let transition = |a, b| barrier(ctx, cmd, &[image_barrier(image.image, COLOUR, a, b)]);
+        transition(VK_IMAGE_LAYOUT_UNDEFINED, written);
+        unsafe { ctx.buffer_to_image(cmd, upload.buffer, (image.image, written), &[region]) };
+        transition(written, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+        record(cmd);
+        transition(VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, read);
+        unsafe { ctx.image_to_buffer(cmd, (image.image, read), out.buffer, &[region]) };
+        barrier(ctx, cmd, &[]);
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+#[ignore = "hardware: RDNA 4, RADV and the installed DLSSNR-AMD model"]
+fn offscreen_capture() {
+    use super::dlssg::OwnImage;
+    let (_turn, ctx) = installed_context();
     let mut build = Build::default();
     let transfer = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     let host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
@@ -791,53 +946,16 @@ fn offscreen_capture() {
             )
             .unwrap();
         unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), upload.mapped, data.len()) };
-        let region = VkBufferImageCopy2::packed(
-            0,
-            VkImageSubresourceLayers::single(colour, 0, 0),
-            [width, height, 1],
-        );
         let frames = if session.is_some() { 3 } else { 1 };
         for frame in 1..=frames {
             // The identical third frame should pass through when intensity goes to zero,
             // even though the previous frame was rendered at full strength.
             edit_controls(|c| c.intensity = if frame == 3 { 0.0 } else { 1.0 });
-            ctx.submit_one_shot(ctx.graphics_queue(), |cmd| {
-                let transition = |a, b| barrier(ctx, cmd, &[image_barrier(img, COLOUR, a, b)]);
-                transition(
-                    VK_IMAGE_LAYOUT_UNDEFINED,
-                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                );
-                unsafe {
-                    ctx.buffer_to_image(
-                        cmd,
-                        upload.buffer,
-                        (img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL),
-                        &[region],
-                    );
-                }
-                transition(
-                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                    VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-                );
+            through(ctx, &held, &upload, &out, |cmd| {
                 if let Some(s) = &mut session {
-                    s.record(cmd, img, frame);
+                    s.record(cmd, img, frame, None);
                 }
-                transition(
-                    VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                );
-                unsafe {
-                    ctx.image_to_buffer(
-                        cmd,
-                        (img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL),
-                        out.buffer,
-                        &[region],
-                    );
-                }
-                barrier(ctx, cmd, &[]);
-                Ok(())
-            })
-            .unwrap();
+            });
             let result = unsafe { std::slice::from_raw_parts(out.mapped, data.len()) };
             if let Some(s) = &session {
                 assert!(!s.failed);
@@ -871,4 +989,145 @@ fn offscreen_capture() {
             }
         }
     }
+}
+
+#[test]
+#[ignore = "hardware: RDNA 4, RADV and the installed DLSSNR-AMD model"]
+fn the_title_motion_carries_history_along_a_moving_picture() {
+    use super::dlssg::{COLOUR, OwnImage, barrier, image_barrier};
+    use std::sync::Arc;
+    const SIZE: [u32; 2] = [640, 360];
+    const STEP: u32 = 8;
+    const FRAMES: u32 = 5;
+    let (_turn, ctx) = installed_context();
+    let transfer = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    let host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    let bytes = SIZE[0] as usize * SIZE[1] as usize * 4;
+    let image = |format| {
+        OwnImage::new(
+            ctx,
+            SIZE,
+            format,
+            transfer,
+            VK_IMAGE_ASPECT_COLOR_BIT,
+            "test",
+        )
+        .unwrap()
+    };
+    let buffer = |usage| ctx.create_buffer(bytes as u64, usage, host, false).unwrap();
+    let extent = VkExtent2D {
+        width: SIZE[0],
+        height: SIZE[1],
+    };
+    let mut runtime = Runtime::new(ctx, extent, VK_FORMAT_R8G8B8A8_UNORM).unwrap();
+    assert!(takes_motion(), "update the DLSSNR-AMD adapter with setup");
+    let picture = image(VK_FORMAT_R8G8B8A8_UNORM);
+    let (upload, out) = (
+        buffer(VK_BUFFER_USAGE_TRANSFER_SRC_BIT),
+        buffer(VK_BUFFER_USAGE_TRANSFER_DST_BIT),
+    );
+    // Patches from 5 to 80 pixels wide that never repeat, panning left by STEP a frame.
+    let wide = SIZE[0] + FRAMES * STEP;
+    let grey = |x: u32, y: u32, patch: u32| {
+        let seed =
+            (x / patch).wrapping_mul(0x9E37_79B1) ^ (y / patch).wrapping_mul(0x85EB_CA77) ^ patch;
+        (seed ^ seed >> 15).wrapping_mul(0x2C1B_3C6D) >> 24
+    };
+    let world: Vec<u8> = (0..wide * SIZE[1])
+        .flat_map(|i| {
+            let (x, y) = (i % wide, i / wide);
+            let (large, fine) = (grey(x, y, 80), grey(x, y, 5));
+            [
+                large / 2 + fine / 4 + 40,
+                large / 3 + fine / 4 + 50,
+                large / 3 + fine / 3 + 30,
+                255,
+            ]
+            .map(|c| c as u8)
+        })
+        .collect();
+    // What the network changed, followed along the pan: the mean difference between consecutive frames.
+    let mut unsteadiness = |vector: u16| {
+        let motion = {
+            let vectors = image(VK_FORMAT_R16G16_SFLOAT);
+            let texels = buffer(VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+            unsafe { std::slice::from_raw_parts_mut(texels.mapped.cast::<u32>(), bytes / 4) }
+                .fill(vector.into());
+            let region = VkBufferImageCopy2::packed(
+                0,
+                VkImageSubresourceLayers::single(VK_IMAGE_ASPECT_COLOR_BIT, 0, 0),
+                [SIZE[0], SIZE[1], 1],
+            );
+            ctx.submit_one_shot(ctx.graphics_queue(), |cmd| {
+                barrier(
+                    ctx,
+                    cmd,
+                    &[image_barrier(
+                        vectors.image,
+                        COLOUR,
+                        VK_IMAGE_LAYOUT_UNDEFINED,
+                        VK_IMAGE_LAYOUT_GENERAL,
+                    )],
+                );
+                unsafe {
+                    ctx.buffer_to_image(
+                        cmd,
+                        texels.buffer,
+                        (vectors.image, VK_IMAGE_LAYOUT_GENERAL),
+                        &[region],
+                    )
+                };
+                barrier(ctx, cmd, &[]);
+                Ok(())
+            })
+            .unwrap();
+            TitleMotion {
+                image: Arc::new(vectors),
+                scale: [1.0 / SIZE[0] as f32, 1.0 / SIZE[1] as f32],
+                reset: false,
+                ready: (VK_NULL_HANDLE, 0),
+            }
+        };
+        runtime.pause();
+        let mut last: Option<Vec<i32>> = None;
+        let mut total = 0.0;
+        for frame in 1..=FRAMES {
+            let from = (frame * STEP) as usize * 4;
+            let source: Vec<u8> = world
+                .chunks_exact(wide as usize * 4)
+                .flat_map(|row| &row[from..][..SIZE[0] as usize * 4])
+                .copied()
+                .collect();
+            unsafe { std::ptr::copy_nonoverlapping(source.as_ptr(), upload.mapped, bytes) };
+            through(ctx, &picture, &upload, &out, |cmd| {
+                runtime
+                    .record(cmd, picture.image, frame.into(), Some(&motion))
+                    .unwrap();
+            });
+            let result = unsafe { std::slice::from_raw_parts(out.mapped, bytes) };
+            let change: Vec<i32> = result
+                .iter()
+                .zip(&source)
+                .map(|(a, b)| i32::from(*a) - i32::from(*b))
+                .collect();
+            if let Some(last) = &last
+                && frame > 3
+            {
+                let row = SIZE[0] as usize * 4;
+                let moved = STEP as usize * 4;
+                let apart: i64 = change
+                    .chunks_exact(row)
+                    .zip(last.chunks_exact(row))
+                    .flat_map(|(now, before)| now.iter().zip(&before[moved..]))
+                    .map(|(a, b)| i64::from((a - b).abs()))
+                    .sum();
+                total += apart as f64 / bytes as f64;
+            }
+            last = Some(change);
+        }
+        total
+    };
+    // Vectors point to where a pixel was: STEP to the right. In half floats.
+    let (right, reversed) = (unsteadiness(0x4800), unsteadiness(0xC800));
+    assert!(right < 0.8 * reversed, "right {right}, reversed {reversed}");
 }

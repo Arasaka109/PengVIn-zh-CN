@@ -390,10 +390,12 @@ pub(super) fn hash(automatic: bool) -> Option<blake3::Hash> {
 }
 
 impl Module {
-    pub(super) fn sm120(&self) -> Option<(&'static str, &'static [u8], &'static [LiteralSamplerSlot])> {
-        let data: &[u8] = match self.shader.name {
-            "final_gather_nvidia" => include_bytes!(concat!(env!("OUT_DIR"), "/gather.sm120")),
-            "final_gather_transmission_nvidia" => include_bytes!(concat!(env!("OUT_DIR"), "/transmission.sm120")),
+    pub(super) fn assembled(&self, sm: u32) -> Option<(&'static str, &'static [u8], &'static [LiteralSamplerSlot])> {
+        let data: &[u8] = match (self.shader.name, sm) {
+            ("final_gather_nvidia", 89) => include_bytes!(concat!(env!("OUT_DIR"), "/gather.sm89")),
+            ("final_gather_nvidia", 120) => include_bytes!(concat!(env!("OUT_DIR"), "/gather.sm120")),
+            ("final_gather_transmission_nvidia", 89) => include_bytes!(concat!(env!("OUT_DIR"), "/transmission.sm89")),
+            ("final_gather_transmission_nvidia", 120) => include_bytes!(concat!(env!("OUT_DIR"), "/transmission.sm120")),
             _ => return None,
         };
         Some((self.shader.name, data, self.variant.samplers))

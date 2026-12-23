@@ -495,7 +495,7 @@ impl Driver {
                 }
                 *player = me;
                 let ready = opening
-                    .ready(waiting_for(n, me), since.elapsed().as_millis())
+                    .ready(waiting_for(n, me), super::title_shaders(), since.elapsed().as_millis())
                     .map_err(RouteError)?;
                 *ticks = if ready { *ticks + 1 } else { 0 };
                 if *ticks < READY_TICKS {

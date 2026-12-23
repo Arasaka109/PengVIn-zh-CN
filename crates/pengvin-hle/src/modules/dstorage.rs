@@ -143,7 +143,7 @@ extern "win64" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out:
     }
     let kept = name.clone();
     tracing::info!(path = %name, iid = iid_text(iid), "dstorage: file opened");
-    let Some((file, claims)) = pengvin_win32::fs::take_std_file_claimed(handle) else {
+    let Some((file, claims, shown)) = pengvin_win32::fs::take_std_file_claimed(handle) else {
         return E_INVALIDARG;
     };
     let files = Files::new(file);
@@ -157,6 +157,7 @@ extern "win64" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out:
             id: std::sync::OnceLock::new(),
             claims,
             fault_told: AtomicBool::new(false),
+            shown,
         },
     );
     OPENED_FILES
@@ -289,17 +290,25 @@ struct File {
     /// file's last reference, which a request holds until it has run.
     claims: Option<Arc<file_hooks::Claims>>,
     fault_told: AtomicBool,
+    /// True when this file came from a mod's `file_overlay` layer rather than the title's own disk.
+    shown: bool,
 }
 
 impl File {
     fn tell(&self, fault: FileFault) {
-        if self.claims.is_some() || HAS_MOD_OVERRIDES.load(Ordering::Acquire) {
+        if let Some(tell) = ON_FILE_FAULT.get() {
+            self.tell_with(fault, HAS_MOD_OVERRIDES.load(Ordering::Acquire), |name, fault| {
+                tell(name, fault);
+            });
+        }
+    }
+
+    fn tell_with(&self, fault: FileFault, mod_overrides: bool, report: impl FnOnce(&str, FileFault)) {
+        if self.shown || self.claims.is_some() || mod_overrides {
             return;
         }
-        if let Some(tell) = ON_FILE_FAULT.get()
-            && !self.fault_told.swap(true, Ordering::Relaxed)
-        {
-            tell(self.raw_path.rsplit(['\\', '/']).next().unwrap_or(&self.raw_path), fault);
+        if !self.fault_told.swap(true, Ordering::Relaxed) {
+            report(self.raw_path.rsplit(['\\', '/']).next().unwrap_or(&self.raw_path), fault);
         }
     }
 }
@@ -1624,7 +1633,7 @@ fn file_id(request: &Request) -> Option<&store::FileId> {
     // SAFETY: a file object we created; the request holds a reference, and the object lives
     // until the title releases it, after its requests complete.
     let file: &File = unsafe { &(*request.source.cast::<Instance<File>>()).state };
-    file.id.get_or_init(|| store::FileId::of(&file.raw_path, &file.files.first)).as_ref()
+    file.id.get_or_init(|| store::FileId::of(&file.raw_path, &file.files.first, file.shown)).as_ref()
 }
 
 fn with_payload<T>(
@@ -3278,6 +3287,53 @@ mod tests {
         clear_mod_overrides();
         assert_eq!(read(0, 8), disk_bytes[..8]);
         assert_eq!(std::fs::read(&file_path).unwrap(), disk_bytes);
+    }
+
+    #[test]
+    fn a_file_a_mod_shows_is_opened_and_read_in_place_of_the_titles() {
+        use pengvin_win32::file_overlay::{self, Layer};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (title, shown) = (dir.path().join("title"), dir.path().join("mod"));
+        std::fs::create_dir_all(title.join("pack")).unwrap();
+        std::fs::create_dir_all(shown.join("pack/added")).unwrap();
+        std::fs::write(title.join("common.rpf"), [1u8; 16]).unwrap();
+        // Past the end of the title's own file.
+        std::fs::write(shown.join("common.rpf"), (0..64).collect::<Vec<u8>>()).unwrap();
+        std::fs::write(shown.join("pack/added/new.rpf"), [7u8; 48]).unwrap();
+        let read = |file: *mut c_void| {
+            let mut out = [0u8; 8];
+            let (queue, array) = (new_queue(0), status_array(1));
+            enqueue(queue, &request(0, out.as_mut_ptr().cast(), 8, file, 40, 8));
+            enqueue_status(queue, array, 0);
+            void(queue, 0x30);
+            let status = wait(array, 0);
+            void(queue, 0x40);
+            (status, out)
+        };
+
+        let handle = file_overlay::add(Layer::read(&title, "", &shown).unwrap(), "mod").unwrap();
+        let replaced = open(&title.join("Common.rpf"));
+        let added = open(&title.join("pack/Added/NEW.rpf"));
+        assert!(file_overlay::remove(handle));
+        let own = open(&title.join("common.rpf"));
+
+        // The files stay open when the mod's are no longer shown.
+        assert_eq!(read(replaced), (S_OK, [40, 41, 42, 43, 44, 45, 46, 47]));
+        assert_eq!(read(added), (S_OK, [7; 8]));
+        assert_ne!(read(own).0, S_OK, "the title's own file ends before");
+
+        // A broken overlaid file must not tell the player their own title file is damaged.
+        let mut faults = Vec::new();
+        // SAFETY: `replaced` and `own` are live `Instance<File>` objects opened above.
+        unsafe { &*replaced.cast::<Instance<File>>() }
+            .state
+            .tell_with(FileFault::Damaged, false, |name, fault| faults.push((name.to_owned(), fault)));
+        assert!(faults.is_empty(), "overlaid files stay silent on fault: {faults:?}");
+        unsafe { &*own.cast::<Instance<File>>() }
+            .state
+            .tell_with(FileFault::Damaged, false, |name, fault| faults.push((name.to_owned(), fault)));
+        assert_eq!(faults, vec![("common.rpf".to_owned(), FileFault::Damaged)]);
     }
 
     /// Requests of a file a watcher claimed. The registry is shared with the tests running at

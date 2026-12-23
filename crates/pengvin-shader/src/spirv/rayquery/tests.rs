@@ -1860,6 +1860,41 @@ fn a_texture_loaded_for_a_callback_keeps_the_cards_words_on_gfx12() {
     }
 }
 
+/// The sun's alpha test takes its textures from the heap itself, so no scalar load says their words are the card's.
+#[test]
+fn the_suns_alpha_test_keeps_the_cards_words_of_its_textures_on_gfx12() {
+    let mut a = walk_inputs(&[32, 90, 91]);
+    for (dst, at) in [(40, 0xb0), (42, 0xc0)] {
+        a.push(0xF424_0000 | dst << 6); // s_buffer_load_dwordx2 s[dst:dst+1], s[0:3], at
+        a.push(0xFA00_0000 | at);
+    }
+    for (row, span, lerp) in [(40, 92, 93), (42, 94, 95)] {
+        a.vop3(0x104, span, 0, row, row + 1, 0, 0);
+        a.vop3(0x141, lerp, 0, vreg(90), vreg(span), row + 1, 0);
+    }
+    a.vop2(0x04, 96, vreg(95), 93, None);
+    a.vop2(0x2B, 93, vreg(96), 91, None);
+    for has_code in [true, true, false] {
+        let accept = if has_code { Accept::Callback { wave64: false, body: commit_above_0_3 } } else { Accept::Closest };
+        walk(&mut a, 2, 6, [24, 25], accept);
+        a.global_store(0x1C, 1, 24, 0, 32);
+    }
+    a.sopp(0x01, 0);
+    let mut options = structures_compute_options();
+    options.target.gfx = HostGfx::Gfx12;
+    let compiled = |sun_alpha| {
+        let options = ShaderOptions { sun_alpha, strip_custom_ext_for_validation: true, ..options.clone() };
+        translate_gfx10_to_spirv(&a.bytes(), &options).expect("translate").words
+    };
+
+    let tested = compiled(true);
+
+    spirv_val(&tested).expect("spirv-val");
+    assert_ne!(tested, compiled(false), "the walks take the alpha test");
+    // The mask of the base level's low bits, which only a conversion from the console's words needs.
+    assert!(!spirv_ops(&tested).any(|(op, args)| op == OP_CONSTANT && args.get(2) == Some(&0xF000)));
+}
+
 #[test]
 fn a_sun_trace_is_only_whole_triples_whose_far_walk_alone_has_no_triangle_code() {
     use crate::spirv::sun_alpha::SunWalk::{Continuation, Near};

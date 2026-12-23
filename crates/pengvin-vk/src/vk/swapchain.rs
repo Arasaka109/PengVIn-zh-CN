@@ -301,6 +301,7 @@ struct FrameSlot {
     query: Option<Arc<CompositionQuery>>,
     pending: Option<Vec<Arc<NativeImage>>>,
     depth: Option<Arc<super::compose::Grid>>,
+    motion: Option<Arc<super::dlssg::OwnImage>>,
 }
 
 impl FrameSlot {
@@ -312,6 +313,7 @@ impl FrameSlot {
             query: None,
             pending: None,
             depth: None,
+            motion: None,
         })
     }
 
@@ -329,6 +331,7 @@ impl FrameSlot {
             crate::light::Counter::Fence.since(wait);
             self.pending = None;
             self.depth = None;
+            self.motion = None;
         }
         Ok(true)
     }
@@ -1410,6 +1413,8 @@ impl SwapchainPresenter {
                 None
             }
         });
+        let motion = neural.as_ref().and_then(|_| super::dlssg::take_motion(title_frame))
+            .filter(|_| planes.first().is_some_and(|base| super::compose::fills(base, self.extent)));
         let (over, standalone) = if generating { (split, None) } else { (None, split) };
         let warped = active.warp.as_mut().and_then(|warp| {
             if !allow_dlssg || neural.is_some() || over.is_some() || !super::dlssg::warp_enabled() {
@@ -1488,7 +1493,7 @@ impl SwapchainPresenter {
                 };
                 composer.record_scene(cmd, planes, target, view, picture.extent, layout);
                 if let Some(session) = neural {
-                    session.record(cmd, target, title_frame);
+                    session.record(cmd, target, title_frame, motion.as_ref());
                     if direct.is_some() {
                         use super::dlssg::{barrier, image_barrier, COLOUR};
                         barrier(self.ctx, cmd, &[image_barrier(target, COLOUR, layout, VK_IMAGE_LAYOUT_GENERAL)]);
@@ -1506,7 +1511,7 @@ impl SwapchainPresenter {
                 }
             } else if let (Some(session), Some(split)) = (neural, standalone) {
                 composer.record_scene(cmd, planes, picture.image, image.view, picture.extent, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
-                session.record(cmd, picture.image, title_frame);
+                session.record(cmd, picture.image, title_frame, motion.as_ref());
                 composer.record_over_scene(cmd, (picture.image, image.view), picture.extent, &split, overlays)
             } else {
                 composer.record_with_overlays(
@@ -1635,6 +1640,10 @@ impl SwapchainPresenter {
         if let Some(warp) = &active.warp && let Some((producer, value)) = warp.ready() {
             batch.waits.push(VkSemaphoreSubmitInfo::point(producer, value));
             self.frames[slot].depth = warp.depth();
+        }
+        if let Some(motion) = motion {
+            batch.waits.push(VkSemaphoreSubmitInfo::point(motion.ready.0, motion.ready.1));
+            self.frames[slot].motion = Some(motion.image);
         }
         let mut generated = Vec::new();
         let mut batch_done = None;

@@ -3,8 +3,10 @@
 #define __declspec(x)
 #include "denoisers/include/ffx_denoiser.h"
 #undef __declspec
-#include "prepare.h"
-#include "compose.h"
+#include "halved.h"
+#include "enlarge.h"
+#include "panes.h"
+#include "unveil.h"
 #include "rays.h"
 #include "water.h"
 #include "glass.h"
@@ -36,8 +38,11 @@ struct Frame {
     u64 exposure;
     VkImageView glare;
     u64 weight;
+    // What bringing half size reflections to full size reads besides: the depth, and the title's own light. For indirect
+    // light the last is that in thin surfaces, if the title has it.
+    VkImageView sceneDepth, title;
 };
-static_assert(sizeof(Api) == 32 && sizeof(Frame) == 304);
+static_assert(sizeof(Api) == 32 && sizeof(Frame) == 320);
 static_assert(offsetof(Frame, output) == 64);
 static_assert(offsetof(Frame, view) == 72);
 static_assert(offsetof(Frame, projection) == 136);
@@ -48,6 +53,7 @@ static_assert(offsetof(Frame, reset) == 268);
 static_assert(offsetof(Frame, pattern) == 272);
 static_assert(offsetof(Frame, exposure) == 280);
 static_assert(offsetof(Frame, glare) == 288);
+static_assert(offsetof(Frame, sceneDepth) == 304);
 
 struct Geometry {
     float projection[4], previousX[4], previousY[4], previousZ[4], right[4], up[4], forward[4];
@@ -77,22 +83,26 @@ struct Traced {
 };
 static_assert(sizeof(Traced) == 128);
 
-enum class Signal : u32 { Reflections, Diffuse, Shadows, Rays, Water, Glass };
+enum class Signal : u32 { Reflections, Diffuse, Shadows, Rays, Water, Glass, Panes };
 
 struct Context {
     Signal signal;
+    // The rays of opaque surfaces, one for each pixel or one for four.
+    bool opaque() const { return signal == Signal::Rays || signal == Signal::Reflections; }
+    static bool sparse(Signal signal) { return signal >= Signal::Rays || signal == Signal::Reflections; }
+    bool half() const { return signal == Signal::Reflections || signal == Signal::Panes; }
     Device device;
     Api api;
     ffxContext context{};
     FfxApiDimensions2D full, size;
     Pipeline prepare, compose, mark, spread, list;
-    Resource *depths[2]{}, *lights[2]{}, *depth{}, *motion{}, *normals{}, *albedo{}, *noisy{}, *filtered{}, *facings[2]{}, *squares{};
+    Resource *depths[2]{}, *lights[2]{}, *pictures[2]{}, *depth{}, *motion{}, *normals{}, *albedo{}, *noisy{}, *filtered{}, *facings[2]{}, *squares{}, *lit{};
     u32 index{}, stride, rows;
 
     Context(VkPhysicalDevice gpu, VkDevice vk, Api api, u32 width, u32 height, Signal signal, bool matrices, const Context *sibling)
         : signal(signal),
-          device(gpu, vk, matrices, signal >= Signal::Rays,
-                 sibling && signal >= Signal::Rays && sibling->signal >= Signal::Rays && sibling->device.matrices == matrices &&
+          device(gpu, vk, matrices, sparse(signal),
+                 sibling && sparse(signal) && sparse(sibling->signal) && sibling->device.matrices == matrices &&
                          sibling->size.width == width && sibling->size.height == height
                      ? sibling->device.pool
                      : std::make_shared<Pool>()),
@@ -127,30 +137,45 @@ struct Context {
             prepare.bindings.push_back({i < 7 || i == 12 ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE});
         compose.bindings.resize(diffuse ? 3 : shadows ? 4 : 5, {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE});
         compose.bindings.push_back({VK_DESCRIPTOR_TYPE_STORAGE_IMAGE});
+        if (diffuse) {
+            for (auto type : {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE})
+                compose.bindings.push_back({type});
+            lit = image(57);
+            for (auto &picture : pictures) picture = device.allocate({3, 0, full.width, full.height, 1, 1, 54, 1, 0, 0, 4});
+        }
         if (sparse) {
             device.mask = device.allocate({1, 0, u64(listed() + listWords()) * sizeof(u32), 1, 1, 1, 0, 1, 0, 0, 4});
             prepare.bindings.push_back({VK_DESCRIPTOR_TYPE_STORAGE_BUFFER});
             prepare.bindings.push_back({VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE});
             for (auto type : {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE})
                 compose.bindings.push_back({type});
-            if (signal == Signal::Rays)
-                for (auto &light : lights) light = image(10);
+            if (opaque() || half())
+                // What is kept for the next frame is not shared.
+                for (auto &light : lights) light = device.allocate({3, 0, size.width, size.height, 1, 1, 10, 1, 0, 0, 4});
             compose.bindings.push_back({VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE});
-            compose.bindings.push_back({VK_DESCRIPTOR_TYPE_STORAGE_BUFFER});
+            compose.bindings.push_back({signal == Signal::Reflections ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER});
             prepare.bindings.push_back({VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE});
             for (u32 i = 0; i < 6; ++i) prepare.bindings.push_back({i != 4 ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER});
+            if (half()) {
+                for (auto &picture : pictures) picture = device.allocate({3, 0, 2 * size.width, 2 * size.height, 1, 1, 10, 1, 0, 0, 4});
+                for (u32 i = 0; i < 2; ++i) compose.bindings.push_back({VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE});
+                if (signal == Signal::Reflections) {
+                    compose.bindings.push_back({VK_DESCRIPTOR_TYPE_STORAGE_BUFFER});
+                    compose.bindings.push_back({VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE});
+                }
+                for (auto type : {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE}) prepare.bindings.push_back({type});
+            }
             mark.bindings = {{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER}};
             spread.bindings = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER}};
             mark.init(mark_spv, sizeof(mark_spv), 0, 2 * sizeof(u32));
             spread.init(spread_spv, sizeof(spread_spv), 0, 7 * sizeof(u32));
             list.bindings = spread.bindings;
             list.init(list_spv, sizeof(list_spv), 0, sizeof(Listing));
-        } else if (shadows) {
+        } else if (shadows || diffuse) {
             for (auto &light : lights) light = device.allocate({3, 0, size.width, size.height, 1, 1, 10, 1, 0, 0, 4});
             prepare.bindings.push_back({VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE});
             prepare.bindings.push_back({VK_DESCRIPTOR_TYPE_STORAGE_IMAGE});
-        } else if (signal == Signal::Reflections) {
-            prepare.bindings.push_back({VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE});
+            if (diffuse) prepare.bindings.push_back({VK_DESCRIPTOR_TYPE_STORAGE_IMAGE});
         }
         if (diffuse) {
             prepare.init(diffuse_spv, sizeof(diffuse_spv), 0, sizeof(Geometry));
@@ -162,11 +187,13 @@ struct Context {
             const auto build = [&](const auto &code) { prepare.init(code, sizeof(code), 0, sizeof(Geometry)); };
             if (signal == Signal::Water) build(water_spv);
             else if (signal == Signal::Glass) build(glass_spv);
+            // They hold much for each pixel: with half as many a wave, more waves fit.
+            else if (signal == Signal::Reflections) prepare.init(halved_spv, sizeof(halved_spv), 32, sizeof(Traced));
+            else if (signal == Signal::Panes) prepare.init(panes_spv, sizeof(panes_spv), 32, sizeof(Traced));
             else prepare.init(rays_spv, sizeof(rays_spv), 0, sizeof(Traced));
-            compose.init(reflection_spv, sizeof(reflection_spv), 0, sizeof(Compose));
-        } else {
-            prepare.init(prepare_spv, sizeof(prepare_spv), 0, sizeof(Geometry));
-            compose.init(compose_spv, sizeof(compose_spv), 0);
+            if (signal == Signal::Reflections) compose.init(enlarge_spv, sizeof(enlarge_spv), 32, sizeof(Traced));
+            else if (signal == Signal::Panes) compose.init(unveil_spv, sizeof(unveil_spv), 32, sizeof(Traced));
+            else compose.init(reflection_spv, sizeof(reflection_spv), 0, sizeof(Compose));
         }
         Backend backend{{2, nullptr}, &device};
         ffxCreateContextDescDenoiser desc{{FFX_API_CREATE_CONTEXT_DESC_TYPE_DENOISER, &backend.header},
@@ -204,7 +231,7 @@ struct Context {
     static constexpr u32 SIZES = 3 * 384;
     u32 sizes() const { return maskWords(SECTIONS + 3) + 2 * COUNTS; }
     u32 listed() const { return sizes() + SIZES; }
-    u32 listWords() const { return ((size.width + 7) / 8) * rows * (signal == Signal::Rays ? 18 : 4); }
+    u32 listWords() const { return ((size.width + 7) / 8) * rows * (opaque() ? 18 : 4); }
     u32 maskWords(u32 sections) const { return stride * (1 + rows * sections); }
     Cells cells(const Dispatch &job, u32 section) const {
         const auto over = [](u32 value, u32 step) { return (value + step - 1) / step; };
@@ -391,9 +418,9 @@ struct Context {
                 const u32 map = job.layer ? job.layer->map : 0;
                 const bool gathered = map == 83 || map == 84;
                 last |= map == 85;
-                job.cells = cells(job, signal != Signal::Rays ? NETWORK : gathered ? GATHERED : last ? LAST : NETWORK);
+                job.cells = cells(job, !opaque() ? NETWORK : gathered ? GATHERED : last ? LAST : NETWORK);
             }
-            if (signal == Signal::Rays) chain(commands);
+            if (opaque()) chain(commands);
             enlist(commands);
         }
         pair(commands);
@@ -437,7 +464,7 @@ struct Context {
         all.bind(cmd, device.push, spread);
         // The network needs some 96 pixels around a pixel, and with less leaves blocks and haze on a floor. Water and
         // glass are often scattered over the whole picture, where that much would double what they cost.
-        const std::array<u32, SECTIONS> reaches = signal == Signal::Rays ? std::array<u32, SECTIONS>{6, 2, 24} : std::array<u32, SECTIONS>{2};
+        const std::array<u32, SECTIONS> reaches = opaque() ? std::array<u32, SECTIONS>{6, 2, 24} : std::array<u32, SECTIONS>{2};
         const auto spreads = [&](u32 reach, u32 section, u32 groups) {
             const u32 shape[] = {stride, rows, reach, maskWords(section), maskWords(SECTIONS), counts, COUNTS};
             vkCmdPushConstants(cmd, spread.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(shape), shape);
@@ -467,23 +494,28 @@ struct Context {
             guides.images[at++] = {nullptr, r->view, VK_IMAGE_LAYOUT_GENERAL};
         guides.images[at++] = {nullptr, depths[!now]->view, VK_IMAGE_LAYOUT_GENERAL};
         if (device.sparse) guides.buffers[at++] = {device.mask->buffer, 0, VK_WHOLE_SIZE};
-        guides.images[at] = {nullptr, shadows ? lights[!now]->view : frame.inputs[7], VK_IMAGE_LAYOUT_GENERAL};
-        if (shadows) guides.images[++at] = {nullptr, lights[now]->view, VK_IMAGE_LAYOUT_GENERAL};
+        const bool kept = shadows || signal == Signal::Diffuse;
+        guides.images[at] = {nullptr, kept ? lights[!now]->view : frame.inputs[7], VK_IMAGE_LAYOUT_GENERAL};
+        if (kept) guides.images[++at] = {nullptr, lights[now]->view, VK_IMAGE_LAYOUT_GENERAL};
+        if (lit) guides.images[++at] = {nullptr, lit->view, VK_IMAGE_LAYOUT_GENERAL};
         if (device.sparse) {
             guides.images[++at] = {nullptr, frame.glare, VK_IMAGE_LAYOUT_GENERAL};
             for (u32 i = 0; i < 4; ++i) guides.images[++at] = {nullptr, commands.first->resources[i]->view, VK_IMAGE_LAYOUT_GENERAL};
             guides.buffers[++at] = {commands.first->resources[4]->buffer, 0, VK_WHOLE_SIZE};
             guides.images[++at] = {nullptr, squares->view, VK_IMAGE_LAYOUT_GENERAL};
+            if (half())
+                for (auto view : {lights[!now]->view, lights[now]->view, frame.title}) guides.images[++at] = {nullptr, view, VK_IMAGE_LAYOUT_GENERAL};
         }
         guides.bind(cmd, device.push, prepare);
         Traced traced{Geometry(frame), frame.exposure};
-        if (signal == Signal::Rays) {
+        if (opaque() || half()) {
             std::memcpy(&traced.geometry.right[3], &frame.weight, sizeof(u32));
             std::memcpy(&traced.geometry.up[3], reinterpret_cast<const char *>(&frame.weight) + sizeof(u32), sizeof(u32));
         }
         const Geometry &geometry = traced.geometry;
         const bool diffuse = signal == Signal::Diffuse;
-        vkCmdPushConstants(cmd, prepare.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, signal == Signal::Rays ? sizeof(traced) : sizeof(geometry), &traced);
+        if (diffuse) traced.geometry.right[3] = frame.title ? 1.0f : 0.0f;
+        vkCmdPushConstants(cmd, prepare.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, opaque() || half() ? sizeof(traced) : sizeof(geometry), &traced);
         vkCmdDispatch(cmd, (size.width + 7) / 8, (size.height + 7) / 8, 1);
         commands.record(cmd, device.push, device.sampler, device.sparse ? device.mask->buffer : VK_NULL_HANDLE,
                         maskWords(SECTIONS + 3) + COUNTS);
@@ -498,30 +530,42 @@ struct Context {
             show(normals->view);
             show(depth->view);
             show(frame.inputs[0]);
-            show(frame.inputs[signal == Signal::Rays ? 6 : 4]);
-        } else if (shadows) {
+            show(half() ? pictures[!now]->view : frame.inputs[opaque() ? 6 : 4]);
+        } else {
             show(lights[now]->view);
             show(depth->view);
             show(noisy->view);
-        } else {
-            show(noisy->view);
-            show(normals->view);
-            show(frame.inputs[6]);
-            show(depth->view);
         }
         show(frame.output);
+        if (diffuse) {
+            show(frame.title ? frame.title : noisy->view);
+            show(lights[now]->view);
+            show(pictures[!now]->view);
+            show(pictures[now]->view);
+            show(frame.inputs[3]);
+            show(lit->view);
+        }
         if (device.sparse) {
             const bool kept = signal == Signal::Rays;
-            show((kept ? lights[!now] : motion)->view);
-            show((kept ? lights[now] : motion)->view);
-            show(motion->view);
-            show(depths[!now]->view);
+            show(half() ? frame.inputs[7] : (kept ? lights[!now] : motion)->view);
+            show((half() ? pictures[now] : kept ? lights[now] : motion)->view);
+            show(half() ? frame.sceneDepth : motion->view);
+            show((half() ? noisy : depths[!now])->view);
             show(frame.glare);
-            result.buffers[at++] = {device.mask->buffer, 0, VK_WHOLE_SIZE};
+            if (signal == Signal::Reflections) show(frame.inputs[2]);
+            else result.buffers[at++] = {device.mask->buffer, 0, VK_WHOLE_SIZE};
+            if (half())
+                for (auto view : {signal == Signal::Panes ? frame.inputs[5] : frame.title, frame.inputs[3]}) show(view);
+            if (signal == Signal::Reflections) {
+                result.buffers[at++] = {device.mask->buffer, 0, VK_WHOLE_SIZE};
+                show(motion->view);
+            }
         }
         result.bind(cmd, device.push, compose);
-        if (device.sparse) {
-            const Compose constants{frame.exposure, frame.weight, signal != Signal::Rays, 0};
+        if (half()) {
+            vkCmdPushConstants(cmd, compose.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(traced), &traced);
+        } else if (device.sparse) {
+            const Compose constants{frame.exposure, frame.weight, !opaque(), 0};
             vkCmdPushConstants(cmd, compose.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(constants), &constants);
         } else if (diffuse)
             vkCmdPushConstants(cmd, compose.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(geometry), &geometry);
@@ -549,7 +593,7 @@ extern "C" const char *rr_create(VkPhysicalDevice gpu, VkDevice vk, const Api *a
                                  Signal signal, u32 matrices, const Context *sibling, Context **out) {
     if (out) *out = nullptr;
     if (!gpu || !vk || !api || !api->create || !api->destroy || !api->dispatch || !api->configure || !width || !height || !out ||
-        signal > Signal::Glass)
+        signal > Signal::Panes)
         return "Invalid denoiser context parameters";
     return run([&] {
         auto ctx = std::make_unique<Context>(gpu, vk, *api, width, height, signal, matrices != 0, sibling);
@@ -560,7 +604,8 @@ extern "C" const char *rr_create(VkPhysicalDevice gpu, VkDevice vk, const Api *a
 extern "C" const char *rr_plan(Context *ctx, const Frame *frame, u32 *count) {
     if (count) *count = 0;
     if (!ctx || !frame || !frame->output || !count || frame->pattern > (ctx->signal == Signal::Shadows ? 3u : 1u) ||
-        (ctx->device.sparse && !frame->exposure))
+        (ctx->device.sparse && !frame->exposure) ||
+        (ctx->half() && !(frame->sceneDepth && frame->title)))
         return "Missing denoiser frame";
     for (auto view : frame->inputs)
         if (!view) return "Missing denoiser input";

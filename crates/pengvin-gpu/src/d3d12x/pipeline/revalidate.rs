@@ -11,7 +11,7 @@ pub(in crate::d3d12x) fn revalidate_compute(
     let input = recipe.input(vk);
     if let Program::Native(module) = &recipe.program {
         if !scan.live_only && recipe.options.target.nvk_ir && !recipe.options.dispatch_grid
-            && objects::sm120_stage(vk, &input, module).is_some()
+            && objects::assembled_stage(vk, &input, module).is_some()
         {
             scan.imported += 1;
             return true;

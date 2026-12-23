@@ -10,10 +10,11 @@ use super::{
 use crate::{
     graphics_ui,
     run::driver,
-    settings::{self, FrameGeneration},
+    settings::{self, FrameGeneration, Settings},
 };
 use model::{Candidate, Goal, Machine, Reading, Search, Setup};
 use pengvin_game::resolution::{self, Fsr4Preset, Output, Upscaler};
+use pengvin_gpu::vk::context::Adapter;
 use pengvin_gui::{GraphicsChange, Optimizer, SetupChoice, TrialResult, slint::ComponentHandle};
 pub(super) use testing::Outcome;
 
@@ -106,16 +107,20 @@ fn generation_label(settings: &settings::Settings, generation: FrameGeneration) 
     }
 }
 
+/// The driver a trial on `gpu` runs with. Trials pin the selected card even when the profile would use another one.
+fn driver_for(gpu: &Adapter, settings: &Settings) -> (Settings, driver::Driver) {
+    let mut settings = settings.clone();
+    settings.driver.gpu = Some(pengvin_gpu::settings::Card {
+        vendor: gpu.vendor,
+        device: gpu.device,
+    });
+    let driver = driver::Driver::choose(&settings, &driver::gpus());
+    (settings, driver)
+}
+
 impl Dialog {
     fn missing_driver(&self) -> Option<&'static str> {
-        // Trials pin the selected card even when the profile would use another one.
-        let gpu = &self.machine.gpu;
-        let mut settings = self.source.settings.clone();
-        settings.driver.gpu = Some(pengvin_gpu::settings::Card {
-            vendor: gpu.vendor,
-            device: gpu.device,
-        });
-        let driver = driver::Driver::choose(&settings, &driver::gpus());
+        let (settings, driver) = driver_for(&self.machine.gpu, &self.source.settings);
         view::missing_driver(&settings, &driver)
     }
 
@@ -352,8 +357,9 @@ impl Dialog {
                 "rendered"
             };
             let quality = c.texture_label();
+            let about = if self.machine.rough() { "Roughly" } else { "Estimated" };
             ui.set_estimate(s(format!(
-                "Estimated {estimate:.0} {kind} FPS  ·  {x} × {y} internal  ·  {quality} textures"
+                "{about} {estimate:.0} {kind} FPS  ·  {x} × {y} internal  ·  {quality} textures"
             )));
         }
         ui.set_results(view::model(results));
@@ -398,6 +404,8 @@ impl Dialog {
                 .is_some_and(|fps| review.search.estimate(c) < fps)
         {
             "The estimated frame rate falls short of your target.".to_owned()
+        } else if best.is_none() && review.verified.is_none() && self.machine.rough() {
+            "Estimates for NVIDIA cards are rough. Run a test for a better suggestion.".to_owned()
         } else {
             String::new()
         };
@@ -474,7 +482,8 @@ impl App {
             .filter(|&(w, h)| w > 0 && h > 0)
             .or_else(resolution::automatic_output)
             .unwrap_or_else(resolution::default_output);
-        let machine = Machine::detect(gpu, monitor, &source.settings);
+        let (settings, driver) = driver_for(&gpu, &source.settings);
+        let machine = Machine::detect(gpu, driver.label(&settings), monitor, &source.settings);
         let setup = Setup::from_settings(&source.settings);
         let mut outputs = machine.outputs();
         if let Some(current) = setup.output
