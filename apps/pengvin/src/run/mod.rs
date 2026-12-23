@@ -650,6 +650,13 @@ fn played(
         matches!(message, Message::StartupError { step: pengvin_core::diagnostics::StartupStep::Display })
     }) {
         Some(record::Cause::Display(plan.settings.display.window_system))
+    } else if matches!(outcome, Outcome::Failed | Outcome::Killed)
+        && let Some((file, fault)) = ran.said.iter().rev().find_map(|message| match message {
+            Message::FileFault { file, fault } => Some((file.clone(), *fault)),
+            _ => None,
+        })
+    {
+        Some(record::Cause::TitleFile { file, fault })
     } else {
         record::cause(outcome, &kernel_report, &lost_why, rebar_off)
     };

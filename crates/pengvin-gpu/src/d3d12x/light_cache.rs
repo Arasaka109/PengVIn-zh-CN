@@ -77,7 +77,6 @@ struct Frame {
     counters: u64,
     now: u32,
     rays: u32,
-    object_count: u32,
     bin_count: u32,
     slot_mask: u32,
     region_mask: u32,
@@ -351,6 +350,10 @@ fn buffer(table: u32, slot: u32, stride: u32) -> Option<(u64, u32)> {
     Some((mapped(address, u64::from(count) * u64::from(stride))?, count))
 }
 
+fn packed((address, count): (u64, u32)) -> Option<u64> {
+    (address >> 48 == 0 && count != 0).then(|| address | u64::from(count.min(0xffff)) << 48)
+}
+
 fn constants(table: u32, slot: u32, bytes: u64) -> Option<u64> {
     mapped(descriptor(table, slot)?.0, bytes)
 }
@@ -542,14 +545,13 @@ fn learnt(vk: &VkBackend, cmd: VkCommandBuffer, global: u32, pass: u32) -> Optio
     let cache = Cache::get(vk)?;
     let regions = REGION.shader(vk)?;
     (buffer(global, 7, 4)?.0 == requests).then_some(())?;
-    let (objects, object_count) = buffer(pass, 7, 64)?;
+    let objects = packed(buffer(pass, 7, 64)?)?;
     let (radiance, count) = buffer(pass, 4, 4)?;
     (count >= rays).then_some(())?;
     unsafe {
         (&raw mut (*cache.block(slot)).radiance).write_volatile(radiance);
         for block in [Some(slot), mirrored].into_iter().flatten().map(|slot| cache.block(slot)) {
             (&raw mut (*block).objects).write_volatile(objects);
-            (&raw mut (*block).object_count).write_volatile(object_count);
         }
     }
     let push = cache.push(slot);

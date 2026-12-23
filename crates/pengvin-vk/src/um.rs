@@ -657,8 +657,9 @@ pub fn disown(at: usize) {
 }
 
 /// The least of the card's own memory the CPU must reach (resizable BAR) for title memory to live on the card.
-/// The launcher warns below it too, so the two agree on what "resizable BAR off" means.
-pub const CARD_REACH_MIN: u64 = 4 << 30;
+/// The launcher warns below it too, so the two agree on what "resizable BAR off" means. Under 4 GiB because a 4 GB
+/// card reached in full reports less: 4080 MiB on an RX 6400.
+pub const CARD_REACH_MIN: u64 = 3840 << 20;
 
 static CARD_UNREACHED: AtomicBool = AtomicBool::new(false);
 
@@ -844,6 +845,11 @@ fn initialized() -> Option<&'static Um> {
 
 pub fn up() -> bool {
     get().is_some()
+}
+
+/// Only cards of 10 GiB and more: a kept page can push out textures in use, which smaller cards were not tested with.
+pub fn keeps_written_buffers() -> bool {
+    initialized().is_some_and(|um| um.ctx.host().keeps_written_buffers && um.ctx.local_vram_mib() >= 10 << 10)
 }
 
 fn probe_view(name: binds::Name, offset: u64, cpu: usize, mark: u64) -> Option<bool> {

@@ -39,7 +39,7 @@ pub(super) fn creating<T>(
         wait_idle,
         wait_device,
     });
-    if ctx.driver_id != VK_DRIVER_ID_MESA_RADV || !shows_over {
+    if !super::super::host::driver_lists_swapchain_images_by_use(ctx.driver_id) || !shows_over {
         return make();
     }
     let previous = CREATING.replace(Some((surface, pace)));

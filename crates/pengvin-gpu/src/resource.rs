@@ -118,6 +118,7 @@ const HOST_UAV_MIN_WIDTH: u64 = 1280;
 const HOST_UAV_MIN_BYTES: u64 = 2 << 20;
 const ACCELERATION_STRUCTURE_STATE: u32 = 0x40_0000;
 const ACCELERATION_STRUCTURE_FLAG: u32 = 0x100;
+const UNORDERED_ACCESS_FLAG: u32 = 0x4;
 /// `None` for 1-bit and video formats; the console adds 116-120 and 189-191.
 pub(crate) fn element(format: u32) -> Option<(u64, u64)> {
     Some(match format {
@@ -684,6 +685,16 @@ pub(crate) fn page_planner() -> Option<PagePlanner> {
 /// memory type (bits 29-32: write-combined for GPU-only heaps, cacheable otherwise); the console runtime's own choice is unknown.
 const DEFAULT_HEAP: u32 = 1;
 
+const WRITTEN_BUFFER_KEPT: u64 = 64 << 20;
+
+/// A buffer named only by a bound table is never seen in use, so residency would move it to RAM first.
+fn written_by_shaders(desc: &ResourceDesc, heap_kind: u32) -> bool {
+    desc.dimension == BUFFER
+        && heap_kind == DEFAULT_HEAP
+        && desc.flags & UNORDERED_ACCESS_FLAG != 0
+        && desc.width <= WRITTEN_BUFFER_KEPT
+}
+
 fn resource_attributes(info: AllocationInfo, heap_kind: u32) -> u64 {
     const GRAPHICS_ALLOCATOR: u64 = 128 << 16;
     let pages: u64 = if info.size >= 2 << 20 { 2 } else { 1 };
@@ -921,7 +932,9 @@ fn hand_out_resource(
     if desc.dimension == BUFFER && desc.width != 0 {
         crate::host_rt::note_buffer_allocation(resource.data() as u64, desc.width);
     }
-    if desc.dimension == BUFFER && acceleration && desc.width != 0 {
+    let kept = desc.dimension == BUFFER && acceleration
+        || written_by_shaders(&desc, heap.kind) && crate::um::keeps_written_buffers();
+    if kept && desc.width != 0 {
         resource.residency = crate::um::keep(resource.data() as usize, desc.width as usize, crate::um::Keep::Card);
     }
     let info = footprint_with(&resource.desc, allow_host_rt_size(heap_flags));
@@ -1328,6 +1341,23 @@ mod tests {
             sample_quality: 0,
             layout: 1,
             flags: 0,
+        }
+    }
+
+    #[test]
+    fn only_shader_written_buffers_of_the_card_heap_are_kept_there() {
+        let upload = 2;
+        let cases = [
+            ("written", UNORDERED_ACCESS_FLAG, 4096, DEFAULT_HEAP, BUFFER, true),
+            ("read only", 0, 4096, DEFAULT_HEAP, BUFFER, false),
+            ("in RAM", UNORDERED_ACCESS_FLAG, 4096, upload, BUFFER, false),
+            ("largest", UNORDERED_ACCESS_FLAG, 64 << 20, DEFAULT_HEAP, BUFFER, true),
+            ("too large", UNORDERED_ACCESS_FLAG, (64 << 20) + 1, DEFAULT_HEAP, BUFFER, false),
+            ("image", UNORDERED_ACCESS_FLAG, 4096, DEFAULT_HEAP, 3, false),
+        ];
+        for (name, flags, width, heap, dimension, want) in cases {
+            let desc = ResourceDesc { dimension, flags, ..buffer(width) };
+            assert_eq!(written_by_shaders(&desc, heap), want, "{name}");
         }
     }
 

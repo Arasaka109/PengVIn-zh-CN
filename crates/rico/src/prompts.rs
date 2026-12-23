@@ -136,7 +136,7 @@ fn remember_cap_key(cap: u32, vk: u32) {
 // stick picture on a device switch or the controller diagram.
 fn axis_pad_picture(cap: u32) -> Option<i32> {
     match *KEY_CAPS.get(cap.checked_sub(KEY_CAP_BASE)? as usize)? {
-        "<WHEELUD>" => title_icon(0x3013, 0, 0),
+        "<WHEELUD>" | "<SCROLL>" => title_icon(0x3013, 0, 0),
         "<LIFT>" => title_icon(0x3011, 0, 0),
         _ => None,
     }
@@ -438,6 +438,7 @@ pub(crate) const KEY_CAPS: &[&str] = &[
     // A vehicle's left-stick axis on two keys (the forklift's forks, a plane's pitch).
     "Shift/Ctrl",
     "<LIFT>",
+    "<SCROLL>",
 ];
 
 #[derive(Clone, Copy)]
@@ -610,6 +611,18 @@ fn lift_keys(keys: (Option<u32>, Option<u32>)) -> bool {
     negative.and_then(events::key_token) == Some("Ctrl") && positive.and_then(events::key_token) == Some("Shift")
 }
 
+// The frontend uses the D-pad for categories and the right stick for the text alongside
+// them. Wheel notches step the categories. Num8 and Num5 drive the two halves of right Y.
+fn scroll_token(route: events::Capture, action: Option<u32>) -> Option<&'static str> {
+    if route.menu && !route.map && action == Some(0xd085_019c) {
+        Some("<SCROLL>")
+    } else if (route.wheel && route.vehicle) || !route.minigame() {
+        Some("<WHEELUD>")
+    } else {
+        None
+    }
+}
+
 fn icon_number_inner(code: u32, a: u8, b: u8, action: Option<u32>) -> i32 {
     let picture = title_icon(code, a, b);
     if !art_active() {
@@ -621,13 +634,10 @@ fn icon_number_inner(code: u32, a: u8, b: u8, action: Option<u32>) -> i32 {
     {
         return cap;
     }
-    // The right stick's up / down as a whole (the title's own picture 27, the mouse moved up / down)
-    // scrolls lists: the radio menu's tabs (asked as it opens), the phone's messages. Its cap is the
-    // scroll wheel, except in a minigame, where the mouse moved is the stick.
     let route = events::capture();
     let whole = (a | b) & 1 == 0;
-    if code == 0x3013 && whole && ((route.wheel && route.vehicle) || !route.minigame())
-        && let Some(cap) = cap("<WHEELUD>")
+    if code == 0x3013 && whole
+        && let Some(cap) = scroll_token(route, action).and_then(cap)
     {
         return cap;
     }
@@ -983,11 +993,27 @@ mod tests {
     }
 
     #[test]
+    fn text_scroll_keeps_the_wheel_free_for_categories() {
+        let menu = events::Capture { menu: true, ..Default::default() };
+        let text = Some(0xd085_019c);
+        for (route, action, expected) in [
+            (menu, text, Some("<SCROLL>")),
+            (menu, None, Some("<WHEELUD>")),
+            (events::Capture { map: true, ..menu }, text, Some("<WHEELUD>")),
+            (events::Capture { phone: true, ..Default::default() }, text, Some("<WHEELUD>")),
+            (events::Capture { rotate: true, ..Default::default() }, text, None),
+        ] {
+            assert_eq!(scroll_token(route, action), expected, "{route:?} {action:?}");
+        }
+    }
+
+    #[test]
     fn combined_caps_recover_their_own_stick_axis() {
         let cap =
             |name: &str| KEY_CAP_BASE + KEY_CAPS.iter().position(|t| *t == name).unwrap() as u32;
         assert_eq!(axis_pad_picture(cap("<WHEELUD>")), Some(27));
         assert_eq!(axis_pad_picture(cap("<LIFT>")), Some(18));
+        assert_eq!(axis_pad_picture(cap("<SCROLL>")), Some(27));
         for key in ["Shift/Ctrl", "<WHEELUP>", "<WHEELDOWN>", "<MMB>"] {
             assert_eq!(axis_pad_picture(cap(key)), None);
         }

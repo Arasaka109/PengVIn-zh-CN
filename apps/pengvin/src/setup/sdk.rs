@@ -197,12 +197,14 @@ pub fn fetch(url: &str, digest: &str, path: &Path, reporter: &Reporter) -> Resul
         "3",
         "--connect-timeout",
         "30",
-        if reporter.terminal() { "-#" } else { "-sS" },
+        // A terminal gets curl's bar; a window its meter, read for the step's ring; anything else stays quiet.
+        if reporter.terminal() { "-#" } else if reporter.listens() { "-S" } else { "-sS" },
         "-o",
     ])
     .arg(path)
     .arg(url);
-    tool::shows(&mut curl, reporter).map_err(|error| {
+    let what = path.file_name().map_or_else(|| url.to_owned(), |name| name.to_string_lossy().into_owned());
+    tool::downloaded(&mut curl, &what, reporter).map_err(|error| {
         let folder = LOCAL.lock().unwrap_or_else(|e| e.into_inner()).first().cloned();
         Failure::Fetch(match folder {
             Some(folder) => format!(

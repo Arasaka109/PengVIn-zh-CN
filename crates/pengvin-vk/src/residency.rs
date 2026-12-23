@@ -6,11 +6,20 @@ use crate::d3d12x::accounts::{BudgetSample, margin};
 const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
 
+/// How much of the card's memory stays free. A 4 GB card keeps less: 1280 MiB is a third of it, and a run
+/// needs more than the rest, so memory would always count as low.
 pub fn reserve(total: u64) -> u64 {
     if total == 0 {
         return 0;
     }
-    (total / 8).max(if total >= 15 * GIB { 2 * GIB } else { 1280 * MIB })
+    let least = if total >= 15 * GIB {
+        2 * GIB
+    } else if (3 * GIB..5 * GIB).contains(&total) {
+        512 * MIB
+    } else {
+        1280 * MIB
+    };
+    (total / 8).max(least)
 }
 
 impl BudgetSample {
@@ -247,5 +256,25 @@ impl Load {
             deepest = deepest.max(before.min(after[i]) - open);
         }
         deepest
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_4_gb_card_at_3_gib_used_is_not_low_and_larger_cards_keep_their_reserve() {
+        let cases = [
+            ("4 GB card, 3 GiB used", 4080, 3072, false),
+            ("4 GB card, 3.6 GiB used", 4080, 3686, true),
+            ("6 GB card, 1200 MiB free", 6128, 4928, true),
+            ("8 GB card, 1200 MiB free", 8176, 6976, true),
+            ("16 GB card, 2000 MiB free", 16304, 14304, true),
+        ];
+        for (case, total, used, low) in cases {
+            let sample = BudgetSample { vram_used: used * MIB, vram_total: total * MIB, gtt_used: 0, gtt_total: 0, evicted_vram: 0 };
+            assert_eq!(sample.vram_low(), low, "{case}");
+        }
     }
 }

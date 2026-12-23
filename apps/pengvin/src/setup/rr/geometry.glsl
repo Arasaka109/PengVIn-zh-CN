@@ -10,10 +10,17 @@ layout(push_constant) uniform Constants {
     uint restarted;
 };
 
-vec2 octahedron(vec4 material) {
+uint octahedronBits(vec4 material) {
     uvec3 bytes = uvec3(round(material.gba * 255.0));
-    uint bits = bytes.x | (bytes.y << 8) | (bytes.z << 16);
+    return bytes.x | (bytes.y << 8) | (bytes.z << 16);
+}
+
+vec2 octahedron(uint bits) {
     return vec2(bits & 4095u, bits >> 12) / 4095.0;
+}
+
+vec2 octahedron(vec4 material) {
+    return octahedron(octahedronBits(material));
 }
 
 vec3 direction(vec2 octahedral) {

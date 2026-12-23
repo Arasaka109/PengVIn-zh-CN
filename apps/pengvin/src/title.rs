@@ -497,6 +497,7 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
             crate::shared_memory::start(&adapter);
         }
         selection.activate();
+        pengvin_gpu::vk::VkContext::global().inspect_err(startup_error(StartupStep::Adapter))?;
         if pengvin_hle::modules::bvh_builder::enable_if_supported() {
             println!("ray tracing    host acceleration structures (XboxBvhBuilder.dll replaced)");
         } else {
@@ -533,6 +534,11 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
     unsafe { plan.patches.recording.install(verified, base, size) }.map_err(anyhow::Error::msg)?;
     let dev = &settings.dev;
     let decided = crate::settings::decided();
+    pengvin_hle::modules::dstorage::on_file_fault(|file, fault| {
+        if let Some(channel) = crate::CHANNEL.get() {
+            channel.send(&crate::run::channel::Message::FileFault { file: file.to_owned(), fault });
+        }
+    });
     if let Some(workers) = plan.memory.workers {
         pengvin_hle::modules::dstorage::set_budget(workers);
         println!("streaming      at most {workers} workers unpack while the title simulates (dev.streaming_budget)");
@@ -695,7 +701,9 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
     let graphics = plan.graphics.settings;
     unsafe {
         pengvin_game::job_workers::install(base, size);
+        pengvin_game::event_pool::install(base, size);
         pengvin_game::x3d_fixes::install(base, size);
+        pengvin_game::task_delete_sync::install(base, size);
         pengvin_game::watchdog::apply_asked(base, size);
         pengvin_game::photo_flash::apply(base, size);
         pengvin_game::weather::apply(base, size);
@@ -706,6 +714,7 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
         }
         pengvin_game::scene_pool::apply(base, size)?;
         pengvin_game::entity_components::install(base, size);
+        pengvin_game::entity_lookup::install(base, size);
         pengvin_game::console_preset::apply(base, size, graphics.preset.key());
     }
     let sun = plan.graphics.sun;

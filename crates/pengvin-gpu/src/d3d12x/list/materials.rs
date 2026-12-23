@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use pengvin_shader::spirv::DispatchRows;
 
@@ -41,34 +41,49 @@ struct Page {
     shaders: Vec<Arc<StageObject>>,
 }
 
+const SMALLEST: usize = 8;
+const SIZES: usize = (CAPACITY / SMALLEST).ilog2() as usize + 1;
+static FREE: Mutex<[Vec<Page>; SIZES]> = Mutex::new([const { Vec::new() }; SIZES]);
+
 #[derive(Default)]
-pub(super) struct Pages {
-    pages: Vec<Page>,
-    used: usize,
-}
+pub(super) struct Pages(Vec<(usize, Page)>);
 
 impl Pages {
     pub(super) fn reset(&mut self) {
-        self.used = 0;
+        if self.0.is_empty() {
+            return;
+        }
+        for (_, page) in &mut self.0 {
+            page.shaders.clear();
+        }
+        let mut free = FREE.lock().unwrap_or_else(|e| e.into_inner());
+        for (size, page) in self.0.drain(..) {
+            free[size].push(page);
+        }
     }
 
     fn reserve(&mut self, vk: &'static backend::VkBackend, rows: &[Material]) -> Option<&ComputePass> {
-        if self.used == self.pages.len() {
-            let range = VkPushConstantRange {
-                stageFlags: VK_SHADER_STAGE_ALL,
-                offset: 0,
-                size: backend::SHARED_PUSH_RANGE_BYTES,
-            };
-            let pass = unsafe {
-                ComputePass::new(vk.ctx, vk.pipeline_layout, vk.descriptors.set_layouts(), range, rows[0].shader.shader())?
-            };
-            self.pages.push(Page { pass, shaders: Vec::new() });
-        }
-        let page = &mut self.pages[self.used];
-        self.used += 1;
-        page.shaders.clear();
+        let capacity = rows.len().next_power_of_two().max(SMALLEST);
+        let size = (capacity / SMALLEST).ilog2() as usize;
+        let free = FREE.lock().unwrap_or_else(|e| e.into_inner())[size].pop();
+        let mut page = match free {
+            Some(page) => page,
+            None => {
+                let range = VkPushConstantRange {
+                    stageFlags: VK_SHADER_STAGE_ALL,
+                    offset: 0,
+                    size: backend::SHARED_PUSH_RANGE_BYTES,
+                };
+                let sets = vk.descriptors.set_layouts();
+                let pass = unsafe {
+                    ComputePass::new(vk.ctx, vk.pipeline_layout, sets, range, rows[0].shader.shader(), capacity)?
+                };
+                Page { pass, shaders: Vec::new() }
+            }
+        };
         page.shaders.extend(rows.iter().map(|m| Arc::clone(&m.shader)));
-        Some(&page.pass)
+        self.0.push((size, page));
+        self.0.last().map(|(_, page)| &page.pass)
     }
 }
 

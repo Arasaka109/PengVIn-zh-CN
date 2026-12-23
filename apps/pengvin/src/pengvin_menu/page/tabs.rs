@@ -174,7 +174,7 @@ static PLACED: &[Setting] = &[
         .when(|| crate::settings::get().dev.compute_lanes)
         .locked(|| (draft::generation() != FrameGeneration::Xefg as i32).then_some(H_DIS_NEED_XEFG)),
     toggle(SID_REFRESH_SLOTS, (0x5056_046b, c"Refresh-Slot Pacing"), (0x5056_046c, c"Spaces generated frames across display refreshes.")),
-    list(SID_RAY_TRACING.showing(ray_tracing_shown), (0x5056_0430, c"Ray Tracing"), (0x5056_0431, c"Ray-traced lighting, shadows and reflections. Minimal turns off most of them. Custom picks the parts below."), RayTracing::MENU)
+    list(SID_RAY_TRACING.showing(ray_tracing_shown), (0x5056_0430, c"Ray Tracing"), (0x5056_0431, c"Minimal turns off most ray-traced effects and can make rooms very dark."), RayTracing::MENU)
         .locked(|| (!pengvin_gpu::host_rt::ray_tracing_loaded()).then_some(H_DIS_RT_NOT_LOADED)).then(Then::Dependents),
     toggle(ray_part::<0>(), (0x5056_0432, c"Ray-Traced Reflections"), (0x5056_0433, c"Reflections in glass, water and shiny surfaces."))
         .locked(rt_part_lock),

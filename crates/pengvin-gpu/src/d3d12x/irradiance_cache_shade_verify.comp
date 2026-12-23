@@ -278,6 +278,16 @@ uvec2 visibilityRecord(uvec4 d, uint at) {
 #define LOG2(x) log2(x)
 vec4 fetchPlane(TSharp t, ivec2 pos) { return rawFetchF(F_FETCH_2D_F32, t, ivec4(pos, 0, 0), 0, 0); }
 uint fetchVolume(TSharp t, ivec3 pos) { return rawFetchU(F_FETCH_3D_U32, t, ivec4(pos, 0), 0, 0).x; }
+#ifdef IRRADIANCE_CACHE_SHADE
+void storePlane(TSharp t, ivec2 pos, vec4 v) { rawImageStoreF(F_STORE_2D_F32, t, ivec4(pos, 0, 0), 0, v); }
+void storeScore(uvec4 d, uint idx, uint v) {
+#if defined(PENGVIN_GFX11) || defined(PENGVIN_GFX12)
+    fmt_store(d, idx, uvec4(v));
+#else
+    rawBufStore4(F_BUF_FMT, d, 0u, 0u, idx, 0u, uvec4(v));
+#endif
+}
+#endif
 #endif
 
 
@@ -2867,6 +2877,10 @@ vec3 eval_sky_ray(
 }
 
 #ifdef IRRADIANCE_CACHE_SHADE
+#ifdef REBASED
+shared uint waveScore;
+#endif
+
 void main() {
     uvec4 srv_s5_0 = table_vsharp(5u, 0x0000u);
     uvec4 cb_s5_200 = table_vsharp(5u, 0x0200u);
@@ -2893,12 +2907,19 @@ void main() {
 
     uvec4 srv_s5_0e0 = table_vsharp(5u, 0x00e0u);
     uint vb_base = ((probe_id << 6) + lane) * 6u;
+#ifdef REBASED
+    uvec2 record = visibilityRecord(srv_s5_0e0, vb_base);
+    uint b0 = record.x & 255u, b1 = bitfieldExtract(record.x, 8, 8);
+    uint b2 = bitfieldExtract(record.x, 16, 8), b3 = record.x >> 24;
+    uint b4 = record.y & 255u, b5 = record.y >> 8;
+#else
     uint b0 = fmt_u1(srv_s5_0e0, vb_base + 0u);
     uint b1 = fmt_u1(srv_s5_0e0, vb_base + 1u);
     uint b2 = fmt_u1(srv_s5_0e0, vb_base + 2u);
     uint b3 = fmt_u1(srv_s5_0e0, vb_base + 3u);
     uint b4 = fmt_u1(srv_s5_0e0, vb_base + 4u);
     uint b5 = fmt_u1(srv_s5_0e0, vb_base + 5u);
+#endif
 
     uvec4 cb_s5_1e0 = table_vsharp(5u, 0x01e0u);
     TSharp tex_s5_120 = table_tsharp(5u, 0x0120u);
@@ -2917,7 +2938,7 @@ void main() {
     uint tile_y1 = tile_y | 1u;
     uint atlas_x = tile_x1 + v5_cx;
     uint atlas_y = tile_y1 + v6_cy;
-    float hit_dist_raw = rawFetchF(F_FETCH_2D_F32, tex_s5_120, ivec4(int(atlas_x), int(atlas_y), 0, 0), 0, 0).x;
+    float hit_dist_raw = fetchPlane(tex_s5_120, ivec2(int(atlas_x), int(atlas_y))).x;
 
     vec4 world_origin = sbuf_f4(cb_s5_1e0, 0x00c0u);
 
@@ -3024,7 +3045,7 @@ void main() {
     uint lane_score = 0u;
     if (active_sample) {
         TSharp tex_760 = table_tsharp(4u, 0x0760u);
-        float exp_scale = rawFetchF(F_FETCH_2D_F32, tex_760, ivec4(0, 0, 0, 0), 0, 0).x;
+        float exp_scale = fetchPlane(tex_760, ivec2(0, 0)).x;
         lane_score = bitfieldExtract(b5, 7, 1);
         if (probe_interior_id != interior_id) lane_score += 1u;
         float lum_b = (uintBitsToFloat(0x3d93a92au) * exp_scale) * emissive.z;
@@ -3032,12 +3053,21 @@ void main() {
                     fma(uintBitsToFloat(0x3f372474u) * exp_scale, emissive.y, lum_b));
         if (0.25 < lum) lane_score += 1u;
     }
+#ifdef REBASED
+    uint wave_sum = subgroupAdd(lane_score);
+    if (lane == 0u) waveScore = 0u;
+    barrier();
+    if (subgroupElect()) atomicAdd(waveScore, wave_sum);
+    barrier();
+    uint probe_score = waveScore;
+#else
     uint probe_score = subgroupAdd(lane_score);
+#endif
 
     vec3 out_rgb = vec3(0.0);
     if (active_sample) {
         uvec4 srv_s5_060 = table_vsharp(5u, 0x0060u);
-        float water_h = unpackHalf2x16(fmt_u1(srv_s5_060, probe_id)).x;
+        float water_h = unpackHalf2x16(probeHeight(srv_s5_060, probe_id)).x;
         if (water_h == uintBitsToFloat(0xc47a0000u)) {
             water_h = sbuf_f1(cb_s5_200, 0x013cu);
         }
@@ -3311,31 +3341,31 @@ void main() {
     float inv_exposure = sbuf_f1(buf_220, 0x000cu);
     vec4 stored = vec4(inv_exposure * out_rgb, 0.0);
 
-    rawImageStoreF(F_STORE_2D_F32, uav_atlas, ivec4(int(atlas_x), int(atlas_y), 0, 0), 0, stored);
+    storePlane(uav_atlas, ivec2(int(atlas_x), int(atlas_y)), stored);
 
     if (v5_cx == 0u) {
-        rawImageStoreF(F_STORE_2D_F32, uav_atlas, ivec4(int(tile_x), int(tile_y1 + (7u - v6_cy)), 0, 0), 0, stored);
+        storePlane(uav_atlas, ivec2(int(tile_x), int(tile_y1 + (7u - v6_cy))), stored);
         if (v6_cy == 0u) {
-            rawImageStoreF(F_STORE_2D_F32, uav_atlas, ivec4(int(tile_x1 + 8u), int(tile_y1 + 8u), 0, 0), 0, stored);
+            storePlane(uav_atlas, ivec2(int(tile_x1 + 8u), int(tile_y1 + 8u)), stored);
         }
         if (v6_cy == 7u) {
-            rawImageStoreF(F_STORE_2D_F32, uav_atlas, ivec4(int(tile_x1 + 8u), int(tile_y), 0, 0), 0, stored);
+            storePlane(uav_atlas, ivec2(int(tile_x1 + 8u), int(tile_y)), stored);
         }
     }
     if (v6_cy == 0u) {
-        rawImageStoreF(F_STORE_2D_F32, uav_atlas, ivec4(int(tile_x1 + (7u ^ v5_cx)), int(tile_y), 0, 0), 0, stored);
+        storePlane(uav_atlas, ivec2(int(tile_x1 + (7u ^ v5_cx)), int(tile_y)), stored);
     }
     if (v5_cx == 7u) {
-        rawImageStoreF(F_STORE_2D_F32, uav_atlas, ivec4(int(tile_x1 + 8u), int(tile_y1 + (7u - v6_cy)), 0, 0), 0, stored);
+        storePlane(uav_atlas, ivec2(int(tile_x1 + 8u), int(tile_y1 + (7u - v6_cy))), stored);
         if (v6_cy == 7u) {
-            rawImageStoreF(F_STORE_2D_F32, uav_atlas, ivec4(int(tile_x), int(tile_y), 0, 0), 0, stored);
+            storePlane(uav_atlas, ivec2(int(tile_x), int(tile_y)), stored);
         }
         if (v6_cy == 0u) {
-            rawImageStoreF(F_STORE_2D_F32, uav_atlas, ivec4(int(tile_x), int(tile_y1 + 8u), 0, 0), 0, stored);
+            storePlane(uav_atlas, ivec2(int(tile_x), int(tile_y1 + 8u)), stored);
         }
     }
     if (v6_cy == 7u) {
-        rawImageStoreF(F_STORE_2D_F32, uav_atlas, ivec4(int(tile_x1 + (7u ^ v5_cx)), int(tile_y1 + 8u), 0, 0), 0, stored);
+        storePlane(uav_atlas, ivec2(int(tile_x1 + (7u ^ v5_cx)), int(tile_y1 + 8u)), stored);
     }
 
     if (lane == 0u) {
@@ -3343,11 +3373,7 @@ void main() {
             ? f2uSat(clamp(uintBitsToFloat(0x3d800000u) * float(probe_score), 0.0, 1.0) * 255.0)
             : 0u;
         uvec4 uav_180 = table_vsharp(5u, 0x0180u);
-#if defined(PENGVIN_GFX11) || defined(PENGVIN_GFX12)
-        fmt_store(uav_180, probe_id, uvec4(val));
-#else
-        rawBufStore4(F_BUF_FMT, uav_180, 0u, 0u, probe_id, 0u, uvec4(val));
-#endif
+        storeScore(uav_180, probe_id, val);
     }
 }
 #else

@@ -31,9 +31,8 @@ float distanceTo(uvec3 hit) {
     return unpackHalf2x16(hit.x & 0x7fffu).x;
 }
 
-uint solid(uint object) {
+uint solid(Floats o, uint object) {
     uint at = object * 16u;
-    Floats o = frame.objects;
     ivec3 place = ivec3(floor((vec3(o.at[at + 3u], o.at[at + 7u], o.at[at + 11u]) - world()) * 4.0));
     ivec3 facing = ivec3(round(vec3(o.at[at], o.at[at + 4u], o.at[at + 8u]) * 8.0));
     return scramble(uvec4(place, facing.x * 961 + facing.y * 31 + facing.z)).x;
@@ -59,13 +58,13 @@ uint known(uvec2 spot, uint region, out uint state) {
     return ~0u;
 }
 
-uint recall(uvec3 hit, vec3 place, vec3 d, float reach, inout Learnt found, out uint turns) {
+uint recall(uvec2 objects, uvec3 hit, vec3 place, vec3 d, float reach, inout Learnt found, out uint turns) {
     int level = clamp(findMSB(uint(reach)), 0, 10);
     float size = exp2(float(level));
     ivec3 coarse = ivec3(floor(place / size));
     ivec3 fine = ivec3(floor(place * 4.0 / size));
     uint object = (hit.z & FAR) != 0u ? ~0u : hit.y >> 17u;
-    uint identity = object >= frame.objectCount ? 0u : solid(object);
+    uint identity = object >= objects.y >> 16u ? 0u : solid(Floats(uvec2(objects.x, objects.y & 0xffffu)), object);
     uint octant = uint(d.x < 0.0) | uint(d.y < 0.0) << 1u | uint(d.z < 0.0) << 2u;
     uint surface = uint(level) | octant << 4u | hit.x >> 27u << 7u | frame.kind << 16u;
     uint region = scramble(uvec4(coarse >> 1, level)).x & frame.regionMask;

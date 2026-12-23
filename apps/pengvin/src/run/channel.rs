@@ -85,6 +85,7 @@ pub enum Message {
     Failed { why: String },
     DeviceLost { why: String },
     OutOfMemory { available_mib: u64, ram_mib: u64 },
+    FileFault { file: String, fault: pengvin_core::diagnostics::FileFault },
     GpuFault { title: Box<pengvin_core::diagnostics::gpu::Title> },
     View(pengvin_core::measurement::view::View),
     RouteMarker { at_us: u64 },

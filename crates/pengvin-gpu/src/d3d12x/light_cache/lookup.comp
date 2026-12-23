@@ -17,8 +17,7 @@ vec3 direction(uint request) {
     return mix(d, -d, lessThan(vec3(uv, z), vec3(0.0)));
 }
 
-bool find(uint ray, out Learnt found, out uint material, out float reach, out uint light) {
-    if (frame.objectCount == 0u) return false;
+bool find(uint ray, uvec2 objects, out Learnt found, out uint material, out float reach, out uint light) {
     material = uint(frame.materials.at[ray]);
     if (material >= min(frame.binCount, SPECIAL)) return false;
     uint request = frame.requests.at[ray];
@@ -31,7 +30,7 @@ bool find(uint ray, out Learnt found, out uint material, out float reach, out ui
     vec3 from = unproject(uvec2(xy, xy >> 13u) & 8191u) * uintBitsToFloat(frame.probes.at[probe + 1u]);
     found.ray = ray;
     uint turns;
-    uint slot = recall(hit, from + d * reach - world(), d, reach, found, turns);
+    uint slot = recall(objects, hit, from + d * reach - world(), d, reach, found, turns);
     light = UNLIT;
     if (slot != ~0u && skips(ray, material, frame.bins.at[material], turns)) {
         light = packLight(frame.cells.at[slot].light * frame.exposure.at[1]);
@@ -46,11 +45,14 @@ void main() {
     uint material;
     float reach;
     uint light;
-    bool valid = find(ray, found, material, reach, light);
+    uvec2 radiance = uvec2(frame.radiance);
+    uvec2 objects = frame.objects;
+    bool shown = radiance != uvec2(0u) && objects != uvec2(0u);
+    bool valid = shown && find(ray, objects, found, material, reach, light);
     bool kept = valid && light != UNLIT;
     uint at = append(valid && !kept, false);
     if (kept) {
-        frame.radiance.at[ray] = light;
+        Words(radiance).at[ray] = light;
         frame.distances.at[ray] = uint16_t(packHalf2x16(vec2(reach, 0.0)));
         frame.materials.at[ray] = uint16_t(NONE);
         uncount(material);

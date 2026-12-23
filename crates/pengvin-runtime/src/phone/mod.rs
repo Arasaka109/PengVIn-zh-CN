@@ -36,7 +36,6 @@ use pengvin_mod::input as keys;
 use state::{EXIT, Event, FOCUS, Loan, Made, Phone, Reaction, SELECT, Take};
 use title::{Fault, Title};
 
-use crate::route::lock;
 
 /// The text hashes of the apps' names; the title has no text of its own in this range.
 pub const LABEL_BASE: u32 = 0x5065_0000;
@@ -154,6 +153,11 @@ thread_local! {
 static TEXTS: AtomicUsize = AtomicUsize::new(0);
 
 /// The title's text of `hash`, in the title's language.
+/// The phone's locks are the standard ones, unlike those of `route`, which the profiling build times.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn text_of(hash: u32) -> Option<String> {
     let lock = TEXTS.load(Ordering::Acquire);
     let t = title().filter(|_| lock != 0 && hash != 0)?;

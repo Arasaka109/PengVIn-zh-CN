@@ -1,6 +1,8 @@
 //! Layout-aware letters for typing; gameplay virtual keys remain physical.
 
 use std::ffi::{CStr, c_char, c_void};
+use std::fs::File;
+use std::os::unix::fs::FileExt;
 use std::ptr;
 use std::sync::OnceLock;
 
@@ -27,7 +29,11 @@ struct Api {
     keysym_to_utf8: unsafe extern "C" fn(u32, *mut c_char, usize) -> i32,
 }
 
+/// The longest keymap text read from a compositor.
+const MAX_KEYMAP: u32 = 16 * 1024 * 1024;
+
 // xkbcommon.h values.
+const XKB_KEYMAP_FORMAT_TEXT_V1: u32 = 1;
 const XKB_KEY_DOWN: u32 = 1;
 const XKB_STATE_MODS_EFFECTIVE: u32 = 1 << 3;
 const XKB_STATE_MODS_LOCKED: u32 = 1 << 2;
@@ -122,7 +128,23 @@ impl Drop for Layout {
 }
 
 impl Layout {
-    pub(crate) fn from_keymap(text: &CStr) -> Option<Self> {
+    /// The layout of a `wl_keyboard.keymap` event. `size` should count a NUL after the text, but
+    /// compositors on Smithay before November 2026 (niri 26.04) send version 6 keyboards and older none.
+    pub(crate) fn from_file(file: &File, format: u32, size: u32) -> Result<Self, String> {
+        if format != XKB_KEYMAP_FORMAT_TEXT_V1 {
+            return Err("not an XKB text keymap".to_owned());
+        }
+        if size == 0 || size > MAX_KEYMAP {
+            return Err("its size is out of range".to_owned());
+        }
+        let mut text = vec![0; size as usize];
+        file.read_exact_at(&mut text, 0).map_err(|error| error.to_string())?;
+        text.push(0);
+        let text = CStr::from_bytes_until_nul(&text).map_err(|error| error.to_string())?;
+        Self::from_keymap(text).ok_or_else(|| "xkbcommon is missing or refused it".to_owned())
+    }
+
+    fn from_keymap(text: &CStr) -> Option<Self> {
         let api = api()?;
         // SAFETY: the string is NUL terminated. Each owned reference is released;
         // the state retains the keymap it needs.
@@ -131,7 +153,7 @@ impl Layout {
             if context.is_null() {
                 return None;
             }
-            let keymap = (api.keymap_new_from_string)(context, text.as_ptr(), 1, 0);
+            let keymap = (api.keymap_new_from_string)(context, text.as_ptr(), XKB_KEYMAP_FORMAT_TEXT_V1, 0);
             (api.context_unref)(context);
             if keymap.is_null() {
                 return None;
@@ -321,9 +343,11 @@ pub(crate) fn letter(character: u32) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::CString;
+    use std::io::Write;
 
-    #[test]
-    fn desktop_keymaps_translate_positions_and_follow_layout_switches() {
+    /// The text of a real desktop keymap, as a compositor sends it.
+    fn desktop_keymap() -> CString {
         #[repr(C)]
         struct Names {
             rules: *const c_char,
@@ -334,9 +358,7 @@ mod tests {
         }
         let api = api().expect("system libxkbcommon");
         let lib = library(c"libxkbcommon.so.0").unwrap();
-        // Build a real desktop keymap, then load its wire representation through
-        // the same entry point as the compositor's wl_keyboard.keymap event.
-        let mut layout = unsafe {
+        unsafe {
             let compile: unsafe extern "C" fn(Object, *const Names, u32) -> Object =
                 symbol(lib, c"xkb_keymap_new_from_names").unwrap();
             let serialize: unsafe extern "C" fn(Object, u32) -> *mut c_char =
@@ -356,10 +378,47 @@ mod tests {
             let text = serialize(keymap, 1);
             (api.keymap_unref)(keymap);
             assert!(!text.is_null());
-            let layout = Layout::from_keymap(CStr::from_ptr(text));
+            let owned = CStr::from_ptr(text).to_owned();
             libc::free(text.cast());
-            layout.unwrap()
-        };
+            owned
+        }
+    }
+
+    fn sent(bytes: &[u8]) -> Result<Layout, String> {
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(bytes).unwrap();
+        Layout::from_file(&file, XKB_KEYMAP_FORMAT_TEXT_V1, bytes.len() as u32)
+    }
+
+    #[test]
+    fn a_keymap_is_read_with_and_without_its_nul() {
+        let text = desktop_keymap();
+        let padded = [text.as_bytes(), &[0; 8]].concat();
+        for (name, bytes) in [("nul", text.as_bytes_with_nul()), ("no nul", text.as_bytes()), ("padded", &padded)] {
+            let mut layout = sent(bytes).unwrap_or_else(|why| panic!("{name}: {why}"));
+            // Enter, Backspace, Tab and Caps Lock: what typing without a layout got wrong.
+            for (locked, vk, typed) in [(0, 0x0D, '\r'), (0, 0x08, '\u{8}'), (0, 0x09, '\t'), (0, b'A', 'a'), (2, b'A', 'A')] {
+                layout.modifiers(0, 0, locked, 0);
+                assert_eq!(char::from_u32(layout.character(vk)), Some(typed), "{name}: vk {vk:#x}, locked {locked}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_keymap_that_cannot_be_read_says_why() {
+        let text = desktop_keymap();
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(text.as_bytes()).unwrap();
+        let size = text.as_bytes().len() as u32;
+        for (name, format, size) in [("format", 0, size), ("empty", 1, 0), ("too long", 1, MAX_KEYMAP + 1), ("cut short", 1, size + 1)] {
+            assert!(Layout::from_file(&file, format, size).is_err_and(|why| !why.is_empty()), "{name}");
+        }
+        assert!(sent(b"not a keymap").is_err());
+    }
+
+    #[test]
+    fn desktop_keymaps_translate_positions_and_follow_layout_switches() {
+        let mut layout = sent(desktop_keymap().as_bytes_with_nul()).unwrap();
         // Text with Windows modifiers: (group, locked, vk, shift, ctrl, alt, text).
         for (group, locked, vk, shift, ctrl, alt, text) in [
             (0, 0, b'A', false, false, false, "a"),

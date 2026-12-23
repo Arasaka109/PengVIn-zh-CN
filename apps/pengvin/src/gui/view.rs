@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use pengvin_core::config::{Choice, Entry, Shape, Source};
+use pengvin_core::diagnostics::FileFault;
 use pengvin_gui::slint::{Color, ModelRc, SharedString, VecModel};
 use pengvin_gui::{
     CheckAction, CheckItem, CheckPart, Component, LogItem, Mark, Override, Place, ProfileItem, SettingItem, SettingKind, StepItem,
@@ -566,7 +567,7 @@ pub fn group_of<'a>(entries: &'a [Entry], key: &str) -> Option<(&'a str, bool)> 
     entries.iter().find(|entry| entry.key == key).map(|entry| (entry.group, entry.diagnostic))
 }
 
-pub const RADV_MISSING: &str = "Install Patched RADV in the DLL Manager.";
+pub const RADV_MISSING: &str = "Install Patched RADV in Graphics Components.";
 
 pub fn driver_refusal(loaded: &Loaded) -> Option<&'static str> {
     let settings = &loaded.resolved.settings;
@@ -575,7 +576,7 @@ pub fn driver_refusal(loaded: &Loaded) -> Option<&'static str> {
     }
     Some(match loaded.driver.mesa(settings)? {
         pengvin_core::mesa::Driver::Radv => RADV_MISSING,
-        pengvin_core::mesa::Driver::Nvk => "Install Patched NVK in the DLL Manager.",
+        pengvin_core::mesa::Driver::Nvk => "Install Patched NVK in Graphics Components.",
     })
 }
 
@@ -627,10 +628,6 @@ pub fn checks(snapshot: &Snapshot) -> Vec<CheckItem> {
     }).collect();
     for note in loaded.plan.iter().flatten() {
         let (title, detail, action) = match note {
-            Note::Mesa(_) if loaded.driver.mesa(settings) == Some(pengvin_core::mesa::Driver::Nvk) => {
-                ("Vulkan driver", "Patched NVK needs an update.", CheckAction::Setup)
-            }
-            Note::Mesa(_) => ("Vulkan driver", "Patched RADV needs an update.", CheckAction::Setup),
             Note::Graphics(Step::Mesa, _) if loaded.driver.mesa(settings) == Some(pengvin_core::mesa::Driver::Nvk) => {
                 ("Vulkan driver", "Patched NVK rebuilds before launch.", CheckAction::Setup)
             }
@@ -673,7 +670,7 @@ pub fn checks(snapshot: &Snapshot) -> Vec<CheckItem> {
         });
     }
     if !problems.iter().any(|problem| matches!(problem, Failure::Driver(_)))
-        && !loaded.plan.iter().flatten().any(|note| matches!(note, Note::Mesa(_) | Note::Graphics(Step::Mesa, _)))
+        && !loaded.plan.iter().flatten().any(|note| matches!(note, Note::Graphics(Step::Mesa, _)))
     {
         let (driver, mark) = driver(loaded.driver.family);
         checks.push(check("Vulkan driver", driver.to_owned(), mark, CheckAction::None));
@@ -828,15 +825,19 @@ pub struct LastRun {
 pub fn last(last: &Last) -> LastRun {
     let outcome = match last.outcome {
         _ if last.cause == Some(record::Cause::SystemMemory) => "Ended before the computer ran out of memory".to_owned(),
+        _ if let Some(record::Cause::TitleFile { file, fault }) = &last.cause => match fault {
+            FileFault::Damaged => format!("{file} is damaged"),
+            FileFault::Unreadable => format!("Disk error reading {file}"),
+        },
         Outcome::Exited => "Exited normally".to_owned(),
-        Outcome::DeviceLost => match last.cause {
+        Outcome::DeviceLost => match &last.cause {
             Some(record::Cause::GpuMemoryRebarOff) => "GPU out of memory: Resizable BAR off".to_owned(),
             Some(record::Cause::GpuMemory) => "GPU out of memory".to_owned(),
             _ => "GPU device lost".to_owned(),
         },
         Outcome::Killed => "Stopped".to_owned(),
         Outcome::Interrupted => "Interrupted".to_owned(),
-        Outcome::Failed => match last.cause {
+        Outcome::Failed => match &last.cause {
             Some(cause @ record::Cause::Display(_)) => cause.said(),
             _ => format!("Failed (exit {})", last.exit_code),
         },
@@ -1111,7 +1112,20 @@ pub fn step(status: &Status) -> StepItem {
         meta: s(meta),
         install_command: SharedString::default(),
         progress: 0.0,
+        rate: SharedString::default(),
+        size: SharedString::default(),
     }
+}
+
+/// A running step's text as `fetched` writes it, `Downloading Mesa · 45% · 23.40 MiB · 390.00 KiB/s`: the words
+/// for under its title, and its size and speed for beside its ring. The percent is the ring's.
+pub fn step_job(job: &str) -> (String, String, String) {
+    let mut parts = job.split(" · ");
+    let words = parts.next().unwrap_or_default().to_owned();
+    let rest: Vec<&str> = parts.filter(|part| !part.ends_with('%')).collect();
+    let rate = rest.iter().find(|part| part.ends_with("/s")).copied().unwrap_or_default().to_owned();
+    let size = rest.iter().find(|part| !part.ends_with("/s")).copied().unwrap_or_default().to_owned();
+    (words, size, rate)
 }
 
 pub fn setup_failure(step: &mut StepItem, failure: &Failure) {
@@ -1367,6 +1381,7 @@ mod tests {
             meta: SharedString::default(),
             install_command: s("sudo dnf install gcc-c++"),
             progress: 0.0,
+            ..Default::default()
         };
         let failure = Failure::Packages(Box::new(crate::run::failure::MissingPackages {
             message: "mesa: install first: c++\n  Run PengVIn in a Distrobox (install.sh sets one up).".into(),

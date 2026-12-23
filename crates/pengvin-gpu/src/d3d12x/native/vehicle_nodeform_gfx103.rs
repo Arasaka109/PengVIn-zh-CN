@@ -86,7 +86,7 @@ mod tests {
         assert!(matches_abi(&opts));
 
         let mut nvidia = opts.clone();
-        nvidia.target = crate::vk::host::nvidia_target();
+        nvidia.target = super::super::tests::vehicle_target();
         assert!(matches_abi(&nvidia));
         let mutations: &[fn(&mut ShaderOptions)] = &[
             |o| o.target.addresses = pengvin_shader::Addresses::Identity,

@@ -157,14 +157,29 @@ impl Catalog {
         Some(pengvin_shader::spirv_shape(&module.words))
     }
 
-    fn read_translation(&self, recipe: &Key) -> Option<Module> {
-        let (module, cost, sig) = self.lookup_translation(recipe)?;
-        self.restored.fetch_add(1, Ordering::Relaxed);
-        self.saved_us.fetch_add(cost, Ordering::Relaxed);
+    fn touch_translation(&self, recipe: &Key, sig: &Key) {
         self.access(|db| {
             db.prepare_cached("UPDATE translations SET uses=uses+1,used=unixepoch() WHERE recipe=? AND signature=?")?
                 .execute(params![recipe, sig])
         });
+    }
+
+    fn read_translation(&self, recipe: &Key) -> Option<Module> {
+        let (module, cost, sig) = self.lookup_translation(recipe)?;
+        self.restored.fetch_add(1, Ordering::Relaxed);
+        self.saved_us.fetch_add(cost, Ordering::Relaxed);
+        if super::super::objects::warm::listing() && !super::super::objects::warm::background() {
+            let recipe = *recipe;
+            super::super::objects::warm::keep_binary(move || {
+                if let Some(catalog) =
+                    super::super::backend::initialized().and_then(|vk| vk.object_store.catalog.as_ref())
+                {
+                    catalog.touch_translation(&recipe, &sig);
+                }
+            });
+        } else {
+            self.touch_translation(recipe, &sig);
+        }
         Some(module)
     }
 

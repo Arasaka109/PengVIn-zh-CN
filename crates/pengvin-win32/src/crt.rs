@@ -1001,6 +1001,7 @@ pub(crate) unsafe extern "win64" fn qsort(
     for (i, slot) in indices.iter_mut().enumerate() {
         *slot = i;
     }
+    // It keeps equal items in place, which the title's ranked streaming list relies on once replaced.
     // A merge sort of our own, not `sort_by`: Rust's sort panics on a comparator that is not a total order,
     // which a title's may not be (a float compare meeting a NaN), and the panic would end the process.
     // MSVC's qsort returns some order for any comparator; so does this.

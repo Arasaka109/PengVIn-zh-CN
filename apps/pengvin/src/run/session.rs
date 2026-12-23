@@ -28,6 +28,8 @@ use super::plan::{Note, Plan};
 use super::report::{Event, Phase, Reporter, Stage};
 use super::spec::{self, Spec};
 use crate::settings::{self, Flag, Resolved};
+use crate::setup::Step;
+use crate::setup::mesa::{Installed, Mesa};
 
 pub struct Asked {
     pub file: Option<PathBuf>,
@@ -57,9 +59,12 @@ pub struct Session {
 impl Session {
     pub fn measurement(asked: &Asked) -> Result<Self, Vec<Failure>> {
         let session = Self::open(asked, "pengvin measure", Setup::Skip)?;
+        let settings = &session.plan.settings;
         for note in &session.plan.notes {
-            if let Note::Graphics(step, _) = note {
-                return Err(vec![Failure::Config(step.missing(&session.plan.settings))]);
+            match note {
+                Note::Graphics(Step::Mesa, _) if matches!(Mesa::of(settings).installed(), Installed::Stale) => {}
+                Note::Graphics(step, _) => return Err(vec![Failure::Config(step.missing(settings))]),
+                _ => {}
             }
         }
         Ok(session)
@@ -125,7 +130,7 @@ impl Session {
             plan.notes.push(Note::Settings(note));
         }
         if let Setup::Gameplay(reporter) | Setup::Benchmark(reporter) = setup {
-            use crate::setup::{Step, installing};
+            use crate::setup::installing;
 
             let mut pending: Vec<_> = plan.notes.iter().filter_map(|note| match note {
                 Note::Graphics(step, _) => Some(*step),
@@ -135,13 +140,23 @@ impl Session {
             if optional {
                 pending.retain(|step| *step != Step::RayRegeneration);
             }
+            if pending.contains(&Step::Mesa) {
+                pending.retain(|step| *step != Step::Mesa);
+                if let Err(failure) = installing(&resolved, &[Step::Mesa], command, reporter, step) {
+                    let mesa = Mesa::of(&resolved.settings);
+                    if child::stopped() || matches!(failure, Failure::Config(_) | Failure::Locked(_)) || !mesa.runs_this_version() {
+                        return Err(vec![failure]);
+                    }
+                    let title = mesa.title();
+                    tracing::warn!(reason = failure.message(), "{title} was not updated");
+                    reporter.note(&format!("{title} could not be updated, so the title runs with the one already installed."));
+                }
+                let moved = plan.notes.extract_if(.., |note| matches!(note, Note::Settings(_))).collect::<Vec<_>>();
+                (resolved, plan) = resolve(step)?;
+                plan.notes.extend(moved);
+            }
             if !pending.is_empty() {
                 installing(&resolved, &pending, command, reporter, step).map_err(|failure| vec![failure])?;
-                if pending.contains(&Step::Mesa) {
-                    let moved = plan.notes.extract_if(.., |note| matches!(note, Note::Settings(_))).collect::<Vec<_>>();
-                    (resolved, plan) = resolve(step)?;
-                    plan.notes.extend(moved);
-                }
             }
             if optional && let Err(failure) = installing(&resolved, &[Step::RayRegeneration], command, reporter, step) {
                 if child::stopped() || matches!(failure, Failure::Config(_) | Failure::Locked(_)) {

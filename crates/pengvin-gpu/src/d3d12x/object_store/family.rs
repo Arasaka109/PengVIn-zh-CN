@@ -10,7 +10,7 @@ use pengvin_probe::Mutex;
 use super::super::backend::{
     VK_SHADER_STAGE_COMPUTE_BIT, VK_SHADER_STAGE_FRAGMENT_BIT, VK_SHADER_STAGE_MESH_BIT_EXT,
 };
-use super::super::objects::{Link, StageInput};
+use super::super::objects::StageInput;
 use super::super::{first_use, precompile};
 use super::{HEADER_LEN, ObjectStore, ObjectStoreIdentity, SET_ASIDE, check_entry};
 
@@ -34,7 +34,9 @@ impl Kind {
     pub(crate) fn accepts(self, input: &StageInput) -> bool {
         match self {
             Self::Compute => {
-                input.stage == VK_SHADER_STAGE_COMPUTE_BIT && input.link == Link::default()
+                input.stage == VK_SHADER_STAGE_COMPUTE_BIT
+                    && input.link.next_stage == 0
+                    && input.link.flags & !crate::vk::generated::INDIRECT_BINDABLE == 0
             }
             Self::Pixel => input.stage == VK_SHADER_STAGE_FRAGMENT_BIT,
             Self::Mesh => {

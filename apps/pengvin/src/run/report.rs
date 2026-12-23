@@ -104,6 +104,8 @@ impl Event {
 
 pub enum Said {
     Installing(String),
+    /// The running step's text as its progress moves (a download's percent and speed): shown, not logged.
+    Progress(String),
     Event(Event),
     Output(Vec<u8>),
 }
@@ -189,6 +191,13 @@ impl Reporter {
         match &self.sink {
             Sink::Listener(listener) => listener(Said::Installing(stage.to_owned())),
             _ => self.note(stage),
+        }
+    }
+
+    /// The running step's text as its progress moves, for a window; a terminal has the tool's own bar.
+    pub fn progress(&self, text: &str) {
+        if let Sink::Listener(listener) = &self.sink {
+            listener(Said::Progress(text.to_owned()));
         }
     }
 

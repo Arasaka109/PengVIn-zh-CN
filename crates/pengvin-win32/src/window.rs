@@ -2285,6 +2285,9 @@ pub(crate) fn char_for(vk: u8, shift: bool) -> Option<char> {
         }),
         0x60..=0x69 => Some((vk - 0x60 + b'0') as char),
         0x20 => Some(' '),
+        0x08 => Some('\u{8}'),
+        0x09 => Some('\t'),
+        0x0D => Some('\r'),
         0xBA => Some(if shift { ':' } else { ';' }),
         0xBB => Some(if shift { '+' } else { '=' }),
         0xBC => Some(if shift { '<' } else { ',' }),
@@ -3159,6 +3162,9 @@ mod tests {
         assert_eq!(char_for(0x41, true), Some('A'));
         assert_eq!(char_for(0x31, true), Some('!'));
         assert_eq!(char_for(0x20, false), Some(' '));
+        for (vk, typed) in [(0x08, '\u{8}'), (0x09, '\t'), (0x0D, '\r')] {
+            assert_eq!(char_for(vk, false), Some(typed), "{vk:#x}");
+        }
         assert_eq!(unsafe { MapVirtualKeyW(0x41, 0) }, 0x1E);
         assert_eq!(unsafe { MapVirtualKeyW(0x41, 2) }, u32::from('a'));
         let mut rect = RECT {

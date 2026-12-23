@@ -27,13 +27,24 @@ impl Driver {
 
 /// The choices each driver answers in its own file, always in full: `..` would hide a missing answer.
 pub(super) struct DriverRules {
+    /// The driver's WSI understands `VkSwapchainImagesListedByUsePENGVIN` (patches/mesa.patch).
+    pub lists_swapchain_images_by_use: bool,
     pub headroom: HeadroomRule,
+    pub mesh_batches: super::MeshBatches,
     pub spills_to_system_only_memory: bool,
+    /// Which features may turn on `VK_KHR_shader_quad_control`; the card still has to qualify.
+    pub quad_control: super::QuadControlUses,
     pub spills_textures_on_budget: bool,
+    /// Residency never moves a buffer that shaders write to RAM.
+    pub keeps_written_buffers: bool,
     pub compile: CompilePolicy,
     /// Measure whether 32-bit denormals are flushed when the driver reports neither mode.
     pub probes_f32_flush: bool,
+    /// The driver can run the neural reconstruction network (the card still has to qualify).
+    pub neural_reconstruction: bool,
     pub shader: ShaderRules,
+    /// Import the dense title heap from RAM through a dma-buf (`VK_EXT_external_memory_dma_buf`).
+    pub imports_dma_buf_heap: bool,
 }
 
 /// The part of `ShaderFacts` that no Vulkan property reports.

@@ -4428,7 +4428,7 @@ index 6abb751..1e18ef7 100644
 +            .drawCount = 1,
 +         };
 +         radv_CmdDrawMeshTasksIndirect2EXT(commandBuffer, &info);
-+         repeat = pdev->info.gfx_level >= GFX12 && !radv_cmdbuf_has_stage(cmd_buffer, MESA_SHADER_TASK) &&
++         repeat = pdev->info.gfx_level >= GFX10_3 && !radv_cmdbuf_has_stage(cmd_buffer, MESA_SHADER_TASK) &&
 +                  !cmd_buffer->state.cond_render.enabled && !device->sqtt.bo && !device->debug_after_draw &&
 +                  !radv_pm4_on() && !cmd_buffer->pv.deep;
 +         continue;
@@ -14036,7 +14036,7 @@ index fbb8d69..be7eb63 100644
        spirv_print_asm(stderr, words, word_count);
  
 diff --git a/src/compiler/spirv/vtn_amd.c b/src/compiler/spirv/vtn_amd.c
-index 3adfaf8..964139e 100644
+index 3adfaf8..fd3698b 100644
 --- a/src/compiler/spirv/vtn_amd.c
 +++ b/src/compiler/spirv/vtn_amd.c
 @@ -5,6 +5,7 @@
@@ -14047,7 +14047,7 @@ index 3adfaf8..964139e 100644
  #include "GLSL.ext.AMD.h"
  
  bool
-@@ -215,3 +216,79 @@ vtn_handle_amd_shader_explicit_vertex_parameter_instruction(struct vtn_builder *
+@@ -215,3 +216,93 @@ vtn_handle_amd_shader_explicit_vertex_parameter_instruction(struct vtn_builder *
  
     return true;
  }
@@ -14070,6 +14070,20 @@ index 3adfaf8..964139e 100644
 +      /* Keep this distinct from f2f16(ffma): the mixed instruction rounds only once. */
 +      nir_def *result = nir_fma_f32_to_f16_amd(&b->nb, a, c, d, .base = ext_opcode - 3);
 +      vtn_push_nir_ssa(b, w[2], result);
++      return true;
++   }
++
++   /* Single-precision add (9) and multiply (10), each rounded toward zero. */
++   if ((uint32_t)ext_opcode == 9 || (uint32_t)ext_opcode == 10) {
++      vtn_fail_if(count != 7, "Invalid RADV.alu toward-zero instruction");
++      nir_def *a = vtn_get_nir_ssa(b, w[5]);
++      nir_def *c = vtn_get_nir_ssa(b, w[6]);
++      vtn_fail_if(a->bit_size != 32 || c->bit_size != 32 || a->num_components != 1 ||
++                  c->num_components != 1,
++                  "RADV.alu toward-zero arithmetic requires two scalar f32 sources");
++      vtn_push_nir_ssa(b, w[2],
++                       (uint32_t)ext_opcode == 9 ? nir_fadd_rtz_amd(&b->nb, a, c)
++                                                 : nir_fmul_rtz_amd(&b->nb, a, c));
 +      return true;
 +   }
 +
@@ -17714,10 +17728,30 @@ diff --git a/src/nouveau/vulkan/nvk_cmd_draw.c b/src/nouveau/vulkan/nvk_cmd_draw
  }
 
 diff --git a/src/nouveau/vulkan/nvk_device.c b/src/nouveau/vulkan/nvk_device.c
-index 40decf9..05a26b0 100644
+index 40decf9..11d34ac 100644
 --- a/src/nouveau/vulkan/nvk_device.c
 +++ b/src/nouveau/vulkan/nvk_device.c
-@@ -397,6 +397,9 @@ nvk_CreateDevice(VkPhysicalDevice physicalDevice,
+@@ -100,8 +100,17 @@ nvk_slm_area_ensure(struct nvk_device *dev,
+    size = align64(size, 0x20000);
+
+    struct nvkmd_mem *mem;
+-   result = nvkmd_dev_alloc_mem(dev->nvkmd, &dev->vk.base, size, 0,
+-                                NVKMD_MEM_LOCAL, &mem);
++   /* Every spill goes through this memory.  With NVKMD_MEM_LOCAL the kernel
++    * silently hands out system memory when VRAM is full, so ask for VRAM first
++    * and have it evict something else.
++    */
++   result = pdev->info.vram_size_B == 0 ? VK_ERROR_OUT_OF_DEVICE_MEMORY :
++      nvkmd_dev_alloc_mem(dev->nvkmd, &dev->vk.base, size, 0,
++                          NVKMD_MEM_VRAM, &mem);
++   if (result != VK_SUCCESS) {
++      result = nvkmd_dev_alloc_mem(dev->nvkmd, &dev->vk.base, size, 0,
++                                   NVKMD_MEM_LOCAL, &mem);
++   }
+    if (result != VK_SUCCESS)
+       return result;
+
+@@ -397,6 +406,9 @@ nvk_CreateDevice(VkPhysicalDevice physicalDevice,
           goto fail_mem_cache;
     }
 
@@ -17727,7 +17761,7 @@ index 40decf9..05a26b0 100644
     *pDevice = nvk_device_to_handle(dev);
 
     return VK_SUCCESS;
-@@ -467,6 +470,7 @@ nvk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
+@@ -467,6 +479,7 @@ nvk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
        nvkmd_mem_unref(dev->vab_memory);
 
     if (dev->nvkmd) {
@@ -23449,7 +23483,38 @@ diff --git a/src/nouveau/vulkan/nvk_cmd_clear.c b/src/nouveau/vulkan/nvk_cmd_cle
 diff --git a/src/nouveau/vulkan/nvk_queue.c b/src/nouveau/vulkan/nvk_queue.c
 --- a/src/nouveau/vulkan/nvk_queue.c
 +++ b/src/nouveau/vulkan/nvk_queue.c
-@@ -301,11 +301,36 @@
+@@ -202,8 +202,7 @@
+       return VK_SUCCESS;
+    }
+
+-   if (qss->mem)
+-      nvkmd_mem_unref(qss->mem);
++   struct nvkmd_mem *old_mem = qss->mem;
+    qss->mem = mem;
+    qss->bytes_per_warp = bytes_per_warp;
+    qss->bytes_per_tpc = bytes_per_tpc;
+@@ -249,7 +248,19 @@
+       }
+    }
+
+-   return nvk_queue_push(queue, p);
++   VkResult result = nvk_queue_push(queue, p);
++
++   /* Work already on this queue may still use the old area. It only ever
++    * grows, so this is rare enough to idle the queue before letting it go.
++    */
++   if (old_mem) {
++      VkResult sync_result = nvkmd_ctx_sync(queue->exec_ctx, &queue->vk.base);
++      if (result == VK_SUCCESS)
++         result = sync_result;
++      nvkmd_mem_unref(old_mem);
++   }
++
++   return result;
+ }
+
+ static VkResult
+@@ -301,11 +312,36 @@
     uint32_t exec_count = 0;
 
     util_dynarray_foreach(&cmd->pushes, struct nvk_cmd_push, push) {

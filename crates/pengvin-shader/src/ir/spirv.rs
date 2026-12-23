@@ -43,8 +43,8 @@ fn len(inst: &Inst, args: usize) -> usize {
     }
 }
 
-pub fn size(code: &Code) -> usize {
-    code.iter().map(|(inst, args)| len(inst, args.len())).sum()
+pub fn size(code: &Code, first: usize) -> usize {
+    code.insts[first..].iter().map(|inst| len(inst, code.args(inst).len())).sum()
 }
 
 struct Writer {
@@ -130,7 +130,7 @@ fn literals(op: u32) -> usize {
 
 pub fn write(mut module: Module) -> Vec<u32> {
     let mut out = Writer {
-        words: Vec::with_capacity(256 + size(&module.decls) + size(&module.functions)),
+        words: Vec::with_capacity(256 + size(&module.decls, 0) + size(&module.functions, 0)),
         glsl: module.glsl,
         imports: module.paired_waves.then_some((NVK_WAVE, 0)).into_iter().collect(),
         literals: Default::default(),

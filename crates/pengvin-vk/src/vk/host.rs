@@ -28,6 +28,19 @@ pub fn gfx11_native() -> bool {
     GFX11_NATIVE.get().copied().unwrap_or(false)
 }
 
+/// The features a driver uses `VK_KHR_shader_quad_control` for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QuadControlUses {
+    /// Mesh draws issued by multi-draw indirect.
+    pub mesh_multi_draw: bool,
+    /// Fragment quad derivatives in pixel shaders.
+    pub fragment_quad_derivatives: bool,
+}
+
+pub fn driver_quad_control(driver: u32) -> QuadControlUses {
+    driver::rules(driver).quad_control
+}
+
 const KIB: u64 = 1 << 10;
 const MIB: u64 = 1 << 20;
 
@@ -214,6 +227,20 @@ impl PoolPolicy {
     }
 }
 
+/// Which mesh draws the driver lets the title batch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MeshBatches {
+    /// Only a standalone native mesh stage: translated mesh grids require native lanes.
+    NativeMesh,
+    /// Translated mesh grids, on the cards whose generation supports them.
+    Grid,
+    Never,
+}
+
+pub fn driver_mesh_batches(driver: u32) -> MeshBatches {
+    driver::rules(driver).mesh_batches
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct QueueFacts {
     pub extra_groups_costly: bool,
@@ -232,6 +259,10 @@ impl QueueFacts {
     }
 }
 
+pub fn driver_imports_dma_buf_heap(driver: u32) -> bool {
+    driver::rules(driver).imports_dma_buf_heap
+}
+
 /// The memory type the patched RADV gives for objects at title addresses: no property flags, on a
 /// heap with no flags of exactly `VK_UM_IDENTITY_HEAP_SIZE_RADV`. No stock driver reports it.
 pub fn identity_type(memory: &VkPhysicalDeviceMemoryProperties) -> Option<u32> {
@@ -244,6 +275,10 @@ pub fn identity_type(memory: &VkPhysicalDeviceMemoryProperties) -> Option<u32> {
                 .is_some_and(|heap| heap.flags == 0 && heap.size == VK_UM_IDENTITY_HEAP_SIZE_RADV)
     })
     .map(|kind| kind as u32)
+}
+
+pub fn driver_runs_neural_reconstruction(driver: u32) -> bool {
+    driver::rules(driver).neural_reconstruction
 }
 
 pub fn driver_maps_title_memory(driver: u32, memory: &VkPhysicalDeviceMemoryProperties) -> bool {
@@ -641,6 +676,10 @@ impl TextureSweepPolicy {
     }
 }
 
+pub fn driver_lists_swapchain_images_by_use(driver: u32) -> bool {
+    driver::rules(driver).lists_swapchain_images_by_use
+}
+
 const fn supports_images_by_level(unified: Option<UmFeatures>) -> bool {
     matches!(
         unified,
@@ -767,6 +806,10 @@ impl MenuFacts {
 
     pub fn discrete_rdna3(vendor: u32, device: u32) -> bool {
         vendor == Self::VENDOR_AMD && matches!(device, 0x744c | 0x747e | 0x7480 | 0x7483)
+    }
+
+    pub fn small_rdna3(vendor: u32, device: u32) -> bool {
+        vendor == Self::VENDOR_AMD && matches!(device, 0x7480..=0x749F | 0x15BF | 0x15C8 | 0x1900 | 0x1901 | 0x150E | 0x1114)
     }
 
     fn rdna(device: u32) -> Rdna {
@@ -1147,6 +1190,7 @@ pub struct Host {
     pub low_half_structures: bool,
     pub texture_sweep: Option<TextureSweepPolicy>,
     pub pool: PoolPolicy,
+    pub keeps_written_buffers: bool,
     pub sparse_images: bool,
     pub provider: ProviderFacts,
     unified: Option<UmFeatures>,
@@ -1278,6 +1322,7 @@ impl Host {
             low_half_structures: caps.low_half_structures,
             texture_sweep: TextureSweepPolicy::for_host(mip_offsets || supports_images_by_level(unified)),
             pool,
+            keeps_written_buffers: driver::rules(ctx.driver_id).keeps_written_buffers,
             sparse_images: ctx.sparse_images,
             provider,
             unified,
@@ -1651,6 +1696,7 @@ mod tests {
             low_half_structures: false,
             texture_sweep: TextureSweepPolicy::for_host(supports_images_by_level(facts.unified)),
             pool: PoolPolicy::resolve(facts.unified.is_some(), facts.driver, &[], &[]),
+            keeps_written_buffers: driver::rules(facts.driver).keeps_written_buffers,
             sparse_images: false,
             provider: ProviderFacts::resolve(facts.unified, title_memory),
             unified: facts.unified,

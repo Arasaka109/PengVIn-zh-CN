@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use super::layout::Tile;
 use super::title::{Fault, Title};
 use super::{App, Icon, desk, picture, state};
-use crate::route::lock;
+use super::lock;
 
 /// The number of the first of their icons.
 const FIRST_ICON: u32 = 0x5048_0000;

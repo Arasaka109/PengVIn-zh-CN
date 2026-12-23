@@ -447,7 +447,7 @@ impl Chain {
             sType: VK_STRUCTURE_TYPE_SWAPCHAIN_IMAGES_LISTED_BY_USE_PENGVIN,
             pNext: ci.pNext,
         };
-        if ctx.driver_id == VK_DRIVER_ID_MESA_RADV {
+        if super::host::driver_lists_swapchain_images_by_use(ctx.driver_id) {
             ci.pNext = (&raw const order).cast();
         }
         let raw = VkError::output("vkCreateSwapchainKHR", |out| unsafe {

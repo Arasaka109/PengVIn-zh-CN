@@ -36,7 +36,8 @@ uvec2 traced(uvec2 p) {
 
 bool find(uvec2 p, uint at, out Learnt found, out uint material, out uint light) {
     uint ray = texelFetch(rays, ivec2(p), 0).x;
-    if (frame.objectCount == 0u || int(ray) >= 0 || ray == ~0u || (ray & UNTRACED) != 0u) return false;
+    uvec2 objects = frame.objects;
+    if (objects == uvec2(0u) || int(ray) >= 0 || ray == ~0u || (ray & UNTRACED) != 0u) return false;
     material = texelFetch(materials, ivec2(p), 0).x;
     uvec3 hit;
     if ((material & ~SPECIAL) >= min(frame.binCount, BINS) || !landed(at, hit)) return false;
@@ -48,7 +49,7 @@ bool find(uvec2 p, uint at, out Learnt found, out uint material, out uint light)
     vec3 from = seen * texelFetch(depths, ivec2(p), 0).x;
     found.ray = at;
     uint turns;
-    uint slot = recall(hit, from + d * reach - world(), d, reach, found, turns);
+    uint slot = recall(objects, hit, from + d * reach - world(), d, reach, found, turns);
     vec4 surface = texelFetch(surfaces, ivec2(q), 0);
     bool spread = surface.a >= ROUGH && dot(octahedral(bytes(surface.rgb)), facet) < MIRRORED;
     light = UNLIT;

@@ -214,7 +214,6 @@ pub struct Steps {
 }
 
 pub enum Note {
-    Mesa(String),
     Graphics(crate::setup::Step, String),
     Hud,
     Memory,
@@ -342,8 +341,7 @@ impl Note {
 
     pub fn message(&self) -> &str {
         match self {
-            Self::Mesa(text)
-            | Self::Graphics(_, text)
+            Self::Graphics(_, text)
             | Self::Settings(text)
             | Self::Rebar(text)
             | Self::PageTables(text)
@@ -592,11 +590,17 @@ impl Plan {
         }
         if let Some(kind) = driver.mesa(settings) {
             use crate::setup::{Step, mesa};
-            if let mesa::Installed::Broken { library } = mesa::Mesa::of(settings).installed() {
-                let title = kind.title();
-                notes.push(Note::Graphics(Step::Mesa, format!("{title} needs {library}, which is gone from this system, and will be built again before launch")));
-            } else if let Some(note) = mesa::stale(settings) {
-                notes.push(Note::Mesa(note));
+            let title = kind.title();
+            match mesa::Mesa::of(settings).installed() {
+                mesa::Installed::Broken { library } => notes.push(Note::Graphics(
+                    Step::Mesa,
+                    format!("{title} needs {library}, which is gone from this system, and will be built again before launch"),
+                )),
+                mesa::Installed::Stale => notes.push(Note::Graphics(
+                    Step::Mesa,
+                    format!("{title} is from another PengVIn version and will be updated before launch"),
+                )),
+                mesa::Installed::Missing | mesa::Installed::Current => {}
             }
         }
         for step in crate::setup::pending(settings) {

@@ -393,7 +393,7 @@ impl Native {
             };
             let hit = inputs.merge(u, frame)?;
             (inputs, hit)
-        } else if rr::active(Part::Reflections) {
+        } else if rr::active(Part::Reflections) && !reflections::full() {
             let dispatch = crate::external::upscaler_dispatches();
             let Some((inputs, hit)) = take_with_hit(&HIT, dispatch, u.motion.image, size, materials)
             else {

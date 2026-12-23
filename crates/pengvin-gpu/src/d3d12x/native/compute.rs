@@ -63,6 +63,10 @@ fn irradiance(t: &Target) -> bool {
     raw(t) && t.f2i_sat && t.log2
 }
 
+fn nvk(t: &Target) -> bool {
+    t.indexed_nvidia() && t.nvk_ir && !t.log2 && !t.turns
+}
+
 pub(super) const GATHER: Kernel = Kernel {
     bytes: 14_848,
     digest: [
@@ -173,13 +177,7 @@ pub(super) const SHADE_VERIFY: Kernel = Kernel {
         cbv(5, 1, 0x220, 0),
         cbv(5, 1, 0x240, 3),
     ],
-    supports: |o| {
-        if o.target.indexed_nvidia() {
-            o.target.nvk_ir && !o.target.log2 && !o.target.turns
-        } else {
-            irradiance(&o.target) && o.target.turns
-        }
-    },
+    supports: |o| nvk(&o.target) || irradiance(&o.target) && o.target.turns,
 };
 
 fn probe_rays(o: &ShaderOptions) -> bool {
@@ -276,7 +274,10 @@ pub(super) const SHADE: Kernel = Kernel {
         cbv(5, 1, 0x1e0, 0),
         cbv(5, 1, 0x200, 3),
     ],
-    supports: |o| irradiance(&o.target) && o.target.turns && o.target.wave64 == Wave64::Native,
+    supports: |o| {
+        nvk(&o.target)
+            || irradiance(&o.target) && o.target.turns && o.target.wave64 == Wave64::Native
+    },
 };
 
 pub(super) const RAY_BINNING: Kernel = Kernel {
@@ -346,7 +347,7 @@ pub(super) const PRIMARY_SHADE: Kernel = Kernel {
         cbv(5, 1, 0x200, 0),
         cbv(5, 1, 0x220, 3),
     ],
-    supports: |o| irradiance(&o.target) && o.target.turns,
+    supports: |o| nvk(&o.target) || irradiance(&o.target) && o.target.turns,
 };
 
 #[cfg(test)]

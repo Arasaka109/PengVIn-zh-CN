@@ -7,7 +7,7 @@ pub(super) fn candidate(
     driver: u32,
     extensions: &HashMap<String, u32>,
 ) -> bool {
-    driver == VK_DRIVER_ID_MESA_RADV
+    super::super::host::driver_runs_neural_reconstruction(driver)
         && MenuFacts::resolve(props.vendor_id, props.device_id, "").rdna
             == super::super::host::Rdna::Rdna4
         && extensions.contains_key("VK_KHR_workgroup_memory_explicit_layout")

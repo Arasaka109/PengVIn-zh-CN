@@ -316,6 +316,7 @@ pub fn register_exit_flush(f: fn()) {
 /// Stops any active hidraw rumble and runs the registered pre-exit flush callback, if any.
 pub fn flush_before_exit() {
     crate::input::pad::stop_active_hid_rumble();
+    crate::input::pad::free_held_triggers();
     let ptr = EXIT_FLUSH.load(Ordering::Acquire);
     if ptr != 0 {
         // SAFETY: `ptr` was stored from a valid `fn()` by [`register_exit_flush`].

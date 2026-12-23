@@ -13,6 +13,7 @@ use super::xmem::{self, PageError, PhysicalWrite};
 use pengvin_probe::{Condvar, Mutex, MutexGuard};
 
 use pengvin_core::callback::Callbacks;
+use pengvin_core::diagnostics::FileFault;
 use pengvin_formats::bcpack::{self, Tables};
 use pengvin_win32::file_hooks::{self, Plan};
 
@@ -155,6 +156,7 @@ extern "win64" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out:
             normalized_path: std::sync::OnceLock::new(),
             id: std::sync::OnceLock::new(),
             claims,
+            fault_told: AtomicBool::new(false),
         },
     );
     OPENED_FILES
@@ -272,6 +274,12 @@ static FACTORY_VTABLE: Methods<16> = Methods([
     missing::<15> as *const (),
 ]);
 
+static ON_FILE_FAULT: OnceLock<fn(&str, FileFault)> = OnceLock::new();
+
+pub fn on_file_fault(tell: fn(&str, FileFault)) {
+    let _ = ON_FILE_FAULT.set(tell);
+}
+
 struct File {
     files: Files,
     raw_path: String,
@@ -280,6 +288,20 @@ struct File {
     /// The watchers that claimed the file when it was opened; their `close` comes with the
     /// file's last reference, which a request holds until it has run.
     claims: Option<Arc<file_hooks::Claims>>,
+    fault_told: AtomicBool,
+}
+
+impl File {
+    fn tell(&self, fault: FileFault) {
+        if self.claims.is_some() || HAS_MOD_OVERRIDES.load(Ordering::Acquire) {
+            return;
+        }
+        if let Some(tell) = ON_FILE_FAULT.get()
+            && !self.fault_told.swap(true, Ordering::Relaxed)
+        {
+            tell(self.raw_path.rsplit(['\\', '/']).next().unwrap_or(&self.raw_path), fault);
+        }
+    }
 }
 
 static HAS_MOD_OVERRIDES: AtomicBool = AtomicBool::new(false);
@@ -1406,6 +1428,10 @@ fn execute_into(request: &Request, mut target: Target<'_>) -> Delivery {
             hr = format_args!("{:#010x}", hr as u32),
             "dstorage: request failed: {why}"
         );
+        let damaged = hr == END_OF_FILE || hr == INVALID_DATA && options & (ZLIB | BCPACK) != 0;
+        if damaged && options & MEMORY_SOURCE == 0 && !request.source.is_null() {
+            unsafe { &*request.source.cast::<Instance<File>>() }.state.tell(FileFault::Damaged);
+        }
         hr
     };
     if options & !(ZLIB | BCPACK | PAGE_DESTINATION | MEMORY_SOURCE) != 0 {
@@ -2042,6 +2068,7 @@ fn read_from(request: &Request, out: &mut [u8], short: bool) -> Result<usize, HR
                     done,
                     "dstorage: a read of the file failed"
                 );
+                file.tell(FileFault::Unreadable);
                 return Err(from_win32(&error));
             }
         }

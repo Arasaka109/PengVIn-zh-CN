@@ -9,34 +9,60 @@ layout(binding = 10, rgba16f) writeonly uniform image2D albedo;
 layout(binding = 11, rgba16f) writeonly uniform image2D noisy;
 
 const int REACH = 2;
+const int GROUP = int(gl_WorkGroupSize.x);
+const int SIDE = (GROUP - 1) * 4 + 2 * REACH + 1;
 
-vec3 lightAt(ivec2 q) {
-    return unpackLight(texelFetch(signal, pattern == 1u ? ivec2(q.x, q.y >> 1) : q, 0).x);
+// Neighbouring pixels share most of what they read: the group reads each texel once.
+struct Texel {
+    float depth;
+    uint normal;
+    uint light;
+};
+shared Texel texels[SIDE * SIDE];
+
+uint lightAt(ivec2 q) {
+    return texelFetch(signal, pattern == 1u ? ivec2(q.x, q.y >> 1) : q, 0).x;
+}
+
+bool holdsLight(ivec2 offset) {
+    return pattern == 0u || ((offset.x ^ offset.y) & 1) == 0;
 }
 
 void main() {
+    ivec2 size = textureSize(depth, 0);
+    ivec2 corner = ivec2(gl_WorkGroupID.xy) * GROUP * 4 - REACH;
+    for (int y = int(gl_LocalInvocationID.y); y < SIDE; y += GROUP) {
+        for (int x = int(gl_LocalInvocationID.x); x < SIDE; x += GROUP) {
+            ivec2 at = corner + ivec2(x, y);
+            Texel texel = Texel(0.0, 0u, 0u);
+            if (holdsLight(at) && all(greaterThanEqual(at, ivec2(0))) && all(lessThan(at, size)))
+                texel = Texel(texelFetch(depth, at, 0).x, octahedronBits(texelFetch(normalGloss, at, 0)), lightAt(at));
+            texels[y * SIDE + x] = texel;
+        }
+    }
+    barrier();
+
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
     if (any(greaterThanEqual(p, imageSize(noisy)))) return;
-    ivec2 size = textureSize(depth, 0);
     vec2 invSize = 1.0 / vec2(size);
     ivec2 q = p * 4;
     storeSurface(p, q, invSize);
     imageStore(albedo, p, texelFetch(base, q, 0));
 
-    Point own = surfaceAt(q, invSize);
-    vec3 total = lightAt(q);
+    int middle = (int(gl_LocalInvocationID.y) * 4 + REACH) * SIDE + int(gl_LocalInvocationID.x) * 4 + REACH;
+    Texel here = texels[middle];
+    vec3 total = unpackLight(here.light);
     float mass = 1.0;
-    if (own.inverseDepth > 0.0) {
+    if (here.depth > 0.0) {
+        Point own = Point(inverseZ(here.depth), viewRay((vec2(q) + 0.5) * invSize), direction(octahedron(here.normal)));
         for (int y = -REACH; y <= REACH; ++y) {
             for (int x = -REACH; x <= REACH; ++x) {
-                ivec2 at = q + ivec2(x, y);
-                if ((x == 0 && y == 0) || any(lessThan(at, ivec2(0))) || any(greaterThanEqual(at, size))) continue;
-                if (pattern == 1u && ((x ^ y) & 1) != 0) continue;
-                Point other = surfaceAt(at, invSize);
-                if (!sameSurface(own, other.inverseDepth, other.ray)) continue;
+                if ((x == 0 && y == 0) || !holdsLight(ivec2(x, y))) continue;
+                Texel other = texels[middle + y * SIDE + x];
+                if (other.depth <= 0.0 || !sameSurface(own, inverseZ(other.depth), viewRay((vec2(q + ivec2(x, y)) + 0.5) * invSize))) continue;
                 float weight = (abs(x) == REACH ? 0.5 : 1.0) * (abs(y) == REACH ? 0.5 : 1.0)
-                    * smoothstep(0.95, 1.0, dot(own.normal, other.normal));
-                total += lightAt(at) * weight;
+                    * smoothstep(0.95, 1.0, dot(own.normal, direction(octahedron(other.normal))));
+                total += unpackLight(other.light) * weight;
                 mass += weight;
             }
         }

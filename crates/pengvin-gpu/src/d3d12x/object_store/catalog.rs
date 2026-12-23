@@ -98,12 +98,20 @@ fn disable_cow_if_new(path: &Path) {
     let _ = path;
 }
 
+const BATCH_BUSY_TIMEOUT: Duration = Duration::from_secs(2);
+const LIVE_BUSY_TIMEOUT: Duration = Duration::from_millis(25);
+const DISCARD_BATCH: usize = 256;
+const DELETE_STAGES_SQL: &str =
+    "DELETE FROM stages INDEXED BY stage_content WHERE root=? AND content=?";
+const DELETE_TRANSLATIONS_SQL: &str =
+    "DELETE FROM translations INDEXED BY modules WHERE digest=?";
+
 fn connect(base: &Path) -> rusqlite::Result<Connection> {
     disable_cow_if_new(&base.join(DATABASE));
     disable_cow_if_new(&base.join(format!("{DATABASE}-wal")));
     disable_cow_if_new(&base.join(format!("{DATABASE}-shm")));
     let db = Connection::open(base.join(DATABASE))?;
-    db.busy_timeout(Duration::from_secs(2))?;
+    db.busy_timeout(BATCH_BUSY_TIMEOUT)?;
     db.execute_batch(
         "PRAGMA journal_mode=WAL;
          PRAGMA synchronous=NORMAL;
@@ -217,6 +225,14 @@ pub(in crate::d3d12x) struct Catalog {
 
 impl Catalog {
     pub(super) fn open(base: &Path, id: ObjectStoreIdentity) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::open_with_mode(base, id, super::super::objects::warm::listing())
+    }
+
+    fn open_with_mode(
+        base: &Path,
+        id: ObjectStoreIdentity,
+        live: bool,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         let guard = File::options()
             .read(true)
             .write(true)
@@ -239,8 +255,12 @@ impl Catalog {
                 id.layout
             ],
         )?;
+        let receipts = Receipts::open(&db, &root)?;
+        if live {
+            db.busy_timeout(LIVE_BUSY_TIMEOUT)?;
+        }
         Ok(Self {
-            receipts: Receipts::open(&db, &root)?,
+            receipts,
             db: Mutex::new(db),
             _guard: guard,
             base: base.to_owned(),
@@ -770,50 +790,138 @@ pub(super) fn priorities(base: &Path) -> HashMap<Key, (u64, u64, u64)> {
 }
 
 pub(super) fn discard_missing(base: &Path, removed: &std::collections::HashSet<Key>) {
+    if removed.is_empty() {
+        return;
+    }
     let discard = || -> rusqlite::Result<()> {
         let mut db = connect(base)?;
-        let tx = db.transaction()?;
-        // `binaries` is keyed by (root,key): a key alone would walk the whole table once per removed key, so each
-        // key is looked up under every root instead.
-        let roots: Vec<String> = tx
-            .prepare("SELECT DISTINCT root FROM stores UNION SELECT DISTINCT root FROM binaries")?
-            .query_map([], |r| r.get(0))?
-            .collect::<rusqlite::Result<Vec<String>>>()?
-            .into_iter()
-            .filter(|root| valid_root(root))
-            .collect();
-        for key in removed {
-            for root in &roots {
-                let listed = tx
-                    .prepare_cached(
-                        "SELECT EXISTS(SELECT 1 FROM binaries WHERE root=?1 AND key=?2)
-                             OR EXISTS(SELECT 1 FROM stages WHERE root=?1 AND content=?2)",
-                    )?
-                    .query_row(params![root, key], |row| row.get::<_, bool>(0))?;
-                if !listed || ObjectStore::entry_path_in(&base.join(root), key).exists() {
-                    continue;
-                }
-                tx.prepare_cached("DELETE FROM binaries WHERE root=? AND key=?")?
-                    .execute(params![root, key])?;
-                if !ObjectStore::entry_path_in(&base.join(format!("{root}-merged")), key).exists() {
-                    tx.prepare_cached("DELETE FROM stages WHERE root=? AND content=?")?
-                        .execute(params![root, key])?;
+        discard_missing_in(&mut db, base, removed, DISCARD_BATCH)?;
+        Ok(())
+    };
+    let _ = discard();
+}
+
+fn discard_missing_in(
+    db: &mut Connection,
+    base: &Path,
+    removed: &std::collections::HashSet<Key>,
+    batch_size: usize,
+) -> rusqlite::Result<usize> {
+    if removed.is_empty() {
+        return Ok(0);
+    }
+    // `binaries` is keyed by (root,key): a key alone would walk the whole table once per removed key, so each
+    // key is looked up under every root instead. Checks and filesystem stats run outside any write transaction,
+    // and confirmed deletes commit in small indexed batches so live title threads never stall on SQLite locks.
+    let roots: Vec<String> = db
+        .prepare(
+            "SELECT DISTINCT root FROM stores
+             UNION SELECT DISTINCT root FROM binaries
+             UNION SELECT DISTINCT root FROM stages",
+        )?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<String>>>()?
+        .into_iter()
+        .filter(|root| valid_root(root))
+        .collect();
+    let root_dirs: Vec<(PathBuf, PathBuf)> = roots
+        .iter()
+        .map(|root| (base.join(root), base.join(format!("{root}-merged"))))
+        .collect();
+    let translations_dir = base.join("translations-v1");
+    let batch_limit = batch_size.max(1);
+    let mut drop_binaries: Vec<(usize, Key)> = Vec::new();
+    let mut drop_stages: Vec<(usize, Key)> = Vec::new();
+    let mut drop_translations: Vec<Key> = Vec::new();
+    let mut commits = 0usize;
+
+    let flush = |db: &mut Connection,
+                 drop_binaries: &mut Vec<(usize, Key)>,
+                 drop_stages: &mut Vec<(usize, Key)>,
+                 drop_translations: &mut Vec<Key>,
+                 commits: &mut usize|
+     -> rusqlite::Result<()> {
+        if drop_binaries.is_empty() && drop_stages.is_empty() && drop_translations.is_empty() {
+            return Ok(());
+        }
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        {
+            if !drop_binaries.is_empty() {
+                let mut del = tx.prepare_cached("DELETE FROM binaries WHERE root=? AND key=?")?;
+                for &(root_idx, ref key) in drop_binaries.iter() {
+                    del.execute(params![&roots[root_idx], key])?;
                 }
             }
+            if !drop_stages.is_empty() {
+                let mut del = tx.prepare_cached(DELETE_STAGES_SQL)?;
+                for &(root_idx, ref key) in drop_stages.iter() {
+                    del.execute(params![&roots[root_idx], key])?;
+                }
+            }
+            if !drop_translations.is_empty() {
+                let mut del = tx.prepare_cached(DELETE_TRANSLATIONS_SQL)?;
+                for key in drop_translations.iter() {
+                    del.execute([key])?;
+                }
+            }
+        }
+        tx.commit()?;
+        drop_binaries.clear();
+        drop_stages.clear();
+        drop_translations.clear();
+        *commits += 1;
+        Ok(())
+    };
+
+    for key in removed {
+        for (root_idx, root) in roots.iter().enumerate() {
+            let (has_binary, has_stage): (bool, bool) = db
+                .prepare_cached(
+                    "SELECT EXISTS(SELECT 1 FROM binaries WHERE root=?1 AND key=?2),
+                            EXISTS(SELECT 1 FROM stages WHERE root=?1 AND content=?2)",
+                )?
+                .query_row(params![root, key], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            if !(has_binary || has_stage) || ObjectStore::entry_path_in(&root_dirs[root_idx].0, key).exists() {
+                continue;
+            }
+            if has_binary {
+                drop_binaries.push((root_idx, *key));
+            }
+            if has_stage && !ObjectStore::entry_path_in(&root_dirs[root_idx].1, key).exists() {
+                drop_stages.push((root_idx, *key));
+            }
+        }
+        let has_translation: bool = db
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM translations WHERE digest=?1)")?
+            .query_row([key], |row| row.get(0))?;
+        if has_translation {
             let hex = hex_32(key);
-            if !base
-                .join("translations-v1")
+            if !translations_dir
                 .join(&hex[..2])
                 .join(format!("{hex}.zst"))
                 .exists()
             {
-                tx.prepare_cached("DELETE FROM translations WHERE digest=?")?
-                    .execute([key])?;
+                drop_translations.push(*key);
             }
         }
-        tx.commit()
-    };
-    let _ = discard();
+        if drop_binaries.len() + drop_stages.len() + drop_translations.len() >= batch_limit {
+            flush(
+                db,
+                &mut drop_binaries,
+                &mut drop_stages,
+                &mut drop_translations,
+                &mut commits,
+            )?;
+        }
+    }
+    flush(
+        db,
+        &mut drop_binaries,
+        &mut drop_stages,
+        &mut drop_translations,
+        &mut commits,
+    )?;
+    Ok(commits)
 }
 
 #[derive(Clone, Copy, Default)]
@@ -1322,5 +1430,95 @@ mod tests {
         let cache_size: i64 = db.query_row("PRAGMA cache_size", [], |r| r.get(0)).unwrap();
         assert_eq!(wal_pages, 8192);
         assert_eq!(cache_size, -16384);
+    }
+
+    #[test]
+    fn discard_missing_uses_stage_content_index_and_commits_in_bounded_batches() {
+        // Arrange: populate stages with multiple (input, proof) rows per content, plus -merged and live files.
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let root = "v2-aaaaaaaaaaaaaaaa";
+        let mut db = connect(base).unwrap();
+        let stages_plan: Vec<String> = db
+            .prepare(&format!("EXPLAIN QUERY PLAN {DELETE_STAGES_SQL}"))
+            .unwrap()
+            .query_map(params![root, key(0)], |r| r.get(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(
+            stages_plan.iter().any(|detail| detail.contains("INDEX stage_content")),
+            "DELETE FROM stages must use stage_content index, got {stages_plan:?}"
+        );
+        let trans_plan: Vec<String> = db
+            .prepare(&format!("EXPLAIN QUERY PLAN {DELETE_TRANSLATIONS_SQL}"))
+            .unwrap()
+            .query_map([key(0)], |r| r.get(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(
+            trans_plan.iter().any(|detail| detail.contains("INDEX modules")),
+            "DELETE FROM translations must use modules index, got {trans_plan:?}"
+        );
+
+        // Contents 0..5 are removed; content 3 stays in -merged, content 4 stays in root, content 5 is not removed.
+        for n in 0..6u32 {
+            for copy in 0..2u32 {
+                db.execute(
+                    "INSERT INTO stages(root,input,proof,content,seal) VALUES (?,?,?,?,?)",
+                    params![root, key(100 + n * 2 + copy), key(200 + copy), key(n), [0u8; 32]],
+                )
+                .unwrap();
+            }
+        }
+        let kept_merged = ObjectStore::entry_path_in(&base.join(format!("{root}-merged")), &key(3));
+        std::fs::create_dir_all(kept_merged.parent().unwrap()).unwrap();
+        std::fs::write(&kept_merged, b"x").unwrap();
+        let kept_root = ObjectStore::entry_path_in(&base.join(root), &key(4));
+        std::fs::create_dir_all(kept_root.parent().unwrap()).unwrap();
+        std::fs::write(&kept_root, b"x").unwrap();
+
+        // Act: remove keys 0..5 with a small batch size (2) so multiple transactions must commit.
+        let removed: HashSet<Key> = (0..5u32).map(key).collect();
+        let commits = discard_missing_in(&mut db, base, &removed, 2).unwrap();
+
+        // Assert: 3 missing contents (0, 1, 2) commit across 2 batches (2 + 1), while 3, 4, and 5 remain.
+        assert_eq!(commits, 2, "3 deleted stage contents at batch_size=2 must commit in 2 transactions");
+        let remaining: Vec<u32> = db
+            .prepare("SELECT DISTINCT content FROM stages WHERE root=? ORDER BY content")
+            .unwrap()
+            .query_map([root], |r| {
+                let bytes: Vec<u8> = r.get(0)?;
+                Ok(u32::from_le_bytes(bytes[..4].try_into().unwrap()))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(remaining, [3, 4, 5]);
+    }
+
+    #[test]
+    fn live_catalog_uses_short_busy_timeout_while_batch_keeps_full_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = ObjectStoreIdentity {
+            device: (0x1002, 0x7550),
+            shader_binary_uuid: [0x11; 16],
+            shader_binary_version: 3,
+            bindings: [0x22; 32],
+            layout: [0x33; 32],
+            indexed: None,
+        };
+        let cases = [
+            ("live title", true, LIVE_BUSY_TIMEOUT.as_millis() as i64),
+            ("batch / precompile", false, BATCH_BUSY_TIMEOUT.as_millis() as i64),
+        ];
+        for (name, live, want_ms) in cases {
+            let catalog = Catalog::open_with_mode(dir.path(), id, live).unwrap();
+            let got_ms: i64 = catalog
+                .access(|db| db.query_row("PRAGMA busy_timeout", [], |r| r.get(0)))
+                .unwrap();
+            assert_eq!(got_ms, want_ms, "case {name}");
+        }
     }
 }

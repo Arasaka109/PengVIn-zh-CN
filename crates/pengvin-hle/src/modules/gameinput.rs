@@ -469,7 +469,7 @@ struct Sample {
 
 trait Source: Send {
     fn sample(&mut self) -> Sample;
-    fn rumble(&mut self, low: u16, high: u16);
+    fn rumble(&mut self, low: u16, high: u16, owner: Option<u64>);
 }
 
 fn merged(a: PadState, b: PadState) -> PadState {
@@ -884,6 +884,7 @@ pub(crate) struct Hub {
     devices: [Device; DEVICES],
     source: Mutex<Box<dyn Source>>,
     pending_rumble: AtomicU64,
+    rumble_owner: fn() -> Option<u64>,
     state: Mutex<State>,
     returned: Condvar,
 }
@@ -907,7 +908,7 @@ fn now() -> u64 {
 }
 
 impl Hub {
-    fn with(source: Box<dyn Source>) -> &'static Hub {
+    fn with(source: Box<dyn Source>, rumble_owner: fn() -> Option<u64>) -> &'static Hub {
         let hub = Box::into_raw(Box::new(Hub {
             object: Object {
                 vtable: &INPUT,
@@ -916,6 +917,7 @@ impl Hub {
             devices: std::array::from_fn(Device::new),
             source: Mutex::new(source),
             pending_rumble: AtomicU64::new(0),
+            rumble_owner,
             state: Mutex::new(State {
                 slots: Default::default(),
                 callbacks: Vec::new(),
@@ -943,7 +945,7 @@ impl Hub {
     }
 
     fn start(source: Box<dyn Source>) -> &'static Hub {
-        let hub = Hub::with(source);
+        let hub = Hub::with(source, x11_host::rumble_owner);
         hub.poll();
         let polling = crate::title_thread::spawn("pengvin-input-poll", move || {
             loop {
@@ -967,7 +969,10 @@ impl Hub {
 
     fn drain_pending_rumble(&self, source: &mut dyn Source) {
         while let pending @ 1.. = self.pending_rumble.swap(0, Ordering::AcqRel) {
-            source.rumble(((pending >> 16) & 0xffff) as u16, (pending & 0xffff) as u16);
+            let owner = (self.rumble_owner)();
+            if let Some((low, high)) = queued_levels(pending, owner) {
+                source.rumble(low, high, owner);
+            }
         }
     }
 
@@ -1917,6 +1922,21 @@ pub fn set_rumble_strength(strength: crate::settings::RumbleStrength) {
     RUMBLE_STRENGTH.store(strength.get().to_bits(), Ordering::Relaxed);
 }
 
+// Keep both motors and their owner in one publication. Zero means empty, one in
+// the upper word means muted. The other tags hold the low 31 generation bits
+// for the interval between posting a request and draining it on the next poll.
+fn pack_rumble(low: u16, high: u16, owner: Option<u64>) -> u64 {
+    let tag = owner.map_or(1, |generation| generation as u32 | 0x8000_0000);
+    (u64::from(tag) << 32) | (u64::from(low) << 16) | u64::from(high)
+}
+
+fn queued_levels(pending: u64, owner: Option<u64>) -> Option<(u16, u16)> {
+    let levels = ((pending >> 16) as u16, pending as u16);
+    // A stop always reaches the device, even across a handoff.
+    (levels == (0, 0) || (owner.is_some() && pending == pack_rumble(levels.0, levels.1, owner)))
+        .then_some(levels)
+}
+
 // shortcut: trigger motors are dropped (XInput has none); the title sends trigger levels in slot 0x50.
 extern "win64" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     // SAFETY: one of our devices.
@@ -1936,7 +1956,7 @@ extern "win64" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     let hub = device.hub();
     // Never stall a title thread behind `pengvin-input-poll`'s `Host::sample()` I/O: publish the
     // latest levels and apply them immediately if `source` is free, else hand off to the poll thread.
-    let packed = (1u64 << 32) | (u64::from(low) << 16) | u64::from(high);
+    let packed = pack_rumble(low, high, (hub.rumble_owner)());
     hub.pending_rumble.store(packed, Ordering::Release);
     if let Ok(mut source) = hub.source.try_lock() {
         hub.drain_pending_rumble(&mut **source);
@@ -2997,22 +3017,24 @@ fn scripted(benchmark_accept: bool) -> Vec<(u8, bool)> {
 /// Remember physical IDs so a benchmark or device switch stops only motors we started.
 #[derive(Default)]
 struct Rumble {
-    running: [Option<u64>; PADS],
+    // Physical device and keyboard takeover count when its motors started.
+    running: [Option<(u64, u64)>; PADS],
 }
 
 impl Rumble {
-    fn request(&mut self, slot: usize, id: u64, levels: (u16, u16), enabled: bool) -> bool {
-        let start = levels != (0, 0);
-        if start && !enabled {
-            return false;
-        }
-        self.running[slot] = start.then_some(id);
+    fn request(&mut self, slot: usize, id: u64, levels: (u16, u16), owner: Option<u64>) -> bool {
+        self.running[slot] = match (levels, owner) {
+            ((0, 0), _) => None,
+            (_, Some(generation)) => Some((id, generation)),
+            (_, None) => return false,
+        };
         true
     }
 
-    fn poll(&mut self, enabled: bool, mut stop: impl FnMut(u64)) {
-        if !enabled {
-            for id in self.running.iter_mut().filter_map(Option::take) {
+    fn poll(&mut self, owner: Option<u64>, mut stop: impl FnMut(u64)) {
+        for motor in &mut self.running {
+            if let Some((id, generation)) = *motor && owner != Some(generation) {
+                *motor = None;
                 stop(id);
             }
         }
@@ -3030,6 +3052,7 @@ fn merge_rumble(title: (u16, u16), mods: (u16, u16), strength: f32) -> (u16, u16
 /// levels, so a mod's pulse starts and stops without the title asking again.
 #[derive(Default)]
 struct Shaking {
+    owner: Option<u64>,
     title: (u16, u16),
     mods: [(u16, u16); PADS],
     sent: [Option<(u64, (u16, u16))>; PADS],
@@ -3082,9 +3105,12 @@ impl Shaking {
         }
     }
 
-    /// Rumble was switched off and every running motor stopped.
-    fn stopped(&mut self) {
-        self.sent = [None; PADS];
+    // Either a title request or a poll can be first after a keyboard takeover.
+    // A later mod pulse must not bring back the previous session's title levels.
+    fn set_owner(&mut self, owner: Option<u64>) {
+        if self.owner != owner {
+            *self = Self { owner, ..Self::default() };
+        }
     }
 }
 
@@ -3109,9 +3135,9 @@ mod x11_host {
         injected_keys: Vec<u8>,
     }
 
-    fn rumble_enabled() -> bool {
-        rico::keyboard_events::pad_first()
-            && !pengvin_runtime::script_hook::benchmark_controls_player()
+    pub(super) fn rumble_owner() -> Option<u64> {
+        let (pad, generation) = rico::keyboard_events::pad_ownership();
+        (pad && !pengvin_runtime::script_hook::benchmark_controls_player()).then_some(generation)
     }
 
     const MARK_KEY: u8 = 0x7B;
@@ -3145,13 +3171,11 @@ mod x11_host {
             let pad_active = focused || crate::settings::try_settings().is_some_and(|s| s.background_gamepad);
             let host = self.pads.in_use(pad_active);
             // A sustained effect may have no further requests after the switch.
-            let rumble_on = rumble_enabled();
-            self.rumble.poll(rumble_on, |id| {
+            let owner = rumble_owner();
+            self.shaking.set_owner(owner);
+            self.rumble.poll(owner, |id| {
                 self.pads.rumble(id, 0, 0);
             });
-            if !rumble_on {
-                self.shaking.stopped();
-            }
             let keys_seq = mouse::next_snapshot_seq();
             let mut real = if focused { window::keys_down() } else { Vec::new() };
             let host_keys = focused.then(|| (keys_seq, real.clone()));
@@ -3357,7 +3381,7 @@ mod x11_host {
                 let strength = rumble_strength().get();
                 let (rumble, pads) = (&mut self.rumble, &mut self.pads);
                 self.shaking.mods(asked, &self.pad_slots, strength, |slot, id, levels| {
-                    let sent = rumble.request(slot, id, levels, rumble_on);
+                    let sent = rumble.request(slot, id, levels, owner);
                     if sent {
                         pads.rumble(id, levels.0, levels.1);
                     }
@@ -3376,12 +3400,12 @@ mod x11_host {
             }
         }
 
-        fn rumble(&mut self, low: u16, high: u16) {
-            let active = rumble_enabled();
+        fn rumble(&mut self, low: u16, high: u16, owner: Option<u64>) {
+            self.shaking.set_owner(owner);
             let strength = rumble_strength().get();
             let (rumble, pads) = (&mut self.rumble, &mut self.pads);
             self.shaking.title((low, high), &self.pad_slots, strength, |slot, id, levels| {
-                let sent = rumble.request(slot, id, levels, active);
+                let sent = rumble.request(slot, id, levels, owner);
                 if sent {
                     pads.rumble(id, levels.0, levels.1);
                 }
@@ -3435,6 +3459,7 @@ mod rumble_merge_tests {
     #[test]
     fn a_mods_pulse_sends_once_stops_at_its_deadline_and_leaves_the_titles_level() {
         let mut shaking = Shaking::default();
+        shaking.set_owner(Some(0));
         let seats = [Some(7), None, Some(9), None];
         type Sent = Vec<(usize, u64, (u16, u16))>;
         fn send(sent: &mut Sent, ok: bool) -> impl FnMut(usize, u64, (u16, u16)) -> bool + '_ {
@@ -3469,7 +3494,7 @@ mod rumble_merge_tests {
         sent.clear();
 
         // Refused while rumble is off: tried again on the next change, after a stop.
-        shaking.stopped();
+        shaking.set_owner(None);
         mods[2] = (0x4000, 0x4000);
         shaking.mods(mods, &seats, 1.0, send(&mut sent, false));
         assert_eq!(sent.len(), 2, "both seats differ from stopped motors");
@@ -3482,6 +3507,26 @@ mod rumble_merge_tests {
         shaking.mods(mods, &[Some(8), None, Some(9), None], 1.0, send(&mut sent, true));
         assert_eq!(sent, [(0, 8, (0x8000, 0))]);
     }
+
+    #[test]
+    fn a_mod_pulse_after_keyboard_takeover_cannot_restore_old_title_levels() {
+        let mut shaking = Shaking::default();
+        let seats = [Some(7), None, None, None];
+        let mut mods = [(0, 0); pengvin_runtime::mods::MAX_PAD_SLOTS];
+        mods[0] = (0, 500);
+        shaking.set_owner(Some(0));
+        shaking.title((900, 0), &seats, 1.0, |_, _, _| true);
+        let mut sent = Vec::new();
+        for generation in [0, 1, 1] {
+            shaking.set_owner(Some(generation));
+            shaking.mods(mods, &seats, 1.0, |_, _, levels| {
+                sent.push(levels);
+                true
+            });
+        }
+        assert_eq!(sent, [(900, 500), (0, 500)]);
+    }
+
 }
 
 #[cfg(test)]
@@ -4162,7 +4207,7 @@ mod tests {
             }
         }
 
-        fn rumble(&mut self, low: u16, high: u16) {
+        fn rumble(&mut self, low: u16, high: u16, _: Option<u64>) {
             let mut host = self.0.lock().unwrap();
             for (slot, pad) in host.pads.into_iter().enumerate() {
                 if pad.is_some() {
@@ -4174,7 +4219,7 @@ mod tests {
 
     fn fake() -> (&'static Hub, Arc<Mutex<FakeHost>>) {
         let host = Arc::new(Mutex::new(FakeHost::default()));
-        let hub = Hub::with(Box::new(Fake(Arc::clone(&host))));
+        let hub = Hub::with(Box::new(Fake(Arc::clone(&host))), || Some(0));
         hub.poll();
         (hub, host)
     }
@@ -4468,7 +4513,7 @@ mod tests {
             raise(&INSIDE);
             raised(&LEAVE);
         }
-        let hub = Hub::with(Box::new(Fake(Arc::default())));
+        let hub = Hub::with(Box::new(Fake(Arc::default())), || Some(0));
         let token = register_with(hub, GAMEPAD_KIND, 0, (&raw const hub.object).cast_mut().cast(), slow);
         let poller = std::thread::spawn(|| hub.poll());
         assert!(raised(&INSIDE), "the callback never ran");
@@ -4487,26 +4532,60 @@ mod tests {
     }
 
     #[test]
+    fn deferred_motor_levels_do_not_cross_a_keyboard_takeover() {
+        let generation = Some(7);
+        let next = Some(8);
+        let effect = pack_rumble(11, 22, generation);
+        assert_eq!(queued_levels(effect, generation), Some((11, 22)));
+        assert_eq!(queued_levels(effect, None), None);
+        assert_eq!(queued_levels(effect, next), None);
+        assert_eq!(queued_levels(pack_rumble(11, 22, None), next), None);
+        assert_eq!(queued_levels(pack_rumble(33, 44, next), next), Some((33, 44)));
+        for owner in [generation, None] {
+            let stop = pack_rumble(0, 0, owner);
+            assert_ne!(stop, 0);
+            assert_eq!(queued_levels(stop, next), Some((0, 0)));
+        }
+    }
+
+    #[test]
     fn keyboard_stops_running_motors_once_and_does_not_replay_effects() {
         let mut rumble = Rumble::default();
         let mut stopped = Vec::new();
-        assert!(!rumble.request(0, 10, (0, 1), false));
-        assert!(rumble.request(0, 10, (1, 0), true));
-        assert!(rumble.request(2, 20, (0, 1), true));
-        assert!(rumble.request(1, 15, (1, 1), true));
-        assert!(rumble.request(1, 15, (0, 0), true));
-        rumble.poll(true, |id| stopped.push(id));
+        assert!(!rumble.request(0, 10, (0, 1), None));
+        assert!(rumble.request(0, 10, (1, 0), Some(0)));
+        assert!(rumble.request(2, 20, (0, 1), Some(0)));
+        assert!(rumble.request(1, 15, (1, 1), Some(0)));
+        assert!(rumble.request(1, 15, (0, 0), Some(0)));
+        rumble.poll(Some(0), |id| stopped.push(id));
         assert!(stopped.is_empty());
-        rumble.poll(false, |id| stopped.push(id));
+        rumble.poll(None, |id| stopped.push(id));
         assert_eq!(stopped, [10, 20]);
-        assert!(!rumble.request(0, 10, (1, 1), false));
-        assert!(rumble.request(0, 10, (0, 0), false));
-        rumble.poll(false, |id| stopped.push(id));
-        rumble.poll(true, |id| stopped.push(id));
+        assert!(!rumble.request(0, 10, (1, 1), None));
+        assert!(rumble.request(0, 10, (0, 0), None));
+        rumble.poll(None, |id| stopped.push(id));
+        rumble.poll(Some(0), |id| stopped.push(id));
         assert_eq!(stopped, [10, 20]);
-        assert!(rumble.request(0, 30, (1, 1), true));
-        rumble.poll(false, |id| stopped.push(id));
+        assert!(rumble.request(0, 30, (1, 1), Some(0)));
+        rumble.poll(None, |id| stopped.push(id));
         assert_eq!(stopped, [10, 20, 30]);
+    }
+
+    #[test]
+    fn a_keyboard_takeover_between_polls_stops_only_the_previous_effects() {
+        let mut rumble = Rumble::default();
+        let mut stopped = Vec::new();
+        for slot in 0..2 {
+            assert!(rumble.request(slot, 10 + slot as u64, (1, 0), Some(0)));
+        }
+
+        // Pad, keyboard, pad between samples. The second pad has a fresh effect.
+        assert!(rumble.request(1, 11, (0, 1), Some(1)));
+        rumble.poll(Some(1), |id| stopped.push(id));
+        rumble.poll(Some(1), |id| stopped.push(id));
+        assert_eq!(stopped, [10]);
+        rumble.poll(None, |id| stopped.push(id));
+        assert_eq!(stopped, [10, 11]);
     }
 
     #[test]
@@ -4908,7 +4987,7 @@ mod tests {
                 }
             }
 
-            fn rumble(&mut self, low: u16, high: u16) {
+            fn rumble(&mut self, low: u16, high: u16, _: Option<u64>) {
                 self.rumble.lock().unwrap().push((low, high));
             }
         }
@@ -4922,7 +5001,7 @@ mod tests {
             release: release_rx,
             timed_out: Arc::clone(&timed_out),
             rumble: Arc::clone(&rumble_log),
-        }));
+        }), || Some(0));
 
         std::thread::scope(|scope| {
             let mut release = ReleaseOnDrop(Some(release_tx));

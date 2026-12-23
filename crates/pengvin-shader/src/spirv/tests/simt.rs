@@ -99,6 +99,7 @@ enum Ptr {
     Phys { addr: u64, ty: u32 },
     Input { builtin: Option<u32>, at: usize },
     Push(usize),
+    Image { array: u32, slot: u32 },
     Globals(u64),
     Zero,
     Output { ty: u32, builtin: Option<u32>, index: Option<usize> },
@@ -344,6 +345,8 @@ pub(super) struct Trace {
     pub(super) loads: Vec<(u64, u64)>,
     pub(super) undefined: BTreeSet<u64>,
     pub(super) workgroup_accesses: Vec<(u32, usize)>,
+    /// The array and the slot of every image written.
+    pub(super) image_writes: Vec<(u32, u32)>,
     stores: HashMap<u64, usize>,
 }
 
@@ -403,6 +406,7 @@ pub(super) fn run(module: &Module<'_>, group: Option<usize>, push: &[u32], space
                 SC_INPUT => Ptr::Input { builtin: builtins.get(&id).copied(), at: 0 },
                 SC_PUSH_CONSTANT => Ptr::Push(0),
                 SC_UNIFORM => Ptr::Globals(0),
+                SC_UNIFORM_CONSTANT => Ptr::Image { array: id, slot: 0 },
                 SC_OUTPUT => Ptr::Output { ty: pointee, builtin: builtins.get(&id).copied(), index: None },
                 _ => Ptr::Zero,
             };
@@ -693,6 +697,7 @@ impl Lane {
                             Ptr::Output { ty, builtin, index }
                         }
                         Ptr::Push(at) => Ptr::Push(at + i),
+                        Ptr::Image { array, .. } => Ptr::Image { array, slot: i as u32 },
                         Ptr::Globals(_) => Ptr::Globals(i as u64),
                         Ptr::Input { builtin, .. } => Ptr::Input { builtin, at: i },
                         other => other,
@@ -732,6 +737,7 @@ impl Lane {
                     Ptr::Push(at) => (0..n).map(|k| def(u64::from(push.get(at + k).copied().unwrap_or(0)))).collect(),
                     Ptr::Globals(member) => vec![def(if member == 1 { *space } else { 0 }); n],
                     Ptr::Input { builtin, at } => (0..n).map(|k| def(builtin_value(builtin, id, at + k))).collect(),
+                    Ptr::Image { array, slot } => vec![def(u64::from(array) << 32 | u64::from(slot))],
                     Ptr::Output { .. } | Ptr::Zero => vec![def(0); n],
                 }
             }
@@ -1457,6 +1463,8 @@ impl Lane {
             }
             OP_IMAGE_READ => (0..4).map(|i| def(u64::from(mem[&i]))).collect(),
             OP_IMAGE_WRITE => {
+                let image = s(&a[0]).bits;
+                trace.image_writes.push(((image >> 32) as u32, image as u32));
                 for (i, c) in v(&a[2]).iter().enumerate() {
                     assert!(!c.undefined());
                     mem.insert(i as u64 + 4, c.bits as u32);

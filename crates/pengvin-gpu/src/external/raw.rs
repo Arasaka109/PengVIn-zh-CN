@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use super::{constants, rr, words};
@@ -68,6 +68,7 @@ enum Cleaner {
 static OFFERED: OnceLock<()> = OnceLock::new();
 static REGENERATION: OnceLock<()> = OnceLock::new();
 static WORD: AtomicU32 = AtomicU32::new(0);
+static FULL: AtomicBool = AtomicBool::new(false);
 static CLEANER: AtomicU32 = AtomicU32::new(Cleaner::Title as u32);
 static RECONSTRUCTED: AtomicU32 = AtomicU32::new(0);
 static REFUSALS: AtomicU32 = AtomicU32::new(0);
@@ -112,6 +113,7 @@ fn recent(last: u32, now: u32) -> bool {
 
 pub fn begin(full: bool) -> bool {
     discard_zero::full_reflections(full);
+    FULL.store(full, Ordering::Relaxed);
     let now = now();
     let cleaner = if !full || !rr::active(Part::Reflections) {
         Cleaner::Title
@@ -137,6 +139,11 @@ pub(crate) fn word() -> u32 {
 
 fn cleaned_by(cleaner: Cleaner) -> bool {
     CLEANER.load(Ordering::Relaxed) == cleaner as u32
+}
+
+/// Rays at full resolution leave no half-resolution hit distance to capture.
+pub(super) fn full() -> bool {
+    FULL.load(Ordering::Relaxed)
 }
 
 pub(super) fn reconstructs() -> bool {

@@ -11,47 +11,70 @@ layout(binding = 3, r32ui) uniform uimage2D radiance;
 
 const float ENOUGH = 0.25;
 
+// The filtered texels around the group, one row and column more than its pixels lie between on each side.
+// With a checkerboard the group covers twice the height.
+const ivec2 NODES = ivec2(5, 7);
+struct Node {
+    float inverseDepth;
+    vec3 ray;
+    vec3 normal;
+    vec3 light;
+};
+shared Node nodes[NODES.x * NODES.y];
+
 vec3 color = vec3(0.0);
 float mass = 0.0;
 
-void gather(Point own, ivec2 node, ivec2 last, vec2 invSize, float weight) {
-    if (weight <= 0.0 || any(lessThan(node, ivec2(0))) || any(greaterThan(node, last))) return;
+Node nodeAt(ivec2 node, ivec2 last, vec2 invSize) {
+    Node none = Node(0.0, vec3(0.0), vec3(0.0), vec3(0.0));
+    if (any(lessThan(node, ivec2(0))) || any(greaterThan(node, last))) return none;
     ivec2 q = node * 4;
     float d = texelFetch(depth, q, 0).x;
-    if (d <= 0.0 || !sameSurface(own, inverseZ(d), viewRay((vec2(q) + 0.5) * invSize))) return;
-    weight *= smoothstep(0.95, 1.0, dot(own.normal, direction(octahedron(texelFetch(normalGloss, q, 0)))));
-    if (weight <= 0.0) return;
     vec3 clean = texelFetch(filtered, node, 0).rgb;
-    if (!all(greaterThanEqual(clean, vec3(0.0))) || any(isinf(clean))) return;
-    color += clean * weight;
+    if (d <= 0.0 || !all(greaterThanEqual(clean, vec3(0.0))) || any(isinf(clean))) return none;
+    return Node(inverseZ(d), viewRay((vec2(q) + 0.5) * invSize), direction(octahedron(texelFetch(normalGloss, q, 0))), clean);
+}
+
+void gather(Point own, int index, float weight) {
+    if (weight <= 0.0 || !sameSurface(own, nodes[index].inverseDepth, nodes[index].ray)) return;
+    weight *= smoothstep(0.95, 1.0, dot(own.normal, nodes[index].normal));
+    if (weight <= 0.0) return;
+    color += nodes[index].light * weight;
     mass += weight;
 }
 
 void main() {
+    ivec2 size = textureSize(depth, 0);
+    vec2 invSize = 1.0 / vec2(size);
+    ivec2 last = (size - 1) >> 2;
+    ivec2 corner = (ivec2(gl_WorkGroupID.xy * gl_WorkGroupSize.xy) << ivec2(0, pattern) >> 2) - 1;
+    int index = int(gl_LocalInvocationIndex);
+    if (index < NODES.x * NODES.y)
+        nodes[index] = nodeAt(corner + ivec2(index % NODES.x, index / NODES.x), last, invSize);
+    barrier();
+
     ivec2 at = ivec2(gl_GlobalInvocationID.xy);
     if (any(greaterThanEqual(at, imageSize(radiance)))) return;
-    ivec2 size = textureSize(depth, 0);
     ivec2 pixel = pattern == 1u ? ivec2(at.x, at.y * 2 + (at.x & 1)) : at;
     if (any(greaterThanEqual(pixel, size))) return;
     float d = texelFetch(depth, pixel, 0).x;
     if (d <= 0.0) return;
-    vec2 invSize = 1.0 / vec2(size);
     Point own = Point(inverseZ(d), viewRay((vec2(pixel) + 0.5) * invSize),
                       direction(octahedron(texelFetch(normalGloss, pixel, 0))));
-    ivec2 last = (size - 1) >> 2;
-    ivec2 node = pixel >> 2;
+    ivec2 local = (pixel >> 2) - corner;
+    int node = local.y * NODES.x + local.x;
     vec2 f = vec2(pixel & 3) * 0.25;
     for (int i = 0; i < 4; ++i) {
         ivec2 offset = ivec2(i & 1, i >> 1);
         vec2 w = mix(1.0 - f, f, vec2(offset));
-        gather(own, node + offset, last, invSize, w.x * w.y);
+        gather(own, node + offset.y * NODES.x + offset.x, w.x * w.y);
     }
     if (mass < ENOUGH) {
         for (int y = -1; y <= 2; ++y) {
             for (int x = -1; x <= 2; ++x) {
                 if (x >= 0 && x <= 1 && y >= 0 && y <= 1) continue;
                 vec2 away = vec2(x, y) - f;
-                gather(own, node + ivec2(x, y), last, invSize, 0.25 * exp2(-dot(away, away)));
+                gather(own, node + y * NODES.x + x, 0.25 * exp2(-dot(away, away)));
             }
         }
     }

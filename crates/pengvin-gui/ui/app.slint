@@ -52,7 +52,7 @@ export struct ProfileItem { name: string, colour: color, active: bool, overrides
 // One of the things a check row sums up, shown when the row is opened.
 export struct CheckPart { title: string, detail: string, mark: Mark }
 export struct CheckItem { title: string, detail: string, mark: Mark, action: CheckAction, parts: [CheckPart], command: string }
-export struct StepItem { component: Component, title: string, state: StepState, meta: string, install-command: string, progress: float }
+export struct StepItem { component: Component, title: string, state: StepState, meta: string, install-command: string, progress: float, rate: string, size: string }
 export struct SettingItem { key: string, section: string, section-note: string, title: string, help: string, problem: string, kind: SettingKind, on: bool, number: float, low: float, high: float, step: float, text: string, placeholder: string, choices: [string], chosen: int, shown: string, open: bool, here: bool, resettable: bool, unavailable: bool, warn: bool }
 export struct Place { label: string, icon: string, shown: string, path: string }
 // A row of the export and import picker: a group's heading (`some` when only part of it is on), or one setting of an
@@ -2357,8 +2357,38 @@ component SettingsNav inherits Rectangle {
     if App.controls-ready: NavItem { x: 0px; y: root.own-top + root.pitch * 6; width: parent.width; title: "Controls"; icon: "gamepad"; selected: root.own == 6; activate => { root.go(3); } }
 }
 
+// A small ring that fills clockwise from the top with `value` (0 to 1), its percent inside. At 0 an arc turns.
+component ProgressRing inherits Rectangle {
+    in property <float> value;
+    property <bool> known: root.value > 0;
+    property <float> sweep: root.known ? clamp(root.value, 0, 0.9999) : 0.25;
+    property <angle> start: root.known ? -90deg : mod(animation-tick() / 1100ms, 1.0) * 360deg - 90deg;
+    property <angle> end: root.start + root.sweep * 360deg;
+    width: 44px; height: 44px;
+    Path {
+        width: 100%; height: 100%; viewbox-width: 44; viewbox-height: 44;
+        commands: "M 22 3 A 19 19 0 1 1 21.99 3";
+        stroke: Ink.control; stroke-width: 3px; fill: transparent;
+    }
+    Path {
+        width: 100%; height: 100%; viewbox-width: 44; viewbox-height: 44;
+        commands: "M \{22 + 19 * cos(root.start)} \{22 + 19 * sin(root.start)} A 19 19 0 \{root.sweep > 0.5 ? 1 : 0} 1 \{22 + 19 * cos(root.end)} \{22 + 19 * sin(root.end)}";
+        stroke: Ink.accent; stroke-width: 3px; fill: transparent; stroke-line-cap: round;
+    }
+    // Two digits fit inside the ring; a full one shows a check instead of a "100%" that would touch it.
+    property <int> percent: round(clamp(root.value, 0, 1) * 100);
+    if root.known && root.percent < 100: Text {
+        text: "\{root.percent}%"; color: Ink.text; font-size: 10px; font-weight: Ink.semibold;
+        horizontal-alignment: center; vertical-alignment: center; width: 100%; height: 100%;
+    }
+    if root.known && root.percent >= 100: Icon { name: "check"; colour: Ink.ok; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; }
+}
+
 component StepRow inherits Rectangle {
     in property <StepItem> item;
+    in property <bool> has-log;
+    in property <bool> log-shown;
+    callback toggle-log();
     property <bool> running: item.state == StepState.running;
     property <bool> quiet: item.state == StepState.needed || item.state == StepState.skipped || item.state == StepState.optional;
     HorizontalLayout {
@@ -2368,17 +2398,37 @@ component StepRow inherits Rectangle {
             colour: root.item.state == StepState.done ? Ink.ok : root.running || root.item.state == StepState.failed ? Ink.accent : Ink.line; } }
         VerticalLayout {
             alignment: center; spacing: Ink.space-1; horizontal-stretch: 1;
-            Text { text: root.item.title; color: root.quiet ? Ink.muted : Ink.text; font-size: Ink.body-size; font-weight: Ink.semibold; }
-            Caption { text: root.item.meta; min-height: self.preferred-height; }
-            if root.running && root.item.progress > 0: VerticalLayout { padding-top: Ink.space-1;
-                Rectangle { height: Ink.space-1; border-radius: self.height / 2; background: Ink.control; clip: true;
-                    Rectangle { x: 0; width: parent.width * root.item.progress; border-radius: parent.height / 2; background: Ink.accent; } } }
+            // A long title or path ends in "…" before it reaches the buttons; the pointer on it shows it whole.
+            Rectangle { min-width: 0; height: title.preferred-height;
+                title := Text { width: parent.width; text: root.item.title; color: root.quiet ? Ink.muted : Ink.text;
+                    font-size: Ink.body-size; font-weight: Ink.semibold; overflow: elide; }
+                if title.preferred-width > title.width: Tooltip { text: @markdown("\{root.item.title}"); }
+            }
+            // A failure's note keeps all its lines: it says what to do.
+            if root.item.meta != "" && root.item.state != StepState.failed: Rectangle { min-width: 0; height: meta.preferred-height;
+                meta := Caption { width: parent.width; text: root.item.meta; wrap: no-wrap; overflow: elide; }
+                if meta.preferred-width > meta.width: Tooltip { text: @markdown("\{root.item.meta}"); }
+            }
+            if root.item.state == StepState.failed: Caption { text: root.item.meta; min-height: self.preferred-height; min-width: 0; }
         }
-        if root.item.component == Component.dlssnr: VerticalLayout { alignment: center;
+        // The model can also come from a file of one's own instead of the download.
+        if root.item.component == Component.dlssnr && !root.running: VerticalLayout { alignment: center;
             Action { label: "Choose file…"; icon: "folder"; kind: ActionKind.quiet; enabled: App.free; activate => { App.choose-model(); } }
         }
+        // While it runs: the download's speed over a "Show log" link, and a ring that fills with the step's progress,
+        // its percent inside (the size done would repeat it); without a percent yet, a short arc turns.
+        if root.running || (root.item.state == StepState.failed && root.has-log): VerticalLayout {
+            alignment: center; spacing: 2px;
+            if root.running && root.item.rate != "": Text { text: root.item.rate; color: Ink.text; font-size: Ink.caption-size;
+                font-weight: Ink.medium; horizontal-alignment: right; }
+            if root.has-log: HorizontalLayout { alignment: end;
+                TextLink { label: root.log-shown ? "Hide log" : "Show log"; activate => { root.toggle-log(); } } }
+        }
+        if root.running: VerticalLayout { alignment: center; ProgressRing { value: root.item.progress; } }
+        // The step's own button: Install, and Cancel while it runs.
         VerticalLayout { alignment: center;
-            Action {
+            if root.running: StopAction {}
+            if !root.running: Action {
                 label: root.item.state == StepState.done ? "Check files" : root.item.state == StepState.failed ? "Retry" : "Install";
                 icon: root.item.state == StepState.failed ? "refresh" : "download";
                 enabled: App.free; activate => { App.setup(root.item.component); }
@@ -2750,26 +2800,41 @@ component SetupModal inherits Modal {
                 }
                 HorizontalLayout {
                     spacing: Ink.space-2; alignment: end;
-                    if root.has-log: VerticalLayout { alignment: center;
-                        TextLink { label: root.show-log ? "Hide log" : "Show log"; activate => { root.show-log = !root.show-log; } }
+                    // While a step runs, its row has Show log; once none does, the last log opens from here.
+                    if root.has-log && !root.show-log && App.activity != Activity.setting-up: VerticalLayout { alignment: center;
+                        TextLink { label: "Show log"; activate => { root.show-log = true; } }
                     }
-                    if App.activity == Activity.setting-up: VerticalLayout { alignment: center; StopAction {} }
                     VerticalLayout { alignment: center;
                         IconButton { icon: "x"; quiet: true; size: 34px; accessible-label: "Close"; activate => { root.leave(); } }
                     }
                 }
             }
             Rectangle { height: 1px; background: Ink.line-soft; }
-            ScrollView {
+            // The log: the step it belongs to at the top, the log under it, and Back to the list.
+            if root.show-log && root.has-log: VerticalLayout {
+                spacing: Ink.space-3; vertical-stretch: 1;
+                HorizontalLayout { alignment: start; vertical-stretch: 0;
+                    Action { label: "Back"; icon: "arrow-left"; kind: ActionKind.quiet; activate => { root.show-log = false; } } }
+                // Only the running or failed step shows; the others take no room, and no spacing between them.
+                VerticalLayout { spacing: 0; vertical-stretch: 0;
+                    for step in App.steps: VerticalLayout { spacing: 0; vertical-stretch: 0;
+                        if step.state == StepState.running || step.state == StepState.failed: Card { VerticalLayout {
+                            padding-left: Ink.space-5; padding-right: Ink.space-5;
+                            StepRow { item: step; has-log: root.has-log; log-shown: true; toggle-log => { root.show-log = false; } }
+                        } }
+                    }
+                }
+                LogPane { vertical-stretch: 1; min-height: 320px; name: "Installation log"; text: App.output; source: App.output-source; }
+            }
+            if !(root.show-log && root.has-log): ScrollView {
                 content-width: self.visible-width;
-                vertical-stretch: root.show-log && root.has-log ? 0 : 1;
-                max-height: root.show-log && root.has-log ? 220px : 1000px;
+                vertical-stretch: 1;
                 VerticalLayout { alignment: start;
                     if App.steps.length > 0: Card { VerticalLayout {
                         padding-left: Ink.space-5; padding-right: Ink.space-5;
                         for step[i] in App.steps: VerticalLayout {
                             if i > 0: Rectangle { height: 1px; background: Ink.line-soft; }
-                            StepRow { item: step; }
+                            StepRow { item: step; has-log: root.has-log; toggle-log => { root.show-log = true; } }
                             if step.install-command != "": VerticalLayout {
                                 padding-bottom: Ink.space-4;
                                 InstallCommand { command: step.install-command; }
@@ -2778,7 +2843,6 @@ component SetupModal inherits Modal {
                     } }
                 }
             }
-            if root.show-log && root.has-log: LogPane { vertical-stretch: 1; min-height: 220px; name: "Installation log"; text: App.output; source: App.output-source; }
         }
     }
 }

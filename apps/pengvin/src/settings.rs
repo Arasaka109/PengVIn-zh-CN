@@ -395,7 +395,7 @@ pengvin_core::section! {
         #[help = "Turn off to save memory and keep ray tracing disabled for the whole session."]
         pub load_ray_tracing: bool = true,
         #[title = "Ray tracing"]
-        #[help = "Minimal turns off most ray-traced effects. Custom lets you choose which ones stay."]
+        #[help = "Minimal turns off most ray-traced effects and can make rooms very dark."]
         pub ray_tracing: RayTracing = RayTracing::On,
         #[title = "Ray-traced reflections"]
         #[help = "With Ray tracing on Custom: reflections in glass, water and shiny surfaces."]
@@ -2222,6 +2222,9 @@ impl Settings {
         }
         if matches!(origins.of("dev.compute_lanes"), Source::Default) {
             self.dev.compute_lanes = !tuned || self.display.frame_generation == FrameGeneration::Fsr;
+        }
+        if matches!(origins.of("dev.recoded_shaders"), Source::Default) {
+            self.dev.recoded_shaders = !card.is_some_and(|card| MenuFacts::small_rdna3(card.vendor, card.device));
         }
         let threads_default = matches!(origins.of("experiments.recording_threads"), Source::Default);
         let async_default = matches!(origins.of("experiments.recording_async_compute"), Source::Default);

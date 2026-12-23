@@ -548,15 +548,27 @@ impl<'a> LoweringCtx<'a> {
 
         self.b.label(write_lbl);
         self.invalidate_cache();
-        self.indexed_emit_uav_write_dispatch(
-            udim,
-            &img_h,
-            non_uniform,
-            coord_arr,
-            p[4],
-            is_ms,
-            p[5],
-        );
+        if udim == UDIM_2D_ARRAY {
+            // The title fills its lamps' shadow maps with array stores through plain 2D views, and each shape has its
+            // own table: the view's slot in the array table is another image.
+            let shape_mask = self.b.const_u32(0xF);
+            let shape = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[p[1], shape_mask]);
+            let sdim_2d = self.b.const_u32(SDIM_2D);
+            let plain = self.b.emit_res(OP_I_EQUAL, bool_ty, &[shape, sdim_2d]);
+            let [plain_lbl, array_lbl, merge_lbl] = [(); 3].map(|()| self.b.alloc_id());
+            self.b.selection_merge(merge_lbl);
+            self.b.branch_cond(plain, plain_lbl, array_lbl);
+            for (label, udim) in [(plain_lbl, UDIM_2D), (array_lbl, UDIM_2D_ARRAY)] {
+                self.b.label(label);
+                self.invalidate_cache();
+                self.indexed_emit_uav_write_dispatch(udim, &img_h, non_uniform, coord_arr, p[4], is_ms, p[5]);
+                self.b.branch(merge_lbl);
+            }
+            self.b.label(merge_lbl);
+            self.invalidate_cache();
+        } else {
+            self.indexed_emit_uav_write_dispatch(udim, &img_h, non_uniform, coord_arr, p[4], is_ms, p[5]);
+        }
         self.b.branch(done_lbl);
 
         self.b.label(done_lbl);

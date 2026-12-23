@@ -4,14 +4,18 @@ use crate::vk::host::{
 };
 
 pub(in crate::vk::host) const RULES: DriverRules = DriverRules {
+    lists_swapchain_images_by_use: false,
     // Keep 1/16 of VRAM (clamped to 768 MiB–1 GiB, capped at half the heap) free to avoid driver
     // PCIe migrations and `vkQueueSubmit2` stalls (#13, #259).
     headroom: HeadroomRule {
         share: 16,
         clamp: Some((768 * MIB, 1024 * MIB)),
     },
+    mesh_batches: crate::vk::host::MeshBatches::NativeMesh,
     spills_to_system_only_memory: true,
+    quad_control: crate::vk::host::QuadControlUses { mesh_multi_draw: false, fragment_quad_derivatives: true },
     spills_textures_on_budget: true,
+    keeps_written_buffers: false,
     compile: CompilePolicy {
         shared_compile_gate: true,
         play_concurrency: Some(ConcurrencyCap {
@@ -58,6 +62,7 @@ pub(in crate::vk::host) const RULES: DriverRules = DriverRules {
         precompile_heavy_min_bytes: 64 << 20,
     },
     probes_f32_flush: true,
+    neural_reconstruction: false,
     shader: ShaderRules {
         pack_half_not_rtz: true,
         uniform_mesh_outputs: true,
@@ -73,4 +78,5 @@ pub(in crate::vk::host) const RULES: DriverRules = DriverRules {
         log2: false,
         abs_as_select: true,
     },
+    imports_dma_buf_heap: false,
 };

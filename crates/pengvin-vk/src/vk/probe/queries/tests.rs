@@ -392,6 +392,24 @@ fn typed_thunks_forward_negative_offsets_high_bit_counts_pointers_and_stack_args
 }
 
 #[test]
+fn a_grouped_compute_pass_gets_its_own_stamp() {
+    let _guard = DRIVER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    static SEEN: Mutex<Option<(VkCommandBuffer, u32, u64)>> = Mutex::new(None);
+    unsafe extern "system" fn target(cmd: VkCommandBuffer, preprocessed: u32, info: *const c_void) {
+        *SEEN.lock().unwrap() = Some((cmd, preprocessed, info as u64));
+    }
+    let target = target as *const () as usize;
+    let thunk = stamping("vkCmdExecuteGeneratedCommandsEXT", target);
+    assert_ne!(thunk, target, "an unstamped command's time is added to the command after it");
+    let f: unsafe extern "system" fn(VkCommandBuffer, u32, *const c_void) = unsafe { std::mem::transmute(thunk) };
+    let info = 0x1234_5678u32;
+    let info = (&raw const info).cast::<c_void>();
+    unsafe { f(0x1111_2222_3333_4444, 1, info) };
+    assert_eq!(*SEEN.lock().unwrap(), Some((0x1111_2222_3333_4444, 1, info as u64)));
+}
+
+#[test]
 #[ignore = "hardware: Vulkan timestamp query validation under VK_LAYER_KHRONOS_validation"]
 fn on_the_card_query_stamps_validate_reusable_and_single_use_lifecycles() {
     const SIMULTANEOUS_USE_BIT: u32 = 0x0000_0004;

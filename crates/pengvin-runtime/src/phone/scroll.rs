@@ -11,7 +11,7 @@ use pengvin_mod::overlay::Overlay;
 use super::desk::Rows;
 use super::open::{DOWN, LEFT, RIGHT, UP};
 use super::{COLUMNS, HOME_GONE, SCREEN, now_ms, screen};
-use crate::route::lock;
+use super::lock;
 
 /// The bar's place on the phone's screen: under the ring of the last row's apps and over the name.
 const BAR: Rect = Rect {

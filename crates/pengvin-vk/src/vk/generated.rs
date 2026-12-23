@@ -155,8 +155,9 @@ impl Drop for Handles {
 
 pub struct ComputePass {
     handles: Handles,
-    stream: VkBufferAlloc,
-    scratch: VkBufferAlloc,
+    memory: VkBufferAlloc,
+    stream: u64,
+    capacity: usize,
 }
 
 impl ComputePass {
@@ -166,7 +167,9 @@ impl ComputePass {
         sets: &[VkDescriptorSetLayout],
         push: VkPushConstantRange,
         initial: VkShaderEXT,
+        capacity: usize,
     ) -> Option<Self> {
+        assert!((1..=CAPACITY).contains(&capacity));
         if !ctx.extensions.generated_compute || push.offset != 0 || push.size < DISPATCH - ROOT {
             return None;
         }
@@ -199,36 +202,36 @@ impl ComputePass {
         let layouts = SetLayout { ty: 1_000_572_012, next: null(), count: sets.len() as u32, sets: sets.as_ptr() };
         let shaders = Shaders {
             ty: 1_000_572_011, next: null(), count: 1, initial: &initial, layouts: &layouts,
-            max: CAPACITY as u32, ranges: 1, push: &push,
+            max: capacity as u32, ranges: 1, push: &push,
         };
         let set = ExecutionSet { ty: 1_000_572_003, next: null(), kind: SHADERS, shaders: &shaders };
         if unsafe { create_set(device, &set, null(), &mut handles.set) } != VK_SUCCESS {
             return None;
         }
         let info = Requirements {
-            ty: 1_000_572_002, next: null(), set: handles.set, layout: handles.layout, max: CAPACITY as u32, draws: 0,
+            ty: 1_000_572_002, next: null(), set: handles.set, layout: handles.layout, max: capacity as u32, draws: 0,
         };
         let mut mem = ash::vk::MemoryRequirements2::default();
         unsafe { requirements(device, &info, &mut mem) };
         let req = mem.memory_requirements;
-        let scratch = ctx.create_shared_buffer_in(req.size, PREPROCESS_BUFFER, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, true, req.memory_type_bits).ok()?;
-        if req.alignment == 0 || !scratch.device_address.is_multiple_of(req.alignment) {
+        let stream = req.size.next_multiple_of(HEADER);
+        let memory = ctx.create_shared_buffer_in(
+            stream + HEADER + u64::from(STRIDE) * capacity as u64,
+            PREPROCESS_BUFFER | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, true, req.memory_type_bits,
+        ).ok()?;
+        if req.alignment == 0 || !memory.device_address.is_multiple_of(req.alignment) {
             return None;
         }
-        let stream = ctx.create_shared_buffer(
-            HEADER + u64::from(STRIDE) * CAPACITY as u64,
-            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
-            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, true,
-        ).ok()?;
-        Some(Self { handles, stream, scratch })
+        Some(Self { handles, memory, stream, capacity })
     }
 
     pub fn stream_address(&self) -> u64 {
-        self.stream.device_address
+        self.memory.device_address + self.stream
     }
 
     pub unsafe fn record(&self, cmd: VkCommandBuffer, shaders: &[VkShaderEXT]) {
-        assert!((1..=CAPACITY).contains(&shaders.len()));
+        assert!((1..=self.capacity).contains(&shaders.len()));
         let h = &self.handles;
         let writes: Vec<_> = shaders.iter().enumerate().map(|(i, &shader)| Write {
             ty: 1_000_572_009, next: null(), index: i as u32, shader,
@@ -236,9 +239,9 @@ impl ComputePass {
         unsafe { (h.update)(h.device, h.set, writes.len() as u32, writes.as_ptr()) };
         let info = Commands {
             ty: 1_000_572_004, next: null(), stages: COMPUTE, set: h.set, layout: h.layout,
-            address: self.stream.device_address + HEADER, size: self.stream.size - HEADER,
-            preprocess: self.scratch.device_address, bytes: self.scratch.size,
-            max: shaders.len() as u32, count: self.stream.device_address, draws: 0,
+            address: self.stream_address() + HEADER, size: u64::from(STRIDE) * self.capacity as u64,
+            preprocess: self.memory.device_address, bytes: self.stream,
+            max: shaders.len() as u32, count: self.stream_address(), draws: 0,
         };
         unsafe { (h.execute)(super::tape::driver(cmd), 0, &info) };
     }

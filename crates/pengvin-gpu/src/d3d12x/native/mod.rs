@@ -605,11 +605,15 @@ pub(super) mod tests {
         }
     }
 
+    pub(super) fn vehicle_target() -> pengvin_shader::Target {
+        pengvin_shader::Target { storage_input_output16: false, ..crate::vk::host::nvidia_target() }
+    }
+
     pub(in crate::d3d12x) fn nvidia_vehicle_opts(vgprs: u16) -> ShaderOptions {
         ShaderOptions {
             stage: ShaderStage::Mesh,
             vgprs,
-            target: crate::vk::host::nvidia_target(),
+            target: vehicle_target(),
             float_mode: 0xc0,
             user_sgpr_count: 17,
             lds_bytes: 512,

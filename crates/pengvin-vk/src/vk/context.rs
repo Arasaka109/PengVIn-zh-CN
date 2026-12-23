@@ -1037,14 +1037,15 @@ impl VkContext {
             | VK_SUBGROUP_FEATURE_BALLOT_BIT
             | VK_SUBGROUP_FEATURE_SHUFFLE_BIT
             | VK_SUBGROUP_FEATURE_QUAD_BIT;
+        let quad = super::host::driver_quad_control(driver_id);
         let pixel_packets = nvidia
-            && driver_id == VK_DRIVER_ID_NVIDIA_PROPRIETARY
+            && quad.fragment_quad_derivatives
             && subgroup.subgroup_size == 32
             && subgroup_size_props.min_subgroup_size == 32
             && subgroup_size_props.max_subgroup_size == 32
             && subgroup.supported_stages.as_raw() & VK_SHADER_STAGE_FRAGMENT_BIT != 0
             && subgroup.supported_operations.as_raw() & pixel_ops == pixel_ops;
-        let rdna3_mesh = driver_id == VK_DRIVER_ID_MESA_RADV
+        let rdna3_mesh = quad.mesh_multi_draw
             && (MenuFacts::discrete_rdna3(props.vendor_id, props.device_id)
                 || props.vendor_id == pengvin_core::gpu::AMD && MenuFacts::discrete_rdna2(props.device_id));
         let quad_exts = (pixel_packets || rdna3_mesh)
@@ -1568,7 +1569,7 @@ impl VkContext {
             if avail_dev_exts.contains_key("VK_KHR_external_memory_fd") {
                 enabled_dev_exts.push(c"VK_KHR_external_memory_fd".as_ptr());
                 exts.external_memory = true;
-                if driver_id == VK_DRIVER_ID_MESA_RADV && avail_dev_exts.contains_key("VK_EXT_external_memory_dma_buf") {
+                if super::host::driver_imports_dma_buf_heap(driver_id) && avail_dev_exts.contains_key("VK_EXT_external_memory_dma_buf") {
                     enabled_dev_exts.push(c"VK_EXT_external_memory_dma_buf".as_ptr());
                     exts.dma_buf = true;
                 }

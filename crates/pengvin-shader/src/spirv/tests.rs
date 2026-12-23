@@ -3293,6 +3293,28 @@ fn indexed_stores_and_atomics_use_their_own_slot_only_for_uavs() {
     }
 }
 
+#[test]
+fn an_array_store_through_a_plain_2d_view_writes_that_view() {
+    use super::indexed_abi::{NUM_F32, SDIM_2D, SDIM_2D_ARRAY, UDIM_2D, UDIM_2D_ARRAY, UFAM_F32_UNKNOWN, encode_image_handle, storage_binding};
+    const SLOT: u32 = 7;
+    let opts = ShaderOptions { vgprs: 8, target: Target { descriptors: super::Descriptors::Indexed, ..Target::default() }, ..ShaderOptions::default() };
+    for (view, table) in [(SDIM_2D, UDIM_2D), (SDIM_2D_ARRAY, UDIM_2D_ARRAY)] {
+        let handle = encode_image_handle(view, NUM_F32, true, false, SLOT, 0);
+        let mut words: Vec<u32> = (0..2).flat_map(|k| s_mov(8 + k, handle[k as usize])).collect();
+        words.extend((0..7).flat_map(|reg| v_mov(reg, 0)));
+        words.extend([0xF020_0F28, 0x0002_0004, S_ENDPGM]); // image_store v[0:3], v[4:6], s[8:15] dim:2D_ARRAY
+        let compiled = checked(&words_to_bytes(&words), &opts);
+
+        let written = simt::lane_zero(&compiled.words, &[], 0, &mut HashMap::new()).image_writes;
+
+        let binding = storage_binding(UFAM_F32_UNKNOWN, table);
+        let (_, array) = spirv_ops(&compiled.words)
+            .find(|(op, a)| *op == OP_DECORATE && a[1..] == [DEC_BINDING, binding])
+            .expect("the view's own table");
+        assert_eq!(written, [(array[0], SLOT)], "view {view}");
+    }
+}
+
 /// The one literal sampler a module asks for: its S# and whether it compares.
 fn literal_sampler(compiled: &super::CompiledShader) -> ([u32; 4], bool) {
     assert_eq!(compiled.literal_samplers.len(), 1);

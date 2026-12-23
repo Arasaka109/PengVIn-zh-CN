@@ -664,7 +664,10 @@ impl App {
             let mut step = view::step(status);
             if state.activity == Activity::SettingUp(status.step) {
                 step.state = StepState::Running;
-                step.meta = self.app().get_job();
+                let (words, size, rate) = view::step_job(&self.app().get_job());
+                step.meta = s(&words);
+                step.size = s(&size);
+                step.rate = s(&rate);
                 step.progress = state.progress;
             } else if let Some((_, why)) = state.failed.as_ref().filter(|(failed, _)| *failed == status.step) {
                 view::setup_failure(&mut step, why);
@@ -1455,6 +1458,10 @@ impl App {
                         state.output.filtered(&bytes, |line| updates::keep_line(&app, line));
                     }
                     Said::Output(bytes) => state.output.bytes(&bytes),
+                    Said::Progress(text) => {
+                        app.set_job(s(&text));
+                        stepped = true;
+                    }
                     Said::Installing(stage) => {
                         state.output.line(&stage);
                         app.set_job(s(&stage));
@@ -1528,7 +1535,7 @@ impl App {
                         state.output.line(&format!("ended: {outcome} (exit {code}), record {}", short(&record)));
                         if let Some(cause) = cause {
                             state.output.line(&cause.said());
-                            if let crate::run::record::Cause::Display(_) = cause {
+                            if let crate::run::record::Cause::Display(_) | crate::run::record::Cause::TitleFile { .. } = cause {
                                 app.set_message(s(cause.message()));
                             }
                         }
@@ -3366,7 +3373,7 @@ mod tests {
         std::fs::write(&icd, "{}").unwrap();
         let empty = folder.path().join("empty");
         let manifest = format!("vulkan = {{ icd = \"{}\", family = \"radv\" }}", folder.path().join("none.json").display());
-        // (deps, driver table, sent to the DLL Manager)
+        // (deps, driver table, sent to Graphics Components)
         let cases = [(&empty, "", true), (&installed, "", false), (&empty, manifest.as_str(), false)];
         for (deps, driver, want) in cases {
             let file = folder.path().join("config.toml");

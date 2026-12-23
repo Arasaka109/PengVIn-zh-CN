@@ -10,7 +10,7 @@ const TRANSFORM_SKIN: [u8; 32] = [
 pub(super) fn mesh_abi(opts: &ShaderOptions, vgprs: u16) -> bool {
     let target = &opts.target;
     let supported = if opts.target.indexed_nvidia() {
-        target.wave64 == Wave64::Paired && !target.mesh_via_compute
+        target.wave64 == Wave64::Paired && !target.mesh_via_compute && !target.storage_input_output16
     } else {
         target.native_lanes() && target.native_mix_f16 && target.turns && target.f2i_sat
     };
@@ -63,6 +63,7 @@ mod tests {
             |o| o.target.descriptors = Descriptors::Raw,
             |o| o.target.wave64 = Wave64::Native,
             |o| o.target.mesh_via_compute = true,
+            |o| o.target.storage_input_output16 = true,
             |o| o.wave64 = false,
             |o| o.vgprs += 8,
             |o| o.float_mode = 0,

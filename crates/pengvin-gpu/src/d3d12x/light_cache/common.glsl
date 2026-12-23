@@ -1,4 +1,5 @@
 #extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_ballot : require
@@ -56,7 +57,7 @@ layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Fra
     Floats exposure;
     Floats sun;
     Floats screen;
-    Floats objects;
+    uvec2 objects;
     Slots slots;
     Cells cells;
     Pasts pasts;
@@ -68,7 +69,6 @@ layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Fra
     Counters counters;
     uint now;
     uint rays;
-    uint objectCount;
     uint binCount;
     uint slotMask;
     uint regionMask;

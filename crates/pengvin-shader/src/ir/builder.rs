@@ -68,6 +68,7 @@ pub struct Body {
     overwritten: Vec<u32>,
     pending: Vec<u32>,
     committed: u32,
+    measured: (usize, usize),
     code: Code,
 }
 
@@ -85,6 +86,12 @@ impl std::ops::DerefMut for Body {
 }
 
 impl Body {
+    fn words(&mut self) -> usize {
+        let (insts, words) = self.measured;
+        self.measured = (self.code.len(), words + super::spirv::size(&self.code, insts));
+        self.measured.1
+    }
+
     fn flush_into(&self, out: &mut Code) {
         if self.overwritten.is_empty() {
             out.append(&self.code);
@@ -1347,7 +1354,7 @@ impl Builder {
 
     pub(crate) fn boundary(&mut self) -> usize {
         self.in_block.clear();
-        super::spirv::size(&self.body)
+        self.body.words()
     }
 
     fn module(mut self, entry_label: u32, wrapper: Option<(Body, Body)>) -> (Module, Passes) {

@@ -3,7 +3,7 @@
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use crate::route::lock;
+use super::lock;
 use pengvin_gpu::screens::{self, Memory, Paint, Rect, ScreenWatch, Style, Wanted};
 
 /// The phone's screen, in pixels.

@@ -2,12 +2,16 @@ use super::{DriverRules, ShaderRules};
 use crate::vk::host::{CompilePolicy, HeadroomRule};
 
 pub(in crate::vk::host) const RULES: DriverRules = DriverRules {
+    lists_swapchain_images_by_use: false,
     headroom: HeadroomRule {
         share: 32,
         clamp: None,
     },
+    mesh_batches: crate::vk::host::MeshBatches::Never,
     spills_to_system_only_memory: false,
+    quad_control: crate::vk::host::QuadControlUses { mesh_multi_draw: false, fragment_quad_derivatives: false },
     spills_textures_on_budget: true,
+    keeps_written_buffers: false,
     compile: CompilePolicy {
         shared_compile_gate: false,
         play_concurrency: None,
@@ -19,6 +23,7 @@ pub(in crate::vk::host) const RULES: DriverRules = DriverRules {
         precompile_heavy_min_bytes: 0,
     },
     probes_f32_flush: false,
+    neural_reconstruction: false,
     shader: ShaderRules {
         pack_half_not_rtz: true,
         uniform_mesh_outputs: false,
@@ -32,4 +37,5 @@ pub(in crate::vk::host) const RULES: DriverRules = DriverRules {
         log2: false,
         abs_as_select: false,
     },
+    imports_dma_buf_heap: false,
 };

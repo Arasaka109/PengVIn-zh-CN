@@ -708,4 +708,40 @@ shaders! {
         uses_raw_desc: true,
         automatic: true,
     }
+
+    irradiance_cache_shade_nvk("irradiance_cache_shade_verify.comp", ["-DIRRADIANCE_CACHE_SHADE"]) {
+        stage: Compute(Nvk, F32),
+        literal_samplers: [
+            (0, [0x0000_0092, 0x00c0_0000, 0x1450_0000, 0], false),
+            (1, [0x0000_0092, 0x00c0_0000, 0x1850_0000, 0], false),
+            (2, [0x0000_01b6, 0x00c0_0000, 0x1850_0000, 0], false),
+            (3, [0, 0x00c0_0000, 0x1450_0000, 0], false),
+            (4, [0, 0x00c0_0000, 0x1850_0000, 0], false),
+            (5, [0x0000_3092, 0x00c0_0000, 0x1850_0000, 0], true),
+            (6, [0x0000_0092, 0x00c0_0000, 0x1400_0000, 0], false),
+        ],
+        matches: compute::SHADE,
+        architectures: &[Architecture::Nvidia],
+        lds_dwords: 1,
+        uses_raw_desc: false,
+        automatic: false,
+    }
+
+    primary_shade_nvk("primary_shade.comp", []) {
+        stage: Compute(Nvk, F32),
+        literal_samplers: [
+            (0, [0x0000_0092, 0x00c0_0000, 0x1450_0000, 0], false),
+            (1, [0x0000_0092, 0x00c0_0000, 0x1850_0000, 0], false),
+            (2, [0x0000_01b6, 0x00c0_0000, 0x1850_0000, 0], false),
+            (3, [0, 0x00c0_0000, 0x1450_0000, 0], false),
+            (4, [0, 0x00c0_0000, 0x1850_0000, 0], false),
+            (5, [0x0000_3092, 0x00c0_0000, 0x1850_0000, 0], true),
+            (6, [0x0000_0092, 0x00c0_0000, 0x1400_0000, 0], false),
+        ],
+        matches: compute::PRIMARY_SHADE,
+        architectures: &[Architecture::Nvidia],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+        automatic: false,
+    }
 }

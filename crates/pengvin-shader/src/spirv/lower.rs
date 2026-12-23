@@ -1296,7 +1296,10 @@ pub(crate) fn lower_program<'a>(
         {
             cfg.plan_with_returns()
         } else {
-            cfg.plan()
+            match cfg.plan() {
+                CfgPlan::StateMachine if pixel_ssa => cfg.plan_with_returns(),
+                plan => plan,
+            }
         }
     });
     let mesh = match &plan {

@@ -285,7 +285,6 @@ fn transfer(x: &Inst, state: &mut State) {
                 flags[2] = x.args[0].vgpr().is_some_and(|r| from(r) & FROM_ELSEWHERE == 0);
                 flags[5] = origin.0;
                 flags[6] = !origin.0 || origin.1;
-                flags[7] = origin.0;
             } else if x.format == Format::CodeAddress {
                 flags = [false, false, false, false, false, true, false, false];
             } else {
@@ -309,7 +308,7 @@ fn transfer(x: &Inst, state: &mut State) {
                 flags[4] = plain_kind(bits) || through(&state.plain_kind, LEVEL | FORMAT);
                 flags[5] = from_code;
                 flags[6] = !from_code || origin.1;
-                flags[7] = scalar && has(&state.bare) || picks_lane && origin.0;
+                flags[7] = scalar && has(&state.bare);
             }
             changes.push((r, flags, bits));
         }

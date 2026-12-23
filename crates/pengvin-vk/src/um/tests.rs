@@ -770,3 +770,14 @@ fn all_marked_checks_single_and_multi_word_spans_across_word_boundaries() {
     set_range(64, 1, true);
     assert!(all_marked(&map, 64 * K64 + 7, 0));
 }
+
+#[test]
+fn title_memory_goes_to_a_4_gb_card_reached_in_full_and_not_through_a_small_window() {
+    for (case, reached_mib, kind) in [("RX 6400, 4080 MiB", 4080, Some(0)), ("a 256 MiB window", 256, None)] {
+        let mut memory = heaps(&[(reached_mib << 20, true)]);
+        memory.memoryTypeCount = 1;
+        memory.memoryTypes[0].propertyFlags = DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT;
+        memory.memoryTypes[0].heapIndex = 0;
+        assert_eq!(card_memory_vk(&memory), kind, "{case}");
+    }
+}

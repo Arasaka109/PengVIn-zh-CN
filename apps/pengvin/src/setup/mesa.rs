@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use pengvin_core::mesa::{COMMIT, TAG, Driver};
+use pengvin_gpu::vk::ffi::VK_UNIFIED_MEMORY_ABI_VERSION_PENGVIN;
 use serde::{Deserialize, Serialize};
 
 use super::tool::{self, Need, module, tool};
@@ -90,6 +91,7 @@ struct Built {
     pin: Option<String>,
     options: Option<String>,
     probe_schema: Option<u64>,
+    abi: Option<u32>,
 }
 
 impl Built {
@@ -295,12 +297,18 @@ impl Mesa {
         u64::from_str_radix(value.trim_end_matches("ull"), 16).ok()
     }
 
+    fn abi(&self) -> Option<u32> {
+        let header = std::fs::read_to_string(self.source.join("src/vulkan/runtime/vk_unified_memory.h")).ok()?;
+        header.lines().find_map(|line| line.strip_prefix("#define VK_UNIFIED_MEMORY_ABI_VERSION_PENGVIN "))?.trim().parse().ok()
+    }
+
     fn record(&self, tree: &str, patched: bool) -> Result<(), Failure> {
         let built = Built {
             tree: tree.to_owned(),
             pin: patched.then(pin),
             options: Some(self.driver.options()),
             probe_schema: self.probe_schema(),
+            abi: self.abi(),
         };
         let path = self.install.join(BUILT);
         replace(&path, &serde_json::to_vec(&built).unwrap())
@@ -310,9 +318,9 @@ impl Mesa {
         reporter.note(&format!("mesa: fetching {TAG}"));
         let mut fetch = self.git();
         fetch
-            .args(["fetch", "--depth", "1", if reporter.terminal() { "--progress" } else { "-q" }, URL])
+            .args(["fetch", "--depth", "1", if reporter.terminal() || reporter.listens() { "--progress" } else { "-q" }, URL])
             .arg(format!("refs/tags/{TAG}"));
-        tool::shows(&mut fetch, reporter).map_err(|why| Failure::Fetch(format!("mesa: could not fetch {TAG}: {why}")))?;
+        tool::fetched(&mut fetch, "Mesa", reporter).map_err(|why| Failure::Fetch(format!("mesa: could not fetch {TAG}: {why}")))?;
         let fetched = self.rev("FETCH_HEAD^{commit}").unwrap_or_default();
         if fetched != COMMIT {
             return Err(Failure::Fetch(format!(
@@ -519,10 +527,15 @@ impl Mesa {
             if self.build.exists() {
                 std::fs::remove_dir_all(&self.build).at(self.build.display())?;
             }
+        } else if built.as_ref().is_some_and(|built| built.outdated(self.driver).is_some()) {
+            reporter.installing(match self.driver {
+                Driver::Radv => "Updating Patched RADV for this version…",
+                Driver::Nvk => "Updating Patched NVK for this version…",
+            });
         }
         match (&source, &built) {
             (Source::Patched(tree), Some(built)) if built.of(tree, self.driver) => {
-                if built.pin != Some(pin()) || built.probe_schema.is_none() {
+                if built.pin != Some(pin()) || built.probe_schema.is_none() || built.abi.is_none() {
                     self.record(tree, true)?;
                 }
                 reporter.note(&format!("mesa: current in {to}"));
@@ -576,6 +589,15 @@ impl Mesa {
     pub fn place(&self) -> &Path {
         &self.install
     }
+
+    pub fn title(&self) -> &'static str {
+        self.driver.title()
+    }
+
+    pub fn runs_this_version(&self) -> bool {
+        self.missing_library().is_none()
+            && self.built().is_some_and(|built| built.abi == Some(VK_UNIFIED_MEMORY_ABI_VERSION_PENGVIN))
+    }
 }
 
 pub fn probe_mismatch(settings: &Settings) -> Option<String> {
@@ -585,15 +607,5 @@ pub fn probe_mismatch(settings: &Settings) -> Option<String> {
     (schema != expected).then(|| format!(
         "profiling: RADV uses probe schema {schema:016x}, expected {expected:016x}. GPU command times and counters will be missing. update the probe hooks in {} and run pengvin setup mesa",
         mesa.source.display()
-    ))
-}
-
-pub fn stale(settings: &Settings) -> Option<String> {
-    let mesa = Mesa::of(settings);
-    let why = mesa.built()?.outdated(mesa.driver)?;
-    let name = if mesa.driver == Driver::Nvk { "NVK" } else { "RADV" };
-    Some(format!(
-        "mesa: the {name} in {} was built {why}: pengvin setup rebuilds it",
-        mesa.install.display()
     ))
 }

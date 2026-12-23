@@ -2,6 +2,8 @@
 #include "indexed_math.glsl"
 #include "turns.glsl"
 
+vec3 wideLog2(vec3 v) { return vec3(wideLog2(v.x), wideLog2(v.y), wideLog2(v.z)); }
+
 layout(set = 0, binding = 1) uniform sampler filters[];
 layout(set = 0, binding = 1) uniform samplerShadow comparisons[];
 layout(set = 0, binding = 2) uniform texture1D lut[];
@@ -10,6 +12,8 @@ layout(set = 0, binding = 5) uniform textureCube cubes[];
 layout(set = 0, binding = 7) uniform texture2DArray layers[];
 layout(set = 0, binding = 8) uniform textureCubeArray cubeLayers[];
 layout(set = 0, binding = 13) uniform utexture3D volumes[];
+layout(set = 0, binding = 30) uniform writeonly image2D targets[];
+layout(set = 0, binding = 37) uniform writeonly uimage2D wordTargets[];
 
 layout(constant_id = 0) const uint S_CLAMP_LIN_14 = 0u;
 layout(constant_id = 1) const uint S_CLAMP_LIN_18 = 0u;
@@ -171,6 +175,14 @@ vec4 fetchPlane(TSharp t, ivec2 pos) {
     return texelFetch(planes[t.y], pos, 0);
 }
 
+void storePlane(TSharp t, ivec2 pos, vec4 value) {
+    if ((t.x >> 16) == 0x4e56u && t.z != 0u) imageStore(targets[t.z], pos, value);
+}
+
+void storeWords(TSharp t, ivec2 pos, uvec4 value) {
+    if ((t.x >> 16) == 0x4e56u && t.z != 0u) imageStore(wordTargets[t.z], pos, value);
+}
+
 uint fetchVolume(TSharp t, ivec3 pos) {
     if (!hasView(t, 18u)) return 0u;
     return texelFetch(volumes[t.y], pos, 0).x;
@@ -180,10 +192,27 @@ layout(buffer_reference, std430, buffer_reference_align = 4) buffer QueueWords {
     uint w[];
 };
 
-uint appendRecords(uvec4 d, uint count) {
+uint addRecord(uvec4 d, uint idx, uint count) {
     uint64_t addr;
-    if (!queueRecord(d, 18u, 4u, addr)) return 0u;
+    if (!queueRecord(d, idx, 4u, addr)) return 0u;
     return atomicAdd(QueueWords(addr).w[0], count);
+}
+uint appendRecords(uvec4 d, uint count) { return addRecord(d, 18u, count); }
+
+void storeScore(uvec4 d, uint idx, uint score) {
+    uint fmt = bitfieldExtract(d.w, 12, 7);
+    if (fmt - 20u <= 2u) {
+        uint64_t addr;
+        if (queueRecord(d, idx, 4u, addr)) QueueWords(addr).w[0] = score;
+        return;
+    }
+    uint bytes = fmt - 5u <= 1u ? 1u : fmt - 11u <= 1u ? 2u : 0u;
+    uint64_t va = packUint2x32(uvec2(d.x, d.y & 65535u)) + uint64_t(idx) * bytes;
+    if (bytes == 0u || idx >= d.z || !va_in_arena(va, bytes) || (uint(va) & (bytes - 1u)) != 0u) return;
+    QueueWords q = QueueWords(globals.arena + (va & ~3ul));
+    uint shift = uint(va & 3ul) * 8u, mask = bytes == 1u ? 255u : 65535u;
+    atomicAnd(q.w[0], ~(mask << shift));
+    atomicOr(q.w[0], (score & mask) << shift);
 }
 
 void fmt_store(uvec4 d, uint idx, uvec4 data) {

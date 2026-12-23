@@ -9,7 +9,7 @@ use super::grid::{Board, Cell};
 use super::layout::{Apps, Tile};
 use super::open::{DOWN, RIGHT, UP};
 use super::state::MAX_APPS;
-use crate::route::lock;
+use super::lock;
 
 #[derive(Default)]
 pub(super) struct Desk {

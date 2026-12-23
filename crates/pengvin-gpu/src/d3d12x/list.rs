@@ -195,6 +195,7 @@ impl Drop for AllocatorPool {
             slabs.reset();
             free.lock().unwrap_or_else(|e| e.into_inner()).append(&mut slabs.free);
         }
+        self.materials.reset();
     }
 }
 
@@ -3316,7 +3317,7 @@ impl CommandList {
         }
         if let Some(address) = indirect_mesh
             && let Some(emit) = vk.fns.cmd_draw_mesh_batch
-            && vk.host_gfx == pengvin_shader::HostGfx::Gfx12
+            && supports_mesh_batch(vk.host_gfx)
             && programs.is_none() && !super::dispatch_time::draws_active()
             && self.rendering && self.mesh_rows_allowed()
         {
@@ -6058,8 +6059,24 @@ mod texture_layer_tests;
 #[cfg(test)]
 mod shadow_tests;
 
+fn supports_mesh_batch(gfx: pengvin_shader::HostGfx) -> bool {
+    matches!(gfx, pengvin_shader::HostGfx::Gfx10_3 | pengvin_shader::HostGfx::Gfx12)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn mesh_batch_enabled_for_rdna2_and_rdna4_only() {
+        use pengvin_shader::HostGfx;
+        for (gfx, expected) in [
+            (HostGfx::Gfx10_1, false),
+            (HostGfx::Gfx10_3, true),
+            (HostGfx::Gfx11, false),
+            (HostGfx::Gfx12, true),
+        ] {
+            assert_eq!(super::supports_mesh_batch(gfx), expected, "{gfx:?}");
+        }
+    }
     #[test]
     fn packed4_clears_preserve_untouched_texels_and_proxy_rounding() {
         use super::{CommandList, Packed4Clear::*, commands::Predicate, packed4_clear};

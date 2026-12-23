@@ -3839,12 +3839,15 @@ fn mesh_batch_allowed(
     native_mesh: impl FnOnce(&[u8], &StageInputs) -> bool,
     grid: impl FnOnce(&[u8], &StageInputs, Option<(&[u8], &StageInputs)>) -> bool,
 ) -> bool {
-    use crate::vk::host::MenuFacts;
+    use crate::vk::host::{MenuFacts, MeshBatches, driver_mesh_batches};
     use pengvin_shader::HostGfx::{Gfx10_1, Gfx10_3, Gfx11, Gfx12};
-    if driver_id == crate::vk::ffi::VK_DRIVER_ID_NVIDIA_PROPRIETARY {
-        // Translated mesh grids require native lanes. Only batch a standalone native mesh stage.
-        let [(HwStage::Ms, code, ms)] = stages.as_slice() else { return false };
-        return native_mesh(code, ms);
+    match driver_mesh_batches(driver_id) {
+        MeshBatches::Never => return false,
+        MeshBatches::NativeMesh => {
+            let [(HwStage::Ms, code, ms)] = stages.as_slice() else { return false };
+            return native_mesh(code, ms);
+        }
+        MeshBatches::Grid => {}
     }
     let supported = match host_gfx {
         Gfx10_1 => false,
@@ -3852,7 +3855,7 @@ fn mesh_batch_allowed(
         Gfx11 => MenuFacts::discrete_rdna3(card.vendor, card.device),
         Gfx12 => true,
     };
-    if !supported || driver_id != crate::vk::ffi::VK_DRIVER_ID_MESA_RADV {
+    if !supported {
         return false;
     }
     match stages.as_slice() {
@@ -5888,7 +5891,9 @@ mod tests {
 
     #[test]
     fn mesh_batch_allowed_gates_nvidia_and_radv_stages() {
-        use crate::vk::ffi::{VK_DRIVER_ID_MESA_RADV as RADV, VK_DRIVER_ID_NVIDIA_PROPRIETARY as NVIDIA};
+        use crate::vk::ffi::{
+            VK_DRIVER_ID_MESA_NVK as NVK, VK_DRIVER_ID_MESA_RADV as RADV, VK_DRIVER_ID_NVIDIA_PROPRIETARY as NVIDIA,
+        };
         use crate::vk::host::Card;
         use pengvin_shader::HostGfx::{Gfx10_3, Gfx11, Gfx12};
         use HwStage::{Ms, Ps};
@@ -5907,6 +5912,8 @@ mod tests {
             (RADV, Gfx11, rdna3, &pair, false, false, false),
             (RADV, Gfx12, rdna4, &pair, true, false, false),
             (RADV, Gfx12, rdna4, &mesh, false, false, true),
+            (NVK, Gfx12, nv, &mesh, false, true, false),
+            (NVK, Gfx12, nv, &pair, true, true, false),
         ];
         for (driver, gfx, card, stages, multi, native, want) in cases {
             let allowed = mesh_batch_allowed(stages, driver, gfx, card, multi, |code, _| native && code == [1], |code, _, pixel| {

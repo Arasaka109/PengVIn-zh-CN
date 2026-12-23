@@ -23,6 +23,12 @@ pub(super) fn source_active(codes: [u32; 2]) -> Vec<u32> {
     ids
 }
 
+// The opening look prompt in the lighthouse minigame checks the stick itself.
+// As soon as movement is enabled the mouse can turn the camera directly again.
+pub(super) fn look_only(left: &[u32], right: &[u32]) -> bool {
+    left.is_empty() && right.len() == LOOK.len() && LOOK.iter().all(|id| right.contains(id))
+}
+
 // The right menu axes and look also coexist while taking a seat and on the way to
 // the map. The shop directions on the other stick arrive with the rotate prompt.
 fn preview_sticks(left: &[u32], right: &[u32]) -> bool {
@@ -253,6 +259,15 @@ mod tests {
             let c = Capture::default().resolve(on, held, on(RADIAL_SLOT_NEXT));
             assert_eq!([c.menu, c.map, c.free_move, c.wheel], want, "{active:?}");
         }
+    }
+
+    #[test]
+    fn lighthouse_look_ends_when_movement_becomes_available() {
+        let look = [0xa987235f, 0xd2047988];
+        assert!(look_only(&[], &look));
+        assert!(!look_only(&[0x4d8fb4c1, 0xfda83190], &look));
+        assert!(!look_only(&[], &look[..1]));
+        assert!(!look_only(&[], &[0x4685aa33, 0xa987235f, 0xd2047988]));
     }
 
     #[test]
