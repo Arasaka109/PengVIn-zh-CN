@@ -1081,6 +1081,132 @@ fn merge_masks(slot: &mut Option<Masks>, (ss, sa, ds, da): Masks) {
     mem.3 |= da;
 }
 
+fn same_subresource_range(a: &VkImageSubresourceRange, b: &VkImageSubresourceRange) -> bool {
+    a.aspectMask == b.aspectMask
+        && a.baseMipLevel == b.baseMipLevel
+        && a.levelCount == b.levelCount
+        && a.baseArrayLayer == b.baseArrayLayer
+        && a.layerCount == b.layerCount
+}
+
+fn span_covers(outer_base: u32, outer_count: u32, inner_base: u32, inner_count: u32) -> bool {
+    if outer_base > inner_base {
+        return false;
+    }
+    if outer_count == u32::MAX {
+        return true;
+    }
+    if inner_count == u32::MAX {
+        return false;
+    }
+    u64::from(inner_base) + u64::from(inner_count) <= u64::from(outer_base) + u64::from(outer_count)
+}
+
+fn subresource_range_covers(outer: &VkImageSubresourceRange, inner: &VkImageSubresourceRange) -> bool {
+    outer.aspectMask & inner.aspectMask == inner.aspectMask
+        && span_covers(outer.baseMipLevel, outer.levelCount, inner.baseMipLevel, inner.levelCount)
+        && span_covers(outer.baseArrayLayer, outer.layerCount, inner.baseArrayLayer, inner.layerCount)
+}
+
+fn is_plain_image_barrier(b: &VkImageMemoryBarrier2) -> bool {
+    b.oldLayout == VK_IMAGE_LAYOUT_GENERAL
+        && b.newLayout == VK_IMAGE_LAYOUT_GENERAL
+        && b.srcQueueFamilyIndex == b.dstQueueFamilyIndex
+}
+
+fn masks_cover(
+    outer_ss: VkPipelineStageFlags2,
+    outer_sa: VkAccessFlags2,
+    outer_ds: VkPipelineStageFlags2,
+    outer_da: VkAccessFlags2,
+    inner: &VkImageMemoryBarrier2,
+) -> bool {
+    (outer_ss & VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT != 0 || outer_ss & inner.srcStageMask == inner.srcStageMask)
+        && (outer_ds & VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT != 0 || outer_ds & inner.dstStageMask == inner.dstStageMask)
+        && outer_sa & inner.srcAccessMask == inner.srcAccessMask
+        && outer_da & inner.dstAccessMask == inner.dstAccessMask
+}
+
+fn image_barrier_covers(outer: &VkImageMemoryBarrier2, inner: &VkImageMemoryBarrier2) -> bool {
+    is_plain_image_barrier(outer)
+        && is_plain_image_barrier(inner)
+        && outer.image == inner.image
+        && outer.srcQueueFamilyIndex == inner.srcQueueFamilyIndex
+        && subresource_range_covers(&outer.subresourceRange, &inner.subresourceRange)
+        && masks_cover(
+            outer.srcStageMask,
+            outer.srcAccessMask,
+            outer.dstStageMask,
+            outer.dstAccessMask,
+            inner,
+        )
+}
+
+/// Deduplicates, merges same-range `GENERAL -> GENERAL` image barriers, and drops entries
+/// already covered by `global` or by another `GENERAL -> GENERAL` barrier on a covering range.
+/// Layout transitions (e.g. `UNDEFINED -> GENERAL` resets) and queue-family transfers stay intact.
+fn dedup_and_subsume_images(images: &mut Vec<VkImageMemoryBarrier2>, global: Option<&VkMemoryBarrier2>) {
+    if images.is_empty() {
+        return;
+    }
+    if let Some(g) = global {
+        images.retain(|img| {
+            !(is_plain_image_barrier(img)
+                && masks_cover(g.srcStageMask, g.srcAccessMask, g.dstStageMask, g.dstAccessMask, img))
+        });
+    }
+    if images.len() <= 1 {
+        return;
+    }
+    // 1. Merge plain barriers targeting the exact same image, range, and queue family.
+    let mut write = 0usize;
+    for read in 0..images.len() {
+        let cur = images[read];
+        let mut merged = false;
+        if is_plain_image_barrier(&cur) {
+            for prev in &mut images[..write] {
+                if is_plain_image_barrier(prev)
+                    && prev.image == cur.image
+                    && prev.srcQueueFamilyIndex == cur.srcQueueFamilyIndex
+                    && same_subresource_range(&prev.subresourceRange, &cur.subresourceRange)
+                {
+                    prev.srcStageMask |= cur.srcStageMask;
+                    prev.srcAccessMask |= cur.srcAccessMask;
+                    prev.dstStageMask |= cur.dstStageMask;
+                    prev.dstAccessMask |= cur.dstAccessMask;
+                    merged = true;
+                    break;
+                }
+            }
+        }
+        if !merged {
+            images[write] = cur;
+            write += 1;
+        }
+    }
+    images.truncate(write);
+    if images.len() <= 1 {
+        return;
+    }
+    // 2. Drop plain barriers whose range and all four masks are covered by another plain barrier.
+    //    Checking kept entries `[..keep]` and unvisited entries `[i+1..]` avoids aliasing moved slots.
+    let len = images.len();
+    let mut keep = 0usize;
+    for i in 0..len {
+        let cur = images[i];
+        let covered = is_plain_image_barrier(&cur)
+            && (images[..keep].iter().any(|other| image_barrier_covers(other, &cur))
+                || images[i + 1..].iter().any(|other| {
+                    image_barrier_covers(other, &cur) && !image_barrier_covers(&cur, other)
+                }));
+        if !covered {
+            images[keep] = cur;
+            keep += 1;
+        }
+    }
+    images.truncate(keep);
+}
+
 impl Gather<'_> {
     fn has_buffer_scope(&self) -> bool {
         self.buffer_scope.is_some() || self.buffer_scope_dep.is_some()
@@ -1192,6 +1318,7 @@ impl Gather<'_> {
         }
         if let Some(bm) = buf_mem {
             if let Some(scope_dep) = self.buffer_scope_dep {
+                dedup_and_subsume_images(self.images, mem.as_ref());
                 let mut mems = [bm, bm];
                 let mem_count = if let Some(m) = mem {
                     mems[1] = m;
@@ -1239,6 +1366,7 @@ impl Gather<'_> {
                 }
                 None => bm,
             };
+            dedup_and_subsume_images(self.images, Some(&combined));
             dirty.update_after_emit(combined.srcStageMask, combined.srcAccessMask);
             if self.img_ss != VK_PIPELINE_STAGE_2_NONE {
                 dirty.update_after_image_emit(self.img_ss);
@@ -1246,6 +1374,7 @@ impl Gather<'_> {
             emit_dependency(self.cmd, Some(combined), self.images);
             return;
         }
+        dedup_and_subsume_images(self.images, mem.as_ref());
         if let Some(m) = &mem {
             dirty.update_after_emit(m.srcStageMask, m.srcAccessMask);
         }
@@ -2877,5 +3006,142 @@ mod tests {
         g.emit(&mut dirty);
         assert!(SEEN_SINGLE.get().is_some(), "GFX11 pure buffer call must use buffer_scope");
         assert_ne!(dirty.0 & DirtyStages::SHADER_WRITE, 0, "GFX11 keeps SHADER_WRITE dirty");
+    }
+
+    #[test]
+    fn dedup_and_subsume_images_merges_same_range_and_drops_covered_barriers() {
+        let cs = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        let ps = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+        let all = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+        let whole = VkImageSubresourceRange::whole(VK_IMAGE_ASPECT_COLOR_BIT, 4, 2);
+        let mip1 = VkImageSubresourceRange {
+            aspectMask: VK_IMAGE_ASPECT_COLOR_BIT,
+            baseMipLevel: 1,
+            levelCount: 1,
+            baseArrayLayer: 0,
+            layerCount: 1,
+        };
+        let mips_0_2 = VkImageSubresourceRange { levelCount: 2, ..whole };
+        let mips_1_2 = VkImageSubresourceRange { baseMipLevel: 1, levelCount: 2, ..whole };
+
+        // 1. Same image, same range, same GENERAL->GENERAL: merges all four masks into one entry.
+        let mut imgs = vec![
+            image_barrier(cs, VK_ACCESS_2_SHADER_WRITE_BIT, ps, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, 7, mip1),
+            image_barrier(cs, VK_ACCESS_2_SHADER_READ_BIT, ps, VK_ACCESS_2_SHADER_READ_BIT, 7, mip1),
+        ];
+        dedup_and_subsume_images(&mut imgs, None);
+        assert_eq!(imgs.len(), 1);
+        assert_eq!(imgs[0].srcAccessMask, VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_SHADER_READ_BIT);
+        assert_eq!(imgs[0].dstAccessMask, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_READ_BIT);
+
+        // 2. Wider range covering narrower range with covering masks drops the narrower entry;
+        //    wider range with weaker masks keeps both.
+        let mut imgs = vec![
+            image_barrier(cs, UAV, ps, VK_ACCESS_2_SHADER_READ_BIT, 7, mip1),
+            image_barrier(all, UAV, ps, VK_ACCESS_2_SHADER_READ_BIT, 7, whole),
+        ];
+        dedup_and_subsume_images(&mut imgs, None);
+        assert_eq!(imgs.len(), 1);
+        assert_eq!(imgs[0].subresourceRange.levelCount, 4);
+
+        let mut imgs = vec![
+            image_barrier(cs, VK_ACCESS_2_SHADER_WRITE_BIT, ps, VK_ACCESS_2_SHADER_READ_BIT, 7, mip1),
+            image_barrier(cs, VK_ACCESS_2_SHADER_READ_BIT, ps, VK_ACCESS_2_SHADER_READ_BIT, 7, whole),
+        ];
+        dedup_and_subsume_images(&mut imgs, None);
+        assert_eq!(imgs.len(), 2, "weaker wider barrier must not subsume stronger narrow barrier");
+
+        // 3. Global VkMemoryBarrier2 subsumes covered GENERAL->GENERAL image barriers only.
+        let global = VkMemoryBarrier2::between(
+            (all, VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_SHADER_READ_BIT),
+            (ps, VK_ACCESS_2_SHADER_READ_BIT),
+        );
+        let reset = VkImageMemoryBarrier2 {
+            oldLayout: VK_IMAGE_LAYOUT_UNDEFINED,
+            ..image_barrier(cs, VK_ACCESS_2_SHADER_WRITE_BIT, ps, VK_ACCESS_2_SHADER_READ_BIT, 7, mip1)
+        };
+        let qfot = VkImageMemoryBarrier2 {
+            srcQueueFamilyIndex: 0,
+            dstQueueFamilyIndex: 1,
+            ..image_barrier(cs, VK_ACCESS_2_SHADER_WRITE_BIT, ps, VK_ACCESS_2_SHADER_READ_BIT, 8, mip1)
+        };
+        let mut imgs = vec![
+            image_barrier(cs, VK_ACCESS_2_SHADER_WRITE_BIT, ps, VK_ACCESS_2_SHADER_READ_BIT, 7, mip1),
+            image_barrier(cs, VK_ACCESS_2_TRANSFER_WRITE_BIT, ps, VK_ACCESS_2_SHADER_READ_BIT, 9, mip1),
+            reset,
+            qfot,
+        ];
+        dedup_and_subsume_images(&mut imgs, Some(&global));
+        assert_eq!(imgs.len(), 3, "only the covered plain barrier drops; uncovered access, reset, and QFOT stay");
+        assert_eq!(imgs[0].image, 9);
+        assert_eq!(imgs[1].oldLayout, VK_IMAGE_LAYOUT_UNDEFINED);
+        assert_eq!(imgs[2].srcQueueFamilyIndex, 0);
+        assert_eq!(imgs[2].dstQueueFamilyIndex, 1);
+
+        // 4. Partially overlapping ranges and non-plain barriers never merge or subsume each other.
+        let mut imgs = vec![
+            image_barrier(cs, UAV, ps, VK_ACCESS_2_SHADER_READ_BIT, 7, mips_0_2),
+            image_barrier(cs, UAV, ps, VK_ACCESS_2_SHADER_READ_BIT, 7, mips_1_2),
+            reset,
+            image_barrier(cs, VK_ACCESS_2_TRANSFER_WRITE_BIT, ps, VK_ACCESS_2_SHADER_READ_BIT, 7, mip1),
+        ];
+        dedup_and_subsume_images(&mut imgs, None);
+        assert_eq!(imgs.len(), 4, "overlapping ranges and UNDEFINED->GENERAL resets stay separate");
+    }
+
+    #[test]
+    fn dedup_and_subsume_images_handles_remaining_sentinel_ranges() {
+        let cs = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        let ps = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+        let cases = [
+            (
+                "remaining covers finite range from same base",
+                VkImageSubresourceRange {
+                    aspectMask: VK_IMAGE_ASPECT_COLOR_BIT,
+                    baseMipLevel: 0,
+                    levelCount: u32::MAX,
+                    baseArrayLayer: 0,
+                    layerCount: u32::MAX,
+                },
+                VkImageSubresourceRange::whole(VK_IMAGE_ASPECT_COLOR_BIT, 4, 2),
+                true,
+            ),
+            (
+                "finite range does not cover remaining sentinel",
+                VkImageSubresourceRange::whole(VK_IMAGE_ASPECT_COLOR_BIT, 4, 2),
+                VkImageSubresourceRange {
+                    aspectMask: VK_IMAGE_ASPECT_COLOR_BIT,
+                    baseMipLevel: 0,
+                    levelCount: u32::MAX,
+                    baseArrayLayer: 0,
+                    layerCount: u32::MAX,
+                },
+                false,
+            ),
+            (
+                "remaining from higher base does not cover lower base",
+                VkImageSubresourceRange {
+                    aspectMask: VK_IMAGE_ASPECT_COLOR_BIT,
+                    baseMipLevel: 1,
+                    levelCount: u32::MAX,
+                    baseArrayLayer: 0,
+                    layerCount: u32::MAX,
+                },
+                VkImageSubresourceRange::whole(VK_IMAGE_ASPECT_COLOR_BIT, 4, 2),
+                false,
+            ),
+        ];
+        for (name, outer, inner, want_covered) in cases {
+            assert_eq!(subresource_range_covers(&outer, &inner), want_covered, "case {name}");
+        }
+        // When `remaining` and a finite range share masks, `remaining` is kept and finite drops.
+        let mut imgs = vec![
+            image_barrier(cs, UAV, ps, VK_ACCESS_2_SHADER_READ_BIT, 7, cases[1].1),
+            image_barrier(cs, UAV, ps, VK_ACCESS_2_SHADER_READ_BIT, 7, cases[1].2),
+        ];
+        dedup_and_subsume_images(&mut imgs, None);
+        assert_eq!(imgs.len(), 1);
+        assert_eq!(imgs[0].subresourceRange.levelCount, u32::MAX);
+        assert_eq!(imgs[0].subresourceRange.layerCount, u32::MAX);
     }
 }

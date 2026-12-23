@@ -225,11 +225,30 @@ macro_rules! programs {
     }};
 }
 
+fn ptxas_version() -> Option<String> {
+    println!("cargo:rerun-if-env-changed=PATH");
+    let path = std::env::var_os("PATH")?;
+    for bin in std::env::split_paths(&path).map(|dir| dir.join("ptxas")).filter(|bin| bin.is_file()) {
+        println!("cargo:rerun-if-changed={}", bin.display());
+    }
+    let output = std::process::Command::new("ptxas").arg("--version").output().ok()?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    let version = text.split_whitespace().find(|word| {
+        word.strip_prefix('V').is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+    });
+    output.status.success().then(|| version.unwrap_or("unknown").to_owned())
+}
+
 fn sm120() {
     use std::process::Command;
     let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     println!("cargo:rerun-if-changed=sm120.py");
-    let available = Command::new("ptxas").arg("--version").output().is_ok_and(|o| o.status.success());
+    let ptxas = ptxas_version();
+    let available = ptxas.is_some();
+    std::fs::write(out.join("ptxas.version"), ptxas.unwrap_or_default()).unwrap();
+    if !available {
+        println!("cargo:warning=ptxas not found: NVK uses SPIR-V for final gather on RTX 50. If you install ptxas without changing PATH, run `touch crates/pengvin-gpu/sm120.py` before rebuilding.");
+    }
     for (name, transmission) in [("gather", false), ("transmission", true)] {
         let native = out.join(format!("{name}.sm120"));
         std::fs::write(&native, []).unwrap();

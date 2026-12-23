@@ -81,8 +81,33 @@ fn replace(path: &Path, bytes: &[u8]) -> Result<(), Failure> {
     Ok(())
 }
 
-fn pin() -> String {
-    format!("{COMMIT} {}", tool::sha256(PATCH))
+/// What of Mesa only the other driver is built from. A change there leaves this one as it is.
+fn foreign(driver: Driver) -> &'static [&'static str] {
+    match driver {
+        Driver::Radv => &["src/nouveau/", "include/drm-uapi/nouveau_drm.h"],
+        Driver::Nvk => &["src/amd/"],
+    }
+}
+
+fn part_for(driver: Driver, patch: &[u8]) -> Vec<u8> {
+    let foreign = |path: &str| foreign(driver).iter().any(|dir| path.starts_with(dir));
+    let mut keep = true;
+    let mut part = Vec::with_capacity(patch.len());
+    for line in patch.split_inclusive(|&byte| byte == b'\n') {
+        if let Some(paths) = line.strip_prefix(b"diff --git a/") {
+            let paths = String::from_utf8_lossy(paths);
+            keep = !paths.split_once(" b/").is_some_and(|(old, new)| foreign(old) && foreign(new));
+        }
+        if keep {
+            part.extend_from_slice(line);
+        }
+    }
+    part
+}
+
+/// The patch a driver was built from. Installs from before the drivers had one each hold the second, over all of it.
+fn pins(driver: Driver, patch: &[u8]) -> [String; 2] {
+    [part_for(driver, patch).as_slice(), patch].map(|patch| format!("{COMMIT} {}", tool::sha256(patch)))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -95,12 +120,20 @@ struct Built {
 }
 
 impl Built {
-    fn of(&self, tree: &str, driver: Driver) -> bool {
-        self.tree == tree && self.options.as_deref() == Some(driver.options().as_str())
+    /// The source can be ahead of the driver, or behind it, by a change that is only the other driver's.
+    fn of(&self, source: &Source, driver: Driver, patch: &[u8]) -> bool {
+        let pinned = || self.pin.as_ref().is_some_and(|built| pins(driver, patch).contains(built));
+        self.options.as_deref() == Some(driver.options().as_str())
+            && match source {
+                Source::Missing => false,
+                Source::Outdated => pinned(),
+                Source::Patched(tree) => self.tree == *tree || pinned(),
+                Source::Edited(tree) => self.tree == *tree,
+            }
     }
 
-    fn outdated(&self, driver: Driver) -> Option<&'static str> {
-        if self.pin.as_ref().is_some_and(|built| *built != pin()) {
+    fn outdated(&self, driver: Driver, patch: &[u8]) -> Option<&'static str> {
+        if self.pin.as_ref().is_some_and(|built| !pins(driver, patch).contains(built)) {
             return Some("from another Mesa patch than this pengvin carries");
         }
         if self.options.as_deref() != Some(driver.options().as_str()) {
@@ -305,7 +338,7 @@ impl Mesa {
     fn record(&self, tree: &str, patched: bool) -> Result<(), Failure> {
         let built = Built {
             tree: tree.to_owned(),
-            pin: patched.then(pin),
+            pin: patched.then(|| { let [own, _] = pins(self.driver, PATCH); own }),
             options: Some(self.driver.options()),
             probe_schema: self.probe_schema(),
             abi: self.abi(),
@@ -385,7 +418,8 @@ impl Mesa {
             ".",
             ":(exclude)src/amd/vulkan/winsys",
             ":(exclude)src/vulkan/wsi",
-        ]);
+        ])
+        .args(foreign(Driver::Radv).iter().map(|path| format!(":(exclude){path}")));
         let diff = tool::bytes(diff).map_err(source_failure)?;
         Ok(tool::sha1(&[TAG.as_bytes(), b"\n", &diff]))
     }
@@ -487,13 +521,13 @@ impl Mesa {
         let source = self.source()?;
         let built = self.built();
         let lost = built.as_ref().and_then(|_| self.missing_library());
-        let current = |tree: &str| lost.is_none() && built.as_ref().is_some_and(|built| built.of(tree, self.driver));
+        let current = lost.is_none() && built.as_ref().is_some_and(|built| built.of(&source, self.driver, PATCH));
         let (at, to) = (self.source.display(), self.install.display());
         let text = match &source {
-            Source::Patched(tree) if current(tree) => {
+            Source::Patched(_) | Source::Outdated if current => {
                 return Ok(format!("current in {to}: {TAG} with this build's patch"));
             }
-            Source::Edited(tree) if current(tree) => {
+            Source::Edited(_) if current => {
                 return Ok(format!("current in {to}: built from {at} as it is, which has changes the patch does not"));
             }
             Source::Missing => format!("would fetch {TAG} into {at}, patch it and build it into {to}"),
@@ -527,21 +561,25 @@ impl Mesa {
             if self.build.exists() {
                 std::fs::remove_dir_all(&self.build).at(self.build.display())?;
             }
-        } else if built.as_ref().is_some_and(|built| built.outdated(self.driver).is_some()) {
+        } else if built.as_ref().is_some_and(|built| built.outdated(self.driver, PATCH).is_some()) {
             reporter.installing(match self.driver {
                 Driver::Radv => "Updating Patched RADV for this version…",
                 Driver::Nvk => "Updating Patched NVK for this version…",
             });
         }
         match (&source, &built) {
-            (Source::Patched(tree), Some(built)) if built.of(tree, self.driver) => {
-                if built.pin != Some(pin()) || built.probe_schema.is_none() || built.abi.is_none() {
+            (Source::Patched(tree), Some(built)) if built.of(&source, self.driver, PATCH) => {
+                if built.pin.as_ref() != pins(self.driver, PATCH).first() || built.probe_schema.is_none() || built.abi.is_none() {
                     self.record(tree, true)?;
                 }
                 reporter.note(&format!("mesa: current in {to}"));
                 return Ok(());
             }
-            (Source::Edited(tree), Some(built)) if built.of(tree, self.driver) => {
+            (Source::Outdated, Some(built)) if built.of(&source, self.driver, PATCH) => {
+                reporter.note(&format!("mesa: current in {to}"));
+                return Ok(());
+            }
+            (Source::Edited(tree), Some(built)) if built.of(&source, self.driver, PATCH) => {
                 if built.probe_schema.is_none() && self.probe_schema().is_some() {
                     self.record(tree, false)?;
                 }
@@ -583,7 +621,7 @@ impl Mesa {
         if let Some(library) = self.missing_library() {
             return Installed::Broken { library };
         }
-        if built.outdated(self.driver).is_some() { Installed::Stale } else { Installed::Current }
+        if built.outdated(self.driver, PATCH).is_some() { Installed::Stale } else { Installed::Current }
     }
 
     pub fn place(&self) -> &Path {
@@ -608,4 +646,103 @@ pub fn probe_mismatch(settings: &Settings) -> Option<String> {
         "profiling: RADV uses probe schema {schema:016x}, expected {expected:016x}. GPU command times and counters will be missing. update the probe hooks in {} and run pengvin setup mesa",
         mesa.source.display()
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RADV_FILE: &str = "src/amd/vulkan/radv_queue.c";
+    const NVK_FILE: &str = "src/nouveau/vulkan/nvk_queue.c";
+    const NVK_HEADER: &str = "include/drm-uapi/nouveau_drm.h";
+    const SHARED_FILE: &str = "src/vulkan/runtime/vk_queue.c";
+
+    fn patch(changed: &str) -> Vec<u8> {
+        [RADV_FILE, NVK_FILE, NVK_HEADER, SHARED_FILE]
+            .map(|path| {
+                let line = if path == changed { "new" } else { "old" };
+                format!("diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-was\n+{line}\n")
+            })
+            .concat()
+            .into_bytes()
+    }
+
+    fn built(driver: Driver, patch: &[u8]) -> Built {
+        let [own, _] = pins(driver, patch);
+        Built { tree: "then".into(), pin: Some(own), options: Some(driver.options()), probe_schema: None, abi: None }
+    }
+
+    #[test]
+    fn a_driver_is_outdated_only_when_its_own_part_of_the_patch_changes() {
+        for (changed, radv, nvk) in [
+            ("", false, false),
+            (RADV_FILE, true, false),
+            (NVK_FILE, false, true),
+            (NVK_HEADER, false, true),
+            (SHARED_FILE, true, true),
+        ] {
+            for (driver, outdated) in [(Driver::Radv, radv), (Driver::Nvk, nvk)] {
+                let built = built(driver, &patch(""));
+                assert_eq!(built.outdated(driver, &patch(changed)).is_some(), outdated, "{driver:?} {changed}");
+                let current = |source| built.of(&source, driver, &patch(changed));
+                assert_eq!(current(Source::Outdated), !outdated, "{driver:?} {changed}");
+                assert_eq!(current(Source::Patched("now".into())), !outdated, "{driver:?} {changed}");
+                assert!(!current(Source::Edited("now".into())), "{driver:?} {changed}");
+                assert!(!current(Source::Missing), "{driver:?} {changed}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_install_with_the_hash_of_the_whole_patch_stays_current() {
+        for driver in [Driver::Radv, Driver::Nvk] {
+            let [_, whole] = pins(driver, &patch(""));
+            let built = Built { pin: Some(whole), ..built(driver, &patch("")) };
+            assert!(built.outdated(driver, &patch("")).is_none());
+            assert!(built.outdated(driver, &patch(SHARED_FILE)).is_some());
+        }
+    }
+
+    #[test]
+    fn the_carried_patch_is_split_between_the_drivers() {
+        let files = |patch: &[u8]| String::from_utf8_lossy(patch).lines().filter(|line| line.starts_with("diff --git ")).count();
+        let (all, radv, nvk) = (files(PATCH), files(&part_for(Driver::Radv, PATCH)), files(&part_for(Driver::Nvk, PATCH)));
+        assert!(radv < all && nvk < all && radv + nvk > all, "{all} files, {radv} for RADV, {nvk} for NVK");
+    }
+
+    #[test]
+    fn the_build_id_of_radv_ignores_the_files_of_nvk() {
+        let root = tempfile::tempdir().unwrap();
+        let at = |name: &str| root.path().join(name);
+        let mesa = Mesa {
+            driver: Driver::Radv,
+            source: at("mesa"),
+            build: at("build"),
+            install: at("install"),
+            venv: at("venv"),
+            log: at("log"),
+            icd: at("icd"),
+        };
+        let write = |path: &str, text: &str| {
+            let path = mesa.source.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        let files = [RADV_FILE, NVK_FILE, NVK_HEADER, SHARED_FILE];
+        files.iter().for_each(|path| write(path, "was"));
+        let mut init = Command::new("git");
+        init.args(["init", "-q"]).arg(&mesa.source);
+        tool::output(init).unwrap();
+        for args in [&["add", "."][..], &["-c", "user.name=test", "-c", "user.email=test", "commit", "-q", "-m", "mesa"]] {
+            let mut git = mesa.git();
+            git.args(args);
+            tool::output(git).unwrap();
+        }
+        let unchanged = mesa.build_id().unwrap();
+        for (path, same) in files.into_iter().zip([false, true, true, false]) {
+            write(path, "now");
+            assert_eq!(mesa.build_id().unwrap() == unchanged, same, "{path}");
+            write(path, "was");
+        }
+    }
 }

@@ -1,19 +1,28 @@
 //! Apps on the title's phone: tiles on its home grid after the title's own, a name in its pill
 //! while one has the focus, the tap that opens one, and the phone's screen and presses while it is
-//! open. What is past the grid's room is on further rows. The title 1.0.2.1 only. The phone is left
-//! alone until an app is added; any fault ends all of it for the session and the title goes on.
+//! open. The player's folders hold apps of both, and what is past the grid's room is on further
+//! rows. The title 1.0.2.1 only. The phone is left alone until an app is added or the player's
+//! changes are kept from an earlier run; any fault ends all of it for the session and the title goes
+//! on.
 
 mod apps;
+mod backgrounds;
 mod desk;
+mod draw;
+mod files;
+mod folder;
 mod grid;
 mod landing;
 mod layout;
 mod open;
+mod penguins;
 mod picture;
+mod places;
 mod screen;
 mod scroll;
 mod state;
 mod title;
+mod wall;
 
 pub use apps::{
     Does, Face, Kind, Listed, Listing, add_app, app_of, change_app, listed, mark_app, remove_app,
@@ -24,18 +33,22 @@ pub use screen::SIZE as SCREEN;
 
 use std::cell::RefCell;
 use std::ops::BitOr;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, OnceLock};
 use std::thread::{self, ThreadId};
 use std::time::Instant;
 
 use desk::{Wanted, desk};
+use folder::{Folder, On, Target, work_soon};
 use layout::Tile;
 use open::{Apps, News, Source};
 use pengvin_mod::input as keys;
-use state::{EXIT, Event, FOCUS, Loan, Made, Phone, Reaction, SELECT, Take};
+use places::{Place, Setup, View};
+use state::{
+    EDIT_ID, EXIT, Event, FOCUS, Loan, Made, Phone, Pill, Reaction, SELECT, Take, is_window,
+};
 use title::{Fault, Title};
-
 
 /// The text hashes of the apps' names; the title has no text of its own in this range.
 pub const LABEL_BASE: u32 = 0x5065_0000;
@@ -57,6 +70,7 @@ const FILL_END_TEXTS: [u32; 3] = [0xCC80_8DDD, 0xB779_D600, 0xA785_3678];
 
 static PHONE: Mutex<Option<Phone>> = Mutex::new(None);
 static LABELS: Mutex<Vec<&'static [u8]>> = Mutex::new(Vec::new());
+static FOLDER: LazyLock<Arc<Folder>> = LazyLock::new(Arc::default);
 /// Whether the title's pictures can be PengVIn's, once asked.
 static PICTURES: OnceLock<bool> = OnceLock::new();
 static BASE: AtomicUsize = AtomicUsize::new(0);
@@ -75,7 +89,7 @@ static HOLDS: AtomicBool = AtomicBool::new(false);
 static WAITING: AtomicBool = AtomicBool::new(false);
 /// The app that is being told something, and the thread that tells it.
 static TELLING: (Mutex<Option<(u32, ThreadId)>>, Condvar) = (Mutex::new(None), Condvar::new());
-/// Whether the grid does not show the apps as they are yet.
+/// Whether the grid is not as the player arranged it yet.
 static CHANGED: AtomicBool = AtomicBool::new(false);
 /// When the script last read the home's queue with the home free to be changed, in milliseconds
 /// since [`STARTED`] and one; 0 while it is not.
@@ -122,6 +136,17 @@ const KEYS: [(u8, u8); 13] = [
     (keys::VK_SPACE, FIRST),
     (keys::VK_TAB, SECOND),
 ];
+const MODIFIERS: [u8; 9] = [
+    keys::VK_SHIFT,
+    keys::VK_LSHIFT,
+    keys::VK_RSHIFT,
+    keys::VK_CONTROL,
+    keys::VK_LCONTROL,
+    keys::VK_RCONTROL,
+    keys::VK_MENU,
+    keys::VK_LMENU,
+    keys::VK_RMENU,
+];
 const MOUSE: [(u8, u8); 2] = [
     (keys::MOUSE_LEFT as u8, ACCEPT),
     (keys::MOUSE_RIGHT as u8, BACK),
@@ -149,15 +174,42 @@ thread_local! {
     static BEFORE: RefCell<Vec<(usize, [u64; 3], u64)>> = const { RefCell::new(Vec::new()) };
 }
 
+/// Asks the player for a text: a heading, a line under it, the text there is and the most
+/// characters. It waits for the answer.
+pub type Ask = fn(&str, &str, &str, u32) -> Option<String>;
+
+static ASK: OnceLock<Ask> = OnceLock::new();
+static ASKING: AtomicBool = AtomicBool::new(false);
+
+/// The player is being asked, one text at a time, until this is dropped.
+struct Asking;
+
+impl Asking {
+    fn start() -> Option<Self> {
+        (!ASKING.swap(true, Ordering::AcqRel)).then(|| Self)
+    }
+}
+
+impl Drop for Asking {
+    fn drop(&mut self) {
+        ASKING.store(false, Ordering::Release);
+    }
+}
+
+/// How the player is asked for a text.
+pub fn ask_with(ask: Ask) {
+    let _ = ASK.set(ask);
+}
+
 /// The lock of the title's texts, 0 while they are not known.
 static TEXTS: AtomicUsize = AtomicUsize::new(0);
 
-/// The title's text of `hash`, in the title's language.
 /// The phone's locks are the standard ones, unlike those of `route`, which the profiling build times.
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The title's text of `hash`, in the title's language.
 fn text_of(hash: u32) -> Option<String> {
     let lock = TEXTS.load(Ordering::Acquire);
     let t = title().filter(|_| lock != 0 && hash != 0)?;
@@ -168,9 +220,107 @@ fn text_of(hash: u32) -> Option<String> {
     })
 }
 
-/// Has the grid show the apps as they are now, once the home is free.
+/// Shows what the player changed: the windows now, the grid once the home is free.
 fn show_changes() {
+    {
+        let desk = desk();
+        for folder in &desk.places().folders {
+            let id = state::folder_id(folder.number);
+            if name_of(id) != folder.name()
+                && let Some(label) = new_label(folder.name())
+            {
+                with(|p| p.change(id, label, false));
+            }
+        }
+        // Under the desk's lock: another thread's older windows never cover these.
+        FOLDER.set(desk.windows(), desk.places().phone.clone());
+    }
     CHANGED.store(true, Ordering::Release);
+    work_soon();
+}
+
+/// Changes how folder `number` is set up, and keeps it.
+fn set_up(number: u32, change: impl FnOnce(&mut Setup)) {
+    desk().change(|places| {
+        if let Some(folder) = places.folder_mut(number) {
+            change(&mut folder.setup);
+        }
+    });
+    show_changes();
+}
+
+/// Puts the player's picture behind the home screen, or the title's own again.
+fn set_phone(picture: Option<(String, View)>) {
+    wall::choose(picture.clone());
+    desk().change(|places| places.phone = picture);
+    show_changes();
+}
+
+/// The name of `app` and where it can go.
+fn targets(app: Tile) -> Option<(String, Vec<Target>)> {
+    let desk = desk();
+    Some((desk.entry(app)?.name, desk.targets(app)))
+}
+
+/// Moves `app` to `to`; where it is then, or none when it has no room there.
+fn put(app: Tile, to: Place) -> Option<Place> {
+    let place = desk().put(app, to)?;
+    show_changes();
+    Some(place)
+}
+
+fn new_look() -> penguins::Look {
+    desk().places().new_look()
+}
+
+/// Puts `app` in a new folder that is set up as `setup`, if there is room for one.
+fn create_folder(app: Tile, setup: Setup) {
+    if let Some(Place::Folder(number)) = put(app, Place::NewFolder) {
+        set_up(number, |now| *now = setup);
+    }
+}
+
+fn remove_folder(number: u32) {
+    desk().remove_folder(number);
+    show_changes();
+}
+
+/// Writes the places when they changed since they were kept.
+fn save() {
+    let unsaved = desk().unsaved();
+    if let Some((file, text)) = unsaved
+        && let Err(why) = crate::mods::packages::write_file_atomic(&file, text.as_bytes())
+    {
+        tracing::warn!(%why, "phone: the places are not saved");
+        desk().not_saved();
+    }
+}
+
+/// Asks the player for the name of folder `number`.
+fn rename_folder(number: u32) {
+    let Some(&ask) = ASK.get() else { return };
+    let Some(now) = FOLDER.name(number) else {
+        return;
+    };
+    let Some(asking) = Asking::start() else {
+        return;
+    };
+    let asked = std::thread::Builder::new()
+        .name("phone-name".into())
+        .spawn(move || {
+            let _asking = asking;
+            let usual = places::USUAL_NAME;
+            let hint = format!("Leave it empty to show {usual}.");
+            if let Some(name) = ask("Name This Folder", &hint, &now, folder::MOST_NAME) {
+                let name: String = name.chars().filter(|c| !c.is_control()).collect();
+                let name = name.trim();
+                let name = (!name.is_empty() && name != usual).then(|| name.to_owned());
+                FOLDER.set_up(number, |setup| setup.name = name);
+            }
+        });
+    if let Err(why) = asked {
+        tracing::warn!(%why, "phone: the folder's name cannot be asked for");
+    }
 }
 
 fn phone() -> MutexGuard<'static, Option<Phone>> {
@@ -202,6 +352,9 @@ fn new_label(text: &str) -> Option<u32> {
     });
     at.map(|at| LABEL_BASE + at as u32)
 }
+
+/// The number of the first of the folders' looks.
+const FOLDER_LOOKS: u32 = 0x5046_0000;
 
 /// Whether apps can be added: until the title runs, and then if the phone is watched.
 fn takes_apps() -> bool {
@@ -261,7 +414,7 @@ pub struct Doing {
     pub free: bool,
     /// The tile that has the focus, by its id and its place on the grid.
     pub selected: Option<(u32, u32)>,
-    /// The app of PengVIn's that is open.
+    /// The app of PengVIn's that is open, or the window.
     pub open: Option<u32>,
 }
 
@@ -289,7 +442,7 @@ pub fn holds() -> bool {
     HOLDS.load(Ordering::Acquire) || home_up()
 }
 
-/// Whether the home is free to be changed.
+/// Whether the player can change the home screen now.
 fn home_up() -> bool {
     let seen = HOME_UP.load(Ordering::Acquire);
     seen != 0 && now_ms().saturating_sub(seen) < HOME_GONE
@@ -371,7 +524,12 @@ pub fn pad(buttons: u32, stick: [f32; 2]) -> (u32, bool) {
 /// Takes from `held`, the keys down now, those the title must not see.
 pub fn keyboard(held: &mut Vec<u8>) {
     let down = presses(&KEYS, |vk| held.contains(&vk));
-    let hidden = open_apps(|o| o.poll(Source::Keys, down, Instant::now(), home_takes()));
+    // Tab with one of these is the desktop's or an overlay's.
+    let home = match held.iter().any(|vk| MODIFIERS.contains(vk)) {
+        true => home_takes() & !SECOND,
+        false => home_takes(),
+    };
+    let hidden = open_apps(|o| o.poll(Source::Keys, down, Instant::now(), home));
     held.retain(|vk| {
         !KEYS
             .iter()
@@ -397,27 +555,55 @@ fn home() -> Option<u64> {
     with(|p| p.home()).filter(|&home| home != 0)
 }
 
-/// The app that is open.
+/// The key of the title's own picture behind the home screen; on the script thread.
+fn title_background() -> Option<u64> {
+    home().and_then(wall::title_key)
+}
+
+/// The app or window that is open.
 fn open_now() -> Option<u32> {
     open_apps(|o| o.app())
 }
 
-/// The player chose app `id` on the home, with none open; on the script thread.
+fn is_open(id: u32) -> bool {
+    open_now() == Some(id)
+}
+
+/// Opens app `id` from the folder that is open, which Back returns to if it takes the screen; on the
+/// script thread.
+fn enter(id: u32) {
+    let Some((does, false)) = apps::does(id) else {
+        return;
+    };
+    open_apps(|o| o.chosen(id));
+    match does {
+        Does::Opens => {
+            open_apps(|o| o.enter(id));
+        }
+        Does::Overlays => {
+            close(Why::Back);
+            OVER.store(id, Ordering::Release);
+        }
+        Does::Title(app) => open_title(app),
+    }
+}
+
+/// The player chose app or folder `id` on the home, with none open; on the script thread.
 fn choose(id: u32) {
+    if is_window(id) {
+        launch(id, On::Nothing);
+        return;
+    }
     let Some((does, locked)) = apps::does(id) else {
         return;
     };
     open_apps(|o| o.chosen(id));
     match does {
         _ if locked => {}
-        Does::Opens => {
-            if open_apps(|o| o.open(id, Instant::now())) {
-                screen::show();
-            }
-        }
+        Does::Opens => launch(id, On::Nothing),
         Does::Overlays => OVER.store(id, Ordering::Release),
         Does::Title(app) => {
-            with(|p| p.lend(app, id));
+            with(|p| p.lend(app, Some(id)));
         }
     }
 }
@@ -426,6 +612,13 @@ fn choose(id: u32) {
 fn uncover() {
     OVER.store(0, Ordering::Release);
     TO_OPEN.store(0, Ordering::Release);
+}
+
+/// Has the title open its app `id`, which is in the folder that is open; on the script thread.
+fn open_title(id: u32) {
+    if with(|p| p.lend(id, None)) == Some(true) {
+        close(Why::Back);
+    }
 }
 
 /// Closes the open app, if any.
@@ -468,18 +661,36 @@ fn wait_told(id: u32) {
 
 /// Tells the apps what happened since the last time, on the script thread.
 pub(crate) fn deliver() {
-    while WAITING.load(Ordering::Acquire) {
+    loop {
+        // Back from its first page, or the folder it was on went.
+        if open_now().is_some_and(is_window) && FOLDER.left() {
+            close(Why::Back);
+        }
+        if !WAITING.load(Ordering::Acquire) {
+            return;
+        }
         let Some((id, news)) = open_apps(Apps::next) else {
             return;
         };
         // Before the app is looked up: one that goes from now on is waited for in `wait_told`.
         let _telling = Telling::app(id);
-        let Some(app) = apps::told(id) else { continue };
+        let app = if is_window(id) {
+            Some(FOLDER.clone() as Arc<dyn App>)
+        } else {
+            apps::told(id)
+        };
+        let Some(app) = app else { continue };
         match news {
             News::Chosen => app.chosen(),
             News::Opened => {
                 tracing::debug!(app = name_of(id), "phone: an app opened");
+                screen::started();
                 app.opened();
+                // One that painted nothing must not show the picture before it; a window is about
+                // to paint.
+                if !screen::painted() && !is_window(id) {
+                    screen::darken(id);
+                }
             }
             News::Press { press, again } => {
                 if !app.press(press, again) && press == BACK {
@@ -507,13 +718,33 @@ fn name_of(id: u32) -> String {
     String::from_utf8_lossy(text.strip_suffix(b"\0").unwrap_or(text)).into_owned()
 }
 
-/// Makes the phone ready for apps in the title mapped at `base`. Its hooks go in with the first app.
-/// Before the title starts.
-pub(crate) fn start(base: usize) {
+/// Whether the mods folder `mods` has what the player changed on the phone.
+pub(crate) fn kept_in(mods: &Path) -> bool {
+    places::path(mods).is_file()
+}
+
+/// Makes the phone ready for apps in the title mapped at `base`, whose folder is `title`; what the
+/// phone keeps is in the mods folder `mods`. Its hooks go in with the first app. Before the title
+/// starts.
+pub(crate) fn start(base: usize, title: &Path, mods: &Path) {
+    backgrounds::start(title);
+    files::start(mods);
+    let (changed, picture) = {
+        let mut desk = desk();
+        desk.keep_in(mods);
+        (desk.places().changed(), desk.places().phone.clone())
+    };
+    wall::choose(picture);
     BASE.store(base, Ordering::Release);
     match (Title { base }).text_lock() {
         Some(lock) => TEXTS.store(lock, Ordering::Release),
         None => tracing::warn!("phone: the title's texts are not as known"),
+    }
+    if changed {
+        phone().get_or_insert_with(Phone::new);
+    }
+    if phone().is_some() {
+        watch();
     }
 }
 
@@ -611,7 +842,7 @@ fn picture_of(
         .ok())
 }
 
-/// Makes the grid of `home` show the apps as they are. In one built anew the focus goes to the
+/// Makes the grid of `home` show what the player wants there. In one built anew the focus goes to the
 /// place `land`, else to the tile that has it, or the one now in its place.
 fn arrange(t: Title, home: u64, land: Option<usize>) -> Result<(), Fault> {
     CHANGED.store(false, Ordering::Release);
@@ -624,14 +855,24 @@ fn arrange(t: Title, home: u64, land: Option<usize>) -> Result<(), Fault> {
     };
     let label = |id| with(|p| p.app(id)).flatten().map_or(0, |a| a.label);
     let mut cells = Vec::with_capacity(tiles.len());
-    for tile in tiles {
-        cells.push(match tile {
-            Tile::Title(id) => (id, None),
-            Tile::App(id) => {
-                let (icon, dot) = (apps::icon(t, id)?, apps::marked(id));
-                (id, Some(template.made(id, label(id), icon, dot)))
+    for (tile, folder) in tiles {
+        let (id, icon, dot) = match (tile, folder) {
+            (Tile::Folder(number), Some((look, dot))) => {
+                let picture = FOLDER_LOOKS + look.number();
+                let icon = picture_of(t, picture, || Some(Arc::new(look.icon())))?;
+                (state::folder_id(number), icon, dot)
             }
-        });
+            (Tile::App(id), _) => (id, apps::icon(t, id)?, apps::marked(id)),
+            (Tile::Title(id), _) => {
+                cells.push((id, None));
+                continue;
+            }
+            (Tile::Folder(number), None) => {
+                cells.push((state::folder_id(number), None));
+                continue;
+            }
+        };
+        cells.push((id, Some(template.made(id, label(id), icon, dot))));
     }
     let (id, slot) = with(|p| (p.selected(), p.slot())).unwrap_or_default();
     let slot = slot.unwrap_or(0) as usize;
@@ -672,12 +913,12 @@ fn filled(t: Title, home: u64) -> Result<(), Fault> {
     arrange(t, home, None)
 }
 
-/// The marks of the title's apps that do not show, which the script changes past a fill: they are to
-/// have them once they do, and the tiles on their objects are not.
+/// The marks of the title's apps in folders, which the script changes past a fill: a folder shows
+/// theirs.
 fn read_marks(home: u64) {
-    let hidden = desk().hidden();
+    let inside = desk().inside();
     let mut changed = false;
-    for (slot, id, was) in hidden {
+    for (slot, id, was) in inside {
         if let Some(dot) = Title::dot(home, slot, id).filter(|&dot| dot != was) {
             desk().set_dot(slot, dot);
             changed = true;
@@ -753,6 +994,9 @@ unsafe extern "C" fn registered(_: usize, _: u64, a: *const u64, argc: u32, _: *
         away();
         deliver();
     }
+    if let Some(t) = title() {
+        faulted(wall::show(t, home));
+    }
 }
 
 unsafe extern "C" fn unregistered(_: usize, _: u64, a: *const u64, argc: u32, _: *const u64) {
@@ -783,6 +1027,9 @@ unsafe extern "C" fn field_changed(_: usize, _: u64, a: *const u64, argc: u32, _
     let (Some([field]), Some(t)) = (unsafe { args::<1>(a, argc) }, title()) else {
         return;
     };
+    if let Some(home) = home().filter(|&home| field == home + title::BACKGROUND) {
+        return faulted(wall::show(t, home));
+    }
     let Some(home) = with(|p| p.focus().map(|_| p.home())).flatten() else {
         return;
     };
@@ -894,6 +1141,9 @@ fn queue_empty(t: Title, home: u64, inputs: bool, cells: (u64, u64)) -> Result<(
     if let Some(pill) = with(|p| p.queue_empty()).flatten() {
         t.show(home, pill)?;
     }
+    if wall::changed() {
+        wall::show(t, home)?;
+    }
     if landing::landed() {
         with(|p| p.landed());
     }
@@ -920,7 +1170,7 @@ fn queue_empty(t: Title, home: u64, inputs: bool, cells: (u64, u64)) -> Result<(
     }
     let slot = with(|p| p.slot()).flatten().map(|slot| slot as usize);
     let past = slot.map_or(0, |slot| scroll::past(slot, rows));
-    HOME_TAKES.store(past, Ordering::Release);
+    HOME_TAKES.store(SECOND | past, Ordering::Release);
     let lands = with(|p| p.lands()) == Some(true);
     open_apps(|o| o.lands(lands));
     set_home_up(free);
@@ -929,7 +1179,9 @@ fn queue_empty(t: Title, home: u64, inputs: bool, cells: (u64, u64)) -> Result<(
         choose(to_open);
     } else if free {
         let asked = open_apps(Apps::asked);
-        if let Some(slot) = slot.filter(|_| asked & past != 0) {
+        if asked & SECOND != 0 {
+            edit(home);
+        } else if let Some(slot) = slot.filter(|_| asked & past != 0) {
             let land = desk().scroll(asked & past, slot);
             if land.is_some() {
                 arrange(t, home, land)?;
@@ -939,7 +1191,56 @@ fn queue_empty(t: Title, home: u64, inputs: bool, cells: (u64, u64)) -> Result<(
     Ok(())
 }
 
-/// Gives the script what `made` says: a step of one of the title's apps opening from a tile of PengVIn's, or
+/// The tile the player selected on `home`: PengVIn's that has the focus, else the title's that the
+/// home names. The first focus comes before the home takes input, so events do not always tell.
+fn selected(home: u64) -> Option<Tile> {
+    let (ours, last, lands) = with(|p| (p.focus().map(|f| f.app), p.selected(), p.lands()))?;
+    if lands {
+        return desk().tile(last?);
+    }
+    if let Some(id) = ours {
+        return desk().tile(id);
+    }
+    let label = Title::pill(home).map_or(0, Pill::label);
+    let name = text_of(label);
+    let desk = desk();
+    let named = desk.named(label, name.as_deref(), last);
+    let found = named.or_else(|| desk.tile(last?));
+    if found.is_none() {
+        tracing::warn!(
+            label = format_args!("{label:#x}"),
+            name,
+            last,
+            grid = desk.wanted().is_some(),
+            "phone: the selected app is not known"
+        );
+    }
+    found
+}
+
+/// Opens the window that changes the home screen, on the selected tile.
+fn edit(home: u64) {
+    let on = match selected(home) {
+        Some(Tile::Folder(number)) => On::Folder(number),
+        Some(app) => desk()
+            .entry(app)
+            .map_or(On::Nothing, |e| On::App(app, e.name)),
+        None => On::Nothing,
+    };
+    launch(EDIT_ID, on);
+}
+
+/// Opens app `id`, or window `id` on `on`, unless one is open.
+fn launch(id: u32, on: On) {
+    if open_apps(|o| o.open(id, Instant::now())) {
+        if is_window(id) {
+            FOLDER.enter(id, on);
+        }
+        screen::show();
+    }
+}
+
+/// Gives the script what `made` says: a step of one of the title's apps opening from a folder, or
 /// the focus the title did not tell of.
 fn lend(t: Title, home: u64, made: Made, (record, results): (u64, u64)) -> Result<(), Fault> {
     let raw = match made {

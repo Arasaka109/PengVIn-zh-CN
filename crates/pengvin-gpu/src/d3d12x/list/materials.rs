@@ -63,6 +63,7 @@ impl Pages {
     }
 
     fn reserve(&mut self, vk: &'static backend::VkBackend, rows: &[Material]) -> Option<&ComputePass> {
+        let commands = vk.grouped_compute.as_ref()?;
         let capacity = rows.len().next_power_of_two().max(SMALLEST);
         let size = (capacity / SMALLEST).ilog2() as usize;
         let free = FREE.lock().unwrap_or_else(|e| e.into_inner())[size].pop();
@@ -76,7 +77,7 @@ impl Pages {
                 };
                 let sets = vk.descriptors.set_layouts();
                 let pass = unsafe {
-                    ComputePass::new(vk.ctx, vk.pipeline_layout, sets, range, rows[0].shader.shader(), capacity)?
+                    ComputePass::new(commands, sets, range, rows[0].shader.shader(), capacity)?
                 };
                 Page { pass, shaders: Vec::new() }
             }

@@ -104,13 +104,58 @@ struct Queue {
 }
 
 #[derive(Clone, Copy)]
+struct FastDiv {
+    mul: u64,
+    shift: u8,
+    is_one: bool,
+}
+
+impl FastDiv {
+    #[inline(always)]
+    fn new(d: u32) -> Self {
+        let d = u64::from(d);
+        if d <= 1 {
+            return Self {
+                mul: 0,
+                shift: 0,
+                is_one: true,
+            };
+        }
+        if d.is_power_of_two() {
+            return Self {
+                mul: 0,
+                shift: d.trailing_zeros() as u8 - 1,
+                is_one: false,
+            };
+        }
+        let s = 64 - d.leading_zeros();
+        let m_low = (((1u128 << (64 + s)) - 1) / u128::from(d) + 1) as u64;
+        Self {
+            mul: m_low,
+            shift: (s - 1) as u8,
+            is_one: false,
+        }
+    }
+
+    #[inline(always)]
+    fn div(self, n: u64) -> u64 {
+        if self.is_one {
+            return n;
+        }
+        let t = ((u128::from(n) * u128::from(self.mul)) >> 64) as u64;
+        (t + ((n - t) >> 1)) >> self.shift
+    }
+}
+
+#[derive(Clone, Copy)]
 struct Pool {
     first: usize,
-    size: u64,
+    div: FastDiv,
+    marks_words: usize,
 }
 
 struct Marks {
-    class: usize,
+    words: usize,
     word: usize,
     bits: u32,
 }
@@ -184,12 +229,12 @@ impl Queue {
 
 impl Marks {
     #[inline(always)]
-    unsafe fn add(&mut self, class: usize, index: usize, bits: u32) {
+    unsafe fn add(&mut self, words: usize, index: usize, bits: u32) {
         let word = index >> 3;
-        if word != self.word || class != self.class {
+        if word != self.word || words != self.words {
             unsafe { self.flush() };
             self.word = word;
-            self.class = class;
+            self.words = words;
         }
         self.bits |= bits << ((index & 7) * 4);
     }
@@ -198,9 +243,10 @@ impl Marks {
     unsafe fn flush(&mut self) {
         if self.bits != 0 {
             unsafe {
-                let words = read::<usize>(base() + MARKS + self.class * 16);
-                AtomicU32::from_ptr((words + self.word * 4) as *mut u32)
-                    .fetch_or(self.bits, Ordering::SeqCst);
+                let target = AtomicU32::from_ptr((self.words + self.word * 4) as *mut u32);
+                if target.load(Ordering::Relaxed) & self.bits != self.bits {
+                    target.fetch_or(self.bits, Ordering::SeqCst);
+                }
             }
             self.bits = 0;
         }
@@ -462,7 +508,7 @@ unsafe fn chunk(lines: &mut [Line], masks: &Masks, viewer: &Viewer, pools: &mut 
     unsafe {
         let base = base();
         let mut marks = Marks {
-            class: usize::MAX,
+            words: 0,
             word: 0,
             bits: 0,
         };
@@ -473,8 +519,10 @@ unsafe fn chunk(lines: &mut [Line], masks: &Masks, viewer: &Viewer, pools: &mut 
         for i in 0..count {
             if i + AHEAD < count {
                 let next = lines.get_unchecked(i + AHEAD).object();
-                for at in [0x20, 0x90, 0xc8] {
-                    fetch(next.wrapping_add(at));
+                if next != 0 {
+                    for at in [0x20, 0x90, 0xc8] {
+                        fetch(next.wrapping_add(at));
+                    }
                 }
             }
             let line = lines.get_unchecked_mut(i);
@@ -510,15 +558,16 @@ unsafe fn chunk(lines: &mut [Line], masks: &Masks, viewer: &Viewer, pools: &mut 
                     let at = read::<usize>(base + POOLS + class * 8);
                     *pool = Pool {
                         first: read(at),
-                        size: u64::from(read::<u32>(at + 8)),
+                        div: FastDiv::new(read::<u32>(at + 8)),
+                        marks_words: read::<usize>(base + MARKS + class * 16),
                     };
                 }
-                let index = ((object - pool.first) as u64 / pool.size) as usize;
+                let index = pool.div.div((object - pool.first) as u64) as usize;
                 let bits = 8
                     | u32::from(main)
                     | u32::from(lit) << 1
                     | u32::from(shown & masks.rest != 0) << 2;
-                marks.add(class, index, bits);
+                marks.add(pool.marks_words, index, bits);
             }
             if line.kind & HELD != 0 {
                 hold(line, object, main || lit);
@@ -616,7 +665,11 @@ pub(super) unsafe fn emit(lines: &mut [Line]) {
             far: Far::now(mask(MAIN[1]), distant),
         };
         let viewer = Viewer::now();
-        let mut pools = [Pool { first: 0, size: 1 }; 16];
+        let mut pools = [Pool {
+            first: 0,
+            div: FastDiv::new(1),
+            marks_words: 0,
+        }; 16];
         for part in lines.chunks_mut(CHUNK) {
             chunk(part, &masks, &viewer, &mut pools);
         }
@@ -625,7 +678,64 @@ pub(super) unsafe fn emit(lines: &mut [Line]) {
 
 #[cfg(test)]
 mod tests {
-    use super::loads;
+    use super::{FastDiv, loads};
+
+    #[test]
+    fn fast_div_matches_exact_u64_division() {
+        let divisors: Vec<u32> = (1..=512)
+            .chain([
+                768,
+                1023,
+                1024,
+                1025,
+                4096,
+                65535,
+                65536,
+                1 << 20,
+                (1 << 31) - 1,
+                1 << 31,
+                (1 << 31) + 1,
+                u32::MAX,
+            ])
+            .collect();
+        let dividends: &[u64] = &[
+            0,
+            1,
+            2,
+            3,
+            7,
+            15,
+            16,
+            17,
+            255,
+            256,
+            1023,
+            1024,
+            65535,
+            65536,
+            1_000_000,
+            u32::MAX as u64 - 1,
+            u32::MAX as u64,
+            u32::MAX as u64 + 1,
+            (1u64 << 48) - 1,
+            1u64 << 48,
+            u64::MAX - 2,
+            u64::MAX - 1,
+            u64::MAX,
+        ];
+        for d in divisors {
+            let fd = FastDiv::new(d);
+            for &n in dividends {
+                assert_eq!(fd.div(n), n / u64::from(d), "n={n} d={d}");
+            }
+            for k in 0u64..8 {
+                for off in [0u64, 1, u64::from(d).saturating_sub(1)] {
+                    let n = k.saturating_mul(u64::from(d)).saturating_add(off);
+                    assert_eq!(fd.div(n), n / u64::from(d), "n={n} d={d}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn a_parked_object_asks_for_its_full_model() {

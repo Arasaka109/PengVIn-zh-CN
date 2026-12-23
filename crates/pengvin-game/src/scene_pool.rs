@@ -17,6 +17,7 @@
 //! same amount plus `0x18`.
 
 use pengvin_loader::replace::{ReplaceError, patch_group};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::frame_rate::Patched;
 use crate::resolution::{Site, matches};
@@ -51,6 +52,9 @@ const WINDOW: usize = 0x7000_0000;
 /// The entry field read at `+0xc` (the first bucket's value); the title reads entry 0's field as
 /// the global `+0x940bffc`.
 const FIELD: usize = 0xc;
+
+/// Where the queue was moved to, or 0 while it is still in the image.
+static MOVED: AtomicUsize = AtomicUsize::new(0);
 
 static BASE: [Site; 29] = [
     Site {
@@ -312,6 +316,34 @@ static ADD: [Site; 5] = [
     },
 ];
 
+/// The queue's first entry, in the image mapped at `base` or where [`apply`] moved it.
+pub fn queue(base: usize) -> usize {
+    match MOVED.load(Ordering::Relaxed) {
+        0 => base + QUEUE,
+        moved => moved,
+    }
+}
+
+/// Puts the title's own bytes back in `code`, a copy of the image from `start`, wherever [`apply`]
+/// retargeted them, so the copy can be compared with the title's.
+pub fn as_shipped(start: usize, code: &mut [u8]) {
+    if MOVED.load(Ordering::Relaxed) != 0 {
+        put_back(start, code);
+    }
+}
+
+fn put_back(start: usize, code: &mut [u8]) {
+    for site in sites() {
+        let bytes = site
+            .at
+            .checked_sub(start)
+            .and_then(|at| code.get_mut(at..at + site.bytes.len()));
+        if let Some(bytes) = bytes {
+            bytes.copy_from_slice(site.bytes);
+        }
+    }
+}
+
 fn sites() -> impl Iterator<Item = &'static Site> {
     BASE.iter()
         .chain(PLUS.iter())
@@ -429,6 +461,7 @@ pub unsafe fn apply(base: usize, size: usize) -> Result<bool, ReplaceError> {
     // SAFETY: the caller's; every site's bytes were validated above and no title thread runs yet.
     match unsafe { patch_group("scene queue", edits) } {
         Ok(()) => {
+            MOVED.store(new_base, Ordering::Relaxed);
             tracing::info!(
                 from = format_args!("{:#x}", base + QUEUE),
                 to = format_args!("{new_base:#x}"),
@@ -461,6 +494,22 @@ mod tests {
         i64::from(i32::from_le_bytes(
             code[field..field + 4].try_into().unwrap(),
         ))
+    }
+
+    #[test]
+    fn a_copy_of_moved_code_reads_as_shipped() {
+        let start = FIELD_READ.at - 0x20;
+        let mut shipped = vec![0x90; 0x60];
+        let at = |site: &Site| site.at - start;
+        shipped[at(&FIELD_READ)..][..FIELD_READ.bytes.len()].copy_from_slice(FIELD_READ.bytes);
+        let mut code = shipped.clone();
+        code[at(&FIELD_READ) + 4..][..4].fill(0xaa);
+        put_back(start, &mut code);
+        assert_eq!(code, shipped);
+
+        let mut cut = vec![0xaa; 4];
+        put_back(FIELD_READ.at, &mut cut);
+        assert_eq!(cut, [0xaa; 4], "a site past the end was written");
     }
 
     #[test]

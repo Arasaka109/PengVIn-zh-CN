@@ -59,6 +59,7 @@ pub(super) struct Box3 {
     pub(super) scale: *const __m128,
     pub(super) near: f32,
     pub(super) depths: *const __m128,
+    pub(super) map: Option<Map>,
     pub(super) corners: *const __m128,
     pub(super) kind: u32,
     pub(super) shift: *const __m128,
@@ -934,16 +935,25 @@ impl Box3 {
             let mut left = whole & listed;
             let away = self.reach(away);
             let map = self.map(away);
-            let mut shown = 0;
-            while left != 0 {
-                let at = cells.0[left.trailing_zeros() as usize] as usize;
-                left &= left - 1;
-                shown |= match map {
-                    Some(map) => i32::from(map.cell(at) < _mm_cvtss_f32(away)),
-                    None => below(self.depths.add(at).read(), away),
-                };
+            if let Some(map) = map {
+                let away = _mm_cvtss_f32(away);
+                while left != 0 {
+                    let at = cells.0[left.trailing_zeros() as usize] as usize;
+                    left &= left - 1;
+                    if map.cell(at) < away {
+                        return true;
+                    }
+                }
+            } else {
+                while left != 0 {
+                    let at = cells.0[left.trailing_zeros() as usize] as usize;
+                    left &= left - 1;
+                    if below(self.depths.add(at).read(), away) != 0 {
+                        return true;
+                    }
+                }
             }
-            shown != 0
+            false
         }
     }
 
@@ -959,7 +969,7 @@ impl Box3 {
     unsafe fn map(&self, away: __m128) -> Option<Map> {
         let even =
             unsafe { _mm_movemask_ps(_mm_cmpeq_ps(_mm_permute_ps::<0x00>(away), away)) == 0xf };
-        if even { Map::of(self.depths) } else { None }
+        if even { self.map } else { None }
     }
 
     unsafe fn front(&self, shape: &Shape, corners: &Corners, scale: __m128) -> f32 {

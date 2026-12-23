@@ -1,5 +1,9 @@
 // `pengvin gui`. Rust fills the App global from the settings, the plan of a run and what is installed.
+import { GraphicsImpact, GraphicsHelp, ImpactButton, ImpactLabel } from "kit.slint";
+export { GraphicsImpact, GraphicsHelp }
 import { Ink, Motion, Modal, Theme, Tone, Locale, Pressable, Glyph, Action, Button, ActionKind, Card, Toggle, Select, ChoiceList, MenuCard, Slider, Pill, PillVariant, Icon, TextLink, MonoText, TextField, PrimaryButton, Segmented, Row, Tab, IconButton, PageTitle, SectionTitle, BodyText, Caption } from "kit.slint";
+import { Optimizer, SetupChoice, GraphicsChange, TrialResult, OptimizerModal } from "optimizer.slint";
+export { Optimizer, SetupChoice, GraphicsChange, TrialResult }
 import { ModsPage, DropFolderModal, Mods, ModEntry, ModSetting, ModSettingKind, StylePack, KeroseneSettings, BlockKind, ReadmeBlock, ModPicture, BrowserMod, BrowserDep, BrowserStatus, BrowserSource } from "mods.slint";
 export { Mods, ModEntry, ModSetting, ModSettingKind, StylePack, KeroseneSettings, BlockKind, ReadmeBlock, ModPicture, BrowserMod, BrowserDep, BrowserStatus, BrowserSource }
 import { ScrollView, ListView } from "kit.slint";
@@ -98,6 +102,7 @@ export global App {
     callback save-bindings();
     callback discard-bindings();
     in-out property <Page> page;
+    changed page => { GraphicsHelp.dismiss(); }
     out property <int> main-tab: root.page == Page.experiments ? 0 : root.page == Page.mods ? 3 : root.page == Page.benchmark || root.page == Page.details ? 4 : root.page == Page.home || root.page == Page.photos ? 2 : 1;
     in property <Activity> activity;
     in property <bool> switching-profile;
@@ -149,6 +154,7 @@ export global App {
     // holds.
     in-out property <bool> welcome-open;
     in-out property <int> welcome-step;
+    changed welcome-step => { GraphicsHelp.dismiss(); }
     in property <string> welcome-game;
     in property <string> welcome-game-note;
     in property <bool> welcome-game-ok;
@@ -215,6 +221,7 @@ export global App {
     callback submit-populate-achievements(string);
     in property <[Place]> places;
     in property <[Override]> overrides;
+    changed overrides => { if root.page == Page.profiles { GraphicsHelp.dismiss(); } }
     in property <[StepItem]> steps;
     // How many of `steps` are installed and current.
     in property <int> steps-installed;
@@ -264,11 +271,13 @@ export global App {
     in property <string> group;
     // What Settings shows: 0 a group of settings (or a search), 1 Appearance, 2 Import and export.
     in-out property <int> settings-section;
+    changed settings-section => { GraphicsHelp.dismiss(); }
     // Incremented on settings write error so SettingRow clears its flipped/pick state.
     in-out property <int> settings-reset: 0;
     // Where `group` sits in `groups`, -1 when it is not there.
     in property <int> group-index: -1;
     in property <[SettingItem]> settings;
+    changed settings => { GraphicsHelp.dismiss(); }
     in property <string> settings-place;
     in property <bool> show-diagnostics;
     // The Settings search; while it holds a word, `settings` holds the matching rows of every group shown.
@@ -371,6 +380,14 @@ export global App {
     callback remove-shortcut();
     callback add-shortcut();
     in property <bool> has-shortcut;
+    in property <bool> priority-offered;
+    in property <bool> priority-on;
+    in property <bool> priority-old;
+    in property <bool> priority-asking;
+    in property <bool> priority-invite;
+    in property <string> priority-other;
+    callback change-priority(bool);
+    callback dismiss-priority();
     callback restart();
     callback set-update-notice(bool);
     callback set-unstable-updates(bool);
@@ -400,6 +417,7 @@ export global App {
     callback import-saves();
     // What an export holds or an import changes, picked by group or one setting at a time.
     in property <bool> transfer-open;
+    changed transfer-open => { GraphicsHelp.dismiss(); }
     in property <bool> transfer-import;
     in property <string> transfer-title;
     in property <string> transfer-source;
@@ -473,6 +491,36 @@ component StopAction inherits Action {
     activate => { if App.force-available { App.force-stop(); } else { App.stop(); } }
 }
 
+component ImpactLine inherits VerticalLayout {
+    in property <string> label;
+    in property <string> icon;
+    in property <string> detail;
+    spacing: Ink.space-1;
+    HorizontalLayout {
+        spacing: Ink.space-2; alignment: start; cross-axis-alignment: center;
+        Glyph { name: root.icon; colour: Ink.link; }
+        Text { text: root.label; color: Ink.link; font-size: Ink.caption-size; font-weight: Ink.semibold; vertical-alignment: center; }
+    }
+    Text { text: root.detail; color: Ink.text; font-size: Ink.label-size; wrap: word-wrap; }
+}
+
+// Prefer the space above so the controls below stay visible. A tall row can include help and warnings.
+component ImpactCard inherits Rectangle {
+    width: min(374px, Ink.window-width - Ink.space-4 * 2);
+    height: copy.preferred-height;
+    x: clamp(GraphicsHelp.anchor-x + Ink.space-4, Ink.space-4, Ink.window-width - self.width - Ink.space-4);
+    property <length> above: GraphicsHelp.anchor-y - Ink.space-5 - self.height;
+    y: root.above >= Ink.space-4 ? root.above : min(GraphicsHelp.row-bottom, Ink.window-height - self.height - Ink.space-4);
+    background: Ink.raised; border-color: Ink.line; border-width: 1px; border-radius: Ink.card-radius;
+    drop-shadow-offset-y: 6px; drop-shadow-blur: 24px; drop-shadow-color: #00000085;
+    copy := VerticalLayout {
+        padding: Ink.space-4; spacing: Ink.space-3;
+        Text { text: GraphicsHelp.title; color: Ink.text; font-size: Ink.body-size; font-weight: Ink.semibold; wrap: word-wrap; }
+        ImpactLine { label: "Visual impact"; icon: "image"; detail: GraphicsHelp.content.visual; }
+        ImpactLine { label: "Performance"; icon: "gauge"; detail: GraphicsHelp.content.performance; }
+    }
+}
+
 // Quick pre-launch overrides: output display, GPU, and console mode (Series S / Series X).
 component QuickSettingsPicker inherits Pressable {
     min-width: 184px;
@@ -480,6 +528,7 @@ component QuickSettingsPicker inherits Pressable {
     height: 48px;
     property <int> popup-token: -1;
     property <bool> menu-open: Ink.active-popup != 0 && Ink.active-popup == root.popup-token;
+    changed menu-open => { GraphicsHelp.dismiss(); }
     feedback: false;
     focus-ring: false;
     enabled: App.free;
@@ -513,7 +562,7 @@ component QuickSettingsPicker inherits Pressable {
         // Backing out closes it at once, so the next key already reaches the page.
         key-pressed(event) => { if event.text == Key.Escape { gone.running = false; root.leaving = false; if Ink.active-popup == root.popup-token { Ink.active-popup = 0; } menu.close(); return accept; } reject }
         TouchArea { clicked => { root.leave(); } }
-        MenuCard {
+        quick-card := MenuCard {
             // It ends above the window's bottom edge; with more displays and cards than fit, it scrolls.
             width: 316px; height: min(body.preferred-height, max(120px, Ink.window-height - self.y - Ink.space-4));
             // On whole pixels: its fade draws it on a layer that snaps to them, so it would shift a hair as it ends.
@@ -531,7 +580,7 @@ component QuickSettingsPicker inherits Pressable {
                 VerticalLayout {
                     spacing: Ink.space-1;
                     HorizontalLayout { padding-left: Ink.space-2; padding-top: Ink.space-1;
-                        Text { text: "Output display"; color: Ink.muted; font-size: Ink.caption-size; font-weight: Ink.medium; }
+                        ImpactLabel { title: "Output display"; key: "display.monitor"; colour: Ink.muted; text-size: Ink.caption-size; weight: Ink.medium; }
                     }
                     if App.monitors.length > 0: ChoiceList { model: App.monitors; current: App.monitor; icon: "monitor"; enabled: App.free; picked(i) => { App.select-monitor(i); } }
                 }
@@ -540,7 +589,7 @@ component QuickSettingsPicker inherits Pressable {
                 VerticalLayout {
                     spacing: Ink.space-1;
                     HorizontalLayout { padding-left: Ink.space-2; padding-top: 2px;
-                        Text { text: "GPU"; color: Ink.muted; font-size: Ink.caption-size; font-weight: Ink.medium; }
+                        ImpactLabel { title: "GPU"; key: "driver.gpu"; colour: Ink.muted; text-size: Ink.caption-size; weight: Ink.medium; }
                     }
                     if App.gpus.length == 0: HorizontalLayout {
                         padding-left: Ink.space-3; height: 34px;
@@ -553,7 +602,7 @@ component QuickSettingsPicker inherits Pressable {
                 VerticalLayout {
                     spacing: Ink.space-2; padding-bottom: 2px;
                     HorizontalLayout { padding-left: Ink.space-2; padding-top: 2px;
-                        Text { text: "Console mode"; color: Ink.muted; font-size: Ink.caption-size; font-weight: Ink.medium; }
+                        ImpactLabel { title: "Console mode"; key: "title.console"; colour: Ink.muted; text-size: Ink.caption-size; weight: Ink.medium; }
                     }
                     Segmented {
                         label: "Console mode";
@@ -565,6 +614,10 @@ component QuickSettingsPicker inherits Pressable {
                 }
             }
             }
+        }
+        if GraphicsHelp.active > 0: ImpactCard {
+            x: min(quick-card.x + quick-card.width + Ink.space-2, Ink.window-width - self.width - Ink.space-4);
+            y: clamp(GraphicsHelp.anchor-y - self.height / 2, Ink.space-4, Ink.window-height - self.height - Ink.space-4);
         }
         }
     }
@@ -1033,6 +1086,7 @@ component StatusRow inherits Pressable {
 
 // A table row of the Profiles card: a label column, a mono value and an optional action at the right.
 component TableRow inherits Rectangle {
+    in property <string> impact-key;
     in property <string> label;
     in property <string> value;
     in property <bool> key-style;
@@ -1045,7 +1099,10 @@ component TableRow inherits Rectangle {
     HorizontalLayout {
         spacing: Ink.space-4;
         if root.key-style: MonoText { text: root.label; color: Ink.link; width: 34%; vertical-alignment: center; overflow: elide; }
-        if !root.key-style: Text { text: root.label; color: Ink.muted; font-size: Ink.body-size; width: 34%; vertical-alignment: center; overflow: elide; }
+        if !root.key-style: ImpactLabel {
+            title: root.label; key: root.impact-key; colour: Ink.muted; width: 34%;
+            max-lines: root.impact-key == "" ? 1 : 2;
+        }
         MonoText { text: root.value; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
         if root.action-icon != "": VerticalLayout { alignment: center;
             IconButton { icon: root.action-icon; quiet: true; size: 36px; colour: Ink.muted; accessible-label: root.action-label; activate => { root.action(); } } }
@@ -1759,7 +1816,7 @@ component ProfilesPage inherits Rectangle {
                         if App.overrides.length == 0: HorizontalLayout { padding-top: Ink.space-4; padding-bottom: Ink.space-4;
                             Caption { text: App.default-profile ? "Using defaults" : "No overrides"; } }
                         for kv in App.overrides: TableRow {
-                            label: kv.title; value: kv.value;
+                            label: kv.title; value: kv.value; impact-key: kv.key;
                             action-icon: "pencil"; action-label: "Edit " + kv.title;
                             action => { App.edit-setting(kv.key); }
                         }
@@ -1800,6 +1857,7 @@ component SavedField inherits TextField {
 // for a custom value or a wide path field.
 component SettingRow inherits Rectangle {
     in property <SettingItem> item;
+    property <GraphicsImpact> impact: GraphicsHelp.lookup(root.item.key);
     in property <bool> divider: true;
     in property <bool> picked;
     in property <int> settings-reset: 0;
@@ -1839,6 +1897,10 @@ component SettingRow inherits Rectangle {
                 Text {
                     text: root.item.title; color: root.item.unavailable ? Ink.disabled : Ink.text; font-size: Ink.body-size; font-weight: Ink.medium; vertical-alignment: center; overflow: elide;
                     Tooltip { text: @markdown("`\{root.item.key}`"); }
+                }
+                if root.impact.visual != "": ImpactButton {
+                    title: root.item.title; impact: root.impact; enabled: !Optimizer.opened;
+                    row-bottom: root.absolute-position.y + root.height;
                 }
             }
             if root.item.help != "": Text { text: root.item.help; color: root.item.warn || (root.item.unavailable && root.item.kind == SettingKind.bindings) ? Ink.warn-text : Ink.muted; font-size: Ink.caption-size; wrap: word-wrap; }
@@ -2072,6 +2134,10 @@ component SettingsPage inherits Rectangle {
                         : App.config-error != "" ? "Configuration" : App.settings-searching ? "Search results" : App.group;
                 }
             }
+            if root.settings && App.group == "Graphics" && !App.settings-searching && !root.resetting: Action {
+                label: "Find optimized settings"; kind: ActionKind.primary; enabled: App.free;
+                activate => { Optimizer.open(); }
+            }
             if root.settings && !App.settings-searching && App.group-reset && !root.resetting: VerticalLayout { alignment: center;
                 Action { label: "Reset all"; icon: "undo"; kind: ActionKind.quiet; enabled: App.free; activate => { root.resetting = true; } }
             }
@@ -2165,15 +2231,17 @@ component SettingsPage inherits Rectangle {
                     property <bool> first: i == 0 || s.section != App.settings[i - 1].section;
                     property <bool> last: i == App.settings.length - 1 || s.section != App.settings[i + 1].section;
                     property <bool> steam: s.key == "game" && !App.settings-searching;
+                    property <bool> priority: s.key == "title.affinity" && App.priority-offered && !App.settings-searching;
+                    property <bool> more: entry.steam || entry.priority;
                     if entry.first: SettingsHeading { text: s.section; note: s.section-note; first: i == 0; }
                     Rectangle {
                         background: Ink.raised;
                         border-top-left-radius: entry.first ? Ink.card-radius : 0px; border-top-right-radius: self.border-top-left-radius;
-                        border-bottom-left-radius: entry.last && !entry.steam ? Ink.card-radius : 0px; border-bottom-right-radius: self.border-bottom-left-radius;
+                        border-bottom-left-radius: entry.last && !entry.more ? Ink.card-radius : 0px; border-bottom-right-radius: self.border-bottom-left-radius;
                         HorizontalLayout { padding-left: Ink.space-5; padding-right: Ink.space-5;
                             SettingRow {
                                 item: s;
-                                divider: !entry.last || entry.steam;
+                                divider: !entry.last || entry.more;
                                 picked: s.key == App.focus-key;
                                 settings-reset: App.settings-reset;
                                 // Its place in the scrolled content; the row a Profiles pencil opened scrolls into view once
@@ -2183,6 +2251,26 @@ component SettingsPage inherits Rectangle {
                                 changed picked => { self.bring-into-view(); }
                                 function bring-into-view() {
                                     if self.picked { scroll.content-y = max(scroll.visible-height - scroll.content-height, min(0px, Ink.space-5 - self.at)); }
+                                }
+                            }
+                        }
+                    }
+                    if entry.priority: Rectangle {
+                        background: Ink.raised;
+                        border-bottom-left-radius: entry.last ? Ink.card-radius : 0px; border-bottom-right-radius: self.border-bottom-left-radius;
+                        HorizontalLayout { padding-left: Ink.space-5; padding-right: Ink.space-5;
+                            Row {
+                                title: "CPU priority"; divider: !entry.last;
+                                help: App.priority-other != "" ? "Stays off while " + App.priority-other + " runs."
+                                    : App.priority-old ? "This version of PengVIn has a newer one."
+                                    : "Keeps the title smooth while shaders build or other programs run.";
+                                HorizontalLayout { alignment: end; spacing: Ink.space-2;
+                                    if App.priority-asking: Caption { text: "Waiting for your password…"; vertical-alignment: center; }
+                                    if App.priority-old && !App.priority-asking: Action { label: "Update"; kind: ActionKind.primary; activate => { App.change-priority(true); } }
+                                    if !App.priority-asking: Action {
+                                        label: App.priority-on ? "Turn off" : "Turn on"; accessible-label: self.label + " CPU priority"; icon: App.priority-on ? "" : "shield";
+                                        activate => { App.change-priority(!App.priority-on); }
+                                    }
                                 }
                             }
                         }
@@ -3060,16 +3148,16 @@ component WelcomePage inherits Rectangle {
                     Card {
                         VerticalLayout {
                             padding-left: Ink.space-5; padding-right: Ink.space-4;
-                            Row { title: "Graphics card"; control-width: 300px;
+                            Row { title: "Graphics card"; impact-key: "driver.gpu"; control-width: 300px;
                                 Select { model: App.gpus; current-index: App.welcome-gpu; accessible-label: "Graphics card"; picked(i) => { App.welcome-pick-gpu(i); } }
                             }
-                            Row { title: "Display"; control-width: 300px;
+                            Row { title: "Display"; impact-key: "display.monitor"; control-width: 300px;
                                 Select { model: App.monitors; current-index: App.welcome-monitor; accessible-label: "Display"; picked(i) => { App.welcome-pick-monitor(i); } }
                             }
-                            Row { title: "Resolution"; control-width: 300px;
+                            Row { title: "Resolution"; impact-key: "display.output"; control-width: 300px;
                                 Select { model: App.welcome-resolutions; current-index: App.welcome-resolution; accessible-label: "Resolution"; picked(i) => { App.welcome-pick-resolution(i); } }
                             }
-                            Row { title: "Console"; help: App.welcome-console == 0 ? "Lighter on the card." : "Sharper, and heavier on the card."; divider: false; control-width: 300px;
+                            Row { title: "Console"; impact-key: "title.console"; help: App.welcome-console == 0 ? "Lighter on the card." : "Sharper, and heavier on the card."; divider: false; control-width: 300px;
                                 Segmented { model: ["Series S", "Series X"]; current: App.welcome-console; label: "Console"; picked(i) => { App.welcome-pick-console(i); } }
                             }
                         }
@@ -4291,10 +4379,10 @@ component PickRow inherits Pressable {
         if root.item.heading: VerticalLayout { alignment: center; Glyph { name: root.item.open ? "chevron-down" : "chevron-right"; colour: Ink.muted; } }
         VerticalLayout {
             alignment: center; spacing: 2px; horizontal-stretch: 1;
-            Text {
-                text: root.item.title; color: Ink.text; overflow: elide;
-                font-size: root.item.heading ? Ink.body-size : Ink.label-size;
-                font-weight: root.item.heading ? Ink.semibold : Ink.medium;
+            ImpactLabel {
+                title: root.item.title; key: root.item.key;
+                text-size: root.item.heading ? Ink.body-size : Ink.label-size;
+                weight: root.item.heading ? Ink.semibold : Ink.medium;
             }
             if root.item.detail != "": Text { text: root.item.detail; color: Ink.muted; font-size: Ink.caption-size; overflow: elide; }
         }
@@ -4561,6 +4649,7 @@ export component AppWindow inherits FramedWindow {
     property <bool> notice-news: root.notices && !root.notice-changed && Reports.news-id != "";
     property <bool> notice-offer: root.notices && !root.notice-changed && !root.notice-news && Reports.offer-title != "";
     property <bool> notice-invite: root.notices && !root.notice-changed && !root.notice-news && !root.notice-offer && Privacy.invite && !Privacy.changed && !Privacy.notice-hidden;
+    property <bool> notice-priority: root.notices && !root.notice-changed && !root.notice-news && !root.notice-offer && !root.notice-invite && App.priority-invite;
     // A switch between the header's tabs: the page fades out, then the asked one fades in. Asking again while it
     // fades only changes where it lands.
     public function switch-tab(page: Page) {
@@ -4694,6 +4783,12 @@ export component AppWindow inherits FramedWindow {
             VerticalLayout { alignment: center; Action { label: "Not now"; kind: ActionKind.quiet; activate => { Privacy.notice-hidden = true; Privacy.dismiss(); } } }
             VerticalLayout { alignment: center; Action { label: "Choose what to share"; kind: ActionKind.primary; activate => { Nav.go(Page.privacy); } } }
         }
+        if root.notice-priority: Banner {
+            icon: "activity"; tone: Ink.accent; title: "Keep the title smooth while shaders build or other programs run";
+            detail: App.priority-asking ? "Waiting for your password…" : "Turning it on asks for your password once.";
+            VerticalLayout { alignment: center; Action { label: "Not now"; kind: ActionKind.quiet; enabled: !App.priority-asking; activate => { App.dismiss-priority(); } } }
+            VerticalLayout { alignment: center; Action { label: "Turn on"; kind: ActionKind.primary; enabled: !App.priority-asking; activate => { App.change-priority(true); } } }
+        }
         if App.success != "": Banner {
             icon: "check"; tone: Ink.ok; detail: App.success;
             VerticalLayout { alignment: center; IconButton { icon: "x"; quiet: true; accessible-label: "Dismiss"; activate => { App.success = ""; } } }
@@ -4744,6 +4839,13 @@ export component AppWindow inherits FramedWindow {
         width: parent.width; height: parent.height;
         gone => { App.setup-open = false; }
     }
+    if Optimizer.opened: OptimizerModal {
+        width: parent.width; height: parent.height;
+        cancel: Nav.cancel; running: App.benchmarking; stopping: App.stopping;
+        status: App.benchmark-status; force-available: App.force-available;
+        stop => { App.stop(); }
+        force-stop => { App.force-stop(); }
+    }
     if App.transfer-open: PickModal {
         width: parent.width; height: parent.height;
     }
@@ -4775,6 +4877,7 @@ export component AppWindow inherits FramedWindow {
     if Reports.sheet-open: DataModal {
         width: parent.width; height: parent.height;
     }
+    if GraphicsHelp.active > 0 && Ink.active-popup == 0: ImpactCard {}
     // Holds the focus after a click on empty space; it takes no keys of its own.
     blur := FocusScope { width: 0px; height: 0px; focus-on-click: false; focus-on-tab-navigation: false; }
     // A key ends it too, and so does a click on any control, as a control takes the focus from here. It has no

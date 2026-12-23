@@ -172,7 +172,7 @@ unsafe extern "win64" fn relay(me: *mut c_void, event: *const Event) {
     }
 }
 
-const fn joaat(name: &str) -> u32 {
+pub(crate) const fn joaat(name: &str) -> u32 {
     let bytes = name.as_bytes();
     let mut h: u32 = 0;
     let mut i = 0;
@@ -776,7 +776,7 @@ impl ActionTable {
     }
 }
 
-fn find_action(id: u32) -> usize {
+pub(crate) fn find_action(id: u32) -> usize {
     ActionTable::read(base()).find(id)
 }
 
@@ -2645,7 +2645,8 @@ pub fn camera_key_poll() {
 const PICKUP: u32 = joaat("INPUT_PICKUP");
 const SCAN_TARGET: u32 = 0x113b_9618;
 const STUDY: u32 = joaat("INPUT_INTERACT_LOCKON_STUDY_BINOCULARS");
-const BINOCULARS: u32 = 0x9b1c_613c;
+// The two of the title's 168 weapons it flags as binoculars.
+const BINOCULARS: [u32; 2] = [0x9b1c_613c, 0xa120_af7b];
 static STUDY_ALLOWED: AtomicBool = AtomicBool::new(false);
 
 pub fn set_selected_weapon(weapon: Option<u32>) {
@@ -2653,7 +2654,7 @@ pub fn set_selected_weapon(weapon: Option<u32>) {
 }
 
 fn allows_study(weapon: Option<u32>) -> bool {
-    matches!(weapon, Some(0 | BINOCULARS))
+    weapon.is_some_and(|weapon| weapon == 0 || BINOCULARS.contains(&weapon))
 }
 
 #[derive(Clone, Copy)]
@@ -5856,6 +5857,7 @@ mod tests {
             (None, None),
             (Some(0xf6f0_83a9), None),
             (Some(0x9b1c_613c), Some((STUDY, 0x300b))),
+            (Some(0xa120_af7b), Some((STUDY, 0x300b))),
             (Some(0), Some((STUDY, 0x300b))),
         ] {
             assert_eq!(button(weapon), expected, "selected weapon {weapon:?}");

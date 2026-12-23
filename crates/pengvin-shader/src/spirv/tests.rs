@@ -3738,7 +3738,11 @@ fn pixel_depth_before_shader_emits_early_fragment_tests() {
             },
         )
         .unwrap();
-        assert!(!spirv_has_exec_mode(&without.words, EXEC_MODE_EARLY_FRAGMENT_TESTS));
+        assert_eq!(
+            spirv_has_exec_mode(&without.words, EXEC_MODE_EARLY_FRAGMENT_TESTS),
+            !target.quad_mask_word,
+            "{target:?}",
+        );
         assert_spirv_valid(&without.as_bytes());
 
         let with = translate_gfx10_to_spirv(

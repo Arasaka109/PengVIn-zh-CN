@@ -27,6 +27,8 @@ mod openxbl;
 mod pengvin_menu;
 mod playtime;
 mod policy;
+#[cfg(feature = "launcher")]
+mod priority;
 #[cfg(feature = "profiling")]
 mod profiling;
 mod replay;

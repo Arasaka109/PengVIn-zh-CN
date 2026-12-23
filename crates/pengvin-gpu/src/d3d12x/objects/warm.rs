@@ -801,7 +801,7 @@ pub fn start(warm: bool, game: &Path, smart: bool) {
                     0,
                     move || {
                         pacing::BACKGROUND.set(true);
-                        pengvin_linux::thread::lower_current(15);
+                        let _ = pengvin_linux::thread::fall_behind();
                         if predict {
                             crate::topology::pin_background_worker();
                         }

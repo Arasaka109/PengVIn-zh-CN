@@ -325,6 +325,12 @@ fn discover(exe: &Path, mode: Mode) -> Result<Discovery<'_>> {
         }
         // Timer slack and nice are set before any thread spawns so every thread inherits them.
         pengvin_hle::runtime::use_console_timers();
+        if let Err(error) = pengvin_linux::thread::open_nursery() {
+            tracing::warn!(%error, "threads started by background work keep its low priority");
+        }
+        if let Err(error) = pengvin_linux::priority::ask() {
+            tracing::warn!(%error, "CPU priority was not asked for");
+        }
         if let Some(dir) = settings.dev.frame_work.as_ref() {
             anyhow::ensure!(route, "frame work recording requires a benchmark route");
             #[cfg(feature = "frame-work")]
@@ -702,8 +708,10 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
     unsafe {
         pengvin_game::job_workers::install(base, size);
         pengvin_game::event_pool::install(base, size);
+        pengvin_game::vehicle_lod_distances::install(base, size);
         pengvin_game::x3d_fixes::install(base, size);
         pengvin_game::task_delete_sync::install(base, size);
+        pengvin_game::world_clear_sync::install(base, size);
         pengvin_game::watchdog::apply_asked(base, size);
         pengvin_game::photo_flash::apply(base, size);
         pengvin_game::weather::apply(base, size);
@@ -715,6 +723,7 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
         pengvin_game::scene_pool::apply(base, size)?;
         pengvin_game::entity_components::install(base, size);
         pengvin_game::entity_lookup::install(base, size);
+        pengvin_game::leg_ik_bound::install(base, size);
         pengvin_game::console_preset::apply(base, size, graphics.preset.key());
     }
     let sun = plan.graphics.sun;
@@ -887,6 +896,11 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
     }
     if retail {
         ahead::install(base);
+        // SAFETY: the hash names the retail image mapped at `base`, and no title thread runs yet.
+        unsafe {
+            pengvin_game::rain::install(base, size);
+            pengvin_game::rainrange::install(base, size);
+        }
     }
     // SAFETY: `for_build` found the table's bytes in the mapped image, and no title thread runs yet.
     match hooks.and_then(|h| h.frame_trace).map(|trace| unsafe { crate::frame_trace::place(base, &trace) }) {
@@ -1011,6 +1025,15 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
     pengvin_win32::crt::set_command_line(&line);
     let route_run = plan.services.route;
     let mods = settings.title.mods.as_deref();
+    pengvin_runtime::phone::ask_with(|heading, description, default, max| {
+        let asked = pengvin_hle::settings::TextEntry {
+            heading: heading.to_owned(),
+            description: description.to_owned(),
+            default: default.to_owned(),
+            max,
+        };
+        (pengvin_hle::settings::settings().text_entry)(&asked)
+    });
     if let Some(mods_root) = mods {
         let prefs = crate::settings::written()
             .map(|w| crate::settings::legacy_mod_prefs(&w.file, w.profile.as_deref()))
@@ -1201,7 +1224,7 @@ fn play(Prepared { title, graphics: _graphics, services }: Prepared) -> Result<(
                 "title main",
             )
             .map_err(anyhow::Error::msg)?;
-            pengvin_hle::modules::await_thread(pengvin_linux::sys::tid() as i32);
+            pengvin_linux::thread::prefer_latency();
             let (low, high) = stack_bounds();
             let teb = pengvin_loader::TebPeb::enter(low, high)?;
             let ran = pengvin_win32::thread::run_catching_exit(|| -> Result<u32> {

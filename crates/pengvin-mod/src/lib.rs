@@ -761,7 +761,7 @@ mod tests {
             size: 0, flags: 4, selected: 8, slot: 12, open: 16, reserved: 20,
         );
         layout!(phone::PhoneTile, pengvin_phone_tile_t, 120,
-            id: 0, flags: 4, label: 8, reserved: 12, icon: 16, name: 24,
+            id: 0, flags: 4, label: 8, folder: 12, icon: 16, name: 24,
         );
         for (name, value) in [
             ("PENGVIN_PHONE_SCREEN_WIDTH", phone::SCREEN_WIDTH),
@@ -787,6 +787,7 @@ mod tests {
             ("PENGVIN_PHONE_STATE_HOME", phone::PhoneState::HOME),
             ("PENGVIN_PHONE_STATE_FREE", phone::PhoneState::FREE),
             ("PENGVIN_PHONE_TILE_MOD", phone::PhoneTile::MOD),
+            ("PENGVIN_PHONE_TILE_FOLDER", phone::PhoneTile::FOLDER),
             ("PENGVIN_PHONE_TILE_LOCKED", phone::PhoneTile::LOCKED),
             ("PENGVIN_PHONE_TILE_MARK", phone::PhoneTile::MARK),
             ("PENGVIN_PHONE_TILE_SHOWN", phone::PhoneTile::SHOWN),

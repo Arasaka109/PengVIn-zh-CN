@@ -658,13 +658,17 @@ impl Display {
         self.full_reflections && self.traces_reflections()
     }
 
+    pub(crate) fn fsr_presenter(&self) -> pengvin_gpu::settings::FsrPresenter {
+        fsr_options(self).0
+    }
+
     pub fn fsr_motion_available(&self) -> bool {
         self.frame_generation == FrameGeneration::Fsr && self.frame_generation_frames.get() == 2 && !self.hdr
     }
 
     pub fn supports_frame_warp(&self) -> bool {
         let internal = self.frame_generation != FrameGeneration::Fsr
-            || fsr_options(self).0.paced(self.frame_generation_frames.get());
+            || self.fsr_presenter().paced(self.frame_generation_frames.get());
         internal && self.fidelityfx().preset().is_some() && !self.neural_rendering
     }
 
@@ -1741,6 +1745,53 @@ pub fn write_all(file: &Path, profile: Option<&str>, changes: &[(&str, Option<&t
     rewrite(file, |text| edited(text, profile, changes))
 }
 
+/// Commit the reviewed settings in one locked edit. A new profile takes the current
+/// profile's overrides (including its save location), not just the graphics delta.
+#[cfg(feature = "launcher")]
+pub(crate) fn save_optimized(
+    file: &Path,
+    original: &str,
+    source: Option<&str>,
+    new_profile: Option<&str>,
+    changes: &[(&str, toml::Value)],
+) -> Result<(), Failure> {
+    let edits = changes
+        .iter()
+        .map(|(key, value)| (*key, Some(value)))
+        .collect::<Vec<_>>();
+    rewrite(file, |text| {
+        if text != original {
+            return Err("Settings changed. Reopen the optimizer.".into());
+        }
+        let Some(name) = new_profile else {
+            return edited(text, source, &edits);
+        };
+        if !valid_profile(name) || name == "default" {
+            return Err(
+                "Use a profile name with lowercase letters, digits, dots, dashes or underscores."
+                    .into(),
+            );
+        }
+        let mut document = text
+            .parse::<toml_edit::DocumentMut>()
+            .map_err(|why| why.to_string())?;
+        let profiles =
+            table_at(document.as_table_mut(), &["profile"], true)?.expect("created profile table");
+        if profiles.contains_key(name) {
+            return Err("Choose an unused profile name.".into());
+        }
+        let copy = match source {
+            Some(from) => profiles
+                .get(from)
+                .ok_or("The source profile no longer exists.")?
+                .clone(),
+            None => toml_edit::Item::Table(toml_edit::Table::new()),
+        };
+        profiles.insert(name, copy);
+        edited(&document.to_string(), Some(name), &edits)
+    })
+}
+
 /// Writes each of `changes` that `profile`'s part of `file` (the top for None) does not set yet, all under one
 /// lock, and gives the keys it wrote. A key the part sets keeps the file's value.
 pub fn write_missing(file: &Path, profile: Option<&str>, changes: &[(&str, &toml::Value)]) -> Result<Vec<String>, Failure> {
@@ -2003,22 +2054,28 @@ fn settings_table(settings: &Settings) -> toml::Table {
 }
 
 pub fn resolve(file: Option<&Path>, profile: Option<&str>, flags: &[Flag]) -> Result<Resolved, Failure> {
+    resolve_snapshot(file, profile, flags).map(|(resolved, _)| resolved)
+}
+
+/// The optimizer must compare against exactly the bytes it used to build its recommendation.
+pub(crate) fn resolve_snapshot(file: Option<&Path>, profile: Option<&str>, flags: &[Flag]) -> Result<(Resolved, String), Failure> {
     let path = file.map_or_else(paths::config_file, Path::to_path_buf);
     resolve_at(path, file.is_none(), profile, flags, &[])
 }
 
 /// [`resolve`] for the file a run read: a run without one has not written it yet, so missing reads as empty.
 pub fn resolve_run(file: &Path, profile: Option<&str>) -> Result<Resolved, Failure> {
-    resolve_at(file.to_path_buf(), true, profile, &[], &[])
+    resolve_at(file.to_path_buf(), true, profile, &[], &[]).map(|(resolved, _)| resolved)
 }
 
 pub fn preview(file: Option<&Path>, profile: Option<&str>, edits: &[(&str, Option<&toml::Value>)]) -> Result<Resolved, Failure> {
     resolve_at(file.map_or_else(paths::config_file, Path::to_path_buf), file.is_none(), profile, &[], edits)
+        .map(|(resolved, _)| resolved)
 }
 
 fn resolve_at(
     path: PathBuf, may_be_missing: bool, profile: Option<&str>, flags: &[Flag], edits: &[(&str, Option<&toml::Value>)],
-) -> Result<Resolved, Failure> {
+) -> Result<(Resolved, String), Failure> {
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => Some(text),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound && may_be_missing => None,
@@ -2132,7 +2189,7 @@ fn resolve_at(
     }
     settings.apply_defaults(&origins, settings.driver.gpu);
     settings.graphics.validate().map_err(Failure::Config)?;
-    Ok(Resolved {
+    let resolved = Resolved {
         settings,
         origins,
         file: path,
@@ -2143,7 +2200,8 @@ fn resolve_at(
             .collect(),
         base: profile.map(|_| Box::new(base)),
         profiles: profiles.into_keys().collect(),
-    })
+    };
+    Ok((resolved, text.unwrap_or_default()))
 }
 
 impl Resolved {
@@ -2425,9 +2483,7 @@ fn gpu_settings(
         vsync: s.display.vsync,
         refresh_slots: s.display.refresh_slots,
         xefg_async: s.display.xefg_async,
-        fsr_frames: (s.display.frame_generation == FrameGeneration::Fsr
-            && fsr_presenter.paced(s.display.frame_generation_frames.get()))
-            .then_some(s.display.frame_generation_frames),
+        fsr_frames: (s.display.frame_generation == FrameGeneration::Fsr).then_some(s.display.frame_generation_frames),
         fsr_presenter,
         fsr_graphics_present: s.display.fsr_graphics_present,
         fsr_motion,

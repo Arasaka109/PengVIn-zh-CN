@@ -29,12 +29,15 @@ pub mod graphics_settings;
 pub mod haptics;
 pub mod hdr_calibration;
 pub mod job_workers;
+pub mod leg_ik_bound;
 pub mod mips;
 pub mod model_lists;
 pub mod native_pause;
 pub mod pad_effects;
 pub mod phone_exposure;
 pub mod photo_flash;
+pub mod rain;
+pub mod rainrange;
 pub mod raw_reflections;
 pub mod recording_threads;
 pub mod pool_sizes;
@@ -50,10 +53,12 @@ pub mod title_frees;
 pub mod transient_pages;
 pub mod tupdate;
 pub mod ultrawide;
+pub mod vehicle_lod_distances;
 pub mod vehicle_pool;
 pub mod watchdog;
 pub mod water_order;
 pub mod weather;
+pub mod world_clear_sync;
 pub mod x3d_fixes;
 
 pub fn rico_image(base: usize, info: &pengvin_pe::ImageInfo) -> rico::image::Image {

@@ -136,6 +136,11 @@ export global Mods {
     in property <bool> build-busy;
     // What that build or install is doing, for the page's foot.
     in property <string> working;
+    // How many installed mods have an update, those the search hides too.
+    in property <int> update-count;
+    // Every one of them is being updated, in turn, and whether that ends after the one it is on.
+    in property <bool> updating-all;
+    in property <bool> stopping;
     in property <[ModEntry]> items;
     in-out property <ModEntry> chosen;
     in property <int> enabled-count;
@@ -166,6 +171,8 @@ export global Mods {
     callback toggle(string, bool);
     // Updates the row with this file to the later version it has.
     callback update(string);
+    callback update-all();
+    callback stop-updates();
     callback choose-folder();
     callback browse(string);
     callback download-assets(string);
@@ -312,6 +319,11 @@ component Library inherits Card {
             }
             IconButton { quiet: true; size: 36px; icon: "refresh"; colour: Ink.muted; accessible-label: "Refresh list";
                 enabled: !Mods.busy && !Mods.build-busy; activate => { Mods.refresh(); } }
+        }
+        if Mods.update-count > 1 || Mods.updating-all: Action {
+            label: "Update all (" + Mods.update-count + ")"; icon: "download";
+            enabled: root.editable && !Mods.build-busy && !Mods.browser-loading;
+            activate => { Mods.update-all(); }
         }
         if Mods.installed-count > 4 || Mods.query != "": TextField {
             label: "Search mods"; placeholder: "Search by mod, author or API";
@@ -1228,6 +1240,10 @@ export component ModsPage inherits Rectangle {
                     : Mods.enabled-count == 1 && Mods.enabled-name != "" ? Mods.enabled-name + " is on."
                     : Mods.enabled-count + " mods are on.";
                     wrap: no-wrap; overflow: elide; }
+            }
+            if Mods.updating-all: Action {
+                label: Mods.stopping ? "Stopping…" : "Stop"; icon: "stop"; kind: ActionKind.danger; target-height: 52px;
+                enabled: !Mods.stopping; activate => { Mods.stop-updates(); }
             }
             if !root.playing && !root.ready: Action { label: "Review settings"; icon: "sliders"; activate => { root.setup(); } }
             if !root.playing && root.ready && Mods.modded: Action {

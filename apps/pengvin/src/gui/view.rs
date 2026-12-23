@@ -66,8 +66,16 @@ pub struct Snapshot {
 impl Snapshot {
     /// Reads this config file, or the usual one when None.
     pub fn read_from(file: Option<&Path>, profile: Option<String>) -> Self {
+        Self::read_for(file, profile, None)
+    }
+
+    /// Reads this config file with the launcher's picked card applied, matching what Play and Setup use.
+    pub fn read_for(file: Option<&Path>, profile: Option<String>, gpu: Option<(u32, u32)>) -> Self {
         let connectors = pengvin_linux::drm::connected_connectors();
-        let loaded = settings::resolve(file, profile.as_deref(), &[]).map(|resolved| {
+        let flags: Result<Vec<_>, _> = gpu.into_iter().map(crate::run::gpu_flag).collect();
+        let loaded = flags
+            .and_then(|flags| settings::resolve(file, profile.as_deref(), &flags))
+            .map(|resolved| {
             let gpus = driver::gpus();
             let driver = Driver::choose(&resolved.settings, &gpus);
             let bus = Bus::chosen(&gpus, resolved.settings.driver.gpu.map(|card| (card.vendor, card.device)));
@@ -570,11 +578,14 @@ pub fn group_of<'a>(entries: &'a [Entry], key: &str) -> Option<(&'a str, bool)> 
 pub const RADV_MISSING: &str = "Install Patched RADV in Graphics Components.";
 
 pub fn driver_refusal(loaded: &Loaded) -> Option<&'static str> {
-    let settings = &loaded.resolved.settings;
-    if matches!(settings.driver.vulkan, settings::Vulkan::Manifest { .. }) || loaded.driver.icd.as_ref()?.is_file() {
+    missing_driver(&loaded.resolved.settings, &loaded.driver)
+}
+
+pub(super) fn missing_driver(settings: &settings::Settings, driver: &Driver) -> Option<&'static str> {
+    if matches!(settings.driver.vulkan, settings::Vulkan::Manifest { .. }) || driver.icd.as_ref()?.is_file() {
         return None;
     }
-    Some(match loaded.driver.mesa(settings)? {
+    Some(match driver.mesa(settings)? {
         pengvin_core::mesa::Driver::Radv => RADV_MISSING,
         pengvin_core::mesa::Driver::Nvk => "Install Patched NVK in Graphics Components.",
     })
@@ -983,6 +994,15 @@ fn percent_choices(steps: &Shape, current: Option<&toml::Value>) -> Shape {
         options.sort_by(|a, b| a.value.as_float().unwrap_or_default().total_cmp(&b.value.as_float().unwrap_or_default()));
     }
     Shape::Choice { options, open: false }
+}
+
+pub fn impact(key: &str) -> pengvin_gui::GraphicsImpact {
+    graphics_ui::impact::lookup(key)
+        .map(|impact| pengvin_gui::GraphicsImpact {
+            visual: s(impact.visual),
+            performance: s(impact.performance),
+        })
+        .unwrap_or_default()
 }
 
 pub fn setting(entry: &Entry, section: &str, own: &Source) -> SettingItem {
@@ -1420,5 +1440,19 @@ mod tests {
                 .any(|entry| entry.key == "display.fsr_graphics_present");
             assert_eq!(shown, want, "case {name}");
         }
+    }
+
+    #[test]
+    fn snapshot_read_for_uses_the_picked_gpu_for_driver_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.toml");
+        std::fs::write(&file, "").unwrap();
+        let snap = super::Snapshot::read_for(Some(&file), None, Some((0x10de, 0x249c)));
+        let loaded = snap.loaded.expect("snapshot resolves");
+        assert_eq!(loaded.driver.family, settings::Family::Nvidia);
+        assert_eq!(
+            loaded.resolved.settings.driver.gpu,
+            Some(pengvin_gpu::settings::Card { vendor: 0x10de, device: 0x249c })
+        );
     }
 }

@@ -134,60 +134,40 @@ struct Commands {
 type Create<T> = unsafe extern "system" fn(VkDevice, *const T, *const c_void, *mut u64) -> VkResult;
 type Destroy = unsafe extern "system" fn(VkDevice, u64, *const c_void);
 
-struct Handles {
-    device: VkDevice,
-    set: u64,
+/// What every [`ComputePass`] of a device shares: the driver's functions, and the layout of the
+/// commands. It is the same for all of them, and NVK compiles a shader to create one.
+pub struct ComputeCommands {
+    ctx: &'static VkContext,
     layout: u64,
-    destroy_set: Destroy,
     destroy_layout: Destroy,
+    create_set: Create<ExecutionSet>,
+    destroy_set: Destroy,
+    requirements: unsafe extern "system" fn(VkDevice, *const Requirements, *mut ash::vk::MemoryRequirements2<'_>),
     update: unsafe extern "system" fn(VkDevice, u64, u32, *const Write),
     execute: unsafe extern "system" fn(VkCommandBuffer, u32, *const Commands),
 }
 
-impl Drop for Handles {
-    fn drop(&mut self) {
-        unsafe {
-            (self.destroy_set)(self.device, self.set, null());
-            (self.destroy_layout)(self.device, self.layout, null());
-        }
-    }
-}
-
-pub struct ComputePass {
-    handles: Handles,
-    memory: VkBufferAlloc,
-    stream: u64,
-    capacity: usize,
-}
-
-impl ComputePass {
-    pub unsafe fn new(
-        ctx: &'static VkContext,
-        pipeline: VkPipelineLayout,
-        sets: &[VkDescriptorSetLayout],
-        push: VkPushConstantRange,
-        initial: VkShaderEXT,
-        capacity: usize,
-    ) -> Option<Self> {
-        assert!((1..=CAPACITY).contains(&capacity));
-        if !ctx.extensions.generated_compute || push.offset != 0 || push.size < DISPATCH - ROOT {
+impl ComputeCommands {
+    /// `None` on a device without generated compute commands.
+    pub unsafe fn new(ctx: &'static VkContext, pipeline: VkPipelineLayout) -> Option<Self> {
+        if !ctx.extensions.generated_compute {
             return None;
         }
         let get = ctx.inst.get_device_proc_addr;
         let device = ctx.device;
-        let mut handles = unsafe {
-            Handles {
-                device, set: 0, layout: 0,
-                destroy_set: load_device_fn(get, device, c"vkDestroyIndirectExecutionSetEXT")?,
+        let create_layout: Create<Layout> = unsafe { load_device_fn(get, device, c"vkCreateIndirectCommandsLayoutEXT")? };
+        let mut commands = unsafe {
+            Self {
+                ctx,
+                layout: 0,
                 destroy_layout: load_device_fn(get, device, c"vkDestroyIndirectCommandsLayoutEXT")?,
+                create_set: load_device_fn(get, device, c"vkCreateIndirectExecutionSetEXT")?,
+                destroy_set: load_device_fn(get, device, c"vkDestroyIndirectExecutionSetEXT")?,
+                requirements: load_device_fn(get, device, c"vkGetGeneratedCommandsMemoryRequirementsEXT")?,
                 update: load_device_fn(get, device, c"vkUpdateIndirectExecutionSetShaderEXT")?,
                 execute: load_device_fn(get, device, c"vkCmdExecuteGeneratedCommandsEXT")?,
             }
         };
-        let create_layout: Create<Layout> = unsafe { load_device_fn(get, device, c"vkCreateIndirectCommandsLayoutEXT")? };
-        let create_set: Create<ExecutionSet> = unsafe { load_device_fn(get, device, c"vkCreateIndirectExecutionSetEXT")? };
-        let requirements: unsafe extern "system" fn(VkDevice, *const Requirements, *mut ash::vk::MemoryRequirements2<'_>) =
-            unsafe { load_device_fn(get, device, c"vkGetGeneratedCommandsMemoryRequirementsEXT")? };
         let select = [SHADERS, COMPUTE];
         let range = VkPushConstantRange { stageFlags: COMPUTE, offset: 0, size: DISPATCH - ROOT };
         let token = |kind, data, offset| Token { ty: 1_000_572_007, next: null(), kind, data, offset };
@@ -196,23 +176,67 @@ impl ComputePass {
             ty: 1_000_572_006, next: null(), flags: 0, stages: COMPUTE, stride: STRIDE, pipeline,
             count: tokens.len() as u32, tokens: tokens.as_ptr(),
         };
-        if unsafe { create_layout(device, &layout, null(), &mut handles.layout) } != VK_SUCCESS {
+        let made = unsafe { create_layout(device, &layout, null(), &mut commands.layout) };
+        if made != VK_SUCCESS {
+            tracing::warn!(made, "no layout for grouped compute passes; recording individual dispatches");
             return None;
         }
+        Some(commands)
+    }
+}
+
+impl Drop for ComputeCommands {
+    fn drop(&mut self) {
+        unsafe { (self.destroy_layout)(self.ctx.device, self.layout, null()) };
+    }
+}
+
+struct Programs {
+    commands: &'static ComputeCommands,
+    set: u64,
+}
+
+impl Drop for Programs {
+    fn drop(&mut self) {
+        unsafe { (self.commands.destroy_set)(self.commands.ctx.device, self.set, null()) };
+    }
+}
+
+pub struct ComputePass {
+    programs: Programs,
+    memory: VkBufferAlloc,
+    stream: u64,
+    capacity: usize,
+}
+
+impl ComputePass {
+    pub unsafe fn new(
+        commands: &'static ComputeCommands,
+        sets: &[VkDescriptorSetLayout],
+        push: VkPushConstantRange,
+        initial: VkShaderEXT,
+        capacity: usize,
+    ) -> Option<Self> {
+        assert!((1..=CAPACITY).contains(&capacity));
+        if push.offset != 0 || push.size < DISPATCH - ROOT {
+            return None;
+        }
+        let ctx = commands.ctx;
+        let mut programs = Programs { commands, set: 0 };
         let layouts = SetLayout { ty: 1_000_572_012, next: null(), count: sets.len() as u32, sets: sets.as_ptr() };
         let shaders = Shaders {
             ty: 1_000_572_011, next: null(), count: 1, initial: &initial, layouts: &layouts,
             max: capacity as u32, ranges: 1, push: &push,
         };
         let set = ExecutionSet { ty: 1_000_572_003, next: null(), kind: SHADERS, shaders: &shaders };
-        if unsafe { create_set(device, &set, null(), &mut handles.set) } != VK_SUCCESS {
+        if unsafe { (commands.create_set)(ctx.device, &set, null(), &mut programs.set) } != VK_SUCCESS {
             return None;
         }
         let info = Requirements {
-            ty: 1_000_572_002, next: null(), set: handles.set, layout: handles.layout, max: capacity as u32, draws: 0,
+            ty: 1_000_572_002, next: null(), set: programs.set, layout: commands.layout, max: capacity as u32, draws: 0,
         };
         let mut mem = ash::vk::MemoryRequirements2::default();
-        unsafe { requirements(device, &info, &mut mem) };
+        unsafe { (commands.requirements)(ctx.device, &info, &mut mem) };
         let req = mem.memory_requirements;
         let stream = req.size.next_multiple_of(HEADER);
         let memory = ctx.create_shared_buffer_in(
@@ -223,7 +247,7 @@ impl ComputePass {
         if req.alignment == 0 || !memory.device_address.is_multiple_of(req.alignment) {
             return None;
         }
-        Some(Self { handles, memory, stream, capacity })
+        Some(Self { programs, memory, stream, capacity })
     }
 
     pub fn stream_address(&self) -> u64 {
@@ -232,17 +256,17 @@ impl ComputePass {
 
     pub unsafe fn record(&self, cmd: VkCommandBuffer, shaders: &[VkShaderEXT]) {
         assert!((1..=self.capacity).contains(&shaders.len()));
-        let h = &self.handles;
+        let &Programs { commands, set } = &self.programs;
         let writes: Vec<_> = shaders.iter().enumerate().map(|(i, &shader)| Write {
             ty: 1_000_572_009, next: null(), index: i as u32, shader,
         }).collect();
-        unsafe { (h.update)(h.device, h.set, writes.len() as u32, writes.as_ptr()) };
+        unsafe { (commands.update)(commands.ctx.device, set, writes.len() as u32, writes.as_ptr()) };
         let info = Commands {
-            ty: 1_000_572_004, next: null(), stages: COMPUTE, set: h.set, layout: h.layout,
+            ty: 1_000_572_004, next: null(), stages: COMPUTE, set, layout: commands.layout,
             address: self.stream_address() + HEADER, size: u64::from(STRIDE) * self.capacity as u64,
             preprocess: self.memory.device_address, bytes: self.stream,
             max: shaders.len() as u32, count: self.stream_address(), draws: 0,
         };
-        unsafe { (h.execute)(super::tape::driver(cmd), 0, &info) };
+        unsafe { (commands.execute)(super::tape::driver(cmd), 0, &info) };
     }
 }

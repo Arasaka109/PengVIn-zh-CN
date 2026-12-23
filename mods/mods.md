@@ -223,7 +223,7 @@ cc -shared -fPIC -O2 -Icrates/pengvin-mod/include my_mod.c -o libmy_mod.so
 - **Audio (`host.audio()`):** 8-slot clip channels, streaming PCM, 3D spatial voices, and APU PCM taps.
 - **Events (`host.events()`):** Cross-mod pub/sub bus (`EVENT_DEFERRED`, `EVENT_EXCLUDE_SELF`).
 - **World (`host.world()`):** File read watchers (`watch_files`), DirectStorage VFS overrides (`register_vfs_override`), and pre-upscale Vulkan render hooks (`register_pre_upscale`).
-- **Phone (`host.phone()`, ABI v1.7):** Apps on the in-game phone's home screen, added, changed, locked, marked and removed at any time once `add` or `prepare` was called during `pengvin_mod_entry`. An app paints the phone's 512x1024 screen and gets the player's presses, draws itself as an overlay, or opens one of the title's apps. `mods/phone-app` is an example.
+- **Phone (`host.phone()`, ABI v1.7):** Apps on the in-game phone's home screen, added, changed, locked, marked and removed at any time once `add` or `prepare` was called during `pengvin_mod_entry`. An app paints the phone's 512x1024 screen and gets the player's presses, draws itself as an overlay, or opens one of the title's apps. The player can put apps in folders, which `tiles` lists too; an app's `key` keeps its place from run to run. `mods/phone-app` is an example.
 
 ### Thread-Safety & ABI Rules
 

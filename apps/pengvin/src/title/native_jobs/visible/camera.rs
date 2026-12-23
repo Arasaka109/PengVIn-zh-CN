@@ -1,4 +1,5 @@
 use super::covers::{Box3, Face};
+use super::maps::Map;
 use super::plain::{BLOCK, FLAGS, Filter, ROWS, bits, exclude, hide, shown};
 use super::sift::{Boxes, Plane};
 use super::{Rows, VIEW_ID, fetch, grids, read};
@@ -119,6 +120,13 @@ pub(super) unsafe fn test(context: usize, rows: &Rows, count: usize, view: usize
             true => rows.handles.add(usize::from(row)).read() as usize,
             false => 0,
         };
+        let depths = if hiding {
+            read::<*const __m128>(context + DEPTHS)
+        } else {
+            std::ptr::null()
+        };
+        let cached_map = if hiding { Map::of(depths) } else { None };
+        let near = if hiding { read(scene + 0xc8) } else { 0.0 };
         for (i, &row) in list.iter().enumerate() {
             let grid = handle(row);
             let next = list.get(i + AHEAD).map_or(0, |&row| handle(row));
@@ -155,8 +163,9 @@ pub(super) unsafe fn test(context: usize, rows: &Rows, count: usize, view: usize
                     let shape = Box3 {
                         matrix: scene as *const __m128,
                         scale: &depth,
-                        near: read(scene + 0xc8),
-                        depths: read(context + DEPTHS),
+                        near,
+                        depths,
+                        map: cached_map,
                         corners: corners.as_ptr(),
                         kind,
                         shift: &shift,

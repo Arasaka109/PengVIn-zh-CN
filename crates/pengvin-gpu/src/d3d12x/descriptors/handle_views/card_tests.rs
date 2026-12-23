@@ -206,7 +206,7 @@ impl Pass {
             plane_slice: 0,
         };
         let words = set_0
-            .storage_image_slot(out_view, None, key, VK_FORMAT_R32G32B32A32_SFLOAT, 1, [READS, 1])
+            .storage_image_slot(out_view, None, key, VK_FORMAT_R32G32B32A32_SFLOAT, 1, [READS, 1, 1])
             .expect("the output's storage slot");
         let sdim = view_type_to_sdim(1, false);
         let layout = ctx.pipeline_layout(&set_0.set_layouts(), &[]).expect("the pass's layout");

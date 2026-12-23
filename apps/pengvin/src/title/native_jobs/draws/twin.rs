@@ -45,9 +45,14 @@ const LOAD: u8 = 0x8b;
 
 impl Shape {
     fn code(&self, at: usize, own: usize) -> Option<Vec<u8>> {
-        let from = base() + self.start;
-        let len = self.end - self.start;
-        let mut code = unsafe { std::slice::from_raw_parts(from as *const u8, len) }.to_vec();
+        let from = (base() + self.start) as *const u8;
+        let code = unsafe { std::slice::from_raw_parts(from, self.end - self.start) }.to_vec();
+        self.moved(code, base(), pengvin_game::scene_pool::queue(base()), at, own)
+    }
+
+    /// `code`, the scan of the title mapped at `base`, for a copy at `at` that reads `own`.
+    fn moved(&self, mut code: Vec<u8>, base: usize, queue: usize, at: usize, own: usize) -> Option<Vec<u8>> {
+        let from = base + self.start;
         let mut shift = |field: u16, by: usize| {
             let field = field as usize;
             let old = i32::from_le_bytes(code[field..field + 4].try_into().unwrap());
@@ -55,11 +60,14 @@ impl Shape {
             code[field..field + 4].copy_from_slice(&new.to_le_bytes());
             Some(())
         };
+        // First to `own`, which the title's code reaches too: the queue can be past the image and the copy far
+        // before it, more than a displacement apart.
+        for &(field, target, slot) in self.slots {
+            let target = if slot == BEGIN { queue } else { base + target };
+            shift(field, (own + slot).wrapping_sub(target))?;
+        }
         for &field in self.fields {
             shift(field, from.wrapping_sub(at))?;
-        }
-        for &(field, target, slot) in self.slots {
-            shift(field, (own + slot).wrapping_sub(base() + target))?;
         }
         for &(field, _, slot) in self.slots {
             if slot == BEGIN {
@@ -113,5 +121,26 @@ impl Shape {
             );
         }
         Some(twins)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_copy_far_from_the_queue_reads_its_own_range() {
+        const SCAN: Shape = Shape { start: 0x1000, end: 0x1007, digest: "", fields: &[3], slots: &[(3, 0x940_bff0, BEGIN)] };
+        let base = 0x1_4000_0000_usize;
+        let at = base - 0x7750_0000;
+        let own = at + 0x1000;
+        for queue in [base + 0x940_bff0, base + 0xb20_0000] {
+            let mut code = vec![0x48, LEA, 0x3d, 0, 0, 0, 0];
+            code[3..].copy_from_slice(&((queue - (base + 0x1007)) as i32).to_le_bytes());
+            let copy = SCAN.moved(code, base, queue, at, own).unwrap();
+            assert_eq!(copy[..3], [0x48, LOAD, 0x3d]);
+            let reads = (at + 7).wrapping_add_signed(i32::from_le_bytes(copy[3..].try_into().unwrap()) as isize);
+            assert_eq!(reads, own + BEGIN, "queue at {queue:#x}");
+        }
     }
 }

@@ -6,11 +6,12 @@ use std::cell::RefCell;
 use std::ffi::CString;
 use std::io::Write;
 use std::marker::PhantomData;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock, mpsc};
 use std::sync::atomic::{
     AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence,
 };
 
+use crate::priority::{self, Hint};
 use crate::{clock, sys};
 
 /// The longest name the registry keeps. The kernel's name for a thread stops at 15 bytes, so the
@@ -43,6 +44,23 @@ impl Class {
         }
     }
 
+    fn slice(self) -> Slice {
+        match self {
+            Class::Title {
+                priority: TIME_CRITICAL..,
+            }
+            | Class::Present
+            | Class::Audio => Slice::Prompt,
+            Class::Title {
+                priority: ..=LOWEST,
+            }
+            | Class::Io
+            | Class::Compile
+            | Class::Background => Slice::Usual,
+            Class::Title { .. } | Class::TitleRecording => Slice::Frame,
+        }
+    }
+
     /// Whether threads of the class run the title's own code.
     pub fn runs_title(self) -> bool {
         matches!(self, Class::Title { .. } | Class::TitleRecording)
@@ -71,6 +89,28 @@ impl Class {
             6 => Class::Background,
             _ => return None,
         })
+    }
+}
+
+const TIME_CRITICAL: i32 = 15;
+const LOWEST: i32 = -2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Slice {
+    Prompt,
+    Frame,
+    Usual,
+}
+
+impl Slice {
+    fn give(self, tid: u32) {
+        let ns = match self {
+            Slice::Prompt => 200_000,
+            Slice::Frame => 500_000,
+            Slice::Usual => 0,
+        };
+        let _ = sys::set_fair_slice(tid, ns);
+        priority::hint(tid, if self == Slice::Prompt { Hint::Prompt } else { Hint::Usual });
     }
 }
 
@@ -193,6 +233,46 @@ thread_local! {
     static CURRENT: RefCell<Option<(u64, Class, String)>> = const { RefCell::new(None) };
 }
 
+type Birth = Box<dyn FnOnce() + Send>;
+
+struct Nursery {
+    nice: i32,
+    births: Mutex<mpsc::Sender<Birth>>,
+}
+
+static NURSERY: OnceLock<Nursery> = OnceLock::new();
+
+pub fn open_nursery() -> std::io::Result<()> {
+    let (births, asked) = mpsc::channel::<Birth>();
+    spawn(Class::Background, "pengvin-nursery", 0, move || {
+        asked.into_iter().for_each(|birth| birth());
+    })?;
+    let _ = NURSERY.set(Nursery {
+        nice: current_nice(),
+        births: Mutex::new(births),
+    });
+    Ok(())
+}
+
+pub(crate) fn born_usual<T: Send + 'static>(birth: impl FnOnce() -> T + Send + 'static) -> T {
+    let nursery = NURSERY.get();
+    let Some(nursery) = nursery.filter(|nursery| current_nice() > nursery.nice) else {
+        return birth();
+    };
+    let (send, born) = mpsc::sync_channel(1);
+    let sent = nursery
+        .births
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .send(Box::new(move || {
+            let _ = send.send(birth());
+        }));
+    if let Err(mpsc::SendError(birth)) = sent {
+        birth();
+    }
+    born.recv().unwrap()
+}
+
 fn home(tid: u32) -> usize {
     let hashed = u64::from(tid).wrapping_mul(0x9e37_79b9_7f4a_7c15);
     (hashed >> (64 - SLOTS.trailing_zeros())) as usize
@@ -223,6 +303,7 @@ fn enter(class: Class, name: &str) -> Registration {
             PEAK.load(Ordering::Relaxed),
         );
     }
+    class.slice().give(tid);
     log('+', tid, class, name);
     pengvin_probe::enter(name);
     CURRENT.with_borrow_mut(|current| *current = Some((number, class, name.to_string())));
@@ -312,6 +393,7 @@ fn leave(number: Option<u64>) {
     };
     let tid = tid();
     unregister(tid);
+    priority::forget(tid);
     LIVE.fetch_sub(1, Ordering::Relaxed);
     pengvin_probe::leave();
     log('-', tid, class, &name);
@@ -340,7 +422,7 @@ where
     // Read here, in the parent: the new thread's own CPUs are its creator's.
     crate::cpu::host();
     let (ready, started) = std::sync::mpsc::sync_channel(1);
-    let handle = builder.spawn(move || {
+    let run = move || {
         if let Err(why) = crate::fault::alternate_stack() {
             let _ = ready.send(Err(why));
             // Nobody joins this thread: the spawn returns the error. `resume_unwind` ends it
@@ -353,7 +435,8 @@ where
         let _ = ready.send(Ok(()));
         let _registration = enter(class, &registered);
         f()
-    })?;
+    };
+    let handle = born_usual(move || builder.spawn(run))?;
     match started.recv() {
         Ok(Ok(())) => Ok(handle),
         Ok(Err(why)) => Err(std::io::Error::other(why)),
@@ -412,6 +495,12 @@ pub fn lower_current(nice: i32) -> i32 {
     get_tid_nice(tid)
 }
 
+pub fn fall_behind() -> std::io::Result<()> {
+    lower_current(19);
+    priority::hint(tid(), Hint::Behind);
+    sys::set_idle_policy(tid())
+}
+
 /// Raises the calling thread toward `nice` (lower numeric nice value, e.g. `-5` for above-normal),
 /// respecting the process's `RLIMIT_NICE` / `CAP_SYS_NICE`. If `target` is refused with `EACCES`
 /// or `EPERM` and `nice_floor()` permits a partial raise below the current nice, retries at that
@@ -467,24 +556,20 @@ pub fn set_title_priority(tid: u32, registration: u64, priority: i32) {
         && slot.class.load(Ordering::Relaxed) == 0
     {
         let was = slot.priority.swap(priority, Ordering::Relaxed);
-        if (was == TIME_CRITICAL) != (priority == TIME_CRITICAL) {
-            let slice = if priority == TIME_CRITICAL {
-                LATENCY_SLICE_NS
-            } else {
-                0
-            };
-            let _ = sys::set_fair_slice(tid, slice);
+        let [had, slice] = [was, priority].map(|priority| Class::Title { priority }.slice());
+        if had != slice {
+            slice.give(tid);
         }
     }
     slot.end_write(odd);
 }
 
-const TIME_CRITICAL: i32 = 15;
-
-const LATENCY_SLICE_NS: u64 = 500_000;
-
 pub fn prefer_latency() {
-    let _ = sys::set_fair_slice(tid(), LATENCY_SLICE_NS);
+    prefer_latency_of(tid());
+}
+
+pub fn prefer_latency_of(tid: u32) {
+    Slice::Prompt.give(tid);
 }
 
 fn find(tid: u32) -> Option<&'static Slot> {

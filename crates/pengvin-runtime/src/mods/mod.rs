@@ -2418,6 +2418,17 @@ pub unsafe fn load(
     // Before any mod starts, and so before the card opens: see `programs`.
     let plan = discover_packages(folder);
     if plan.load_order.is_empty() {
+        // What the player changed on the phone needs no mod.
+        if crate::phone::kept_in(folder) {
+            TITLE_BASE.store(base, Ordering::Release);
+            TITLE_IMAGE_SIZE.store(info.size_of_image as usize, Ordering::Release);
+            // SAFETY: the caller's promise.
+            if unsafe { natives::prepare(folder, base, info) }.is_ok() {
+                let title = exe.parent().unwrap_or(Path::new("."));
+                crate::phone::start(base, title, folder);
+            }
+        }
+        phone_ready(&[]);
         return Ok(());
     }
     plan.start_programs();
@@ -2432,7 +2443,7 @@ pub unsafe fn load(
     if let Err(why) = unsafe { natives::prepare(folder, base, info) } {
         tracing::warn!(%why, "mods: script native discovery unavailable for this build");
     }
-    crate::phone::start(base);
+    crate::phone::start(base, title_dir, folder);
 
     let mut env = InitEnv::new(folder, base, info.size_of_image, info.timestamp, services, input::state().clone());
     env.set_title_dir(title_dir);
@@ -2447,15 +2458,10 @@ pub unsafe fn load(
             }
             Ok(())
         },
-    )?;
-    let ended = native_watch::loaded();
-    if !ended.is_empty() {
-        let watching = runtime.loaded.iter().filter(|m| ended.contains(&m.ctx.owner()));
-        let mods: Vec<_> = watching.map(|m| m.ctx.identity.id.as_str()).collect();
-        tracing::warn!(?mods, "mods: these mods' native watches ended: another mod changed the title's script interpreter");
-        crate::phone::unwatched();
-    }
-    crate::phone::seal();
+    );
+    // Also when the mods did not load: what the player changed on the phone goes on without them.
+    phone_ready(runtime.as_ref().map_or(&[], |r| &r.loaded));
+    let runtime = runtime?;
     ensure!(MODS.set(runtime).is_ok(), "native mods already loaded");
     // Mods may ask where the picture sits in the window (`pointer_view`).
     pengvin_core::picture::want();
@@ -2467,6 +2473,18 @@ pub unsafe fn load(
         }
     }
     Ok(())
+}
+
+/// Every mod has loaded: the phone's natives are watched and its hooks go in, before the title runs.
+fn phone_ready(loaded: &[Loaded]) {
+    let ended = native_watch::loaded();
+    if !ended.is_empty() {
+        let watching = loaded.iter().filter(|m| ended.contains(&m.ctx.owner()));
+        let mods: Vec<_> = watching.map(|m| m.ctx.identity.id.as_str()).collect();
+        tracing::warn!(?mods, "mods: these mods' native watches ended: another mod changed the title's script interpreter");
+        crate::phone::unwatched();
+    }
+    crate::phone::seal();
 }
 
 /// Isolated offline mod runtime for end-to-end `.so` integration tests without a live title image.
@@ -2639,6 +2657,10 @@ pub fn set_window_focused(focused: bool) {
 
 pub fn set_pad_vendor(slot: usize, vendor: PadVendor) {
     input::state().set_pad_vendor(slot, vendor);
+}
+
+pub(crate) fn pad_vendor(slot: usize) -> PadVendor {
+    input::state().pad_vendor(slot)
 }
 
 /// The pointer at window pixels `(x, y)` of a `w` x `h` window: the title-frame position

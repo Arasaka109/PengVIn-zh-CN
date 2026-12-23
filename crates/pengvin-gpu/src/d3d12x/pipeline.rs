@@ -867,15 +867,23 @@ enum PipelineKind {
     StateObject,
 }
 
+struct PromotingBinding {
+    settled: OnceLock<Arc<Binding>>,
+    slot: Mutex<Arc<Binding>>,
+}
+
 enum CachedBinding {
     Stable(Arc<Binding>),
-    Promoting(Box<Mutex<Arc<Binding>>>),
+    Promoting(Box<PromotingBinding>),
 }
 
 impl CachedBinding {
     fn new(binding: Arc<Binding>) -> Self {
         if binding.bound.pending_batch || binding.promotion.pending() {
-            Self::Promoting(Box::new(Mutex::new(binding)))
+            Self::Promoting(Box::new(PromotingBinding {
+                settled: OnceLock::new(),
+                slot: Mutex::new(binding),
+            }))
         } else {
             Self::Stable(binding)
         }
@@ -884,10 +892,16 @@ impl CachedBinding {
     fn current(&self) -> Arc<Binding> {
         match self {
             Self::Stable(binding) => Arc::clone(binding.specialized.get().unwrap_or(binding)),
-            Self::Promoting(slot) => {
-                let mut binding = slot.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(ready) = binding.specialized.get() {
+            Self::Promoting(promoting) => {
+                if let Some(ready) = promoting.settled.get() {
+                    return Arc::clone(ready.specialized.get().unwrap_or(ready));
+                }
+                let mut binding = promoting.slot.lock().unwrap_or_else(|e| e.into_inner());
+                while let Some(ready) = binding.specialized.get() {
                     *binding = Arc::clone(ready);
+                }
+                if !binding.bound.pending_batch && !binding.promotion.pending() {
+                    let _ = promoting.settled.set(Arc::clone(&binding));
                 }
                 Arc::clone(&binding)
             }
@@ -963,6 +977,10 @@ impl PipelineState {
             PipelineKind::Graphics(g) => Some(g),
             _ => None,
         }
+    }
+
+    pub(crate) fn compute_program_id(&self) -> Option<u32> {
+        self.compute_template().map(|c| c.program.code.program_id())
     }
 
     fn compute_template(&self) -> Option<&ComputeTemplate> {

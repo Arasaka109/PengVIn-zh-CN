@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::thread::JoinHandle;
 
-use crate::{clock::Deadline, futex};
+use crate::{clock::Deadline, futex, thread};
 
 /// Maximum number of threads (caller + background workers) participating in a shared feed/scan
 /// parallel dispatch.
@@ -101,10 +101,13 @@ impl WorkPool {
         for wid in 0..threads - 1 {
             let tid = workers.len() + 1;
             let state = Arc::clone(&shared);
-            match std::thread::Builder::new()
-                .name(format!("pengvin-feed-{wid}"))
-                .spawn(move || state.worker(tid))
-            {
+            let name = format!("pengvin-feed-{wid}");
+            let builder = std::thread::Builder::new().name(name.clone());
+            let work = move || {
+                let _registration = thread::register_current(thread::Class::Present, &name);
+                state.worker(tid);
+            };
+            match thread::born_usual(move || builder.spawn(work)) {
                 Ok(worker) => workers.push(worker),
                 Err(error) => {
                     tracing::warn!(wid, %error, "feed worker thread failed to spawn; continuing with fewer workers")

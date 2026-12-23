@@ -53,6 +53,7 @@ pub(super) fn unchanged(start: usize, end: usize, expected: &str) -> bool {
     if let Some(entry) = super::body::displaced(start) {
         code[..entry.len()].copy_from_slice(entry);
     }
+    pengvin_game::scene_pool::as_shipped(start, &mut code);
     blake3::hash(&code).to_hex().as_str() == expected
 }
 

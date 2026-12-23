@@ -189,6 +189,7 @@ pub(crate) enum Native {
     IsPlayerInteractiveFocusing,
     IsThisModelAHeli,
     IsThisModelAPlane,
+    IsThisModelABike,
     GetSelectedPedWeapon,
     RightHandEntity,
     LeftHandEntity,
@@ -599,10 +600,11 @@ const DRIVING_NATIVES: [(Native, &str, u64, usize); 56] = [
     (Native::ClearFollowView, "_CLEAR_FOLLOW_PED_CAM_VIEW_MODE", 0x94C7_B901_D0D1_98CD, 0x3CC_E2B0),
 ];
 // The player tick uses this whole group whenever keyboard and mouse are enabled.
-const RICO_NATIVES: [(Native, &str, u64, usize); 7] = [
+const RICO_NATIVES: [(Native, &str, u64, usize); 8] = [
     (Native::IsPlayerInteractiveFocusing, "_IS_PLAYER_INTERACTIVE_FOCUSING", 0xF8F7_1B7D_E5AE_4019, 0x450_32B0),
     (Native::IsThisModelAHeli, "IS_THIS_MODEL_A_HELI", 0x6241_EB3F_464A_92E9, 0x4A8_98A0),
     (Native::IsThisModelAPlane, "IS_THIS_MODEL_A_PLANE", 0x5350_7852_9427_C5E3, 0x4A8_9960),
+    (Native::IsThisModelABike, "IS_THIS_MODEL_A_BIKE", 0xDEDA_3388_8CCE_42E0, 0x4A8_9780),
     (Native::HasNitrous, "_HAS_NITROUS", 0xCAC4_3A3D_F623_52DD, 0x4A8_8170),
     (Native::GetSelectedPedWeapon, "GET_SELECTED_PED_WEAPON", 0xA8FE_D254_7BDA_3A0F, 0x4A8_5C40),
     (Native::RightHandEntity, "_GET_ENTITY_ATTACHED_TO_PED_RIGHT_HAND", 0x562E_4C2A_72A2_0A2F, 0x3C0_9990),

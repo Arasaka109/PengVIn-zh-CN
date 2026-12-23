@@ -4,10 +4,11 @@
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use super::folder::Picture;
 use super::layout::Tile;
+use super::lock;
 use super::title::{Fault, Title};
 use super::{App, Icon, desk, picture, state};
-use super::lock;
 
 /// The number of the first of their icons.
 const FIRST_ICON: u32 = 0x5048_0000;
@@ -33,8 +34,9 @@ pub enum Face {
     #[default]
     Stock,
     Own(Icon),
-    /// A picture that is in the title's store already, by its key.
-    Title(u64),
+    /// A picture that is in the title's store already, by its key; and as an icon for where PengVIn
+    /// draws it, which finds only the title's own by the key.
+    Title(u64, Option<Icon>),
 }
 
 /// What an app does once chosen.
@@ -63,7 +65,7 @@ enum Shown {
     Stock,
     /// The icon of this place among [`ICONS`].
     Own(usize),
-    Title(u64),
+    Title(u64, Option<Arc<Icon>>),
 }
 
 static APPS: Mutex<Vec<Own>> = Mutex::new(Vec::new());
@@ -85,7 +87,8 @@ fn of<R>(id: u32, f: impl FnOnce(&mut Own) -> R) -> Option<R> {
 fn keep(face: Face) -> Option<Shown> {
     let icon = match face {
         Face::Stock => return Some(Shown::Stock),
-        Face::Title(key) => return Some(Shown::Title(key)),
+        Face::Title(_, Some(icon)) if !icon.valid() => return None,
+        Face::Title(key, icon) => return Some(Shown::Title(key, icon.map(Arc::new))),
         Face::Own(icon) => icon,
     };
     let mut icons = icons();
@@ -100,8 +103,8 @@ fn keep(face: Face) -> Option<Shown> {
 }
 
 /// Adds `app` to the phone as `listing` says; its id, or none when the phone takes no more, `key` is
-/// another app's or the icon cannot be shown. Once the title runs only [`super::prepare`] or an
-/// earlier app makes room for it.
+/// another app's or the icon cannot be shown. `key` is the app's own from run to run: its place is
+/// kept by it. Once the title runs only [`super::prepare`] or an earlier app makes room for it.
 pub fn add_app(key: &str, listing: Listing, app: Arc<dyn App>) -> Option<u32> {
     // Before its icon is kept: that is one of a few in this run.
     let refused = |desk: &desk::Desk| desk.full() || desk.id_of(key).is_some();
@@ -199,7 +202,7 @@ pub fn remove_app(id: u32) -> bool {
     true
 }
 
-/// Forgets every app, for a test.
+/// Forgets every app and what the player changed, for a test.
 #[cfg(test)]
 pub(super) fn forget() {
     apps().clear();
@@ -224,10 +227,22 @@ pub(super) fn marked(id: u32) -> bool {
     of(id, |own| own.mark) == Some(true)
 }
 
+/// The icon of app `id` as a folder shows it.
+pub(super) fn face(id: u32) -> Picture {
+    match of(id, |own| own.face.clone()) {
+        Some(Shown::Own(at)) => icons()
+            .get(at)
+            .map_or(Picture::None, |i| Picture::Own(i.clone())),
+        Some(Shown::Title(_, Some(icon))) => Picture::Own(icon),
+        Some(Shown::Title(key, None)) => Picture::Title(key),
+        Some(Shown::Stock) | None => Picture::None,
+    }
+}
+
 /// The key of the icon of app `id`, made now if it is not yet; none for a stock one.
 pub(super) fn icon(t: Title, id: u32) -> Result<Option<u64>, Fault> {
     match of(id, |own| own.face.clone()) {
-        Some(Shown::Title(key)) => Ok(Some(key)),
+        Some(Shown::Title(key, _)) => Ok(Some(key)),
         Some(Shown::Own(at)) => super::picture_of(t, FIRST_ICON + at as u32, || {
             icons().get(at).map(Arc::clone)
         }),
@@ -244,6 +259,8 @@ pub struct Listed {
     pub label: u32,
     /// The key of its picture in the title's store, 0 when it has none yet.
     pub icon: u64,
+    /// The id of the folder it is in.
+    pub folder: Option<u32>,
     pub kind: Kind,
     /// Whether it can be opened now.
     pub enabled: bool,
@@ -256,44 +273,45 @@ pub struct Listed {
 pub enum Kind {
     Title,
     App,
+    Folder,
 }
 
-/// What is on the phone while its home is up: its tiles in order.
+/// What is on the phone while its home is up: the home's tiles in order, then what is in each
+/// folder.
 pub fn listed() -> Vec<Listed> {
     let desk = desk::desk();
-    let list = |(tile, shown): (Tile, bool)| match tile {
-        Tile::Title(id) => {
-            let (cell, name) = desk.title_app(id)?;
-            Some(Listed {
-                id,
-                name: name.to_owned(),
-                label: cell.label(),
-                icon: cell.icon(),
-                kind: Kind::Title,
-                enabled: cell.enabled(),
-                mark: cell.dot(),
-                shown,
-            })
-        }
-        Tile::App(id) => Some(Listed {
+    let list = |(tile, folder, shown): (Tile, Option<u32>, bool)| {
+        let (id, kind) = match tile {
+            Tile::Title(id) => (id, Kind::Title),
+            Tile::App(id) => (id, Kind::App),
+            Tile::Folder(number) => (state::folder_id(number), Kind::Folder),
+        };
+        let cell = desk.cell(tile);
+        let entry = desk.entry(tile);
+        let own = super::with(|p| p.app(id).map(|a| a.label)).flatten();
+        Listed {
             id,
-            name: super::name_of(id),
-            label: super::with(|p| p.app(id)).flatten().map_or(0, |a| a.label),
-            icon: made(id).unwrap_or(0),
-            kind: Kind::App,
-            enabled: does(id).is_some_and(|(_, locked)| !locked),
-            mark: marked(id),
+            label: cell.map(|c| c.label()).or(own).unwrap_or(0),
+            icon: match entry.as_ref().map(|e| &e.icon) {
+                Some(Picture::Title(key)) => *key,
+                _ => made(id).unwrap_or(0),
+            },
+            enabled: entry.as_ref().is_none_or(|e| e.enabled),
+            name: entry.map_or_else(|| super::name_of(id), |e| e.name),
+            folder: folder.map(state::folder_id),
+            kind,
+            mark: cell.map_or_else(|| marked(id), |c| c.dot()),
             shown,
-        }),
+        }
     };
-    desk.all().into_iter().filter_map(list).collect()
+    desk.all().into_iter().map(list).collect()
 }
 
 /// The key of the icon of app `id`, when the title has it.
 fn made(id: u32) -> Option<u64> {
     match of(id, |own| own.face.clone())? {
         Shown::Own(at) => picture::key_of(FIRST_ICON + at as u32),
-        Shown::Title(key) => Some(key),
+        Shown::Title(key, _) => Some(key),
         Shown::Stock => None,
     }
 }

@@ -620,10 +620,10 @@ mod tests {
     #[test]
     fn a_config_value_the_menu_has_no_row_for_gets_a_row_of_its_own() {
         let cases = [
-            ("a listed size", Some(Output::Size(2560, 1440)), 10, 2, Some(Output::Size(2560, 1440))),
-            ("an older \"monitor\" is Match monitor", Some(Output::Monitor), 10, 0, None),
-            ("a size the menu lacks", Some(Output::Size(3360, 1440)), 11, 10, Some(Output::Size(3360, 1440))),
-            ("the monitor's size, the default", None, 10, 0, None),
+            ("a listed size", Some(Output::Size(2560, 1440)), 11, 3, Some(Output::Size(2560, 1440))),
+            ("an older \"monitor\" is Match monitor", Some(Output::Monitor), 11, 0, None),
+            ("a size the menu lacks", Some(Output::Size(3360, 1440)), 12, 11, Some(Output::Size(3360, 1440))),
+            ("the monitor's size, the default", None, 11, 0, None),
         ];
         for (name, config, rows, at, value) in cases {
             let list = output_rows(16.0 / 9.0, &[config]);
@@ -637,7 +637,7 @@ mod tests {
     #[test]
     fn the_output_sizes_are_the_common_ones_of_the_nearest_aspect() {
         let cases: [(&str, f32, &[&str]); 5] = [
-            ("16:9", 16.0 / 9.0, &["3840x2160", "2560x1440", "1920x1080", "1600x900", "1366x768", "1280x720", "960x540", "854x480", "640x360"]),
+            ("16:9", 16.0 / 9.0, &["3840x2160", "3200x1800", "2560x1440", "1920x1080", "1600x900", "1366x768", "1280x720", "960x540", "854x480", "640x360"]),
             ("the 21:9 row", super::super::config::aspect_ratio_value(3).unwrap(), &["5120x2160", "3840x1600", "3440x1440", "2560x1080", "1720x720", "1280x540", "860x360"]),
             ("Auto on a 2560x1080 monitor", 2560.0 / 1080.0, &["5120x2160", "3840x1600", "3440x1440", "2560x1080", "1720x720", "1280x540", "860x360"]),
             ("16:10", 1.6, &["3840x2400", "3200x2000", "3072x1920", "2880x1800", "2560x1600", "2240x1400", "1920x1200", "1680x1050", "1440x900", "1280x800", "1024x640", "768x480"]),

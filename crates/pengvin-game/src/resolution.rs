@@ -93,7 +93,12 @@ pub fn asked_output() -> Option<(u32, u32)> {
 
 /// The monitor's size when the title can run at it, else the largest of the title's modes that fits on it.
 pub fn automatic_output() -> Option<(u32, u32)> {
-    let (width, height) = pengvin_win32::window::screen_size()?;
+    automatic_output_for(pengvin_win32::window::screen_size()?)
+}
+
+/// Match monitor uses the title’s built-in modes for standard screens. An
+/// explicitly selected size can be supported without being a built-in mode.
+pub fn automatic_output_for((width, height): (u32, u32)) -> Option<(u32, u32)> {
     if native_tall((width, height)) || wide((width, height)) {
         return Some((width, height));
     }
@@ -113,7 +118,7 @@ pub fn default_output() -> (u32, u32) {
 /// "21:9" monitor is 2560x1080 or 3440x1440, neither of them 21/9).
 const COMMON_SIZES: [(f32, &[(u32, u32)]); 6] = [
     (3.0 / 2.0, &[(3840, 2560), (3000, 2000), (2880, 1920), (2400, 1600), (2160, 1440), (1920, 1280), (1440, 960)]),
-    (16.0 / 9.0, &[(3840, 2160), (2560, 1440), (1920, 1080), (1600, 900), (1366, 768), (1280, 720), (960, 540), (854, 480), (640, 360)]),
+    (16.0 / 9.0, &[(3840, 2160), (3200, 1800), (2560, 1440), (1920, 1080), (1600, 900), (1366, 768), (1280, 720), (960, 540), (854, 480), (640, 360)]),
     (16.0 / 10.0, &[(3840, 2400), (3200, 2000), (3072, 1920), (2880, 1800), (2560, 1600), (2240, 1400), (1920, 1200), (1680, 1050), (1440, 900), (1280, 800), (1024, 640), (768, 480)]),
     (43.0 / 18.0, &[(5120, 2160), (3840, 1600), (3440, 1440), (2560, 1080), (1720, 720), (1280, 540), (860, 360)]),
     (32.0 / 9.0, &[(7680, 2160), (5120, 1440), (3840, 1080), (2560, 720)]),
@@ -265,7 +270,9 @@ impl Scaling {
                 }
                 (width as f32 / output.0 as f32).log2() - 1.0
             }
-            Upscaler::Dlss | Upscaler::Xess => preset.scale().log2(),
+            // NVIDIA's DLSS programming guide, section 3.5: log2(render / display) - 1.
+            Upscaler::Dlss => preset.scale().log2() - 1.0,
+            Upscaler::Xess => preset.scale().log2(),
             Upscaler::Title | Upscaler::Off => 0.0,
         }
     }

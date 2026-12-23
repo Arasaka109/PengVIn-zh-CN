@@ -5,6 +5,7 @@ mod cfg;
 pub use cfg::BarrierPaths;
 mod addresses;
 mod check;
+mod early_depth;
 mod exact;
 mod execflow;
 mod float_mode;

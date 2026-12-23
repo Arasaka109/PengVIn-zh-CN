@@ -40,6 +40,12 @@ pub fn egid() -> u32 {
     unsafe { libc::getegid() }
 }
 
+pub fn kernel_version() -> Option<(u32, u32)> {
+    let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").ok()?;
+    let mut numbers = release.split(|c: char| !c.is_ascii_digit()).map(str::parse);
+    Some((numbers.next()?.ok()?, numbers.next()?.ok()?))
+}
+
 /// A CPU mask as the kernel's `cpu_set_t` holds it: bit `c % 64` of word `c / 64` for CPU `c`.
 pub type CpuMask = [u64; libc::CPU_SETSIZE as usize / 64];
 
@@ -136,6 +142,15 @@ pub fn set_fair_slice(tid: u32, slice_ns: u64) -> io::Result<()> {
     attr.sched_flags &= libc::SCHED_FLAG_RESET_ON_FORK as u64;
     attr.sched_runtime = slice_ns;
     if unsafe { libc::syscall(libc::SYS_sched_setattr, tid, &attr, 0) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[expect(clippy::undocumented_unsafe_blocks)]
+pub fn set_idle_policy(tid: u32) -> io::Result<()> {
+    let param = libc::sched_param { sched_priority: 0 };
+    if unsafe { libc::sched_setscheduler(tid as i32, libc::SCHED_IDLE, &param) } != 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(())

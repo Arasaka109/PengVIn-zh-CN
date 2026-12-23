@@ -512,12 +512,15 @@ fn set_thread_group_affinity(
 }
 
 mod free_threads;
-pub use free_threads::{Awaited, await_thread, set_awaited};
+pub use free_threads::{Awaited, set_awaited};
 
 fn move_to_side(sides: Sides, call: &str, thread: *mut c_void, mask: usize) -> Option<GroupAffinity> {
     let mut had = GroupAffinity::default();
     if host::get_thread_group_affinity(thread, &mut had) == 0 {
         return None;
+    }
+    if free_threads::awaited(thread) {
+        host::prefer_latency(thread);
     }
     let free = free_threads::asked(mask);
     let side = if free { free_threads::side() } else { side_of(mask) };
@@ -688,14 +691,19 @@ mod host {
         } else {
             pengvin_gpu::topology::pin_title_thread(tid, cpus)
         };
-        if super::free_threads::awaited(thread) {
-            super::free_threads::await_thread(tid);
-        }
         if pinned.is_err() {
             set_last_error(super::ERROR_INVALID_PARAMETER);
             return false;
         }
         true
+    }
+
+    pub(super) fn prefer_latency(thread: *mut c_void) {
+        match pengvin_win32::thread::linux_tid(thread) {
+            Some(0) => pengvin_linux::thread::prefer_latency(),
+            Some(tid) => pengvin_linux::thread::prefer_latency_of(tid as u32),
+            None => {}
+        }
     }
 
     pub(super) fn set_thread_priority(thread: *mut c_void, priority: i32) -> i32 {

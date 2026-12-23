@@ -3,10 +3,31 @@
 
 /// The first tile id of PengVIn's apps; the title's own ids are text hashes far from these.
 pub(super) const FIRST_ID: u32 = 0x5056_4101;
+/// The most folders.
+pub(super) const MAX_FOLDERS: u32 = 8;
+/// The tile id of folder 0; the others' follow it.
+const FIRST_FOLDER: u32 = FIRST_ID - 0x10;
+/// The app id of the window that changes the home screen, which has no tile.
+pub(super) const EDIT_ID: u32 = FIRST_ID - 1;
 /// The tile id of one made ahead and not in use.
-pub(super) const SPARE_ID: u32 = FIRST_ID - 1;
+pub(super) const SPARE_ID: u32 = FIRST_ID - 2;
 /// The most apps PengVIn adds to the phone.
 pub(super) const MAX_APPS: usize = 64;
+
+/// The tile id of folder `number`.
+pub(super) fn folder_id(number: u32) -> u32 {
+    FIRST_FOLDER + number
+}
+
+/// The number of the folder whose tile id is `id`.
+pub(super) fn folder_number(id: u32) -> Option<u32> {
+    id.checked_sub(FIRST_FOLDER).filter(|&n| n < MAX_FOLDERS)
+}
+
+/// Whether app `id` is one of PengVIn's own windows, which show the home round them.
+pub(super) fn is_window(id: u32) -> bool {
+    id == EDIT_ID || folder_number(id).is_some()
+}
 
 /// The home's event kinds and parameters.
 pub(super) const FOCUS: u32 = 0x9847_50E7;
@@ -39,6 +60,10 @@ impl Pill {
 
     /// The same for an app that cannot be opened now: the title's own words for that.
     pub(super) const LOCKED: Self = Self([0x29A9_13F4, 0xFF45_52BE, 1, 0]);
+
+    pub(super) fn label(self) -> u32 {
+        self.0[0]
+    }
 }
 
 /// One of PengVIn's apps holding the focus, and the pill the title had before it.
@@ -76,11 +101,11 @@ pub(super) struct Reaction {
     pub settle: Option<Loan>,
 }
 
-/// One of the title's apps, opened from a tile of PengVIn's that stands for it: the script gets the
-/// two events a tile of its own would have made.
+/// One of the title's apps, opened from a tile of PengVIn's: that stands for it, and the script
+/// gets the two events a tile of its own would have made.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Loan {
-    /// The id of the tile.
+    /// The id of the tile: a folder's, or that of an app that stands for the title's.
     pub tile: u32,
     /// The title's app.
     pub app: u32,
@@ -187,6 +212,7 @@ pub(super) struct Phone {
     apps: Vec<App>,
     /// The id of the next app: one that is gone never comes back as another.
     next: u32,
+    folders: [App; MAX_FOLDERS as usize],
     /// The tile that has the focus changed and the pill does not show it yet.
     changed: bool,
     /// The tile that has the focus, by its slot and id.
@@ -206,6 +232,12 @@ impl Phone {
             fill_open: false,
             apps: Vec::new(),
             next: FIRST_ID,
+            folders: std::array::from_fn(|number| App {
+                id: folder_id(number as u32),
+                label: 0,
+                locked: false,
+                added: false,
+            }),
             changed: false,
             at: None,
             lent: None,
@@ -214,6 +246,11 @@ impl Phone {
             accept: None,
             back: None,
         }
+    }
+
+    /// Every tile of PengVIn's.
+    fn tiles(&self) -> impl Iterator<Item = &App> {
+        self.apps.iter().chain(&self.folders)
     }
 
     /// A new app with text `label`; none past [`MAX_APPS`].
@@ -240,9 +277,10 @@ impl Phone {
         }
     }
 
-    /// App `id` has the text `label` from now on, and is `locked` or not.
+    /// Tile `id` has the text `label` from now on, and is `locked` or not.
     pub(super) fn change(&mut self, id: u32, label: u32, locked: bool) {
-        let Some(app) = self.apps.iter_mut().find(|a| a.id == id) else {
+        let mut tiles = self.apps.iter_mut().chain(&mut self.folders);
+        let Some(app) = tiles.find(|a| a.id == id) else {
             return;
         };
         (app.label, app.locked) = (label, locked);
@@ -258,7 +296,7 @@ impl Phone {
     }
 
     pub(super) fn app(&self, id: u32) -> Option<App> {
-        self.apps.iter().copied().find(|a| a.id == id)
+        self.tiles().copied().find(|a| a.id == id)
     }
 
     /// The home object came up at `home`. A different home has none of the apps on its grid.
@@ -302,7 +340,7 @@ impl Phone {
     /// The grid shows the tiles `ids`; `anew` when its view was built again, which then says where
     /// the focus is: it was to land on the tile at that place. The pill stays as it is until then.
     pub(super) fn shows(&mut self, ids: &[u32], anew: Option<usize>) {
-        for app in &mut self.apps {
+        for app in self.apps.iter_mut().chain(&mut self.folders) {
             app.added = ids.contains(&app.id);
         }
         let Some(land) = anew else { return };
@@ -350,21 +388,25 @@ impl Phone {
         self.focus.filter(|_| changed).map(|f| f.shown)
     }
 
-    /// The player opens the title's app `app` from tile `tile` of PengVIn's; false when that has not
-    /// the focus.
-    pub(super) fn lend(&mut self, app: u32, tile: u32) -> bool {
-        // After an app of the title's it can have the focus with the pill not its own yet.
-        let on = self.at.filter(|&(_, id)| id == tile);
-        let Some((slot, _)) = on.filter(|_| self.lent.is_none()) else {
-            return false;
+    /// The player opens the title's app `app` from tile `tile` of PengVIn's, else from the folder
+    /// that has the focus; false when that tile has none.
+    pub(super) fn lend(&mut self, app: u32, tile: Option<u32>) -> bool {
+        let from = match tile {
+            // After an app of the title's it can have the focus with the pill not its own yet.
+            Some(tile) => self.at.filter(|&(_, id)| id == tile),
+            None => self.focus.map(|f| (f.slot, f.app)),
         };
-        self.lent = Some(Lent {
-            loan: Loan { tile, app, slot },
-            step: Step::Focus,
-            shown: false,
-            reads: 0,
-        });
-        true
+        let from = from.filter(|&(_, id)| tile.is_some() || folder_number(id).is_some());
+        if let Some((slot, tile)) = from.filter(|_| self.lent.is_none()) {
+            self.lent = Some(Lent {
+                loan: Loan { tile, app, slot },
+                step: Step::Focus,
+                shown: false,
+                reads: 0,
+            });
+            return true;
+        }
+        false
     }
 
     /// Whether one of the title's apps is open from a tile of PengVIn's, or about to be.
@@ -385,6 +427,7 @@ impl Phone {
         lent.shown = false;
         let mut made = None;
         match &mut lent.step {
+            // The home waits for the folder's window to go.
             Step::Focus | Step::Launch if !inputs => {}
             Step::Focus | Step::Launch => {
                 lent.reads += 1;
@@ -476,7 +519,7 @@ impl Phone {
 
     /// The tile `id` of ours at `slot` taking the focus, if it is on the grid.
     fn take(&self, slot: u32, id: u32) -> Option<Take> {
-        let app = self.apps.iter().find(|a| a.added && a.id == id)?;
+        let app = self.tiles().find(|a| a.added && a.id == id)?;
         Some(Take {
             app: app.id,
             slot,
@@ -550,7 +593,7 @@ impl Phone {
             let ours = self
                 .focus
                 .filter(|_| self.first.is_none())
-                .and_then(|f| self.apps.iter().find(|a| a.added && a.id == f.app));
+                .and_then(|f| self.tiles().find(|a| a.added && a.id == f.app));
             let Some(app) = ours.map(|a| a.id) else {
                 self.accept = None;
                 // The script would open what had the focus before the grid was built anew, or before
@@ -656,7 +699,7 @@ impl Phone {
         self.at = None;
         self.lent = None;
         self.first = None;
-        for app in &mut self.apps {
+        for app in self.apps.iter_mut().chain(&mut self.folders) {
             app.added = false;
         }
     }
@@ -668,8 +711,7 @@ mod tests {
 
     const HOME: u64 = 0x1000_0008;
     const LABEL: u32 = 0x5065_0000;
-    const OTHER: u32 = 0x5065_00FF;
-    const OTHER_ID: u32 = FIRST_ID + 1;
+    const FOLDER: u32 = 0x5065_00FF;
     fn ev(kind: u32, index: u32, param: u32) -> Event {
         Event { kind, index, param }
     }
@@ -880,7 +922,7 @@ mod tests {
 
     #[test]
     fn an_app_that_is_locked_or_gone_says_so_where_it_has_the_focus() {
-        let mut phone = with_two(FIRST_ID);
+        let mut phone = with_folder(FIRST_ID);
         phone.change(FIRST_ID, LABEL, true);
         assert_eq!(phone.queue_empty(), Some(Pill::LOCKED));
         let tap = ev(SELECT, 14, LAUNCH);
@@ -893,6 +935,25 @@ mod tests {
         let r = phone.event(0x70, ev(FOCUS, 14, FIRST_ID), true, false);
         assert_eq!(r.take, None);
         assert!(r.restore.is_some());
+    }
+
+    #[test]
+    fn a_title_s_app_opens_from_an_app_that_stands_for_it() {
+        let loan = Loan {
+            tile: FIRST_ID,
+            ..LOAN
+        };
+        let mut phone = with_folder(FIRST_ID);
+        assert!(!phone.lend(STOCK, Some(loan.tile + 1)), "not the tile");
+        assert!(phone.lend(STOCK, Some(loan.tile)));
+        assert!(matches!(phone.make(true), Some(Made::Focus(l, Some(_))) if l == loan));
+        assert!(phone.popped());
+        assert_eq!(phone.make(true), Some(Made::Launch));
+        assert!(phone.popped());
+        // Back on the home, a tap comes before the tile has the focus again: it opens it once more.
+        let r = phone.event(0x70, ev(SELECT, 14, LAUNCH), true, false);
+        assert_eq!((r.launched, r.settle), (Some(loan.tile), Some(loan)));
+        assert!(phone.lend(STOCK, Some(loan.tile)));
     }
 
     #[test]
@@ -923,36 +984,36 @@ mod tests {
     }
 
     #[test]
-    fn a_new_name_of_an_app_shows_at_once_where_it_has_the_focus() {
-        const NEW: u32 = OTHER + 1;
-        for (id, want) in [(OTHER_ID, Some(Pill::of(NEW))), (FIRST_ID, None)] {
-            let mut phone = with_two(id);
+    fn a_new_name_of_a_folder_shows_at_once_where_it_has_the_focus() {
+        const NEW: u32 = FOLDER + 1;
+        for (id, want) in [(folder_id(2), Some(Pill::of(NEW))), (FIRST_ID, None)] {
+            let mut phone = with_folder(id);
             assert_eq!(phone.queue_empty(), None, "{id:#x}: no new name");
-            phone.change(OTHER_ID, NEW, false);
+            phone.change(folder_id(2), NEW, false);
             assert_eq!(phone.queue_empty(), want, "{id:#x}");
             assert_eq!(phone.queue_empty(), None, "{id:#x}: once");
-            let shown = focused(&mut phone, OTHER_ID, 15).shown;
+            let shown = focused(&mut phone, folder_id(2), 15).shown;
             assert_eq!(shown, Pill::of(NEW), "{id:#x}: when it has the focus again");
         }
     }
 
-    /// A phone with two apps on the grid, of which `focus` has the focus.
-    fn with_two(focus: u32) -> Phone {
+    /// A phone with one app and folder 2 on the grid, whose tile `focus` has the focus.
+    fn with_folder(focus: u32) -> Phone {
         let mut phone = Phone::new();
         phone.add(LABEL);
-        phone.add(OTHER);
+        phone.change(folder_id(2), FOLDER, false);
         phone.registered(HOME);
-        phone.shows(&[FIRST_ID, OTHER_ID], None);
+        phone.shows(&[FIRST_ID, folder_id(2)], None);
         focused(&mut phone, focus, 14);
         phone
     }
 
     #[test]
     fn a_grid_built_anew_keeps_the_pill_until_the_focus_lands() {
-        for (anew, to) in [(None, FIRST_ID), (Some(0), OTHER_ID), (Some(1), STOCK)] {
-            let mut phone = with_two(FIRST_ID);
+        for (anew, to) in [(None, FIRST_ID), (Some(0), folder_id(2)), (Some(1), STOCK)] {
+            let mut phone = with_folder(FIRST_ID);
             let focus = phone.focus();
-            phone.shows(&[OTHER_ID, STOCK], anew);
+            phone.shows(&[folder_id(2), STOCK], anew);
             assert_eq!((phone.focus(), phone.selected()), (focus, Some(to)));
             assert_eq!(phone.lands(), anew.is_some(), "{anew:?}");
             assert!(!phone.app(FIRST_ID).unwrap().added, "{anew:?}");
@@ -961,17 +1022,17 @@ mod tests {
 
     const STOCK: u32 = 0xDE4C_1007;
     const LOAN: Loan = Loan {
-        tile: OTHER_ID,
+        tile: FIRST_FOLDER + 2,
         app: STOCK,
         slot: 14,
     };
 
-    /// A phone that opened the title's app `STOCK` from its second app.
+    /// A phone that opened the title's app `STOCK` from folder 2.
     fn lent() -> Phone {
-        let mut phone = with_two(LOAN.tile);
+        let mut phone = with_folder(LOAN.tile);
         let focus = phone.focus();
-        assert!(phone.lend(STOCK, LOAN.tile));
-        assert!(!phone.lend(STOCK, LOAN.tile), "one at a time");
+        assert!(phone.lend(STOCK, None));
+        assert!(!phone.lend(STOCK, None), "one at a time");
         assert_eq!(phone.make(false), None, "the home takes no input yet");
         assert!(!phone.popped(), "nothing of ours was read");
         assert_eq!(phone.make(true), Some(Made::Focus(LOAN, focus)));
@@ -988,12 +1049,12 @@ mod tests {
     }
 
     #[test]
-    fn a_title_s_app_opens_from_a_tile_which_then_has_the_focus_again() {
+    fn a_title_s_app_opens_from_a_folder_which_then_has_the_focus_again() {
         let back = |opened| {
             let take = Some(Take {
                 app: LOAN.tile,
                 slot: 14,
-                pill: Pill::of(OTHER),
+                pill: Pill::of(FOLDER),
             });
             Some(Made::Over {
                 loan: LOAN,
@@ -1014,14 +1075,14 @@ mod tests {
             .collect();
         assert_eq!(Some(made[0]), back(false), "the script opened nothing");
 
-        let mut phone = with_two(FIRST_ID);
-        assert!(!phone.lend(STOCK, LOAN.tile), "another has the focus");
+        let mut phone = with_folder(FIRST_ID);
+        assert!(!phone.lend(STOCK, None), "no folder has the focus");
     }
 
     #[test]
     fn a_script_that_never_pops_is_not_fed_for_ever() {
-        let mut phone = with_two(LOAN.tile);
-        phone.lend(STOCK, LOAN.tile);
+        let mut phone = with_folder(LOAN.tile);
+        phone.lend(STOCK, None);
         let last = (0..=MOST_READS).map(|_| phone.make(true)).last();
         assert_eq!(
             last,
@@ -1036,12 +1097,12 @@ mod tests {
     }
 
     #[test]
-    fn events_while_a_title_s_app_is_open_from_a_tile() {
-        // The event; whether the loan ends, the tile opens and the tile takes the focus.
+    fn events_while_a_title_s_app_is_open_from_a_folder() {
+        // The event; whether the loan ends, the folder opens and the folder takes the focus.
         let cases = [
             ("a tap", ev(SELECT, 3, LAUNCH), true, true, false),
             (
-                "the tile as the app",
+                "the folder as the app",
                 ev(FOCUS, 14, STOCK),
                 true,
                 false,
@@ -1068,11 +1129,22 @@ mod tests {
     }
 
     #[test]
-    fn an_app_that_is_not_on_the_grid_takes_no_focus() {
-        let mut phone = with_two(FIRST_ID);
-        phone.shows(&[FIRST_ID], None);
-        let r = phone.event(0x50, ev(FOCUS, 15, OTHER_ID), true, false);
-        assert_eq!(r.take, None);
+    fn a_folder_s_tile_opens_like_an_app_s() {
+        let mut phone = Phone::new();
+        phone.change(folder_id(1), FOLDER, false);
+        phone.registered(HOME);
+        let id = folder_id(1);
+        let before = phone.event(0x50, ev(FOCUS, 15, id), true, false);
+        assert_eq!(before.take, None, "it is not on the grid");
+        phone.shows(&[id], None);
+        let focus = focused(&mut phone, id, 15);
+        assert_eq!(focus.shown.label(), FOLDER);
+        let tap = phone.event(0x90, ev(SELECT, 15, LAUNCH), true, false);
+        assert_eq!(tap.launched, Some(id));
+        assert_eq!(folder_number(id), Some(1));
+        for other in [EDIT_ID, SPARE_ID, FIRST_ID, STOCK] {
+            assert_eq!(folder_number(other), None, "{other:#x}");
+        }
     }
 
     #[test]
@@ -1081,7 +1153,7 @@ mod tests {
         for (lands, waits) in [(false, FOCUS_WAITS), (true, LANDED_WAITS)] {
             let slot = u32::from(lands);
             let built = |on_ours: bool| {
-                let mut phone = with_two(OTHER_ID);
+                let mut phone = with_folder(folder_id(2));
                 let ids = match on_ours == lands {
                     true => [STOCK, FIRST_ID],
                     false => [FIRST_ID, STOCK],
@@ -1098,7 +1170,7 @@ mod tests {
                 }
                 phone
             };
-            let before = with_two(OTHER_ID).focus();
+            let before = with_folder(folder_id(2)).focus();
             let first = |restore| {
                 Some(Made::First {
                     slot,
@@ -1122,12 +1194,12 @@ mod tests {
             assert!(!ours.popped());
             let take = ours.missed(true).expect("it has the focus");
             assert_eq!((take.slot, take.app), (slot, FIRST_ID));
-            let now = Pill::of(OTHER);
+            let now = Pill::of(FOLDER);
             assert_eq!(ours.focused(take, now).kept, before.unwrap().kept);
             assert_eq!(ours.missed(true), None);
 
             // The script never asks what it is.
-            let mut lost = with_two(FIRST_ID);
+            let mut lost = with_folder(FIRST_ID);
             lost.shows(&[STOCK, STOCK], Some(1));
             let made = (0..FOCUS_WAITS + MOST_READS + 2).filter_map(|_| lost.make(true));
             let restored = made.filter(|m| {
@@ -1142,7 +1214,7 @@ mod tests {
             assert_eq!(restored.count(), 1);
             assert!(!lost.lands());
 
-            let mut told = with_two(FIRST_ID);
+            let mut told = with_folder(FIRST_ID);
             told.shows(&[STOCK, FIRST_ID], Some(0));
             told.event(0x90, ev(FOCUS, 1, FIRST_ID), true, false);
             assert!((0..2 * FOCUS_WAITS).all(|_| told.make(true).is_none()));
@@ -1151,10 +1223,10 @@ mod tests {
 
     #[test]
     fn a_focus_told_before_the_home_takes_input_is_taken_then() {
-        let other = OTHER_ID;
+        let folder = folder_id(2);
         let cases = [
-            ("the last one told", None, Some(other)),
-            ("lost again", Some(ev(FOCUS_LOST, 14, other)), None),
+            ("the last one told", None, Some(folder)),
+            ("lost again", Some(ev(FOCUS_LOST, 14, folder)), None),
             (
                 "one of the title's after it",
                 Some(ev(FOCUS, 1, STOCK)),
@@ -1163,8 +1235,8 @@ mod tests {
             ("the phone put away", Some(ev(SELECT, 14, EXIT)), None),
         ];
         for (name, then, want) in cases {
-            let mut phone = with_two(FIRST_ID);
-            phone.event(0x90, ev(FOCUS, 14, other), false, false);
+            let mut phone = with_folder(FIRST_ID);
+            phone.event(0x90, ev(FOCUS, 14, folder), false, false);
             if let Some(event) = then {
                 phone.event(0x90, event, false, false);
             }
@@ -1176,8 +1248,8 @@ mod tests {
     #[test]
     fn the_script_pops_the_event_it_read_last() {
         for inputs in [true, false] {
-            let mut phone = with_two(LOAN.tile);
-            phone.lend(STOCK, LOAN.tile);
+            let mut phone = with_folder(LOAN.tile);
+            phone.lend(STOCK, None);
             phone.make(true);
             phone.event(0x90, ev(0x77, 0, 0), inputs, false);
             assert!(!phone.popped(), "{inputs}: the title's own");

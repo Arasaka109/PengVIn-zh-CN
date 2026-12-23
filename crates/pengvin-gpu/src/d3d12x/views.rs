@@ -186,11 +186,11 @@ fn prepare_view_descriptor(
             key,
             vk_format,
             samples,
-            [native.width, native.height],
+            [native.width, native.height, native.depth],
         )
     } else {
         vk.descriptors
-            .sampled_image_slot(image_view, key, vk_format, samples, [native.width, native.height])
+            .sampled_image_slot(image_view, key, vk_format, samples, [native.width, native.height, native.depth])
     }?;
     let first = key.base_mip;
     let id = super::slot_map::image_id(native.image);

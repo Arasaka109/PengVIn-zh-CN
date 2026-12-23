@@ -19,6 +19,8 @@ const DUALSHOCK4: [u16; 2] = [0x05c4, 0x09cc];
 const EIGHTBITDO: u16 = 0x2dc8;
 const ULTIMATE2: [u16; 2] = [0x6011, 0x6012];
 
+pub const KEYCHRON: u16 = 0x3434;
+
 const HID_GROUP_STEAM: u16 = 0x0103;
 
 const BUS_USB: u16 = 0x0003;
@@ -39,6 +41,11 @@ pub const ABS_BYTES: usize = 0x40 / 8;
 pub const EV_BYTES: usize = 0x20 / 8;
 
 const ANCESTORS: usize = 8;
+
+fn is_device(event: &File) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    event.metadata().is_ok_and(|node| node.file_type().is_char_device())
+}
 
 const fn ev_ioc(dir: u64, nr: u64, size: usize) -> u64 {
     (dir << 30) | ((size as u64) << 16) | ((b'E' as u64) << 8) | nr
@@ -153,6 +160,10 @@ impl Found {
         self.hidraw
             .as_deref()
             .filter(|_| self.kind == Kind::SteamController2026 && self.driver == "hid-steam")
+    }
+
+    pub fn idle_joystick(&self) -> bool {
+        self.keyboard_joystick && self.vendor != KEYCHRON
     }
 
     pub fn is_usb(&self) -> bool {
@@ -954,7 +965,7 @@ const EVENT_BYTES: usize = 24;
 
 /// A pad's buttons and axes as last read: by ioctl, or from its event stream while an upload holds
 /// the pad's evdev lock (reading events does not take it).
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Input {
     keys: [u8; KEY_BYTES],
     /// Each axis the pad has, with its range.
@@ -977,6 +988,11 @@ impl Default for Input {
 }
 
 impl Input {
+    fn same_state(&self, other: &Input) -> bool {
+        self.keys == other.keys
+            && self.abs.iter().zip(&other.abs).all(|(a, b)| a.map(|info| info.value) == b.map(|info| info.value))
+    }
+
     fn event(&mut self, kind: u16, code: u16, value: i32) {
         match (kind, code) {
             (EV_SYN, SYN_REPORT) => {
@@ -1100,7 +1116,11 @@ pub struct Pad {
     rumbler: Option<Rumbler>,
     /// The buttons and axes `refresh` last read.
     input: Input,
+    unannounced: Option<u8>,
+    grabbable: bool,
 }
+
+const TAKEN_AFTER: u8 = 2;
 
 impl Pad {
     pub fn open(found: Found) -> io::Result<Pad> {
@@ -1114,6 +1134,7 @@ impl Pad {
             .filter(|_| found.kind.has_sony_outputs())
             .and_then(|node| OpenOptions::new().write(true).open(node).ok());
         let hid_rumble = open_hid_rumble(&found);
+        let grabbable = is_device(&event);
         Ok(Pad {
             found,
             event,
@@ -1128,6 +1149,8 @@ impl Pad {
             motors: None,
             rumbler: None,
             input: Input::default(),
+            unannounced: None,
+            grabbable,
         })
     }
 
@@ -1162,6 +1185,7 @@ impl Pad {
         // which udev rules for these pads commonly open to the user) carries the click in its reports.
         let raw_touchpad = if touchpad.is_none() { open_raw_touchpad(&found) } else { None };
         let hid_rumble = open_hid_rumble(&found);
+        let grabbable = is_device(&event);
         Ok(Pad {
             found,
             event,
@@ -1176,6 +1200,8 @@ impl Pad {
             motors: Some((0, 0)),
             rumbler: None,
             input: Input::default(),
+            unannounced: None,
+            grabbable,
         })
     }
 
@@ -1267,9 +1293,33 @@ impl Pad {
             let input = &mut self.input;
             return drain_events(&self.event, |kind, code, value| input.event(kind, code, value));
         }
-        // Events up to now are in the ioctl read; replaying them later would step back.
-        drain_events(&self.event, |_, _, _| {})?;
-        self.input.read(&self.event)
+        // The ioctls first: a virtual pad's bridge can answer them from the events waiting here, which it never
+        // sees once they are read. Those events, replayed in order, end at the pad's newest state.
+        let before = self.input.clone();
+        self.input.read(&self.event)?;
+        let mut announced = before.dropped;
+        let input = &mut self.input;
+        drain_events(&self.event, |kind, code, value| {
+            announced = true;
+            input.event(kind, code, value);
+        })?;
+        // Events were lost, so the rest were not followed.
+        if input.dropped {
+            input.read(&self.event)?;
+        }
+        let silent = self.grabbable && !announced && (self.taken() || !self.input.same_state(&before));
+        self.unannounced = match self.unannounced {
+            Some(reads) if silent => {
+                self.input = before;
+                Some(reads.saturating_add(1))
+            }
+            _ => Some(0),
+        };
+        Ok(())
+    }
+
+    pub fn taken(&self) -> bool {
+        self.unannounced >= Some(TAKEN_AFTER)
     }
 
     /// The pad's buttons as `refresh` last read them (`EVIOCGKEY`'s bitmap).
@@ -1771,7 +1821,11 @@ mod tests {
         gate_tx.send(()).unwrap();
         let shared = pad.rumbler.as_ref().unwrap().shared.clone();
         assert!(waited_for(&shared, WITHIN, |w| !w.uploading));
+        write_end.write_all(&events).unwrap();
         assert!(pad.refresh().is_err(), "with no upload under way, the pad is read by ioctl");
+        let mut left = 0;
+        drain_events(&pad.event, |_, _, _| left += 1).unwrap();
+        assert_eq!(left, 2, "the ioctls come before the events are read, which a virtual pad may answer them from");
     }
 
     #[test]

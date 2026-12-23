@@ -415,6 +415,7 @@ pub struct VkContext {
     compute_queue: VkQueueHandle,
     transfer_queue: VkQueueHandle,
     lanes: Vec<VkQueueHandle>,
+    kept_lane: Option<usize>,
     urgent_lane: Option<usize>,
     framegen_present: Option<VkQueueHandle>,
     framegen_acquire: Option<VkQueueHandle>,
@@ -1618,10 +1619,20 @@ impl VkContext {
         };
 
         let compute_lanes = crate::settings::settings().compute_lanes;
+        let framegen_present_wanted = super::framegen::wanted() || super::dlssg::wanted();
+        let queue_facts = QueueFacts::of(
+            driver_id,
+            props.vendor_id,
+            props.device_id,
+            &device_name,
+            arena_wanted,
+            compute_lanes,
+        );
         let queue_families = queue_families(physical_device, &inst);
         let mut queue_plan = plan_from_families(
             &queue_families,
-            QueueFacts::of(driver_id, arena_wanted, compute_lanes),
+            queue_facts,
+            framegen_present_wanted,
         )?;
         let framegen_acquire_family = queue_plan.spare.filter(|_| compute_lanes && super::framegen::wanted());
         if let Some(family) = framegen_acquire_family {
@@ -1711,10 +1722,14 @@ impl VkContext {
         let compute_queue = get_or_fetch_queue(queue_plan.compute.0, queue_plan.compute.1);
         let transfer_queue = get_or_fetch_queue(queue_plan.transfer.0, queue_plan.transfer.1);
         let lane_keys = lane_queues(&queue_plan);
-        let framegen_key = (super::framegen::wanted() || super::dlssg::wanted())
-            .then(|| urgent_lane_of(&lane_keys, queue_plan.graphics.0, queue_plan.compute.0))
-            .flatten()
-            .map(|l| lane_keys[l]);
+        let kept_lane = kept_lane_of(
+            &lane_keys,
+            queue_plan.graphics.0,
+            queue_plan.compute.0,
+            queue_facts.single_active_compute_queue,
+            framegen_present_wanted,
+        );
+        let framegen_key = framegen_present_wanted.then_some(kept_lane).flatten().map(|l| lane_keys[l]);
         let framegen_acquire = framegen_acquire_family.map(|family| get_or_fetch_queue(family, 0));
         let lanes: Vec<VkQueueHandle> = lane_keys
             .iter()
@@ -1723,7 +1738,7 @@ impl VkContext {
         let framegen_present = framegen_key.map(|(family, index)| get_or_fetch_queue(family, index));
         super::framegen::device_made(framegen_present.is_some());
         let sparse_queue = queue_plan.arena.map(|(family, index)| get_or_fetch_queue(family, index));
-        let urgent_lane = urgent_lane_of(&lane_keys, queue_plan.graphics.0, queue_plan.compute.0);
+        let urgent_lane = (!queue_facts.single_active_compute_queue).then_some(kept_lane).flatten();
 
         let cache_info = VkPipelineCacheCreateInfo {
             sType: VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
@@ -1873,6 +1888,7 @@ impl VkContext {
             compute_family = compute_queue.family(),
             transfer_family = transfer_queue.family(),
             compute_lanes = lanes.iter().filter(|q| q.family() == compute_queue.family() && q.family() != graphics_queue.family()).count(),
+            kept_lane = ?kept_lane,
             urgent_lane = ?urgent_lane,
             framegen_present = framegen_present.is_some(),
             framegen_acquire = ?framegen_acquire.as_ref().map(|q| (q.family(), q.index())),
@@ -1997,6 +2013,7 @@ impl VkContext {
             compute_queue,
             transfer_queue,
             lanes,
+            kept_lane,
             urgent_lane,
             framegen_present,
             framegen_acquire,
@@ -2047,7 +2064,7 @@ impl VkContext {
     }
 
     pub fn kept_lane(&self) -> Option<usize> {
-        self.urgent_lane
+        self.kept_lane
     }
 
     pub(crate) fn framegen_present_queue(&self) -> Option<&VkQueueHandle> {
@@ -2964,6 +2981,7 @@ fn queue_families(physical: VkPhysicalDevice, inst: &VkInstanceFns) -> Vec<VkQue
 fn plan_from_families(
     families: &[VkQueueFamilyProperties],
     facts: QueueFacts,
+    framegen_present_wanted: bool,
 ) -> Result<QueuePlan, VkError> {
     let gfx_family = families
         .iter()
@@ -2993,7 +3011,12 @@ fn plan_from_families(
     let graphics = (gfx_family, 0);
     let compute = match dedicated_compute {
         Some(f) => {
-            family_counts.push((f as u32, families[f].queueCount.min(MAX_FAMILY_QUEUES)));
+            let cap = if facts.single_active_compute_queue {
+                if framegen_present_wanted { 2 } else { 1 }
+            } else {
+                MAX_FAMILY_QUEUES
+            };
+            family_counts.push((f as u32, families[f].queueCount.min(cap)));
             (f as u32, 0)
         }
         None => graphics,
@@ -3049,10 +3072,23 @@ fn lane_queues(plan: &QueuePlan) -> Vec<(u32, u32)> {
 pub const URGENT_QUEUE_INDEX: u32 = 3;
 pub const URGENT_MIN_COMPUTE_QUEUES: usize = URGENT_QUEUE_INDEX as usize + 1;
 
-fn urgent_lane_of(lanes: &[(u32, u32)], graphics_family: u32, compute_family: u32) -> Option<usize> {
-    if compute_family == graphics_family
-        || lanes.iter().filter(|&&(f, _)| f == compute_family).count() < URGENT_MIN_COMPUTE_QUEUES
-    {
+fn kept_lane_of(
+    lanes: &[(u32, u32)],
+    graphics_family: u32,
+    compute_family: u32,
+    single_active_compute_queue: bool,
+    framegen_present_wanted: bool,
+) -> Option<usize> {
+    if compute_family == graphics_family {
+        return None;
+    }
+    let count = lanes.iter().filter(|&&(f, _)| f == compute_family).count();
+    if single_active_compute_queue {
+        return (framegen_present_wanted && count >= 2)
+            .then(|| lanes.iter().position(|&q| q == (compute_family, 1)))
+            .flatten();
+    }
+    if count < URGENT_MIN_COMPUTE_QUEUES {
         return None;
     }
     lanes.iter().position(|&q| q == (compute_family, URGENT_QUEUE_INDEX))
@@ -3487,6 +3523,64 @@ mod lane_plan_tests {
         assert!(lane_4.try_lock().is_ok());
         drop(_held);
         assert_eq!(made, 2);
+    }
+
+    #[test]
+    fn single_active_compute_queue_caps_compute_family_and_keeps_only_framegen_present() {
+        use super::{
+            QueueFacts, VK_QUEUE_COMPUTE_BIT, VK_QUEUE_GRAPHICS_BIT, VK_QUEUE_TRANSFER_BIT,
+            VkExtent3D, VkQueueFamilyProperties, kept_lane_of, plan_from_families,
+        };
+
+        let unit = VkExtent3D { width: 1, height: 1, depth: 1 };
+        let fam = |flags, count| VkQueueFamilyProperties {
+            queueFlags: flags,
+            queueCount: count,
+            timestampValidBits: 64,
+            minImageTransferGranularity: unit,
+        };
+        let families = [
+            fam(VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT, 1),
+            fam(VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT, 4),
+            fam(VK_QUEUE_TRANSFER_BIT, 2),
+        ];
+
+        let cases = [
+            ("normal without fg", false, false, 4, Some(4), Some(4)),
+            ("normal with fg", false, true, 4, Some(4), Some(4)),
+            ("single-active without fg", true, false, 1, None, None),
+            ("single-active with fg", true, true, 2, Some(2), None),
+        ];
+        for (label, single_active, fg_wanted, want_comp, want_kept, want_urgent) in cases {
+            let facts = QueueFacts {
+                extra_groups_costly: false,
+                single_active_compute_queue: single_active,
+                provider_takes_a_queue: false,
+            };
+            let qp = plan_from_families(&families, facts, fg_wanted).unwrap();
+            let lanes = lane_queues(&qp);
+            let comp_count = lanes.iter().filter(|&&(f, _)| f == qp.compute.0).count();
+            let kept = kept_lane_of(&lanes, qp.graphics.0, qp.compute.0, single_active, fg_wanted);
+            let urgent = (!single_active).then_some(kept).flatten();
+            assert_eq!(comp_count, want_comp, "{label}: compute queue count");
+            assert_eq!(kept, want_kept, "{label}: kept lane");
+            assert_eq!(urgent, want_urgent, "{label}: urgent lane");
+            if let Some(k) = kept {
+                assert_eq!(lanes[k].0, qp.compute.0, "{label}: kept lane on compute family");
+                assert_ne!(lanes[k], qp.compute, "{label}: kept lane distinct from active compute queue");
+            }
+        }
+
+        // Physical device with only 1 compute queue never assigns a colliding kept lane.
+        let one_compute = [families[0], fam(VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT, 1), families[2]];
+        let facts = QueueFacts {
+            extra_groups_costly: false,
+            single_active_compute_queue: true,
+            provider_takes_a_queue: false,
+        };
+        let qp = plan_from_families(&one_compute, facts, true).unwrap();
+        let lanes = lane_queues(&qp);
+        assert_eq!(kept_lane_of(&lanes, qp.graphics.0, qp.compute.0, true, true), None);
     }
 }
 

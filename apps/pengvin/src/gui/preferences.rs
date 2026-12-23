@@ -27,6 +27,7 @@ struct Stored {
     lab_gpu: Option<String>,
     /// The graphics card warning last dismissed: a different one shows again.
     card_dismissed: Option<String>,
+    priority_dismissed: bool,
     /// Falling snow over the Christmas theme.
     snow: bool,
     /// The title's splash screen in the Christmas look while the launcher has it.
@@ -51,6 +52,7 @@ impl Default for Stored {
             clean_builds: false,
             card_dismissed: None,
             lab_gpu: None,
+            priority_dismissed: false,
             snow: true,
             christmas_splash: true,
             christmas_year: 0,
@@ -145,6 +147,14 @@ impl Preferences {
 
     pub fn dismiss_card(&mut self, warning: &str) -> Result<(), Failure> {
         self.update(|stored| stored.card_dismissed = Some(warning.to_owned()))
+    }
+
+    pub fn priority_dismissed(&self) -> bool {
+        self.stored.priority_dismissed
+    }
+
+    pub fn dismiss_priority(&mut self) -> Result<(), Failure> {
+        self.update(|stored| stored.priority_dismissed = true)
     }
 
     pub fn notify_updates(&self) -> bool {

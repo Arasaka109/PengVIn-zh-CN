@@ -120,7 +120,7 @@ unsafe fn listing(app: &PhoneApp) -> Option<Listing> {
     let face = match (app.title_icon, icon) {
         (0, None) => Face::Stock,
         (0, Some(icon)) => Face::Own(icon),
-        (key, _) => Face::Title(key),
+        (key, icon) => Face::Title(key, icon),
     };
     let does = match app.title_app {
         0 if app.flags & PhoneApp::OVERLAY != 0 => Does::Overlays,
@@ -220,7 +220,8 @@ unsafe extern "C" fn tiles(_: usize, out: *mut PhoneTile, stride: u32, cap: u32)
     let room = if out.is_null() { 0 } else { cap as usize };
     for (at, tile) in listed.iter().take(room).enumerate() {
         let flags = [
-            (tile.kind == Kind::App, PhoneTile::MOD),
+            (tile.kind != Kind::Title, PhoneTile::MOD),
+            (tile.kind == Kind::Folder, PhoneTile::FOLDER),
             (!tile.enabled, PhoneTile::LOCKED),
             (tile.mark, PhoneTile::MARK),
             (tile.shown, PhoneTile::SHOWN),
@@ -232,7 +233,7 @@ unsafe extern "C" fn tiles(_: usize, out: *mut PhoneTile, stride: u32, cap: u32)
             id: tile.id,
             flags: flags.iter().filter(|(on, _)| *on).fold(0, |all, (_, flag)| all | flag),
             label: tile.label,
-            reserved: 0,
+            folder: tile.folder.unwrap_or(0),
             icon: tile.icon,
             name,
         };

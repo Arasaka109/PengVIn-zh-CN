@@ -74,6 +74,8 @@ zlib-rs = { version = "0.6.8", default-features = false, features = ["std"] }
 # files with cc (no network, no processes).
 libdeflater = "=1.26.1"
 flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
+# BC1, BC2, BC3 and BC7 blocks to pixels (MIT), no dependencies.
+bcdec_rs = "0.2.1"
 # BCPack, AVX2 with a scalar fallback (MIT OR Apache-2.0). Its output must stay the decoder's own.
 fast-bcpack = "=0.2.0"
 # The splash logo; text and raster images off, it is paths only.

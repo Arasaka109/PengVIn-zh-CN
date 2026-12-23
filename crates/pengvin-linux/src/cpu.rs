@@ -485,6 +485,21 @@ pub fn unpin_current() -> std::io::Result<()> {
     pin_current(&host().1.all())
 }
 
+const COUNTS_GROUP_THREADS: (u32, u32) = (7, 3);
+const GROUP_WEIGHT: u32 = 100;
+
+fn weight_on(kernel: (u32, u32), cores: usize) -> Option<u32> {
+    (kernel < COUNTS_GROUP_THREADS).then(|| GROUP_WEIGHT * cores.clamp(1, 8) as u32)
+}
+
+pub fn title_weight() -> Option<u32> {
+    let (topology, placement) = host();
+    weight_on(
+        crate::sys::kernel_version()?,
+        topology.cores_in(&placement.all()),
+    )
+}
+
 pub fn host() -> &'static (Topology, Placement) {
     static HOST: std::sync::OnceLock<(Topology, Placement)> = std::sync::OnceLock::new();
     HOST.get_or_init(|| {

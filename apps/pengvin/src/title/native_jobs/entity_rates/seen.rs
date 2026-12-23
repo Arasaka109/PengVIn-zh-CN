@@ -4,7 +4,6 @@ use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
 use std::cell::RefCell;
 use std::sync::OnceLock;
 
-const LIST: usize = 0x940_bff0;
 const LIST_END: usize = 0x957_f170;
 const NEW_END: usize = 0x76b_8fa8;
 const STARTS: usize = 0x957_f178;
@@ -63,7 +62,7 @@ unsafe fn listed<'a>(base: usize) -> Option<&'a mut [Seen]> {
         if end == 0 {
             end = ((base + LIST_END) as *const usize).read();
         }
-        let first = base + LIST;
+        let first = pengvin_game::scene_pool::queue(base);
         let count = end.wrapping_sub(first) / size_of::<Seen>();
         (2..=MANY)
             .contains(&count)

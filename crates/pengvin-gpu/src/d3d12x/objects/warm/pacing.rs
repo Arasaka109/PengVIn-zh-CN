@@ -130,6 +130,7 @@ pub(in crate::d3d12x) fn keep_binary(save: impl FnOnce() + Send + 'static) {
     static WRITER: LazyLock<mpsc::SyncSender<Save>> = LazyLock::new(|| {
         let (tx, rx) = mpsc::sync_channel::<Save>(64);
         let _ = pengvin_linux::thread::spawn(pengvin_linux::thread::Class::Background, "shader-save", 0, move || {
+            let _ = pengvin_linux::thread::fall_behind();
             for work in rx {
                 work();
             }

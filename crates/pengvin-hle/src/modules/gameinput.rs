@@ -3225,9 +3225,11 @@ mod x11_host {
             });
             let seated: [bool; PADS] =
                 std::array::from_fn(|slot| pad_active && self.pad_slots[slot].is_some());
+            for (slot, vendor) in vendors.into_iter().enumerate() {
+                pengvin_runtime::mods::set_pad_vendor(slot, vendor);
+            }
             if mods_active {
-                for (slot, vendor) in vendors.into_iter().enumerate() {
-                    pengvin_runtime::mods::set_pad_vendor(slot, vendor);
+                for slot in 0..PADS {
                     let held = self.pad_slots[slot]
                         .filter(|_| seated[slot])
                         .and_then(|seat| extras.iter().find(|(id, _)| *id == seat))

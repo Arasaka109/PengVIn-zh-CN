@@ -17,9 +17,11 @@ use super::font::{self, Font};
 use super::paint::{Canvas, Colour};
 
 const MAX_CLIPS: usize = 64;
-const MAX_CANVAS_DIM: u32 = 2048;
+/// Holds a canvas the size of the widest output, 7680x2160.
+const MAX_CANVAS_DIM: u32 = 8192;
 const MAX_CANVASES: usize = 64;
-const MAX_CANVAS_BYTES: usize = 64 << 20;
+/// Of all canvases together: 18 of 2560x1440, or 8 of 3840x2160.
+const MAX_CANVAS_BYTES: usize = 256 << 20;
 const MAX_IMAGE_CACHE_BYTES: usize = 256 << 20;
 const MAX_TEXT_SCALE: f32 = 16.0;
 const MAX_MESH_VERTICES: usize = 65_536;
@@ -2511,11 +2513,23 @@ mod tests {
     }
 
     #[test]
+    fn canvases_fit_every_output_until_their_room_is_used() {
+        for (output, fit) in [((1280, 720), 64), ((2560, 1440), 18), ((3840, 2160), 8), ((7680, 2160), 4)] {
+            let mut images = ModCanvas::default();
+            let mut ids: Vec<u32> = (0..fit).map(|_| images.create_canvas(output.0, output.1)).collect();
+            assert!(ids.iter().all(|&id| id != 0), "{output:?}: {fit} fit");
+            assert_eq!(images.create_canvas(output.0, output.1), 0, "{output:?}: no room for one more");
+            images.destroy_canvas(ids.pop().unwrap());
+            assert_ne!(images.create_canvas(output.0, output.1), 0, "{output:?}: room given back");
+        }
+    }
+
+    #[test]
     fn streaming_canvases_validate_bounds_strides_and_isolate_mid_frame_updates() {
         let output = (16, 16);
         let mut images = ModCanvas::default();
         let panel = images.render(output, |d| unsafe {
-            for (bad_w, bad_h) in [(0, 4), (4, 0), (2049, 1), (1, 2049)] {
+            for (bad_w, bad_h) in [(0, 4), (4, 0), (MAX_CANVAS_DIM + 1, 1), (1, MAX_CANVAS_DIM + 1)] {
                 assert_eq!((d.canvas_create)(d.ctx, bad_w, bad_h), 0);
             }
 

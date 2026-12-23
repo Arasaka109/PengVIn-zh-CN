@@ -35,8 +35,8 @@ pub fn serve(fns: Fns) {
     if FNS.set(fns).is_ok() {
         tracing::info!("frame generation: AMD's FidelityFX frame generation DLL serves PengVIn's swapchain");
     }
-    if let Some(why) = served_late(DEVICE_KEPT.get().copied()) {
-        tracing::error!(why, "frame generation: served on a device that kept no queue for AMD's presents, frames are not generated");
+    if let Some(why) = served_late(device_kept()) {
+        tracing::info!(why, "frame generation: the device kept no queue for AMD's presents, PengVIn's presenter shows the frames");
     }
 }
 
@@ -46,8 +46,13 @@ pub(crate) fn device_made(kept: bool) {
     let _ = DEVICE_KEPT.set(kept);
 }
 
+/// Whether the device has a queue for AMD's presents, once it is made.
+pub(crate) fn device_kept() -> Option<bool> {
+    DEVICE_KEPT.get().copied()
+}
+
 fn served_late(device_kept: Option<bool>) -> Option<&'static str> {
-    (device_kept == Some(false)).then_some("the device was made before frame generation was asked for, or has no compute queue 3")
+    (device_kept == Some(false)).then_some("the device was made before frame generation was asked for, or has no spare compute queue")
 }
 
 static KEPT: AtomicBool = AtomicBool::new(false);
@@ -138,7 +143,7 @@ pub fn can_stand() -> bool {
     !super::dlssg::wanted()
         && KEPT.load(Ordering::Acquire)
         && FNS.get().is_some()
-        && DEVICE_KEPT.get() == Some(&true)
+        && device_kept() == Some(true)
         && !GAVE_UP.load(Ordering::Acquire)
         && crate::settings::settings().fsr_presenter != crate::settings::FsrPresenter::PacedOnly
 }

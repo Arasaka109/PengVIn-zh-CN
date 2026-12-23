@@ -64,6 +64,9 @@ pub(super) unsafe fn install(
         body::install(fast_simulation)?;
         unsafe { batches::install(base) }?;
         unsafe { claims::install(base) }?;
+        if fast_simulation {
+            unsafe { entity_rates::install(base) }?;
+        }
         unsafe { idle_locks::install(base) }?;
         unsafe { waiters::install(base) }?;
         draws::install()?;
@@ -71,9 +74,6 @@ pub(super) unsafe fn install(
         instance_indices::install();
         coronas::install()?;
         light_volumes::install()?;
-        if fast_simulation {
-            unsafe { entity_rates::install(base) }?;
-        }
     }
     if !is_x86_feature_detected!("avx2") {
         return Ok(());

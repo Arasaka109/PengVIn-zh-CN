@@ -122,7 +122,7 @@ static PLACED: &[Setting] = &[
     choice(SID_MINIMAP_ZOOM, (0x5056_021b, c"Minimap Zoom"), (0x5056_021c, c"Lower values show more of the map. The default is 5."), Last::Fixed(10), Label::Numbers)
         .first(1).when(crate::pengvin_menu::hook::minimap_zoom_available),
     choice(SID_HDR_MODE, (0x5056_0409, c"HDR Output"), (0x5056_040a, c"HDR10 output. Applies on the next launch."), Last::Fixed(shared::HDR_ROWS.len() as i32 - 1), Label::Each(hdr_label)),
-    choice(SID_UPS_ACTIVE, (0x5056_0301, c"Upscaler"), (0x5056_0302, c"Renders lower, then upscales. FSR 4 needs RDNA 2+. DLSS and XeSS install from Graphics Components."), Last::Open(upscaler_last), Label::Each(upscaler_label))
+    choice(SID_UPS_ACTIVE, (0x5056_0301, c"Upscaler"), (0x5056_0302, c"FSR 4 needs RDNA 2+. Install DLSS or XeSS in Graphics Components."), Last::Open(upscaler_last), Label::Each(upscaler_label))
         .mapped(Map::Upscalers).then(Then::Dependents).noted(upscaler_note),
     choice(SID_UPS_QUAL.showing(draft::quality), (0x5056_0303, c"Upscaler Quality"), (0x5056_0304, c"Lower is faster but blurrier."), Last::Live(draft::quality_last), Label::Each(quality_label))
         .locked(|| (upscaler() == Upscaler::Off as i32).then_some(H_DIS_UPS_OFF)).noted(quality_note),
@@ -156,7 +156,7 @@ static PLACED: &[Setting] = &[
         .when(neural_controls).locked(neural_controls_lock),
     percent(SID_NEURAL_HISTORY_STRENGTH, (0x5056_0915, c"Frame blending"), (0x5056_0916, c"Higher values reduce flicker but can leave trails in motion."), crate::settings::NeuralHistory::STEPS)
         .when(neural_controls).locked(neural_controls_lock),
-    list(SID_FSR4_MODEL, (0x5056_0309, c"FSR 4 Model"), (0x5056_030a, c"Auto runs AMD's choice for this card. INT8 and Lite cost less on cards without FP8."), Fsr4Model::MENU)
+    list(SID_FSR4_MODEL, (0x5056_0309, c"FSR 4 Model"), (0x5056_030a, c"Auto uses AMD's choice for this card."), Fsr4Model::MENU)
         .when(|| fidelityfx::models::hooked() || fidelityfx::serving()).locked(|| (upscaler() != Upscaler::Fsr4 as i32).then_some(H_DIS_NEED_FSR4)),
     percent(SID_SHARPNESS, (0x5056_0307, c"FSR Sharpness"), (0x5056_0308, c"Higher is crisper. Too high adds halos."), pengvin_hle::settings::FsrSharpness::STEPS)
         .locked(|| (upscaler() != Upscaler::Fsr4 as i32 && upscaler() != Upscaler::Fsr3 as i32).then_some(H_DIS_NEED_FSR)),
@@ -165,7 +165,7 @@ static PLACED: &[Setting] = &[
         .locked(|| (upscaler() != Upscaler::Dlss as i32).then_some(H_DIS_NEED_DLSS_ACTIVE)),
     list(SID_TAA.showing(|| config::title_taa(draft::taa_mode(), upscaler())), (0x5056_0401, c"Anti-Aliasing"), (0x5056_0402, c"Reduces shimmering along edges."), AntiAliasing::MENU)
         .locked(|| (upscaler() != Upscaler::Off as i32).then_some(H_DIS_UPS_ACTIVE_AA)),
-    choice(SID_FG_BACKEND.showing(draft::generation), (0x5056_0323, c"Frame Generation"), (0x5056_0324, c"Smoother motion, slightly more latency. Lite is cheaper than Full. Needs an upscaler."), Last::Open(generation_last), Label::Each(generation_label))
+    choice(SID_FG_BACKEND.showing(draft::generation), (0x5056_0323, c"Frame Generation"), (0x5056_0324, c"Lite needs less GPU time than Full."), Last::Open(generation_last), Label::Each(generation_label))
         .mapped(Map::Generations).locked(|| (!config::supports_generation(upscaler())).then_some(H_DIS_FRAME_GEN))
         .then(Then::Dependents).noted(generation_note),
     choice(SID_FG_MODE.showing(draft::multiplier), (0x5056_0321, c"Multiplier"), (0x5056_0322, c"Shown frames per rendered frame. FSR: 2x only."), Last::Live(|| draft::multiplier_top(draft::generation())), Label::List(MULTIPLIERS))

@@ -396,7 +396,7 @@ impl Module {
             "final_gather_transmission_nvidia" => include_bytes!(concat!(env!("OUT_DIR"), "/transmission.sm120")),
             _ => return None,
         };
-        (!data.is_empty()).then_some((self.shader.name, data, self.variant.samplers))
+        Some((self.shader.name, data, self.variant.samplers))
     }
 
     pub(super) fn hash(&self) -> blake3::Hash {

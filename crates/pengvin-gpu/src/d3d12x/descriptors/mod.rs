@@ -313,7 +313,7 @@ impl DescriptorBackend {
         key: ImageViewKey,
         vk_format: VkFormat,
         samples: u32,
-        extent: [u32; 2],
+        extent: [u32; 3],
     ) -> Option<ImageSlotWords> {
         match self {
             Self::Native(native) => native.sampled_image_slot(view, key, vk_format, samples),
@@ -328,7 +328,7 @@ impl DescriptorBackend {
         key: ImageViewKey,
         vk_format: VkFormat,
         samples: u32,
-        extent: [u32; 2],
+        extent: [u32; 3],
     ) -> Option<ImageSlotWords> {
         match self {
             Self::Native(native) => {
@@ -428,6 +428,11 @@ mod tests {
         assert_eq!(bias(3, 1, half), 0.25, "no mip blending");
         assert_eq!(bias(3, 2, None), 0.25);
         assert_eq!(bias(3, 2, Some(Fsr4Preset::NativeAA)), 0.25, "native");
+
+        let own = |upscaler, preset| Scaling { external: Some(preset), own: None }.mip_bias(upscaler, (1920, 1080));
+        assert_eq!(own(Upscaler::Dlss, Fsr4Preset::Performance), -2.0, "the DLSS guide's example");
+        assert_eq!(own(Upscaler::Dlss, Fsr4Preset::NativeAA), 0.0);
+        assert_eq!(own(Upscaler::Xess, Fsr4Preset::Performance), -1.0);
     }
 
     fn d_base() -> SamplerDesc {

@@ -13,7 +13,9 @@ pub(crate) use mods::keep_one_kerosene;
 pub(crate) use mods::kerosene_test_library;
 mod neural;
 mod notices;
+mod optimizer;
 mod photos;
+mod priority;
 mod privacy;
 mod reports;
 mod replay;
@@ -95,6 +97,7 @@ enum Done {
     SetUp(Step, Result<(), Failure>),
     Updated(Result<Updated, Failure>),
     Benchmarked(Result<ExitCode, String>),
+    Tuned(Box<optimizer::Outcome>),
     Panicked,
 }
 
@@ -192,6 +195,7 @@ struct App {
     replay: RefCell<replay::Session>,
     mods: RefCell<mods::Shelf>,
     transfer: RefCell<Option<transfer::Dialog>>,
+    optimizer: RefCell<Option<optimizer::Dialog>>,
     desk: RefCell<reports::Desk>,
 }
 
@@ -340,26 +344,37 @@ impl State {
     }
 }
 
+fn setup_asked(file: Option<PathBuf>, profile: Option<String>, gpu: Option<(u32, u32)>) -> Result<Asked, Failure> {
+    let flags = gpu.into_iter().map(run::gpu_flag).collect::<Result<Vec<_>, _>>()?;
+    Ok(Asked { file, profile, flags })
+}
+
 impl App {
     fn app(&self) -> Ui<'_> {
         self.ui.global::<Ui>()
     }
 
+    fn picked_gpu(state: &State) -> Option<(u32, u32)> {
+        let index = state.welcome.as_ref().map_or(state.gpu, |welcome| welcome.gpu);
+        state.gpus.get(index).map(|card| (card.vendor, card.device))
+    }
+
     fn refresh(&self) {
-        let (id, config, profile) = {
+        let (id, config, profile, gpu) = {
             let mut state = self.state.borrow_mut();
             state.reading += 1;
             if state.snapshot.as_ref().is_some_and(|snapshot| snapshot.profile != state.profile) {
                 state.failed = None;
                 self.app().set_switching_profile(true);
             }
-            (state.reading, state.config.clone(), state.profile.clone())
+            (state.reading, state.config.clone(), state.profile.clone(), Self::picked_gpu(&state))
         };
         std::thread::spawn(move || {
-            let snapshot = Snapshot::read_from(config.as_deref(), profile);
+            let snapshot = Snapshot::read_for(config.as_deref(), profile, gpu);
             post(move |app| app.loaded(id, snapshot));
         });
         self.read_monitors();
+        self.read_priority();
     }
 
     /// Asks the event loop for the monitors. The window's own list is wrong on Wayland: it holds every monitor
@@ -1369,7 +1384,7 @@ impl App {
             if activity == Activity::Playing {
                 state.opened = Opened::Live;
             }
-            (state.profile.clone(), state.gpus.get(state.gpu).map(|card| (card.vendor, card.device)), state.config.clone())
+            (state.profile.clone(), Self::picked_gpu(&state), state.config.clone())
         };
         let experiments = self.experiments.borrow().clone();
         if activity == Activity::Playing
@@ -1407,13 +1422,8 @@ impl App {
                 app.set_setup_open(true);
                 work(move || {
                     let _watch = child::watch();
-                    let asked = Asked {
-                        file: config,
-                        profile,
-                        flags: Vec::new(),
-                    };
-                    let result = asked
-                        .resolve()
+                    let result = setup_asked(config, profile, gpu)
+                        .and_then(|asked| asked.resolve())
                         .and_then(|resolved| setup::install(&resolved, &[step], model.as_deref(), "pengvin gui", &reporter));
                     Done::SetUp(step, result)
                 });
@@ -1430,13 +1440,29 @@ impl App {
                 });
             }
             Activity::Benchmarking(mode) => {
-                app.set_page(Page::Benchmark);
                 app.set_benchmark_status(s("Starting benchmark…"));
+                let tuning = match mode {
+                    BenchmarkMode::Tuning { full, automatic } => {
+                        Some(self.tuning_job(full, automatic))
+                    }
+                    _ => {
+                        app.set_page(Page::Benchmark);
+                        None
+                    }
+                };
                 work(move || {
                     if let Some(session) = &experiments { session.stop_for_play(); }
-                    let ran = benchmark::run(config.as_deref(), profile.as_deref(), mode, &reporter);
+                    let done = match tuning {
+                        Some(job) => Done::Tuned(Box::new(job.run(&reporter))),
+                        None => Done::Benchmarked(benchmark::run(
+                            config.as_deref(),
+                            profile.as_deref(),
+                            mode,
+                            &reporter,
+                        )),
+                    };
                     if let Some(session) = &experiments { session.resume(); }
-                    Done::Benchmarked(ran)
+                    done
                 });
             }
         }
@@ -1487,6 +1513,13 @@ impl App {
                     Said::Event(Event::BenchmarkEnded {
                         run, status, path, ..
                     }) => {
+                        if matches!(
+                            state.activity,
+                            Activity::Benchmarking(BenchmarkMode::Tuning { .. })
+                        ) {
+                            state.output.line(&format!("Graphics test {run}: {status}"));
+                            continue;
+                        }
                         let export = path
                             .as_ref()
                             .map_or_else(String::new, |path| format!(", export {}", short(path)));
@@ -1633,6 +1666,7 @@ impl App {
                     updates::failure(&app, &state.output, &failure);
                     state.output.line(&format!("pengvin: {failure}"));
                 }
+                Done::Tuned(outcome) => self.finish_tuning(*outcome, stopped),
                 Done::Benchmarked(Ok(code)) => {
                     app.set_benchmark_status(s(if code == ExitCode::from(130) {
                         "Benchmark cancelled"
@@ -2253,6 +2287,9 @@ impl App {
     }
 
     fn wire(self: &Rc<Self>) {
+        self.ui
+            .global::<pengvin_gui::GraphicsHelp>()
+            .on_lookup(|key| view::impact(key.as_str()));
         let me = self.clone();
         self.ui.global::<Ink>().on_popup_shown(move || {
             if !pengvin_gui::navigation::window_has_popup(me.ui.window()) {
@@ -2271,6 +2308,7 @@ impl App {
         });
         self.wire_bindings();
         self.wire_transfer();
+        self.wire_optimizer();
         self.wire_welcome();
         self.wire_mods();
         self.wire_privacy();
@@ -2336,8 +2374,9 @@ impl App {
             me.app().set_gpu(i32::try_from(state.gpu).unwrap_or(0));
             drop(state);
             me.follow_picked_card();
-            // The card notice reads the picked card's lanes.
+            // The card notice reads the picked card's lanes, and refresh updates driver, checks, and components.
             me.fill();
+            me.refresh();
         });
         let me = self.clone();
         app.on_select_monitor(move |index| {
@@ -2388,6 +2427,7 @@ impl App {
         let me = self.clone();
         app.on_record_frames(move |images| me.start(Activity::Benchmarking(BenchmarkMode::Record { images })));
         self.connect_replay();
+        self.wire_priority();
         self.wire_experiments();
         let me = self.clone();
         app.on_export_benchmark(move |id| me.export_benchmark(&id));
@@ -2803,11 +2843,30 @@ impl App {
 }
 
 fn screenshots(app: &App, surface: &pengvin_gui::Offscreen, folder: &Path) -> std::io::Result<()> {
-    let card = |vendor, device, name: &str, integrated| Adapter { vendor, device, name: name.to_owned(), integrated, local_vram_mib: 0, preference: 0 };
+    let card = |vendor, device, name: &str, integrated, local_vram_mib| Adapter {
+        vendor,
+        device,
+        name: name.to_owned(),
+        integrated,
+        local_vram_mib,
+        preference: 0,
+    };
     app.show_gpus(vec![
-        card(0x1002, 0x744c, "AMD Radeon RX 7900 XTX (RADV NAVI31)", false),
-        card(0x10de, 0x2487, "NVIDIA GeForce RTX 3060", false),
-        card(0x1002, 0x13c0, "AMD Ryzen 9 9950X3D 16-Core Processor (RADV RAPHAEL_MENDOCINO)", true),
+        card(
+            0x1002,
+            0x744c,
+            "AMD Radeon RX 7900 XTX (RADV NAVI31)",
+            false,
+            24 * 1024,
+        ),
+        card(0x10de, 0x2487, "NVIDIA GeForce RTX 3060", false, 12 * 1024),
+        card(
+            0x1002,
+            0x13c0,
+            "AMD Ryzen 9 9950X3D 16-Core Processor (RADV RAPHAEL_MENDOCINO)",
+            true,
+            0,
+        ),
     ]);
     let pages = [
         ("home", Page::Home),
@@ -2821,6 +2880,12 @@ fn screenshots(app: &App, surface: &pengvin_gui::Offscreen, folder: &Path) -> st
         ("experiments", Page::Experiments),
         ("mods", Page::Mods),
     ];
+    let capture = |name: &str| -> std::io::Result<()> {
+        let path = folder.join(format!("{name}.png"));
+        surface.save(&path)?;
+        println!("{}", path.display());
+        Ok(())
+    };
     for (name, page) in pages {
         app.app().set_page(page);
         if page == Page::Captures { app.fill_captures(true); }
@@ -2828,9 +2893,32 @@ fn screenshots(app: &App, surface: &pengvin_gui::Offscreen, folder: &Path) -> st
         if page == Page::Benchmark {
             app.show_history(benchmark::history(&benchmark::folder()));
         }
-        let path = folder.join(format!("{name}.png"));
-        surface.save(&path)?;
-        println!("{}", path.display());
+        capture(name)?;
+    }
+    if app.app().get_group() == "Graphics" {
+        app.app().set_page(Page::Settings);
+        let optimizer = app.ui.global::<pengvin_gui::Optimizer>();
+        optimizer.invoke_open();
+        if optimizer.get_opened() {
+            capture("optimizer-setup")?;
+            pengvin_gui::navigation::activate(&app.ui, "About Upscaler")?;
+            capture("optimizer-help")?;
+            app.ui.global::<pengvin_gui::GraphicsHelp>().set_active(0);
+            optimizer.invoke_suggest();
+            capture("optimizer-review")?;
+            if optimizer.get_reviewing() {
+                let ui = app.app();
+                optimizer.set_progress(s("City test 1 of 3"));
+                ui.set_activity(Shown::Benchmarking);
+                ui.set_stopping(true);
+                ui.set_force_available(true);
+                capture("optimizer-stop")?;
+                ui.set_force_available(false);
+                ui.set_stopping(false);
+                ui.set_activity(Shown::Idle);
+            }
+            optimizer.invoke_close();
+        }
     }
     // The newest photo shown large, when there is one.
     app.app().set_page(Page::Photos);
@@ -2841,6 +2929,23 @@ fn screenshots(app: &App, surface: &pengvin_gui::Offscreen, folder: &Path) -> st
         println!("{}", path.display());
     }
     app.show_photo(-1, true);
+    use crate::priority::{State as Priority, Status};
+    app.ui.global::<pengvin_gui::Privacy>().set_notice_hidden(true);
+    app.app().set_page(Page::Home);
+    app.show_priority(Status { state: Priority::Off, other: None });
+    app.app().set_priority_invite(true);
+    let path = folder.join("home-priority.png");
+    surface.save(&path)?;
+    println!("{}", path.display());
+    app.edit_setting("title.affinity");
+    for (name, state) in [("settings-hardware", Priority::Missing), ("settings-priority-off", Priority::Off), ("settings-priority-on", Priority::On)] {
+        app.show_priority(Status { state, other: None });
+        app.app().set_priority_invite(false);
+        let path = folder.join(format!("{name}.png"));
+        surface.save(&path)?;
+        println!("{}", path.display());
+    }
+    app.show_priority(Status::default());
     // The Controls section is not out yet; its picture goes with the work in progress.
     app.app().set_page(Page::Settings);
     app.app().set_controls_ready(true);
@@ -3125,6 +3230,7 @@ fn assemble(ui: AppWindow, preferences: Preferences, config: Option<PathBuf>, pr
     let app = Rc::new(App {
         bindings: RefCell::default(),
         transfer: RefCell::default(),
+        optimizer: RefCell::default(),
         desk: RefCell::default(),
         mods: RefCell::new(mods::Shelf::new(pengvin_core::paths::mods())),
         capture: RefCell::default(),
@@ -3270,7 +3376,10 @@ fn opened(args: Args) -> Result<(), String> {
     if args.screenshot.is_none() {
         std::thread::spawn(|| {
             let gpus = pengvin_gpu::vk::context::adapters();
-            post(move |app| app.show_gpus(gpus));
+            post(move |app| {
+                app.show_gpus(gpus);
+                app.refresh();
+            });
         });
     }
     if let (Some(surface), Some(folder)) = (&surface, &args.screenshot) {
@@ -3364,7 +3473,7 @@ mod tests {
     }
 
     #[test]
-    fn a_driver_refusal_sends_to_the_dll_manager_only_when_patched_radv_is_missing() {
+    fn a_driver_refusal_recommends_installation_only_when_patched_radv_is_missing() {
         let _surface = pengvin_gui::Offscreen::new(1100, 700).expect("offscreen window");
         let folder = tempfile::tempdir().unwrap();
         let installed = folder.path().join("installed");
@@ -3373,8 +3482,8 @@ mod tests {
         std::fs::write(&icd, "{}").unwrap();
         let empty = folder.path().join("empty");
         let manifest = format!("vulkan = {{ icd = \"{}\", family = \"radv\" }}", folder.path().join("none.json").display());
-        // (deps, driver table, sent to Graphics Components)
-        let cases = [(&empty, "", true), (&installed, "", false), (&empty, manifest.as_str(), false)];
+        // (deps, driver table, recommend installation)
+        let cases = [(&empty, "vulkan = \"radv\"", true), (&installed, "vulkan = \"radv\"", false), (&empty, manifest.as_str(), false)];
         for (deps, driver, want) in cases {
             let file = folder.path().join("config.toml");
             std::fs::write(&file, format!("[paths]\ndeps = \"{}\"\n[driver]\n{driver}\n", deps.display())).unwrap();
@@ -3561,6 +3670,185 @@ mod tests {
         }
         let (section, name) = key.split_once('.').unwrap();
         table.get(section)?.get(name).cloned()
+    }
+
+    #[test]
+    fn optimizer_keeps_unavailable_locks_and_labels_explicit_sizes_without_toml_quotes() {
+        let deps = tempfile::tempdir().unwrap();
+        let config = format!(
+            "[paths]\ndeps = {:?}\n[display]\noutput = '1600x900'\nupscaler = 'fsr4'\nframe_generation = 'fsr'\n",
+            deps.path()
+        );
+        let (_surface, _folder, _file, app) = settings_window(&config, None, "Graphics");
+        app.state.borrow_mut().monitor_sizes = vec![Some((1600, 900))];
+        app.state.borrow_mut().gpus.push(Adapter {
+            vendor: 0x1002,
+            device: 0x7550,
+            name: "Radeon".into(),
+            integrated: false,
+            local_vram_mib: 16384,
+            preference: 0,
+        });
+        let ui = app.ui.global::<pengvin_gui::Optimizer>();
+        ui.invoke_open();
+        // Both components are missing. Preserve the active profile's choices
+        // until the player explicitly switches to the installed options.
+        for index in [1, 3] {
+            let item = ui.get_fields().row_data(index).unwrap();
+            assert!(item.selected > 0);
+            let count = item.options.row_count();
+            ui.invoke_pick(index as i32, 0);
+            let auto = ui.get_fields().row_data(index).unwrap();
+            assert_eq!(auto.selected, 0);
+            assert_eq!(auto.options.row_count() + 1, count);
+        }
+        ui.invoke_pick(0, 1);
+        ui.invoke_pick(1, 2);
+        ui.invoke_suggest();
+        assert!(ui.get_reviewing(), "{}", ui.get_note());
+        let output = ui.get_changes().row_data(0).unwrap();
+        assert!(output.before.contains("1600") && output.before.contains("900"));
+        assert!(!output.before.contains('"') && !output.after.contains('"'));
+        assert!(ui.get_summary().contains("1280 × 720"));
+    }
+
+    #[test]
+    fn optimizer_warns_before_starting_any_trial_on_a_radeon_without_patched_radv() {
+        let deps = tempfile::tempdir().unwrap();
+        let config = format!("[paths]\ndeps = {:?}\n[driver]\ngpu = '10de:2487'\n", deps.path());
+        let (_surface, _folder, _file, app) = settings_window(&config, None, "Graphics");
+        app.state.borrow_mut().gpus.push(Adapter {
+            vendor: 0x1002,
+            device: 0x7550,
+            name: "Radeon".into(),
+            integrated: false,
+            local_vram_mib: 16384,
+            preference: 0,
+        });
+        let ui = app.ui.global::<pengvin_gui::Optimizer>();
+        ui.invoke_open();
+        ui.invoke_suggest();
+        assert!(ui.get_reviewing(), "{}", ui.get_note());
+        for (full, automatic) in [(false, false), (true, false), (false, true)] {
+            ui.set_note(s(""));
+            ui.invoke_test(full, automatic);
+            assert_eq!(app.state.borrow().activity, Activity::Idle);
+            assert_eq!(ui.get_note(), view::RADV_MISSING);
+        }
+    }
+
+    #[test]
+    fn optimizer_exposes_force_quit_only_after_the_stop_grace_period() {
+        let (surface, _folder, _file, app) = settings_window("", None, "Graphics");
+        let ui = app.ui.global::<pengvin_gui::Optimizer>();
+        ui.set_opened(true);
+        ui.set_reviewing(true);
+        app.app().set_activity(Shown::Benchmarking);
+        app.app().set_stopping(true);
+        let forced = Rc::new(std::cell::Cell::new(false));
+        let fired = forced.clone();
+        app.app().on_force_stop(move || fired.set(true));
+        settled(&surface);
+        assert!(pengvin_gui::navigation::activate(&app.ui, "Force quit").is_err());
+        app.app().set_force_available(true);
+        settled(&surface);
+        pengvin_gui::navigation::activate(&app.ui, "Force quit").unwrap();
+        assert!(forced.get());
+    }
+
+    #[test]
+    fn optimizer_previews_without_writing_and_copies_only_into_an_unused_profile() {
+        let config = "[display]\noutput = '3840x2160'\nupscaler = 'fsr4'\n[profile.play.display]\nupscaler_quality = 'balanced'\n[profile.play.audio]\nmute = true\n";
+        let (_surface, _folder, file, app) = settings_window(config, Some("play"), "Graphics");
+        app.state.borrow_mut().gpus.push(Adapter {
+            vendor: 0x1002,
+            device: 0x7550,
+            name: "Radeon".into(),
+            integrated: false,
+            local_vram_mib: 16384,
+            preference: 0,
+        });
+        let ui = app.ui.global::<pengvin_gui::Optimizer>();
+        ui.invoke_open();
+        ui.set_priority(4);
+        ui.invoke_suggest();
+        assert!(ui.get_reviewing());
+        assert!(ui.get_changes().row_count() > 0);
+        ui.set_name(s("play"));
+        ui.invoke_save(true);
+        assert!(ui.get_opened());
+        assert!(!ui.get_note().is_empty() && !ui.get_note().contains(file.to_str().unwrap()));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), config);
+        ui.set_name(s("detail"));
+        ui.invoke_save(true);
+        assert!(!ui.get_opened(), "{}", ui.get_note());
+        let before = settings::resolve(Some(&file), Some("play"), &[])
+            .unwrap()
+            .settings;
+        let copy = settings::resolve(Some(&file), Some("detail"), &[])
+            .unwrap()
+            .settings;
+        assert_eq!(copy.display.output, before.display.output);
+        assert_eq!(copy.display.upscaler, before.display.upscaler);
+        assert_eq!(
+            copy.display.upscaler_quality,
+            before.display.upscaler_quality
+        );
+        assert_eq!(
+            copy.display.frame_generation,
+            before.display.frame_generation
+        );
+        assert!(copy.audio.mute);
+        assert_ne!(copy.graphics.lod_scale, before.graphics.lod_scale);
+        assert_eq!(written(&file, Some("play"), "graphics.lod_scale"), None);
+        assert_eq!(written(&file, None, "graphics.lod_scale"), None);
+    }
+
+    #[test]
+    fn optimizer_rejects_external_changes_and_applies_to_the_reviewed_profile_only() {
+        let config = "[profile.a.display]\nupscaler = 'fsr3'\n[profile.b.display]\nhdr = true\n";
+        let (_surface, _folder, file, app) = settings_window(config, Some("a"), "Graphics");
+        app.state.borrow_mut().gpus.push(Adapter {
+            vendor: 0x1002,
+            device: 0x7550,
+            name: "Radeon".into(),
+            integrated: false,
+            local_vram_mib: 16384,
+            preference: 0,
+        });
+        let ui = app.ui.global::<pengvin_gui::Optimizer>();
+        // A pending edit for a different profile must never enter the trial snapshot.
+        app.state.borrow_mut().pending_quick.insert("display.vsync", Some(true.into()));
+        app.state.borrow_mut().profile = Some("b".into());
+        ui.invoke_open();
+        assert!(!ui.get_opened());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), config);
+        app.state.borrow_mut().profile = Some("a".into());
+        app.state.borrow_mut().pending_quick.clear();
+        ui.invoke_open();
+        ui.invoke_suggest();
+        let other = format!("{config}vsync = true\n");
+        std::fs::write(&file, &other).unwrap();
+        ui.invoke_save(false);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), other);
+        assert!(ui.get_opened());
+        ui.invoke_close();
+        ui.invoke_open();
+        ui.invoke_pick(0, 0);
+        ui.set_priority(0);
+        ui.invoke_suggest();
+        ui.invoke_save(false);
+        assert!(!ui.get_opened(), "{}", ui.get_note());
+        assert!(written(&file, Some("a"), "display.output").is_some());
+        assert_eq!(
+            written(&file, Some("a"), "display.upscaler"),
+            Some("fsr3".into())
+        );
+        assert_eq!(
+            written(&file, Some("b"), "display.vsync"),
+            Some(true.into())
+        );
+        assert_eq!(written(&file, None, "display.output"), None);
     }
 
     #[test]
@@ -4475,5 +4763,20 @@ mod gpu_tests {
         assert_eq!(gpu_label(&igpu, None), "Integrated graphics");
         assert_eq!(super::pci_name(ids, 0x1002, 0x744c).as_deref(), Some("Navi 31"));
         assert_eq!(super::pci_name(ids, 0x1002, 0x1234), None);
+    }
+
+    #[test]
+    fn setup_asked_forwards_the_picked_gpu_into_driver_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.toml");
+        std::fs::write(&file, "").unwrap();
+        let resolved = super::setup_asked(Some(file), None, Some((0x10de, 0x249c)))
+            .unwrap()
+            .resolve()
+            .unwrap();
+        assert_eq!(
+            resolved.settings.driver.gpu,
+            Some(pengvin_gpu::settings::Card { vendor: 0x10de, device: 0x249c })
+        );
     }
 }

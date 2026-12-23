@@ -3,9 +3,10 @@
 
 use std::collections::VecDeque;
 
+use super::folder::Picture;
 use super::grid::{ITEM_DOT, ITEM_ICON, ITEM_ID, ITEM_LABEL};
 use super::landing::{GRID_PANEL, PANEL_COUNT, PANEL_TILES, Pick, RESET_PICKED, TILE_PANEL};
-use super::state::{EXIT, FOCUS_LOST, GRID_FIELD, LAUNCH};
+use super::state::{EXIT, FOCUS_LOST, GRID_FIELD, LAUNCH, folder_id};
 use super::title::{
     ANY_TABLE, ARRAY_STORE, CARDS, FIND_TEXT, FIND_TEXT_BYTES, LOCK, NEW, NEW_ARRAY,
     NEW_ARRAY_BYTES, NOTIFY_APPENDED, NOTIFY_FIELD, OLD, TEXT_EXISTS, TEXT_WORDS, UNLOCK, YOUNG,
@@ -46,6 +47,7 @@ pub(crate) fn alone() -> MutexGuard<'static, ()> {
     uncover();
     scroll::hide();
     screen::hide();
+    set_phone(None);
     landing::pretend(0, 0);
     BASE.store(0, Ordering::Release);
     TEXTS.store(0, Ordering::Release);
@@ -56,8 +58,10 @@ pub(crate) fn alone() -> MutexGuard<'static, ()> {
     one
 }
 
-/// Where the texts' lock is.
+const WALL: u64 = 0xAB;
+/// Where the texts' lock is, and a text that says the same as the label of one of the tiles.
 const TEXT_LOCK: usize = 0x200_0000;
+const SAME: u32 = 0x77;
 
 /// What the title's functions and script did.
 #[derive(Default)]
@@ -180,7 +184,8 @@ extern "win64" fn unlock(lock: u64) {
 extern "win64" fn find_text(table: u64, hash: u32, hashed: u8, unused: u64) -> u64 {
     assert_eq!(seen(|s| s.text_locks), 1);
     assert_eq!((get::<u64>(table), hashed, unused), (ANY_TABLE, 1, 0));
-    let words = std::ffi::CString::new(format!("Title {hash:x}")).unwrap();
+    let label = if hash == SAME { STOCK[4] ^ 1 } else { hash };
+    let words = std::ffi::CString::new(format!("Title {label:x}")).unwrap();
     let (entry, class) = (object(2), object(2));
     put_in(class + 8, BASE.load(Ordering::Acquire) + TEXT_WORDS);
     put_in(entry, class);
@@ -272,6 +277,7 @@ impl Script {
         let home = home + 8;
         put_in(home + GRID_FIELD, list);
         put_in(home + title::INPUTS, 1u8);
+        put_in(home + title::BACKGROUND, WALL);
         put_in(list + 8, storage);
         put_in(storage + 0xC, ROOM as u32);
         let classes = (class(0x3300_F2B0), class(0x5E56_4F80));
@@ -389,7 +395,7 @@ impl Script {
 
     /// The hash the pill shows, and its text when it is one of PengVIn's.
     fn pill(&self) -> u32 {
-        Title::pill(self.home).unwrap().0[0]
+        Title::pill(self.home).unwrap().label()
     }
 
     fn named(&self) -> String {
@@ -504,6 +510,17 @@ pub(crate) fn open_and_use(id: u32) {
     });
 }
 
+/// The same with the title's app `stock` in a folder; the folder's id and its place.
+fn phone_with_folder(count: usize, stock: usize) -> (Script, u32, usize) {
+    let (mut script, _) = phone_with(count);
+    let folder = folder_id(0);
+    assert!(put(Tile::Title(STOCK[stock]), Place::NewFolder).is_some());
+    script.frame();
+    let at = script.view().iter().position(|&id| id == folder).unwrap();
+    script.select(folder);
+    (script, folder, at)
+}
+
 #[test]
 fn apps_go_after_the_title_s_on_a_grid_with_room_for_them() {
     let _one = alone();
@@ -519,6 +536,176 @@ fn apps_go_after_the_title_s_on_a_grid_with_room_for_them() {
     let cards = get::<u64>((BASE.load(Ordering::Acquire) + CARDS) as u64);
     let marked = (0..0x8000).filter(|card| get::<u8>(cards + card) != 0);
     assert_eq!(marked.collect::<Vec<_>>(), [0x408 >> 9]);
+}
+
+#[test]
+fn an_app_of_the_title_s_goes_in_a_new_folder() {
+    let _one = alone();
+    let (mut script, own) = phone_with(4);
+    let full = [&STOCK[..], &own].concat();
+    // The phone came up on it: its focus came before the home took input.
+    script.inputs(false);
+    script.select(STOCK[4]);
+    script.inputs(true);
+    script.frame();
+    assert!(holds(), "the button that changes the home is kept");
+    for label in [SAME, STOCK[4] ^ 1] {
+        put_in(script.home + title::PILL_LABEL, label);
+        let found = selected(script.home);
+        assert_eq!(found, Some(Tile::Title(STOCK[4])), "{label:#x}");
+    }
+    script.press(&[keys::PAD_Y, keys::PAD_A]);
+    assert!(is_open(EDIT_ID));
+    assert_eq!(script.view(), full, "the grid waits for the home");
+    // To New Folder, the first place it can go; it is plain, and then created.
+    script.press(&[keys::PAD_A]);
+    script.press(&[keys::PAD_DPAD_DOWN, keys::PAD_DPAD_DOWN, keys::PAD_A]);
+    script.press(&[keys::PAD_DPAD_LEFT, keys::PAD_A]);
+    assert_eq!(desk().places().folders, [], "it is not there yet");
+    script.press(&[keys::PAD_DPAD_DOWN, keys::PAD_A]);
+    script.frame();
+    assert_eq!(doing().open, None, "nothing is left to set up");
+    let made = desk()
+        .places()
+        .folder(0)
+        .map(|f| f.setup.background.clone());
+    assert_eq!(made, Some(places::Background::Plain));
+    let mut arranged = STOCK.to_vec();
+    arranged.remove(4);
+    arranged.push(folder_id(0));
+    arranged.extend(&own);
+    assert_eq!(script.view(), arranged);
+    assert_eq!(
+        script.heard,
+        [[FOCUS, 4, STOCK[4]]],
+        "the title sees no press"
+    );
+
+    // The view starts over on the first tile, which the title does not tell of here.
+    script.heard.clear();
+    for _ in 0..40 {
+        script.frame();
+    }
+    assert_eq!(script.heard, [[FOCUS, 0, STOCK[0]]]);
+
+    script.open_phone();
+    assert_eq!(script.view(), arranged, "the same after the phone was away");
+}
+
+#[test]
+fn leaving_a_new_folder_s_settings_makes_none() {
+    use keys::{PAD_A as A, PAD_B as B, PAD_Y as Y};
+    let _one = alone();
+    let (mut script, own) = phone_with(4);
+    let full = [&STOCK[..], &own].concat();
+    for away in [false, true] {
+        script.select(STOCK[4]);
+        script.frame();
+        script.press(&[Y, A, A]);
+        assert!(FOLDER.name(folder::NEW).is_some(), "it is being set up");
+        if away {
+            script.put_away();
+            script.open_phone();
+        } else {
+            script.press(&[B, B, B]);
+        }
+        script.frame();
+        assert_eq!(doing().open, None, "put away: {away}");
+        assert_eq!(FOLDER.name(folder::NEW), None, "put away: {away}");
+        assert_eq!(script.view(), full, "put away: {away}");
+    }
+}
+
+#[test]
+fn a_question_that_panics_leaves_the_next_name_to_be_asked_for() {
+    let _alone = alone();
+    let asking = Asking::start().unwrap();
+    for _ in 0..2 {
+        assert!(Asking::start().is_none(), "two questions at once");
+    }
+    let asked = std::thread::spawn(move || {
+        let _asking = asking;
+        panic!("the question fails");
+    });
+    assert!(asked.join().is_err());
+    assert!(Asking::start().is_some());
+}
+
+#[test]
+fn an_app_that_goes_while_its_new_folder_is_set_up_gets_none() {
+    use keys::{PAD_A as A, PAD_DPAD_DOWN as DOWN, PAD_Y as Y};
+    let _one = alone();
+    let (mut script, own) = phone_with(4);
+    script.select(own[1]);
+    script.frame();
+    script.press(&[Y, A, A]);
+    assert!(remove_app(own[1]));
+    script.press(&[DOWN, DOWN, DOWN, A]);
+    script.frame();
+    assert_eq!(doing().open, None, "nothing is left to set up");
+    assert_eq!(desk().places().folders, []);
+}
+
+#[test]
+fn an_app_of_the_title_s_opens_from_a_folder() {
+    let _one = alone();
+    let (mut script, folder, at) = phone_with_folder(4, 4);
+    let label = with(|p| p.app(folder)).flatten().unwrap().label;
+    // The phone comes up on the folder, before the home takes input.
+    script.open_phone();
+    script.inputs(false);
+    script.select(folder);
+    script.inputs(true);
+    script.frame();
+    assert_eq!(script.pill(), label);
+
+    // The title is told of the app, at the folder's place.
+    script.select(folder);
+    script.heard.clear();
+    script.tap(at);
+    assert!(is_open(folder));
+    assert!(pad(0, [0.0, 0.0]).1, "the stick is the window's too");
+    script.press(&[keys::PAD_A]);
+    assert_eq!(doing().open, None);
+    script.frame();
+    let slot = at as u32;
+    assert_eq!(
+        script.heard,
+        [[FOCUS, slot, STOCK[4]], [SELECT, slot, LAUNCH]]
+    );
+    assert_eq!(script.pill(), STOCK[4] ^ 1, "the pill is the script's");
+    assert_eq!(script.id(at), STOCK[4]);
+    assert!(!holds(), "its buttons are the app's");
+    for inputs in [false, true] {
+        script.inputs(inputs);
+        script.frame();
+    }
+    assert_eq!(script.id(at), folder, "the folder is itself again");
+    assert_eq!(script.pill(), label);
+}
+
+#[test]
+fn a_folder_has_the_mark_of_an_app_in_it() {
+    let _one = alone();
+    let (mut script, _, at) = phone_with_folder(4, 4);
+    let clears = seen(|s| s.clears);
+    script.mark(4);
+    script.frame();
+    assert_eq!(script.marks(), [at]);
+    assert_eq!(seen(|s| s.clears), clears, "a mark needs no new view");
+}
+
+#[test]
+fn a_folder_taken_away_gives_its_apps_back() {
+    use keys::{PAD_A as A, PAD_DPAD_DOWN as DOWN, PAD_Y as Y};
+    let _one = alone();
+    let (mut script, folder, _) = phone_with_folder(1, 4);
+    script.select(folder);
+    script.press(&[Y, A, DOWN, DOWN, DOWN, A]);
+    script.frame();
+    assert_eq!(doing().open, None, "nothing is left to set up");
+    assert_eq!(script.view()[..STOCK.len()], STOCK);
+    assert_eq!(script.view().len(), STOCK.len() + 1);
 }
 
 #[test]
@@ -577,6 +764,19 @@ fn the_bar_shows_only_on_the_phone_s_screen_and_with_the_home() {
     assert_eq!(bars(&mut script, 8), [1, 0], "another picture of its size");
     script.inputs(false);
     assert_eq!(bars(&mut script, 7), [0, 0], "another app of the title's");
+}
+
+#[test]
+fn an_app_shows_where_it_went_or_its_new_folder_does() {
+    let _one = alone();
+    let (mut script, own) = phone_with(12);
+    assert!(put(Tile::App(own[11]), Place::NewFolder).is_some());
+    script.frame();
+    let folder = folder_id(0);
+    assert_eq!(script.view(), [&STOCK[..], &[folder], &own[..3]].concat());
+    assert!(put(Tile::App(own[11]), Place::Home).is_some());
+    script.frame();
+    assert_eq!(script.view(), [&STOCK[8..], &own].concat());
 }
 
 /// From the row that is first and the place left there, `arrow` leads to those of `to`, with the
@@ -660,21 +860,128 @@ fn an_app_that_goes_leaves_the_focus_where_it_was() {
 }
 
 #[test]
-fn a_change_that_fails_on_its_way_leaves_the_title_s_apps() {
+fn an_app_that_goes_in_a_folder_leaves_the_focus_where_it_was() {
+    let _one = alone();
+    let (mut script, _) = phone_with(4);
+    landing::pretend(BASE.load(Ordering::Acquire), pick as *const () as usize);
+    script.select(STOCK[5]);
+    // Its place, and then that of the tile that took it.
+    for (to, ring) in [(Place::NewFolder, 5), (Place::Home, 6)] {
+        assert!(put(Tile::Title(STOCK[5]), to).is_some());
+        script.frame();
+        script.reset();
+        assert_eq!(seen(|s| s.ring), Some(ring), "{to:?}");
+    }
+}
+
+#[test]
+fn tab_with_a_modifier_does_not_change_the_home() {
+    let _one = alone();
+    let (mut script, _) = phone_with(1);
+    script.frame();
+    let cases: [(&[u8], bool); 3] = [
+        (&[keys::VK_MENU], false),
+        (&[keys::VK_LSHIFT], false),
+        (&[], true),
+    ];
+    for (others, opens) in cases {
+        for held in [&[][..], others, &[others, &[keys::VK_TAB]].concat(), &[]] {
+            keyboard(&mut held.to_vec());
+        }
+        script.frame();
+        assert_eq!(is_open(EDIT_ID), opens, "{others:x?}");
+    }
+}
+
+#[test]
+fn the_home_moves_on_with_a_modifier_held() {
     let _one = alone();
     let (mut script, own) = phone_with(12);
     script.select(own[1]);
-    // The next row's apps take the objects of the row that goes.
-    seen(|s| s.breaks = Some(script.items[2] - 8));
-    script.press(&[keys::PAD_DPAD_DOWN]);
-    assert_eq!(seen(|s| s.breaks), None);
+    script.frame();
+    let shift = keys::VK_LSHIFT;
+    for held in [&[shift][..], &[shift, keys::VK_DOWN]] {
+        keyboard(&mut held.to_vec());
+    }
+    script.frame();
+    assert_eq!(script.view()[0], STOCK[4]);
+}
+
+#[test]
+fn a_folder_s_window_goes_with_its_last_app() {
+    let _one = alone();
+    let (mut script, own) = phone_with(2);
+    // The first folder stays, unseen, for its app to come back to.
+    for (n, app, opened) in [(0, own[0], false), (1, own[1], true)] {
+        assert!(put(Tile::App(app), Place::NewFolder).is_some());
+        script.frame();
+        let folder = folder_id(n);
+        let at = script.view().iter().position(|&id| id == folder).unwrap();
+        script.select(folder);
+        script.tap(at);
+        assert!(is_open(folder));
+        if opened {
+            script.press(&[keys::PAD_A]);
+            assert!(is_open(app));
+        }
+        assert!(remove_app(app));
+        script.frame();
+        assert_eq!(doing().open, None, "with the app open: {opened}");
+    }
+}
+
+#[test]
+fn a_tile_the_title_changed_itself_costs_no_folder_its_apps() {
+    let _one = alone();
+    let (mut script, _) = phone_with(4);
+    put_in(script.items[2] + ITEM_ID, 0x77u32);
+    assert!(put(Tile::Title(STOCK[5]), Place::NewFolder).is_some());
+    script.frame();
+    let windows = desk().windows();
+    let apps: Vec<Tile> = windows[0].entries.iter().map(|e| e.app).collect();
+    assert_eq!((windows.len(), apps), (1, vec![Tile::Title(STOCK[5])]));
+}
+
+#[test]
+fn the_player_s_picture_stays_over_the_title_s() {
+    let _one = alone();
+    let (mut script, _) = phone_with(1);
+    let picture = ("sea.jpg".to_owned(), View::default());
+    let key = wall::pretend(picture.clone());
+    let background = script.home + title::BACKGROUND;
+    set_phone(Some(picture));
+    script.frame();
+    assert_eq!(get::<u64>(background), key);
+    put_in(background, WALL + 1);
+    // SAFETY: the native's cells, as the watch lends them.
+    unsafe { field_changed(0, 0, [background].as_ptr(), 1, [0u64].as_ptr()) };
+    assert_eq!(get::<u64>(background), key, "the script wrote its own");
+    set_phone(Some(("gone.jpg".to_owned(), View::default())));
+    script.frame();
+    let shown = get::<u64>(background);
     assert!(
-        script.view().starts_with(&STOCK[4..]),
-        "{:x?}",
-        script.view()
+        shown == key || shown == WALL + 1,
+        "{shown:#x}: one there is"
     );
+    set_phone(None);
+    script.frame();
+    assert_eq!(get::<u64>(background), WALL + 1);
+    assert!(!ENDED.load(Ordering::Acquire));
+}
+
+#[test]
+fn a_change_that_fails_on_its_way_leaves_the_title_s_apps() {
+    let _one = alone();
+    let (mut script, own) = phone_with(4);
+    assert!(put(Tile::Title(STOCK[5]), Place::NewFolder).is_some());
+    seen(|s| s.breaks = Some(script.items[5] - 8));
+    script.frame();
+    assert_eq!(seen(|s| s.breaks), None);
+    let left = [&STOCK[..5], &STOCK[6..]].concat();
+    assert!(script.view().starts_with(&left), "{:x?}", script.view());
+    assert!(put(Tile::Title(STOCK[5]), Place::Home).is_some());
     script.open_phone();
-    assert_eq!(script.view(), [&STOCK[..], &own[..4]].concat());
+    assert_eq!(script.view(), [&STOCK[..], &own].concat());
 }
 
 #[test]
@@ -738,7 +1045,7 @@ fn the_title_s_name_is_back_before_its_grid_is_filled_unless_it_wrote_another() 
 
 #[test]
 fn the_title_sees_every_input_but_those_taken() {
-    use keys::{MOUSE_LEFT, MOUSE_RIGHT, PAD_A, PAD_DPAD_DOWN as DOWN};
+    use keys::{MOUSE_LEFT, MOUSE_RIGHT, PAD_A, PAD_DPAD_DOWN as DOWN, PAD_Y};
     const OTHER: u8 = 0x80;
     let _one = alone();
     let (mut script, id, _) = phone_with_late(Does::Opens);
@@ -756,7 +1063,8 @@ fn the_title_sees_every_input_but_those_taken() {
     script.select(id);
     script.frame();
     pad(0, [0.0; 2]);
-    assert_eq!(pad(PAD_A | DOWN, [0.0; 2]), (DOWN, false), "the home");
+    let took = pad(PAD_A | PAD_Y | DOWN, [0.0; 2]);
+    assert_eq!(took, (PAD_Y | DOWN, false), "the home");
     pad(0, [0.0; 2]);
     assert_eq!(pad(PAD_A, [0.0, -1.0]), (DOWN, true), "the stick");
     assert_eq!(mouse(left | OTHER, 3), (left | OTHER, 3), "the home");
@@ -808,7 +1116,7 @@ const OURS: usize = STOCK.len();
 fn listing(name: &str, does: Does) -> Listing {
     Listing {
         name: name.into(),
-        face: Face::Title(PICTURE),
+        face: Face::Title(PICTURE, None),
         does,
         ..Listing::default()
     }
@@ -854,6 +1162,35 @@ fn the_screen_is_dark_until_the_app_paints_and_only_that_one_can() {
 }
 
 #[test]
+fn a_window_is_laid_over_the_home_and_an_app_in_place_of_it() {
+    let _one = alone();
+    let (mut script, own) = phone_with(1);
+    assert!(put(Tile::App(own[0]), Place::NewFolder).is_some());
+    script.frame();
+    let folder = folder_id(0);
+    script.select(folder);
+    script.tap(STOCK.len());
+    assert!(is_open(folder));
+    screen::Watch.read(9, &[]);
+    let white = vec![255; SCREEN.0 as usize * SCREEN.1 as usize * 4];
+    let shows = || {
+        let work = screens::finished(SCREEN.0, SCREEN.1, 9, Instant::now());
+        let paint = work.paints.last().unwrap();
+        let first = paint.memory().bytes()[..4].to_vec();
+        (first, paint.style.blend)
+    };
+    assert!(paint(folder, &white));
+    assert_eq!(shows(), (vec![255; 4], true));
+    script.press(&[keys::PAD_A]);
+    assert!(is_open(own[0]));
+    assert_eq!(
+        shows(),
+        (vec![16, 16, 18, 255], false),
+        "it painted nothing"
+    );
+}
+
+#[test]
 fn an_app_added_while_the_phone_is_up_opens() {
     let _one = alone();
     let (mut script, id, app) = phone_with_late(Does::Opens);
@@ -868,6 +1205,26 @@ fn an_app_added_while_the_phone_is_up_opens() {
     script.tap(OURS);
     script.press(&[keys::PAD_A, keys::PAD_B]);
     assert_eq!(app.told(), ["chosen", "opened", "press", "back", "closed"]);
+}
+
+#[test]
+fn an_icon_beside_a_picture_of_the_title_s_is_for_folders() {
+    let _one = alone();
+    let (mut script, id, app) = phone_with_late(Does::Opens);
+    assert!(matches!(apps::face(id), Picture::Title(PICTURE)));
+    let icon = Icon {
+        width: 1,
+        height: 1,
+        rgba: vec![9; 4],
+    };
+    let both = Listing {
+        face: Face::Title(PICTURE, Some(icon.clone())),
+        ..listing("Late", Does::Opens)
+    };
+    assert!(change_app(id, both, app));
+    assert!(matches!(apps::face(id), Picture::Own(own) if *own == icon));
+    script.frame();
+    assert_eq!(get::<u64>(item(script.home, OURS) + ITEM_ICON), PICTURE);
 }
 
 #[test]
@@ -916,8 +1273,8 @@ fn the_home_waits_for_an_app_that_draws_itself() {
     script.frame();
     assert_eq!((doing().open, holds()), (Some(id), false));
     let more = add_app("more", listing("More", Does::Opens), app.clone()).unwrap();
-    script.frame();
-    assert_eq!(script.view(), without, "the grid waits for the home");
+    script.press(&[keys::PAD_Y]);
+    assert_eq!((is_open(EDIT_ID), script.view()), (false, without.clone()));
     assert!(close_app(id));
     assert!(!close_app(id));
     script.frame();
@@ -952,7 +1309,7 @@ fn an_app_can_stand_for_one_of_the_title_s() {
 }
 
 #[test]
-fn an_app_that_goes_while_it_is_open_is_another_when_it_is_back() {
+fn an_app_that_goes_while_it_is_open_keeps_its_place_for_later() {
     let _one = alone();
     let (mut script, id, app) = phone_with_late(Does::Opens);
     let more = add_app("more", listing("More", Does::Opens), app.clone()).unwrap();
@@ -966,7 +1323,7 @@ fn an_app_that_goes_while_it_is_open_is_another_when_it_is_back() {
     let again = add_app("late", listing("Late", Does::Opens), app).unwrap();
     assert_ne!(again, id);
     script.frame();
-    assert_eq!(script.view(), [&STOCK[..], &[more, again]].concat());
+    assert_eq!(script.view(), [&STOCK[..], &[again, more]].concat());
 }
 
 /// An app that does something as it is chosen.

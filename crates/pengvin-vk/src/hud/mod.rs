@@ -261,7 +261,8 @@ impl Worker {
         let (frames, input) = mpsc::sync_channel::<(u64, Request, Option<Encoding>)>(1024);
         let panel = Arc::new(arc_swap::ArcSwapOption::<Panel>::empty());
         let publish = Arc::clone(&panel);
-        std::thread::Builder::new().name("performance-hud".into()).spawn(move || {
+        pengvin_linux::thread::spawn(pengvin_linux::thread::Class::Background, "performance-hud", 0, move || {
+            crate::topology::pin_background_worker();
             let mut stats = stats::Sampler::default();
             let mut frames = model::Frames::default();
             let mut load = load::Sampler::default();

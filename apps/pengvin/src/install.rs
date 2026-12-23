@@ -144,7 +144,7 @@ impl Folder {
         }
     }
 
-    fn copy_exe(&self, mut input: File, partial: &str) -> io::Result<()> {
+    fn copy_exe(&self, mut input: File, partial: &str, name: &str) -> io::Result<()> {
         input.rewind()?;
         let mode = input.metadata()?.permissions().mode() & 0o777;
         let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::NOFOLLOW;
@@ -153,7 +153,7 @@ impl Folder {
             .and_then(|_| output.set_permissions(std::fs::Permissions::from_mode(mode)))
             .and_then(|_| {
                 drop(output);
-                at::renameat(&self.0, partial, &self.0, EXE).map_err(Into::into)
+                at::renameat(&self.0, partial, &self.0, name).map_err(Into::into)
             })
             .inspect_err(|_| {
                 let _ = at::unlinkat(&self.0, partial, AtFlags::empty());
@@ -220,7 +220,11 @@ pub fn install(args: &Args) -> Result<Installed, Failure> {
     let to = folder.join(EXE);
     let build = Folder::ensure(&builds.0, Path::new(&name)).at(folder.display())?;
     if !build.contains(EXE, FileType::RegularFile).at(to.display())? {
-        build.copy_exe(input, &format!(".partial.{}", unique_temp_suffix())).at(to.display())?;
+        build.copy_exe(input, &format!(".partial.{}", unique_temp_suffix()), EXE).at(to.display())?;
+    }
+    let priority = exe.with_file_name(crate::priority::PROGRAM);
+    if let Ok(program) = File::open(&priority) {
+        build.copy_exe(program, &format!(".partial.{}", unique_temp_suffix()), crate::priority::PROGRAM).at(priority.display())?;
     }
     let mut checkout = args.checkout();
     if let Some((source, _)) = &mut checkout && args.staged {
@@ -816,10 +820,10 @@ mod tests {
         std::fs::write(&target, b"original").unwrap();
         let partial_link = root.path().join(".partial.symlink");
         std::os::unix::fs::symlink(&target, &partial_link).unwrap();
-        assert!(folder.copy_exe(File::open(&src).unwrap(), ".partial.symlink").is_err(), "must not follow pre-existing symlink");
+        assert!(folder.copy_exe(File::open(&src).unwrap(), ".partial.symlink", EXE).is_err(), "must not follow pre-existing symlink");
         assert_eq!(std::fs::read(&target).unwrap(), b"original");
 
-        folder.copy_exe(File::open(&src).unwrap(), ".partial.fresh").unwrap();
+        folder.copy_exe(File::open(&src).unwrap(), ".partial.fresh", EXE).unwrap();
         let fresh = root.path().join(EXE);
         assert_eq!(std::fs::read(&fresh).unwrap(), b"elf-payload");
         assert_eq!(std::fs::metadata(&fresh).unwrap().permissions().mode() & 0o777, 0o755);

@@ -9,9 +9,9 @@ use pengvin_gpu::screens::{self, Memory, Paint, Rect, ScreenWatch, Style};
 use pengvin_mod::overlay::Overlay;
 
 use super::desk::Rows;
+use super::lock;
 use super::open::{DOWN, LEFT, RIGHT, UP};
 use super::{COLUMNS, HOME_GONE, SCREEN, now_ms, screen};
-use super::lock;
 
 /// The bar's place on the phone's screen: under the ring of the last row's apps and over the name.
 const BAR: Rect = Rect {

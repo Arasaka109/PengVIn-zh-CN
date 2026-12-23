@@ -295,8 +295,10 @@ unsafe extern "win64" fn levels(manager: *mut Manager, list: *const List) {
 }
 
 unsafe fn same(base: usize, start: usize, end: usize, expected: &str) -> bool {
-    let code = unsafe { std::slice::from_raw_parts((base + start) as *const u8, end - start) };
-    blake3::hash(code).to_hex().as_str() == expected
+    let live = unsafe { std::slice::from_raw_parts((base + start) as *const u8, end - start) };
+    let mut code = live.to_vec();
+    pengvin_game::scene_pool::as_shipped(start, &mut code);
+    blake3::hash(&code).to_hex().as_str() == expected
 }
 
 fn call(base: usize, name: &'static str, at: usize, target: usize, with: usize) -> Call<'static> {

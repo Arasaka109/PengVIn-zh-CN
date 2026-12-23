@@ -286,7 +286,7 @@ impl Target {
 
     pub(super) fn hash_recode<H: std::hash::Hasher>(&self, state: &mut H) {
         if self.recodes() {
-            state.write(b"pengvin-recode");
+            state.write(b"pengvin-recode-compact-v1");
             state.write(&crate::recode::VERSION.to_le_bytes());
         }
         if self.card_buffers() {

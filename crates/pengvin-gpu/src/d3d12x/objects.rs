@@ -549,10 +549,15 @@ pub(super) fn sm120_stage(
     ) -> i32;
     let (name, image, slots) = module.sm120()?;
     let [first, second] = slots else { return None };
-    let raw = unsafe { (vk.ctx.inst.get_device_proc_addr)(vk.device, c"vkCreateComputeSm120PENGVIN".as_ptr()) }?;
+    let raw = unsafe { (vk.ctx.inst.get_device_proc_addr)(vk.device, c"vkCreateComputeSm120PENGVIN".as_ptr()) };
+    let (Some(raw), Some((count, code))) = (raw, image.split_first_chunk::<4>()) else {
+        if first_refusal(blake3::hash(name.as_bytes()).as_bytes()) {
+            tracing::info!(name, card_takes_ptxas = raw.is_some(), build_has_ptxas = !image.is_empty(), "NVK selected SPIR-V compute");
+        }
+        return None;
+    };
     let create = unsafe { std::mem::transmute::<crate::vk::ffi::PFN_vkVoidFunction, Create>(raw) };
     let layout = *vk.descriptors.set_layouts().first()?;
-    let (count, code) = image.split_first_chunk::<4>()?;
     let registers = u32::from_le_bytes(*count);
     let mut identity = blake3::Hasher::new();
     identity.update(b"sm120-compute");
@@ -580,7 +585,8 @@ pub(super) fn sm120_stage(
         if result != 0 || shader == VK_NULL_HANDLE {
             return Err(format!("{name}: sm120 import failed ({result})"));
         }
-        tracing::info!(name, registers, bytes = code.len(), "NVK selected ptxas compute");
+        let ptxas = include_str!(concat!(env!("OUT_DIR"), "/ptxas.version"));
+        tracing::info!(name, ptxas, registers, bytes = code.len(), "NVK selected ptxas compute");
         Ok((registry.compiled(shader, None), Made::Binary))
     }).inspect_err(|why| tracing::warn!(%why, "using the Vulkan compute shader"))
         .ok().map(|p| p.0).inspect(warm::handoff)

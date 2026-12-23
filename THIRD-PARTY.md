@@ -60,6 +60,10 @@ title functions in `crates/pengvin-runtime/src/phone` follow the phone research 
 reproduced above applies to this work with letilav0 as the copyright holder in place of the holder
 named there.
 
+The texture store reader in `crates/pengvin-formats/src/ttpf.rs` follows the container's layout in
+[Kerosene](https://github.com/ACDevkit/Kerosene) (MIT, Copyright (c) 2026 ACDevkit and the Kerosene
+contributors) and bcpack-rs (MIT OR Apache-2.0, Ahmet Dedeler); no source code copied.
+
 ## VISE native catalog
 
 `crates/pengvin-loader/src/native_catalog.rs` is generated from VISE's
@@ -380,6 +384,8 @@ misrepresented as being the original software.
 `splash.svg` is the project's own logo, and `logo-light.svg` (the README's on a
 light page) is the same with dark lettering. The earlier `splash.png` and `logo.jpg`
 are in the history (`logo.jpg` added in `6e9162f1`).
+The phone's folder icons in `crates/pengvin-runtime/assets/penguins` are drawn from
+that logo.
 
 ## Cal Sans
 

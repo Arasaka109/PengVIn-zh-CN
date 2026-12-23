@@ -180,7 +180,7 @@ mod tests {
             cell: cell(id, true),
             title: None,
         }));
-        // Tile 11 does not show, and its object shows PengVIn's tile 30.
+        // Tile 11 is in a folder, and its object shows PengVIn's tile 30.
         let mut later = fresh.clone();
         later.slots[1].cell = cell(30, true);
         later.slots[4].cell = cell(20, true);

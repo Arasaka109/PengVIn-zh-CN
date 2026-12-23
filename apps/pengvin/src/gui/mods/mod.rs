@@ -43,6 +43,8 @@ pub(super) struct Shelf {
     checkout: Option<PathBuf>,
     /// The rows that have an update.
     updates: Vec<update::Update>,
+    /// The updates running in turn, while they do.
+    queue: Option<update::Queue>,
     reading: u64,
     reader: Reader,
     browser: browser::BrowserState,
@@ -462,6 +464,7 @@ impl App {
             }
             row
         }).collect();
+        ui.set_update_count(count(shelf.updatable().count()));
         ui.set_installed_count(count(shelf.all.iter().filter(|e| !e.offered).count()));
         let mut enabled = shelf.all.iter().filter(|e| e.enabled);
         let first = enabled.next();
@@ -714,6 +717,10 @@ impl App {
         ui.on_toggle(move |file, on| me.toggle_mod(&file, on));
         let me = self.clone();
         ui.on_update(move |file| me.update_mod(&file));
+        let me = self.clone();
+        ui.on_update_all(move || me.update_all());
+        let me = self.clone();
+        ui.on_stop_updates(move || me.stop_updates());
         let me = self.clone();
         ui.on_install(move || me.import_mod());
         let me = self.clone();

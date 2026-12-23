@@ -121,6 +121,8 @@ const CLASS_FLAGS_REFUSED: u32 = 0x405C;
 
 /// The home's fields.
 pub(super) const INPUTS: u64 = 0x40;
+/// The key of the picture behind the grid.
+pub(super) const BACKGROUND: u64 = 0x50;
 pub(super) const PILL_LABEL: u64 = 0x44;
 /// The fields of its [`Pill`], and whether each is a byte.
 const PILL: [(u64, bool); 4] = [
@@ -693,6 +695,19 @@ impl Title {
         let grid = Self::grid(home)?;
         let cell = Self::cell(Self::tile(&grid, slot as u32)?)?;
         (cell.id() == id).then(|| cell.dot())
+    }
+
+    /// Puts picture `key` behind the home's grid.
+    pub(super) fn set_background(self, home: u64, key: u64) -> Result<(), Fault> {
+        if write(home + BACKGROUND, key) {
+            self.notify_field(home + BACKGROUND)?;
+        }
+        Ok(())
+    }
+
+    /// The key of the home's background.
+    pub(super) fn background(home: u64) -> Option<u64> {
+        read(home + BACKGROUND)
     }
 
     /// The home's name pill and Select state.

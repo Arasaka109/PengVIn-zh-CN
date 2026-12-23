@@ -176,7 +176,7 @@ struct State {
     /// Water surfaces and the depths drawn with them, the newest last.
     surfaces: VecDeque<[Arc<NativeImage>; 2]>,
     guides: [Option<Guide>; 3],
-    merged: Option<([u32; 2], [Arc<OwnImage>; 3])>,
+    merged: Option<([u32; 2], [Arc<OwnImage>; 4])>,
 }
 
 static STATE: Mutex<State> = Mutex::new(State {
@@ -239,7 +239,8 @@ fn resolved(state: &State, layer: Layer, pass: u32) -> Option<Traced> {
 
 fn own(size: [u32; 2], format: VkFormat, what: &str) -> Result<Arc<OwnImage>, String> {
     let ctx = backend::get().ok_or("no Vulkan device")?.ctx;
-    let usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
+    // d4r copies what it is given without a view.
+    let usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     OwnImage::new(ctx, size, format, usage, VK_IMAGE_ASPECT_COLOR_BIT, what).map(Arc::new)
 }
 
@@ -385,6 +386,8 @@ pub(super) struct Merged {
     pub normal: Arc<OwnImage>,
     pub specular: Arc<OwnImage>,
     pub distance: Arc<OwnImage>,
+    /// The scene's depth, or the water's or glass's where it lies in front.
+    pub depth: Arc<OwnImage>,
 }
 
 pub(super) struct Scene {
@@ -412,9 +415,10 @@ pub(super) fn merge(cmd: VkCommandBuffer, size: [u32; 2], scene: Scene) -> Resul
             own(size, VK_FORMAT_R8G8B8A8_UNORM, "ray reconstruction normals")?,
             own(size, VK_FORMAT_R8G8B8A8_UNORM, "ray reconstruction specular")?,
             own(size, VK_FORMAT_R16_SFLOAT, "ray reconstruction distance")?,
+            own(size, VK_FORMAT_R32_SFLOAT, "ray reconstruction depth")?,
         ]));
     }
-    static PASS: OnceLock<Result<Storage<9, 0, 12, 6>, String>> = OnceLock::new();
+    static PASS: OnceLock<Result<Storage<10, 0, 12, 6>, String>> = OnceLock::new();
     let pass = PASS
         .get_or_init(|| {
             Storage::new(ctx, include_bytes!(concat!(env!("OUT_DIR"), "/layers.raw.spv")), "ray reconstruction layers")
@@ -422,8 +426,8 @@ pub(super) fn merge(cmd: VkCommandBuffer, size: [u32; 2], scene: Scene) -> Resul
         })
         .as_ref()
         .map_err(Clone::clone)?;
-    let (_, [normal, specular, distance]) = state.merged.clone().unwrap();
-    let fresh: smallvec::SmallVec<[_; 3]> = [&normal, &specular, &distance].into_iter().filter_map(|i| i.to_general()).collect();
+    let (_, [normal, specular, distance, depth]) = state.merged.clone().unwrap();
+    let fresh: smallvec::SmallVec<[_; 4]> = [&normal, &specular, &distance, &depth].into_iter().filter_map(|i| i.to_general()).collect();
     barrier(ctx, cmd, &fresh);
     let [_, up, right, forward] = scene.camera;
     let row = |v: [f32; 3], w: f32| [v[0], v[1], v[2], w].map(f32::to_bits);
@@ -432,11 +436,11 @@ pub(super) fn merge(cmd: VkCommandBuffer, size: [u32; 2], scene: Scene) -> Resul
         *to = from;
     }
     let [opaque, water, glass] = guides.each_ref().map(|g| g.view);
-    let views = [scene.normal, scene.specular, scene.depth.default_view, opaque, water, glass, normal.view, specular.view, distance.view];
+    let views = [scene.normal, scene.specular, scene.depth.default_view, opaque, water, glass, normal.view, specular.view, distance.view, depth.view];
     unsafe { pass.dispatch(cmd, views, [], push, [size[0].div_ceil(8), size[1].div_ceil(8), 1]) };
     barrier(ctx, cmd, &[]);
-    sync::hold(cmd, (guides, scene.depth, normal.clone(), specular.clone(), distance.clone()));
-    Ok(Some(Merged { normal, specular, distance }))
+    sync::hold(cmd, (guides, scene.depth, normal.clone(), specular.clone(), distance.clone(), depth.clone()));
+    Ok(Some(Merged { normal, specular, distance, depth }))
 }
 
 #[cfg(test)]
@@ -445,24 +449,24 @@ mod tests {
 
     #[test]
     #[ignore = "hardware: a Vulkan GPU"]
-    fn the_water_resolve_scales_its_light_and_clears_texels_without_a_ray() {
+    fn the_water_resolve_scales_its_light_dims_what_is_too_bright_and_clears_texels_without_a_ray() {
         let ctx = VkContext::global().expect("Vulkan");
         let host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
         let color = VK_IMAGE_ASPECT_COLOR_BIT;
-        let size = [2u32, 1];
+        let size = [3u32, 1];
         let floats = |v: &[f32]| v.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
         let words = |v: &[u32]| v.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
         let light = [0.5, 0.25, 0.125, 1.0];
         let inputs = [
-            (VK_FORMAT_R32G32B32A32_SFLOAT, floats(&[light, light].concat())),
-            (VK_FORMAT_R32_UINT, words(&[0, u32::MAX])),
-            (VK_FORMAT_R32_SFLOAT, floats(&[8.0; 2])),
-            (VK_FORMAT_R32_SFLOAT, floats(&[1.0; 2])),
-            (VK_FORMAT_R8G8B8A8_UNORM, [128, 128, 128, 16].repeat(2)),
-            (VK_FORMAT_R32_SFLOAT, floats(&[0.5; 2])),
+            (VK_FORMAT_R32G32B32A32_SFLOAT, floats(&[light, light, [96.0, 48.0, 24.0, 1.0]].concat())),
+            (VK_FORMAT_R32_UINT, words(&[0, u32::MAX, 0])),
+            (VK_FORMAT_R32_SFLOAT, floats(&[8.0; 3])),
+            (VK_FORMAT_R32_SFLOAT, floats(&[1.0; 3])),
+            (VK_FORMAT_R8G8B8A8_UNORM, [128, 128, 128, 16].repeat(3)),
+            (VK_FORMAT_R32_SFLOAT, floats(&[0.5; 3])),
             // The output and the guide, as an earlier frame left them.
-            (VK_FORMAT_R32_UINT, words(&[0xdead_beef; 2])),
-            (VK_FORMAT_R32G32B32A32_UINT, words(&[7; 8])),
+            (VK_FORMAT_R32_UINT, words(&[0xdead_beef; 3])),
+            (VK_FORMAT_R32G32B32A32_UINT, words(&[7; 12])),
         ];
         let usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
         let images = inputs.each_ref().map(|(format, bytes)| {
@@ -477,8 +481,8 @@ mod tests {
         });
         let scales = ctx.create_buffer(16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, host, true).unwrap();
         unsafe { scales.mapped.cast::<[f32; 4]>().write_unaligned([4.0, 0.5, 1.0, 0.0]) };
-        let lit = ctx.create_buffer(8, VK_BUFFER_USAGE_TRANSFER_DST_BIT, host, false).unwrap();
-        let guide = ctx.create_buffer(32, VK_BUFFER_USAGE_TRANSFER_DST_BIT, host, false).unwrap();
+        let lit = ctx.create_buffer(12, VK_BUFFER_USAGE_TRANSFER_DST_BIT, host, false).unwrap();
+        let guide = ctx.create_buffer(48, VK_BUFFER_USAGE_TRANSFER_DST_BIT, host, false).unwrap();
         let whole = VkBufferImageCopy2::packed(0, VkImageSubresourceLayers::single(color, 0, 0), [size[0], size[1], 1]);
         let pass = resolve(ctx, Layer::Water).unwrap();
         ctx.submit_one_shot(ctx.compute_queue(), |cmd| {
@@ -497,10 +501,11 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        let [traced, bare] = unsafe { lit.mapped.cast::<[u32; 2]>().read_unaligned() };
-        let guide = unsafe { guide.mapped.cast::<[[u32; 4]; 2]>().read_unaligned() };
-        let unit = 2f32.powi((traced >> 27) as i32 - 24);
-        assert_eq!([0, 9, 18].map(|at| ((traced >> at) & 511) as f32 * unit), [1.0, 0.5, 0.25], "four times a half");
+        let [traced, bare, bright] = unsafe { lit.mapped.cast::<[u32; 3]>().read_unaligned() };
+        let guide = unsafe { guide.mapped.cast::<[[u32; 4]; 3]>().read_unaligned() };
+        let light = |word: u32| [0, 9, 18].map(|at| ((word >> at) & 511) as f32 * 2f32.powi((word >> 27) as i32 - 24));
+        assert_eq!(light(traced), [1.0, 0.5, 0.25], "four times a half");
+        assert_eq!(light(bright), [96.0, 48.0, 24.0], "dimmed to 48 in its own colour, then scaled");
         assert_eq!(bare, 0, "no ray");
         assert_eq!(guide[0][1..3], [0.5f32.to_bits(), 8.0f32.to_bits()], "depth and distance");
         assert_eq!(guide[1], [0; 4]);

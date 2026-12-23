@@ -750,6 +750,7 @@ fn pump_events(display: &'static DisplayServer, handle: WindowHandle) {
                 "x11 events",
                 0,
                 move || {
+                    pengvin_linux::thread::prefer_latency();
                     let mut down = [false; 256];
                     let mut last_release = None;
                     while let Some(event) = display.wait_event() {

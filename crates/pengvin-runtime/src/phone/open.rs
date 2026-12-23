@@ -30,8 +30,9 @@ const GONE: Duration = Duration::from_secs(2);
 const MOST_WAITING: usize = 64;
 
 /// Where presses come from; each holds its own.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Source {
+    #[default]
     Pad,
     Keys,
     Mouse,
@@ -87,6 +88,8 @@ struct Open {
     screen: Option<u64>,
     seen: Instant,
     frames: u32,
+    /// The app it was opened from, which Back goes to.
+    under: Option<u32>,
     /// Whether a menu was up at the last look; the first look only notes it.
     menu: Option<bool>,
 }
@@ -95,6 +98,8 @@ struct Open {
 pub(super) struct Apps {
     open: Option<Open>,
     held: [Held; 3],
+    /// What the last press was made on.
+    source: Source,
     /// The press the home screen took and nobody asked for yet, 0 for none.
     asked: u8,
     /// Whether the home's focus is still on its way to a tile.
@@ -103,6 +108,10 @@ pub(super) struct Apps {
 }
 
 impl Apps {
+    pub(super) fn source(&self) -> Source {
+        self.source
+    }
+
     /// The home screen or an app takes presses from now on: one that is down already is not its.
     pub(super) fn anew(&mut self) {
         for held in &mut self.held {
@@ -156,13 +165,29 @@ impl Apps {
             screen: None,
             seen: now,
             frames: 0,
+            under: None,
             menu: None,
         });
-        // What was pressed before is not its.
+        self.start(app);
+        true
+    }
+
+    /// The open app gives its place on the screen to `app`, and has it back when that closes by
+    /// Back; false when none is open.
+    pub(super) fn enter(&mut self, app: u32) -> bool {
+        let Some(open) = &mut self.open else {
+            return false;
+        };
+        open.under = Some(std::mem::replace(&mut open.app, app));
+        self.start(app);
+        true
+    }
+
+    /// `app` has the screen: what was pressed before is not its.
+    fn start(&mut self, app: u32) {
         self.drop_presses();
         self.anew();
         self.news.push_back((app, News::Opened));
-        true
     }
 
     fn drop_presses(&mut self) {
@@ -170,14 +195,21 @@ impl Apps {
             .retain(|(_, n)| !matches!(n, News::Press { .. } | News::Wheel(_)));
     }
 
-    /// Closes the open app; false when none is. Presses it has not heard go with it.
+    /// Closes the open app; true when none has the screen after it. Presses it has not heard go
+    /// with it.
     pub(super) fn close(&mut self, why: Why) -> bool {
-        let Some(open) = self.open.take() else {
+        let Some(mut open) = self.open.take() else {
             return false;
         };
         self.drop_presses();
         self.news.push_back((open.app, News::Closed(why)));
-        true
+        let Some(under) = open.under.take().filter(|_| why == Why::Back) else {
+            return true;
+        };
+        open.app = under;
+        self.open = Some(open);
+        self.start(under);
+        false
     }
 
     /// One poll of `source` with `down` held: the presses to keep from the title, every one while an
@@ -193,6 +225,9 @@ impl Apps {
         let stale = std::mem::take(&mut held.stale);
         held.hidden &= down;
         let pressed = down & !before;
+        if pressed != 0 {
+            self.source = source;
+        }
         if pressed & ARROWS != 0 {
             held.since = Some(now);
         }
@@ -514,6 +549,43 @@ mod tests {
             assert_eq!(closed == 1, closes, "{name}");
             assert_eq!(apps.app().is_none(), closes, "{name}");
         }
+    }
+
+    #[test]
+    fn back_from_an_app_goes_to_the_one_it_was_opened_from() {
+        const INNER: u32 = 8;
+        type Case<'a> = (&'a str, Why, &'a [(u32, News)], Option<u32>);
+        let cases: [Case; 2] = [
+            (
+                "back",
+                Why::Back,
+                &[(INNER, News::Closed(Why::Back)), (APP, News::Opened)],
+                Some(APP),
+            ),
+            (
+                "the phone put away",
+                Why::Away,
+                &[(INNER, News::Closed(Why::Away))],
+                None,
+            ),
+        ];
+        for (name, why, want, open) in cases {
+            let now = Instant::now();
+            let mut apps = opened(now);
+            apps.drawn(SCREEN, now);
+            apps.poll(Source::Pad, ACCEPT, now, 0);
+            assert!(apps.enter(INNER));
+            assert_eq!(apps.next(), Some((INNER, News::Opened)), "{name}");
+            apps.poll(Source::Pad, ACCEPT, now, 0);
+            assert_eq!(apps.next(), None, "{name}: the press that opened it");
+            assert_eq!(apps.screen(), Some(SCREEN), "{name}: the same screen");
+            assert_eq!(apps.close(why), open.is_none(), "{name}");
+            let news: Vec<_> = std::iter::from_fn(|| apps.next()).collect();
+            assert_eq!(news, want, "{name}");
+            assert_eq!(apps.app(), open, "{name}");
+            assert_eq!(apps.close(Why::Back), open.is_some(), "{name}");
+        }
+        assert!(!Apps::default().enter(INNER), "none is open");
     }
 
     #[test]

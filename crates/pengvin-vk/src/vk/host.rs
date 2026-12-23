@@ -244,16 +244,32 @@ pub fn driver_mesh_batches(driver: u32) -> MeshBatches {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct QueueFacts {
     pub extra_groups_costly: bool,
+    /// Concurrent submissions across more than one active compute queue on this host spill the
+    /// kernel scheduler onto hardware pipes that intermittently drop EOP fence interrupts
+    /// (~500 ms fallback timer stalls on RDNA 2 MEC1 pipes 2–3 under RADV).
+    pub single_active_compute_queue: bool,
     pub provider_takes_a_queue: bool,
 }
 
 impl QueueFacts {
-    pub(super) fn of(driver: u32, arena: bool, compute_lanes: bool) -> Self {
+    pub(super) fn of(
+        driver: u32,
+        vendor: u32,
+        device: u32,
+        name: &str,
+        arena: bool,
+        compute_lanes: bool,
+    ) -> Self {
         // Named for what the host does, never for who made it. Extra channel groups were
-        // proved costly on NVIDIA's GSP firmware (#755 U70, the plan `kowalski` made); the
+        // proved costly on NVIDIA's GSP firmware (#755 U70, the plan `kowalski` made);
+        // concurrent compute-queue submits on RDNA 2 under RADV spill amdgpu's scheduler onto
+        // MEC1 pipes 2–3 whose dropped EOP interrupts hit the 500 ms fence fallback timer; the
         // arena's sparse binds need a queue wherever the arena is the provider.
+        let single_active_compute_queue =
+            driver == VK_DRIVER_ID_MESA_RADV && MenuFacts::resolve(vendor, device, name).rdna == Rdna::Rdna2;
         Self {
             extra_groups_costly: driver == VK_DRIVER_ID_NVIDIA_PROPRIETARY || !compute_lanes,
+            single_active_compute_queue,
             provider_takes_a_queue: arena,
         }
     }
@@ -1866,6 +1882,28 @@ mod tests {
         assert_eq!(buckets.bucket_for_words(993_295, nv.precompile_heavy_bytes_per_word), 1);
         assert_eq!(buckets.bucket_for_words(1_561_232, nv.precompile_heavy_bytes_per_word), 1);
         assert_eq!(buckets.bucket_for_words(2_036_072, nv.precompile_heavy_bytes_per_word), 2);
+    }
+
+    #[test]
+    fn queue_facts_limits_active_compute_queues_on_rdna2_radv_only() {
+        let cases = [
+            ("RDNA 2 Navi 23 RADV", VK_DRIVER_ID_MESA_RADV, 0x1002, 0x73ff, "AMD Radeon RX 6600", true, false, true),
+            ("RDNA 2 Navi 22 RADV", VK_DRIVER_ID_MESA_RADV, 0x1002, 0x73df, "AMD Radeon RX 6750 XT", true, false, true),
+            ("RDNA 2 iGPU RADV", VK_DRIVER_ID_MESA_RADV, 0x1002, 0x1681, "AMD Radeon 680M", true, false, true),
+            ("RDNA 2 compute_lanes off", VK_DRIVER_ID_MESA_RADV, 0x1002, 0x73ff, "AMD Radeon RX 6600", false, true, true),
+            ("RDNA 3 Navi 31 RADV", VK_DRIVER_ID_MESA_RADV, 0x1002, 0x744c, "AMD Radeon RX 7900 XTX", true, false, false),
+            ("RDNA 4 RADV", VK_DRIVER_ID_MESA_RADV, 0x1002, 0x7550, "AMD Radeon RX 9070 XT", true, false, false),
+            ("RDNA 2 non-RADV", 0, 0x1002, 0x73ff, "AMD Radeon RX 6600", true, false, false),
+            ("NVIDIA proprietary", VK_DRIVER_ID_NVIDIA_PROPRIETARY, 0x10de, 0x2684, "RTX 4090", true, true, false),
+        ];
+        for (label, driver, vendor, device, name, compute_lanes, want_costly, want_single) in cases {
+            let facts = QueueFacts::of(driver, vendor, device, name, false, compute_lanes);
+            assert_eq!(
+                (facts.extra_groups_costly, facts.single_active_compute_queue),
+                (want_costly, want_single),
+                "{label}"
+            );
+        }
     }
 
 }

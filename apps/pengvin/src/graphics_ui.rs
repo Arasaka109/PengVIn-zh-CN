@@ -1,5 +1,7 @@
 //! The `[graphics]` rows as the launcher and the PengVIn menu both show them: order, choices, inheritance and warnings.
 
+pub mod impact;
+
 use std::sync::OnceLock;
 
 use pengvin_core::config::{Entry, Origins, Section, Shape, Source};

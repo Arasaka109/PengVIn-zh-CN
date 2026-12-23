@@ -11,7 +11,6 @@ use std::ptr;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-const SEEN: usize = 0x940_bff0;
 const SEEN_END: usize = 0x957_f170;
 const LATE: usize = 0x765_b1f0;
 const EARLY: usize = 0x765_b1b0;
@@ -154,7 +153,8 @@ impl Marks {
 
     unsafe fn share(&self, phase: *const Phase, mask: u64) -> bool {
         unsafe {
-            let (first, end) = (base() + SEEN, read::<usize>(base() + SEEN_END));
+            let first = pengvin_game::scene_pool::queue(base());
+            let end = read::<usize>(base() + SEEN_END);
             let seen = end.saturating_sub(first) / size_of::<Seen>();
             let cost = self.cost(phase);
             let wanted = (cost.load(Ordering::Relaxed) / SHARE_TICKS).min(hands()) as usize;

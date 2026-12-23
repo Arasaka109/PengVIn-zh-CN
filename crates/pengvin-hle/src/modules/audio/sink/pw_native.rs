@@ -24,6 +24,7 @@ const SPA_TYPE_OBJECT: u32 = 15;
 const SPA_TYPE_OBJECT_FORMAT: u32 = 0x40003;
 const SPA_PARAM_ENUM_FORMAT: u32 = 3;
 pub(super) const SCRATCH_FRAMES: usize = 8192;
+const MIN_CYCLE_FRAMES: u32 = 512;
 const STREAMING_TIMEOUT: Duration = Duration::from_secs(2);
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -813,7 +814,7 @@ fn open_stream(spec: AudioSpec, sinks: Arc<Mutex<Vec<Arc<SharedState>>>>) -> Res
     INIT.call_once(|| unsafe { init(std::ptr::null_mut(), std::ptr::null_mut()) });
 
     let channels = spec.channels as usize;
-    let cycle_frames = spec.period_frames.next_power_of_two();
+    let cycle_frames = spec.period_frames.next_power_of_two().max(MIN_CYCLE_FRAMES);
     let loop_name = CString::new("pengvin-audio").map_err(|e| e.to_string())?;
     let props_str = CString::new(format!(
         "media.type=Audio media.category=Playback media.role=Game node.name=pengvin-audio node.latency={}/{}",

@@ -224,11 +224,10 @@ impl Slot {
         let instance = self.instance.as_ref().ok_or("missing DLSS instance")?;
         let mut specular_hit_distance = RawImage::default();
         if let Some(guides) = guides {
-            specular_hit_distance = guides.hit_distance;
             input.view = guides.view;
             input.projection = guides.projection;
             input.material = guides.images;
-            let resources = instance.borrowed.bind(guides, &mut input.base);
+            let resources = instance.borrowed.bind(guides, &mut input.base, &mut specular_hit_distance);
             sync::hold(cmd, (Arc::clone(instance), resources));
         } else {
             sync::hold(cmd, Arc::clone(instance));

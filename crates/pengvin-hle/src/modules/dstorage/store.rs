@@ -359,7 +359,7 @@ pub fn open(dir: PathBuf, cap: u64) {
     }
     STATE.store(LOADING, Release);
     let started = std::thread::Builder::new().name("decoded store".into()).spawn(move || {
-        pengvin_linux::thread::lower_current(19);
+        let _ = pengvin_linux::thread::fall_behind();
         let Some(store) = STORE.get() else { return };
         match load(store, &dir) {
             Ok(files) => {

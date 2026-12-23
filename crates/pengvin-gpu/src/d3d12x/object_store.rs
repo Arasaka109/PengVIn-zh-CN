@@ -297,9 +297,10 @@ impl ObjectStore {
         let open = self.dir_names();
         let budget = crate::settings::settings().shader_cache_bytes;
         let active = budget::Active::of(self);
-        let pruned = std::thread::Builder::new()
-            .name("shader-objects-prune".into())
-            .spawn(move || budget::maintain(&base, &open, budget, active));
+        let pruned = pengvin_linux::thread::spawn(pengvin_linux::thread::Class::Background, "shader-objects-prune", 0, move || {
+            let _ = pengvin_linux::thread::fall_behind();
+            budget::maintain(&base, &open, budget, active)
+        });
         if let Err(err) = pruned {
             tracing::warn!(%err, "shader objects of other identities left on disk");
         }

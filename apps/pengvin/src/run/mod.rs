@@ -215,6 +215,7 @@ pub(crate) fn title_spec(plan: &Plan, resolved: &crate::settings::Resolved, titl
         unit: plan.scope.then(|| Unit {
             name: format!("pengvin-title-{}", std::process::id()),
             memory_mib: plan.memory_max_mib,
+            cpu_weight: pengvin_linux::cpu::title_weight(),
             swap: plan.settings.run.swap_max,
             stop_within_s: None,
         }),

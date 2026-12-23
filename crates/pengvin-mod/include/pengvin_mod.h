@@ -1383,21 +1383,23 @@ typedef struct pengvin_window_api {
    player's input reaches the home again. */
 #define PENGVIN_PHONE_APP_OVERLAY 4u
 
-/* An app: a tile on the home screen. Choosing it gives it the phone's screen and the player's presses
-   until Back. Every callback is optional, comes on the title's script thread and must return at
-   once. It can call natives, as whichever script runs then: what has to belong to one script is for
-   the mod's tick. */
+/* An app: a tile on the home screen, which the player can put in folders. Choosing it gives it the
+   phone's screen and the player's presses until Back. Every callback is optional, comes on the
+   title's script thread and must return at once. It can call natives, as whichever script runs then:
+   what has to belong to one script is for the mod's tick. */
 typedef struct pengvin_phone_app {
     uint32_t size; /* sizeof(pengvin_phone_app_t) */
     uint32_t flags; /* PENGVIN_PHONE_APP_* */
-    /* The app's own among this mod's, the same from run to run. 1 to 64 bytes. */
+    /* The app's own among this mod's, the same from run to run: its place is kept by it. 1 to 64
+       bytes. */
     pengvin_utf8_t key;
     pengvin_utf8_t name; /* 1 to 128 bytes */
     const uint8_t *icon; /* icon_width * icon_height RGBA pixels, or NULL */
     uint32_t icon_width;
     uint32_t icon_height;
     /* The key of a picture in the title's store for the tile to show, which stays empty when there
-       is none of that key; 0 for icon, or a stock one without it. */
+       is none of that key; 0 for icon, or a stock one without it. With both, icon is for where
+       PengVIn draws it, such as in a folder: a picture a mod made shows there only so. */
     uint64_t title_icon;
     uint32_t title_app; /* the id of the title's app the tile opens, or 0 */
     uint32_t reserved; /* 0 */
@@ -1422,11 +1424,12 @@ typedef struct pengvin_phone_state {
     uint32_t flags; /* PENGVIN_PHONE_STATE_* */
     uint32_t selected; /* the id of the tile that has the focus, or 0 */
     int32_t slot; /* its place on the grid from 0, or -1 */
-    uint32_t open; /* the id of the app a mod added that is open, or 0 */
+    uint32_t open; /* the id of the app a mod added that is open, or of PengVIn's own window; or 0 */
     uint32_t reserved;
 } pengvin_phone_state_t;
 
 #define PENGVIN_PHONE_TILE_MOD 1u /* a mod or PengVIn added it */
+#define PENGVIN_PHONE_TILE_FOLDER 2u
 #define PENGVIN_PHONE_TILE_LOCKED 4u /* it cannot be opened now */
 #define PENGVIN_PHONE_TILE_MARK 8u
 #define PENGVIN_PHONE_TILE_SHOWN 16u /* it is on one of the rows that show */
@@ -1435,7 +1438,7 @@ typedef struct pengvin_phone_tile {
     uint32_t id;
     uint32_t flags; /* PENGVIN_PHONE_TILE_* */
     uint32_t label; /* the hash of its name among the title's texts, or 0 */
-    uint32_t reserved;
+    uint32_t folder; /* the id of the folder it is in, or 0 on the home */
     uint64_t icon; /* the key of its picture in the title's store, or 0 */
     char name[96]; /* UTF-8 ending in a NUL, cut short when longer */
 } pengvin_phone_tile_t;
@@ -1469,8 +1472,8 @@ typedef struct pengvin_phone_api {
     bool (*close)(uintptr_t ctx, uint32_t id);
     /* false when out is NULL or its size is below 24. */
     bool (*state)(uintptr_t ctx, pengvin_phone_state_t *out);
-    /* Writes at most cap of the home's tiles in order, stride bytes apart. How many there are; 0
-       while the home is away or for a stride below 120. */
+    /* Writes at most cap tiles, stride bytes apart: the home's in order, then those in each folder.
+       How many there are; 0 while the home is away or for a stride below 120. */
     uint32_t (*tiles)(uintptr_t ctx, pengvin_phone_tile_t *out, uint32_t stride, uint32_t cap);
 } pengvin_phone_api_t;
 

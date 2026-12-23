@@ -256,18 +256,9 @@ fn number<T: std::str::FromStr>(path: &Path) -> Option<T> {
     std::fs::read_to_string(path).ok()?.trim().parse().ok()
 }
 
-/// amdgpu's count of the card's memory, else the largest size any of its BARs can be resized to: in
-/// `resourceN_resize`, bit n stands for 2^n MiB.
+/// amdgpu's count of the card's memory, else the largest size any of its BARs can be resized to.
 fn memory(device: &Path) -> Option<u64> {
-    number(&device.join("mem_info_vram_total")).or_else(|| {
-        (0..6)
-            .filter_map(|bar| {
-                let sizes = std::fs::read_to_string(device.join(format!("resource{bar}_resize"))).ok()?;
-                let sizes = u64::from_str_radix(sizes.trim(), 16).ok().filter(|&sizes| sizes != 0)?;
-                (1u64 << 20).checked_mul(1u64.checked_shl(63 - sizes.leading_zeros())?)
-            })
-            .max()
-    })
+    number(&device.join("mem_info_vram_total")).or_else(|| pengvin_core::gpu::resizable_bar(device))
 }
 
 #[cfg(test)]

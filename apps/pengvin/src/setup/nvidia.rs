@@ -205,7 +205,8 @@ pub fn dlss_ready(files: &Files) -> bool {
 const D4R_STAMP: &str = ".pengvin-d4r";
 
 fn d4r_stamp() -> String {
-    tool::sha256(format!("{D4R}\n{KIT}\n{}", include_str!("dlss.cpp")).as_bytes())
+    let own = [include_str!("dlss.cpp"), include_str!("guides.comp")].concat();
+    tool::sha256(format!("{D4R}\n{KIT}\n{own}").as_bytes())
 }
 
 fn current_build(dir: &Path) -> bool {

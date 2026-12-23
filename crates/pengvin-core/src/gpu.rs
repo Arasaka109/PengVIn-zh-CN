@@ -36,8 +36,19 @@ fn vram(dir: &Path) -> Option<u64> {
     read(dir.join("mem_info_vram_total"))?.parse().ok()
 }
 
+/// Largest size any of the card's BARs can be resized to: in `resourceN_resize`, bit `n` stands for `2^n` MiB.
+pub fn resizable_bar(dir: &Path) -> Option<u64> {
+    (0..6)
+        .filter_map(|bar| {
+            let sizes = read(dir.join(format!("resource{bar}_resize")))?;
+            let sizes = u64::from_str_radix(&sizes, 16).ok().filter(|&sizes| sizes != 0)?;
+            (1u64 << 20).checked_mul(1u64.checked_shl(63 - sizes.leading_zeros())?)
+        })
+        .max()
+}
+
 fn memory(dir: &Path) -> u64 {
-    vram(dir).max(memory_bar(dir)).unwrap_or(0)
+    vram(dir).max(resizable_bar(dir)).max(memory_bar(dir)).unwrap_or(0)
 }
 
 fn memory_bar(dir: &Path) -> Option<u64> {
@@ -52,13 +63,23 @@ fn memory_bar(dir: &Path) -> Option<u64> {
         .max()
 }
 
+/// Whether sysfs shows an AMD APU carve-out (all VRAM CPU-visible and larger than its PCIe BAR).
+pub fn shares_ram(dir: &Path) -> bool {
+    let (Some(bar), Some(total), Some(visible)) = (
+        memory_bar(dir),
+        vram(dir),
+        read(dir.join("mem_info_vis_vram_total")).and_then(|text| text.parse::<u64>().ok()),
+    ) else {
+        return false;
+    };
+    visible == total && visible > bar
+}
+
 pub fn pci_window(dir: &Path) -> Option<u64> {
-    let bar = memory_bar(dir)?;
-    let visible = read(dir.join("mem_info_vis_vram_total")).and_then(|text| text.parse::<u64>().ok());
-    if visible.is_some_and(|bytes| bytes > bar && Some(bytes) == vram(dir)) {
+    if shares_ram(dir) {
         return None;
     }
-    Some(bar)
+    memory_bar(dir)
 }
 
 pub fn gpus() -> Vec<Gpu> {
@@ -119,4 +140,33 @@ pub fn pcie_ends(device: &Path) -> Vec<(PathBuf, u32, u32)> {
             Some((dir.to_path_buf(), lanes, number(dir.join("max_link_width")).unwrap_or(lanes)))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TempDir(PathBuf);
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn memory_uses_resizable_bar_capacity_when_window_is_small() {
+        let dir = TempDir(std::env::temp_dir().join(format!("pengvin-core-gpu-test-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let resource = "\
+0x00000000fb000000 0x00000000fbffffff 0x0000000000040200
+0x000000f800000000 0x000000f80fffffff 0x000000000014220c
+";
+        std::fs::write(dir.0.join("resource"), resource).unwrap();
+        // Bit 14 = 2^14 MiB = 16 GiB, larger than the 256 MiB BAR window.
+        std::fs::write(dir.0.join("resource1_resize"), "0000000000007fc0\n").unwrap();
+        assert_eq!(resizable_bar(&dir.0), Some(16 << 30));
+        assert_eq!(memory(&dir.0), 16 << 30);
+    }
 }

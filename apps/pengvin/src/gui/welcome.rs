@@ -15,7 +15,7 @@ use crate::settings;
 pub(super) struct Welcome {
     game: Option<PathBuf>,
     saves: Vec<PathBuf>,
-    gpu: usize,
+    pub(super) gpu: usize,
     /// 0 lets the compositor choose; above, one of the monitors found, counted from 1.
     monitor: usize,
     /// 0 matches the display; above, one of `sizes`, counted from 1.
@@ -213,7 +213,10 @@ impl App {
             });
         });
         let me = self.clone();
-        app.on_welcome_pick_gpu(move |index| me.welcome_edit(|welcome| welcome.gpu = usize::try_from(index).unwrap_or(0)));
+        app.on_welcome_pick_gpu(move |index| {
+            me.welcome_edit(|welcome| welcome.gpu = usize::try_from(index).unwrap_or(0));
+            me.refresh();
+        });
         let me = self.clone();
         app.on_welcome_pick_monitor(move |index| {
             me.welcome_edit(|welcome| {

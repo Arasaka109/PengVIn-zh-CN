@@ -6,6 +6,7 @@ pub(crate) mod provenance;
 use pengvin_core::bench_stats::ShaderObjectCache;
 pub use pengvin_core::measurement::benchmark::Segment;
 pub(crate) mod stats;
+pub(crate) mod tuning;
 
 use serde::{Deserialize, Serialize};
 

@@ -694,10 +694,27 @@ unsafe extern "win64" fn hk_settings_update(app: usize) {
 fn described(hash: u32) -> Option<*const u8> {
     let setting = tabs::settings().find(|setting| setting.desc.hash() == hash)?;
     let note = setting.note.and_then(|note| note());
-    let pinned = setting.keys().iter().any(|key| config::pinned(key)).then(|| "Launch options override saved settings.".to_owned());
-    let notes: Vec<String> = note.into_iter().chain(pinned).collect();
-    let help = own_text(hash).and_then(|text| std::str::from_utf8(text.strip_suffix(b"\0").unwrap_or(text)).ok()).unwrap_or("");
-    help_with_notes(help, &notes).map(|text| intern(&text).as_ptr())
+    let pinned = setting.keys().iter().any(|key| config::pinned(key));
+    focused_help(setting, note, pinned).map(|text| intern(&text).as_ptr())
+}
+
+fn focused_help(setting: &tabs::Setting, note: Option<String>, pinned: bool) -> Option<String> {
+    use crate::graphics_ui;
+
+    let key = *setting.keys().first()?;
+    let native = own_text(setting.desc.hash())
+        .and_then(|text| std::str::from_utf8(text.strip_suffix(b"\0").unwrap_or(text)).ok())
+        .unwrap_or("");
+    let impact = graphics::impact_help(key, native);
+    let mut notes = Vec::new();
+    if impact.is_some() && graphics_ui::next_launch(key) {
+        notes.push(graphics_ui::NEXT_LAUNCH.to_owned());
+    }
+    notes.extend(note);
+    if pinned {
+        notes.push(graphics::PINNED_NOTE.to_owned());
+    }
+    help_with_notes(impact.as_deref().unwrap_or(native), &notes).or(impact)
 }
 
 /// A row's help, then its notes, one per line; `None` without notes, so the help shows as it is.
@@ -938,6 +955,43 @@ mod tests {
         assert_eq!(help_with_notes("Renders lower, then upscales.", &notes).as_deref(), Some("Renders lower, then upscales.\nRestart required. Current: DLSS."));
         assert_eq!(help_with_notes("", &notes).as_deref(), Some("Restart required. Current: DLSS."));
         assert_eq!(help_with_notes("Renders lower, then upscales.", &[]), None);
+    }
+
+    #[test]
+    fn graphics_focus_shows_the_tradeoff_and_keeps_native_notes() {
+        use crate::graphics_ui;
+        use crate::pengvin_menu::shared;
+
+        for setting in tabs::settings() {
+            let key = setting.keys()[0];
+            if !key.starts_with("graphics.") && !key.starts_with("display.") {
+                continue;
+            }
+            let impact = graphics_ui::impact::lookup(key)
+                .unwrap_or_else(|| panic!("missing help for {key}"));
+            let help =
+                focused_help(setting, None, false).expect("a description even without notes");
+            assert!(help.contains(impact.performance), "{key}");
+            if shared::FOV.contains(&key) {
+                let native = gameplay_fov::text(setting.desc.hash()).expect("camera description");
+                assert!(help.contains(&native), "{key}");
+            } else {
+                assert!(help.contains(impact.visual), "{key}");
+            }
+            assert_eq!(
+                help.ends_with(graphics_ui::NEXT_LAUNCH),
+                graphics_ui::next_launch(key),
+                "{key}"
+            );
+            let note = "current-value";
+            let noted = focused_help(setting, Some(note.to_owned()), true).expect("notes");
+            assert!(
+                noted.contains(&help)
+                    && noted.contains(note)
+                    && noted.contains(graphics::PINNED_NOTE),
+                "{key}"
+            );
+        }
     }
 
     #[test]

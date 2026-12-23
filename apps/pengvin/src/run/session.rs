@@ -47,6 +47,7 @@ pub enum Setup<'a> {
     Skip,
     Gameplay(&'a Reporter),
     Benchmark(&'a Reporter),
+    Tuning,
 }
 
 pub struct Session {
@@ -115,7 +116,12 @@ impl Session {
         // read stops the run, as a later menu save would replace it unread; a config.toml or saves folder that
         // cannot be written only leaves the move to the next run.
         *step = StartupStep::SettingsMigration;
-        if let Some(planned) = crate::pengvin_menu::config::ini_move(&resolved).map_err(|failure| vec![failure])? {
+        // Tuning uses a disposable config. Migrating here would remove settings
+        // from the player's ini and discard them with the temporary profile.
+        if !matches!(setup, Setup::Tuning)
+            && let Some(planned) =
+                crate::pengvin_menu::config::ini_move(&resolved).map_err(|failure| vec![failure])?
+        {
             let ini = planned.ini.clone();
             let note = match crate::pengvin_menu::config::apply_ini_move(&resolved.file, planned) {
                 Ok(made) => made.note(),
@@ -129,7 +135,9 @@ impl Session {
             (resolved, plan) = resolve(step)?;
             plan.notes.push(Note::Settings(note));
         }
-        if let Setup::Gameplay(reporter) | Setup::Benchmark(reporter) = setup {
+        if matches!(setup, Setup::Tuning) {
+            prepare_tuning(&mut plan.settings, &mut plan.notes).map_err(|why| vec![why])?;
+        } else if let Setup::Gameplay(reporter) | Setup::Benchmark(reporter) = setup {
             use crate::setup::installing;
 
             let mut pending: Vec<_> = plan.notes.iter().filter_map(|note| match note {
@@ -188,6 +196,37 @@ impl Session {
             _watch: watch,
         })
     }
+}
+
+// A temporary test must not download or rebuild components. As in gameplay,
+// missing optional ray regeneration can fall back to the title’s noise filters.
+fn prepare_tuning(settings: &mut settings::Settings, notes: &mut [Note]) -> Result<(), Failure> {
+    for note in notes {
+        match note {
+            // The plan also requests Mesa for stale or broken installs. The
+            // usual missing-component message would mislabel NVK as RADV.
+            Note::Graphics(Step::Mesa, _) => {
+                return Err(Failure::Driver(format!(
+                    "Rebuild {} in Graphics Components before testing.",
+                    Mesa::of(settings).title()
+                )));
+            }
+            Note::Graphics(Step::RayRegeneration, _) => {
+                settings.display.ray_regeneration = false;
+                *note = Note::Settings(
+                    "The title will use its own noise filters for this test.".into(),
+                );
+            }
+            Note::Graphics(step, _) => {
+                return Err(Failure::Config(format!(
+                    "{}. Run Setup before testing.",
+                    step.missing(settings)
+                )));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn take_run_lock(
@@ -304,7 +343,7 @@ struct HostState {
     device_lost: bool,
     protocol_errors: u64,
     transport_baseline: u64,
-    exit_code: Option<u8>,
+    outcome: Option<(u8, cli::Status)>,
 }
 
 impl SessionFile {
@@ -594,6 +633,11 @@ impl Session {
 }
 
 impl<'a> BenchmarkHost<'a> {
+    /// Temporary tuning runs must not compete with regular runs in benchmark history.
+    pub(crate) fn isolate(&mut self, scratch: &Path) {
+        self.directory = scratch.join("reports");
+    }
+
     fn open(
         session_id: String,
         link: Arc<BenchmarkLink>,
@@ -633,7 +677,7 @@ impl<'a> BenchmarkHost<'a> {
                 device_lost: false,
                 protocol_errors: 0,
                 transport_baseline: 0,
-                exit_code: None,
+                outcome: None,
             }),
         })
     }
@@ -848,7 +892,7 @@ impl<'a> BenchmarkHost<'a> {
             // The first run's startup window is still timing: the lost run must not end the title on its card,
             // so the clock stops before the session file is written.
             self.clock().disarm();
-            state.exit_code = Some(1);
+            state.outcome = Some((1, cli::Status::IncompleteEvidence));
             state.protocol_errors = 0;
             state.transport_baseline = transport_errors;
             self.update(&state.file);
@@ -862,7 +906,7 @@ impl<'a> BenchmarkHost<'a> {
         if let Err(error) = self.link.reply(key, reply) {
             self.reporter
                 .note(&format!("benchmark acknowledgement: {error}"));
-            state.exit_code = Some(1);
+            state.outcome = Some((1, cli::Status::ExportFailed));
         }
     }
 
@@ -901,7 +945,7 @@ impl<'a> BenchmarkHost<'a> {
         result: &Result<Option<Ran>, Failure>,
         launch: bool,
         before_title: Option<cli::Status>,
-    ) -> Option<u8> {
+    ) -> Option<(u8, cli::Status)> {
         let mut state = self.state();
         let elapsed = cli::now_ns().saturating_sub(self.link.origin_ns);
         let ran = result.as_ref().ok().and_then(Option::as_ref);
@@ -925,7 +969,7 @@ impl<'a> BenchmarkHost<'a> {
                 self.complete(&mut state, exit, stop, elapsed, lost);
             }
         }
-        state.exit_code
+        state.outcome
     }
 
     fn complete(
@@ -1047,7 +1091,7 @@ impl<'a> BenchmarkHost<'a> {
             status,
             path: run.path.clone(),
         });
-        state.exit_code = Some(code);
+        state.outcome = Some((code, status));
     }
 
     fn update(&self, file: &SessionFile) {
@@ -1097,6 +1141,32 @@ mod tests {
     use crate::settings::Settings;
 
     const BUILD: &str = "pe-00000001-00000002-fixture";
+
+    #[test]
+    fn tuning_falls_back_only_for_optional_components() {
+        use crate::setup::Step;
+
+        let mut settings = Settings::default();
+        settings.display.ray_regeneration = true;
+        let mut notes = [
+            Note::Graphics(Step::RayRegeneration, String::new()),
+            Note::Hud,
+        ];
+        prepare_tuning(&mut settings, &mut notes).unwrap();
+        assert!(!settings.display.ray_regeneration);
+        assert!(matches!(notes, [Note::Settings(_), Note::Hud]));
+
+        let mut missing = [Note::Graphics(Step::Fsr4, String::new())];
+        assert!(matches!(
+            prepare_tuning(&mut settings, &mut missing),
+            Err(Failure::Config(_))
+        ));
+        let mut rebuild = [Note::Graphics(Step::Mesa, String::new())];
+        assert!(matches!(
+            prepare_tuning(&mut settings, &mut rebuild),
+            Err(Failure::Driver(_))
+        ));
+    }
 
     fn host_at<'a>(root: &Path, reporter: &'a Reporter) -> BenchmarkHost<'a> {
         let resolved = crate::settings::resolve_run(&root.join("config.toml"), None).unwrap();
@@ -1551,7 +1621,7 @@ ack=${BASH_REMATCH[1]}
                 assert_eq!(ran.exit, Exit::Code(0), "{scenario}");
             }
             let result = Ok(Some(ran));
-            let code = host.finish(&result, false, None);
+            let code = host.finish(&result, false, None).map(|(code, _)| code);
             host.finish(&result, false, None);
             if matches!(scenario, "failed" | "session-failed") {
                 assert_ne!(code, Some(0), "{scenario}");

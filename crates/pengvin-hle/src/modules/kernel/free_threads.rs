@@ -3,8 +3,6 @@ use pengvin_gpu::topology;
 use std::ffi::c_void;
 use std::sync::OnceLock;
 
-const AWAITED_SLICE_NS: u64 = 200_000;
-
 pub struct Awaited {
     pub start: usize,
     pub entries: Vec<usize>,
@@ -38,10 +36,4 @@ pub(super) fn awaited(thread: *mut c_void) -> bool {
                     .contains(&unsafe { (param as *const usize).read() })
         })
     })
-}
-
-pub fn await_thread(tid: i32) {
-    if side() == Side::Render {
-        let _ = pengvin_linux::sys::set_fair_slice(tid as u32, AWAITED_SLICE_NS);
-    }
 }

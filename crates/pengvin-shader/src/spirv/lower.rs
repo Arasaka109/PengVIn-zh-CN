@@ -1551,7 +1551,8 @@ pub(crate) fn lower_program<'a>(
     })
 }
 
-fn finished(module: crate::ir::Module, opts: &ShaderOptions) -> Result<Vec<u32>, SpirvError> {
+fn finished(mut module: crate::ir::Module, opts: &ShaderOptions) -> Result<Vec<u32>, SpirvError> {
+    super::early_depth::recover_early_fragment_tests(&mut module);
     if opts.target.nir && !opts.strip_custom_ext_for_validation {
         crate::ir::nir::write(&module).map_err(|why| SpirvError::Lowering(format!("NIR: {why}")))
     } else {

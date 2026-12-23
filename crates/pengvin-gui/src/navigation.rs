@@ -440,6 +440,11 @@ pub fn dispatch(ui: &AppWindow, action: Action) {
         Action::Move(direction) => step(ui, &scope, direction),
         Action::Activate if focused.is_some() => press(ui, Key::Return),
         Action::Activate => establish(ui, &scope),
+        // Escape and Nav.cancel would otherwise dismiss the card and the modal underneath in one press.
+        Action::Cancel if ui.global::<crate::GraphicsHelp>().get_active() > 0 => {
+            ui.global::<crate::GraphicsHelp>().invoke_dismiss();
+            return;
+        }
         Action::Cancel => {
             press(ui, Key::Escape);
             if !scope.popup {

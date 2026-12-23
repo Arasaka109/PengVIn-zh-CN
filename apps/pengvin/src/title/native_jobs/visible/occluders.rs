@@ -223,15 +223,23 @@ impl Target {
             }
             to.write(triangle);
             let counts = self.at + if small { SMALL } else { 0 };
-            for (i, row) in rows.iter().enumerate() {
-                let at = counts + i * 0x10;
-                let now = read::<[i32; 4]>(at);
-                for (j, place) in now.iter().enumerate() {
-                    let tile = self.at + TILES + (i * 4 + j) * TILE;
-                    write(tile.wrapping_add_signed(*place as isize * 2), index);
+            let zero_i = _mm_setzero_si128();
+            for (i, &row) in rows.iter().enumerate() {
+                if _mm_testz_si128(row, row) != 0 {
+                    continue;
                 }
-                let now = read::<__m128i>(at);
-                write(at, _mm_add_epi32(now, *row));
+                let at = counts + i * 0x10;
+                let now_vec = read::<__m128i>(at);
+                let now: [i32; 4] = std::mem::transmute(now_vec);
+                let mut active =
+                    (!_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(row, zero_i)))) & 0xf;
+                while active != 0 {
+                    let j = active.trailing_zeros() as usize;
+                    active &= active - 1;
+                    let tile = self.at + TILES + (i * 4 + j) * TILE;
+                    write(tile.wrapping_add_signed(now[j] as isize * 2), index);
+                }
+                write(at, _mm_add_epi32(now_vec, row));
             }
             true
         }

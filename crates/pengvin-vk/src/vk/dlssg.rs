@@ -151,7 +151,7 @@ pub fn switch(mode: Mode, shown: Shown, amd: bool) {
     let mode = match mode {
         Mode::Off
             if amd
-                && crate::settings::settings().fsr_presenter.paced(shown.get())
+                && fsr_paced(shown.get())
                 && super::framegen::mfg::available_for(shown.get()) =>
         {
             Mode::Fsr
@@ -160,6 +160,10 @@ pub fn switch(mode: Mode, shown: Shown, amd: bool) {
     };
     let code = CODED.iter().position(|&m| m == mode).unwrap_or_default();
     NEXT.store(if code == 0 { 1 + usize::from(amd) } else { (code << 4) | shown.get() as usize }, Ordering::Release);
+}
+
+fn fsr_paced(shown: u32) -> bool {
+    crate::settings::settings().fsr_presenter.paced_on(super::framegen::device_kept(), shown)
 }
 
 pub(crate) fn apply_switch() -> bool {
@@ -193,8 +197,8 @@ fn chosen() -> (Option<Mode>, usize) {
     } else if let Some(a) = s.apex_nr.as_ref().filter(|a| a.mode == Mode::Apex) {
         (Some(Mode::Apex), a.shown)
     } else if let Some(frames) = s.fsr_frames.filter(|f| {
-        super::framegen::mfg::available_for(f.get())
-            || (s.fsr_presenter.paced(2) && super::framegen::mfg::available())
+        fsr_paced(f.get())
+            && (super::framegen::mfg::available_for(f.get()) || (fsr_paced(2) && super::framegen::mfg::available()))
     }) {
         (Some(Mode::Fsr), frames)
     } else {

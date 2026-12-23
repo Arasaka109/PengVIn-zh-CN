@@ -3495,6 +3495,10 @@ impl CommandList {
             return;
         }
         let Some(pso) = self.compute.pso.take() else { return };
+        if super::draw_probe::active() && pso.compute_program_id().is_some_and(super::draw_probe::skips_dispatch) {
+            self.compute.pso = Some(pso);
+            return;
+        }
         let queued = match call {
             DrawCall::Dispatch(groups) if groups.into_iter().all(|n| (1..=65535).contains(&n)) => {
                 self.queue_grid(&pso, groups, threads)

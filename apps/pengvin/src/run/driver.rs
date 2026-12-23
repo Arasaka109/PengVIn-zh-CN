@@ -21,13 +21,25 @@ const VM_UPDATE_MODE: &str = "/sys/module/amdgpu/parameters/vm_update_mode";
 pub use pengvin_core::gpu::{AMD, Gpu, NVIDIA, gpus};
 use pengvin_core::mesa::Driver as MesaDriver;
 
+fn shares_ram(gpu: &Gpu) -> bool {
+    gpu.sysfs
+        .file_name()
+        .and_then(|slot| slot.to_str())
+        .and_then(pengvin_linux::drm::amdgpu_shares_ram_at_pci)
+        .unwrap_or_else(|| pengvin_core::gpu::shares_ram(&gpu.sysfs))
+}
+
+fn gpu_rank(gpu: &Gpu) -> (bool, u64, bool) {
+    (!shares_ram(gpu), gpu.memory, gpu.boot)
+}
+
 fn pick_gpu<'a>(settings: &Settings, gpus: &'a [Gpu], vendor: u32) -> Option<&'a Gpu> {
     gpus.iter()
         .filter(|gpu| gpu.vendor == vendor)
         .filter(|gpu| settings.driver.gpu.is_none_or(|card| {
             card.vendor == gpu.vendor && Some(card.device) == gpu.device_id()
         }))
-        .max_by_key(|gpu| (gpu.boot, gpu.memory))
+        .max_by_key(|gpu| gpu_rank(gpu))
 }
 
 pub(crate) fn discrete_rdna2(gpu: &Gpu) -> bool {
@@ -236,17 +248,24 @@ impl Driver {
                     Some(AMD) => return named(Family::Radv, patched, "driver.gpu"),
                     _ => {}
                 }
-                let boot = gpus.iter().find(|gpu| gpu.boot).map(|gpu| gpu.vendor);
+                let supported = |gpu: &&Gpu| matches!(gpu.vendor, AMD | NVIDIA);
                 let largest = gpus
                     .iter()
+                    .filter(supported)
                     .filter(|gpu| gpu.memory > 0)
-                    .max_by_key(|gpu| gpu.memory)
+                    .max_by_key(|gpu| gpu_rank(gpu))
                     .map(|gpu| gpu.vendor);
-                match (boot, largest) {
-                    (Some(NVIDIA), _) => nvidia("primary NVIDIA GPU"),
-                    (Some(AMD), _) => named(Family::Radv, patched, "primary AMD GPU"),
-                    (_, Some(NVIDIA)) => nvidia("largest GPU is NVIDIA"),
-                    (_, Some(AMD)) => named(Family::Radv, patched, "largest GPU is AMD"),
+                let boot = gpus
+                    .iter()
+                    .filter(supported)
+                    .filter(|gpu| gpu.boot)
+                    .max_by_key(|gpu| gpu_rank(gpu))
+                    .map(|gpu| gpu.vendor);
+                match (largest, boot) {
+                    (Some(NVIDIA), _) => nvidia("largest GPU is NVIDIA"),
+                    (Some(AMD), _) => named(Family::Radv, patched, "largest GPU is AMD"),
+                    (_, Some(NVIDIA)) => nvidia("primary NVIDIA GPU"),
+                    (_, Some(AMD)) => named(Family::Radv, patched, "primary AMD GPU"),
                     _ if has_nvidia() => nvidia("NVIDIA GPU detected"),
                     _ => named(Family::Radv, patched, "no NVIDIA GPU detected"),
                 }
@@ -470,5 +489,95 @@ mod tests {
         ngx.core = true;
         ngx.driver = 469;
         assert!(!ngx.supports(Some(rtx)));
+    }
+
+    #[test]
+    fn auto_driver_prefers_larger_supported_gpu_over_boot_vga_igpu() {
+        use pengvin_core::gpu::INTEL;
+
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        let apu_dir = tempfile::tempdir().unwrap();
+        let apu_resource = "0x000000fc10000000 0x000000fc1fffffff 0x000000000014220c\n";
+        std::fs::write(apu_dir.path().join("resource"), apu_resource).unwrap();
+        std::fs::write(apu_dir.path().join("mem_info_vram_total"), format!("{}\n", 512 * MIB)).unwrap();
+        std::fs::write(apu_dir.path().join("mem_info_vis_vram_total"), format!("{}\n", 512 * MIB)).unwrap();
+
+        let card = |vendor, device: &str, boot, memory| Gpu {
+            sysfs: PathBuf::new(),
+            vendor,
+            device: device.to_owned(),
+            revision: String::new(),
+            boot,
+            memory,
+        };
+        let apu = |device: &str, boot, memory| Gpu {
+            sysfs: apu_dir.path().to_path_buf(),
+            vendor: AMD,
+            device: device.to_owned(),
+            revision: String::new(),
+            boot,
+            memory,
+        };
+        let settings = Settings::default();
+        let cases = [
+            (
+                "AMD boot iGPU + NVIDIA discrete GPU",
+                vec![apu("0x1638", true, 512 * MIB), card(NVIDIA, "0x249c", false, 16 * GIB)],
+                Family::Nvidia,
+                Some("0x249c"),
+            ),
+            (
+                "desktop AMD iGPU (512 MiB) + NVIDIA boot dGPU without ReBAR (256 MiB)",
+                vec![apu("0x164e", false, 512 * MIB), card(NVIDIA, "0x2206", true, 256 * MIB)],
+                Family::Nvidia,
+                Some("0x2206"),
+            ),
+            (
+                "laptop AMD boot iGPU (512 MiB) + NVIDIA dGPU without ReBAR (256 MiB)",
+                vec![apu("0x1638", true, 512 * MIB), card(NVIDIA, "0x249c", false, 256 * MIB)],
+                Family::Nvidia,
+                Some("0x249c"),
+            ),
+            (
+                "AMD boot iGPU + AMD discrete GPU",
+                vec![apu("0x1638", true, 512 * MIB), card(AMD, "0x7550", false, 16 * GIB)],
+                Family::Radv,
+                Some("0x7550"),
+            ),
+            (
+                "Intel boot iGPU + NVIDIA discrete GPU",
+                vec![card(INTEL, "0x46a6", true, 256 * MIB), card(NVIDIA, "0x249c", false, 8 * GIB)],
+                Family::Nvidia,
+                Some("0x249c"),
+            ),
+            (
+                "larger Intel card does not hide supported AMD card",
+                vec![card(INTEL, "0x56a0", false, 16 * GIB), card(AMD, "0x744c", true, 8 * GIB)],
+                Family::Radv,
+                Some("0x744c"),
+            ),
+            (
+                "equal memory breaks tie by boot GPU",
+                vec![card(AMD, "0x7550", true, 16 * GIB), card(NVIDIA, "0x249c", false, 16 * GIB)],
+                Family::Radv,
+                Some("0x7550"),
+            ),
+            (
+                "unknown memory falls back to boot GPU",
+                vec![card(AMD, "0x1638", false, 0), card(NVIDIA, "0x249c", true, 0)],
+                Family::Nvidia,
+                Some("0x249c"),
+            ),
+        ];
+        for (case, gpus, want_family, want_device) in cases {
+            let driver = Driver::preferred(&settings, &gpus);
+            assert_eq!(driver.family, want_family, "{case}");
+            assert_eq!(
+                driver.selected_gpu(&settings, &gpus).map(|gpu| gpu.device.as_str()),
+                want_device,
+                "{case}"
+            );
+        }
     }
 }

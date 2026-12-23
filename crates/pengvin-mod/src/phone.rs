@@ -1,10 +1,11 @@
 //! ABI v1.7 `phone`: apps on the in-game phone's home screen.
 //!
-//! An app is a tile after the title's own. Choosing one gives it the phone's screen and the player's
-//! presses until Back; one with [`PhoneApp::OVERLAY`] only hears that it was chosen, and one with a
-//! `title_app` opens that app of the title's. Every callback comes on the title's script thread and
-//! must return at once. It can call natives, as whichever script runs then: what has to belong to one
-//! script is for the mod's tick. Everything else is for any thread.
+//! An app is a tile among the title's own, which the player can put in folders. Choosing one gives it
+//! the phone's screen and the player's presses until Back; one with [`PhoneApp::OVERLAY`] only hears
+//! that it was chosen, and one with a `title_app` opens that app of the title's. Every callback comes
+//! on the title's script thread and must return at once. It can call natives, as whichever script
+//! runs then: what has to belong to one script is for the mod's tick. Everything else is for any
+//! thread.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
@@ -44,7 +45,8 @@ pub struct PhoneApp {
     pub size: u32,
     /// [`PhoneApp::LOCKED`], [`PhoneApp::MARK`], [`PhoneApp::OVERLAY`].
     pub flags: u32,
-    /// The app's own among this mod's, the same from run to run. 1 to 64 bytes.
+    /// The app's own among this mod's, the same from run to run: its place is kept by it. 1 to 64
+    /// bytes.
     pub key: Utf8,
     /// 1 to 128 bytes.
     pub name: Utf8,
@@ -53,7 +55,8 @@ pub struct PhoneApp {
     pub icon_width: u32,
     pub icon_height: u32,
     /// The key of a picture in the title's store for the tile to show, which stays empty when there
-    /// is none of that key; 0 for `icon`, or a stock one without it.
+    /// is none of that key; 0 for `icon`, or a stock one without it. With both, `icon` is for where
+    /// PengVIn draws it, such as in a folder: a picture a mod made shows there only so.
     pub title_icon: u64,
     /// The id of the title's app the tile opens, or 0.
     pub title_app: u32,
@@ -96,7 +99,7 @@ pub struct PhoneState {
     pub selected: u32,
     /// Its place on the grid from 0, or -1.
     pub slot: i32,
-    /// The id of the app a mod added that is open, or 0.
+    /// The id of the app a mod added that is open, or of PengVIn's own window; 0 for none.
     pub open: u32,
     pub reserved: u32,
 }
@@ -117,7 +120,8 @@ pub struct PhoneTile {
     pub flags: u32,
     /// The hash of its name among the title's texts, or 0.
     pub label: u32,
-    pub reserved: u32,
+    /// The id of the folder it is in, or 0 on the home.
+    pub folder: u32,
     /// The key of its picture in the title's store, or 0.
     pub icon: u64,
     /// UTF-8 ending in a NUL, cut short when longer.
@@ -127,6 +131,7 @@ pub struct PhoneTile {
 impl PhoneTile {
     /// A mod or PengVIn added it.
     pub const MOD: u32 = 1;
+    pub const FOLDER: u32 = 2;
     /// It cannot be opened now.
     pub const LOCKED: u32 = 4;
     pub const MARK: u32 = 8;
@@ -141,7 +146,7 @@ impl PhoneTile {
 
 impl Default for PhoneTile {
     fn default() -> Self {
-        Self { id: 0, flags: 0, label: 0, reserved: 0, icon: 0, name: [0; 96] }
+        Self { id: 0, flags: 0, label: 0, folder: 0, icon: 0, name: [0; 96] }
     }
 }
 
@@ -176,8 +181,9 @@ pub struct PhoneApi {
     pub close: unsafe extern "C" fn(ctx: usize, id: u32) -> bool,
     /// False when `out` is null or its `size` is below `size_of::<PhoneState>()`.
     pub state: unsafe extern "C" fn(ctx: usize, out: *mut PhoneState) -> bool,
-    /// Writes at most `cap` of the home's tiles in order, `stride` bytes apart. How many there are; 0
-    /// while the home is away or for a `stride` below `size_of::<PhoneTile>()`.
+    /// Writes at most `cap` tiles, `stride` bytes apart: the home's in order, then those in each
+    /// folder. How many there are; 0 while the home is away or for a `stride` below
+    /// `size_of::<PhoneTile>()`.
     pub tiles: unsafe extern "C" fn(ctx: usize, out: *mut PhoneTile, stride: u32, cap: u32) -> u32,
 }
 

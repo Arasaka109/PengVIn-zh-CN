@@ -30,7 +30,6 @@ struct Depths {
 }
 
 struct Kept {
-    of: AtomicUsize,
     tiles: AtomicU32,
     turn: AtomicU32,
     depths: UnsafeCell<Depths>,
@@ -38,9 +37,13 @@ struct Kept {
 
 unsafe impl Sync for Kept {}
 
+#[repr(C, align(64))]
+struct MapKeys([AtomicUsize; KEPT]);
+
+static MAP_KEYS: MapKeys = MapKeys([const { AtomicUsize::new(0) }; KEPT]);
+
 static MAPS: [Kept; KEPT] = [const {
     Kept {
-        of: AtomicUsize::new(0),
         tiles: AtomicU32::new(0),
         turn: AtomicU32::new(0),
         depths: UnsafeCell::new(Depths {
@@ -75,18 +78,22 @@ struct Room {
 
 fn begin(target: usize, tile: u32) -> &'static Kept {
     let mut turn = TURN.lock().unwrap();
-    let held = MAPS
+    let held = MAP_KEYS
+        .0
         .iter()
-        .find(|kept| kept.of.load(Ordering::Relaxed) == target);
-    let kept = held.unwrap_or_else(|| {
+        .position(|key| key.load(Ordering::Relaxed) == target);
+    let slot = held.unwrap_or_else(|| {
         MAPS.iter()
-            .min_by_key(|kept| kept.turn.load(Ordering::Relaxed))
+            .enumerate()
+            .min_by_key(|(_, kept)| kept.turn.load(Ordering::Relaxed))
             .unwrap()
+            .0
     });
+    let kept = &MAPS[slot];
     if held.is_none() || kept.tiles.load(Ordering::Relaxed) & 1 << tile != 0 {
         *turn += 1;
         kept.tiles.store(0, Ordering::Release);
-        kept.of.store(target, Ordering::Release);
+        MAP_KEYS.0[slot].store(target, Ordering::Release);
         kept.turn.store(*turn, Ordering::Relaxed);
     }
     kept
@@ -205,10 +212,15 @@ const fn span(left: usize, right: usize, top: usize, bottom: usize) -> u128 {
 impl Map {
     #[inline(always)]
     pub(super) fn of(depths: *const __m128) -> Option<Self> {
-        MAPS.iter()
-            .find(|kept| kept.of.load(Ordering::Acquire) == depths.addr())
-            .filter(|kept| kept.tiles.load(Ordering::Acquire) == WHOLE)
-            .map(|kept| Self(unsafe { &*kept.depths.get() }))
+        let addr = depths.addr();
+        for (i, key) in MAP_KEYS.0.iter().enumerate() {
+            if key.load(Ordering::Acquire) == addr {
+                let kept = &MAPS[i];
+                return (kept.tiles.load(Ordering::Acquire) == WHOLE)
+                    .then(|| Self(unsafe { &*kept.depths.get() }));
+            }
+        }
+        None
     }
 
     #[inline(always)]

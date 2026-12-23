@@ -9,7 +9,9 @@
 //! `TOP_OF_PIPE` and again at `ALL_COMMANDS`. A background thread samples the ring every 10 ms
 //! and logs the oldest in-flight candidate (by recording id) that stands past the threshold,
 //! together with its program ids, active render phase, and (for compute dispatches) the 35
-//! compute root push words (32 root words plus the 3 `DISPATCH_THREADS` words).
+//! compute root push words (32 root words plus the 3 `DISPATCH_THREADS` words). When every call the card
+//! started has ended and nothing moves for 2 s, it names the calls that never started, so a card that
+//! stands in unmarked work between two calls can still be placed.
 //!
 //! Limits: ring coverage wraps after 65,536 newer calls; overlapping simultaneous or back-to-back
 //! replays of a reusable command list share slot ids; serialized replays of previously completed
@@ -43,6 +45,12 @@ const PREFIX_SWEEP_INTERVAL: Duration = Duration::from_millis(100);
 const REPORT_THRESHOLD: Duration = Duration::from_millis(20);
 const STILL_INTERVAL: Duration = Duration::from_secs(1);
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
+/// How often the whole ring is counted to see whether the card still starts or ends calls.
+const MOVED_CHECK: Duration = Duration::from_millis(250);
+/// How long the ring may stand still, with no call in flight, before the calls that never started are named.
+const UNMOVED_AFTER: Duration = Duration::from_secs(2);
+const UNMOVED_LOWEST: usize = 6;
+const UNMOVED_AFTER_ENDED: usize = 16;
 const MAX_LINES_PER_SEC: u32 = 40;
 const JOIN_TIMEOUT: Duration = Duration::from_secs(1);
 
@@ -564,6 +572,32 @@ impl MarkTable {
         (next, oldest, wrapped)
     }
 
+    /// The lowest `lowest` ids in the window that never started, and up to `after` that never started right after an
+    /// id that ended.
+    fn unstarted(&self, next: u64, read_marker: &impl Fn(usize) -> u32, lowest: usize, after: usize) -> (Vec<u64>, Vec<u64>) {
+        let state = |id: u64| {
+            let slot = (id as usize) % self.slots;
+            let tag = marker_tag(id);
+            (read_marker(slot) == tag, read_marker(self.slots + slot) == tag)
+        };
+        let range = self.scan_range(next);
+        let (mut low, mut after_ended) = (Vec::new(), Vec::new());
+        let mut ended_before = false;
+        for id in range {
+            let (started, ended) = state(id);
+            if !started {
+                if low.len() < lowest {
+                    low.push(id);
+                }
+                if ended_before && after_ended.len() < after {
+                    after_ended.push(id);
+                }
+            }
+            ended_before = ended;
+        }
+        (low, after_ended)
+    }
+
     fn count_ring(&self, next: u64, read_marker: &impl Fn(usize) -> u32) -> (u32, u32) {
         let range = self.scan_range(next);
         if range.is_empty() {
@@ -612,6 +646,16 @@ enum Report {
         text: String,
         next_recorded: Vec<String>,
     },
+    /// Every call the card started has ended, and nothing started or ended for [`UNMOVED_AFTER`]: the card stands
+    /// in work that is not marked, before the first call of each list that never started.
+    Unmoved {
+        next: u64,
+        started: u32,
+        /// The lowest ids that never started.
+        lowest: Vec<String>,
+        /// Ids that never started right after an id that ended: where a list may have stopped.
+        after_ended: Vec<(String, String)>,
+    },
 }
 
 struct DetectorState {
@@ -626,6 +670,11 @@ struct DetectorState {
     prefix_swept_at: Instant,
     wrap_warned: bool,
     pending_wrap: Option<WrappedSlot>,
+    /// The ring's last (next, started, ended), when it last changed and when it was last counted.
+    moved: (u64, u32, u32),
+    moved_at: Instant,
+    moved_checked_at: Option<Instant>,
+    told_unmoved: bool,
     phase_name: fn(u32) -> Option<&'static str>,
 }
 
@@ -643,8 +692,43 @@ impl DetectorState {
             prefix_swept_at: now,
             wrap_warned: false,
             pending_wrap: None,
+            moved: (0, 0, 0),
+            moved_at: now,
+            moved_checked_at: None,
+            told_unmoved: false,
             phase_name,
         }
+    }
+
+    fn check_moved(&mut self, table: &MarkTable, next: u64, now: Instant, read_marker: &impl Fn(usize) -> u32, on_report: &mut impl FnMut(Report)) {
+        if self.moved_checked_at.is_some_and(|at| now.saturating_duration_since(at) < MOVED_CHECK) {
+            return;
+        }
+        self.moved_checked_at = Some(now);
+        let (started, ended) = table.count_ring(next, read_marker);
+        if self.moved != (next, started, ended) {
+            self.moved = (next, started, ended);
+            self.moved_at = now;
+            self.told_unmoved = false;
+            return;
+        }
+        if self.told_unmoved || started != ended || now.saturating_duration_since(self.moved_at) < UNMOVED_AFTER {
+            return;
+        }
+        let (lowest, after_ended) = table.unstarted(next, read_marker, UNMOVED_LOWEST, UNMOVED_AFTER_ENDED);
+        if lowest.is_empty() {
+            return;
+        }
+        self.told_unmoved = true;
+        on_report(Report::Unmoved {
+            next,
+            started,
+            lowest: lowest.into_iter().map(|id| table.describe(id, self.phase_name)).collect(),
+            after_ended: after_ended
+                .into_iter()
+                .map(|id| (table.describe(id - 1, self.phase_name), table.describe(id, self.phase_name)))
+                .collect(),
+        });
     }
 
     fn emit_stood(
@@ -738,6 +822,7 @@ impl DetectorState {
                 });
             }
         }
+        self.check_moved(table, next, now, read_marker, on_report);
         if now.saturating_duration_since(self.counted_at) >= HEARTBEAT_INTERVAL {
             self.counted_at = now;
             let (started, ended) = table.count_ring(next, read_marker);
@@ -837,6 +922,20 @@ fn log_report(report: Report) {
                 tracing::warn!("gpu marks: oldest call in flight stood {stood_ms} ms: {text}");
             } else {
                 tracing::warn!("gpu marks: oldest call in flight standing {stood_ms} ms: {text}");
+            }
+        }
+        Report::Unmoved { next, started, lowest, after_ended } => {
+            tracing::warn!(
+                next,
+                started,
+                "gpu marks: every call the card started has ended and nothing moved for {} s: it stands in unmarked work",
+                UNMOVED_AFTER.as_secs()
+            );
+            for call in lowest {
+                tracing::warn!("gpu marks: never started (lowest): {call}");
+            }
+            for (ended, call) in after_ended {
+                tracing::warn!("gpu marks: never started, right after one that ended: {call} ; ended: {ended}");
             }
         }
         Report::StillStuck {
@@ -1266,6 +1365,43 @@ mod tests {
         assert!(matches!(t.poll(1050).as_slice(),
             [Report::Stood { stood_ms: 1050, completed: true, snapshot: Some(snap), .. }]
                 if snap.root_args == Some(words)));
+    }
+
+    #[test]
+    fn a_ring_that_stands_with_nothing_in_flight_names_the_calls_that_never_started() {
+        let mut t = Trace::new(64, 1);
+        let first = t.complete();
+        let waiting = t.draw();
+        let later = t.draw();
+        assert!(t.poll(0).is_empty());
+        assert!(t.poll(1750).is_empty());
+        let reports = t.poll(2000);
+        let [Report::Unmoved { next, started: 1, lowest, after_ended }] = reports.as_slice() else {
+            panic!("expected one report of calls that never started, got {reports:?}");
+        };
+        assert_eq!(*next, later + 1);
+        assert_eq!(lowest.len(), 2);
+        assert!(lowest[0].starts_with(&format!("id={waiting} ")), "{lowest:?}");
+        assert!(lowest[1].starts_with(&format!("id={later} ")), "{lowest:?}");
+        let [(ended, call)] = after_ended.as_slice() else { panic!("{after_ended:?}") };
+        assert!(ended.starts_with(&format!("id={first} ")) && call.starts_with(&format!("id={waiting} ")));
+        assert!(t.poll(4000).is_empty(), "told once per stand");
+
+        t.begin(waiting);
+        t.end(waiting);
+        assert!(t.poll(4250).is_empty(), "the ring moved");
+        assert!(matches!(t.poll(6250).as_slice(), [Report::Unmoved { started: 2, .. }]));
+    }
+
+    #[test]
+    fn a_call_in_flight_is_not_reported_as_never_started() {
+        let mut t = Trace::new(64, 1);
+        let id = t.draw();
+        t.draw();
+        t.begin(id);
+        for ms in (0..=3000).step_by(250) {
+            assert!(!t.poll(ms).iter().any(|r| matches!(r, Report::Unmoved { .. })));
+        }
     }
 
     #[test]

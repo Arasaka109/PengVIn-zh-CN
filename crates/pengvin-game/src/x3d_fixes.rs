@@ -201,6 +201,32 @@ pub mod fw_pool_guard {
         }
     }
 
+    /// `fwPool` load job: takes slots 32 at a time from a shared counter and runs the worker on each.
+    /// The thread that starts the eight jobs runs the same loop, then waits for eight to have ended.
+    pub const LOAD_JOB_RVA: usize = 0x267_7460;
+    pub const LOAD_JOB: [u8; 81] = [
+        0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0x41, 0x10, 0x48, 0x89, 0xCE, 0xBF,
+        0x20, 0x00, 0x00, 0x00, 0xF0, 0x0F, 0xC1, 0x38, 0x8B, 0x05, 0x57, 0xE8, 0x05, 0x05, 0x39,
+        0xC7, 0x73, 0x1F, 0x8D, 0x5F, 0x20, 0x39, 0xD8, 0x0F, 0x42, 0xD8, 0x39, 0xDF, 0x73, 0x0D,
+        0x89, 0xF9, 0xE8, 0xCC, 0x04, 0xBD, 0x02, 0xFF, 0xC7, 0x39, 0xFB, 0x75, 0xF3, 0x48, 0x8B,
+        0x46, 0x10, 0xEB, 0xCE, 0x48, 0x8B, 0x46, 0x18, 0xF0, 0xFF, 0x00, 0xB0, 0x01, 0x48, 0x83,
+        0xC4, 0x20, 0x5B, 0x5F, 0x5E, 0xC3,
+    ];
+
+    #[repr(C)]
+    pub struct LoadJob {
+        _head: [u64; 2],
+        _next: *const std::sync::atomic::AtomicU32,
+        ended: *const std::sync::atomic::AtomicU32,
+    }
+
+    /// Ends without taking a slot: under the lock only one of the eight ran at a time, and the other
+    /// seven held the title's job threads asleep. The thread that started them runs every slot.
+    pub(super) extern "win64" fn leave_to_the_starter(job: *const LoadJob) -> u8 {
+        unsafe { &*(*job).ended }.fetch_add(1, Ordering::SeqCst);
+        1
+    }
+
     pub fn stats() -> (u64, u64) {
         (
             FWPOOL_CALLS.load(Ordering::Relaxed),
@@ -282,6 +308,28 @@ pub mod fw_pool_guard {
                 rva = format_args!("{FWPOOL_RVA:#x}"),
                 error = %e,
                 "fwPool guard: not placed"
+            ),
+        }
+        if LOAD_JOB_RVA + LOAD_JOB.len() > size {
+            return;
+        }
+        // SAFETY: bounds checked above, exact function verified by `replace`, title not running yet.
+        match unsafe {
+            pengvin_loader::replace::replace(
+                "fwPool load job",
+                base + LOAD_JOB_RVA,
+                &LOAD_JOB,
+                leave_to_the_starter as *const () as usize,
+            )
+        } {
+            Ok(_) => tracing::info!(
+                rva = format_args!("{LOAD_JOB_RVA:#x}"),
+                "fwPool load: one thread runs every slot, the other seven stay free"
+            ),
+            Err(e) => tracing::warn!(
+                rva = format_args!("{LOAD_JOB_RVA:#x}"),
+                error = %e,
+                "fwPool load: jobs still queue on the lock"
             ),
         }
     }

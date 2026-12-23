@@ -93,6 +93,7 @@ enum Layout {
     /// by place, as on [`Layout::Gamepad`]. The sticks are on Hat1 and Hat2 (-30..30, up positive), the D-pad is
     /// `KEY_UP` .. `KEY_RIGHT`, + and − are `KEY_NEXT` and `KEY_PREVIOUS`. The pad has no stick clicks: Home is L3.
     Classic,
+    Keychron,
     Joystick,
 }
 
@@ -146,6 +147,8 @@ fn layout(keys: &[u8], driver: &str, vendor: u16, product: u16, version: u16) ->
         } else {
             Layout::Xbox
         })
+    } else if bit(keys, BTN_JOYSTICK) && vendor == pad::KEYCHRON {
+        Some(Layout::Keychron)
     } else if bit(keys, BTN_JOYSTICK) {
         Some(Layout::Joystick)
     } else {
@@ -220,6 +223,9 @@ impl Snapshot<'_> {
 fn read(layout: Layout, rx_ry_triggers: bool, s: &Snapshot) -> ControllerState {
     if layout == Layout::Joystick {
         return joystick(s, rx_ry_triggers);
+    }
+    if layout == Layout::Keychron {
+        return keychron(s);
     }
     let (x_code, y_code) = match layout {
         Layout::Xbox => (BTN_NORTH, BTN_WEST),
@@ -335,6 +341,26 @@ fn gamepad_axes(s: &Snapshot) -> ((u16, u16), (u16, u16)) {
         ((ABS_RX, ABS_RY), (ABS_HAT2Y, ABS_HAT2X))
     } else {
         ((ABS_RX, ABS_RY), (ABS_Z, ABS_RZ))
+    }
+}
+
+const KEYCHRON_BUTTONS: [u32; 14] =
+    [A, B, X, Y, LEFT_SHOULDER, RIGHT_SHOULDER, VIEW, MENU, LEFT_STICK, RIGHT_STICK, UP, DOWN, LEFT, RIGHT];
+const KEYCHRON_GUIDE: u16 = 14;
+
+fn keychron(s: &Snapshot) -> ControllerState {
+    let held = |n: u16| s.held(BTN_JOYSTICK + n);
+    let axis = |code| s.axis(code).unwrap_or(0.0);
+    let buttons = (0u16..).zip(KEYCHRON_BUTTONS).filter(|&(n, _)| held(n)).fold(0, |all, (_, button)| all | button);
+    ControllerState {
+        buttons,
+        left_trigger: (-axis(ABS_Z)).max(0.0),
+        right_trigger: axis(ABS_Z).max(0.0),
+        left_x: axis(ABS_X),
+        left_y: -axis(ABS_Y),
+        right_x: axis(ABS_RX),
+        right_y: -axis(ABS_RY),
+        extras: if buttons & VIEW != 0 { CREATE } else { 0 } | if held(KEYCHRON_GUIDE) { GUIDE } else { 0 },
     }
 }
 
@@ -460,6 +486,7 @@ struct Pad {
     create_down: bool,
     create_pressed: bool,
     read_failure: Option<std::io::ErrorKind>,
+    taken: bool,
 }
 
 impl Pad {
@@ -582,6 +609,7 @@ impl Pad {
             create_down: false,
             create_pressed: false,
             read_failure: None,
+            taken: false,
         })
     }
 
@@ -601,6 +629,16 @@ impl Pad {
             return (!gone).then_some(self.last);
         }
         self.read_failure = None;
+        if self.pad.taken() != self.taken {
+            self.taken = !self.taken;
+            self.activity = Activity::Unread;
+            tracing::info!(path = %self.path().display(), taken = self.taken, "evdev pad held by another program");
+        }
+        if self.taken {
+            self.last = ControllerState::default();
+            self.create_down = false;
+            return Some(self.last);
+        }
         let keys = *self.pad.keys();
         let steam = self.pad.found.driver == "hid-steam";
         let right_pad_up = steam
@@ -793,13 +831,13 @@ impl Controllers {
         self.pads.retain(|pad| {
             !found
                 .iter()
-                .any(|f| f.keyboard_joystick && f.event == pad.path())
+                .any(|f| f.idle_joystick() && f.event == pad.path())
         });
         if self.focused {
             self.open_steam(&clients, &found, ignored);
         }
         for entry in found {
-            if entry.keyboard_joystick {
+            if entry.idle_joystick() {
                 if !self.left_out.contains(&entry.event) {
                     // Its axes rest in the middle, which reads as both triggers half pulled (#2118).
                     tracing::info!(

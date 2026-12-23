@@ -27,6 +27,8 @@ layout(push_constant) uniform Push {
 const uint UNTRACED = 1u << 29;
 const uint NONE = 0xffffffffu;
 const float FAR = 65504.0;
+// A water or glass sample above this is dimmed to it, so that a single one cannot flash.
+const float BRIGHTEST = 48.0;
 const int REACH = 4;
 const int SIDE = 8 + 2 * REACH;
 
@@ -90,7 +92,8 @@ void main() {
     imageStore(guide, p, seen ? uvec4(own, floatBitsToUint(depth), floatBitsToUint(d > 0.0 && d < FAR ? d : FAR), 0u) : uvec4(0u));
     // Without a layer the title writes 0 as well.
     vec3 c = light(p);
-    imageStore(lit, p, uvec4(traced(ray) && all(lessThan(c, vec3(48.0))) ? rgb9e5(c * scaled()) : 0u));
+    c *= min(1.0, BRIGHTEST / max(max(c.r, c.g), max(c.b, 1e-6)));
+    imageStore(lit, p, uvec4(traced(ray) ? rgb9e5(c * scaled()) : 0u));
 #else
     ivec2 corner = ivec2(gl_WorkGroupID.xy) * 8 - REACH;
     for (uint i = gl_LocalInvocationIndex; i < uint(SIDE * SIDE); i += 64u) {

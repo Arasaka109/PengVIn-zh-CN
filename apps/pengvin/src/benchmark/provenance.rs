@@ -161,6 +161,19 @@ impl From<Source> for Origin {
 }
 
 impl LaunchSnapshot {
+    // The requested multiplier stays fixed even when a particular batch
+    // presents fewer frames to fit the monitor's refresh interval.
+    #[cfg(feature = "launcher")]
+    pub(crate) fn requested_generation(&self, backend: FrameGeneration, frames: u32) -> bool {
+        self.settings
+            .get(FrameGeneration::KEY)
+            .is_some_and(|s| s.value == serde_json::json!(backend))
+            && self
+                .settings
+                .get("display.frame_generation_frames")
+                .is_some_and(|s| s.value == frames)
+    }
+
     pub(crate) fn for_run(&self, run_id: RunId) -> Self {
         Self { run_id, ..self.clone() }
     }

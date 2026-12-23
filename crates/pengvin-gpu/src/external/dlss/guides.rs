@@ -6,7 +6,7 @@ use crate::host_rt::parts::Part;
 use crate::vk::compute::Storage;
 use crate::vk::dlssg::OwnImage;
 use crate::vk::ffi::{
-    VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_TYPE_2D,
+    VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R32_SFLOAT, VK_IMAGE_TYPE_2D,
     VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_USAGE_STORAGE_BIT, VkCommandBuffer, VkFormat, VkImage,
 };
 use crate::vk::ngx::{NgxImageViewInfoVk, Reconstruction};
@@ -24,6 +24,13 @@ pub(crate) struct Tracking;
 #[derive(Default)]
 pub(super) struct Borrowed {
     views: [[OnceLock<Arc<NativeImage>>; 2]; 3],
+    /// The merged hit distance and depth. d4r keeps descriptors by view, so these images live as long as it does.
+    merged: [OnceLock<[Arc<OwnImage>; 2]>; 2],
+}
+
+/// Whether `value` is in one of the slots, taking a free one if needed.
+fn kept<T: Clone>(slots: &[OnceLock<T>], value: &T, same: impl Fn(&T, &T) -> bool) -> bool {
+    slots.iter().any(|slot| same(slot.get_or_init(|| value.clone()), value))
 }
 
 pub(crate) fn track() -> Tracking {
@@ -77,6 +84,8 @@ pub(crate) fn observe(depth: [u64; 2], motion: (u64, u64), targets: [(u64, Nativ
 pub(super) struct Inputs {
     pub images: [RawImage; 3],
     pub hit_distance: RawImage,
+    /// The depth of the surfaces the merged guides describe.
+    pub depth: RawImage,
     pub view: [[f32; 4]; 4],
     pub projection: [[f32; 4]; 4],
     resources: Resources,
@@ -104,7 +113,7 @@ fn sampled(native: Arc<NativeImage>, format: i32, size: [u32; 2]) -> Option<Arc<
 }
 
 impl Borrowed {
-    pub(super) fn bind(&self, inputs: Inputs, raw: &mut RawFrame) -> Resources {
+    pub(super) fn bind(&self, inputs: Inputs, raw: &mut RawFrame, hit_distance: &mut RawImage) -> Resources {
         for ((source, plane), views) in inputs
             .resources
             .sources
@@ -113,11 +122,16 @@ impl Borrowed {
             .zip(&self.views)
         {
             let Some(native) = source else { continue };
-            if views
-                .iter()
-                .any(|slot| Arc::ptr_eq(slot.get_or_init(|| Arc::clone(native)), native))
-            {
+            if kept(views, native, Arc::ptr_eq) {
                 plane.view = native.default_view;
+            }
+        }
+        if let Some(merged) = &inputs.resources._merged {
+            (*hit_distance, raw.depth) = (inputs.hit_distance, inputs.depth);
+            let images = [merged.distance.clone(), merged.depth.clone()];
+            if !kept(&self.merged, &images, |a, b| Arc::ptr_eq(&a[0], &b[0])) {
+                // Without a view d4r copies them.
+                (hit_distance.view, raw.depth.view) = (0, 0);
             }
         }
         inputs.resources
@@ -198,6 +212,7 @@ pub(super) fn take(u: &Upscale, frame: &Frame, raw: &RawFrame) -> Option<Inputs>
     Some(Inputs {
         images,
         hit_distance: RawImage::default(),
+        depth: RawImage::default(),
         view,
         projection,
         resources: Resources {
@@ -228,15 +243,17 @@ impl Inputs {
             (to.image, to.view, to.format) = (from.image, from.view, VK_FORMAT_R8G8B8A8_UNORM as i32);
         }
         let distance = merged.distance.clone();
-        self.hit_distance = RawImage {
-            image: distance.image,
-            view: distance.view,
-            format: VK_FORMAT_R16_SFLOAT as i32,
+        let own = |image: &OwnImage, format: VkFormat| RawImage {
+            image: image.image,
+            view: image.view,
+            format: format as i32,
             layout: VK_IMAGE_LAYOUT_GENERAL as i32,
             aspect: VK_IMAGE_ASPECT_COLOR_BIT,
             x: 0,
             y: 0,
         };
+        self.hit_distance = own(&distance, VK_FORMAT_R16_SFLOAT);
+        self.depth = own(&merged.depth, VK_FORMAT_R32_SFLOAT);
         self.resources._merged = Some(merged);
         Ok(Some(distance))
     }
@@ -454,6 +471,15 @@ impl Native {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_image_is_kept_until_the_slots_are_full() {
+        let slots: [OnceLock<Arc<()>>; 2] = Default::default();
+        let [a, b, c] = std::array::from_fn(|_| Arc::new(()));
+        let kept = |image| kept(&slots, image, Arc::ptr_eq);
+        assert_eq!([&a, &b, &c, &a, &b].map(kept), [true, true, false, true, true]);
+        assert_eq!([&a, &b, &c].map(Arc::strong_count), [2, 2, 1]);
+    }
 
     #[test]
     fn a_hit_capture_can_be_used_once_on_this_dispatch_or_the_next() {

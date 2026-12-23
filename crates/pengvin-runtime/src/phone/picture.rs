@@ -124,8 +124,10 @@ struct Made {
     size: AtomicU64,
 }
 
-/// The most pictures: the apps' icons.
-const MOST: usize = super::apps::MOST_ICONS;
+/// The most pictures: the apps' icons, the folders' looks and the phone's backgrounds.
+const MOST: usize = super::apps::MOST_ICONS
+    + super::penguins::COLORS.len() * super::penguins::PENGUINS.len()
+    + super::wall::MOST;
 
 static MADE: [Made; MOST] = [const {
     Made {
@@ -150,8 +152,12 @@ pub struct Icon {
 impl Icon {
     /// Whether the sizes hold together.
     pub fn valid(&self) -> bool {
-        (1..=MAX_SIDE).contains(&self.width)
-            && (1..=MAX_SIDE).contains(&self.height)
+        self.within((MAX_SIDE, MAX_SIDE))
+    }
+
+    fn within(&self, (width, height): (u32, u32)) -> bool {
+        (1..=width).contains(&self.width)
+            && (1..=height).contains(&self.height)
             && self.rgba.len() == self.width as usize * self.height as usize * 4
     }
 }
@@ -171,6 +177,20 @@ fn ours(key: u64) -> Option<(u32, u32, u32)> {
                 (size >> 32) as u32,
             )
         })
+}
+
+/// Has picture `number` made, for a test without the title's store; its key.
+#[cfg(test)]
+pub(super) fn pretend(number: u32) -> u64 {
+    let key = KEY_BASE | u64::from(number);
+    let free = MADE.iter().find(|m| m.key.load(Ordering::Acquire) == 0);
+    free.unwrap().key.store(key, Ordering::Release);
+    key
+}
+
+/// Whether `key` is of a picture of PengVIn's.
+pub(super) fn is_ours(key: u64) -> bool {
+    ours(key).is_some()
 }
 
 /// The key of picture `number`, if it is made.
@@ -219,7 +239,7 @@ pub(super) fn make(t: Title, number: u32, icon: &Icon) -> Result<Result<u64, &'s
     let Some(made) = MADE.iter().find(|m| m.key.load(Ordering::Acquire) == 0) else {
         return Ok(Err("no room for another picture"));
     };
-    if !icon.valid() {
+    if !icon.within(super::SCREEN) {
         return Ok(Err("the icon's sizes do not hold together"));
     }
     let mut insert = Insert {

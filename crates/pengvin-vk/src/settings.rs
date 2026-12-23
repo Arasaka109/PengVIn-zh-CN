@@ -34,6 +34,27 @@ impl FsrPresenter {
     pub fn paced(self, shown: u32) -> bool {
         shown >= 3 || self != Self::Amd
     }
+
+    /// AMD's own presents need a compute queue to themselves. Without one PengVIn's presenter shows the frames.
+    /// `None` before the device is made.
+    pub(crate) fn paced_on(self, amd_queue: Option<bool>, shown: u32) -> bool {
+        amd_queue == Some(false) || self.paced(shown)
+    }
+}
+
+#[test]
+fn fsr_2x_is_paced_on_a_device_without_a_queue_for_amd() {
+    use FsrPresenter::{Amd, PreferPaced};
+    for (presenter, amd_queue, shown, paced) in [
+        (Amd, None, 2, false),
+        (Amd, Some(true), 2, false),
+        (Amd, Some(false), 2, true),
+        (Amd, Some(true), 3, true),
+        (PreferPaced, Some(true), 2, true),
+        (PreferPaced, Some(false), 2, true),
+    ] {
+        assert_eq!(presenter.paced_on(amd_queue, shown), paced, "{presenter:?} {amd_queue:?} {shown}");
+    }
 }
 
 #[derive(Debug, Clone)]
