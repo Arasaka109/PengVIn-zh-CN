@@ -90,6 +90,8 @@ Exit codes: the title's own; 2 config, 10 a tool failed, 11 driver, 13 game file
 Exit codes: 2 config, 10 a tool failed, 12 something to install first, 14 another setup holds the lock, 20 fetch, 30 the Mesa checkout, 40 build."
     )]
     Setup(setup::Args),
+    /// Switch the NVIDIA card between Nouveau, for NVK, and NVIDIA's driver without a reboot.
+    Driver(run::nouveau::Args),
     /// Open the launcher: play, the settings of each profile, the logs, setup and updates in a window.
     #[cfg(feature = "launcher")]
     Gui(gui::Args),
@@ -354,6 +356,7 @@ fn dispatch(command: Command) -> Result<ExitCode> {
         }
         Command::Benchmark(cli) => return benchmark::cli::run(cli),
         Command::Setup(args) => return Ok(setup::run(args)),
+        Command::Driver(args) => return Ok(run::nouveau::switch(args)),
         #[cfg(feature = "launcher")]
         Command::Gui(args) => return Ok(gui::run(args)),
         #[cfg(feature = "launcher")]

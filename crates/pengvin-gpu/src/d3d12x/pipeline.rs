@@ -3167,6 +3167,13 @@ fn pair_recodes(stages: &mut [Linked<'_>], state: &FixedState, targets: &Targets
     if targets.rect || targets.masked && stages.iter().any(|s| s.recipe.options.target.quad_mask_word) {
         return stages.iter_mut().for_each(Linked::translate);
     }
+    // Recoded VS+PS passes corrupt pause-menu/submenu transitions with a checkerboard on RDNA 2;
+    // translate VS pipelines there while keeping CS and 3D MS+PS recoded.
+    if stages.iter().any(|s| s.recipe.stage == HwStage::Vs)
+        && stages.iter().any(|s| s.recipe.options.target.gfx == pengvin_shader::HostGfx::Gfx10_3)
+    {
+        return stages.iter_mut().for_each(Linked::translate);
+    }
     let pixel = stages.iter().position(|s| s.recipe.stage == HwStage::Ps);
     if let Some(pixel) = pixel && !pixel_recodes(&stages[pixel].recipe.options, state, targets) {
         stages[pixel].translate();
@@ -6190,5 +6197,64 @@ mod tests {
             "canonical chained patches replay identical FixedState directly from root"
         );
         assert_eq!(leaf.variant_key(&targets), replayed_leaf.variant_key(&targets));
+    }
+
+    #[test]
+    fn pair_recodes_translates_vertex_pipelines_only_on_rdna2() {
+        use pengvin_shader::HostGfx::{Gfx10_3, Gfx11, Gfx12};
+        use pengvin_shader::{ShaderOptions, ShaderStage, Target};
+
+        let make = |stage: HwStage, gfx| {
+            let shader_stage = match stage {
+                HwStage::Vs => ShaderStage::Vertex,
+                HwStage::Ms => ShaderStage::Mesh,
+                HwStage::Ps => ShaderStage::Pixel,
+                _ => ShaderStage::Compute,
+            };
+            let mut options = ShaderOptions {
+                stage: shader_stage,
+                target: Target { gfx, recode: true, ..Target::default() },
+                ..ShaderOptions::default()
+            };
+            if stage == HwStage::Ps {
+                options.ps_col_format = 0x4;
+                options.ps_shader_mask = 0xf;
+            }
+            Linked::new(Recipe {
+                code: Cow::Borrowed(&[0x00, 0x00, 0x81, 0xbf]),
+                options,
+                program: Program::Title,
+                stage,
+                id: 0,
+                full_groups: false,
+            })
+        };
+
+        let state = FixedState::default();
+        let targets = Targets {
+            colors: [122, 0, 0, 0, 0, 0, 0, 0],
+            count: 1,
+            samples: 1,
+            topology_type: 3,
+            ..Targets::default()
+        };
+
+        let cases: &[(&str, _, &[HwStage], bool)] = &[
+            ("vs+ps on rdna2 translates", Gfx10_3, &[HwStage::Vs, HwStage::Ps], false),
+            ("vs-only on rdna2 translates", Gfx10_3, &[HwStage::Vs], false),
+            ("ms+ps on rdna2 keeps recode", Gfx10_3, &[HwStage::Ms, HwStage::Ps], true),
+            ("vs+ps on rdna3 keeps recode", Gfx11, &[HwStage::Vs, HwStage::Ps], true),
+            ("vs+ps on rdna4 keeps recode", Gfx12, &[HwStage::Vs, HwStage::Ps], true),
+        ];
+
+        for &(label, gfx, kinds, expected_recode) in cases {
+            let mut stages: Vec<_> = kinds.iter().map(|&stage| make(stage, gfx)).collect();
+            let before_keys: Vec<_> = stages.iter().map(|s| s.key).collect();
+            pair_recodes(&mut stages, &state, &targets);
+            for (stage, before_key) in stages.iter().zip(before_keys) {
+                assert_eq!(stage.recipe.options.target.recode, expected_recode, "{label}: {:?}", stage.recipe.stage);
+                assert_eq!(stage.key == before_key, expected_recode, "{label}: translation key update");
+            }
+        }
     }
 }

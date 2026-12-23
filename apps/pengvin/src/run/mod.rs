@@ -11,6 +11,7 @@ mod nvidia_cache;
 pub mod plan;
 pub mod precompile;
 pub mod record;
+pub mod nouveau;
 mod recording;
 pub(crate) mod report;
 pub(crate) mod restart;

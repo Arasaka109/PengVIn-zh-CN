@@ -257,6 +257,10 @@ fn setup(args: &Args, reporter: &Reporter) -> Result<(), Failure> {
         steps = used(settings, &driver);
     }
     let chosen = format!("{}: {}", pengvin_core::config::name(&driver.family), driver.reason);
+    let gpus = driver::gpus();
+    if driver.family == Family::Nvidia && let Some(gpu) = driver.selected_gpu(settings, &gpus) {
+        println!("NVK      {}", crate::run::nouveau::of(gpu).advice());
+    }
     if steps.is_empty() {
         println!("nothing to set up for the driver chosen ({chosen})");
         return Ok(());

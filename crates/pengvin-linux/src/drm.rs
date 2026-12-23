@@ -30,6 +30,18 @@ pub fn nouveau_vram_used(fd: RawFd) -> Option<u64> {
     (result == 0).then_some(query[1])
 }
 
+/// Asks the Nouveau module behind `fd` for PengVIn's placement version (`patches/nvidia/nouveau.patch`).
+/// `Ok` means the module is the patched one: it answers 0 until the client sets up its address space.
+/// The standard module refuses the query with `EINVAL`. Any other error is returned as its errno.
+pub fn nouveau_place_version(fd: RawFd) -> Result<u64, i32> {
+    const DRM_IOCTL_NOUVEAU_GETPARAM: libc::c_ulong = 0xc010_6440;
+    const NOUVEAU_GETPARAM_PENGVIN_GEM_PLACE: u64 = 0x5056_4701;
+    let mut query = [NOUVEAU_GETPARAM_PENGVIN_GEM_PLACE, 0];
+    // SAFETY: `query` is the `struct drm_nouveau_getparam` the ioctl reads and writes, and it outlives the call.
+    let result = unsafe { libc::ioctl(fd, DRM_IOCTL_NOUVEAU_GETPARAM, query.as_mut_ptr()) };
+    if result == 0 { Ok(query[1]) } else { Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0)) }
+}
+
 #[repr(C)]
 struct DrmAmdgpuInfo {
     return_pointer: u64,

@@ -17465,11 +17465,10 @@ diff --git a/src/nouveau/vulkan/nvk_cmd_dispatch.c b/src/nouveau/vulkan/nvk_cmd_
        P_MTHD(p, NVC3C0, SET_SHADER_SHARED_MEMORY_WINDOW_A);
 -      P_NVC3C0_SET_SHADER_SHARED_MEMORY_WINDOW_A(p, temp >> 32);
 -      P_NVC3C0_SET_SHADER_SHARED_MEMORY_WINDOW_B(p, temp & 0xffffffff);
--
--      temp = 0xffULL << 24;
 +      P_NVC3C0_SET_SHADER_SHARED_MEMORY_WINDOW_A(p, shared >> 32);
 +      P_NVC3C0_SET_SHADER_SHARED_MEMORY_WINDOW_B(p, (uint32_t)shared);
-+
+
+-      temp = 0xffULL << 24;
        P_MTHD(p, NVC3C0, SET_SHADER_LOCAL_MEMORY_WINDOW_A);
 -      P_NVC3C0_SET_SHADER_LOCAL_MEMORY_WINDOW_A(p, temp >> 32);
 -      P_NVC3C0_SET_SHADER_LOCAL_MEMORY_WINDOW_B(p, temp & 0xffffffff);
@@ -17478,7 +17477,30 @@ diff --git a/src/nouveau/vulkan/nvk_cmd_dispatch.c b/src/nouveau/vulkan/nvk_cmd_
     } else {
        P_MTHD(p, NVA0C0, SET_SHADER_LOCAL_MEMORY_WINDOW);
        P_NVA0C0_SET_SHADER_LOCAL_MEMORY_WINDOW(p, 0xffu << 24);
-@@ -127,11 +113,74 @@
+@@ -101,10 +87,21 @@
+                              const VkCommandBufferBeginInfo *pBeginInfo)
+ {
+    if (cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY) {
+-      struct nv_push *p = nvk_cmd_buffer_push(cmd, 6);
++      struct nv_push *p = nvk_cmd_buffer_push(cmd, 8);
+       if (nvk_cmd_buffer_compute_cls(cmd) >= MAXWELL_COMPUTE_B) {
+          P_IMMD(p, NVB1C0, INVALIDATE_SKED_CACHES, 0);
+       }
++      /* Where there is graphics, nvk_cmd_buffer_begin_graphics() drops the
++       * constants.  A queue without it has a channel, and caches, of its own:
++       * nobody else drops them after the host has written new constants, or
++       * new shaders where freed ones were.
++       */
++      if (!(nvk_cmd_buffer_queue_flags(cmd) & VK_QUEUE_GRAPHICS_BIT)) {
++         P_IMMD(p, NVA0C0, INVALIDATE_SHADER_CACHES_NO_WFI, {
++            .constant = CONSTANT_TRUE,
++            .instruction = INSTRUCTION_TRUE,
++         });
++      }
+       P_IMMD(p, NVA0C0, INVALIDATE_SAMPLER_CACHE_NO_WFI, {
+          .lines = LINES_ALL,
+       });
+@@ -127,11 +124,74 @@
     cmd->state.cs.shader = shader;
  }
 
@@ -17553,7 +17575,7 @@ diff --git a/src/nouveau/vulkan/nvk_cmd_dispatch.c b/src/nouveau/vulkan/nvk_cmd_
     return shader->info.cs.local_size[0] *
            shader->info.cs.local_size[1] *
            shader->info.cs.local_size[2];
-@@ -185,6 +234,18 @@
+@@ -185,6 +245,18 @@
        return result;
 
     memcpy(root_desc_map, root, root_size);
@@ -17572,7 +17594,7 @@ diff --git a/src/nouveau/vulkan/nvk_cmd_dispatch.c b/src/nouveau/vulkan/nvk_cmd_
 
     uint64_t qmd_addr = 0;
     if (shader != NULL) {
-@@ -231,7 +292,11 @@
+@@ -231,7 +303,11 @@
 
        uint32_t qmd[NAK_MAX_QMD_DWORDS];
        assert(qmd_size_B <= sizeof(qmd));
@@ -17584,7 +17606,7 @@ diff --git a/src/nouveau/vulkan/nvk_cmd_dispatch.c b/src/nouveau/vulkan/nvk_cmd_
 
        void *qmd_map;
        result = nvk_cmd_buffer_alloc_qmd(cmd, qmd_size_B, 0x100,
-@@ -499,13 +564,14 @@
+@@ -499,13 +575,14 @@
        nv_push_raw(p, &local_size, 1);
     }
 
@@ -17606,7 +17628,7 @@ diff --git a/src/nouveau/vulkan/nvk_cmd_dispatch.c b/src/nouveau/vulkan/nvk_cmd_
 
     /* Now we are update the QMD */
     struct nak_qmd_dispatch_size_layout qmd_layout =
-@@ -522,7 +588,24 @@
+@@ -522,7 +599,24 @@
            qmd_layout.z_start % 8 == 0 &&
            qmd_layout.z_end % 8 == 0);
 
@@ -18013,7 +18035,7 @@ diff --git a/src/nouveau/vulkan/nvk_shader.c b/src/nouveau/vulkan/nvk_shader.c
     if (state && (stages & VK_SHADER_STAGE_FRAGMENT_BIT)) {
        struct nak_fs_key key;
        nvk_populate_fs_key(&key, state);
-@@ -373,6 +383,256 @@
+@@ -373,6 +383,283 @@
            &sampler->vk.ycbcr_conversion->state : NULL;
  }
 
@@ -18177,6 +18199,33 @@ diff --git a/src/nouveau/vulkan/nvk_shader.c b/src/nouveau/vulkan/nvk_shader.c
 +   return progress;
 +}
 +
++/* Weak loads may come from the level 1 cache, which does not see what other
++ * groups write while the program runs.  Programs with atomics tell each other
++ * that way when data is ready.
++ */
++static bool
++nvk_shares_data(nir_shader *nir)
++{
++   nir_foreach_function_impl(impl, nir) {
++      nir_foreach_block(block, impl) {
++         nir_foreach_instr(instr, block) {
++            if (instr->type != nir_instr_type_intrinsic)
++               continue;
++            switch (nir_instr_as_intrinsic(instr)->intrinsic) {
++            case nir_intrinsic_global_atomic:
++            case nir_intrinsic_global_atomic_swap:
++            case nir_intrinsic_global_atomic_nv:
++            case nir_intrinsic_global_atomic_swap_nv:
++               return true;
++            default:
++               break;
++            }
++         }
++      }
++   }
++   return false;
++}
++
 +static bool
 +nvk_um_load(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 +{
@@ -18270,7 +18319,7 @@ diff --git a/src/nouveau/vulkan/nvk_shader.c b/src/nouveau/vulkan/nvk_shader.c
  static void
  nvk_lower_nir(struct nvk_device *dev, nir_shader *nir,
                VkShaderCreateFlagsEXT shader_flags,
-@@ -402,6 +662,11 @@
+@@ -402,6 +689,11 @@
        .lower_cs_local_id_to_index = mesa_shader_stage_is_mesh(nir->info.stage),
     };
     NIR_PASS(_, nir, nir_lower_compute_system_values, &csv_options);
@@ -18282,7 +18331,7 @@ diff --git a/src/nouveau/vulkan/nvk_shader.c b/src/nouveau/vulkan/nvk_shader.c
 
     /* Lower push constants before lower_descriptors */
     NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_push_const,
-@@ -489,6 +754,20 @@
+@@ -489,6 +781,21 @@
                 nir_address_format_32bit_offset);
     }
 
@@ -18292,7 +18341,8 @@ diff --git a/src/nouveau/vulkan/nvk_shader.c b/src/nouveau/vulkan/nvk_shader.c
 +
 +   if (pdev->info.sm == 120 && !nir->info.ray_queries && !nir->info.internal &&
 +       p_atomic_read(&dev->um_graphics_window)) {
-+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, nvk_um_load, nir_metadata_all, NULL);
++      if (!nvk_shares_data(nir))
++         NIR_PASS(_, nir, nir_shader_intrinsics_pass, nvk_um_load, nir_metadata_all, NULL);
 +      if (nir->info.stage == MESA_SHADER_COMPUTE)
 +         NIR_PASS(_, nir, nvk_lower_predicated_reads);
 +   }
@@ -18303,7 +18353,7 @@ diff --git a/src/nouveau/vulkan/nvk_shader.c b/src/nouveau/vulkan/nvk_shader.c
     nak_lower_nir_before_linking(nir, pdev->nak);
     nir->info.io_lowered = true;
  }
-@@ -1122,6 +1401,72 @@
+@@ -1122,6 +1429,72 @@
     vk_shader_free(&dev->vk, pAllocator, &shader->vk);
  }
 
@@ -18376,7 +18426,7 @@ diff --git a/src/nouveau/vulkan/nvk_shader.c b/src/nouveau/vulkan/nvk_shader.c
  static VkResult
  nvk_compile_shader(struct nvk_device *dev,
                     struct vk_shader_compile_info *info,
-@@ -1353,7 +1698,8 @@
+@@ -1353,7 +1726,8 @@
        return instance->drirc.misc.override_compute_shader_version;
 
     assert(!mesa_shader_stage_is_rt(stage));
@@ -22456,7 +22506,7 @@ new file mode 100644
 +            b = DEREF(REF(vk_ir_node)(ptr)).aabb;
 +            if (triangles) {
 +               triangle_leaf(data, i, DEREF(REF(vk_ir_triangle_node)(ptr)));
-+               tag = 0x09;
++               tag = 0x81;
 +               child_mask = 0xff;
 +            } else if (instances) {
 +               child_mask = instance_leaf(data, i, DEREF(REF(vk_ir_instance_node)(ptr)));
@@ -23673,7 +23723,7 @@ new file mode 100644
 index 0000000..6e97c23
 --- /dev/null
 +++ b/src/amd/compiler/aco_recoded.cpp
-@@ -0,0 +1,1051 @@
+@@ -0,0 +1,1255 @@
 +#include "aco_recoded.h"
 +#include "aco_builder.h"
 +#include "aco_ir.h"
@@ -24594,6 +24644,208 @@ index 0000000..6e97c23
 +   }
 +}
 +
++bool
++is_image_load_dcc_bug_op(aco_opcode op)
++{
++   switch (op) {
++   case aco_opcode::image_load:
++   case aco_opcode::image_load_mip:
++   case aco_opcode::image_load_pck:
++   case aco_opcode::image_load_pck_sgn:
++   case aco_opcode::image_load_mip_pck:
++   case aco_opcode::image_load_mip_pck_sgn:
++      return true;
++   default:
++      return false;
++   }
++}
++
++bool
++is_dcc_bug_image_load(const Instruction* instr)
++{
++   return instr->isMIMG() && is_image_load_dcc_bug_op(instr->opcode) &&
++          !instr->operands.empty() && instr->operands[0].isFixed() &&
++          instr->operands[0].regClass().type() == RegType::sgpr &&
++          instr->operands[0].size() == 8;
++}
++
++/* On Navi23, VanGogh and Rembrandt (has_image_load_dcc_bug), hardware image_load*
++ * instructions corrupt DCC decompression if WRITE_COMPRESS_ENABLE (bit 20 of T# word 6)
++ * is set. Translated shaders clear this bit in radv_nir_lower_descriptors.c; recoded
++ * shaders bypass NIR, so clear it here (and save/restore word 6 when it stays live for
++ * a non-load consumer such as image_store on the same T#). */
++bool
++workaround_image_load_dcc_bug(Program* program)
++{
++   /* On GFX10.3, s[100:107] (overlapping vcc_lo/vcc_hi at 106..107) is a valid 8-SGPR T#,
++    * so track liveness up to 108 while picking scratch registers only from s0..s105. */
++   constexpr unsigned max_sgprs = 108;
++   constexpr unsigned max_scratch_sgprs = 106;
++   constexpr unsigned write_compress_enable_bit = 20;
++   const unsigned sgpr_limit = MIN2((unsigned)program->dev.sgpr_limit, max_sgprs);
++   const unsigned scratch_limit = MIN2(sgpr_limit, max_scratch_sgprs);
++
++   bool any_load = false;
++   std::bitset<max_sgprs> non_load_read;
++   for (const Block& block : program->blocks) {
++      for (const aco_ptr<Instruction>& instr : block.instructions) {
++         const bool img_load = is_dcc_bug_image_load(instr.get());
++         any_load |= img_load;
++         const unsigned load_w6 = img_load ? instr->operands[0].physReg().reg() + 6 : UINT32_MAX;
++         for (unsigned i = 0; i < instr->operands.size(); i++) {
++            const Operand& op = instr->operands[i];
++            if (!op.isFixed() || op.isConstant() || op.regClass().type() != RegType::sgpr)
++               continue;
++            const unsigned base = op.physReg().reg();
++            for (unsigned q = 0; q < op.size() && base + q < sgpr_limit; q++) {
++               if (img_load && i == 0 && base + q == load_w6)
++                  continue;
++               non_load_read.set(base + q);
++            }
++         }
++      }
++   }
++   if (!any_load)
++      return true;
++
++   const size_t nblocks = program->blocks.size();
++   std::vector<std::bitset<max_sgprs>> live_in(nblocks);
++   std::vector<std::bitset<max_sgprs>> live_out(nblocks);
++
++   auto step_backward = [&](const Instruction* instr, std::bitset<max_sgprs>& live) {
++      for (const Definition& def : instr->definitions) {
++         if (!def.isFixed() || def.regClass().type() != RegType::sgpr)
++            continue;
++         const unsigned base = def.physReg().reg();
++         for (unsigned q = 0; q < def.size() && base + q < sgpr_limit; q++)
++            live.reset(base + q);
++      }
++      for (const Operand& op : instr->operands) {
++         if (!op.isFixed() || op.isConstant() || op.regClass().type() != RegType::sgpr)
++            continue;
++         const unsigned base = op.physReg().reg();
++         for (unsigned q = 0; q < op.size() && base + q < sgpr_limit; q++)
++            live.set(base + q);
++      }
++   };
++
++   bool changed = true;
++   while (changed) {
++      changed = false;
++      for (size_t b = nblocks; b-- > 0;) {
++         std::bitset<max_sgprs> out;
++         for (unsigned succ : program->blocks[b].linear_succs)
++            out |= live_in[succ];
++         live_out[b] = out;
++         std::bitset<max_sgprs> live = out;
++         const auto& insts = program->blocks[b].instructions;
++         for (size_t i = insts.size(); i-- > 0;)
++            step_backward(insts[i].get(), live);
++         if (live != live_in[b]) {
++            live_in[b] = live;
++            changed = true;
++         }
++      }
++   }
++
++   for (size_t b = 0; b < nblocks; b++) {
++      Block& block = program->blocks[b];
++      const size_t n = block.instructions.size();
++      std::vector<std::bitset<max_sgprs>> live_after(n);
++      std::bitset<max_sgprs> live = live_out[b];
++      for (size_t i = n; i-- > 0;) {
++         live_after[i] = live;
++         step_backward(block.instructions[i].get(), live);
++      }
++
++      std::vector<aco_ptr<Instruction>> out;
++      out.reserve(n);
++      Builder bld(program, &out);
++      std::bitset<max_sgprs> cleared;
++
++      for (size_t i = 0; i < n; i++) {
++         aco_ptr<Instruction>& instr = block.instructions[i];
++         if (!is_dcc_bug_image_load(instr.get())) {
++            for (const Definition& def : instr->definitions) {
++               if (!def.isFixed() || def.regClass().type() != RegType::sgpr)
++                  continue;
++               const unsigned base = def.physReg().reg();
++               for (unsigned q = 0; q < def.size() && base + q < sgpr_limit; q++)
++                  cleared.reset(base + q);
++            }
++            out.emplace_back(std::move(instr));
++            continue;
++         }
++
++         const unsigned w6 = instr->operands[0].physReg().reg() + 6;
++         if (w6 >= sgpr_limit)
++            return false;
++
++         const bool need_restore = live_after[i].test(w6) && non_load_read.test(w6);
++         if (!need_restore) {
++            if (!cleared.test(w6)) {
++               bld.sop1(aco_opcode::s_bitset0_b32, Definition(PhysReg{w6}, s1),
++                        Operand::c32(write_compress_enable_bit), Operand(PhysReg{w6}, s1));
++               cleared.set(w6);
++            }
++            out.emplace_back(std::move(instr));
++            continue;
++         }
++
++         std::bitset<max_sgprs> busy = live_after[i];
++         for (const Definition& def : instr->definitions) {
++            if (!def.isFixed() || def.regClass().type() != RegType::sgpr)
++               continue;
++            const unsigned base = def.physReg().reg();
++            for (unsigned q = 0; q < def.size() && base + q < sgpr_limit; q++)
++               busy.set(base + q);
++         }
++         for (const Operand& op : instr->operands) {
++            if (!op.isFixed() || op.isConstant() || op.regClass().type() != RegType::sgpr)
++               continue;
++            const unsigned base = op.physReg().reg();
++            for (unsigned q = 0; q < op.size() && base + q < sgpr_limit; q++)
++               busy.set(base + q);
++         }
++
++         int tmp = -1;
++         const unsigned demand = MIN2((unsigned)MAX2(program->max_reg_demand.sgpr, (int16_t)0), scratch_limit);
++         for (unsigned r = demand; r-- > 0;) {
++            if (!busy.test(r)) {
++               tmp = (int)r;
++               break;
++            }
++         }
++         if (tmp < 0) {
++            for (unsigned r = scratch_limit; r-- > demand;) {
++               if (!busy.test(r)) {
++                  tmp = (int)r;
++                  break;
++               }
++            }
++         }
++         if (tmp < 0) {
++            fprintf(stderr, "radv: a recoded program was refused: no scalar register is free for image load DCC workaround\n");
++            return false;
++         }
++
++         const PhysReg tmp_reg{(unsigned)tmp};
++         const PhysReg w6_reg{w6};
++         bld.sop1(aco_opcode::s_mov_b32, Definition(tmp_reg, s1), Operand(w6_reg, s1));
++         bld.sop1(aco_opcode::s_bitset0_b32, Definition(w6_reg, s1),
++                  Operand::c32(write_compress_enable_bit), Operand(w6_reg, s1));
++         out.emplace_back(std::move(instr));
++         bld.sop1(aco_opcode::s_mov_b32, Definition(w6_reg, s1), Operand(tmp_reg, s1));
++         cleared.reset(tmp);
++         cleared.reset(w6);
++         program->max_reg_demand.sgpr = MAX2(program->max_reg_demand.sgpr, (int16_t)(tmp + 1));
++      }
++
++      block.instructions = std::move(out);
++   }
++   return true;
++}
++
 +} /* end namespace */
 +} /* end namespace */
 +
@@ -24709,6 +24961,8 @@ index 0000000..6e97c23
 +      schedule_vopd(program.get());
 +   if (!options->optimisations_disabled)
 +      schedule_ilp(program.get());
++   if (options->compiler_info->has_image_load_dcc_bug && !workaround_image_load_dcc_bug(program.get()))
++      return false;
 +   insert_waitcnt(program.get());
 +   insert_NOPs(program.get());
 +   if (gfx >= GFX11)

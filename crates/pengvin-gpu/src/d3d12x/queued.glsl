@@ -5,7 +5,7 @@ layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Gri
 };
 
 struct Job {
-    Grid grid;
+    uint64_t grid;
     uint count;
     uint destination;
     uvec4 root[10];

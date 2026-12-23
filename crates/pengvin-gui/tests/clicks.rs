@@ -87,6 +87,7 @@ fn a_click_during_the_opening_acts_and_ends_it() {
     ui.global::<App>().on_navigate(move |page| seen.borrow_mut().push(page));
     ui.show().expect("show");
 
+    surface.advance(std::time::Duration::ZERO);
     ui.invoke_play_intro();
     surface.frame();
     assert!(!ui.get_intro_over(), "the opening plays");

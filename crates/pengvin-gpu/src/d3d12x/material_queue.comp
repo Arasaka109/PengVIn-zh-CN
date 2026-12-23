@@ -51,7 +51,7 @@ void main() {
     uvec3 groups = uvec3(0);
     uint count = 0;
     if (i < pc.rows) {
-        Grid grid = pc.jobs.job[i].grid;
+        Grid grid = Grid(pc.jobs.job[i].grid);
         groups = uvec3(grid.x, grid.y, grid.z);
         if (any(equal(groups, uvec3(0)))) groups = uvec3(0);
         count = pc.jobs.job[i].count;
