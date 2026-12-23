@@ -704,6 +704,12 @@ pub(crate) struct DiscardedReadbacks {
     values: Vec<Arc<Staged<Vec<ValueSpan>>>>,
 }
 
+impl DiscardedReadbacks {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.values.is_empty() && self._copies.is_empty() && self._frames.is_empty()
+    }
+}
+
 impl Drop for DiscardedReadbacks {
     fn drop(&mut self) {
         for values in self.values.drain(..) {

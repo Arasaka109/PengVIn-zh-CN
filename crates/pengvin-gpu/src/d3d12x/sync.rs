@@ -606,7 +606,9 @@ pub(super) fn abandon_list(recordings: &mut Vec<(VkCommandBuffer, u64)>) {
                 }
                 Some(_) => {
                     let (rb, list) = remove_cmd(&mut shard, cmd, false);
-                    readbacks.push(rb);
+                    if !rb.is_empty() {
+                        readbacks.push(rb);
+                    }
                     if let Some(list) = list {
                         ended.push(list);
                     }
@@ -926,46 +928,51 @@ pub(super) fn recycle<T: Send + Sync + 'static>(cmds: &[VkCommandBuffer], take: 
         return true;
     }
     let mut mask = 0u16;
+    let mut by_shard: [SmallVec<[VkCommandBuffer; 4]>; LIST_SHARDS] = Default::default();
     for &cmd in cmds {
-        mask |= 1u16 << list_shard_index(cmd);
+        let s = list_shard_index(cmd);
+        mask |= 1u16 << s;
+        by_shard[s].push(cmd);
     }
-    // Lock distinct shards in ascending index order to preserve atomic recycle semantics without deadlock.
-    let mut guards: [Option<pengvin_probe::MutexGuard<'static, Lists>>; LIST_SHARDS] =
-        std::array::from_fn(|i| ((mask & (1u16 << i)) != 0).then(|| LISTS[i].0.lock().unwrap_or_else(|e| e.into_inner())));
-    let ready = cmds.iter().filter_map(|c| guards[list_shard_index(*c)].as_ref().unwrap().get(c))
-        .all(|l| !l.queued() && confirmed(&l.sent));
-    let (to_end, ended_lists) = if ready {
-        let mut ended = Vec::new();
-        for &cmd in cmds {
-            if let Some(list) = remove_one(guards[list_shard_index(cmd)].as_mut().unwrap(), cmd, true) {
-                ended.push(list);
-            }
-        }
-        (SmallVec::<[VkCommandBuffer; 8]>::from_slice(cmds), ended)
-    } else {
-        let batch = Arc::new(take());
-        let mut immediate = SmallVec::<[VkCommandBuffer; 8]>::new();
-        let mut ended = Vec::new();
-        for &cmd in cmds {
-            let shard = guards[list_shard_index(cmd)].as_mut().unwrap();
-            if let Some(list) = shard.get_mut(&cmd) {
-                list.things.push(Box::new(batch.clone()));
+    let mut take = Some(take);
+    let mut batch: Option<Arc<T>> = None;
+    let mut readbacks = Vec::new();
+    let mut ended_lists = Vec::new();
+    let mut shard_ended: SmallVec<[VkCommandBuffer; 8]> = SmallVec::new();
+    while mask != 0 {
+        let s = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        shard_ended.clear();
+        let mut shard = LISTS[s].0.lock().unwrap_or_else(|e| e.into_inner());
+        for &cmd in &by_shard[s] {
+            if let Some(list) = shard.get_mut(&cmd)
+                && (list.queued() || !confirmed(&list.sent))
+            {
+                let held = batch.get_or_insert_with(|| Arc::new(take.take().unwrap()()));
+                list.things.push(Box::new(Arc::clone(held)));
                 if list.queued() {
                     list.gone = Some(true);
                     continue;
                 }
             }
-            if let Some(list) = remove_one(shard, cmd, true) {
-                ended.push(list);
+            if let Some(removed) = remove_one(&mut shard, cmd, true) {
+                ended_lists.push(removed);
             }
-            immediate.push(cmd);
+            shard_ended.push(cmd);
         }
-        (immediate, ended)
-    };
-    let readbacks = super::readback::take_discarded_cmds(&to_end);
-    CLOCK_IN_FLIGHT.remove(&to_end);
-    drop(guards);
-    let_go((readbacks, ended_lists));
+        if !shard_ended.is_empty() {
+            let rb = super::readback::take_discarded_cmds(&shard_ended);
+            if !rb.is_empty() {
+                readbacks.push(rb);
+            }
+            CLOCK_IN_FLIGHT.remove(&shard_ended);
+        }
+    }
+    let ready = batch.is_none();
+    drop(batch);
+    if !readbacks.is_empty() || !ended_lists.is_empty() {
+        let_go_many(readbacks, ended_lists);
+    }
     ready
 }
 
@@ -1001,8 +1008,6 @@ fn before_snapshot_shard(shard: usize) {
         }
     });
 }
-
-type Ended = (super::readback::DiscardedReadbacks, Vec<Recording>);
 
 fn remove_one(lists: &mut Lists, cmd: VkCommandBuffer, discard: bool) -> Option<Recording> {
     let list = lists.remove(&cmd)?;
@@ -1052,11 +1057,6 @@ fn extend_points(dst: &mut Points, src: &Points) {
     for (p, &v) in dst.iter_mut().zip(src) {
         *p = (*p).max(v);
     }
-}
-
-fn let_go((readbacks, ended): Ended) {
-    drop(readbacks);
-    let_go_lists(ended);
 }
 
 fn let_go_many(readbacks: Vec<super::readback::DiscardedReadbacks>, ended: Vec<Recording>) {
@@ -1425,7 +1425,9 @@ impl Drop for Batch {
                 }
                 if !list.queued() && let Some(discarded) = list.gone {
                     let (rb, removed) = remove_cmd(&mut shard, cmd, discarded);
-                    readbacks.push(rb);
+                    if !rb.is_empty() {
+                        readbacks.push(rb);
+                    }
                     if let Some(removed) = removed {
                         ended_lists.push(removed);
                     }
@@ -4442,6 +4444,91 @@ mod recording_generation_tests {
         let point = passed_points(&[cmd]).map(|points| points[0]);
         discarded(&[cmd]);
         assert_eq!(point, Ok(43));
+    }
+
+    #[test]
+    fn recycle_mixed_confirmed_queued_and_unconfirmed_across_shards() {
+        let pick_shard = |base: usize, target: usize| -> VkCommandBuffer {
+            (0..LIST_SHARDS * 8)
+                .map(|i| base + (i << 6))
+                .find(|&c| list_shard_index(c) == target)
+                .expect("handle on target shard")
+        };
+        let cmd_confirmed_a = pick_shard(0x2195_3000, 0);
+        let cmd_confirmed_b = pick_shard(0x2195_4000, 0);
+        let cmd_unconfirmed = pick_shard(0x2195_5000, 5);
+        let cmd_queued = pick_shard(0x2195_6000, 11);
+
+        // Two confirmed recordings on shard 0 (never submitted => sent == [0; LANES]).
+        opened(cmd_confirmed_a);
+        opened(cmd_confirmed_b);
+
+        // One unconfirmed recording on shard 5 (submitted at a high point not yet reached).
+        opened(cmd_unconfirmed);
+        let batch_unconfirmed = deferred(&[cmd_unconfirmed]);
+        batch_unconfirmed.submitted(0, (0, u64::MAX - 1));
+
+        // One still-queued recording on shard 11.
+        opened(cmd_queued);
+        let batch_queued = deferred(&[cmd_queued]);
+
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let dropped = Arc::new(AtomicBool::new(false));
+        let mut takes = 0usize;
+        let ready = recycle(
+            &[cmd_confirmed_a, cmd_unconfirmed, cmd_queued, cmd_confirmed_b],
+            || {
+                takes += 1;
+                DropFlag(Arc::clone(&dropped))
+            },
+        );
+        assert!(!ready);
+        assert_eq!(takes, 1, "take() must run exactly once across mixed shards");
+        assert_eq!(turn(cmd_confirmed_a), 0);
+        assert_eq!(turn(cmd_confirmed_b), 0);
+        assert_eq!(turn(cmd_unconfirmed), 0);
+        assert_ne!(turn(cmd_queued), 0, "queued recording stays until its batch finishes");
+        assert!(!dropped.load(Ordering::Acquire), "allocator must survive while work is outstanding");
+
+        // Completing the queued batch at point 0 releases its ref, but the unconfirmed recording
+        // in RETIRED must still keep the allocator alive.
+        batch_queued.submitted(0, (0, 0));
+        assert_eq!(turn(cmd_queued), 0);
+        assert!(!dropped.load(Ordering::Acquire), "allocator must survive until unconfirmed work finishes");
+
+        // Once only this test's retired entry completes and is removed (without touching other
+        // tests' entries in RETIRED), the allocator drops.
+        let mut ours = Vec::new();
+        {
+            let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+            let mut i = 0;
+            while i < retired.len() {
+                let carries = retired[i]
+                    ._thing
+                    .downcast_ref::<Vec<Vec<Box<dyn Any + Send>>>>()
+                    .is_some_and(|held| {
+                        held.iter().flatten().any(|t| {
+                            t.downcast_ref::<Arc<DropFlag>>()
+                                .is_some_and(|f| Arc::ptr_eq(&f.0, &dropped))
+                        })
+                    });
+                if carries {
+                    ours.push(retired.swap_remove(i));
+                } else {
+                    i += 1;
+                }
+            }
+            RETIRED_COUNT.store(retired.len(), Ordering::Release);
+        }
+        assert_eq!(ours.len(), 1, "unconfirmed recording must retire exactly one batch entry");
+        assert_eq!(ours[0].points[0], u64::MAX - 1);
+        drop(ours);
+        assert!(dropped.load(Ordering::Acquire), "allocator must drop once all recordings complete");
     }
 
     #[test]

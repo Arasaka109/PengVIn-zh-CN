@@ -23,5 +23,5 @@ vec2 drift(ivec2 p, vec2 uv, float z, vec2 invSize) {
 }
 
 void main() {
-    store(0.04);
+    prepare(0.04);
 }

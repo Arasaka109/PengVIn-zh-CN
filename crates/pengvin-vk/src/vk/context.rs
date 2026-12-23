@@ -122,12 +122,12 @@ pub struct VkExtensions {
     pub dlssnr: bool,
     pub fsr_int8_matrix: bool,
     pub dlss_dot2: bool,
-    pub fp8_dot4: bool,
     pub dlss_basic: bool,
     pub dlss_matrix: bool,
     pub acceleration_structure: bool,
     pub ray_query: bool,
     pub ray_tracing_position_fetch: bool,
+    pub ray_traversal_primitive_culling: bool,
     pub memory_priority: bool,
 }
 
@@ -967,6 +967,9 @@ impl VkContext {
         let want_rq = want_as && avail_dev_exts.contains_key("VK_KHR_ray_query");
         let want_pos_fetch =
             want_as && avail_dev_exts.contains_key("VK_KHR_ray_tracing_position_fetch");
+        let want_rt_cull = want_rq
+            && avail_dev_exts.contains_key("VK_KHR_pipeline_library")
+            && avail_dev_exts.contains_key("VK_KHR_ray_tracing_pipeline");
 
         let has_pci_bus_info = avail_dev_exts.contains_key("VK_EXT_pci_bus_info");
         let nvidia = props.vendor_id == pengvin_core::gpu::NVIDIA;
@@ -1084,6 +1087,7 @@ impl VkContext {
         query!(q_as, vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default(), want_as);
         query!(q_rq, vk::PhysicalDeviceRayQueryFeaturesKHR::default(), want_rq);
         query!(q_pos_fetch, vk::PhysicalDeviceRayTracingPositionFetchFeaturesKHR::default(), want_pos_fetch);
+        query!(q_rt_pipe, vk::PhysicalDeviceRayTracingPipelineFeaturesKHR::default(), want_rt_cull);
         query!(q_module_id, vk::PhysicalDeviceShaderModuleIdentifierFeaturesEXT::default(),
             avail_dev_exts.contains_key("VK_EXT_shader_module_identifier"));
         query!(q_clock, vk::PhysicalDeviceShaderClockFeaturesKHR::default(),
@@ -1290,6 +1294,10 @@ impl VkContext {
             acceleration_structure: q_as.acceleration_structure,
             ..Default::default()
         };
+        let mut en_rt_cull = vk::PhysicalDeviceRayTracingPipelineFeaturesKHR {
+            ray_traversal_primitive_culling: q_rt_pipe.ray_traversal_primitive_culling,
+            ..Default::default()
+        };
 
         let mut feat_next: *mut c_void = std::ptr::null_mut();
         macro_rules! chain_en {
@@ -1441,7 +1449,6 @@ impl VkContext {
         let mut en_dot2 = VkPhysicalDeviceShaderMixedFloatDotProductFeaturesVALVE {
             sType: q_dot2.sType,
             shaderMixedFloatDotProductFloat16AccFloat32: VK_TRUE,
-            shaderMixedFloatDotProductFloat8AccFloat32: if fp8 { q_dot2.shaderMixedFloatDotProductFloat8AccFloat32 } else { VK_FALSE },
             ..Default::default()
         };
         if q_dot2.shaderMixedFloatDotProductFloat16AccFloat32 != 0
@@ -1455,7 +1462,6 @@ impl VkContext {
             enabled_dev_exts.push(c"VK_VALVE_shader_mixed_float_dot_product".as_ptr());
             chain_en!(en_dot2);
             exts.dlss_dot2 = true;
-            exts.fp8_dot4 = en_dot2.shaderMixedFloatDotProductFloat8AccFloat32 != 0;
         }
         exts.dlss_basic = en_vk12.shader_float16 != 0 && en_features.shader_int16 != 0 && en_features.shader_int64 != 0
             && en_vk11.storage_buffer16_bit_access != 0 && en_features.shader_storage_image_extended_formats != 0;
@@ -1499,6 +1505,14 @@ impl VkContext {
                 enabled_dev_exts.push(c"VK_KHR_ray_tracing_position_fetch".as_ptr());
                 exts.ray_tracing_position_fetch = true;
                 chain_en!(q_pos_fetch);
+            }
+            if want_rt_cull && q_rq.ray_query != 0 && q_rt_pipe.ray_traversal_primitive_culling != 0 {
+                enabled_dev_exts.push(c"VK_KHR_pipeline_library".as_ptr());
+                enabled_dev_exts.push(c"VK_KHR_ray_tracing_pipeline".as_ptr());
+                exts.ray_traversal_primitive_culling = true;
+                // Only request rayTraversalPrimitiveCulling (for SkipAABBsKHR on ray queries);
+                // leave rayTracingPipeline disabled so the driver does not allocate RT pipeline state.
+                chain_en!(en_rt_cull);
             }
         }
         if avail_dev_exts.contains_key("VK_EXT_shader_module_identifier")

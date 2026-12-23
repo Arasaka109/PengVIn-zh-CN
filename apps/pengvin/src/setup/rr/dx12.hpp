@@ -1,7 +1,9 @@
 #pragma once
 #include "nearest.hpp"
 #include "resources.hpp"
+#include "steps.hpp"
 #include <cstdio>
+#include <optional>
 
 #define WIN __attribute__((ms_abi))
 
@@ -161,6 +163,7 @@ struct State {
     Pipeline pipeline;
     Network network;
     const Layer *layer{};
+    const Step *step{};
     std::vector<u32> code;
     u32 wave{};
     State(const Methods *m, VkDevice d) : methods(m), pipeline(d) {}
@@ -194,6 +197,7 @@ struct List {
     Pipeline *pass{};
     const Network *network{};
     const Layer *layer{};
+    std::optional<Dispatch> held;
     Root *root{};
     Resource **tables[2]{};
     u64 constants[2]{};
@@ -231,7 +235,7 @@ struct Pool {
 struct Device {
     const Methods *methods;
     VkDevice vk;
-    bool matrices, dots;
+    bool matrices;
     VkPhysicalDeviceMemoryProperties memory;
     PFN_vkCmdPushDescriptorSetKHR push;
     VkSampler sampler{};
@@ -246,7 +250,7 @@ struct Device {
     size_t initialized{};
     std::vector<VkImageMemoryBarrier> transitions;
 
-    Device(VkPhysicalDevice gpu, VkDevice vk, bool matrices, bool dots, bool sparse, std::shared_ptr<Pool> pool);
+    Device(VkPhysicalDevice gpu, VkDevice vk, bool matrices, bool sparse, std::shared_ptr<Pool> pool);
     ~Device() { vkDestroySampler(vk, sampler, nullptr); }
     template <class F> u32 create(F body) noexcept {
         try {
@@ -379,8 +383,14 @@ inline Methods deviceMethods() {
             State &state = d->pool->states.emplace_back(&object, d->vk);
             state.pipeline.gated = d->sparse;
             state.layer = layer(desc->code, desc->size);
-            if (state.layer && (!d->matrices || d->dots && wide(*state.layer))) {
+            if (state.layer && (!d->matrices || matrix(*state.layer))) {
                 state.network.init(state.pipeline, *state.layer, d->matrices);
+                d->pool->programs.emplace_back(digest, &state);
+                *out = &state;
+                return;
+            }
+            if (d->sparse && (state.step = step(desc->code, desc->size))) {
+                state.step->init(state.pipeline);
                 d->pool->programs.emplace_back(digest, &state);
                 *out = &state;
                 return;

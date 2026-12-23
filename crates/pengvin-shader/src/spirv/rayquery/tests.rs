@@ -471,6 +471,27 @@ fn dyn_ray_flags_strips_primitive_culling_and_conflicting_bits() {
         "must not emit 0x1FF mask allowing unenabled SkipTrianglesKHR (0x100)"
     );
     spirv_val(&compiled.words).expect("dyn_ray_flags shader must pass spirv-val");
+
+    let mut cull_opts = opts;
+    cull_opts.target.ray_traversal_primitive_culling = true;
+    let culled = translate_gfx10_to_spirv(&code, &cull_opts).expect("translate dyn_ray_flags with SkipAABBsKHR");
+    let cull_caps: Vec<_> = spirv_ops(&culled.words)
+        .filter(|(op, a)| *op == OP_CAPABILITY && a.len() == 1)
+        .map(|(_, a)| a[0])
+        .collect();
+    assert!(
+        cull_caps.contains(&CAP_RAY_TRAVERSAL_PRIMITIVE_CULLING_KHR),
+        "expected RayTraversalPrimitiveCullingKHR capability"
+    );
+    let cull_consts: Vec<_> = spirv_ops(&culled.words)
+        .filter(|(op, a)| *op == OP_CONSTANT && a.len() == 3)
+        .map(|(_, a)| a[2])
+        .collect();
+    assert!(
+        cull_consts.iter().any(|&c| (c & ray_flag::SKIP_AABBS) != 0),
+        "expected RayFlagsSkipAABBsKHR (0x200) in const_ray_flags"
+    );
+    spirv_val(&culled.words).expect("SkipAABBsKHR shader must pass spirv-val");
 }
 
 #[test]

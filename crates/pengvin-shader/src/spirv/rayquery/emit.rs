@@ -400,6 +400,10 @@ impl<'a> LoweringCtx<'a> {
     fn rq_enable_ray_query(&mut self) {
         self.b.add_capability(CAP_RAY_QUERY_KHR);
         self.b.add_extension("SPV_KHR_ray_query");
+        if self.opts.target.ray_traversal_primitive_culling {
+            self.b.add_capability(CAP_RAY_TRAVERSAL_PRIMITIVE_CULLING_KHR);
+            self.b.add_extension("SPV_KHR_ray_traversal_primitive_culling");
+        }
     }
 
     fn rq_enable_position_fetch(&mut self) {
@@ -698,6 +702,11 @@ impl<'a> LoweringCtx<'a> {
         // return any hit (RADV on GFX11+ walks the largest box first): a program that reads how far it is needs the
         // nearest.
         let mut const_ray_flags = q.const_ray_flags;
+        if self.opts.target.ray_traversal_primitive_culling {
+            // Lifted ray queries only commit triangle intersections (never OpRayQueryGenerateIntersectionKHR),
+            // so SkipAABBsKHR is semantically identical and lets drivers DCE dead AABB traversal branches.
+            const_ray_flags |= ray_flag::SKIP_AABBS;
+        }
         let nearest_needed = q.live_outs.iter().any(|&(_, kind)| kind == LiveOutKind::CommittedRayT);
         if nearest_needed {
             const_ray_flags &= !ray_flag::ACCEPT_FIRST_HIT_AND_END_SEARCH;

@@ -8,6 +8,9 @@ layout(push_constant) uniform Constants {
     vec4 forward;
     uint pattern;
     uint restarted;
+#ifdef MORE_CONSTANTS
+    MORE_CONSTANTS
+#endif
 };
 
 uint octahedronBits(vec4 material) {

@@ -309,7 +309,7 @@ pub(crate) struct LoweringCtx<'a> {
     pub(super) child_secondary: Option<u32>,
     pub(super) child_root: Option<[u32; 5]>,
     pub(super) raw_reflections: Option<&'static super::raw_reflections::Edits>,
-    pub(super) raw_tile: Option<u32>,
+    pub(super) raw_pixel: Option<u32>,
     pub(super) tree_near: Option<u32>,
     scratch_var: Option<u32>,
     scratch_dwords: u32,
@@ -1047,7 +1047,7 @@ pub(crate) fn lower_program<'a>(
             .raw_reflections
             .then(|| super::raw_reflections::edits(super::program_id(&plan.program), &plan.program))
             .flatten(),
-        raw_tile: None,
+        raw_pixel: None,
         tree_near: None,
         scratch_var: None,
         scratch_dwords,

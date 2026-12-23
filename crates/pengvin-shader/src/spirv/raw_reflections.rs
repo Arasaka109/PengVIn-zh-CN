@@ -2,14 +2,19 @@ use super::lower::LoweringCtx;
 use super::ops::*;
 
 pub const FRAME_WORD: u32 = super::TREE_FADE_WORD;
-const TILE: usize = 0x84;
-const TILE_LOAD: [u32; 2] = [0xe000_2000, 0x8006_0202];
+/// Where v4 and v5 hold the pixel. A tile is four groups at full resolution, so it does not tell them apart.
+const PIXEL: usize = 0xd0;
+const PIXEL_ADDS: [u32; 4] = [0xd746_0004, 0x0401_0619, 0xd746_0005, 0x0409_060a];
 const PER_BYTE: u32 = 0x3b80_0000;
 const BELOW_ONE: u32 = 0x3f7f_ffff;
+/// The bit of the frame word that is set for DLSS alone.
+const FOR_DLSS: u32 = 1;
+const ALWAYS: u32 = !0;
 
 pub(super) struct Edits {
     rays: &'static [(usize, [u8; 2])],
-    holds: &'static [(usize, u32, u8, u32)],
+    /// Where, the instruction there, the register, its value, and the bits of the frame word that ask for it.
+    holds: &'static [(usize, u32, u8, u32, u32)],
 }
 
 struct Program {
@@ -42,12 +47,17 @@ const PROGRAMS: [Program; 6] = [
     Program {
         id: 0xcccb_2005,
         bytes: 3264,
-        edits: Edits { rays: &[], holds: &[(0x964, 0x7d0a_0680, 3, 1)] },
+        edits: Edits { rays: &[], holds: &[(0x964, 0x7d0a_0680, 3, 1, ALWAYS)] },
     },
     Program {
         id: 0x426a_2d24,
         bytes: 14528,
-        edits: Edits { rays: &[], holds: &[(0x2b9c, 0xd401_0036, 64, BELOW_ONE), (0x3430, 0xd401_0008, 2, BELOW_ONE)] },
+        edits: Edits {
+            rays: &[],
+            // The second fades rays in by chance as a surface turns or gets glossier. Without the chance the fade is
+            // a hard edge that creeps over a moving surface.
+            holds: &[(0x2b9c, 0xd401_0036, 64, BELOW_ONE, ALWAYS), (0x3430, 0xd401_0008, 2, BELOW_ONE, FOR_DLSS)],
+        },
     },
 ];
 
@@ -60,7 +70,7 @@ pub(super) fn edits(id: u32, code: &[u8]) -> Option<&'static Edits> {
     let word = |at: usize| code.get(at..at + 4).map(|w| u32::from_le_bytes(w.try_into().unwrap()));
     let rays = &program.edits.rays;
     let known = code.len() == program.bytes
-        && (rays.is_empty() || word(TILE - 8) == Some(TILE_LOAD[0]) && word(TILE - 4) == Some(TILE_LOAD[1]))
+        && (rays.is_empty() || PIXEL_ADDS.iter().enumerate().all(|(i, &add)| word(PIXEL - 16 + 4 * i) == Some(add)))
         && rays.iter().all(|&(at, _)| word(at + 4) == Some(PER_BYTE))
         && program.edits.holds.iter().all(|&(at, first, ..)| word(at) == Some(first));
     known.then_some(&program.edits)
@@ -70,23 +80,27 @@ impl LoweringCtx<'_> {
     pub(super) fn raw_reflections(&mut self) {
         let Some(edits) = self.raw_reflections else { return };
         let at = self.at as usize;
-        if at == TILE && !edits.rays.is_empty() {
-            let tile = self.read_vgpr(2);
+        if at == PIXEL && !edits.rays.is_empty() {
+            let [x, y] = [4, 5].map(|reg| self.read_vgpr(reg));
             let uint = self.b.ty_u32();
-            let zero = self.b.const_u32(0);
-            let kept = *self.raw_tile.get_or_insert_with(|| self.b.local_var_init(uint, zero));
-            self.b.store(kept, tile);
+            let (zero, half) = (self.b.const_u32(0), self.b.const_u32(16));
+            let y = self.b.emit_res(OP_SHIFT_LEFT_LOGICAL, uint, &[y, half]);
+            let pixel = self.b.emit_res(OP_BITWISE_OR, uint, &[x, y]);
+            let kept = *self.raw_pixel.get_or_insert_with(|| self.b.local_var_init(uint, zero));
+            self.b.store(kept, pixel);
         }
-        if let Some(&(.., reg, value)) = edits.holds.iter().find(|hold| hold.0 == at) {
-            let value = self.b.const_u32(value);
+        if let Some(&(.., reg, value, bits)) = edits.holds.iter().find(|hold| hold.0 == at) {
+            let (value, bits) = (self.b.const_u32(value), self.b.const_u32(bits));
             let frame = self.raw_frame();
+            let uint = self.b.ty_u32();
+            let frame = self.b.emit_res(OP_BITWISE_AND, uint, &[frame, bits]);
             self.raw_choice(frame, reg, value);
         }
         if let Some((attempt, &(_, regs))) = edits.rays.iter().enumerate().find(|(_, ray)| ray.0 == at)
-            && let Some(tile) = self.raw_tile
+            && let Some(pixel) = self.raw_pixel
         {
             let frame = self.raw_frame();
-            let pair = self.random_pair(tile, frame, attempt as u32);
+            let pair = self.random_pair(pixel, frame, attempt as u32);
             for (reg, value) in regs.into_iter().zip(pair) {
                 self.raw_choice(frame, reg, value);
             }
@@ -114,15 +128,13 @@ impl LoweringCtx<'_> {
         self.write_vgpr(reg, value);
     }
 
-    fn random_pair(&mut self, tile: u32, frame: u32, attempt: u32) -> [u32; 2] {
-        let lane = self.load_local_invocation_index();
+    fn random_pair(&mut self, pixel: u32, frame: u32, attempt: u32) -> [u32; 2] {
         let b = &mut self.b;
         let (uint, float) = (b.ty_u32(), b.ty_f32());
-        let tile = b.load(uint, tile);
-        let attempt = b.const_u32(attempt << 16);
-        let lane = b.emit_res(OP_BITWISE_OR, uint, &[lane, attempt]);
+        let pixel = b.load(uint, pixel);
+        let attempt = b.const_u32(attempt);
         let (scale, step, half) = (b.const_u32(1_664_525), b.const_u32(1_013_904_223), b.const_u32(16));
-        let mut v = [tile, lane, frame].map(|word| {
+        let mut v = [pixel, attempt, frame].map(|word| {
             let word = b.emit_res(OP_I_MUL, uint, &[word, scale]);
             b.emit_res(OP_I_ADD, uint, &[word, step])
         });

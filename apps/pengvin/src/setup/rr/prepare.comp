@@ -14,8 +14,8 @@ layout(binding = 5) uniform texture2D specular;
 layout(binding = 6) uniform utexture2D rays;
 layout(binding = 7, r32f) writeonly uniform image2D linearDepth;
 layout(binding = 8, rgba16f) uniform image2D motionVectors;
-layout(binding = 9, rgba16f) uniform image2D normals;
-layout(binding = 10, rgba16f) writeonly uniform image2D albedo;
+layout(binding = 9, rgb10_a2) uniform image2D normals;
+layout(binding = 10, r11f_g11f_b10f) writeonly uniform image2D albedo;
 layout(binding = 11, rgba16f) uniform image2D noisy;
 layout(binding = 13) uniform texture2D reflecting;
 

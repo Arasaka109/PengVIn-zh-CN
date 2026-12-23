@@ -3,7 +3,7 @@
 #include "block.h"
 #include "grow.h"
 #include "shrink.h"
-#include "wide.h"
+#include "matrix.h"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -59,10 +59,8 @@ inline const Layer *layer(const void *shader, size_t size) {
 inline constexpr u32 weightBytes = 820736, pairBytes = 2 * 3 * 16 * 16 * 2;
 inline constexpr u32 wideBytes = weightBytes * 2 + std::size(layers) * pairBytes;
 
-// `wide.comp` takes these sizes as given.
-constexpr bool wide(const Layer &layer) {
-    return layer.kind == Block && layer.inputs == 128 && layer.outputs == 128 && layer.mixed == 32 && layer.residual;
-}
+// The layers `matrix.comp` takes less time for than AMD's own on a card with FP8 matrices.
+constexpr bool matrix(const Layer &layer) { return layer.kind == Block && layer.inputs != 32; }
 constexpr bool paired(const Layer &layer) { return layer.kind == Block && layer.inputs < 48; }
 constexpr u32 pairs(const Layer &layer) { return weightBytes * 2 + (&layer - layers) * pairBytes; }
 
@@ -74,21 +72,24 @@ struct Network {
     static constexpr u32 columns = 32;
     const Layer *layer{};
     u32 rows{};
+    bool matrices{};
 
+    u32 across() const { return matrices ? 16 : columns; }
     Groups groups(const uint8_t *shapes) const {
         u32 shape[2];
         std::memcpy(shape, shapes + (layer->map + 1) * 16, sizeof(shape));
         const u32 scale = layer->kind == Grow ? 2 : 1, block = 16 * scale;
         const auto over = [](u32 value, u32 step) { return (value + step - 1) / step; };
-        return {over(over(shape[0], block) * block, columns * scale), over(shape[1], rows * scale)};
+        return {over(over(shape[0], block) * block, across() * scale), over(shape[1], rows * scale)};
     }
 
     void init(Pipeline &pass, const Layer &source, bool matrices) {
         layer = &source;
+        this->matrices = matrices;
         const u32 widest = std::max(source.inputs, source.outputs);
         const u32 lines = widest < 64 ? 2 : 1;
         const u32 parts = widest < 64 ? 1 : (source.kind == Shrink ? source.outputs : source.inputs) / 16;
-        rows = widest < 64 ? 4 : 1;
+        rows = matrices ? std::min(8u, 16u >> source.level()) : widest < 64 ? 4 : 1;
         const std::array<u32, 12> values{columns * rows / lines * parts, source.inputs, source.outputs, rows, lines,
                                          parts, source.base, source.map, source.mixed, source.skip, source.residual,
                                          paired(source) ? pairs(source) / 4 : 0};
@@ -100,7 +101,7 @@ struct Network {
                          {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, DXIL_SPV_RESOURCE_CLASS_UAV, 53},
                          {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, DXIL_SPV_RESOURCE_CLASS_CBV, 0}};
         const auto build = [&](const auto &code) { pass.init(code, sizeof(code), columns, 0, &constants); };
-        if (matrices) return build(wide_spv);
+        if (matrices) return build(matrix_spv);
         pass.bindings.push_back({VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, DXIL_SPV_RESOURCE_CLASS_SRV, 45});
         pass.bindings.back().wide = true;
         if (source.kind == Block) build(block_spv);

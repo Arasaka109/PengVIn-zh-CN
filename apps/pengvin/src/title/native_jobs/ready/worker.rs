@@ -230,7 +230,12 @@ impl Ring {
     pub(super) unsafe fn pop(ring: *mut Ring) -> *mut Job {
         unsafe {
             let head = &(*ring).head;
-            let mut pos = head.load(Ordering::Relaxed);
+            let mut pos = head.load(Ordering::Acquire);
+            // `tail` and `head` sit on the same cache line; skip touching `turns[slot]`
+            // (up to 8 KiB away) on empty priority rings.
+            if (*ring).tail.load(Ordering::Acquire) == pos {
+                return ptr::null_mut();
+            }
             loop {
                 let slot = pos as usize & (SLOTS - 1);
                 let turn = &(*ring).turns[slot];
@@ -256,13 +261,22 @@ impl Ring {
     }
 }
 
-unsafe fn local(queue: *mut Queue, priority: usize) -> Option<&'static Lanes> {
+#[inline(always)]
+unsafe fn local_queue(queue: *mut Queue) -> Option<&'static [Lanes; PRIORITIES]> {
     let s = SIGNALS.get()?;
-    let index = queue.addr().wrapping_sub(s.base + 0x71b_fd00);
-    if !s.split || index & 63 != 0 {
+    if !s.split {
         return None;
     }
-    LANES.get(index >> 6)?.get(priority)
+    let index = queue.addr().wrapping_sub(s.base + 0x71b_fd00);
+    if index & 63 != 0 {
+        return None;
+    }
+    LANES.get(index >> 6)
+}
+
+#[inline(always)]
+unsafe fn local(queue: *mut Queue, priority: usize) -> Option<&'static Lanes> {
+    unsafe { local_queue(queue) }?.get(priority)
 }
 
 pub(super) unsafe fn waiting(queue: *mut Queue, priority: usize) -> u32 {
@@ -288,23 +302,29 @@ unsafe fn take(queue: *mut Queue, fans: bool) -> *mut Job {
         } else {
             -1
         };
-        for priority in (0..=(*queue).highest as i32).rev() {
-            if priority == guest && (*queue).index == 1 {
+        let highest = (*queue).highest as i32;
+        let index = (*queue).index;
+        let rings = (*queue).rings;
+        let all_lanes = local_queue(queue);
+        let local_id = LOCAL_ID.get();
+        let mine_mask = SINGLE | (1 << local_id);
+        for priority in (0..=highest).rev() {
+            if priority == guest && index == 1 {
                 let job = Ring::pop(GUESTS.0.get());
                 if !job.is_null() {
                     return job;
                 }
             }
             if fans && fan::open(priority as usize) {
-                let job = fan::join(priority as usize, LOCAL_ID.get() as u32);
+                let job = fan::join(priority as usize, local_id as u32);
                 if !job.is_null() {
                     return job;
                 }
             }
-            let lanes = local(queue, priority as usize);
+            let lanes = all_lanes.and_then(|l| l.get(priority as usize));
             let pending = lanes.map_or(0, |l| l.ready.load(Ordering::Acquire));
             if pending != 0 {
-                let mine = pending & (SINGLE | (1 << LOCAL_ID.get()));
+                let mine = pending & mine_mask;
                 if mine != 0 {
                     let job = lanes.unwrap().claim(mine);
                     if !job.is_null() {
@@ -313,8 +333,7 @@ unsafe fn take(queue: *mut Queue, fans: bool) -> *mut Job {
                     }
                 }
             }
-            let ring = (*queue).rings.add(priority as usize);
-            let job = Ring::pop(ring);
+            let job = Ring::pop(rings.add(priority as usize));
             if !job.is_null() {
                 return job;
             }
@@ -325,7 +344,7 @@ unsafe fn take(queue: *mut Queue, fans: bool) -> *mut Job {
                     return job;
                 }
             }
-            if priority == guest && (*queue).index == 0 {
+            if priority == guest && index == 0 {
                 let job = Ring::pop(GUESTS.0.get());
                 if !job.is_null() {
                     pengvin_probe::total!("simulation workers took recording jobs", 1);
@@ -333,9 +352,9 @@ unsafe fn take(queue: *mut Queue, fans: bool) -> *mut Job {
                 }
             }
         }
-        let crew = (*queue).index as usize;
+        let crew = index as usize;
         if fan::offered(crew) && MEMBER.get().leaving(queue) {
-            let job = fan::join_offer(crew, LOCAL_ID.get() as u32);
+            let job = fan::join_offer(crew, local_id as u32);
             if !job.is_null() && super::backlog(queue, 1) != 0 {
                 notify(queue, (*queue).weight.load(Ordering::SeqCst), 0);
             }
@@ -350,10 +369,15 @@ unsafe fn higher(queue: *mut Queue, priority: u8) -> bool {
         if (*queue).index == 1 && guests() != 0 && guest_level(queue) > i32::from(priority) {
             return true;
         }
-        for i in (priority as i32 + 1..=(*queue).highest as i32).rev() {
-            let ring = (*queue).rings.add(i as usize);
+        let highest = (*queue).highest as i32;
+        let rings = (*queue).rings;
+        let all_lanes = local_queue(queue);
+        for i in (priority as i32 + 1..=highest).rev() {
+            let ring = rings.add(i as usize);
             if (*ring).tail.load(Ordering::Relaxed) != (*ring).head.load(Ordering::Relaxed)
-                || waiting(queue, i as usize) != 0
+                || all_lanes
+                    .and_then(|a| a.get(i as usize))
+                    .is_some_and(|l| l.ready.load(Ordering::Relaxed) != 0)
             {
                 return true;
             }

@@ -2246,6 +2246,7 @@ pub(crate) fn shader_target() -> pengvin_shader::Target {
     };
     pengvin_shader::Target {
         ray_nodes: crate::host_rt::ray_nodes_now(target.ray_nodes),
+        ray_traversal_primitive_culling: get().is_some_and(|vk| vk.ctx.extensions.ray_traversal_primitive_culling),
         ..target
     }
 }

@@ -149,11 +149,11 @@ struct Pipeline {
         if (gated) {
             Binding mask{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, DXIL_SPV_RESOURCE_CLASS_UAV, 0};
             mask.mask = true;
-            gate = Gate{}.close(static_cast<const u32 *>(code), bytes / sizeof(u32), bindings.size());
+            gate = Gate{}.open(static_cast<const u32 *>(code), bytes / sizeof(u32), bindings.size());
             bindings.push_back(mask);
             code = gate.data();
             bytes = gate.size() * sizeof(u32);
-            pushBytes = sizeof(Cells);
+            pushBytes = sizeof(u32);
         }
         std::vector<VkDescriptorSetLayoutBinding> slots;
         u32 offset = 0;
@@ -183,6 +183,7 @@ struct Pipeline {
         VkPipelineShaderStageRequiredSubgroupSizeCreateInfo subgroup{
             VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO, nullptr, wave};
         VkComputePipelineCreateInfo create{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+        create.flags = VK_PIPELINE_CREATE_DISPATCH_BASE_BIT;
         create.layout = layout;
         create.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
                         wave ? &subgroup : nullptr,

@@ -852,6 +852,7 @@ impl std::hash::Hash for ShaderOptions {
             rtz_f32: _,
             abs_as_select: _,
             quad_mask_word,
+            ray_traversal_primitive_culling: _,
             fast_shaders,
             automatic_shaders,
         } = target;
@@ -993,6 +994,7 @@ impl std::hash::Hash for ShaderOptions {
         target.hash_recode(state);
         target.hash_abs_as_select(state);
         target.hash_rtz_f32(state);
+        target.hash_ray_traversal_primitive_culling(state);
         if target.rdna1_boxes() {
             if target.rdna1_box_keys {
                 state.write(b"pengvin-rdna1-box-keys-v1");

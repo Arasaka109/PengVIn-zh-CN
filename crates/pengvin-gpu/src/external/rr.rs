@@ -79,6 +79,8 @@ pub(super) struct Traced {
     pub scene: Option<[Arc<NativeImage>; 2]>,
     pub output: Arc<NativeImage>,
     pub exposure: u64,
+    /// The exposure and the address of the weight by which the title holds bright rays down.
+    pub glare: Option<(Arc<NativeImage>, u64)>,
 }
 
 struct Trace {
@@ -299,6 +301,30 @@ struct Effect {
     why: Option<Refusal>,
     reported: Option<Refusal>,
     restarts: Restarts,
+    batches: Batches,
+}
+
+/// The title traces its distant shadows in several dispatches a frame, each for some of the tiles, and only the
+/// last leaves a whole picture to filter.
+#[derive(Default)]
+struct Batches {
+    frame: Option<([f32; 11], u32)>,
+    seen: u32,
+    /// How many the frame before had.
+    expected: Option<u32>,
+}
+
+impl Batches {
+    /// Counts a dispatch of `frame`, told by its view and its parity, and whether it is the last of it. A title at
+    /// rest may repeat the view.
+    fn last(&mut self, frame: ([f32; 11], u32)) -> bool {
+        if self.frame != Some(frame) {
+            self.expected = self.frame.replace(frame).map(|_| self.seen);
+            self.seen = 0;
+        }
+        self.seen += 1;
+        self.expected.is_none_or(|expected| self.seen >= expected)
+    }
 }
 
 #[derive(Default)]
@@ -383,10 +409,12 @@ struct Frame {
     reset: u32,
     pattern: u32,
     exposure: u64,
+    glare: VkImageView,
+    weight: u64,
 }
 
 const _: () = {
-    assert!(size_of::<Frame>() == 288);
+    assert!(size_of::<Frame>() == 304);
     assert!(std::mem::offset_of!(Frame, output) == 64);
     assert!(std::mem::offset_of!(Frame, view) == 72);
     assert!(std::mem::offset_of!(Frame, projection) == 136);
@@ -396,6 +424,7 @@ const _: () = {
     assert!(std::mem::offset_of!(Frame, reset) == 268);
     assert!(std::mem::offset_of!(Frame, pattern) == 272);
     assert!(std::mem::offset_of!(Frame, exposure) == 280);
+    assert!(std::mem::offset_of!(Frame, glare) == 288);
 };
 
 /// How far apart the frame counts of two consecutive passes may be. The count moves when the title starts a frame
@@ -418,6 +447,14 @@ struct Camera {
     near: f32,
     far: f32,
     jitter: [f32; 2],
+}
+
+impl Camera {
+    /// What tells one frame's view from the next: the jitter moves even when the camera rests.
+    fn view(&self) -> [f32; 11] {
+        let [a, b, c] = self.axes;
+        [a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2], self.jitter[0], self.jitter[1]]
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -445,11 +482,7 @@ impl Before {
             (axis, shift - skew * depth, dot(axis, axis))
         };
         let ((right, x, wide), (up, y, tall)) = (centred(0), centred(1));
-        let ahead = [
-            up[1] * right[2] - up[2] * right[1],
-            up[2] * right[0] - up[0] * right[2],
-            up[0] * right[1] - up[1] * right[0],
-        ];
+        let ahead = cross(up, right);
         let sound = m.iter().all(|v| v.is_finite())
             && (unit - 1.0).abs() < 0.01
             && wide > 0.0
@@ -492,6 +525,14 @@ fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
+fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    std::array::from_fn(|i| a[(i + 1) % 3] * b[(i + 2) % 3] - a[(i + 2) % 3] * b[(i + 1) % 3])
+}
+
+fn unit(a: [f32; 3]) -> [f32; 3] {
+    a.map(|v| v / dot(a, a).sqrt())
+}
+
 fn bound(table: u32, slot: u64) -> Option<Arc<NativeImage>> {
     let (va, 0, id) = release_slots::view_of(&words(u64::from(table) + slot * 32)?)? else {
         return None;
@@ -515,8 +556,9 @@ fn image(table: u32, slot: u64, formats: &[u32], size: [u32; 2], what: &str) -> 
     Ok(native)
 }
 
-fn frame_parity(global: u32) -> Option<u32> {
-    words::<1>(constants(global, 10)? + 0x5f0).map(|[frame]| frame & 1)
+/// The frame of the cycle by which the title turns between the surfaces of a pixel and between the pixels it traces.
+fn shadow_pattern(global: u32) -> Option<u32> {
+    words::<1>(constants(global, 10)? + 0x5f0).map(|[frame]| frame & 3)
 }
 
 struct Inputs {
@@ -529,6 +571,7 @@ struct Inputs {
     written: Option<Arc<NativeImage>>,
     pattern: u32,
     exposure: u64,
+    glare: Option<(Arc<NativeImage>, u64)>,
 }
 
 impl Inputs {
@@ -574,14 +617,15 @@ impl Inputs {
         };
         let mut pattern = 0;
         let mut exposure = 0;
+        let mut glare = None;
         let mut written = None;
         let images = match (role, &surface) {
             (Role::Raw(layer), _) => {
-                let Traced { light, rays, distance, surface: facing, depth, scene, output, exposure: scale } = traced.ok_or("its rays were not seen")?;
+                let Traced { light, rays, distance, surface: facing, depth, scene, output, exposure: scale, glare: held } = traced.ok_or("its rays were not seen")?;
                 if [light.desc.width, light.desc.height] != full {
                     return Err(format!("its rays are {}x{}, not {}x{}", light.desc.width, light.desc.height, full[0], full[1]).into());
                 }
-                (exposure, written) = (scale, Some(output));
+                (exposure, written, glare) = (scale, Some(output), held);
                 match (layer, &surface) {
                     (Layer::Glass, _) => {
                         let [scene, motion] = scene.ok_or("the scene behind it was not seen")?;
@@ -605,7 +649,7 @@ impl Inputs {
             }
             (Role::Shadows, _) => {
                 let [base, normal, specular, motion] = materials()?;
-                pattern = frame_parity(global).ok_or("its frame constants are not bound")?;
+                pattern = shadow_pattern(global).ok_or("its frame constants are not bound")?;
                 let mask = image(pass, 10, &[57], size, "mask")?;
                 let depth = image(pass, 7, &[41], full, "depth")?;
                 [mask, specular, depth, motion, normal.clone(), base, normal.clone(), normal]
@@ -629,10 +673,14 @@ impl Inputs {
         let output = written.as_ref().unwrap_or(&images[0]).typed_storage_view().map_err(|why| format!("its output cannot be written: {why}"))?;
         let viewport = constants(pass, view_slot).ok_or("its view is not bound")?;
         let view = words::<12>(viewport).ok_or("its view is not bound")?.map(f32::from_bits);
-        let right = [view[0], view[4], view[8]];
-        let up = [view[1], view[5], view[9]];
-        let forward = [-view[2], -view[6], -view[10]];
-        if !view.iter().all(|v| v.is_finite()) {
+        let (mut right, mut up) = ([view[0], view[4], view[8]], [view[1], view[5], view[9]]);
+        let mut forward = [-view[2], -view[6], -view[10]];
+        if role == Role::Shadows {
+            // Its view is the sun's: the camera's axes are those its pixels are placed by.
+            (right, up) = (unit([cb[4], cb[7], cb[10]]), unit([cb[5], cb[8], cb[11]]));
+            forward = cross(up, right);
+        }
+        if ![right, up, forward].as_flattened().iter().all(|v| v.is_finite()) {
             return Err("its view is not finite".into());
         }
         let ray = [cb[6], cb[9], cb[12]];
@@ -659,12 +707,13 @@ impl Inputs {
             },
             size,
             camera,
-            before: Before::read(viewport),
+            before: if role == Role::Shadows { None } else { Before::read(viewport) },
             images,
             output,
             written,
             pattern,
             exposure,
+            glare,
         })
     }
 
@@ -724,6 +773,8 @@ impl Inputs {
             reset: u32::from(lost.is_some()),
             pattern: self.pattern,
             exposure: self.exposure,
+            glare: self.glare.as_ref().map_or(self.images[0].default_view, |(image, _)| image.default_view),
+            weight: self.glare.as_ref().map_or(0, |&(_, weight)| weight),
         };
         Some((frame, lost))
     }
@@ -753,6 +804,7 @@ impl Effect {
             why: None,
             reported: None,
             restarts: Restarts::default(),
+            batches: Batches::default(),
         }
     }
 
@@ -805,11 +857,6 @@ impl Effect {
         }
     }
 
-    fn resolve(&mut self) {
-        self.tally.seen += 1;
-        self.unresolved = 0;
-    }
-
     fn record(
         &mut self,
         bridge: &Bridge,
@@ -824,9 +871,9 @@ impl Effect {
         let ctx = vk.ctx;
         let e = &ctx.extensions;
         let matrices = e.fp8_cooperative_matrix && e.dlss_matrix;
-        let dots = matrices && e.fp8_dot4 && ctx.subgroups.full && vk.host_gfx == pengvin_shader::HostGfx::Gfx12;
         if ctx.properties.vendor_id != pengvin_core::gpu::AMD
-            || !(matrices || e.dlss_dot2 && ctx.vulkan_memory_model && ctx.subgroups.full)
+            || !(matrices || e.dlss_dot2 && ctx.vulkan_memory_model)
+            || !ctx.subgroups.full
             || !e.push_descriptor
             || !e.compute_derivative_groups[0]
             || !ctx.subgroups.control
@@ -845,7 +892,7 @@ impl Effect {
                     size[0],
                     size[1],
                     signal,
-                    u32::from(matrices) | u32::from(dots) << 1,
+                    u32::from(matrices),
                     sibling.map_or(0, |context| context.handle),
                     &mut handle,
                 )
@@ -854,12 +901,6 @@ impl Effect {
                 self.fail(&why);
                 return Err(why);
             }
-            let wide_layers = match (matrices, dots) {
-                (_, true) => "FP8 dot products",
-                (true, false) => "AMD's FP8 matrices",
-                (false, false) => "16-bit dot products",
-            };
-            tracing::info!(part, wide_layers, "AMD Ray Regeneration: the 128-channel layers");
             self.current = Some(Arc::new(Context { handle, destroy: bridge.destroy, signal, size }));
             self.previous = None;
         }
@@ -878,7 +919,7 @@ impl Effect {
         if self.previous.is_none() {
             tracing::info!(?size, part, passes, "AMD Ray Regeneration active");
         }
-        sync::hold(cmd, (Arc::clone(context), input.images, input.written));
+        sync::hold(cmd, (Arc::clone(context), input.images, input.written, input.glare));
         self.previous = Some(input.camera);
         Ok(())
     }
@@ -932,17 +973,27 @@ fn filter(cmd: VkCommandBuffer, role: Role, retrace: Result<Option<impl FnOnce()
     if matches!(role, Role::Shadows | Role::Raw(Layer::Water | Layer::Glass)) {
         effect.trace();
     }
-    effect.resolve();
+    effect.unresolved = 0;
     let result = retrace.map_err(Refusal::from).and_then(|retrace| {
-        effect.record(bridge, cmd, read()?, sibling, || {
+        let input = read()?;
+        let retrace = || {
             if let Some(retrace) = retrace {
                 retrace();
             }
-        })
+        };
+        if role == Role::Shadows && !effect.batches.last((input.camera.view(), input.pattern)) && effect.previous.is_some() {
+            retrace();
+            return Ok(false);
+        }
+        effect.record(bridge, cmd, input, sibling, retrace).map(|()| true)
     });
-    let filtered = result.is_ok();
-    effect.settle(result);
-    filtered
+    let recorded = result.is_ok();
+    // A dispatch that leaves its picture unfinished is not one to filter.
+    if !matches!(result, Ok(false)) {
+        effect.tally.seen += 1;
+        effect.settle(result.map(|_| ()));
+    }
+    recorded
 }
 
 #[cfg(test)]
@@ -961,6 +1012,23 @@ mod tests {
         ] {
             assert_eq!(follows(last, next), keep, "{last} to {next}");
         }
+    }
+
+    #[test]
+    fn a_frame_traced_in_batches_is_filtered_after_its_last() {
+        let mut batches = Batches::default();
+        let mut frame = |number: u8, dispatches: usize| -> Vec<bool> {
+            (0..dispatches).map(|_| batches.last(([f32::from(number); 11], u32::from(number) & 1))).collect()
+        };
+        assert_eq!(frame(0, 4), [true; 4], "how many there are is not known yet");
+        assert_eq!(frame(1, 4), [false, false, false, true]);
+        assert_eq!(frame(2, 2), [false, false], "fewer than before");
+        assert_eq!(frame(3, 2), [false, true]);
+        assert_eq!(frame(4, 3), [false, true, true], "more than before");
+        assert_eq!(frame(5, 3), [false, false, true]);
+        let mut still = |parity: u32| -> Vec<bool> { (0..3).map(|_| batches.last(([5.0; 11], parity))).collect() };
+        assert_eq!(still(0), [false, false, true], "the same view again");
+        assert_eq!(still(1), [false, false, true]);
     }
 
     #[test]

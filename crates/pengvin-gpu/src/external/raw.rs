@@ -125,7 +125,13 @@ pub fn begin(full: bool) -> bool {
         Cleaner::Title
     };
     let raw = cleaner != Cleaner::Title;
-    WORD.store(if raw { now } else { 0 }, Ordering::Relaxed);
+    let word = match cleaner {
+        Cleaner::Title => 0,
+        Cleaner::Reconstruction => now,
+        // Even, which leaves the title's fade between rays and its own light to the filter.
+        Cleaner::Regeneration => now.wrapping_add(1),
+    };
+    WORD.store(word, Ordering::Relaxed);
     if CLEANER.swap(cleaner as u32, Ordering::Relaxed) != cleaner as u32 {
         tracing::info!(?cleaner, "raw reflections");
         *state() = State::default();
@@ -286,6 +292,11 @@ fn found(state: &State, global: u32, pass: u32, layer: Layer) -> Result<rr::Trac
         (Layer::Glass, _) => (bound(global, GLASS, LAYER, "surface")?, traced.distance.clone()),
     };
     let [low, high] = address(global, SCALES, 0).ok_or("no exposure scale")?;
+    let whole = |[low, high]: [u32; 2]| u64::from(low) | u64::from(high) << 32;
+    let glare = match layer {
+        Layer::Opaque => Some((image(global, EXPOSURE, &[], None).ok_or("no exposure")?, whole(address(global, FRAME, WEIGHT).ok_or("no frame constants")?))),
+        Layer::Water | Layer::Glass => None,
+    };
     Ok(rr::Traced {
         light: bound(pass, light, LIGHT, "light")?,
         output: bound(pass, output, RAYS, "output")?,
@@ -297,7 +308,8 @@ fn found(state: &State, global: u32, pass: u32, layer: Layer) -> Result<rr::Trac
             Layer::Glass => scene(global, size).or_else(|| state.scene.clone()),
             Layer::Opaque | Layer::Water => None,
         },
-        exposure: u64::from(low) | u64::from(high) << 32,
+        exposure: whole([low, high]),
+        glare,
     })
 }
 

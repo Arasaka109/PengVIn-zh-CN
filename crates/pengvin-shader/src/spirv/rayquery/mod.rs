@@ -33,6 +33,7 @@ pub(super) mod ray_flag {
     pub const CULL_FRONT_FACING_TRIANGLES: u32 = 0x20;
     pub const CULL_OPAQUE: u32 = 0x40;
     pub const CULL_NON_OPAQUE: u32 = 0x80;
+    pub const SKIP_AABBS: u32 = 0x200;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

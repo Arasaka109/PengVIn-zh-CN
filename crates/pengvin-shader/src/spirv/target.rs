@@ -141,6 +141,9 @@ pub struct Target {
     /// The card has no per-pixel sample mask a draw can set (patched RADV's `vkCmdSetQuadMaskPENGVIN` writes the
     /// console's `PA_SC_AA_MASK`), so every pixel stage demotes the pixels of its quad that push word `QUAD_HIDDEN` hides.
     pub quad_mask_word: bool,
+    /// `rayTraversalPrimitiveCulling`: lets lifted ray queries emit `RayFlagsSkipAABBsKHR` (`0x200`)
+    /// so drivers eliminate dead AABB traversal branches and outer proceed loops on opaque rays.
+    pub ray_traversal_primitive_culling: bool,
     pub fast_shaders: bool,
     pub automatic_shaders: bool,
 }
@@ -193,6 +196,7 @@ impl Default for Target {
             rtz_f32: false,
             abs_as_select: false,
             quad_mask_word: false,
+            ray_traversal_primitive_culling: false,
             fast_shaders: true,
             automatic_shaders: false,
         }
@@ -299,6 +303,12 @@ impl Target {
     pub(super) fn hash_rtz_f32<H: std::hash::Hasher>(&self, state: &mut H) {
         if self.rtz_f32 && self.ray_nodes == RayNodes::Lowered {
             state.write(b"pengvin-target-rtz-f32-v1");
+        }
+    }
+
+    pub(super) fn hash_ray_traversal_primitive_culling<H: std::hash::Hasher>(&self, state: &mut H) {
+        if self.ray_traversal_primitive_culling && self.ray_nodes == RayNodes::Structures {
+            state.write(b"pengvin-target-ray-cull-v1");
         }
     }
 
@@ -794,6 +804,25 @@ mod tests {
                 let key = bytes(&options);
                 assert_ne!(key, bytes(&legacy(&options)), "{target:?}");
                 assert!(keys.insert(key), "duplicate key for {target:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn ray_traversal_primitive_culling_keys_only_structures_targets() {
+        for ray_nodes in [RayNodes::Native, RayNodes::Lowered, RayNodes::Structures] {
+            let off = ShaderOptions {
+                target: Target { ray_nodes, ray_traversal_primitive_culling: false, ..Target::default() },
+                ..ShaderOptions::default()
+            };
+            let on = ShaderOptions {
+                target: Target { ray_nodes, ray_traversal_primitive_culling: true, ..Target::default() },
+                ..ShaderOptions::default()
+            };
+            if ray_nodes == RayNodes::Structures {
+                assert_ne!(bytes(&on), bytes(&off));
+            } else {
+                assert_eq!(bytes(&on), bytes(&off));
             }
         }
     }

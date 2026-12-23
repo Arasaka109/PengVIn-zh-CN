@@ -13,7 +13,7 @@ inline void WIN dispatch(List *list, u32 x, u32 y, u32 z) {
     }
     Dispatch job{pass, list->network, x, y, z};
     job.layer = list->layer;
-    job.clears = device.dots && clears(*pass);
+    job.clears = device.matrices && clears(*pass);
     for (u32 i = 0; i < pass->bindings.size(); ++i) {
         auto &binding = pass->bindings[i];
         auto slot = binding.index;
@@ -51,6 +51,13 @@ inline void WIN dispatch(List *list, u32 x, u32 y, u32 z) {
             job.constants[slot] = offset;
         } else {
             u32 table = binding.space == DXIL_SPV_RESOURCE_CLASS_UAV ? 0 : 1;
+            auto *given = list->held ? list->held->find(binding.space, slot) : nullptr;
+            // The slots mean the same to every pass.
+            if (!given && list->state->step && commands.first) given = commands.first->find(binding.space, slot);
+            if (given) {
+                std::copy_n(given, binding.count, &job.resources[binding.first]);
+                continue;
+            }
             auto count = list->root->counts[table];
             if (slot >= count || binding.count > count - slot || !device.contains(list->tables[table], slot + binding.count)) {
                 device.error = "Invalid denoiser binding range";
@@ -67,6 +74,11 @@ inline void WIN dispatch(List *list, u32 x, u32 y, u32 z) {
             }
         }
     }
+    if (list->state->step && !list->state->step->code) {
+        (commands.dispatches.empty() ? commands.first : list->held) = job;
+        return;
+    }
+    list->held.reset();
     device.create([&] {
         if (!list->state->code.empty()) {
             list->state->finish(job.resources);
@@ -135,8 +147,8 @@ inline Methods listMethods() {
     return m;
 }
 
-inline Device::Device(VkPhysicalDevice gpu, VkDevice vk, bool matrices, bool dots, bool sparse, std::shared_ptr<Pool> pool)
-    : vk(vk), matrices(matrices), dots(dots), pool(std::move(pool)), sparse(sparse), list{nullptr, this} {
+inline Device::Device(VkPhysicalDevice gpu, VkDevice vk, bool matrices, bool sparse, std::shared_ptr<Pool> pool)
+    : vk(vk), matrices(matrices), pool(std::move(pool)), sparse(sparse), list{nullptr, this} {
     static const Methods deviceTable = deviceMethods();
     static const Methods commands = listMethods();
     methods = &deviceTable;

@@ -4,6 +4,8 @@
 #include <cstring>
 #include <deque>
 #include <memory>
+#include <optional>
+#include <utility>
 
 namespace rr {
 using Address = uintptr_t;
@@ -26,6 +28,8 @@ inline VkFormat format(u32 dxgi) {
         return VK_FORMAT_R32G32_SFLOAT;
     case 24:
         return VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+    case 26:
+        return VK_FORMAT_B10G11R11_UFLOAT_PACK32;
     case 31:
         return VK_FORMAT_R8G8B8A8_SNORM;
     case 34:
@@ -66,12 +70,13 @@ struct Resource {
     Resource(Device *owner, const Resource &lender)
         : methods(lender.methods), owner(owner), device(lender.device), desc(lender.desc), buffer(lender.buffer),
           image(lender.image), view(lender.view), borrowed(true) {}
-    ~Resource() {
+    ~Resource() { release(); }
+    void release() {
         if (borrowed) return;
-        vkDestroyImageView(device, view, nullptr);
-        vkDestroyImage(device, image, nullptr);
-        vkDestroyBuffer(device, buffer, nullptr);
-        vkFreeMemory(device, memory, nullptr);
+        vkDestroyImageView(device, std::exchange(view, nullptr), nullptr);
+        vkDestroyImage(device, std::exchange(image, nullptr), nullptr);
+        vkDestroyBuffer(device, std::exchange(buffer, nullptr), nullptr);
+        vkFreeMemory(device, std::exchange(memory, nullptr), nullptr);
     }
 
     void allocate(const VkPhysicalDeviceMemoryProperties &types, bool staging) {
@@ -81,7 +86,8 @@ struct Resource {
             VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
             info.size = desc.width;
             info.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-                         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
+                         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
+                         VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
             check(vkCreateBuffer(device, &info, nullptr, &buffer), "create buffer");
             vkGetBufferMemoryRequirements(device, buffer, &req);
         } else {
@@ -121,8 +127,10 @@ struct Resource {
 
 inline void barrier(VkCommandBuffer cmd) {
     constexpr auto writes = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
-    constexpr auto reads = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT;
-    constexpr auto stages = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+    constexpr auto reads = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT |
+                           VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+    constexpr auto stages = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT |
+                            VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT;
     VkMemoryBarrier memory{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, writes, reads | writes};
     vkCmdPipelineBarrier(cmd, stages, stages, 0, 1, &memory, 0, nullptr, 0, nullptr);
 }
@@ -176,7 +184,19 @@ struct Dispatch {
     std::array<u64, 2> constants{};
     const Layer *layer{};
     Cells cells{};
+    // Its list in `Commands` plus one, or 0 for one that runs whole.
+    u32 list{};
     bool clears{};
+    // Of those, one of a map that the pass before it writes no part of the edges of: the two run together.
+    bool beside{};
+
+    Resource **find(dxil_spv_resource_class space, u32 index) {
+        for (const auto &b : pass->bindings)
+            if (b.space == space && b.type != VK_DESCRIPTOR_TYPE_SAMPLER && index - b.index < b.count) return &resources[b.first + index - b.index];
+        return nullptr;
+    }
+    // Runs of passes with the same number other than zero are recorded in bands. `reach` is how many rows away a pass reads.
+    u32 chain{}, reach{};
 };
 
 // The network's shaders that zero the edges of a map: no other binds the maps and the constants alone.
@@ -189,15 +209,26 @@ inline bool clears(const Pipeline &pass) {
 struct Commands {
     std::vector<Copy> copies;
     std::vector<Dispatch> dispatches;
+    // AMD's first pass, which is part of what comes before the filter.
+    std::optional<Dispatch> first;
+    std::vector<Listing> lists;
     Resource *uniforms{};
     u64 begin = UINT64_MAX, end = 0;
+    u32 band{}, bands = 1;
 
-    void record(VkCommandBuffer cmd, PFN_vkCmdPushDescriptorSetKHR push, VkSampler sampler) const {
+    std::array<u32, 3> groups(const Dispatch &job) const {
+        if (!job.network) return {job.x, job.y, job.z};
+        const auto groups = job.network->groups(uniforms->upload.data() + job.constants[0]);
+        return {groups.x, groups.y, 1};
+    }
+    // With `counts`, the passes take their group counts from there: those with a list where it says, the others from word
+    // `at`, in their order.
+    void record(VkCommandBuffer cmd, PFN_vkCmdPushDescriptorSetKHR push, VkSampler sampler, VkBuffer counts, u32 at) const {
         for (const auto &copy : copies)
             copy.record(cmd);
         update(cmd, uniforms->buffer, begin, uniforms->upload.data() + begin, end - begin);
         const Dispatch *last{};
-        for (const auto &job : dispatches) {
+        const auto pass = [&](const Dispatch &job, auto dispatch) {
             Descriptors descriptors;
             for (u32 i = 0; i < job.pass->bindings.size(); ++i) {
                 auto &b = job.pass->bindings[i];
@@ -218,18 +249,51 @@ struct Commands {
             }
             if (!last)
                 barrier(cmd);
-            else if (!job.clears || !last->clears || job.resources != last->resources)
+            else if (!job.beside && (!job.clears || !last->clears || job.resources != last->resources))
                 passBarrier(cmd);
             last = &job;
             descriptors.bind(cmd, push, *job.pass);
-            if (job.pass->gated)
-                vkCmdPushConstants(cmd, job.pass->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Cells), &job.cells);
-            if (const auto *network = job.network) {
-                const auto groups = network->groups(uniforms->upload.data() + job.constants[0]);
-                vkCmdDispatch(cmd, groups.x, groups.y, 1);
-            } else {
-                vkCmdDispatch(cmd, job.x, job.y, job.z);
+            dispatch();
+        };
+        const auto start = [&](const Dispatch &job, u32 word) {
+            if (job.pass->gated) vkCmdPushConstants(cmd, job.pass->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(word), &word);
+        };
+        const auto listed = [&](const Dispatch &job, u32 turn) {
+            const Listing &list = lists[job.list - 1];
+            start(job, list.begin(turn));
+            vkCmdDispatchIndirect(cmd, counts, (list.sizes + turn * 3) * sizeof(u32));
+        };
+        const auto whole = [&](const Dispatch &job) {
+            const auto [x, y, z] = groups(job);
+            vkCmdDispatch(cmd, x, y, z);
+        };
+        for (size_t i = 0; i < dispatches.size();) {
+            const auto &job = dispatches[i];
+            if (!job.chain) {
+                pass(job, [&] {
+                    if (job.list) return listed(job, 0);
+                    start(job, 0);
+                    counts ? vkCmdDispatchIndirect(cmd, counts, (at + i * 3) * sizeof(u32)) : whole(job);
+                });
+                ++i;
+                continue;
             }
+            // The largest maps do not fit the card's cache together. In bands, each pass finds there what the ones before
+            // it wrote. It stays behind the last one by the rows the two read around a pixel, so every row is written and
+            // read in the same order as without bands.
+            size_t end = i;
+            while (end < dispatches.size() && dispatches[end].chain == job.chain) ++end;
+            for (u32 turn = 0; turn < bands; ++turn)
+                for (size_t k = i; k < end; ++k) {
+                    const auto &part = dispatches[k];
+                    if (part.beside && turn) continue;
+                    pass(part, [&] {
+                        if (part.list) return listed(part, turn);
+                        start(part, 0);
+                        whole(part);
+                    });
+                }
+            i = end;
         }
         barrier(cmd);
     }
