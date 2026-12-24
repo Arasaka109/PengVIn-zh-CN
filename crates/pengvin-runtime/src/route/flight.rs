@@ -1278,6 +1278,11 @@ impl Benchmark {
     }
 
     fn emit(&self, at_ns: u64, event: BenchmarkFlightEvent) {
+        match event {
+            BenchmarkFlightEvent::SegmentStarted { segment } => pengvin_core::cuts::lap::flying(Some(segment)),
+            BenchmarkFlightEvent::RouteAborted | BenchmarkFlightEvent::RunEnded { .. } => pengvin_core::cuts::lap::flying(None),
+            BenchmarkFlightEvent::SegmentEnded { .. } | BenchmarkFlightEvent::CameraRetaken => {}
+        }
         (self.hooks.event)(at_ns, event);
         self.record(at_ns, BenchmarkSessionEvent::Flight(event));
     }

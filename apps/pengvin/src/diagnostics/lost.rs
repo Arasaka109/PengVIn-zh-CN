@@ -168,22 +168,22 @@ fn explain(trace: &Trace, alive: u64, report: &mut Stability) -> Result<()> {
         let bus = Bus::of(&gpus);
         let title = Some(trace.title);
         let facts = record::scan_kernel(Some(log.path()), title, &gpus);
+        let found = gpu::collect(&gpu::Evidence {
+            said: &[],
+            kernel_log: Some(log.path()),
+            kernel: &facts,
+            dump: None,
+            title_pid: title,
+            gpus: &gpus,
+            bus: bus.as_ref(),
+        });
+        report.gpu = found.fault.map(|mut fault| {
+            fault.memory.pressure = None;
+            fault
+        });
         let killed = Exit::Signal(libc::SIGKILL);
         if record::outcome(killed, false, false, &facts, None) == run::Outcome::DeviceLost {
-            let found = gpu::collect(&gpu::Evidence {
-                said: &[],
-                kernel_log: Some(log.path()),
-                kernel: &facts,
-                dump: None,
-                title_pid: title,
-                gpus: &gpus,
-                bus: bus.as_ref(),
-            });
             report.outcome = Outcome::DeviceLost;
-            report.gpu = found.fault.map(|mut fault| {
-                fault.memory.pressure = None;
-                fault
-            });
             return Ok(());
         }
         if trace.killed_for_memory(alive, &kernel) {

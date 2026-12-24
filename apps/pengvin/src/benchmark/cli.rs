@@ -17,6 +17,7 @@ use crate::run::channel::Message;
 use crate::run::child::{self, Exit, Ran, Stop, Supervision};
 use crate::run::failure::{At, Failure};
 use crate::run::precompile::{self, Passed};
+use crate::run::recording::{self, Recording, Sampling};
 use crate::run::report::{Event as Lifecycle, Phase as LifecyclePhase, Reporter, Stage as LifecycleStage};
 use crate::run::session::{
     ResultsPresentation, RouteSelection, Session, Setup, export_directory, valid_run_id,
@@ -92,6 +93,10 @@ pub(crate) struct Cli {
     /// Maximum seconds for each attempt after the title starts, including warmup and cooldown.
     #[arg(long, default_value_t = 900, value_parser = clap::value_parser!(u32).range(1..))]
     timeout: u32,
+    #[arg(long, help = "Record the lap: frame rate from clean stretches, where the time goes, and what each piece costs. Read it with profiling lap.")]
+    profiling: bool,
+    #[arg(long, value_name = "NAME,...", value_delimiter = ',', requires = "profiling", help = "The pieces that take turns, by name or first word. All of them when left out; none leaves them on.")]
+    pieces: Option<Vec<String>>,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -235,6 +240,9 @@ pub(super) fn launch(
     reporter: &Reporter,
     trial: Option<&super::tuning::Trial>,
 ) -> Result<ExitCode, Failure> {
+    if cli.profiling {
+        recording::probed()?;
+    }
     let manual = cli.route.as_ref().map(pengvin_core::paths::Place::new);
     let route = manual.as_deref().map_or(RouteSelection::BuiltIn, RouteSelection::Manual);
     let mut asked = cli.config.asked(None, cli.precompile)?;
@@ -369,6 +377,11 @@ pub(super) fn launch(
     for note in &session.plan.notes {
         reporter.note(note.message());
     }
+    if cli.profiling {
+        for note in recording::notes(&session.plan, Sampling::InTurns) {
+            reporter.note(&note);
+        }
+    }
     let unit = format!("pengvin-shaders-{}", std::process::id());
     let reused = preparing && precompile::ready(&steps, wanted);
     let passed = if measuring || reused {
@@ -390,7 +403,7 @@ pub(super) fn launch(
         });
         return Ok(if done { ExitCode::SUCCESS } else { ExitCode::FAILURE });
     }
-    let mut host = session.arm(session_id, route, cli.export.as_deref(), reporter)?;
+    let mut host = session.arm(session_id.clone(), route, cli.export.as_deref(), reporter)?;
     if let Some(trial) = trial {
         host.isolate(trial.dir.path());
     }
@@ -402,7 +415,16 @@ pub(super) fn launch(
     });
     let (ran, before_title) = match passed {
         Ok(Passed::Done) => {
-            let mut title = run::title_spec(&session.plan, &session.resolved, &[], None);
+            let recording = Recording::start(
+                &session.plan,
+                &logs.join(format!("{session_id}.pvprof")),
+                &session_id,
+                session.resolved.profile.as_deref(),
+                cli.profiling.then_some(Sampling::InTurns),
+                reporter,
+            );
+            let mut title = run::title_spec(&session.plan, &session.resolved, &[], recording.probes());
+            title.handoff.lap = cli.profiling.then(|| pengvin_core::cuts::lap::Lap { pieces: cli.pieces.clone() });
             let _saves = ((manual.is_none() || trial.is_some()) && cli.task.is_none())
                 .then(|| run::benchmark_profile(&session.plan, &mut title.handoff))
                 .transpose()?;
@@ -435,6 +457,7 @@ pub(super) fn launch(
                 reporter,
                 Some(&log),
                 Supervision {
+                    spawned: &|pid| recording.watch(pid),
                     heard: &|message, lost| {
                         if diagnostics && let Message::Performance { batch } = message {
                             run::emit(measurement::Event::Samples { batch });
@@ -448,6 +471,14 @@ pub(super) fn launch(
                     stop: &stop,
                 },
             );
+            let ended = ran.as_ref().ok().and_then(Option::as_ref);
+            let code = ended.map_or(1, |ran| ran.exit.code());
+            let outcome = match ended {
+                Some(ran) if ran.said.iter().any(|message| matches!(message, Message::DeviceLost { .. })) => run::Outcome::DeviceLost,
+                Some(_) if code == 0 => run::Outcome::Exited,
+                _ => run::Outcome::Failed,
+            };
+            recording.finish(code, outcome, reporter);
             (ran, None)
         }
         Ok(Passed::Interrupted) => (Ok(None), Some(Status::Cancelled)),

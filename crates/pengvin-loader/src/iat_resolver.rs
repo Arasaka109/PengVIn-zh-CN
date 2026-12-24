@@ -52,7 +52,7 @@ pub unsafe fn resolve_imports(
                 },
             };
             report.bound.push((format!("{dll}!{symbol}"), by));
-            let target_addr = if pengvin_probe::attached() {
+            let target_addr = if pengvin_probe::wired() {
                 let module = dll.to_ascii_lowercase();
                 let name = format!("{}.{symbol}", module.strip_suffix(".dll").unwrap_or(&module));
                 pengvin_probe::wrap(boundary, &name, target_addr as usize)

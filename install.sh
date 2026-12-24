@@ -4,7 +4,7 @@ set -euo pipefail
 rid=z2K8fticzSEZb5PF9YDFk2GHY3V3b
 delegate=z6MkkqggdCL9gzKmDcrEYVjT4NW5TbB8E6jmkrnW34sj9oih
 stable_base=2aba0df3a036603e61fdfbdd8408781f5c2bd4c9
-unstable_base=772690b089b8a168ff2a3c9e80ecfc8ea78d8c81
+unstable_base=0fe2fe885578eb5a2add912ba842fba935f64c1c
 box=pengvin
 box_image=docker.io/library/archlinux:latest
 box_mark=/etc/pengvin-installer-box

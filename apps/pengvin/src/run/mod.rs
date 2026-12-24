@@ -12,7 +12,7 @@ pub mod plan;
 pub mod precompile;
 pub mod record;
 pub mod nouveau;
-mod recording;
+pub(crate) mod recording;
 pub(crate) mod report;
 pub(crate) mod restart;
 pub(crate) mod scene;
@@ -34,7 +34,7 @@ use channel::Message;
 use failure::{At, Failure};
 use plan::Plan;
 use precompile::{Passed, Work};
-use recording::Recording;
+use recording::{Recording, Sampling};
 use restart::After;
 use scene::Scened;
 pub use report::{Event, Outcome, Phase, Reporter, Said, Stage};
@@ -189,6 +189,8 @@ pub struct TitleHandoff {
     pub measurement: bool,
     #[serde(default)]
     pub compute: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lap: Option<pengvin_core::cuts::lap::Lap>,
     pub settings: Settings,
     pub decided: crate::settings::Decided,
     /// Where the in-game menu writes a change to a setting it shares with the config.
@@ -225,6 +227,7 @@ pub(crate) fn title_spec(plan: &Plan, resolved: &crate::settings::Resolved, titl
             study_gpu: false,
             measurement: false,
             compute: vec![],
+            lap: None,
             settings: plan.settings.clone(),
             decided: plan.decided.clone(),
             written: resolved.written(),
@@ -369,12 +372,7 @@ pub fn run(args: Args) -> ExitCode {
         layer.profiling.bare_every = Some(60);
         asked.flags.insert(0, Flag::new("--profiling=full", layer));
     }
-    if profiling && !pengvin_probe::ON {
-        let asked: Vec<String> = std::env::args().skip(1).collect();
-        let failure = Failure::Config(format!(
-            "--profiling: this build has no probes; run it as: cargo profiling {}",
-            asked.join(" ")
-        ));
+    if profiling && let Err(failure) = recording::probed() {
         return refused(&reporter, &[failure]);
     }
     if args.dry_run {
@@ -494,7 +492,7 @@ fn played(
         reporter.note(note.message());
     }
     if profiling {
-        for note in recording::notes(plan) {
+        for note in recording::notes(plan, Sampling::Throughout) {
             reporter.note(&note);
         }
     }
@@ -524,7 +522,7 @@ fn played(
     let dump_path = logs.join(format!("{run}.gpu.dump"));
     let mut dumps = record::GpuDumps::default();
     dumps.collect(&plan.gpus, &dump_path, true, |message| reporter.note(message));
-    let recording = Recording::start(plan, &logs.join(format!("{run}.pvprof")), &run, profile, profiling, reporter);
+    let recording = Recording::start(plan, &logs.join(format!("{run}.pvprof")), &run, profile, profiling.then_some(Sampling::Throughout), reporter);
     let mut spec = title_spec(plan, &session.resolved, title_args, recording.probes());
     spec.inherit.extend(instance);
     let _saves = (wanted.bench == Some(Bench::RushHour) && !wanted.evidence)
@@ -781,7 +779,7 @@ fn dry_run(asked: &Asked, title_args: &[String], json: bool, profiling: bool) ->
         .map(|plan| {
             let mut notes = plan.notes.iter().map(|note| note.message().to_owned()).collect::<Vec<_>>();
             if profiling {
-                notes.extend(recording::notes(plan));
+                notes.extend(recording::notes(plan, Sampling::Throughout));
             }
             notes
         })

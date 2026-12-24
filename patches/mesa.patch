@@ -88,28 +88,12 @@ index 04aa1ab..209453f 100644
  };
 
  struct radeon_info {
-diff --git a/src/amd/common/nir/ac_nir.h b/src/amd/common/nir/ac_nir.h
-index 76d972e..74d8638 100644
---- a/src/amd/common/nir/ac_nir.h
-+++ b/src/amd/common/nir/ac_nir.h
-@@ -521,7 +521,7 @@ bool
- ac_nir_assign_fs_input_locations(nir_shader *nir);
-
- bool
--ac_nir_fixup_smem_loads_null_prt(nir_shader *shader, uint8_t address_prt_wa_control_bit);
-+ac_nir_fixup_smem_loads_null_prt(nir_shader *shader, uint8_t address_prt_wa_control_bit, bool fold_mask);
-
- bool
- ac_nir_lower_fs_input_loads(nir_shader *nir, const struct ac_shader_args *args);
 diff --git a/src/amd/common/nir/ac_nir_fixup_smem_loads_null_prt.c b/src/amd/common/nir/ac_nir_fixup_smem_loads_null_prt.c
-index 1f57984..681b2ba 100644
+index 1f57984..2dcbca0 100644
 --- a/src/amd/common/nir/ac_nir_fixup_smem_loads_null_prt.c
 +++ b/src/amd/common/nir/ac_nir_fixup_smem_loads_null_prt.c
-@@ -25,47 +25,43 @@
-  */
- typedef struct {
+@@ -27,45 +27,38 @@ typedef struct {
     uint8_t control_bit;
-+   bool fold_mask;
  } fixup_smem_loads_null_prt_state;
  
 -static uint64_t bits_may_be_1(nir_scalar scalar, unsigned depth)
@@ -157,20 +141,18 @@ index 1f57984..681b2ba 100644
 +      return nir_ior_imm(b, addr_hi, ctrl_mask);
 +
 +   uint32_t keep = ~ctrl_mask;
-+   if (state->fold_mask) {
-+      nir_scalar high = nir_scalar_resolved(addr_hi, 0);
-+      if (nir_scalar_is_alu(high) && nir_scalar_alu_op(high) == nir_op_iand) {
-+         for (unsigned i = 0; i < 2; ++i) {
-+            nir_scalar mask = nir_scalar_chase_alu_src(high, i);
-+            if (!nir_scalar_is_const(mask))
-+               continue;
-+            uint32_t bits = nir_scalar_as_uint(mask);
-+            if (!(bits & (ctrl_mask << 1)))
-+               return nir_ior_imm(b, addr_hi, ctrl_mask);
-+            keep &= bits;
-+            addr_hi = nir_mov_scalar(b, nir_scalar_chase_alu_src(high, 1 - i));
-+            break;
-+         }
++   nir_scalar high = nir_scalar_resolved(addr_hi, 0);
++   if (nir_scalar_is_alu(high) && nir_scalar_alu_op(high) == nir_op_iand) {
++      for (unsigned i = 0; i < 2; ++i) {
++         nir_scalar mask = nir_scalar_chase_alu_src(high, i);
++         if (!nir_scalar_is_const(mask))
++            continue;
++         uint32_t bits = nir_scalar_as_uint(mask);
++         if (!(bits & (ctrl_mask << 1)))
++            return nir_ior_imm(b, addr_hi, ctrl_mask);
++         keep &= bits;
++         addr_hi = nir_mov_scalar(b, nir_scalar_chase_alu_src(high, 1 - i));
++         break;
        }
 -      return res;
     }
@@ -185,7 +167,7 @@ index 1f57984..681b2ba 100644
  }
  
  static bool
-@@ -73,7 +69,8 @@ fixup_smem_loads_null_prt(nir_builder *b, nir_intrinsic_instr *intrin, void *dat
+@@ -73,7 +66,8 @@ fixup_smem_loads_null_prt(nir_builder *b, nir_intrinsic_instr *intrin, void *dat
  {
     fixup_smem_loads_null_prt_state *state = (fixup_smem_loads_null_prt_state *)data;
  
@@ -195,7 +177,7 @@ index 1f57984..681b2ba 100644
        return false;
  
     const unsigned access = nir_intrinsic_access(intrin);
-@@ -87,21 +84,13 @@ fixup_smem_loads_null_prt(nir_builder *b, nir_intrinsic_instr *intrin, void *dat
+@@ -87,21 +81,20 @@ fixup_smem_loads_null_prt(nir_builder *b, nir_intrinsic_instr *intrin, void *dat
     nir_def *new_src;
  
     if (intrin->intrinsic == nir_intrinsic_load_global_amd) {
@@ -211,8 +193,15 @@ index 1f57984..681b2ba 100644
 -      if (!(may_be_1 & bit))
 -         return false;
 -      new_src = nir_iand_imm(b, src, ~bit);
-+      nir_def *addr_lo = nir_unpack_64_2x32_split_x(b, src);
-+      nir_def *addr_hi = nir_unpack_64_2x32_split_y(b, src);
++      nir_def *addr_lo, *addr_hi;
++      nir_scalar packed = nir_scalar_resolved(src, 0);
++      if (nir_scalar_is_alu(packed) && nir_scalar_alu_op(packed) == nir_op_pack_64_2x32_split) {
++         addr_lo = nir_mov_scalar(b, nir_scalar_chase_alu_src(packed, 0));
++         addr_hi = nir_mov_scalar(b, nir_scalar_chase_alu_src(packed, 1));
++      } else {
++         addr_lo = nir_unpack_64_2x32_split_x(b, src);
++         addr_hi = nir_unpack_64_2x32_split_y(b, src);
++      }
 +      nir_def *new_addr_hi = fixup_smem_addr_hi(b, addr_hi, access & ACCESS_IDENTITY_AMD, state);
 +      new_src = nir_pack_64_2x32_split(b, addr_lo, new_addr_hi);
     } else {
@@ -223,19 +212,6 @@ index 1f57984..681b2ba 100644
        new_src = nir_vec4(b, nir_channel(b, src, 0), new_addr_hi, nir_channel(b, src, 2), nir_channel(b, src, 3));
     }
  
-@@ -111,10 +100,11 @@ fixup_smem_loads_null_prt(nir_builder *b, nir_intrinsic_instr *intrin, void *dat
- }
- 
- bool
--ac_nir_fixup_smem_loads_null_prt(nir_shader *nir, uint8_t address_prt_wa_control_bit)
-+ac_nir_fixup_smem_loads_null_prt(nir_shader *nir, uint8_t address_prt_wa_control_bit, bool fold_mask)
- {
-    fixup_smem_loads_null_prt_state s = {
-       .control_bit = address_prt_wa_control_bit,
-+      .fold_mask = fold_mask,
-    };
- 
-    return nir_shader_intrinsics_pass(nir, fixup_smem_loads_null_prt, nir_metadata_all, &s);
 diff --git a/src/amd/common/nir/ac_nir_lower_ngg_mesh.c b/src/amd/common/nir/ac_nir_lower_ngg_mesh.c
 index f71ace0..0b302c6 100644
 --- a/src/amd/common/nir/ac_nir_lower_ngg_mesh.c
@@ -9553,7 +9529,7 @@ index 00c3992..45169f2 100644
  
  bool radv_is_dcc_disabled(const struct radv_physical_device *pdev);
 diff --git a/src/amd/vulkan/radv_pipeline.c b/src/amd/vulkan/radv_pipeline.c
-index 7bc63a5..becbd21 100644
+index 7bc63a5..5804c63 100644
 --- a/src/amd/vulkan/radv_pipeline.c
 +++ b/src/amd/vulkan/radv_pipeline.c
 @@ -247,9 +247,37 @@ non_uniform_access_callback(const nir_src *src, void *_)
@@ -9594,17 +9570,7 @@ index 7bc63a5..becbd21 100644
  void
  radv_postprocess_nir(const struct radv_compiler_info *compiler_info, const struct radv_graphics_state_key *gfx_state,
                       struct radv_shader_stage *stage)
-@@ -536,7 +564,8 @@ radv_postprocess_nir(const struct radv_compiler_info *compiler_info, const struc
-    NIR_PASS(_, stage->nir, nir_lower_int64);
- 
-    if (compiler_info->key.mitigate_smem_with_null_prt)
--      NIR_PASS(_, stage->nir, ac_nir_fixup_smem_loads_null_prt, compiler_info->hw.address_prt_wa_control_bit);
-+      NIR_PASS(_, stage->nir, ac_nir_fixup_smem_loads_null_prt, compiler_info->hw.address_prt_wa_control_bit,
-+               compiler_info->ac->is_navi3x);
- 
-    if (compiler_info->key.mitigate_smem_oob)
-       NIR_PASS(_, stage->nir, ac_nir_fixup_mem_access_gfx6, &stage->args.ac, 4096, true, true);
-@@ -620,6 +649,9 @@ radv_postprocess_nir(const struct radv_compiler_info *compiler_info, const struc
+@@ -620,6 +648,9 @@ radv_postprocess_nir(const struct radv_compiler_info *compiler_info, const struc
        nir_move_options move_opts = nir_move_const_undef | nir_move_load_ubo | nir_move_load_input |
                                     nir_move_load_frag_coord | nir_move_comparisons | nir_move_copies |
                                     nir_dont_move_byte_word_vecs | nir_move_alu;

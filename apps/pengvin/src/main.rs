@@ -542,6 +542,9 @@ fn dispatch(command: Command) -> Result<ExitCode> {
             #[cfg(feature = "profiling")]
             if let Some(fd) = handoff.probes {
                 profiling::attach(fd)?;
+                if let Some(lap) = handoff.lap {
+                    pengvin_core::cuts::lap::plan(lap);
+                }
             }
             pengvin_hle::runtime::set_title_args(title_args);
             if let Some(path) = &handoff.settings.dev.threads_log {

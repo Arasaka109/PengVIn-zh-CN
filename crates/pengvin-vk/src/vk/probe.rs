@@ -270,7 +270,7 @@ static PROBE: OnceLock<Option<Probe>> = OnceLock::new();
 static HOOKS: OnceLock<Hooks> = OnceLock::new();
 
 fn probe() -> Option<&'static Probe> {
-    if !pengvin_probe::attached() {
+    if !pengvin_probe::wired() {
         return None;
     }
     PROBE.get_or_init(start).as_ref()
@@ -512,7 +512,7 @@ pub fn began_ordered(cmd: VkCommandBuffer, owner: u64, flags: u32, order_queries
 pub fn ours(what: &str, graphics: bool, driver: u64, pipeline: bool) {
     use pengvin_probe::facts::{PipelineKind, Shader, Stage};
     static NEXT: AtomicU64 = AtomicU64::new(1 << 32);
-    if !pengvin_probe::attached() || driver == 0 {
+    if !pengvin_probe::wired() || driver == 0 {
         return;
     }
     let id = NEXT.fetch_add(1, Ordering::Relaxed);

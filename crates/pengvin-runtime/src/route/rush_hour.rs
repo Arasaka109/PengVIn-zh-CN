@@ -8,6 +8,7 @@ use pengvin_core::measurement::rush_hour::{
 use pengvin_core::measurement::view::{Scene, View, distance};
 use pengvin_mod::input::{PAD_A, PAD_LEFT_SHOULDER, PAD_Y, Pad};
 use pengvin_probe::Mutex;
+use pengvin_probe::facts::RouteStep;
 
 use super::downtown::{self, Spawning};
 use super::flight::{BENCHMARK_CLOCK, BENCHMARK_WEATHER};
@@ -1051,6 +1052,14 @@ impl Run {
             }
             super::stretch_end();
             super::marker();
+        }
+        for (scene, &(name, start)) in SCENES.iter().enumerate() {
+            let end = SCENES.get(scene + 1).map_or(DURATION, |next| next.1 as f32);
+            for (at, step) in [(start as f32, RouteStep::Arrived), (end, RouteStep::Left)] {
+                if self.last < at && t >= at {
+                    super::tour::checkpoint(scene, name, step);
+                }
+            }
         }
         self.lights.advance(n, t);
         self.lane.reserve(n, self.ped, first, self.getaway, t);

@@ -190,6 +190,7 @@ pub(crate) enum Stop {
 pub(crate) type Listener<'a> = dyn Fn(&Message, u64) + Sync + 'a;
 
 pub(crate) struct Supervision<'a> {
+    pub spawned: &'a dyn Fn(i32),
     pub heard: &'a Listener<'a>,
     pub stop: &'a dyn Fn() -> Option<Stop>,
 }
@@ -273,7 +274,7 @@ pub(crate) fn supervised<H: Serialize>(
         spec,
         reporter,
         log,
-        &|_| {},
+        supervision.spawned,
         supervision.heard,
         Some(supervision.stop),
     )

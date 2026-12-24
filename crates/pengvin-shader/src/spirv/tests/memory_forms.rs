@@ -483,23 +483,20 @@ fn buffer_format_stores_follow(target: Target) {
 
 /// `s_load_dword` with a negative offset: from a base nearer zero than the offset the address wraps to the
 /// top of the address space, which on RDNA 2 and 3 the driver's scalar-load alias faults on (#2996), so the
-/// load reads zero; any other base reads where the console would, high driver addresses included.
+/// load reads zero; a base past the title's memory reads inside it.
 #[test]
 fn a_scalar_load_wrapping_below_zero_reads_zero() {
     let cases = [
         ("null base", 0u64, 0u32),
         ("title base", BASE + 16, 0xabcd_0001),
-        ("high driver base", 0xffff_8000_0000_0010, 0xabcd_0002),
+        ("a base past the title's memory", 0x1000_0000_0000 | (BASE + 16), 0xabcd_0001),
     ];
     // s_load_dword s4, s[8:9], -16 (soffset null), then v_mov_b32 v4, s4
     let mut body = vec![0xF400_0104u32, 0xFA00_0000 | (-16_i32 as u32 & 0x1F_FFFF)];
     body.extend(asm("v_mov_b32", Some(Arg::V(4)), &[Arg::S(4)]));
     for gfx in [HostGfx::Gfx10_3, HostGfx::Gfx11] {
         for (name, base, want) in cases {
-            let mut mem = HashMap::from([
-                (BASE, 0xabcd_0001),
-                (0xffff_8000_0000_0000, 0xabcd_0002),
-            ]);
+            let mut mem = HashMap::from([(BASE, 0xabcd_0001)]);
             let code = around(
                 &[(8, base as u32), (9, (base >> 32) as u32)],
                 &[],

@@ -4,6 +4,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::takes::{Take, offer};
 
+pub mod lap;
+
 static IDLE: AtomicU64 = AtomicU64::new(0);
 const WAITING: [u32; 15] = [33, 35, 36, 37, 40, 41, 46, 47, 50, 51, 52, 65, 66, 67, 68];
 const READY: u128 = {
@@ -421,6 +423,9 @@ fn check_names() {
 pub fn present(now_ns: u64, frame: u64) {
     static FIRST: std::sync::Once = std::sync::Once::new();
     FIRST.call_once(check_names);
+    if lap::present(frame) {
+        return;
+    }
     if WALKING.load(Ordering::Relaxed) {
         step(frame);
         return;

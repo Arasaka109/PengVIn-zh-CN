@@ -1238,7 +1238,7 @@ impl<'a> LoweringCtx<'a> {
         }
         // GFX12's word 1 has SWIZZLE_ENABLE in bits 30-31; word 3 has a 6-bit format at bit 12, a stride scale in 18-19 and compression in 24-27,
         // where the console's has a 7-bit format, RESOURCE_LEVEL and LLC_NOALLOC.
-        let keep1 = self.b.const_u32(0x3FFF_FFFF);
+        let keep1 = self.b.const_u32(self.buffer_high_word(is_store));
         let keep3 = self.b.const_u32(0xF060_0FFF);
         let c12 = self.b.const_u32(12);
         let c6 = self.b.const_u32(6);
@@ -1485,7 +1485,7 @@ impl<'a> LoweringCtx<'a> {
         }
         if !formatted {
             let ignores_index = known.ignores_index();
-            let desc = self.native_raw_vsharp(v, !idxen && !ignores_index, known);
+            let desc = self.native_raw_vsharp(v, !idxen && !ignores_index, known, is_store);
             let index = if idxen && !ignores_index {
                 self.with_lane_known(v[3], vindex, false, known.add_tid)
             } else {
@@ -1871,7 +1871,7 @@ impl<'a> LoweringCtx<'a> {
                 self.b.emit_res(OP_BITWISE_OR, u32_ty, &[high, s])
             }
             None => {
-                let keep1 = self.b.const_u32(0x3FFF_FFFF);
+                let keep1 = self.b.const_u32(self.buffer_high_word(false));
                 self.b.emit_res(OP_BITWISE_AND, u32_ty, &[w1, keep1])
             }
         };
@@ -2208,12 +2208,12 @@ impl<'a> LoweringCtx<'a> {
         self.b.emit_res(OP_LOGICAL_AND, bool_ty, &[idx_ok, offset_ok])
     }
 
-    pub(super) fn native_raw_vsharp(&mut self, [w0, w1, num_records, w3]: [u32; 4], card_tid: bool, known: KnownModes) -> u32 {
+    pub(super) fn native_raw_vsharp(&mut self, [w0, w1, num_records, w3]: [u32; 4], card_tid: bool, known: KnownModes, writes: bool) -> u32 {
         let u32_ty = self.b.ty_u32();
         let host_w1 = if known.swizzle_zero {
             w1
         } else {
-            let keep1 = self.b.const_u32(0x3FFF_FFFF);
+            let keep1 = self.b.const_u32(self.buffer_high_word(writes));
             self.b.emit_res(OP_BITWISE_AND, u32_ty, &[w1, keep1])
         };
         // RESOURCE_LEVEL (bit 24) on GFX10.3, as the driver sets it in every buffer V# of its own.
@@ -3049,7 +3049,7 @@ impl<'a> LoweringCtx<'a> {
     ) {
         let u32_ty = self.b.ty_u32();
         let zero = self.b.const_u32(0);
-        let desc = self.native_raw_vsharp(v, false, known);
+        let desc = self.native_raw_vsharp(v, false, known, true);
         let voff = if offen { voffset } else { zero };
         let index = self.lane_index(v[3], vindex, idxen, known);
         // GFX10 buffer_atomic_cmpswap: vdata[0] is the value to store, vdata[1] the compare.

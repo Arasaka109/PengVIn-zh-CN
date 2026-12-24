@@ -771,8 +771,8 @@ struct Cost {
     calls: u32,
 }
 
-fn checkpoint(stop: usize, name: &str, step: RouteStep) {
-    if step == RouteStep::Going {
+pub(super) fn checkpoint(stop: usize, name: &str, step: RouteStep) {
+    if step != RouteStep::Left {
         pengvin_probe::name(u32::from(Checkpoint::CODE), stop as u64, name);
     }
     pengvin_probe::emit!(Checkpoint { id: stop as u64, step });

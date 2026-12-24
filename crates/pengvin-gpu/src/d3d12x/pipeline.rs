@@ -2030,7 +2030,7 @@ pub(crate) fn object_stats() -> String {
 fn probe_stages(stages: &[MadeStage]) {
     use pengvin_probe::facts::Cache;
     static SEEN: std::sync::Mutex<Option<std::collections::HashSet<u64>>> = std::sync::Mutex::new(None);
-    if !pengvin_probe::attached() {
+    if !pengvin_probe::wired() {
         return;
     }
     for stage in stages {
@@ -2054,7 +2054,7 @@ fn probe_stages(stages: &[MadeStage]) {
 pub(crate) fn probe_programs(pso: &PipelineState, metas: &[(HwStage, &[u8])]) {
     use pengvin_probe::facts::Stage;
     static SEEN: std::sync::Mutex<Option<std::collections::HashSet<u32>>> = std::sync::Mutex::new(None);
-    if !pengvin_probe::attached() {
+    if !pengvin_probe::wired() {
         return;
     }
     let note = |id: u32, stage: HwStage, bytes: usize| {

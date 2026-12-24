@@ -1219,10 +1219,9 @@ impl<'a> LoweringCtx<'a> {
         let soff = self.read_op_u32(&soffset);
         let base_va = self.read_op_u64(&base);
         let (base_va, soff, offset) = if name.starts_with("s_load_dword") {
-            let align_base = self.b.const_u64(!3);
             let align_offset = self.b.const_u32(!3);
             (
-                self.b.emit_res(OP_BITWISE_AND, u64_ty, &[base_va, align_base]),
+                self.scalar_load_base(base_va),
                 self.b.emit_res(OP_BITWISE_AND, u32_ty, &[soff, align_offset]),
                 offset & !3,
             )
@@ -1332,7 +1331,7 @@ impl<'a> LoweringCtx<'a> {
     pub(crate) fn native_scalar_vsharp(&mut self, w0: u32, w1: u32, records: u32) -> u32 {
         let known = KnownModes { oob_select: Some(3), ..KnownModes::default() };
         let raw = self.b.const_u32(3 << 28);
-        self.native_raw_vsharp([w0, w1, records, raw], false, known)
+        self.native_raw_vsharp([w0, w1, records, raw], false, known, false)
     }
 
     fn scalar_window_in_halves(&mut self, vsharp: CachedSBufferVSharp, soff: u32, imm: u32) -> (u32, u32, u32) {

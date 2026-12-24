@@ -4651,6 +4651,7 @@ name = "pengvin-core"
 version = "0.3.1"
 dependencies = [
  "libc",
+ "pengvin-probe",
  "schemars",
  "serde",
  "serde_json",

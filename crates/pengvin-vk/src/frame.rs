@@ -1380,6 +1380,13 @@ impl<NextSequence: FnMut() -> u64> PresentSampler<NextSequence> {
             if let Some(busy) = timing.gpu_busy_ns {
                 crate::frame_cost::card_worked(busy + timing.composition_gpu_span_ns.unwrap_or(0));
             }
+            pengvin_probe::emit!(Shown {
+                ago: now_ns.saturating_sub(self.origin_ns + pending.sample.at_ns),
+                cpu: pending.sample.timing.cpu_busy_ns.unwrap_or(0),
+                card: pending.sample.timing.gpu_busy_ns.unwrap_or(0),
+                draws: pending.sample.draws,
+                urgent: pending.sample.urgent_compiles + pending.sample.urgent_links,
+            });
             self.samples
                 .push(self.pending.pop_front().expect("pending front").sample);
         }

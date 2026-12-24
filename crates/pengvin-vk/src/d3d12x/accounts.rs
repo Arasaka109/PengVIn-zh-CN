@@ -724,7 +724,7 @@ pub fn tell(when: &str) {
         )
     });
     let driver_mb = |field: fn(&DriverMemory) -> u64| driver.as_ref().map_or(-1, |d| mb(field(d)) as i64);
-    if pengvin_probe::attached() {
+    if pengvin_probe::wired() {
         use pengvin_probe::facts::{Owner, Place};
         let held = [
             (Owner::Kernel, kernel.vram, kernel.gtt),

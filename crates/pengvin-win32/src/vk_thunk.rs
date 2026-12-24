@@ -793,7 +793,7 @@ unsafe extern "win64" fn create_compute_pipelines_named(
         for k in 0..count as usize {
             // SAFETY: the driver wrote `count` handles, a failed one as null.
             let pipeline = unsafe { *pipelines.add(k) };
-            if pipeline != 0 && pengvin_probe::attached() {
+            if pipeline != 0 && pengvin_probe::wired() {
                 use pengvin_probe::facts::{PipelineKind, Shader, Stage};
                 let n = MADE.fetch_add(1, Ordering::Relaxed);
                 let id = (1 << 40) + n as u64;

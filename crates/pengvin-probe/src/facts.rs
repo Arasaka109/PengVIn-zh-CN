@@ -344,6 +344,19 @@ names! {
         Card = "card",
         Bytes = "bytes",
     }
+    TurnKind {
+        Clean = "clean",
+        Pieces = "pieces",
+        Recorded = "recorded",
+        Over = "over",
+    }
+    PieceUse {
+        Turns = "takes turns",
+        Off = "off until it has been compared in the title",
+        Held = "held by dev.cuts",
+        Left = "left on",
+        Unknown = "not in this run",
+    }
 }
 
 macro_rules! facts {
@@ -557,8 +570,24 @@ facts! {
         { task: usize = Handle, family: usize = Number, began: u64 = At, queue: u8 = Count, priority: u8 = Count, done: bool = Count, objects: u32 = Count, reused: u32 = Count };
     62 TaskEdge "task edges" Probe false false "a completed task releases one dependency of another task"
         { parent: usize = Handle, child: usize = Handle };
+    63 Shown "shown frames" Probe false false "a frame handed to the screen that long ago, and what it took; zero when it was not timed"
+        { ago: u64 = Nanos, cpu: u64 = Nanos, card: u64 = Nanos, draws: u64 = Count, urgent: u64 = Count };
+    64 Piece "pieces" Probe false true "a change that can be dropped while the title runs, and what a lap does with it"
+        { id: u64 = Id("pieces"), used: PieceUse = Kind::Enum(PieceUse::NAMES) };
+    65 Turn "turns" Probe false false "what a lap does from this frame on, and the pieces it drops"
+        { kind: TurnKind = Kind::Enum(TurnKind::NAMES), frame: u64 = Number }
+        [off = Id("pieces")];
+    66 Instrument "instruments" Recorder false false "the sampling a lap turns on and off, and how long the turn took"
+        { on: bool = Count, took: u64 = Took };
     45 Syscalls "syscall totals" Recorder false false "a thread's system calls of one kind over a tenth of a second: how many, how long in all"
         { number: u32 = Number, ioctl: u64 = Number, count: u64 = Count, took: u64 = Took };
+}
+
+pub const fn kept(code: u16) -> bool {
+    !matches!(
+        code,
+        Pass::CODE | PassEnd::CODE | Submit::CODE | Call::CODE | Move::CODE | Counter::CODE | Semaphore::CODE | RayBuild::CODE | TaskReady::CODE | TaskRun::CODE | TaskEdge::CODE
+    )
 }
 
 pub fn fact(code: u16) -> Option<&'static Fact> {
