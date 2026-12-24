@@ -13,6 +13,7 @@ use super::xmem::{self, PageError, PhysicalWrite};
 use pengvin_probe::{Condvar, Mutex, MutexGuard};
 
 use pengvin_core::callback::Callbacks;
+use pengvin_core::diagnostics::FileFault;
 use pengvin_formats::bcpack::{self, Tables};
 use pengvin_win32::file_hooks::{self, Plan};
 
@@ -142,7 +143,7 @@ extern "win64" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out:
     }
     let kept = name.clone();
     tracing::info!(path = %name, iid = iid_text(iid), "dstorage: file opened");
-    let Some((file, claims)) = pengvin_win32::fs::take_std_file_claimed(handle) else {
+    let Some((file, claims, shown)) = pengvin_win32::fs::take_std_file_claimed(handle) else {
         return E_INVALIDARG;
     };
     let files = Files::new(file);
@@ -155,6 +156,8 @@ extern "win64" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out:
             normalized_path: std::sync::OnceLock::new(),
             id: std::sync::OnceLock::new(),
             claims,
+            fault_told: AtomicBool::new(false),
+            shown,
         },
     );
     OPENED_FILES
@@ -272,6 +275,12 @@ static FACTORY_VTABLE: Methods<16> = Methods([
     missing::<15> as *const (),
 ]);
 
+static ON_FILE_FAULT: OnceLock<fn(&str, FileFault)> = OnceLock::new();
+
+pub fn on_file_fault(tell: fn(&str, FileFault)) {
+    let _ = ON_FILE_FAULT.set(tell);
+}
+
 struct File {
     files: Files,
     raw_path: String,
@@ -280,6 +289,28 @@ struct File {
     /// The watchers that claimed the file when it was opened; their `close` comes with the
     /// file's last reference, which a request holds until it has run.
     claims: Option<Arc<file_hooks::Claims>>,
+    fault_told: AtomicBool,
+    /// True when this file came from a mod's `file_overlay` layer rather than the title's own disk.
+    shown: bool,
+}
+
+impl File {
+    fn tell(&self, fault: FileFault) {
+        if let Some(tell) = ON_FILE_FAULT.get() {
+            self.tell_with(fault, HAS_MOD_OVERRIDES.load(Ordering::Acquire), |name, fault| {
+                tell(name, fault);
+            });
+        }
+    }
+
+    fn tell_with(&self, fault: FileFault, mod_overrides: bool, report: impl FnOnce(&str, FileFault)) {
+        if self.shown || self.claims.is_some() || mod_overrides {
+            return;
+        }
+        if !self.fault_told.swap(true, Ordering::Relaxed) {
+            report(self.raw_path.rsplit(['\\', '/']).next().unwrap_or(&self.raw_path), fault);
+        }
+    }
 }
 
 static HAS_MOD_OVERRIDES: AtomicBool = AtomicBool::new(false);
@@ -377,6 +408,16 @@ impl Files {
         let _reading = pengvin_probe::waiting(pengvin_probe::Wait::Io, 0, 0);
         self.first.read_at(out, offset)
     }
+
+    fn drop_cached(&self, offset: u64, len: usize) {
+        let (Ok(offset), Ok(len)) = (i64::try_from(offset), i64::try_from(len)) else {
+            return;
+        };
+        let _dropping = pengvin_probe::tally!("streaming: a read's file cache is dropped");
+        unsafe {
+            libc::posix_fadvise(self.first.as_raw_fd(), offset, len, libc::POSIX_FADV_DONTNEED);
+        }
+    }
 }
 
 static FILE_VTABLE: Methods<8> = Methods([
@@ -441,6 +482,34 @@ struct Scheduler {
 const COST: [u64; 3] = [100, 10, 1];
 const STAGING: u64 = 32 << 20;
 
+const WHILE_DRAWING: usize = 2;
+const PATIENCE: Duration = Duration::from_millis(300);
+const PATIENCE_STEP: Duration = Duration::from_millis(500);
+const HELD_RECHECK: Duration = Duration::from_millis(4);
+
+fn late(waited: Duration) -> usize {
+    waited.checked_sub(PATIENCE).map_or(0, |over| 1 + (over.as_millis() / PATIENCE_STEP.as_millis()) as usize)
+}
+
+fn drawing() -> bool {
+    pengvin_gpu::pacing::drawing() && !pengvin_game::mips::travelling()
+}
+
+fn simulating() -> Option<u64> {
+    pengvin_gpu::pacing::simulation_frame().filter(|_| !pengvin_game::mips::travelling())
+}
+
+static HELD: AtomicBool = AtomicBool::new(false);
+
+pub fn drawing_ended() {
+    if HELD.load(Ordering::SeqCst)
+        && HELD.swap(false, Ordering::SeqCst)
+        && let Some(Some(scheduler)) = SCHEDULER.get()
+    {
+        scheduler.work.notify_all();
+    }
+}
+
 struct Lanes {
     writes: Vec<(u64, std::ops::Range<usize>)>,
     parked: VecDeque<Job>,
@@ -452,6 +521,8 @@ struct Lanes {
     starved: bool,
     limit: DecodeLimit,
     deferred: Option<u64>,
+    drawing: fn() -> bool,
+    held: bool,
     /// Compressed requests running now, every lane together.
     inflating: usize,
     /// Weighted round robin: each class's virtual time (bytes × cost) and the lane clock of the last start.
@@ -545,13 +616,11 @@ impl DecodeLimit {
         if manual != 0 {
             return Self::Shared(manual);
         }
-        if pengvin_gpu::topology::worker_cpus().is_some() {
-            return Self::PerLane(WORKERS);
-        }
         let (topology, placement) = pengvin_linux::cpu::host();
         match topology.cores_in(&placement.all()) {
+            cores @ ..6 => Self::PerLane(cores.div_ceil(2).clamp(2, WORKERS)),
             6 => Self::Ramping,
-            cores => Self::PerLane(cores.div_ceil(2).clamp(2, WORKERS)),
+            _ => Self::Shared(WHILE_DRAWING),
         }
     }
 
@@ -559,15 +628,15 @@ impl DecodeLimit {
         !matches!(self, Self::PerLane(_))
     }
 
-    fn full(self, lane: &mut Lane, inflating: usize, frame: u64) -> bool {
+    fn full(self, lane: &mut Lane, inflating: usize, frame: u64, waited: Duration) -> bool {
         match self {
             Self::PerLane(n) => {
                 lane.running.len() - lane.parked >= n && *lane.limited_frame.get_or_insert(frame) == frame
             }
-            Self::Shared(n) => inflating >= n,
+            Self::Shared(n) => inflating >= n + late(waited),
             Self::Ramping => {
                 if blocks::decoded_active() {
-                    return inflating >= 2;
+                    return inflating >= WHILE_DRAWING + late(waited);
                 }
                 let Some(extra) = inflating.checked_sub(4) else {
                     return false;
@@ -593,7 +662,7 @@ fn scheduler() -> Option<&'static Scheduler> {
     let scheduler = SCHEDULER
         .get_or_init(|| {
             Some(Scheduler {
-                lanes: Mutex::new(Lanes::new(STAGING, DecodeLimit::current())),
+                lanes: Mutex::new(Lanes::new(STAGING, DecodeLimit::current(), drawing)),
                 work: Condvar::new(),
                 finished: Condvar::new(),
             })
@@ -630,7 +699,7 @@ impl Scheduler {
     ) -> MutexGuard<'a, Lanes> {
         if let Some(lane) = lanes.lanes.get_mut(&id) {
             lane.waiting = true;
-            if lanes.limit.shared() {
+            if lanes.limit.shared() || lanes.held {
                 // Workers held back by the budget take the waited-on requests first.
                 self.work.notify_all();
             }
@@ -642,6 +711,7 @@ impl Scheduler {
         match lanes.submit(id) {
             0 => {}
             1 => self.work.notify_one(),
+            _ if lanes.inflating >= WHILE_DRAWING && lanes.hold_until_drawn() => self.work.notify_one(),
             _ => self.work.notify_all(),
         }
     }
@@ -681,7 +751,11 @@ fn work(scheduler: &'static Scheduler, index: usize) {
     let mut idle = None;
     let mut lanes = scheduler.lock();
     loop {
-        let Some(mut job) = lanes.start(pengvin_gpu::pacing::simulation_frame()) else {
+        let Some(mut job) = lanes.start(simulating()) else {
+            let held = lanes.held;
+            if held && !lanes.hold_until_drawn() {
+                continue;
+            }
             let now = Instant::now();
             let idle = idle.get_or_insert_with(|| buffers::Idle::new(now, &buffers::LARGE));
             if idle.check.is_some_and(|at| now >= at) {
@@ -695,7 +769,7 @@ fn work(scheduler: &'static Scheduler, index: usize) {
                 continue;
             }
             let parked = lanes.parked.front().map(|job| job.pending.as_ref().unwrap().check);
-            lanes = match parked.into_iter().chain(idle.check).min() {
+            lanes = match parked.into_iter().chain(idle.check).chain(held.then(|| now + HELD_RECHECK)).min() {
                 Some(at) => {
                     let wait = at.saturating_duration_since(now);
                     scheduler.work.wait_timeout(lanes, wait).unwrap_or_else(|e| e.into_inner()).0
@@ -738,7 +812,7 @@ fn work(scheduler: &'static Scheduler, index: usize) {
                 }
                 job.pending = Some(pending);
                 lanes.parked.push_back(job);
-                if lanes.resume(pengvin_gpu::pacing::simulation_frame()) {
+                if lanes.resume(simulating()) {
                     scheduler.work.notify_all();
                 }
                 continue;
@@ -755,7 +829,7 @@ fn work(scheduler: &'static Scheduler, index: usize) {
         if lanes.finish(&job, result) {
             scheduler.finished.notify_all();
         }
-        if lanes.resume(pengvin_gpu::pacing::simulation_frame()) {
+        if lanes.resume(simulating()) {
             scheduler.work.notify_all();
         }
         if job.read.destination.is_some() || job.pending.is_some() {
@@ -793,7 +867,7 @@ fn record_read(request: &Request, asked: u64) {
 }
 
 impl Lanes {
-    fn new(staging: u64, limit: DecodeLimit) -> Self {
+    fn new(staging: u64, limit: DecodeLimit, drawing: fn() -> bool) -> Self {
         Self {
             parked: VecDeque::new(),
             writes: Vec::with_capacity(WORKERS),
@@ -805,11 +879,21 @@ impl Lanes {
             starved: false,
             limit,
             deferred: None,
+            drawing,
+            held: false,
             inflating: 0,
             clock: [0; 3],
             now: 0,
             lane_now: [0; 3],
         }
+    }
+
+    fn hold_until_drawn(&mut self) -> bool {
+        self.held = (self.drawing)() && {
+            HELD.store(true, Ordering::SeqCst);
+            (self.drawing)()
+        };
+        self.held
     }
 
     // A worker finishing a request can normally take the next one itself.
@@ -833,6 +917,9 @@ impl Lanes {
         let across = limit.shared();
         let waited_on = across && self.lanes.values().any(|l| l.waiting);
         let inflating = self.inflating;
+        let drawing = (self.drawing)();
+        let now = Instant::now();
+        self.held = false;
         let ((_, _, class, _, _, id), span) = self
             .lanes
             .iter_mut()
@@ -846,11 +933,22 @@ impl Lanes {
                     self.starved = true;
                     return None;
                 }
+                let packed = read.request.options & (ZLIB | BCPACK) != 0;
+                let waited = now.saturating_duration_since(read.asked);
+                if drawing
+                    && packed
+                    && !l.waiting
+                    && inflating >= WHILE_DRAWING + late(waited)
+                {
+                    pengvin_probe::tally!("streaming: a request waits while the title draws", 1);
+                    self.held = true;
+                    return None;
+                }
                 if let Some(frame) = frame
                     && !l.waiting
                     && !waited_on
-                    && read.request.options & (ZLIB | BCPACK) != 0
-                    && limit.full(l, inflating, frame)
+                    && packed
+                    && limit.full(l, inflating, frame, waited)
                 {
                     self.deferred = Some(frame);
                     return None;
@@ -1088,6 +1186,7 @@ struct Read {
     into: Destination,
     /// A title-memory address lease; read buffers use `into` and page lists need a separate contract.
     destination: Option<destinations::Lease>,
+    asked: Instant,
 }
 
 impl Read {
@@ -1201,6 +1300,7 @@ extern "win64" fn enqueue_request(this: QueueRef, request: *const Request) {
             file,
             into,
             destination,
+            asked: Instant::now(),
         }),
     );
 }
@@ -1354,6 +1454,10 @@ fn execute_into(request: &Request, mut target: Target<'_>) -> Delivery {
             hr = format_args!("{:#010x}", hr as u32),
             "dstorage: request failed: {why}"
         );
+        let damaged = hr == END_OF_FILE || hr == INVALID_DATA && options & (ZLIB | BCPACK) != 0;
+        if damaged && options & MEMORY_SOURCE == 0 && !request.source.is_null() {
+            unsafe { &*request.source.cast::<Instance<File>>() }.state.tell(FileFault::Damaged);
+        }
         hr
     };
     if options & !(ZLIB | BCPACK | PAGE_DESTINATION | MEMORY_SOURCE) != 0 {
@@ -1469,9 +1573,9 @@ fn execute_into(request: &Request, mut target: Target<'_>) -> Delivery {
                 decoding as u32,
             )
         });
-    if let Some(key) = ram_key {
+    if let Some(key) = ram_key.filter(|&key| blocks::holds_decoded(key)) {
         let hit = match &mut target {
-            Target::Title => buffers::with(&buffers::STAGING, size, |staged| {
+            Target::Title => buffers::landing(size, |staged| {
                 if blocks::get_decoded_into(key, staged) {
                     Some(land_slice(request, staged))
                 } else {
@@ -1546,7 +1650,7 @@ fn file_id(request: &Request) -> Option<&store::FileId> {
     // SAFETY: a file object we created; the request holds a reference, and the object lives
     // until the title releases it, after its requests complete.
     let file: &File = unsafe { &(*request.source.cast::<Instance<File>>()).state };
-    file.id.get_or_init(|| store::FileId::of(&file.raw_path, &file.files.first)).as_ref()
+    file.id.get_or_init(|| store::FileId::of(&file.raw_path, &file.files.first, file.shown)).as_ref()
 }
 
 fn with_payload<T>(
@@ -1852,6 +1956,15 @@ mod buffers {
         result
     }
 
+    pub(super) fn landing<R>(len: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
+        if len > CAP && len <= MAX_REUSED {
+            let landed: Result<R, std::convert::Infallible> = shared(len, None, |data, _| Ok(f(data)));
+            let Ok(landed) = landed;
+            return landed;
+        }
+        with(&STAGING, len, f)
+    }
+
     thread_local! {
         pub(super) static SOURCE: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
         pub(super) static PACKED: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
@@ -1990,9 +2103,13 @@ fn read_from(request: &Request, out: &mut [u8], short: bool) -> Result<usize, HR
                     done,
                     "dstorage: a read of the file failed"
                 );
+                file.tell(FileFault::Unreadable);
                 return Err(from_win32(&error));
             }
         }
+    }
+    if done >= PAGE && !blocks::room_for_file_cache() {
+        files.drop_cached(request.offset, done);
     }
     for ov in &overrides {
         ov.splice(request.offset, &mut out[..done]);
@@ -2499,7 +2616,7 @@ mod tests {
     }
 
     fn lanes(staging: u64) -> Lanes {
-        Lanes::new(staging, DecodeLimit::PerLane(WORKERS))
+        Lanes::new(staging, DecodeLimit::PerLane(WORKERS), || false)
     }
 
     fn read(lanes: &mut Lanes, id: u64, options: u64, size: u32) {
@@ -2512,6 +2629,7 @@ mod tests {
                 file: None,
                 into: Destination::Title,
                 destination: None,
+                asked: Instant::now(),
             }));
     }
 
@@ -2569,6 +2687,7 @@ mod tests {
                 file: None,
                 into: Destination::Title,
                 destination,
+                asked: Instant::now(),
             }));
             lanes.lanes.insert(0, lane);
             lanes.submit(0);
@@ -3197,6 +3316,53 @@ mod tests {
         clear_mod_overrides();
         assert_eq!(read(0, 8), disk_bytes[..8]);
         assert_eq!(std::fs::read(&file_path).unwrap(), disk_bytes);
+    }
+
+    #[test]
+    fn a_file_a_mod_shows_is_opened_and_read_in_place_of_the_titles() {
+        use pengvin_win32::file_overlay::{self, Layer};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (title, shown) = (dir.path().join("title"), dir.path().join("mod"));
+        std::fs::create_dir_all(title.join("pack")).unwrap();
+        std::fs::create_dir_all(shown.join("pack/added")).unwrap();
+        std::fs::write(title.join("common.rpf"), [1u8; 16]).unwrap();
+        // Past the end of the title's own file.
+        std::fs::write(shown.join("common.rpf"), (0..64).collect::<Vec<u8>>()).unwrap();
+        std::fs::write(shown.join("pack/added/new.rpf"), [7u8; 48]).unwrap();
+        let read = |file: *mut c_void| {
+            let mut out = [0u8; 8];
+            let (queue, array) = (new_queue(0), status_array(1));
+            enqueue(queue, &request(0, out.as_mut_ptr().cast(), 8, file, 40, 8));
+            enqueue_status(queue, array, 0);
+            void(queue, 0x30);
+            let status = wait(array, 0);
+            void(queue, 0x40);
+            (status, out)
+        };
+
+        let handle = file_overlay::add(Layer::read(&title, "", &shown).unwrap(), "mod").unwrap();
+        let replaced = open(&title.join("Common.rpf"));
+        let added = open(&title.join("pack/Added/NEW.rpf"));
+        assert!(file_overlay::remove(handle));
+        let own = open(&title.join("common.rpf"));
+
+        // The files stay open when the mod's are no longer shown.
+        assert_eq!(read(replaced), (S_OK, [40, 41, 42, 43, 44, 45, 46, 47]));
+        assert_eq!(read(added), (S_OK, [7; 8]));
+        assert_ne!(read(own).0, S_OK, "the title's own file ends before");
+
+        // A broken overlaid file must not tell the player their own title file is damaged.
+        let mut faults = Vec::new();
+        // SAFETY: `replaced` and `own` are live `Instance<File>` objects opened above.
+        unsafe { &*replaced.cast::<Instance<File>>() }
+            .state
+            .tell_with(FileFault::Damaged, false, |name, fault| faults.push((name.to_owned(), fault)));
+        assert!(faults.is_empty(), "overlaid files stay silent on fault: {faults:?}");
+        unsafe { &*own.cast::<Instance<File>>() }
+            .state
+            .tell_with(FileFault::Damaged, false, |name, fault| faults.push((name.to_owned(), fault)));
+        assert_eq!(faults, vec![("common.rpf".to_owned(), FileFault::Damaged)]);
     }
 
     /// Requests of a file a watcher claimed. The registry is shared with the tests running at

@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::ffi::CStr;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use pengvin_probe::{Mutex, MutexGuard};
 
 use pengvin_linux::mem::Store;
@@ -36,25 +37,109 @@ pub(crate) struct PagesFrom {
     pub card: bool,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum PageAction {
+    Reserve { at: u64 },
+    Move { pool: u64, card: bool },
+    Release { pool: u64 },
+    Restore { pool: u64, card: bool },
+}
+
+impl PageAction {
+    pub(crate) fn update(self, offset: u64, size: u64) -> VkUnifiedMemoryUpdatePENGVIN {
+        let (pool, operation, card) = match self {
+            Self::Reserve { at } => (at, VK_UNIFIED_MEMORY_RESERVE_PENGVIN, false),
+            Self::Move { pool, card } => (pool, VK_UNIFIED_MEMORY_MOVE_PENGVIN, card),
+            Self::Release { pool } => (pool, VK_UNIFIED_MEMORY_RELEASE_PENGVIN, false),
+            Self::Restore { pool, card } => (pool, VK_UNIFIED_MEMORY_RESTORE_PENGVIN, card),
+        };
+        VkUnifiedMemoryUpdatePENGVIN {
+            pool, offset, size, operation, card: card.into(), result: VK_NOT_READY, _pad: 0,
+        }
+    }
+}
+
 impl Provider {
-    /// # Safety
-    ///
-    /// `request.ppData` is null or points to a pointer the driver may write its answer to.
-    pub(crate) unsafe fn request(&self, memory: VkDeviceMemory, request: &VkUmTagRADV) -> VkResult {
+    pub(crate) fn transfer_buffer(&self, at: u64, len: u64) -> Option<(VkBuffer, u64)> {
+        let Self::Driver(driver) = self else { return None };
+        let get = driver.control.buffer?;
+        let (mut buffer, mut offset) = (0, 0);
+        let result = unsafe { get(driver.device, at, len, &mut buffer, &mut offset) };
+        (result == VK_SUCCESS && buffer != 0).then_some((buffer, offset))
+    }
+
+    pub(crate) fn window(&self) -> Option<PFN_vkCreateUnifiedMemoryWindowPENGVIN> {
+        let Self::Driver(driver) = self else { return None };
+        driver.control.window
+    }
+
+    pub(super) fn image_levels(&self) -> Option<PFN_vkGetUnifiedMemoryLevelsPENGVIN> {
+        let Self::Driver(driver) = self else { return None };
+        driver.control.levels
+    }
+
+    pub(super) fn memory_wait(&self) -> Option<PFN_vkCmdWaitUnifiedMemoryPENGVIN> {
+        let Self::Driver(driver) = self else { return None };
+        driver.control.wait
+    }
+
+    pub(super) fn queues_bindings(&self) -> bool {
         match self {
-            Self::Driver(driver) => unsafe { driver.request(memory, request) },
-            Self::Arena(memory) => answer(memory.arena.span(), request),
+            Self::Driver(driver) => driver.control.queue.is_some(),
+            Self::Arena(_) => true,
         }
     }
 
-    /// The driver orders its own page-table changes and never calls `stopped`.
+    pub(crate) fn ordered_moves(&self) -> bool {
+        matches!(self, Self::Driver(d) if d.control.flags & VK_UNIFIED_MEMORY_ORDERED_MOVES_PENGVIN != 0)
+    }
+
+    pub(crate) fn shift(
+        &self,
+        force: bool,
+        mut place: impl FnMut() -> bool,
+        timeout: std::time::Duration,
+    ) -> crate::console_side::Shift {
+        use crate::console_side::{self, Shift};
+        if self.ordered_moves() {
+            if place() { Shift::Moved } else { Shift::Unmoved }
+        } else {
+            console_side::shift(force, place, timeout)
+        }
+    }
+
+    pub(crate) fn move_pages(&self, anchor: VkDeviceMemory, updates: &mut [VkUnifiedMemoryUpdatePENGVIN]) {
+        if let Self::Driver(driver) = self
+            && let Some(update) = driver.control.update
+        {
+            let result = unsafe { update(driver.device, updates.len() as u32, updates.as_mut_ptr()) };
+            if result != VK_SUCCESS {
+                for op in updates {
+                    op.result = result;
+                }
+            }
+        } else {
+            for op in updates {
+                let action = PageAction::Move { pool: op.pool, card: op.card != 0 };
+                op.result = self.change(anchor, action, op.offset, op.size);
+            }
+        }
+    }
+
+    pub(crate) fn change(&self, anchor: VkDeviceMemory, action: PageAction, offset: u64, size: u64) -> VkResult {
+        match self {
+            Self::Driver(driver) => driver.change(anchor, action, offset, size),
+            Self::Arena(memory) => answer(memory.arena.span(), action, size),
+        }
+    }
+
     pub(crate) fn bind(
         &self,
         entries: &[binds::Bind],
         stopped: Stopped<'_>,
     ) -> Result<(), (usize, VkResult)> {
         match self {
-            Self::Driver(driver) => driver.bind(entries),
+            Self::Driver(driver) => driver.bind(entries, stopped),
             Self::Arena(memory) => bind(&memory.arena, &memory.ram, entries, stopped),
         }
     }
@@ -117,7 +202,7 @@ impl Provider {
 
     pub fn card_waits(&self, lanes: feed::Lanes<'_>) -> Result<CardWaits, VkResult> {
         match self {
-            Self::Driver(_) => Ok(CardWaits::Ready(Vec::new())),
+            Self::Driver(_) => Ok(CardWaits::Ready(self.standing_waits())),
             Self::Arena(memory) => memory.card_waits(lanes),
         }
     }
@@ -125,9 +210,14 @@ impl Provider {
     /// What `card_waits` would hand a submission without flushing the feed: the last bind and the last copy.
     pub fn standing_waits(&self) -> Vec<(VkSemaphore, u64)> {
         match self {
-            Self::Driver(_) => Vec::new(),
+            Self::Driver(driver) => driver.wait().into_iter().collect(),
             Self::Arena(memory) => memory.standing_waits(),
         }
+    }
+
+    pub(crate) fn drm_fd(&self) -> Option<RawFd> {
+        let Self::Driver(driver) = self else { return None };
+        (driver.pages.drm_fd >= 0).then_some(driver.pages.drm_fd)
     }
 
     pub(crate) fn pages_from(&self, pool: u64) -> Option<PagesFrom> {
@@ -220,10 +310,13 @@ const PATCHED_RADV: &str = "the patched RADV (see 'Patched Mesa' in README.md)";
 
 pub struct Driver {
     device: VkDevice,
-    set_tag: PFN_vkSetDebugUtilsObjectTagEXT,
+    set_tag: Option<PFN_vkSetDebugUtilsObjectTagEXT>,
+    control: VkUnifiedMemoryControlPENGVIN,
+    semaphore: AtomicU64,
+    completed_by: AtomicU64,
     bind: PFN_vkBindUnifiedMemoryPENGVIN,
     pages: UnifiedMemoryPages,
-    memory_fd: PFN_vkGetMemoryFdKHR,
+    memory_fd: Option<PFN_vkGetMemoryFdKHR>,
 }
 
 impl Driver {
@@ -232,18 +325,72 @@ impl Driver {
         set_tag: Option<PFN_vkSetDebugUtilsObjectTagEXT>,
         bind: Option<PFN_vkBindUnifiedMemoryPENGVIN>,
         pages: Option<UnifiedMemoryPages>,
+        control: Option<VkUnifiedMemoryControlPENGVIN>,
         memory_fd: Option<PFN_vkGetMemoryFdKHR>,
     ) -> Result<Self, Lacks> {
+        let control = control.unwrap_or(VkUnifiedMemoryControlPENGVIN {
+            flags: VK_UNIFIED_MEMORY_DEVICE_VIEWS_PENGVIN,
+            ..Default::default()
+        });
+        if control.update.is_none() && set_tag.is_none() {
+            return Err((c"vkSetDebugUtilsObjectTagEXT", "VK_EXT_debug_utils"));
+        }
+        if control.flags & VK_UNIFIED_MEMORY_DEVICE_VIEWS_PENGVIN != 0 && memory_fd.is_none() {
+            return Err((c"vkGetMemoryFdKHR", "VK_KHR_external_memory_fd"));
+        }
         Ok(Self {
             device,
-            set_tag: set_tag.ok_or((c"vkSetDebugUtilsObjectTagEXT", "VK_EXT_debug_utils"))?,
+            control,
+            semaphore: AtomicU64::new(0),
+            completed_by: AtomicU64::new(0),
+            set_tag,
             bind: bind.ok_or((c"vkBindUnifiedMemoryPENGVIN", PATCHED_RADV))?,
             pages: pages.ok_or((c"vkMakeUnifiedMemoryPagesPENGVIN", PATCHED_RADV))?,
-            memory_fd: memory_fd.ok_or((c"vkGetMemoryFdKHR", "VK_KHR_external_memory_fd"))?,
+            memory_fd,
         })
     }
 
-    unsafe fn request(&self, memory: VkDeviceMemory, request: &VkUmTagRADV) -> VkResult {
+    pub(super) fn device_views(&self) -> bool {
+        self.control.flags & VK_UNIFIED_MEMORY_DEVICE_VIEWS_PENGVIN != 0
+    }
+
+    fn wait(&self) -> Option<(VkSemaphore, u64)> {
+        if self.control.window.is_some() && let Some(queue) = self.control.queue {
+            let mut signal = VkUnifiedMemoryPointPENGVIN::default();
+            let result = unsafe {
+                queue(self.device, 0, std::ptr::null(), 0, std::ptr::null(), &mut signal, std::ptr::null_mut())
+            };
+            if result == VK_SUCCESS {
+                return (signal.value != 0).then_some((signal.semaphore, signal.value));
+            }
+        }
+        let value = self.completed_by.load(Ordering::Acquire);
+        (value != 0).then(|| (self.semaphore.load(Ordering::Relaxed), value))
+    }
+
+    fn change(&self, memory: VkDeviceMemory, action: PageAction, offset: u64, size: u64) -> VkResult {
+        if let Some(update) = self.control.update {
+            let mut request = action.update(offset, size);
+            let result = unsafe { update(self.device, 1, &mut request) };
+            return if result == VK_SUCCESS { request.result } else { result };
+        }
+        let Some(set_tag) = self.set_tag else { return VK_ERROR_FEATURE_NOT_PRESENT };
+        let (address, operation, card) = match action {
+            PageAction::Reserve { at } => (at, VK_MEMORY_ALIAS_SPACE_BIT_RADV | VK_MEMORY_ALIAS_IDENTITY_BIT_RADV, false),
+            PageAction::Move { pool, card } => (pool, VK_MEMORY_ALIAS_PLACE_BIT_RADV, card),
+            PageAction::Release { pool } => (pool, VK_MEMORY_ALIAS_GIVE_BIT_RADV, false),
+            PageAction::Restore { pool, card } => (pool, VK_MEMORY_ALIAS_TAKE_BIT_RADV, card),
+        };
+        let mut out = std::ptr::null_mut();
+        let request = VkUmTagRADV {
+            offset,
+            size,
+            pAddress: address as *mut _,
+            aliasSize: 0,
+            protection: operation | if card { VK_MEMORY_ALIAS_CARD_BIT_RADV } else { 0 },
+            unmap: 0,
+            ppData: &raw mut out,
+        };
         let info = VkDebugUtilsObjectTagInfoEXT {
             sType: VK_STRUCTURE_TYPE_DEBUG_UTILS_OBJECT_TAG_INFO_EXT,
             pNext: std::ptr::null(),
@@ -251,12 +398,12 @@ impl Driver {
             objectHandle: memory,
             tagName: VK_UM_TAG_RADV,
             tagSize: size_of::<VkUmTagRADV>(),
-            pTag: std::ptr::from_ref(request).cast(),
+            pTag: (&raw const request).cast(),
         };
-        unsafe { (self.set_tag)(self.device, &info) }
+        unsafe { set_tag(self.device, &info) }
     }
 
-    fn bind(&self, batch: &[binds::Bind]) -> Result<(), (usize, VkResult)> {
+    fn bind(&self, batch: &[binds::Bind], stopped: Stopped<'_>) -> Result<(), (usize, VkResult)> {
         let entries: Vec<_> = batch.iter().map(|entry| {
             let mut out = VkUnifiedMemoryBindPENGVIN {
                 address: entry.at,
@@ -276,6 +423,24 @@ impl Driver {
             out
         }).collect();
         let mut failed = 0u32;
+        if let Some(queue) = self.control.queue {
+            let mut result = VK_ERROR_INITIALIZATION_FAILED;
+            stopped(&mut |lanes| {
+                let waits: Vec<_> = lanes.iter().map(|&(semaphore, value)| {
+                    VkUnifiedMemoryPointPENGVIN { semaphore, value }
+                }).collect();
+                let mut signal = VkUnifiedMemoryPointPENGVIN::default();
+                result = unsafe {
+                    queue(self.device, entries.len() as u32, entries.as_ptr(), waits.len() as u32,
+                          waits.as_ptr(), &mut signal, &mut failed)
+                };
+                if result == VK_SUCCESS && signal.value != 0 {
+                    self.semaphore.store(signal.semaphore, Ordering::Relaxed);
+                    self.completed_by.fetch_max(signal.value, Ordering::Release);
+                }
+            }).map_err(|e| (0, e))?;
+            return if result == VK_SUCCESS { Ok(()) } else { Err((failed as usize, result)) };
+        }
         let result = unsafe {
             (self.bind)(
                 self.device,
@@ -299,7 +464,8 @@ impl Driver {
             memory,
             handleType: VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
         };
-        unsafe { (self.memory_fd)(self.device, &info, fd) }
+        let Some(get) = self.memory_fd else { return VK_ERROR_FEATURE_NOT_PRESENT };
+        unsafe { get(self.device, &info, fd) }
     }
 }
 
@@ -310,7 +476,7 @@ struct Pool {
     grain: u64,
 }
 
-struct Ranges<T>(BTreeMap<u64, (u64, T)>);
+pub(super) struct Ranges<T>(pub(super) BTreeMap<u64, (u64, T)>);
 
 impl<T> Default for Ranges<T> {
     fn default() -> Self {
@@ -325,7 +491,7 @@ impl<T: Copy + Eq> Ranges<T> {
             .map(|(&from, &(to, shows))| (from, to, shows))
     }
 
-    fn over(&self, start: u64, end: u64) -> Vec<(u64, u64, T)> {
+    pub(super) fn over(&self, start: u64, end: u64) -> Vec<(u64, u64, T)> {
         let mut parts: Vec<_> = self.touching(start, end)
             .map(|(from, to, shows)| (from.max(start), to.min(end), shows))
             .collect();
@@ -333,7 +499,7 @@ impl<T: Copy + Eq> Ranges<T> {
         parts
     }
 
-    fn remove(&mut self, start: u64, end: u64) {
+    pub(super) fn remove(&mut self, start: u64, end: u64) {
         let over: Vec<_> = self.touching(start, end).map(|(from, _, _)| from).collect();
         for from in over {
             let Some((to, shows)) = self.0.remove(&from) else {
@@ -353,7 +519,7 @@ impl<T: Copy + Eq> Ranges<T> {
         self.0.insert(start, (end, shows));
     }
 
-    fn insert_coalesced(&mut self, mut start: u64, mut end: u64, shows: T) {
+    pub(super) fn insert_coalesced(&mut self, mut start: u64, mut end: u64, shows: T) {
         self.remove(start, end);
         if let Some((&prev_from, &(prev_to, prev_shows))) = self.0.range(..start).next_back()
             && prev_to == start
@@ -1122,17 +1288,11 @@ fn inside(at: u64, len: u64, span: u64) -> bool {
     len != 0 && aligned(at | len) && end.is_some_and(|end| end <= span)
 }
 
-/// Only the title's space declaration is the arena's to answer: it spans everything, so the space need only be inside it.
-fn answer(span: u64, request: &VkUmTagRADV) -> VkResult {
-    let space = VK_MEMORY_ALIAS_SPACE_BIT_RADV | VK_MEMORY_ALIAS_IDENTITY_BIT_RADV;
-    let flags = request.protection;
-    if request.unmap != 0 || flags & VK_MEMORY_ALIAS_SPACE_BIT_RADV == 0 || flags & !space != 0 {
-        return VK_ERROR_FEATURE_NOT_PRESENT;
-    }
-    if inside(request.pAddress as u64, request.size, span) {
-        VK_SUCCESS
-    } else {
-        VK_ERROR_MEMORY_MAP_FAILED
+fn answer(span: u64, action: PageAction, size: u64) -> VkResult {
+    match action {
+        PageAction::Reserve { at } if inside(at, size, span) => VK_SUCCESS,
+        PageAction::Reserve { .. } => VK_ERROR_MEMORY_MAP_FAILED,
+        _ => VK_ERROR_FEATURE_NOT_PRESENT,
     }
 }
 
@@ -1339,15 +1499,8 @@ mod tests {
     use super::super::arena::{Bind, IDLE, SPAN};
     use super::*;
     use std::cell::{Cell, RefCell};
-    use std::ffi::c_void;
     use std::time::Duration;
 
-    const TAKE: u32 = 0x0020_0000;
-    const GIVE: u32 = 0x0040_0000;
-    const PLACE: u32 = 0x0080_0000;
-    const PAGED: u32 = VK_MEMORY_ALIAS_POOL_BIT_RADV;
-    const ON_CARD: u32 = VK_MEMORY_ALIAS_CARD_BIT_RADV;
-    const SPACE: u32 = VK_MEMORY_ALIAS_SPACE_BIT_RADV | VK_MEMORY_ALIAS_IDENTITY_BIT_RADV;
     const NOW: u32 = VK_UNIFIED_MEMORY_EFFECT_NOW_PENGVIN;
     const GRAIN: u64 = 2 << 20;
     const TITLE: u64 = 0x12_3456_0000;
@@ -1492,26 +1645,10 @@ mod tests {
             Some(door_tag),
             Some(door_bind),
             Some(driver_pages()),
+            None,
             Some(door_fd),
         );
         Provider::Driver(driver.expect("every entry point"))
-    }
-
-    fn tag(
-        (offset, size, address, alias_size): (u64, u64, u64, u64),
-        protection: u32,
-        unmap: bool,
-        out: *mut *mut c_void,
-    ) -> VkUmTagRADV {
-        VkUmTagRADV {
-            offset,
-            size,
-            pAddress: address as *mut c_void,
-            aliasSize: alias_size,
-            protection,
-            unmap: u32::from(unmap),
-            ppData: out,
-        }
     }
 
     fn pool(ram: &mut Shown, grain: u64, bytes: u64) -> u64 {
@@ -1552,13 +1689,10 @@ mod tests {
     #[test]
     fn the_driver_is_sent_the_request_as_um_built_it() {
         let provider = driver((FAILED, 0));
-        let mut out: *mut c_void = std::ptr::null_mut();
-        let request = tag((0x1000, 0x2000, TITLE, 0x7000), 3, false, &mut out);
-        let result = unsafe { provider.request(0xfeed, &request) };
-        assert_eq!(result, FAILED);
-        assert_eq!(out as u64, TITLE);
+        let action = PageAction::Move { pool: TITLE, card: true };
+        assert_eq!(provider.change(0xfeed, action, 0x1000, 0x2000), FAILED);
         let head = [1_000_128_001, 0, 8, 0xfeed, 0x7261_6476_756d_0001];
-        let body = [0x1000, 0x2000, TITLE, 0x7000, 3 << 32];
+        let body = [0x1000, 0x2000, TITLE, 0, 0x0280_0000 << 32];
         assert_eq!(called(), [Called::Tag(DEVICE, head, 48, body)]);
         assert_eq!(provider.title_memory(), TitleMemory::Identity);
         assert!(provider.arena().is_none());
@@ -1647,12 +1781,7 @@ mod tests {
 
     #[test]
     fn the_titles_space_is_declared_when_the_arena_holds_it() {
-        let declare = |span, at, len| {
-            answer(
-                span,
-                &tag((0, len, at, 0), SPACE, false, std::ptr::null_mut()),
-            )
-        };
+        let declare = |span, at, len| answer(span, PageAction::Reserve { at }, len);
         assert_eq!(declare(SPAN, 4 << 20, SPAN - (4 << 20)), VK_SUCCESS);
         assert_eq!(declare(SPAN, 4 << 20, SPAN), FAILED);
         assert_eq!(declare(SPAN, (4 << 20) + 1, PAGE), FAILED);
@@ -1662,27 +1791,14 @@ mod tests {
     }
 
     #[test]
-    fn the_tag_carries_nothing_else_to_the_arena() {
-        let absent = VK_ERROR_FEATURE_NOT_PRESENT;
-        let ask =
-            |request, flags, unmap| answer(SPAN, &tag(request, flags, unmap, std::ptr::null_mut()));
-        let bvh64 = VK_MEMORY_ALIAS_BVH64_BIT_RADV;
-        let raw_info = VK_MEMORY_ALIAS_RAW_INFO_BIT_RADV;
-        for flags in [GIVE, TAKE, TAKE | ON_CARD, raw_info, bvh64, PLACE] {
-            for with in [flags, flags | 3, flags | SPACE] {
-                assert_eq!(ask((0, PAGE, TITLE, 1), with, false), absent, "{with:#x}");
-            }
+    fn a_mirrored_arena_refuses_page_placement() {
+        for action in [
+            PageAction::Move { pool: 1, card: true },
+            PageAction::Release { pool: 1 },
+            PageAction::Restore { pool: 1, card: false },
+        ] {
+            assert_eq!(answer(SPAN, action, GRAIN), VK_ERROR_FEATURE_NOT_PRESENT);
         }
-        assert_eq!(ask((GRAIN, 2 * GRAIN, 0, 0), PAGED, false), absent);
-        assert_eq!(
-            ask((GRAIN, 2 * GRAIN, 0, 0), PAGED | ON_CARD, false),
-            absent
-        );
-        assert_eq!(ask((0, 0, 1, 0), PAGED, true), absent);
-        assert_eq!(ask((0, PAGE, TITLE, 1), 3, false), absent);
-        assert_eq!(ask((0, PAGE, TITLE, 1), 0, false), absent);
-        assert_eq!(ask((0, 0, TITLE, PAGE), 0, true), absent);
-        assert_eq!(ask((0, PAGE, TITLE, 0), SPACE, true), absent);
     }
 
     #[test]
@@ -1828,7 +1944,7 @@ mod tests {
             fd: ram.pools[&pool].fd.as_raw_fd(),
             card: false,
         };
-        let store = mem::store(crate::um::pool_pages(from, 2 * GRAIN, &pages))
+        let store = mem::store(crate::um::pool_pages(from, 2 * GRAIN, GRAIN, &pages))
             .expect("the table takes the pool");
         let at = mem::reserve(
             Place::Anywhere,

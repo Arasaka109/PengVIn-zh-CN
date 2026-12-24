@@ -1295,8 +1295,8 @@ extern "win64" fn client_get_service(
     let core = Arc::clone(core);
     let service: *mut c_void = if iid == IID_IAUDIO_RENDER_CLIENT {
         IAudioRenderClient::publish(core).cast()
-    } else if IAudioClockVtbl::IDS.contains(&iid) {
-        IAudioClock::publish(core).cast()
+    } else if iid == IID_IAUDIO_CLOCK || iid == IID_IAUDIO_CLOCK2 {
+        IAudioClock::publish_for(core, iid)
     } else if iid == IID_ISIMPLE_AUDIO_VOLUME {
         ISimpleAudioVolume::publish(core).cast()
     } else {
@@ -1531,19 +1531,167 @@ extern "win64" fn render_release_buffer(
     })
 }
 
-interface! {
-    IAudioClock: IAudioClockVtbl = AUDIO_CLOCK_VTBL
-        (Arc<AudioClientCore>; IID_IAUDIO_CLOCK, IID_IAUDIO_CLOCK2) {
-        GetFrequency(*mut u64) -> HRESULT = clock_get_frequency;
-        GetPosition(*mut u64, *mut u64) -> HRESULT = clock_get_position;
-        GetCharacteristics(*mut u32) -> HRESULT = clock_get_characteristics;
+#[repr(C)]
+pub struct IAudioClockVtbl {
+    pub QueryInterface:
+        extern "win64" fn(*mut IAudioClock, *const Guid, *mut *mut c_void) -> HRESULT,
+    pub AddRef: extern "win64" fn(*mut IAudioClock) -> u32,
+    pub Release: extern "win64" fn(*mut IAudioClock) -> u32,
+    pub GetFrequency: extern "win64" fn(*mut IAudioClock, *mut u64) -> HRESULT,
+    pub GetPosition: extern "win64" fn(*mut IAudioClock, *mut u64, *mut u64) -> HRESULT,
+    pub GetCharacteristics: extern "win64" fn(*mut IAudioClock, *mut u32) -> HRESULT,
+}
+
+#[repr(C)]
+pub struct IAudioClock2Vtbl {
+    pub QueryInterface:
+        extern "win64" fn(*mut IAudioClock2, *const Guid, *mut *mut c_void) -> HRESULT,
+    pub AddRef: extern "win64" fn(*mut IAudioClock2) -> u32,
+    pub Release: extern "win64" fn(*mut IAudioClock2) -> u32,
+    pub GetDevicePosition: extern "win64" fn(*mut IAudioClock2, *mut u64, *mut u64) -> HRESULT,
+}
+
+#[repr(C)]
+pub struct IAudioClock2 {
+    pub vtable: &'static IAudioClock2Vtbl,
+}
+
+#[repr(C)]
+pub struct IAudioClock {
+    pub vtable: &'static IAudioClockVtbl,
+    pub clock2: IAudioClock2,
+    refs: AtomicU32,
+    inner: Arc<AudioClientCore>,
+}
+
+static AUDIO_CLOCK_VTBL: IAudioClockVtbl = IAudioClockVtbl {
+    QueryInterface: clock_query_interface,
+    AddRef: clock_add_ref,
+    Release: clock_release,
+    GetFrequency: clock_get_frequency,
+    GetPosition: clock_get_position,
+    GetCharacteristics: clock_get_characteristics,
+};
+
+static AUDIO_CLOCK2_VTBL: IAudioClock2Vtbl = IAudioClock2Vtbl {
+    QueryInterface: clock2_query_interface,
+    AddRef: clock2_add_ref,
+    Release: clock2_release,
+    GetDevicePosition: clock2_get_device_position,
+};
+
+impl IAudioClock {
+    fn publish_for(inner: Arc<AudioClientCore>, iid: Guid) -> *mut c_void {
+        let obj = Box::into_raw(Box::new(Self {
+            vtable: &AUDIO_CLOCK_VTBL,
+            clock2: IAudioClock2 {
+                vtable: &AUDIO_CLOCK2_VTBL,
+            },
+            refs: AtomicU32::new(1),
+            inner,
+        }));
+        if iid == IID_IAUDIO_CLOCK2 {
+            // SAFETY: `obj` was just allocated as a live `IAudioClock`.
+            unsafe { clock2_from_clock(obj) }.cast()
+        } else {
+            obj.cast()
+        }
     }
 }
 
+#[inline]
+unsafe fn clock2_from_clock(this: *mut IAudioClock) -> *mut IAudioClock2 {
+    // SAFETY: `clock2` is a field of `IAudioClock`; byte offset preserves allocation provenance.
+    unsafe {
+        this.cast::<u8>()
+            .add(std::mem::offset_of!(IAudioClock, clock2))
+            .cast()
+    }
+}
+
+#[inline]
+unsafe fn clock_from_clock2(this: *mut IAudioClock2) -> *mut IAudioClock {
+    // SAFETY: `this` points to the embedded `clock2` subobject of a live `IAudioClock`.
+    unsafe {
+        this.cast::<u8>()
+            .sub(std::mem::offset_of!(IAudioClock, clock2))
+            .cast()
+    }
+}
+
+extern "win64" fn clock_query_interface(
+    this: *mut IAudioClock,
+    riid: *const Guid,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
+    if !cleared(ppv) {
+        return E_POINTER;
+    }
+    let Some(iid) = title_in(riid) else {
+        return E_POINTER;
+    };
+    if iid == IID_IUNKNOWN || iid == IID_IAUDIO_CLOCK {
+        clock_add_ref(this);
+        title_out(ppv, this.cast())
+    } else if iid == IID_IAUDIO_CLOCK2 {
+        clock_add_ref(this);
+        // SAFETY: `this` is a live `IAudioClock`.
+        title_out(ppv, unsafe { clock2_from_clock(this) }.cast())
+    } else {
+        refused("IAudioClock::QueryInterface", &iid);
+        E_NOINTERFACE
+    }
+}
+
+extern "win64" fn clock_add_ref(this: *mut IAudioClock) -> u32 {
+    unsafe { &*this }.refs.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+extern "win64" fn clock_release(this: *mut IAudioClock) -> u32 {
+    let prev = unsafe { &*this }.refs.fetch_sub(1, Ordering::AcqRel);
+    if prev == 1 {
+        drop(unsafe { Box::from_raw(this) });
+    }
+    prev - 1
+}
+
+extern "win64" fn clock2_query_interface(
+    this: *mut IAudioClock2,
+    riid: *const Guid,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
+    clock_query_interface(unsafe { clock_from_clock2(this) }, riid, ppv)
+}
+
+extern "win64" fn clock2_add_ref(this: *mut IAudioClock2) -> u32 {
+    clock_add_ref(unsafe { clock_from_clock2(this) })
+}
+
+extern "win64" fn clock2_release(this: *mut IAudioClock2) -> u32 {
+    clock_release(unsafe { clock_from_clock2(this) })
+}
+
+extern "win64" fn clock2_get_device_position(
+    this: *mut IAudioClock2,
+    pu64_device_position: *mut u64,
+    pu64_qpc_position: *mut u64,
+) -> HRESULT {
+    clock_get_position(
+        unsafe { clock_from_clock2(this) },
+        pu64_device_position,
+        pu64_qpc_position,
+    )
+}
+
 extern "win64" fn clock_get_frequency(this: *mut IAudioClock, pu64_frequency: *mut u64) -> HRESULT {
-    answer(this, pu64_frequency, |stream| {
-        u64::from(stream.sink.spec().sample_rate)
-    })
+    if pu64_frequency.is_null() {
+        return E_POINTER;
+    }
+    lock(&unsafe { &*this }.inner.stream)
+        .as_ref()
+        .map_or(AUDCLNT_E_NOT_INITIALIZED, |stream| {
+            title_out(pu64_frequency, u64::from(stream.sink.spec().sample_rate))
+        })
 }
 
 extern "win64" fn clock_get_position(
@@ -1551,13 +1699,18 @@ extern "win64" fn clock_get_position(
     pu64_position: *mut u64,
     pu64_qpc_position: *mut u64,
 ) -> HRESULT {
-    answer(this, pu64_position, |stream| {
-        let played = stream.sink.stats().frames_played;
-        if !pu64_qpc_position.is_null() {
-            title_out(pu64_qpc_position, monotonic_qpc_100ns());
-        }
-        played
-    })
+    if pu64_position.is_null() {
+        return E_POINTER;
+    }
+    lock(&unsafe { &*this }.inner.stream)
+        .as_ref()
+        .map_or(AUDCLNT_E_NOT_INITIALIZED, |stream| {
+            let played = stream.sink.stats().frames_played;
+            if !pu64_qpc_position.is_null() {
+                title_out(pu64_qpc_position, monotonic_qpc_100ns());
+            }
+            title_out(pu64_position, played)
+        })
 }
 
 extern "win64" fn clock_get_characteristics(
@@ -2299,6 +2452,107 @@ mod tests {
         unsafe {
             let op = op_raw.cast::<IActivateAudioInterfaceAsyncOperation>();
             assert_eq!(((*op).vtable.Release)(op), 0);
+        }
+    }
+
+    #[test]
+    fn audio_clock2_vtable_slot3_and_cross_qi_identity() {
+        let (enumerator, dev, client) = activate_null_client();
+        unsafe {
+            let vtbl = (*client).vtable;
+
+            let mut fmt_ptr = ptr::null_mut();
+            assert_eq!((vtbl.GetMixFormat)(client, &mut fmt_ptr), S_OK);
+            assert_eq!(
+                (vtbl.Initialize)(
+                    client,
+                    AUDCLNT_SHAREMODE_SHARED,
+                    0,
+                    200_000,
+                    0,
+                    fmt_ptr,
+                    ptr::null(),
+                ),
+                S_OK
+            );
+            libc::free(fmt_ptr.cast());
+
+            // Obtain IAudioClock2 directly via GetService.
+            let mut clock2_raw = ptr::null_mut();
+            assert_eq!(
+                (vtbl.GetService)(client, &IID_IAUDIO_CLOCK2, &mut clock2_raw),
+                S_OK
+            );
+            assert!(!clock2_raw.is_null());
+            let clock2 = clock2_raw.cast::<IAudioClock2>();
+
+            // Vtable slot 3 must be GetDevicePosition(DevicePosition, QPCPosition), writing both.
+            let mut dev_pos = u64::MAX;
+            let mut qpc = 0u64;
+            assert_eq!(
+                ((*clock2).vtable.GetDevicePosition)(clock2, &mut dev_pos, &mut qpc),
+                S_OK
+            );
+            assert_eq!(dev_pos, 0);
+            assert!(qpc > 0, "GetDevicePosition must populate QPCPosition");
+
+            // Optional QPCPosition = NULL succeeds; DevicePosition = NULL returns E_POINTER.
+            assert_eq!(
+                ((*clock2).vtable.GetDevicePosition)(clock2, &mut dev_pos, ptr::null_mut()),
+                S_OK
+            );
+            assert_eq!(
+                ((*clock2).vtable.GetDevicePosition)(clock2, ptr::null_mut(), &mut qpc),
+                E_POINTER
+            );
+
+            // Cross-QI to IAudioClock and verify GetFrequency returns sample_rate (distinct from GetDevicePosition).
+            let mut clock1_raw = ptr::null_mut();
+            assert_eq!(
+                ((*clock2).vtable.QueryInterface)(clock2, &IID_IAUDIO_CLOCK, &mut clock1_raw),
+                S_OK
+            );
+            assert_ne!(
+                clock1_raw, clock2_raw,
+                "IAudioClock and IAudioClock2 need distinct vtables"
+            );
+            let clock1 = clock1_raw.cast::<IAudioClock>();
+            let mut freq = 0u64;
+            assert_eq!(((*clock1).vtable.GetFrequency)(clock1, &mut freq), S_OK);
+            assert_eq!(freq, 48_000);
+
+            // Cross-QI back from IAudioClock to IAudioClock2 returns the same IAudioClock2 pointer.
+            let mut clock2_again = ptr::null_mut();
+            assert_eq!(
+                ((*clock1).vtable.QueryInterface)(clock1, &IID_IAUDIO_CLOCK2, &mut clock2_again),
+                S_OK
+            );
+            assert_eq!(clock2_again, clock2_raw);
+
+            // COM identity: QueryInterface(IID_IUnknown) matches on both interfaces.
+            let mut unk_from_1 = ptr::null_mut();
+            let mut unk_from_2 = ptr::null_mut();
+            assert_eq!(
+                ((*clock1).vtable.QueryInterface)(clock1, &IID_IUNKNOWN, &mut unk_from_1),
+                S_OK
+            );
+            assert_eq!(
+                ((*clock2).vtable.QueryInterface)(clock2, &IID_IUNKNOWN, &mut unk_from_2),
+                S_OK
+            );
+            assert_eq!(unk_from_1, unk_from_2);
+            assert_eq!(unk_from_1, clock1_raw);
+
+            // Release all 5 references (ending on IAudioClock2 to test subobject-adjusted Release).
+            assert_eq!(((*clock1).vtable.Release)(unk_from_1.cast()), 4);
+            assert_eq!(((*clock1).vtable.Release)(unk_from_2.cast()), 3);
+            assert_eq!(((*clock1).vtable.Release)(clock1), 2);
+            assert_eq!(((*clock2).vtable.Release)(clock2_again.cast()), 1);
+            assert_eq!(((*clock2).vtable.Release)(clock2), 0);
+
+            assert_eq!((vtbl.Release)(client), 0);
+            assert_eq!(((*dev).vtable.Release)(dev), 0);
+            assert_eq!(((*enumerator).vtable.Release)(enumerator), 0);
         }
     }
 }

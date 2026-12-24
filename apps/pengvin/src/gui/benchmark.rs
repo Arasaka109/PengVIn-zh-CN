@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use pengvin_core::paths;
+use pengvin_gui::locale::en;
 use serde::Deserialize;
 
 use super::details;
@@ -22,7 +23,7 @@ pub(super) fn folder() -> PathBuf {
 }
 
 /// Whether `name` is a run ID: 32 lowercase hex digits, optionally `-<index>` for an in-game run.
-fn run_id_shaped(name: &str) -> bool {
+pub(super) fn run_id_shaped(name: &str) -> bool {
     let (session, index) = match name.split_once('-') {
         Some((session, index)) => (session, Some(index)),
         None => (name, None),
@@ -70,6 +71,74 @@ pub(super) fn exports(dir: &Path) -> Vec<Export> {
 /// The export file Export saves for `run_id`.
 pub(super) fn export_path(dir: &Path, run_id: &str) -> PathBuf {
     dir.join(pengvin_core::measurement::benchmark::export_name(run_id))
+}
+
+/// Deletes the export of `run_id` from `dir`, any saved name for it, and its recorded frames
+/// folder (`<dir>/frames/<run_id>`). Only a run-ID name referring to a regular export file in
+/// `dir` is accepted, and symlinks are refused so nothing outside the run's own files can be
+/// removed through it.
+pub(super) fn delete_export(dir: &Path, run_id: &str) -> Result<(), String> {
+    if !run_id_shaped(run_id) {
+        return Err("not a benchmark run".into());
+    }
+    let path = export_path(dir, run_id);
+    let meta = std::fs::symlink_metadata(&path).map_err(|error| error.to_string())?;
+    if !meta.file_type().is_file() {
+        return Err("not a benchmark run export".into());
+    }
+    std::fs::remove_file(&path).map_err(|error| error.to_string())?;
+    if let Err(error) = forget_name(dir, run_id) {
+        tracing::warn!(%error, run_id, "deleted benchmark run export, but kept its entry in run-names.json");
+    }
+    delete_frames(dir, run_id)
+}
+
+/// Removes `<dir>/frames/<run_id>` when it is a real directory. Missing folders are ignored;
+/// symlinks (either `frames` itself or `<run_id>`) and other non-directories are refused.
+fn delete_frames(dir: &Path, run_id: &str) -> Result<(), String> {
+    let frames_root = dir.join("frames");
+    match std::fs::symlink_metadata(&frames_root) {
+        Ok(meta) if meta.file_type().is_dir() => {}
+        Ok(_) => return Err("recorded frames: not a directory".into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(format!("recorded frames: {error}")),
+    }
+    let frames_dir = frames_root.join(run_id);
+    match std::fs::symlink_metadata(&frames_dir) {
+        Ok(meta) if meta.file_type().is_dir() => std::fs::remove_dir_all(&frames_dir)
+            .map_err(|error| format!("recorded frames: {error}")),
+        Ok(_) => Err("recorded frames: not a directory".into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("recorded frames: {error}")),
+    }
+}
+
+/// Drops `run_id` from `run-names.json` if the file exists and carries a name for it.
+/// A missing file is not created; an unreadable file is left as it is.
+fn forget_name(dir: &Path, run_id: &str) -> Result<(), String> {
+    let file = names_file(dir);
+    if !file.exists() {
+        return Ok(());
+    }
+    let failed = |error: &dyn std::fmt::Display| format!("run-names.json: {error}");
+    let lock = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join(".run-names.lock"))
+        .map_err(|error| failed(&error))?;
+    lock.lock().map_err(|error| failed(&error))?;
+    let mut names = read_names(&file)?;
+    if names.remove(run_id).is_none() {
+        return Ok(());
+    }
+    let mut temporary = tempfile::NamedTempFile::new_in(dir).map_err(|error| failed(&error))?;
+    let json = serde_json::to_string_pretty(&names).map_err(|error| failed(&error))?;
+    writeln!(temporary, "{json}").map_err(|error| failed(&error))?;
+    temporary
+        .persist(&file)
+        .map_err(|error| failed(&error.error))?;
+    Ok(())
 }
 
 /// The names the player gave runs, by run ID.
@@ -184,7 +253,8 @@ pub(super) fn summary(rows: &[Row]) -> Option<((f64, Option<f64>, &str, String),
     let latest = rows.iter().find(|row| !row.instrumented && row.fps.is_some())?;
     let same = |row: &&Row| !row.instrumented && row.output == latest.output && row.preset == latest.preset;
     let best = rows.iter().filter(same).filter_map(|row| Some((row.fps?, row.when.as_str()))).max_by(|a, b| a.0.total_cmp(&b.0))?;
-    let setup = [latest.output.as_str(), latest.preset.as_str()].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ");
+    let preset = details::upscaler(&latest.preset);
+    let setup = [latest.output.as_str(), preset.as_str()].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ");
     Some(((latest.fps?, latest.low, latest.when.as_str(), setup), best))
 }
 
@@ -320,7 +390,7 @@ pub(super) fn history(dir: &Path) -> Vec<Row> {
                 .is_some_and(|setting| setting.value == "set");
             let p = header.evidence.provenance;
             if let Some([w, h]) = p.output_extent_px { row.output = format!("{w} × {h}"); }
-            if let Some(upscaler) = &p.upscaler { row.preset = details::upscaler(upscaler); }
+            if let Some(upscaler) = &p.upscaler { row.preset = upscaler.clone(); }
             let measured = header.statistics.as_ref().map(details::measurements_from_summary)
                 .or_else(|| details::read(&path).ok().map(|report| report.measurements));
             if let Some(measured) = measured {
@@ -337,7 +407,7 @@ pub(super) fn history(dir: &Path) -> Vec<Row> {
                 row.baseline = format!("{when}: {base:.1} FPS");
             }
         } else {
-            row.problem = "Unreadable report".into();
+            row.problem = en("Unreadable report").into();
         }
         rows.push(row);
     }
@@ -350,7 +420,8 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     use super::{
-        NAME_LIMIT, Names, clean_name, copy_export, export_path, exports, history, name_run, names,
+        NAME_LIMIT, Names, clean_name, copy_export, delete_export, export_path, exports, history,
+        name_run, names,
     };
 
     const CLI_RUN: &str = "0123456789abcdef0123456789abcdef";
@@ -618,5 +689,151 @@ mod tests {
             }
         });
         assert_eq!(names(dir.path()).len(), ids.len());
+    }
+
+    #[test]
+    fn delete_export_removes_only_the_chosen_run_and_its_saved_name() {
+        let dir = tempfile::tempdir().unwrap();
+        for id in [CLI_RUN, GAME_RUN] {
+            std::fs::write(export_path(dir.path(), id), export_body(id)).unwrap();
+            let frames = dir.path().join("frames").join(id);
+            std::fs::create_dir_all(&frames).unwrap();
+            std::fs::write(frames.join("frame.pvwork"), "work").unwrap();
+        }
+        std::fs::write(dir.path().join("notes.json"), "{}").unwrap();
+        name_run(dir.path(), CLI_RUN, "keep me").unwrap();
+        name_run(dir.path(), GAME_RUN, "drop me").unwrap();
+
+        delete_export(dir.path(), GAME_RUN).unwrap();
+        let left: Vec<String> = exports(dir.path())
+            .into_iter()
+            .map(|export| export.run_id)
+            .collect();
+        assert_eq!(left, [CLI_RUN]);
+        assert!(dir.path().join("notes.json").exists());
+        assert!(
+            !dir.path().join("frames").join(GAME_RUN).exists(),
+            "deleting a run removes its recorded frames folder"
+        );
+        assert!(
+            dir.path()
+                .join("frames")
+                .join(CLI_RUN)
+                .join("frame.pvwork")
+                .exists(),
+            "other runs' recorded frames folders stay intact"
+        );
+        assert_eq!(
+            names(dir.path()),
+            Names::from([(CLI_RUN.into(), "keep me".into())]),
+            "deleting a run drops its saved name and keeps others"
+        );
+
+        assert!(
+            delete_export(dir.path(), GAME_RUN).is_err(),
+            "deleting a run already gone fails"
+        );
+        for bad in [
+            "",
+            "notes",
+            "../notes",
+            "run-names",
+            "0123456789ABCDEF0123456789abcdef",
+            "0123456789abcdef0123456789abcdef-0",
+            "0123456789abcdef0123456789abcdef-02",
+            "0123456789abcdef0123456789abcdef/sub",
+        ] {
+            assert!(delete_export(dir.path(), bad).is_err(), "case {bad:?}");
+        }
+        assert!(dir.path().join("notes.json").exists());
+        assert!(export_path(dir.path(), CLI_RUN).exists());
+        assert!(
+            dir.path()
+                .join("frames")
+                .join(CLI_RUN)
+                .join("frame.pvwork")
+                .exists()
+        );
+    }
+
+    #[test]
+    fn delete_export_refuses_symlinks_and_directories_and_preserves_unreadable_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("target.json");
+        std::fs::write(&outside, "keep").unwrap();
+        std::os::unix::fs::symlink(&outside, export_path(dir.path(), CLI_RUN)).unwrap();
+        assert!(
+            delete_export(dir.path(), CLI_RUN).is_err(),
+            "symlinks are not listed exports and must not be removed"
+        );
+        assert!(outside.exists());
+        assert!(std::fs::symlink_metadata(export_path(dir.path(), CLI_RUN)).is_ok());
+
+        std::fs::create_dir(export_path(dir.path(), GAME_RUN)).unwrap();
+        assert!(
+            delete_export(dir.path(), GAME_RUN).is_err(),
+            "directories must not be removed"
+        );
+        assert!(export_path(dir.path(), GAME_RUN).is_dir());
+
+        let unnamed = "fedcba9876543210fedcba9876543210";
+        std::fs::write(export_path(dir.path(), unnamed), export_body(unnamed)).unwrap();
+        delete_export(dir.path(), unnamed).unwrap();
+        assert!(!export_path(dir.path(), unnamed).exists());
+        assert!(
+            !dir.path().join("run-names.json").exists(),
+            "deleting an unnamed run does not create run-names.json"
+        );
+
+        let corrupt = dir.path().join("run-names.json");
+        std::fs::write(&corrupt, "not json").unwrap();
+        std::fs::write(export_path(dir.path(), unnamed), export_body(unnamed)).unwrap();
+        delete_export(dir.path(), unnamed).unwrap();
+        assert!(!export_path(dir.path(), unnamed).exists());
+        assert_eq!(
+            std::fs::read_to_string(&corrupt).unwrap(),
+            "not json",
+            "an unreadable run-names.json is left untouched"
+        );
+
+        // A symlinked frames/<run_id> folder must not be followed or deleted, and reports an error.
+        let outside_frames = tempfile::tempdir().unwrap();
+        std::fs::write(outside_frames.path().join("keep.pvwork"), "keep").unwrap();
+        std::fs::create_dir_all(dir.path().join("frames")).unwrap();
+        let linked_frames = dir.path().join("frames").join(unnamed);
+        std::os::unix::fs::symlink(outside_frames.path(), &linked_frames).unwrap();
+        std::fs::write(export_path(dir.path(), unnamed), export_body(unnamed)).unwrap();
+        assert!(
+            delete_export(dir.path(), unnamed).is_err(),
+            "a symlinked frames folder must be refused and reported"
+        );
+        assert!(
+            outside_frames.path().join("keep.pvwork").exists(),
+            "symlink target must not be touched"
+        );
+        assert!(
+            std::fs::symlink_metadata(&linked_frames).is_ok(),
+            "the symlink itself must not be removed"
+        );
+
+        // A symlinked frames root must likewise be refused without traversing into its target.
+        let dir2 = tempfile::tempdir().unwrap();
+        let outside_root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(outside_root.path().join(unnamed)).unwrap();
+        std::fs::write(outside_root.path().join(unnamed).join("keep.pvwork"), "keep").unwrap();
+        std::os::unix::fs::symlink(outside_root.path(), dir2.path().join("frames")).unwrap();
+        std::fs::write(export_path(dir2.path(), unnamed), export_body(unnamed)).unwrap();
+        assert!(
+            delete_export(dir2.path(), unnamed).is_err(),
+            "a symlinked frames root must be refused"
+        );
+        assert!(
+            outside_root
+                .path()
+                .join(unnamed)
+                .join("keep.pvwork")
+                .exists(),
+            "target under a symlinked frames root must not be touched"
+        );
     }
 }

@@ -233,13 +233,7 @@ pub(crate) fn planes<'a>(
     if STATE.load(Ordering::Relaxed) == CLOSED {
         return Vec::new();
     }
-    let whole = |image: &'a NativeImage| Plane {
-        image,
-        space: Space::Srgb,
-        source: None,
-        placement: None,
-        key: None,
-    };
+    let whole = |image: &'a NativeImage| Plane::ui(image, Space::Srgb);
     let frame = ui.map(|p| p.image);
     let [tw, th] = frame.map_or([1920, 1080], |f| [f.desc.width, f.desc.height]);
     let (fw, fh) = canvas([tw, th]);
@@ -321,8 +315,7 @@ pub(crate) fn planes<'a>(
                 out.push(Plane {
                     key: Some([r, g, b, KEY_TOLERANCE]),
                     placement: Some([inset, 0.0, 1.0 - inset, 1.0]),
-                    space: ui.space,
-                    ..whole(ui.image)
+                    ..Plane::ui(ui.image, ui.space)
                 })
             }
             _ => {}
@@ -333,6 +326,8 @@ pub(crate) fn planes<'a>(
 
 /// Reads the title's UI plane back (as sRGB, whatever its space) for the prompts and the next screen.
 pub(crate) fn probe(ui: Plane<'_>, waits: &[(VkSemaphore, u64)]) {
+    // The probe sees the same unfiltered colours as the keyed prompt above.
+    let ui = Plane::ui(ui.image, ui.space);
     let frame = ui.image;
     let state = STATE.load(Ordering::Relaxed);
     if !matches!(state, BOOT | ARMED | CLOSING)

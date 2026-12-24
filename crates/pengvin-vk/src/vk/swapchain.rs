@@ -12,6 +12,7 @@ use super::compose::{Composer, Output, Overlays, PerfHud, Plane};
 use super::context::VkContext;
 use super::ffi::*;
 use super::hdr_surface::hdr10_format;
+use super::in_order::{self, Lead};
 use crate::vk::image::NativeImage;
 use pengvin_win32::window::NativeWindow;
 
@@ -298,9 +299,11 @@ struct FrameSlot {
     cmd: VkCommandBuffer,
     acquired: VkSemaphore,
     fence: Fence<'static>,
+    let_go: Option<Fence<'static>>,
     query: Option<Arc<CompositionQuery>>,
     pending: Option<Vec<Arc<NativeImage>>>,
     depth: Option<Arc<super::compose::Grid>>,
+    motion: Option<Arc<super::dlssg::OwnImage>>,
 }
 
 impl FrameSlot {
@@ -308,11 +311,17 @@ impl FrameSlot {
         Ok(Self {
             cmd,
             fence: ctx.fence()?,
+            let_go: None,
             acquired: ctx.create_binary_semaphore()?,
             query: None,
             pending: None,
             depth: None,
+            motion: None,
         })
+    }
+
+    fn is_free(&self) -> Result<bool, VkError> {
+        Ok(self.pending.is_none() || self.fence.ctx.wait_fence_for(self.fence.raw, 0)?)
     }
 
     fn reuse(&mut self) -> Result<bool, VkError> {
@@ -329,6 +338,7 @@ impl FrameSlot {
             crate::light::Counter::Fence.since(wait);
             self.pending = None;
             self.depth = None;
+            self.motion = None;
         }
         Ok(true)
     }
@@ -447,7 +457,7 @@ impl Chain {
             sType: VK_STRUCTURE_TYPE_SWAPCHAIN_IMAGES_LISTED_BY_USE_PENGVIN,
             pNext: ci.pNext,
         };
-        if ctx.driver_id == VK_DRIVER_ID_MESA_RADV {
+        if super::host::driver_lists_swapchain_images_by_use(ctx.driver_id) {
             ci.pNext = (&raw const order).cast();
         }
         let raw = VkError::output("vkCreateSwapchainKHR", |out| unsafe {
@@ -475,6 +485,11 @@ impl Chain {
                 None => (self.ctx.dev.acquire_next_image_khr.unwrap())(self.ctx.device, self.raw, timeout, ready, VK_NULL_HANDLE, index),
             }
         }
+    }
+
+    fn acquire_free(&self, ready: VkSemaphore, let_go: VkFence, index: &mut u32) -> VkResult {
+        let _presenting = super::shown::presenting();
+        unsafe { (self.ctx.dev.acquire_next_image_khr.unwrap())(self.ctx.device, self.raw, 0, ready, let_go, index) }
     }
 }
 
@@ -852,7 +867,9 @@ impl SwapchainPresenter {
             || self.format.colorSpace != chosen_format.colorSpace;
         let next_composer = (format_changed || self.active.is_none())
             .then(|| Composer::new(self.ctx, chosen_format.format, self.output)).transpose()?;
-        let dedicated_present_family = (self.dlssg.is_some() && !stands)
+        // Use the same decision for image sharing and the pacing thread's queue.
+        let prefer_dedicated = self.dlssg.as_ref().is_some_and(|g| g.prefers_dedicated_present());
+        let supported_present_family = (prefer_dedicated && !stands)
             .then(|| self.ctx.framegen_present_queue())
             .flatten()
             .filter(|pq| {
@@ -867,9 +884,8 @@ impl SwapchainPresenter {
             })
             .map(|pq| pq.family());
         let gfx_family = self.ctx.graphics_queue().family();
-        let concurrent_families = dedicated_present_family
-            .filter(|&f| f != gfx_family)
-            .map(|f| [gfx_family, f]);
+        let (dedicated_present_family, concurrent_families) =
+            dedicated_present_sharing(prefer_dedicated, stands, supported_present_family, gfx_family);
         let ci = VkSwapchainCreateInfoKHR {
             sType: VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
             pNext: std::ptr::null(),
@@ -930,6 +946,9 @@ impl SwapchainPresenter {
             && concurrent_families.is_some_and(|f| f.contains(&self.ctx.compute_queue().family()));
         if let Some(dlssg) = &self.dlssg {
             dlssg.set_dedicated_present(dedicated);
+            if !prefer_dedicated && !stands && chain.amd.is_none() {
+                tracing::info!(gfx_family, "Frame generation: paced FSR presents use the graphics queue");
+            }
             if dedicated {
                 tracing::info!(
                     present_family = dedicated_present_family.unwrap(),
@@ -1082,7 +1101,7 @@ impl SwapchainPresenter {
 
     /// `title_frame` is the title's frame current at its PresentX, for Anti-Lag's PRESENT update.
     pub fn present(&mut self, planes: &[Plane], title_frame: u64) -> Result<bool, VkError> {
-        self.present_sampled(&crate::frame::FrameContext::default(), planes, Output::for_planes(planes), title_frame, &mut None, &mut Vec::new())
+        self.present_sampled(&crate::frame::FrameContext::default(), planes, Output::for_planes(planes), title_frame, &mut None, &mut Vec::new(), None)
     }
 
     fn composition_query(
@@ -1114,6 +1133,7 @@ impl SwapchainPresenter {
         Some(Arc::clone(pool))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn present_sampled(
         &mut self,
         frame: &crate::frame::FrameContext,
@@ -1122,10 +1142,11 @@ impl SwapchainPresenter {
         title_frame: u64,
         attempt: &mut Option<PresentAttempt>,
         retired: &mut Vec<Arc<NativeImage>>,
+        lead: Option<&mut dyn Lead>,
     ) -> Result<bool, VkError> {
         self.invalidate_held()?;
         let slot = self.frame_index;
-        let presented = self.present_acquired(frame, planes, output, title_frame, attempt, retired);
+        let presented = self.present_acquired(frame, planes, output, title_frame, attempt, retired, lead);
         if let Err(VkError::Vulkan(op, VK_ERROR_DEVICE_LOST)) = &presented {
             let why = match *op {
                 "vkQueueSubmit2" => "VK_ERROR_DEVICE_LOST in vkQueueSubmit2",
@@ -1175,6 +1196,32 @@ impl SwapchainPresenter {
         None
     }
 
+    fn acquire_free(&mut self, slot: usize) -> Result<Option<(VkResult, bool)>, VkError> {
+        let let_go = match self.frames[slot].let_go.take() {
+            Some(fence) => {
+                VkError::check("vkResetFences(acquire)", unsafe {
+                    (self.ctx.dev.reset_fences)(self.ctx.device, 1, &fence.raw)
+                })?;
+                fence
+            }
+            None => self.ctx.fence()?,
+        };
+        let ready = self.frames[slot].acquired;
+        let mut index = 0;
+        let chain = &self.active.as_ref().expect("created before acquisition").chain;
+        let res = chain.acquire_free(ready, let_go.raw, &mut index);
+        if !present_accepted(res) {
+            self.frames[slot].let_go = Some(let_go);
+            return Ok(None);
+        }
+        self.held.push(Acquired { index, ready });
+        let free = self.ctx.wait_fence_for(let_go.raw, 0)?;
+        if free {
+            self.frames[slot].let_go = Some(let_go);
+        }
+        Ok(Some((res, free)))
+    }
+
     fn invalidate_held(&mut self) -> Result<(), VkError> {
         if self.held.is_empty() {
             return Ok(());
@@ -1199,6 +1246,7 @@ impl SwapchainPresenter {
         title_frame: u64,
         attempt: &mut Option<PresentAttempt>,
         retired: &mut Vec<Arc<NativeImage>>,
+        mut lead: Option<&mut dyn Lead>,
     ) -> Result<bool, VkError> {
         let mut observation = crate::frame::Observation(None);
         if planes.is_empty() || pengvin_win32::psm::ending() {
@@ -1237,11 +1285,22 @@ impl SwapchainPresenter {
             self.needs_recreate = true;
         }
         self.drop_dlssg_given_up()?;
+        let slot = self.frame_index;
+        if let Some(leading) = lead.as_deref_mut() {
+            let plain = !self.needs_recreate
+                && self.dlssg.is_none()
+                && self.active.as_ref().is_some_and(|a| a.chain.amd.is_none() && a.warp.is_none() && a.neural.is_none());
+            if !plain {
+                leading.alone();
+                lead = None;
+            } else if leading.waiting() && !self.frames[slot].is_free()? {
+                leading.go();
+            }
+        }
         if self.needs_recreate && !self.recreate_swapchain()? {
             return Ok(false);
         }
         self.mod_overlay.request(self.extent, &frame.hud);
-        let slot = self.frame_index;
         let flight = &mut self.frames[slot];
         if !flight.reuse()? {
             return Ok(false);
@@ -1282,10 +1341,21 @@ impl SwapchainPresenter {
 
         let acquire = crate::light::start();
         let acquiring = pengvin_core::diagnostics::perf::title::waiting(pengvin_core::diagnostics::perf::Subsystem::Acquire);
-        let Some(acq_res) = self.acquire_image(acquire_sem) else { return Ok(false) };
+        let mut early = None;
+        if let Some(leading) = lead.as_deref_mut().filter(|lead| lead.waiting()) {
+            let got = self.acquire_free(slot)?;
+            early = got.map(|(res, _)| res);
+            if !matches!(got, Some((_, true))) {
+                leading.go();
+            }
+        }
+        let Some(acq_res) = early.map_or_else(|| self.acquire_image(acquire_sem), Some) else { return Ok(false) };
         if acq_res == VK_ERROR_OUT_OF_DATE_KHR {
             // Made for the old swapchain's size.
             generation = None;
+            if let Some(leading) = lead.take() {
+                leading.alone();
+            }
             if !self.recreate_swapchain()? {
                 return Ok(false);
             }
@@ -1342,6 +1412,9 @@ impl SwapchainPresenter {
 
         self.ctx.begin_commands(cmd, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT)?;
         crate::vk::probe::began(cmd, 0, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
+        if lead.is_some() || in_order::own() {
+            self.ctx.memory_barrier(cmd);
+        }
         let benchmark = attempt.is_some() && self.amd().is_none();
         let query = if benchmark || crate::light::sample_gpu(crate::light::Stage::Composition) {
             self.composition_query(slot, attempt.as_ref())
@@ -1406,6 +1479,8 @@ impl SwapchainPresenter {
                 None
             }
         });
+        let motion = neural.as_ref().and_then(|_| super::dlssg::take_motion(title_frame))
+            .filter(|_| planes.first().is_some_and(|base| super::compose::fills(base, self.extent)));
         let (over, standalone) = if generating { (split, None) } else { (None, split) };
         let warped = active.warp.as_mut().and_then(|warp| {
             if !allow_dlssg || neural.is_some() || over.is_some() || !super::dlssg::warp_enabled() {
@@ -1484,7 +1559,7 @@ impl SwapchainPresenter {
                 };
                 composer.record_scene(cmd, planes, target, view, picture.extent, layout);
                 if let Some(session) = neural {
-                    session.record(cmd, target, title_frame);
+                    session.record(cmd, target, title_frame, motion.as_ref());
                     if direct.is_some() {
                         use super::dlssg::{barrier, image_barrier, COLOUR};
                         barrier(self.ctx, cmd, &[image_barrier(target, COLOUR, layout, VK_IMAGE_LAYOUT_GENERAL)]);
@@ -1502,7 +1577,7 @@ impl SwapchainPresenter {
                 }
             } else if let (Some(session), Some(split)) = (neural, standalone) {
                 composer.record_scene(cmd, planes, picture.image, image.view, picture.extent, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
-                session.record(cmd, picture.image, title_frame);
+                session.record(cmd, picture.image, title_frame, motion.as_ref());
                 composer.record_over_scene(cmd, (picture.image, image.view), picture.extent, &split, overlays)
             } else {
                 composer.record_with_overlays(
@@ -1519,7 +1594,7 @@ impl SwapchainPresenter {
                 let mut async_hud_layers = None;
                 if pair.is_none()
                     && dlssg.can_async_fsr(self.format, active.concurrent_with_compute, targets.len())
-                    && scene_copy.is_some()
+                    && (scene_copy.is_some() || over.is_some())
                 {
                     if moving {
                         if let Some(over) = &over {
@@ -1548,7 +1623,7 @@ impl SwapchainPresenter {
                         async_hud_layers = Some(vec![over.as_ref().and_then(|o| o.cached_view()); targets.len()]);
                     }
                 }
-                if let (Some(hud_layers), Some(real_img)) = (async_hud_layers, scene_copy) {
+                if let Some(hud_layers) = async_hud_layers {
                     let compose_real = over.as_ref().map(|over| |source: VkImageView| {
                         composer.combine_layer(
                             cmd, (source, VK_IMAGE_LAYOUT_GENERAL),
@@ -1557,7 +1632,7 @@ impl SwapchainPresenter {
                     });
                     if let Some((timeline, prev_done, v_scene)) = dlssg.record_async_fsr_gfx(
                         cmd,
-                        real_img,
+                        scene_copy,
                         compose_real.as_ref().map(|f| f as &dyn Fn(VkImageView)),
                     ) {
                         async_fsr_pending = Some((generation, targets, hud_layers, timeline, prev_done, v_scene));
@@ -1632,6 +1707,10 @@ impl SwapchainPresenter {
             batch.waits.push(VkSemaphoreSubmitInfo::point(producer, value));
             self.frames[slot].depth = warp.depth();
         }
+        if let Some(motion) = motion {
+            batch.waits.push(VkSemaphoreSubmitInfo::point(motion.ready.0, motion.ready.1));
+            self.frames[slot].motion = Some(motion.image);
+        }
         let mut generated = Vec::new();
         let mut batch_done = None;
         let composition = match query {
@@ -1675,6 +1754,7 @@ impl SwapchainPresenter {
                 &gen_signals,
                 batch_done,
                 &hud_layers,
+                self.format.format,
                 v_scene,
                 fence,
             ).inspect_err(|_| {
@@ -1712,7 +1792,9 @@ impl SwapchainPresenter {
             } else {
                 batch.waits[0].stageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
             }
-            self.ctx.graphics_queue().submit_marked(self.ctx, batch.view(), fence, true)
+            lead.as_deref_mut()
+                .and_then(|lead| lead.with(&batch, fence))
+                .unwrap_or_else(|| self.ctx.graphics_queue().submit_marked(self.ctx, batch.view(), fence, true))
                 .inspect_err(|_| discard(&mut self.dlssg))?;
             self.frames[slot].pending = Some(std::mem::take(retired));
             if recorded.is_some() {
@@ -1962,6 +2044,19 @@ fn hud_after_generation(shows_over: bool, split: bool) -> bool {
     shows_over || split
 }
 
+fn dedicated_present_sharing(
+    prefer_dedicated: bool,
+    stands: bool,
+    present_family: Option<u32>,
+    gfx_family: u32,
+) -> (Option<u32>, Option<[u32; 2]>) {
+    let dedicated_family = (prefer_dedicated && !stands).then_some(present_family).flatten();
+    let concurrent = dedicated_family
+        .filter(|&f| f != gfx_family)
+        .map(|f| [gfx_family, f]);
+    (dedicated_family, concurrent)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{hud_after_generation, present_timing};
@@ -2041,6 +2136,24 @@ mod tests {
         for (case, wayland, modes, want) in cases {
             let caps = surface_present_caps(wayland, modes);
             assert_eq!(caps_have_wayland_mailbox(caps), want, "{case}");
+        }
+    }
+
+    #[test]
+    fn dedicated_present_sharing_keeps_queue_and_sharing_mode_aligned() {
+        let cases = [
+            ("dedicated compute present", true, false, Some(1), 0, (Some(1), Some([0, 1]))),
+            ("graphics present override", false, false, Some(1), 0, (None, None)),
+            ("amd swapchain stands", true, true, Some(1), 0, (None, None)),
+            ("same queue family", true, false, Some(0), 0, (Some(0), None)),
+            ("no dedicated queue", true, false, None, 0, (None, None)),
+        ];
+        for (case, prefer, stands, present, gfx, want) in cases {
+            assert_eq!(
+                super::dedicated_present_sharing(prefer, stands, present, gfx),
+                want,
+                "{case}"
+            );
         }
     }
 

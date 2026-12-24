@@ -1044,10 +1044,14 @@ live! {
         bool, pengvin_gpu::vk::compose::grade::enabled(), Some, pengvin_gpu::vk::compose::grade::set;
     REFRESH_SLOTS: refresh_slots, set_refresh_slots,
         bool, pengvin_gpu::vk::dlssg::refresh_slots(), Some, pengvin_gpu::vk::dlssg::set_refresh_slots;
+    XEFG_ASYNC: xefg_async, set_xefg_async,
+        bool, pengvin_gpu::vk::dlssg::xefg_async(), Some, pengvin_gpu::vk::dlssg::set_xefg_async;
     DEPTH_OF_FIELD: depth_of_field, set_depth_of_field,
         bool, DEPTH_OF_FIELD.load(Ordering::Relaxed), Some, |v| DEPTH_OF_FIELD.store(v, Ordering::SeqCst);
     ADVANCED_GRAPHICS: advanced_graphics, set_advanced_graphics,
         bool, ADVANCED_GRAPHICS.load(Ordering::Relaxed), Some, |v| ADVANCED_GRAPHICS.store(v, Ordering::SeqCst);
+    PHONE_WALK: phone_walk, set_phone_walk,
+        bool, pengvin_runtime::phone::walks_in_apps(), Some, pengvin_runtime::phone::set_walks_in_apps;
     ADAPTIVE_TRIGGERS: adaptive_triggers, set_adaptive_triggers,
         bool, pad_effects::adaptive_triggers(), Some, pad_effects::set_adaptive_triggers;
     TRIGGER_STRENGTH: trigger_strength, set_trigger_strength,

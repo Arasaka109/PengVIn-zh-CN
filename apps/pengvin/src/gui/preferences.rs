@@ -13,6 +13,8 @@ struct Stored {
     notify_updates: bool,
     update_channel: Channel,
     theme: String,
+    /// The windows' language by its code, as `pt_BR`; empty follows the desktop.
+    language: String,
     profile: Option<String>,
     /// The card Play last ran on, as `vendor:device` in hex.
     gpu: Option<String>,
@@ -27,6 +29,7 @@ struct Stored {
     lab_gpu: Option<String>,
     /// The graphics card warning last dismissed: a different one shows again.
     card_dismissed: Option<String>,
+    priority_dismissed: bool,
     /// Falling snow over the Christmas theme.
     snow: bool,
     /// The title's splash screen in the Christmas look while the launcher has it.
@@ -43,6 +46,7 @@ impl Default for Stored {
             notify_updates: true,
             update_channel: Channel::Stable,
             theme: String::new(),
+            language: String::new(),
             profile: None,
             gpu: None,
             evidence_seen: 0,
@@ -51,6 +55,7 @@ impl Default for Stored {
             clean_builds: false,
             card_dismissed: None,
             lab_gpu: None,
+            priority_dismissed: false,
             snow: true,
             christmas_splash: true,
             christmas_year: 0,
@@ -147,6 +152,14 @@ impl Preferences {
         self.update(|stored| stored.card_dismissed = Some(warning.to_owned()))
     }
 
+    pub fn priority_dismissed(&self) -> bool {
+        self.stored.priority_dismissed
+    }
+
+    pub fn dismiss_priority(&mut self) -> Result<(), Failure> {
+        self.update(|stored| stored.priority_dismissed = true)
+    }
+
     pub fn notify_updates(&self) -> bool {
         self.stored.notify_updates
     }
@@ -171,8 +184,8 @@ impl Preferences {
         match self.stored.theme.as_str() {
             "light" => Theme::Light,
             "dark" => Theme::Dark,
-            "christmas" => Theme::Christmas,
-            _ => Theme::Original,
+            "original" => Theme::Original,
+            _ => Theme::Christmas,
         }
     }
 
@@ -188,6 +201,15 @@ impl Preferences {
             Theme::Original => "original",
         };
         self.update(|stored| stored.theme = name.to_owned())
+    }
+
+    /// The windows' language by its code; empty follows the desktop.
+    pub fn language(&self) -> &str {
+        &self.stored.language
+    }
+
+    pub fn set_language(&mut self, code: &str) -> Result<(), Failure> {
+        self.update(|stored| stored.language = code.to_owned())
     }
 
     pub fn snow(&self) -> bool {
@@ -275,7 +297,7 @@ mod tests {
         let file = folder.path().join("gui.json");
 
         let mut preferences = Preferences::load_from(file.clone()).unwrap();
-        assert_eq!(preferences.theme(), Theme::Original, "no file");
+        assert_eq!(preferences.theme(), Theme::Christmas, "no file");
         preferences.set_notify_updates(false).unwrap();
         preferences.set_theme(Theme::Light).unwrap();
         let reloaded = Preferences::load_from(file.clone()).unwrap();
@@ -287,7 +309,7 @@ mod tests {
 
         std::fs::write(&file, r#"{"notify_updates": false, "theme": "neon"}"#).unwrap();
         let mut unknown = Preferences::load_from(file.clone()).unwrap();
-        assert_eq!(unknown.theme(), Theme::Original, "unknown value");
+        assert_eq!(unknown.theme(), Theme::Christmas, "unknown value");
         assert!(!unknown.notify_updates());
         assert!(!unknown.fluxer_dismissed());
         assert_eq!(unknown.card_dismissed(), None);
@@ -340,6 +362,7 @@ mod tests {
     fn christmas_day_puts_the_theme_on_once_a_year_and_a_later_pick_stays() {
         let folder = tempfile::tempdir().unwrap();
         let mut preferences = Preferences::fresh(folder.path().join("gui.json"));
+        preferences.set_theme(Theme::Original).unwrap();
         assert!(!preferences.christmas_day((2026, 12, 24)).unwrap(), "not yet");
         assert_eq!(preferences.theme(), Theme::Original);
         assert!(preferences.christmas_day((2026, 12, 25)).unwrap());

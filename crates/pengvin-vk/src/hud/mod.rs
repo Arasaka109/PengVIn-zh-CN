@@ -7,6 +7,7 @@ pub mod console;
 pub(crate) mod encode;
 pub(crate) use pengvin_canvas::font;
 mod layout;
+mod load;
 mod mod_layer;
 mod model;
 mod overlay;
@@ -18,7 +19,7 @@ pub(crate) mod theme;
 
 pub use results::{Report, Results, ResultsExport, ResultsSettings, SystemInfo};
 
-use std::sync::{Arc, Mutex, Weak, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, Weak, mpsc};
 
 use crate::layers::{Layer, Pass};
 
@@ -88,6 +89,8 @@ static APPEARANCE: Mutex<Appearance> = Mutex::new(Appearance {
     ray_tracing: ("", ""),
     build: "",
 });
+
+pub static RAY_REGENERATION: OnceLock<fn() -> Option<(&'static str, &'static str)>> = OnceLock::new();
 
 fn appearance() -> Appearance {
     *APPEARANCE.lock().unwrap_or_else(|error| error.into_inner())
@@ -258,11 +261,20 @@ impl Worker {
         let (frames, input) = mpsc::sync_channel::<(u64, Request, Option<Encoding>)>(1024);
         let panel = Arc::new(arc_swap::ArcSwapOption::<Panel>::empty());
         let publish = Arc::clone(&panel);
-        std::thread::Builder::new().name("performance-hud".into()).spawn(move || {
+        pengvin_linux::thread::spawn(pengvin_linux::thread::Class::Background, "performance-hud", 0, move || {
+            crate::topology::pin_background_worker();
             let mut stats = stats::Sampler::default();
             let mut frames = model::Frames::default();
+            let mut load = load::Sampler::default();
             let mut frame = 0;
             while let Ok((now, request, encoding)) = input.recv() {
+                let watched = request.level > Level::Mini;
+                crate::frame_cost::watch(watched.then_some(ctx));
+                if watched {
+                    load.frame();
+                } else {
+                    load = load::Sampler::default();
+                }
                 if request.level == Level::Off {
                     publish.store(None);
                     stats = stats::Sampler::default();
@@ -276,7 +288,10 @@ impl Worker {
                 }
                 let measurement = crate::frame::begin_hud_sample();
                 let times = frames.times();
-                let figures = stats.gather(ctx, request.output, request.pq, request.level);
+                let figures = layout::Stats {
+                    load: load.read(times.frame_ms),
+                    ..stats.gather(ctx, request.output, request.pq, request.level)
+                };
                 let layout = layout::lay_out(request.level, font::atlas_for_rows(request.output.1), &times, &figures);
                 let content = layout.render(request, encoding, &frames, times, frame);
                 publish.store(content.map(|content| Arc::new(Panel { request, encoding, built: now, content })));

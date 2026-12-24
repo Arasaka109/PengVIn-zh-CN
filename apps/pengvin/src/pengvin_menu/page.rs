@@ -160,12 +160,13 @@ menu_text! {
     H_DIS_NEED_FSR = 0x5056_0705, c"Requires AMD FSR.";
     H_DIS_NEED_MBLUR = 0x5056_0708, c"Requires Motion Blur.";
     H_DIS_BUILTIN_FIXED = 0x5056_0709, c"Requires upscaling.";
-    H_DIS_NR_SETUP = 0x5056_0720, c"Choose a model in Graphics Components and restart.";
+    H_DIS_NR_SETUP = 0x5056_0720, c"Install DLSSNR-AMD in Graphics Components and restart.";
     H_DIS_NR_GPU = 0x5056_0721, c"Requires an AMD Radeon RX 9000 card on RADV.";
     H_DIS_FG_OFF = 0x5056_070a, c"Requires Frame Generation.";
     H_DIS_FSR3_2X_ONLY = 0x5056_070b, c"This provider adds one frame per rendered frame.";
     H_DIS_UPS_OFF = 0x5056_070c, c"Requires upscaling.";
     H_DIS_NEED_FSR4 = 0x5056_0718, c"Requires AMD FSR 4.";
+    H_DIS_NEED_XEFG = 0x5056_0719, c"Requires Intel XeFG.";
     H_DIS_FRAME_GEN = 0x5056_070f, c"Choose FSR, DLSS or XeSS upscaling.";
     H_DIS_UPS_ACTIVE_AA = 0x5056_070d, c"Controlled by the upscaler.";
     H_DIS_RT_NOT_LOADED = 0x5056_0710, c"Requires Load Ray Tracing in the PengVIn launcher.";
@@ -226,37 +227,34 @@ fn is_graphics_sid(sid: u32) -> bool {
     (FIRST_SID..FIRST_SID + (KEYS.len() + graphics::listed().len()) as u32).contains(&sid)
 }
 
+/// `raw`, a NUL-ended text, in the page's language; `raw` itself when it does not change.
 pub(super) fn localize(raw: &'static [u8]) -> &'static [u8] {
-    if !crate::gui::i18n::enabled() {
+    if !super::lang::translating() {
         return raw;
     }
-    let body = raw.strip_suffix(b"\0").unwrap_or(raw);
-    let Ok(text) = std::str::from_utf8(body) else {
+    let Ok(text) = std::str::from_utf8(raw.strip_suffix(b"\0").unwrap_or(raw)) else {
         return raw;
     };
-    match crate::gui::i18n::translate_text(text) {
-        std::borrow::Cow::Borrowed(s) if s.as_ptr() == text.as_ptr() => raw,
-        translated => intern(&translated),
-    }
+    super::lang::translate(text).map_or(raw, |translated| intern(&translated))
 }
 
 /// The text of one of the page's own title or static description hashes.
 fn own_text(hash: u32) -> Option<&'static [u8]> {
+    own_english(hash).map(localize)
+}
+
+fn own_english(hash: u32) -> Option<&'static [u8]> {
     if hash == H_DESC_MARK && let Some(key) = marker::key() {
-        return Some(intern(&if crate::gui::i18n::enabled() {
-            format!("保存当前时刻，便于游玩结束后提交问题报告。游玩中按 {key} 可快速标记。")
-        } else {
-            format!("Saves this moment for a problem report you review after playing. {key} marks during play.")
-        }));
+        return Some(intern(&format!("Saves this moment for a problem report you review after playing. {key} marks during play.")));
     }
-    let raw = match hash & 0xffff_0000 {
+    match hash & 0xffff_0000 {
         save_names::TEXT | save_names::SAVE_TITLE | save_names::SAVE_DESC => save_names::text(hash),
         mods::H_MOD_HOTKEY_TITLE_BASE => mods::mod_hotkey_title_bytes(hash),
         mods::H_MOD_TEXT_BASE => mods::mod_text_bytes(hash),
+        pengvin_runtime::phone::LABEL_BASE => pengvin_runtime::phone::label(hash),
         0x5056_0000 => gameplay_fov::text(hash).map(|text| intern(&text)).or_else(|| built_in(hash)),
         _ => graphics_text(hash),
-    };
-    raw.map(localize)
+    }
 }
 
 struct AboutStrings {
@@ -711,20 +709,27 @@ unsafe extern "win64" fn hk_settings_update(app: usize) {
 fn described(hash: u32) -> Option<*const u8> {
     let setting = tabs::settings().find(|setting| setting.desc.hash() == hash)?;
     let note = setting.note.and_then(|note| note());
-    let pinned = setting.keys().iter().any(|key| config::pinned(key)).then(|| "Launch options override saved settings.".to_owned());
-    let notes: Vec<String> = note
-        .into_iter()
-        .chain(pinned)
-        .map(|n| {
-            if crate::gui::i18n::enabled() {
-                crate::gui::i18n::translate_text(&n).into_owned()
-            } else {
-                n
-            }
-        })
-        .collect();
-    let help = own_text(hash).and_then(|text| std::str::from_utf8(text.strip_suffix(b"\0").unwrap_or(text)).ok()).unwrap_or("");
-    help_with_notes(help, &notes).map(|text| intern(&text).as_ptr())
+    let pinned = setting.keys().iter().any(|key| config::pinned(key));
+    focused_help(setting, note, pinned).map(|text| intern(&super::lang::translate(&text).unwrap_or(text)).as_ptr())
+}
+
+fn focused_help(setting: &tabs::Setting, note: Option<String>, pinned: bool) -> Option<String> {
+    use crate::graphics_ui;
+
+    let key = *setting.keys().first()?;
+    let native = own_english(setting.desc.hash())
+        .and_then(|text| std::str::from_utf8(text.strip_suffix(b"\0").unwrap_or(text)).ok())
+        .unwrap_or("");
+    let impact = graphics::impact_help(key, native);
+    let mut notes = Vec::new();
+    if impact.is_some() && graphics_ui::next_launch(key) {
+        notes.push(graphics_ui::NEXT_LAUNCH.to_owned());
+    }
+    notes.extend(note);
+    if pinned {
+        notes.push(graphics::PINNED_NOTE.to_owned());
+    }
+    help_with_notes(impact.as_deref().unwrap_or(native), &notes).or(impact)
 }
 
 /// A row's help, then its notes, one per line; `None` without notes, so the help shows as it is.
@@ -965,6 +970,43 @@ mod tests {
         assert_eq!(help_with_notes("Renders lower, then upscales.", &notes).as_deref(), Some("Renders lower, then upscales.\nRestart required. Current: DLSS."));
         assert_eq!(help_with_notes("", &notes).as_deref(), Some("Restart required. Current: DLSS."));
         assert_eq!(help_with_notes("Renders lower, then upscales.", &[]), None);
+    }
+
+    #[test]
+    fn graphics_focus_shows_the_tradeoff_and_keeps_native_notes() {
+        use crate::graphics_ui;
+        use crate::pengvin_menu::shared;
+
+        for setting in tabs::settings() {
+            let key = setting.keys()[0];
+            if !key.starts_with("graphics.") && !key.starts_with("display.") {
+                continue;
+            }
+            let impact = graphics_ui::impact::lookup(key)
+                .unwrap_or_else(|| panic!("missing help for {key}"));
+            let help =
+                focused_help(setting, None, false).expect("a description even without notes");
+            assert!(help.contains(impact.performance), "{key}");
+            if shared::FOV.contains(&key) {
+                let native = gameplay_fov::text(setting.desc.hash()).expect("camera description");
+                assert!(help.contains(&native), "{key}");
+            } else {
+                assert!(help.contains(impact.visual), "{key}");
+            }
+            assert_eq!(
+                help.ends_with(graphics_ui::NEXT_LAUNCH),
+                graphics_ui::next_launch(key),
+                "{key}"
+            );
+            let note = "current-value";
+            let noted = focused_help(setting, Some(note.to_owned()), true).expect("notes");
+            assert!(
+                noted.contains(&help)
+                    && noted.contains(note)
+                    && noted.contains(graphics::PINNED_NOTE),
+                "{key}"
+            );
+        }
     }
 
     #[test]

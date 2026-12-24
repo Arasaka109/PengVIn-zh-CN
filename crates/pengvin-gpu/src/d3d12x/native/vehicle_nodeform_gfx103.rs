@@ -8,7 +8,7 @@ const TRANSFORM_SKIN_NO_DEFORM: [u8; 32] = [
 
 pub(super) fn matches_abi(opts: &ShaderOptions) -> bool {
     super::vehicle::mesh_abi(opts, 72)
-        && (opts.target.nvidia_shapes || opts.target.declares_f32_flush())
+        && (opts.target.indexed_nvidia() || opts.target.declares_f32_flush())
         && opts.vs_out_config == 16
         && opts.ps_in_control == 9
         && opts.ps_input_cntl
@@ -86,7 +86,7 @@ mod tests {
         assert!(matches_abi(&opts));
 
         let mut nvidia = opts.clone();
-        nvidia.target = crate::vk::host::nvidia_target();
+        nvidia.target = super::super::tests::vehicle_target();
         assert!(matches_abi(&nvidia));
         let mutations: &[fn(&mut ShaderOptions)] = &[
             |o| o.target.addresses = pengvin_shader::Addresses::Identity,

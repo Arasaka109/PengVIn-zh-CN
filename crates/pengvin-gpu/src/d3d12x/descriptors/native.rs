@@ -129,28 +129,49 @@ pub(crate) fn merge_guest_ssharp_bits(ssharp: [u32; 4], fallback: [u32; 4]) -> [
     out
 }
 
+fn card_buffers() -> bool {
+    static CARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    match CARD.get() {
+        Some(&card) => card,
+        None => backend::initialized().is_some() && *CARD.get_or_init(|| backend::shader_target().card_buffers()),
+    }
+}
+
+fn for_card(words: [u32; 4]) -> [u32; 4] {
+    if card_buffers() { card_vsharp(words) } else { words }
+}
+
+fn card_vsharp([base, stride, records, kind]: [u32; 4]) -> [u32; 4] {
+    const FORMAT: u32 = 0x7f << 12;
+    const RESOURCE_LEVEL: u32 = 1 << 24;
+    let format = pengvin_shader::spirv::gfx11_buffer_format(kind >> 12 & 0x7f);
+    [base, stride, records, kind & !(FORMAT | RESOURCE_LEVEL) | format << 12]
+}
+
+#[inline]
 pub(crate) fn encode_cbv_vsharp(va: u64, size_in_bytes: u32) -> [u32; 4] {
     let q0 = va.wrapping_add(0x0010_0000_0000_0000);
     let q1 = u64::from(size_in_bytes.div_ceil(16)).wrapping_add(0x0002_403C_0000_0000);
-    [q0 as u32, (q0 >> 32) as u32, q1 as u32, (q1 >> 32) as u32]
+    for_card([q0 as u32, (q0 >> 32) as u32, q1 as u32, (q1 >> 32) as u32])
 }
 
+#[inline]
 pub(crate) fn encode_raw_buffer_vsharp(va: u64, bytes: u32) -> [u32; 4] {
-    [
+    for_card([
         va as u32,
         (va >> 32) as u32 & 0xFFFF,
         bytes,
         0xFAC | (20 << 12) | (1 << 24) | (3 << 28),
-    ]
+    ])
 }
 
 pub(crate) fn encode_structured_buffer_vsharp(va: u64, num_records: u32, stride: u32) -> [u32; 4] {
-    [
+    for_card([
         va as u32,
         ((va >> 32) as u32 & 0xFFFF) | ((stride & 0x3FFF) << 16),
         num_records,
         0xFAC | (20 << 12) | (1 << 24) | (1 << 28),
-    ]
+    ])
 }
 
 pub fn encode_typed_buffer_vsharp(
@@ -162,12 +183,12 @@ pub fn encode_typed_buffer_vsharp(
 ) -> [u32; 4] {
     let (gfx_fmt, selects) = dxgi_to_gfx10_buf_format(dxgi_format);
     let dst_sel = apply_component_mapping(selects, mapping);
-    [
+    for_card([
         va as u32,
         ((va >> 32) as u32 & 0xFFFF) | ((stride & 0x3FFF) << 16),
         num_records,
         dst_sel | (gfx_fmt << 12) | (1 << 24) | (1 << 28),
-    ]
+    ])
 }
 
 pub fn encode_vertex_buffer_vsharp(va: u64, size_in_bytes: u32, stride: u32) -> [u32; 4] {
@@ -179,12 +200,12 @@ pub fn encode_vertex_buffer_vsharp(va: u64, size_in_bytes: u32, stride: u32) -> 
         size_in_bytes.div_ceil(stride)
     };
     let oob_select = if stride == 0 { 3u32 << 28 } else { 1u32 << 28 };
-    [
+    for_card([
         va as u32,
         ((va >> 32) as u32 & 0xFFFF) | ((stride & 0x3FFF) << 16),
         num_records,
         0xFAC | (22 << 12) | (1 << 24) | oob_select,
-    ]
+    ])
 }
 
 fn apply_component_mapping(base: [u32; 4], mapping: u32) -> u32 {
@@ -269,6 +290,7 @@ enum Reach {
     Below,
 }
 
+#[inline]
 fn reach(at: u64, len: u64, start: u64) -> Reach {
     if at >= TITLE_SPACE {
         Reach::Above
@@ -364,6 +386,10 @@ pub(crate) fn encode_buffer_view(
         return BufferPublication { words: [0; 8], va: 0 };
     }
     let va = address + offset;
+    if !raw && !structured && card_buffers() && !card_reads_typed(va, step, elem) {
+        tell_untyped(va, format, step);
+        return BufferPublication { words: [0; 8], va: 0 };
+    }
     let words = if raw {
         encode_raw_buffer_vsharp(va, count.min(u32::MAX / 4) * 4)
     } else if structured {
@@ -372,6 +398,20 @@ pub(crate) fn encode_buffer_view(
         encode_typed_buffer_vsharp(va, count, step, format, mapping)
     };
     BufferPublication { words: widen(words), va }
+}
+
+fn card_reads_typed(va: u64, step: u32, elem: u32) -> bool {
+    let unit = elem.clamp(1, 4);
+    step >= elem && step.is_multiple_of(unit) && va.is_multiple_of(u64::from(unit))
+}
+
+#[cold]
+#[inline(never)]
+fn tell_untyped(va: u64, format: u32, step: u32) {
+    static TOLD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if TOLD.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
+        tracing::error!(at = format_args!("{va:#x}"), format, step, "a typed buffer view the card cannot read is empty");
+    }
 }
 
 #[inline]

@@ -28,11 +28,12 @@ pub use floating_ui::{WorldWidget, begin_world_widget, end_world_widget};
 pub(crate) mod heap;
 pub(crate) mod card_formats;
 pub(crate) mod indirect;
+mod light_cache;
 pub(crate) mod list;
+pub use list::aside;
 #[cfg(feature = "frame-work")]
-pub use list::work;
+pub use list::{pictures, witness, work};
 mod native;
-mod radiance;
 pub(crate) mod object_store;
 pub(crate) mod objects;
 pub use objects::warm::{frontend as shader_frontend, start as warm_objects};
@@ -47,6 +48,7 @@ pub mod streamed;
 pub mod texture_layers;
 pub mod texture_override;
 pub(crate) mod kernels;
+mod warm_plans;
 pub(crate) mod pipeline;
 pub mod precompile;
 pub(crate) mod queue;
@@ -60,8 +62,9 @@ mod rt_shadow_denoise;
 pub(crate) mod slot_map;
 pub(crate) mod ui_layouts;
 pub(crate) mod code_layouts;
+mod twins;
 pub(crate) mod views;
-pub use descriptors::{encode_typed_buffer_vsharp, encode_vertex_buffer_vsharp};
+pub use descriptors::{encode_typed_buffer_vsharp, encode_vertex_buffer_vsharp, staged};
 
 #[cfg(test)]
 mod tests;
@@ -69,7 +72,7 @@ mod tests;
 #[doc(hidden)]
 pub use backend::set_compile_concurrency;
 #[doc(hidden)]
-pub use compiler::{drain_pool, on_urgent_compile, set_pool_workers};
+pub use compiler::{drain_pool, on_urgent_compile, set_pool_workers, title_shaders};
 #[doc(hidden)]
 pub use pipeline::{
     DumpCompile, DumpStage, PooledPso, census_shipped_stencil_back_masks,
@@ -250,6 +253,9 @@ fn mixed_tiles_handoff_needs_both_fits() {
 }
 
 pub fn enable_shadow_batch() {
+    list::depth::TABLES.register("shadows-tables");
+    list::rows::ROWS.register("rows-color");
+    list::rows::LOOSE.register("rows-any-order");
     SHADOW_BATCH.store(true, Ordering::Relaxed);
 }
 
@@ -271,6 +277,137 @@ pub fn on_device_lost(tell: fn(&str)) {
     let _ = ON_DEVICE_LOST.set(tell);
 }
 
+const LOSS_REPORT_PATIENCE: std::time::Duration = std::time::Duration::from_secs(1);
+
+static LOSS_REPORT: LossReport = LossReport::new();
+
+/// How far the "gpu loss" thread is, for a thread that crashes meanwhile and would end the process under it.
+/// The crashed thread may hold any lock, so it only looks at these.
+struct LossReport {
+    named: AtomicBool,
+    finished: AtomicBool,
+}
+
+impl LossReport {
+    const fn new() -> Self {
+        Self { named: AtomicBool::new(false), finished: AtomicBool::new(false) }
+    }
+
+    fn write(&self, report: impl FnOnce()) {
+        WRITES_LOSS_REPORT.set(true);
+        report();
+        self.finished.store(true, Ordering::Release);
+    }
+
+    /// What a crash has to add: nothing once the report has named the recent binds, else what `list` says.
+    fn names_the_binds_or(&self, list: impl FnOnce() -> Option<String>, patience: std::time::Duration) -> Option<String> {
+        let until = std::time::Instant::now() + patience;
+        while !self.finished.load(Ordering::Acquire) && !WRITES_LOSS_REPORT.get() && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        if self.named.load(Ordering::Acquire) { None } else { list() }
+    }
+
+    /// What the report found, and what the log still needs when it did not finish in time. The process ends soon
+    /// after, so a thread that crashed meanwhile may not get to list the binds itself.
+    fn found<T>(
+        &self,
+        done: &std::sync::mpsc::Receiver<T>,
+        list: impl FnOnce() -> Option<String>,
+        patience: std::time::Duration,
+    ) -> (Option<T>, Option<String>) {
+        let until = std::time::Instant::now() + patience;
+        let found = done.recv_timeout(patience).ok();
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        if found.is_some() && matches!(done.recv_timeout(left), Err(std::sync::mpsc::RecvTimeoutError::Disconnected)) {
+            return (found, None);
+        }
+        tracing::warn!("device fault: diagnostics did not finish");
+        (found, self.names_the_binds_or(list, std::time::Duration::ZERO))
+    }
+}
+
+thread_local! {
+    static WRITES_LOSS_REPORT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+mod loss_report_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    const LONG: Duration = Duration::from_secs(60);
+
+    fn crash(report: &LossReport, patience: Duration) -> Option<String> {
+        report.names_the_binds_or(|| Some("the binds".into()), patience)
+    }
+
+    #[test]
+    fn a_crash_waits_for_the_report_that_names_the_binds() {
+        let report = LossReport::new();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                report.write(|| {
+                    std::thread::sleep(Duration::from_millis(2));
+                    report.named.store(true, Ordering::Release);
+                })
+            });
+            assert_eq!(crash(&report, LONG), None);
+        });
+    }
+
+    #[test]
+    fn a_crash_lists_the_binds_itself_when_the_report_does_not_finish() {
+        let patience = Duration::from_millis(3);
+        let crashed = Instant::now();
+        assert!(crash(&LossReport::new(), patience).is_some());
+        assert!(crashed.elapsed() >= patience);
+    }
+
+    #[test]
+    fn a_crash_lists_the_binds_itself_when_the_report_named_none() {
+        let report = LossReport::new();
+        std::thread::scope(|s| s.spawn(|| report.write(|| ())).join()).unwrap();
+        assert!(crash(&report, LONG).is_some());
+    }
+
+    type Found = (Option<u32>, Option<String>);
+
+    fn found(report: &LossReport, done: &std::sync::mpsc::Receiver<u32>, patience: Duration) -> Found {
+        report.found(done, || Some("the binds".into()), patience)
+    }
+
+    #[test]
+    fn a_report_that_hangs_leaves_the_binds_to_the_thread_that_waits_for_it() {
+        let (_hangs, done) = std::sync::mpsc::channel();
+        assert_eq!(found(&LossReport::new(), &done, Duration::from_millis(3)), (None, Some("the binds".into())));
+    }
+
+    #[test]
+    fn a_report_that_hangs_after_it_named_the_binds_does_not_list_them_twice() {
+        let report = LossReport::new();
+        report.named.store(true, Ordering::Release);
+        let (hangs, done) = std::sync::mpsc::channel();
+        hangs.send(7).unwrap();
+        assert_eq!(found(&report, &done, Duration::from_millis(3)), (Some(7), None));
+    }
+
+    #[test]
+    fn a_report_that_finishes_leaves_nothing_to_list() {
+        let (send, done) = std::sync::mpsc::channel();
+        send.send(7).unwrap();
+        drop(send);
+        assert_eq!(found(&LossReport::new(), &done, LONG), (Some(7), None));
+    }
+
+    #[test]
+    fn a_crash_of_the_report_does_not_wait_for_itself() {
+        let report = LossReport::new();
+        let crashes = || report.write(|| assert!(crash(&report, LONG).is_some()));
+        std::thread::scope(|s| s.spawn(crashes).join()).unwrap();
+    }
+}
+
 #[cold]
 pub(crate) fn report_failure(why: &'static str, device_lost: bool) {
     if LOST_REASON.swap(0x887A_0006_u32 as i32, Ordering::AcqRel) != 0 {
@@ -285,13 +422,12 @@ pub(crate) fn report_failure(why: &'static str, device_lost: bool) {
         tell(told);
     }
     let (send, done) = std::sync::mpsc::channel();
-    let report = move || report_diagnostics(why, card, send);
+    let report = move || LOSS_REPORT.write(|| report_diagnostics(why, card, send));
     let _ = std::thread::Builder::new().name("gpu loss".into()).spawn(report);
-    let until = std::time::Instant::now() + std::time::Duration::from_secs(1);
-    let facts = done.recv_timeout(std::time::Duration::from_secs(1)).ok();
-    let left = until.saturating_duration_since(std::time::Instant::now());
-    if facts.is_none() || done.recv_timeout(left) != Err(std::sync::mpsc::RecvTimeoutError::Disconnected) {
-        tracing::warn!("device fault: diagnostics did not finish");
+    let list = || device_lost.then(last_binds::at_crash).flatten();
+    let (facts, binds) = LOSS_REPORT.found(&done, list, LOSS_REPORT_PATIENCE);
+    if let Some(binds) = binds {
+        tracing::error!(why, "device fault: {binds}");
     }
     if device_lost && fault::enabled() {
         fault::tell(&facts.unwrap_or_else(|| fault::unfinished(why, card)));
@@ -436,6 +572,7 @@ fn report_diagnostics(
             }
         }
         title.shaders = last_binds::tell(why);
+        LOSS_REPORT.named.store(true, Ordering::Release);
     }
     title.resources = looked.then_some(found);
     title.finished = true;
@@ -447,10 +584,10 @@ fn report_diagnostics(
 pub use crate::AT_DEVICE_LOSS;
 
 pub fn at_crash() -> Option<String> {
-    if lost().is_some() {
-        return None;
+    match lost() {
+        Some(_) => LOSS_REPORT.names_the_binds_or(last_binds::at_crash, LOSS_REPORT_PATIENCE),
+        None => last_binds::at_crash(),
     }
-    last_binds::at_crash()
 }
 
 pub(crate) fn lost() -> Option<HRESULT> {

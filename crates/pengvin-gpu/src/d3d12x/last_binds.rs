@@ -1,7 +1,7 @@
 //! A fetch fault (`SQC (inst)`) names no work; these are the candidates.
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, TryLockError, Weak};
 
 use pengvin_probe::Mutex;
 
@@ -110,8 +110,12 @@ struct Recent {
 }
 
 pub(crate) fn at_crash() -> Option<String> {
-    let lists = LISTS.try_lock().ok()?.iter().filter_map(Weak::upgrade).collect();
-    summary(&newest(lists), &Default::default())
+    let lists = match LISTS.try_lock() {
+        Ok(lists) => lists,
+        Err(TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(TryLockError::WouldBlock) => return Some("the recent stage object binds are held by a thread, not listed".into()),
+    };
+    summary(&newest(lists.iter().filter_map(Weak::upgrade).collect()), &Default::default())
 }
 
 pub(crate) fn tell(why: &str) -> Vec<pengvin_core::diagnostics::gpu::Bind> {
@@ -173,4 +177,15 @@ fn summary(binds: &[Recent], unfinished: &std::collections::HashMap<u64, u16>) -
         binds.len().min(TOLD),
         binds.len()
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_crash_while_the_binds_are_held_says_so() {
+        let _held = LISTS.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(at_crash().is_some_and(|said| said.contains("held by a thread")));
+    }
 }

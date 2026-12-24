@@ -28,6 +28,9 @@ pengvin-shader.workspace = true
 pengvin-win32.workspace = true
 zlib-rs.workspace = true
 
+[build-dependencies]
+jobserver = "0.1.35"
+
 [dev-dependencies]
 libdeflater.workspace = true
 libc.workspace = true

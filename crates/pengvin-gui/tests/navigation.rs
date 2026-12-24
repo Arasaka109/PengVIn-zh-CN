@@ -22,6 +22,8 @@ fn launcher(page: Page) -> (Offscreen, AppWindow) {
 fn launcher_sized(page: Page, width: u32, height: u32) -> (Offscreen, AppWindow) {
     let surface = Offscreen::new(width, height).unwrap();
     let ui = AppWindow::new().unwrap();
+    // Texts with a value are filled in as the launcher fills them.
+    ui.global::<Locale>().on_fill(|text, name, value| pengvin_gui::locale::fill(&text, &name, &value).into());
     ui.global::<Ink>().set_motion(false);
     ui.invoke_skip_intro();
     ui.global::<App>().set_ready(true);
@@ -276,12 +278,12 @@ fn a_previous_build_is_restored_only_after_it_is_confirmed() {
     surface.frame();
 
     press(&surface, &ui, &[Action::Activate]);
-    press(&surface, &ui, &[DOWN; 11]);
+    press(&surface, &ui, &[DOWN; 12]);
     press(&surface, &ui, &[Action::Activate]);
     let after_selecting = restored.borrow().clone();
     press(&surface, &ui, &[RIGHT, Action::Activate]);
 
-    assert_eq!(after_selecting, []);
+    assert!(after_selecting.is_empty(), "{after_selecting:?}");
     assert_eq!(*restored.borrow(), [9]);
 }
 
@@ -621,4 +623,63 @@ fn b_closes_the_stop_using_folder_question_wherever_the_focus_went() {
         assert!(!mods.get_drop_open(), "moves {case}: B leaves the question open");
         assert_eq!(dropped.get(), 0, "moves {case}: B left the folder");
     }
+}
+
+#[test]
+fn updates_page_shows_notes_for_installed_offered_and_selected_previous_builds() {
+    let (surface, ui) = launcher_sized(Page::Updates, 1360, 1000);
+    let app = ui.global::<App>();
+    app.set_has_install(true);
+    app.set_installed("aaaaaaaaaaaa".into());
+    app.set_up_to_date(true);
+    app.set_installed_notes("Installed build notes".into());
+    app.set_previous_builds(ModelRc::new(VecModel::from(vec![
+        PreviousBuild {
+            id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
+            short: "bbbbbbbbbbbb".into(),
+            date: "2026-12-10".into(),
+            subject: "Older with notes".into(),
+            notes: "Previous build details".into(),
+        },
+        PreviousBuild {
+            id: "cccccccccccccccccccccccccccccccccccccccc".into(),
+            short: "cccccccccccc".into(),
+            date: "2026-12-08".into(),
+            subject: "Older without notes".into(),
+            notes: "".into(),
+        },
+    ])));
+    surface.frame();
+
+    // Up to date: shows installed build notes, not previous build details.
+    assert!(!common::text_rects(&ui, "What’s in this build").is_empty());
+    assert!(!common::text_rects(&ui, "Installed build notes").is_empty());
+    assert!(common::text_rects(&ui, "Previous build details").is_empty());
+
+    // Selecting a previous build with notes replaces the installed notes with that build's notes.
+    let rows = common::button_rects(&ui, "Roll back");
+    click(&surface, &ui, rows[0].0 + rows[0].2 / 2.0, rows[0].1 + rows[0].3 / 2.0);
+    assert!(!common::text_rects(&ui, "What’s in this build").is_empty());
+    assert!(!common::text_rects(&ui, "Previous build details").is_empty());
+    assert!(common::text_rects(&ui, "Installed build notes").is_empty());
+
+    // Selecting a previous build without notes hides the notes section altogether.
+    let rows = common::button_rects(&ui, "Roll back");
+    click(&surface, &ui, rows[0].0 + rows[0].2 / 2.0, rows[0].1 + rows[0].3 / 2.0);
+    assert!(common::text_rects(&ui, "What’s in this build").is_empty());
+    assert!(common::text_rects(&ui, "Previous build details").is_empty());
+    assert!(common::text_rects(&ui, "Installed build notes").is_empty());
+
+    // Deselecting with an offered update shows both the offered update's notes and the installed build's notes.
+    let sel = common::button_rects(&ui, "Selected")[0];
+    click(&surface, &ui, sel.0 + sel.2 / 2.0, sel.1 + sel.3 / 2.0);
+    app.set_up_to_date(false);
+    app.set_update_offer("dddddddddddd".into());
+    app.set_update_notes("Offered update notes".into());
+    surface.frame();
+
+    assert!(!common::text_rects(&ui, "What’s new in dddddddddddd").is_empty());
+    assert!(!common::text_rects(&ui, "Offered update notes").is_empty());
+    assert!(!common::text_rects(&ui, "What’s in this build").is_empty());
+    assert!(!common::text_rects(&ui, "Installed build notes").is_empty());
 }

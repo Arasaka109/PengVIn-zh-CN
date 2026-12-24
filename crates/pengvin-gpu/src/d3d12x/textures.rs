@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::hash::BuildHasherDefault;
 use std::sync::{Arc, OnceLock, RwLock};
 use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 use pengvin_probe::Mutex;
@@ -10,6 +11,7 @@ use crate::d3d12x::backend::{
     VkImageView,
 };
 use crate::d3d12x::sync;
+use crate::fast_hash::FastHasher;
 use crate::resource::{self, Made, ResourceDesc};
 use crate::vk::NativeImage;
 
@@ -36,6 +38,8 @@ pub(crate) struct Claim {
 pub(crate) fn mip_of(desc: &ResourceDesc, subresource: u32) -> u32 {
     subresource % mip_count(desc).max(1)
 }
+
+type ByView<T> = HashMap<ImageViewKey, T, BuildHasherDefault<FastHasher<32>>>;
 
 impl ImageViewKey {
     pub(crate) fn first_read(&self) -> u32 {
@@ -348,8 +352,9 @@ pub(crate) struct TrackedTexture {
     shared_shadow: bool,
     packed4: Option<Packed4>,
     read_depth: Option<Box<ReadDepth>>,
-    views: HashMap<ImageViewKey, View>,
-    unmade_aliases: HashSet<ImageViewKey>,
+    paired_depth: Option<Box<ReadDepth>>,
+    views: ByView<View>,
+    unmade_aliases: HashSet<ImageViewKey, BuildHasherDefault<FastHasher<32>>>,
     levels: Box<[Level]>,
     defer_floor: std::sync::atomic::AtomicU32,
     direct: std::sync::atomic::AtomicBool,
@@ -417,8 +422,9 @@ impl TrackedTexture {
             shared_shadow: false,
             packed4: None,
             read_depth: None,
-            views: HashMap::new(),
-            unmade_aliases: HashSet::new(),
+            paired_depth: None,
+            views: ByView::default(),
+            unmade_aliases: HashSet::default(),
             levels: (0..shape.mips as usize * shape.layers() as usize)
                 .map(|_| Level(AtomicU8::new(Level::MARKED)))
                 .collect(),
@@ -577,6 +583,33 @@ impl TrackedTexture {
             held.remove(&id);
         }
         true
+    }
+
+    /// Adopts a kept released entry for a newly created resource at the same VA and layout.
+    /// Plain CPU writes into always-mapped title memory emit no rewrite notice; a fresh entry
+    /// uploads only because its levels start `MARKED`. Re-mark all levels when adopting a
+    /// memory-backed entry, and hold the retile dormant until first view/use (`name()`) so an
+    /// intervening submission cannot consume dirty bits before the title finishes writing pixels.
+    ///
+    /// Note: UAV-only textures (`from_memory() && !by_level()`) follow the same path as fresh
+    /// UAV textures and re-upload from title memory on first use. Non-released reuse (e.g. a
+    /// second `CreatePlacedResource` before the prior resource's final `Release`, or a plain
+    /// texture aliasing a kept released render target) is tracked separately.
+    fn adopt_released(&mut self, id: u64) {
+        if !self.set_released(id, false) {
+            return;
+        }
+        crate::d3d12x::slot_map::res_note(|r| r.adopted += 1);
+        self.told_rewritten(self.va, self.reach, liveness::next_seq());
+        if !self.from_memory() {
+            return;
+        }
+        self.invalidate_before(self.shape.mips);
+        self.mark_unsynced();
+        self.dormant_dirty
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.dormant
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     fn credit_expired(&self, frame: u64) -> bool {
@@ -1642,7 +1675,7 @@ impl Store {
                 e.twin.take(),
                 e.stencil_twin.take(),
                 e.packed4.take(),
-                e.read_depth.take(),
+                [e.read_depth.take(), e.paired_depth.take()],
             );
             (e.va, e.size, was_husk, held, gone, pins, e.born)
         };
@@ -1689,7 +1722,7 @@ impl Store {
         }
         let pins = ResidencyPins(e.residency, e.pinned);
         sync::retire_since(
-            (e.views, e.vk_image, e.twin, e.stencil_twin, e.packed4, e.read_depth, pins),
+            (e.views, e.vk_image, e.twin, e.stencil_twin, e.packed4, [e.read_depth, e.paired_depth], pins),
             since.unwrap_or(e.born),
         );
     }
@@ -1919,9 +1952,51 @@ struct ReadDepth {
     image: Arc<NativeImage>,
 }
 
-pub(super) fn read_depth(va: u64, image: VkImage) -> Option<(NativeImageHandle, VkImageView)> {
-    use crate::vk::ffi::{VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_IMAGE_VIEW_TYPE_2D};
+impl ReadDepth {
+    fn new((handle, image): (NativeImageHandle, Arc<NativeImage>)) -> Option<Self> {
+        use crate::vk::ffi::{VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_IMAGE_VIEW_TYPE_2D};
+        let view = backend::get()?.create_image_view(
+            handle.image, VK_IMAGE_VIEW_TYPE_2D, handle.format, VkComponentMapping::default(),
+            VkImageSubresourceRange::whole(VK_IMAGE_ASPECT_DEPTH_BIT, 1, 1),
+            VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, 0., false,
+        )?;
+        Some(Self { view: View::new(view, handle.format), handle, image })
+    }
+}
 
+static PAIRED: pengvin_core::cuts::Cut = pengvin_core::cuts::Cut::new(32);
+
+fn paired_twin(desc: &ResourceDesc) -> Option<(ReadDepth, (NativeImageHandle, Arc<NativeImage>))> {
+    let storage = twin_desc(desc)?;
+    let vk = backend::get()?;
+    if vk.host_gfx != pengvin_shader::HostGfx::Gfx12
+        || crate::vk::image::depth_family(desc.format) != Some(118)
+        || storage.format != 56
+        || desc.dimension != 3
+        || desc.depth_or_array_size != 1
+        || desc.sample_count > 1
+        || mip_count(desc) != 1
+        || desc.layout == texture::LAYOUT_ROW_MAJOR
+        || desc.layout == (texture::LAYOUT_SWIZZLE | texture::Swizzle::LINEAR.0)
+        || desc.width * u64::from(desc.height) < 1 << 20
+    {
+        return None;
+    }
+    PAIRED.register("clears-shared-depth");
+    let desc = ResourceDesc { format: 55, flags: 2, mip_levels: 1, ..*desc };
+    let storage = ResourceDesc { mip_levels: 1, ..storage };
+    let [depth, twin] = vk.held_shadow_pair(&desc, &storage)?;
+    let depth = ReadDepth::new(finish_native_image(&desc, Arc::new(depth), false))?;
+    Some((depth, finish_native_image(&storage, Arc::new(twin), true)))
+}
+
+pub(super) fn reads_the_twin(va: u64, depth: VkImage) -> bool {
+    let store = read_store();
+    let paired = |id: &u64| store.entries.get(id)?.paired_depth.as_ref().map(|paired| paired.handle.image);
+    store.at.get(&va).is_some_and(|ids| ids.iter().filter_map(paired).any(|image| image == depth))
+}
+
+pub(super) fn read_depth(va: u64, image: VkImage) -> Option<(NativeImageHandle, VkImageView)> {
     let (id, desc) = {
         let store = read_store();
         let id = store.at.get(&va)?.iter().copied().find(|id| {
@@ -1931,19 +2006,13 @@ pub(super) fn read_depth(va: u64, image: VkImage) -> Option<(NativeImageHandle, 
         if entry.twin_uav_mask.load(std::sync::atomic::Ordering::Acquire) & 1 == 0 {
             return None;
         }
-        if let Some(depth) = &entry.read_depth {
+        if let Some(depth) = entry.paired_depth.as_ref().filter(|_| PAIRED.on()).or(entry.read_depth.as_ref()) {
             return Some((depth.handle, depth.view.raw));
         }
         let read_dxgi = if entry.native?.format == crate::vk::ffi::VK_FORMAT_D16_UNORM_S8_UINT { 55 } else { 40 };
         (id, ResourceDesc { format: read_dxgi, flags: 2, mip_levels: 1, depth_or_array_size: 1, ..entry.desc })
     };
-    let (handle, keep) = allocate_native_image(&desc, None, false, false)?;
-    let view = backend::get()?.create_image_view(
-        handle.image, VK_IMAGE_VIEW_TYPE_2D, handle.format, VkComponentMapping::default(),
-        VkImageSubresourceRange::whole(VK_IMAGE_ASPECT_DEPTH_BIT, 1, 1),
-        VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, 0., false,
-    )?;
-    let fresh = ReadDepth { view: View::new(view, handle.format), handle, image: keep };
+    let fresh = ReadDepth::new(allocate_native_image(&desc, None, false, false)?)?;
     let mut store = write_store();
     let entry = store.entries.get_mut(&id)?;
     if entry.native?.image != image {
@@ -1957,7 +2026,7 @@ pub(super) fn read_depth(va: u64, image: VkImage) -> Option<(NativeImageHandle, 
 }
 
 struct Packed4 {
-    views: HashMap<ImageViewKey, View>,
+    views: ByView<View>,
     handle: NativeImageHandle,
     image: Arc<NativeImage>,
     scratch: crate::vk::VkBufferAlloc,
@@ -2057,7 +2126,7 @@ pub(crate) fn packed4_target(va: u64, image: VkImage, key: ImageViewKey) -> Opti
         let (handle, image) = allocate_native_image(&proxy_desc, None, false, false)?;
         Some((
             Packed4 {
-                views: HashMap::new(),
+                views: ByView::default(),
                 handle,
                 image,
                 scratch,
@@ -2204,11 +2273,12 @@ fn consider_alias_candidate(
 
 fn allocate_native_image_aliased_from(
     desc: &ResourceDesc,
+    place: Option<(u64, u64)>,
     allocation: crate::vk::memory::ImageMemory,
     twin: bool,
 ) -> Option<(NativeImageHandle, Arc<NativeImage>)> {
     let vk = backend::get()?;
-    let img = vk.create_native_image_aliased_from(desc, allocation)?;
+    let img = vk.create_native_image_aliased_from(desc, allocation, place)?;
     backend::note_target_place(desc, &img, "aliased");
     Some(finish_native_image(desc, img, twin))
 }
@@ -2256,9 +2326,7 @@ pub(crate) fn created_with_size(va: u64, desc: &ResourceDesc, allocated_size: Op
             spans::set(id, va, Some(room));
             e.reach = e.reach.min(room);
         }
-        if e.set_released(id, false) {
-            crate::d3d12x::slot_map::res_note(|r| r.adopted += 1);
-        }
+        e.adopt_released(id);
         if e.native.is_none() && wants_depth(desc) && !e.depth {
             e.depth = true;
             e.desc.flags |= 0x2;
@@ -2626,11 +2694,12 @@ fn ensure_reaching_urgent(
         None
     };
     let shared_shadow = pair.is_some();
+    let mut paired_depth = None;
     let (made, twin, bound_reason) = if let Some((depth, twin)) = pair {
         (Some(depth), Some(twin), "bound")
     } else {
         let made_with_reason = if let Some(alloc) = alias_primary
-            && let Some((h, i)) = allocate_native_image_aliased_from(&image_desc, alloc, false)
+            && let Some((h, i)) = allocate_native_image_aliased_from(&image_desc, place, alloc, false)
         {
             Some((h, i, "aliased_dsv"))
         } else if !sib_descs.is_empty() {
@@ -2642,12 +2711,15 @@ fn ensure_reaching_urgent(
         let made = made_with_reason.map(|(h, i, _)| (h, i));
         let twin = made.as_ref().and_then(|_| twin_desc(&image_desc)).and_then(|d| {
             if let Some(alloc) = alias_twin
-                && let Some(aliased) = allocate_native_image_aliased_from(&d, alloc, true)
+                && let Some(aliased) = allocate_native_image_aliased_from(&d, None, alloc, true)
             {
                 return Some(aliased);
             }
             if !sib_twin_descs.is_empty() {
                 allocate_native_image_aliased_min(&d, None, &sib_twin_descs, true).map(|(h, i, _)| (h, i))
+            } else if let Some((depth, twin)) = paired_twin(&image_desc) {
+                paired_depth = Some(Box::new(depth));
+                Some(twin)
             } else {
                 allocate_native_image(&d, None, false, true)
             }
@@ -2659,7 +2731,7 @@ fn ensure_reaching_urgent(
     let mut store = write_store();
     let placed = store.entries.get(&id).map(|e| e.native);
     if !matches!(placed, Some(None)) {
-        sync::retire_since((made, twin, stencil_twin), sync::now());
+        sync::retire_since((made, twin, stencil_twin, paired_depth), sync::now());
         return placed?.map(|_| (id, None));
     }
     let (native, image) = made?;
@@ -2682,6 +2754,10 @@ fn ensure_reaching_urgent(
     e.twin = twin;
     e.stencil_twin = stencil_twin;
     e.shared_shadow = shared_shadow;
+    if let Some(depth) = &paired_depth {
+        sync::init_image(depth.image.clone());
+    }
+    e.paired_depth = paired_depth;
     e.residency = crate::um::keep(e.va as usize, e.reach as usize, e.keep());
     if e.written_by_gpu() || e.desc.flags & 0x4 != 0 {
         let mirrors = e
@@ -2745,6 +2821,33 @@ pub(crate) fn image_memory() -> Vec<(u64, u64)> {
     drop(store);
     out.sort_unstable();
     out.dedup();
+    out
+}
+
+#[cfg(feature = "frame-work")]
+pub(super) const ROWS: &str = "va\tsize\tdimension\twidth\theight\tdepth\tmips\tformat\tflags\tsamples\trole\timage\tat\tbytes\tvk_format\tusage\tcreate\tlinear\tpaged\tcard_only\tshape";
+
+#[cfg(feature = "frame-work")]
+pub(super) fn rows() -> Vec<(String, Vec<(u64, u64)>)> {
+    let store = read_store();
+    let mut out = Vec::new();
+    for e in store.entries.values() {
+        let d = &e.desc;
+        let whole = e.vk_image.as_ref().map(|image| ("own", image));
+        let twins = [("depth twin", &e.twin), ("stencil twin", &e.stencil_twin)].into_iter().filter_map(|(role, twin)| twin.as_ref().map(|(_, image)| (role, image)));
+        for (role, image) in whole.into_iter().chain(twins) {
+            let (at, bytes) = image.address().unwrap_or((if image.owns_memory() { 0 } else { e.va }, image.memory_size));
+            let shape = crate::vk::recorded::image_shape(image.image).map_or_else(String::new, |shape| shape.map(|word| format!("{word:x}")).join(","));
+            let row = format!(
+                "{:x}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:x}\t{}\t{role}\t{:x}\t{at:x}\t{bytes}\t{}\t{:x}\t{:x}\t{}\t{}\t{}\t{shape}",
+                e.va, e.size, d.dimension, d.width, d.height, d.depth_or_array_size, e.shape.mips, d.format, d.flags, image.desc.samples,
+                image.image, image.format_info.vk_format, image.effective_usage, image.effective_flags,
+                u8::from(image.linear), u8::from(image.paged()), u8::from(image.card_only())
+            );
+            let span = if at == 0 || bytes == 0 { Vec::new() } else { vec![(at, bytes)] };
+            out.push((row, span));
+        }
+    }
     out
 }
 
@@ -3129,7 +3232,7 @@ pub(crate) fn view_mapping(format_info: &crate::vk::image::FormatInfo, key: &Ima
 struct Zero {
     native: NativeImageHandle,
     image: Arc<NativeImage>,
-    views: HashMap<ImageViewKey, View>,
+    views: ByView<View>,
 }
 
 /// By format, dimension and whether it is depth.
@@ -3152,7 +3255,7 @@ fn make_zero(desc: &ResourceDesc, depth: bool) -> Option<Zero> {
     let (image, _) = backend::get()?.create_native_image(&tiny, None, false)?;
     let (native, image) = finish_native_image(&tiny, image, false);
     sync::zero_image(image.clone());
-    Some(Zero { native, image, views: HashMap::new() })
+    Some(Zero { native, image, views: ByView::default() })
 }
 
 pub(crate) fn zero_view(desc: &ResourceDesc, key: ImageViewKey) -> Option<VkImageView> {
@@ -3275,9 +3378,13 @@ pub(crate) fn from_slot(va: u64, id: u64) -> Option<Arc<NativeImage>> {
 }
 
 pub(crate) fn native_at(va: u64, image: VkImage) -> Option<(Arc<NativeImage>, u64)> {
+    native_at_with_flags(va, image).map(|(native, size, _)| (native, size))
+}
+
+pub(super) fn native_at_with_flags(va: u64, image: VkImage) -> Option<(Arc<NativeImage>, u64, u32)> {
     let store = read_store();
     let e = store.at.get(&va)?.iter().filter_map(|id| store.entries.get(id)).find(|e| e.native.is_some_and(|n| n.image == image))?;
-    Some((e.vk_image.clone()?, e.size))
+    Some((e.vk_image.clone()?, e.size, e.desc.flags))
 }
 
 pub(crate) fn lookup(resource: &Made) -> Option<(NativeImageHandle, ResourceDesc)> {
@@ -4983,8 +5090,8 @@ pub(crate) fn record_compactions(cmd: VkCommandBuffer, jobs: &mut [CompactDone])
             .copies()
             .iter()
             .map(|&(src_va, dst_va, size)| {
-                let (src_buf, src_offset) = crate::um::identity_buffer_at(src_va, size)?;
-                let (dst_buf, dst_offset) = crate::um::identity_buffer_at(dst_va, size)?;
+                let (src_buf, src_offset) = crate::um::transfer_buffer_at(src_va, size)?;
+                let (dst_buf, dst_offset) = crate::um::transfer_buffer_at(dst_va, size)?;
                 Some((
                     src_buf,
                     dst_buf,
@@ -6270,6 +6377,155 @@ mod retile_ownership_tests {
         assert_ne!(other, kept, "another layout is another texture");
         assert!(store.entries.contains_key(&kept) && store.entries[&kept].released);
         assert!(!whole_unmapped(&store.entries[&kept]));
+    }
+
+    #[test]
+    fn created_with_size_adopts_released_memory_texture_and_defers_retile_until_first_use() {
+        use std::sync::atomic::Ordering;
+        let _isolation = isolate();
+        let va = 0x50_0000_0000;
+        let desc = ResourceDesc {
+            dimension: 3,
+            alignment: 0,
+            width: 4,
+            height: 4,
+            depth_or_array_size: 2,
+            mip_levels: 2,
+            format: 28,
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 1,
+            flags: 0,
+        };
+        let id = {
+            let mut store = write_store();
+            let entry = TrackedTexture::new(va, &desc);
+            entry.clear_pending();
+            let id = store.insert(entry);
+            let e = store.entries.get_mut(&id).unwrap();
+            with_image(e);
+            for level in &e.levels {
+                level.0.store(Level::WHOLE, Relaxed);
+            }
+            assert!(e.set_released(id, true));
+            id
+        };
+        DIRTY.lock().unwrap().retain(|&x| x != id);
+        assert!(!texture_in(va, 0x1000), "span unwatched while released");
+
+        let adopted = created_with_size(va, &desc, None).expect("reuses released entry");
+        assert_eq!(adopted.0.get(), id);
+        assert!(texture_in(va, 0x1000), "span re-registered on adoption");
+        {
+            let store = read_store();
+            let e = &store.entries[&id];
+            assert!(!e.released);
+            assert_eq!(e.owners, 1);
+            assert!(e.reachable_dirty(), "all mips marked dirty on adoption");
+            assert!(
+                e.levels.iter().all(|l| l.0.load(Relaxed) == Level::MARKED),
+                "WHOLE cleared and MARKED set on every level"
+            );
+            assert!(e.dormant.load(Ordering::Acquire), "retile held dormant until first use");
+            assert!(e.dormant_dirty.load(Ordering::Acquire));
+            assert!(!e.queued(), "not queued at creation before pixels are written");
+        }
+        assert!(!DIRTY.lock().unwrap().contains(&id), "not in DIRTY before first use");
+
+        // An intervening retile pass before the first view/use must not consume dirty bits.
+        let (jobs, urgent) = take_jobs(retile_take::PENDING, vec![id]);
+        assert!(jobs.is_empty() && urgent.is_empty());
+        {
+            let store = read_store();
+            let e = &store.entries[&id];
+            assert!(e.reachable_dirty(), "dirty bits preserved across intervening submit");
+            assert!(e.dormant_dirty.load(Ordering::Acquire));
+            // First view/use names the texture, waking and queuing it onto DIRTY.
+            assert!(!e.name(id));
+            assert!(!e.dormant.load(Ordering::Acquire));
+            assert!(!e.dormant_dirty.load(Ordering::Acquire));
+            assert!(e.queued(), "queued once named");
+        }
+        assert!(DIRTY.lock().unwrap().contains(&id));
+
+        DIRTY.lock().unwrap().retain(|&x| x != id);
+        write_store().retire(id, &|| "test cleanup".into());
+    }
+
+    #[test]
+    fn adopting_an_evicted_released_texture_queues_when_named() {
+        use std::sync::atomic::Ordering;
+        let _isolation = isolate();
+        let va = 0x52_0000_0000;
+        let desc = ResourceDesc {
+            dimension: 3,
+            alignment: 0,
+            width: 4,
+            height: 4,
+            depth_or_array_size: 2,
+            mip_levels: 2,
+            format: 28,
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 1,
+            flags: 0,
+        };
+        let id = {
+            let mut store = write_store();
+            let entry = TrackedTexture::new(va, &desc);
+            entry.clear_pending();
+            let id = store.insert(entry);
+            let e = store.entries.get_mut(&id).unwrap();
+            with_image(e);
+            e.evicted.store(true, Ordering::Release);
+            assert!(e.set_released(id, true));
+            id
+        };
+        DIRTY.lock().unwrap().retain(|&x| x != id);
+
+        let adopted = created_with_size(va, &desc, None).expect("reuses evicted released entry");
+        assert_eq!(adopted.0.get(), id);
+        {
+            let store = read_store();
+            let e = &store.entries[&id];
+            assert!(e.evicted.load(Ordering::Acquire));
+            assert!(!e.queued(), "evicted entry stays unqueued at creation");
+            assert!(e.name(id), "first use brings evicted entry back");
+            assert!(!e.evicted.load(Ordering::Acquire));
+            assert!(!e.dormant.load(Ordering::Acquire));
+            assert!(e.queued());
+        }
+        assert!(DIRTY.lock().unwrap().contains(&id));
+
+        DIRTY.lock().unwrap().retain(|&x| x != id);
+        write_store().retire(id, &|| "test cleanup".into());
+    }
+
+    #[test]
+    fn adopting_a_released_render_target_preserves_whole_and_does_not_queue_retile() {
+        use std::sync::atomic::Ordering;
+        let _isolation = isolate();
+        let mut store = Store::default();
+        let va = 0x54_0000;
+        let id = tracked_texture(&mut store, va);
+        {
+            let e = store.entries.get_mut(&id).unwrap();
+            e.desc.flags = 0x1; // render target, not from_memory()
+            with_image(e);
+            for level in &e.levels {
+                level.0.store(Level::WHOLE, Relaxed);
+            }
+            assert!(e.set_released(id, true));
+        }
+        store.entries.get_mut(&id).unwrap().adopt_released(id);
+        let e = &store.entries[&id];
+        assert!(!e.released);
+        assert!(!e.reachable_dirty());
+        assert!(!e.dormant.load(Ordering::Acquire));
+        assert!(
+            e.levels.iter().all(|l| l.0.load(Relaxed) == Level::WHOLE),
+            "render target retains WHOLE state on adoption"
+        );
     }
 
     #[test]

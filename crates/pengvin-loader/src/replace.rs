@@ -6,6 +6,7 @@ use pengvin_probe::Mutex;
 
 use pengvin_linux::mem::{Left, PatchError};
 
+use crate::detour::{DetourError, call_site};
 use crate::near::{absolute_jump, emit_near_stub, jump};
 
 const JMP: u8 = 0xE9;
@@ -115,6 +116,15 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 static PLACED: Mutex<Vec<(Range<usize>, String)>> = Mutex::new(Vec::new());
+
+/// A call `replace_all` rewrote: where it is, its bytes now and the function they reach.
+struct Rewritten {
+    at: usize,
+    now: [u8; 5],
+    with: usize,
+}
+
+static REWRITTEN: Mutex<Vec<Rewritten>> = Mutex::new(Vec::new());
 
 struct Write<'a> {
     name: &'a str,
@@ -274,7 +284,6 @@ unsafe fn replace_reporting(
             } {
                 Some(rel) => rel,
                 None => {
-                    give_back_relays(&writes, &[]);
                     return Err(ReplaceError::NoRoom {
                         name: name.to_owned(),
                         at,
@@ -302,6 +311,16 @@ unsafe fn replace_reporting(
             .iter()
             .map(|w| (w.at..w.at + w.new.len(), w.name.to_owned())),
     );
+    REWRITTEN
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .extend(writes.iter().zip(&plan).filter(|(w, _)| w.new[0] == CALL).map(
+            |(w, &(.., with, _))| Rewritten {
+                at: w.at,
+                now: std::array::from_fn(|i| w.new[i]),
+                with,
+            },
+        ));
     drop(placed);
     for w in &writes {
         report(w);
@@ -396,30 +415,11 @@ fn give_back(text: &mut impl Text, left: &[(Range<usize>, i32)], writable: &mut 
     }
 }
 
-fn unused_relays(writes: &[Write], live: &[usize]) -> Vec<usize> {
-    writes
-        .iter()
-        .enumerate()
-        .filter(|(j, _)| !live.contains(j))
-        .filter_map(|(_, w)| w.relay)
-        .collect()
-}
-
-fn give_back_relays(writes: &[Write], live: &[usize]) {
-    for relay in unused_relays(writes, live)
-        .into_iter()
-        .filter_map(|r| std::ptr::NonNull::new(r as *mut u8))
-    {
-        pengvin_linux::mem::unmap_near(relay);
-    }
-}
-
 fn failure(
     writes: &[Write],
     failed: Failed,
     placed: &mut Vec<(Range<usize>, String)>,
 ) -> ReplaceError {
-    give_back_relays(writes, &failed.live);
     let live: Vec<(String, usize)> = failed
         .live
         .iter()
@@ -478,6 +478,35 @@ pub unsafe fn rewrite_call(
     };
     // SAFETY: as this function's contract.
     unsafe { replace_all(&[], &[call]) }.map(|r| r[0])
+}
+
+/// Points the title's direct call at `at` to `hook`, also when [`replace_all`] rewrote it before,
+/// and returns the function it reached until now, for `hook` to call.
+///
+/// # Safety
+/// As [`call_site`], with `expected` the title's own bytes there.
+pub unsafe fn chain_call(
+    at: usize,
+    expected: &[u8; 5],
+    hook: usize,
+) -> Result<usize, DetourError> {
+    // SAFETY: mapped code, by contract.
+    let found = unsafe { (at as *const [u8; 5]).read() };
+    let reached = if found == *expected {
+        let [_, a, b, c, d] = found;
+        (at + 5).wrapping_add_signed(i32::from_le_bytes([a, b, c, d]) as isize)
+    } else {
+        REWRITTEN
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .find(|r| r.at == at && r.now == found)
+            .ok_or(DetourError::OtherCode(at))?
+            .with
+    };
+    // SAFETY: as this function's contract; `found` was read above.
+    unsafe { call_site(at, &found, hook) }?;
+    Ok(reached)
 }
 
 #[cfg(test)]
@@ -582,6 +611,30 @@ mod tests {
         call[0] = CALL;
         assert_eq!(bytes(at + SITE, 5), call);
         assert_eq!(perms(at), "r-xp");
+    }
+
+    #[test]
+    fn a_chained_call_returns_what_it_reached_and_refuses_code_of_others() {
+        extern "win64" fn sum(rcx: usize, rdx: usize) -> usize {
+            rcx + rdx
+        }
+        let hook = sum as *const () as usize;
+        let (stock, taken, other) = (title(), title(), title());
+        // SAFETY: the callers' direct calls, which nothing runs now.
+        unsafe {
+            rewrite_call("taken", taken + SITE, CALL_BYTES, ours()).unwrap();
+            call_site(other + SITE, &CALL_BYTES, ours()).unwrap();
+            assert_eq!(
+                chain_call(stock + SITE, &CALL_BYTES, hook).unwrap(),
+                stock + CALLEE
+            );
+            assert_eq!(chain_call(taken + SITE, &CALL_BYTES, hook).unwrap(), ours());
+            assert!(matches!(
+                chain_call(other + SITE, &CALL_BYTES, hook),
+                Err(DetourError::OtherCode(at)) if at == other + SITE
+            ));
+        }
+        assert_eq!([stock, taken, other].map(|at| run(at, 6, 7)), [13, 13, 42]);
     }
 
     #[test]
@@ -1040,41 +1093,6 @@ mod tests {
                 "{page:#x}: {again:?}"
             );
         }
-    }
-
-    #[test]
-    fn a_failed_group_gives_back_every_relay_but_those_of_writes_still_in() {
-        // Which relays go back is decided as data: whether an address is still mapped cannot be
-        // asked here, since another test's stub may take a page the moment it is given back.
-        let mut writes = three();
-        for (w, relay) in writes.iter_mut().zip([0x1000, 0x2000, 0x3000]) {
-            w.relay = Some(relay);
-        }
-        assert_eq!(unused_relays(&writes, &[1]), [0x1000, 0x3000]);
-        assert_eq!(unused_relays(&writes, &[]), [0x1000, 0x2000, 0x3000]);
-        writes[0].relay = None;
-        assert_eq!(unused_relays(&writes, &[2]), [0x2000]);
-    }
-
-    #[test]
-    fn a_relay_given_back_is_unmapped() {
-        let at = title();
-        let relay = Cell::new(0);
-        // SAFETY: a stub of our own, which nothing jumps to.
-        unsafe {
-            emit_near_stub("test", at + CALLEE, |stub| {
-                relay.set(stub);
-                Some(absolute_jump(ours()).to_vec())
-            })
-        }
-        .unwrap();
-        let mut writes = three();
-        writes[0].relay = Some(relay.get());
-        writes[1].relay = None;
-        writes[2].relay = None;
-        give_back_relays(&writes, &[0]);
-        assert!(pengvin_linux::mem::query(relay.get()).is_some());
-        give_back_relays(&writes, &[]);
     }
 
     #[test]

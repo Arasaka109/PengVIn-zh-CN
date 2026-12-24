@@ -116,6 +116,7 @@ pub fn step_spec(steps: &Steps, unit: Option<String>, work: Work) -> Spec<StepHa
         unit: unit.filter(|_| steps.scoped).map(|name| Unit {
             name,
             memory_mib: steps.memory_mib,
+            cpu_weight: None,
             swap: steps.settings.run.swap_max,
             stop_within_s: None,
         }),

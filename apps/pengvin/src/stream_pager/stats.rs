@@ -119,10 +119,7 @@ impl Limits {
         // SAFETY: getrlimit writes the one struct it is given.
         let fds = (unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } == 0)
             .then_some(limit.rlim_cur);
-        let maps = std::fs::read_to_string("/proc/sys/vm/max_map_count")
-            .ok()
-            .and_then(|text| text.trim().parse().ok());
-        Limits { fds, maps }
+        Limits { fds, maps: pengvin_linux::mem::most_maps() }
     }
 }
 

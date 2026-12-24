@@ -113,6 +113,7 @@ pub(crate) enum Native {
     SetCamCoord,
     SetCamRot,
     SetCamFov,
+    IsCamRendering,
     IsScreenFadedIn,
     GetIsLoadingScreenActive,
     IsLoadSceneActive,
@@ -161,6 +162,7 @@ pub(crate) enum Native {
     CurrentWeapon,
     CarryingWeapon,
     WeaponAmmoType,
+    WeaponGroup,
     SetAmmo,
     AmmoCount,
     IsReloading,
@@ -188,6 +190,7 @@ pub(crate) enum Native {
     IsPlayerInteractiveFocusing,
     IsThisModelAHeli,
     IsThisModelAPlane,
+    IsThisModelABike,
     GetSelectedPedWeapon,
     RightHandEntity,
     LeftHandEntity,
@@ -480,6 +483,9 @@ const FLIGHT_NATIVES: [(Native, &str, u64, usize); 5] = [
     (Native::SetCamRot, "SET_CAM_ROT", 0xF528_78E6_9C20_597E, 0x3CD_67E0),
     (Native::SetCamFov, "SET_CAM_FOV", 0x7726_2BD6_D899_91A6, 0x3CD_6640),
 ];
+const VIEW_PHASE_NATIVES: [(Native, &str, u64, usize); 1] = [
+    (Native::IsCamRendering, "IS_CAM_RENDERING", 0x3AC9_2C60_BBEA_0759, 0x03CD_3BA0),
+];
 const LOADING_NATIVES: [(Native, &str, u64, usize); 3] = [
     (Native::IsScreenFadedIn, "IS_SCREEN_FADED_IN", 0x0430_B50D_C806_5BD9, 0x3CD_48C0),
     (Native::GetIsLoadingScreenActive, "GET_IS_LOADING_SCREEN_ACTIVE", 0x6F9A_64F3_8E2B_40A7, 0x3CC_E040),
@@ -535,7 +541,7 @@ const WORLD_NATIVES: [(Native, &str, u64, usize); 12] = [
         0x44F_D090,
     ),
 ];
-const DRIVING_NATIVES: [(Native, &str, u64, usize); 56] = [
+const DRIVING_NATIVES: [(Native, &str, u64, usize); 57] = [
     (Native::DispatchAlways, "_SET_CRIME_INCIDENT_DISPATCH_ALWAYS", 0xC62E_B718_0D2D_9B96, 0x3E9_02E0),
     (Native::DispatchDelay, "_SET_CRIME_INCIDENT_DISPATCH_DELAY", 0x4095_C5D4_D9C3_7B64, 0x3E9_0330),
     (Native::LastVehicle, "GET_PLAYERS_LAST_VEHICLE", 0xF4F4_E615_D069_188D, 0x450_1530),
@@ -556,6 +562,7 @@ const DRIVING_NATIVES: [(Native, &str, u64, usize); 56] = [
     (Native::CurrentWeapon, "GET_CURRENT_PED_WEAPON", 0x465F_E2AB_C578_1BB4, 0x4A8_2950),
     (Native::CarryingWeapon, "IS_PED_CARRYING_WEAPON", 0x2BD7_4AAD_0D65_E791, 0x4A8_92B0),
     (Native::WeaponAmmoType, "GET_PED_AMMO_TYPE_FROM_WEAPON", 0xCD94_608B_8015_2C74, 0x4A8_4FB0),
+    (Native::WeaponGroup, "GET_WEAPONTYPE_GROUP", 0xAE66_00DA_1235_EB35, 0x4A8_7C60),
     (Native::SetAmmo, "SET_PED_AMMO_BY_TYPE", 0xEE18_9281_A02E_1E0F, 0x4A9_0910),
     (Native::AmmoCount, "GET_PED_AMMO_BY_TYPE", 0xAA86_B93E_C62D_DFCE, 0x4A8_4F50),
     (Native::IsReloading, "IS_PED_RELOADING", 0x739B_A6AE_DB4E_FF39, 0x4BD_1550),
@@ -595,10 +602,11 @@ const DRIVING_NATIVES: [(Native, &str, u64, usize); 56] = [
     (Native::ClearFollowView, "_CLEAR_FOLLOW_PED_CAM_VIEW_MODE", 0x94C7_B901_D0D1_98CD, 0x3CC_E2B0),
 ];
 // The player tick uses this whole group whenever keyboard and mouse are enabled.
-const RICO_NATIVES: [(Native, &str, u64, usize); 7] = [
+const RICO_NATIVES: [(Native, &str, u64, usize); 8] = [
     (Native::IsPlayerInteractiveFocusing, "_IS_PLAYER_INTERACTIVE_FOCUSING", 0xF8F7_1B7D_E5AE_4019, 0x450_32B0),
     (Native::IsThisModelAHeli, "IS_THIS_MODEL_A_HELI", 0x6241_EB3F_464A_92E9, 0x4A8_98A0),
     (Native::IsThisModelAPlane, "IS_THIS_MODEL_A_PLANE", 0x5350_7852_9427_C5E3, 0x4A8_9960),
+    (Native::IsThisModelABike, "IS_THIS_MODEL_A_BIKE", 0xDEDA_3388_8CCE_42E0, 0x4A8_9780),
     (Native::HasNitrous, "_HAS_NITROUS", 0xCAC4_3A3D_F623_52DD, 0x4A8_8170),
     (Native::GetSelectedPedWeapon, "GET_SELECTED_PED_WEAPON", 0xA8FE_D254_7BDA_3A0F, 0x4A8_5C40),
     (Native::RightHandEntity, "_GET_ENTITY_ATTACHED_TO_PED_RIGHT_HAND", 0x562E_4C2A_72A2_0A2F, 0x3C0_9990),
@@ -610,6 +618,7 @@ const TOTAL_NATIVES: usize = NATIVES.len()
     + DOWNTOWN_NATIVES.len()
     + MENU_NATIVES.len()
     + FLIGHT_NATIVES.len()
+    + VIEW_PHASE_NATIVES.len()
     + LOADING_NATIVES.len()
     + STARTUP_NATIVES.len()
     + CAMERA_NATIVES.len()
@@ -623,6 +632,7 @@ fn native_labels() -> impl Iterator<Item = (Native, &'static str)> {
         .chain(&DOWNTOWN_NATIVES)
         .chain(&MENU_NATIVES)
         .chain(&FLIGHT_NATIVES)
+        .chain(&VIEW_PHASE_NATIVES)
         .chain(&LOADING_NATIVES)
         .chain(&STARTUP_NATIVES)
         .chain(&CAMERA_NATIVES)
@@ -1089,6 +1099,19 @@ impl Natives<'_> {
     }
     pub(crate) fn title_base(&self) -> usize {
         self.0.base
+    }
+    pub(crate) fn is_script_camera_rendering(&self, handle: i32) -> bool {
+        self.0.handlers[Native::IsCamRendering as usize] != 0
+            && self
+                .call(
+                    Native::IsCamRendering,
+                    &mut crate::route::cells(&[u64::from(handle as u32)]),
+                    1,
+                    1,
+                )
+                .0[0]
+                & 0xff
+                != 0
     }
     pub(crate) fn call(&self, native: Native, args: &mut Cells, argc: usize, retc: usize) -> Cells {
         let mut ret = Cells([0; 16]);
@@ -1803,7 +1826,7 @@ fn once_rot(rot: [f32; 3]) {
 
 /// Up, right and forward of a camera turned by (pitch, roll, heading) in rotation order 2: heading about z, then
 /// pitch about x, then roll about y, applied to the camera's own right x, forward y and up z.
-fn axes([pitch, roll, heading]: [f32; 3]) -> [[f32; 3]; 3] {
+pub(crate) fn axes([pitch, roll, heading]: [f32; 3]) -> [[f32; 3]; 3] {
     let ((sp, cp), (sr, cr), (sh, ch)) = (pitch.sin_cos(), roll.sin_cos(), heading.sin_cos());
     let forward = [-sh * cp, ch * cp, sp];
     let right = [ch * cr - sh * sp * sr, sh * cr + ch * sp * sr, -cp * sr];
@@ -2100,7 +2123,9 @@ unsafe fn install(
         .iter()
         .chain(&STARTUP_NATIVES)
         .filter(|native| phases && !startup && !player_camera(native.0) && PHASE_NATIVES.contains(&native.0));
-    let active = active.chain(reads);
+    let active = active
+        .chain(reads)
+        .chain(VIEW_PHASE_NATIVES.iter().filter(|_| flight));
     let ids: Vec<u64> = active.clone().map(|n| n.2).collect();
     let title_functions = functions(base, pdata);
     let found = find_handlers(bytes, text_range.clone(), &title_functions, &ids);
@@ -2111,6 +2136,9 @@ unsafe fn install(
         let missing = if index < required { &mut refused } else { &mut unread };
         match found {
             Ok(at) if at == expected => handlers[native as usize] = base + at,
+            _ if native == Native::IsCamRendering => {
+                tracing::warn!("camera flight: IS_CAM_RENDERING did not match");
+            }
             Ok(at) => missing.push(format!(
                 "{name} found at +{at:#x}, 1.0.2.1 has it at +{expected:#x}"
             )),
@@ -2199,6 +2227,12 @@ unsafe fn install(
         // SAFETY: the caller's promise; StopRendering's bytes were compared just above.
         unsafe { crate::route::flight::install_guard(base) }
             .map_err(|e| anyhow::anyhow!("camera flight: the guard on StopRendering: {e}"))?;
+        if handlers[Native::IsCamRendering as usize] != 0 {
+            // SAFETY: title threads have not started and the hook verifies its own call bytes.
+            if let Err(why) = unsafe { crate::route::view_phase::install(base, bytes) } {
+                tracing::warn!(%why, "camera flight: view-phase sampling unavailable");
+            }
+        }
     }
     tracing::info!(
         "script hook: {} natives found by their ids in {} ms",
@@ -2274,6 +2308,7 @@ pub(crate) fn known_natives() -> impl Iterator<Item = (&'static str, u64, usize)
         .chain(&DOWNTOWN_NATIVES)
         .chain(&MENU_NATIVES)
         .chain(&FLIGHT_NATIVES)
+        .chain(&VIEW_PHASE_NATIVES)
         .chain(&LOADING_NATIVES)
         .chain(&STARTUP_NATIVES)
         .chain(&CAMERA_NATIVES)
@@ -2576,6 +2611,7 @@ mod tests {
             .chain(&DOWNTOWN_NATIVES)
             .chain(&MENU_NATIVES)
             .chain(&FLIGHT_NATIVES)
+            .chain(&VIEW_PHASE_NATIVES)
             .chain(&LOADING_NATIVES)
             .chain(&STARTUP_NATIVES)
             .chain(&CAMERA_NATIVES)

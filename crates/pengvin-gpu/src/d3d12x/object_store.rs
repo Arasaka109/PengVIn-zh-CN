@@ -7,6 +7,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 mod budget;
 pub(super) mod catalog;
 pub(super) mod family;
+mod kept;
+mod layout;
+pub(super) use layout::set_zero_only;
 mod receipts;
 pub(super) mod translation;
 
@@ -99,6 +102,7 @@ pub(crate) struct ObjectStoreIdentity {
     pub shader_binary_version: u32,
     pub bindings: [u8; 32],
     pub layout: [u8; 32],
+    pub(super) indexed: Option<layout::Indexed>,
 }
 
 impl ObjectStoreIdentity {
@@ -114,6 +118,7 @@ impl ObjectStoreIdentity {
             shader_binary_version,
             bindings: *blake3::hash(b"pengvin-stage-content-v1").as_bytes(),
             layout: *blake3::hash(layout).as_bytes(),
+            indexed: layout::Indexed::of(device.0, layout),
         }
     }
 
@@ -222,8 +227,9 @@ pub(crate) struct ObjectStore {
     spirv_root: PathBuf,
     merged_root: PathBuf,
     leases: [Option<File>; 3],
+    kept: kept::Kept,
     pub(super) catalog: Option<catalog::Catalog>,
-    peers: Vec<PathBuf>,
+    peers: Vec<layout::Peer>,
     pub(super) identity: ObjectStoreIdentity,
     hits: AtomicU64,
     delta_hits: AtomicU64,
@@ -252,11 +258,18 @@ impl ObjectStore {
             })
             .ok();
         if read_ahead::on() {
-            read_ahead::start(&root, catalog.as_ref().map(|c| c.receipts.stages.clone()).unwrap_or_default());
+            read_ahead::start(&root, catalog.as_ref().map(|c| c.receipts.stages.clone()).unwrap_or_default(), identity.device.0);
         } else {
             report_cache_opened(&root, || read_ahead::listed_count(&root));
         }
-        let peers = catalog.as_ref().map(catalog::Catalog::peers).unwrap_or_default();
+        let mut peers = catalog.as_ref().map(catalog::Catalog::peers).unwrap_or_default();
+        if identity.indexed.is_some() && let Some(catalog) = &catalog {
+            for (path, changed) in catalog.previous_stores() {
+                if path.is_dir() {
+                    peers.push(layout::Peer { path, same_driver: true, nvk_compatible: true, same_layout: !changed });
+                }
+            }
+        }
         Self {
             catalog,
             peers,
@@ -265,6 +278,7 @@ impl ObjectStore {
             spirv_root,
             merged_root,
             leases,
+            kept: kept::Kept::default(),
             hits: AtomicU64::new(0),
             delta_hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
@@ -286,9 +300,10 @@ impl ObjectStore {
         let open = self.dir_names();
         let budget = crate::settings::settings().shader_cache_bytes;
         let active = budget::Active::of(self);
-        let pruned = std::thread::Builder::new()
-            .name("shader-objects-prune".into())
-            .spawn(move || budget::maintain(&base, &open, budget, active));
+        let pruned = pengvin_linux::thread::spawn(pengvin_linux::thread::Class::Background, "shader-objects-prune", 0, move || {
+            let _ = pengvin_linux::thread::fall_behind();
+            budget::maintain(&base, &open, budget, active)
+        });
         if let Err(err) = pruned {
             tracing::warn!(%err, "shader objects of other identities left on disk");
         }
@@ -315,8 +330,16 @@ impl ObjectStore {
         dir.join(&hex[..2]).join(format!("{hex}.{ENTRY_EXT}"))
     }
 
+    pub(super) fn verified_spirv(&self, key: &[u8; 32]) -> Option<[u8; 32]> {
+        self.catalog.as_ref()?.receipts.stages.verified(key)
+    }
+
     fn content(&self, key: &[u8; 32]) -> [u8; 32] {
-        self.catalog.as_ref().map_or_else(|| receipts::exact(key), |c| c.receipts.stages.resolve(key))
+        self.verified_spirv(key).unwrap_or_else(|| receipts::exact(key))
+    }
+
+    fn kept(&self, content: &[u8; 32]) -> Option<Vec<u8>> {
+        (!SET_ASIDE.load(Ordering::Relaxed)).then(|| self.kept.get(content)).flatten()
     }
 
     fn entry_path(&self, key: &[u8; 32]) -> PathBuf {
@@ -327,6 +350,11 @@ impl ObjectStore {
         let _timer = pengvin_core::measurement::instruments::sum_ns("shader.lookup_ns");
         if SET_ASIDE.load(Ordering::Relaxed) {
             return None;
+        }
+        if let Some(mut raw) = self.kept(spirv_key).filter(|raw| check_entry(raw).is_ok()) {
+            raw.drain(..HEADER_LEN);
+            self.bytes_loaded.fetch_add(raw.len() as u64, Ordering::Relaxed);
+            return Some(raw);
         }
         self.read_content(&self.spirv_root, spirv_key)
             .or_else(|| self.read_content(&self.root, spirv_key))
@@ -359,20 +387,62 @@ impl ObjectStore {
         Some(raw)
     }
 
+    pub(super) fn has_prior_binary(&self, input: &[u8; 32]) -> bool {
+        self.catalog.as_ref().is_some_and(|catalog| {
+            catalog.prior_contents(input).iter().any(|content| self.contains_spirv(content) || self.peer_has_spirv(content))
+        })
+    }
+
+    pub(super) fn peer_has_spirv(&self, spirv: &[u8; 32]) -> bool {
+        self.peers.iter().any(|peer| {
+            peer.nvk_compatible && Self::entry_path_in(&peer.path, spirv).is_file()
+        })
+    }
+
+    pub(super) fn restore_primary(&self, key: &[u8; 32], spirv: &[u8; 32]) {
+        if !Self::keeps() || self.verified_spirv(key).as_ref() != Some(spirv) || self.contains(key) {
+            return;
+        }
+        let path = Self::entry_path_in(&self.spirv_root, spirv);
+        let Ok(raw) = std::fs::read(&path) else { return };
+        let Ok(digest) = check_entry(&raw) else { return };
+        let header = raw[..HEADER_LEN].try_into().unwrap();
+        let link = |a: &Path, b: &Path| std::fs::hard_link(a, b);
+        if self.adopt_spirv_entry(key, &path, header, &raw[HEADER_LEN..], &link).is_ok()
+            && let Some(catalog) = &self.catalog
+        {
+            catalog.binary(key, digest.as_bytes(), 0);
+        }
+    }
+
+    pub(super) fn layout_changed(&self) -> bool {
+        self.peers.iter().any(|peer| !peer.same_layout)
+    }
+
     pub(super) fn recover(
         &self,
         vk: &super::backend::VkBackend,
         input: &super::objects::StageInput,
         spirv: &[u8; 32],
+        words: &[u32],
     ) -> Option<crate::vk::ffi::VkShaderEXT> {
         use super::backend::{ShaderCode, ShaderError};
-        if !Self::keeps() {
+        if !Self::keeps() || self.peers.is_empty() {
             return None;
         }
         let catalog = self.catalog.as_ref()?;
         let object = input.key();
-        for dir in &self.peers {
-            let Ok(raw) = std::fs::read(Self::entry_path_in(dir, spirv)) else {
+        let nvk = vk.ctx.host().shader_target().is_some_and(|target| target.nvk_ir);
+        let mut common = None;
+        for peer in &self.peers {
+            if nvk && !peer.nvk_compatible {
+                continue;
+            }
+            if !peer.same_layout && (!nvk || !*common.get_or_insert_with(|| layout::set_zero_only(words))) {
+                continue;
+            }
+            let path = Self::entry_path_in(&peer.path, spirv);
+            let Ok(raw) = std::fs::read(&path) else {
                 continue;
             };
             let Ok(digest) = check_entry(&raw) else { continue };
@@ -381,11 +451,23 @@ impl ObjectStore {
             }
             match vk.create_shader_object(&input.desc(ShaderCode::Binary(&raw[HEADER_LEN..]))) {
                 Ok(shader) => {
-                    if let Ok(binary) = vk.shader_object_binary(shader) {
+                    if peer.same_driver && Self::keeps() {
+                        let binary = &raw[HEADER_LEN..];
+                        let header = raw[..HEADER_LEN].try_into().unwrap();
+                        let link = |a: &Path, b: &Path| std::fs::hard_link(a, b);
+                        if self.adopt_spirv_entry(&object, &path, header, binary, &link).is_ok() {
+                            let alias = Self::entry_path_in(&self.spirv_root, spirv);
+                            let _ = self.link_identical(&path, &alias, digest.as_bytes());
+                            catalog.binary(&object, digest.as_bytes(), 0);
+                        }
+                    } else if let Ok(binary) = vk.shader_object_binary(shader) {
                         let _ = self.save_with_spirv(&object, Some(spirv), true, &binary);
                     }
                     catalog::recovered();
                     catalog.recovered.fetch_add(1, Ordering::Relaxed);
+                    if !peer.same_layout {
+                        catalog.layout_hits.fetch_add(1, Ordering::Relaxed);
+                    }
                     return Some(shader);
                 }
                 Err(ShaderError::Driver(crate::vk::ffi::VK_INCOMPATIBLE_SHADER_BINARY_EXT)) => {
@@ -404,7 +486,8 @@ impl ObjectStore {
 
     pub(crate) fn contains_spirv(&self, spirv_key: &[u8; 32]) -> bool {
         !SET_ASIDE.load(Ordering::Relaxed)
-            && (Self::entry_path_in(&self.spirv_root, spirv_key).is_file()
+            && (self.kept.has(spirv_key)
+                || Self::entry_path_in(&self.spirv_root, spirv_key).is_file()
                 || Self::entry_path_in(&self.root, spirv_key).is_file())
     }
 
@@ -464,9 +547,11 @@ impl ObjectStore {
         if SET_ASIDE.load(Ordering::Relaxed) {
             return None;
         }
-        let path = self.entry_path(key);
-        let start = pengvin_probe::ON.then(std::time::Instant::now);
-        let mut raw = match std::fs::read(&path) {
+        let content = self.content(key);
+        let path = Self::entry_path_in(&self.root, &content);
+        let kept = self.kept.get(&content);
+        let start = (pengvin_probe::ON && kept.is_none()).then(std::time::Instant::now);
+        let mut raw = match kept.map_or_else(|| std::fs::read(&path), Ok) {
             Ok(bytes) => bytes,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 self.misses.fetch_add(1, Ordering::Relaxed);
@@ -496,8 +581,22 @@ impl ObjectStore {
         Some(raw)
     }
 
+    pub(super) fn keep_ahead(&self, content: &[u8; 32]) -> Option<usize> {
+        let raw = std::fs::read(Self::entry_path_in(&self.root, content)).ok()?;
+        check_entry(&raw).ok()?;
+        self.kept.keep(content, &raw)
+    }
+
+    pub(super) fn keeps_no_more(&self) -> bool {
+        self.kept.full()
+    }
+
     pub(crate) fn contains(&self, key: &[u8; 32]) -> bool {
-        !SET_ASIDE.load(Ordering::Relaxed) && self.entry_path(key).is_file()
+        if SET_ASIDE.load(Ordering::Relaxed) {
+            return false;
+        }
+        let content = self.content(key);
+        self.kept.has(&content) || Self::entry_path_in(&self.root, &content).is_file()
     }
 
     pub(crate) fn keeps() -> bool {
@@ -505,7 +604,10 @@ impl ObjectStore {
     }
 
     pub(crate) fn save(&self, key: &[u8; 32], binary: &[u8]) -> std::io::Result<usize> {
-        self.save_in(&self.root, &self.content(key), binary)
+        let content = self.content(key);
+        let saved = self.save_in(&self.root, &content, binary);
+        self.kept.forget(&content);
+        saved
     }
 
     fn save_in(&self, dir: &Path, key: &[u8; 32], binary: &[u8]) -> std::io::Result<usize> {
@@ -620,6 +722,10 @@ impl ObjectStore {
         self.save_with_spirv_by(key, spirv_key, replace_spirv, binary, &|from, to| {
             std::fs::hard_link(from, to)
         })?;
+        self.kept.forget(&self.content(key));
+        if let Some(spirv) = spirv_key {
+            self.kept.forget(spirv);
+        }
         if let Some(catalog) = &self.catalog {
             let digest = *blake3::hash(binary).as_bytes();
             if let Some(existing) = catalog.identical(&digest)
@@ -929,7 +1035,7 @@ mod read_ahead {
         warm::listing()
     }
 
-    pub(super) fn start(root: &Path, stages: std::sync::Arc<super::receipts::Stages>) {
+    pub(super) fn start(root: &Path, stages: std::sync::Arc<super::receipts::Stages>, vendor: u32) {
         if STARTED.set(()).is_err() {
             return;
         }
@@ -937,6 +1043,9 @@ mod read_ahead {
         let run = move || {
             let listed = listed_keys(&of);
             super::report_cache_opened(&of, || listed.len());
+            if vendor == pengvin_core::gpu::NVIDIA && warm::reads_on_demand() {
+                return;
+            }
             let started = std::time::Instant::now();
             let keys: Vec<_> = listed.iter().map(|k| stages.resolve(k)).collect();
             let (read, bytes) = read(&of, &keys, CAP_BYTES);
@@ -969,9 +1078,13 @@ mod read_ahead {
     pub(super) fn read(root: &Path, keys: &[[u8; 32]], cap: u64) -> (u64, u64) {
         let (mut read, mut bytes) = (0u64, 0u64);
         let mut buf = Vec::new();
+        let mut seen = HashSet::new();
         for key in keys.iter().rev() {
             if bytes >= cap {
                 break;
+            }
+            if !seen.insert(key) {
+                continue;
             }
             buf.clear();
             let path = super::ObjectStore::entry_path_in(root, key);
@@ -995,6 +1108,7 @@ mod tests {
             shader_binary_version: 3,
             bindings: [0x22; 32],
             layout: [0x33; 32],
+            indexed: None,
         }
     }
 

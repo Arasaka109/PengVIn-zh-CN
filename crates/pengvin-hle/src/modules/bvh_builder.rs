@@ -121,7 +121,7 @@ extern "win64" fn hle_build_single(
     postbuild: *const XboxPostbuildDesc,
 ) {
     if let Some(build) = host_rt::read_build_desc(desc, num_postbuild, postbuild, false) {
-        host_rt::record_builds_runtime(list, &[build]);
+        host_rt::join_builds_runtime(list, vec![build]);
     }
 }
 
@@ -140,7 +140,7 @@ extern "win64" fn hle_build_batched2(
     }
     let builds = read_host_batched2(descs, count);
     if !builds.is_empty() {
-        host_rt::record_builds_runtime(list, &builds);
+        host_rt::join_builds_runtime(list, builds);
     }
 }
 

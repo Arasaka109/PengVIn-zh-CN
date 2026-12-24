@@ -3,6 +3,7 @@
 
 use std::fmt::Write;
 
+use pengvin_gui::locale::en;
 use pengvin_gui::{Callout, ControlsLayout, KeyCap};
 use rico::keyboard_events::{DEFAULT_KEY_BINDS, bindings};
 use serde_json::Value;
@@ -41,10 +42,10 @@ fn pad_marks(device: &Value) -> Vec<Mark> {
     } else {
         point(device, "lpad")
     };
-    [("a", "Select"), ("b", "Back"), ("lb", "Previous tab"), ("rb", "Next tab"), ("ls", "Move")]
+    [("a", en("Select")), ("b", en("Back")), ("lb", en("Previous tab")), ("rb", en("Next tab")), ("ls", en("Move"))]
         .into_iter()
         .filter_map(|(id, label)| point(device, id).map(|(x, y)| Mark { label: label.to_owned(), x, y }))
-        .chain(dpad.map(|(x, y)| Mark { label: "Move".to_owned(), x, y }))
+        .chain(dpad.map(|(x, y)| Mark { label: en("Move").to_owned(), x, y }))
         .collect()
 }
 
@@ -227,7 +228,7 @@ mod tests {
         // Moving forward comes to F, and F keeps its other actions.
         let text = bind_key(&text, "F", &["INPUT_JUMP", "INPUT_COVER", "MOVE_FORWARD"]).unwrap();
         assert!(text.starts_with("MOVE_FORWARD = F\n"), "{text}");
-        assert!(bind_key(&text, "F", &[]).unwrap_err().contains("needs a key"));
+        assert!(bind_key(&text, "F", &[]).unwrap_err().said().contains("needs a key"));
     }
 
     #[test]

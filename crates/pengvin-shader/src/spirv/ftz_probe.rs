@@ -1,4 +1,4 @@
-use super::builder::SpirvBuilder as Builder;
+use super::builder::Builder;
 use super::ops::*;
 
 /// Dynamic `f32` bit patterns passed in the probe's input buffer so the host driver cannot

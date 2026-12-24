@@ -13,6 +13,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 STOCK = ((18264, 0xdc6827e1d50e468b), (18264, 0xe869ed8b9a6a8fa5))
 LEANS = (1, 2, 3, 4, 6, 12)
 DECISIVE = (1, 2, 3)
+# Fixed-point steps that move each pixel of a frame at time t to where its point is at t = 1/2.
+WARP = 3
 
 
 def fnv(b):
@@ -60,7 +62,7 @@ def main():
         for q, lean, t in jobs:
             name = os.path.join(out, f"pass190_{var}_{t.numerator}_{t.denominator}_lean{lean}_dec{q}")
             run(sys.executable, os.path.join(HERE, "make_pass190_spv.py"), asm, name + ".spvasm", str(float(t)),
-                f"--lean={max(lean, 1)}", f"--decisive={q}")
+                f"--lean={max(lean, 1)}", f"--decisive={q}", f"--warp={WARP if t != Fraction(1, 2) else 0}")
             run("spirv-as", "--target-env", "spv1.5", name + ".spvasm", "-o", name + ".spv")
             run("spirv-val", "--target-env", "spv1.5", name + ".spv")
             rows.append((model, lean, q, t, open(name + ".spv", "rb").read()))

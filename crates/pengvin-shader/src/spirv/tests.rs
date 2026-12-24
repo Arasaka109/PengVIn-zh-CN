@@ -3293,6 +3293,28 @@ fn indexed_stores_and_atomics_use_their_own_slot_only_for_uavs() {
     }
 }
 
+#[test]
+fn an_array_store_through_a_plain_2d_view_writes_that_view() {
+    use super::indexed_abi::{NUM_F32, SDIM_2D, SDIM_2D_ARRAY, UDIM_2D, UDIM_2D_ARRAY, UFAM_F32_UNKNOWN, encode_image_handle, storage_binding};
+    const SLOT: u32 = 7;
+    let opts = ShaderOptions { vgprs: 8, target: Target { descriptors: super::Descriptors::Indexed, ..Target::default() }, ..ShaderOptions::default() };
+    for (view, table) in [(SDIM_2D, UDIM_2D), (SDIM_2D_ARRAY, UDIM_2D_ARRAY)] {
+        let handle = encode_image_handle(view, NUM_F32, true, false, SLOT, 0);
+        let mut words: Vec<u32> = (0..2).flat_map(|k| s_mov(8 + k, handle[k as usize])).collect();
+        words.extend((0..7).flat_map(|reg| v_mov(reg, 0)));
+        words.extend([0xF020_0F28, 0x0002_0004, S_ENDPGM]); // image_store v[0:3], v[4:6], s[8:15] dim:2D_ARRAY
+        let compiled = checked(&words_to_bytes(&words), &opts);
+
+        let written = simt::lane_zero(&compiled.words, &[], 0, &mut HashMap::new()).image_writes;
+
+        let binding = storage_binding(UFAM_F32_UNKNOWN, table);
+        let (_, array) = spirv_ops(&compiled.words)
+            .find(|(op, a)| *op == OP_DECORATE && a[1..] == [DEC_BINDING, binding])
+            .expect("the view's own table");
+        assert_eq!(written, [(array[0], SLOT)], "view {view}");
+    }
+}
+
 /// The one literal sampler a module asks for: its S# and whether it compares.
 fn literal_sampler(compiled: &super::CompiledShader) -> ([u32; 4], bool) {
     assert_eq!(compiled.literal_samplers.len(), 1);
@@ -4778,5 +4800,175 @@ fn tree_endpoints_send_the_secondary_weight_to_the_last_live_slot() {
         let undefined = simt::rounded_lane_zero(&compiled.words, &push, &mut mem).undefined;
         assert!(undefined.is_empty());
         assert_eq!((mem[&OUT], mem[&(OUT + 4)]), (primary, secondary));
+    }
+}
+
+#[test]
+fn sink_free_lds_guards_oob_loads_writes_and_atomics() {
+    use super::LdsLimits;
+
+    const OUT: u64 = 0x2000;
+    const LDS_DWORDS: u32 = 16;
+    const LDS_BYTES: u32 = LDS_DWORDS * 4;
+    const LAST_BYTE: u32 = LDS_BYTES - 4;
+    const SENTINEL_FIRST: u32 = 0x1122_3344;
+    const SENTINEL_LAST: u32 = 0x5566_7788;
+    const PRE_V4: u32 = 0xDEAD_0004;
+    const PRE_V5: u32 = 0xDEAD_0005;
+
+    let ds = |opcode: u32, off0: u8, off1: u8, vdst: u8, addr: u8, data0: u8| -> [u32; 2] {
+        [
+            0xD800_0000 | (opcode << 18) | (u32::from(off1) << 8) | u32::from(off0),
+            (u32::from(vdst) << 24) | (u32::from(data0) << 8) | u32::from(addr),
+        ]
+    };
+
+    let build = |ds_words: [u32; 2], mask_exec: bool| -> Vec<u8> {
+        let mut w = vec![
+            0x7E14_0200, // v_mov_b32 v10, s0
+            0x7E16_0201, // v_mov_b32 v11, s1
+            0x7E00_0202, // v_mov_b32 v0, s2  (test byte_addr)
+            0x7E02_0203, // v_mov_b32 v1, s3  (data0)
+            0x7E08_02FF, PRE_V4,
+            0x7E0A_02FF, PRE_V5,
+            0x7E28_0280, // v_mov_b32 v20, 0
+            0x7E2A_02FF, SENTINEL_FIRST,
+            0xD834_0000, 0x0000_1514, // ds_write_b32 v20, v21 (lds[0])
+            0x7E2C_02FF, LAST_BYTE,
+            0x7E2E_02FF, SENTINEL_LAST,
+            0xD834_0000, 0x0000_1716, // ds_write_b32 v22, v23 (lds[15])
+            0xBF8A_0000, // s_barrier
+        ];
+        if mask_exec {
+            w.push(0xBEFE_0304); // s_mov_b32 exec_lo, s4
+        }
+        w.extend_from_slice(&ds_words);
+        if mask_exec {
+            w.push(0xBEFE_03C1); // s_mov_b32 exec_lo, -1
+        }
+        w.extend_from_slice(&[
+            0xBF8A_0000, // s_barrier
+            0xD8D8_0000, 0x0600_0014, // ds_read_b32 v6, v20 (lds[0])
+            0xD8D8_0000, 0x0700_0016, // ds_read_b32 v7, v22 (lds[15])
+            0xDC70_8000, 0x007D_040A, // global_store_dword v[10:11], v4, off offset:0
+            0xDC70_8004, 0x007D_050A, // global_store_dword v[10:11], v5, off offset:4
+            0xDC70_8008, 0x007D_060A, // global_store_dword v[10:11], v6, off offset:8
+            0xDC70_800C, 0x007D_070A, // global_store_dword v[10:11], v7, off offset:12
+            S_ENDPGM,
+        ]);
+        words_to_bytes(&w)
+    };
+
+    // Every OpAccessChain targeting `lds` in sink-free mode must sit inside a block entered
+    // via OpBranchConditional on OpULessThan(idx, LDS_DWORDS), never fed by an OOB-clamping OpSelect.
+    let assert_lds_chains_guarded = |words: &[u32], label: &str| {
+        let lds_id = named_id(words, OP_NAME, "lds").expect("lds variable");
+        let mut consts = HashMap::new();
+        let mut arr_lens = HashMap::new();
+        let mut wg_ptrs = HashMap::new();
+        let mut ult_checks: HashMap<u32, (u32, u32)> = HashMap::new();
+        let mut guarded_targets: HashMap<u32, u32> = HashMap::new();
+        let mut cur_block = 0u32;
+        let mut chains = 0usize;
+
+        for (op, a) in spirv_ops(words) {
+            match op {
+                OP_CONSTANT if a.len() >= 3 => {
+                    consts.insert(a[1], a[2]);
+                }
+                OP_TYPE_ARRAY if a.len() >= 3 => {
+                    if let Some(&n) = consts.get(&a[2]) {
+                        arr_lens.insert(a[0], n);
+                    }
+                }
+                OP_TYPE_POINTER if a.len() >= 3 && a[1] == SC_WORKGROUP => {
+                    wg_ptrs.insert(a[0], a[2]);
+                }
+                OP_VARIABLE if a.len() >= 3 && a[1] == lds_id && a[2] == SC_WORKGROUP => {
+                    assert_eq!(arr_lens[&wg_ptrs[&a[0]]], LDS_DWORDS, "{label}: lds array len");
+                }
+                OP_LABEL if !a.is_empty() => cur_block = a[0],
+                OP_U_LESS_THAN if a.len() >= 4 => {
+                    ult_checks.insert(a[1], (a[2], a[3]));
+                }
+                OP_BRANCH_CONDITIONAL if a.len() >= 3 => {
+                    if let Some(&(idx, lim)) = ult_checks.get(&a[0])
+                        && consts.get(&lim) == Some(&LDS_DWORDS)
+                    {
+                        guarded_targets.insert(a[1], idx);
+                    }
+                }
+                OP_ACCESS_CHAIN if a.len() >= 4 && a[2] == lds_id => {
+                    let expected_idx = guarded_targets.get(&cur_block).copied();
+                    assert_eq!(
+                        expected_idx,
+                        Some(a[3]),
+                        "{label}: lds OpAccessChain in block {cur_block} must use guarded dword_idx"
+                    );
+                    chains += 1;
+                }
+                _ => {}
+            }
+        }
+        assert!(chains >= 4, "{label}: expected guarded lds chains");
+    };
+
+    let sink_opts = ShaderOptions {
+        lds_bytes: LDS_BYTES,
+        user_sgpr_count: 6,
+        ..single_wave32()
+    };
+    let no_sink_opts = ShaderOptions {
+        target: Target {
+            lds_limits: LdsLimits { compute: LDS_BYTES, ..LdsLimits::DEFAULT },
+            ..sink_opts.target
+        },
+        ..sink_opts.clone()
+    };
+
+    let read_b32 = ds(0x036, 0, 0, 4, 0, 0);
+    let read_b64 = ds(0x076, 0, 0, 4, 0, 0);
+    let read2_b32 = ds(0x037, 0, 1, 4, 0, 0);
+    let read_u8 = ds(0x03a, 0, 0, 4, 0, 0);
+    let write_b32 = ds(0x00d, 0, 0, 0, 0, 1);
+    let write_b8 = ds(0x01e, 0, 0, 0, 0, 1);
+    let add_rtn = ds(0x020, 0, 0, 4, 0, 1);
+
+    type Case<'a> = (&'a str, [u32; 2], bool, u32, u32, u32, [u32; 4], &'a [(u32, usize)]);
+    let cases: &[Case<'_>] = &[
+        ("read_b32 oob", read_b32, false, LDS_BYTES, 0, 1, [0, PRE_V5, SENTINEL_FIRST, SENTINEL_LAST], &[]),
+        ("read_b32 wrap oob", read_b32, false, 0xFFFF_FFFC, 0, 1, [0, PRE_V5, SENTINEL_FIRST, SENTINEL_LAST], &[]),
+        ("read_b32 last word", read_b32, false, LAST_BYTE, 0, 1, [SENTINEL_LAST, PRE_V5, SENTINEL_FIRST, SENTINEL_LAST], &[(OP_LOAD, 15)]),
+        ("read_b64 straddle", read_b64, false, LAST_BYTE, 0, 1, [SENTINEL_LAST, 0, SENTINEL_FIRST, SENTINEL_LAST], &[(OP_LOAD, 15)]),
+        ("read2_b32 straddle", read2_b32, false, LAST_BYTE, 0, 1, [SENTINEL_LAST, 0, SENTINEL_FIRST, SENTINEL_LAST], &[(OP_LOAD, 15)]),
+        ("read_u8 oob", read_u8, false, LDS_BYTES, 0, 1, [0, PRE_V5, SENTINEL_FIRST, SENTINEL_LAST], &[]),
+        ("write_b32 oob", write_b32, false, LDS_BYTES, 0xBAD0_C0DE, 1, [PRE_V4, PRE_V5, SENTINEL_FIRST, SENTINEL_LAST], &[]),
+        ("write_b8 oob", write_b8, false, LDS_BYTES, 0xAA, 1, [PRE_V4, PRE_V5, SENTINEL_FIRST, SENTINEL_LAST], &[]),
+        ("add_rtn_u32 oob", add_rtn, false, LDS_BYTES, 7, 1, [0, PRE_V5, SENTINEL_FIRST, SENTINEL_LAST], &[]),
+        ("masked inactive read oob", read_b32, true, LDS_BYTES, 0, 0, [PRE_V4, PRE_V5, SENTINEL_FIRST, SENTINEL_LAST], &[]),
+        ("masked inactive add valid", add_rtn, true, LAST_BYTE, 7, 0, [PRE_V4, PRE_V5, SENTINEL_FIRST, SENTINEL_LAST], &[]),
+        ("masked active add valid", add_rtn, true, LAST_BYTE, 7, 1, [SENTINEL_LAST, PRE_V5, SENTINEL_FIRST, SENTINEL_LAST + 7], &[(OP_ATOMIC_I_ADD, 15)]),
+    ];
+
+    for &(label, inst, mask_exec, byte_addr, data0, exec_lo, want, want_accesses) in cases {
+        let code = build(inst, mask_exec);
+        let no_sink = checked(&code, &no_sink_opts);
+        let with_sink = checked(&code, &sink_opts);
+        assert_lds_chains_guarded(&no_sink.words, label);
+
+        let push = [OUT as u32, (OUT >> 32) as u32, byte_addr, data0, exec_lo, 0];
+        let mut mem_no_sink = HashMap::new();
+        let mut mem_with_sink = HashMap::new();
+        let trace = simt::lane_zero(&no_sink.words, &push, 0, &mut mem_no_sink);
+        assert!(trace.undefined.is_empty(), "{label}: undefined bytes {:?}", trace.undefined);
+        eval_spirv_lane0_with_push(&with_sink.words, &push, &mut mem_with_sink);
+
+        let read_out = |m: &HashMap<u64, u32>| [0, 4, 8, 12].map(|o| m[&(OUT + o)]);
+        assert_eq!(read_out(&mem_no_sink), read_out(&mem_with_sink), "{label}: sink-free != sink");
+        assert_eq!(read_out(&mem_no_sink), want, "{label}: output");
+        let log = &trace.workgroup_accesses;
+        assert_eq!(&log[..2], &[(OP_STORE, 0), (OP_STORE, 15)], "{label}: setup writes");
+        assert_eq!(&log[log.len() - 2..], &[(OP_LOAD, 0), (OP_LOAD, 15)], "{label}: readback loads");
+        assert_eq!(&log[2..log.len() - 2], want_accesses, "{label}: middle workgroup accesses");
     }
 }

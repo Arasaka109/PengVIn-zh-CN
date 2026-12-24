@@ -11,6 +11,8 @@ use crate::settings::{self, Settings, Written};
 /// The row of `KEYS[0]`; the others follow in that order.
 pub(super) const FIRST_SID: u32 = 100;
 
+pub(super) const PINNED_NOTE: &str = "Launch options override saved settings.";
+
 /// One row as the page draws it.
 pub(super) struct MenuRow {
     pub title: String,
@@ -20,6 +22,35 @@ pub(super) struct MenuRow {
     pub selected: usize,
     /// A `--set` of this run gives the key.
     pub pinned: bool,
+}
+
+/// The title shows this panel when a row gains focus. Use plain text in its own font.
+pub(super) fn impact_help(key: &str, native: &str) -> Option<String> {
+    use super::shared;
+
+    let impact = graphics_ui::impact::lookup(key)?;
+    // The camera descriptions include this run's measured field of view.
+    let visual = if shared::FOV.contains(&key) {
+        native
+    } else {
+        impact.visual
+    };
+    let mut help = format!("[i] {visual}\n{}", impact.performance);
+    // Keep instructions specific to the picker or slider alongside the shared tradeoff.
+    if matches!(
+        key,
+        shared::FRAME_INTERVAL
+            | shared::UPSCALER
+            | shared::FSR4_MODEL
+            | shared::DLSS_PRESET
+            | shared::FRAME_GENERATION
+            | "display.hdr_peak"
+            | "display.hdr_ui_white"
+    ) {
+        help.push('\n');
+        help.push_str(native);
+    }
+    Some(help)
 }
 
 enum Field {
@@ -353,7 +384,8 @@ impl Item {
     fn menu_row(&self) -> MenuRow {
         let entry = self.entry();
         let value = entry.value.as_ref();
-        let mut help = vec![entry.help.to_owned()];
+        let mut help =
+            vec![impact_help(self.key, entry.help).unwrap_or_else(|| entry.help.to_owned())];
         if let Field::Graphics(row) = &self.field {
             help.push(row.source_note());
             help.extend(graphics_ui::warning(self.key, value).map(str::to_owned));
@@ -365,7 +397,7 @@ impl Item {
                 help.push(settings::button_line(&entry.title, to, &self.picks[self.selected].label));
             }
             if self.pinned {
-                help.push("Launch options override saved settings.".to_owned());
+                help.push(PINNED_NOTE.to_owned());
             }
         }
         if graphics_ui::next_launch(self.key) {
@@ -687,12 +719,27 @@ mod tests {
         );
         let mut items = open(&tree);
         assert_eq!(items.len(), KEYS.len() + listed().len());
-        assert!(
-            items
-                .iter()
-                .all(|item| item.menu_row().help.starts_with(item.entry().help)
-                    && item.menu_row().help.ends_with(graphics_ui::NEXT_LAUNCH) == graphics_ui::next_launch(item.key))
-        );
+        for item in &items {
+            let key = item.key;
+            let help = item.menu_row().help;
+            if let Some(impact) = graphics_ui::impact::lookup(key) {
+                assert!(
+                    help.contains(impact.visual) && help.contains(impact.performance),
+                    "{key}"
+                );
+            } else {
+                assert!(
+                    !key.starts_with("graphics.") && !key.starts_with("display."),
+                    "missing help for {key}"
+                );
+                assert!(help.starts_with(item.entry().help), "{key}");
+            }
+            assert_eq!(
+                help.ends_with(graphics_ui::NEXT_LAUNCH),
+                graphics_ui::next_launch(key),
+                "{key}"
+            );
+        }
         assert!(
             warned(&mut items, "graphics.global_illumination_quality", "ultra"),
             "inherited from the base"

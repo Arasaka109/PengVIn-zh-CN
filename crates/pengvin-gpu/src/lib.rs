@@ -73,6 +73,7 @@ pub mod device;
 pub mod external;
 pub(crate) use pengvin_vk::fast_hash;
 pub use pengvin_vk::frame;
+pub use pengvin_vk::frame_cost;
 pub mod host_rt;
 pub(crate) mod host_thread;
 pub use pengvin_vk::hud;
@@ -184,8 +185,12 @@ pub fn set_table_copy_hold(hold: TableCopyHold, batch: TableCopyBatch) {
 /// A table scan over a pool: its start and end, what marks a write and what ends the scan.
 pub type PoolTableScan = fn(u64, u64, fn(u64), fn());
 
-pub fn set_pool_table_scan(scan: PoolTableScan) {
-    d3d12x::bindless_split::set_pool_table_scan(scan);
+pub fn set_pool_table_scan(scan: PoolTableScan, ahead: PoolTableScan) {
+    d3d12x::bindless_split::set_pool_table_scan(scan, ahead);
+}
+
+pub fn scan_table_writes_ahead() {
+    d3d12x::bindless_split::scan_table_writes_ahead();
 }
 
 pub use pengvin_vk::{AT_DEVICE_LOSS, frame_generation_running};
@@ -205,6 +210,8 @@ pub fn start_marks() -> impl Drop {
 pub use d3d12x::accounts::{device_budget, device_generation, device_pci_pdev, device_vendor_id};
 
 pub fn start_slot_map() {
+    d3d12x::list::boxes::register();
+    d3d12x::barriers::register_cuts();
     d3d12x::slot_map::start();
 }
 
@@ -225,18 +232,23 @@ pub extern "win64" fn title_stored(at: u64, value: u64, init: bool) {
     d3d12x::queue::title_stored(at, value, init);
 }
 
+pub fn plain_descriptors_by_sign() -> bool {
+    d3d12x::slot_map::plain_by_sign()
+}
+
 pub fn begin_table_drain() -> u64 {
     d3d12x::slot_map::begin_table_drain()
 }
 
 pub fn table_copies_compact(
     copies: &[(u64, [u32; 8])],
+    plain: &[u64],
     lost: u64,
     next: u64,
     prev_epoch: u64,
     stragglers: &[u64],
 ) {
-    d3d12x::slot_map::table_copied_compact(copies, lost, next, prev_epoch, stragglers);
+    d3d12x::slot_map::table_copied_compact(copies, plain, lost, next, prev_epoch, stragglers);
 }
 
 pub fn frames_begun() -> u64 {

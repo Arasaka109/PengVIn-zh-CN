@@ -606,13 +606,14 @@ pub unsafe extern "win64" fn GetDateFormatEx(
     unsafe { write_utf16_output(&formatted, lpDateStr, cchDate) }
 }
 
-/// 1 when `a` is earlier, 2 when later, 0 when equal, `u32::MAX` on bad input.
+/// `-1` when `a` is earlier, `1` when later, `0` when equal (or on null input,
+/// with `ERROR_INVALID_PARAMETER`).
 ///
 /// # Safety
 /// `a` and `b` are null or readable `FILETIME`s.
-pub unsafe extern "win64" fn CompareFileTime(a: *const FILETIME, b: *const FILETIME) -> u32 {
+pub unsafe extern "win64" fn CompareFileTime(a: *const FILETIME, b: *const FILETIME) -> i32 {
     if a.is_null() || b.is_null() {
-        return fail(ERROR_INVALID_PARAMETER, u32::MAX);
+        return fail(ERROR_INVALID_PARAMETER, 0);
     }
     // SAFETY: FILETIME is two u32s; little-endian layout matches u64 order.
     let (x, y) = unsafe {
@@ -622,9 +623,9 @@ pub unsafe extern "win64" fn CompareFileTime(a: *const FILETIME, b: *const FILET
         )
     };
     match x.cmp(&y) {
-        std::cmp::Ordering::Less => 1,
+        std::cmp::Ordering::Less => -1,
         std::cmp::Ordering::Equal => 0,
-        std::cmp::Ordering::Greater => 2,
+        std::cmp::Ordering::Greater => 1,
     }
 }
 
@@ -916,4 +917,39 @@ mod tests {
         assert_eq!((adj, inc, dis), (156_250, 156_250, TRUE));
     }
 
+    #[test]
+    fn compare_file_time_returns_signed_win32_order_and_exports_in_core_file() {
+        let earlier = FILETIME {
+            dwLowDateTime: 0xFFFF_FFFF,
+            dwHighDateTime: 1,
+        };
+        let later = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 2,
+        };
+        // SAFETY: valid stack FILETIMEs.
+        unsafe {
+            assert_eq!(CompareFileTime(&earlier, &later), -1);
+            assert_eq!(CompareFileTime(&later, &earlier), 1);
+            assert_eq!(CompareFileTime(&earlier, &earlier), 0);
+
+            crate::thread::set_last_error(0);
+            assert_eq!(CompareFileTime(ptr::null(), &earlier), 0);
+            assert_eq!(crate::thread::last_error(), ERROR_INVALID_PARAMETER);
+
+            crate::thread::set_last_error(0);
+            assert_eq!(CompareFileTime(&earlier, ptr::null()), 0);
+            assert_eq!(crate::thread::last_error(), ERROR_INVALID_PARAMETER);
+        }
+
+        // `api-ms-win-core-file-l1-1-0.dll` routes to Slice::N05 (`fs`).
+        assert_eq!(
+            crate::owner("api-ms-win-core-file-l1-1-0.dll", "CompareFileTime"),
+            crate::Slice::N05
+        );
+        assert_eq!(
+            crate::fs::resolve("api-ms-win-core-file-l1-1-0.dll", "CompareFileTime"),
+            resolve("kernel32.dll", "CompareFileTime")
+        );
+    }
 }

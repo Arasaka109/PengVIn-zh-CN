@@ -94,6 +94,12 @@ pub unsafe fn write_unchecked(at: usize, bytes: &[u8]) -> Result<(), Refused> {
     }
 }
 
+/// # Safety
+/// As [`write_unchecked`]'s, for the 32 bytes at `at`.
+pub unsafe fn swap_unchecked(at: usize, old: &[u8; 32], new: &[u8; 32]) -> Result<bool, Refused> {
+    unsafe { fault::swap(at, old, new) }.ok_or(Refused { at })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

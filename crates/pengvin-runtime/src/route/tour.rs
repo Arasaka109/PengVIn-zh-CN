@@ -427,11 +427,24 @@ enum Phase {
     Done,
 }
 
+/// The wait for gameplay ends the route this long after it began, or after the last shader the title waited for.
+const OPENING_STUCK_MS: u128 = 240_000;
+/// The longest that wait takes, however many shaders are still built.
+const OPENING_MOST_MS: u128 = 900_000;
+
 #[derive(Default)]
 pub(crate) struct Opening {
     visible_since: Option<u128>,
     waiting: Option<&'static str>,
-    opened: Option<u128>,
+    opened: Option<Opened>,
+}
+
+/// When the wait began and last saw a new shader, with the title's count of shaders at both.
+struct Opened {
+    at: u128,
+    moved: u128,
+    first: u64,
+    last: u64,
 }
 
 impl Opening {
@@ -442,12 +455,21 @@ impl Opening {
     pub(super) fn ready(
         &mut self,
         waiting: Option<&'static str>,
+        shaders: u64,
         now: u128,
     ) -> Result<bool, String> {
-        let elapsed = now.saturating_sub(*self.opened.get_or_insert(now));
-        if elapsed > 240_000 {
+        let opened = self.opened.get_or_insert(Opened { at: now, moved: now, first: shaders, last: shaders });
+        if shaders > opened.last {
+            (opened.last, opened.moved) = (shaders, now);
+        }
+        let (elapsed, quiet) = (now.saturating_sub(opened.at), now.saturating_sub(opened.moved));
+        if quiet > OPENING_STUCK_MS || elapsed > OPENING_MOST_MS {
             let reason = waiting.unwrap_or("a stable gameplay camera");
-            return Err(format!("Timed out waiting for {reason}"));
+            let built = opened.last - opened.first;
+            return Err(format!(
+                "Timed out waiting for {reason} after {} s, in which {built} shaders the title waited for became ready",
+                elapsed / 1000
+            ));
         }
         if let Some(reason) = waiting {
             if self.waiting != waiting {
@@ -498,7 +520,7 @@ impl Ready {
         if !placing && !super::checking_view() {
             return Ok(true);
         }
-        self.opening.ready(world.scene_wait(), now)
+        self.opening.ready(world.scene_wait(), world.title_shaders(), now)
     }
 }
 
@@ -1575,6 +1597,7 @@ mod tests {
         cams: RefCell<Vec<(u64, f32, f32, f32)>>,
         collision: Cell<bool>,
         unshown: Cell<u64>,
+        shaders: Cell<u64>,
     }
 
     impl World for Fake {
@@ -1589,6 +1612,9 @@ mod tests {
         }
         fn unshown(&self) -> Option<u64> {
             Some(self.unshown.get())
+        }
+        fn title_shaders(&self) -> u64 {
+            self.shaders.get()
         }
     }
 
@@ -1637,6 +1663,34 @@ mod tests {
         assert!(!m.check_pan(0, [ARRIVE_M + 1.0, 0.0, 0.0]));
         assert_eq!(m.phase, Phase::Place(0));
         assert!(m.replacing);
+    }
+
+    #[test]
+    fn the_startup_wait_lasts_while_shaders_the_title_waits_for_become_ready() {
+        // A shader every `every` seconds until `until`, on top of the 7 from before the wait; when the wait ends.
+        for (case, every, until, end, built) in [
+            ("no shader", 0, 0, 241, 0),
+            ("shaders for ten minutes", 100, 600, 841, 6),
+            ("shaders without end", 100, u64::MAX, 901, 9),
+        ] {
+            let world = Fake::default();
+            world.waiting.set(Some("the transition to finish"));
+            world.shaders.set(7);
+            let mut ready = Ready::up();
+            let (at, why) = (0..2000)
+                .find_map(|s| {
+                    if every != 0 && s != 0 && s % every == 0 && s <= until {
+                        world.shaders.set(world.shaders.get() + 1);
+                    }
+                    ready.opened(&world, u128::from(s) * 1000, true).err().map(|why| (s, why))
+                })
+                .expect(case);
+            assert_eq!(at, end, "{case}");
+            let want = format!(
+                "Timed out waiting for the transition to finish after {end} s, in which {built} shaders the title waited for became ready"
+            );
+            assert_eq!(why, want, "{case}");
+        }
     }
 
     #[test]

@@ -6,11 +6,12 @@ use std::cell::RefCell;
 use std::ffi::CString;
 use std::io::Write;
 use std::marker::PhantomData;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock, mpsc};
 use std::sync::atomic::{
     AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence,
 };
 
+use crate::priority::{self, Hint};
 use crate::{clock, sys};
 
 /// The longest name the registry keeps. The kernel's name for a thread stops at 15 bytes, so the
@@ -43,6 +44,23 @@ impl Class {
         }
     }
 
+    fn slice(self) -> Slice {
+        match self {
+            Class::Title {
+                priority: TIME_CRITICAL..,
+            }
+            | Class::Present
+            | Class::Audio => Slice::Prompt,
+            Class::Title {
+                priority: ..=LOWEST,
+            }
+            | Class::Io
+            | Class::Compile
+            | Class::Background => Slice::Usual,
+            Class::Title { .. } | Class::TitleRecording => Slice::Frame,
+        }
+    }
+
     /// Whether threads of the class run the title's own code.
     pub fn runs_title(self) -> bool {
         matches!(self, Class::Title { .. } | Class::TitleRecording)
@@ -71,6 +89,28 @@ impl Class {
             6 => Class::Background,
             _ => return None,
         })
+    }
+}
+
+const TIME_CRITICAL: i32 = 15;
+const LOWEST: i32 = -2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Slice {
+    Prompt,
+    Frame,
+    Usual,
+}
+
+impl Slice {
+    fn give(self, tid: u32) {
+        let ns = match self {
+            Slice::Prompt => 200_000,
+            Slice::Frame => 500_000,
+            Slice::Usual => 0,
+        };
+        let _ = sys::set_fair_slice(tid, ns);
+        priority::hint(tid, if self == Slice::Prompt { Hint::Prompt } else { Hint::Usual });
     }
 }
 
@@ -193,6 +233,48 @@ thread_local! {
     static CURRENT: RefCell<Option<(u64, Class, String)>> = const { RefCell::new(None) };
 }
 
+type Birth = Box<dyn FnOnce() + Send>;
+
+struct Nursery {
+    nice: i32,
+    births: Mutex<mpsc::Sender<Birth>>,
+}
+
+static NURSERY: OnceLock<Nursery> = OnceLock::new();
+
+pub fn open_nursery() -> std::io::Result<()> {
+    let (births, asked) = mpsc::channel::<Birth>();
+    // Keep the nursery at the caller's nice so `born_usual` never inherits a lowered
+    // background priority onto newly spawned frame or title threads.
+    spawn_inner(Class::Background, "pengvin-nursery", 0, false, move || {
+        asked.into_iter().for_each(|birth| birth());
+    })?;
+    let _ = NURSERY.set(Nursery {
+        nice: current_nice(),
+        births: Mutex::new(births),
+    });
+    Ok(())
+}
+
+pub(crate) fn born_usual<T: Send + 'static>(birth: impl FnOnce() -> T + Send + 'static) -> T {
+    let nursery = NURSERY.get();
+    let Some(nursery) = nursery.filter(|nursery| current_nice() > nursery.nice) else {
+        return birth();
+    };
+    let (send, born) = mpsc::sync_channel(1);
+    let sent = nursery
+        .births
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .send(Box::new(move || {
+            let _ = send.send(birth());
+        }));
+    if let Err(mpsc::SendError(birth)) = sent {
+        birth();
+    }
+    born.recv().unwrap()
+}
+
 fn home(tid: u32) -> usize {
     let hashed = u64::from(tid).wrapping_mul(0x9e37_79b9_7f4a_7c15);
     (hashed >> (64 - SLOTS.trailing_zeros())) as usize
@@ -223,6 +305,7 @@ fn enter(class: Class, name: &str) -> Registration {
             PEAK.load(Ordering::Relaxed),
         );
     }
+    class.slice().give(tid);
     log('+', tid, class, name);
     pengvin_probe::enter(name);
     CURRENT.with_borrow_mut(|current| *current = Some((number, class, name.to_string())));
@@ -312,6 +395,7 @@ fn leave(number: Option<u64>) {
     };
     let tid = tid();
     unregister(tid);
+    priority::forget(tid);
     LIVE.fetch_sub(1, Ordering::Relaxed);
     pengvin_probe::leave();
     log('-', tid, class, &name);
@@ -332,6 +416,20 @@ where
     F: FnOnce() -> T + Send + 'static,
     T: Send + 'static,
 {
+    spawn_inner(class, name, stack, true, f)
+}
+
+fn spawn_inner<F, T>(
+    class: Class,
+    name: &str,
+    stack: usize,
+    lower_for_class: bool,
+    f: F,
+) -> std::io::Result<std::thread::JoinHandle<T>>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
     let mut builder = std::thread::Builder::new().name(name.to_string());
     if stack > 0 {
         builder = builder.stack_size(stack);
@@ -340,7 +438,7 @@ where
     // Read here, in the parent: the new thread's own CPUs are its creator's.
     crate::cpu::host();
     let (ready, started) = std::sync::mpsc::sync_channel(1);
-    let handle = builder.spawn(move || {
+    let run = move || {
         if let Err(why) = crate::fault::alternate_stack() {
             let _ = ready.send(Err(why));
             // Nobody joins this thread: the spawn returns the error. `resume_unwind` ends it
@@ -352,8 +450,12 @@ where
         let _ = crate::cpu::unpin_current();
         let _ = ready.send(Ok(()));
         let _registration = enter(class, &registered);
+        if lower_for_class && matches!(class, Class::Background) {
+            lower_current(10);
+        }
         f()
-    })?;
+    };
+    let handle = born_usual(move || builder.spawn(run))?;
     match started.recv() {
         Ok(Ok(())) => Ok(handle),
         Ok(Err(why)) => Err(std::io::Error::other(why)),
@@ -412,6 +514,13 @@ pub fn lower_current(nice: i32) -> i32 {
     get_tid_nice(tid)
 }
 
+pub fn fall_behind() -> std::io::Result<()> {
+    BEHIND.set(true);
+    lower_current(19);
+    priority::hint(tid(), Hint::Behind);
+    sys::set_idle_policy(tid())
+}
+
 /// Raises the calling thread toward `nice` (lower numeric nice value, e.g. `-5` for above-normal),
 /// respecting the process's `RLIMIT_NICE` / `CAP_SYS_NICE`. If `target` is refused with `EACCES`
 /// or `EPERM` and `nice_floor()` permits a partial raise below the current nice, retries at that
@@ -467,24 +576,36 @@ pub fn set_title_priority(tid: u32, registration: u64, priority: i32) {
         && slot.class.load(Ordering::Relaxed) == 0
     {
         let was = slot.priority.swap(priority, Ordering::Relaxed);
-        if (was == TIME_CRITICAL) != (priority == TIME_CRITICAL) {
-            let slice = if priority == TIME_CRITICAL {
-                LATENCY_SLICE_NS
-            } else {
-                0
-            };
-            let _ = sys::set_fair_slice(tid, slice);
+        let [had, slice] = [was, priority].map(|priority| Class::Title { priority }.slice());
+        if had != slice {
+            slice.give(tid);
+            // Mirror `Slice::Usual` (`priority <= -2`) into Linux nice only when RLIMIT_NICE
+            // allows restoring back to the nursery's nice, so a title thread that later raises
+            // its priority never gets stuck at nice +5. Do not alter `priority == -1` or `+1/+2`
+            // nice values, as title worker pools depend on even scheduling across normal/below-normal
+            // workers to avoid priority-inversion stalls.
+            if let Some(nursery) = NURSERY.get()
+                && let Some(floor) = nice_floor()
+                && floor < 5
+            {
+                let restore = nursery.nice.max(floor);
+                if slice == Slice::Usual {
+                    let _ = sys::set_priority(tid, 5);
+                } else if had == Slice::Usual {
+                    let _ = sys::set_priority(tid, restore);
+                }
+            }
         }
     }
     slot.end_write(odd);
 }
 
-const TIME_CRITICAL: i32 = 15;
-
-const LATENCY_SLICE_NS: u64 = 500_000;
-
 pub fn prefer_latency() {
-    let _ = sys::set_fair_slice(tid(), LATENCY_SLICE_NS);
+    prefer_latency_of(tid());
+}
+
+pub fn prefer_latency_of(tid: u32) {
+    Slice::Prompt.give(tid);
 }
 
 fn find(tid: u32) -> Option<&'static Slot> {
@@ -502,6 +623,14 @@ fn find(tid: u32) -> Option<&'static Slot> {
         }
     }
     None
+}
+
+thread_local! {
+    static BEHIND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub fn is_behind() -> bool {
+    BEHIND.get()
 }
 
 #[cfg(test)]
@@ -702,6 +831,42 @@ mod tests {
             guard.as_deref(),
             Some("---p"),
             "the page under the alternate stack"
+        );
+    }
+
+    #[test]
+    fn background_lowers_nice_while_io_stays_unlowered_and_nursery_births_stay_clean() {
+        let base = current_nice();
+        open_nursery().unwrap();
+        let nursery_nice = NURSERY.get().unwrap().nice;
+        let bg_nice = spawn(Class::Background, "bg-nice-test", 0, current_nice)
+            .unwrap()
+            .join()
+            .unwrap();
+        let io_nice = spawn(Class::Io, "io-nice-test", 0, current_nice)
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(bg_nice >= 10.max(base), "Background nice={bg_nice} base={base}");
+        assert_eq!(
+            io_nice, nursery_nice,
+            "Class::Io must stay at nursery nice ({nursery_nice}) to avoid lock/input priority inversion, got {io_nice}"
+        );
+        // A frame/title thread spawned from a lowered Background thread goes through the
+        // nursery and must inherit `nursery_nice`, never the caller's lowered nice.
+        let child_nice = spawn(Class::Background, "bg-spawner-test", 0, || {
+            assert!(current_nice() >= 10);
+            spawn(Class::Title { priority: 0 }, "from-bg-test", 0, current_nice)
+                .unwrap()
+                .join()
+                .unwrap()
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+        assert_eq!(
+            child_nice, nursery_nice,
+            "nursery-born thread must keep nursery nice ({nursery_nice}), got {child_nice}"
         );
     }
 

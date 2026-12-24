@@ -21,6 +21,7 @@ pub(crate) const E_PENDING: HRESULT = 0x8000_000A_u32 as i32;
 pub(crate) const E_ABORT: HRESULT = 0x8000_4004_u32 as i32;
 pub(crate) const E_NOTIMPL: HRESULT = 0x8000_4001_u32 as i32;
 pub(crate) const E_INVALIDARG: HRESULT = 0x8007_0057_u32 as i32;
+pub(crate) const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
 pub(crate) const E_NOT_SUFFICIENT_BUFFER: HRESULT = 0x8007_007A_u32 as i32;
 pub(crate) const E_ILLEGAL_METHOD_CALL: HRESULT = 0x8000_000E_u32 as i32;
 
@@ -56,22 +57,56 @@ impl Mode {
 }
 
 #[derive(Clone)]
+enum TaskWork {
+    Queue {
+        context: usize,
+        callback: Callback,
+    },
+    AsyncCompletion {
+        block: usize,
+        callback: CompletionRoutine,
+    },
+}
+
+#[derive(Clone)]
 struct Task {
-    context: usize,
-    callback: Callback,
+    work: TaskWork,
     lifecycle: Option<Arc<QueueLifecycle>>,
 }
 
 impl Task {
     fn new(context: *mut c_void, callback: Callback) -> Task {
         Task {
-            context: context as usize,
-            callback,
+            work: TaskWork::Queue {
+                context: context as usize,
+                callback,
+            },
             lifecycle: None,
         }
     }
 
-    fn run(self, mut canceled: bool) {
+    fn completion(block: *mut AsyncBlock, callback: CompletionRoutine) -> Task {
+        Task {
+            work: TaskWork::AsyncCompletion {
+                block: block as usize,
+                callback,
+            },
+            lifecycle: None,
+        }
+    }
+
+    fn run(self, canceled: bool) {
+        if let Some(code) = self.run_catching_exit(canceled) {
+            // Propagate guest `ExitThread` after lifecycle cleanup so manual/immediate
+            // callers still exit their thread with the guest's exit code.
+            pengvin_win32::thread::ExitThread(code);
+        }
+    }
+
+    /// Runs the callback inside `run_catching_exit` with an RAII guard that always restores
+    /// `CURRENT_QUEUE` and calls `QueueLifecycle::finished_one()`, even on panic or `ExitThread`.
+    /// Returns `Some(exit_code)` when the callback terminated via `ExitThread`.
+    fn run_catching_exit(self, mut canceled: bool) -> Option<u32> {
         let previous = self.lifecycle.as_ref().map(|state| {
             let inner = lock(&state.inner);
             if inner.terminating {
@@ -80,11 +115,28 @@ impl Task {
             drop(inner);
             CURRENT_QUEUE.with(|current| current.replace(Arc::as_ptr(state) as usize))
         });
-        (self.callback)(self.context as *mut c_void, canceled);
-        if let (Some(state), Some(previous)) = (&self.lifecycle, previous) {
-            CURRENT_QUEUE.with(|current| current.set(previous));
-            state.finished_one();
+        struct Finish<'a> {
+            lifecycle: &'a Option<Arc<QueueLifecycle>>,
+            previous: Option<usize>,
         }
+        impl Drop for Finish<'_> {
+            fn drop(&mut self) {
+                if let (Some(state), Some(previous)) = (self.lifecycle, self.previous) {
+                    CURRENT_QUEUE.with(|current| current.set(previous));
+                    state.finished_one();
+                }
+            }
+        }
+        let _finish = Finish {
+            lifecycle: &self.lifecycle,
+            previous,
+        };
+        let work = self.work;
+        pengvin_win32::thread::run_catching_exit(move || match work {
+            TaskWork::Queue { context, callback } => callback(context as *mut c_void, canceled),
+            TaskWork::AsyncCompletion { block, callback } => callback(block as *mut AsyncBlock),
+        })
+        .err()
     }
 }
 
@@ -240,13 +292,17 @@ impl Port {
         port
     }
 
-    fn submit(&self, task: Task) {
+    fn submit(&self, task: Task) -> Result<(), Task> {
         match self.mode {
-            Mode::Immediate => task.run(false),
+            Mode::Immediate => {
+                task.run(false);
+                Ok(())
+            }
             Mode::ThreadPool => POOL.submit(task),
             Mode::Manual | Mode::Serialized => {
                 lock(&self.tasks).push_back(task);
                 self.ready.notify_one();
+                Ok(())
             }
         }
     }
@@ -269,52 +325,214 @@ impl Port {
     }
 }
 
-/// Idle workers are reused and a new one starts when more tasks wait than workers idle, so a blocking callback never starves another.
+const POOL_MAX_IDLE_WORKERS: usize = 32;
+
+struct QueuedTask {
+    id: u64,
+    task: Task,
+}
+
+struct PoolState {
+    tasks: VecDeque<QueuedTask>,
+    idle: usize,
+    starting: usize,
+    workers: usize,
+    next_id: u64,
+}
+
+/// Warm idle workers are kept up to `max_idle_workers` and reused across submissions.
+/// When all workers are busy, overflow workers spawn on demand so mutually-waiting callbacks
+/// (or nested `XAsyncRun` + `XAsyncGetStatus(..., true)`) never starve, and retire once idle
+/// capacity is full.
 struct Pool {
-    state: Mutex<(VecDeque<Task>, usize)>,
+    max_idle_workers: usize,
+    state: Mutex<PoolState>,
     ready: Condvar,
 }
 
-static POOL: Pool = Pool {
-    state: Mutex::new((VecDeque::new(), 0)),
-    ready: Condvar::new(),
-};
+impl Pool {
+    const fn new(max_idle_workers: usize) -> Self {
+        Pool {
+            max_idle_workers,
+            state: Mutex::new(PoolState {
+                tasks: VecDeque::new(),
+                idle: 0,
+                starting: 0,
+                workers: 0,
+                next_id: 1,
+            }),
+            ready: Condvar::new(),
+        }
+    }
+}
+
+static POOL: Pool = Pool::new(POOL_MAX_IDLE_WORKERS);
 
 /// Tests only: while set, no pool worker takes a task, so a test can keep one in the queue (see `tests::WorkersShut`).
 #[cfg(test)]
 static WORKERS_SHUT: AtomicBool = AtomicBool::new(false);
 
 impl Pool {
-    fn submit(&'static self, task: Task) {
-        let mut state = lock(&self.state);
-        state.0.push_back(task);
-        if state.0.len() > state.1 {
-            if let Err(e) =
-                crate::title_thread::spawn("pengvin-xtaskqueue-pool", move || self.work())
-            {
-                tracing::error!("XTaskQueue: no pool thread for the work just queued: {e}");
+    fn submit(&'static self, task: Task) -> Result<(), Task> {
+        self.submit_with(task, || {
+            crate::title_thread::spawn("pengvin-xtaskqueue-pool", move || self.work()).map(|_| ())
+        })
+    }
+
+    fn submit_with(
+        &self,
+        task: Task,
+        spawn: impl FnOnce() -> std::io::Result<()>,
+    ) -> Result<(), Task> {
+        let (task_id, should_spawn) = {
+            let mut state = lock(&self.state);
+            let id = state.next_id;
+            state.next_id = state.next_id.wrapping_add(1);
+            state.tasks.push_back(QueuedTask { id, task });
+            if state.idle > 0 {
+                self.ready.notify_one();
             }
-        } else {
-            self.ready.notify_one();
+            if state.tasks.len() > state.idle + state.starting {
+                state.workers += 1;
+                state.starting += 1;
+                (id, true)
+            } else {
+                (id, false)
+            }
+        };
+        if should_spawn
+            && let Err(e) = spawn()
+        {
+            tracing::error!("XTaskQueue: no pool thread for the work just queued: {e}");
+            let (mine, stranded) = {
+                let mut state = lock(&self.state);
+                state.workers -= 1;
+                state.starting -= 1;
+                if state.idle > 0 {
+                    self.ready.notify_one();
+                }
+                if state.workers == 0 {
+                    // Zero live workers remain; do not leave accepted tasks stranded forever.
+                    let mut mine = None;
+                    let mut stranded = Vec::new();
+                    while let Some(queued) = state.tasks.pop_front() {
+                        if queued.id == task_id && mine.is_none() {
+                            mine = Some(queued.task);
+                        } else {
+                            stranded.push(queued.task);
+                        }
+                    }
+                    (mine, stranded)
+                } else {
+                    (None, Vec::new())
+                }
+            };
+            for other in stranded {
+                other.run(true);
+            }
+            if let Some(task) = mine {
+                return Err(task);
+            }
+        }
+        Ok(())
+    }
+
+    fn spawn_replacement(&'static self) {
+        if let Err(e) =
+            crate::title_thread::spawn("pengvin-xtaskqueue-pool", move || self.work())
+        {
+            tracing::error!("XTaskQueue: failed to spawn replacement pool worker: {e}");
+            let stranded = {
+                let mut state = lock(&self.state);
+                state.workers -= 1;
+                state.starting -= 1;
+                if state.idle > 0 {
+                    self.ready.notify_one();
+                }
+                if state.workers == 0 {
+                    state.tasks.drain(..).map(|q| q.task).collect::<Vec<_>>()
+                } else {
+                    Vec::new()
+                }
+            };
+            for task in stranded {
+                task.run(true);
+            }
         }
     }
 
-    fn work(&self) {
+    fn work(&'static self) {
+        struct WorkerGuard {
+            pool: &'static Pool,
+            active: bool,
+            starting: bool,
+            in_idle: bool,
+        }
+        impl Drop for WorkerGuard {
+            fn drop(&mut self) {
+                if !self.active {
+                    return;
+                }
+                let should_replace = {
+                    let mut state = lock(&self.pool.state);
+                    if self.starting {
+                        state.starting -= 1;
+                    }
+                    if self.in_idle {
+                        state.idle -= 1;
+                    }
+                    state.workers -= 1;
+                    if state.tasks.len() > state.idle + state.starting {
+                        state.workers += 1;
+                        state.starting += 1;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if should_replace {
+                    self.pool.spawn_replacement();
+                }
+            }
+        }
+
+        let mut guard = WorkerGuard {
+            pool: self,
+            active: true,
+            starting: true,
+            in_idle: false,
+        };
         let mut state = lock(&self.state);
+        state.starting -= 1;
+        guard.starting = false;
         loop {
-            while state.0.is_empty() {
-                state.1 += 1;
+            while state.tasks.is_empty() {
+                if state.idle >= self.max_idle_workers {
+                    // Overflow worker retiring cleanly while holding `state`.
+                    state.workers -= 1;
+                    guard.active = false;
+                    return;
+                }
+                state.idle += 1;
+                guard.in_idle = true;
                 state = self.ready.wait(state).unwrap_or_else(|e| e.into_inner());
-                state.1 -= 1;
+                guard.in_idle = false;
+                state.idle -= 1;
             }
             #[cfg(test)]
-            while WORKERS_SHUT.load(Ordering::SeqCst) {
+            if WORKERS_SHUT.load(Ordering::SeqCst) {
                 state = self.ready.wait(state).unwrap_or_else(|e| e.into_inner());
+                continue;
             }
-            let task = state.0.pop_front();
+            let queued = state.tasks.pop_front();
             drop(state);
-            if let Some(task) = task {
-                task.run(false);
+            if let Some(queued) = queued
+                && let Some(code) = queued.task.run_catching_exit(false)
+            {
+                // Release worker accounting (and spawn a replacement if work waits) before
+                // exiting this pool thread via the outer `spawn_with_teb` trampoline.
+                drop(guard);
+                pengvin_win32::thread::ExitThread(code);
             }
             state = lock(&self.state);
         }
@@ -325,18 +543,19 @@ impl Pool {
             let mut state = lock(&self.state);
             let mut canceled = Vec::new();
             let mut keep = VecDeque::new();
-            while let Some(task) = state.0.pop_front() {
-                if task
+            while let Some(queued) = state.tasks.pop_front() {
+                if queued
+                    .task
                     .lifecycle
                     .as_ref()
                     .is_some_and(|state| Arc::ptr_eq(state, lifecycle))
                 {
-                    canceled.push(task);
+                    canceled.push(queued.task);
                 } else {
-                    keep.push_back(task);
+                    keep.push_back(queued);
                 }
             }
-            state.0 = keep;
+            state.tasks = keep;
             canceled
         };
         for task in canceled {
@@ -485,8 +704,10 @@ impl TimerWheel {
             drop(entries);
             for entry in ready {
                 let task = lock(&entry.queue.delayed).remove(&entry.id);
-                if let Some(task) = task {
-                    entry.queue.deliver(entry.port, task);
+                if let Some(task) = task
+                    && let Err(task) = entry.queue.deliver(entry.port, task)
+                {
+                    task.run(true);
                 }
             }
             entries = lock(&self.entries);
@@ -539,7 +760,10 @@ impl Queue {
             let Some(task) = self.lifecycle.accept(task) else {
                 return E_ABORT;
             };
-            self.deliver(port, task);
+            if self.deliver(port, task).is_err() {
+                self.lifecycle.finished_one();
+                return E_OUTOFMEMORY;
+            }
             return S_OK;
         }
         let id = NEXT_DELAYED.fetch_add(1, Ordering::Relaxed);
@@ -555,13 +779,14 @@ impl Queue {
         S_OK
     }
 
-    fn deliver(self: &Arc<Self>, port: u32, task: Task) {
-        self.ports[port as usize].submit(task);
+    fn deliver(self: &Arc<Self>, port: u32, task: Task) -> Result<(), Task> {
+        self.ports[port as usize].submit(task)?;
         // Copied out: a monitor may unregister itself.
         let monitors = lock(&self.monitors).clone();
         for (_, context, callback) in monitors {
             callback(context as *mut c_void, self.handle(), port);
         }
+        Ok(())
     }
 }
 
@@ -1146,19 +1371,12 @@ fn complete_with(
     required_size: usize,
     work: impl FnOnce() -> HRESULT,
 ) {
-    extern "win64" fn complete(block: *mut c_void, _canceled: bool) {
-        let block = block.cast::<AsyncBlock>();
-        // SAFETY: read before the status was published; see below.
-        if let Some(routine) = unsafe { (*block).callback } {
-            routine(block);
-        }
-    }
     if call.completing.swap(true, Ordering::AcqRel) {
         return;
     }
     let result = work();
-    // Read before publishing: once the status is set, the title may free
-    // the block.
+    // Read before publishing: once the status is set, the title may free or overwrite
+    // the block; pass the snapshotted routine in `Task` rather than re-reading `(*block).callback`.
     // SAFETY: a block in flight is valid.
     let routine = unsafe { (*block).callback };
     let owner = lock(&call.queue).take();
@@ -1182,8 +1400,8 @@ fn complete_with(
         // before running `routine` so an Immediate callback can reuse `block`.
         remove_active(block, call.id);
     }
-    if routine.is_some() {
-        let task = Task::new(block.cast(), complete);
+    if let Some(routine) = routine {
+        let task = Task::completion(block, routine);
         match owner {
             Some(queue) if queue.submit(COMPLETION, 0, task.clone()) == S_OK => {}
             _ => task.run(true),
@@ -1385,7 +1603,7 @@ pub(crate) fn pending_with(
                     (state.0.take(), state.1.clone())
                 };
                 let block = data.block as usize;
-                let _ = crate::title_thread::spawn("pengvin-xasync-call", move || {
+                if let Err(e) = crate::title_thread::spawn("pengvin-xasync-call", move || {
                     let outcome = work.map_or(Err(E_ABORT), |work| work());
                     if *lock(&call.done) {
                         return;
@@ -1398,7 +1616,10 @@ pub(crate) fn pending_with(
                         *lock(&result) = bytes;
                     }
                     complete_call(&call, block as *mut AsyncBlock, hr, len);
-                });
+                }) {
+                    tracing::error!("XAsync: failed to spawn worker for pending call: {e}");
+                    return E_OUTOFMEMORY;
+                }
             }
             // SAFETY: as above; the runtime checked the buffer's size.
             OP_GET_RESULT => unsafe {
@@ -2226,7 +2447,9 @@ mod tests {
         fn with(task: Task) -> WorkersShut {
             let mut state = lock(&POOL.state);
             WORKERS_SHUT.store(true, Ordering::SeqCst);
-            state.0.push_back(task);
+            let id = state.next_id;
+            state.next_id = state.next_id.wrapping_add(1);
+            state.tasks.push_back(QueuedTask { id, task });
             WorkersShut
         }
     }
@@ -2241,6 +2464,7 @@ mod tests {
 
     #[test]
     fn terminate_cancels_pool_tasks_that_have_not_started() {
+        let _burst = lock(&POOL_BURST_LOCK);
         static CANCELED: AtomicBool = AtomicBool::new(false);
         static TERMINATED: Flag = Flag::new();
         extern "win64" fn queued(context: *mut c_void, canceled: bool) {
@@ -2545,5 +2769,305 @@ mod tests {
         assert_ne!(next, q);
         assert!(queue(q).is_none());
         XTaskQueueCloseHandle(next);
+    }
+
+    static POOL_BURST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn pool_caps_workers_under_burst_and_reuses_idle_threads() {
+        let _serial = lock(&POOL_BURST_LOCK);
+        const TOTAL: usize = 64;
+        static DONE: AtomicUsize = AtomicUsize::new(0);
+        static GATE: AtomicBool = AtomicBool::new(false);
+
+        extern "win64" fn work_cb(_: *mut c_void, canceled: bool) {
+            assert!(!canceled);
+            while !GATE.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+            DONE.fetch_add(1, Ordering::AcqRel);
+        }
+
+        DONE.store(0, Ordering::SeqCst);
+        GATE.store(false, Ordering::SeqCst);
+
+        let mut q = std::ptr::null();
+        // Work port = ThreadPool (1), Completion port = Manual (0).
+        assert_eq!(XTaskQueueCreate(1, 0, &mut q), S_OK);
+        for _ in 0..TOTAL {
+            assert_eq!(
+                XTaskQueueSubmitDelayedCallback(q, WORK, 0, std::ptr::null_mut(), Some(work_cb)),
+                S_OK
+            );
+        }
+
+        GATE.store(true, Ordering::Release);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while DONE.load(Ordering::Acquire) < TOTAL {
+            assert!(Instant::now() < deadline, "timed out draining burst tasks");
+            std::thread::yield_now();
+        }
+        // Overflow workers must retire once idle capacity (`POOL_MAX_IDLE_WORKERS`) is full.
+        while lock(&POOL.state).workers > POOL_MAX_IDLE_WORKERS {
+            assert!(
+                Instant::now() < deadline,
+                "overflow workers did not retire (workers={})",
+                lock(&POOL.state).workers
+            );
+            std::thread::yield_now();
+        }
+        assert!(lock(&POOL.state).idle <= POOL_MAX_IDLE_WORKERS);
+
+        // Subsequent small burst reuses warm idle workers without exceeding the idle cap.
+        DONE.store(0, Ordering::SeqCst);
+        for _ in 0..16 {
+            assert_eq!(
+                XTaskQueueSubmitDelayedCallback(q, WORK, 0, std::ptr::null_mut(), Some(work_cb)),
+                S_OK
+            );
+        }
+        while DONE.load(Ordering::Acquire) < 16 {
+            assert!(Instant::now() < deadline, "timed out draining reuse burst");
+            std::thread::yield_now();
+        }
+        assert!(lock(&POOL.state).workers <= POOL_MAX_IDLE_WORKERS);
+        XTaskQueueCloseHandle(q);
+    }
+
+    #[test]
+    fn pool_does_not_deadlock_with_32_mutually_waiting_callbacks() {
+        let _serial = lock(&POOL_BURST_LOCK);
+        const WAITERS: usize = POOL_MAX_IDLE_WORKERS;
+        static ENTERED: AtomicUsize = AtomicUsize::new(0);
+        static FINISHED: AtomicUsize = AtomicUsize::new(0);
+        static RELEASE: Flag = Flag::new();
+
+        extern "win64" fn waiter(_: *mut c_void, canceled: bool) {
+            assert!(!canceled);
+            ENTERED.fetch_add(1, Ordering::AcqRel);
+            assert!(RELEASE.wait(), "waiter timed out waiting for 33rd callback");
+            FINISHED.fetch_add(1, Ordering::AcqRel);
+        }
+        extern "win64" fn releaser(_: *mut c_void, canceled: bool) {
+            assert!(!canceled);
+            RELEASE.raise();
+        }
+
+        ENTERED.store(0, Ordering::SeqCst);
+        FINISHED.store(0, Ordering::SeqCst);
+
+        let mut q = std::ptr::null();
+        assert_eq!(XTaskQueueCreate(1, 1, &mut q), S_OK);
+        for _ in 0..WAITERS {
+            assert_eq!(
+                XTaskQueueSubmitDelayedCallback(q, WORK, 0, std::ptr::null_mut(), Some(waiter)),
+                S_OK
+            );
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while ENTERED.load(Ordering::Acquire) < WAITERS {
+            assert!(Instant::now() < deadline, "all 32 waiters did not start");
+            std::thread::yield_now();
+        }
+        // All 32 core workers are now blocked; the 33rd callback must spawn an overflow worker.
+        assert_eq!(
+            XTaskQueueSubmitDelayedCallback(q, WORK, 0, std::ptr::null_mut(), Some(releaser)),
+            S_OK
+        );
+        while FINISHED.load(Ordering::Acquire) < WAITERS {
+            assert!(
+                Instant::now() < deadline,
+                "32 mutually-waiting callbacks deadlocked (finished={})",
+                FINISHED.load(Ordering::Acquire)
+            );
+            std::thread::yield_now();
+        }
+        XTaskQueueCloseHandle(q);
+
+        // Nested `XAsyncRun` + `XAsyncGetStatus(..., true)` across 32 concurrent pool workers
+        // on the same ThreadPool queue must also complete without pool starvation.
+        static NESTED_ENTERED: AtomicUsize = AtomicUsize::new(0);
+        static NESTED_DONE: AtomicUsize = AtomicUsize::new(0);
+        extern "win64" fn inner_work(_: *mut AsyncBlock) -> HRESULT {
+            S_OK
+        }
+        extern "win64" fn outer_work(block: *mut AsyncBlock) -> HRESULT {
+            NESTED_ENTERED.fetch_add(1, Ordering::AcqRel);
+            // SAFETY: `block` is a live AsyncBlock for this outer XAsyncRun.
+            let queue = unsafe { (*block).queue };
+            let mut inner = AsyncBlock {
+                queue,
+                context: std::ptr::null_mut(),
+                callback: None,
+                internal: [0; 4],
+            };
+            let hr = XAsyncRun(&mut inner, Some(inner_work));
+            assert_eq!(hr, S_OK);
+            let status = XAsyncGetStatus(&mut inner, true);
+            assert_eq!(status, S_OK);
+            NESTED_DONE.fetch_add(1, Ordering::AcqRel);
+            S_OK
+        }
+
+        NESTED_ENTERED.store(0, Ordering::SeqCst);
+        NESTED_DONE.store(0, Ordering::SeqCst);
+        let mut q2 = std::ptr::null();
+        assert_eq!(XTaskQueueCreate(1, 1, &mut q2), S_OK);
+        let mut blocks: Vec<Box<AsyncBlock>> = (0..WAITERS)
+            .map(|_| {
+                Box::new(AsyncBlock {
+                    queue: q2,
+                    context: std::ptr::null_mut(),
+                    callback: None,
+                    internal: [0; 4],
+                })
+            })
+            .collect();
+        for block in &mut blocks {
+            assert_eq!(XAsyncRun(block.as_mut(), Some(outer_work)), S_OK);
+        }
+        for block in &mut blocks {
+            assert_eq!(status_when_done(block.as_mut()), S_OK);
+        }
+        assert_eq!(NESTED_DONE.load(Ordering::Acquire), WAITERS);
+        XTaskQueueCloseHandle(q2);
+
+        // Overflow workers retire back to `POOL_MAX_IDLE_WORKERS`.
+        let settle = Instant::now() + Duration::from_secs(5);
+        while lock(&POOL.state).workers > POOL_MAX_IDLE_WORKERS {
+            assert!(Instant::now() < settle, "overflow workers failed to retire");
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn pool_exit_thread_does_not_leak_workers_or_hang_terminate() {
+        let _serial = lock(&POOL_BURST_LOCK);
+        const EXITS: usize = POOL_MAX_IDLE_WORKERS + 8;
+        static EXIT_COUNT: AtomicUsize = AtomicUsize::new(0);
+        static AFTER_DONE: Flag = Flag::new();
+
+        extern "win64" fn exit_cb(_: *mut c_void, canceled: bool) {
+            assert!(!canceled);
+            EXIT_COUNT.fetch_add(1, Ordering::AcqRel);
+            pengvin_win32::thread::ExitThread(0x42);
+        }
+        extern "win64" fn after_cb(_: *mut c_void, canceled: bool) {
+            assert!(!canceled);
+            AFTER_DONE.raise();
+        }
+
+        EXIT_COUNT.store(0, Ordering::SeqCst);
+        let mut q = std::ptr::null();
+        assert_eq!(XTaskQueueCreate(1, 1, &mut q), S_OK);
+        for _ in 0..EXITS {
+            assert_eq!(
+                XTaskQueueSubmitDelayedCallback(q, WORK, 0, std::ptr::null_mut(), Some(exit_cb)),
+                S_OK
+            );
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while EXIT_COUNT.load(Ordering::Acquire) < EXITS {
+            assert!(
+                Instant::now() < deadline,
+                "timed out running ExitThread callbacks (ran={})",
+                EXIT_COUNT.load(Ordering::Acquire)
+            );
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            XTaskQueueSubmitDelayedCallback(q, WORK, 0, std::ptr::null_mut(), Some(after_cb)),
+            S_OK
+        );
+        assert!(
+            AFTER_DONE.wait(),
+            "pool starved after {EXITS} ExitThread callbacks"
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        let q_addr = q as usize;
+        std::thread::spawn(move || {
+            let hr = XTaskQueueTerminate(q_addr as *const Queue, true, std::ptr::null_mut(), None);
+            let _ = tx.send(hr);
+        });
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5))
+                .expect("XTaskQueueTerminate hung after ExitThread callbacks"),
+            S_OK
+        );
+        XTaskQueueCloseHandle(q);
+    }
+
+    #[test]
+    fn pool_spawn_failure_does_not_strand_accepted_work() {
+        extern "win64" fn noop(_: *mut c_void, _: bool) {}
+
+        let pool = Pool::new(POOL_MAX_IDLE_WORKERS);
+        let lifecycle = QueueLifecycle::new();
+        let task = lifecycle
+            .accept(Task::new(std::ptr::null_mut(), noop))
+            .expect("accepted");
+        let rejected = pool.submit_with(task, || Err(std::io::Error::other("injected spawn fail")));
+        assert!(
+            rejected.is_err(),
+            "spawn failure with 0 workers must return Err(task)"
+        );
+        {
+            let state = lock(&pool.state);
+            assert!(
+                state.tasks.is_empty(),
+                "rejected task must not remain stranded"
+            );
+            assert_eq!((state.workers, state.starting, state.idle), (0, 0, 0));
+        }
+        lifecycle.finished_one();
+        lifecycle.begin_termination(std::ptr::null_mut(), None);
+        lifecycle.maybe_complete();
+        lifecycle.wait();
+    }
+
+    #[test]
+    fn complete_with_runs_snapshotted_callback_without_rereading_block() {
+        static CALLED: AtomicUsize = AtomicUsize::new(0);
+        extern "win64" fn completion_cb(_: *mut AsyncBlock) {
+            CALLED.fetch_add(1, Ordering::SeqCst);
+        }
+        extern "win64" fn immediate_provider(op: u32, data: *const ProviderData) -> HRESULT {
+            if op == OP_BEGIN {
+                // SAFETY: valid provider data.
+                let block = unsafe { (*data).block };
+                XAsyncComplete(block, S_OK, 0);
+            }
+            S_OK
+        }
+
+        CALLED.store(0, Ordering::SeqCst);
+        let mut q = std::ptr::null();
+        // Immediate work (3), Manual completion (0).
+        assert_eq!(XTaskQueueCreate(3, 0, &mut q), S_OK);
+        let mut block = AsyncBlock {
+            queue: q,
+            context: std::ptr::null_mut(),
+            callback: Some(completion_cb),
+            internal: [0; 4],
+        };
+        let identity = 0x55 as *const c_void;
+        assert_eq!(
+            XAsyncBegin(
+                &mut block,
+                std::ptr::null_mut(),
+                identity,
+                std::ptr::null(),
+                Some(immediate_provider),
+            ),
+            S_OK
+        );
+        assert_eq!(XAsyncGetStatus(&mut block, false), S_OK);
+        // Overwrite `block.callback` after completion was published; queued completion task must
+        // still invoke the snapshotted callback without touching `(*block).callback`.
+        // SAFETY: `block` is a live local AsyncBlock.
+        unsafe { std::ptr::write_volatile(&raw mut block.callback, None) };
+        assert!(XTaskQueueDispatch(q, COMPLETION, 1000));
+        assert_eq!(CALLED.load(Ordering::Acquire), 1);
+        XTaskQueueCloseHandle(q);
     }
 }

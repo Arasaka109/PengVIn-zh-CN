@@ -44,6 +44,32 @@ fn a_discrete_card_with_a_small_bar_is_unreached_and_an_apu_carve_out_is_not() {
 }
 
 #[test]
+fn graphics_parameters_follow_the_live_five_part_reservation() {
+    use ash::vk::PhysicalDeviceType as Device;
+    use crate::vk::host::MenuFacts;
+
+    let mut asked = Requested::default();
+    let mut at = 108 * MIB;
+    for size in [10, 1, 27, 47, 100] {
+        asked.ask(at, size * MIB, false, true);
+        at += size * MIB;
+    }
+    for (vendor, device, kind, expected) in [
+        (0x1002, 0x73bf, Device::DISCRETE_GPU, Some(193 * MIB)),
+        (0x1002, 0x744c, Device::DISCRETE_GPU, Some(193 * MIB)),
+        (0x1002, 0x7550, Device::DISCRETE_GPU, Some(193 * MIB)),
+        (0x1002, 0x1681, Device::INTEGRATED_GPU, None),
+        (0x1002, 0x15bf, Device::INTEGRATED_GPU, None),
+        (0x10de, 0x2684, Device::DISCRETE_GPU, None),
+    ] {
+        let rdna = MenuFacts::resolve(vendor, device, "").rdna;
+        assert_eq!(asked.parameter_arena(rdna, kind), expected, "device {device:#x}");
+    }
+    asked.ask(120 * MIB, MIB, false, false);
+    assert_eq!(asked.parameter_arena(Rdna::Rdna3, Device::DISCRETE_GPU), None);
+}
+
+#[test]
 fn a_later_ask_replaces_only_the_part_it_covers() {
     let mut asked = Requested::default();
     asked.ask(0x4000_0000, 0x40_0000, false, false);
@@ -743,4 +769,15 @@ fn all_marked_checks_single_and_multi_word_spans_across_word_boundaries() {
     assert!(!all_marked(&map, 64 * K64 + 7, 0));
     set_range(64, 1, true);
     assert!(all_marked(&map, 64 * K64 + 7, 0));
+}
+
+#[test]
+fn title_memory_goes_to_a_4_gb_card_reached_in_full_and_not_through_a_small_window() {
+    for (case, reached_mib, kind) in [("RX 6400, 4080 MiB", 4080, Some(0)), ("a 256 MiB window", 256, None)] {
+        let mut memory = heaps(&[(reached_mib << 20, true)]);
+        memory.memoryTypeCount = 1;
+        memory.memoryTypes[0].propertyFlags = DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT;
+        memory.memoryTypes[0].heapIndex = 0;
+        assert_eq!(card_memory_vk(&memory), kind, "{case}");
+    }
 }

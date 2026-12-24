@@ -5,7 +5,7 @@ use std::io::{self, BufRead, BufReader, Read, Seek, Write};
 use std::os::fd::{FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, Once, OnceLock};
 use std::time::{Duration, Instant};
@@ -85,6 +85,7 @@ pub enum Message {
     Failed { why: String },
     DeviceLost { why: String },
     OutOfMemory { available_mib: u64, ram_mib: u64 },
+    FileFault { file: String, fault: pengvin_core::diagnostics::FileFault },
     GpuFault { title: Box<pengvin_core::diagnostics::gpu::Title> },
     View(pengvin_core::measurement::view::View),
     RouteMarker { at_us: u64 },
@@ -649,6 +650,8 @@ impl BenchmarkSink {
                             kind: EventKind::Resources {
                                 ram_bytes: sample.ram,
                                 vram_bytes: sample.process_vram,
+                                vram_estimated: sample.vram_estimated,
+                                card_vram_bytes: sample.card_vram,
                             },
                         },
                     };
@@ -689,14 +692,14 @@ fn start_run(start: &BenchmarkStart<'_>) {
         .as_ref()
         .is_some_and(|hash| hash.0 == pengvin_runtime::script_hook::builtin_benchmark_route_hash());
     use pengvin_core::hud::Level;
-    pengvin_gpu::frame::set_benchmark_uncapped(run.rush_hour);
+    let uncapped = run.rush_hour
+        || hash
+            .as_ref()
+            .is_some_and(|h| h.0 == crate::benchmark::tuning::route_hash());
+    pengvin_gpu::frame::set_benchmark_uncapped(uncapped);
     pengvin_runtime::hud::start_flight(
         benchmark_hud_now,
-        if run.rush_hour {
-            Level::Mini
-        } else {
-            Level::Ultra
-        },
+        if uncapped { Level::Mini } else { Level::Ultra },
     );
     run.unsent.push(Message::BenchmarkStarted {
         epoch,
@@ -785,8 +788,8 @@ fn take_session_event(run: &mut Producer, at_ns: u64, event: BenchmarkSessionEve
                         use pengvin_gpu::external::rr;
                         if started {
                             rr::begin_measurement();
-                        } else if !rr::measurement_complete() {
-                            tracing::warn!("AMD Ray Regeneration did not cover the measured segment");
+                        } else if let Some(missed) = rr::end_measurement() {
+                            tracing::warn!("{missed}");
                         }
                     }
                 }
@@ -1220,22 +1223,44 @@ fn flush_run_on(sink: &BenchmarkSink, job: FinishJob, progress: &FlushProgress) 
     }
 }
 
+#[derive(Debug, Default, PartialEq)]
 struct Memory {
     ram: Option<u64>,
     process_vram: Option<u64>,
+    /// `process_vram` is Vulkan's estimate, not the kernel's count.
+    vram_estimated: bool,
+    /// What every program together uses on the card.
+    card_vram: Option<u64>,
 }
 
 impl Memory {
     fn read() -> Self {
+        let selected = pengvin_gpu::device_pci_pdev();
         Self {
             ram: std::fs::read_to_string("/proc/self/status")
                 .ok()
                 .and_then(|text| kib(field(&text, "VmRSS:")?)),
-            process_vram: card_clients(pengvin_gpu::device_pci_pdev().as_deref()).and_then(|(_, clients)| {
-                clients
-                    .values()
-                    .try_fold(0u64, |total, bytes| total.checked_add((*bytes)?))
-            }),
+            ..Self::on_card(card_files(), selected.as_deref(), pengvin_gpu::device_budget)
+        }
+    }
+
+    /// The card's memory from what the kernel says of the process's card `files`. NVIDIA's own driver says
+    /// nothing there: then the used half of Vulkan's `budget`, which it defines as an estimate for this process.
+    fn on_card(
+        files: Vec<String>,
+        selected: Option<&str>,
+        budget: impl FnOnce() -> Option<(u64, u64)>,
+    ) -> Self {
+        let card = card_clients(&files, selected);
+        let counted = card.as_ref().and_then(|card| {
+            card.clients.values().try_fold(0u64, |total, bytes| total.checked_add((*bytes)?))
+        });
+        let estimated = if counted.is_none() { budget().map(|(used, _)| used) } else { None };
+        Self {
+            ram: None,
+            process_vram: counted.or(estimated),
+            vram_estimated: estimated.is_some(),
+            card_vram: card.and_then(|card| card.used),
         }
     }
 }
@@ -1274,55 +1299,59 @@ fn is_gpu_node(path: &Path) -> bool {
     path.starts_with("/dev/dri") || nvidia
 }
 
-fn card_clients(selected: Option<&str>) -> Option<(String, BTreeMap<String, Option<u64>>)> {
-    struct Found {
-        pdev: String,
-        client: Option<String>,
+/// What the kernel says of each card node the process holds.
+fn card_files() -> Vec<String> {
+    let Ok(fds) = std::fs::read_dir("/proc/self/fd") else { return Vec::new() };
+    fds.flatten()
+        .filter(|fd| std::fs::read_link(fd.path()).is_ok_and(|device| is_gpu_node(&device)))
+        .filter_map(|fd| std::fs::read_to_string(Path::new("/proc/self/fdinfo").join(fd.file_name())).ok())
+        .collect()
+}
+
+struct CardClients {
+    clients: BTreeMap<String, Option<u64>>,
+    /// What every program together uses on the card, which only our Nouveau module prints here.
+    used: Option<u64>,
+}
+
+fn card_clients(files: &[String], selected: Option<&str>) -> Option<CardClients> {
+    struct Found<'a> {
+        pdev: &'a str,
+        client: Option<&'a str>,
         bytes: Option<u64>,
+        used: Option<u64>,
     }
-    let mut found = Vec::new();
-    let dir = Path::new("/proc/self/fd");
-    for fd in std::fs::read_dir(dir).ok()?.flatten() {
-        let device = match std::fs::read_link(fd.path()) {
-            Ok(device) => device,
-            Err(_) => continue,
-        };
-        if !is_gpu_node(&device) {
-            continue;
-        }
-        let info = PathBuf::from("/proc/self/fdinfo").join(fd.file_name());
-        let Ok(text) = std::fs::read_to_string(info) else {
-            continue;
-        };
-        let Some(pdev) = field(&text, "drm-pdev:") else {
-            continue;
-        };
-        found.push(Found {
-            pdev: pdev.to_owned(),
-            client: field(&text, "drm-client-id:").map(str::to_owned),
-            bytes: field(&text, "drm-resident-vram:")
-                .or_else(|| field(&text, "drm-memory-vram:"))
-                .and_then(kib),
-        });
-    }
+    let found: Vec<_> = files
+        .iter()
+        .filter_map(|text| {
+            Some(Found {
+                pdev: field(text, "drm-pdev:")?,
+                client: field(text, "drm-client-id:"),
+                bytes: field(text, "drm-resident-vram:").or_else(|| field(text, "drm-memory-vram:")).and_then(kib),
+                used: field(text, "nouveau-vram-used:").and_then(kib),
+            })
+        })
+        .collect();
     // A hybrid host can hold nodes for several cards; keep the one the title renders on before
     // deciding the card is ambiguous, so a second DRM card does not drop the probe.
-    let card = chosen_card(found.iter().map(|entry| entry.pdev.as_str()), selected)?;
+    let card = chosen_card(found.iter().map(|entry| entry.pdev), selected)?;
     let mut clients = BTreeMap::new();
+    let mut used = None;
     for entry in found {
         if entry.pdev != card {
             continue;
         }
+        used = used.max(entry.used);
         if let Some(client) = entry.client {
             clients
-                .entry(client)
+                .entry(client.to_owned())
                 .and_modify(|existing| {
                     *existing = entry.bytes.or(*existing);
                 })
                 .or_insert(entry.bytes);
         }
     }
-    (!clients.is_empty()).then_some((card, clients))
+    (!clients.is_empty()).then_some(CardClients { clients, used })
 }
 
 /// The one card the process holds nodes to, after dropping any other adapter the selected Vulkan
@@ -1660,6 +1689,30 @@ mod tests {
             assert_eq!(prepared.is_err(), refused, "{reply}");
             let sent = std::fs::read_to_string(dir.path().join("channel")).expect("channel");
             assert!(sent.contains("benchmark_abandoned"), "{reply}: {sent}");
+        }
+    }
+
+    #[test]
+    fn card_memory_comes_from_the_kernel_and_only_without_it_from_vulkan() {
+        const GIB: u64 = 1 << 30;
+        let dgpu = "0000:03:00.0";
+        let file = |pdev: &str, client: u32, rest: &str| format!("drm-pdev:\t{pdev}\ndrm-client-id:\t{client}\n{rest}");
+        let amd = |client, gib| file(dgpu, client, &format!("drm-resident-vram:\t{} KiB\n", gib << 20));
+        let nvk = file(dgpu, 1, "drm-memory-vram:\t4194304 KiB\nnouveau-vram-used:\t6291456 KiB\n");
+        let display = file("0000:00:02.0", 1, "drm-resident-vram:\t1048576 KiB\n");
+        // NVIDIA's own driver: its /dev/nvidia* files have no card in them, its /dev/dri ones no memory.
+        let nvidia = vec!["pos:\t0\n".to_owned(), file(dgpu, 1, "")];
+        let vulkan = Some((7 * GIB, 11 * GIB));
+        for (case, files, budget, vram, estimated, card) in [
+            ("AMD, one client held twice", vec![amd(1, 4), amd(1, 4), amd(2, 1)], vulkan, Some(5 * GIB), false, None),
+            ("NVK", vec![nvk], vulkan, Some(4 * GIB), false, Some(6 * GIB)),
+            ("NVIDIA's own driver", nvidia.clone(), vulkan, Some(7 * GIB), true, None),
+            ("only the display card's files", vec![display], vulkan, Some(7 * GIB), true, None),
+            ("neither", nvidia, None, None, false, None),
+        ] {
+            let got = Memory::on_card(files, Some(dgpu), || budget);
+            let want = Memory { ram: None, process_vram: vram, vram_estimated: estimated, card_vram: card };
+            assert_eq!(got, want, "{case}");
         }
     }
 

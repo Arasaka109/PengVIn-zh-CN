@@ -84,7 +84,10 @@ mod on {
             ("expand", settings.expand.join(" ")),
             ("gpu", pengvin_core::config::name(&settings.gpu)),
             ("settings", serde_json::to_string(&plan.settings).unwrap_or_default()),
-            ("driver", format!("{:?}{}", plan.driver.family, plan.driver.icd.as_ref().map(|icd| format!(" {}", icd.display())).unwrap_or_default())),
+            ("driver", format!("{}{}",
+                plan.driver.label(&plan.settings),
+                plan.driver.icd.as_ref().map(|icd| format!(" {}", icd.display())).unwrap_or_default(),
+            )),
         ]
         .map(|(key, value)| (key.to_owned(), value))
         .into_iter()
@@ -150,7 +153,7 @@ mod on {
                         String::new()
                     };
                     reporter.note(&format!(
-                        "profiling: {} ({:.1} MB, {} frames, {} events{lost}, {} samples{sampler}); read it with pengvin profiling show",
+                        "profiling: {} ({:.1} MB, {} frames, {} events{lost}, {} samples{sampler}); read it with cargo profiling profiling show",
                         done.path.display(),
                         done.bytes as f64 / 1_048_576.0,
                         done.frames,

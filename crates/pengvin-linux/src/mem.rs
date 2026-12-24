@@ -6,12 +6,14 @@ use std::ptr::NonNull;
 
 pub mod dirty;
 mod host;
+mod large;
 mod mapping;
 mod own;
 mod read;
 mod table;
 
-pub use host::{HostRun, host_gap, host_run, kernel_access, next_host_segment, protect_host};
+pub use host::{HostRun, host_gap, host_run, kernel_access, next_host_segment, protect_host, touch_own_code};
+pub use large::{Large, make_large};
 pub use mapping::Mapping;
 pub use own::{copy_from, copy_to};
 pub(crate) use read::title;
@@ -36,43 +38,73 @@ fn counter(text: &str, name: &str) -> Option<usize> {
     })
 }
 
-pub fn available() -> usize {
+pub fn most_maps() -> Option<u64> {
+    std::fs::read_to_string("/proc/sys/vm/max_map_count").ok()?.trim().parse().ok()
+}
+
+struct Group {
+    dir: std::path::PathBuf,
+    limit: usize,
+    used: Option<usize>,
+}
+
+fn limited_groups() -> Vec<Group> {
+    let Ok(group) = std::fs::read_to_string("/proc/self/cgroup") else {
+        return Vec::new();
+    };
+    let Some(path) = group.lines().find_map(|line| line.strip_prefix("0::/")) else {
+        return Vec::new();
+    };
+    let root = std::path::Path::new("/sys/fs/cgroup");
+    root.join(path)
+        .ancestors()
+        .take_while(|dir| *dir != root)
+        .filter_map(|dir| {
+            let bytes = |name| std::fs::read_to_string(dir.join(name)).ok()?.trim().parse::<usize>().ok();
+            let limit = ["memory.max", "memory.high"].into_iter().filter_map(bytes).min()?;
+            Some(Group { dir: dir.to_owned(), limit, used: bytes("memory.current") })
+        })
+        .collect()
+}
+
+fn machine(name: &str) -> usize {
     let info = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
-    let mut free = counter(&info, "MemAvailable:")
-        .unwrap_or_default()
-        .saturating_mul(1024);
-    if let Ok(group) = std::fs::read_to_string("/proc/self/cgroup")
-        && let Some(path) = group.lines().find_map(|line| line.strip_prefix("0::/"))
-    {
-        let root = std::path::Path::new("/sys/fs/cgroup");
-        let here = root.join(path);
-        for dir in here.ancestors().take_while(|dir| *dir != root) {
-            let bytes = |name| {
-                std::fs::read_to_string(dir.join(name))
-                    .ok()?
-                    .trim()
-                    .parse::<usize>()
-                    .ok()
-            };
-            let Some(limit) = ["memory.max", "memory.high"]
-                .into_iter()
-                .filter_map(bytes)
-                .min()
-            else {
-                continue;
-            };
-            let Some(used) = bytes("memory.current") else {
-                return 0;
-            };
-            let stat = std::fs::read_to_string(dir.join("memory.stat")).unwrap_or_default();
-            let cold = counter(&stat, "inactive_file")
-                .unwrap_or_default()
-                .saturating_sub(counter(&stat, "file_dirty").unwrap_or_default())
-                .saturating_sub(counter(&stat, "file_writeback").unwrap_or_default());
-            free = free.min(limit.saturating_sub(used.saturating_sub(cold / 2)));
-        }
+    counter(&info, name).unwrap_or_default().saturating_mul(1024)
+}
+
+pub fn unused() -> usize {
+    limited_groups()
+        .iter()
+        .map(|group| group.limit.saturating_sub(group.used.unwrap_or(group.limit)))
+        .fold(machine("MemFree:"), usize::min)
+}
+
+pub fn available() -> usize {
+    let mut free = machine("MemAvailable:");
+    for group in limited_groups() {
+        let Some(used) = group.used else {
+            return 0;
+        };
+        let stat = std::fs::read_to_string(group.dir.join("memory.stat")).unwrap_or_default();
+        let cold = counter(&stat, "inactive_file")
+            .unwrap_or_default()
+            .saturating_sub(counter(&stat, "file_dirty").unwrap_or_default())
+            .saturating_sub(counter(&stat, "file_writeback").unwrap_or_default());
+        free = free.min(group.limit.saturating_sub(used.saturating_sub(cold / 2)));
     }
     free
+}
+
+pub fn total() -> usize {
+    static TOTAL: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *TOTAL.get_or_init(|| {
+        let info = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
+        counter(&info, "MemTotal:").unwrap_or_default().saturating_mul(1024)
+    })
+}
+
+pub fn kept_free() -> usize {
+    (total() / 8 * 3).clamp(4 << 30, 8 << 30)
 }
 
 /// One mapping as the kernel lists it in `/proc/self/maps`.

@@ -10,7 +10,7 @@ pub use crate::winerror::{
     ERROR_NOT_ENOUGH_MEMORY, ERROR_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_READ_FAULT,
     ERROR_SHARING_VIOLATION, ERROR_SUCCESS, ERROR_TOO_MANY_OPEN_FILES, ERROR_WAIT_TIMEOUT,
 };
-use crate::file_hooks;
+use crate::{file_hooks, file_overlay};
 use pengvin_probe::{Condvar, Mutex, MutexGuard};
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{CStr, CString, OsStr, OsString, c_char, c_void};
@@ -487,6 +487,11 @@ fn lookup_dir_entry(dir: &Path, component: &str) -> Option<OsString> {
     found
 }
 
+/// What `dir` holds under `name` in any case.
+pub(crate) fn entry_on_disk(dir: &Path, name: &str) -> Option<PathBuf> {
+    walk(dir.to_owned(), &[name.to_owned()]).ok()
+}
+
 pub fn invalidate_parent_cache(path: &Path) {
     if let Some(parent) = path.parent() {
         dir_cache().remove(parent);
@@ -495,10 +500,14 @@ pub fn invalidate_parent_cache(path: &Path) {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResolveMode {
+    /// To read what is there.
     Existing,
+    /// To change, move or delete what is there: `ERROR_ACCESS_DENIED` for what a mod shows
+    /// ([`file_overlay`]).
+    Change,
     /// Parent directories must exist (resolved case-insensitively); the final
     /// leaf resolves to an existing case-variant if present, else keeps the
-    /// caller's casing.
+    /// caller's casing. `ERROR_ACCESS_DENIED` as for [`Self::Change`].
     Create,
 }
 
@@ -575,18 +584,82 @@ pub fn resolve_path(win_path: &str, mode: ResolveMode) -> Result<PathBuf, u32> {
 }
 
 fn resolve_with(win_path: &str, mode: ResolveMode, shadow: Option<&Shadow>) -> Result<PathBuf, u32> {
-    let host = resolve_on_disk(win_path, mode)?;
-    if let Some(shadow) = shadow.filter(|s| s.maps(&host)) {
-        if mode == ResolveMode::Existing && !shadow.copy.exists() {
-            return Err(ERROR_FILE_NOT_FOUND);
-        }
-        return Ok(shadow.copy.clone());
+    let found = locate_with(win_path, mode, shadow)?;
+    if mode != ResolveMode::Existing && found.shown.is_some() {
+        return Err(ERROR_ACCESS_DENIED);
     }
-    Ok(host)
+    Ok(found.host)
 }
 
-fn resolve_on_disk(win_path: &str, mode: ResolveMode) -> Result<PathBuf, u32> {
+/// Where a path the title names leads.
+struct Located {
+    /// The file to use.
+    host: PathBuf,
+    /// Set for a mod's file: where the title finds it. The title only reads `host`.
+    shown: Option<PathBuf>,
+}
+
+impl Located {
+    /// The path the title knows it by, on the host.
+    fn title_side(self) -> PathBuf {
+        self.shown.unwrap_or(self.host)
+    }
+}
+
+fn locate(win_path: &str, mode: ResolveMode) -> Result<Located, u32> {
+    locate_with(win_path, mode, SHADOW.get())
+}
+
+fn locate_with(win_path: &str, mode: ResolveMode, shadow: Option<&Shadow>) -> Result<Located, u32> {
     let (anchor, parts) = parse_win_path(win_path)?;
+    let named = file_overlay::active().then(|| joined(&anchor, &parts));
+    let on_disk = resolve_on_disk(anchor, &parts, mode);
+    if let Ok(host) = &on_disk
+        && let Some(shadow) = shadow.filter(|s| s.maps(host))
+    {
+        if mode != ResolveMode::Create && !shadow.copy.exists() {
+            return Err(ERROR_FILE_NOT_FOUND);
+        }
+        return Ok(Located { host: shadow.copy.clone(), shown: None });
+    }
+    match named {
+        Some(named) => locate_shown(&named, mode, on_disk),
+        None => on_disk.map(|host| Located { host, shown: None }),
+    }
+}
+
+/// [`locate_with`] once mods show files: `named` is the path as the title gave it, `on_disk` what
+/// it is without them.
+fn locate_shown(named: &Path, mode: ResolveMode, on_disk: Result<PathBuf, u32>) -> Result<Located, u32> {
+    let Some(entry) = file_overlay::find(named) else {
+        let in_shown = || {
+            named.parent().and_then(file_overlay::find).is_some_and(|parent| parent.folder)
+        };
+        return match on_disk {
+            // The folder is there for the title, but only a mod has it.
+            Err(_) if in_shown() => Err(match mode {
+                ResolveMode::Create => ERROR_ACCESS_DENIED,
+                _ => ERROR_FILE_NOT_FOUND,
+            }),
+            on_disk => on_disk.map(|host| Located { host, shown: None }),
+        };
+    };
+    let own = on_disk.ok().filter(|host| host.symlink_metadata().is_ok());
+    match own {
+        // The title's own folder, with a mod's files among its own: it stays, and stays put.
+        Some(_) if entry.folder && mode == ResolveMode::Change => Err(ERROR_ACCESS_DENIED),
+        Some(host) if entry.folder => Ok(Located { host, shown: None }),
+        own => Ok(Located { host: entry.host, shown: Some(own.unwrap_or(entry.shown)) }),
+    }
+}
+
+fn joined(anchor: &Path, parts: &[String]) -> PathBuf {
+    let mut path = anchor.to_owned();
+    path.extend(parts);
+    path
+}
+
+fn resolve_on_disk(anchor: PathBuf, parts: &[String], mode: ResolveMode) -> Result<PathBuf, u32> {
     if parts.is_empty() {
         return if anchor.exists() {
             Ok(anchor)
@@ -595,13 +668,12 @@ fn resolve_on_disk(win_path: &str, mode: ResolveMode) -> Result<PathBuf, u32> {
         };
     }
 
-    let mut exact = anchor.clone();
-    exact.extend(&parts);
+    let exact = joined(&anchor, parts);
     if exact.symlink_metadata().is_ok() {
         return Ok(exact);
     }
     let leaf = parts.len() - 1;
-    match walk(anchor, &parts) {
+    match walk(anchor, parts) {
         Ok(path) => Ok(path),
         Err((mut cur, idx)) if idx == leaf && mode == ResolveMode::Create => {
             if !cur.is_dir() {
@@ -871,6 +943,8 @@ impl Iocp {
 struct OpenFile {
     file: File,
     path: PathBuf,
+    /// Set for a mod's file: where the title finds it ([`Located::shown`]).
+    shown: Option<PathBuf>,
     is_dir: bool,
     delete_on_close: AtomicBool,
     iocp: Mutex<Option<(Arc<Iocp>, usize)>>,
@@ -892,6 +966,11 @@ impl Drop for OpenFile {
 }
 
 impl OpenFile {
+    /// The path the title knows it by, on the host.
+    fn title_side(&self) -> &Path {
+        self.shown.as_deref().unwrap_or(&self.path)
+    }
+
     fn post(&self, overlapped: *mut OVERLAPPED, bytes: u32) {
         let port = self.iocp.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let Some((port, key)) = port {
@@ -938,9 +1017,19 @@ fn open_handle(handle: HANDLE) -> Result<Arc<OpenFile>, u32> {
     get_file(handle).ok_or(ERROR_INVALID_HANDLE)
 }
 
-/// Host path behind a file handle, for the winmem file-mapping slice.
-pub(crate) fn handle_path(handle: HANDLE) -> Option<PathBuf> {
-    get_file(handle).map(|file| file.path.clone())
+/// [`open_handle`] to change the file or its times, which a mod's cannot be.
+fn open_to_change(handle: HANDLE) -> Result<Arc<OpenFile>, u32> {
+    open_handle(handle).and_then(|open| match open.shown {
+        Some(_) => Err(ERROR_ACCESS_DENIED),
+        None => Ok(open),
+    })
+}
+
+/// Host path behind a file handle, for the winmem file-mapping slice; `write` when the mapping
+/// writes to the file.
+pub(crate) fn handle_path(handle: HANDLE, write: bool) -> Result<PathBuf, u32> {
+    let open = if write { open_to_change(handle) } else { open_handle(handle) };
+    open.map(|file| file.path.clone())
 }
 
 fn get_iocp(handle: HANDLE) -> Option<Arc<Iocp>> {
@@ -974,17 +1063,18 @@ fn std_fd(handle: HANDLE) -> Option<RawFd> {
     crate::sync::lookup_external_handle::<StdHandle>(handle).map(|s| s.0)
 }
 
-/// Closes a file handle and returns a clone of its file, with the watchers' claims on it: they
-/// outlive the handle, so each claim's `close` comes when the last of the handle and the returned
-/// claims is gone. None, with the handle left open, if it is not an open file or its file cannot
-/// be cloned.
-pub fn take_std_file_claimed(handle: HANDLE) -> Option<(File, Option<Arc<file_hooks::Claims>>)> {
+/// Closes a file handle and returns a clone of its file, with the watchers' claims on it and
+/// whether it was opened from a mod overlay (`shown`). The claims outlive the handle, so each
+/// claim's `close` comes when the last of the handle and the returned claims is gone. None, with
+/// the handle left open, if it is not an open file or its file cannot be cloned.
+pub fn take_std_file_claimed(handle: HANDLE) -> Option<(File, Option<Arc<file_hooks::Claims>>, bool)> {
     let arc = get_file(handle)?;
     let cloned = arc.file.try_clone().ok()?;
     let claims = arc.claims.clone();
+    let shown = arc.shown.is_some();
     drop(arc);
     crate::sync::CloseHandle(handle);
-    Some((cloned, claims))
+    Some((cloned, claims, shown))
 }
 
 pub fn open_std_file_read(win_path: &str) -> Result<File, u32> {
@@ -1156,7 +1246,14 @@ fn open_file(
         OPEN_EXISTING | TRUNCATE_EXISTING => ResolveMode::Existing,
         _ => return Err(ERROR_INVALID_PARAMETER),
     };
-    let host = resolve_path(path, mode)?;
+    let Located { host, shown } = locate(path, mode)?;
+    if shown.is_some()
+        && (want_write
+            || !matches!(disposition, OPEN_EXISTING | OPEN_ALWAYS)
+            || flags & FILE_FLAG_DELETE_ON_CLOSE != 0)
+    {
+        return Err(ERROR_ACCESS_DENIED);
+    }
     let existed = host.symlink_metadata().is_ok();
     let is_dir = existed && host.is_dir();
 
@@ -1182,7 +1279,8 @@ fn open_file(
             CREATE_ALWAYS => {
                 opts.create(true).truncate(true).write(true);
             }
-            OPEN_ALWAYS if want_write || !existed => {
+            // A mod's file deleted since it was shown is not made again.
+            OPEN_ALWAYS if want_write || (!existed && shown.is_none()) => {
                 opts.create(true).write(true);
             }
             TRUNCATE_EXISTING if !want_write => return Err(ERROR_INVALID_PARAMETER),
@@ -1224,6 +1322,7 @@ fn open_file(
     let open = OpenFile {
         file,
         path: host,
+        shown,
         is_dir,
         delete_on_close: AtomicBool::new(flags & FILE_FLAG_DELETE_ON_CLOSE != 0),
         iocp: Mutex::new(None),
@@ -1595,7 +1694,7 @@ pub unsafe extern "win64" fn FlushFileBuffers(hFile: HANDLE) -> BOOL {
 /// # Safety
 /// `hFile` must be a valid handle (or invalid, which returns 0).
 pub unsafe extern "win64" fn SetEndOfFile(hFile: HANDLE) -> BOOL {
-    succeeded(open_handle(hFile).and_then(|open| {
+    succeeded(open_to_change(hFile).and_then(|open| {
         let pos = win32((&open.file).stream_position())?;
         win32(open.file.set_len(pos))
     }))
@@ -1666,7 +1765,7 @@ pub unsafe extern "win64" fn SetFileTime(
     lpLastAccessTime: *const FILETIME,
     lpLastWriteTime: *const FILETIME,
 ) -> BOOL {
-    succeeded(open_handle(hFile).and_then(|open| {
+    succeeded(open_to_change(hFile).and_then(|open| {
         // SAFETY: caller's promise for non-null pointers.
         let times = unsafe { [lpLastAccessTime.as_ref(), lpLastWriteTime.as_ref()] };
         set_times(&open.file, times.map(|time| time.copied()))
@@ -1683,7 +1782,7 @@ pub unsafe extern "win64" fn GetFileInformationByHandle(
         return fail(ERROR_INVALID_PARAMETER, 0);
     }
     succeeded(handle_metadata(hFile).map(|(open, meta)| {
-        let data = attribute_data(&meta, open.path.file_name());
+        let data = attribute_data(&meta, open.title_side().file_name());
         let ino = meta.ino();
         // SAFETY: caller's promise.
         unsafe {
@@ -1738,7 +1837,7 @@ pub unsafe extern "win64" fn GetFileInformationByHandleEx(
                 LastAccessTime: a.ticks() as i64,
                 LastWriteTime: m.ticks() as i64,
                 ChangeTime: m.ticks() as i64,
-                FileAttributes: metadata_attributes(&meta, open.path.file_name()),
+                FileAttributes: metadata_attributes(&meta, open.title_side().file_name()),
             };
             unsafe { write_info(lpFileInformation, room, info) }
         }
@@ -1753,7 +1852,7 @@ pub unsafe extern "win64" fn GetFileInformationByHandleEx(
             unsafe { write_info(lpFileInformation, room, info) }
         }
         FileNameInfo => {
-            let utf16: Vec<u16> = host_to_win_path(&open.path).encode_utf16().collect();
+            let utf16: Vec<u16> = host_to_win_path(open.title_side()).encode_utf16().collect();
             let byte_len = utf16.len() * 2;
             if room >= 4 {
                 // SAFETY: buffer has at least 4 bytes for the length field.
@@ -1789,7 +1888,7 @@ pub unsafe extern "win64" fn SetFileInformationByHandle(
         return fail(ERROR_INVALID_PARAMETER, 0);
     }
     let room = dwBufferSize as usize;
-    let set = open_handle(hFile).and_then(|open| match FileInformationClass {
+    let set = open_to_change(hFile).and_then(|open| match FileInformationClass {
         FileDispositionInfo => {
             let info: FILE_DISPOSITION_INFO = unsafe { read_info(lpFileInformation, room) }?;
             open.delete_on_close
@@ -1824,10 +1923,18 @@ fn change(path: &str, mode: ResolveMode, op: impl FnOnce(&Path) -> Result<(), u3
 }
 
 path_pair!(DeleteFileW, DeleteFileA(path) -> BOOL, 0 =>
-    change(&path, ResolveMode::Existing, |host| win32(std::fs::remove_file(host))));
+    change(&path, ResolveMode::Change, |host| win32(std::fs::remove_file(host))));
 
 path_pair!(CreateDirectoryW, CreateDirectoryA(path; _security: *const c_void) -> BOOL, 0 =>
-    change(&path, ResolveMode::Create, |host| win32(std::fs::create_dir(host))));
+    create_dir_inner(&path));
+
+fn create_dir_inner(path: &str) -> BOOL {
+    // A mod's is there already, not refused: the title may make every folder on the way to one.
+    if file_overlay::active() && locate(path, ResolveMode::Existing).is_ok_and(|at| at.shown.is_some()) {
+        return fail(ERROR_ALREADY_EXISTS, 0);
+    }
+    change(path, ResolveMode::Create, |host| win32(std::fs::create_dir(host)))
+}
 
 fn remove_dir_inner(host: &Path) -> Result<(), u32> {
     win32(std::fs::remove_dir(host))?;
@@ -1836,7 +1943,7 @@ fn remove_dir_inner(host: &Path) -> Result<(), u32> {
 }
 
 path_pair!(RemoveDirectoryW, RemoveDirectoryA(path) -> BOOL, 0 =>
-    change(&path, ResolveMode::Existing, remove_dir_inner));
+    change(&path, ResolveMode::Change, remove_dir_inner));
 
 // A temporary sibling in the title's storage can be on a different filesystem from the
 // settings shadow. Stage beside the destination so replacing it still publishes a whole file.
@@ -1856,15 +1963,21 @@ fn rename_with_shadow(src: &Path, dst: &Path, shadow: Option<&Shadow>) -> io::Re
     }
 }
 
-fn change_pair(from: &str, to: &str, op: impl FnOnce(&Path, &Path) -> Result<(), u32>) -> BOOL {
-    match resolve_path(from, ResolveMode::Existing) {
+/// `mode` is what `op` does to `from`.
+fn change_pair(
+    from: &str,
+    mode: ResolveMode,
+    to: &str,
+    op: impl FnOnce(&Path, &Path) -> Result<(), u32>,
+) -> BOOL {
+    match resolve_path(from, mode) {
         Ok(src) => change(to, ResolveMode::Create, |dst| op(&src, dst)),
         Err(code) => succeeded(Err(code)),
     }
 }
 
 fn move_file_inner(from: &str, to: &str, flags: u32) -> BOOL {
-    change_pair(from, to, |src, dst| {
+    change_pair(from, ResolveMode::Change, to, |src, dst| {
         if flags & MOVEFILE_REPLACE_EXISTING == 0 && dst.symlink_metadata().is_ok() && src != dst {
             return Err(ERROR_ALREADY_EXISTS);
         }
@@ -1887,7 +2000,7 @@ path_pair!(MoveFileExW, MoveFileExA(from, to; flags: u32) -> BOOL, 0 => move_fil
 path_pair!(MoveFileW, MoveFileA(from, to) -> BOOL, 0 => move_file_inner(&from, &to, MOVEFILE_COPY_ALLOWED));
 
 fn copy_file_inner(from: &str, to: &str, fail_if_exists: bool) -> BOOL {
-    change_pair(from, to, |src, dst| {
+    change_pair(from, ResolveMode::Existing, to, |src, dst| {
         if fail_if_exists && dst.symlink_metadata().is_ok() {
             return Err(ERROR_FILE_EXISTS);
         }
@@ -1977,7 +2090,8 @@ pub unsafe extern "win64" fn CreateHardLinkW(
         // Wine: a path that does not convert is `ERROR_PATH_NOT_FOUND`.
         return fail(ERROR_PATH_NOT_FOUND, 0);
     };
-    change_pair(&existing, &new, |src, dst| {
+    // The link would be a way to write to the file.
+    change_pair(&existing, ResolveMode::Change, &new, |src, dst| {
         win32(std::fs::hard_link(src, dst))
     })
 }
@@ -1990,7 +2104,7 @@ fn symlink_target(target: &str) -> Result<PathBuf, u32> {
     if drive_letter(target).is_none() && !target.starts_with(['\\', '/']) {
         return Ok(PathBuf::from(target.replace('\\', "/")));
     }
-    if let Ok(path) = resolve_path(target, ResolveMode::Existing) {
+    if let Ok(path) = resolve_path(target, ResolveMode::Change) {
         return Ok(path);
     }
     lexical_path(target)
@@ -2064,10 +2178,11 @@ pub unsafe extern "win64" fn WaitNamedPipeW(lpNamedPipeName: *const u16, _nTimeO
     0
 }
 
+/// The path as [`Located::title_side`] has it.
 fn host_metadata(path: &str) -> Result<(PathBuf, Metadata), u32> {
-    let host = resolve_path(path, ResolveMode::Existing)?;
-    let meta = win32(std::fs::metadata(&host))?;
-    Ok((host, meta))
+    let found = locate(path, ResolveMode::Existing)?;
+    let meta = win32(std::fs::metadata(&found.host))?;
+    Ok((found.title_side(), meta))
 }
 
 path_pair!(GetFileAttributesW, GetFileAttributesA(path) -> u32, INVALID_FILE_ATTRIBUTES => report(
@@ -2088,7 +2203,11 @@ path_pair!(GetFileAttributesExW, GetFileAttributesExA(path; level: i32, out: *mu
     get_attrs_ex_inner(&path, level, out.cast()));
 
 fn set_attrs_inner(path: &str, attributes: u32) -> BOOL {
-    succeeded(host_metadata(path).and_then(|(host, meta)| {
+    succeeded(locate(path, ResolveMode::Existing).and_then(|Located { host, shown }| {
+        if shown.is_some() {
+            return Err(ERROR_ACCESS_DENIED);
+        }
+        let meta = win32(std::fs::metadata(&host))?;
         if meta.is_dir() {
             return Ok(());
         }
@@ -2191,7 +2310,8 @@ unsafe fn full_path_name<T: Text>(
     let Some(raw) = (unsafe { read_text(name) }) else {
         return fail(ERROR_INVALID_PARAMETER, 0);
     };
-    let host = resolve_path(&raw, ResolveMode::Create)
+    let host = locate(&raw, ResolveMode::Create)
+        .map(Located::title_side)
         .or_else(|error| match size_of::<T>() {
             1 => Err(error),
             _ => lexical_path(&raw),
@@ -2226,7 +2346,7 @@ pub unsafe extern "win64" fn GetFinalPathNameByHandleW(
     let Some(open) = get_file(hFile) else {
         return fail(ERROR_INVALID_HANDLE, 0);
     };
-    let canon = std::fs::canonicalize(&open.path).unwrap_or_else(|_| open.path.clone());
+    let canon = std::fs::canonicalize(open.title_side()).unwrap_or_else(|_| open.title_side().to_owned());
     let full = format!(r"\\?\{}", host_to_win_path(&canon));
     set_last_error(ERROR_SUCCESS);
     write_text(&full, lpszFilePath, cchFilePath)
@@ -2258,8 +2378,11 @@ text_pair!(GetCurrentDirectoryW: u16, GetCurrentDirectoryA: c_char =>
     current_directory(cap: u32, buf: *mut T) -> u32);
 
 path_pair!(SetCurrentDirectoryW, SetCurrentDirectoryA(path) -> BOOL, 0 => {
-    let host = resolve_path(&path, ResolveMode::Existing);
-    succeeded(host.and_then(|host| win32(std::env::set_current_dir(host))))
+    // Relative paths start at the host's current folder, and in a mod's they would be writable.
+    succeeded(locate(&path, ResolveMode::Existing).and_then(|found| match found.shown {
+        Some(_) => Err(ERROR_ACCESS_DENIED),
+        None => win32(std::env::set_current_dir(found.host)),
+    }))
 });
 
 fn start_find(pattern_path: &str) -> Result<FindHandle, u32> {
@@ -2272,10 +2395,27 @@ fn find_with(pattern_path: &str, shadow: Option<&Shadow>) -> Result<FindHandle, 
         return Err(ERROR_FILE_NOT_FOUND);
     };
 
-    let dir = walk(anchor, dir_parts).ok().ok_or(ERROR_PATH_NOT_FOUND)?;
-    let rd = win32(std::fs::read_dir(&dir))?;
+    let shown = file_overlay::active()
+        .then(|| file_overlay::children(&joined(&anchor, dir_parts)))
+        .flatten();
+    let rd = match walk(anchor, dir_parts) {
+        Ok(dir) => Some(win32(std::fs::read_dir(&dir))?),
+        // Only a mod has the folder.
+        Err(_) if shown.is_some() => None,
+        Err(_) => return Err(ERROR_PATH_NOT_FOUND),
+    };
+    // What mods show here by name, and whether it is listed: each name is listed once.
+    let mut shown: HashMap<String, (file_overlay::Entry, bool)> = shown
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.shown.file_name()?.to_string_lossy();
+            let key = wildcard_matches(pattern, &name).then(|| file_overlay::fold(&name))?;
+            Some((key, (entry, false)))
+        })
+        .collect();
     let mut entries = Vec::new();
-    for item in rd {
+    for item in rd.into_iter().flatten() {
         let Ok(de) = item else {
             continue;
         };
@@ -2284,12 +2424,35 @@ fn find_with(pattern_path: &str, shadow: Option<&Shadow>) -> Result<FindHandle, 
         if !wildcard_matches(pattern, &name_str) {
             continue;
         }
-        let metadata = match shadow {
-            Some(shadow) if shadow.maps(&de.path()) => shadow.copy.metadata(),
+        let mut replaced = None;
+        if !shown.is_empty()
+            && let Some((entry, listed)) = shown.get_mut(&file_overlay::fold(&name_str))
+        {
+            // The title's own folder stays, with the mod's files in it.
+            if !entry.folder {
+                // The title's files of this name in other cases are out of its reach.
+                if *listed {
+                    continue;
+                }
+                replaced = Some(&entry.host);
+            }
+            *listed = true;
+        }
+        let metadata = match (shadow, replaced) {
+            (Some(shadow), _) if shadow.maps(&de.path()) => shadow.copy.metadata(),
+            (_, Some(host)) => host.metadata(),
             _ => de.metadata(),
         };
         if let Ok(meta) = metadata {
             entries.push(FindEntry { name, meta });
+        }
+    }
+    for (entry, listed) in shown.into_values() {
+        if !listed
+            && let Ok(meta) = entry.host.metadata()
+            && let Some(name) = entry.shown.file_name()
+        {
+            entries.push(FindEntry { name: name.to_owned(), meta });
         }
     }
     if entries.is_empty() {
@@ -2674,6 +2837,7 @@ pub fn from_std_file(file: File, path: PathBuf) -> HANDLE {
     let open = OpenFile {
         file,
         path,
+        shown: None,
         is_dir,
         delete_on_close: AtomicBool::new(false),
         iocp: Mutex::new(None),
@@ -2863,8 +3027,10 @@ fn write_profile_string(
     let (Some(section), Some(path)) = (section, path) else {
         return fail(ERROR_INVALID_PARAMETER, 0);
     };
-    let Ok(resolved) = resolve_path(&path, ResolveMode::Create) else {
-        return fail(ERROR_FILE_NOT_FOUND, 0);
+    let resolved = match resolve_path(&path, ResolveMode::Create) {
+        Ok(resolved) => resolved,
+        Err(ERROR_ACCESS_DENIED) => return fail(ERROR_ACCESS_DENIED, 0),
+        Err(_) => return fail(ERROR_FILE_NOT_FOUND, 0),
     };
     // Only a file that is not there starts empty.
     let bytes = match std::fs::read(&resolved) {
@@ -2961,6 +3127,7 @@ pub fn resolve(_dll: &str, name: &str) -> Option<usize> {
         // `api-ms-win-core-file-l1-1-0` exports them; `time` has them.
         "FileTimeToLocalFileTime" => crate::time::FileTimeToLocalFileTime as *const () as usize,
         "LocalFileTimeToFileTime" => crate::time::LocalFileTimeToFileTime as *const () as usize,
+        "CompareFileTime" => crate::time::CompareFileTime as *const () as usize,
         "NtReadFile" => crate::nt::NtReadFile as *const () as usize,
         "NtWriteFile" => crate::nt::NtWriteFile as *const () as usize,
         _ => return None,
@@ -3065,6 +3232,312 @@ pub(crate) mod tests {
         assert_eq!(read(), Err(ERROR_FILE_NOT_FOUND));
         assert!(matches!(found(), Err(ERROR_FILE_NOT_FOUND)));
         assert_eq!(std::fs::read(real).unwrap(), b"real");
+    }
+
+    /// A title's folder on a drive, and a mod's files shown in it until dropped.
+    struct Overlaid {
+        dir: TempDir,
+        letter: char,
+        handles: Vec<u64>,
+    }
+
+    impl Overlaid {
+        fn new(tag: &str) -> Self {
+            let dir = TempDir::new(tag);
+            for (file, bytes) in [
+                ("title/Common.rpf", &b"stock"[..]),
+                ("title/data.rpf", b"data"),
+                ("title/pack/base/base.rpf", b"base"),
+                ("mod/common.rpf", b"a longer replacement"),
+                ("mod/pack/wardrobe000/content.xml", b"<content/>"),
+                ("mod/pack/wardrobe000/x64/models.rpf", b"models"),
+            ] {
+                let file = dir.path().join(file);
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(file, bytes).unwrap();
+            }
+            let letter = mount(&dir.path().join("title")).unwrap();
+            Self { dir, letter, handles: Vec::new() }
+        }
+
+        fn show(&mut self, at: &str, source: &str) {
+            let (root, source) = (self.host("title"), self.host(source));
+            let layer = file_overlay::Layer::read(&root, at, &source).unwrap();
+            self.handles.push(file_overlay::add(layer, "mod").unwrap());
+        }
+
+        fn show_all(tag: &str) -> Self {
+            let mut all = Self::new(tag);
+            all.show("common.rpf", "mod/common.rpf");
+            all.show("pack", "mod/pack");
+            all
+        }
+
+        fn hide(&mut self) {
+            for handle in self.handles.drain(..) {
+                assert!(file_overlay::remove(handle));
+            }
+        }
+
+        fn host(&self, path: &str) -> PathBuf {
+            self.dir.path().join(path)
+        }
+
+        fn title(&self, path: &str) -> Vec<u16> {
+            w(&format!(r"{}:\{path}", self.letter))
+        }
+
+        fn read(&self, path: &str) -> Result<Vec<u8>, u32> {
+            let h = create(&self.title(path), GENERIC_READ, OPEN_EXISTING, 0);
+            if h == INVALID_HANDLE_VALUE {
+                return Err(last_error());
+            }
+            let mut size = 0;
+            assert_eq!(unsafe { GetFileSizeEx(h, &mut size) }, 1);
+            let mut bytes = vec![0; 64];
+            let (ok, n) = read_at(h, &mut bytes, None);
+            assert_eq!((ok, i64::from(n)), (1, size), "{path}: the size told is what is read");
+            bytes.truncate(n as usize);
+            assert_eq!(crate::sync::CloseHandle(h), 1);
+            Ok(bytes)
+        }
+
+        /// (attributes, size) of a path, by `GetFileAttributesExW`.
+        fn stat(&self, path: &str) -> Result<(u32, u32), u32> {
+            let mut data = WIN32_FILE_ATTRIBUTE_DATA::default();
+            let path = self.title(path);
+            let out = (&raw mut data).cast();
+            if unsafe { GetFileAttributesExW(path.as_ptr(), GetFileExInfoStandard, out) } == 0 {
+                return Err(last_error());
+            }
+            assert_eq!(unsafe { GetFileAttributesW(path.as_ptr()) }, data.dwFileAttributes);
+            Ok((data.dwFileAttributes, data.nFileSizeLow))
+        }
+
+        /// (name, size) of each entry `FindFirstFileW` and `FindNextFileW` give.
+        fn list(&self, pattern: &str) -> Result<Vec<(String, u32)>, u32> {
+            let mut data = WIN32_FIND_DATAW::default();
+            let find = unsafe { FindFirstFileW(self.title(pattern).as_ptr(), &mut data) };
+            if find == INVALID_HANDLE_VALUE {
+                return Err(last_error());
+            }
+            let mut out = Vec::new();
+            loop {
+                let name = unsafe { wide_to_string(data.cFileName.as_ptr()) }.unwrap();
+                out.push((name, data.nFileSizeLow));
+                if unsafe { FindNextFileW(find, &mut data) } == 0 {
+                    assert_eq!(last_error(), ERROR_NO_MORE_FILES);
+                    assert_eq!(unsafe { FindClose(find) }, 1);
+                    return Ok(out);
+                }
+            }
+        }
+
+        /// Every file below both folders with its bytes and times.
+        fn on_disk(&self) -> Vec<(PathBuf, Vec<u8>, i64, u32)> {
+            let mut folders = vec![self.dir.path().to_owned()];
+            let mut files = Vec::new();
+            while let Some(folder) = folders.pop() {
+                for item in std::fs::read_dir(folder).unwrap() {
+                    let path = item.unwrap().path();
+                    let meta = path.symlink_metadata().unwrap();
+                    if meta.is_dir() {
+                        folders.push(path.clone());
+                    }
+                    let bytes = if meta.is_dir() { Vec::new() } else { std::fs::read(&path).unwrap() };
+                    files.push((path, bytes, meta.mtime(), meta.mode()));
+                }
+            }
+            files.sort();
+            files
+        }
+    }
+
+    impl Drop for Overlaid {
+        fn drop(&mut self) {
+            for handle in self.handles.drain(..) {
+                file_overlay::remove(handle);
+            }
+            unmount(self.letter);
+        }
+    }
+
+    fn names(entries: &[(&str, u32)]) -> Result<Vec<(String, u32)>, u32> {
+        Ok(entries.iter().map(|&(name, size)| (name.to_owned(), size)).collect())
+    }
+
+    #[test]
+    fn a_mods_file_stands_for_the_titles_in_every_call_until_it_is_removed() {
+        let mut title = Overlaid::new("overlay-replace");
+        title.show("common.rpf", "mod/common.rpf");
+        for path in ["common.rpf", "COMMON.RPF", r"pack\..\Common.rpf"] {
+            assert_eq!(title.read(path).unwrap(), b"a longer replacement", "{path}");
+            assert_eq!(title.stat(path).unwrap().1, 20, "{path}");
+        }
+        assert_eq!(title.list("*.rpf"), names(&[("Common.rpf", 20), ("data.rpf", 4)]));
+        assert_eq!(title.list("common.rpf"), names(&[("Common.rpf", 20)]));
+        // The title still knows it by its own path, on its own drive.
+        let mut full = [0u16; 64];
+        let h = create(&title.title("common.rpf"), GENERIC_READ, OPEN_EXISTING, 0);
+        let mut part = std::ptr::null_mut();
+        unsafe { GetFullPathNameW(title.title("COMMON.rpf").as_ptr(), 64, full.as_mut_ptr(), &mut part) };
+        assert_eq!(unsafe { wide_to_string(full.as_ptr()) }, Some(format!(r"{}:\Common.rpf", title.letter)));
+        unsafe { GetFinalPathNameByHandleW(h, full.as_mut_ptr(), 64, 0) };
+        assert_eq!(unsafe { wide_to_string(full.as_ptr()) }, Some(format!(r"\\?\{}:\Common.rpf", title.letter)));
+
+        title.hide();
+        assert_eq!(title.read("common.rpf").unwrap(), b"stock");
+        assert_eq!(title.list("common.rpf"), names(&[("Common.rpf", 5)]));
+        let mut open = [0; 8];
+        assert_eq!(read_at(h, &mut open, Some(0)), (1, 8), "one opened before stays open");
+        assert_eq!(&open, b"a longer");
+        assert_eq!(crate::sync::CloseHandle(h), 1);
+    }
+
+    #[test]
+    fn a_mods_folder_joins_the_titles_and_is_listed_opened_and_stated_like_it() {
+        let title = Overlaid::show_all("overlay-add");
+        assert_eq!(title.list(r"pack\*"), names(&[("base", 0), ("wardrobe000", 0)]));
+        assert_eq!(title.list(r"PACK\Wardrobe000\*"), names(&[("content.xml", 10), ("x64", 0)]));
+        assert_eq!(title.list(r"pack\wardrobe000\*.xml"), names(&[("content.xml", 10)]));
+        assert_eq!(title.list(r"pack\base\*"), names(&[("base.rpf", 4)]));
+        assert_eq!(title.read(r"Pack\Wardrobe000\Content.XML").unwrap(), b"<content/>");
+        assert_eq!(title.read("pack/wardrobe000/X64/models.rpf").unwrap(), b"models");
+        assert_eq!(title.read(r"pack\base\base.rpf").unwrap(), b"base");
+        for folder in ["pack", r"pack\wardrobe000", r"pack\WARDROBE000\x64"] {
+            assert_eq!(title.stat(folder), Ok((FILE_ATTRIBUTE_DIRECTORY, 0)), "{folder}");
+        }
+        // As for the title's own folders: a missing file, then a missing folder on the way.
+        assert_eq!(title.read(r"pack\wardrobe000\none.xml"), Err(ERROR_FILE_NOT_FOUND));
+        assert_eq!(title.read(r"pack\wardrobe001\content.xml"), Err(ERROR_PATH_NOT_FOUND));
+        assert_eq!(title.list(r"pack\wardrobe000\*.rpf"), Err(ERROR_FILE_NOT_FOUND));
+        assert_eq!(title.list(r"pack\wardrobe001\*"), Err(ERROR_PATH_NOT_FOUND));
+    }
+
+    #[test]
+    fn nothing_the_title_does_changes_a_mods_file_or_the_one_it_stands_for() {
+        let title = Overlaid::show_all("overlay-read-only");
+        let before = title.on_disk();
+        let (file, added) = (title.title("common.rpf"), title.title(r"pack\wardrobe000\content.xml"));
+        let (folder, own) = (title.title(r"pack\wardrobe000"), title.title("data.rpf"));
+        let new = title.title(r"pack\wardrobe000\new.xml");
+
+        for path in [&file, &added] {
+            for (access, disposition, flags) in [
+                (GENERIC_WRITE, OPEN_EXISTING, 0),
+                (GENERIC_READ | GENERIC_WRITE, OPEN_ALWAYS, 0),
+                (FILE_APPEND_DATA, OPEN_EXISTING, 0),
+                (DELETE, OPEN_EXISTING, 0),
+                (GENERIC_WRITE, CREATE_ALWAYS, 0),
+                (GENERIC_READ, CREATE_ALWAYS, 0),
+                (GENERIC_WRITE, CREATE_NEW, 0),
+                (GENERIC_WRITE, TRUNCATE_EXISTING, 0),
+                (GENERIC_READ, OPEN_EXISTING, FILE_FLAG_DELETE_ON_CLOSE),
+            ] {
+                let h = create(path, access, disposition, flags);
+                let case = format!("{access:#x} {disposition} {flags:#x}");
+                assert_eq!((h, last_error()), (INVALID_HANDLE_VALUE, ERROR_ACCESS_DENIED), "{case}");
+            }
+        }
+        assert_eq!(create(&new, GENERIC_WRITE, CREATE_NEW, 0), INVALID_HANDLE_VALUE);
+        assert_eq!(last_error(), ERROR_ACCESS_DENIED, "a new file in a mod's folder");
+
+        let denied = |what: &str, result: BOOL| {
+            assert_eq!((result, last_error()), (0, ERROR_ACCESS_DENIED), "{what}");
+        };
+        // SAFETY: NUL-terminated paths, and nulls where Win32 allows them.
+        unsafe {
+            for path in [&file, &added] {
+                let path = path.as_ptr();
+                denied("delete", DeleteFileW(path));
+                denied("rename", MoveFileExW(path, own.as_ptr(), MOVEFILE_REPLACE_EXISTING));
+                denied("rename onto", MoveFileExW(own.as_ptr(), path, MOVEFILE_REPLACE_EXISTING));
+                denied("copy onto", CopyFileW(own.as_ptr(), path, 0));
+                denied("attributes", SetFileAttributesW(path, FILE_ATTRIBUTE_READONLY));
+                denied("hard link", CreateHardLinkW(title.title("link.rpf").as_ptr(), path, std::ptr::null()));
+                let (a, b) = (w("a"), w("b"));
+                denied("profile", WritePrivateProfileStringW(a.as_ptr(), a.as_ptr(), b.as_ptr(), path));
+            }
+            denied("remove a folder", RemoveDirectoryW(folder.as_ptr()));
+            denied("move a joined folder", MoveFileW(title.title("pack").as_ptr(), title.title("p").as_ptr()));
+            denied("enter a mod's folder", SetCurrentDirectoryW(folder.as_ptr()));
+            for path in [&folder, &title.title("pack")] {
+                assert_eq!(CreateDirectoryW(path.as_ptr(), std::ptr::null()), 0);
+                assert_eq!(last_error(), ERROR_ALREADY_EXISTS, "as any folder that is there");
+            }
+
+            // A handle to read is no way in either.
+            let h = create(&file, GENERIC_READ, OPEN_ALWAYS, 0);
+            assert_eq!(last_error(), ERROR_ALREADY_EXISTS);
+            let time = FILETIME::from_ticks(FILETIME_UNIX_EPOCH + 10_000_000);
+            denied("times", SetFileTime(h, std::ptr::null(), &time, &time));
+            denied("end of file", SetEndOfFile(h));
+            let delete = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+            let info = (&raw const delete).cast();
+            denied("delete by handle", SetFileInformationByHandle(h, FileDispositionInfo, info, 1));
+            const PAGE_READONLY: u32 = 2;
+            const PAGE_READWRITE: u32 = 4;
+            let map = |protect| crate::winmem::CreateFileMappingW(h, std::ptr::null(), protect, 0, 0, std::ptr::null());
+            assert!(map(PAGE_READWRITE).is_null());
+            assert_eq!(last_error(), ERROR_ACCESS_DENIED);
+            let mapped = map(PAGE_READONLY);
+            assert!(!mapped.is_null());
+            assert_eq!(crate::sync::CloseHandle(mapped), 1);
+            assert_eq!(crate::sync::CloseHandle(h), 1);
+        }
+        assert_eq!(title.on_disk(), before);
+
+        // The title's own folder still takes the title's own files.
+        let h = create(&title.title(r"pack\own.bin"), GENERIC_WRITE, CREATE_NEW, 0);
+        assert_ne!(h, INVALID_HANDLE_VALUE);
+        assert_eq!(crate::sync::CloseHandle(h), 1);
+        assert!(title.host("title/pack/own.bin").is_file());
+        assert_eq!(unsafe { CopyFileW(file.as_ptr(), title.title("copy.rpf").as_ptr(), 1) }, 1);
+        assert_eq!(std::fs::read(title.host("title/copy.rpf")).unwrap(), b"a longer replacement");
+    }
+
+    #[test]
+    fn a_mods_file_deleted_while_shown_is_not_found_nor_the_titles_nor_made_again() {
+        let title = Overlaid::show_all("overlay-deleted");
+        for (path, source) in [
+            ("common.rpf", "mod/common.rpf"),
+            (r"pack\wardrobe000\content.xml", "mod/pack/wardrobe000/content.xml"),
+        ] {
+            std::fs::remove_file(title.host(source)).unwrap();
+            assert_eq!(title.list(path), Err(ERROR_FILE_NOT_FOUND), "{path}");
+            assert_eq!(title.stat(path), Err(ERROR_FILE_NOT_FOUND), "{path}");
+            for disposition in [OPEN_EXISTING, OPEN_ALWAYS] {
+                let h = create(&title.title(path), GENERIC_READ, disposition, 0);
+                let error = last_error();
+                assert_eq!((h, error), (INVALID_HANDLE_VALUE, ERROR_FILE_NOT_FOUND), "{path} {disposition}");
+            }
+            assert!(!title.host(source).exists(), "{path}");
+        }
+        assert_eq!(title.list("*.rpf"), names(&[("data.rpf", 4)]));
+        assert_eq!(title.list(r"pack\wardrobe000\*"), names(&[("x64", 0)]));
+    }
+
+    #[test]
+    fn the_settings_shadow_keeps_its_file_whatever_mods_show() {
+        let title = Overlaid::show_all("overlay-shadow");
+        let shadow = Shadow {
+            original: title.host("title/Common.rpf").canonicalize().unwrap(),
+            copy: title.host("shadow"),
+        };
+        std::fs::write(&shadow.copy, b"shadow").unwrap();
+        let path = |name: &str| format!(r"{}:\{name}", title.letter);
+        let resolve = |name: &str, mode| resolve_with(&path(name), mode, Some(&shadow));
+        for mode in [ResolveMode::Existing, ResolveMode::Change, ResolveMode::Create] {
+            assert_eq!(resolve("common.rpf", mode), Ok(shadow.copy.clone()), "{mode:?}");
+        }
+        let added = r"pack\wardrobe000\content.xml";
+        assert_eq!(
+            resolve(added, ResolveMode::Existing),
+            Ok(title.host("mod/pack/wardrobe000/content.xml"))
+        );
+        let found = find_with(&path("*.rpf"), Some(&shadow)).unwrap();
+        let sizes: Vec<_> = found.entries.iter().map(|e| e.meta.len()).collect();
+        assert_eq!(sizes, [6, 4]);
     }
 
     #[test]
@@ -3701,7 +4174,8 @@ pub(crate) mod tests {
 
         let h = create_file_inner(file_path, GENERIC_READ, OPEN_EXISTING, 0);
         taken();
-        let (file, claims) = take_std_file_claimed(h).unwrap();
+        let (file, claims, shown) = take_std_file_claimed(h).unwrap();
+        assert!(!shown);
         assert!(get_file(h).is_none(), "the handle is closed");
         assert!(claims.is_some());
         drop(file);

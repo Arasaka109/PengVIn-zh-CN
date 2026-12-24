@@ -55,6 +55,7 @@ const EXIT_ID_XOR: u32 = 0x45584954;
 const ACCOUNT_PICKER_COMP_HASH: u32 = 0x250caea6;
 const LANDING_EXIT_COMP_HASH: u32 = 0x5056_4558;
 /// The boot screen's Account Picker hotkey opens the Saves tab instead.
+#[cfg(feature = "launcher")]
 const SAVES_EVENT_HASH: u32 = 0x5056_5356;
 /// The title's native `IB_EXIT` hold-B / hold-Circle / hold-Cancel UI action hash (`.data` +0x6969b10).
 const LANDING_EXIT_INPUT_HASH: u32 = 0x9304_938d;
@@ -591,6 +592,7 @@ fn report_page_attach(page: usize, id: u64) {
 }
 
 /// Turns the boot screen's Account Picker hotkey into SAVES, which opens the saves picker.
+#[cfg(feature = "launcher")]
 fn retarget_account_picker(page: usize) {
     let Some(bag) = read64(page + 0x78).filter(|&b| b >= 0x10000) else { return };
     let ptr = read64(bag).unwrap_or(0);
@@ -830,6 +832,7 @@ unsafe extern "win64" fn hk_page_on_attach(page: usize) {
         rico::prompts::set_control_scheme_page(true);
     }
     if id == LANDING_PAGE_ID {
+        #[cfg(feature = "launcher")]
         retarget_account_picker(page);
         inject_landing_exit_prompt(page);
     }
@@ -1019,11 +1022,13 @@ const PROMPT_DESC_LEN: usize = 0x90;
 /// Input bindings the title's own prompts use: Select (A, Enter) and Restore Default (X). Delete takes Restore All's
 /// (Y), read from the template.
 const IB_SELECT: u16 = 0x241;
+#[cfg(feature = "launcher")]
 const IB_RESTORE_DEFAULT: u16 = 0x49;
 const IB_TEMPLATE: u16 = 0;
 /// (key, label, binding, order): the bar keys prompts by the descriptor's first word; a higher order sits further left.
-const SAVE_PROMPTS: [(u64, &[u8], u16, u32, u32); 5] = [
+const SAVE_PROMPTS: &[(u64, &[u8], u16, u32, u32)] = &[
     (0x5064_0000_4c4f_4144, b"Load", IB_SELECT, 0x4610, PROMPTS_SAVE_ROW),
+    #[cfg(feature = "launcher")]
     (0x5064_0000_524e_414d, b"Rename", IB_RESTORE_DEFAULT, 0x4600, PROMPTS_SAVE_ROW),
     (0x5064_0000_4445_4c45, b"Delete", IB_TEMPLATE, 0x45f0, PROMPTS_SAVE_ROW),
     (0x5064_0000_5341_5645, b"Save", IB_SELECT, 0x4610, PROMPTS_SAVE_GAME),
@@ -1080,7 +1085,7 @@ pub(crate) fn show_save_prompts(kind: u32, force: bool) {
         return;
     }
     let submit: extern "win64" fn(usize, u8, usize, u8) = unsafe { std::mem::transmute(orig) };
-    for (key, label, binding, order, set) in SAVE_PROMPTS {
+    for &(key, label, binding, order, set) in SAVE_PROMPTS {
         // Hide what the last row showed, then show this row's.
         let show = set == kind;
         if !show && set != was {
@@ -1751,6 +1756,7 @@ unsafe extern "win64" fn hk_trigger_flow_action(hash_ptr: *const u32, flow_ctx: 
             let settings_hash = SETTINGS_EVENT_HASH;
             (orig(&settings_hash, flow_ctx, flags), true)
         }
+        #[cfg(feature = "launcher")]
         (Some(h), true) if h == SAVES_EVENT_HASH => {
             super::log(&format!("[PengVIn] Boot screen SAVES selected (flags={flags:#x}) -> opening the saves picker"));
             super::save_names::pick_at_boot();
@@ -1887,6 +1893,17 @@ pub fn install(base: usize, cave_cursor: &mut usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn save_actions_only_offer_rename_with_a_text_entry_window() {
+        let mut actions = SAVE_PROMPTS.iter().filter(|prompt| prompt.4 == PROMPTS_SAVE_ROW);
+        assert_eq!(actions.next().unwrap().1, b"Load");
+        if cfg!(feature = "launcher") {
+            assert_eq!(actions.next().unwrap().1, b"Rename");
+        }
+        assert_eq!(actions.next().unwrap().1, b"Delete");
+        assert!(actions.next().is_none());
+    }
 
     #[test]
     fn pacing_follows_only_the_last_attached_pause_map_or_settings_page() {

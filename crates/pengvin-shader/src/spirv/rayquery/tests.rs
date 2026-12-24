@@ -471,6 +471,27 @@ fn dyn_ray_flags_strips_primitive_culling_and_conflicting_bits() {
         "must not emit 0x1FF mask allowing unenabled SkipTrianglesKHR (0x100)"
     );
     spirv_val(&compiled.words).expect("dyn_ray_flags shader must pass spirv-val");
+
+    let mut cull_opts = opts;
+    cull_opts.target.ray_traversal_primitive_culling = true;
+    let culled = translate_gfx10_to_spirv(&code, &cull_opts).expect("translate dyn_ray_flags with SkipAABBsKHR");
+    let cull_caps: Vec<_> = spirv_ops(&culled.words)
+        .filter(|(op, a)| *op == OP_CAPABILITY && a.len() == 1)
+        .map(|(_, a)| a[0])
+        .collect();
+    assert!(
+        cull_caps.contains(&CAP_RAY_TRAVERSAL_PRIMITIVE_CULLING_KHR),
+        "expected RayTraversalPrimitiveCullingKHR capability"
+    );
+    let cull_consts: Vec<_> = spirv_ops(&culled.words)
+        .filter(|(op, a)| *op == OP_CONSTANT && a.len() == 3)
+        .map(|(_, a)| a[2])
+        .collect();
+    assert!(
+        cull_consts.iter().any(|&c| (c & ray_flag::SKIP_AABBS) != 0),
+        "expected RayFlagsSkipAABBsKHR (0x200) in const_ray_flags"
+    );
+    spirv_val(&culled.words).expect("SkipAABBsKHR shader must pass spirv-val");
 }
 
 #[test]
@@ -710,6 +731,81 @@ fn a_switched_off_part_gates_its_rays_on_the_live_word() {
         let gates = insts.iter().any(|(op, a)| *op == OP_LOGICAL_AND && a.len() == 4 && (on.contains(&a[2]) || on.contains(&a[3])));
         assert_eq!(gates, gated, "case {name}");
     }
+}
+
+#[test]
+fn force_opaque_sets_compile_time_opaque_flag_and_passes_validation() {
+    use std::hash::{Hash, Hasher};
+
+    let code = build_synthetic_bvh64_shader(false, false);
+    let base_opts = structures_compute_options();
+    let opaque_opts = ShaderOptions { rq_force_opaque: true, ..base_opts.clone() };
+
+    let hash_of = |opts: &ShaderOptions| {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        opts.hash(&mut h);
+        h.finish()
+    };
+    assert_ne!(hash_of(&base_opts), hash_of(&opaque_opts));
+
+    let compiled = translate_gfx10_to_spirv(&code, &opaque_opts).expect("translates with rq_force_opaque");
+    spirv_val(&compiled.words).expect("rq_force_opaque shader must pass spirv-val");
+    let insts = spirv_insts(&compiled.words);
+    let (_, init_args) = insts
+        .iter()
+        .find(|(op, _)| *op == OP_RAY_QUERY_INITIALIZE_KHR)
+        .expect("expected OpRayQueryInitializeKHR");
+    let flags_id = init_args[2];
+    let flags_val = insts
+        .iter()
+        .find(|(op, a)| *op == OP_CONSTANT && a.len() == 3 && a[1] == flags_id)
+        .map(|(_, a)| a[2])
+        .expect("expected compile-time constant ray_flags");
+    assert_ne!(flags_val & ray_flag::FORCE_OPAQUE, 0);
+    assert_eq!(flags_val & (ray_flag::FORCE_NON_OPAQUE | ray_flag::CULL_NON_OPAQUE), 0);
+}
+
+#[test]
+fn tmax_cap_clamps_ray_distance_with_tmin_guard_and_passes_validation() {
+    use std::hash::{Hash, Hasher};
+
+    let code = build_synthetic_bvh64_shader(false, false);
+    let base_opts = structures_compute_options();
+    let cap = 24.0f32.to_bits();
+    let capped_opts = ShaderOptions { rq_tmax_cap: Some(cap), ..base_opts.clone() };
+
+    let hash_of = |opts: &ShaderOptions| {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        opts.hash(&mut h);
+        h.finish()
+    };
+    assert_ne!(hash_of(&base_opts), hash_of(&capped_opts));
+
+    let base_compiled = translate_gfx10_to_spirv(&code, &base_opts).expect("base translates");
+    let capped_compiled = translate_gfx10_to_spirv(&code, &capped_opts).expect("capped translates");
+    spirv_val(&capped_compiled.words).expect("rq_tmax_cap shader must pass spirv-val");
+
+    let insts = spirv_insts(&capped_compiled.words);
+    assert!(
+        insts.iter().any(|(op, a)| *op == OP_CONSTANT && a.len() == 3 && a[2] == cap),
+        "expected cap constant 24.0f32 in capped SPIR-V"
+    );
+    let (_, init_args) = insts
+        .iter()
+        .find(|(op, _)| *op == OP_RAY_QUERY_INITIALIZE_KHR)
+        .expect("expected OpRayQueryInitializeKHR");
+    let (_, base_init_args) = spirv_insts(&base_compiled.words)
+        .into_iter()
+        .find(|(op, _)| *op == OP_RAY_QUERY_INITIALIZE_KHR)
+        .expect("expected base OpRayQueryInitializeKHR");
+    // tmax operand (index 7: rq, as, flags, mask, origin, tmin, dir, tmax) is clamped via NMin(tmax, NMax(cap, tmin)).
+    let tmax_id = init_args[7];
+    let nmin_inst = insts
+        .iter()
+        .find(|(op, a)| *op == 12 /* OpExtInst */ && a.get(1) == Some(&tmax_id))
+        .expect("expected OpExtInst NMin feeding OpRayQueryInitializeKHR tmax");
+    assert_eq!(nmin_inst.1[3], 79 /* GLSL_N_MIN */);
+    assert_ne!(base_init_args[7], 0);
 }
 
 #[derive(Debug)]
@@ -1836,5 +1932,69 @@ fn a_texture_loaded_for_a_callback_keeps_the_cards_words_on_gfx12() {
         let constant = |value: u32| spirv_ops(&compiled.words).any(|(op, args)| op == OP_CONSTANT && args.get(2) == Some(&value));
         assert!(constant(1 << 19), "{name}: the load makes the console's words");
         assert!(!constant(0xF000), "{name}: the sample makes the card's words again");
+    }
+}
+
+/// The sun's alpha test takes its textures from the heap itself, so no scalar load says their words are the card's.
+#[test]
+fn the_suns_alpha_test_keeps_the_cards_words_of_its_textures_on_gfx12() {
+    let mut a = walk_inputs(&[32, 90, 91]);
+    for (dst, at) in [(40, 0xb0), (42, 0xc0)] {
+        a.push(0xF424_0000 | dst << 6); // s_buffer_load_dwordx2 s[dst:dst+1], s[0:3], at
+        a.push(0xFA00_0000 | at);
+    }
+    for (row, span, lerp) in [(40, 92, 93), (42, 94, 95)] {
+        a.vop3(0x104, span, 0, row, row + 1, 0, 0);
+        a.vop3(0x141, lerp, 0, vreg(90), vreg(span), row + 1, 0);
+    }
+    a.vop2(0x04, 96, vreg(95), 93, None);
+    a.vop2(0x2B, 93, vreg(96), 91, None);
+    for has_code in [true, true, false] {
+        let accept = if has_code { Accept::Callback { wave64: false, body: commit_above_0_3 } } else { Accept::Closest };
+        walk(&mut a, 2, 6, [24, 25], accept);
+        a.global_store(0x1C, 1, 24, 0, 32);
+    }
+    a.sopp(0x01, 0);
+    let mut options = structures_compute_options();
+    options.target.gfx = HostGfx::Gfx12;
+    let compiled = |sun_alpha| {
+        let options = ShaderOptions { sun_alpha, strip_custom_ext_for_validation: true, ..options.clone() };
+        translate_gfx10_to_spirv(&a.bytes(), &options).expect("translate").words
+    };
+
+    let tested = compiled(true);
+
+    spirv_val(&tested).expect("spirv-val");
+    assert_ne!(tested, compiled(false), "the walks take the alpha test");
+    // The mask of the base level's low bits, which only a conversion from the console's words needs.
+    assert!(!spirv_ops(&tested).any(|(op, args)| op == OP_CONSTANT && args.get(2) == Some(&0xF000)));
+}
+
+#[test]
+fn a_sun_trace_is_only_whole_triples_whose_far_walk_alone_has_no_triangle_code() {
+    use crate::spirv::sun_alpha::SunWalk::{Continuation, Near};
+
+    let (code, none) = (true, false);
+    let triple = [Some(Near), Some(Continuation), None];
+    let cases: [(&str, &[bool], Vec<_>); 6] = [
+        ("one triple", &[code, code, none], triple.to_vec()),
+        ("two triples", &[code, code, none, code, code, none], triple.repeat(2)),
+        ("no far walk", &[code, code], vec![None; 2]),
+        ("a walk past the triple", &[code, code, none, code], vec![None; 4]),
+        ("code in the far walk", &[code, code, code], vec![None; 3]),
+        ("no code in the continuation", &[code, none, none], vec![None; 3]),
+    ];
+    for (name, walks, want) in cases {
+        let mut a = walk_inputs(&[32]);
+        for &has_code in walks {
+            let accept = if has_code { Accept::Callback { wave64: false, body: commit_above_0_3 } } else { Accept::Closest };
+            walk(&mut a, 2, 6, [24, 25], accept);
+            a.global_store(0x1C, 1, 24, 0, 32);
+        }
+        a.sopp(0x01, 0);
+        let plan = analyze(&Cfg::build(&a.bytes(), false, 0).expect("cfg"), false);
+        assert_eq!(plan.query_list.len(), walks.len(), "{name}: every walk is found");
+        let found: Vec<_> = (0..walks.len()).map(|qidx| plan.sun_walk(qidx)).collect();
+        assert_eq!(found, want, "{name}");
     }
 }

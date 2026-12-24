@@ -844,9 +844,6 @@ pub fn bind(b: usize) -> Bind {
         Err(why) => return why,
     };
     let memory = store(|s| s.slabs[g.slab as usize].memory);
-    // Card binds staged over the block (its show at B, staged for the queue point) go first, so
-    // none lands after the redirect and undoes it.
-    crate::um::flush_pending_reveals_overlapping(b, BLOCK);
     let bound = crate::um::map_gpu_only_keep_cpu(memory, Store::offset(g), BLOCK, b);
     let refused = store(|s| {
         s.after_bind(b, g, bound);
@@ -1029,10 +1026,10 @@ unsafe fn copy_fenced(from: usize, to: usize, len: usize) {
 pub unsafe fn place(a: usize, b: usize, len: usize) -> Placed {
     // A CPU-only range is in no page table of the card's: an identity buffer over it reads nothing.
     let source = |at: usize, len: usize| {
-        if crate::um::cpu_only_touches(at, len) {
+        if crate::um::cpu_only_touches(at, len) || crate::um::waits_later(at, len) {
             return None;
         }
-        crate::um::identity_buffer_at(at as u64, len as u64)
+        crate::um::transfer_buffer_at(at as u64, len as u64)
     };
     store(|s| {
         // SAFETY: the caller's; slabs' CPU mappings are writable for the process.

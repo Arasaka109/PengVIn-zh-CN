@@ -1,8 +1,9 @@
 use std::fs;
+use pengvin_core::config::en;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
-use pengvin_gpu::external::dlss::{Active, ENGINE, Files, LEGACY, engine_path};
+use pengvin_gpu::external::dlss::{Active, Arithmetic, ENGINE, Files, LEGACY, engine_path};
 use pengvin_gpu::vk::dlssg::{self, NVML};
 use pengvin_gpu::vk::host::MenuFacts;
 use pengvin_gpu::vk::ngx;
@@ -13,7 +14,7 @@ use crate::run::driver::{Gpu, gpus};
 use crate::run::failure::{At, Failure};
 use crate::run::{Reporter, child};
 
-const D4R: &str = "https://codeload.github.com/countervolts/d4r/tar.gz/251130e35b25ab23ca7c306470b0bc10dc3ab2b3";
+const D4R: &str = "https://codeload.github.com/countervolts/d4r/tar.gz/5f64897f72c90cd5ad74e9a3c879e6e4385bad3d";
 const KIT: &str = "https://github.com/countervolts/d4r/releases/download/v0.2.0/d4r-0.2.0-linux.zip";
 const PROTON: &str =
     "https://github.com/GloriousEggroll/proton-ge-custom/releases/download/GE-Proton11-3/GE-Proton11-3.tar.gz";
@@ -50,6 +51,8 @@ const BUILD: &[tool::Need] = &[
     tool::library("vulkan", "vulkan-icd-loader", "vulkan-loader-devel", "libvulkan-dev"),
     tool::header("vulkan/vulkan.h", "vulkan-headers", "vulkan-headers", "libvulkan-dev"),
 ];
+
+const RUSTC: tool::Need = tool("rustc", "rust", "rust", "rustc");
 
 fn binary(path: &Path) -> bool {
     use std::io::Read;
@@ -130,7 +133,7 @@ fn model(dir: &Path, preset: Active) -> bool {
                 Active::RayF => (
                     "rr.txt",
                     "D4RR0002",
-                    &["rr.txt", "enc0.spv", "enc0-aux.bin", "post.spv"],
+                    &["rr.txt", "enc0.spv", "enc0-aux.bin", "post.spv", "post32.spv"],
                 ),
                 _ => (
                     "rr.txt",
@@ -143,18 +146,20 @@ fn model(dir: &Path, preset: Active) -> bool {
             };
             text.starts_with(&format!("{version}\npreset {}\n", preset as u8 % 100))
                 && (!preset.ray()
-                    || text.lines().any(|s| s == "arithmetic gfx11")
-                        == dir
-                            .file_name()
-                            .is_some_and(|n| n.as_encoded_bytes().ends_with(b"-gfx11")))
+                    || text
+                        .lines()
+                        .find_map(|line| line.strip_prefix("arithmetic "))
+                        .map_or_else(|| preset.folder().to_owned(), |kind| format!("{}-{kind}", preset.folder()))
+                        .as_str()
+                        == dir.file_name().unwrap_or_default())
                 && validated(dir, &json("files.sha256.json"), required)
         }
     }
 }
 
-fn models(dir: &Path, preset: Active) -> bool {
+fn models(dir: &Path, preset: Active, cards: &[Arithmetic]) -> bool {
     preset
-        .variants()
+        .variants(cards)
         .iter()
         .all(|name| model(&dir.join(name), preset))
 }
@@ -170,7 +175,7 @@ pub(super) fn installed_models(files: &Files) -> Vec<Active> {
     let valid = receipt_matches(dir);
     Active::ALL.into_iter().rev().filter(|&p| {
         native.as_ref().is_some_and(|libs| files.native_hint(p).is_some() && (!p.ray() || libs.reconstruction))
-            || (valid && engine(dir, p) && models(dir, p))
+            || (valid && files.supports(p) && engine(dir, p) && models(dir, p, &files.arithmetic))
     }).collect()
 }
 
@@ -185,7 +190,36 @@ pub(super) fn native_ready(
     if !reconstruction && files.native_reconstruction().is_some() {
         return None;
     }
-    Some(ngx::Libraries { folder: files.folder().to_owned(), reconstruction })
+    if files.nvml && !nvml_ready(files.folder()) {
+        return None;
+    }
+    Some(ngx::Libraries { folder: files.folder().to_owned(), reconstruction, nvml: files.nvml })
+}
+
+const NVML_STAMP: &str = ".pengvin-nvml";
+
+fn nvml_ready(dir: &Path) -> bool {
+    binary(&dir.join(NVML))
+        && fs::read_to_string(dir.join(NVML_STAMP)).is_ok_and(|saved| saved == tool::sha256(SHIM.as_bytes()))
+}
+
+fn build_nvml(work: &Path, to: &Path, reporter: &Reporter) -> Result<(), Failure> {
+    fs::write(work.join("nvml.rs"), SHIM).at("nvml.rs")?;
+    run(
+        Command::new("rustc")
+            .args([
+                "--crate-type=cdylib",
+                "--edition=2024",
+                "-O",
+                "-C",
+                "link-arg=-Wl,-soname,libnvidia-ml.so.1",
+                "nvml.rs",
+                "-o",
+            ])
+            .arg(to)
+            .current_dir(work),
+        reporter,
+    )
 }
 
 pub fn dlss_ready(files: &Files) -> bool {
@@ -194,7 +228,7 @@ pub fn dlss_ready(files: &Files) -> bool {
     }
     let dir = files.folder();
     files.requested().all(|p| {
-        files.native_hint(p).is_some() || (engine(dir, p) && models(dir, p) && receipt_matches(dir))
+        files.native_hint(p).is_some() || (engine(dir, p) && models(dir, p, &files.arithmetic) && receipt_matches(dir))
     })
 }
 
@@ -203,22 +237,23 @@ pub fn dlss_ready(files: &Files) -> bool {
 const D4R_STAMP: &str = ".pengvin-d4r";
 
 fn d4r_stamp() -> String {
-    tool::sha256(format!("{D4R}\n{KIT}").as_bytes())
+    let own = [include_str!("dlss.cpp"), include_str!("guides.comp")].concat();
+    tool::sha256(format!("{D4R}\n{KIT}\n{own}").as_bytes())
 }
 
 fn current_build(dir: &Path) -> bool {
     fs::read_to_string(dir.join(D4R_STAMP)).is_ok_and(|saved| saved == d4r_stamp())
 }
 
-fn current_variants(dir: &Path, preset: Active) -> bool {
-    preset.variants().iter().all(|name| current_build(&dir.join(name)))
+fn current_variants(dir: &Path, preset: Active, cards: &[Arithmetic]) -> bool {
+    preset.variants(cards).iter().all(|name| current_build(&dir.join(name)))
 }
 
 pub(super) fn dlss_current(files: &Files) -> bool {
     let dir = files.folder();
     dlss_ready(files) && (files.native_only() || (current_build(dir)
         && binary(&dir.join(ENGINE))
-        && files.requested().all(|p| files.native_hint(p).is_some() || current_variants(dir, p))))
+        && files.requested().all(|p| files.native_hint(p).is_some() || current_variants(dir, p, &files.arithmetic))))
 }
 
 pub fn cache(dir: &Path) -> PathBuf {
@@ -387,9 +422,10 @@ fn unpack(work: &Path, url: &str, sha: &str, name: &str, reporter: &Reporter) ->
     Ok(dir)
 }
 
-fn requirements(sr: bool) -> Result<(), Failure> {
+fn model_needs(sr: bool) -> Vec<tool::Need> {
+    let mut needs = vec![tool::python("numpy", "python-numpy", "python3-numpy", "python3-numpy")];
     if sr {
-        tool::require("DLSS", &[tool("unzip", "unzip", "unzip", "unzip")])?;
+        needs.push(tool("unzip", "unzip", "unzip", "unzip"));
         let cache = std::env::var_os("D4R_CACHE_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| {
@@ -401,29 +437,20 @@ fn requirements(sr: bool) -> Result<(), Failure> {
         if !cache.join("nvidia/_nvngx.dll").is_file()
             && !["7zz", "7za"].into_iter().any(crate::run::plan::on_path)
         {
-            tool::require("DLSS", &[tool("7z", "7zip", "7zip", "7zip")])?;
+            needs.push(tool("7z", "7zip", "7zip", "7zip"));
         }
     }
-    if !Command::new("python3")
-        .args(["-c", "import numpy"])
-        .status()
-        .at("python3")?
-        .success()
-    {
-        return Err(Failure::Requirement(
-            "DLSS requires Python NumPy (python-numpy or python3-numpy).".into(),
-        ));
-    }
-    Ok(())
+    needs
 }
 
 fn build_models(
     work: &Path,
     stage: &Path,
     preset: Active,
+    cards: &[Arithmetic],
     reporter: &Reporter,
 ) -> Result<(), Failure> {
-    reporter.installing("Downloading the DLSS model builder…");
+    reporter.installing(en("Downloading the DLSS model builder…"));
     let zip = work.join("kit.zip");
     fetch(
         KIT,
@@ -442,7 +469,7 @@ fn build_models(
         .arg("--find-proton");
     let found = tool::output(probe).map_err(Failure::Build)?;
     let proton = if found.is_empty() {
-        reporter.installing("Downloading GE-Proton for DLSS…");
+        reporter.installing(en("Downloading GE-Proton for DLSS…"));
         unpack(
             work,
             PROTON,
@@ -453,7 +480,7 @@ fn build_models(
     } else {
         PathBuf::from(found)
     };
-    reporter.installing("Preparing NVIDIA DLSS and NGX…");
+    reporter.installing(en("Preparing NVIDIA DLSS and NGX…"));
     run(
         Command::new("bash")
             .args([
@@ -479,8 +506,20 @@ fn build_models(
     for dll in ["d3d12.dll", "d3d12core.dll"] {
         fs::rename(work.join(dll), app.join(dll)).at(dll)?;
     }
-    reporter.installing("Preparing the DLSS model…");
+    reporter.installing(en("Preparing the DLSS model…"));
     let model_tools = src.join("packaging/model_tools.py");
+    let stubs = work.join("stubs");
+    let stubbed = !matches!(preset, Active::E | Active::F);
+    if stubbed {
+        run(
+            Command::new("python3")
+                .arg(&model_tools)
+                .arg("stub-ptx")
+                .arg(work.join("d4r/nvngx_dlss.dll"))
+                .arg(&stubs),
+            reporter,
+        )?;
+    }
     let windows = |path: &Path| format!("Z:{}", path.to_string_lossy().replace('/', "\\"));
     let steam = proton
         .ancestors()
@@ -521,7 +560,8 @@ fn build_models(
             .env("D4R_CUDA_TRACE", windows(&capture.join("cuda.log")))
             .env("D4R_CUDA_VERBOSE", "1")
             .env("D4R_CUDA_REPLAY_DUMP_DIR", capture.join("replay"))
-            .env("D4R_CUDA_REPLAY_DUMP_LIMIT", "60"),
+            .env("D4R_CUDA_REPLAY_DUMP_LIMIT", "60")
+            .envs(stubbed.then_some(("D4R_CUDA_REPLACE_DIR", &stubs))),
         reporter,
     )?;
     run(
@@ -529,13 +569,14 @@ fn build_models(
             .arg(&model_tools)
             .arg("capture")
             .arg(&capture)
-            .arg(if preset.pwin() { "k" } else { preset.folder() }),
+            .arg(if preset.pwin() { "k" } else { preset.folder() })
+            .args(stubbed.then_some("--stubbed")),
         reporter,
     )?;
     let path = std::env::var_os("PATH").unwrap_or_default();
     let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&path)))
         .map_err(|e| Failure::Build(e.to_string()))?;
-    reporter.installing("Building DLSS Super Resolution…");
+    reporter.installing(en("Building DLSS Super Resolution…"));
     let script = |name: &str| {
         let mut cmd = Command::new("python3");
         cmd.arg(src.join("engine").join(name)).env("PATH", &path);
@@ -556,7 +597,7 @@ fn build_models(
             reporter,
         )?;
     }
-    for name in preset.variants() {
+    for name in preset.variants(&[]) {
         let mut compile = match preset {
             Active::E | Active::F => {
                 let mut cmd = script("compile_sr_e.py");
@@ -576,9 +617,10 @@ fn build_models(
             }
             _ => {
                 let mut cmd = script("compile_m.py");
-                cmd.arg(&capture)
-                    .arg(stage.join(&name))
-                    .env("M_RELAXED", "1");
+                cmd.arg(&capture).arg(stage.join(&name));
+                if relaxed(preset, cards) {
+                    cmd.env("M_RELAXED", "1");
+                }
                 cmd
             }
         };
@@ -593,6 +635,12 @@ fn build_models(
     Ok(())
 }
 
+/// d4r builds preset M's faster shaders (`D4R_ENGINE_M_FAST`) beside those with NVIDIA's roundings, not beside the
+/// relaxed ones. They are for FP8 matrices, and as close to NVIDIA's picture as the relaxed ones.
+fn relaxed(preset: Active, cards: &[Arithmetic]) -> bool {
+    preset != Active::M || !cards.contains(&Arithmetic::Fp8)
+}
+
 fn manifest(src: &Path, dir: &Path, reporter: &Reporter) -> Result<(), Failure> {
     run(
         Command::new("python3")
@@ -603,10 +651,31 @@ fn manifest(src: &Path, dir: &Path, reporter: &Reporter) -> Result<(), Failure> 
     )
 }
 
+fn ray_options(preset: Active, card: Arithmetic) -> &'static [(&'static str, &'static str)] {
+    match (preset, card) {
+        (Active::RayF, Arithmetic::Fp8) => &[("D4R_RR_GFX11", "0"), ("D4R_RR_POST_3_2", "1")],
+        (_, Arithmetic::Fp8) => &[("D4R_RR_GFX11", "0")],
+        (Active::RayF, Arithmetic::Half) => &[
+            ("D4R_RR_GFX11", "1"),
+            ("D4R_RR_ULTRA", "1"),
+            ("D4R_RR_POST_3_2", "1"),
+        ],
+        (_, Arithmetic::Half) => &[("D4R_RR_GFX11", "1")],
+        (_, Arithmetic::Dot2) => &[
+            ("D4R_RR_GFX10", "1"),
+            ("D4R_RR_GFX10_INT8", "1"),
+            ("D4R_RR_G10_QK16", "enc0 dec0_0 dec0_1"),
+            ("D4R_RR_G10_ACC16", "enc3 enc4 enc5 dec4_0 dec4_1 dec3_0 dec3_1"),
+            ("D4R_RR_POST_3_2", "1"),
+        ],
+    }
+}
+
 fn build_ray(
     work: &Path,
     stage: &Path,
     preset: Active,
+    cards: &[Arithmetic],
     reporter: &Reporter,
 ) -> Result<(), Failure> {
     let (revision, digest) = if preset.legacy_ray() {
@@ -639,8 +708,9 @@ fn build_ray(
             reporter,
         )?;
     }
-    reporter.installing("Building DLSS Ray Reconstruction…");
-    for name in preset.variants() {
+    reporter.installing(en("Building DLSS Ray Reconstruction…"));
+    for &card in cards.iter().filter(|&&card| preset.runs_on(card)) {
+        let name = preset.variant(card);
         let out = work.join(&name);
         let mut cmd = if preset == Active::RayF {
             let mut cmd = Command::new("python3");
@@ -660,13 +730,7 @@ fn build_ray(
                 .arg(&out);
             cmd
         };
-        run(
-            cmd.env(
-                "D4R_RR_GFX11",
-                if name.ends_with("-gfx11") { "1" } else { "0" },
-            ),
-            reporter,
-        )?;
+        run(cmd.envs(ray_options(preset, card).iter().copied()), reporter)?;
         let dest = stage.join(name);
         fs::create_dir(&dest).at(dest.display())?;
         for item in fs::read_dir(&out).at(out.display())? {
@@ -776,7 +840,7 @@ pub fn dlss(files: &Files, reporter: &Reporter) -> Result<(), Failure> {
     }
     let dir = files.folder();
     if files.native && native_ready(files, verified).is_none() {
-        reporter.installing("Downloading DLSS…");
+        reporter.installing(en("Downloading DLSS…"));
         fs::create_dir_all(dir).at(dir.display())?;
         let temp = tempfile::tempdir_in(dir).at(dir.display())?;
         for file in native_downloads(files) {
@@ -787,26 +851,36 @@ pub fn dlss(files: &Files, reporter: &Reporter) -> Result<(), Failure> {
             fetch(&file.url, file.sha256, &path, reporter)?;
             fs::rename(&path, dir.join(&file.name)).at(path.display())?;
         }
+        if files.nvml && !nvml_ready(dir) {
+            tool::require("DLSS", &[RUSTC])?;
+            let work = temp.path().canonicalize().at(dir.display())?;
+            let built = work.join(NVML);
+            build_nvml(&work, &built, reporter)?;
+            fs::rename(&built, dir.join(NVML)).at(built.display())?;
+            fs::write(dir.join(NVML_STAMP), tool::sha256(SHIM.as_bytes())).at(dir.display())?;
+        }
         if dlss_current(files) {
             return Ok(());
         }
     }
-    tool::require("DLSS", BUILD)?;
     let needed: Vec<_> = files.requested().filter(|&p| {
-        files.native_hint(p).is_none() && (!current_variants(dir, p) || !models(dir, p))
+        files.native_hint(p).is_none()
+            && (!current_variants(dir, p, &files.arithmetic) || !models(dir, p, &files.arithmetic))
     }).collect();
+    let mut needs = BUILD.to_vec();
     if !needed.is_empty() {
-        requirements(needed.iter().any(|p| !p.ray()))?;
+        needs.extend(model_needs(needed.iter().any(|p| !p.ray())));
     }
+    tool::require("DLSS", &needs)?;
     let temp = tempfile::tempdir_in(dir.parent().unwrap()).at(dir.display())?;
     let work = temp.path().canonicalize().at(dir.display())?;
     let stage = work.join("install");
     fs::create_dir(&stage).at(stage.display())?;
-    reporter.installing("Building the DLSS Vulkan engine…");
+    reporter.installing(en("Building the DLSS Vulkan engine…"));
     let src = unpack(
         &work,
         D4R,
-        "9924a3f4eaaa1a296a30db7a069d336424ff7558aab309e97898e51509327257",
+        "bb1cdc44f1a0715ac0886c98668dd0a41dcdfb4f70d2d8ee43fdcdbe47c31566",
         "source",
         reporter,
     )?;
@@ -818,17 +892,17 @@ pub fn dlss(files: &Files, reporter: &Reporter) -> Result<(), Failure> {
     fs::write(stage.join(D4R_STAMP), &stamp).at(stage.display())?;
     for preset in needed {
         if preset.ray() {
-            build_ray(&work, &stage, preset, reporter)?;
+            build_ray(&work, &stage, preset, &files.arithmetic, reporter)?;
         } else {
-            build_models(&work, &stage, preset, reporter)?;
+            build_models(&work, &stage, preset, &files.arithmetic, reporter)?;
         }
-        if !models(&stage, preset) {
+        if !models(&stage, preset, &files.arithmetic) {
             return Err(Failure::Build(format!(
                 "{} verification failed",
                 preset.name()
             )));
         }
-        for name in preset.variants() {
+        for name in preset.variants(&files.arithmetic) {
             let path = stage.join(name).join(D4R_STAMP);
             fs::write(&path, &stamp).at(path.display())?;
         }
@@ -883,24 +957,19 @@ pub fn dlssg(dir: &Path, reporter: &Reporter) -> Result<(), Failure> {
         reporter.note("DLSS Frame Generation is up to date.");
         return Ok(());
     }
-    tool::require("DLSS Frame Generation", BUILD)?;
-    tool::require(
-        "DLSS Frame Generation",
-        &[
-            tool("make", "make", "make", "make"),
-            tool("rustc", "rust", "rust", "rustc"),
-        ],
-    )?;
     let mma = Mma::of(&gpus());
+    let mut needs = BUILD.to_vec();
+    needs.extend([tool("make", "make", "make", "make"), RUSTC]);
     if !mma.scalar.is_empty() {
-        tool::require("DLSS Frame Generation", &[tool("patch", "patch", "patch", "patch")])?;
+        needs.push(tool("patch", "patch", "patch", "patch"));
     }
+    tool::require("DLSS Frame Generation", &needs)?;
     let temp = tempfile::tempdir_in(dir.parent().unwrap()).at(dir.display())?;
     let work = temp.path().canonicalize().at(dir.display())?;
     let stage = work.join("install");
     let layer = stage.join("nvxrt");
     fs::create_dir_all(&layer).at(layer.display())?;
-    reporter.installing("Downloading DLSS-G…");
+    reporter.installing(en("Downloading DLSS-G…"));
     let [license, library, source] = dlssg_downloads();
     fetch(
         &license.url,
@@ -922,28 +991,13 @@ pub fn dlssg(dir: &Path, reporter: &Reporter) -> Result<(), Failure> {
             reporter,
         )?;
     }
-    reporter.installing("Building the DLSS-G Vulkan layer…");
-    fs::write(work.join("nvml.rs"), SHIM).at("nvml.rs")?;
-    run(
-        Command::new("rustc")
-            .args([
-                "--crate-type=cdylib",
-                "--edition=2024",
-                "-O",
-                "-C",
-                "link-arg=-Wl,-soname,libnvidia-ml.so.1",
-                "nvml.rs",
-                "-o",
-            ])
-            .arg(stage.join(NVML))
-            .current_dir(&work),
-        reporter,
-    )?;
+    reporter.installing(en("Building the DLSS-G Vulkan layer…"));
+    build_nvml(&work, &stage.join(NVML), reporter)?;
     run(Command::new("make").arg("-j2").current_dir(src.join("nvxrt")), reporter)?;
     for name in ["libVkLayer_nvxrt.so", "nvxrt_layer.json"] {
         fs::rename(src.join("nvxrt/build").join(name), layer.join(name)).at(name)?;
     }
-    reporter.installing("Compiling DLSS-G kernels…");
+    reporter.installing(en("Compiling DLSS-G kernels…"));
     let cache = stage.join("cache");
     let translate = |target: &Path| {
         let mut cmd = Command::new("bash");
@@ -1055,6 +1109,81 @@ mod tests {
 
         files.reconstruction = Reconstruction::Off;
         assert!(super::native_ready(&files, saved).unwrap().reconstruction);
+    }
+
+    #[test]
+    fn preset_m_keeps_the_relaxed_shaders_only_without_fp8_matrices() {
+        use pengvin_gpu::external::dlss::{Active, Arithmetic};
+
+        assert!(!super::relaxed(Active::M, &Arithmetic::ALL));
+        assert!(!super::relaxed(Active::M, &[Arithmetic::Fp8]));
+        assert!(super::relaxed(Active::M, &[Arithmetic::Half, Arithmetic::Dot2]));
+        assert!(super::relaxed(Active::L, &[Arithmetic::Fp8]));
+    }
+
+    #[test]
+    fn ray_f_requires_post32_for_native_scaling() {
+        use pengvin_gpu::external::dlss::{Active, Arithmetic};
+        use std::fs;
+
+        for card in Arithmetic::ALL {
+            assert!(
+                super::ray_options(Active::RayF, card).contains(&("D4R_RR_POST_3_2", "1")),
+                "preset F on {card:?} must build post32.spv"
+            );
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let variant = dir.path().join("rr-f-gfx10");
+        fs::create_dir(&variant).unwrap();
+        let rr_txt = "D4RR0002\npreset 6\narithmetic gfx10\n";
+        let mut hashes = serde_json::Map::new();
+        for (name, body) in [
+            ("rr.txt", rr_txt),
+            ("enc0.spv", "enc0"),
+            ("enc0-aux.bin", "aux"),
+            ("post.spv", "post"),
+        ] {
+            fs::write(variant.join(name), body).unwrap();
+            hashes.insert(name.into(), super::tool::sha256(body.as_bytes()).into());
+        }
+        fs::write(
+            variant.join("files.sha256.json"),
+            serde_json::Value::Object(hashes.clone()).to_string(),
+        )
+        .unwrap();
+        assert!(!super::models(dir.path(), Active::RayF, &[Arithmetic::Dot2]));
+
+        fs::write(variant.join("post32.spv"), "post32").unwrap();
+        hashes.insert("post32.spv".into(), super::tool::sha256(b"post32").into());
+        fs::write(
+            variant.join("files.sha256.json"),
+            serde_json::Value::Object(hashes).to_string(),
+        )
+        .unwrap();
+        assert!(super::models(dir.path(), Active::RayF, &[Arithmetic::Dot2]));
+    }
+
+    #[test]
+    fn native_dlss_on_nvk_requires_the_nvml_this_pengvin_builds() {
+        use pengvin_gpu::external::dlss::{Files, Preset, Reconstruction};
+        use std::fs;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut files = Files::new(dir.path(), Preset::M, Reconstruction::Off);
+        files.native = true;
+        files.nvml = true;
+        let ready = |files: &Files| super::native_ready(files, |_, _| true).map(|libs| libs.nvml);
+        assert_eq!(ready(&files), None);
+        fs::write(dir.path().join(super::NVML), b"\x7fELF\x02\x01\0\0\0\0\0\0\0\0\0\0\x03\0\x3e\0").unwrap();
+        for (stamp, want) in [("old".to_owned(), None), (super::tool::sha256(super::SHIM.as_bytes()), Some(true))] {
+            fs::write(dir.path().join(super::NVML_STAMP), &stamp).unwrap();
+            assert_eq!(ready(&files), want, "{stamp}");
+        }
+        fs::remove_file(dir.path().join(super::NVML)).unwrap();
+        assert_eq!(ready(&files), None);
+        files.nvml = false;
+        assert_eq!(ready(&files), Some(false));
     }
 
     #[test]

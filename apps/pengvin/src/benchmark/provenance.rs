@@ -161,6 +161,19 @@ impl From<Source> for Origin {
 }
 
 impl LaunchSnapshot {
+    // The requested multiplier stays fixed even when a particular batch
+    // presents fewer frames to fit the monitor's refresh interval.
+    #[cfg(feature = "launcher")]
+    pub(crate) fn requested_generation(&self, backend: FrameGeneration, frames: u32) -> bool {
+        self.settings
+            .get(FrameGeneration::KEY)
+            .is_some_and(|s| s.value == serde_json::json!(backend))
+            && self
+                .settings
+                .get("display.frame_generation_frames")
+                .is_some_and(|s| s.value == frames)
+    }
+
     pub(crate) fn for_run(&self, run_id: RunId) -> Self {
         Self { run_id, ..self.clone() }
     }
@@ -330,9 +343,10 @@ impl Rule {
         match self {
             Self::Bool | Self::Present => value.is_boolean(),
             Self::Unsigned | Self::Size => value.as_u64().is_some(),
-            Self::KeptMb => value
-                .as_u64()
-                .is_some_and(|mb| pengvin_gpu::settings::KeptMb::new(mb).is_ok()),
+            Self::KeptMb => value.is_null()
+                || value
+                    .as_u64()
+                    .is_some_and(|mb| pengvin_gpu::settings::KeptMb::new(mb).is_ok()),
             Self::Number => value.is_number(),
             Self::OptionalNumber => value.is_null() || value.is_number(),
             Self::NumberPair => value.as_array().is_some_and(|arr| arr.len() == 2 && arr.iter().all(Value::is_number)),
@@ -451,7 +465,7 @@ fn setting_rule(key: &str) -> Option<Rule> {
         | "dev.script.route" | "dev.audio_capture" | "dev.title_set" | "dev.fg_capture" | "dev.upscaler_capture" | "dev.frame_work" => Rule::Path,
         "dev.frame_work_at" => Rule::Present,
         "graphics.rt_local_shadow_fix" => Rule::Bool,
-        "dev.parity_off" => Rule::Choice(&["none", "lights", "lod", "gi", "denoise", "hair", "all"]),
+        "dev.parity_off" => Rule::Choice(&["none", "lights", "lod", "gi", "denoise", "hair", "sun", "all"]),
         "title.splash"
         | "title.menu"
         | "title.mod_menu"
@@ -459,9 +473,12 @@ fn setting_rule(key: &str) -> Option<Rule> {
         | "display.fullscreen"
         | "display.vsync"
         | "display.refresh_slots"
+        | "display.xefg_async"
         | "display.frame_generation_guard"
         | "display.frame_warp"
         | "display.ray_regeneration"
+        | "display.full_reflections"
+        | "display.full_regeneration"
         | "display.vignette"
         | "display.heat_haze"
         | "display.colour_filter"
@@ -482,6 +499,8 @@ fn setting_rule(key: &str) -> Option<Rule> {
         | "display.ray_traced_shadows"
         | "display.radiance_cache"
         | "audio.mute"
+        | "title.fast_simulation"
+        | "title.fast_lighting"
         | "run.warm_objects"
         | "run.rdna1_spread_slots"
         | "run.rdna1_adaptive_stock"
@@ -499,6 +518,7 @@ fn setting_rule(key: &str) -> Option<Rule> {
         | "dev.frame_work_images"
         | "dev.marks"
         | "dev.compute_lanes"
+        | "dev.recoded_shaders"
         | "dev.lighting_first"
         | "dev.shadow_batch"
         | "dev.pager_vram"
@@ -527,9 +547,10 @@ fn setting_rule(key: &str) -> Option<Rule> {
         "display.dlss_preset" => Rule::Choice(&["e", "f", "j", "k", "l", "m"]),
         "display.ray_reconstruction" => Rule::Choice(&["off", "a", "b", "c", "d", "e", "f"]),
         crate::settings::FrameGeneration::KEY => Rule::ChoiceOrSwitch(crate::settings::FrameGeneration::NAMES),
+        "display.fsr_motion" => Rule::Choice(&["off", "standard", "adaptive"]),
         "display.frame_generation_frames" => Rule::Unsigned,
         "display.dlss" => Rule::Choice(&["off", "m"]),
-        "display.xefg" | "display.apex_nr" | "display.fsr_paced" | "run.rest" => Rule::Bool,
+        "display.xefg" | "display.apex_nr" | "display.fsr_paced" | "display.fsr_graphics_present" | "run.rest" => Rule::Bool,
         "display.dlss_frame_generation" => Rule::Choice(&["off", "lite", "full"]),
         "display.dlss_frame_generation_frames" | "display.mfg_lean" | "display.mfg_decisive" => Rule::Unsigned,
         "dev.mod_menu" | "dev.asi" => Rule::Path,
@@ -600,9 +621,7 @@ pub(crate) fn collect(settings: &Resolved) -> Provenance {
     let output = output_extent(settings);
     let secrets = identity_secrets();
     let fact = |text| fact(text, &secrets);
-    let nvrm = (driver.family == Family::Nvidia)
-        .then(driver::nvidia_version_text)
-        .flatten();
+    let nvrm = driver.uses_nvrm().then(driver::nvidia_version_text).flatten();
     Provenance {
         pengvin_revision: fact(Some(crate::revision::COMMIT.to_owned())),
         pengvin_dirty: dirty(),
@@ -610,8 +629,8 @@ pub(crate) fn collect(settings: &Resolved) -> Provenance {
         cpu: fact(cpu_name(
             &std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default(),
         )),
-        gpu: fact(gpu_name(title_gpu(&cards, &driver))),
-        driver: driver_fact(&driver, &cards, nvrm.as_deref(), &secrets),
+        gpu: fact(gpu_name(driver.selected_gpu(settings, &cards))),
+        driver: driver_fact(&driver, settings, &cards, nvrm.as_deref(), &secrets),
         kernel_release: fact(kernel_release()),
         cache: None,
         shader_object_cache: None,
@@ -745,20 +764,6 @@ fn kernel_release() -> Option<String> {
     )
 }
 
-fn title_gpu<'a>(cards: &'a [Gpu], driver: &Driver) -> Option<&'a Gpu> {
-    let vendor = match driver.family {
-        Family::Nvidia => NVIDIA,
-        Family::Radv => AMD,
-    };
-    let family: Vec<&Gpu> = cards.iter().filter(|gpu| gpu.vendor == vendor).collect();
-    let pool: Vec<&Gpu> = if family.is_empty() {
-        cards.iter().collect()
-    } else {
-        family
-    };
-    pool.into_iter().max_by_key(|gpu| (gpu.boot, gpu.memory))
-}
-
 fn gpu_name(gpu: Option<&Gpu>) -> Option<String> {
     gpu_label(gpu, pci_table().as_deref())
 }
@@ -862,31 +867,26 @@ fn reported_name(report: &DeviceReport, cards: &[Gpu], table: Option<&str>) -> S
 
 fn driver_fact(
     driver: &Driver,
+    settings: &Settings,
     cards: &[Gpu],
     nvrm: Option<&str>,
     secrets: &[String],
 ) -> Option<String> {
-    fact(driver_identity(driver, cards, nvrm), secrets)
-}
-
-fn driver_identity(driver: &Driver, cards: &[Gpu], nvrm: Option<&str>) -> Option<String> {
-    if driver.family == Family::Nvidia
+    if driver.uses_nvrm()
         && let Some(nvrm) = nvrm
     {
-        return nvidia_driver_identity(nvrm, cards);
+        return fact(nvidia_driver_identity(nvrm, cards), secrets);
     }
     let identity = driver.icd_identity().ok()?;
     if identity.contains(['/', '\\']) {
         return None;
     }
-    if identity.starts_with("library ") {
-        Some(format!(
-            "{} {identity}",
-            pengvin_core::config::name(&driver.family)
-        ))
+    let identity = if identity.starts_with("library ") {
+        format!("{} {identity}", driver.label(settings))
     } else {
-        Some(identity)
-    }
+        identity
+    };
+    fact(Some(identity), secrets)
 }
 
 /// Projects NVIDIA's `/proc/driver/nvidia/version` banner onto a short, allowlisted driver
@@ -1347,7 +1347,7 @@ mod tests {
         };
         let nvidia_driver = Driver {
             family: Family::Nvidia,
-            icd: Some(std::path::PathBuf::from("/usr/share/vulkan/icd.d/nvidia_icd.json")),
+            icd: None,
             reason: "primary NVIDIA GPU".into(),
         };
         let rtx_4060_ti = || gpu(NVIDIA, "0x2803", "0xa1");
@@ -1380,7 +1380,7 @@ mod tests {
             ("untrusted sysfs fields are skipped", reported_nvrm, vec![gpu(NVIDIA, "/etc/passwd", "0xa1"), gpu(NVIDIA, "0x2803", "alice@host")], "nvidia 620.85.02"),
         ];
         for (name, nvrm, cards, want) in cases {
-            let got = driver_fact(&nvidia_driver, &cards, Some(nvrm), &secrets);
+            let got = driver_fact(&nvidia_driver, &Settings::default(), &cards, Some(nvrm), &secrets);
             assert_eq!(got.as_deref(), Some(want), "case {name}");
             let got = got.unwrap();
             assert!(got.len() <= MAX_FACT, "case {name} exceeded MAX_FACT");
@@ -1389,7 +1389,7 @@ mod tests {
 
         // Even an oversized multi-GPU list stays within MAX_FACT and survives the privacy filter.
         let many_cards = vec![rtx_4060_ti(); 12];
-        let bounded = driver_fact(&nvidia_driver, &many_cards, Some(reported_nvrm), &secrets)
+        let bounded = driver_fact(&nvidia_driver, &Settings::default(), &many_cards, Some(reported_nvrm), &secrets)
             .expect("many-GPU NVIDIA identity stays bounded");
         assert!(bounded.starts_with("nvidia 620.85.02 0x2803:0xa1"));
         assert!(bounded.len() <= MAX_FACT);
@@ -1399,7 +1399,7 @@ mod tests {
     fn malformed_nvidia_version_input_yields_no_driver_provenance() {
         let nvidia_driver = Driver {
             family: Family::Nvidia,
-            icd: Some(std::path::PathBuf::from("/usr/share/vulkan/icd.d/nvidia_icd.json")),
+            icd: None,
             reason: "primary NVIDIA GPU".into(),
         };
         let cards = [Gpu {
@@ -1425,7 +1425,7 @@ mod tests {
         ];
         for (name, nvrm) in cases {
             assert_eq!(
-                driver_fact(&nvidia_driver, &cards, Some(nvrm), &[]),
+                driver_fact(&nvidia_driver, &Settings::default(), &cards, Some(nvrm), &[]),
                 None,
                 "case {name}"
             );
@@ -1471,7 +1471,7 @@ mod tests {
             ),
         ];
         for (name, driver, want) in cases {
-            assert_eq!(driver_fact(&driver, &[], None, &[]), want, "case {name}");
+            assert_eq!(driver_fact(&driver, &Settings::default(), &[], None, &[]), want, "case {name}");
         }
     }
 
@@ -1560,7 +1560,12 @@ mod tests {
 
         // Bounded experiments.kept_mb / retired dev.kept_mb validation.
         for key in ["dev.kept_mb", "experiments.kept_mb"] {
-            for good in [serde_json::json!(0), serde_json::json!(512), serde_json::json!(1_048_576)] {
+            for good in [
+                serde_json::json!(null),
+                serde_json::json!(0),
+                serde_json::json!(512),
+                serde_json::json!(1_048_576),
+            ] {
                 let mut ok = settings.clone();
                 ok.insert(key.into(), setting(good));
                 assert!(LaunchSnapshot { settings: ok, ..snapshot.clone() }.is_shareable(), "{key} valid value rejected");
@@ -1570,7 +1575,6 @@ mod tests {
                 serde_json::json!(-1),
                 serde_json::json!(1.5),
                 serde_json::json!(true),
-                serde_json::json!(null),
                 serde_json::json!("on"),
             ] {
                 let mut bad_map = settings.clone();

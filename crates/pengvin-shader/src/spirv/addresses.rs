@@ -6,14 +6,14 @@ impl LoweringCtx<'_> {
     pub(crate) fn title_va(&mut self, address: u32, bytes: u64) -> u32 {
         match self.opts.target.addresses {
             Addresses::Identity => address,
-            Addresses::Rebased => self.rebased(address, bytes),
+            Addresses::Rebased | Addresses::Direct => self.rebased(address, bytes),
         }
     }
 
     pub(crate) fn title_va_bytes(&mut self, address: u32, bytes_u64: u32) -> u32 {
         match self.opts.target.addresses {
             Addresses::Identity => address,
-            Addresses::Rebased => self.rebased_checked_bytes(address, bytes_u64).0,
+            Addresses::Rebased | Addresses::Direct => self.rebased_checked_bytes(address, bytes_u64).0,
         }
     }
 
@@ -23,7 +23,7 @@ impl LoweringCtx<'_> {
         let non_zero = self.b.emit_res(OP_I_NOT_EQUAL, bool_ty, &[address, zero]);
         match self.opts.target.addresses {
             Addresses::Identity => (address, non_zero),
-            Addresses::Rebased => {
+            Addresses::Rebased | Addresses::Direct => {
                 let (rebased, inside) = self.rebased_checked(address, bytes);
                 let valid = self.b.emit_res(OP_LOGICAL_AND, bool_ty, &[non_zero, inside]);
                 (rebased, valid)
@@ -33,6 +33,14 @@ impl LoweringCtx<'_> {
 
     pub(crate) fn memory_va(&mut self, address: u32, bytes: u64) -> u32 {
         if self.harness.is_some() { address } else { self.title_va(address, bytes) }
+    }
+
+    pub(super) fn arena_and_size(&mut self) -> (u32, u32) {
+        if self.opts.target.addresses == Addresses::Direct {
+            (self.b.const_u64(0), self.b.const_u64(1 << 37))
+        } else {
+            self.b.arena_and_size()
+        }
     }
 
     fn rebased(&mut self, address: u32, bytes: u64) -> u32 {
@@ -47,7 +55,10 @@ impl LoweringCtx<'_> {
     fn rebased_checked_bytes(&mut self, address: u32, bytes: u32) -> (u32, u32) {
         let u64_ty = self.b.ty_u64();
         let (offset, inside) = self.arena_offset(address, bytes);
-        let (arena, _) = self.b.arena_and_size();
+        if self.opts.target.addresses == Addresses::Direct {
+            return (offset, inside);
+        }
+        let (arena, _) = self.arena_and_size();
         let addr = self.b.emit_res(OP_I_ADD, u64_ty, &[arena, offset]);
         (addr, inside)
     }
@@ -55,9 +66,15 @@ impl LoweringCtx<'_> {
     pub(super) fn arena_offset(&mut self, address: u32, bytes: u32) -> (u32, u32) {
         let u64_ty = self.b.ty_u64();
         let bool_ty = self.b.ty_bool();
-        let (_, size) = self.b.arena_and_size();
+        let (_, size) = self.arena_and_size();
         let last = self.b.emit_res(OP_I_SUB, u64_ty, &[size, bytes]);
         let inside = self.b.emit_res(OP_U_LESS_THAN_EQUAL, bool_ty, &[address, last]);
+        let inside = if self.opts.target.addresses == Addresses::Direct {
+            let fits = self.b.emit_res(OP_U_LESS_THAN_EQUAL, bool_ty, &[bytes, size]);
+            self.b.emit_res(OP_LOGICAL_AND, bool_ty, &[inside, fits])
+        } else {
+            inside
+        };
         let zero = self.b.const_u64(0);
         (self.b.select(u64_ty, inside, address, zero), inside)
     }

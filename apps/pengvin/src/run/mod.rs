@@ -7,9 +7,11 @@ pub mod console;
 pub mod driver;
 pub mod failure;
 pub mod lock;
+mod nvidia_cache;
 pub mod plan;
 pub mod precompile;
 pub mod record;
+pub mod nouveau;
 mod recording;
 pub(crate) mod report;
 pub(crate) mod restart;
@@ -213,6 +215,7 @@ pub(crate) fn title_spec(plan: &Plan, resolved: &crate::settings::Resolved, titl
         unit: plan.scope.then(|| Unit {
             name: format!("pengvin-title-{}", std::process::id()),
             memory_mib: plan.memory_max_mib,
+            cpu_weight: pengvin_linux::cpu::title_weight(),
             swap: plan.settings.run.swap_max,
             stop_within_s: None,
         }),
@@ -396,22 +399,17 @@ pub fn run(args: Args) -> ExitCode {
 
 /// The launcher's Play: its config file, profile and one-run flags, on the picked card.
 pub fn play(mut asked: Asked, gpu: Option<(u32, u32)>, reporter: &Reporter) -> ExitCode {
-    match gpu.map(gpu_flags).transpose() {
-        Ok(flags) => asked.flags.extend(flags.unwrap_or_default()),
-        Err(failure) => return refused(reporter, &[failure]),
+    if let Some(card) = gpu {
+        match gpu_flag(card) {
+            Ok(flag) => asked.flags.push(flag),
+            Err(failure) => return refused(reporter, &[failure]),
+        }
     }
     started(&asked, "pengvin gui", &Wanted::default(), reporter)
 }
 
-/// Plays on one card, picked in the launcher: its maker's driver (patched RADV on AMD, NVIDIA's otherwise), and
-/// that card alone among the ones the driver shows.
-pub(crate) fn gpu_settings((vendor, device): (u32, u32)) -> [String; 2] {
-    let vulkan = if vendor == driver::AMD { "radv" } else { "host" };
-    [format!("driver.vulkan={vulkan}"), format!("driver.gpu={vendor:04x}:{device:04x}")]
-}
-
-pub(crate) fn gpu_flags(card: (u32, u32)) -> Result<Vec<Flag>, Failure> {
-    gpu_settings(card).iter().map(|value| Flag::set(value)).collect()
+pub(crate) fn gpu_flag((vendor, device): (u32, u32)) -> Result<Flag, Failure> {
+    Flag::set(&format!("driver.gpu={vendor:04x}:{device:04x}"))
 }
 
 fn started(asked: &Asked, command: &str, wanted: &Wanted<'_>, reporter: &Reporter) -> ExitCode {
@@ -654,6 +652,13 @@ fn played(
         matches!(message, Message::StartupError { step: pengvin_core::diagnostics::StartupStep::Display })
     }) {
         Some(record::Cause::Display(plan.settings.display.window_system))
+    } else if matches!(outcome, Outcome::Failed | Outcome::Killed)
+        && let Some((file, fault)) = ran.said.iter().rev().find_map(|message| match message {
+            Message::FileFault { file, fault } => Some((file.clone(), *fault)),
+            _ => None,
+        })
+    {
+        Some(record::Cause::TitleFile { file, fault })
     } else {
         record::cause(outcome, &kernel_report, &lost_why, rebar_off)
     };
@@ -911,19 +916,23 @@ pub fn shaders(config: &Config, command: Shaders) -> ExitCode {
 
 #[cfg(test)]
 mod chosen_tests {
-    use super::{chosen, gpu_flags};
+    use super::{chosen, gpu_flag};
 
     #[test]
-    fn a_picked_card_takes_its_makers_driver_and_is_named_to_vulkan() {
+    fn picking_a_card_pins_the_device_without_overriding_driver_selection() {
         let resolve = |gpu| {
-            let asked = super::Asked { file: Some(std::path::PathBuf::from("/dev/null")), profile: None, flags: gpu_flags(gpu).unwrap() };
+            let asked = super::Asked {
+                file: Some(std::path::PathBuf::from("/dev/null")),
+                profile: None,
+                flags: vec![gpu_flag(gpu).unwrap()],
+            };
             asked.resolve().unwrap().settings.driver
         };
         let card = |vendor, device| Some(pengvin_gpu::settings::Card { vendor, device });
         let amd = resolve((0x1002, 0x744c));
-        assert_eq!((amd.vulkan, amd.gpu), (crate::settings::Vulkan::Radv, card(0x1002, 0x744c)));
+        assert_eq!((amd.vulkan, amd.gpu), (crate::settings::Vulkan::Auto, card(0x1002, 0x744c)));
         let nvidia = resolve((0x10de, 0x2487));
-        assert_eq!((nvidia.vulkan, nvidia.gpu), (crate::settings::Vulkan::Host, card(0x10de, 0x2487)));
+        assert_eq!((nvidia.vulkan, nvidia.gpu), (crate::settings::Vulkan::Auto, card(0x10de, 0x2487)));
     }
 
     #[test]

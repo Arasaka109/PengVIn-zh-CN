@@ -5,13 +5,14 @@ use std::path::{Path, PathBuf};
 
 use pengvin_core::config::{Entry, Installed, Origins, Section, Source};
 use pengvin_core::hud::{Corner, Level};
+use pengvin_core::mesa::Driver as MesaDriver;
 use pengvin_core::paths::{self, Place};
 use pengvin_gpu::console::Console;
 use pengvin_gpu::d3d12x::pro_shadows::{Passes, Skip as SkipLighting};
 use pengvin_gpu::external::dlss::{self, Dlss};
 use pengvin_gpu::vk::dlssg;
 use pengvin_gpu::frame::DrawRange;
-use pengvin_gpu::settings::{Card, CardDetail, DiscardPoison, DiscardZero, FrameLatency, FrameStart};
+use pengvin_gpu::settings::{Card, CardDetail, DiscardPoison, DiscardZero, FrameLatency, FrameStart, FsrMotion};
 use pengvin_gpu::topology::Affinity;
 use pengvin_gpu::vk::hdr_settings::{PeakNits, WhiteNits};
 use pengvin_gpu::vk::host::Portable;
@@ -101,11 +102,19 @@ impl Paths {
     }
 
     pub fn radv(&self) -> PathBuf {
-        self.deps.join("mesa-inst")
+        self.deps.join(MesaDriver::Radv.install_dir())
     }
 
     pub fn radv_icd(&self) -> PathBuf {
-        self.radv().join("share/vulkan/icd.d/radeon_icd.x86_64.json")
+        self.deps.join(MesaDriver::Radv.icd())
+    }
+
+    pub fn nvk(&self) -> PathBuf {
+        self.deps.join(MesaDriver::Nvk.install_dir())
+    }
+
+    pub fn nvk_icd(&self) -> PathBuf {
+        self.deps.join(MesaDriver::Nvk.icd())
     }
 
     pub fn xess(&self) -> PathBuf {
@@ -169,6 +178,10 @@ pengvin_core::section! {
         pub affinity: Affinity = Affinity::Split,
         #[help = "First person as the fourth step of the View button's camera, and an entry of the camera menu."]
         pub first_person: bool = true,
+        #[help = "Higher frame rate in crowded streets. Distant and hidden people, traffic and sound update less often."]
+        pub fast_simulation: bool = false,
+        #[help = "Higher frame rate by updating global illumination, dynamic ray geometry, and distant shadows less aggressively."]
+        pub fast_lighting: bool = false,
         #[title = "Achievement pop-ups"]
         #[help = "A pop-up and chime on each unlock, which is saved either way."]
         pub achievement_popups: bool = true,
@@ -313,9 +326,18 @@ pengvin_core::section! {
         #[title = "Pause below 30 base FPS"]
         #[help = "Resumes above 40 base FPS."]
         pub frame_generation_guard: bool = false,
+        #[title = "XeFG async compute"]
+        #[help = "Can raise the frame rate when the graphics card is the limit."]
+        pub xefg_async: bool = true,
         #[title = "Paced FSR 2×"]
         #[help = "Smoother frame timing at 2×."]
         pub fsr_paced: bool = false,
+        #[title = "Paced FSR compatibility mode"]
+        #[help = "Avoids stalls and timeouts, though motion may feel less smooth."]
+        pub fsr_graphics_present: bool = false,
+        #[title = "FSR motion artifact reduction"]
+        #[help = "Reduces trails around lights and fast-moving edges in SDR FSR 2×."]
+        pub fsr_motion: FsrMotion = FsrMotion::Off,
         #[title = "Generated frame lean"]
         #[help = "FSR 3x and up: higher shows less ghosting but looks a little less smooth."]
         pub mfg_lean: MfgLean = MfgLean(2),
@@ -326,8 +348,11 @@ pengvin_core::section! {
         #[help = "M/L: sharpest, slowest. K: balanced. J: less ghosting, more flicker. E/F: fastest, softest."]
         pub dlss_preset: dlss::Preset = dlss::Preset::M,
         #[title = "AMD Ray Regeneration"]
-        #[help = "Reduces noise in reflections, indirect light and distant shadows on Radeon RX 9000 cards."]
+        #[help = "Reduces noise in reflections, indirect light and distant shadows on Radeon RX 6000 cards and newer."]
         pub ray_regeneration: bool = false,
+        #[title = "Full-resolution Ray Regeneration"]
+        #[help = "Slightly finer full-resolution reflections, at a lower frame rate."]
+        pub full_regeneration: bool = false,
         #[title = "Ray Reconstruction"]
         pub ray_reconstruction: dlss::Reconstruction = dlss::Reconstruction::Off,
         #[title = "Frames per rendered frame"]
@@ -375,7 +400,7 @@ pengvin_core::section! {
         #[help = "Turn off to save memory and keep ray tracing disabled for the whole session."]
         pub load_ray_tracing: bool = true,
         #[title = "Ray tracing"]
-        #[help = "Minimal turns off most ray-traced effects. Custom lets you choose which ones stay."]
+        #[help = "Minimal turns off most ray-traced effects and can make rooms very dark."]
         pub ray_tracing: RayTracing = RayTracing::On,
         #[title = "Ray-traced reflections"]
         #[help = "With Ray tracing on Custom: reflections in glass, water and shiny surfaces."]
@@ -383,8 +408,11 @@ pengvin_core::section! {
         #[title = "Ray-traced lighting"]
         #[help = "With Ray tracing on Custom: global illumination, light bouncing off nearby surfaces."]
         pub ray_traced_lighting: bool = true,
+        #[title = "Full-resolution reflections"]
+        #[help = "Sharper reflections, at a lower frame rate."]
+        pub full_reflections: bool = false,
         #[title = "Radiance cache"]
-        #[help = "Reuse nearby lighting samples within each frame."]
+        #[help = "Reuses ray-traced light from earlier frames, in lighting and rough reflections."]
         pub radiance_cache: bool = false,
         #[title = "Ray-traced shadows"]
         #[help = "With Ray tracing on Custom: the sun's and lights' ray-traced shadows, where the title casts them."]
@@ -627,8 +655,25 @@ impl Display {
         self.load_ray_tracing && enabled && (self.upscaler != Upscaler::Dlss || self.ray_reconstruction.active().is_none())
     }
 
+    pub fn traces_reflections(&self) -> bool {
+        self.load_ray_tracing && self.ray_tracing_parts_off() & pengvin_gpu::host_rt::parts::Part::Reflections.bit() == 0
+    }
+
+    pub fn traces_full_reflections(&self) -> bool {
+        self.full_reflections && self.traces_reflections()
+    }
+
+    pub(crate) fn fsr_presenter(&self) -> pengvin_gpu::settings::FsrPresenter {
+        fsr_options(self).0
+    }
+
+    pub fn fsr_motion_available(&self) -> bool {
+        self.frame_generation == FrameGeneration::Fsr && self.frame_generation_frames.get() == 2 && !self.hdr
+    }
+
     pub fn supports_frame_warp(&self) -> bool {
-        let internal = self.frame_generation != FrameGeneration::Fsr || self.hud || self.fsr_paced || self.frame_generation_frames.get() >= 3;
+        let internal = self.frame_generation != FrameGeneration::Fsr
+            || self.fsr_presenter().paced(self.frame_generation_frames.get());
         internal && self.fidelityfx().preset().is_some() && !self.neural_rendering
     }
 
@@ -748,6 +793,9 @@ pengvin_core::section! {
         pub style: Style = Style::Rdr2,
         #[title = "Key bindings"]
         pub key_binds: KeyBinds = KeyBinds::BuiltIn,
+        #[title = "Walk and drive in phone apps"]
+        #[help = "Off uses WASD and the left stick in mods' apps."]
+        pub phone_walk: bool = true,
         #[title = "Mark moment key"]
         #[help = "A key like Shift+F4 marks a moment for a problem report while you play; off for no key."]
         pub mark_key: pengvin_runtime::hud::MarkKey = pengvin_runtime::hud::MarkKey::default(),
@@ -871,7 +919,7 @@ pub fn button_line(title: &str, to: Button, label: &str) -> String {
 pengvin_core::section! {
     pub struct Driver / DriverLayer {
         #[title = "Vulkan driver"]
-        #[help = "Auto uses patched RADV on AMD and NVIDIA's driver on NVIDIA."]
+        #[help = "Auto uses RADV on AMD and picks NVK or the proprietary driver on NVIDIA."]
         pub vulkan: Vulkan = Vulkan::Auto,
         #[title = "Graphics card"]
         #[help = "The card to play on, as vendor:device in hex, e.g. 1002:744c."]
@@ -1274,6 +1322,8 @@ pengvin_core::section! {
         #[title = "Pause menu verbose logging"]
         #[help = "Logs each pause menu row as it is built and changed."]
         pub menu_verbose: bool = false,
+        #[help = "Which cuts are live: all, none, names split by commas, or cycle:FRAMES. Empty leaves out those that have not run in the title yet."]
+        pub cuts: Option<String> = None,
         #[help = "A file that gets a line each time one of our threads starts or ends: time, thread id, class and name."]
         pub threads_log: Option<Place> = None,
         #[help = "Ends the run after this many presented frames. Empty runs until you quit."]
@@ -1284,6 +1334,8 @@ pengvin_core::section! {
         pub portable: Portable = Portable::Off,
         #[help = "Turning this off can prevent half-second stalls on AMD cards but may disable FSR frame generation."]
         pub compute_lanes: bool = true,
+        #[help = "Runs the title's own shader code on the card where the driver supports it. Off translates every shader."]
+        pub recoded_shaders: bool = true,
         #[help = "Stops the title's watchdog ending the run after 30 s with no frame or a 300 s old heartbeat (the retail build only)."]
         pub hold_watchdog: bool = false,
         #[title = "Small light visibility"]
@@ -1703,6 +1755,53 @@ pub fn write_all(file: &Path, profile: Option<&str>, changes: &[(&str, Option<&t
     rewrite(file, |text| edited(text, profile, changes))
 }
 
+/// Commit the reviewed settings in one locked edit. A new profile takes the current
+/// profile's overrides (including its save location), not just the graphics delta.
+#[cfg(feature = "launcher")]
+pub(crate) fn save_optimized(
+    file: &Path,
+    original: &str,
+    source: Option<&str>,
+    new_profile: Option<&str>,
+    changes: &[(&str, toml::Value)],
+) -> Result<(), Failure> {
+    let edits = changes
+        .iter()
+        .map(|(key, value)| (*key, Some(value)))
+        .collect::<Vec<_>>();
+    rewrite(file, |text| {
+        if text != original {
+            return Err("Settings changed. Reopen the optimizer.".into());
+        }
+        let Some(name) = new_profile else {
+            return edited(text, source, &edits);
+        };
+        if !valid_profile(name) || name == "default" {
+            return Err(
+                "Use a profile name with lowercase letters, digits, dots, dashes or underscores."
+                    .into(),
+            );
+        }
+        let mut document = text
+            .parse::<toml_edit::DocumentMut>()
+            .map_err(|why| why.to_string())?;
+        let profiles =
+            table_at(document.as_table_mut(), &["profile"], true)?.expect("created profile table");
+        if profiles.contains_key(name) {
+            return Err("Choose an unused profile name.".into());
+        }
+        let copy = match source {
+            Some(from) => profiles
+                .get(from)
+                .ok_or("The source profile no longer exists.")?
+                .clone(),
+            None => toml_edit::Item::Table(toml_edit::Table::new()),
+        };
+        profiles.insert(name, copy);
+        edited(&document.to_string(), Some(name), &edits)
+    })
+}
+
 /// Writes each of `changes` that `profile`'s part of `file` (the top for None) does not set yet, all under one
 /// lock, and gives the keys it wrote. A key the part sets keeps the file's value.
 pub fn write_missing(file: &Path, profile: Option<&str>, changes: &[(&str, &toml::Value)]) -> Result<Vec<String>, Failure> {
@@ -1965,22 +2064,28 @@ fn settings_table(settings: &Settings) -> toml::Table {
 }
 
 pub fn resolve(file: Option<&Path>, profile: Option<&str>, flags: &[Flag]) -> Result<Resolved, Failure> {
+    resolve_snapshot(file, profile, flags).map(|(resolved, _)| resolved)
+}
+
+/// The optimizer must compare against exactly the bytes it used to build its recommendation.
+pub(crate) fn resolve_snapshot(file: Option<&Path>, profile: Option<&str>, flags: &[Flag]) -> Result<(Resolved, String), Failure> {
     let path = file.map_or_else(paths::config_file, Path::to_path_buf);
     resolve_at(path, file.is_none(), profile, flags, &[])
 }
 
 /// [`resolve`] for the file a run read: a run without one has not written it yet, so missing reads as empty.
 pub fn resolve_run(file: &Path, profile: Option<&str>) -> Result<Resolved, Failure> {
-    resolve_at(file.to_path_buf(), true, profile, &[], &[])
+    resolve_at(file.to_path_buf(), true, profile, &[], &[]).map(|(resolved, _)| resolved)
 }
 
 pub fn preview(file: Option<&Path>, profile: Option<&str>, edits: &[(&str, Option<&toml::Value>)]) -> Result<Resolved, Failure> {
     resolve_at(file.map_or_else(paths::config_file, Path::to_path_buf), file.is_none(), profile, &[], edits)
+        .map(|(resolved, _)| resolved)
 }
 
 fn resolve_at(
     path: PathBuf, may_be_missing: bool, profile: Option<&str>, flags: &[Flag], edits: &[(&str, Option<&toml::Value>)],
-) -> Result<Resolved, Failure> {
+) -> Result<(Resolved, String), Failure> {
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => Some(text),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound && may_be_missing => None,
@@ -2094,7 +2199,7 @@ fn resolve_at(
     }
     settings.apply_defaults(&origins, settings.driver.gpu);
     settings.graphics.validate().map_err(Failure::Config)?;
-    Ok(Resolved {
+    let resolved = Resolved {
         settings,
         origins,
         file: path,
@@ -2105,7 +2210,8 @@ fn resolve_at(
             .collect(),
         base: profile.map(|_| Box::new(base)),
         profiles: profiles.into_keys().collect(),
-    })
+    };
+    Ok((resolved, text.unwrap_or_default()))
 }
 
 impl Resolved {
@@ -2163,13 +2269,14 @@ impl Settings {
 
     pub(crate) fn apply_gpu_defaults(&mut self, origins: &Origins, card: Option<Card>) {
         use crate::run::driver::AMD;
-        use pengvin_gpu::vk::host::MenuFacts;
+        use pengvin_gpu::vk::host::{MenuFacts, Rdna};
         let selected = Card::for_defaults(card);
         let card = card.or_else(|| {
             let gpu = selected?;
             Some(Card { vendor: gpu.vendor, device: gpu.device_id()? })
         });
         let rdna2 = card.is_some_and(|card| card.vendor == AMD && MenuFacts::discrete_rdna2(card.device));
+        let tuned = rdna2 || card.is_some_and(|card| MenuFacts::discrete_rdna3(card.vendor, card.device));
         if matches!(origins.of("display.frame_start"), Source::Default) {
             let gpu_timed = card.is_some_and(|card| {
                 card.vendor == AMD && MenuFacts::discrete_rdna2(card.device)
@@ -2180,34 +2287,23 @@ impl Settings {
             });
             self.display.frame_start = if gpu_timed { FrameStart::GpuTimed } else { FrameStart::default() };
         }
-        if matches!(origins.of("dev.compute_lanes"), Source::Default) {
-            self.dev.compute_lanes = !rdna2 || self.display.frame_generation == FrameGeneration::Fsr;
+        if matches!(origins.of("dev.recoded_shaders"), Source::Default) {
+            self.dev.recoded_shaders = !card.is_some_and(|card| MenuFacts::small_rdna3(card.vendor, card.device));
         }
         let threads_default = matches!(origins.of("experiments.recording_threads"), Source::Default);
         let async_default = matches!(origins.of("experiments.recording_async_compute"), Source::Default);
-        if rdna2 && self.experiments.lighting_first != Switch::On {
-            if threads_default && async_default {
-                self.experiments.recording_threads = RecordingThreads(8);
-                self.experiments.recording_async_compute = false;
-            } else if threads_default && !self.experiments.recording_async_compute {
-                self.experiments.recording_threads = RecordingThreads(8);
-            } else if async_default && self.experiments.recording_threads.0 >= 6 {
-                self.experiments.recording_async_compute = false;
-            } else {
-                if threads_default {
-                    self.experiments.recording_threads = RecordingThreads(5);
-                }
-                if async_default {
-                    self.experiments.recording_async_compute = true;
-                }
-            }
-        } else {
-            if threads_default {
-                self.experiments.recording_threads = RecordingThreads(5);
-            }
-            if async_default {
-                self.experiments.recording_async_compute = true;
-            }
+        let rdna4 = card.is_some_and(|c| MenuFacts::resolve(c.vendor, c.device, "").rdna == Rdna::Rdna4);
+        if threads_default {
+            let eight = (tuned || rdna4) && self.experiments.lighting_first != Switch::On
+                && (async_default || !self.experiments.recording_async_compute);
+            self.experiments.recording_threads = RecordingThreads(if eight { 8 } else { 5 });
+        }
+        if async_default {
+            self.experiments.recording_async_compute =
+                !(tuned && self.experiments.lighting_first != Switch::On && self.experiments.recording_threads.0 >= 6);
+        }
+        if matches!(origins.of("dev.compute_lanes"), Source::Default) {
+            self.dev.compute_lanes = self.experiments.recording_async_compute || self.display.frame_generation == FrameGeneration::Fsr;
         }
     }
 }
@@ -2300,17 +2396,36 @@ impl Settings {
             return false;
         }
         let gpus = crate::run::driver::gpus();
-        crate::run::driver::Driver::choose(self, &gpus).supports_ray_regeneration(&gpus)
+        crate::run::driver::Driver::choose(self, &gpus).supports_ray_regeneration(self, &gpus)
     }
 
     pub fn dlss_files(&self, native: bool) -> dlss::Files {
         let mut files = dlss::Files::new(&self.paths.dlss(), self.display.dlss_preset, self.display.ray_reconstruction);
         files.native = native;
+        let gpus = crate::run::driver::gpus();
+        files.arithmetic = crate::run::driver::Driver::choose(self, &gpus).dlss_arithmetic(self, &gpus);
         files
     }
 
     pub fn live_upscaling(&self) -> bool {
         self.title.menu && self.display.fidelityfx().preset().is_some()
+    }
+
+    pub fn regenerates_raw_reflections(&self) -> bool {
+        self.display.traces_full_reflections() && self.amd_ray_regeneration()
+    }
+
+    pub fn reconstructs_rays(&self) -> bool {
+        self.display.upscaler == Upscaler::Dlss && self.display.ray_reconstruction.active().is_some()
+    }
+
+    pub fn full_reflections(&self) -> bool {
+        self.display.traces_full_reflections() || self.display.load_ray_tracing && self.reconstructs_rays()
+    }
+
+    pub fn raw_reflections(&self) -> bool {
+        self.display.load_ray_tracing
+            && (self.reconstructs_rays() || self.regenerates_raw_reflections() || self.live_upscaling() && crate::setup::dlss_models(self, true).iter().any(|model| model.ray()))
     }
 
     pub fn verified_xess(&self) -> bool {
@@ -2333,20 +2448,26 @@ impl Settings {
     }
 }
 
+fn fsr_options(display: &Display) -> (pengvin_gpu::settings::FsrPresenter, FsrMotion) {
+    use pengvin_gpu::settings::FsrPresenter;
+    let motion = if display.fsr_motion_available() { display.fsr_motion } else { FsrMotion::Off };
+    let presenter = if display.hud {
+        FsrPresenter::PacedOnly
+    } else if display.fsr_paced || motion != FsrMotion::Off {
+        FsrPresenter::PreferPaced
+    } else {
+        FsrPresenter::Amd
+    };
+    (presenter, motion)
+}
+
 fn gpu_settings(
     s: &Settings,
     decided: &Decided,
     driver: &crate::run::driver::Driver,
     files: Option<&dlss::Files>,
 ) -> pengvin_gpu::settings::Settings {
-    use pengvin_gpu::settings::FsrPresenter;
-    let fsr_presenter = if s.display.hud {
-        FsrPresenter::PacedOnly
-    } else if s.display.fsr_paced {
-        FsrPresenter::PreferPaced
-    } else {
-        FsrPresenter::Amd
-    };
+    let (fsr_presenter, fsr_motion) = fsr_options(&s.display);
     let ngx = files.and_then(crate::setup::ngx);
     pengvin_gpu::settings::Settings {
         cache: s.paths.cache.clone(),
@@ -2354,10 +2475,11 @@ fn gpu_settings(
         splash: s.title.splash,
         vsync: s.display.vsync,
         refresh_slots: s.display.refresh_slots,
-        fsr_frames: (s.display.frame_generation == FrameGeneration::Fsr
-            && fsr_presenter.paced(s.display.frame_generation_frames.get()))
-            .then_some(s.display.frame_generation_frames),
+        xefg_async: s.display.xefg_async,
+        fsr_frames: (s.display.frame_generation == FrameGeneration::Fsr).then_some(s.display.frame_generation_frames),
         fsr_presenter,
+        fsr_graphics_present: s.display.fsr_graphics_present,
+        fsr_motion,
         frame_generation_guard: s.display.frame_generation_guard,
         frame_warp: s.display.frame_warp && s.display.supports_frame_warp() && s.input.keyboard_mouse,
         hdr: pengvin_gpu::settings::Hdr {
@@ -2377,6 +2499,8 @@ fn gpu_settings(
         ray_tracing: s.display.ray_tracing != RayTracing::Minimal,
         ray_tracing_parts_off: s.display.ray_tracing_parts_off(),
         radiance_cache: s.display.radiance_cache,
+        fast_lighting: s.title.fast_lighting,
+        vrs_enabled: s.graphics.vrs_enabled.unwrap_or(false),
         load_ray_tracing: s.display.load_ray_tracing,
         dlss: if s.display.upscaler == Upscaler::Dlss || ngx.is_some()
             || (s.live_upscaling() && [dlss::ENGINE, dlss::LEGACY].iter().any(|name| s.paths.dlss().join(name).is_file()))
@@ -2411,8 +2535,8 @@ fn gpu_settings(
             on_measured: s.dev.upscaler_capture_on_measured,
         }),
         benchmark_allow_fg: s.dev.benchmark_allow_fg,
-        dlssg: s.prepare_dlssg().then(|| dlssg::Asked {
-            use_nvxrt: !driver.is_proprietary_nvidia(s),
+        dlssg: driver.dlssg_through_nvxrt(s).map(|use_nvxrt| dlssg::Asked {
+            use_nvxrt,
             mode: s.display.frame_generation.dlssg(),
             shown: s.display.frame_generation_frames,
             folder: s.paths.dlssg(),
@@ -2429,6 +2553,7 @@ fn gpu_settings(
             FastShaders::Auto => None,
             FastShaders::Set(on) => Some(on),
         },
+        recoded_shaders: s.dev.recoded_shaders,
         rdna1_spread_slots: s.run.rdna1_spread_slots,
         rdna1_parallel_regions: s.run.rdna1_parallel_regions,
         rdna1_box_unroll: s.run.rdna1_box_unroll,
@@ -2522,6 +2647,7 @@ pub fn install_title(settings: &Settings, decided: &Decided, measurement: bool) 
     crate::mips::set_texture_detail(s.display.texture_detail.drop());
     pengvin_runtime::hud::start(s.display.perf_hud, crate::pengvin_menu::config::perf_hud_pressed);
     pengvin_runtime::hud::set_mark_key(s.input.mark_key);
+    pengvin_runtime::phone::set_walks_in_apps(s.input.phone_walk);
     pengvin_gpu::hud::configure(
         s.display.perf_hud_look(),
         s.display.fidelityfx().preset().map_or("off", |preset| preset.name()),
@@ -2676,6 +2802,38 @@ mod tests {
         for (key, value) in [("neural_intensity", "2.01"), ("neural_skin_structure", "-1.0"), ("neural_history_strength", "1.05")] {
             assert!(parsed(&format!("display.{key}"), value).is_err(), "{key}");
         }
+    }
+
+    #[test]
+    fn motion_reduction_only_opts_paced_sdr_pairs_in() {
+        use pengvin_gpu::settings::FsrPresenter::*;
+        let display = |extra: &str| {
+            resolve_text(
+                &format!("[display]\nupscaler = \"fsr4\"\nframe_generation = \"fsr\"\nhud = false\n{extra}\n"),
+                None,
+            )
+        };
+        assert_eq!(fsr_options(&display("")), (Amd, FsrMotion::Off));
+        assert_eq!(fsr_options(&display("fsr_paced = true")), (PreferPaced, FsrMotion::Off));
+        for (key, mode) in [("standard", FsrMotion::Standard), ("adaptive", FsrMotion::Adaptive)] {
+            let mut d = display(&format!("fsr_motion = \"{key}\""));
+            assert_eq!(fsr_options(&d), (PreferPaced, mode));
+            // Motion correction opts into pacing even when fsr_paced is unset.
+            assert!(d.supports_frame_warp());
+            d.hud = true;
+            assert_eq!(fsr_options(&d), (PacedOnly, mode));
+            d.hud = false;
+            d.hdr = true;
+            assert_eq!(fsr_options(&d), (Amd, FsrMotion::Off));
+            assert!(!d.supports_frame_warp());
+            d.hdr = false;
+            d.frame_generation = FrameGeneration::Lite;
+            assert_eq!(fsr_options(&d), (Amd, FsrMotion::Off));
+        }
+        assert_eq!(
+            fsr_options(&display("fsr_motion = \"adaptive\"\nframe_generation_frames = 3")),
+            (Amd, FsrMotion::Off),
+        );
     }
 
     #[test]
@@ -3351,37 +3509,42 @@ mod_menu = false
     }
 
     #[test]
-    fn discrete_rdna2_defaults_recording_async_compute_off_without_affecting_other_gpus() {
+    fn discrete_radeons_default_to_eight_recording_threads_and_only_rdna4_keeps_async_compute() {
         let cases = [
             ("Navi 21 (RX 6900 XT)", "1002:73bf", 8, false),
             ("Navi 22 (RX 6750 XT)", "1002:73df", 8, false),
             ("Navi 23 (RX 6600 XT)", "1002:73ff", 8, false),
             ("RDNA 2 iGPU (Rembrandt)", "1002:1681", 5, true),
             ("RDNA 2 iGPU (Raphael)", "1002:164e", 5, true),
-            ("RDNA 3 (RX 7900 XTX)", "1002:744c", 5, true),
-            ("RDNA 4 (RX 9070 XT)", "1002:7550", 5, true),
+            ("Navi 31 (RX 7900 XTX)", "1002:744c", 8, false),
+            ("Navi 32 (RX 7800 XT)", "1002:747e", 8, false),
+            ("Navi 33 (RX 7600)", "1002:7480", 8, false),
+            ("RDNA 3 iGPU (Phoenix)", "1002:15bf", 5, true),
+            ("RDNA 4 (RX 9070 XT)", "1002:7550", 8, true),
             ("NVIDIA (RTX 4090)", "10de:2684", 5, true),
         ];
         for (name, gpu, want_threads, want_async) in cases {
-            let exp = resolved(&format!("[driver]\ngpu = \"{gpu}\"\n"), None, &[]).settings.experiments;
+            let settings = resolved(&format!("[driver]\ngpu = \"{gpu}\"\n"), None, &[]).settings;
+            let exp = settings.experiments;
             assert_eq!(exp.recording_threads, RecordingThreads(want_threads), "{name}: threads");
             assert_eq!(exp.recording_async_compute, want_async, "{name}: async compute");
+            assert_eq!(settings.dev.compute_lanes, want_async, "{name}: compute lanes");
             assert!(exp.conflict().is_none(), "{name}: default must not conflict");
         }
 
         // Re-applying defaults for another GPU resets default-origin values cleanly.
         let mut settings = Settings::default();
         let origins = Origins::default();
-        settings.apply_gpu_defaults(&origins, Some(Card { vendor: 0x1002, device: 0x73df }));
+        settings.apply_gpu_defaults(&origins, Some(Card { vendor: 0x1002, device: 0x744c }));
         assert_eq!(settings.experiments.recording_threads, RecordingThreads(8));
         assert!(!settings.experiments.recording_async_compute);
-        settings.apply_gpu_defaults(&origins, Some(Card { vendor: 0x1002, device: 0x744c }));
+        settings.apply_gpu_defaults(&origins, Some(Card { vendor: 0x1002, device: 0x15bf }));
         assert_eq!(settings.experiments.recording_threads, RecordingThreads(5));
         assert!(settings.experiments.recording_async_compute);
     }
 
     #[test]
-    fn discrete_rdna2_recording_defaults_respect_explicit_overrides_and_conflicts() {
+    fn discrete_rdna2_and_rdna3_recording_defaults_respect_explicit_overrides_and_conflicts() {
         let cases = [
             ("explicit 5 threads keeps async on", "[experiments]\nrecording_threads = 5\n", 5, true, false),
             ("explicit 6 threads defaults async off", "[experiments]\nrecording_threads = 6\n", 6, false, false),
@@ -3391,12 +3554,34 @@ mod_menu = false
             ("lighting_first on keeps 5 threads and async on", "[experiments]\nlighting_first = \"on\"\n", 5, true, false),
             ("explicit 5 threads with async off still conflicts", "[experiments]\nrecording_threads = 5\nrecording_async_compute = false\n", 5, false, true),
         ];
-        for (name, extra, want_threads, want_async, want_conflict) in cases {
-            let text = format!("[driver]\ngpu = \"1002:73df\"\n{extra}");
-            let exp = resolved(&text, None, &[]).settings.experiments;
-            assert_eq!(exp.recording_threads, RecordingThreads(want_threads), "{name}: threads");
-            assert_eq!(exp.recording_async_compute, want_async, "{name}: async compute");
-            assert_eq!(exp.conflict().is_some(), want_conflict, "{name}: conflict");
+        for gpu in ["1002:73df", "1002:744c", "1002:7550"] {
+            for (name, extra, want_threads, want_async, want_conflict) in cases {
+                let text = format!("[driver]\ngpu = \"{gpu}\"\n{extra}");
+                let exp = resolved(&text, None, &[]).settings.experiments;
+                let want_async = want_async || gpu == "1002:7550" && !extra.contains("async_compute = false");
+                assert_eq!(exp.recording_threads, RecordingThreads(want_threads), "{gpu} {name}: threads");
+                assert_eq!(exp.recording_async_compute, want_async, "{gpu} {name}: async compute");
+                assert_eq!(exp.conflict().is_some(), want_conflict, "{gpu} {name}: conflict");
+            }
         }
+    }
+
+    #[test]
+    fn fsr_graphics_present_defaults_false_and_reaches_gpu_settings() {
+        let driver = crate::run::driver::Driver {
+            family: Family::Radv,
+            icd: None,
+            reason: String::new(),
+        };
+        let default = resolved("", None, &[]);
+        let decided = Decided::outside_a_run(&default.settings.experiments);
+        assert!(!default.settings.display.fsr_graphics_present);
+        assert!(!gpu_settings(&default.settings, &decided, &driver, None).fsr_graphics_present);
+
+        let flags = [Flag::set("display.fsr_graphics_present=true").expect("flag parses")];
+        let enabled = resolved("", None, &flags);
+        let decided = Decided::outside_a_run(&enabled.settings.experiments);
+        assert!(enabled.settings.display.fsr_graphics_present);
+        assert!(gpu_settings(&enabled.settings, &decided, &driver, None).fsr_graphics_present);
     }
 }

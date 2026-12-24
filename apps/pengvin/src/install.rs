@@ -144,7 +144,7 @@ impl Folder {
         }
     }
 
-    fn copy_exe(&self, mut input: File, partial: &str) -> io::Result<()> {
+    fn copy_exe(&self, mut input: File, partial: &str, name: &str) -> io::Result<()> {
         input.rewind()?;
         let mode = input.metadata()?.permissions().mode() & 0o777;
         let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::NOFOLLOW;
@@ -153,7 +153,7 @@ impl Folder {
             .and_then(|_| output.set_permissions(std::fs::Permissions::from_mode(mode)))
             .and_then(|_| {
                 drop(output);
-                at::renameat(&self.0, partial, &self.0, EXE).map_err(Into::into)
+                at::renameat(&self.0, partial, &self.0, name).map_err(Into::into)
             })
             .inspect_err(|_| {
                 let _ = at::unlinkat(&self.0, partial, AtFlags::empty());
@@ -220,7 +220,11 @@ pub fn install(args: &Args) -> Result<Installed, Failure> {
     let to = folder.join(EXE);
     let build = Folder::ensure(&builds.0, Path::new(&name)).at(folder.display())?;
     if !build.contains(EXE, FileType::RegularFile).at(to.display())? {
-        build.copy_exe(input, &format!(".partial.{}", unique_temp_suffix())).at(to.display())?;
+        build.copy_exe(input, &format!(".partial.{}", unique_temp_suffix()), EXE).at(to.display())?;
+    }
+    let priority = exe.with_file_name(crate::priority::PROGRAM);
+    if let Ok(program) = File::open(&priority) {
+        build.copy_exe(program, &format!(".partial.{}", unique_temp_suffix()), crate::priority::PROGRAM).at(priority.display())?;
     }
     let mut checkout = args.checkout();
     if let Some((source, _)) = &mut checkout && args.staged {
@@ -475,10 +479,12 @@ fn installer(mode: &str, channel: Channel, source: &UpdateSource) -> Result<Comm
     Ok(command)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Build {
     pub commit: String,
     pub date: String,
     pub subject: String,
+    pub notes: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -487,9 +493,69 @@ pub struct Offer {
     pub notes: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Releases {
     pub offer: Option<Offer>,
+    pub installed_notes: String,
     pub previous: Vec<Build>,
+}
+
+fn is_commit(id: &str) -> bool {
+    id.len() == 40 && id.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// Combines a commit's subject and body the way `git show --format=%B` does, for places that do
+/// not already show the subject beside the notes.
+fn full_notes(subject: &str, body: &str) -> String {
+    let subject = subject.trim();
+    let body = body.trim();
+    match (subject.is_empty(), body.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => subject.to_owned(),
+        (true, false) => body.to_owned(),
+        (false, false) => format!("{subject}\n\n{body}"),
+    }
+}
+
+/// `install.sh --check --history` prints the newest release ID on its own line, then one NUL-ended
+/// record per build: commit, date, subject and body, split by tabs.
+fn parse_history(text: &str, current: &str) -> Result<Releases, Failure> {
+    let (newest, history) = text.split_once('\n').unwrap_or((text, ""));
+    let newest = newest.trim_end_matches('\r');
+    if !is_commit(newest) {
+        return Err(Failure::Fetch("Invalid signed release ID".into()));
+    }
+    let mut offer = (current != short(newest)).then(|| Offer {
+        commit: short(newest).to_owned(),
+        notes: String::new(),
+    });
+    let mut installed_notes = String::new();
+    let mut previous = Vec::new();
+    for record in history.split('\0') {
+        let mut fields = record.trim_start_matches('\n').splitn(4, '\t');
+        let (Some(commit), Some(date), Some(subject)) = (fields.next(), fields.next(), fields.next()) else {
+            continue;
+        };
+        if !is_commit(commit) {
+            continue;
+        }
+        let body = fields.next().unwrap_or_default().trim();
+        if short(commit) == current {
+            installed_notes = full_notes(subject, body);
+        } else if commit == newest {
+            if let Some(offer) = &mut offer {
+                offer.notes = full_notes(subject, body);
+            }
+        } else {
+            previous.push(Build {
+                commit: commit.to_owned(),
+                date: date.to_owned(),
+                subject: subject.to_owned(),
+                notes: body.to_owned(),
+            });
+        }
+    }
+    Ok(Releases { offer, installed_notes, previous })
 }
 
 pub fn available(channel: Channel, source: &UpdateSource, refresh: bool) -> Result<Releases, Failure> {
@@ -507,37 +573,7 @@ pub fn available(channel: Channel, source: &UpdateSource, refresh: bool) -> Resu
             Failure::Fetch(why)
         });
     }
-    let text = String::from_utf8_lossy(&output.stdout);
-    let (history, notes) = text.split_once('\0').unwrap_or((&text, ""));
-    let mut lines = history.lines();
-    let newest = lines.next().unwrap_or_default();
-    if newest.len() != 40 || !newest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err(Failure::Fetch("Invalid signed release ID".into()));
-    }
-    let previous = lines
-        .filter_map(|line| {
-            let mut fields = line.splitn(3, '\t');
-            let commit = fields.next()?;
-            if commit.len() != 40
-                || !commit.bytes().all(|byte| byte.is_ascii_hexdigit())
-                || short(commit) == current.commit
-            {
-                return None;
-            }
-            Some(Build {
-                commit: commit.to_owned(),
-                date: fields.next()?.to_owned(),
-                subject: fields.next()?.to_owned(),
-            })
-        })
-        .collect();
-    Ok(Releases {
-        offer: (current.commit != short(newest)).then(|| Offer {
-            commit: short(newest).to_owned(),
-            notes: notes.trim().to_owned(),
-        }),
-        previous,
-    })
+    parse_history(&String::from_utf8_lossy(&output.stdout), &current.commit)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -784,12 +820,89 @@ mod tests {
         std::fs::write(&target, b"original").unwrap();
         let partial_link = root.path().join(".partial.symlink");
         std::os::unix::fs::symlink(&target, &partial_link).unwrap();
-        assert!(folder.copy_exe(File::open(&src).unwrap(), ".partial.symlink").is_err(), "must not follow pre-existing symlink");
+        assert!(folder.copy_exe(File::open(&src).unwrap(), ".partial.symlink", EXE).is_err(), "must not follow pre-existing symlink");
         assert_eq!(std::fs::read(&target).unwrap(), b"original");
 
-        folder.copy_exe(File::open(&src).unwrap(), ".partial.fresh").unwrap();
+        folder.copy_exe(File::open(&src).unwrap(), ".partial.fresh", EXE).unwrap();
         let fresh = root.path().join(EXE);
         assert_eq!(std::fs::read(&fresh).unwrap(), b"elf-payload");
         assert_eq!(std::fs::metadata(&fresh).unwrap().permissions().mode() & 0o777, 0o755);
+    }
+
+    const NEWEST: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const INSTALLED: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const OLDER_WITH_NOTES: &str = "cccccccccccccccccccccccccccccccccccccccc";
+    const OLDER_PLAIN: &str = "dddddddddddddddddddddddddddddddddddddddd";
+
+    fn history_record(commit: &str, subject: &str, body: &str) -> String {
+        format!("{commit}\t2026-12-16\t{subject}\t{body}\0")
+    }
+
+    #[test]
+    fn parse_history_extracts_notes_for_offered_installed_and_previous_builds() {
+        let text = format!(
+            "{NEWEST}\n{}{}{}{}",
+            history_record(NEWEST, "# PengVIn 0.3.1", "- Added A.\n- Fixed B.\n"),
+            history_record(INSTALLED, "# PengVIn 0.3.0", "- Mine.\n\n- Tabbed\tline\n"),
+            history_record(OLDER_WITH_NOTES, "# PengVIn 0.2.9", "- Earlier change.\n"),
+            history_record(OLDER_PLAIN, "- Hotfix.", ""),
+        );
+        let releases = parse_history(&text, short(INSTALLED)).expect("parse history");
+        assert_eq!(
+            releases.offer,
+            Some(Offer {
+                commit: short(NEWEST).to_owned(),
+                notes: "# PengVIn 0.3.1\n\n- Added A.\n- Fixed B.".to_owned(),
+            })
+        );
+        assert_eq!(releases.installed_notes, "# PengVIn 0.3.0\n\n- Mine.\n\n- Tabbed\tline");
+        assert_eq!(
+            releases.previous,
+            vec![
+                Build {
+                    commit: OLDER_WITH_NOTES.to_owned(),
+                    date: "2026-12-16".to_owned(),
+                    subject: "# PengVIn 0.2.9".to_owned(),
+                    notes: "- Earlier change.".to_owned(),
+                },
+                Build {
+                    commit: OLDER_PLAIN.to_owned(),
+                    date: "2026-12-16".to_owned(),
+                    subject: "- Hotfix.".to_owned(),
+                    notes: String::new(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_history_handles_up_to_date_single_line_and_unknown_installed_builds() {
+        let up_to_date = format!(
+            "{INSTALLED}\n{}{}",
+            history_record(INSTALLED, "- Keep updates working.", ""),
+            history_record(OLDER_WITH_NOTES, "Old", "- Body.\n"),
+        );
+        let releases = parse_history(&up_to_date, short(INSTALLED)).expect("up to date");
+        assert_eq!(releases.offer, None);
+        assert_eq!(releases.installed_notes, "- Keep updates working.");
+        assert_eq!(releases.previous.len(), 1);
+        assert_eq!(releases.previous[0].notes, "- Body.");
+
+        // Installed build from another channel (absent from this branch's history) leaves installed_notes empty.
+        let other_channel = format!(
+            "{NEWEST}\n{}not-a-hash\t2026-12-16\tBad\tbody\0{}",
+            history_record(NEWEST, "- Hotfix.", ""),
+            history_record(OLDER_PLAIN, "Old", ""),
+        );
+        let releases = parse_history(&other_channel, "ffffffffffff").expect("other channel");
+        assert_eq!(
+            releases.offer,
+            Some(Offer { commit: short(NEWEST).to_owned(), notes: "- Hotfix.".to_owned() })
+        );
+        assert!(releases.installed_notes.is_empty());
+        assert_eq!(releases.previous.len(), 1);
+        assert_eq!(releases.previous[0].commit, OLDER_PLAIN);
+
+        assert!(parse_history("short-hash\n", short(INSTALLED)).is_err());
     }
 }

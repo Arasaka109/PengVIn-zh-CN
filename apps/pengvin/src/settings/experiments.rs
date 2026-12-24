@@ -3,7 +3,7 @@ use pengvin_gpu::settings::{DiscardPoison, DiscardZero, KeptMb};
 use serde::{Deserialize, Serialize};
 
 use super::{Family, RecordingThreads, Settings};
-use crate::run::driver::{AMD, Driver, Gpu};
+use crate::run::driver::{Driver, Gpu};
 
 pengvin_core::section! {
     pub struct Experiments / ExperimentsLayer for diagnostics {
@@ -21,8 +21,8 @@ pengvin_core::section! {
         pub linear_readback: Switch = Switch::Off,
         #[help = "Backs the title's second GPU pool only where it is used, saving about 600 MiB. Auto: on with 17 GiB of video memory or less."]
         pub slot2_demand: Switch = Switch::Auto,
-        #[help = "Caches up to this many MiB of released textures in VRAM to avoid reloading them. 0 disables the cache."]
-        pub kept_mb: KeptMb = KeptMb::default(),
+        #[help = "Limits the released textures kept in free VRAM to this many MiB. Empty sizes it automatically and 0 turns it off."]
+        pub kept_mb: Option<KeptMb> = None,
         #[title = "VRAM for streamed data"]
         #[help = "Uses spare video memory for streamed data even when little system memory is available to the GPU."]
         pub pager_card: Switch = Switch::Auto,
@@ -87,6 +87,8 @@ pub struct Decided {
     pub discard_zero: Option<DiscardZero>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub recording_stock_fallback: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub recording_wide: bool,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -99,6 +101,7 @@ pub struct Launch<'a> {
     pub gpus: &'a [Gpu],
     pub recording_defaulted: bool,
     pub retail_build: bool,
+    pub recording_cores: usize,
 }
 
 impl Decided {
@@ -128,6 +131,13 @@ impl Decided {
                 launch.recording_defaulted
                     && !launch.retail_build
                     && (asked.recording_threads.0 != 5 || !asked.recording_async_compute)
+            }),
+            recording_wide: launch.is_some_and(|launch| {
+                launch.recording_defaulted
+                    && asked.recording_threads.0 == 5
+                    && asked.recording_async_compute
+                    && asked.lighting_first != Switch::On
+                    && launch.recording_cores >= pengvin_game::recording_threads::WIDEST
             }),
         }
     }
@@ -161,6 +171,8 @@ impl Decided {
                     "experiments.recording_async_compute" => entry.value = Some(true.into()),
                     _ => {}
                 }
+            } else if self.recording_wide && entry.key == "experiments.recording_threads" {
+                entry.value = Some((pengvin_game::recording_threads::WIDEST as i64).into());
             }
         }
         entries
@@ -195,15 +207,9 @@ fn effective_discard_zero(launch: &Launch<'_>) -> Option<DiscardZero> {
     {
         return None;
     }
-    let primary_amd = launch
-        .gpus
-        .iter()
-        .filter(|gpu| gpu.vendor == AMD)
-        .filter(|gpu| launch.settings.driver.gpu.is_none_or(|card| {
-            gpu.vendor == card.vendor && gpu.device_id() == Some(card.device)
-        }))
-        .max_by_key(|gpu| (gpu.memory, gpu.boot));
-    primary_amd
+    launch
+        .driver
+        .selected_gpu(launch.settings, launch.gpus)
         .is_some_and(crate::run::driver::rdna3)
         .then_some(DiscardZero::Fill)
 }
@@ -246,6 +252,7 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
+    use crate::run::driver::AMD;
 
     fn card(vendor: u32, device: &str) -> Gpu {
         Gpu {
@@ -282,6 +289,7 @@ mod tests {
                 gpus: &gpus,
                 recording_defaulted: true,
                 retail_build: true,
+                recording_cores: 5,
             });
             assert_eq!(decided.shadow_batch.on, Some(want), "{case}");
         }
@@ -293,6 +301,7 @@ mod tests {
             gpus: &[rtx_4090()],
             recording_defaulted: true,
             retail_build: true,
+            recording_cores: 5,
         });
         assert!(decided.shadow_batch.is_on());
     }
@@ -331,6 +340,14 @@ mod tests {
         let rdna3_igpu = || gpu(AMD, "0x15bf", 1, false);
         let rx_9070_xt = || gpu(AMD, "0x7550", 16, true);
         let rtx_4090 = || gpu(0x10de, "0x2684", 24, true);
+        let slots = tempfile::tempdir().unwrap();
+        let on = |driver: &str, gpu: Gpu| {
+            let sysfs = slots.path().join(driver);
+            std::fs::create_dir(&sysfs).unwrap();
+            std::os::unix::fs::symlink(std::path::Path::new("../drivers").join(driver), sysfs.join("driver")).unwrap();
+            Gpu { sysfs, ..gpu }
+        };
+        let kept_for_a_vm = vec![on("vfio-pci", rx_7900_xt()), on("amdgpu", gpu(AMD, "0x73bf", 16, false))];
 
         let base = Settings::default();
         let cases = [
@@ -338,6 +355,7 @@ mod tests {
             ("RDNA 3 dGPU + RDNA 2 iGPU", &radv, vec![rdna2_igpu(), rx_7900_xt()], DiscardZero::Need, DiscardPoison::None, Some(DiscardZero::Fill)),
             ("RDNA 4 dGPU + RDNA 3 iGPU", &radv, vec![rdna3_igpu(), rx_9070_xt()], DiscardZero::Need, DiscardPoison::None, None),
             ("NVIDIA dGPU + RDNA 3 iGPU", &nvidia, vec![rdna3_igpu(), rtx_4090()], DiscardZero::Need, DiscardPoison::None, None),
+            ("RDNA 3 kept for a virtual machine + RDNA 2", &radv, kept_for_a_vm, DiscardZero::Need, DiscardPoison::None, None),
             ("explicit fill", &radv, vec![rx_7900_xt()], DiscardZero::Fill, DiscardPoison::None, None),
             ("explicit each", &radv, vec![rx_7900_xt()], DiscardZero::Each, DiscardPoison::None, None),
             ("need with poison", &radv, vec![rx_7900_xt()], DiscardZero::Need, DiscardPoison::Skipped, None),
@@ -353,6 +371,7 @@ mod tests {
                 gpus: &gpus,
                 recording_defaulted: true,
                 retail_build: true,
+                recording_cores: 5,
             });
             assert_eq!(decided.discard_zero, want, "{case}");
 
@@ -389,6 +408,7 @@ mod tests {
                 gpus: &rx_6750_xt,
                 recording_defaulted,
                 retail_build,
+                recording_cores: 5,
             });
             assert_eq!(decided.recording_stock_fallback, want_fallback, "{case}: fallback");
 

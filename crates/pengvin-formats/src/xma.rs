@@ -1357,6 +1357,102 @@ pub struct Overlap {
     block_len: [usize; 2],
 }
 
+#[derive(Clone, PartialEq)]
+pub struct Stand {
+    ch: [ChannelStand; 2],
+}
+
+#[derive(Clone, PartialEq)]
+struct ChannelStand {
+    tail: [f32; FRAME_SAMPLES / 2],
+    block_len: usize,
+    quant_step: i32,
+    scale_factor_step: i32,
+    max_scale_factor: i32,
+    saved_scale_factors: [[i32; MAX_BANDS]; 2],
+    scale_factor_idx: usize,
+    scale_factors: usize,
+    table_idx: usize,
+    num_vec_coeffs: usize,
+}
+
+impl Stand {
+    pub fn start(overlap: Option<&Overlap>) -> Self {
+        let mut stand = Self {
+            ch: [Channel::new().stand(), Channel::new().stand()],
+        };
+        if let Some(overlap) = overlap {
+            for (c, ch) in stand.ch.iter_mut().enumerate() {
+                ch.tail = overlap.tail[c];
+                ch.block_len = overlap.block_len[c];
+            }
+        }
+        stand
+    }
+
+    pub fn overlap(&self) -> Overlap {
+        Overlap {
+            tail: [self.ch[0].tail, self.ch[1].tail],
+            block_len: [self.ch[0].block_len, self.ch[1].block_len],
+        }
+    }
+
+    pub fn words(&self, mut each: impl FnMut(u64)) {
+        for ch in &self.ch {
+            for pair in ch.tail.as_chunks::<2>().0 {
+                each(u64::from(pair[0].to_bits()) | u64::from(pair[1].to_bits()) << 32);
+            }
+            for v in [
+                ch.block_len,
+                ch.scale_factor_idx,
+                ch.scale_factors,
+                ch.table_idx,
+                ch.num_vec_coeffs,
+            ] {
+                each(v as u64);
+            }
+            for v in [ch.quant_step, ch.scale_factor_step, ch.max_scale_factor] {
+                each(v as u32 as u64);
+            }
+            for &v in ch.saved_scale_factors.as_flattened() {
+                each(v as u32 as u64);
+            }
+        }
+    }
+}
+
+impl Channel {
+    fn stand(&self) -> ChannelStand {
+        let mut tail = [0.0; FRAME_SAMPLES / 2];
+        tail.copy_from_slice(&self.out[..FRAME_SAMPLES / 2]);
+        ChannelStand {
+            tail,
+            block_len: self.prev_block_len,
+            quant_step: self.quant_step,
+            scale_factor_step: self.scale_factor_step,
+            max_scale_factor: self.max_scale_factor,
+            saved_scale_factors: self.saved_scale_factors,
+            scale_factor_idx: self.scale_factor_idx,
+            scale_factors: self.scale_factors,
+            table_idx: self.table_idx,
+            num_vec_coeffs: self.num_vec_coeffs,
+        }
+    }
+
+    fn take_up(&mut self, stand: &ChannelStand) {
+        self.out[..FRAME_SAMPLES / 2].copy_from_slice(&stand.tail);
+        self.prev_block_len = stand.block_len;
+        self.quant_step = stand.quant_step;
+        self.scale_factor_step = stand.scale_factor_step;
+        self.max_scale_factor = stand.max_scale_factor;
+        self.saved_scale_factors = stand.saved_scale_factors;
+        self.scale_factor_idx = stand.scale_factor_idx;
+        self.scale_factors = stand.scale_factors;
+        self.table_idx = stand.table_idx;
+        self.num_vec_coeffs = stand.num_vec_coeffs;
+    }
+}
+
 #[derive(Clone)]
 pub struct Decoder {
     channels: usize,
@@ -1470,6 +1566,18 @@ impl Decoder {
         for (c, ch) in self.ch.iter_mut().enumerate() {
             ch.out[..FRAME_SAMPLES / 2].copy_from_slice(&overlap.tail[c]);
             ch.prev_block_len = overlap.block_len[c];
+        }
+    }
+
+    pub fn stand(&self) -> Stand {
+        Stand {
+            ch: [self.ch[0].stand(), self.ch[1].stand()],
+        }
+    }
+
+    pub fn take_up(&mut self, stand: &Stand) {
+        for (ch, stand) in self.ch.iter_mut().zip(&stand.ch) {
+            ch.take_up(stand);
         }
     }
 

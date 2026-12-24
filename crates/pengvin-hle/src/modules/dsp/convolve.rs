@@ -2,7 +2,7 @@
 //! No Nyquist bin: recovered from the window overlap. A last `2n`-float block starting `0xfffface1` ends the response.
 //! Scale is the unnormalised FFT: inverse / 2n gives the band gains the title mix expects [inference from band gains].
 
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 pub(super) const END: u32 = 0xffff_ace1;
 
@@ -655,16 +655,63 @@ fn mac_avx2_fma() -> bool {
     false
 }
 
+struct Response {
+    /// Partition spectra as `[tiles][part_count]` tiles (DC in `re[0]`, Nyquist in `im[0]` of
+    /// tile 0).
+    parts: Vec<FreqTile>,
+    nonzero: Vec<bool>,
+}
+
+static RESPONSES: Mutex<Vec<(u128, Weak<Response>)>> = Mutex::new(Vec::new());
+
+impl Response {
+    fn shared(response: &[f32], block: usize, rfft: &Rfft) -> Arc<Self> {
+        let key = response.iter().fold(block as u128 + 1, |h, s| {
+            (h ^ u128::from(s.to_bits())).wrapping_mul(0x0000_0000_0100_0000_0000_0000_0000_013b).rotate_left(41)
+        });
+        let mut kept = RESPONSES.lock().unwrap_or_else(|e| e.into_inner());
+        kept.retain(|(_, held)| held.strong_count() != 0);
+        if let Some(held) = kept.iter().find(|(of, _)| *of == key).and_then(|(_, held)| held.upgrade()) {
+            return held;
+        }
+        let made = Arc::new(Self::new(response, block, rfft));
+        kept.push((key, Arc::downgrade(&made)));
+        made
+    }
+
+    fn new(response: &[f32], block: usize, rfft: &Rfft) -> Self {
+        let part_count = response.len().div_ceil(block);
+        let mut parts = vec![FreqTile::ZERO; block.div_ceil(TILE_BINS) * part_count];
+        let mut nonzero = vec![false; part_count];
+        let zeros = vec![0f32; block];
+        let mut padded = vec![0f32; block];
+        let (mut re, mut im) = (vec![0f32; block], vec![0f32; block]);
+        for (p, samples) in response.chunks(block).enumerate() {
+            if is_all_zero(samples) {
+                continue;
+            }
+            nonzero[p] = true;
+            let samples = if samples.len() == block {
+                samples
+            } else {
+                padded.fill(0.0);
+                padded[..samples.len()].copy_from_slice(samples);
+                &padded
+            };
+            rfft.forward(samples, &zeros, &mut re, &mut im);
+            scatter_tiles(&mut parts, part_count, p, &re, &im);
+        }
+        Self { parts, nonzero }
+    }
+}
+
 pub(super) struct Convolver {
     block: usize,
     rfft: Rfft,
     part_count: usize,
     /// Tiles per spectrum: `block / 32`, at least one.
     tiles: usize,
-    /// Partition spectra as `[tiles][part_count]` tiles (DC in `re[0]`, Nyquist in `im[0]` of
-    /// tile 0).
-    parts: Vec<FreqTile>,
-    parts_nonzero: Vec<bool>,
+    response: Arc<Response>,
     /// The input delay line as `[tiles][slots]` tiles, `slots = max(part_count, 1)`. The newest
     /// spectrum is at `newest`, and the one `k` blocks older at `(newest + k) % slots`.
     inputs: Vec<FreqTile>,
@@ -691,27 +738,7 @@ impl Convolver {
         let rfft = Rfft::new(block);
         let part_count = response.len().div_ceil(block);
         let tiles = block.div_ceil(TILE_BINS);
-        let mut parts = vec![FreqTile::ZERO; tiles * part_count];
-        let mut parts_nonzero = vec![false; part_count];
-        let zeros = vec![0f32; block];
-        let mut padded = vec![0f32; block];
-        let (mut re, mut im) = (vec![0f32; block], vec![0f32; block]);
-
-        for (p, samples) in response.chunks(block).enumerate() {
-            if is_all_zero(samples) {
-                continue;
-            }
-            parts_nonzero[p] = true;
-            let samples = if samples.len() == block {
-                samples
-            } else {
-                padded.fill(0.0);
-                padded[..samples.len()].copy_from_slice(samples);
-                &padded
-            };
-            rfft.forward(samples, &zeros, &mut re, &mut im);
-            scatter_tiles(&mut parts, part_count, p, &re, &im);
-        }
+        let response = Response::shared(response, block, &rfft);
 
         let slots = part_count.max(1);
         Self {
@@ -719,8 +746,7 @@ impl Convolver {
             rfft,
             part_count,
             tiles,
-            parts,
-            parts_nonzero,
+            response,
             inputs: vec![FreqTile::ZERO; tiles * slots],
             inputs_nonzero: vec![false; slots],
             active_inputs: 0,
@@ -728,8 +754,8 @@ impl Convolver {
             previous: vec![0f32; block],
             prev_is_zero: true,
             input_scratch: vec![0f32; block],
-            spec_re: re,
-            spec_im: im,
+            spec_re: vec![0f32; block],
+            spec_im: vec![0f32; block],
             work_re: vec![0f32; block],
             work_im: vec![0f32; block],
             sum_re: vec![0f32; tiles * TILE_BINS],
@@ -802,7 +828,7 @@ impl Convolver {
         self.active_pairs.clear();
         let slots = (self.newest..count).chain(0..self.newest);
         for (late, slot) in slots.enumerate() {
-            if self.parts_nonzero[late] && self.inputs_nonzero[slot] {
+            if self.response.nonzero[late] && self.inputs_nonzero[slot] {
                 self.active_pairs.push((slot, late));
             }
         }
@@ -835,7 +861,7 @@ impl Convolver {
             unsafe {
                 mac_tiles_avx2(
                     &self.inputs,
-                    &self.parts,
+                    &self.response.parts,
                     slots,
                     parts,
                     self.tiles,
@@ -848,7 +874,7 @@ impl Convolver {
         }
         mac_tiles_scalar(
             &self.inputs,
-            &self.parts,
+            &self.response.parts,
             slots,
             parts,
             self.tiles,
@@ -1340,15 +1366,15 @@ mod tests {
         h[block] = 1.0; // only the second partition is nonzero
         let conv = Convolver::new(&h, block, Fft::new(2 * block));
         assert_eq!((conv.tiles, conv.part_count), (2, 3));
-        assert_eq!(conv.parts.len(), 6);
-        assert_eq!(conv.parts_nonzero, [false, true, false]);
-        assert_eq!(conv.parts.as_ptr() as usize % 64, 0);
+        assert_eq!(conv.response.parts.len(), 6);
+        assert_eq!(conv.response.nonzero, [false, true, false]);
+        assert_eq!(conv.response.parts.as_ptr() as usize % 64, 0);
         assert_eq!(conv.inputs.as_ptr() as usize % 64, 0);
         // A delayed impulse's spectrum is nowhere zero: every tile of partition 1 carries it.
         for t in 0..2 {
-            assert!(conv.parts[t * 3 + 1].re.iter().any(|&v| v != 0.0));
-            assert!(conv.parts[t * 3].re.iter().all(|&v| v == 0.0));
-            assert!(conv.parts[t * 3 + 2].re.iter().all(|&v| v == 0.0));
+            assert!(conv.response.parts[t * 3 + 1].re.iter().any(|&v| v != 0.0));
+            assert!(conv.response.parts[t * 3].re.iter().all(|&v| v == 0.0));
+            assert!(conv.response.parts[t * 3 + 2].re.iter().all(|&v| v == 0.0));
         }
     }
 

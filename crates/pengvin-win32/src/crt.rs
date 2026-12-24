@@ -182,14 +182,33 @@ pub(crate) unsafe extern "win64" fn calloc(count: usize, size: usize) -> *mut c_
 }
 
 pub(crate) unsafe extern "win64" fn realloc(ptr: *mut c_void, size: usize) -> *mut c_void {
+    let saved = crate::winmem::take_heap_size(ptr);
     // SAFETY: standard libc allocator call.
-    unsafe { libc::realloc(ptr, size) }
+    let next = unsafe { libc::realloc(ptr, size) };
+    if next.is_null()
+        && size > 0
+        && let Some(old) = saved
+    {
+        crate::winmem::restore_heap_size(ptr, old);
+    }
+    next
 }
 
 pub(crate) unsafe fn resize(ptr: *mut c_void, size: usize, zero_growth: bool) -> *mut c_void {
-    let old = unsafe { libc::malloc_usable_size(ptr) };
+    let saved = crate::winmem::take_heap_size(ptr);
+    let old = if ptr.is_null() {
+        0
+    } else {
+        saved.unwrap_or_else(|| unsafe { libc::malloc_usable_size(ptr) })
+    };
     let next = unsafe { libc::realloc(ptr, size.max(1)) };
-    if zero_growth && !next.is_null() && size > old {
+    if next.is_null() {
+        if let Some(prev) = saved {
+            crate::winmem::restore_heap_size(ptr, prev);
+        }
+        return null_mut();
+    }
+    if zero_growth && size > old {
         unsafe { std::ptr::write_bytes(next.cast::<u8>().add(old), 0, size - old) };
     }
     next
@@ -205,6 +224,7 @@ pub(crate) unsafe extern "win64" fn _recalloc(ptr: *mut c_void, count: usize, si
 
 pub(crate) unsafe extern "win64" fn free(ptr: *mut c_void) {
     if !ptr.is_null() {
+        let _ = crate::winmem::take_heap_size(ptr);
         // SAFETY: caller passes a pointer returned by `malloc`/`calloc`/`realloc`.
         unsafe { libc::free(ptr) };
     }
@@ -426,6 +446,8 @@ pub(crate) unsafe extern "win64" fn strstr(
 }
 
 host_calls! {
+    ldexp(x: c_double, exp: c_int) -> c_double;
+    ldexpf(x: c_float, exp: c_int) -> c_float;
     strncat(dst: *mut c_char, src: *const c_char, n: usize) -> *mut c_char;
 }
 
@@ -981,6 +1003,7 @@ pub(crate) unsafe extern "win64" fn qsort(
     for (i, slot) in indices.iter_mut().enumerate() {
         *slot = i;
     }
+    // It keeps equal items in place, which the title's ranked streaming list relies on once replaced.
     // A merge sort of our own, not `sort_by`: Rust's sort panics on a comparator that is not a total order,
     // which a title's may not be (a float compare meeting a NaN), and the panic would end the process.
     // MSVC's qsort returns some order for any comparator; so does this.
@@ -1103,7 +1126,6 @@ float_pairs! {
     fn copysign, copysignf(x: F, y: F) -> F = x.copysign(y);
     fn hypot, hypotf(x: F, y: F) -> F = x.hypot(y);
     fn fma, fmaf(a: F, b: F, c: F) -> F = a.mul_add(b, c);
-    fn ldexp, ldexpf(x: F, exp: c_int) -> F = x * F::powi(2.0, exp);
     fn _isnan, _isnanf(x: F) -> c_int = c_int::from(x.is_nan());
     fn _finite, _finitef(x: F) -> c_int = c_int::from(x.is_finite());
     fn _dsign, _fdsign(x: F) -> c_int = c_int::from(x.is_sign_negative());
@@ -1724,6 +1746,23 @@ mod tests {
             unsafe { qsort(v.as_mut_ptr().cast(), n, 4, by_value) };
             assert_eq!(v, want, "a total order still sorts (n={n})");
         }
+    }
+
+    #[test]
+    fn a_number_is_scaled_though_the_power_alone_is_out_of_range() {
+        let two = |exp| 2f64.powi(exp);
+        for (x, exp, want) in [
+            (1.0, 3, 8.0),
+            (0.5, 128, two(127)),
+            (two(100), -140, two(-40)),
+            (1.0, -149, two(-149)),
+            (1.0, 128, f64::INFINITY),
+        ] {
+            // SAFETY: by-value arguments.
+            assert_eq!(unsafe { ldexpf(x as f32, exp) }, want as f32, "{x} * 2^{exp}");
+        }
+        // SAFETY: as above.
+        assert_eq!(unsafe { [ldexp(0.5, 1024), ldexp(two(1000), -1100)] }, [two(1023), two(-100)]);
     }
 
     fn w(s: &str) -> Vec<u16> {

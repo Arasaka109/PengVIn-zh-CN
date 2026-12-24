@@ -6,6 +6,7 @@ macro_rules! builtin {
 
 pub mod anti_lag;
 pub mod arena;
+pub(crate) mod card_clock;
 mod commands;
 pub(crate) use commands::Timestamps;
 pub use commands::{Submission, SubmitBatch, Submitted};
@@ -13,6 +14,7 @@ pub mod compose;
 pub mod compute;
 pub mod context;
 pub mod descriptors;
+pub mod generated;
 pub mod dlssg;
 pub mod dlssnr;
 pub mod feed;
@@ -22,10 +24,14 @@ pub mod framegen;
 pub(crate) mod ftz_probe;
 mod graphics;
 pub mod harness;
+#[cfg(test)]
+mod recode_diff_tests;
 pub mod hdr_surface;
 pub mod hdr_settings;
 pub mod host;
 pub mod image;
+pub mod in_order;
+pub mod labels;
 mod layout;
 pub mod memory;
 pub mod ngx;
@@ -38,6 +44,7 @@ pub mod retile;
 pub(crate) mod shown;
 mod smem_shadow;
 pub mod swapchain;
+pub mod tape;
 pub mod texture_heap;
 
 #[cfg(test)]
@@ -75,7 +82,7 @@ pub use swapchain::SwapchainPresenter;
 
 use std::sync::OnceLock;
 
-pub type DeviceObserver = fn(&context::Adapter, u32);
+pub type DeviceObserver = fn(&context::Adapter, String);
 
 pub(super) static OPENED: OnceLock<DeviceObserver> = OnceLock::new();
 

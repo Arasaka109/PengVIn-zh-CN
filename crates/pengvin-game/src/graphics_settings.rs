@@ -377,7 +377,7 @@ macro_rules! graphics {
 graphics! {
     ambient_lighting_quality: Quality = "ambientLightingQuality", FW_GRAPHICS, 8, 0x34, 0x6c36_c3f, [Medium, Medium, Medium, Medium], "Ambient Lighting Quality", "The quality of ambient lighting and ambient occlusion.";
     sun_shadow_quality: Quality = "directionalShadowQuality", FW_GRAPHICS, 11, 0x40, 0x6c36_cce, [Medium, Medium, Medium, Low], "Sun Shadow Quality", "Medium keeps Series X shadows, High extends fine detail farther, and Ultra sharpens it.";
-    global_illumination_quality: Quality = "globalIlluminationQuality", FW_GRAPHICS, 13, 0x48, 0x6c36_d31, [Medium, Medium, Medium, High], "Global Illumination Quality", "The quality of indirect lighting bounced around the world. Ray Tracing set to Off, or to Custom without lighting, turns it off.";
+    global_illumination_quality: Quality = "globalIlluminationQuality", FW_GRAPHICS, 13, 0x48, 0x6c36_d31, [Medium, Medium, Medium, High], "Global Illumination Quality", "The quality of indirect lighting, which turns off with Ray Tracing on Minimal or Custom without lighting, or with Load ray tracing off.";
     hair_quality: Quality = "hairQuality", FW_GRAPHICS, 15, 0x50, 0x6c36_d94, [Medium, High, High, High], "Hair Quality", "The detail of hair rendering on characters.";
     lighting_quality: Quality = "lightingQuality", FW_GRAPHICS, 16, 0x54, 0x6c36_dcb, [Medium, Medium, Medium, Medium], "Lighting Quality", "The quality of direct lighting from light sources.";
     local_shadow_quality: Quality = "localShadowQuality", FW_GRAPHICS, 17, 0x58, 0x6c36_e02, [Low, High, High, Low], "Local Shadow Quality", "The resolution and detail of shadows cast by lamps, headlights and other local lights.";
@@ -440,7 +440,7 @@ graphics! {
     water_tessellation_quality: Quality = "waterTessellationQuality", FW_ADVANCED, 72, 0x12c, 0x6c38_43c, [Low, Low, Low, Low], "Water Tessellation", "The amount of geometric detail added to water surfaces.";
     weapon_max_texture_quality: Quality = "weaponMaxTextureQuality", FW_ADVANCED, 73, 0x130, 0x6c38_473, [Low, Medium, Medium, Medium], "Weapon Texture Quality", "Probably: top texture detail for weapons.";
     world_height_shadow_quality: f32 = "worldHeightShadowQuality", FW_ADVANCED, 74, 0x134, 0x6c38_4aa, [0.0, 0.0, 0.0, 0.0], "World Height Shadows", "The quality of the large scale shadows cast by the height of the world.";
-    vrs_enabled: bool = "vrsEnabled", FW_ADVANCED, 76, 0x139, 0x6c38_502, [Off, Off, Off, Off], "Variable Rate Shading", "Variable rate shading: some passes shade fewer pixels where detail is low.";
+    vrs_enabled: bool = "vrsEnabled", FW_ADVANCED, 76, 0x139, 0x6c38_502, [Off, Off, Off, Off], "Variable Rate Shading", "Shades selected areas at lower pixel rates to reduce GPU load.";
     timecycle_quality: Quality = "timecycleQuality", FW_ADVANCED, 77, 0x13c, 0x6c38_52e, [Low, Medium, Medium, Medium], "Time of Day Quality", "Probably: detail of time-of-day lighting and sky.";
     manual_mip_bias: f32 = "manualMipBias", FW_ADVANCED, 78, 0x140, 0x6c38_565, [-1.5, 0.0, 0.0, 0.0], "Texture Mip Bias", "Negative sharpens textures but can shimmer.";
 }

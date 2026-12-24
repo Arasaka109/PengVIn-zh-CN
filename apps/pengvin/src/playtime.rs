@@ -99,36 +99,6 @@ impl Drop for Counting {
     }
 }
 
-/// "12.4 hours", "35 minutes": Steam's wording.
-pub fn total(seconds: u64) -> String {
-    match seconds {
-        0..60 => "None yet".to_owned(),
-        60..3600 => {
-            let minutes = seconds / 60;
-            format!("{minutes} minute{}", if minutes == 1 { "" } else { "s" })
-        }
-        _ => format!("{:.1} hours", seconds as f64 / 3600.0),
-    }
-}
-
-/// "Today", "Yesterday", or the date `date` writes; `last` and `now` are Unix times, compared as local days.
-pub fn day(last: i64, now: i64, date: impl Fn(i64) -> String) -> String {
-    if last == 0 {
-        return "Never".to_owned();
-    }
-    let local_day = |at: i64| {
-        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-        // SAFETY: localtime_r fills `tm` from a valid time.
-        unsafe { libc::localtime_r(&at, &mut tm) };
-        (at + tm.tm_gmtoff).div_euclid(86_400)
-    };
-    match local_day(now) - local_day(last) {
-        0 => "Today".to_owned(),
-        1 => "Yesterday".to_owned(),
-        _ => date(last),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -154,35 +124,5 @@ mod tests {
         drop(counting);
         assert!(started.elapsed() < Duration::from_secs(2), "drop must not wait for STEP");
         assert!(!path.exists(), "a zero-second run does not fabricate playtime");
-    }
-
-    #[test]
-    fn totals_read_as_steam_writes_them() {
-        let cases = [
-            (0, "None yet"),
-            (59, "None yet"),
-            (60, "1 minute"),
-            (35 * 60, "35 minutes"),
-            (3600, "1.0 hours"),
-            (12 * 3600 + 1440, "12.4 hours"),
-        ];
-        for (seconds, want) in cases {
-            assert_eq!(total(seconds), want, "{seconds}s");
-        }
-    }
-
-    #[test]
-    fn days_read_as_words_near_now() {
-        let now = 1_800_000_000;
-        let date = |_| "a date".to_owned();
-        let cases = [
-            (0, "Never"),
-            (now - 1, "Today"),
-            (now - 86_400, "Yesterday"),
-            (now - 9 * 86_400, "a date"),
-        ];
-        for (last, want) in cases {
-            assert_eq!(day(last, now, date), want, "last={last}");
-        }
     }
 }

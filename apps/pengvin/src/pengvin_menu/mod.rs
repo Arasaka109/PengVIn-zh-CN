@@ -10,6 +10,7 @@ mod graphics;
 pub mod hook;
 pub mod icon;
 pub mod icon_data;
+mod lang;
 pub mod menu;
 pub mod native_extent;
 pub mod page;
@@ -109,11 +110,24 @@ fn booted_upscaler(ups: i32, fsr_active: bool) -> i32 {
 }
 
 fn menu_output(output: Option<Output>, aspect_override: Option<f32>) -> Option<(u32, u32)> {
+    let monitor = match output {
+        Some(Output::Size(..)) => None,
+        _ => pengvin_win32::window::screen_size(),
+    };
+    menu_output_for(output, aspect_override, monitor)
+}
+
+/// Use the same effective size for launch and optimization, including a fixed aspect ratio.
+pub(crate) fn menu_output_for(
+    output: Option<Output>,
+    aspect_override: Option<f32>,
+    monitor: Option<(u32, u32)>,
+) -> Option<(u32, u32)> {
     let (base_w, base_h) = match output {
         Some(Output::Size(w, h)) => (w, h),
-        None if aspect_override.is_none() => return resolution::automatic_output(),
+        _ if aspect_override.is_none() => return resolution::automatic_output_for(monitor?),
         _ => {
-            let (w, h) = pengvin_win32::window::screen_size().unwrap_or((1920, 1080));
+            let (w, h) = monitor.unwrap_or((1920, 1080));
             if resolution::native_tall((w, h)) { (w, h) } else { (w.max(1280), h.max(720)) }
         }
     };
@@ -221,6 +235,31 @@ pub fn install(image_base: usize, mut state: BootAppliedState, output: resolutio
 mod tests {
     use super::*;
     use pengvin_game::resolution::Upscaler as B;
+
+    #[test]
+    fn output_fits_the_selected_aspect_before_upscaling() {
+        use Output::{Monitor, Size};
+        let screen = Some((3840, 2160));
+        for (output, aspect, expected) in [
+            (None, 16.0 / 10.0, (3456, 2160)),
+            (Some(Monitor), 16.0 / 10.0, (3456, 2160)),
+            (Some(Size(1920, 1080)), 21.0 / 9.0, (1920, 824)),
+            (Some(Size(3440, 1440)), 21.0 / 9.0, (3440, 1440)),
+        ] {
+            assert_eq!(
+                menu_output_for(output, Some(aspect), screen),
+                Some(expected),
+                "{output:?}"
+            );
+        }
+        let screen = Some((1366, 768));
+        assert_eq!(
+            menu_output_for(Some(Monitor), None, screen),
+            Some((1280, 720))
+        );
+        assert_eq!(menu_output_for(Some(Size(1366, 768)), None, screen), screen);
+        assert_eq!(menu_output_for(None, None, None), None);
+    }
 
     #[test]
     fn the_backend_a_boot_records_renders_at_the_scale_that_runs() {

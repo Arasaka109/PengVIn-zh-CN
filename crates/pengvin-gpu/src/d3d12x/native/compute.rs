@@ -63,6 +63,10 @@ fn irradiance(t: &Target) -> bool {
     raw(t) && t.f2i_sat && t.log2
 }
 
+fn nvk(t: &Target) -> bool {
+    t.indexed_nvidia() && t.nvk_ir && !t.log2 && !t.turns
+}
+
 pub(super) const GATHER: Kernel = Kernel {
     bytes: 14_848,
     digest: [
@@ -82,7 +86,7 @@ pub(super) const GATHER: Kernel = Kernel {
         cbv(5, 1, 0x240, 3),
     ],
     supports: |o| {
-        if o.target.nvidia_shapes {
+        if o.target.indexed_nvidia() {
             !o.target.log2
         } else {
             irradiance(&o.target)
@@ -99,6 +103,20 @@ pub(super) const TRANSMISSION: Kernel = Kernel {
     ],
     vgprs: 80,
     ..GATHER
+};
+
+pub(super) const GATHER_FAST: Kernel = Kernel {
+    supports: |o| {
+        o.fast_lighting_gather && !o.target.indexed_nvidia() && irradiance(&o.target)
+    },
+    ..GATHER
+};
+
+pub(super) const TRANSMISSION_FAST: Kernel = Kernel {
+    supports: |o| {
+        o.fast_lighting_gather && !o.target.indexed_nvidia() && irradiance(&o.target)
+    },
+    ..TRANSMISSION
 };
 
 pub(super) const TEMPORAL: Kernel = Kernel {
@@ -120,7 +138,14 @@ pub(super) const TEMPORAL: Kernel = Kernel {
         cbv(5, 1, 0x360, 0),
         cbv(5, 1, 0x380, 3),
     ],
-    supports: |o| o.target.nvidia_shapes || (raw(&o.target) && o.target.f2i_sat),
+    supports: |o| o.target.indexed_nvidia() || (raw(&o.target) && o.target.f2i_sat),
+};
+
+pub(super) const TEMPORAL_FAST: Kernel = Kernel {
+    supports: |o| {
+        o.fast_lighting_gather && !o.target.indexed_nvidia() && raw(&o.target) && o.target.f2i_sat
+    },
+    ..TEMPORAL
 };
 
 pub(super) const SKINNING: Kernel = Kernel {
@@ -173,7 +198,102 @@ pub(super) const SHADE_VERIFY: Kernel = Kernel {
         cbv(5, 1, 0x220, 0),
         cbv(5, 1, 0x240, 3),
     ],
-    supports: |o| irradiance(&o.target) && o.target.turns,
+    supports: |o| nvk(&o.target) || irradiance(&o.target) && o.target.turns,
+};
+
+fn probe_rays(o: &ShaderOptions) -> bool {
+    o.target.indexed_nvidia()
+        && o.target.nvk_ir
+        && o.target.ray_nodes == RayNodes::Structures
+        && o.rq_null_tlas_counter == Some(0x1f_fec0_0000)
+        && o.rq_part_off == Some((0x1f_fec0_0040, 2))
+}
+
+fn raw_probe_rays(o: &ShaderOptions) -> bool {
+    irradiance(&o.target)
+        && o.target.turns
+        && o.target.ray_nodes == RayNodes::Structures
+        && o.rq_null_tlas_counter == Some(0x1f_fec0_0000)
+        && o.rq_part_off == Some((0x1f_fec0_0040, 2))
+}
+
+pub(super) const PROBE_SHADOW: Kernel = Kernel {
+    bytes: 5_248,
+    digest: [
+        0x50, 0x34, 0x71, 0x80, 0xda, 0xcb, 0x7d, 0x5e, 0x44, 0xd3, 0xe8, 0x48, 0x0a, 0x1b, 0x75, 0x3a,
+        0x50, 0x2f, 0xfd, 0xb1, 0xe7, 0x7d, 0xc4, 0xba, 0x37, 0xc6, 0x1c, 0x0e, 0x38, 0xd7, 0x0f, 0x00,
+    ],
+    vgprs: 64,
+    sgprs: 12,
+    group: [32, 1, 1],
+    rsrc2: 0x20098,
+    lds: 2048,
+    wave64: false,
+    constants: &[cbv(5, 1, 0xe0, 3)],
+    supports: |o| probe_rays(o) || raw_probe_rays(o),
+};
+
+pub(super) const SCREEN_PROBES: Kernel = Kernel {
+    bytes: 21_056,
+    digest: [
+        0x23, 0xf8, 0x14, 0xe7, 0x2f, 0xad, 0x88, 0xd4, 0x47, 0xa2, 0xad, 0xdb, 0x29, 0x62, 0x51, 0x97,
+        0xf9, 0x2c, 0x12, 0x32, 0x74, 0xb1, 0x9f, 0x86, 0x37, 0x58, 0x4d, 0xf9, 0x61, 0xd1, 0xe2, 0xf9,
+    ],
+    vgprs: 64,
+    sgprs: 8,
+    group: [32, 1, 1],
+    rsrc2: 0x20090,
+    lds: 2048,
+    wave64: false,
+    constants: &[cbv(5, 1, 0x1c0, 3)],
+    supports: |o| probe_rays(o) || raw_probe_rays(o),
+};
+
+pub(super) const SCREEN_PROBES_FAST: Kernel = Kernel {
+    supports: |o| o.fast_lighting_ray_binning && raw_probe_rays(o),
+    ..SCREEN_PROBES
+};
+
+pub(super) const PROBE_GATHER_PRIMARY: Kernel = Kernel {
+    bytes: 39_936,
+    digest: [
+        0xd1, 0x22, 0xc5, 0xe0, 0xdf, 0x6c, 0xc0, 0xcb, 0xf6, 0x1d, 0xad, 0x02, 0x23, 0x74, 0x2a, 0xa7,
+        0xb6, 0xb5, 0xd2, 0x8d, 0x2e, 0xf6, 0xf7, 0x6f, 0x0f, 0x06, 0x08, 0x34, 0x19, 0xfb, 0xac, 0x4e,
+    ],
+    vgprs: 64,
+    sgprs: 12,
+    group: [8, 4, 1],
+    rsrc2: 0x20898,
+    lds: 2048,
+    wave64: false,
+    constants: &[cbv(5, 1, 0x200, 0), cbv(5, 1, 0x220, 3)],
+    supports: probe_rays,
+};
+
+pub(super) const PROBE_GATHER_PRIMARY_FAST: Kernel = Kernel {
+    supports: |o| o.fast_lighting_ray_binning && raw_probe_rays(o),
+    ..PROBE_GATHER_PRIMARY
+};
+
+pub(super) const PROBE_GATHER_CACHE: Kernel = Kernel {
+    bytes: 37_824,
+    digest: [
+        0x30, 0xa0, 0x79, 0x80, 0x62, 0xd5, 0x2d, 0x3b, 0xd5, 0x82, 0xb5, 0x53, 0x4c, 0x87, 0xe2, 0xfc,
+        0x80, 0x96, 0x98, 0x3f, 0x38, 0x8c, 0x9f, 0x53, 0x0d, 0xf9, 0x60, 0xc1, 0xdb, 0x88, 0xe7, 0xda,
+    ],
+    vgprs: 80,
+    sgprs: 12,
+    group: [32, 1, 1],
+    rsrc2: 0x20098,
+    lds: 2048,
+    wave64: false,
+    constants: &[cbv(5, 1, 0x200, 0), cbv(5, 1, 0x220, 3)],
+    supports: probe_rays,
+};
+
+pub(super) const PROBE_GATHER_CACHE_FAST: Kernel = Kernel {
+    supports: |o| o.fast_lighting_ray_binning && raw_probe_rays(o),
+    ..PROBE_GATHER_CACHE
 };
 
 pub(super) const SHADE: Kernel = Kernel {
@@ -198,7 +318,10 @@ pub(super) const SHADE: Kernel = Kernel {
         cbv(5, 1, 0x1e0, 0),
         cbv(5, 1, 0x200, 3),
     ],
-    supports: |o| irradiance(&o.target) && o.target.turns && o.target.wave64 == Wave64::Native,
+    supports: |o| {
+        nvk(&o.target)
+            || irradiance(&o.target) && o.target.turns && o.target.wave64 == Wave64::Native
+    },
 };
 
 pub(super) const RAY_BINNING: Kernel = Kernel {
@@ -227,6 +350,19 @@ pub(super) const RAY_BINNING: Kernel = Kernel {
             && o.rq_null_tlas_counter == Some(COUNTER)
             && o.rq_part_off == Some((COUNTER + 64, 1))
     },
+};
+
+pub(super) const RAY_BINNING_FAST: Kernel = Kernel {
+    supports: |o| {
+        const COUNTER: u64 = (1 << 37) - (20 << 20);
+        o.fast_lighting_ray_binning
+            && irradiance(&o.target)
+            && o.target.turns
+            && o.target.ray_nodes == RayNodes::Structures
+            && o.rq_null_tlas_counter == Some(COUNTER)
+            && o.rq_part_off == Some((COUNTER + 64, 1))
+    },
+    ..RAY_BINNING
 };
 
 pub(super) const CLOUDS: Kernel = Kernel {
@@ -268,7 +404,7 @@ pub(super) const PRIMARY_SHADE: Kernel = Kernel {
         cbv(5, 1, 0x200, 0),
         cbv(5, 1, 0x220, 3),
     ],
-    supports: |o| irradiance(&o.target) && o.target.turns,
+    supports: |o| nvk(&o.target) || irradiance(&o.target) && o.target.turns,
 };
 
 #[cfg(test)]
@@ -507,6 +643,68 @@ mod tests {
                 |o| o.lds_bytes = 0,
             ],
         );
+        let mut sp = skinning();
+        sp.target.ray_nodes = RayNodes::Structures;
+        sp.vgprs = 64;
+        sp.user_sgpr_count = 8;
+        sp.lds_bytes = 2048;
+        sp.compute_rsrc2 = 0x20090;
+        sp.table_cbvs = vec![binding(1, 112, 3)].into();
+        sp.rq_null_tlas_counter = Some(0x1f_fec0_0000);
+        sp.rq_part_off = Some((0x1f_fec0_0040, 2));
+        check(
+            &SCREEN_PROBES,
+            &sp,
+            &[
+                |o| o.target.ray_nodes = RayNodes::Lowered,
+                |o| o.rq_null_tlas_counter = None,
+                |o| o.rq_part_off = Some((0x1f_fec0_0040, 1)),
+                |o| o.lds_bytes = 0,
+            ],
+        );
+        sp.fast_lighting_ray_binning = true;
+        check(
+            &SCREEN_PROBES_FAST,
+            &sp,
+            &[
+                |o| o.fast_lighting_ray_binning = false,
+                |o| o.rq_part_off = None,
+            ],
+        );
+        let mut pgp = skinning();
+        pgp.target.ray_nodes = RayNodes::Structures;
+        pgp.vgprs = 64;
+        pgp.user_sgpr_count = 12;
+        pgp.workgroup_size = [8, 4, 1];
+        pgp.lds_bytes = 2048;
+        pgp.compute_rsrc2 = 0x20898;
+        pgp.table_cbvs = vec![binding(1, 128, 0), binding(1, 136, 3)].into();
+        pgp.rq_null_tlas_counter = Some(0x1f_fec0_0000);
+        pgp.rq_part_off = Some((0x1f_fec0_0040, 2));
+        pgp.fast_lighting_ray_binning = true;
+        check(
+            &PROBE_GATHER_PRIMARY_FAST,
+            &pgp,
+            &[
+                |o| o.fast_lighting_ray_binning = false,
+                |o| o.target.ray_nodes = RayNodes::Lowered,
+                |o| o.rq_null_tlas_counter = None,
+                |o| o.rq_part_off = Some((0x1f_fec0_0040, 1)),
+            ],
+        );
+        let mut pgc = pgp;
+        pgc.vgprs = 80;
+        pgc.workgroup_size = [32, 1, 1];
+        pgc.compute_rsrc2 = 0x20098;
+        check(
+            &PROBE_GATHER_CACHE_FAST,
+            &pgc,
+            &[
+                |o| o.fast_lighting_ray_binning = false,
+                |o| o.target.ray_nodes = RayNodes::Lowered,
+                |o| o.rq_part_off = None,
+            ],
+        );
     }
 
     #[test]
@@ -603,5 +801,17 @@ mod tests {
         assert!(shader.architectures == [Architecture::Rdna2]);
         assert!(shader.uses_raw_desc);
         assert!(shader.automatic);
+
+        for name in ["irradiance_cache_shade_gfx12", "primary_shade_gfx12"] {
+            let shader = SHADERS.iter().find(|s| s.name == name).unwrap();
+            assert!(shader.architectures == [Architecture::Rdna4], "{name}");
+            assert!(shader.uses_raw_desc, "{name}");
+            assert!(shader.automatic, "{name}");
+        }
+        for name in ["vehicle_skin4", "vehicle_nodeform"] {
+            let shader = SHADERS.iter().find(|s| s.name == name).unwrap();
+            assert!(shader.architectures == [Architecture::Rdna4], "{name}");
+            assert!(shader.uses_raw_desc, "{name}");
+        }
     }
 }

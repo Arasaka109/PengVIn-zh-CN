@@ -4,7 +4,7 @@
 use std::alloc::Layout;
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{OnceLock, RwLock, RwLockReadGuard};
 use pengvin_probe::{Mutex, MutexGuard};
 use std::time::Instant;
@@ -15,6 +15,7 @@ use crate::{HleModule, hle_export};
 
 pub mod capture;
 pub mod census;
+mod repeats;
 pub mod rtkit;
 pub mod sink;
 pub mod speakers;
@@ -162,7 +163,10 @@ fn heap_unmap(apu: u32) -> Option<*mut u8> {
 fn heap_ptr(heap: &Heap, apu: u32, len: usize) -> Option<*mut u8> {
     let (&start, &host) = heap.by_apu.range(..=apu).next_back()?;
     let offset = (apu - start) as usize;
-    (offset + len <= heap.blocks[&host].size).then_some((host + offset) as *mut u8)
+    offset
+        .checked_add(len)
+        .is_some_and(|end| end <= heap.blocks[&host].size)
+        .then_some((host + offset) as *mut u8)
 }
 
 fn heap_slice(heap: &Heap, apu: u32, len: usize) -> Option<&[u8]> {
@@ -324,7 +328,8 @@ const OVERLAP_MARK: u32 = 0x5058_4f56;
 const OVERLAP_MARK_BYTES: usize = 16;
 
 struct Voice {
-    decoder: Option<xma::Decoder>,
+    stood: Option<std::sync::Arc<repeats::Stood>>,
+    form: Option<(usize, u32)>,
     /// This enabling, as the context's overlap buffer names it.
     enabling: u64,
     /// What the decoder starts from: the overlap of the context whose stream this one goes on.
@@ -346,7 +351,7 @@ impl Voice {
     fn overlap(&self) -> Option<xma::Overlap> {
         self.last
             .clone()
-            .or_else(|| self.decoder.as_ref().map(xma::Decoder::overlap))
+            .or_else(|| self.stood.as_ref().map(|stood| stood.overlap()))
             .or_else(|| self.carried.clone())
     }
 }
@@ -457,7 +462,8 @@ impl Xma {
             mark[8..].copy_from_slice(&enabling.to_le_bytes());
         }
         *slot = Some(Voice {
-            decoder: None,
+            stood: None,
+            form: None,
             enabling,
             carried,
             last: None,
@@ -578,7 +584,7 @@ fn pump_step(
     }
     let ahead = context.field(1, 31, 1) == 0;
     let ready = voice.pcm.len() - voice.consumed;
-    if ahead && (voice.decoder.is_none() || ready >= target || context.field(0, 20, 2) == 0) {
+    if ahead && (voice.stood.is_none() || ready >= target || context.field(0, 20, 2) == 0) {
         return false;
     }
     if voice.consumed >= target || ready == 0 {
@@ -614,8 +620,13 @@ fn refill(context: Context, voice: &mut Voice, heap: &mut Heap) -> bool {
     while voice.pcm.len() - voice.consumed >= SAMPLES_PER_BLOCK && context.field(1, 31, 1) == 1 {
         // The write block is the title's: taken modulo the ring before the first write.
         let write = context.field(0, 27, 5) % size;
-        let address = context.get(7) as usize + write as usize * BLOCK_BYTES;
-        let Some(out) = heap_bytes(heap, address as u32, BLOCK_BYTES) else {
+        let Some(address) = context
+            .get(7)
+            .checked_add(write.saturating_mul(BLOCK_BYTES as u32))
+        else {
+            return false;
+        };
+        let Some(out) = heap_bytes(heap, address, BLOCK_BYTES) else {
             return false;
         };
         let pending = &voice.pcm[voice.consumed..];
@@ -643,10 +654,7 @@ fn decode(context: Context, voice: &mut Voice, frame_buf: &mut Vec<u8>) -> bool 
     let valid = context.field(0, 20, 2);
     if valid & (1 << current) == 0 {
         if valid & (1 << (1 - current)) == 0 {
-            if let Some(decoder) = &mut voice.decoder {
-                voice.last = Some(decoder.overlap());
-                decoder.flush(&mut voice.pcm);
-            }
+            repeats::flush(voice);
             voice.ended = true;
             context.set_field(2, 26, 5, INPUT_INVALID);
             context.set_field(2, 31, 1, 1);
@@ -674,17 +682,8 @@ fn decode(context: Context, voice: &mut Voice, frame_buf: &mut Vec<u8>) -> bool 
         return true;
     };
     drop(heap);
-    let carried = &mut voice.carried;
-    let decoder = voice.decoder.get_or_insert_with(|| {
-        let mut decoder = xma::Decoder::new(channels, context.rate() as u32);
-        if let Some(overlap) = carried.take() {
-            decoder.continue_from(&overlap);
-        }
-        decoder
-    });
-    let pcm = &mut voice.pcm;
-    let start = pcm.len();
-    if let Err(e) = decoder.decode(frame_buf, frame.bits, pcm) {
+    let start = voice.pcm.len();
+    if let Err(e) = repeats::frame(voice, channels, context.rate() as u32, frame_buf, frame.bits) {
         tracing::debug!(
             at,
             bits = frame.bits,
@@ -693,6 +692,7 @@ fn decode(context: Context, voice: &mut Voice, frame_buf: &mut Vec<u8>) -> bool 
             "XMA frame did not decode"
         );
     }
+    let pcm = &mut voice.pcm;
     let mut next = frame.next.unwrap_or(0);
     let loops = context.field(0, 12, 8);
     let loop_end = context.field(4, 0, 26) as usize;
@@ -928,11 +928,22 @@ extern "win64" fn submit(
         done[12..].copy_from_slice(&state.frame().to_le_bytes());
         state.post(COMMAND_COMPLETED, &done);
     }
-    if notification != 0
-        && let Some(word) = heap_unmap(notification)
-    {
-        // SAFETY: a u32 in a heap block, which the title reads as volatile.
-        unsafe { word.cast::<u32>().write_volatile(1) };
+    if notification != 0 {
+        // Hold `heap_read()` across the write so concurrent `ApuFree` cannot deallocate
+        // the backing block mid-write, validate full 4-byte bounds, and write bytewise so
+        // unaligned notification addresses do not trigger UB.
+        let heap = heap_read();
+        if let Some(word) = heap_ptr(&heap, notification, std::mem::size_of::<u32>()) {
+            let bytes = 1u32.to_le_bytes();
+            let dst = word.cast::<AtomicU8>();
+            // SAFETY: `heap` pins at least 4 live bytes at `word`; `AtomicU8` has alignment 1.
+            unsafe {
+                (*dst.add(1)).store(bytes[1], Ordering::Relaxed);
+                (*dst.add(2)).store(bytes[2], Ordering::Relaxed);
+                (*dst.add(3)).store(bytes[3], Ordering::Relaxed);
+                (*dst.add(0)).store(bytes[0], Ordering::Release);
+            }
+        }
     }
     S_OK
 }
@@ -1278,7 +1289,8 @@ mod tests {
         context.set(4, second);
         context.set(5, input_apu);
         let mut voice = Voice {
-            decoder: None,
+            stood: None,
+            form: None,
             enabling: 0,
             carried: None,
             last: None,
@@ -1347,5 +1359,44 @@ mod tests {
         assert_eq!((m.message_count)(acp), 1, "disconnected");
         (m.release)(acp);
         assert_eq!(AcpHalReleaseShapeContexts(), S_OK);
+    }
+
+    #[test]
+    fn submit_notification_checks_4byte_bounds_and_handles_unaligned_writes() {
+        let _serial = lock(&CONTEXT_TESTS);
+        let (mut ptr, mut apu) = (std::ptr::null_mut(), 0u32);
+        assert_eq!(ApuAlloc(&mut ptr, &mut apu, 8, 16, 0), S_OK);
+
+        let mut acp = std::ptr::null_mut();
+        assert_eq!(AcpHalCreate(&mut acp), S_OK);
+        let m = unsafe { (*acp).vtable };
+        assert_eq!((m.connect)(acp, 0x1000, 0x1000), S_OK);
+        let dummy = 0u32;
+
+        // Notification at offset 6 (only 2 bytes left) must NOT write out of bounds.
+        assert_eq!(
+            (m.submit)(acp, 99, 0, u32::MAX, (&raw const dummy).cast(), apu + 6),
+            S_OK
+        );
+        // SAFETY: 8 allocated bytes at `ptr`.
+        let buf = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), 8) };
+        assert_eq!(buf, &[0u8; 8], "OOB notification write must be rejected");
+
+        // Unaligned in-bounds notification (offset 2, 4 bytes) writes LE 1 safely.
+        assert_eq!(
+            (m.submit)(acp, 99, 0, u32::MAX, (&raw const dummy).cast(), apu + 2),
+            S_OK
+        );
+        assert_eq!(&buf[2..6], &1u32.to_le_bytes());
+
+        // Aligned in-bounds notification (offset 0, 4 bytes) writes LE 1 safely.
+        assert_eq!(
+            (m.submit)(acp, 99, 0, u32::MAX, (&raw const dummy).cast(), apu),
+            S_OK
+        );
+        assert_eq!(&buf[0..4], &1u32.to_le_bytes());
+
+        ApuFree(ptr);
+        (m.release)(acp);
     }
 }

@@ -25,6 +25,7 @@
 //! when that is not enough it goes past the cap, counted, rather than be refused.
 
 use super::{BTreeMap, Host, PAGE, StreamPagerOwner};
+use crate::title::assets;
 use std::ops::Range;
 use std::time::Instant;
 use pengvin_game::pager::Kind;
@@ -37,8 +38,15 @@ pub(crate) const GRAIN: usize = 2 << 20;
 
 pub(crate) trait Views {
     fn pool(&mut self, len: usize) -> Option<u32>;
+    fn shared_streaming_pool(&mut self, _len: usize) -> Option<u32> {
+        None
+    }
     /// Shows bytes `[offset, offset + len)` of `pool` at `at`.
     fn show(&mut self, pool: u32, offset: usize, at: usize, len: usize) -> bool;
+    fn show_later(&mut self, pool: u32, offset: usize, at: usize, len: usize) -> bool {
+        self.show(pool, offset, at, len)
+    }
+    fn card_needs(&mut self, _at: usize, _len: usize) {}
     fn hide(&mut self, at: usize, len: usize) -> bool;
     fn discard(&mut self, pool: u32);
     /// The title let `[at, at + len)` of a view go, though it stays shown: what was made from
@@ -223,6 +231,10 @@ pub(crate) fn stock_counts() -> ([usize; 2], [u64; 2]) {
 }
 
 impl Views for UnifiedMemory {
+    fn shared_streaming_pool(&mut self, len: usize) -> Option<u32> {
+        um::shared_streaming_pool(len as u64)
+    }
+
     fn pool(&mut self, len: usize) -> Option<u32> {
         if let Some(slot) = stock_slot(len)
             && let Some(id) = STOCK.lock().unwrap_or_else(|e| e.into_inner())[slot].pop()
@@ -239,6 +251,14 @@ impl Views for UnifiedMemory {
     /// copies were applied by our queue and not on the title's thread under its pager lock.
     fn show(&mut self, pool: u32, offset: usize, at: usize, len: usize) -> bool {
         um::defer_in_order(|| um::show_pages(pool, offset as u64, len, at))
+    }
+
+    fn show_later(&mut self, pool: u32, offset: usize, at: usize, len: usize) -> bool {
+        um::show_pages_later(pool, offset as u64, len, at)
+    }
+
+    fn card_needs(&mut self, at: usize, len: usize) {
+        um::card_needs(at, len);
     }
 
     fn hide(&mut self, at: usize, len: usize) -> bool {
@@ -314,6 +334,7 @@ struct PagePool {
 #[derive(Clone, Copy, Debug)]
 struct Block {
     pool: u32,
+    shared_streaming: bool,
     /// 64 KiB pages of live extents in it.
     live: u32,
     /// When it last became unused, by the backing's own clock.
@@ -564,9 +585,16 @@ impl<V: Views> ProviderBacking<V> {
         }
     }
 
-    fn show_both(&mut self, pool: u32, offset: usize, at: usize, len: usize) -> Result<(), bool> {
+    fn show_both(&mut self, pool: u32, offset: usize, at: usize, len: usize, later: bool) -> Result<(), bool> {
         let twin = self.twin(at);
-        let shown_cpu = self.show(pool, offset, at, len);
+        let shown_cpu = if later && twin != at {
+            self.counts.calls += 1;
+            let shown = self.views.show_later(pool, offset, at, len);
+            self.counts.refused_shows += u64::from(!shown);
+            shown
+        } else {
+            self.show(pool, offset, at, len)
+        };
         let tried_twin = shown_cpu && twin != at;
         if shown_cpu && (!tried_twin || self.show(pool, offset, twin, len)) {
             return Ok(());
@@ -604,7 +632,8 @@ impl<V: Views> ProviderBacking<V> {
     fn make(&mut self, index: usize, kind: Kind) -> bool {
         let len = self.block_range(index).len();
         self.counts.calls += 1;
-        let Some(pool) = self.views.pool(len) else {
+        let shared = self.wants_vram(kind).then(|| self.views.shared_streaming_pool(len)).flatten();
+        let Some(pool) = shared.or_else(|| self.views.pool(len)) else {
             self.counts.refused_pools += 1;
             return false;
         };
@@ -614,6 +643,7 @@ impl<V: Views> ProviderBacking<V> {
             index,
             Block {
                 pool,
+                shared_streaming: shared.is_some(),
                 live: 0,
                 idle_since: self.clock,
                 kind,
@@ -654,6 +684,9 @@ impl<V: Views> ProviderBacking<V> {
     /// block whose bind the driver refused is stuck: the redirect may still land at a later flush
     /// of the card's binds, so what the card reads there is not known.
     fn bind_block(&mut self, index: usize) -> bool {
+        if self.blocks[&index].shared_streaming {
+            return true;
+        }
         use pengvin_gpu::pager_vram::Bind;
         let range = self.block_range(index);
         let paused = self.bind_refused.is_some_and(|at| at.elapsed() < VRAM_BIND_PAUSE);
@@ -793,8 +826,18 @@ impl<V: Views> ProviderBacking<V> {
                 );
                 return false;
             }
+            if block.shared_streaming && !want {
+                if !self.trim(Victim::Block(index, block.idle_since)) {
+                    return false;
+                }
+                continue;
+            }
             if block.vram && !want && !self.unbind_block(index) {
                 return false;
+            }
+            if !want && self.wants_vram(block.kind) {
+                let range = self.block_range(index);
+                self.views.card_needs(range.start, range.len());
             }
             self.blocks.get_mut(&index).unwrap().kind = kind;
         }
@@ -824,6 +867,7 @@ impl<V: Views> ProviderBacking<V> {
     fn show_part(&mut self, index: usize, from: usize, to: usize) -> bool {
         let start = self.block_range(index).start;
         let pool = self.blocks[&index].pool;
+        let later = self.wants_vram(self.blocks[&index].kind);
         for (first, pages) in self.runs(index, from, to, false) {
             let at = start + first as usize * PAGE;
             let len = pages as usize * PAGE;
@@ -841,7 +885,7 @@ impl<V: Views> ProviderBacking<V> {
                     return false;
                 }
             }
-            if self.show_both(pool, first as usize * PAGE, at, len).is_err() {
+            if self.show_both(pool, first as usize * PAGE, at, len, later).is_err() {
                 return false;
             }
             let bits = if pages == 32 {
@@ -1111,7 +1155,7 @@ impl<V: Views> ProviderBacking<V> {
             return false;
         };
         self.counts.made += 1;
-        if let Err(hidden) = self.show_both(pool, 0, at, PAGE) {
+        if let Err(hidden) = self.show_both(pool, 0, at, PAGE, false) {
             if hidden {
                 self.discard(pool);
             }
@@ -1364,7 +1408,6 @@ impl<V: Views> ProviderBacking<V> {
     /// Gives back `victim` if it is still idle since the same time: hidden at both windows, its
     /// pool freed, all under the caller's hold ([`Self::detach`], [`retire`], [`Self::reattach`]
     /// in one). True when it went.
-    #[cfg(test)]
     pub(crate) fn trim(&mut self, victim: Victim) -> bool {
         let Some(detached) = self.detach(victim) else {
             return false;
@@ -1697,6 +1740,7 @@ impl StreamPagerOwner<ProviderBacking> {
             }
             return Err(Refusal::Registration);
         }
+        assets::open(cpu);
         Ok(owner)
     }
 }
@@ -1774,7 +1818,9 @@ impl<V: Views> Host for ProviderBacking<V> {
                 .any(|index| self.blocks.get(&index).is_some_and(|block| block.stuck))
     }
 
-    fn released(&mut self, _: usize, _: usize) {}
+    fn released(&mut self, at: usize, len: usize) {
+        assets::released(at, len);
+    }
 
     fn unmapped(&mut self, _: usize, _: usize) {}
 }

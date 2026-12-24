@@ -27,6 +27,9 @@ mod openxbl;
 mod pengvin_menu;
 mod playtime;
 mod policy;
+#[cfg(feature = "launcher")]
+mod priority;
+#[cfg(feature = "profiling")]
 mod profiling;
 mod replay;
 mod revision;
@@ -89,6 +92,8 @@ Exit codes: the title's own; 2 config, 10 a tool failed, 11 driver, 13 game file
 Exit codes: 2 config, 10 a tool failed, 12 something to install first, 14 another setup holds the lock, 20 fetch, 30 the Mesa checkout, 40 build."
     )]
     Setup(setup::Args),
+    /// Switch the NVIDIA card between Nouveau, for NVK, and NVIDIA's driver without a reboot.
+    Driver(run::nouveau::Args),
     /// Open the launcher: play, the settings of each profile, the logs, setup and updates in a window.
     #[cfg(feature = "launcher")]
     Gui(gui::Args),
@@ -102,6 +107,7 @@ Exit codes: 10 a tool failed, 12 missing requirement, 14 another update holds th
     #[cfg(feature = "launcher")]
     Update,
     /// What a run recorded with --profiling: with no command, the recordings there are.
+    #[cfg(feature = "profiling")]
     Profiling(profiling::Cli),
     #[command(about = "Read a .pvlight capture, or list local captures.")]
     Light(light::Cli),
@@ -297,7 +303,10 @@ fn route_ended(end: &pengvin_runtime::route::End) {
         channel.send(&match end {
             #[cfg(feature = "frame-work")]
             End::Done if capture.is_err() => run::channel::Message::RouteLost { why: capture.unwrap_err() },
-            End::Done => run::channel::Message::RouteDone,
+            End::Done => match pengvin_gpu::external::rr::shortfall() {
+                Some(why) => run::channel::Message::RouteLost { why },
+                None => run::channel::Message::RouteDone,
+            },
             End::Lost(why) => run::channel::Message::RouteLost { why: why.clone() },
         });
     }
@@ -349,6 +358,7 @@ fn dispatch(command: Command) -> Result<ExitCode> {
         }
         Command::Benchmark(cli) => return benchmark::cli::run(cli),
         Command::Setup(args) => return Ok(setup::run(args)),
+        Command::Driver(args) => return Ok(run::nouveau::switch(args)),
         #[cfg(feature = "launcher")]
         Command::Gui(args) => return Ok(gui::run(args)),
         #[cfg(feature = "launcher")]
@@ -397,6 +407,7 @@ fn dispatch(command: Command) -> Result<ExitCode> {
                 });
             return Ok(installed(updated));
         }
+        #[cfg(feature = "profiling")]
         Command::Profiling(cli) => return profiling::run(cli),
         Command::Light(cli) => light::read(cli)?,
         Command::Shaders { config, command } => {
@@ -516,6 +527,7 @@ fn dispatch(command: Command) -> Result<ExitCode> {
                     tracing::warn!(%error, "in-game benchmarking unavailable");
                 }
             }
+            #[cfg(feature = "profiling")]
             if let Some(fd) = handoff.probes {
                 profiling::attach(fd)?;
             }
@@ -525,6 +537,7 @@ fn dispatch(command: Command) -> Result<ExitCode> {
             }
             pengvin_gpu::splash::set_commit(revision::SHORT.to_owned());
             // The title started straight away, without the launcher, also turns the Christmas theme on on December 25.
+            #[cfg(feature = "launcher")]
             pengvin_gpu::splash::set_christmas(gui::preferences::Preferences::load().is_ok_and(|mut preferences| {
                 if let Err(failure) = preferences.christmas_day(gui::local_date()) {
                     tracing::warn!(why = %failure.message(), "christmas theme not saved");

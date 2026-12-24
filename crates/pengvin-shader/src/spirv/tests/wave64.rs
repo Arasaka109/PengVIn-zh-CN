@@ -2,8 +2,9 @@ use std::collections::HashMap;
 
 use crate::harness::asm::{Arg, Mods, assemble};
 
-use super::super::{ShaderOptions, ShaderStage, Target, Wave64, translate_gfx10_to_spirv};
-use super::{Item, address, asm, checked, console_lanes, global_store, link, s_mov, simt, simt_lanes, sop1, sop2, sopc, sopp, store_by_lane, v_mov, vop1, vop2, vopc, words_to_bytes};
+use super::super::ops::OP_SWITCH;
+use super::super::{Descriptors, ShaderOptions, ShaderStage, Target, Wave64, translate_gfx10_to_spirv};
+use super::{Item, address, asm, checked, console_lanes, count_op, global_store, link, s_mov, simt, simt_lanes, sop1, sop2, sopc, sopp, store_by_lane, v_mov, vop1, vop2, vopc, words_to_bytes};
 
 const S_ENDPGM: u32 = 0xBF81_0000;
 const OUT: u64 = 0x2000_0000;
@@ -1711,12 +1712,9 @@ fn nvidia_mbcnt_full_mask_collapses_and_matches_interpreter() {
     }
 }
 
-#[test]
-fn nvidia_compute_early_return_structures_without_state_machine() {
-    // Arrange: chain of 6 diamonds whose arms can early-exit to a shared trailing `s_endpgm`,
-    // blowing `cfg.plan()`'s duplication budget into `StateMachine` while `plan_with_returns()`
-    // structures linearly.
-
+/// A chain of 8 diamonds whose arms can early-exit to a shared trailing `s_endpgm`, blowing
+/// `cfg.plan()`'s duplication budget into `StateMachine` while `plan_with_returns()` structures it.
+fn early_exit_diamonds() -> Vec<u8> {
     let mut words: Vec<u32> = Vec::new();
     words.extend(asm("s_mov_b32", Some(Arg::S(2)), &[Arg::Code(128)]));
     words.extend(s_mov(1, 5));
@@ -1749,8 +1747,25 @@ fn nvidia_compute_early_return_structures_without_state_machine() {
         let rel = ((end as isize - (from as isize + 1)) as i16 as u16) as u32;
         words[from] = 0xBF85_0000 | rel; // s_cbranch_scc1 -> shared s_endpgm
     }
-    let code = words_to_bytes(&words);
+    words_to_bytes(&words)
+}
+
+#[test]
+fn nvidia_compute_early_return_structures_without_state_machine() {
     let opts = ShaderOptions { vgprs: 16, user_sgpr_count: 4, target: Target { nvidia_shapes: true, ..paired_target() }, ..super::single_wave32() };
     // s0 == 0 takes the else arm (+2) in all 8 diamonds -> s2 == 16.
-    assert_eq!(simt_lanes(&checked(&code, &opts).words, 32, OUT), vec![16; 32]);
+    assert_eq!(simt_lanes(&checked(&early_exit_diamonds(), &opts).words, 32, OUT), vec![16; 32]);
+}
+
+#[test]
+fn nvk_pixel_early_returns_structure_without_state_machine() {
+    // Arrange
+    let target = Target { nvk_ir: true, compute_ssa: true, descriptors: Descriptors::Indexed, ..paired_target() };
+    let opts = ShaderOptions { stage: ShaderStage::Pixel, vgprs: 16, user_sgpr_count: 4, target, ..ShaderOptions::default() };
+
+    // Act
+    let words = checked(&early_exit_diamonds(), &opts).words;
+
+    // Assert: NVK keeps a state machine's dispatch loop, and spills everything it carries.
+    assert_eq!(count_op(&words, OP_SWITCH), 0);
 }

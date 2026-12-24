@@ -2,8 +2,10 @@
 
 use std::collections::HashMap;
 use std::ffi::{CString, c_void};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
-use std::sync::{LazyLock, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use std::ops::Range;
 
@@ -11,8 +13,8 @@ use pengvin_linux::mem::{self, Access, Owner, PAGE, Place, Refused, State, Table
 
 use crate::fail;
 use crate::winerror::{
-    ERROR_BAD_LENGTH, ERROR_FILE_NOT_FOUND, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER,
-    ERROR_NOACCESS, ERROR_NOT_ENOUGH_MEMORY,
+    ERROR_ACCESS_DENIED, ERROR_BAD_LENGTH, ERROR_FILE_NOT_FOUND, ERROR_INVALID_HANDLE,
+    ERROR_INVALID_PARAMETER, ERROR_NOACCESS, ERROR_NOT_ENOUGH_MEMORY,
 };
 use crate::watch;
 
@@ -519,36 +521,37 @@ unsafe fn alloc2(
     (base - base % PAGE) as *mut c_void
 }
 
-// SAFETY: every field is accessed only under the FILE_MAPPINGS mutex.
-unsafe impl Send for FileMapping {}
-
 struct FileMapping {
-    ptr: *mut u8,
+    fd: OwnedFd,
     len: usize,
-    fd: i32,
-    views: Vec<(usize, usize)>,
+    max_prot: i32,
+    copy_on_write: bool,
 }
 
-static FILE_MAPPINGS: LazyLock<Mutex<HashMap<usize, Box<FileMapping>>>> =
+static MAPPED_VIEWS: LazyLock<Mutex<HashMap<usize, usize>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-fn mapping_protect(protect: PAGE_PROTECTION_FLAGS) -> Option<i32> {
+fn mapping_protect(protect: PAGE_PROTECTION_FLAGS) -> Option<(i32, bool)> {
     // Equality chain (not a match): PAGE_* constants overlap as bit
     // patterns, which made later match arms unreachable. First match wins,
     // in the same order as before.
     let protect = protect & 0xFF;
     if protect == PAGE_NOACCESS {
-        Some(libc::PROT_NONE)
+        Some((libc::PROT_NONE, false))
     } else if protect == PAGE_READONLY {
-        Some(libc::PROT_READ)
-    } else if protect == PAGE_READWRITE || protect == PAGE_WRITECOPY {
-        Some(libc::PROT_READ | libc::PROT_WRITE)
+        Some((libc::PROT_READ, false))
+    } else if protect == PAGE_READWRITE {
+        Some((libc::PROT_READ | libc::PROT_WRITE, false))
+    } else if protect == PAGE_WRITECOPY {
+        Some((libc::PROT_READ | libc::PROT_WRITE, true))
     } else if protect == PAGE_EXECUTE {
-        Some(libc::PROT_EXEC)
+        Some((libc::PROT_EXEC, false))
     } else if protect == PAGE_EXECUTE_READ {
-        Some(libc::PROT_READ | libc::PROT_EXEC)
-    } else if protect == PAGE_EXECUTE_READWRITE || protect == PAGE_EXECUTE_WRITECOPY {
-        Some(libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC)
+        Some((libc::PROT_READ | libc::PROT_EXEC, false))
+    } else if protect == PAGE_EXECUTE_READWRITE {
+        Some((libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC, false))
+    } else if protect == PAGE_EXECUTE_WRITECOPY {
+        Some((libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC, true))
     } else {
         None
     }
@@ -557,8 +560,8 @@ fn mapping_protect(protect: PAGE_PROTECTION_FLAGS) -> Option<i32> {
 /// # Safety
 ///
 /// `file` is null/`INVALID_HANDLE_VALUE` (anonymous) or a file handle from
-/// the fs slice. The returned handle outlives its views; closing it is not
-/// tracked (mappings are reclaimed at process exit).
+/// the fs slice. The returned handle is closed with [`crate::sync::CloseHandle`];
+/// views mapped from it remain valid until [`UnmapViewOfFile`].
 pub unsafe extern "win64" fn CreateFileMappingW(
     file: *mut c_void,
     _attrs: *const c_void,
@@ -567,7 +570,7 @@ pub unsafe extern "win64" fn CreateFileMappingW(
     max_lo: u32,
     _name: *const u16,
 ) -> *mut c_void {
-    let Some(prot) = mapping_protect(protect) else {
+    let Some((max_prot, copy_on_write)) = mapping_protect(protect) else {
         return fail(ERROR_INVALID_PARAMETER, std::ptr::null_mut());
     };
     let size = ((u64::from(max_hi)) << 32) | u64::from(max_lo);
@@ -575,63 +578,95 @@ pub unsafe extern "win64" fn CreateFileMappingW(
         if size == 0 {
             return fail(ERROR_INVALID_PARAMETER, std::ptr::null_mut());
         }
-        (-1, size as usize)
+        let Ok(len) = usize::try_from(size) else {
+            return fail(ERROR_NOT_ENOUGH_MEMORY, std::ptr::null_mut());
+        };
+        let Ok(off_len) = libc::off_t::try_from(len) else {
+            return fail(ERROR_NOT_ENOUGH_MEMORY, std::ptr::null_mut());
+        };
+        // SAFETY: valid static NUL-terminated name and MFD_CLOEXEC flag.
+        let raw_fd =
+            unsafe { libc::memfd_create(c"pengvin-file-mapping".as_ptr(), libc::MFD_CLOEXEC) };
+        if raw_fd < 0 {
+            return fail(ERROR_NOT_ENOUGH_MEMORY, std::ptr::null_mut());
+        }
+        // SAFETY: `raw_fd` is a newly created owned descriptor.
+        let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+        // SAFETY: sizing the anonymous memfd backing store.
+        if unsafe { libc::ftruncate(fd.as_raw_fd(), off_len) } < 0 {
+            return fail(ERROR_NOT_ENOUGH_MEMORY, std::ptr::null_mut());
+        }
+        (fd, len)
     } else {
-        let Some(path) = crate::fs::handle_path(file) else {
-            return fail(ERROR_INVALID_HANDLE, std::ptr::null_mut());
+        // `PAGE_WRITECOPY` / `PAGE_EXECUTE_WRITECOPY` views map `MAP_PRIVATE`, so the
+        // backing file must be opened read-only and never truncated or mutated.
+        let writable_file = !copy_on_write && (max_prot & libc::PROT_WRITE != 0);
+        let path = match crate::fs::handle_path(file, writable_file) {
+            Ok(path) => path,
+            Err(code) => return fail(code, std::ptr::null_mut()),
         };
         let Ok(cpath) = CString::new(path.as_os_str().as_bytes()) else {
             return fail(ERROR_INVALID_PARAMETER, std::ptr::null_mut());
         };
-        let writable = prot & libc::PROT_WRITE != 0;
+        let open_flags =
+            (if writable_file { libc::O_RDWR } else { libc::O_RDONLY }) | libc::O_CLOEXEC;
         // SAFETY: `cpath` is a valid C string for the call.
-        let fd = unsafe { libc::open(cpath.as_ptr(), if writable { libc::O_RDWR } else { libc::O_RDONLY }) };
-        if fd < 0 {
-            return fail(ERROR_FILE_NOT_FOUND, std::ptr::null_mut());
+        let raw_fd = unsafe { libc::open(cpath.as_ptr(), open_flags) };
+        if raw_fd < 0 {
+            // SAFETY: `__errno_location` returns the calling thread's errno slot.
+            let err = unsafe { *libc::__errno_location() };
+            let win_err = if matches!(err, libc::EACCES | libc::EPERM | libc::EROFS) {
+                ERROR_ACCESS_DENIED
+            } else {
+                ERROR_FILE_NOT_FOUND
+            };
+            return fail(win_err, std::ptr::null_mut());
         }
+        // SAFETY: `raw_fd` is a newly opened owned descriptor.
+        let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
         // SAFETY: `st` is a valid out-pointer.
-        unsafe { libc::fstat(fd, &mut st) };
+        if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } < 0 {
+            return fail(ERROR_INVALID_HANDLE, std::ptr::null_mut());
+        }
         let file_len = st.st_size.max(0) as usize;
-        let len = if size == 0 { file_len } else { size as usize };
-        if writable && len > file_len {
+        let len = if size == 0 {
+            file_len
+        } else {
+            let Ok(n) = usize::try_from(size) else {
+                return fail(ERROR_NOT_ENOUGH_MEMORY, std::ptr::null_mut());
+            };
+            n
+        };
+        if len == 0 {
+            return fail(ERROR_INVALID_PARAMETER, std::ptr::null_mut());
+        }
+        if len > file_len {
+            if !writable_file {
+                // Non-writable mappings (`PAGE_READONLY`, `PAGE_WRITECOPY`, etc.) cannot extend
+                // the backing file; mapping past EOF on Linux would raise `SIGBUS` on access.
+                return fail(ERROR_NOT_ENOUGH_MEMORY, std::ptr::null_mut());
+            }
+            let Ok(off_len) = libc::off_t::try_from(len) else {
+                return fail(ERROR_NOT_ENOUGH_MEMORY, std::ptr::null_mut());
+            };
             // SAFETY: extending a writable file mapping's backing store.
-            unsafe { libc::ftruncate(fd, len as _) };
+            if unsafe { libc::ftruncate(fd.as_raw_fd(), off_len) } < 0 {
+                return fail(ERROR_NOT_ENOUGH_MEMORY, std::ptr::null_mut());
+            }
         }
         (fd, len)
     };
-    if len == 0 {
-        return fail(ERROR_INVALID_PARAMETER, std::ptr::null_mut());
-    }
-    // SAFETY: `fd` is -1 (anonymous) or an owned fd from above.
-    let ptr = unsafe {
-        libc::mmap(
-            std::ptr::null_mut(),
-            len,
-            prot,
-            libc::MAP_SHARED,
-            fd,
-            0,
-        )
-    };
-    if ptr == libc::MAP_FAILED {
-        if fd >= 0 {
-            unsafe { libc::close(fd) };
-        }
-        return fail(ERROR_NOT_ENOUGH_MEMORY, std::ptr::null_mut());
-    }
-    let boxed = Box::new(FileMapping {
-        ptr: ptr.cast::<u8>(),
-        len,
+    let mapping = Arc::new(FileMapping {
         fd,
-        views: vec![(ptr as usize, len)],
+        len,
+        max_prot,
+        copy_on_write,
     });
-    let handle = &*boxed as *const FileMapping as usize;
-    FILE_MAPPINGS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(handle, boxed);
-    handle as *mut c_void
+    let Some(handle) = crate::sync::register_external_handle(mapping) else {
+        return fail(ERROR_NOT_ENOUGH_MEMORY, std::ptr::null_mut());
+    };
+    handle
 }
 
 fn map_view(
@@ -641,8 +676,7 @@ fn map_view(
     size: usize,
     preferred: *mut c_void,
 ) -> *mut c_void {
-    let mut mappings = FILE_MAPPINGS.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(mapping) = mappings.get_mut(&(handle as usize)) else {
+    let Some(mapping) = crate::sync::lookup_external_handle::<FileMapping>(handle) else {
         return fail(ERROR_INVALID_HANDLE, std::ptr::null_mut());
     };
     let Some(remaining) = mapping.len.checked_sub(offset) else {
@@ -652,50 +686,63 @@ fn map_view(
     if len == 0 || len > remaining {
         return fail(ERROR_NOACCESS, std::ptr::null_mut());
     }
-    const FILE_MAP_READ: u32 = 1;
-    const FILE_MAP_WRITE: u32 = 2;
-    const FILE_MAP_EXECUTE: u32 = 4;
-    const FILE_MAP_COPY: u32 = 8;
-    if access & 0xF == 0 {
+    let Ok(off) = libc::off_t::try_from(offset) else {
+        return fail(ERROR_NOACCESS, std::ptr::null_mut());
+    };
+    const FILE_MAP_COPY: u32 = 0x0001;
+    const FILE_MAP_WRITE: u32 = 0x0002;
+    const FILE_MAP_READ: u32 = 0x0004;
+    const FILE_MAP_EXECUTE: u32 = 0x0020;
+    const VALID_ACCESS: u32 = FILE_MAP_COPY | FILE_MAP_WRITE | FILE_MAP_READ | FILE_MAP_EXECUTE;
+    if access & VALID_ACCESS == 0 {
         return fail(ERROR_INVALID_PARAMETER, std::ptr::null_mut());
     }
+    // `FILE_MAP_ALL_ACCESS` (`0x000F_001F`) includes bit `0x0001` (`SECTION_QUERY`),
+    // so copy-on-write applies when `FILE_MAP_COPY` is requested without `FILE_MAP_WRITE`.
+    // `FILE_MAP_WRITE` / `FILE_MAP_ALL_ACCESS` require a shared-writable section
+    // (`PAGE_READWRITE` / `PAGE_EXECUTE_READWRITE`), never a `PAGE_*WRITECOPY` section.
+    let shared_write = access & FILE_MAP_WRITE != 0;
+    let copy_access = access & FILE_MAP_COPY != 0 && !shared_write;
+    let is_copy = mapping.copy_on_write || copy_access;
     let mut prot = libc::PROT_NONE;
-    if access & FILE_MAP_READ != 0 || access & FILE_MAP_COPY != 0 {
+    if access & (FILE_MAP_READ | FILE_MAP_WRITE) != 0 || copy_access {
         prot |= libc::PROT_READ;
     }
-    if access & FILE_MAP_WRITE != 0 || access & FILE_MAP_COPY != 0 {
+    if shared_write || copy_access {
         prot |= libc::PROT_WRITE;
     }
     if access & FILE_MAP_EXECUTE != 0 {
         prot |= libc::PROT_EXEC;
     }
-    if mapping.fd < 0 && preferred.is_null() {
-        // Anonymous views are slices of the one reservation.
-        // SAFETY: bounds checked above.
-        let ptr = unsafe { mapping.ptr.add(offset) };
-        mapping.views.push((ptr as usize, len));
-        return ptr as *mut c_void;
+    if (shared_write && (mapping.copy_on_write || mapping.max_prot & libc::PROT_WRITE == 0))
+        || ((prot & libc::PROT_READ != 0) && (mapping.max_prot & libc::PROT_READ == 0))
+        || ((prot & libc::PROT_EXEC != 0) && (mapping.max_prot & libc::PROT_EXEC == 0))
+    {
+        return fail(ERROR_ACCESS_DENIED, std::ptr::null_mut());
     }
-    let flags = if access & FILE_MAP_COPY != 0 {
+    let flags = if is_copy {
         libc::MAP_PRIVATE
     } else {
         libc::MAP_SHARED
-    } | if mapping.fd < 0 { libc::MAP_ANONYMOUS } else { 0 };
-    // SAFETY: offset/len bounds checked; fd is the mapping's own.
+    };
+    // SAFETY: offset/len bounds checked; `mapping` keeps `fd` alive across the syscall.
     let ptr = unsafe {
         libc::mmap(
             preferred,
             len,
             prot,
             flags,
-            mapping.fd,
-            offset as libc::off_t,
+            mapping.fd.as_raw_fd(),
+            off,
         )
     };
     if ptr == libc::MAP_FAILED {
         return fail(ERROR_NOT_ENOUGH_MEMORY, std::ptr::null_mut());
     }
-    mapping.views.push((ptr as usize, len));
+    MAPPED_VIEWS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(ptr as usize, len);
     ptr
 }
 
@@ -742,25 +789,17 @@ pub unsafe extern "win64" fn MapViewOfFileEx(
 /// # Safety
 /// `ptr` came from `MapViewOfFile`/`MapViewOfFileEx`.
 pub unsafe extern "win64" fn UnmapViewOfFile(ptr: *const c_void) -> BOOL {
-    let mut mappings = FILE_MAPPINGS.lock().unwrap_or_else(|e| e.into_inner());
-    for mapping in mappings.values_mut() {
-        if let Some(at) = mapping
-            .views
-            .iter()
-            .position(|&(view, _)| view == ptr as usize)
-        {
-            let (view, len) = mapping.views.remove(at);
-            // Anonymous slice views share the base reservation; only real
-            // mmap views are unmapped.
-            if !(mapping.fd < 0 && view != mapping.ptr as usize) {
-                // SAFETY: a registered view of exactly `len` bytes.
-                unsafe { libc::munmap(view as *mut c_void, len) };
-            }
-            return 1;
-        }
+    let view = MAPPED_VIEWS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&(ptr as usize));
+    if let Some(len) = view {
+        // SAFETY: `ptr` is a live `mmap` view of `len` bytes removed from `MAPPED_VIEWS`.
+        unsafe { libc::munmap(ptr as *mut c_void, len) };
+        1
+    } else {
+        fail(ERROR_INVALID_PARAMETER, 0)
     }
-    crate::thread::set_last_error(ERROR_INVALID_PARAMETER);
-    0
 }
 
 /// # Safety
@@ -1093,8 +1132,81 @@ pub unsafe fn ResetWriteWatch(lpbaseaddress: *const c_void, dwregionsize: usize)
     }
 }
 
-static LOCAL: pengvin_probe::Mutex<std::collections::BTreeSet<usize>> =
-    pengvin_probe::Mutex::new(std::collections::BTreeSet::new());
+static LOCAL: pengvin_probe::Mutex<std::collections::BTreeMap<usize, usize>> =
+    pengvin_probe::Mutex::new(std::collections::BTreeMap::new());
+
+const HEAP_SIZE_SHARDS: usize = 64;
+
+#[repr(align(64))]
+struct HeapSizeShard {
+    count: AtomicUsize,
+    entries: Mutex<Option<HashMap<usize, usize>>>,
+}
+
+impl HeapSizeShard {
+    const fn new() -> Self {
+        Self {
+            count: AtomicUsize::new(0),
+            entries: Mutex::new(None),
+        }
+    }
+}
+
+static HEAP_SIZES: [HeapSizeShard; HEAP_SIZE_SHARDS] =
+    [const { HeapSizeShard::new() }; HEAP_SIZE_SHARDS];
+
+#[inline]
+fn heap_size_shard(addr: usize) -> &'static HeapSizeShard {
+    let idx = ((addr >> 4).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) & (HEAP_SIZE_SHARDS - 1);
+    &HEAP_SIZES[idx]
+}
+
+fn insert_heap_size(ptr: *mut c_void, size: usize) {
+    if ptr.is_null() {
+        return;
+    }
+    let addr = ptr as usize;
+    let shard = heap_size_shard(addr);
+    let mut entries = shard.entries.lock().unwrap_or_else(|e| e.into_inner());
+    let map = entries.get_or_insert_with(HashMap::new);
+    if map.insert(addr, size).is_none() {
+        shard.count.fetch_add(1, Ordering::Release);
+    }
+}
+
+fn get_heap_size(ptr: *const c_void) -> Option<usize> {
+    if ptr.is_null() {
+        return None;
+    }
+    let addr = ptr as usize;
+    let shard = heap_size_shard(addr);
+    if shard.count.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    let entries = shard.entries.lock().unwrap_or_else(|e| e.into_inner());
+    entries.as_ref().and_then(|map| map.get(&addr).copied())
+}
+
+pub(crate) fn take_heap_size(ptr: *mut c_void) -> Option<usize> {
+    if ptr.is_null() {
+        return None;
+    }
+    let addr = ptr as usize;
+    let shard = heap_size_shard(addr);
+    if shard.count.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    let mut entries = shard.entries.lock().unwrap_or_else(|e| e.into_inner());
+    let removed = entries.as_mut().and_then(|map| map.remove(&addr));
+    if removed.is_some() {
+        shard.count.fetch_sub(1, Ordering::Release);
+    }
+    removed
+}
+
+pub(crate) fn restore_heap_size(ptr: *mut c_void, size: usize) {
+    insert_heap_size(ptr, size);
+}
 
 fn heap_block(bytes: usize, zeroed: bool) -> *mut c_void {
     // SAFETY: allocator contract as in `crate::crt`.
@@ -1110,15 +1222,15 @@ fn heap_block(bytes: usize, zeroed: bool) -> *mut c_void {
 pub fn local_alloc(bytes: usize, zeroed: bool) -> *mut c_void {
     let p = heap_block(bytes, zeroed);
     if !p.is_null() {
-        crate::locked(&LOCAL).insert(p as usize);
+        crate::locked(&LOCAL).insert(p as usize, bytes);
     }
     p
 }
 
 fn local_free(p: *mut c_void) -> bool {
-    let ours = crate::locked(&LOCAL).remove(&(p as usize));
+    let ours = crate::locked(&LOCAL).remove(&(p as usize)).is_some();
     if ours {
-        // SAFETY: `malloc`/`calloc` memory, taken out of the set once.
+        // SAFETY: `malloc`/`calloc` memory, taken out of the map once.
         unsafe { libc::free(p) };
     }
     ours
@@ -1186,7 +1298,11 @@ pub mod exports {
         flags: u32,
         dwbytes: usize,
     ) -> *mut c_void {
-        heap_block(dwbytes, flags & HEAP_ZERO_MEMORY != 0)
+        let p = heap_block(dwbytes, flags & HEAP_ZERO_MEMORY != 0);
+        if !p.is_null() {
+            insert_heap_size(p, dwbytes);
+        }
+        p
     }
 
     /// # Safety
@@ -1197,7 +1313,7 @@ pub mod exports {
         _flags: u32,
         mem: *mut c_void,
     ) -> BOOL {
-        // SAFETY: the caller's promise.
+        // SAFETY: the caller's promise (`crt::free` removes any `HEAP_SIZES` entry).
         unsafe { crate::crt::free(mem) };
         1
     }
@@ -1213,14 +1329,33 @@ pub mod exports {
         dwbytes: usize,
     ) -> *mut c_void {
         // SAFETY: the caller's promise; `calloc`/`realloc` are the CRT slice's.
-        unsafe { crate::crt::resize(mem, dwbytes, flags & HEAP_ZERO_MEMORY != 0) }
+        unsafe {
+            let tracked = take_heap_size(mem);
+            let old = if mem.is_null() {
+                0
+            } else {
+                tracked.unwrap_or_else(|| crate::crt::_msize(mem))
+            };
+            let next = libc::realloc(mem, dwbytes.max(1));
+            if next.is_null() {
+                if let Some(prev) = tracked {
+                    restore_heap_size(mem, prev);
+                }
+                return std::ptr::null_mut();
+            }
+            insert_heap_size(next, dwbytes);
+            if flags & HEAP_ZERO_MEMORY != 0 && dwbytes > old {
+                std::ptr::write_bytes(next.cast::<u8>().add(old), 0, dwbytes - old);
+            }
+            next
+        }
     }
 
     /// # Safety
     ///
     /// The returned block holds `dwbytes` bytes until `GlobalFree`.
     pub unsafe extern "win64" fn GlobalAlloc(flags: u32, dwbytes: usize) -> *mut c_void {
-        heap_block(dwbytes, flags & GMEM_ZEROINIT != 0)
+        local_alloc(dwbytes, flags & GMEM_ZEROINIT != 0)
     }
 
     /// # Safety
@@ -1248,8 +1383,24 @@ pub mod exports {
         bytes: usize,
         flags: u32,
     ) -> *mut c_void {
-        // SAFETY: the caller's promise; mirrors HeapReAlloc on the process heap.
-        unsafe { crate::crt::resize(mem, bytes, flags & GMEM_ZEROINIT != 0) }
+        if mem.is_null() {
+            return local_alloc(bytes, flags & GMEM_ZEROINIT != 0);
+        }
+        let Some(old) = crate::locked(&LOCAL).remove(&(mem as usize)) else {
+            return fail(ERROR_INVALID_HANDLE, std::ptr::null_mut());
+        };
+        // SAFETY: `mem` was allocated by `libc::malloc`/`calloc` via `local_alloc`.
+        let next = unsafe { libc::realloc(mem, bytes.max(1)) };
+        if next.is_null() {
+            crate::locked(&LOCAL).insert(mem as usize, old);
+            return fail(ERROR_NOT_ENOUGH_MEMORY, std::ptr::null_mut());
+        }
+        crate::locked(&LOCAL).insert(next as usize, bytes);
+        if flags & GMEM_ZEROINIT != 0 && bytes > old {
+            // SAFETY: `next` holds at least `bytes` writable bytes; `old < bytes`.
+            unsafe { std::ptr::write_bytes(next.cast::<u8>().add(old), 0, bytes - old) };
+        }
+        next
     }
 
     /// # Safety
@@ -1262,6 +1413,9 @@ pub mod exports {
     ) -> usize {
         if mem.is_null() {
             return 0;
+        }
+        if let Some(size) = get_heap_size(mem) {
+            return size;
         }
         // SAFETY: the caller's promise (a heap pointer from HeapAlloc).
         unsafe { crate::crt::_msize(mem.cast_mut()) }
@@ -2566,5 +2720,414 @@ pub(crate) mod tests {
             )]
         );
         unmap(at, 2 * PAGE);
+    }
+
+    #[test]
+    fn anonymous_file_mapping_views_access_flags_and_close_handle() {
+        let _g = serial();
+        use crate::sync::CloseHandle;
+        use crate::thread::{last_error, set_last_error};
+
+        const FILE_MAP_COPY: u32 = 0x0001;
+        const FILE_MAP_WRITE: u32 = 0x0002;
+        const FILE_MAP_READ: u32 = 0x0004;
+        const FILE_MAP_ALL_ACCESS: u32 = 0x000F_001F;
+        const FILE_MAP_EXECUTE: u32 = 0x0020;
+
+        let map_len = 2 * PAGE;
+        // SAFETY: anonymous mapping via INVALID_HANDLE_VALUE.
+        let handle = unsafe {
+            CreateFileMappingW(
+                usize::MAX as *mut c_void,
+                std::ptr::null(),
+                PAGE_EXECUTE_READWRITE,
+                0,
+                map_len as u32,
+                std::ptr::null(),
+            )
+        };
+        assert!(!handle.is_null());
+
+        // Map multiple views: write, read-only, MapViewOfFileEx with non-null hint + ALL_ACCESS,
+        // copy-on-write, offset view, and execute+read view.
+        // SAFETY: `handle` is a live mapping handle of `2 * PAGE` bytes.
+        let view_rw = unsafe { MapViewOfFile(handle, FILE_MAP_WRITE, 0, 0, map_len) } as *mut u8;
+        let view_ro = unsafe { MapViewOfFile(handle, FILE_MAP_READ, 0, 0, map_len) } as *const u8;
+        let hint = (0x2000_0000usize) as *mut c_void;
+        let view_ex =
+            unsafe { MapViewOfFileEx(handle, FILE_MAP_ALL_ACCESS, 0, 0, map_len, hint) } as *mut u8;
+        let view_cow = unsafe { MapViewOfFile(handle, FILE_MAP_COPY, 0, 0, map_len) } as *mut u8;
+        let view_off =
+            unsafe { MapViewOfFile(handle, FILE_MAP_READ, 0, PAGE as u32, PAGE) } as *const u8;
+        let view_rx =
+            unsafe { MapViewOfFile(handle, FILE_MAP_EXECUTE | FILE_MAP_READ, 0, 0, PAGE) }
+                as *const u8;
+        assert!(!view_rw.is_null());
+        assert!(!view_ro.is_null());
+        assert!(!view_ex.is_null());
+        assert!(!view_cow.is_null());
+        assert!(!view_off.is_null());
+        assert!(!view_rx.is_null());
+
+        // FILE_MAP_READ must be readable and read-only (not PROT_EXEC without PROT_READ).
+        assert!(write_faults(view_ro as usize));
+
+        // Writes through view_rw and view_ex (FILE_MAP_ALL_ACCESS) share the same memfd backing.
+        // SAFETY: all views are live for `map_len` (or `PAGE` for `view_off`/`view_rx`).
+        unsafe {
+            *view_rw = 0x5A;
+            *view_rw.add(PAGE) = 0xA5;
+            assert_eq!(*view_ro, 0x5A);
+            assert_eq!(*view_ex, 0x5A);
+            assert_eq!(*view_off, 0xA5);
+            assert_eq!(*view_rx, 0x5A);
+
+            *view_ex.add(1) = 0x3C;
+            assert_eq!(*view_rw.add(1), 0x3C);
+            assert_eq!(*view_ro.add(1), 0x3C);
+
+            // FILE_MAP_COPY is private copy-on-write.
+            assert_eq!(*view_cow, 0x5A);
+            *view_cow = 0xFF;
+            assert_eq!(*view_cow, 0xFF);
+            assert_eq!(*view_rw, 0x5A);
+            assert_eq!(*view_ro, 0x5A);
+        }
+
+        // Overflow in offset + size must fail cleanly without wrapping.
+        set_last_error(0);
+        // SAFETY: valid handle, intentionally overflowing size.
+        let overflow = unsafe { MapViewOfFile(handle, FILE_MAP_READ, 0, PAGE as u32, usize::MAX) };
+        assert!(overflow.is_null());
+        assert_eq!(last_error(), ERROR_NOACCESS);
+
+        // Unmapping an offset-0 view must NOT invalidate other views.
+        // SAFETY: `view_rw` is a live view.
+        assert_eq!(unsafe { UnmapViewOfFile(view_rw.cast()) }, 1);
+        assert_eq!(unsafe { *view_ro }, 0x5A);
+        assert_eq!(unsafe { *view_ex.add(1) }, 0x3C);
+        assert_eq!(unsafe { *view_off }, 0xA5);
+
+        // CloseHandle closes the mapping handle cleanly while keeping mapped views live.
+        assert_eq!(CloseHandle(handle), 1);
+        set_last_error(0);
+        assert_eq!(CloseHandle(handle), 0);
+        assert_eq!(last_error(), ERROR_INVALID_HANDLE);
+        set_last_error(0);
+        assert!(unsafe { MapViewOfFile(handle, FILE_MAP_READ, 0, 0, PAGE) }.is_null());
+        assert_eq!(last_error(), ERROR_INVALID_HANDLE);
+
+        // Existing views stay readable/writable after CloseHandle(mapping).
+        unsafe {
+            *view_ex = 0x77;
+            assert_eq!(*view_ro, 0x77);
+            assert_eq!(*view_cow, 0xFF);
+            assert_eq!(*view_off, 0xA5);
+            assert_eq!(UnmapViewOfFile(view_ro.cast()), 1);
+            assert_eq!(UnmapViewOfFile(view_ex.cast()), 1);
+            assert_eq!(UnmapViewOfFile(view_cow.cast()), 1);
+            assert_eq!(UnmapViewOfFile(view_off.cast()), 1);
+            assert_eq!(UnmapViewOfFile(view_rx.cast()), 1);
+            // Double unmap fails with ERROR_INVALID_PARAMETER.
+            set_last_error(0);
+            assert_eq!(UnmapViewOfFile(view_ro.cast()), 0);
+            assert_eq!(last_error(), ERROR_INVALID_PARAMETER);
+        }
+    }
+
+    #[test]
+    fn file_mapping_writecopy_on_readonly_file_and_empty_file_cleanup() {
+        let _g = serial();
+        use crate::sync::CloseHandle;
+        use std::os::unix::fs::PermissionsExt;
+
+        const FILE_MAP_COPY: u32 = 0x0001;
+        const FILE_MAP_WRITE: u32 = 0x0002;
+        const FILE_MAP_READ: u32 = 0x0004;
+        const FILE_MAP_ALL_ACCESS: u32 = 0x000F_001F;
+        const GENERIC_READ: u32 = 0x8000_0000;
+        const FILE_SHARE_READ: u32 = 1;
+        const OPEN_EXISTING: u32 = 3;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ro_path = dir.path().join("ro.bin");
+        let empty_path = dir.path().join("empty.bin");
+        let initial = vec![0x42u8; PAGE];
+        std::fs::write(&ro_path, &initial).expect("write ro.bin");
+        std::fs::set_permissions(&ro_path, std::fs::Permissions::from_mode(0o444))
+            .expect("chmod 0444");
+        std::fs::write(&empty_path, []).expect("write empty.bin");
+
+        let to_win_wide = |p: &std::path::Path| -> Vec<u16> {
+            format!("Z:{}", p.to_str().unwrap().replace('/', "\\"))
+                .encode_utf16()
+                .chain([0])
+                .collect()
+        };
+
+        // Empty file with size=0 must fail cleanly without leaking its fd.
+        let empty_w = to_win_wide(&empty_path);
+        // SAFETY: valid NUL-terminated UTF-16 path.
+        let h_empty = unsafe {
+            crate::fs::CreateFileW(
+                empty_w.as_ptr(),
+                GENERIC_READ,
+                FILE_SHARE_READ,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                0,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_ne!(h_empty as usize, usize::MAX);
+        let empty_canon = std::fs::canonicalize(&empty_path).expect("canonicalize empty");
+        let open_empty_fds = || {
+            std::fs::read_dir("/proc/self/fd")
+                .unwrap()
+                .filter_map(|e| std::fs::read_link(e.ok()?.path()).ok())
+                .filter(|target| target == &empty_canon)
+                .count()
+        };
+        assert_eq!(open_empty_fds(), 1);
+        // SAFETY: valid open file handle.
+        let empty_map = unsafe {
+            CreateFileMappingW(
+                h_empty,
+                std::ptr::null(),
+                PAGE_READONLY,
+                0,
+                0,
+                std::ptr::null(),
+            )
+        };
+        assert!(empty_map.is_null());
+        // Only `h_empty` itself should hold an open descriptor to `empty_path`.
+        assert_eq!(open_empty_fds(), 1);
+        assert_eq!(CloseHandle(h_empty), 1);
+        assert_eq!(open_empty_fds(), 0);
+
+        // PAGE_WRITECOPY on a 0444 read-only file must open O_RDONLY and map MAP_PRIVATE.
+        let ro_w = to_win_wide(&ro_path);
+        // SAFETY: valid NUL-terminated UTF-16 path.
+        let h_ro = unsafe {
+            crate::fs::CreateFileW(
+                ro_w.as_ptr(),
+                GENERIC_READ,
+                FILE_SHARE_READ,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                0,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_ne!(h_ro as usize, usize::MAX);
+        // SAFETY: valid read-only file handle.
+        let map_wc = unsafe {
+            CreateFileMappingW(
+                h_ro,
+                std::ptr::null(),
+                PAGE_WRITECOPY,
+                0,
+                0,
+                std::ptr::null(),
+            )
+        };
+        assert!(!map_wc.is_null());
+        // SAFETY: valid write-copy mapping handle.
+        let view = unsafe { MapViewOfFile(map_wc, FILE_MAP_COPY, 0, 0, PAGE) } as *mut u8;
+        assert!(!view.is_null());
+        unsafe {
+            assert_eq!(*view, 0x42);
+            *view = 0x99;
+            assert_eq!(*view, 0x99);
+            assert_eq!(UnmapViewOfFile(view.cast()), 1);
+        }
+        // PAGE_WRITECOPY allows FILE_MAP_READ, but must reject FILE_MAP_WRITE and FILE_MAP_ALL_ACCESS.
+        let view_ro = unsafe { MapViewOfFile(map_wc, FILE_MAP_READ, 0, 0, PAGE) } as *const u8;
+        assert!(!view_ro.is_null());
+        assert_eq!(unsafe { *view_ro }, 0x42);
+        assert_eq!(unsafe { UnmapViewOfFile(view_ro.cast()) }, 1);
+        for denied in [FILE_MAP_WRITE, FILE_MAP_ALL_ACCESS] {
+            crate::thread::set_last_error(0);
+            assert!(unsafe { MapViewOfFile(map_wc, denied, 0, 0, PAGE) }.is_null());
+            assert_eq!(crate::thread::last_error(), ERROR_ACCESS_DENIED);
+        }
+        assert_eq!(CloseHandle(map_wc), 1);
+
+        // Non-writable mappings (PAGE_WRITECOPY and PAGE_READONLY) must reject len > file_len
+        // rather than mapping past EOF and raising SIGBUS.
+        for protect in [PAGE_WRITECOPY, PAGE_READONLY] {
+            crate::thread::set_last_error(0);
+            let oversize = unsafe {
+                CreateFileMappingW(
+                    h_ro,
+                    std::ptr::null(),
+                    protect,
+                    0,
+                    (PAGE * 2) as u32,
+                    std::ptr::null(),
+                )
+            };
+            assert!(
+                oversize.is_null(),
+                "protect={protect:#x} must reject len > file_len"
+            );
+            assert_ne!(crate::thread::last_error(), 0);
+        }
+        assert_eq!(CloseHandle(h_ro), 1);
+        // Backing file on disk must remain untouched.
+        assert_eq!(std::fs::read(&ro_path).expect("read back")[0], 0x42);
+
+        // PAGE_NOACCESS sections must deny FILE_MAP_READ and FILE_MAP_COPY.
+        let map_none = unsafe {
+            CreateFileMappingW(
+                usize::MAX as *mut c_void,
+                std::ptr::null(),
+                PAGE_NOACCESS,
+                0,
+                PAGE as u32,
+                std::ptr::null(),
+            )
+        };
+        assert!(!map_none.is_null());
+        for denied in [FILE_MAP_READ, FILE_MAP_COPY] {
+            crate::thread::set_last_error(0);
+            assert!(unsafe { MapViewOfFile(map_none, denied, 0, 0, PAGE) }.is_null());
+            assert_eq!(crate::thread::last_error(), ERROR_ACCESS_DENIED);
+        }
+        assert_eq!(CloseHandle(map_none), 1);
+
+        // Restore write permission so tempfile cleanup succeeds even under strict umasks.
+        let _ = std::fs::set_permissions(&ro_path, std::fs::Permissions::from_mode(0o644));
+    }
+
+    #[test]
+    fn global_alloc_is_freed_by_global_free_and_realloc_zeroes_chunk_slack() {
+        let _g = serial();
+        use crate::thread::{last_error, set_last_error};
+
+        const GMEM_ZEROINIT: u32 = 0x40;
+        const HEAP_ZERO_MEMORY: u32 = 0x08;
+        let is_local = |p: *mut c_void| crate::locked(&LOCAL).contains_key(&(p as usize));
+
+        // GlobalAlloc(16) -> poison 16 bytes -> shrink to 4 -> grow back to 16 (GMEM_ZEROINIT) -> GlobalFree.
+        unsafe {
+            let p = exports::GlobalAlloc(0, 16);
+            assert!(!p.is_null());
+            assert!(is_local(p));
+            std::ptr::write_bytes(p.cast::<u8>(), 0xAA, 16);
+            std::ptr::copy_nonoverlapping([1u8, 2, 3, 4].as_ptr(), p.cast::<u8>(), 4);
+
+            let p_shrunk = exports::GlobalReAlloc(p, 4, 0);
+            assert!(!p_shrunk.is_null());
+            assert!(is_local(p_shrunk));
+
+            let p2 = exports::GlobalReAlloc(p_shrunk, 16, GMEM_ZEROINIT);
+            assert!(!p2.is_null());
+            assert!(is_local(p2));
+            let bytes = std::slice::from_raw_parts(p2.cast::<u8>(), 16);
+            assert_eq!(&bytes[0..4], &[1, 2, 3, 4]);
+            assert_eq!(&bytes[4..16], &[0; 12], "GlobalReAlloc must zero chunk slack");
+
+            assert!(exports::LocalFree(p2).is_null());
+            assert!(!is_local(p2));
+            set_last_error(0);
+            assert_eq!(exports::LocalFree(p2), p2);
+            assert_eq!(last_error(), ERROR_INVALID_HANDLE);
+
+            // HeapAlloc(16) -> poison 16 bytes -> shrink to 4 -> grow back to 16 (HEAP_ZERO_MEMORY) -> HeapFree.
+            let heap = exports::GetProcessHeap();
+            let hp = exports::HeapAlloc(heap, 0, 16);
+            assert!(!hp.is_null());
+            assert_eq!(exports::HeapSize(heap, 0, hp), 16);
+            std::ptr::write_bytes(hp.cast::<u8>(), 0xBB, 16);
+            std::ptr::copy_nonoverlapping([5u8, 6, 7, 8].as_ptr(), hp.cast::<u8>(), 4);
+
+            let hp_shrunk = exports::HeapReAlloc(heap, 0, hp, 4);
+            assert!(!hp_shrunk.is_null());
+            assert_eq!(exports::HeapSize(heap, 0, hp_shrunk), 4);
+
+            let hp2 = exports::HeapReAlloc(heap, HEAP_ZERO_MEMORY, hp_shrunk, 16);
+            assert!(!hp2.is_null());
+            assert_eq!(exports::HeapSize(heap, 0, hp2), 16);
+            let h_bytes = std::slice::from_raw_parts(hp2.cast::<u8>(), 16);
+            assert_eq!(&h_bytes[0..4], &[5, 6, 7, 8]);
+            assert_eq!(&h_bytes[4..16], &[0; 12], "HeapReAlloc must zero chunk slack");
+
+            assert_eq!(exports::HeapFree(heap, 0, hp2), 1);
+
+            // Freeing a HeapAlloc block via CRT/CoTaskMemFree clears its tracked HEAP_SIZES entry.
+            let hp_crt = exports::HeapAlloc(heap, 0, 24);
+            assert!(!hp_crt.is_null());
+            assert_eq!(exports::HeapSize(heap, 0, hp_crt), 24);
+            crate::crt::free(hp_crt);
+            assert_eq!(get_heap_size(hp_crt), None);
+        }
+    }
+
+    #[test]
+    fn heap_size_tracking_skips_mutex_when_shard_empty_and_tracks_sharded_lifecycle() {
+        let _g = serial();
+        let heap = unsafe { exports::GetProcessHeap() };
+
+        // 1) Zero-tracked lock-free fast path: hold the shard mutex on this thread while its
+        // count is 0 and verify `take_heap_size` + `crt::free` complete on another thread
+        // without trying to acquire the locked shard mutex.
+        let p_crt = unsafe { crate::crt::malloc(32) };
+        assert!(!p_crt.is_null());
+        let addr = p_crt as usize;
+        let shard = heap_size_shard(addr);
+        assert_eq!(shard.count.load(Ordering::Acquire), 0);
+        {
+            let _held = shard.entries.lock().unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let p = addr as *mut c_void;
+                let got = take_heap_size(p);
+                unsafe { crate::crt::free(p) };
+                let _ = tx.send(got);
+            });
+            assert_eq!(
+                rx.recv_timeout(std::time::Duration::from_secs(2))
+                    .expect("take_heap_size/crt::free must not lock an empty shard"),
+                None
+            );
+        }
+
+        // 2) Sharded HeapAlloc/HeapSize/HeapReAlloc/crt::free lifecycle across many blocks.
+        let mut ptrs = Vec::with_capacity(128);
+        let mut touched_shards = std::collections::HashSet::new();
+        for i in 0..128usize {
+            let sz = 16 + (i % 7) * 5;
+            let p = unsafe { exports::HeapAlloc(heap, 0, sz) };
+            assert!(!p.is_null());
+            assert_eq!(unsafe { exports::HeapSize(heap, 0, p) }, sz);
+            touched_shards.insert(heap_size_shard(p as usize) as *const HeapSizeShard as usize);
+            ptrs.push((p, sz));
+        }
+        assert!(
+            touched_shards.len() > 8,
+            "128 allocations should spread across multiple shards (got {})",
+            touched_shards.len()
+        );
+        let total_tracked: usize = HEAP_SIZES
+            .iter()
+            .map(|s| s.count.load(Ordering::Acquire))
+            .sum();
+        assert_eq!(total_tracked, ptrs.len());
+
+        // Free half via HeapFree and half via crt::free; shard counts must return to 0.
+        for (idx, (p, sz)) in ptrs.into_iter().enumerate() {
+            assert_eq!(unsafe { exports::HeapSize(heap, 0, p) }, sz);
+            if idx % 2 == 0 {
+                assert_eq!(unsafe { exports::HeapFree(heap, 0, p) }, 1);
+            } else {
+                unsafe { crate::crt::free(p) };
+            }
+            assert_eq!(get_heap_size(p), None);
+        }
+        for s in &HEAP_SIZES {
+            assert_eq!(s.count.load(Ordering::Acquire), 0);
+        }
     }
 }

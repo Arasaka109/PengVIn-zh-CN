@@ -15,10 +15,11 @@ mod draw2d;
 mod events;
 mod fibers;
 mod input_ext;
-mod native_watch;
+pub(crate) mod native_watch;
 mod natives_ext;
 mod texture_layers;
 mod file_hooks;
+mod files;
 pub(crate) mod guard;
 mod host_net;
 mod http;
@@ -32,6 +33,7 @@ pub mod pause_rows;
 pub(crate) mod natives;
 pub mod packages;
 mod patches;
+mod phone;
 mod programs;
 mod saved_settings;
 pub mod saves;
@@ -471,6 +473,17 @@ struct ModContext {
     ticks_left_script_lock: AtomicUsize,
 }
 
+/// Where `raw`, relative to `mod_dir` or absolute, leads with links followed; `None` if nothing is
+/// there or it is in neither of a mod's two folders.
+fn own_path(mod_dir: &Path, data_dir: &Path, raw: &str) -> Option<PathBuf> {
+    if raw.is_empty() || raw.contains('\0') {
+        return None;
+    }
+    let path = mod_dir.join(raw.replace('\\', "/")).canonicalize().ok()?;
+    let own = |dir: &Path| dir.canonicalize().is_ok_and(|dir| path.starts_with(dir));
+    (own(mod_dir) || own(data_dir)).then_some(path)
+}
+
 fn worth_a_warning(count: &AtomicUsize) -> Option<usize> {
     let times = count.fetch_add(1, Ordering::Relaxed) + 1;
     (times <= 8 || times.is_power_of_two()).then_some(times)
@@ -672,6 +685,8 @@ impl ModContext {
                 get: http::get_ffi,
                 cancel: http::cancel_ffi,
             },
+            phone: phone::api(ctx_ptr),
+            files: files::api(ctx_ptr),
         }
     }
 
@@ -683,6 +698,7 @@ impl ModContext {
         if !self.events.close() { return; }
         let services = &session.services;
         self.screens.close();
+        phone::close_owner(&self.calls);
         if services.graphics { tex::release_custom_bc7(&self.calls, callbacks.is_some()); }
         self.watchers.unwatch_all();
         self.audio.stop_taps();
@@ -709,6 +725,7 @@ impl ModContext {
         for handle in self.calls.close(HookKind::Override) {
             (services.unregister_vfs_override)(handle);
         }
+        files::close_owner(&self.calls);
         session.fibers.cancel_owner(self.owner());
         self.draw2d.close();
         if services.graphics { layers::clear_owner(self.owner()); }
@@ -2415,6 +2432,17 @@ pub unsafe fn load(
     // Before any mod starts, and so before the card opens: see `programs`.
     let plan = discover_packages(folder);
     if plan.load_order.is_empty() {
+        // What the player changed on the phone needs no mod.
+        if crate::phone::kept_in(folder) {
+            TITLE_BASE.store(base, Ordering::Release);
+            TITLE_IMAGE_SIZE.store(info.size_of_image as usize, Ordering::Release);
+            // SAFETY: the caller's promise.
+            if unsafe { natives::prepare(folder, base, info) }.is_ok() {
+                let title = exe.parent().unwrap_or(Path::new("."));
+                crate::phone::start(base, title, folder);
+            }
+        }
+        phone_ready(&[]);
         return Ok(());
     }
     plan.start_programs();
@@ -2429,6 +2457,7 @@ pub unsafe fn load(
     if let Err(why) = unsafe { natives::prepare(folder, base, info) } {
         tracing::warn!(%why, "mods: script native discovery unavailable for this build");
     }
+    crate::phone::start(base, title_dir, folder);
 
     let mut env = InitEnv::new(folder, base, info.size_of_image, info.timestamp, services, input::state().clone());
     env.set_title_dir(title_dir);
@@ -2443,7 +2472,10 @@ pub unsafe fn load(
             }
             Ok(())
         },
-    )?;
+    );
+    // Also when the mods did not load: what the player changed on the phone goes on without them.
+    phone_ready(runtime.as_ref().map_or(&[], |r| &r.loaded));
+    let runtime = runtime?;
     ensure!(MODS.set(runtime).is_ok(), "native mods already loaded");
     // Mods may ask where the picture sits in the window (`pointer_view`).
     pengvin_core::picture::want();
@@ -2455,6 +2487,18 @@ pub unsafe fn load(
         }
     }
     Ok(())
+}
+
+/// Every mod has loaded: the phone's natives are watched and its hooks go in, before the title runs.
+fn phone_ready(loaded: &[Loaded]) {
+    let ended = native_watch::loaded();
+    if !ended.is_empty() {
+        let watching = loaded.iter().filter(|m| ended.contains(&m.ctx.owner()));
+        let mods: Vec<_> = watching.map(|m| m.ctx.identity.id.as_str()).collect();
+        tracing::warn!(?mods, "mods: these mods' native watches ended: another mod changed the title's script interpreter");
+        crate::phone::unwatched();
+    }
+    crate::phone::seal();
 }
 
 /// Isolated offline mod runtime for end-to-end `.so` integration tests without a live title image.
@@ -2616,6 +2660,7 @@ pub(crate) fn tick(frame: u32, player: bool) {
     if let Some(mods) = MODS.get() {
         mods.run_tick(frame, player);
     }
+    crate::phone::deliver();
 }
 
 // --- Input entry points for `pengvin-hle` ---
@@ -2626,6 +2671,10 @@ pub fn set_window_focused(focused: bool) {
 
 pub fn set_pad_vendor(slot: usize, vendor: PadVendor) {
     input::state().set_pad_vendor(slot, vendor);
+}
+
+pub(crate) fn pad_vendor(slot: usize) -> PadVendor {
+    input::state().pad_vendor(slot)
 }
 
 /// The pointer at window pixels `(x, y)` of a `w` x `h` window: the title-frame position

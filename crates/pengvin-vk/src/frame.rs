@@ -524,6 +524,7 @@ thread_local! {
 pub struct PresentCall {
     epoch: u64,
     queued: Option<QueuedPresent>,
+    busy_inside_ns: u64,
 }
 
 struct PresentBoundary {
@@ -566,17 +567,22 @@ impl PresentCall {
                 boundary: Some(boundary),
                 queued_at_ns: 0,
             }),
+            busy_inside_ns: 0,
         })
     }
 
     pub fn queued(&mut self) -> Option<QueuedPresent> {
         self.queued.take()
     }
+
+    pub fn count_as_busy(&mut self, ns: u64) {
+        self.busy_inside_ns = ns;
+    }
 }
 
 impl Drop for PresentCall {
     fn drop(&mut self) {
-        LAST_PRESENT_RETURN.with(|last| last.set((self.epoch, monotonic_ns())));
+        LAST_PRESENT_RETURN.with(|last| last.set((self.epoch, monotonic_ns() - self.busy_inside_ns)));
     }
 }
 
@@ -1384,6 +1390,9 @@ impl<NextSequence: FnMut() -> u64> PresentSampler<NextSequence> {
             pending
                 .title
                 .summarize(now_ns, pending.complete_window, timing);
+            if let Some(busy) = timing.gpu_busy_ns {
+                crate::frame_cost::card_worked(busy + timing.composition_gpu_span_ns.unwrap_or(0));
+            }
             self.samples
                 .push(self.pending.pop_front().expect("pending front").sample);
         }
@@ -1463,6 +1472,7 @@ pub extern "win64" fn wait(
         FLIP => {
             // SAFETY: as above.
             let flip = unsafe { token.read() };
+            let _waiting = crate::frame_cost::wait();
             policy.flip(flip, timeout_ms, flags, |point, left| {
                 crate::console_side::wait(&[point], left.unwrap_or(u64::MAX)).unwrap_or(true)
             })

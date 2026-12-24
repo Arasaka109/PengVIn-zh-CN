@@ -3103,15 +3103,6 @@ pub(crate) unsafe extern "win64" fn IsValidCodePage(code_page: u32) -> BOOL {
     BOOL::from(valid)
 }
 
-/// No search is ever live behind this handle type, so closing succeeds
-/// (invalid handles still fail as on Windows).
-pub(crate) unsafe extern "win64" fn FindClose(handle: *mut c_void) -> BOOL {
-    if handle.is_null() || handle as usize == usize::MAX {
-        return fail(ERROR_INVALID_HANDLE);
-    }
-    1
-}
-
 struct Dc {
     bitmap: Option<usize>,
     stretch: i32,
@@ -3791,7 +3782,7 @@ pub fn resolve(dll: &str, name: &str) -> Option<usize> {
         LCMapStringW, GetLocaleInfoW, IsValidLocale, GetUserDefaultLCID, GetUserDefaultUILanguage,
         EnumSystemLocalesW,
         GetEnvironmentStringsW, FreeEnvironmentStringsW, GetDateFormatW, IsValidCodePage,
-        FindClose, FlushInstructionCache,
+        FlushInstructionCache,
         CreateCompatibleBitmap, GetDIBits, SetStretchBltMode, StretchBlt, CreateFontW, GdiFlush,
         DwmGetWindowAttribute,
         HidD_GetHidGuid, HidD_GetAttributes, HidD_GetPreparsedData, HidD_FreePreparsedData,

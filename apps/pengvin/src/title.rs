@@ -1,4 +1,9 @@
+mod ahead;
+mod mixer;
 mod native_jobs;
+pub(crate) use native_jobs::prepare::assets;
+mod native_tables;
+mod skins;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -201,6 +206,11 @@ fn finish_play() {
 }
 
 /// Whether this is a downtown or flight route run, which loads no mods.
+fn scene_run() -> bool {
+    let settings = pengvin_runtime::settings::settings();
+    settings.script.as_ref().is_some_and(|script| matches!(script.route, pengvin_runtime::route::Route::Scene(_)))
+}
+
 fn route_run() -> bool {
     matches!(
         pengvin_runtime::settings::settings().script.as_ref().map(|s| &s.route),
@@ -321,11 +331,32 @@ fn discover(exe: &Path, mode: Mode) -> Result<Discovery<'_>> {
         }
         // Timer slack and nice are set before any thread spawns so every thread inherits them.
         pengvin_hle::runtime::use_console_timers();
+        if let Err(error) = pengvin_linux::thread::open_nursery() {
+            tracing::warn!(%error, "threads started by background work keep its low priority");
+        }
+        if let Err(error) = pengvin_linux::priority::ask() {
+            tracing::warn!(%error, "CPU priority was not asked for");
+        }
+        if scene_run() {
+            pengvin_core::cuts::offer_takes();
+        }
         if let Some(dir) = settings.dev.frame_work.as_ref() {
-            anyhow::ensure!(route, "frame work recording requires a benchmark route");
+            let scene = scene_run();
+            anyhow::ensure!(route || scene, "frame work recording requires a benchmark route or a scene");
             #[cfg(feature = "frame-work")]
-            pengvin_gpu::d3d12x::work::start(dir.as_ref(), settings.dev.frame_work_at.as_deref().unwrap_or("60"), settings.dev.frame_work_images)
-                .map_err(anyhow::Error::msg)?;
+            if scene {
+                use pengvin_core::takes::{Take, offer};
+                use pengvin_gpu::d3d12x::{pictures, witness, work};
+                work::open(dir.as_ref(), settings.dev.frame_work_images).map_err(anyhow::Error::msg)?;
+                witness::open(dir.as_ref()).map_err(anyhow::Error::msg)?;
+                pictures::open(dir.as_ref()).map_err(anyhow::Error::msg)?;
+                offer(Take { name: "work", start: work::ask, busy: work::busy });
+                offer(Take { name: "pictures", start: pictures::ask, busy: pictures::busy });
+                offer(Take { name: "witness", start: witness::ask, busy: witness::busy });
+            } else {
+                pengvin_gpu::d3d12x::work::start(dir.as_ref(), settings.dev.frame_work_at.as_deref().unwrap_or("60"), settings.dev.frame_work_images)
+                    .map_err(anyhow::Error::msg)?;
+            }
             #[cfg(not(feature = "frame-work"))]
             anyhow::bail!("recording frame work to {} needs the frame-work feature", dir.as_ref().display());
         }
@@ -385,7 +416,12 @@ fn resolve(discovery: Discovery<'_>) -> Result<(LaunchPlan<'_>, Vec<u8>)> {
     let plan = LaunchPlan {
         exe, hash, build,
         display: DisplayPlan { output, menu, scaling, shared, xess, interval_ms: frame_rate::asked_interval_ms() },
-        graphics: GraphicsPlan { selection, settings: graphics, sun: crate::shadows::Preset::from_graphics(graphics) },
+        graphics: GraphicsPlan {
+            selection,
+            settings: graphics,
+            sun: crate::shadows::Preset::from_graphics(graphics)
+                .with_fast_lighting(settings.title.fast_lighting),
+        },
         memory, patches,
         services: ServicePlan { mode, saves, route, rr_dir, require_rr },
     };
@@ -402,6 +438,9 @@ fn resolve_recording_plan(
             tracing::warn!("recording threads: unsupported title build, keeping stock 5 threads");
         }
         return pengvin_game::recording_threads::Plan::Stock;
+    }
+    if execute && decided.recording_wide {
+        return pengvin_game::recording_threads::Plan::Wide;
     }
     pengvin_game::recording_threads::Plan::resolve(
         settings.experiments.recording_threads.0 as usize,
@@ -445,7 +484,7 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
         pengvin_win32::psm::end_on_signals().map_err(anyhow::Error::msg)?;
         let run = &settings.run;
         let smart = run.precompile == crate::settings::Precompile::Smart && !plan.services.route;
-        pengvin_gpu::d3d12x::warm_objects(run.warm_objects, smart.then(|| title_dir.to_owned()));
+        pengvin_gpu::d3d12x::warm_objects(run.warm_objects, title_dir, smart);
     }
     if execute && let Some(set) = &settings.dev.title_set {
         let shadow = settings.paths.cache.join(format!("{:08X}/title-set", title.id));
@@ -470,6 +509,12 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
             settings.verified_xess().then(|| settings.paths.xess()),
         ).map_err(anyhow::Error::msg).inspect_err(startup_error(StartupStep::Upscaler))?;
     }
+    if settings.raw_reflections() {
+        pengvin_gpu::external::raw::offer();
+        if settings.regenerates_raw_reflections() {
+            pengvin_gpu::external::raw::allow_regeneration();
+        }
+    }
     let fsr4 = if xess && !shared {
         pengvin_hle::modules::fidelityfx::xess::ask(&settings.paths.xess(), &settings.paths.fsr4(), display.upscaler_quality)
             .map_err(anyhow::Error::msg).inspect_err(startup_error(StartupStep::Upscaler))?;
@@ -484,6 +529,7 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
             crate::shared_memory::start(&adapter);
         }
         selection.activate();
+        pengvin_gpu::vk::VkContext::global().inspect_err(startup_error(StartupStep::Adapter))?;
         if pengvin_hle::modules::bvh_builder::enable_if_supported() {
             println!("ray tracing    host acceleration structures (XboxBvhBuilder.dll replaced)");
         } else {
@@ -520,6 +566,11 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
     unsafe { plan.patches.recording.install(verified, base, size) }.map_err(anyhow::Error::msg)?;
     let dev = &settings.dev;
     let decided = crate::settings::decided();
+    pengvin_hle::modules::dstorage::on_file_fault(|file, fault| {
+        if let Some(channel) = crate::CHANNEL.get() {
+            channel.send(&crate::run::channel::Message::FileFault { file: file.to_owned(), fault });
+        }
+    });
     if let Some(workers) = plan.memory.workers {
         pengvin_hle::modules::dstorage::set_budget(workers);
         println!("streaming      at most {workers} workers unpack while the title simulates (dev.streaming_budget)");
@@ -564,7 +615,7 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
         Some(m) => match unsafe { crate::mips::install(base, m, pengvin_gpu::streamed::start, || {
             use crate::pengvin_menu::config;
             (!config::picked_lod_scale()).then(config::lod_scale)
-        }) } {
+        }, pengvin_gpu::pacing::render_room) } {
             Ok(sites) => println!("streamed       the mips group placed: {sites} sites"),
             Err(crate::mips::NotPlaced::Refused(why)) => {
                 println!("streamed       the mips group is not placed: {why}")
@@ -682,11 +733,23 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
     let graphics = plan.graphics.settings;
     unsafe {
         pengvin_game::job_workers::install(base, size);
+        pengvin_game::event_pool::install(base, size);
+        pengvin_game::vehicle_lod_distances::install(base, size);
         pengvin_game::x3d_fixes::install(base, size);
+        pengvin_game::task_delete_sync::install(base, size);
+        pengvin_game::world_clear_sync::install(base, size);
         pengvin_game::watchdog::apply_asked(base, size);
+        pengvin_game::photo_flash::apply(base, size);
         pengvin_game::weather::apply(base, size);
         pengvin_game::cull_area::apply(base, size);
+        let full = crate::settings::get().full_reflections();
+        if full || pengvin_gpu::external::raw::offered() {
+            pengvin_game::raw_reflections::install(base, size, full, pengvin_gpu::external::raw::begin);
+        }
+        pengvin_game::scene_pool::apply(base, size)?;
         pengvin_game::entity_components::install(base, size);
+        pengvin_game::entity_lookup::install(base, size);
+        pengvin_game::leg_ik_bound::install(base, size);
         pengvin_game::console_preset::apply(base, size, graphics.preset.key());
     }
     let sun = plan.graphics.sun;
@@ -785,12 +848,17 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
         pengvin_game::table_copies::drain_now,
         pengvin_game::table_copies::issued,
     );
-    pengvin_gpu::set_pool_table_scan(pengvin_game::table_copies::scan_pool_writes);
+    pengvin_gpu::set_pool_table_scan(
+        pengvin_game::table_copies::scan_pool_writes,
+        pengvin_game::table_copies::scan_pool_writes_ahead,
+    );
+    pengvin_game::table_copies::set_scan_ahead(pengvin_gpu::scan_table_writes_ahead);
     pengvin_gpu::set_table_copy_hold(
         pengvin_game::table_copies::try_rewrite,
         pengvin_game::table_copies::with_rewrite_batch,
     );
     pengvin_gpu::start_slot_map();
+    pengvin_game::table_copies::set_plain_by_sign(pengvin_gpu::plain_descriptors_by_sign);
     pengvin_game::table_copies::set_worker_pin(pengvin_gpu::topology::pin_background_worker);
     let tables_seen = unsafe {
         pengvin_game::table_copies::watch(
@@ -804,6 +872,16 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
     let frees_seen = unsafe { pengvin_game::title_frees::watch(base, size, pengvin_gpu::title_freed) };
     unsafe { pengvin_game::fence_polls::install(base, size, pengvin_gpu::title_fence_polled) };
     pengvin_gpu::slot_sources_seen(frees_seen, tables_seen);
+    let retail = hooks.is_some_and(|hooks| hooks.blake3 == pengvin_game::RETAIL_BLAKE3);
+    if tables_seen && retail {
+        unsafe { native_tables::install(base) };
+    }
+    if retail {
+        unsafe { mixer::install(base) };
+        pengvin_game::scene_tables::install(base);
+        pengvin_gpu::um::arena::set_live(pengvin_game::scene_tables::live);
+        unsafe { skins::install(base) }?;
+    }
     match gate_hooks {
         Some((hooks, gates, arena)) => {
             let code = |f: pengvin_game::hooks::Function| pengvin_game::gate_store::Code {
@@ -831,7 +909,13 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
             // title thread runs yet.
             unsafe { crate::arena::place(base, &arena) }
                 .map_err(|refused| anyhow::anyhow!("the title's structure arena could not be hooked: {refused}"))?;
-            unsafe { native_jobs::install(base, hooks) }?;
+            unsafe { native_jobs::install(base, hooks, crate::settings::get().title.fast_simulation) }?;
+            if let Some(plan) = &crate::settings::get().dev.cuts {
+                pengvin_core::cuts::announce();
+                if let Err(error) = pengvin_core::cuts::arrange(plan) {
+                    tracing::warn!(error, "cuts");
+                }
+            }
         }
         None => tracing::warn!(
             %hash,
@@ -843,6 +927,14 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
         pengvin_game::tupdate::install(base, size);
         if hooks.is_some() {
             pengvin_game::water_order::install(base);
+        }
+    }
+    if retail {
+        ahead::install(base);
+        // SAFETY: the hash names the retail image mapped at `base`, and no title thread runs yet.
+        unsafe {
+            pengvin_game::rain::install(base, size);
+            pengvin_game::rainrange::install(base, size);
         }
     }
     // SAFETY: `for_build` found the table's bytes in the mapped image, and no title thread runs yet.
@@ -968,6 +1060,15 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
     pengvin_win32::crt::set_command_line(&line);
     let route_run = plan.services.route;
     let mods = settings.title.mods.as_deref();
+    pengvin_runtime::phone::ask_with(|heading, description, default, max| {
+        let asked = pengvin_hle::settings::TextEntry {
+            heading: heading.to_owned(),
+            description: description.to_owned(),
+            default: default.to_owned(),
+            max,
+        };
+        (pengvin_hle::settings::settings().text_entry)(&asked)
+    });
     if let Some(mods_root) = mods {
         let prefs = crate::settings::written()
             .map(|w| crate::settings::legacy_mod_prefs(&w.file, w.profile.as_deref()))
@@ -1158,6 +1259,7 @@ fn play(Prepared { title, graphics: _graphics, services }: Prepared) -> Result<(
                 "title main",
             )
             .map_err(anyhow::Error::msg)?;
+            pengvin_linux::thread::prefer_latency();
             let (low, high) = stack_bounds();
             let teb = pengvin_loader::TebPeb::enter(low, high)?;
             let ran = pengvin_win32::thread::run_catching_exit(|| -> Result<u32> {
@@ -1178,11 +1280,13 @@ fn play(Prepared { title, graphics: _graphics, services }: Prepared) -> Result<(
                     println!("attached       {name}");
                 }
                 if let Some(rr_dir) = rr_dir {
+                    pengvin_gpu::external::rr::filter_full_size(crate::settings::get().display.full_regeneration);
                     if let Err(why) = pengvin_hle::modules::fidelityfx::rr::attach(&rr_dir) {
                         if require_rr {
                             anyhow::bail!("AMD Ray Regeneration unavailable: {why}");
                         }
                         tracing::warn!(%why, "AMD Ray Regeneration unavailable");
+                        pengvin_gpu::external::rr::unavailable();
                     }
                 }
                 if let Some(what) = pengvin_hle::modules::fidelityfx::attach().map_err(|why| anyhow::anyhow!("upscaler: {why}"))? {
@@ -1428,6 +1532,7 @@ mod tests {
             gpus: &rx_6750_xt,
             recording_defaulted: true,
             retail_build: false,
+            recording_cores: 5,
         });
         let auto_plan = resolve_recording_plan(&auto_rdna2, &auto_decided, true);
         assert!(matches!(auto_plan, Plan::Stock));
@@ -1443,6 +1548,7 @@ mod tests {
             gpus: &rx_6750_xt,
             recording_defaulted: true,
             retail_build: false,
+            recording_cores: 5,
         });
         let lighting_plan = resolve_recording_plan(&lighting, &lighting_decided, true);
         assert!(matches!(lighting_plan, Plan::LightingFirst));
@@ -1458,6 +1564,7 @@ mod tests {
             gpus: &rx_6750_xt,
             recording_defaulted: false,
             retail_build: false,
+            recording_cores: 5,
         });
         let explicit_plan = resolve_recording_plan(&explicit_threads, &explicit_decided, true);
         assert!(matches!(explicit_plan, Plan::Expanded { threads: 6, keep_async: false }));

@@ -23,7 +23,7 @@ pub(crate) mod guides;
 mod ngx;
 pub use crate::vk::ngx::Quality;
 pub use crate::settings::Dlss;
-pub use crate::upscaler::presets::{Active, Preset, Reconstruction};
+pub use crate::upscaler::presets::{Active, Arithmetic, Preset, Reconstruction};
 
 pub const ENGINE: &str = "libpengvin_dlss.so.2";
 
@@ -55,7 +55,10 @@ pub struct Files {
     folder: PathBuf,
     pub preset: Preset,
     pub native: bool,
+    /// The native libraries need PengVIn's NVML stand-in, as NVK has no NVML.
+    pub nvml: bool,
     pub reconstruction: Reconstruction,
+    pub arithmetic: Vec<Arithmetic>,
 }
 
 impl Files {
@@ -63,13 +66,19 @@ impl Files {
         Self {
             folder: folder.to_owned(),
             native: false,
+            nvml: false,
             preset,
             reconstruction,
+            arithmetic: Arithmetic::ALL.to_vec(),
         }
     }
 
     pub fn folder(&self) -> &Path {
         &self.folder
+    }
+
+    pub fn supports(&self, preset: Active) -> bool {
+        self.native_hint(preset).is_some() || self.arithmetic.iter().any(|&card| preset.runs_on(card))
     }
 
     pub fn native_hint(&self, preset: Active) -> Option<u32> {
@@ -85,7 +94,7 @@ impl Files {
     }
 
     pub fn requested(&self) -> impl Iterator<Item = Active> {
-        std::iter::once(self.preset.active()).chain(self.reconstruction.active())
+        std::iter::once(self.preset.active()).chain(self.reconstruction.active().filter(|&p| self.supports(p)))
     }
 }
 
@@ -325,6 +334,7 @@ struct Engine {
     raw: *mut c_void,
     output: [u32; 2],
     capacity: [u32; 2],
+    borrowed: guides::Borrowed,
     _model: Arc<Model>,
 }
 
@@ -358,6 +368,7 @@ impl Engine {
             born: sync::now(),
             output,
             capacity,
+            borrowed: guides::Borrowed::default(),
             _model: Arc::clone(model),
         })
     }
@@ -469,9 +480,15 @@ impl Upscaler {
         let _serial = RECORD.lock().unwrap_or_else(|e| e.into_inner());
         let mut active = self.preset;
         if let Some(rr) = self.rr.as_mut()
-            && let Some(guides) = guides::take(u, frame, &raw)
+            && let Some(mut guides) = guides::take(u, frame, &raw)
         {
             raw.reset = (frame.reset || self.previous != Some(rr.active)).into();
+            if super::raw::reconstructs()
+                && let Err(why) = guides.merge(u, frame)
+            {
+                static REFUSED: std::sync::Once = std::sync::Once::new();
+                REFUSED.call_once(|| tracing::warn!(%why, "DLSS RR: water and glass keep the scene's materials"));
+            }
             match rr.record(u.cmd, frame, raw, Some(guides)) {
                 Ok(()) => active = rr.active,
                 Err(why) => {
@@ -498,6 +515,9 @@ impl Upscaler {
                 Resolution::Transformer(engine) => engine.record(u, frame, raw)?,
                 Resolution::Adapter(slot) => slot.record(u.cmd, frame, raw, None)?,
             }
+        }
+        if active.ray() {
+            super::raw::reconstructed();
         }
         if self.previous != Some(active) {
             if !active.ray() && self.needs_camera() {
@@ -553,7 +573,7 @@ impl Transformer {
         Ok(Self { engine, model })
     }
 
-    fn record(&mut self, u: &Upscale, frame: &Frame, raw: RawFrame) -> Result<(), String> {
+    fn record(&mut self, u: &Upscale, frame: &Frame, mut raw: RawFrame) -> Result<(), String> {
         let lib = lib()?;
         let fits = self.engine.as_ref().is_some_and(|e| {
             e.output == frame.output
@@ -585,9 +605,22 @@ impl Transformer {
                 frame.render, engine.capacity
             ));
         }
+        // The engine's texture coordinates are fractions of its capacity, so a smaller frame has to be copied.
+        if engine.capacity == frame.render {
+            engine.borrowed.lend(&guides::sources(u, &raw, frame.render), &mut raw);
+            let lent = [raw.color, raw.motion, raw.depth].map(|plane| plane.view != 0);
+            static ONCE: OnceLock<()> = OnceLock::new();
+            if ONCE.set(()).is_ok() {
+                tracing::info!(colour = lent[0], motion = lent[1], depth = lent[2], "DLSS: reads the title's images without a copy");
+            }
+            if lent == [true; 3] {
+                // The engine waits for the work before it only when it copies an input.
+                sync::memory_barrier(u.cmd);
+            }
+        }
         // SAFETY: the engine records into the title's open list; the images are the title's, alive while it runs, and
-        // in GENERAL. The engine orders its work against everything before and after it with its own barriers.
-        if let Some(why) = error(unsafe { (lib.upscaler_record)(engine.raw, u.cmd, &raw) }) {
+        // in GENERAL. The engine orders its work against everything after it, and its copies against everything before.
+        if let Some(why) = error(unsafe { (lib.upscaler_record)(engine.raw, crate::vk::tape::driver(u.cmd), &raw) }) {
             return Err(why);
         }
         Ok(())

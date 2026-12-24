@@ -28,6 +28,15 @@ impl Kernel {
     }
 }
 
+pub(super) fn warm(vk: &backend::VkBackend) {
+    for &kernel in Kernel::ALL {
+        if !vk.keeps_objects() || !objects::warm::can_follow() {
+            break;
+        }
+        objects::warm::restore_kernel(vk, &kernel.module().0);
+    }
+}
+
 pub(crate) fn bound(kernel: Kernel) -> Option<&'static Arc<Bound>> {
     static BOUND: [OnceLock<Option<Arc<Bound>>>; Kernel::ALL.len()] = [const { OnceLock::new() }; Kernel::ALL.len()];
     BOUND[kernel as usize].get_or_init(|| {

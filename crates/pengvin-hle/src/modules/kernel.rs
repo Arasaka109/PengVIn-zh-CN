@@ -424,79 +424,6 @@ fn sides() -> Sides {
     })
 }
 
-fn pin_worker_core(
-    tid: i32,
-    sim: &pengvin_linux::cpu::CpuSet,
-) -> Option<&'static pengvin_linux::cpu::CpuSet> {
-    use pengvin_linux::{cpu, thread};
-    use std::sync::OnceLock;
-
-    const WORKERS: usize = FIRST_COMPLEX.count_ones() as usize;
-    static CORES: OnceLock<Option<[cpu::CpuSet; WORKERS]>> = OnceLock::new();
-    static OWNERS: pengvin_probe::Mutex<[u32; WORKERS]> = pengvin_probe::Mutex::new([0; WORKERS]);
-
-    let cores = CORES
-        .get_or_init(|| {
-            if let Some(groups) = pengvin_gpu::topology::plan().sim_groups {
-                return Some(std::array::from_fn(|i| groups[i / (WORKERS / 2)]));
-            }
-            let mut cores = Vec::new();
-            let mut covered = cpu::CpuSet::new();
-            for cpu in cpu::host().0.cpus.iter().filter(|c| sim.contains(c.id)) {
-                let pair = cpu.siblings.and(sim);
-                if pair.len() != 2 || !pair.contains(cpu.id) {
-                    return None;
-                }
-                if !covered.contains(cpu.id) {
-                    if !covered.and(&pair).is_empty() {
-                        return None;
-                    }
-                    covered = covered.or(&pair);
-                    cores.push((cpu.highest_perf, pair));
-                }
-            }
-            if covered != *sim || cores.len() != WORKERS {
-                return None;
-            }
-            cores.sort_by_key(|(perf, _)| std::cmp::Reverse(*perf));
-            let cores = std::array::from_fn(|i| cores[i].1);
-            tracing::info!(
-                ?cores,
-                "title.affinity: one physical core per simulation worker"
-            );
-            Some(cores)
-        })
-        .as_ref()?;
-    let tid = if tid == 0 {
-        pengvin_win32::thread::GetCurrentThreadId()
-    } else {
-        tid as u32
-    };
-    let info = thread::info(tid)?;
-    if !matches!(info.class, thread::Class::Title { .. }) {
-        return None;
-    }
-    let mut owners = OWNERS.lock().unwrap_or_else(|e| e.into_inner());
-    let index = owners
-        .iter()
-        .position(|&owner| owner == tid)
-        .or_else(|| owners.iter().position(|&owner| owner == 0))
-        .or_else(|| {
-            owners.iter().zip(cores).position(|(&owner, core)| {
-                match pengvin_linux::sys::affinity(owner as i32) {
-                    Ok(mask) => !cpu::CpuSet::from(mask).without(core).is_empty(),
-                    Err(err) => err.raw_os_error() == Some(libc::ESRCH),
-                }
-            })
-        })?;
-    let core = &cores[index];
-    cpu::pin(tid as i32, core).ok()?;
-    owners[index] = tid;
-    drop(owners);
-    tracing::debug!(tid, %core, "title.affinity: simulation worker");
-    Some(core)
-}
-
 mod affinity_asks {
     use pengvin_probe::Mutex;
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -584,19 +511,24 @@ fn set_thread_group_affinity(
     1
 }
 
+mod free_threads;
+pub use free_threads::{Awaited, set_awaited};
+
 fn move_to_side(sides: Sides, call: &str, thread: *mut c_void, mask: usize) -> Option<GroupAffinity> {
     let mut had = GroupAffinity::default();
     if host::get_thread_group_affinity(thread, &mut had) == 0 {
         return None;
     }
-    let side = side_of(mask);
+    if free_threads::awaited(thread) {
+        host::prefer_latency(thread);
+    }
+    let free = free_threads::asked(mask);
+    let side = if free { free_threads::side() } else { side_of(mask) };
     let cpus = sides.cpus(side);
-    let workers = mask == FIRST_COMPLEX && cpus != sides.cpus(Side::Render);
-    let applied = match cpus {
-        Some(cpus) => Some(host::set_thread_cpus(thread, cpus, workers)?),
-        None => None,
-    };
-    affinity_asks::note(call, mask as u64, side, applied);
+    if cpus.is_some_and(|cpus| !host::set_thread_cpus(thread, cpus, free)) {
+        return None;
+    }
+    affinity_asks::note(call, mask as u64, side, cpus);
     Some(had)
 }
 
@@ -748,23 +680,30 @@ mod host {
         ok
     }
 
-    pub(super) fn set_thread_cpus(
-        thread: *mut c_void,
-        cpus: &'static pengvin_linux::cpu::CpuSet,
-        workers: bool,
-    ) -> Option<&'static pengvin_linux::cpu::CpuSet> {
+    pub(super) fn set_thread_cpus(thread: *mut c_void, cpus: &pengvin_linux::cpu::CpuSet, free: bool) -> bool {
         let Some(tid) = pengvin_win32::thread::linux_tid(thread) else {
             set_last_error(super::ERROR_INVALID_HANDLE);
-            return None;
+            return false;
         };
-        if workers && let Some(core) = super::pin_worker_core(tid, cpus) {
-            return Some(core);
-        }
-        if pengvin_linux::cpu::pin(tid, cpus).is_err() {
+        let tid = if tid == 0 { pengvin_linux::sys::tid() as i32 } else { tid };
+        let pinned = if free {
+            pengvin_gpu::topology::pin_free_thread(tid, cpus)
+        } else {
+            pengvin_gpu::topology::pin_title_thread(tid, cpus)
+        };
+        if pinned.is_err() {
             set_last_error(super::ERROR_INVALID_PARAMETER);
-            return None;
+            return false;
         }
-        Some(cpus)
+        true
+    }
+
+    pub(super) fn prefer_latency(thread: *mut c_void) {
+        match pengvin_win32::thread::linux_tid(thread) {
+            Some(0) => pengvin_linux::thread::prefer_latency(),
+            Some(tid) => pengvin_linux::thread::prefer_latency_of(tid as u32),
+            None => {}
+        }
     }
 
     pub(super) fn set_thread_priority(thread: *mut c_void, priority: i32) -> i32 {

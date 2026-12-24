@@ -210,7 +210,7 @@ pub(crate) unsafe fn submit1(
     fence: VkFence,
     raw_submit: unsafe extern "system" fn(VkQueue, u32, *const c_void, VkFence) -> VkResult,
 ) -> VkResult {
-    if !is_active() || count == 0 || submits.is_null() {
+    if count == 0 || submits.is_null() {
         return unsafe { raw_submit(**queue, count, submits.cast(), fence) };
     }
     let slice = unsafe { std::slice::from_raw_parts(submits, count as usize) };
@@ -218,7 +218,7 @@ pub(crate) unsafe fn submit1(
         return unsafe { raw_submit(**queue, count, submits.cast(), fence) };
     };
     let batches: SmallVec<[_; 4]> = translated.iter().map(SubmitBatch::view).collect();
-    submit_marked(ctx, queue, &batches, fence, false)
+    ctx.graphics_queue().deliver(ctx, queue, &batches, fence, Some(false))
 }
 
 /// Calibrated GPU-to-host clock mapping (identical EMA drift model to Mesa `vk_frame_pacer_calibrate`).

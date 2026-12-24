@@ -172,7 +172,7 @@ unsafe extern "win64" fn relay(me: *mut c_void, event: *const Event) {
     }
 }
 
-const fn joaat(name: &str) -> u32 {
+pub(crate) const fn joaat(name: &str) -> u32 {
     let bytes = name.as_bytes();
     let mut h: u32 = 0;
     let mut i = 0;
@@ -463,6 +463,14 @@ impl KeyProfile {
 
     fn actions(&self, key: u32) -> &[u32] {
         self.by_key.iter().find(|(vk, _)| *vk == key).map_or(&[], |(_, ids)| ids)
+    }
+
+    // A binding alone cannot start the weapon wheel's grace period. While casting, the title
+    // disables the opener and the provisional wheel would swallow the next trigger press.
+    fn wheel_action(&self, key: u32, on: impl Fn(u32) -> bool) -> Option<u32> {
+        self.by_action.iter().find_map(|&(id, ref keys)| {
+            (WHEEL_ACTIONS.contains(&id) && keys.contains(&key) && (id != OPEN_WHEEL_ACTION || on(id))).then_some(id)
+        })
     }
 
     fn count(&self) -> usize {
@@ -768,7 +776,7 @@ impl ActionTable {
     }
 }
 
-fn find_action(id: u32) -> usize {
+pub(crate) fn find_action(id: u32) -> usize {
     ActionTable::read(base()).find(id)
 }
 
@@ -2637,7 +2645,8 @@ pub fn camera_key_poll() {
 const PICKUP: u32 = joaat("INPUT_PICKUP");
 const SCAN_TARGET: u32 = 0x113b_9618;
 const STUDY: u32 = joaat("INPUT_INTERACT_LOCKON_STUDY_BINOCULARS");
-const BINOCULARS: u32 = 0x9b1c_613c;
+// The two of the title's 168 weapons it flags as binoculars.
+const BINOCULARS: [u32; 2] = [0x9b1c_613c, 0xa120_af7b];
 static STUDY_ALLOWED: AtomicBool = AtomicBool::new(false);
 
 pub fn set_selected_weapon(weapon: Option<u32>) {
@@ -2645,7 +2654,7 @@ pub fn set_selected_weapon(weapon: Option<u32>) {
 }
 
 fn allows_study(weapon: Option<u32>) -> bool {
-    matches!(weapon, Some(0 | BINOCULARS))
+    weapon.is_some_and(|weapon| weapon == 0 || BINOCULARS.contains(&weapon))
 }
 
 #[derive(Clone, Copy)]
@@ -3345,10 +3354,7 @@ fn press_sources(me: Relay, key: u32, route: Capture) -> Press {
     }
     hold_stick(me, key);
     let mut aliases = Vec::new();
-    let wheel_action = profile().by_action.iter().find_map(|(id, keys)| {
-        (WHEEL_ACTIONS.contains(id) && keys.contains(&key)).then_some(*id)
-    });
-    if let Some(wheel_action) = wheel_action
+    if let Some(wheel_action) = profile().wheel_action(key, active)
         && (!slot_key || own.is_some()) && !route.menu && wheel_key_opens()
     {
         if wheel_action == OPEN_WHEEL_ACTION && lock(&WHEEL_HOLD).is_some_and(|(k, ..)| bound_slot(k).is_some()) {
@@ -4069,11 +4075,17 @@ fn watch_menus() {
         let mut bound = Vec::new();
         let mut script_stick = false;
         let mut next_bend_latched = bend_latched;
+        let mut look_prompt = false;
         if !next.wheel && !crate::turn::in_alt_view() && (!next.menu || no_real_menu) {
             let right = screen::source_active([0x3012, 0x3013]);
-            let candidate = !next.walking
-                && !on(VEH_ACCEL_ACTION)
-                && bend_axes(&screen::source_active([0x3010, 0x3011]), &right);
+            let candidate = if !next.walking && !on(VEH_ACCEL_ACTION) {
+                let left = screen::source_active([0x3010, 0x3011]);
+                look_prompt = !next.menu && prompt_up && on(MINIGAME_QUIT)
+                    && screen::look_only(&left, &right);
+                bend_axes(&left, &right)
+            } else {
+                false
+            };
             next_bend_latched = bend_step(bend_latched, candidate, prompt_up);
             script_stick = next_bend_latched;
             if script_stick {
@@ -4094,7 +4106,7 @@ fn watch_menus() {
         if sticks && cfg!(feature = "diagnostics") {
             log_unseen_right_stick(&bound, bound.contains(&LOOK_LR));
         }
-        let rotate = sticks && rotate_screen(prompt_up, bound.contains(&LOOK_LR), script_stick);
+        let rotate = sticks && (rotate_screen(prompt_up, bound.contains(&LOOK_LR), script_stick) || look_prompt);
         let gym = !menu && !wheel && typing_screen(walking, SCRIPT_TRIGGERS.into_iter().all(on), pad_first());
         next.tabs = tabs;
         next.cue = sticks && bound.contains(&CUE_AIM);
@@ -5110,6 +5122,25 @@ mod tests {
     }
 
     #[test]
+    fn a_disabled_weapon_wheel_does_not_claim_the_mouse() {
+        let mut profile = KeyProfile::default();
+        profile.bind(0x09, OPEN_WHEEL_ACTION);
+        profile.bind(0x32, OPEN_WHEEL_ACTION);
+        profile.bind(0x47, SELECT_ITEM_WHEEL);
+        for (key, weapon_enabled, expected) in [
+            (0x09, false, None),
+            (0x09, true, Some(OPEN_WHEEL_ACTION)),
+            (0x32, false, None),
+            (0x32, true, Some(OPEN_WHEEL_ACTION)),
+            (0x47, false, Some(SELECT_ITEM_WHEEL)),
+            (0x48, true, None),
+        ] {
+            let enabled = |id| id == SELECT_ITEM_WHEEL || (weapon_enabled && id == OPEN_WHEEL_ACTION);
+            assert_eq!(profile.wheel_action(key, enabled), expected, "key {key:#x}, weapon enabled {weapon_enabled}");
+        }
+    }
+
+    #[test]
     fn a_weapon_wheel_hold_needs_the_wheel_after_its_grace() {
         let ms = std::time::Duration::from_millis;
         assert!(wheel_hold_counts(true, true, false, ms(100)), "the wheel's actions come a frame or two after the key");
@@ -5826,6 +5857,7 @@ mod tests {
             (None, None),
             (Some(0xf6f0_83a9), None),
             (Some(0x9b1c_613c), Some((STUDY, 0x300b))),
+            (Some(0xa120_af7b), Some((STUDY, 0x300b))),
             (Some(0), Some((STUDY, 0x300b))),
         ] {
             assert_eq!(button(weapon), expected, "selected weapon {weapon:?}");

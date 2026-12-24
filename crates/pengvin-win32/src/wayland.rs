@@ -1730,25 +1730,20 @@ unsafe extern "C" fn dispatch_keyboard(
         // and retain the compositor's layout separately for typing.
         wl_keyboard::EVT_KEYMAP_OPCODE => {
             use std::os::fd::FromRawFd;
-            use std::os::unix::fs::FileExt;
             let format = unsafe { (*args).u };
             let fd = unsafe { (*args.add(1)).h };
             let size = unsafe { (*args.add(2)).u };
-            let layout = (|| {
-                if fd < 0 {
-                    return None;
-                }
+            let layout = if fd < 0 {
+                Err("no file descriptor".to_owned())
+            } else {
                 // SAFETY: wl_keyboard transfers ownership of this descriptor.
                 let file = unsafe { std::fs::File::from_raw_fd(fd) };
-                if format != 1 || size == 0 || size > 16 * 1024 * 1024 {
-                    return None;
-                }
-                let mut bytes = vec![0; size as usize];
-                file.read_exact_at(&mut bytes, 0).ok()?;
-                let text = CStr::from_bytes_with_nul(&bytes).ok()?;
-                crate::keyboard_layout::Layout::from_keymap(text)
-            })();
-            inner.state().keyboard_layout = layout;
+                crate::keyboard_layout::Layout::from_file(&file, format, size)
+            };
+            if let Err(why) = &layout {
+                tracing::warn!(format, size, "the compositor's keyboard layout could not be read, typing as US QWERTY: {why}");
+            }
+            inner.state().keyboard_layout = layout.ok();
         }
         wl_keyboard::EVT_ENTER_OPCODE => {
             let surface = unsafe { (*args.add(1)).o };

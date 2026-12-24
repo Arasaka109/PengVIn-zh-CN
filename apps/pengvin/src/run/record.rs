@@ -1,8 +1,10 @@
+use std::borrow::Cow;
 use std::fmt;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use pengvin_core::diagnostics::FileFault;
 use pengvin_win32::settings::WindowSystem;
 
 use super::child::Exit;
@@ -91,7 +93,7 @@ pub struct KernelReport {
 }
 
 /// Why a device loss happened, when the run's evidence says.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Cause {
     /// The kernel's RAM side for the card filled up.
@@ -100,11 +102,16 @@ pub enum Cause {
     GpuMemoryRebarOff,
     SystemMemory,
     Display(WindowSystem),
+    TitleFile { file: String, fault: FileFault },
 }
 
 impl Cause {
-    pub fn message(self) -> &'static str {
-        match self {
+    pub fn message(&self) -> Cow<'static, str> {
+        let text = match self {
+            Self::TitleFile { file, fault: FileFault::Damaged } => return format!("{file} is damaged. Copy it to the title folder again.").into(),
+            Self::TitleFile { file, fault: FileFault::Unreadable } => {
+                return format!("The disk failed to read {file}. Check the disk, then copy the file again.").into();
+            }
             Self::GpuMemory => "the GPU ran out of the system RAM it may use; close other programs using the GPU and try again",
             Self::GpuMemoryRebarOff => {
                 "the GPU ran out of the system RAM it may use because resizable BAR is off; turn on Above 4G Decoding \
@@ -114,12 +121,13 @@ impl Cause {
             Self::Display(WindowSystem::Wayland) => "Wayland failed: set Window system to Auto.",
             Self::Display(WindowSystem::X11) => "X11 failed: set Window system to Auto.",
             Self::Display(WindowSystem::Auto) => "Could not connect to Wayland or X11.",
-        }
+        };
+        text.into()
     }
 
-    pub fn said(self) -> String {
+    pub fn said(&self) -> String {
         match self {
-            Self::Display(_) => self.message().to_owned(),
+            Self::Display(_) | Self::TitleFile { .. } => self.message().into_owned(),
             Self::SystemMemory => format!("PengVIn ended the title: {}", self.message()),
             Self::GpuMemory | Self::GpuMemoryRebarOff => format!("GPU device lost: {}", self.message()),
         }

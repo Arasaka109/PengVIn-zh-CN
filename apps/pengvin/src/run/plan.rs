@@ -4,12 +4,13 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use pengvin_core::config::Source;
+use pengvin_core::mesa::Driver as MesaDriver;
 use serde::{Deserialize, Serialize};
 
 use pengvin_linux::input::pad;
 
 use super::bus::Bus;
-use super::driver::{Driver, Gpu};
+use super::driver::{Driver, Gpu, NVIDIA_CACHE_COMPATIBILITY};
 use super::failure::{At, Failure};
 use super::spec::driver_variable;
 use crate::settings::{Decided, Family, FastShaders, Launch, Resolved, Settings};
@@ -214,7 +215,6 @@ pub struct Steps {
 }
 
 pub enum Note {
-    Mesa(String),
     Graphics(crate::setup::Step, String),
     Hud,
     Memory,
@@ -342,8 +342,7 @@ impl Note {
 
     pub fn message(&self) -> &str {
         match self {
-            Self::Mesa(text)
-            | Self::Graphics(_, text)
+            Self::Graphics(_, text)
             | Self::Settings(text)
             | Self::Rebar(text)
             | Self::PageTables(text)
@@ -428,6 +427,8 @@ fn env(settings: &Settings, driver: &Driver, title: bool, mods: bool) -> BTreeMa
     };
     set("SDL_JOYSTICK_DISABLE_UDEV", "1");
     set("DISABLE_LSFGVK", "1");
+    // d4r's faster shaders for DLSS preset M, where the installed model has them.
+    set("D4R_ENGINE_M_FAST", "1");
     let tunables = if !title {
         STEP_TUNABLES
     } else if mods {
@@ -454,7 +455,7 @@ fn env(settings: &Settings, driver: &Driver, title: bool, mods: bool) -> BTreeMa
 fn dlssg_env(settings: &Settings, driver: &Driver, layer_path: Option<std::ffi::OsString>) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
     let mode = settings.display.frame_generation.dlssg();
-    if !settings.prepare_dlssg() || driver.is_proprietary_nvidia(settings) {
+    if driver.dlssg_through_nvxrt(settings) != Some(true) {
         return env;
     }
     let layer = settings.paths.dlssg().join(pengvin_gpu::vk::dlssg::LAYER_FOLDER);
@@ -466,7 +467,8 @@ fn dlssg_env(settings: &Settings, driver: &Driver, layer_path: Option<std::ffi::
     env.insert("NVXRT_CACHE".to_owned(), crate::setup::dlssg_cache(settings).to_string_lossy().into_owned());
     env.insert("NVXRT_TEX".to_owned(), "hw".to_owned());
     env.insert("NVXRT_ACC".to_owned(), "fast".to_owned());
-    if mode == pengvin_gpu::vk::dlssg::Mode::Lite {
+    // Full's fused launches need all their workgroups on the card at once, which the title's own work beside them prevents.
+    if mode == pengvin_gpu::vk::dlssg::Mode::Full {
         env.insert("NVXRT_GROUPS".to_owned(), "0".to_owned());
     }
     env
@@ -487,11 +489,24 @@ fn stamp(game: &GameDir, driver: &Driver, gpus: &[Gpu], settings: &Settings, dec
     if let Some(sun) = crate::shadows::Preset::from_graphics(&settings.graphics).shader_key() {
         field(&sun);
     }
-    let shaders = settings.display.fast_shaders;
+    if settings.raw_reflections() {
+        field(b"raw_reflections");
+    }
+    if settings.title.fast_lighting {
+        field(b"fast_lighting");
+    }
+    if !settings.dev.recoded_shaders {
+        field(b"translated_shaders");
+    }
+    let shaders = match settings.display.fast_shaders {
+        FastShaders::Auto if driver.mesa(settings) == Some(MesaDriver::Nvk) => FastShaders::Set(true),
+        shaders => shaders,
+    };
     if shaders != FastShaders::Set(false)
         && let Some(hash) = pengvin_gpu::d3d12x::precompile::native_shader_hash(shaders == FastShaders::Auto)
     {
-        if shaders == FastShaders::Auto {
+        // On NVK only Ada cards use every fast shader on Auto, so Auto and On never share a stamp.
+        if settings.display.fast_shaders == FastShaders::Auto {
             field(b"automatic_shaders");
         }
         field(hash.as_bytes());
@@ -515,12 +530,11 @@ fn stamp(game: &GameDir, driver: &Driver, gpus: &[Gpu], settings: &Settings, dec
         field(format!("{:#x} {} {}", gpu.vendor, gpu.device, gpu.revision).as_bytes());
     }
     for (key, value) in env(settings, driver, false, false) {
-        if driver.family == Family::Nvidia && key == "__GL_SHADER_DISK_CACHE_PATH" {
+        if driver.family == Family::Nvidia && matches!(key.as_str(), "__GL_SHADER_DISK_CACHE_PATH" | NVIDIA_CACHE_COMPATIBILITY) {
             continue;
         }
-        if driver.family == Family::Radv
-            && (key == "MESA_SHADER_CACHE_DIR"
-                || (key == "VK_DRIVER_FILES" && driver.icd.as_deref() == Some(&settings.paths.radv_icd())))
+        if ((key == "MESA_SHADER_CACHE_DIR" && (driver.family == Family::Radv || driver.mesa(settings).is_some()))
+            || (key == "VK_DRIVER_FILES" && driver.mesa(settings).is_some()))
             && !settings.driver.env.keys().any(|name| name.as_str() == key)
         {
             continue;
@@ -533,6 +547,11 @@ fn stamp(game: &GameDir, driver: &Driver, gpus: &[Gpu], settings: &Settings, dec
         field(hash.as_bytes());
     }
     Ok(Stamp { digest: hasher.finalize().to_hex().to_string(), nvidia: driver.family == crate::settings::Family::Nvidia })
+}
+
+fn recording_cores() -> usize {
+    let (host, placement) = pengvin_linux::cpu::host();
+    host.cores(&placement.render).len()
 }
 
 impl Plan {
@@ -580,13 +599,19 @@ impl Plan {
         if !lacking.is_empty() {
             notes.push(Note::files(&game, &lacking));
         }
-        if driver.icd.as_deref() == Some(settings.paths.radv_icd().as_path()) {
+        if let Some(kind) = driver.mesa(settings) {
             use crate::setup::{Step, mesa};
-            if let mesa::Installed::Broken { library } = mesa::Mesa::of(settings).installed() {
-                let title = Step::Mesa.title();
-                notes.push(Note::Graphics(Step::Mesa, format!("{title} needs {library}, which is gone from this system, and will be built again before launch")));
-            } else if let Some(note) = mesa::stale(settings) {
-                notes.push(Note::Mesa(note));
+            let title = kind.title();
+            match mesa::Mesa::of(settings).installed() {
+                mesa::Installed::Broken { library } => notes.push(Note::Graphics(
+                    Step::Mesa,
+                    format!("{title} needs {library}, which is gone from this system, and will be built again before launch"),
+                )),
+                mesa::Installed::Stale => notes.push(Note::Graphics(
+                    Step::Mesa,
+                    format!("{title} is from another PengVIn version and will be updated before launch"),
+                )),
+                mesa::Installed::Missing | mesa::Installed::Current => {}
             }
         }
         for step in crate::setup::pending(settings) {
@@ -635,6 +660,7 @@ impl Plan {
             gpus: &gpus,
             recording_defaulted,
             retail_build,
+            recording_cores: recording_cores(),
         });
         let exe = std::env::current_exe().at("this program's own file").map_err(|failure| vec![failure])?;
         let stamp = stamp(&game, &driver, &gpus, &settings, &decided).map_err(|failure| vec![failure])?;
@@ -757,6 +783,25 @@ mod tests {
     }
 
     #[test]
+    fn turning_fast_shaders_from_auto_to_on_precompiles_again_on_nvk() {
+        use super::{Driver, Family, FastShaders, GAME_EXE, GameDir, SHADERS, stamp};
+
+        let temp = tempfile::tempdir().unwrap();
+        let game = GameDir(temp.path().to_owned());
+        std::fs::write(game.path().join(SHADERS), []).unwrap();
+        std::fs::write(game.path().join(GAME_EXE), []).unwrap();
+        let mut settings = Settings::default();
+        settings.paths.cache = Place::new(temp.path());
+        let driver = Driver { family: Family::Nvidia, icd: Some(settings.paths.nvk_icd()), reason: String::new() };
+        let decided = Decided::outside_a_run(&settings.experiments);
+        settings.display.fast_shaders = FastShaders::Auto;
+        let auto = stamp(&game, &driver, &[], &settings, &decided).unwrap();
+
+        settings.display.fast_shaders = FastShaders::Set(true);
+        assert_ne!(stamp(&game, &driver, &[], &settings, &decided).unwrap(), auto);
+    }
+
+    #[test]
     fn each_sun_shadow_policy_with_hooks_has_its_own_precompile() {
         use super::{Driver, Family, GAME_EXE, GameDir, SHADERS, stamp};
         use pengvin_game::graphics_settings::Quality;
@@ -829,12 +874,12 @@ mod tests {
         let layer = Some("/deps/dlssg/nvxrt");
         for (family, icd, override_icd, mode, before, layer_path, groups) in [
             (Family::Nvidia, &proprietary, None, FrameGeneration::Full, None, None, None),
-            (Family::Nvidia, &nvk, None, FrameGeneration::Full, None, layer, None),
-            (Family::Nvidia, &proprietary, Some(&nvk), FrameGeneration::Full, None, layer, None),
+            (Family::Nvidia, &nvk, None, FrameGeneration::Full, None, layer, Some("0")),
+            (Family::Nvidia, &proprietary, Some(&nvk), FrameGeneration::Full, None, layer, Some("0")),
             (Family::Nvidia, &nvk, Some(&proprietary), FrameGeneration::Full, None, None, None),
             (Family::Radv, &radv, None, FrameGeneration::Off, None, None, None),
-            (Family::Radv, &radv, None, FrameGeneration::Lite, Some("/other"), Some("/deps/dlssg/nvxrt:/other"), Some("0")),
-            (Family::Radv, &radv, None, FrameGeneration::Full, Some("/deps/dlssg/nvxrt:/other"), Some("/deps/dlssg/nvxrt:/other"), None),
+            (Family::Radv, &radv, None, FrameGeneration::Lite, Some("/other"), Some("/deps/dlssg/nvxrt:/other"), None),
+            (Family::Radv, &radv, None, FrameGeneration::Full, Some("/deps/dlssg/nvxrt:/other"), Some("/deps/dlssg/nvxrt:/other"), Some("0")),
         ] {
             let mut settings = Settings::default();
             settings.driver.vulkan = Vulkan::Manifest { family, icd: Place::new(icd) };

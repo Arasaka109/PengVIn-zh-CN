@@ -591,6 +591,7 @@ unsafe fn query_pointer(api: &Api, conn: *mut c_void, root: u32) -> Option<(f64,
 }
 
 fn run() {
+    pengvin_linux::thread::prefer_latency();
     // SAFETY: only symbol addresses and XCB calls with valid handles are involved below.
     let Some(api) = (unsafe { load_api() }) else {
         tracing::warn!("Steam Input pointer bridge: libxcb/libxcb-xinput not available");

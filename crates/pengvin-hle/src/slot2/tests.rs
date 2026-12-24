@@ -349,6 +349,7 @@ fn extents_join_their_neighbours_when_given_back() {
     assert_eq!(free, [Extent { off: 0, len: 100 }]);
     assert_eq!(
         best_fit(
+            0,
             &[Extent { off: 1, len: 64 }, Extent { off: 96, len: 16 }],
             16,
             16
@@ -357,6 +358,7 @@ fn extents_join_their_neighbours_when_given_back() {
     );
     assert_eq!(
         best_fit(
+            0,
             &[Extent { off: 1, len: 64 }, Extent { off: 100, len: 16 }],
             16,
             16
@@ -365,7 +367,178 @@ fn extents_join_their_neighbours_when_given_back() {
         "100 aligns past the end"
     );
     assert_eq!(
-        top_fit(&[Extent { off: 0, len: 100 }], 16, 32),
+        top_fit(0, &[Extent { off: 0, len: 100 }], 16, 32),
         Some((0, 64))
+    );
+}
+
+#[test]
+fn alignments_use_absolute_va_and_alloc_high_normalizes_zero_align() {
+    // 1) Root arena base aligned to 4 MiB (not 8 MiB / 64 MiB):
+    let base_4m = HEAP + 4 * MIB;
+    let mut h = Heap::new(Fake::default());
+    h.reserved(base_4m, 4 * CHUNK);
+    let g = Guest::new(base_4m, 4 * CHUNK);
+
+    // Small low allocation requesting 8 MiB alignment must align absolute VA, not offset 0.
+    let va_low = low(&mut h, &g, 8 * MIB, 8 * MIB);
+    assert_ne!(va_low, 0);
+    assert!(va_low.is_multiple_of(8 * MIB), "va_low={va_low:#x}");
+    assert_eq!(va_low, base_4m + 4 * MIB);
+
+    // Small high allocation requesting 8 MiB alignment must also align absolute VA.
+    // SAFETY: `g` is a live guest allocator.
+    let va_high = unsafe { h.alloc_high(g.at(), 8 * MIB, 8 * MIB, false) };
+    assert_ne!(va_high, 0);
+    assert!(va_high.is_multiple_of(8 * MIB), "va_high={va_high:#x}");
+
+    // Large allocation on 4 MiB-aligned base requesting 0x100 alignment succeeds.
+    let va_large = low(&mut h, &g, CHUNK + MIB, 0x100);
+    assert_ne!(va_large, 0);
+    assert!(va_large.is_multiple_of(0x100));
+
+    // alloc_high with align == 0 and small align (1..5) must normalize instead of panicking.
+    // SAFETY: `g` is a live guest allocator.
+    let zero_align = unsafe { h.alloc_high(g.at(), 0x20, 0, false) };
+    assert_ne!(zero_align, 0);
+    assert!(zero_align.is_multiple_of(0x10));
+    let small_align = unsafe { h.alloc_high(g.at(), 0x20, 3, false) };
+    assert_ne!(small_align, 0);
+    assert!(small_align.is_multiple_of(4));
+
+    // 2) Root arena base aligned to 64 MiB (not 128 MiB): large 128 MiB alignment skips chunk 0.
+    let base_64m = HEAP + CHUNK;
+    let mut h2 = Heap::new(Fake::default());
+    h2.reserved(base_64m, 4 * CHUNK);
+    let g2 = Guest::new(base_64m, 4 * CHUNK);
+    let va_128m = low(&mut h2, &g2, 2 * CHUNK, 2 * CHUNK);
+    assert_eq!(va_128m, base_64m + CHUNK);
+    assert!(va_128m.is_multiple_of(2 * CHUNK));
+
+    // 3) Flat subheap whose base is only 0x100-aligned: 0x1000 alignment must align absolute VA.
+    let carve = low(&mut h2, &g2, 2 * MIB, 0x100);
+    let unaligned_sub_base = carve + 0x100;
+    let sub = Guest::new(unaligned_sub_base, MIB);
+    let sub_low = low(&mut h2, &sub, 0x1000, 0x1000);
+    assert_ne!(sub_low, 0);
+    assert!(sub_low.is_multiple_of(0x1000), "sub_low={sub_low:#x}");
+    assert_eq!(sub_low, unaligned_sub_base + 0xF00);
+    // SAFETY: `sub` is a live guest allocator.
+    let sub_high = unsafe { h2.alloc_high(sub.at(), 0x1000, 0x1000, false) };
+    assert_ne!(sub_high, 0);
+    assert!(sub_high.is_multiple_of(0x1000), "sub_high={sub_high:#x}");
+}
+
+#[test]
+fn high_allocation_larger_than_short_tail_chunk_does_not_underflow() {
+    let (mut h, g) = heap(SERIES_X);
+    // Series X ends with a 23 MiB short chunk (chunk 34). A 32 MiB high allocation must skip
+    // chunk 34 without underflowing `va - chunk_base` and land cleanly in chunk 33.
+    // SAFETY: `g` is a live guest allocator.
+    let va = unsafe { h.alloc_high(g.at(), 32 * MIB, 8 * MIB, false) };
+    assert_ne!(va, 0);
+    assert!(va.is_multiple_of(8 * MIB), "va={va:#x}");
+    assert!(va >= HEAP + 33 * CHUNK && va + 32 * MIB <= HEAP + 34 * CHUNK);
+    assert_eq!(h.backing.commits, [(HEAP + 33 * CHUNK, CHUNK, false)]);
+
+    // Also test `size <= len` where alignment rounds `va` below `chunk_base` on a 23 MiB tail.
+    let base_4m = HEAP + 4 * MIB;
+    let mut h2 = Heap::new(Fake::default());
+    h2.reserved(base_4m, CHUNK + 23 * MIB);
+    let g2 = Guest::new(base_4m, CHUNK + 23 * MIB);
+    // Chunk 1 starts at `base_4m + 64 MiB` (4 MiB-aligned, NOT 16 MiB-aligned) with len = 23 MiB;
+    // `(end_va - 20 MiB) & !(16 MiB - 1)` lands at `base_4m + 60 MiB < chunk_base`, so chunk 1 must
+    // be skipped without underflow and the allocation lands in chunk 0.
+    // SAFETY: `g2` is a live guest allocator.
+    let va2 = unsafe { h2.alloc_high(g2.at(), 20 * MIB, 16 * MIB, false) };
+    assert_ne!(va2, 0);
+    assert!(va2.is_multiple_of(16 * MIB), "va2={va2:#x}");
+    assert!(va2 >= base_4m && va2 + 20 * MIB <= base_4m + CHUNK);
+}
+
+#[test]
+fn large_allocation_aligns_within_committed_span_and_releases_original_chunks() {
+    let base_4m = HEAP + 4 * MIB;
+    let mut h = Heap::new(Fake::default());
+    h.reserved(base_4m, 4 * CHUNK);
+    let g = Guest::new(base_4m, 4 * CHUNK);
+
+    // 72 MiB with 8 MiB alignment on a 4 MiB-aligned root base must succeed within 2 chunks
+    // (4 MiB leading padding + 72 MiB = 76 MiB <= 128 MiB) and release the original chunk span.
+    let va = low(&mut h, &g, 72 * MIB, 8 * MIB);
+    assert_eq!(va, base_4m + 4 * MIB);
+    assert!(va.is_multiple_of(8 * MIB));
+    assert_eq!(h.backing.commits, [(base_4m, 2 * CHUNK, false)]);
+    assert_eq!(h.get_size(g.at(), va), 2 * CHUNK - 4 * MIB);
+    assert_eq!(g.field(ALLOCATED), 2 * CHUNK);
+
+    // A sub-heap carved on the aligned VA works and is dropped when the large allocation is freed.
+    let sub = Guest::new(va, 72 * MIB);
+    assert_eq!(low(&mut h, &sub, MIB, 0x1000), va);
+    // SAFETY: `g` is a live guest allocator.
+    unsafe { h.free(g.at(), va) };
+    assert_eq!(h.backing.releases, [(base_4m, 2 * CHUNK, false)]);
+    assert_eq!(h.stats().gpu_bytes, 0);
+    assert_eq!(h.stats().subheaps_dropped, 1);
+    // SAFETY: `g` is a live guest allocator.
+    assert_eq!(unsafe { h.largest_free(g.at()) }, 4 * CHUNK);
+
+    // 128 MiB with 128 MiB alignment on a 4 MiB-aligned base skips unused chunk 0 and commits 3 chunks.
+    let va_128m = low(&mut h, &g, 2 * CHUNK, 2 * CHUNK);
+    assert_eq!(va_128m, HEAP + 2 * CHUNK);
+    assert!(va_128m.is_multiple_of(2 * CHUNK));
+    assert_eq!(
+        *h.backing.commits.last().unwrap(),
+        (base_4m + CHUNK, 3 * CHUNK, false)
+    );
+    // SAFETY: `g` is a live guest allocator.
+    unsafe { h.free(g.at(), va_128m) };
+    assert_eq!(
+        *h.backing.releases.last().unwrap(),
+        (base_4m + CHUNK, 3 * CHUNK, false)
+    );
+    assert_eq!(h.stats().gpu_bytes, 0);
+
+    // 64 MiB (= CHUNK) with 64 MiB (= CHUNK) alignment on a 4 MiB-aligned base cannot fit inside
+    // any single chunk (60 MiB leading pad + 64 MiB > CHUNK) and must route directly to `large()`.
+    let va_chunk = low(&mut h, &g, CHUNK, CHUNK);
+    assert_ne!(va_chunk, 0);
+    assert!(va_chunk.is_multiple_of(CHUNK), "va_chunk={va_chunk:#x}");
+    assert!(va_chunk + CHUNK <= base_4m + 4 * CHUNK);
+    // SAFETY: `g` is a live guest allocator.
+    unsafe { h.free(g.at(), va_chunk) };
+    assert_eq!(h.stats().gpu_bytes, 0);
+
+    // High-end 72 MiB allocation with 8 MiB alignment on the 4 MiB-aligned base also succeeds
+    // and accounts the full committed span in HIGH_BYTES while reporting usable bytes via get_size.
+    // SAFETY: `g` is a live guest allocator.
+    let va_hi = unsafe { h.alloc_high(g.at(), 72 * MIB, 8 * MIB, false) };
+    assert_ne!(va_hi, 0);
+    assert!(va_hi.is_multiple_of(8 * MIB), "va_hi={va_hi:#x}");
+    assert!(va_hi + 72 * MIB <= base_4m + 4 * CHUNK);
+    assert_eq!(g.field(HIGH_BYTES), 2 * CHUNK);
+    assert_eq!(h.get_size(g.at(), va_hi), 0);
+}
+
+#[test]
+fn high_large_allocation_avoids_stranding_series_x_short_tail_chunk() {
+    // Two full 64 MiB chunks + a 23 MiB short tail (same tail geometry as Series X's slot 2).
+    let cap = 2 * CHUNK + 23 * MIB;
+    let (mut h, g) = heap(cap);
+    // Requesting 128 MiB high must place at HEAP (2 chunks) rather than HEAP + 23 MiB (3 chunks),
+    // leaving the 23 MiB tail chunk free for subsequent allocations.
+    // SAFETY: `g` is a live guest allocator.
+    let big = unsafe { h.alloc_high(g.at(), 2 * CHUNK, MIB, false) };
+    assert_eq!(big, HEAP);
+    assert_eq!(h.backing.commits, [(HEAP, 2 * CHUNK, false)]);
+    assert_eq!(g.field(HIGH_BYTES), 2 * CHUNK);
+    assert_eq!(g.field(END_OFFSET), 23 * MIB);
+
+    // A subsequent 16 MiB allocation must still fit in the remaining 23 MiB tail chunk.
+    let tail = low(&mut h, &g, 16 * MIB, MIB);
+    assert_eq!(tail, HEAP + 2 * CHUNK);
+    assert_eq!(
+        h.backing.commits,
+        [(HEAP, 2 * CHUNK, false), (HEAP + 2 * CHUNK, 23 * MIB, false)]
     );
 }

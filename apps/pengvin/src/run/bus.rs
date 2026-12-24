@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use pengvin_gpu::um::CARD_REACH_MIN;
 
-use super::driver::{AMD, Gpu};
+use super::driver::{AMD, Gpu, candidates};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Bus {
@@ -122,8 +122,10 @@ fn device(gpu: &Gpu) -> PathBuf {
 impl Bus {
     /// The card the title will run on: of the cards on a PCIe link, the one with the most memory. A discrete card
     /// with resizable BAR off still wins over integrated graphics, by the memory it lists rather than the window it has.
+    /// A card without a kernel driver the title can use only counts if there is no other.
     pub fn of(gpus: &[Gpu]) -> Option<Self> {
-        gpus.iter()
+        candidates(gpus, |_| true)
+            .into_iter()
             .filter_map(|gpu| Self::read(&device(gpu), gpu.vendor))
             .max_by_key(|bus| bus.memory.unwrap_or(bus.window))
     }
@@ -256,18 +258,9 @@ fn number<T: std::str::FromStr>(path: &Path) -> Option<T> {
     std::fs::read_to_string(path).ok()?.trim().parse().ok()
 }
 
-/// amdgpu's count of the card's memory, else the largest size any of its BARs can be resized to: in
-/// `resourceN_resize`, bit n stands for 2^n MiB.
+/// amdgpu's count of the card's memory, else the largest size any of its BARs can be resized to.
 fn memory(device: &Path) -> Option<u64> {
-    number(&device.join("mem_info_vram_total")).or_else(|| {
-        (0..6)
-            .filter_map(|bar| {
-                let sizes = std::fs::read_to_string(device.join(format!("resource{bar}_resize"))).ok()?;
-                let sizes = u64::from_str_radix(sizes.trim(), 16).ok().filter(|&sizes| sizes != 0)?;
-                (1u64 << 20).checked_mul(1u64.checked_shl(63 - sizes.leading_zeros())?)
-            })
-            .max()
-    })
+    number(&device.join("mem_info_vram_total")).or_else(|| pengvin_core::gpu::resizable_bar(device))
 }
 
 #[cfg(test)]
@@ -458,7 +451,15 @@ mod tests {
         // A Ryzen processor's graphics behind its own internal link, all of its 512 MB carve-out reached.
         let (_apu_root, apu) = card(&[Hop("0000:00:08.1", Some((16, 16))), Hop("0000:05:00.0", Some((16, 16)))], 512 << 20, Memory::Amdgpu(512 << 20));
         let (_nv_root, nv) = card(&SLOT, 256 << 20, Memory::Resizable(16 * GIB));
-        let bus = Bus::of(&[gpu(&apu, AMD), gpu(&nv, NVIDIA)]).unwrap();
-        assert_eq!((bus.vendor, bus.rebar()), (NVIDIA, Some(false)));
+        let cards = [gpu(&apu, AMD), gpu(&nv, NVIDIA)];
+        let shown = || Bus::of(&cards).map(|bus| (bus.vendor, bus.rebar())).unwrap();
+        assert_eq!(shown(), (NVIDIA, Some(false)));
+        let bind = |device: &Path, driver: &str| std::os::unix::fs::symlink(Path::new("../drivers").join(driver), device.join("driver")).unwrap();
+        bind(&nv, "vfio-pci");
+        assert_eq!(shown().0, NVIDIA, "no card has a kernel driver the title can use");
+        bind(&apu, "amdgpu");
+        assert_eq!(shown().0, AMD, "the larger card is kept for a virtual machine");
+        std::fs::remove_file(apu.join("current_link_width")).unwrap();
+        assert_eq!(Bus::of(&cards), None, "the title runs on graphics without a link");
     }
 }

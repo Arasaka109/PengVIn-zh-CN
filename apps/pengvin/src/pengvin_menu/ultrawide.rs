@@ -5,6 +5,7 @@ use super::gpu_caps;
 use super::hook::{hook_inline_n, hook_vtable_slot, read32, read64};
 use super::sys;
 use pengvin_hle::modules::fidelityfx;
+use pengvin_game::raw_reflections;
 use pengvin_game::resolution::{self, Fsr4Preset, Scaling, Upscaler};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
@@ -316,13 +317,16 @@ fn sync_upscaler_scale() {
         super::log(&format!("ultrawide: upscaler {} chosen; it applies on next launch", names()));
         return;
     }
-    if fidelityfx::switching() && external(picked) && running_upscaler().is_some_and(|(backend, _)| external(backend)) {
+    let reconstructs = gpu_caps::upscaler(picked) == Upscaler::Dlss && config::dlss_selection().1.active().is_some();
+    let full = reconstructs || crate::settings::get().display.traces_full_reflections();
+    let regrid = raw_reflections::full_grid().is_some_and(|grid| grid != full);
+    if !regrid && fidelityfx::switching() && external(picked) && running_upscaler().is_some_and(|(backend, _)| external(backend)) {
         UPSCALER_ASKED.store(false, Ordering::Release);
         REFRESH_PENDING.store(true, Ordering::Release);
         return;
     }
     REFRESH_PENDING.store(false, Ordering::Release);
-    if running_upscaler() == Some((picked, quality)) {
+    if !regrid && running_upscaler() == Some((picked, quality)) {
         return;
     }
     let base = GAME_BASE.load(Ordering::Relaxed);
@@ -339,6 +343,9 @@ fn sync_upscaler_scale() {
     if !unsafe { resolution::apply_live_upscaler(base, fsr, scale) } {
         super::log(&format!("ultrawide: upscaler {} not switched live: the title's bytes refused it", names()));
         return;
+    }
+    if regrid {
+        raw_reflections::set_grid(full);
     }
     if let Some(preset) = fsr {
         fidelityfx::switch(gpu_caps::upscaler(picked), preset, config::dlss_selection());

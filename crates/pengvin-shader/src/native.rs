@@ -906,6 +906,11 @@ pub fn fspx_used(meta: &[u8], graphics: bool) -> Vec<UsedResource> {
     fspx_records(meta, from).map(|(_, used)| used).unwrap_or_default()
 }
 
+pub fn graphics_storage(meta: &[u8]) -> bool {
+    fspx_records(meta, GRAPHICS_META_RECORDS)
+        .map_or(true, |(_, used)| used.iter().any(|u| u.kind == ResourceType::Uav))
+}
+
 fn fspx_records(
     meta: &[u8],
     from: usize,
@@ -1228,6 +1233,7 @@ pub fn graphics_stages(
 
 pub const PS_INPUT_FLAT: u32 = 1 << 10;
 pub const PS_INPUT_FP16: u32 = 1 << 19;
+pub const PS_INPUT_ATTR0_VALID: u32 = 1 << 24;
 pub const PS_INPUT_ATTR1_VALID: u32 = 1 << 25;
 
 pub fn interpolation_matches(code: &[u8], cntl: &[u32], in_control: u32, wave64: bool) -> Result<(), ShaderError> {

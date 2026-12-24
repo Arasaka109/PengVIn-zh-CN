@@ -32,7 +32,13 @@ use pengvin_core::measurement::{self, Task};
 pub(crate) enum Mode {
     #[default]
     Performance,
-    Record { images: bool },
+    Record {
+        images: bool,
+    },
+    Tuning {
+        full: bool,
+        automatic: bool,
+    },
 }
 
 #[derive(clap::Parser)]
@@ -46,7 +52,7 @@ pub(crate) struct Cli {
     config: run::Config,
     /// Run an authored camera route instead of the embedded one.
     #[arg(long, value_name = "FILE")]
-    route: Option<PathBuf>,
+    pub(super) route: Option<PathBuf>,
     /// Which shaders compile before the title starts.
     #[arg(long, value_enum)]
     precompile: Option<Precompile>,
@@ -55,7 +61,7 @@ pub(crate) struct Cli {
     export: Option<PathBuf>,
     /// Keep frame generation enabled during the benchmark (diagnostic run; records both base and shown/paced FPS).
     #[arg(long)]
-    allow_fg: bool,
+    pub(super) allow_fg: bool,
     /// Capture real FG inputs (color, depth, motion vectors, camera) to a `.pvfg` file during the measured segment for deterministic `fg-replay`.
     #[arg(long, value_name = "FILE")]
     capture_fg: Option<PathBuf>,
@@ -207,7 +213,7 @@ pub(crate) fn run_with(cli: Cli, reporter: &Reporter) -> anyhow::Result<ExitCode
             super::matrix::run(args)?;
             return Ok(ExitCode::SUCCESS);
         }
-        None => launch(&cli, reporter),
+        None => launch(&cli, reporter, None),
     };
     Ok(result.unwrap_or_else(|failure| run::refused(reporter, &[failure])))
 }
@@ -224,7 +230,11 @@ fn route_report(route: Option<&Path>, geometry: Option<&Path>) -> anyhow::Result
     Ok((passes, bytes))
 }
 
-fn launch(cli: &Cli, reporter: &Reporter) -> Result<ExitCode, Failure> {
+pub(super) fn launch(
+    cli: &Cli,
+    reporter: &Reporter,
+    trial: Option<&super::tuning::Trial>,
+) -> Result<ExitCode, Failure> {
     let manual = cli.route.as_ref().map(pengvin_core::paths::Place::new);
     let route = manual.as_deref().map_or(RouteSelection::BuiltIn, RouteSelection::Manual);
     let mut asked = cli.config.asked(None, cli.precompile)?;
@@ -237,7 +247,16 @@ fn launch(cli: &Cli, reporter: &Reporter) -> Result<ExitCode, Failure> {
         layer.dev.frame_work_at = Some(Some(crate::frame_work::rush_hour()));
         layer.dev.frame_work_images = Some(images);
     }
-    if manual.is_none() {
+    if let Some(trial) = trial {
+        asked.flags.push(run::gpu_flag(trial.gpu)?);
+        for (key, value) in trial.changes {
+            asked.flags.push(Flag::set(&format!("{key}={value}"))?);
+        }
+        layer.dev.script.benchmark_session = Some(Some(pengvin_core::paths::Place::new(
+            trial.dir.path().join("session.json"),
+        )));
+    }
+    if manual.is_none() || trial.is_some() {
         if cli.task.is_none() {
             layer.display.frame_interval = Some(pengvin_game::frame_rate::Interval::Ms(0.));
         }
@@ -270,7 +289,7 @@ fn launch(cli: &Cli, reporter: &Reporter) -> Result<ExitCode, Failure> {
     {
         layer.run.performance_history = Some(true);
     }
-    if !INSTRUMENTS.get().is_some_and(|(_, i)| i.configuration) {
+    if trial.is_none() && !INSTRUMENTS.get().is_some_and(|(_, i)| i.configuration) {
         layer.display.depth_of_field = Some(true);
     }
     layer.dev.script.benchmark_flight =
@@ -288,10 +307,18 @@ fn launch(cli: &Cli, reporter: &Reporter) -> Result<ExitCode, Failure> {
     let opened = if cli.task.is_some() {
         Session::measurement(&asked)
     } else {
-        Session::open(&asked, "pengvin benchmark", Setup::Benchmark(reporter))
+        let setup = if trial.is_some() {
+            Setup::Tuning
+        } else {
+            Setup::Benchmark(reporter)
+        };
+        Session::open(&asked, "pengvin benchmark", setup)
     };
     let session = match opened {
         Ok(session) => session,
+        Err(mut failures) if trial.is_some() && !failures.is_empty() => {
+            return Err(failures.remove(0));
+        }
         Err(failures) => return Ok(run::refused(reporter, &failures)),
     };
     configuration(&session.plan.settings, &session.plan.decided);
@@ -364,6 +391,9 @@ fn launch(cli: &Cli, reporter: &Reporter) -> Result<ExitCode, Failure> {
         return Ok(if done { ExitCode::SUCCESS } else { ExitCode::FAILURE });
     }
     let mut host = session.arm(session_id, route, cli.export.as_deref(), reporter)?;
+    if let Some(trial) = trial {
+        host.isolate(trial.dir.path());
+    }
     host.stream_samples = measuring;
     host.set_presentation(if cli.results {
         ResultsPresentation::Screen
@@ -373,7 +403,7 @@ fn launch(cli: &Cli, reporter: &Reporter) -> Result<ExitCode, Failure> {
     let (ran, before_title) = match passed {
         Ok(Passed::Done) => {
             let mut title = run::title_spec(&session.plan, &session.resolved, &[], None);
-            let _saves = (manual.is_none() && cli.task.is_none())
+            let _saves = ((manual.is_none() || trial.is_some()) && cli.task.is_none())
                 .then(|| run::benchmark_profile(&session.plan, &mut title.handoff))
                 .transpose()?;
             title.handoff.allocations = diagnostics;
@@ -409,6 +439,9 @@ fn launch(cli: &Cli, reporter: &Reporter) -> Result<ExitCode, Failure> {
                         if diagnostics && let Message::Performance { batch } = message {
                             run::emit(measurement::Event::Samples { batch });
                         } else {
+                            if let Some(trial) = trial {
+                                trial.observe(message);
+                            }
                             host.heard(message, lost);
                         }
                     },
@@ -424,7 +457,12 @@ fn launch(cli: &Cli, reporter: &Reporter) -> Result<ExitCode, Failure> {
             (Ok(None), Some(Status::PrecompileFailed))
         }
     };
-    let code = host.finish(&ran, true, before_title).unwrap_or(1);
+    let (code, status) = host
+        .finish(&ran, true, before_title)
+        .unwrap_or((1, Status::IncompleteEvidence));
+    if let Some(trial) = trial {
+        trial.ended(status, ran.as_ref().ok().and_then(Option::as_ref));
+    }
     if before_title.is_none() {
         reporter.event(Lifecycle::Phase {
             phase: LifecyclePhase::Title,
@@ -1215,7 +1253,7 @@ pub(crate) fn services(config: Option<PathBuf>, cards: Vec<(u32, u32)>) -> pengv
 fn experiment_profile(config: Option<&Path>, profile: Option<&str>, card: Option<(u32, u32)>) -> anyhow::Result<pengvin_experiments::Profile> {
     let mut flags = vec![Flag::without_mods()];
     if let Some(card) = card {
-        flags.extend(run::gpu_flags(card).map_err(|error| anyhow::anyhow!("{}", error.message()))?);
+        flags.push(run::gpu_flag(card).map_err(|error| anyhow::anyhow!("{}", error.message()))?);
     }
     let resolved = crate::settings::resolve(config, profile.filter(|p| *p != "default"), &flags)
         .map_err(|error| anyhow::anyhow!("{error}"))?;
@@ -1230,13 +1268,7 @@ fn experiment_profile(config: Option<&Path>, profile: Option<&str>, card: Option
         .gpu
         .map(|card| [card.vendor, card.device])
         .or_else(|| {
-            cards
-                .iter()
-                .filter(|card| {
-                    (card.vendor == run::driver::NVIDIA)
-                        == (driver.family == crate::settings::Family::Nvidia)
-                })
-                .max_by_key(|card| (card.boot, card.memory))
+            driver.selected_gpu(settings, &cards)
                 .and_then(|card| card.device_id().map(|device| [card.vendor, device]))
         });
     if matches!(
@@ -1260,7 +1292,7 @@ fn experiment_profile(config: Option<&Path>, profile: Option<&str>, card: Option
     Ok(pengvin_experiments::Profile {
         install_profile: pengvin_hle::modules::install_experiment_profile,
         gpu,
-        nvidia: driver.family == crate::settings::Family::Nvidia,
+        mesa: driver.mesa(settings),
         game: game.to_path_buf(),
         shader_cache: settings.paths.cache.to_path_buf(),
         deps: settings.paths.deps.to_path_buf(),

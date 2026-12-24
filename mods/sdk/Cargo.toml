@@ -7,7 +7,9 @@ description = "Build C++ mods for PengVIn's native mod host"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+# The CLI tool itself is GPL-3.0-or-later; it embeds MIT headers (`pengvin_mod.h`, `pengvin_mod.hpp`)
+# and MIT-0 starter templates (`templates/`).
+license = "GPL-3.0-or-later AND MIT AND MIT-0"
 publish.workspace = true
 
 [[bin]]

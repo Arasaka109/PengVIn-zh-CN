@@ -10,7 +10,7 @@ use pengvin_probe::Mutex;
 use super::super::backend::{
     VK_SHADER_STAGE_COMPUTE_BIT, VK_SHADER_STAGE_FRAGMENT_BIT, VK_SHADER_STAGE_MESH_BIT_EXT,
 };
-use super::super::objects::{Link, StageInput};
+use super::super::objects::StageInput;
 use super::super::{first_use, precompile};
 use super::{HEADER_LEN, ObjectStore, ObjectStoreIdentity, SET_ASIDE, check_entry};
 
@@ -34,7 +34,9 @@ impl Kind {
     pub(crate) fn accepts(self, input: &StageInput) -> bool {
         match self {
             Self::Compute => {
-                input.stage == VK_SHADER_STAGE_COMPUTE_BIT && input.link == Link::default()
+                input.stage == VK_SHADER_STAGE_COMPUTE_BIT
+                    && input.link.next_stage == 0
+                    && input.link.flags & !crate::vk::generated::INDIRECT_BINDABLE == 0
             }
             Self::Pixel => input.stage == VK_SHADER_STAGE_FRAGMENT_BIT,
             Self::Mesh => {
@@ -547,11 +549,15 @@ impl Alias {
         budget: usize,
         title: bool,
     ) -> Option<Vec<u8>> {
-        let (mut raw, digest) = read(
-            &store.entry_path(&self.input.key()),
-            MAX_BYTES.min(budget),
-            title,
-        )?;
+        let budget = MAX_BYTES.min(budget);
+        let content = store.content(&self.input.key());
+        let kept = store.kept(&content).filter(|raw| raw.len() <= HEADER_LEN + budget);
+        let (mut raw, digest) = kept
+            .and_then(|raw| {
+                let digest = check_entry(&raw).ok()?;
+                (digest.as_bytes() == &self.binary).then_some((raw, digest))
+            })
+            .or_else(|| read(&ObjectStore::entry_path_in(&store.root, &content), budget, title))?;
         if digest.as_bytes() != &self.binary {
             return None;
         }

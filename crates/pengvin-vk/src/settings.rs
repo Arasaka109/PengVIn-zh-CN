@@ -15,9 +15,45 @@ pub enum FsrPresenter {
     PacedOnly,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FsrMotion {
+    #[default]
+    Off,
+    Standard,
+    Adaptive,
+}
+
+pengvin_core::choices!(FsrMotion {
+    FsrMotion::Off => "Off",
+    FsrMotion::Standard => "Standard",
+    FsrMotion::Adaptive => "Adaptive",
+});
+
 impl FsrPresenter {
     pub fn paced(self, shown: u32) -> bool {
         shown >= 3 || self != Self::Amd
+    }
+
+    /// AMD's own presents need a compute queue to themselves. Without one PengVIn's presenter shows the frames.
+    /// `None` before the device is made.
+    pub(crate) fn paced_on(self, amd_queue: Option<bool>, shown: u32) -> bool {
+        amd_queue == Some(false) || self.paced(shown)
+    }
+}
+
+#[test]
+fn fsr_2x_is_paced_on_a_device_without_a_queue_for_amd() {
+    use FsrPresenter::{Amd, PreferPaced};
+    for (presenter, amd_queue, shown, paced) in [
+        (Amd, None, 2, false),
+        (Amd, Some(true), 2, false),
+        (Amd, Some(false), 2, true),
+        (Amd, Some(true), 3, true),
+        (PreferPaced, Some(true), 2, true),
+        (PreferPaced, Some(false), 2, true),
+    ] {
+        assert_eq!(presenter.paced_on(amd_queue, shown), paced, "{presenter:?} {amd_queue:?} {shown}");
     }
 }
 
@@ -30,13 +66,18 @@ pub struct Settings {
     /// `display.refresh_slots` at launch: frame generation presents one frame per refresh, mid-slot, VRR or not (the
     /// menu switches it live, [`crate::vk::dlssg::set_refresh_slots`]).
     pub refresh_slots: bool,
+    /// `display.xefg_async` at launch: XeFG runs on the compute queue where it can (the menu switches it live,
+    /// [`crate::vk::dlssg::set_xefg_async`]).
+    pub xefg_async: bool,
     pub fsr_frames: Option<crate::vk::dlssg::Shown>,
     pub fsr_presenter: FsrPresenter,
+    pub fsr_graphics_present: bool,
+    pub fsr_motion: FsrMotion,
     pub frame_generation_guard: bool,
     pub frame_warp: bool,
     pub hdr: Hdr,
     pub present_limit: Option<NonZeroU64>,
-    pub kept_mb: KeptMb,
+    pub kept_mb: Option<KeptMb>,
     pub linear_readback: bool,
     pub portable: Portable,
     pub compute_lanes: bool,
@@ -49,6 +90,8 @@ pub struct Settings {
     /// The `host_rt::parts` switched off at launch (`display.ray_tracing` Custom), as bits of `Part::bit`.
     pub ray_tracing_parts_off: u32,
     pub radiance_cache: bool,
+    pub fast_lighting: bool,
+    pub vrs_enabled: bool,
     /// `display.load_ray_tracing`: off, the title's prebuilt structures are never loaded and rays stay off for the whole run.
     pub load_ray_tracing: bool,
     pub dlss: Dlss,
@@ -63,6 +106,7 @@ pub struct Settings {
     /// `dev.marks`: per-call GPU breadcrumbs (`VK_AMD_buffer_marker`) and hung-call sampler.
     pub marks: bool,
     pub fast_shaders: Option<bool>,
+    pub recoded_shaders: bool,
     pub rdna1_spread_slots: bool,
     pub rdna1_parallel_regions: bool,
     pub rdna1_box_unroll: bool,
@@ -101,7 +145,10 @@ impl Card {
             return None;
         }
         let gpu = cards.iter().max_by_key(|gpu| (gpu.memory, gpu.boot))?;
-        (cards.len() == 1 || crate::vk::host::MenuFacts::discrete_rdna3(gpu.vendor, gpu.device_id()?)).then_some(gpu)
+        use crate::vk::host::{MenuFacts, Rdna};
+        let id = gpu.device_id()?;
+        (cards.len() == 1 || MenuFacts::discrete_rdna3(gpu.vendor, id)
+            || MenuFacts::resolve(gpu.vendor, id, "").rdna == Rdna::Rdna4).then_some(gpu)
     }
 }
 
@@ -304,7 +351,7 @@ pub struct Hdr {
 }
 
 pengvin_core::bounded!(
-    pub struct KeptMb(u64) = 512,
+    pub struct KeptMb(u64),
     megabytes if megabytes <= 1 << 20,
     "megabytes up to 1048576 (a terabyte)"
 );
@@ -329,13 +376,16 @@ impl Settings {
             splash: false,
             vsync: false,
             refresh_slots: false,
+            xefg_async: true,
             fsr_frames: None,
             fsr_presenter: FsrPresenter::Amd,
+            fsr_graphics_present: false,
+            fsr_motion: FsrMotion::Off,
             frame_generation_guard: false,
             frame_warp: false,
             hdr: Hdr::default(),
             present_limit: None,
-            kept_mb: KeptMb::default(),
+            kept_mb: None,
             linear_readback: false,
             portable: Portable::default(),
             compute_lanes: true,
@@ -346,6 +396,8 @@ impl Settings {
             ray_tracing: true,
             ray_tracing_parts_off: 0,
             radiance_cache: false,
+            fast_lighting: false,
+            vrs_enabled: false,
             load_ray_tracing: true,
             dlss: Dlss::Off,
             ngx: None,
@@ -357,6 +409,7 @@ impl Settings {
             discard: Discard::default(),
             marks: false,
             fast_shaders: Some(true),
+            recoded_shaders: true,
             rdna1_spread_slots: true,
             rdna1_parallel_regions: true,
             rdna1_box_unroll: true,

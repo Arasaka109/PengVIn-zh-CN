@@ -59,10 +59,7 @@ fn picked(listing: &str) -> Result<Option<String>, pengvin_gui::slint::PlatformE
     let (playthroughs, active, saves) = parse(listing);
     let saves = Rc::new(saves);
     let ui = PickWindow::new()?;
-    super::i18n::install(&ui);
-    if let Ok(preferences) = super::preferences::Preferences::load() {
-        ui.global::<Ink>().set_theme(preferences.theme());
-    }
+    super::dress(ui.global::<Ink>(), ui.global::<pengvin_gui::Locale>());
     let names: Vec<SharedString> = playthroughs.iter().map(|p| p.as_str().into()).collect();
     ui.set_playthroughs(ModelRc::new(VecModel::from(names)));
     ui.set_playthrough(i32::try_from(active).unwrap_or(0));

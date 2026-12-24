@@ -228,6 +228,7 @@ rows! {
     SID_FG_BACKEND = 20: frame_gen_backend, set_frame_gen_backend, i32, [FRAME_GENERATION] s => supported_generation(s.display.frame_generation as i32);
     SID_FG_MODE = 19: frame_gen_mode, set_frame_gen_mode, i32, [MULTIPLIER] s => s.display.frame_generation_frames.get() as i32 - 2;
     SID_REFRESH_SLOTS = 73: refresh_slots, set_refresh_slots, bool, [REFRESH_SLOTS] s => s.display.refresh_slots;
+    SID_XEFG_ASYNC = 99: xefg_async, set_xefg_async, bool, [XEFG_ASYNC] s => s.display.xefg_async;
     SID_FRAME_START = 23: frame_start, set_frame_start, i32, [FRAME_START] s => super::available_frame_start(s.display.frame_start as i32);
     SID_TAA = 30: taa_mode, set_taa_mode, i32, [ANTI_ALIASING] s => s.display.anti_aliasing.map_or_else(engine::boot_taa, |aa| aa as i32);
     SID_MBLUR = 31: motion_blur, set_motion_blur, bool, [MOTION_BLUR] s => super::picture_of(s).blur;
@@ -238,6 +239,7 @@ rows! {
     SID_TEX_DETAIL = 33: texture_detail, set_texture_detail, i32, [TEXTURE_DETAIL] s => i32::from(s.display.texture_detail.drop());
     SID_RAY_TRACING = 64: ray_tracing, set_ray_tracing, i32, [RAY_TRACING] s => s.display.ray_tracing as i32;
     SID_HDR_MODE = 34: hdr_mode, set_hdr_mode, i32, [HDR] s => shared::hdr_mode_of(s.display.hdr);
+    SID_PHONE_WALK = 47: phone_walk, set_phone_walk, bool, [PHONE_WALK] s => s.input.phone_walk;
     SID_ADAPTIVE_TRIGGERS = 58: adaptive_triggers, set_adaptive_triggers, bool, [ADAPTIVE_TRIGGERS] s => s.input.adaptive_triggers;
     SID_TRIGGER_STRENGTH = 74: trigger_strength, set_trigger_strength, f32, [TRIGGER_STRENGTH] s => s.input.trigger_strength.get();
     SID_RUMBLE_STRENGTH = 75: rumble_strength, set_rumble_strength, f32, [RUMBLE_STRENGTH] s => s.input.rumble_strength.get();

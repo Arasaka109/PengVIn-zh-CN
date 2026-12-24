@@ -18,8 +18,10 @@ impl Architecture {
         if !target.fast_shaders && !target.automatic_shaders {
             return None;
         }
+        if target.indexed_nvidia() {
+            return Some(Self::Nvidia);
+        }
         match (target.nvidia_shapes, target.addresses, target.descriptors) {
-            (true, Addresses::Rebased, Descriptors::Indexed) => Some(Self::Nvidia),
             (false, Addresses::Identity, Descriptors::Raw) => Some(match target.gfx {
                 HostGfx::Gfx10_1 => return None,
                 HostGfx::Gfx10_3 => Self::Rdna2,
@@ -197,7 +199,6 @@ mod deferred_textured_alpha_clip_pixel;
 mod deferred_textured_terrain_normal_tint_mesh;
 mod fluid_projection;
 mod foliage;
-mod lighting_outputs_no_half;
 mod prop_foliage_deferred_mesh_gfx103;
 mod radix_scatter;
 mod ray_bin_offsets;
@@ -277,6 +278,7 @@ fn select_shader(
     if code.is_empty()
         || opts.entry_point != "main"
         || opts.dispatch_threads
+        || opts.stage == ShaderStage::Mesh && opts.target.mesh_via_compute
         || opts.mesh_draws
         || opts.variants.is_some()
         || opts.harness.is_some()
@@ -300,8 +302,12 @@ fn select_shader(
     {
         return None;
     }
+    let addresses = match architecture {
+        Architecture::Nvidia => Addresses::Rebased,
+        _ => opts.target.addresses,
+    };
     let variant = shader.variants.iter().find(|v| {
-        v.addresses == opts.target.addresses
+        v.addresses == addresses
             && v.push == push
             && v.wave64
                 .is_none_or(|wave| opts.wave64 && wave == opts.target.wave64)
@@ -321,12 +327,6 @@ fn select_in(shaders: &'static [Shader], code: &[u8], opts: &ShaderOptions) -> O
 
 pub(super) fn select(code: &[u8], opts: &ShaderOptions) -> Option<Module> {
     select_in(SHADERS, code, opts)
-}
-
-pub(super) fn lighting_outputs(code: &[u8], opts: &ShaderOptions) -> Option<Module> {
-    let architecture = Architecture::of(&opts.target)?;
-    SHADERS.iter().filter(|shader| shader.explicit && shader.stage == ShaderStage::Compute)
-        .find_map(|shader| select_shader(shader, architecture, code, opts))
 }
 
 fn select_pair_in(
@@ -390,6 +390,17 @@ pub(super) fn hash(automatic: bool) -> Option<blake3::Hash> {
 }
 
 impl Module {
+    pub(super) fn assembled(&self, sm: u32) -> Option<(&'static str, &'static [u8], &'static [LiteralSamplerSlot])> {
+        let data: &[u8] = match (self.shader.name, sm) {
+            ("final_gather_nvidia", 89) => include_bytes!(concat!(env!("OUT_DIR"), "/gather.sm89")),
+            ("final_gather_nvidia", 120) => include_bytes!(concat!(env!("OUT_DIR"), "/gather.sm120")),
+            ("final_gather_transmission_nvidia", 89) => include_bytes!(concat!(env!("OUT_DIR"), "/transmission.sm89")),
+            ("final_gather_transmission_nvidia", 120) => include_bytes!(concat!(env!("OUT_DIR"), "/transmission.sm120")),
+            _ => return None,
+        };
+        Some((self.shader.name, data, self.variant.samplers))
+    }
+
     pub(super) fn hash(&self) -> blake3::Hash {
         **self.variant.hash
     }
@@ -596,11 +607,15 @@ pub(super) mod tests {
         }
     }
 
+    pub(super) fn vehicle_target() -> pengvin_shader::Target {
+        pengvin_shader::Target { storage_input_output16: false, ..crate::vk::host::nvidia_target() }
+    }
+
     pub(in crate::d3d12x) fn nvidia_vehicle_opts(vgprs: u16) -> ShaderOptions {
         ShaderOptions {
             stage: ShaderStage::Mesh,
             vgprs,
-            target: crate::vk::host::nvidia_target(),
+            target: vehicle_target(),
             float_mode: 0xc0,
             user_sgpr_count: 17,
             lds_bytes: 512,

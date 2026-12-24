@@ -313,7 +313,7 @@ fn area_at(areas: &[Area], t: f32) -> (usize, f32) {
     unreachable!("a flight has an area")
 }
 
-fn flight_pose(areas: &[Area], t: f32) -> Pose {
+pub(super) fn flight_pose(areas: &[Area], t: f32) -> Pose {
     let (k, s) = area_at(areas, t);
     pose(&areas[k].route, s)
 }
@@ -422,6 +422,7 @@ static GUARD_BASE: AtomicUsize = AtomicUsize::new(0);
 static HELD_BACK: AtomicU32 = AtomicU32::new(0);
 
 pub(crate) fn disarm() {
+    super::view_phase::clear();
     GUARDED.store(0, Ordering::Release);
 }
 
@@ -1921,6 +1922,7 @@ impl Flight {
     }
 
     fn finish(&mut self, end: BenchmarkEnd) -> Option<BenchmarkExit> {
+        super::view_phase::clear();
         self.phase = if self.benchmark.is_some() { Phase::Results } else { Phase::Done };
         if let Some(benchmark) = &mut self.benchmark {
             benchmark.end_focus_loss(benchmark.hooks.now());
@@ -2348,6 +2350,7 @@ impl Flight {
                     {
                         let last = areas[0].route.last().expect("a parsed route has waypoints");
                         let last = stationary_pose(last);
+                        super::view_phase::clear();
                         place(n, f.camera, &last);
                         title.focus(last.at, last.velocity);
                         b.landed = true;
@@ -2355,7 +2358,7 @@ impl Flight {
                     }
                     if let Some(closed) = self.benchmark.as_ref().and_then(Benchmark::close) {
                         end(f, n, &title, true);
-                        say(frame, format_args!("done"));
+                        say(frame, format_args!("done, retimed={}", super::view_phase::retimed_count()));
                         return self.finish(closed);
                     }
                     end(f, n, &title, true);
@@ -2363,7 +2366,14 @@ impl Flight {
                         super::stretch_end();
                     }
                     let held_back = HELD_BACK.load(Ordering::Relaxed);
-                    say(frame, format_args!("done, retakes={}, held_back={held_back}", f.retakes));
+                    say(
+                        frame,
+                        format_args!(
+                            "done, retakes={}, held_back={held_back}, retimed={}",
+                            f.retakes,
+                            super::view_phase::retimed_count()
+                        ),
+                    );
                     super::ended(super::End::Done);
                     return self.finish(BenchmarkEnd::Interrupted);
                 }
@@ -2377,6 +2387,14 @@ impl Flight {
                     return self.abort();
                 }
                 place(n, f.camera, &p);
+                if !loading && f.moving.is_none() {
+                    let start = total(&areas[..k]);
+                    let route = &areas[k].route;
+                    let moving_window = start + hold(route)..start + length(route);
+                    super::view_phase::record(n, f.camera, &p, areas, f.made, moving_window);
+                } else {
+                    super::view_phase::clear();
+                }
                 title.focus(p.at, p.velocity);
                 let state = title.read(f.director + RENDER_STATE);
                 if state > 1 {
@@ -2454,6 +2472,7 @@ impl Flight {
         place(n, camera, &p);
         camera_call(n, Native::SetCamActive, camera, &[1], 0);
         HELD_BACK.store(0, Ordering::Relaxed);
+        super::view_phase::reset_count();
         GUARDED.store(director, Ordering::Release);
         title.render(director, true);
         title.focus(p.at, p.velocity);
