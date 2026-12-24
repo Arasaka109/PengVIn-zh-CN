@@ -32,6 +32,15 @@ const POOL_COUNT: u64 = 0xc;
 const POOL_STATES: u64 = 0x28;
 const POOL_LIVE: u64 = 0x30;
 
+const MAP_TYPE_REFUSED: u64 = 0x524_8f91;
+const MAP_TYPES: [(u64, &str); 3] = [
+    (0x98f_14d0, "map types"),
+    (0x98f_14d8, "interiors"),
+    (0x98f_14e0, "timed types"),
+];
+const MAP_FILES_KEPT: u64 = 0x7c2_1ba4;
+const POOL_USED: u64 = 0x10;
+
 const INTERPRET: u64 = 0x3de_2550;
 const INTERPRET_THREAD: u64 = 0x58;
 const THREAD_INSTANCE: u64 = 0x8;
@@ -80,6 +89,7 @@ impl<'a> Title<'a> {
     pub fn notes(&self, mod_archives: bool, reached: Option<u64>) -> Vec<String> {
         let mut notes = self.freed();
         notes.extend(self.updated());
+        notes.extend(self.map_types());
         if notes.is_empty() {
             notes.extend(self.held(reached));
         }
@@ -226,6 +236,21 @@ impl<'a> Title<'a> {
             _ => return None,
         };
         Some(format!("Updated {}; {from}", self.pointer(node.gpr[RSI])))
+    }
+
+    fn map_types(&self) -> Option<String> {
+        let rip = self.frames.first()?.rip;
+        (self.offset(rip) == Some(MAP_TYPE_REFUSED)).then_some(())?;
+        let mut text = "In use:".to_owned();
+        for (at, name) in MAP_TYPES {
+            let pool = self.memory.u64(self.base + at, 0)?;
+            let used = self.memory.u32(pool, POOL_USED)?;
+            let size = self.memory.u32(pool, POOL_COUNT)?;
+            let _ = write!(text, " {used} of {size} {name},");
+        }
+        let kept = self.memory.u32(self.base + MAP_FILES_KEPT, 0)?;
+        let _ = write!(text, " {kept} map files kept");
+        Some(text)
     }
 
     fn named(&self, program: u64) -> Option<Option<u32>> {

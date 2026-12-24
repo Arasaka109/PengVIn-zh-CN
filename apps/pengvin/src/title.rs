@@ -1,4 +1,5 @@
 mod ahead;
+mod map_types;
 mod mixer;
 mod native_jobs;
 pub(crate) use native_jobs::prepare::assets;
@@ -780,6 +781,7 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
         pengvin_game::entity_lookup::install(base, size);
         pengvin_game::leg_ik_bound::install(base, size);
         pengvin_game::secmo_colliders::install(base, size);
+        pengvin_game::ccd_pair_lookup::install(base, size);
         pengvin_game::console_preset::apply(base, size, graphics.preset.key());
     }
     let sun = plan.graphics.sun;
@@ -908,6 +910,7 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
         unsafe { native_tables::install(base) };
     }
     if retail {
+        unsafe { map_types::install(base) }?;
         unsafe { mixer::install(base) };
         unsafe { mixer::chains::install(base) }?;
         pengvin_game::scene_tables::install(base);
