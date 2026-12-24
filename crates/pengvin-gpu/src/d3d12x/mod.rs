@@ -43,6 +43,7 @@ pub(crate) mod rq_null_tlas;
 pub(crate) mod sample_mask;
 mod screen_look;
 pub(crate) mod screens;
+pub mod sky;
 pub(crate) mod streamed_textures;
 pub(crate) mod host_textures;
 pub mod streamed;

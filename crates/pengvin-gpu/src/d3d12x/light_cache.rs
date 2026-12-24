@@ -326,7 +326,7 @@ fn take<T>(queue: &mut VecDeque<T>, wanted: impl Fn(&T) -> bool) -> Option<T> {
     queue.drain(..=at).next_back()
 }
 
-fn descriptor(table: u32, slot: u32) -> Option<(u64, [u32; 4])> {
+pub(super) fn descriptor(table: u32, slot: u32) -> Option<(u64, [u32; 4])> {
     let mut bytes = [0; 16];
     crumbs::peek(u64::from(table) + u64::from(slot) * 32, &mut bytes).then_some(())?;
     let words = std::array::from_fn(|at| u32::from_le_bytes(bytes[at * 4..][..4].try_into().unwrap()));

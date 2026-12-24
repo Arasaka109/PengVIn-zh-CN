@@ -14,7 +14,7 @@ use crate::d3d12x::backend::{
     VK_STRUCTURE_TYPE_COPY_DEVICE_MEMORY_INFO_KHR, VK_STRUCTURE_TYPE_DEVICE_MEMORY_COPY_KHR,
 };
 use crate::resource::{ConsoleLinearLayout, ResourceDesc};
-use crate::vk::dlssg::capture::{Pending, capture_images};
+use crate::vk::dlssg::capture::capture_images;
 use crate::vk::ffi::{
     VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_ACCESS_2_HOST_READ_BIT, VK_PIPELINE_STAGE_2_HOST_BIT,
 };
@@ -273,11 +273,11 @@ impl<T: Lands + 'static> Readbacks<T> {
     }
 }
 
-type CaptureFrame = Pending<{ crate::external::capture::FrameMeta::SIZE }>;
+type Land = Box<dyn FnOnce(&[u8]) + Send>;
 
 struct Capture {
-    pending: Mutex<Option<CaptureFrame>>,
-    _buffer: Arc<()>,
+    pending: Mutex<Option<Land>>,
+    bytes: u64,
 }
 
 impl Lands for Capture {
@@ -286,7 +286,7 @@ impl Lands for Capture {
     }
 }
 
-static FRAMES: Readbacks<Capture> = Readbacks::new("upscaler frames", Usage::Readback);
+static FRAMES: Readbacks<Capture> = Readbacks::new("captured images", Usage::Readback);
 static COPIES: Readbacks<TargetCopy> = Readbacks::new("target copies", Usage::Readback);
 static VALUES: Readbacks<Vec<ValueSpan>> = Readbacks::new("value writes", Usage::Values);
 
@@ -651,14 +651,14 @@ pub(crate) fn record_copies_marked_for_cmd(
 }
 
 pub(crate) fn capture(
-    vk: &VkBackend, cmd: VkCommandBuffer, frame: CaptureFrame, buffer: Arc<()>,
+    vk: &VkBackend, cmd: VkCommandBuffer, bytes: usize, land: Land,
     images: &[(VkImage, usize, u32, [u32; 2])],
 ) -> bool {
-    let Some(staging) = FRAMES.pool.take(vk.ctx, frame.bytes as u64) else { return false };
+    let Some(staging) = FRAMES.pool.take(vk.ctx, bytes as u64) else { return false };
     before_copy(vk, cmd);
     capture_images(vk.ctx, cmd, staging.buffer, images);
     after_copy(vk, cmd);
-    let capture = Capture { pending: Mutex::new(Some(frame)), _buffer: buffer };
+    let capture = Capture { pending: Mutex::new(Some(land)), bytes: bytes as u64 };
     FRAMES.record(cmd, [FRAMES.stage(capture, staging)]);
     true
 }
@@ -800,10 +800,10 @@ fn drain_frames(reached: impl FnMut(VkSemaphore, u64) -> bool) {
     FRAMES.drain(reached, |ready| {
         for item in ready {
             let mut pending = item.staged.what.pending.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(frame) = pending.take()
-                && let Some(pixels) = item.bytes(0, frame.bytes as u64)
+            if let Some(land) = pending.take()
+                && let Some(pixels) = item.bytes(0, item.staged.what.bytes)
             {
-                frame.send(pixels);
+                land(pixels);
             }
         }
         ready.len()

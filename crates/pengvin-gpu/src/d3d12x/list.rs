@@ -3907,6 +3907,19 @@ impl CommandList {
         }
     }
 
+    #[cold]
+    fn copy_sky(&mut self, program: u32) {
+        let Some(vk) = backend::get() else { return };
+        self.flush_compute_pass();
+        self.end_rendering();
+        self.title_work_outside();
+        self.rest_begun();
+        if super::sky::copy(vk, self.cmd, program, [self.compute_user[4], self.compute_user[5]]) {
+            self.pen.own(self.cmd, *b"SKYR", program);
+            self.rest();
+        }
+    }
+
     fn dispatch(&mut self, threads: Option<[u32; 3]>, call: DrawCall) {
         self.dispatches_recorded += u64::from(call.dispatches());
         if self.cmd == 0 {
@@ -3919,6 +3932,9 @@ impl CommandList {
         }
         if self.shadows_traced && pso.regeneration != Some(crate::external::rr::Role::Shadows) {
             self.finish_shadows();
+        }
+        if let Some(program) = super::sky::wanted(|| pso.compute_program_id()) {
+            self.copy_sky(program);
         }
         let queued = match call {
             DrawCall::Dispatch(groups) if groups.into_iter().all(|n| (1..=65535).contains(&n)) => {
