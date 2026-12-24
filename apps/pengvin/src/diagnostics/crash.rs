@@ -2,6 +2,7 @@ mod locks;
 mod minidump;
 mod modules;
 mod process;
+mod queues;
 mod title;
 mod walk;
 
@@ -776,7 +777,7 @@ impl Collector {
         let notes = crashed
             .and_then(|thread| {
                 let frames = traced(&modules, thread)?.frames;
-                let title = title::Title::of(pid, &modules, &regions, &frames)?;
+                let title = title::Title::of(pid, &modules, &regions, &frames, host, when)?;
                 let reached = event
                     .as_ref()
                     .filter(|event| event.operation != external::Operation::None)

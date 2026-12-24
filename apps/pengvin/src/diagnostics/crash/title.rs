@@ -1,7 +1,8 @@
 use std::fmt::Write;
+use std::time::Duration;
 
 use pengvin_core::diagnostics::crash::Target;
-use pengvin_linux::crash::external::Operation;
+use pengvin_linux::crash::external::{Host, Operation};
 use pengvin_linux::mem::SPACE;
 use pengvin_loader::TitleFrames;
 use pengvin_profile::unwind::{RSP, Registers};
@@ -25,6 +26,22 @@ const NODE_UPDATE: u64 = 0xc_7b00;
 const NODE_UPDATED: u64 = 0xc_7b14;
 const TREE_UPDATE: u64 = 0x4f6_23a0;
 const TREE_SLOT: u64 = 0x10;
+
+const BUILDS: [u64; 2] = [0xad_3e90, 0xdd_17f0];
+const BUILT: u64 = 0x8;
+const BUILT_TAG: u64 = 0xf;
+const MODEL: u64 = 0x20;
+const MODEL_INDEX: u64 = 0x5c;
+const NO_MODEL: u32 = 0x3f_ffff;
+const MODELS: u64 = 0x76d_5c98;
+const MODELS_STRIDE: u64 = 0x76d_5ca0;
+const MODELS_USED: u64 = 0x76d_5cc0;
+const MODEL_KEY: u64 = 0x60;
+const PLAYER: u64 = 0xab5_6e38;
+
+const STREAMED: u64 = 0x9e1_dac0;
+const STREAMED_SIZE: u64 = 0x8;
+const STREAMED_ON_CARD: u64 = 0x10;
 
 const TASK_POOL: u64 = 0x9fe_efc0;
 const POOL_SIZE: u64 = 0x8;
@@ -62,6 +79,8 @@ pub struct Title<'a> {
     regions: &'a [Region],
     memory: Memory,
     frames: &'a [Registers],
+    host: &'a Host,
+    when: Duration,
 }
 
 impl<'a> Title<'a> {
@@ -70,6 +89,8 @@ impl<'a> Title<'a> {
         modules: &'a Modules,
         regions: &'a [Region],
         frames: &'a [Registers],
+        host: &'a Host,
+        when: Duration,
     ) -> Option<Self> {
         let (base, image) = modules.all().iter().find_map(|module| match &module.code {
             Code::Title(image) if module.name == GAME_EXE => Some((module.start, image)),
@@ -83,6 +104,8 @@ impl<'a> Title<'a> {
             regions,
             memory: Memory::of(pid)?,
             frames,
+            host,
+            when,
         })
     }
 
@@ -93,6 +116,7 @@ impl<'a> Title<'a> {
         if notes.is_empty() {
             notes.extend(self.held(reached));
         }
+        notes.extend(self.built());
         notes.extend(self.script(mod_archives));
         notes
     }
@@ -171,6 +195,67 @@ impl<'a> Title<'a> {
         format!("{at:#x}: {place}, {holds}")
     }
 
+    fn streamed(&self, at: u64) -> Option<String> {
+        let window = self.memory.u64(self.base + STREAMED, 0)?;
+        let size = self.memory.u64(self.base + STREAMED, STREAMED_SIZE)?;
+        let on_card = self.memory.u64(self.base + STREAMED, STREAMED_ON_CARD)?;
+        let into = [window, on_card]
+            .into_iter()
+            .find_map(|start| at.checked_sub(start).filter(|&into| into < size))?;
+        let mut holds = self.host.holds(window + into);
+        holds.retain(|held| held.at <= self.when);
+        let ago = |at: Duration| (self.when - at).as_secs_f32();
+        let last = holds.first()?;
+        if last.given_back {
+            return Some(format!("given back {:.2} s ago", ago(last.at)));
+        }
+        let mut text = format!("{:#x} bytes handed out {:.2} s ago", last.len, ago(last.at));
+        if let Some(before) = holds.iter().find(|held| held.given_back) {
+            let _ = write!(text, ", given back {:.2} s ago", ago(before.at));
+        }
+        Some(text)
+    }
+
+    fn told(&self, at: u64) -> String {
+        let mut text = self.pointer(at);
+        if let Some(streamed) = self.streamed(at) {
+            text.push_str(", ");
+            text.push_str(&streamed);
+        }
+        text
+    }
+
+    fn model(&self, index: u32) -> Option<u64> {
+        let index = index & NO_MODEL;
+        let used = self.memory.u64(self.base + MODELS_USED, 0)?;
+        let used = self.memory.u32(used, u64::from(index / 32) * 4)?;
+        (index != NO_MODEL && used >> (index % 32) & 1 != 0).then_some(())?;
+        let models = self.memory.u64(self.base + MODELS, 0)?;
+        let stride = self.memory.u32(self.base + MODELS_STRIDE, 0)?;
+        let model = self
+            .memory
+            .u64(models, u64::from(index.wrapping_mul(stride)))?;
+        self.memory.u64(model, MODEL_KEY)
+    }
+
+    fn built(&self) -> Option<String> {
+        let at = (0..self.frames.len())
+            .find(|&index| self.function(index).is_some_and(|begin| BUILDS.contains(&begin)))?;
+        let part = self.frames[at].gpr[RSI];
+        let entity = self.memory.u64(part, BUILT)? & !BUILT_TAG;
+        let index = self
+            .memory
+            .u32(self.memory.u64(entity, MODEL)?, MODEL_INDEX)?;
+        let mut text = match self.model(index) {
+            Some(key) => format!("Building an entity of model {key:#x}"),
+            None => format!("Building an entity whose model {index:#x} the title does not know"),
+        };
+        if self.memory.u64(self.base + PLAYER, 0) == Some(entity) {
+            text.push_str(", the player");
+        }
+        Some(text)
+    }
+
     fn freed(&self) -> Vec<String> {
         let Some(frame) = self
             .frames
@@ -199,7 +284,7 @@ impl<'a> Title<'a> {
                 .filter(|(_, (_, value))| at.wrapping_sub(*value) < FIELD_WITHIN)
                 .min_by_key(|(_, (_, value))| at.wrapping_sub(*value))?;
             let field = at.wrapping_sub(value);
-            Some(format!("Reached {name}+{field:x}, {name} {}", self.pointer(value)))
+            Some(format!("Reached {name}+{field:x}, {name} {}", self.told(value)))
         });
         let mut notes: Vec<String> = through.into_iter().collect();
         let mut line = String::new();
@@ -208,7 +293,7 @@ impl<'a> Title<'a> {
             if index == RSP || !known {
                 continue;
             }
-            let part = format!("{name} {}", self.pointer(value));
+            let part = format!("{name} {}", self.told(value));
             if !line.is_empty() && line.len() + part.len() > NOTE_BYTES {
                 notes.push(std::mem::take(&mut line));
             }
