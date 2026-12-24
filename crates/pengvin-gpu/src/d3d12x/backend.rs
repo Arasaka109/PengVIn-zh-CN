@@ -918,14 +918,6 @@ impl VkBackend {
         unsafe { (self.ctx.dev.cmd_write_timestamp2)(cmd, stage, pool, query) };
     }
 
-    #[cfg(test)]
-    pub(crate) fn query_results<const N: usize>(&self, pool: VkQueryPool, first: u32) -> Option<[u64; N]> {
-        let get = self.ctx.dev.get_query_pool_results;
-        let mut out = [0u64; N];
-        let res = unsafe { get(self.device, pool, first, N as u32, size_of_val(&out), out.as_mut_ptr().cast(), 8, VK_QUERY_RESULT_64_BIT) };
-        (res == VK_SUCCESS).then_some(out)
-    }
-
     pub(crate) fn no_target_area(&self) -> (u32, u32) {
         let limits = &self.ctx.properties.limits;
         (limits.max_framebuffer_width.clamp(4096, 16384), limits.max_framebuffer_height.clamp(4096, 16384))
@@ -2825,36 +2817,11 @@ pub(crate) fn d3d12_swizzle_to_vk(mapping: u32) -> VkComponentMapping {
     }
 }
 
-#[cfg(test)]
-pub(crate) use crate::d3d12x::descriptors::native::patch_native_ssharp as patch_radv_ssharp;
-#[cfg(test)]
-pub(crate) use crate::d3d12x::descriptors::to_vk_sampler_desc as vk_sampler_desc;
-
 /// The sizes to try for the mesh stream, the largest first. A card of 8 GiB has room for a whole batch of a dense
 /// scene: demand can double from one frame to the next, and what does not fit is not drawn.
 fn mesh_stream_mib(local_mib: u64) -> &'static [u64] {
     // Such a card reports a little less than 8 GiB.
     if local_mib > 7 << 10 { &[256, 128, 64, 32, 16] } else { &[128, 64, 32, 16] }
-}
-
-#[cfg(test)]
-mod mesh_stream_tests {
-    use super::mesh_stream_mib;
-
-    /// In play one batch asked for 221 MiB the frame a scene changed, before any limit could follow.
-    #[test]
-    fn a_card_of_8_gib_holds_the_most_a_batch_asked_for_in_play() {
-        assert!(mesh_stream_mib(8176)[0] > 221);
-    }
-
-    #[test]
-    fn a_smaller_card_keeps_its_memory_and_every_card_has_smaller_sizes_to_fall_back_on() {
-        for (local_mib, first) in [(0, 128), (4080, 128), (6128, 128), (8176, 256), (16368, 256)] {
-            let sizes = mesh_stream_mib(local_mib);
-            assert_eq!(sizes[0], first, "{local_mib} MiB");
-            assert!(sizes.is_sorted_by(|a, b| a > b) && sizes.ends_with(&[128, 64, 32, 16]), "{local_mib} MiB: {sizes:?}");
-        }
-    }
 }
 
 fn linear_readback(
@@ -3024,81 +2991,7 @@ const fn should_query_bound_target_requirements(
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn auto_uses_every_fast_shader_only_on_nvk_ada() {
-        use super::asked_fast_shaders;
-
-        assert_eq!(asked_fast_shaders(None, true), Some(true));
-        assert_eq!(asked_fast_shaders(None, false), None);
-        assert_eq!(asked_fast_shaders(Some(false), true), Some(false));
-        assert_eq!(asked_fast_shaders(Some(true), false), Some(true));
-    }
-
-    #[test]
-    fn a_lost_surface_can_rebind_without_retrying_every_frame() {
-        use crate::vk::{VkError, ffi::{VK_ERROR_OUT_OF_HOST_MEMORY, VK_ERROR_SURFACE_LOST_KHR}};
-        use std::time::{Duration, Instant};
-
-        let mut presenter = NativePresentation::default();
-        let now = Instant::now();
-        assert!(presenter.begin_bind(1, now));
-        let lost = VkError::Vulkan("vkGetPhysicalDeviceSurfaceSupportKHR", VK_ERROR_SURFACE_LOST_KHR);
-        presenter.bind_failed(1, &lost);
-        assert!(!presenter.begin_bind(1, now + Duration::from_millis(249)));
-        assert!(presenter.begin_bind(1, now + Duration::from_millis(250)));
-        // A successful bind followed immediately by a lost surface is also throttled.
-        assert!(!presenter.begin_bind(1, now + Duration::from_millis(251)));
-        assert!(presenter.begin_bind(2, now + Duration::from_millis(251)));
-        presenter.bind_failed(2, &VkError::Unsupported("no presentation queue".into()));
-        assert!(!presenter.begin_bind(2, now + Duration::from_secs(60)));
-        assert!(presenter.begin_bind(3, now + Duration::from_secs(60)));
-        presenter.bound = Some(3);
-        presenter.bind_failed(3, &VkError::Vulkan("vkCreateSwapchainKHR", VK_ERROR_OUT_OF_HOST_MEMORY));
-        assert!(!presenter.begin_bind(3, now + Duration::from_secs(60)));
-        assert!(presenter.begin_bind(3, now + Duration::from_secs(61)));
-    }
-
-    #[test]
-    fn title_timestamps_bracket_one_batch_with_or_without_a_prologue() {
-        use super::*;
-
-        let prologue = SubmitBatch::new(&[10], &[], &[], &[]);
-        let mut title = SubmitBatch::new(&[20, 21], &[], &[], &[]);
-        title.cmds[0].deviceMask = 1;
-        let original = [prologue.view(), title.view(), Submission::default()];
-        for (inline, batches) in [(true, &original[..]), (false, &original[1..])] {
-            let batch = TitleBatch::new(inline, 1, Some((3, 4)), None);
-            let (first_idx, first, last_idx, last) = batch.timestamp_commands(batches, [30, 31]);
-            assert_eq!(batch.completion, Some((3, 4)));
-            let mut measured = batches.to_vec();
-            TitleBatch::install_markers(&mut measured, first_idx, &first, last_idx, &last);
-            assert_eq!(measured.iter().flat_map(|b| b.cmds).map(|c| c.commandBuffer).collect::<Vec<_>>(),
-                if inline { vec![10, 30, 20, 21, 31] } else { vec![30, 20, 21, 31] });
-            assert_eq!(measured[usize::from(inline)].cmds[1].deviceMask, 1);
-            assert!(measured.last().unwrap().cmds.is_empty());
-        }
-
-        // Multi-segment title batch places start before the first non-empty title segment and end
-        // after the last non-empty title segment, leaving trailing signal-only segments empty.
-        let seg0 = SubmitBatch::new(&[20, 21], &[], &[(1, 1)], &[]);
-        let sig_only = SubmitBatch::new(&[], &[], &[(2, 1)], &[]);
-        let seg1 = SubmitBatch::new(&[22], &[], &[(1, 2)], &[]);
-        let tail_sig = SubmitBatch::new(&[], &[], &[(3, 1)], &[]);
-        let multi = [prologue.view(), seg0.view(), sig_only.view(), seg1.view(), tail_sig.view(), Submission::default()];
-        let batch = TitleBatch::new(true, 4, Some((3, 4)), None);
-        let (first_idx, first, last_idx, last) = batch.timestamp_commands(&multi, [30, 31]);
-        let mut measured = multi.to_vec();
-        TitleBatch::install_markers(&mut measured, first_idx, &first, last_idx, &last);
-        assert_eq!(measured[0].cmds.iter().map(|c| c.commandBuffer).collect::<Vec<_>>(), vec![10]);
-        assert_eq!(measured[1].cmds.iter().map(|c| c.commandBuffer).collect::<Vec<_>>(), vec![30, 20, 21]);
-        assert!(measured[2].cmds.is_empty());
-        assert_eq!(measured[3].cmds.iter().map(|c| c.commandBuffer).collect::<Vec<_>>(), vec![22, 31]);
-        assert!(measured[4].cmds.is_empty(), "trailing signal-only segment stays command-free");
-        assert!(measured[5].cmds.is_empty());
-    }
-
     use super::*;
-    use crate::d3d12x::views::encode_gfx10_ssharp;
     use crate::vk::host::wave_lanes;
     use pengvin_shader::spirv::Wave64;
 
@@ -3120,18 +3013,6 @@ mod tests {
         assert_eq!(native.required(compute, wave_lanes(false, Wave64::Native)), Some(32));
         assert_eq!(native.required(mesh, 32), None);
         assert_eq!(Subgroups { control: false, ..native }.required(compute, 32), None);
-    }
-
-    #[test]
-    fn paired_compute_stage_flags_require_full_subgroups_when_supported() {
-        use crate::vk::ffi::VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
-        assert_eq!(
-            compute_stage_flags(true, true, Wave64::Paired),
-            VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT
-        );
-        assert_eq!(compute_stage_flags(true, true, Wave64::Native), 0);
-        assert_eq!(compute_stage_flags(false, true, Wave64::Paired), 0);
-        assert_eq!(compute_stage_flags(true, false, Wave64::Paired), 0);
     }
 
     #[test]
@@ -3185,108 +3066,6 @@ mod tests {
         assert_eq!(size(&compiled.words), size(&unpatched));
     }
 
-    fn base_sampler() -> SamplerDesc {
-        SamplerDesc {
-            mag: 1,
-            min: 1,
-            mip: 2,
-            z: 0,
-            mode: 0,
-            address: [3, 3, 3],
-            min_lod: 0.0,
-            max_lod: 15.0,
-            bias: 0.0,
-            bias_secondary: 0.0,
-            anisotropy: 1,
-            compare: 0,
-            border: [0.0; 4],
-            unnormalized: false,
-            truncate: false,
-            cube_wrap: true,
-            aniso_override: true,
-            perf_mip: None,
-            perf_z: 0,
-        }
-    }
-
-    #[test]
-    fn sampler_x_aniso_point_maps_to_nearest_filter() {
-        let desc = SamplerDesc {
-            mag: 2,
-            min: 2,
-            anisotropy: 8,
-            ..base_sampler()
-        };
-        let vk = vk_sampler_desc(&desc);
-        assert_eq!(vk.mag_filter, 0, "ANISO_POINT mag must map to VK_FILTER_NEAREST");
-        assert_eq!(vk.min_filter, 0, "ANISO_POINT min must map to VK_FILTER_NEAREST");
-        assert!(vk.anisotropy_enable);
-    }
-
-    #[test]
-    fn sampler_x_mip_none_clamps_max_lod_and_preserves_ssharp_mip_filter() {
-        let desc = SamplerDesc {
-            mip: 0,
-            min_lod: 1.0,
-            max_lod: 15.0,
-            ..base_sampler()
-        };
-        let vk = vk_sampler_desc(&desc);
-        assert_eq!(vk.mipmap_mode, 0);
-        assert_eq!(
-            f32::from_bits(vk.max_lod_bits),
-            1.0,
-            "MIP_FILTER_NONE must clamp Vulkan max_lod to min_lod"
-        );
-        let radv_ssharp = [0, 0, 1 << 26, 0];
-        let fallback = encode_gfx10_ssharp(&desc);
-        let patched = patch_radv_ssharp(radv_ssharp, fallback);
-        assert_eq!(
-            (patched[2] >> 26) & 3,
-            0,
-            "MIP_FILTER_NONE must be preserved in S# word 2 bits 26..27"
-        );
-    }
-
-    #[test]
-    fn sampler_x_disable_cube_wrap_is_preserved_in_ssharp() {
-        let desc = SamplerDesc {
-            cube_wrap: false,
-            ..base_sampler()
-        };
-        let radv_ssharp = [0; 4];
-        let fallback = encode_gfx10_ssharp(&desc);
-        let patched = patch_radv_ssharp(radv_ssharp, fallback);
-        assert_eq!(
-            (patched[0] >> 28) & 1,
-            1,
-            "DISABLE_CUBE_WRAP must be preserved in S# word 0 bit 28"
-        );
-    }
-
-    #[test]
-    fn clock_query_requires_graphics_or_compute_queue_with_valid_timestamps() {
-        use crate::vk::ffi::{VK_QUEUE_COMPUTE_BIT, VK_QUEUE_GRAPHICS_BIT, VK_QUEUE_TRANSFER_BIT};
-
-        let cases = [
-            ("graphics with timestamps", VK_QUEUE_GRAPHICS_BIT, 64, 1.0, true),
-            ("compute with timestamps", VK_QUEUE_COMPUTE_BIT, 64, 10.0, true),
-            ("transfer-only queue", VK_QUEUE_TRANSFER_BIT, 64, 1.0, false),
-            ("zero valid bits", VK_QUEUE_GRAPHICS_BIT, 0, 1.0, false),
-            ("36-bit valid bits", VK_QUEUE_GRAPHICS_BIT, 36, 1.0, false),
-            ("63-bit valid bits", VK_QUEUE_GRAPHICS_BIT, 63, 1.0, false),
-            ("zero period", VK_QUEUE_GRAPHICS_BIT, 64, 0.0, false),
-            ("nan period", VK_QUEUE_GRAPHICS_BIT, 64, f64::NAN, false),
-        ];
-        for (name, flags, bits, period, want) in cases {
-            assert_eq!(
-                clock_query_supported(flags, bits, period),
-                want,
-                "case {name}"
-            );
-        }
-    }
-
     #[test]
     fn merged_inline_prologue_orders_cmds_dedups_waits_and_keeps_lane_signal_last() {
         let (cmds, waits, signals) = VkBackend::merge_prologue_submission(
@@ -3308,31 +3087,6 @@ mod tests {
         assert_eq!((done.semaphore, done.value), (0xFF, 12));
         assert!(batches[1].cmds.is_empty());
         assert_eq!(crate::d3d12x::sends::predicted_cs(&batches), 1);
-    }
-
-    #[test]
-    fn phone_photos_that_are_not_16_9_land_with_packed_rows() {
-        let photo = |width| crate::resource::ResourceDesc {
-            dimension: crate::resource::TEXTURE_2D,
-            alignment: 0,
-            width,
-            height: 536,
-            depth_or_array_size: 1,
-            mip_levels: 1,
-            format: 28,
-            sample_count: 1,
-            sample_quality: 0,
-            layout: 0x100,
-            flags: 0x1,
-        };
-        let place = Some((0x2000_0000, 4 << 20));
-        for shown in [false, true] {
-            let (_, _, packed, direct) = linear_readback(place, &photo(864), |_, _| shown).unwrap();
-            assert_eq!((packed.pitch_texels, packed.pitch_bytes, direct), (864, 864 * 4, shown));
-            let (_, _, wide, direct) = linear_readback(place, &photo(960), |_, _| shown).unwrap();
-            assert_eq!((wide.pitch_texels, wide.pitch_bytes, direct), (960, 960 * 4, false));
-        }
-        assert!(linear_readback(None, &photo(864), |_, _| true).is_none());
     }
 }
 

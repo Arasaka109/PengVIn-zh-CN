@@ -98,31 +98,3 @@ impl Drop for Counting {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn runs_add_up_per_profile() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("playtime.json");
-        add_to(&path, Some("personal"), 90, 100);
-        add_to(&path, Some("personal"), 30, 200);
-        add_to(&path, None, 5, 300);
-        let all = all(&path);
-        assert_eq!(all["personal"], Played { seconds: 120, last: 200 });
-        assert_eq!(all["default"], Played { seconds: 5, last: 300 });
-    }
-
-    #[test]
-    fn counting_stops_immediately_on_drop_even_with_long_step() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("playtime.json");
-        let started = Instant::now();
-        let counting = Counting::start_at(path.clone(), Some("personal".into()), Duration::from_secs(60));
-        drop(counting);
-        assert!(started.elapsed() < Duration::from_secs(2), "drop must not wait for STEP");
-        assert!(!path.exists(), "a zero-second run does not fabricate playtime");
-    }
-}

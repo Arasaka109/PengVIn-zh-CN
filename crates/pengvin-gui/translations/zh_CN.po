@@ -2623,8 +2623,8 @@ msgid "Delete this file?"
 msgstr "确定删除此文件？"
 
 #: crates/pengvin-gui/ui/privacy.slint
-msgid "With either permission"
-msgstr "拥有任一权限时"
+msgid "With Performance or Stability"
+msgstr "开启「性能」或「稳定性」时"
 
 #: crates/pengvin-gui/ui/privacy.slint
 msgid "Your PC"
@@ -2677,6 +2677,18 @@ msgstr "出现了什么问题"
 #: crates/pengvin-gui/ui/privacy.slint
 msgid "Error codes, active threads, functions and modules involved in a crash, and graphics driver faults."
 msgstr "崩溃涉及的错误码、活动线程、函数和模块，以及显卡驱动故障。"
+
+#: crates/pengvin-gui/ui/privacy.slint
+msgid "Mod names"
+msgstr "模组名称"
+
+#: crates/pengvin-gui/ui/privacy.slint
+msgid "Your mods"
+msgstr "你的模组"
+
+#: crates/pengvin-gui/ui/privacy.slint
+msgid "Names and versions of the mods turned on, and which ones were running in a crash."
+msgstr "已启用模组的名称和版本，以及崩溃时正在运行的模组。"
 
 #: crates/pengvin-gui/ui/privacy.slint
 msgid "Last recorded values"
@@ -4037,6 +4049,14 @@ msgstr "让 XeFG 与渲染并行进行，不改变画面细节。"
 #: apps/pengvin/src/graphics_ui/impact.rs
 msgid "Can improve FPS when the GPU limits performance."
 msgstr "在 GPU 限制性能时可提高 FPS。"
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Shortens the wait of frames that are late and leaves the others alone."
+msgstr "缩短迟到帧的等待时间，其他帧不受影响。"
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Off uses the earlier frame pacing."
+msgstr "关闭则使用之前的帧节奏。"
 
 #: apps/pengvin/src/graphics_ui/impact.rs
 msgid "Spaces each extra FSR frame more evenly between the two rendered frames."
@@ -6334,10 +6354,6 @@ msgstr "基准测试结束，但没有 FPS 结果。"
 msgid "System language"
 msgstr "系统语言"
 
-#: apps/pengvin/src/gui/mod.rs
-msgid "This nvngx_dlssnr.dll {version} is modified or damaged. Choose NVIDIA's original file."
-msgstr "此 nvngx_dlssnr.dll {version} 已被修改或损坏。请选择 NVIDIA 的原始文件。"
-
 #: apps/pengvin/src/gui/mods/browser.rs
 msgid "Single mod · {commit}"
 msgstr "单个模组 · {commit}"
@@ -6821,6 +6837,10 @@ msgstr "帧率、卡顿和系统信息。"
 #: apps/pengvin/src/gui/privacy.rs
 msgid "Failures and system details, without memory dumps."
 msgstr "故障和系统信息，不含内存转储。"
+
+#: apps/pengvin/src/gui/privacy.rs
+msgid "Names and versions of your mods, in stability reports."
+msgstr "稳定性报告中附带你的模组名称和版本。"
 
 #: apps/pengvin/src/gui/privacy.rs
 msgid "Today, {time}"
@@ -8155,6 +8175,10 @@ msgid "Disk error reading {file}"
 msgstr "读取 {file} 时发生磁盘错误"
 
 #: apps/pengvin/src/gui/view.rs
+msgid "vm.max_map_count is too low"
+msgstr "vm.max_map_count 设置过低"
+
+#: apps/pengvin/src/gui/view.rs
 msgid "Exited normally"
 msgstr "正常退出"
 
@@ -9105,6 +9129,14 @@ msgstr "XeFG 异步计算"
 #: apps/pengvin/src/settings.rs
 msgid "Can raise the frame rate when the graphics card is the limit."
 msgstr "在显卡成为瓶颈时可提高帧率。"
+
+#: apps/pengvin/src/settings.rs
+msgid "Late-frame catch-up"
+msgstr "迟到帧追赶"
+
+#: apps/pengvin/src/settings.rs
+msgid "Shows late generated frames sooner, which can make motion less even."
+msgstr "更早显示迟到的生成帧，可能让画面运动不够平滑。"
 
 #: apps/pengvin/src/settings.rs
 msgid "Paced FSR 2×"
@@ -10417,6 +10449,10 @@ msgstr "无法读取此 ZIP。"
 #: apps/pengvin/src/setup/dlssnr.rs
 msgid "This file isn't nvngx_dlssnr.dll. Choose version {versions}, or its ZIP."
 msgstr "此文件不是 nvngx_dlssnr.dll。请选择 {versions} 版本或其 ZIP。"
+
+#: apps/pengvin/src/setup/dlssnr.rs
+msgid "This nvngx_dlssnr.dll {version} is modified or damaged. Choose NVIDIA's original file."
+msgstr "此 nvngx_dlssnr.dll {version} 已被修改或损坏。请选择 NVIDIA 的原始文件。"
 
 #: apps/pengvin/src/setup/dlssnr.rs
 msgid "This nvngx_dlssnr.dll is version {version}. Choose version {versions}."

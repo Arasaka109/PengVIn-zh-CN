@@ -1,7 +1,7 @@
 use super::{
     Branch, Inside, Marks, Node, PARTS, Parts, Ring, Touch, WAKE, WORLD, block, lend_hand,
 };
-use crate::title::native_jobs::image::{base, call, fetch, place, read, unchanged};
+use crate::title::native_jobs::image::{base, call, entry, fetch, place, read, unchanged};
 use crate::title::native_jobs::ready;
 use pengvin_loader::replace::ReplaceError;
 use std::arch::x86_64::_rdtsc;
@@ -32,6 +32,8 @@ const SETTLED: u32 = 0x8000_0000;
 const PATIENCE: u64 = 300_000;
 
 const QUEUE: usize = 0x76c;
+const OPENED: usize = 0x12e0;
+const LAUNCHED: [usize; 2] = [0x10, 0x18];
 const FREE_HANDS: u32 = 6;
 
 const FAR: usize = 24;
@@ -165,7 +167,7 @@ unsafe extern "win64" fn finish(jobs: *mut u8) {
 }
 
 unsafe extern "win64" fn launch(jobs: *mut u8, context: *mut u8) {
-    let roomy = ready::home_rests() >= FREE_HANDS;
+    let roomy = ready::runs() && ready::home_rests() >= FREE_HANDS;
     ROOMY.store(roomy, Ordering::Relaxed);
     unsafe { (WAVE.get().unwrap().launch)(jobs, context) }
 }
@@ -177,6 +179,16 @@ unsafe extern "win64" fn launch_more(jobs: *mut u8, context: *mut u8) {
         }
         (WAVE.get().unwrap().launch)(jobs, context)
     }
+}
+
+unsafe extern "win64" fn crew(context: *mut u8) -> usize {
+    let opened: usize = unsafe { read(block().addr() + OPENED) };
+    if opened != 0 || context.is_null() {
+        return opened;
+    }
+    let own = ready::batch();
+    let launched = LAUNCHED.map(|at| unsafe { read(context.addr() + at) });
+    if launched.contains(&own) { own } else { 0 }
 }
 
 unsafe extern "win64" fn linger(spent: *mut u32, step: u32, most: u32) -> u8 {
@@ -437,6 +449,16 @@ pub(super) fn install() -> Result<(), ReplaceError> {
             0x17_84dc,
             "f2d8c121916e97a50b3edf98220341a048773fd027cfa420615938b0017faaf7",
         ),
+        (
+            0x489_6390,
+            0x489_6532,
+            "ec2e409d8179e63b98b8d58dba2ce01fca2256715622052036d565d6613d3f18",
+        ),
+        (
+            0x48_fef0,
+            0x48_ff66,
+            "aa8eed09b75857db33e00c2dc173e7aec9c07ad5899c3a6e80d54ba004fc5520",
+        ),
     ]
     .iter()
     .all(|&(start, end, expected)| unchanged(start, end, expected));
@@ -467,9 +489,16 @@ pub(super) fn install() -> Result<(), ReplaceError> {
         return Ok(());
     }
     let call = |at, target, with| call("collision_wave", at, target, with);
+    const HEAD: &[u8] = &[0x56, 0x57, 0x48, 0x83, 0xec, 0x28];
+    let crews = [entry(
+        "collision_crew",
+        0x51f_7160,
+        HEAD,
+        crew as *const () as usize,
+    )];
     place(
         "collision wave",
-        &[],
+        &crews[..usize::from(ready::runs())],
         &[
             call(0x444_e3bb, 0x4da_4020, launch as *const () as usize),
             call(0x444_e3ca, 0x4da_4020, launch_more as *const () as usize),

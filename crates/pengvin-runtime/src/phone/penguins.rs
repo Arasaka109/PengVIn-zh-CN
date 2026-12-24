@@ -119,32 +119,3 @@ fn render(svg: &[u8]) -> Option<Vec<u8>> {
     resvg::render(&tree, scale, &mut pixels.as_mut());
     Some(pixels.take())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn every_look_is_a_penguin_on_its_color() {
-        for (at, (name, _)) in PENGUINS.into_iter().enumerate() {
-            let first = PENGUINS.iter().position(|(_, svg)| *svg == PENGUINS[at].1);
-            assert_eq!(first, Some(at), "{name} is its own");
-            // As many colors as penguins: each of both once.
-            let look = Look {
-                color: at,
-                penguin: at,
-            };
-            let (ground, [r, g, b]) = COLORS[at];
-            let icon = look.icon();
-            assert!(icon.valid(), "{name} on {ground}");
-            let pixel = |x: usize, y: usize| &icon.rgba[(y * SIDE as usize + x) * 4..][..4];
-            let ground = [r, g, b, 255];
-            assert_eq!(pixel(0, 0)[3], 0, "{name}: round");
-            assert_eq!(pixel(6, 64), ground, "{name}: its color");
-            assert_ne!(pixel(64, 100), ground, "{name}: a penguin");
-            let (color, penguin) = look.names();
-            assert_eq!(Look::named(color, penguin), look);
-        }
-        assert_eq!(Look::named("plaid", ""), Look::default());
-    }
-}

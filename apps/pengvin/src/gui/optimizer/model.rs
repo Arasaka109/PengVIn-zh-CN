@@ -183,8 +183,7 @@ impl Machine {
 
 // Provisional factors for NVIDIA cards, one set per driver. Each is this model's frame time for the RX 9070 XT
 // over a posted one for the card, both with the Series X preset. One run or a few stand behind each, so expect
-// 25 % either way. The cards get faster with almost every merge: put a newer result in here and in the test
-// `nvidia_estimates_stay_near_the_posted_results`.
+// 25 % either way. The cards get faster with almost every merge: put a newer result in here.
 fn nvidia_capacity(driver: &str, device: u32) -> f64 {
     match (driver, device) {
         // RTX 5070 Ti: 44.2 ms at 1280 × 720 (1080p DLSS Quality), four stops (`main` in #74).

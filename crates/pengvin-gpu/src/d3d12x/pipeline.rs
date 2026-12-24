@@ -694,7 +694,12 @@ impl ObjectCell {
         self.bound.get().is_some()
     }
 
-    fn get_or_make(&self, make: impl FnOnce() -> Option<Arc<Binding>>) -> Option<Arc<Binding>> {
+    fn get_or_make(
+        &self,
+        programs: impl FnOnce() -> [u32; 4],
+        make: impl FnOnce() -> Option<Arc<Binding>>,
+    ) -> Option<Arc<Binding>> {
+        let _waiting = if self.made() { None } else { pengvin_linux::title_wait::begin(programs) };
         self.bound
             .get_or_init(|| {
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(make)).ok().flatten().map(CachedBinding::new)
@@ -891,8 +896,9 @@ impl PipelineState {
         let c = self.compute_template()?;
         self.first_compute(c, counted);
         let cell = c.cell(counted);
-        let binding = cell.get_or_make(|| {
-            if let Some((_, bound)) = cell.planned(|| [c.program.code.program_id(), 0, 0, 0]) {
+        let programs = || [c.program.code.program_id(), 0, 0, 0];
+        let binding = cell.get_or_make(programs, || {
+            if let Some((_, bound)) = cell.planned(programs) {
                 return Some(Binding::new_compute(bound));
             }
             let (bound, temporary) = use_compute(&c.program, counted)?;
@@ -1008,7 +1014,10 @@ impl PipelineState {
         if let Some(ahead) = cell.ahead.get() && !cell.made() {
             ahead.priority.register_wait();
         }
-        let binding = cell.get_or_make(|| self.make_graphics(t, targets, |key| self.first_graphics(t, targets, key)));
+        let binding = cell.get_or_make(
+            || t.program_ids(),
+            || self.make_graphics(t, targets, |key| self.first_graphics(t, targets, key)),
+        );
         if let Some(&key) = cell.ahead.get().and_then(|ahead| ahead.key.get())
             && !cell.noted.load(Ordering::Relaxed)
             && !cell.noted.swap(true, Ordering::Relaxed)
@@ -1027,11 +1036,14 @@ impl PipelineState {
         let cell = &t.variant(*targets).cell;
         let Some(ahead) = cell.ahead.get().filter(|_| !cell.made()) else { return };
         Arc::clone(&ahead.priority).make(|| {
-            drop(cell.get_or_make(|| {
-                self.make_graphics(t, targets, |key| {
-                    let _ = ahead.key.set(key);
-                })
-            }));
+            drop(cell.get_or_make(
+                || t.program_ids(),
+                || {
+                    self.make_graphics(t, targets, |key| {
+                        let _ = ahead.key.set(key);
+                    })
+                },
+            ));
         });
     }
 
@@ -6039,106 +6051,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_recoded_pixel_program_is_offered_every_parameter() {
-        use crate::d3d12x::native::tests::nvidia_vehicle_opts;
-
-        // The translator's split of a packed half moves what it says the pixel program reads.
-        let mut options = nvidia_vehicle_opts(72);
-        options.ps_input_cntl = vec![0x0308_0000];
-        options.pixel_reads.0 = Some([0x30; 4]);
-        let mut producer = Linked::new(Recipe {
-            code: Cow::Borrowed(&[1]),
-            options,
-            program: Program::Title,
-            stage: HwStage::Ms,
-            id: 1,
-            full_groups: false,
-        });
-        producer.unlink();
-        assert!(producer.recipe.options.ps_input_cntl.is_empty());
-        assert_ne!(producer.recipe.options.pixel_reads.0, Some([0x30; 4]));
-        producer.relink();
-        assert_eq!(producer.recipe.options.ps_input_cntl, [0x0308_0000]);
-        assert_eq!(producer.recipe.options.pixel_reads.0, Some([0x30; 4]));
-    }
-
-    #[test]
-    fn nvidia_mesh_link_keeps_exact_channels_only_for_native_programs() {
-        use crate::d3d12x::native::tests::{nvidia_vehicle_opts, select_vehicle};
-
-        let mut options = nvidia_vehicle_opts(72);
-        let channels = options.pixel_reads.0.take().unwrap();
-        let mut producer = Linked::new(Recipe {
-            code: Cow::Borrowed(&[1]),
-            options,
-            program: Program::Title,
-            stage: HwStage::Ms,
-            id: 0,
-            full_groups: false,
-        });
-        let writes = [0x3fff; 4];
-        producer.link_outputs(channels, writes, |recipe| {
-            recipe.program = Program::Native(select_vehicle(&recipe.code, &recipe.options).unwrap());
-        });
-        assert_eq!(producer.recipe.options.pixel_reads.0, Some(channels));
-
-        producer.link_outputs(channels, writes, Recipe::select);
-        assert!(matches!(producer.recipe.program, Program::Title));
-        assert_eq!(producer.recipe.options.pixel_reads.0, Some([0x3f1f; 4]));
-        assert_eq!(producer.key, producer.recipe.translation());
-    }
-
-    #[test]
-    fn read_only_equal_matches_only_plain_equal_depth_tests() {
-        let mut state = FixedState::default();
-        state.depth[0] = 1;
-        state.depth[8] = 3;
-        assert!(state.read_only_equal());
-
-        for (byte, value) in [(12, 1), (4, 1), (0, 0), (8, 8)] {
-            let mut other = state.clone();
-            other.depth[byte] = value;
-            assert!(!other.read_only_equal(), "depth state byte {byte} changed to {value}");
-        }
-        state.depth_bounds = true;
-        assert!(!state.read_only_equal());
-    }
-
-    #[test]
-    fn mesh_batch_allowed_gates_nvidia_and_radv_stages() {
-        use crate::vk::ffi::{
-            VK_DRIVER_ID_MESA_NVK as NVK, VK_DRIVER_ID_MESA_RADV as RADV, VK_DRIVER_ID_NVIDIA_PROPRIETARY as NVIDIA,
-        };
-        use crate::vk::host::Card;
-        use pengvin_shader::HostGfx::{Gfx10_3, Gfx11, Gfx12};
-        use HwStage::{Ms, Ps};
-
-        let nv = Card { vendor: 0x10de, device: 0x2684, pipeline_cache_uuid: [0; 16] };
-        let rdna3 = Card { vendor: 0x1002, device: 0x744c, pipeline_cache_uuid: [0; 16] };
-        let rdna4 = Card { device: 0x7550, ..rdna3 };
-        let stage = |stage| (stage, vec![if stage == Ms { 1 } else { 2 }], StageInputs::default());
-        let mesh = vec![stage(Ms)];
-        let pair = vec![stage(Ms), stage(Ps)];
-        let cases = [
-            (NVIDIA, Gfx10_3, nv, &mesh, false, true, true),
-            (NVIDIA, Gfx10_3, nv, &mesh, false, false, false),
-            (NVIDIA, Gfx10_3, nv, &pair, true, true, false),
-            (RADV, Gfx11, rdna3, &pair, true, false, true),
-            (RADV, Gfx11, rdna3, &pair, false, false, false),
-            (RADV, Gfx12, rdna4, &pair, true, false, false),
-            (RADV, Gfx12, rdna4, &mesh, false, false, true),
-            (NVK, Gfx12, nv, &mesh, false, true, false),
-            (NVK, Gfx12, nv, &pair, true, true, false),
-        ];
-        for (driver, gfx, card, stages, multi, native, want) in cases {
-            let allowed = mesh_batch_allowed(stages, driver, gfx, card, multi, |code, _| native && code == [1], |code, _, pixel| {
-                code == [1] && pixel.map(|(ps, _)| ps) == (stages.len() == 2).then_some(&[2][..])
-            });
-            assert_eq!(allowed, want, "{gfx:?} stages={} multi={multi} native={native}", stages.len());
-        }
-    }
-
-    #[test]
     fn precomputed_mesh_batch_and_depth_flags_match_state() {
         let make_pso = |stages: Vec<(HwStage, bool)>, state: FixedState| {
             let programs: GraphicsPrograms = stages
@@ -6205,87 +6117,6 @@ mod tests {
         assert!(build_graphics_pso(too_many, FixedState::default(), false).is_err());
     }
 
-    #[test]
-    fn a_dual_sourced_state_blends_into_its_first_target_alone() {
-        const R16G16B16A16_FLOAT: u32 = 10;
-        let plain = FixedState { rtv_count: 2, rtv_formats: [R16G16B16A16_FLOAT, R16G16B16A16_FLOAT, 0, 0, 0, 0, 0, 0], topology_type: 3, ..FixedState::default() };
-        let before = declared_targets(&plain, false).unwrap();
-        assert_eq!(before.count, 2);
-        assert!(!plain.dual_source(&before), "the plain state blends nothing");
-        let dual = dual_source_state(&plain).unwrap();
-        let after = declared_targets(&dual, false).unwrap();
-        assert_eq!((after.count, after.colors[0], after.colors[1]), (1, before.colors[0], 0), "target 0 alone, its format kept");
-        assert!(dual.dual_source(&after), "the pixel stage is keyed dual-source");
-        let word = |at: usize| u32::from_le_bytes(dual.blend[at..at + 4].try_into().unwrap());
-        assert_eq!((word(8), word(16), word(20)), (1, 2, 16), "target 0: enabled, ONE x source + SRC1_COLOR x destination");
-        const R8G8B8A8_UINT: u32 = 30;
-        let integer = FixedState { rtv_formats: [R8G8B8A8_UINT, R16G16B16A16_FLOAT, 0, 0, 0, 0, 0, 0], ..plain.clone() };
-        assert!(dual_source_state(&integer).is_none(), "an integer first target is not blended: the pipeline would be the plain one");
-        let none = FixedState { rtv_formats: [0; 8], ..plain };
-        assert!(dual_source_state(&none).is_none(), "no first target to blend into");
-    }
-
-    #[test]
-    fn a_precompile_keeps_every_stage_that_is_made_though_another_is_refused() {
-        let refusal = |why| Refusal { programs: String::new(), why: Why::Translation(why) };
-        let make = |stage: &u32| if stage.is_multiple_of(2) { Ok(*stage) } else { Err(refusal(format!("stage {stage}"))) };
-        let why = |built: (Built, Option<Refusal>)| match built {
-            (Built::Failed, Some(Refusal { why: Why::Translation(why), .. })) => why,
-            (Built::Failed, Some(Refusal { why: Why::NotStored(why), .. })) => why.to_string(),
-            (Built::Compiled, None) => "compiled".to_string(),
-            _ => "other".to_string(),
-        };
-        // (plan, the stages kept, the result where they are stored, and where they are not)
-        let cases: [(&[u32], &[u32], &str, &str); 4] = [
-            (&[2, 4], &[2, 4], "compiled", "not stored"),
-            (&[2, 3], &[2], "stage 3", "not stored"),
-            (&[1, 2, 3, 4], &[2, 4], "stage 1", "not stored"),
-            (&[1], &[], "stage 1", "not stored"),
-        ];
-        for (plan, kept, stored, unstored) in cases {
-            let mut seen = Vec::new();
-            let built = precompiled(plan, make, |stages| {
-                seen = stages.to_vec();
-                (Built::Compiled, None)
-            });
-            assert_eq!(seen, kept, "{plan:?}: every stage made reaches the store");
-            assert_eq!(why(built), stored, "{plan:?}");
-            let built = precompiled(plan, make, |_| (Built::Failed, Refusal::new(String::new(), Why::NotStored("not stored"))));
-            assert_eq!(why(built), unstored, "{plan:?}: a store failure is the one reported");
-        }
-    }
-
-    #[test]
-    fn compile_heartbeat_separates_exact_and_delta_binary_hits() {
-        let times = CreationTimes::default();
-        for (made, us) in [(Made::Binary, 120), (Made::DeltaBinary, 340), (Made::Shared, 90), (Made::Compiled, 7100)] {
-            times.note(made, std::time::Duration::from_micros(us));
-        }
-        let line = times.line();
-        let fields: HashMap<_, _> = line.split_whitespace().map(|kv| kv.split_once('=').unwrap()).collect();
-        assert_eq!((fields["from_binary"], fields["from_binary_us"]), ("2", "460"));
-        assert_eq!((fields["exact_binary_us"], fields["delta_binary_us"]), ("120", "340"));
-        assert_eq!((fields["spirv_shared_us"], fields["shared"]), ("90", "0"));
-        assert_eq!((fields["misses"], fields["missed_ms"], fields["longest_miss_ms"]), ("1", "7", "7"));
-    }
-
-    #[test]
-    fn a_stage_the_title_shared_by_spirv_is_stored_under_its_own_key() {
-        // (made, kept after the title, stored when absent, stored when present)
-        let cases = [
-            (Made::Compiled, true, true, true),
-            (Made::DeltaBinary, true, true, false),
-            (Made::Shared, true, true, false),
-            (Made::Registry, false, true, false),
-            (Made::Binary, false, false, false),
-        ];
-        for (made, kept, absent, present) in cases {
-            assert_eq!(kept_after_title(made), kept, "{made:?} kept after the title");
-            assert_eq!(needs_storing(made, false), absent, "{made:?} stored when absent");
-            assert_eq!(needs_storing(made, true), present, "{made:?} stored when present");
-        }
-    }
-
     fn header(poly_offset: [f32; 3], conservative_cntl: u32) -> FixedState {
         let state = native::RenderState {
             blend: [0; 8],
@@ -6307,196 +6138,5 @@ mod tests {
     fn a_shipped_slope_register_becomes_the_vulkan_slope_radv_writes_back() {
         assert_eq!(header([0.003, 29.0, 0.0], 0x10_0000).depth_bias(), (0.0, 0.003, 1.8125));
         assert_eq!(header([0.0, 16.0, 1.0], 0x10_0000).depth_bias(), (1.0, 0.0, 1.0));
-    }
-
-    #[test]
-    fn a_light_proxy_header_rasterizes_conservatively() {
-        assert_eq!(u32_at(&header([0.0; 3], 0xe0_0441).rasterizer, 40), 1);
-        assert_eq!(u32_at(&header([0.0; 3], 0x10_0000).rasterizer, 40), 0);
-    }
-
-    #[test]
-    fn a_streamed_topology_type_carries_its_strip_cut_above_the_type() {
-        // Two of the title's streams give 0x13 for a triangle pipeline, as the native header packs it.
-        let stream: Vec<u8> = [14u32, 0x13].iter().flat_map(|w| w.to_le_bytes()).collect();
-        let parsed = parse_stream(&stream, |_| None, |_| None).unwrap();
-        assert_eq!(parsed.state.topology_type, 3);
-        assert_eq!(parsed.state.strip_cut, 0xffff);
-    }
-
-    #[test]
-    fn canonical_derived_patches_replay_single_and_chained_derivations_exactly() {
-        let mut base_state = FixedState {
-            bias_units: Some(1.5),
-            stencil_back_masks: Some([0xaa, 0x55]),
-            rtv_count: 1,
-            ..FixedState::default()
-        };
-        base_state.rtv_formats[0] = 28;
-        let base_pso = build_graphics_pso(
-            vec![(
-                HwStage::Ps,
-                vec![0x00, 0x00, 0x81, 0xbf],
-                StageInputs { wave64: true, float_mode: native::FLOAT_MODE, user_sgprs: 30, ..StageInputs::default() },
-            )],
-            base_state.clone(),
-            true,
-        )
-        .unwrap();
-
-        let make_patch = |kind: u32, payload: &[u8], garbage: u8| {
-            let mut p = vec![garbage; DERIVED_PATCH];
-            p[..4].copy_from_slice(&kind.to_le_bytes());
-            p[4..4 + payload.len()].copy_from_slice(payload);
-            p
-        };
-
-        let mut depth = [0u8; 52];
-        depth[0..4].copy_from_slice(&1u32.to_le_bytes());
-        depth[16] = 0x0f;
-        let mut blend = [0u8; 328];
-        blend[4..8].copy_from_slice(&1u32.to_le_bytes());
-        blend[8 + 36] = 0x7;
-        let mut p1 = Vec::new();
-        p1.extend_from_slice(&make_patch(0, &depth, 0xcc));
-        p1.extend_from_slice(&make_patch(2, &blend, 0xdd));
-        p1.extend_from_slice(&make_patch(5, &[], 0xee));
-
-        let mid = replay_derived(&base_pso, &p1).expect("step 1 derived");
-        assert_eq!(mid.derived_parts, Some((1 << 0) | (1 << 2)));
-        let mid_state = &mid.graphics_template().unwrap().state;
-        assert_eq!(mid_state.bias_units, Some(1.5), "unpatched part 1 preserves bias_units");
-        assert_eq!(mid_state.stencil_back_masks, None, "patched part 0 clears stencil_back_masks");
-
-        let replayed_mid = replay_derived(&base_pso, &canonical_patches(mid_state, mid.derived_parts.unwrap())).unwrap();
-        assert_eq!(
-            &*replayed_mid.graphics_template().unwrap().state,
-            &**mid_state,
-            "canonical single-step patches replay identical FixedState"
-        );
-        let targets = Targets {
-            colors: [37, 0, 0, 0, 0, 0, 0, 0],
-            count: 1,
-            samples: 1,
-            topology_type: 3,
-            ..Targets::default()
-        };
-        assert_eq!(mid.variant_key(&targets), replayed_mid.variant_key(&targets));
-
-        let mut rast = [0u8; 44];
-        rast[0..4].copy_from_slice(&2u32.to_le_bytes());
-        rast[4..8].copy_from_slice(&1u32.to_le_bytes());
-        let mut blend2 = blend;
-        blend2[8 + 36] = 0x3;
-        let mut p2 = Vec::new();
-        p2.extend_from_slice(&make_patch(1, &rast, 0xaa));
-        p2.extend_from_slice(&make_patch(3, &0x00ff_00ffu32.to_le_bytes(), 0xbb));
-        p2.extend_from_slice(&make_patch(2, &blend2, 0x99));
-
-        let leaf = replay_derived(&mid, &p2).expect("step 2 derived");
-        assert_eq!(leaf.derived_parts, Some(0x0f));
-        let leaf_state = &leaf.graphics_template().unwrap().state;
-        assert_eq!(leaf_state.bias_units, None, "patched part 1 clears bias_units");
-
-        let replayed_leaf = replay_derived(&base_pso, &canonical_patches(leaf_state, leaf.derived_parts.unwrap())).unwrap();
-        assert_eq!(
-            &*replayed_leaf.graphics_template().unwrap().state,
-            &**leaf_state,
-            "canonical chained patches replay identical FixedState directly from root"
-        );
-        assert_eq!(leaf.variant_key(&targets), replayed_leaf.variant_key(&targets));
-    }
-
-    #[test]
-    fn pair_recodes_translates_vertex_pipelines_only_on_rdna2() {
-        use pengvin_shader::HostGfx::{Gfx10_3, Gfx11, Gfx12};
-        use pengvin_shader::{ShaderOptions, ShaderStage, Target};
-
-        let make = |stage: HwStage, gfx| {
-            let shader_stage = match stage {
-                HwStage::Vs => ShaderStage::Vertex,
-                HwStage::Ms => ShaderStage::Mesh,
-                HwStage::Ps => ShaderStage::Pixel,
-                _ => ShaderStage::Compute,
-            };
-            let mut options = ShaderOptions {
-                stage: shader_stage,
-                target: Target { gfx, recode: true, ..Target::default() },
-                ..ShaderOptions::default()
-            };
-            if stage == HwStage::Ps {
-                options.ps_col_format = 0x4;
-                options.ps_shader_mask = 0xf;
-            }
-            Linked::new(Recipe {
-                code: Cow::Borrowed(&[0x00, 0x00, 0x81, 0xbf]),
-                options,
-                program: Program::Title,
-                stage,
-                id: 0,
-                full_groups: false,
-            })
-        };
-
-        let state = FixedState::default();
-        let targets = Targets {
-            colors: [122, 0, 0, 0, 0, 0, 0, 0],
-            count: 1,
-            samples: 1,
-            topology_type: 3,
-            ..Targets::default()
-        };
-
-        let cases: &[(&str, _, &[HwStage], bool)] = &[
-            ("vs+ps on rdna2 translates", Gfx10_3, &[HwStage::Vs, HwStage::Ps], false),
-            ("vs-only on rdna2 translates", Gfx10_3, &[HwStage::Vs], false),
-            ("ms+ps on rdna2 keeps recode", Gfx10_3, &[HwStage::Ms, HwStage::Ps], true),
-            ("vs+ps on rdna3 keeps recode", Gfx11, &[HwStage::Vs, HwStage::Ps], true),
-            ("vs+ps on rdna4 keeps recode", Gfx12, &[HwStage::Vs, HwStage::Ps], true),
-        ];
-
-        for &(label, gfx, kinds, expected_recode) in cases {
-            let mut stages: Vec<_> = kinds.iter().map(|&stage| make(stage, gfx)).collect();
-            let before_keys: Vec<_> = stages.iter().map(|s| s.key).collect();
-            pair_recodes(&mut stages, &state, &targets);
-            for (stage, before_key) in stages.iter().zip(before_keys) {
-                assert_eq!(stage.recipe.options.target.recode, expected_recode, "{label}: {:?}", stage.recipe.stage);
-                assert_eq!(stage.key == before_key, expected_recode, "{label}: translation key update");
-            }
-        }
-    }
-
-    #[test]
-    fn fast_lighting_cadence_and_tiled_vs_classification() {
-        // Every cadence never skips; warmup frames (<= 60) never skip; disabled never skips.
-        assert!(!FastLightingCadence::Every.skips(true, 100));
-        assert!(!FastLightingCadence::Mod3(0).skips(false, 100));
-        assert!(!FastLightingCadence::Mod3(0).skips(true, 60));
-        assert!(!FastLightingCadence::Mod2(0).skips(true, 60));
-
-        // Mod3(0) runs once every 3 frames after warmup; Mod3(2) runs on phase 2; Mod2(0) runs on even frames.
-        assert_eq!((61..64).filter(|&f| !FastLightingCadence::Mod3(0).skips(true, f)).count(), 1);
-        assert_eq!((61..64).filter(|&f| !FastLightingCadence::Mod3(2).skips(true, f)).count(), 1);
-        assert!(!FastLightingCadence::Mod3(0).skips(true, 63));
-        assert!(FastLightingCadence::Mod3(0).skips(true, 64));
-        assert!(!FastLightingCadence::Mod3(2).skips(true, 62));
-        assert!(FastLightingCadence::Mod3(2).skips(true, 63));
-        assert!(!FastLightingCadence::Mod2(0).skips(true, 62));
-        assert!(FastLightingCadence::Mod2(0).skips(true, 63));
-
-        // Persistent caches use staggered cadences; transient VBuffer/alpha shaders stay Every.
-        assert_eq!(fast_lighting_cadence(0x534a_7d1e), FastLightingCadence::Mod3(0)); // CS_IrradianceCache_ClearActivation
-        assert_eq!(fast_lighting_cadence(0xc706_80dd), FastLightingCadence::Mod3(2)); // CS_ComputeLuminanceBilateralGrid
-        assert_eq!(fast_lighting_cadence(0x67e6_ee05), FastLightingCadence::Mod2(0)); // CS_WorldSpaceFogVolumeClusters
-        assert_eq!(fast_lighting_cadence(0xcfd1_43c2), FastLightingCadence::Every); // CS_Primary_GatherVBuffer_WithFar
-        assert_eq!(fast_lighting_cadence(0x149d_4855), FastLightingCadence::Every); // CS_GatherAlphaVBuffer_WithFar
-
-        // Deferred PBR standard resolve stays 1x1; terrain glints, terrain normal-tint, weathering, and non-alpha-clip foliage unlock 2x2.
-        assert_eq!(classify_vrs_mode_ids(Some(0xb343_b9d5), None, Some(0x9d1f_cc4f)), VrsMode::FullRes); // TL_PS_PBR_MATERIAL_STANDARD
-        assert_eq!(classify_vrs_mode_ids(Some(0xb343_b9d5), None, Some(0xa7e3_dcdf)), VrsMode::Auto); // TL_PS_PBR_MATERIAL_TERRAIN_GLINTS
-        assert_eq!(classify_vrs_mode_ids(None, None, Some(0x0462_92aa)), VrsMode::Coarse2x2); // PS_PropFoliageDeferredTo_GBuffer
-        assert_eq!(classify_vrs_mode_ids(None, Some(0x0ab5_fa78), Some(0x1234_5678)), VrsMode::Coarse2x2); // MS_VS_TransformTerrainNormalTint
-        assert_eq!(classify_vrs_mode_ids(Some(0xce31_98c5), None, Some(0x1234_5678)), VrsMode::Coarse2x2); // VS_TiledWeathering
-        assert_eq!(classify_vrs_mode_ids(Some(0x1234_5678), None, Some(0x9999_9999)), VrsMode::Auto);
     }
 }

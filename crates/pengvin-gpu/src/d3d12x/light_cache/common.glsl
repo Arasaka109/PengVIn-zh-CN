@@ -79,6 +79,11 @@ layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Fra
 };
 layout(push_constant, std430) uniform Push { Frame frame; };
 
+uvec2 picture() {
+    uvec2 size = uvec2(frame.screen.at[0], frame.screen.at[1]);
+    return size.y <= frame.rays / max(size.x, 1u) ? size : uvec2(0u);
+}
+
 vec3 sunlight() {
     return vec3(frame.sun.at[0], frame.sun.at[1], frame.sun.at[2]);
 }

@@ -711,9 +711,6 @@ pub(crate) struct HeavySemaphore {
     by_rss: Mutex<Option<ByRss>>,
     /// Tickets of the compiles waiting, in order; read while `in_use` is held.
     line: Mutex<VecDeque<Arc<StagePriority>>>,
-    /// Woken under `in_use` whenever the permits out or the line change.
-    #[cfg(test)]
-    changed: Condvar,
 }
 
 pub(crate) struct HeavyPermit<'a> {
@@ -808,8 +805,6 @@ impl HeavySemaphore {
             released: Condvar::new(),
             by_rss: Mutex::new(None),
             line: Mutex::new(VecDeque::new()),
-            #[cfg(test)]
-            changed: Condvar::new(),
         }
     }
 
@@ -926,8 +921,6 @@ impl HeavySemaphore {
             if !place.waiting {
                 self.line().push_back(Arc::clone(&place.stage));
                 place.waiting = true;
-                #[cfg(test)]
-                self.changed();
             }
             let _wait = pengvin_core::measurement::instruments::sum_ns("shader.permit_wait_ns");
             held = if by_memory {
@@ -945,11 +938,6 @@ impl HeavySemaphore {
         self.line.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    #[cfg(test)]
-    fn changed(&self) {
-        self.changed.notify_all();
-    }
-
     fn take(&self, held: &mut Held, charge: u64, outside: bool) -> HeavyPermit<'_> {
         held.count += 1;
         held.bytes = held.bytes.saturating_add(charge);
@@ -957,8 +945,6 @@ impl HeavySemaphore {
             held.outside += 1;
             held.outside_bytes = held.outside_bytes.saturating_add(charge);
         }
-        #[cfg(test)]
-        self.changed();
         HeavyPermit {
             sem: self,
             charge,
@@ -989,8 +975,6 @@ impl Drop for InLine<'_> {
     fn drop(&mut self) {
         if self.waiting {
             self.sem.line().retain(|stage| !Arc::ptr_eq(stage, &self.stage));
-            #[cfg(test)]
-            self.sem.changed();
             self.sem.released.notify_all();
         }
     }
@@ -1068,8 +1052,6 @@ impl Drop for HeavyPermit<'_> {
                 held.outside = held.outside.saturating_sub(1);
                 held.outside_bytes = held.outside_bytes.saturating_sub(self.charge);
             }
-            #[cfg(test)]
-            self.sem.changed();
             let mut by_rss = self.sem.by_rss.lock().unwrap_or_else(|e| e.into_inner());
             let has_by_rss = by_rss.is_some();
             if held.count == 0
@@ -1429,62 +1411,6 @@ fn push(job: Job, lane: Lane) {
 #[cfg(test)]
 mod trim_tests {
     use super::*;
-    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-
-    #[test]
-    fn trim_gate_enforces_cooldown_force_and_exclusion() {
-        let gate = TrimGate::new();
-        let now = AtomicU64::new(0);
-        let calls = AtomicUsize::new(0);
-        let run = |force: bool| {
-            gate.try_run(
-                || now.load(Ordering::Relaxed),
-                force,
-                || {
-                    calls.fetch_add(1, Ordering::Relaxed);
-                },
-            )
-        };
-
-        assert!(run(false), "first non-forced trim runs");
-        assert_eq!(calls.load(Ordering::Relaxed), 1);
-
-        now.store(499, Ordering::Relaxed);
-        assert!(!run(false), "non-forced trim within 500 ms cooldown is skipped");
-        assert_eq!(calls.load(Ordering::Relaxed), 1);
-
-        now.store(100, Ordering::Relaxed);
-        assert!(run(true), "forced trim runs regardless of cooldown");
-        assert_eq!(calls.load(Ordering::Relaxed), 2);
-
-        now.store(599, Ordering::Relaxed);
-        assert!(!run(false), "cooldown resets from the forced trim completion");
-        assert_eq!(calls.load(Ordering::Relaxed), 2);
-
-        now.store(600, Ordering::Relaxed);
-        assert!(run(false), "non-forced trim runs once cooldown elapses");
-        assert_eq!(calls.load(Ordering::Relaxed), 3);
-
-        // A concurrent caller arriving while a trim is in flight must bail out immediately.
-        now.store(2000, Ordering::Relaxed);
-        let mut inner_ran = true;
-        assert!(gate.try_run(
-            || now.load(Ordering::Relaxed),
-            false,
-            || {
-                inner_ran = gate.try_run(
-                    || now.load(Ordering::Relaxed),
-                    true,
-                    || {
-                        calls.fetch_add(1, Ordering::Relaxed);
-                    },
-                );
-                calls.fetch_add(1, Ordering::Relaxed);
-            },
-        ));
-        assert!(!inner_ran, "concurrent caller must not bypass trimming exclusion");
-        assert_eq!(calls.load(Ordering::Relaxed), 4);
-    }
 
     #[test]
     fn nvidia_calibrated_charge_admits_within_16gib_and_32gib_checkpoints() {

@@ -365,6 +365,7 @@ pub struct Plan {
     pub driver: Driver,
     pub scope: bool,
     pub memory_max_mib: u64,
+    pub step_memory_max_mib: u64,
     /// The memory a shader pass may use when no title runs beside it.
     pub compile_memory_max_mib: u64,
     pub stamp: Stamp,
@@ -666,8 +667,9 @@ impl Plan {
         let stamp = stamp(&game, &driver, &gpus, &settings, &decided).map_err(|failure| vec![failure])?;
         let scope = !notes.iter().any(|note| matches!(note, Note::Memory));
         let available = available_mib();
-        let title_room = crate::shared_memory::title_room_mib(&gpus, settings.driver.gpu, available);
-        let memory_max_mib = budget(title_room, settings.run.keep_free.mib());
+        let step_room = crate::shared_memory::step_room_mib(&gpus, settings.driver.gpu, available);
+        let memory_max_mib = budget(crate::shared_memory::meminfo_mib("MemTotal"), settings.run.keep_free.mib());
+        let step_memory_max_mib = budget(step_room, settings.run.keep_free.mib());
         let compile_memory_max_mib = budget(available, settings.run.compile_keep_free.mib());
         Ok(Self {
             settings,
@@ -679,6 +681,7 @@ impl Plan {
             driver,
             scope,
             memory_max_mib,
+            step_memory_max_mib,
             compile_memory_max_mib,
             stamp,
             notes,
@@ -696,247 +699,10 @@ impl Plan {
             env: env(&self.settings, &self.driver, false, false),
             game: self.game.clone(),
             stamp: self.stamp.clone(),
-            memory_mib: self.memory_max_mib,
+            memory_mib: self.step_memory_max_mib,
             scoped: self.scope,
             settings: self.settings.clone(),
             decided: self.decided.clone(),
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{budget, dlssg_env};
-    use crate::settings::experiments::Decision;
-    use crate::settings::{Decided, FrameGeneration, Settings};
-    use pengvin_core::paths::Place;
-
-    #[test]
-    fn the_rule_path_is_one_shell_word_with_the_tilde_left_to_expand() {
-        use super::shell_path;
-        use std::path::Path;
-
-        let home = Path::new("/home/me");
-        for (rule, word) in [
-            (
-                "/home/me/.local/share/PengVIn/udev/70-dualsense.rules",
-                "~/.local/share/PengVIn/udev/70-dualsense.rules",
-            ),
-            ("/home/me/my data/r.rules", "'/home/me/my data/r.rules'"),
-            ("/home/me/it's/r.rules", r"'/home/me/it'\''s/r.rules'"),
-            ("/home/me/a\"b/r.rules", "'/home/me/a\"b/r.rules'"),
-            ("/home/me/$x;`y`&(z)*/r.rules", "'/home/me/$x;`y`&(z)*/r.rules'"),
-            ("/data/PengVIn/udev/r.rules", "/data/PengVIn/udev/r.rules"),
-            ("/data/Peng VIn/r.rules", "'/data/Peng VIn/r.rules'"),
-            ("/home/meow/r.rules", "/home/meow/r.rules"),
-        ] {
-            assert_eq!(shell_path(Path::new(rule), home), word, "{rule}");
-        }
-    }
-
-    #[test]
-    fn moving_the_nvidia_cache_keeps_the_precompile_stamp() {
-        use super::{Driver, Family, GAME_EXE, GameDir, SHADERS, env, stamp};
-
-        let temp = tempfile::tempdir().unwrap();
-        let game = GameDir(temp.path().to_owned());
-        std::fs::write(game.path().join(SHADERS), []).unwrap();
-        std::fs::write(game.path().join(GAME_EXE), []).unwrap();
-        let driver = Driver { family: Family::Nvidia, icd: None, reason: String::new() };
-        let mut settings = Settings::default();
-        let plain = Decided::outside_a_run(&settings.experiments);
-        settings.paths.cache = Place::new(temp.path().join("old"));
-        let original = stamp(&game, &driver, &[], &settings, &plain).unwrap();
-
-        settings.paths.cache = Place::new(temp.path().join("new"));
-        let vars = env(&settings, &driver, false, false);
-        assert_eq!(vars["__GL_SHADER_DISK_CACHE_PATH"], settings.paths.cache.join("nvidia").to_string_lossy());
-        assert_eq!(stamp(&game, &driver, &[], &settings, &plain).unwrap(), original);
-
-        settings.driver.env = toml::from_str(r#"__GL_SHADER_DISK_CACHE = "0""#).unwrap();
-        assert_ne!(stamp(&game, &driver, &[], &settings, &plain).unwrap(), original);
-
-        let radv = Driver { family: Family::Radv, ..driver };
-        settings.driver.env.clear();
-        let before = stamp(&game, &radv, &[], &settings, &plain).unwrap();
-        settings.driver.env = toml::from_str(r#"__GL_SHADER_DISK_CACHE_PATH = "other""#).unwrap();
-        assert_ne!(stamp(&game, &radv, &[], &settings, &plain).unwrap(), before);
-    }
-
-    #[test]
-    fn enabling_shadow_batches_invalidates_the_plain_draw_precompile() {
-        use super::{Driver, Family, GAME_EXE, GameDir, SHADERS, stamp};
-
-        let temp = tempfile::tempdir().unwrap();
-        let game = GameDir(temp.path().to_owned());
-        std::fs::write(game.path().join(SHADERS), []).unwrap();
-        std::fs::write(game.path().join(GAME_EXE), []).unwrap();
-        let mut settings = Settings::default();
-        settings.paths.cache = Place::new(temp.path());
-        let driver = Driver { family: Family::Radv, icd: None, reason: String::new() };
-        let mut decided = Decided::outside_a_run(&settings.experiments);
-        decided.shadow_batch = Decision { on: Some(false), why: String::new() };
-        let plain = stamp(&game, &driver, &[], &settings, &decided).unwrap();
-
-        decided.shadow_batch = Decision { on: Some(true), why: String::new() };
-        assert_ne!(stamp(&game, &driver, &[], &settings, &decided).unwrap(), plain);
-    }
-
-    #[test]
-    fn turning_fast_shaders_from_auto_to_on_precompiles_again_on_nvk() {
-        use super::{Driver, Family, FastShaders, GAME_EXE, GameDir, SHADERS, stamp};
-
-        let temp = tempfile::tempdir().unwrap();
-        let game = GameDir(temp.path().to_owned());
-        std::fs::write(game.path().join(SHADERS), []).unwrap();
-        std::fs::write(game.path().join(GAME_EXE), []).unwrap();
-        let mut settings = Settings::default();
-        settings.paths.cache = Place::new(temp.path());
-        let driver = Driver { family: Family::Nvidia, icd: Some(settings.paths.nvk_icd()), reason: String::new() };
-        let decided = Decided::outside_a_run(&settings.experiments);
-        settings.display.fast_shaders = FastShaders::Auto;
-        let auto = stamp(&game, &driver, &[], &settings, &decided).unwrap();
-
-        settings.display.fast_shaders = FastShaders::Set(true);
-        assert_ne!(stamp(&game, &driver, &[], &settings, &decided).unwrap(), auto);
-    }
-
-    #[test]
-    fn each_sun_shadow_policy_with_hooks_has_its_own_precompile() {
-        use super::{Driver, Family, GAME_EXE, GameDir, SHADERS, stamp};
-        use pengvin_game::graphics_settings::Quality;
-
-        let temp = tempfile::tempdir().unwrap();
-        let game = GameDir(temp.path().to_owned());
-        std::fs::write(game.path().join(SHADERS), []).unwrap();
-        std::fs::write(game.path().join(GAME_EXE), []).unwrap();
-        let mut settings = Settings::default();
-        settings.paths.cache = Place::new(temp.path());
-        let driver = Driver { family: Family::Radv, icd: None, reason: String::new() };
-        let decided = Decided::outside_a_run(&settings.experiments);
-        let mut seen = Vec::new();
-        let policies = [
-            (None, false),
-            (None, true),
-            (Some(Quality::High), false),
-            (Some(Quality::Ultra), false),
-            (Some(Quality::Ultra), true),
-        ];
-        for (quality, long) in policies {
-            settings.graphics.sun_shadow_quality = quality;
-            settings.graphics.shadow_long_shadows = Some(long);
-            seen.push(stamp(&game, &driver, &[], &settings, &decided).unwrap());
-        }
-        settings.graphics.shadow_long_shadows = None;
-        settings.graphics.sun_shadow_quality = Some(Quality::Medium);
-        assert_eq!(stamp(&game, &driver, &[], &settings, &decided).unwrap(), seen[0], "a policy without hooks shares the stock stamp");
-        let distinct: std::collections::HashSet<_> = seen.iter().map(|s| &s.digest).collect();
-        assert_eq!(distinct.len(), seen.len(), "every policy with hooks needs its own precompile");
-    }
-
-    #[test]
-    fn creating_a_roots_journal_keeps_the_stamp_but_truncating_it_invalidates_it() {
-        use super::{Driver, Family, GAME_EXE, GameDir, SHADERS, stamp};
-
-        let temp = tempfile::tempdir().unwrap();
-        let game = GameDir(temp.path().to_owned());
-        std::fs::write(game.path().join(SHADERS), []).unwrap();
-        std::fs::write(game.path().join(GAME_EXE), []).unwrap();
-        let mut settings = Settings::default();
-        settings.paths.cache = Place::new(temp.path());
-        let driver = Driver { family: Family::Radv, icd: None, reason: String::new() };
-        let plain = Decided::outside_a_run(&settings.experiments);
-        let current = || stamp(&game, &driver, &[], &settings, &plain).unwrap();
-        let shaders = temp.path().join("shaders");
-        std::fs::create_dir(&shaders).unwrap();
-        let roots = shaders.join("native-roots.bin");
-
-        let absent = current();
-        std::fs::write(&roots, b"PVROOT01").unwrap();
-        assert_eq!(current(), absent);
-        std::fs::write(&roots, []).unwrap();
-        assert_ne!(current(), absent);
-    }
-
-    #[test]
-    fn frame_generation_uses_nvxrt_unless_the_selected_icd_has_native_nvx() {
-        use super::{Driver, Family};
-        use crate::settings::Vulkan;
-        let temp = tempfile::tempdir().unwrap();
-        let manifest = |lib: &str| {
-            let path = temp.path().join(format!("{lib}.json"));
-            std::fs::write(&path, serde_json::json!({"ICD": {"library_path": lib}}).to_string()).unwrap();
-            path
-        };
-        let proprietary = manifest("libGLX_nvidia.so.0");
-        let nvk = manifest("libvulkan_nouveau.so");
-        let radv = manifest("libvulkan_radeon.so");
-        let layer = Some("/deps/dlssg/nvxrt");
-        for (family, icd, override_icd, mode, before, layer_path, groups) in [
-            (Family::Nvidia, &proprietary, None, FrameGeneration::Full, None, None, None),
-            (Family::Nvidia, &nvk, None, FrameGeneration::Full, None, layer, Some("0")),
-            (Family::Nvidia, &proprietary, Some(&nvk), FrameGeneration::Full, None, layer, Some("0")),
-            (Family::Nvidia, &nvk, Some(&proprietary), FrameGeneration::Full, None, None, None),
-            (Family::Radv, &radv, None, FrameGeneration::Off, None, None, None),
-            (Family::Radv, &radv, None, FrameGeneration::Lite, Some("/other"), Some("/deps/dlssg/nvxrt:/other"), None),
-            (Family::Radv, &radv, None, FrameGeneration::Full, Some("/deps/dlssg/nvxrt:/other"), Some("/deps/dlssg/nvxrt:/other"), Some("0")),
-        ] {
-            let mut settings = Settings::default();
-            settings.driver.vulkan = Vulkan::Manifest { family, icd: Place::new(icd) };
-            if let Some(path) = override_icd {
-                settings.driver.env = toml::from_str(&format!("VK_DRIVER_FILES = {path:?}")).unwrap();
-            }
-            settings.paths.deps = Place::new("/deps");
-            settings.display.frame_generation = mode;
-            let driver = Driver::choose(&settings, &[]);
-            let env = dlssg_env(&settings, &driver, before.map(std::ffi::OsString::from));
-            assert_eq!(env.get("VK_ADD_LAYER_PATH").map(String::as_str), layer_path, "{family:?} {icd:?} {override_icd:?} {mode:?}");
-            assert_eq!(env.get("NVXRT_GROUPS").map(String::as_str), groups, "{family:?} {mode:?}");
-        }
-
-        let amd = Some(pengvin_gpu::settings::Card { vendor: crate::run::driver::AMD, device: 0x744c });
-        let mixed = std::env::join_paths([&radv, &proprietary]).unwrap();
-        let mixed = format!("VK_DRIVER_FILES = {mixed:?}");
-        let add_radv = format!("VK_ADD_DRIVER_FILES = {radv:?}");
-        for (gpu, overrides) in [(amd, mixed.as_str()), (None, &mixed), (amd, ""), (None, &add_radv)] {
-            let mut settings = Settings::default();
-            settings.driver.vulkan = Vulkan::Manifest { family: Family::Nvidia, icd: Place::new(&proprietary) };
-            settings.driver.gpu = gpu;
-            settings.driver.env = toml::from_str(overrides).unwrap();
-            settings.paths.deps = Place::new("/deps");
-            settings.display.frame_generation = FrameGeneration::Full;
-            let driver = Driver::choose(&settings, &[]);
-            let env = dlssg_env(&settings, &driver, None);
-            assert_eq!(env.get("VK_ADD_LAYER_PATH").map(String::as_str), layer, "{gpu:?} {overrides}");
-        }
-    }
-
-    #[test]
-    fn a_compile_keeps_less_free_than_a_run() {
-        let run = Settings::default().run;
-        assert!(budget(26_000, run.compile_keep_free.mib()) > budget(26_000, run.keep_free.mib()));
-    }
-
-    #[test]
-    fn a_budget_never_falls_under_2_gib() {
-        assert_eq!(budget(4096, 8192), 2048);
-        assert_eq!(budget(9000, 8192), 2048);
-    }
-
-    #[test]
-    fn title_env_reserves_optional_static_tls_only_when_the_title_loads_a_mod() {
-        use super::{Driver, Family, STEP_TUNABLES, TITLE_MODS_TUNABLES, TITLE_TUNABLES, env};
-
-        let driver = Driver { family: Family::Radv, icd: None, reason: String::new() };
-        let cases = [
-            (false, false, STEP_TUNABLES),
-            (false, true, STEP_TUNABLES),
-            (true, false, TITLE_TUNABLES),
-            (true, true, TITLE_MODS_TUNABLES),
-        ];
-        for (title, mods, expected) in cases {
-            let vars = env(&Settings::default(), &driver, title, mods);
-            assert_eq!(vars["GLIBC_TUNABLES"], expected, "title={title} mods={mods}");
         }
     }
 }

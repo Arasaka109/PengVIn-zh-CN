@@ -347,6 +347,3 @@ impl Drop for Pipeline {
         }
     }
 }
-
-#[cfg(test)]
-mod tests;

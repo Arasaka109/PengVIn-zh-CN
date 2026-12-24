@@ -553,8 +553,9 @@ pub(crate) fn wait_polled(address: u64, target: u64) -> bool {
             "title fence polls: recognized",
             target.saturating_sub(f.value.load(Ordering::Acquire))
         );
-        let submitted = f.submitted_value.load(Ordering::Acquire) >= target;
-        crate::frame_cost::poll(address, target, submitted, || wait_signaled(f, target))
+        let submitted = f.submitted_value.load(Ordering::Acquire);
+        pengvin_linux::crash::external::polled(address, target, f.value.load(Ordering::Acquire), submitted);
+        crate::frame_cost::poll(address, target, submitted >= target, || wait_signaled(f, target))
     });
     if waited {
         pengvin_probe::tally!("title fence polls: signaled", 1);

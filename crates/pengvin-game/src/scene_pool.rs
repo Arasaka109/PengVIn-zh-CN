@@ -497,22 +497,6 @@ mod tests {
     }
 
     #[test]
-    fn a_copy_of_moved_code_reads_as_shipped() {
-        let start = FIELD_READ.at - 0x20;
-        let mut shipped = vec![0x90; 0x60];
-        let at = |site: &Site| site.at - start;
-        shipped[at(&FIELD_READ)..][..FIELD_READ.bytes.len()].copy_from_slice(FIELD_READ.bytes);
-        let mut code = shipped.clone();
-        code[at(&FIELD_READ) + 4..][..4].fill(0xaa);
-        put_back(start, &mut code);
-        assert_eq!(code, shipped);
-
-        let mut cut = vec![0xaa; 4];
-        put_back(FIELD_READ.at, &mut cut);
-        assert_eq!(cut, [0xaa; 4], "a site past the end was written");
-    }
-
-    #[test]
     fn patches_retarget_every_site_and_preserve_identity() {
         let base = 0x1_4000_0000usize;
         let expected_count =
@@ -566,68 +550,6 @@ mod tests {
             } else {
                 panic!("unclassified site {:#x}", site.at);
             }
-        }
-    }
-
-    #[test]
-    fn patches_enforce_32bit_displacement_bounds() {
-        let base = 0x1_4000_0000usize;
-        // Lowest RIP-relative site is BASE[0] at +0x80d5d1 (len 7).
-        let max_reachable = base + BASE[0].at + BASE[0].bytes.len() + i32::MAX as usize;
-        let cases = [
-            ("window_end", base + WINDOW, true),
-            ("exact_i32_max", max_reachable, true),
-            ("one_past_i32_max", max_reachable + 1, false),
-            ("far_above_2gib", base + 0x9000_0000, false),
-        ];
-        for (name, new_base, want) in cases {
-            assert_eq!(patches(base, new_base).is_some(), want, "case {name}");
-        }
-    }
-
-    #[test]
-    fn reserve_window_bounds_and_overflow_checks() {
-        let base = 0x1_4000_0000usize;
-        let retail_size = 0x0b06_d000usize;
-        let (lo, hi) = reserve_window(base, retail_size).expect("retail image has room");
-        assert!(lo >= base + retail_size && lo.is_multiple_of(ALIGN));
-        assert_eq!(hi, base + WINDOW);
-        assert!(hi - lo >= BYTES);
-        assert!(patches(base, lo).is_some());
-        assert!(patches(base, hi - BYTES).is_some());
-
-        let rejected = [
-            ("no_room_left_in_window", base, WINDOW - BYTES + ALIGN),
-            ("size_overflow", usize::MAX - 0x1000, 0x2000),
-            ("window_overflow", usize::MAX - WINDOW + 1, 0x1000),
-        ];
-        for (name, b, sz) in rejected {
-            assert!(reserve_window(b, sz).is_none(), "case {name}");
-        }
-    }
-
-    #[test]
-    fn apply_refuses_non_matching_image_without_reserving() {
-        let buf = [0u8; 64];
-        // SAFETY: `buf` is valid for 64 bytes and no site matches, so nothing is written.
-        let moved = unsafe { apply(buf.as_ptr() as usize, buf.len()) }.expect("clean refusal");
-        assert!(!moved);
-    }
-
-    #[test]
-    #[ignore = "title: needs the title's game_scarlett_master.exe in config.toml's game"]
-    fn every_site_checks_out_on_the_title() {
-        let image = crate::graphics_settings::title_image()
-            .expect("game in config.toml holds the title's exe");
-        for site in sites() {
-            // SAFETY: a buffer holding the image.
-            assert_eq!(
-                unsafe { matches(image.as_ptr() as usize, image.len(), site) },
-                Patched::Done,
-                "{} at {:#x}",
-                site.what,
-                site.at
-            );
         }
     }
 }

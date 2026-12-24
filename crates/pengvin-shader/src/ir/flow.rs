@@ -164,15 +164,3 @@ impl Flow {
         df
     }
 }
-
-#[cfg(test)]
-pub(crate) fn instructions(words: &[u32]) -> Vec<(usize, u32, usize)> {
-    let mut out = Vec::new();
-    let mut at = 5;
-    while at < words.len() {
-        let len = (words[at] >> 16) as usize;
-        out.push((at, words[at] & 0xffff, len));
-        at += len;
-    }
-    out
-}

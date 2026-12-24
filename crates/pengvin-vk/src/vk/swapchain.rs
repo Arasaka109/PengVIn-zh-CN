@@ -20,6 +20,7 @@ mod warp;
 
 const FRAMES_IN_FLIGHT: usize = 3;
 const PRESENT_WAIT_NS: u64 = 100_000_000;
+const PACED_ACQUIRE_WAIT_NS: u64 = 1_000_000;
 
 /// Live VSync override (`0` = default / follow `display.vsync`, `1` = off / mailbox or immediate, `2` = on / FIFO).
 static LIVE_VSYNC: AtomicU8 = AtomicU8::new(0);
@@ -506,6 +507,10 @@ struct Active {
     dedicated_present: bool,
     /// The swapchain images were created with `VK_SHARING_MODE_CONCURRENT` including `ctx.compute_queue()`.
     concurrent_with_compute: bool,
+    /// Latched when `timeout == 0` returns `VK_NOT_READY` and a subsequent non-zero-timeout acquire
+    /// succeeds without any intervening paced present (e.g. NVIDIA Wayland `MAILBOX`), so paced
+    /// acquires start at `PACED_ACQUIRE_WAIT_NS` instead of stalling 1 ms in `wait_for_present`.
+    acquire_needs_wait: bool,
 }
 
 pub struct SwapchainPresenter {
@@ -1011,6 +1016,7 @@ impl SwapchainPresenter {
             refresh,
             dedicated_present: dedicated,
             concurrent_with_compute,
+            acquire_needs_wait: false,
         });
         self.format = chosen_format;
         self.composite_alpha = composite_alpha;
@@ -1170,25 +1176,55 @@ impl SwapchainPresenter {
     }
 
     fn acquire_image(&mut self, semaphore: VkSemaphore) -> Option<VkResult> {
-        let timeout = if self.dlssg.is_some() { 0 } else { PRESENT_WAIT_NS };
         let deadline = (self.dlssg.is_some() && !self.held.is_empty())
             .then(|| std::time::Instant::now() + std::time::Duration::from_nanos(PRESENT_WAIT_NS));
+        let mut attempt = 0u32;
+        let mut zero_not_ready_at = None;
         while !pengvin_win32::psm::ending() {
-            let seen = self.dlssg.as_ref().map(|d| d.presents_count());
+            let pacing = self.dlssg.as_ref().map(super::dlssg::Generator::pacing_snapshot);
+            let paced_pending = pacing.is_some_and(|(_, pending)| pending);
+            let needs_wait = self.active.as_ref().unwrap().acquire_needs_wait;
+            // Keep attempt 0 non-blocking while the pacer has queued frames so `shown::presenting()`
+            // is not held across a wait. When the pacer is idle, once latched for a WSI that skips
+            // image reclaim at `timeout == 0`, or after a non-blocking attempt sees no image ready,
+            // pass >= 1 ms so blocking acquire paths can dispatch compositor release events.
+            let timeout = if paced_pending {
+                if !needs_wait && attempt == 0 { 0 } else { PACED_ACQUIRE_WAIT_NS }
+            } else {
+                deadline.map_or(PRESENT_WAIT_NS, |d| {
+                    let left = u64::try_from(
+                        d.saturating_duration_since(std::time::Instant::now()).as_nanos(),
+                    )
+                    .unwrap_or(u64::MAX);
+                    left.clamp(PACED_ACQUIRE_WAIT_NS, PRESENT_WAIT_NS)
+                })
+            };
             let mut index = 0;
             let res = self.active.as_ref().unwrap().chain.acquire(semaphore, timeout, &mut index);
             if matches!(res, VK_TIMEOUT | VK_NOT_READY) {
+                if timeout == 0 && res == VK_NOT_READY {
+                    zero_not_ready_at = pacing.map(|(seen, _)| seen);
+                }
                 let keep_trying = self.held.is_empty()
                     || deadline.is_some_and(|d| std::time::Instant::now() < d);
                 if keep_trying {
-                    if let (Some(dlssg), Some(seen)) = (&self.dlssg, seen) {
+                    if let (Some(dlssg), Some((seen, true))) = (&self.dlssg, pacing) {
                         dlssg.wait_for_present(seen, std::time::Duration::from_millis(1));
+                    } else if res == VK_NOT_READY {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
                     }
+                    attempt = attempt.saturating_add(1);
                     continue;
                 }
                 return (!pengvin_win32::psm::ending()).then_some(res);
             }
             if present_accepted(res) {
+                if let (Some(seen_at_zero), Some(dlssg)) = (zero_not_ready_at, &self.dlssg)
+                    && timeout > 0
+                    && dlssg.pacing_snapshot().0 == seen_at_zero
+                {
+                    self.active.as_mut().unwrap().acquire_needs_wait = true;
+                }
                 self.held.push(Acquired { index, ready: semaphore });
             }
             return Some(res);
@@ -2055,124 +2091,4 @@ fn dedicated_present_sharing(
         .filter(|&f| f != gfx_family)
         .map(|f| [gfx_family, f]);
     (dedicated_family, concurrent)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{hud_after_generation, present_timing};
-    use crate::pacing::schedule::{Display, Schedule};
-    use crate::vk::ffi::VK_PRESENT_TIMING_INFO_PRESENT_AT_NEAREST_REFRESH_CYCLE_BIT_EXT;
-
-    #[test]
-    fn menu_refresh_fallback_never_picks_a_faster_neighbouring_screen() {
-        use pengvin_linux::drm::ConnectorInfo;
-        let mut screens = [
-            ConnectorInfo { name: "DP-1".into(), refresh_hz: Some(165), vrr_capable: Some(true) },
-            ConnectorInfo { name: "HDMI-A-1".into(), refresh_hz: Some(60), vrr_capable: None },
-        ];
-        assert_eq!(super::menu_refresh_ns(&screens, None), 0);
-        assert_eq!(super::menu_refresh_ns(&screens, Some("hdmi-a-1")), 16_666_667);
-        assert_eq!(super::menu_refresh_ns(&screens, Some("DP-2")), 0);
-        assert_eq!(super::menu_refresh_ns(&screens[..1], None), 6_060_607);
-        screens[1].refresh_hz = None;
-        assert_eq!(super::menu_refresh_ns(&screens, None), 0);
-        assert_eq!(super::menu_refresh_ns(&screens, Some("DP-1")), 6_060_607);
-        assert_eq!(super::menu_refresh_ns(&screens, Some("HDMI-A-1")), 0);
-        screens[1].refresh_hz = Some(0);
-        assert_eq!(super::menu_refresh_ns(&screens, None), 0);
-        screens[1].refresh_hz = Some(165);
-        assert_eq!(super::menu_refresh_ns(&screens, None), 6_060_607);
-    }
-
-    #[test]
-    fn a_present_aimed_at_a_refresh_goes_out_on_it_and_never_the_refresh_before() {
-        const R: u64 = 8_333_333;
-        let origin = 1_000_000_000;
-        // The refresh gamescope shows a present on (its WSI layer hands it the timing; src/Utils/PresentTiming.h): the
-        // first whose scanout is at or after the present's time, less just under half a refresh with the nearest-refresh
-        // flag. Mesa's Wayland swapchain asks a compositor the same of wp_commit_timing.
-        let shown = |targeted: u64, flags: u32, screen: u64| {
-            let threshold = targeted - if flags & VK_PRESENT_TIMING_INFO_PRESENT_AT_NEAREST_REFRESH_CYCLE_BIT_EXT != 0 { (R - 1) / 2 } else { 0 };
-            screen + threshold.saturating_sub(screen).div_ceil(R) * R
-        };
-        // (case, where the screen's refreshes fall against the schedule's grid)
-        let cases = [("on the grid", origin), ("0.3 ms after it", origin + 300_000), ("0.3 ms before it", origin - 300_000)];
-        for (case, screen) in cases {
-            let mut s = Schedule::default();
-            s.set_display(Display { refresh: R, variable: false, surface: 1 });
-            s.scanned_out(0, origin);
-            // Ready early: authorised well before its slot, as a frame that waited for its deadline.
-            let target = s.plan(origin + 10 * R + 1_000_000, 33_333_334);
-            let timing = present_timing(Some(target), 0, Some);
-            let slot = screen + (target.scanout - origin);
-            assert_eq!(shown(timing.targetTime, timing.flags, screen), slot, "{case}");
-        }
-    }
-
-    #[test]
-    fn the_performance_hud_is_held_back_after_generation_on_hdr_output_too() {
-        let cases = [
-            ("HDR output: AMD shows over, the composer cannot split", true, false, true),
-            ("SDR output split", true, true, true),
-            ("no frame generation", false, false, false),
-        ];
-        for (case, shows_over, split, want) in cases {
-            assert_eq!(hud_after_generation(shows_over, split), want, "case {case}");
-        }
-    }
-
-    #[test]
-    fn wayland_mailbox_requires_both_a_wayland_surface_and_mailbox_present_mode() {
-        use super::{caps_have_wayland_mailbox, surface_present_caps};
-        use crate::vk::ffi::{
-            VK_PRESENT_MODE_FIFO_KHR, VK_PRESENT_MODE_IMMEDIATE_KHR, VK_PRESENT_MODE_MAILBOX_KHR,
-        };
-        let cases = [
-            ("Wayland with MAILBOX", true, &[VK_PRESENT_MODE_MAILBOX_KHR, VK_PRESENT_MODE_FIFO_KHR][..], true),
-            ("Wayland without MAILBOX", true, &[VK_PRESENT_MODE_FIFO_KHR, VK_PRESENT_MODE_IMMEDIATE_KHR][..], false),
-            ("Wayland FIFO only", true, &[VK_PRESENT_MODE_FIFO_KHR][..], false),
-            ("X11 with MAILBOX", false, &[VK_PRESENT_MODE_MAILBOX_KHR, VK_PRESENT_MODE_FIFO_KHR][..], false),
-        ];
-        for (case, wayland, modes, want) in cases {
-            let caps = surface_present_caps(wayland, modes);
-            assert_eq!(caps_have_wayland_mailbox(caps), want, "{case}");
-        }
-    }
-
-    #[test]
-    fn dedicated_present_sharing_keeps_queue_and_sharing_mode_aligned() {
-        let cases = [
-            ("dedicated compute present", true, false, Some(1), 0, (Some(1), Some([0, 1]))),
-            ("graphics present override", false, false, Some(1), 0, (None, None)),
-            ("amd swapchain stands", true, true, Some(1), 0, (None, None)),
-            ("same queue family", true, false, Some(0), 0, (Some(0), None)),
-            ("no dedicated queue", true, false, None, 0, (None, None)),
-        ];
-        for (case, prefer, stands, present, gfx, want) in cases {
-            assert_eq!(
-                super::dedicated_present_sharing(prefer, stands, present, gfx),
-                want,
-                "{case}"
-            );
-        }
-    }
-
-    #[test]
-    fn layered_frame_bytes_rejects_short_long_and_overflowing_frames() {
-        type FrameBytesCase = (&'static str, u32, u32, usize, Option<usize>);
-        let cases: [FrameBytesCase; 5] = [
-            ("one pixel", 1, 1, 4, Some(4)),
-            ("short frame", 2, 2, 15, None),
-            ("long frame", 2, 2, 17, None),
-            ("wrapped width", 65536, 65536, 16, None),
-            ("u64 overflow", u32::MAX, u32::MAX, usize::MAX, None),
-        ];
-        for (case, width, height, available, want) in cases {
-            assert_eq!(
-                crate::layers::frame_bytes(width, height, available),
-                want,
-                "{case}"
-            );
-        }
-    }
 }

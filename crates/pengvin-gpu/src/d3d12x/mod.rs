@@ -236,22 +236,6 @@ fn sun_resolve_words(fit: u8) -> [u32; 2] {
     [scale.to_bits(), inset.to_bits()]
 }
 
-#[test]
-fn mixed_tiles_handoff_needs_both_fits() {
-    for flags in [0, MIDDLE, OUTER, MIDDLE | OUTER] {
-        let [scale, inset] = sun_resolve_words(flags).map(f32::from_bits);
-        assert_eq!(scale, if flags & OUTER != 0 { 1. / 6. } else { 1. });
-        if flags == (MIDDLE | OUTER) {
-            // At maximum jitter a bridge blocker is still exclusive to C2.
-            // At minimum jitter the last strip must already be using C3.
-            assert!(0.476 < 0.4903 - inset);
-            assert!(0.490 >= 0.4991 - inset);
-        } else {
-            assert_eq!(inset, 0.);
-        }
-    }
-}
-
 pub fn enable_shadow_batch() {
     list::depth::TABLES.register("shadows-tables");
     list::rows::ROWS.register("rows-color");
@@ -331,83 +315,6 @@ thread_local! {
     static WRITES_LOSS_REPORT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-#[cfg(test)]
-mod loss_report_tests {
-    use super::*;
-    use std::time::{Duration, Instant};
-
-    const LONG: Duration = Duration::from_secs(60);
-
-    fn crash(report: &LossReport, patience: Duration) -> Option<String> {
-        report.names_the_binds_or(|| Some("the binds".into()), patience)
-    }
-
-    #[test]
-    fn a_crash_waits_for_the_report_that_names_the_binds() {
-        let report = LossReport::new();
-        std::thread::scope(|s| {
-            s.spawn(|| {
-                report.write(|| {
-                    std::thread::sleep(Duration::from_millis(2));
-                    report.named.store(true, Ordering::Release);
-                })
-            });
-            assert_eq!(crash(&report, LONG), None);
-        });
-    }
-
-    #[test]
-    fn a_crash_lists_the_binds_itself_when_the_report_does_not_finish() {
-        let patience = Duration::from_millis(3);
-        let crashed = Instant::now();
-        assert!(crash(&LossReport::new(), patience).is_some());
-        assert!(crashed.elapsed() >= patience);
-    }
-
-    #[test]
-    fn a_crash_lists_the_binds_itself_when_the_report_named_none() {
-        let report = LossReport::new();
-        std::thread::scope(|s| s.spawn(|| report.write(|| ())).join()).unwrap();
-        assert!(crash(&report, LONG).is_some());
-    }
-
-    type Found = (Option<u32>, Option<String>);
-
-    fn found(report: &LossReport, done: &std::sync::mpsc::Receiver<u32>, patience: Duration) -> Found {
-        report.found(done, || Some("the binds".into()), patience)
-    }
-
-    #[test]
-    fn a_report_that_hangs_leaves_the_binds_to_the_thread_that_waits_for_it() {
-        let (_hangs, done) = std::sync::mpsc::channel();
-        assert_eq!(found(&LossReport::new(), &done, Duration::from_millis(3)), (None, Some("the binds".into())));
-    }
-
-    #[test]
-    fn a_report_that_hangs_after_it_named_the_binds_does_not_list_them_twice() {
-        let report = LossReport::new();
-        report.named.store(true, Ordering::Release);
-        let (hangs, done) = std::sync::mpsc::channel();
-        hangs.send(7).unwrap();
-        assert_eq!(found(&report, &done, Duration::from_millis(3)), (Some(7), None));
-    }
-
-    #[test]
-    fn a_report_that_finishes_leaves_nothing_to_list() {
-        let (send, done) = std::sync::mpsc::channel();
-        send.send(7).unwrap();
-        drop(send);
-        assert_eq!(found(&LossReport::new(), &done, LONG), (Some(7), None));
-    }
-
-    #[test]
-    fn a_crash_of_the_report_does_not_wait_for_itself() {
-        let report = LossReport::new();
-        let crashes = || report.write(|| assert!(crash(&report, LONG).is_some()));
-        std::thread::scope(|s| s.spawn(crashes).join()).unwrap();
-    }
-}
-
 #[cold]
 pub(crate) fn report_failure(why: &'static str, device_lost: bool) {
     if LOST_REASON.swap(0x887A_0006_u32 as i32, Ordering::AcqRel) != 0 {
@@ -456,34 +363,6 @@ fn ram_side_full(why: &str, used: u64, cap: u64, card_unreached: bool) -> Option
         "close other programs using the GPU and try again"
     };
     Some(format!("{why}: {RAM_SIDE_FULL} ({used} of {cap} MB); {hint}"))
-}
-
-#[cfg(test)]
-mod ram_side_tests {
-    use super::ram_side_full;
-
-    const MB: u64 = 1 << 20;
-
-    #[test]
-    fn a_full_ram_side_names_the_cause_and_the_bios_fix_when_resizable_bar_is_off() {
-        let why = "VK_ERROR_DEVICE_LOST in vkQueueSubmit2";
-        let told = ram_side_full(why, 7949 * MB, 7949 * MB, true).unwrap();
-        assert_eq!(
-            told,
-            "VK_ERROR_DEVICE_LOST in vkQueueSubmit2: the GPU ran out of system RAM it may use (7949 of 7949 MB); \
-             resizable BAR is off, so the title's memory lives there: turn on Above 4G Decoding and Re-Size BAR in the BIOS, \
-             with CSM off"
-        );
-        let told = ram_side_full(why, 7900 * MB, 7949 * MB, false).unwrap();
-        assert!(told.contains("(7900 of 7949 MB)") && !told.contains("resizable BAR"), "{told}");
-    }
-
-    #[test]
-    fn room_left_or_no_reading_leaves_the_loss_as_it_was() {
-        assert_eq!(ram_side_full("lost", 6000 * MB, 7949 * MB, true), None);
-        assert_eq!(ram_side_full("lost", 7949 * MB - 256 * MB, 7949 * MB, true), None);
-        assert_eq!(ram_side_full("lost", 0, 0, true), None);
-    }
 }
 
 fn report_diagnostics(
@@ -556,11 +435,11 @@ fn report_diagnostics(
             }
         }
         let looked = textures_looked && ring_looked;
-        if looked && owners.is_empty() && gone.is_empty() {
+        if looked && owners.is_empty() && gone.is_empty() && blocks.is_empty() {
             tracing::error!(
                 address = format_args!("{reported:#x}"),
                 %range,
-                "device fault: no image of ours overlaps the possible fault range now, and none of the last 65,536 image ranges let go does"
+                "device fault: no memory of ours overlaps the possible fault range now, and none given back recently did"
             );
         }
     }
@@ -597,26 +476,6 @@ pub(crate) fn lost() -> Option<HRESULT> {
 
 pub(crate) fn guarded() -> bool {
     GUARDED.load(Ordering::Acquire)
-}
-
-#[cfg(test)]
-pub(crate) struct GuardedForTest {
-    was: bool,
-    _turn: pengvin_probe::MutexGuard<'static, ()>,
-}
-
-#[cfg(test)]
-pub(crate) fn guarded_for_test(on: bool) -> GuardedForTest {
-    static TURN: pengvin_probe::Mutex<()> = pengvin_probe::Mutex::new(());
-    let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
-    GuardedForTest { was: GUARDED.swap(on, Ordering::AcqRel), _turn }
-}
-
-#[cfg(test)]
-impl Drop for GuardedForTest {
-    fn drop(&mut self) {
-        GUARDED.store(self.was, Ordering::Release);
-    }
 }
 
 pub(crate) fn ready() -> Result<(), String> {

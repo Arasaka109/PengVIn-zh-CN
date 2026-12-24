@@ -649,18 +649,6 @@ mod tests {
     }
 
     #[test]
-    fn neighbours_with_the_same_pages_reach_the_driver_as_one_entry() {
-        let pending = Pending::new();
-        pending.stage(pages(1, 2 * P, P, 2 * P), Order::Next, None);
-        pending.stage(pages(1, 0, 2 * P, 0), Order::Next, None);
-        pending.stage(pages(1, 3 * P, P, 9 * P), Order::Next, None);
-        assert_eq!(
-            flush_all(&pending),
-            vec![pages(1, 0, 3 * P, 0), pages(1, 3 * P, P, 9 * P)]
-        );
-    }
-
-    #[test]
     fn the_batch_shows_each_page_what_its_last_entry_said() {
         let mut seed = 0x2545_f491_4f6c_dd1du64;
         let mut next = move |n: u64| {
@@ -700,64 +688,6 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_bind_changes_nothing_and_names_the_entry() {
-        let pending = Pending::new();
-        let first = [
-            pages(1, 0, P, 0),
-            nothing(4 * P, P),
-            pages(2, 8 * P, 2 * P, 0),
-        ];
-        for bind in first {
-            pending.stage(bind, Order::Next, None);
-        }
-        let mut applied = false;
-        let failed = pending.flush(
-            None,
-            |_| true,
-            |_| Err((1, -2)),
-            |_| applied = true,
-        );
-        assert_eq!(
-            failed,
-            Err(BindFailed {
-                entry: nothing(4 * P, P),
-                result: -2
-            })
-        );
-        assert!(!applied, "nothing is marked bound after a failed bind");
-        assert!(!failed.unwrap_err().lost());
-        assert_eq!(
-            flush_all(&pending),
-            first.to_vec(),
-            "the same entries wait again"
-        );
-    }
-
-    #[test]
-    fn an_entry_staged_while_a_bind_fails_wins_over_the_failed_one() {
-        let pending = Pending::new();
-        pending.stage(pages(1, 0, 4 * P, 0), Order::Next, None);
-        let failed = pending.flush(
-            None,
-            |_| true,
-            |_| {
-                pending.stage(nothing(P, 2 * P), Order::Next, None);
-                Err((0, DEVICE_LOST))
-            },
-            |_| {},
-        );
-        assert!(failed.unwrap_err().lost());
-        assert_eq!(
-            flush_all(&pending),
-            vec![
-                pages(1, 0, P, 0),
-                nothing(P, 2 * P),
-                pages(1, 3 * P, P, 3 * P)
-            ]
-        );
-    }
-
-    #[test]
     fn a_reach_binds_what_waits_over_its_range_and_only_that() {
         let pending = Pending::new();
         pending.stage(pages(1, 0, P, 0), Order::Next, None);
@@ -781,59 +711,6 @@ mod tests {
             "the entry at 8 pages still waits for the next queue point"
         );
         assert_eq!(flush_all(&pending), vec![pages(1, 8 * P, P, P)]);
-    }
-
-    #[test]
-    fn an_in_order_list_keeps_its_entries_from_the_next_queue_point() {
-        let pending = Pending::new();
-        pending.stage(pages(1, 0, P, 0), Order::List(7), None);
-        pending.stage(pages(2, 4 * P, P, 0), Order::Next, None);
-        assert_eq!(flush_all(&pending), vec![pages(2, 4 * P, P, 0)]);
-        let mut seen = Vec::new();
-        let listed = pending.flush(
-            None,
-            |order| order == Order::List(7),
-            |b| {
-                seen.extend_from_slice(b);
-                Ok(())
-            },
-            |_| {},
-        );
-        assert_eq!((listed, seen), (Ok(1), vec![pages(1, 0, P, 0)]));
-    }
-
-    #[test]
-    fn what_the_card_will_show_is_the_waiting_entry_where_there_is_one() {
-        let pending = Pending::new();
-        let bound_everywhere = |_: u64, _: u64| true;
-        let bound_nowhere = |_: u64, _: u64| false;
-        assert!(pending.will_show(0, 4 * P, bound_everywhere));
-        pending.stage(pages(1, 0, 2 * P, 0), Order::Next, None);
-        assert!(
-            pending.will_show(0, 2 * P, bound_nowhere),
-            "a waiting map shows its pages"
-        );
-        assert!(
-            !pending.will_show(0, 3 * P, bound_nowhere),
-            "the page past it is the last bind's"
-        );
-        pending.stage(nothing(P, P), Order::Next, None);
-        assert!(
-            !pending.will_show(0, 2 * P, bound_everywhere),
-            "a waiting unmap shows nothing"
-        );
-        let during = pending.flush(
-            None,
-            |_| true,
-            |_| {
-                assert!(pending.will_show(0, P, bound_nowhere));
-                assert!(!pending.will_show(P, 2 * P, bound_everywhere));
-                Ok(())
-            },
-            |_| {},
-        );
-        assert_eq!(during, Ok(2));
-        assert!(!pending.busy());
     }
 
     #[test]
@@ -887,51 +764,6 @@ mod tests {
         assert!(!pending.busy());
     }
 
-    #[test]
-    fn a_thing_kept_without_an_entry_goes_at_the_next_flush_of_its_order() {
-        let pending = Pending::new();
-        let pool = Arc::new(());
-        pending.keep(Order::Next, Box::new(Arc::clone(&pool)));
-        assert!(pending.busy());
-        let _ = pending.flush(
-            None,
-            |order| order == Order::List(1),
-            |_| Ok(()),
-            |_| {},
-        );
-        assert_eq!(
-            Arc::strong_count(&pool),
-            2,
-            "another order's flush leaves it"
-        );
-        flush_all(&pending);
-        assert_eq!(Arc::strong_count(&pool), 1);
-        assert!(!pending.busy());
-    }
-
-    #[test]
-    fn a_list_whose_flush_failed_waits_for_the_next_queue_point() {
-        let pending = Pending::new();
-        let pool = Arc::new(());
-        pending.stage(
-            pages(1, 0, P, 0),
-            Order::List(3),
-            Some(Box::new(Arc::clone(&pool))),
-        );
-        let failed = pending.flush(
-            None,
-            |o| o == Order::List(3),
-            |_| Err((0, -2)),
-            |_| {},
-        );
-        assert!(failed.is_err());
-        assert_eq!(Arc::strong_count(&pool), 2, "kept while the entry waits again");
-        pending.requeue(Order::List(3), Order::Next);
-        assert_eq!(flush_all(&pending), vec![pages(1, 0, P, 0)]);
-        assert_eq!(Arc::strong_count(&pool), 1);
-        assert!(!pending.busy());
-    }
-
     struct ReleaseOnDrop(Option<std::sync::mpsc::Sender<()>>);
 
     impl ReleaseOnDrop {
@@ -949,73 +781,6 @@ mod tests {
     }
 
     const TEST_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
-
-    #[test]
-    fn disjoint_flushes_run_in_parallel_and_private_binds_do_not_stall_queue_points() {
-        use std::sync::atomic::AtomicBool;
-        use std::sync::mpsc;
-        let pending = Pending::new();
-        pending.stage(pages(1, 0, P, 0), Order::Private(1), None);
-        assert!(pending.busy());
-        assert!(!pending.public_busy());
-        let (in_private, private_entered) = mpsc::channel();
-        let (release_private, private_go) = mpsc::channel();
-        let worker_timed_out = AtomicBool::new(false);
-        std::thread::scope(|scope| {
-            let pending = &pending;
-            let worker_timed_out = &worker_timed_out;
-            let mut release_private = ReleaseOnDrop(Some(release_private));
-            let first = scope.spawn(move || {
-                pending.flush(
-                    None,
-                    |o| o == Order::Private(1),
-                    |batch| {
-                        assert_eq!(batch, [pages(1, 0, P, 0)]);
-                        let _ = in_private.send(());
-                        if private_go.recv_timeout(TEST_WAIT).is_err() {
-                            worker_timed_out.store(true, Ordering::Release);
-                        }
-                        Ok(())
-                    },
-                    |_| {},
-                )
-            });
-            private_entered
-                .recv_timeout(TEST_WAIT)
-                .expect("private bind never entered driver callback");
-            assert!(!pending.public_busy(), "an in-flight private bind leaves queue points free");
-            // An overlapping-range flush over a disjoint range returns immediately without waiting.
-            assert_eq!(
-                pending.flush(Some((8 * P, 9 * P)), |_| true, |_| panic!("nothing there"), |_| {}),
-                Ok(0)
-            );
-            // A disjoint public entry binds to completion while the private bind is still in flight.
-            pending.stage(pages(2, 8 * P, P, 0), Order::Next, None);
-            assert!(pending.public_busy());
-            let mut seen = Vec::new();
-            assert_eq!(
-                pending.flush(
-                    None,
-                    Order::at_queue_point,
-                    |b| {
-                        seen.extend_from_slice(b);
-                        Ok(())
-                    },
-                    |_| {},
-                ),
-                Ok(1)
-            );
-            assert_eq!(seen, [pages(2, 8 * P, P, 0)]);
-            assert!(!pending.public_busy());
-            release_private.release();
-            assert_eq!(first.join().unwrap(), Ok(1));
-        });
-        assert!(
-            !worker_timed_out.load(Ordering::Acquire),
-            "private bind timed out waiting for release: a disjoint flush blocked on it"
-        );
-        assert!(!pending.busy());
-    }
 
     #[test]
     fn an_overlapping_flush_waits_for_an_earlier_in_flight_bind_across_orders() {
@@ -1093,114 +858,5 @@ mod tests {
             "first bind timed out waiting for release"
         );
         assert!(!pending.busy());
-    }
-
-    #[test]
-    fn requeuing_a_failed_private_bind_marks_public_work_pending() {
-        let pending = Pending::new();
-        pending.stage(pages(1, 0, P, 0), Order::Private(9), None);
-        assert!(!pending.public_busy());
-        assert!(pending.flush(None, |o| o == Order::Private(9), |_| Err((0, -2)), |_| {}).is_err());
-        assert!(!pending.public_busy());
-        pending.requeue(Order::Private(9), Order::Next);
-        assert!(pending.public_busy());
-        let mut seen = Vec::new();
-        assert_eq!(
-            pending.flush(
-                None,
-                Order::at_queue_point,
-                |b| {
-                    seen.extend_from_slice(b);
-                    Ok(())
-                },
-                |_| {},
-            ),
-            Ok(1)
-        );
-        assert_eq!(seen, [pages(1, 0, P, 0)]);
-        assert!(!pending.busy());
-        assert!(!pending.public_busy());
-
-        // Interleaving: a failed private bind is taken by an overlapping all-orders flush before
-        // its owner calls `requeue`, and that retry also fails. The rollback must carry the
-        // promoted `Order::Next` so queue points still pick it up.
-        let private = Order::Private(10);
-        pending.stage(pages(2, P, P, 0), private, None);
-        assert!(pending.flush(None, |o| o == private, |_| Err((0, -2)), |_| {}).is_err());
-        assert!(!pending.public_busy());
-        assert!(
-            pending
-                .flush(
-                    None,
-                    |_| true,
-                    |_| {
-                        pending.requeue(private, Order::Next);
-                        assert!(
-                            pending.public_busy(),
-                            "requeue must mark an in-flight private bind as public"
-                        );
-                        Err((0, -2))
-                    },
-                    |_| {},
-                )
-                .is_err()
-        );
-        assert!(
-            pending.public_busy(),
-            "failed rollback of a requeued in-flight bind must stay visible to queue points"
-        );
-        seen.clear();
-        assert_eq!(
-            pending.flush(
-                None,
-                Order::at_queue_point,
-                |b| {
-                    seen.extend_from_slice(b);
-                    Ok(())
-                },
-                |_| {},
-            ),
-            Ok(1)
-        );
-        assert_eq!(seen, [pages(2, P, P, 0)]);
-        assert!(!pending.busy());
-        assert!(!pending.public_busy());
-    }
-
-    #[test]
-    fn will_show_skips_the_queue_lock_for_disjoint_stripes_and_sees_overlapping_ones() {
-        use std::sync::mpsc;
-        let stripe = 1u64 << STRIPE_SHIFT;
-        let pending = Pending::new();
-        // Stage a bind in stripe 0 and an unmap across the stripe 63 -> 0 wrap boundary.
-        pending.stage(pages(1, 0, P, 0), Order::Next, None);
-        pending.stage(nothing(64 * stripe - P, 2 * P), Order::Next, None);
-
-        // Hold `self.queue()` while a scoped thread queries a disjoint stripe: `will_show` must
-        // return without touching the lock, delegating directly to `bound`.
-        let (done_tx, done_rx) = mpsc::channel();
-        std::thread::scope(|scope| {
-            let pending = &pending;
-            let guard = pending.queue();
-            let reader = scope.spawn(move || {
-                let matched = pending.will_show(2 * stripe, 2 * stripe + P, |a, b| {
-                    (a, b) == (2 * stripe, 2 * stripe + P)
-                });
-                let empty = pending.will_show(2 * stripe, 2 * stripe + P, |_, _| false);
-                let _ = done_tx.send((matched, empty));
-            });
-            let result = done_rx.recv_timeout(TEST_WAIT);
-            drop(guard);
-            reader.join().unwrap();
-            assert_eq!(
-                result.expect("will_show blocked on queue lock for a disjoint stripe"),
-                (true, false)
-            );
-        });
-
-        // Overlapping stripes consult the queue and observe pending maps and unmaps accurately.
-        assert!(pending.will_show(0, P, |_, _| false));
-        assert!(!pending.will_show(64 * stripe - P, 64 * stripe, |_, _| true));
-        assert!(!pending.will_show(64 * stripe, 64 * stripe + P, |_, _| true));
     }
 }

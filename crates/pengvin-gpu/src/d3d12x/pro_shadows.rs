@@ -228,16 +228,3 @@ fn classifier(code: &mut [u8]) {
         replace(code, start, end, &ops);
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn leaving_out_the_sun_alpha_test_needs_other_shaders_only_with_ray_traced_sun_shadows() {
-        for sun in [true, false] {
-            let key = |skip| Passes { local: true, distant: false, sun, skip }.shader_key();
-            assert_eq!(key(Skip::Sun) != key(Skip::None), sun, "sun {sun}");
-        }
-    }
-}

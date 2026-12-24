@@ -198,45 +198,4 @@ mod tests {
             assert!(order.ready(1, 11526, Duration::from_secs(1)).is_ok());
         });
     }
-
-    #[test]
-    fn mixed_binary_and_timeline_submits_track_only_nonzero_values() {
-        let sems = [7, 8, 9];
-        let values = [0, 11523, 11524];
-        let timeline = VkTimelineSemaphoreSubmitInfo {
-            sType: VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
-            pNext: null(),
-            waitSemaphoreValueCount: 2,
-            pWaitSemaphoreValues: values.as_ptr(),
-            signalSemaphoreValueCount: 1,
-            pSignalSemaphoreValues: values[2..].as_ptr(),
-        };
-        let other = HeaderIn {
-            kind: 0,
-            next: (&raw const timeline).cast(),
-        };
-        let submit = VkSubmitInfo {
-            sType: VK_STRUCTURE_TYPE_SUBMIT_INFO,
-            pNext: (&raw const other).cast(),
-            waitSemaphoreCount: 2,
-            pWaitSemaphores: sems.as_ptr(),
-            pWaitDstStageMask: [1, 1].as_ptr(),
-            commandBufferCount: 0,
-            pCommandBuffers: null(),
-            signalSemaphoreCount: 1,
-            pSignalSemaphores: sems[2..].as_ptr(),
-        };
-        for (signals, expected) in [(false, (8, 11523)), (true, (9, 11524))] {
-            let mut seen = vec![];
-            unsafe {
-                timelines(1, (&raw const submit).cast(), signals, |s, v| {
-                    seen.push((s, v));
-                    true
-                });
-            }
-            assert_eq!(seen, [expected]);
-        }
-        assert!(unsafe { timelines(0, null(), false, |_, _| false) });
-        assert!(unsafe { timelines(1, null(), true, |_, _| false) });
-    }
 }

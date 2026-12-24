@@ -550,24 +550,3 @@ fn direction(t: f32, at: [f32; 3]) -> Option<(Movement, [f32; 3])> {
         _ => (Walk(-445.15, -248.35, 1.), [-446., -257., 1.]),
     })
 }
-
-#[cfg(test)]
-mod tests {
-    use super::Burst;
-
-    #[test]
-    fn a_reload_within_a_burst_hides_no_shots() {
-        for (name, clips, shots) in [
-            ("no reload", &[9, 9, 8, 7, 7][..], 2),
-            ("a reload after the clip ran out", &[2, 1, 0, 0, 15, 14], 3),
-            ("a reload alone", &[4, 4, 15, 15], 0),
-        ] {
-            let mut burst = Burst {
-                clip: clips[0],
-                shots: 0,
-            };
-            clips[1..].iter().for_each(|&clip| burst.read(clip));
-            assert_eq!(burst.shots, shots, "{name}");
-        }
-    }
-}

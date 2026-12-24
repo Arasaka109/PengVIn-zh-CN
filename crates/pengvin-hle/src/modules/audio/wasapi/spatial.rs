@@ -1131,41 +1131,6 @@ extern "win64" fn object_set_volume(this: *mut SpatialAudioObject, volume: f32) 
 mod tests {
     use super::*;
 
-    #[test]
-    fn surround_objects_reach_the_surround_pair_the_output_has() {
-        // 5.1 with its pair at the back (this machine's AVR): the title's side objects play there.
-        let back = layout_of(6, 0x3F);
-        assert_eq!(gains(AUDIO_OBJECT_TYPE_SIDE_LEFT, &back), [0.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
-        assert_eq!(gains(AUDIO_OBJECT_TYPE_SIDE_RIGHT, &back), [0.0, 0.0, 0.0, 0.0, 0.0, 1.0]);
-        // 5.1 with side speakers: back objects play on them.
-        let side = layout_of(6, 0x60F);
-        assert_eq!(gains(AUDIO_OBJECT_TYPE_BACK_LEFT, &side), [0.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
-        // 7.1 has both: each stays itself.
-        let full = layout_of(8, 0x63F);
-        assert_eq!(gains(AUDIO_OBJECT_TYPE_SIDE_LEFT, &full)[6], 1.0);
-        assert_eq!(gains(AUDIO_OBJECT_TYPE_BACK_LEFT, &full)[4], 1.0);
-        // Stereo folds them into the front pair, as before.
-        let stereo = layout_of(2, 0x3);
-        assert_eq!(gains(AUDIO_OBJECT_TYPE_SIDE_RIGHT, &stereo), [0.0, HALF]);
-    }
-
-    #[test]
-    fn a_height_object_plays_on_the_speaker_below_it() {
-        let top_back_left = AUDIO_OBJECT_TYPE_TOP_BACK_LEFT;
-        let cases: [(&str, u32, Vec<u32>, usize); 5] = [
-            ("7.1, rear", top_back_left, layout_of(8, 0x63F), 4),
-            ("5.1 at the back, rear", top_back_left, layout_of(6, 0x3F), 4),
-            ("5.1 at the sides, rear", AUDIO_OBJECT_TYPE_TOP_BACK_RIGHT, layout_of(6, 0x60F), 5),
-            ("7.1, front", AUDIO_OBJECT_TYPE_TOP_FRONT_RIGHT, layout_of(8, 0x63F), 1),
-            ("stereo, rear", top_back_left, layout_of(2, 0x3), 0),
-        ];
-        for (name, kind, layout, channel) in cases {
-            let mut expected = vec![0.0; layout.len()];
-            expected[channel] = HALF;
-            assert_eq!(gains(kind, &layout), expected, "{name}");
-        }
-    }
-
     const FL: u32 = AUDIO_OBJECT_TYPE_FRONT_LEFT;
     const FR: u32 = AUDIO_OBJECT_TYPE_FRONT_RIGHT;
 

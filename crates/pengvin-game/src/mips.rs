@@ -1,7 +1,7 @@
 //! The mip functions run on the stream tick's thread under `g_tex_mip_lock`; the address getter and view writers on any thread.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use pengvin_probe::{Mutex, MutexGuard};
@@ -78,6 +78,10 @@ pub fn reading_levels() -> bool {
 
 pub fn travelling() -> bool {
     AT.get().is_some_and(|t| locked(&t.state.ahead).travelling())
+}
+
+pub fn moving() -> f32 {
+    ahead::moving()
 }
 
 /// The top levels every streamed texture goes without: 0 full detail, 1 half its size, 2 a quarter.

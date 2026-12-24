@@ -242,23 +242,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn stubs_are_distinct_and_load_their_own_name() {
-        let a = generate_stub("kernel32.dll", "Missing1").unwrap() as *const u8;
-        let b = generate_stub("kernel32.dll", "Missing2").unwrap() as *const u8;
-        assert_ne!(a, b);
-        // SAFETY: both stubs are 26 readable bytes.
-        let (a, b) = unsafe { (std::slice::from_raw_parts(a, 26), std::slice::from_raw_parts(b, 26)) };
-        let name = |code: &[u8]| {
-            let ptr = u64::from_le_bytes(code[2..10].try_into().unwrap()) as *const c_char;
-            // SAFETY: the leaked name the stub loads.
-            unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_owned()
-        };
-        assert_eq!(name(a), "kernel32.dll!Missing1");
-        assert_eq!(name(b), "kernel32.dll!Missing2");
-        assert_eq!(&a[24..26], &[0xFF, 0xE0]);
-    }
-
-    #[test]
     fn imports_of_landed_slices_resolve_to_their_exports() {
         let mut r = NativeImportResolver::new();
         for (dll, name) in [

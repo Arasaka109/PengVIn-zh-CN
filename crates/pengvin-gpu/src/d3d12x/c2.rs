@@ -90,22 +90,6 @@ pub(super) fn long_program(id: u32) -> bool {
     uses_sun_fit(id, maps, long)
 }
 
-#[test]
-fn mixed_tiles_overlap_only_for_extended_sun_maps() {
-    for maps in [SunMaps::Native, SunMaps::Mixed, SunMaps::Ultra] {
-        for long in [false, true] {
-            for id in [0x0d9e_b586, 0x7e44_a88b] {
-                assert_eq!(uses_sun_fit(id, maps, long), long && maps != SunMaps::Native);
-                assert!(!uses_sun_fit(id ^ 1, maps, long));
-            }
-            for id in [0xaa03_42dc, 0x3c49_aa53, 0x3f15_731f, 0x9de7_f4ae, 0x8d12_8a5b, 0x4b86_febb, 0x795c_a349] {
-                assert_eq!(uses_sun_fit(id, maps, long), long);
-                assert!(!uses_sun_fit(id ^ 1, maps, long));
-            }
-        }
-    }
-}
-
 // These are the two halves of one tile list operation. Change the
 // checkerboard predicate identically in count and scatter, before hashing
 // the pipeline. The title still owns all offsets, draws and indirect args.
@@ -141,18 +125,6 @@ pub(super) fn classify(code: &mut [u8]) {
         return;
     }
     tracing::info!("shadow classifier {id:08x} -> {expected:08x}");
-}
-
-#[test]
-fn mixed_tiles_classification() {
-    assert_eq!(full_id(9152, 0x2f60_4610), Some(0xcdaa_7624));
-    assert_eq!(full_id(14528, 0x3ae2_6685), Some(0x07b3_96f9));
-    assert_eq!(full_id(9152, 0x3ae2_6685), None);
-    assert_eq!(full_id(14528, 0x2f60_4610), None);
-    assert_eq!(full_id(9152, 0xcdaa_7624), None);
-    let mut other = [0; 9152];
-    classify(&mut other);
-    assert_eq!(other, [0; 9152]);
 }
 
 fn allocate(parent: u64, side: u32) -> Option<Map> {

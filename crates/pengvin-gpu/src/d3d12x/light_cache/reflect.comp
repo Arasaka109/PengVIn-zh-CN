@@ -64,7 +64,7 @@ bool find(uvec2 p, uint at, out Learnt found, out uint material, out uint light)
 
 void main() {
     uvec2 p = gl_GlobalInvocationID.xy;
-    uvec2 size = uvec2(frame.screen.at[0], frame.screen.at[1]);
+    uvec2 size = picture();
     begin();
     bool inside = all(lessThan(p, size));
     uint at = p.y * size.x + p.x;

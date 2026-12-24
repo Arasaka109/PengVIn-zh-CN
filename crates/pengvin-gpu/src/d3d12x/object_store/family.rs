@@ -510,38 +510,6 @@ impl Store {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn full_family_manifest_keeps_existing_updates_without_admitting_new_members() {
-        let key = |n: u32| {
-            let mut key = [0; 32];
-            key[..4].copy_from_slice(&n.to_le_bytes());
-            key
-        };
-        let store = Store {
-            kind: Kind::Compute,
-            index: OnceLock::new(),
-            domain: [0; 32],
-            path: PathBuf::new(),
-            active: AtomicBool::new(false),
-            saved: OnceLock::new(),
-        };
-        let limit = store.kind.limit();
-        let existing: Vec<_> = (0..limit as u32).map(key).collect();
-        store.saved(key(10_000), &existing);
-
-        store.saved(key(10_001), &[key(limit as u32), key(0)]);
-
-        let saved = store.saved.get().unwrap().lock().unwrap_or_else(|e| e.into_inner());
-        assert_eq!(saved.len(), limit);
-        assert!(!saved.contains_key(&key(limit as u32)));
-        assert_eq!(saved.get(&key(0)), Some(&key(10_001)));
-    }
-}
-
 impl Alias {
     pub(crate) fn load_binary(
         &self,

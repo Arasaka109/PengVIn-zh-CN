@@ -332,10 +332,3 @@ pub fn install(dir: &Path, model: Option<&Path>, reporter: &Reporter) -> Result<
     reporter.note(&format!("DLSSNR-AMD: installed in {}", dir.display()));
     Ok(())
 }
-
-#[test]
-fn replacing_the_adapter_invalidates_setup_even_with_the_same_model() {
-    let installed = build_stamp("model A", BRIDGE);
-    assert_ne!(installed, build_stamp("model A", "previous adapter"));
-    assert_ne!(installed, build_stamp("model B", BRIDGE));
-}

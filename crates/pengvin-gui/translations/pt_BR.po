@@ -2753,8 +2753,8 @@ msgid "Delete this file?"
 msgstr "Apagar este arquivo?"
 
 #: crates/pengvin-gui/ui/privacy.slint
-msgid "With either permission"
-msgstr "Com qualquer uma das permissões"
+msgid "With Performance or Stability"
+msgstr "Com Desempenho ou Estabilidade"
 
 #: crates/pengvin-gui/ui/privacy.slint
 msgid "Your PC"
@@ -2824,6 +2824,22 @@ msgid ""
 msgstr ""
 "Códigos de erro, threads ativas, funções e módulos envolvidos em um "
 "travamento, e falhas do driver de vídeo."
+
+#: crates/pengvin-gui/ui/privacy.slint
+msgid "Mod names"
+msgstr "Nomes dos mods"
+
+#: crates/pengvin-gui/ui/privacy.slint
+msgid "Your mods"
+msgstr "Seus mods"
+
+#: crates/pengvin-gui/ui/privacy.slint
+msgid ""
+"Names and versions of the mods turned on, and which ones were running in a "
+"crash."
+msgstr ""
+"Nomes e versões dos mods ligados, e quais estavam em execução em um "
+"travamento."
 
 #: crates/pengvin-gui/ui/privacy.slint
 msgid "Last recorded values"
@@ -4269,6 +4285,14 @@ msgstr "Sobrepõe o XeFG à renderização sem mudar o detalhe da imagem."
 #: apps/pengvin/src/graphics_ui/impact.rs
 msgid "Can improve FPS when the GPU limits performance."
 msgstr "Pode melhorar o FPS quando a GPU limita o desempenho."
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Shortens the wait of frames that are late and leaves the others alone."
+msgstr "Encurta a espera dos quadros atrasados e não mexe nos outros."
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Off uses the earlier frame pacing."
+msgstr "Desligado, usa o ritmo de quadros anterior."
 
 #: apps/pengvin/src/graphics_ui/impact.rs
 msgid ""
@@ -7196,6 +7220,10 @@ msgid "Failures and system details, without memory dumps."
 msgstr "Falhas e detalhes do sistema, sem despejos de memória."
 
 #: apps/pengvin/src/gui/privacy.rs
+msgid "Names and versions of your mods, in stability reports."
+msgstr "Nomes e versões dos seus mods, nos relatórios de estabilidade."
+
+#: apps/pengvin/src/gui/privacy.rs
 msgid "Today, {time}"
 msgstr "Hoje, {time}"
 
@@ -8636,6 +8664,10 @@ msgid "Disk error reading {file}"
 msgstr "Erro de disco ao ler {file}"
 
 #: apps/pengvin/src/gui/view.rs
+msgid "vm.max_map_count is too low"
+msgstr "vm.max_map_count está baixo demais"
+
+#: apps/pengvin/src/gui/view.rs
 msgid "Exited normally"
 msgstr "Saiu normalmente"
 
@@ -9675,6 +9707,14 @@ msgstr "XeFG em computação assíncrona"
 #: apps/pengvin/src/settings.rs
 msgid "Can raise the frame rate when the graphics card is the limit."
 msgstr "Pode aumentar a taxa de quadros quando a placa de vídeo é o limite."
+
+#: apps/pengvin/src/settings.rs
+msgid "Late-frame catch-up"
+msgstr "Recuperação de quadros atrasados"
+
+#: apps/pengvin/src/settings.rs
+msgid "Shows late generated frames sooner, which can make motion less even."
+msgstr "Mostra antes os quadros gerados que atrasaram, o que pode deixar o movimento menos regular."
 
 #: apps/pengvin/src/settings.rs
 msgid "Paced FSR 2×"

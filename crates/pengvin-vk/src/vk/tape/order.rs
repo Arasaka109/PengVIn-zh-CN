@@ -1080,7 +1080,7 @@ impl Deck {
     }
 
     fn cared(&self, raw: &State, facts: u64, shape: u32) -> State {
-        let mut free = 0;
+        let (mut free, mut off) = (0, 0);
         if shape & MESHES != 0 {
             free |= bits(TOPOLOGY, 1) | bits(VERTEX, 1);
         }
@@ -1102,7 +1102,8 @@ impl Deck {
         let mut blends = false;
         for target in 0..8 {
             if facts & UNKNOWN == 0 && facts >> (4 * target) & 15 == 0 {
-                free |= bits(BLEND + target, 1) | bits(CHANNELS + target, 1) | bits(EQUATION + 6 * target, 6);
+                off |= bits(BLEND + target, 1) | bits(CHANNELS + target, 1);
+                free |= bits(EQUATION + 6 * target, 6);
             } else {
                 blends |= !raw.is(BLEND + target, 0);
             }
@@ -1113,7 +1114,7 @@ impl Deck {
         let mut cared = *raw;
         cared.known &= !free;
         for (at, word) in cared.words.iter_mut().enumerate() {
-            if cared.known >> at & 1 == 0 {
+            if (cared.known & !off) >> at & 1 == 0 {
                 *word = 0;
             }
         }

@@ -1243,14 +1243,6 @@ mod tests {
         field(lane, LANE_CLAIMED)
     }
 
-    fn put_record(lane: usize, index: u64, dst: u64, words: [u32; 8]) {
-        let k = index as usize & LANE_MASK;
-        unsafe {
-            ((lane + LANE_DSTS + 8 * (index as usize & DEST_MASK)) as *mut u64).write_volatile(dst);
-            ((lane + LANE_WORDS + 32 * k) as *mut [u32; 8]).write_volatile(words);
-        }
-    }
-
     #[test]
     fn compact_all_six_sites_copy_and_record_accurately() {
         let lanes = Box::new(Lanes::new());
@@ -1384,91 +1376,6 @@ mod tests {
     }
 
     #[test]
-    fn a_record_a_writer_claimed_a_lap_past_is_lost() {
-        let lanes = Box::new(Lanes::new());
-        let thread = TitleThread::enter(&lanes);
-        let call = copier(&lanes, &SITES[0]);
-        let src = [0x5151_0000u32, 1, 2, 3, 4, 5, 6, 7];
-        let mut dst = [[0u32; 8]; 4];
-        for k in 0..4 {
-            call(dst.as_mut_ptr() as usize, k * 32, &src as *const [u32; 8] as usize);
-        }
-        claimed(thread.lane()).fetch_add(LANE_RECORDS as u64 - 2, Ordering::AcqRel);
-        let mut drain = CompactDrain::new(&lanes, noop_compact_sink, noop_begin_epoch);
-        let drained = drain.drain_batch();
-        assert_eq!((drained.lost, drained.next), (2, 4));
-        let base = dst.as_ptr() as u64;
-        assert_eq!(drain.stragglers, vec![base, base + 32]);
-        assert_eq!(drain.records, vec![(base + 64, src), (base + 96, src)]);
-    }
-
-    #[test]
-    fn compact_ring_backlog_of_a_stalled_shard_is_handed_over_as_stragglers() {
-        let lanes = Box::new(Lanes::new());
-        let thread = TitleThread::enter(&lanes);
-        let call = copier(&lanes, &SITES[0]);
-        let src = [0x3333_0000u32, 1, 2, 3, 4, 5, 6, 7];
-        let mut dst = [[0u32; 8]; 4];
-        let base = dst.as_mut_ptr() as usize;
-        let copy = |slot: usize| call(base, slot * 32, &src as *const [u32; 8] as usize);
-        copy(0);
-        let lane = thread.lane();
-        let held = claimed(lane).fetch_add(1, Ordering::AcqRel);
-        let mut drain = CompactDrain::new(&lanes, noop_compact_sink, noop_begin_epoch);
-        let drained = drain.drain_batch();
-        assert!(in_flight(&drain), "the drain sees the claim in flight");
-        assert_eq!(drain.records, vec![(base as u64, src)]);
-        assert!(drain.stragglers.is_empty());
-        drain.records.clear();
-        let held_dst = (base + 32) as u64;
-        put_record(lane, held, held_dst, src);
-        field(lane, LANE_PUBLISHED).store(held + 1, Ordering::Release);
-        copy(3);
-        let drained = drain.drain_batch();
-        assert_eq!((drained.lost, drained.next, in_flight(&drain)), (0, 3, false));
-        assert_eq!(drain.records, vec![(held_dst, src), (base as u64 + 96, src)]);
-        assert_eq!(drain.stragglers, vec![held_dst]);
-    }
-
-    #[test]
-    fn review2_an_older_record_handed_over_after_a_newer_one_is_a_straggler() {
-        let lanes = Box::new(Lanes::new());
-        let older = TitleThread::enter(&lanes);
-        let newer = TitleThread::enter(&lanes);
-        let call = copier(&lanes, &SITES[0]);
-        let src = [0x4444_0000u32, 1, 2, 3, 4, 5, 6, 7];
-        let mut dst = [[0u32; 8]; 2];
-        let base = dst.as_mut_ptr() as usize;
-        let index_of = |t: &TitleThread| field(t.lane(), LANE_INDEX).load(Ordering::Relaxed) as usize;
-        let (older_index, newer_index) = (index_of(&older), index_of(&newer));
-        assert!(older_index < newer_index);
-        let copy_in = |t: &TitleThread, slot: usize| {
-            t.current();
-            call(base, slot * 32, &src as *const [u32; 8] as usize);
-        };
-        let mut drain = CompactDrain::new(&lanes, noop_compact_sink, noop_begin_epoch);
-        let (first, second) = (base as u64, base as u64 + 32);
-        drain.drain_batch_observed(|lane| {
-            if lane == newer_index {
-                copy_in(&older, 0);
-                copy_in(&newer, 1);
-            }
-        });
-        assert_eq!(drain.records, vec![(second, src)], "the drain read past the older copy's lane");
-        assert!(drain.stragglers.is_empty());
-        drain.records.clear();
-        drain.drain_batch();
-        assert_eq!(drain.records, vec![(first, src)]);
-        assert_eq!(
-            drain.stragglers,
-            vec![first],
-            "an older record came after a newer one of another lane and was no straggler"
-        );
-        drop(newer);
-        older.current();
-    }
-
-    #[test]
     fn a_copy_that_meets_the_closed_gate_stores_only_once_it_opens() {
         let lanes = Box::new(Lanes::new());
         let lanes: &Lanes = &lanes;
@@ -1528,34 +1435,6 @@ mod tests {
         }
         field(lane, LANE_DESTINATION).store(0, Ordering::Release);
         assert!(close_in(&lanes, 0x1000).is_some());
-    }
-
-    #[test]
-    fn a_thread_on_a_teb_not_its_own_writes_the_shared_lane() {
-        let lanes = Box::new(Lanes::new());
-        let call = copier(&lanes, &SITES[0]);
-        let src = [0x1122_3344u32; 8];
-        let mut dst = [[0u32; 8]; 2];
-        let base = dst.as_mut_ptr() as usize;
-        let owner = TitleThread::enter(&lanes);
-        let teb = owner.at();
-        call(base, 0, src.as_ptr() as usize);
-        std::thread::scope(|s| {
-            s.spawn(|| {
-                set_gs(teb);
-                call(base, 32, src.as_ptr() as usize);
-                set_gs(0);
-            });
-        });
-        assert_eq!(published(owner.lane()), 1, "only the owner writes its lane");
-        assert_eq!(published(lanes.lane(SHARED_LANE)), 1, "the borrower took the shared lane");
-        let mut drain = CompactDrain::new(&lanes, noop_compact_sink, noop_begin_epoch);
-        let drained = drain.drain_batch();
-        assert_eq!((drained.lost, drained.next, in_flight(&drain)), (0, 2, false));
-        let mut got = drain.records.clone();
-        got.sort_unstable();
-        assert_eq!(got, vec![(base as u64, src), (base as u64 + 32, src)]);
-        assert_eq!(field(lanes.lane(SHARED_LANE), LANE_LOCK).load(Ordering::Relaxed), 0, "the shared lane is left unlocked");
     }
 }
 

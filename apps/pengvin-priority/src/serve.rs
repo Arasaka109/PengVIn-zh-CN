@@ -1,5 +1,6 @@
 use std::io::Error;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::memory::Memory;
@@ -53,6 +54,15 @@ fn accept() -> Option<OwnedFd> {
     (client >= 0).then(|| unsafe { OwnedFd::from_raw_fd(client) })
 }
 
+fn limited(title: u32) -> bool {
+    let groups = std::fs::read_to_string(format!("/proc/{title}/cgroup")).unwrap_or_default();
+    let group = groups.lines().find_map(|line| line.strip_prefix("0::/")).unwrap_or_default();
+    Path::new("/sys/fs/cgroup").join(group).ancestors().take_while(|folder| folder.starts_with("/sys/fs/cgroup")).any(|folder| {
+        let says = |file: &str, limit: fn(&str) -> bool| std::fs::read_to_string(folder.join(file)).is_ok_and(|text| limit(text.trim()));
+        says("cpu.max", |quota| !quota.starts_with("max")) || says("cpu.idle", |idle| idle == "1")
+    })
+}
+
 fn title(client: &OwnedFd) -> Result<u32, String> {
     let mut who = libc::ucred { pid: 0, uid: 0, gid: 0 };
     let mut size = size_of::<libc::ucred>() as libc::socklen_t;
@@ -67,6 +77,9 @@ fn title(client: &OwnedFd) -> Result<u32, String> {
     let numbers = status.lines().find_map(|line| line.strip_prefix("NSpid:")).map_or(1, |numbers| numbers.split_whitespace().count());
     if numbers > 1 {
         return Err("the title runs in a container that numbers its own threads".into());
+    }
+    if limited(who.pid as u32) {
+        return Err("the title runs in a group with a CPU limit".into());
     }
     Ok(who.pid as u32)
 }

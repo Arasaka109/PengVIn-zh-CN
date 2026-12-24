@@ -27,6 +27,7 @@ pub use xgamesave::benchmark::{benchmark_autosave, install_experiment_profile};
 pub use xgamesave::import::{ImportedSaves, import_saves};
 pub(crate) mod xgameui;
 pub(crate) mod xmem;
+pub use xmem::on_map_limit;
 pub(crate) mod xnetworking;
 pub(crate) mod xpackage;
 pub(crate) mod xstore;

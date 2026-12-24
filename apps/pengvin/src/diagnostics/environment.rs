@@ -1,9 +1,10 @@
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use pengvin_core::diagnostics::{Baseline, Environment, Payload, perf::Performance};
+use pengvin_core::diagnostics::{Baseline, Environment, Mod, Payload, crash::mod_name, perf::Performance};
 use pengvin_gpu::vk::context::Adapter;
 use pengvin_gpu::vk::host::{MenuFacts, Rdna};
+use pengvin_runtime::mods::DiscoveredMod;
 use serde::{Deserialize, Serialize};
 
 use super::storage;
@@ -134,13 +135,31 @@ pub(super) fn initial(session: &Session) -> Environment {
     let settings = &plan.settings;
     let mut env = system(settings, &plan.driver);
     env.memory_limit_mib = plan.scope.then_some(plan.memory_max_mib);
-    env.mods = Some(settings.title.mods.as_ref().map_or(0, |path| {
-        pengvin_runtime::mods::discover_packages(path)
-            .load_order
-            .len()
-            .min(u16::MAX as usize) as u16
-    }));
+    env.mods = Some(mods(settings).len().min(u16::MAX as usize) as u16);
     env
+}
+
+pub(super) fn mods(settings: &crate::settings::Settings) -> Vec<DiscoveredMod> {
+    let Some(path) = &settings.title.mods else {
+        return Vec::new();
+    };
+    let plan = pengvin_runtime::mods::discover_packages(path);
+    plan.load_order
+        .iter()
+        .map(|&index| plan.all[index].clone())
+        .collect()
+}
+
+pub(super) fn shared(found: &DiscoveredMod) -> Mod {
+    let name = mod_name(found.name());
+    Mod {
+        name: if name.is_empty() {
+            "mod".to_owned()
+        } else {
+            name
+        },
+        version: mod_name(&found.version),
+    }
 }
 
 #[cfg(feature = "launcher")]

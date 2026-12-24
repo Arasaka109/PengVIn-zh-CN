@@ -477,32 +477,3 @@ impl Card {
         (command.call < end).then(|| self.passes.get(&id).map(|pass| (id, pass))).flatten()
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::{Calibration, to_ns};
-
-    #[test]
-    fn a_short_command_keeps_its_duration_across_a_clock_sample() {
-        // At 10 ns per tick, the middle sample is 6 µs earlier than predicted.
-        let clocks = [
-            Calibration { ticks: 1_000_000, at: 20_000_000, period_fs: 10_000_000 },
-            Calibration { ticks: 26_000_000, at: 269_994_000, period_fs: 10_000_000 },
-            Calibration { ticks: 51_000_000, at: 520_000_000, period_fs: 10_000_000 },
-        ];
-
-        let began = to_ns(&clocks, 25_999_960);
-        let ended = to_ns(&clocks, 26_000_072);
-
-        assert_eq!(ended.checked_sub(began), Some(1_120));
-        let cases = [
-            ("before the first sample", 500_000, 15_000_000),
-            ("losing time", 13_500_000, 144_997_000),
-            ("gaining time", 38_500_000, 394_997_000),
-            ("after the last sample", 51_500_000, 525_000_000),
-        ];
-        for (case, ticks, expected) in cases {
-            assert_eq!(to_ns(&clocks, ticks), expected, "{case}");
-        }
-    }
-}

@@ -39,7 +39,6 @@ jobserver = "0.1.35"
 
 [dev-dependencies]
 libc.workspace = true
-pengvin-pe.workspace = true
 pengvin-game = { workspace = true, features = ["testing"] }
 
 [features]

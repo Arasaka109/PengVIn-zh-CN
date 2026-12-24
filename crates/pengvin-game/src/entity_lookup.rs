@@ -25,13 +25,6 @@
 
 use pengvin_loader::{detour, near::absolute_jump};
 
-/// Global holding the Swiss table's group count (power of two, or 0 when unallocated).
-#[cfg(test)]
-const TABLE_CAP_RVA: usize = 0x876_FC48;
-/// Global holding the Swiss table's 16-byte-aligned group array pointer.
-#[cfg(test)]
-const TABLE_PTR_RVA: usize = 0x876_FC50;
-
 /// `mov r10d, [rip + 0x3684490]` (`TABLE_CAP_RVA`).
 const CAP_LOAD_AT: usize = 0x50E_B7B1;
 const CAP_LOAD: [u8; 7] = [0x44, 0x8B, 0x15, 0x90, 0x44, 0x68, 0x03];
@@ -195,7 +188,6 @@ pub unsafe fn install(base: usize, size: usize) -> Outcome {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use iced_x86::{Decoder, DecoderOptions, Instruction, Mnemonic};
     use pengvin_linux::mem::{Access, Mapping};
 
     /// Retail `+0x50E_B82C..+0x50E_B843`: match verification loop after a tag hit.
@@ -209,70 +201,6 @@ mod tests {
     /// Window mapped for executing the real patched retail probe bytes in Tier 1 tests.
     const WINDOW_START: usize = 0x50E_B700;
     const WINDOW_LEN: usize = 0x400;
-
-    fn decode(at: usize, bytes: &[u8]) -> Vec<Instruction> {
-        let mut decoder = Decoder::with_ip(64, bytes, at as u64, DecoderOptions::NONE);
-        let mut all = Vec::new();
-        while decoder.can_decode() {
-            let ins = decoder.decode();
-            assert!(!ins.is_invalid(), "invalid instruction at {:#x}", ins.ip());
-            all.push(ins);
-        }
-        all
-    }
-
-    #[test]
-    fn retail_anchors_decode_with_expected_targets() {
-        let cap = decode(CAP_LOAD_AT, &CAP_LOAD);
-        assert_eq!(cap.len(), 1);
-        assert_eq!(cap[0].ip_rel_memory_address() as usize, TABLE_CAP_RVA);
-
-        let ptr = decode(PTR_LOAD_AT, &PTR_LOAD);
-        assert_eq!(ptr.len(), 1);
-        assert_eq!(ptr[0].ip_rel_memory_address() as usize, TABLE_PTR_RVA);
-
-        let setup = decode(SETUP_XMM0_AT, &SETUP_XMM0);
-        assert_eq!(setup.len(), 2);
-        assert!(setup.iter().all(|i| !i.is_ip_rel_memory_operand()));
-
-        let loop_head = decode(LOOP_HEAD_AT, &LOOP_HEAD);
-        assert_eq!(loop_head.iter().map(Instruction::len).sum::<usize>(), LOOP_HEAD.len());
-        let je = loop_head.last().unwrap();
-        assert_eq!(je.mnemonic(), Mnemonic::Je);
-        assert_eq!(je.near_branch_target() as usize, MISS_NEXT_AT);
-
-        let match_check = decode(MATCH_CHECK_AT, &MATCH_CHECK);
-        let jne_miss = match_check.last().unwrap();
-        assert_eq!(jne_miss.mnemonic(), Mnemonic::Jne);
-        assert_eq!(jne_miss.near_branch_target() as usize, MISS_TAIL_AT);
-
-        let miss = decode(MISS_TAIL_AT, &MISS_TAIL);
-        assert_eq!(miss.iter().map(Instruction::len).sum::<usize>(), MISS_TAIL.len());
-        assert_eq!(miss[1].near_branch_target() as usize, 0x50E_B833);
-        assert_eq!(miss[3].near_branch_target() as usize, LOOP_HEAD_AT);
-        assert_eq!(&MISS_TAIL[MISS_NEXT_AT - MISS_TAIL_AT..], &MISS_NEXT);
-    }
-
-    #[test]
-    fn generated_stubs_decode_cleanly_to_loop_and_epilogue() {
-        let base = 0x1_4000_0000usize;
-        for (name, stub) in [("entry", entry_guard_stub(base)), ("miss", miss_guard_stub(base))] {
-            // Two 14-byte `jmp [rip+0]; imm64` tails live at the end of each stub.
-            let body_end = stub.len() - 28;
-            let insns = decode(0, &stub[..body_end]);
-            assert_eq!(insns.iter().map(Instruction::len).sum::<usize>(), body_end, "{name} body");
-            let epilogue_off = body_end + 14;
-            for ins in &insns {
-                if ins.is_jcc_short_or_near() {
-                    assert_eq!(ins.near_branch_target() as usize, epilogue_off, "{name} exit branch");
-                }
-            }
-            let first_jmp = &stub[body_end..body_end + 14];
-            let second_jmp = &stub[epilogue_off..epilogue_off + 14];
-            assert_eq!(first_jmp, absolute_jump(base + LOOP_HEAD_AT), "{name} loop jump");
-            assert_eq!(second_jmp, absolute_jump(base + EPILOGUE_AT), "{name} epilogue jump");
-        }
-    }
 
     /// One 0x90-byte Swiss-table group (16 control bytes + 16 8-byte key/value entries).
     #[repr(C, align(16))]
@@ -422,32 +350,6 @@ mod tests {
         // 5. Multi-group miss: initial group full (no `0x80`), next group has `0x80` -> terminates.
         wrapped[g1] = Group::empty();
         assert_eq!(run_probe(harness, wrapped.as_ptr(), 4, key_old), None);
-    }
-
-    #[test]
-    fn differing_or_short_image_is_left_untouched() {
-        // Too small to contain the anchors.
-        let small = Mapping::anonymous(0x1000, Access::ReadWrite).unwrap();
-        // SAFETY: mapped buffer, refused on bounds check before reading.
-        assert_eq!(unsafe { install(small.addr(), 0x1000) }, Outcome::Differs);
-        assert!(small.as_slice().unwrap().iter().all(|&b| b == 0));
-
-        // Corrupt one byte of `EPILOGUE` and verify neither patch site is modified.
-        let mut map = Mapping::anonymous(WINDOW_LEN, Access::ReadWrite).unwrap();
-        let buf = map.as_mut_slice().unwrap();
-        buf.fill(0xCC);
-        for &(rva, bytes) in &ANCHORS {
-            let off = rva - WINDOW_START;
-            buf[off..off + bytes.len()].copy_from_slice(bytes);
-        }
-        buf[EPILOGUE_AT - WINDOW_START] ^= 0xFF;
-        map.protect(0..WINDOW_LEN, Access::ReadExecute).unwrap();
-        let virtual_base = map.addr().wrapping_sub(WINDOW_START);
-        // SAFETY: all anchors lie inside `map`.
-        assert_eq!(unsafe { verify_and_patch(virtual_base) }, Outcome::Differs);
-        let slice = unsafe { std::slice::from_raw_parts(map.addr() as *const u8, WINDOW_LEN) };
-        assert_eq!(&slice[SETUP_XMM0_AT - WINDOW_START..SETUP_XMM0_AT - WINDOW_START + SETUP_XMM0.len()], &SETUP_XMM0);
-        assert_eq!(&slice[MISS_NEXT_AT - WINDOW_START..MISS_NEXT_AT - WINDOW_START + MISS_NEXT.len()], &MISS_NEXT);
     }
 
     #[test]

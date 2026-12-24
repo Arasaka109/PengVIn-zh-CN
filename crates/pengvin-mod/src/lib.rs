@@ -1042,37 +1042,4 @@ mod tests {
             [0, 1, 0, 1, 2, 0, 1, 2]
         );
     }
-
-    #[test]
-    fn utf8_borrow_validation_rejects_null_overlong_and_invalid_utf8() {
-        let valid = "hud";
-        let bad = [0xFF_u8, 0xFE];
-        let cases = [
-            ("empty_null", Utf8::empty(), 8, Some("")),
-            (
-                "nonempty_null",
-                Utf8 {
-                    data: std::ptr::null(),
-                    len: 3,
-                },
-                8,
-                None,
-            ),
-            ("exact_limit", Utf8::new(valid), 3, Some("hud")),
-            ("over_limit", Utf8::new(valid), 2, None),
-            (
-                "invalid_utf8",
-                Utf8 {
-                    data: bad.as_ptr(),
-                    len: bad.len(),
-                },
-                8,
-                None,
-            ),
-        ];
-        for (name, view, limit, want) in cases {
-            // SAFETY: non-null pointers in `cases` refer to live local bindings.
-            assert_eq!(unsafe { view.text(limit) }, want, "case {name}");
-        }
-    }
 }

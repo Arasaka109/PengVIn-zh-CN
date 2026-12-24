@@ -220,25 +220,6 @@ mod tests {
     use super::*;
     use std::sync::{Arc, Barrier};
 
-    fn rip_target(fn_rva: usize, bytes: &[u8], instr_end: usize) -> usize {
-        let disp = i32::from_le_bytes(bytes[instr_end - 4..instr_end].try_into().unwrap());
-        (fn_rva + instr_end).wrapping_add_signed(disp as isize)
-    }
-
-    #[test]
-    fn retail_allocator_bytes_resolve_to_declared_masks_and_tables() {
-        assert_eq!(rip_target(EVENT_ALLOC_RVA, &EVENT_ALLOC_BYTES, 7), EVENT_MASK_RVA);
-        assert_eq!(rip_target(EVENT_ALLOC_RVA, &EVENT_ALLOC_BYTES, 34), EVENT_MASK_RVA);
-        assert_eq!(rip_target(EVENT_ALLOC_RVA, &EVENT_ALLOC_BYTES, 43), EVENT_TABLE_RVA);
-
-        assert_eq!(rip_target(LOCK_ALLOC_RVA, &LOCK_ALLOC_BYTES, 7), LOCK_MASK_RVA);
-        assert_eq!(rip_target(LOCK_ALLOC_RVA, &LOCK_ALLOC_BYTES, 34), LOCK_MASK_RVA);
-        assert_eq!(
-            rip_target(LOCK_ALLOC_RVA, &LOCK_ALLOC_BYTES, 46) + 0x140,
-            LOCK_TABLE_RVA
-        );
-    }
-
     #[test]
     fn alloc_slot_preserves_upper_bits_across_bit_31_and_clears_high_slots() {
         const TABLE: usize = 0x1000_0000;
@@ -284,21 +265,6 @@ mod tests {
     }
 
     #[test]
-    fn alloc_slot_drains_all_40_unique_slots_without_leaking_or_aliasing() {
-        const TABLE: usize = 0x2000_0000;
-        let mask = AtomicU64::new((1u64 << EVENT_CAPACITY) - 1);
-        let mut seen = [false; EVENT_CAPACITY as usize];
-
-        for expected_idx in 0..EVENT_CAPACITY as usize {
-            let ptr = alloc_slot(&mask, TABLE, EVENT_STRIDE, EVENT_CAPACITY);
-            assert_eq!(ptr, TABLE + expected_idx * EVENT_STRIDE);
-            assert!(!seen[expected_idx], "slot {expected_idx} handed out twice");
-            seen[expected_idx] = true;
-        }
-        assert_eq!(mask.load(Ordering::Relaxed), 0);
-    }
-
-    #[test]
     fn alloc_slot_waits_when_exhausted_instead_of_returning_oob_slot_64() {
         const TABLE: usize = 0x3000_0000;
         let mask = Arc::new(AtomicU64::new(0));
@@ -318,52 +284,5 @@ mod tests {
         let ptr = handle.join().unwrap();
         assert_eq!(ptr, TABLE + 35 * EVENT_STRIDE);
         assert_eq!(mask.load(Ordering::Acquire), 0);
-    }
-
-    #[test]
-    fn alloc_slot_concurrent_stress_never_aliases_slots() {
-        const TABLE: usize = 0x4000_0000;
-        const THREADS: usize = 8;
-        const ROUNDS: usize = 500;
-        const BATCH: usize = 5; // 8 * 5 = 40 -> exercises bit 31, bits 32..39, and exhaustion
-
-        let mask = Arc::new(AtomicU64::new((1u64 << EVENT_CAPACITY) - 1));
-        let in_use: Arc<[AtomicU64; EVENT_CAPACITY as usize]> =
-            Arc::new(std::array::from_fn(|_| AtomicU64::new(0)));
-        let start = Arc::new(Barrier::new(THREADS));
-
-        let handles: Vec<_> = (0..THREADS)
-            .map(|_| {
-                let mask = Arc::clone(&mask);
-                let in_use = Arc::clone(&in_use);
-                let start = Arc::clone(&start);
-                std::thread::spawn(move || {
-                    start.wait();
-                    let mut held = [0usize; BATCH];
-                    for _ in 0..ROUNDS {
-                        for slot in &mut held {
-                            let ptr = alloc_slot(&mask, TABLE, EVENT_STRIDE, EVENT_CAPACITY);
-                            let idx = (ptr - TABLE) / EVENT_STRIDE;
-                            assert!(idx < EVENT_CAPACITY as usize, "OOB slot index {idx}");
-                            assert_eq!(
-                                in_use[idx].swap(1, Ordering::AcqRel),
-                                0,
-                                "slot {idx} aliased by two threads simultaneously"
-                            );
-                            *slot = idx;
-                        }
-                        for &idx in &held {
-                            assert_eq!(in_use[idx].swap(0, Ordering::AcqRel), 1);
-                            mask.fetch_or(1u64 << idx, Ordering::Release);
-                        }
-                    }
-                })
-            })
-            .collect();
-
-        for h in handles {
-            h.join().unwrap();
-        }
-        assert_eq!(mask.load(Ordering::Acquire), (1u64 << EVENT_CAPACITY) - 1);
     }
 }

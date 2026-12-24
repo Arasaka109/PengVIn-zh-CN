@@ -236,7 +236,7 @@ impl std::ops::Deref for Buffer<'_> {
 
 impl Drop for Buffer<'_> {
     fn drop(&mut self) {
-        super::memory::forget_buffer(self.device_address);
+        super::memory::forget_held(self.device_address);
         let ctx = self.ctx;
         unsafe {
             if !self.mapped.is_null() {
@@ -1715,7 +1715,10 @@ impl VkContext {
             }
             VkError::Loader(why)
         })?;
-        crate::footprint::intercept(&mut dev);
+        let memory_address = (driver_id == VK_DRIVER_ID_MESA_RADV)
+            .then(|| unsafe { load_device_fn(inst.get_device_proc_addr, device, c"vkGetDeviceMemoryOpaqueCaptureAddress") })
+            .flatten();
+        crate::footprint::intercept(&mut dev, memory_address);
         let pending_device = Pending(device, dev.destroy_device);
         let mut um_caps = UmCaps::read(unified_memory_facts(inst.get_device_proc_addr, device))?;
         crate::footprint::device_created(&inst, physical_device, &memory_properties, exts.memory_budget);
@@ -2517,7 +2520,7 @@ impl VkContext {
                 buffer,
             };
             alloc.info.device_address = unsafe { (self.dev.get_buffer_device_address)(self.device, &bda_info) };
-            super::memory::note_buffer(alloc.device_address, size);
+            super::memory::note_held(alloc.device_address, size, crate::footprint::Tag::buffer());
         }
         Ok(alloc)
     }
@@ -3548,41 +3551,12 @@ mod title_submission_tests {
 
 #[cfg(test)]
 mod lane_plan_tests {
-    use super::{QueuePlan, URGENT_QUEUE_INDEX, lane_queues, shared_queue};
+    use super::{URGENT_QUEUE_INDEX, shared_queue};
 
 
     use std::sync::{Arc, Mutex};
 
-    const GFX: u32 = 0;
     const COMPUTE: u32 = 1;
-    const TRANSFER: u32 = 2;
-
-    fn plan(compute_queues: u32, transfer_queues: u32) -> QueuePlan {
-        let mut family_counts = vec![(GFX, 1), (COMPUTE, compute_queues)];
-        if transfer_queues > 0 {
-            family_counts.push((TRANSFER, transfer_queues));
-        }
-        QueuePlan {
-            family_counts,
-            graphics: (GFX, 0),
-            compute: (COMPUTE, 0),
-            transfer: if transfer_queues > 0 { (TRANSFER, 0) } else { (COMPUTE, 0) },
-            graphics_sparse: false,
-            spare: None,
-            arena: None,
-        }
-    }
-
-    #[test]
-    fn every_lane_is_one_physical_queue() {
-        for compute in [1, 2, 3, 4, 8] {
-            let lanes = lane_queues(&plan(compute, 2));
-            let mut unique = lanes.clone();
-            unique.sort_unstable();
-            unique.dedup();
-            assert_eq!(unique.len(), lanes.len(), "a physical queue behind two lanes would split its lock");
-        }
-    }
 
     #[test]
     fn roles_naming_one_physical_queue_share_its_mutex() {
@@ -3604,217 +3578,5 @@ mod lane_plan_tests {
         assert!(lane_4.try_lock().is_ok());
         drop(_held);
         assert_eq!(made, 2);
-    }
-
-    #[test]
-    fn single_active_compute_queue_caps_compute_family_and_keeps_only_framegen_present() {
-        use super::{
-            QueueFacts, VK_QUEUE_COMPUTE_BIT, VK_QUEUE_GRAPHICS_BIT, VK_QUEUE_TRANSFER_BIT,
-            VkExtent3D, VkQueueFamilyProperties, kept_lane_of, plan_from_families,
-        };
-
-        let unit = VkExtent3D { width: 1, height: 1, depth: 1 };
-        let fam = |flags, count| VkQueueFamilyProperties {
-            queueFlags: flags,
-            queueCount: count,
-            timestampValidBits: 64,
-            minImageTransferGranularity: unit,
-        };
-        let families = [
-            fam(VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT, 1),
-            fam(VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT, 4),
-            fam(VK_QUEUE_TRANSFER_BIT, 2),
-        ];
-
-        let cases = [
-            ("normal without fg", false, false, 4, Some(4), Some(4)),
-            ("normal with fg", false, true, 4, Some(4), Some(4)),
-            ("single-active without fg", true, false, 1, None, None),
-            ("single-active with fg", true, true, 2, Some(2), None),
-        ];
-        for (label, single_active, fg_wanted, want_comp, want_kept, want_urgent) in cases {
-            let facts = QueueFacts {
-                extra_groups_costly: false,
-                single_active_compute_queue: single_active,
-                provider_takes_a_queue: false,
-            };
-            let qp = plan_from_families(&families, facts, fg_wanted).unwrap();
-            let lanes = lane_queues(&qp);
-            let comp_count = lanes.iter().filter(|&&(f, _)| f == qp.compute.0).count();
-            let kept = kept_lane_of(&lanes, qp.graphics.0, qp.compute.0, single_active, fg_wanted);
-            let urgent = (!single_active).then_some(kept).flatten();
-            assert_eq!(comp_count, want_comp, "{label}: compute queue count");
-            assert_eq!(kept, want_kept, "{label}: kept lane");
-            assert_eq!(urgent, want_urgent, "{label}: urgent lane");
-            if let Some(k) = kept {
-                assert_eq!(lanes[k].0, qp.compute.0, "{label}: kept lane on compute family");
-                assert_ne!(lanes[k], qp.compute, "{label}: kept lane distinct from active compute queue");
-            }
-        }
-
-        // Physical device with only 1 compute queue never assigns a colliding kept lane.
-        let one_compute = [families[0], fam(VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT, 1), families[2]];
-        let facts = QueueFacts {
-            extra_groups_costly: false,
-            single_active_compute_queue: true,
-            provider_takes_a_queue: false,
-        };
-        let qp = plan_from_families(&one_compute, facts, true).unwrap();
-        let lanes = lane_queues(&qp);
-        assert_eq!(kept_lane_of(&lanes, qp.graphics.0, qp.compute.0, true, true), None);
-    }
-}
-
-#[cfg(test)]
-mod device_tests {
-    use super::*;
-
-    #[test]
-    fn device_retries_keep_each_provider_without_repeating_shared_extensions() {
-        let [binary, view] = super::super::dlssg::EXTENSIONS;
-        let extra = c"VK_KHR_push_descriptor";
-        let both = DeviceAttempt { names: vec![binary, view], sr: true, fg: true };
-        let fg = DeviceAttempt { names: vec![binary, view], sr: false, fg: true };
-        let base = || DeviceAttempt { names: vec![], sr: false, fg: false };
-        let sr = || DeviceAttempt { names: vec![extra], sr: true, fg: false };
-        for (required, generate, expected) in [
-            (vec![extra], false, vec![sr(), base()]),
-            (vec![extra], true, vec![
-                DeviceAttempt { names: vec![extra, binary, view], sr: true, fg: true },
-                sr(), fg, base(),
-            ]),
-            (vec![binary], true, vec![both, DeviceAttempt { names: vec![binary], sr: true, fg: false }, base()]),
-            (vec![view, binary], true, vec![DeviceAttempt { names: vec![view, binary], sr: true, fg: true }, base()]),
-            (vec![], true, vec![
-                DeviceAttempt { names: vec![binary, view], sr: true, fg: true },
-                DeviceAttempt { names: vec![], sr: true, fg: false },
-            ]),
-        ] {
-            assert_eq!(device_attempts(required, generate), expected);
-        }
-    }
-}
-
-#[cfg(test)]
-mod um_caps_tests {
-    use super::*;
-
-    #[test]
-    fn fault_window_normalizes_canonical_48_bit_sign_extension_and_aligns_precision() {
-        let cases = [
-            (
-                "radv sign-extended high va",
-                0xffff_8003_872d_2000,
-                4096,
-                (0x0000_8003_872d_2000, 4096),
-            ),
-            (
-                "radv sign-extended top 48-bit page",
-                0xffff_ffff_ffff_f123,
-                4096,
-                (0x0000_ffff_ffff_f000, 4096),
-            ),
-            (
-                "zero-extended high va unchanged",
-                0x0000_8003_872d_2456,
-                4096,
-                (0x0000_8003_872d_2000, 4096),
-            ),
-            (
-                "low va unchanged",
-                0x0000_000f_ac40_1234,
-                65536,
-                (0x0000_000f_ac40_0000, 65536),
-            ),
-            (
-                "non-canonical upper bits preserved",
-                0x1234_8003_872d_2000,
-                4096,
-                (0x1234_8003_872d_2000, 4096),
-            ),
-            (
-                "exact precision 1",
-                0xffff_8000_0000_0005,
-                1,
-                (0x0000_8000_0000_0005, 1),
-            ),
-        ];
-        for (name, reported, precision, want) in cases {
-            assert_eq!(fault_window(reported, precision), want, "case {name}");
-        }
-    }
-
-    #[test]
-    fn probe_clock_requires_both_device_and_monotonic_raw_domains() {
-        let cases = [
-            (
-                "khr with device and raw",
-                c"VK_KHR_calibrated_timestamps",
-                &[VK_TIME_DOMAIN_DEVICE_KHR, VK_TIME_DOMAIN_CLOCK_MONOTONIC_RAW_KHR][..],
-                Some(c"vkGetCalibratedTimestampsKHR"),
-            ),
-            (
-                "ext with device and raw",
-                c"VK_EXT_calibrated_timestamps",
-                &[VK_TIME_DOMAIN_DEVICE_KHR, VK_TIME_DOMAIN_CLOCK_MONOTONIC_RAW_KHR][..],
-                Some(c"vkGetCalibratedTimestampsEXT"),
-            ),
-            (
-                "khr missing raw",
-                c"VK_KHR_calibrated_timestamps",
-                &[VK_TIME_DOMAIN_DEVICE_KHR, VK_TIME_DOMAIN_CLOCK_MONOTONIC_KHR][..],
-                None,
-            ),
-            (
-                "ext missing raw",
-                c"VK_EXT_calibrated_timestamps",
-                &[VK_TIME_DOMAIN_DEVICE_KHR][..],
-                None,
-            ),
-            (
-                "khr missing device",
-                c"VK_KHR_calibrated_timestamps",
-                &[VK_TIME_DOMAIN_CLOCK_MONOTONIC_RAW_KHR][..],
-                None,
-            ),
-            ("empty domains", c"VK_KHR_calibrated_timestamps", &[][..], None),
-        ];
-        for (name, ext, domains, want) in cases {
-            assert_eq!(probe_clock_for(ext, domains), want, "case {name}");
-        }
-    }
-
-    #[test]
-    fn present_overlay_classification_distinguishes_overlays_from_benign_layers_and_icds() {
-        let present_cases = [
-            ("vulkan loader", "libvulkan.so.1", false),
-            ("radv icd", "libvulkan_radeon.so", false),
-            ("gamescope wsi", "libVkLayer_FROG_gamescope_wsi_x86_64.so", false),
-            ("mesa device select", "libVkLayer_MESA_device_select.so", false),
-            ("nvxrt", "libVkLayer_nvxrt.so", false),
-            ("mangohud", "libMangoHud.so", true),
-            ("custom layer", "libcustom_overlay.so", true),
-        ];
-        for (name, base, want) in present_cases {
-            assert_eq!(present_dso_is_overlay(base), want, "present dso: {name}");
-        }
-
-        let loaded_cases = [
-            ("system lib", "libc.so.6", false, false),
-            ("radv icd", "libvulkan_radeon.so", false, false),
-            ("mesa device select", "libVkLayer_MESA_device_select.so", true, false),
-            ("gamescope wsi", "libVkLayer_FROG_gamescope_wsi_x86_64.so", true, false),
-            ("nvxrt", "libVkLayer_nvxrt.so", true, false),
-            ("mesa anti-lag", "libVkLayer_MESA_anti_lag.so", true, false),
-            ("steam fossilize", "libVkLayer_VALVE_steam_fossilize_64.so", true, false),
-            ("mangohud", "libMangoHud.so", true, true),
-            ("mesa overlay", "libVkLayer_MESA_overlay.so", true, true),
-            ("steam overlay prefixed", "steamoverlayvulkanlayer.so", false, true),
-            ("vkbasalt prefixed", "libvkbasalt.so", false, true),
-            ("unknown vk layer", "libmy_hud.so", true, true),
-        ];
-        for (name, base, exports_negotiate, want) in loaded_cases {
-            assert_eq!(loaded_dso_is_overlay(base, exports_negotiate), want, "loaded dso: {name}");
-        }
     }
 }

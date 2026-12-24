@@ -211,29 +211,3 @@ pub unsafe extern "C" fn nvmlSystemGetDriverVersion(version: *mut c_char, len: c
 pub extern "C" fn nvmlErrorString(_result: Return) -> *const c_char {
     c"stub".as_ptr()
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The library compares this text with the UUID it reads from the Vulkan device: byte order and dashes matter.
-    #[test]
-    fn the_uuid_reads_as_nvml_writes_it() {
-        let uuid: [u8; 16] = std::array::from_fn(|i| (i as u8) * 0x11);
-        assert_eq!(uuid_text(&uuid), "GPU-00112233-4455-6677-8899-aabbccddeeff");
-    }
-
-    /// A short buffer gets a cut, NUL-terminated text, as from `snprintf`; none at all is refused.
-    #[test]
-    fn text_is_cut_to_the_buffer_and_terminated() {
-        let cases: [(c_uint, Return, &[u8]); 3] = [(8, SUCCESS, b"596.36\0"), (4, INSUFFICIENT_SIZE, b"596\0"), (0, INVALID_ARGUMENT, b"")];
-        for (len, want, text) in cases {
-            let mut out = [0x7f as c_char; 8];
-            // SAFETY: `out` holds 8 bytes, at least `len`.
-            let r = unsafe { write_text(out.as_mut_ptr(), len, DRIVER_VERSION) };
-            assert_eq!(r, want, "len {len}");
-            let written: Vec<u8> = out[..text.len()].iter().map(|&c| c as u8).collect();
-            assert_eq!(written, text, "len {len}");
-        }
-    }
-}

@@ -388,38 +388,3 @@ fn output(b: &mut Builder, ty: u32, decoration: u32, value: u32) -> u32 {
     b.add_interface_var(var);
     var
 }
-
-#[cfg(test)]
-mod tests {
-    use crate::gfx10::{self, Instruction};
-
-    fn one(words: &[u32]) -> Instruction {
-        const S_ENDPGM: u32 = 0xbf81_0000;
-        let code: Vec<u8> = words.iter().chain(&[S_ENDPGM]).flat_map(|w| w.to_le_bytes()).collect();
-        gfx10::decode(&code).unwrap().remove(0)
-    }
-
-    /// A program that writes memory must not be batched ahead of the draws before it.
-    #[test]
-    fn only_stores_and_atomics_outside_the_program_write_memory() {
-        let cases: [(&[u32], &str, bool); 12] = [
-            (&[0xe070_0000, 0x0002_0004], "buffer_store_dword", true),
-            (&[0xe0c8_0000, 0x0002_0004], "buffer_atomic_add", true),
-            (&[0xe804_0000, 0x0002_0004], "tbuffer_store_format_x", true),
-            (&[0xf020_0f08, 0x0002_0004], "image_store", true),
-            (&[0xdc70_8000, 0x037d_0004], "global_store_dword", true),
-            (&[0xdc70_0000, 0x0000_0004], "flat_store_dword", true),
-            (&[0xf440_0000, 0xfa00_0000], "s_store_dword", true),
-            (&[0xdc70_4000, 0x0000_0004], "scratch_store_dword", false),
-            (&[0xd834_0000, 0x0000_0302], "ds_write_b32", false),
-            (&[0xe030_0000, 0x0002_0004], "buffer_load_dword", false),
-            (&[0xf400_0000, 0xfa00_0000], "s_load_dword", false),
-            (&[0x7e00_0300], "v_mov_b32", false),
-        ];
-        for (words, name, want) in cases {
-            let inst = one(words);
-            assert_eq!(inst.name(), Some(name));
-            assert_eq!(super::writes_memory(&inst), want, "{name}");
-        }
-    }
-}

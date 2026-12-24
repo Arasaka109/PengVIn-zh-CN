@@ -14,6 +14,8 @@ const PRIORITIES: usize = 7;
 const SINGLE: u32 = 1 << LOCAL;
 const FAMILIES: usize = 4096;
 const LITTER: usize = 4;
+const BATCH_RUN: usize = 0x489_6390;
+const BATCH_LINK: usize = 0x50;
 
 const RUNGS: [(u32, u8, u8); 32] = [
     (0x4200, 5, 1),
@@ -111,6 +113,15 @@ thread_local! {
     static LOCAL_ID: Cell<usize> = const { Cell::new(LOCAL) };
     static LEVEL: Cell<i32> = const { Cell::new(-1) };
     static MEMBER: Cell<Member> = const { Cell::new(Member::NONE) };
+    static BATCH: Cell<usize> = const { Cell::new(0) };
+}
+
+pub(in crate::title::native_jobs) fn runs() -> bool {
+    CONSUMER.load(Ordering::Acquire)
+}
+
+pub(in crate::title::native_jobs) fn batch() -> usize {
+    BATCH.get()
 }
 
 #[inline(always)]
@@ -629,7 +640,13 @@ unsafe extern "win64" fn execute(mut job: *mut Job, worker: *const u8, queues: *
             } else {
                 -1
             });
+            let outer = BATCH.replace(if (*job).run == signals.base + BATCH_RUN {
+                job.byte_add(BATCH_LINK).cast::<usize>().read()
+            } else {
+                0
+            });
             let done = run(job) != 0;
+            BATCH.set(outer);
             if trace {
                 let t = ACTIVE.take();
                 pengvin_probe::emit!(TaskRun {

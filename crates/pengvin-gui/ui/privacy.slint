@@ -153,7 +153,7 @@ component SharedData inherits ScrollView {
     content-height: overview.preferred-height;
     overview := VerticalLayout {
         width: parent.width; padding: Ink.space-3; spacing: Ink.space-4; alignment: start;
-        SectionTitle { text: Locale.t("With either permission"); }
+        SectionTitle { text: Locale.t("With Performance or Stability"); }
         DataGroup { title: Locale.t("Your PC"); detail: Locale.t("Processor, graphics card, memory, Linux kernel and graphics driver."); }
         DataGroup { title: Locale.t("Your setup"); detail: Locale.t("PengVIn version, display and graphics settings, shader cache and number of mods."); }
         Rectangle { height: 1px; background: Ink.line-soft; }
@@ -164,6 +164,9 @@ component SharedData inherits ScrollView {
         SectionTitle { text: Locale.t("Stability"); }
         DataGroup { title: Locale.t("How the session ended"); detail: Locale.t("Startup time, session length and whether the title closed normally."); }
         DataGroup { title: Locale.t("What went wrong"); detail: Locale.t("Error codes, active threads, functions and modules involved in a crash, and graphics driver faults."); }
+        Rectangle { height: 1px; background: Ink.line-soft; }
+        SectionTitle { text: Locale.t("Mod names"); }
+        DataGroup { title: Locale.t("Your mods"); detail: Locale.t("Names and versions of the mods turned on, and which ones were running in a crash."); }
     }
 }
 

@@ -263,14 +263,25 @@ fn main() -> ExitCode {
         eprintln!(
             "pengvin: the title's address space could not be held in this process; not running with memory the card driver could map over"
         );
+        if let Command::Title { channel_fd, .. } = Cli::parse().command {
+            let _ = CHANNEL.set(run::channel::Channel::adopt(channel_fd));
+            refused(&why.to_string());
+        }
         return ExitCode::FAILURE;
     }
     match dispatch(Cli::parse().command) {
         Ok(code) => code,
         Err(error) => {
             eprintln!("pengvin: {error:#}");
+            refused(&format!("{error:#}"));
             ExitCode::FAILURE
         }
+    }
+}
+
+fn refused(why: &str) {
+    if let Some(channel) = CHANNEL.get() {
+        channel.send(&run::channel::Message::Failed { why: why.to_owned() });
     }
 }
 
@@ -477,6 +488,7 @@ fn dispatch(command: Command) -> Result<ExitCode> {
                 });
             }
             pengvin_gpu::d3d12x::on_device_lost(device_lost);
+            pengvin_hle::modules::d3d12x::on_host_failure(refused);
             pengvin_loader::set_crash_supplement(pengvin_gpu::d3d12x::at_crash);
             pengvin_runtime::route::on_end(route_ended);
             if handoff.study_gpu {

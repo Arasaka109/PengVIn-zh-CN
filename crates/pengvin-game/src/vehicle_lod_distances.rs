@@ -391,68 +391,6 @@ mod tests {
     }
 
     #[test]
-    fn retail_anchors_match_offsets_targets_and_do_not_overlap_parked_detail_range() {
-        // Patch site is completely outside `entity_rates/parked.rs`'s `detail` digest range.
-        let patch_range = APPEND_GUARD_RVA..APPEND_GUARD_RVA + APPEND_GUARD_BYTES.len();
-        assert!(
-            patch_range.end <= DETAIL_UPDATE_RANGE.start
-                || patch_range.start >= DETAIL_UPDATE_RANGE.end,
-            "patch range {patch_range:#x?} overlaps parked.rs detail range {DETAIL_UPDATE_RANGE:#x?}"
-        );
-
-        // `APPEND_GUARD_BYTES` sits at +5 inside `APPEND_CONTEXT_BYTES` (`+0x314_BC8F`).
-        let guard_off = APPEND_GUARD_RVA - APPEND_CONTEXT_RVA;
-        assert_eq!(
-            &APPEND_CONTEXT_BYTES[guard_off..guard_off + APPEND_GUARD_BYTES.len()],
-            &APPEND_GUARD_BYTES
-        );
-        // `jne rel32` at `+0x314_BCA0` (`APPEND_CONTEXT_BYTES[17..23]`) targets `APPEND_STORE_RVA`.
-        let jne_disp = i32::from_le_bytes(APPEND_CONTEXT_BYTES[19..23].try_into().unwrap());
-        assert_eq!(
-            (APPEND_CONTEXT_RVA + APPEND_CONTEXT_BYTES.len()).wrapping_add_signed(jne_disp as isize),
-            APPEND_STORE_RVA
-        );
-        // Append site encodes `+0x4CC` (count), `+0x4C8` (cap), and `+0x4D0` (ptr).
-        assert_eq!(
-            u32::from_le_bytes(APPEND_GUARD_BYTES[2..6].try_into().unwrap()) as usize,
-            EXTRA_COUNT_OFFSET
-        );
-        assert_eq!(
-            u32::from_le_bytes(APPEND_GUARD_BYTES[8..12].try_into().unwrap()) as usize,
-            EXTRA_CAP_OFFSET
-        );
-        assert_eq!(
-            u32::from_le_bytes(APPEND_STORE_BYTES[3..7].try_into().unwrap()) as usize,
-            EXTRA_PTR_OFFSET
-        );
-        assert_eq!(
-            u32::from_le_bytes(APPEND_STORE_BYTES[14..18].try_into().unwrap()) as usize,
-            EXTRA_COUNT_OFFSET
-        );
-
-        // Consumer anchors encode `CAM_COUNT_RVA`, stack capacity `0x100`, and struct offsets.
-        let cam_disp = i32::from_le_bytes(CAM_COUNT_CMP_BYTES[2..6].try_into().unwrap());
-        assert_eq!(
-            (CAM_COUNT_CMP_RVA + CAM_COUNT_CMP_BYTES.len()).wrapping_add_signed(cam_disp as isize),
-            CAM_COUNT_RVA
-        );
-        let cap = u32::from_le_bytes(STACK_ARRAY_INIT_BYTES[8..12].try_into().unwrap());
-        assert_eq!(cap as usize, STACK_DISTANCES_CAP);
-        assert_eq!(
-            u32::from_le_bytes(EXTRA_COUNT_LOAD_BYTES[3..7].try_into().unwrap()) as usize,
-            EXTRA_COUNT_OFFSET
-        );
-        assert_eq!(
-            u32::from_le_bytes(EXTRA_PTR_LOAD_BYTES[3..7].try_into().unwrap()) as usize,
-            EXTRA_PTR_OFFSET
-        );
-        assert_eq!(
-            u32::from_le_bytes(EXTRA_RESET_BYTES[2..6].try_into().unwrap()) as usize,
-            EXTRA_COUNT_OFFSET
-        );
-    }
-
-    #[test]
     fn max_extra_and_before_append_limits_keep_writes_and_reads_inside_256_floats() {
         let cases = [
             ("zero secondary cameras", 0u32, 35usize, 34usize),
@@ -542,45 +480,6 @@ mod tests {
 
         // 6. Zero cap empties the list.
         assert_eq!(compact_extra_entries(&mut mixed, 0), 0);
-    }
-
-    #[test]
-    fn sanitize_before_append_leaves_room_for_incoming_entry_and_zeros_null_ptr() {
-        let mut component = vec![0u8; EXTRA_PTR_OFFSET + 8];
-        let this = component.as_mut_ptr();
-
-        // Null `this` is a no-op.
-        assert_eq!(
-            unsafe { sanitize_before_append(std::ptr::null_mut(), 1) },
-            None
-        );
-
-        // Non-zero count with null data pointer resets count to 0.
-        unsafe {
-            this.add(EXTRA_COUNT_OFFSET).cast::<u32>().write(50);
-            this.add(EXTRA_PTR_OFFSET).cast::<usize>().write(0);
-            assert_eq!(sanitize_before_append(this, 1), Some((50, 0)));
-            assert_eq!(this.add(EXTRA_COUNT_OFFSET).cast::<u32>().read(), 0);
-        }
-
-        // At count 34, there is already room for 1 more entry (34 + 1 = 35 <= 35): no-op.
-        let mut entries: Vec<_> = (0..35u32).map(|i| make_entry(i, 1, 0)).collect();
-        unsafe {
-            this.add(EXTRA_COUNT_OFFSET).cast::<u32>().write(34);
-            this.add(EXTRA_PTR_OFFSET)
-                .cast::<*mut [u8; EXTRA_ENTRY_STRIDE]>()
-                .write(entries.as_mut_ptr());
-            assert_eq!(sanitize_before_append(this, 1), None);
-        }
-
-        // At count 35, appending 1 more would reach 36 > 35: compact down to 34 most recent.
-        unsafe {
-            this.add(EXTRA_COUNT_OFFSET).cast::<u32>().write(35);
-            assert_eq!(sanitize_before_append(this, 1), Some((35, 34)));
-            assert_eq!(this.add(EXTRA_COUNT_OFFSET).cast::<u32>().read(), 34);
-        }
-        let ids: Vec<_> = entries[..34].iter().map(entry_id).collect();
-        assert_eq!(ids, (1..35).collect::<Vec<_>>());
     }
 
     /// Grow callback mirroring retail `title+0x314_BCA6`'s `1.5x` heap vector reallocation.

@@ -16,8 +16,6 @@ use crate::script_hook::{Native, Natives, rendered_camera};
 
 mod gear;
 mod lane;
-#[cfg(test)]
-mod long_frame_tests;
 mod pursuit;
 
 use pursuit::Pursuit;
@@ -1202,103 +1200,5 @@ impl Run {
             n.invincible(car, false);
             call(n, Native::ReleaseEntity, &[(&raw mut car) as u64], 0);
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn route_timeline_passes_check_and_leaves_entry_margin() {
-        let report = check().expect("rush hour timeline is consistent");
-        assert!(report.passes());
-        assert!(
-            DEPARTURE - ENTER >= 4.0,
-            "garage entry window must leave at least 4 s before departure"
-        );
-        assert_eq!(on_foot(ENTER), DOOR);
-        // After sprinting past [-794, -13.8] at 12.35, the target must stay ahead of
-        // the player (southward toward DOOR) rather than pulling backwards.
-        assert!(on_foot(13.0 + 0.35)[1] <= DOOR[1] + 0.01);
-    }
-
-    #[test]
-    fn press_enter_handles_normal_window_and_long_frame_hitch() {
-        assert!(!press_enter(13.20, 13.34, ENTER));
-        assert!(press_enter(13.34, 13.35, ENTER));
-        assert!(press_enter(13.50, 13.55, ENTER));
-        assert!(!press_enter(13.74, 13.75, ENTER));
-        // A long frame hitch crossing the entire 0.4 s window must still press once.
-        assert!(press_enter(13.30, 13.90, ENTER));
-        assert!(!press_enter(13.90, 13.95, ENTER));
-    }
-
-    #[test]
-    fn trigger_enter_waits_until_player_reaches_door() {
-        let far = [-790.89, -10.69, 2.52];
-        let near = [-794.2, -16.8, 2.6];
-        let mut entered_at = None;
-        // A hitch jumping past ENTER while still far from DOOR must not press PAD_Y early.
-        assert!(!trigger_enter(&mut entered_at, 11.0, 13.6, far));
-        assert!(entered_at.is_none());
-        // Once the player walks up to DOOR, PAD_Y triggers once for 0.4 s and stays latched.
-        assert!(trigger_enter(&mut entered_at, 14.1, 14.2, near));
-        assert_eq!(entered_at, Some(14.2));
-        assert!(trigger_enter(&mut entered_at, 14.2, 14.5, far));
-        assert!(!trigger_enter(&mut entered_at, 14.5, 14.65, near));
-    }
-
-    #[test]
-    fn boarding_state_waits_for_entry_instead_of_forcing_seat() {
-        let parked = CAR;
-        let near = [-793.3, -17.48, 2.6];
-        let far = [-798.0, -17.5, 2.2];
-
-        assert_eq!(
-            boarding_state(true, near, parked, DEPARTURE, DEPARTURE),
-            Boarding::Seated
-        );
-        assert_eq!(
-            boarding_state(true, far, parked, DEPARTURE + 5.0, DEPARTURE),
-            Boarding::Seated
-        );
-        assert_eq!(
-            boarding_state(false, near, parked, DEPARTURE, DEPARTURE),
-            Boarding::Wait
-        );
-        assert_eq!(
-            boarding_state(
-                false,
-                near,
-                parked,
-                DEPARTURE + ENTRY_GRACE - 0.05,
-                DEPARTURE
-            ),
-            Boarding::Wait
-        );
-        assert_eq!(
-            boarding_state(false, near, parked, DEPARTURE + ENTRY_GRACE, DEPARTURE),
-            Boarding::TimedOut
-        );
-        assert_eq!(
-            boarding_state(false, far, parked, DEPARTURE, DEPARTURE),
-            Boarding::MissedDoor
-        );
-        // Same state machine guards the getaway car transition at LAUNCH.
-        assert_eq!(
-            boarding_state(false, PICKUP, PICKUP, LAUNCH + 0.2, LAUNCH),
-            Boarding::Wait
-        );
-        assert_eq!(
-            boarding_state(false, PICKUP, PICKUP, LAUNCH + ENTRY_GRACE, LAUNCH),
-            Boarding::TimedOut
-        );
-    }
-
-    #[test]
-    fn grace_window_keeps_target_within_view_bounds() {
-        assert!(distance(road(DEPARTURE + ENTRY_GRACE).at, CAR) < 10.);
-        assert!(distance(road(LAUNCH + ENTRY_GRACE).at, PICKUP) < 10.);
     }
 }

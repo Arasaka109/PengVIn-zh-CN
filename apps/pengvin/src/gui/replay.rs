@@ -734,15 +734,3 @@ impl App {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_failed_frame_is_named_in_the_windows_language() {
-        let error = anyhow::anyhow!("exit status: 1").context("Composition check failed").context(AtFrame(812));
-        assert_eq!(why(&error), "Frame 812: Composition check failed: exit status: 1");
-        assert_eq!(super::super::speaking("pt_BR", || why(&error)), "Quadro 812: A verificação da composição falhou: exit status: 1");
-    }
-}

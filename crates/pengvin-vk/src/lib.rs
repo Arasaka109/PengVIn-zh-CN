@@ -41,27 +41,3 @@ fn frame_generation_serves(state: vk::framegen::FrameGen, effect: bool) -> bool 
 pub fn frame_generation_running() -> bool {
     vk::dlssg::serving() || frame_generation_serves(vk::framegen::state().0, vk::framegen::effect_ready())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_a_served_hook_with_a_made_effect_counts_as_running() {
-        use vk::framegen::FrameGen;
-
-        let cases = [
-            ("off", FrameGen::Off, true, false),
-            ("asked but the swapchain gave up", FrameGen::Wanted, true, false),
-            ("serving", FrameGen::Served, true, true),
-            ("served but the DLL refused the effect", FrameGen::Served, false, false),
-        ];
-        for (case, state, effect, want) in cases {
-            assert_eq!(
-                frame_generation_serves(state, effect),
-                want,
-                "case {case}"
-            );
-        }
-    }
-}

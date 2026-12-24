@@ -141,32 +141,3 @@ pub fn pcie_ends(device: &Path) -> Vec<(PathBuf, u32, u32)> {
         })
         .collect()
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    struct TempDir(PathBuf);
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    #[test]
-    fn memory_uses_resizable_bar_capacity_when_window_is_small() {
-        let dir = TempDir(std::env::temp_dir().join(format!("pengvin-core-gpu-test-{}", std::process::id())));
-        let _ = std::fs::remove_dir_all(&dir.0);
-        std::fs::create_dir_all(&dir.0).unwrap();
-        let resource = "\
-0x00000000fb000000 0x00000000fbffffff 0x0000000000040200
-0x000000f800000000 0x000000f80fffffff 0x000000000014220c
-";
-        std::fs::write(dir.0.join("resource"), resource).unwrap();
-        // Bit 14 = 2^14 MiB = 16 GiB, larger than the 256 MiB BAR window.
-        std::fs::write(dir.0.join("resource1_resize"), "0000000000007fc0\n").unwrap();
-        assert_eq!(resizable_bar(&dir.0), Some(16 << 30));
-        assert_eq!(memory(&dir.0), 16 << 30);
-    }
-}

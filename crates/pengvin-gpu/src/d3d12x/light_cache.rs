@@ -381,19 +381,13 @@ fn traced(global: u32, pass: u32, binned: bool) -> Option<Frame> {
 fn reflected(global: u32, pass: u32, binned: bool) -> Option<Rays> {
     let at = |slot: u32| if binned { slot } else { slot - 1 };
     let rays = image(pass, u64::from(at(20)), RAYS, None)?;
-    let whole = [rays.desc.width, rays.desc.height];
-    let mut bytes = [0; 8];
-    crumbs::peek(descriptor(global, 129)?.0, &mut bytes).then_some(())?;
-    let size = [0, 4].map(|at| f32::from_le_bytes(bytes[at..][..4].try_into().unwrap()));
-    let [w, h] = size.map(|side| side as u32);
-    ([w as f32, h as f32] == size && w != 0 && h != 0 && w <= whole[0] && h <= whole[1]).then_some(())?;
+    let size = [rays.desc.width, rays.desc.height];
     let (hits, hit_count) = buffer(pass, at(16), 4)?;
     let (bins, bin_count) = buffer(pass, at(15), 4)?;
     let (special, special_count) = buffer(pass, at(11), 4)?;
-    (u64::from(hit_count) >= u64::from(w) * u64::from(h) * 3).then_some(())?;
-    let depths = image(pass, u64::from(at(10)), DEPTH, Some(whole))?;
+    let depths = image(pass, u64::from(at(10)), DEPTH, Some(size))?;
     let surfaces = image(pass, u64::from(at(9)), SURFACE, None)?;
-    let materials = image(pass, u64::from(at(19)), MATERIAL, Some(whole))?;
+    let materials = image(pass, u64::from(at(19)), MATERIAL, Some(size))?;
     Some(Rays {
         frame: Frame {
             hits,
@@ -404,13 +398,13 @@ fn reflected(global: u32, pass: u32, binned: bool) -> Option<Rays> {
             exposure: constants(global, 22, 12)?,
             sun: constants(global, 25, 0xf8)? + 0xec,
             screen: constants(global, 129, 0x208)?,
-            rays: w * h,
+            rays: hit_count / 3,
             bin_count: bin_count.min(special_count),
             kind: 1,
             ..Frame::default()
         },
         global,
-        size: [w, h],
+        size,
         images: [rays, depths, surfaces, materials],
     })
 }
@@ -515,9 +509,11 @@ fn mirrored(vk: &VkBackend, cmd: VkCommandBuffer, pass: u32) -> Option<()> {
     LEARN.shader(vk)?;
     SETTLE.shader(vk)?;
     let kept = rays.images[3].typed_storage_view().map_err(unavailable).ok()?;
-    let lit = cache.lit(vk, u64::from(rays.frame.rays) * 4)?;
+    let pixels = rays.size[0] * rays.size[1];
+    let lit = cache.lit(vk, u64::from(pixels) * 4)?;
     let frame = Frame {
         radiance: lit.device_address,
+        rays: rays.frame.rays.min(pixels),
         now: cache.now.load(Ordering::Relaxed),
         serving: u32::from(SERVING.load(Ordering::Relaxed)),
         ..rays.frame

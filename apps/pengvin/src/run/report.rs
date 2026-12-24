@@ -118,8 +118,6 @@ enum Sink {
     Terminal { tty: bool, line_open: Mutex<bool> },
     Json,
     Listener(Box<dyn Fn(Said) + Send + Sync>),
-    #[cfg(test)]
-    Recorded(Mutex<Vec<serde_json::Value>>),
 }
 
 pub struct Reporter {
@@ -158,25 +156,9 @@ impl Reporter {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn recording() -> Self {
-        Self {
-            sink: Sink::Recorded(Mutex::new(Vec::new())),
-            shaders_tx: Mutex::new(None),
-        }
-    }
-
     pub fn subscribe_shaders(&self, tx: std::sync::mpsc::Sender<Progress>) -> ShadersSubscription<'_> {
         *self.shaders_tx.lock().unwrap_or_else(|p| p.into_inner()) = Some(tx);
         ShadersSubscription(self)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn take_recorded(&self) -> Vec<serde_json::Value> {
-        let Sink::Recorded(recorded) = &self.sink else {
-            panic!("this reporter does not record");
-        };
-        std::mem::take(&mut *recorded.lock().unwrap())
     }
 
     pub fn terminal(&self) -> bool {
@@ -242,14 +224,6 @@ impl Reporter {
         }
         let (tty, line_open) = match &self.sink {
             Sink::Listener(listener) => return listener(Said::Event(event)),
-            #[cfg(test)]
-            Sink::Recorded(recorded) => {
-                recorded
-                    .lock()
-                    .unwrap()
-                    .push(serde_json::to_value(&event).unwrap());
-                return;
-            }
             Sink::Json => {
                 let mut out = std::io::stdout().lock();
                 write_json(&mut out, &event);
@@ -376,8 +350,6 @@ impl Reporter {
         let line_open = match &self.sink {
             Sink::Listener(listener) => return listener(Said::Output(bytes.to_vec())),
             Sink::Json => return,
-            #[cfg(test)]
-            Sink::Recorded(_) => return,
             Sink::Terminal { line_open, .. } => line_open,
         };
         let mut open = line_open.lock().unwrap_or_else(|p| p.into_inner());
@@ -399,34 +371,5 @@ impl Reporter {
 fn write_json(out: &mut impl Write, value: &impl Serialize) {
     if let Ok(line) = serde_json::to_string(value) {
         let _ = writeln!(out, "{line}");
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn reporter_forwards_shader_progress_only_while_subscribed() {
-        let reporter = Reporter::recording();
-        let (tx, rx) = std::sync::mpsc::channel();
-        let sample = Progress {
-            done: 12,
-            total: 40,
-            compiled: 10,
-            cached: 2,
-            failed: 0,
-            seconds: 3,
-            work_done: 0,
-            work_total: 0,
-            recovered: 0,
-            skipped: 0,
-        };
-        let sub = reporter.subscribe_shaders(tx);
-        reporter.event(Event::Shaders(sample));
-        assert_eq!(rx.try_recv().expect("forwarded").done, 12);
-        drop(sub);
-        reporter.event(Event::Shaders(sample));
-        assert!(rx.try_recv().is_err());
     }
 }

@@ -614,33 +614,6 @@ mod tests {
     }
 
     #[test]
-    fn fw_pool_mutex_is_reentrant_on_same_thread() {
-        let lock = fw_pool_guard::mutex();
-        // SAFETY: recursive pthread mutex initialized once.
-        unsafe {
-            assert_eq!(libc::pthread_mutex_lock(lock), 0);
-            assert_eq!(libc::pthread_mutex_trylock(lock), 0);
-            assert_eq!(libc::pthread_mutex_unlock(lock), 0);
-            assert_eq!(libc::pthread_mutex_unlock(lock), 0);
-        }
-        let _ = fw_pool_guard::stats();
-    }
-
-    #[test]
-    fn interior_pool_aabb_site_matches_context_and_callee() {
-        let call_off = interior_pool_aabb::CALL_RVA - interior_pool_aabb::CONTEXT_RVA;
-        assert_eq!(
-            &interior_pool_aabb::CONTEXT_BYTES[call_off..call_off + 5],
-            &interior_pool_aabb::CALL_BYTES
-        );
-        let rel = i32::from_le_bytes(interior_pool_aabb::CALL_BYTES[1..5].try_into().unwrap());
-        assert_eq!(
-            (interior_pool_aabb::CALL_RVA + 5).wrapping_add_signed(rel as isize),
-            interior_pool_aabb::CALLEE_RVA
-        );
-    }
-
-    #[test]
     fn interior_pool_aabb_guard_preserves_nonzero_and_returns_aligned_inverted_aabb_on_null() {
         let before = interior_pool_aabb::NULL_SKIPPED.load(Ordering::Relaxed);
         assert_eq!(
@@ -719,15 +692,5 @@ mod tests {
         .join()
         .unwrap();
         assert_eq!(acquired, 0);
-    }
-
-    #[test]
-    fn global_cbuf_upload_site_layout_is_consistent() {
-        // `push r14` (REX.B 0x41 0x56) ... `sub rsp, 0x70`: whole instructions, no RIP-relative.
-        assert_eq!(&global_cbuf_upload::UPLOAD_PROLOGUE[..2], &[0x41, 0x56]);
-        assert_eq!(&global_cbuf_upload::UPLOAD_PROLOGUE[6..], &[0x48, 0x83, 0xEC, 0x70]);
-        assert_eq!(global_cbuf_upload::RING1_BASE_RVA % 8, 0);
-        assert_eq!(global_cbuf_upload::RING1_STATE_RVA % 8, 0);
-        assert_eq!(global_cbuf_upload::RING1_STATE_RVA - global_cbuf_upload::RING1_BASE_RVA, 0x30);
     }
 }

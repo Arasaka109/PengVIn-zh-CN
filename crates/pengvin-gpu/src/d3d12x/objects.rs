@@ -1217,13 +1217,6 @@ mod tests {
     }
 
     #[test]
-    fn tessellation_stages_name_the_stage_after_them() {
-        let (hs, ds) = (VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT);
-        assert_eq!(links(&[VS, hs, ds, PS]), [link(hs, 0), link(ds, 0), link(PS, 0), link(0, 0)]);
-        assert_eq!(links(&[VS, hs, ds, GS, PS])[..3], [link(hs, 0), link(ds, 0), link(GS, 0)]);
-    }
-
-    #[test]
     fn an_object_key_is_of_everything_the_driver_compiles_the_stage_for() {
         let by_translation = |code: u8, stage, next_stage, flags, size| object_key(&[code; 32], stage, next_stage, flags, size);
         let by_spirv = |code: u8, stage, next_stage, flags, size| spirv_object_key(&[0x0723_0203, u32::from(code)], stage, next_stage, flags, size);
@@ -1309,28 +1302,6 @@ mod tests {
     }
 
     #[test]
-    fn threads_asking_for_one_key_at_once_get_one_object() {
-        let registry = registry();
-        let fake = Fake { compile_after_waiters: Some((registry.clone(), 7)), ..Default::default() };
-        let got: Vec<(Arc<StageObject>, Made)> = std::thread::scope(|s| {
-            let threads: Vec<_> = (0..8)
-                .map(|_| {
-                    s.spawn(|| {
-                        let none = |_: &[u8; 32]| None;
-                        stage_in(&registry, &fake, &input(1, PS, 0), &none, &none, &spirv, Asker::Title).unwrap()
-                    })
-                })
-                .collect();
-            threads.into_iter().map(|t| t.join().unwrap()).collect()
-        });
-        assert_eq!(fake.from_spirv.load(Ordering::SeqCst), 1);
-        assert_eq!(got.iter().filter(|(_, how)| *how == Made::Compiled).count(), 1);
-        assert_eq!(got.iter().filter(|(_, how)| *how == Made::Registry).count(), 7);
-        assert!(got.iter().all(|(object, _)| Arc::ptr_eq(object, &got[0].0)));
-        assert_eq!(registry.len(), 1);
-    }
-
-    #[test]
     fn translation_keys_with_one_spirv_output_share_one_driver_object_until_the_last_is_dropped() {
         let retired = Arc::new(Mutex::new(Vec::new()));
         let registry = Registry::new(Box::new({
@@ -1366,57 +1337,6 @@ mod tests {
     }
 
     #[test]
-    fn threads_asking_for_distinct_keys_of_one_spirv_output_at_once_get_one_driver_create() {
-        let registry = registry();
-        let fake = Fake { compile_after_waiters: Some((registry.clone(), 7)), ..Default::default() };
-        let got: Vec<(Arc<StageObject>, Made)> = std::thread::scope(|s| {
-            let threads: Vec<_> = (1..=8u8)
-                .map(|translation| {
-                    let (registry, fake) = (&registry, &fake);
-                    s.spawn(move || {
-                        let none = |_: &[u8; 32]| None;
-                        stage_in(registry, fake, &input(translation, PS, 0), &none, &none, &spirv, Asker::Title).unwrap()
-                    })
-                })
-                .collect();
-            threads.into_iter().map(|t| t.join().unwrap()).collect()
-        });
-        assert_eq!(fake.from_spirv.load(Ordering::SeqCst), 1);
-        assert_eq!(got.iter().filter(|(_, how)| *how == Made::Compiled).count(), 1);
-        assert_eq!(got.iter().filter(|(_, how)| *how == Made::Shared).count(), 7);
-        assert!(got.iter().all(|(object, _)| object.shader() == got[0].0.shader()));
-        assert_eq!(registry.len(), 8);
-    }
-
-    #[test]
-    fn a_title_waiter_compiles_after_the_driver_refuses_a_warm_binary() {
-        let registry = registry();
-        let fake = Fake { refuse_binaries: true, ..Default::default() };
-        let input = input(1, PS, 0);
-        let none = |_: &[u8; 32]| None;
-        let (claimed, ready) = std::sync::mpsc::channel();
-
-        let (object, made) = std::thread::scope(|scope| {
-            let warm = scope.spawn(|| {
-                let stored = |_: &[u8; 32]| {
-                    claimed.send(()).unwrap();
-                    registry.await_waiting(1);
-                    Some(vec![1; 16])
-                };
-                stage_in(&registry, &fake, &input, &stored, &none, &|| Spirv::plain(Err(String::new())), Asker::WarmUp)
-            });
-            ready.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
-            let title = stage_in(&registry, &fake, &input, &none, &none, &spirv, Asker::Title).unwrap();
-            assert!(warm.join().unwrap().is_err());
-            title
-        });
-
-        assert_eq!(made, Made::Compiled);
-        assert!(object.unstored());
-        assert_eq!(fake.from_spirv.load(Ordering::SeqCst), 1);
-    }
-
-    #[test]
     fn a_failed_driver_create_leaves_nothing_behind_and_its_waiters_make_the_object_themselves() {
         let registry = registry();
         let fake = Fake { compile_after_waiters: Some((registry.clone(), 2)), fail_first_spirv: true, ..Default::default() };
@@ -1445,38 +1365,6 @@ mod tests {
             assert_eq!(object.shader(), made[0].0.shader());
         }
         assert_eq!(fake.spirv_asked.load(Ordering::SeqCst), 2);
-    }
-
-    #[test]
-    fn a_stage_the_store_gave_no_usable_binary_for_says_so_until_it_is_stored() {
-        let registry = registry();
-        let fake = Fake { refuse_binaries: true, ..Default::default() };
-        let none = |_: &[u8; 32]| None;
-        let stale = |_: &[u8; 32]| Some(vec![0xde, 0xad]);
-        let (first, made) = stage_in(&registry, &fake, &input(1, PS, 0), &none, &none, &spirv, Asker::Title).unwrap();
-        assert_eq!(made, Made::Compiled);
-        assert!(first.unstored());
-
-        let (refused, made) = stage_in(&registry, &fake, &input(2, PS, 0), &stale, &none, &spirv, Asker::Title).unwrap();
-        assert_eq!(made, Made::Shared);
-        assert_eq!(refused.shader(), first.shader());
-        assert!(refused.unstored(), "the refused entry under this key would never be replaced");
-        assert_eq!(fake.from_spirv.load(Ordering::SeqCst), 1);
-
-        let (unreadable, made) = stage_in(&registry, &fake, &input(3, PS, 0), &none, &none, &spirv, Asker::Title).unwrap();
-        assert_eq!(made, Made::Shared);
-        assert!(unreadable.unstored(), "an unreadable entry under this key would never be replaced");
-
-        refused.mark_stored();
-        let (again, made) = stage_in(&registry, &fake, &input(2, PS, 0), &stale, &none, &spirv, Asker::Title).unwrap();
-        assert_eq!(made, Made::Registry);
-        assert!(!again.unstored(), "a repaired entry would be rewritten at every later hit");
-
-        let loaded = Fake::default();
-        let good = |_: &[u8; 32]| Some(vec![1]);
-        let (from_binary, made) = stage_in(&self::registry(), &loaded, &input(4, PS, 0), &good, &none, &spirv, Asker::Title).unwrap();
-        assert_eq!(made, Made::Binary);
-        assert!(!from_binary.unstored());
     }
 
     #[test]

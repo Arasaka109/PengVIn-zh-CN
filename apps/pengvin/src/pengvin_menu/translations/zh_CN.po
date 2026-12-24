@@ -481,3 +481,6 @@ msgstr "将系统与设置详情写入 pengvin-menu.log。"
 
 msgid "YES"
 msgstr "是"
+
+msgid "Late-Frame Catch-Up"
+msgstr "迟到帧追赶"

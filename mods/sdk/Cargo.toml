@@ -21,10 +21,5 @@ anyhow.workspace = true
 clap.workspace = true
 object = { workspace = true, features = ["elf"] }
 
-[dev-dependencies]
-libloading = "0.8.9"
-pengvin-mod.workspace = true
-tempfile.workspace = true
-
 [lints]
 workspace = true

@@ -9,6 +9,7 @@ const SLACK: u64 = 128 * MIB;
 const REGROW: u64 = 32 * MIB;
 const CALM_ROOM: u64 = 512 * MIB;
 const CALM_FOR: Duration = Duration::from_secs(1);
+const NEED_FOR: Duration = Duration::from_secs(60);
 const LOOK_EVERY: Duration = Duration::from_millis(100);
 const LOOK_EVERY_SHORT: Duration = Duration::from_millis(25);
 const OUT_OF_MEMORY_EXIT: i32 = 4;
@@ -37,6 +38,7 @@ impl Reading {
 pub(crate) struct Stream {
     pub backed: u64,
     pub title_budget: u64,
+    pub needed: u64,
 }
 
 impl Machine {
@@ -77,11 +79,12 @@ pub(crate) struct Guard {
     target: Option<u64>,
     low_before: bool,
     calm_since: Option<Instant>,
+    need: Option<(u64, Instant)>,
 }
 
 impl Guard {
     pub(crate) fn new(machine: Machine) -> Self {
-        Self { machine, target: None, low_before: false, calm_since: None }
+        Self { machine, target: None, low_before: false, calm_since: None, need: None }
     }
 
     pub(crate) fn step(&mut self, now: Reading, stream: Option<Stream>, at: Instant) -> Step {
@@ -93,8 +96,13 @@ impl Guard {
         let Some(stream) = stream else {
             return Step::Hold(None);
         };
-        let most = self.machine.stream_budget(stream.title_budget);
-        let least = LEAST_STREAM.min(most);
+        if stream.needed != 0 {
+            self.need = Some((stream.needed, at));
+        }
+        self.need = self.need.filter(|&(_, asked)| at.duration_since(asked) < NEED_FOR);
+        let needed = self.need.map_or(0, |(bytes, _)| bytes);
+        let most = self.machine.stream_budget(stream.title_budget).max(needed);
+        let least = LEAST_STREAM.min(most).max(needed);
         let target = self.target.get_or_insert(most);
         let deficit = self.machine.deficit(now);
         if deficit > 0 {
@@ -109,6 +117,7 @@ impl Guard {
         } else {
             self.calm_since = None;
         }
+        *target = (*target).clamp(least, most);
         Step::Hold(Some(*target))
     }
 
@@ -128,7 +137,7 @@ pub(crate) fn machine() -> Option<Machine> {
     SHARED.get().map(|shared| shared.machine)
 }
 
-fn meminfo_mib(field: &str) -> u64 {
+pub(crate) fn meminfo_mib(field: &str) -> u64 {
     std::fs::read_to_string("/proc/meminfo")
         .unwrap_or_default()
         .lines()
@@ -149,7 +158,7 @@ fn shares_ram(gpus: &[pengvin_core::gpu::Gpu], wanted: Option<pengvin_gpu::setti
         })
 }
 
-pub(crate) fn title_room_mib(gpus: &[pengvin_core::gpu::Gpu], wanted: Option<pengvin_gpu::settings::Card>, available_mib: u64) -> u64 {
+pub(crate) fn step_room_mib(gpus: &[pengvin_core::gpu::Gpu], wanted: Option<pengvin_gpu::settings::Card>, available_mib: u64) -> u64 {
     if shares_ram(gpus, wanted) { meminfo_mib("MemTotal") } else { available_mib }
 }
 

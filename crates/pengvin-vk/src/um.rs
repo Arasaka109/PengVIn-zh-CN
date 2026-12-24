@@ -1178,14 +1178,10 @@ impl Um {
     }
 }
 
-pub fn require() {
-    let failed = match loaded() {
-        Err(why) => Some(refusal(Err(why), Ok(()))),
-        Ok(um) => crate::console_side::ready().err().map(|why| refusal(Ok(um.ctx.device_name.as_str()), Err(&why))),
-    };
-    if let Some(why) = failed {
-        tracing::error!("{why}");
-        std::process::exit(1);
+pub fn require() -> Result<(), String> {
+    match loaded() {
+        Err(why) => Err(refusal(Err(why), Ok(()))),
+        Ok(um) => crate::console_side::ready().map_err(|why| refusal(Ok(um.ctx.device_name.as_str()), Err(&why))),
     }
 }
 
@@ -1207,6 +1203,7 @@ pub fn pool(bytes: u64, combined: bool, paged: bool, origin: Origin) -> Option<(
 
 fn pool_leaving(bytes: u64, combined: bool, paged: bool, spare: u64, origin: Origin) -> Option<(u32, usize)> {
     let um = get()?;
+    let _waiting = pengvin_linux::title_wait::begin(|| [0; 4]);
     let paged = paged || !um.provider.shows_device_memory || um.door.ordered_moves();
     let unpooled = &UNPOOLED[origin_index(origin)][usize::from(combined)];
     if paged {
@@ -2037,18 +2034,43 @@ pub fn pager_memory(bytes: usize, request: PagerRequest) -> Option<(u64, usize)>
     um.mapped_memory(bytes as u64, um.vram?, crate::footprint::Site::PagerSlab)
 }
 
-/// Device-local, exportable, mapped memory from the host-visible card type (resizable BAR): `(VkDeviceMemory, CPU address)`.
-/// None without room or where the driver shows no memory of ours at title addresses.
-pub fn card_memory_for_keep_cpu(bytes: usize, site: crate::footprint::Site) -> Option<(u64, usize)> {
+pub struct KeepCpuMemory {
+    pub memory: u64,
+    pub cpu: usize,
+    kind: u32,
+}
+
+impl KeepCpuMemory {
+    pub fn buffer(&self, bytes: u64, usage: u32) -> Option<u64> {
+        buffer_over(self.memory, self.kind, bytes, usage)
+    }
+}
+
+pub fn memory_for_keep_cpu(bytes: usize, site: crate::footprint::Site) -> Option<KeepCpuMemory> {
     let um = get().filter(|um| um.provider.shows_device_memory)?;
-    um.card_memory(bytes as u64, Origin::Ours, site)
+    let bytes = bytes as u64;
+    let made = |kind: u32| {
+        let (memory, cpu) = um.memory_of(bytes, kind, site)?;
+        Some(KeepCpuMemory { memory, cpu, kind })
+    };
+    let window = || {
+        let kind = um.ctx.find_memory_type(u32::MAX, DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT, 0)?;
+        um.ctx.device_local_fits(kind, bytes).then_some(kind)
+    };
+    um.vram
+        .filter(|_| um.card_room(bytes, 0, Origin::Ours))
+        .or_else(window)
+        .and_then(made)
+        .or_else(|| made(um.ram?))
 }
 
 /// A `VkBuffer` over the first `bytes` of `memory`, exported as opaque fd and bound at offset 0; destroy it before the memory is freed.
 pub fn keep_cpu_buffer(memory: u64, bytes: u64, usage: u32) -> Option<u64> {
+    buffer_over(memory, get()?.vram?, bytes, usage)
+}
+
+fn buffer_over(memory: u64, kind: u32, bytes: u64, usage: u32) -> Option<u64> {
     use crate::vk::ffi::*;
-    let um = get()?;
-    let kind = um.vram?;
     let ctx = crate::vk::VkContext::global().ok()?;
     let external = VkExternalMemoryBufferCreateInfo {
         sType: VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,

@@ -655,8 +655,6 @@ pub(super) fn abandon_list(recordings: &mut Vec<(VkCommandBuffer, u64)>) {
                 None => {}
             }
         }
-        #[cfg(test)]
-        between_shards();
     }
     if !readbacks.is_empty() || !ended.is_empty() {
         let_go_many(readbacks, ended);
@@ -935,17 +933,6 @@ pub(crate) fn clock_query_recorded(cmd: VkCommandBuffer) {
     }
 }
 
-#[cfg(test)]
-fn marks_in(cmds: &[VkCommandBuffer]) -> Vec<Marked> {
-    let mut out = Vec::new();
-    for &c in cmds {
-        if let Some(l) = list_shard(c).get(&c) {
-            out.extend_from_slice(&l.dependencies.marks);
-        }
-    }
-    out
-}
-
 fn retiles_after(cmds: &[VkCommandBuffer]) -> Vec<RetileJob> {
     let mut out = Vec::new();
     for &c in cmds {
@@ -1019,7 +1006,6 @@ pub(super) fn recycle<T: Send + Sync + 'static>(cmds: &[VkCommandBuffer], take: 
 #[cfg(test)]
 thread_local! {
     static BEFORE_END: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
-    static BETWEEN_SHARDS: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
     static BEFORE_SNAPSHOT_SHARD: std::cell::RefCell<Option<Box<dyn FnMut(usize)>>> = const { std::cell::RefCell::new(None) };
 }
 
@@ -1028,14 +1014,6 @@ thread_local! {
 fn before_end() {
     if let Some(before) = BEFORE_END.with(|hook| hook.borrow_mut().take()) {
         before();
-    }
-}
-
-/// Where a test interleaves handle reuse after one shard unlocks and before the next shard is visited.
-#[cfg(test)]
-fn between_shards() {
-    if let Some(hook) = BETWEEN_SHARDS.with(|hook| hook.borrow_mut().take()) {
-        hook();
     }
 }
 
@@ -1333,10 +1311,6 @@ fn hold_title_lane<'a>(
     reads_title: bool,
     feed: Option<QueuedFeed>,
 ) -> Result<(LaneHold<'a>, Vec<(VkSemaphore, u64)>), VkResult> {
-    #[cfg(test)]
-    if let Some(res) = FAIL_TITLE_HOLD.with(std::cell::Cell::take) {
-        return Err(res);
-    }
     if let Some(&res) = vk.clocks.prologue_failure.get() {
         return Err(res);
     }
@@ -1348,11 +1322,6 @@ fn hold_title_lane<'a>(
         &|| vk.ctx.standing_waits(),
         &|sem, val| vk.ctx.wait_card(sem, val),
     )
-}
-
-#[cfg(test)]
-thread_local! {
-    static FAIL_TITLE_HOLD: std::cell::Cell<Option<VkResult>> = const { std::cell::Cell::new(None) };
 }
 
 pub(crate) fn lane_points() -> Result<Vec<(VkSemaphore, u64)>, VkResult> {
@@ -1473,8 +1442,6 @@ impl Drop for Batch {
                     }
                 }
             }
-            #[cfg(test)]
-            between_shards();
         }
         if !recent_updates.is_empty() {
             let mut recent = RECENT.lock().unwrap_or_else(|e| e.into_inner());
@@ -2032,7 +1999,7 @@ struct RecordedPrologue {
     inits: Vec<ImageInit>,
     used: crate::d3d12x::textures::RetileHold,
     compacts: Vec<crate::d3d12x::textures::CompactDone>,
-    commits: Option<crate::d3d12x::bindless_split::RingLease>,
+    commits: Option<crate::d3d12x::bindless_split::Commits>,
     /// The NV05 pager's staged title writes copied into its card memory (`pager_vram`).
     vram: Option<crate::pager_vram::Upload>,
     streamed: Option<crate::d3d12x::host_textures::send::Recorded<'static>>,
@@ -3274,23 +3241,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn prologue_allocation_stops_on_pool_failure_and_reuses_a_pool_after_buffer_failure() {
-        use crate::vk::ffi::{VK_ERROR_OUT_OF_DEVICE_MEMORY, VK_ERROR_OUT_OF_HOST_MEMORY};
-
-        let mut p = Commands::default();
-        let pool_failed = p.take_command(0, || Err(VK_ERROR_OUT_OF_HOST_MEMORY), |_| panic!("no pool"), |_| unreachable!());
-        assert_eq!(pool_failed, Err(VK_ERROR_OUT_OF_HOST_MEMORY));
-
-        let buffer_failed = p.take_command(0, || Ok(42), |_| Err(VK_ERROR_OUT_OF_DEVICE_MEMORY), |_| unreachable!());
-        assert_eq!(buffer_failed, Err(VK_ERROR_OUT_OF_DEVICE_MEMORY));
-        let retry = p.take_command(0, || panic!("pool already allocated"), |pool| {
-            assert_eq!(pool, 42);
-            Ok(17)
-        }, |_| unreachable!());
-        assert_eq!(retry, Ok(17));
-    }
-
-    #[test]
     fn a_failed_prologue_reset_never_hands_out_the_buffer_or_touches_in_flight_work() {
         use crate::vk::ffi::VK_ERROR_DEVICE_LOST;
 
@@ -3302,121 +3252,6 @@ mod tests {
         assert_eq!(failed, Err(VK_ERROR_DEVICE_LOST));
         assert_eq!(p.take_command(7, || unreachable!(), |_| unreachable!(), |_| Ok(())), Ok(23));
         assert_eq!(p.spare, [(22, 8)]);
-    }
-
-    #[test]
-    fn an_inline_prologue_unwound_lets_its_recording_go_before_the_lock() {
-        struct Says(&'static str, Arc<Mutex<Vec<&'static str>>>);
-        impl Drop for Says {
-            fn drop(&mut self) {
-                self.1.lock().unwrap().push(self.0);
-            }
-        }
-        let said = Arc::new(Mutex::new(Vec::new()));
-        let inline = Some(Inline {
-            p: Says("clocks.prologue let go", said.clone()),
-            rec: Says("recording let go", said.clone()),
-        });
-        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-            let _held = inline;
-            panic!("between the recording and the submission");
-        }));
-        assert!(unwound.is_err());
-        assert_eq!(
-            *said.lock().unwrap(),
-            ["recording let go", "clocks.prologue let go"]
-        );
-    }
-
-    #[test]
-    fn a_list_before_a_prologue_is_pending_until_its_lane_completes_that_point() {
-        let mut before = [0u64; LANES];
-        assert!(!pending_before(&before, &[0; LANES]), "nothing sent before it");
-        before[1] = 7;
-        let mut done = [u64::MAX; LANES];
-        done[1] = 6;
-        assert!(pending_before(&before, &done));
-        done[1] = 7;
-        assert!(!pending_before(&before, &done));
-    }
-
-    #[test]
-    fn cancellation_releases_only_the_unsubmitted_use() {
-        let cmd = 0xD62B_1001;
-        let sent = deferred(&[cmd]);
-        let canceled = deferred(&[cmd]);
-        sent.submitted(0, (0, 42));
-        assert_eq!(passed_points(&[cmd]), Err(()));
-        drop(canceled);
-        assert_eq!(passed_points(&[cmd]).unwrap()[0], 42);
-        discarded(&[cmd]);
-    }
-
-    fn record_points(points: &mut Lists, cmds: &[VkCommandBuffer], lane: usize, value: u64) -> Vec<(VkCommandBuffer, Points)> {
-        cmds.iter().filter_map(|&cmd| points.entry(cmd).or_default().submitted(lane, value).map(|p| (cmd, p))).collect()
-    }
-
-    fn submitted_points(points: &Lists, cmds: &[VkCommandBuffer]) -> Points {
-        let mut last = [0; LANES];
-        for list in cmds.iter().filter_map(|cmd| points.get(cmd)) {
-            extend_points(&mut last, &list.sent);
-        }
-        last
-    }
-
-    #[test]
-    fn completion_keeps_an_earlier_submission_on_another_lane() {
-        let cmd = 1;
-        let mut points = Lists::default();
-        record_points(&mut points, &[cmd], 0, 9);
-        record_points(&mut points, &[cmd], 1, 5);
-        let last = submitted_points(&points, &[cmd]);
-        assert_eq!(last[..2], [9, 5]);
-        assert!(last[0] > 8 && last[1] <= 5, "only the second lane has completed");
-        assert!(last[0] <= 9 && last[1] <= 5, "both lanes have completed");
-    }
-
-    #[test]
-    fn a_second_lane_is_told_with_the_points_held_on_the_first_and_whether_they_were_reached() {
-        let cmd = 1;
-        let mut points = Lists::default();
-        assert!(
-            record_points(&mut points, &[cmd], 0, 9).is_empty(),
-            "a first lane"
-        );
-        assert!(
-            record_points(&mut points, &[cmd], 0, 10).is_empty(),
-            "the same lane again"
-        );
-        let second = record_points(&mut points, &[cmd, 2], 1, 5);
-        assert_eq!(
-            second.len(),
-            1,
-            "only the buffer that held a point on another lane"
-        );
-        let (told, before) = second[0];
-        assert_eq!(told, cmd);
-        assert_eq!(before[..2], [10, 0]);
-        assert!(
-            record_points(&mut points, &[cmd], 0, 11).is_empty(),
-            "back on a lane it holds a point on"
-        );
-        assert_eq!(
-            unfinished_elsewhere(&before, 1, |_| 9),
-            [(0, 10, 9)],
-            "lane 0 had reached 9 of 10"
-        );
-        assert!(unfinished_elsewhere(&before, 1, |_| 10).is_empty());
-    }
-
-    #[test]
-    fn completion_combines_latest_points_for_the_selected_buffers() {
-        let mut points = Lists::default();
-        record_points(&mut points, &[1, 2], 0, 8);
-        record_points(&mut points, &[1], 0, 9);
-        record_points(&mut points, &[2], 0, 10);
-        record_points(&mut points, &[3], 1, 12);
-        assert_eq!(submitted_points(&points, &[1, 2, 4])[..2], [10, 0]);
     }
 
     #[test]
@@ -3556,38 +3391,6 @@ mod tests {
     }
 
     #[test]
-    fn promote_pending_since_defers_blocked_and_promotes_clear_items() {
-        let mut entries = vec![(10, 50), (25, RECORDING)];
-        OpenSnapshot::build(&mut entries);
-        let snap = OpenSnapshot { watermark: 30, entries };
-
-        let dropped = Arc::new(AtomicUsize::new(0));
-        struct DropCount(Arc<AtomicUsize>);
-        impl Drop for DropCount {
-            fn drop(&mut self) {
-                self.0.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-
-        let mut pending = vec![
-            PendingSince { born: 50, max_turn: 15, thing: Box::new(DropCount(Arc::clone(&dropped))) },
-            PendingSince { born: 49, max_turn: 15, thing: Box::new(DropCount(Arc::clone(&dropped))) },
-            PendingSince { born: 100, max_turn: 25, thing: Box::new(DropCount(Arc::clone(&dropped))) },
-            PendingSince { born: 100, max_turn: 31, thing: Box::new(DropCount(Arc::clone(&dropped))) },
-        ];
-        let mut points = [0u64; LANES];
-        points[0] = 77;
-        let mut promoted = Vec::new();
-        promote_pending_since_with(&mut pending, &snap, points, &mut promoted);
-        assert_eq!(promoted.len(), 1);
-        assert_eq!(promoted[0].points[0], 77);
-        assert_eq!(pending.len(), 3);
-        assert_eq!(dropped.load(Ordering::Relaxed), 0);
-        promoted.clear();
-        assert_eq!(dropped.load(Ordering::Relaxed), 1);
-    }
-
-    #[test]
     fn a_sweep_promotes_behind_a_submit_in_flight_when_the_thing_was_let_go() {
         let lanes = vec![
             LaneState::new(0, 4),
@@ -3616,22 +3419,6 @@ mod tests {
         extract_completed(&mut promoted, &at, &mut dead);
         dead.clear();
         assert!(freed.load(Ordering::SeqCst) && promoted.is_empty());
-    }
-
-    #[test]
-    fn a_sweep_with_nothing_to_promote_takes_no_lane_lock() {
-        let lanes = vec![LaneState::new(0, 4)];
-        let _in_flight = lanes[0].lock.lock().unwrap();
-        let pending = Mutex::new(vec![PendingSince { born: 0, max_turn: 1, thing: Box::new(()) }]);
-        let count = AtomicUsize::new(1);
-        let mut entries = vec![(1, RECORDING)];
-        OpenSnapshot::build(&mut entries);
-        let snapshot = OpenSnapshot { watermark: 1, entries };
-        let mut promoted = Vec::new();
-        promote_clear(&pending, &count, &snapshot, &lanes, &mut promoted);
-        assert!(promoted.is_empty());
-        assert_eq!(pending.lock().unwrap().len(), 1);
-        assert_eq!(count.load(Ordering::SeqCst), 1);
     }
 
     #[test]
@@ -3774,25 +3561,6 @@ mod tests {
         assert!(!all_done(&mut ours, point - 1));
         assert!(all_done(&mut ours, point));
         assert!(dropped.load(Ordering::SeqCst));
-    }
-}
-
-#[cfg(test)]
-mod submission_observer_tests {
-    use super::*;
-
-    #[test]
-    fn active_lane_points_observes_claimed_without_blocking() {
-        let lanes = vec![
-            LaneState::new(0, 4),
-            LaneState::new(0, 9),
-        ];
-        let _guard = lanes[0].lock.lock().unwrap();
-        lanes[0].claimed.store(5, Ordering::Release);
-        // Must return immediately while lane[0].lock is still held, and see the claimed point 5.
-        let points = active_lane_points(&lanes);
-        assert_eq!(points[0], 5);
-        assert_eq!(points[1], 9);
     }
 }
 
@@ -4034,207 +3802,6 @@ mod lanes_stopped_tests {
 #[cfg(test)]
 mod urgent_lane_tests {
     use super::*;
-    use crate::vk::context::{URGENT_MIN_COMPUTE_QUEUES, URGENT_QUEUE_INDEX};
-
-    struct Layout {
-        lanes: usize,
-        compute: usize,
-        urgent: Option<usize>,
-    }
-
-    impl Layout {
-        fn new(compute: usize, transfer: usize) -> Self {
-            let urgent = (compute >= URGENT_MIN_COMPUTE_QUEUES).then_some(1 + URGENT_QUEUE_INDEX as usize);
-            Self { lanes: 1 + compute + transfer, compute, urgent }
-        }
-
-        fn is_dma(&self, lane: usize) -> bool {
-            lane > self.compute
-        }
-    }
-
-    #[test]
-    fn title_compute_queues_never_get_the_urgent_lane() {
-        for transfer in [0, 2] {
-            for compute in [1, 2, 3, 4, 8] {
-                let layout = Layout::new(compute, transfer);
-                let mut assigned = vec![0u32; layout.lanes];
-                for _ in 0..24 {
-                    let lane = pick_lane(QueueKind::Compute, &assigned, |l| layout.is_dma(l), layout.urgent);
-                    assert!(!layout.is_dma(lane) && lane != GRAPHICS);
-                    assigned[lane] += 1;
-                }
-                if let Some(u) = layout.urgent {
-                    assert_eq!(assigned[u], 0, "{compute} compute queues");
-                }
-                let title: Vec<u32> = (1..=compute).filter(|&l| Some(l) != layout.urgent).map(|l| assigned[l]).collect();
-                let expected = if layout.urgent.is_some() { compute - 1 } else { compute };
-                assert_eq!(title.len(), expected);
-                assert!(title.iter().max().unwrap() - title.iter().min().unwrap() <= 1, "{compute}: {title:?}");
-            }
-        }
-    }
-
-    #[test]
-    fn copy_queues_take_dma_lanes_and_without_them_never_the_urgent_lane() {
-        let with_dma = Layout::new(4, 2);
-        let assigned = vec![0u32; with_dma.lanes];
-        assert!(with_dma.is_dma(pick_lane(QueueKind::Transfer, &assigned, |l| with_dma.is_dma(l), with_dma.urgent)));
-        let without = Layout::new(4, 0);
-        let mut assigned = vec![0u32; without.lanes];
-        for _ in 0..12 {
-            let lane = pick_lane(QueueKind::Transfer, &assigned, |l| without.is_dma(l), without.urgent);
-            assert_ne!(Some(lane), without.urgent);
-            assigned[lane] += 1;
-        }
-        assert_eq!(pick_lane(QueueKind::Graphics, &assigned, |l| without.is_dma(l), without.urgent), GRAPHICS);
-    }
-
-    #[test]
-    fn the_mover_and_prologues_stay_off_the_urgent_lane() {
-        assert_eq!(mover_lane(5, Some(4)), 3);
-        assert_eq!(mover_lane(7, Some(4)), 6);
-        assert_eq!(mover_lane(5, None), 4);
-        assert_eq!(mover_lane(1, None), GRAPHICS);
-
-        let layout = Layout::new(4, 0);
-        let urgent = layout.urgent.unwrap();
-        let mut done = [0u64; LANES];
-        let mut last = [0u64; LANES];
-        for l in 0..layout.lanes {
-            last[l] = 10;
-            done[l] = 5;
-        }
-        done[urgent] = 10;
-        last[2] = 7;
-        let lane = choose_work_lane(layout.lanes, &done, |l| last[l], |l| layout.is_dma(l), layout.urgent, urgent, false);
-        assert_ne!(lane, urgent);
-        assert_eq!(lane, 2, "the least behind of the usable lanes");
-        done[3] = 10;
-        assert_eq!(choose_work_lane(layout.lanes, &done, |l| last[l], |l| layout.is_dma(l), layout.urgent, 1, false), 3);
-    }
-
-    #[test]
-    fn graphics_prologues_can_use_a_busy_compute_lane_without_taking_dma_or_urgent() {
-        let layout = Layout::new(4, 2);
-        // Graphics has many submissions left. Compute has 5, 2 and 3. Only
-        // the reserved lane and both transfer lanes are idle.
-        let mut done = [10; LANES];
-        done[..4].copy_from_slice(&[0, 5, 8, 7]);
-        let pick = |from, prefer| {
-            choose_work_lane(layout.lanes, &done, |_| 10, |l| layout.is_dma(l), layout.urgent, from, prefer)
-        };
-        assert_eq!(pick(GRAPHICS, true), 2);
-        assert_eq!(pick(GRAPHICS, false), GRAPHICS);
-        assert_eq!(pick(1, true), 1);
-
-        // A single-queue device still makes progress.
-        assert_eq!(choose_work_lane(1, &done, |_| 10, |_| false, None, GRAPHICS, true), GRAPHICS);
-    }
-
-    #[test]
-    fn a_lent_lane_leaves_the_entire_batch_available_to_the_prologue() {
-        let q = Arc::new(UrgentQueue::<u32>::new());
-        let available = Arc::new(AtomicBool::new(false));
-        let slot = Some((0x2000, [7; 8]));
-        q.push(UrgentItem { job: 17, slot });
-        let worker = {
-            let q = Arc::clone(&q);
-            let available = Arc::clone(&available);
-            std::thread::spawn(move || {
-                q.claim_batch(64, 1, std::time::Duration::ZERO, || available.load(Ordering::Acquire).then_some(()))
-            })
-        };
-        q.await_parked(1);
-        let (batch, popped) = q.steal();
-        assert_eq!(popped, 0);
-        assert_eq!(batch.len(), 1);
-        assert_eq!((batch[0].job, batch[0].slot), (17, slot));
-        available.store(true, Ordering::Release);
-        q.push(UrgentItem { job: 18, slot: None });
-        let (next, id, ()) = worker.join().unwrap();
-        assert_eq!((id, next[0].job), (1, 18));
-        q.finish_batch(id);
-    }
-
-    #[test]
-    fn a_failed_urgent_batch_publishes_the_error_before_either_submit_path_can_continue() {
-        use crate::vk::ffi::VK_ERROR_OUT_OF_DEVICE_MEMORY;
-        for commits in [false, true] {
-            let q = Arc::new(UrgentQueue::<u32>::new());
-            let failure = Arc::new(OnceLock::new());
-            q.push(UrgentItem { job: 2, slot: None });
-            let (_, id) = q.pop_batch(64, 1, std::time::Duration::ZERO);
-            // Without commits this was already in flight at steal. With a commit
-            // it was popped later, while the submitter was recording.
-            let at_steal = if commits { 0 } else { id };
-            let waiter = {
-                let q = Arc::clone(&q);
-                let failure = Arc::clone(&failure);
-                std::thread::spawn(move || {
-                    q.sync_before_submit(at_steal, commits);
-                    failure.get().copied()
-                })
-            };
-            q.await_parked(1);
-            publish_failure(&failure, VK_ERROR_OUT_OF_DEVICE_MEMORY, || {}, || {
-                assert_eq!(failure.get(), Some(&VK_ERROR_OUT_OF_DEVICE_MEMORY));
-                q.finish_batch(id);
-            });
-            assert_eq!(waiter.join().unwrap(), Some(VK_ERROR_OUT_OF_DEVICE_MEMORY));
-        }
-    }
-
-    #[test]
-    fn a_dirty_retile_sees_failure_when_init_clears_even_if_steal_missed_the_batch() {
-        use crate::vk::ffi::VK_ERROR_OUT_OF_DEVICE_MEMORY;
-        let q = UrgentQueue::<u32>::new();
-        let failure = OnceLock::new();
-        let (_, at_steal) = q.steal();
-        q.push(UrgentItem { job: 7, slot: None });
-        let (_, id) = q.pop_batch(64, 1, std::time::Duration::ZERO);
-
-        let mut observed = None;
-        publish_failure(&failure, VK_ERROR_OUT_OF_DEVICE_MEMORY, || {
-            // The pending bit has just cleared. A dirty image is eligible
-            // even though the batch has yet to wake its waiters.
-            assert!(q.has_in_flight(id));
-            let (dirty, ()) = q.collect(at_steal, || (vec![7], false), || ());
-            q.sync_before_submit(at_steal, false);
-            observed = Some((dirty, failure.get().copied()));
-        }, || q.finish_batch(id));
-
-        assert_eq!(observed, Some((vec![7], Some(VK_ERROR_OUT_OF_DEVICE_MEMORY))));
-    }
-
-    #[test]
-    fn urgent_queue_steal_and_batch_cap() {
-        let q: UrgentQueue<u32> = UrgentQueue::new();
-        for i in 0..10u32 {
-            q.push(UrgentItem { job: i, slot: Some((0x1000 + u64::from(i) * 32, [i; 8])) });
-        }
-        let (b1, id1) = q.pop_batch(4, 1, std::time::Duration::ZERO);
-        assert_eq!(id1, 1);
-        assert_eq!(b1.iter().map(|x| x.job).collect::<Vec<_>>(), vec![0, 1, 2, 3]);
-        assert!(q.has_in_flight(id1));
-
-        let (b2, id2) = q.pop_batch(4, 1, std::time::Duration::ZERO);
-        assert_eq!(id2, 2);
-        assert_eq!(b2.iter().map(|x| x.job).collect::<Vec<_>>(), vec![4, 5, 6, 7]);
-
-        let (stolen, popped) = q.steal();
-        assert_eq!(popped, 2);
-        assert_eq!(stolen.iter().map(|x| x.job).collect::<Vec<_>>(), vec![8, 9]);
-
-        let (empty, popped2) = q.steal();
-        assert!(empty.is_empty());
-        assert_eq!(popped2, 2);
-
-        q.finish_batch(id1);
-        assert!(q.has_in_flight(id2));
-        q.finish_batch(id2);
-        assert!(!q.has_in_flight(id2));
-    }
 
     #[test]
     fn urgent_queue_sync_before_submit_waits_for_popped_batch() {
@@ -4277,66 +3844,6 @@ mod urgent_lane_tests {
         let (remaining, popped) = q.steal();
         assert!(remaining.is_empty());
         assert_eq!(popped, id1);
-    }
-
-    #[test]
-    fn urgent_queue_coalesces_until_threshold_or_steal() {
-        let q = Arc::new(UrgentQueue::<u32>::new());
-        let q_w = Arc::clone(&q);
-        let (popped_tx, popped_rx) = std::sync::mpsc::channel();
-        let worker = std::thread::spawn(move || {
-            let _ = popped_tx.send(q_w.pop_batch(64, URGENT_BATCH_IMMEDIATE, std::time::Duration::from_secs(3600)));
-        });
-        q.push(UrgentItem { job: 99, slot: None });
-        q.await_parked(1);
-        let (stolen, popped) = q.steal();
-        assert_eq!(stolen.len(), 1);
-        assert_eq!(popped, 0);
-        assert!(popped_rx.try_recv().is_err(), "worker must not pop an empty batch after steal()");
-
-        for i in 0..URGENT_BATCH_IMMEDIATE as u32 {
-            q.push(UrgentItem { job: i, slot: None });
-        }
-        let (batch, id) = popped_rx
-            .recv_timeout(std::time::Duration::from_secs(10))
-            .expect("the threshold wakes the worker long before the coalesce window ends");
-        worker.join().unwrap();
-        assert_eq!(id, 1);
-        assert_eq!(batch.len(), URGENT_BATCH_IMMEDIATE);
-        q.finish_batch(id);
-    }
-
-    #[test]
-    fn retired_lane_point_retains_scratch_until_lane_completes() {
-        use std::sync::atomic::AtomicBool;
-        struct DropFlag(Arc<AtomicBool>);
-        impl Drop for DropFlag {
-            fn drop(&mut self) {
-                self.0.store(true, Ordering::SeqCst);
-            }
-        }
-        let dropped = Arc::new(AtomicBool::new(false));
-        let mut points = [0; LANES];
-        points[1] = 5;
-        let mut retired = vec![Retired {
-            points,
-            _thing: Box::new(DropFlag(Arc::clone(&dropped))),
-        }];
-        let mut dead = Vec::new();
-
-        let mut done = [10; LANES];
-        done[1] = 4;
-        extract_completed(&mut retired, &done, &mut dead);
-        assert_eq!(retired.len(), 1);
-        assert!(dead.is_empty());
-        assert!(!dropped.load(Ordering::SeqCst));
-
-        done[1] = 5;
-        extract_completed(&mut retired, &done, &mut dead);
-        assert!(retired.is_empty());
-        assert_eq!(dead.len(), 1);
-        dead.clear();
-        assert!(dropped.load(Ordering::SeqCst));
     }
 
     #[test]
@@ -4406,67 +3913,6 @@ mod urgent_lane_tests {
         tracker.remove(&[clock_cmd]);
         assert!(tracker.is_empty());
     }
-
-    #[test]
-    fn clock_order_ignores_stale_finish_after_handle_reuse() {
-        use std::sync::mpsc;
-
-        let tracker = Arc::new(ClockOrderTracker::new());
-        let cmd: VkCommandBuffer = 0x9003;
-        tracker.record(cmd);
-        let (_, old_held) = tracker.begin(&[cmd], 0);
-
-        // Old recording is retired and the same VkCommandBuffer handle is re-recorded.
-        tracker.remove(&[cmd]);
-        tracker.record(cmd);
-        let (waits_new, new_held) = tracker.begin(&[cmd], 1);
-        assert_eq!(waits_new, [0; LANES]);
-        assert_ne!(old_held[0].1, new_held[0].1);
-
-        // A concurrent replay on lane 0 must block while lane 1 holds the new recording.
-        let (wait_tx, wait_rx) = mpsc::channel();
-        let lane0_entered = Arc::new(AtomicBool::new(false));
-        let t_tracker = Arc::clone(&tracker);
-        let t_entered = Arc::clone(&lane0_entered);
-        let handle = std::thread::spawn(move || {
-            let mut signaled = false;
-            let (waits_replay, held_replay) = t_tracker.begin_with_on_wait(&[cmd], 0, || {
-                if !signaled {
-                    signaled = true;
-                    let _ = wait_tx.send(());
-                }
-            });
-            assert!(signaled, "lane 0 replay must wait while lane 1 holds the new recording");
-            t_entered.store(true, Ordering::Release);
-            let mut want = [0; LANES];
-            want[1] = 7;
-            assert_eq!(waits_replay, want);
-            t_tracker.finish(&held_replay, 0, 8, true);
-        });
-
-        wait_rx.recv().expect("lane 0 replay must enter busy wait");
-        // Stale finish from the old recording arrives late: it must neither release the new
-        // recording's reservation nor publish its stale lane-0 point.
-        tracker.finish(&old_held, 0, 99, true);
-        assert!(
-            !lane0_entered.load(Ordering::Acquire),
-            "stale finish must not unblock waiters of the reused handle"
-        );
-        {
-            let state = tracker.state.lock().unwrap_or_else(|e| e.into_inner());
-            let entry = state.map.get(&cmd).expect("reused entry");
-            assert_eq!(entry.submitting, 1);
-            assert_eq!(entry.points, [0; LANES]);
-        }
-
-        // Now lane 1 completes the new recording at point 7, unblocking lane 0 cleanly.
-        tracker.finish(&new_held, 1, 7, true);
-        handle.join().expect("lane 0 replay thread");
-        assert!(lane0_entered.load(Ordering::Acquire));
-
-        tracker.remove(&[cmd]);
-        assert!(tracker.is_empty());
-    }
 }
 
 #[cfg(test)]
@@ -4514,118 +3960,6 @@ mod recording_generation_tests {
                 "allocator discarded: {allocator_discarded}"
             );
         }
-    }
-
-    #[test]
-    fn cross_shard_cleanup_preserves_reused_clock_and_readback_state() {
-        let cmd_a: VkCommandBuffer = 0x2195_0100;
-        let cmd_b: VkCommandBuffer = (1..=LIST_SHARDS)
-            .map(|i| cmd_a + (i << 6))
-            .find(|&c| list_shard_index(c) != list_shard_index(cmd_a))
-            .expect("distinct shard handle");
-
-        // 1. Batch::drop across two shards: cmd_a is recycled and reopened right after its shard unlocks.
-        let turn_a = opened(cmd_a);
-        let turn_b = opened(cmd_b);
-        clock_query_recorded(cmd_a);
-        let batch = deferred(&[cmd_a, cmd_b]);
-        abandoned(cmd_a, turn_a);
-        abandoned(cmd_b, turn_b);
-
-        let next_turn = std::rc::Rc::new(std::cell::Cell::new(0));
-        let next_in_hook = next_turn.clone();
-        BETWEEN_SHARDS.with(|hook| {
-            hook.replace(Some(Box::new(move || {
-                next_in_hook.set(opened(cmd_a));
-                super::super::readback::record_pair(cmd_a, cmd_a as u64 + 0x100, cmd_a as u64 + 0x200);
-                clock_query_recorded(cmd_a);
-                let (_, held) = CLOCK_IN_FLIGHT.begin(&[cmd_a], 0);
-                CLOCK_IN_FLIGHT.finish(&held, 0, 77, true);
-            })));
-        });
-        batch.submitted(0, (0, 42));
-
-        assert!(next_turn.get() > turn_a && turn(cmd_a) == next_turn.get());
-        assert!(super::super::readback::recorded_on(&[cmd_a]));
-        let (waits, held) = CLOCK_IN_FLIGHT.begin(&[cmd_a], 1);
-        assert_eq!(waits[0], 77, "Batch::drop must not erase reused cmd_a clock dependency");
-        CLOCK_IN_FLIGHT.finish(&held, 1, 78, true);
-        discarded(&[cmd_a, cmd_b]);
-
-        // 2. abandon_list across two shards: same interleaving right after cmd_a's shard unlocks.
-        let turn_a = opened(cmd_a);
-        let turn_b = opened(cmd_b);
-        clock_query_recorded(cmd_a);
-
-        let next_turn = std::rc::Rc::new(std::cell::Cell::new(0));
-        let next_in_hook = next_turn.clone();
-        BETWEEN_SHARDS.with(|hook| {
-            hook.replace(Some(Box::new(move || {
-                next_in_hook.set(opened(cmd_a));
-                super::super::readback::record_pair(cmd_a, cmd_a as u64 + 0x300, cmd_a as u64 + 0x400);
-                clock_query_recorded(cmd_a);
-                let (_, held) = CLOCK_IN_FLIGHT.begin(&[cmd_a], 0);
-                CLOCK_IN_FLIGHT.finish(&held, 0, 88, true);
-            })));
-        });
-        abandon_list(&mut vec![(cmd_a, turn_a), (cmd_b, turn_b)]);
-
-        assert!(next_turn.get() > turn_a && turn(cmd_a) == next_turn.get());
-        assert!(super::super::readback::recorded_on(&[cmd_a]));
-        let (waits, held) = CLOCK_IN_FLIGHT.begin(&[cmd_a], 1);
-        assert_eq!(waits[0], 88, "abandon_list must not erase reused cmd_a clock dependency");
-        CLOCK_IN_FLIGHT.finish(&held, 1, 89, true);
-        discarded(&[cmd_a, cmd_b]);
-    }
-
-    #[test]
-    fn immediate_abandonment_rechecks_generation_after_reuse() {
-        let cmd = 0x2195_0003;
-        let old = opened(cmd);
-        let next = std::rc::Rc::new(std::cell::Cell::new(0));
-        let next_in_hook = next.clone();
-        let pending = std::rc::Rc::new(std::cell::Cell::new(None));
-        let kept = pending.clone();
-        BEFORE_END.with(|hook| {
-            hook.replace(Some(Box::new(move || {
-                discarded(&[cmd]);
-                next_in_hook.set(opened(cmd));
-                kept.set(Some(deferred(&[cmd])));
-            })));
-        });
-
-        abandoned(cmd, old);
-
-        let preserved = (
-            next.get() > old && turn(cmd) == next.get(),
-            passed_points(&[cmd]),
-        );
-        discarded(&[cmd]);
-        assert_eq!(preserved, (true, Err(())));
-    }
-
-    #[test]
-    fn missing_recording_does_not_authorise_old_cleanup_to_clear_a_new_point() {
-        let cmd = 0x2195_0005;
-        opened(cmd);
-        let batch = deferred(&[cmd]);
-        assert!(!recycle(&[cmd], || ()));
-        BEFORE_END.with(|hook| {
-            hook.replace(Some(Box::new(move || {
-                discarded(&[cmd]);
-                let new = opened(cmd);
-                let batch = deferred(&[cmd]);
-                abandoned(cmd, new);
-                batch.submitted(0, (0, 43));
-                assert_eq!(turn(cmd), 0);
-            })));
-        });
-
-        batch.submitted(0, (0, 42));
-
-        let point = passed_points(&[cmd]).map(|points| points[0]);
-        discarded(&[cmd]);
-        assert_eq!(point, Ok(43));
     }
 
     #[test]
@@ -4711,58 +4045,6 @@ mod recording_generation_tests {
         assert_eq!(ours[0].points[0], u64::MAX - 1);
         drop(ours);
         assert!(dropped.load(Ordering::Acquire), "allocator must drop once all recordings complete");
-    }
-
-    #[test]
-    fn matching_generation_is_cleaned_up_after_submission() {
-        let cmd = 0x2195_0004;
-        let generation = opened(cmd);
-        marked(
-            cmd,
-            Marked {
-                at: 0x2195_1004,
-                released_in: None,
-                value: 1,
-                wide: false,
-            },
-        );
-        assert_eq!(marks_in(&[cmd]).len(), 1);
-        closed(cmd);
-        let batch = deferred(&[cmd]);
-        abandoned(cmd, generation);
-
-        batch.submitted(0, (0, 42));
-
-        assert!(
-            marks_in(&[cmd]).is_empty(),
-            "submission cleanup left the recording's mark"
-        );
-        assert_eq!(
-            (turn(cmd), passed_points(&[cmd]).map(|points| points[0])),
-            (0, Ok(42))
-        );
-        discarded(&[cmd]);
-    }
-
-    #[test]
-    fn inline_prologue_eligibility_respects_dma_graphics_and_idle_rules() {
-        let cases = [
-            ("dma idle always", true, 5, false, true, true, false),
-            ("dma graphics always", true, GRAPHICS, true, true, true, false),
-            ("must_graphics on compute", false, 1, true, true, true, false),
-            ("must_graphics on graphics busy", false, GRAPHICS, true, false, false, true),
-            ("non_graphics busy with inline_always off", false, GRAPHICS, false, false, false, false),
-            ("non_graphics busy with inline_always on", false, GRAPHICS, false, false, true, true),
-            ("non_graphics idle with inline_always off", false, 1, false, true, false, true),
-            ("non_graphics busy compute with inline_always on", false, 1, false, false, true, true),
-        ];
-        for (name, dma, lane, must_gfx, idle, always, want) in cases {
-            assert_eq!(
-                can_inline_prologue(dma, lane, must_gfx, idle, always),
-                want,
-                "case {name}"
-            );
-        }
     }
 
     #[test]

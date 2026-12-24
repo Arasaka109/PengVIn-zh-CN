@@ -3,8 +3,6 @@ use crate::d3d12x::backend::VkImageView;
 use crate::d3d12x::streamed_textures::handles;
 use pengvin_probe::Mutex;
 use smallvec::{SmallVec, smallvec};
-#[cfg(test)]
-use std::cell::RefCell;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::BuildHasherDefault;
@@ -56,10 +54,6 @@ static INDEXED: AtomicBool = AtomicBool::new(false);
 /// so a block with no stamp `>= prev_epoch` is exact in the ring's CPU-cached `(dst, words)` and needs no PCIe WC readback.
 static DRAIN_EPOCH: AtomicU64 = AtomicU64::new(1);
 
-#[cfg(test)]
-thread_local! {
-    static BEFORE_APPLY_LOCK: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
-}
 static ASYMMETRIC: LazyLock<bool> = LazyLock::new(pengvin_linux::sys::process_barrier);
 static FAST_WRITER_IDS: LazyLock<Mutex<FastWriterIds>> =
     LazyLock::new(|| Mutex::new(FastWriterIds::new()));
@@ -2781,12 +2775,6 @@ impl SlotMap {
                 active_blocks.push((idx, block));
             }
             for run in active_blocks.chunks(2) {
-                #[cfg(test)]
-                BEFORE_APPLY_LOCK.with(|hook| {
-                    if let Some(f) = hook.borrow_mut().as_mut() {
-                        f();
-                    }
-                });
                 let mut shard = self.lock_slot(s);
                 let mut changed = false;
                 let shard_known = shard.unknown.is_empty();

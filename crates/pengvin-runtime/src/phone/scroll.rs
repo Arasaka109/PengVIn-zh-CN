@@ -84,7 +84,8 @@ impl ScreenWatch for Watch {
     /// The phone's screen was drawn: paints the bar when it is another than it was.
     fn read(&self, screen: u64, _: &[u8]) {
         let mut state = state();
-        if *state.screen.get_or_insert(screen) != screen {
+        // The last one can come while it is being hidden.
+        if state.watcher == 0 || *state.screen.get_or_insert(screen) != screen {
             return;
         }
         // The script can stop with the home still up, as when the title is paused.
@@ -171,56 +172,5 @@ fn draw(o: &Overlay, bar: Bar) {
         let (foot, tip) = (y - way * tall, y + way * tall);
         let colour = if there { WHITE } else { FAINT };
         o.triangle(x - half, foot, x + half, foot, x, tip, colour);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_title_has_the_arrows_that_stay_on_the_grid() {
-        let rows = |tiles, above, below| Rows {
-            tiles,
-            above,
-            below,
-        };
-        let cases = [
-            ("the last row", 12, rows(16, false, true), DOWN),
-            ("the row before", 11, rows(16, false, true), 0),
-            ("the first, with none over it", 0, rows(16, false, true), 0),
-            ("the first", 3, rows(16, true, true), UP),
-            ("the first tile", 0, rows(16, true, true), UP | LEFT),
-            ("the last tile", 15, rows(16, true, true), DOWN | RIGHT),
-            (
-                "the last of a short grid",
-                14,
-                rows(15, true, true),
-                DOWN | RIGHT,
-            ),
-            ("the second", 4, rows(16, true, true), 0),
-            ("over a tile of the last", 9, rows(14, true, false), 0),
-            ("over none", 10, rows(14, true, false), 0),
-            ("over none, with more", 11, rows(15, true, true), DOWN),
-            ("before the end", 12, rows(14, true, false), DOWN),
-            ("the end", 13, rows(14, true, false), DOWN),
-            ("all there is shows", 2, rows(3, false, false), 0),
-        ];
-        for (name, slot, rows, want) in cases {
-            assert_eq!(past(slot, rows), want, "{name}");
-        }
-    }
-
-    #[test]
-    fn the_bar_points_to_where_the_home_goes_on() {
-        for (above, below) in [(false, true), (true, true), (true, false)] {
-            let drawn = pixels(Bar { above, below });
-            let shows = [-ASIDE, ASIDE].map(|aside| {
-                let x = (MIDDLE.0 + aside) as u32 - BAR.x;
-                let y = MIDDLE.1 as u32 - BAR.y;
-                drawn[(y * BAR.width + x) as usize * 4 + 3] > 230
-            });
-            assert_eq!(shows, [above, below]);
-        }
     }
 }

@@ -42,31 +42,6 @@ const LOG2_DIRECT: [f64; 12] = {
     q
 };
 
-#[cfg(test)]
-pub(crate) fn log2_in_f64(x: u32) -> u32 {
-    let x = if x & 0x7f80_0000 == 0 { x & 0x8000_0000 } else { x };
-    if x & 0x7fff_ffff > 0x7f80_0000 || x == 0x7f80_0000 {
-        return x;
-    }
-    if x & 0x7fff_ffff == 0 {
-        return 0xff80_0000;
-    }
-    if x & 0x8000_0000 != 0 {
-        return 0xffc0_0000;
-    }
-    let (m, e) = log2_reduce(x);
-    let t = f64::from(f32::from_bits(m)) - 1.0;
-    let u = (t - f64::from_bits(LOG2_CENTRE)) * f64::from_bits(LOG2_SCALE);
-    let q = LOG2_SERIES[1..].iter().fold(f64::from_bits(LOG2_SERIES[0]), |q, &c| q * u + f64::from_bits(c));
-    ((f64::from(e as i32) + t * q) as f32).to_bits()
-}
-
-#[cfg(test)]
-fn log2_reduce(x: u32) -> (u32, u32) {
-    let (m, e) = (x & 0x007f_ffff | 0x3f80_0000, (x >> 23).wrapping_sub(127));
-    if m > 0x3fb5_04f3 { (m - 0x0080_0000, e.wrapping_add(1)) } else { (m, e) }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Wide {
     F32,

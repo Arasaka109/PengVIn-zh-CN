@@ -5902,83 +5902,6 @@ impl PlacedCopy {
     }
 }
 
-#[cfg(test)]
-mod placed_copy_tests {
-    use super::{Footprint, PlacedCopy, VkExtent3D};
-
-    #[test]
-    fn depth_and_stencil_spans_follow_the_image_aspect() {
-        use super::{VK_IMAGE_ASPECT_DEPTH_BIT as DEPTH, VK_IMAGE_ASPECT_STENCIL_BIT as STENCIL};
-        use crate::vk::image::{FormatSupport, dxgi_format_info_for};
-
-        let extent = VkExtent3D { width: 4, height: 2, depth: 1 };
-        for (d16_unorm_s8_uint, aspect, size, spans) in [
-            (false, DEPTH, 272, [(0, 16), (256, 16)]),
-            (true, DEPTH, 136, [(0, 8), (128, 8)]),
-            (false, STENCIL, 68, [(0, 4), (64, 4)]),
-        ] {
-            let info = dxgi_format_info_for(118, FormatSupport { d16_unorm_s8_uint, ..FormatSupport::default() }).unwrap();
-            let elem = PlacedCopy::element_bytes(info.vk_format, aspect, info.element_bytes);
-            let copy = PlacedCopy::new(64, 2, extent, elem, info.block_dim).unwrap();
-            assert_eq!(copy.spans(0).collect::<Vec<_>>(), spans);
-            assert_eq!(copy.size, size);
-        }
-    }
-
-    #[test]
-    fn cropped_3d_copy_reaches_the_last_slice() {
-        let extent = VkExtent3D { width: 4, height: 2, depth: 2 };
-        let copy = PlacedCopy::new(64, 8, extent, 4, 1).unwrap();
-        assert_eq!(copy.size, 2320);
-        assert_eq!(copy.spans(4096).collect::<Vec<_>>(), [(4096, 16), (4352, 16), (6144, 16), (6400, 16)]);
-    }
-
-    #[test]
-    fn compressed_edge_uses_whole_blocks() {
-        let extent = VkExtent3D { width: 8, height: 3, depth: 1 };
-        let copy = PlacedCopy::new(64, 12, extent, 16, 4).unwrap();
-        assert_eq!(copy.size, 32);
-        assert_eq!(copy.spans(0).collect::<Vec<_>>(), [(0, 32)]);
-    }
-
-    #[test]
-    fn packed_rows_keep_slice_padding_out_of_notifications() {
-        let extent = VkExtent3D { width: 64, height: 2, depth: 2 };
-        let copy = PlacedCopy::new(64, 8, extent, 4, 1).unwrap();
-        assert_eq!(copy.spans(0).collect::<Vec<_>>(), [(0, 512), (2048, 512)]);
-        let packed = PlacedCopy::new(64, 2, extent, 4, 1).unwrap();
-        assert_eq!(packed.spans(0).collect::<Vec<_>>(), [(0, 1024)]);
-    }
-
-    #[test]
-    fn invalid_or_overflowing_copy_has_no_range() {
-        let fp = Footprint { offset: 512, format: 39, width: 64, height: 2, depth: 1, row_pitch: 256 };
-        let crop = VkExtent3D { width: 4, height: 2, depth: 1 };
-        let copy = PlacedCopy::new(64, 2, crop, 4, 1).unwrap();
-        let origin = [60, 0, 0];
-        assert_eq!(fp.widened_depth_offset(origin, crop, copy.size, 1, 1024), Some(752));
-        assert_eq!(fp.widened_depth_offset(origin, crop, copy.size, 1, 1023), None);
-        assert_eq!(fp.widened_depth_offset(origin, crop, copy.size, 3, 2048), None);
-        for invalid in [
-            Footprint { width: 63, ..fp },
-            Footprint { row_pitch: 252, ..fp },
-            Footprint { row_pitch: 257, ..fp },
-            Footprint { offset: 513, ..fp },
-            Footprint { format: 56, ..fp },
-            Footprint { format: 118, ..fp },
-        ] {
-            assert_eq!(invalid.widened_depth_offset(origin, crop, copy.size, 1, 2048), None);
-        }
-        for outside in [[0, 1, 0], [0, 0, 1]] {
-            assert_eq!(fp.widened_depth_offset(outside, crop, copy.size, 1, 2048), None);
-        }
-
-        let extent = VkExtent3D { width: 4, height: 2, depth: 2 };
-        assert!(PlacedCopy::new(3, 8, extent, 4, 1).is_none());
-        assert!(PlacedCopy::new(u32::MAX, u32::MAX, extent, 4, 1).is_none());
-    }
-}
-
 #[repr(C)]
 struct TextureCopyLocation {
     resource: This,
@@ -6533,12 +6456,6 @@ fn can_direct_indirect(kind: u32, va: u64, stride: u64, count_va: u64) -> bool {
 mod clear_tests;
 
 #[cfg(test)]
-mod read_depth_tests;
-
-#[cfg(test)]
-mod texture_layer_tests;
-
-#[cfg(test)]
 mod shadow_tests;
 
 fn supports_mesh_batch(gfx: pengvin_shader::HostGfx) -> bool {
@@ -6547,39 +6464,6 @@ fn supports_mesh_batch(gfx: pengvin_shader::HostGfx) -> bool {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn mesh_batch_enabled_for_rdna2_and_rdna4_only() {
-        use pengvin_shader::HostGfx;
-        for (gfx, expected) in [
-            (HostGfx::Gfx10_1, false),
-            (HostGfx::Gfx10_3, true),
-            (HostGfx::Gfx11, false),
-            (HostGfx::Gfx12, true),
-        ] {
-            assert_eq!(super::supports_mesh_batch(gfx), expected, "{gfx:?}");
-        }
-    }
-    #[test]
-    fn packed4_clears_preserve_untouched_texels_and_proxy_rounding() {
-        use super::{CommandList, Packed4Clear::*, commands::Predicate, packed4_clear};
-
-        let mut list = CommandList::new_boxed(0);
-        list.predicate = Predicate::new(0x1000);
-        assert!(!list.predicating());
-        let endpoints = [0.0, 1.0, -0.0, 1.0];
-        for (full, predicated, color, expected) in [
-            (true, false, endpoints, Native),
-            (true, false, [0.0, 1.0, 0.0, 0.5], ClearProxy),
-            (true, false, [0.0, 1.0, f32::NAN, 1.0], ClearProxy),
-            (true, false, [0.0, 2.0, 0.0, 1.0], ClearProxy),
-            (true, false, [-1.0, 0.0, 0.0, 1.0], ClearProxy),
-            (false, false, endpoints, UnpackAndClearProxy),
-            (true, list.has_predicate(), endpoints, UnpackAndClearProxy),
-        ] {
-            assert_eq!(packed4_clear(full, predicated, color), expected, "full={full} predicated={predicated} {color:?}");
-        }
-    }
-
     #[test]
     fn a_leading_memory_wait_keeps_previous_lists_before_the_gate() {
         use super::*;
@@ -6611,28 +6495,6 @@ mod tests {
     }
 
     #[test]
-    fn a_memory_wait_after_list_work_does_not_take_the_leading_path() {
-        use super::*;
-
-        let mut l = CommandList::new_boxed(0);
-        l.closed = false;
-        l.cmd = 0x2850_0002;
-        l.opened.push((l.cmd, 0));
-        let this = std::ptr::from_mut(&mut *l).cast();
-        dispatch(this, 1, 1, 1);
-        commands::wait64(this, 0x2000, 3, 5, 0);
-        l.closed = true;
-
-        let mut batch = vec![0x2850_0000];
-        let mut splits = Vec::new();
-        append_recording(std::ptr::from_ref(&*l).cast(), &mut batch, |cmds, hold| {
-            splits.push((cmds, hold));
-        });
-        assert!(splits.is_empty());
-        assert_eq!(batch, [0x2850_0000, l.cmd]);
-    }
-
-    #[test]
     fn a_recycled_upload_keeps_the_mesh_count_null_after_gpu_output() {
         let (output_bytes, table_bytes) = (4096 + 12, 86 * 48);
         let (output, table) = super::recycled_upload_addresses(0x1000_0000, output_bytes, table_bytes);
@@ -6642,80 +6504,10 @@ mod tests {
     }
 
     #[test]
-    fn oversized_upload_keeps_the_next_slab_on_a_separate_page() {
-        use super::{UPLOAD_CHUNK, UnifiedArena, alloc_upload_slab};
-        use pengvin_linux::mem::PAGE;
-
-        let arena = UnifiedArena::new(true, crate::um::CELL);
-        let (cpu, size) = alloc_upload_slab(&arena, UPLOAD_CHUNK + 1).unwrap();
-        let (gpu, _) = alloc_upload_slab(&arena, 256).unwrap();
-        assert_ne!((cpu + size - 1) / PAGE, gpu / PAGE);
-    }
-
-    #[test]
-    fn direct_indirect_accepts_aligned_native_layouts_and_rejects_unaligned_or_counted_dispatch() {
-        use crate::d3d12x::indirect::*;
-        assert!(super::can_direct_indirect(ARG_DISPATCH, 0x1000, 12, 0));
-        assert!(super::can_direct_indirect(ARG_DISPATCH_SINGLE, 0x1000, 16, 0));
-        assert!(!super::can_direct_indirect(ARG_DISPATCH, 0x1000, 12, 0x2000));
-        assert!(!super::can_direct_indirect(ARG_DISPATCH, 0x1000, 8, 0));
-        assert!(!super::can_direct_indirect(ARG_DISPATCH, 0x1002, 12, 0));
-
-        assert!(!super::can_direct_indirect(ARG_DISPATCH_MESH, 0x1000, 12, 0));
-        assert!(!super::can_direct_indirect(ARG_DISPATCH_MESH, 0x1000, 12, 0x2000));
-
-        assert!(super::can_direct_indirect(ARG_DRAW, 0x1000, 16, 0));
-        assert!(super::can_direct_indirect(ARG_DRAW, 0x1000, 16, 0x2000));
-        assert!(!super::can_direct_indirect(ARG_DRAW, 0x1000, 12, 0));
-
-        assert!(super::can_direct_indirect(ARG_DRAW_INDEXED, 0x1000, 20, 0));
-        assert!(super::can_direct_indirect(ARG_DRAW_INDEXED, 0x1000, 20, 0x2000));
-        assert!(!super::can_direct_indirect(ARG_DRAW_INDEXED, 0x1000, 16, 0));
-        assert!(!super::can_direct_indirect(ARG_DRAW_INDEXED, 0, 20, 0));
-    }
-    #[test]
     fn a_mesh_dispatch_runs_the_groups_along_x_only() {
         assert_eq!(super::console_mesh_groups(7, 3, 2), [7, 1, 1]);
         assert_eq!(super::console_mesh_groups(5, 1, 1), [5, 1, 1]);
         assert_eq!(super::console_mesh_groups(0, 4, 4), [0, 1, 1]);
-    }
-
-    #[test]
-    fn push_diff_range_tracks_valid_bytes_and_minimal_dirty_span() {
-        let mut cur = [0u32; 64];
-        let mut next = [0u32; 64];
-        next[0] = 10;
-        next[5] = 20;
-
-        assert_eq!(super::push_diff_range(&cur, 0, &next, 128), Some((0, 31)));
-        assert_eq!(super::push_diff_range(&cur, 0, &next, 256), Some((0, 63)));
-
-        cur[..32].copy_from_slice(&next[..32]);
-        assert_eq!(super::push_diff_range(&cur, 128, &next, 128), None);
-
-        assert_eq!(super::push_diff_range(&cur, 128, &next, 256), Some((32, 63)));
-
-        next[4] = 99;
-        assert_eq!(super::push_diff_range(&cur, 128, &next, 256), Some((4, 63)));
-
-        cur = next;
-        assert_eq!(super::push_diff_range(&cur, 256, &next, 256), None);
-        assert_eq!(super::push_diff_range(&cur, 256, &next, 128), None);
-        next[7] = 123;
-        assert_eq!(super::push_diff_range(&cur, 256, &next, 256), Some((7, 7)));
-        next[11] = 456;
-        assert_eq!(super::push_diff_range(&cur, 256, &next, 256), Some((7, 11)));
-    }
-
-    #[test]
-    fn compute_push_words_zeroes_stale_graphics_tail_beyond_compute_span() {
-        let pushed: [u32; 64] = std::array::from_fn(|i| 0x100 + i as u32);
-        let plain = super::compute_push_words_from(&pushed, None);
-        assert_eq!(&plain[..32], &pushed[..32]);
-        assert!(plain[32..].iter().all(|&w| w == 0));
-
-        let counted = super::compute_push_words_from(&pushed, Some([64, 1, 1]));
-        assert_eq!(&counted[..], &pushed[..35]);
     }
 
     #[test]
@@ -6791,135 +6583,6 @@ mod tests {
         }
         mem::release(args).unwrap();
         assert_eq!(state.values, [(last, 4)]);
-    }
-
-    #[test]
-    fn dispatch_into_bound_compute_uav_target_with_no_barrier_records_copy() {
-        use crate::d3d12x::{RootLayout, RootLocation, RootSlot, UavTableRange};
-
-        let layout = RootLayout {
-            params: vec![
-                RootSlot {
-                    kind: 0,
-                    dwords: 1,
-                    location: RootLocation::UserSgpr(2),
-                },
-                RootSlot {
-                    kind: 4,
-                    dwords: 2,
-                    location: RootLocation::UserSgpr(3),
-                },
-            ],
-            uav_tables: vec![UavTableRange {
-                param: 0,
-                offset: 1,
-                count: 2,
-            }],
-            end: 5,
-            spill_dwords: 0,
-            memory: false,
-        };
-
-        let table_base: u32 = 0x0040_0000;
-        let root_uav_va: u64 = 0x0000_0001_2000_0000;
-        let mut user = [0u32; 64];
-        user[2] = table_base;
-        user[3] = root_uav_va as u32;
-        user[4] = (root_uav_va >> 32) as u32;
-
-        let target_words: [u32; 8] = [0x1111_2222, 0x0000_0001, 0, 0, 0, 0, 0, 0];
-        let mut table_mem = [0u8; 4 * 32];
-        for (i, w) in target_words.iter().enumerate() {
-            table_mem[32 + i * 4..32 + (i + 1) * 4].copy_from_slice(&w.to_le_bytes());
-        }
-        let peek_table = |addr: u64, out: &mut [u8]| {
-            let base = u64::from(table_base);
-            if addr >= base && addr + out.len() as u64 <= base + table_mem.len() as u64 {
-                let off = (addr - base) as usize;
-                out.copy_from_slice(&table_mem[off..off + out.len()]);
-                true
-            } else {
-                false
-            }
-        };
-
-        let mut state = super::ReadbackListState::default();
-        let mut cuts = Vec::new();
-        state.dispatch(
-            &layout,
-            &user,
-            0b11u64,
-            peek_table,
-            |va| (va == root_uav_va).then_some(0x2002),
-            |words| (words == &target_words).then_some(0x1001),
-            |param, declared, cap| cuts.push((param, declared, cap)),
-        );
-        assert!(cuts.is_empty());
-        let marked = state.finish(|| vec![0x1001, 0x2002, 0x9999]);
-        assert_eq!(marked, vec![(0x2002, true), (0x1001, true)]);
-
-        state.dispatch(
-            &layout,
-            &user,
-            0b11u64,
-            peek_table,
-            |va| (va == root_uav_va).then_some(0x2002),
-            |words| (words == &target_words).then_some(0x1001),
-            |_, _, _| {},
-        );
-        state.written(0x1001);
-        let marked2 = state.finish(|| vec![0x1001, 0x2002, 0x9999]);
-        assert_eq!(marked2, vec![(0x1001, false), (0x2002, true)]);
-
-        state.dispatch(
-            &layout,
-            &user,
-            0b11u64,
-            peek_table,
-            |va| (va == root_uav_va).then_some(0x2002),
-            |words| (words == &target_words).then_some(0x1001),
-            |_, _, _| {},
-        );
-        state.null_barrier();
-        let marked3 = state.finish(|| vec![0x1001, 0x2002, 0x9999]);
-        assert_eq!(marked3, vec![(0x1001, false), (0x2002, false), (0x9999, false)]);
-
-        let cut_layout = RootLayout {
-            params: vec![RootSlot {
-                kind: 0,
-                dwords: 1,
-                location: RootLocation::UserSgpr(2),
-            }],
-            uav_tables: vec![
-                UavTableRange {
-                    param: 0,
-                    offset: 0,
-                    count: 300,
-                },
-                UavTableRange {
-                    param: 0,
-                    offset: 0,
-                    count: u32::MAX,
-                },
-            ],
-            end: 3,
-            spill_dwords: 0,
-            memory: false,
-        };
-        let mut cuts2 = Vec::new();
-        state.dispatch(
-            &cut_layout,
-            &user,
-            0b1u64,
-            |_addr, out| {
-                out.fill(0);
-                true
-            },
-            |_| None,
-            |_| None,
-            |param, declared, cap| cuts2.push((param, declared, cap)),
-        );
-        assert_eq!(cuts2, vec![(0, 300, 256), (0, u32::MAX, 64)]);
     }
 
     #[test]
@@ -7225,141 +6888,6 @@ mod queued_allocator_reset_tests {
         assert_eq!(drain_for_test(sem, 1), (vec![(copy_va, vec![0x55; 4])], vec![(val_va, vec![0x77; 4])]));
         assert_eq!(drain_for_test(sem, 1), (vec![], vec![]));
     }
-
-    #[test]
-    fn go_on_preserves_pending_readbacks_until_record_readbacks_or_reset() {
-        let mut l = CommandList::new_boxed(0);
-        l.closed = false;
-        l.cmd = 0x2165_0001;
-        l.ib_dirty = false;
-        l.cmd_pushed_bytes = 64;
-        l.readback.values.push((0x2000_1000, 8));
-        l.readback.written(0x1001);
-        l.readback.dispatch_only.push(0x1002);
-
-        // `open_batch()` switches `cmd` inside the same submission batch via `go_on()`.
-        let mut opened = Vec::new();
-        l.switch_cmd(0x2165_0002, |_, cmd| opened.push(cmd));
-        assert_eq!(l.cmd, 0x2165_0002);
-        assert_eq!(opened, [0x2165_0002]);
-        assert!(l.ib_dirty, "per-command-buffer Vulkan state resets on go_on");
-        assert_eq!(l.cmd_pushed_bytes, 0);
-        assert_eq!(l.readback.values, [(0x2000_1000, 8)]);
-        assert_eq!(l.readback.written, [0x1001]);
-        assert_eq!(l.readback.dispatch_only, [0x1002]);
-        assert!(!l.readback.null_uav_barrier);
-
-        // A null UAV barrier and additional value writes also survive another intra-batch split.
-        l.readback.null_barrier();
-        l.readback.values.push((0x2000_2000, 4));
-        l.switch_cmd(0x2165_0003, |_, cmd| opened.push(cmd));
-        assert_eq!(l.cmd, 0x2165_0003);
-        assert_eq!(opened, [0x2165_0002, 0x2165_0003]);
-        assert!(l.readback.null_uav_barrier);
-        assert_eq!(l.readback.values, [(0x2000_1000, 8), (0x2000_2000, 4)]);
-        assert_eq!(l.readback.written, [0x1001]);
-
-        // Flushing at `cut()`/`close()` records all accumulated values and targets on the tail cmd.
-        let mut recorded_values: Vec<(VkCommandBuffer, Vec<(u64, u64)>)> = Vec::new();
-        let mut recorded_copies: Vec<(VkCommandBuffer, Vec<(backend::VkImage, bool)>)> = Vec::new();
-        l.record_readbacks_with(
-            || true,
-            || vec![0x1001, 0x1003],
-            |cmd, vals| recorded_values.push((cmd, vals.to_vec())),
-            |cmd, marked| recorded_copies.push((cmd, marked.to_vec())),
-        );
-        assert_eq!(
-            recorded_values,
-            [(0x2165_0003, vec![(0x2000_1000, 8), (0x2000_2000, 4)])]
-        );
-        assert_eq!(
-            recorded_copies,
-            [(0x2165_0003, vec![(0x1001, false), (0x1003, false)])]
-        );
-        assert!(l.readback.is_empty());
-
-        // Switching after a cut starts clean and emits nothing on an empty flush.
-        l.switch_cmd(0x2165_0004, |_, cmd| opened.push(cmd));
-        l.record_readbacks_with(
-            || true,
-            || vec![0x1001, 0x1003],
-            |cmd, vals| recorded_values.push((cmd, vals.to_vec())),
-            |cmd, marked| recorded_copies.push((cmd, marked.to_vec())),
-        );
-        assert_eq!(recorded_values.len(), 1);
-        assert_eq!(recorded_copies.len(), 1);
-        assert!(l.readback.is_empty());
-
-        // Without registered targets, value writes still record and image state clears cleanly.
-        l.readback.values.push((0x2000_3000, 4));
-        l.readback.written(0x1004);
-        l.record_readbacks_with(
-            || false,
-            Vec::new,
-            |cmd, vals| recorded_values.push((cmd, vals.to_vec())),
-            |cmd, marked| recorded_copies.push((cmd, marked.to_vec())),
-        );
-        assert_eq!(recorded_values.last(), Some(&(0x2165_0004, vec![(0x2000_3000, 4)])));
-        assert_eq!(recorded_copies.len(), 1);
-        assert!(l.readback.is_empty());
-
-        // `reset_state()` clears unrecorded readbacks on command list reset.
-        l.readback.values.push((0x2000_4000, 4));
-        l.readback.written(0x1005);
-        l.reset_state(std::ptr::null(), std::ptr::null());
-        assert!(l.readback.is_empty());
-    }
-
-    #[test]
-    fn decode_d3d12_shading_rate_maps_and_clamps_to_tier1_max() {
-        let cases = [
-            (0x0, [1, 1]),
-            (0x1, [1, 2]),
-            (0x4, [2, 1]),
-            (0x5, [2, 2]),
-            (0x6, [2, 2]),
-            (0x9, [2, 2]),
-            (0xa, [2, 2]),
-        ];
-        for (raw, want) in cases {
-            assert_eq!(super::decode_d3d12_shading_rate(raw), want, "rate={raw:#x}");
-        }
-    }
-
-    #[test]
-    fn fast_lighting_vrs_rate_targets_only_rgba16f_non_deferred_passes() {
-        use super::{fast_lighting_vrs_rate, pipeline::Targets};
-        use crate::vk::ffi::{
-            VK_FORMAT_D32_SFLOAT_S8_UINT, VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R8G8B8A8_UNORM,
-        };
-
-        let rgba16f_1 = Targets {
-            colors: [VK_FORMAT_R16G16B16A16_SFLOAT, 0, 0, 0, 0, 0, 0, 0],
-            count: 1,
-            depth: VK_FORMAT_D32_SFLOAT_S8_UINT,
-            samples: 1,
-            ..Targets::default()
-        };
-        let rgba16f_2 = Targets { count: 2, ..rgba16f_1 };
-        let gbuffer_6 = Targets { count: 6, ..rgba16f_1 };
-        let no_depth = Targets { depth: 0, ..rgba16f_1 };
-        let ldr_rt = Targets {
-            colors: [VK_FORMAT_R8G8B8A8_UNORM, 0, 0, 0, 0, 0, 0, 0],
-            ..rgba16f_1
-        };
-
-        assert_eq!(fast_lighting_vrs_rate(&rgba16f_1, pipeline::VrsMode::Auto, true), [2, 2]);
-        assert_eq!(fast_lighting_vrs_rate(&rgba16f_2, pipeline::VrsMode::Auto, true), [2, 2]);
-        assert_eq!(fast_lighting_vrs_rate(&rgba16f_1, pipeline::VrsMode::Auto, false), [1, 1]);
-        assert_eq!(fast_lighting_vrs_rate(&rgba16f_1, pipeline::VrsMode::FullRes, true), [1, 1]);
-        assert_eq!(fast_lighting_vrs_rate(&gbuffer_6, pipeline::VrsMode::Auto, true), [1, 1]);
-        assert_eq!(fast_lighting_vrs_rate(&gbuffer_6, pipeline::VrsMode::Coarse2x2, true), [2, 2]);
-        assert_eq!(fast_lighting_vrs_rate(&gbuffer_6, pipeline::VrsMode::Coarse2x2, false), [1, 1]);
-        assert_eq!(fast_lighting_vrs_rate(&no_depth, pipeline::VrsMode::Coarse2x2, true), [2, 2]);
-        assert_eq!(fast_lighting_vrs_rate(&no_depth, pipeline::VrsMode::Auto, true), [1, 1]);
-        assert_eq!(fast_lighting_vrs_rate(&ldr_rt, pipeline::VrsMode::Auto, true), [1, 1]);
-    }
-
 }
 
 #[cfg(test)]

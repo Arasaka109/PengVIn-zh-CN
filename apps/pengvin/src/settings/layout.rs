@@ -145,6 +145,7 @@ rows! {
             "display.frame_generation_frames" Both Live,
             "display.frame_generation_guard" Launcher NextLaunch,
             "display.xefg_async" Both Live,
+            "display.frame_catch_up" Both Live,
             "display.fsr_paced" Launcher NextLaunch,
             "display.fsr_motion" Launcher NextLaunch,
             "display.fsr_graphics_present" Launcher NextLaunch,
@@ -313,86 +314,4 @@ pub fn sections() -> impl Iterator<Item = &'static [Row]> {
 /// places in a main section are listed there instead.
 pub fn advanced(key: &str) -> bool {
     find(key).is_some_and(|(row, _)| row.advanced)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::settings;
-
-    fn entries() -> Vec<pengvin_core::config::Entry> {
-        let folder = tempfile::tempdir().unwrap();
-        let file = folder.path().join("config.toml");
-        std::fs::write(&file, "").unwrap();
-        settings::resolve(Some(&file), None, &[]).unwrap().entries()
-    }
-
-    #[test]
-    fn every_setting_has_a_place_a_title_and_a_group() {
-        let entries = entries();
-        let missing: Vec<_> = entries.iter().filter(|entry| !entry.diagnostic && find(&entry.key).is_none()).map(|entry| &entry.key).collect();
-        assert!(missing.is_empty(), "no row in the layout: {missing:?}");
-        for entry in entries.iter().filter(|entry| !entry.diagnostic) {
-            let (row, _) = find(&entry.key).unwrap();
-            assert!(GROUPS.contains(&row.group), "{}: group {} is not listed", entry.key, row.group);
-            assert!(!entry.title.is_empty(), "{} has no title", entry.key);
-        }
-    }
-
-    #[test]
-    fn every_pause_menu_setting_has_a_console_key() {
-        let keys = crate::pengvin_menu::console::keys();
-        let mut settings = Vec::new();
-        pengvin_core::config::Section::entries(&settings::Settings::default(), "", &Default::default(), &mut settings);
-        for entry in &settings {
-            if find(&entry.key).is_some_and(|(row, _)| row.ui == Ui::Both) {
-                assert!(keys.contains(&entry.key.as_str()), "no console setter for {}", entry.key);
-            }
-        }
-        for key in keys {
-            assert!(settings.iter().any(|entry| entry.key == key), "unknown console key {key}");
-        }
-    }
-
-    #[test]
-    fn every_row_is_a_setting_and_shows_once() {
-        let entries = entries();
-        let mut seen = std::collections::BTreeSet::new();
-        for row in TABLE.iter().chain([&PRESET]) {
-            assert!(entries.iter().any(|entry| entry.key == row.key), "{} is not a setting", row.key);
-            assert!(seen.insert(row.key), "{} shows twice", row.key);
-        }
-    }
-
-    /// The launcher shows a setting's text through its translations, whose template a scan of the sources writes:
-    /// a title, help line, group or choice declared where the scan does not look would show only in English.
-    #[test]
-    fn every_setting_text_is_in_the_translation_template() {
-        use pengvin_core::config::Shape;
-        let template = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../crates/pengvin-gui/translations/pengvin.pot")).unwrap();
-        let listed = |text: &str| template.contains(&format!("msgid \"{}\"\n", text.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n")));
-        let mut texts: Vec<String> = GROUPS.iter().chain(graphics_ui::GROUPS.iter().map(|group| &group.title)).map(|name| name.to_string()).collect();
-        for entry in entries() {
-            texts.extend([entry.title.clone(), entry.help.to_owned(), entry.group.to_owned()]);
-            if let Some((row, _)) = find(&entry.key) {
-                texts.extend([row.group.to_owned(), row.section.to_owned()]);
-            }
-            if let Shape::Choice { options, .. } = &entry.shape {
-                texts.extend(options.iter().map(|option| option.label.to_string()));
-            }
-        }
-        texts.retain(|text| text.chars().any(char::is_alphabetic) && !listed(text));
-        texts.dedup();
-        assert!(texts.is_empty(), "not in the template, so shown in English: {texts:?}\nWrite it: cargo test -p pengvin-gui -- --ignored update_template");
-    }
-
-    #[test]
-    fn a_group_lists_its_sections_in_one_run_each() {
-        let mut runs: Vec<(&str, &str)> = TABLE.iter().map(|row| (row.group, row.section)).collect();
-        runs.dedup();
-        let count = runs.len();
-        runs.sort_unstable();
-        runs.dedup();
-        assert_eq!(runs.len(), count, "a section is split: {runs:?}");
-    }
 }

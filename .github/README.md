@@ -4,15 +4,15 @@
 
 这是 [PengVIn](https://app.radicle.xyz/nodes/seed.radicle.garden/rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b) 的简体中文分支。启动器、安装程序和游戏内 PengVIn 设置页都已汉化。
 
-- 基准版本：PengVIn Nightly，commit `d0a98a4987b6fb91748d7d1b46bf7c2c24b8f93f`
+- 基准版本：PengVIn Nightly，commit `0fe2fe885578eb5a2add912ba842fba935f64c1c`
 - 许可证：与上游相同，GPL-3.0-or-later（见 `LICENSE`）
 
 ## 改了什么
 
 | 文件 | 作用 |
 |---|---|
-| `crates/pengvin-gui/translations/zh_CN.po` | 启动器和安装程序的中文词表（2903 条，全部译完） |
-| `apps/pengvin/src/pengvin_menu/translations/zh_CN.po` | 游戏内设置页独有的文字（159 条） |
+| `crates/pengvin-gui/translations/zh_CN.po` | 启动器和安装程序的中文词表（2913 条，全部译完） |
+| `apps/pengvin/src/pengvin_menu/translations/zh_CN.po` | 游戏内设置页独有的文字（160 条） |
 | `apps/pengvin/src/pengvin_menu/lang.rs` | 游戏内设置页的翻译查找 |
 | `apps/pengvin/src/pengvin_menu/page.rs` 等 | 把游戏内设置页的标题、说明、选项接入翻译 |
 

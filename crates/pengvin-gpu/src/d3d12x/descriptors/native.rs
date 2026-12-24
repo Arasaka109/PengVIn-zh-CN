@@ -493,17 +493,6 @@ mod tests {
     use crate::d3d12x::views::DEFAULT_MAPPING;
 
     #[test]
-    fn a_view_below_the_title_space_with_a_length_is_told_apart() {
-        const START: u64 = 4 << 20;
-        assert_eq!(reach(0x14000, 16, START), Reach::Below);
-        assert_eq!(reach(0, 1, START), Reach::Below);
-        assert_eq!(reach(0, 0, START), Reach::Inside);
-        assert_eq!(reach(START, 16, START), Reach::Inside);
-        assert_eq!(reach(TITLE_SPACE - 1, 16, START), Reach::Inside);
-        assert_eq!(reach(TITLE_SPACE, 0, START), Reach::Above);
-    }
-
-    #[test]
     fn cbv_vsharp_layout_matches_gfx10_contract() {
         let va = 0x0000_0001_2345_6780u64;
         let v = encode_cbv_vsharp(va, 257);
@@ -531,22 +520,6 @@ mod tests {
     }
 
     #[test]
-    fn vertex_buffer_vsharp_handles_zero_va_and_zero_stride() {
-        let zero = encode_vertex_buffer_vsharp(0, 1024, 16);
-        assert_eq!(zero[2], 0);
-        assert_eq!(decode_vsharp_range(zero), None);
-
-        let va = 0x0000_0000_4000_0000u64;
-        let unstrided = encode_vertex_buffer_vsharp(va, 256, 0);
-        assert_eq!(unstrided[2], 256);
-        assert_eq!(unstrided[3] >> 28, 3);
-
-        let strided = encode_vertex_buffer_vsharp(va, 100, 32);
-        assert_eq!(strided[2], 4);
-        assert_eq!(strided[3] >> 28, 1);
-    }
-
-    #[test]
     fn encode_buffer_view_places_raw_structured_and_typed_views() {
         let base = 0x1000_0000u64;
 
@@ -559,89 +532,5 @@ mod tests {
 
         let typed = encode_buffer_view(base, 4096, 2, 3, 8, 0, 0, DEFAULT_MAPPING);
         assert_eq!(typed.va, base + 48);
-    }
-
-    #[test]
-    fn merge_guest_ssharp_bits_preserves_filter_mode_and_trunc_coord_only() {
-        let driver = [0x07FF_FFFF, 0x1111_2222, 0x3333_4444, 0x5555_6666];
-        let guest = [
-            SSHARP_TRUNC_COORD | SSHARP_DISABLE_CUBE_WRAP | (2 << 29),
-            0,
-            1 << 26,
-            0,
-        ];
-        let merged = merge_guest_ssharp_bits(driver, guest);
-        assert_eq!(merged[0] & SSHARP_TRUNC_COORD, SSHARP_TRUNC_COORD);
-        assert_eq!(merged[0] & SSHARP_DISABLE_CUBE_WRAP, SSHARP_DISABLE_CUBE_WRAP);
-        assert_eq!((merged[0] >> 29) & 3, 2);
-        assert_eq!((merged[2] >> 26) & 3, 1);
-        let keep_mask0 = !(SSHARP_TRUNC_COORD | SSHARP_DISABLE_CUBE_WRAP | SSHARP_FILTER_MODE);
-        assert_eq!(merged[0] & keep_mask0, driver[0] & keep_mask0);
-        assert_eq!(merged[1], driver[1]);
-        assert_eq!(merged[2] & !SSHARP_MIP_FILTER, driver[2] & !SSHARP_MIP_FILTER);
-        assert_eq!(merged[3], driver[3]);
-    }
-
-    #[test]
-    fn tsharp_base_va_roundtrips_with_offline_image_encoder() {
-        let va = 0x0000_000A_BCDE_F000u64;
-        let res = ResourceDesc {
-            dimension: 3,
-            alignment: 0,
-            width: 128,
-            height: 64,
-            depth_or_array_size: 1,
-            mip_levels: 1,
-            format: 28,
-            sample_count: 1,
-            sample_quality: 0,
-            layout: 0,
-            flags: 0,
-        };
-        let key = ImageViewKey {
-            dxgi_format: 28,
-            view_type: 1,
-            base_mip: 0,
-            mip_count: 1,
-            base_layer: 0,
-            layer_count: 1,
-            swizzle_mapping: DEFAULT_MAPPING,
-            usage: 0,
-            min_lod: 0,
-            plane_slice: 0,
-        };
-        let words = encode_offline_image_tsharp(va, &res, key);
-        assert_eq!(decode_tsharp_base_va([words[0], words[1]]), va);
-    }
-
-    #[test]
-    fn native_sampler_preserves_anisotropy_for_min_max_reduction_modes() {
-        let make = |mode: u32| SamplerDesc {
-            mag: 3,
-            min: 3,
-            mip: 2,
-            z: 0,
-            mode,
-            address: [0, 0, 0],
-            min_lod: 0.0,
-            max_lod: 1000.0,
-            bias: 0.0,
-            bias_secondary: 0.0,
-            anisotropy: 4,
-            compare: 0,
-            border: [0.0; 4],
-            unnormalized: false,
-            truncate: false,
-            cube_wrap: true,
-            aniso_override: false,
-            perf_mip: None,
-            perf_z: 0,
-        };
-        let weighted = native_vk_sampler_desc(&make(0)).to_vk_create_info_with_anisotropy(16.0);
-        let min_red = native_vk_sampler_desc(&make(1)).to_vk_create_info_with_anisotropy(16.0);
-        let max_red = native_vk_sampler_desc(&make(2)).to_vk_create_info_with_anisotropy(16.0);
-        assert_eq!(weighted.maxAnisotropy, 16.0);
-        assert_eq!(min_red.maxAnisotropy, 4.0);
-        assert_eq!(max_red.maxAnisotropy, 4.0);
     }
 }

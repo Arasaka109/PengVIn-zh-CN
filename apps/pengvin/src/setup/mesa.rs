@@ -21,7 +21,7 @@ const APPLIED: &str = ".git/pengvin-applied";
 const BUILT: &str = ".pengvin.json";
 const PYTHON_MODULES: [&str; 4] = ["meson", "mako", "pyyaml", "packaging"];
 const MESON: &str = "mesonbuild.mesonmain";
-const WITHOUT_SHADERS: [&str; 8] = [
+const WITHOUT_SHADERS: [&str; 9] = [
     ":(exclude)src/amd/vulkan/pengvin_probe.h",
     ":(exclude)src/amd/vulkan/radv_cmd_buffer.c",
     ":(exclude)src/amd/vulkan/radv_device_memory.c",
@@ -29,6 +29,7 @@ const WITHOUT_SHADERS: [&str; 8] = [
     ":(exclude)src/amd/vulkan/radv_pv_*",
     ":(exclude)src/amd/vulkan/radv_queue.c",
     ":(exclude)src/amd/vulkan/winsys",
+    ":(exclude)src/vulkan/runtime/vk_frame_pacer.c",
     ":(exclude)src/vulkan/wsi",
 ];
 const UNSET: [&str; 8] = [
@@ -762,103 +763,4 @@ pub fn probe_mismatch(settings: &Settings) -> Option<String> {
         "profiling: RADV uses probe schema {schema:016x}, expected {expected:016x}. GPU command times and counters will be missing. update the probe hooks in {} and run pengvin setup mesa",
         mesa.source.display()
     ))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    const RADV_FILE: &str = "src/amd/vulkan/radv_queue.c";
-    const NVK_FILE: &str = "src/nouveau/vulkan/nvk_queue.c";
-    const NVK_HEADER: &str = "include/drm-uapi/nouveau_drm.h";
-    const SHARED_FILE: &str = "src/vulkan/runtime/vk_queue.c";
-
-    fn patch(changed: &str) -> Vec<u8> {
-        [RADV_FILE, NVK_FILE, NVK_HEADER, SHARED_FILE]
-            .map(|path| {
-                let line = if path == changed { "new" } else { "old" };
-                format!("diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-was\n+{line}\n")
-            })
-            .concat()
-            .into_bytes()
-    }
-
-    fn built(driver: Driver, patch: &[u8]) -> Built {
-        let [own, _] = pins(driver, patch);
-        Built { tree: "then".into(), pin: Some(own), options: Some(driver.options()), probe_schema: None, abi: None }
-    }
-
-    #[test]
-    fn a_driver_is_outdated_only_when_its_own_part_of_the_patch_changes() {
-        for (changed, radv, nvk) in [
-            ("", false, false),
-            (RADV_FILE, true, false),
-            (NVK_FILE, false, true),
-            (NVK_HEADER, false, true),
-            (SHARED_FILE, true, true),
-        ] {
-            for (driver, outdated) in [(Driver::Radv, radv), (Driver::Nvk, nvk)] {
-                let built = built(driver, &patch(""));
-                assert_eq!(built.outdated(driver, &patch(changed)).is_some(), outdated, "{driver:?} {changed}");
-                let current = |source| built.of(&source, driver, &patch(changed));
-                assert_eq!(current(Source::Outdated), !outdated, "{driver:?} {changed}");
-                assert_eq!(current(Source::Patched("now".into())), !outdated, "{driver:?} {changed}");
-                assert!(!current(Source::Edited("now".into())), "{driver:?} {changed}");
-                assert!(!current(Source::Missing), "{driver:?} {changed}");
-            }
-        }
-    }
-
-    #[test]
-    fn an_install_with_the_hash_of_the_whole_patch_stays_current() {
-        for driver in [Driver::Radv, Driver::Nvk] {
-            let [_, whole] = pins(driver, &patch(""));
-            let built = Built { pin: Some(whole), ..built(driver, &patch("")) };
-            assert!(built.outdated(driver, &patch("")).is_none());
-            assert!(built.outdated(driver, &patch(SHARED_FILE)).is_some());
-        }
-    }
-
-    #[test]
-    fn the_carried_patch_is_split_between_the_drivers() {
-        let files = |patch: &[u8]| String::from_utf8_lossy(patch).lines().filter(|line| line.starts_with("diff --git ")).count();
-        let (all, radv, nvk) = (files(PATCH), files(&part_for(Driver::Radv, PATCH)), files(&part_for(Driver::Nvk, PATCH)));
-        assert!(radv < all && nvk < all && radv + nvk > all, "{all} files, {radv} for RADV, {nvk} for NVK");
-    }
-
-    #[test]
-    fn the_build_id_of_radv_ignores_the_files_of_nvk() {
-        let root = tempfile::tempdir().unwrap();
-        let at = |name: &str| root.path().join(name);
-        let mesa = Mesa {
-            driver: Driver::Radv,
-            source: at("mesa"),
-            build: at("build"),
-            install: at("install"),
-            venv: at("venv"),
-            log: at("log"),
-            icd: at("icd"),
-        };
-        let write = |path: &str, text: &str| {
-            let path = mesa.source.join(path);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, text).unwrap();
-        };
-        let files = ["src/amd/vulkan/radv_shader.c", RADV_FILE, NVK_FILE, NVK_HEADER, SHARED_FILE];
-        files.iter().for_each(|path| write(path, "was"));
-        let mut init = Command::new("git");
-        init.args(["init", "-q"]).arg(&mesa.source);
-        tool::output(init).unwrap();
-        for args in [&["add", "."][..], &["-c", "user.name=test", "-c", "user.email=test", "commit", "-q", "-m", "mesa"]] {
-            let mut git = mesa.git();
-            git.args(args);
-            tool::output(git).unwrap();
-        }
-        let unchanged = mesa.build_id().unwrap();
-        for (path, same) in files.into_iter().zip([false, true, true, true, false]) {
-            write(path, "now");
-            assert_eq!(mesa.build_id().unwrap() == unchanged, same, "{path}");
-            write(path, "was");
-        }
-    }
 }

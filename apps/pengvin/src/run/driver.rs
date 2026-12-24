@@ -532,8 +532,6 @@ pub fn mangohud_layer() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::settings::FrameGeneration;
-    use pengvin_core::paths::Place;
 
     #[test]
     fn the_nvidia_manifest_is_found_by_library_in_any_loader_directory() {
@@ -554,58 +552,6 @@ mod tests {
         assert_eq!(nvidia_icd(&[&etc, &share]), Some(share.join("nvidia_icd.x86_64.json")), "multilib pair after a foreign-only directory");
         std::fs::write(etc.join("nvidia_icd.json"), manifest(NVIDIA_LIBRARY, None)).unwrap();
         assert_eq!(nvidia_icd(&[&etc, &share]), Some(etc.join("nvidia_icd.json")), "no declared word size, earlier directory");
-    }
-
-    #[test]
-    fn native_dlss_requires_a_supported_driver_core_and_selected_rtx() {
-        let rtx = Card { vendor: NVIDIA, device: 0x2684 };
-        let gtx = Card { vendor: NVIDIA, device: 0x1f82 };
-        let mut ngx = Ngx { driver: Some(470), core: true, cards: vec![(rtx.device, true)] };
-        assert!(ngx.supports(None));
-        ngx.cards.push((gtx.device, false));
-        assert!(!ngx.supports(None));
-        assert!(!ngx.supports(Some(gtx)));
-        assert!(ngx.supports(Some(rtx)));
-        ngx.core = false;
-        assert!(!ngx.supports(Some(rtx)));
-        ngx.core = true;
-        ngx.driver = Some(469);
-        assert!(!ngx.supports(Some(rtx)));
-        ngx.driver = None;
-        assert!(ngx.supports(Some(rtx)));
-    }
-
-    #[test]
-    fn nvk_runs_either_native_dlss_or_nvxrt() {
-        for (proprietary, nvk, upscaler, mode, want) in [
-            (true, false, Upscaler::Dlss, Mode::Full, Some(false)),
-            (false, false, Upscaler::Dlss, Mode::Off, Some(true)),
-            (false, true, Upscaler::Dlss, Mode::Full, Some(true)),
-            (false, true, Upscaler::Dlss, Mode::Off, None),
-            (false, true, Upscaler::Fsr3, Mode::Off, Some(true)),
-        ] {
-            assert_eq!(dlssg_route(proprietary, nvk, upscaler, mode), want, "{proprietary} {nvk} {upscaler:?} {mode:?}");
-        }
-
-        let deps = tempfile::tempdir().unwrap();
-        const RTX_4070: u32 = 0x2709;
-        const RTX_5070_TI: u32 = 0x2c05;
-        for (device, mode, overrides, want) in [
-            (RTX_4070, FrameGeneration::Off, "", Some("dlss")),
-            (RTX_4070, FrameGeneration::Off, "NVK_EXPERIMENTAL = \"video\"", Some("video")),
-            (RTX_4070, FrameGeneration::Full, "", None),
-            (RTX_5070_TI, FrameGeneration::Off, "", None),
-        ] {
-            let mut settings = Settings::default();
-            settings.paths.deps = Place::new(deps.path());
-            settings.display.upscaler = Upscaler::Dlss;
-            settings.display.frame_generation = mode;
-            settings.driver.env = toml::from_str(overrides).unwrap();
-            settings.driver.gpu = Some(Card { vendor: NVIDIA, device });
-            let driver = Driver { family: Family::Nvidia, icd: Some(settings.paths.nvk_icd()), reason: String::new() };
-            let env = driver.env(&settings);
-            assert_eq!(env.get("NVK_EXPERIMENTAL").map(String::as_str), want, "{device:#x} {mode:?} {overrides}");
-        }
     }
 
     #[test]

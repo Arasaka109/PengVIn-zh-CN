@@ -19,10 +19,6 @@ pub(super) fn answer(name: &'static str, f: impl FnMut(&[u64]) -> u64 + 'static)
     ANSWERS.with(|a| a.borrow_mut().insert(name, Box::new(f)));
 }
 
-pub(super) fn calls() -> Vec<(&'static str, Vec<u64>)> {
-    CALLS.with(|c| c.borrow().clone())
-}
-
 pub(super) fn calls_of(name: &str) -> Vec<Vec<u64>> {
     CALLS.with(|c| {
         c.borrow()
@@ -42,10 +38,6 @@ pub(super) fn clear() {
     reset();
     ANSWERS.with(|a| a.borrow_mut().clear());
     layer(|l| *l = Model::default());
-}
-
-pub(super) fn names() -> Vec<&'static str> {
-    CALLS.with(|c| c.borrow().iter().map(|(n, _)| *n).collect())
 }
 
 fn record(name: &'static str, args: &[u64]) -> u64 {
@@ -140,10 +132,6 @@ stand_ins! {
 virtuals! {
     getter();
     resource_address(a);
-    resource_describe(a, b);
-    virtual_free(a, b, c);
-    texel(a, b, c, d, e, f, g, h, i);
-    layout_plain_size(a);
 }
 
 pub(super) struct Memory {
@@ -225,18 +213,6 @@ pub(super) fn object(memory: &mut Memory, slot: usize, f: usize) -> usize {
 pub(super) fn resource_address_fn() -> usize {
     resource_address as *const () as usize
 }
-pub(super) fn resource_describe_fn() -> usize {
-    resource_describe as *const () as usize
-}
-pub(super) fn virtual_free_fn() -> usize {
-    virtual_free as *const () as usize
-}
-pub(super) fn texel_fn() -> usize {
-    texel as *const () as usize
-}
-pub(super) fn layout_plain_size_fn() -> usize {
-    layout_plain_size as *const () as usize
-}
 
 fn tls_block() -> Option<usize> {
     TLS.with(|t| *t.borrow())
@@ -244,10 +220,6 @@ fn tls_block() -> Option<usize> {
 
 thread_local! {
     static TLS: RefCell<Option<usize>> = const { RefCell::new(None) };
-}
-
-pub(super) fn set_tls_block(block: Option<usize>) {
-    TLS.with(|t| *t.borrow_mut() = block);
 }
 
 pub(super) fn title() -> (Memory, At) {
@@ -280,17 +252,10 @@ pub(super) enum Said {
         row_prefix: usize,
     },
     Level(u64, u32, u32),
-    TryLevel(u64, u32, u32),
+    TryLevel,
     CachedLevel0,
     RowPrefix(u64, usize),
-    Note(Note),
-}
-
-#[derive(Clone)]
-pub(super) enum Try {
-    Ready(Plain),
-    NotYet,
-    Dead,
+    Note,
 }
 
 #[derive(Default)]
@@ -304,7 +269,6 @@ pub(super) struct Model {
     pub(super) shown: HashMap<u64, u32>,
     pub(super) levels: HashMap<(u64, u32), Plain>,
     pub(super) slices: HashMap<(u64, u32, u32), Plain>,
-    pub(super) tries: HashMap<(u64, u32), Try>,
     pub(super) prefixes: HashMap<u64, Arc<[u8]>>,
     pub(super) contents: HashMap<u64, u64>,
     pub(super) answered: HashSet<u64>,
@@ -409,13 +373,9 @@ impl MipStream for Fake {
         })
         .ok_or(ReadError::NotShown { handle })
     }
-    fn try_level(&self, handle: u64, level: u32, slice: u32) -> Result<Option<Plain>, ReadError> {
-        say(Said::TryLevel(handle, level, slice));
-        match layer(|l| l.tries.get(&(handle, level)).cloned()) {
-            Some(Try::Ready(plain)) => Ok(Some(plain)),
-            Some(Try::NotYet) => Ok(None),
-            Some(Try::Dead) | None => Err(ReadError::NotShown { handle }),
-        }
+    fn try_level(&self, handle: u64, _level: u32, _slice: u32) -> Result<Option<Plain>, ReadError> {
+        say(Said::TryLevel);
+        Err(ReadError::NotShown { handle })
     }
     fn cached_level0(&self, handle: u64) -> Result<Arc<Plain>, ReadError> {
         say(Said::CachedLevel0);
@@ -427,8 +387,8 @@ impl MipStream for Fake {
         say(Said::RowPrefix(handle, len));
         layer(|l| l.prefixes.get(&handle).cloned())
     }
-    fn note(&self, what: Note) {
-        say(Said::Note(what));
+    fn note(&self, _what: Note) {
+        say(Said::Note);
     }
 }
 

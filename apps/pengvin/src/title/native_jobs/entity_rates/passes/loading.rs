@@ -10,6 +10,7 @@ const WAITING: usize = 0xa02_dfb8;
 
 struct Title {
     start: unsafe extern "win64" fn(*mut u8),
+    clear_parts: unsafe extern "win64" fn(),
     release: unsafe extern "win64" fn(*mut u8, *mut u8),
 }
 
@@ -22,6 +23,7 @@ unsafe extern "win64" fn start(pass: *mut u8) {
         if ran {
             (title.start)(pass);
         } else {
+            (title.clear_parts)();
             (title.release)(at(WAITING), std::ptr::null_mut());
         }
     }
@@ -57,6 +59,10 @@ pub(super) unsafe fn install(base: usize) -> Result<(), ReplaceError> {
         0x4a_b570,
         0x4a_b596,
         "fe242411c1951081a83946b2155a6f545afe2b2dda0d10f90d06bbbc03de96aa",
+    ) && same(
+        0x275_3410,
+        0x275_345d,
+        "e12ffdc9996626c262412686d576f6acd1067c4f45fbd2cee12be76c307d56ab",
     );
     if !known {
         tracing::warn!("loading pass: keeping the title's own");
@@ -66,6 +72,9 @@ pub(super) unsafe fn install(base: usize) -> Result<(), ReplaceError> {
         Title {
             start: std::mem::transmute::<usize, unsafe extern "win64" fn(*mut u8)>(
                 base + 0xca_33e0,
+            ),
+            clear_parts: std::mem::transmute::<usize, unsafe extern "win64" fn()>(
+                base + 0x275_3410,
             ),
             release: std::mem::transmute::<usize, unsafe extern "win64" fn(*mut u8, *mut u8)>(
                 base + 0x3e8_1640,

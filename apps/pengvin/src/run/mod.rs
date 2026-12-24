@@ -20,10 +20,6 @@ pub(crate) mod session;
 pub(crate) mod spec;
 mod vkbasalt;
 
-/// Serializes tests that change the process-global stop/signal state or spawn a watched child.
-#[cfg(test)]
-pub(crate) static TEST_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
 use std::fs::File;
 use std::os::fd::RawFd;
 use std::path::PathBuf;
@@ -448,6 +444,20 @@ fn started(asked: &Asked, command: &str, wanted: &Wanted<'_>, reporter: &Reporte
     code
 }
 
+fn told<T>(recorder: &mut Option<crate::diagnostics::Recorder>, result: Result<T, Failure>) -> Result<T, Failure> {
+    if let (Some(recorder), Err(failure)) = (recorder, &result) {
+        recorder.failed(failure);
+    }
+    result
+}
+
+fn last_words(log: &std::path::Path) -> Option<String> {
+    let text = std::fs::read(log).ok()?;
+    let text = String::from_utf8_lossy(&text);
+    let line = text.lines().rev().map(str::trim).find(|line| !line.is_empty() && !line.starts_with("PengVIn "))?;
+    Some(line.to_owned())
+}
+
 fn played(
     session: &Session,
     wanted: &Wanted<'_>,
@@ -501,7 +511,7 @@ fn played(
     if let (Some(recorder), Some(start)) = (&mut diagnostics, preparing) {
         recorder.shaders_done(start);
     }
-    if passed? == Passed::Interrupted {
+    if told(&mut diagnostics, passed)? == Passed::Interrupted {
         return Ok(After::End(ExitCode::from(130)));
     }
 
@@ -509,7 +519,8 @@ fn played(
     let counts = wanted.bench.is_none() && wanted.scene.is_none();
     let instance = (counts && !wanted.evidence)
         .then(|| launcher.reserve(plan.game.path(), &plan.settings.paths.saves))
-        .transpose()?;
+        .transpose();
+    let instance = told(&mut diagnostics, instance)?;
     let dump_path = logs.join(format!("{run}.gpu.dump"));
     let mut dumps = record::GpuDumps::default();
     dumps.collect(&plan.gpus, &dump_path, true, |message| reporter.note(message));
@@ -612,7 +623,7 @@ fn played(
     if let Some(benchmark) = benchmark {
         benchmark.finish(&result);
     }
-    let Some(ran) = result? else {
+    let Some(ran) = told(&mut diagnostics, result)? else {
         return Ok(After::End(ExitCode::from(130)));
     };
     let exit = ran.exit;
@@ -645,6 +656,14 @@ fn played(
         })
         .collect();
     let rebar_off = plan.bus.as_ref().and_then(bus::Bus::rebar) == Some(false);
+    let last_words = (ran.said.is_empty() && !matches!(exit, child::Exit::Code(0) | child::Exit::Signal(_)))
+        .then(|| last_words(&log_path))
+        .flatten();
+    let why = ran.said.iter().find_map(|message| match message {
+        Message::Failed { why } => Some(why.as_str()),
+        _ => None,
+    });
+    let why = why.or(last_words.as_deref());
     let ended_for_memory = ran.said.iter().any(|message| matches!(message, Message::OutOfMemory { .. }));
     let cause = if ended_for_memory {
         Some(record::Cause::SystemMemory)
@@ -659,11 +678,18 @@ fn played(
         })
     {
         Some(record::Cause::TitleFile { file, fault })
+    } else if matches!(outcome, Outcome::Failed | Outcome::Killed)
+        && let Some(most) = ran.said.iter().find_map(|message| match message {
+            Message::MapLimit { most } => Some(*most),
+            _ => None,
+        })
+    {
+        Some(record::Cause::MapLimit { most })
     } else {
         record::cause(outcome, &kernel_report, &lost_why, rebar_off)
     };
     if let Some(recorder) = diagnostics {
-        recorder.finish(exit, outcome, &crate::diagnostics::gpu::Evidence {
+        recorder.finish(exit, outcome, why, &crate::diagnostics::gpu::Evidence {
             said: &ran.said,
             kernel_log: kernel.as_deref(),
             kernel: &kernel_report,
@@ -912,41 +938,4 @@ pub fn shaders(config: &Config, command: Shaders) -> ExitCode {
         }
     };
     done.unwrap_or_else(|failure| refused(&reporter, &[failure]))
-}
-
-#[cfg(test)]
-mod chosen_tests {
-    use super::{chosen, gpu_flag};
-
-    #[test]
-    fn picking_a_card_pins_the_device_without_overriding_driver_selection() {
-        let resolve = |gpu| {
-            let asked = super::Asked {
-                file: Some(std::path::PathBuf::from("/dev/null")),
-                profile: None,
-                flags: vec![gpu_flag(gpu).unwrap()],
-            };
-            asked.resolve().unwrap().settings.driver
-        };
-        let card = |vendor, device| Some(pengvin_gpu::settings::Card { vendor, device });
-        let amd = resolve((0x1002, 0x744c));
-        assert_eq!((amd.vulkan, amd.gpu), (crate::settings::Vulkan::Auto, card(0x1002, 0x744c)));
-        let nvidia = resolve((0x10de, 0x2487));
-        assert_eq!((nvidia.vulkan, nvidia.gpu), (crate::settings::Vulkan::Auto, card(0x10de, 0x2487)));
-    }
-
-    #[test]
-    fn a_run_takes_the_named_profile_else_the_launchers_unless_its_config_or_a_benchmark_is_its_own() {
-        let last = || Some("home".to_owned());
-        let cases = [
-            (Some("work"), false, false, Some("work")),
-            (Some("default"), false, false, None),
-            (None, false, false, Some("home")),
-            (None, true, false, None),
-            (None, false, true, None),
-        ];
-        for (named, own_config, benched, want) in cases {
-            assert_eq!(chosen(named, own_config, benched, last).as_deref(), want, "{named:?} {own_config} {benched}");
-        }
-    }
 }

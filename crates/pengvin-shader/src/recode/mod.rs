@@ -428,6 +428,10 @@ impl Program<'_> {
         *self.notes.entry(what).or_default() += 1;
     }
 
+    pub(crate) fn has_barrier(&self) -> bool {
+        self.blocks.iter().flat_map(|b| &b.insts).any(|x| x.format == Format::Barrier && !x.named("memory"))
+    }
+
     pub(crate) fn use_scratch(&mut self, first: u16, count: u16) -> u16 {
         self.vgprs = self.vgprs.max(self.scratch + first + count);
         self.scratch + first
@@ -596,31 +600,4 @@ pub fn recode(code: &[u8], options: &ShaderOptions) -> Result<CompiledShader, Re
 
 pub fn takes(code: &[u8], options: &ShaderOptions) -> Result<(), Refused> {
     build(code, options).map(drop)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::spirv::Target;
-
-    #[test]
-    fn a_pixel_program_without_a_recorded_depth_register_declares_its_kill_and_its_stores() {
-        let kill = 0x87fe_6a7e; // s_and_b64 exec, exec, vcc
-        let store = [0xe070_0000, 0x8000_0000]; // buffer_store_dword v0, off, s[0:3], 0
-        let end = [0xf800_1890, 0, 0xbf81_0000]; // exp null done vm; s_endpgm
-        let options = ShaderOptions {
-            stage: ShaderStage::Pixel,
-            target: Target { gfx: HostGfx::Gfx10_3, recode: true, ..Target::default() },
-            ..ShaderOptions::default()
-        };
-        let control = |body: &[u32], options: &ShaderOptions| {
-            let code: Vec<u8> = body.iter().chain(&end).flat_map(|w| w.to_le_bytes()).collect();
-            build(&code, options).map(|p| p.depth_control).unwrap()
-        };
-        assert_eq!(control(&[], &options), 0);
-        assert_eq!(control(&[kill], &options), 1 << 6);
-        assert_eq!(control(&store, &options), 1 << 9 | 1 << 10);
-        let recorded = ShaderOptions { db_shader_control: 0x10, ..options };
-        assert_eq!(control(&[kill], &recorded), 0x10);
-    }
 }

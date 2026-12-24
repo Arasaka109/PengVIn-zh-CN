@@ -2622,7 +2622,7 @@ msgid "Delete this file?"
 msgstr ""
 
 #: crates/pengvin-gui/ui/privacy.slint
-msgid "With either permission"
+msgid "With Performance or Stability"
 msgstr ""
 
 #: crates/pengvin-gui/ui/privacy.slint
@@ -2675,6 +2675,18 @@ msgstr ""
 
 #: crates/pengvin-gui/ui/privacy.slint
 msgid "Error codes, active threads, functions and modules involved in a crash, and graphics driver faults."
+msgstr ""
+
+#: crates/pengvin-gui/ui/privacy.slint
+msgid "Mod names"
+msgstr ""
+
+#: crates/pengvin-gui/ui/privacy.slint
+msgid "Your mods"
+msgstr ""
+
+#: crates/pengvin-gui/ui/privacy.slint
+msgid "Names and versions of the mods turned on, and which ones were running in a crash."
 msgstr ""
 
 #: crates/pengvin-gui/ui/privacy.slint
@@ -4035,6 +4047,14 @@ msgstr ""
 
 #: apps/pengvin/src/graphics_ui/impact.rs
 msgid "Can improve FPS when the GPU limits performance."
+msgstr ""
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Shortens the wait of frames that are late and leaves the others alone."
+msgstr ""
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Off uses the earlier frame pacing."
 msgstr ""
 
 #: apps/pengvin/src/graphics_ui/impact.rs
@@ -6333,10 +6353,6 @@ msgstr ""
 msgid "System language"
 msgstr ""
 
-#: apps/pengvin/src/gui/mod.rs
-msgid "This nvngx_dlssnr.dll {version} is modified or damaged. Choose NVIDIA's original file."
-msgstr ""
-
 #: apps/pengvin/src/gui/mods/browser.rs
 msgid "Single mod · {commit}"
 msgstr ""
@@ -6819,6 +6835,10 @@ msgstr ""
 
 #: apps/pengvin/src/gui/privacy.rs
 msgid "Failures and system details, without memory dumps."
+msgstr ""
+
+#: apps/pengvin/src/gui/privacy.rs
+msgid "Names and versions of your mods, in stability reports."
 msgstr ""
 
 #: apps/pengvin/src/gui/privacy.rs
@@ -8154,6 +8174,10 @@ msgid "Disk error reading {file}"
 msgstr ""
 
 #: apps/pengvin/src/gui/view.rs
+msgid "vm.max_map_count is too low"
+msgstr ""
+
+#: apps/pengvin/src/gui/view.rs
 msgid "Exited normally"
 msgstr ""
 
@@ -9103,6 +9127,14 @@ msgstr ""
 
 #: apps/pengvin/src/settings.rs
 msgid "Can raise the frame rate when the graphics card is the limit."
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
+msgid "Late-frame catch-up"
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
+msgid "Shows late generated frames sooner, which can make motion less even."
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
@@ -10415,6 +10447,10 @@ msgstr ""
 
 #: apps/pengvin/src/setup/dlssnr.rs
 msgid "This file isn't nvngx_dlssnr.dll. Choose version {versions}, or its ZIP."
+msgstr ""
+
+#: apps/pengvin/src/setup/dlssnr.rs
+msgid "This nvngx_dlssnr.dll {version} is modified or damaged. Choose NVIDIA's original file."
 msgstr ""
 
 #: apps/pengvin/src/setup/dlssnr.rs

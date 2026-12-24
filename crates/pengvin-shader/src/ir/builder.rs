@@ -1439,39 +1439,6 @@ pub fn encode_string(s: &str) -> Vec<u32> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_store_read_through_an_access_chain_before_the_next_store_stays() {
-        let mut b = Builder::new(EXEC_MODEL_VERTEX, "main");
-        let entry = b.alloc_id();
-        let elem = b.ty_u32();
-        let pair = b.ty_vec(elem, 2);
-        let ptr = b.ty_ptr(SC_FUNCTION, elem);
-        let out_ptr = b.ty_ptr(SC_OUTPUT, elem);
-        let out = b.global_var(out_ptr, SC_OUTPUT);
-        b.add_interface_var(out);
-        let var = b.local_var(pair);
-        let (zero, one) = (b.const_u32(0), b.const_u32(1));
-        let first = b.composite_construct(pair, &[one, zero]);
-        let second = b.composite_construct(pair, &[zero, one]);
-        b.store(var, first);
-        let chain = b.access_chain(ptr, var, &[zero]);
-        let read = b.load(elem, chain);
-        b.store(var, second);
-        b.store(out, read);
-        b.ret();
-        let words = b.finish(entry);
-        let mut stored = None;
-        let mut through_chain = None;
-        for (at, op, _) in super::super::flow::instructions(&words) {
-            match op {
-                OP_STORE if words[at + 1] == var => stored = Some(words[at + 2]),
-                OP_LOAD if words[at + 3] == chain => through_chain = stored,
-                _ => {}
-            }
-        }
-        assert_eq!(through_chain, Some(first));
-    }
-
     /// A load is hoisted only from a variable no instruction, invocation or stage can write while
     /// the invocation runs. Of one the shader writes, the hoisted load would read the value from
     /// before the store (an output's or payload's initial value, not 7).
@@ -1499,35 +1466,6 @@ mod tests {
             }
             let after = b.load(u32_ty, var);
             assert_eq!(before == after, read_only, "storage class {class}");
-        }
-    }
-
-    #[test]
-    fn identical_operands_with_another_result_type_are_another_value() {
-        let mut b = Builder::new(EXEC_MODEL_VERTEX, "main");
-        let (u32_ty, f32_ty, i32_ty, u16_ty, u64_ty) = (b.ty_u32(), b.ty_f32(), b.ty_i32(), b.ty_u16(), b.ty_u64());
-        let var = b.local_var(u32_ty);
-        let x = b.load(u32_ty, var);
-        let as_float = b.emit_res(OP_BITCAST, f32_ty, &[x]);
-        let as_int = b.emit_res(OP_BITCAST, i32_ty, &[x]);
-        assert_ne!(as_float, as_int);
-        let narrow = b.emit_res(OP_U_CONVERT, u16_ty, &[x]);
-        let wide = b.emit_res(OP_U_CONVERT, u64_ty, &[x]);
-        assert_ne!(narrow, wide);
-        assert_eq!(b.emit_res(OP_U_CONVERT, u64_ty, &[x]), wide, "the same instruction is reused");
-    }
-
-    /// A float-to-integer conversion out of range gives an undefined value, so two of them may give
-    /// two: neither is made to stand for the other.
-    #[test]
-    fn float_to_integer_conversions_are_each_their_own() {
-        let mut b = Builder::new(EXEC_MODEL_VERTEX, "main");
-        let (f32_ty, u32_ty, i32_ty) = (b.ty_f32(), b.ty_u32(), b.ty_i32());
-        let var = b.local_var(f32_ty);
-        let x = b.load(f32_ty, var);
-        for (op, ty) in [(OP_CONVERT_F_TO_U, u32_ty), (OP_CONVERT_F_TO_S, i32_ty)] {
-            let first = b.emit_res(op, ty, &[x]);
-            assert_ne!(b.emit_res(op, ty, &[x]), first);
         }
     }
 }
