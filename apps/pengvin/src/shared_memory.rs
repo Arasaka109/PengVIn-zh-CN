@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 const MIB: u64 = 1 << 20;
@@ -135,6 +135,20 @@ impl Guard {
 
     fn short(&self, now: Reading) -> bool {
         self.machine.deficit(now) > 0
+    }
+}
+
+/// The RAM the title was given for a card that shares it.
+pub(crate) static SHARING_MIB: AtomicU64 = AtomicU64::new(0);
+
+/// Gives that RAM back where the card has a copy of the title's memory after all. Once the device is made.
+pub(crate) fn settle_limit() {
+    let given = SHARING_MIB.swap(0, Ordering::Relaxed);
+    if given != 0 && !pengvin_gpu::um::shared() {
+        match pengvin_linux::mem::lower_limit(given * MIB) {
+            Ok(()) => tracing::info!(given, "shared memory: the card has its own copy, so the title gets less RAM (MiB)"),
+            Err(why) => tracing::warn!(%why, given, "shared memory: the title keeps the RAM meant for a card that shares it (MiB)"),
+        }
     }
 }
 

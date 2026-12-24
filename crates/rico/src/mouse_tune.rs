@@ -11,8 +11,6 @@ pub struct Tune {
     pub turn_invert_y: bool,
     pub turn_recentre_hold: f32,
     pub turn_vehicle_hold: f32,
-    pub minigame_tap_step: f32,
-    pub minigame_tap_fall: f32,
     pub lockon_flick_counts: f32,
     pub lockon_flick_ms: f32,
     pub sens: Option<f32>,
@@ -31,8 +29,6 @@ const UNSET: Tune = Tune {
     turn_invert_y: false,
     turn_recentre_hold: 2.0,
     turn_vehicle_hold: 1.0,
-    minigame_tap_step: 0.06,
-    minigame_tap_fall: 0.15,
     lockon_flick_counts: 50.0,
     lockon_flick_ms: 120.0,
     sens: None,
@@ -79,8 +75,6 @@ fn checked(text: &str) -> (Tune, bool) {
             "turn_invert_y" => t.turn_invert_y = v != 0.0,
             "turn_recentre_hold" if (0.0..=60.0).contains(&v) => t.turn_recentre_hold = v,
             "turn_vehicle_hold" if (0.0..=60.0).contains(&v) => t.turn_vehicle_hold = v,
-            "minigame_tap_step" if v > 0.0 && v <= 1.0 => t.minigame_tap_step = v,
-            "minigame_tap_fall" if (0.0..=10.0).contains(&v) => t.minigame_tap_fall = v,
             "lockon_flick_counts" if (5.0..=2000.0).contains(&v) => t.lockon_flick_counts = v,
             "lockon_flick_ms" if (16.0..=1000.0).contains(&v) => t.lockon_flick_ms = v,
             "sens" if v >= 0.0 => t.sens = Some(v.max(0.01)),
@@ -90,6 +84,7 @@ fn checked(text: &str) -> (Tune, bool) {
             "full_speed" if v >= 0.0 => t.full_speed = v.max(50.0),
             "deadzone" if v >= 0.0 => t.deadzone = v.min(0.9),
             "curve" if v >= 0.0 => t.curve = v.clamp(0.2, 5.0),
+            "minigame_tap_step" | "minigame_tap_fall" => {}
             _ => valid = false
         }
     }

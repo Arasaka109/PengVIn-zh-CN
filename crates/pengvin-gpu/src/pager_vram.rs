@@ -30,12 +30,16 @@
 //!   the card runs is out, the bytes also go to card memory at once, as a placement's do.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::d3d12x::accounts::BudgetSample;
 use crate::um::{GTT_BIND_FLOOR, PagerHeap, PagerRequest};
+use crate::vk::sent::idle;
+
+pengvin_core::switch!(SMALL_BLOCK_RESERVE = "dev.gpu.small_block_reserve", Nvk, Live,
+    "Keeps 8 empty blocks ready on the card for streamed models instead of 32, and makes more as soon as they run low.");
 
 /// A block of the pager's backing, moved whole.
 pub const BLOCK: usize = 2 << 20;
@@ -46,6 +50,8 @@ const GROWTH: u64 = SLAB as u64;
 const REUSE_HEADROOM: u64 = 1 << 30;
 const REUSE_LIMIT: u64 = 2 << 30;
 pub const SPARE_BLOCKS: usize = GROWTH as usize / BLOCK;
+const FEW_BLOCKS: usize = 8;
+static REFILLER: OnceLock<std::thread::Thread> = OnceLock::new();
 /// The smallest staging buffer made for an upload.
 const STAGING_MIN: u64 = 4 << 20;
 
@@ -360,6 +366,8 @@ pub struct Counts {
     pub placed_card_bytes: u64,
     pub placed_cpu: u64,
     pub placed_cpu_bytes: u64,
+    pub bind_ns: u64,
+    pub slowest_bind_ns: u64,
 }
 
 #[derive(Default)]
@@ -799,6 +807,24 @@ pub fn can_pregrow() -> bool {
     })
 }
 
+pub fn spare_blocks() -> usize {
+    if SMALL_BLOCK_RESERVE.on() { FEW_BLOCKS } else { SPARE_BLOCKS }
+}
+
+pub fn refills_here() {
+    let _ = REFILLER.set(std::thread::current());
+}
+
+fn runs_low() -> bool {
+    SMALL_BLOCK_RESERVE.on() && store(|s| s.free.len() < FEW_BLOCKS)
+}
+
+pub fn refill_if_low() {
+    if runs_low() {
+        keep_free(FEW_BLOCKS);
+    }
+}
+
 fn grant() -> Result<Grant, Bind> {
     enum Source {
         Free(Grant),
@@ -821,7 +847,12 @@ fn grant() -> Result<Grant, Bind> {
         }
     });
     let (bytes, request) = match source {
-        Source::Free(g) => return Ok(g),
+        Source::Free(g) => {
+            if runs_low() && let Some(refiller) = REFILLER.get() {
+                refiller.unpark();
+            }
+            return Ok(g);
+        }
         Source::Grow(bytes, request) => (bytes, request),
         Source::Budget => return Err(Bind::Budget),
     };
@@ -839,12 +870,29 @@ fn grant() -> Result<Grant, Bind> {
 }
 
 pub fn bind(b: usize) -> Bind {
+    let began = idle::asked_ns();
+    let bound = bind_block(b);
+    if began != 0 {
+        let ns = idle::asked_ns().saturating_sub(began);
+        store(|s| {
+            s.counts.bind_ns += ns;
+            s.counts.slowest_bind_ns = s.counts.slowest_bind_ns.max(ns);
+        });
+    }
+    bound
+}
+
+fn bind_block(b: usize) -> Bind {
     let g = match grant() {
         Ok(g) => g,
         Err(why) => return why,
     };
     let memory = store(|s| s.slabs[g.slab as usize].memory);
-    let bound = crate::um::map_gpu_only_keep_cpu(memory, Store::offset(g), BLOCK, b);
+    let bound = if crate::um::joins_binds() {
+        crate::um::map_gpu_only_at_queue_point(memory, Store::offset(g), BLOCK, b)
+    } else {
+        crate::um::map_gpu_only_keep_cpu(memory, Store::offset(g), BLOCK, b)
+    };
     let refused = store(|s| {
         s.after_bind(b, g, bound);
         s.counts.refused
@@ -962,6 +1010,28 @@ pub fn unbind(b: usize) -> Unbound {
         return Unbound::NotBound;
     }
     let restored = crate::um::restore_gpu_identity(b, BLOCK);
+    let (unbound, retired) = let_go(b, restored);
+    if let Some(retired) = retired {
+        crate::d3d12x::sync::retire_submitted(retired);
+    }
+    unbound
+}
+
+pub fn unbind_all(blocks: &[usize]) -> Vec<Unbound> {
+    if blocks.len() < 2 || !crate::um::joins_binds() || !store(|s| blocks.iter().all(|b| s.bound.contains_key(b))) {
+        return blocks.iter().map(|&b| unbind(b)).collect();
+    }
+    let ranges: Vec<(usize, usize)> = blocks.iter().map(|&b| (b, BLOCK)).collect();
+    let restored = crate::um::restore_gpu_identities(&ranges);
+    let (unbound, retired): (Vec<_>, Vec<_>) = blocks.iter().zip(restored).map(|(&b, restored)| let_go(b, restored)).unzip();
+    let retired: Vec<Retired> = retired.into_iter().flatten().collect();
+    if !retired.is_empty() {
+        crate::d3d12x::sync::retire_submitted(retired);
+    }
+    unbound
+}
+
+fn let_go(b: usize, restored: bool) -> (Unbound, Option<Retired>) {
     let Some((g, upto)) = store(|s| {
         let g = s.bound.remove(&b)?;
         s.cancel(b, BLOCK);
@@ -975,17 +1045,16 @@ pub fn unbind(b: usize) -> Unbound {
         }
         Some((g, s.next_upload))
     }) else {
-        return Unbound::NotBound;
+        return (Unbound::NotBound, None);
     };
     if restored {
-        crate::d3d12x::sync::retire_submitted(Retired(g, upto));
-        Unbound::Restored
+        (Unbound::Restored, Some(Retired(g, upto)))
     } else {
         tracing::error!(
             b = format_args!("{b:#x}"),
             "pager vram: the card could not be given the RAM back under a block; its card memory is kept out of use"
         );
-        Unbound::Refused
+        (Unbound::Refused, None)
     }
 }
 
@@ -1031,10 +1100,14 @@ pub unsafe fn place(a: usize, b: usize, len: usize) -> Placed {
         }
         crate::um::transfer_buffer_at(at as u64, len as u64)
     };
-    store(|s| {
+    let placed = store(|s| {
         // SAFETY: the caller's; slabs' CPU mappings are writable for the process.
         unsafe { place_in(s, &STAGED, crate::d3d12x::queue::card_waits_running, a, b, len, source) }
-    })
+    });
+    if crate::um::joins_binds() && crate::d3d12x::queue::card_waits_running() {
+        crate::um::flush_pending_reveals_overlapping(b, len);
+    }
+    placed
 }
 
 /// [`place`] into `s`, `staged` its [`STAGED`] and `card_waits` its `card_waits_running`.
@@ -1146,6 +1219,13 @@ pub(crate) fn staged() -> bool {
     STAGED.load(Ordering::SeqCst)
 }
 
+pub(crate) fn waiting_bytes() -> u64 {
+    if !staged() {
+        return 0;
+    }
+    store(|s| s.pending.iter().map(|w| w.len() as u64).sum())
+}
+
 /// A recorded upload: its staging buffer and id, kept until its prologue finished on the card.
 pub(crate) struct Upload {
     id: u64,
@@ -1231,6 +1311,9 @@ pub(crate) fn record(vk: &crate::d3d12x::backend::VkBackend, cmd: crate::vk::ffi
     if !staged() {
         return None;
     }
+    if crate::um::joins_binds() {
+        crate::um::flush_at_queue_point();
+    }
     let (writes, spare, id, buffers) = store(|s| {
         // SAFETY: a waiting piece's chunk is live (a release cancels its piece under this lock);
         // slabs' CPU mappings are writable.
@@ -1289,6 +1372,9 @@ pub(crate) fn record(vk: &crate::d3d12x::backend::VkBackend, cmd: crate::vk::ffi
             }
         }
     }
+    crate::d3d12x::pass_time::about(|| "streamed blocks".to_owned());
+    crate::d3d12x::pass_time::inner(cmd, crate::d3d12x::pass_time::Inner::Uploads);
+    crate::d3d12x::pass_time::copied(cmd, all);
     let mut regions: Vec<crate::d3d12x::backend::VkBufferCopy> = Vec::with_capacity(steps.len().min(32));
     let mut cur_pair: Option<(u64, u64)> = None;
     let flush_copies = |pair: &mut Option<(u64, u64)>, regs: &mut Vec<crate::d3d12x::backend::VkBufferCopy>| {

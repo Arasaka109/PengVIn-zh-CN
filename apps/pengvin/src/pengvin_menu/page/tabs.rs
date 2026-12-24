@@ -9,7 +9,6 @@ use crate::settings::{AntiAliasing, AspectRatio, FrameGeneration, NeuralLayers, 
 use crate::tree_lod;
 use pengvin_core::hud::{Corner, Level};
 use pengvin_game::pad_effects::{LightBarColor, LightBarLevel};
-use pengvin_gpu::settings::FrameStart;
 use pengvin_hle::modules::fidelityfx::{self, models::Fsr4Model};
 use pengvin_runtime::script_hook::benchmark_availability;
 use std::ffi::CStr;
@@ -114,7 +113,7 @@ static PLACED: &[Setting] = &[
     choice(Control { id: ids::SID_OUT_RES, read: config::output_res_preset, write: choose_output, keys: &[shared::OUTPUT] }, (0x5056_0203, c"Output Resolution"), (0x5056_0204, c"Size of the final picture."), Last::Live(config::output_res_last), Label::Each(output_label)).noted(output_note),
     rate(SID_FPS_CAP, (0x5056_0205, c"Frame Rate Limit"), (0x5056_0206, c"Move past 240 to uncap gameplay.")).noted(rate_note),
     toggle(SID_VSYNC, (0x5056_0207, c"VSync"), (0x5056_0208, c"Stops tearing. Adds some input lag.")).noted(vsync_note),
-    choice(SID_FRAME_START, (0x5056_0329, c"Low Latency"), (0x5056_032a, c"GPU Wait can reduce input lag at the cost of frame rate."), Last::Open(config::frame_start_last), Label::List(FrameStart::MENU)),
+    choice(SID_FRAME_START, (0x5056_0329, c"Low Latency"), (0x5056_032a, c"GPU Wait can reduce input lag at the cost of frame rate."), Last::Open(config::frame_start_last), Label::Each(config::frame_start_label)),
     slider(SID_GAMMA, (0x5056_0209, c"Gamma"), (0x5056_020a, c"Midtone brightness. 15 is the middle."), crate::settings::Gamma::STEPS),
     fov(SID_FOV_THIRD_FOOT, Cam::ThirdFoot),
     fov(SID_FOV_THIRD_VEHICLE, Cam::ThirdVehicle),

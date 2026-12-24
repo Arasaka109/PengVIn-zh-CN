@@ -147,6 +147,11 @@ pub(crate) fn resolved_by_half() -> u64 {
     BY_HALF.load(Ordering::Relaxed)
 }
 
+pub(super) fn try_exact_view(words: &Tsharp) -> Option<View> {
+    let table = view_shards()[view_shard_index(&half(words))].0.try_read().ok()?;
+    table.views.get(words).copied()
+}
+
 pub(crate) fn exact_view(words: &Tsharp) -> Option<View> {
     lookup(words, false)
 }

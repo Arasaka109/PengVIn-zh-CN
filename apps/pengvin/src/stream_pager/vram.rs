@@ -23,12 +23,16 @@ use pengvin_game::hooks::PlaceFamily;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
+pengvin_core::switch!(TOLD_LANDINGS = "dev.gpu.told_landings", Nvk, Live,
+    "Sends the card what is loaded from disk into a streamed model it already copied.");
+
 /// The backing's block.
 const GRAIN: usize = super::backing::GRAIN;
 
 /// Writes told ([`written`]) and their bytes, and staged writes a release dropped.
 static WRITTEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static CANCELLED: AtomicU64 = AtomicU64::new(0);
+static LANDED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// The pieces of `[at, at + len)` split at the `grain`-sized blocks of a window based at `base`.
 fn pieces(at: usize, len: usize, base: usize, grain: usize) -> Vec<Range<usize>> {
     let end = at + len;
@@ -153,6 +157,30 @@ pub(crate) fn written(at_a: usize, len: usize) -> u64 {
         }
         unplaced_written(l, w, vram, at_a, len)
     })
+}
+
+pub(super) fn landed(at: usize, len: usize) {
+    if !TOLD_LANDINGS.on() {
+        return;
+    }
+    let Some(w) = ledger::windows().filter(|w| len != 0 && w.overlaps_a(at, len)) else {
+        return;
+    };
+    ledger::ledger(|l| {
+        for (b, part) in to_stage(l, w, ledger::switches().vram, at, len) {
+            let bytes = unsafe { std::slice::from_raw_parts(part.start as *const u8, part.len()) };
+            LANDED[0].fetch_add(1, Relaxed);
+            LANDED[1].fetch_add(pengvin_gpu::pager_vram::stage(b, bytes), Relaxed);
+        }
+    });
+}
+
+pub(crate) fn late_landings() -> [u64; 2] {
+    LANDED.each_ref().map(|n| n.load(Relaxed))
+}
+
+pub(crate) fn title_lock_times() -> [u64; 3] {
+    super::held::title_times()
 }
 
 /// A chunk with a card copy was released (its record taken out): its copies waiting and not sent

@@ -3,10 +3,12 @@ use std::rc::Rc;
 
 use super::flow::{Block, blocks_of, functions};
 use super::ops::*;
+use super::numbered::{self, Gives, Takes};
 use super::{Code, Inst, Module};
 
 pub const MAGIC: u32 = 0x5249_5650;
 pub const VERSION: u32 = 1;
+pub const NUMBERED_VERSION: u32 = 3;
 
 const MODE: u32 = 0x8100;
 const VARIABLE: u32 = 0x8101;
@@ -178,6 +180,7 @@ struct Writer<'a> {
     head: Vec<u32>,
     out: Vec<u32>,
     known: HashMap<(u32, u32, Vec<u64>), u32>,
+    specialized: Vec<(u32, u32)>,
     undefined: HashMap<u32, u32>,
     parts: HashMap<u32, Rc<[u32]>>,
     next: u32,
@@ -193,10 +196,89 @@ fn push(out: &mut Vec<u32>, op: u32, words: &[u32]) {
     out.extend_from_slice(words);
 }
 
+pub(crate) struct Interface<'a> {
+    pub location: Option<u32>,
+    pub builtin: Option<u32>,
+    pub component: u32,
+    pub decorations: Vec<u32>,
+    pub width: u32,
+    pub channels: u32,
+    pub float: bool,
+    pub dimensions: &'a [u32],
+}
+
+pub(crate) fn interface(words: &[u32], class: u32) -> Result<Vec<Interface<'_>>, &'static str> {
+    let &[MAGIC, VERSION | NUMBERED_VERSION, _, _, _, ref head @ ..] = words else {
+        return Err("unknown module header");
+    };
+    let mut rest = head;
+    let mut vars = Vec::new();
+    while let Some(&first) = rest.first() {
+        let len = (first >> 16) as usize;
+        let op = first & 0xffff;
+        if len == 0 || len > rest.len() {
+            return Err("invalid instruction length");
+        }
+        if op == FUNCTION {
+            break;
+        }
+        let body = &rest[1..len];
+        rest = &rest[len..];
+        if op != VARIABLE {
+            continue;
+        }
+        let &[_, storage, location, builtin, slot, flags, shape, rank, ref more @ ..] = body else {
+            return Err("short variable declaration");
+        };
+        if storage != class {
+            continue;
+        }
+        let mut decorations = Vec::new();
+        for (flag, decoration) in [
+            (FLAT, DEC_FLAT),
+            (NO_PERSPECTIVE, DEC_NO_PERSPECTIVE),
+            (CENTROID, DEC_CENTROID),
+            (SAMPLE, DEC_SAMPLE),
+            (PER_PRIMITIVE, DEC_PER_PRIMITIVE_EXT),
+            (PER_VERTEX, DEC_PER_VERTEX_KHR),
+        ] {
+            if flags & flag != 0 {
+                decorations.push(decoration);
+            }
+        }
+        vars.push(Interface {
+            location: (location != NONE).then_some(location),
+            builtin: (builtin != NONE).then_some(builtin),
+            component: slot & 0xff,
+            decorations,
+            width: shape & 0xff,
+            channels: shape >> 8 & 0xff,
+            float: shape >> 16 == 2,
+            dimensions: more.get(..rank as usize).ok_or("short variable dimensions")?,
+        });
+    }
+    Ok(vars)
+}
+
+pub(crate) fn specialized_words(words: &[u32], ids: &[u32]) -> HashMap<u32, usize> {
+    let (op, id) = if words[0] == MAGIC { (CONSTANT, 1) } else { (OP_SPEC_CONSTANT, 2) };
+    let mut places = HashMap::new();
+    let mut at = 5;
+    while places.len() < ids.len() && at < words.len() {
+        if words[at] & 0xffff == op && ids.contains(&words[at + id]) {
+            places.insert(words[at + id], at + 3);
+        }
+        at += (words[at] >> 16) as usize;
+    }
+    places
+}
+
 pub fn write(module: &Module) -> Result<Vec<u32>, Refused> {
     let mut w = Writer::new(module);
     w.declare()?;
-    let mut out = vec![MAGIC, VERSION, module.model, 0, module.facts()];
+    let numbered = module.functions.insts.iter().any(|inst| numbered::needed(inst.op));
+    let version = if numbered { NUMBERED_VERSION } else { VERSION };
+    let mut out = vec![MAGIC, version, module.model, 0, module.facts()];
     out.append(&mut w.head);
     let order: Vec<u32> = functions(&module.functions)
         .into_iter()
@@ -243,6 +325,7 @@ impl<'a> Writer<'a> {
             head: Vec::new(),
             out: Vec::new(),
             known: HashMap::new(),
+            specialized: Vec::new(),
             undefined: HashMap::new(),
             parts: HashMap::new(),
             next: module.bound,
@@ -324,6 +407,10 @@ impl<'a> Writer<'a> {
             (OP_CONSTANT, words) => {
                 let value = u64::from(words[0]) | u64::from(words.get(1).copied().unwrap_or(0)) << 32;
                 self.constants.insert(inst.id, (inst.ty, Constant::Scalar(value)));
+                return Ok(());
+            }
+            (OP_SPEC_CONSTANT, &[value]) if self.shape(inst.ty)? == (32, 1) => {
+                self.specialized.push((inst.id, value));
                 return Ok(());
             }
             (OP_CONSTANT_TRUE | OP_CONSTANT_FALSE, _) => {
@@ -642,6 +729,13 @@ impl<'a> Writer<'a> {
         self.known.clear();
         self.undefined.clear();
         self.parts.clear();
+        for (constant, value) in self.specialized.clone() {
+            let entry = id == self.module.entry;
+            if entry {
+                self.emit(CONSTANT, &[constant, 32 | 1 << 8, value]);
+            }
+            self.values[constant as usize] = if entry { Value::One(constant) } else { Value::None };
+        }
         let body = self.body(id);
         let entry = body.blocks[0].label;
         self.walk(&body, entry, None)?;
@@ -739,7 +833,7 @@ impl<'a> Writer<'a> {
                 continue;
             }
             for inst in rest {
-                self.inst(inst)?;
+                self.inst(inst).map_err(|why| format!("{why}, by operation {}", inst.op))?;
             }
             let args = self.code.args(last);
             let after = merge.filter(|m| m.op == OP_SELECTION_MERGE).map(|m| {
@@ -1138,6 +1232,8 @@ impl<'a> Writer<'a> {
             }
             (
                 OP_GROUP_NON_UNIFORM_ANY
+                | OP_GROUP_NON_UNIFORM_ALL
+                | OP_GROUP_NON_UNIFORM_ALL_EQUAL
                 | OP_GROUP_NON_UNIFORM_BALLOT
                 | OP_GROUP_NON_UNIFORM_INVERSE_BALLOT
                 | OP_GROUP_NON_UNIFORM_BROADCAST
@@ -1149,6 +1245,16 @@ impl<'a> Writer<'a> {
                 | OP_GROUP_NON_UNIFORM_QUAD_BROADCAST,
                 &[_, ref of @ ..],
             ) => self.plain(inst, of)?,
+            (
+                OP_GROUP_NON_UNIFORM_QUAD_ANY
+                | OP_GROUP_NON_UNIFORM_QUAD_ALL
+                | OP_DPDX_FINE
+                | OP_DPDY_FINE
+                | OP_DPDX_COARSE
+                | OP_DPDY_COARSE,
+                _,
+            ) => self.plain(inst, args)?,
+            (numbered::FIRST..=numbered::LAST, _) => self.numbered(inst, args)?,
             (OP_GROUP_NON_UNIFORM_QUAD_SWAP, &[_, value, direction]) => {
                 let direction = self.word(direction)?;
                 self.with_words(inst, &[direction], &[value])?;
@@ -1237,6 +1343,59 @@ impl<'a> Writer<'a> {
         Ok(())
     }
 
+    fn numbered(&mut self, inst: &Inst, args: &[u32]) -> Result<(), Refused> {
+        let name = numbered::name(inst.op).ok_or_else(|| format!("instruction {:#x}", inst.op))?;
+        let form = numbered::form(inst.op, args).map_err(|why| format!("{name}: {why}"))?;
+        if args.len() != form.takes.len() {
+            return Err(format!("{name} with {} arguments, not {}", args.len(), form.takes.len()));
+        }
+        let shape = match form.gives {
+            Gives::Nothing => None,
+            _ => Some(self.shape(inst.ty).map_err(|why| format!("{name} gives {why}"))?),
+        };
+        if let Some((bits, n)) = shape {
+            let right = match form.gives {
+                Gives::Words(count) => (bits, n) == (32, count),
+                Gives::Memory => matches!((bits, n), (8 | 16 | 32, 1..=4) | (64, 1..=2)),
+                Gives::Atomic => matches!((bits, n), (32 | 64, 1)),
+                _ => n == 1 && bits >= 16,
+            };
+            if !right {
+                return Err(format!("{name} gives {n} of {bits} bits"));
+            }
+        }
+        let id = shape.map(|_| self.fresh());
+        let mut words = Vec::with_capacity(2 + args.len());
+        if let (Some(id), Some((bits, n))) = (id, shape) {
+            let flags = if inst.op >= numbered::FMULZ { self.flags(inst, args) } else { 0 };
+            words.extend([id, bits | n << 8 | flags]);
+        }
+        for (k, (&arg, takes)) in args.iter().zip(form.takes).enumerate() {
+            let optional = matches!(takes, Takes::WordOrNone | Takes::FlagOrNone);
+            if takes == Takes::Number || optional && arg == numbered::NONE {
+                words.push(if optional { u32::MAX } else { arg });
+                continue;
+            }
+            let given = self.type_of(arg).and_then(|ty| self.shape(ty)).map_err(|why| format!("{name}, argument {k}: {why}"))?;
+            let right = match takes {
+                Takes::Long => given == (64, 1),
+                Takes::Flag | Takes::FlagOrNone => given == (1, 1),
+                Takes::Data => matches!(given, (8 | 16, 1) | (32, 1..=4)),
+                Takes::Result => Some(given) == shape,
+                _ => given == (32, 1),
+            };
+            if !right {
+                return Err(format!("{name}, argument {k}: {} of {} bits", given.1, given.0));
+            }
+            words.push(self.def(arg)?);
+        }
+        self.emit(inst.op, &words);
+        if let Some(id) = id {
+            self.set(inst, Value::One(id));
+        }
+        Ok(())
+    }
+
     fn local(&mut self, inst: &Inst, init: Option<u32>) -> Result<(), Refused> {
         let ty = self.pointee(inst.ty)?;
         let init = init.filter(|init| !matches!(self.constants.get(init), Some((_, Constant::Undefined))));
@@ -1313,6 +1472,18 @@ impl<'a> Writer<'a> {
                         return Err("a block of more than one member".into());
                     }
                     (Place::Global { address, access }, members[k as usize])
+                }
+                (Place::Global { address, access }, Ty::Vector(of, _)) if self.scalar(index).is_some() => {
+                    let by = u64::from(self.word(index)? * (self.shape(of)?.0 / 8));
+                    let address = if by == 0 {
+                        address
+                    } else {
+                        let by = self.literal(64, &[by]);
+                        let to = self.fresh();
+                        self.emit(OP_I_ADD, &[to, 64 | 1 << 8, address, by]);
+                        to
+                    };
+                    (Place::Global { address, access }, of)
                 }
                 (Place::Push(at), Ty::Struct(members)) => {
                     let k = self.word(index)?;

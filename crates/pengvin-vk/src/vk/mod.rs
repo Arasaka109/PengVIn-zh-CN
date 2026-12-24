@@ -13,6 +13,7 @@ pub use commands::{Submission, SubmitBatch, Submitted};
 pub mod compose;
 pub mod compute;
 pub mod context;
+pub mod cuda;
 pub mod descriptors;
 pub mod generated;
 pub mod dlssg;
@@ -24,6 +25,7 @@ pub mod framegen;
 pub(crate) mod ftz_probe;
 mod graphics;
 pub mod harness;
+pub mod heap;
 #[cfg(test)]
 mod recode_diff_tests;
 pub mod hdr_surface;
@@ -34,19 +36,26 @@ pub mod in_order;
 pub mod labels;
 mod layout;
 pub mod memory;
+pub mod native_heap;
 pub mod ngx;
+pub mod planes;
 pub mod probe;
 #[cfg(feature = "frame-work")]
 pub mod recorded;
 pub mod provider;
+pub mod reflex;
+pub mod sent;
 mod sparse_image;
 pub mod retile;
 pub(crate) mod shown;
+pub mod shared_targets;
 mod smem_shadow;
+pub mod stalls;
 pub mod swapchain;
 pub mod tape;
 pub mod texture_heap;
 pub mod trail;
+pub mod warps;
 
 #[cfg(test)]
 mod instructions;
@@ -106,6 +115,7 @@ pub(crate) fn report_physical_device(vendor: u32, device: u32, name: &str) {
 pub enum VkError {
     Loader(String),
     Vulkan(&'static str, VkResult),
+    NoRoom,
     Unsupported(String),
     InvalidArgument(String),
 }
@@ -154,6 +164,7 @@ impl fmt::Display for VkError {
         match self {
             Self::Loader(msg) => write!(f, "Vulkan loader error: {msg}"),
             Self::Vulkan(op, code) => write!(f, "{op} failed with VkResult({code})"),
+            Self::NoRoom => f.write_str("no room for the image where it was to go"),
             Self::Unsupported(msg) => write!(f, "Vulkan unsupported: {msg}"),
             Self::InvalidArgument(msg) => write!(f, "Vulkan invalid argument: {msg}"),
         }
@@ -184,5 +195,9 @@ impl VkContext {
     #[inline]
     pub fn sampler_ssharp(&self, info: &SamplerDesc) -> Result<(ffi::VkSampler, [u32; 4]), VkError> {
         self.descriptors().sampler_ssharp(info)
+    }
+
+    pub fn place_sampler(&self, info: &SamplerDesc, number: u32) -> Result<(), VkError> {
+        self.descriptors().place_sampler(info, number)
     }
 }

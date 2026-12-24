@@ -4,6 +4,7 @@
 use std::ffi::{CStr, c_char, c_void};
 
 mod draw;
+pub mod pass;
 pub use draw::{BufferScope, BufferScopeDep, DrawCommands, SetValue};
 
 pub type VkBool32 = u32;
@@ -103,6 +104,7 @@ pub const VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO: VkStructureType = 29;
 pub const VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO: VkStructureType = 30;
 pub const VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO: VkStructureType = 31;
 pub const VK_STRUCTURE_TYPE_SAMPLER_REDUCTION_MODE_CREATE_INFO: VkStructureType = 1000130001;
+pub const VK_STRUCTURE_TYPE_OPAQUE_CAPTURE_DESCRIPTOR_DATA_CREATE_INFO_EXT: VkStructureType = 1_000_316_010;
 pub const VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO: VkStructureType = 32;
 pub const VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO: VkStructureType = 33;
 pub const VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO: VkStructureType = 34;
@@ -117,9 +119,15 @@ pub const VK_STRUCTURE_TYPE_XCB_SURFACE_CREATE_INFO_KHR: VkStructureType = 1_000
 pub const VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR: VkStructureType = 1_000_006_000;
 pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2: VkStructureType = 1_000_059_000;
 pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2: VkStructureType = 1_000_059_001;
+pub const VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2: VkStructureType = 1_000_059_002;
+pub const VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3: VkStructureType = 1_000_360_000;
 pub const VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO: VkStructureType = 1_000_060_000;
 pub const VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO: VkStructureType = 1_000_072_000;
 pub const VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO: VkStructureType = 1_000_072_002;
+pub const VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS: VkStructureType = 1_000_127_000;
+pub const VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO: VkStructureType = 1_000_127_001;
+pub const VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2: VkStructureType = 1_000_146_001;
+pub const VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2: VkStructureType = 1_000_146_003;
 pub const VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO: VkStructureType = 1_000_147_000;
 pub const VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO: VkStructureType =
     1_000_161_000;
@@ -139,7 +147,9 @@ pub const VK_STRUCTURE_TYPE_SUBMIT_INFO_2: VkStructureType = 1_000_314_004;
 pub const VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO: VkStructureType = 1_000_314_005;
 pub const VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO: VkStructureType = 1_000_314_006;
 pub const VK_STRUCTURE_TYPE_HDR_METADATA_EXT: VkStructureType = 1_000_105_000;
+pub const VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT: VkStructureType = 1_000_316_003;
 pub const VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT: VkStructureType = 1_000_316_004;
+pub const VK_STRUCTURE_TYPE_IMAGE_VIEW_HANDLE_INFO_NVX: VkStructureType = 1_000_030_000;
 pub const VK_STRUCTURE_TYPE_COPY_IMAGE_INFO_2: VkStructureType = 1_000_337_001;
 pub const VK_STRUCTURE_TYPE_COPY_BUFFER_TO_IMAGE_INFO_2: VkStructureType = 1_000_337_002;
 pub const VK_STRUCTURE_TYPE_COPY_IMAGE_TO_BUFFER_INFO_2: VkStructureType = 1_000_337_003;
@@ -153,6 +163,7 @@ pub const VK_STRUCTURE_TYPE_SHADER_CREATE_INFO_EXT: VkStructureType = 1_000_482_
 
 
 pub const VK_PRIMITIVE_TOPOLOGY_RECT_LIST_RADV: u32 = 1_000_999_000;
+pub const VK_POLYGON_MODE_FILL_RECTANGLE_NV: u32 = 1_000_153_000;
 pub const VK_STRUCTURE_TYPE_SWAPCHAIN_IMAGES_LISTED_BY_USE_PENGVIN: VkStructureType = 1_000_999_004;
 
 #[repr(C)]
@@ -804,6 +815,8 @@ const _: () = assert!(size_of::<MeshBatchDraw>() == 16);
 
 pub type PFN_vkCmdDrawMeshBatchPENGVIN = unsafe extern "system" fn(VkCommandBuffer, u32, *const MeshBatchDraw, *const u32);
 
+pub type PFN_vkCmdDispatchFilledPENGVIN = unsafe extern "system" fn(VkCommandBuffer, u64, *mut [u64; 2]);
+
 /// The title's `PA_SC_AA_MASK` for the draws that follow: bits `16 * pixel ..` are the samples kept for the pixel at
 /// `(x & 1) + 2 * (y & 1)` of each 2x2 quad (patches/mesa.patch, `radv_um.h`).
 pub type PFN_vkCmdSetQuadMaskPENGVIN = unsafe extern "system" fn(VkCommandBuffer, u64);
@@ -886,6 +899,7 @@ pub type PFN_vkFreeUnifiedMemoryPagesPENGVIN = unsafe extern "system" fn(VkDevic
 
 pub const VK_UNIFIED_MEMORY_DEVICE_VIEWS_PENGVIN: u32 = 1;
 pub const VK_UNIFIED_MEMORY_ORDERED_MOVES_PENGVIN: u32 = 2;
+pub const VK_UNIFIED_MEMORY_QUEUED_MOVES_PENGVIN: u32 = 4;
 pub const VK_UNIFIED_MEMORY_RESERVE_PENGVIN: u32 = 0;
 pub const VK_UNIFIED_MEMORY_MOVE_PENGVIN: u32 = 1;
 pub const VK_UNIFIED_MEMORY_RELEASE_PENGVIN: u32 = 2;
@@ -1121,6 +1135,36 @@ pub struct VkMemoryRequirements {
 }
 
 #[repr(C)]
+pub struct VkImageMemoryRequirementsInfo2 {
+    pub sType: VkStructureType,
+    pub pNext: *const c_void,
+    pub image: VkImage,
+}
+
+#[repr(C)]
+pub struct VkMemoryRequirements2 {
+    pub sType: VkStructureType,
+    pub pNext: *mut c_void,
+    pub memoryRequirements: VkMemoryRequirements,
+}
+
+#[repr(C)]
+pub struct VkMemoryDedicatedRequirements {
+    pub sType: VkStructureType,
+    pub pNext: *mut c_void,
+    pub prefersDedicatedAllocation: VkBool32,
+    pub requiresDedicatedAllocation: VkBool32,
+}
+
+#[repr(C)]
+pub struct VkMemoryDedicatedAllocateInfo {
+    pub sType: VkStructureType,
+    pub pNext: *const c_void,
+    pub image: VkImage,
+    pub buffer: VkBuffer,
+}
+
+#[repr(C)]
 #[derive(Clone, Copy, Default, Debug)]
 pub struct VkSparseImageFormatProperties {
     pub aspectMask: VkFlags,
@@ -1254,6 +1298,17 @@ pub struct VkMemoryMapInfo {
     pub size: VkDeviceSize,
 }
 
+pub const VK_STRUCTURE_TYPE_MEMORY_MAP_INFO: VkStructureType = 1_000_271_000;
+pub const VK_STRUCTURE_TYPE_MEMORY_MAP_PLACED_INFO_EXT: VkStructureType = 1_000_272_002;
+pub const VK_MEMORY_MAP_PLACED_BIT_EXT: VkFlags = 1;
+
+#[repr(C)]
+pub struct VkMemoryMapPlacedInfoEXT {
+    pub sType: VkStructureType,
+    pub pNext: *const c_void,
+    pub pPlacedAddress: *mut c_void,
+}
+
 #[repr(C)]
 pub struct VkMemoryUnmapInfo {
     pub sType: VkStructureType,
@@ -1323,6 +1378,24 @@ pub struct VkFormatProperties {
     pub bufferFeatures: VkFlags,
 }
 
+#[repr(C)]
+pub struct VkFormatProperties2 {
+    pub sType: VkStructureType,
+    pub pNext: *mut c_void,
+    pub formatProperties: VkFormatProperties,
+}
+
+#[repr(C)]
+pub struct VkFormatProperties3 {
+    pub sType: VkStructureType,
+    pub pNext: *mut c_void,
+    pub linearTilingFeatures: u64,
+    pub optimalTilingFeatures: u64,
+    pub bufferFeatures: u64,
+}
+
+pub const VK_FORMAT_FEATURE_2_DEPTH_COPY_ON_COMPUTE_QUEUE_BIT: u64 = 1 << 52;
+pub const VK_FORMAT_FEATURE_2_STENCIL_COPY_ON_COMPUTE_QUEUE_BIT: u64 = 1 << 54;
 pub const VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT: VkFlags = 0x0000_0001;
 pub const VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT: VkFlags = 0x0000_0002;
 pub const VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT: VkFlags = 0x0000_0008;
@@ -1377,6 +1450,13 @@ pub struct VkSamplerCreateInfo {
     pub maxLod: f32,
     pub borderColor: u32,
     pub unnormalizedCoordinates: VkBool32,
+}
+
+#[repr(C)]
+pub struct VkOpaqueCaptureDescriptorDataCreateInfoEXT {
+    pub sType: VkStructureType,
+    pub pNext: *const c_void,
+    pub opaqueCaptureDescriptorData: *const c_void,
 }
 
 #[repr(C)]
@@ -1435,6 +1515,17 @@ pub struct VkDescriptorGetInfoEXT {
 }
 
 const _: () = assert!(size_of::<VkDescriptorGetInfoEXT>() == 32);
+
+#[repr(C)]
+pub struct VkImageViewHandleInfoNVX {
+    pub sType: VkStructureType,
+    pub pNext: *const c_void,
+    pub imageView: VkImageView,
+    pub descriptorType: VkDescriptorType,
+    pub sampler: VkSampler,
+}
+
+const _: () = assert!(size_of::<VkImageViewHandleInfoNVX>() == 40);
 
 #[repr(C)]
 pub struct VkDescriptorSetLayoutBinding {
@@ -2094,6 +2185,8 @@ pub type PFN_vkGetPhysicalDeviceMemoryProperties =
     unsafe extern "system" fn(VkPhysicalDevice, *mut VkPhysicalDeviceMemoryProperties);
 pub type PFN_vkGetPhysicalDeviceFormatProperties =
     unsafe extern "system" fn(VkPhysicalDevice, VkFormat, *mut VkFormatProperties);
+pub type PFN_vkGetPhysicalDeviceFormatProperties2 =
+    unsafe extern "system" fn(VkPhysicalDevice, VkFormat, *mut VkFormatProperties2);
 pub type PFN_vkGetPhysicalDeviceImageFormatProperties = unsafe extern "system" fn(
     VkPhysicalDevice,
     VkFormat,
@@ -2261,6 +2354,8 @@ pub type PFN_vkCreateImage = unsafe extern "system" fn(
 pub type PFN_vkDestroyImage = unsafe extern "system" fn(VkDevice, VkImage, *const c_void);
 pub type PFN_vkGetImageMemoryRequirements =
     unsafe extern "system" fn(VkDevice, VkImage, *mut VkMemoryRequirements);
+pub type PFN_vkGetImageMemoryRequirements2 =
+    unsafe extern "system" fn(VkDevice, *const VkImageMemoryRequirementsInfo2, *mut VkMemoryRequirements2);
 pub type PFN_vkGetImageSparseMemoryRequirements =
     unsafe extern "system" fn(VkDevice, VkImage, *mut u32, *mut VkSparseImageMemoryRequirements);
 pub type PFN_vkGetImageSubresourceLayout =
@@ -2485,6 +2580,7 @@ pub type PFN_vkCmdCopyBufferToImage2 =
     unsafe extern "system" fn(VkCommandBuffer, *const VkCopyBufferToImageInfo2);
 pub type PFN_vkCmdCopyImage2 = unsafe extern "system" fn(VkCommandBuffer, *const VkCopyImageInfo2);
 
+pub type PFN_vkGetImageViewHandleNVX = unsafe extern "system" fn(VkDevice, *const VkImageViewHandleInfoNVX) -> u32;
 pub type PFN_vkGetDescriptorEXT =
     unsafe extern "system" fn(VkDevice, *const VkDescriptorGetInfoEXT, usize, *mut c_void);
 pub type PFN_vkCmdPushDescriptorSetKHR = unsafe extern "system" fn(
@@ -3045,6 +3141,7 @@ dispatch! {
     get_physical_device_features2: req PFN_vkGetPhysicalDeviceFeatures2,
     get_physical_device_memory_properties: req PFN_vkGetPhysicalDeviceMemoryProperties,
     get_physical_device_format_properties: req PFN_vkGetPhysicalDeviceFormatProperties,
+    get_physical_device_format_properties2: req PFN_vkGetPhysicalDeviceFormatProperties2,
     get_physical_device_image_format_properties: req PFN_vkGetPhysicalDeviceImageFormatProperties,
     get_physical_device_memory_properties2: req PFN_vkGetPhysicalDeviceMemoryProperties2,
     get_physical_device_queue_family_properties: req PFN_vkGetPhysicalDeviceQueueFamilyProperties,
@@ -3088,6 +3185,7 @@ dispatch! {
     create_image: req PFN_vkCreateImage,
     destroy_image: req PFN_vkDestroyImage,
     get_image_memory_requirements: req PFN_vkGetImageMemoryRequirements,
+    get_image_memory_requirements2: req PFN_vkGetImageMemoryRequirements2,
     get_image_sparse_memory_requirements: req PFN_vkGetImageSparseMemoryRequirements,
     get_image_subresource_layout: req PFN_vkGetImageSubresourceLayout,
     bind_image_memory: req PFN_vkBindImageMemory,
@@ -3164,6 +3262,7 @@ dispatch! {
     get_query_pool_results: req PFN_vkGetQueryPoolResults,
 
     get_descriptor_ext: opt PFN_vkGetDescriptorEXT,
+    get_image_view_handle_nvx: opt PFN_vkGetImageViewHandleNVX,
     cmd_push_descriptor_set_khr: opt PFN_vkCmdPushDescriptorSetKHR or c"vkCmdPushDescriptorSet",
     cmd_bind_index_buffer2_khr: opt PFN_vkCmdBindIndexBuffer2KHR or c"vkCmdBindIndexBuffer2",
     create_shaders_ext: opt PFN_vkCreateShadersEXT,

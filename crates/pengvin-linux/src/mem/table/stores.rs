@@ -29,6 +29,8 @@ pub struct Pages {
     pub offsets: Vec<Option<u64>>,
     pub whole: bool,
     pub window: bool,
+    /// Pages of another memory are moved over this file's at title addresses.
+    pub homed: bool,
 }
 
 pub(super) struct Stored {
@@ -608,6 +610,10 @@ impl Table {
         if run.access != Access::None && access != Access::None {
             return protected();
         }
+        // Either way below would put the file's pages over the moved ones.
+        if self.stored(store)?.pages.homed {
+            return Err(Refused::Stores);
+        }
         if access == Access::None {
             dirty::replace(start, run.end, run.method, || {
                 if run.mapped() && hold_at(start, len, libc::MAP_FIXED) != start {
@@ -649,6 +655,7 @@ pub fn ram(bytes: usize, window: bool) -> Result<Store, Refused> {
         offsets: vec![Some(0)],
         whole: false,
         window,
+        homed: false,
     })
 }
 

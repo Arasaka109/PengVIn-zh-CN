@@ -422,6 +422,7 @@ fn env_rule(key: &str) -> Option<Rule> {
         | "__GL_SHADER_DISK_CACHE_SKIP_CLEANUP" => Rule::Bool,
         "__GL_SHADER_DISK_CACHE_MAX_SIZE" | "__GL_SHADER_DISK_CACHE_SIZE" => Rule::Unsigned,
         "MESA_SHADER_CACHE_MAX_SIZE" => Rule::Size,
+        "__GL_YIELD" => Rule::Choice(&["USLEEP", "NOTHING"]),
         "RADV_DEBUG" => Rule::Flags(&["nocache", "noibchaining", "nodcc"]),
         "RADV_EXPERIMENTAL" => Rule::Flags(&["transfer_queue"]),
         "RADV_PERFTEST" => Rule::Flags(&["localbos", "nosam", "sam"]),
@@ -479,8 +480,8 @@ fn setting_rule(key: &str) -> Option<Rule> {
         | "display.frame_warp"
         | "display.ray_regeneration"
         | "display.full_reflections"
-        | "display.full_regeneration"
         | "display.sharp_sun_shadows"
+        | "display.full_regeneration"
         | "display.vignette"
         | "display.heat_haze"
         | "display.colour_filter"
@@ -520,6 +521,8 @@ fn setting_rule(key: &str) -> Option<Rule> {
         | "dev.frame_work_images"
         | "dev.marks"
         | "dev.compute_lanes"
+        | "dev.unified_nvidia"
+        | "dev.rt_cores"
         | "dev.recoded_shaders"
         | "dev.lighting_first"
         | "dev.shadow_batch"
@@ -568,7 +571,7 @@ fn setting_rule(key: &str) -> Option<Rule> {
         "display.frame_interval" => Rule::Interval,
         "display.output" => Rule::Output,
         "display.upscaler" => Rule::Choice(&["title", "fsr4", "fsr3", "dlss", "xess", "off"]),
-        "display.frame_start" => Rule::Choice(&["off", "present_timed", "gpu_timed", "gpu_wait", "anti_lag"]),
+        "display.frame_start" => Rule::Choice(&["off", "present_timed", "gpu_timed", "gpu_wait", "anti_lag", "reflex"]),
         "display.frame_latency" => Rule::Unsigned,
         // Exports from before display.frame_start carry this key; they stay readable.
         "dev.anti_lag" => Rule::Bool,
@@ -609,6 +612,7 @@ fn setting_rule(key: &str) -> Option<Rule> {
         "dev.targets_on_card" => Rule::Choice(&["auto", "off", "all"]),
         "audio.speakers" => Rule::Choice(&["auto", "stereo", "5.1", "7.1"]),
         "experiments.kept_mb" => Rule::KeptMb,
+        _ if key.starts_with(pengvin_core::switch::PREFIX) => Rule::Bool,
         _ if key.starts_with("experiments.") => Rule::Experiment,
         "graphics.preset" => Rule::Graphic(|value| {
             <pengvin_game::graphics_settings::Preset as serde::Deserialize>::deserialize(value).is_ok()
@@ -711,7 +715,7 @@ fn without_identity(text: &str, secrets: &[String]) -> String {
     text
 }
 
-fn identity_secrets() -> Vec<String> {
+pub(crate) fn identity_secrets() -> Vec<String> {
     let mut secrets: Vec<String> = ["USER", "LOGNAME", "HOSTNAME"]
         .into_iter()
         .filter_map(|key| std::env::var(key).ok())

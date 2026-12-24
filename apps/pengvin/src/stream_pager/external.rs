@@ -227,6 +227,11 @@ fn taken(taken: Taken) -> Option<Store> {
     }
 }
 
+/// Whether any block is in card memory, so that these chunks are to stay out of it.
+pub(super) fn on() -> bool {
+    super::ledger::on() || pengvin_gpu::um::shared()
+}
+
 /// Whose chunk to hand out in RAM `map` is, which the pager's map allocation is given on this
 /// thread, if it is the next chunk announced. Takes the announcement either way.
 pub(super) fn takes_map(map: &[u8]) -> Option<Store> {

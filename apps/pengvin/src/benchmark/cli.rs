@@ -117,6 +117,8 @@ enum Command {
     },
     /// Run a deterministic matrix of upscalers, qualities, and frame generation modes.
     Matrix(super::matrix::MatrixArgs),
+    #[command(about = "Measure this card on its own: find what stops it, time every option and pass, and save one file to share.")]
+    Round(super::round::command::Args),
 }
 
 static INSTRUMENTS: std::sync::OnceLock<(bool, measurement::Instruments)> =
@@ -125,6 +127,19 @@ static INSTRUMENTS: std::sync::OnceLock<(bool, measurement::Instruments)> =
 pub(crate) fn instruments(step: bool) -> Option<measurement::Instruments> {
     let (prepare, selected) = INSTRUMENTS.get()?;
     (step == *prepare).then(|| selected.clone())
+}
+
+pub(crate) fn switches() -> Result<Vec<Flag>, Failure> {
+    let Some((step, inputs)) = INSTRUMENTS.get() else { return Ok(Vec::new()) };
+    let asked = inputs.parameters.iter().filter(|(name, _)| name.starts_with(pengvin_core::switch::PREFIX));
+    let mut sets: Vec<String> = asked.map(|(name, on)| format!("{name}={}", *on != 0)).collect();
+    if inputs.parameters.get("switches.safe").is_some_and(|on| *on != 0) {
+        sets.extend(super::round::launcher::safest(false));
+    }
+    if *step {
+        sets.extend(super::round::command::first_set(inputs));
+    }
+    sets.iter().map(|set| Flag::set(set)).collect()
 }
 
 pub(crate) fn configuration(settings: &Settings, decided: &crate::settings::Decided) {
@@ -152,7 +167,10 @@ pub(crate) fn measure(path: PathBuf) -> anyhow::Result<ExitCode> {
         })?
     );
     if let Some(inputs) = request.instruments {
-        let step = matches!(request.task, Task::Prepare | Task::Probe { .. });
+        let step = matches!(request.task, Task::Prepare | Task::Identify | Task::Probe { .. });
+        if super::round::command::wanted(&inputs) {
+            crate::settings::accept_other_versions();
+        }
         let _ = INSTRUMENTS.set((step, inputs));
     }
     let precompile = if INSTRUMENTS.get().is_some_and(|(_, i)| i.precompile_off) {
@@ -162,7 +180,11 @@ pub(crate) fn measure(path: PathBuf) -> anyhow::Result<ExitCode> {
     } else {
         Precompile::All
     };
+    let round = instruments(false).filter(super::round::command::wanted);
     match request.task {
+        Task::Gameplay { route: measurement::Route::Tour, .. } if round.is_some() => {
+            super::round::command::measure(&round.expect("checked"), precompile)
+        }
         Task::Gameplay {
             route,
             diagnostics,
@@ -218,6 +240,7 @@ pub(crate) fn run_with(cli: Cli, reporter: &Reporter) -> anyhow::Result<ExitCode
             super::matrix::run(args)?;
             return Ok(ExitCode::SUCCESS);
         }
+        Some(Command::Round(args)) => return super::round::command::run(args),
         None => launch(&cli, reporter, None),
     };
     Ok(result.unwrap_or_else(|failure| run::refused(reporter, &[failure])))

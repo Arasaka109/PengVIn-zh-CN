@@ -507,6 +507,18 @@ translator in the same archives (`spv_mem_impl.h`, `load_guarded_u32`;
 `spv_mem_io.cpp`, `buf_load_partial_n`; `spv_mem_format.cpp`). No code
 is copied. Used with Hufflez's permission.
 
+## Vodka
+
+`crates/pengvin-vk/src/vk/shared_targets.rs` (render targets of the title's transient pool put over each other in
+card memory only where the title has them share a physical page, by no more than the bytes they have in common; the
+floating point formats kept apart; the first aligned start clear of everything placed) follows
+`crates/larp-gpu/src/poolheap.rs` of Vodka by skuza-oss (revision `da4549a`,
+GPL-3.0-or-later), and the forks that file names.
+
+Modified for PengVIn (2026-12-22): Vulkan images in blocks of 128 MiB, laid out in the order of the title's pages and
+planned again once it has made more targets; no tiled resources; the pages come from our unified memory's views; the
+full barrier and the transition from the undefined layout are recorded at the title's own barrier.
+
 ## PS5 Pro graphics preset (Hufflez's Linux build)
 
 From the same archives, with the title's bytes, globals and parser tables found there (no code copied):

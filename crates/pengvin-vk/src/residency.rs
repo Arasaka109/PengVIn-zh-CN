@@ -7,6 +7,9 @@ use crate::d3d12x::accounts::{BudgetSample, margin};
 const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
 
+pengvin_core::switch!(SLIM_RESERVE = "dev.gpu.slim_reserve", Nvk, Live,
+    "Keeps a twelfth of an 8 or 12 GB card's memory free instead of an eighth, so more of the title's geometry leaves RAM.");
+
 static LENT: AtomicU64 = AtomicU64::new(0);
 
 pub fn lend(bytes: u64) {
@@ -22,6 +25,9 @@ fn lent() -> u64 {
 pub fn reserve(total: u64) -> u64 {
     if total == 0 {
         return 0;
+    }
+    if total < 15 * GIB && SLIM_RESERVE.on() {
+        return (total / 12).max(512 * MIB);
     }
     let least = if total >= 15 * GIB {
         2 * GIB

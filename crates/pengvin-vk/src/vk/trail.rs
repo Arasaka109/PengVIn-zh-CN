@@ -62,7 +62,8 @@ impl Board {
     fn new() -> Option<Self> {
         const NAME: &std::ffi::CStr = c"vkCmdWriteMarkerToMemoryAMD";
         let ctx = VkContext::opened()?;
-        let marks = ctx.driver_id == VK_DRIVER_ID_MESA_RADV && ctx.extensions.buffer_marker;
+        let marks = matches!(ctx.driver_id, VK_DRIVER_ID_MESA_RADV | VK_DRIVER_ID_MESA_NVK)
+            && ctx.extensions.buffer_marker;
         if !marks {
             return None;
         }

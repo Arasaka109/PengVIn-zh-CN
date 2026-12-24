@@ -212,7 +212,7 @@ rows! {
     SID_REFRESH_SLOTS = 73: refresh_slots, set_refresh_slots, bool, [REFRESH_SLOTS] s => s.display.refresh_slots;
     SID_XEFG_ASYNC = 99: xefg_async, set_xefg_async, bool, [XEFG_ASYNC] s => s.display.xefg_async;
     SID_FRAME_CATCH_UP = 21: frame_catch_up, set_frame_catch_up, bool, [FRAME_CATCH_UP] s => s.display.frame_catch_up;
-    SID_FRAME_START = 23: frame_start, set_frame_start, i32, [FRAME_START] s => super::available_frame_start(s.display.frame_start as i32);
+    SID_FRAME_START = 23: frame_start, set_frame_start, i32, [FRAME_START] s => super::available_frame_start(super::shared::frame_start_row(s.display.frame_start));
     SID_TAA = 30: taa_mode, set_taa_mode, i32, [ANTI_ALIASING] s => s.display.anti_aliasing.map_or_else(engine::boot_taa, |aa| aa as i32);
     SID_MBLUR = 31: motion_blur, set_motion_blur, bool, [MOTION_BLUR] s => super::picture_of(s).blur;
     SID_MBLUR_SCALE = 32: motion_blur_scale, set_motion_blur_scale, f32, [MOTION_BLUR_SCALE] s => super::picture_of(s).blur_scale;

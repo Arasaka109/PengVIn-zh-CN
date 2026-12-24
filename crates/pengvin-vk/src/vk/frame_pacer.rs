@@ -800,7 +800,7 @@ impl GpuPacer {
     }
 }
 
-fn read_calibrated_pair(ctx: &VkContext) -> Option<(u64, u64)> {
+pub(super) fn read_calibrated_pair(ctx: &VkContext) -> Option<(u64, u64)> {
     let get = ctx.dev.get_calibrated_timestamps_khr?;
     let infos = [
         VkCalibratedTimestampInfoKHR {

@@ -254,6 +254,8 @@ rows! {
             "driver.gpu" Hidden NextLaunch,
             "driver.env" Hidden NextLaunch,
             "dev.compute_lanes" Hidden NextLaunch,
+            "dev.unified_nvidia" Hidden NextLaunch,
+            "dev.rt_cores" Hidden NextLaunch,
             "dev.recoded_shaders" Hidden NextLaunch,
         ],
         "Memory": [

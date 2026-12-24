@@ -87,7 +87,7 @@ fn address_range(flags: u64) -> (usize, usize) {
     let bits = match (flags & ADDRESS_32BIT, flags >> 12 & 7) {
         (0, 0) => 40,
         (0, field) => 47 - field,
-        _ => return (space.map_or(0, |s| s.0), u32::MAX as usize),
+        _ => return (space.map_or(0, |s| s.0).max(pengvin_gpu::lowest_descriptor_heap()), u32::MAX as usize),
     };
     (
         1 << 32,

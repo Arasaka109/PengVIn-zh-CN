@@ -1,21 +1,29 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Once, OnceLock};
-use pengvin_linux::mem::Access;
-use pengvin_probe::{Condvar, Mutex, MutexGuard};
+use pengvin_linux::mem::{Access, far};
+use pengvin_probe::{Mutex, MutexGuard};
 
 use crate::cpu_only::CardStep;
+use crate::fast_hash::FastMap;
 use crate::residency::{Load, Migration, RESIDENCY_STEP};
 use crate::vk::host::{ProviderFacts, Rdna};
 use crate::vk::provider::PageAction;
+use crate::vk::sent::idle;
 
 use pengvin_win32::winmem as mem;
+use smallvec::SmallVec;
+
+use pace::{Card, Pace};
 
 pub mod arena;
 pub mod bind_stats;
 pub(crate) mod binds;
 mod dense;
+pub mod nvk;
+mod pace;
+pub mod swaps;
 #[cfg(test)]
 mod tests;
 
@@ -48,6 +56,148 @@ pub fn host_window() -> Option<HostWindow> {
     HOST_HEAPS.load(Ordering::Acquire).then_some(HOST_WINDOW)
 }
 
+pengvin_core::switch!(GEOMETRY_FIRST = "dev.gpu.geometry_first", Nvidia, Live,
+    "The title's geometry and graphics heap take the room kept free on the card instead of going to RAM.");
+pengvin_core::switch!(HEAP_PARTS = "dev.gpu.heap_parts", Nvk, Launch,
+    "Splits the title's graphics heap so its descriptor tables and constants can live on the card. Off, card_constants, card_skins and card_scene_tables do nothing.");
+pengvin_core::switch!(IDLE_YIELDS = "dev.gpu.idle_yields", NvidiaAndNvk, Live,
+    "Unused textures and streamed blocks leave the card while something in use waits in RAM.");
+pengvin_core::switch!(PATIENT_MOVES = "dev.gpu.patient_moves", Nvk, Live,
+    "Moves the title's memory between RAM and the card when the card has nothing to do, and asks a busy card less often after each refusal.");
+pengvin_core::switch!(QUEUED_MOVES = "dev.gpu.queued_moves", Nvk, Live,
+    "Moves the title's memory in small steps even while the card is busy. Needs a Nouveau module that queues moves behind the card's work.");
+
+pengvin_core::switch!(STREAMED_COPIES = "dev.gpu.streamed_copies", Nvk, Launch,
+    "Streamed models stay in RAM for the title, and the card reads its own copy of them. Off, the title reads them from the card.", suspect);
+pengvin_core::switch!(JOINED_BINDS = "dev.gpu.joined_binds", Nvk, Live,
+    "Shows the card all new streamed blocks in one step at the next submission. Off, each block stops every queue on the thread that loads it.");
+pengvin_core::switch!(WHOLE_BLOCKS = "dev.gpu.whole_blocks", Nvk, Live,
+    "Shows a streamed block whole the first time any of it is used, not 64 KiB at a time.");
+pengvin_core::switch!(RECORDS_IN_RAM = "dev.gpu.records_in_ram", Nvidia, Live,
+    "Keeps object records the title both reads and updates in RAM, and sends the card each change. Off, one update has the title read 64 KiB around it from the card for two seconds.");
+pengvin_core::switch!(TRANSIENT_IN_RAM = "dev.gpu.transient_in_ram", Never, Launch,
+    "The title's transient pool stays in RAM: its render targets have card memory of ours, only its buffers are read over PCIe.");
+const TRANSIENT_LEAST: u64 = 256 << 20;
+
+static TEXTURES_WAIT: AtomicU64 = AtomicU64::new(0);
+static GEOMETRY_WAITS: AtomicU64 = AtomicU64::new(0);
+
+pub fn textures_wait(bytes: u64) {
+    TEXTURES_WAIT.store(bytes, Ordering::Relaxed);
+}
+
+pub fn waiting() -> u64 {
+    if !IDLE_YIELDS.on() {
+        return 0;
+    }
+    TEXTURES_WAIT.load(Ordering::Relaxed) + GEOMETRY_WAITS.load(Ordering::Relaxed) + crate::vk::memory::targets_in_ram()
+}
+
+pub fn waiting_for_card() -> u64 {
+    let Some(um) = initialized() else {
+        return 0;
+    };
+    if !shared() {
+        return GEOMETRY_WAITS.load(Ordering::Relaxed);
+    }
+    let wanting: Vec<(binds::Name, u64)> = um
+        .state()
+        .pools
+        .iter()
+        .flatten()
+        .filter(|pool| pool.want_card && !pool.dead && pool.views != 0 && matches!(pool.origin, Origin::TitleCommitted | Origin::TitlePages))
+        .map(|pool| (pool.name, pool.bytes))
+        .collect();
+    let homes = homes();
+    let homed = |name: &binds::Name| homes.as_ref().is_some_and(|homes| homes.spots.contains_key(name));
+    let waits = wanting.iter().filter(|(name, _)| !homed(name)).map(|(_, bytes)| bytes).sum();
+    GEOMETRY_WAITS.store(waits, Ordering::Relaxed);
+    waits
+}
+
+const SECTION: u64 = 32 << 20;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SectionPage {
+    pub page: (u64, u32),
+    pub from: u32,
+    pub to: u32,
+}
+
+pub fn section_pages(at: usize, len: usize) -> Option<Vec<SectionPage>> {
+    let state = initialized()?.state();
+    let end = at.checked_add(len)?;
+    let mut next = at;
+    let mut out = Vec::with_capacity(len / K64 + 2);
+    for (lo, hi, id, offset) in views_over(&state.views, at, end) {
+        let pool = state.pools.get(id as usize)?.as_ref()?;
+        if lo != next || pool.origin != Origin::TitlePages || pool.bytes < SECTION {
+            return None;
+        }
+        next = hi;
+        let last = offset + (hi - lo) as u64;
+        let mut here = offset;
+        while here < last {
+            let page = here / K64 as u64;
+            let stop = ((page + 1) * K64 as u64).min(last);
+            out.push(SectionPage { page: (pool.name.id(), page as u32), from: (here % K64 as u64) as u32, to: (stop - page * K64 as u64) as u32 });
+            here = stop;
+        }
+    }
+    (next == end && len != 0).then_some(out)
+}
+
+pub fn covered_by_images() -> u64 {
+    let Some(um) = initialized() else {
+        return 0;
+    };
+    let mut images: Vec<(usize, usize)> =
+        lock(&MARKS).1.values().filter(|mark| mark.2 == Keep::Host).map(|&(at, len, _)| (at, at.saturating_add(len))).collect();
+    images.sort_unstable();
+    images.dedup_by(|next, run| {
+        let joins = next.0 <= run.1;
+        if joins {
+            run.1 = run.1.max(next.1);
+        }
+        joins
+    });
+    let homed: BTreeSet<binds::Name> = homes().map(|homes| homes.spots.keys().copied().collect()).unwrap_or_default();
+    let views: Vec<(usize, usize, u32, u64)> = {
+        let state = um.state();
+        let on_card: Vec<bool> = state
+            .pools
+            .iter()
+            .map(|pool| {
+                pool.as_ref().is_some_and(|pool| {
+                    pool.bytes >= GRAIN && matches!(pool.origin, Origin::TitleCommitted | Origin::TitlePages) && (pool.vram || homed.contains(&pool.name))
+                })
+            })
+            .collect();
+        state.views.iter().filter(|(_, view)| on_card[view.1 as usize]).map(|(&at, &(len, id, offset))| (at, len, id, offset)).collect()
+    };
+    let mut pages: HashMap<(u32, u64), bool> = HashMap::new();
+    for (at, len, id, offset) in views {
+        for page in (0..len).step_by(K64) {
+            let (from, to) = (at + page, at + (page + K64).min(len));
+            let run = images.partition_point(|run| run.0 <= from);
+            let covered = run > 0 && images[run - 1].1 >= to;
+            *pages.entry((id, (offset + page as u64) / K64 as u64)).or_insert(true) &= covered;
+        }
+    }
+    pages.values().filter(|&&covered| covered).count() as u64 * K64 as u64
+}
+
+static SHARED: AtomicBool = AtomicBool::new(false);
+
+/// Whether the card reads and writes the title's own RAM instead of a copy of it (`dev.unified_nvidia`).
+pub fn shared() -> bool {
+    SHARED.load(Ordering::Acquire)
+}
+
+pub(crate) fn share_ram() {
+    SHARED.store(true, Ordering::Release);
+}
+
 /// The end of the title's space for anything but the heaps in the [`host_window`].
 pub fn space_end() -> usize {
     host_window().map_or(SPACE.1, |window| window.floor)
@@ -74,6 +224,7 @@ struct Page {
     gone: bool,
     moving: bool,
     had_title_view: bool,
+    forecast: bool,
     activity: Activity,
     last: u32,
     asked: u32,
@@ -148,7 +299,16 @@ struct Pool {
     dead: bool,
     want_card: bool,
     pages: Vec<Page>,
+    places: Vec<Place>,
 }
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Place {
+    name: u64,
+    views: u32,
+}
+
+const PLACE: u64 = K64 as u64;
 
 impl Pool {
     fn paged(&self) -> bool {
@@ -157,6 +317,34 @@ impl Pool {
 
     fn plain(&self) -> bool {
         matches!(self.name, binds::Name::Plain(_))
+    }
+
+    fn places_in(&mut self, offset: u64, len: u64) -> impl Iterator<Item = (u64, &mut Place)> {
+        let (first, end) = (offset / PLACE, offset.saturating_add(len).div_ceil(PLACE));
+        (first..end).zip(self.places.iter_mut().skip(first as usize))
+    }
+
+    fn name_places(&mut self, at: usize, offset: u64, len: u64) {
+        if self.places.is_empty() {
+            self.places = vec![Place::default(); self.bytes.div_ceil(PLACE) as usize];
+        }
+        for (k, place) in self.places_in(offset, len) {
+            if place.views == 0 {
+                place.name = (at as u64).wrapping_sub(offset).wrapping_add(k * PLACE);
+            }
+            place.views += 1;
+        }
+    }
+
+    fn leave_places(&mut self, offset: u64, len: u64) {
+        for (_, place) in self.places_in(offset, len) {
+            place.views = place.views.saturating_sub(1);
+        }
+    }
+
+    fn named(&self, offset: u64) -> Option<u64> {
+        let place = self.places.get((offset / PLACE) as usize).filter(|place| place.views != 0)?;
+        Some(place.name.wrapping_add(offset % PLACE))
     }
 }
 
@@ -167,6 +355,7 @@ fn pages_of(bytes: u64, card: bool) -> Vec<Page> {
             gone: false,
             moving: false,
             had_title_view: false,
+            forecast: false,
             activity: Activity::default(),
             last: 0,
             asked: 0,
@@ -208,6 +397,7 @@ fn overlapping<V: Span>(map: &BTreeMap<usize, V>, at: usize, end: usize) -> impl
 }
 
 struct Cut<V> {
+    start: usize,
     from: usize,
     to: usize,
     was: V,
@@ -229,7 +419,7 @@ fn cut<V: Span>(map: &mut BTreeMap<usize, V>, at: usize, end: usize) -> Vec<Cut<
                 map.insert(end, was.part(end - start, stop - end));
                 left += 1;
             }
-            Cut { from: start.max(at), to: stop.min(end), was, left }
+            Cut { start, from: start.max(at), to: stop.min(end), was, left }
         })
         .collect()
 }
@@ -312,6 +502,7 @@ impl State {
 }
 
 struct Um {
+    refs: bool,
     ctx: &'static crate::vk::VkContext,
     gives: bool,
     door: &'static crate::vk::provider::Provider,
@@ -322,7 +513,6 @@ struct Um {
     identity: (Vec<(u64, u64)>, u32),
     addressed: Vec<u64>,
     state: Mutex<State>,
-    moved: Condvar,
 }
 
 unsafe impl Send for Um {}
@@ -400,6 +590,10 @@ impl Requested {
         {
             return None;
         }
+        self.graphics_arena()
+    }
+
+    fn graphics_arena(&self) -> Option<usize> {
         // Match the complete graphics reservation. Unrelated pools can have the same size.
         self.0.iter().find_map(|(&base, range)| {
             if !range.heap || range.len != 10 << 20 {
@@ -726,7 +920,7 @@ fn unreached(reached: u64, memory: &crate::vk::ffi::VkPhysicalDeviceMemoryProper
     local > reached
 }
 
-fn card_memory_vk(memory: &crate::vk::ffi::VkPhysicalDeviceMemoryProperties) -> Option<u32> {
+pub(crate) fn card_memory_vk(memory: &crate::vk::ffi::VkPhysicalDeviceMemoryProperties) -> Option<u32> {
     let kinds = &memory.memoryTypes[..memory.memoryTypeCount as usize];
     let kind = kinds
         .iter()
@@ -774,6 +968,7 @@ fn load() -> Result<Um, String> {
     }
 
     let mut um = Um {
+        refs: nvk::keep_refs(ctx, door),
         ctx,
         gives: matches!(door, crate::vk::provider::Provider::Driver(_)) && ctx.um_caps().give_pages,
         door,
@@ -783,7 +978,6 @@ fn load() -> Result<Um, String> {
         provider,
         identity: (Vec::new(), 0),
         addressed: Vec::new(),
-        moved: Condvar::new(),
         state: Mutex::new(State {
             pools: Vec::new(),
             views: ViewMap::new(),
@@ -839,6 +1033,7 @@ fn load() -> Result<Um, String> {
         budget_mb = ?vram.and_then(|kind| ctx.heap_budget(ctx.memory_properties.memoryTypes[kind as usize].heapIndex)).map(|(b, u)| (b >> 20, u >> 20)),
         ?memory,
         local_window = local,
+        reuse_tables = um.refs,
         "unified memory: title VA [4 MiB, 128 GiB) bound to single VkContext VkDevice"
     );
     Ok(um)
@@ -859,6 +1054,7 @@ pub(crate) fn pool_pages(
         offsets: described.iter().map(|page| (page.present != 0).then_some(page.mapOffset)).collect(),
         whole: from.card,
         window: true,
+        homed: false,
     }
 }
 
@@ -896,6 +1092,24 @@ fn initialized() -> Option<&'static Um> {
     UM.get()?.as_ref().ok()
 }
 
+pub fn nvidia_fault(address: Option<u64>) -> Option<String> {
+    let um = initialized()?;
+    if um.ctx.driver_id != crate::vk::ffi::VK_DRIVER_ID_NVIDIA_PROPRIETARY {
+        return None;
+    }
+    let arena = um.door.arena()?;
+    let mode = if shared() { "shared" } else if host_window().is_some() { "copied with imported heaps" } else { "copied" };
+    let start = arena.base() + arena.origin();
+    let end = arena.base() + arena.span();
+    let title = format!("title memory: {mode}, arena {start:#x}..{end:#x}");
+    let Some(address) = address else { return Some(title) };
+    if !(start..end).contains(&address) {
+        return Some(format!("{title}, reported address outside the arena"));
+    }
+    let at = address - arena.base();
+    Some(format!("{title}, title address {at:#x}, {}", arena.describe_page(at)))
+}
+
 pub fn up() -> bool {
     get().is_some()
 }
@@ -920,16 +1134,138 @@ fn probe_view(name: binds::Name, offset: u64, cpu: usize, mark: u64) -> Option<b
     Some(shown)
 }
 
+/// The pools that live once in card memory: each whole in its window, and lent from its spots to title addresses.
+/// The CPU can have a page at one of them. Others that show it have the store's page, which the card never sees:
+/// the title does that with a page that stands in for what it has not loaded.
+#[derive(Default)]
+struct Homes {
+    /// Where each pool's pages wait while no title address has them.
+    spots: BTreeMap<binds::Name, usize>,
+    /// The runs moved to title addresses, as `(len, 0, spot)`.
+    shown: ViewMap,
+    /// The spots whose page is moved.
+    away: HashSet<usize>,
+}
+
+/// [`far::move_units`], told where the kernel refuses.
+fn move_pages(from: usize, to: usize, len: usize) -> usize {
+    let moved = far::move_units(from, to, len);
+    if moved != len {
+        static TIMES: AtomicU64 = AtomicU64::new(0);
+        if (TIMES.fetch_add(1, Ordering::Relaxed) + 1).is_power_of_two() {
+            tracing::error!("unified memory: the kernel does not move a card page");
+        }
+    }
+    moved
+}
+
+impl Homes {
+    /// Moves the card pages of `[spot, spot + len)` over `at`, but those that are away. `false` where one stays.
+    fn give(&mut self, spot: usize, at: usize, len: usize) -> bool {
+        let pages: Vec<_> = (0..len).step_by(K64).filter(|&page| !self.away.contains(&(spot + page))).collect();
+        pages.chunk_by(|a, b| a + K64 == *b).all(|run| {
+            let (from, to, bytes) = (spot + run[0], at + run[0], run.len() * K64);
+            let moved = move_pages(from, to, bytes);
+            self.lend(from, to, moved);
+            moved == bytes
+        })
+    }
+
+    /// Notes that `[spot, spot + len)` is at `at`.
+    fn lend(&mut self, spot: usize, at: usize, len: usize) {
+        if len != 0 {
+            far::lent(spot, at, len);
+            self.shown.insert(at, (len, 0, spot as u64));
+            self.away.extend((spot..spot + len).step_by(K64));
+        }
+    }
+
+    /// Takes back what of `[at, at + len)` is shown, leaving those addresses for the table to fill. `false`, with all
+    /// of it shown as before, where a page cannot be moved.
+    fn lift(&mut self, at: usize, len: usize) -> bool {
+        let end = at.saturating_add(len);
+        let mut lifted = true;
+        let runs: Vec<_> = views_over(&self.shown, at, end).collect();
+        cut(&mut self.shown, at, end);
+        for &(lo, hi, _, spot) in &runs {
+            let (spot, bytes) = (spot as usize, hi - lo);
+            let away: Vec<_> = (0..bytes).step_by(K64).filter(|&page| far::end(lo + page) != Some(false)).collect();
+            (spot..spot + bytes).step_by(K64).for_each(|page| {
+                self.away.remove(&page);
+            });
+            for run in away.chunk_by(|a, b| a + K64 == *b) {
+                let (from, to, bytes) = (lo + run[0], spot + run[0], run.len() * K64);
+                let moved = move_pages(from, to, bytes);
+                // Whole mappings by now, so there is none to split and no reason to refuse.
+                if moved != 0 && unsafe { libc::mprotect(to as *mut c_void, moved, libc::PROT_READ | libc::PROT_WRITE) } != 0 {
+                    let why = std::io::Error::last_os_error();
+                    tracing::error!(%why, "unified memory: a card page cannot be written in its spot");
+                }
+                self.lend(to + moved, from + moved, bytes - moved);
+                lifted &= moved == bytes;
+            }
+        }
+        if !lifted {
+            for (lo, hi, _, spot) in runs {
+                self.give(spot as usize, lo, hi - lo);
+            }
+        }
+        lifted
+    }
+}
+
+/// Set by the first pool with a home.
+static HOMES: OnceLock<Mutex<Homes>> = OnceLock::new();
+
+fn homes() -> Option<MutexGuard<'static, Homes>> {
+    HOMES.get().map(lock)
+}
+
+/// Holds off `mem::pin` users of the card pages a show or hide of the range moves.
+fn claim_homes(at: usize, len: usize) -> Option<pengvin_linux::mem::Claim> {
+    let end = at.saturating_add(len);
+    let under: Vec<_> = views_over(&homes()?.shown, at, end).map(|(lo, hi, ..)| lo..hi).collect();
+    (!under.is_empty()).then(|| pengvin_linux::mem::claim(&under))
+}
+
+/// Brings back the card pages under a range about to be shown or hidden.
+fn lift_homes(at: usize, len: usize) -> bool {
+    let lifted = homes().is_none_or(|mut homes| homes.lift(at, len));
+    if !lifted {
+        // What was shown again has lost its write watch.
+        pengvin_linux::mem::dirty::remapped(at, len);
+    }
+    lifted
+}
+
 fn show(name: binds::Name, offset: u64, len: usize, at: usize, access: Access) -> bool {
     let Some(store) = stores().get(&name).copied() else {
         return false;
     };
+    let mut homes = homes();
+    if homes.as_mut().is_some_and(|homes| !homes.lift(at, len)) {
+        return false;
+    }
     // The table's shown bit waits for the caller, which publishes once the card's part is staged.
-    pengvin_linux::mem::map_unpublished(at, len, store, offset, access).is_ok()
+    if pengvin_linux::mem::map_unpublished(at, len, store, offset, access).is_err() {
+        return false;
+    }
+    // The GPU-only twin keeps the file's pages: a card page is at one title address.
+    if access != Access::None && let Some(homes) = &mut homes
+        && let Some(&spots) = homes.spots.get(&name)
+        && !homes.give(spots + offset as usize, at, len)
+    {
+        // The store's page is under what stayed, and the card never sees it.
+        if homes.lift(at, len) {
+            let _ = pengvin_linux::mem::unmap(at, len);
+        }
+        return false;
+    }
+    true
 }
 
 fn hide(at: usize, len: usize) -> bool {
-    pengvin_linux::mem::unmap(at, len).is_ok()
+    lift_homes(at, len) && pengvin_linux::mem::unmap(at, len).is_ok()
 }
 
 impl Um {
@@ -1002,13 +1338,13 @@ impl Um {
         let count = bytes.div_ceil(grain) as usize;
         let mut described = vec![VkUnifiedMemoryPagePENGVIN::default(); count];
         let got = self.door.pages(name, 0, &mut described);
-        let store = self
-            .door
-            .pages_from(name)
-            .filter(|_| got == VK_SUCCESS)
-            .map(|from| pengvin_linux::mem::store(pool_pages(from, bytes, grain, &described)));
+        let home = self.door.card_home(name);
+        let store = self.door.pages_from(name).filter(|_| got == VK_SUCCESS).map(|from| {
+            pengvin_linux::mem::store(pengvin_linux::mem::Pages { homed: home.is_some(), ..pool_pages(from, bytes, grain, &described) })
+        });
         let cpu = match store {
-            Some(Ok(store)) => pengvin_linux::mem::window(store).map(|cpu| (store, cpu)),
+            // A homed pool is written by page number into the card, not into its file.
+            Some(Ok(store)) => home.map(|home| home.window).or_else(|| pengvin_linux::mem::window(store)).map(|cpu| (store, cpu)),
             _ => None,
         };
         let Some((store, cpu)) = cpu else {
@@ -1019,6 +1355,10 @@ impl Um {
         };
         stores().insert(binds::Name::Pool(name), store);
         self.door.stored(name, store);
+        if let Some(home) = home {
+            lock(HOMES.get_or_init(Mutex::default)).spots.insert(binds::Name::Pool(name), home.spots);
+            tracing::debug!(mb = bytes >> 20, "unified memory: a pool lives once, in card memory");
+        }
         Some((binds::Name::Pool(name), cpu))
     }
 
@@ -1030,6 +1370,10 @@ impl Um {
             tracing::error!(?name, %why, "unified memory: memory is freed while the table still shows it; kept");
             stores().insert(name, store);
             return;
+        }
+        // `close` refuses while the title shows any of it, so no page of a home is away here.
+        if let Some(mut homes) = homes() {
+            homes.spots.remove(&name);
         }
         match name {
             binds::Name::Pool(pool) => {
@@ -1096,6 +1440,7 @@ impl Um {
             offsets: vec![Some(0)],
             whole: false,
             window: false,
+            homed: false,
         });
         match store {
             Ok(store) => {
@@ -1113,8 +1458,8 @@ impl Um {
         self.door.change(self.anchor, action, offset, size) == crate::vk::ffi::VK_SUCCESS
     }
 
-    fn card_room(&self, bytes: u64, spare: u64, origin: Origin) -> bool {
-        let Some(kind) = self.vram else {
+    fn card_room(&self, kind: Option<u32>, bytes: u64, spare: u64, origin: Origin) -> bool {
+        let Some(kind) = kind else {
             return false;
         };
         let need = bytes.saturating_add(spare);
@@ -1137,6 +1482,9 @@ impl Um {
         if !fits && VRAM_RECLAIMER.get().is_some_and(|reclaim| reclaim()) {
             fits = self.ctx.device_local_fits(kind, need);
         }
+        if !fits && shared() && GEOMETRY_FIRST.on() {
+            fits = self.into_headroom(kind, need, origin);
+        }
         if !fits {
             static LEFT: [AtomicU64; ORIGINS.len()] = [const { AtomicU64::new(0) }; ORIGINS.len()];
             let times = LEFT[origin_index(origin)].fetch_add(1, Ordering::Relaxed) + 1;
@@ -1152,9 +1500,19 @@ impl Um {
         fits
     }
 
+    fn into_headroom(&self, kind: u32, need: u64, origin: Origin) -> bool {
+        let kept = match origin {
+            Origin::TitleCommitted | Origin::TitleResources => 8,
+            Origin::TitlePages => 2,
+            Origin::Images | Origin::Ours => return false,
+        };
+        let heap = self.ctx.memory_properties.memoryTypes[kind as usize].heapIndex;
+        self.ctx.measured_heap(heap).is_some_and(|room| room.free >= need.saturating_add(room.headroom / kept))
+    }
+
     fn card_memory(&self, bytes: u64, origin: Origin, site: crate::footprint::Site) -> Option<(u64, usize)> {
         let kind = self.vram?;
-        if !self.card_room(bytes, 0, origin) {
+        if !self.card_room(self.vram, bytes, 0, origin) {
             return None;
         }
         self.memory_of(bytes, kind, site)
@@ -1274,6 +1632,7 @@ pub fn dense_pool(bytes: u64, phase: u64, origin: Origin) -> Option<(u32, usize)
         dead: false,
         want_card: false,
         pages: Vec::new(),
+        places: Vec::new(),
     });
     if id == state.pools.len() {
         state.pools.push(pool);
@@ -1296,7 +1655,13 @@ fn pool_leaving(bytes: u64, combined: bool, paged: bool, spare: u64, origin: Ori
     if paged {
         unpooled.fetch_add(bytes, Ordering::Relaxed);
     }
-    let on_card = if combined { um.card_room(bytes, spare, origin) } else { paged && um.ram_side_full(bytes, spare, origin) };
+    let on_card = if combined { um.card_room(um.vram, bytes, spare, origin) } else { paged && um.ram_side_full(bytes, spare, origin) };
+    let home = paged
+        && combined
+        && matches!(origin, Origin::TitleCommitted | Origin::TitlePages)
+        && bytes >= 1 << 20
+        && bytes.is_multiple_of(K64 as u64)
+        && um.card_room(um.door.arena().and_then(|arena| arena.home_type), bytes, spare, origin);
     let made = if on_card
         && let Some((name, cpu)) = um.made(bytes, true, paged)
     {
@@ -1304,7 +1669,7 @@ fn pool_leaving(bytes: u64, combined: bool, paged: bool, spare: u64, origin: Ori
     } else {
         let dense = !paged && !combined && origin == Origin::TitleCommitted;
         dense.then(|| um.dense_heap(bytes)).flatten()
-            .or_else(|| um.made(bytes, false, paged))
+            .or_else(|| um.made(bytes, home, paged))
             .map(|(name, cpu)| (name, cpu, false))
     };
     let Some((name, cpu, vram)) = made else {
@@ -1326,6 +1691,7 @@ fn pool_leaving(bytes: u64, combined: bool, paged: bool, spare: u64, origin: Ori
         dead: false,
         want_card: paged && combined,
         pages: if paged { pages_of(bytes, vram) } else { Vec::new() },
+        places: Vec::new(),
     });
     drop(state);
     tracing::debug!(
@@ -1352,6 +1718,7 @@ pub fn plain_pool(bytes: u64, origin: Origin) -> Option<(u32, usize)> {
         offsets: vec![Some(0)],
         whole: false,
         window: true,
+        homed: false,
     })
     .ok()?;
     let Some(cpu) = pengvin_linux::mem::window(store) else {
@@ -1360,7 +1727,7 @@ pub fn plain_pool(bytes: u64, origin: Origin) -> Option<(u32, usize)> {
     };
     let name = binds::Name::Plain(NEXT.fetch_add(1, Ordering::Relaxed));
     stores().insert(name, store);
-    let pool = Pool { origin, name, vram: false, bytes, views: 0, dead: false, want_card: false, pages: Vec::new() };
+    let pool = Pool { origin, name, vram: false, bytes, views: 0, dead: false, want_card: false, pages: Vec::new(), places: Vec::new() };
     Some((um.state().add(pool), cpu))
 }
 
@@ -1378,7 +1745,13 @@ pub fn pool_to_card(id: u32) -> Option<usize> {
     }
     let (bytes, paged, origin) = (pool.bytes, pool.paged(), pool.origin);
     drop(state);
-    if !um.card_room(bytes, 0, origin) {
+    // Shared memory has no card pools: a pool of pages gets a card home instead.
+    let homed = shared() && paged;
+    if homed && bytes >= TRANSIENT_LEAST && TRANSIENT_IN_RAM.on() {
+        return None;
+    }
+    let kind = if homed { um.door.arena().and_then(|arena| arena.home_type) } else { um.vram };
+    if !um.card_room(kind, bytes, 0, origin) {
         if paged {
             if let Some(Some(pool)) = um.state().pools.get_mut(id as usize)
                 && !pool.dead
@@ -1426,15 +1799,19 @@ pub fn pool_to_card(id: u32) -> Option<usize> {
         dead: true,
         want_card: false,
         pages: pool.pages.clone(),
+        places: Vec::new(),
     };
-    pool.vram = true;
-    pool.want_card = paged;
-    let tick = TICK.load(Ordering::Relaxed);
-    for page in &mut pool.pages {
-        page.card = true;
-        page.moving = false;
-        page.asked = tick;
-        page.how = Asked::BeforeMapped;
+    if !homed {
+        pool.vram = true;
+        pool.want_card = paged;
+        let tick = TICK.load(Ordering::Relaxed);
+        for page in &mut pool.pages {
+            page.card = true;
+            page.moving = false;
+            page.asked = tick;
+            page.how = Asked::BeforeMapped;
+            page.forecast = false;
+        }
     }
     // The new pages are the pool's now, and the old ones no pool's until `free` gives them back.
     let old_pages = paged.then(|| unpooled_pages(&old));
@@ -1449,11 +1826,13 @@ pub fn pool_to_card(id: u32) -> Option<usize> {
         unpooled[1].fetch_sub(card, Ordering::Relaxed);
         unpooled[0].fetch_sub(ram, Ordering::Relaxed);
     }
-    tracing::info!(
-        id,
-        mb = bytes >> 20,
-        "unified memory: a pool of physical pages starts on the card, the title maps it write-combined"
-    );
+    if !homed || homes().is_some_and(|homes| homes.spots.contains_key(&name)) {
+        tracing::info!(
+            id,
+            mb = bytes >> 20,
+            "unified memory: a pool of physical pages starts on the card, the title maps it write-combined"
+        );
+    }
     Some(cpu)
 }
 
@@ -1465,6 +1844,33 @@ pub fn store_of(id: u32) -> Option<pengvin_linux::mem::Store> {
     let name = pool.name;
     drop(state);
     stores().get(&name).copied()
+}
+
+/// Whether pool `id`'s one memory is the card's.
+pub fn lives_on_card(id: u32) -> bool {
+    let name = initialized().and_then(|um| um.state().pools.get(id as usize)?.as_ref().map(|pool| pool.name));
+    name.is_some_and(|name| HOMES.get().is_some_and(|homes| lock(homes).spots.contains_key(&name)))
+}
+
+/// How much of `bytes` the card has no room for as the one home of pools; 0 where pools have none there.
+pub fn card_home_shortage(bytes: u64) -> u64 {
+    let Some(um) = initialized().filter(|_| shared()) else {
+        return 0;
+    };
+    let kind = um.door.arena().and_then(|arena| arena.home_type);
+    kind.map_or(0, |kind| um.ctx.device_local_shortage(kind, bytes).max(waiting().saturating_sub(WAITING_SLACK)))
+}
+
+const WAITING_SLACK: u64 = 16 << 20;
+
+pub fn home_fits(bytes: u64) -> bool {
+    let Some(um) = initialized().filter(|_| shared() && GEOMETRY_FIRST.on()) else {
+        return false;
+    };
+    um.door
+        .arena()
+        .and_then(|arena| arena.home_type)
+        .is_some_and(|kind| um.ctx.device_local_fits(kind, bytes) || um.into_headroom(kind, bytes, Origin::TitlePages))
 }
 
 pub fn pool_gone(id: u32) {
@@ -1608,6 +2014,7 @@ fn map_with(
     let Some(um) = get() else {
         return false;
     };
+    let claim = claim_homes(at, len);
     let mut state = um.state();
     let Some(Some(pool)) = state.pools.get(id as usize) else {
         return false;
@@ -1617,6 +2024,10 @@ fn map_with(
     }
     let (name, plain) = (pool.name, pool.plain());
     let left_out = plain && views_over(&state.views, at, at + len).all(|(_, _, id, _)| state.plain(id));
+    // Before the views under it are forgotten: one that stays has to be hidden later.
+    if !lift_homes(at, len) {
+        return false;
+    }
     let (_, mut dead_pools) = forget(&mut state, at, len);
     // Before the show is staged, so a texture's hide of a kept range stages before it (`hide_card_kept`).
     dead_pools.extend(unkeep_card(&mut state, at, len).1);
@@ -1634,6 +2045,7 @@ fn map_with(
     };
     if !shown {
         drop(state);
+        drop(claim);
         dead_pools.iter().for_each(free_pooled);
         return false;
     }
@@ -1651,6 +2063,7 @@ fn map_with(
         pool.views += 1;
     }
     drop(state);
+    drop(claim);
     // `show` has the CPU mapping in the kernel once it returns, deferred or not, so a write watch over it reads it as written until its next reset.
     pengvin_linux::mem::dirty::remapped(at, len);
     if !finish_card(step, now, dead_pools, cpu_only, true, len, bind_stats::Site::Map) {
@@ -1671,6 +2084,9 @@ fn record_view(state: &mut State, at: usize, len: usize, id: u32, offset: u64, t
     state.views.insert(at, (len, id, offset));
     let _ = pengvin_linux::mem::publish(at, len);
     crate::console_side::pages_shown(at as u64, len as u64, id, offset);
+    if let Some(Some(pool)) = state.pools.get_mut(id as usize) {
+        pool.name_places(at, offset, len as u64);
+    }
     let tick = TICK.load(Ordering::Relaxed);
     if let Some(Some(pool)) = state.pools.get_mut(id as usize)
         && pool.paged()
@@ -1725,7 +2141,12 @@ fn finish_card(step: CardStep, now: Option<binds::Order>, dead_pools: Vec<Pool>,
     true
 }
 
+pub fn records_in_ram() -> bool {
+    RECORDS_IN_RAM.on()
+}
+
 pub fn notify_mapped(at: u64, len: u64) {
+    far::told(at as usize, len as usize);
     crate::console_side::notify_mapped(at, len);
 }
 
@@ -1736,7 +2157,8 @@ pub fn pager_landed(at: u64, len: u64) {
 }
 
 /// Invalidate earlier scans without forcing unchanged bytes over the card's copy.
-pub fn rescan_cpu_writes() {
+pub fn rescan_cpu_writes(at: u64, len: u64) {
+    arena::written(at as usize, len as usize);
     if let Some(arena) = initialized().and_then(|um| um.door.arena()) {
         arena.invalidate_feed();
     }
@@ -1767,6 +2189,7 @@ pub fn rewritten_all_views(at: u64, len: u64) {
                 && let Some(page) = pool.pages.get_mut(index as usize)
                 && !page.gone
             {
+                page.forecast = false;
                 page.activity.note(tick, true);
             }
         });
@@ -1799,7 +2222,10 @@ fn forget(state: &mut State, at: usize, len: usize) -> (Vec<(usize, usize, u32)>
     let mut removed = Vec::new();
     let mut dead_pools = Vec::new();
     for piece in cut(&mut state.views, at, at + len) {
-        let id = piece.was.1;
+        let (_, id, offset) = piece.was;
+        if let Some(Some(pool)) = state.pools.get_mut(id as usize) {
+            pool.leave_places(offset + (piece.from - piece.start) as u64, (piece.to - piece.from) as u64);
+        }
         removed.push((piece.from, piece.to - piece.from, id));
         dead_pools.extend(state.pins(id, piece.left, 1));
     }
@@ -1817,8 +2243,12 @@ fn unmap(at: usize, len: usize, defer: bool, title: bool) -> bool {
     let Some(um) = get() else {
         return false;
     };
+    let claim = claim_homes(at, len);
     let mut state = um.state();
     state.touched(at, len);
+    if !lift_homes(at, len) {
+        return false;
+    }
     let mut done = hide(at, len);
     let keeps = CARD_KEEPS.with(std::cell::Cell::get);
     let (pieces, mut dead_pools) = forget(&mut state, at, len);
@@ -1843,6 +2273,7 @@ fn unmap(at: usize, len: usize, defer: bool, title: bool) -> bool {
     };
     let now = stage_card(step, shows_nothing(at, len), &mut dead_pools, false);
     drop(state);
+    drop(claim);
     done &= finish_card(step, now, dead_pools, cpu_only, false, len, bind_stats::Site::Unmap);
     if title {
         crate::console_side::notify_unmapped(at as u64, len as u64);
@@ -2061,6 +2492,55 @@ pub fn map_gpu_only_keep_cpu(memory: u64, offset: u64, len: usize, at: usize) ->
     )
 }
 
+pub fn joins_binds() -> bool {
+    JOINED_BINDS.on()
+}
+
+pub fn shows_whole_blocks() -> bool {
+    WHOLE_BLOCKS.on()
+}
+
+pub fn on_nvk() -> bool {
+    arena::on_nvk()
+}
+
+pub fn map_gpu_only_at_queue_point(memory: u64, offset: u64, len: usize, at: usize) -> bool {
+    let Some(um) = get() else {
+        return false;
+    };
+    let stage = || {
+        WAITING.stage(shows(binds::Name::Memory(memory), offset, at, len, binds::Shadow::Follows), binds::Order::Next, None);
+        true
+    };
+    map_gpu_only_keep_cpu_with(&um.state, memory, offset, len, at, stage, free_pooled)
+}
+
+pub fn restore_gpu_identities(ranges: &[(usize, usize)]) -> Vec<bool> {
+    let Some(um) = get() else {
+        return vec![false; ranges.len()];
+    };
+    let order = {
+        let state = um.state();
+        let redirected = |&(at, len): &(usize, usize)| state.kept.get(&at).is_some_and(|kept| kept.len == len && kept.shown);
+        (!ranges.is_empty() && ranges.iter().all(redirected))
+            .then(|| stage_private(ranges.iter().flat_map(|&(at, len)| title_entries(&state, at, len))))
+    };
+    if !order.is_some_and(|order| bind_staged(order, Vec::new(), bind_stats::Site::KeepCpu)) {
+        return ranges.iter().map(|&(at, len)| restore_gpu_identity(at, len)).collect();
+    }
+    let mut dead = Vec::new();
+    {
+        let mut state = um.state();
+        for &(at, len) in ranges {
+            dead.extend(unkeep_cpu(&mut state, at));
+            state.touched(at, len);
+        }
+    }
+    ranges.iter().for_each(|&(at, len)| swaps::note(at, len, false));
+    dead.iter().for_each(free_pooled);
+    vec![true; ranges.len()]
+}
+
 /// Undoes [`map_gpu_only_keep_cpu`] for the range redirected at `at` (`len` as given). False when no redirect starts there or the driver refused.
 pub fn restore_gpu_identity(at: usize, len: usize) -> bool {
     let Some(um) = get() else {
@@ -2118,6 +2598,7 @@ pub fn shared_streaming_pool(bytes: u64) -> Option<u32> {
     if um.ctx.driver_id != crate::vk::ffi::VK_DRIVER_ID_MESA_NVK
         || !um.provider.shows_device_memory
         || bytes != GRAIN
+        || STREAMED_COPIES.on()
     {
         return None;
     }
@@ -2127,7 +2608,7 @@ pub fn shared_streaming_pool(bytes: u64) -> Option<u32> {
 
 pub fn pager_heap() -> Option<PagerHeap> {
     let um = get()?;
-    if !um.provider.shows_device_memory || um.ctx.driver_id == crate::vk::ffi::VK_DRIVER_ID_MESA_NVK {
+    if !um.provider.shows_device_memory || um.ctx.driver_id == crate::vk::ffi::VK_DRIVER_ID_MESA_NVK && !STREAMED_COPIES.on() {
         return None;
     }
     let heap = um.ctx.memory_properties.memoryTypes[um.vram? as usize].heapIndex;
@@ -2171,7 +2652,7 @@ pub fn memory_for_keep_cpu(bytes: usize, site: crate::footprint::Site) -> Option
         um.ctx.device_local_fits(kind, bytes).then_some(kind)
     };
     um.vram
-        .filter(|_| um.card_room(bytes, 0, Origin::Ours))
+        .filter(|_| um.card_room(um.vram, bytes, 0, Origin::Ours))
         .or_else(window)
         .and_then(made)
         .or_else(|| made(um.ram?))
@@ -2295,6 +2776,7 @@ fn map_gpu_only_keep_cpu_with(
         state.pins(id, 1, 0);
     }
     state.kept.insert(at, KeptCpu { len, memory, offset, pools, shown: false, broken: false });
+    state.touched(at, len);
     drop(state);
 
     let shown = show();
@@ -2302,6 +2784,7 @@ fn map_gpu_only_keep_cpu_with(
     let mut state = lock(state_lock);
     if !shown {
         let dead = unkeep_cpu(&mut state, at);
+        state.touched(at, len);
         drop(state);
         dead.iter().for_each(free_pool);
         tracing::warn!(at = format_args!("{at:#x}"), len, offset, "unified memory: the driver refused a card-only redirect with the CPU's pages kept");
@@ -2311,6 +2794,8 @@ fn map_gpu_only_keep_cpu_with(
         kept.shown = true;
     }
     state.touched(at, len);
+    drop(state);
+    swaps::note(at, len, true);
     true
 }
 
@@ -2339,6 +2824,7 @@ fn restore_gpu_identity_with(
     let dead = unkeep_cpu(&mut state, at);
     state.touched(at, len);
     drop(state);
+    swaps::note(at, len, false);
     dead.iter().for_each(free_pool);
     true
 }
@@ -2396,6 +2882,7 @@ pub(crate) fn give_image_pages(id: u32, offset: u64, len: u64) -> bool {
     if let Some(Some(pool)) = um.state().pools.get_mut(id as usize) {
         for page in &mut pool.pages[range.grains] {
             page.card = false;
+            page.forecast = false;
             page.gone = true;
         }
     }
@@ -2441,20 +2928,14 @@ pub(crate) fn take_image_pages(id: u32, offset: u64, len: u64) -> bool {
         (pool.want_card, pool.origin)
     };
     let first_lock = since();
-    let card = want_card && um.card_room(len, card_reserve(), origin);
+    let card = want_card && um.card_room(um.vram, len, card_reserve(), origin);
     let room = since();
     let mut state = um.state();
-    let (pool, range) = loop {
-        let Some(Some(pool)) = state.pools.get_mut(id as usize) else {
-            return false;
-        };
-        let Some(range) = um.whole_grains(pool, offset, len) else {
-            return false;
-        };
-        if !pool.pages[range.grains.clone()].iter().any(|p| p.gone && p.moving) {
-            break (pool, range);
-        }
-        state = um.moved.wait(state).unwrap_or_else(|e| e.into_inner());
+    let Some(Some(pool)) = state.pools.get_mut(id as usize) else {
+        return false;
+    };
+    let Some(range) = um.whole_grains(pool, offset, len) else {
+        return false;
     };
     let locked = since();
     let us = |d: std::time::Duration| d.as_micros() as u64;
@@ -2472,7 +2953,9 @@ pub(crate) fn take_image_pages(id: u32, offset: u64, len: u64) -> bool {
             continue;
         }
         page.gone = false;
+        page.moving = false;
         page.activity = Activity::default();
+        page.forecast = false;
         page.asked = 0;
         page.how = Asked::Never;
         page.card = card;
@@ -2644,6 +3127,34 @@ fn identity_buffer(um: &Um, at: u64, len: u64) -> Option<(u64, u64)> {
     um.addressed.get(k).map(|&buffer| (buffer, at - um.identity.0[k].0))
 }
 
+/// The buffer that shows the card `len` bytes of the title's memory at `at`, and their offset in it.
+pub fn title_buffer_at(at: u64, len: u64) -> Option<(u64, u64)> {
+    identity_buffer_at(at, len).or_else(|| {
+        let arena = get()?.door.arena().filter(|arena| shared() && at.checked_add(len).is_some_and(|end| end <= arena.span()))?;
+        arena.buffers().place(at, len).ok()
+    })
+}
+
+#[derive(Clone, Copy)]
+pub struct CardView {
+    origin: u64,
+    span: u64,
+    pieces: crate::vk::arena::Pieces,
+}
+
+impl CardView {
+    pub fn now() -> Option<Self> {
+        let arena = get()?.door.arena()?;
+        Some(Self { origin: arena.origin(), span: arena.span(), pieces: arena.buffers() })
+    }
+
+    #[inline]
+    pub fn reach(&self, at: u64, len: u64) -> Option<(u64, u64, u64)> {
+        let offset = at.checked_sub(self.origin).filter(|&offset| offset < self.span)?;
+        self.pieces.reach(offset, len.min(self.span - offset))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Keep {
     Card,
@@ -2681,6 +3192,8 @@ pub fn pressed() -> bool {
 const RESIDENCY_PERIOD: std::time::Duration = std::time::Duration::from_millis(100);
 const CODE_RESIDENCY_PERIOD: std::time::Duration = std::time::Duration::from_secs(1);
 const RESIDENCY_URGENT_STEP: u64 = 128 << 20;
+const ORDERED_BATCH: usize = 32;
+const UNHURRIED_BATCH: usize = 8;
 const RECENT_TICKS: u32 = 20;
 const IDLE_TICKS: u32 = 200;
 static KEEP_FREE: AtomicU64 = AtomicU64::new(0);
@@ -2869,6 +3382,132 @@ pub struct Under {
     pub offset: u64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Backing {
+    Pool(u32),
+    Redirect(u64),
+    Place,
+}
+
+struct Named {
+    parts: SmallVec<[(Backing, u64, u64); 1]>,
+    lost: bool,
+    round: u32,
+}
+
+#[derive(Default)]
+pub struct Names {
+    seq: u64,
+    round: u32,
+    held: FastMap<(u64, u64), Named>,
+}
+
+const NAMES_KEPT: u32 = 256;
+
+impl Names {
+    pub fn of(
+        &mut self,
+        ranges: &[(u64, u64)],
+        parts: &mut Vec<(usize, Backing, u64, u64)>,
+        lost: &mut Vec<usize>,
+        limit: usize,
+    ) -> bool {
+        let Some(um) = initialized() else { return false };
+        (parts.clear(), lost.clear());
+        parts.reserve(ranges.len().min(limit));
+        let state = um.state();
+        self.follow(&state);
+        self.round = self.round.wrapping_add(1);
+        let round = self.round;
+        if round.is_multiple_of(NAMES_KEPT) {
+            self.held.retain(|_, named| round.wrapping_sub(named.round) < NAMES_KEPT);
+        }
+        for (i, &range) in ranges.iter().enumerate() {
+            let named = self.held.entry(range).or_insert_with(|| name_range(&state, range));
+            named.round = round;
+            if parts.len() + named.parts.len() > limit {
+                return false;
+            }
+            parts.extend(named.parts.iter().map(|&(backing, offset, bytes)| (i, backing, offset, bytes)));
+            if named.lost {
+                lost.push(i);
+            }
+        }
+        true
+    }
+
+    fn follow(&mut self, state: &State) {
+        if self.seq == state.seq {
+            return;
+        }
+        let first = state.changed.front().map_or(u64::MAX, |&(seq, _, _)| seq);
+        if self.seq.saturating_add(1) < first {
+            self.held.clear();
+        } else {
+            let changed = state.changed.iter().skip((self.seq + 1 - first) as usize);
+            let mut changed: Vec<(u64, u64)> = changed.map(|&(_, at, len)| (at as u64, at.saturating_add(len.max(1)) as u64)).collect();
+            changed.sort_unstable();
+            changed.dedup_by(|next, held| {
+                let joins = next.0 <= held.1;
+                if joins {
+                    held.1 = held.1.max(next.1);
+                }
+                joins
+            });
+            self.held.retain(|&(start, end), _| {
+                let near = changed.partition_point(|span| span.1 <= start);
+                changed.get(near).is_none_or(|span| span.0 >= end)
+            });
+        }
+        self.seq = state.seq;
+    }
+}
+
+fn name_range(state: &State, (start, end): (u64, u64)) -> Named {
+    let mut named = Named { parts: SmallVec::new(), lost: false, round: 0 };
+    let (at, end) = (start as usize, end as usize);
+    if end <= at {
+        named.lost = true;
+        return named;
+    }
+    let mut put = |backing: Backing, offset: u64, bytes: u64| match named.parts.last_mut() {
+        Some((held, from, len)) if *held == backing && from.wrapping_add(*len) == offset => *len += bytes,
+        _ => named.parts.push((backing, offset, bytes)),
+    };
+    for (lo, hi, id, offset) in views_over(&state.views, at, end) {
+        let pool = state.pools.get(id as usize).and_then(Option::as_ref);
+        let (mut from, to) = (offset, offset + (hi - lo) as u64);
+        while from < to {
+            let next = (from / PLACE * PLACE + PLACE).min(to);
+            match pool.and_then(|pool| pool.named(from)) {
+                Some(name) => put(Backing::Place, name, next - from),
+                None => put(Backing::Pool(id), from, next - from),
+            }
+            from = next;
+        }
+    }
+    if state.kept.is_empty() {
+        return named;
+    }
+    let previous = state.kept.range(..at).next_back();
+    for (&base, kept) in previous.into_iter().chain(state.kept.range(at..end)) {
+        let (lo, hi) = (at.max(base), end.min(base + kept.len));
+        if lo >= hi {
+            continue;
+        }
+        if !kept.shown || kept.broken {
+            named.lost = true;
+            break;
+        }
+        put(Backing::Redirect(kept.memory), kept.offset + (lo - base) as u64, (hi - lo) as u64);
+    }
+    named
+}
+
+pub fn keeps_views() -> bool {
+    initialized().is_some()
+}
+
 pub fn pages_at_each(at: &[u64]) -> Vec<Option<Under>> {
     let Some(um) = get() else {
         return vec![None; at.len()];
@@ -2978,13 +3617,17 @@ fn lives_in(state: &State, index: usize, at: usize, len: usize, lives: &mut Live
 fn residency() {
     let mut mirror = Mirror::default();
     let mut load = Load::default();
+    let mut pace = Pace::default();
     loop {
         arena::pause(RESIDENCY_PERIOD);
         TICK.fetch_add(1, Ordering::Relaxed);
+        if !PATIENT_MOVES.on() {
+            pace = Pace::default();
+        }
         if let Some(um) = get()
-            && let Some(moves) = um.settle_residency(&mut mirror, &mut load)
+            && let Some(moves) = um.settle_residency(&mut mirror, &mut load, &pace)
         {
-            um.carry(&moves);
+            um.carry(&moves, &mut pace);
         }
     }
 }
@@ -2992,6 +3635,7 @@ fn residency() {
 #[derive(Clone, Copy)]
 struct Run {
     card: bool,
+    forecast: bool,
     id: u32,
     name: binds::Name,
     offset: u64,
@@ -3003,6 +3647,47 @@ struct Run {
 struct Moves {
     urgent: bool,
     runs: Vec<Run>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Outcome {
+    moved: bool,
+    busy: bool,
+    full: bool,
+}
+
+impl Outcome {
+    fn failed(self) -> bool {
+        self.busy || self.full
+    }
+}
+
+fn idle_by(until: std::time::Instant) -> bool {
+    use crate::console_side::quiet;
+    loop {
+        if quiet(std::time::Duration::ZERO) {
+            return true;
+        }
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() || !quiet(left) {
+            return false;
+        }
+    }
+}
+
+fn tell_busy(times: u32, runs: &[Run], waited: std::time::Duration, card: Card) {
+    if times < 4 || !times.is_power_of_two() {
+        return;
+    }
+    tracing::info!(
+        times,
+        onto_card = runs.first().is_some_and(|run| run.card),
+        mb = runs.iter().map(|run| run.len).sum::<u64>() >> 20,
+        waited_ms = waited.as_millis() as u64,
+        idle = card.idle,
+        queued = card.queues,
+        "unified memory residency: the card stayed busy, so these pages wait where they are"
+    );
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -3019,6 +3704,7 @@ type Reached = (Reach, u64, u64);
 
 #[derive(Default)]
 struct Mirror {
+    pressure: nvk::Pressure,
     seq: Option<u64>,
     snapshot: Snapshot,
     dirty: Vec<(usize, usize)>,
@@ -3200,6 +3886,7 @@ fn within_reached(parts: impl IntoIterator<Item = (u64, u64)>, by: &[Reached], u
 #[derive(Clone, Copy)]
 struct Pick {
     class: u8,
+    forecast: bool,
     priority: i8,
     last: u32,
     id: u32,
@@ -3225,12 +3912,14 @@ struct Picked {
     /// covers part of their span: the card reads other memory there and the CPU would read them over the BAR.
     kept_down: Vec<Pick>,
     down: Vec<Pick>,
+    relief: usize,
     up: Vec<Pick>,
     /// RAM pages marks or use would have moved to the card, left in RAM for a keep-cpu redirect over their span.
     refused: Vec<Pick>,
     left_out: bool,
     put_off: bool,
     deferred: u64,
+    waits: u64,
 }
 
 /// Each `(pool, page)` that a view under `[at, at + len)` shows, part of it or all.
@@ -3294,6 +3983,7 @@ fn pick_moves_in(
     ram_room: i64,
     available_ram: impl FnOnce() -> usize,
 ) -> Picked {
+    let policy = nvk::Policy::current();
     let live = |id: u32| snapshot.pools.get(id as usize).and_then(Option::as_ref);
     let mut starts = Vec::with_capacity(snapshot.pools.len());
     let mut settled = Vec::with_capacity(snapshot.pools.len());
@@ -3386,7 +4076,9 @@ fn pick_moves_in(
     let mut picked = Picked::default();
     let mut wanted: Vec<Pick> = Vec::new();
     let mut spare = Vec::new();
-    let tight = free.saturating_sub(reserve).saturating_sub(held) < RESIDENCY_STEP;
+    let slack = free.saturating_sub(reserve).saturating_sub(held);
+    let tight = slack < RESIDENCY_STEP;
+    let advance_room = !urgent && policy.prefetch_limit() != 0 && slack >= policy.prefetch_limit() + GRAIN;
     let mut borrowed = Vec::new();
     for (id, pool) in snapshot.pools.iter().enumerate() {
         let Some((want_card, bytes, _, pages, _)) = pool.as_ref() else {
@@ -3418,9 +4110,11 @@ fn pick_moves_in(
             if !page.card && class == 0 && !home && !relieves {
                 continue;
             }
-            let priority = page.activity.priority(tick, page.last);
+            let forecast = advance_room && class == 1 && !reach.kept && !reach.readback && policy.follows(pages, i, tick);
+            let priority = policy.priority(page, tick);
             let pick = Pick {
                 class,
+                forecast,
                 priority,
                 last: page.last,
                 id,
@@ -3431,7 +4125,7 @@ fn pick_moves_in(
                 borrowed.push(pick);
                 continue;
             }
-            let would_want = home || class == 2 || (class == 1 && tick.wrapping_sub(page.last) <= RECENT_TICKS);
+            let would_want = home || forecast || class == 2 || (class == 1 && tick.wrapping_sub(page.last) <= RECENT_TICKS);
             if reach.kept {
                 if !page.card {
                     if would_want {
@@ -3451,10 +4145,13 @@ fn pick_moves_in(
                 continue;
             }
             picked.left_out |= class != 0;
+            if class != 0 && *want_card {
+                picked.waits += pick.bytes;
+            }
             if would_want {
                 let just_evicted = matches!(page.how, Asked::Forced | Asked::QueuesIdle)
                     && tick.wrapping_sub(page.asked) <= RECENT_TICKS;
-                if tight && class == 1 && (priority < 0 || (just_evicted && priority < 2)) {
+                if tight && class == 1 && !forecast && (priority < 0 || (just_evicted && priority < 2)) {
                     picked.deferred += pick.bytes;
                     continue;
                 }
@@ -3497,7 +4194,8 @@ fn pick_moves_in(
                 let reach = coverage[starts[id as usize] + i as usize];
                 Some(Pick {
                     class: reach.class(*want_card, span, spans, &mut here, &mut union),
-                    priority: page.activity.priority(tick, page.last),
+                    forecast: false,
+                    priority: policy.priority(page, tick),
                     last: page.last,
                     id,
                     page: i,
@@ -3519,11 +4217,12 @@ fn pick_moves_in(
         moved += p.bytes;
         down.push(p);
     }
+    picked.relief = down.len();
     if urgent || room < 0 {
         return picked;
     }
     let active = |p: &Pick| p.class == 2 || (p.class == 1 && tick.wrapping_sub(p.last) <= RECENT_TICKS);
-    wanted.sort_unstable_by_key(|p| std::cmp::Reverse((active(p), p.class, p.priority, p.last)));
+    wanted.sort_unstable_by_key(|p| std::cmp::Reverse((active(p), p.class, p.forecast, p.priority, p.last)));
     let mut grow = room - held as i64;
     let mut down_room = ram.max(0) as u64;
     if !borrowed.is_empty() {
@@ -3556,7 +4255,11 @@ fn pick_moves_in(
         }
     }
     let mut put_off = false;
+    let mut advance = policy.prefetch_limit();
     for &c in &wanted {
+        if c.forecast && (c.bytes > advance || grow < (c.bytes + GRAIN) as i64) {
+            continue;
+        }
         if moved + c.bytes > step {
             break;
         }
@@ -3571,7 +4274,14 @@ fn pick_moves_in(
                 earned
                     && moved + p.bytes + c.bytes <= step
                     && taken + p.bytes <= down_room
-                    && (p.class < c.class || (p.class == 1 && c.class == 1 && tick.wrapping_sub(p.last) >= IDLE_TICKS))
+                    && (p.class < c.class
+                        || (p.class == 1 && c.class == 1 && tick.wrapping_sub(p.last) >= IDLE_TICKS)
+                        || (policy.heat && {
+                            let reach = coverage[starts[p.id as usize] + p.page as usize];
+                            !reach.kept && !reach.readback && live(c.id).zip(live(p.id)).is_some_and(|(want, old)| {
+                                policy.replace(tick, &c, p, &want.3[c.page as usize], &old.3[p.page as usize])
+                            })
+                        }))
             };
             let Some(p) = victims.next_if(yields) else {
                 break;
@@ -3592,6 +4302,9 @@ fn pick_moves_in(
         moved += c.bytes;
         down_room -= taken;
         ram = ram.saturating_add(c.bytes as i64 - taken as i64);
+        if c.forecast {
+            advance -= c.bytes;
+        }
         up.push(c);
     }
     spare.sort_unstable_by_key(|&(title, p)| (title, p.priority != i8::MIN, p.last));
@@ -3663,13 +4376,16 @@ fn each_page(offset: u64, len: u64, mut f: impl FnMut(u32, u64, u64)) {
 }
 
 fn runs_of_picks(picks: &mut [Pick], card: bool, kept: bool, snapshot: &Snapshot) -> Vec<Run> {
-    picks.sort_unstable_by_key(|p| (p.id, p.page));
+    if !card || !nvk::Policy::current().ordered() {
+        picks.sort_unstable_by_key(|p| (p.id, p.page));
+    }
     picks
         .iter()
         .filter_map(|p| {
             let pool = snapshot.pools.get(p.id as usize)?.as_ref()?;
             Some(Run {
                 card,
+                forecast: p.forecast,
                 id: p.id,
                 name: pool.2,
                 offset: u64::from(p.page) * GRAIN,
@@ -3707,6 +4423,9 @@ impl Um {
                     (pool.pages.get_mut(index), pages.get_mut(index))
                     && !page.gone
                 {
+                    if std::mem::take(&mut page.forecast) && tick.wrapping_sub(page.asked) <= RECENT_TICKS {
+                        nvk::read(GRAIN.min(pool.bytes - index as u64 * GRAIN));
+                    }
                     page.last = tick;
                     page.activity.note(tick, false);
                     sampled.last = page.last;
@@ -3719,10 +4438,14 @@ impl Um {
     fn graphics_parameters(&self) -> Option<usize> {
         // Splitting the allocation only helps if residency can move its pages to VRAM.
         self.vram?;
-        lock(&ASKED).parameter_arena(self.ctx.host().menu.rdna, self.ctx.properties.device_type)
+        let asked = lock(&ASKED);
+        if arena::on_nvk() {
+            return asked.graphics_arena().filter(|_| HEAP_PARTS.on());
+        }
+        asked.parameter_arena(self.ctx.host().menu.rdna, self.ctx.properties.device_type)
     }
 
-    fn settle_residency(&self, mirror: &mut Mirror, load: &mut Load) -> Option<Moves> {
+    fn settle_residency(&self, mirror: &mut Mirror, load: &mut Load, pace: &Pace) -> Option<Moves> {
         self.noted_use(mirror);
         let snapshot = &mut mirror.snapshot;
         let kind = self.vram?;
@@ -3739,8 +4462,9 @@ impl Um {
             free = physical.card_free(room.free);
         }
         let ours = card_bytes(&snapshot.pools);
-        let Migration { settled, held, reserve, urgent, trim, keep_free } =
-            load.migration(free, headroom, ours, tight());
+        let mut migration = load.migration(free, headroom, ours, tight());
+        let ram_room = mirror.pressure.adjust(nvk::Policy::current(), &mut migration, physical, free, ours);
+        let Migration { settled, held, reserve, urgent, trim, keep_free } = migration;
         TIGHT.store(trim, Ordering::Relaxed);
         KEEP_FREE.store(keep_free, Ordering::Relaxed);
         if reserve > 2 * headroom {
@@ -3761,13 +4485,13 @@ impl Um {
         let mut marks: Vec<_> = lock(&MARKS).1.values().copied().collect();
         let parameters = self.graphics_parameters();
         if !arena::keep(self, parameters)
-            && let Some(base) = parameters
+            && let Some(base) = parameters.filter(|_| !arena::on_nvk())
         {
             // The busiest compute parameters straddle the 16 and 34 MiB boundaries.
             marks.extend([14, 32].map(|mib| (base + (mib << 20), 4 << 20, Keep::Card)));
         }
         snapshot.owned.clone_from(&lock(&OWNED));
-        let mut picked = pick_moves(snapshot, &marks, tick, settled, reserve, held, urgent, physical.ram_side_last_room());
+        let mut picked = pick_moves(snapshot, &marks, tick, settled, reserve, held, urgent, ram_room);
         if picked.deferred != 0 {
             pengvin_probe::tally!(
                 "title memory residency: promotion bytes deferred for rewrites or recent eviction",
@@ -3781,8 +4505,13 @@ impl Um {
             );
         }
         PRESSED.store(picked.left_out || free < 2 * reserve, Ordering::Relaxed);
+        GEOMETRY_WAITS.store(picked.waits, Ordering::Relaxed);
         if !picked.refused.is_empty() {
             tell_refused(snapshot, &picked.refused);
+        }
+        if !pace.may_grow(tick) {
+            picked.up.clear();
+            picked.down.truncate(picked.relief);
         }
         let mut runs = runs_of_picks(&mut picked.kept_down, false, true, snapshot);
         runs.extend(runs_of_picks(&mut picked.down, false, false, snapshot));
@@ -3790,8 +4519,79 @@ impl Um {
         (!runs.is_empty()).then_some(Moves { urgent, runs })
     }
 
-    fn carry(&self, moves: &Moves) {
+    fn carry_ordered(&self, moves: &Moves, pace: &mut Pace) {
+        use crate::console_side::past_card_waits;
+        let start = std::time::Instant::now();
+        let patient = PATIENT_MOVES.on();
+        let queues = QUEUED_MOVES.on() && self.door.queues_moves();
+        let unhurried = patient && !moves.urgent;
+        let policy = nvk::Policy::current();
+        let total = moves.runs.len();
+        let mut pending = moves.runs.as_slice();
+        while let Some(first) = pending.first() {
+            let same = pending.iter().take(ORDERED_BATCH).take_while(|r| r.card == first.card).count();
+            let few = same.min(UNHURRIED_BATCH);
+            let busy = few.min(policy.busy_batch());
+            let window = match (unhurried, queues) {
+                (false, _) => std::time::Duration::ZERO,
+                (true, true) => RESIDENCY_PERIOD * (total - pending.len() + busy) as u32 / total as u32,
+                (true, false) => RESIDENCY_PERIOD,
+            };
+            let card = Card { idle: idle_by(start + window), queues, urgent: moves.urgent };
+            let tick = TICK.load(Ordering::Relaxed);
+            if patient && !pace.asks(tick, card) {
+                return;
+            }
+            let count = if unhurried && !card.idle && queues {
+                busy
+            } else if unhurried && card.idle {
+                few
+            } else {
+                same
+            };
+            let (batch, rest) = pending.split_at(count);
+            pending = rest;
+            let place = || {
+                let asked = std::time::Instant::now();
+                (self.place(batch, !card.idle), asked.elapsed())
+            };
+            let Some((placed, waited)) = past_card_waits(RESIDENCY_PERIOD, place) else {
+                pengvin_probe::tally!("title memory residency: moves put off by a list that waits on the card", count);
+                return;
+            };
+            if !card.idle {
+                nvk::waited(waited.as_micros() as u64);
+                pengvin_probe::tally!(
+                    "title memory residency: microseconds a move waited for a busy card",
+                    waited.as_micros() as u64
+                );
+            }
+            if placed.moved {
+                pace.moved(first.card);
+            }
+            if placed.full && first.card {
+                pace.full(tick);
+                return;
+            }
+            if placed.failed() && !placed.moved {
+                pace.refused(tick, card);
+                tell_busy(pace.refusals(), batch, waited, card);
+                return;
+            }
+            if placed.failed() && !first.card {
+                return;
+            }
+            if unhurried && policy.pacing && !card.idle && start.elapsed() >= RESIDENCY_PERIOD {
+                return;
+            }
+        }
+    }
+
+    fn carry(&self, moves: &Moves, pace: &mut Pace) {
         use crate::console_side::{self, Shift};
+        if self.door.ordered_moves() {
+            return self.carry_ordered(moves, pace);
+        }
         let start = std::time::Instant::now();
         let mut pending = moves.runs.as_slice();
         let total = pending.len();
@@ -3799,27 +4599,31 @@ impl Um {
             let next = (total - pending.len() + 1) as u32;
             let slot = start + RESIDENCY_PERIOD * next / total as u32;
             let left = slot.saturating_duration_since(std::time::Instant::now());
-            if !moves.urgent && !left.is_zero() && !self.door.ordered_moves() {
+            if !moves.urgent && !left.is_zero() {
                 console_side::quiet(left);
             }
             let force = moves.urgent || std::time::Instant::now() >= slot;
-            let limit = if self.door.ordered_moves() { 32 } else if moves.urgent { total } else if force { 1 } else { 4 };
+            let limit = if moves.urgent { total } else if force { 1 } else { 4 };
             let count = pending.iter().take(limit).take_while(|r| r.card == first.card).count();
             let (batch, rest) = pending.split_at(count);
-            let failed = std::cell::Cell::new(false);
-            match self.door.shift(force, || self.place(batch, &failed, force), RESIDENCY_PERIOD) {
+            let mut placed = Outcome::default();
+            let place = || {
+                placed = self.place(batch, force);
+                placed.moved
+            };
+            match console_side::shift(force, place, RESIDENCY_PERIOD) {
                 Shift::Pending => return,
                 Shift::Busy => continue,
                 Shift::Moved | Shift::Unmoved => {}
             }
-            if failed.get() && !first.card {
+            if placed.failed() && !first.card {
                 return;
             }
             pending = rest;
         }
     }
 
-    fn place(&self, runs: &[Run], failed: &std::cell::Cell<bool>, forced: bool) -> bool {
+    fn place(&self, runs: &[Run], forced: bool) -> Outcome {
         let tick = TICK.load(Ordering::Relaxed);
         let mut state = self.state();
         let mut updates = Vec::with_capacity(runs.len());
@@ -3842,8 +4646,9 @@ impl Um {
             updates.push(action.update(run.offset, run.len));
             selected.push((run, index));
         }
+        let mut placed = Outcome::default();
         if updates.is_empty() {
-            return false;
+            return placed;
         }
         if ordered {
             drop(state);
@@ -3852,21 +4657,31 @@ impl Um {
         } else {
             self.door.move_pages(self.anchor, &mut updates);
         }
-        let mut moved = false;
         for ((run, index), update) in selected.into_iter().zip(updates) {
             let Some(Some(pool)) = state.pools.get_mut(run.id as usize) else { continue };
             if pool.name != run.name {
                 continue;
             }
             let page = &mut pool.pages[index];
-            page.moving = false;
-            if page.gone {
+            let made_again = std::mem::take(&mut page.moving) != ordered;
+            if page.gone || made_again {
                 continue;
             }
-            if update.result != crate::vk::ffi::VK_SUCCESS {
-                pengvin_probe::tally!("title memory residency: bytes the driver would not move", run.len);
-                failed.set(true);
-                continue;
+            if ordered && update.result != crate::vk::ffi::VK_SUCCESS {
+                nvk::refused(run.len);
+            }
+            match update.result {
+                crate::vk::ffi::VK_SUCCESS => {}
+                crate::vk::ffi::VK_ERROR_OUT_OF_DEVICE_MEMORY => {
+                    pengvin_probe::tally!("title memory residency: bytes with no room where they were to go", run.len);
+                    placed.full = true;
+                    continue;
+                }
+                _ => {
+                    pengvin_probe::tally!("title memory residency: bytes the driver would not move", run.len);
+                    placed.busy = true;
+                    continue;
+                }
             }
             match (run.card, run.kept) {
                 (true, _) => pengvin_probe::tally!(
@@ -3888,19 +4703,19 @@ impl Um {
                     run.len
                 );
             }
+            if ordered {
+                nvk::moved(run.card, run.len, run.forecast);
+            }
+            page.forecast = run.forecast;
             page.card = run.card;
             if !run.card {
                 page.activity.gpu = 0;
             }
             page.asked = tick;
             page.how = if forced { Asked::Forced } else { Asked::QueuesIdle };
-            moved = true;
+            placed.moved = true;
         }
-        if ordered {
-            drop(state);
-            self.moved.notify_all();
-        }
-        moved
+        placed
     }
 }
 
@@ -3979,6 +4794,7 @@ const VA_STRIPE_SHIFT: u32 = 25; // 32 MiB per stripe, matching RADV_AMDGPU_UM_V
 /// The most VA stripes one `bind` call locks, so a wide flush does not hold all 64 stripes across concurrent maps.
 const MAX_BIND_STRIPES: u32 = 4;
 const MAX_WAITING: usize = 64;
+const MAX_JOINED: usize = 512;
 const MOST_LATER: usize = 256;
 
 fn va_stripes_mask(at: usize, len: usize) -> u64 {
@@ -4069,9 +4885,10 @@ fn bind_batch(batch: &[binds::Bind], why: bind_stats::Why) -> Result<(), (usize,
         return Ok(());
     };
     let who = if pengvin_probe::ON { bind_stats::who() } else { 0 };
+    let _binding = idle::doing(idle::What::Binds);
     let mut i = 0;
     while i < batch.len() {
-        let j = stripe_chunk_end(batch, i);
+        let j = if joins_binds() { batch.len() } else { stripe_chunk_end(batch, i) };
         let chunk = &batch[i..j];
         let started = pengvin_probe::ON.then(std::time::Instant::now);
         let done = um.bind(chunk);
@@ -4109,17 +4926,44 @@ fn flush_waiting_in(
     waiting: &binds::Pending,
     over: Option<(usize, usize)>,
     which: impl Fn(binds::Order) -> bool,
-    bind: impl FnMut(&[binds::Bind]) -> Result<(), (usize, i32)>,
-    on_bound: impl FnMut(&[binds::Bind]),
+    mut bind: impl FnMut(&[binds::Bind]) -> Result<(), (usize, i32)>,
+    mut on_bound: impl FnMut(&[binds::Bind]),
 ) -> u64 {
     let over = over.map(|(at, len)| (at as u64, at.saturating_add(len.max(1)) as u64));
-    match waiting.flush(over, which, bind, on_bound) {
+    match waiting.flush(over, &which, &mut bind, &mut on_bound) {
         Ok(_) => 0,
         Err(failed) => {
+            let ranges = if (shared() || joins_binds()) && !failed.lost() { waiting.apart(over, K64 as u64, &which) } else { Vec::new() };
+            if ranges.len() > 1 {
+                return flush_apart(waiting, &ranges, which, bind, on_bound);
+            }
             bind_failed(failed);
             failed.entry.len.div_ceil(K64 as u64).max(1)
         }
     }
+}
+
+/// Binds [`binds::Pending::apart`] ranges one by one: an import the card refuses holds back only its own, not what may
+/// free the RAM for it. Returns the pages left waiting.
+fn flush_apart(
+    waiting: &binds::Pending,
+    ranges: &[(u64, u64)],
+    which: impl Fn(binds::Order) -> bool,
+    mut bind: impl FnMut(&[binds::Bind]) -> Result<(), (usize, i32)>,
+    mut on_bound: impl FnMut(&[binds::Bind]),
+) -> u64 {
+    let mut left = 0;
+    for &(at, end) in ranges {
+        if let Err(failed) = waiting.flush(Some((at, end)), &which, &mut bind, &mut on_bound) {
+            let lost = failed.lost();
+            left += (end - at).div_ceil(K64 as u64);
+            bind_failed(failed);
+            if lost {
+                break;
+            }
+        }
+    }
+    left
 }
 
 fn flush_waiting(over: Option<(usize, usize)>, which: impl Fn(binds::Order) -> bool, why: bind_stats::Why) -> u64 {
@@ -4239,6 +5083,12 @@ pub fn log_binds(frames: u64, window_ms: u64) {
         return;
     }
     tracing::info!("stats: binds {}", BINDS.take_line(frames, window_ms));
+    if let Some(pages) = nvk::page_work() {
+        tracing::info!(?pages, reused_bytes = ?nvk::reused_bytes(), traffic = ?nvk::traffic(), "nvk: cumulative mapping and residency work");
+    }
+    if let Some(resting) = crate::vk::stalls::nvk_resting() {
+        tracing::info!(?resting, "nvk: freed addresses that read zeros until they are used again");
+    }
 }
 
 thread_local! {
@@ -4255,7 +5105,8 @@ pub fn defer_in_order<T>(f: impl FnOnce() -> T) -> T {
     let put = Put(DEFERRED.with(|d| d.replace(true)));
     let out = f();
     drop(put);
-    if WAITING.public_len() > MAX_WAITING {
+    let most = if joins_binds() { MAX_JOINED } else { MAX_WAITING };
+    if WAITING.public_len() > most {
         flush_waiting(None, |o| o == binds::Order::Next, bind_stats::Why::Other);
     }
     out

@@ -18,7 +18,7 @@ struct BudgetSample {
     available: Option<u64>,
 }
 
-pub use self::ranges::{BLOCK, Stats};
+pub use self::ranges::{BLOCK, Class, Load, Stats};
 use self::ranges::{Fit, Key, Place, Ranges};
 use super::VkError;
 use super::context::VkContext;
@@ -121,11 +121,22 @@ pub struct HeapImage {
     place: Option<Place>,
 }
 
-#[cfg(test)]
 impl HeapImage {
+    #[cfg(test)]
     pub fn own_memory(&self) -> bool {
         self.place.is_none()
     }
+
+    pub fn block(&self) -> Option<usize> {
+        self.place.map(|place| place.block)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MoveTo {
+    Held,
+    Card { spare: u64 },
+    Ram,
 }
 
 impl TextureHeap {
@@ -193,6 +204,18 @@ impl TextureHeap {
         info: &VkImageCreateInfo,
         allocate: impl Fn(u64, u32, &'static str) -> Result<VkDeviceMemory, VkError>,
     ) -> Result<HeapImage, VkError> {
+        self.create_bound(info, |image, requirements| self.bind(image, requirements, allocate))
+    }
+
+    pub fn create_moved(&self, info: &VkImageCreateInfo, to: MoveTo) -> Result<HeapImage, VkError> {
+        self.create_bound(info, |image, requirements| self.bind_moved(image, requirements, to))
+    }
+
+    fn create_bound(
+        &self,
+        info: &VkImageCreateInfo,
+        bind: impl FnOnce(VkImage, VkMemoryRequirements) -> Result<HeapImage, VkError>,
+    ) -> Result<HeapImage, VkError> {
         if info.flags & NOT_PLAIN != 0 {
             return Err(VkError::InvalidArgument(format!(
                 "texture heap: image flags {:#x} ask for sparse or disjoint memory",
@@ -212,7 +235,7 @@ impl TextureHeap {
         VkError::check("vkCreateImage(texture heap)", made)?;
         let mut requirements = VkMemoryRequirements::default();
         unsafe { (ctx.dev.get_image_memory_requirements)(ctx.device, image, &mut requirements) };
-        let bound = self.bind(image, requirements, allocate);
+        let bound = bind(image, requirements);
         if bound.is_err() {
             unsafe { (ctx.dev.destroy_image)(ctx.device, image, std::ptr::null()) };
         }
@@ -259,6 +282,43 @@ impl TextureHeap {
             self.images.fetch_add(1, Ordering::Relaxed);
         }
         bound
+    }
+
+    fn bind_moved(&self, image: VkImage, req: VkMemoryRequirements, to: MoveTo) -> Result<HeapImage, VkError> {
+        let ctx = self.ctx;
+        let card = ctx.find_memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0);
+        let spill = ctx.host().pool.spill_types.select(req.memoryTypeBits);
+        let bound = move_into(
+            &self.state,
+            &self.expansion,
+            image,
+            req,
+            to,
+            card,
+            spill,
+            |need| card.is_some_and(|card| self.card_fits(card, need)),
+            |size, memory_type, op| self.allocate(size, memory_type, op),
+            |img, mem, off| unsafe { (ctx.dev.bind_image_memory)(ctx.device, img, mem, off) },
+            |mem| self.free(mem),
+        )
+        .unwrap_or(Err(VkError::NoRoom));
+        self.state().update_spill_count(&self.spilled_blocks);
+        if bound.is_ok() {
+            self.images.fetch_add(1, Ordering::Relaxed);
+        }
+        bound
+    }
+
+    pub fn loads(&self) -> Vec<Load> {
+        self.state().ranges.loads().collect()
+    }
+
+    pub fn drain(&self, block: usize, on: bool) {
+        self.state().ranges.drain(block, on);
+    }
+
+    pub fn is_empty(&self, block: usize) -> bool {
+        self.state().ranges.is_empty(block)
     }
 
     #[track_caller]
@@ -614,6 +674,63 @@ fn bind_into(
         return Err(VkError::Vulkan("vkBindImageMemory(texture heap)", res));
     }
     Ok(made)
+}
+
+#[expect(clippy::too_many_arguments, reason = "dependency-injected like bind_into")]
+fn move_into(
+    state_lock: &Mutex<State>,
+    expansion: &[Mutex<()>; KEYS],
+    image: VkImage,
+    req: VkMemoryRequirements,
+    to: MoveTo,
+    card: Option<u32>,
+    spill: Option<u32>,
+    fits_card: impl FnOnce(u64) -> bool,
+    allocate: impl Fn(u64, u32, &'static str) -> Result<VkDeviceMemory, VkError>,
+    bind_memory: impl FnOnce(VkImage, VkDeviceMemory, VkDeviceSize) -> VkResult,
+    free: impl FnOnce(VkDeviceMemory),
+) -> Option<Result<HeapImage, VkError>> {
+    if req.size == 0 {
+        return None;
+    }
+    let (memory_type, spilled, placed) = match to {
+        MoveTo::Held => {
+            let card = card?;
+            let mut state = lock_state(state_lock);
+            let place = state.ranges.pack_held(card, req.size, req.alignment)?;
+            (card, false, Ok((state.slots[place.block].memory, Some(place))))
+        }
+        MoveTo::Card { spare } => {
+            let card = card?;
+            let (fit, placed_in) = pack_in(state_lock, card, req);
+            let need = match fit {
+                Fit::Placed(_) => 0,
+                Fit::NewBlock(_) => BLOCK,
+                Fit::Own => req.size,
+            };
+            if need != 0 && !fits_card(need + spare) {
+                return None;
+            }
+            (card, false, place_for(state_lock, expansion, req, card, false, Some((fit, placed_in)), &allocate))
+        }
+        MoveTo::Ram => {
+            let spill = spill.filter(|&spill| Some(spill) != card)?;
+            (spill, true, place_for(state_lock, expansion, req, spill, true, None, &allocate))
+        }
+    };
+    let (memory, place) = match placed {
+        Ok(placed) => placed,
+        Err(VkError::Vulkan(_, VK_ERROR_OUT_OF_DEVICE_MEMORY)) => return None,
+        Err(why) => return Some(Err(why)),
+    };
+    let offset = place.map_or(0, |p| p.offset);
+    let res = bind_memory(image, memory, offset);
+    let made = HeapImage { image, memory, offset, requirements: req, memory_type, spilled, place };
+    if res != VK_SUCCESS {
+        give_back_into(state_lock, &made, free);
+        return Some(Err(VkError::Vulkan("vkBindImageMemory(texture heap)", res)));
+    }
+    Some(Ok(made))
 }
 
 fn give_back_into(state_lock: &Mutex<State>, image: &HeapImage, free: impl FnOnce(VkDeviceMemory)) {

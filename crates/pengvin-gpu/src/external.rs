@@ -60,12 +60,25 @@ pub struct Device {
 pub use pengvin_shader::spirv::fsr4;
 pub use crate::upscaler::{Image, upscaler_dispatched, upscaler_dispatches, want_fp8};
 
-pub fn fsr_matrix_supported() -> bool {
-    backend::get().is_some_and(|vk| {
-        vk.ctx.extensions.fsr_int8_matrix
-            && vk.ctx.subgroups.full
-            && vk.shader_object_subgroups(VK_SHADER_STAGE_COMPUTE_BIT, false).required_size == Some(32)
-    })
+pengvin_core::switch!(TENSOR_FSR = "dev.gpu.tensor_fsr", Nvk, Launch, "Runs FSR 4's INT8 convolutions on Tensor Cores.");
+
+#[derive(Clone, Copy, Debug)]
+pub enum FsrMatrix {
+    Wave32,
+    Warp,
+}
+
+pub fn fsr_matrix(device: VkDevice) -> Option<FsrMatrix> {
+    let vk = backend::get()?;
+    let ctx = vk.ctx;
+    if ctx.device != device || !ctx.extensions.fsr_int8_matrix || !ctx.subgroups.full {
+        return None;
+    }
+    if ctx.driver_id == VK_DRIVER_ID_MESA_NVK {
+        return (TENSOR_FSR.on() && ctx.subgroups.fixed(32)).then_some(FsrMatrix::Warp);
+    }
+    (vk.shader_object_subgroups(VK_SHADER_STAGE_COMPUTE_BIT, false).required_size == Some(32))
+        .then_some(FsrMatrix::Wave32)
 }
 
 pub fn device() -> Option<Device> {

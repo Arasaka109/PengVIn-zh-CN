@@ -288,7 +288,7 @@ pub(super) fn seed() {
         NEURAL_MODEL.store(of.neural_model(), Ordering::SeqCst);
         NEURAL_LAYERS.store(of.neural_layers(), Ordering::SeqCst);
         HDR_MODE.store(of.hdr_mode(), Ordering::SeqCst);
-        FRAME_START.store(display.frame_start as i32, Ordering::SeqCst);
+        FRAME_START.store(shared::frame_start_row(display.frame_start), Ordering::SeqCst);
         crate::vignette::set(of.vignette());
         pengvin_gpu::vk::compose::grade::set(of.colour_filter());
         DEPTH_OF_FIELD.store(of.depth_of_field(), Ordering::SeqCst);
@@ -442,7 +442,7 @@ fn performance_settings() -> pengvin_core::diagnostics::perf::Settings {
             FrameStart::PresentTimed => Start::PresentTimed,
             FrameStart::GpuTimed => Start::GpuTimed,
             FrameStart::GpuWait => Start::GpuWait,
-            FrameStart::AntiLag => Start::AntiLag,
+            FrameStart::AntiLag | FrameStart::Reflex => Start::AntiLag,
         },
         ray_tracing: match ray_tracing_mode() {
             crate::settings::RayTracing::On => RayTracing::On,
@@ -884,8 +884,11 @@ fn available_frame_start(row: i32) -> i32 {
     if row > frame_start_last() { FrameStart::PresentTimed as i32 } else { row.max(0) }
 }
 pub fn frame_start() -> i32 { available_frame_start(FRAME_START.load(Ordering::Relaxed)) }
-/// The row's last choice: AMD Anti-Lag 2 only on a card that offers it.
-pub fn frame_start_last() -> i32 { shared::frame_start_last(pengvin_gpu::anti_lag_offered()) }
+/// The row's last choice: AMD Anti-Lag 2 or NVIDIA Reflex only on a card that offers it.
+pub fn frame_start_last() -> i32 { shared::frame_start_last(pengvin_gpu::anti_lag_offered() || pengvin_gpu::reflex_offered()) }
+pub fn frame_start_label(row: usize) -> Option<&'static [u8]> {
+    FrameStart::MENU.get(shared::frame_start_of(row as i32) as usize).copied()
+}
 /// Saved to config.toml and applied from the title's next frame on.
 fn set_frame_start(v: i32, write: Write) {
     let c = available_frame_start(v);

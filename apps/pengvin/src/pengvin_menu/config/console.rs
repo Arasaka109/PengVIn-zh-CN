@@ -129,7 +129,7 @@ bindings! { s;
     SID_FRAME_CATCH_UP, shared::FRAME_CATCH_UP, super::frame_catch_up() =>
         draft::set_frame_catch_up, s.display.frame_catch_up;
     SID_FRAME_START, shared::FRAME_START, shared::frame_start_of(super::frame_start()) =>
-        draft::set_frame_start, s.display.frame_start as i32;
+        draft::set_frame_start, shared::frame_start_row(s.display.frame_start);
     SID_TAA, shared::ANTI_ALIASING, AntiAliasing::ALL[super::taa_mode() as usize] =>
         draft::set_taa_mode, required(s.display.anti_aliasing)? as i32;
     SID_MBLUR, shared::MOTION_BLUR, super::motion_blur() =>
@@ -298,9 +298,9 @@ fn validate(sid: u32, settings: &Settings) -> Result<(), String> {
             }
         }
         SID_FRAME_START
-            if display.frame_start as i32 > super::frame_start_last() =>
+            if shared::frame_start_row(display.frame_start) > super::frame_start_last() =>
         {
-            return Err("AMD Anti-Lag 2 is unavailable.".into());
+            return Err(format!("{} is unavailable.", display.frame_start.label()));
         }
         SID_TAA if backend != Off => {
             return Err("Turn off upscaling to change anti-aliasing.".into());

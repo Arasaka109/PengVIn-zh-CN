@@ -10,6 +10,9 @@ use crate::um::{ORIGINS, Origin};
 const MIB: u64 = 1 << 20;
 const HEAP_DEVICE_LOCAL: u32 = 1;
 const BUDGET_REFRESH_EVERY: Duration = Duration::from_millis(250);
+
+pengvin_core::switch!(HOLD_MAX_CLOCKS = "dev.gpu.hold_max_clocks", NvidiaAndNvk, Live, "Holds the card at its highest clocks on the patched Nouveau module.");
+
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BudgetSample {
     pub vram_used: u64,
@@ -207,6 +210,9 @@ fn capture(min_interval: Duration, measured: Option<(Instant, &Process)>) -> Arc
     let fd = (ctx.driver_id == crate::vk::ffi::VK_DRIVER_ID_MESA_NVK)
         .then(|| ctx.title_provider().ok()?.drm_fd())
         .flatten();
+    if let Some(fd) = fd.filter(|_| HOLD_MAX_CLOCKS.on()) {
+        pengvin_linux::drm::nouveau_hold_max_clocks(fd);
+    }
     let pdev = ctx.host().pci_pdev.as_deref();
     let sysfs = pdev.and_then(device);
     if sysfs.is_none() && fd.is_none() {
@@ -272,19 +278,18 @@ pub fn ram_side_budget() -> BudgetSample {
     refresh_budget_sample(Duration::from_millis(50))
 }
 
+fn card_dir_with(pdev: &str, file: &str) -> Option<PathBuf> {
+    let dir = std::fs::read_dir("/sys/class/drm").ok()?;
+    dir.filter_map(Result::ok).map(|e| e.path().join("device")).find(|d| {
+        std::fs::read_to_string(d.join("uevent"))
+            .is_ok_and(|u| u.lines().any(|l| l.strip_prefix("PCI_SLOT_NAME=") == Some(pdev)))
+            && d.join(file).exists()
+    })
+}
+
 pub(crate) fn card_dir(pdev: &str) -> Option<&'static Path> {
     static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
-    DIR.get_or_init(|| {
-        let dir = std::fs::read_dir("/sys/class/drm").ok()?;
-        dir.filter_map(Result::ok)
-            .map(|e| e.path().join("device"))
-            .find(|d| {
-                std::fs::read_to_string(d.join("uevent"))
-                    .is_ok_and(|u| u.lines().any(|l| l.strip_prefix("PCI_SLOT_NAME=") == Some(pdev)))
-                    && d.join("mem_info_gtt_total").exists()
-            })
-    })
-    .as_deref()
+    DIR.get_or_init(|| card_dir_with(pdev, "mem_info_gtt_total")).as_deref()
 }
 
 fn device(pdev: &str) -> Option<BudgetSample> {
@@ -313,7 +318,8 @@ pub(crate) struct Sensors {
 }
 
 pub(crate) fn sensors(pdev: &str) -> Option<Sensors> {
-    let dir = card_dir(pdev)?;
+    static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+    let dir = DIR.get_or_init(|| card_dir_with(pdev, "gpu_busy_percent")).as_deref()?;
     let hw = std::fs::read_dir(dir.join("hwmon")).ok().and_then(|mut d| d.next()?.ok()).map(|e| e.path());
     let read = |path| std::fs::read_to_string(path).ok()?.trim().parse::<u64>().ok();
     let sensor = |file: &str| read(hw.as_ref()?.join(file));
@@ -696,6 +702,29 @@ pub(crate) fn allocation_sample() -> [[Option<u64>; 2]; 8] {
     result
 }
 
+fn nvk_fd() -> Option<std::ffi::c_int> {
+    let ctx = crate::console_side::context().filter(|ctx| ctx.driver_id == crate::vk::ffi::VK_DRIVER_ID_MESA_NVK)?;
+    ctx.title_provider().ok()?.drm_fd()
+}
+
+pub fn nvk_page_bytes() -> Option<[u64; 3]> {
+    pengvin_linux::drm::nouveau_page_bytes(nvk_fd()?)
+}
+
+fn told_pages(when: &str) {
+    let Some(fd) = nvk_fd() else { return };
+    match pengvin_linux::drm::nouveau_page_bytes(fd) {
+        Some([huge, big, small]) => tracing::info!(
+            when,
+            huge_mb = mb(huge),
+            big_mb = mb(big),
+            small_mb = mb(small),
+            "card memory: mapped with pages of 2 MiB, 64 KiB and 4 KiB"
+        ),
+        None => tracing::info!(when, "card memory: this Nouveau module maps the title's memory with 4 KiB pages"),
+    }
+}
+
 pub fn tell(when: &str) {
     let (kernel, fds_rescanned, fds_read, card, kernel_read_ms) = kernel_now();
     let rss = process_rss();
@@ -724,6 +753,7 @@ pub fn tell(when: &str) {
         )
     });
     let driver_mb = |field: fn(&DriverMemory) -> u64| driver.as_ref().map_or(-1, |d| mb(field(d)) as i64);
+    told_pages(when);
     if pengvin_probe::wired() {
         use pengvin_probe::facts::{Owner, Place};
         let held = [

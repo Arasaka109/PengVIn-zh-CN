@@ -36,7 +36,11 @@ machine() {
     esac
   done
   printf '::pengvin::machine %s\t%s\n' "${NAME:-Linux}" "$gpu"
-  [[ $gpu == AMD ]] || report warning 'No AMD graphics card detected. The stable release requires AMD RDNA 2 or newer.'
+  case $gpu in
+    AMD) ;;
+    NVIDIA) report warning 'NVIDIA cards only run on Nightly, as a preview that is not ready to play.' ;;
+    *) report warning 'No AMD graphics card detected. The stable release requires AMD RDNA 2 or newer.' ;;
+  esac
   while [[ ! -d $path && $path != / ]]; do path=$(dirname "$path"); done
   [[ -w $path ]] || fail 'Your applications folder is not writable.'
   free=$(df -Pk "$path" | awk 'END {print $4}')

@@ -174,7 +174,7 @@ impl Shortcut {
                 atomic_write(&grid.join(format!("{appid}{suffix}.png")), art)?;
             }
             if let Some(original) = original {
-                atomic_write(&config.join("shortcuts.vdf.bak"), original)?;
+                back_up(config, original)?;
             }
             closed()?;
             ensure!(
@@ -343,6 +343,20 @@ fn read_optional(path: &Path) -> Result<Option<Vec<u8>>> {
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.into()),
     }
+}
+
+/// Keep every list a shortcut was added to. A list that Steam lost must not replace the good one.
+fn back_up(config: &Path, original: &[u8]) -> Result<()> {
+    let mut path = config.join("shortcuts.vdf.bak");
+    let mut number = 0;
+    while let Some(kept) = read_optional(&path)? {
+        if kept == original {
+            return Ok(());
+        }
+        number += 1;
+        path = config.join(format!("shortcuts.vdf.bak.{number}"));
+    }
+    atomic_write(&path, original)
 }
 
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {

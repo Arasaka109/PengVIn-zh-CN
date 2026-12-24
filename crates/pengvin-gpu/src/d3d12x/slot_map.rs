@@ -21,7 +21,7 @@ use heads::Heads;
 use owed::{Owed, Owing};
 
 pub(crate) use crate::fast_hash::{FastHasher, FastMap};
-type FastSet<K> = HashSet<K, BuildHasherDefault<FastHasher>>;
+pub(crate) type FastSet<K> = HashSet<K, BuildHasherDefault<FastHasher>>;
 type Tsharp = [u32; 8];
 type SlotGuard<'a> = pengvin_probe::MutexGuard<'a, SlotShard>;
 type CountGuard<'a> = pengvin_probe::MutexGuard<'a, CountShard>;
@@ -2439,6 +2439,28 @@ impl SlotMap {
         (out, complete)
     }
 
+    fn zero_slots_impl(&self, ids: &FastSet<u64>, store: impl Fn(u64) -> bool) -> FastSet<u64> {
+        let mut held = Vec::new();
+        for s in 0..SHARDS {
+            let shard = self.lock_slot(s);
+            let rows = shard.rows.iter().flat_map(|row| {
+                let slots = row.entries.iter().zip(0u64..);
+                slots.filter_map(|(entry, i)| Some(((row.blk << 11) + i * SLOT, entry.slot?)))
+            });
+            held.extend(rows.chain(shard.loose.iter().map(|(&at, &slot)| (at, slot))).filter(|(_, slot)| ids.contains(&slot.image)));
+        }
+        with_rewrite_batch(|| {
+            for &(at, slot) in &held {
+                match peek_words(at).filter(|words| resolve(words).is_some_and(|now| now.image == slot.image)) {
+                    Some(words) => _ = self.rewrite_impl(&HeldSlot { at, words, view: 0 }, slot.image, None, || store(at)),
+                    None => self.lock_slot(self.slot_shard(at)).unsure_of(at),
+                }
+            }
+        });
+        let named = |id| self.with_counts(&[id], |groups, counts| groups[0].iter().any(|&id| counts.get(id).is_some_and(|e| e.slots != 0)));
+        ids.iter().copied().filter(|&id| named(id)).collect()
+    }
+
     fn copied_slot(&self, src: u64, words: &Tsharp) -> Option<(Slot, VkImageView)> {
         let slot = resolve_cached(words)?;
         if slot.image & HANDLE_IMAGE == 0 {
@@ -3801,6 +3823,19 @@ pub(crate) fn claim_all(images: &[u64], seq_then: u64, seq_now: u64) -> Verdict 
     map().claim_all_impl(images, seq_then, seq_now)
 }
 
+pub(crate) fn zero_slots(ids: FastSet<u64>) -> FastSet<u64> {
+    drain_tables();
+    let left = map().zero_slots_impl(&ids, |at| {
+        // SAFETY: a slot the title named in a view call or copy; a page it made read-only since refuses the store.
+        let stored = unsafe { pengvin_linux::title::write_unchecked(at as usize, &[0; SLOT as usize]) }.is_ok();
+        if stored {
+            crate::d3d12x::bindless_split::mark_dirty_slot(at);
+        }
+        stored
+    });
+    if map().caught_up() { left } else { ids }
+}
+
 pub(crate) fn title_freed(at: u64) {
     crate::d3d12x::bindless_split::mark_dirty_slot(at);
     map().title_freed_impl(at);
@@ -3889,7 +3924,7 @@ pub(crate) fn table_copied_compact(
     stragglers: &[u64],
 ) {
     use crate::d3d12x::bindless_split;
-    if bindless_split::mirrored() && !bindless_split::uses_direct_table_scan() {
+    if bindless_split::followed() && !bindless_split::uses_direct_table_scan() {
         if lost != 0 {
             bindless_split::mark_all_dirty();
         }
@@ -3909,6 +3944,8 @@ fn next_rescan_delay(streak: u32, pressured: bool) -> Duration {
     }
 }
 
+const HURRIED_PASSES: u32 = 20;
+
 fn looks() {
     let _ = LOOKS.set(std::thread::current());
     let begun = Instant::now();
@@ -3917,6 +3954,7 @@ fn looks() {
     let mut rescan_streak = 0u32;
     let mut pass_due = begun;
     let mut residency = super::textures::Residency::default();
+    let mut hurried = 0;
     loop {
         if crate::d3d12x::lost().is_some() {
             return;
@@ -3946,6 +3984,13 @@ fn looks() {
                 super::textures::residency_pass(&mut residency);
             }
             pass_due = Instant::now() + Duration::from_millis(250);
+            if !super::textures::UNMAPPED_NAMED.load(Ordering::Relaxed) {
+                hurried = 0;
+            } else if hurried < HURRIED_PASSES {
+                hurried += 1;
+                pass_due = Instant::now() + Duration::from_millis(20);
+                rescan_due = pass_due;
+            }
             tell_totals();
         }
         if rules() {

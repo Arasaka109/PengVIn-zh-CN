@@ -68,6 +68,12 @@ pub struct Settings {
     pub present_limit: Option<NonZeroU64>,
     pub kept_mb: Option<KeptMb>,
     pub linear_readback: bool,
+    /// `dev.unified_nvidia`: on NVIDIA's driver the card reads the title's memory from RAM, with no copy of its own.
+    pub unified_nvidia: bool,
+    /// `run.keep_free`, in bytes.
+    pub keep_free: u64,
+    /// `dev.rt_cores`: with `unified_nvidia`, rays go through NVIDIA's own structures instead of the title's.
+    pub rt_cores: bool,
     pub portable: Portable,
     pub compute_lanes: bool,
     pub affinity: Affinity,
@@ -186,6 +192,7 @@ pub enum FrameStart {
     /// AMD Anti-Lag 2 (`VK_AMD_anti_lag`): RADV decides how long the frame waits, by how long the card takes.
     /// Where the device does not offer it, present-timed.
     AntiLag,
+    Reflex,
 }
 
 /// `dev.discard_zero`, `dev.discard_poison`, `dev.discard_tally`: how the title's discarding texture barriers are zeroed.
@@ -302,6 +309,7 @@ pengvin_core::choices!(rows FrameStart {
     FrameStart::GpuTimed => "GPU-Timed",
     FrameStart::GpuWait => "GPU Wait",
     FrameStart::AntiLag => "AMD Anti-Lag 2",
+    FrameStart::Reflex => "NVIDIA Reflex",
 });
 
 pengvin_core::choices!(DiscardZero {
@@ -378,6 +386,9 @@ impl Settings {
             present_limit: None,
             kept_mb: None,
             linear_readback: false,
+            unified_nvidia: true,
+            keep_free: 8 << 30,
+            rt_cores: true,
             portable: Portable::default(),
             compute_lanes: true,
             affinity: Affinity::default(),

@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use pengvin_linux::input::pad;
 
 use super::bus::Bus;
-use super::driver::{Driver, Gpu, NVIDIA_CACHE_COMPATIBILITY};
+use super::driver::{Driver, Gpu, NVIDIA_CACHE, NVIDIA_CACHE_COMPATIBILITY};
 use super::failure::{At, Failure};
 use super::spec::driver_variable;
 use crate::settings::{Decided, Family, FastShaders, Launch, Resolved, Settings};
@@ -398,6 +398,8 @@ pub struct Plan {
     pub driver: Driver,
     pub scope: bool,
     pub memory_max_mib: u64,
+    /// How much of `memory_max_mib` the title gives back where the card turns out not to share its RAM.
+    pub sharing_mib: u64,
     pub step_memory_max_mib: u64,
     /// The memory a shader pass may use when no title runs beside it.
     pub compile_memory_max_mib: u64,
@@ -437,6 +439,12 @@ pub(crate) fn available_ram_mib() -> u64 {
 /// The memory a step may use out of `available`, keeping `reserve` free; never under 2 GiB.
 fn budget(available: u64, reserve: u64) -> u64 {
     available.saturating_sub(reserve).max(2048)
+}
+
+/// A title that shares its RAM with the card has all of its memory there, and none of what the card uses can be
+/// swapped out: it gets more of the RAM than one whose card has a copy.
+fn title_reserve(keep_free: u64, total: u64, shared: bool, defaulted: bool) -> u64 {
+    if shared && defaulted { keep_free.min(total / 8) } else { keep_free }
 }
 
 fn available_mib() -> u64 {
@@ -488,7 +496,6 @@ fn env(settings: &Settings, driver: &Driver, title: bool, mods: bool) -> BTreeMa
 
 fn dlssg_env(settings: &Settings, driver: &Driver, layer_path: Option<std::ffi::OsString>) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
-    let mode = settings.display.frame_generation.dlssg();
     if driver.dlssg_through_nvxrt(settings) != Some(true) {
         return env;
     }
@@ -498,13 +505,19 @@ fn dlssg_env(settings: &Settings, driver: &Driver, layer_path: Option<std::ffi::
     if let Ok(joined) = std::env::join_paths(paths) {
         env.insert("VK_ADD_LAYER_PATH".to_owned(), joined.to_string_lossy().into_owned());
     }
+    env.extend(nvxrt_env(settings));
+    env
+}
+
+/// How nvxrt runs DLSS Frame Generation's kernels.
+pub(crate) fn nvxrt_env(settings: &Settings) -> BTreeMap<String, String> {
+    let mut env = BTreeMap::new();
     env.insert("NVXRT_CACHE".to_owned(), crate::setup::dlssg_cache(settings).to_string_lossy().into_owned());
     env.insert("NVXRT_TEX".to_owned(), "hw".to_owned());
     env.insert("NVXRT_ACC".to_owned(), "fast".to_owned());
-    // Full's fused launches need all their workgroups on the card at once, which the title's own work beside them prevents.
-    if mode == pengvin_gpu::vk::dlssg::Mode::Full {
-        env.insert("NVXRT_GROUPS".to_owned(), "0".to_owned());
-    }
+    // Full's fused launches need all their workgroups on the card at once. The title's own work beside them prevents
+    // that, and on NVK they give wrong frames even alone. The menu can switch to Full while the title runs.
+    env.insert("NVXRT_GROUPS".to_owned(), "0".to_owned());
     env
 }
 
@@ -520,6 +533,9 @@ fn stamp(game: &GameDir, driver: &Driver, gpus: &[Gpu], settings: &Settings, dec
     if decided.shadow_batch.is_on() {
         field(b"shadow_batch");
     }
+    if settings.dev.unified_nvidia && driver.is_proprietary_nvidia(settings) {
+        field(if settings.dev.rt_cores { b"shared_rt_cores" } else { b"shared" });
+    }
     if let Some(sun) = crate::shadows::Preset::from_graphics(&settings.graphics).shader_key() {
         field(&sun);
     }
@@ -527,13 +543,16 @@ fn stamp(game: &GameDir, driver: &Driver, gpus: &[Gpu], settings: &Settings, dec
         field(b"raw_reflections");
     }
     if settings.sharpens_sun_shadows() {
-        field(b"sharp_sun_shadows");
+        field(if settings.reconstructs_rays() { b"sharp_sun_shadows_raw" } else { b"sharp_sun_shadows" });
     }
     if settings.title.fast_lighting {
         field(b"fast_lighting");
     }
     if !settings.dev.recoded_shaders {
         field(b"translated_shaders");
+    }
+    for (name, on) in pengvin_core::switch::changed(crate::settings::switch_host(settings, driver), &settings.dev.gpu) {
+        field(format!("{name}={on}").as_bytes());
     }
     let shaders = match settings.display.fast_shaders {
         FastShaders::Auto if driver.mesa(settings) == Some(MesaDriver::Nvk) => FastShaders::Set(true),
@@ -542,7 +561,7 @@ fn stamp(game: &GameDir, driver: &Driver, gpus: &[Gpu], settings: &Settings, dec
     if shaders != FastShaders::Set(false)
         && let Some(hash) = pengvin_gpu::d3d12x::precompile::native_shader_hash(shaders == FastShaders::Auto)
     {
-        // On NVK only Ada cards use every fast shader on Auto, so Auto and On never share a stamp.
+        // NVK's older cards stay on Auto at run time, so Auto and On never share a stamp.
         if settings.display.fast_shaders == FastShaders::Auto {
             field(b"automatic_shaders");
         }
@@ -640,9 +659,9 @@ impl Plan {
             use crate::setup::{Step, mesa};
             let title = kind.title();
             match mesa::Mesa::of(settings).installed() {
-                mesa::Installed::Broken { library } => notes.push(Note::Graphics(
+                mesa::Installed::Broken { why } => notes.push(Note::Graphics(
                     Step::Mesa,
-                    format!("{title} needs {library}, which is gone from this system, and will be built again before launch"),
+                    format!("{title} stopped loading and will be built again before launch: {why}"),
                 )),
                 mesa::Installed::Stale => notes.push(Note::Graphics(
                     Step::Mesa,
@@ -706,9 +725,17 @@ impl Plan {
         let stamp = stamp(&game, &driver, &gpus, &settings, &decided).map_err(|failure| vec![failure])?;
         let scope = !notes.iter().any(|note| matches!(note, Note::Memory));
         let available = available_mib();
+        let ram_mib = crate::shared_memory::meminfo_mib("MemTotal");
+        let reserve = title_reserve(
+            settings.run.keep_free.mib(),
+            ram_mib,
+            settings.dev.unified_nvidia && driver.is_proprietary_nvidia(&settings),
+            matches!(resolved.origins.of("run.keep_free"), Source::Default),
+        );
+        let memory_max_mib = budget(ram_mib, reserve);
+        let sharing_mib = memory_max_mib - budget(ram_mib, settings.run.keep_free.mib());
         let step_room = crate::shared_memory::step_room_mib(&gpus, settings.driver.gpu, available);
-        let memory_max_mib = budget(crate::shared_memory::meminfo_mib("MemTotal"), settings.run.keep_free.mib())
-            + crate::shared_memory::cpu_chunks_mib(&gpus, settings.driver.gpu);
+        let memory_max_mib = memory_max_mib + crate::shared_memory::cpu_chunks_mib(&gpus, settings.driver.gpu);
         let step_memory_max_mib = budget(step_room, settings.run.keep_free.mib());
         let compile_memory_max_mib = budget(available, settings.run.compile_keep_free.mib());
         Ok(Self {
@@ -721,6 +748,7 @@ impl Plan {
             driver,
             scope,
             memory_max_mib,
+            sharing_mib,
             step_memory_max_mib,
             compile_memory_max_mib,
             stamp,
@@ -734,9 +762,16 @@ impl Plan {
     }
 
     pub fn steps(&self) -> Steps {
+        let mut env = env(&self.settings, &self.driver, false, false);
+        if crate::settings::switched(&self.settings, &self.driver, &pengvin_gpu::d3d12x::precompile::ONE_CACHE)
+            && self.driver.is_proprietary_nvidia(&self.settings)
+            && !self.settings.driver.env.keys().any(|key| key.as_str() == NVIDIA_CACHE)
+        {
+            env.insert(NVIDIA_CACHE.to_owned(), "0".to_owned());
+        }
         Steps {
             exe: self.exe.clone(),
-            env: env(&self.settings, &self.driver, false, false),
+            env,
             game: self.game.clone(),
             stamp: self.stamp.clone(),
             memory_mib: self.step_memory_max_mib,

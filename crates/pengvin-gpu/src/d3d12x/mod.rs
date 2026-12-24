@@ -2,6 +2,9 @@ pub(crate) use pengvin_vk::d3d12x::accounts;
 pub(crate) use pengvin_vk::d3d12x::usage;
 pub(crate) mod backend;
 pub(crate) mod barriers;
+pub mod waves;
+mod frame;
+mod reach;
 pub(crate) mod bindless_split;
 mod buffer_pool;
 pub(crate) mod bound;
@@ -9,15 +12,18 @@ pub(crate) mod last_binds;
 mod stood;
 mod fault;
 pub use fault::on_device_fault;
-pub(crate) mod marks;
+pub mod marks;
 pub(crate) mod capture;
 mod c2;
 pub use c2::{SunMaps, configure_sun_maps};
+pub mod command_stats;
 pub(crate) mod compiler;
 mod console_side;
 pub(crate) mod crumbs;
 pub(crate) mod descriptors;
 pub mod dispatch_time;
+pub mod pass_time;
+pub mod readback_probe;
 pub use pengvin_vk::d3d12x::discard_zero;
 pub mod draw_probe;
 pub(crate) mod draw_state;
@@ -40,6 +46,8 @@ pub(crate) mod object_store;
 pub(crate) mod objects;
 pub use objects::warm::{frontend as shader_frontend, start as warm_objects};
 pub(crate) mod readback;
+pub mod loop_cap;
+pub use crate::vk::warps::on_told as on_trail;
 pub(crate) mod rq_null_tlas;
 pub(crate) mod sample_mask;
 mod screen_look;
@@ -76,7 +84,7 @@ mod tests;
 #[doc(hidden)]
 pub use backend::set_compile_concurrency;
 #[doc(hidden)]
-pub use compiler::{drain_pool, on_urgent_compile, set_pool_workers, title_shaders};
+pub use compiler::{building, compiled, drain_pool, on_urgent_compile, set_pool_workers, title_shaders};
 #[doc(hidden)]
 pub use pipeline::{
     DumpCompile, DumpStage, PooledPso, census_shipped_stencil_back_masks,
@@ -240,6 +248,7 @@ fn sun_resolve_words(fit: u8) -> [u32; 2] {
     [scale.to_bits(), inset.to_bits()]
 }
 
+pub use object_store::filled_beside;
 pub fn enable_shadow_batch() {
     list::depth::TABLES.register("shadows-tables");
     list::rows::ROWS.register("rows-color");
@@ -323,6 +332,12 @@ thread_local! {
 pub(crate) fn report_failure(why: &'static str, device_lost: bool) {
     if LOST_REASON.swap(0x887A_0006_u32 as i32, Ordering::AcqRel) != 0 {
         return;
+    }
+    loop_cap::report();
+    if device_lost {
+        marks::lost();
+        crate::vk::warps::lost(marks::oldest_programs());
+        crate::vk::warps::queue_report(&sync::told_at_loss());
     }
     GUARDED.store(true, Ordering::Release);
     let card = device_lost.then(|| accounts::refresh_budget_sample(std::time::Duration::ZERO));

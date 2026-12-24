@@ -1,6 +1,7 @@
 //! The title subscribes its event buffer (`+0x41c94d0`) to the first pad and none to the keyboard (registry slot 0); each RAGE device keeps a null-terminated subscriber list `{object, handler, next}` at `device+8`.
 
 pub mod controls;
+mod drill;
 mod exclusive;
 mod listen;
 mod partial;
@@ -457,6 +458,14 @@ impl KeyProfile {
         add(&mut self.by_action, action, key);
     }
 
+    fn hold_wheel_open(&mut self) {
+        for vk in self.keys(OPEN_WHEEL_ACTION).to_vec() {
+            for id in KEEP_WHEEL_OPEN {
+                self.bind(vk, id);
+            }
+        }
+    }
+
     fn keys(&self, action: u32) -> &[u32] {
         self.by_action.iter().find(|(id, _)| *id == action).map_or(&[], |(_, keys)| keys)
     }
@@ -678,6 +687,7 @@ fn parse_key_binds_file(text: &str, natives: &[Line]) -> KeyProfile {
             result.bind(vk, id);
         }
     }
+    result.hold_wheel_open();
     result.homes.retain(|&(_, vk)| result.by_key.iter().any(|(k, _)| *k == vk) || natives.iter().any(|line| line.key == vk));
     result
 }
@@ -977,6 +987,10 @@ const RADIO_WHEEL_OPEN_ID: u32 = joaat("RICO_RADIO_WHEEL_OPEN");
 /// On while the aim is held (RICO's own condition, "Key unless RICO_AIMING").
 const AIMING_ID: u32 = joaat("RICO_AIMING");
 const MENU_SCROLL_ID: u32 = joaat("RICO_MENU_SCROLL");
+const PHOTO_MODE_ID: u32 = joaat("RICO_PHOTO_MODE");
+const GAME_CLOCK: usize = 0xabb_ef40;
+const PHOTO_MODE_SEEN: usize = 0x692_cf48;
+const PHOTO_MODE_MS: u32 = 100;
 /// The player's seat and vehicle ([`set_vehicle`]): "RightClick unless RICO_PASSENGER" keeps the
 /// driver's aim off a passenger's right click.
 const DRIVER_ID: u32 = joaat("RICO_DRIVER");
@@ -1045,6 +1059,10 @@ fn menu_scroll<I: Iterator<Item = u32>>(lock_on: bool, mut bindings: impl FnMut(
         })
 }
 
+fn photo_mode(clock: u32, seen: u32) -> bool {
+    seen != 0 && clock.checked_sub(seen).is_some_and(|ms| ms <= PHOTO_MODE_MS)
+}
+
 fn cond_active(id: u32) -> bool {
     let seat = SEAT.load(Relaxed);
     match id {
@@ -1054,6 +1072,7 @@ fn cond_active(id: u32) -> bool {
         IN_VEHICLE_ID => capture().vehicle,
         LEGEND_OPEN_ID => LEGEND_OPEN.load(Relaxed),
         ESC_PROMPT_ID => esc_prompt().is_some() || panel_open(),
+        PHOTO_MODE_ID => base() != 0 && photo_mode(read32(base() + GAME_CLOCK), read32(base() + PHOTO_MODE_SEEN)),
         WHEEL_OPEN_ID => weapon_wheel_open(),
         RADIO_WHEEL_OPEN_ID => radio_wheel_open(),
         AIMING_ID => crate::turn::aiming_now(),
@@ -1498,6 +1517,21 @@ fn trigger_minigame_actions(active: [impl Iterator<Item = (u32, bool)>; 2]) -> b
     has_minigame
 }
 
+// The drill shows Exit on script B, not INPUT_MINIGAME_QUIT. The scope adds more labels.
+fn drill_screen(on: impl Fn(u32) -> bool, labels: &[u32]) -> bool {
+    const EXIT: u32 = 0x56e0_87b9;
+    [joaat("INPUT_SCRIPT_LT"), joaat("INPUT_SCRIPT_RT"), joaat("INPUT_SCRIPT_RRIGHT")].into_iter().all(on)
+        && labels.iter().copied().filter(|&label| label != 0).eq([EXIT])
+}
+
+pub fn partial_press_key() -> Option<&'static str> {
+    let vk = lock(&KEY_MAP).iter().find(|line| line.play.first() == Some(&PARTIAL_TOGGLE))?.key;
+    if bound_key(vk) {
+        return None;
+    }
+    if vk == partial::KEY { Some(partial::BINDING.1) } else { key_token(vk) }
+}
+
 fn trigger_minigame_now() -> bool {
     let active = |code| active_actions(code).map(|id| (id, true));
     trigger_minigame_actions([active(0x3009), active(0x300c)])
@@ -1512,6 +1546,7 @@ const WEAPON_WHEEL_TAB: u32 = 0x7bf4_4e8b;
 /// INPUT_VEH_CAR_AIM (the pad's LB in a car).
 const VEH_CAR_AIM: u32 = 0x6777_b840;
 const OPEN_WHEEL_ACTION: u32 = 0xac4b_d4f1;
+const KEEP_WHEEL_OPEN: [u32; 2] = [0xc294_bf44, 0x16b3_b441];
 const OPEN_EMOTE_WHEEL: u32 = 0xe2b5_57a3;
 const SELECT_ITEM_WHEEL: u32 = 0x1f6d_95e5;
 const WHEEL_ACTIONS: [u32; 3] = [OPEN_WHEEL_ACTION, OPEN_EMOTE_WHEEL, SELECT_ITEM_WHEEL];
@@ -1597,10 +1632,17 @@ const DIRECT_MARK: u32 = 0x1000_0000;
 const INTERACTION_MARK: u32 = 0x0800_0000;
 const PARTIAL_MARK: u32 = 0x0400_0000;
 
+fn eases_triggers(route: Capture) -> bool {
+    route.drill && !partial::on()
+}
+
 fn axis_value(held: &[HeldKey], source: u32) -> f32 {
     // The trigger-circle minigame keeps the menu for the camera; its triggers still scale part way.
     let route = capture();
     let menu = route.menu && !(matches!(source, 0x3009 | 0x300c) && route.trigger_minigame);
+    if eases_triggers(route) && drill::TRIGGERS.contains(&source) {
+        return drill::level(source);
+    }
     let sum: f32 = held
         .iter()
         .filter(|h| h.source == source)
@@ -1809,7 +1851,8 @@ fn bound_slot(key: u32) -> Option<usize> {
 fn digit_slot(key: u32, ids: &[u32]) -> Option<usize> {
     // The two LB actions keep the wheel open after the initial press. Leave
     // custom keys with unrelated actions on their normal route.
-    let wheel = [OPEN_WHEEL_ACTION, 0xc294_bf44, 0x16b3_b441];
+    let [first, second] = KEEP_WHEEL_OPEN;
+    let wheel = [OPEN_WHEEL_ACTION, first, second];
     if ids.len() != wheel.len() || !wheel.iter().all(|id| ids.contains(id)) {
         return None;
     }
@@ -1894,26 +1937,17 @@ impl SteerRamp {
 
 static STEER_RAMP: Mutex<SteerRamp> = Mutex::new(SteerRamp::IDLE);
 
-static TAP_LEVEL: Mutex<(f32, Option<Instant>)> = Mutex::new((0.0, None));
+static HOTWIRE_KEYS: AtomicU8 = AtomicU8::new(0);
 
-const TAP_TOP: f32 = 0.5;
-
-fn tap_level(add: f32) -> f32 {
-    let (fall, now) = (crate::turn::tap_tune().1, Instant::now());
-    let mut t = lock(&TAP_LEVEL);
-    let dt = t.1.map_or(0.0, |was| now.duration_since(was).as_secs_f32().min(0.5));
-    t.0 = ((t.0 - fall * dt).max(0.0) + add).min(TAP_TOP);
-    t.1 = Some(now);
-    t.0
+fn hotwire_direction(keys: u8) -> Option<(f32, f32)> {
+    let axis = |plus: u8, minus: u8| f32::from(keys >> plus & 1) - f32::from(keys >> minus & 1);
+    let (x, y) = (axis(3, 2), axis(0, 1));
+    let length = x.hypot(y);
+    (length > 0.0).then(|| (x / length, y / length))
 }
 
 pub fn minigame_left() -> (f32, f32) {
-    let level = tap_level(0.0);
-    if level <= 0.0 {
-        return (0.0, 0.0);
-    }
-    let angle = (-0.25 + level) * std::f32::consts::TAU;
-    (angle.cos(), angle.sin())
+    hotwire_direction(HOTWIRE_KEYS.load(Relaxed)).unwrap_or_default()
 }
 
 fn free_move_stick(key: u32) -> Option<(u32, f32)> {
@@ -2116,6 +2150,8 @@ fn keys_axes(route: Capture) -> [f32; 6] {
         return [mx, my, nx, ny, 0.0, 0.0];
     }
     let held = lock(&HELD);
+    let eased = eases_triggers(route);
+    drill::advance(eased, drill::TRIGGERS.map(|trigger| button_down(&held, trigger)), Instant::now());
     let (lx, ly) = if route.hotwire {
         minigame_left()
     } else if held.is_empty() {
@@ -2135,9 +2171,9 @@ fn keys_axes(route: Capture) -> [f32; 6] {
         axis_value(&held, 0x3009),
         axis_value(&held, 0x300c),
     ];
-    let triggers = (axes[4] != 0.0 || axes[5] != 0.0) && held.iter().any(|h| {
+    let triggers = (axes[4] != 0.0 || axes[5] != 0.0) && (eased || held.iter().any(|h| {
         h.key & (PARTIAL_MARK | PROMPT_MARK) != 0 && matches!(h.source, 0x3009 | 0x300c)
-    });
+    }));
     drop(held);
     if !pad_first() && !route.vehicle && !route.wheel && (!route.menu || route.trigger_minigame)
         && (triggers || (route.scripted() && axes[..4] != [0.0; 4]))
@@ -3518,9 +3554,7 @@ fn native_key(me: Relay, key: u32, kind: u32, route: Capture) {
                 return;
             }
             if !in_menu && route.hotwire && let Some(direction) = move_direction(key) {
-                if direction == 0 {
-                    tap_level(crate::turn::tap_tune().0);
-                }
+                HOTWIRE_KEYS.fetch_or(1 << direction, Relaxed);
                 return;
             }
             if lock(&RADIO_Z).holds(key) {
@@ -3549,6 +3583,9 @@ fn native_key(me: Relay, key: u32, kind: u32, route: Capture) {
             }
         }
         11 => {
+            if let Some(direction) = move_direction(key) {
+                HOTWIRE_KEYS.fetch_and(!(1 << direction), Relaxed);
+            }
             end_wheel_hold(|owner| owner == key);
             apply_release(&mut held, key, send);
         }
@@ -3599,6 +3636,7 @@ impl KeyHolds<'_> {
 
 /// Into a menu the buffer handler needs a thread with a TEB (see [`release_all_held_into_menu`]).
 fn release_all_held(into_menu: bool) {
+    HOTWIRE_KEYS.store(0, Relaxed);
     let target = relay_target();
     let send = |source, kind, value| {
         if let Some(me) = target {
@@ -4056,7 +4094,7 @@ fn watch_menus() {
         if actions.find(PLAY_ACTION) == 0 {
             report_phase(false, false, false);
             bend_latched = false;
-            let _ = Capture { cue_placement: false, lure: false, trigger_minigame: false, script_stick: false, ..start }
+            let _ = Capture { drill: false, cue_placement: false, lure: false, trigger_minigame: false, script_stick: false, ..start }
                 .publish(start);
             continue;
         }
@@ -4117,6 +4155,9 @@ fn watch_menus() {
         next.preview = menu && !map && !next.free_move && !wheel && screen::shop_preview();
         next.lure = sticks && lure_stick(&bound, drawn_prompts().into_iter().flatten());
         next.trigger_minigame = menu && !on(VEH_ACCEL_ACTION) && no_real_menu && trigger_minigame_now();
+        let read = gym && (typing::on() || typing::prompt_up(now_ms()));
+        let labels = (read || next.trigger_minigame || listen).then(|| typing::read_labels(base())).flatten();
+        next.drill = next.trigger_minigame && labels.as_deref().is_some_and(|seen| drill_screen(on, seen));
         if !next.publish(start) { continue }
         bend_latched = next_bend_latched;
         report_phase(true, next.walking, menu);
@@ -4125,8 +4166,6 @@ fn watch_menus() {
         // machine it has not met, or one with a trigger per arm, keeps the mouse); once on it
         // stays for as long as the screen's actions do. Only while the prompts' labels can be
         // read: without them a done word's wait would never end, so the mouse stays the input.
-        let read = typing::screen() && (typing::on() || typing::prompt_up(now_ms()));
-        let labels = (read || listen).then(|| typing::read_labels(base())).flatten();
         let seen = labels.as_deref().filter(|_| read);
         let typing = typing::stays_on(typing::on(), seen);
         typing::set_on(typing, now_ms() as usize);
@@ -4149,7 +4188,6 @@ fn watch_menus() {
         if start.minigame() != minigame {
             tracing::info!(target: "keyboard_events", minigame, hotwire, rotate, "input context changed: minigame");
             release_all_held(false);
-            *lock(&TAP_LEVEL) = (0.0, None);
             if !minigame && !menu {
                 press_again(next);
             }
@@ -4865,6 +4903,7 @@ pub fn start(base: usize) {
                     result.bind(*vk, id);
                 }
             }
+            result.hold_wheel_open();
             Some(result)
         }
         None => text.as_deref().map(|text| parse_key_binds_file(text, &lock(&KEY_MAP))),

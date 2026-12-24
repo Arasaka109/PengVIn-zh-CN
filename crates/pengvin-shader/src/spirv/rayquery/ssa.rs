@@ -10,7 +10,7 @@ pub(super) const VCC: u8 = 106;
 pub(super) const EXEC: u8 = 126;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(super) enum Reg {
+pub(crate) enum Reg {
     S(u8),
     V(u8),
     Scc,

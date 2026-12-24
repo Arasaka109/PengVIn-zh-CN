@@ -8,6 +8,7 @@ impl Sgprs {
     pub(crate) const NONE: Self = Self(0);
     pub(crate) const EXEC: Self = Self(3u128 << 126);
     pub(crate) const ALLOCATABLE: Self = Self((1u128 << 106) - 1);
+    pub(crate) const VCC: Self = Self(3u128 << 106);
 
     pub(crate) fn pair(code: u8, wave64: bool) -> Self {
         let mut set = Self::NONE;

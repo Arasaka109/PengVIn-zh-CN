@@ -410,10 +410,10 @@ impl CommandList {
             (self.stencil_ref_front, self.stencil_ref_back) = references;
         }
         if let Some(set) = vk.quad_mask_on_card()
-            && self.quad_on_card != table.look.quad_mask
+            && self.quad_on_card != Some(table.look.quad_mask)
         {
             unsafe { set(self.cmd, table.look.quad_mask) };
-            self.quad_on_card = table.look.quad_mask;
+            self.quad_on_card = Some(table.look.quad_mask);
         }
         self.graphics.resolved = resolved;
         self.graphics.cull = table.look.cull;

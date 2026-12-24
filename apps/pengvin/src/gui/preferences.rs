@@ -30,6 +30,7 @@ struct Stored {
     /// The graphics card warning last dismissed: a different one shows again.
     card_dismissed: Option<String>,
     priority_dismissed: bool,
+    nvidia_preview: bool,
     /// Falling snow over the Christmas theme.
     snow: bool,
     /// The title's splash screen in the Christmas look while the launcher has it.
@@ -56,6 +57,7 @@ impl Default for Stored {
             card_dismissed: None,
             lab_gpu: None,
             priority_dismissed: false,
+            nvidia_preview: false,
             snow: true,
             christmas_splash: true,
             christmas_year: 0,
@@ -158,6 +160,15 @@ impl Preferences {
 
     pub fn dismiss_priority(&mut self) -> Result<(), Failure> {
         self.update(|stored| stored.priority_dismissed = true)
+    }
+
+    /// Whether the player read what the NVIDIA preview can do to the computer.
+    pub fn nvidia_preview(&self) -> bool {
+        self.stored.nvidia_preview
+    }
+
+    pub fn accept_nvidia_preview(&mut self) -> Result<(), Failure> {
+        self.update(|stored| stored.nvidia_preview = true)
     }
 
     pub fn notify_updates(&self) -> bool {

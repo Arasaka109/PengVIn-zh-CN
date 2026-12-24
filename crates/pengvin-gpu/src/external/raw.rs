@@ -25,6 +25,29 @@ const GLASS: u64 = 117;
 const FRAME: u64 = 129;
 const WEIGHT: u64 = 0x90;
 
+pengvin_core::switch!(
+    SPARSE_NEIGHBOURS = "dev.gpu.rr_sparse_neighbours", NvidiaAndNvk, Live,
+    "Ray Reconstruction weighs a bright ray against 25 of its neighbours instead of 81, over the same distance."
+);
+
+pengvin_core::switch!(
+    RAW_LIGHT = "dev.gpu.rr_raw_light", Never, Launch,
+    "Ray Reconstruction takes the indirect light without the title's own history."
+);
+
+pengvin_core::switch!(
+    pub FULL_RAYS = "dev.gpu.rr_full_rays", Always, Launch,
+    "Ray Reconstruction makes the title trace a reflection ray for every pixel. Off, it takes the title's filtered reflections, from a ray for every four."
+);
+
+pengvin_core::switch!(
+    JITTER = "dev.gpu.rr_jitter", Always, Launch,
+    "Ray Reconstruction gets the camera at 32 places in a pixel or more, as NVIDIA's guide asks."
+);
+
+const LIGHT_PROGRAM: u32 = 0x845c_3237;
+const JITTER_PHASES: i32 = 32;
+
 const RECENT: u32 = 4;
 const PAUSE: u64 = 600;
 const SURFACES: usize = 4;
@@ -66,6 +89,7 @@ enum Cleaner {
 }
 
 static OFFERED: OnceLock<()> = OnceLock::new();
+static EXPECTED: OnceLock<()> = OnceLock::new();
 static REGENERATION: OnceLock<()> = OnceLock::new();
 static WORD: AtomicU32 = AtomicU32::new(0);
 static FULL: AtomicBool = AtomicBool::new(false);
@@ -80,6 +104,16 @@ pub fn offer() {
 
 pub fn offered() -> bool {
     OFFERED.get().is_some()
+}
+
+pub fn expect_reconstruction() {
+    let _ = EXPECTED.set(());
+}
+
+/// The places in a pixel the title moves its camera through, when the upscaler asks for `count` of them. The title asks
+/// once, before the first frame.
+pub fn jitter_phases(count: i32) -> i32 {
+    if EXPECTED.get().is_some() && JITTER.on() { count.max(JITTER_PHASES) } else { count }
 }
 
 pub fn allow_regeneration() {
@@ -111,13 +145,18 @@ fn recent(last: u32, now: u32) -> bool {
     last != 0 && now.wrapping_sub(last) <= RECENT << 1
 }
 
+/// Whether Ray Reconstruction cleaned one of the last frames.
+pub(crate) fn reconstructing() -> bool {
+    recent(RECONSTRUCTED.load(Ordering::Relaxed), now())
+}
+
 pub fn begin(full: bool) -> bool {
     discard_zero::full_reflections(full);
     FULL.store(full, Ordering::Relaxed);
     let now = now();
     let cleaner = if !full || !rr::active(Part::Reflections) {
         Cleaner::Title
-    } else if recent(RECONSTRUCTED.load(Ordering::Relaxed), now) {
+    } else if reconstructing() {
         Cleaner::Reconstruction
     } else if regenerating() {
         Cleaner::Regeneration
@@ -161,7 +200,11 @@ pub(super) fn full() -> bool {
     FULL.load(Ordering::Relaxed)
 }
 
-pub(super) fn reconstructs() -> bool {
+pub(crate) fn light_program(program: u32) -> bool {
+    program == LIGHT_PROGRAM && RAW_LIGHT.on()
+}
+
+pub(crate) fn reconstructs() -> bool {
     word() != 0 && cleaned_by(Cleaner::Reconstruction)
 }
 
@@ -265,10 +308,13 @@ fn address(table: u32, slot: u64, at: u64) -> Option<[u32; 2]> {
 type Resolve = Storage<8, 0, 4, 6>;
 
 fn resolve(ctx: &'static VkContext, layer: Layer) -> Result<&'static Resolve, String> {
-    static PASSES: [OnceLock<Result<Resolve, String>>; 3] = [const { OnceLock::new() }; 3];
-    PASSES[layer as usize]
+    const SPARSE: usize = 3;
+    static PASSES: [OnceLock<Result<Resolve, String>>; 4] = [const { OnceLock::new() }; 4];
+    let sparse = layer == Layer::Opaque && cleaned_by(Cleaner::Reconstruction) && SPARSE_NEIGHBOURS.on();
+    PASSES[if sparse { SPARSE } else { layer as usize }]
         .get_or_init(|| {
             let code: &[u8] = match layer {
+                Layer::Opaque if sparse => include_bytes!(concat!(env!("OUT_DIR"), "/raw_opaque_sparse.raw.spv")),
                 Layer::Opaque => include_bytes!(concat!(env!("OUT_DIR"), "/raw_opaque.raw.spv")),
                 Layer::Water => include_bytes!(concat!(env!("OUT_DIR"), "/raw_water.raw.spv")),
                 Layer::Glass => include_bytes!(concat!(env!("OUT_DIR"), "/raw_glass.raw.spv")),
@@ -434,18 +480,67 @@ pub(super) struct Scene {
     pub scale: [f32; 2],
 }
 
+struct Layers {
+    guides: [Arc<OwnImage>; 3],
+    push: [u32; 12],
+}
+
+impl Layers {
+    fn of(state: &State, size: [u32; 2], scene: &Scene) -> Option<Self> {
+        let dispatch = super::upscaler_dispatches();
+        let [opaque, water, glass] = state.guides.each_ref().map(|guide| {
+            guide.as_ref().filter(|g| g.size == size && dispatch.wrapping_sub(g.dispatch) <= 1).map(|g| g.image.clone())
+        });
+        let opaque = opaque?;
+        let layers = u32::from(water.is_some()) | u32::from(glass.is_some()) << 1;
+        let guides = [opaque.clone(), water.unwrap_or_else(|| opaque.clone()), glass.unwrap_or(opaque)];
+        let [_, up, right, forward] = scene.camera;
+        let row = |v: [f32; 3], w: f32| [v[0], v[1], v[2], w].map(f32::to_bits);
+        let mut push = [0; 12];
+        for (to, from) in push.as_chunks_mut::<4>().0.iter_mut().zip([row(right, scene.scale[0]), row(up, scene.scale[1]), row(forward, layers as f32)]) {
+            *to = from;
+        }
+        Some(Self { guides, push })
+    }
+}
+
+pub(super) fn merge_decoded(
+    cmd: VkCommandBuffer,
+    size: [u32; 2],
+    scene: Scene,
+    diffuse: VkImageView,
+    outputs: [&Arc<OwnImage>; 4],
+) -> Result<bool, String> {
+    let ctx = backend::get().ok_or("no Vulkan device")?.ctx;
+    let Some(Layers { guides, push }) = Layers::of(&state(), size, &scene) else {
+        return Ok(false);
+    };
+    static PASS: OnceLock<Result<Storage<11, 0, 12, 7>, String>> = OnceLock::new();
+    let pass = PASS
+        .get_or_init(|| {
+            Storage::new(ctx, include_bytes!(concat!(env!("OUT_DIR"), "/layers_decoded.raw.spv")), "ray reconstruction guides")
+                .map_err(|why| why.to_string())
+        })
+        .as_ref()
+        .map_err(Clone::clone)?;
+    let fresh: smallvec::SmallVec<[_; 4]> = outputs.iter().filter_map(|image| image.to_general()).collect();
+    barrier(ctx, cmd, &fresh);
+    let [opaque, water, glass] = guides.each_ref().map(|guide| guide.view);
+    let [normals, albedo, specular, distance] = outputs.map(|image| image.view);
+    let views = [
+        scene.normal, scene.specular, scene.depth.default_view, opaque, water, glass, diffuse, normals, albedo, specular, distance,
+    ];
+    unsafe { pass.dispatch(cmd, views, [], push, [size[0].div_ceil(8), size[1].div_ceil(8), 1]) };
+    sync::hold(cmd, (guides, scene.depth, outputs.map(Arc::clone)));
+    Ok(true)
+}
+
 pub(super) fn merge(cmd: VkCommandBuffer, size: [u32; 2], scene: Scene) -> Result<Option<Merged>, String> {
     let ctx = backend::get().ok_or("no Vulkan device")?.ctx;
     let mut state = state();
-    let dispatch = super::upscaler_dispatches();
-    let [opaque, water, glass] = state.guides.each_ref().map(|guide| {
-        guide.as_ref().filter(|g| g.size == size && dispatch.wrapping_sub(g.dispatch) <= 1).map(|g| g.image.clone())
-    });
-    let Some(opaque) = opaque else {
+    let Some(Layers { guides, push }) = Layers::of(&state, size, &scene) else {
         return Ok(None);
     };
-    let layers = u32::from(water.is_some()) | u32::from(glass.is_some()) << 1;
-    let guides = [opaque.clone(), water.unwrap_or_else(|| opaque.clone()), glass.unwrap_or(opaque)];
     if state.merged.as_ref().is_none_or(|(old, _)| *old != size) {
         state.merged = Some((size, [
             own(size, VK_FORMAT_R8G8B8A8_UNORM, "ray reconstruction normals")?,
@@ -465,12 +560,6 @@ pub(super) fn merge(cmd: VkCommandBuffer, size: [u32; 2], scene: Scene) -> Resul
     let (_, [normal, specular, distance, depth]) = state.merged.clone().unwrap();
     let fresh: smallvec::SmallVec<[_; 4]> = [&normal, &specular, &distance, &depth].into_iter().filter_map(|i| i.to_general()).collect();
     barrier(ctx, cmd, &fresh);
-    let [_, up, right, forward] = scene.camera;
-    let row = |v: [f32; 3], w: f32| [v[0], v[1], v[2], w].map(f32::to_bits);
-    let mut push = [0; 12];
-    for (to, from) in push.as_chunks_mut::<4>().0.iter_mut().zip([row(right, scene.scale[0]), row(up, scene.scale[1]), row(forward, layers as f32)]) {
-        *to = from;
-    }
     let [opaque, water, glass] = guides.each_ref().map(|g| g.view);
     let views = [scene.normal, scene.specular, scene.depth.default_view, opaque, water, glass, normal.view, specular.view, distance.view, depth.view];
     unsafe { pass.dispatch(cmd, views, [], push, [size[0].div_ceil(8), size[1].div_ceil(8), 1]) };

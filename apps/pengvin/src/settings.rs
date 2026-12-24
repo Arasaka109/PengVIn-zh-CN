@@ -327,7 +327,7 @@ pengvin_core::section! {
         #[help = "Smoother motion, slightly more latency. Lite is cheaper than Full. Needs an upscaler."]
         pub frame_generation: FrameGeneration = FrameGeneration::Off,
         #[title = "Pause below 30 base FPS"]
-        #[help = "Resumes above 40 base FPS."]
+        #[help = "Resumes above 40 base FPS, or close to your FPS limit when it is lower."]
         pub frame_generation_guard: bool = false,
         #[title = "XeFG async compute"]
         #[help = "Can raise the frame rate when the graphics card is the limit."]
@@ -1401,6 +1401,12 @@ pengvin_core::section! {
         pub portable: Portable = Portable::Off,
         #[help = "Turning this off can prevent half-second stalls on AMD cards but may disable FSR frame generation."]
         pub compute_lanes: bool = true,
+        #[title = "Shared memory on NVIDIA"]
+        #[help = "Leaves more video memory free on NVIDIA cards, using more system RAM."]
+        pub unified_nvidia: bool = true,
+        #[title = "Ray tracing cores on NVIDIA"]
+        #[help = "Traces rays faster on NVIDIA cards. Needs shared memory."]
+        pub rt_cores: bool = true,
         #[help = "Runs the title's own shader code on the card where the driver supports it. Off translates every shader."]
         pub recoded_shaders: bool = true,
         #[help = "Stops the title's watchdog ending the run after 30 s with no frame or a 300 s old heartbeat (the retail build only)."]
@@ -1459,6 +1465,9 @@ pengvin_core::section! {
         pub upscaler_capture_on_measured: bool = false,
         #[help = "Keep frame generation active during benchmark present sampling (diagnostic runs)."]
         pub benchmark_allow_fg: bool = false,
+    }
+    maps {
+        pub gpu: BTreeMap<String, bool>,
     }
     sections {
         pub keys: Keys,
@@ -1624,13 +1633,39 @@ fn implicit() -> toml_edit::Item {
     toml_edit::Item::Table(table)
 }
 
+static OTHER_VERSIONS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn accept_other_versions() {
+    OTHER_VERSIONS.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn known_part(table: toml::Table, at: &str, reads: &dyn Fn(toml::Table) -> bool) -> toml::Table {
+    let mut known = toml::Table::new();
+    for (key, value) in table {
+        let alone = |value: toml::Value| reads(toml::Table::from_iter([(key.clone(), value)]));
+        if alone(value.clone()) {
+            known.insert(key, value);
+        } else if let toml::Value::Table(inside) = value {
+            let inside = known_part(inside, &format!("{at}{key}."), &|table| alone(toml::Value::Table(table)));
+            if alone(toml::Value::Table(inside.clone())) {
+                known.insert(key, toml::Value::Table(inside));
+            }
+        } else {
+            tracing::warn!("{at}{key} is not a setting of this version");
+        }
+    }
+    known
+}
+
 fn layer_of(text: &str) -> Result<SettingsLayer, String> {
     toml::from_str(text).or_else(|error: toml::de::Error| {
         let Ok(mut table) = toml::from_str::<toml::Table>(text) else {
             return Err(error.to_string());
         };
         let folded = retired::fold_config(&mut table);
-        if !folded.any {
+        if OTHER_VERSIONS.load(std::sync::atomic::Ordering::Relaxed) {
+            table = known_part(table, "", &|table| toml::Value::Table(table).try_into::<SettingsLayer>().is_ok());
+        } else if !folded.any {
             return Err(error.to_string());
         }
         folded.warn();
@@ -2493,12 +2528,13 @@ impl Settings {
     pub fn sharpens_sun_shadows(&self) -> bool {
         self.display.sharp_sun_shadows
             && self.display.traces_shadows()
-            && self.amd_ray_regeneration()
+            && (self.reconstructs_rays() || self.amd_ray_regeneration())
             && self.graphics.rt_directional_shadows != Some(pengvin_game::graphics_settings::Quality::Low)
     }
 
     pub fn full_reflections(&self) -> bool {
-        self.display.traces_full_reflections() || self.display.load_ray_tracing && self.reconstructs_rays()
+        self.display.traces_full_reflections()
+            || self.display.load_ray_tracing && self.reconstructs_rays() && pengvin_gpu::external::raw::FULL_RAYS.on()
     }
 
     pub fn raw_reflections(&self) -> bool {
@@ -2573,6 +2609,9 @@ fn gpu_settings(
         present_limit: s.dev.present_limit,
         kept_mb: s.experiments.kept_mb,
         linear_readback: decided.linear_readback.is_on(),
+        unified_nvidia: s.dev.unified_nvidia,
+        keep_free: s.run.keep_free.mib().saturating_mul(1 << 20),
+        rt_cores: s.dev.rt_cores,
         portable: s.dev.portable,
         compute_lanes: s.dev.compute_lanes,
         affinity: s.title.affinity,
@@ -2652,6 +2691,21 @@ pub fn install(settings: &Settings, decided: &Decided) {
     install_title(settings, decided, false);
 }
 
+pub(crate) fn switch_host(settings: &Settings, driver: &crate::run::driver::Driver) -> pengvin_core::switch::Host {
+    use pengvin_core::switch::Host;
+    if driver.is_proprietary_nvidia(settings) {
+        Host::Nvidia
+    } else if driver.family == Family::Nvidia {
+        Host::Nvk
+    } else {
+        Host::Other
+    }
+}
+
+pub(crate) fn switched(settings: &Settings, driver: &crate::run::driver::Driver, switch: &pengvin_core::switch::Switch) -> bool {
+    settings.dev.gpu.get(switch.name()).copied().unwrap_or_else(|| switch.starts().on(switch_host(settings, driver)))
+}
+
 pub fn install_title(settings: &Settings, decided: &Decided, measurement: bool) {
     let s = settings.clone();
     pengvin_win32::settings::install(pengvin_win32::settings::Settings {
@@ -2678,6 +2732,10 @@ pub fn install_title(settings: &Settings, decided: &Decided, measurement: bool) 
     runtime.frame_generation |= s.live_upscaling() && gpu.ngx.as_ref().is_some_and(|libs| libs.reconstruction);
     pengvin_runtime::settings::install(runtime, title);
     pengvin_game::ultrawide::center_hud(s.display.hud_placement == HudPlacement::Centered);
+    for name in pengvin_core::switch::unknown(&s.dev.gpu) {
+        tracing::warn!("{}{name} is not in this build", pengvin_core::switch::PREFIX);
+    }
+    pengvin_core::switch::install(switch_host(&s, &driver), &s.dev.gpu);
     pengvin_gpu::settings::install(gpu);
     pengvin_gpu::vk::dlssnr::configure(
         s.paths.dlssnr(),

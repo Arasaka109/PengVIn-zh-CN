@@ -13,7 +13,6 @@ spirv_instruction(
     id = 83
 ) uint rayFlagSkipAABBs(uint flag);
 #define RAY_FLAG_SKIP_AABBS rayFlagSkipAABBs(gl_RayFlagsSkipAABBEXT)
-#ifdef PROBE_TRACE_RAW
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer DescMem {
     uvec4 q[];
 };
@@ -69,15 +68,6 @@ uint bufSizeBytes(uvec4 d) {
 uint loadWordSafe(uint64_t addr) {
     return va_in_arena(addr, 4ul) ? ReadWords(addr).w[0] : 0u;
 }
-#else
-#include "indexed_buffers.glsl"
-
-const uint PROBE_RAW_BUF = 0u;
-
-uint64_t arena_base() {
-    return globals.arena;
-}
-#endif
 
 layout(push_constant, std430) uniform Root {
     uint sgpr[64];

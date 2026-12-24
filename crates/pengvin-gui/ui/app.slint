@@ -49,9 +49,11 @@ export enum UpdateStage { sync, verify, build, install }
 // from `done` and `total`.
 export struct UpdateProgress { stage: UpdateStage, detail: string, detail-value: string, count: string, done: string, total: string, target: string }
 export enum Mark { ok, problem, note }
-export enum CheckAction { none, choose-game, setup, settings, bindings, lanes }
+export enum CheckAction { none, choose-game, setup, settings, bindings, lanes, nvidia-driver }
+// What the NVIDIA preview asks for next; none on another card.
+export enum PreviewStage { none, nightly, card, kernel, setup, driver, keep, ready }
 export enum StepState { done, needed, optional, skipped, running, failed }
-export enum Component { mesa, fsr4, fsr-mfg, ray-regeneration, dlss, dlssg, xess, xefg, apex-nr, dlssnr }
+export enum Component { mesa, nouveau, fsr4, fsr-mfg, ray-regeneration, dlss, dlssg, xess, xefg, apex-nr, dlssnr }
 export enum SettingKind { toggle, choice, text, path, bindings, slider }
 
 export struct ProfileItem { name: string, colour: color, active: bool, overrides: int }
@@ -172,6 +174,9 @@ export global App {
     in property <[string]> welcome-resolutions;
     in property <int> welcome-resolution;
     in property <int> welcome-console: 1;
+    in property <string> welcome-console-card;
+    in property <string> welcome-upscaler;
+    in property <string> welcome-quality;
     callback welcome-pick-game();
     callback welcome-add-saves();
     callback welcome-remove-saves(int);
@@ -183,6 +188,17 @@ export global App {
     in-out property <bool> setup-open;
     // The warning shown before Load ray tracing is turned off.
     in-out property <bool> rt-warning-open;
+    in property <PreviewStage> preview;
+    // How the last session on an NVIDIA card ended, when it took the card or the computer with it.
+    in property <string> preview-trouble;
+    // The card runs the preview's driver, so there is one to go back from.
+    in property <bool> preview-driver;
+    in-out property <bool> preview-open;
+    in-out property <bool> driver-switch-open;
+    in-out property <bool> driver-switch-back;
+    in property <bool> driver-asking;
+    callback accept-preview();
+    callback switch-driver(bool);
     in property <string> fluxer-url: "https://fluxer.gg/eP3RLDyP";
     in-out property <bool> fluxer-open;
     callback open-checks();
@@ -380,6 +396,7 @@ export global App {
     in property <[string]> monitors: [Locale.t("Automatic")];
     in property <int> monitor;
     in property <int> console-mode: 1;
+    in property <string> console-suggestion;
     callback select-monitor(int);
     callback select-console(int);
     callback create-profile(string);
@@ -636,6 +653,9 @@ component QuickSettingsPicker inherits Pressable {
                         current: App.console-mode;
                         enabled: App.free;
                         picked(index) => { App.select-console(index); }
+                    }
+                    if App.console-suggestion != "": HorizontalLayout { padding-left: Ink.space-2; padding-right: Ink.space-2;
+                        Caption { text: App.console-suggestion; horizontal-stretch: 1; }
                     }
                 }
             }
@@ -1092,6 +1112,7 @@ component StatusRow inherits Pressable {
             if root.item.action == CheckAction.lanes: VerticalLayout { alignment: center; Action { label: Locale.t("Details"); activate => { App.checks-open = false; App.lanes-open = true; } } }
             if root.item.action == CheckAction.settings: VerticalLayout { alignment: center; Action { label: Locale.t("Review"); enabled: App.free; activate => { App.checks-open = false; App.settings-section = 0; Nav.go(Page.settings); } } }
             if root.item.action == CheckAction.setup: VerticalLayout { alignment: center; Action { label: Locale.t("Open Graphics Components"); enabled: App.free; activate => { App.open-setup(); } } }
+            if root.item.action == CheckAction.nvidia-driver: VerticalLayout { alignment: center; Action { label: Locale.t("Use NVIDIA’s driver"); enabled: App.free; activate => { App.checks-open = false; App.driver-switch-back = true; App.driver-switch-open = true; } } }
             if root.item.action == CheckAction.choose-game: VerticalLayout { alignment: center; Action { label: Locale.t("Choose folder…"); kind: ActionKind.primary; icon: "folder"; enabled: App.free; activate => { App.choose-game(); } } }
         }
         if root.item.command != "": VerticalLayout { padding-left: 18px + Ink.space-3; InstallCommand { command: root.item.command; } }
@@ -1418,6 +1439,20 @@ component ShaderProgress inherits ShaderCard {
     }
 }
 
+// Home's line on an NVIDIA card, whatever its driver.
+component PreviewNote inherits HorizontalLayout {
+    alignment: start; spacing: Ink.space-2; height: 22px;
+    VerticalLayout { alignment: center; Pill { label: Locale.t("NVIDIA preview"); variant: PillVariant.warn; } }
+    Text {
+        text: App.preview == PreviewStage.nightly ? Locale.t("Not ready to play. Only on Nightly.")
+            : App.preview == PreviewStage.card ? Locale.t("Needs an RTX 40 or RTX 50 card.")
+            : App.preview == PreviewStage.kernel ? Locale.t("Needs Linux 7.2, 7.3 or 7.4.")
+            : App.preview == PreviewStage.keep ? Locale.t("NVIDIA’s driver comes back in 3 minutes.")
+            : Locale.t("Not ready to play.");
+        color: Ink.text; font-size: Ink.label-size; vertical-alignment: center;
+    }
+}
+
 component HomePage inherits Rectangle {
     // The page's own fade in, for the penguin: drawn scaled, it does not take the fade of the page around it.
     property <bool> entered;
@@ -1576,6 +1611,8 @@ component HomePage inherits Rectangle {
                     HorizontalLayout { alignment: start; Wordmark { accessible-role: AccessibleRole.none; } }
                 }
                 Rectangle { height: Ink.space-5; }
+                if App.preview != PreviewStage.none: Rise { t: root.actions; PreviewNote {} }
+                if App.preview != PreviewStage.none: Rectangle { height: Ink.space-3; }
                 if App.preparing && App.activity == Activity.playing: ShaderProgress { controls: true; }
                 if !App.preparing || App.activity != Activity.playing: Rise { t: root.actions;
                     HorizontalLayout {
@@ -1588,7 +1625,16 @@ component HomePage inherits Rectangle {
                                     min-width: 184px; horizontal-stretch: 1;
                                     target-height: 48px; corner-radius: Ink.control-radius + 2px; subtle-edge: true; nudge: false;
                                     font-size: 16px; icon-size: 18px; icon-gap: 7px; optical-offset: 4px;
-                                    label: Locale.t("Play"); icon: "play"; enabled: App.ready && App.free; activate => { App.play(); }
+                                    label: App.preview == PreviewStage.nightly ? Locale.t("Switch to Nightly")
+                                        : App.preview == PreviewStage.setup ? Locale.t("Set up the preview")
+                                        : App.preview == PreviewStage.driver ? Locale.t("Switch driver")
+                                        : App.preview == PreviewStage.keep ? Locale.t("Keep this driver")
+                                        : Locale.t("Play");
+                                    icon: App.preview == PreviewStage.nightly || App.preview == PreviewStage.setup ? "download"
+                                        : App.preview == PreviewStage.driver ? "refresh" : App.preview == PreviewStage.keep ? "check" : "play";
+                                    enabled: App.free && !App.driver-asking && (App.preview == PreviewStage.none || App.preview == PreviewStage.ready ? App.ready
+                                        : App.preview != PreviewStage.card && App.preview != PreviewStage.kernel);
+                                    activate => { App.play(); }
                                 }
                                 if App.activity != Activity.playing: QuickSettingsPicker { }
                                 if App.activity == Activity.playing: StopAction { horizontal-stretch: 0; verb: Locale.t("Stop"); target-height: 48px; }
@@ -2847,6 +2893,115 @@ component RtWarningModal inherits Modal {
     }
 }
 
+component PreviewFact inherits HorizontalLayout {
+    in property <string> glyph;
+    in property <string> text;
+    in property <string> detail;
+    spacing: Ink.space-3;
+    VerticalLayout { alignment: start; padding-top: 2px; Glyph { name: root.glyph; colour: Ink.warn-text; } }
+    VerticalLayout { spacing: 2px; horizontal-stretch: 1; alignment: center;
+        Text { text: root.text; color: Ink.text; font-size: Ink.body-size; font-weight: Ink.medium; wrap: word-wrap; }
+        if root.detail != "": Text { text: root.detail; color: Ink.muted; font-size: Ink.caption-size; wrap: word-wrap; }
+    }
+}
+
+// Read before the first session on an NVIDIA card, and again after one that lost the card or stopped the computer.
+component PreviewModal inherits Modal {
+    property <bool> understood;
+    dim: 0.75;
+    TouchArea {}
+    FocusScope {
+        init => { self.focus(); }
+        key-pressed(event) => {
+            if event.text == Key.Escape { root.leave(); return accept; }
+            reject
+        }
+    }
+    Rectangle {
+        width: round(min(parent.width - 72px, 600px) / 1px) * 1px;
+        height: round(min(parent.height - 48px, body.preferred-height) / 1px) * 1px;
+        x: round((parent.width - self.width) / 2 / 1px) * 1px;
+        y: round((parent.height - self.height) / 2 / 1px) * 1px;
+        background: @linear-gradient(180deg, Ink.raised.transparentize(3%) 0%, Ink.page.transparentize(2%) 100%);
+        border-radius: Ink.card-radius + 2px;
+        drop-shadow-blur: 40px; drop-shadow-offset-y: 14px; drop-shadow-color: #000000b0;
+        TouchArea {}
+        body := VerticalLayout {
+            padding: Ink.space-5; spacing: Ink.space-4;
+            HorizontalLayout {
+                spacing: Ink.space-3;
+                VerticalLayout { alignment: center; Glyph { width: 22px; height: 22px; name: "alert"; colour: Ink.warn; } }
+                Text { text: Locale.t("NVIDIA support is not ready to play"); color: Ink.text; font-size: Ink.section-size; font-weight: Ink.semibold; vertical-alignment: center; horizontal-stretch: 1; }
+            }
+            if App.preview-trouble != "": Card {
+                background: Ink.warn.transparentize(88%);
+                HorizontalLayout {
+                    padding: Ink.space-4; spacing: Ink.space-3;
+                    BodyText { text: Locale.t(App.preview-trouble); vertical-alignment: center; horizontal-stretch: 1; }
+                    if App.preview-driver: VerticalLayout { alignment: center;
+                        Action { label: Locale.t("Use NVIDIA’s driver"); activate => { root.leave(); App.driver-switch-back = true; App.driver-switch-open = true; } }
+                    }
+                }
+            }
+            Rectangle { height: 1px; background: Ink.line-soft; }
+            VerticalLayout {
+                spacing: Ink.space-4;
+                PreviewFact { glyph: "alert"; text: Locale.t("Your whole PC can freeze or restart"); detail: Locale.t("Save your work and close everything else first."); }
+                PreviewFact { glyph: "activity"; text: Locale.t("Crashes, broken graphics and low frame rates"); }
+                PreviewFact { glyph: "cpu"; text: Locale.t("NVIDIA’s driver is replaced until you restart"); detail: Locale.t("CUDA and NVENC stop working meanwhile."); }
+                PreviewFact { glyph: "flag"; text: Locale.t("Crash reports are sent"); detail: Locale.t("This turns on stability reports in Privacy."); }
+            }
+            Rectangle { height: 1px; background: Ink.line-soft; }
+            HorizontalLayout {
+                spacing: Ink.space-3;
+                VerticalLayout { alignment: center; Toggle { label: Locale.t("I saved my work and my PC may crash"); checked: root.understood; toggled(on) => { root.understood = on; } } }
+                Rectangle { horizontal-stretch: 1;
+                    Text { width: parent.width; height: parent.height; text: Locale.t("I saved my work and my PC may crash"); color: Ink.text; font-size: Ink.label-size; vertical-alignment: center; wrap: word-wrap; }
+                    TouchArea { mouse-cursor: pointer; clicked => { root.understood = !root.understood; } }
+                }
+                VerticalLayout { alignment: center; Action { label: Locale.t("Go back"); kind: ActionKind.quiet; activate => { root.leave(); } } }
+                VerticalLayout { alignment: center; Action { label: Locale.t("Start anyway"); kind: ActionKind.danger; enabled: root.understood && App.free; activate => { root.leave(); App.accept-preview(); } } }
+            }
+        }
+    }
+}
+
+component DriverSwitchModal inherits Modal {
+    TouchArea { clicked => { root.leave(); } }
+    FocusScope {
+        init => { self.focus(); }
+        key-pressed(event) => {
+            if event.text == Key.Escape { root.leave(); return accept; }
+            reject
+        }
+    }
+    Rectangle {
+        width: round(min(parent.width - 72px, 520px) / 1px) * 1px;
+        height: round(min(parent.height - 96px, switch-body.preferred-height) / 1px) * 1px;
+        x: round((parent.width - self.width) / 2 / 1px) * 1px;
+        y: round((parent.height - self.height) / 2 / 1px) * 1px;
+        background: @linear-gradient(180deg, Ink.raised.transparentize(3%) 0%, Ink.page.transparentize(2%) 100%);
+        border-radius: Ink.card-radius + 2px;
+        drop-shadow-blur: 40px; drop-shadow-offset-y: 14px; drop-shadow-color: #000000b0;
+        TouchArea {}
+        switch-body := VerticalLayout {
+            padding: Ink.space-5; spacing: Ink.space-4;
+            Text {
+                text: App.driver-switch-back ? Locale.t("Go back to NVIDIA’s driver?") : Locale.t("Switch to the preview’s driver?");
+                color: Ink.text; font-size: Ink.section-size; font-weight: Ink.semibold;
+            }
+            Rectangle { height: 1px; background: Ink.line-soft; }
+            BodyText { text: Locale.t("Your programs close and you are logged out."); }
+            if !App.driver-switch-back: BodyText { text: Locale.t("Log in again within 3 minutes to keep it. If the screen stays dark, wait: NVIDIA’s driver comes back by itself."); }
+            HorizontalLayout {
+                spacing: Ink.space-3; alignment: end;
+                Action { label: Locale.t("Cancel"); kind: ActionKind.quiet; activate => { root.leave(); } }
+                Action { label: Locale.t("Switch and log out"); kind: ActionKind.danger; enabled: App.free && !App.driver-asking; activate => { root.leave(); App.switch-driver(!App.driver-switch-back); } }
+            }
+        }
+    }
+}
+
 component ChecksModal inherits Modal {
     TouchArea { clicked => { root.leave(); } }
     FocusScope {
@@ -3074,6 +3229,7 @@ component WelcomeComponent inherits Rectangle {
     property <bool> amd-driver: root.item.component == Component.mesa;
     property <string> about:
         root.item.component == Component.mesa ? Locale.t("The graphics driver the title runs on. Required on AMD cards.")
+        : root.item.component == Component.nouveau ? Locale.t("The kernel side of the NVIDIA preview.")
         : root.item.component == Component.fsr4 ? Locale.t("AMD's upscaler: a sharper picture from a lower render resolution.")
         : root.item.component == Component.fsr-mfg ? Locale.t("Adds up to three generated frames for each one rendered.")
         : root.item.component == Component.ray-regeneration ? Locale.t("Cleaner reflections, indirect light and shadows on Radeon RX 6000 cards and newer.")
@@ -3227,7 +3383,7 @@ component WelcomePage inherits Rectangle {
                             Row { title: Locale.t("Resolution"); impact-key: "display.output"; control-width: 300px;
                                 Select { model: App.welcome-resolutions; current-index: App.welcome-resolution; accessible-label: Locale.t("Resolution"); picked(i) => { App.welcome-pick-resolution(i); } }
                             }
-                            Row { title: Locale.t("Console"); impact-key: "title.console"; help: App.welcome-console == 0 ? Locale.t("Lighter on the card.") : Locale.t("Sharper, and heavier on the card."); divider: false; control-width: 300px;
+                            Row { title: Locale.t("Console"); impact-key: "title.console"; help: App.welcome-console-card != "" ? Locale.fill(Locale.t("Suggested for {card}."), "card", App.welcome-console-card) : App.welcome-console == 0 ? Locale.t("Lighter on the card.") : Locale.t("Sharper, and heavier on the card."); divider: false; control-width: 300px;
                                 Segmented { model: ["Series S", "Series X"]; current: App.welcome-console; label: Locale.t("Console"); picked(i) => { App.welcome-pick-console(i); } }
                             }
                         }
@@ -3281,6 +3437,8 @@ component WelcomePage inherits Rectangle {
                             WelcomeFact { label: Locale.t("Display"); value: App.welcome-monitor < App.monitors.length ? Locale.t(App.monitors[App.welcome-monitor]) : Locale.t("Automatic"); }
                             WelcomeFact { label: Locale.t("Resolution"); value: App.welcome-resolution < App.welcome-resolutions.length ? App.welcome-resolutions[App.welcome-resolution] : ""; }
                             WelcomeFact { label: Locale.t("Console"); value: App.welcome-console == 0 ? "Series S" : "Series X"; }
+                            if App.welcome-upscaler != "": WelcomeFact { label: Locale.t("Upscaler"); value: Locale.t(App.welcome-upscaler); }
+                            if App.welcome-quality != "": WelcomeFact { label: Locale.t("Upscaler quality"); value: Locale.t(App.welcome-quality); }
                             WelcomeFact { label: Locale.t("Graphics Components"); value: root.installed == 0 ? Locale.t("None installed") : Locale.fill(Locale.t("{count} installed"), "count", root.installed); }
                         }
                     }
@@ -4889,6 +5047,14 @@ export component AppWindow inherits FramedWindow {
     if App.rt-warning-open: RtWarningModal {
         width: parent.width; height: parent.height;
         gone => { App.rt-warning-open = false; }
+    }
+    if App.preview-open: PreviewModal {
+        width: parent.width; height: parent.height;
+        gone => { App.preview-open = false; }
+    }
+    if App.driver-switch-open: DriverSwitchModal {
+        width: parent.width; height: parent.height;
+        gone => { App.driver-switch-open = false; }
     }
     if App.checks-open: ChecksModal {
         width: parent.width; height: parent.height;

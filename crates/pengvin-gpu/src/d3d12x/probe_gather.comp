@@ -3,11 +3,6 @@
 #extension GL_EXT_control_flow_attributes : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_ballot : require
-#ifndef PROBE_TRACE_RAW
-#extension GL_EXT_nonuniform_qualifier : require
-#extension GL_EXT_samplerless_texture_functions : require
-#extension GL_EXT_shader_image_load_formatted : require
-#endif
 #include "probe_trace.glsl"
 
 #ifdef PRIMARY
@@ -17,7 +12,6 @@ const bool primary = true;
 layout(local_size_x = 32) in;
 const bool primary = false;
 #endif
-#ifdef PROBE_TRACE_RAW
 #define TSharp spirv_type(id = 23, uint, 8)
 spirv_instruction(id = 80) TSharp makeTSharp(uint a0, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6, uint a7);
 spirv_instruction(set = "RADV.raw_desc", id = 1) vec4 rawSample(uint f, TSharp t, uvec4 s, vec4 coords, vec4 aux, vec4 ddx, vec4 ddy, uint off);
@@ -41,13 +35,6 @@ bool loadBindlessTSharpWords(uint idx, out uvec4 lo, out uvec4 hi) {
     hi = p.q[1];
     return (lo.x | lo.y | lo.z | lo.w) != 0u;
 }
-#else
-layout(set = 0, binding = 1) uniform sampler samplers[];
-layout(set = 0, binding = 2) uniform texture1D lookups[];
-layout(set = 0, binding = 3) uniform texture2D images[];
-layout(set = 0, binding = 30) uniform writeonly image2D distances[];
-layout(constant_id = 0) const uint linearClamp = 0u;
-#endif
 
 const uint none = 0xffffffffu;
 const float horizon = 10000.0;
@@ -87,13 +74,8 @@ vec3 sampleRay(vec3 p, uint seed, uvec2 cell, uint n) {
     uv = fma(uv, vec2(2.0 / float(n)), vec2(-1.0));
     float z = 1.0 - abs(uv.x) - abs(uv.y);
     float r = 1.0 - abs(z);
-#ifdef PROBE_TRACE_RAW
     float a = r == 0.0 ? 0.0 : ((abs(uv.y) - abs(uv.x)) / r + 1.0) * 0.125;
     vec2 arc = vec2(cosine_turns(a), sine_turns(a)) * (r * sqrt(fma(-r, r, 2.0)));
-#else
-    float a = r == 0.0 ? 0.0 : ((abs(uv.y) - abs(uv.x)) / r + 1.0) * 0.7853981634;
-    vec2 arc = vec2(cos(a), sin(a)) * (r * sqrt(fma(-r, r, 2.0)));
-#endif
     vec3 d = abs(vec3(arc, fma(-r, r, 1.0)));
     return mix(d, -d, lessThan(vec3(uv, z), vec3(0.0)));
 }
@@ -111,19 +93,12 @@ float previousDistance(uint cascade, uvec3 pos, uvec3 dims, uvec2 ray, uint n) {
     uint index = recordWord(scene(primary ? 160u : 64u), key);
     if ((index & 0x20000000u) != 0u) return estimate;
     uvec2 at = uvec2(index & 127u, bitfieldExtract(index, 7, 10)) * (n + 2u) + ray + 1u;
-#ifdef PROBE_TRACE_RAW
     uvec4 lo, hi;
     if (!loadRawTSharpWords(root.sgpr[4], primary ? 2848u : 1984u, lo, hi)) return estimate;
     TSharp prev = makeTSharp(lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w);
     uvec2 prevSize = rawTexQuery(0x4001u, prev, uvec4(0u), vec4(0.0)).xy;
     if (any(greaterThanEqual(at, prevSize))) return estimate;
     return min(bound, 1.1 * rawTexFetchF(1u, prev, ivec4(at, 0, 0), 0, 0u).x);
-#else
-    uvec4 prev = loadTSharp(root.sgpr[4], primary ? 2848u : 1984u);
-    if (prev.y == 0u || (prev.x & 0xffff007fu) != 0x4e560001u) return estimate;
-    if (any(greaterThanEqual(at, uvec2(textureSize(images[prev.y], 0))))) return estimate;
-    return min(bound, 1.1 * texelFetch(images[prev.y], ivec2(at), 0).x);
-#endif
 }
 
 Surface gather(Ray ray, float range, bool farEnabled, inout Layers layers) {
@@ -287,7 +262,6 @@ vec3 transmittance(uint layer) {
         codes[k] = bitfieldExtract(word(vb, vertexAddress(color, tri[k])), 16, 8);
     }
     vec3 rgb = vec3(1.0);
-#ifdef PROBE_TRACE_RAW
     uvec4 tlo, thi;
     if (loadBindlessTSharpWords(word(materials, record + 52u), tlo, thi)) {
         TSharp tex = makeTSharp(tlo.x, tlo.y, tlo.z, tlo.w, thi.x, thi.y, thi.z, thi.w);
@@ -307,25 +281,6 @@ vec3 transmittance(uint layer) {
     vec3 sum = vec3(0.0);
     for (uint j = 0u; j < 3u; ++j) sum += rawTexFetchF(0x800u, tint, ivec4(int(codes[j]), 0, 0, 0), 0, 0u).rgb;
     return (rgb * (1.0 / 3.0)) * sum;
-#else
-    uvec4 tex = loadTSharp(root.sgpr[10], word(materials, record + 52u) << 5);
-    if ((tex.x & 0xffff007fu) == 0x4e560001u && tex.y != 0u) {
-        rgb = textureLod(nonuniformEXT(sampler2D(images[tex.y], samplers[linearClamp])), center * (1.0 / 3.0), 0.0).rgb;
-    }
-    uvec4 tint = loadTSharp(root.sgpr[10], word(materials, record + 60u) << 5);
-    if ((tint.x & 0xffff007fu) != 0x4e560000u || tint.y == 0u) return rgb;
-    uint width = uint(textureSize(lookups[nonuniformEXT(tint.y)], 0));
-    if (width == 0u) return rgb;
-    uint object = word(materials, record + 108u);
-    uint index = word(scene(1152u), object * 48u) & 65535u;
-    float row = scalarAt(scene(928u), index * 8u);
-    if (row < 0.0) row = unpackHalf2x16(word(materials, record + 112u)).x;
-    uint pitch = 256u >> (width & 7u);
-    codes = min(codes + pitch * min(uint(max(row, 0.0)), max(width / pitch, 1u) - 1u), uvec3(width - 1u));
-    vec3 sum = vec3(0.0);
-    for (uint j = 0u; j < 3u; ++j) sum += texelFetch(lookups[nonuniformEXT(tint.y)], int(codes[j]), 0).rgb;
-    return (rgb * (1.0 / 3.0)) * sum;
-#endif
 }
 
 void touch(vec3 p, vec3 direction, bool coarse) {
@@ -370,7 +325,6 @@ void waterProbe(uint id, uint probe, Ray r) {
     if (ndc.z > 0.0 && all(lessThanEqual(abs(ndc.xy), vec2(1.0)))) touch(snap, r.dir, false);
 }
 
-#ifdef PROBE_TRACE_RAW
 void border(TSharp atlas, uvec2 size, uvec2 pos, float depth) {
     if (all(lessThan(pos, size))) rawImageStoreF(1u, atlas, ivec4(pos, 0, 0), 0, vec4(depth, 0.0, 0.0, 0.0));
 }
@@ -388,25 +342,6 @@ void storeDistance(uint probe, uint n, uvec2 cell, float depth) {
     if (edge.y) border(outView, size, base + uvec2(n - cell.x, outside.y), depth);
     if (all(edge)) border(outView, size, base + (n + 1u - outside), depth);
 }
-#else
-void border(uint atlas, uvec2 size, uvec2 pos, float depth) {
-    if (all(lessThan(pos, size))) imageStore(distances[atlas], ivec2(pos), vec4(depth, 0.0, 0.0, 0.0));
-}
-
-void storeDistance(uint probe, uint n, uvec2 cell, float depth) {
-    uvec4 outView = loadTSharp(root.sgpr[5], 480u);
-    if (outView.z == 0u || (outView.x & 0xffff007fu) != 0x4e560041u) return;
-    uint id = outView.z;
-    uvec2 size = uvec2(imageSize(distances[id]));
-    uvec2 base = uvec2(probe & 127u, probe >> 7) * (n + 2u);
-    border(id, size, base + cell + 1u, depth);
-    bvec2 edge = equal(min(cell, n - 1u - cell), uvec2(0));
-    uvec2 outside = mix(uvec2(0u), uvec2(n + 1u), greaterThan(cell, uvec2(0u)));
-    if (edge.x) border(id, size, base + uvec2(outside.x, n - cell.y), depth);
-    if (edge.y) border(id, size, base + uvec2(n - cell.x, outside.y), depth);
-    if (all(edge)) border(id, size, base + (n + 1u - outside), depth);
-}
-#endif
 
 void accumulate(uint slot, uint id, uint amount) {
     if (amount == 0u) return;

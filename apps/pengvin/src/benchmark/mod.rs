@@ -2,6 +2,7 @@ pub(crate) mod cli;
 pub(crate) mod export;
 pub(crate) mod matrix;
 pub(crate) mod provenance;
+pub(crate) mod round;
 
 use pengvin_core::bench_stats::ShaderObjectCache;
 pub use pengvin_core::measurement::benchmark::Segment;

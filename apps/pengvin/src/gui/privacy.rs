@@ -699,7 +699,7 @@ impl App {
     }
 
     /// Makes `change` off the UI thread; a failure says `what`, English with the error in place of {error}.
-    fn changed_diagnostics(
+    pub(super) fn changed_diagnostics(
         &self,
         what: &'static str,
 

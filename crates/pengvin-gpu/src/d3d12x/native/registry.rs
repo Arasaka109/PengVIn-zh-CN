@@ -3,7 +3,7 @@ macro_rules! variants {
     (Mesh, $emit:ident, $($shader:tt)*) => {
         $emit! {
             $($shader)*;
-            Identity("", [], None, Plain) => [("", Some(true), ".validation")],
+            ("", [], None, Plain) => [("", Some(true), ".validation")],
         }
     };
     (Pixel, $emit:ident, $($shader:tt)*) => {
@@ -12,94 +12,35 @@ macro_rules! variants {
     (Pixel(Quad, F32), $emit:ident, $($shader:tt)*) => {
         $emit! {
             $($shader)*;
-            Identity("", [], None, Plain) => [("", Some(true), ".validation")],
-            Identity(".quad", ["-DPENGVIN_QUAD_MASK"], None, QuadMask) => [("", Some(true), ".validation")],
-        }
-    };
-    (Mesh(Rebased, F32), $emit:ident, $($shader:tt)*) => {
-        $emit! {
-            $($shader)*;
-            Rebased(".rebased", ["-DREBASED", "-DSOFTWARE_FTZ"], Some(Wave64::Paired), Plain) => [("", None)],
+            ("", [], None, Plain) => [("", Some(true), ".validation")],
+            (".quad", ["-DPENGVIN_QUAD_MASK"], None, QuadMask) => [("", Some(true), ".validation")],
         }
     };
     (Mesh(Grid, F32), $emit:ident, $($shader:tt)*) => {
         $emit! {
             $($shader)*;
-            Identity(".direct", [], None, Plain) => [("", None)],
-            Identity(".rows", ["-DMESH_ROWS"], None, MeshRows) => [("", None)],
-            Rebased(".rebased", ["-DREBASED", "-DSOFTWARE_FTZ"], None, Plain) => [("", None)],
-            Rebased(".rebased.rows", ["-DREBASED", "-DSOFTWARE_FTZ", "-DREBASED_ROWS"], None, MeshRows) => [("", None)],
-        }
-    };
-    (Compute, $emit:ident, $($shader:tt)*) => {
-        variants!(Compute(Shared, F32), $emit, $($shader)*)
-    };
-    (Compute(Hybrid, F32), $emit:ident, $($shader:tt)*) => {
-        $emit! {
-            $($shader)*;
-            Identity(".identity", [], None, Plain) => [
-                ("", Some(false), ".validation"),
-                (".ftz", Some(true), ".validation")
-            ],
-            Rebased(".rebased", ["-DREBASED"], None, Plain) => [("", Some(false)), (".ftz", Some(true))],
+            (".rows", [], None, MeshRows) => [("", None)],
         }
     };
     (Compute(Raw, Integer), $emit:ident, $($shader:tt)*) => {
         $emit! {
             $($shader)*;
-            Identity(".identity.native", ["-DPENGVIN_GFX12"], Some(Wave64::Native), Plain) => [("", None, ".validation")],
+            (".identity.native", ["-DPENGVIN_GFX12"], Some(Wave64::Native), Plain) => [("", None, ".validation")],
         }
     };
     (Compute(Native, Integer), $emit:ident, $($shader:tt)*) => {
         $emit! {
             $($shader)*;
-            Identity(".identity.native", [], Some(Wave64::Native), Plain) => [("", None, ".validation")],
+            (".identity.native", [], Some(Wave64::Native), Plain) => [("", None, ".validation")],
         }
     };
     (Compute(Raw, F32), $emit:ident, $($shader:tt)*) => {
         $emit! {
             $($shader)*;
-            Identity(".identity", [], None, Plain) => [
+            (".identity", [], None, Plain) => [
                 ("", Some(false), ".validation"),
                 (".ftz", Some(true), ".validation")
             ],
-        }
-    };
-    (Compute(Nvk, F32), $emit:ident, $($shader:tt)*) => {
-        $emit! {
-            $($shader)*;
-            Rebased(".nvk", ["-DREBASED"], None, Plain) => [
-                ("", Some(false), ".validation"),
-                (".ftz", Some(true), ".validation")
-            ],
-        }
-    };
-    (Compute(Rebased, F32), $emit:ident, $($shader:tt)*) => {
-        $emit! {
-            $($shader)*;
-            Rebased(".rebased", ["-DREBASED"], None, Plain) => [
-                ("", Some(false)),
-                (".ftz", Some(true))
-            ],
-        }
-    };
-    (Compute($lanes:ident, F32), $emit:ident, $($shader:tt)*) => {
-        variants!(@$lanes [("", Some(false)), (".ftz", Some(true))], $emit, $($shader)*)
-    };
-    (Compute($lanes:ident, Integer), $emit:ident, $($shader:tt)*) => {
-        variants!(@$lanes [("", None)], $emit, $($shader)*)
-    };
-    (@Shared $modes:tt, $emit:ident, $($shader:tt)*) => {
-        $emit! {
-            $($shader)*;
-            Identity(".identity", [], None, Plain) => $modes,
-            Rebased(".rebased", ["-DREBASED"], None, Plain) => $modes,
-        }
-    };
-    (@Paired $modes:tt, $emit:ident, $($shader:tt)*) => {
-        $emit! {
-            $($shader)*;
-            Rebased(".rebased.paired", ["-DPAIRED", "-DREBASED"], Some(Wave64::Paired), Plain) => $modes,
         }
     };
 }
@@ -108,7 +49,7 @@ shaders! {
     cascade("cascade.mesh", ["-g0"]) {
         stage: Mesh(Grid, F32),
         matches: cascade::matches,
-        architectures: &[Architecture::Rdna2, Architecture::Rdna4, Architecture::Nvidia],
+        architectures: &[Architecture::Rdna2, Architecture::Rdna4],
         lds_dwords: 0,
         uses_raw_desc: false,
     }
@@ -156,27 +97,6 @@ shaders! {
         lds_dwords: 0,
         uses_raw_desc: true,
         automatic: true,
-    }
-    vehicle_nvidia("vehicle.mesh", ["-g0"]) {
-        stage: Mesh(Rebased, F32),
-        matches: vehicle::matches,
-        architectures: &[Architecture::Nvidia],
-        lds_dwords: 0,
-        uses_raw_desc: false,
-    }
-    vehicle_skin4_nvidia("vehicle.mesh", ["-g0", "-DPENGVIN_SKIN4"]) {
-        stage: Mesh(Rebased, F32),
-        matches: vehicle_skin4_gfx103::matches,
-        architectures: &[Architecture::Nvidia],
-        lds_dwords: 0,
-        uses_raw_desc: false,
-    }
-    vehicle_nodeform_nvidia("vehicle.mesh", ["-g0", "-DPENGVIN_NO_DEFORM"]) {
-        stage: Mesh(Rebased, F32),
-        matches: vehicle_nodeform_gfx103::matches,
-        architectures: &[Architecture::Nvidia],
-        lds_dwords: 0,
-        uses_raw_desc: false,
     }
     vehicle_pixel("vehicle.frag", []) {
         stage: Pixel,
@@ -244,14 +164,6 @@ shaders! {
         uses_raw_desc: true,
         automatic: true,
     }
-    ray_bin_offsets_nvidia("ray_bin_offsets.comp", []) {
-        stage: Compute(Paired, Integer),
-        matches: ray_bin_offsets::matches,
-        architectures: &[Architecture::Nvidia],
-        lds_dwords: 8 * (2 * 2 + 1),
-        uses_raw_desc: false,
-        automatic: true,
-    }
     ray_bin_offsets_gfx12("ray_bin_offsets.comp", ["-DPARALLEL_TILES"]) {
         stage: Compute(Raw, Integer),
         matches: ray_bin_offsets::matches,
@@ -290,9 +202,9 @@ shaders! {
     }
 
     s13("s13.comp", []) {
-        stage: Compute(Hybrid, F32),
+        stage: Compute(Raw, F32),
         matches: s13::matches,
-        architectures: &[Architecture::Rdna4, Architecture::Nvidia],
+        architectures: &[Architecture::Rdna4],
         lds_dwords: 0,
         uses_raw_desc: true,
     }
@@ -366,18 +278,6 @@ shaders! {
         uses_raw_desc: true,
     }
 
-    temporal_resolve_nvidia("temporal_resolve.comp", []) {
-        stage: Compute(Rebased, F32),
-        literal_samplers: [
-            (0, [0x0000_0092, 0x00c0_0000, 0x1400_0000, 0], false),
-            (1, [0x0000_0092, 0x00c0_0000, 0x1450_0000, 0], false),
-        ],
-        matches: compute::TEMPORAL,
-        architectures: &[Architecture::Nvidia],
-        lds_dwords: 0,
-        uses_raw_desc: false,
-    }
-
     ped_skinning_gfx103("ped_skinning.comp", ["-DPED_GFX103"]) {
         stage: Compute(Raw, F32),
         matches: compute::SKINNING,
@@ -402,16 +302,7 @@ shaders! {
         uses_raw_desc: true,
     }
 
-    probe_shadow("probe_shadow.comp", []) {
-        stage: Compute(Nvk, F32),
-        matches: compute::PROBE_SHADOW,
-        architectures: &[Architecture::Nvidia],
-        lds_dwords: 0,
-        uses_raw_desc: false,
-        automatic: true,
-    }
-
-    probe_shadow_gfx103("probe_shadow.comp", ["-DPROBE_TRACE_RAW"]) {
+    probe_shadow_gfx103("probe_shadow.comp", []) {
         stage: Compute(Raw, F32),
         matches: compute::PROBE_SHADOW,
         architectures: &[Architecture::Rdna2],
@@ -420,16 +311,7 @@ shaders! {
         automatic: true,
     }
 
-    screen_probes("screen_probes.comp", []) {
-        stage: Compute(Nvk, F32),
-        matches: compute::SCREEN_PROBES,
-        architectures: &[Architecture::Nvidia],
-        lds_dwords: 0,
-        uses_raw_desc: false,
-        automatic: true,
-    }
-
-    screen_probes_fast_gfx103("screen_probes.comp", ["-DPROBE_TRACE_RAW", "-DSCREEN_PROBES_FAST"]) {
+    screen_probes_fast_gfx103("screen_probes.comp", ["-DSCREEN_PROBES_FAST"]) {
         stage: Compute(Raw, F32),
         matches: compute::SCREEN_PROBES_FAST,
         architectures: &[Architecture::Rdna2],
@@ -438,7 +320,7 @@ shaders! {
         automatic: true,
     }
 
-    screen_probes_gfx103("screen_probes.comp", ["-DPROBE_TRACE_RAW"]) {
+    screen_probes_gfx103("screen_probes.comp", []) {
         stage: Compute(Raw, F32),
         matches: compute::SCREEN_PROBES,
         architectures: &[Architecture::Rdna2],
@@ -447,7 +329,7 @@ shaders! {
         automatic: true,
     }
 
-    probe_gather_primary_fast_gfx103("probe_gather.comp", ["-DPROBE_TRACE_RAW", "-DPRIMARY", "-DPROBE_GATHER_FAST"]) {
+    probe_gather_primary_fast_gfx103("probe_gather.comp", ["-DPRIMARY", "-DPROBE_GATHER_FAST"]) {
         stage: Compute(Raw, F32),
         matches: compute::PROBE_GATHER_PRIMARY_FAST,
         architectures: &[Architecture::Rdna2],
@@ -456,32 +338,12 @@ shaders! {
         automatic: true,
     }
 
-    probe_gather_primary("probe_gather.comp", ["-DPRIMARY"]) {
-        stage: Compute(Nvk, F32),
-        literal_samplers: [(0, [0x0000_0092, 0x00c0_0000, 0x1850_0000, 0], false)],
-        matches: compute::PROBE_GATHER_PRIMARY,
-        architectures: &[Architecture::Nvidia],
-        lds_dwords: 0,
-        uses_raw_desc: false,
-        automatic: true,
-    }
-
-    probe_gather_cache_fast_gfx103("probe_gather.comp", ["-DPROBE_TRACE_RAW", "-DPROBE_GATHER_FAST"]) {
+    probe_gather_cache_fast_gfx103("probe_gather.comp", ["-DPROBE_GATHER_FAST"]) {
         stage: Compute(Raw, F32),
         matches: compute::PROBE_GATHER_CACHE_FAST,
         architectures: &[Architecture::Rdna2],
         lds_dwords: 0,
         uses_raw_desc: true,
-        automatic: true,
-    }
-
-    probe_gather_cache("probe_gather.comp", []) {
-        stage: Compute(Nvk, F32),
-        literal_samplers: [(0, [0x0000_0092, 0x00c0_0000, 0x1850_0000, 0], false)],
-        matches: compute::PROBE_GATHER_CACHE,
-        architectures: &[Architecture::Nvidia],
-        lds_dwords: 0,
-        uses_raw_desc: false,
         automatic: true,
     }
 
@@ -758,36 +620,6 @@ shaders! {
         automatic: true,
     }
 
-    irradiance_cache_shade_verify_nvk("irradiance_cache_shade_verify.comp", []) {
-        stage: Compute(Nvk, F32),
-        literal_samplers: [
-            (0, [0x0000_0092, 0x00c0_0000, 0x1450_0000, 0], false),
-            (1, [0x0000_0092, 0x00c0_0000, 0x1850_0000, 0], false),
-            (2, [0x0000_01b6, 0x00c0_0000, 0x1850_0000, 0], false),
-            (3, [0, 0x00c0_0000, 0x1450_0000, 0], false),
-            (4, [0, 0x00c0_0000, 0x1850_0000, 0], false),
-            (5, [0x0000_3092, 0x00c0_0000, 0x1850_0000, 0], true),
-            (6, [0x0000_0092, 0x00c0_0000, 0x1400_0000, 0], false),
-        ],
-        matches: compute::SHADE_VERIFY,
-        architectures: &[Architecture::Nvidia],
-        lds_dwords: 0,
-        uses_raw_desc: false,
-        automatic: true,
-    }
-
-    final_gather_nvidia("final_gather.comp", []) {
-        stage: Compute(Rebased, F32),
-        literal_samplers: [
-            (0, [0x0000_0092, 0x00c0_0000, 0x1450_0000, 0], false),
-            (1, [0x0000_01b6, 0x00c0_0000, 0x1850_0000, 0], false),
-        ],
-        matches: compute::GATHER,
-        architectures: &[Architecture::Nvidia],
-        lds_dwords: 0,
-        uses_raw_desc: false,
-    }
-
     foliage("foliage.frag", ["-DCAMERA=320u", "-DJITTER=192u"]) {
         stage: Pixel(Quad, F32),
         matches: foliage::matches,
@@ -832,18 +664,6 @@ shaders! {
         uses_raw_desc: true,
     }
 
-    final_gather_transmission_nvidia("final_gather.comp", ["-DFINAL_GATHER_TRANSMISSION"]) {
-        stage: Compute(Rebased, F32),
-        literal_samplers: [
-            (0, [0x0000_0092, 0x00c0_0000, 0x1450_0000, 0], false),
-            (1, [0x0000_01b6, 0x00c0_0000, 0x1850_0000, 0], false),
-        ],
-        matches: compute::TRANSMISSION,
-        architectures: &[Architecture::Nvidia],
-        lds_dwords: 0,
-        uses_raw_desc: false,
-    }
-
     irradiance_cache_shade_gfx103("irradiance_cache_shade_verify.comp", ["-DIRRADIANCE_CACHE_SHADE"]) {
         stage: Compute(Raw, F32),
         matches: compute::SHADE,
@@ -878,41 +698,5 @@ shaders! {
         lds_dwords: 0,
         uses_raw_desc: true,
         automatic: true,
-    }
-
-    irradiance_cache_shade_nvk("irradiance_cache_shade_verify.comp", ["-DIRRADIANCE_CACHE_SHADE"]) {
-        stage: Compute(Nvk, F32),
-        literal_samplers: [
-            (0, [0x0000_0092, 0x00c0_0000, 0x1450_0000, 0], false),
-            (1, [0x0000_0092, 0x00c0_0000, 0x1850_0000, 0], false),
-            (2, [0x0000_01b6, 0x00c0_0000, 0x1850_0000, 0], false),
-            (3, [0, 0x00c0_0000, 0x1450_0000, 0], false),
-            (4, [0, 0x00c0_0000, 0x1850_0000, 0], false),
-            (5, [0x0000_3092, 0x00c0_0000, 0x1850_0000, 0], true),
-            (6, [0x0000_0092, 0x00c0_0000, 0x1400_0000, 0], false),
-        ],
-        matches: compute::SHADE,
-        architectures: &[Architecture::Nvidia],
-        lds_dwords: 1,
-        uses_raw_desc: false,
-        automatic: false,
-    }
-
-    primary_shade_nvk("primary_shade.comp", []) {
-        stage: Compute(Nvk, F32),
-        literal_samplers: [
-            (0, [0x0000_0092, 0x00c0_0000, 0x1450_0000, 0], false),
-            (1, [0x0000_0092, 0x00c0_0000, 0x1850_0000, 0], false),
-            (2, [0x0000_01b6, 0x00c0_0000, 0x1850_0000, 0], false),
-            (3, [0, 0x00c0_0000, 0x1450_0000, 0], false),
-            (4, [0, 0x00c0_0000, 0x1850_0000, 0], false),
-            (5, [0x0000_3092, 0x00c0_0000, 0x1850_0000, 0], true),
-            (6, [0x0000_0092, 0x00c0_0000, 0x1400_0000, 0], false),
-        ],
-        matches: compute::PRIMARY_SHADE,
-        architectures: &[Architecture::Nvidia],
-        lds_dwords: 0,
-        uses_raw_desc: false,
-        automatic: false,
     }
 }

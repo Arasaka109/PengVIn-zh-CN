@@ -102,6 +102,16 @@ fn channel_of(folder: &Path, commit: &str) -> Channel {
     std::fs::read_to_string(folder.join("channel")).map_or(Channel::Stable, |record| recorded_channel(&record, commit))
 }
 
+/// Whether this process is a stable release, rather than a nightly or a build of one's own.
+pub fn stable_release() -> bool {
+    runs_installed()
+        && installed().is_some_and(|installed| {
+            let record = installed.exe.parent().and_then(|folder| std::fs::read_to_string(folder.join("channel")).ok());
+            let record = record.unwrap_or_default();
+            matches!(record.trim().split_once(' '), Some(("main", full)) if short(full) == installed.commit)
+        })
+}
+
 pub fn runs_installed() -> bool {
     let running = std::env::current_exe().and_then(std::fs::canonicalize).ok();
     running.is_some() && running == installed().map(|installed| installed.exe)

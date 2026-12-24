@@ -1,5 +1,5 @@
 use super::models::{self, Fsr4Model};
-use pengvin_gpu::external::{Device, fsr_matrix_supported, fsr4};
+use pengvin_gpu::external::{Device, FsrMatrix, fsr4, fsr_matrix};
 use pengvin_gpu::vk::ffi::*;
 use pengvin_win32::vk_thunk::{Allocator, PfnWin64Void, vkGetDeviceProcAddr_win64};
 use std::collections::BTreeMap;
@@ -13,14 +13,14 @@ type CreateCompute =
 static CREATE_SHADER: OnceLock<CreateShader> = OnceLock::new();
 static DESTROY_SHADER: OnceLock<DestroyShader> = OnceLock::new();
 static CREATE_COMPUTE: OnceLock<CreateCompute> = OnceLock::new();
-static MODULES: Mutex<BTreeMap<(VkDevice, VkShaderModule), (VkShaderModule, usize)>> =
+static MODULES: Mutex<BTreeMap<(VkDevice, VkShaderModule), (VkShaderModule, usize, FsrMatrix)>> =
     Mutex::new(BTreeMap::new());
 
 pub(super) fn proc_addr(device: &Device, version: &str) -> usize {
     let original = super::gdpa_for_dll(device);
     if version == "4.1.2"
         && !device.fp8
-        && fsr_matrix_supported()
+        && fsr_matrix(device.device).is_some()
         && matches!(models::chosen(), Fsr4Model::Auto | Fsr4Model::Int8)
         && models::made().1.is_none_or(|m| m == Fsr4Model::Int8)
     {
@@ -78,7 +78,14 @@ unsafe extern "win64" fn create_shader(
         return status;
     }
     let words = unsafe { std::slice::from_raw_parts(info.pCode, info.codeSize / 4) };
-    let Some((pass, code)) = fsr4::matrix_int8(words) else {
+    let Some(matrix) = fsr_matrix(device) else {
+        return status;
+    };
+    let rewrite = match matrix {
+        FsrMatrix::Wave32 => fsr4::matrix_int8,
+        FsrMatrix::Warp => fsr4::tensor_int8,
+    };
+    let Some((pass, code)) = rewrite(words) else {
         return status;
     };
     let candidate = VkShaderModuleCreateInfo {
@@ -101,7 +108,7 @@ unsafe extern "win64" fn create_shader(
         MODULES
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert((device, unsafe { *module }), (replacement, pass));
+            .insert((device, unsafe { *module }), (replacement, pass, matrix));
     }
     status
 }
@@ -116,7 +123,7 @@ unsafe extern "win64" fn destroy_shader(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&(device, module));
-    if let Some((replacement, _)) = replacement {
+    if let Some((replacement, _, _)) = replacement {
         unsafe { destroy(device, replacement, alloc) };
     }
     unsafe { destroy(device, module, alloc) };
@@ -125,7 +132,7 @@ unsafe extern "win64" fn destroy_shader(
 unsafe fn replacement(
     device: VkDevice,
     stage: &VkPipelineShaderStageCreateInfo,
-) -> Option<(VkShaderModule, usize)> {
+) -> Option<(VkShaderModule, usize, FsrMatrix)> {
     if stage.stage != VK_SHADER_STAGE_COMPUTE_BIT
         || stage.pName.is_null()
         || !stage.pSpecializationInfo.is_null()
@@ -147,9 +154,9 @@ unsafe fn replacement(
             return None;
         }
     }
-    let (module, pass) = MODULES.lock().ok()?.get(&(device, stage.module)).copied()?;
+    let (module, pass, matrix) = MODULES.lock().ok()?.get(&(device, stage.module)).copied()?;
     let name = format!("fsr4_model_v07_fp8_no_scale_pass{pass}");
-    (unsafe { CStr::from_ptr(stage.pName) }.to_bytes() == name.as_bytes()).then_some((module, pass))
+    (unsafe { CStr::from_ptr(stage.pName) }.to_bytes() == name.as_bytes()).then_some((module, pass, matrix))
 }
 
 unsafe extern "win64" fn create_compute(
@@ -163,7 +170,7 @@ unsafe extern "win64" fn create_compute(
     let create = *CREATE_COMPUTE.get().unwrap();
     if count == 1 && !raw.is_null() {
         let mut info = unsafe { *raw.cast::<VkComputePipelineCreateInfo>() };
-        if let Some((module, pass)) = unsafe { replacement(device, &info.stage) } {
+        if let Some((module, pass, matrix)) = unsafe { replacement(device, &info.stage) } {
             let entry = fsr4::entry(pass);
             let size = VkPipelineShaderStageRequiredSubgroupSizeCreateInfo {
                 sType: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO,
@@ -174,12 +181,17 @@ unsafe extern "win64" fn create_compute(
             info.stage.pName = entry.as_ptr();
             info.stage.flags &= !VK_PIPELINE_SHADER_STAGE_CREATE_ALLOW_VARYING_SUBGROUP_SIZE_BIT;
             info.stage.flags |= VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
-            info.stage.pNext = (&raw const size).cast();
+            info.stage.pNext = match matrix {
+                FsrMatrix::Wave32 => (&raw const size).cast(),
+                FsrMatrix::Warp => std::ptr::null(),
+            };
             let status =
                 unsafe { create(device, cache, 1, (&raw const info).cast(), alloc, pipelines) };
             if status == VK_SUCCESS || status == VK_ERROR_DEVICE_LOST {
+                tracing::debug!(?matrix, pass, status, "FSR 4 INT8 matrix pipeline");
                 return status;
             }
+            tracing::debug!(?matrix, pass, status, "using FSR 4's original INT8 pipeline");
         }
     }
     unsafe { create(device, cache, count, raw, alloc, pipelines) }

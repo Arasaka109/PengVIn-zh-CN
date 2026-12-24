@@ -8,12 +8,13 @@ use std::process::{Command, Stdio};
 
 use pengvin_core::mesa::{COMMIT, TAG, Driver};
 use pengvin_gpu::vk::ffi::VK_UNIFIED_MEMORY_ABI_VERSION_PENGVIN;
+use pengvin_shader::NUMBERED_VERSION;
 use serde::{Deserialize, Serialize};
 
 use super::tool::{self, Need, module, tool};
 use crate::run::Reporter;
 use crate::run::failure::{At, Failure};
-use crate::settings::Settings;
+use crate::settings::{Family, Settings};
 
 const URL: &str = "https://gitlab.freedesktop.org/mesa/mesa.git";
 const PATCH: &[u8] = include_bytes!("../../../../patches/mesa.patch");
@@ -129,6 +130,7 @@ struct Built {
     options: Option<String>,
     probe_schema: Option<u64>,
     abi: Option<u32>,
+    shader_modules: Option<u32>,
 }
 
 impl Built {
@@ -194,9 +196,9 @@ fn same(a: &Path, b: &Path) -> bool {
     real(a) == real(b)
 }
 
-fn missing_library(driver: &Path) -> Option<String> {
+fn load_failure(driver: &Path) -> Option<String> {
     let path = CString::new(driver.as_os_str().as_bytes()).ok()?;
-    let handle = unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL) };
+    let handle = unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
     if !handle.is_null() {
         unsafe { libc::dlclose(handle) };
         return None;
@@ -205,9 +207,7 @@ fn missing_library(driver: &Path) -> Option<String> {
     if error.is_null() {
         return None;
     }
-    let error = unsafe { CStr::from_ptr(error) }.to_string_lossy();
-    let (library, _) = error.split_once(": cannot open shared object file")?;
-    Some(library.to_owned())
+    Some(unsafe { CStr::from_ptr(error) }.to_string_lossy().into_owned())
 }
 
 fn source_failure(why: String) -> Failure {
@@ -227,7 +227,15 @@ pub struct Mesa {
 impl Mesa {
     pub fn of(settings: &Settings) -> Self {
         let choice = crate::run::driver::Driver::preferred(settings, &pengvin_core::gpu::gpus());
-        Self::for_driver(settings, choice.mesa(settings).unwrap_or(Driver::Radv))
+        let own = match choice.family {
+            Family::Radv => Driver::Radv,
+            Family::Nvidia => Driver::Nvk,
+        };
+        Self::for_driver(settings, choice.mesa(settings).unwrap_or(own))
+    }
+
+    pub fn driver(&self) -> Driver {
+        self.driver
     }
 
     pub fn for_driver(settings: &Settings, driver: Driver) -> Self {
@@ -438,8 +446,8 @@ impl Mesa {
         serde_json::from_str(&std::fs::read_to_string(self.install.join(BUILT)).ok()?).ok()
     }
 
-    fn missing_library(&self) -> Option<String> {
-        missing_library(&crate::run::driver::library_of(&self.icd)?)
+    fn load_failure(&self) -> Option<String> {
+        load_failure(&crate::run::driver::library_of(&self.icd)?)
     }
 
     fn probe_schema(&self) -> Option<u64> {
@@ -448,9 +456,18 @@ impl Mesa {
         u64::from_str_radix(value.trim_end_matches("ull"), 16).ok()
     }
 
+    fn defined(&self, header: &str, name: &str) -> Option<u32> {
+        let header = std::fs::read_to_string(self.source.join(header)).ok()?;
+        let value = header.lines().find_map(|line| line.strip_prefix("#define ")?.strip_prefix(name)?.strip_prefix(' '))?;
+        value.trim().trim_end_matches('u').parse().ok()
+    }
+
     fn abi(&self) -> Option<u32> {
-        let header = std::fs::read_to_string(self.source.join("src/vulkan/runtime/vk_unified_memory.h")).ok()?;
-        header.lines().find_map(|line| line.strip_prefix("#define VK_UNIFIED_MEMORY_ABI_VERSION_PENGVIN "))?.trim().parse().ok()
+        self.defined("src/vulkan/runtime/vk_unified_memory.h", "VK_UNIFIED_MEMORY_ABI_VERSION_PENGVIN")
+    }
+
+    fn shader_modules(&self) -> Option<u32> {
+        self.defined("src/compiler/spirv/pvir.h", "PVIR_VERSION")
     }
 
     fn record(&self, tree: &str, patched: bool) -> Result<(), Failure> {
@@ -460,6 +477,7 @@ impl Mesa {
             options: Some(self.driver.options()),
             probe_schema: self.probe_schema(),
             abi: self.abi(),
+            shader_modules: self.shader_modules(),
         };
         let path = self.install.join(BUILT);
         replace(&path, &serde_json::to_vec(&built).unwrap())
@@ -628,8 +646,8 @@ impl Mesa {
         if !self.icd.is_file() {
             return Err(failed(format!("the build left no {}", self.icd.display())));
         }
-        if let Some(library) = self.missing_library() {
-            return Err(failed(format!("the driver built needs {library}, which this system does not have")));
+        if let Some(why) = self.load_failure() {
+            return Err(failed(format!("the driver built does not load: {why}")));
         }
         Ok(())
     }
@@ -637,8 +655,8 @@ impl Mesa {
     pub fn plan(&self) -> Result<String, Failure> {
         let source = self.source()?;
         let built = self.built();
-        let lost = built.as_ref().and_then(|_| self.missing_library());
-        let current = lost.is_none() && built.as_ref().is_some_and(|built| built.of(&source, self.driver, PATCH));
+        let broken = built.as_ref().and_then(|_| self.load_failure());
+        let current = broken.is_none() && built.as_ref().is_some_and(|built| built.of(&source, self.driver, PATCH));
         let (at, to) = (self.source.display(), self.install.display());
         let text = match &source {
             Source::Patched(_) | Source::Outdated if current => {
@@ -649,8 +667,8 @@ impl Mesa {
             }
             Source::Missing => format!("would fetch {TAG} into {at}, patch it and build it into {to}"),
             Source::Outdated => format!("would bring {at} to {TAG} with this build's patch and build it into {to}"),
-            Source::Patched(_) => match &lost {
-                Some(library) => format!("would build {at} into {to} again: the driver there needs {library}, which is gone"),
+            Source::Patched(_) => match &broken {
+                Some(why) => format!("would build {at} into {to} again: the driver there does not load: {why}"),
                 None => format!("would build {at} into {to}"),
             },
             Source::Edited(_) => format!("would build {at} as it is, which has changes the patch does not, into {to}"),
@@ -667,13 +685,13 @@ impl Mesa {
         let mut built = self.built();
         let (at, to) = (self.source.display(), self.install.display());
         if built.is_some()
-            && let Some(library) = self.missing_library()
+            && let Some(why) = self.load_failure()
         {
             reporter.installing(match self.driver {
                 Driver::Radv => en("Rebuilding Patched RADV after a system update…"),
                 Driver::Nvk => en("Rebuilding Patched NVK after a system update…"),
             });
-            reporter.note(&format!("mesa: the driver in {to} needs {library}, which is gone from this system"));
+            reporter.note(&format!("mesa: the driver in {to} does not load: {why}"));
             built = None;
             if self.build.exists() {
                 std::fs::remove_dir_all(&self.build).at(self.build.display())?;
@@ -686,7 +704,11 @@ impl Mesa {
         }
         match (&source, &built) {
             (Source::Patched(tree), Some(built)) if built.of(&source, self.driver, PATCH) => {
-                if built.pin.as_ref() != pins(self.driver, PATCH).first() || built.probe_schema.is_none() || built.abi.is_none() {
+                if built.pin.as_ref() != pins(self.driver, PATCH).first()
+                    || built.probe_schema.is_none()
+                    || built.abi.is_none()
+                    || built.shader_modules.is_none()
+                {
                     self.record(tree, true)?;
                 }
                 reporter.note(&format!("mesa: current in {to}"));
@@ -697,7 +719,9 @@ impl Mesa {
                 return Ok(());
             }
             (Source::Edited(tree), Some(built)) if built.of(&source, self.driver, PATCH) => {
-                if built.probe_schema.is_none() && self.probe_schema().is_some() {
+                if (built.probe_schema.is_none() && self.probe_schema().is_some())
+                    || (built.shader_modules.is_none() && self.shader_modules().is_some())
+                {
                     self.record(tree, false)?;
                 }
                 reporter.note(&format!("mesa: current in {to}, built from {at} as it is, which has changes the patch does not"));
@@ -725,7 +749,7 @@ impl Mesa {
 
 pub enum Installed {
     Missing,
-    Broken { library: String },
+    Broken { why: String },
     Stale,
     Current,
 }
@@ -735,8 +759,8 @@ impl Mesa {
         let Some(built) = self.built() else {
             return Installed::Missing;
         };
-        if let Some(library) = self.missing_library() {
-            return Installed::Broken { library };
+        if let Some(why) = self.load_failure() {
+            return Installed::Broken { why };
         }
         if built.outdated(self.driver, PATCH).is_some() { Installed::Stale } else { Installed::Current }
     }
@@ -750,8 +774,14 @@ impl Mesa {
     }
 
     pub fn runs_this_version(&self) -> bool {
-        self.missing_library().is_none()
-            && self.built().is_some_and(|built| built.abi == Some(VK_UNIFIED_MEMORY_ABI_VERSION_PENGVIN))
+        self.load_failure().is_none()
+            && self.built().is_some_and(|built| {
+                built.abi == Some(VK_UNIFIED_MEMORY_ABI_VERSION_PENGVIN)
+                    && match self.driver {
+                        Driver::Radv => true,
+                        Driver::Nvk => built.shader_modules.is_some_and(|newest| newest >= NUMBERED_VERSION),
+                    }
+            })
     }
 }
 

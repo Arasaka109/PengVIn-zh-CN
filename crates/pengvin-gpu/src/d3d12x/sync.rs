@@ -1,4 +1,5 @@
 use std::any::Any;
+use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::hash::BuildHasherDefault;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -19,6 +20,7 @@ use crate::d3d12x::backend::{
     VkSemaphore,
 };
 use crate::d3d12x::backend::VkBuffer;
+use crate::d3d12x::frame::{self, graph::{Recorded, Steps}, memory::Told, pass::Step};
 
 pub(crate) const GRAPHICS: usize = 0;
 pub(crate) const LANES: usize =
@@ -129,6 +131,7 @@ struct Recording {
     closed: u64,
     scratch: Option<crate::host_rt::ListScratch>,
     dependencies: Dependencies,
+    steps: Option<Steps>,
     after: Vec<RetileJob>,
     things: Vec<Box<dyn Any + Send>>,
     pending: usize,
@@ -159,6 +162,7 @@ struct Retired {
 struct PendingSince {
     born: u64,
     max_turn: u64,
+    table: u64,
     thing: Box<dyn Any + Send>,
 }
 
@@ -237,6 +241,8 @@ impl ImageWork {
         self.retiles.push(job);
     }
 }
+
+pengvin_core::switch!(UPLOADS_BESIDE = "dev.gpu.uploads_beside", Nvk, Live, "Copies large streamed blocks on the copy queue while the card draws, not between two lists.");
 
 struct LaneState {
     sem: VkSemaphore,
@@ -318,6 +324,10 @@ impl LaneState {
         if done >= point { done } else { self.read(vk).unwrap_or(done) }
     }
 
+    fn follows_prologue(&self, barred: bool, point: u64) -> bool {
+        (barred || frame::sends()) && self.prologue.load(Ordering::Acquire) >= point
+    }
+
     fn hold(&self) -> LaneHold<'_> {
         let held = LaneHold(self.lock.lock().unwrap_or_else(|e| e.into_inner()));
         #[cfg(debug_assertions)]
@@ -365,6 +375,7 @@ pub(crate) fn holds_submit_locks() -> bool {
 
 struct PrologueState {
     last: u64,
+    alone: bool,
     lanes: [Commands; LANES],
 }
 
@@ -434,7 +445,7 @@ impl Clocks {
             readable: ctx.host().gfx11_0().then(|| ctx.create_timeline_semaphore(0).ok()).flatten(),
             readable_at: AtomicU64::new(0),
             graphics_read: AtomicU64::new(0),
-            prologue: Mutex::new(PrologueState { last: 0, lanes: std::array::from_fn(|_| Commands::default()) }),
+            prologue: Mutex::new(PrologueState { last: 0, alone: true, lanes: std::array::from_fn(|_| Commands::default()) }),
             urgent_pool: Mutex::new(Commands::default()),
             prologue_failure: OnceLock::new(),
             queues: Mutex::new([0; LANES]),
@@ -586,10 +597,21 @@ pub(super) fn opened_in(cmd: VkCommandBuffer, list_start: Option<u64>) -> u64 {
     list.turn = turn;
     list.list_start = list_start.unwrap_or(turn);
     list.closed = RECORDING;
-    let before = list.scratch.take();
+    let before = (list.scratch.take(), list.steps.take());
     drop(shard);
     drop(before);
     turn
+}
+
+pub(super) fn planned(cmd: VkCommandBuffer, steps: Vec<Step>, told: Told) {
+    if cmd != 0 {
+        let before = attached(&mut list_shard(cmd), cmd).steps.replace(Arc::new(Recorded::from(steps).follows(told)));
+        drop(before);
+    }
+}
+
+pub(super) fn steps(cmd: VkCommandBuffer) -> Option<Steps> {
+    list_shard(cmd).get(&cmd)?.steps.clone()
 }
 
 pub(crate) fn closed(cmd: VkCommandBuffer) -> u64 {
@@ -629,6 +651,15 @@ pub(crate) fn turn(cmd: VkCommandBuffer) -> u64 {
 
 pub(crate) fn now() -> u64 {
     SEQ.load(Ordering::Acquire)
+}
+
+pub(crate) fn settled() -> u64 {
+    let now = now();
+    let queued = |shard: &ListShard| {
+        let lists = shard.0.lock().unwrap_or_else(|e| e.into_inner());
+        lists.values().filter(|l| l.queued()).map(|l| l.closed).min()
+    };
+    LISTS.iter().filter_map(queued).min().map_or(now, |closed| now.min(closed.saturating_sub(1)))
 }
 
 #[cfg(test)]
@@ -671,14 +702,16 @@ pub(super) fn abandon_list(recordings: &mut Vec<(VkCommandBuffer, u64)>) {
 
 #[derive(Default)]
 pub(super) struct Batch {
+    pub(super) structures: bool,
     cmds: Vec<VkCommandBuffer>,
     recordings: SmallVec<[(u64, u64); 2]>,
     sent: Option<(usize, u64)>,
+    through: Points,
 }
 
 impl From<Vec<VkCommandBuffer>> for Batch {
     fn from(cmds: Vec<VkCommandBuffer>) -> Self {
-        Self { cmds, recordings: SmallVec::new(), sent: None }
+        Self { structures: false, cmds, recordings: SmallVec::new(), sent: None, through: [0; LANES] }
     }
 }
 
@@ -690,6 +723,10 @@ impl Batch {
         self.cmds.push(cmd);
     }
 
+    pub(super) fn sent_through(&mut self, points: Points) {
+        self.through = points;
+    }
+
     pub(super) fn extend(&mut self, mut other: Batch) {
         if !self.recordings.is_empty() && other.recordings.is_empty() && !other.cmds.is_empty() {
             self.recordings.resize(self.cmds.len() + other.cmds.len(), (0, 0));
@@ -699,6 +736,7 @@ impl Batch {
         } else {
             self.recordings.extend(other.recordings.drain(..));
         }
+        self.structures |= other.structures;
         self.cmds.append(&mut other.cmds);
     }
 }
@@ -791,6 +829,33 @@ pub(crate) fn progress(execution: &mut pengvin_core::diagnostics::gpu::Execution
     {
         execution.lanes.push(Lane { queue: Queue::Other, submitted, completed: Some(completed) });
     }
+}
+
+pub(super) fn told_at_loss() -> String {
+    use std::fmt::Write as _;
+    let mut out = String::from("queues: where they stood when the card stopped");
+    let vk = backend::initialized();
+    for (k, lane) in active_lanes().iter().enumerate() {
+        let family = vk.map_or(0, |vk| vk.lane_family(k));
+        let [sent, passed, ours] = [&lane.claimed, &lane.completed, &lane.prologue].map(|n| n.load(Ordering::Acquire));
+        let _ = write!(out, "\nqueue {k}, family {family}: {sent} sent, {passed} seen to end, last upload of its own {ours}");
+    }
+    let [last, done] = [&PROLOGUE_LAST, &PROLOGUE_DONE].map(|n| n.load(Ordering::Acquire));
+    let _ = write!(out, "\nuploads: {last} sent, {done} seen to end");
+    if super::queue::card_waits_running() {
+        out.push_str("\na list waits on the card for memory the title writes");
+    }
+    let _ = write!(out, "\n{}", crate::um::swaps::told());
+    for stuck in crate::vk::stalls::nvk_stuck_passes() {
+        let _ = write!(out, "\n{}", stuck.told());
+        for pass in [stuck.pass, stuck.awaited] {
+            if let Some((kind, program, place)) = super::frame::send::named(pass) {
+                let program = program.map_or(String::new(), |program| format!(", program {program:016x}"));
+                let _ = write!(out, "\n  pass {pass}: {kind:?}, list {}, call {}{program}", place.list, place.call);
+            }
+        }
+    }
+    out
 }
 
 pub(crate) fn lane_reached(lane: usize) -> Option<Result<u64, VkResult>> {
@@ -933,6 +998,14 @@ impl ClockOrderTracker {
     }
 
     fn finish(&self, held: &[(VkCommandBuffer, u64)], lane: usize, value: u64, ok: bool) {
+        let mut points = [0; LANES];
+        if ok {
+            points[lane] = value;
+        }
+        self.finish_through(held, &points);
+    }
+
+    fn finish_through(&self, held: &[(VkCommandBuffer, u64)], points: &Points) {
         if held.is_empty() {
             return;
         }
@@ -942,13 +1015,35 @@ impl ClockOrderTracker {
                 && entry.generation == generation
             {
                 entry.submitting = entry.submitting.saturating_sub(1);
-                if ok {
-                    entry.points[lane] = entry.points[lane].max(value);
-                }
+                extend_points(&mut entry.points, points);
             }
         }
         drop(state);
         self.cv.notify_all();
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Clocked {
+    before: Points,
+    held: Vec<(VkCommandBuffer, u64)>,
+}
+
+pub(super) fn clocked(cmds: &[VkCommandBuffer]) -> Clocked {
+    if cmds.is_empty() || CLOCK_IN_FLIGHT.is_empty() {
+        return Clocked::default();
+    }
+    let (before, held) = CLOCK_IN_FLIGHT.begin(cmds, LANES);
+    Clocked { before, held }
+}
+
+impl Clocked {
+    pub(super) fn waits(&self, lane: usize) -> impl Iterator<Item = (VkSemaphore, u64)> {
+        active_lanes().iter().zip(self.before).enumerate().filter(move |&(other, (_, point))| other != lane && point != 0).map(|(_, (clock, point))| (clock.sem, point))
+    }
+
+    pub(super) fn over(self, points: &Points) {
+        CLOCK_IN_FLIGHT.finish_through(&self.held, points);
     }
 }
 
@@ -1259,6 +1354,10 @@ pub(crate) struct QueuedFeed {
 }
 
 impl QueuedFeed {
+    pub(super) fn after_one(self) -> Self {
+        Self { given: Some(self.covered), covered: self.covered }
+    }
+
     fn for_submission(mut self, inline_prologue: bool) -> Self {
         // Retiles picked up after enqueue may read RAM written after the covering scan.
         if inline_prologue {
@@ -1370,12 +1469,14 @@ fn last_points(lanes: &[LaneState], last: impl Fn(usize) -> u64) -> Vec<(VkSemap
 pub(crate) fn retire_since<T: Send + 'static>(thing: T, born: u64) {
     RETIRING.fetch_add(1, Ordering::Relaxed);
     let max_turn = OPENED.load(Ordering::Acquire);
+    let table = crate::d3d12x::bindless_split::next_commit();
     let was_empty = {
         let mut pending = PENDING_SINCE.lock().unwrap_or_else(|e| e.into_inner());
         let was_empty = pending.is_empty();
         pending.push(PendingSince {
             born,
             max_turn,
+            table,
             thing: Box::new(RetireGuard(thing)),
         });
         PENDING_SINCE_COUNT.store(pending.len(), Ordering::SeqCst);
@@ -1457,6 +1558,10 @@ impl Drop for Batch {
                     }
                     recent_updates.push((closed, lane, value));
                 }
+                for (lane, &value) in self.through.iter().enumerate().filter(|&(_, &value)| value != 0) {
+                    list.submitted(lane, value);
+                    recent_updates.push((closed, lane, value));
+                }
                 if !list.queued() && let Some(discarded) = list.gone {
                     let (rb, removed) = remove_cmd(&mut shard, cmd, discarded);
                     if !rb.is_empty() {
@@ -1523,12 +1628,13 @@ fn extract_completed(retired: &mut Vec<Retired>, done: &[u64; LANES], dead: &mut
 fn promote_pending_since_with(
     pending: &mut Vec<PendingSince>,
     snapshot: &OpenSnapshot,
+    table: u64,
     now_points: [u64; LANES],
     promoted: &mut Vec<Retired>,
 ) {
     let mut i = 0;
     while i < pending.len() {
-        if snapshot.is_clear(pending[i].born, pending[i].max_turn) {
+        if pending[i].table <= table && snapshot.is_clear(pending[i].born, pending[i].max_turn) {
             let item = pending.swap_remove(i);
             promoted.push(Retired {
                 points: now_points,
@@ -1607,7 +1713,8 @@ fn promote_clear(
     promoted.clear();
     {
         let mut pending = pending.lock().unwrap_or_else(|e| e.into_inner());
-        promote_pending_since_with(&mut pending, snapshot, [0; LANES], promoted);
+        let table = crate::d3d12x::bindless_split::committed();
+        promote_pending_since_with(&mut pending, snapshot, table, [0; LANES], promoted);
         count.store(pending.len(), Ordering::Release);
     }
     if promoted.is_empty() {
@@ -1738,12 +1845,29 @@ pub(crate) fn last_point(lane: usize) -> Option<(VkSemaphore, u64)> {
     (last != 0).then_some((l.sem, last))
 }
 
+pub(super) fn own_point(lane: usize) -> Option<(VkSemaphore, u64)> {
+    if frame::sends() { last_point(lane) } else { None }
+}
+
 pub(super) fn lane_passed(sem: VkSemaphore, point: u64) -> bool {
     let Some(vk) = backend::get() else {
         return false;
     };
     let mut lanes = vk.clocks.lanes.iter().enumerate();
     lanes.any(|(k, lane)| lane.sem == sem && !vk.lane_is_dma(k) && lane.through(vk, point) >= point)
+}
+
+pub(super) fn reached() -> Points {
+    clocks().map_or([u64::MAX; LANES], completed_lanes)
+}
+
+pub(super) fn last_value(lane: usize) -> u64 {
+    LAST[lane].load(Ordering::Acquire)
+}
+
+pub(super) fn compute_lane(vk: &backend::VkBackend) -> Option<usize> {
+    let kept = vk.kept_lane();
+    (1..vk.clocks.lanes.len()).find(|&lane| Some(lane) != kept && !vk.lane_is_dma(lane))
 }
 
 pub(super) fn lane_joins(lane: usize) -> bool {
@@ -1828,7 +1952,7 @@ fn mover_lane(lanes: usize, urgent: Option<usize>) -> usize {
     (1..lanes).rev().find(|&l| Some(l) != urgent).unwrap_or(GRAPHICS)
 }
 
-fn nanos(d: std::time::Duration) -> u64 {
+pub(super) fn nanos(d: std::time::Duration) -> u64 {
     u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)
 }
 
@@ -1900,6 +2024,9 @@ pub(crate) fn memory_barrier(cmd: VkCommandBuffer) {
 }
 
 fn work_lane(clocks: &Clocks, done: &[u64; LANES], from: usize) -> usize {
+    if crate::vk::tape::one_queue() && !super::queue::card_waits_running() {
+        return GRAPHICS;
+    }
     let vk = backend::get();
     choose_work_lane(
         clocks.lanes.len(),
@@ -2037,7 +2164,7 @@ fn record_prologue_body(
     mut compacts: Vec<crate::d3d12x::textures::CompactDone>,
     tail: Tail,
 ) -> Result<RecordedPrologue, (VkResult, Vec<ImageInit>)> {
-    let streamed = !matches!(tail, Tail::Urgent(_));
+    let streamed = !matches!(tail, Tail::Urgent(_) | Tail::Uploads);
     let barred = streamed && in_order::own();
     if barred {
         memory_barrier(cmd);
@@ -2045,7 +2172,7 @@ fn record_prologue_body(
     // Placed chunks' copies first: the retiles below may read a chunk placed since the last
     // prologue, from card memory. The upload ends with a barrier.
     let vram = match tail {
-        Tail::Prologue(_) | Tail::AfterDma(_) => crate::pager_vram::record(vk, cmd),
+        Tail::Uploads | Tail::Prologue(_) | Tail::AfterDma(_) => crate::pager_vram::record(vk, cmd),
         Tail::Streamed | Tail::Urgent(_) => None,
     };
     if !inits.is_empty() {
@@ -2053,6 +2180,7 @@ fn record_prologue_body(
         record_zeros(vk, cmd, &inits);
     }
     let streamed = if streamed && crate::d3d12x::streamed::queued() {
+        super::pass_time::inner(cmd, super::pass_time::Inner::Retiles);
         vk.ctx.retiler().ok().map(|retiler| {
             let mut recorded = crate::d3d12x::streamed::record(retiler, cmd);
             crate::d3d12x::streamed::make_first_shows(&mut recorded, pending_before(&sent_lanes(), &completed_lanes(&vk.clocks)));
@@ -2065,10 +2193,12 @@ fn record_prologue_body(
     let mut used = crate::d3d12x::textures::RetileHold::with_capacity(retiles.len());
     if !retiles.is_empty() {
         memory_barrier(cmd);
+        super::pass_time::inner(cmd, super::pass_time::Inner::Retiles);
         used.record(cmd, retiles);
     }
     if !compacts.is_empty() {
         memory_barrier(cmd);
+        super::pass_time::inner(cmd, super::pass_time::Inner::Retiles);
         crate::d3d12x::textures::record_compactions(cmd, &mut compacts);
     }
     memory_barrier(cmd);
@@ -2087,6 +2217,7 @@ fn record_prologue_body(
                 crate::d3d12x::textures::sort_retile_jobs(&mut late.retiles);
                 required = true;
                 memory_barrier(cmd);
+                super::pass_time::inner(cmd, super::pass_time::Inner::Retiles);
                 used.record(cmd, late.retiles);
                 memory_barrier(cmd);
             }
@@ -2094,11 +2225,12 @@ fn record_prologue_body(
             if !promoted.is_empty() {
                 required = true;
                 memory_barrier(cmd);
+                super::pass_time::inner(cmd, super::pass_time::Inner::Retiles);
                 used.record(cmd, promoted);
                 memory_barrier(cmd);
             }
         }
-        Tail::Streamed => {}
+        Tail::Streamed | Tail::Uploads => {}
         Tail::Urgent(copies) => {
             if !copies.is_empty() {
                 record_slot_copies(cmd, &copies);
@@ -2159,7 +2291,8 @@ fn record_prologue_cmd(
     tail: Tail,
     #[cfg(feature = "frame-work")] mark: Option<crate::frame::PresentMark>,
 ) -> Result<Inline<RecordedPrologue, PrologueGuard>, VkResult> {
-    let cmd = match p.lanes[lane].begin(vk, lane, done_lane) {
+    debug_assert!(!vk.lane_is_dma(lane) || matches!(tail, Tail::Uploads), "a prologue on DMA lane {lane}");
+    let cmd = match p.lanes[lane].begin(vk, done_lane, vk.lane_family(lane)) {
         Ok(cmd) => cmd,
         Err(res) => {
             // Unrecorded work can still be returned under the prologue lock,
@@ -2198,8 +2331,7 @@ fn submit_standalone_prologue(
     let prev = work.p.last;
     let point = prev + 1;
     let mut waits: Vec<(VkSemaphore, u64)> = Vec::new();
-    let follows = work.rec.barred && prev <= clocks.lanes[lane].prologue.load(Ordering::Acquire);
-    if !follows && prologue_pending(vk, clocks.prologue_sem, prev) {
+    if !clocks.lanes[lane].follows_prologue(work.rec.barred, prev) && prologue_pending(vk, clocks.prologue_sem, prev) {
         waits.push((clocks.prologue_sem, prev));
     }
     if let Some(after) = after {
@@ -2225,7 +2357,7 @@ fn submit_standalone_prologue(
     let Inline { mut p, mut rec } = work;
     *lane_last = value;
     LAST[lane].store(value, Ordering::Release);
-    p.last = point;
+    (p.last, p.alone) = (point, true);
     clocks.lanes[lane].took_prologue(point, value);
     PROLOGUE_LAST.store(point, Ordering::Release);
     p.lanes[lane].spare.push((rec.cmd, value));
@@ -2306,6 +2438,10 @@ impl Drop for ShowsAtPoint {
 pub(super) fn retire_at<T: Send + 'static>(lane: usize, value: u64, thing: T) {
     let mut points = [0; LANES];
     points[lane] = value;
+    retire_points(points, thing);
+}
+
+pub(super) fn retire_points<T: Send + 'static>(points: Points, thing: T) {
     push_retired(Retired {
         points,
         _thing: Box::new(thing),
@@ -2328,6 +2464,35 @@ pub(crate) fn send_streamed_now() -> Result<(), VkResult> {
     let lane = work_lane(clocks, &done, GRAPHICS);
     let work = record_prologue_cmd(vk, p, lane, done[lane], ImageWork::default(), Vec::new(), Tail::Streamed, #[cfg(feature = "frame-work")] None)?;
     let streamed = submit_standalone_prologue(clocks, vk, lane, work, None, None)?;
+    streamed_submitted(streamed);
+    Ok(())
+}
+
+const BESIDE_BYTES: u64 = 512 << 10;
+
+fn send_uploads_beside(clocks: &'static Clocks, vk: &backend::VkBackend, lane: usize) -> Result<(), VkResult> {
+    if lane != GRAPHICS || !UPLOADS_BESIDE.on() || !vk.copies_on_dma() || super::queue::card_waits_running()
+        || crate::pager_vram::waiting_bytes() < BESIDE_BYTES
+    {
+        return Ok(());
+    }
+    let done = completed_lanes(clocks);
+    let behind = |l: usize| LAST[l].load(Ordering::Acquire).saturating_sub(done[l]);
+    let Some(beside) = (1..clocks.lanes.len()).filter(|&l| vk.lane_is_dma(l)).min_by_key(|&l| behind(l)) else {
+        return Ok(());
+    };
+    if behind(lane) == 0 {
+        return Ok(());
+    }
+    let p = clocks.lock_prologue();
+    if !p.alone && prologue_pending(vk, clocks.prologue_sem, p.last) {
+        return Ok(());
+    }
+    let work = match record_prologue_cmd(vk, p, beside, done[beside], ImageWork::default(), Vec::new(), Tail::Uploads, #[cfg(feature = "frame-work")] None) {
+        Ok(work) => work,
+        Err(res) => return clocks.prologue_failure.get().map_or(Ok(()), |_| Err(res)),
+    };
+    let streamed = submit_standalone_prologue(clocks, vk, beside, work, None, None)?;
     streamed_submitted(streamed);
     Ok(())
 }
@@ -2369,6 +2534,7 @@ pub(crate) struct UrgentSlotCopy {
 }
 
 enum Tail {
+    Uploads,
     Prologue(u64),
     AfterDma(u64),
     Streamed,
@@ -2640,17 +2806,16 @@ pub(crate) fn record_slot_copies(cmd: VkCommandBuffer, copies: &[UrgentSlotCopy]
     }
     let mem = VkMemoryBarrier2::between(
         (backend::VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, backend::VK_ACCESS_2_TRANSFER_WRITE_BIT),
-        (VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, backend::VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_MEMORY_READ_BIT),
+        (VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, crate::d3d12x::bindless_split::slot_reads()),
     );
     unsafe { vk.ctx.barriers(cmd, &[mem], &[], &[]) };
 }
 
 impl Commands {
-    fn begin(&mut self, vk: &backend::VkBackend, lane: usize, done: u64) -> Result<VkCommandBuffer, VkResult> {
-        debug_assert!(!vk.lane_is_dma(lane), "a prologue on DMA lane {lane}");
+    fn begin(&mut self, vk: &backend::VkBackend, done: u64, family: u32) -> Result<VkCommandBuffer, VkResult> {
         let cmd = self.take_command(
             done,
-            || vk.try_create_family_pool(vk.lane_family(lane)),
+            || vk.try_create_family_pool(family),
             |pool| vk.try_allocate_command_buffer(pool, false),
             |cmd| vk.reset_command_buffer(cmd),
         )?;
@@ -2720,7 +2885,8 @@ fn submit_urgent_batch(
     let mut up = clocks.urgent_pool.lock().unwrap_or_else(|e| e.into_inner());
     let sem = clocks.lanes[lane].sem;
     let done = clocks.lanes[lane].through(vk, LAST[lane].load(Ordering::Acquire));
-    let cmd = match up.begin(vk, lane, done) {
+    debug_assert!(!vk.lane_is_dma(lane), "an urgent batch on DMA lane {lane}");
+    let cmd = match up.begin(vk, done, vk.lane_family(lane)) {
         Ok(cmd) => cmd,
         Err(res) => {
             drop(up);
@@ -2862,8 +3028,12 @@ pub(crate) fn submit_tracked_signal(
 }
 
 pub(super) fn submit_empty() -> Result<Option<(VkSemaphore, u64)>, VkResult> {
+    submit_empty_on(GRAPHICS)
+}
+
+pub(super) fn submit_empty_on(lane: usize) -> Result<Option<(VkSemaphore, u64)>, VkResult> {
     let seg = [SignalSegment { cmd_end: 0, signals: &[] }];
-    submit_inner(GRAPHICS, Batch::default(), &[], &seg, false, Vec::new(), false, None, false, None, None, None)
+    submit_inner(lane, Batch::default(), &[], &seg, false, Vec::new(), false, None, false, None, None, None)
 }
 
 pub(super) fn lane_semaphore(lane: usize) -> Option<VkSemaphore> {
@@ -2916,6 +3086,133 @@ fn can_inline_prologue(
             || (!must_graphics && (lane_idle || inline_always)))
 }
 
+fn own_order<'a>(
+    vk: &backend::VkBackend,
+    lane: usize,
+    waits: &'a [(VkSemaphore, u64)],
+    commands: bool,
+) -> (Cow<'a, [(VkSemaphore, u64)]>, Option<VkCommandBuffer>) {
+    let own = |&(sem, _): &(VkSemaphore, u64)| sem == vk.clocks.lanes[lane].sem;
+    if !frame::sends() || !waits.iter().any(own) || vk.lane_is_dma(lane) {
+        return (Cow::Borrowed(waits), None);
+    }
+    let behind = if commands { vk.lane_barrier_cmd(lane) } else { None };
+    if commands && behind.is_none() {
+        return (Cow::Borrowed(waits), None);
+    }
+    super::sends::note(super::sends::Note::OwnWait);
+    (Cow::Owned(waits.iter().copied().filter(|wait| !own(wait)).collect()), behind)
+}
+
+fn other_queue_runs(vk: &backend::VkBackend, clocks: &Clocks, lane: usize) -> bool {
+    !crate::vk::tape::one_queue()
+        && (0..clocks.lanes.len()).any(|k| k != lane && !vk.lane_is_dma(k) && LAST[k].load(Ordering::Acquire) != 0)
+}
+
+struct Uploads {
+    p: PrologueGuard,
+    work: ImageWork,
+    compacts: Vec<crate::d3d12x::textures::CompactDone>,
+    urgent: u64,
+}
+
+fn uploads(clocks: &'static Clocks, vk: &backend::VkBackend, lane: usize) -> Result<Option<Uploads>, VkResult> {
+    crate::d3d12x::textures::prepare_pending_unlocked();
+    crate::d3d12x::bindless_split::sync_table_writes();
+    send_uploads_beside(clocks, vk, lane)?;
+
+    let p = clocks.lock_prologue();
+    crate::d3d12x::bindless_split::sync_table_writes();
+    let (work, urgent) = collect_images(Vec::new());
+    let compacts = crate::d3d12x::textures::take_compactions();
+    let has_work = !work.is_empty()
+        || !compacts.is_empty()
+        || crate::d3d12x::streamed::queued()
+        || crate::pager_vram::staged()
+        || pending_commits(urgent);
+    Ok(if has_work { Some(Uploads { p, work, compacts, urgent }) } else { None })
+}
+
+pub(super) fn before_frame(lane: usize, mark: Option<crate::frame::PresentMark>) -> Result<(), VkResult> {
+    let Some(vk) = backend::get() else { return Ok(()) };
+    let clocks = &vk.clocks;
+    let Some(Uploads { p, work, compacts, urgent }) = uploads(clocks, vk, GRAPHICS)? else { return Ok(()) };
+    let done = completed_lanes(clocks);
+    let lane = if work.needs_graphics() {
+        GRAPHICS
+    } else if super::queue::card_waits_running() {
+        work_lane(clocks, &done, lane)
+    } else {
+        lane
+    };
+    let work = record_prologue_cmd(vk, p, lane, done[lane], work, compacts, Tail::Prologue(urgent), #[cfg(feature = "frame-work")] mark)?;
+    let streamed = submit_standalone_prologue(clocks, vk, lane, work, None, mark)?;
+    streamed_submitted(streamed);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn submit_sheet(
+    lane: usize,
+    cmds: &[VkCommandBuffer],
+    segments: &[SignalSegment<'_>],
+    waits: &[(VkSemaphore, u64)],
+    structures: &[VkCommandBuffer],
+    feed: QueuedFeed,
+    mark: Option<crate::frame::PresentMark>,
+) -> Result<(VkSemaphore, u64), VkResult> {
+    let vk = backend::get().ok_or(crate::vk::ffi::VK_ERROR_INITIALIZATION_FAILED)?;
+    let _named = super::sends::naming(if cmds.is_empty() { super::sends::Kind::Signal } else { super::sends::Kind::Title });
+    let clocks = &vk.clocks;
+    let clock = &clocks.lanes[lane];
+    let (mut lane_last, card_waits) = hold_title_lane(vk, clock, submission_reads_title(cmds, false), Some(feed))?;
+    let mut all_waits = SmallVec::<[(VkSemaphore, u64); 8]>::from_slice(waits);
+    let point = PROLOGUE_LAST.load(Ordering::Acquire);
+    let behind = point > clock.waited_prologue.load(Ordering::Relaxed)
+        && !clock.follows_prologue(false, point)
+        && prologue_pending(vk, clocks.prologue_sem, point);
+    if behind {
+        all_waits.push((clocks.prologue_sem, point));
+    }
+    all_waits.extend(urgent_pending(clocks, vk));
+    let value = *lane_last + 1;
+    let last = segments.len().saturating_sub(1);
+    let mut signals = SmallVec::<[(VkSemaphore, u64); 2]>::from_slice(segments.last().map_or(&[][..], |segment| segment.signals));
+    signals.push((clock.sem, value));
+    let mut start = 0;
+    let parts: SmallVec<[backend::SubmitSegment<'_>; 4]> = segments
+        .iter()
+        .enumerate()
+        .map(|(at, segment)| {
+            let end = segment.cmd_end.clamp(start, cmds.len());
+            let cmds = &cmds[start..end];
+            start = end;
+            backend::SubmitSegment { cmds, signals: if at == last { &signals[..] } else { segment.signals } }
+        })
+        .collect();
+    let ordered = segments.iter().any(|segment| !segment.signals.is_empty());
+    clock.claimed.store(value, Ordering::Release);
+    crate::host_rt::submitting(lane, structures, value);
+    if let Err(res) = vk.queue_submit_title_batch(lane, &parts, &all_waits, &card_waits, ordered, true, mark, backend::Around::NOTHING) {
+        clock.claimed.store(*lane_last, Ordering::Release);
+        return Err(res);
+    }
+    *lane_last = value;
+    LAST[lane].store(value, Ordering::Release);
+    if behind && !cmds.is_empty() {
+        clock.waited_prologue.store(point, Ordering::Relaxed);
+    }
+    Ok((clock.sem, value))
+}
+
+pub(super) fn told(cmds: &[VkCommandBuffer], point: (VkSemaphore, u64)) {
+    crate::vk::dlssg::submitted(cmds, point);
+    super::readback::on_submitted(cmds, point);
+    if super::readback::needs_reaper() {
+        wake_reaper();
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn submit_inner(
     lane: usize,
@@ -2936,6 +3233,8 @@ fn submit_inner(
     };
     let cmds = batch.cmds.as_slice();
     let has_signals = segments.iter().any(|s| !s.signals.is_empty());
+    let clocks = &vk.clocks;
+    let lane = lane.min(clocks.lanes.len() - 1);
     if let Err(res) = crate::vk::tape::settle(cmds.iter().copied()) {
         tracing::error!(res, lane, "the driver refused a list recorded on tape");
         if res == crate::vk::ffi::VK_ERROR_DEVICE_LOST {
@@ -2943,6 +3242,7 @@ fn submit_inner(
         }
         return Err(res);
     }
+    super::command_stats::order_replays(vk.ctx, cmds);
     super::readback::submitting(cmds);
     let _named = super::sends::naming(if present {
         super::sends::Kind::Present
@@ -2951,18 +3251,18 @@ fn submit_inner(
     } else {
         super::sends::Kind::Title
     });
-    let clocks = &vk.clocks;
-    let lane = lane.min(clocks.lanes.len() - 1);
     let prefixed;
     let fenced;
     let transient = staged.as_ref().map(|copy| copy.record(lane)).transpose()?;
-    let mut submission_cmds = if let Some(work) = &transient {
-        prefixed = std::iter::once(work.cmd).chain(cmds.iter().copied()).collect::<Vec<_>>();
+    let lane_sem = clocks.lanes[lane].sem;
+    let (waits, behind) = own_order(vk, lane, waits, transient.is_some() || submission_reads_title(cmds, present));
+    let prefix = usize::from(behind.is_some()) + usize::from(transient.is_some());
+    let mut submission_cmds = if prefix != 0 {
+        prefixed = behind.into_iter().chain(transient.as_ref().map(|work| work.cmd)).chain(cmds.iter().copied()).collect::<Vec<_>>();
         &prefixed[..]
     } else {
         cmds
     };
-    let lane_sem = clocks.lanes[lane].sem;
     let needs_prologue = submission_reads_title(submission_cmds, present);
     if title && lane != GRAPHICS && needs_prologue && !vk.lane_is_dma(lane) {
         COMPUTE_SENT_AT.store(backend::presents_completed().max(1), Ordering::Relaxed);
@@ -2971,54 +3271,42 @@ fn submit_inner(
     let mut inline_prologue: Option<Inline<RecordedPrologue, PrologueGuard>> = None;
     let mut standalone_streamed = None;
 
-    if needs_prologue {
-        crate::d3d12x::textures::prepare_pending_unlocked();
-        crate::d3d12x::bindless_split::sync_table_writes();
-
-        let p = clocks.lock_prologue();
-        crate::d3d12x::bindless_split::sync_table_writes();
-        let (work, wait_urgent_batch) = collect_images(Vec::new());
-        let compacts = crate::d3d12x::textures::take_compactions();
-        let has_work = !work.is_empty()
-            || !compacts.is_empty()
-            || crate::d3d12x::streamed::queued()
-            || crate::pager_vram::staged()
-            || pending_commits(wait_urgent_batch);
-        if has_work {
-            let done = completed_lanes(clocks);
-            let must_graphics = work.needs_graphics();
-            let lane_idle = done[lane] >= LAST[lane].load(Ordering::Acquire);
-            let can_inline = can_inline_prologue(
-                vk.lane_is_dma(lane),
-                lane,
-                must_graphics,
-                lane_idle,
-                !super::queue::card_waits_running(),
-            ) && !(lane == GRAPHICS + 1 && vk.ctx.host().title_compute_lanes() == 1 && crate::vk::labels::prologue_apart());
-            let standalone = if !can_inline {
-                Some(if must_graphics { GRAPHICS } else { work_lane(clocks, &done, lane) })
-            } else if title
-                && lane == GRAPHICS
-                && !lane_idle
-                && !must_graphics
-                && waits.is_empty()
-                && vk.ctx.host().gfx11_0()
-            {
-                let compute = work_lane(clocks, &done, lane);
-                (compute != GRAPHICS && done[compute] >= clocks.lanes[compute].claimed.load(Ordering::Acquire))
-                    .then_some(compute)
-            } else if title && !must_graphics && waits.is_empty() && in_order::beside() && !super::queue::card_waits_running() {
-                lane_beside(vk, clocks, lane, p.last, &work, &done)
-            } else {
-                None
-            };
-            let target = standalone.unwrap_or(lane);
-            let work = record_prologue_cmd(vk, p, target, done[target], work, compacts, Tail::Prologue(wait_urgent_batch), #[cfg(feature = "frame-work")] mark)?;
-            if standalone.is_some() {
-                standalone_streamed = Some(submit_standalone_prologue(clocks, vk, target, work, None, mark)?);
-            } else {
-                inline_prologue = Some(work);
-            }
+    if needs_prologue
+        && let Some(Uploads { p, work, compacts, urgent }) = uploads(clocks, vk, lane)?
+    {
+        let done = completed_lanes(clocks);
+        let must_graphics = work.needs_graphics();
+        let lane_idle = done[lane] >= LAST[lane].load(Ordering::Acquire);
+        let can_inline = can_inline_prologue(
+            vk.lane_is_dma(lane),
+            lane,
+            must_graphics,
+            lane_idle,
+            !super::queue::card_waits_running(),
+        ) && !(lane == GRAPHICS + 1 && vk.ctx.host().title_compute_lanes() == 1 && crate::vk::labels::prologue_apart());
+        let standalone = if !can_inline {
+            Some(if must_graphics { GRAPHICS } else { work_lane(clocks, &done, lane) })
+        } else if title
+            && lane == GRAPHICS
+            && !lane_idle
+            && !must_graphics
+            && waits.is_empty()
+            && vk.ctx.host().gfx11_0()
+        {
+            let compute = work_lane(clocks, &done, lane);
+            (compute != GRAPHICS && done[compute] >= clocks.lanes[compute].claimed.load(Ordering::Acquire))
+                .then_some(compute)
+        } else if title && !must_graphics && waits.is_empty() && in_order::beside() && !super::queue::card_waits_running() {
+            lane_beside(vk, clocks, lane, p.last, &work, &done)
+        } else {
+            None
+        };
+        let target = standalone.unwrap_or(lane);
+        let work = record_prologue_cmd(vk, p, target, done[target], work, compacts, Tail::Prologue(urgent), #[cfg(feature = "frame-work")] mark)?;
+        if standalone.is_some() {
+            standalone_streamed = Some(submit_standalone_prologue(clocks, vk, target, work, None, mark)?);
+        } else {
+            inline_prologue = Some(work);
         }
     }
     if let Some(streamed) = standalone_streamed {
@@ -3033,13 +3321,14 @@ fn submit_inner(
         }
     };
 
-    let mut all_waits = SmallVec::<[(VkSemaphore, u64); 4]>::from_slice(waits);
+    let mut all_waits = SmallVec::<[(VkSemaphore, u64); 4]>::from_slice(&waits);
     let mirrored = crate::d3d12x::bindless_split::mirrored();
     let mut prologue_wait = 0;
     let mut reading = 0;
     if (needs_prologue || mirrored) && inline_prologue.is_none() {
         let point = PROLOGUE_LAST.load(Ordering::Acquire);
         if point > clocks.lanes[lane].waited_prologue.load(Ordering::Relaxed)
+            && !clocks.lanes[lane].follows_prologue(false, point)
             && prologue_pending(vk, clocks.prologue_sem, point)
         {
             if lane == GRAPHICS && mirrored && !present && staged.is_none()
@@ -3076,7 +3365,7 @@ fn submit_inner(
         let runs = !submission_cmds.is_empty() || tail.is_some();
         barrier = (runs && waited_itself && inline_prologue.is_none()).then_some(cmd);
     }
-    let ahead = usize::from(barrier.is_some()) + usize::from(transient.is_some());
+    let ahead = usize::from(barrier.is_some()) + prefix;
     if barrier.is_some() || tail.is_some() {
         fenced = barrier
             .into_iter()
@@ -3138,8 +3427,7 @@ fn submit_inner(
         let prev = p.last;
         let point = prev + 1;
         let mut p_waits = SmallVec::<[(VkSemaphore, u64); 2]>::new();
-        let follows = rec.barred && prev <= clock.prologue.load(Ordering::Acquire);
-        if !follows && prologue_pending(vk, clocks.prologue_sem, prev) {
+        if !clock.follows_prologue(rec.barred, prev) && prologue_pending(vk, clocks.prologue_sem, prev) {
             p_waits.push((clocks.prologue_sem, prev));
         }
         p_waits.extend(urgent_pending(clocks, vk));
@@ -3150,6 +3438,10 @@ fn submit_inner(
                 && all_waits.iter().any(|&(sem, at)| sem == clocks.lanes[GRAPHICS].sem && at != 0)
         });
         crate::host_rt::submitting(lane, cmds, value);
+        let apart = frame::sends() && other_queue_runs(vk, clocks, lane);
+        if apart {
+            super::sends::note(super::sends::Note::Apart);
+        }
         let scheduled = vk.queue_submit2_with_prologue(
             lane,
             std::slice::from_ref(&rec.cmd),
@@ -3162,6 +3454,7 @@ fn submit_inner(
             &card_waits,
             title,
             mark,
+            apart,
             backend::Around { ahead: usize::from(barrier.is_some()), behind: usize::from(tail.is_some()), fence },
         );
         let released = matches!(scheduled, Ok(true));
@@ -3175,7 +3468,7 @@ fn submit_inner(
         *lane_last = value;
         LAST[lane].store(value, Ordering::Release);
         clock.took_job(value);
-        p.last = point;
+        (p.last, p.alone) = (point, apart);
         clock.took_prologue(point, value);
         if released {
             clocks.readable_at.store(point, Ordering::Release);
@@ -3235,11 +3528,7 @@ fn submit_inner(
         });
     }
     let sent = (lane_sem, value);
-    crate::vk::dlssg::submitted(cmds, sent);
-    super::readback::on_submitted(cmds, sent);
-    if super::readback::needs_reaper() {
-        wake_reaper();
-    }
+    told(cmds, sent);
     let retiles = if vk.lane_is_dma(lane) { retiles_after(cmds) } else { Vec::new() };
     drop(batch);
     let result = if !retiles.is_empty() {
@@ -3416,7 +3705,7 @@ mod tests {
         let _in_flight = lanes[0].lock.lock().unwrap();
         lanes[0].claimed.store(5, Ordering::Release);
         let freed = Arc::new(AtomicBool::new(false));
-        pending.lock().unwrap().push(PendingSince { born: 0, max_turn: 0, thing: Box::new(Held(freed.clone())) });
+        pending.lock().unwrap().push(PendingSince { born: 0, max_turn: 0, table: 0, thing: Box::new(Held(freed.clone())) });
         count.store(1, Ordering::SeqCst);
         let snapshot = OpenSnapshot { watermark: 0, entries: Vec::new() };
         let mut promoted = Vec::new();

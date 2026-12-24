@@ -55,6 +55,7 @@ pub enum Message {
     Performance {
         batch: Box<pengvin_gpu::light::Batch>,
     },
+    Round(Box<crate::benchmark::round::Note>),
     Dispatches {
         rows: Vec<[u64; 6]>,
         paths: Vec<pengvin_core::measurement::ComputePath>,

@@ -197,6 +197,35 @@ enum Closed {
     Deep(u64, Vec<Window>),
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct Access {
+    pub span: Option<(u64, u64)>,
+    pub image: Option<(u64, u32, u64)>,
+}
+
+pub(super) fn memory_of(row: &[u8; 32]) -> Option<Access> {
+    let words: [u32; 8] = std::array::from_fn(|k| u32::from_le_bytes(row[4 * k..4 * k + 4].try_into().unwrap()));
+    if words[..4] == [0; 4] {
+        return Some(Access::default());
+    }
+    if held(&words).is_image() {
+        let view = super::release_slots::try_exact_view(&words)?;
+        let span = super::textures::memory_of(view.0, view.2)?;
+        return Some(Access { span: Some(span), image: Some(view) });
+    }
+    let [a, b, c, d, rest @ ..] = words;
+    let words = super::descriptors::mirror::buffer::view([a, b, c, d], || rest);
+    let base = u64::from(words[0]) | u64::from(words[1] & 0xffff) << 32;
+    let stride = u64::from(words[1] >> 16 & 0x3fff);
+    let records = u64::from(words[2]);
+    let bytes = match words[3] >> 28 & 3 {
+        3 => records,
+        2 if records != 0 => return None,
+        _ => records * stride.max(1),
+    };
+    Some(Access { span: (base != 0 && bytes != 0).then_some((base, bytes)), image: None })
+}
+
 fn named(words: &[u32; 8]) -> Option<Named> {
     if words[..4].iter().all(|&w| w == 0) {
         return None;
@@ -206,9 +235,11 @@ fn named(words: &[u32; 8]) -> Option<Named> {
             let base = super::descriptors::native::decode_tsharp_base_va([words[0], words[1]]);
             return (base != 0).then_some(Named::Image(base));
         }
-        Held::ImageHandle => return None,
+        Held::ImageHandle | Held::Header => return None,
         Held::Buffer => {}
     }
+    let [a, b, c, d, rest @ ..] = *words;
+    let words = super::descriptors::mirror::buffer::view([a, b, c, d], || rest);
     let base = u64::from(words[0]) | u64::from(words[1] & 0xffff) << 32;
     let stride = u64::from(words[1] >> 16 & 0x3fff);
     let records = u64::from(words[2]);

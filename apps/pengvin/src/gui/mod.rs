@@ -15,6 +15,7 @@ mod neural;
 mod notices;
 mod optimizer;
 mod photos;
+mod preview;
 mod priority;
 mod privacy;
 mod reports;
@@ -39,12 +40,13 @@ use pengvin_gpu::console::Console;
 use pengvin_gui::slint::winit_030::{EventResult, WinitWindowAccessor, winit};
 use pengvin_gui::slint::{self, CloseRequestResponse, ComponentHandle, Model, ModelRc, VecModel};
 use pengvin_gui::{
-    Activity as Shown, App as Ui, AppWindow, BenchmarkRunItem, BenchmarkSummary, Component, FrameBand, Ink, LogItem, Page, RunFact,
+    Activity as Shown, App as Ui, AppWindow, BenchmarkRunItem, BenchmarkSummary, Component, FrameBand, Ink, LogItem, Page, PreviewStage, RunFact,
     RunScene, RunStat, SettingItem, StepState, Theme, locale::{self, en}, Locale,
 };
 
 use crate::benchmark::cli::Mode as BenchmarkMode;
 use crate::graphics_ui;
+use crate::graphics_ui::suggested::Suggested;
 use crate::install::{self, Channel, Updated};
 use crate::pengvin_menu::shared;
 use crate::run::failure::Failure;
@@ -118,6 +120,8 @@ enum Confirmation {
 struct State {
     /// The graphics card warning closed for this session only.
     card_hidden: Option<String>,
+    /// The player asked for the NVIDIA preview, and what it needs is being built.
+    previewing: bool,
     /// The config file the window reads and writes; None is the usual one.
     config: Option<PathBuf>,
     profile: Option<String>,
@@ -351,6 +355,30 @@ impl State {
         }
     }
 
+    fn console(&self) -> Console {
+        self.pending_quick.get("title.console")
+            .and_then(|v| v.as_ref()?.clone().try_into::<Console>().ok())
+            .or_else(|| Some(self.snapshot.as_ref()?.loaded.as_ref().ok()?.resolved.settings.title.console))
+            .unwrap_or_default()
+    }
+
+    fn output_size(&self) -> (u32, u32) {
+        use pengvin_game::resolution::Output;
+        let set = self.snapshot.as_ref().and_then(|snapshot| snapshot.loaded.as_ref().ok()?.resolved.settings.display.output);
+        if let Some(Output::Size(width, height)) = set {
+            return (width, height);
+        }
+        let screen = self.monitor().and_then(|name| self.monitors.iter().position(|(m, _)| m.eq_ignore_ascii_case(name)));
+        self.monitor_sizes.get(screen.unwrap_or(0)).copied().flatten().unwrap_or_default()
+    }
+
+    fn suggested(&self) -> Option<(Suggested, String)> {
+        let card = self.gpus.get(self.gpu)?;
+        let loaded = self.snapshot.as_ref()?.loaded.as_ref().ok()?;
+        let chosen = if loaded.resolved.settings.graphics.preset == Preset::SeriesS { Console::SeriesS } else { Console::SeriesX };
+        Some((Suggested::of(card, self.output_size(), loaded.native_dlss, Some(chosen))?, gpu_label(card, None)))
+    }
+
     fn quick_edits(&self) -> Vec<(&'static str, Option<&toml::Value>)> {
         self.pending_quick.iter().map(|(&key, value)| (key, value.as_ref())).collect()
     }
@@ -486,6 +514,16 @@ impl App {
         app.set_monitor(i32::try_from(index).unwrap_or(0));
     }
 
+    fn fill_console_suggestion(&self) {
+        let state = self.state.borrow();
+        let note = state.suggested().and_then(|(suggested, card)| {
+            let mut entry = state.snapshot.as_ref()?.entry("title.console")?.clone();
+            entry.value = pengvin_core::config::shown(&state.console());
+            suggested.note(&card, &entry, &said)
+        });
+        self.app().set_console_suggestion(s(note.unwrap_or_default()));
+    }
+
     fn loaded(&self, id: u64, snapshot: Snapshot) {
         {
             let mut state = self.state.borrow_mut();
@@ -499,6 +537,7 @@ impl App {
         self.fill_photos(false);
         self.show_draft();
         self.welcome_if_new();
+        self.go_on_with_preview();
     }
 
     fn fill(&self) {
@@ -536,11 +575,7 @@ impl App {
                 l.resolved.settings.input.controller_icons.icons()
             }));
             app.set_ready(is_ready);
-            let console = state.pending_quick.get("title.console")
-                .and_then(|v| v.as_ref()?.clone().try_into::<Console>().ok())
-                .or_else(|| snapshot.loaded.as_ref().ok().map(|l| l.resolved.settings.title.console))
-                .unwrap_or_default();
-            app.set_console_mode(i32::from(console == Console::SeriesX));
+            app.set_console_mode(i32::from(state.console() == Console::SeriesX));
             app.set_headline(s(view::headline(snapshot)));
             let notice = view::card_warning(snapshot);
             let lanes = snapshot.loaded.as_ref().ok().and_then(|loaded| loaded.bus.as_ref()).map(view::card_lanes).unwrap_or_default();
@@ -554,6 +589,7 @@ impl App {
             app.set_card_lanes(s(notice.lanes));
             app.set_card_lanes_max(s(notice.max));
             app.set_card_fix(s(notice.fix));
+            self.show_preview(snapshot);
             app.set_caption(s(view::caption(snapshot)));
             let last = snapshot.loaded.as_ref().ok().and_then(|loaded| loaded.last.as_ref());
             app.set_has_last(last.is_some());
@@ -581,7 +617,9 @@ impl App {
             app.set_restart_offered(snapshot.installed.is_some() && !snapshot.runs_installed);
         }
         self.fill_quick_monitors();
+        self.fill_console_suggestion();
         self.fill_steps();
+        self.fill_welcome();
         self.fill_settings();
         self.fill_logs();
         self.fill_benchmarks();
@@ -736,6 +774,7 @@ impl App {
         let app = self.app();
         let mut state = self.state.borrow_mut();
         let state = &mut *state;
+        let suggested = state.suggested();
         let Some(snapshot) = &state.snapshot else { return };
         let groups = snapshot.groups(state.diagnostics);
         let group = if groups.contains(&state.group.as_str()) {
@@ -847,6 +886,12 @@ impl App {
             {
                 item.help = s(advice.description());
                 item.warn = item.on;
+            }
+            let reconstructs = || snapshot.loaded.as_ref().is_ok_and(|loaded| loaded.resolved.settings.display.ray_reconstruction.active().is_some());
+            if let Some(note) = suggested.as_ref().and_then(|(suggested, card)| suggested.note(card, entry, &said))
+                && !(entry.key == "display.dlss_preset" && reconstructs())
+            {
+                item.help = s(if item.help.is_empty() { note } else { format!("{}\n{note}", said(&item.help, &[])) });
             }
             if let Some((from, to)) = settings::button_pair(&entry.key, entry.value.as_ref())
                 && from != to
@@ -1646,15 +1691,14 @@ impl App {
                     }
                     Said::Event(Event::Refused { kind, message, .. }) => {
                         state.output.line(&format!("pengvin: {message}"));
+                        let loaded = state.snapshot.as_ref().and_then(|snapshot| snapshot.loaded.as_ref().ok());
+                        let rebuild = loaded.and_then(|loaded| view::rebuild_refusal(loaded, kind, &message));
                         app.set_message(s(match kind {
                             "game" => en("Title files missing"),
-                            "driver" => state.snapshot.as_ref()
-                                .and_then(|snapshot| snapshot.loaded.as_ref().ok())
-                                .and_then(view::driver_refusal)
-                                .unwrap_or(en("Vulkan driver unavailable")),
+                            "driver" => loaded.and_then(view::driver_refusal).unwrap_or(en("Vulkan driver unavailable")),
                             "requirement" => message.lines().next().unwrap_or(&message),
-                            "build" => en("Build failed"),
-                            "fetch" => en("Download failed"),
+                            "build" => rebuild.as_deref().unwrap_or(en("Build failed")),
+                            "fetch" => rebuild.as_deref().unwrap_or(en("Download failed")),
                             _ => &message,
                         }));
                     }
@@ -2474,8 +2518,7 @@ impl App {
         app.on_select_profile(move |index| me.select_profile(usize::try_from(index).unwrap_or(0)));
         let me = self.clone();
         app.on_create_profile(move |name| me.create_profile(&name));
-        let me = self.clone();
-        app.on_play(move || me.start(Activity::Playing));
+        self.wire_preview();
         let me = self.clone();
         app.on_select_gpu(move |index| {
             let mut state = me.state.borrow_mut();
@@ -2497,6 +2540,7 @@ impl App {
                     .and_then(|i| me.state.borrow().monitors.get(i).map(|(name, _)| name.clone()));
                 me.queue_quick_write("display.monitor", selected.map(toml::Value::String));
                 me.fill_quick_monitors();
+                me.fill_console_suggestion();
             }
         });
         let me = self.clone();
@@ -2505,6 +2549,7 @@ impl App {
             let console = if index == 0 { Console::SeriesS } else { Console::SeriesX };
             me.queue_quick_write("title.console", pengvin_core::config::shown(&console));
             me.app().set_console_mode(index);
+            me.fill_console_suggestion();
         });
         let me = self.clone();
         app.on_open_checks(move || {
@@ -2572,6 +2617,7 @@ impl App {
         });
         let step_of = |component| match component {
             Component::Mesa => Step::Mesa,
+            Component::Nouveau => Step::Nouveau,
             Component::Fsr4 => Step::Fsr4,
             Component::FsrMfg => Step::FsrMfg,
             Component::RayRegeneration => Step::RayRegeneration,
@@ -3218,6 +3264,36 @@ fn screenshots(app: &App, surface: &pengvin_gui::Offscreen, folder: &Path) -> st
     surface.save(&path)?;
     println!("{}", path.display());
     app.app().set_on_unstable(was);
+    // Home and the notices on an NVIDIA card.
+    let ready = app.app().get_ready();
+    app.app().set_ready(true);
+    for (name, stage) in [
+        ("stable", PreviewStage::Nightly),
+        ("card", PreviewStage::Card),
+        ("setup", PreviewStage::Setup),
+        ("ready", PreviewStage::Ready),
+    ] {
+        app.app().set_preview(stage);
+        let path = folder.join(format!("nvidia-home-{name}.png"));
+        surface.save(&path)?;
+        println!("{}", path.display());
+    }
+    for (name, trouble) in [("notice", ""), ("notice-after-crash", en("Your PC stopped during your last session."))] {
+        app.app().set_preview_trouble(s(trouble));
+        app.app().set_preview_driver(!trouble.is_empty());
+        app.app().set_preview_open(true);
+        let path = folder.join(format!("nvidia-{name}.png"));
+        surface.save(&path)?;
+        println!("{}", path.display());
+        app.app().set_preview_open(false);
+    }
+    app.app().set_driver_switch_open(true);
+    let path = folder.join("nvidia-switch.png");
+    surface.save(&path)?;
+    println!("{}", path.display());
+    app.app().set_driver_switch_open(false);
+    app.app().set_preview(PreviewStage::None);
+    app.app().set_ready(ready);
     // The new-profile form, open with a name typed in.
     app.app().set_page(Page::Profiles);
     app.app().set_new_profile_name(s("home"));
@@ -3412,6 +3488,7 @@ fn assemble(ui: AppWindow, preferences: Preferences, config: Option<PathBuf>, pr
         ui,
         state: RefCell::new(State {
             card_hidden: None,
+            previewing: false,
             monitor_sizes: Vec::new(),
             welcome: None,
             config,

@@ -5,6 +5,9 @@ fn variable(entry: &Entry) -> bool {
     let Some((section, key)) = entry.key.split_once('.') else {
         return false;
     };
+    if entry.key.starts_with(pengvin_core::switch::PREFIX) {
+        return true;
+    }
     if key.contains('.') || matches!(entry.shape, Shape::Path) {
         return false;
     }
@@ -57,6 +60,15 @@ pub(crate) fn catalog() -> serde_json::Value {
             }
             (entry.key, detail)
         })
+        .chain(pengvin_core::switch::all().into_iter().map(|switch| {
+            let detail = json!({
+                "help": switch.help(),
+                "live": switch.applies() == pengvin_core::switch::Applies::Live,
+                "parameter": true,
+                "values": [0, 1],
+            });
+            (switch.key().to_owned(), detail)
+        }))
         .collect::<serde_json::Map<_, _>>();
     controls.into()
 }

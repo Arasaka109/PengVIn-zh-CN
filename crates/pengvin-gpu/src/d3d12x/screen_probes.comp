@@ -3,9 +3,6 @@
 #extension GL_KHR_shader_subgroup_ballot : require
 #extension GL_EXT_control_flow_attributes : require
 #include "probe_trace.glsl"
-#ifndef PROBE_TRACE_RAW
-#include "turns.glsl"
-#endif
 
 layout(local_size_x = 32) in;
 
@@ -136,11 +133,7 @@ vec3 directionOf(uint code) {
     float phi = r == 0.0 ? 0.0 : fma(abs(xy.y) - abs(xy.x), 1.0 / r, 1.0) * uintBitsToFloat(0x3f490fdbu);
     float rev = uintBitsToFloat(0x3e22f983u);
     float turns = fma(phi, rev, -trunc(phi * rev));
-#ifdef PROBE_TRACE_RAW
     vec2 circle = vec2(cosine_turns(turns), sine_turns(turns));
-#else
-    vec2 circle = vec2(turns_trig(turns, true), turns_trig(turns, false));
-#endif
     vec3 magnitude = abs(vec3(circle * (sqrt(fma(-r, r, 2.0)) * r), fma(-r, r, 1.0)));
     return mix(magnitude, -magnitude, lessThan(vec3(xy, z), vec3(0.0)));
 }

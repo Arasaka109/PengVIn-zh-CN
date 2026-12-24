@@ -481,6 +481,7 @@ impl Chain {
     }
 
     fn acquire(&self, ready: VkSemaphore, timeout: u64, index: &mut u32) -> VkResult {
+        let _waiting = super::sent::idle::doing(super::sent::idle::What::Acquire);
         let _presenting = super::shown::presenting();
         unsafe {
             match &self.amd {
@@ -897,9 +898,10 @@ impl SwapchainPresenter {
         let gfx_family = self.ctx.graphics_queue().family();
         let (dedicated_present_family, concurrent_families) =
             dedicated_present_sharing(prefer_dedicated, stands, supported_present_family, gfx_family);
+        let latency = (!stands).then(|| super::reflex::create_info(self.ctx, self.surface.handle, present_mode)).flatten();
         let ci = VkSwapchainCreateInfoKHR {
             sType: VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
-            pNext: std::ptr::null(),
+            pNext: latency.as_ref().map_or(std::ptr::null(), |info| std::ptr::from_ref(info).cast()),
             flags: 0,
             surface: self.surface.handle,
             minImageCount: image_count,
@@ -942,6 +944,7 @@ impl SwapchainPresenter {
         } else {
             self.neural_build.retire();
         }
+        super::reflex::swapchain(VK_NULL_HANDLE);
         let _retiring = super::shown::retiring();
         self.needs_recreate = true;
         let (old, composer) = match self.active.take() {
@@ -952,6 +955,9 @@ impl SwapchainPresenter {
             None => (None, next_composer.expect("first swapchain")),
         };
         let chain = Chain::replace(self.ctx, old, ci, timing_surface.is_ok(), stands.then_some(pace_amd), format_changed)?;
+        if latency.is_some() {
+            super::reflex::swapchain(chain.raw);
+        }
         let dedicated = dedicated_present_family.is_some() && chain.amd.is_none();
         let concurrent_with_compute = chain.amd.is_none()
             && concurrent_families.is_some_and(|f| f.contains(&self.ctx.compute_queue().family()));
@@ -1868,7 +1874,7 @@ impl SwapchainPresenter {
             crate::light::query(crate::light::Stage::Composition, Arc::clone(query));
         }
 
-        let present_id = self.present_ids.is_ok().then(super::shown::next_id);
+        let present_id = self.present_ids.is_ok().then(|| super::reflex::present_id(title_frame));
         let timing_asked = present_id.is_some() && self.present_timing.is_ok() && super::shown::may_time(swapchain);
         let aimed = plan.map(|p| p.target).filter(|t| self.present_at && t.not_before != 0 && shown_in_order(self.present_mode));
         let domain = self.present_timing.unwrap_or_default();
@@ -1958,7 +1964,7 @@ impl SwapchainPresenter {
                 crate::light::rendered(self.extent.width, self.extent.height, hdr10);
             }
         }
-        super::anti_lag::present_done();
+        super::anti_lag::present_done(title_frame);
         let timed = match (present_id, &guard) {
             (Some(id), Some(guard)) if timing_asked => super::shown::time_asked(guard, swapchain, id, pres_res),
             _ => false,
@@ -2091,6 +2097,7 @@ impl Drop for SwapchainPresenter {
         {
             let _ = pq.wait_idle(self.ctx);
         }
+        super::reflex::swapchain(VK_NULL_HANDLE);
         let _retiring = super::shown::retiring();
         drop(self.active.take());
         self.hud.destroy();

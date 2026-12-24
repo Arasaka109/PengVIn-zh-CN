@@ -132,11 +132,6 @@ pub fn feed(dx: f32, dy: f32, sens: f32, aim_sens: f32) {
     }
 }
 
-pub fn tap_tune() -> (f32, f32) {
-    let t = crate::mouse_tune::current();
-    (t.minigame_tap_step, t.minigame_tap_fall)
-}
-
 pub fn aiming_now() -> bool {
     let base = BASE.load(Ordering::Relaxed);
     base != 0 && aiming(base)

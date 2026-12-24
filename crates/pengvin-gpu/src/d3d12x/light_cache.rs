@@ -112,6 +112,7 @@ impl Pass {
                 flags: group.flags,
                 required_subgroup_size: group.required_size,
                 code: ShaderCode::Spirv(&crate::shader_words(self.code)),
+                program: None,
             })
             .map_err(|why| unavailable(String::from(why)))
             .ok()
@@ -454,15 +455,9 @@ enum Groups {
 
 fn dispatch(vk: &VkBackend, cmd: VkCommandBuffer, shader: VkShaderEXT, push: &[u32], groups: Groups) {
     vk.cmd_bind_shaders(cmd, &[VK_SHADER_STAGE_COMPUTE_BIT], &[shader]);
+    vk.descriptors.regain(cmd, &mut None);
+    super::list::push_words(vk, cmd, 0, push);
     unsafe {
-        (vk.ctx.dev.cmd_push_constants)(
-            cmd,
-            vk.pipeline_layout,
-            VK_SHADER_STAGE_ALL,
-            0,
-            size_of_val(push) as u32,
-            push.as_ptr().cast(),
-        );
         match groups {
             Groups::Direct([x, y, z]) => (vk.ctx.dev.cmd_dispatch)(cmd, x, y, z),
             Groups::Indirect(address) => {

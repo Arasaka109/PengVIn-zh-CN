@@ -19,6 +19,7 @@ pub mod apex;
 pub mod capture;
 mod cut;
 mod edge_guard;
+mod nvml;
 mod rain;
 pub mod replay;
 pub mod xefg;
@@ -49,6 +50,11 @@ macro_rules! once {
 fn lock<T>(mutex: &Mutex<T>) -> pengvin_probe::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
+
+pengvin_core::switch!(
+    STAND_IN = "dev.gpu.frame_generation_stand_in", NvidiaAndNvk, Launch,
+    "NVIDIA's frame generation learns of the card from PengVIn's NVML also while DLSS holds NVIDIA's own, which offers 3x and up and Lite only to RTX 50."
+);
 
 /// What `display.frame_generation` asks of NVIDIA's DLSS-G, and the provider serving at present.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -728,6 +734,9 @@ fn load(ctx: &'static VkContext, folder: &Path) -> Result<Library, String> {
     unsafe { set_uuid(uuid.as_ptr()) };
     let path = library_in(folder).ok_or_else(|| format!("no {LIBRARY_NAME} in {}", folder.display()))?;
     let lib = open(&path)?;
+    if ctx.properties.vendor_id == pengvin_core::gpu::NVIDIA && STAND_IN.on() {
+        nvml::answer(lib, &nvml_path)?;
+    }
     // SAFETY: the library's exports, by their C signatures (`nvsdk_ngx_vk.h`).
     let (init, populate, mut library) = unsafe {
         (
@@ -747,6 +756,10 @@ fn load(ctx: &'static VkContext, folder: &Path) -> Result<Library, String> {
     // `wchar_t` is 32 bits on Linux.
     let wide: Vec<u32> = data.to_string_lossy().chars().map(u32::from).chain(Some(0)).collect();
     let mut init_params = Params::new();
+    let mut lookup = (ctx.lib.get_instance_proc_addr, ctx.inst.get_device_proc_addr);
+    if ctx.driver_id == VK_DRIVER_ID_MESA_NVK && !crate::settings::settings().dlssg.as_ref().is_some_and(|asked| asked.use_nvxrt) {
+        lookup = super::cuda::through_nvk(lookup, ctx.device, &ctx.device_name)?;
+    }
     // SAFETY: NGX's init on PengVIn's instance and device, which outlive it; the loader's proc-address functions.
     let r = unsafe {
         init(
@@ -755,8 +768,8 @@ fn load(ctx: &'static VkContext, folder: &Path) -> Result<Library, String> {
             ctx.instance,
             ctx.physical_device,
             ctx.device,
-            ctx.lib.get_instance_proc_addr as *const c_void,
-            ctx.inst.get_device_proc_addr as *const c_void,
+            lookup.0 as *const c_void,
+            lookup.1 as *const c_void,
             NGX_VERSION_API,
             init_params.as_ptr(),
         )
@@ -2394,7 +2407,9 @@ impl Generator {
             }
         };
         let async_fsr = (matches!(mode, Mode::Fsr | Mode::Xefg | Mode::Full | Mode::Lite)
-            && prefer_dedicated(mode, crate::settings::settings().fsr_graphics_present))
+            && prefer_dedicated(mode, crate::settings::settings().fsr_graphics_present)
+            // Shared mode has one compute queue, and this runs only beside presents with a queue of their own.
+            && (!crate::um::shared() && !super::host::COMPUTE_QUEUE.on() || ctx.framegen_present_queue().is_some()))
             .then(|| AsyncFsr::new(ctx, slots))
             .flatten();
         Some(Self {
@@ -2785,7 +2800,7 @@ impl Generator {
         let begin_info = VkCommandBufferBeginInfo {
             sType: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
             pNext: std::ptr::null(),
-            flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+            flags: super::commands::usage(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT),
             pInheritanceInfo: std::ptr::null(),
         };
         VkError::check("vkBeginCommandBuffer(async_fsr)", unsafe {

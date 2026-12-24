@@ -438,11 +438,11 @@ extern "win64" fn ffxConfigure(_: usize, desc: *const Header) -> u32 {
 }
 
 #[repr(C)]
-struct PhaseCount {
-    header: Header,
+pub(super) struct PhaseCount {
+    pub(super) header: Header,
     render: u32,
     display: u32,
-    count: *mut i32,
+    pub(super) count: *mut i32,
 }
 
 #[repr(C)]

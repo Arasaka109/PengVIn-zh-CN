@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering, fence};
 use std::time::{Duration, Instant};
 
 use pengvin_core::cuts::Cut;
+use pengvin_core::switch::Switch;
 use pengvin_probe::{Condvar, Mutex};
 
 use super::{
@@ -24,7 +25,6 @@ const SKINS: usize = 43 * MIB + 512 * 1024;
 const SKIN_BUFFER: usize = 10 * MIB + 128;
 const KEPT: usize = SKINS + 3 * SKIN_BUFFER + 16;
 const TABLES: usize = 84 * MIB + 512 * 1024;
-const FAVOURED: [Range<usize>; 2] = [14 * MIB..18 * MIB, 32 * MIB..36 * MIB];
 const STRIPE_SHIFT: usize = 14;
 const STRIPE_BYTES: usize = 1 << STRIPE_SHIFT;
 const LOCKS: usize = 256;
@@ -35,19 +35,27 @@ struct StripeLock(AtomicBool);
 
 const _: () = assert!(SKINS.is_multiple_of(K64) && TABLES.is_multiple_of(K64) && KEPT <= TABLES);
 
+pengvin_core::switch!(CARD_CONSTANTS = "dev.gpu.card_constants", Always, Live,
+    "Keeps the constants the title writes each frame in the card's own memory, not in RAM read over PCIe.");
+pengvin_core::switch!(CARD_SKINS = "dev.gpu.card_skins", Always, Live,
+    "Keeps the title's skinning matrices in the card's own memory, not in RAM read over PCIe.");
+pengvin_core::switch!(CARD_SCENE_TABLES = "dev.gpu.card_scene_tables", Always, Live,
+    "Keeps the title's tables of the scene in the card's own memory, not in RAM read over PCIe.");
+
 pub type Live = fn(usize, usize, &mut dyn FnMut(usize, usize)) -> bool;
 
 struct Part {
     cut: Cut,
     name: &'static str,
-    ranges: &'static [Range<usize>],
+    switch: &'static Switch,
+    range: Range<usize>,
     shown: AtomicBool,
 }
 
 static PARTS: [Part; 3] = [
-    Part::new(60, "constants-arena", &[0..14 * MIB, 18 * MIB..32 * MIB, 36 * MIB..SKINS]),
-    Part::new(61, "constants-skins", &[SKINS..TABLES]),
-    Part::new(62, "constants-tables", &[TABLES..BYTES]),
+    Part::new(60, "constants-arena", &CARD_CONSTANTS, 0..SKINS),
+    Part::new(61, "constants-skins", &CARD_SKINS, SKINS..TABLES),
+    Part::new(62, "constants-tables", &CARD_SCENE_TABLES, TABLES..BYTES),
 ];
 static AT: AtomicUsize = AtomicUsize::new(0);
 static CARD: AtomicUsize = AtomicUsize::new(0);
@@ -62,12 +70,12 @@ static TURN: Mutex<bool> = Mutex::new(false);
 static TURNED: Condvar = Condvar::new();
 
 impl Part {
-    const fn new(bit: u32, name: &'static str, ranges: &'static [Range<usize>]) -> Self {
-        Self { cut: Cut::new(bit), name, ranges, shown: AtomicBool::new(false) }
+    const fn new(bit: u32, name: &'static str, switch: &'static Switch, range: Range<usize>) -> Self {
+        Self { cut: Cut::new(bit), name, switch, range, shown: AtomicBool::new(false) }
     }
 
     fn wanted(&self) -> bool {
-        self.cut.on() && (self.ranges[0].start != SKINS || SKINS_TOLD.load(Ordering::Acquire))
+        self.switch.on() && self.cut.on() && (self.range.start != SKINS || SKINS_TOLD.load(Ordering::Acquire))
     }
 
     fn turned(&self) -> bool {
@@ -209,8 +217,16 @@ fn send_live(base: usize, at: usize, len: usize) -> bool {
     })
 }
 
+pub fn offered() -> bool {
+    crate::vk::VkContext::global().is_ok_and(|ctx| ctx.driver_id != crate::vk::ffi::VK_DRIVER_ID_NVIDIA_PROPRIETARY)
+}
+
+pub(super) fn on_nvk() -> bool {
+    crate::vk::VkContext::global().is_ok_and(|ctx| ctx.driver_id == crate::vk::ffi::VK_DRIVER_ID_MESA_NVK)
+}
+
 pub fn told() {
-    TOLD.store(true, Ordering::Release);
+    TOLD.store(offered(), Ordering::Release);
 }
 
 pub fn set_live(live: Live) {
@@ -236,6 +252,9 @@ pub fn skin_streamed(at: usize, len: usize) {
 }
 
 pub(super) fn written(at: usize, len: usize) {
+    if !TOLD.load(Ordering::Relaxed) {
+        return;
+    }
     let mut base = AT.load(Ordering::Acquire);
     if base == 0 {
         fence(Ordering::SeqCst);
@@ -305,6 +324,9 @@ impl Twin {
         }
         let lead = at % GRAIN as usize;
         let bytes = (lead + BYTES).next_multiple_of(GRAIN as usize);
+        if !um.ctx.device_local_fits(um.vram?, bytes as u64) {
+            return None;
+        }
         let (memory, cpu) = um.card_memory(bytes as u64, Origin::Ours, Site::UmPool)?;
         PARTS.iter().for_each(|part| part.cut.register(part.name));
         CARD.store(cpu + lead, Ordering::Release);
@@ -313,10 +335,6 @@ impl Twin {
         let began = Instant::now();
         pieces(0..BYTES).for_each(|piece| send(at, piece));
         let twin = Self { memory, at, lead };
-        if !twin.show(&FAVOURED) {
-            twin.leave();
-            return None;
-        }
         if !twin.turn() {
             return None;
         }
@@ -330,28 +348,20 @@ impl Twin {
         Some(twin)
     }
 
-    fn show(&self, ranges: &[Range<usize>]) -> bool {
-        ranges.iter().enumerate().all(|(i, range)| {
-            let shown = map_gpu_only_keep_cpu(self.memory, (self.lead + range.start) as u64, range.len(), self.at + range.start);
-            if !shown {
-                self.hide(&ranges[..i]);
-            }
-            shown
-        })
+    fn show(&self, range: &Range<usize>) -> bool {
+        map_gpu_only_keep_cpu(self.memory, (self.lead + range.start) as u64, range.len(), self.at + range.start)
     }
 
-    fn hide(&self, ranges: &[Range<usize>]) {
-        for range in ranges {
-            restore_gpu_identity(self.at + range.start, range.len());
-        }
+    fn hide(&self, range: &Range<usize>) {
+        restore_gpu_identity(self.at + range.start, range.len());
     }
 
     fn turn(&self) -> bool {
         PARTS.iter().filter(|part| !part.turned()).all(|part| {
             let on = part.wanted();
             if !on {
-                self.hide(part.ranges);
-            } else if !self.show(part.ranges) {
+                self.hide(&part.range);
+            } else if !self.show(&part.range) {
                 self.leave();
                 return false;
             }
@@ -361,14 +371,15 @@ impl Twin {
     }
 
     fn whole(&self) -> bool {
-        let shown = PARTS.iter().filter(|part| part.shown.load(Ordering::Relaxed)).flat_map(|part| part.ranges);
-        FAVOURED.iter().chain(shown).all(|range| gpu_only_keep_cpu_intact(self.at + range.start) == Some(true))
+        PARTS
+            .iter()
+            .filter(|part| part.shown.load(Ordering::Relaxed))
+            .all(|part| gpu_only_keep_cpu_intact(self.at + part.range.start) == Some(true))
     }
 
     fn leave(&self) {
         REFUSED.store(true, Ordering::Relaxed);
-        self.hide(&FAVOURED);
-        PARTS.iter().for_each(|part| self.hide(part.ranges));
+        PARTS.iter().for_each(|part| self.hide(&part.range));
         AT.store(0, Ordering::SeqCst);
         tracing::warn!(at = format_args!("{:#x}", self.at), "title parameters: the card reads them from RAM again");
     }
@@ -379,7 +390,7 @@ pub(super) fn keep(um: &Um, base: Option<usize>) -> bool {
     if let Some(twin) = held.as_ref() {
         if base == Some(twin.at) && twin.whole() {
             if twin.turn() {
-                return true;
+                return PARTS[0].shown.load(Ordering::Relaxed);
             }
         } else {
             twin.leave();
@@ -387,9 +398,9 @@ pub(super) fn keep(um: &Um, base: Option<usize>) -> bool {
         *held = None;
         return false;
     }
-    let Some(base) = base else {
+    let Some(base) = base.filter(|_| PARTS.iter().any(Part::wanted)) else {
         return false;
     };
     *held = Twin::make(um, base);
-    held.is_some()
+    held.is_some() && PARTS[0].shown.load(Ordering::Relaxed)
 }

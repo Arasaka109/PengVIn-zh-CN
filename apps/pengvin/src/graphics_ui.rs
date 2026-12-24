@@ -9,6 +9,8 @@ use pengvin_game::graphics_settings::{Graphics, Preset};
 
 use crate::settings::{self, Resolved};
 
+pub mod suggested;
+
 pub const NEXT_LAUNCH: &str = en("Applies on next launch.");
 
 /// Puts English text and the values of its placeholders together, in a language of the caller's choosing: the

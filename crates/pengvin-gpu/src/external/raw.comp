@@ -31,6 +31,9 @@ const float FAR = 65504.0;
 const float BRIGHTEST = 48.0;
 const int REACH = 4;
 const int SIDE = 8 + 2 * REACH;
+#ifndef STEP
+#define STEP 1
+#endif
 
 shared float brightness[SIDE * SIDE];
 shared vec4 facing[SIDE * SIDE];
@@ -117,8 +120,8 @@ void main() {
         vec4 self = facing[at.y * SIDE + at.x];
         float total = 0.0;
         float count = 0.0;
-        for (int y = -REACH; y <= REACH; ++y) {
-            for (int x = -REACH; x <= REACH; ++x) {
+        for (int y = -REACH; y <= REACH; y += STEP) {
+            for (int x = -REACH; x <= REACH; x += STEP) {
                 int i = (at.y + y) * SIDE + at.x + x;
                 if (brightness[i] < 0.0 || dot(facing[i].xyz, self.xyz) < 0.9 || abs(facing[i].w - self.w) > 0.1) continue;
                 total += 1.0 / (1.0 + k * brightness[i]);

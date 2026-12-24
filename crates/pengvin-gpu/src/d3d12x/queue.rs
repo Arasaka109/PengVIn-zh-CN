@@ -7,7 +7,7 @@ use smallvec::SmallVec;
 use std::time::{Duration, Instant};
 
 use crate::d3d12x::backend::{self, QueueKind, VkCommandBuffer, VkResult, VkSemaphore};
-use crate::d3d12x::{fence, list, sync, textures};
+use crate::d3d12x::{fence, frame, list, sync, textures};
 use crate::host_rt::Holds;
 use crate::object::{
     self, E_INVALIDARG, HRESULT, Iid, Object, QUEUE, S_OK, Table, This, guid,
@@ -15,10 +15,12 @@ use crate::object::{
 use crate::resource::{self, PAGEABLE_IIDS};
 use crate::vk::compose::Space;
 use crate::vk::in_order;
+use crate::vk::sent::idle;
 
 mod by_label;
 mod lead;
 mod sender;
+mod window;
 
 pub(super) use lead::{Leading, Sent};
 
@@ -37,6 +39,7 @@ const QUEUE_IIDS: [Iid; 4] = [
 const TIMESTAMP_FREQUENCY: u64 = 100_000_000;
 const PAGE: u64 = 64 << 10;
 const SIGNALS_SLIDE_OVER: usize = 12;
+const HELD_AT_MOST_NS: u64 = 4_000_000;
 const FEW_LISTS: usize = 8;
 
 #[repr(C)]
@@ -78,6 +81,9 @@ impl Drop for CommandQueue {
             );
         }
         drop(order);
+        if frame::sends() {
+            frame::send::close(key);
+        }
         cpu_signaled();
         drop(line);
         sync::unassign(self.lane);
@@ -148,6 +154,8 @@ struct Pending {
     counted_long: bool,
     counted_hang: bool,
     saw_unsent: bool,
+    given_ns: u64,
+    blocked: idle::Held,
 }
 
 fn invalidate_feed() {
@@ -181,6 +189,8 @@ impl Pending {
             counted_long: false,
             counted_hang: false,
             saw_unsent: false,
+            given_ns: idle::asked_ns(),
+            blocked: idle::Held::Sender,
         }
     }
 }
@@ -300,6 +310,7 @@ struct Order {
     card_waits_at: CardWaitsAt,
     card_waits_told: usize,
     mark_seq: u64,
+    compiling: bool,
 }
 
 /// The atomic an [`Order`] tells its count of card memory waits: [`CARD_WAITS`], or a test's own.
@@ -1065,9 +1076,10 @@ fn note_boundaries(key: usize, pending: &[Pending]) {
 
 fn enqueue_all(q: &CommandQueue, mut pending: SmallVec<[Pending; 1]>) {
     for item in &mut pending {
-        if let Op::Execute(cmds) = &item.op
+        if let Op::Execute(cmds) = &mut item.op
             && crate::host_rt::lists_given(cmds)
         {
+            cmds.structures = true;
             item.structures = Some(Holds::default());
         }
     }
@@ -1087,7 +1099,7 @@ fn enqueue_now(q: &CommandQueue, waits: Vec<FenceWait>, op: Op) -> u64 {
         let key = q as *const CommandQueue as usize;
         let pending = SmallVec::from_buf([Pending::new(waits, None, op)]);
         note_boundaries(key, &pending);
-        return sender::hand_and_wait(key, q.lane, pending);
+        return sender::hand_and_present(key, q.lane, pending);
     }
     enqueue(q, waits, op);
     0
@@ -1145,8 +1157,14 @@ pub(crate) fn card_waits_running() -> bool {
 }
 
 fn held(order: &mut Order, key: usize, by: Holds) {
-    if let Some(Pending { op: Op::Execute(cmds), structures: Some(told), .. }) =
-        order.lines.get_mut(&key).and_then(|l| l.ops.front_mut())
+    let Some(front) = order.lines.get_mut(&key).and_then(|l| l.ops.front_mut()) else { return };
+    front.blocked = match by {
+        Holds::LINE => idle::Held::Line,
+        Holds::FENCE => idle::Held::Fence,
+        Holds::COPY => idle::Held::Copy,
+        _ => idle::Held::Memory,
+    };
+    if let Pending { op: Op::Execute(cmds), structures: Some(told), .. } = front
         && !told.has(by)
     {
         *told = told.with(by);
@@ -1164,18 +1182,29 @@ fn drain(mut order: OrderGuard, sender: bool) {
     let mut keys = SmallVec::<[usize; 8]>::new();
     let mut lingered = !sender;
     loop {
-        if !std::mem::replace(&mut lingered, true)
-            && let Some(until) = order.worth_waiting()
-        {
-            drop(order);
-            sender::linger(until);
-            order = self::order();
-            if until == sender::Linger::Deep {
-                lingered = false;
-                continue;
+        if !std::mem::replace(&mut lingered, true) {
+            if frame::sends() {
+                let mut held_ns = 0u64;
+                while held_ns < HELD_AT_MOST_NS && window::may_hold(&order) {
+                    drop(order);
+                    held_ns = held_ns.saturating_add(sender::linger(sender::Linger::More));
+                    order = self::order();
+                }
+            } else if let Some(until) = order.worth_waiting() {
+                drop(order);
+                sender::linger(until);
+                order = self::order();
+                if until == sender::Linger::Deep {
+                    lingered = false;
+                    continue;
+                }
             }
         }
         let mut progressed = false;
+        if frame::sends() {
+            (order, progressed) = window::send(order);
+            lingered &= !(progressed && sender);
+        }
         keys.clear();
         keys.extend(order.lines.keys().copied());
         // Check queues with a ready page-mapping copy at the front first so `pengvin-remaps`
@@ -1191,10 +1220,16 @@ fn drain(mut order: OrderGuard, sender: bool) {
             (!matches!(front.map(|f| &f.op), Some(Op::Mappings(..))), later, given)
         });
         'lines: for &key in &keys {
-            while let Some(line) = order.lines.get(&key) {
+            while order.lines.contains_key(&key) {
+                let Some(line) = order.lines.get(&key) else {
+                    break;
+                };
                 let Some(front) = line.ops.front() else {
                     break;
                 };
+                if window::framed(line, &front.op) {
+                    break;
+                }
                 let lane_is_busy = order.lane_busy.get(line.lane).copied().unwrap_or(false);
                 if line.busy || lane_is_busy || !ready(&front.waits) {
                     let by = if line.busy || lane_is_busy { Holds::LINE } else { Holds::FENCE };
@@ -1239,9 +1274,17 @@ fn drain(mut order: OrderGuard, sender: bool) {
                     break;
                 };
                 released_stand(&popped);
-                let Pending { waits, dependencies, op, hold, barrier, given, mark, .. } = popped;
-                let (mut points, wait_fences): (SmallVec<[TimelinePoint; 4]>, Vec<_>) =
-                    waits.into_iter().map(|wait| ((wait.sem, wait.value), wait.fence)).unzip();
+                let Pending { waits, dependencies, op, hold, barrier, given, mark, given_ns, blocked, .. } = popped;
+                let story = idle::story(given_ns, blocked);
+                let _story = idle::telling(story);
+                let own = if waits.is_empty() { None } else { sync::own_point(lane) };
+                let (mut points, wait_fences): (SmallVec<[TimelinePoint; 4]>, Vec<_>) = waits
+                    .into_iter()
+                    .map(|wait| {
+                        let point = own.filter(|_| wait.fence.sent_on(lane, wait.value));
+                        (point.unwrap_or((wait.sem, wait.value)), wait.fence)
+                    })
+                    .unzip();
                 let noted = writer.zip(label).filter(|(point, _)| !points.contains(point));
                 points.extend(writer);
                 points.extend(also);
@@ -1323,9 +1366,8 @@ fn drain(mut order: OrderGuard, sender: bool) {
                     }
                     Op::Signal { fence, sem, value } => {
                         order = unlocked_submit(order, key, lane, Some(given), || {
-                            let sent = signal_now(lane, &points, sem, value);
-                            if let Ok(point) = sent {
-                                fence.mark_submitted(value);
+                            if let Ok(point) = signal_now(lane, &points, sem, value) {
+                                fence.mark_submitted(value, lane);
                                 let mut fences = wait_fences;
                                 // One reference covers a fence used as both a wait and a signal.
                                 fences.retain(|wait| wait.this() != fence.this());
@@ -1335,9 +1377,16 @@ fn drain(mut order: OrderGuard, sender: bool) {
                         });
                     }
                     Op::Present(planes, title_frame, timing, token, plan) => {
+                        let planned = frame::sends().then(|| planes.iter().map(|plane| plane.memory).collect());
+                        if planned.is_some() {
+                            points.extend(frame::send::before_present(key));
+                        }
                         let showing = Showing { planes, title_frame, timing, token, plan, points, wait_fences, feed };
                         order = unlocked(order, key, || {
                             showing.show(lane, None);
+                            if let Some(memory) = planned {
+                                frame::send::presented(key, lane, memory);
+                            }
                         });
                     }
                     Op::Mappings(apply) => {
@@ -1393,11 +1442,12 @@ pub(crate) fn start_drain() {
             loop {
                 {
                     let mut p = pending.lock().unwrap_or_else(|e| e.into_inner());
-                    let mut ticked = false;
-                    while !*p && !ticked {
+                    while !*p {
                         let (guard, timeout) = wake.wait_timeout(p, TICK).unwrap_or_else(|e| e.into_inner());
                         p = guard;
-                        ticked = timeout.timed_out() && !*p;
+                        if timeout.timed_out() {
+                            break;
+                        }
                     }
                     *p = false;
                 }
@@ -1704,6 +1754,34 @@ fn card_waits_finished() {
     }
 }
 
+const ONE_SEND: Duration = Duration::from_micros(100);
+
+pub(crate) fn past_card_waits(timeout: Duration, work: &mut dyn FnMut()) {
+    let until = Instant::now() + timeout;
+    loop {
+        let running = {
+            let mut order = order();
+            let running = order.gpu_waits_running().to_vec();
+            if running.is_empty() && order.in_flight_gpu_waits == 0 {
+                order.applying += 1;
+                break;
+            }
+            running
+        };
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return;
+        }
+        let passed = !running.is_empty()
+            && backend::get().is_some_and(|vk| vk.wait_semaphores(&running, false, sync::nanos(left)));
+        if !passed {
+            std::thread::sleep(ONE_SEND.min(left));
+        }
+    }
+    work();
+    order().applying -= 1;
+    wake_drain();
+}
 
 fn unlocked(mut order: OrderGuard, key: usize, work: impl FnOnce()) -> OrderGuard {
     if let Some(l) = order.lines.get_mut(&key) {
@@ -1748,6 +1826,13 @@ fn unlocked_submit(
     given: Option<u64>,
     work: impl FnOnce(),
 ) -> OrderGuard {
+    claim_submit(&mut order, key, lane, given);
+    drop(order);
+    work();
+    finish_submit(key, lane)
+}
+
+fn claim_submit(order: &mut Order, key: usize, lane: usize, given: Option<u64>) {
     if let Some(l) = order.lines.get_mut(&key) {
         l.busy = true;
         l.in_flight_given = given;
@@ -1755,14 +1840,18 @@ fn unlocked_submit(
     if let Some(b) = order.lane_busy.get_mut(lane) {
         *b = true;
     }
-    drop(order);
-    work();
+}
+
+fn relocked() -> OrderGuard {
     let mut order = self::order();
     #[cfg(test)]
     let _purge_guard = PURGE_TEST_LOCK.read().unwrap_or_else(|e| e.into_inner());
     order.purge_freed();
-    #[cfg(test)]
-    drop(_purge_guard);
+    order
+}
+
+fn finish_submit(key: usize, lane: usize) -> OrderGuard {
+    let mut order = relocked();
     if let Some(l) = order.lines.get_mut(&key) {
         l.busy = false;
         l.in_flight_given = None;
@@ -1818,7 +1907,7 @@ fn execute_now(
         sent.is_ok(),
         segments,
         |sem, value| signal_now(lane, &[], sem, value),
-        |fence, value| fence.mark_submitted(value),
+        |fence, value| fence.mark_submitted(value, lane),
         |fence, point| fence::track_submitted_fences(vec![fence::FenceRef::new(fence.this())], point),
     );
     if let Err(res) = sent {
@@ -1918,6 +2007,7 @@ pub(crate) extern "win64" fn create(
     let lane = sync::assign(family);
     super::rq_null_tlas::start();
     super::card_formats::start();
+    super::loop_cap::start();
     tracing::info!(
         kind = desc[0],
         priority = desc[1] as i32,
@@ -2001,6 +2091,9 @@ extern "win64" fn execute(this: This, count: u32, lists_ptr: *const This) {
         return;
     }
     pending[0].waits = waits;
+    if q.lane == sync::GRAPHICS && reported != 0 {
+        crate::pacing::early::began(|(sem, point)| sync::lane_passed(sem, point));
+    }
     if reported != 0 {
         sync::defer_batches(pending.iter_mut().filter_map(|item| match &mut item.op {
             Op::Execute(cmds) => Some((cmds, &mut item.dependencies)),
@@ -2230,8 +2323,11 @@ extern "win64" fn present(
             let res = unsafe { *plane.resources };
             if let Some(made) = resource::made(res) {
                 let image = textures::acquire(&made, textures::Claim { call: "a present", mip: 0 });
+                let image = image.map(|(_, kept)| kept);
+                let memory = image.as_ref().and_then(|image| textures::memory_of_target(made.address, image.image));
                 resolved.push(backend::PresentPlane {
-                    image: image.map(|(_, kept)| kept),
+                    image,
+                    memory: memory.filter(|(start, end)| start < end),
                     space,
                     source: unsafe { plane.source.as_ref() }.copied(),
                     placement: unsafe { plane.placement.as_ref() }.copied(),

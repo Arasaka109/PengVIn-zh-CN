@@ -33,11 +33,23 @@ struct DescriptorHeap {
 impl Drop for DescriptorHeap {
     fn drop(&mut self) {
         slot::heap_destroyed(self.desc, self.start);
+        if self.desc[0] == 0 {
+            views(|held| held.retain(|heap| heap.start != self.start));
+        }
     }
 }
 
 fn heap<'a>(this: This) -> &'a DescriptorHeap {
     unsafe { &*this.cast::<DescriptorHeap>() }
+}
+
+fn views<T>(with: impl FnOnce(&mut Vec<std::ops::Range<u64>>) -> T) -> T {
+    static HELD: pengvin_probe::Mutex<Vec<std::ops::Range<u64>>> = pengvin_probe::Mutex::new(Vec::new());
+    with(&mut HELD.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+pub(crate) fn view_heap_at(at: u64) -> Option<std::ops::Range<u64>> {
+    views(|held| held.iter().find(|heap| heap.contains(&at)).cloned())
 }
 
 pub(crate) fn heap_kind_and_start(this: This) -> Option<(u32, u64)> {
@@ -121,6 +133,9 @@ pub(crate) extern "win64" fn create_heap(
         }
     };
     slot::heap_created(desc, start, size, placed);
+    if desc[0] == 0 {
+        views(|held| held.push(start..start + size));
+    }
     let h = Box::new(DescriptorHeap {
         object: Object::new(&HEAP_FUNCTIONS),
         desc,

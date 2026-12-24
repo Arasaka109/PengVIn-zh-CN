@@ -25,6 +25,7 @@ use crate::run::bus::{Bus, Cause, Link};
 use crate::run::driver::{self, Driver};
 use crate::run::failure::Failure;
 use crate::run::plan::{Note, Plan};
+use crate::run::preview::{self, Stage};
 use crate::run::record::{self, Last};
 use crate::settings::{self, Resolved, layout};
 use crate::setup::{self, State as Kept, Status, Step};
@@ -44,9 +45,11 @@ pub struct Loaded {
     pub driver: Driver,
     pub neural_candidate: bool,
     pub neural_installed: bool,
+    pub native_dlss: bool,
+    pub preview: Option<Stage>,
     /// How the card the title runs on reaches the CPU, when it hangs off a PCIe link.
     pub bus: Option<Bus>,
-    pub components: [Status; Step::ALL.len()],
+    pub components: Vec<Status>,
     pub last: Option<Last>,
 }
 
@@ -62,6 +65,13 @@ pub struct Snapshot {
     pub connectors: Vec<pengvin_linux::drm::ConnectorInfo>,
     pub played: crate::playtime::Played,
     pub achievements: Vec<pengvin_win32::achievements::AchievementView>,
+}
+
+impl Loaded {
+    /// Whether the card runs the driver the NVIDIA preview put it on, so there is one to go back from.
+    pub fn preview_driver(&self) -> bool {
+        self.driver.mesa(&self.resolved.settings) == Some(pengvin_core::mesa::Driver::Nvk)
+    }
 }
 
 impl Snapshot {
@@ -97,6 +107,8 @@ impl Snapshot {
             Loaded {
                 neural_candidate: supported,
                 neural_installed: pengvin_gpu::vk::dlssnr::installed(&resolved.settings.paths.dlssnr()),
+                native_dlss: driver.dlss_files(&resolved.settings, &gpus).native,
+                preview: preview::stage(&resolved.settings, &driver, &gpus, install::stable_release()),
                 entries,
                 resettable,
                 inherited_monitor,
@@ -238,7 +250,7 @@ fn entries(resolved: &Resolved, mut entries: Vec<Entry>, connectors: &[pengvin_l
         "display.dlss_preset" | "display.ray_reconstruction" => display.upscaler == Upscaler::Dlss,
         "display.ray_regeneration" | "display.full_regeneration" => display.can_regenerate(),
         "display.full_reflections" => !resolved.settings.reconstructs_rays(),
-        "display.sharp_sun_shadows" => display.traces_shadows() && resolved.settings.amd_ray_regeneration() && resolved.settings.graphics.rt_directional_shadows != Some(pengvin_game::graphics_settings::Quality::Low),
+        "display.sharp_sun_shadows" => display.traces_shadows() && (resolved.settings.reconstructs_rays() || resolved.settings.amd_ray_regeneration()) && resolved.settings.graphics.rt_directional_shadows != Some(pengvin_game::graphics_settings::Quality::Low),
         "display.fsr4_model" => display.upscaler == Upscaler::Fsr4,
         "display.anti_aliasing" => display.upscaler == Upscaler::Off,
         "display.fsr_sharpness" => matches!(display.upscaler, Upscaler::Fsr4 | Upscaler::Fsr3),
@@ -641,6 +653,19 @@ pub(super) fn missing_driver(settings: &settings::Settings, driver: &Driver) -> 
     })
 }
 
+pub fn rebuild_refusal(loaded: &Loaded, kind: &str, message: &str) -> Option<String> {
+    let text = match kind {
+        "fetch" => en("Couldn’t download {driver}"),
+        "build" => en("Couldn’t build {driver}"),
+        _ => return None,
+    };
+    if !message.starts_with("mesa: ") {
+        return None;
+    }
+    let driver = loaded.driver.mesa(&loaded.resolved.settings)?;
+    Some(said(text, &[("driver", driver.title())]))
+}
+
 pub fn checks(snapshot: &Snapshot) -> Vec<CheckItem> {
     let check = |title: &str, detail: String, mark: Mark, action: CheckAction| CheckItem {
         title: s(title),
@@ -749,17 +774,18 @@ pub fn checks(snapshot: &Snapshot) -> Vec<CheckItem> {
         && !loaded.plan.iter().flatten().any(|note| matches!(note, Note::Graphics(Step::Mesa, _)))
     {
         let (driver, mark) = driver(loaded.driver.family);
-        checks.push(check(en("Vulkan driver"), driver.to_owned(), mark, CheckAction::None));
+        let action = if loaded.preview_driver() { CheckAction::NvidiaDriver } else { CheckAction::None };
+        checks.push(check(en("Vulkan driver"), driver.to_owned(), mark, action));
     }
     checks.extend(loaded.bus.as_ref().map(card));
     checks
 }
 
-/// The Vulkan driver row. NVIDIA runs, but far from playable, so it is a warning rather than a tick.
+/// The Vulkan driver row. NVIDIA is a preview, so it is a warning rather than a tick.
 fn driver(family: settings::Family) -> (&'static str, Mark) {
     match family {
         settings::Family::Radv => ("RADV", Mark::Ok),
-        settings::Family::Nvidia => (en("NVIDIA: not playable yet, with very low frame rates and visual errors."), Mark::Note),
+        settings::Family::Nvidia => (en("NVIDIA preview: expect crashes, broken graphics and low frame rates."), Mark::Note),
     }
 }
 
@@ -812,6 +838,7 @@ pub fn headline(snapshot: &Snapshot) -> &'static str {
         return en("Configuration error");
     };
     match &loaded.plan {
+        Ok(_) if loaded.preview.is_some() => en("NVIDIA preview, not ready to play"),
         // The title runs far too slowly on a card short of resizable BAR or PCIe lanes, so neither is ready.
         Ok(_) => match &loaded.bus {
             Some(bus) if bus.rebar() == Some(false) => en("Resizable BAR off"),
@@ -1219,6 +1246,7 @@ pub fn settings_place(snapshot: &Snapshot) -> String {
 pub fn component(step: Step) -> Component {
     match step {
         Step::Mesa => Component::Mesa,
+        Step::Nouveau => Component::Nouveau,
         Step::Fsr4 => Component::Fsr4,
         Step::FsrMfg => Component::FsrMfg,
         Step::RayRegeneration => Component::RayRegeneration,
@@ -1238,6 +1266,7 @@ pub fn step(status: &Status) -> StepItem {
         (_, Kept::Stale) => (StepState::Needed, en("Update required").to_owned()),
         (Step::Mesa, Kept::Missing) => (StepState::Needed, en("Required for this profile").to_owned()),
         (Step::Mesa, Kept::Unused) => (StepState::Skipped, en("Not used by this profile").to_owned()),
+        (Step::Dlss, Kept::Missing) if status.removable => (StepState::Needed, en("Needs setup for these settings").to_owned()),
         (_, Kept::Missing) => (StepState::Needed, en("Installs before launch").to_owned()),
         (_, Kept::Unused) => (StepState::Optional, en("Optional").to_owned()),
     };

@@ -316,6 +316,10 @@ pub fn on() -> bool {
     probe().is_some()
 }
 
+pub(super) fn needs_driver_cmd() -> bool {
+    probe().is_some_and(|probe| matches!(&probe.stamper, Stamper::Queries(_)))
+}
+
 fn found<T: Copy>(ctx: &VkContext, name: &std::ffi::CStr) -> Option<T> {
     let address = unsafe { (ctx.inst.get_device_proc_addr)(ctx.device, name.as_ptr()) }?;
     Some(unsafe { std::mem::transmute_copy::<unsafe extern "system" fn(), T>(&address) })
@@ -533,7 +537,7 @@ pub fn began_ordered(cmd: VkCommandBuffer, owner: u64, flags: u32, order_queries
             super::tape::run(cmd, move |cmd| unsafe { begin(cmd, id) });
         }
         Stamper::Queries(queries) => {
-            let usage = if flags == super::ffi::VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT {
+            let usage = if flags & super::ffi::VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT != 0 {
                 queries::Usage::Single
             } else if let Some(family) = order_queries() {
                 queries::Usage::Title { owner, frame, family }
@@ -541,6 +545,9 @@ pub fn began_ordered(cmd: VkCommandBuffer, owner: u64, flags: u32, order_queries
                 queries::Usage::Unordered
             };
             queries.began(cmd, id, usage);
+            if bank != 0 {
+                queries.deepen(cmd);
+            }
         }
     }
 }

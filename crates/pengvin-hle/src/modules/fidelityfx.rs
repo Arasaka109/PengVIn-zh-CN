@@ -37,6 +37,7 @@ const DISPATCH_UPSCALE: u64 = 0x1_0001;
 const GET_VERSIONS: u64 = 4;
 const OVERRIDE_VERSION: u64 = 5;
 const GET_PROVIDER_VERSION: u64 = 6;
+const JITTER_PHASES: u64 = 0x1_0004;
 const GPU_MEMORY_USAGE_V2: u64 = 0x1_0009;
 const UPSCALE_VERSION: u64 = 0x1_000b;
 const UPSCALER_API_VERSION: u32 = 0x0100_1002;
@@ -849,6 +850,15 @@ fn device_context() -> *mut c_void {
     *CONTEXT.get_or_init(|| Box::into_raw(made) as usize) as *mut c_void
 }
 
+fn more_phases(asked: i32) -> i32 {
+    static LAST: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+    let phases = pengvin_gpu::external::raw::jitter_phases(asked);
+    if LAST.swap(phases, AtomicOrdering::Relaxed) != phases {
+        tracing::info!(asked, phases, "camera places in a pixel");
+    }
+    phases
+}
+
 extern "win64" fn ffxQuery(context: *mut *mut c_void, desc: *mut Header) -> u32 {
     let Some(host) = host() else {
         return NO_PROVIDER;
@@ -862,7 +872,12 @@ extern "win64" fn ffxQuery(context: *mut *mut c_void, desc: *mut Header) -> u32 
     });
     let Some(at) = device_at else {
         // SAFETY: the title's context and description.
-        return unsafe { provider_call(host.query, context, desc) };
+        let code = unsafe { provider_call(host.query, context, desc) };
+        // SAFETY: the description of that kind, whose count the provider has just written.
+        if let Some(q) = unsafe { desc.cast::<xess::PhaseCount>().as_ref() }.filter(|q| code == 0 && q.header.kind == JITTER_PHASES && !q.count.is_null()) {
+            unsafe { *q.count = more_phases(*q.count) };
+        }
+        return code;
     };
     // SAFETY: the device pointer inside the title's description, put back after the call.
     unsafe {

@@ -134,6 +134,29 @@ vec4 read_texel(ivec2 at) {
     return texelFetch(plane, clamp(at, ivec2(0), ivec2(pc.size) - 1), 0);
 }
 
+#ifdef STACK
+layout(binding = 1) uniform sampler2D hud;
+
+vec3 half_grid(vec3 value) {
+    return vec3(unpackHalf2x16(packHalf2x16(value.xy)), unpackHalf2x16(packHalf2x16(value.zz)).x);
+}
+
+void main() {
+    ivec2 at = ivec2(gl_FragCoord.xy);
+    vec3 scene = decode_pq(texelFetch(plane, at, 0).rgb);
+    scene = half_grid(graded ? correct_hdr(scene) : scene);
+    vec4 pixel = texelFetch(hud, at, 0);
+    if (any(notEqual(pixel, vec4(0)))) {
+        Average sum = Average(vec3(0), vec3(0), 0.0, 0.0, 0.0);
+        sample_texel(sum, pixel, 1.0);
+        vec3 linear = sum.light * (sum.cover > 0.0 ? 1.0 / sum.cover : 0.0);
+        vec3 shown = linear * sum.alpha + sum.excess;
+        vec4 top = keyed(shown, shown, sum.alpha);
+        scene = half_grid(fma(scene, vec3(1.0 - top.a), top.rgb));
+    }
+    colour = vec4(encode_pq(scene), 1.0);
+}
+#else
 void main() {
     vec2 footprint = sdr_output && !pq_input ? pc.footprint : max(pc.footprint, vec2(1));
     vec2 centre = uv * pc.size;
@@ -183,4 +206,5 @@ void main() {
     if (over && !pq_input) shown = shown * alpha + sum.excess * per_weight;
     colour = keyed(!graded ? shown : sdr_output ? correct(linear) : correct_hdr(linear), shown, alpha);
 }
+#endif
 #endif

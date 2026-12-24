@@ -121,12 +121,23 @@ pub fn hdr_of(mode: i32) -> Option<bool> {
 }
 
 pub fn frame_start_of(index: i32) -> FrameStart {
-    FrameStart::ALL.get(index as usize).copied().unwrap_or_default()
+    match FrameStart::ALL.get(index as usize).copied().unwrap_or_default() {
+        FrameStart::AntiLag if pengvin_gpu::reflex_offered() => FrameStart::Reflex,
+        start => start,
+    }
 }
 
-/// The last Low Latency row: AMD Anti-Lag 2 only on a card that offers it.
-pub fn frame_start_last(anti_lag_offered: bool) -> i32 {
-    (if anti_lag_offered { FrameStart::AntiLag } else { FrameStart::GpuWait }) as i32
+/// Anti-Lag 2 and Reflex share the last row: no card offers both.
+pub fn frame_start_row(start: FrameStart) -> i32 {
+    match start {
+        FrameStart::Reflex => FrameStart::AntiLag as i32,
+        start => start as i32,
+    }
+}
+
+/// The last Low Latency row: AMD Anti-Lag 2 or NVIDIA Reflex only on a card that offers it.
+pub fn frame_start_last(offered: bool) -> i32 {
+    (if offered { FrameStart::AntiLag } else { FrameStart::GpuWait }) as i32
 }
 
 /// The size at `aspect` whose height is nearest `height`: a picked size kept across an aspect change.

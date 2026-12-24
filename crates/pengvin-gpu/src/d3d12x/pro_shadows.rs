@@ -45,6 +45,10 @@ pub struct Passes {
 
 static PASSES: OnceLock<Passes> = OnceLock::new();
 
+pub(super) fn shader_key() -> [u8; 6] {
+    PASSES.get().copied().map_or([0; 6], Passes::shader_key)
+}
+
 impl Passes {
     pub fn configure(self) {
         if self.local || self.sun || self.distant {

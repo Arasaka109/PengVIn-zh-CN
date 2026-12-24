@@ -473,10 +473,9 @@ INPUT_MAP_MENU_EXTRA_OPTION = Space
 INPUT_MAP_MENU_ACCEPT = LeftClick
 INPUT_MAP_POI = MiddleClick
 # Photo mode zooms on the secondary tabs: the scroll wheel there, written first so the prompt
-# shows the wheel (photo mode: the only menu with the move actions on; the wheel moves through
-# menus everywhere else, above). Z / X still do it.
-INPUT_GAME_MENU_TAB_LEFT_SECONDARY = WheelDown if INPUT_MOVE_LR, Z
-INPUT_GAME_MENU_TAB_RIGHT_SECONDARY = WheelUp if INPUT_MOVE_LR, X
+# shows the wheel. The strip club's HOLD is the same action and a wheel can't be held: Z / X there.
+INPUT_GAME_MENU_TAB_LEFT_SECONDARY = WheelDown if RICO_PHOTO_MODE, Z
+INPUT_GAME_MENU_TAB_RIGHT_SECONDARY = WheelUp if RICO_PHOTO_MODE, X
 INPUT_GAME_MENU_EXTRA_OPTION = Space
 INPUT_GAME_MENU_OPTION = F
 

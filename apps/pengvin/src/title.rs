@@ -517,12 +517,15 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
     }
     if settings.raw_reflections() {
         pengvin_gpu::external::raw::offer();
+        if settings.reconstructs_rays() {
+            pengvin_gpu::external::raw::expect_reconstruction();
+        }
         if settings.regenerates_raw_reflections() {
             pengvin_gpu::external::raw::allow_regeneration();
         }
     }
     if settings.sharpens_sun_shadows() && let Some(game) = exe.parent() {
-        pengvin_gpu::d3d12x::sun_rays::configure(game);
+        pengvin_gpu::d3d12x::sun_rays::configure(game, settings.reconstructs_rays());
     }
     let fsr4 = if xess && !shared {
         pengvin_hle::modules::fidelityfx::xess::ask(&settings.paths.xess(), &settings.paths.fsr4(), display.upscaler_quality)
@@ -544,6 +547,7 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
         } else {
             println!("ray tracing    the console's BVH, built by the title's XboxBvhBuilder.dll");
         }
+        crate::shared_memory::settle_limit();
     }
     let title = bind(exe, bytes, plan.services.mode).inspect_err(startup_error(StartupStep::TitleLoad))?;
     if !execute {
@@ -714,7 +718,7 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
     let report = display_report(applied_output, scaling, &settings.display);
     let output = (report.output[0], report.output[1]);
     let renderer = crate::frame_input::session(
-        pengvin_gpu::frame::DisplayState { listed_wide: applied.listed_wide, interval_ms: interval },
+        pengvin_gpu::frame::DisplayState { output: Some(output), listed_wide: applied.listed_wide, interval_ms: interval },
         scaling, display.upscaler, output,
     ).begin().context("a renderer is already active").inspect_err(startup_error(StartupStep::Renderer))?;
     let boot_render = scaling.reserve(output, plan.display.menu.is_some());
@@ -917,9 +921,11 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
         unsafe { map_types::install(base) }?;
         unsafe { mixer::install(base) };
         unsafe { mixer::chains::install(base) }?;
-        pengvin_game::scene_tables::install(base);
-        pengvin_gpu::um::arena::set_live(pengvin_game::scene_tables::live);
-        unsafe { skins::install(base) }?;
+        if pengvin_gpu::um::arena::offered() {
+            pengvin_game::scene_tables::install(base);
+            pengvin_gpu::um::arena::set_live(pengvin_game::scene_tables::live);
+            unsafe { skins::install(base) }?;
+        }
     }
     match gate_hooks {
         Some((hooks, gates, arena)) => {
@@ -1060,7 +1066,7 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
     } else {
         println!("slot2          full heap ({slot2_reason}, local_vram_mib={local_vram_mib:?})");
     }
-    if dev.marks {
+    if dev.marks || crate::benchmark::round::title::asked() {
         match hooks.and_then(|h| h.render_phases) {
             Some(phases) => {
                 let mapped = Mapped { base, size };

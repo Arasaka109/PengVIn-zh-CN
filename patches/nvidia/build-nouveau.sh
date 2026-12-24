@@ -5,7 +5,7 @@ src=$(realpath -e "${1:?linux source tree}")
 out=${2:?output .ko path}
 headers=$(realpath -e "${3:-/lib/modules/$(uname -r)/build}")
 here=$(realpath -e "$(dirname "$0")")
-patches=("$here/nouveau.patch")
+patches=("$here"/nouveau{,-pages,-queue,-copies,-clocks,-l2,-beside,-page-switch,-page-waits,-page-order,-page-faults,-page-refs,-preempt}.patch)
 case ${5:-} in
     ad103-hdmi)
         printf '%s\n' 'Experimental HDMI support. Hardware testing was limited to one RTX 4070 Ti SUPER and Philips UHDTV.' \
@@ -13,6 +13,7 @@ case ${5:-} in
         patches+=("$here/ad103-hdmi.patch")
         ;;
     gb206-r580) patches+=("$here/gb206-r580.patch") ;;
+    queued-moves) patches+=("$here/nouveau-moves.patch") ;;
     "") ;;
     *) printf 'unknown Nouveau profile: %s\n' "$5" >&2; exit 2 ;;
 esac
@@ -29,6 +30,11 @@ sed -i 's/^\(\t\.postclose = nouveau_drm_postclose,\)\( *\\\)\?$/&\n\t.show_fdin
     "$work/$module/nouveau_drm.c"
 grep -q '\.show_fdinfo = nouveau_show_fdinfo' "$work/$module/nouveau_drm.c" || {
     echo 'nouveau_drm.c has no nouveau_drm_postclose to put the fdinfo hook beside' >&2
+    exit 1
+}
+sed -i 's/dma_fence_wait(done_fence, true)/dma_fence_wait(done_fence, false)/' "$work/$module/nouveau_sched.c"
+grep -q 'dma_fence_wait(done_fence, false)' "$work/$module/nouveau_sched.c" || {
+    echo 'nouveau_sched.c has no wait for a synchronous bind that a signal cannot cut short' >&2
     exit 1
 }
 ln -s "$headers/$uapi/drm.h" "$work/$uapi/drm.h"

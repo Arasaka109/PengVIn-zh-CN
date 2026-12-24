@@ -20,16 +20,17 @@ pub fn collect_signal() -> c_int {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(usize)]
 pub enum Order {
-    Guarded = 0,
-    Dirty = 1,
-    Instructions = 2,
-    Watches = 3,
-    ModGuard = 4,
-    Title = 5,
-    Crash = 6,
+    Far = 0,
+    Guarded = 1,
+    Dirty = 2,
+    Instructions = 3,
+    Watches = 4,
+    ModGuard = 5,
+    Title = 6,
+    Crash = 7,
 }
 
-const PLACES: usize = 7;
+const PLACES: usize = 8;
 
 /// Runs in a synchronous signal handler: must be async-signal-safe, lock-free, and allocation-free.
 pub type Consumer = unsafe fn(sig: c_int, info: &siginfo_t, uc: &mut ucontext_t) -> bool;
@@ -125,6 +126,7 @@ thread_local! {
 }
 
 const PLACE_NAMES: [&str; PLACES] = [
+    "Far",
     "Guarded",
     "Dirty",
     "Instructions",
@@ -146,6 +148,10 @@ extern "C" fn on_signal(sig: c_int, info: *mut siginfo_t, uc: *mut c_void) {
         let (info, uc_ref) = (&*info, &mut *(uc as *mut ucontext_t));
         let running = RUNNING.with(Cell::get);
         if running != 0 {
+            if running != Order::Far as usize + 1 && offer_at(Order::Far as usize, sig, info, uc_ref) {
+                *libc::__errno_location() = errno;
+                return;
+            }
             // A fault inside a consumer: guarded regions take it; when `Instructions` writes
             // through `zero_lines` into a write-watched page, `Dirty` may open the page first
             // (`SIGSEGV` from `mprotect`, `SIGBUS` from the signalled userfaultfd).

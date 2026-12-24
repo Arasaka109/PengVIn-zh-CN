@@ -129,6 +129,7 @@ impl Um {
             offsets: vec![Some(phase)],
             whole: false,
             window: true,
+            homed: false,
         })
         .ok()?;
         let made = mem::window(store).and_then(|cpu| {
