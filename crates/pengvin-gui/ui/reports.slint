@@ -1,9 +1,9 @@
-import { Locale, Ink, Motion, Modal, Pressable, Glyph, Action, ActionKind, Card, Select, Toggle, TextArea, TextLink, IconButton, PageTitle, SectionTitle, BodyText, Caption, MonoText, Badge, Tone } from "kit.slint";
+import { Ink, Locale, Motion, Modal, Pressable, Glyph, Action, ActionKind, Card, Select, Toggle, TextArea, TextLink, IconButton, PageTitle, SectionTitle, BodyText, Caption, MonoText, Badge, Tone } from "kit.slint";
 import { ListView, ScrollView } from "kit.slint";
 import { Privacy, ReadFailure, DeliveryIssue, LocalFile, Record, DataRow, DataLine, Confirm, FileGlyph } from "privacy.slint";
 
 export struct ReportItem { id: string, title: string, when: string, status: string, tone: Tone, news: bool }
-export struct TeamMessage { text: string, when: string }
+export struct TeamMessage { text: string, when: string, when-time: string }
 export struct Note { text: string, waiting: bool }
 export struct Cover { x: float, y: float, w: float, h: float }
 export struct Offer { file: LocalFile, review: bool }
@@ -17,7 +17,9 @@ export global Reports {
     in-out property <string> expected;
     in property <int> text-limit: 4000;
     in property <[LocalFile]> attachments;
+    // How much the attachments hold, and the most they may.
     in property <string> attachments-size;
+    in property <string> attachments-limit;
     in property <[Offer]> suggestions;
     in property <[Record]> records;
     in property <LocalFile> trouble;
@@ -30,7 +32,9 @@ export global Reports {
     in property <ReportItem> open;
     in property <string> open-actual;
     in property <string> open-expected;
+    // English, with `open-file-count` in place of {count}.
     in property <string> open-files;
+    in property <int> open-file-count;
     in property <bool> open-context;
     in property <[Note]> open-notes;
     in property <int> open-step: -1;
@@ -51,7 +55,9 @@ export global Reports {
     in property <bool> review-busy;
     in property <bool> sheet-open;
     in property <string> sheet-title;
+    // English, with `sheet-time` in place of its placeholder, if it has one.
     in property <string> sheet-detail;
+    in property <string> sheet-time;
     in property <[DataRow]> sheet-rows;
     in property <[string]> sheet-lines;
     in property <string> sheet-accept;
@@ -62,6 +68,7 @@ export global Reports {
     in property <float> chart-worst-y;
     in property <string> chart-worst;
     in property <string> chart-top;
+    // The seconds of the chart before and after the marked moment.
     in property <string> chart-before;
     in property <string> chart-after;
     in property <string> offer-title;
@@ -107,7 +114,7 @@ component ReportRail inherits Pressable {
     in property <ReportItem> item;
     in property <bool> selected;
     height: Ink.row-height;
-    accessible-role: AccessibleRole.list-item; accessible-label: root.item.title; accessible-item-selected: root.selected;
+    accessible-role: AccessibleRole.list-item; accessible-label: Locale.t(root.item.title); accessible-item-selected: root.selected;
     activate => { Reports.select(root.item.id); }
     Rectangle {
         border-radius: Ink.control-radius; background: root.selected ? Ink.selected : transparent;
@@ -116,14 +123,14 @@ component ReportRail inherits Pressable {
             padding-left: Ink.space-3; padding-right: Ink.space-3; spacing: Ink.space-3;
             VerticalLayout {
                 alignment: center; spacing: 2px; horizontal-stretch: 1;
-                Text { text: root.item.title; color: Ink.text; font-size: Ink.body-size; font-weight: root.selected || root.item.news ? Ink.semibold : Ink.medium; overflow: elide; }
+                Text { text: Locale.t(root.item.title); color: Ink.text; font-size: Ink.body-size; font-weight: root.selected || root.item.news ? Ink.semibold : Ink.medium; overflow: elide; }
                 Text {
-                    text: root.item.status; font-size: Ink.caption-size; overflow: elide;
+                    text: Locale.t(root.item.status); font-size: Ink.caption-size; overflow: elide;
                     color: root.item.tone == Tone.warn ? Ink.warn-text : root.item.tone == Tone.ok ? Ink.ok : root.item.tone == Tone.accent ? Ink.link : Ink.muted;
                 }
             }
             if root.item.news: VerticalLayout { alignment: center; Rectangle { width: 8px; height: 8px; border-radius: 4px; background: Ink.accent; } }
-            if !root.item.news: Text { text: root.item.when; color: Ink.muted; font-size: Ink.caption-size; vertical-alignment: center; }
+            if !root.item.news: Text { text: Locale.t(root.item.when); color: Ink.muted; font-size: Ink.caption-size; vertical-alignment: center; }
         }
     }
 }
@@ -141,16 +148,17 @@ component AttachmentRow inherits Rectangle {
         FileGlyph { file: root.item; }
         VerticalLayout {
             alignment: center; spacing: 2px; horizontal-stretch: 1;
-            Text { text: root.offered ? root.item.kind : root.item.name; color: Ink.text; font-size: Ink.label-size; font-weight: Ink.medium; overflow: elide; }
+            Text { text: root.offered ? Locale.t(root.item.kind) : root.item.name; color: Ink.text; font-size: Ink.label-size; font-weight: Ink.medium; overflow: elide; }
             Text {
-                text: root.item.sensitive ? Locale.t("May hold personal data from memory") : root.offered ? root.item.when : root.item.kind;
+                text: root.item.sensitive ? Locale.t("May hold personal data from memory")
+                    : root.offered ? Locale.fill(Locale.t(root.item.when), "", root.item.when-time) : Locale.t(root.item.kind);
                 color: root.item.sensitive ? Ink.warn-text : Ink.muted; font-size: Ink.caption-size; overflow: elide;
             }
         }
         Text { text: root.item.size; color: Ink.muted; font-size: Ink.caption-size; vertical-alignment: center; }
-        if !root.offered: VerticalLayout { alignment: center; IconButton { icon: "save"; quiet: true; size: 36px; colour: Ink.muted; enabled: root.enabled; accessible-label: Locale.t("Save a copy of ") + root.item.name; activate => { Reports.save-copy(root.item.path); } } }
-        if !root.offered: VerticalLayout { alignment: center; IconButton { icon: "x"; quiet: true; size: 36px; colour: Ink.muted; enabled: root.enabled; accessible-label: Locale.t("Remove ") + root.item.name; activate => { Reports.remove(root.item.path); } } }
-        if root.offered: VerticalLayout { alignment: center; Action { label: root.review ? Locale.t("Review") : Locale.t("Attach"); target-height: Ink.compact-height; enabled: root.enabled; accessible-label: (root.review ? Locale.t("Review ") : Locale.t("Attach ")) + root.item.kind; activate => { root.add(); } } }
+        if !root.offered: VerticalLayout { alignment: center; IconButton { icon: "save"; quiet: true; size: 36px; colour: Ink.muted; enabled: root.enabled; accessible-label: Locale.fill(Locale.t("Save a copy of {file}"), "file", root.item.name); activate => { Reports.save-copy(root.item.path); } } }
+        if !root.offered: VerticalLayout { alignment: center; IconButton { icon: "x"; quiet: true; size: 36px; colour: Ink.muted; enabled: root.enabled; accessible-label: Locale.fill(Locale.t("Remove {file}"), "file", root.item.name); activate => { Reports.remove(root.item.path); } } }
+        if root.offered: VerticalLayout { alignment: center; Action { label: root.review ? Locale.t("Review") : Locale.t("Attach"); target-height: Ink.compact-height; enabled: root.enabled; accessible-label: Locale.fill(root.review ? Locale.t("Review {file}") : Locale.t("Attach {file}"), "file", Locale.t(root.item.kind)); activate => { root.add(); } } }
     }
 }
 
@@ -198,7 +206,7 @@ component ReportForm inherits VerticalLayout {
     in property <bool> free;
     property <bool> over: Reports.actual.character-count > Reports.text-limit || Reports.expected.character-count > Reports.text-limit;
     property <bool> short: root.height < 520px;
-    property <string> warning: Reports.problem != "" ? Reports.problem : root.over ? Locale.t("Each text holds up to ") + Reports.text-limit + Locale.t(" characters.") : "";
+    property <string> warning: Reports.problem != "" ? Reports.problem : root.over ? Locale.fill(Locale.t("Each text holds up to {count} characters."), "count", Reports.text-limit) : "";
     ScrollView {
         vertical-stretch: 1;
         content-width: self.visible-width;
@@ -223,7 +231,7 @@ component ReportForm inherits VerticalLayout {
             HorizontalLayout {
                 padding-top: Ink.space-2; spacing: Ink.space-3; height: Ink.compact-height + Ink.space-2;
                 Label { text: Locale.t("Attachments"); vertical-alignment: center; }
-                Text { text: Reports.attachments-size; color: Ink.muted; font-size: Ink.caption-size; vertical-alignment: center; horizontal-stretch: 1; }
+                Text { text: Reports.attachments-size == "" ? "" : Locale.fill(Locale.fill(Locale.t("{size} of {limit}"), "size", Reports.attachments-size), "limit", Reports.attachments-limit); color: Ink.muted; font-size: Ink.caption-size; vertical-alignment: center; horizontal-stretch: 1; }
                 Action { label: Locale.t("Add files…"); icon: "plus"; target-height: Ink.compact-height; enabled: !Reports.sending && !Reports.preparing; activate => { Reports.add-files(); } }
             }
             for item in Reports.attachments: AttachmentRow { item: item; enabled: !Reports.sending && !Reports.preparing; }
@@ -232,11 +240,11 @@ component ReportForm inherits VerticalLayout {
             if Reports.suggestions.length > 0 || Reports.records.length > 0: Caption { text: Locale.t("From your sessions"); }
             for offer in Reports.suggestions: AttachmentRow { item: offer.file; offered: true; review: offer.review; enabled: !Reports.sending && !Reports.preparing; add => { Reports.add-evidence(offer.file.path); } }
             for item in Reports.records: AttachmentRow {
-                item: { kind: item.title, when: item.when, size: item.size };
+                item: { kind: item.title, when: item.when, when-time: item.when-time, size: item.size };
                 offered: true; review: true; enabled: !Reports.sending && !Reports.preparing;
                 add => { Reports.add-record(item.id); }
             }
-            if Reports.hint != "": Caption { text: Reports.hint; }
+            if Reports.hint != "": Caption { text: Locale.t(Reports.hint); }
         }
     }
     Rectangle { height: 1px; background: Ink.line-soft; }
@@ -268,13 +276,13 @@ component ReportTrack inherits VerticalLayout {
                 spacing: Ink.space-3;
                 VerticalLayout {
                     spacing: 2px; horizontal-stretch: 1;
-                    SectionTitle { text: Reports.open.title; }
-                    Caption { text: Reports.open.when; }
+                    SectionTitle { text: Locale.t(Reports.open.title); }
+                    Caption { text: Locale.t(Reports.open.when); }
                 }
                 VerticalLayout { alignment: center; Badge { label: Reports.open.status; tone: Reports.open.tone; } }
             }
             if Reports.open-step >= 0: Steps { at: Reports.open-step; stuck: Reports.open-stuck; }
-            if Reports.open-note != "": Caption { text: Reports.open-note; }
+            if Reports.open-note != "": Caption { text: Locale.t(Reports.open-note); }
             if Reports.failure != "": DeliveryIssue {
                 message: Reports.failure;
                 can-retry: Reports.can-retry;
@@ -290,14 +298,14 @@ component ReportTrack inherits VerticalLayout {
                         HorizontalLayout {
                             spacing: Ink.space-2;
                             Caption { text: Locale.t("PengVIn team"); horizontal-stretch: 1; }
-                            Caption { text: message.when; }
+                            Caption { text: Locale.fill(Locale.t(message.when), "", message.when-time); }
                         }
                         BodyText { text: message.text; }
                     }
                     if Reports.open-pr > 0 || Reports.open-fixed-in != "": HorizontalLayout {
                         spacing: Ink.space-4; alignment: start;
-                        if Reports.open-fixed-in != "": Text { text: Locale.t("Fixed in build ") + Reports.open-fixed-in; color: Ink.ok; font-size: Ink.label-size; font-weight: Ink.medium; vertical-alignment: center; }
-                        if Reports.open-pr > 0: Text { text: Locale.t("Pull request #") + Reports.open-pr; color: Ink.muted; font-size: Ink.label-size; vertical-alignment: center; }
+                        if Reports.open-fixed-in != "": Text { text: Locale.fill(Locale.t("Fixed in build {build}"), "build", Reports.open-fixed-in); color: Ink.ok; font-size: Ink.label-size; font-weight: Ink.medium; vertical-alignment: center; }
+                        if Reports.open-pr > 0: Text { text: Locale.fill(Locale.t("Pull request #{number}"), "number", Reports.open-pr); color: Ink.muted; font-size: Ink.label-size; vertical-alignment: center; }
                     }
                 }
             }
@@ -329,7 +337,7 @@ component ReportTrack inherits VerticalLayout {
             }
             if Reports.open-files != "" || Reports.open-context: VerticalLayout {
                 spacing: Ink.space-1;
-                if Reports.open-files != "": Caption { text: Reports.open-files; }
+                if Reports.open-files != "": Caption { text: Locale.fill(Locale.t(Reports.open-files), "count", Reports.open-file-count); }
                 if Reports.open-context: Caption { text: Locale.t("System details included"); }
             }
             if Reports.open-notes.length > 0: VerticalLayout {
@@ -547,8 +555,8 @@ component FrameChart inherits VerticalLayout {
     }
     HorizontalLayout {
         height: 16px;
-        Text { text: Reports.chart-before; color: Ink.muted; font-size: Ink.caption-size; horizontal-stretch: 1; }
-        Text { text: Reports.chart-after; color: Ink.muted; font-size: Ink.caption-size; horizontal-alignment: right; }
+        Text { text: Locale.fill(Locale.t("{seconds} s before"), "seconds", Reports.chart-before); color: Ink.muted; font-size: Ink.caption-size; horizontal-stretch: 1; }
+        Text { text: Locale.fill(Locale.t("{seconds} s after"), "seconds", Reports.chart-after); color: Ink.muted; font-size: Ink.caption-size; horizontal-alignment: right; }
     }
 }
 
@@ -571,8 +579,9 @@ export component DataModal inherits Modal {
             padding: Ink.space-4; spacing: Ink.space-3;
             HorizontalLayout {
                 spacing: Ink.space-3; height: Ink.compact-height;
-                SectionTitle { text: Reports.sheet-title; vertical-alignment: center; }
-                Text { text: Reports.sheet-detail; color: Ink.muted; font-size: Ink.caption-size; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
+                SectionTitle { text: Locale.t(Reports.sheet-title); vertical-alignment: center; }
+                Text { text: Locale.fill(Locale.t(Reports.sheet-detail), "", Reports.sheet-time); color: Ink.muted;
+ font-size: Ink.caption-size; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
                 IconButton { icon: "x"; quiet: true; size: 36px; accessible-label: Locale.t("Close"); activate => { Reports.close-sheet(); } }
             }
             if Reports.chart-line != "": FrameChart {}

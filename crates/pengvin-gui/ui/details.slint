@@ -1,5 +1,5 @@
 // One benchmark export: the in-game figures, the measured frame times as a graph, system and settings.
-import { Locale, Ink, Action, ActionKind, Card, MonoText, PageTitle, SectionTitle, BodyText, Caption, TextLink, TextField } from "kit.slint";
+import { Ink, Locale, Action, ActionKind, Card, MonoText, PageTitle, SectionTitle, BodyText, Caption, TextLink, TextField } from "kit.slint";
 import { Replay, ReplayPanel } from "replay.slint";
 import { Segmented, ScrollView } from "kit.slint";
 
@@ -16,7 +16,7 @@ export component StatTile inherits Card {
     preferred-width: 0px; min-width: 0px;
     VerticalLayout {
         padding-left: Ink.space-5; padding-right: Ink.space-4; spacing: Ink.space-1; alignment: center;
-        Caption { text: root.stat.label; overflow: elide; wrap: no-wrap; }
+        Caption { text: Locale.t(root.stat.label); overflow: elide; wrap: no-wrap; }
         Text { text: root.stat.value; color: root.stat.hero ? Ink.accent : Ink.text; font-size: Ink.page-title-size; font-weight: Ink.bold; overflow: elide; }
     }
 }
@@ -40,7 +40,7 @@ export component FrametimeGraph inherits Card {
             SectionTitle { text: Locale.t("Frame time"); vertical-alignment: center; }
             Caption { text: Locale.t("Mean and P5–P95"); vertical-alignment: center; }
             Rectangle { horizontal-stretch: 1; }
-            Caption { text: root.note; vertical-alignment: center; overflow: elide; wrap: no-wrap; }
+            Caption { text: Locale.t(root.note); vertical-alignment: center; overflow: elide; wrap: no-wrap; }
             if root.interactive: Action { label: Locale.t("Jump to peak"); kind: ActionKind.quiet; target-height: 32px; horizontal-padding: Ink.space-2; activate => { root.peak(); } }
         }
         chart := Rectangle {
@@ -68,7 +68,7 @@ export component FrametimeGraph inherits Card {
                 if root.trigger >= 0: Rectangle { x: clamp(plot.width * root.trigger - 1px, 0px, plot.width - 2px); width: 2px; height: parent.height; background: Ink.text; }
             }
             MonoText { x: 0; y: 0; width: root.axis - Ink.space-3; text: root.max-label; color: Ink.muted; horizontal-alignment: right; }
-            MonoText { x: 0; y: chart.height - self.preferred-height; width: root.axis - Ink.space-3; text: Locale.t("0 ms"); color: Ink.muted; horizontal-alignment: right; }
+            MonoText { x: 0; y: chart.height - self.preferred-height; width: root.axis - Ink.space-3; text: "0 ms"; color: Ink.muted; horizontal-alignment: right; }
         }
         Rectangle { height: 1px; background: Ink.line-soft; }
         peaks := Rectangle {
@@ -105,8 +105,8 @@ export component FactsCard inherits Card {
             height: Ink.control-height;
             HorizontalLayout {
                 spacing: Ink.space-3;
-                Caption { text: fact.label; width: 40%; vertical-alignment: center; wrap: no-wrap; overflow: elide; }
-                Text { text: fact.value; color: Ink.text; font-size: Ink.label-size; horizontal-alignment: right; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
+                Caption { text: Locale.t(fact.label); width: 40%; vertical-alignment: center; wrap: no-wrap; overflow: elide; }
+                Text { text: Locale.t(fact.value); color: Ink.text; font-size: Ink.label-size; horizontal-alignment: right; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
             }
             if i < root.facts.length - 1: Rectangle { y: parent.height - 1px; height: 1px; background: Ink.line-soft; }
         }
@@ -171,7 +171,7 @@ export component BenchmarkDetailsPage inherits Rectangle {
                         spacing: Ink.space-1; alignment: center; horizontal-stretch: 1;
                         HorizontalLayout {
                             spacing: Ink.space-3; alignment: start;
-                            PageTitle { text: root.id == "" && Replay.available ? Locale.t("Frame replay") : root.scenes.length > 0 ? Locale.t("Rush hour") : Locale.t("Benchmark run"); vertical-alignment: center; }
+                            PageTitle { text: root.id == "" && Replay.available ? Locale.t("Frame replay") : root.scenes.length > 0 ? "Rush hour" : Locale.t("Benchmark run"); vertical-alignment: center; }
                             if Replay.available && root.id != "": Segmented {
                                 width: 278px; label: Locale.t("Run details"); model: [Locale.t("Performance"), Locale.t("Frame replay")]; current: Replay.shown ? 1 : 0;
                                 picked(index) => { Replay.shown = index == 1; }
