@@ -478,6 +478,13 @@ fn scripted(walk: &Walked) -> bool {
         || title.is_some_and(|at| walk.frames[at..].iter().any(foreign))
 }
 
+fn awaits_sender(walk: &Walked) -> bool {
+    walk.frames.iter().any(|placed| {
+        placed.frame.origin == Origin::Pengvin
+            && placed.frame.function.contains("sender::hand_and_wait")
+    })
+}
+
 fn selected(
     snapshot: &Snapshot,
     modules: &Modules,
@@ -508,9 +515,10 @@ fn selected(
                 let thread = &snapshot.threads[i];
                 (thread.registers.is_none(), activity(thread))
             });
+        let sending = ahead.iter().flatten().any(awaits_sender);
         let (service, compiling, working) = match hang {
             Some(Hang::Gpu) => (1, 2, 3),
-            Some(Hang::Cpu) if found.polls => (1, 2, 3),
+            Some(Hang::Cpu) if found.polls || sending => (1, 2, 3),
             Some(Hang::Cpu) => (6, 1, 2),
             None => (6, 5, 1),
         };

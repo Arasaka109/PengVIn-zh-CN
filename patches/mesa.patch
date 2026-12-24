@@ -11163,7 +11163,7 @@ index 0000000..3280c64
 +
 +#endif
 diff --git a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c
-index ea78270..56ddfa7 100644
+index ea78270..3613ef6 100644
 --- a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c
 +++ b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c
 @@ -9,11 +9,13 @@
@@ -11225,20 +11225,38 @@ index ea78270..56ddfa7 100644
  
        simple_mtx_lock(&ws->vm_ioctl_lock);
  
-@@ -137,215 +150,2887 @@ radv_amdgpu_log_va_op(struct radv_amdgpu_winsys *ws, struct radv_amdgpu_winsys_b
+@@ -80,6 +93,19 @@ radv_amdgpu_bo_va_op(struct radv_amdgpu_winsys *ws, uint32_t bo_handle, uint64_t
+    return r;
+ }
+ 
++static bool
++radv_amdgpu_carve_out_has_room(const struct radv_amdgpu_winsys *ws, uint64_t size)
++{
++   const uint64_t carve_out = (uint64_t)ws->info.vram_size_kb * 1024;
++   if (ws->info.has_dedicated_vram || carve_out >= 1ull << 30)
++      return true;
++
++   uint64_t used = 0;
++   if (ac_drm_query_info(ws->dev, AMDGPU_INFO_VRAM_USAGE, sizeof(used), &used))
++      return true;
++   return used + size + MIN2(256ull << 20, carve_out / 2) <= carve_out;
++}
++
+ static uint64_t
+ radv_amdgpu_canonicalize_va(uint64_t va)
+ {
+@@ -137,215 +163,2889 @@ radv_amdgpu_log_va_op(struct radv_amdgpu_winsys *ws, struct radv_amdgpu_winsys_b
  static uint64_t
  radv_amdgpu_virtual_bo_get_low_addr(struct radv_amdgpu_winsys *ws, struct radv_amdgpu_winsys_bo *bo)
  {
+-   return bo->base.va & ~(1ull << ws->info.address_prt_wa_control_bit);
 +   /* The zero-backed alias a scalar load reads (ac_nir_fixup_smem_loads_null_prt): the address with the
 +    * control bit cleared for upstream's high buffers, set for a low fixed place (#755 D11). */
 +   if (bo->alias_above)
 +      return bo->base.va | (1ull << ws->info.address_prt_wa_control_bit);
-    return bo->base.va & ~(1ull << ws->info.address_prt_wa_control_bit);
- }
- 
--static int
--radv_amdgpu_virtual_bo_bind_low_null_prt(struct radv_amdgpu_winsys *ws, struct radv_amdgpu_winsys_bo *bo,
--                                         uint64_t bo_offset, uint64_t bo_size, uint32_t ops)
++   return bo->base.va & ~(1ull << ws->info.address_prt_wa_control_bit);
++}
++
 +static int
 +radv_amdgpu_virtual_bo_bind_low_null_prt(struct radv_amdgpu_winsys *ws, struct radv_amdgpu_winsys_bo *bo,
 +                                         uint64_t bo_offset, uint64_t bo_size, uint32_t ops)
@@ -13076,6 +13094,7 @@ index ea78270..56ddfa7 100644
 +   union drm_amdgpu_gem_create create = {0};
 +   union drm_amdgpu_gem_mmap map = {0};
 +
++   card = card && radv_amdgpu_carve_out_has_room(ws, bytes);
 +   create.in.bo_size = bytes;
 +   create.in.alignment = bytes == grain ? MIN2(grain, 2ull << 20) : 4096;
 +   create.in.domains = card ? AMDGPU_GEM_DOMAIN_VRAM | AMDGPU_GEM_DOMAIN_GTT : AMDGPU_GEM_DOMAIN_GTT;
@@ -13305,6 +13324,7 @@ index ea78270..56ddfa7 100644
 +   }
 +   const uint32_t first = offset >> pool->um_grain;
 +   const uint32_t last = (offset + size - 1) >> pool->um_grain;
++   card = card && radv_amdgpu_carve_out_has_room(ws, size);
 +   for (uint32_t page = first; page <= last;) {
 +      uint32_t n = 0;
 +      while (page <= last && n < ARRAY_SIZE(handles)) {
@@ -13628,9 +13648,7 @@ index ea78270..56ddfa7 100644
 + * every address first (radv_amdgpu_um_bo_gone). */
 +static VkResult
 +radv_amdgpu_um_pages_free(struct radeon_winsys *_ws, uint64_t window, uint32_t *bound_page)
- {
--   const uint64_t low_va = radv_amdgpu_virtual_bo_get_low_addr(ws, bo);
--   uint64_t offset = 0;
++{
 +   struct radv_amdgpu_winsys *ws = radv_amdgpu_winsys(_ws);
 +   struct radv_amdgpu_um *um = ws->um;
 +
@@ -13660,12 +13678,18 @@ index ea78270..56ddfa7 100644
 +   u_rwlock_wrunlock(&um->va_rwlock);
 +   radv_amdgpu_um_pool_free(ws, pool);
 +   return VK_SUCCESS;
-+}
+ }
  
--   assert(util_is_aligned(bo_offset, 4096) && util_is_aligned(bo_size, 4096));
+-static int
+-radv_amdgpu_virtual_bo_bind_low_null_prt(struct radv_amdgpu_winsys *ws, struct radv_amdgpu_winsys_bo *bo,
+-                                         uint64_t bo_offset, uint64_t bo_size, uint32_t ops)
 +static VkResult
 +radv_amdgpu_winsys_bo_alias_unmap(struct radeon_winsys *_ws, void *addr, uint64_t size, uint32_t prot)
-+{
+ {
+-   const uint64_t low_va = radv_amdgpu_virtual_bo_get_low_addr(ws, bo);
+-   uint64_t offset = 0;
+-
+-   assert(util_is_aligned(bo_offset, 4096) && util_is_aligned(bo_size, 4096));
 +   struct radv_amdgpu_winsys *ws = radv_amdgpu_winsys(_ws);
 +   struct radv_amdgpu_um *um = ws->um;
 +   const uint64_t start = (uintptr_t)addr;
@@ -14263,7 +14287,7 @@ index ea78270..56ddfa7 100644
  }
  
  static void
-@@ -355,12 +3040,21 @@ radv_amdgpu_winsys_virtual_bo_destroy(struct radeon_winsys *_ws, struct radeon_w
+@@ -355,12 +3055,21 @@ radv_amdgpu_winsys_virtual_bo_destroy(struct radeon_winsys *_ws, struct radeon_w
     struct radv_amdgpu_winsys_bo *bo = radv_amdgpu_winsys_bo(_bo);
     int r;
  
@@ -14285,7 +14309,7 @@ index ea78270..56ddfa7 100644
     FREE(bo);
  }
  
-@@ -370,6 +3064,12 @@ radv_amdgpu_winsys_bo_destroy(struct radeon_winsys *_ws, struct radeon_winsys_bo
+@@ -370,6 +3079,12 @@ radv_amdgpu_winsys_bo_destroy(struct radeon_winsys *_ws, struct radeon_winsys_bo
     struct radv_amdgpu_winsys *ws = radv_amdgpu_winsys(_ws);
     struct radv_amdgpu_winsys_bo *bo = radv_amdgpu_winsys_bo(_bo);
  
@@ -14298,7 +14322,7 @@ index ea78270..56ddfa7 100644
     radv_amdgpu_log_bo(ws, bo, true);
  
     if (bo->base.is_virtual) {
-@@ -377,6 +3077,11 @@ radv_amdgpu_winsys_bo_destroy(struct radeon_winsys *_ws, struct radeon_winsys_bo
+@@ -377,6 +3092,11 @@ radv_amdgpu_winsys_bo_destroy(struct radeon_winsys *_ws, struct radeon_winsys_bo
        return;
     }
  
@@ -14310,7 +14334,7 @@ index ea78270..56ddfa7 100644
     if (bo->cpu_map)
        munmap(bo->cpu_map, bo->base.size);
  
-@@ -392,6 +3097,7 @@ radv_amdgpu_winsys_bo_destroy(struct radeon_winsys *_ws, struct radeon_winsys_bo
+@@ -392,6 +3112,7 @@ radv_amdgpu_winsys_bo_destroy(struct radeon_winsys *_ws, struct radeon_winsys_bo
     }
  
     radv_amdgpu_bo_va_op(ws, bo->bo_handle, 0, va_size, bo->base.va, 0, 0, AMDGPU_VA_OP_UNMAP);
@@ -14318,7 +14342,7 @@ index ea78270..56ddfa7 100644
     ac_drm_bo_free(ws->dev, bo->bo);
  
     if (bo->base.initial_domain & RADEON_DOMAIN_VRAM) {
-@@ -405,6 +3111,9 @@ radv_amdgpu_winsys_bo_destroy(struct radeon_winsys *_ws, struct radeon_winsys_bo
+@@ -405,6 +3126,9 @@ radv_amdgpu_winsys_bo_destroy(struct radeon_winsys *_ws, struct radeon_winsys_bo
     if (bo->base.initial_domain & RADEON_DOMAIN_GTT)
        p_atomic_add(&ws->alloc_tracker->allocated_gtt, -align64(bo->base.size, ws->info.gart_page_size));
  
@@ -14328,7 +14352,7 @@ index ea78270..56ddfa7 100644
     ac_drm_va_range_free(bo->va_handle);
     FREE(bo);
  }
-@@ -433,6 +3142,7 @@ radv_amdgpu_init_null_prt_bo(struct radv_amdgpu_winsys *ws)
+@@ -433,6 +3157,7 @@ radv_amdgpu_init_null_prt_bo(struct radv_amdgpu_winsys *ws)
           return result;
        }
  
@@ -14336,7 +14360,7 @@ index ea78270..56ddfa7 100644
        p_atomic_set(&ws->null_prt_bug.bo, bo);
     }
     simple_mtx_unlock(&ws->null_prt_bug.lock);
-@@ -470,19 +3180,48 @@ radv_amdgpu_winsys_virtual_bo_create(struct radeon_winsys *_ws, uint64_t size, u
+@@ -470,19 +3195,48 @@ radv_amdgpu_winsys_virtual_bo_create(struct radeon_winsys *_ws, uint64_t size, u
     if (flags & RADEON_FLAG_EMULATE_SPARSE_RESIDENCY)
        replay_address &= ~(1ull << ws->info.address_prt_wa_control_bit);
  
@@ -14391,7 +14415,7 @@ index ea78270..56ddfa7 100644
     bo->va_handle = va_handle;
     bo->emulate_sparse_residency = !!(flags & RADEON_FLAG_EMULATE_SPARSE_RESIDENCY);
     bo->base.is_virtual = true;
-@@ -494,7 +3233,31 @@ radv_amdgpu_winsys_virtual_bo_create(struct radeon_winsys *_ws, uint64_t size, u
+@@ -494,7 +3248,31 @@ radv_amdgpu_winsys_virtual_bo_create(struct radeon_winsys *_ws, uint64_t size, u
           goto error_ranges_alloc;
        }
  
@@ -14424,7 +14448,7 @@ index ea78270..56ddfa7 100644
     }
  
     /* Reserve a PRT VA region. */
-@@ -511,6 +3274,10 @@ radv_amdgpu_winsys_virtual_bo_create(struct radeon_winsys *_ws, uint64_t size, u
+@@ -511,6 +3289,10 @@ radv_amdgpu_winsys_virtual_bo_create(struct radeon_winsys *_ws, uint64_t size, u
     return VK_SUCCESS;
  
  error_ranges_alloc:
@@ -14435,7 +14459,17 @@ index ea78270..56ddfa7 100644
     ac_drm_va_range_free(va_handle);
  
  error_va_alloc:
-@@ -609,7 +3376,7 @@ radv_amdgpu_winsys_bo_create(struct radeon_winsys *_ws, uint64_t size, unsigned
+@@ -589,6 +3371,9 @@ radv_amdgpu_winsys_bo_create(struct radeon_winsys *_ws, uint64_t size, unsigned
+        */
+       if (!(ws->perftest & RADV_PERFTEST_NO_GTT_SPILL))
+          request.preferred_heap |= AMDGPU_GEM_DOMAIN_GTT;
++
++      if ((flags & RADEON_FLAG_NO_INTERPROCESS_SHARING) && !radv_amdgpu_carve_out_has_room(ws, size))
++         request.preferred_heap = AMDGPU_GEM_DOMAIN_GTT;
+    }
+ 
+    if (initial_domain & RADEON_DOMAIN_GTT)
+@@ -609,7 +3394,7 @@ radv_amdgpu_winsys_bo_create(struct radeon_winsys *_ws, uint64_t size, unsigned
     if (!(flags & RADEON_FLAG_IMPLICIT_SYNC))
        request.flags |= AMDGPU_GEM_CREATE_EXPLICIT_SYNC;
     if ((initial_domain & RADEON_DOMAIN_VRAM_GTT) && (flags & RADEON_FLAG_NO_INTERPROCESS_SHARING) &&
@@ -14444,7 +14478,7 @@ index ea78270..56ddfa7 100644
        bo->base.is_local = true;
        request.flags |= AMDGPU_GEM_CREATE_VM_ALWAYS_VALID;
     }
-@@ -691,10 +3458,23 @@ radv_amdgpu_winsys_bo_create(struct radeon_winsys *_ws, uint64_t size, unsigned
+@@ -691,10 +3476,23 @@ radv_amdgpu_winsys_bo_create(struct radeon_winsys *_ws, uint64_t size, unsigned
     if (initial_domain & RADEON_DOMAIN_GTT)
        p_atomic_add(&ws->alloc_tracker->allocated_gtt, align64(bo->base.size, ws->info.gart_page_size));
  
@@ -14468,7 +14502,7 @@ index ea78270..56ddfa7 100644
     *out_bo = (struct radeon_winsys_bo *)bo;
     return VK_SUCCESS;
  error_va_map:
-@@ -815,6 +3595,11 @@ radv_amdgpu_winsys_bo_from_ptr(struct radeon_winsys *_ws, void *pointer, uint64_
+@@ -815,6 +3613,11 @@ radv_amdgpu_winsys_bo_from_ptr(struct radeon_winsys *_ws, void *pointer, uint64_
      */
     *out_bo = NULL;
  
@@ -14480,7 +14514,7 @@ index ea78270..56ddfa7 100644
     bo = CALLOC_STRUCT(radv_amdgpu_winsys_bo);
     if (!bo)
        return VK_ERROR_OUT_OF_HOST_MEMORY;
-@@ -859,6 +3644,12 @@ radv_amdgpu_winsys_bo_from_ptr(struct radeon_winsys *_ws, void *pointer, uint64_
+@@ -859,6 +3662,12 @@ radv_amdgpu_winsys_bo_from_ptr(struct radeon_winsys *_ws, void *pointer, uint64_
  
     p_atomic_add(&ws->alloc_tracker->allocated_gtt, align64(bo->base.size, ws->info.gart_page_size));
  
@@ -14493,7 +14527,7 @@ index ea78270..56ddfa7 100644
     if (ws->debug_all_bos)
        radv_amdgpu_global_bo_list_add(ws, bo);
     radv_amdgpu_log_bo(ws, bo, false);
-@@ -962,6 +3753,12 @@ radv_amdgpu_winsys_bo_from_fd(struct radeon_winsys *_ws, int fd, unsigned priori
+@@ -962,6 +3771,12 @@ radv_amdgpu_winsys_bo_from_fd(struct radeon_winsys *_ws, int fd, unsigned priori
     if (bo->base.initial_domain & RADEON_DOMAIN_GTT)
        p_atomic_add(&ws->alloc_tracker->allocated_gtt, align64(bo->base.size, ws->info.gart_page_size));
  
@@ -14506,7 +14540,7 @@ index ea78270..56ddfa7 100644
     if (ws->debug_all_bos)
        radv_amdgpu_global_bo_list_add(ws, bo);
     radv_amdgpu_log_bo(ws, bo, false);
-@@ -1212,7 +4009,7 @@ radv_amdgpu_winsys_bo_make_resident(struct radeon_winsys *_ws, struct radeon_win
+@@ -1212,7 +4027,7 @@ radv_amdgpu_winsys_bo_make_resident(struct radeon_winsys *_ws, struct radeon_win
     /* Do not add the BO to the global list if it's a local BO because the
      * kernel maintains a list for us.
      */
@@ -14515,7 +14549,7 @@ index ea78270..56ddfa7 100644
        return VK_SUCCESS;
  
     /* Do not add the BO twice to the global list if the allbos debug
-@@ -1324,6 +4121,15 @@ radv_amdgpu_bo_init_functions(struct radv_amdgpu_winsys *ws)
+@@ -1324,6 +4139,15 @@ radv_amdgpu_bo_init_functions(struct radv_amdgpu_winsys *ws)
     ws->base.buffer_virtual_bind = radv_amdgpu_winsys_bo_virtual_bind;
     ws->base.buffer_get_flags_from_fd = radv_amdgpu_bo_get_flags_from_fd;
     ws->base.buffer_make_resident = radv_amdgpu_winsys_bo_make_resident;
