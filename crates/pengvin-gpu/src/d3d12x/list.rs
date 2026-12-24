@@ -1377,14 +1377,10 @@ fn fast_lighting_vrs_rate(
     }
     match vrs_mode {
         pipeline::VrsMode::FullRes => [1, 1],
-        pipeline::VrsMode::Coarse2x2 => {
-            if targets.count > 0 { [2, 2] } else { [1, 1] }
-        }
         pipeline::VrsMode::Auto => {
-            // Apply 2x2 hardware VRS to rgba16f forward transparency, local/volumetric light,
-            // particle, subsurface, and terrain-glint deferred passes (1 or 2 color targets with
-            // an active depth buffer), while keeping depth edges, 6-MRT G-buffer geometry, and
-            // standard/skin deferred PBR resolve (`FullRes`) at 1x1.
+            // Apply 2x2 hardware VRS to rgba16f forward transparency, local/volumetric light, particle and
+            // subsurface passes (1 or 2 color targets with an active depth buffer), while keeping depth
+            // edges, G-buffer geometry and deferred resolves (`FullRes`) at 1x1.
             if targets.depth != 0
                 && matches!(targets.count, 1 | 2)
                 && targets.colors[0] == VK_FORMAT_R16G16B16A16_SFLOAT
@@ -1636,7 +1632,6 @@ pub(crate) struct CommandList {
     depth_bias: Option<(f32, f32, f32)>,
     shading_rate: [u32; 2],
     /// Monotonic frame index snapshotted at list reset for atomic `fast_lighting` cadence decisions.
-    fast_lighting_frame: u64,
 
     #[cfg(feature = "frame-work")]
     work: Option<Box<work::List>>,
@@ -2130,7 +2125,6 @@ impl CommandList {
         self.depth_bounds_max = 1.0;
         self.depth_bias = None;
         self.shading_rate = [1, 1];
-        self.fast_lighting_frame = crate::pacing::recording_frame().unwrap_or_else(backend::presents_completed);
         self.restart = None;
     }
 
@@ -3847,17 +3841,6 @@ impl CommandList {
         if self.shadows_traced && pso.regeneration != Some(crate::external::rr::Role::Shadows) {
             self.finish_shadows();
         }
-        if pso.fast_lighting_cadence.skips(
-            crate::settings::settings().fast_lighting,
-            self.fast_lighting_frame,
-        ) {
-            static LOGGED: std::sync::Once = std::sync::Once::new();
-            LOGGED.call_once(|| {
-                tracing::info!("fast_lighting: staggered temporal lighting/volumetric amortization active");
-            });
-            self.compute.pso = Some(pso);
-            return;
-        }
         let queued = match call {
             DrawCall::Dispatch(groups) if groups.into_iter().all(|n| (1..=65535).contains(&n)) => {
                 self.queue_joined(&pso, groups, threads) || self.queue_grid(&pso, groups, threads)
@@ -4679,7 +4662,6 @@ impl CommandList {
             depth_bounds_max: 1.0,
             depth_bias: None,
             shading_rate: [1, 1],
-            fast_lighting_frame: 0,
             #[cfg(feature = "frame-work")]
             work: None,
             #[cfg(feature = "frame-work")]

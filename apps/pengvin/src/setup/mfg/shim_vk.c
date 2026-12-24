@@ -11,10 +11,11 @@
 // each pixel's point is at t = 1/2, follows its flows to time t, and tilts the blend weights toward the
 // nearer frame (variants_vk.h, build_variants_vk.py, make_pass190_spv.py).
 // AMD's VK backend loads its device functions through the vkGetDeviceProcAddr of the backend
-// description; the shim hands it its own, which wraps vkCreateShaderModule, vkCreateComputePipelines,
-// vkCmdBindPipeline and vkCmdDispatch. The variants are re-dispatched right after the provider's own
-// pass190 dispatch, with its descriptor sets and push constants still bound (same pipeline layout).
-// pass190 writes outputs[0]; each extra frame is made there and copied to its output.
+// description; the shim hands it its own, which wraps vkCreateShaderModule, vkDestroyShaderModule,
+// vkCreateComputePipelines, vkDestroyPipeline, vkCmdBindPipeline and vkCmdDispatch. The variants are
+// re-dispatched right after the provider's own pass190 dispatch, with its descriptor sets and push
+// constants still bound (same pipeline layout). pass190 writes outputs[0]; each extra frame is made there
+// and copied to its output.
 //
 // The host loads the real DLL itself and binds it with ffxMfgBind: PengVIn's PE loader answers few
 // kernel32 calls, so this DLL has no CRT and imports only OutputDebugStringA and GetCurrentThreadId.
@@ -100,6 +101,7 @@ static PFN_vkCmdDispatch o_Disp;
 static PFN_vkCmdPipelineBarrier o_Barrier;
 static PFN_vkCmdCopyImage o_Copy;
 static PFN_vkDestroyShaderModule o_DSM;
+static PFN_vkDestroyPipeline o_DP;
 
 static int built(int lean, int q)
 {
@@ -148,6 +150,34 @@ static VkResult VKAPI_CALL h_CSM(VkDevice d, const VkShaderModuleCreateInfo* ci,
         unlock(&g_mx);
     }
     return r;
+}
+
+static void VKAPI_CALL h_DSM(VkDevice d, VkShaderModule m, const VkAllocationCallbacks* a)
+{
+    lock(&g_mx);
+    for (int i = 0; i < SLOTS; i++)
+        if (m && g_modules[i].module == m) g_modules[i].module = VK_NULL_HANDLE;
+    unlock(&g_mx);
+    o_DSM(d, m, a);
+}
+
+static void VKAPI_CALL h_DP(VkDevice d, VkPipeline p, const VkAllocationCallbacks* a)
+{
+    VkPipeline variants[VARIANTS];
+    unsigned n = 0;
+    lock(&g_mx);
+    for (int i = 0; i < SLOTS; i++) {
+        if (!p || g_pass190[i].amd != p)
+            continue;
+        for (unsigned v = 0; v < VARIANTS; v++)
+            if (g_pass190[i].variant[v] && n < VARIANTS) variants[n++] = g_pass190[i].variant[v];
+        g_pass190[i].amd = VK_NULL_HANDLE;
+        break;
+    }
+    unlock(&g_mx);
+    while (n)
+        o_DP(d, variants[--n], 0);
+    o_DP(d, p, a);
 }
 
 static VkResult VKAPI_CALL h_CCP(VkDevice d, VkPipelineCache c, uint32_t n, const VkComputePipelineCreateInfo* ci,
@@ -344,6 +374,8 @@ static PFN_vkVoidFunction VKAPI_CALL h_gdpa(VkDevice d, const char* name)
         return f;
     if (streq(name, "vkCreateShaderModule")) return o_CSM = (PFN_vkCreateShaderModule)f, (PFN_vkVoidFunction)h_CSM;
     if (streq(name, "vkCreateComputePipelines")) return o_CCP = (PFN_vkCreateComputePipelines)f, (PFN_vkVoidFunction)h_CCP;
+    if (streq(name, "vkDestroyShaderModule")) return o_DSM = (PFN_vkDestroyShaderModule)f, (PFN_vkVoidFunction)h_DSM;
+    if (streq(name, "vkDestroyPipeline")) return o_DP = (PFN_vkDestroyPipeline)f, (PFN_vkVoidFunction)h_DP;
     if (streq(name, "vkCmdBindPipeline")) return o_Bind = (PFN_vkCmdBindPipeline)f, (PFN_vkVoidFunction)h_Bind;
     if (streq(name, "vkCmdDispatch")) return o_Disp = (PFN_vkCmdDispatch)f, (PFN_vkVoidFunction)h_Disp;
     return f;
@@ -351,7 +383,7 @@ static PFN_vkVoidFunction VKAPI_CALL h_gdpa(VkDevice d, const char* name)
 
 static int hooks_ready(void)
 {
-    return o_CSM && o_CCP && o_Bind && o_Disp && o_Barrier && o_Copy && o_DSM;
+    return o_CSM && o_CCP && o_Bind && o_Disp && o_Barrier && o_Copy && o_DSM && o_DP;
 }
 
 // ------------------------------------------------------------------------------------------- exports
@@ -369,6 +401,7 @@ EXPORT uint32_t ffxCreateContext(void** ctx, Header* desc, const void* mem)
             o_Barrier = (PFN_vkCmdPipelineBarrier)o_gdpa(g_dev, "vkCmdPipelineBarrier");
             o_Copy = (PFN_vkCmdCopyImage)o_gdpa(g_dev, "vkCmdCopyImage");
             o_DSM = (PFN_vkDestroyShaderModule)o_gdpa(g_dev, "vkDestroyShaderModule");
+            o_DP = (PFN_vkDestroyPipeline)o_gdpa(g_dev, "vkDestroyPipeline");
             be->gdpa = h_gdpa;
         }
     }

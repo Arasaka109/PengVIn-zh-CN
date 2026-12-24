@@ -797,13 +797,6 @@ pub fn simulation_frame() -> Option<u64> {
     (frame != u64::MAX).then_some(frame)
 }
 
-static RECORDING: AtomicU64 = AtomicU64::new(u64::MAX);
-
-/// The monotonic title frame currently recording commands, updated only at `RECORDING_START`.
-pub fn recording_frame() -> Option<u64> {
-    let frame = RECORDING.load(Ordering::Acquire);
-    (frame != u64::MAX).then_some(frame)
-}
 
 static DRAWING_SINCE: AtomicU64 = AtomicU64::new(0);
 static DREW_FROM: AtomicU64 = AtomicU64::new(0);
@@ -865,7 +858,6 @@ pub fn frame_trace_mark(frame: u64, phase: u8) -> bool {
         }
         PACE_WAIT => SIMULATION.store(u64::MAX, Ordering::Relaxed),
         RECORDING_START => {
-            RECORDING.store(frame, Ordering::Release);
             drawing_began(crate::frame::monotonic_ns());
             crate::frame_cost::recording_began();
         }

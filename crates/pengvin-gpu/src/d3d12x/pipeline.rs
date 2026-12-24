@@ -722,33 +722,10 @@ pub(super) fn release_epoch() -> u64 {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum FastLightingCadence {
-    #[default]
-    Every,
-    Mod3(u8),
-    Mod2(u8),
-}
-
-impl FastLightingCadence {
-    #[inline]
-    pub(crate) fn skips(self, fast_lighting: bool, frame: u64) -> bool {
-        if !fast_lighting || frame <= 60 {
-            return false;
-        }
-        match self {
-            Self::Every => false,
-            Self::Mod3(slot) => frame % 3 != u64::from(slot),
-            Self::Mod2(slot) => frame % 2 != u64::from(slot),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum VrsMode {
     #[default]
     Auto,
     FullRes,
-    Coarse2x2,
 }
 
 #[repr(C)]
@@ -761,7 +738,6 @@ pub(crate) struct PipelineState {
     pub wave32: bool,
     pub depth_bounds: bool,
     pub vrs_mode: VrsMode,
-    pub fast_lighting_cadence: FastLightingCadence,
     pub regeneration: Option<crate::external::rr::Role>,
     derived_parts: Option<u8>,
     depth_flags: u8,
@@ -1218,7 +1194,6 @@ impl PipelineState {
             wave32: false,
             depth_bounds: false,
             vrs_mode: VrsMode::Auto,
-            fast_lighting_cadence: FastLightingCadence::Every,
             derived_parts: None,
             depth_flags: DEPTH_FLAGS_ALL,
             mesh_batch_depth: false,
@@ -2899,149 +2874,9 @@ fn is_tiled_deferred_lighting_vs(program_id: u32) -> bool {
     )
 }
 
-/// Terrain glint tiled-lighting pixel shaders (`TL_PS_PBR_MATERIAL_TERRAIN_GLINTS_*`).
-/// Unlike `TL_PS_PBR_MATERIAL_STANDARD_*` (which resolves road signs and text), terrain glints
-/// only shade micro-glint ground/asphalt reflections and are safe at 2x2 VRS under `fast_lighting`.
-fn is_terrain_glints_tiled_ps(program_id: u32) -> bool {
-    matches!(
-        program_id,
-        0xa7e3_dcdf // TL_PS_PBR_MATERIAL_TERRAIN_GLINTS_42ad1e50_Wrapped
-            | 0x522a_d1cf // TL_PS_PBR_MATERIAL_TERRAIN_GLINTS_GLOBAL_GLINTS_27310b67_Wrapped
-            | 0x8f89_bd78 // TL_PS_PBR_MATERIAL_TERRAIN_GLINTS_TRANSLUCENCY_42ad1e50_Wrapped
-            | 0xbfd5_38d5 // TL_PS_PBR_MATERIAL_TERRAIN_GLINTS_TRANSLUCENCY_GLOBAL_GLINTS_27310b67_Wrapped
-            | 0x40c8_ad6c // TL_PS_PBR_MATERIAL_TERRAIN_GLINTS_TRANSLUCENCY_UNDERWATER_d91a9f83_Wrapped
-            | 0x77d2_d39b // TL_PS_PBR_MATERIAL_TERRAIN_GLINTS_TRANSLUCENCY_WETNESS_eeda3dd7_Wrapped
-            | 0xe2f7_226d // TL_PS_PBR_MATERIAL_TERRAIN_GLINTS_UNDERWATER_d91a9f83_Wrapped
-            | 0x9cd0_a2b9 // TL_PS_PBR_MATERIAL_TERRAIN_GLINTS_WETNESS_eeda3dd7_Wrapped
-    )
-}
-
-/// Non-alpha-clip deferred prop foliage G-buffer pixel shaders (`PS_PropFoliageDeferredTo_GBuffer_*`).
-/// Safe for 2x2 VRS under `fast_lighting` without softening road signs, text, or alpha-clipped leaf silhouettes.
-fn is_foliage_gbuffer_ps(program_id: u32) -> bool {
-    matches!(
-        program_id,
-        0x0474_8952 | 0x19b8_3db8 | 0x691e_afb2 | 0x6ed1_b2a8
-            | 0x6f08_8163 | 0xad20_500f | 0xd3e6_a6da | 0xeecb_e4d3
-            | 0x0462_92aa | 0x08ac_96e7 | 0x0d28_125d | 0x0e46_a618
-            | 0x5550_e3c8 | 0x958f_5db7 | 0xb864_4c08 | 0xd09a_1555
-            | 0x677e_3c12 | 0xa0a1_d34c | 0x50f7_ddd4 | 0x81e3_4a76
-    )
-}
-
-/// Pure terrain deferred mesh shaders (`MS_VS_TransformTerrainNormalTint_*`).
-fn is_terrain_normal_tint_ms(program_id: u32) -> bool {
-    matches!(
-        program_id,
-        0x0ab5_fa78 | 0x0e43_8c39 | 0x1161_eb81 | 0x13b3_cc07
-            | 0x5fa5_42d8 | 0x9e2c_04a1 | 0xa7ec_1f82 | 0xab19_b739
-            | 0xc380_35dc | 0xcce9_543e | 0xefa8_3018 | 0xf83e_7e49
-    )
-}
-
-/// Non-skin tiled weathering vertex shaders (`VS_TiledWeathering_*` without `SKIN`).
-fn is_tiled_weathering_vs(program_id: u32) -> bool {
-    matches!(
-        program_id,
-        0x318d_ab80 // DEFAULT
-            | 0x8232_234b // DEFAULT_DECAL
-            | 0x20f7_fd34 // DEFAULT_NON_STANDARD
-            | 0xce31_98c5 // DEFAULT_NON_STANDARD_DECAL
-            | 0x2199_50b9 // DUST
-            | 0x95fd_e084 // DUST_DECAL
-            | 0x5454_f6a6 // DUST_NON_STANDARD
-            | 0x8662_45fa // DUST_NON_STANDARD_DECAL
-            | 0x8401_c158 // WET
-            | 0x6611_19ad // WET_DECAL
-            | 0x556b_ba62 // WET_DUST
-            | 0xa1d3_9abc // WET_DUST_DECAL
-            | 0x50d5_dedd // WET_DUST_NON_STANDARD
-            | 0xeb4f_9852 // WET_DUST_NON_STANDARD_DECAL
-            | 0x69ed_d076 // WET_NON_STANDARD
-            | 0xb153_f1bc // WET_NON_STANDARD_DECAL
-    )
-}
-
-fn classify_vrs_mode_ids(vs_id: Option<u32>, ms_id: Option<u32>, ps_id: Option<u32>) -> VrsMode {
-    if ms_id.is_some_and(is_terrain_normal_tint_ms) || vs_id.is_some_and(is_tiled_weathering_vs) {
-        return VrsMode::Coarse2x2;
-    }
-    if let Some(ps) = ps_id {
-        if is_foliage_gbuffer_ps(ps) {
-            return VrsMode::Coarse2x2;
-        }
-        if vs_id.is_some_and(is_tiled_deferred_lighting_vs) {
-            return if is_terrain_glints_tiled_ps(ps) {
-                VrsMode::Auto
-            } else {
-                VrsMode::FullRes
-            };
-        }
-    } else if vs_id.is_some_and(is_tiled_deferred_lighting_vs) {
-        return VrsMode::FullRes;
-    }
-    VrsMode::Auto
-}
-
 fn classify_vrs_mode(programs: &GraphicsPrograms) -> VrsMode {
-    let vs = programs.iter().find(|(s, _, _)| *s == HwStage::Vs).map(|(_, c, _)| c.program_id());
-    let ms = programs.iter().find(|(s, _, _)| *s == HwStage::Ms).map(|(_, c, _)| c.program_id());
-    let ps = programs.iter().find(|(s, _, _)| *s == HwStage::Ps).map(|(_, c, _)| c.program_id());
-    classify_vrs_mode_ids(vs, ms, ps)
-}
-
-pub(super) fn fast_lighting_cadence(shipped_id: u32) -> FastLightingCadence {
-    // Stagger self-contained persistent temporal caches across frame phases so skipped frames
-    // never leave transient buffers stale and active frames stay balanced:
-    // - Mod3(0): CS_IrradianceCache_* (entire producer+consumer chain frozen atomically;
-    //   CS_LightMixer_SampleIrradianceCache and CS_LightMixer_ActivateIrradianceCache stay Every)
-    // - Mod3(2): CS_ComputeLuminanceBilateralGrid (slowly-varying auto-exposure/tone-map grid)
-    // - Mod2(0): volumetric fog clusters and cloud density/multi-scattering caches
-    match shipped_id {
-        0x534a_7d1e // CS_IrradianceCache_ClearActivation
-            | 0x6138_b955 // CS_IrradianceCache_ClearShadingChangeSignals
-            | 0x253c_12d8 // CS_IrradianceCache_ConsumeProbeShadingSignal
-            | 0x4040_ecce // CS_IrradianceCache_GatherCopy
-            | 0xc778_b5f2 // CS_IrradianceCache_GatherVBuffer_WithFar
-            | 0xc4ec_295b // CS_IrradianceCache_GatherVBuffer
-            | 0xabf9_73bb // CS_IrradianceCache_Gather_Voxels
-            | 0x1c51_cc59 // CS_IrradianceCache_GenerateAllocatorDispatchArgs
-            | 0xd8b9_7a07 // CS_IrradianceCache_GenerateArgs
-            | 0xed88_ef9e // CS_IrradianceCache_GenerateSchedulerDispatchArgs
-            | 0xd50f_68d5 // CS_IrradianceCache_GenerateShadeArgs
-            | 0x582d_6bce // CS_IrradianceCache_GenerateShadeSignalArgs
-            | 0x17f4_637d // CS_IrradianceCache_GenerateShaderBins
-            | 0x9a2f_5b5b // CS_IrradianceCache_GenerateShadowTraceArgs
-            | 0x1fb9_e8ca // CS_IrradianceCache_InsideGeometryCheck
-            | 0x02d9_7de8 // CS_IrradianceCache_IntegrateIrradianceSH
-            | 0xb053_a591 // CS_IrradianceCache_PropagateProbeShadingSignal
-            | 0x7acd_9a6f // CS_IrradianceCache_RadianceCopy
-            | 0xb4f7_24c7 // CS_IrradianceCache_RegisterAllocationRequests
-            | 0x4ee5_a72e // CS_IrradianceCache_RegisterShadowTraceRequests
-            | 0x6304_488a // CS_IrradianceCache_Schedule
-            | 0x4ab5_c183 // CS_IrradianceCache_ShadeCopy
-            | 0xda0b_62e3 // CS_IrradianceCache_ShadeSecondary
-            | 0xc6dd_41a9 // CS_IrradianceCache_ShadeVerify
-            | 0xc94b_6d76 // CS_IrradianceCache_Shade
-            | 0x1793_168f // CS_IrradianceCache_ShadowTrace_WithFar
-            | 0x8f00_7738 // CS_IrradianceCache_ShadowTrace
-            | 0x1363_e005 // CS_IrradianceCache_SpatialFilter
-            | 0xae2e_079c // CS_IrradianceCache_SpatialFilter_Separable
-            | 0xc2e8_38da // CS_IrradianceCache_UpdateActivation
-            | 0x3c46_8346 // CS_IrradianceCache_UpdateVirtualTable
-            => FastLightingCadence::Mod3(0),
-
-        0xc706_80dd // CS_ComputeLuminanceBilateralGrid
-            => FastLightingCadence::Mod3(2),
-
-        // Only single-buffered froxel fog runs at half rate; time-sliced/double-buffered cloud
-        // shaders (`CS_CloudDensityField`, `CS_CloudMultiScatteringCache*`) stay Every so clouds
-        // never flicker on alternating frames.
-        0x67e6_ee05 // CS_WorldSpaceFogVolumeClusters
-            => FastLightingCadence::Mod2(0),
-
-        _ => FastLightingCadence::Every,
-    }
+    let resolves = programs.iter().any(|(s, c, _)| *s == HwStage::Vs && is_tiled_deferred_lighting_vs(c.program_id()));
+    if resolves { VrsMode::FullRes } else { VrsMode::Auto }
 }
 
 fn build_compute_pso(mut cs: NativeProgram, compact: bool) -> PipelineState {
@@ -3061,14 +2896,12 @@ fn build_compute_pso(mut cs: NativeProgram, compact: bool) -> PipelineState {
     }
     let shipped = super::pro_shadows::shipped_id(program.code.program_id());
     let regeneration = crate::external::rr::Role::of(shipped);
-    let fast_lighting_cadence = fast_lighting_cadence(shipped);
     let state = PipelineState {
         dispatch: Some(DispatchArgs {
             threads,
             user: StageUser { kind: StageKind::Compute, sgprs },
         }),
         regeneration,
-        fast_lighting_cadence,
         compute: true,
         wave32,
         ..PipelineState::new(&PIPELINE_FUNCTIONS, PipelineKind::Compute(ComputeTemplate::new(program)))

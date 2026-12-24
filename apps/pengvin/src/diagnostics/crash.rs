@@ -148,6 +148,14 @@ fn aborted(host: &Host, event: &Reported) -> Option<Panicked> {
     host.panics().into_iter().filter(|_| abort).find(led)
 }
 
+fn closes(primary: &Captured, event: &Reported) -> bool {
+    event.source == external::Source::Signal
+        && event.signal == libc::SIGABRT
+        && primary.event.as_ref().is_some_and(|before| {
+            before.source == external::Source::Exception && before.tid == event.tid
+        })
+}
+
 fn staged(stage: external::Stage) -> Stage {
     match stage {
         external::Stage::Starting => Stage::Startup,
@@ -836,7 +844,7 @@ impl Collector {
             if state
                 .primary
                 .as_ref()
-                .is_some_and(|primary| primary.at.elapsed() < RELATED_WITHIN)
+                .is_some_and(|primary| primary.at.elapsed() < RELATED_WITHIN || closes(primary, &event))
             {
                 state.related.push(named(&event));
                 self.host.serve(index);

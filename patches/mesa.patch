@@ -35644,7 +35644,7 @@ diff --git a/src/amd/vulkan/radv_pv_launch.h b/src/amd/vulkan/radv_pv_launch.h
 new file mode 100644
 --- /dev/null
 +++ b/src/amd/vulkan/radv_pv_launch.h
-@@ -0,0 +1,72 @@
+@@ -0,0 +1,71 @@
 +/* SPDX-License-Identifier: MIT */
 +#ifndef RADV_PV_LAUNCH_H
 +#define RADV_PV_LAUNCH_H
@@ -35680,24 +35680,23 @@ new file mode 100644
 +   const struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
 +   struct radv_cmd_state *state = &cmd_buffer->state;
 +
-+   if (radv_device_physical(device)->info.gfx_level < GFX12 || cs != cmd_buffer->cs)
++   if (radv_device_physical(device)->info.gfx_level < GFX12 || cs != cmd_buffer->cs || cs->hw_ip != AMD_IP_GFX)
 +      return initiator;
 +
-+   const bool gfx = cs->hw_ip == AMD_IP_GFX;
 +   const bool on = radv_pv_cut(RADV_PV_CUT_LAUNCH);
 +   const bool many = groups && (uint64_t)groups[0] * groups[1] * groups[2] >= 256;
 +   const bool walks = G_00B800_ORDER_MODE(initiator) && !G_00B800_PARTIAL_TG_EN(initiator) &&
 +                      !G_00B800_USE_THREAD_DIMENSIONS(initiator);
 +   uint32_t interleave = S_00B8BC_INTERLEAVE_1D(on && many ? 256 : 64);
 +
-+   if (gfx && many && walks && shader && joined < 2 && radv_pv_cut(RADV_PV_CUT_TILES))
++   if (many && walks && shader && joined < 2 && radv_pv_cut(RADV_PV_CUT_TILES))
 +      initiator |= S_00B800_INTERLEAVE_2D_EN(radv_pv_tile_groups(shader, joined, groups, &interleave));
 +
 +   if (state->launch_interleave != interleave) {
 +      radeon_check_space(device->ws, cs->b, 3);
 +      radeon_begin(cs);
-+      radeon_emit(PKT3(gfx ? PKT3_SET_SH_REG_INDEX : PKT3_SET_SH_REG, 1, 0));
-+      radeon_emit((R_00B8BC_COMPUTE_DISPATCH_INTERLEAVE - SI_SH_REG_OFFSET) >> 2 | (gfx ? 2u << 28 : 0));
++      radeon_emit(PKT3(PKT3_SET_SH_REG_INDEX, 1, 0));
++      radeon_emit((R_00B8BC_COMPUTE_DISPATCH_INTERLEAVE - SI_SH_REG_OFFSET) >> 2 | 2u << 28);
 +      radeon_emit(interleave);
 +      radeon_end();
 +      state->launch_interleave = interleave;

@@ -3,7 +3,9 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 use anyhow::Result;
-use pengvin_core::diagnostics::crash::{self, Crash, Kind, Memory, Stage};
+use pengvin_core::diagnostics::crash::{
+    self, Crash, Exception, FRAMES, Frame, Kind, Memory, Origin, Stage, Thread,
+};
 use pengvin_core::diagnostics::{Outcome, Stability};
 use serde::{Deserialize, Serialize};
 
@@ -11,7 +13,109 @@ use super::{gpu, home, now, storage};
 use crate::run::{self, bus::Bus, child::Exit, record};
 
 const SLACK: u64 = 90;
-const SHUTDOWN: [&str; 3] = ["systemd[1]: Stopped target ", "Journal stopped", "systemd-shutdown"];
+const SHUTDOWN: [&str; 3] = [
+    "systemd[1]: Stopped target ",
+    "Journal stopped",
+    "systemd-shutdown",
+];
+const DESKTOPS: [&str; 16] = [
+    "kwin_wayland",
+    "kwin_x11",
+    "gnome-shell",
+    "Hyprland",
+    "cosmic-comp",
+    "gamescope",
+    "niri",
+    "sway",
+    "labwc",
+    "wayfire",
+    "river",
+    "weston",
+    "Xorg",
+    "Xwayland",
+    "plasmashell",
+    "gnome-session",
+];
+const DISPLAY_SIGNS: [&str; 3] = [
+    "flip_done timed out",
+    "Not enough memory for command submission",
+    "device wedged",
+];
+
+struct Dump {
+    pid: u32,
+    program: String,
+    signal: String,
+    message: String,
+}
+
+impl Dump {
+    fn read(line: &str) -> Option<Self> {
+        let entry: serde_json::Value = serde_json::from_str(line).ok()?;
+        let field = |name: &str| entry[name].as_str().unwrap_or_default().to_owned();
+        Some(Self {
+            pid: field("COREDUMP_PID").parse().ok()?,
+            program: field("COREDUMP_COMM"),
+            signal: field("COREDUMP_SIGNAL_NAME"),
+            message: field("MESSAGE"),
+        })
+    }
+
+    fn desktop(&self) -> Option<usize> {
+        DESKTOPS
+            .iter()
+            .position(|name| self.program.trim_start_matches('.').starts_with(name))
+    }
+
+    fn frames(&self) -> Vec<Frame> {
+        let Some((_, traces)) = self.message.split_once("Stack trace of thread ") else {
+            return Vec::new();
+        };
+        let trace = traces.split("\n\n").next().unwrap_or_default();
+        trace.lines().filter_map(frame).take(FRAMES).collect()
+    }
+
+    fn explain(&self, program: &str, lost: &mut Crash) {
+        let frames = self.frames();
+        lost.signature = crash::signature(lost.kind, &self.signal, &frames);
+        lost.exception = Some(Exception {
+            name: crash::label(&self.signal),
+            ..Exception::default()
+        });
+        lost.threads = vec![Thread {
+            name: program.to_owned(),
+            crashed: true,
+            frames,
+            ..Thread::default()
+        }];
+    }
+}
+
+fn frame(line: &str) -> Option<Frame> {
+    let rest = line.trim_start().strip_prefix('#')?;
+    let (_, rest) = rest.split_once("0x")?;
+    let (_, rest) = rest.split_once(' ')?;
+    let (function, module) = rest.rsplit_once(" (")?;
+    let (module, offset) = module.trim_end().strip_suffix(')')?.rsplit_once(" + 0x")?;
+    let module = crash::file_name(module);
+    let origin = if module.starts_with("pengvin") {
+        Origin::Pengvin
+    } else if ["libvulkan_", "libgallium", "radeonsi", "libdrm"]
+        .iter()
+        .any(|driver| module.starts_with(driver))
+    {
+        Origin::Driver
+    } else {
+        Origin::Library
+    };
+    Some(Frame {
+        module,
+        origin,
+        offset: u64::from_str_radix(offset, 16).ok()?,
+        function: crash::function(function.strip_prefix("n/a").unwrap_or(function)),
+        ..Frame::default()
+    })
+}
 
 #[derive(Serialize, Deserialize)]
 struct Trace {
@@ -124,7 +228,22 @@ impl Trace {
         })
     }
 
-    fn ending(&self, alive: u64) -> &'static str {
+    fn dumps(&self, alive: u64) -> Vec<Dump> {
+        let since = format!("--since=@{}", self.started);
+        let until = format!("--until=@{}", alive + SLACK);
+        let dumps = self.journal(&[
+            &since,
+            &until,
+            "--all",
+            "--output=json",
+            "--output-fields=COREDUMP_PID,COREDUMP_COMM,COREDUMP_SIGNAL_NAME,MESSAGE",
+            "SYSLOG_IDENTIFIER=systemd-coredump",
+        ]);
+        let dumps = dumps.unwrap_or_default();
+        dumps.lines().filter_map(Dump::read).collect()
+    }
+
+    fn ending(&self, alive: u64, lost: &mut Crash) -> &'static str {
         if boot().as_deref() != Some(self.boot.as_str()) {
             let Some(tail) = self.journal(&["--lines=200", "--output=short-unix"]) else {
                 return "not_in_journal";
@@ -142,13 +261,20 @@ impl Trace {
                 };
             }
         }
-        let crashed = format!("Process {} ", self.launcher);
-        let dumped = self.during(alive, "SYSLOG_IDENTIFIER=systemd-coredump");
-        if dumped.is_some_and(|text| text.contains(&crashed)) {
+        let dumps = self.dumps(alive);
+        if let Some(dump) = dumps.iter().find(|dump| dump.pid == self.launcher) {
+            dump.explain("launcher", lost);
             return "launcher_crashed";
         }
         let logins = self.during(alive, "SYSLOG_IDENTIFIER=systemd-logind");
         if logins.is_some_and(|text| text.contains("logged out")) {
+            let ended = dumps
+                .iter()
+                .filter_map(|dump| Some((dump.desktop()?, dump)))
+                .min_by_key(|(rank, _)| *rank);
+            if let Some((rank, dump)) = ended {
+                dump.explain(DESKTOPS[rank], lost);
+            }
             return "desktop_session_ended";
         }
         "launcher_ended"
@@ -198,8 +324,13 @@ fn explain(trace: &Trace, alive: u64, report: &mut Stability) -> Result<()> {
             report.crash = Some(lost);
             return Ok(());
         }
+        let signs = DISPLAY_SIGNS
+            .into_iter()
+            .filter(|sign| kernel.contains(sign));
+        lost.related = signs.map(str::to_owned).collect();
     }
-    trace.ending(alive).clone_into(&mut lost.subsystem);
+    let ending = trace.ending(alive, &mut lost);
+    ending.clone_into(&mut lost.subsystem);
     report.crash = Some(lost);
     Ok(())
 }
