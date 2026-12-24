@@ -45,10 +45,12 @@ mod blocks;
 mod disk;
 mod landings;
 mod store;
+mod title_reads;
 
 pub use archives::ARCHIVES;
 pub use landings::explain_refused;
 pub use store::open as open_decoded_store;
+pub use title_reads::read_failed;
 pub(crate) mod destinations;
 pub(crate) mod pager_allocations;
 mod rereads;

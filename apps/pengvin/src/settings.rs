@@ -180,7 +180,7 @@ pengvin_core::section! {
         pub first_person: bool = true,
         #[help = "Higher frame rate in crowded streets. Distant and hidden people, traffic and sound update less often."]
         pub fast_simulation: bool = false,
-        #[help = "Higher frame rate by updating global illumination, dynamic ray geometry, and distant shadows less aggressively."]
+        #[help = "Higher frame rate. Indirect light, distant shadows and transparent effects are less precise."]
         pub fast_lighting: bool = false,
         #[title = "Achievement pop-ups"]
         #[help = "A pop-up and chime on each unlock, which is saved either way."]
@@ -2412,8 +2412,14 @@ impl Settings {
         self.title.menu && self.display.fidelityfx().preset().is_some()
     }
 
+    pub fn traces_ultra_lighting(&self) -> bool {
+        let quality = self.graphics.global_illumination_quality
+            .or(Graphics::preset_values(self.graphics.preset).global_illumination_quality);
+        quality == Some(pengvin_game::graphics_settings::Quality::Ultra) && self.display.traces_reflections()
+    }
+
     pub fn regenerates_raw_reflections(&self) -> bool {
-        self.display.traces_full_reflections() && self.amd_ray_regeneration()
+        (self.display.traces_full_reflections() || self.traces_ultra_lighting()) && self.amd_ray_regeneration()
     }
 
     pub fn reconstructs_rays(&self) -> bool {

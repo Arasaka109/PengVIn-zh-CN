@@ -854,6 +854,14 @@ impl<T, U, D: Default> Streamed<T, U, D> {
         });
     }
 
+    pub fn making(&self, handle: u64) -> Option<(u64, Arc<T>)> {
+        self.with_shard(handle, |h| {
+            let r = h.slots.get(handle).ok()?;
+            let c = r.changes.iter().find(|c| c.phase == Phase::Making)?;
+            Some((c.id, c.texture.clone()?))
+        })
+    }
+
     pub fn reads_pending(&self, handle: u64) -> bool {
         self.with_shard(handle, |h| match self.mip_record(&mut h.slots, handle) {
             Ok(r) => r.changes.iter().any(|c| !c.open.is_empty()),

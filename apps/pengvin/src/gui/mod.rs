@@ -810,7 +810,10 @@ impl App {
                     }
                     "display.hud_config" => !display.hud,
                     "display.full_reflections" => !display.traces_reflections(),
-                    "display.full_regeneration" => !(display.ray_regeneration && display.traces_full_reflections()),
+                    "display.full_regeneration" => {
+                        !(display.ray_regeneration
+                            && (display.traces_full_reflections() || loaded.resolved.settings.traces_ultra_lighting()))
+                    }
                     "display.radiance_cache" => !display.load_ray_tracing
                         || display.ray_tracing == crate::settings::RayTracing::Minimal
                         || (display.ray_tracing == crate::settings::RayTracing::Custom && !display.ray_traced_lighting),

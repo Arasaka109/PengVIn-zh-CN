@@ -13,15 +13,18 @@ use super::tool::{self, tool};
 use crate::run::Reporter;
 use crate::run::failure::{At, Failure};
 
-const SOURCES: [(&str, &str); 3] = [
+const SOURCES: [(&str, &str); 5] = [
     ("shim_vk.c", include_str!("mfg/shim_vk.c")),
     ("build_variants_vk.py", include_str!("mfg/build_variants_vk.py")),
     ("make_pass190_spv.py", include_str!("mfg/make_pass190_spv.py")),
+    ("make_fi_spv.py", include_str!("mfg/make_fi_spv.py")),
+    ("blend.comp", include_str!("mfg/blend.comp")),
 ];
 
 const BUILD: &[tool::Need] = &[
     tool("python3", "python", "python3", "python3"),
     tool("spirv-as", "spirv-tools", "spirv-tools", "spirv-tools"),
+    tool("glslangValidator", "glslang", "glslang", "glslang-tools"),
     tool("x86_64-w64-mingw32-gcc", "mingw-w64-gcc", "mingw64-gcc", "gcc-mingw-w64-x86-64"),
     tool::header("vulkan/vulkan.h", "vulkan-headers", "vulkan-headers", "libvulkan-dev"),
 ];

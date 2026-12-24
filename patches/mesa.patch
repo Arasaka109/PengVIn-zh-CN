@@ -37356,15 +37356,16 @@ index 0000000..94aae2d
 +#endif
 diff --git a/src/amd/vulkan/winsys/amdgpu/radv_pv_timeline_impl.h b/src/amd/vulkan/winsys/amdgpu/radv_pv_timeline_impl.h
 new file mode 100644
-index 0000000..e691efe
+index 0000000..f237f96
 --- /dev/null
 +++ b/src/amd/vulkan/winsys/amdgpu/radv_pv_timeline_impl.h
-@@ -0,0 +1,323 @@
+@@ -0,0 +1,328 @@
 +/* SPDX-License-Identifier: MIT */
 +#ifndef RADV_PV_TIMELINE_IMPL_H
 +#define RADV_PV_TIMELINE_IMPL_H
 +
 +#include "radv_pv_timeline.h"
++#include "util/stack_array.h"
 +
 +#define RADV_PV_POINTS 128
 +
@@ -37446,22 +37447,22 @@ index 0000000..e691efe
 +   simple_mtx_unlock(&t->lock);
 +}
 +
-+static void
++static struct radv_pv_timeline *
 +radv_pv_timeline_signaling(struct vk_sync *sync, uint64_t value)
 +{
 +   struct radv_pv_timeline *t = radv_pv_timeline(sync);
 +   if (!t)
-+      return;
++      return NULL;
 +   simple_mtx_lock(&t->lock);
 +   t->ask_until = MAX2(t->ask_until, value);
 +   t->writers++;
 +   simple_mtx_unlock(&t->lock);
++   return t;
 +}
 +
 +static void
-+radv_pv_timeline_signaled(struct vk_sync *sync, uint64_t value)
++radv_pv_timeline_signaled(struct radv_pv_timeline *t, uint64_t value)
 +{
-+   struct radv_pv_timeline *t = radv_pv_timeline(sync);
 +   if (!t)
 +      return;
 +   simple_mtx_lock(&t->lock);
@@ -37593,20 +37594,24 @@ index 0000000..e691efe
 +static VkResult
 +radv_pv_timeline_signal(struct vk_device *device, struct vk_sync *sync, uint64_t value)
 +{
-+   radv_pv_timeline_signaling(sync, value);
++   struct radv_pv_timeline *t = radv_pv_timeline_signaling(sync, value);
 +   const VkResult result = radv_pv_kernel_signal(device, sync, value);
-+   radv_pv_timeline_signaled(sync, result == VK_SUCCESS ? value : 0);
++   radv_pv_timeline_signaled(t, result == VK_SUCCESS ? value : 0);
 +   return result;
 +}
 +
 +static VkResult
 +radv_pv_timeline_signal_many(struct vk_device *device, uint32_t count, const struct vk_sync_signal *signals)
 +{
++   STACK_ARRAY(struct radv_pv_timeline *, timelines, count);
++   if (!timelines)
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
 +   for (uint32_t i = 0; i < count; i++)
-+      radv_pv_timeline_signaling(signals[i].sync, signals[i].signal_value);
++      timelines[i] = radv_pv_timeline_signaling(signals[i].sync, signals[i].signal_value);
 +   const VkResult result = radv_pv_kernel_signal_many(device, count, signals);
 +   for (uint32_t i = 0; i < count; i++)
-+      radv_pv_timeline_signaled(signals[i].sync, result == VK_SUCCESS ? signals[i].signal_value : 0);
++      radv_pv_timeline_signaled(timelines[i], result == VK_SUCCESS ? signals[i].signal_value : 0);
++   STACK_ARRAY_FINISH(timelines);
 +   return result;
 +}
 +

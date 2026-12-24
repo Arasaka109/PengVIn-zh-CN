@@ -334,6 +334,7 @@ impl MipStream for Fake {
     fn issued(&self, handle: u64) {
         say(Said::Issued(handle));
     }
+    fn make_now(&self, _: u64) {}
     fn reads_pending(&self, handle: u64) -> bool {
         say(Said::ReadsPending(handle));
         layer(|l| l.pending.contains(&handle))

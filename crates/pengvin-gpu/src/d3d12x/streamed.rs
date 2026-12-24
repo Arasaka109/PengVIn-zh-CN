@@ -361,12 +361,10 @@ pub(crate) fn submitted(recorded: Recorded<'_>) -> (Sent, Shows) {
         .submitted(recorded)
 }
 
-/// The shows of handles that show no texture yet (their views read the placeholder), then the
-/// rest.
-pub(crate) fn first_shows(shows: Shows) -> (Shows, Shows) {
+pub(crate) fn make_first_shows(recorded: &mut Recorded<'_>, pending: bool) {
     front()
-        .expect("streamed::first_shows before streamed::start")
-        .first_shows(shows)
+        .expect("streamed::make_first_shows before streamed::start")
+        .make_first_shows(recorded, pending)
 }
 
 pub(crate) fn make_shows(shows: Shows, pending: bool) {
@@ -1272,6 +1270,12 @@ impl MipStream for Front {
         }
     }
 
+    fn make_now(&self, handle: u64) {
+        if let Some((change, texture)) = self.model.making(handle) {
+            self.made(handle, change, &texture);
+        }
+    }
+
     fn reads_pending(&self, handle: u64) -> bool {
         self.model.reads_pending(handle)
     }
@@ -1531,8 +1535,8 @@ impl Front {
         shows.made(&mut &self.views, pending)
     }
 
-    fn first_shows(&self, shows: Shows) -> (Shows, Shows) {
-        shows.split(|handle| !self.views.showing(handle))
+    fn make_first_shows(&self, recorded: &mut Recorded<'_>, pending: bool) {
+        recorded.make_now(&mut &self.views, |handle| !self.views.showing(handle), pending);
     }
 
     fn stats(&self) -> Stats {

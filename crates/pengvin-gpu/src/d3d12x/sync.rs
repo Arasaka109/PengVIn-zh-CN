@@ -2053,7 +2053,11 @@ fn record_prologue_body(
         record_zeros(vk, cmd, &inits);
     }
     let streamed = if streamed && crate::d3d12x::streamed::queued() {
-        vk.ctx.retiler().ok().map(|retiler| crate::d3d12x::streamed::record(retiler, cmd))
+        vk.ctx.retiler().ok().map(|retiler| {
+            let mut recorded = crate::d3d12x::streamed::record(retiler, cmd);
+            crate::d3d12x::streamed::make_first_shows(&mut recorded, pending_before(&sent_lanes(), &completed_lanes(&vk.clocks)));
+            recorded
+        })
     } else {
         None
     };
@@ -2275,28 +2279,14 @@ fn streamed_submitted(streamed: Streamed) {
         if shows.is_empty() {
             return;
         }
-        let mut before: [u64; LANES] = std::array::from_fn(|k| LAST[k].load(Ordering::Acquire));
-        let (first, rest) = crate::d3d12x::streamed::first_shows(shows);
-        if !first.is_empty() {
-            // A handle that shows no texture yet is shown now, not when the submission retires:
-            // the title is told a read landed before this and draws with the new handle at once,
-            // so a show held to the retire left those frames reading the zero placeholder (#1561:
-            // the flicker with streaming on). The prologue's uploads end in an all-commands
-            // barrier, and every later title submission waits on the prologue, so what the title
-            // sends from now on reads the texels. Lists already sent, on the prologue's own lane
-            // too, count as pending; the title does not sample a handle it was not yet told of.
-            let mut now = before;
-            now[streamed.lane] = streamed.value.saturating_sub(1);
-            let done = clocks().map_or([u64::MAX; LANES], completed_lanes);
-            crate::d3d12x::streamed::make_shows(first, pending_before(&now, &done));
-        }
-        if !rest.is_empty() {
-            // A handle that shows a texture already is sampled by lists on the card: it moves to
-            // the new one only once the upload into it has retired.
-            before[streamed.lane] = 0;
-            retire_at(streamed.lane, streamed.value, ShowsAtPoint { shows: Some(rest), before });
-        }
+        let mut before = sent_lanes();
+        before[streamed.lane] = 0;
+        retire_at(streamed.lane, streamed.value, ShowsAtPoint { shows: Some(shows), before });
     }
+}
+
+fn sent_lanes() -> [u64; LANES] {
+    std::array::from_fn(|k| LAST[k].load(Ordering::Acquire))
 }
 
 struct ShowsAtPoint {

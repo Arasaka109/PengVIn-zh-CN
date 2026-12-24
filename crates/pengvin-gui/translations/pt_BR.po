@@ -9376,11 +9376,11 @@ msgstr "Simulação rápida"
 
 #: apps/pengvin/src/settings.rs
 msgid ""
-"Higher frame rate by updating global illumination, dynamic ray geometry, and "
-"distant shadows less aggressively."
+"Higher frame rate. Indirect light, distant shadows and transparent effects "
+"are less precise."
 msgstr ""
-"Mais quadros por segundo. A luz indireta e as sombras distantes ficam menos "
-"precisas."
+"Mais quadros por segundo. A luz indireta, as sombras distantes e os efeitos "
+"transparentes ficam menos precisos."
 
 #: apps/pengvin/src/settings.rs
 msgid "Fast lighting"

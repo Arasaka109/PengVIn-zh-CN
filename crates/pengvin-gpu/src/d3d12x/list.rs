@@ -1632,8 +1632,6 @@ pub(crate) struct CommandList {
     depth_bounds_max: f32,
     depth_bias: Option<(f32, f32, f32)>,
     shading_rate: [u32; 2],
-    /// Monotonic frame index snapshotted at list reset for atomic `fast_lighting` cadence decisions.
-
     #[cfg(feature = "frame-work")]
     work: Option<Box<work::List>>,
     #[cfg(feature = "frame-work")]

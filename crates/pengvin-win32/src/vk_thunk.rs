@@ -665,6 +665,7 @@ const DEVICE_LOCAL: u32 = 0x1;
 const HOST_VISIBLE: u32 = 0x2;
 const HOST_COHERENT: u32 = 0x4;
 const HOST_CACHED: u32 = 0x8;
+const PROTECTED: u32 = 0x20;
 
 #[repr(C)]
 struct VkMemoryType {
@@ -707,6 +708,9 @@ fn prefer_device_local_host_memory(props: &mut VkPhysicalDeviceMemoryProperties)
     let host = HOST_VISIBLE | HOST_COHERENT;
     let kind = |t: &VkMemoryType| t.property_flags & (DEVICE_LOCAL | host | HOST_CACHED);
     let types = &mut props.memory_types[..(props.memory_type_count as usize).min(32)];
+    for t in types.iter_mut().filter(|t| t.property_flags & PROTECTED != 0) {
+        t.property_flags &= !DEVICE_LOCAL;
+    }
     if !types.iter().any(|t| kind(t) == DEVICE_LOCAL | host) {
         return;
     }

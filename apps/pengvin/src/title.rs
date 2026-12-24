@@ -579,6 +579,7 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
             channel.send(&crate::run::channel::Message::FileNote { note });
         }
     });
+    pengvin_win32::fs::on_failed_read(pengvin_hle::modules::dstorage::read_failed);
     pengvin_hle::modules::on_map_limit(|most| {
         if let Some(channel) = crate::CHANNEL.get() {
             channel.send(&crate::run::channel::Message::MapLimit { most });
@@ -768,7 +769,7 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
         pengvin_game::weather::apply(base, size);
         pengvin_game::cull_area::apply(base, size);
         let full = crate::settings::get().full_reflections();
-        if full || pengvin_gpu::external::raw::offered() {
+        if display.load_ray_tracing || pengvin_gpu::external::raw::offered() {
             pengvin_game::raw_reflections::install(base, size, full, pengvin_gpu::external::raw::begin);
         }
         pengvin_game::scene_pool::apply(base, size)?;

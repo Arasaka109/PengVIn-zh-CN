@@ -604,7 +604,12 @@ fn swap_levels(t: &At, texinfo: usize, entry: Entry) {
     let (cur, w) = (entry.cur(), entry.wanted());
     let class = t.class(texinfo);
     let n = class.n();
-    if cur != 0 && (n >= cur || n >= w) {
+    let moves = cur != 0 && (n >= cur || n >= w);
+    let next = if moves { entry.memory() } else { memory(texture) };
+    if streamed::is_handle(next) {
+        t.layer.make_now(next);
+    }
+    if moves {
         let old = memory(texture);
         let pitch = if n >= cur {
             // 0x43C4C78

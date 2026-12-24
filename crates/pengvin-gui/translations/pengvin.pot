@@ -8826,7 +8826,7 @@ msgid "Fast simulation"
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
-msgid "Higher frame rate by updating global illumination, dynamic ray geometry, and distant shadows less aggressively."
+msgid "Higher frame rate. Indirect light, distant shadows and transparent effects are less precise."
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
