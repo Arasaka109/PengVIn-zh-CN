@@ -4982,6 +4982,978 @@ msgid "Unreadable report"
 msgstr ""
 
 #: apps/pengvin/src/gui/bindings.rs
+msgid "Attack"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Change camera"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Cinematic cam"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Cinematic cam change shot"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Cinematic cam hold"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Context a"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Context action alt"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Context b"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Context lt"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Context rt"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Context secondary"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Context x"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Context y"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Cover"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Cover aim"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Crouch"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Cursor accept"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Cursor scroll down"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Cursor scroll up"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Dive"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Dive ascend"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Document scroll down only"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Document scroll up only"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Drop"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Drop ammo"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Drop weapon"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Emote greet"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Emote taunt"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Enter vehicle"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Exit vehicle"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Feed interact"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Feed interact hold"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Focus cam"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Focus cam hold"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Game menu accept"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Game menu cancel"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Game menu down"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Game menu extra option"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Game menu ls"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Game menu option"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Game menu rs"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Game menu scroll backward"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Game menu scroll forward"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Game menu tab left"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Game menu tab left alt"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Game menu tab left secondary"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Game menu tab right"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Game menu tab right alt"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Game menu tab right secondary"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Game menu up"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Interact lockon a"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Interact lockon neg"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Interact lockon pos"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Interact lockon rob"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Interact lockon study binoculars"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Interact lockon target info"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Interact lockon toggle"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Interact lockon track animal"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Interact lockon y"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Interact neg"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Interact option1"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Interact pos"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Item inspect zoom"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Jump"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Look behind"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Loot"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Loot2"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Loot3"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Map"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Map menu accept"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Map menu cancel"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Map menu extra option"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Map menu ls"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Map menu option"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Map menu right"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Map menu rs"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Map poi"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Melee attack"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Melee attack heavy"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Melee attack light"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Melee block"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Melee counter"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Melee grapple"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Melee grapple attack"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Melee grapple attack heavy"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Melee grapple attack light"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Melee grapple release"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Menu accept"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Menu cancel"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Menu down"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Menu lb"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Menu ls"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Menu pause alternate"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Menu photo mode"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Menu rb"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Menu rdown"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Menu rright"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Menu rs"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Menu social club secondary"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Menu up"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Menu x"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Menu y"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Minigame action"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Minigame fishing hook"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Minigame quit"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Minigame right action"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Move back"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Move forward"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Move left"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Move right"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Multiplayer info"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Next weapon"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Open emote wheel"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Open photo mode"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Open wheel menu"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Pad circle"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Pad cross"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Pad dpad down"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Pad dpad left"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Pad dpad right"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Pad dpad up"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Pad l1"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Pad l2"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Pad l3"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Pad options"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Pad r1"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Pad r2"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Pad r3"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Pad square"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Pad triangle"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Pad view"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Parachute attack"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Parachute deploy"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Parachute toggle holster"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Partial press"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Phone"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Photo mode"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Pickup"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Pickup carriable"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Pickup carriable2"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Player menu"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Prev weapon"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Prompt page next"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Quick equip item"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Quick use item"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Quick use item alt"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Quit"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Radial menu slot nav next"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Radial menu slot nav prev"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Release"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Reveal hud"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Script lb"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Script rdown"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Script rright"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Script rt"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Select next weapon"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Select next wheel"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Select prev weapon"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Select radar mode"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Shop bounty"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Shop buy"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Shop change currency"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Shop sell"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Shop special"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Skip cutscene"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Skip sequence"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Sniper zoom in only"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Sniper zoom in secondary"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Sniper zoom out only"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Sniper zoom out secondary"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Special ability"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Special ability action"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Special ability exit"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Sprint"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Switch camera"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Switch character"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Switch firing mode"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Switch shoulder"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Talk"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Toggle holster"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Toggle weapon scope"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Vehicle attack"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Vehicle boat attack"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Vehicle car aim"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Vehicle car attack"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Vehicle car boost"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Vehicle duck"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Vehicle fly attack"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Vehicle fly pitch down only"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Vehicle fly pitch up only"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Vehicle fly select next weapon"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Vehicle fly select prev weapon"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Vehicle fly vertical flight mode"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Vehicle fly yaw left"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Vehicle fly yaw right"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Vehicle grappling hook"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Vehicle handbrake"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Vehicle handbrake alt"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Vehicle headlight"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Vehicle horn"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Vehicle indicator left"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Vehicle indicator right"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Vehicle jump"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Vehicle melee"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Vehicle next radio"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Vehicle next radio track"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Vehicle passenger aim"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Vehicle passenger attack"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Vehicle plane attack"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Vehicle plane pitch down only"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Vehicle plane pitch up only"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Vehicle plane yaw left"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Vehicle plane yaw right"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Vehicle prev radio"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Vehicle prev radio track"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Vehicle pushbike jump"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Vehicle pushbike sprint"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Vehicle pushbike sprint alt"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Vehicle radio wheel"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Vehicle reload"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Vehicle roof"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Vehicle select next weapon"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Vehicle select prev weapon"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Vehicle shuffle"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Vehicle toggle holster"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Vehicle accelerate"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Move lr"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Prompt context lt"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Rico aiming"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Rico legend open"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Rico nitrous"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Rico radio wheel open"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Rico weapon wheel open"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Rico in vehicle"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Rico passenger"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Rico menu scroll"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Rico esc prompt"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Start benchmark"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "if"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "unless"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "exclusive"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "prompt"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "shown"
+msgstr ""
+
+#: apps/pengvin/src/gui/bindings.rs
 msgid "No such key binding."
 msgstr ""
 
@@ -8599,6 +9571,26 @@ msgstr ""
 
 #: apps/pengvin/src/mod_builds.rs
 msgid "To build these mods, pick another Mods folder in Settings: this one belongs to your installed PengVIn."
+msgstr ""
+
+#: apps/pengvin/src/pengvin_menu/shared.rs
+msgid "Not recommended: Wayland mailbox already prevents tearing, and without VRR ({hz} Hz fixed), VSync locks lower frame rates to a fraction of {hz} Hz."
+msgstr ""
+
+#: apps/pengvin/src/pengvin_menu/shared.rs
+msgid "Not recommended: Wayland mailbox already prevents tearing, and without VRR, VSync locks lower frame rates to a fraction of the refresh rate."
+msgstr ""
+
+#: apps/pengvin/src/pengvin_menu/shared.rs
+msgid "Not recommended: Wayland mailbox already prevents tearing without VSync's overhead."
+msgstr ""
+
+#: apps/pengvin/src/pengvin_menu/shared.rs
+msgid "Not recommended: no VRR detected ({hz} Hz fixed), so VSync locks lower frame rates to a fraction of {hz} Hz."
+msgstr ""
+
+#: apps/pengvin/src/pengvin_menu/shared.rs
+msgid "Not recommended: no VRR detected, so VSync locks lower frame rates to a fraction of the refresh rate."
 msgstr ""
 
 #: apps/pengvin/src/settings/experiments.rs

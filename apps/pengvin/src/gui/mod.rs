@@ -845,7 +845,7 @@ impl App {
             if entry.key == shared::VSYNC
                 && let Some(advice) = vsync_advice
             {
-                item.help = s(advice.description());
+                item.help = s(advice.worded(|text| said(text, &[])));
                 item.warn = item.on;
             }
             if let Some((from, to)) = settings::button_pair(&entry.key, entry.value.as_ref())
