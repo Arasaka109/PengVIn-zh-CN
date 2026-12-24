@@ -502,6 +502,7 @@ fn setting_rule(key: &str) -> Option<Rule> {
         | "display.ray_traced_shadows"
         | "display.radiance_cache"
         | "audio.mute"
+        | "title.docked_power"
         | "title.fast_simulation"
         | "title.fast_lighting"
         | "run.warm_objects"

@@ -402,7 +402,70 @@ pub fn start() -> std::io::Result<impl Drop> {
     Clock::start(TELL_EVERY, sample)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct Metrics {
+    core_mhz: u16,
+    memory_mhz: u16,
+    hotspot: u16,
+    watts: u16,
+    held_back: u64,
+    link_lanes: u16,
+    link_tenths: u16,
+}
+
+fn metrics(table: &[u8]) -> Option<Metrics> {
+    let [_, _, 1, content @ 1..=3, ..] = *table else {
+        return None;
+    };
+    let half = |at: usize| Some(u16::from_le_bytes(table.get(at..at + 2)?.try_into().ok()?));
+    Some(Metrics {
+        core_mhz: half(54)?,
+        memory_mhz: half(58)?,
+        hotspot: half(6)?,
+        watts: half(22)?,
+        held_back: if content == 3 {
+            u64::from_le_bytes(table.get(112..120)?.try_into().ok()?)
+        } else {
+            u32::from_le_bytes(table.get(68..72)?.try_into().ok()?).into()
+        },
+        link_lanes: half(74)?,
+        link_tenths: half(76)?,
+    })
+}
+
+const CRAWL_FPS: f64 = 8.0;
+const PACE_EVERY: u32 = 12;
+
+fn tell_pace() {
+    static LAST: Mutex<Option<(Instant, u64, u32)>> = Mutex::new(None);
+    let (now, frame) = (Instant::now(), crate::frame::current());
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((then, before, quiet)) = last.replace((now, frame, 0)) else {
+        return;
+    };
+    let fps = frame.saturating_sub(before) as f64 / now.duration_since(then).as_secs_f64();
+    let crawls = fps > 0.0 && fps < CRAWL_FPS;
+    if !crawls && quiet + 1 < PACE_EVERY {
+        *last = Some((now, frame, quiet + 1));
+        return;
+    }
+    let Some(pdev) = opened_pdev() else {
+        return;
+    };
+    let card = sensors(pdev);
+    let table = card_dir(pdev).and_then(|dir| metrics(&std::fs::read(dir.join("gpu_metrics")).ok()?));
+    tracing::info!(
+        fps = format_args!("{fps:.1}"),
+        crawls,
+        busy = ?card.as_ref().and_then(|card| card.busy),
+        mhz = ?card.as_ref().and_then(|card| card.mhz),
+        table = ?table,
+        "card pace: its clocks, what holds them back and its link, said every minute and every 5 s while the title crawls"
+    );
+}
+
 fn sample(when: &str) {
+    tell_pace();
     // memory snapshots release their locks before querying the physical device.
     // the accounts take no compile permits, pipeline cache locks or submission locks.
     if cfg!(feature = "diagnostics") || pengvin_probe::ON {

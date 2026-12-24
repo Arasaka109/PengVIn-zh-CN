@@ -5002,6 +5002,14 @@ msgid "The option itself costs little, though the new view can change GPU load."
 msgstr ""
 
 #: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Keeps the picture as it is."
+msgstr ""
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Raises FPS where the graphics are the limit, with more heat and fan noise."
+msgstr ""
+
+#: apps/pengvin/src/graphics_ui/impact.rs
 msgid "Prepares effects ahead of time without changing how they look."
 msgstr ""
 
@@ -8999,6 +9007,14 @@ msgstr ""
 
 #: apps/pengvin/src/settings.rs
 msgid "Split keeps title threads on separate cores. All cores lets Linux decide."
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
+msgid "Docked power"
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
+msgid "Lets the Xbox Ally X use 45 W while it is plugged in. Needs CPU priority."
 msgstr ""
 
 #: apps/pengvin/src/settings.rs

@@ -197,6 +197,7 @@ impl Settings {
                     entry.key.as_str(),
                     "title.console"
                         | "title.affinity"
+                        | "title.docked_power"
                         | "title.fast_simulation"
                         | "title.fast_lighting"
                         | "run.precompile"

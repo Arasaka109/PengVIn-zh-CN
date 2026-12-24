@@ -5313,6 +5313,14 @@ msgid ""
 msgstr "A opção em si custa pouco, mas a nova câmera pode mudar a carga da GPU."
 
 #: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Keeps the picture as it is."
+msgstr "Mantém a imagem como está."
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Raises FPS where the graphics are the limit, with more heat and fan noise."
+msgstr "Aumenta o FPS quando a GPU é o limite, com mais calor e barulho."
+
+#: apps/pengvin/src/graphics_ui/impact.rs
 msgid "Prepares effects ahead of time without changing how they look."
 msgstr "Prepara os efeitos antes, sem mudar a aparência deles."
 
@@ -9532,6 +9540,14 @@ msgid ""
 msgstr ""
 "Separada mantém as threads do jogo em núcleos separados. Todos os núcleos "
 "deixa o Linux decidir."
+
+#: apps/pengvin/src/settings.rs
+msgid "Docked power"
+msgstr "Potência na tomada"
+
+#: apps/pengvin/src/settings.rs
+msgid "Lets the Xbox Ally X use 45 W while it is plugged in. Needs CPU priority."
+msgstr "Deixa o Xbox Ally X usar 45 W enquanto está na tomada. Precisa da prioridade de CPU."
 
 #: apps/pengvin/src/settings.rs
 msgid ""

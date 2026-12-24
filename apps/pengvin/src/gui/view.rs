@@ -99,6 +99,9 @@ impl Snapshot {
             if !resolved.settings.display.ray_regeneration && !driver.supports_ray_regeneration(&resolved.settings, &gpus) {
                 entries.retain(|entry| !matches!(entry.key.as_str(), "display.ray_regeneration" | "display.full_regeneration"));
             }
+            if !crate::priority::docks() {
+                entries.retain(|entry| entry.key != "title.docked_power");
+            }
             let selected = resolved.settings.driver.gpu;
             let supported = driver.family == settings::Family::Radv && gpus.iter().any(|gpu| {
                 selected.is_none_or(|card| card.vendor == gpu.vendor && Some(card.device) == gpu.device_id())

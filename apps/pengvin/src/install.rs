@@ -232,10 +232,6 @@ pub fn install(args: &Args) -> Result<Installed, Failure> {
     if !build.contains(EXE, FileType::RegularFile).at(to.display())? {
         build.copy_exe(input, &format!(".partial.{}", unique_temp_suffix()), EXE).at(to.display())?;
     }
-    let priority = exe.with_file_name(crate::priority::PROGRAM);
-    if let Ok(program) = File::open(&priority) {
-        build.copy_exe(program, &format!(".partial.{}", unique_temp_suffix()), crate::priority::PROGRAM).at(priority.display())?;
-    }
     let mut checkout = args.checkout();
     if let Some((source, _)) = &mut checkout && args.staged {
         let staging = paths::data_home().join("staging/source");

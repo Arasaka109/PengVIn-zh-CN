@@ -176,6 +176,9 @@ pengvin_core::section! {
         #[title = "CPU affinity"]
         #[help = "Split keeps title threads on separate cores. All cores lets Linux decide."]
         pub affinity: Affinity = Affinity::Split,
+        #[title = "Docked power"]
+        #[help = "Lets the Xbox Ally X use 45 W while it is plugged in. Needs CPU priority."]
+        pub docked_power: bool = false,
         #[help = "First person as the fourth step of the View button's camera, and an entry of the camera menu."]
         pub first_person: bool = true,
         #[help = "Higher frame rate in crowded streets. Distant and hidden people, traffic and sound update less often."]

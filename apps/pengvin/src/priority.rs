@@ -1,12 +1,30 @@
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 
+use pengvin_core::paths;
 use pengvin_linux::priority::{FOLDERS, socket};
 
 use crate::setup::tool;
 
-pub const PROGRAM: &str = "pengvin-priority";
+static PROGRAM: &[u8] = include_bytes!("../../pengvin-priority/signed/pengvin-priority");
 const INSTALLED: &str = "usr/local/libexec/pengvin-priority";
+const SIGNATURE: usize = 64;
+const LAUNCHERS: &str = "etc/pengvin-priority";
+const PKEXEC: &str = "/usr/bin/pkexec";
+const FIRST: &str = r#"set -eu
+umask 022
+mkdir -p /usr/local/libexec
+folder=$(mktemp -d /usr/local/libexec/.pengvin-priority.XXXXXX)
+trap 'rm -rf "$folder"' EXIT
+head -c 16777216 -- "$1" >"$folder/program"
+if ! printf '%s  %s\n' "$2" "$folder/program" | sha256sum --check --status; then
+  echo 'Another program changed the file.' >&2
+  exit 1
+fi
+chmod 700 "$folder/program"
+shift 2
+"$folder/program" "$@""#;
 const DISMISSED: i32 = 126;
 const REFUSED: i32 = 127;
 
@@ -25,21 +43,39 @@ pub struct Status {
     pub other: Option<String>,
 }
 
-fn bundled() -> Option<PathBuf> {
-    std::env::current_exe().ok()?.canonicalize().ok().map(|exe| exe.with_file_name(PROGRAM)).filter(|program| program.is_file())
+pub fn docks() -> bool {
+    std::fs::read_to_string("/sys/class/dmi/id/board_name").is_ok_and(|board| board.trim() == "RC73XA")
+}
+
+fn bundled() -> u32 {
+    let release = PROGRAM.len().checked_sub(SIGNATURE).and_then(|end| PROGRAM[..end].last_chunk());
+    release.map_or(0, |release| u32::from_le_bytes(*release))
+}
+
+fn launcher() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
+    let versions = crate::install::versions().canonicalize().ok();
+    Some(versions.filter(|versions| exe.parent().and_then(Path::parent) == Some(versions)).unwrap_or(exe))
+}
+
+fn known(host: &Path) -> bool {
+    let list = host.join(LAUNCHERS).join(unsafe { libc::getuid() }.to_string());
+    let known = std::fs::read_to_string(list).unwrap_or_default();
+    launcher().is_some_and(|launcher| known.lines().any(|known| Path::new(known) == launcher))
 }
 
 pub fn host() -> PathBuf {
     if tool::in_container() && Path::new("/run/host/usr").is_dir() { "/run/host".into() } else { "/".into() }
 }
 
-fn found(program: &str) -> bool {
-    std::env::var_os("PATH").is_some_and(|path| std::env::split_paths(&path).any(|folder| folder.join(program).is_file()))
+fn installed(host: &Path) -> Option<u32> {
+    let output = Command::new(host.join(INSTALLED)).arg("version").stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
+    let said = String::from_utf8(output.stdout).ok()?;
+    said.strip_prefix("release ")?.split_whitespace().next()?.parse().ok()
 }
 
-fn version(program: &Path) -> Option<String> {
-    let output = Command::new(program).arg("version").stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
-    output.status.success().then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+fn listens() -> bool {
+    FOLDERS.iter().any(|folder| socket(folder).exists())
 }
 
 fn other() -> Option<String> {
@@ -54,12 +90,14 @@ pub fn status() -> Status {
         && Path::new("/sys/kernel/btf/vmlinux").is_file()
         && host.join("run/systemd/system").is_dir()
         && !host.join("etc/NIXOS").exists()
-        && (host != Path::new("/") || found("pkexec"));
-    let Some(program) = bundled().filter(|_| ready) else { return Status::default() };
-    let on = FOLDERS.iter().any(|folder| socket(folder).exists());
-    let state = match on {
+        && host.join(PKEXEC.trim_start_matches('/')).is_file();
+    if !ready {
+        return Status::default();
+    }
+    let state = match listens() {
         false => State::Off,
-        true if version(&program) != version(&host.join(INSTALLED)) => State::Old,
+        true if installed(&host).is_none() => State::Old,
+        true if !known(&host) => State::Off,
         true => State::On,
     };
     Status { state, other: other() }
@@ -71,17 +109,44 @@ pub enum Asked {
     Failed(String),
 }
 
-pub fn ask(on: bool) -> Asked {
-    let Some(program) = bundled() else { return Asked::Failed("This build came without it.".into()) };
-    let mut command = if host() == Path::new("/") {
-        Command::new("pkexec")
+pub fn update() {
+    let host = host();
+    if !listens() || !known(&host) || installed(&host).is_none_or(|installed| installed >= bundled()) {
+        return;
+    }
+    match pengvin_linux::priority::update(PROGRAM) {
+        Ok(()) => tracing::info!(release = bundled(), "CPU priority: updated"),
+        Err(why) => tracing::warn!(why, "CPU priority: not updated"),
+    }
+}
+
+fn as_root(on: bool, launcher: &Path) -> std::io::Result<Output> {
+    let host = host();
+    let mut command = if host == Path::new("/") {
+        Command::new(PKEXEC)
     } else {
         let mut command = Command::new("distrobox-host-exec");
-        command.arg("pkexec");
+        command.arg(PKEXEC);
         command
     };
+    let trusted = if on { installed(&host).is_some() } else { host.join(INSTALLED).is_file() };
+    let mut copy = None;
+    if trusted {
+        command.arg(Path::new("/").join(INSTALLED));
+    } else {
+        let mut file = tempfile::Builder::new().prefix(".priority.").tempfile_in(paths::data_home())?;
+        file.write_all(PROGRAM)?;
+        command.args(["/bin/sh", "-c", FIRST, "pengvin-priority"]).arg(file.path()).arg(tool::sha256(PROGRAM));
+        copy = Some(file);
+    }
     let user = unsafe { libc::getuid() }.to_string();
-    let output = command.arg(&program).arg(if on { "install" } else { "remove" }).arg(user).stdin(Stdio::null()).output();
+    let output = command.arg(if on { "install" } else { "remove" }).arg(user).arg(launcher).stdin(Stdio::null()).output();
+    drop(copy);
+    output
+}
+
+pub fn ask(on: bool) -> Asked {
+    let output = launcher().ok_or_else(|| ErrorKind::NotFound.into()).and_then(|launcher| as_root(on, &launcher));
     let output = match output {
         Ok(output) => output,
         Err(error) => return Asked::Failed(error.to_string()),

@@ -250,6 +250,7 @@ rows! {
         "Hardware": [
             "title.console" Launcher NextLaunch,
             "title.affinity" Launcher NextLaunch,
+            "title.docked_power" Launcher NextLaunch,
             "driver.vulkan" Hidden NextLaunch,
             "driver.gpu" Hidden NextLaunch,
             "driver.env" Hidden NextLaunch,

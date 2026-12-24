@@ -659,6 +659,10 @@ pub fn lookup(key: &str) -> Option<Impact> {
             en("Adds a fourth camera view through your character's eyes on foot and in vehicles."),
             en("The option itself costs little, though the new view can change GPU load."),
         ),
+        "title.docked_power" => (
+            en("Keeps the picture as it is."),
+            en("Raises FPS where the graphics are the limit, with more heat and fan noise."),
+        ),
         "run.precompile" => (
             en("Prepares effects ahead of time without changing how they look."),
             en("Preparing more at launch can mean a longer wait but fewer hitches later."),

@@ -4882,6 +4882,7 @@ dependencies = [
 name = "pengvin-priority"
 version = "0.3.2"
 dependencies = [
+ "ed25519-dalek",
  "libc",
 ]
 

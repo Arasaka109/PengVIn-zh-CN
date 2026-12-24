@@ -337,7 +337,7 @@ fn discover(exe: &Path, mode: Mode) -> Result<Discovery<'_>> {
         if let Err(error) = pengvin_linux::thread::open_nursery() {
             tracing::warn!(%error, "threads started by background work keep its low priority");
         }
-        if let Err(error) = pengvin_linux::priority::ask() {
+        if let Err(error) = pengvin_linux::priority::ask(settings.title.docked_power) {
             tracing::warn!(%error, "CPU priority was not asked for");
         }
         if scene_run() {
