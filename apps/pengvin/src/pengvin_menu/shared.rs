@@ -68,6 +68,7 @@ keys! {
     ADAPTIVE_TRIGGERS = "input.adaptive_triggers";
     TRIGGER_STRENGTH = "input.trigger_strength";
     RUMBLE_STRENGTH = "input.rumble_strength";
+    STEAM_HAPTICS = "input.steam_haptics";
     HAPTICS_STRENGTH = "input.haptics_strength";
     LIGHT_BAR_COLOR = "input.light_bar_color";
     LIGHT_BAR_LEVEL = "input.light_bar_level";

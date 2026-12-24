@@ -268,6 +268,35 @@ unsafe impl Sync for Probe {}
 
 static PROBE: OnceLock<Option<Probe>> = OnceLock::new();
 static HOOKS: OnceLock<Hooks> = OnceLock::new();
+static HOOK_RESULT: OnceLock<i32> = OnceLock::new();
+
+fn try_set_driver_hooks(device: VkDevice, set: SetHooks) -> i32 {
+    *HOOK_RESULT.get_or_init(|| {
+        let hooks = HOOKS.get_or_init(|| Hooks {
+            schema: pengvin_probe::facts::digest(),
+            user: std::ptr::null_mut(),
+            fact,
+            state,
+            room,
+            deep,
+            origin,
+        });
+        unsafe { set(device, hooks) }
+    })
+}
+
+pub(crate) fn use_query_stamping(device: VkDevice, real: super::ffi::PFN_vkGetDeviceProcAddr) -> bool {
+    if device == 0 {
+        return true;
+    }
+    let has_begin = unsafe { real(device, c"vkCmdBeginStampsPENGVIN".as_ptr()) }.is_some();
+    let set = unsafe { real(device, c"vkSetProbeHooksPENGVIN".as_ptr()) }
+        .map(|f| unsafe { std::mem::transmute_copy::<super::ffi::PFN_vkVoidFunction, SetHooks>(&f) });
+    match (has_begin, set) {
+        (true, Some(set)) => try_set_driver_hooks(device, set) != 0,
+        _ => true,
+    }
+}
 
 fn probe() -> Option<&'static Probe> {
     if !pengvin_probe::wired() {
@@ -316,14 +345,21 @@ fn start() -> Option<Probe> {
         found::<EndStamps>(ctx, c"vkCmdEndStampsPENGVIN"),
     ) {
         (Some(set), Some(begin), Some(tag), Some(end)) => {
-            let stamps = Stamps::allocate(ctx)?;
-            let hooks = HOOKS.get_or_init(|| Hooks { schema: pengvin_probe::facts::digest(), user: std::ptr::null_mut(), fact, state, room, deep, origin });
-            let result = unsafe { set(ctx.device, hooks) };
+            let result = try_set_driver_hooks(ctx.device, set);
             if result != 0 {
-                tracing::warn!(result, schema = hooks.schema, "profiling: RADV rejected the GPU timestamp schema; rebuild with matching probe hooks");
-                return None;
+                tracing::warn!(
+                    result,
+                    schema = pengvin_probe::facts::digest(),
+                    "profiling: RADV rejected the GPU timestamp schema; falling back to Vulkan timestamp queries"
+                );
+                Stamper::Queries(Box::new(queries::start(ctx)?))
+            } else {
+                let Some(stamps) = Stamps::allocate(ctx) else {
+                    unsafe { set(ctx.device, std::ptr::null()) };
+                    return None;
+                };
+                Stamper::Driver { begin, tag, end, stamps: Box::new(Stamps::new(stamps)) }
             }
-            Stamper::Driver { begin, tag, end, stamps: Box::new(Stamps::new(stamps)) }
         }
         (None, None, None, None) => Stamper::Queries(Box::new(queries::start(ctx)?)),
         _ => {

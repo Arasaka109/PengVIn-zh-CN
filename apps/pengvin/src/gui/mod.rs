@@ -3584,11 +3584,11 @@ fn opened(args: Args) -> Result<(), String> {
         if waiting && matches!(state, slint::RenderingState::AfterRendering) {
             waiting = false;
             if report { report_opened(); }
-            if show_fluxer { return; }
             let window = window.clone();
             slint::Timer::single_shot(std::time::Duration::ZERO, move || {
                 if let Some(ui) = window.upgrade() {
-                    ui.invoke_play_intro();
+                    pengvin_gui::window::fit_monitor(&ui);
+                    if !show_fluxer { ui.invoke_play_intro(); }
                 }
             });
         }
@@ -3601,6 +3601,10 @@ fn opened(args: Args) -> Result<(), String> {
     // A renderer without frame notifications plays it straight away.
     if notified.is_err() {
         if report { slint::Timer::single_shot(std::time::Duration::ZERO, report_opened); }
+        let window = app.ui.as_weak();
+        slint::Timer::single_shot(std::time::Duration::ZERO, move || {
+            if let Some(ui) = window.upgrade() { pengvin_gui::window::fit_monitor(&ui); }
+        });
         if !show_fluxer { app.ui.invoke_play_intro(); }
     }
     app.desk.borrow_mut().live = true;

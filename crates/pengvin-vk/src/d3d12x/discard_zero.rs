@@ -235,7 +235,7 @@ fn rows_from(text: &str) -> Vec<Row> {
 const PERFORMANCE: ((u32, u32), (u32, u32)) = ((1920, 1080), (3840, 2160));
 const PERFORMANCE_ROWS: std::ops::RangeInclusive<u32> = 167..=245;
 const QUALITY_1080P: ((u32, u32), (u32, u32)) = ((1280, 720), (1920, 1080));
-const QUALITY_1080P_ONLY_ROWS: std::ops::RangeInclusive<u32> = 275..=286;
+const QUALITY_1080P_ROWS: std::ops::RangeInclusive<u32> = 246..=289;
 
 fn built_in() -> &'static [Row] {
     static ROWS: OnceLock<Vec<Row>> = OnceLock::new();
@@ -253,7 +253,7 @@ fn resolve(rows: &[Row], render: (u32, u32), output: (u32, u32)) -> HashMap<Clas
         if PERFORMANCE_ROWS.contains(&row.id) && !row.need && (render, output) != PERFORMANCE {
             continue;
         }
-        if QUALITY_1080P_ONLY_ROWS.contains(&row.id) && !row.need && (render, output) != QUALITY_1080P {
+        if QUALITY_1080P_ROWS.contains(&row.id) && !row.need && (render, output) != QUALITY_1080P {
             continue;
         }
         for class in row.classes(render, output) {

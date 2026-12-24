@@ -89,6 +89,8 @@ pub struct Decided {
     pub recording_stock_fallback: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub recording_wide: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recording_threads_cap: Option<u8>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -139,6 +141,13 @@ impl Decided {
                     && asked.lighting_first != Switch::On
                     && launch.recording_cores >= pengvin_game::recording_threads::WIDEST
             }),
+            recording_threads_cap: launch.and_then(|launch| {
+                if !launch.recording_defaulted || !launch.retail_build || asked.recording_threads.0 <= 6 {
+                    return None;
+                }
+                let capped = launch.recording_cores.clamp(6, asked.recording_threads.0 as usize) as u8;
+                (u32::from(capped) < asked.recording_threads.0).then_some(capped)
+            }),
         }
     }
 
@@ -173,6 +182,10 @@ impl Decided {
                 }
             } else if self.recording_wide && entry.key == "experiments.recording_threads" {
                 entry.value = Some((pengvin_game::recording_threads::WIDEST as i64).into());
+            } else if let Some(capped) = self.recording_threads_cap
+                && entry.key == "experiments.recording_threads"
+            {
+                entry.value = Some(i64::from(capped).into());
             }
         }
         entries

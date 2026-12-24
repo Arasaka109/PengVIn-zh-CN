@@ -140,6 +140,7 @@ pub(crate) const RETIRED: &[Retired] = &[
     Retired { key: "dev.pager_vram", now: Now::Always(Lit::Bool(true)) },
     Retired { key: "dev.targets_on_card", now: Now::Always(Lit::Str("auto")) },
     Retired { key: "dev.glass_scene", now: Now::Always(Lit::Bool(true)) },
+    Retired { key: "graphics.vrs_enabled", now: Now::Gone(Kind::Bool, "Variable Rate Shading did nothing before 0.3.2 and now blurs textures; turn it on again to use it") },
     Retired { key: "graphics.rt_local_shadow_fix", now: Now::Always(Lit::Bool(true)) },
     Retired { key: "dev.dlss_frame_generation_camera", now: Now::Always(Lit::Bool(true)) },
     Retired { key: "dev.arena", now: Now::Always(Lit::Bool(false)) },

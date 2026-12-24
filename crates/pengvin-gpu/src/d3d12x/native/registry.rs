@@ -139,6 +139,7 @@ shaders! {
         architectures: &[Architecture::Rdna2],
         lds_dwords: 0,
         uses_raw_desc: true,
+        automatic: true,
     }
     vehicle_skin4_gfx103("vehicle.mesh", ["-DPENGVIN_GFX103", "-DPENGVIN_SKIN4"]) {
         stage: Mesh,
@@ -146,6 +147,7 @@ shaders! {
         architectures: &[Architecture::Rdna2],
         lds_dwords: 0,
         uses_raw_desc: true,
+        automatic: true,
     }
     vehicle_nodeform_gfx103("vehicle.mesh", ["-DPENGVIN_GFX103", "-DPENGVIN_NO_DEFORM"]) {
         stage: Mesh,
@@ -153,6 +155,7 @@ shaders! {
         architectures: &[Architecture::Rdna2],
         lds_dwords: 0,
         uses_raw_desc: true,
+        automatic: true,
     }
     vehicle_nvidia("vehicle.mesh", ["-g0"]) {
         stage: Mesh(Rebased, F32),
@@ -181,6 +184,7 @@ shaders! {
         architectures: &[Architecture::Rdna2],
         lds_dwords: 0,
         uses_raw_desc: true,
+        automatic: true,
     }
     vehicle_nodeform_pixel("vehicle.frag", ["-DPENGVIN_NO_DEFORM"]) {
         stage: Pixel,
@@ -188,6 +192,7 @@ shaders! {
         architectures: &[Architecture::Rdna2],
         lds_dwords: 0,
         uses_raw_desc: true,
+        automatic: true,
     }
     vehicle_pixel_gfx12("vehicle.frag", ["-DPENGVIN_GFX12"]) {
         stage: Pixel(Quad, F32),

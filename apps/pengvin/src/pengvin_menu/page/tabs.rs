@@ -209,6 +209,7 @@ static PLACED: &[Setting] = &[
     slider(SID_TRIGGER_STRENGTH, (0x5056_0471, c"Trigger Strength"), (0x5056_0472, c"Set to 0 to release the DualSense triggers."), pengvin_game::pad_effects::TriggerStrength::STEPS)
         .locked(|| (!draft::adaptive_triggers()).then_some(0)),
     slider(SID_RUMBLE_STRENGTH, (0x5056_0473, c"Rumble Strength"), (0x5056_0474, c"Set to 0 to turn off rumble."), pengvin_hle::settings::RumbleStrength::STEPS),
+    toggle(SID_STEAM_HAPTICS, (0x5056_0486, c"Steam Controller HD Haptics"), (0x5056_0487, c"Use PengVIn’s rumble strength for detailed grip feedback over USB or the Puck.")),
     slider(SID_HAPTICS_STRENGTH, (0x5056_0475, c"USB Haptics Strength"), (0x5056_0476, c"How strongly a wired DualSense's haptics play."), pengvin_game::haptics::HapticsStrength::STEPS),
     toggle(SID_CONTROLLER_SPEAKER, (0x5056_0463, c"DualSense Speaker"), (0x5056_0464, c"Route controller audio to the DualSense speaker (wired only). Off sends it to the main audio output.")),
     choice(SID_LIGHT_BAR_COLOR, (0x5056_0480, c"Light Bar Color"), (0x5056_0481, c"Follow the title or choose a fixed light bar color."), Last::Fixed(LightBarColor::ALL.len() as i32 - 1), Label::Each(color_label)),

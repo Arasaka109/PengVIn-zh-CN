@@ -2,8 +2,17 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_ray_query : require
+#extension GL_EXT_ray_flags_primitive_culling : require
 #extension GL_EXT_spirv_intrinsics : require
 #extension GL_KHR_shader_subgroup_basic : require
+// Emit SPV_KHR_ray_traversal_primitive_culling + RayTraversalPrimitiveCullingKHR (4478):
+// glslang folds gl_RayFlagsSkipAABBEXT to a plain uint constant without declaring the capability.
+spirv_instruction(
+    extensions = ["SPV_KHR_ray_traversal_primitive_culling"],
+    capabilities = [4478],
+    id = 83
+) uint rayFlagSkipAABBs(uint flag);
+#define RAY_FLAG_SKIP_AABBS rayFlagSkipAABBs(gl_RayFlagsSkipAABBEXT)
 #ifdef PROBE_TRACE_RAW
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer DescMem {
     uvec4 q[];

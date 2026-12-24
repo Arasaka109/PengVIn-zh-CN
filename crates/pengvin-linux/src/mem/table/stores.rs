@@ -131,6 +131,19 @@ impl Stored {
             // SAFETY: MAP_FIXED over `piece`, guest pages this table holds (a reservation or the
             // store's window), from the store's own `fd` at an offset `pieces` took from it.
             let got = unsafe { libc::mmap(to, piece.len, prot, flags, fd, from) };
+            if got == to
+                && self.pages.kind == Kind::Ram
+                && self.pages.ours
+                && self.pages.bytes >= SHORT
+                && (piece.at & (SHORT - 1)) == ((from as usize) & (SHORT - 1))
+            {
+                // SAFETY: `to..to + piece.len` was just mapped from our own large-page memfd
+                // with matching 2 MiB phase; `MADV_HUGEPAGE` enables PMD mappings and VMA merging
+                // across consecutive pieces of the same slab under `shmem_enabled=advise`.
+                unsafe {
+                    libc::madvise(to, piece.len, libc::MADV_HUGEPAGE);
+                }
+            }
             return (got == to).then_some(()).ok_or_else(Refused::kernel);
         }
         let span = piece.within + piece.len;

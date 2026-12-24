@@ -12,8 +12,8 @@ use crate::vk::tape;
 
 const MAX_PENDING: usize = 512;
 const RESET_TOGETHER: usize = 32;
-const SPARE: usize = 16;
-const LOCAL_BATCH: usize = 4;
+const SPARE: usize = 32;
+const LOCAL_BATCH: usize = 16;
 const IDLE: Duration = Duration::from_secs(5);
 
 struct LocalCache(SmallVec<[(u32, VkCommandBuffer); LOCAL_BATCH]>);
@@ -180,6 +180,7 @@ extern "C" fn stop() {
 
 fn resetting() {
     crate::topology::pin_background_worker();
+    pengvin_linux::thread::lower_current(5);
     let mut batch: Vec<(u32, VkCommandBuffer, VkCommandPool)> = Vec::new();
     loop {
         {

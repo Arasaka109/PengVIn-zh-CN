@@ -747,6 +747,7 @@ pub struct Controllers {
     resting: Vec<LeftOut>,
     unfit: Vec<Found>,
     steam: Vec<(u64, steam::Controller)>,
+    has_steam_grips: bool,
     manual: Vec<PathBuf>,
     focused: bool,
     scanned: Option<Instant>,
@@ -818,7 +819,8 @@ impl Controllers {
 
     fn scan(&mut self, dev: &Path, sys: &Path, ignored: &[(u16, u16)]) {
         let found = pad::scan(dev, sys);
-        let clients = pad::steam_clients(dev, sys);
+        let (clients, has_grips) = pad::steam_interfaces(dev, sys, false);
+        self.has_steam_grips = has_grips;
         self.manual.retain(|node| node.exists());
         self.failures.retain(|node, _| found.iter().any(|f| f.event == *node) || clients.iter().any(|c| c.node == *node));
         self.left_out
@@ -945,6 +947,30 @@ impl Controllers {
     /// can instead release navigation ownership until the device is readable again.
     pub fn is_readable(&self, id: u64) -> bool {
         self.pads.iter().find(|pad| pad.id == id).is_none_or(|pad| pad.read_failure.is_none())
+    }
+
+    /// The physical HID worker validates Steam's slot metadata. Never route
+    /// grip output to a second controller or take the virtual pad's inputs.
+    pub fn steam_grips(&self, seats: &[Option<u64>], strength: f32) -> Option<u64> {
+        // All Steam Input pads look alike. Only consider taking over rumble
+        // if a physical Steam Controller or receiver was also present.
+        if !self.has_steam_grips {
+            steam::grips::route(None, strength);
+            return None;
+        }
+        let mut candidates = self.pads.iter().filter_map(|pad| {
+            let found = &pad.pad.found;
+            if (found.vendor, found.product) != (0x28de, 0x11ff) {
+                return None;
+            }
+            let slot = found.name.strip_prefix("Microsoft X-Box 360 pad ")?.parse::<u8>().ok()?;
+            Some((pad.id, slot))
+        });
+        let pair = candidates.next().filter(|(id, _)| {
+            self.focused && self.steam.is_empty() && candidates.next().is_none() && seats.contains(&Some(*id))
+        });
+        let playing = steam::grips::route(pair.map(|(_, slot)| slot), strength);
+        pair.filter(|_| playing).map(|(id, _)| id)
     }
 
     /// Per seat: whether the pad seated there pressed Create (a camera change) on this read.

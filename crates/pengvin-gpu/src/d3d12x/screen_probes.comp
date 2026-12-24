@@ -34,11 +34,11 @@ bool closest(vec3 origin, vec3 direction, float extent, uint phase, inout Volume
     rayQueryEXT q;
 #ifdef SCREEN_PROBES_FAST
     rayQueryInitializeEXT(q, accelerationStructureEXT(va),
-                          gl_RayFlagsOpaqueEXT | gl_RayFlagsCullBackFacingTrianglesEXT,
+                          gl_RayFlagsOpaqueEXT | gl_RayFlagsCullBackFacingTrianglesEXT | RAY_FLAG_SKIP_AABBS,
                           0xdau, origin, 0.0, direction, extent);
     while (rayQueryProceedEXT(q)) {}
 #else
-    rayQueryInitializeEXT(q, accelerationStructureEXT(va), gl_RayFlagsCullBackFacingTrianglesEXT,
+    rayQueryInitializeEXT(q, accelerationStructureEXT(va), gl_RayFlagsCullBackFacingTrianglesEXT | RAY_FLAG_SKIP_AABBS,
                           0xdau, origin, 0.0, direction, extent);
     while (rayQueryProceedEXT(q)) {
         if (rayQueryGetIntersectionTypeEXT(q, false) != gl_RayQueryCandidateIntersectionTriangleEXT) continue;
@@ -96,7 +96,7 @@ bool visibility(vec3 origin, vec3 direction, float distance, out bool inside) {
 #else
     float maxT = 10000.0;
 #endif
-    rayQueryInitializeEXT(q, accelerationStructureEXT(va), gl_RayFlagsNoOpaqueEXT, 255u, origin, 0.0, direction, maxT);
+    rayQueryInitializeEXT(q, accelerationStructureEXT(va), gl_RayFlagsNoOpaqueEXT | RAY_FLAG_SKIP_AABBS, 255u, origin, 0.0, direction, maxT);
     float front = maxT;
     float back = maxT;
     while (rayQueryProceedEXT(q)) {

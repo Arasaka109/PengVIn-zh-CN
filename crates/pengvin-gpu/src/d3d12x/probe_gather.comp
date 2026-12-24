@@ -143,7 +143,7 @@ Surface gather(Ray ray, float range, bool farEnabled, inout Layers layers) {
         if (address == 0ul || !(limit > 0.0) || isinf(limit)) continue;
         rayQueryEXT query;
         vec3 start = fma(ray.dir, vec3(advance), ray.start);
-        rayQueryInitializeEXT(query, accelerationStructureEXT(address), gl_RayFlagsNoOpaqueEXT, 0x58u, start, 0.0, ray.dir, limit);
+        rayQueryInitializeEXT(query, accelerationStructureEXT(address), gl_RayFlagsNoOpaqueEXT | RAY_FLAG_SKIP_AABBS, 0x58u, start, 0.0, ray.dir, limit);
         while (rayQueryProceedEXT(query)) {
             if (rayQueryGetIntersectionTypeEXT(query, false) != gl_RayQueryCandidateIntersectionTriangleEXT) continue;
             float t = rayQueryGetIntersectionTEXT(query, false);
@@ -212,7 +212,7 @@ bool enclosed(Ray ray, float t) {
 #else
     float maxRange = horizon;
 #endif
-    rayQueryInitializeEXT(query, accelerationStructureEXT(address), gl_RayFlagsNoOpaqueEXT, 255u, ray.start, 0.0, ray.dir, maxRange);
+    rayQueryInitializeEXT(query, accelerationStructureEXT(address), gl_RayFlagsNoOpaqueEXT | RAY_FLAG_SKIP_AABBS, 255u, ray.start, 0.0, ray.dir, maxRange);
     float entry = maxRange, end = maxRange;
     while (rayQueryProceedEXT(query)) {
         if (rayQueryGetIntersectionTypeEXT(query, false) != gl_RayQueryCandidateIntersectionTriangleEXT) continue;

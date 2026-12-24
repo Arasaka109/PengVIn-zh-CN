@@ -68,7 +68,7 @@ groups! {
         water_simulation_quality, water_surface_wave_sim_quality, water_tessellation_quality,
     ],
     "Image and performance": [
-        motion_blur, motion_blur_limit, motion_blur_scale, sharpen_enabled, ssro_sample_count, vrs_enabled,
+        motion_blur, motion_blur_limit, motion_blur_scale, sharpen_enabled, ssro_sample_count, coarse_shading,
         transfer_queues_enabled,
     ],
 }

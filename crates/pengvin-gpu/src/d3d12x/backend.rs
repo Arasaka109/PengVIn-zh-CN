@@ -291,7 +291,7 @@ pub(crate) struct VkBackend {
     pub(super) grouped_compute: Option<crate::vk::generated::ComputeCommands>,
     pub host_gfx: pengvin_shader::HostGfx,
     shader_target: pengvin_shader::Target,
-    gfx1151_buffers: bool,
+    gfx115_buffers: bool,
     pub descriptors: crate::d3d12x::descriptors::DescriptorBackend,
     pub(super) object_store: crate::d3d12x::object_store::ObjectStore,
     families: Option<Box<families::Families>>,
@@ -576,7 +576,7 @@ fn make_backend(why: &mut String) -> Option<VkBackend> {
         return None;
     }
 
-    let gfx1151_buffers = ctx.radeon_8060s()
+    let gfx115_buffers = ctx.gfx11_5()
         && shader_target.gfx == pengvin_shader::HostGfx::Gfx11
         && shader_target.addresses == pengvin_shader::spirv::Addresses::Identity
         && shader_target.descriptors == pengvin_shader::spirv::Descriptors::Raw;
@@ -596,7 +596,7 @@ fn make_backend(why: &mut String) -> Option<VkBackend> {
         ?host_gfx,
         shader_target = crate::vk::host::describe_target(&shader_target),
         gfx11_native_buffers,
-        gfx1151_buffers,
+        gfx115_buffers,
         "d3d12x Vulkan 1.4 backend attached to single VkContext"
     );
 
@@ -645,7 +645,7 @@ fn make_backend(why: &mut String) -> Option<VkBackend> {
         grouped_compute: unsafe { crate::vk::generated::ComputeCommands::new(ctx, pipeline_layout) },
         host_gfx,
         shader_target,
-        gfx1151_buffers,
+        gfx115_buffers,
         descriptors,
         object_store,
         families: shader_families,
@@ -2112,6 +2112,7 @@ pub(super) struct Recipe<'a> {
     pub stage: HwStage,
     pub id: u32,
     pub full_groups: bool,
+    pub mip_bias: i16,
 }
 
 impl<'a> Recipe<'a> {
@@ -2119,8 +2120,9 @@ impl<'a> Recipe<'a> {
         let code = code.into();
         let id = pengvin_shader::spirv::program_id(&code);
         let full_groups = pengvin_shader::spirv::full_compute_waves(input.threads);
+        let mip_bias = input.mip_bias;
         let options = options_for(id, &code, stage, input);
-        Self { code, id, options, stage, program: Program::Title, full_groups }
+        Self { code, id, options, stage, program: Program::Title, full_groups, mip_bias }
     }
 
     pub(super) fn resolve(code: impl Into<std::borrow::Cow<'a, [u8]>>, stage: HwStage, input: StageInputs) -> Self {
@@ -2139,6 +2141,7 @@ impl<'a> Recipe<'a> {
 
     pub(super) fn use_title(&mut self) {
         self.program = super::native::fix_low_gi(&self.code, &self.options)
+            .or_else(|| super::imposters::sharpen(self.id, &self.code, self.mip_bias))
             .map_or(Program::Title, Program::Corrected);
     }
 
@@ -2154,7 +2157,7 @@ impl<'a> Recipe<'a> {
         let options = if validate {
             stripped = self.options.clone();
             stripped.strip_custom_ext_for_validation = true;
-            stripped.gfx1151_buffers = false;
+            stripped.gfx115_buffers = false;
             &stripped
         } else {
             &self.options
@@ -2347,7 +2350,7 @@ fn options_for(id: u32, code: &[u8], stage: HwStage, input: StageInputs) -> Shad
         sun_alpha: super::pro_shadows::sun_alpha(id),
         raw_reflections: crate::external::raw::offered() && pengvin_shader::spirv::raw_reflection_program(id),
         target,
-        gfx1151_buffers: initialized().is_some_and(|vk| vk.gfx1151_buffers),
+        gfx115_buffers: initialized().is_some_and(|vk| vk.gfx115_buffers),
         card_formats: super::card_formats::formats(),
         card_missed: super::card_formats::missed(),
         rq_null_tlas_counter: super::rq_null_tlas::counter(&target),

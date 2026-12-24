@@ -3053,6 +3053,8 @@ fn merge_rumble(title: (u16, u16), mods: (u16, u16), strength: f32) -> (u16, u16
 #[derive(Default)]
 struct Shaking {
     owner: Option<u64>,
+    /// Only this pad gets the title's motor effects through the grip stream.
+    grips: Option<u64>,
     title: (u16, u16),
     mods: [(u16, u16); PADS],
     sent: [Option<(u64, (u16, u16))>; PADS],
@@ -3060,8 +3062,9 @@ struct Shaking {
 
 impl Shaking {
     /// Levels for `slot`'s motors now.
-    fn levels(&self, slot: usize, strength: f32) -> (u16, u16) {
-        merge_rumble(self.title, self.mods[slot], strength)
+    fn levels(&self, slot: usize, id: u64, strength: f32) -> (u16, u16) {
+        let title = if self.grips == Some(id) || strength == 0.0 { (0, 0) } else { self.title };
+        merge_rumble(title, self.mods[slot], strength)
     }
 
     /// The title asked for `title`: every seat gets it (raised by mods' requests), as before mods.
@@ -3073,9 +3076,12 @@ impl Shaking {
         mut send: impl FnMut(usize, u64, (u16, u16)) -> bool,
     ) {
         self.title = title;
+        if self.grips.is_some() {
+            pengvin_linux::input::steam::grips::set_motors(title);
+        }
         for (slot, seat) in seats.iter().enumerate() {
             if let Some(id) = *seat {
-                let levels = self.levels(slot, strength);
+                let levels = self.levels(slot, id, strength);
                 if send(slot, id, levels) {
                     self.sent[slot] = Some((id, levels));
                 }
@@ -3090,14 +3096,23 @@ impl Shaking {
         mods: [(u16, u16); pengvin_runtime::mods::MAX_PAD_SLOTS],
         seats: &[Option<u64>; PADS],
         strength: f32,
-        mut send: impl FnMut(usize, u64, (u16, u16)) -> bool,
+        send: impl FnMut(usize, u64, (u16, u16)) -> bool,
     ) {
         for (slot, levels) in self.mods.iter_mut().enumerate() {
             *levels = mods.get(slot).copied().unwrap_or_default();
         }
+        self.refresh(seats, strength, send);
+    }
+
+    fn refresh(
+        &mut self,
+        seats: &[Option<u64>; PADS],
+        strength: f32,
+        mut send: impl FnMut(usize, u64, (u16, u16)) -> bool,
+    ) {
         for (slot, seat) in seats.iter().enumerate() {
             let Some(id) = *seat else { continue };
-            let levels = self.levels(slot, strength);
+            let levels = self.levels(slot, id, strength);
             let was = self.sent[slot].filter(|(sent_id, _)| *sent_id == id).map_or((0, 0), |(_, l)| l);
             if levels != was && send(slot, id, levels) {
                 self.sent[slot] = Some((id, levels));
@@ -3109,6 +3124,9 @@ impl Shaking {
     // A later mod pulse must not bring back the previous session's title levels.
     fn set_owner(&mut self, owner: Option<u64>) {
         if self.owner != owner {
+            if self.grips.is_some() {
+                pengvin_linux::input::steam::grips::set_motors((0, 0));
+            }
             *self = Self { owner, ..Self::default() };
         }
     }
@@ -3378,17 +3396,35 @@ mod x11_host {
                     ..Default::default()
                 })
                 .collect();
-            // Mods' rumble: one atomic load while no mod asks.
-            if let Some(asked) = pengvin_runtime::mods::mod_rumble(Instant::now()) {
+            // The title might not repeat a sustained request when the grips
+            // take over or fail. Refresh the affected motors on that poll.
+            let mods = pengvin_runtime::mods::mod_rumble(Instant::now());
+            let grips = if pengvin_linux::input::steam::grips::enabled() {
+                let strength = owner.map_or(0.0, |_| rumble_strength().get());
+                self.pads.steam_grips(&self.pad_slots, strength)
+            } else {
+                None
+            };
+            let changed = self.shaking.grips != grips;
+            if changed {
+                self.shaking.grips = grips;
+                pengvin_linux::input::steam::grips::set_motors(grips.map_or((0, 0), |_| self.shaking.title));
+            }
+            if mods.is_some() || changed {
                 let strength = rumble_strength().get();
                 let (rumble, pads) = (&mut self.rumble, &mut self.pads);
-                self.shaking.mods(asked, &self.pad_slots, strength, |slot, id, levels| {
+                let send = |slot, id, levels: (u16, u16)| {
                     let sent = rumble.request(slot, id, levels, owner);
                     if sent {
                         pads.rumble(id, levels.0, levels.1);
                     }
                     sent
-                });
+                };
+                if let Some(asked) = mods {
+                    self.shaking.mods(asked, &self.pad_slots, strength, send);
+                } else {
+                    self.shaking.refresh(&self.pad_slots, strength, send);
+                }
             }
             Sample {
                 pads: filtered,

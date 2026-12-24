@@ -603,9 +603,9 @@ pub fn lookup(key: &str) -> Option<Impact> {
             en("More samples may clean up edges where objects block reflections on screen."),
             en("Taking more samples can cost GPU time on reflective surfaces."),
         ),
-        "graphics.vrs_enabled" => (
-            en("Lets the title shade selected passes at coarser pixel rates."),
-            en("Can save a small amount of GPU work on devices with hardware VRS."),
+        "graphics.coarse_shading" => (
+            en("Blurs textures, which can shimmer in motion."),
+            en("Saves GPU time on cards with hardware VRS."),
         ),
         "graphics.transfer_queues_enabled" => (
             en("Lets the GPU copy new scenery while drawing, keeping detail the same."),

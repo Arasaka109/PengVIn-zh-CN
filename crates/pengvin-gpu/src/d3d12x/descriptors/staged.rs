@@ -6,21 +6,28 @@ const RAW: u32 = 1;
 const R32_TYPELESS: u32 = 39;
 const IDENTITY: u32 = 0x1688;
 
-#[inline]
+#[inline(never)]
 #[target_feature(enable = "avx2")]
-unsafe fn stage(handle: u64, words: [u32; 4]) {
+unsafe extern "win64" fn stage_win64(handle: u64, w01: u64, w23: u64) {
     use std::arch::x86_64::{__m256i, _mm256_set_epi64x, _mm256_storeu_si256};
 
     if !slot_map::unnamed(handle) || bindless_split::contains(handle) {
+        let words = [w01 as u32, (w01 >> 32) as u32, w23 as u32, (w23 >> 32) as u32];
         return tracked(handle, &words);
     }
-    let half = |i: usize| (u64::from(words[i]) | u64::from(words[i + 1]) << 32) as i64;
     unsafe {
         _mm256_storeu_si256(
             handle as *mut __m256i,
-            _mm256_set_epi64x(0, 0, half(2), half(0)),
+            _mm256_set_epi64x(0, 0, w23 as i64, w01 as i64),
         )
     };
+}
+
+#[inline(always)]
+unsafe fn stage(handle: u64, words: [u32; 4]) {
+    let w01 = u64::from(words[0]) | u64::from(words[1]) << 32;
+    let w23 = u64::from(words[2]) | u64::from(words[3]) << 32;
+    unsafe { stage_win64(handle, w01, w23) };
 }
 
 #[cold]

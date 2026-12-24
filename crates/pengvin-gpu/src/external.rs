@@ -4,6 +4,7 @@ use std::sync::Arc;
 use pengvin_probe::Mutex;
 
 use crate::d3d12x::backend::{self, NativeImageHandle};
+use crate::d3d12x::descriptors::native::decode_vsharp_range;
 use crate::d3d12x::{list, sync, textures};
 use crate::object::This;
 use crate::vk::NativeImage;
@@ -169,8 +170,13 @@ fn words<const N: usize>(at: u64) -> Option<[u32; N]> {
 }
 
 fn constants(table: u32, slot: u64) -> Option<u64> {
-    let [lo, hi] = words(u64::from(table) + slot * 32)?;
-    (lo != 0).then_some(u64::from(lo) | (u64::from(hi & 0xffff) << 32))
+    buffer(table, slot).map(|(base, _)| base)
+}
+
+fn buffer(table: u32, slot: u64) -> Option<(u64, u64)> {
+    let descriptor: [u32; 4] = words(u64::from(table) + slot * 32)?;
+    let (base, bytes, _) = (descriptor[3] >> 30 == 0).then(|| decode_vsharp_range(descriptor))??;
+    Some((base, bytes))
 }
 
 fn texture(resource: *const c_void) -> Result<(u64, NativeImageHandle, Arc<NativeImage>), String> {

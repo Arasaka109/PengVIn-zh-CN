@@ -1018,8 +1018,8 @@ pub(crate) struct BoundIndexBuffer {
 }
 
 const LIST_UPLOAD_CHUNK: usize = 8 << 10;
-const GRAPHICS_RESOLVED: usize = 256;
-const COMPUTE_RESOLVED: usize = 128;
+const GRAPHICS_RESOLVED: usize = 512;
+const COMPUTE_RESOLVED: usize = 256;
 const UNRESOLVED: u16 = u16::MAX;
 const USED_PAGE_SLOTS: usize = 128;
 
@@ -1058,11 +1058,18 @@ impl ResolvedKey for u32 {
 
 trait ResolvedValue {
     fn may_specialize(&self) -> bool;
+    fn needs_recheck(&self) -> bool;
 }
 
 impl ResolvedValue for Binding {
+    #[inline]
     fn may_specialize(&self) -> bool {
         Binding::may_specialize(self)
+    }
+
+    #[inline]
+    fn needs_recheck(&self) -> bool {
+        Binding::needs_recheck(self)
     }
 }
 
@@ -1074,23 +1081,21 @@ struct Slot<K, V = Binding> {
 
 struct Resolved<K, const N: usize, V = Binding> {
     slots: Box<[Slot<K, V>; N]>,
-    /// 3-bit tree-PLRU state per 4-way set (up to 64 sets for N <= 256).
-    plru: [u8; 64],
-    occupied: [u64; 4],
-    used_in_recording: [u64; 4],
-    unspecialized: [u64; 4],
+    /// 3-bit tree-PLRU state per 4-way set (up to 128 sets for N <= 512).
+    plru: [u8; 128],
+    occupied: [u64; 8],
+    unspecialized: [u64; 8],
     active: u16,
 }
 
 impl<K: ResolvedKey, const N: usize, V: ResolvedValue> Resolved<K, N, V> {
     fn new() -> Self {
-        const { assert!(N.is_power_of_two() && N >= 4 && N <= 256) };
+        const { assert!(N.is_power_of_two() && N >= 4 && N <= 512) };
         Self {
             slots: Box::new(std::array::from_fn(|_| Slot { pso: 0, key: K::default(), held: None })),
-            plru: [0; 64],
-            occupied: [0; 4],
-            used_in_recording: [0; 4],
-            unspecialized: [0; 4],
+            plru: [0; 128],
+            occupied: [0; 8],
+            unspecialized: [0; 8],
             active: UNRESOLVED,
         }
     }
@@ -1107,10 +1112,6 @@ impl<K: ResolvedKey, const N: usize, V: ResolvedValue> Resolved<K, N, V> {
         (at >> 6, 1u64 << (at & 63))
     }
 
-    fn used_in_recording_count(&self) -> usize {
-        self.used_in_recording.iter().map(|w| w.count_ones() as usize).sum()
-    }
-
     fn held(&self, at: u16) -> Option<&V> {
         self.slots.get(usize::from(at)).and_then(|slot| slot.held.as_deref())
     }
@@ -1120,8 +1121,6 @@ impl<K: ResolvedKey, const N: usize, V: ResolvedValue> Resolved<K, N, V> {
         let held = self.slots.get(idx)?.held.as_deref()?;
         let same = self.active == at;
         self.active = at;
-        let (w, bit) = Self::word_bit(idx);
-        self.used_in_recording[w] |= bit;
         Some((held, same))
     }
 
@@ -1148,15 +1147,13 @@ impl<K: ResolvedKey, const N: usize, V: ResolvedValue> Resolved<K, N, V> {
             let slot = &self.slots[at];
             if slot.held.is_some() && slot.pso == pso && slot.key == *key {
                 self.used(at);
-                let (w, bit) = Self::word_bit(at);
-                self.used_in_recording[w] |= bit;
                 return Some(at as u16);
             }
         }
         None
     }
 
-    fn place(&mut self, pso: usize, key: K, held: Arc<V>, kept: &mut Vec<Arc<V>>) -> u16 {
+    fn place(&mut self, pso: usize, key: K, held: Arc<V>) -> u16 {
         let set = Self::set_of(pso, &key);
         let at = (set..set + 4)
             .find(|&i| self.slots[i].held.is_none())
@@ -1172,16 +1169,11 @@ impl<K: ResolvedKey, const N: usize, V: ResolvedValue> Resolved<K, N, V> {
         let (w, bit) = Self::word_bit(at);
         let may_spec = held.may_specialize();
         let slot = &mut self.slots[at];
-        if let Some(old) = slot.held.replace(held)
-            && self.used_in_recording[w] & bit != 0
-        {
-            kept.push(old);
-        }
+        slot.held = Some(held);
         if self.active == at as u16 {
             self.active = UNRESOLVED;
         }
         self.occupied[w] |= bit;
-        self.used_in_recording[w] |= bit;
         if may_spec {
             self.unspecialized[w] |= bit;
         } else {
@@ -1192,50 +1184,41 @@ impl<K: ResolvedKey, const N: usize, V: ResolvedValue> Resolved<K, N, V> {
         at as u16
     }
 
-    fn hold_used(&mut self, kept: &mut Vec<Arc<V>>) {
+    #[inline]
+    fn clear_active(&mut self) {
         self.active = UNRESOLVED;
-        for w in 0..4 {
-            let mut mask = self.used_in_recording[w];
-            if mask == 0 {
-                continue;
-            }
-            self.used_in_recording[w] = 0;
-            let base = w << 6;
-            while mask != 0 {
-                let at = base + mask.trailing_zeros() as usize;
-                mask &= mask - 1;
-                if let Some(held) = &self.slots[at].held {
-                    kept.push(Arc::clone(held));
-                }
-            }
-        }
     }
 
     fn reset_recording(&mut self) {
         self.active = UNRESOLVED;
-        self.used_in_recording = [0; 4];
-        for w in 0..4 {
+        for w in 0..8 {
             let mut mask = self.unspecialized[w];
             if mask == 0 {
                 continue;
             }
-            self.unspecialized[w] = 0;
-            self.occupied[w] &= !mask;
             let base = w << 6;
+            let mut drop_mask = 0u64;
             while mask != 0 {
+                let bit = mask & mask.wrapping_neg();
                 let at = base + mask.trailing_zeros() as usize;
-                mask &= mask - 1;
-                self.slots[at].held = None;
+                mask ^= bit;
+                if self.slots[at].held.as_deref().is_some_and(V::needs_recheck) {
+                    self.slots[at].held = None;
+                    drop_mask |= bit;
+                }
+            }
+            if drop_mask != 0 {
+                self.unspecialized[w] &= !drop_mask;
+                self.occupied[w] &= !drop_mask;
             }
         }
     }
 
     fn clear(&mut self) {
         self.active = UNRESOLVED;
-        self.plru = [0; 64];
-        self.used_in_recording = [0; 4];
-        self.unspecialized = [0; 4];
-        for w in 0..4 {
+        self.plru = [0; 128];
+        self.unspecialized = [0; 8];
+        for w in 0..8 {
             let mut mask = self.occupied[w];
             if mask == 0 {
                 continue;
@@ -1632,6 +1615,11 @@ pub(crate) struct CommandList {
     depth_bounds_max: f32,
     depth_bias: Option<(f32, f32, f32)>,
     shading_rate: [u32; 2],
+    /// True when the Vulkan device enabled `VK_KHR_fragment_shading_rate` (`cmd_set_fragment_shading_rate`).
+    vrs_active: bool,
+    /// Snapshot of `settings().fast_lighting` refreshed at list reset / `ClearState`.
+    fast_lighting: bool,
+
     #[cfg(feature = "frame-work")]
     work: Option<Box<work::List>>,
     #[cfg(feature = "frame-work")]
@@ -1645,7 +1633,6 @@ pub(crate) struct CommandList {
     boxes: boxes::Boxes,
     predicate: commands::Predicate,
     restart: Option<bool>,
-    kept: Vec<Arc<Binding>>,
     gates: Vec<(usize, Hold)>,
     batch: Option<commands::Batch>,
     builds: Vec<crate::host_rt::OwnedBuild>,
@@ -1997,7 +1984,6 @@ impl CommandList {
             self.compute_resolved.reset_recording();
             self.graphics_resolved.reset_recording();
         }
-        self.kept.clear();
         self.put = std::ptr::null_mut();
         self.limit = std::ptr::null_mut();
         self.limit_draw = std::ptr::null_mut();
@@ -2129,6 +2115,11 @@ impl CommandList {
         self.depth_bounds_max = 1.0;
         self.depth_bias = None;
         self.shading_rate = [1, 1];
+        self.vrs_active = backend::get().is_some_and(|vk| vk.fns.cmd_set_fragment_shading_rate.is_some());
+        self.fast_lighting = crate::settings::settings().fast_lighting;
+        if !self.vrs_active {
+            self.dynamic_dirty &= !DYN_VRS;
+        }
         self.restart = None;
     }
 
@@ -2322,14 +2313,18 @@ impl CommandList {
         self.targets.depth = depth.format;
         self.targets.stencil = 0;
         self.graphics.resolved = UNRESOLVED;
-        self.dynamic_dirty |= DYN_VRS;
+        if self.vrs_active {
+            self.dynamic_dirty |= DYN_VRS;
+        }
     }
 
     fn restore_depth(&mut self) {
         self.read_depth = None;
         self.targets = rendering_targets(&self.rtvs[..self.rtv_count], self.dsv);
         self.graphics.resolved = UNRESOLVED;
-        self.dynamic_dirty |= DYN_VRS;
+        if self.vrs_active {
+            self.dynamic_dirty |= DYN_VRS;
+        }
     }
 
     fn resolve_with_depth(&mut self, mut resolve: impl FnMut(&mut Self) -> bool) -> bool {
@@ -2508,7 +2503,7 @@ impl CommandList {
         let fast = fast_lighting_vrs_rate(
             &self.targets,
             self.graphics.vrs_mode,
-            crate::settings::settings().fast_lighting,
+            self.fast_lighting,
         );
         [self.shading_rate[0].max(fast[0]), self.shading_rate[1].max(fast[1])]
     }
@@ -2517,6 +2512,7 @@ impl CommandList {
         (u16::from(mesh) * DYN_TOPOLOGY)
             | (u16::from(self.targets.stencil == 0) * DYN_STENCIL)
             | (u16::from(self.targets.depth == 0) * DYN_DEPTH_BOUNDS)
+            | (u16::from(!self.vrs_active) * DYN_VRS)
     }
 
     fn apply_dynamic_state(
@@ -2525,7 +2521,6 @@ impl CommandList {
         dirty: u16,
         #[cfg(feature = "frame-work")] replay: Option<(u32, &draw_state::DrawState)>,
     ) {
-        let rate = self.draw_rate();
         let a = &mut self.applied_dynamic;
         if !a.fixed {
             draw_state::set_fixed_state(fns, self.cmd);
@@ -2624,6 +2619,12 @@ impl CommandList {
             if dirty & DYN_VRS != 0
                 && let Some(f) = fns.cmd_set_fragment_shading_rate
             {
+                let fl = fast_lighting_vrs_rate(
+                    &self.targets,
+                    self.graphics.vrs_mode,
+                    self.fast_lighting,
+                );
+                let rate = [self.shading_rate[0].max(fl[0]), self.shading_rate[1].max(fl[1])];
                 if a.vrs != Some(rate) {
                     let size = VkExtent2D { width: rate[0], height: rate[1] };
                     let ops = [crate::vk::ffi::VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR; 2];
@@ -2682,7 +2683,9 @@ impl CommandList {
                 }
                 if point.vrs_mode != pso.vrs_mode {
                     point.vrs_mode = pso.vrs_mode;
-                    dyn_dirty |= DYN_VRS;
+                    if self.vrs_active {
+                        dyn_dirty |= DYN_VRS;
+                    }
                 }
                 if (point.depth_bias.0.to_bits(), point.depth_bias.1.to_bits(), point.depth_bias.2.to_bits())
                     != (pso.depth_bias.0.to_bits(), pso.depth_bias.1.to_bits(), pso.depth_bias.2.to_bits())
@@ -3159,7 +3162,7 @@ impl CommandList {
                 let Some(held) = made else {
                     return false;
                 };
-                self.graphics_resolved.place(pso.serial, key, held, &mut self.kept)
+                self.graphics_resolved.place(pso.serial, key, held)
             }
         };
         self.graphics.resolved = at;
@@ -3187,7 +3190,7 @@ impl CommandList {
                 let Some(held) = pso.compute_bound(counted) else {
                     return false;
                 };
-                self.compute_resolved.place(pso.serial, counted, held, &mut self.kept)
+                self.compute_resolved.place(pso.serial, counted, held)
             }
         };
         self.compute.resolved = at;
@@ -3882,7 +3885,6 @@ impl CommandList {
                 list.step(false, held.bound.programs());
             }
             list.emit_call(vk, cmd, call, programs, root.as_ref());
-            list.kept.push(held);
         }));
         let filtered = rr::record(cmd, global, pass, role, retrace);
         if filtered {
@@ -4780,6 +4782,8 @@ impl CommandList {
             depth_bounds_max: 1.0,
             depth_bias: None,
             shading_rate: [1, 1],
+            vrs_active: false,
+            fast_lighting: false,
             #[cfg(feature = "frame-work")]
             work: None,
             #[cfg(feature = "frame-work")]
@@ -4793,7 +4797,6 @@ impl CommandList {
             boxes: Default::default(),
             predicate: Default::default(),
             restart: None,
-            kept: Vec::new(),
             gates: Vec::new(),
             batch: None,
             builds: Vec::new(),
@@ -4912,26 +4915,8 @@ fn close_now(this: This) -> HRESULT {
         l.cmd = 0;
         return l.recording_error;
     }
-    let mut kept = std::mem::take(&mut l.kept);
-    kept.reserve(
-        l.compute_resolved.used_in_recording_count()
-            + l.graphics_resolved.used_in_recording_count(),
-    );
-    l.compute_resolved.hold_used(&mut kept);
-    l.graphics_resolved.hold_used(&mut kept);
-    if !kept.is_empty() {
-        if l.gates.iter().any(|&(end, _)| end != 0) {
-            let bindings = Arc::new(kept);
-            for &(end, _) in &l.gates {
-                if end != 0 {
-                    super::sync::hold(l.opened[end - 1].0, Arc::clone(&bindings));
-                }
-            }
-            super::sync::hold(l.cmd, bindings);
-        } else {
-            super::sync::hold(l.cmd, kept);
-        }
-    }
+    l.compute_resolved.clear_active();
+    l.graphics_resolved.clear_active();
     let closed = crate::d3d12x::sync::closed(l.cmd);
     l.binds.closed(closed);
     l.pen.close(closed);
@@ -5370,7 +5355,9 @@ extern "win64" fn targets(this: This, count: u32, rtv_handles: *const u64, singl
     if l.targets != next_targets {
         l.targets = next_targets;
         l.graphics.resolved = UNRESOLVED;
-        l.dynamic_dirty |= DYN_VRS;
+        if l.vrs_active {
+            l.dynamic_dirty |= DYN_VRS;
+        }
     }
     l.targets_dirty_cleared = false;
 }
@@ -6368,7 +6355,9 @@ extern "win64" fn shading_rate(this: This, rate: u32, combiners: *const [u32; 2]
     if l.shading_rate != next {
         l.flush_mesh_rows();
         l.shading_rate = next;
-        l.dynamic_dirty |= DYN_VRS;
+        if l.vrs_active {
+            l.dynamic_dirty |= DYN_VRS;
+        }
     }
     let combined = unsafe { combiners.as_ref() }.is_some_and(|c| c.iter().any(|&k| k != 0));
     if combined {
@@ -6701,33 +6690,44 @@ mod tests {
     fn resolved_cache_tracks_usage_eviction_reset_and_epoch_clear() {
         use super::{Arc, CommandList, Resolved, ResolvedValue, UNRESOLVED, pipeline};
 
-        #[derive(Debug, PartialEq, Eq)]
+        #[derive(Debug)]
         struct FakeBinding {
             id: u32,
             may_spec: bool,
+            recheck: std::sync::atomic::AtomicBool,
+        }
+        impl FakeBinding {
+            fn new(id: u32, may_spec: bool) -> Arc<Self> {
+                Arc::new(Self {
+                    id,
+                    may_spec,
+                    recheck: std::sync::atomic::AtomicBool::new(false),
+                })
+            }
         }
         impl ResolvedValue for FakeBinding {
             fn may_specialize(&self) -> bool {
                 self.may_spec
             }
+            fn needs_recheck(&self) -> bool {
+                self.recheck.load(std::sync::atomic::Ordering::Relaxed)
+            }
         }
 
         let mut cache: Resolved<u32, 4, FakeBinding> = Resolved::new();
-        let mut kept: Vec<Arc<FakeBinding>> = Vec::new();
         let (pso_a, pso_b, pso_c, pso_d, pso_e) = (0x1000usize, 0x1040, 0x1080, 0x10c0, 0x1100);
 
-        let b1 = Arc::new(FakeBinding { id: 1, may_spec: false });
-        let b2 = Arc::new(FakeBinding { id: 2, may_spec: true });
-        let b3 = Arc::new(FakeBinding { id: 3, may_spec: false });
-        let b4 = Arc::new(FakeBinding { id: 4, may_spec: false });
-        let b5 = Arc::new(FakeBinding { id: 5, may_spec: false });
+        let b1 = FakeBinding::new(1, false);
+        let b2 = FakeBinding::new(2, true);
+        let b3 = FakeBinding::new(3, false);
+        let b4 = FakeBinding::new(4, false);
+        let b5 = FakeBinding::new(5, false);
 
-        let s1 = cache.place(pso_a, 10, Arc::clone(&b1), &mut kept);
-        let s2 = cache.place(pso_b, 20, Arc::clone(&b2), &mut kept);
-        let s3 = cache.place(pso_c, 30, Arc::clone(&b3), &mut kept);
-        let s4 = cache.place(pso_d, 40, Arc::clone(&b4), &mut kept);
+        let s1 = cache.place(pso_a, 10, Arc::clone(&b1));
+        let s2 = cache.place(pso_b, 20, Arc::clone(&b2));
+        let s3 = cache.place(pso_c, 30, Arc::clone(&b3));
+        let s4 = cache.place(pso_d, 40, Arc::clone(&b4));
         assert_eq!([s1, s2, s3, s4], [0, 1, 2, 3]);
-        assert!(kept.is_empty());
 
         // `activate` marks `same` only on back-to-back activations of the same slot.
         assert_eq!(cache.activate(s1).map(|(v, same)| (v.id, same)), Some((1, false)));
@@ -6738,35 +6738,31 @@ mod tests {
         assert_eq!(cache.find(pso_a, &10), Some(s1));
         assert_eq!(cache.find(pso_c, &30), Some(s3));
         assert_eq!(cache.find(pso_d, &40), Some(s4));
-        let s5 = cache.place(pso_e, 50, Arc::clone(&b5), &mut kept);
+        let s5 = cache.place(pso_e, 50, Arc::clone(&b5));
         assert_eq!(s5, s2, "tree-PLRU victim s2 should be overwritten");
-        assert_eq!(kept.iter().map(|v| v.id).collect::<Vec<_>>(), vec![2], "evicted used slot must be held in kept");
         // Overwriting the previously active slot clears `active`, so the next activation is not `same`.
         assert_eq!(cache.activate(s5).map(|(v, same)| (v.id, same)), Some((5, false)));
 
-        // `hold_used` snapshots every slot used in the current recording into `kept` and clears `used_in_recording`.
-        kept.clear();
-        cache.hold_used(&mut kept);
-        let mut held_ids: Vec<u32> = kept.iter().map(|v| v.id).collect();
-        held_ids.sort_unstable();
-        assert_eq!(held_ids, vec![1, 3, 4, 5]);
-        assert_eq!(cache.used_in_recording, [0; 4]);
+        // `clear_active` resets the active marker on command-list close while keeping entries resident.
+        cache.clear_active();
         assert_eq!(cache.active, UNRESOLVED);
 
-        // Second recording: `s3` is tree-PLRU and unused since `hold_used`, so placing `b6` evicts
-        // an unused slot without pushing it to `kept`, while `s5` remains resident.
-        kept.clear();
-        let b6 = Arc::new(FakeBinding { id: 6, may_spec: true });
-        let s6 = cache.place(pso_b, 21, Arc::clone(&b6), &mut kept);
+        // Second recording: `s3` is tree-PLRU, so placing `b6` evicts `s3` while `s5` remains resident.
+        let b6 = FakeBinding::new(6, true);
+        let s6 = cache.place(pso_b, 21, Arc::clone(&b6));
         assert_ne!(s6, s5);
-        assert!(kept.is_empty(), "evicting a slot unused in the current recording needs no kept push");
         assert!(cache.held(s6).is_some());
 
-        // `reset_recording` drops unspecialized entries (`may_spec == true`) and keeps specialized ones.
+        // `reset_recording` keeps unspecialized entries resident while `needs_recheck()` is false,
+        // then drops them once specialization lands or promotion is due.
         cache.reset_recording();
-        assert!(cache.find(pso_b, &21).is_none(), "unspecialized slot must be dropped on reset_recording");
+        assert_eq!(cache.find(pso_b, &21), Some(s6), "pending unspecialized slot stays resident until recheck");
         assert_eq!(cache.find(pso_e, &50), Some(s5), "specialized slot survives reset_recording");
-        assert_eq!(cache.unspecialized, [0; 4]);
+        b6.recheck.store(true, std::sync::atomic::Ordering::Relaxed);
+        cache.reset_recording();
+        assert!(cache.find(pso_b, &21).is_none(), "unspecialized slot must be dropped once needs_recheck is true");
+        assert_eq!(cache.find(pso_e, &50), Some(s5), "specialized slot survives reset_recording");
+        assert_eq!(cache.unspecialized, [0; 8]);
 
         // Key-mixed set hashing spreads `(pso, mesh_rows=false)` and `(pso, mesh_rows=true)` into different sets.
         let t_plain = pipeline::Targets { count: 6, mesh_rows: false, ..pipeline::Targets::default() };
@@ -6779,8 +6775,7 @@ mod tests {
 
         // `clear` (used when `pipeline::release_epoch()` advances) drops every retained slot.
         cache.clear();
-        assert_eq!(cache.occupied, [0; 4]);
-        assert_eq!(cache.used_in_recording, [0; 4]);
+        assert_eq!(cache.occupied, [0; 8]);
         assert_eq!(cache.active, UNRESOLVED);
         assert!(cache.find(pso_e, &50).is_none());
         assert!(cache.held(s5).is_none());

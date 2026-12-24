@@ -9,7 +9,7 @@ bool occluded(uint slot, uint culling, vec3 origin, vec3 direction, float extent
     uint64_t va = structureAt(slot);
     if (va == 0ul) return false;
     rayQueryEXT q;
-    rayQueryInitializeEXT(q, accelerationStructureEXT(va), gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT | culling,
+    rayQueryInitializeEXT(q, accelerationStructureEXT(va), gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT | RAY_FLAG_SKIP_AABBS | culling,
                           0x40u, origin, 0.0, direction, extent);
     while (rayQueryProceedEXT(q)) {}
     return rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionTriangleEXT && rayQueryGetIntersectionTEXT(q, true) < extent;

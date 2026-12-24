@@ -285,6 +285,14 @@ impl Binding {
             || self.bound.variant().is_some_and(objects::ComputeVariant::has_table)
     }
 
+    /// True only once a specialized replacement is ready to pick up or a temporary promotion is due.
+    /// Avoids evicting resident `Resolved` cache entries on every command-list reset while background
+    /// specialization is still pending or declined.
+    #[inline]
+    pub(crate) fn needs_recheck(&self) -> bool {
+        self.specialized.get().is_some() || self.promotion.due()
+    }
+
     pub(super) fn new_compute(bound: Bound) -> Arc<Self> {
         Arc::new(Self {
             promotion: Default::default(),
@@ -369,11 +377,12 @@ impl Binding {
         self: &Arc<Self>,
         template: &GraphicsTemplate,
         targets: Targets,
+        mip_bias: i16,
     ) {
         let programs = Arc::clone(&template.programs);
         let state = template.state.clone();
         self.specialize(move |vk, shared| {
-            let staging = super::Staging::new(&programs, &state, &targets);
+            let staging = super::Staging::new(&programs, &state, &targets, mip_bias);
             let key = staging.key();
             let stages = staging
                 .stages(vk, || key, |plan, make| {

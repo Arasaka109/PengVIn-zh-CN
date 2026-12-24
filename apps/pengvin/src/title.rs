@@ -445,8 +445,11 @@ fn resolve_recording_plan(
     if execute && decided.recording_wide {
         return pengvin_game::recording_threads::Plan::Wide;
     }
+    let threads = decided
+        .recording_threads_cap
+        .map_or(settings.experiments.recording_threads.0 as usize, usize::from);
     pengvin_game::recording_threads::Plan::resolve(
-        settings.experiments.recording_threads.0 as usize,
+        threads,
         settings.experiments.recording_async_compute,
         execute && decided.lighting_first.is_on(),
     )
@@ -639,7 +642,7 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
         Some(m) => match unsafe { crate::mips::install(base, m, pengvin_gpu::streamed::start, || {
             use crate::pengvin_menu::config;
             (!config::picked_lod_scale()).then(config::lod_scale)
-        }, pengvin_gpu::pacing::render_room) } {
+        }, pengvin_gpu::frame::world_mip_bias, pengvin_gpu::pacing::render_room) } {
             Ok(sites) => println!("streamed       the mips group placed: {sites} sites"),
             Err(crate::mips::NotPlaced::Refused(why)) => {
                 println!("streamed       the mips group is not placed: {why}")
@@ -761,6 +764,7 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
     unsafe {
         pengvin_game::archives::install(base, size, pengvin_hle::modules::dstorage::ARCHIVES);
         pengvin_game::job_workers::install(base, size);
+        pengvin_game::async_job_pool::install(base, size);
         pengvin_game::event_pool::install(base, size);
         pengvin_game::vehicle_lod_distances::install(base, size);
         pengvin_game::x3d_fixes::install(base, size);
@@ -1265,6 +1269,9 @@ fn bind(exe: &Path, bytes: Vec<u8>, mode: Mode) -> Result<pengvin_loader::Native
 
 fn play(Prepared { title, graphics: _graphics, services }: Prepared) -> Result<()> {
     title.main.promote_code_pages();
+    for dll in &title.dlls {
+        dll.promote_code_pages();
+    }
     let base = title.main.image_base as usize;
     if crate::run::console::enabled() {
         anyhow::ensure!(crate::pengvin_menu::engine::installed(), "The console needs the settings hook");

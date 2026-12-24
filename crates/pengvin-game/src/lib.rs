@@ -15,6 +15,7 @@ mod pad_speaker;
 mod sony_pad;
 mod vehicle_notch;
 pub mod archives;
+pub mod async_job_pool;
 pub mod at_pool;
 pub mod ccd_pair_lookup;
 pub mod console_preset;

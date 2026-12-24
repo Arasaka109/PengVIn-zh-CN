@@ -4778,11 +4778,11 @@ msgid "Taking more samples can cost GPU time on reflective surfaces."
 msgstr ""
 
 #: apps/pengvin/src/graphics_ui/impact.rs
-msgid "Lets the title shade selected passes at coarser pixel rates."
+msgid "Blurs textures, which can shimmer in motion."
 msgstr ""
 
 #: apps/pengvin/src/graphics_ui/impact.rs
-msgid "Can save a small amount of GPU work on devices with hardware VRS."
+msgid "Saves GPU time on cards with hardware VRS."
 msgstr ""
 
 #: apps/pengvin/src/graphics_ui/impact.rs
@@ -9682,6 +9682,14 @@ msgid "Set to 0 to turn off rumble."
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
+msgid "Steam Controller HD haptics"
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
+msgid "Use PengVIn’s rumble strength for detailed grip feedback over USB or the Puck."
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
 msgid "USB haptics strength"
 msgstr ""
 
@@ -11286,7 +11294,7 @@ msgid "Variable Rate Shading"
 msgstr ""
 
 #: crates/pengvin-game/src/graphics_settings.rs
-msgid "Shades selected areas at lower pixel rates to reduce GPU load."
+msgid "Shades the ground, scenery and plants in blocks of pixels, which is faster but blurs textures."
 msgstr ""
 
 #: crates/pengvin-game/src/graphics_settings.rs

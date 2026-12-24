@@ -883,6 +883,9 @@ pengvin_core::section! {
         #[title = "Rumble strength"]
         #[help = "Set to 0 to turn off rumble."]
         pub rumble_strength: pengvin_hle::settings::RumbleStrength = pengvin_hle::settings::RumbleStrength::default(),
+        #[title = "Steam Controller HD haptics"]
+        #[help = "Use PengVIn’s rumble strength for detailed grip feedback over USB or the Puck."]
+        pub steam_haptics: bool = true,
         #[title = "USB haptics strength"]
         #[help = "How strongly a wired DualSense's haptics play."]
         pub haptics_strength: pengvin_game::haptics::HapticsStrength = pengvin_game::haptics::HapticsStrength::default(),
@@ -2355,9 +2358,6 @@ impl Settings {
             });
             self.display.frame_start = if gpu_timed { FrameStart::GpuTimed } else { FrameStart::default() };
         }
-        if matches!(origins.of("dev.recoded_shaders"), Source::Default) {
-            self.dev.recoded_shaders = !card.is_some_and(|card| MenuFacts::small_rdna3(card.vendor, card.device));
-        }
         let threads_default = matches!(origins.of("experiments.recording_threads"), Source::Default);
         let async_default = matches!(origins.of("experiments.recording_async_compute"), Source::Default);
         let rdna4 = card.is_some_and(|c| MenuFacts::resolve(c.vendor, c.device, "").rdna == Rdna::Rdna4);
@@ -2559,6 +2559,10 @@ fn gpu_settings(
         fsr_presenter,
         fsr_graphics_present: s.display.fsr_graphics_present,
         fsr_motion,
+        world_mip_bias: s.display.scaling(true).mip_bias(s.display.upscaler, match s.display.output {
+            Some(Output::Size(width, height)) => (width, height),
+            _ => (3840, 2160),
+        }),
         frame_generation_guard: s.display.frame_generation_guard,
         frame_warp: s.display.frame_warp && s.display.supports_frame_warp() && s.input.keyboard_mouse,
         hdr: pengvin_gpu::settings::Hdr {
@@ -2579,7 +2583,7 @@ fn gpu_settings(
         ray_tracing_parts_off: s.display.ray_tracing_parts_off(),
         radiance_cache: s.display.radiance_cache,
         fast_lighting: s.title.fast_lighting,
-        vrs_enabled: s.graphics.vrs_enabled.unwrap_or(false),
+        coarse_shading: s.graphics.coarse_shading.unwrap_or(false),
         load_ray_tracing: s.display.load_ray_tracing,
         dlss: if s.display.upscaler == Upscaler::Dlss || ngx.is_some()
             || (s.live_upscaling() && [dlss::ENGINE, dlss::LEGACY].iter().any(|name| s.paths.dlss().join(name).is_file()))
@@ -2717,6 +2721,7 @@ pub fn install_title(settings: &Settings, decided: &Decided, measurement: bool) 
     for (from, to) in s.input.buttons.pairs() {
         rico::pad::layout::set(from, to);
     }
+    pengvin_linux::input::steam::grips::set_enabled(s.input.steam_haptics);
     pengvin_game::haptics::set_haptics_strength(s.input.haptics_strength);
     pengvin_game::pad_effects::set_light_bar_color(s.input.light_bar_color);
     pengvin_game::pad_effects::set_light_bar_level(s.input.light_bar_level);

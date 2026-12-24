@@ -202,6 +202,7 @@ rows! {
             "input.adaptive_triggers" Both Live,
             "input.trigger_strength" Both Live,
             "input.rumble_strength" Both Live,
+            "input.steam_haptics" Both Live,
             "input.haptics_strength" Both Live,
             "audio.controller_speaker" Both Live,
             "input.light_bar_color" Both Live,

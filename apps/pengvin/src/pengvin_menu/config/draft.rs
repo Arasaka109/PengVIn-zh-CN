@@ -226,6 +226,7 @@ rows! {
     SID_ADAPTIVE_TRIGGERS = 58: adaptive_triggers, set_adaptive_triggers, bool, [ADAPTIVE_TRIGGERS] s => s.input.adaptive_triggers;
     SID_TRIGGER_STRENGTH = 74: trigger_strength, set_trigger_strength, f32, [TRIGGER_STRENGTH] s => s.input.trigger_strength.get();
     SID_RUMBLE_STRENGTH = 75: rumble_strength, set_rumble_strength, f32, [RUMBLE_STRENGTH] s => s.input.rumble_strength.get();
+    SID_STEAM_HAPTICS = 6: steam_haptics, set_steam_haptics, bool, [STEAM_HAPTICS] s => s.input.steam_haptics;
     SID_HAPTICS_STRENGTH = 76: haptics_strength, set_haptics_strength, f32, [HAPTICS_STRENGTH] s => s.input.haptics_strength.get();
     SID_MOUSE_SENSITIVITY = 78: mouse_sensitivity, set_mouse_sensitivity, f32, [MOUSE_SENSITIVITY] s => s.input.mouse_sensitivity.get();
     SID_AIM_SENSITIVITY = 79: aim_sensitivity, set_aim_sensitivity, f32, [AIM_SENSITIVITY] s => s.input.mouse_aim_sensitivity.get();

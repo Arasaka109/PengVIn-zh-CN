@@ -1432,7 +1432,7 @@ impl VkContext {
             enabled_dev_exts.push(c"VK_EXT_conservative_rasterization".as_ptr());
             exts.conservative_rasterization = true;
         }
-        let want_vrs = crate::settings::settings().vrs_enabled
+        let want_vrs = crate::settings::settings().coarse_shading
             || crate::settings::settings().fast_lighting;
         let mut en_vrs = vk::PhysicalDeviceFragmentShadingRateFeaturesKHR::default()
             .pipeline_fragment_shading_rate(true);
@@ -2672,15 +2672,9 @@ impl VkContext {
         self.um_tag(memory, VkUmTagRADV { offset: 0, size: 0, pAddress: address, aliasSize: size, protection, unmap: 1, ppData: std::ptr::null_mut() })
     }
 
-    pub fn radeon_8060s(&self) -> bool {
-        let host = self.host();
+    pub fn gfx11_5(&self) -> bool {
         self.driver_id == VK_DRIVER_ID_MESA_RADV
             && self.um_caps.features.is_some_and(|f| f.gfx_version == 0x0b05)
-            && host.card.vendor == pengvin_core::gpu::AMD && host.card.device == 0x1586
-            && host.amdgpu_info.is_some_and(|info| {
-                info.device_id == host.card.device && info.family == 0x96 && (0xc0..0xd0).contains(&info.external_rev)
-            })
-            && self.device_name.split_ascii_whitespace().any(|part| part.eq_ignore_ascii_case("8060S"))
     }
 
     pub fn host(&self) -> &super::host::Host {

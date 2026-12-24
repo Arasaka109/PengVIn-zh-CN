@@ -1067,6 +1067,8 @@ live! {
     RUMBLE_STRENGTH: rumble_strength, set_rumble_strength,
         f32 as pengvin_hle::settings::RumbleStrength, pengvin_hle::modules::rumble_strength().get(), |v| pengvin_hle::settings::RumbleStrength::new(v).ok(),
         pengvin_hle::modules::set_rumble_strength;
+    STEAM_HAPTICS: steam_haptics, set_steam_haptics,
+        bool, pengvin_linux::input::steam::grips::enabled(), Some, pengvin_linux::input::steam::grips::set_enabled;
     HAPTICS_STRENGTH: haptics_strength, set_haptics_strength,
         f32 as haptics::HapticsStrength, haptics::haptics_strength().get(), |v| haptics::HapticsStrength::new(v).ok(),
         haptics::set_haptics_strength;

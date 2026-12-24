@@ -502,7 +502,7 @@ impl GpuPacer {
         };
         st.calibration = Calibration::new(dev_ts, host_ts, f64::from(self.ctx.properties.limits.timestamp_period));
         st.active_frame = Some(FrameRecord::default());
-        st.timing = if self.ctx.host().gfx11_0() || self.ctx.radeon_8060s() {
+        st.timing = if self.ctx.host().gfx11_0() || self.ctx.gfx11_5() {
             Timing::Bookends
         } else if self.ctx.host().generation() == Some(HostGfx::Gfx12) {
             Timing::XefgBookends

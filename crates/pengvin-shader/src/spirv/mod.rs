@@ -546,6 +546,7 @@ pub struct StageInputs {
     pub pixel_offsets: Option<PixelOffsets>,
     pub mesh_offset: Option<MeshOffset>,
     pub raw_reflections: bool,
+    pub mip_bias: i16,
 }
 
 impl StageInputs {
@@ -713,7 +714,7 @@ pub struct ShaderOptions {
     /// Every buffer access translated in full on a GFX12 host too, none on the card's own buffer
     /// instructions (`native_buffers`): the reference the card tests hold those instructions to.
     pub full_buffers: bool,
-    pub gfx1151_buffers: bool,
+    pub gfx115_buffers: bool,
     pub card_missed: Option<u64>,
     pub card_range: Option<(u32, u32)>,
     pub card_check: Option<u64>,
@@ -793,7 +794,7 @@ impl std::hash::Hash for ShaderOptions {
             probe,
             card_formats,
             full_buffers,
-            gfx1151_buffers,
+            gfx115_buffers,
             card_missed,
             card_range,
             card_check,
@@ -976,7 +977,7 @@ impl std::hash::Hash for ShaderOptions {
         std::hash::Hash::hash(probe, state);
         std::hash::Hash::hash(card_formats, state);
         std::hash::Hash::hash(full_buffers, state);
-        if *gfx1151_buffers {
+        if *gfx115_buffers {
             state.write(b"pengvin-gfx1151-vsharp-v1");
         }
         std::hash::Hash::hash(gfx11_native_buffers, state);
@@ -1059,6 +1060,16 @@ impl std::hash::Hash for ShaderOptions {
         }
         if !*fast_shaders {
             state.write(b"pengvin-fast-shaders-off-v1");
+            if self.native_rdna2_or_3() {
+                state.write(b"pengvin-rdna2-native-auto-v1");
+            }
+            if *automatic_shaders
+                && *stage == ShaderStage::Pixel
+                && target.gfx == HostGfx::Gfx10_3
+                && *wave64
+            {
+                state.write(b"pengvin-s36-rdna2-auto-v1");
+            }
         }
         // Auto and On translate this one program apart, so they may not share its key.
         if *automatic_shaders && lower::s45_material_options(self) {
@@ -1158,7 +1169,7 @@ impl Default for ShaderOptions {
             probe: None,
             card_formats: [0; 2],
             full_buffers: false,
-            gfx1151_buffers: false,
+            gfx115_buffers: false,
             card_missed: None,
             card_range: None,
             card_check: None,
@@ -1275,14 +1286,10 @@ impl ShaderOptions {
     }
 
     fn native_rdna2_or_3(&self) -> bool {
-        self.supports_mesh_draws()
-    }
-
-    fn supports_mesh_draws(&self) -> bool {
         self.native_rdna3()
             || (self.target.gfx == HostGfx::Gfx10_3
                 && self.target.native_lanes()
-                && self.target.fast_shaders
+                && (self.target.fast_shaders || self.target.automatic_shaders)
                 && !self.target.nvidia_shapes
                 && matches!(self.stage, ShaderStage::Mesh | ShaderStage::Pixel | ShaderStage::Compute)
                 && self.harness.is_none()
@@ -1290,6 +1297,10 @@ impl ShaderOptions {
                 && self.card_check.is_none()
                 && self.card_range.is_none()
                 && mem::native_buffers_allowed(self))
+    }
+
+    fn supports_mesh_draws(&self) -> bool {
+        self.native_rdna3() || (self.target.fast_shaders && self.native_rdna2_or_3())
     }
 
     fn supports_mesh_grid(&self, plan: &task::MeshPlan<'_>) -> bool {

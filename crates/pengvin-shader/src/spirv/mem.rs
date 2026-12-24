@@ -5344,7 +5344,7 @@ impl LoweringCtx<'_> {
 /// the software path (`buffer_bounds`) adds none.
 pub(super) fn native_buffers_allowed(opts: &super::ShaderOptions) -> bool {
     (matches!(opts.target.gfx, HostGfx::Gfx10_1 | HostGfx::Gfx10_3 | HostGfx::Gfx12)
-        || (opts.target.gfx == HostGfx::Gfx11 && (opts.target.gfx11_native_buffers || opts.gfx1151_buffers)))
+        || (opts.target.gfx == HostGfx::Gfx11 && (opts.target.gfx11_native_buffers || opts.gfx115_buffers)))
         && !opts.full_buffers
         && !opts.strip_custom_ext_for_validation
         // The title's addresses are the card's.

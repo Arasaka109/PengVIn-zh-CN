@@ -1,3 +1,8 @@
+#[cfg(target_feature = "avx2")]
+use std::arch::x86_64::{
+    __m256i, _MM_HINT_NTA, _mm_prefetch, _mm_sfence, _mm256_loadu_si256, _mm256_stream_si256,
+};
+#[cfg(not(target_feature = "avx2"))]
 use std::arch::x86_64::{__m128i, _mm_loadu_si128, _mm_sfence, _mm_stream_si128};
 use std::ops::Range;
 use std::sync::OnceLock;
@@ -20,8 +25,13 @@ const SKIN_BUFFER: usize = 10 * MIB + 128;
 const KEPT: usize = SKINS + 3 * SKIN_BUFFER + 16;
 const TABLES: usize = 84 * MIB + 512 * 1024;
 const FAVOURED: [Range<usize>; 2] = [14 * MIB..18 * MIB, 32 * MIB..36 * MIB];
-const STRIPES: usize = BYTES / K64;
+const STRIPE_SHIFT: usize = 14;
+const STRIPE_BYTES: usize = 1 << STRIPE_SHIFT;
+const LOCKS: usize = 256;
 const LINE: usize = 64;
+
+#[repr(align(64))]
+struct StripeLock(AtomicBool);
 
 const _: () = assert!(SKINS.is_multiple_of(K64) && TABLES.is_multiple_of(K64) && KEPT <= TABLES);
 
@@ -44,7 +54,7 @@ static CARD: AtomicUsize = AtomicUsize::new(0);
 static LIVE: OnceLock<Live> = OnceLock::new();
 static SKINS_TOLD: AtomicBool = AtomicBool::new(false);
 static SWEPT: AtomicUsize = AtomicUsize::new(0);
-static HELD: [AtomicBool; STRIPES] = [const { AtomicBool::new(false) }; STRIPES];
+static HELD: [StripeLock; LOCKS] = [const { StripeLock(AtomicBool::new(false)) }; LOCKS];
 static TWIN: Mutex<Option<Twin>> = Mutex::new(None);
 static REFUSED: AtomicBool = AtomicBool::new(false);
 static TOLD: AtomicBool = AtomicBool::new(false);
@@ -74,10 +84,14 @@ struct Twin {
 struct Stripe(&'static AtomicBool);
 
 impl Stripe {
+    #[inline(always)]
     fn take(index: usize) -> Self {
-        let held = &HELD[index];
+        let held = &HELD[index & (LOCKS - 1)].0;
         let mut tries = 0u32;
-        while held.swap(true, Ordering::Acquire) {
+        while held
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
             while held.load(Ordering::Relaxed) {
                 tries += 1;
                 if tries.is_multiple_of(256) {
@@ -92,6 +106,7 @@ impl Stripe {
 }
 
 impl Drop for Stripe {
+    #[inline(always)]
     fn drop(&mut self) {
         unsafe { _mm_sfence() };
         self.0.store(false, Ordering::Release);
@@ -102,7 +117,56 @@ unsafe fn stream(from: *const u8, to: *mut u8, len: usize) {
     unsafe {
         let head = to.align_offset(LINE).min(len);
         let body = (len - head) / LINE * LINE;
-        std::ptr::copy_nonoverlapping(from, to, head);
+        if head != 0 {
+            std::ptr::copy_nonoverlapping(from, to, head);
+        }
+        #[cfg(target_feature = "avx2")]
+        {
+            const CHUNK: usize = LINE * 4;
+            const PREFETCH_AHEAD: usize = CHUNK * 2;
+            let wide = body / CHUNK * CHUNK;
+            let end_wide = head + wide;
+            let mut at = head;
+            while at < end_wide {
+                if at + PREFETCH_AHEAD < end_wide {
+                    let ahead = from.add(at + PREFETCH_AHEAD).cast::<i8>();
+                    _mm_prefetch::<_MM_HINT_NTA>(ahead);
+                    _mm_prefetch::<_MM_HINT_NTA>(ahead.add(LINE));
+                    _mm_prefetch::<_MM_HINT_NTA>(ahead.add(LINE * 2));
+                    _mm_prefetch::<_MM_HINT_NTA>(ahead.add(LINE * 3));
+                }
+                let src = from.add(at).cast::<__m256i>();
+                let dst = to.add(at).cast::<__m256i>();
+                let v0 = _mm256_loadu_si256(src);
+                let v1 = _mm256_loadu_si256(src.add(1));
+                let v2 = _mm256_loadu_si256(src.add(2));
+                let v3 = _mm256_loadu_si256(src.add(3));
+                let v4 = _mm256_loadu_si256(src.add(4));
+                let v5 = _mm256_loadu_si256(src.add(5));
+                let v6 = _mm256_loadu_si256(src.add(6));
+                let v7 = _mm256_loadu_si256(src.add(7));
+                _mm256_stream_si256(dst, v0);
+                _mm256_stream_si256(dst.add(1), v1);
+                _mm256_stream_si256(dst.add(2), v2);
+                _mm256_stream_si256(dst.add(3), v3);
+                _mm256_stream_si256(dst.add(4), v4);
+                _mm256_stream_si256(dst.add(5), v5);
+                _mm256_stream_si256(dst.add(6), v6);
+                _mm256_stream_si256(dst.add(7), v7);
+                at += CHUNK;
+            }
+            let end_body = head + body;
+            while at < end_body {
+                let src = from.add(at).cast::<__m256i>();
+                let dst = to.add(at).cast::<__m256i>();
+                let a = _mm256_loadu_si256(src);
+                let b = _mm256_loadu_si256(src.add(1));
+                _mm256_stream_si256(dst, a);
+                _mm256_stream_si256(dst.add(1), b);
+                at += LINE;
+            }
+        }
+        #[cfg(not(target_feature = "avx2"))]
         for at in (head..head + body).step_by(LINE) {
             let line = from.add(at).cast::<__m128i>();
             let parts = [0, 1, 2, 3].map(|i| _mm_loadu_si128(line.add(i)));
@@ -111,7 +175,10 @@ unsafe fn stream(from: *const u8, to: *mut u8, len: usize) {
             }
         }
         let done = head + body;
-        std::ptr::copy_nonoverlapping(from.add(done), to.add(done), len - done);
+        let tail = len - done;
+        if tail != 0 {
+            std::ptr::copy_nonoverlapping(from.add(done), to.add(done), tail);
+        }
     }
 }
 
@@ -119,14 +186,14 @@ fn pieces(range: Range<usize>) -> impl Iterator<Item = Range<usize>> {
     let end = range.end;
     let mut from = range.start;
     std::iter::from_fn(move || {
-        let to = ((from / K64 + 1) * K64).min(end);
+        let to = ((from / STRIPE_BYTES + 1) * STRIPE_BYTES).min(end);
         (from < to).then(|| std::mem::replace(&mut from, to)..to)
     })
 }
 
 fn send(base: usize, piece: Range<usize>) {
     let card = CARD.load(Ordering::Relaxed);
-    let _stripe = Stripe::take(piece.start / K64);
+    let _stripe = Stripe::take(piece.start >> STRIPE_SHIFT);
     unsafe { stream((base + piece.start) as *const u8, (card + piece.start) as *mut u8, piece.len()) };
 }
 

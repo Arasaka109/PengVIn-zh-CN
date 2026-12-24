@@ -871,6 +871,7 @@ fn loaded() -> &'static Result<Um, String> {
         RESIDENCY.call_once(|| {
             if let Err(why) = pengvin_linux::thread::spawn(pengvin_linux::thread::Class::Io, "title memory residency", 0, || {
                 crate::topology::pin_background_worker();
+                pengvin_linux::thread::lower_current(10);
                 residency();
             })
             {
@@ -1243,6 +1244,46 @@ fn refusal(loaded: Result<&str, &str>, ready: Result<(), &str>) -> String {
     }
 }
 
+/// Allocates a non-paged, 2 MiB-sized RAM pool backed by a `udmabuf` huge-page memfd
+/// (suitable for CPU-hot pools whose GPU side stays pinned via `keep_cpu`, such as the
+/// 100 MiB parameter arena). `phase` is the guest virtual address offset within a 2 MiB page
+/// so the memfd file offset matches the guest VA phase for 2 MiB PMDs. Falls back to `None`
+/// when unsupported or tight on RAM.
+pub fn dense_pool(bytes: u64, phase: u64, origin: Origin) -> Option<(u32, usize)> {
+    let um = get()?;
+    if !um.provider.shows_device_memory
+        || um.door.ordered_moves()
+        || !um.ctx.extensions.dma_buf
+        || um.ram_side_full(bytes, 0, origin)
+    {
+        return None;
+    }
+    let (name, cpu) = um.dense_named_pool(bytes, phase)?;
+    let mut state = um.state();
+    let id = state
+        .pools
+        .iter()
+        .position(|p| p.is_none())
+        .unwrap_or(state.pools.len());
+    let pool = Some(Pool {
+        origin,
+        name,
+        vram: false,
+        bytes,
+        views: 0,
+        dead: false,
+        want_card: false,
+        pages: Vec::new(),
+    });
+    if id == state.pools.len() {
+        state.pools.push(pool);
+    } else {
+        state.pools[id] = pool;
+    }
+    drop(state);
+    Some((id as u32, cpu))
+}
+
 pub fn pool(bytes: u64, combined: bool, paged: bool, origin: Origin) -> Option<(u32, usize)> {
     pool_leaving(bytes, combined, paged, 0, origin)
 }
@@ -1419,7 +1460,10 @@ pub fn pool_to_card(id: u32) -> Option<usize> {
 /// It changes only while the pool has no view (`pool_to_card`).
 pub fn store_of(id: u32) -> Option<pengvin_linux::mem::Store> {
     let um = get()?;
-    let name = um.state().pools.get(id as usize)?.as_ref()?.name;
+    let state = um.state();
+    let pool = state.pools.get(id as usize)?.as_ref()?;
+    let name = pool.name;
+    drop(state);
     stores().get(&name).copied()
 }
 

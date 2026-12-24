@@ -8,6 +8,7 @@
 #extension GL_KHR_shader_subgroup_ballot : require
 #extension GL_EXT_spirv_intrinsics : require
 #extension GL_EXT_ray_query : require
+#extension GL_EXT_ray_flags_primitive_culling : require
 #extension GL_EXT_ray_tracing_position_fetch : require
 #extension GL_EXT_control_flow_attributes : require
 
@@ -48,6 +49,14 @@ const uint RAW_BUF = 0x9u;
 const uint RAW_BUF_SCALAR = 0x80009u;
 const uint RAW_BUF_FMT = 0x100009u;
 const uint RAW_BUF_FMT_D16_1 = 0x300009u;
+// Emit SPV_KHR_ray_traversal_primitive_culling + RayTraversalPrimitiveCullingKHR (4478):
+// glslang folds gl_RayFlagsSkipAABBEXT to a plain uint constant without declaring the capability.
+spirv_instruction(
+    extensions = ["SPV_KHR_ray_traversal_primitive_culling"],
+    capabilities = [4478],
+    id = 83
+) uint rayFlagSkipAABBs(uint flag);
+#define RAY_FLAG_SKIP_AABBS rayFlagSkipAABBs(gl_RayFlagsSkipAABBEXT)
 const uint RAW_BUF_FMT_D16_4 = 0xf00009u;
 const uint RAW_BUF_ATOMIC_ADD = 0x29u;
 
@@ -479,7 +488,7 @@ bool runPrimaryWalk(
     if (!tlasCanTrace(va)) {
         return false;
     }
-    rayQueryInitializeEXT(rq, accelerationStructureEXT(va), gl_RayFlagsCullBackFacingTrianglesEXT, mask, ray_origin, 0.0, ray_dir, tmax);
+    rayQueryInitializeEXT(rq, accelerationStructureEXT(va), gl_RayFlagsCullBackFacingTrianglesEXT | RAY_FLAG_SKIP_AABBS, mask, ray_origin, 0.0, ray_dir, tmax);
     while (rayQueryProceedEXT(rq)) {
         if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
             uint inst_custom = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false);
@@ -1157,7 +1166,7 @@ void main() {
                         uint64_t vis_va = tlasAddress(0xe0u);
                         if (tlasCanTrace(vis_va)) {
                             float near_nonopaque = 10000.0;
-                            rayQueryInitializeEXT(rq, accelerationStructureEXT(vis_va), gl_RayFlagsNoOpaqueEXT, 0xffu, origin, 0.0, ray_dir, vis_tmax);
+                            rayQueryInitializeEXT(rq, accelerationStructureEXT(vis_va), gl_RayFlagsNoOpaqueEXT | RAY_FLAG_SKIP_AABBS, 0xffu, origin, 0.0, ray_dir, vis_tmax);
                             while (rayQueryProceedEXT(rq)) {
                                 if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
                                     float ct = rayQueryGetIntersectionTEXT(rq, false);

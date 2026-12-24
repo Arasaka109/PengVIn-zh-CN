@@ -498,7 +498,8 @@ fn is_s36_light_proxy_ps(
     native_lanes: bool,
 ) -> bool {
     native_lanes
-        && opts.target.fast_shaders
+        && (opts.target.fast_shaders
+            || (opts.target.automatic_shaders && opts.target.gfx == super::HostGfx::Gfx10_3))
         && opts.stage == ShaderStage::Pixel
         && opts.wave64
         && matches!(

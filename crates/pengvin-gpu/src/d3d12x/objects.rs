@@ -128,6 +128,7 @@ struct Compiled {
     spirv_key: Option<[u8; 32]>,
     saved: Option<OnceLock<()>>,
     serial: u64,
+    born: u64,
     registry: Arc<Registry>,
 }
 
@@ -143,7 +144,7 @@ impl Drop for Compiled {
             self.registry.compiled.forget(spirv_key);
         }
         if self.shader != VK_NULL_HANDLE {
-            (self.registry.retire)(self.shader);
+            (self.registry.retire)(self.shader, self.born);
         }
     }
 }
@@ -423,7 +424,7 @@ pub(crate) struct Registry {
     objects: Slots<StageObject>,
     prepared: Slots<Prepared>,
     compiled: Slots<Compiled>,
-    retire: Box<dyn Fn(VkShaderEXT) + Send + Sync>,
+    retire: Box<dyn Fn(VkShaderEXT, u64) + Send + Sync>,
     #[cfg(test)]
     waiting: std::sync::Mutex<usize>,
     #[cfg(test)]
@@ -431,7 +432,7 @@ pub(crate) struct Registry {
 }
 
 impl Registry {
-    fn new(retire: Box<dyn Fn(VkShaderEXT) + Send + Sync>) -> Arc<Self> {
+    fn new(retire: Box<dyn Fn(VkShaderEXT, u64) + Send + Sync>) -> Arc<Self> {
         Arc::new(Self {
             objects: Slots::new(),
             prepared: Slots::new(),
@@ -463,7 +464,15 @@ impl Registry {
 
     pub(crate) fn global() -> &'static Arc<Registry> {
         static REGISTRY: OnceLock<Arc<Registry>> = OnceLock::new();
-        REGISTRY.get_or_init(|| Registry::new(Box::new(|shader| crate::d3d12x::sync::retire_submitted(Shader(shader)))))
+        REGISTRY.get_or_init(|| {
+            Registry::new(Box::new(|shader, born| {
+                // Use the shader's creation sequence (`born`) so every command list closed after
+                // the shader existed — including batches already closed and waiting behind a fence
+                // on `pengvin-send` when a shader is swapped — must submit and finish on the GPU
+                // before destroying `VkShaderEXT`.
+                crate::d3d12x::sync::retire_since(Shader(shader), born);
+            }))
+        })
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -504,6 +513,7 @@ impl Registry {
             spirv_key,
             saved: writing.then(OnceLock::new),
             serial: SERIAL.fetch_add(1, Ordering::Relaxed),
+            born: crate::d3d12x::sync::now(),
             registry: self.clone(),
         })
     }
@@ -1290,7 +1300,7 @@ mod tests {
     }
 
     fn registry() -> Arc<Registry> {
-        Registry::new(Box::new(|_| {}))
+        Registry::new(Box::new(|_, _| {}))
     }
 
     fn input(translation: u8, stage: u32, next_stage: u32) -> StageInput {
@@ -1306,7 +1316,7 @@ mod tests {
         let retired = Arc::new(Mutex::new(Vec::new()));
         let registry = Registry::new(Box::new({
             let retired = retired.clone();
-            move |shader| retired.lock().unwrap().push(shader)
+            move |shader, _| retired.lock().unwrap().push(shader)
         }));
         let fake = Fake::default();
         let none = |_: &[u8; 32]| None;

@@ -212,7 +212,7 @@ impl CommandList {
             return None;
         };
         self.graphics.resolved = UNRESOLVED;
-        self.graphics_resolved.place(pso.serial, key, Arc::clone(&held), &mut self.kept);
+        self.graphics_resolved.place(pso.serial, key, Arc::clone(&held));
         Some((key, held))
     }
 
@@ -296,7 +296,7 @@ impl CommandList {
             Some(at) => at,
             None => {
                 self.graphics.resolved = UNRESOLVED;
-                self.graphics_resolved.place(rows.serial, *key, Arc::clone(held), &mut self.kept)
+                self.graphics_resolved.place(rows.serial, *key, Arc::clone(held))
             }
         };
         let programs = self.bind_resolved_graphics(vk, at);

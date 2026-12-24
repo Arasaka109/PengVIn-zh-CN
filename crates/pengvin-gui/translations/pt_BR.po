@@ -5074,12 +5074,12 @@ msgid "Taking more samples can cost GPU time on reflective surfaces."
 msgstr "Usar mais amostras pode custar tempo de GPU em superfícies reflexivas."
 
 #: apps/pengvin/src/graphics_ui/impact.rs
-msgid "Lets the title shade selected passes at coarser pixel rates."
-msgstr "Permite que o jogo sombreie algumas etapas com menos detalhe por pixel."
+msgid "Blurs textures, which can shimmer in motion."
+msgstr "Borra as texturas, que podem tremer em movimento."
 
 #: apps/pengvin/src/graphics_ui/impact.rs
-msgid "Can save a small amount of GPU work on devices with hardware VRS."
-msgstr "Pode poupar um pouco da GPU em placas com VRS por hardware."
+msgid "Saves GPU time on cards with hardware VRS."
+msgstr "Poupa tempo de GPU em placas com VRS por hardware."
 
 #: apps/pengvin/src/graphics_ui/impact.rs
 msgid "Lets the GPU copy new scenery while drawing, keeping detail the same."
@@ -12170,8 +12170,8 @@ msgid "Variable Rate Shading"
 msgstr "Variable Rate Shading"
 
 #: crates/pengvin-game/src/graphics_settings.rs
-msgid "PengVIn currently shades every pixel."
-msgstr "O PengVIn hoje sombreia todos os pixels."
+msgid "Shades the ground, scenery and plants in blocks of pixels, which is faster but blurs textures."
+msgstr "Sombreia chão, cenário e plantas em blocos de pixels, o que é mais rápido mas borra as texturas."
 
 #: crates/pengvin-game/src/graphics_settings.rs
 msgid "Time of Day Quality"

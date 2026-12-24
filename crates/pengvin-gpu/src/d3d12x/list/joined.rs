@@ -117,7 +117,7 @@ impl CommandList {
         let mut sets = std::mem::take(&mut self.joined.sets);
         for mut set in sets.drain(..) {
             match set.joined.take() {
-                Some(joined) if self.send_table(vk, &joined, set.program, &mut set.rows) => self.kept.push(joined),
+                Some(joined) if self.send_table(vk, &joined, set.program, &mut set.rows) => {}
                 _ => self.send_each(vk, &set),
             }
             set.rows.clear();

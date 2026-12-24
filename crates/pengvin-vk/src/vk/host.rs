@@ -834,10 +834,6 @@ impl MenuFacts {
         vendor == Self::VENDOR_AMD && device == 0x1586
     }
 
-    pub fn small_rdna3(vendor: u32, device: u32) -> bool {
-        vendor == Self::VENDOR_AMD && matches!(device, 0x7480..=0x749F | 0x15BF | 0x15C8 | 0x1900 | 0x1901 | 0x150E | 0x1114)
-    }
-
     fn rdna(device: u32) -> Rdna {
         if (0x7550..=0x75FF).contains(&device) {
             return Rdna::Rdna4;

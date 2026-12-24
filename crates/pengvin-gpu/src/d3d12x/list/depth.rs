@@ -403,7 +403,7 @@ impl CommandList {
         };
         let resolved = match self.graphics_resolved.find(table.serial, &table.key) {
             Some(at) => at,
-            None => self.graphics_resolved.place(table.serial, table.key, Arc::clone(&table.held), &mut self.kept),
+            None => self.graphics_resolved.place(table.serial, table.key, Arc::clone(&table.held)),
         };
         let applied = self.applied_dynamic.stencil_front.zip(self.applied_dynamic.stencil_back);
         if let Some(references) = table.look.stencil.or(applied) {

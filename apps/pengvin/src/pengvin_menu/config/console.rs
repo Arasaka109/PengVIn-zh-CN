@@ -162,6 +162,8 @@ bindings! { s;
         draft::set_trigger_strength, step(s.input.trigger_strength.get(), TriggerStrength::STEPS[2])?;
     SID_RUMBLE_STRENGTH, shared::RUMBLE_STRENGTH, super::rumble_strength() =>
         draft::set_rumble_strength, step(s.input.rumble_strength.get(), RumbleStrength::STEPS[2])?;
+    SID_STEAM_HAPTICS, shared::STEAM_HAPTICS, super::steam_haptics() =>
+        draft::set_steam_haptics, s.input.steam_haptics;
     SID_HAPTICS_STRENGTH, shared::HAPTICS_STRENGTH, super::haptics_strength() =>
         draft::set_haptics_strength, step(s.input.haptics_strength.get(), HapticsStrength::STEPS[2])?;
     SID_MOUSE_SENSITIVITY, SENSITIVITY_KEYS[0], super::mouse_sensitivity() =>

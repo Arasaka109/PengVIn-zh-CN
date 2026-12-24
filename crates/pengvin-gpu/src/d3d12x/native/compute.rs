@@ -205,6 +205,7 @@ fn probe_rays(o: &ShaderOptions) -> bool {
     o.target.indexed_nvidia()
         && o.target.nvk_ir
         && o.target.ray_nodes == RayNodes::Structures
+        && o.target.ray_traversal_primitive_culling
         && o.rq_null_tlas_counter == Some(0x1f_fec0_0000)
         && o.rq_part_off == Some((0x1f_fec0_0040, 2))
 }
@@ -213,6 +214,7 @@ fn raw_probe_rays(o: &ShaderOptions) -> bool {
     irradiance(&o.target)
         && o.target.turns
         && o.target.ray_nodes == RayNodes::Structures
+        && o.target.ray_traversal_primitive_culling
         && o.rq_null_tlas_counter == Some(0x1f_fec0_0000)
         && o.rq_part_off == Some((0x1f_fec0_0040, 2))
 }
@@ -347,6 +349,7 @@ pub(super) const RAY_BINNING: Kernel = Kernel {
         irradiance(&o.target)
             && o.target.turns
             && o.target.ray_nodes == RayNodes::Structures
+            && o.target.ray_traversal_primitive_culling
             && o.rq_null_tlas_counter == Some(COUNTER)
             && o.rq_part_off == Some((COUNTER + 64, 1))
     },
@@ -359,6 +362,7 @@ pub(super) const RAY_BINNING_FAST: Kernel = Kernel {
             && irradiance(&o.target)
             && o.target.turns
             && o.target.ray_nodes == RayNodes::Structures
+            && o.target.ray_traversal_primitive_culling
             && o.rq_null_tlas_counter == Some(COUNTER)
             && o.rq_part_off == Some((COUNTER + 64, 1))
     },
