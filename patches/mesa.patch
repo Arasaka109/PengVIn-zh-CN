@@ -34840,7 +34840,7 @@ diff --git a/src/amd/vulkan/radv_pv_hiz.h b/src/amd/vulkan/radv_pv_hiz.h
 new file mode 100644
 --- /dev/null
 +++ b/src/amd/vulkan/radv_pv_hiz.h
-@@ -0,0 +1,96 @@
+@@ -0,0 +1,93 @@
 +/* SPDX-License-Identifier: MIT */
 +#ifndef RADV_PV_HIZ_H
 +#define RADV_PV_HIZ_H
@@ -34849,7 +34849,6 @@ new file mode 100644
 +
 +#define RADV_PV_CUT_HIZ_EVENTS  70
 +#define RADV_PV_CUT_HIZ_STENCIL 71
-+#define RADV_PV_HIZ_LEAST_TARGETS 4
 +
 +static void
 +radv_pv_hiz_begin(struct radv_cmd_buffer *cmd_buffer)
@@ -34880,11 +34879,9 @@ new file mode 100644
 +         (ds.depth.test_enable || ds.depth.write_enable) && (ds.stencil.test_enable || ds.stencil.write_enable);
 +
 +      if (iview && radv_image_has_hiz_metadata(iview->image) && !state->meta.inside_meta_op)
-+         state->hiz_want = both && cmd_buffer->pv_hiz_leaves_stencil &&
-+                                 state->render.color_att_count >= RADV_PV_HIZ_LEAST_TARGETS
-+                              ? RADV_PV_HIZ_OFF
-+                              : RADV_PV_HIZ_ASK;
-+      state->hiz_event = state->hiz_want != RADV_PV_HIZ_OFF && (both || !radv_pv_cut(RADV_PV_CUT_HIZ_EVENTS));
++         state->hiz_want = both && cmd_buffer->pv_hiz_leaves_stencil ? RADV_PV_HIZ_OFF : RADV_PV_HIZ_ASK;
++      state->hiz_event = state->hiz_want != RADV_PV_HIZ_OFF &&
++                         (both || !cmd_buffer->pv_hiz_leaves_stencil || !radv_pv_cut(RADV_PV_CUT_HIZ_EVENTS));
 +      state->hiz_writes = ds.depth.write_enable;
 +   }
 +
