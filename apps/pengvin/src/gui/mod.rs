@@ -814,6 +814,9 @@ impl App {
                         !(display.ray_regeneration
                             && (display.traces_full_reflections() || loaded.resolved.settings.traces_ultra_lighting()))
                     }
+                    "display.sharp_sun_shadows" => !display.traces_shadows()
+                        || loaded.resolved.settings.graphics.rt_directional_shadows
+                            == Some(pengvin_game::graphics_settings::Quality::Low),
                     "display.radiance_cache" => !display.load_ray_tracing
                         || display.ray_tracing == crate::settings::RayTracing::Minimal
                         || (display.ray_tracing == crate::settings::RayTracing::Custom && !display.ray_traced_lighting),

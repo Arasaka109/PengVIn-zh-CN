@@ -133,7 +133,9 @@ fn finding(fault: &GpuFault, refused_last: bool) -> Finding {
 fn assemble(
     title: Option<&Title>,
     device_lost: bool,
-    amd::Scan { amd, refused_last }: amd::Scan,
+    amd::Scan {
+        amd, refused_last, ..
+    }: amd::Scan,
     nvidia: Nvidia,
     memory: Memory,
 ) -> GpuFault {
@@ -205,6 +207,8 @@ pub fn collect(evidence: &Evidence<'_>) -> Collected {
     amd.amd.coredump = dump
         .as_deref()
         .map(|text| amd::coredump(text, evidence.title_pid));
+    let mut stood = dump.as_deref().map(amd::stood).unwrap_or_default();
+    stood.extend(amd.reached.take());
     let nvidia = nvidia::facts(&evidence.kernel.xids, evidence.title_pid);
     let memory = memory::facts(
         title.and_then(|title| title.memory),
@@ -216,7 +220,7 @@ pub fn collect(evidence: &Evidence<'_>) -> Collected {
         title.is_some() || device_lost || concerns_title(&amd.amd) || !nvidia.xids.is_empty();
     Collected {
         title_oom_killed: memory.title_oom_killed,
-        stood: dump.as_deref().map(amd::stood).unwrap_or_default(),
+        stood,
         fault: report.then(|| assemble(title, device_lost, amd, nvidia, memory)),
     }
 }

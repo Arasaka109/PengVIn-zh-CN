@@ -4146,6 +4146,14 @@ msgid "Turning this off helps most when many lights cast ray-traced shadows."
 msgstr ""
 
 #: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Keeps leaves, railings and wires apart in the shadows they cast in sunlight."
+msgstr ""
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Traces the sun for every pixel, which takes GPU time in daylight."
+msgstr ""
+
+#: apps/pengvin/src/graphics_ui/impact.rs
 msgid "Renders reflections at full detail so street signs look sharper in glass."
 msgstr ""
 
@@ -6351,10 +6359,6 @@ msgstr ""
 
 #: apps/pengvin/src/gui/mod.rs
 msgid "System language"
-msgstr ""
-
-#: apps/pengvin/src/gui/mod.rs
-msgid "This nvngx_dlssnr.dll {version} is modified or damaged. Choose NVIDIA's original file."
 msgstr ""
 
 #: apps/pengvin/src/gui/mods/browser.rs
@@ -9378,6 +9382,14 @@ msgid "With Ray tracing on Custom: the sun's and lights' ray-traced shadows, whe
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
+msgid "Sharp sun shadows"
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
+msgid "Shows fine detail such as single leaves in sun shadows, at a lower frame rate."
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
 msgid "Small objects"
 msgstr ""
 
@@ -10463,6 +10475,10 @@ msgstr ""
 
 #: apps/pengvin/src/setup/dlssnr.rs
 msgid "This file isn't nvngx_dlssnr.dll. Choose version {versions}, or its ZIP."
+msgstr ""
+
+#: apps/pengvin/src/setup/dlssnr.rs
+msgid "This nvngx_dlssnr.dll {version} is modified or damaged. Choose NVIDIA's original file."
 msgstr ""
 
 #: apps/pengvin/src/setup/dlssnr.rs

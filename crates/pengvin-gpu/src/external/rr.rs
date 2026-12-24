@@ -49,7 +49,7 @@ impl Role {
             0x845c_3237 | 0x20bf_e5a6 => light(15, 27, false),
             0xbae8_096a | 0x33f4_6662 => light(15, 27, true),
             0xde16_4000 | 0x052d_394a => light(16, 28, true),
-            0x3a87_e43f | 0xddbc_f64c | 0xc7dc_d663 | 0x6fcc_4cb0 => Self::Shadows,
+            // Keep the title's own distant shadow filter (avoids swaying-foliage boiling with AMD's AO denoiser).
             _ => return None,
         })
     }
@@ -601,6 +601,16 @@ struct Inputs {
     enlarged: Option<([VkImageView; 2], Arc<NativeImage>)>,
     /// The title's own light where it sent no ray.
     own: Option<Arc<NativeImage>>,
+    thin: Option<super::thin::Mask>,
+}
+
+const THIN_MASK: u64 = 8;
+const SKIPPED_TILES: u64 = 56;
+
+/// The 16x16 tiles the title lights nothing in.
+fn skipped_tiles(global: u32) -> Option<Arc<NativeImage>> {
+    let on: [u32; 2] = words(constants(global, 123)? + 0x9d8)?;
+    on.iter().all(|&on| on != 0).then(|| bound(global, SKIPPED_TILES)).flatten()
 }
 
 impl Inputs {
@@ -650,6 +660,7 @@ impl Inputs {
         let mut glare = None;
         let mut written = None;
         let mut enlarged = None;
+        let mut mask = None;
         let storage = |image: &NativeImage| image.typed_storage_view().map_err(|why| format!("its output cannot be written: {why}"));
         let images = match (role, &surface) {
             (Role::Raw(layer), _) => {
@@ -698,7 +709,18 @@ impl Inputs {
                 pattern = u32::from(light.checkerboard);
                 // The light of both sides of thin cloth and leaves, which the title lights with it instead.
                 let held = [radiance.desc.width, radiance.desc.height];
-                let thin = light.thin.and_then(|slot| image(pass, slot, &[26], held, "light in thin surfaces").ok());
+                mask = light.thin.and_then(|_| bound(pass, THIN_MASK)).and_then(|image| super::thin::Mask::of(image, full))
+                    .map(|mask| mask.skipping(skipped_tiles(global)));
+                if light.thin.is_some() && mask.is_none() {
+                    static ONCE: std::sync::Once = std::sync::Once::new();
+                    ONCE.call_once(|| {
+                        let found = bound(pass, THIN_MASK).map(|image| (image.desc.dxgi_format, image.desc.width, image.desc.height));
+                        let held = words::<8>(u64::from(pass) + THIN_MASK * 32);
+                        let view = held.as_ref().and_then(release_slots::view_of);
+                        tracing::warn!(?found, ?held, ?view, "ray regeneration: no mask of the light in thin surfaces, which is left out");
+                    });
+                }
+                let thin = light.thin.filter(|_| mask.is_some()).and_then(|slot| image(pass, slot, &[26], held, "light in thin surfaces").ok());
                 enlarged = thin.as_ref().and_then(|thin| Some(([0, thin.typed_storage_view().ok()?], thin.clone())));
                 let thin = thin.unwrap_or_else(|| normal.clone());
                 [radiance, specular, depth.clone(), motion, normal.clone(), base, thin, normal]
@@ -779,6 +801,7 @@ impl Inputs {
             glare,
             enlarged,
             own: None,
+            thin: mask,
         })
     }
 
@@ -982,6 +1005,9 @@ impl Effect {
             return Err(why);
         }
         retrace();
+        if let (Some(mask), Some((views, light))) = (&input.thin, &input.enlarged) {
+            super::thin::clear(cmd, mask, views[1], light)?;
+        }
         unsafe { (bridge.record)(context.handle, crate::vk::tape::driver(cmd), &frame) };
         if self.previous.is_none() {
             tracing::info!(?size, part, passes, "AMD Ray Regeneration active");

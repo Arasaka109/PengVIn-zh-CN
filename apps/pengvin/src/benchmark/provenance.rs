@@ -480,6 +480,7 @@ fn setting_rule(key: &str) -> Option<Rule> {
         | "display.ray_regeneration"
         | "display.full_reflections"
         | "display.full_regeneration"
+        | "display.sharp_sun_shadows"
         | "display.vignette"
         | "display.heat_haze"
         | "display.colour_filter"

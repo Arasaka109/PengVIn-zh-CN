@@ -269,6 +269,10 @@ pub fn lookup(key: &str) -> Option<Impact> {
             en("Follows the outlines of objects blocking sunlight and nearby lamps more closely."),
             en("Turning this off helps most when many lights cast ray-traced shadows."),
         ),
+        "display.sharp_sun_shadows" => (
+            en("Keeps leaves, railings and wires apart in the shadows they cast in sunlight."),
+            en("Traces the sun for every pixel, which takes GPU time in daylight."),
+        ),
         "display.full_reflections" => (
             en("Renders reflections at full detail so street signs look sharper in glass."),
             en("Tracing more pixels can take substantial GPU time at high resolutions."),

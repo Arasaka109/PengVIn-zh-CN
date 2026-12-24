@@ -236,6 +236,7 @@ fn entries(resolved: &Resolved, mut entries: Vec<Entry>, connectors: &[pengvin_l
         "display.dlss_preset" | "display.ray_reconstruction" => display.upscaler == Upscaler::Dlss,
         "display.ray_regeneration" | "display.full_regeneration" => display.can_regenerate(),
         "display.full_reflections" => !resolved.settings.reconstructs_rays(),
+        "display.sharp_sun_shadows" => display.traces_shadows() && resolved.settings.amd_ray_regeneration() && resolved.settings.graphics.rt_directional_shadows != Some(pengvin_game::graphics_settings::Quality::Low),
         "display.fsr4_model" => display.upscaler == Upscaler::Fsr4,
         "display.anti_aliasing" => display.upscaler == Upscaler::Off,
         "display.fsr_sharpness" => matches!(display.upscaler, Upscaler::Fsr4 | Upscaler::Fsr3),

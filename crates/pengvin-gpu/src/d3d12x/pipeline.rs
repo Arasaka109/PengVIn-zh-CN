@@ -2881,6 +2881,7 @@ fn classify_vrs_mode(programs: &GraphicsPrograms) -> VrsMode {
 
 fn build_compute_pso(mut cs: NativeProgram, compact: bool) -> PipelineState {
     super::pro_shadows::apply(&mut cs);
+    super::sun_rays::apply(&mut cs);
     super::c2::classify(&mut cs.code);
     let (threads, sgprs) = match &cs.io {
         StageIo::Cs(io) | StageIo::As(native::AmplificationIo { cs: io, .. }) => (io.threads, io.user_sgprs()),

@@ -2897,6 +2897,7 @@ fn prepare(programs: &Programs, job: Job) -> Result<Ready, Skip> {
 fn prepare_compute(e: &super::shipped::Compute<'_>, flags: Option<u32>) -> Result<NativeProgram, pengvin_shader::ShaderError> {
     let mut cs = pengvin_shader::fspx_compute_slices(e.packet, e.hash, e.code, e.meta, flags)?;
     super::pro_shadows::apply(&mut cs);
+    super::sun_rays::apply(&mut cs);
     Ok(cs)
 }
 

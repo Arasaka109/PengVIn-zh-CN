@@ -59,6 +59,7 @@ pub(crate) mod sync;
 pub(crate) mod textures;
 pub(crate) mod release_slots;
 pub mod pro_shadows;
+pub mod sun_rays;
 mod rt_shadow_denoise;
 pub(crate) mod slot_map;
 pub(crate) mod ui_layouts;

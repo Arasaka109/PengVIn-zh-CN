@@ -526,6 +526,9 @@ fn stamp(game: &GameDir, driver: &Driver, gpus: &[Gpu], settings: &Settings, dec
     if settings.raw_reflections() {
         field(b"raw_reflections");
     }
+    if settings.sharpens_sun_shadows() {
+        field(b"sharp_sun_shadows");
+    }
     if settings.title.fast_lighting {
         field(b"fast_lighting");
     }

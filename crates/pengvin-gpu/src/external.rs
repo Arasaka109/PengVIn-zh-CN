@@ -16,6 +16,7 @@ pub mod dlss;
 pub mod raw;
 pub mod replay;
 pub mod rr;
+mod thin;
 pub mod xess;
 
 // FidelityFX resource descriptions (the API's `ffx_api_types.h`, MIT).

@@ -4030,7 +4030,7 @@ impl CommandList {
         self.push(vk, false, pso, threads, self.compute_variant);
         if special {
             if crate::external::raw::offered() && pengvin_shader::spirv::raw_reflection_program(c2_program) {
-                self.push_at(vk, pengvin_shader::spirv::RAW_REFLECTION_FRAME as usize, &[crate::external::raw::word()]);
+                self.push_at(vk, pengvin_shader::spirv::RAW_REFLECTION_FRAME as usize, &[crate::external::raw::word_for(c2_program)]);
             }
             if matches!(c2_program, pengvin_shader::spirv::TREE_CULL | pengvin_shader::spirv::CHILD_CULL) {
                 const AT: u32 = pengvin_shader::spirv::TREE_FADE_WORD;

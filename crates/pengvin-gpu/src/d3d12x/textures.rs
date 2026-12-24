@@ -3357,7 +3357,8 @@ pub(crate) fn from_slot(va: u64, id: u64) -> Option<Arc<NativeImage>> {
         return None;
     }
     let store = read_store();
-    store.at.get(&va)?.iter().filter_map(|key| store.entries.get(key)?.vk_image.as_ref())
+    store.at.get(&va)?.iter().filter_map(|key| store.entries.get(key))
+        .flat_map(|e| e.vk_image.iter().chain(e.stencil_twin.iter().map(|(_, image)| image)))
         .find(|native| super::slot_map::image_id(native.image) == id).cloned()
 }
 

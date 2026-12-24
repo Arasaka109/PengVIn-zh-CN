@@ -1,4 +1,4 @@
-use crate::spirv::{format_bytes, format_channels, gfx11_buffer_format};
+use crate::spirv::{TITLE_HIGH_WORD, format_bytes, format_channels, gfx11_buffer_format};
 
 use super::images::{restore_scc, save_scc};
 use super::live::{Free, Set};
@@ -451,7 +451,7 @@ impl Pass<'_> {
         }
     }
 
-    fn mark(&mut self, out: &mut Vec<Inst>, state: &mut State, r: u16, at: usize) {
+    fn mark(&mut self, out: &mut Vec<Inst>, state: &mut State, r: u16, high: u32, scc: bool, at: usize) {
         state.marked.put(r);
         let last = out.iter().rposition(|z| z.writes(r) || z.reads(r));
         if let Some(z) = last.map(|i| &mut out[i])
@@ -462,6 +462,13 @@ impl Pass<'_> {
             z.args[0] = k(x | 1 << ADDRESS_BIT);
             self.note("scalar addresses marked where they are set");
             return;
+        }
+        if state.bits[usize::from(r)].is_some_and(|bits| bits.clear(!high)) {
+            self.note("scalar addresses known to be the title's");
+        } else if scc {
+            self.note("scalar addresses kept as they are");
+        } else {
+            out.push(Inst::new(Format::Sop2, Code::Console(AND), &[s(r, 1), s(SCC, 1)], &[s(r, 1), k(high)]).at(at));
         }
         out.push(Inst::card(Format::Sop1, "s_bitset1_b32", &[s(r, 1)], &[k(ADDRESS_BIT), s(r, 1)]).at(at));
         self.note("scalar addresses marked");
@@ -564,7 +571,10 @@ impl Pass<'_> {
                 }
                 match (state.card.has(base), state.title.has(base)) {
                     (true, true) => return refuse(at, "an address in the title's memory on one path and the card's on another"),
-                    (false, _) if !state.marked.has(base) => self.mark(out, state, base, at),
+                    (false, _) if !state.marked.has(base) => {
+                        let high = if x.args[0].dwords() == 4 { 0xffff_0000 | TITLE_HIGH_WORD } else { TITLE_HIGH_WORD };
+                        self.mark(out, state, base, high, after.has(SCC), at);
+                    }
                     _ => {}
                 }
                 Ok(())

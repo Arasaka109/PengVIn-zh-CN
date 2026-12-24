@@ -2,7 +2,7 @@ use super::Addresses;
 use super::lower::LoweringCtx;
 use super::ops::*;
 
-const TITLE_HIGH_WORD: u32 = 0x1f;
+pub(crate) const TITLE_HIGH_WORD: u32 = 0x1f;
 
 impl LoweringCtx<'_> {
     fn reads_can_leave_the_title(&self) -> bool {

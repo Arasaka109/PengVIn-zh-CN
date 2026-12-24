@@ -517,6 +517,9 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
             pengvin_gpu::external::raw::allow_regeneration();
         }
     }
+    if settings.sharpens_sun_shadows() && let Some(game) = exe.parent() {
+        pengvin_gpu::d3d12x::sun_rays::configure(game);
+    }
     let fsr4 = if xess && !shared {
         pengvin_hle::modules::fidelityfx::xess::ask(&settings.paths.xess(), &settings.paths.fsr4(), display.upscaler_quality)
             .map_err(anyhow::Error::msg).inspect_err(startup_error(StartupStep::Upscaler))?;

@@ -115,7 +115,7 @@ impl Program {
 }
 
 pub(super) fn sun_alpha(id: u32) -> bool {
-    PASSES.get().is_some_and(|passes| passes.enabled(Skip::Sun)) && pengvin_shader::spirv::sun_trace(id)
+    PASSES.get().is_some_and(|passes| passes.enabled(Skip::Sun)) && pengvin_shader::spirv::sun_trace(shipped_id(id))
 }
 
 pub(super) fn shipped_id(id: u32) -> u32 {
@@ -125,7 +125,7 @@ pub(super) fn shipped_id(id: u32) -> u32 {
         0x7cc0_61a5 => 0x07a7_2baf,
         0x5010_bca6 => 0x6214_2fc4,
         0x4dd5_612b => 0xc5b2_09ab,
-        _ => id,
+        _ => super::sun_rays::shipped_id(id),
     }
 }
 

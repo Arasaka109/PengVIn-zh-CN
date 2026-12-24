@@ -420,6 +420,9 @@ pengvin_core::section! {
         #[title = "Ray-traced shadows"]
         #[help = "With Ray tracing on Custom: the sun's and lights' ray-traced shadows, where the title casts them."]
         pub ray_traced_shadows: bool = true,
+        #[title = "Sharp sun shadows"]
+        #[help = "Shows fine detail such as single leaves in sun shadows, at a lower frame rate."]
+        pub sharp_sun_shadows: bool = false,
         #[title = "Small objects"]
         #[help = "Leaves out small objects: Fewer and Fewest skip ones under two and four times the title's own size."]
         pub small_objects: SmallObjects = SmallObjects::Default,
@@ -660,6 +663,10 @@ impl Display {
 
     pub fn traces_reflections(&self) -> bool {
         self.load_ray_tracing && self.ray_tracing_parts_off() & pengvin_gpu::host_rt::parts::Part::Reflections.bit() == 0
+    }
+
+    pub fn traces_shadows(&self) -> bool {
+        self.load_ray_tracing && self.ray_tracing_parts_off() & pengvin_gpu::host_rt::parts::Part::Shadows.bit() == 0
     }
 
     pub fn traces_full_reflections(&self) -> bool {
@@ -2265,6 +2272,9 @@ impl Settings {
             self.graphics.preset = console_preset(self.title.console);
         }
         self.apply_gpu_defaults(origins, gpu);
+        if self.graphics.rt_directional_shadows.is_none() && self.sharpens_sun_shadows() {
+            self.graphics.rt_directional_shadows = Some(pengvin_game::graphics_settings::Quality::High);
+        }
         if self.display.output == Some(pengvin_game::resolution::Output::Monitor) {
             self.display.output = None;
         }
@@ -2424,6 +2434,13 @@ impl Settings {
 
     pub fn reconstructs_rays(&self) -> bool {
         self.display.upscaler == Upscaler::Dlss && self.display.ray_reconstruction.active().is_some()
+    }
+
+    pub fn sharpens_sun_shadows(&self) -> bool {
+        self.display.sharp_sun_shadows
+            && self.display.traces_shadows()
+            && self.amd_ray_regeneration()
+            && self.graphics.rt_directional_shadows != Some(pengvin_game::graphics_settings::Quality::Low)
     }
 
     pub fn full_reflections(&self) -> bool {

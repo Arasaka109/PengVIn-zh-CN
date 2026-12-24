@@ -139,8 +139,17 @@ pub fn begin(full: bool) -> bool {
     raw
 }
 
-pub(crate) fn word() -> u32 {
+fn word() -> u32 {
     WORD.load(Ordering::Relaxed)
+}
+
+/// The frame word a program draws its rays with. Zero keeps the title's own rays, which its own filter needs: with Ray
+/// Regeneration that filter still cleans the water.
+pub(crate) fn word_for(program: u32) -> u32 {
+    match step(program) {
+        Some(Step::Rays(Layer::Water)) if cleaned_by(Cleaner::Regeneration) => 0,
+        _ => word(),
+    }
 }
 
 fn cleaned_by(cleaner: Cleaner) -> bool {
@@ -370,6 +379,7 @@ pub(crate) fn record(cmd: VkCommandBuffer, global: u32, pass: u32, step: Step) -
         return false;
     }
     match step {
+        Step::Rays(Layer::Water) | Step::Resolve(Layer::Water) if cleaned_by(Cleaner::Regeneration) => false,
         Step::Rays(layer) => {
             let traced = rays(layer, pass);
             let mut state = state();

@@ -32,6 +32,7 @@ pub mod family;
 mod mem;
 pub mod merged;
 use mem::CARD_CHECK_SCALAR_LOAD;
+pub(crate) use addresses::TITLE_HIGH_WORD;
 pub(crate) use mem::{format_bytes, format_channels};
 pub use mem::{
     CARD_CHECK_HEAD, CARD_CHECK_KEPT, CARD_CHECK_KINDS, CARD_CHECK_RECORD, CARD_FORMATS_GFX12,

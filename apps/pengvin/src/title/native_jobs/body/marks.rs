@@ -141,10 +141,12 @@ unsafe fn warm(base: usize, entities: &[usize]) {
             while used != 0 && left < STATES {
                 let list = read::<usize>(model + 8);
                 let state = read::<usize>(list + used.trailing_zeros() as usize * 8);
-                fetch(state);
-                states[left].write((entity, state));
-                left += 1;
                 used &= used - 1;
+                if state != 0 {
+                    fetch(state);
+                    states[left].write((entity, state));
+                    left += 1;
+                }
             }
         }
         for &(entity, state) in states[..left].assume_init_ref() {
