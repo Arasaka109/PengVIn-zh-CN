@@ -1,4 +1,4 @@
-import { Locale, TextField, Ink, Motion, Theme, Pressable, Glyph, Action, ActionKind, Card, Toggle, Select, Segmented, Pill, PillVariant, TextLink, IconButton, PageTitle, SectionTitle, BodyText, Caption, Slider } from "kit.slint";
+import { TextField, Ink, Locale, Motion, Theme, Pressable, Glyph, Action, ActionKind, Card, Toggle, Select, Segmented, Pill, PillVariant, TextLink, IconButton, PageTitle, SectionTitle, BodyText, Caption, Slider } from "kit.slint";
 import { ListView, ScrollView, Modal, MonoText } from "kit.slint";
 
 // Kerosene's own settings.ini, for its row: the choices and what each is now.
@@ -53,7 +53,10 @@ export struct BrowserMod {
     cxx: bool,
     has-source: bool,
     has-prebuilt: bool,
+    // English, with the prebuilt's source and size in place of {source} and {size}.
     prebuilt-info: string,
+    prebuilt-source: string,
+    prebuilt-size: string,
     status: BrowserStatus,
     // The added source that lists it; empty for PengVIn's own catalog.
     origin: string,
@@ -69,7 +72,10 @@ export struct BrowserMod {
 export struct BrowserSource {
     key: string,
     label: string,
+    // English, with the mods it lists and its commit in place of {count} and {commit}.
     detail: string,
+    listed: int,
+    commit: string,
     problem: string,
     link: string,
     builtin: bool,
@@ -77,7 +83,9 @@ export struct BrowserSource {
 
 export struct ModEntry {
     file: string, title: string, label: string, byline: string, description: string,
-    problem: string, enabled: bool, switchable: bool, last-load: string, load-error: string,
+    problem: string, enabled: bool, switchable: bool, load-error: string,
+    // When the title last loaded it: English with {when}, which `last-load-when` fills, with {count} in it.
+    last-load: string, last-load-when: string, last-load-count: int,
     // Not in the mods folder yet: PengVIn builds it there when it is switched on.
     offered: bool,
     // Where it keeps its files, for a mod with a folder of its own in the mods folder.
@@ -92,11 +100,12 @@ export struct ModEntry {
     // Its programs may use the network.
     network: bool,
     // Under its title in the list: its author, or what kind of mod it is when it has none or has a problem.
-    caption: string,
+    caption: string, author: string,
     // What switching it on means, when nothing is wrong with it.
     note: string,
-    // What updating it changes, when a later version of it is available.
-    update: string,
+    // What updating it changes, when a later version of it is available: English, with the versions in place
+    // of {from} and {to}, as in the caption that says it.
+    update: string, update-from: string, update-to: string,
     // Its tile in the list: its icon (Kerosene's banner, a wordmark, cut to its first letter), else
     // its initial on one of Ink.tints.
     icon: image, wordmark: bool, initial: string, tint: int,
@@ -134,8 +143,14 @@ export global Mods {
     in property <bool> assets-busy;
     // A mod switched on is being built: nothing starts, and nothing else is switched, until it is.
     in property <bool> build-busy;
-    // What that build or install is doing, for the page's foot.
+    // What that build or install is doing, for the page's foot, and the mod it names.
     in property <string> working;
+    in property <string> working-mod;
+    // How many installed mods have an update, those the search hides too.
+    in property <int> update-count;
+    // Every one of them is being updated, in turn, and whether that ends after the one it is on.
+    in property <bool> updating-all;
+    in property <bool> stopping;
     in property <[ModEntry]> items;
     in-out property <ModEntry> chosen;
     in property <int> enabled-count;
@@ -166,6 +181,8 @@ export global Mods {
     callback toggle(string, bool);
     // Updates the row with this file to the later version it has.
     callback update(string);
+    callback update-all();
+    callback stop-updates();
     callback choose-folder();
     callback browse(string);
     callback download-assets(string);
@@ -173,6 +190,7 @@ export global Mods {
     // shows once it is answered.
     in-out property <bool> drop-open;
     in property <string> drop-detail;
+    in property <string> drop-next;
     callback ask-drop-folder();
     callback drop-folder();
     callback launch(bool);
@@ -221,6 +239,16 @@ export global Mods {
     callback browser-remove-source(string);
     // The mod whose removal waits for a second click, or "".
     in-out property <string> browser-removing;
+    // A row's text in the language shown. Its author, like the rest of what a mod says about itself, stays as written.
+    public pure function caption-of(entry: ModEntry) -> string {
+        return entry.caption == entry.author ? entry.caption : Locale.fill(Locale.t(entry.caption), "to", entry.update-to);
+    }
+    public pure function update-of(entry: ModEntry) -> string {
+        return Locale.fill(Locale.fill(Locale.t(entry.update), "from", entry.update-from), "to", entry.update-to);
+    }
+    public pure function last-load-of(entry: ModEntry) -> string {
+        return Locale.fill(Locale.t(entry.last-load), "when", Locale.fill(Locale.t(entry.last-load-when), "count", entry.last-load-count));
+    }
 }
 
 component Rule inherits Rectangle { height: 1px; background: Ink.line; }
@@ -285,9 +313,9 @@ component ModRow inherits Rectangle {
             VerticalLayout { alignment: center; horizontal-stretch: 1; spacing: 2px;
                 Text { text: root.entry.title; font-size: Ink.body-size; font-weight: Ink.semibold; color: Ink.text; overflow: elide; }
                 // The badge on the tile already marks a problem.
-                Caption { text: root.entry.caption;
+                Caption { text: Mods.caption-of(root.entry);
                     color: root.entry.problem == "" && root.entry.update != "" ? Ink.accent : Ink.muted; wrap: no-wrap; overflow: elide; }
-                if root.entry.last-load != "": Caption { text: root.entry.last-load;
+                if root.entry.last-load != "": Caption { text: Mods.last-load-of(root.entry);
                     color: root.entry.load-error != "" ? Ink.warn-text : Ink.muted; wrap: no-wrap; overflow: elide; }
             }
             if root.entry.switchable: VerticalLayout { alignment: center;
@@ -307,11 +335,16 @@ component Library inherits Card {
         padding: Ink.space-3; spacing: Ink.space-2;
         HorizontalLayout { height: 36px; padding-left: Ink.space-1; padding-right: Ink.space-1; spacing: Ink.space-2;
             Text {
-                text: Mods.busy ? Locale.t("Working…") : Mods.installed-count == 0 ? Locale.t("Installed") : Locale.t("Installed · ") + Mods.enabled-count + Locale.t(" of ") + Mods.installed-count + Locale.t(" on");
+                text: Mods.busy ? Locale.t("Working…") : Mods.installed-count == 0 ? Locale.t("Installed") : Locale.fill(Locale.fill(Locale.t("Installed · {on} of {count} on"), "on", Mods.enabled-count), "count", Mods.installed-count);
                 color: Ink.muted; font-size: Ink.label-size; vertical-alignment: center; horizontal-stretch: 1; overflow: elide;
             }
             IconButton { quiet: true; size: 36px; icon: "refresh"; colour: Ink.muted; accessible-label: Locale.t("Refresh list");
                 enabled: !Mods.busy && !Mods.build-busy; activate => { Mods.refresh(); } }
+        }
+        if Mods.update-count > 1 || Mods.updating-all: Action {
+            label: Locale.fill(Locale.t("Update all ({count})"), "count", Mods.update-count); icon: "download";
+            enabled: root.editable && !Mods.build-busy && !Mods.browser-loading;
+            activate => { Mods.update-all(); }
         }
         if Mods.installed-count > 4 || Mods.query != "": TextField {
             label: Locale.t("Search mods"); placeholder: Locale.t("Search by mod, author or API");
@@ -375,7 +408,7 @@ component Hero inherits Rectangle {
         }
         Text {
             overflow: elide;
-            text: Mods.chosen.byline != "" ? Mods.chosen.byline : Mods.chosen.label;
+            text: Mods.chosen.byline != "" ? Mods.chosen.byline : Locale.t(Mods.chosen.label);
             font-size: Ink.label-size; font-weight: Ink.medium; color: #efd6e9;
         }
     }
@@ -575,10 +608,10 @@ component Detail inherits Card {
     property <bool> beside: Mods.gallery.length > 0 && view.visible-width >= 860px + Ink.space-6 + 400px + Ink.space-4;
     VerticalLayout { padding: 24px; spacing: 14px;
         HorizontalLayout { spacing: 12px; height: 32px;
-            SectionTitle { text: Mods.chosen.offered ? Mods.chosen.label : Mods.chosen.file; vertical-alignment: center; overflow: elide;
+            SectionTitle { text: Mods.chosen.offered ? Locale.t(Mods.chosen.label) : Mods.chosen.file; vertical-alignment: center; overflow: elide;
                 horizontal-stretch: Mods.chosen.offered || Mods.chosen.caption == Mods.chosen.label ? 1 : 0; }
             // The kind of mod it is, when the list shows its author instead.
-            if !Mods.chosen.offered && Mods.chosen.caption != Mods.chosen.label: Caption { text: Mods.chosen.label; vertical-alignment: center; wrap: no-wrap; overflow: elide; horizontal-stretch: 1; }
+            if !Mods.chosen.offered && Mods.chosen.caption != Mods.chosen.label: Caption { text: Locale.t(Mods.chosen.label); vertical-alignment: center; wrap: no-wrap; overflow: elide; horizontal-stretch: 1; }
             if Mods.chosen.kerosene && root.kerosene.file: VerticalLayout { alignment: center;
                 TextLink { label: Locale.t("Open settings.ini"); activate => { Mods.open-settings(Mods.chosen.file); } }
             }
@@ -605,10 +638,10 @@ component Detail inherits Card {
                     min-width: root.beside ? 860px : 0px; max-width: root.beside ? 860px : 100000px;
                     if Mods.chosen.update != "": HorizontalLayout { spacing: Ink.space-3;
                         VerticalLayout { alignment: center; Glyph { name: "download"; colour: Ink.accent; } }
-                        BodyText { text: Mods.chosen.update; vertical-alignment: center; horizontal-stretch: 1; }
+                        BodyText { text: Mods.update-of(Mods.chosen); vertical-alignment: center; horizontal-stretch: 1; }
                     }
                     if Mods.chosen.last-load != "": BodyText {
-                        text: Mods.chosen.load-error != "" ? Mods.chosen.last-load + ": " + Mods.chosen.load-error : Mods.chosen.last-load;
+                        text: Mods.chosen.load-error != "" ? Mods.last-load-of(Mods.chosen) + ": " + Mods.chosen.load-error : Mods.last-load-of(Mods.chosen);
                         color: Mods.chosen.load-error != "" ? Ink.warn-text : Ink.muted; }
                     if Mods.chosen.description != "" && Mods.readme.length == 0: BodyText {
                         text: Mods.chosen.description; color: Mods.chosen.offered ? Ink.text : Ink.muted; }
@@ -617,10 +650,10 @@ component Detail inherits Card {
                         border-radius: Ink.control-radius; background: Ink.warn.transparentize(88%);
                         HorizontalLayout { padding: Ink.space-3; spacing: Ink.space-3;
                             VerticalLayout { alignment: center; Glyph { name: "alert"; colour: Ink.warn; } }
-                            BodyText { text: Mods.chosen.problem; color: Ink.text; vertical-alignment: center; horizontal-stretch: 1; }
+                            BodyText { text: Locale.t(Mods.chosen.problem); color: Ink.text; vertical-alignment: center; horizontal-stretch: 1; }
                         }
                     }
-                    if Mods.chosen.note != "": BodyText { text: Mods.chosen.note; color: Ink.muted; }
+                    if Mods.chosen.note != "": BodyText { text: Locale.t(Mods.chosen.note); color: Ink.muted; }
                     if Mods.chosen.network: HorizontalLayout { spacing: Ink.space-3;
                         VerticalLayout { alignment: center; Glyph { name: "globe"; colour: Ink.muted; } }
                         Caption { text: Locale.t("Uses the internet."); vertical-alignment: center; horizontal-stretch: 1; }
@@ -776,7 +809,7 @@ component BrowserRow inherits Rectangle {
                     wrap: no-wrap; overflow: elide;
                 }
                 if root.entry.requires-summary != "": Caption {
-                    text: Locale.t("Requires: ") + root.entry.requires-summary;
+                    text: Locale.fill(Locale.t("Requires: {mods}"), "mods", root.entry.requires-summary);
                     color: root.entry.missing-deps-count > 0 ? Ink.warn-text : Ink.muted;
                     wrap: no-wrap; overflow: elide;
                 }
@@ -822,9 +855,10 @@ component BrowserLibrary inherits Card {
         VerticalLayout { vertical-stretch: 0; padding: Ink.space-2; spacing: 6px;
             Caption {
                 text: (Mods.browser-commit != ""
-                    ? Locale.t("Branch mods · ") + Mods.browser-commit
-                    : Locale.t("Branch mods (") + Mods.browser-source + ")")
-                    + (Mods.browser-added-count > 0 ? "  ·  +" + Mods.browser-added-count + (Mods.browser-added-count == 1 ? Locale.t(" source") : Locale.t(" sources")) : "");
+                    ? Locale.fill(Locale.t("Branch mods · {commit}"), "commit", Mods.browser-commit)
+                    : Locale.fill(Locale.t("Branch mods ({source})"), "source", Mods.browser-source))
+                    + (Mods.browser-added-count == 0 ? "" : "  ·  " + (Mods.browser-added-count == 1 ? Locale.t("+1 source")
+                        : Locale.fill(Locale.t("+{count} sources"), "count", Mods.browser-added-count)));
                 wrap: no-wrap; overflow: elide;
             }
         }
@@ -871,7 +905,7 @@ component BrowserDetail inherits Card {
                 SectionTitle { text: root.item.id; overflow: elide; }
                 Caption { text: root.item.library; wrap: no-wrap; overflow: elide; }
             }
-            if root.asking: BodyText { text: Locale.t("Remove ") + root.item.name + Locale.t(" from your mods folder?"); vertical-alignment: center; horizontal-stretch: 0; }
+            if root.asking: BodyText { text: Locale.fill(Locale.t("Remove {mod} from your mods folder?"), "mod", root.item.name); vertical-alignment: center; horizontal-stretch: 0; }
             if root.asking: Action {
                 label: Locale.t("Remove"); icon: "x"; kind: ActionKind.danger; enabled: root.can-act;
                 activate => { Mods.browser-remove(root.item.id); }
@@ -889,7 +923,8 @@ component BrowserDetail inherits Card {
             }
             if !root.asking && root.item.status == BrowserStatus.available: Action {
                 label: root.item.missing-deps-count > 0
-                    ? Locale.t("Install (+") + root.item.missing-deps-count + (root.item.missing-deps-count == 1 ? Locale.t(" dep)") : Locale.t(" deps)"))
+                    ? (root.item.missing-deps-count == 1 ? Locale.t("Install (+1 dep)")
+                        : Locale.fill(Locale.t("Install (+{count} deps)"), "count", root.item.missing-deps-count))
                     : Locale.t("Install");
                 icon: "download"; kind: ActionKind.primary; enabled: root.can-install;
                 activate => { Mods.browser-install(root.item.key); }
@@ -920,7 +955,7 @@ component BrowserDetail inherits Card {
                     background: Ink.well; border-radius: Ink.control-radius;
                     HorizontalLayout { padding: Ink.space-3; spacing: Ink.space-2;
                         VerticalLayout { alignment: center; Glyph { name: "activity"; colour: Ink.accent; } }
-                        BodyText { text: Mods.browser-status; vertical-alignment: center; horizontal-stretch: 1; }
+                        BodyText { text: Locale.t(Mods.browser-status); vertical-alignment: center; horizontal-stretch: 1; }
                     }
                 }
                 if Mods.folder == "": BodyText {
@@ -932,7 +967,7 @@ component BrowserDetail inherits Card {
                     HorizontalLayout { padding: Ink.space-3; spacing: Ink.space-2;
                         VerticalLayout { alignment: center; Glyph { name: "globe"; colour: Ink.warn; } }
                         BodyText {
-                            text: Locale.t("From ") + root.item.origin + Locale.t(", a source you added. PengVIn has not reviewed it.");
+                            text: Locale.fill(Locale.t("From {source}, a source you added. PengVIn has not reviewed it."), "source", root.item.origin);
                             vertical-alignment: center; horizontal-stretch: 1;
                         }
                     }
@@ -1015,7 +1050,7 @@ component BrowserDetail inherits Card {
                 HorizontalLayout { spacing: Ink.space-3;
                     VerticalLayout { alignment: center; Glyph { name: root.item.has-prebuilt ? "download" : "code"; colour: root.item.has-prebuilt ? Ink.ok : Ink.muted; } }
                     Caption {
-                        text: root.item.has-prebuilt ? root.item.prebuilt-info
+                        text: root.item.has-prebuilt ? Locale.fill(Locale.fill(Locale.t(root.item.prebuilt-info), "source", root.item.prebuilt-source), "size", root.item.prebuilt-size)
                             : root.item.cxx ? Locale.t("Built locally from source (requires Rust and g++).")
                             : Locale.t("Built locally from source (requires Rust).");
                         vertical-alignment: center; horizontal-stretch: 1;
@@ -1046,15 +1081,16 @@ component SourceRow inherits Rectangle {
         }
         VerticalLayout { alignment: center; spacing: 3px; horizontal-stretch: 1;
             Text { text: root.entry.label; font-size: Ink.body-size; font-weight: Ink.semibold; color: Ink.text; overflow: elide; }
-            if root.entry.detail != "": Caption { text: root.entry.detail; wrap: no-wrap; overflow: elide; }
+            if root.entry.detail != "": Caption { text: Locale.fill(Locale.fill(Locale.t(root.entry.detail), "count", root.entry.listed), "commit", root.entry.commit);
+                wrap: no-wrap; overflow: elide; }
             if root.entry.problem != "": Caption { text: root.entry.problem; color: Ink.warn-text; }
         }
         if root.entry.link != "": VerticalLayout { alignment: center;
-            IconButton { quiet: true; size: 32px; icon: "external"; colour: Ink.muted; accessible-label: Locale.t("Open ") + root.entry.label;
+            IconButton { quiet: true; size: 32px; icon: "external"; colour: Ink.muted; accessible-label: Locale.fill(Locale.t("Open {source}"), "source", root.entry.label);
                 activate => { Mods.open-link(root.entry.link); } }
         }
         if !root.entry.builtin: VerticalLayout { alignment: center;
-            IconButton { quiet: true; size: 32px; icon: "x"; colour: Ink.muted; accessible-label: Locale.t("Remove ") + root.entry.label;
+            IconButton { quiet: true; size: 32px; icon: "x"; colour: Ink.muted; accessible-label: Locale.fill(Locale.t("Remove {source}"), "source", root.entry.label);
                 enabled: root.editable && !Mods.build-busy;
                 activate => { Mods.browser-remove-source(root.entry.key); } }
         }
@@ -1134,7 +1170,8 @@ export component ModsPage inherits Rectangle {
             }
             Text {
                 text: Mods.browsing
-                    ? (Mods.browser-loading ? Locale.t("Loading catalog…") : Mods.browser-items.length + Locale.t(" available  ·  ") + Mods.browser-source)
+                    ? (Mods.browser-loading ? Locale.t("Loading catalog…")
+                        : Locale.fill(Locale.fill(Locale.t("{count} available  ·  {source}"), "count", Mods.browser-items.length), "source", Mods.browser-source))
                     : "";
                 font-size: Ink.body-size; color: Ink.muted; vertical-alignment: center; horizontal-stretch: 1; overflow: elide;
             }
@@ -1142,7 +1179,7 @@ export component ModsPage inherits Rectangle {
             if !Mods.browsing && root.listed: Action { label: Locale.t("Add mod"); icon: "plus"; enabled: root.editable; activate => { Mods.install(); } }
             if !Mods.browsing && !root.listed: Action { label: Locale.t("Choose folder"); icon: "folder"; enabled: root.editable; activate => { Mods.choose-folder(); } }
             if Mods.browsing: Action {
-                label: Mods.browser-added-count > 0 ? Locale.t("Sources (") + Mods.browser-added-count + ")" : Locale.t("Sources");
+                label: Mods.browser-added-count > 0 ? Locale.fill(Locale.t("Sources ({count})"), "count", Mods.browser-added-count) : Locale.t("Sources");
                 icon: "globe";
                 activate => { Mods.browser-sources-open = !Mods.browser-sources-open; }
             }
@@ -1195,7 +1232,7 @@ export component ModsPage inherits Rectangle {
                         horizontal-alignment: center;
                     }
                     BodyText {
-                        text: Mods.browser-loading ? Locale.t("Fetching community mods from ") + Mods.browser-source + "…"
+                        text: Mods.browser-loading ? Locale.fill(Locale.t("Fetching community mods from {source}…"), "source", Mods.browser-source)
                             : Mods.browser-error != "" ? Mods.browser-error
                             : Locale.t("Try clearing the search or choosing another category.");
                         color: Mods.browser-error != "" ? Ink.warn-text : Ink.muted;
@@ -1223,11 +1260,16 @@ export component ModsPage inherits Rectangle {
                 Text { text: root.playing ? Locale.t("Title running") : Mods.problem != "" ? Locale.t("Check mods") : Locale.t("Story mode");
                     color: Mods.problem != "" ? Ink.warn-text : Ink.text; font-size: Ink.body-size; font-weight: Ink.semibold; }
                 Caption { text: Mods.problem != "" ? Mods.problem : root.playing ? Locale.t("Close the title to change mods.")
-                    : Mods.build-busy && Mods.working != "" ? Mods.working
+                    : Mods.build-busy && Mods.working != "" ? Locale.fill(Locale.t(Mods.working), "mod", Mods.working-mod)
                     : !Mods.modded ? Locale.t("No mods are on.")
-                    : Mods.enabled-count == 1 && Mods.enabled-name != "" ? Mods.enabled-name + Locale.t(" is on.")
-                    : Mods.enabled-count + Locale.t(" mods are on.");
+                    : Mods.enabled-count == 1 && Mods.enabled-name != "" ? Locale.fill(Locale.t("{mod} is on."), "mod", Mods.enabled-name)
+                    : Locale.fill(Locale.t("{count} mods are on."), "count", Mods.enabled-count);
+
                     wrap: no-wrap; overflow: elide; }
+            }
+            if Mods.updating-all: Action {
+                label: Mods.stopping ? Locale.t("Stopping…") : Locale.t("Stop"); icon: "stop"; kind: ActionKind.danger; target-height: 52px;
+                enabled: !Mods.stopping; activate => { Mods.stop-updates(); }
             }
             if !root.playing && !root.ready: Action { label: Locale.t("Review settings"); icon: "sliders"; activate => { root.setup(); } }
             if !root.playing && root.ready && Mods.modded: Action {
@@ -1284,7 +1326,8 @@ export component DropFolderModal inherits Modal {
                     height: folder.preferred-height + Ink.space-2 * 2;
                     folder := MonoText { x: Ink.space-3; width: parent.width - Ink.space-3 * 2; text: Mods.folder; overflow: elide; vertical-alignment: center; }
                 }
-                BodyText { text: Mods.drop-detail; }
+                BodyText { text: Locale.fill(Locale.fill(Locale.t(Mods.drop-detail), "count", Mods.installed-count), "folder", Mods.drop-next); }
+
                 HorizontalLayout {
                     spacing: Ink.space-2; alignment: end;
                     Action { label: Locale.t("Cancel"); kind: ActionKind.secondary; activate => { Mods.drop-open = false; } }
