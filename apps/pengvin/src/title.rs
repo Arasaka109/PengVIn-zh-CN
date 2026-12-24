@@ -587,7 +587,7 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
     });
     pengvin_hle::modules::dstorage::on_file_note(|note| {
         if let Some(channel) = crate::CHANNEL.get() {
-            channel.send(&crate::run::channel::Message::FileNote { note });
+            channel.send(&crate::run::channel::Message::Note { note });
         }
     });
     pengvin_win32::fs::on_failed_read(pengvin_hle::modules::dstorage::read_failed);
@@ -778,6 +778,7 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
         pengvin_game::page_transitions::install(base, size);
         pengvin_game::watchdog::apply_asked(base, size);
         pengvin_game::photo_flash::apply(base, size);
+        pengvin_game::fast_turn::apply(base, size);
         pengvin_game::weather::apply(base, size);
         pengvin_game::cull_area::apply(base, size);
         let full = crate::settings::get().full_reflections();

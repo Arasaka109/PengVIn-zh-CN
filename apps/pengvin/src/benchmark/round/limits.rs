@@ -103,6 +103,8 @@ pub(crate) struct Evidence {
     #[serde(skip_serializing_if = "Option::is_none", default)]
     used_and_budget_bytes: Option<[(u64, u64); 2]>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
+    stray_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
     plan: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     vm: Option<VirtualMemory>,
@@ -331,8 +333,9 @@ impl Opening {
             batches, retained_bytes, joined, restored, maps, eligible_2m, eligible_64k, eligible_4k));
         let traffic = self.traffic.map(|a| {
             let b = nvk::traffic();
-            counts!(a, b; to_card, to_ram, prefetched, hit, wait_us, refused)
+            counts!(a, b; to_card, to_ram, prefetched, hit, wait_us, held_us, refused)
         });
+        let stray_bytes = nvk::stray_bytes();
         let reused_bytes = self.reused.zip(nvk::reused_bytes()).map(|(a, b)| b.saturating_sub(a));
         let used_and_budget_bytes = self.vram.zip(pengvin_gpu::device_budget()).map(|(a, b)| [a, b]);
         let from = self.commands;
@@ -358,7 +361,7 @@ impl Opening {
             urgent: s.urgent_compiles + s.urgent_links,
         }).collect();
         Evidence {
-            vm, resting, bind_waits, commands, driver_ns, presents, pages, traffic, reused_bytes, used_and_budget_bytes,
+            vm, resting, bind_waits, commands, driver_ns, presents, pages, traffic, reused_bytes, used_and_budget_bytes, stray_bytes,
             cpu_read_bytes: (read.saturating_sub(self.copies[0]) as u64).saturating_mul(mem::PAGE as u64),
             bytes_moved_for_write: (moved.saturating_sub(self.copies[1]) as u64).saturating_mul(mem::far::UNIT as u64),
             ..Evidence::default()

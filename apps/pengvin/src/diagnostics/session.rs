@@ -34,6 +34,12 @@ fn device_fault(title: &Title) {
     }
 }
 
+fn fault_note(note: String) {
+    if let Some(channel) = crate::CHANNEL.get() {
+        channel.send(&Message::Note { note });
+    }
+}
+
 impl Handoff {
     pub fn install(self) {
         if let Some(fd) = self.frames
@@ -46,6 +52,7 @@ impl Handoff {
         }
         if self.stability {
             pengvin_gpu::d3d12x::on_device_fault(device_fault);
+            pengvin_gpu::d3d12x::on_fault_note(fault_note);
         }
         if let Some(fd) = self.crash
             && let Err(error) = pengvin_linux::crash::external::install(fd)
@@ -608,7 +615,7 @@ impl Recorder {
         let mut report = stability(outcome);
         record_exit(&mut report, exit);
         report.gpu = gpu.fault;
-        let mut notes: Vec<String> = file_notes(evidence.said).chain(gpu.stood).collect();
+        let mut notes: Vec<String> = title_notes(evidence.said).chain(gpu.stood).collect();
         if let Some(collector) = self.crash.take() {
             notes.extend(collector.stops());
             if frames.is_none() {
@@ -675,9 +682,9 @@ impl Recorder {
     }
 }
 
-fn file_notes(said: &[Message]) -> impl Iterator<Item = String> + '_ {
+fn title_notes(said: &[Message]) -> impl Iterator<Item = String> + '_ {
     said.iter().filter_map(|message| match message {
-        Message::FileNote { note } => Some(note.clone()),
+        Message::Note { note } => Some(note.clone()),
         _ => None,
     })
 }

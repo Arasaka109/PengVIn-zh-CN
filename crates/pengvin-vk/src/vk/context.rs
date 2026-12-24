@@ -3624,7 +3624,11 @@ pub fn on_fault(tell: fn(&str)) {
     let _ = ON_FAULT.set(tell);
 }
 
-pub fn report_device_fault(facts: &mut pengvin_core::diagnostics::gpu::Vulkan) -> Vec<(usize, u64, u64)> {
+/// Tells `note` whether each page of the title the card faulted on was mapped for it.
+pub fn report_device_fault(
+    facts: &mut pengvin_core::diagnostics::gpu::Vulkan,
+    note: impl Fn(String),
+) -> Vec<(usize, u64, u64)> {
     use pengvin_core::diagnostics::gpu;
     if let Some(lost) = ON_LOST.get() {
         lost();
@@ -3723,6 +3727,16 @@ pub fn report_device_fault(facts: &mut pengvin_core::diagnostics::gpu::Vulkan) -
             )
         {
             named.push((index, a.reportedAddress, a.addressPrecision));
+            let page = rewrite.map_or(fault_window(a.reportedAddress, a.addressPrecision).0, |t| t.start) as usize;
+            if let Some(mapped) = crate::um::card_mapped(page) {
+                tracing::error!(
+                    address = format_args!("{page:#x}"),
+                    now = %crate::um::tell_now(page),
+                    "device fault: what the title's memory shows there"
+                );
+                let mapped = if mapped { "mapped" } else { "not mapped" };
+                note(format!("GPU lost at {page:#x}: {mapped} for the GPU"));
+            }
         }
     }
     for v in vendors.iter().take(counts.vendorInfoCount as usize) {

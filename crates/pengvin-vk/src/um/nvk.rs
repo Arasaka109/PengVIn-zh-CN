@@ -36,6 +36,10 @@ pub fn reused_bytes() -> Option<u64> {
     pengvin_linux::drm::nouveau_reused_bytes(um.door.drm_fd()?)
 }
 
+pub fn stray_bytes() -> Option<u64> {
+    pengvin_linux::drm::nouveau_stray_bytes(super::initialized()?.door.drm_fd()?)
+}
+
 fn link_bytes() -> Option<u64> {
     let slot = device_pci_pdev()?;
     let device = std::fs::canonicalize(format!("/sys/bus/pci/devices/{slot}")).ok()?;
@@ -240,6 +244,7 @@ pub struct Traffic {
     pub prefetched: u64,
     pub hit: u64,
     pub wait_us: u64,
+    pub held_us: u64,
     pub refused: u64,
 }
 
@@ -248,6 +253,7 @@ static TO_RAM: AtomicU64 = AtomicU64::new(0);
 static PREFETCHED: AtomicU64 = AtomicU64::new(0);
 static HIT: AtomicU64 = AtomicU64::new(0);
 static WAIT_US: AtomicU64 = AtomicU64::new(0);
+static HELD_US: AtomicU64 = AtomicU64::new(0);
 static REFUSED: AtomicU64 = AtomicU64::new(0);
 
 pub fn traffic() -> Traffic {
@@ -257,6 +263,7 @@ pub fn traffic() -> Traffic {
         prefetched: PREFETCHED.load(Relaxed),
         hit: HIT.load(Relaxed),
         wait_us: WAIT_US.load(Relaxed),
+        held_us: HELD_US.load(Relaxed),
         refused: REFUSED.load(Relaxed),
     }
 }
@@ -280,6 +287,10 @@ pub(super) fn waited(us: u64) {
     WAIT_US.fetch_add(us, Relaxed);
     let now = crate::frame::monotonic_ns();
     idle::did(idle::What::Moves, now.saturating_sub(1_000 * us), now);
+}
+
+pub(super) fn held(us: u64) {
+    HELD_US.fetch_add(us, Relaxed);
 }
 
 pub(super) fn refused(bytes: u64) {

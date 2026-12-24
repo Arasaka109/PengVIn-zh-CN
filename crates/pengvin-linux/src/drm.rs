@@ -44,6 +44,11 @@ pub fn nouveau_reused_bytes(fd: RawFd) -> Option<u64> {
     nouveau_getparam(fd, NOUVEAU_GETPARAM_PENGVIN_PAGE_REFS).ok()
 }
 
+pub fn nouveau_stray_bytes(fd: RawFd) -> Option<u64> {
+    const NOUVEAU_GETPARAM_PENGVIN_STRAYS: u64 = 0x5056_4709;
+    nouveau_getparam(fd, NOUVEAU_GETPARAM_PENGVIN_STRAYS).ok()
+}
+
 pub fn nouveau_vram_used(fd: RawFd) -> Option<u64> {
     const NOUVEAU_GETPARAM_VRAM_USED: u64 = 19;
     nouveau_getparam(fd, NOUVEAU_GETPARAM_VRAM_USED).ok()

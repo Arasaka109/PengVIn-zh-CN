@@ -2,6 +2,7 @@
 //! Steam owns its in-memory shortcuts while running; only edit its files while it is closed.
 mod vdf;
 
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::os::unix::fs::MetadataExt;
@@ -292,6 +293,7 @@ fn quote(text: &str) -> Result<String> {
 
 fn configs(home: &Path) -> Result<Vec<PathBuf>> {
     let mut configs = vec![];
+    let mut seen = HashSet::new();
     for root in [
         ".local/share/Steam/userdata",
         ".steam/root/userdata",
@@ -313,12 +315,15 @@ fn configs(home: &Path) -> Result<Vec<PathBuf>> {
             }
             let config = entry.path().join("config");
             if config.is_dir() {
-                configs.push(config.canonicalize()?);
+                let path = config.canonicalize()?;
+                let meta = fs::metadata(&path)?;
+                if seen.insert((meta.dev(), meta.ino())) {
+                    configs.push(path);
+                }
             }
         }
     }
     configs.sort();
-    configs.dedup();
     Ok(configs)
 }
 

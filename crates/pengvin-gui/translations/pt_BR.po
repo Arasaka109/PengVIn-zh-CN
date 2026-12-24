@@ -465,8 +465,8 @@ msgid "Search results"
 msgstr "Resultados da busca"
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "Find optimized settings"
-msgstr "Encontrar configurações otimizadas"
+msgid "Find optimized settings (Alpha)"
+msgstr "Buscar ajustes ideais (Alfa)"
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Reset all"
@@ -2759,6 +2759,10 @@ msgstr "Mantenha suas configurações atuais."
 #: crates/pengvin-gui/ui/optimizer.slint
 msgid "Your settings already match."
 msgstr "Suas configurações já são essas."
+
+#: crates/pengvin-gui/ui/optimizer.slint
+msgid "Find optimized settings"
+msgstr "Encontrar configurações otimizadas"
 
 #: crates/pengvin-gui/ui/optimizer.slint
 msgid "Compare settings"

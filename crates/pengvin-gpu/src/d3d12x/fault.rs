@@ -10,6 +10,18 @@ pub fn on_device_fault(tell: fn(&Title)) {
     let _ = ON_DEVICE_FAULT.set(tell);
 }
 
+static ON_FAULT_NOTE: OnceLock<fn(String)> = OnceLock::new();
+
+pub fn on_fault_note(tell: fn(String)) {
+    let _ = ON_FAULT_NOTE.set(tell);
+}
+
+pub(super) fn note(note: String) {
+    if let Some(tell) = ON_FAULT_NOTE.get() {
+        tell(note);
+    }
+}
+
 pub(super) fn enabled() -> bool {
     ON_DEVICE_FAULT.get().is_some()
 }

@@ -11,7 +11,7 @@ pub(crate) mod bound;
 pub(crate) mod last_binds;
 mod stood;
 mod fault;
-pub use fault::on_device_fault;
+pub use fault::{on_device_fault, on_fault_note};
 pub mod marks;
 pub(crate) mod capture;
 mod c2;
@@ -405,7 +405,7 @@ fn report_diagnostics(
     let device_lost = card.is_some();
     let mut title = fault::unfinished(why, card);
     let mut found = Resources::default();
-    let faults = if device_lost { crate::vk::context::report_device_fault(&mut title.vulkan) } else { Vec::new() };
+    let faults = if device_lost { crate::vk::context::report_device_fault(&mut title.vulkan, fault::note) } else { Vec::new() };
     let looked = !faults.is_empty();
     for (index, reported, precision) in faults {
         let (at, len) = crate::vk::context::fault_window(reported, precision);

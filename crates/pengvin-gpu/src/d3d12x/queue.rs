@@ -304,6 +304,7 @@ struct Order {
     given: u64,
     gpu_waits: Vec<(VkSemaphore, u64)>,
     applying: u32,
+    lists_held: bool,
     lane_busy: [bool; sync::LANES],
     in_flight_gpu_waits: usize,
     /// Where the count of card memory waits is told, and what it was last told.
@@ -927,6 +928,7 @@ impl Order {
 
     fn held_for_apply(&self, pending: &Pending) -> bool {
         self.applying > 0 && pending.dependencies.gpu_wait
+            || self.lists_held && matches!(pending.op, Op::Execute(_))
     }
 
     fn has_writer(&self, gate: &Gate) -> bool {
@@ -1781,6 +1783,26 @@ pub(crate) fn past_card_waits(timeout: Duration, work: &mut dyn FnMut()) {
     work();
     order().applying -= 1;
     wake_drain();
+}
+
+pub(crate) fn with_lists_held(work: &mut dyn FnMut()) -> bool {
+    struct Release;
+    impl Drop for Release {
+        fn drop(&mut self) {
+            order().lists_held = false;
+            wake_drain();
+        }
+    }
+    {
+        let mut order = order();
+        if order.lists_held || order.in_flight_gpu_waits != 0 || !order.gpu_waits_running().is_empty() {
+            return false;
+        }
+        order.lists_held = true;
+    }
+    let _release = Release;
+    work();
+    true
 }
 
 fn unlocked(mut order: OrderGuard, key: usize, work: impl FnOnce()) -> OrderGuard {

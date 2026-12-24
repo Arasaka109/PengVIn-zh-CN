@@ -66,6 +66,8 @@ pengvin_core::switch!(PATIENT_MOVES = "dev.gpu.patient_moves", Nvk, Live,
     "Moves the title's memory between RAM and the card when the card has nothing to do, and asks a busy card less often after each refusal.");
 pengvin_core::switch!(QUEUED_MOVES = "dev.gpu.queued_moves", Nvk, Live,
     "Moves the title's memory in small steps even while the card is busy. Needs a Nouveau module that queues moves behind the card's work.");
+pengvin_core::switch!(HELD_MOVES = "dev.gpu.held_moves", Nvk, Live,
+    "Holds the title's lists back until the card has finished, once a busy card has refused to move its memory. Off, memory that fell into RAM stays there while frames are slow.");
 
 pengvin_core::switch!(STREAMED_COPIES = "dev.gpu.streamed_copies", Nvk, Launch,
     "Streamed models stay in RAM for the title, and the card reads its own copy of them. Off, the title reads them from the card.", suspect);
@@ -3190,6 +3192,7 @@ pub fn pressed() -> bool {
     PRESSED.load(Ordering::Relaxed)
 }
 const RESIDENCY_PERIOD: std::time::Duration = std::time::Duration::from_millis(100);
+const HELD_AT_MOST: std::time::Duration = std::time::Duration::from_secs(2);
 const CODE_RESIDENCY_PERIOD: std::time::Duration = std::time::Duration::from_secs(1);
 const RESIDENCY_URGENT_STEP: u64 = 128 << 20;
 const ORDERED_BATCH: usize = 32;
@@ -4519,6 +4522,31 @@ impl Um {
         (!runs.is_empty()).then_some(Moves { urgent, runs })
     }
 
+    fn carry_held(&self, moves: &Moves, pace: &mut Pace) -> bool {
+        use std::time::Instant;
+        let tick = TICK.load(Ordering::Relaxed);
+        if !(HELD_MOVES.on() && PATIENT_MOVES.on() && pace.holds(tick)) || idle_by(Instant::now()) {
+            return false;
+        }
+        let start = Instant::now();
+        let mut idle = false;
+        let held = crate::console_side::with_lists_held(|| {
+            idle = idle_by(start + HELD_AT_MOST);
+            if idle {
+                pengvin_probe::tally!(
+                    "title memory residency: microseconds lists waited for a move to find the card done",
+                    start.elapsed().as_micros() as u64
+                );
+                self.carry_ordered(moves, pace);
+            }
+        });
+        if held {
+            pace.held(tick, idle);
+            nvk::held(start.elapsed().as_micros() as u64);
+        }
+        held
+    }
+
     fn carry_ordered(&self, moves: &Moves, pace: &mut Pace) {
         use crate::console_side::past_card_waits;
         let start = std::time::Instant::now();
@@ -4590,7 +4618,10 @@ impl Um {
     fn carry(&self, moves: &Moves, pace: &mut Pace) {
         use crate::console_side::{self, Shift};
         if self.door.ordered_moves() {
-            return self.carry_ordered(moves, pace);
+            if !self.carry_held(moves, pace) {
+                self.carry_ordered(moves, pace);
+            }
+            return;
         }
         let start = std::time::Instant::now();
         let mut pending = moves.runs.as_slice();
@@ -4719,6 +4750,16 @@ impl Um {
     }
 }
 
+/// Whether the last mapping applied at `at` showed the card memory there; `None` outside the title's addresses.
+pub(crate) fn card_mapped(at: usize) -> Option<bool> {
+    inside(at, 1).then(|| marked(&BOUND, at))
+}
+
+fn marked(map: &[AtomicU64], at: usize) -> bool {
+    let page = at >> 16;
+    map.get(page / 64).is_some_and(|w| w.load(Ordering::Relaxed) >> (page % 64) & 1 != 0)
+}
+
 pub fn tell_now(at: usize) -> String {
     let Some(um) = get() else {
         return "no unified memory".into();
@@ -4731,10 +4772,8 @@ pub fn tell_now(at: usize) -> String {
 }
 
 fn marks(at: usize) -> String {
-    let page = at >> 16;
-    let bit = |map: &[AtomicU64]| map.get(page / 64).is_some_and(|w| w.load(Ordering::Relaxed) >> (page % 64) & 1 != 0);
-    let shown = pengvin_linux::mem::shown_any(page << 16, K64);
-    format!("shown {shown} bound {} used {}", bit(&BOUND), bit(&USED))
+    let shown = pengvin_linux::mem::shown_any(at & !(K64 - 1), K64);
+    format!("shown {shown} bound {} used {}", marked(&BOUND, at), marked(&USED, at))
 }
 
 fn told(at: usize, state: &State) -> String {
@@ -5084,7 +5123,7 @@ pub fn log_binds(frames: u64, window_ms: u64) {
     }
     tracing::info!("stats: binds {}", BINDS.take_line(frames, window_ms));
     if let Some(pages) = nvk::page_work() {
-        tracing::info!(?pages, reused_bytes = ?nvk::reused_bytes(), traffic = ?nvk::traffic(), "nvk: cumulative mapping and residency work");
+        tracing::info!(?pages, reused_bytes = ?nvk::reused_bytes(), stray_bytes = ?nvk::stray_bytes(), traffic = ?nvk::traffic(), "nvk: cumulative mapping and residency work");
     }
     if let Some(resting) = crate::vk::stalls::nvk_resting() {
         tracing::info!(?resting, "nvk: freed addresses that read zeros until they are used again");

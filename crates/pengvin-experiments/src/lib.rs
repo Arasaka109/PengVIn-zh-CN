@@ -642,15 +642,9 @@ impl Spec {
             settings.radv = Some(radv::Plan::new(patches));
         }
         let gameplay = settings.launches_title();
-        let minimum = if settings.native() {
-            ensure!(every(&inputs, "view_checks") && every(&inputs, "instruments"),
-                "A build cannot verify the camera. Apply a compatible --instrument revision to every setup.");
-            if settings.scenario == model::Scenario::RushHour {
-                model::FULL_RUSH_HOUR
-            } else {
-                model::VERIFIED
-            }
-        } else if gameplay { save::PROTOCOL } else { 1 };
+        ensure!(!settings.native() || every(&inputs, "view_checks") && every(&inputs, "instruments"),
+            "A build cannot verify the camera. Apply a compatible --instrument revision to every setup.");
+        let minimum = model::UDEV_SOURCES;
         let min_protocol = self.min_protocol.unwrap_or(minimum);
         ensure!(min_protocol >= minimum, "This route requires protocol {minimum}");
         let exp = Experiment {

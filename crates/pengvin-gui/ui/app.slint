@@ -2214,7 +2214,7 @@ component SettingsPage inherits Rectangle {
                 }
             }
             if root.settings && App.group == "Graphics" && !App.settings-searching && !root.resetting: Action {
-                label: Locale.t("Find optimized settings"); kind: ActionKind.primary; enabled: App.free;
+                label: Locale.t("Find optimized settings (Alpha)"); kind: ActionKind.primary; enabled: App.free;
                 activate => { Optimizer.open(); }
             }
             if root.settings && !App.settings-searching && App.group-reset && !root.resetting: VerticalLayout { alignment: center;

@@ -59,10 +59,23 @@ pub(super) fn on() -> bool {
 
 pub(super) fn call() -> u32 {
     let called = CALLS.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
-    if PARKED.swap(false, Ordering::SeqCst) {
+    // Only the send thread clears `PARKED`: a caller held up between counting and checking can
+    // arrive after the sender served that count and marked itself parked, before `futex::wait`.
+    // Clearing `PARKED` here would hide the sleeping sender from later calls.
+    if PARKED.load(Ordering::SeqCst) {
         futex::wake(&CALLS, 1);
     }
     called
+}
+
+/// Sleeps while `CALLS` stays at `seen`, until woken or `deadline`. Only the send thread writes
+/// `PARKED`.
+fn sleep(seen: u32, deadline: Deadline) {
+    PARKED.store(true, Ordering::SeqCst);
+    if CALLS.load(Ordering::SeqCst) == seen {
+        futex::wait(&CALLS, seen, deadline);
+    }
+    PARKED.store(false, Ordering::SeqCst);
 }
 
 pub(super) fn rouse() {
@@ -165,11 +178,7 @@ fn doze() {
     if given() || wait::watch(&CALLS, seen, SHORT_TICKS) {
         return;
     }
-    PARKED.store(true, Ordering::SeqCst);
-    if CALLS.load(Ordering::SeqCst) == seen {
-        futex::wait(&CALLS, seen, Deadline::Monotonic(clock::monotonic() + LOOK_EVERY));
-    }
-    PARKED.store(false, Ordering::SeqCst);
+    sleep(seen, Deadline::Monotonic(clock::monotonic() + LOOK_EVERY));
 }
 
 fn hold() -> u64 {
@@ -233,10 +242,6 @@ fn run() {
         if wait::watch(&CALLS, seen, IDLE_TICKS) {
             continue;
         }
-        PARKED.store(true, Ordering::SeqCst);
-        if CALLS.load(Ordering::SeqCst) == seen {
-            futex::wait(&CALLS, seen, Deadline::Never);
-        }
-        PARKED.store(false, Ordering::SeqCst);
+        sleep(seen, Deadline::Never);
     }
 }

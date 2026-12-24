@@ -78,8 +78,8 @@ fn requirements(driver: Driver) -> Vec<Need> {
             tool("cbindgen", "cbindgen", "cbindgen", "cbindgen"),
             tool("llvm-config", "llvm clang", "llvm-devel clang-devel", "llvm-dev libclang-dev libclang-cpp-dev"),
             module("libelf", "libelf", "elfutils-libelf-devel", "libelf-dev"),
-            module("LLVMSPIRVLib", "spirv-llvm-translator", "spirv-llvm-translator-devel", "libllvmspirvlib-dev"),
-            module("SPIRV-Tools", "spirv-tools", "spirv-tools-devel", "spirv-tools"),
+            module("LLVMSPIRVLib", "spirv-llvm-translator", "spirv-llvm-translator-devel", "libllvmspirvlib-*-dev"),
+            module("SPIRV-Tools", "spirv-tools", "spirv-tools-devel", "spirv-tools-dev|spirv-tools"),
         ]);
     }
     needs

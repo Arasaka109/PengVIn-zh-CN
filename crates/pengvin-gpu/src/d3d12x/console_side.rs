@@ -72,6 +72,10 @@ impl ConsoleSide for D3d12x {
         queue::past_card_waits(timeout, work);
     }
 
+    fn with_lists_held(&self, work: &mut dyn FnMut()) -> bool {
+        queue::with_lists_held(work)
+    }
+
     fn shift(&self, force: bool, place: &mut dyn FnMut() -> bool, timeout: Duration) -> Shift {
         sync::shift(force, place, timeout)
     }

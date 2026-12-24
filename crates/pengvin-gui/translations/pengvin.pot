@@ -474,7 +474,7 @@ msgid "Search results"
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "Find optimized settings"
+msgid "Find optimized settings (Alpha)"
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
@@ -2635,6 +2635,10 @@ msgstr ""
 
 #: crates/pengvin-gui/ui/optimizer.slint
 msgid "Your settings already match."
+msgstr ""
+
+#: crates/pengvin-gui/ui/optimizer.slint
+msgid "Find optimized settings"
 msgstr ""
 
 #: crates/pengvin-gui/ui/optimizer.slint

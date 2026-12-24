@@ -1,6 +1,8 @@
 const REST: u32 = 8;
 const REST_QUEUED: u32 = 4;
 const REST_URGENT: u32 = 2;
+const REST_LATE: u32 = 32;
+const JAMMED: u32 = 50;
 
 #[derive(Clone, Copy)]
 pub(super) struct Card {
@@ -16,6 +18,9 @@ pub(super) struct Pace {
     refused_idle: bool,
     fulls: u32,
     full_at: u32,
+    jammed_at: Option<u32>,
+    lates: u32,
+    late_at: u32,
 }
 
 fn rested(times: u32, since: u32, tick: u32, most: u32) -> bool {
@@ -44,6 +49,23 @@ impl Pace {
         self.refusals = self.refusals.saturating_add(1);
         self.refused_at = tick;
         self.refused_idle = card.idle;
+        if !card.idle {
+            self.jammed_at = Some(tick);
+        }
+    }
+
+    pub(super) fn holds(&self, tick: u32) -> bool {
+        self.jammed_at.is_some_and(|at| tick.wrapping_sub(at) < JAMMED)
+            && rested(self.lates, self.late_at, tick, REST_LATE)
+    }
+
+    pub(super) fn held(&mut self, tick: u32, went_idle: bool) {
+        if went_idle {
+            self.lates = 0;
+        } else {
+            self.lates = self.lates.saturating_add(1);
+            self.late_at = tick;
+        }
     }
 
     pub(super) fn full(&mut self, tick: u32) {

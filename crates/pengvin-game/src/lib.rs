@@ -24,6 +24,7 @@ pub mod cull_area;
 pub mod entity_components;
 pub mod entity_lookup;
 pub mod event_pool;
+pub mod fast_turn;
 pub mod fence_polls;
 pub mod first_person;
 pub mod frame_rate;

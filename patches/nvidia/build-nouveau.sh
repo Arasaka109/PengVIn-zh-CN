@@ -5,7 +5,7 @@ src=$(realpath -e "${1:?linux source tree}")
 out=${2:?output .ko path}
 headers=$(realpath -e "${3:-/lib/modules/$(uname -r)/build}")
 here=$(realpath -e "$(dirname "$0")")
-patches=("$here"/nouveau{,-pages,-queue,-copies,-clocks,-l2,-beside,-page-switch,-page-waits,-page-order,-page-faults,-page-refs,-preempt}.patch)
+patches=("$here"/nouveau{,-pages,-queue,-copies,-clocks,-l2,-beside,-page-switch,-page-waits,-page-order,-page-faults,-page-refs,-preempt,-card-memory}.patch)
 case ${5:-} in
     ad103-hdmi)
         printf '%s\n' 'Experimental HDMI support. Hardware testing was limited to one RTX 4070 Ti SUPER and Philips UHDTV.' \
