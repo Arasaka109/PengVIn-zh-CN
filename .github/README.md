@@ -1,5 +1,7 @@
 # PengVIn 简体中文版
 
+**简体中文** | [English（上游原版说明）](https://github.com/Arasaka109/PengVIn-zh-CN/blob/main/README.md)
+
 这是 [PengVIn](https://app.radicle.xyz/nodes/seed.radicle.garden/rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b) 0.3.1 的简体中文分支。启动器界面、游戏内 PengVIn 设置页、存档选择窗和着色器进度窗都已汉化。
 
 - 基准版本：PengVIn 0.3.1（commit `2aba0df3a036603e61fdfbdd8408781f5c2bd4c9`）
