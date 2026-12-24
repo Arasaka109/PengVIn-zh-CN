@@ -1,3 +1,5 @@
+pub(super) mod chains;
+
 use std::arch::x86_64::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 

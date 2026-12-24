@@ -36,6 +36,7 @@ pub mod mips;
 pub mod model_lists;
 pub mod native_pause;
 pub mod pad_effects;
+pub mod page_transitions;
 pub mod phone_exposure;
 pub mod photo_flash;
 pub mod rain;

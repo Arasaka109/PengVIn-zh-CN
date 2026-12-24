@@ -762,6 +762,7 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
         pengvin_game::task_delete_sync::install(base, size);
         pengvin_game::world_clear_sync::install(base, size);
         pengvin_game::script_shutdown_gc::install(base, size);
+        pengvin_game::page_transitions::install(base, size);
         pengvin_game::watchdog::apply_asked(base, size);
         pengvin_game::photo_flash::apply(base, size);
         pengvin_game::weather::apply(base, size);
@@ -904,6 +905,7 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
     }
     if retail {
         unsafe { mixer::install(base) };
+        unsafe { mixer::chains::install(base) }?;
         pengvin_game::scene_tables::install(base);
         pengvin_gpu::um::arena::set_live(pengvin_game::scene_tables::live);
         unsafe { skins::install(base) }?;
