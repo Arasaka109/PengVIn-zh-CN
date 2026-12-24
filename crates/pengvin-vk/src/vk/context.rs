@@ -2576,7 +2576,7 @@ impl VkContext {
     }
 
     pub fn heap_headroom(&self, heap: u32) -> u64 {
-        self.host().pool.headroom(heap)
+        crate::residency::headroom(self.host().pool.headroom(heap))
     }
 
     pub fn local_vram_mib(&self) -> u64 {

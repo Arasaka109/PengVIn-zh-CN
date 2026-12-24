@@ -37,7 +37,8 @@ pub fn reused_bytes() -> Option<u64> {
 }
 
 pub fn stray_bytes() -> Option<u64> {
-    pengvin_linux::drm::nouveau_stray_bytes(super::initialized()?.door.drm_fd()?)
+    let um = super::initialized().filter(|_| super::arena::on_nvk())?;
+    pengvin_linux::drm::nouveau_stray_bytes(um.door.drm_fd()?)
 }
 
 fn link_bytes() -> Option<u64> {

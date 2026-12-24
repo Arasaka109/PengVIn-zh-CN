@@ -3193,6 +3193,7 @@ pub fn pressed() -> bool {
 }
 const RESIDENCY_PERIOD: std::time::Duration = std::time::Duration::from_millis(100);
 const HELD_AT_MOST: std::time::Duration = std::time::Duration::from_secs(2);
+const HELD_PASSES: usize = 4;
 const CODE_RESIDENCY_PERIOD: std::time::Duration = std::time::Duration::from_secs(1);
 const RESIDENCY_URGENT_STEP: u64 = 128 << 20;
 const ORDERED_BATCH: usize = 32;
@@ -3630,7 +3631,7 @@ fn residency() {
         if let Some(um) = get()
             && let Some(moves) = um.settle_residency(&mut mirror, &mut load, &pace)
         {
-            um.carry(&moves, &mut pace);
+            um.carry(&moves, &mut mirror, &mut load, &mut pace);
         }
     }
 }
@@ -4450,6 +4451,7 @@ impl Um {
 
     fn settle_residency(&self, mirror: &mut Mirror, load: &mut Load, pace: &Pace) -> Option<Moves> {
         self.noted_use(mirror);
+        crate::residency::note_strays(nvk::stray_bytes());
         let snapshot = &mut mirror.snapshot;
         let kind = self.vram?;
         let ctx = self.ctx;
@@ -4522,13 +4524,13 @@ impl Um {
         (!runs.is_empty()).then_some(Moves { urgent, runs })
     }
 
-    fn carry_held(&self, moves: &Moves, pace: &mut Pace) -> bool {
+    fn carry_held(&self, moves: &Moves, mirror: &mut Mirror, load: &mut Load, pace: &mut Pace) -> bool {
         use std::time::Instant;
+        let start = Instant::now();
         let tick = TICK.load(Ordering::Relaxed);
-        if !(HELD_MOVES.on() && PATIENT_MOVES.on() && pace.holds(tick)) || idle_by(Instant::now()) {
+        if !(HELD_MOVES.on() && PATIENT_MOVES.on() && pace.holds(tick, start)) || idle_by(start) {
             return false;
         }
-        let start = Instant::now();
         let mut idle = false;
         let held = crate::console_side::with_lists_held(|| {
             idle = idle_by(start + HELD_AT_MOST);
@@ -4538,11 +4540,16 @@ impl Um {
                     start.elapsed().as_micros() as u64
                 );
                 self.carry_ordered(moves, pace);
+                for _ in 1..HELD_PASSES {
+                    let Some(more) = self.settle_residency(mirror, load, pace) else { break };
+                    self.carry_ordered(&more, pace);
+                }
             }
         });
         if held {
-            pace.held(tick, idle);
-            nvk::held(start.elapsed().as_micros() as u64);
+            let took = start.elapsed();
+            pace.held(Instant::now(), took);
+            nvk::held(took.as_micros() as u64);
         }
         held
     }
@@ -4615,10 +4622,10 @@ impl Um {
         }
     }
 
-    fn carry(&self, moves: &Moves, pace: &mut Pace) {
+    fn carry(&self, moves: &Moves, mirror: &mut Mirror, load: &mut Load, pace: &mut Pace) {
         use crate::console_side::{self, Shift};
         if self.door.ordered_moves() {
-            if !self.carry_held(moves, pace) {
+            if !self.carry_held(moves, mirror, load, pace) {
                 self.carry_ordered(moves, pace);
             }
             return;

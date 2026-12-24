@@ -1,7 +1,9 @@
+use std::time::{Duration, Instant};
+
 const REST: u32 = 8;
 const REST_QUEUED: u32 = 4;
 const REST_URGENT: u32 = 2;
-const REST_LATE: u32 = 32;
+const REST_PER_HOLD: u32 = 16;
 const JAMMED: u32 = 50;
 
 #[derive(Clone, Copy)]
@@ -19,8 +21,7 @@ pub(super) struct Pace {
     fulls: u32,
     full_at: u32,
     jammed_at: Option<u32>,
-    lates: u32,
-    late_at: u32,
+    held_until: Option<Instant>,
 }
 
 fn rested(times: u32, since: u32, tick: u32, most: u32) -> bool {
@@ -54,18 +55,14 @@ impl Pace {
         }
     }
 
-    pub(super) fn holds(&self, tick: u32) -> bool {
-        self.jammed_at.is_some_and(|at| tick.wrapping_sub(at) < JAMMED)
-            && rested(self.lates, self.late_at, tick, REST_LATE)
+    pub(super) fn holds(&self, tick: u32, now: Instant) -> bool {
+        self.jammed_at
+            .is_some_and(|at| tick.wrapping_sub(at) < JAMMED)
+            && self.held_until.is_none_or(|until| now >= until)
     }
 
-    pub(super) fn held(&mut self, tick: u32, went_idle: bool) {
-        if went_idle {
-            self.lates = 0;
-        } else {
-            self.lates = self.lates.saturating_add(1);
-            self.late_at = tick;
-        }
+    pub(super) fn held(&mut self, now: Instant, took: Duration) {
+        self.held_until = Some(now + took * REST_PER_HOLD);
     }
 
     pub(super) fn full(&mut self, tick: u32) {
