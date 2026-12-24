@@ -1,6 +1,8 @@
 use std::path::PathBuf;
 
 use super::{App, Candidate, Machine, Reading, Review, s};
+use super::super::said;
+use pengvin_gui::locale::en;
 use crate::{
     benchmark::{self, Report},
     run::{Reporter, child},
@@ -54,7 +56,7 @@ impl Candidate {
                                 source.display.frame_generation_frames.get(),
                             )
                         })),
-            "The resolution, upscaler or frame generation changed during testing."
+            en("The resolution, upscaler or frame generation changed during testing.")
         );
         let shown = benchmark::stats::summarize_shown(&report.evidence);
         let displayed = shown.as_ref().map(|stats| stats.mean_fps);
@@ -64,7 +66,7 @@ impl Candidate {
             .ok_or_else(|| benchmark::tuning::missing_rendered(displayed))?;
         ensure!(
             stats.mean_fps.is_finite() && stats.mean_fps > 0.,
-            "Missing rendered FPS."
+            en("Missing rendered FPS.")
         );
         let measured = benchmark::stats::diagnose(&report.evidence)
             .segments
@@ -98,16 +100,18 @@ impl Job {
     pub(in crate::gui) fn run(mut self, reporter: &Reporter) -> Outcome {
         let result = self.test(
             |job, candidate, pass| {
-                let label = if job.full && candidate.original {
-                    "Current settings in Rush hour".into()
-                } else if job.full {
-                    "Verifying with Rush hour".into()
-                } else if candidate.original {
-                    format!("Current settings · {pass} of {}", job.limit)
-                } else {
-                    format!("City test {pass} of {}", job.limit)
-                };
-                super::super::post(move |app| app.optimizer_ui().set_progress(s(label)));
+                // Said on the window's thread, which knows the window's language.
+                let (full, original, limit) = (job.full, candidate.original, job.limit);
+                super::super::post(move |app| {
+                    let (pass, limit) = (pass.to_string(), limit.to_string());
+                    let label = match (full, original) {
+                        (true, true) => said(en("Current settings in Rush hour"), &[]),
+                        (true, false) => said(en("Verifying with Rush hour"), &[]),
+                        (false, true) => said(en("Current settings · {pass} of {limit}"), &[("pass", &pass), ("limit", &limit)]),
+                        (false, false) => said(en("City test {pass} of {limit}"), &[("pass", &pass), ("limit", &limit)]),
+                    };
+                    app.optimizer_ui().set_progress(s(label));
+                });
                 let gpu = &job.machine.gpu;
                 let edits = candidate.edits(&job.source, &job.machine, &job.current);
                 let (report, card_peak_mib) = benchmark::tuning::measure(
@@ -153,7 +157,7 @@ impl Job {
             };
             ensure!(
                 self.original == current,
-                "Settings changed. Reopen the optimizer."
+                en("Settings changed. Reopen the optimizer.")
             );
             let reading = measure(self, candidate, pass)?;
             if stopped() {
@@ -161,7 +165,7 @@ impl Job {
             }
             ensure!(
                 reading.metric(self.review.search.goal).is_some(),
-                "Too few rendered frames for a 1% low. Try average FPS."
+                en("Too few rendered frames for a 1% low. Try average FPS.")
             );
             if self.full {
                 if compare_full {
@@ -208,7 +212,7 @@ impl App {
         let dialog = borrow.as_ref().expect("optimizer open");
         let ui = self.optimizer_ui();
         ui.set_note(s(""));
-        ui.set_progress(s("Preparing test…"));
+        ui.set_progress(s(en("Preparing test…")));
         Job {
             config: dialog.source.file.clone(),
             original: dialog.original.clone(),
@@ -235,7 +239,7 @@ impl App {
         dialog.review = Some(outcome.review);
         dialog.show(&ui);
         if stopped {
-            ui.set_note(s("Test stopped. Your profile is unchanged."));
+            ui.set_note(s(en("Test stopped. Your profile is unchanged.")));
         } else if !outcome.note.is_empty() {
             ui.set_note(s(outcome.note));
         }

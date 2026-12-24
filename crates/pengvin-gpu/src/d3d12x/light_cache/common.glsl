@@ -5,7 +5,7 @@
 #extension GL_KHR_shader_subgroup_ballot : require
 
 const uint WAYS = 4u;
-const uint TRUSTED = 8u;
+const uint TRUSTED = 4u;
 const uint MOST = 64u;
 const uint EXPIRES = 120u;
 const uint FORGOTTEN = 8u * EXPIRES;
@@ -127,10 +127,16 @@ uint append(bool wanted, bool settling) {
     if (subgroupElect()) {
         if (settling) {
             first = atomicAdd(frame.counters.touched, many);
-            atomicMax(frame.counters.settleGroups.x, (min(first + many, frame.touchedLength) + 63u) / 64u);
+            uint end = min(first + many, frame.touchedLength);
+            if (first < frame.touchedLength && (first == 0u || ((end - 1u) >> 6u) > ((first - 1u) >> 6u))) {
+                atomicMax(frame.counters.settleGroups.x, (end + 63u) >> 6u);
+            }
         } else {
             first = atomicAdd(frame.counters.learnt, many);
-            atomicMax(frame.counters.learnGroups.x, (min(first + many, frame.queueLength) + 63u) / 64u);
+            uint end = min(first + many, frame.queueLength);
+            if (first < frame.queueLength && (first == 0u || ((end - 1u) >> 6u) > ((first - 1u) >> 6u))) {
+                atomicMax(frame.counters.learnGroups.x, (end + 63u) >> 6u);
+            }
         }
     }
     return subgroupBroadcastFirst(first) + subgroupBallotExclusiveBitCount(lanes);

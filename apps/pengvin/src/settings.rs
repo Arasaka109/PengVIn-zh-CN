@@ -180,6 +180,8 @@ pengvin_core::section! {
         pub first_person: bool = true,
         #[help = "Higher frame rate in crowded streets. Distant and hidden people, traffic and sound update less often."]
         pub fast_simulation: bool = false,
+        #[help = "Higher frame rate by updating global illumination, dynamic ray geometry, and distant shadows less aggressively."]
+        pub fast_lighting: bool = false,
         #[title = "Achievement pop-ups"]
         #[help = "A pop-up and chime on each unlock, which is saved either way."]
         pub achievement_popups: bool = true,
@@ -348,6 +350,9 @@ pengvin_core::section! {
         #[title = "AMD Ray Regeneration"]
         #[help = "Reduces noise in reflections, indirect light and distant shadows on Radeon RX 6000 cards and newer."]
         pub ray_regeneration: bool = false,
+        #[title = "Full-resolution Ray Regeneration"]
+        #[help = "Slightly finer full-resolution reflections, at a lower frame rate."]
+        pub full_regeneration: bool = false,
         #[title = "Ray Reconstruction"]
         pub ray_reconstruction: dlss::Reconstruction = dlss::Reconstruction::Off,
         #[title = "Frames per rendered frame"]
@@ -788,6 +793,9 @@ pengvin_core::section! {
         pub style: Style = Style::Rdr2,
         #[title = "Key bindings"]
         pub key_binds: KeyBinds = KeyBinds::BuiltIn,
+        #[title = "Walk and drive in phone apps"]
+        #[help = "Off uses WASD and the left stick in mods' apps."]
+        pub phone_walk: bool = true,
         #[title = "Mark moment key"]
         #[help = "A key like Shift+F4 marks a moment for a problem report while you play; off for no key."]
         pub mark_key: pengvin_runtime::hud::MarkKey = pengvin_runtime::hud::MarkKey::default(),
@@ -1314,6 +1322,8 @@ pengvin_core::section! {
         #[title = "Pause menu verbose logging"]
         #[help = "Logs each pause menu row as it is built and changed."]
         pub menu_verbose: bool = false,
+        #[help = "Which cuts are live: all, none, names split by commas, or cycle:FRAMES. Empty leaves out those that have not run in the title yet."]
+        pub cuts: Option<String> = None,
         #[help = "A file that gets a line each time one of our threads starts or ends: time, thread id, class and name."]
         pub threads_log: Option<Place> = None,
         #[help = "Ends the run after this many presented frames. Empty runs until you quit."]
@@ -2266,7 +2276,6 @@ impl Settings {
             Some(Card { vendor: gpu.vendor, device: gpu.device_id()? })
         });
         let rdna2 = card.is_some_and(|card| card.vendor == AMD && MenuFacts::discrete_rdna2(card.device));
-        // Discrete RDNA 2 and RDNA 3 record faster with 8 threads, without async compute and compute lanes.
         let tuned = rdna2 || card.is_some_and(|card| MenuFacts::discrete_rdna3(card.vendor, card.device));
         if matches!(origins.of("display.frame_start"), Source::Default) {
             let gpu_timed = card.is_some_and(|card| {
@@ -2278,39 +2287,23 @@ impl Settings {
             });
             self.display.frame_start = if gpu_timed { FrameStart::GpuTimed } else { FrameStart::default() };
         }
-        if matches!(origins.of("dev.compute_lanes"), Source::Default) {
-            self.dev.compute_lanes = !tuned || self.display.frame_generation == FrameGeneration::Fsr;
-        }
         if matches!(origins.of("dev.recoded_shaders"), Source::Default) {
             self.dev.recoded_shaders = !card.is_some_and(|card| MenuFacts::small_rdna3(card.vendor, card.device));
         }
         let threads_default = matches!(origins.of("experiments.recording_threads"), Source::Default);
         let async_default = matches!(origins.of("experiments.recording_async_compute"), Source::Default);
-        // Larger batches on one queue leave fewer gaps between passes on RDNA 4.
         let rdna4 = card.is_some_and(|c| MenuFacts::resolve(c.vendor, c.device, "").rdna == Rdna::Rdna4);
-        if (tuned || rdna4) && self.experiments.lighting_first != Switch::On {
-            if threads_default && async_default {
-                self.experiments.recording_threads = RecordingThreads(8);
-                self.experiments.recording_async_compute = false;
-            } else if threads_default && !self.experiments.recording_async_compute {
-                self.experiments.recording_threads = RecordingThreads(8);
-            } else if async_default && self.experiments.recording_threads.0 >= 6 {
-                self.experiments.recording_async_compute = false;
-            } else {
-                if threads_default {
-                    self.experiments.recording_threads = RecordingThreads(5);
-                }
-                if async_default {
-                    self.experiments.recording_async_compute = true;
-                }
-            }
-        } else {
-            if threads_default {
-                self.experiments.recording_threads = RecordingThreads(5);
-            }
-            if async_default {
-                self.experiments.recording_async_compute = true;
-            }
+        if threads_default {
+            let eight = (tuned || rdna4) && self.experiments.lighting_first != Switch::On
+                && (async_default || !self.experiments.recording_async_compute);
+            self.experiments.recording_threads = RecordingThreads(if eight { 8 } else { 5 });
+        }
+        if async_default {
+            self.experiments.recording_async_compute =
+                !(tuned && self.experiments.lighting_first != Switch::On && self.experiments.recording_threads.0 >= 6);
+        }
+        if matches!(origins.of("dev.compute_lanes"), Source::Default) {
+            self.dev.compute_lanes = self.experiments.recording_async_compute || self.display.frame_generation == FrameGeneration::Fsr;
         }
     }
 }
@@ -2506,6 +2499,8 @@ fn gpu_settings(
         ray_tracing: s.display.ray_tracing != RayTracing::Minimal,
         ray_tracing_parts_off: s.display.ray_tracing_parts_off(),
         radiance_cache: s.display.radiance_cache,
+        fast_lighting: s.title.fast_lighting,
+        vrs_enabled: s.graphics.vrs_enabled.unwrap_or(false),
         load_ray_tracing: s.display.load_ray_tracing,
         dlss: if s.display.upscaler == Upscaler::Dlss || ngx.is_some()
             || (s.live_upscaling() && [dlss::ENGINE, dlss::LEGACY].iter().any(|name| s.paths.dlss().join(name).is_file()))
@@ -2540,8 +2535,8 @@ fn gpu_settings(
             on_measured: s.dev.upscaler_capture_on_measured,
         }),
         benchmark_allow_fg: s.dev.benchmark_allow_fg,
-        dlssg: s.prepare_dlssg().then(|| dlssg::Asked {
-            use_nvxrt: !driver.is_proprietary_nvidia(s),
+        dlssg: driver.dlssg_through_nvxrt(s).map(|use_nvxrt| dlssg::Asked {
+            use_nvxrt,
             mode: s.display.frame_generation.dlssg(),
             shown: s.display.frame_generation_frames,
             folder: s.paths.dlssg(),
@@ -2652,6 +2647,7 @@ pub fn install_title(settings: &Settings, decided: &Decided, measurement: bool) 
     crate::mips::set_texture_detail(s.display.texture_detail.drop());
     pengvin_runtime::hud::start(s.display.perf_hud, crate::pengvin_menu::config::perf_hud_pressed);
     pengvin_runtime::hud::set_mark_key(s.input.mark_key);
+    pengvin_runtime::phone::set_walks_in_apps(s.input.phone_walk);
     pengvin_gpu::hud::configure(
         s.display.perf_hud_look(),
         s.display.fidelityfx().preset().map_or("off", |preset| preset.name()),
@@ -3513,7 +3509,7 @@ mod_menu = false
     }
 
     #[test]
-    fn discrete_rdna2_through_rdna4_default_to_recording_compute_with_graphics() {
+    fn discrete_radeons_default_to_eight_recording_threads_and_only_rdna4_keeps_async_compute() {
         let cases = [
             ("Navi 21 (RX 6900 XT)", "1002:73bf", 8, false),
             ("Navi 22 (RX 6750 XT)", "1002:73df", 8, false),
@@ -3524,7 +3520,7 @@ mod_menu = false
             ("Navi 32 (RX 7800 XT)", "1002:747e", 8, false),
             ("Navi 33 (RX 7600)", "1002:7480", 8, false),
             ("RDNA 3 iGPU (Phoenix)", "1002:15bf", 5, true),
-            ("RDNA 4 (RX 9070 XT)", "1002:7550", 8, false),
+            ("RDNA 4 (RX 9070 XT)", "1002:7550", 8, true),
             ("NVIDIA (RTX 4090)", "10de:2684", 5, true),
         ];
         for (name, gpu, want_threads, want_async) in cases {
@@ -3532,7 +3528,7 @@ mod_menu = false
             let exp = settings.experiments;
             assert_eq!(exp.recording_threads, RecordingThreads(want_threads), "{name}: threads");
             assert_eq!(exp.recording_async_compute, want_async, "{name}: async compute");
-            assert_eq!(settings.dev.compute_lanes, want_async || gpu == "1002:7550", "{name}: compute lanes");
+            assert_eq!(settings.dev.compute_lanes, want_async, "{name}: compute lanes");
             assert!(exp.conflict().is_none(), "{name}: default must not conflict");
         }
 
@@ -3562,6 +3558,7 @@ mod_menu = false
             for (name, extra, want_threads, want_async, want_conflict) in cases {
                 let text = format!("[driver]\ngpu = \"{gpu}\"\n{extra}");
                 let exp = resolved(&text, None, &[]).settings.experiments;
+                let want_async = want_async || gpu == "1002:7550" && !extra.contains("async_compute = false");
                 assert_eq!(exp.recording_threads, RecordingThreads(want_threads), "{gpu} {name}: threads");
                 assert_eq!(exp.recording_async_compute, want_async, "{gpu} {name}: async compute");
                 assert_eq!(exp.conflict().is_some(), want_conflict, "{gpu} {name}: conflict");

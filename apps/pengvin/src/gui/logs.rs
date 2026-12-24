@@ -4,17 +4,18 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use crate::logging::{self, Level, Line};
+use pengvin_gui::locale::en;
 
 pub const SHOWN: usize = 300;
 const KEPT: usize = 4000;
 const TAIL: u64 = 1 << 20;
 
 pub const LEVELS: [(&str, Option<Level>); 5] = [
-    ("All", None),
-    ("Error", Some(Level::Error)),
-    ("Warning", Some(Level::Warn)),
-    ("Info", Some(Level::Info)),
-    ("Debug", Some(Level::Debug)),
+    (en("All"), None),
+    (en("Error"), Some(Level::Error)),
+    (en("Warning"), Some(Level::Warn)),
+    (en("Info"), Some(Level::Info)),
+    (en("Debug"), Some(Level::Debug)),
 ];
 
 pub struct File {

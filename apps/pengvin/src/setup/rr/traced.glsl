@@ -6,9 +6,9 @@ bool inside(ivec2 q, ivec2 size) {
 }
 
 // How much of the surface around a pixel is traced. Whoever includes this says whether to unroll it.
-float tracedAround(ivec2 p) {
+float tracedAround(ivec2 p, float z) {
     ivec2 size = textureSize(rays, 0);
-    float z = texelFetch(depth, p, 0).x, traced = 0.0, all = 0.0;
+    float traced = 0.0, all = 0.0;
     [[TAPS]] for (int y = -REACH; y <= REACH; y += 2) {
         uint ray[REACH + 1];
         float there[REACH + 1];

@@ -4,12 +4,21 @@ pub mod impact;
 
 use std::sync::OnceLock;
 
-use pengvin_core::config::{Entry, Origins, Section, Shape, Source};
+use pengvin_core::config::{Entry, Origins, Section, Shape, Source, en};
 use pengvin_game::graphics_settings::{Graphics, Preset};
 
 use crate::settings::{self, Resolved};
 
-pub const NEXT_LAUNCH: &str = "Applies on next launch.";
+pub const NEXT_LAUNCH: &str = en("Applies on next launch.");
+
+/// Puts English text and the values of its placeholders together, in a language of the caller's choosing: the
+/// launcher passes one that speaks the window's language, the title's menu stays in English.
+pub type Say<'a> = &'a dyn Fn(&str, &[(&str, &str)]) -> String;
+
+/// English text with values in its placeholders.
+pub fn english(text: &str, values: &[(&str, &str)]) -> String {
+    values.iter().fold(text.to_owned(), |text, (name, value)| text.replace(&format!("{{{name}}}"), value))
+}
 
 /// Follows the name of a value a row takes from elsewhere because the open layer does not set it.
 pub const INHERITED_MARK: &str = " *";
@@ -208,18 +217,27 @@ impl Row {
 
     /// The list entry and field placeholder of a row the open layer does not set.
     pub fn unset_label(&self) -> String {
-        format!("{}{INHERITED_MARK}", label(&self.entry, &self.inherited()))
+        self.unset_label_in(&english)
+    }
+
+    /// The same in the words `say` gives.
+    pub fn unset_label_in(&self, say: Say) -> String {
+        format!("{}{INHERITED_MARK}", say(&label(&self.entry, &self.inherited()), &[]))
     }
 
     /// Where an unset row's value comes from and what takes priority over the row; empty when neither applies.
     pub fn source_note(&self) -> String {
+        self.source_note_in(&english)
+    }
+
+    /// The same in the words `say` gives.
+    pub fn source_note_in(&self, say: Say) -> String {
         let mut notes = Vec::new();
         if !self.here {
             if self.base.is_some() {
-                let mark = if self.optional() { "* " } else { "" };
-                notes.push(format!("{mark}From the base config."));
+                notes.push(say(if self.optional() { en("* From the base config.") } else { en("From the base config.") }, &[]));
             } else if self.optional() {
-                notes.push(format!("* From the {} preset.", self.preset_name()));
+                notes.push(say(en("* From the {preset} preset."), &[("preset", &say(&self.preset_name(), &[]))]));
             }
         }
         notes.join(" ")
@@ -250,16 +268,21 @@ impl Row {
 
     /// The row's list and the place of the current pick in it.
     pub fn options(&self) -> (Vec<Pick>, usize) {
+        self.options_in(&english)
+    }
+
+    /// The same, with the labels it puts together in the words `say` gives.
+    pub fn options_in(&self, say: Say) -> (Vec<Pick>, usize) {
         let optional = self.optional();
         let current = self.entry.value.as_ref().filter(|_| self.here || !optional);
         let (mut picks, chosen) = choices(
             &self.entry,
             current,
             Some(&self.inherited()),
-            optional.then(|| self.unset_label()),
+            optional.then(|| self.unset_label_in(say)),
         );
         if self.custom {
-            picks[chosen].label = format!("Custom {}", picks[chosen].label);
+            picks[chosen].label = say(en("Custom {preset}"), &[("preset", &say(&picks[chosen].label, &[]))]);
         }
         (picks, chosen)
     }
@@ -267,7 +290,7 @@ impl Row {
 
 pub fn menu_options(entry: &Entry) -> (Vec<Pick>, usize) {
     let auto = matches!(entry.key.as_str(), "display.hdr_peak" | "display.hdr_ui_white" | "display.render_scale");
-    choices(entry, entry.value.as_ref(), None, auto.then(|| "Auto".to_owned()))
+    choices(entry, entry.value.as_ref(), None, auto.then(|| en("Auto").to_owned()))
 }
 
 fn choices(
@@ -344,8 +367,8 @@ pub fn label(entry: &Entry, value: &toml::Value) -> String {
         return option.label.to_string();
     }
     match value {
-        toml::Value::Boolean(true) => "On".to_owned(),
-        toml::Value::Boolean(false) => "Off".to_owned(),
+        toml::Value::Boolean(true) => en("On").to_owned(),
+        toml::Value::Boolean(false) => en("Off").to_owned(),
         toml::Value::Float(number) => (*number as f32).to_string(),
         other => other.to_string(),
     }
@@ -355,9 +378,9 @@ pub fn label(entry: &Entry, value: &toml::Value) -> String {
 pub fn warning(key: &str, value: Option<&toml::Value>) -> Option<&'static str> {
     match (key, value?.as_str()?) {
         ("graphics.local_shadow_quality" | "graphics.global_illumination_quality", "ultra") => {
-            Some("Crashed the title in a 4K test with the PS5 Pro preset and the other settings on Ultra.")
+            Some(en("Crashed the title in a 4K test with the PS5 Pro preset and the other settings on Ultra."))
         }
-        ("graphics.rt_local_shadows", "high" | "ultra") => Some("Crashed the title in a 4K test on its own."),
+        ("graphics.rt_local_shadows", "high" | "ultra") => Some(en("Crashed the title in a 4K test on its own.")),
         _ => None,
     }
 }

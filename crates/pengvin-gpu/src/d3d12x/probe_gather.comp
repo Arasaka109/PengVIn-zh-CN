@@ -3,9 +3,11 @@
 #extension GL_EXT_control_flow_attributes : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_ballot : require
+#ifndef PROBE_TRACE_RAW
 #extension GL_EXT_nonuniform_qualifier : require
 #extension GL_EXT_samplerless_texture_functions : require
 #extension GL_EXT_shader_image_load_formatted : require
+#endif
 #include "probe_trace.glsl"
 
 #ifdef PRIMARY
@@ -15,11 +17,37 @@ const bool primary = true;
 layout(local_size_x = 32) in;
 const bool primary = false;
 #endif
+#ifdef PROBE_TRACE_RAW
+#define TSharp spirv_type(id = 23, uint, 8)
+spirv_instruction(id = 80) TSharp makeTSharp(uint a0, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6, uint a7);
+spirv_instruction(set = "RADV.raw_desc", id = 1) vec4 rawSample(uint f, TSharp t, uvec4 s, vec4 coords, vec4 aux, vec4 ddx, vec4 ddy, uint off);
+spirv_instruction(set = "RADV.raw_desc", id = 2) vec4 rawTexFetchF(uint f, TSharp t, ivec4 coords, int lod, uint off);
+spirv_instruction(set = "RADV.raw_desc", id = 3) uvec4 rawTexQuery(uint f, TSharp t, uvec4 s, vec4 coords);
+spirv_instruction(set = "RADV.raw_desc", id = 5) void rawImageStoreF(uint f, TSharp t, ivec4 coords, int sample_idx, vec4 data);
+
+const uvec4 linearClamp = uvec4(0x00000092u, 0x00c00000u, 0x18500000u, 0u);
+
+bool loadRawTSharpWords(uint base, uint off, out uvec4 lo, out uvec4 hi) {
+    DescMem p = DescMem(uint64_t(base & ~3u) + uint64_t(off));
+    lo = p.q[0];
+    hi = p.q[1];
+    return (lo.x | lo.y | lo.z | lo.w) != 0u;
+}
+
+bool loadBindlessTSharpWords(uint idx, out uvec4 lo, out uvec4 hi) {
+    uint64_t addr = (uint64_t(root.sgpr[10]) + (uint64_t(idx) << 5)) & ~3ul;
+    DescMem p = DescMem(addr);
+    lo = p.q[0];
+    hi = p.q[1];
+    return (lo.x | lo.y | lo.z | lo.w) != 0u;
+}
+#else
 layout(set = 0, binding = 1) uniform sampler samplers[];
 layout(set = 0, binding = 2) uniform texture1D lookups[];
 layout(set = 0, binding = 3) uniform texture2D images[];
 layout(set = 0, binding = 30) uniform writeonly image2D distances[];
 layout(constant_id = 0) const uint linearClamp = 0u;
+#endif
 
 const uint none = 0xffffffffu;
 const float horizon = 10000.0;
@@ -59,8 +87,13 @@ vec3 sampleRay(vec3 p, uint seed, uvec2 cell, uint n) {
     uv = fma(uv, vec2(2.0 / float(n)), vec2(-1.0));
     float z = 1.0 - abs(uv.x) - abs(uv.y);
     float r = 1.0 - abs(z);
+#ifdef PROBE_TRACE_RAW
+    float a = r == 0.0 ? 0.0 : ((abs(uv.y) - abs(uv.x)) / r + 1.0) * 0.125;
+    vec2 arc = vec2(cosine_turns(a), sine_turns(a)) * (r * sqrt(fma(-r, r, 2.0)));
+#else
     float a = r == 0.0 ? 0.0 : ((abs(uv.y) - abs(uv.x)) / r + 1.0) * 0.7853981634;
     vec2 arc = vec2(cos(a), sin(a)) * (r * sqrt(fma(-r, r, 2.0)));
+#endif
     vec3 d = abs(vec3(arc, fma(-r, r, 1.0)));
     return mix(d, -d, lessThan(vec3(uv, z), vec3(0.0)));
 }
@@ -77,11 +110,20 @@ float previousDistance(uint cascade, uvec3 pos, uvec3 dims, uvec2 ray, uint n) {
     uint key = last.z + dims.z * (last.y + dims.y * last.x) + cascade * stride;
     uint index = recordWord(scene(primary ? 160u : 64u), key);
     if ((index & 0x20000000u) != 0u) return estimate;
+    uvec2 at = uvec2(index & 127u, bitfieldExtract(index, 7, 10)) * (n + 2u) + ray + 1u;
+#ifdef PROBE_TRACE_RAW
+    uvec4 lo, hi;
+    if (!loadRawTSharpWords(root.sgpr[4], primary ? 2848u : 1984u, lo, hi)) return estimate;
+    TSharp prev = makeTSharp(lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w);
+    uvec2 prevSize = rawTexQuery(0x4001u, prev, uvec4(0u), vec4(0.0)).xy;
+    if (any(greaterThanEqual(at, prevSize))) return estimate;
+    return min(bound, 1.1 * rawTexFetchF(1u, prev, ivec4(at, 0, 0), 0, 0u).x);
+#else
     uvec4 prev = loadTSharp(root.sgpr[4], primary ? 2848u : 1984u);
     if (prev.y == 0u || (prev.x & 0xffff007fu) != 0x4e560001u) return estimate;
-    uvec2 at = uvec2(index & 127u, bitfieldExtract(index, 7, 10)) * (n + 2u) + ray + 1u;
     if (any(greaterThanEqual(at, uvec2(textureSize(images[prev.y], 0))))) return estimate;
     return min(bound, 1.1 * texelFetch(images[prev.y], ivec2(at), 0).x);
+#endif
 }
 
 Surface gather(Ray ray, float range, bool farEnabled, inout Layers layers) {
@@ -165,8 +207,13 @@ bool enclosed(Ray ray, float t) {
     uint64_t address = structureAt(192u);
     if (address == 0ul) return false;
     rayQueryEXT query;
-    rayQueryInitializeEXT(query, accelerationStructureEXT(address), gl_RayFlagsNoOpaqueEXT, 255u, ray.start, 0.0, ray.dir, horizon);
-    float entry = horizon, end = horizon;
+#ifdef PROBE_GATHER_FAST
+    float maxRange = max(t + 8.0, 16.0);
+#else
+    float maxRange = horizon;
+#endif
+    rayQueryInitializeEXT(query, accelerationStructureEXT(address), gl_RayFlagsNoOpaqueEXT, 255u, ray.start, 0.0, ray.dir, maxRange);
+    float entry = maxRange, end = maxRange;
     while (rayQueryProceedEXT(query)) {
         if (rayQueryGetIntersectionTypeEXT(query, false) != gl_RayQueryCandidateIntersectionTriangleEXT) continue;
         float d = rayQueryGetIntersectionTEXT(query, false);
@@ -178,7 +225,7 @@ bool enclosed(Ray ray, float t) {
             end = d;
         }
     }
-    return end < horizon && ((t > entry && t < end) || (end < entry && end >= t - 0.1));
+    return end < maxRange && ((t > entry && t < end) || (end < entry && end >= t - 0.1));
 }
 
 uvec4 heapEntry(uint id) {
@@ -187,10 +234,10 @@ uvec4 heapEntry(uint id) {
 
 uvec3 triangle(uint id, uint primitive) {
     uvec4 ib = heapEntry(id);
-    uvec2 header = rawBufLoad2(0u, ib, 0u, 0u, 0u, 0u);
+    uvec2 header = rawBufLoad2(PROBE_RAW_BUF, ib, 0u, 0u, 0u, 0u);
     uint table = ((header.x & 0x1ffffu) << 4) + 12u;
     uint face = word(ib, table + 4u * primitive);
-    uvec2 group = rawBufLoad2(0u, ib, ((face >> 17) & 0x7ff0u) + 12u, 0u, 0u, 0u);
+    uvec2 group = rawBufLoad2(PROBE_RAW_BUF, ib, ((face >> 17) & 0x7ff0u) + 12u, 0u, 0u, 0u);
     uint first = ((group.x << 2) & 65536u) | (group.y & 65535u);
     uint offset = table + 4u * header.y + 2u * first;
     uvec3 result;
@@ -235,12 +282,33 @@ vec3 transmittance(uint layer) {
     uvec3 codes;
     for (uint k = 0u; k < 3u; ++k) {
         uint off = vertexAddress(coordinates, tri[k]);
-        if ((coordinates & 15u) == 2u) center += uintBitsToFloat(rawBufLoad2(0u, vb, off, 0u, 0u, 0u));
+        if ((coordinates & 15u) == 2u) center += uintBitsToFloat(rawBufLoad2(PROBE_RAW_BUF, vb, off, 0u, 0u, 0u));
         else center += unpackSnorm2x16(word(vb, off)) * scalarAt(vb, 124u);
         codes[k] = bitfieldExtract(word(vb, vertexAddress(color, tri[k])), 16, 8);
     }
-    uvec4 tex = loadTSharp(root.sgpr[10], word(materials, record + 52u) << 5);
     vec3 rgb = vec3(1.0);
+#ifdef PROBE_TRACE_RAW
+    uvec4 tlo, thi;
+    if (loadBindlessTSharpWords(word(materials, record + 52u), tlo, thi)) {
+        TSharp tex = makeTSharp(tlo.x, tlo.y, tlo.z, tlo.w, thi.x, thi.y, thi.z, thi.w);
+        rgb = rawSample(0x811u, tex, linearClamp, vec4(center * (1.0 / 3.0), 0.0, 0.0), vec4(0.0), vec4(0.0), vec4(0.0), 0u).rgb;
+    }
+    uvec4 llo, lhi;
+    if (!loadBindlessTSharpWords(word(materials, record + 60u), llo, lhi)) return rgb;
+    TSharp tint = makeTSharp(llo.x, llo.y, llo.z, llo.w, lhi.x, lhi.y, lhi.z, lhi.w);
+    uint width = rawTexQuery(0x4800u, tint, uvec4(0u), vec4(0.0)).x;
+    if (width == 0u) return rgb;
+    uint object = word(materials, record + 108u);
+    uint index = word(scene(1152u), object * 48u) & 65535u;
+    float row = scalarAt(scene(928u), index * 8u);
+    if (row < 0.0) row = unpackHalf2x16(word(materials, record + 112u)).x;
+    uint pitch = 256u >> (width & 7u);
+    codes = min(codes + pitch * min(uint(max(row, 0.0)), max(width / pitch, 1u) - 1u), uvec3(width - 1u));
+    vec3 sum = vec3(0.0);
+    for (uint j = 0u; j < 3u; ++j) sum += rawTexFetchF(0x800u, tint, ivec4(int(codes[j]), 0, 0, 0), 0, 0u).rgb;
+    return (rgb * (1.0 / 3.0)) * sum;
+#else
+    uvec4 tex = loadTSharp(root.sgpr[10], word(materials, record + 52u) << 5);
     if ((tex.x & 0xffff007fu) == 0x4e560001u && tex.y != 0u) {
         rgb = textureLod(nonuniformEXT(sampler2D(images[tex.y], samplers[linearClamp])), center * (1.0 / 3.0), 0.0).rgb;
     }
@@ -257,13 +325,14 @@ vec3 transmittance(uint layer) {
     vec3 sum = vec3(0.0);
     for (uint j = 0u; j < 3u; ++j) sum += texelFetch(lookups[nonuniformEXT(tint.y)], int(codes[j]), 0).rgb;
     return (rgb * (1.0 / 3.0)) * sum;
+#endif
 }
 
 void touch(vec3 p, vec3 direction, bool coarse) {
     uint level;
     vec3 c = cascadeCoord(p, coarse, level);
     if (any(greaterThan(abs(c), vec3(1.0)))) return;
-    uvec3 dims = rawBufLoad2(0u, grid, coarse ? 0x58cu : 0x408u, 0u, 0u, 0u).xxy;
+    uvec3 dims = rawBufLoad2(PROBE_RAW_BUF, grid, coarse ? 0x58cu : 0x408u, 0u, 0u, 0u).xxy;
     vec3 center = fma(c, vec3(0.5), vec3(0.5)) * vec3(dims);
     uvec3 low = uvec3(ivec3(center - 0.5));
     uint best = none;
@@ -301,6 +370,25 @@ void waterProbe(uint id, uint probe, Ray r) {
     if (ndc.z > 0.0 && all(lessThanEqual(abs(ndc.xy), vec2(1.0)))) touch(snap, r.dir, false);
 }
 
+#ifdef PROBE_TRACE_RAW
+void border(TSharp atlas, uvec2 size, uvec2 pos, float depth) {
+    if (all(lessThan(pos, size))) rawImageStoreF(1u, atlas, ivec4(pos, 0, 0), 0, vec4(depth, 0.0, 0.0, 0.0));
+}
+
+void storeDistance(uint probe, uint n, uvec2 cell, float depth) {
+    uvec4 lo, hi;
+    if (!loadRawTSharpWords(root.sgpr[5], 480u, lo, hi)) return;
+    TSharp outView = makeTSharp(lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w);
+    uvec2 size = rawTexQuery(0x4001u, outView, uvec4(0u), vec4(0.0)).xy;
+    uvec2 base = uvec2(probe & 127u, probe >> 7) * (n + 2u);
+    border(outView, size, base + cell + 1u, depth);
+    bvec2 edge = equal(min(cell, n - 1u - cell), uvec2(0));
+    uvec2 outside = mix(uvec2(0u), uvec2(n + 1u), greaterThan(cell, uvec2(0u)));
+    if (edge.x) border(outView, size, base + uvec2(outside.x, n - cell.y), depth);
+    if (edge.y) border(outView, size, base + uvec2(n - cell.x, outside.y), depth);
+    if (all(edge)) border(outView, size, base + (n + 1u - outside), depth);
+}
+#else
 void border(uint atlas, uvec2 size, uvec2 pos, float depth) {
     if (all(lessThan(pos, size))) imageStore(distances[atlas], ivec2(pos), vec4(depth, 0.0, 0.0, 0.0));
 }
@@ -318,6 +406,7 @@ void storeDistance(uint probe, uint n, uvec2 cell, float depth) {
     if (edge.y) border(id, size, base + uvec2(n - cell.x, outside.y), depth);
     if (all(edge)) border(id, size, base + (n + 1u - outside), depth);
 }
+#endif
 
 void accumulate(uint slot, uint id, uint amount) {
     if (amount == 0u) return;
@@ -343,7 +432,7 @@ void main() {
     uint linear = request.x & 0xfffffffu;
     uint probe = request.y;
     uint id = probe * n * n + cell.y * n + cell.x;
-    uvec3 dims = rawBufLoad2(0u, grid, primary ? 0x408u : 0x58cu, 0u, 0u, 0u).xxy;
+    uvec3 dims = rawBufLoad2(PROBE_RAW_BUF, grid, primary ? 0x408u : 0x58cu, 0u, 0u, 0u).xxy;
     if (any(equal(dims, uvec3(0)))) return;
     uint xy = linear / dims.z;
     uvec3 pos = uvec3(xy / dims.y, xy % dims.y, linear % dims.z);
@@ -357,14 +446,27 @@ void main() {
     float advance = 0.0;
     [[dont_unroll]] for (uint step = 0u; step < 2u; ++step) {
         if (!(limit >= 0.0)) limit = horizon;
+#ifdef PROBE_GATHER_FAST
+        float maxLim = primary ? 32.0 : 24.0;
+        limit = min(limit, maxLim);
+        bool useFar = false;
+#else
+        bool useFar = (request.x >> 31) != 0u || step != 0u;
+#endif
         Ray r = Ray(fma(vec3(advance), ray.dir, ray.start), ray.dir);
-        h = gather(r, limit, (request.x >> 31) != 0u || step != 0u, layers);
+        h = gather(r, limit, useFar, layers);
         if (h.geometry != none) {
             h.distance += advance;
             break;
         }
+#ifdef PROBE_GATHER_FAST
+        if (limit >= maxLim) break;
+        advance = limit * 0.9;
+        limit = maxLim - advance;
+#else
         advance = limit * 0.9;
         limit = uintBitsToFloat(cbvLoad1(config, 64u));
+#endif
     }
     if (layers.water != 31u) waterProbe(layers.water, probe, ray);
     bool hit = h.geometry != none;

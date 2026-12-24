@@ -22,6 +22,8 @@ fn launcher(page: Page) -> (Offscreen, AppWindow) {
 fn launcher_sized(page: Page, width: u32, height: u32) -> (Offscreen, AppWindow) {
     let surface = Offscreen::new(width, height).unwrap();
     let ui = AppWindow::new().unwrap();
+    // Texts with a value are filled in as the launcher fills them.
+    ui.global::<Locale>().on_fill(|text, name, value| pengvin_gui::locale::fill(&text, &name, &value).into());
     ui.global::<Ink>().set_motion(false);
     ui.invoke_skip_intro();
     ui.global::<App>().set_ready(true);

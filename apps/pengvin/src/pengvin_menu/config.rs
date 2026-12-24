@@ -1050,6 +1050,8 @@ live! {
         bool, DEPTH_OF_FIELD.load(Ordering::Relaxed), Some, |v| DEPTH_OF_FIELD.store(v, Ordering::SeqCst);
     ADVANCED_GRAPHICS: advanced_graphics, set_advanced_graphics,
         bool, ADVANCED_GRAPHICS.load(Ordering::Relaxed), Some, |v| ADVANCED_GRAPHICS.store(v, Ordering::SeqCst);
+    PHONE_WALK: phone_walk, set_phone_walk,
+        bool, pengvin_runtime::phone::walks_in_apps(), Some, pengvin_runtime::phone::set_walks_in_apps;
     ADAPTIVE_TRIGGERS: adaptive_triggers, set_adaptive_triggers,
         bool, pad_effects::adaptive_triggers(), Some, pad_effects::set_adaptive_triggers;
     TRIGGER_STRENGTH: trigger_strength, set_trigger_strength,

@@ -446,6 +446,8 @@ pub(crate) unsafe extern "win64" fn strstr(
 }
 
 host_calls! {
+    ldexp(x: c_double, exp: c_int) -> c_double;
+    ldexpf(x: c_float, exp: c_int) -> c_float;
     strncat(dst: *mut c_char, src: *const c_char, n: usize) -> *mut c_char;
 }
 
@@ -1124,7 +1126,6 @@ float_pairs! {
     fn copysign, copysignf(x: F, y: F) -> F = x.copysign(y);
     fn hypot, hypotf(x: F, y: F) -> F = x.hypot(y);
     fn fma, fmaf(a: F, b: F, c: F) -> F = a.mul_add(b, c);
-    fn ldexp, ldexpf(x: F, exp: c_int) -> F = x * F::powi(2.0, exp);
     fn _isnan, _isnanf(x: F) -> c_int = c_int::from(x.is_nan());
     fn _finite, _finitef(x: F) -> c_int = c_int::from(x.is_finite());
     fn _dsign, _fdsign(x: F) -> c_int = c_int::from(x.is_sign_negative());
@@ -1745,6 +1746,23 @@ mod tests {
             unsafe { qsort(v.as_mut_ptr().cast(), n, 4, by_value) };
             assert_eq!(v, want, "a total order still sorts (n={n})");
         }
+    }
+
+    #[test]
+    fn a_number_is_scaled_though_the_power_alone_is_out_of_range() {
+        let two = |exp| 2f64.powi(exp);
+        for (x, exp, want) in [
+            (1.0, 3, 8.0),
+            (0.5, 128, two(127)),
+            (two(100), -140, two(-40)),
+            (1.0, -149, two(-149)),
+            (1.0, 128, f64::INFINITY),
+        ] {
+            // SAFETY: by-value arguments.
+            assert_eq!(unsafe { ldexpf(x as f32, exp) }, want as f32, "{x} * 2^{exp}");
+        }
+        // SAFETY: as above.
+        assert_eq!(unsafe { [ldexp(0.5, 1024), ldexp(two(1000), -1100)] }, [two(1023), two(-100)]);
     }
 
     fn w(s: &str) -> Vec<u16> {

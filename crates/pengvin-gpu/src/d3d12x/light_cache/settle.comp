@@ -1,5 +1,6 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
 #include "common.glsl"
 
 layout(local_size_x = 64) in;
@@ -65,12 +66,15 @@ void main() {
     float ratio = (max(after, before) + dark) / (min(after, before) + dark);
     bool apart = compared && ratio > 4.0;
     vote(compared, apart);
+    uvec4 regionDelta = uvec4(0u);
     if (compared) {
         float weight = min(float(count), 16.0) * 16.0;
-        atomicAdd(frame.regions.at[region].sums.x, uint(min(after * scale, 1024.0) * weight));
-        atomicAdd(frame.regions.at[region].sums.y, uint(min(before * scale, 1024.0) * weight));
-        atomicAdd(frame.regions.at[region].sums.z, min(count, 16u));
-        atomicAdd(frame.regions.at[region].sums.w, 1u);
+        regionDelta = uvec4(
+            uint(min(after * scale, 1024.0) * weight),
+            uint(min(before * scale, 1024.0) * weight),
+            min(count, 16u),
+            1u
+        );
         float margin = (4.0 * past.spread / sqrt(float(count)) + 0.2) * before + dark;
         bool jumped = abs(after - before) > margin;
         float bits = surprise(past, sides, count);
@@ -78,9 +82,24 @@ void main() {
             samples = ratio > 16.0 ? 0u : 1u;
         } else if (bits >= SURE) {
             samples = 0u;
-            atomicAdd(frame.regions.at[region].sums.w, 0x10000u);
+            regionDelta.w += 0x10000u;
         } else if (bits >= UNSURE) {
             doubted = DOUBTED;
+        }
+    }
+    if (compared) {
+        for (;;) {
+            uint first = subgroupBroadcastFirst(region);
+            if (first == region) {
+                uvec4 sumRegion = subgroupAdd(regionDelta);
+                if (subgroupElect()) {
+                    if (sumRegion.x != 0u) atomicAdd(frame.regions.at[region].sums.x, sumRegion.x);
+                    if (sumRegion.y != 0u) atomicAdd(frame.regions.at[region].sums.y, sumRegion.y);
+                    atomicAdd(frame.regions.at[region].sums.z, sumRegion.z);
+                    atomicAdd(frame.regions.at[region].sums.w, sumRegion.w);
+                }
+                break;
+            }
         }
     }
     if (samples <= 1u) {

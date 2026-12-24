@@ -84,6 +84,8 @@ pub enum Event {
         code: u8,
         status: crate::benchmark::cli::Status,
         path: Option<PathBuf>,
+        /// Whether the report has FPS results: a run can fail after its measured part, or complete without frames.
+        measured: bool,
     },
     Refused {
         kind: &'static str,
@@ -103,9 +105,11 @@ impl Event {
 }
 
 pub enum Said {
-    Installing(String),
-    /// The running step's text as its progress moves (a download's percent and speed): shown, not logged.
-    Progress(String),
+    /// A stage in English, with `{name}` standing for the name when there is one.
+    Installing { stage: String, name: String },
+    /// The running step's text as its progress moves (a download's percent and speed): shown, not logged. `stage` is
+    /// English with `{name}` for `name`; `rest` follows it as it is.
+    Progress { stage: String, name: String, rest: String },
     Event(Event),
     Output(Vec<u8>),
 }
@@ -188,16 +192,21 @@ impl Reporter {
     }
 
     pub fn installing(&self, stage: &str) {
+        self.installing_named(stage, "");
+    }
+
+    /// Reports a stage whose `{name}` is `name`, so a window can translate the stage and keep the name.
+    pub fn installing_named(&self, stage: &str, name: &str) {
         match &self.sink {
-            Sink::Listener(listener) => listener(Said::Installing(stage.to_owned())),
-            _ => self.note(stage),
+            Sink::Listener(listener) => listener(Said::Installing { stage: stage.to_owned(), name: name.to_owned() }),
+            _ => self.note(&stage.replacen("{name}", name, 1)),
         }
     }
 
     /// The running step's text as its progress moves, for a window; a terminal has the tool's own bar.
-    pub fn progress(&self, text: &str) {
+    pub fn progress(&self, stage: &str, name: &str, rest: &str) {
         if let Sink::Listener(listener) = &self.sink {
-            listener(Said::Progress(text.to_owned()));
+            listener(Said::Progress { stage: stage.to_owned(), name: name.to_owned(), rest: rest.to_owned() });
         }
     }
 

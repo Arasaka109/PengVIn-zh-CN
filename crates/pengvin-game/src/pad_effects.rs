@@ -1,3 +1,4 @@
+use pengvin_core::config::en;
 use pengvin_linux::input::report::{LIGHT_BAR_DEFAULT, Output, Trigger};
 
 use pengvin_probe::Mutex;
@@ -73,16 +74,16 @@ impl LightBarColor {
     ];
     pub fn label(self) -> &'static str {
         match self {
-            Self::Title => "Title",
-            Self::Blue => "Blue",
-            Self::Cyan => "Cyan",
-            Self::Green => "Green",
-            Self::Yellow => "Yellow",
-            Self::Orange => "Orange",
-            Self::Red => "Red",
-            Self::Pink => "Pink",
-            Self::Purple => "Purple",
-            Self::White => "White",
+            Self::Title => en("Title"),
+            Self::Blue => en("Blue"),
+            Self::Cyan => en("Cyan"),
+            Self::Green => en("Green"),
+            Self::Yellow => en("Yellow"),
+            Self::Orange => en("Orange"),
+            Self::Red => en("Red"),
+            Self::Pink => en("Pink"),
+            Self::Purple => en("Purple"),
+            Self::White => en("White"),
         }
     }
 }
@@ -137,8 +138,8 @@ impl LightBarLevel {
     ];
     pub fn label(self) -> &'static str {
         match self {
-            Self::Custom => "Custom",
-            Self::Off => "Off",
+            Self::Custom => en("Custom"),
+            Self::Off => en("Off"),
             Self::Quarter => "25%",
             Self::Half => "50%",
             Self::ThreeQuarters => "75%",

@@ -8,7 +8,7 @@ use smallvec::SmallVec;
 
 use crate::d3d12x::textures::RetileJob;
 use crate::fast_hash::FastHasher;
-use crate::vk::NativeImage;
+use crate::vk::{NativeImage, in_order};
 
 use crate::d3d12x::backend::{
     self, QueueKind, VK_ACCESS_2_MEMORY_READ_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
@@ -28,7 +28,7 @@ static LAST: [AtomicU64; LANES] = [const { AtomicU64::new(0) }; LANES];
 type ByBuffer<T> = HashMap<VkCommandBuffer, T, BuildHasherDefault<FastHasher<32>>>;
 type Lists = ByBuffer<Recording>;
 
-const LIST_SHARDS: usize = 16;
+const LIST_SHARDS: usize = 64;
 
 #[repr(align(64))]
 struct ListShard(Mutex<Lists>);
@@ -79,6 +79,7 @@ static LISTS: std::sync::LazyLock<[ListShard; LIST_SHARDS]> =
     std::sync::LazyLock::new(|| std::array::from_fn(|_| ListShard(Mutex::default())));
 static RECENT: std::sync::LazyLock<Mutex<RecentCloses>> = std::sync::LazyLock::new(Mutex::default);
 static OPENED: AtomicU64 = AtomicU64::new(0);
+static CONTINUATIONS: AtomicU64 = AtomicU64::new(0);
 static SEQ: AtomicU64 = AtomicU64::new(0);
 const RECORDING: u64 = u64::MAX;
 static RETIRED: Mutex<Vec<Retired>> = Mutex::new(Vec::new());
@@ -96,6 +97,7 @@ pub(crate) type Points = [u64; LANES];
 pub(crate) struct Marked {
     pub at: u64,
     pub value: u64,
+    pub released_in: Option<VkCommandBuffer>,
     pub wide: bool,
 }
 
@@ -237,7 +239,12 @@ struct LaneState {
     claimed: AtomicU64,
     completed: AtomicU64,
     waited_prologue: AtomicU64,
+    prologue: AtomicU64,
+    prologue_job: AtomicU64,
+    jobs: [AtomicU64; DEEP],
 }
+
+const DEEP: usize = 3;
 
 #[cfg(debug_assertions)]
 thread_local! {
@@ -254,7 +261,36 @@ impl LaneState {
             claimed: AtomicU64::new(last),
             completed: AtomicU64::new(0),
             waited_prologue: AtomicU64::new(0),
+            prologue: AtomicU64::new(0),
+            prologue_job: AtomicU64::new(0),
+            jobs: [const { AtomicU64::new(0) }; DEEP],
         }
+    }
+
+    fn follows(&self, prologue_sem: VkSemaphore, last: u64, (sem, point): (VkSemaphore, u64)) -> bool {
+        (sem == self.sem && point <= last) || (sem == prologue_sem && point <= self.prologue.load(Ordering::Acquire))
+    }
+
+    fn took_prologue(&self, point: u64, value: u64) {
+        self.prologue_job.store(value, Ordering::Release);
+        self.prologue.store(point, Ordering::Release);
+    }
+
+    fn ends_in_prologue(&self, point: u64) -> bool {
+        self.prologue.load(Ordering::Acquire) == point
+            && self.prologue_job.load(Ordering::Acquire) == self.claimed.load(Ordering::Acquire)
+    }
+
+    fn well_past_prologue(&self, point: u64) -> bool {
+        self.prologue.load(Ordering::Acquire) == point
+            && self.jobs[DEEP - 2].load(Ordering::Acquire) > self.prologue_job.load(Ordering::Acquire)
+    }
+
+    fn took_job(&self, value: u64) {
+        for at in 1..DEEP {
+            self.jobs[at - 1].store(self.jobs[at].load(Ordering::Relaxed), Ordering::Relaxed);
+        }
+        self.jobs[DEEP - 1].store(value, Ordering::Release);
     }
 
     fn confirm(&self, value: u64) {
@@ -534,6 +570,9 @@ pub(super) fn opened_in(cmd: VkCommandBuffer, list_start: Option<u64>) -> u64 {
     }
     let mut shard = list_shard(cmd);
     let turn = OPENED.fetch_add(1, Ordering::AcqRel) + 1;
+    if list_start.is_some() {
+        CONTINUATIONS.fetch_add(1, Ordering::AcqRel);
+    }
     let list = shard.entry(cmd).or_default();
     if list.id == 0 { list.id = turn; }
     list.turn = turn;
@@ -927,11 +966,12 @@ pub(super) fn recycle<T: Send + Sync + 'static>(cmds: &[VkCommandBuffer], take: 
     if cmds.is_empty() {
         return true;
     }
-    let mut mask = 0u16;
-    let mut by_shard: [SmallVec<[VkCommandBuffer; 4]>; LIST_SHARDS] = Default::default();
+    let mut mask = 0u64;
+    let mut by_shard: [SmallVec<[VkCommandBuffer; 4]>; LIST_SHARDS] =
+        std::array::from_fn(|_| SmallVec::new());
     for &cmd in cmds {
         let s = list_shard_index(cmd);
-        mask |= 1u16 << s;
+        mask |= 1u64 << s;
         by_shard[s].push(cmd);
     }
     let mut take = Some(take);
@@ -1509,10 +1549,30 @@ fn promote_pending_since_with(
 }
 
 fn snapshot_open(scratch: &mut Vec<(u64, u64)>) -> OpenSnapshot {
+    // Fast path: lock one shard at a time so `pengvin-retire` never stalls recording threads
+    // across all 64 shards at once. `opened_in` increments `CONTINUATIONS` while holding the
+    // destination shard whenever a continuation inherits an older `list_start`; if that counter
+    // is unchanged across the scan, no inherited `list_start` could have migrated behind our
+    // cursor while its predecessor was removed ahead of it.
+    let c0 = CONTINUATIONS.load(Ordering::Acquire);
+    let watermark = OPENED.load(Ordering::Acquire);
     scratch.clear();
-    // Lock all shards in ascending index order (matching `recycle`) so a continuation opened
-    // on a lower shard with an inherited `list_start` cannot slip past while its predecessor
-    // on a higher shard is concurrently removed.
+    for i in 0..LIST_SHARDS {
+        #[cfg(test)]
+        before_snapshot_shard(i);
+        let lists = LISTS[i].0.lock().unwrap_or_else(|e| e.into_inner());
+        scratch.extend(lists.values().filter(|l| l.turn != 0).map(|l| (l.list_start, l.closed)));
+    }
+    if CONTINUATIONS.load(Ordering::Acquire) == c0 {
+        OpenSnapshot::build(scratch);
+        return OpenSnapshot {
+            watermark,
+            entries: std::mem::take(scratch),
+        };
+    }
+    // Rare fallback: a cross-shard continuation moved an inherited `list_start` mid-scan.
+    // Lock all shards in ascending index order (matching `recycle`) for an atomic snapshot.
+    scratch.clear();
     let guards: [pengvin_probe::MutexGuard<'static, Lists>; LIST_SHARDS] =
         std::array::from_fn(|i| {
             #[cfg(test)]
@@ -1628,6 +1688,7 @@ fn wake_reaper() {
 
 const REAPER_POLL: std::time::Duration = std::time::Duration::from_millis(2);
 const REAPER_POLL_FEWER: std::time::Duration = std::time::Duration::from_millis(4);
+const PENDING_SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_millis(24);
 
 fn reaper_loop() {
     crate::topology::pin_background_worker();
@@ -1637,14 +1698,19 @@ fn reaper_loop() {
     let mut open_scratch = Vec::new();
     let mut promoted = Vec::new();
     let mut dead = Vec::new();
+    let mut last_pending_sweep: Option<std::time::Instant> = None;
     loop {
-        sweep_pending_since(clocks, &mut open_scratch, &mut promoted);
+        if last_pending_sweep.is_none_or(|t| t.elapsed() >= PENDING_SWEEP_INTERVAL) {
+            sweep_pending_since(clocks, &mut open_scratch, &mut promoted);
+            last_pending_sweep = Some(std::time::Instant::now());
+        }
         collect_into(clocks, &mut dead);
         super::readback::drain_completed();
         if PENDING_SINCE_COUNT.load(Ordering::Acquire) == 0
             && RETIRED_COUNT.load(Ordering::Acquire) == 0
             && !super::readback::needs_reaper()
         {
+            last_pending_sweep = None;
             let mut active = r.lock.lock().unwrap_or_else(|e| e.into_inner());
             r.parked.store(true, Ordering::SeqCst);
             while PENDING_SINCE_COUNT.load(Ordering::SeqCst) == 0
@@ -1692,6 +1758,14 @@ pub(super) fn lane_joins(lane: usize) -> bool {
     backend::get().is_some_and(|vk| !vk.lane_is_dma(lane))
 }
 
+pub(super) fn lane_is_deep(lane: usize) -> bool {
+    let Some((vk, clock)) = backend::get().and_then(|vk| Some((vk, vk.clocks.lanes.get(lane)?))) else {
+        return false;
+    };
+    let oldest = clock.jobs[0].load(Ordering::Acquire);
+    oldest != 0 && clock.through(vk, oldest) < oldest
+}
+
 pub(super) fn lane_backlog(lane: usize) -> u64 {
     let Some((vk, clock)) = backend::get().and_then(|vk| Some((vk, vk.clocks.lanes.get(lane)?))) else {
         return 0;
@@ -1703,7 +1777,11 @@ pub(super) fn lane_backlog(lane: usize) -> u64 {
 pub(crate) fn assign(kind: QueueKind) -> usize {
     let Some(vk) = backend::get() else { return GRAPHICS };
     let mut queues = vk.clocks.queues.lock().unwrap_or_else(|e| e.into_inner());
-    let lane = pick_lane(kind, &queues[..vk.clocks.lanes.len()], |l| vk.lane_is_dma(l), vk.kept_lane());
+    let open = match kind {
+        QueueKind::Compute => vk.ctx.host().title_compute_lanes().saturating_add(1).min(vk.clocks.lanes.len()),
+        _ => vk.clocks.lanes.len(),
+    };
+    let lane = pick_lane(kind, &queues[..open], |l| vk.lane_is_dma(l), vk.kept_lane());
     queues[lane] += 1;
     lane
 }
@@ -1905,7 +1983,49 @@ fn pending_commits(batch: u64) -> bool {
     crate::d3d12x::textures::promotions_pending() || (waiting && crate::d3d12x::bindless_split::any_dirty())
 }
 
+static COMPUTE_SENT_AT: AtomicU64 = AtomicU64::new(0);
+const COMPUTE_RECENT: u64 = 2;
+
+fn title_computes() -> bool {
+    let at = COMPUTE_SENT_AT.load(Ordering::Relaxed);
+    at != 0 && backend::presents_completed().saturating_sub(at) <= COMPUTE_RECENT
+}
+
+fn lane_beside(
+    vk: &backend::VkBackend,
+    clocks: &Clocks,
+    lane: usize,
+    prev: u64,
+    work: &ImageWork,
+    done: &[u64; LANES],
+) -> Option<usize> {
+    let mut images = work.inits.iter().map(|i| &i.image).chain(work.retiles.iter().map(|job| &job.image));
+    if images.any(|image| image.format_info.is_depth_stencil()) {
+        return None;
+    }
+    let spare = || {
+        (1..clocks.lanes.len()).rev().filter(|&l| l != lane && !vk.lane_is_dma(l) && Some(l) != vk.kept_lane())
+    };
+    let idle = |l: usize| done[l] >= clocks.lanes[l].claimed.load(Ordering::Acquire);
+    let pending = prologue_pending(vk, clocks.prologue_sem, prev);
+    let after_last = || pending.then(|| spare().find(|&l| clocks.lanes[l].ends_in_prologue(prev))).flatten();
+    if lane != GRAPHICS {
+        return if idle(lane) { None } else { after_last().or_else(|| spare().find(|&l| idle(l))) }.or(Some(lane));
+    }
+    let apart = title_computes().then_some(lane);
+    if !lane_is_deep(lane) {
+        return apart;
+    }
+    after_last()
+        .or_else(|| {
+            let clear = !pending || clocks.lanes[lane].well_past_prologue(prev);
+            clear.then(|| spare().find(|&l| idle(l))).flatten()
+        })
+        .or(apart)
+}
+
 struct RecordedPrologue {
+    barred: bool,
     descriptors_only: bool,
     required: bool,
     cmd: VkCommandBuffer,
@@ -1926,6 +2046,10 @@ fn record_prologue_body(
     tail: Tail,
 ) -> Result<RecordedPrologue, (VkResult, Vec<ImageInit>)> {
     let streamed = !matches!(tail, Tail::Urgent(_));
+    let barred = streamed && in_order::own();
+    if barred {
+        memory_barrier(cmd);
+    }
     // Placed chunks' copies first: the retiles below may read a chunk placed since the last
     // prologue, from card memory. The upload ends with a barrier.
     let vram = match tail {
@@ -1990,6 +2114,7 @@ fn record_prologue_body(
         return Err((res, inits));
     }
     Ok(RecordedPrologue {
+        barred,
         descriptors_only: !required && streamed.is_none() && commits.is_some(),
         required: required || commits.is_some(),
         cmd,
@@ -2077,7 +2202,8 @@ fn submit_standalone_prologue(
     let prev = work.p.last;
     let point = prev + 1;
     let mut waits: Vec<(VkSemaphore, u64)> = Vec::new();
-    if prologue_pending(vk, clocks.prologue_sem, prev) {
+    let follows = work.rec.barred && prev <= clocks.lanes[lane].prologue.load(Ordering::Acquire);
+    if !follows && prologue_pending(vk, clocks.prologue_sem, prev) {
         waits.push((clocks.prologue_sem, prev));
     }
     if let Some(after) = after {
@@ -2104,6 +2230,7 @@ fn submit_standalone_prologue(
     *lane_last = value;
     LAST[lane].store(value, Ordering::Release);
     p.last = point;
+    clocks.lanes[lane].took_prologue(point, value);
     PROLOGUE_LAST.store(point, Ordering::Release);
     p.lanes[lane].spare.push((rec.cmd, value));
     drop(lane_last);
@@ -2749,12 +2876,12 @@ pub(crate) fn submit_tracked_signal(
     signal: (VkSemaphore, u64),
 ) -> Result<Option<(VkSemaphore, u64)>, VkResult> {
     let seg = [SignalSegment { cmd_end: 0, signals: std::slice::from_ref(&signal) }];
-    submit_inner(lane, Batch::default(), waits, &seg, true, Vec::new(), false, None, false, None, None)
+    submit_inner(lane, Batch::default(), waits, &seg, true, Vec::new(), false, None, false, None, None, None)
 }
 
 pub(super) fn submit_empty() -> Result<Option<(VkSemaphore, u64)>, VkResult> {
     let seg = [SignalSegment { cmd_end: 0, signals: &[] }];
-    submit_inner(GRAPHICS, Batch::default(), &[], &seg, false, Vec::new(), false, None, false, None, None)
+    submit_inner(GRAPHICS, Batch::default(), &[], &seg, false, Vec::new(), false, None, false, None, None, None)
 }
 
 pub(super) fn lane_semaphore(lane: usize) -> Option<VkSemaphore> {
@@ -2772,19 +2899,27 @@ pub(super) fn submit_retaining_fences(
     segments: &[SignalSegment<'_>],
     mark: Option<crate::frame::PresentMark>,
     feed: QueuedFeed,
+    tail: Option<Tailing<'_>>,
 ) -> Result<Option<(VkSemaphore, u64)>, VkResult> {
     let ordered = !fences.is_empty() || segments.iter().any(|s| !s.signals.is_empty());
-    submit_inner(lane, cmds, waits, segments, ordered, fences, false, staged, true, mark, Some(feed))
+    submit_inner(lane, cmds, waits, segments, ordered, fences, false, staged, true, mark, Some(feed), tail)
 }
 
-pub(crate) fn submit_present(
+#[derive(Clone, Copy)]
+pub(super) struct Tailing<'a> {
+    pub(super) batch: &'a crate::vk::SubmitBatch,
+    pub(super) fence: backend::VkFence,
+}
+
+pub(super) fn submit_present(
     lane: usize,
     waits: &[(VkSemaphore, u64)],
     fences: Vec<super::fence::FenceRef>,
     feed: QueuedFeed,
+    tail: Option<Tailing<'_>>,
 ) -> Result<Option<(VkSemaphore, u64)>, VkResult> {
     let seg = [SignalSegment { cmd_end: 0, signals: &[] }];
-    submit_inner(lane, Batch::default(), waits, &seg, !fences.is_empty(), fences, true, None, false, None, Some(feed))
+    submit_inner(lane, Batch::default(), waits, &seg, !fences.is_empty(), fences, true, None, false, None, Some(feed), tail)
 }
 
 fn can_inline_prologue(
@@ -2812,6 +2947,7 @@ fn submit_inner(
     title: bool,
     mark: Option<crate::frame::PresentMark>,
     feed: Option<QueuedFeed>,
+    tail: Option<Tailing<'_>>,
 ) -> Result<Option<(VkSemaphore, u64)>, VkResult> {
     let Some(vk) = backend::get() else {
         return Ok(None);
@@ -2836,8 +2972,9 @@ fn submit_inner(
     let clocks = &vk.clocks;
     let lane = lane.min(clocks.lanes.len() - 1);
     let prefixed;
+    let fenced;
     let transient = staged.as_ref().map(|copy| copy.record(lane)).transpose()?;
-    let submission_cmds = if let Some(work) = &transient {
+    let mut submission_cmds = if let Some(work) = &transient {
         prefixed = std::iter::once(work.cmd).chain(cmds.iter().copied()).collect::<Vec<_>>();
         &prefixed[..]
     } else {
@@ -2845,6 +2982,9 @@ fn submit_inner(
     };
     let lane_sem = clocks.lanes[lane].sem;
     let needs_prologue = submission_reads_title(submission_cmds, present);
+    if title && lane != GRAPHICS && needs_prologue && !vk.lane_is_dma(lane) {
+        COMPUTE_SENT_AT.store(backend::presents_completed().max(1), Ordering::Relaxed);
+    }
 
     let mut inline_prologue: Option<Inline<RecordedPrologue, PrologueGuard>> = None;
     let mut standalone_streamed = None;
@@ -2872,7 +3012,7 @@ fn submit_inner(
                 must_graphics,
                 lane_idle,
                 !super::queue::card_waits_running(),
-            );
+            ) && !(lane == GRAPHICS + 1 && vk.ctx.host().title_compute_lanes() == 1 && crate::vk::labels::prologue_apart());
             let standalone = if !can_inline {
                 Some(if must_graphics { GRAPHICS } else { work_lane(clocks, &done, lane) })
             } else if title
@@ -2885,6 +3025,8 @@ fn submit_inner(
                 let compute = work_lane(clocks, &done, lane);
                 (compute != GRAPHICS && done[compute] >= clocks.lanes[compute].claimed.load(Ordering::Acquire))
                     .then_some(compute)
+            } else if title && !must_graphics && waits.is_empty() && in_order::beside() && !super::queue::card_waits_running() {
+                lane_beside(vk, clocks, lane, p.last, &work, &done)
             } else {
                 None
             };
@@ -2937,9 +3079,36 @@ fn submit_inner(
     if needs_prologue || mirrored {
         all_waits.extend(urgent_pending(clocks, vk));
     }
+    let clock = &clocks.lanes[lane];
+    let mut barrier = None;
+    if inline_prologue.as_ref().map_or_else(in_order::own, |work| work.rec.barred)
+        && !vk.lane_is_dma(lane)
+        && let Some(cmd) = vk.lane_barrier_cmd(lane)
+    {
+        let mut waited_itself = false;
+        all_waits.retain(|wait| {
+            let follows = clock.follows(clocks.prologue_sem, *lane_last, *wait);
+            waited_itself |= follows && wait.0 == clock.sem;
+            !follows
+        });
+        let runs = !submission_cmds.is_empty() || tail.is_some();
+        barrier = (runs && waited_itself && inline_prologue.is_none()).then_some(cmd);
+    }
+    let ahead = usize::from(barrier.is_some()) + usize::from(transient.is_some());
+    if barrier.is_some() || tail.is_some() {
+        fenced = barrier
+            .into_iter()
+            .chain(submission_cmds.iter().copied())
+            .chain(tail.iter().flat_map(|t| t.batch.cmds.iter().map(|c| c.commandBuffer)))
+            .collect::<Vec<_>>();
+        submission_cmds = &fenced[..];
+    }
+    let fence = tail.map_or(VK_NULL_HANDLE, |t| t.fence);
+    all_waits.extend(tail.iter().flat_map(|t| t.batch.waits.iter().map(|w| (w.semaphore, w.value))));
     let value = *lane_last + 1;
     let last_signals_raw = segments.last().map_or(&[][..], |s| s.signals);
-    let mut last_signals = SmallVec::<[(VkSemaphore, u64); 2]>::from_slice(last_signals_raw);
+    let mut last_signals = SmallVec::<[(VkSemaphore, u64); 4]>::from_slice(last_signals_raw);
+    last_signals.extend(tail.iter().flat_map(|t| t.batch.signals.iter().map(|s| (s.semaphore, s.value))));
     last_signals.push((lane_sem, value));
     let mut submit_segments = SmallVec::<[backend::SubmitSegment<'_>; 4]>::with_capacity(segments.len().max(1));
     if segments.len() <= 1 {
@@ -2948,11 +3117,10 @@ fn submit_inner(
             signals: &last_signals,
         });
     } else {
-        let prefix = usize::from(transient.is_some());
         let mut start = 0usize;
         let last_idx = segments.len() - 1;
         for (i, seg) in segments.iter().enumerate() {
-            let end = (seg.cmd_end + prefix).min(submission_cmds.len());
+            let end = if i == last_idx { submission_cmds.len() } else { (seg.cmd_end + ahead).min(submission_cmds.len()) };
             let seg_cmds = &submission_cmds[start..end];
             let seg_signals = if i == last_idx { &last_signals[..] } else { seg.signals };
             submit_segments.push(backend::SubmitSegment { cmds: seg_cmds, signals: seg_signals });
@@ -2967,6 +3135,7 @@ fn submit_inner(
                 && let Some(clock) = clocks.lanes.get(other)
             {
                 if let Some((_, value)) = all_waits.iter_mut().find(|(sem, _)| *sem == clock.sem) {
+                    crate::vk::labels::whole((clock.sem, pt));
                     *value = (*value).max(pt);
                 } else {
                     all_waits.push((clock.sem, pt));
@@ -2987,7 +3156,8 @@ fn submit_inner(
         let prev = p.last;
         let point = prev + 1;
         let mut p_waits = SmallVec::<[(VkSemaphore, u64); 2]>::new();
-        if prologue_pending(vk, clocks.prologue_sem, prev) {
+        let follows = rec.barred && prev <= clock.prologue.load(Ordering::Acquire);
+        if !follows && prologue_pending(vk, clocks.prologue_sem, prev) {
             p_waits.push((clocks.prologue_sem, prev));
         }
         p_waits.extend(urgent_pending(clocks, vk));
@@ -3010,6 +3180,7 @@ fn submit_inner(
             &card_waits,
             title,
             mark,
+            backend::Around { ahead: usize::from(barrier.is_some()), behind: usize::from(tail.is_some()), fence },
         );
         let released = matches!(scheduled, Ok(true));
         sent_res = scheduled.map(|_| ());
@@ -3021,7 +3192,9 @@ fn submit_inner(
         }
         *lane_last = value;
         LAST[lane].store(value, Ordering::Release);
+        clock.took_job(value);
         p.last = point;
+        clock.took_prologue(point, value);
         if released {
             clocks.readable_at.store(point, Ordering::Release);
         }
@@ -3039,10 +3212,14 @@ fn submit_inner(
         crate::host_rt::submitting(lane, cmds, value);
         sent_res = vk.queue_submit_title_batch(
             lane, &submit_segments, &all_waits, &card_waits, ordered_completion, title, mark,
+            backend::Around { ahead: usize::from(barrier.is_some()), behind: usize::from(tail.is_some()), fence },
         );
         if sent_res.is_ok() {
             *lane_last = value;
             LAST[lane].store(value, Ordering::Release);
+            if !submission_cmds.is_empty() {
+                clock.took_job(value);
+            }
             if reading != 0 && !submission_cmds.is_empty() {
                 clocks.graphics_read.store(reading, Ordering::Relaxed);
             }
@@ -3307,24 +3484,25 @@ mod tests {
             .find(|&c| list_shard_index(c) == LIST_SHARDS - 1)
             .expect("last shard handle");
 
-        // 1. Deterministic proof: at the exact moment `snapshot_open` is about to acquire the last
-        // shard, shard 0 must still be locked so a continuation cannot be inserted on shard 0 while
-        // its predecessor on shard 15 is removed. (Under the old per-shard scan, shard 0 was already
-        // unlocked here and inserting the continuation + discarding cmd_high would make the snapshot
-        // miss both recordings.)
+        // 1. Deterministic proof: while the fast single-shard scan advances to the last shard,
+        // shard 0 is not held locked; injecting a cross-shard continuation on shard 0 + removing
+        // its predecessor on the last shard bumps `CONTINUATIONS`, forcing an atomic fallback
+        // snapshot that still sees the live continuation and blocks retirement.
         let start_a = opened(cmd_high);
         let born = now();
         let max_turn = OPENED.load(Ordering::Acquire);
-        let checked_last = std::rc::Rc::new(std::cell::Cell::new(false));
-        let checked_in_hook = checked_last.clone();
+        let migrated = std::rc::Rc::new(std::cell::Cell::new(false));
+        let migrated_in_hook = migrated.clone();
         BEFORE_SNAPSHOT_SHARD.with(|hook| {
             hook.replace(Some(Box::new(move |shard| {
-                if shard == LIST_SHARDS - 1 {
-                    checked_in_hook.set(true);
+                if shard == LIST_SHARDS - 1 && !migrated_in_hook.replace(true) {
                     assert!(
-                        LISTS[0].0.try_lock().is_err(),
-                        "shard 0 must stay locked while snapshot_open advances to the last shard"
+                        LISTS[0].0.try_lock().is_ok(),
+                        "fast-path snapshot_open must not hold shard 0 while advancing"
                     );
+                    let _ = closed(cmd_high);
+                    let _ = opened_in(cmd_low, Some(start_a));
+                    discarded(&[cmd_high]);
                 }
             })));
         });
@@ -3333,11 +3511,15 @@ mod tests {
         BEFORE_SNAPSHOT_SHARD.with(|hook| {
             hook.replace(None);
         });
-        assert!(checked_last.get(), "snapshot_open must visit the last shard");
+        assert!(migrated.get(), "snapshot_open must visit the last shard");
         assert!(
             !snap.is_clear(born, max_turn),
-            "open recording on last shard must block retirement"
+            "mid-scan cross-shard continuation must trigger fallback and block retirement"
         );
+        // Restore cmd_high as the live recording before the concurrent stress phase.
+        let _ = closed(cmd_low);
+        let _ = opened_in(cmd_high, Some(start_a));
+        discarded(&[cmd_low]);
 
         // 2. Concurrent continuation handoff: A on shard 15 closes and continues as B on shard 0
         // inheriting A's list_start, then A is discarded while B remains open.
@@ -4539,6 +4721,7 @@ mod recording_generation_tests {
             cmd,
             Marked {
                 at: 0x2195_1004,
+                released_in: None,
                 value: 1,
                 wide: false,
             },

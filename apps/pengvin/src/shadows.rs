@@ -11,6 +11,7 @@ use pengvin_game::graphics_settings::{Field, Graphics, Quality, Value};
 pub(crate) struct Preset {
     maps: SunMaps,
     long: bool,
+    fast_lighting: bool,
 }
 
 impl Preset {
@@ -23,17 +24,27 @@ impl Preset {
         Self {
             maps,
             long: settings.shadow_long_shadows == Some(true),
+            fast_lighting: false,
         }
     }
 
-    pub(crate) fn needs_hooks(self) -> bool {
+    pub(crate) fn with_fast_lighting(mut self, fast_lighting: bool) -> Self {
+        self.fast_lighting = fast_lighting;
+        self
+    }
+
+    fn has_fit_hooks(self) -> bool {
         self.long || self.maps != SunMaps::Native
+    }
+
+    pub(crate) fn needs_hooks(self) -> bool {
+        self.has_fit_hooks() || self.fast_lighting
     }
 
     /// The sun programs translate under this policy. The title and the precompile
     /// step both set it here, so the step builds the objects the title will use.
     pub(crate) fn configure_translation(self) {
-        if self.needs_hooks() {
+        if self.has_fit_hooks() {
             d3d12x::configure_sun_maps(self.maps, self.long);
         }
     }
@@ -58,7 +69,7 @@ impl Preset {
             SunMaps::Mixed => 1,
             SunMaps::Ultra => 2,
         };
-        self.needs_hooks().then_some([maps, u8::from(self.long)])
+        self.has_fit_hooks().then_some([maps, u8::from(self.long)])
     }
 
     pub(crate) fn map_fields(self, fields: &mut [Field]) {
@@ -88,6 +99,8 @@ const WIDTH: u32 = pengvin_gpu::d3d12x::SHADOW_TILE;
 const _: () = assert!(4 * WIDTH <= 1 << 14);
 const TRIM: f32 = 0.13;
 const REACH: f32 = 5.;
+const FAST_SHADOW_INNER_SCALE: f32 = 48.0;
+const FAST_SHADOW_OUTER_SCALE: f32 = 96.0;
 static SIZE: AtomicUsize = AtomicUsize::new(0);
 static LEVELS: AtomicUsize = AtomicUsize::new(0);
 static DEPTH: AtomicUsize = AtomicUsize::new(0);
@@ -314,27 +327,28 @@ unsafe extern "win64" fn publish(mode: u32, record: *mut u8, selector: *mut i32)
             middle: FIT_ACTIVE.load(Ordering::Acquire),
             outer: DEEP.load(Ordering::Acquire),
         };
+        let fast_lighting = PRESET.get().is_some_and(|preset| preset.fast_lighting);
         // SAFETY: the title owns the aligned record through the outer cutoff.
-        unsafe { adjust(record, selector, fit) };
+        unsafe { adjust(record, selector, fit, fast_lighting) };
     }
     disabled
 }
 
 // The title rejects small casters by squared projected size. Compensate
 // each enlarged cascade independently and match distant detail to C2.
-unsafe fn adjust(record: *mut u8, selector: *mut i32, fit: Fit) {
+unsafe fn adjust(record: *mut u8, selector: *mut i32, fit: Fit, fast_lighting: bool) {
     // SAFETY: the mapped publication site supplies the record and selector.
     unsafe {
         if !matches!(*selector, 3 | 4) {
             return;
         }
         let inner = record.add(0x2EB0).cast::<f32>();
+        let outer = record.add(0x2EB4).cast::<f32>();
         if fit.middle {
             let effective = 3.10 * (1. - TRIM);
             *inner /= effective * effective;
         }
         if fit.outer {
-            let outer = record.add(0x2EB4).cast::<f32>();
             let w2 = *record.add(0x2DAC).cast::<f32>();
             let w3 = *record.add(0x2DBC).cast::<f32>();
             if (*outer).is_finite() && *outer > 0. {
@@ -347,6 +361,26 @@ unsafe fn adjust(record: *mut u8, selector: *mut i32, fit: Fit) {
                 }
             }
             *selector = 4;
+        }
+        if fast_lighting {
+            let (before_inner, before_outer) = (*inner, *outer);
+            if (*inner).is_finite() && *inner > 0. {
+                *inner *= FAST_SHADOW_INNER_SCALE;
+            }
+            if (*outer).is_finite() && *outer > 0. {
+                *outer *= FAST_SHADOW_OUTER_SCALE;
+            }
+            static LOGGED: std::sync::Once = std::sync::Once::new();
+            LOGGED.call_once(|| {
+                tracing::info!(
+                    selector = *selector,
+                    before_inner,
+                    before_outer,
+                    after_inner = *inner,
+                    after_outer = *outer,
+                    "fast_lighting: scaled distant sun-shadow caster cutoffs"
+                );
+            });
         }
     }
 }
@@ -369,25 +403,27 @@ pub(crate) unsafe fn place(base: usize, sites: Shadows, preset: Preset) -> Resul
                 call_site(base + site.rva, site.bytes, size as *const () as usize)?;
             }
         }
-        call_site(
-            base + sites.depth.rva,
-            sites.depth.bytes,
-            before_depth as *const () as usize,
-        )?;
-        // The restriction writer runs inside the resolution getter, before
-        // fit_planes. It must not depend on the previous frame's depth flag.
-        if preset.long {
+        if preset.has_fit_hooks() {
             call_site(
-                base + sites.restriction.rva,
-                sites.restriction.bytes,
-                after_count as *const () as usize,
+                base + sites.depth.rva,
+                sites.depth.bytes,
+                before_depth as *const () as usize,
+            )?;
+            // The restriction writer runs inside the resolution getter, before
+            // fit_planes. It must not depend on the previous frame's depth flag.
+            if preset.long {
+                call_site(
+                    base + sites.restriction.rva,
+                    sites.restriction.bytes,
+                    after_count as *const () as usize,
+                )?;
+            }
+            call_site(
+                base + sites.fit.rva,
+                sites.fit.bytes,
+                before_fit as *const () as usize,
             )?;
         }
-        call_site(
-            base + sites.fit.rva,
-            sites.fit.bytes,
-            before_fit as *const () as usize,
-        )?;
         call_site(
             base + sites.publish.rva,
             sites.publish.bytes,
@@ -454,7 +490,7 @@ mod tests {
             for long in [false, true] {
                 settings.shadow_long_shadows = Some(long);
                 let preset = Preset::from_graphics(&settings);
-                assert_eq!(preset, Preset { maps, long });
+                assert_eq!(preset, Preset { maps, long, fast_lighting: false });
                 let mut fields = settings.fields();
                 preset.map_fields(&mut fields);
                 let get = |name| fields.iter().find(|f| f.name == name).map(|f| f.value);
@@ -470,7 +506,7 @@ mod tests {
         for maps in [SunMaps::Native, SunMaps::Mixed, SunMaps::Ultra] {
             for long in [false, true] {
                 let mut planes = [3.5, 11., 40., 159.].map(|v| [v; 4]);
-                let applied = fit_planes(&mut planes, Preset { maps, long });
+                let applied = fit_planes(&mut planes, Preset { maps, long, fast_lighting: false });
                 let enhanced = maps != SunMaps::Native;
                 assert_eq!(
                     applied,
@@ -492,6 +528,7 @@ mod tests {
         let preset = Preset {
             maps: SunMaps::Mixed,
             long: false,
+            fast_lighting: false,
         };
         let mut planes = [3., 10., 50., 120.].map(|v| [v; 4]);
         let original = planes;
@@ -531,6 +568,7 @@ mod tests {
                             record.as_mut_ptr().cast(),
                             &mut count,
                             Fit { middle, outer },
+                            false,
                         )
                     };
                     let c2 = record[0x2EB0 / 4];
@@ -541,6 +579,32 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn fast_lighting_scales_distant_cutoffs_without_changing_shader_key() {
+        let preset = Preset::default().with_fast_lighting(true);
+        assert!(preset.needs_hooks());
+        assert_eq!(preset.shader_key(), None);
+
+        let mut record = [0f32; 0x2EB8 / 4];
+        record[0x2EB0 / 4] = 0.03;
+        record[0x2EB4 / 4] = 170.;
+        let mut count = 3;
+        // SAFETY: local aligned storage through the outer cutoff.
+        unsafe { adjust(record.as_mut_ptr().cast(), &mut count, Fit::default(), true) };
+        assert!((record[0x2EB0 / 4] - 0.03 * FAST_SHADOW_INNER_SCALE).abs() < 1e-6);
+        assert!((record[0x2EB4 / 4] - 170. * FAST_SHADOW_OUTER_SCALE).abs() < 1e-3);
+        assert_eq!(count, 3);
+
+        // Selector < 3 leaves cutoffs untouched.
+        let mut low = [0f32; 0x2EB8 / 4];
+        low[0x2EB0 / 4] = 0.03;
+        low[0x2EB4 / 4] = 170.;
+        let mut count_low = 2;
+        unsafe { adjust(low.as_mut_ptr().cast(), &mut count_low, Fit::default(), true) };
+        assert_eq!(low[0x2EB0 / 4], 0.03);
+        assert_eq!(low[0x2EB4 / 4], 170.);
     }
 
     #[test]

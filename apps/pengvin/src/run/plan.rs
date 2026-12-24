@@ -427,6 +427,8 @@ fn env(settings: &Settings, driver: &Driver, title: bool, mods: bool) -> BTreeMa
     };
     set("SDL_JOYSTICK_DISABLE_UDEV", "1");
     set("DISABLE_LSFGVK", "1");
+    // d4r's faster shaders for DLSS preset M, where the installed model has them.
+    set("D4R_ENGINE_M_FAST", "1");
     let tunables = if !title {
         STEP_TUNABLES
     } else if mods {
@@ -453,7 +455,7 @@ fn env(settings: &Settings, driver: &Driver, title: bool, mods: bool) -> BTreeMa
 fn dlssg_env(settings: &Settings, driver: &Driver, layer_path: Option<std::ffi::OsString>) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
     let mode = settings.display.frame_generation.dlssg();
-    if !settings.prepare_dlssg() || driver.is_proprietary_nvidia(settings) {
+    if driver.dlssg_through_nvxrt(settings) != Some(true) {
         return env;
     }
     let layer = settings.paths.dlssg().join(pengvin_gpu::vk::dlssg::LAYER_FOLDER);
@@ -465,7 +467,8 @@ fn dlssg_env(settings: &Settings, driver: &Driver, layer_path: Option<std::ffi::
     env.insert("NVXRT_CACHE".to_owned(), crate::setup::dlssg_cache(settings).to_string_lossy().into_owned());
     env.insert("NVXRT_TEX".to_owned(), "hw".to_owned());
     env.insert("NVXRT_ACC".to_owned(), "fast".to_owned());
-    if mode == pengvin_gpu::vk::dlssg::Mode::Lite {
+    // Full's fused launches need all their workgroups on the card at once, which the title's own work beside them prevents.
+    if mode == pengvin_gpu::vk::dlssg::Mode::Full {
         env.insert("NVXRT_GROUPS".to_owned(), "0".to_owned());
     }
     env
@@ -488,6 +491,9 @@ fn stamp(game: &GameDir, driver: &Driver, gpus: &[Gpu], settings: &Settings, dec
     }
     if settings.raw_reflections() {
         field(b"raw_reflections");
+    }
+    if settings.title.fast_lighting {
+        field(b"fast_lighting");
     }
     if !settings.dev.recoded_shaders {
         field(b"translated_shaders");
@@ -868,12 +874,12 @@ mod tests {
         let layer = Some("/deps/dlssg/nvxrt");
         for (family, icd, override_icd, mode, before, layer_path, groups) in [
             (Family::Nvidia, &proprietary, None, FrameGeneration::Full, None, None, None),
-            (Family::Nvidia, &nvk, None, FrameGeneration::Full, None, layer, None),
-            (Family::Nvidia, &proprietary, Some(&nvk), FrameGeneration::Full, None, layer, None),
+            (Family::Nvidia, &nvk, None, FrameGeneration::Full, None, layer, Some("0")),
+            (Family::Nvidia, &proprietary, Some(&nvk), FrameGeneration::Full, None, layer, Some("0")),
             (Family::Nvidia, &nvk, Some(&proprietary), FrameGeneration::Full, None, None, None),
             (Family::Radv, &radv, None, FrameGeneration::Off, None, None, None),
-            (Family::Radv, &radv, None, FrameGeneration::Lite, Some("/other"), Some("/deps/dlssg/nvxrt:/other"), Some("0")),
-            (Family::Radv, &radv, None, FrameGeneration::Full, Some("/deps/dlssg/nvxrt:/other"), Some("/deps/dlssg/nvxrt:/other"), None),
+            (Family::Radv, &radv, None, FrameGeneration::Lite, Some("/other"), Some("/deps/dlssg/nvxrt:/other"), None),
+            (Family::Radv, &radv, None, FrameGeneration::Full, Some("/deps/dlssg/nvxrt:/other"), Some("/deps/dlssg/nvxrt:/other"), Some("0")),
         ] {
             let mut settings = Settings::default();
             settings.driver.vulkan = Vulkan::Manifest { family, icd: Place::new(icd) };

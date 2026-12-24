@@ -13,6 +13,8 @@ struct Stored {
     notify_updates: bool,
     update_channel: Channel,
     theme: String,
+    /// The windows' language by its code, as `pt_BR`; empty follows the desktop.
+    language: String,
     profile: Option<String>,
     /// The card Play last ran on, as `vendor:device` in hex.
     gpu: Option<String>,
@@ -44,6 +46,7 @@ impl Default for Stored {
             notify_updates: true,
             update_channel: Channel::Stable,
             theme: String::new(),
+            language: String::new(),
             profile: None,
             gpu: None,
             evidence_seen: 0,
@@ -198,6 +201,15 @@ impl Preferences {
             Theme::Original => "original",
         };
         self.update(|stored| stored.theme = name.to_owned())
+    }
+
+    /// The windows' language by its code; empty follows the desktop.
+    pub fn language(&self) -> &str {
+        &self.stored.language
+    }
+
+    pub fn set_language(&mut self, code: &str) -> Result<(), Failure> {
+        self.update(|stored| stored.language = code.to_owned())
     }
 
     pub fn snow(&self) -> bool {

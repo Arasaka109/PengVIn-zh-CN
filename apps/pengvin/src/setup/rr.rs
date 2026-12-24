@@ -1,4 +1,5 @@
 use super::sdk::{self, Download, FSR};
+use pengvin_core::config::en;
 use super::tool::{self, tool};
 use crate::run::Reporter;
 use crate::run::failure::{At, Failure};
@@ -37,6 +38,11 @@ const SOURCES: &[(&str, &str)] = &[
     ("coat.glsl", include_str!("rr/coat.glsl")),
     ("glare.glsl", include_str!("rr/glare.glsl")),
     ("traced.glsl", include_str!("rr/traced.glsl")),
+    ("mark.glsl", include_str!("rr/mark.glsl")),
+    ("dull.comp", include_str!("rr/dull.comp")),
+    ("wavy.comp", include_str!("rr/wavy.comp")),
+    ("pick.comp", include_str!("rr/pick.comp")),
+    ("whole.comp", include_str!("rr/whole.comp")),
     ("dx12.hpp", include_str!("rr/dx12.hpp")),
     ("commands.hpp", include_str!("rr/commands.hpp")),
     ("pipeline.hpp", include_str!("rr/pipeline.hpp")),
@@ -190,7 +196,7 @@ pub fn build(dir: &Path, reporter: &Reporter) -> Result<(), Failure> {
     fs::create_dir_all(dir).at(dir.display())?;
     let temp = tempfile::tempdir_in(dir).at(dir.display())?;
     let work = temp.path();
-    reporter.installing("Downloading AMD Ray Regeneration…");
+    reporter.installing(en("Downloading AMD Ray Regeneration…"));
     for entry in HEADERS {
         let file = work.join(entry.0);
         fs::create_dir_all(file.parent().unwrap()).at(entry.0)?;
@@ -220,7 +226,7 @@ pub fn build(dir: &Path, reporter: &Reporter) -> Result<(), Failure> {
             target,
         ]))?;
     }
-    reporter.installing("Building AMD Ray Regeneration…");
+    reporter.installing(en("Building AMD Ray Regeneration…"));
     for (name, text) in SOURCES {
         fs::write(work.join(name), text).at(name)?;
     }

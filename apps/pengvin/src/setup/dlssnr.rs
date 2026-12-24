@@ -1,4 +1,5 @@
 use std::ffi::CString;
+use pengvin_core::config::en;
 use std::fs;
 use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
@@ -11,7 +12,7 @@ use pengvin_win32::version;
 use super::sdk::{self, Download};
 use super::tool;
 use crate::run::Reporter;
-use crate::run::failure::{At, Failure};
+use crate::run::failure::{At, Failure, Refusal};
 
 const COMMIT: &str = "94190508acf079c8aa330c7bd2d778fdc0ca24b9";
 const SOURCE_SHA: &str = "14af6ba92cb4ff3e87918278bbb9d72dfc14c7d286d1bc3fa20a36879781dec3";
@@ -21,7 +22,7 @@ const PROJECT: &str = "https://gitlab.com/api/v4/projects/88319462";
 const MODEL: &str = "https://github.com/RankFTW/rhi-repo/releases/download/dlssnr-310.9.16-nvidia/nvngx_dlssnr_310.9.16-nvidia.zip";
 const MODEL_SHA: &str = "5277355f0578d36f2a25413d8c7ff4c6f9966cea5bad714305f23b20173e09f6";
 
-pub const VERSIONS: &str = "310.9.16 or 310.8.0";
+pub const VERSIONS: &str = en("310.9.16 or 310.8.0");
 const ORIGINALS: [(&str, &str); 2] = [
     (
         "310.9.16",
@@ -36,18 +37,18 @@ const DLL_BYTES: u64 = 1 << 30;
 const UNZIP: &str = r#"
 import sys, zipfile
 from pathlib import PurePath
-path, most = sys.argv[1], int(sys.argv[2])
+path, most, many, none, unreadable = sys.argv[1], int(sys.argv[2]), *sys.argv[3:]
 if not zipfile.is_zipfile(path):
     sys.exit()
 try:
     with zipfile.ZipFile(path) as archive:
         found = [entry for entry in archive.infolist() if PurePath(entry.filename).name.lower() == "nvngx_dlssnr.dll"]
         if len(found) != 1:
-            sys.exit("This ZIP has more than one nvngx_dlssnr.dll." if found else "This ZIP has no nvngx_dlssnr.dll.")
+            sys.exit(many if found else none)
         with archive.open(found[0]) as dll:
             sys.stdout.buffer.write(dll.read(most))
 except Exception:
-    sys.exit("This ZIP can't be read.")
+    sys.exit(unreadable)
 "#;
 
 const PYTHON: tool::Need = tool::tool("python3", "python", "python3", "python3");
@@ -117,6 +118,11 @@ fn unzipped(zip: &Path) -> Result<Vec<u8>, Failure> {
         .args(["-c", UNZIP])
         .arg(zip)
         .arg(DLL_BYTES.to_string())
+        .args([
+            en("This ZIP has more than one nvngx_dlssnr.dll."),
+            en("This ZIP has no nvngx_dlssnr.dll."),
+            en("This ZIP can't be read."),
+        ])
         .output()
         .at("python3")?;
     if read.status.success() {
@@ -127,20 +133,27 @@ fn unzipped(zip: &Path) -> Result<Vec<u8>, Failure> {
     }
 }
 
-fn refusal(dll: &[u8]) -> String {
+fn refusal(dll: &[u8]) -> Refusal {
     let name: Vec<u8> = "DLSSNR".encode_utf16().flat_map(u16::to_le_bytes).collect();
     let named = version::resource(dll)
         .is_ok_and(|info| info.windows(name.len()).any(|bytes| bytes == name));
     let Some(version) = version::file_version(dll).filter(|_| named) else {
-        return format!("This file isn't nvngx_dlssnr.dll. Choose version {VERSIONS}, or its ZIP.");
+        return Refusal::new(
+            en("This file isn't nvngx_dlssnr.dll. Choose version {versions}, or its ZIP."),
+            vec![("versions", VERSIONS.to_owned())],
+        );
     };
     let version = version.strip_suffix(".0").unwrap_or(&version);
     if ORIGINALS.iter().any(|(known, _)| *known == version) {
-        format!(
-            "This nvngx_dlssnr.dll {version} is modified or damaged. Choose NVIDIA's original file."
+        Refusal::new(
+            en("This nvngx_dlssnr.dll {version} is modified or damaged. Choose NVIDIA's original file."),
+            vec![("version", version.to_owned())],
         )
     } else {
-        format!("This nvngx_dlssnr.dll is version {version}. Choose version {VERSIONS}.")
+        Refusal::new(
+            en("This nvngx_dlssnr.dll is version {version}. Choose version {versions}."),
+            vec![("version", version.to_owned()), ("versions", VERSIONS.to_owned())],
+        )
     }
 }
 
@@ -172,7 +185,7 @@ fn check(model: &Path) -> Result<String, Failure> {
             return Ok(inside);
         }
     }
-    Err(Failure::Requirement(refusal(&dll)))
+    Err(Failure::Refused(Box::new(refusal(&dll))))
 }
 
 pub fn plan(dir: &Path, model: Option<&Path>) -> Result<String, Failure> {
@@ -191,7 +204,7 @@ pub fn install(dir: &Path, model: Option<&Path>, reporter: &Reporter) -> Result<
     let chosen = match model {
         Some(file) => {
             let file = file.canonicalize().at(file.display())?;
-            reporter.installing("Checking nvngx_dlssnr.dll…");
+            reporter.installing(en("Checking nvngx_dlssnr.dll…"));
             let hash = check(&file)?;
             Some((file, hash))
         }
@@ -213,13 +226,13 @@ pub fn install(dir: &Path, model: Option<&Path>, reporter: &Reporter) -> Result<
         Some(chosen) => chosen,
         None => {
             let zip = work.path().join(&published.name);
-            reporter.installing("Downloading nvngx_dlssnr.dll…");
+            reporter.installing(en("Downloading nvngx_dlssnr.dll…"));
             sdk::fetch(&published.url, published.sha256, &zip, reporter)?;
             let hash = check(&zip)?;
             (zip, hash)
         }
     };
-    reporter.installing("Downloading DLSSNR-AMD…");
+    reporter.installing(en("Downloading DLSSNR-AMD…"));
     sdk::fetch(&code.url, code.sha256, &source, reporter)?;
     sdk::fetch(&package.url, package.sha256, &release, reporter)?;
     let root = format!("DLSSNR-AMD-{COMMIT}-{COMMIT}");
@@ -247,7 +260,7 @@ pub fn install(dir: &Path, model: Option<&Path>, reporter: &Reporter) -> Result<
     )
     .map_err(Failure::Build)?;
 
-    reporter.installing("Extracting the DLSSNR-AMD model…");
+    reporter.installing(en("Extracting the DLSSNR-AMD model…"));
     tool::shows(
         Command::new("bash")
             .arg(ready.join("model-tools/extract_model.sh"))
@@ -260,7 +273,7 @@ pub fn install(dir: &Path, model: Option<&Path>, reporter: &Reporter) -> Result<
     fs::rename(work.path().join("LICENSE"), ready.join("LICENSE")).at(ready.display())?;
     let bridge = work.path().join("bridge.cpp");
     fs::write(&bridge, BRIDGE).at(bridge.display())?;
-    reporter.installing("Building the DLSSNR-AMD Vulkan adapter…");
+    reporter.installing(en("Building the DLSSNR-AMD Vulkan adapter…"));
     tool::shows(
         Command::new("bash")
             .current_dir(work.path())

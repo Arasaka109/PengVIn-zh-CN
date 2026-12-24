@@ -444,6 +444,7 @@ pub(crate) unsafe fn install(base: usize, w: &TitleWrites) -> anyhow::Result<()>
     let sites = w.sites().map(|(name, site)| (name, base + site.site(), site));
     // SAFETY: the checked retail sites (`pengvin_game::hooks` documents each), not running.
     unsafe { place_all(&sites) }?;
+    pengvin_gpu::um::arena::told();
     // This leaf has no .pdata entry. The hook table checks the whole function
     // before place_all replaces its opening LEA with the observer call.
     let site = w.explicit_writeback;

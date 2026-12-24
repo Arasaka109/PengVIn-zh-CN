@@ -43,6 +43,10 @@ pub(crate) trait Views {
     }
     /// Shows bytes `[offset, offset + len)` of `pool` at `at`.
     fn show(&mut self, pool: u32, offset: usize, at: usize, len: usize) -> bool;
+    fn show_later(&mut self, pool: u32, offset: usize, at: usize, len: usize) -> bool {
+        self.show(pool, offset, at, len)
+    }
+    fn card_needs(&mut self, _at: usize, _len: usize) {}
     fn hide(&mut self, at: usize, len: usize) -> bool;
     fn discard(&mut self, pool: u32);
     /// The title let `[at, at + len)` of a view go, though it stays shown: what was made from
@@ -247,6 +251,14 @@ impl Views for UnifiedMemory {
     /// copies were applied by our queue and not on the title's thread under its pager lock.
     fn show(&mut self, pool: u32, offset: usize, at: usize, len: usize) -> bool {
         um::defer_in_order(|| um::show_pages(pool, offset as u64, len, at))
+    }
+
+    fn show_later(&mut self, pool: u32, offset: usize, at: usize, len: usize) -> bool {
+        um::show_pages_later(pool, offset as u64, len, at)
+    }
+
+    fn card_needs(&mut self, at: usize, len: usize) {
+        um::card_needs(at, len);
     }
 
     fn hide(&mut self, at: usize, len: usize) -> bool {
@@ -573,9 +585,16 @@ impl<V: Views> ProviderBacking<V> {
         }
     }
 
-    fn show_both(&mut self, pool: u32, offset: usize, at: usize, len: usize) -> Result<(), bool> {
+    fn show_both(&mut self, pool: u32, offset: usize, at: usize, len: usize, later: bool) -> Result<(), bool> {
         let twin = self.twin(at);
-        let shown_cpu = self.show(pool, offset, at, len);
+        let shown_cpu = if later && twin != at {
+            self.counts.calls += 1;
+            let shown = self.views.show_later(pool, offset, at, len);
+            self.counts.refused_shows += u64::from(!shown);
+            shown
+        } else {
+            self.show(pool, offset, at, len)
+        };
         let tried_twin = shown_cpu && twin != at;
         if shown_cpu && (!tried_twin || self.show(pool, offset, twin, len)) {
             return Ok(());
@@ -816,6 +835,10 @@ impl<V: Views> ProviderBacking<V> {
             if block.vram && !want && !self.unbind_block(index) {
                 return false;
             }
+            if !want && self.wants_vram(block.kind) {
+                let range = self.block_range(index);
+                self.views.card_needs(range.start, range.len());
+            }
             self.blocks.get_mut(&index).unwrap().kind = kind;
         }
         true
@@ -844,6 +867,7 @@ impl<V: Views> ProviderBacking<V> {
     fn show_part(&mut self, index: usize, from: usize, to: usize) -> bool {
         let start = self.block_range(index).start;
         let pool = self.blocks[&index].pool;
+        let later = self.wants_vram(self.blocks[&index].kind);
         for (first, pages) in self.runs(index, from, to, false) {
             let at = start + first as usize * PAGE;
             let len = pages as usize * PAGE;
@@ -861,7 +885,7 @@ impl<V: Views> ProviderBacking<V> {
                     return false;
                 }
             }
-            if self.show_both(pool, first as usize * PAGE, at, len).is_err() {
+            if self.show_both(pool, first as usize * PAGE, at, len, later).is_err() {
                 return false;
             }
             let bits = if pages == 32 {
@@ -1131,7 +1155,7 @@ impl<V: Views> ProviderBacking<V> {
             return false;
         };
         self.counts.made += 1;
-        if let Err(hidden) = self.show_both(pool, 0, at, PAGE) {
+        if let Err(hidden) = self.show_both(pool, 0, at, PAGE, false) {
             if hidden {
                 self.discard(pool);
             }

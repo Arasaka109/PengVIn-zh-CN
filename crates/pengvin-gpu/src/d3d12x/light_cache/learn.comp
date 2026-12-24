@@ -1,5 +1,7 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_vote : require
 #include "common.glsl"
 
 layout(local_size_x = 64) in;
@@ -29,35 +31,63 @@ uint claim(uint first, uint key, uint mark) {
     return spare;
 }
 
-void compare(uint slot, float value) {
-    if ((frame.sums.at[slot].w & NEW) != 0u) return;
-    Cell cell = frame.cells.at[slot];
-    if ((cell.state & SAMPLES) < TRUSTED) return;
-    float dark = darkness();
-    float ratio = (value * frame.exposure.at[0] + dark) / (luma(cell.light) + dark);
-    if (ratio < 0.5) atomicAdd(frame.sides.at[slot], 1u);
-    if (ratio > 2.0) atomicAdd(frame.sides.at[slot], 0x10000u);
-}
-
-uint learn(uvec2 spot, uint region, vec3 light) {
+uint learn(uvec2 spot, uint region, vec3 light, bool live) {
+    uint slot = ~0u;
     uint mark = region << 16u | (frame.now & 0xffffu);
-    uint slot = claim(spot.x, spot.y, mark);
-    if (slot == ~0u) return slot;
-    frame.slots.at[slot].y = mark;
-    if ((frame.sums.at[slot].w & COUNT) >= FULL) return ~0u;
-    if (max(light.r, max(light.g, light.b)) > BRIGHTEST) {
-        atomicOr(frame.sums.at[slot].w, BRIGHT);
-        light = vec3(0.0);
-    } else {
-        compare(slot, luma(light));
+    bool bright = false;
+    uvec3 bits = uvec3(0u);
+    uint sideDelta = 0u;
+
+    if (live) {
+        slot = claim(spot.x, spot.y, mark);
+        if (slot != ~0u) {
+            if ((frame.sums.at[slot].w & COUNT) >= FULL) {
+                slot = ~0u;
+            } else if (max(light.r, max(light.g, light.b)) > BRIGHTEST) {
+                bright = true;
+            } else {
+                if ((frame.sums.at[slot].w & NEW) == 0u) {
+                    Cell cell = frame.cells.at[slot];
+                    if ((cell.state & SAMPLES) >= TRUSTED) {
+                        float dark = darkness();
+                        float ratio = (luma(light) * frame.exposure.at[0] + dark) / (luma(cell.light) + dark);
+                        if (ratio < 0.5) sideDelta = 1u;
+                        else if (ratio > 2.0) sideDelta = 0x10000u;
+                    }
+                }
+                bits = uvec3(light * UNIT + 0.5);
+            }
+        }
     }
-    uint had = atomicAdd(frame.sums.at[slot].w, 1u) & COUNT;
-    if (had >= FULL) return ~0u;
-    uvec3 bits = uvec3(light * UNIT + 0.5);
-    atomicAdd(frame.sums.at[slot].x, bits.r);
-    atomicAdd(frame.sums.at[slot].y, bits.g);
-    atomicAdd(frame.sums.at[slot].z, bits.b);
-    return had == 0u ? slot : ~0u;
+
+    uint settled = ~0u;
+    if (slot != ~0u) {
+        for (;;) {
+            uint first = subgroupBroadcastFirst(slot);
+            if (first == slot) {
+                uint many = subgroupBallotBitCount(subgroupBallot(true));
+                bool anyBright = subgroupAny(bright);
+                uvec3 sumBits = subgroupAdd(bits);
+                uint sumSides = subgroupAdd(sideDelta);
+                if (subgroupElect()) {
+                    frame.slots.at[slot].y = mark;
+                    uint had = atomicAdd(frame.sums.at[slot].w, many) & COUNT;
+                    if (had + many <= FULL) {
+                        if (anyBright) atomicOr(frame.sums.at[slot].w, BRIGHT);
+                        if (sumSides != 0u) atomicAdd(frame.sides.at[slot], sumSides);
+                        if (sumBits.r != 0u) atomicAdd(frame.sums.at[slot].x, sumBits.r);
+                        if (sumBits.g != 0u) atomicAdd(frame.sums.at[slot].y, sumBits.g);
+                        if (sumBits.b != 0u) atomicAdd(frame.sums.at[slot].z, sumBits.b);
+                        if (had == 0u) settled = slot;
+                    } else {
+                        atomicAdd(frame.sums.at[slot].w, uint(-int(many)));
+                    }
+                }
+                break;
+            }
+        }
+    }
+    return settled;
 }
 
 void settle(uint slot) {
@@ -67,18 +97,22 @@ void settle(uint slot) {
 
 void main() {
     uint n = gl_GlobalInvocationID.x;
-    uvec2 slots = uvec2(~0u);
+    bool valid = false;
+    Learnt found;
+    vec3 light = vec3(0.0);
     if (n < min(frame.counters.learnt, frame.queueLength)) {
-        Learnt found = frame.queue.at[n];
+        found = frame.queue.at[n];
         uint packed = frame.radiance.at[found.ray];
         bool shaded = packed != UNLIT;
         if (frame.kind != REFLECTED) shaded = uint(frame.distances.at[found.ray]) != 0u;
         if (shaded) {
-            vec3 light = unpackLight(packed);
-            slots.x = learn(found.fine, found.region, light);
-            if (found.coarse.y != 0u) slots.y = learn(found.coarse, found.region, light);
+            light = unpackLight(packed);
+            valid = true;
         }
     }
-    settle(slots.x);
-    settle(slots.y);
+    uint sFine = learn(valid ? found.fine : uvec2(0u), valid ? found.region : 0u, light, valid);
+    bool doCoarse = valid && found.coarse.y != 0u;
+    uint sCoarse = learn(doCoarse ? found.coarse : uvec2(0u), doCoarse ? found.region : 0u, light, doCoarse);
+    settle(sFine);
+    settle(sCoarse);
 }

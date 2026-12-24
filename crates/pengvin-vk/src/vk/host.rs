@@ -816,6 +816,11 @@ impl MenuFacts {
         device >= 0x2680
     }
 
+    /// RTX 50 and later.
+    pub fn nvidia_blackwell(device: u32) -> bool {
+        device >= 0x2B00
+    }
+
     pub fn discrete_rdna2(device: u32) -> bool {
         (0x73A0..=0x743F).contains(&device)
     }
@@ -1416,6 +1421,14 @@ impl Host {
             None if matches!(title_memory, TitleMemory::Rebased { .. }) => Ok(HostGfx::Gfx10_3),
             None => Err(no_arena.map_or(Refusal::NoUnifiedMemory(None), Refusal::NoArena)),
         }
+    }
+
+    pub fn title_compute_lanes(&self) -> usize {
+        if self.waits_by_label() { 1 } else { usize::MAX }
+    }
+
+    pub fn waits_by_label(&self) -> bool {
+        self.unified.is_some() && self.provider.wide_memory_waits_on_card
     }
 
     pub fn gfx11_0(&self) -> bool {

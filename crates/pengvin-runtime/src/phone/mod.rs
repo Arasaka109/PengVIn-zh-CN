@@ -136,6 +136,19 @@ const KEYS: [(u8, u8); 13] = [
     (keys::VK_SPACE, FIRST),
     (keys::VK_TAB, SECOND),
 ];
+/// Those of [`KEYS`] the player walks and drives with, as with a pad's left stick.
+const WALKING: [u8; 4] = *b"WASD";
+/// Whether the player does with an app open too.
+static WALKS_IN_APPS: AtomicBool = AtomicBool::new(true);
+
+pub fn walks_in_apps() -> bool {
+    WALKS_IN_APPS.load(Ordering::Relaxed)
+}
+
+pub fn set_walks_in_apps(on: bool) {
+    WALKS_IN_APPS.store(on, Ordering::Relaxed);
+}
+
 const MODIFIERS: [u8; 9] = [
     keys::VK_SHIFT,
     keys::VK_LSHIFT,
@@ -497,11 +510,21 @@ fn leaning(was: u8, [x, y]: [f32; 2]) -> u8 {
     if far > least { arrow } else { 0 }
 }
 
+/// Whether [`WALKING`] and a pad's left stick are the title's now; on the home they always are.
+fn walks() -> bool {
+    walks_in_apps() || open_now().is_none()
+}
+
 /// The pad's `buttons` held now and its left `stick`: the buttons the title must not see, and
 /// whether it must not see the stick.
 pub fn pad(buttons: u32, stick: [f32; 2]) -> (u32, bool) {
     static LEANT: AtomicU8 = AtomicU8::new(0);
-    let leant = leaning(LEANT.load(Ordering::Relaxed), stick);
+    let walks = walks();
+    let leant = if walks {
+        0
+    } else {
+        leaning(LEANT.load(Ordering::Relaxed), stick)
+    };
     LEANT.store(leant, Ordering::Relaxed);
     let down = presses(&PAD, |b| buttons & b != 0) | leant;
     let (now, home) = (Instant::now(), home_takes());
@@ -515,15 +538,14 @@ pub fn pad(buttons: u32, stick: [f32; 2]) -> (u32, bool) {
     if closed {
         screen::hide();
     }
-    (
-        inputs(&PAD, hidden),
-        hidden == u8::MAX || hidden & leant != 0,
-    )
+    (inputs(&PAD, hidden), !walks)
 }
 
 /// Takes from `held`, the keys down now, those the title must not see.
 pub fn keyboard(held: &mut Vec<u8>) {
-    let down = presses(&KEYS, |vk| held.contains(&vk));
+    let walks = walks();
+    let ours = |vk: u8| !(walks && WALKING.contains(&vk));
+    let down = presses(&KEYS, |vk| ours(vk) && held.contains(&vk));
     // Tab with one of these is the desktop's or an overlay's.
     let home = match held.iter().any(|vk| MODIFIERS.contains(vk)) {
         true => home_takes() & !SECOND,
@@ -533,7 +555,7 @@ pub fn keyboard(held: &mut Vec<u8>) {
     held.retain(|vk| {
         !KEYS
             .iter()
-            .any(|(key, press)| key == vk && hidden & press != 0)
+            .any(|(key, press)| key == vk && ours(*key) && hidden & press != 0)
     });
 }
 

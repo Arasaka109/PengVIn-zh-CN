@@ -8,6 +8,7 @@ pub const MAGIC: u32 = 0x4343_5650;
 pub const VERSION: u32 = 2;
 
 pub const HAS_BARRIER: u32 = 1 << 1;
+const NO_STORES: u32 = 1 << 2;
 
 const HEAD: usize = 40;
 
@@ -17,7 +18,12 @@ const WIDE: u32 = 2 << 30;
 const NOTHING: u32 = 3 << 30;
 
 pub fn is_module(words: &[u32]) -> bool {
-    matches!(words, [MAGIC, VERSION, _, count, _, ..] if *count as usize == words.len())
+    matches!(words, [MAGIC, VERSION, _, count, _, ..] if *count as usize == words.len() || halves(words).is_some())
+}
+
+pub fn halves(words: &[u32]) -> Option<(&[u32], &[u32])> {
+    let (early, plain) = words.split_at_checked(*words.get(3)? as usize)?;
+    (is_module(early) && is_module(plain)).then_some((early, plain))
 }
 
 fn argument(words: &mut Vec<u32>, a: &Arg) {
@@ -94,7 +100,7 @@ pub(crate) fn encode(program: &Program<'_>) -> Vec<u32> {
     words[0] = MAGIC;
     words[1] = VERSION;
     words[2] = stage_number(o.stage);
-    words[4] = u32::from(barrier) * HAS_BARRIER;
+    words[4] = u32::from(barrier) * HAS_BARRIER | u32::from(!program.stores) * NO_STORES;
     words[5] = match program.card {
         Card::Rdna2 => 0x0a03,
         Card::Rdna3 => 0x0b00,
@@ -107,6 +113,7 @@ pub(crate) fn encode(program: &Program<'_>) -> Vec<u32> {
     words[10] = o.float_mode.into();
     words[11] = o.compute_rsrc2;
     words[12..15].copy_from_slice(&o.workgroup_size.map(|n| n.max(1)));
+    words[14] *= program.shares;
     words[15] = o.ps_input_addr;
     words[16] = program.depth_control;
     words[17] = program.colors;

@@ -49,6 +49,14 @@ template <class F> const char *run(F body) noexcept {
 
 GameImage image(const D4rMImage &i) { return {i.image, i.format, i.layout, i.aspect, i.x, i.y, i.view}; }
 
+// PengVIn's device enables these wherever the card has them. Preset F then measures the exposure in one pass, not two.
+bool int64Atomics(VkPhysicalDevice gpu) {
+    VkPhysicalDeviceVulkan12Features vk12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+    VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &vk12};
+    vkGetPhysicalDeviceFeatures2(gpu, &features);
+    return features.features.shaderInt64 && vk12.shaderBufferInt64Atomics;
+}
+
 template <class T> void inputs(T &frame, const D4rMFrame &in) {
     frame.color = image(in.color);
     frame.depth = image(in.depth);
@@ -80,7 +88,7 @@ extern "C" const char *pengvin_dlss_create_v1(VkPhysicalDevice gpu, VkDevice dev
             ctx->transformer = std::make_unique<Model>(gpu, device, dir, VK_NULL_HANDLE, net);
             ctx->sr4 = std::make_unique<GameUpscaler>(*ctx->transformer, gpu, device, ow, oh, w, h);
         } else {
-            ctx->ray = std::make_unique<RModel>(gpu, device, dir);
+            ctx->ray = std::make_unique<RModel>(gpu, device, dir, VK_NULL_HANDLE, int64Atomics(gpu));
             if (ctx->ray->preset() + 100 != preset)
                 throw std::runtime_error("wrong Ray Reconstruction preset");
             if (ctx->ray->preset() == 6 && (3ull * ow < 4ull * w || 3ull * oh < 4ull * h) && !ctx->ray->hasPost32())

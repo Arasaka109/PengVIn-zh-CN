@@ -392,11 +392,13 @@ unsafe fn guarded(sig: c_int, info: &siginfo_t, uc: &mut ucontext_t) -> bool {
             // (`SIGBUS`, the signalled userfaultfd), write bit set in `REG_ERR`.
             const SEGV_ACCERR: c_int = 2;
             const BUS_ADRERR: c_int = 2;
-            let write_start = pengvin_linux_guarded_write as *const () as usize;
-            let write_end = pengvin_linux_guarded_write_exit as *const () as usize;
+            let writes = [
+                pengvin_linux_guarded_write as *const () as usize..pengvin_linux_guarded_write_exit as *const () as usize,
+                pengvin_linux_guarded_swap as *const () as usize..pengvin_linux_guarded_swap_exit as *const () as usize,
+            ];
             if matches!((sig, info.si_code), (SIGSEGV, SEGV_ACCERR) | (SIGBUS, BUS_ADRERR))
                 && (err & 2) != 0
-                && (write_start..write_end).contains(&at)
+                && writes.iter().any(|write| write.contains(&at))
                 // SAFETY: `sig`, `info` and `uc` are the kernel's handler arguments, as this
                 // function's own caller promises and `offer_at` asks.
                 && unsafe { offer_at(Order::Dirty as usize, sig, info, uc) }
@@ -531,6 +533,40 @@ core::arch::global_asm!(
     ".size pengvin_linux_guarded_write_exit, . - pengvin_linux_guarded_write_exit",
 );
 
+core::arch::global_asm!(
+    ".text",
+    ".globl pengvin_linux_guarded_swap",
+    ".hidden pengvin_linux_guarded_swap",
+    ".type pengvin_linux_guarded_swap, @function",
+    "pengvin_linux_guarded_swap:",
+    "push rbx",
+    "mov r8, rdx",
+    "mov rax, qword ptr [rsi]",
+    "mov rdx, qword ptr [rsi + 8]",
+    "mov rbx, qword ptr [r8]",
+    "mov rcx, qword ptr [r8 + 8]",
+    "movdqu xmm0, xmmword ptr [r8 + 16]",
+    "lock cmpxchg16b xmmword ptr [rdi]",
+    "jne 2f",
+    "movdqa xmmword ptr [rdi + 16], xmm0",
+    "mov eax, 1",
+    "pop rbx",
+    "ret",
+    "2:",
+    "mov eax, 2",
+    "pop rbx",
+    "ret",
+    ".size pengvin_linux_guarded_swap, . - pengvin_linux_guarded_swap",
+    ".globl pengvin_linux_guarded_swap_exit",
+    ".hidden pengvin_linux_guarded_swap_exit",
+    ".type pengvin_linux_guarded_swap_exit, @function",
+    "pengvin_linux_guarded_swap_exit:",
+    "xor eax, eax",
+    "pop rbx",
+    "ret",
+    ".size pengvin_linux_guarded_swap_exit, . - pengvin_linux_guarded_swap_exit",
+);
+
 unsafe extern "C" {
     fn pengvin_linux_guarded_copy(to: *mut u8, from: *const u8, blocks: usize) -> u32;
     fn pengvin_linux_guarded_slots32(
@@ -544,6 +580,8 @@ unsafe extern "C" {
     fn pengvin_linux_guarded_zero_exit();
     fn pengvin_linux_guarded_write(to: *mut u8, from: *const u8, len: usize) -> u32;
     fn pengvin_linux_guarded_write_exit();
+    fn pengvin_linux_guarded_swap(at: *mut u8, old: *const u8, new: *const u8) -> u32;
+    fn pengvin_linux_guarded_swap_exit();
 }
 
 fn register_guarded_regions() {
@@ -584,6 +622,19 @@ fn register_guarded_regions() {
     );
     write_slot[0].store(
         pengvin_linux_guarded_write as *const () as usize,
+        Ordering::Release,
+    );
+    let swap_slot = &REGION_TABLE[3];
+    swap_slot[1].store(
+        pengvin_linux_guarded_swap_exit as *const () as usize,
+        Ordering::Release,
+    );
+    swap_slot[2].store(
+        pengvin_linux_guarded_swap_exit as *const () as usize,
+        Ordering::Release,
+    );
+    swap_slot[0].store(
+        pengvin_linux_guarded_swap as *const () as usize,
         Ordering::Release,
     );
     ASKED[Order::Guarded as usize].store(bits(&[SIGSEGV, SIGBUS]), Ordering::Release);
@@ -671,6 +722,18 @@ pub unsafe fn zero_lines(at: usize, lines: usize) -> usize {
     // memory; any fault exits cleanly via `pengvin_linux_guarded_zero_exit` returning the lines
     // already zeroed.
     unsafe { pengvin_linux_guarded_zero_lines(at as *mut u8, lines) }
+}
+
+/// # Safety
+/// As [`write`]'s, for the 32 bytes at `at`.
+pub(crate) unsafe fn swap(at: usize, old: &[u8; 32], new: &[u8; 32]) -> Option<bool> {
+    if at & 15 != 0 || install().is_err() {
+        return None;
+    }
+    match unsafe { pengvin_linux_guarded_swap(at as *mut u8, old.as_ptr(), new.as_ptr()) } {
+        0 => None,
+        swapped => Some(swapped == 1),
+    }
 }
 
 /// # Safety

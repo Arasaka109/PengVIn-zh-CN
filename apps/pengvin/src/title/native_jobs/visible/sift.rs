@@ -751,7 +751,7 @@ unsafe fn filter(context: usize, rows: &Rows, count: usize, left: &mut Left) {
         };
         let mut walls = Walls::new();
         let (mut ids, mut sides) = (0u64, 0);
-        let (mut lit, mut whole, mut sun) = (0, 0, None);
+        let (mut lit, mut whole, mut sun) = (0, 0, None::<Sun>);
         left.known = 0;
         for i in 0..views.min(VIEWS) {
             let view = read::<usize>(context + 0x10 + i * 8);
@@ -780,8 +780,8 @@ unsafe fn filter(context: usize, rows: &Rows, count: usize, left: &mut Left) {
                 left.groups[found.id as usize] = 0;
                 if found.misses(&space) {
                     whole |= 1 << found.id;
-                } else {
-                    sun = Some(found);
+                } else if let Some(other) = sun.replace(found) {
+                    left.known &= !(1 << other.id);
                 }
             }
         }
@@ -828,5 +828,56 @@ pub(super) unsafe fn closed(rows: &Rows, count: usize, bit: u64) -> bool {
             let row = _mm256_loadu_si256(rows.hidden.add(at).cast());
             _mm256_testc_si256(row, wanted) != 0
         }) && (whole..count).all(|at| rows.hidden.add(at).read() & bit != 0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_view_answered_as_empty_has_every_object_hidden() {
+        if !is_x86_feature_detected!("fma") || !is_x86_feature_detected!("avx2") {
+            return;
+        }
+        // Two sun views of one block, whose cascades reach none of its objects.
+        let mut world = vec![0u64; 0x2_8000 / 8];
+        let world_at = world.as_mut_ptr() as usize;
+        let views = [3u64, 9].map(|id| {
+            let mut view = vec![0u64; 0x800 / 8];
+            view[FLAGS / 8] = CASCADED;
+            view[VIEW_ID / 8] = id;
+            view
+        });
+        let mut context = [0u64; 0x280 / 8];
+        context[0] = world_at as u64;
+        context[2] = views[0].as_ptr() as u64;
+        context[3] = views[1].as_ptr() as u64;
+        context[0x1d0 / 8] = 2;
+        let context = context.as_ptr() as usize;
+
+        let count = 11;
+        let ones = [1.0f32; 16];
+        let ids = [0u32; 16];
+        let mut hidden = [0u64; 16];
+        // SAFETY: the columns not set here are not read by the filter.
+        let mut rows = unsafe { std::mem::zeroed::<Rows>() };
+        rows.center = [ones.as_ptr(); 3];
+        rows.extent = [ones.as_ptr(); 3];
+        rows.ids = ids.as_ptr();
+        rows.hidden = hidden.as_mut_ptr();
+        // SAFETY: made up title memory that spans every field the filter reads.
+        unsafe {
+            ((world_at + SUN_PLAIN) as *mut u8).write(1);
+            sift(context, &rows, count);
+        }
+        let empty = |id: u32| left(context, id) == Some(0);
+        let shown = |id: u32| hidden[..count].iter().any(|row| row >> id & 1 == 0);
+        assert!(
+            !(empty(3) && shown(3)),
+            "objects of the first sun view are never tested"
+        );
+        assert!(empty(9) && !shown(9));
+        assert_eq!(left(context, 3), None);
     }
 }

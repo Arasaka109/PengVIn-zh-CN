@@ -4,6 +4,7 @@ use std::time::SystemTime;
 
 use pengvin_core::config::{Choice, Entry, Shape, Source};
 use pengvin_core::diagnostics::FileFault;
+use pengvin_gui::locale::en;
 use pengvin_gui::slint::{Color, ModelRc, SharedString, VecModel};
 use pengvin_gui::{
     CheckAction, CheckItem, CheckPart, Component, LogItem, Mark, Override, Place, ProfileItem, SettingItem, SettingKind, StepItem,
@@ -28,7 +29,7 @@ use crate::run::record::{self, Last};
 use crate::settings::{self, Resolved, layout};
 use crate::setup::{self, State as Kept, Status, Step};
 
-use super::logs;
+use super::{logs, said};
 
 const PROFILE_COLOURS: [u32; 6] = [0xdc1a43, 0x7d8cff, 0x4cc38a, 0xffb02e, 0xf2413f, 0xb4abae];
 
@@ -86,7 +87,7 @@ impl Snapshot {
                 .and_then(|entry| entry.value.as_ref()?.as_str()).map(str::to_owned);
             let mut entries = entries(&resolved, values.current, &connectors);
             if !resolved.settings.display.ray_regeneration && !driver.supports_ray_regeneration(&resolved.settings, &gpus) {
-                entries.retain(|entry| entry.key != "display.ray_regeneration");
+                entries.retain(|entry| !matches!(entry.key.as_str(), "display.ray_regeneration" | "display.full_regeneration"));
             }
             let selected = resolved.settings.driver.gpu;
             let supported = driver.family == settings::Family::Radv && gpus.iter().any(|gpu| {
@@ -207,8 +208,8 @@ pub(super) fn group(entry: &Entry) -> &'static str {
 pub(super) fn neural_rendering_issue(loaded: &Loaded, supported: bool) -> Option<&'static str> {
     use crate::pengvin_menu::shared::{NeuralIssue, neural_issue};
     neural_issue(supported, loaded.neural_installed).map(|issue| match issue {
-        NeuralIssue::Gpu => "Requires an AMD Radeon RX 9000 card on RADV.",
-        NeuralIssue::Model => "Install DLSSNR-AMD in Graphics Components.",
+        NeuralIssue::Gpu => en("Requires an AMD Radeon RX 9000 card on RADV."),
+        NeuralIssue::Model => en("Install DLSSNR-AMD in Graphics Components."),
     })
 }
 
@@ -232,7 +233,7 @@ fn entries(resolved: &Resolved, mut entries: Vec<Entry>, connectors: &[pengvin_l
         shared::NEURAL_SKIN_STRUCTURE => adjustable && display.neural_automatic_mask && !display.neural_skin_linked,
         key if key.starts_with("display.neural_") => adjustable,
         "display.dlss_preset" | "display.ray_reconstruction" => display.upscaler == Upscaler::Dlss,
-        "display.ray_regeneration" => display.can_regenerate(),
+        "display.ray_regeneration" | "display.full_regeneration" => display.can_regenerate(),
         "display.full_reflections" => !resolved.settings.reconstructs_rays(),
         "display.fsr4_model" => display.upscaler == Upscaler::Fsr4,
         "display.anti_aliasing" => display.upscaler == Upscaler::Off,
@@ -257,17 +258,17 @@ fn entries(resolved: &Resolved, mut entries: Vec<Entry>, connectors: &[pengvin_l
         match entry.key.as_str() {
             "input.key_binds" => {
                 entry.help = match &resolved.settings.input.key_binds {
-                    rico::settings::KeyBinds::File(path) if settings::binding_file(path).is_err() => "File missing or invalid.",
+                    rico::settings::KeyBinds::File(path) if settings::binding_file(path).is_err() => en("File missing or invalid."),
                     _ => "",
                 };
             }
-            "audio.mute" => entry.title = "Mute audio".to_owned(),
-            "display.render_scale" => entry.help = "Custom scale for built-in TAAU (0.5 to 1.0).",
+            "audio.mute" => entry.title = en("Mute audio").to_owned(),
+            "display.render_scale" => entry.help = en("Custom scale for built-in TAAU (0.5 to 1.0)."),
             "game" => entry.help = "",
-            "run.precompile" => entry.title = "Before launch".to_owned(),
-            "display.hud_config" => entry.title = "MangoHud file".to_owned(),
+            "run.precompile" => entry.title = en("Before launch").to_owned(),
+            "display.hud_config" => entry.title = en("MangoHud file").to_owned(),
             shared::FRAME_INTERVAL => {
-                let mut options = vec![Choice::new(&Interval::Title, "Title default")];
+                let mut options = vec![Choice::new(&Interval::Title, en("Title default"))];
                 // The launcher's caps and the screen's whole-refresh ones, fastest first.
                 let mut rates: Vec<(String, f64)> = shared::RATES.iter().map(|&(label, ms)| (label.to_owned(), ms)).collect();
                 for fps in shared::screen_hz(connectors, display.monitor.as_ref().map(|m| m.as_str())).into_iter().flat_map(shared::refresh_caps) {
@@ -288,7 +289,7 @@ fn entries(resolved: &Resolved, mut entries: Vec<Entry>, connectors: &[pengvin_l
                 entry.shape = Shape::Choice { options, open: true };
             }
             shared::NEURAL_RENDERING if neural.as_ref().is_some_and(|install| !install.adjustable) => {
-                entry.help = "Update DLSSNR-AMD in Graphics Components to unlock tuning.";
+                entry.help = en("Update DLSSNR-AMD in Graphics Components to unlock tuning.");
             }
             shared::NEURAL_INTENSITY | shared::NEURAL_LOCAL_TONE | shared::NEURAL_LOCAL_STRUCTURE
             | shared::NEURAL_SKIN_STRUCTURE | shared::NEURAL_HISTORY_STRENGTH
@@ -302,8 +303,8 @@ fn entries(resolved: &Resolved, mut entries: Vec<Entry>, connectors: &[pengvin_l
                 entry.value = entry.value.as_ref().map(graphics_ui::shortest);
                 entry.shape = percent_choices(&steps, entry.value.as_ref());
                 match entry.key.as_str() {
-                    shared::PERF_HUD_ALPHA => entry.help = "Level default is 90% in Ultra, 100% otherwise.",
-                    shared::PERF_HUD_BACKGROUND => entry.help = "The figures stay as opaque as the overlay.",
+                    shared::PERF_HUD_ALPHA => entry.help = en("Level default is 90% in Ultra, 100% otherwise."),
+                    shared::PERF_HUD_BACKGROUND => entry.help = en("The figures stay as opaque as the overlay."),
                     _ => {}
                 }
             }
@@ -330,17 +331,17 @@ fn entries(resolved: &Resolved, mut entries: Vec<Entry>, connectors: &[pengvin_l
                 let selected = display.upscaler;
                 entry.value = Some(Choice::new(&selected, "").value);
                 entry.help = match selected {
-                    Upscaler::Xess if !resolved.settings.verified_xess() => "XeSS installs before launch.",
-                    Upscaler::Xess => "Intel XeSS on Vulkan.",
+                    Upscaler::Xess if !resolved.settings.verified_xess() => en("XeSS installs before launch."),
+                    Upscaler::Xess => en("Intel XeSS on Vulkan."),
                     Upscaler::Dlss if !Step::Dlss.installed(&resolved.settings) => {
                         if setup::dlss_files(&resolved.settings).native_only() {
-                            "DLSS installs before launch."
+                            en("DLSS installs before launch.")
                         } else {
-                            "Missing models install before launch. The first download can exceed 1 GB."
+                            en("Missing models install before launch. The first download can exceed 1 GB.")
                         }
                     }
-                    _ if fsr && !fsr_path.join(DLL).is_file() => "AMD FSR installs before launch.",
-                    _ => "Renders lower, then upscales. FSR 4 needs RDNA 2+. DLSS and XeSS install from Graphics Components.",
+                    _ if fsr && !fsr_path.join(DLL).is_file() => en("AMD FSR installs before launch."),
+                    _ => en("Renders lower, then upscales. FSR 4 needs RDNA 2+. DLSS and XeSS install from Graphics Components."),
                 };
             }
             "display.ray_reconstruction" => {
@@ -354,14 +355,14 @@ fn entries(resolved: &Resolved, mut entries: Vec<Entry>, connectors: &[pengvin_l
                         })
                     });
                 }
-                entry.help = "After restart, reduces ray tracing noise on GeForce RTX or RDNA 2 and newer.";
+                entry.help = en("After restart, reduces ray tracing noise on GeForce RTX or RDNA 2 and newer.");
             }
-            "display.dlss_preset" if display.ray_reconstruction.active().is_some() => entry.title = "Fallback DLSS preset".into(),
+            "display.dlss_preset" if display.ray_reconstruction.active().is_some() => entry.title = en("Fallback DLSS preset").into(),
             shared::UPSCALER_QUALITY => {
                 match display.upscaler {
-                    Upscaler::Xess => entry.title = "XeSS quality".into(),
-                    Upscaler::Dlss => entry.title = "DLSS quality".into(),
-                    Upscaler::Fsr3 | Upscaler::Fsr4 => entry.title = "FSR quality".into(),
+                    Upscaler::Xess => entry.title = en("XeSS quality").into(),
+                    Upscaler::Dlss => entry.title = en("DLSS quality").into(),
+                    Upscaler::Fsr3 | Upscaler::Fsr4 => entry.title = en("FSR quality").into(),
                     _ => {}
                 }
                 if display.upscaler == Upscaler::Title {
@@ -371,9 +372,9 @@ fn entries(resolved: &Resolved, mut entries: Vec<Entry>, connectors: &[pengvin_l
                     }
                 }
                 entry.help = match display.upscaler {
-                    Upscaler::Off => "Requires upscaling.",
-                    Upscaler::Title if display.render_scale.is_some() => "Overridden by render scale.",
-                    Upscaler::Title if !resolved.settings.title.menu => "Requires the PengVIn page in the pause menu (General).",
+                    Upscaler::Off => en("Requires upscaling."),
+                    Upscaler::Title if display.render_scale.is_some() => en("Overridden by render scale."),
+                    Upscaler::Title if !resolved.settings.title.menu => en("Requires the PengVIn page in the pause menu (General)."),
                     _ => "",
                 };
             }
@@ -389,16 +390,16 @@ fn entries(resolved: &Resolved, mut entries: Vec<Entry>, connectors: &[pengvin_l
                     FrameGeneration::ApexNr => !Step::ApexNr.installed(&resolved.settings),
                 };
                 entry.help = match display.frame_generation {
-                    _ if !fsr => "Choose FSR, DLSS or XeSS upscaling.",
-                    FrameGeneration::ApexNr if missing => "Downloads Apex NR FG Beta from Apex Compute before launch.",
-                    FrameGeneration::Xefg if missing => "Intel XeFG installs before launch.",
-                    FrameGeneration::Fsr if missing => "FSR frame generation installs before launch.",
-                    FrameGeneration::Lite | FrameGeneration::Full if missing => "DLSS Frame Generation installs before launch.",
-                    _ => "Smoother motion, slightly more latency. Lite is cheaper than Full. Needs an upscaler.",
+                    _ if !fsr => en("Choose FSR, DLSS or XeSS upscaling."),
+                    FrameGeneration::ApexNr if missing => en("Downloads Apex NR FG Beta from Apex Compute before launch."),
+                    FrameGeneration::Xefg if missing => en("Intel XeFG installs before launch."),
+                    FrameGeneration::Fsr if missing => en("FSR frame generation installs before launch."),
+                    FrameGeneration::Lite | FrameGeneration::Full if missing => en("DLSS Frame Generation installs before launch."),
+                    _ => en("Smoother motion, slightly more latency. Lite is cheaper than Full. Needs an upscaler."),
                 };
             }
             "display.frame_generation_frames" => {
-                entry.title = "Multiplier".into();
+                entry.title = en("Multiplier").into();
                 let labels = ["2×","3×","4×","5×","6×"];
                 let count = if fsr_gen { 4 } else { labels.len() };
                 if fsr_gen {
@@ -406,9 +407,9 @@ fn entries(resolved: &Resolved, mut entries: Vec<Entry>, connectors: &[pengvin_l
                 }
                 entry.shape = Shape::Choice { open:false, options: labels[..count].iter().enumerate()
                     .map(|(i,label)| Choice::new(&(i+2),*label)).collect() };
-                entry.help = if mfg && !Step::FsrMfg.installed(&resolved.settings) { "FSR Multi-Frame Generation installs before launch." }
-                    else if fsr_gen { "Includes the rendered frame. The screen shows at most its refresh rate." }
-                    else { "Includes the rendered frame. Limited by the driver and swapchain." };
+                entry.help = if mfg && !Step::FsrMfg.installed(&resolved.settings) { en("FSR Multi-Frame Generation installs before launch.") }
+                    else if fsr_gen { en("Includes the rendered frame. The screen shows at most its refresh rate.") }
+                    else { en("Includes the rendered frame. Limited by the driver and swapchain.") };
             }
             _ => {}
         }
@@ -418,7 +419,7 @@ fn entries(resolved: &Resolved, mut entries: Vec<Entry>, connectors: &[pengvin_l
 }
 
 pub fn frame_interval(raw: &str) -> Result<toml::Value, &'static str> {
-    let error = "Enter a frame rate from 1 to 1,000 FPS, or 0 for uncapped.";
+    let error = en("Enter a frame rate from 1 to 1,000 FPS, or 0 for uncapped.");
     let rate = raw.parse::<f64>().map_err(|_not_a_number| error)?;
     if rate == 0.0 {
         return Ok(toml::Value::Float(0.0));
@@ -442,14 +443,17 @@ pub fn strings(items: impl IntoIterator<Item = impl AsRef<str>>) -> ModelRc<Shar
 }
 
 pub fn imported_saves(done: &pengvin_hle::modules::ImportedSaves) -> Result<String, String> {
-    let saves = |n: usize| if n == 1 { "1 save".to_owned() } else { format!("{n} saves") };
-    let backup = done.kept.as_deref().map(|kept| format!(" Backup: {}", short(kept))).unwrap_or_default();
+    let saves = |n: usize| if n == 1 { super::said(en("1 save"), &[]) } else { super::said(en("{count} saves"), &[("count", &n.to_string())]) };
+    let backup = done.kept.as_deref().map(|kept| super::said(en(" Backup: {folder}"), &[("folder", &short(kept))])).unwrap_or_default();
     match (done.imported, done.unchanged, done.failed) {
-        (0, 0, 0) => Err("No saves in that folder.".to_owned()),
-        (0, _, 0) => Ok("These saves are already here.".to_owned()),
-        (0, _, failed) => Err(format!("Couldn’t import {}.", saves(failed))),
-        (imported, _, 0) => Ok(format!("Imported {}.{backup}", saves(imported))),
-        (imported, _, failed) => Err(format!("Imported {}. Couldn’t import {failed}.{backup}", saves(imported))),
+        (0, 0, 0) => Err(en("No saves in that folder.").to_owned()),
+        (0, _, 0) => Ok(en("These saves are already here.").to_owned()),
+        (0, _, failed) => Err(super::said(en("Couldn’t import {saves}."), &[("saves", &saves(failed))])),
+        (imported, _, 0) => Ok(super::said(en("Imported {saves}."), &[("saves", &saves(imported))]) + &backup),
+        (imported, _, failed) => Err(super::said(
+            en("Imported {saves}. Couldn’t import {count}."),
+            &[("saves", &saves(imported)), ("count", &failed.to_string())],
+        ) + &backup),
     }
 }
 
@@ -494,9 +498,9 @@ pub(super) fn plain(value: &toml::Value) -> String {
 /// The first choice of a list whose setting can be unset, and what unset means there.
 pub fn unset_choice(key: &str) -> Option<&'static str> {
     match key {
-        shared::PERF_HUD_ALPHA => Some("Level default"),
-        shared::GAMMA => Some("Title default"),
-        _ if key.starts_with("display.fov_") => Some("Title default"),
+        shared::PERF_HUD_ALPHA => Some(en("Level default")),
+        shared::GAMMA => Some(en("Title default")),
+        _ if key.starts_with("display.fov_") => Some(en("Title default")),
         _ => None,
     }
 }
@@ -504,8 +508,8 @@ pub fn unset_choice(key: &str) -> Option<&'static str> {
 fn label(entry: &Entry) -> String {
     let Some(value) = &entry.value else {
         return match entry.key.as_str() {
-            shared::OUTPUT => "Match monitor",
-            key => unset_choice(key).unwrap_or("Unset"),
+            shared::OUTPUT => en("Match monitor"),
+            key => unset_choice(key).unwrap_or(en("Unset")),
         }
         .to_owned();
     };
@@ -521,8 +525,8 @@ fn label(entry: &Entry) -> String {
         return format!("{} FPS", shared::fps(ms));
     }
     match value {
-        toml::Value::Boolean(true) => "On".into(),
-        toml::Value::Boolean(false) => "Off".into(),
+        toml::Value::Boolean(true) => en("On").into(),
+        toml::Value::Boolean(false) => en("Off").into(),
         _ => plain(value),
     }
 }
@@ -536,13 +540,41 @@ pub(super) fn bytes(count: u64) -> String {
     }
 }
 
+/// Time played as Steam words it, "12.4 hours" or "35 minutes": in English with the number apart for its `{count}`.
+pub fn played(seconds: u64) -> (&'static str, String) {
+    match seconds {
+        0..60 => (en("None yet"), String::new()),
+        60..120 => (en("1 minute"), String::new()),
+        120..3600 => (en("{count} minutes"), (seconds / 60).to_string()),
+        _ => (en("{count} hours"), format!("{:.1}", seconds as f64 / 3600.0)),
+    }
+}
+
+/// "Today", "Yesterday", or the date `date` writes; `last` and `now` are Unix times, compared as local days.
+pub fn played_last(last: i64, now: i64, date: impl Fn(i64) -> String) -> String {
+    if last == 0 {
+        return en("Never").to_owned();
+    }
+    let local_day = |at: i64| {
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        // SAFETY: localtime_r fills `tm` from a valid time.
+        unsafe { libc::localtime_r(&at, &mut tm) };
+        (at + tm.tm_gmtoff).div_euclid(86_400)
+    };
+    match local_day(now) - local_day(last) {
+        0 => en("Today").to_owned(),
+        1 => en("Yesterday").to_owned(),
+        _ => date(last),
+    }
+}
+
 pub(super) fn ago(when: SystemTime) -> String {
     let seconds = when.elapsed().map(|passed| passed.as_secs()).unwrap_or(0);
     match seconds {
-        0..=89 => "just now".to_owned(),
-        90..=5399 => format!("{} minutes ago", (seconds + 30) / 60),
-        5400..=129_599 => format!("{} hours ago", (seconds + 1800) / 3600),
-        _ => format!("{} days ago", (seconds + 43_200) / 86_400),
+        0..=89 => said(en("just now"), &[]),
+        90..=5399 => said(en("{count} minutes ago"), &[("count", &((seconds + 30) / 60).to_string())]),
+        5400..=129_599 => said(en("{count} hours ago"), &[("count", &((seconds + 1800) / 3600).to_string())]),
+        _ => said(en("{count} days ago"), &[("count", &((seconds + 43_200) / 86_400).to_string())]),
     }
 }
 
@@ -575,7 +607,7 @@ pub fn group_of<'a>(entries: &'a [Entry], key: &str) -> Option<(&'a str, bool)> 
     entries.iter().find(|entry| entry.key == key).map(|entry| (entry.group, entry.diagnostic))
 }
 
-pub const RADV_MISSING: &str = "Install Patched RADV in Graphics Components.";
+pub const RADV_MISSING: &str = en("Install Patched RADV in Graphics Components.");
 
 pub fn driver_refusal(loaded: &Loaded) -> Option<&'static str> {
     missing_driver(&loaded.resolved.settings, &loaded.driver)
@@ -587,7 +619,7 @@ pub(super) fn missing_driver(settings: &settings::Settings, driver: &Driver) -> 
     }
     Some(match driver.mesa(settings)? {
         pengvin_core::mesa::Driver::Radv => RADV_MISSING,
-        pengvin_core::mesa::Driver::Nvk => "Install Patched NVK in Graphics Components.",
+        pengvin_core::mesa::Driver::Nvk => en("Install Patched NVK in Graphics Components."),
     })
 }
 
@@ -595,6 +627,7 @@ pub fn checks(snapshot: &Snapshot) -> Vec<CheckItem> {
     let check = |title: &str, detail: String, mark: Mark, action: CheckAction| CheckItem {
         title: s(title),
         detail: s(detail),
+        detail_value: SharedString::default(),
         mark,
         action,
         parts: ModelRc::default(),
@@ -604,11 +637,12 @@ pub fn checks(snapshot: &Snapshot) -> Vec<CheckItem> {
     let loaded = match &snapshot.loaded {
         Ok(loaded) => loaded,
         Err(failure) => {
-            let detail = snapshot.repair.as_ref().map_or_else(
-                || readable(failure.message(), &home),
-                |(key, _)| format!("Invalid setting: {key}"),
-            );
-            return vec![check("config.toml", detail, Mark::Problem, CheckAction::Settings)];
+            let Some((key, _)) = &snapshot.repair else {
+                return vec![check("config.toml", readable(failure.message(), &home), Mark::Problem, CheckAction::Settings)];
+            };
+            let mut item = check("config.toml", en("Invalid setting: {key}").to_owned(), Mark::Problem, CheckAction::Settings);
+            item.detail_value = s(key);
+            return vec![item];
         }
     };
     let settings = &loaded.resolved.settings;
@@ -617,22 +651,22 @@ pub fn checks(snapshot: &Snapshot) -> Vec<CheckItem> {
         let (title, detail, action) = match problem {
             Failure::Game(_) => {
                 let detail = match &settings.game {
-                    None => "Requires game_scarlett_master.exe and shaders.rpf.".to_owned(),
+                    None => en("Requires game_scarlett_master.exe and shaders.rpf.").to_owned(),
                     Some(path) if !path.is_dir() => short(path),
                     Some(_) => readable(problem.message(), &home),
                 };
-                ("Title folder", detail, CheckAction::ChooseGame)
+                (en("Title folder"), detail, CheckAction::ChooseGame)
             }
             Failure::Config(message) if let Some(why) = message.strip_prefix("input.key_binds: ") => {
-                ("Key bindings", why.to_owned(), CheckAction::Bindings)
+                (en("Key bindings"), why.to_owned(), CheckAction::Bindings)
             }
             Failure::Driver(_) if loaded.driver.mesa(settings) == Some(pengvin_core::mesa::Driver::Nvk) => {
-                ("Vulkan driver", "Patched NVK not installed.".to_owned(), CheckAction::Setup)
+                (en("Vulkan driver"), en("Patched NVK not installed.").to_owned(), CheckAction::Setup)
             }
             Failure::Driver(_) if loaded.driver.icd.as_deref() == Some(settings.paths.radv_icd().as_path()) => {
-                ("Vulkan driver", "Patched RADV not installed.".to_owned(), CheckAction::Setup)
+                (en("Vulkan driver"), en("Patched RADV not installed.").to_owned(), CheckAction::Setup)
             }
-            Failure::Driver(_) => ("Vulkan driver", readable(problem.message(), &home), CheckAction::None),
+            Failure::Driver(_) => (en("Vulkan driver"), readable(problem.message(), &home), CheckAction::None),
             _ => ("PengVIn", readable(problem.message(), &home), CheckAction::None),
         };
         check(title, detail, Mark::Problem, action)
@@ -640,24 +674,24 @@ pub fn checks(snapshot: &Snapshot) -> Vec<CheckItem> {
     for note in loaded.plan.iter().flatten() {
         let (title, detail, action) = match note {
             Note::Graphics(Step::Mesa, _) if loaded.driver.mesa(settings) == Some(pengvin_core::mesa::Driver::Nvk) => {
-                ("Vulkan driver", "Patched NVK rebuilds before launch.", CheckAction::Setup)
+                (en("Vulkan driver"), en("Patched NVK rebuilds before launch."), CheckAction::Setup)
             }
-            Note::Graphics(Step::Mesa, _) => ("Vulkan driver", "Patched RADV rebuilds before launch.", CheckAction::Setup),
-            Note::Graphics(step, _) => (step.title(), "Installs before launch.", CheckAction::Setup),
-            Note::Hud => ("MangoHud", "Overlay not installed.", CheckAction::None),
-            Note::Memory => ("Memory limit unavailable", "Requires systemd-run.", CheckAction::None),
-            Note::Settings(message) => ("Settings", message.as_str(), CheckAction::None),
+            Note::Graphics(Step::Mesa, _) => (en("Vulkan driver"), en("Patched RADV rebuilds before launch."), CheckAction::Setup),
+            Note::Graphics(step, _) => (step.title(), en("Installs before launch."), CheckAction::Setup),
+            Note::Hud => ("MangoHud", en("Overlay not installed."), CheckAction::None),
+            Note::Memory => (en("Memory limit unavailable"), en("Requires systemd-run."), CheckAction::None),
+            Note::Settings(message) => (en("Settings"), message.as_str(), CheckAction::None),
             Note::PageTables(_) => (
                 "amdgpu.vm_update_mode",
-                "Makes the title stutter. Remove it from the kernel command line.",
+                en("Makes the title stutter. Remove it from the kernel command line."),
                 CheckAction::None,
             ),
             // Home shows resizable BAR in the card's row, read from the same bus as this note.
             Note::Rebar(_) => continue,
             Note::Files(..) => continue,
             Note::Controller(pad) => {
-                let detail = format!("{}. Run this, then reconnect the controller.", pad.off);
-                let mut item = check(&pad.name, detail, Mark::Note, CheckAction::None);
+                let mut item = check(&pad.name, en("{problem}. Run this, then reconnect the controller.").to_owned(), Mark::Note, CheckAction::None);
+                item.detail_value = s(&pad.off);
                 item.command = s(pad.command());
                 checks.push(item);
                 continue;
@@ -673,18 +707,20 @@ pub fn checks(snapshot: &Snapshot) -> Vec<CheckItem> {
             _ => None,
         });
         checks.push(match lacking {
-            Some(1) => check("Title folder", "1 file missing.".to_owned(), Mark::Note, CheckAction::None),
+            Some(1) => check(en("Title folder"), en("1 file missing.").to_owned(), Mark::Note, CheckAction::None),
             Some(lacking) => {
-                check("Title folder", format!("{lacking} files missing."), Mark::Note, CheckAction::None)
+                let mut item = check(en("Title folder"), en("{count} files missing.").to_owned(), Mark::Note, CheckAction::None);
+                item.detail_value = s(lacking.to_string());
+                item
             }
-            None => check("Title folder", short(game), Mark::Ok, CheckAction::None),
+            None => check(en("Title folder"), short(game), Mark::Ok, CheckAction::None),
         });
     }
     if !problems.iter().any(|problem| matches!(problem, Failure::Driver(_)))
         && !loaded.plan.iter().flatten().any(|note| matches!(note, Note::Graphics(Step::Mesa, _)))
     {
         let (driver, mark) = driver(loaded.driver.family);
-        checks.push(check("Vulkan driver", driver.to_owned(), mark, CheckAction::None));
+        checks.push(check(en("Vulkan driver"), driver.to_owned(), mark, CheckAction::None));
     }
     checks.extend(loaded.bus.as_ref().map(card));
     checks
@@ -694,35 +730,37 @@ pub fn checks(snapshot: &Snapshot) -> Vec<CheckItem> {
 fn driver(family: settings::Family) -> (&'static str, Mark) {
     match family {
         settings::Family::Radv => ("RADV", Mark::Ok),
-        settings::Family::Nvidia => ("NVIDIA: not playable yet, with very low frame rates and visual errors.", Mark::Note),
+        settings::Family::Nvidia => (en("NVIDIA: not playable yet, with very low frame rates and visual errors."), Mark::Note),
     }
 }
 
 /// The card's row: resizable BAR and PCIe lanes. Either one short makes it a warning that opens to the fix.
 fn card(bus: &Bus) -> CheckItem {
-    let bar = bus.rebar().map(|on| if on { "Resizable BAR on" } else { "Resizable BAR off" });
+    let bar = bus.rebar().map(|on| if on { en("Resizable BAR on") } else { en("Resizable BAR off") });
+    let narrowed = |text: &str, lanes: u32, max: u32| said(text, &[("lanes", &lanes.to_string()), ("max", &max.to_string())]);
     let lanes = match (bus.narrowed, bus.lanes) {
-        (Some((lanes, max)), _) if intended(bus) => Some(format!("PCIe x{lanes} of x{max}, split with the second card")),
-        (Some((lanes, max)), _) => Some(format!("PCIe x{lanes} of x{max}")),
+        (Some((lanes, max)), _) if intended(bus) => Some(narrowed(en("PCIe x{lanes} of x{max}, split with the second card"), lanes, max)),
+        (Some((lanes, max)), _) => Some(narrowed(en("PCIe x{lanes} of x{max}"), lanes, max)),
         (None, lanes) => lanes.map(|lanes| format!("PCIe x{lanes}")),
     };
     let mut short = Vec::new();
     if bus.rebar() == Some(false) {
         let detail = if bus.runs_out() {
-            "The title will run out of GPU memory. In the BIOS, turn on Above 4G Decoding and Re-Size BAR, and turn off CSM."
+            en("The title will run out of GPU memory. In the BIOS, turn on Above 4G Decoding and Re-Size BAR, and turn off CSM.")
         } else {
-            "The title's memory stays in system RAM. In the BIOS, turn on Above 4G Decoding and Re-Size BAR, and turn off CSM."
+            en("The title's memory stays in system RAM. In the BIOS, turn on Above 4G Decoding and Re-Size BAR, and turn off CSM.")
         };
-        short.push(CheckPart { title: s("Resizable BAR off"), detail: s(detail), mark: Mark::Note });
+        short.push(CheckPart { title: s(en("Resizable BAR off")), detail: s(detail), detail_value: SharedString::default(), mark: Mark::Note });
     }
     if bus.narrowed.is_some() && !intended(bus) && let Some(lanes) = &lanes {
-        let (_, cause, _) = card_lanes(bus);
-        let detail = if cause.is_empty() { "Use the top slot, and check the BIOS for lanes shared with M.2 drives or a second card.".to_owned() } else { cause };
-        short.push(CheckPart { title: s(lanes), detail: s(detail), mark: Mark::Note });
+        let lanes_short = card_lanes(bus);
+        let detail = if lanes_short.cause.is_empty() { en("Use the top slot, and check the BIOS for lanes shared with M.2 drives or a second card.") } else { lanes_short.cause };
+        short.push(CheckPart { title: s(lanes), detail: s(detail), detail_value: s(lanes_short.cause_value), mark: Mark::Note });
     }
     CheckItem {
-        title: s("Graphics card"),
-        detail: s(bar.map(str::to_owned).into_iter().chain(lanes).collect::<Vec<_>>().join(" · ")),
+        title: s(en("Graphics card")),
+        detail: s(bar.map(|bar| said(bar, &[])).into_iter().chain(lanes).collect::<Vec<_>>().join(" · ")),
+        detail_value: SharedString::default(),
         mark: if short.is_empty() { Mark::Ok } else { Mark::Note },
         action: if bus.narrowed.is_some() && bus.link.is_some() { CheckAction::Lanes } else { CheckAction::None },
         parts: model(short),
@@ -742,24 +780,24 @@ pub fn checks_mark(checks: &[CheckItem], ready: bool) -> Mark {
 
 pub fn headline(snapshot: &Snapshot) -> &'static str {
     let Ok(loaded) = &snapshot.loaded else {
-        return "Configuration error";
+        return en("Configuration error");
     };
     match &loaded.plan {
         // The title runs far too slowly on a card short of resizable BAR or PCIe lanes, so neither is ready.
         Ok(_) => match &loaded.bus {
-            Some(bus) if bus.rebar() == Some(false) => "Resizable BAR off",
-            Some(bus) if bus.narrowed.is_some() && !intended(bus) => "PCIe lanes reduced",
-            _ => "Ready to play",
+            Some(bus) if bus.rebar() == Some(false) => en("Resizable BAR off"),
+            Some(bus) if bus.narrowed.is_some() && !intended(bus) => en("PCIe lanes reduced"),
+            _ => en("Ready to play"),
         },
         Err(problems) if problems.iter().any(|problem| matches!(problem, Failure::Game(_))) => {
             if loaded.resolved.settings.game.as_ref().is_some_and(|path| path.is_dir()) {
-                "Title files missing"
+                en("Title files missing")
             } else {
-                "Title folder not found"
+                en("Title folder not found")
             }
         }
-        Err(problems) if problems.iter().any(|problem| matches!(problem, Failure::Driver(_))) => "Vulkan driver not found",
-        Err(_) => "Not ready",
+        Err(problems) if problems.iter().any(|problem| matches!(problem, Failure::Driver(_))) => en("Vulkan driver not found"),
+        Err(_) => en("Not ready"),
     }
 }
 
@@ -768,51 +806,89 @@ fn intended(bus: &Bus) -> bool {
     bus.link.as_ref().is_some_and(|link| matches!(link.cause, Cause::SecondCard(_)))
 }
 
-/// What PengVIn found about the card's lanes, for the notice's details: the link in one line, why it is narrow, and
-/// whether it still carries enough.
-pub fn card_lanes(bus: &Bus) -> (String, String, bool) {
-    let Some(link) = &bus.link else { return Default::default() };
-    let rated = link.rated_speed().map(|gts| format!(" · PCIe {}.0 ({gts} GT/s)", Link::generation(gts))).unwrap_or_default();
-    let bandwidth = link.bandwidth().map(|gbps| format!(" · {gbps:.1} GB/s each way")).unwrap_or_default();
-    let shown = format!("x{} of x{}{rated}{bandwidth}", link.lanes, link.card_lanes);
-    let cause = match &link.cause {
-        Cause::None => String::new(),
-        Cause::SecondCard(_) => "The slot's lanes are split with your second graphics card. That is expected with two cards in the top slots.".to_owned(),
-        Cause::Drive(_) => "The slot's lanes are split with an M.2 drive. Your motherboard's manual lists which M.2 slot shares lanes with the graphics slot; move the drive to another one, or change the M.2 lane setting in the BIOS.".to_owned(),
-        Cause::Device(_) => "The slot's lanes are split with a card in another slot. Move that card to a slot wired to the chipset, or move the graphics card to the top slot.".to_owned(),
-        Cause::Slot => match link.slot_lanes {
-            Some(slot) => format!("The slot gives the card only x{slot}. Use the top slot, or check the BIOS for a PCIe split (bifurcation) setting or an M.2 option that takes lanes from the slot."),
-            None => "The slot gives the card fewer lanes. Use the top slot, or check the BIOS for a PCIe split (bifurcation) setting.".to_owned(),
-        },
-        Cause::Trained => "The slot and the card can both use more lanes, but the link came up narrower. Reseat the card, check any riser cable, and clean the slot's contacts.".to_owned(),
-    };
-    (shown, cause, link.plenty())
+/// What PengVIn found about the card's lanes, for the notice's details.
+#[derive(Default)]
+pub struct Lanes {
+    /// The link in one line.
+    pub link: String,
+    /// Why it is narrow, in English, and the value of its placeholder when it has one.
+    pub cause: &'static str,
+    pub cause_value: String,
+    /// Whether it still carries enough.
+    pub plenty: bool,
 }
 
-/// The notice at the bottom of every page when the card is short: what is wrong, and the fix. Empty when nothing is.
-pub fn card_warning(snapshot: &Snapshot) -> (SharedString, SharedString) {
+pub fn card_lanes(bus: &Bus) -> Lanes {
+    let Some(link) = &bus.link else { return Lanes::default() };
+    let rated = link.rated_speed().map(|gts| format!(" · PCIe {}.0 ({gts} GT/s)", Link::generation(gts))).unwrap_or_default();
+    let bandwidth = link.bandwidth().map(|gbps| format!(" · {}", said(en("{rate} GB/s each way"), &[("rate", &format!("{gbps:.1}"))]))).unwrap_or_default();
+    let lanes = said(en("x{lanes} of x{max}"), &[("lanes", &link.lanes.to_string()), ("max", &link.card_lanes.to_string())]);
+    let shown = format!("{lanes}{rated}{bandwidth}");
+    let cause = match &link.cause {
+        Cause::None => "",
+        Cause::SecondCard(_) => en("The slot's lanes are split with your second graphics card. That is expected with two cards in the top slots."),
+        Cause::Drive(_) => en("The slot's lanes are split with an M.2 drive. Your motherboard's manual lists which M.2 slot shares lanes with the graphics slot; move the drive to another one, or change the M.2 lane setting in the BIOS."),
+        Cause::Device(_) => en("The slot's lanes are split with a card in another slot. Move that card to a slot wired to the chipset, or move the graphics card to the top slot."),
+        Cause::Slot if link.slot_lanes.is_some() => en("The slot gives the card only x{lanes}. Use the top slot, or check the BIOS for a PCIe split (bifurcation) setting or an M.2 option that takes lanes from the slot."),
+        Cause::Slot => en("The slot gives the card fewer lanes. Use the top slot, or check the BIOS for a PCIe split (bifurcation) setting."),
+        Cause::Trained => en("The slot and the card can both use more lanes, but the link came up narrower. Reseat the card, check any riser cable, and clean the slot's contacts."),
+    };
+    let cause_value = match (&link.cause, link.slot_lanes) {
+        (Cause::Slot, Some(slot)) => slot.to_string(),
+        _ => String::new(),
+    };
+    Lanes { link: shown, cause, cause_value, plenty: link.plenty() }
+}
+
+/// The notice at the bottom of every page when the card is short: what is wrong, in English with the lanes in its
+/// `{lanes}` and `{max}`, and the fix. Empty when nothing is.
+#[derive(Default)]
+pub struct CardNotice {
+    pub warning: &'static str,
+    pub lanes: String,
+    pub max: String,
+    pub fix: &'static str,
+}
+
+impl CardNotice {
+    /// The warning as one English sentence, which a dismissal remembers.
+    pub fn said(&self) -> String {
+        pengvin_gui::locale::fill(&pengvin_gui::locale::fill(self.warning, "lanes", &self.lanes), "max", &self.max)
+    }
+}
+
+pub fn card_warning(snapshot: &Snapshot) -> CardNotice {
     let Some(bus) = snapshot.loaded.as_ref().ok().and_then(|loaded| loaded.bus.as_ref()) else {
-        return Default::default();
+        return CardNotice::default();
     };
     card_notice(bus)
 }
 
-fn card_notice(bus: &Bus) -> (SharedString, SharedString) {
-    let rebar = "Turn on Above 4G Decoding and Re-Size BAR in the BIOS.";
+fn card_notice(bus: &Bus) -> CardNotice {
     let narrowed = bus.narrowed.filter(|_| !intended(bus));
     let plenty = bus.link.as_ref().is_some_and(Link::plenty);
-    let fix = || match bus.link.as_ref().map(|link| &link.cause) {
-        Some(Cause::Drive(_)) => "Its lanes are split with an M.2 drive.",
-        Some(Cause::Device(_)) => "Its lanes are split with a card in another slot.",
-        Some(Cause::Trained) => "Reseat the card, and check any riser cable.",
-        _ => "Use the top slot, and check the BIOS for lanes shared with M.2 drives.",
+    let cause = bus.link.as_ref().map(|link| &link.cause);
+    let fix = || match cause {
+        Some(Cause::Drive(_)) => en("Its lanes are split with an M.2 drive."),
+        Some(Cause::Device(_)) => en("Its lanes are split with a card in another slot."),
+        Some(Cause::Trained) => en("Reseat the card, and check any riser cable."),
+        _ => en("Use the top slot, and check the BIOS for lanes shared with M.2 drives."),
     };
+    // Both fixes in one message, so a translation keeps them together.
+    let both = || match cause {
+        Some(Cause::Drive(_)) => en("Turn on Above 4G Decoding and Re-Size BAR in the BIOS. Its lanes are split with an M.2 drive."),
+        Some(Cause::Device(_)) => en("Turn on Above 4G Decoding and Re-Size BAR in the BIOS. Its lanes are split with a card in another slot."),
+        Some(Cause::Trained) => en("Turn on Above 4G Decoding and Re-Size BAR in the BIOS. Reseat the card, and check any riser cable."),
+        _ => en("Turn on Above 4G Decoding and Re-Size BAR in the BIOS. Use the top slot, and check the BIOS for lanes shared with M.2 drives."),
+    };
+    let notice = |warning, fix| CardNotice { warning, fix, ..CardNotice::default() };
+    let short = |warning, (lanes, max): (u32, u32)| CardNotice { warning, lanes: lanes.to_string(), max: max.to_string(), fix: fix() };
     match (bus.rebar() == Some(false), narrowed) {
-        (true, Some(_)) => (s("Resizable BAR is off and the card is short of PCIe lanes: the title may run poorly"), s(format!("{rebar} {}", fix()))),
-        (true, None) => (s("Resizable BAR is off: the title may run poorly"), s(rebar)),
-        (false, Some((lanes, max))) if plenty => (s(format!("The card runs on PCIe x{lanes} of x{max}, which may cost some frame rate")), s(fix())),
-        (false, Some((lanes, max))) => (s(format!("The card runs on PCIe x{lanes} of x{max}: the title may run poorly")), s(fix())),
-        (false, None) => Default::default(),
+        (true, Some(_)) => notice(en("Resizable BAR is off and the card is short of PCIe lanes: the title may run poorly"), both()),
+        (true, None) => notice(en("Resizable BAR is off: the title may run poorly"), en("Turn on Above 4G Decoding and Re-Size BAR in the BIOS.")),
+        (false, Some(lanes)) if plenty => short(en("The card runs on PCIe x{lanes} of x{max}, which may cost some frame rate"), lanes),
+        (false, Some(lanes)) => short(en("The card runs on PCIe x{lanes} of x{max}: the title may run poorly"), lanes),
+        (false, None) => CardNotice::default(),
     }
 }
 
@@ -827,40 +903,47 @@ pub fn caption(snapshot: &Snapshot) -> String {
     std::iter::once(profile).chain(graphics).chain(output).collect::<Vec<_>>().join(" · ")
 }
 
+/// Home's last run, in English with the values of its placeholders apart.
 pub struct LastRun {
-    pub title: String,
-    pub detail: String,
+    /// When it started, in the title's `{time}`.
+    pub started: String,
+    /// How it ended, and the value of its placeholder when it has one.
+    pub outcome: String,
+    pub outcome_value: String,
+    /// The profile it ran on; empty for the default one.
+    pub profile: String,
     pub bad: bool,
 }
 
 pub fn last(last: &Last) -> LastRun {
+    let mut outcome_value = String::new();
     let outcome = match last.outcome {
-        _ if last.cause == Some(record::Cause::SystemMemory) => "Ended before the computer ran out of memory".to_owned(),
+        _ if last.cause == Some(record::Cause::SystemMemory) => en("Ended before the computer ran out of memory").to_owned(),
         _ if let Some(record::Cause::TitleFile { file, fault }) = &last.cause => match fault {
-            FileFault::Damaged => format!("{file} is damaged"),
-            FileFault::Unreadable => format!("Disk error reading {file}"),
+            FileFault::Damaged => super::said(en("{file} is damaged"), &[("file", file)]),
+            FileFault::Unreadable => super::said(en("Disk error reading {file}"), &[("file", file)]),
         },
-        Outcome::Exited => "Exited normally".to_owned(),
+        Outcome::Exited => en("Exited normally").to_owned(),
         Outcome::DeviceLost => match &last.cause {
-            Some(record::Cause::GpuMemoryRebarOff) => "GPU out of memory: Resizable BAR off".to_owned(),
-            Some(record::Cause::GpuMemory) => "GPU out of memory".to_owned(),
-            _ => "GPU device lost".to_owned(),
+            Some(record::Cause::GpuMemoryRebarOff) => en("GPU out of memory: Resizable BAR off").to_owned(),
+            Some(record::Cause::GpuMemory) => en("GPU out of memory").to_owned(),
+            _ => en("GPU device lost").to_owned(),
         },
-        Outcome::Killed => "Stopped".to_owned(),
-        Outcome::Interrupted => "Interrupted".to_owned(),
+        Outcome::Killed => en("Stopped").to_owned(),
+        Outcome::Interrupted => en("Interrupted").to_owned(),
         Outcome::Failed => match &last.cause {
             Some(cause @ record::Cause::Display(_)) => cause.said(),
-            _ => format!("Failed (exit {})", last.exit_code),
+            _ => {
+                outcome_value = last.exit_code.to_string();
+                en("Failed (exit {code})").to_owned()
+            }
         },
     };
-    let started: String = last.started.replace('T', " ").chars().take(16).collect();
-    let mut detail = vec![outcome];
-    if let Some(profile) = &last.profile {
-        detail.push(format!("profile {profile}"));
-    }
     LastRun {
-        title: format!("Last run {started}"),
-        detail: detail.join(" · "),
+        started: last.started.replace('T', " ").chars().take(16).collect(),
+        outcome,
+        outcome_value,
+        profile: last.profile.clone().unwrap_or_default(),
         bad: last.outcome != Outcome::Exited,
     }
 }
@@ -877,11 +960,11 @@ pub fn places(snapshot: &Snapshot) -> Vec<Place> {
     if let Ok(loaded) = &snapshot.loaded {
         let settings = &loaded.resolved.settings;
         if let Some(game) = &settings.game {
-            places.push(place("Title", "folder", game));
+            places.push(place(en("Title"), "folder", game));
         }
-        places.push(place("Saves", "save", &settings.paths.saves));
-        places.push(place("Logs", "file", &settings.paths.logs));
-        places.push(place("Shader cache", "layers", &settings.paths.cache));
+        places.push(place(en("Saves"), "save", &settings.paths.saves));
+        places.push(place(en("Logs"), "file", &settings.paths.logs));
+        places.push(place(en("Shader cache"), "layers", &settings.paths.cache));
     }
     places
 }
@@ -954,7 +1037,7 @@ pub fn rows<'a>(entries: impl IntoIterator<Item = &'a Entry>, groups: &[&str], g
     rows.into_iter()
         .map(|entry| {
             let name = section(entry).1;
-            let title = if searching && name != entry.group { format!("{} · {name}", entry.group) } else { name.to_owned() };
+            let title = if searching && name != entry.group { format!("{} · {}", said(entry.group, &[]), said(name, &[])) } else { name.to_owned() };
             (entry, title)
         })
         .collect()
@@ -1053,7 +1136,7 @@ pub fn setting(entry: &Entry, section: &str, own: &Source) -> SettingItem {
             shared::FRAME_INTERVAL => "0",
             shared::OUTPUT => "2560x1440",
             "discord.custom_icon" | "discord.custom_small_icon" => "https://...",
-            _ => "Unset",
+            _ => en("Unset"),
         }),
         choices: strings(choices),
         chosen,
@@ -1073,19 +1156,21 @@ pub fn graphics(item: &mut SettingItem, row: &graphics_ui::Row) {
     if graphics_ui::next_launch(&entry.key) {
         item.section_note = s(graphics_ui::NEXT_LAUNCH);
     }
-    let note = row.source_note();
+    // The note joins the help in Rust, so both are said here: `Locale.t` would not find the pair.
+    let say: graphics_ui::Say = &super::said;
+    let note = row.source_note_in(say);
     if !note.is_empty() {
-        item.help = s(format!("{}\n{note}", entry.help));
+        item.help = s(format!("{}\n{note}", say(&entry.help, &[])));
     }
     item.problem = s(graphics_ui::warning(&entry.key, entry.value.as_ref()).unwrap_or_default());
     if entry.shape == Shape::Text && !graphics_ui::PERCENT.contains(&entry.key.as_str()) {
         // An unset number stays empty, so its placeholder names the value it takes.
         let own = entry.value.as_ref().filter(|_| row.here);
         item.text = s(own.map(|value| graphics_ui::label(entry, value)).unwrap_or_default());
-        item.placeholder = s(row.unset_label());
+        item.placeholder = s(row.unset_label_in(say));
         return;
     }
-    let (picks, chosen) = row.options();
+    let (picks, chosen) = row.options_in(say);
     item.kind = SettingKind::Choice;
     item.chosen = chosen as i32;
     item.shown = s(&picks[chosen].label);
@@ -1117,13 +1202,13 @@ pub fn component(step: Step) -> Component {
 
 pub fn step(status: &Status) -> StepItem {
     let (state, meta) = match (status.step, &status.state) {
-        (Step::Dlssnr, Kept::Current) => (StepState::Done, "Adjust it in Graphics settings.".to_owned()),
+        (Step::Dlssnr, Kept::Current) => (StepState::Done, en("Adjust it in Graphics settings.").to_owned()),
         (_, Kept::Current) => (StepState::Done, short(&status.place)),
-        (_, Kept::Stale) => (StepState::Needed, "Update required".to_owned()),
-        (Step::Mesa, Kept::Missing) => (StepState::Needed, "Required for this profile".to_owned()),
-        (Step::Mesa, Kept::Unused) => (StepState::Skipped, "Not used by this profile".to_owned()),
-        (_, Kept::Missing) => (StepState::Needed, "Installs before launch".to_owned()),
-        (_, Kept::Unused) => (StepState::Optional, "Optional".to_owned()),
+        (_, Kept::Stale) => (StepState::Needed, en("Update required").to_owned()),
+        (Step::Mesa, Kept::Missing) => (StepState::Needed, en("Required for this profile").to_owned()),
+        (Step::Mesa, Kept::Unused) => (StepState::Skipped, en("Not used by this profile").to_owned()),
+        (_, Kept::Missing) => (StepState::Needed, en("Installs before launch").to_owned()),
+        (_, Kept::Unused) => (StepState::Optional, en("Optional").to_owned()),
     };
     StepItem {
         component: component(status.step),
@@ -1158,19 +1243,25 @@ pub fn setup_failure(step: &mut StepItem, failure: &Failure) {
                 .command
                 .as_deref()
                 .map_or_else(SharedString::default, |command| s(install::from_host(command)));
+            let packages = said(en("Missing: {packages}"), &[("packages", &missing.names)]);
             match &missing.note {
-                Some(note) => s(format!("Missing: {}\n{note}", missing.names)),
-                None => s(format!("Missing: {}", missing.names)),
+                Some(note) => s(format!("{packages}\n{}", said(note, &[]))),
+                None => s(packages),
             }
         }
         Failure::Requirement(_) if step.component == Component::Mesa => {
-            s("Couldn’t create the Python virtual environment. See the installation log.")
+            s(en("Couldn’t create the Python virtual environment. See the installation log."))
         }
         Failure::Requirement(reason) => s(reason),
-        Failure::Fetch(_) => s("Download failed"),
-        Failure::Build(_) => s("Build failed"),
-        Failure::Locked(_) => s("Installation already in progress"),
-        _ => s("Installation failed"),
+        Failure::Refused(refusal) => {
+            let values: Vec<_> = refusal.values.iter().map(|(name, value)| (*name, said(value, &[]))).collect();
+            let values: Vec<_> = values.iter().map(|(name, value)| (*name, value.as_str())).collect();
+            s(said(refusal.text, &values))
+        }
+        Failure::Fetch(_) => s(en("Download failed")),
+        Failure::Build(_) => s(en("Build failed")),
+        Failure::Locked(_) => s(en("Installation already in progress")),
+        _ => s(en("Installation failed")),
     };
 }
 
@@ -1178,13 +1269,14 @@ pub fn remove_failure(step: &mut StepItem, failure: &Failure) {
     step.state = StepState::Failed;
     step.remove_failed = true;
     step.meta = match failure {
-        Failure::Locked(_) => s("Close the title or wait for setup to finish."),
-        _ => s("Removal failed"),
+        Failure::Locked(_) => s(en("Close the title or wait for setup to finish.")),
+        _ => s(en("Removal failed")),
     };
 }
 
+/// The build this launcher runs, for the `{build}` of "Running build {build}".
 pub fn running() -> String {
-    format!("Running build {} ({})", revision::SHORT, revision::DATE)
+    format!("{} ({})", revision::SHORT, revision::DATE)
 }
 
 pub fn log_item(file: &logs::File) -> LogItem {
@@ -1198,9 +1290,9 @@ pub fn log_item(file: &logs::File) -> LogItem {
 
 pub fn live_item() -> LogItem {
     LogItem {
-        name: s("Live output"),
+        name: s(en("Live output")),
         path: s(""),
-        when: s("running"),
+        when: s(en("running")),
         live: true,
     }
 }
@@ -1208,6 +1300,37 @@ pub fn live_item() -> LogItem {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn time_played_reads_as_steam_writes_it() {
+        let cases = [
+            (0, "None yet"),
+            (59, "None yet"),
+            (60, "1 minute"),
+            (35 * 60, "35 minutes"),
+            (3600, "1.0 hours"),
+            (12 * 3600 + 1440, "12.4 hours"),
+        ];
+        for (seconds, want) in cases {
+            let (text, count) = played(seconds);
+            assert_eq!(pengvin_gui::locale::fill(text, "count", &count), want, "{seconds}s");
+        }
+    }
+
+    #[test]
+    fn the_last_play_reads_as_words_near_now() {
+        let now = 1_800_000_000;
+        let date = |_| "a date".to_owned();
+        let cases = [
+            (0, "Never"),
+            (now - 1, "Today"),
+            (now - 86_400, "Yesterday"),
+            (now - 9 * 86_400, "a date"),
+        ];
+        for (last, want) in cases {
+            assert_eq!(played_last(last, now, date), want, "last={last}");
+        }
+    }
 
     #[test]
     fn ray_tracing_and_its_parts_are_unavailable_until_what_they_need_is_set() {

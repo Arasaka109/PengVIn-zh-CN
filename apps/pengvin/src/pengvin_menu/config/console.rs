@@ -150,6 +150,8 @@ bindings! { s;
         |v| draft::set_ray_traced(2, v), s.display.ray_traced_shadows;
     SID_HDR_MODE, shared::HDR, shared::hdr_of(super::hdr_mode()) =>
         draft::set_hdr_mode, shared::hdr_mode_of(s.display.hdr);
+    SID_PHONE_WALK, shared::PHONE_WALK, super::phone_walk() =>
+        draft::set_phone_walk, s.input.phone_walk;
     SID_ADAPTIVE_TRIGGERS, shared::ADAPTIVE_TRIGGERS, super::adaptive_triggers() =>
         draft::set_adaptive_triggers, s.input.adaptive_triggers;
     SID_TRIGGER_STRENGTH, shared::TRIGGER_STRENGTH, super::trigger_strength() =>

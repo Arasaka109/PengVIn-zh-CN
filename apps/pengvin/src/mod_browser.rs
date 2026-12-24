@@ -1337,69 +1337,442 @@ fn browser_cache_dir() -> PathBuf {
     paths::cache_home().join("mod-browser")
 }
 
-/// Syncs `source` branch `mods` into `checkout` and checks out `FETCH_HEAD`.
-fn sync_source(source: SourceKind, checkout: &Path, expected_commit: &str) -> Result<String> {
-    if !expected_commit.is_empty()
-        && checkout.join(".git").exists()
-        && let Ok(head) = git_output(checkout, &["rev-parse", "HEAD"])
-        && head.trim() == expected_commit
-    {
-        return Ok(expected_commit.to_owned());
+/// Configures `origin` in `checkout` to point at `url` (required for promisor partial clones).
+fn ensure_origin_remote(checkout: &Path, url: &str) -> Result<()> {
+    match git_output(checkout, &["remote", "get-url", "origin"]) {
+        Ok(current) if current.trim() == url => Ok(()),
+        Ok(_) => git_run(checkout, &["remote", "set-url", "origin", url], false),
+        Err(_) => git_run(checkout, &["remote", "add", "origin", url], false),
     }
+}
 
-    fs::create_dir_all(checkout).with_context(|| checkout.display().to_string())?;
-    if !checkout.join(".git").exists() {
-        git_run(checkout, &["init", "-q"], false)?;
-    }
-
-    match source {
-        SourceKind::GtaHub => {
-            let url = format!("https://{}/{GTAHUB_REPOSITORY}.git", sources::GTAHUB_HOST);
-            git_run(
-                checkout,
-                &["fetch", "--depth", "1", &url, &format!("refs/heads/{GTAHUB_BRANCH}")],
-                false,
-            )
-            .context("fetching mods from GTAHub")?;
+/// Normalizes and validates `dirs` for cone sparse-checkout, deduplicating entries already
+/// covered by a parent directory in the set (e.g. `sdk/pengvin-mod` when `sdk` is included).
+fn normalize_sparse_dirs(dirs: &[String]) -> Result<Vec<String>> {
+    let mut selected: Vec<String> = Vec::new();
+    for raw in dirs {
+        let dir = raw.trim_start_matches("./").trim_matches('/');
+        if dir.is_empty() || dir == "." {
+            continue;
         }
-        SourceKind::GitHub => bail!("GitHub has no built-in catalog."),
-        SourceKind::Radicle => {
-            let delegate_ref = format!("refs/namespaces/{RADICLE_DELEGATE}/refs/heads/{MODS_BRANCH}");
-            let local_ok = local_radicle_store().is_some_and(|store| {
-                let store_str = store.to_string_lossy().into_owned();
-                git_run(checkout, &["fetch", "--depth", "1", &store_str, &delegate_ref], false)
-                    .or_else(|_| {
-                        git_run(
-                            checkout,
-                            &["fetch", "--depth", "1", &store_str, &format!("refs/heads/{MODS_BRANCH}")],
-                            false,
-                        )
-                    })
-                    .is_ok()
-            });
-            if !local_ok {
-                let seed_git = format!("{RADICLE_SEED}/{RADICLE_RID}.git");
-                git_run(checkout, &["fetch", "--depth", "1", &seed_git, &delegate_ref], false)
-                    .or_else(|_| {
-                        git_run(
-                            checkout,
-                            &["fetch", "--depth", "1", &seed_git, &format!("refs/heads/{MODS_BRANCH}")],
-                            false,
-                        )
-                    })
-                    .context("fetching mods branch from Radicle")?;
+        ensure!(
+            is_safe_relative(dir) && !dir.chars().any(|c| matches!(c, '*' | '?' | '[' | ']' | '\n' | '\r')),
+            "invalid sparse-checkout directory {dir:?}"
+        );
+        if !selected.iter().any(|existing| existing == dir) {
+            selected.push(dir.to_owned());
+        }
+    }
+    selected.sort();
+    // Drop paths already covered by an ancestor in `selected` (e.g. `sdk/pengvin-mod` under `sdk`).
+    let mut minimal: Vec<String> = Vec::with_capacity(selected.len());
+    for dir in selected {
+        if !minimal.iter().any(|parent| dir.starts_with(&format!("{parent}/"))) {
+            minimal.push(dir);
+        }
+    }
+    Ok(minimal)
+}
+
+/// Whether every normalized directory in `needed` is covered by `covered` (exact match or ancestor).
+fn dirs_covered_by(covered: &[String], needed: &[String]) -> bool {
+    needed.iter().all(|need| {
+        covered
+            .iter()
+            .any(|have| have == need || need.starts_with(&format!("{have}/")))
+    })
+}
+
+/// Validates and normalizes `dirs` into cone-mode `.git/info/sparse-checkout` rules and enables
+/// sparse checkout in `checkout` without touching the working tree yet (avoiding double-fetching
+/// blobs from an older `HEAD` before `checkout FETCH_HEAD`). Returns the minimal normalized set.
+fn write_sparse_cone(checkout: &Path, dirs: &[String]) -> Result<Vec<String>> {
+    let selected = normalize_sparse_dirs(dirs)?;
+
+    let selected_set: HashSet<&str> = selected.iter().map(String::as_str).collect();
+    let mut ancestors: Vec<String> = Vec::new();
+    for dir in &selected {
+        let parts: Vec<&str> = dir.split('/').collect();
+        for depth in 1..parts.len() {
+            let prefix = parts[..depth].join("/");
+            if !selected_set.contains(prefix.as_str()) && !ancestors.contains(&prefix) {
+                ancestors.push(prefix);
             }
         }
     }
+    ancestors.sort();
 
-    git_run(checkout, &["checkout", "--force", "--detach", "FETCH_HEAD"], false)?;
-    let head = git_output(checkout, &["rev-parse", "HEAD"])?;
-    Ok(head.trim().to_owned())
+    let mut rules = String::from("/*\n!/*/\n");
+    for prefix in &ancestors {
+        rules.push('/');
+        rules.push_str(prefix);
+        rules.push_str("/\n!/");
+        rules.push_str(prefix);
+        rules.push_str("/*/\n");
+    }
+    for dir in &selected {
+        rules.push('/');
+        rules.push_str(dir);
+        rules.push_str("/\n");
+    }
+
+    git_run(checkout, &["config", "core.sparseCheckout", "true"], false)?;
+    git_run(checkout, &["config", "core.sparseCheckoutCone", "true"], false)?;
+    let info = checkout.join(".git").join("info");
+    fs::create_dir_all(&info).with_context(|| info.display().to_string())?;
+    let sparse_file = info.join("sparse-checkout");
+    fs::write(&sparse_file, rules).with_context(|| sparse_file.display().to_string())?;
+    Ok(selected)
 }
 
-fn resolve_source_tree(root: &Path, item: &CatalogMod) -> String {
+/// Clears sparse-checkout, partial-clone configuration, and (when sparse checkout was enabled)
+/// skip-worktree index entries so a subsequent full checkout populates the whole working tree
+/// locally without contacting a prior promisor remote or needlessly resetting mtimes on a normal
+/// full sync.
+fn disable_sparse_checkout(checkout: &Path) {
+    let sparse_file = checkout.join(".git").join("info").join("sparse-checkout");
+    let was_sparse = sparse_file.exists()
+        || git_output(checkout, &["config", "--bool", "--get", "core.sparseCheckout"])
+            .is_ok_and(|out| out.trim() == "true");
+    for key in [
+        "core.sparseCheckout",
+        "core.sparseCheckoutCone",
+        "remote.origin.promisor",
+        "remote.origin.partialclonefilter",
+    ] {
+        let _ = git_run(checkout, &["config", "--unset-all", key], false);
+    }
+    let _ = fs::remove_file(&sparse_file);
+    if was_sparse {
+        let _ = git_run(checkout, &["read-tree", "--empty"], false);
+    }
+}
+
+/// Reads `[workspace].members` from `checkout/Cargo.toml` so workspace builds also check out any
+/// workspace member directories beyond `sdk`, `vise-bridge`, and the target mod.
+fn workspace_member_dirs(checkout: &Path) -> Vec<String> {
+    let Ok(text) = fs::read_to_string(checkout.join("Cargo.toml")) else {
+        return Vec::new();
+    };
+    let Ok(doc) = toml::from_str::<toml::Value>(&text) else {
+        return Vec::new();
+    };
+    let Some(members) = doc
+        .get("workspace")
+        .and_then(|ws| ws.get("members"))
+        .and_then(toml::Value::as_array)
+    else {
+        return Vec::new();
+    };
+    members
+        .iter()
+        .filter_map(toml::Value::as_str)
+        .map(|s| s.trim_start_matches("./").trim_matches('/'))
+        .filter(|s| {
+            !s.is_empty()
+                && *s != "."
+                && is_safe_relative(s)
+                && !s.chars().any(|c| matches!(c, '*' | '?' | '[' | ']'))
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Directories to include in a cone sparse-checkout for building built-in source mods at `paths`.
+/// Returns `None` when a full checkout is requested (`paths` empty or includes `.`).
+fn sparse_dirs_for_plan(paths: &[String], workspace: bool) -> Option<Vec<String>> {
+    if paths.is_empty() || paths.iter().any(|p| p.is_empty() || p == ".") {
+        return None;
+    }
+    let mut dirs = vec!["sdk".to_owned(), "vise-bridge".to_owned()];
+    if workspace {
+        dirs.push("vise".to_owned());
+    }
+    for path in paths {
+        let trimmed = path.trim_start_matches("./").trim_matches('/');
+        if !trimmed.is_empty() && !dirs.iter().any(|d| d == trimmed) {
+            dirs.push(trimmed.to_owned());
+        }
+    }
+    Some(dirs)
+}
+
+/// Syncs `refspec` from `url` into `checkout` using a blobless shallow fetch (`--filter=blob:none`)
+/// and cone sparse-checkout for `dirs`, so updating a single mod only downloads the blobs it needs.
+#[allow(clippy::too_many_arguments)]
+fn sync_sparse_from(
+    checkout: &Path,
+    url: &str,
+    refspec: &str,
+    expected_commit: &str,
+    dirs: &[String],
+    workspace: bool,
+    allow_file: bool,
+    cancel: &AtomicBool,
+) -> Result<String> {
+    if cancel.load(Ordering::Relaxed) {
+        bail!("stopped");
+    }
+    let guard_flag = if allow_file {
+        "protocol.file.allow=always"
+    } else {
+        "http.followRedirects=false"
+    };
+    let bounded_checkout = |target: &str| {
+        sources::fetch_bounded(
+            checkout,
+            &["-c", guard_flag, "checkout", "-q", "--force", "--detach", target],
+            false,
+            cancel,
+        )
+    };
+    let ensure_workspace_members = |current_dirs: &[String]| -> Result<Vec<String>> {
+        if !workspace {
+            return Ok(current_dirs.to_vec());
+        }
+        let extra: Vec<String> = workspace_member_dirs(checkout)
+            .into_iter()
+            .filter(|m| !current_dirs.iter().any(|d| d == m || m.starts_with(&format!("{d}/"))))
+            .collect();
+        if extra.is_empty() {
+            return Ok(current_dirs.to_vec());
+        }
+        let mut all = current_dirs.to_vec();
+        all.extend(extra);
+        let written = write_sparse_cone(checkout, &all)?;
+        bounded_checkout("HEAD")?;
+        Ok(written)
+    };
+
+    let attempt = || -> Result<String> {
+        let wanted = normalize_sparse_dirs(dirs)?;
+        let had_index_lock = checkout.join(".git").join("index.lock").exists();
+        if checkout.join(".git").exists() {
+            sources::clear_interrupted_git(checkout);
+            if !had_index_lock
+                && !expected_commit.is_empty()
+                && sources::is_valid_checkout(checkout)
+                && let Some(marker) = sources::read_sync_marker(checkout)
+                && marker.commit == expected_commit
+                && let Ok(head) = git_output(checkout, &["rev-parse", "HEAD"])
+                && head.trim() == expected_commit
+            {
+                let mut needed = wanted.clone();
+                if workspace {
+                    needed.extend(workspace_member_dirs(checkout));
+                    needed = normalize_sparse_dirs(&needed)?;
+                }
+                match marker.dirs {
+                    None => return Ok(expected_commit.to_owned()),
+                    Some(ref covered) if dirs_covered_by(covered, &needed) => {
+                        return Ok(expected_commit.to_owned());
+                    }
+                    Some(_) => {
+                        // Same commit, just need blobs for another mod directory in the sparse cone.
+                        sources::clear_sync_marker(checkout);
+                        ensure_origin_remote(checkout, url)?;
+                        let written = write_sparse_cone(checkout, &needed)?;
+                        bounded_checkout("HEAD")?;
+                        let final_dirs = ensure_workspace_members(&written)?;
+                        git_run(checkout, &sources::guarded(&["clean", "-q", "-ffdx"]), false)?;
+                        sources::write_sync_marker(checkout, expected_commit, Some(final_dirs))?;
+                        return Ok(expected_commit.to_owned());
+                    }
+                }
+            }
+        }
+
+        sources::prepare_checkout(checkout)?;
+        sources::clear_sync_marker(checkout);
+        ensure_origin_remote(checkout, url)?;
+        sources::fetch_bounded(
+            checkout,
+            &[
+                "-c",
+                guard_flag,
+                "fetch",
+                "--depth",
+                "1",
+                "--filter=blob:none",
+                "--no-tags",
+                "origin",
+                refspec,
+            ],
+            false,
+            cancel,
+        )?;
+        let written = write_sparse_cone(checkout, &wanted)?;
+        bounded_checkout("FETCH_HEAD")?;
+        let final_dirs = ensure_workspace_members(&written)?;
+        git_run(checkout, &sources::guarded(&["clean", "-q", "-ffdx"]), false)?;
+        let head = git_output(checkout, &["rev-parse", "HEAD"])?.trim().to_owned();
+        sources::write_sync_marker(checkout, &head, Some(final_dirs))?;
+        Ok(head)
+    };
+
+    match attempt() {
+        Ok(head) => Ok(head),
+        Err(why) if !cancel.load(Ordering::Relaxed) && sources::looks_like_local_corruption(&why) => {
+            let _ = fs::remove_dir_all(checkout);
+            attempt()
+        }
+        Err(why) => Err(why),
+    }
+}
+
+/// Syncs `source` branch `mods` into `checkout` and checks out `FETCH_HEAD`. When `sparse_dirs` is
+/// provided for GTAHub, uses a blobless partial fetch and cone sparse-checkout so only the needed
+/// mod directories are downloaded.
+fn sync_source(
+    source: SourceKind,
+    checkout: &Path,
+    expected_commit: &str,
+    sparse_dirs: Option<&[String]>,
+    workspace: bool,
+    cancel: &AtomicBool,
+) -> Result<String> {
+    if cancel.load(Ordering::Relaxed) {
+        bail!("stopped");
+    }
+    if source == SourceKind::GtaHub
+        && let Some(dirs) = sparse_dirs
+    {
+        let url = format!("https://{}/{GTAHUB_REPOSITORY}.git", sources::GTAHUB_HOST);
+        let refspec = format!("refs/heads/{GTAHUB_BRANCH}");
+        return sync_sparse_from(checkout, &url, &refspec, expected_commit, dirs, workspace, false, cancel)
+            .context("fetching mods from GTAHub");
+    }
+
+    let attempt = || -> Result<String> {
+        let had_index_lock = checkout.join(".git").join("index.lock").exists();
+        if checkout.join(".git").exists() {
+            sources::clear_interrupted_git(checkout);
+            if !had_index_lock
+                && !expected_commit.is_empty()
+                && sources::is_valid_checkout(checkout)
+                && let Some(marker) = sources::read_sync_marker(checkout)
+                && marker.commit == expected_commit
+                && marker.dirs.is_none()
+                && let Ok(head) = git_output(checkout, &["rev-parse", "HEAD"])
+                && head.trim() == expected_commit
+            {
+                return Ok(expected_commit.to_owned());
+            }
+        }
+
+        sources::prepare_checkout(checkout)?;
+        sources::clear_sync_marker(checkout);
+
+        match source {
+            SourceKind::GtaHub => {
+                let url = format!("https://{}/{GTAHUB_REPOSITORY}.git", sources::GTAHUB_HOST);
+                sources::fetch_bounded(
+                    checkout,
+                    &[
+                        "-c",
+                        "http.followRedirects=false",
+                        "fetch",
+                        "--depth",
+                        "1",
+                        "--no-tags",
+                        "--",
+                        &url,
+                        &format!("refs/heads/{GTAHUB_BRANCH}"),
+                    ],
+                    false,
+                    cancel,
+                )
+                .context("fetching mods from GTAHub")?;
+            }
+            SourceKind::GitHub => bail!("GitHub has no built-in catalog."),
+            SourceKind::Radicle => {
+                let delegate_ref = format!("refs/namespaces/{RADICLE_DELEGATE}/refs/heads/{MODS_BRANCH}");
+                let branch_ref = format!("refs/heads/{MODS_BRANCH}");
+                let local_ok = local_radicle_store().is_some_and(|store| {
+                    let store_str = store.to_string_lossy().into_owned();
+                    let fetch_local = |refspec: &str| {
+                        sources::fetch_bounded(
+                            checkout,
+                            &[
+                                "-c",
+                                "protocol.file.allow=always",
+                                "fetch",
+                                "--depth",
+                                "1",
+                                "--no-tags",
+                                "--",
+                                &store_str,
+                                refspec,
+                            ],
+                            false,
+                            cancel,
+                        )
+                    };
+                    fetch_local(&delegate_ref)
+                        .or_else(|_| {
+                            if cancel.load(Ordering::Relaxed) {
+                                bail!("stopped");
+                            }
+                            fetch_local(&branch_ref)
+                        })
+                        .is_ok()
+                });
+                if cancel.load(Ordering::Relaxed) {
+                    bail!("stopped");
+                }
+                if !local_ok {
+                    let seed_git = format!("{RADICLE_SEED}/{RADICLE_RID}.git");
+                    let fetch_seed = |refspec: &str| {
+                        sources::fetch_bounded(
+                            checkout,
+                            &[
+                                "-c",
+                                "http.followRedirects=false",
+                                "fetch",
+                                "--depth",
+                                "1",
+                                "--no-tags",
+                                "--",
+                                &seed_git,
+                                refspec,
+                            ],
+                            false,
+                            cancel,
+                        )
+                    };
+                    fetch_seed(&delegate_ref)
+                        .or_else(|_| {
+                            if cancel.load(Ordering::Relaxed) {
+                                bail!("stopped");
+                            }
+                            fetch_seed(&branch_ref)
+                        })
+                        .context("fetching mods branch from Radicle")?;
+                }
+            }
+        }
+
+        disable_sparse_checkout(checkout);
+        git_run(checkout, &sources::guarded(&["checkout", "-q", "--force", "--detach", "FETCH_HEAD"]), false)?;
+        git_run(checkout, &sources::guarded(&["clean", "-q", "-ffdx"]), false)?;
+        let head = git_output(checkout, &["rev-parse", "HEAD"])?.trim().to_owned();
+        sources::write_sync_marker(checkout, &head, None)?;
+        Ok(head)
+    };
+
+    match attempt() {
+        Ok(head) => Ok(head),
+        Err(why) if !cancel.load(Ordering::Relaxed) && sources::looks_like_local_corruption(&why) => {
+            let _ = fs::remove_dir_all(checkout);
+            attempt()
+        }
+        Err(why) => Err(why),
+    }
+}
+
+fn resolve_source_tree(repo: &Path, root: &Path, item: &CatalogMod) -> String {
     if !item.path.is_empty()
-        && let Some(tree) = sources::tree_oid(root, &item.path)
+        && let Some(tree) = sources::tree_oid(repo, root, &item.path)
     {
         return tree;
     }
@@ -2249,18 +2622,31 @@ impl BuildSource {
     }
 }
 
+/// Whether a full (non-sparse) checkout at `repo` completed cleanly at `expected_commit`.
+fn full_checkout_ready(repo: &Path, expected_commit: &str) -> bool {
+    !expected_commit.is_empty()
+        && !repo.join(".git").join("index.lock").exists()
+        && sources::is_valid_checkout(repo)
+        && sources::read_sync_marker(repo)
+            .is_some_and(|marker| marker.commit == expected_commit && marker.dirs.is_none())
+        && git_output(repo, &["rev-parse", "HEAD"]).is_ok_and(|head| head.trim() == expected_commit)
+}
+
 /// Fetches the commit a catalog entry's source `link` pins into its checkout under `cache`, unless
 /// it is checked out there already: (checkout, the mod's folder in it, commit). `github_token` says
 /// whether `gh` can authenticate a GitHub fetch. Fails when the fetch gives any other commit.
-fn sync_pinned(cache: &Path, link: &SourceLink, github_token: impl FnOnce() -> bool) -> Result<(PathBuf, PathBuf, String)> {
+fn sync_pinned(
+    cache: &Path,
+    link: &SourceLink,
+    github_token: impl FnOnce() -> bool,
+    cancel: &AtomicBool,
+) -> Result<(PathBuf, PathBuf, String)> {
     let repo = sources::pinned_dir(cache, link);
     let pinned = link.git_ref.to_ascii_lowercase();
-    let up_to_date = repo.join(".git").exists()
-        && git_output(&repo, &["rev-parse", "HEAD"]).is_ok_and(|head| head.trim() == pinned);
-    let commit = if up_to_date {
+    let commit = if full_checkout_ready(&repo, &pinned) {
         pinned.clone()
     } else {
-        sources::sync(&repo, link, github_token(), &AtomicBool::new(false))?
+        sources::sync(&repo, link, github_token(), cancel)?
     };
     ensure!(commit == pinned, "{} gave commit {commit}, not the {pinned} the catalog names.", link.label());
     let root = if link.subpath.is_empty() { repo.clone() } else { repo.join(&link.subpath) };
@@ -2277,12 +2663,14 @@ fn select_prebuilt(item: &CatalogMod, mode: InstallMode) -> Option<&PrebuiltRele
 }
 
 /// Installs `target_id` (plus missing/outdated dependencies) using third-party prebuilt releases
-/// when available and preferred, or building locally from the `mods` branch source.
+/// when available and preferred, or building locally from the `mods` branch source. Setting
+/// `cancel` stops in-flight git syncs cleanly.
 pub fn install_mod(
     snapshot: &CatalogSnapshot,
     target: &str,
     mods_root: &Path,
     mode: InstallMode,
+    cancel: &AtomicBool,
     mut on_progress: impl FnMut(String),
 ) -> Result<Vec<String>> {
     let plan = resolve_install_plan(&snapshot.catalog, target, mods_root)?;
@@ -2292,23 +2680,57 @@ pub fn install_mod(
 
     let cache = browser_cache_dir();
     let _lock = BuildLock::acquire(&cache)?;
+    if cancel.load(Ordering::Relaxed) {
+        bail!("stopped");
+    }
     let pins: Vec<&SourceLink> = snapshot.catalog.mods.iter().filter_map(|m| m.source_link.as_ref()).collect();
     sources::prune_pinned(&cache, &pins);
-    let checkout = cache.join("source");
     let target_dir = cache.join("target");
+
+    let builtin_paths: Vec<String> = plan
+        .build_order
+        .iter()
+        .filter(|item| {
+            select_prebuilt(item, mode).is_none()
+                && item.source_link.is_none()
+                && snapshot.origin_of(item).is_some_and(|o| o.link.is_none())
+        })
+        .map(|item| item.path.clone())
+        .collect();
+    let builtin_workspace = plan.build_order.iter().any(|item| {
+        select_prebuilt(item, mode).is_none()
+            && item.source_link.is_none()
+            && snapshot.origin_of(item).is_some_and(|o| o.link.is_none())
+            && item.workspace
+    });
+    let sparse_dirs = sparse_dirs_for_plan(&builtin_paths, builtin_workspace);
+    // Keep sparse partial checkouts separate from the full `source` directory so switching between
+    // sparse GTAHub and full Radicle (or rolling back to an older launcher) never shares a sparse
+    // tree with code expecting a full checkout.
+    let checkout = if snapshot.source == SourceKind::GtaHub && sparse_dirs.is_some() {
+        cache.join("source-sparse")
+    } else {
+        cache.join("source")
+    };
 
     // Each source a planned mod builds from is synced once, to its own checkout: (checkout, folder
     // its catalog paths are relative to, commit). A mod with a source link builds from its own.
     let mut synced: HashMap<BuildSource, (PathBuf, PathBuf, String)> = HashMap::new();
     let mut token: Option<bool> = None;
     for item in &plan.build_order {
+        if cancel.load(Ordering::Relaxed) {
+            bail!("stopped");
+        }
         let from = BuildSource::of(item);
         if select_prebuilt(item, mode).is_some() || synced.contains_key(&from) {
             continue;
         }
         if let Some(link) = &item.source_link {
             on_progress(format!("Syncing {}…", link.label()));
-            synced.insert(from, sync_pinned(&cache, link, || *token.get_or_insert_with(|| github_token().is_some()))?);
+            synced.insert(
+                from,
+                sync_pinned(&cache, link, || *token.get_or_insert_with(|| github_token().is_some()), cancel)?,
+            );
             continue;
         }
         let origin = snapshot
@@ -2317,19 +2739,24 @@ pub fn install_mod(
         let synced_root = match &origin.link {
             None => {
                 on_progress(format!("Syncing mods from {}…", snapshot.source.label()));
-                let commit = sync_source(snapshot.source, &checkout, &snapshot.commit)?;
+                let commit = sync_source(
+                    snapshot.source,
+                    &checkout,
+                    &snapshot.commit,
+                    sparse_dirs.as_deref(),
+                    builtin_workspace,
+                    cancel,
+                )?;
                 (checkout.clone(), checkout.clone(), commit)
             }
             Some(link) => {
                 on_progress(format!("Syncing {}…", link.label()));
                 let repo = sources::checkout_dir(&cache, link);
-                let up_to_date = repo.join(".git").exists()
-                    && git_output(&repo, &["rev-parse", "HEAD"]).is_ok_and(|head| head.trim() == origin.commit);
-                let commit = if up_to_date {
+                let commit = if full_checkout_ready(&repo, &origin.commit) {
                     origin.commit.clone()
                 } else {
                     let token = *token.get_or_insert_with(|| github_token().is_some());
-                    sources::sync(&repo, link, token, &AtomicBool::new(false))?
+                    sources::sync(&repo, link, token, cancel)?
                 };
                 let root = origin.root.clone().unwrap_or_else(|| repo.clone());
                 (repo, root, commit)
@@ -2341,6 +2768,9 @@ pub fn install_mod(
     let total = plan.build_order.len();
     let mut installed_names = Vec::with_capacity(total);
     for (idx, item) in plan.build_order.iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            bail!("stopped");
+        }
         let origin = snapshot.origin_of(item);
         let origin_key = item.origin_key.clone();
         let origin_kind = item
@@ -2385,7 +2815,7 @@ pub fn install_mod(
             let in_mods_branch = origin_key.is_empty() && item.source_link.is_none();
             let profile = if in_mods_branch { BUILD_PROFILE } else { "release" };
             let artifact = build_mod_artifact(root, &target_dir, item, profile, &log)?;
-            let source_tree = resolve_source_tree(root, item);
+            let source_tree = resolve_source_tree(repo, root, item);
             let assets = fetch_assets(item, &cache, &mut on_progress, (idx + 1, total))?;
             on_progress(format!("Installing {} ({}/{})…", item.name, idx + 1, total));
             let from = Provenance { commit, source: origin_kind, origin: &origin_key };
@@ -2411,6 +2841,7 @@ pub fn update_mod(
     snapshot: &CatalogSnapshot,
     target: &str,
     mods_root: &Path,
+    cancel: &AtomicBool,
     on_progress: impl FnMut(String),
 ) -> Result<Vec<String>> {
     let mode = match read_record(mods_root, key_id(target)).map(|record| record.method) {
@@ -2418,7 +2849,7 @@ pub fn update_mod(
         _ => InstallMode::PrebuiltPreferred,
     };
     let kept_off = kept_off(&snapshot.catalog, target, mods_root)?;
-    let names = install_mod(snapshot, target, mods_root, mode, on_progress)?;
+    let names = install_mod(snapshot, target, mods_root, mode, cancel, on_progress)?;
     for id in kept_off {
         pengvin_runtime::mods::save_enabled_override(mods_root, &id, false).with_context(|| format!("switching {id} off"))?;
     }
@@ -2439,10 +2870,11 @@ pub fn migrate_old_kerosene(
     snapshot: &CatalogSnapshot,
     target: &str,
     mods_root: &Path,
+    cancel: &AtomicBool,
     on_progress: impl FnMut(String),
 ) -> Result<Vec<String>> {
     move_off_old_kerosene(mods_root, key_id(target), || {
-        install_mod(snapshot, target, mods_root, InstallMode::PrebuiltPreferred, on_progress)
+        install_mod(snapshot, target, mods_root, InstallMode::PrebuiltPreferred, cancel, on_progress)
     })
 }
 
@@ -2534,12 +2966,10 @@ pub fn remove_mod(mods_root: &Path, id: &str) -> Result<()> {
 }
 
 fn git_output(cwd: &Path, args: &[&str]) -> Result<String> {
-    let output = Command::new("git")
-        .current_dir(cwd)
-        .args(args)
-        .stdin(Stdio::null())
-        .output()
-        .context("git")?;
+    let mut cmd = Command::new("git");
+    cmd.current_dir(cwd).args(args).stdin(Stdio::null());
+    sources::isolate_git_env(&mut cmd, cwd.parent());
+    let output = cmd.output().context("git")?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
         bail!("git {} failed: {stderr}", args.join(" "));
@@ -2550,6 +2980,7 @@ fn git_output(cwd: &Path, args: &[&str]) -> Result<String> {
 fn git_run(cwd: &Path, args: &[&str], use_gh_credential: bool) -> Result<()> {
     let mut cmd = Command::new("git");
     cmd.current_dir(cwd).env("GIT_TERMINAL_PROMPT", "0");
+    sources::isolate_git_env(&mut cmd, cwd.parent());
     if use_gh_credential {
         cmd.args(["-c", "credential.helper=!gh auth git-credential"]);
     }
@@ -3208,7 +3639,7 @@ mod tests {
                 fs::write(root.join("vise").join(mark), "").unwrap();
             }
 
-            assert!(update_mod(&snapshot, "vise", &root, |_| {}).is_err(), "{name}");
+            assert!(update_mod(&snapshot, "vise", &root, &AtomicBool::new(false), |_| {}).is_err(), "{name}");
             assert_eq!(fs::read(root.join("vise").join(&vise.library)).unwrap(), b"elf", "{name}: its library");
             assert!(!root.join("vise").join(RECORD_FILE).exists(), "{name}: no record");
         }
@@ -3504,7 +3935,11 @@ mod tests {
         let repo = sources::pinned_dir(cache.path(), &link);
         fs::create_dir_all(repo.join("map")).unwrap();
         fs::write(repo.join("map/mod.toml"), "library = 'libmap.so'\n").unwrap();
-        for args in [&["init", "-q"][..], &["add", "."], &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"]] {
+        for args in [
+            &["init", "-q"][..],
+            &["add", "."],
+            &["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "commit", "-qm", "init"],
+        ] {
             assert!(Command::new("git").current_dir(&repo).args(args).status().unwrap().success(), "git {args:?}");
         }
         let head = git_output(&repo, &["rev-parse", "HEAD"]).unwrap().trim().to_owned();
@@ -3512,9 +3947,199 @@ mod tests {
         // The checkout folder is named after the link, so the pinned link's checkout is this one.
         let pinned_repo = sources::pinned_dir(cache.path(), &link);
         fs::rename(&repo, &pinned_repo).unwrap();
+        sources::write_sync_marker(&pinned_repo, &head, None).unwrap();
 
-        let (checkout, root, commit) = sync_pinned(cache.path(), &link, || panic!("no fetch, so no token")).unwrap();
+        let (checkout, root, commit) = sync_pinned(cache.path(), &link, || panic!("no fetch, so no token"), &AtomicBool::new(false)).unwrap();
         assert_eq!((checkout.as_path(), root, commit), (pinned_repo.as_path(), pinned_repo.join("map"), head));
+    }
+
+    #[test]
+    fn sparse_sync_recovers_from_stale_locks_and_fetches_only_needed_mods() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        let checkout = tmp.path().join("checkout");
+        let run_git = |dir: &Path, args: &[&str]| {
+            assert!(
+                Command::new("git")
+                    .current_dir(dir)
+                    .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success(),
+                "git {args:?}"
+            );
+        };
+
+        fs::create_dir_all(src.join("sdk/pengvin-mod")).unwrap();
+        fs::create_dir_all(src.join("vise-bridge")).unwrap();
+        fs::create_dir_all(src.join("vise")).unwrap();
+        fs::create_dir_all(src.join("extra-ws")).unwrap();
+        fs::create_dir_all(src.join("mod-a")).unwrap();
+        fs::create_dir_all(src.join("mod-b")).unwrap();
+        fs::write(
+            src.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"sdk/pengvin-mod\", \"vise-bridge\", \"vise\", \"./extra-ws\"]\n",
+        )
+        .unwrap();
+        fs::write(src.join("sdk/pengvin-mod/lib.rs"), "sdk1").unwrap();
+        fs::write(src.join("vise-bridge/lib.rs"), "vb1").unwrap();
+        fs::write(src.join("vise/lib.rs"), "vise1").unwrap();
+        fs::write(src.join("extra-ws/lib.rs"), "ws1").unwrap();
+        fs::write(src.join("mod-a/lib.rs"), "a1").unwrap();
+        fs::write(src.join("mod-b/lib.rs"), "b1").unwrap();
+        run_git(&src, &["init", "-q"]);
+        run_git(&src, &["config", "uploadpack.allowFilter", "true"]);
+        run_git(&src, &["add", "."]);
+        run_git(&src, &["commit", "-qm", "c1"]);
+        let c1 = git_output(&src, &["rev-parse", "HEAD"]).unwrap().trim().to_owned();
+        let mod_b_blob = git_output(&src, &["rev-parse", "HEAD:mod-b/lib.rs"]).unwrap().trim().to_owned();
+        let url = format!("file://{}", src.display());
+        let cancel = AtomicBool::new(false);
+
+        // 1. Fresh sparse checkout of only mod-a pulls sdk, vise-bridge, and mod-a, not mod-b's blob.
+        let dirs_a = sparse_dirs_for_plan(&["mod-a".to_owned()], false).unwrap();
+        let got = sync_sparse_from(&checkout, &url, "HEAD", "", &dirs_a, false, true, &cancel).unwrap();
+        assert_eq!(got, c1);
+        assert_eq!(fs::read_to_string(checkout.join("mod-a/lib.rs")).unwrap(), "a1");
+        assert!(checkout.join("sdk/pengvin-mod/lib.rs").is_file());
+        assert!(!checkout.join("mod-b").exists(), "unneeded mods stay out of the sparse checkout");
+        let missing = git_output(&checkout, &["rev-list", "--objects", "--missing=print", "HEAD"]).unwrap();
+        assert!(
+            missing.lines().any(|line| line.starts_with(&format!("?{mod_b_blob}"))),
+            "partial clone must not fetch mod-b's blob: {missing}"
+        );
+
+        // 2. H1: A -> B -> A on one commit with an untracked subfolder left inside mod-a (like
+        // pandamart/build.rs writing catalog/) must still re-checkout mod-a/lib.rs and clean it.
+        fs::create_dir_all(checkout.join("mod-a/catalog")).unwrap();
+        fs::write(checkout.join("mod-a/catalog/data.txt"), "untracked").unwrap();
+        let dirs_b = sparse_dirs_for_plan(&["mod-b".to_owned()], false).unwrap();
+        let got = sync_sparse_from(&checkout, &url, "HEAD", &c1, &dirs_b, false, true, &cancel).unwrap();
+        assert_eq!(got, c1);
+        assert_eq!(fs::read_to_string(checkout.join("mod-b/lib.rs")).unwrap(), "b1");
+        // Even if an untracked dir is re-created in mod-a while mod-b is active, A must not
+        // falsely hit the fast path.
+        fs::create_dir_all(checkout.join("mod-a/catalog")).unwrap();
+        fs::write(checkout.join("mod-a/catalog/data.txt"), "untracked").unwrap();
+        let got = sync_sparse_from(&checkout, &url, "HEAD", &c1, &dirs_a, false, true, &cancel).unwrap();
+        assert_eq!(got, c1);
+        assert_eq!(fs::read_to_string(checkout.join("mod-a/lib.rs")).unwrap(), "a1");
+        assert!(!checkout.join("mod-a/catalog").exists(), "clean removes stale untracked outputs");
+
+        // 3. H2: Stale lock files + damaged tree -> a failed sync attempt (e.g. unreachable URL)
+        // removes the lock, and the subsequent retry must STILL repair the tree instead of
+        // trusting HEAD == expected_commit.
+        fs::write(checkout.join(".git/shallow.lock"), "").unwrap();
+        fs::write(checkout.join(".git/index.lock"), "").unwrap();
+        fs::create_dir_all(checkout.join(".git/refs/heads")).unwrap();
+        fs::write(checkout.join(".git/refs/heads/main.lock"), "").unwrap();
+        fs::create_dir_all(checkout.join(".git/objects/pack")).unwrap();
+        let tmp_pack = checkout.join(".git/objects/pack/tmp_pack_aborted");
+        fs::write(&tmp_pack, "").unwrap();
+        fs::remove_file(checkout.join("mod-a/lib.rs")).unwrap();
+
+        let bad_url = format!("file://{}/does-not-exist", tmp.path().display());
+        assert!(sync_sparse_from(&checkout, &bad_url, "HEAD", &c1, &dirs_a, false, true, &cancel).is_err());
+        assert!(!checkout.join(".git/index.lock").exists(), "failed attempt cleared index.lock");
+        assert!(!checkout.join(".git/shallow.lock").exists());
+        assert!(!checkout.join(".git/refs/heads/main.lock").exists());
+        assert!(!tmp_pack.exists());
+
+        let got = sync_sparse_from(&checkout, &url, "HEAD", &c1, &dirs_a, false, true, &cancel).unwrap();
+        assert_eq!(got, c1);
+        assert_eq!(
+            fs::read_to_string(checkout.join("mod-a/lib.rs")).unwrap(),
+            "a1",
+            "retry after failed sync must still repair the worktree because the sync marker was cleared"
+        );
+
+        // 4. New commit c2 with a workspace mod also checks out workspace members listed in
+        // Cargo.toml (including `./extra-ws`).
+        fs::write(src.join("vise/lib.rs"), "vise2").unwrap();
+        fs::write(src.join("extra-ws/lib.rs"), "ws2").unwrap();
+        run_git(&src, &["commit", "-qam", "c2"]);
+        let c2 = git_output(&src, &["rev-parse", "HEAD"]).unwrap().trim().to_owned();
+
+        let dirs_ws = sparse_dirs_for_plan(&["vise".to_owned()], true).unwrap();
+        let got = sync_sparse_from(&checkout, &url, "HEAD", &c2, &dirs_ws, true, true, &cancel).unwrap();
+        assert_eq!(got, c2);
+        assert_eq!(fs::read_to_string(checkout.join("vise/lib.rs")).unwrap(), "vise2");
+        assert_eq!(fs::read_to_string(checkout.join("extra-ws/lib.rs")).unwrap(), "ws2");
+        assert!(!checkout.join("mod-b").exists());
+
+        // 5. M3: Corrupt `.git/index` and `.git/shallow` recover automatically instead of failing every retry.
+        fs::write(checkout.join(".git/index"), b"not-a-valid-git-index").unwrap();
+        let got = sync_sparse_from(&checkout, &url, "HEAD", &c2, &dirs_a, false, true, &cancel).unwrap();
+        assert_eq!(got, c2);
+        assert_eq!(fs::read_to_string(checkout.join("mod-a/lib.rs")).unwrap(), "a1");
+
+        fs::write(checkout.join(".git/shallow"), b"not-a-valid-sha\n").unwrap();
+        let got = sync_sparse_from(&checkout, &url, "HEAD", "", &dirs_a, false, true, &cancel).unwrap();
+        assert_eq!(got, c2);
+        assert_eq!(fs::read_to_string(checkout.join("mod-a/lib.rs")).unwrap(), "a1");
+
+        // 6. M2: Disabling sparse checkout clears skip-worktree bits so a full checkout restores all folders.
+        run_git(&checkout, &["-c", "protocol.file.allow=always", "fetch", "-q", "--depth", "1", &url, "HEAD"]);
+        disable_sparse_checkout(&checkout);
+        git_run(&checkout, &sources::guarded(&["checkout", "-q", "--force", "--detach", "FETCH_HEAD"]), false).unwrap();
+        assert!(checkout.join("mod-a/lib.rs").is_file());
+        assert!(checkout.join("mod-b/lib.rs").is_file());
+    }
+
+    #[test]
+    fn invalid_dot_git_inside_parent_repo_never_touches_parent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let parent = tmp.path().join("home");
+        let src = tmp.path().join("src");
+        let checkout = parent.join("cache/source-sparse");
+        let run_git = |dir: &Path, args: &[&str]| {
+            assert!(
+                Command::new("git")
+                    .current_dir(dir)
+                    .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success(),
+                "git {args:?}"
+            );
+        };
+
+        // Parent repository (simulating `$HOME/.git` dotfiles) with a dirty tracked file.
+        fs::create_dir_all(&parent).unwrap();
+        fs::write(parent.join("dotfiles.txt"), "original").unwrap();
+        run_git(&parent, &["init", "-q"]);
+        run_git(&parent, &["remote", "add", "origin", "https://example.invalid/dotfiles.git"]);
+        run_git(&parent, &["add", "dotfiles.txt"]);
+        run_git(&parent, &["commit", "-qm", "dotfiles"]);
+        let parent_head = git_output(&parent, &["rev-parse", "HEAD"]).unwrap().trim().to_owned();
+        fs::write(parent.join("dotfiles.txt"), "uncommitted-user-edit").unwrap();
+
+        // Source repo to sync from.
+        fs::create_dir_all(src.join("mod-a")).unwrap();
+        fs::write(src.join("mod-a/lib.rs"), "a1").unwrap();
+        run_git(&src, &["init", "-q"]);
+        run_git(&src, &["config", "uploadpack.allowFilter", "true"]);
+        run_git(&src, &["add", "."]);
+        run_git(&src, &["commit", "-qm", "c1"]);
+        let src_head = git_output(&src, &["rev-parse", "HEAD"]).unwrap().trim().to_owned();
+
+        // Half-initialized empty `.git` inside `checkout` beneath the parent repo.
+        fs::create_dir_all(checkout.join(".git")).unwrap();
+        let dirs = sparse_dirs_for_plan(&["mod-a".to_owned()], false).unwrap();
+        let url = format!("file://{}", src.display());
+        let got = sync_sparse_from(&checkout, &url, "HEAD", "", &dirs, false, true, &AtomicBool::new(false)).unwrap();
+        assert_eq!(got, src_head);
+        assert_eq!(fs::read_to_string(checkout.join("mod-a/lib.rs")).unwrap(), "a1");
+
+        // Parent repository must be completely untouched.
+        assert_eq!(git_output(&parent, &["rev-parse", "HEAD"]).unwrap().trim(), parent_head);
+        assert_eq!(
+            git_output(&parent, &["remote", "get-url", "origin"]).unwrap().trim(),
+            "https://example.invalid/dotfiles.git"
+        );
+        assert_eq!(fs::read_to_string(parent.join("dotfiles.txt")).unwrap(), "uncommitted-user-edit");
     }
 
     #[test]
@@ -3526,7 +4151,7 @@ mod tests {
         ))
         .unwrap();
         let cache = tempfile::tempdir().unwrap();
-        let (_, root, fetched) = sync_pinned(cache.path(), &link, || false).unwrap();
+        let (_, root, fetched) = sync_pinned(cache.path(), &link, || false, &AtomicBool::new(false)).unwrap();
         assert_eq!(fetched, commit);
         assert!(root.join("mod.toml").is_file() && root.join("Cargo.toml").is_file());
     }
@@ -3538,7 +4163,20 @@ mod tests {
         assert_eq!(snapshot.commit.len(), 40);
         assert!(snapshot.catalog.mods.iter().any(|m| m.has_source() && !m.source_tree.is_empty()));
         let checkout = tempfile::tempdir().unwrap();
-        assert_eq!(sync_source(SourceKind::GtaHub, checkout.path(), "").unwrap(), snapshot.commit);
+        let dirs = sparse_dirs_for_plan(&["variable-weather".to_owned()], false);
+        assert_eq!(
+            sync_source(
+                SourceKind::GtaHub,
+                checkout.path(),
+                "",
+                dirs.as_deref(),
+                false,
+                &AtomicBool::new(false),
+            )
+            .unwrap(),
+            snapshot.commit
+        );
         assert!(checkout.path().join(CATALOG_FILE).is_file());
+        assert!(checkout.path().join("variable-weather/Cargo.toml").is_file());
     }
 }

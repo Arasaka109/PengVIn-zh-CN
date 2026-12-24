@@ -10,6 +10,8 @@ use crate::hooks::{CallSite, Function, Mips};
 use pengvin_core::gpu::streamed::{self, Content, Kind, Loaded, MipStream, Note, Plain, Range, Reader};
 use pengvin_loader::replace::{Call, Entry as Replacement, ReplaceError};
 
+mod ahead;
+mod hold;
 mod loaded;
 mod lod_scale;
 mod pace;
@@ -30,6 +32,8 @@ pub(crate) struct State {
     texinfo_drop: Mutex<HashMap<usize, u8>>,
     texinfo_drop_len: AtomicUsize,
     pace: pace::Pace,
+    hold: Mutex<hold::Hold>,
+    ahead: Mutex<ahead::Ahead>,
 }
 
 impl Default for State {
@@ -46,6 +50,8 @@ impl Default for State {
             texinfo_drop: Mutex::default(),
             texinfo_drop_len: AtomicUsize::new(0),
             pace: pace::Pace::default(),
+            hold: Mutex::default(),
+            ahead: Mutex::default(),
         }
     }
 }
@@ -68,6 +74,10 @@ thread_local! {
 
 pub fn reading_levels() -> bool {
     READING.get()
+}
+
+pub fn travelling() -> bool {
+    AT.get().is_some_and(|t| locked(&t.state.ahead).travelling())
 }
 
 /// The top levels every streamed texture goes without: 0 full detail, 1 half its size, 2 a quarter.
@@ -685,6 +695,8 @@ fn group_of(base: usize, m: &Mips) -> Group {
     let calls = readers::calls(m)
         .into_iter()
         .chain(pace::calls(m))
+        .chain(hold::calls(m))
+        .chain(ahead::calls(m))
         .map(|(name, site, with)| Call {
             name,
             at: base + site.rva,

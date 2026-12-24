@@ -298,6 +298,7 @@ pub struct Recording {
     pub facts: HashMap<String, facts::FactDef>,
     gpu_stamps: bool,
     card: OnceLock<card::Card>,
+    asked: OnceLock<(u64, u64)>,
     pub ended: u64,
     symbols: OnceLock<Symbols>,
     sampled: OnceLock<Sampled>,
@@ -425,6 +426,7 @@ impl Recording {
             facts,
             gpu_stamps,
             card: OnceLock::new(),
+            asked: OnceLock::new(),
             ended,
             symbols: OnceLock::new(),
             sampled: OnceLock::new(),
@@ -557,6 +559,14 @@ impl Recording {
         self.names.get(&(NAME_PROGRAM, hash)).map(String::as_str)
     }
 
+    pub fn only(&self, from: u64, to: u64) {
+        let _ = self.asked.set((from, to));
+    }
+
+    pub(crate) fn asked(&self) -> (u64, u64) {
+        self.asked.get().copied().unwrap_or((0, u64::MAX))
+    }
+
     pub fn card(&self) -> &card::Card {
         self.card.get_or_init(|| card::Card::read(self))
     }
@@ -565,7 +575,8 @@ impl Recording {
         let Some(sites) = self.sites.iter().position(|site| site.name == name) else {
             return 0;
         };
-        let Some(rows) = self.table("counters", 0, u64::MAX) else {
+        let (from, to) = self.asked();
+        let Some(rows) = self.table("counters", from, to) else {
             return 0;
         };
         let def = &self.facts["counters"];

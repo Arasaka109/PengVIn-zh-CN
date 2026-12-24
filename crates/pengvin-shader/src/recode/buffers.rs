@@ -127,9 +127,9 @@ impl State {
                 (x, y) => x.or(y),
             };
         }
-        for (r, bits) in self.bits.iter().enumerate() {
-            if bits.is_some_and(|bits| bits.value().is_none()) {
-                self.moved.cut(r as u16);
+        for r in self.moved.members() {
+            if self.bits[usize::from(r)].is_some_and(|bits| bits.value().is_none()) {
+                self.moved.cut(r);
             }
         }
         for (a, b) in self.low.iter_mut().zip(&other.low) {
@@ -732,17 +732,16 @@ impl Pass<'_> {
 }
 
 fn settle_exit(out: &mut State, next: &[(&Set, &State)]) -> (Vec<u16>, Vec<u16>) {
-    let mut unmark = vec![];
-    let mut restore = vec![];
-    for r in 0..128 {
-        let lost = |own: &Set, want: fn(&State) -> &Set| own.has(r) && next.iter().any(|(live, state)| live.has(r) && !want(state).has(r));
-        if lost(&out.marked, |s| &s.marked) {
-            unmark.push(r);
+    let lost = |own: Set, want: fn(&State) -> &Set| {
+        let mut all = Set::default();
+        for (live, state) in next {
+            all.join(&live.without(want(state)));
         }
-        if lost(&out.moved, |s| &s.moved) {
-            restore.push(r);
-        }
-    }
+        all.meet(&own);
+        all.members().take_while(|&r| r < 128).collect::<Vec<_>>()
+    };
+    let unmark = lost(out.marked, |s| &s.marked);
+    let restore = lost(out.moved, |s| &s.moved);
     for &r in &unmark {
         out.marked.cut(r);
     }
@@ -790,33 +789,49 @@ pub(crate) fn settle(program: &mut Program<'_>) -> Result<(), Refused> {
     };
     let mut again = true;
     let mut known = vec![false; count];
+    let mut ran = vec![State::unseen(); count];
+    let mut enters = vec![true; count];
+    let mut leaves = vec![true; count];
     while again {
         again = false;
         for b in (0..count).filter(|&b| reached[b]) {
-            let mut state = if b == 0 { start.clone() } else { State::unseen() };
-            for &p in preceding[b].iter().filter(|&&p| known[p]) {
-                let mut from = exit[p].clone();
-                if let Some(origins) = &mut from.origins {
-                    origins.keep(&lives[b]);
-                    if idle(&program.blocks, p, b) {
-                        origins.stop();
-                    }
-                }
-                state.join(&from);
-            }
-            if b != 0 && !preceding[b].iter().any(|&p| known[p]) {
+            let (entered, left) = (std::mem::take(&mut enters[b]), std::mem::take(&mut leaves[b]));
+            if !entered && !(left && known[b]) {
                 continue;
             }
-            // What the vector registers hold is only ever added to, so that this ends.
-            state.join_origins(&entry[b]);
-            entry[b] = state.clone();
-            run(b, &program.blocks[b].insts, &mut state, false)?;
+            if entered {
+                let mut state = if b == 0 { start.clone() } else { State::unseen() };
+                for &p in preceding[b].iter().filter(|&&p| known[p]) {
+                    let mut from = exit[p].clone();
+                    if let Some(origins) = &mut from.origins {
+                        origins.keep(&lives[b]);
+                        if idle(&program.blocks, p, b) {
+                            origins.stop();
+                        }
+                    }
+                    state.join(&from);
+                }
+                if b != 0 && !preceding[b].iter().any(|&p| known[p]) {
+                    continue;
+                }
+                // What the vector registers hold is only ever added to, so that this ends.
+                state.join_origins(&entry[b]);
+                if !known[b] || state != entry[b] {
+                    entry[b] = state.clone();
+                    run(b, &program.blocks[b].insts, &mut state, false)?;
+                    ran[b] = state;
+                    again = true;
+                    preceding[b].iter().for_each(|&p| leaves[p] = true);
+                }
+            }
+            let mut state = ran[b].clone();
             let next: Vec<_> = program.blocks[b].next.iter().map(|&n| (&lives[n], &entry[n])).collect();
             settle_exit(&mut state, &next);
             if !known[b] || state != exit[b] {
                 known[b] = true;
                 exit[b] = state;
                 again = true;
+                program.blocks[b].next.iter().for_each(|&n| enters[n] = true);
             }
         }
     }

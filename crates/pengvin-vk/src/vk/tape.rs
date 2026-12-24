@@ -10,6 +10,29 @@ use smallvec::SmallVec;
 
 use super::ffi::*;
 
+#[inline(always)]
+fn run_of<'a, T>(op: *const Head) -> &'a T {
+    unsafe { &(*op.cast::<Op<T>>()).run }
+}
+
+macro_rules! args {
+    ($op:expr, $name:ident) => {
+        run_of::<$name::Args>($op)
+    };
+}
+
+unsafe fn slice<'a, T>(at: *const T, count: usize) -> &'a [T] {
+    if count == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(at, count) }
+    }
+}
+
+pub(crate) mod order;
+pub mod twin;
+pub mod warm;
+
 const MARK: usize = 0xf17a;
 const MARK_AT: u32 = 48;
 const CHUNK: usize = 32 << 10;
@@ -56,6 +79,7 @@ unsafe impl Send for Chunk {}
 struct Head {
     play: unsafe fn(*const Head, VkCommandBuffer),
     next: *const Head,
+    kind: Kind,
 }
 
 #[repr(C)]
@@ -71,6 +95,8 @@ struct Ink {
     last: *mut Head,
     tag: *mut u32,
     ops: u32,
+    works: u32,
+    plans: [Option<&'static warm::Plan>; 2],
     chunks: SmallVec<[Chunk; 4]>,
     large: Vec<(NonNull<u8>, Layout)>,
 }
@@ -138,6 +164,8 @@ impl Ink {
             last: null_mut(),
             tag: null_mut(),
             ops: 0,
+            works: 0,
+            plans: [None; 2],
             chunks: SmallVec::new(),
             large: Vec::new(),
         }
@@ -172,14 +200,20 @@ impl Ink {
     }
 
     #[inline(always)]
-    fn push<F: Fn(VkCommandBuffer) + Copy>(&mut self, run: F) -> *mut Op<F> {
+    fn push<F: Fn(VkCommandBuffer) + Copy>(&mut self, run: F) {
+        self.lay(Kind::other, play::<F>, run);
+    }
+
+    #[inline(always)]
+    fn lay<F: Copy>(&mut self, kind: Kind, play: unsafe fn(*const Head, VkCommandBuffer), run: F) {
         const { assert!(align_of::<Op<F>>() <= 8) };
         let op = self.room(size_of::<Op<F>>()).cast::<Op<F>>();
         unsafe {
             op.write(Op {
                 head: Head {
-                    play: play::<F>,
+                    play,
                     next: null(),
+                    kind,
                 },
                 run,
             })
@@ -193,7 +227,7 @@ impl Ink {
         self.last = head;
         self.tag = null_mut();
         self.ops += 1;
-        op
+        self.works += u32::from(matches!(kind, Kind::dispatch | Kind::dispatch_indirect));
     }
 
     #[inline(always)]
@@ -226,6 +260,11 @@ impl Ink {
     }
 
     unsafe fn play(&mut self, cmd: VkCommandBuffer) {
+        if order::wanted() {
+            unsafe { order::play(self.first, self.works, cmd) };
+            self.clear();
+            return;
+        }
         let mut op = self.first;
         while let Some(head) = unsafe { op.as_ref() } {
             #[cfg(target_arch = "x86_64")]
@@ -241,8 +280,8 @@ impl Ink {
     }
 
     fn clear(&mut self) {
-        (self.at, self.end, self.first, self.last, self.tag, self.ops) =
-            (0, 0, null(), null_mut(), null_mut(), 0);
+        (self.at, self.end, self.first, self.last, self.tag) = (0, 0, null(), null_mut(), null_mut());
+        (self.ops, self.works, self.plans) = (0, 0, [None; 2]);
         for (at, layout) in self.large.drain(..) {
             unsafe { std::alloc::dealloc(at.as_ptr(), layout) };
         }
@@ -433,6 +472,20 @@ macro_rules! commands {
         (|| -> Option<_> { unsafe { $keep } })()
     }};
     ($($name:literal $wrap:ident($($arg:ident: $ty:ty),*) $(|$ink:ident| $keep:block)?;)+) => {
+        #[allow(non_camel_case_types)]
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        #[repr(u32)]
+        enum Kind {
+            other,
+            begin,
+            end,
+            tag,
+            plan,
+            rows,
+            targets,
+            $($wrap,)+
+        }
+
         $(mod $wrap {
             use super::*;
 
@@ -440,9 +493,19 @@ macro_rules! commands {
 
             pub static REAL: AtomicUsize = AtomicUsize::new(0);
 
+            #[derive(Clone, Copy)]
+            pub struct Args {
+                $(pub $arg: $ty,)*
+            }
+
             #[inline(always)]
-            fn real() -> Call {
+            pub fn real() -> Call {
                 unsafe { std::mem::transmute::<usize, Call>(REAL.load(Ordering::Relaxed)) }
+            }
+
+            unsafe fn play(op: *const Head, cmd: VkCommandBuffer) {
+                let Args { $($arg,)* } = unsafe { (*op.cast::<Op<Args>>()).run };
+                unsafe { real()(cmd $(, $arg)*) };
             }
 
             #[allow(unused_unsafe, clippy::too_many_arguments, clippy::redundant_closure_call)]
@@ -452,7 +515,7 @@ macro_rules! commands {
                     On::Tape(tape) => tape,
                 };
                 if let Some(($($arg,)*)) = commands!(@kept tape ($($arg)*) $(|$ink| $keep)?) {
-                    tape.ink().push(move |cmd| unsafe { real()(cmd $(, $arg)*) });
+                    tape.ink().lay(Kind::$wrap, play, Args { $($arg,)* });
                 } else {
                     pengvin_probe::count!("vk: tape: a command it cannot hold", 1);
                     unsafe { real()(tape.flush() $(, $arg)*) };
@@ -591,6 +654,9 @@ commands! {
     c"vkCmdSetRasterizationSamplesEXT" set_samples(value: u32);
     c"vkCmdSetRasterizerDiscardEnable" set_discard(value: u32);
     c"vkCmdSetConservativeRasterizationModeEXT" set_conservative(value: u32);
+    c"vkCmdSetFragmentShadingRateKHR" set_fragment_shading_rate(size: *const VkExtent2D, combiner_ops: *const [u32; 2]) |ink| {
+        Some((ink.copy(size, 1), ink.copy(combiner_ops, 1)))
+    };
     c"vkCmdSetLineWidth" set_line_width(value: f32);
     c"vkCmdSetQuadMaskPENGVIN" set_quad_mask(mask: u64);
 
@@ -699,6 +765,11 @@ unsafe fn entry<F: Copy>(at: &AtomicUsize) -> F {
     unsafe { std::mem::transmute_copy(&at.load(Ordering::Relaxed)) }
 }
 
+#[inline(always)]
+fn laid_as<F: Fn(VkCommandBuffer) + Copy>(tape: &Tape, kind: Kind, run: F) {
+    tape.ink().lay(kind, play::<F>, run);
+}
+
 unsafe extern "system" fn begin(
     cmd: VkCommandBuffer,
     info: *const VkCommandBufferBeginInfo,
@@ -713,8 +784,7 @@ unsafe extern "system" fn begin(
         return unsafe { real()(tape.flush(), info) };
     }
     let kept = tape.ink().put(kept);
-    tape.ink()
-        .push(move |cmd| tape.fail(unsafe { real()(cmd, kept) }));
+    laid_as(tape, Kind::begin, move |cmd| tape.fail(unsafe { real()(cmd, kept) }));
     VK_SUCCESS
 }
 
@@ -723,8 +793,7 @@ unsafe extern "system" fn end(cmd: VkCommandBuffer) -> VkResult {
     match on(cmd) {
         On::Driver(cmd) => unsafe { real()(cmd) },
         On::Tape(tape) => {
-            tape.ink()
-                .push(move |cmd| tape.fail(unsafe { real()(cmd) }));
+            laid_as(tape, Kind::end, move |cmd| tape.fail(unsafe { real()(cmd) }));
             tape.close();
             VK_SUCCESS
         }
@@ -886,14 +955,23 @@ pub(crate) fn run<F: Fn(VkCommandBuffer) + Copy>(cmd: VkCommandBuffer, run: F) {
     }
 }
 
+type SetTag = unsafe extern "system" fn(VkCommandBuffer, u32);
+
+#[derive(Clone, Copy)]
+struct Tag {
+    set: SetTag,
+    call: *const u32,
+}
+
+impl Tag {
+    unsafe fn play(op: *const Head, cmd: VkCommandBuffer) {
+        let Tag { set, call } = unsafe { (*op.cast::<Op<Tag>>()).run };
+        unsafe { set(cmd, *call) };
+    }
+}
+
 #[inline(always)]
-pub(crate) fn tag(
-    cmd: VkCommandBuffer,
-    set: unsafe extern "system" fn(VkCommandBuffer, u32),
-    call: u32,
-) {
-    #[derive(Clone, Copy)]
-    struct Tag(*const u32);
+pub(crate) fn tag(cmd: VkCommandBuffer, set: SetTag, call: u32) {
     let tape = match on(cmd) {
         On::Driver(cmd) => return unsafe { set(cmd, call) },
         On::Tape(tape) => tape,
@@ -905,11 +983,7 @@ pub(crate) fn tag(
     }
     let at = ink.room(size_of::<u32>()).cast::<u32>();
     unsafe { at.write(call) };
-    let tag = Tag(at);
-    ink.push(move |cmd| {
-        let Tag(at) = tag;
-        unsafe { set(cmd, *at) }
-    });
+    ink.lay(Kind::tag, Tag::play, Tag { set, call: at });
     ink.tag = at;
 }
 

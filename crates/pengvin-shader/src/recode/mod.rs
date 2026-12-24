@@ -1,3 +1,4 @@
+mod ahead;
 pub(crate) mod buffers;
 pub(crate) mod entry;
 pub(crate) mod exports;
@@ -20,7 +21,9 @@ use smallvec::SmallVec;
 use crate::gfx10::{self, Encoding};
 use crate::spirv::{CompiledShader, HostGfx, RayNodes, ShaderOptions, ShaderStage};
 
-pub use module::{HAS_BARRIER, MAGIC, VERSION, is_module};
+pub use entry::rows::free_parameter;
+pub use entry::table;
+pub use module::{HAS_BARRIER, MAGIC, VERSION, halves, is_module};
 
 pub(crate) const SCC: u16 = 253;
 pub(crate) const EXEC: u16 = 126;
@@ -380,6 +383,7 @@ pub(crate) struct Program<'a> {
     pub card: Card,
     pub options: &'a ShaderOptions,
     pub lds_bytes: u32,
+    pub shares: u32,
     pub code: &'a [u8],
     pub blocks: Vec<Block>,
     pub inputs: Vec<Input>,
@@ -392,12 +396,14 @@ pub(crate) struct Program<'a> {
     pub color_mask: u32,
     pub depth: u32,
     pub depth_control: u32,
+    pub row: Option<entry::rows::Row>,
     pub positions: u32,
     pub clip: u32,
     pub early: live::Set,
     pub lanes_kept: u8,
     pub kept_away: u16,
     pub code_data: bool,
+    pub stores: bool,
     pub notes: BTreeMap<&'static str, usize>,
 }
 
@@ -523,6 +529,10 @@ fn plain(options: &ShaderOptions) -> Result<Card, Refused> {
 }
 
 pub(crate) fn build<'a>(code: &'a [u8], options: &'a ShaderOptions) -> Result<Program<'a>, Refused> {
+    build_with(code, options, true)
+}
+
+fn build_with<'a>(code: &'a [u8], options: &'a ShaderOptions, early: bool) -> Result<Program<'a>, Refused> {
     let card = plain(options)?;
     let decoded = gfx10::decode(code)?;
     if options.target.ray_nodes != RayNodes::Native
@@ -531,11 +541,10 @@ pub(crate) fn build<'a>(code: &'a [u8], options: &'a ShaderOptions) -> Result<Pr
         return Err(Refused::Stage("the title's ray walk is replaced by the card's"));
     }
     let mut program = flow::arrange(card, code, options, &decoded)?;
+    program.stores = decoded.iter().any(crate::spirv::writes_memory);
     // Nor does a zero register say that the program stores: the depth test would then drop the pixels that must still
     // run for their stores.
-    let stores = options.stage == ShaderStage::Pixel
-        && options.db_shader_control == 0
-        && decoded.iter().any(crate::spirv::writes_memory);
+    let stores = options.stage == ShaderStage::Pixel && options.db_shader_control == 0 && program.stores;
     fresh::mark(&mut program, &decoded);
     drop(decoded);
     scalars::unswap(&mut program);
@@ -552,6 +561,9 @@ pub(crate) fn build<'a>(code: &'a [u8], options: &'a ShaderOptions) -> Result<Pr
         interpolation::load(&mut program)?;
     }
     fit::fit(&mut program)?;
+    if early {
+        ahead::early(&mut program);
+    }
     let selects = |x: &Inst| x.extra.0[2] & instructions::KEPT_WORDS != 0;
     let short = |x: &&Inst| !x.e64 && !selects(x) && matches!(x.format, Format::Vop2 | Format::Vopc);
     let scalar = |x: &&Inst| x.args.get(1).is_some_and(|a| a.sgpr().is_some());
@@ -563,9 +575,13 @@ pub(crate) fn build<'a>(code: &'a [u8], options: &'a ShaderOptions) -> Result<Pr
 
 pub fn recode(code: &[u8], options: &ShaderOptions) -> Result<CompiledShader, Refused> {
     let program = build(code, options)?;
+    let mut words = module::encode(&program);
+    if program.notes.contains_key(ahead::BROUGHT) {
+        words.extend(module::encode(&build_with(code, options, false)?));
+    }
     Ok(CompiledShader {
         stage: options.stage,
-        words: module::encode(&program),
+        words,
         entry_point: options.entry_point.clone(),
         workgroup_size: options.workgroup_size,
         lds_dwords: program.lds_bytes.div_ceil(4),

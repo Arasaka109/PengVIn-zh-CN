@@ -1,5 +1,6 @@
 mod blocks;
 mod lighting;
+mod passes;
 mod relocate;
 mod replay;
 
@@ -1819,6 +1820,19 @@ mod runtime {
             match async_compute {
                 AsyncCompute::Keep => {
                     check_site("async compute's switch", &s.async_compute)?;
+                    passes::prepare(base);
+                    patcher.call_site(
+                        "the frame's async passes",
+                        passes::LATCH,
+                        passes::latch as *const () as usize,
+                    )?;
+                    for site in passes::MAKERS {
+                        patcher.call_site(
+                            "a maker of what the async passes use",
+                            site,
+                            passes::made_for_both as *const () as usize,
+                        )?;
+                    }
                 }
                 AsyncCompute::Off => {
                     patcher.patch(

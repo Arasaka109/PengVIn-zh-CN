@@ -181,6 +181,12 @@ pub struct Entry {
     pub shape: Shape,
 }
 
+/// Marks English text the launcher shows translated, as it shows the settings' titles and choices, so its
+/// translation template finds it. The pause menu shows the same text in English.
+pub const fn en(text: &'static str) -> &'static str {
+    text
+}
+
 pub fn title(name: &str) -> String {
     let spaced = name.replace('_', " ");
     let mut letters = spaced.chars();

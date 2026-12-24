@@ -791,6 +791,7 @@ const _: () = assert!(size_of::<VkUnifiedMemoryFactsPENGVIN>() == 72);
 pub const VK_UNIFIED_MEMORY_ABI_VERSION_PENGVIN: u32 = 4;
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct MeshBatchDraw {
     pub address: u64,
     pub tag: u32,
@@ -2510,6 +2511,9 @@ pub type PFN_vkGetShaderBinaryDataEXT =
 pub type PFN_vkCmdSetVertexInputEXT =
     unsafe extern "system" fn(VkCommandBuffer, u32, *const c_void, u32, *const c_void);
 pub type PFN_vkCmdSetLineWidth = unsafe extern "system" fn(VkCommandBuffer, f32);
+pub const VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR: u32 = 0;
+pub type PFN_vkCmdSetFragmentShadingRateKHR =
+    unsafe extern "system" fn(VkCommandBuffer, *const VkExtent2D, *const [u32; 2]);
 
 pub type PFN_vkCreateSwapchainKHR = unsafe extern "system" fn(
     VkDevice,

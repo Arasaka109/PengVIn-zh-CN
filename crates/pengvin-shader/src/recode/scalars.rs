@@ -8,6 +8,7 @@ pub(crate) const AND64: u16 = 15;
 pub(crate) const OR: u16 = 16;
 pub(crate) const XOR: u16 = 18;
 pub(crate) const XOR64: u16 = 19;
+pub(crate) const ANDN: u16 = 20;
 pub(crate) const LSHL: u16 = 30;
 pub(crate) const LSHR: u16 = 32;
 pub(crate) const BFM: u16 = 36;

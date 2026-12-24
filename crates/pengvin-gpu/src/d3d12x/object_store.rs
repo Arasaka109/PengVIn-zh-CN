@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 mod budget;
 pub(super) mod catalog;
 pub(super) mod family;
+mod kept;
 mod layout;
 pub(super) use layout::set_zero_only;
 mod receipts;
@@ -226,6 +227,7 @@ pub(crate) struct ObjectStore {
     spirv_root: PathBuf,
     merged_root: PathBuf,
     leases: [Option<File>; 3],
+    kept: kept::Kept,
     pub(super) catalog: Option<catalog::Catalog>,
     peers: Vec<layout::Peer>,
     pub(super) identity: ObjectStoreIdentity,
@@ -276,6 +278,7 @@ impl ObjectStore {
             spirv_root,
             merged_root,
             leases,
+            kept: kept::Kept::default(),
             hits: AtomicU64::new(0),
             delta_hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
@@ -335,6 +338,10 @@ impl ObjectStore {
         self.verified_spirv(key).unwrap_or_else(|| receipts::exact(key))
     }
 
+    fn kept(&self, content: &[u8; 32]) -> Option<Vec<u8>> {
+        (!SET_ASIDE.load(Ordering::Relaxed)).then(|| self.kept.get(content)).flatten()
+    }
+
     fn entry_path(&self, key: &[u8; 32]) -> PathBuf {
         Self::entry_path_in(&self.root, &self.content(key))
     }
@@ -343,6 +350,11 @@ impl ObjectStore {
         let _timer = pengvin_core::measurement::instruments::sum_ns("shader.lookup_ns");
         if SET_ASIDE.load(Ordering::Relaxed) {
             return None;
+        }
+        if let Some(mut raw) = self.kept(spirv_key).filter(|raw| check_entry(raw).is_ok()) {
+            raw.drain(..HEADER_LEN);
+            self.bytes_loaded.fetch_add(raw.len() as u64, Ordering::Relaxed);
+            return Some(raw);
         }
         self.read_content(&self.spirv_root, spirv_key)
             .or_else(|| self.read_content(&self.root, spirv_key))
@@ -474,7 +486,8 @@ impl ObjectStore {
 
     pub(crate) fn contains_spirv(&self, spirv_key: &[u8; 32]) -> bool {
         !SET_ASIDE.load(Ordering::Relaxed)
-            && (Self::entry_path_in(&self.spirv_root, spirv_key).is_file()
+            && (self.kept.has(spirv_key)
+                || Self::entry_path_in(&self.spirv_root, spirv_key).is_file()
                 || Self::entry_path_in(&self.root, spirv_key).is_file())
     }
 
@@ -534,9 +547,11 @@ impl ObjectStore {
         if SET_ASIDE.load(Ordering::Relaxed) {
             return None;
         }
-        let path = self.entry_path(key);
-        let start = pengvin_probe::ON.then(std::time::Instant::now);
-        let mut raw = match std::fs::read(&path) {
+        let content = self.content(key);
+        let path = Self::entry_path_in(&self.root, &content);
+        let kept = self.kept.get(&content);
+        let start = (pengvin_probe::ON && kept.is_none()).then(std::time::Instant::now);
+        let mut raw = match kept.map_or_else(|| std::fs::read(&path), Ok) {
             Ok(bytes) => bytes,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 self.misses.fetch_add(1, Ordering::Relaxed);
@@ -566,8 +581,22 @@ impl ObjectStore {
         Some(raw)
     }
 
+    pub(super) fn keep_ahead(&self, content: &[u8; 32]) -> Option<usize> {
+        let raw = std::fs::read(Self::entry_path_in(&self.root, content)).ok()?;
+        check_entry(&raw).ok()?;
+        self.kept.keep(content, &raw)
+    }
+
+    pub(super) fn keeps_no_more(&self) -> bool {
+        self.kept.full()
+    }
+
     pub(crate) fn contains(&self, key: &[u8; 32]) -> bool {
-        !SET_ASIDE.load(Ordering::Relaxed) && self.entry_path(key).is_file()
+        if SET_ASIDE.load(Ordering::Relaxed) {
+            return false;
+        }
+        let content = self.content(key);
+        self.kept.has(&content) || Self::entry_path_in(&self.root, &content).is_file()
     }
 
     pub(crate) fn keeps() -> bool {
@@ -575,7 +604,10 @@ impl ObjectStore {
     }
 
     pub(crate) fn save(&self, key: &[u8; 32], binary: &[u8]) -> std::io::Result<usize> {
-        self.save_in(&self.root, &self.content(key), binary)
+        let content = self.content(key);
+        let saved = self.save_in(&self.root, &content, binary);
+        self.kept.forget(&content);
+        saved
     }
 
     fn save_in(&self, dir: &Path, key: &[u8; 32], binary: &[u8]) -> std::io::Result<usize> {
@@ -690,6 +722,10 @@ impl ObjectStore {
         self.save_with_spirv_by(key, spirv_key, replace_spirv, binary, &|from, to| {
             std::fs::hard_link(from, to)
         })?;
+        self.kept.forget(&self.content(key));
+        if let Some(spirv) = spirv_key {
+            self.kept.forget(spirv);
+        }
         if let Some(catalog) = &self.catalog {
             let digest = *blake3::hash(binary).as_bytes();
             if let Some(existing) = catalog.identical(&digest)

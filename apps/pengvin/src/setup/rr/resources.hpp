@@ -40,6 +40,8 @@ inline VkFormat format(u32 dxgi) {
         return VK_FORMAT_R8_UINT;
     case 41:
         return VK_FORMAT_R32_SFLOAT;
+    case 42:
+        return VK_FORMAT_R32_UINT;
     case 54:
         return VK_FORMAT_R16_SFLOAT;
     case 61:
@@ -143,6 +145,17 @@ inline void passBarrier(VkCommandBuffer cmd) {
     VkMemoryBarrier memory{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT,
                            reads | VK_ACCESS_SHADER_WRITE_BIT};
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1,
+                         &memory, 0, nullptr, 0, nullptr);
+}
+
+inline void uploadBarrier(VkCommandBuffer cmd, bool indirect) {
+    constexpr auto writes = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    const VkAccessFlags dstAccess = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_UNIFORM_READ_BIT |
+                                    (indirect ? VK_ACCESS_INDIRECT_COMMAND_READ_BIT : 0);
+    const VkPipelineStageFlags dstStage =
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | (indirect ? VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT : 0);
+    VkMemoryBarrier memory{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, writes, dstAccess};
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, dstStage, 0, 1,
                          &memory, 0, nullptr, 0, nullptr);
 }
 
@@ -250,7 +263,7 @@ struct Commands {
                 }
             }
             if (!last)
-                barrier(cmd);
+                uploadBarrier(cmd, counts != VK_NULL_HANDLE);
             else if (!job.beside && (!job.clears || !last->clears || job.resources != last->resources))
                 passBarrier(cmd);
             last = &job;
@@ -297,7 +310,7 @@ struct Commands {
                 }
             i = end;
         }
-        barrier(cmd);
+        passBarrier(cmd);
     }
 };
 }

@@ -176,6 +176,9 @@ fn controls(program: &Program<'_>) -> Result<Vec<u32>, Refused> {
             return refuse(x.at, "an attribute read both whole and in halves");
         }
     }
+    if let Some(row) = program.row {
+        controls[usize::from(row.index)] = row.control;
+    }
     Ok(controls)
 }
 

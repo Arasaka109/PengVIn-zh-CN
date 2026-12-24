@@ -18,8 +18,9 @@ pub const SCREEN_HEIGHT: u32 = 1024;
 /// The largest side of an icon.
 pub const ICON_MOST: u32 = 512;
 
-/// What was pressed, whatever it was pressed on: a pad's arrows and stick, A, B, X and Y; the arrow
-/// keys and WASD, Enter, Escape or Backspace, Space and Tab; a mouse's left and right button.
+/// What was pressed, whatever it was pressed on: a pad's arrows, A, B, X and Y; the arrow keys, Enter,
+/// Escape or Backspace, Space and Tab; a mouse's left and right button. A pad's left stick and WASD are
+/// arrows too unless the player walks with them.
 pub const PRESS_UP: u32 = 1;
 pub const PRESS_DOWN: u32 = 2;
 pub const PRESS_LEFT: u32 = 4;

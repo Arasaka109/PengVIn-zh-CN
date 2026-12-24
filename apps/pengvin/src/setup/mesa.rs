@@ -1,4 +1,5 @@
 use std::ffi::{CStr, CString};
+use pengvin_core::config::en;
 use std::fs::File;
 use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
@@ -20,6 +21,16 @@ const APPLIED: &str = ".git/pengvin-applied";
 const BUILT: &str = ".pengvin.json";
 const PYTHON_MODULES: [&str; 4] = ["meson", "mako", "pyyaml", "packaging"];
 const MESON: &str = "mesonbuild.mesonmain";
+const WITHOUT_SHADERS: [&str; 8] = [
+    ":(exclude)src/amd/vulkan/pengvin_probe.h",
+    ":(exclude)src/amd/vulkan/radv_cmd_buffer.c",
+    ":(exclude)src/amd/vulkan/radv_device_memory.c",
+    ":(exclude)src/amd/vulkan/radv_pengvin_probe.*",
+    ":(exclude)src/amd/vulkan/radv_pv_*",
+    ":(exclude)src/amd/vulkan/radv_queue.c",
+    ":(exclude)src/amd/vulkan/winsys",
+    ":(exclude)src/vulkan/wsi",
+];
 const UNSET: [&str; 8] = [
     "GIT_DIR",
     "GIT_WORK_TREE",
@@ -522,9 +533,8 @@ impl Mesa {
             "HEAD",
             "--",
             ".",
-            ":(exclude)src/amd/vulkan/winsys",
-            ":(exclude)src/vulkan/wsi",
         ])
+        .args(WITHOUT_SHADERS)
         .args(foreign(Driver::Radv).iter().map(|path| format!(":(exclude){path}")));
         let diff = tool::bytes(diff).map_err(source_failure)?;
         Ok(tool::sha1(&[TAG.as_bytes(), b"\n", &diff]))
@@ -659,8 +669,8 @@ impl Mesa {
             && let Some(library) = self.missing_library()
         {
             reporter.installing(match self.driver {
-                Driver::Radv => "Rebuilding Patched RADV after a system update…",
-                Driver::Nvk => "Rebuilding Patched NVK after a system update…",
+                Driver::Radv => en("Rebuilding Patched RADV after a system update…"),
+                Driver::Nvk => en("Rebuilding Patched NVK after a system update…"),
             });
             reporter.note(&format!("mesa: the driver in {to} needs {library}, which is gone from this system"));
             built = None;
@@ -669,8 +679,8 @@ impl Mesa {
             }
         } else if built.as_ref().is_some_and(|built| built.outdated(self.driver, PATCH).is_some()) {
             reporter.installing(match self.driver {
-                Driver::Radv => "Updating Patched RADV for this version…",
-                Driver::Nvk => "Updating Patched NVK for this version…",
+                Driver::Radv => en("Updating Patched RADV for this version…"),
+                Driver::Nvk => en("Updating Patched NVK for this version…"),
             });
         }
         match (&source, &built) {
@@ -834,7 +844,7 @@ mod tests {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, text).unwrap();
         };
-        let files = [RADV_FILE, NVK_FILE, NVK_HEADER, SHARED_FILE];
+        let files = ["src/amd/vulkan/radv_shader.c", RADV_FILE, NVK_FILE, NVK_HEADER, SHARED_FILE];
         files.iter().for_each(|path| write(path, "was"));
         let mut init = Command::new("git");
         init.args(["init", "-q"]).arg(&mesa.source);
@@ -845,7 +855,7 @@ mod tests {
             tool::output(git).unwrap();
         }
         let unchanged = mesa.build_id().unwrap();
-        for (path, same) in files.into_iter().zip([false, true, true, false]) {
+        for (path, same) in files.into_iter().zip([false, true, true, true, false]) {
             write(path, "now");
             assert_eq!(mesa.build_id().unwrap() == unchanged, same, "{path}");
             write(path, "was");

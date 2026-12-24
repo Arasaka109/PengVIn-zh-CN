@@ -4,10 +4,11 @@
 use std::path::PathBuf;
 use std::rc::Rc;
 
+use pengvin_gui::locale::en;
 use toml::Value;
 
 use super::view::{s, short, strings};
-use super::{Activity, App};
+use super::{Activity, App, worded};
 use crate::run::plan::{GAME_EXE, SHADERS};
 use crate::settings;
 
@@ -91,7 +92,11 @@ impl App {
             None => (String::new(), String::new(), false),
             Some(game) => {
                 let missing = missing(game);
-                let note = if missing.is_empty() { "Found the title.".to_owned() } else { format!("This folder has no {}.", missing.join(" or ")) };
+                let note = match missing.as_slice() {
+                    [] => en("Found the title.").to_owned(),
+                    [file] => worded(&self.ui, en("This folder has no {file}."), &[("file", file)]),
+                    files => worded(&self.ui, en("This folder has no {file} or {other}."), &[("file", files[0]), ("other", files[1])]),
+                };
                 (short(game), note, missing.is_empty())
             }
         };
@@ -102,8 +107,8 @@ impl App {
         app.set_welcome_gpu(i32::try_from(welcome.gpu).unwrap_or(0));
         app.set_welcome_monitor(i32::try_from(welcome.monitor).unwrap_or(0));
         let matched = match size {
-            Some((width, height)) => format!("Match the display ({width} × {height})"),
-            None => "Match the display".to_owned(),
+            Some((width, height)) => worded(&self.ui, en("Match the display ({size})"), &[("size", &format!("{width} × {height}"))]),
+            None => worded(&self.ui, en("Match the display"), &[]),
         };
         let sizes = welcome.sizes.iter().map(|(width, height)| format!("{width} × {height}"));
         app.set_welcome_resolutions(strings(std::iter::once(matched).chain(sizes)));
@@ -177,7 +182,10 @@ impl App {
                     done.failed += one.failed;
                     done.kept = done.kept.or(one.kept);
                 }
-                Err(error) => return self.app().set_message(s(format!("Couldn’t import saves from {}: {error}", short(from)))),
+                Err(error) => {
+                    let said = worded(&self.ui, en("Couldn’t import saves from {folder}: {error}"), &[("folder", &short(from)), ("error", &error.to_string())]);
+                    return self.app().set_message(s(said));
+                }
             }
         }
         match super::view::imported_saves(&done) {
@@ -190,13 +198,13 @@ impl App {
         let app = self.app();
         let me = self.clone();
         app.on_welcome_pick_game(move || {
-            if let Some(folder) = pengvin_gui::pick_folder("Choose title folder") {
+            if let Some(folder) = pengvin_gui::pick_folder(&worded(&me.ui, en("Choose title folder"), &[])) {
                 me.welcome_edit(|welcome| welcome.game = Some(folder));
             }
         });
         let me = self.clone();
         app.on_welcome_add_saves(move || {
-            if let Some(folder) = pengvin_gui::pick_folder("Import saves") {
+            if let Some(folder) = pengvin_gui::pick_folder(&worded(&me.ui, en("Import saves"), &[])) {
                 me.welcome_edit(|welcome| {
                     if !welcome.saves.contains(&folder) {
                         welcome.saves.push(folder);

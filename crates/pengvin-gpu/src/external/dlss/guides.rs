@@ -112,20 +112,26 @@ fn sampled(native: Arc<NativeImage>, format: i32, size: [u32; 2]) -> Option<Arc<
     Some(native)
 }
 
+/// The colour, motion and depth of `u` that the engine can sample where they are, without a copy of its own.
+pub(super) fn sources(u: &Upscale, raw: &RawFrame, size: [u32; 2]) -> [Option<Arc<NativeImage>>; 3] {
+    std::array::from_fn(|i| {
+        let plane = [raw.color, raw.motion, raw.depth][i];
+        if (i == 0 && plane.format != VK_R16G16B16A16_SFLOAT as i32)
+            || plane.image == raw.output.image
+        {
+            return None;
+        }
+        let native = &u.inputs.as_ref()?[i];
+        if native.image != plane.image {
+            return None;
+        }
+        sampled(native.clone(), plane.format, size)
+    })
+}
+
 impl Borrowed {
     pub(super) fn bind(&self, inputs: Inputs, raw: &mut RawFrame, hit_distance: &mut RawImage) -> Resources {
-        for ((source, plane), views) in inputs
-            .resources
-            .sources
-            .iter()
-            .zip([&mut raw.color, &mut raw.motion, &mut raw.depth])
-            .zip(&self.views)
-        {
-            let Some(native) = source else { continue };
-            if kept(views, native, Arc::ptr_eq) {
-                plane.view = native.default_view;
-            }
-        }
+        self.lend(&inputs.resources.sources, raw);
         if let Some(merged) = &inputs.resources._merged {
             (*hit_distance, raw.depth) = (inputs.hit_distance, inputs.depth);
             let images = [merged.distance.clone(), merged.depth.clone()];
@@ -135,6 +141,20 @@ impl Borrowed {
             }
         }
         inputs.resources
+    }
+
+    /// The engine keeps descriptors for every image it was lent, so each plane lends the first two it sees.
+    pub(super) fn lend(&self, sources: &[Option<Arc<NativeImage>>; 3], raw: &mut RawFrame) {
+        for ((source, plane), views) in sources
+            .iter()
+            .zip([&mut raw.color, &mut raw.motion, &mut raw.depth])
+            .zip(&self.views)
+        {
+            let Some(native) = source else { continue };
+            if kept(views, native, Arc::ptr_eq) {
+                plane.view = native.default_view;
+            }
+        }
     }
 }
 
@@ -196,19 +216,7 @@ pub(super) fn take(u: &Upscale, frame: &Frame, raw: &RawFrame) -> Option<Inputs>
         x: 0,
         y: 0,
     });
-    let sources = std::array::from_fn(|i| {
-        let plane = [raw.color, raw.motion, raw.depth][i];
-        if (i == 0 && plane.format != VK_R16G16B16A16_SFLOAT as i32)
-            || plane.image == raw.output.image
-        {
-            return None;
-        }
-        let native = &u.inputs.as_ref()?[i];
-        if native.image != plane.image {
-            return None;
-        }
-        sampled(native.clone(), plane.format, frame.render)
-    });
+    let sources = sources(u, raw, frame.render);
     Some(Inputs {
         images,
         hit_distance: RawImage::default(),

@@ -8,9 +8,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use pengvin_gui::ModEntry;
+use pengvin_gui::locale::{self, en};
 
 use super::library::Entry;
 use super::offer::Refusals;
+use super::super::{said, worded};
 use super::{Activity, App, Shelf, post, s};
 use crate::mod_browser::{self, CatalogSnapshot, ModStatus};
 use crate::mod_builds::{self, Spec};
@@ -46,11 +48,16 @@ pub(super) struct Queue {
 }
 
 impl Queue {
+    pub(super) fn stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+
     fn says(&self) -> String {
         if self.stop.load(Ordering::Relaxed) {
-            format!("Stopping after {}…", self.name)
+            said(en("Stopping after {mod}…"), &[("mod", &self.name)])
         } else {
-            format!("Updating {} ({} of {})…", self.name, self.at, self.total)
+            let (at, total) = (self.at.to_string(), self.total.to_string());
+            said(en("Updating {mod} ({at} of {total})…"), &[("mod", &self.name), ("at", &at), ("total", &total)])
         }
     }
 }
@@ -72,15 +79,15 @@ struct Outcome {
 
 impl Outcome {
     fn says(&self) -> String {
-        let mods = |n: usize| if n == 1 { "1 mod".to_owned() } else { format!("{n} mods") };
+        let mods = |n: usize| if n == 1 { said(en("1 mod"), &[]) } else { said(en("{count} mods"), &[("count", &n.to_string())]) };
         let mut parts = Vec::new();
         if self.updated > 0 || self.failed.is_empty() {
-            parts.push(format!("Updated {}.", mods(self.updated)));
+            parts.push(said(en("Updated {mods}."), &[("mods", &mods(self.updated))]));
         }
         if self.left > 0 {
-            parts.push(format!("Stopped before {}.", mods(self.left)));
+            parts.push(said(en("Stopped before {mods}."), &[("mods", &mods(self.left))]));
         }
-        parts.extend(self.failed.iter().map(|(name, why)| format!("{name} did not update: {why}")));
+        parts.extend(self.failed.iter().map(|(name, why)| said(en("{mod} did not update: {why}"), &[("mod", name), ("why", why)])));
         parts.join(" ")
     }
 }
@@ -121,12 +128,18 @@ fn outstanding(via: &Via, snapshot: Option<&CatalogSnapshot>, root: &Path) -> bo
 }
 
 /// Brings the update `via` to the mods folder `root`, telling `progress` what it does.
-fn bring(via: &Via, snapshot: Option<&CatalogSnapshot>, root: &Path, progress: impl FnMut(String)) -> Result<(), String> {
+fn bring(
+    via: &Via,
+    snapshot: Option<&CatalogSnapshot>,
+    root: &Path,
+    cancel: &AtomicBool,
+    progress: impl FnMut(String),
+) -> Result<(), String> {
     let catalog = || snapshot.ok_or_else(|| "The catalog is not loaded.".to_owned());
     match via {
         Via::Build(spec) => mod_builds::build_for_running(spec, root),
-        Via::Catalog(key) => mod_browser::update_mod(catalog()?, key, root, progress).map(drop),
-        Via::Kerosene(key) => mod_browser::migrate_old_kerosene(catalog()?, key, root, progress).map(drop),
+        Via::Catalog(key) => mod_browser::update_mod(catalog()?, key, root, cancel, progress).map(drop),
+        Via::Kerosene(key) => mod_browser::migrate_old_kerosene(catalog()?, key, root, cancel, progress).map(drop),
     }
     .map_err(|why| format!("{why:#}"))
 }
@@ -201,17 +214,19 @@ impl Update {
     /// Puts it on its row: the version it updates to under the title, and what updating changes.
     pub(super) fn mark(&self, row: &mut ModEntry) {
         let to = Some(self.to.as_str()).filter(|to| !to.is_empty() && *to != self.from);
+        row.update_from = s(&self.from);
+        row.update_to = s(to.unwrap_or_default());
         if row.problem.is_empty() {
-            row.caption = s(to.map_or_else(|| "Update available".to_owned(), |to| format!("Update to {to}")));
+            row.caption = s(if to.is_some() { en("Update to {to}") } else { en("Update available") });
         }
         if let Via::Kerosene(_) = self.via {
-            row.update = s("Switch to the community version of Kerosene and keep your settings.".to_owned());
+            row.update = s(en("Switch to the community version of Kerosene and keep your settings."));
             return;
         }
         row.update = s(match to {
-            Some(to) if !self.from.is_empty() => format!("Updates {} to {to} and keeps your settings.", self.from),
-            Some(to) => format!("Updates to {to} and keeps your settings."),
-            None => "Gets its newest build and keeps your settings.".to_owned(),
+            Some(_) if !self.from.is_empty() => en("Updates {from} to {to} and keeps your settings."),
+            Some(_) => en("Updates to {to} and keeps your settings."),
+            None => en("Gets its newest build and keeps your settings."),
         });
     }
 }
@@ -258,13 +273,15 @@ impl App {
             return;
         }
         let stop = Arc::new(AtomicBool::new(false));
-        let (root, snapshot, steps) = {
+        let (root, snapshot, steps, cancel) = {
             let mut shelf = self.mods.borrow_mut();
             let steps: Vec<Step> =
                 shelf.updatable().map(|(row, update)| Step { name: row.title.to_string(), via: update.via.clone() }).collect();
             let (Some(root), Some(first)) = (shelf.root.clone(), steps.first()) else { return };
+            shelf.browser.cancel_install.store(true, Ordering::Relaxed);
+            shelf.browser.cancel_install = Arc::new(AtomicBool::new(false));
             shelf.queue = Some(Queue { stop: stop.clone(), name: first.name.clone(), at: 1, total: steps.len() });
-            (root, shelf.browser.snapshot.clone(), steps)
+            (root, shelf.browser.snapshot.clone(), steps, shelf.browser.cancel_install.clone())
         };
         ui.set_build_busy(true);
         ui.set_updating_all(true);
@@ -278,7 +295,7 @@ impl App {
                 run_in_turn(&steps, &stop, |via| outstanding(via, snapshot, &root), |index, step| {
                     let name = step.name.clone();
                     post(move |app| app.queue_reached(index, name));
-                    bring(&step.via, snapshot, &root, |doing| post(move |app| app.mods_ui().set_browser_status(s(doing))))
+                    bring(&step.via, snapshot, &root, &cancel, |doing| post(move |app| app.mods_ui().set_browser_status(s(doing))))
                 })
             },
             |app, outcome| app.queue_ended(&outcome),
@@ -328,10 +345,10 @@ impl App {
 
     /// Builds `spec` again off the UI thread over its build `file` in the mods folder `root`.
     fn rebuild_mod(&self, spec: &'static Spec, root: PathBuf, file: String, to: String) {
-        let working = s(format!("Updating {}…", spec.name));
         self.mods_ui().set_build_busy(true);
-        self.mods_ui().set_working(working.clone());
-        self.app().set_message(working);
+        self.mods_ui().set_working(s(en("Updating {mod}…")));
+        self.mods_ui().set_working_mod(s(spec.name));
+        self.app().set_message(s(worded(&self.ui, en("Updating {mod}…"), &[("mod", spec.name)])));
         std::thread::spawn(move || {
             let result = mod_builds::build_for_running(spec, &root).map_err(|why| format!("{why:#}"));
             post(move |app| app.mod_updated(spec, file, &to, result));
@@ -345,7 +362,8 @@ impl App {
         match result {
             Ok(()) => {
                 self.app().set_message(s(""));
-                self.app().set_success(s(format!("{} updated to {to}.", spec.name)));
+                let done = worded(&self.ui, en("{mod} updated to {version}."), &[("mod", spec.name)]);
+                self.app().set_success(s(locale::fill(&done, "version", to)));
                 self.fill_mods(Some(file));
             }
             Err(why) => {
@@ -610,7 +628,8 @@ mod tests {
                 assert!(matches!(&update.via, Via::Kerosene(key) if key == mod_browser::KEROSENE));
                 let mut marked = ModEntry::default();
                 update.mark(&mut marked);
-                assert_eq!(marked.caption.as_str(), "Update to 0.14.1-alpha");
+                assert_eq!((marked.caption.as_str(), marked.update_to.as_str()), ("Update to {to}", "0.14.1-alpha"));
+
                 assert!(marked.update.contains("community"), "{}", marked.update);
             }
         }

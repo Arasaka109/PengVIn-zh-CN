@@ -45,20 +45,30 @@ uvec2 spot(ivec3 cell, uint surface) {
 
 uint known(uvec2 spot, uint region, out uint state) {
     state = 0u;
+    uint foundSlot = ~0u;
     for (uint way = 0u; way < WAYS; ++way) {
         uint slot = spot.x + way;
         if (frame.slots.at[slot].x != spot.y) continue;
-        frame.slots.at[slot].y = region << 16u | (frame.now & 0xffffu);
-        state = frame.cells.at[slot].state;
-        uint age = (frame.now - (state >> 16u)) & 0xffffu;
-        uint quiet = min(frame.now - frame.regions.at[region].changed, unbroken);
-        bool trusted = (state & SAMPLES) >= TRUSTED && (state & DOUBTED) == 0u;
-        return trusted && age <= EXPIRES && age < quiet ? slot : ~0u;
+        foundSlot = slot;
+        break;
     }
-    return ~0u;
+    if (foundSlot == ~0u) return ~0u;
+    uint mark = region << 16u | (frame.now & 0xffffu);
+    for (;;) {
+        uint first = subgroupBroadcastFirst(foundSlot);
+        if (first == foundSlot) {
+            if (subgroupElect()) frame.slots.at[foundSlot].y = mark;
+            break;
+        }
+    }
+    state = frame.cells.at[foundSlot].state;
+    uint age = (frame.now - (state >> 16u)) & 0xffffu;
+    uint quiet = min(frame.now - frame.regions.at[region].changed, unbroken);
+    bool trusted = (state & SAMPLES) >= TRUSTED && (state & DOUBTED) == 0u;
+    return trusted && age <= EXPIRES && age < quiet ? foundSlot : ~0u;
 }
 
-uint recall(uvec2 objects, uvec3 hit, vec3 place, vec3 d, float reach, inout Learnt found, out uint turns) {
+uint recall(uvec2 objects, uvec3 hit, vec3 place, vec3 d, float reach, bool allowCoarse, inout Learnt found, out uint turns) {
     int level = clamp(findMSB(uint(reach)), 0, 10);
     float size = exp2(float(level));
     ivec3 coarse = ivec3(floor(place / size));
@@ -70,13 +80,22 @@ uint recall(uvec2 objects, uvec3 hit, vec3 place, vec3 d, float reach, inout Lea
     uint region = scramble(uvec4(coarse >> 1, level)).x & frame.regionMask;
     found.region = region;
     found.fine = spot(fine, surface + identity);
-    found.coarse = frame.kind == REFLECTED ? uvec2(0u) : spot(coarse, (surface | 0x1000u) + identity);
-    turns = 7u;
+    found.coarse = allowCoarse ? spot(coarse, (surface | 0x1000u) + identity) : uvec2(0u);
     uint state;
     uint slot = known(found.fine, region, state);
-    if (slot != ~0u || (state & DOUBTED) != 0u || found.coarse.y == 0u) return slot;
-    turns = 3u;
-    return known(found.coarse, region, state);
+    if (slot != ~0u) {
+        bool steady = (state & SAMPLES) >= 24u && frame.pasts.at[slot].spread < 0.35;
+        turns = steady ? 15u : 7u;
+        return slot;
+    }
+    if ((state & DOUBTED) != 0u || found.coarse.y == 0u) {
+        turns = 7u;
+        return ~0u;
+    }
+    slot = known(found.coarse, region, state);
+    bool steady = slot != ~0u && (state & SAMPLES) >= 24u && frame.pasts.at[slot].spread < 0.35;
+    turns = steady ? 7u : 3u;
+    return slot;
 }
 
 void enqueue(uint at, Learnt found) {

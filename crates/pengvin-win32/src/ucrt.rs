@@ -354,6 +354,13 @@ pub struct Timeb64 {
     dstflag: i16,
 }
 
+/// `_timeb`'s `timezone` and `dstflag` for a clock `ahead` seconds ahead of UTC: the zone is its
+/// standard time's, in minutes west, and the flag alone tells of the hour summer time adds.
+fn zone_and_summer(ahead: i64, summer: bool) -> (i16, i16) {
+    let standard = if summer { ahead - 3600 } else { ahead };
+    ((-standard / 60) as i16, i16::from(summer))
+}
+
 pub(crate) unsafe extern "win64" fn _ftime64(out: *mut Timeb64) {
     if out.is_null() {
         invalid_parameter();
@@ -366,13 +373,14 @@ pub(crate) unsafe extern "win64" fn _ftime64(out: *mut Timeb64) {
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     let secs = now.as_secs() as libc::time_t;
     unsafe { libc::localtime_r(&secs, &mut tm) };
+    let (timezone, dstflag) = zone_and_summer(tm.tm_gmtoff, tm.tm_isdst > 0);
     // SAFETY: the caller's struct.
     unsafe {
         *out = Timeb64 {
             time: now.as_secs() as i64,
             millitm: now.subsec_millis() as u16,
-            timezone: (-tm.tm_gmtoff / 60) as i16,
-            dstflag: (tm.tm_isdst > 0) as i16,
+            timezone,
+            dstflag,
         };
     }
 }
@@ -660,5 +668,23 @@ pub fn resolve(_dll: &str, name: &str) -> Option<usize> {
         "strftime" | "_Strftime" => win_strftime as *const () as usize,
         "_Gettnames" | "_W_Gettnames" => _Gettnames as *const () as usize,
         _ => return None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn summer_time_is_told_by_its_flag_and_not_by_the_zone() {
+        for (place, ahead, summer, told) in [
+            ("UTC", 0, false, (0, 0)),
+            ("Stockholm in winter", 3600, false, (-60, 0)),
+            ("Stockholm in summer", 7200, true, (-60, 1)),
+            ("New York in winter", -18_000, false, (300, 0)),
+            ("New York in summer", -14_400, true, (300, 1)),
+        ] {
+            assert_eq!(zone_and_summer(ahead, summer), told, "{place}");
+        }
     }
 }

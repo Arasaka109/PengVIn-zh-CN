@@ -125,6 +125,17 @@ fn connect(base: &Path) -> rusqlite::Result<Connection> {
     Ok(db)
 }
 
+fn reader(base: &Path) -> rusqlite::Result<Connection> {
+    let db = Connection::open_with_flags(base.join(DATABASE), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    db.busy_timeout(LIVE_BUSY_TIMEOUT)?;
+    db.execute_batch("PRAGMA cache_size=-4096; PRAGMA trusted_schema=OFF;")?;
+    Ok(db)
+}
+
+fn title_asks() -> bool {
+    super::super::objects::warm::listing() && !super::super::objects::warm::background()
+}
+
 fn corrupt(why: &rusqlite::Error) -> bool {
     matches!(
         why.sqlite_error_code(),
@@ -209,6 +220,7 @@ impl Outcome {
 
 pub(in crate::d3d12x) struct Catalog {
     db: Mutex<Connection>,
+    title: Option<Mutex<Connection>>,
     _guard: File,
     pub(super) root: String,
     pub(super) receipts: Receipts,
@@ -262,6 +274,7 @@ impl Catalog {
         Ok(Self {
             receipts,
             db: Mutex::new(db),
+            title: live.then(|| reader(base).ok()).flatten().map(Mutex::new),
             _guard: guard,
             base: base.to_owned(),
             root,
@@ -276,8 +289,24 @@ impl Catalog {
         })
     }
 
+    pub(super) fn deferred(&self) -> Option<&'static Self> {
+        title_asks()
+            .then(super::super::backend::initialized)
+            .flatten()
+            .and_then(|vk| vk.object_store.catalog.as_ref())
+            .filter(|catalog| std::ptr::eq(*catalog, self))
+    }
+
     pub(super) fn access<T>(&self, f: impl FnOnce(&mut Connection) -> rusqlite::Result<T>) -> Option<T> {
-        f(&mut self.db.lock().unwrap_or_else(|e| e.into_inner()))
+        self.run(&self.db, f)
+    }
+
+    pub(super) fn look<T>(&self, f: impl FnOnce(&mut Connection) -> rusqlite::Result<T>) -> Option<T> {
+        self.run(self.title.as_ref().filter(|_| title_asks()).unwrap_or(&self.db), f)
+    }
+
+    fn run<T>(&self, db: &Mutex<Connection>, f: impl FnOnce(&mut Connection) -> rusqlite::Result<T>) -> Option<T> {
+        f(&mut db.lock().unwrap_or_else(|e| e.into_inner()))
             .inspect_err(|why| {
                 if corrupt(why) {
                     let _ = File::create(self.base.join("catalog.suspect"));
@@ -306,8 +335,12 @@ impl Catalog {
             .truncate(false)
             .open(dir.join(&hex_32(key)[..3]))
             .ok()?;
-        file.lock().ok()?;
-        Some(file)
+        let claimed = if title_asks() && !pengvin_linux::thread::is_behind() {
+            file.try_lock().is_ok()
+        } else {
+            file.lock().is_ok()
+        };
+        claimed.then_some(file)
     }
 
     pub(super) fn prior_contents(&self, input: &Key) -> &[Key] {
@@ -415,7 +448,7 @@ impl Catalog {
     }
 
     pub(super) fn rejected(&self, digest: &Key) -> bool {
-        self.access(|db| {
+        self.look(|db| {
             db.prepare_cached("SELECT EXISTS(SELECT 1 FROM rejected WHERE target=? AND digest=?)")?
                 .query_row(params![self.root, digest], |row| row.get(0))
         })
@@ -604,6 +637,22 @@ impl Catalog {
         };
         self.saved_us.fetch_add(cost, Ordering::Relaxed);
         true
+    }
+}
+
+impl Catalog {
+    pub(in crate::d3d12x) fn built_objects(&self, jobs: &[Key]) -> Vec<Key> {
+        self.access(|db| {
+            let mut query = db.prepare_cached("SELECT objects FROM jobs WHERE root=? AND key=? AND status=0")?;
+            let mut contents = Vec::new();
+            for job in jobs {
+                let files: Option<Vec<u8>> = query.query_row(params![self.root, job], |row| row.get(0)).optional()?;
+                let rows = files.iter().flat_map(|files| files.as_chunks::<88>().0);
+                contents.extend(rows.map(|row| -> Key { row[32..64].try_into().unwrap() }));
+            }
+            Ok(contents)
+        })
+        .unwrap_or_default()
     }
 }
 

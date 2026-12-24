@@ -343,9 +343,10 @@ impl Rule {
         match self {
             Self::Bool | Self::Present => value.is_boolean(),
             Self::Unsigned | Self::Size => value.as_u64().is_some(),
-            Self::KeptMb => value
-                .as_u64()
-                .is_some_and(|mb| pengvin_gpu::settings::KeptMb::new(mb).is_ok()),
+            Self::KeptMb => value.is_null()
+                || value
+                    .as_u64()
+                    .is_some_and(|mb| pengvin_gpu::settings::KeptMb::new(mb).is_ok()),
             Self::Number => value.is_number(),
             Self::OptionalNumber => value.is_null() || value.is_number(),
             Self::NumberPair => value.as_array().is_some_and(|arr| arr.len() == 2 && arr.iter().all(Value::is_number)),
@@ -477,6 +478,7 @@ fn setting_rule(key: &str) -> Option<Rule> {
         | "display.frame_warp"
         | "display.ray_regeneration"
         | "display.full_reflections"
+        | "display.full_regeneration"
         | "display.vignette"
         | "display.heat_haze"
         | "display.colour_filter"
@@ -498,6 +500,7 @@ fn setting_rule(key: &str) -> Option<Rule> {
         | "display.radiance_cache"
         | "audio.mute"
         | "title.fast_simulation"
+        | "title.fast_lighting"
         | "run.warm_objects"
         | "run.rdna1_spread_slots"
         | "run.rdna1_adaptive_stock"
@@ -1557,7 +1560,12 @@ mod tests {
 
         // Bounded experiments.kept_mb / retired dev.kept_mb validation.
         for key in ["dev.kept_mb", "experiments.kept_mb"] {
-            for good in [serde_json::json!(0), serde_json::json!(512), serde_json::json!(1_048_576)] {
+            for good in [
+                serde_json::json!(null),
+                serde_json::json!(0),
+                serde_json::json!(512),
+                serde_json::json!(1_048_576),
+            ] {
                 let mut ok = settings.clone();
                 ok.insert(key.into(), setting(good));
                 assert!(LaunchSnapshot { settings: ok, ..snapshot.clone() }.is_shareable(), "{key} valid value rejected");
@@ -1567,7 +1575,6 @@ mod tests {
                 serde_json::json!(-1),
                 serde_json::json!(1.5),
                 serde_json::json!(true),
-                serde_json::json!(null),
                 serde_json::json!("on"),
             ] {
                 let mut bad_map = settings.clone();

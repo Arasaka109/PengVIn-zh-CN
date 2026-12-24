@@ -743,8 +743,8 @@ fn mod_browser_lists_filters_tracks_dependencies_and_jumps_to_required_mods() {
     assert_eq!(chosen.requires_summary.as_str(), "VISE");
     assert!(chosen.has_source);
     assert!(chosen.has_prebuilt);
-    assert!(chosen.prebuilt_info.as_str().contains("github.com/Piixell/Palmshift"));
-    assert!(chosen.prebuilt_info.as_str().contains("1.5 MB"));
+    assert!(chosen.prebuilt_info.as_str().contains("{size}"));
+    assert_eq!((chosen.prebuilt_source.as_str(), chosen.prebuilt_size.as_str()), ("github.com/Piixell/Palmshift", "1.5 MB"));
     assert_eq!(ui.get_browser_deps().row_count(), 1);
     let dep = ui.get_browser_deps().row_data(0).unwrap();
     assert_eq!((dep.id.as_str(), dep.installed), ("vise", false));
@@ -874,7 +874,8 @@ fn mod_browser_lists_added_sources_beside_the_builtin_catalog() {
     assert!(builtin_row.builtin);
     let added_row = rows.row_data(1).unwrap();
     assert_eq!(added_row.key.as_str(), "https://github.com/me/stuff");
-    assert_eq!(added_row.detail.as_str(), "Catalog · 2 mods · bbbbbbbbb");
+    assert_eq!((added_row.detail.as_str(), added_row.listed, added_row.commit.as_str()), ("Catalog · {count} mods · {commit}", 2, "bbbbbbbbb"));
+
     assert_eq!(added_row.problem.as_str(), "", "a mod the built-in catalog also lists is not a problem");
     assert_eq!(rows.row_data(2).unwrap().problem.as_str(), "could not fetch");
     assert_eq!(ui.get_browser_error().as_str(), "", "mods are listed, so no catalog error");

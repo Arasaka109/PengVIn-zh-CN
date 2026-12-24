@@ -244,7 +244,9 @@ static NURSERY: OnceLock<Nursery> = OnceLock::new();
 
 pub fn open_nursery() -> std::io::Result<()> {
     let (births, asked) = mpsc::channel::<Birth>();
-    spawn(Class::Background, "pengvin-nursery", 0, move || {
+    // Keep the nursery at the caller's nice so `born_usual` never inherits a lowered
+    // background priority onto newly spawned frame or title threads.
+    spawn_inner(Class::Background, "pengvin-nursery", 0, false, move || {
         asked.into_iter().for_each(|birth| birth());
     })?;
     let _ = NURSERY.set(Nursery {
@@ -414,6 +416,20 @@ where
     F: FnOnce() -> T + Send + 'static,
     T: Send + 'static,
 {
+    spawn_inner(class, name, stack, true, f)
+}
+
+fn spawn_inner<F, T>(
+    class: Class,
+    name: &str,
+    stack: usize,
+    lower_for_class: bool,
+    f: F,
+) -> std::io::Result<std::thread::JoinHandle<T>>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
     let mut builder = std::thread::Builder::new().name(name.to_string());
     if stack > 0 {
         builder = builder.stack_size(stack);
@@ -434,6 +450,9 @@ where
         let _ = crate::cpu::unpin_current();
         let _ = ready.send(Ok(()));
         let _registration = enter(class, &registered);
+        if lower_for_class && matches!(class, Class::Background) {
+            lower_current(10);
+        }
         f()
     };
     let handle = born_usual(move || builder.spawn(run))?;
@@ -496,6 +515,7 @@ pub fn lower_current(nice: i32) -> i32 {
 }
 
 pub fn fall_behind() -> std::io::Result<()> {
+    BEHIND.set(true);
     lower_current(19);
     priority::hint(tid(), Hint::Behind);
     sys::set_idle_policy(tid())
@@ -559,6 +579,22 @@ pub fn set_title_priority(tid: u32, registration: u64, priority: i32) {
         let [had, slice] = [was, priority].map(|priority| Class::Title { priority }.slice());
         if had != slice {
             slice.give(tid);
+            // Mirror `Slice::Usual` (`priority <= -2`) into Linux nice only when RLIMIT_NICE
+            // allows restoring back to the nursery's nice, so a title thread that later raises
+            // its priority never gets stuck at nice +5. Do not alter `priority == -1` or `+1/+2`
+            // nice values, as title worker pools depend on even scheduling across normal/below-normal
+            // workers to avoid priority-inversion stalls.
+            if let Some(nursery) = NURSERY.get()
+                && let Some(floor) = nice_floor()
+                && floor < 5
+            {
+                let restore = nursery.nice.max(floor);
+                if slice == Slice::Usual {
+                    let _ = sys::set_priority(tid, 5);
+                } else if had == Slice::Usual {
+                    let _ = sys::set_priority(tid, restore);
+                }
+            }
         }
     }
     slot.end_write(odd);
@@ -587,6 +623,14 @@ fn find(tid: u32) -> Option<&'static Slot> {
         }
     }
     None
+}
+
+thread_local! {
+    static BEHIND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub fn is_behind() -> bool {
+    BEHIND.get()
 }
 
 #[cfg(test)]
@@ -787,6 +831,42 @@ mod tests {
             guard.as_deref(),
             Some("---p"),
             "the page under the alternate stack"
+        );
+    }
+
+    #[test]
+    fn background_lowers_nice_while_io_stays_unlowered_and_nursery_births_stay_clean() {
+        let base = current_nice();
+        open_nursery().unwrap();
+        let nursery_nice = NURSERY.get().unwrap().nice;
+        let bg_nice = spawn(Class::Background, "bg-nice-test", 0, current_nice)
+            .unwrap()
+            .join()
+            .unwrap();
+        let io_nice = spawn(Class::Io, "io-nice-test", 0, current_nice)
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(bg_nice >= 10.max(base), "Background nice={bg_nice} base={base}");
+        assert_eq!(
+            io_nice, nursery_nice,
+            "Class::Io must stay at nursery nice ({nursery_nice}) to avoid lock/input priority inversion, got {io_nice}"
+        );
+        // A frame/title thread spawned from a lowered Background thread goes through the
+        // nursery and must inherit `nursery_nice`, never the caller's lowered nice.
+        let child_nice = spawn(Class::Background, "bg-spawner-test", 0, || {
+            assert!(current_nice() >= 10);
+            spawn(Class::Title { priority: 0 }, "from-bg-test", 0, current_nice)
+                .unwrap()
+                .join()
+                .unwrap()
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+        assert_eq!(
+            child_nice, nursery_nice,
+            "nursery-born thread must keep nursery nice ({nursery_nice}), got {child_nice}"
         );
     }
 

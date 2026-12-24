@@ -4,6 +4,7 @@ use std::arch::asm;
 use std::arch::x86_64::*;
 use std::cell::Cell;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 type Tracks = [u16; 6];
 type Rest = unsafe extern "win64" fn(*const u8, *mut Bone, i32);
@@ -23,6 +24,80 @@ thread_local! {
 }
 
 static TITLE: OnceLock<Functions> = OnceLock::new();
+
+/// Watches the first 8 bytes at a title function's entry point so rewritten call sites
+/// detect entry detours (`E9`, `FF 25`, or chained detours) and delegate to the hooked entry.
+/// Mid-function patches at offset 8 or later are not detected.
+#[repr(C)]
+struct Guard {
+    entry: AtomicUsize,
+    head: AtomicU64,
+    rva: usize,
+}
+
+const _: () = {
+    assert!(std::mem::offset_of!(Guard, entry) == 0);
+    assert!(std::mem::offset_of!(Guard, head) == 8);
+};
+
+impl Guard {
+    const fn new(rva: usize) -> Self {
+        Self {
+            entry: AtomicUsize::new(0),
+            head: AtomicU64::new(0),
+            rva,
+        }
+    }
+
+    unsafe fn arm(&self, entry: usize) {
+        assert!(entry != 0 && entry.is_multiple_of(8));
+        // SAFETY: `entry` is an 8-byte-aligned readable address in mapped code; a Relaxed
+        // 8-byte atomic load is sound on read-only x86_64 code pages.
+        let head = unsafe { (*(entry as *const AtomicU64)).load(Ordering::Relaxed) };
+        self.head.store(head, Ordering::Relaxed);
+        self.entry.store(entry, Ordering::Release);
+    }
+
+    #[inline(always)]
+    unsafe fn hooked(&self) -> bool {
+        let entry = self.entry.load(Ordering::Acquire);
+        if entry == 0 {
+            return false;
+        }
+        // SAFETY: `entry` was armed with an 8-byte-aligned readable code address.
+        let live = unsafe { (*(entry as *const AtomicU64)).load(Ordering::Relaxed) };
+        live != self.head.load(Ordering::Relaxed)
+    }
+}
+
+static POSE_GUARD: Guard = Guard::new(0x4da_5740);
+static SETTLE_GUARD: Guard = Guard::new(0x4da_4db0);
+static READ_GUARD: Guard = Guard::new(0x4da_5670);
+
+/// Checks whether the first 8 bytes at `$guard.entry` still match `$guard.head`.
+/// If modified (e.g. a mod detoured or patched the title entry), tail-jumps straight to
+/// `$guard.entry` without touching the stack, return address, argument registers, or
+/// callee-saved registers. Otherwise tail-jumps to `$native`.
+/// `install()` arms `$guard` before `place()` rewrites any call site, so `$guard.entry`
+/// is always non-null before the thunk can be reached.
+macro_rules! bypass_thunk {
+    ($name:ident($($arg:ident: $ty:ty),* $(,)?) $(-> $ret:ty)? => $guard:ident, $native:ident) => {
+        #[unsafe(naked)]
+        unsafe extern "win64" fn $name($($arg: $ty),*) $(-> $ret)? {
+            core::arch::naked_asm!(
+                "mov rax, qword ptr [rip + {guard}]",
+                "mov r10, qword ptr [rax]",
+                "cmp r10, qword ptr [rip + {guard} + 8]",
+                "jne 2f",
+                "jmp {native}",
+                "2:",
+                "jmp rax",
+                guard = sym $guard,
+                native = sym $native,
+            );
+        }
+    };
+}
 
 #[derive(Clone, Copy)]
 #[repr(C)]
@@ -347,12 +422,7 @@ impl Settling {
                     return compose_past(above, &self.skipped, own);
                 }
             }
-            let same = Bone {
-                rotation: _mm_setr_ps(0.0, 0.0, 0.0, 1.0),
-                position: _mm_setzero_ps(),
-                scale: _mm_set1_ps(1.0),
-            };
-            compose_past(above, &same, own)
+            compose(above, own)
         }
     }
 }
@@ -460,31 +530,70 @@ unsafe fn settled(at: *mut u8, data: *const u8, tracks: *const Tracks) -> bool {
     }
 }
 
-unsafe extern "win64" fn pose(skeleton: *mut u8, data: *const u8, tracks: *const Tracks) {
-    unsafe {
-        if WANTED.replace(std::ptr::null_mut()) == skeleton && settled(skeleton, data, tracks) {
-            SETTLED.set(skeleton);
-            return;
-        }
-        posed(skeleton, data, tracks)
+#[inline(always)]
+unsafe fn run_pose(
+    settle_guard: &Guard,
+    skeleton: *mut u8,
+    try_settle: impl FnOnce() -> bool,
+    run_posed: impl FnOnce(),
+) {
+    let wanted = WANTED.replace(std::ptr::null_mut());
+    if wanted == skeleton && unsafe { !settle_guard.hooked() } && try_settle() {
+        SETTLED.set(skeleton);
+        return;
+    }
+    run_posed();
+}
+
+#[inline(always)]
+unsafe fn run_read(read_guard: &Guard, skeleton: *mut u8, call_read: impl FnOnce()) {
+    SETTLED.set(std::ptr::null_mut());
+    if unsafe { read_guard.hooked() } {
+        call_read();
+        return;
+    }
+    WANTED.set(skeleton);
+    call_read();
+    WANTED.set(std::ptr::null_mut());
+}
+
+#[inline(always)]
+fn run_settle(skeleton: *mut u8, call_settle: impl FnOnce()) {
+    if SETTLED.replace(std::ptr::null_mut()) != skeleton {
+        call_settle();
     }
 }
+
+unsafe extern "win64" fn pose_native(skeleton: *mut u8, data: *const u8, tracks: *const Tracks) {
+    unsafe {
+        run_pose(
+            &SETTLE_GUARD,
+            skeleton,
+            || settled(skeleton, data, tracks),
+            || posed(skeleton, data, tracks),
+        );
+    }
+}
+
+bypass_thunk!(pose(skeleton: *mut u8, data: *const u8, tracks: *const Tracks) => POSE_GUARD, pose_native);
 
 unsafe extern "win64" fn read(tree: *mut u8, skeleton: *mut u8, given: usize, more: usize) {
     unsafe {
-        WANTED.set(skeleton);
-        (TITLE.get().unwrap().read)(tree, skeleton, given, more);
-        WANTED.set(std::ptr::null_mut());
+        let title_read = TITLE.get().unwrap().read;
+        run_read(&READ_GUARD, skeleton, || {
+            title_read(tree, skeleton, given, more)
+        });
     }
 }
 
-unsafe extern "win64" fn settle(skeleton: *mut u8) {
+unsafe extern "win64" fn settle_native(skeleton: *mut u8) {
     unsafe {
-        if SETTLED.replace(std::ptr::null_mut()) != skeleton {
-            (TITLE.get().unwrap().settle)(skeleton)
-        }
+        let title_settle = TITLE.get().unwrap().settle;
+        run_settle(skeleton, || title_settle(skeleton));
     }
 }
+
+bypass_thunk!(settle(skeleton: *mut u8) => SETTLE_GUARD, settle_native);
 
 pub(super) fn install() -> Result<(), ReplaceError> {
     if !is_x86_feature_detected!("avx2") || !is_x86_feature_detected!("fma") {
@@ -502,12 +611,12 @@ pub(super) fn install() -> Result<(), ReplaceError> {
             "51685a51719b1fbf6b01857f3eb621a3c2fb5787336941bab3cd9250dcb47cd0",
         ),
         (
-            0x4da5670,
+            READ_GUARD.rva,
             0x4da5735,
             "6d4603294515c9fd4156ec87748b82dff7c9a5b70d1080e434997acff1df4adc",
         ),
         (
-            0x4da5740,
+            POSE_GUARD.rva,
             REST_CALL,
             "0177a91144021c500ca3a20b1b092d6b1c56ae3531f61fc1eadda6aad52879d6",
         ),
@@ -538,16 +647,19 @@ pub(super) fn install() -> Result<(), ReplaceError> {
         Functions {
             rest: std::mem::transmute::<usize, Rest>(rest),
             skipped: std::mem::transmute::<usize, Rest>(base() + 0x4da_50b0),
-            read: std::mem::transmute::<usize, Read>(base() + 0x4da_5670),
-            settle: std::mem::transmute::<usize, Settle>(base() + 0x4da_4db0),
+            read: std::mem::transmute::<usize, Read>(base() + READ_GUARD.rva),
+            settle: std::mem::transmute::<usize, Settle>(base() + SETTLE_GUARD.rva),
         }
     };
     if TITLE.set(functions).is_err() {
         return Ok(());
     }
+    for guard in [&POSE_GUARD, &SETTLE_GUARD, &READ_GUARD] {
+        unsafe { guard.arm(base() + guard.rva) };
+    }
     let mut groups = Vec::from(
         [0x32_9761usize, 0x2bb_4564, 0x48a_b436, 0x4da_56c3]
-            .map(|at| vec![call("pose", at, 0x4da_5740, pose as *const () as usize)]),
+            .map(|at| vec![call("pose", at, POSE_GUARD.rva, pose as *const () as usize)]),
     );
     for at in [
         0x14d_2c57usize,
@@ -560,11 +672,11 @@ pub(super) fn install() -> Result<(), ReplaceError> {
         0x53d_d630,
     ] {
         groups.push(vec![
-            call("pose_read", at, 0x4da_5670, read as *const () as usize),
+            call("pose_read", at, READ_GUARD.rva, read as *const () as usize),
             call(
                 "pose_settle",
                 at + 8,
-                0x4da_4db0,
+                SETTLE_GUARD.rva,
                 settle as *const () as usize,
             ),
         ]);
@@ -579,3 +691,6 @@ pub(super) fn install() -> Result<(), ReplaceError> {
     place("pose", &[], &groups.concat())?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;

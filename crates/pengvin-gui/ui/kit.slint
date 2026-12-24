@@ -393,8 +393,8 @@ export component ImpactButton inherits IconButton {
     in property <length> row-bottom;
     icon: "info"; quiet: true; size: 24px;
     colour: root.hovered || root.showing ? Ink.link : Ink.muted;
-    accessible-label: "About " + root.title;
-    accessible-description: root.impact.visual + " " + root.impact.performance;
+    accessible-label: Locale.fill(Locale.t("About {setting}"), "setting", root.title);
+    accessible-description: Locale.t(root.impact.visual) + " " + Locale.t(root.impact.performance);
     property <int> token: -1;
     property <bool> showing: GraphicsHelp.active == root.token;
     property <bool> moved: root.showing && root.absolute-position.y + root.height / 2 != GraphicsHelp.anchor-y;
@@ -890,8 +890,9 @@ export component Select inherits Pressable {
     callback picked(int);
     property <int> popup-token: -1;
     property <bool> menu-open: Ink.active-popup != 0 && Ink.active-popup == root.popup-token;
-    // At most eight rows show, fewer when the window has no room for them; longer lists scroll.
-    property <length> rows-height: min(root.model.length, 8) * 36px - 2px;
+    // At most `max-rows` rows show, fewer when the window has no room for them; longer lists scroll.
+    in property <int> max-rows: 8;
+    property <length> rows-height: min(root.model.length, root.max-rows) * 36px - 2px;
     // The room for the list below the field and above it, inside the window and under the header.
     property <length> room-below: Ink.window-height - Ink.space-4 - root.absolute-position.y - root.height - Ink.space-1 * 2;
     property <length> room-above: root.absolute-position.y - Ink.header-height - Ink.space-1 * 2;

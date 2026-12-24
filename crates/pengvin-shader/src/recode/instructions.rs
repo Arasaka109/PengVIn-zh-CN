@@ -328,13 +328,38 @@ fn every_channel(cx: &mut Context<'_>, data: Arg, dmask: u8, d16: bool, out: &mu
         return Ok((data, dmask));
     }
     if d16 {
-        return Err("a store of some channels in halves".into());
+        return every_half(cx, data, dmask, out);
     }
     let to = cx.spare(8, 4);
     let mut from = data.vgprs();
     for (channel, r) in to.vgprs().enumerate() {
         let value = if dmask >> channel & 1 != 0 { v(from.next().ok_or("too little data")?, 1) } else { k(0) };
         out.push(mov(v(r, 1), value));
+    }
+    Ok((to, 0xf))
+}
+
+fn every_half(cx: &mut Context<'_>, data: Arg, dmask: u8, out: &mut Vec<Inst>) -> Result<(Arg, u8), String> {
+    let from: Vec<u16> = data.vgprs().collect();
+    let held = |channel: u16| {
+        let place = usize::from(dmask & ((1 << channel) - 1)).count_ones() as usize;
+        (dmask >> channel & 1 != 0).then(|| (from.get(place / 2).map(|&r| v(r, 1)), place % 2 != 0))
+    };
+    let to = cx.spare(8, 2);
+    let two = |code: u16, to: Arg, a: Arg, b: Arg| Inst::new(Format::Vop2, Code::Console(code), &[to], &[a, b]);
+    for (j, r) in to.vgprs().enumerate() {
+        let [low, high] = [held(2 * j as u16), held(2 * j as u16 + 1)];
+        let part = |x: Option<(Option<Arg>, bool)>| x.map(|(r, up)| r.map(|r| (r, up)).ok_or("too little data")).transpose();
+        let to = v(r, 1);
+        out.push(match (part(low)?, part(high)?) {
+            (None, None) => mov(to, k(0)),
+            (Some((a, false)), None) => two(0x1b, to, k(0xffff), a),
+            (Some((a, true)), None) => two(0x16, to, k(16), a),
+            (None, Some((b, false))) => two(0x1a, to, k(16), b),
+            (None, Some((b, true))) => two(0x1b, to, k(0xffff_0000), b),
+            (Some((a, false)), Some(_)) => mov(to, a),
+            (Some((a, true)), Some((b, _))) => Inst::vop3("v_alignbit_b32", &[to], &[b, a, k(16)]),
+        });
     }
     Ok((to, 0xf))
 }

@@ -364,10 +364,22 @@ pub(crate) struct SubmitSegment<'a> {
 }
 
 #[derive(Clone, Copy)]
+pub(crate) struct Around {
+    pub(crate) ahead: usize,
+    pub(crate) behind: usize,
+    pub(crate) fence: VkFence,
+}
+
+impl Around {
+    const NOTHING: Self = Self { ahead: 0, behind: 0, fence: VK_NULL_HANDLE };
+}
+
+#[derive(Clone, Copy)]
 struct TitleBatch {
     index: usize,
     count: usize,
     prefix_cmds: usize,
+    suffix_cmds: usize,
     completion: Option<(VkSemaphore, u64)>,
     /// The sampled run and present boundary the batch was enqueued under, not the ones current
     /// when it is sent.
@@ -385,6 +397,7 @@ impl TitleBatch {
             index: usize::from(inline_prologue),
             count,
             prefix_cmds: 0,
+            suffix_cmds: 0,
             completion,
             mark,
         }
@@ -395,11 +408,12 @@ impl TitleBatch {
     }
 
     fn cmd_bounds(self, batches: &[Submission<'_>]) -> Option<(usize, usize)> {
+        let slice = &batches[self.range()];
         let has_title = |offset: usize, batch: &Submission<'_>| {
             let prefix = if offset == 0 { self.prefix_cmds } else { 0 };
-            batch.cmds.len() > prefix
+            let suffix = if offset + 1 == slice.len() { self.suffix_cmds } else { 0 };
+            batch.cmds.len() > prefix + suffix
         };
-        let slice = &batches[self.range()];
         let first = slice.iter().enumerate().position(|(o, b)| has_title(o, b))?;
         let last = slice.iter().enumerate().rposition(|(o, b)| has_title(o, b))?;
         Some((self.index + first, self.index + last))
@@ -412,13 +426,16 @@ impl TitleBatch {
     ) -> (usize, SmallVec<[VkCommandBufferSubmitInfo; 8]>, usize, SmallVec<[VkCommandBufferSubmitInfo; 8]>) {
         let (first_idx, last_idx) = self.cmd_bounds(batches).unwrap_or((self.index, self.index));
         let prefix = if first_idx == self.index { self.prefix_cmds } else { 0 };
+        let suffix = if last_idx + 1 == self.index + self.count { self.suffix_cmds } else { 0 };
         let (before, first_title) = batches[first_idx].cmds.split_at(prefix);
         if first_idx == last_idx {
+            let (title, after) = first_title.split_at(first_title.len().saturating_sub(suffix));
             let mut commands = SmallVec::with_capacity(before.len() + first_title.len() + 2);
             commands.extend_from_slice(before);
             commands.push(VkCommandBufferSubmitInfo::command(start));
-            commands.extend_from_slice(first_title);
+            commands.extend_from_slice(title);
             commands.push(VkCommandBufferSubmitInfo::command(end));
+            commands.extend_from_slice(after);
             return (first_idx, commands, last_idx, SmallVec::new());
         }
         let mut first = SmallVec::with_capacity(before.len() + first_title.len() + 1);
@@ -426,9 +443,11 @@ impl TitleBatch {
         first.push(VkCommandBufferSubmitInfo::command(start));
         first.extend_from_slice(first_title);
         let tail = batches[last_idx].cmds;
+        let (title, after) = tail.split_at(tail.len().saturating_sub(suffix));
         let mut last = SmallVec::with_capacity(tail.len() + 1);
-        last.extend_from_slice(tail);
+        last.extend_from_slice(title);
         last.push(VkCommandBufferSubmitInfo::command(end));
+        last.extend_from_slice(after);
         (first_idx, first, last_idx, last)
     }
 
@@ -463,12 +482,17 @@ static BACKEND: OnceLock<Result<VkBackend, String>> = OnceLock::new();
 static PRESENT_COUNT: AtomicU64 = AtomicU64::new(0);
 
 fn init_backend() -> Result<VkBackend, String> {
+    super::twins::register();
     let mut why = String::new();
     let made = make_backend(&mut why).ok_or_else(|| {
         if why.is_empty() { "the d3d12x backend was not made".into() } else { why }
     });
     // The title's store hook wakes this thread and must never have to spawn it.
     crate::d3d12x::queue::start_drain();
+    if made.is_ok() && crate::vk::tape::warm::can() {
+        super::compiler::submit_later(super::warm_plans::make_ready);
+    }
+    crate::d3d12x::list::joined::install();
     made
 }
 
@@ -480,6 +504,7 @@ fn make_backend(why: &mut String) -> Option<VkBackend> {
             return None;
         }
     };
+    crate::vk::in_order::install(ctx);
     let dev = ctx.device;
     let fns = match ctx.draw_commands() {
         Ok(fns) => fns,
@@ -1094,7 +1119,7 @@ impl VkBackend {
         card_waits: &[(VkSemaphore, u64)],
     ) -> Result<(), VkResult> {
         let segments = [SubmitSegment { cmds, signals }];
-        self.queue_submit_segments(lane, &segments, waits, card_waits, false, false, None)
+        self.queue_submit_segments(lane, &segments, waits, card_waits, false, false, None, Around::NOTHING)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1110,7 +1135,7 @@ impl VkBackend {
         mark: Option<crate::frame::PresentMark>,
     ) -> Result<(), VkResult> {
         let segments = [SubmitSegment { cmds, signals }];
-        self.queue_submit_segments(lane, &segments, waits, card_waits, ordered_completion, title, mark)
+        self.queue_submit_segments(lane, &segments, waits, card_waits, ordered_completion, title, mark, Around::NOTHING)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1123,8 +1148,9 @@ impl VkBackend {
         ordered_completion: bool,
         title: bool,
         mark: Option<crate::frame::PresentMark>,
+        around: Around,
     ) -> Result<(), VkResult> {
-        self.queue_submit_segments(lane, segments, waits, card_waits, ordered_completion, title, mark)
+        self.queue_submit_segments(lane, segments, waits, card_waits, ordered_completion, title, mark, around)
     }
     fn merge_prologue_submission(
         prologue_cmds: &[VkCommandBuffer],
@@ -1176,6 +1202,7 @@ impl VkBackend {
         card_waits: &[(VkSemaphore, u64)],
         title: bool,
         mark: Option<crate::frame::PresentMark>,
+        around: Around,
     ) -> Result<bool, VkResult> {
         let first = segments.first().ok_or(VK_ERROR_INITIALIZATION_FAILED)?;
         let completion = segments.last().and_then(|s| s.signals.last().copied());
@@ -1196,9 +1223,12 @@ impl VkBackend {
                 for seg in &segments[1..] {
                     main.push(SubmitBatch::new(seg.cmds, &[], seg.signals, &[]));
                 }
-                let timing = title.then(|| TitleBatch::new(true, segments.len(), completion, mark));
+                let timing = title.then(|| TitleBatch {
+                    suffix_cmds: around.behind,
+                    ..TitleBatch::new(true, segments.len(), completion, mark)
+                });
                 return self
-                    .send_segments_inner(lane, Some(&copy), &main, ordered_completion, timing, true)
+                    .send_segments_inner(lane, Some(&copy), &main, ordered_completion, timing, true, around.fence)
                     .map(|_| true);
             }
             let mut main = SmallVec::<[SubmitBatch; 4]>::with_capacity(segments.len());
@@ -1208,10 +1238,11 @@ impl VkBackend {
             }
             let timing = title.then(|| TitleBatch {
                 prefix_cmds: prologue_cmds.len(),
+                suffix_cmds: around.behind,
                 ..TitleBatch::new(false, segments.len(), completion, mark)
             });
             return self
-                .send_segments_inner(lane, None, &main, ordered_completion, timing, true)
+                .send_segments_inner(lane, None, &main, ordered_completion, timing, true, around.fence)
                 .map(|_| false);
         }
         let prologue = SubmitBatch::new(prologue_cmds, prologue_waits, prologue_signals, card_waits);
@@ -1220,8 +1251,11 @@ impl VkBackend {
         for seg in &segments[1..] {
             main.push(SubmitBatch::new(seg.cmds, &[], seg.signals, &[]));
         }
-        let timing = title.then(|| TitleBatch::new(true, segments.len(), completion, mark));
-        self.send_segments_inner(lane, Some(&prologue), &main, ordered_completion, timing, true)
+        let timing = title.then(|| TitleBatch {
+            suffix_cmds: around.behind,
+            ..TitleBatch::new(true, segments.len(), completion, mark)
+        });
+        self.send_segments_inner(lane, Some(&prologue), &main, ordered_completion, timing, true, around.fence)
             .map(|_| false)
     }
 
@@ -1235,6 +1269,7 @@ impl VkBackend {
         ordered_completion: bool,
         title: bool,
         mark: Option<crate::frame::PresentMark>,
+        around: Around,
     ) -> Result<(), VkResult> {
         let _submitting = pengvin_probe::span!("vk: work is submitted", lane);
         let first = segments.first().ok_or(VK_ERROR_INITIALIZATION_FAILED)?;
@@ -1244,8 +1279,12 @@ impl VkBackend {
         for seg in &segments[1..] {
             main.push(SubmitBatch::new(seg.cmds, &[], seg.signals, &[]));
         }
-        let timing = title.then(|| TitleBatch::new(false, segments.len(), completion, mark));
-        self.send_segments_inner(lane, None, &main, ordered_completion, timing, false)?;
+        let timing = title.then(|| TitleBatch {
+            prefix_cmds: around.ahead,
+            suffix_cmds: around.behind,
+            ..TitleBatch::new(false, segments.len(), completion, mark)
+        });
+        self.send_segments_inner(lane, None, &main, ordered_completion, timing, false, around.fence)?;
         #[cfg(feature = "frame-work")]
         if !title && let Some(mark) = mark {
             let views: SmallVec<[Submission<'_>; 4]> = main.iter().map(SubmitBatch::view).collect();
@@ -1254,6 +1293,7 @@ impl VkBackend {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn send_segments_inner(
         &self,
         lane: usize,
@@ -1262,7 +1302,9 @@ impl VkBackend {
         ordered_completion: bool,
         timing: Option<TitleBatch>,
         inline_prologue: bool,
+        fence: VkFence,
     ) -> Result<(), VkResult> {
+        let ordered_completion = ordered_completion && !crate::vk::in_order::joins();
         let (last_batch, head) = segments.split_last().ok_or(VK_ERROR_INITIALIZATION_FAILED)?;
         let [last, after] = Self::split_completion(last_batch.view(), ordered_completion)?;
         let mut batches = SmallVec::<[Submission<'_>; 6]>::with_capacity(
@@ -1278,7 +1320,7 @@ impl VkBackend {
         if ordered_completion {
             batches.push(after);
         }
-        self.submit_raw(lane, &batches, inline_prologue, timing)
+        self.submit_raw(lane, &batches, inline_prologue, timing, fence)
     }
 
     fn split_completion(mut work: Submission<'_>, ordered: bool) -> Result<[Submission<'_>; 2], VkResult> {
@@ -1375,6 +1417,7 @@ impl VkBackend {
         batches: &[Submission<'_>],
         inline: bool,
         title_timing: Option<TitleBatch>,
+        fence: VkFence,
     ) -> Result<(), VkResult> {
         let Some(queue_handle) = self.ctx.lanes().get(lane) else {
             return Err(crate::vk::ffi::VK_ERROR_INITIALIZATION_FAILED);
@@ -1439,7 +1482,7 @@ impl VkBackend {
         } else {
             submission
         };
-        let res = queue_handle.deliver(self.ctx, &queue, submission, VK_NULL_HANDLE, graphics.then_some(false));
+        let res = queue_handle.deliver(self.ctx, &queue, submission, fence, graphics.then_some(false));
         if res == VK_SUCCESS {
             if let Some(query) = light {
                 crate::light::query(stage, query);
@@ -1558,6 +1601,19 @@ impl VkBackend {
     }
 
     pub(crate) fn create_shader_object(&self, desc: &ShaderObjectDesc) -> Result<VkShaderEXT, ShaderError> {
+        let Some([early, plain]) = super::twins::halves(&desc.code) else { return self.create_one_object(desc) };
+        let shader = self.create_one_object(&ShaderObjectDesc { code: early, ..*desc })?;
+        match self.create_one_object(&ShaderObjectDesc { code: plain, ..*desc }) {
+            Ok(plain) => super::twins::keep(shader, plain),
+            Err(why) => {
+                self.destroy_shader_object(shader);
+                return Err(why);
+            }
+        }
+        Ok(shader)
+    }
+
+    fn create_one_object(&self, desc: &ShaderObjectDesc) -> Result<VkShaderEXT, ShaderError> {
         let rss_info = desc.required_subgroup_size.map(|required_subgroup_size| {
             VkPipelineShaderStageRequiredSubgroupSizeCreateInfo {
                 sType: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO,
@@ -1635,11 +1691,21 @@ impl VkBackend {
 
     pub(crate) fn destroy_shader_object(&self, shader: VkShaderEXT) {
         if shader != VK_NULL_HANDLE {
-            unsafe { (self.fns.destroy_shader)(self.device, shader, std::ptr::null()) };
+            for own in super::twins::forget(shader).into_iter().chain([shader]) {
+                unsafe { (self.fns.destroy_shader)(self.device, own, std::ptr::null()) };
+            }
         }
     }
 
     pub(crate) fn shader_object_binary(&self, shader: VkShaderEXT) -> Result<Vec<u8>, String> {
+        let early = self.one_object_binary(shader)?;
+        match super::twins::plain(shader) {
+            Some(plain) => Ok(super::twins::join(&early, &self.one_object_binary(plain)?)),
+            None => Ok(early),
+        }
+    }
+
+    fn one_object_binary(&self, shader: VkShaderEXT) -> Result<Vec<u8>, String> {
         let mut size = 0usize;
         let res = unsafe { (self.fns.get_shader_binary_data)(self.device, shader, &mut size, std::ptr::null_mut()) };
         if res != VK_SUCCESS || size == 0 {
@@ -1660,6 +1726,8 @@ impl VkBackend {
     #[inline]
     pub(crate) fn cmd_bind_shaders(&self, cmd: VkCommandBuffer, stages: &[u32], shaders: &[VkShaderEXT]) {
         assert_eq!(stages.len(), shaders.len());
+        let chosen = super::twins::chosen(shaders);
+        let shaders = chosen.as_deref().unwrap_or(shaders);
         unsafe {
             (self.fns.cmd_bind_shaders)(cmd, stages.len() as u32, stages.as_ptr(), shaders.as_ptr())
         };
@@ -1835,6 +1903,15 @@ impl VkBackend {
         Some(pair)
     }
 
+    pub(super) fn held_shadow_pair(
+        &self,
+        desc: &crate::resource::ResourceDesc,
+        storage: &crate::resource::ResourceDesc,
+    ) -> Option<[crate::vk::NativeImage; 2]> {
+        let images = [Self::native_image_desc(desc)?, Self::native_image_desc(storage)?];
+        crate::vk::NativeImage::held_shadow_pair(self.ctx, images)
+    }
+
     fn bind_native_image(
         &self,
         desc: &crate::resource::ResourceDesc,
@@ -1959,6 +2036,7 @@ impl VkBackend {
         title_frame: u64,
         timing: Option<(crate::frame::QueuedPresent, u64)>,
         retired: &mut Vec<Arc<crate::vk::NativeImage>>,
+        lead: Option<&mut dyn crate::vk::in_order::Lead>,
     ) -> Option<bool> {
         if planes.is_empty() && timing.is_none() {
             return None;
@@ -2008,7 +2086,7 @@ impl VkBackend {
             if let Some((w, h)) = pengvin_win32::window::client_size() {
                 presenter.resize(w, h);
             }
-            return match presenter.present_sampled(frame, planes, output, title_frame, &mut attempt, retired) {
+            return match presenter.present_sampled(frame, planes, output, title_frame, &mut attempt, retired, lead) {
                 Ok(true) => {
                     if let Some(at) = presenter.start_refreshes() {
                         refresh::schedule(at);
@@ -2108,8 +2186,12 @@ impl<'a> Recipe<'a> {
         if options.target.recodes() {
             match pengvin_shader::recode::recode(self.source(), options) {
                 Ok(module) => return Ok(module),
+                Err(why) if options.dispatch_rows => return Err(why.to_string()),
                 Err(why) => tracing::debug!(program = format_args!("{:08x}", self.id), stage = ?self.stage, %why, "translated instead of recoded"),
             }
+        }
+        if options.dispatch_rows {
+            return Err("only the title's own code takes joined dispatches".into());
         }
         pengvin_shader::spirv::translate_variant(self.source(), options, previous).map_err(|e| e.to_string())
     }
@@ -2278,6 +2360,21 @@ fn options_for(id: u32, code: &[u8], stage: HwStage, input: StageInputs) -> Shad
         card_missed: super::card_formats::missed(),
         rq_null_tlas_counter: super::rq_null_tlas::counter(&target),
         rq_part_off: super::rq_null_tlas::part_switch(&target, id),
+        rq_force_opaque: super::rq_null_tlas::force_opaque(&target, id),
+        rq_tmax_cap: super::rq_null_tlas::tmax_cap(&target, id),
+        fast_lighting_gather: crate::settings::settings().fast_lighting
+            && matches!(id, 0x89df_75bf | 0xa119_f4b5 | 0x845c_3237),
+        fast_lighting_ray_binning: crate::settings::settings().fast_lighting
+            && matches!(
+                id,
+                0x8654_95e4
+                    | 0xf5ac_780e
+                    | 0x7530_5ff8
+                    | 0x7aeb_02d1
+                    | 0x7092_fb0d
+                    | 0xcfd1_43c2
+                    | 0xc778_b5f2
+            ),
         ..input.into_options(stage)
     }
 }
@@ -2361,17 +2458,16 @@ pub(crate) fn slow_line_due(last_us: Option<u64>, now_us: u64) -> bool {
     last_us.is_none_or(|last| now_us.saturating_sub(last) >= 1_000_000)
 }
 
-pub(crate) fn present_planes(
+pub(super) fn present_planes(
     planes: &[PresentPlane],
     title_frame: u64,
-    waits: &[(VkSemaphore, u64)],
-    wait_fences: Vec<super::fence::FenceRef>,
-    lane: usize,
     timing: Option<(crate::frame::QueuedPresent, u64)>,
-    feed: super::sync::QueuedFeed,
     token: u64,
     plan: Option<crate::pacing::Plan>,
+    lead: &mut super::queue::Leading<'_>,
 ) -> bool {
+    use crate::vk::in_order::{self, Lead};
+
     let _presenting = pengvin_probe::span!("present: composed and handed over");
     crate::pacing::presenting(token, plan);
     let n = PRESENT_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
@@ -2387,11 +2483,8 @@ pub(crate) fn present_planes(
     clock.mark("refused");
     let mut presented = false;
     if let Some(vk) = get() {
-        let mut waits = waits.to_vec();
-        waits.extend(crate::d3d12x::sync::last_point(lane));
-        let ready = super::sync::submit_present(super::sync::GRAPHICS, &waits, wait_fences, feed);
-        if let Err(res) = ready {
-            crate::d3d12x::report_failure("VK_ERROR_DEVICE_LOST before PresentX", res == crate::vk::ffi::VK_ERROR_DEVICE_LOST);
+        if !in_order::carries() {
+            lead.alone();
         }
         clock.mark("submit");
         let mut shown: Vec<_> = planes
@@ -2417,10 +2510,12 @@ pub(crate) fn present_planes(
         let (present_planes, timing) = if splash.is_empty() {
             (shown.as_slice(), timing)
         } else {
+            lead.alone();
             (splash.as_slice(), None)
         };
         let mut retired = crate::splash::take_retired();
-        let present_opaque = vk.present_native(&frame, present_planes, output, title_frame, timing, &mut retired);
+        let present_opaque = vk.present_native(&frame, present_planes, output, title_frame, timing, &mut retired, Some(&mut *lead));
+        let ready = lead.ready();
         crate::splash::keep_retired(retired);
         presented = present_opaque.is_some();
         clock.mark("present");
@@ -2433,6 +2528,8 @@ pub(crate) fn present_planes(
         if let Some(mark) = recording {
             super::work::finish(mark, vk.ctx, &shown, ready.as_ref().ok().map(Option::as_slice));
         }
+        #[cfg(feature = "frame-work")]
+        super::pictures::shown(vk.ctx, &shown, ready.as_ref().ok().map(Option::as_slice));
         if let Some(request) = frame.capture.take() {
             crate::shot::take(request, &shown, ready.as_ref().ok().map(Option::as_slice));
         }
@@ -2443,7 +2540,7 @@ pub(crate) fn present_planes(
             crate::card_grab::sample(request, &shown, ready.as_ref().ok().map(Option::as_slice));
         }
         clock.mark("splash");
-        let emptied = crate::d3d12x::sync::submit_empty().is_ok();
+        let emptied = lead.carried() || crate::d3d12x::sync::submit_empty().is_ok();
         clock.mark("empty_submit");
         if emptied {
             let shown: Vec<_> = planes.iter().filter_map(|p| p.image.clone()).collect();

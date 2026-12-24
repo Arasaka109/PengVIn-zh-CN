@@ -10,6 +10,8 @@ type Job = Box<dyn FnOnce() + Send>;
 #[derive(Default)]
 struct Queues {
     urgent: VecDeque<Job>,
+    ahead: VecDeque<Job>,
+    making_ahead: usize,
     first: VecDeque<Job>,
     later: VecDeque<Job>,
     scans: VecDeque<Job>,
@@ -18,7 +20,7 @@ struct Queues {
     specializations: VecDeque<Job>,
     specializing: usize,
     specialization_limit: usize,
-    waiting: usize,
+    asking: usize,
     running: usize,
 }
 
@@ -26,6 +28,7 @@ impl Queues {
     fn idle(&self) -> bool {
         self.running == 0
             && self.urgent.is_empty()
+            && self.ahead.is_empty()
             && self.first.is_empty()
             && self.later.is_empty()
             && self.scans.is_empty()
@@ -33,9 +36,16 @@ impl Queues {
             && self.specializations.is_empty()
     }
 
-    fn take(&mut self) -> Option<(Job, Lane)> {
-        if let Some(job) = self.urgent.pop_front() {
+    fn take(&mut self, place: Place) -> Option<(Job, Lane)> {
+        if place != Place::Behind && let Some(job) = self.urgent.pop_front() {
             return Some((job, Lane::Urgent));
+        }
+        if place != Place::Behind && self.making_ahead < AHEAD_WORKERS && let Some(job) = self.ahead.pop_front() {
+            self.making_ahead += 1;
+            return Some((job, Lane::Ahead));
+        }
+        if place == Place::Urgent {
+            return None;
         }
         if let Some(job) = self.first.pop_front() {
             return Some((job, Lane::First));
@@ -61,9 +71,19 @@ impl Queues {
 }
 
 const SCAN_WORKERS: usize = 2;
+const URGENT_WORKERS: usize = 2;
+const AHEAD_WORKERS: usize = URGENT_WORKERS - 1;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Place {
+    Urgent,
+    Behind,
+    Any,
+}
 
 struct Pool {
     queue: Mutex<Queues>,
+    asked: Condvar,
     ready: Condvar,
     idle: Condvar,
 }
@@ -195,17 +215,14 @@ fn window_from(tally: &Tally, window_ms: u64) -> Counts {
     w.window_ms = window_ms;
     if let Some(p) = POOL.get() {
         let q = lock(p);
-        w.queued = [q.urgent.len(), q.first.len(), q.later.len() + q.scans.len() + q.following.len() + q.specializations.len()];
+        w.queued = [q.urgent.len(), q.first.len(), q.ahead.len() + q.later.len() + q.scans.len() + q.following.len() + q.specializations.len()];
     }
     w
 }
 
 fn log_store_io() {
-    match (crate::d3d12x::pipeline::spill_io_stats(), crate::d3d12x::object_store::io_stats()) {
-        (Some(spill), Some(obj)) => tracing::info!("stats: store_io {spill} {obj}"),
-        (Some(spill), None) => tracing::info!("stats: store_io {spill}"),
-        (None, Some(obj)) => tracing::info!("stats: store_io {obj}"),
-        (None, None) => {}
+    if let Some(objects) = crate::d3d12x::object_store::io_stats() {
+        tracing::info!("stats: store_io {objects}");
     }
 }
 
@@ -285,6 +302,10 @@ pub(crate) fn built(ahead: bool, hit: bool) {
 
 pub(crate) fn on_worker() -> bool {
     WORKER.with(Cell::get)
+}
+
+pub(super) fn working_ahead() -> bool {
+    on_worker() && STAGE.with_borrow(|stage| stage.as_ref().is_some_and(|priority| !priority.urgent()))
 }
 
 pub(crate) fn host_threads() -> usize {
@@ -604,6 +625,14 @@ impl StagePriority {
 
     fn maker(&self) -> MutexGuard<'_, Maker> {
         self.maker.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(super) fn behind() -> Arc<Self> {
+        Arc::new(Self {
+            urgent: AtomicBool::new(false),
+            dependency: Mutex::new(None),
+            maker: Mutex::default(),
+        })
     }
 
     pub(super) fn make<T>(self: Arc<Self>, make: impl FnOnce() -> T) -> T {
@@ -1214,20 +1243,26 @@ impl Drop for LoadingCrew {
     }
 }
 
-fn work(pool: &'static Pool) {
+fn work(pool: &'static Pool, urgent: bool) {
     WORKER.with(|w| w.set(true));
-    beside_the_title();
+    let (place, signal) = if urgent {
+        crate::topology::pin_background_worker();
+        (Place::Urgent, &pool.asked)
+    } else {
+        beside_the_title();
+        (if pengvin_linux::thread::is_behind() { Place::Behind } else { Place::Any }, &pool.ready)
+    };
     loop {
         let (job, lane) = {
             let mut q = lock(pool);
             loop {
-                if let Some(taken) = q.take() {
+                if let Some(taken) = q.take(place) {
                     q.running += 1;
                     break taken;
                 }
-                q.waiting += 1;
-                q = pool.ready.wait(q).unwrap_or_else(|e| e.into_inner());
-                q.waiting -= 1;
+                q.asking += usize::from(urgent);
+                q = signal.wait(q).unwrap_or_else(|e| e.into_inner());
+                q.asking -= usize::from(urgent);
             }
         };
         run(pool, job, lane);
@@ -1246,6 +1281,7 @@ fn run(pool: &Pool, job: Job, lane: Lane) {
     let mut q = lock(pool);
     q.running -= 1;
     match lane {
+        Lane::Ahead => q.making_ahead -= 1,
         Lane::Scan => q.scanning -= 1,
         Lane::Specialize | Lane::Follow => q.specializing -= 1,
         _ => {}
@@ -1258,6 +1294,7 @@ fn run(pool: &Pool, job: Job, lane: Lane) {
 fn pool() -> &'static Pool {
     POOL.get_or_init(|| Pool {
         queue: Mutex::new(Queues::default()),
+        asked: Condvar::new(),
         ready: Condvar::new(),
         idle: Condvar::new(),
     })
@@ -1291,7 +1328,7 @@ pub(super) fn offer_stage<T: Send + Sync + 'static>(
         return None;
     }
     let mut queue = lock(pool);
-    if queue.waiting <= queue.urgent.len() {
+    if queue.asking <= queue.urgent.len() {
         return None;
     }
     let slot = Arc::new(OnceLock::new());
@@ -1303,7 +1340,7 @@ pub(super) fn offer_stage<T: Send + Sync + 'static>(
         }
     }));
     drop(queue);
-    pool.ready.notify_one();
+    pool.asked.notify_one();
     Some(slot)
 }
 
@@ -1319,8 +1356,13 @@ pub(crate) fn submit_urgent(job: impl FnOnce() + Send + 'static) {
     push(Box::new(job), Lane::Urgent);
 }
 
+pub(super) fn submit_ahead(job: impl FnOnce() + Send + 'static) {
+    push(Box::new(job), Lane::Ahead);
+}
+
 enum Lane {
     Urgent,
+    Ahead,
     First,
     Later,
     Scan,
@@ -1341,13 +1383,23 @@ fn push(job: Job, lane: Lane) {
             "pipeline compile pool"
         );
         for i in 0..n {
-            let _ = crate::host_thread::spawn(pengvin_linux::thread::Class::Compile, format!("pengvin-compile-{i}"), move || work(pool()));
+            let _ = crate::host_thread::spawn(pengvin_linux::thread::Class::Compile, format!("pengvin-compile-{i}"), move || work(pool(), false));
+        }
+        for i in 0..if is_full_width() { 0 } else { URGENT_WORKERS } {
+            let _ = crate::host_thread::spawn(pengvin_linux::thread::Class::Compile, format!("pengvin-urgent-{i}"), move || work(pool(), true));
         }
     });
     {
         let mut q = lock(p);
         match lane {
-            Lane::Urgent => q.urgent.push_back(job),
+            Lane::Urgent | Lane::Ahead => {
+                if matches!(lane, Lane::Ahead) { &mut q.ahead } else { &mut q.urgent }.push_back(job);
+                if !is_full_width() {
+                    drop(q);
+                    p.asked.notify_one();
+                    return;
+                }
+            }
             Lane::First => q.first.push_back(job),
             Lane::Later => q.later.push_back(job),
             Lane::Specialize | Lane::Follow => {

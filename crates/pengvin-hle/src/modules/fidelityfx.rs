@@ -1217,6 +1217,8 @@ fn prepare_generation(
         camera,
         upscaler_flags: flags,
     };
+    let clean = pengvin_gpu::vk::dlssg::without_rain(cmd, depth, motion, &values);
+    let [depth, motion] = clean.as_ref().map_or([depth, motion], |[depth, motion]| [depth, motion]);
     pengvin_gpu::vk::framegen::prepare(cmd, depth, motion, values);
     pengvin_gpu::vk::dlssg::prepare(cmd, depth, motion, values, view.and_then(|(_, look)| look));
 }

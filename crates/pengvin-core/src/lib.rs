@@ -4,6 +4,8 @@ pub mod gpu;
 pub mod config;
 pub mod diagnostics;
 pub mod console;
+pub mod cuts;
+pub mod takes;
 pub mod console_overlay;
 pub mod hud;
 pub mod measurement;

@@ -113,7 +113,8 @@ fn declare_colors(program: &mut Program<'_>) -> Result<(), Refused> {
     // An unrecorded register reads zero. The card then writes depth for discarded pixels, so declare a kill for any
     // program that changes EXEC: one that never does cannot discard.
     let narrows = |x: &Inst| x.defs.iter().any(|d| d.sgpr() == Some(EXEC));
-    if o.db_shader_control == 0 && program.blocks.iter().flat_map(|b| &b.insts).any(narrows) {
+    let narrowed = || program.blocks.iter().flat_map(|b| &b.insts).any(narrows);
+    if o.db_shader_control == 0 && program.row.map_or_else(narrowed, |row| row.narrows) {
         program.depth_control |= KILL_ENABLE;
     }
     Ok(())
@@ -446,7 +447,9 @@ fn geometry(program: &mut Program<'_>) -> Result<(), Refused> {
 }
 
 fn store(program: &mut Program<'_>, x: &Inst, param: u32, [words, offset]: [u16; 2], index: u16, out: &mut Vec<Inst>) {
-    let read = program.options.pixel_reads.0.map_or(15, |reads| (0..4).fold(0, |all, c| all | ((reads[c] >> param & 1) as u32) << c));
+    let row = program.options.row_param.is_some_and(|row| u32::from(row) == param);
+    let reads = program.options.pixel_reads.0.filter(|_| !row);
+    let read = reads.map_or(15, |reads| (0..4).fold(0, |all, c| all | ((reads[c] >> param & 1) as u32) << c));
     let enabled = x.extra.0[0] & 15 & read;
     let count = 32 - enabled.leading_zeros();
     if count == 0 {
@@ -578,6 +581,7 @@ mod tests {
                 card: Card::Rdna2,
                 options: &options,
                 lds_bytes: 0,
+                shares: 1,
                 code: &[],
                 blocks: vec![Block { insts: vec![export(12), export(13)], ..Default::default() }],
                 inputs: vec![],
@@ -590,12 +594,14 @@ mod tests {
                 color_mask: 0,
                 depth: 0,
                 depth_control: 0,
+                row: None,
                 positions: 0,
                 clip: 0,
                 early: Default::default(),
                 lanes_kept: 0,
                 kept_away: 0,
                 code_data: false,
+                stores: false,
                 notes: BTreeMap::new(),
             };
             declare_positions(&mut program);

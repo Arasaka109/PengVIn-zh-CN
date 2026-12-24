@@ -2699,7 +2699,7 @@ impl HostRtEngine {
 
         // Nothing below can fail but the publication, which `reserve` made sure of.
         let instances_gpu_va = if let Some((pipe, dst_va, table, _)) = &instance_pass {
-            pinned.push_buf(Arc::clone(&table.buf));
+            table.pin(pinned);
             // Never pass unbuilt/failed/freed addresses to RADV: only ledger-filled BLASes resolve, anything else is neutralized.
             let args = RemapInstancesArgs {
                 src_va: build.instance_descs_va,

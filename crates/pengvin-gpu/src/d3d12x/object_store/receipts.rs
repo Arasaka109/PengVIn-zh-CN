@@ -4,6 +4,7 @@ use std::sync::{OnceLock, RwLock};
 use pengvin_shader::dependencies::{self, COMMON, UNITS};
 use rusqlite::{Connection, params};
 
+use super::super::objects::warm::keep_binary;
 use super::catalog::{Catalog, Key};
 
 pub(super) const SCHEMA: &str = "
@@ -199,25 +200,38 @@ impl Catalog {
         let paths = trace.bytes();
         let receipts = &self.receipts;
         let key = proof(&receipts.id, &paths);
-        if !receipts.accepts(&key) {
-            self.access(|db| {
-                if receipts.registered.get().is_none() {
-                    db.execute(
-                        "INSERT OR REPLACE INTO translators VALUES (?,?,?)",
-                        params![receipts.id, COMMON, UNITS],
-                    )?;
-                    let _ = receipts.registered.set(());
-                }
-                db.prepare_cached("INSERT OR REPLACE INTO traces VALUES (?,?,?)")?
-                    .execute(params![key, receipts.id, paths])
-            })?;
-            receipts
-                .valid
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(key);
+        if receipts.accepts(&key) {
+            return Some(key);
+        }
+        let valid = || receipts.valid.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(catalog) = self.deferred() {
+            if valid().insert(key) {
+                keep_binary(move || {
+                    if catalog.write_trace(&key, &paths).is_none() {
+                        catalog.receipts.valid.write().unwrap_or_else(|e| e.into_inner()).remove(&key);
+                    }
+                });
+            }
+        } else {
+            self.write_trace(&key, &paths)?;
+            valid().insert(key);
         }
         Some(key)
+    }
+
+    fn write_trace(&self, key: &Key, paths: &[u8]) -> Option<usize> {
+        let receipts = &self.receipts;
+        self.access(|db| {
+            if receipts.registered.get().is_none() {
+                db.execute(
+                    "INSERT OR REPLACE INTO translators VALUES (?,?,?)",
+                    params![receipts.id, COMMON, UNITS],
+                )?;
+                let _ = receipts.registered.set(());
+            }
+            db.prepare_cached("INSERT OR REPLACE INTO traces VALUES (?,?,?)")?
+                .execute(params![key, receipts.id, paths])
+        })
     }
 
     pub(in crate::d3d12x) fn associate(&self, input: &Key, proofs: &[Key], content: &Key) {
@@ -225,21 +239,23 @@ impl Catalog {
             return;
         }
         self.receipts.stages.retired().remove(content);
-        let signature = proofs.as_flattened();
-        let digest = seal(&self.root, input, signature, content);
-        if self
-            .access(|db| {
-                db.prepare_cached("INSERT OR REPLACE INTO stages VALUES (?,?,?,?,?)")?
-                    .execute(params![self.root, input, signature, content, digest])
-            })
-            .is_some()
-        {
-            self.receipts
-                .stages
-                .current
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(*input, *content);
+        let current = || self.receipts.stages.current.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(catalog) = self.deferred() {
+            current().insert(*input, *content);
+            let (input, signature, content) = (*input, proofs.as_flattened().to_vec(), *content);
+            keep_binary(move || {
+                catalog.write_stage(&input, &signature, &content);
+            });
+        } else if self.write_stage(input, proofs.as_flattened(), content).is_some() {
+            current().insert(*input, *content);
         }
+    }
+
+    fn write_stage(&self, input: &Key, signature: &[u8], content: &Key) -> Option<usize> {
+        let digest = seal(&self.root, input, signature, content);
+        self.access(|db| {
+            db.prepare_cached("INSERT OR REPLACE INTO stages VALUES (?,?,?,?,?)")?
+                .execute(params![self.root, input, signature, content, digest])
+        })
     }
 }

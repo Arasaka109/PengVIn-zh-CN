@@ -82,17 +82,21 @@ pub(crate) fn publish_image_slot(
     first: u32,
     id: u64,
     words: ImageSlotWords,
-) -> [u32; 8] {
+    before_dirty: impl FnOnce(),
+) -> Option<[u32; 8]> {
     crate::d3d12x::release_slots::view_written(&words.slot, address, first, id);
     if handle != 0 {
         let store = || unsafe { (handle as *mut [u32; 8]).write_unaligned(words.slot) };
-        let visible = crate::d3d12x::slot_map::publish_view(handle, address, first, id, store);
+        let visible = crate::d3d12x::slot_map::publish_view(handle, address, first, id, store)?;
         if visible && !crate::d3d12x::bindless_split::contains(handle) {
             crate::d3d12x::textures::read_through_unmirrored_slot(address);
         }
+        before_dirty();
         crate::d3d12x::bindless_split::mark_dirty_slot(handle);
+    } else {
+        before_dirty();
     }
-    words.slot
+    Some(words.slot)
 }
 
 pub(crate) fn publish_handle_slot(

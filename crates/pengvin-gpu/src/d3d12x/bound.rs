@@ -1,4 +1,4 @@
-//! Not seen, so a frame's lines are a lower bound: heap-indexed slots, spill-table tables, tables of vertex, geometry and amplification programs, indirect argument buffers, and pipelines not parsed yet.
+//! Not seen, so a frame's lines are a lower bound: heap-indexed slots, tables of vertex, geometry and amplification programs, and pipelines not parsed yet.
 //! Recording threads only gather addresses and never parse a pipeline's programs; sizes and placement are looked up on a thread of this module's, in pieces so unified memory's lock is never held long.
 
 use std::collections::HashSet;
@@ -32,9 +32,10 @@ enum Kind {
     Index,
     VertexBuffer,
     Unsized,
+    Arguments,
 }
 
-const KINDS: usize = 6;
+const KINDS: usize = 7;
 
 const fn binding(kind: usize) -> Binding {
     match kind {
@@ -43,7 +44,8 @@ const fn binding(kind: usize) -> Binding {
         2 => Binding::Root,
         3 => Binding::Index,
         4 => Binding::Vertex,
-        _ => Binding::Unsized,
+        5 => Binding::Unsized,
+        _ => Binding::Arguments,
     }
 }
 
@@ -84,6 +86,7 @@ pub(crate) struct Given<'a> {
     roots: SmallVec<[u64; 4]>,
     index: Option<(u64, u64)>,
     vertex: SmallVec<[(u64, u64); 4]>,
+    arguments: SmallVec<[(u64, u64); 2]>,
     targets: SmallVec<[(u64, u64); 5]>,
 }
 
@@ -228,6 +231,19 @@ pub(crate) fn call(stage: Stage, given: Given<'_>) {
     DEEP.capture(stage, &given);
 }
 
+#[inline]
+pub(super) fn arguments(kind: u32, ranges: [(u64, u64); 2]) {
+    if SAMPLING.active() || DEEP.active() {
+        let stage = match kind {
+            super::indirect::ARG_DISPATCH | super::indirect::ARG_DISPATCH_SINGLE => Stage::Compute,
+            super::indirect::ARG_DISPATCH_MESH => Stage::Mesh,
+            _ => Stage::Vertex,
+        };
+        let arguments = ranges.into_iter().filter(|&(at, _)| at != 0).collect();
+        call(stage, Given { arguments, ..Given::default() });
+    }
+}
+
 impl Window {
     fn reset(&mut self) -> bool {
         let ranges = self.ranges.iter().flatten().map(Vec::capacity).sum::<usize>();
@@ -277,6 +293,7 @@ impl Window {
         self.ranges[s][Kind::Root as usize].extend(given.roots.iter().map(|&va| (va, ROOT)));
         self.ranges[s][Kind::Index as usize].extend(given.index);
         self.ranges[s][Kind::VertexBuffer as usize].extend(given.vertex.iter().map(|&(base, bytes)| (base, bytes.min(CAP))));
+        self.ranges[s][Kind::Arguments as usize].extend(given.arguments.iter().map(|&(at, bytes)| (at, bytes.min(CAP))));
         for &target in &given.targets {
             self.targets[s].insert(target);
         }
@@ -395,6 +412,7 @@ fn used(lanes: &[Window], images: &[(u64, u64)], target: &dyn Fn(u64, u64) -> Op
 }
 
 const BINDINGS: usize = Binding::NAMES.len();
+const TOLD: usize = 16;
 
 fn lives(frame: u64, lanes: &[Window], images: &[(u64, u64)], target: &dyn Fn(u64, u64) -> Option<(u64, u64)>) {
     let mut bound: [Vec<(usize, usize)>; BINDINGS] = Default::default();
@@ -415,13 +433,17 @@ fn lives(frame: u64, lanes: &[Window], images: &[(u64, u64)], target: &dyn Fn(u6
             }
         }
     }
+    let mut outside = Vec::new();
     for (at, ranges) in bound.iter_mut().enumerate() {
         let Some(binding) = Binding::from_value(at as u64) else {
             continue;
         };
         let merged = merged(ranges);
         let mut places = [(0u64, 0u64); Place::NAMES.len()];
-        for lives in crate::um::lives_each(&merged) {
+        for (&(base, bytes), lives) in merged.iter().zip(crate::um::lives_each(&merged)) {
+            if lives.gtt + lives.ram > 0 {
+                outside.push((lives.gtt + lives.ram, base, bytes, binding));
+            }
             for (place, bytes) in [(Place::Vram, lives.vram), (Place::Gtt, lives.gtt), (Place::Ram, lives.ram), (Place::Nowhere, lives.nowhere)] {
                 if bytes > 0 {
                     places[place as usize].0 += bytes;
@@ -434,6 +456,10 @@ fn lives(frame: u64, lanes: &[Window], images: &[(u64, u64)], target: &dyn Fn(u6
                 pengvin_probe::emit!(Lives { frame, place, bound: binding, bytes, ranges });
             }
         }
+    }
+    outside.sort_unstable_by_key(|&(ram, base, ..)| (std::cmp::Reverse(ram), base));
+    for (ram, at, bytes, bound) in outside.into_iter().take(TOLD) {
+        tracing::info!(frame, at = format_args!("{at:#x}"), bytes, ram, bound = bound.name(), "a deep frame reads this outside the card");
     }
 }
 

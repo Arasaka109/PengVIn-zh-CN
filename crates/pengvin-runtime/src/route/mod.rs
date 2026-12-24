@@ -231,6 +231,7 @@ pub fn ended(end: End) {
     if ENDED.swap(true, Ordering::SeqCst) {
         return;
     }
+    pengvin_core::cuts::ROUTE.store(false, Ordering::Relaxed);
     if let Some(listener) = LISTENER.get() {
         listener(&end);
     }
@@ -246,6 +247,7 @@ pub fn lost(why: impl fmt::Display) {
 }
 
 fn marker() {
+    pengvin_core::cuts::ROUTE.store(true, Ordering::Relaxed);
     if let Some(f) = MARKER.get() {
         f();
     }

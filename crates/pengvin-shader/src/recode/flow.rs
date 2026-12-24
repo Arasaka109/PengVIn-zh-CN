@@ -236,13 +236,16 @@ pub(crate) fn arrange<'a>(
         color_mask: 0,
         depth: 0,
         depth_control: 0,
+        row: None,
         positions: 0,
         clip: 0,
         early: live::Set::default(),
         lds_bytes: options.lds_bytes,
+        shares: 1,
         lanes_kept: 0,
         kept_away: 0,
         code_data,
+        stores: true,
         notes: BTreeMap::new(),
     };
     program.mark_taken();

@@ -142,6 +142,10 @@ impl Origin {
         })
     }
 
+    pub(super) fn archived(&self) -> bool {
+        self.kind == NATIVE
+    }
+
     pub(crate) fn recorded(kind: u8, payload: Vec<u8>) -> Arc<Self> {
         let id = origin_id(kind, &payload);
         let known = JOURNAL
@@ -427,6 +431,7 @@ fn targets_from(bytes: &[u8]) -> Option<Targets> {
         count: bytes[0],
         mesh_statistics: false,
         mesh_rows: false,
+        mesh_table: false,
         depth: word(w, 8),
         stencil: word(w, 9),
         samples: word(w, 10),
@@ -701,6 +706,20 @@ fn raw_uses(dir: &std::path::Path) -> UsesSnapshot {
 
 fn use_body<'a>(data: &'a [u8], magic: &[u8; 8]) -> &'a [u8] {
     data.strip_prefix(magic).unwrap_or_default()
+}
+
+pub(super) fn by_origin() -> HashMap<[u8; 32], Vec<(u8, Targets)>> {
+    let (mut uses, ..) = uses();
+    to_host(&mut uses);
+    let mut known: HashMap<_, Vec<_>> = HashMap::with_capacity(uses.len());
+    for one in uses {
+        let Some(origin) = one.origin else { continue };
+        let targets = known.entry(origin).or_default();
+        if !targets.contains(&(one.kind, one.targets)) {
+            targets.push((one.kind, one.targets));
+        }
+    }
+    known
 }
 
 pub(crate) fn uses() -> (Vec<Use>, usize, UsesSnapshot) {

@@ -239,6 +239,7 @@ rows! {
     SID_TEX_DETAIL = 33: texture_detail, set_texture_detail, i32, [TEXTURE_DETAIL] s => i32::from(s.display.texture_detail.drop());
     SID_RAY_TRACING = 64: ray_tracing, set_ray_tracing, i32, [RAY_TRACING] s => s.display.ray_tracing as i32;
     SID_HDR_MODE = 34: hdr_mode, set_hdr_mode, i32, [HDR] s => shared::hdr_mode_of(s.display.hdr);
+    SID_PHONE_WALK = 47: phone_walk, set_phone_walk, bool, [PHONE_WALK] s => s.input.phone_walk;
     SID_ADAPTIVE_TRIGGERS = 58: adaptive_triggers, set_adaptive_triggers, bool, [ADAPTIVE_TRIGGERS] s => s.input.adaptive_triggers;
     SID_TRIGGER_STRENGTH = 74: trigger_strength, set_trigger_strength, f32, [TRIGGER_STRENGTH] s => s.input.trigger_strength.get();
     SID_RUMBLE_STRENGTH = 75: rumble_strength, set_rumble_strength, f32, [RUMBLE_STRENGTH] s => s.input.rumble_strength.get();

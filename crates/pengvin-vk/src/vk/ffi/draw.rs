@@ -177,6 +177,7 @@ commands! {
     cmd_set_rasterizer_discard_enable: SetValue = c"vkCmdSetRasterizerDiscardEnable" or c"vkCmdSetRasterizerDiscardEnableEXT" => DYNAMIC2,
     cmd_set_depth_clip_enable: SetValue = c"vkCmdSetDepthClipEnableEXT" => DEPTH_CLIP,
     cmd_set_conservative_rasterization_mode: SetValue = c"vkCmdSetConservativeRasterizationModeEXT" if conservative_rasterization,
+    cmd_set_fragment_shading_rate: PFN_vkCmdSetFragmentShadingRateKHR = c"vkCmdSetFragmentShadingRateKHR" if fragment_shading_rate,
 
     create_shaders: PFN_vkCreateShadersEXT = c"vkCreateShadersEXT" from create_shaders_ext => OBJECT,
     destroy_shader: PFN_vkDestroyShaderEXT = c"vkDestroyShaderEXT" from destroy_shader_ext => OBJECT,

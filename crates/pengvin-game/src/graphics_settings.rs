@@ -440,7 +440,7 @@ graphics! {
     water_tessellation_quality: Quality = "waterTessellationQuality", FW_ADVANCED, 72, 0x12c, 0x6c38_43c, [Low, Low, Low, Low], "Water Tessellation", "The amount of geometric detail added to water surfaces.";
     weapon_max_texture_quality: Quality = "weaponMaxTextureQuality", FW_ADVANCED, 73, 0x130, 0x6c38_473, [Low, Medium, Medium, Medium], "Weapon Texture Quality", "Probably: top texture detail for weapons.";
     world_height_shadow_quality: f32 = "worldHeightShadowQuality", FW_ADVANCED, 74, 0x134, 0x6c38_4aa, [0.0, 0.0, 0.0, 0.0], "World Height Shadows", "The quality of the large scale shadows cast by the height of the world.";
-    vrs_enabled: bool = "vrsEnabled", FW_ADVANCED, 76, 0x139, 0x6c38_502, [Off, Off, Off, Off], "Variable Rate Shading", "PengVIn currently shades every pixel.";
+    vrs_enabled: bool = "vrsEnabled", FW_ADVANCED, 76, 0x139, 0x6c38_502, [Off, Off, Off, Off], "Variable Rate Shading", "Shades selected areas at lower pixel rates to reduce GPU load.";
     timecycle_quality: Quality = "timecycleQuality", FW_ADVANCED, 77, 0x13c, 0x6c38_52e, [Low, Medium, Medium, Medium], "Time of Day Quality", "Probably: detail of time-of-day lighting and sky.";
     manual_mip_bias: f32 = "manualMipBias", FW_ADVANCED, 78, 0x140, 0x6c38_565, [-1.5, 0.0, 0.0, 0.0], "Texture Mip Bias", "Negative sharpens textures but can shimmer.";
 }

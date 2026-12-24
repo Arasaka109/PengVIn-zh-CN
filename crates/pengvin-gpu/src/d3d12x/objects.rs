@@ -223,6 +223,7 @@ type Entries<T> = HashMap<[u8; 32], Slot<T>>;
 enum Slot<T> {
     Making {
         owner: Arc<StagePriority>,
+        behind: bool,
         delivery: Option<Delivery<T>>,
         ready: Option<Arc<AtomicBool>>,
     },
@@ -235,16 +236,30 @@ struct Slots<T> {
     slots: Mutex<Entries<T>>,
 }
 
+const WORTH_WAITING: std::time::Duration = std::time::Duration::from_millis(2);
+
+fn arrives<T>(delivery: &Delivery<T>) -> bool {
+    let asked = std::time::Instant::now();
+    while delivery.get().is_none() {
+        if asked.elapsed() >= WORTH_WAITING {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_micros(100));
+    }
+    true
+}
+
 struct Claim<'a, T> {
     slots: &'a Slots<T>,
     key: [u8; 32],
+    owner: Arc<StagePriority>,
     held: bool,
 }
 
 impl<T> Drop for Claim<'_, T> {
     fn drop(&mut self) {
         if self.held {
-            self.slots.resolve(self.key, None);
+            self.slots.give_up(&self.key, &self.owner);
         }
     }
 }
@@ -279,14 +294,29 @@ impl<T> Slots<T> {
         Some(Arc::clone(ready.get_or_insert_with(Default::default)))
     }
 
-    fn resolve(&self, key: [u8; 32], made: Option<&Arc<T>>) {
+    fn resolve(&self, key: [u8; 32], made: &Arc<T>) {
         let pending = {
             let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
-            match made {
-                Some(value) => slots.insert(key, Slot::Made(Arc::downgrade(value))),
-                None => slots.remove(&key),
+            if matches!(slots.get(&key), Some(Slot::Made(made)) if made.strong_count() != 0) {
+                return;
+            }
+            slots.insert(key, Slot::Made(Arc::downgrade(made)))
+        };
+        Self::tell(pending, Some(made));
+    }
+
+    fn give_up(&self, key: &[u8; 32], owner: &Arc<StagePriority>) {
+        let pending = {
+            let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+            match slots.get(key) {
+                Some(Slot::Making { owner: current, .. }) if Arc::ptr_eq(current, owner) => slots.remove(key),
+                _ => return,
             }
         };
+        Self::tell(pending, None);
+    }
+
+    fn tell(pending: Option<Slot<T>>, made: Option<&Arc<T>>) {
         if let Some(Slot::Making { delivery, ready, .. }) = pending {
             if let Some(waiters) = delivery {
                 let _ = waiters.set(made.cloned());
@@ -306,18 +336,25 @@ impl<T> Slots<T> {
         let mut waited_in_title = false;
         let made = loop {
             let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
-            let (owner, delivery) = match slots.get_mut(key) {
+            let (owner, delivery, behind) = match slots.get_mut(key) {
                 Some(Slot::Made(made)) => match made.upgrade() {
                     Some(live) => break live,
                     None => return Err(slots),
                 },
-                Some(Slot::Making { owner, delivery, .. }) => {
-                    (Arc::clone(owner), Arc::clone(delivery.get_or_insert_with(Default::default)))
+                Some(Slot::Making { owner, behind, delivery, .. }) => {
+                    (Arc::clone(owner), Arc::clone(delivery.get_or_insert_with(Default::default)), *behind && !pengvin_linux::thread::is_behind())
                 }
                 None => return Err(slots),
             };
             drop(slots);
             waited_in_title |= owner.register_wait();
+            if behind && !arrives(&delivery) {
+                let slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+                if matches!(slots.get(key), Some(Slot::Making { behind: true, .. })) {
+                    return Err(slots);
+                }
+                continue;
+            }
             #[cfg(test)]
             registry.waits(1);
             let made = pengvin_core::measurement::instruments::timed("shader.registry_wait_ns", || delivery.wait());
@@ -346,11 +383,15 @@ impl<T> Slots<T> {
             Err(vacant) => vacant,
         };
         let priority = StagePriority::current();
-        slots.insert(key, Slot::Making { owner: Arc::clone(&priority), delivery: None, ready: None });
+        let (delivery, ready) = match slots.remove(&key) {
+            Some(Slot::Making { delivery, ready, .. }) => (delivery, ready),
+            _ => (None, None),
+        };
+        slots.insert(key, Slot::Making { owner: Arc::clone(&priority), behind: pengvin_linux::thread::is_behind(), delivery, ready });
         drop(slots);
-        let mut claim = Claim { slots: self, key, held: true };
+        let mut claim = Claim { slots: self, key, owner: Arc::clone(&priority), held: true };
         let (made, how) = priority.make(make)?;
-        self.resolve(key, Some(&made));
+        self.resolve(key, &made);
         claim.held = false;
         Ok((made, how))
     }
@@ -876,6 +917,24 @@ pub(crate) fn internal_compute(vk: &backend::VkBackend, words: &[u32]) -> Result
         warm::handoff(&object);
     }
     Bound::compute(object).map(Arc::new)
+}
+
+pub(crate) fn internal_graphics(vk: &backend::VkBackend, stages: &[(u32, &[u32])]) -> Result<Arc<Bound>, String> {
+    let bits: Vec<u32> = stages.iter().map(|&(stage, _)| stage).collect();
+    let objects = stages.iter().zip(links(&bits)).map(|(&(stage, words), link)| {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"internal-graphics");
+        hash_spirv(&mut hasher, words);
+        let input = StageInput {
+            translation: *hasher.finalize().as_bytes(),
+            stage,
+            link,
+            subgroups: vk.shader_object_subgroups(stage, true),
+        };
+        stage_in(Registry::global(), vk, &input, &|_| None, &|_| None, &|| Spirv::plain(Ok(words.to_vec())), Asker::Title)
+            .map(|(object, _)| object)
+    });
+    Bound::graphics(vk.stage_set(), objects.collect::<Result<_, _>>()?).map(Arc::new)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

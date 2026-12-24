@@ -12,6 +12,7 @@ use crate::vk::provider::PageAction;
 
 use pengvin_win32::winmem as mem;
 
+pub mod arena;
 pub mod bind_stats;
 pub(crate) mod binds;
 mod dense;
@@ -426,13 +427,13 @@ pub(crate) fn asked_combined() -> Vec<(u64, u64)> {
 }
 
 // The title backs the two arenas first, then a 10 MiB CPU mirror, then
-// 28 MiB of descriptor tables. Align the tables to a residency boundary
-// by splitting off the leading MiB, without changing title page numbers.
-pub fn descriptor_heap_prefix(bytes: usize) -> usize {
+// 28 MiB of descriptor tables. Pools of their own align the arenas and the
+// tables to the card's 2 MiB pages, without changing title page numbers.
+pub fn graphics_heap_parts(bytes: usize) -> [usize; 3] {
     if bytes == 185 << 20 && get().and_then(Um::graphics_parameters).is_some() {
-        bytes % GRAIN as usize
+        [47 << 20, 100 << 20, 38 << 20]
     } else {
-        0
+        [bytes, 0, 0]
     }
 }
 
@@ -830,6 +831,12 @@ fn loaded() -> &'static Result<Um, String> {
             {
                 tracing::warn!(%why, "unified memory: no residency thread; title memory stays where it is first placed");
             }
+            let _ = pengvin_linux::thread::spawn(pengvin_linux::thread::Class::Background, "code residency", 0, || {
+                crate::topology::pin_background_worker();
+                while pengvin_linux::mem::touch_own_code().is_ok() {
+                    std::thread::sleep(CODE_RESIDENCY_PERIOD);
+                }
+            });
         });
     }
     um
@@ -1472,6 +1479,7 @@ fn heap_from_host(id: u32, at: u64, len: u64) -> bool {
 enum MapMode {
     Immediate,
     Deferred,
+    Later,
     Private,
 }
 
@@ -1521,13 +1529,14 @@ fn map_with(
         return false;
     }
     // The card's part is staged under the state lock before the table's shown bit says the title shows it, so a reach that sees the bit sees the entry too.
-    let step = crate::cpu_only::card_step(cpu_only, matches!(mode, MapMode::Deferred), true);
-    let now = stage_card(
-        step,
-        shows(name, offset, at, len, binds::Shadow::Follows),
-        &mut dead_pools,
-        matches!(mode, MapMode::Private),
-    );
+    let step = crate::cpu_only::card_step(cpu_only, matches!(mode, MapMode::Deferred | MapMode::Later), true);
+    let entry = shows(name, offset, at, len, binds::Shadow::Follows);
+    let now = if step == CardStep::Queue && matches!(mode, MapMode::Later) && dead_pools.is_empty() {
+        WAITING.stage_later(entry, MOST_LATER);
+        None
+    } else {
+        stage_card(step, entry, &mut dead_pools, matches!(mode, MapMode::Private))
+    };
     record_view(&mut state, at, len, id, offset, true);
     if let Some(Some(pool)) = state.pools.get_mut(id as usize) {
         pool.views += 1;
@@ -1626,6 +1635,7 @@ pub fn rescan_cpu_writes() {
 
 /// Send the written range even if it matches the feed's CPU shadow.
 pub fn writeback(at: u64, len: u64) {
+    arena::written(at as usize, len as usize);
     if let Some(um) = initialized() {
         um.door.announce(at, at + len);
     }
@@ -2534,6 +2544,7 @@ pub fn pressed() -> bool {
     PRESSED.load(Ordering::Relaxed)
 }
 const RESIDENCY_PERIOD: std::time::Duration = std::time::Duration::from_millis(100);
+const CODE_RESIDENCY_PERIOD: std::time::Duration = std::time::Duration::from_secs(1);
 const RESIDENCY_URGENT_STEP: u64 = 128 << 20;
 const RECENT_TICKS: u32 = 20;
 const IDLE_TICKS: u32 = 200;
@@ -2756,6 +2767,16 @@ fn shown_bytes(at: usize, len: usize) -> u64 {
     bytes
 }
 
+fn kept_over(kept: &BTreeMap<usize, KeptCpu>, at: usize, end: usize) -> usize {
+    let first = kept.range(..at).next_back();
+    first
+        .into_iter()
+        .chain(kept.range(at..end))
+        .filter(|(_, kept)| kept.shown && !kept.broken)
+        .map(|(&base, kept)| (base + kept.len).min(end).saturating_sub(base.max(at)))
+        .sum()
+}
+
 fn lives_in(state: &State, index: usize, at: usize, len: usize, lives: &mut Lives, gaps: &mut Vec<(usize, usize, usize)>) {
     let end = at.saturating_add(len);
     let mut done = at;
@@ -2764,6 +2785,11 @@ fn lives_in(state: &State, index: usize, at: usize, len: usize, lives: &mut Live
             gaps.push((index, done, lo - done));
         }
         done = hi;
+        let kept = kept_over(&state.kept, lo, hi);
+        if kept == hi - lo {
+            lives.vram += kept as u64;
+            continue;
+        }
         let Some(Some(pool)) = state.pools.get(id as usize) else {
             lives.nowhere += (hi - lo) as u64;
             continue;
@@ -2788,12 +2814,10 @@ fn lives_in(state: &State, index: usize, at: usize, len: usize, lives: &mut Live
 }
 
 fn residency() {
-    let pace = (Mutex::new(()), Condvar::new());
     let mut mirror = Mirror::default();
     let mut load = Load::default();
     loop {
-        let idle = lock(&pace.0);
-        drop(pace.1.wait_timeout(idle, RESIDENCY_PERIOD));
+        arena::pause(RESIDENCY_PERIOD);
         TICK.fetch_add(1, Ordering::Relaxed);
         if let Some(um) = get()
             && let Some(moves) = um.settle_residency(&mut mirror, &mut load)
@@ -3080,6 +3104,34 @@ fn pick_moves_with_available(
     ram_room: i64,
     available_ram: impl FnOnce() -> usize,
 ) -> Picked {
+    thread_local! {
+        static REACHES: std::cell::RefCell<Reaches> = const {
+            std::cell::RefCell::new(Reaches { coverage: Vec::new(), spans: Vec::new(), on_card: Vec::new() })
+        };
+    }
+    REACHES.with_borrow_mut(|reaches| {
+        pick_moves_in(reaches, snapshot, marks, tick, free, reserve, held, urgent, ram_room, available_ram)
+    })
+}
+
+struct Reaches {
+    coverage: Vec<PageReach>,
+    spans: Vec<(usize, Reached)>,
+    on_card: Vec<(u32, u32)>,
+}
+
+fn pick_moves_in(
+    Reaches { coverage, spans, on_card }: &mut Reaches,
+    snapshot: &Snapshot,
+    marks: &[(usize, usize, Keep)],
+    tick: u32,
+    free: u64,
+    reserve: u64,
+    held: u64,
+    urgent: bool,
+    ram_room: i64,
+    available_ram: impl FnOnce() -> usize,
+) -> Picked {
     let live = |id: u32| snapshot.pools.get(id as usize).and_then(Option::as_ref);
     let mut starts = Vec::with_capacity(snapshot.pools.len());
     let mut settled = Vec::with_capacity(snapshot.pools.len());
@@ -3091,8 +3143,10 @@ fn pick_moves_with_available(
             total += pages.len();
         }
     }
-    let mut coverage = vec![PageReach::default(); total];
-    let mut spans = Vec::with_capacity(marks.len());
+    coverage.clear();
+    coverage.resize(total, PageReach::default());
+    spans.clear();
+    on_card.clear();
     let add = |coverage: &mut [PageReach], spans: &mut Vec<(usize, Reached)>, id: u32, page: u32, reach: Reach, lo: u64, hi: u64| {
         let Some((want_card, bytes, _, pages, origin)) = live(id) else {
             return;
@@ -3147,7 +3201,7 @@ fn pick_moves_with_available(
             Keep::ReleasedImage => Reach::ReleasedImage,
         };
         pages_under(&snapshot.views, at, len, |id, page, lo, hi| {
-            add(&mut coverage, &mut spans, id, page, reach, lo, hi)
+            add(coverage, spans, id, page, reach, lo, hi)
         });
     }
     let show = |coverage: &mut [PageReach], spans: &mut Vec<(usize, Reached)>, later: bool| {
@@ -3158,11 +3212,11 @@ fn pick_moves_with_available(
         }
     };
     if snapshot.pools.iter().zip(&settled).any(|(pool, settled)| !settled && pool.as_ref().is_some_and(|p| p.0)) {
-        show(&mut coverage, &mut spans, false);
+        show(coverage, spans, false);
     }
     for &(at, len) in snapshot.kept.iter().chain(&snapshot.owned) {
         pages_under(&snapshot.views, at, len, |id, page, _, _| {
-            add(&mut coverage, &mut spans, id, page, Reach::Kept, 0, 0)
+            add(coverage, spans, id, page, Reach::Kept, 0, 0)
         });
     }
     let mut here = Vec::<Reached>::new();
@@ -3170,8 +3224,6 @@ fn pick_moves_with_available(
     let mut picked = Picked::default();
     let mut wanted: Vec<Pick> = Vec::new();
     let mut spare = Vec::new();
-    // Ranked only when something has to leave the card: with room and nothing to move, a pass needs no page's class.
-    let mut on_card: Vec<(u32, u32)> = Vec::new();
     let tight = free.saturating_sub(reserve).saturating_sub(held) < RESIDENCY_STEP;
     let mut borrowed = Vec::new();
     for (id, pool) in snapshot.pools.iter().enumerate() {
@@ -3198,7 +3250,7 @@ fn pick_moves_with_available(
                 on_card.push((id, i as u32));
                 continue;
             }
-            let class = if page.card { 0 } else { reach.class(*want_card, span, &spans, &mut here, &mut union) };
+            let class = if page.card { 0 } else { reach.class(*want_card, span, spans, &mut here, &mut union) };
             let home = home && !reach.released;
             let relieves = !page.card && ram_room < 0;
             if !page.card && class == 0 && !home && !relieves {
@@ -3254,7 +3306,7 @@ fn pick_moves_with_available(
         return picked;
     }
     if settled.contains(&true) {
-        show(&mut coverage, &mut spans, true);
+        show(coverage, spans, true);
     }
     let step = if urgent { RESIDENCY_URGENT_STEP } else { RESIDENCY_STEP };
     let mut room = free as i64 - reserve as i64;
@@ -3282,7 +3334,7 @@ fn pick_moves_with_available(
                 let span = (u64::from(i) * GRAIN, (u64::from(i) * GRAIN + GRAIN).min(*bytes));
                 let reach = coverage[starts[id as usize] + i as usize];
                 Some(Pick {
-                    class: reach.class(*want_card, span, &spans, &mut here, &mut union),
+                    class: reach.class(*want_card, span, spans, &mut here, &mut union),
                     priority: page.activity.priority(tick, page.last),
                     last: page.last,
                     id,
@@ -3545,7 +3597,10 @@ impl Um {
         }
         let tick = TICK.load(Ordering::Relaxed);
         let mut marks: Vec<_> = lock(&MARKS).1.values().copied().collect();
-        if let Some(base) = self.graphics_parameters() {
+        let parameters = self.graphics_parameters();
+        if !arena::keep(self, parameters)
+            && let Some(base) = parameters
+        {
             // The busiest compute parameters straddle the 16 and 34 MiB boundaries.
             marks.extend([14, 32].map(|mib| (base + (mib << 20), 4 << 20, Keep::Card)));
         }
@@ -3762,6 +3817,7 @@ const VA_STRIPE_SHIFT: u32 = 25; // 32 MiB per stripe, matching RADV_AMDGPU_UM_V
 /// The most VA stripes one `bind` call locks, so a wide flush does not hold all 64 stripes across concurrent maps.
 const MAX_BIND_STRIPES: u32 = 4;
 const MAX_WAITING: usize = 64;
+const MOST_LATER: usize = 256;
 
 fn va_stripes_mask(at: usize, len: usize) -> u64 {
     if len == 0 {
@@ -3980,14 +4036,32 @@ pub fn reclaim_vram_for_resize() {
 /// Entries a mapping thread staged to bind at once are bound here too: `card_shows` counts them as shown from staging,
 /// so work submitted before their own `bind` must not run ahead of them.
 pub fn flush_pending_reveals() -> u64 {
-    flush_waiting(None, |_| true, bind_stats::Why::Other)
+    flush_waiting(None, |o| o != binds::Order::Later, bind_stats::Why::Other)
 }
 
 pub fn flush_at_queue_point() -> u64 {
     if !WAITING.public_busy() {
         return 0;
     }
-    flush_waiting(None, |o| !o.is_private(), bind_stats::Why::QueuePoint)
+    flush_waiting(None, binds::Order::at_queue_point, bind_stats::Why::QueuePoint)
+}
+
+pub fn waits_later(at: usize, len: usize) -> bool {
+    WAITING.waits_later(at as u64, at.saturating_add(len) as u64)
+}
+
+pub fn card_needs(at: usize, len: usize) {
+    WAITING.needed(at as u64, at.saturating_add(len) as u64);
+}
+
+pub fn show_one_later() -> bool {
+    let Some((at, end)) = WAITING.first_later() else {
+        return false;
+    };
+    if flush_waiting(Some((at as usize, (end - at) as usize)), |o| o == binds::Order::Later, bind_stats::Why::Other) != 0 {
+        WAITING.needed(at, end);
+    }
+    true
 }
 
 /// Binds the entries waiting over `[at, at + len)`, the lists of mapping threads included.
@@ -4019,7 +4093,7 @@ pub fn defer_in_order<T>(f: impl FnOnce() -> T) -> T {
     let put = Put(DEFERRED.with(|d| d.replace(true)));
     let out = f();
     drop(put);
-    if WAITING.len() > MAX_WAITING {
+    if WAITING.public_len() > MAX_WAITING {
         flush_waiting(None, |o| o == binds::Order::Next, bind_stats::Why::Other);
     }
     out
@@ -4061,6 +4135,13 @@ pub fn show_pages(id: u32, offset: u64, len: usize, at: usize) -> bool {
     );
     let access = if gpu_only { Access::None } else { Access::ReadWrite };
     map(id, offset, len, at, access, true, is_deferred())
+}
+
+pub fn show_pages_later(id: u32, offset: u64, len: usize, at: usize) -> bool {
+    if (at | len | offset as usize) & (K64 - 1) != 0 || len == 0 || !inside(at, len) || crate::gpu_only::touches(at, len) {
+        return false;
+    }
+    map_with(id, offset, len, at, Access::ReadWrite, true, MapMode::Later)
 }
 
 /// [`show_pages`] for consecutive title addresses whose `pieces` `(pool, offset, bytes)` follow each other virtually.

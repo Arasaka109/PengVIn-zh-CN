@@ -1,6 +1,8 @@
-import { Ink, Action, ActionKind, Icon, Glyph, PageTitle, SectionTitle, BodyText, Caption, MonoText } from "../../crates/pengvin-gui/ui/kit.slint";
+import { Ink, Locale, Pressable, MenuCard, ChoiceList, ScrollView, Action, ActionKind, Icon, Glyph, PageTitle, SectionTitle, BodyText, Caption, MonoText } from "../../crates/pengvin-gui/ui/kit.slint";
 import { FramedWindow, TitleBar } from "../../crates/pengvin-gui/ui/window.slint";
 import { LogPane } from "../../crates/pengvin-gui/ui/log.slint";
+// The window's language, which the installer sets and fills in.
+export { Locale }
 
 export enum State { checking, ready, running, stopping, stopped, failed, installed }
 
@@ -51,9 +53,47 @@ component Note inherits HorizontalLayout {
     }
 }
 
+// The title bar's language button: a globe and the shown language's code. It opens the list of languages under it.
+component LanguageMenu inherits Pressable {
+    in property <string> short;
+    in property <[string]> model;
+    in property <int> current;
+    callback picked(int);
+    height: 32px; width: row.preferred-width;
+    feedback-radius: Ink.control-radius;
+    accessible-role: combobox; accessible-label: Locale.t("Language"); accessible-value: root.short;
+    activate => { menu.show(); }
+    row := HorizontalLayout {
+        padding-left: 9px; padding-right: 10px; spacing: 6px;
+        VerticalLayout { alignment: center; Glyph { name: "globe"; colour: Ink.muted; width: 15px; height: 15px; } }
+        Text { text: root.short; color: Ink.muted; font-size: Ink.caption-size; font-weight: Ink.semibold; vertical-alignment: center; }
+    }
+    // Five rows show, the system's language and four others; a longer list scrolls.
+    menu := PopupWindow {
+        x: root.width - self.width; y: root.height + 4px;
+        width: 232px; height: min(list.height, 5 * 36px - 2px) + 8px;
+        MenuCard {
+            grow-x: self.width; settled: true;
+            scroller := ScrollView {
+                x: 4px; y: 4px; width: parent.width - 8px; height: parent.height - 8px;
+                content-width: self.visible-width;
+                // The list is no layout, so Slint would size the content to the view and leave nothing to scroll.
+                content-height: list.height;
+                // It opens with the chosen language in view.
+                init => { self.content-y = max(self.visible-height - list.height, min(0px, -(root.current - 2) * 36px)); }
+                list := ChoiceList {
+                    width: scroller.visible-width; soft: true; wash: Ink.control-hover;
+                    model: root.model; current: root.current;
+                    picked(index) => { root.picked(index); menu.close(); }
+                }
+            }
+        }
+    }
+}
+
 export component Installer inherits FramedWindow {
     callback minimize-requested <=> root.request-minimize;
-    title: "Install PengVIn";
+    title: Locale.t("Install PengVIn");
     preferred-width: 1010px; preferred-height: 680px;
     min-width: 800px; min-height: 530px;
     in property <State> state;
@@ -80,6 +120,21 @@ export component Installer inherits FramedWindow {
     in-out property <bool> show-log;
     // The installer's release and commit, to tell one download from another.
     in property <string> version;
+    // The English text of these messages comes from the installer: the window translates it, and puts the value in
+    // the place of its one placeholder, as in "Install {tool} and try again."
+    in property <string> failure-value;
+    in property <string> packages-value;
+    in property <string> rust-value;
+    in property <string> detail-value;
+    // The language menu: following the desktop first, then each language by its own name.
+    in property <[string]> languages;
+    in property <int> language-index;
+    // The shown language's code, as "PT-BR".
+    in property <string> language-short;
+    callback pick-language(int);
+    pure function say(text: string, value: string) -> string {
+        return value == "" ? Locale.t(text) : Locale.fill(Locale.t(text), "", value);
+    }
     callback start();
     callback check();
     callback stop();
@@ -89,21 +144,21 @@ export component Installer inherits FramedWindow {
     private property <bool> retry: root.state == State.failed || root.state == State.stopped;
     private property <bool> welcome: root.state == State.ready;
     private property <bool> compact: self.width < 920px;
-    private property <string> heading: root.state == State.checking ? "Checking this computer"
-        : root.welcome ? "Install PengVIn" : root.finished ? "PengVIn is installed"
-        : root.state == State.stopped ? "Installation stopped" : root.state == State.stopping ? "Stopping installation"
-        : root.state == State.failed ? "Installation failed" : root.step == 1 ? "Installing system packages"
-        : root.step == 2 ? "Setting up Rust" : root.step == 3 ? "Setting up Radicle"
-        : root.step == 4 ? "Downloading PengVIn" : root.step == 5 ? "Building PengVIn" : "Checking this computer";
-    private property <string> summary: root.failure != "" ? root.failure
-        : root.welcome ? "The stable release will be built on this computer and added to your applications."
-        : root.finished ? "Open PengVIn here or from your applications menu."
-        : root.state == State.stopped ? "You can reuse the files already downloaded."
-        : !root.running ? "" : root.step == 1 ? "Your system may ask for permission to install missing packages."
-        : root.step == 2 ? "The build uses the Rust version selected by PengVIn."
-        : root.step == 3 ? "Radicle will keep the signed source available for updates."
-        : root.step == 4 ? "PengVIn checks the maintainer’s signature before building the downloaded source."
-        : root.step == 5 ? "The first build can take several minutes. You can leave this window in the background." : "";
+    private property <string> heading: root.state == State.checking ? Locale.t("Checking this computer")
+        : root.welcome ? Locale.t("Install PengVIn") : root.finished ? Locale.t("PengVIn is installed")
+        : root.state == State.stopped ? Locale.t("Installation stopped") : root.state == State.stopping ? Locale.t("Stopping installation")
+        : root.state == State.failed ? Locale.t("Installation failed") : root.step == 1 ? Locale.t("Installing system packages")
+        : root.step == 2 ? Locale.t("Setting up Rust") : root.step == 3 ? Locale.t("Setting up Radicle")
+        : root.step == 4 ? Locale.t("Downloading PengVIn") : root.step == 5 ? Locale.t("Building PengVIn") : Locale.t("Checking this computer");
+    private property <string> summary: root.failure != "" ? root.say(root.failure, root.failure-value)
+        : root.welcome ? Locale.t("The stable release will be built on this computer and added to your applications.")
+        : root.finished ? Locale.t("Open PengVIn here or from your applications menu.")
+        : root.state == State.stopped ? Locale.t("You can reuse the files already downloaded.")
+        : !root.running ? "" : root.step == 1 ? Locale.t("Your system may ask for permission to install missing packages.")
+        : root.step == 2 ? Locale.t("The build uses the Rust version selected by PengVIn.")
+        : root.step == 3 ? Locale.t("Radicle will keep the signed source available for updates.")
+        : root.step == 4 ? Locale.t("PengVIn checks the maintainer’s signature before building the downloaded source.")
+        : root.step == 5 ? Locale.t("The first build can take several minutes. You can leave this window in the background.") : "";
     HorizontalLayout {
         init => { Ink.focus-visible = true; }
         x: 0; y: 0; width: root.width; height: root.height;
@@ -118,20 +173,20 @@ export component Installer inherits FramedWindow {
                     VerticalLayout {
                         spacing: 1px;
                         SectionTitle { text: "PengVIn"; }
-                        Caption { text: "Installer"; }
+                        Caption { text: Locale.t("Installer"); }
                     }
                     Rectangle { horizontal-stretch: 1; }
                 }
                 Rectangle { height: 25px; }
-                for label[index] in ["Check this computer", "System packages", "Rust", "Radicle", "Download PengVIn", "Build and install"]: Step {
+                for label[index] in [Locale.t("Check this computer"), Locale.t("System packages"), "Rust", "Radicle", Locale.t("Download PengVIn"), Locale.t("Build and install")]: Step {
                     label: label;
                     active: root.step == index && !root.retry && !root.welcome;
                     failed: root.step == index && root.state == State.failed;
                     done: root.step > index || (root.welcome && index == 1 && root.packages == "Already installed");
                     machine: index == 0 ? root.machine : "";
                     graphics: index == 0 ? root.graphics : "";
-                    detail: index == 1 ? root.packages : index == 2 ? root.rust : index == 3 && self.done ? "Identity and node ready"
-                        : index == 4 && self.done ? "Signature verified" : index == 5 && self.done ? "Added to applications" : "";
+                    detail: index == 1 ? root.say(root.packages, root.packages-value) : index == 2 ? root.say(root.rust, root.rust-value) : index == 3 && self.done ? Locale.t("Identity and node ready")
+                        : index == 4 && self.done ? Locale.t("Signature verified") : index == 5 && self.done ? Locale.t("Added to applications") : "";
                 }
                 Rectangle { vertical-stretch: 1; }
                 if root.version != "": Caption { text: root.version; font-size: 11px; }
@@ -142,21 +197,21 @@ export component Installer inherits FramedWindow {
             padding: root.compact ? 24px : 32px; spacing: 16px;
             HorizontalLayout {
                 PageTitle { text: root.heading; horizontal-stretch: 1; }
-                Rectangle { width: bar.controls-width; }
+                Rectangle { width: bar.controls-width + language.width + 8px; }
             }
             if root.summary != "": BodyText { text: root.summary; }
-            if root.welcome && root.warning != "": BodyText { text: root.warning; color: Ink.warn-text; }
+            if root.welcome && root.warning != "": BodyText { text: Locale.t(root.warning); color: Ink.warn-text; }
             // Install adds missing packages itself, through the password prompt. Running the command by hand is
             // optional, so it stays folded until asked for, and opens by itself only after a failure.
             if root.welcome && root.command != "" && !root.own-command: HorizontalLayout {
                 spacing: 8px;
-                Caption { text: "Install PengVIn adds the missing system packages with your password."; vertical-alignment: center; }
-                Action { label: "Run it yourself"; icon: "terminal"; kind: ActionKind.quiet; activate => { root.own-command = true; } }
+                Caption { text: Locale.t("Install PengVIn adds the missing system packages with your password."); vertical-alignment: center; }
+                Action { label: Locale.t("Run it yourself"); icon: "terminal"; kind: ActionKind.quiet; activate => { root.own-command = true; } }
                 Rectangle { horizontal-stretch: 1; }
             }
             if (root.retry || (root.welcome && root.own-command)) && root.command != "": VerticalLayout {
                 spacing: 10px;
-                Caption { text: "Run this in a terminal, then check again."; }
+                Caption { text: Locale.t("Run this in a terminal, then check again."); }
                 Rectangle {
                     background: Ink.well; border-radius: Ink.control-radius;
                     VerticalLayout {
@@ -172,26 +227,26 @@ export component Installer inherits FramedWindow {
                 HorizontalLayout {
                     spacing: 8px; alignment: LayoutAlignment.start;
                     Action {
-                        label: root.copied ? "Copied" : "Copy command"; icon: root.copied ? "check" : "copy"; kind: ActionKind.quiet;
+                        label: root.copied ? Locale.t("Copied") : Locale.t("Copy command"); icon: root.copied ? "check" : "copy"; kind: ActionKind.quiet;
                         activate => { line.select-all(); line.copy(); line.clear-selection(); root.copied = true; }
                     }
-                    Action { label: "Check again"; icon: "refresh"; kind: ActionKind.quiet; activate => { root.check(); } }
+                    Action { label: Locale.t("Check again"); icon: "refresh"; kind: ActionKind.quiet; activate => { root.check(); } }
                 }
             }
             // The command takes the notes' place while it is open, so a long one still fits the window.
             if root.welcome && !root.show-log && !(root.own-command && root.command != ""): VerticalLayout {
                 padding-top: 12px; spacing: 24px;
-                Note { icon: "cpu"; label: "Local build"; detail: "Installing the build tools and compiling PengVIn can take several minutes."; }
-                Note { icon: "shield"; label: "Signed updates"; detail: "The launcher gets future releases directly from Radicle."; }
-                Note { icon: "globe"; label: "Peer connections"; detail: root.existing ? "Radicle will use your existing identity. Peers can see your IP address." : "Radicle will create a random alias on this computer. Peers can see your IP address."; }
+                Note { icon: "cpu"; label: Locale.t("Local build"); detail: Locale.t("Installing the build tools and compiling PengVIn can take several minutes."); }
+                Note { icon: "shield"; label: Locale.t("Signed updates"); detail: Locale.t("The launcher gets future releases directly from Radicle."); }
+                Note { icon: "globe"; label: Locale.t("Peer connections"); detail: root.existing ? Locale.t("Radicle will use your existing identity. Peers can see your IP address.") : Locale.t("Radicle will create a random alias on this computer. Peers can see your IP address."); }
             }
-            if root.welcome && root.show-log: Caption { text: root.existing ? "Radicle peers see your existing identity and IP address." : "Radicle peers see a new random alias and your IP address."; }
+            if root.welcome && root.show-log: Caption { text: root.existing ? Locale.t("Radicle peers see your existing identity and IP address.") : Locale.t("Radicle peers see a new random alias and your IP address."); }
             if root.running: VerticalLayout {
                 vertical-stretch: 0; spacing: 8px;
                 Rectangle {
                     height: 6px; border-radius: 3px; background: Ink.line-soft;
                     accessible-role: progress-indicator; accessible-label: root.heading;
-                    accessible-value: root.percent >= 0 ? "\{root.percent}%" : "Step \{root.step + 1} of 6";
+                    accessible-value: root.percent >= 0 ? "\{root.percent}%" : Locale.fill(Locale.t("Step {step} of 6"), "step", root.step + 1);
                     Rectangle {
                         x: 0; width: parent.width * (root.percent >= 0 ? root.percent / 100 : root.step / 6);
                         border-radius: 3px; background: Ink.accent; clip: true;
@@ -219,27 +274,27 @@ export component Installer inherits FramedWindow {
                             }
                         }
                     }
-                    Caption { text: root.detail; wrap: no-wrap; overflow: elide; horizontal-stretch: 1; min-width: 0px; vertical-alignment: center; }
+                    Caption { text: root.say(root.detail, root.detail-value); wrap: no-wrap; overflow: elide; horizontal-stretch: 1; min-width: 0px; vertical-alignment: center; }
                     if root.transfer != "": MonoText { text: root.transfer; color: Ink.muted; width: 90px; horizontal-alignment: right; vertical-alignment: center; }
                     if root.speed != "": MonoText { text: root.speed; color: Ink.muted; width: 108px; horizontal-alignment: right; vertical-alignment: center; }
                     MonoText { text: root.elapsed; color: Ink.muted; width: 44px; horizontal-alignment: right; vertical-alignment: center; }
                     if root.percent >= 0: MonoText { text: "\{root.percent}%"; width: 40px; horizontal-alignment: right; vertical-alignment: center; }
                 }
             }
-            if root.show-log: LogPane { name: "Installation log"; text: root.output; source: root.attempt; vertical-stretch: 1; min-height: 80px; }
+            if root.show-log: LogPane { name: Locale.t("Installation log"); text: root.output; source: root.attempt; vertical-stretch: 1; min-height: 80px; }
             if !root.show-log: Rectangle { vertical-stretch: 1; }
             HorizontalLayout {
                 spacing: 8px; height: 42px;
                 if root.output != "": Action {
-                    icon: "terminal"; label: root.show-log ? "Hide log" : "Show log";
+                    icon: "terminal"; label: root.show-log ? Locale.t("Hide log") : Locale.t("Show log");
                     kind: ActionKind.quiet; target-height: 42px; horizontal-padding: 12px;
                     activate => { root.show-log = !root.show-log; }
                 }
                 Rectangle { horizontal-stretch: 1; }
-                if root.running && root.can-stop: Action { label: "Stop"; kind: ActionKind.quiet; activate => { root.stop(); } }
-                if root.finished || root.retry: Action { label: "Close"; kind: ActionKind.quiet; activate => { root.close(); } }
+                if root.running && root.can-stop: Action { label: Locale.t("Stop"); kind: ActionKind.quiet; activate => { root.stop(); } }
+                if root.finished || root.retry: Action { label: Locale.t("Close"); kind: ActionKind.quiet; activate => { root.close(); } }
                 if root.welcome || root.retry || root.finished: Action {
-                    label: root.welcome ? "Install PengVIn" : root.finished ? "Open PengVIn" : "Try again";
+                    label: root.welcome ? Locale.t("Install PengVIn") : root.finished ? Locale.t("Open PengVIn") : Locale.t("Try again");
                     icon: root.welcome ? "download" : root.finished ? "arrow-up-right" : "refresh";
                     kind: ActionKind.primary; target-height: 42px; horizontal-padding: 18px;
                     activate => { if root.finished { root.open(); } else { root.start(); } }
@@ -251,5 +306,10 @@ export component Installer inherits FramedWindow {
     bar := TitleBar {
         x: 0; y: 0; width: root.width;
         action(command) => { root.handle-window-action(command); }
+        language := LanguageMenu {
+            x: parent.width - bar.pad - bar.controls-width - 8px - self.width; y: (parent.height - self.height) / 2;
+            short: root.language-short; model: root.languages; current: root.language-index;
+            picked(index) => { root.pick-language(index); }
+        }
     }
 }

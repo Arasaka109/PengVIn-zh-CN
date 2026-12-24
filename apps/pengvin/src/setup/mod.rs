@@ -6,6 +6,7 @@ mod rr;
 mod sdk;
 pub mod tool;
 
+use pengvin_core::config::en;
 use pengvin_core::diagnostics::StartupStep;
 use pengvin_game::resolution::Upscaler;
 use pengvin_gpu::external::dlss;
@@ -59,7 +60,7 @@ impl Step {
             Self::Fsr4 => "AMD FSR",
             Self::FsrMfg => "FSR Multi-Frame Generation",
             Self::RayRegeneration => "AMD Ray Regeneration",
-            Self::Dlssnr => "Neural rendering (DLSSNR-AMD)",
+            Self::Dlssnr => en("Neural rendering (DLSSNR-AMD)"),
             Self::Dlss => "DLSS",
             Self::Dlssg => "DLSS Frame Generation",
             Self::Xess => "Intel XeSS",
@@ -279,7 +280,7 @@ fn save(settings: &Settings, steps: &[Step], dir: &Path, dry_run: bool, reporter
                 continue;
             }
             std::fs::create_dir_all(&folder).at(folder.display())?;
-            reporter.installing(&format!("Saving {}…", file.name));
+            reporter.installing_named(en("Saving {name}…"), &file.name);
             sdk::fetch(&file.url, file.sha256, &to, reporter)?;
         }
     }
@@ -419,7 +420,7 @@ pub(crate) fn remove_in_state(
     };
     let _lock = lock::acquire(&deps.join("setup.lock"), &holder, "setup")?;
     for &step in steps {
-        reporter.installing(&format!("Removing {}…", step.title()));
+        reporter.installing_named(en("Removing {name}…"), step.title());
         match step {
             Step::Mesa => mesa::Mesa::of(settings).remove(settings, reporter)?,
             Step::Fsr4 => remove_path(&settings.paths.fsr4())?,

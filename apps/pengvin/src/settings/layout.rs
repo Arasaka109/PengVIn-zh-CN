@@ -56,6 +56,7 @@ rows! {
             "title.add_ons" Both NextLaunch,
             "title.first_person" Both NextLaunch,
             "title.fast_simulation" Both NextLaunch,
+            "title.fast_lighting" Both NextLaunch,
             "title.splash" Both NextLaunch,
             "title.menu" Launcher NextLaunch,
         ],
@@ -119,6 +120,7 @@ rows! {
             "display.dlss_preset" Both Live,
             "display.ray_reconstruction" Both NextLaunch,
             "display.ray_regeneration" Launcher NextLaunch,
+            "display.full_regeneration" Launcher NextLaunch,
             "display.anti_aliasing" Both Live,
         ],
         "Neural rendering": [
@@ -183,6 +185,7 @@ rows! {
             "input.keyboard_mouse" Both NextLaunch,
             "input.keyboard_to_title" Hidden NextLaunch,
             "input.key_binds" Launcher NextLaunch,
+            "input.phone_walk" Both Live,
             "input.mark_key" Launcher NextLaunch,
             "input.style" Hidden NextLaunch,
         ],
@@ -359,6 +362,28 @@ mod tests {
             assert!(entries.iter().any(|entry| entry.key == row.key), "{} is not a setting", row.key);
             assert!(seen.insert(row.key), "{} shows twice", row.key);
         }
+    }
+
+    /// The launcher shows a setting's text through its translations, whose template a scan of the sources writes:
+    /// a title, help line, group or choice declared where the scan does not look would show only in English.
+    #[test]
+    fn every_setting_text_is_in_the_translation_template() {
+        use pengvin_core::config::Shape;
+        let template = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../crates/pengvin-gui/translations/pengvin.pot")).unwrap();
+        let listed = |text: &str| template.contains(&format!("msgid \"{}\"\n", text.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n")));
+        let mut texts: Vec<String> = GROUPS.iter().chain(graphics_ui::GROUPS.iter().map(|group| &group.title)).map(|name| name.to_string()).collect();
+        for entry in entries() {
+            texts.extend([entry.title.clone(), entry.help.to_owned(), entry.group.to_owned()]);
+            if let Some((row, _)) = find(&entry.key) {
+                texts.extend([row.group.to_owned(), row.section.to_owned()]);
+            }
+            if let Shape::Choice { options, .. } = &entry.shape {
+                texts.extend(options.iter().map(|option| option.label.to_string()));
+            }
+        }
+        texts.retain(|text| text.chars().any(char::is_alphabetic) && !listed(text));
+        texts.dedup();
+        assert!(texts.is_empty(), "not in the template, so shown in English: {texts:?}\nWrite it: cargo test -p pengvin-gui -- --ignored update_template");
     }
 
     #[test]

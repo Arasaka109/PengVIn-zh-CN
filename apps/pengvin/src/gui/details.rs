@@ -2,10 +2,13 @@
 //! export has no summary field for come from its measured intervals through pengvin_core::bench_stats.
 
 use pengvin_core::bench_stats::{self, Segment};
+use pengvin_gui::locale::en;
 use serde_json::Value;
 use std::path::Path;
 
-pub const NOT_RECORDED: &str = "not recorded";
+use super::said;
+
+pub const NOT_RECORDED: &str = en("not recorded");
 
 const GRAPH_COLUMNS: usize = 160;
 /// The in-game page needs twenty intervals before it reports a percentile.
@@ -96,8 +99,8 @@ fn measured_work(export: &Value) -> Vec<Fact> {
         return Vec::new();
     };
     let Some(samples) = segment["work_samples"].as_u64().filter(|&n| n > 0) else { return Vec::new() };
-    let mut facts = vec![Fact { label: "Frames sampled", value: super::replay::number(samples) }];
-    for (label, key) in [("Draw calls", "draws"), ("On-demand shader compiles", "urgent_compiles"), ("On-demand shader links", "urgent_links")] {
+    let mut facts = vec![Fact { label: en("Frames sampled"), value: super::replay::number(samples) }];
+    for (label, key) in [(en("Draw calls"), "draws"), (en("On-demand shader compiles"), "urgent_compiles"), (en("On-demand shader links"), "urgent_links")] {
         if let Some(count) = segment["observed_work"][key].as_u64() {
             facts.push(Fact { label, value: super::replay::number(count) });
         }
@@ -296,8 +299,8 @@ fn system(export: &Value) -> Vec<Fact> {
     vec![
         fact("CPU", provenance["cpu"].as_str()),
         fact("GPU", provenance["gpu"].as_str()),
-        fact("Driver", provenance["driver"].as_str()),
-        fact("Kernel", provenance["kernel_release"].as_str()),
+        fact(en("Driver"), provenance["driver"].as_str()),
+        fact(en("Kernel"), provenance["kernel_release"].as_str()),
     ]
 }
 
@@ -309,21 +312,21 @@ pub(super) fn upscaler(value: &str) -> String {
         tag if tag.starts_with("dlss_") => pengvin_gpu::external::dlss::Active::ALL.into_iter().find(|p| p.tag() == tag).map_or(tag, |p|p.name()),
         "xess" => "XeSS",
         "fsr3" => "FSR 3.1",
-        "title" => "Built-in TAAU",
-        "off" => "Native",
+        "title" => en("Built-in TAAU"),
+        "off" => en("Native"),
         _ => return value.to_owned(),
     };
     let quality = match quality {
-        "native" => "Native AA",
-        "ultra_quality" => "Ultra Quality",
-        "quality" => "Quality",
-        "balanced" => "Balanced",
-        "performance" => "Performance",
-        "ultra_performance" => "Ultra Performance",
-        "" => return family.to_owned(),
+        "native" => en("Native AA"),
+        "ultra_quality" => en("Ultra Quality"),
+        "quality" => en("Quality"),
+        "balanced" => en("Balanced"),
+        "performance" => en("Performance"),
+        "ultra_performance" => en("Ultra Performance"),
+        "" => return said(family, &[]),
         other => other,
     };
-    format!("{family} {quality}")
+    format!("{} {}", said(family, &[]), said(quality, &[]))
 }
 
 fn settings(export: &Value) -> Vec<Fact> {
@@ -336,22 +339,22 @@ fn settings(export: &Value) -> Vec<Fact> {
     };
     let frame_generation = provenance["frame_generation"]
         .as_bool()
-        .map(|enabled| if enabled { "On" } else { "Off" });
+        .map(|enabled| if enabled { en("On") } else { en("Off") });
     let shader_object_cache = serde_json::from_value::<pengvin_core::bench_stats::ShaderObjectCache>(
         provenance["shader_object_cache"].clone(),
     ).ok();
     let mut facts = vec![
         Fact {
-            label: "Render",
+            label: en("Render"),
             value: extent("render_extent_px").unwrap_or_else(not_recorded),
         },
         Fact {
-            label: "Output",
+            label: en("Output"),
             value: extent("output_extent_px").unwrap_or_else(not_recorded),
         },
-        fact("Upscaler", provenance["upscaler"].as_str().map(upscaler).as_deref()),
+        fact(en("Upscaler"), provenance["upscaler"].as_str().map(upscaler).as_deref()),
         Fact {
-            label: "Frame generation",
+            label: en("Frame generation"),
             value: frame_generation
                 .map(String::from)
                 .unwrap_or_else(not_recorded),
@@ -359,40 +362,43 @@ fn settings(export: &Value) -> Vec<Fact> {
     ];
     let menu = &export["evidence"]["launch_snapshot"]["menu"]["enabled"];
     if let Some(fov) = menu["fov_scale"].as_f64() {
-        facts.push(Fact { label: "Field of view", value: format!("{:.0}%", fov * 100.0) });
+        facts.push(Fact { label: en("Field of view"), value: format!("{:.0}%", fov * 100.0) });
     }
     if let Some(rows) = menu["fov_degrees"].as_array() {
-        let shown: Vec<String> = ["3rd foot", "3rd vehicle", "1st foot", "1st vehicle"]
+        let shown: Vec<String> = [en("3rd foot"), en("3rd vehicle"), en("1st foot"), en("1st vehicle")]
             .iter()
             .zip(rows)
             .map(|(name, deg)| match deg.as_u64() {
-                Some(0) | None => format!("{name} default"),
-                Some(d) => format!("{name} {d}\u{b0}"),
+                Some(0) | None => said(en("{view} default"), &[("view", &said(name, &[]))]),
+                Some(d) => format!("{} {d}\u{b0}", said(name, &[])),
             })
             .collect();
-        facts.push(Fact { label: "Field of view", value: shown.join(", ") });
+        facts.push(Fact { label: en("Field of view"), value: shown.join(", ") });
     }
     if let Some(taa) = menu["taa"].as_i64() {
-        facts.push(fact("Anti-aliasing", Some(crate::pengvin_menu::config::taa_mode_name(taa as i32))));
+        facts.push(fact(en("Anti-aliasing"), Some(crate::pengvin_menu::config::taa_mode_name(taa as i32))));
     }
     if let Some(blur) = menu["motion_blur"].as_bool() {
-        facts.push(fact("Motion blur", Some(if blur { "On" } else { "Off" })));
+        facts.push(fact(en("Motion blur"), Some(if blur { en("On") } else { en("Off") })));
     }
     if let Some(cache) = shader_object_cache {
         facts.push(Fact {
-            label: "Shader objects",
-            value: crate::benchmark::shader_object_cache_label(&cache),
+            label: en("Shader objects"),
+            value: said(
+                if cache.listed == 0 { en("Cold ({count} listed)") } else { en("Warm ({count} listed)") },
+                &[("count", &cache.listed.to_string())],
+            ),
         });
-        facts.push(fact("Shader-object key", Some(&cache.key)));
+        facts.push(fact(en("Shader-object key"), Some(&cache.key)));
     } else if let Some(cache) = provenance["cache"].as_str() {
         let state = match cache {
-            "cold" => "Cold",
-            "warm" => "Warm",
+            "cold" => en("Cold"),
+            "warm" => en("Warm"),
             other => other,
         };
-        facts.push(fact("Driver cache", Some(state)));
+        facts.push(fact(en("Driver cache"), Some(state)));
     } else {
-        facts.push(fact("Shader objects", None));
+        facts.push(fact(en("Shader objects"), None));
     }
     facts
 }

@@ -12,6 +12,7 @@ use super::compose::{Composer, Output, Overlays, PerfHud, Plane};
 use super::context::VkContext;
 use super::ffi::*;
 use super::hdr_surface::hdr10_format;
+use super::in_order::{self, Lead};
 use crate::vk::image::NativeImage;
 use pengvin_win32::window::NativeWindow;
 
@@ -298,6 +299,7 @@ struct FrameSlot {
     cmd: VkCommandBuffer,
     acquired: VkSemaphore,
     fence: Fence<'static>,
+    let_go: Option<Fence<'static>>,
     query: Option<Arc<CompositionQuery>>,
     pending: Option<Vec<Arc<NativeImage>>>,
     depth: Option<Arc<super::compose::Grid>>,
@@ -309,12 +311,17 @@ impl FrameSlot {
         Ok(Self {
             cmd,
             fence: ctx.fence()?,
+            let_go: None,
             acquired: ctx.create_binary_semaphore()?,
             query: None,
             pending: None,
             depth: None,
             motion: None,
         })
+    }
+
+    fn is_free(&self) -> Result<bool, VkError> {
+        Ok(self.pending.is_none() || self.fence.ctx.wait_fence_for(self.fence.raw, 0)?)
     }
 
     fn reuse(&mut self) -> Result<bool, VkError> {
@@ -478,6 +485,11 @@ impl Chain {
                 None => (self.ctx.dev.acquire_next_image_khr.unwrap())(self.ctx.device, self.raw, timeout, ready, VK_NULL_HANDLE, index),
             }
         }
+    }
+
+    fn acquire_free(&self, ready: VkSemaphore, let_go: VkFence, index: &mut u32) -> VkResult {
+        let _presenting = super::shown::presenting();
+        unsafe { (self.ctx.dev.acquire_next_image_khr.unwrap())(self.ctx.device, self.raw, 0, ready, let_go, index) }
     }
 }
 
@@ -1089,7 +1101,7 @@ impl SwapchainPresenter {
 
     /// `title_frame` is the title's frame current at its PresentX, for Anti-Lag's PRESENT update.
     pub fn present(&mut self, planes: &[Plane], title_frame: u64) -> Result<bool, VkError> {
-        self.present_sampled(&crate::frame::FrameContext::default(), planes, Output::for_planes(planes), title_frame, &mut None, &mut Vec::new())
+        self.present_sampled(&crate::frame::FrameContext::default(), planes, Output::for_planes(planes), title_frame, &mut None, &mut Vec::new(), None)
     }
 
     fn composition_query(
@@ -1121,6 +1133,7 @@ impl SwapchainPresenter {
         Some(Arc::clone(pool))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn present_sampled(
         &mut self,
         frame: &crate::frame::FrameContext,
@@ -1129,10 +1142,11 @@ impl SwapchainPresenter {
         title_frame: u64,
         attempt: &mut Option<PresentAttempt>,
         retired: &mut Vec<Arc<NativeImage>>,
+        lead: Option<&mut dyn Lead>,
     ) -> Result<bool, VkError> {
         self.invalidate_held()?;
         let slot = self.frame_index;
-        let presented = self.present_acquired(frame, planes, output, title_frame, attempt, retired);
+        let presented = self.present_acquired(frame, planes, output, title_frame, attempt, retired, lead);
         if let Err(VkError::Vulkan(op, VK_ERROR_DEVICE_LOST)) = &presented {
             let why = match *op {
                 "vkQueueSubmit2" => "VK_ERROR_DEVICE_LOST in vkQueueSubmit2",
@@ -1182,6 +1196,32 @@ impl SwapchainPresenter {
         None
     }
 
+    fn acquire_free(&mut self, slot: usize) -> Result<Option<(VkResult, bool)>, VkError> {
+        let let_go = match self.frames[slot].let_go.take() {
+            Some(fence) => {
+                VkError::check("vkResetFences(acquire)", unsafe {
+                    (self.ctx.dev.reset_fences)(self.ctx.device, 1, &fence.raw)
+                })?;
+                fence
+            }
+            None => self.ctx.fence()?,
+        };
+        let ready = self.frames[slot].acquired;
+        let mut index = 0;
+        let chain = &self.active.as_ref().expect("created before acquisition").chain;
+        let res = chain.acquire_free(ready, let_go.raw, &mut index);
+        if !present_accepted(res) {
+            self.frames[slot].let_go = Some(let_go);
+            return Ok(None);
+        }
+        self.held.push(Acquired { index, ready });
+        let free = self.ctx.wait_fence_for(let_go.raw, 0)?;
+        if free {
+            self.frames[slot].let_go = Some(let_go);
+        }
+        Ok(Some((res, free)))
+    }
+
     fn invalidate_held(&mut self) -> Result<(), VkError> {
         if self.held.is_empty() {
             return Ok(());
@@ -1206,6 +1246,7 @@ impl SwapchainPresenter {
         title_frame: u64,
         attempt: &mut Option<PresentAttempt>,
         retired: &mut Vec<Arc<NativeImage>>,
+        mut lead: Option<&mut dyn Lead>,
     ) -> Result<bool, VkError> {
         let mut observation = crate::frame::Observation(None);
         if planes.is_empty() || pengvin_win32::psm::ending() {
@@ -1244,11 +1285,22 @@ impl SwapchainPresenter {
             self.needs_recreate = true;
         }
         self.drop_dlssg_given_up()?;
+        let slot = self.frame_index;
+        if let Some(leading) = lead.as_deref_mut() {
+            let plain = !self.needs_recreate
+                && self.dlssg.is_none()
+                && self.active.as_ref().is_some_and(|a| a.chain.amd.is_none() && a.warp.is_none() && a.neural.is_none());
+            if !plain {
+                leading.alone();
+                lead = None;
+            } else if leading.waiting() && !self.frames[slot].is_free()? {
+                leading.go();
+            }
+        }
         if self.needs_recreate && !self.recreate_swapchain()? {
             return Ok(false);
         }
         self.mod_overlay.request(self.extent, &frame.hud);
-        let slot = self.frame_index;
         let flight = &mut self.frames[slot];
         if !flight.reuse()? {
             return Ok(false);
@@ -1289,10 +1341,21 @@ impl SwapchainPresenter {
 
         let acquire = crate::light::start();
         let acquiring = pengvin_core::diagnostics::perf::title::waiting(pengvin_core::diagnostics::perf::Subsystem::Acquire);
-        let Some(acq_res) = self.acquire_image(acquire_sem) else { return Ok(false) };
+        let mut early = None;
+        if let Some(leading) = lead.as_deref_mut().filter(|lead| lead.waiting()) {
+            let got = self.acquire_free(slot)?;
+            early = got.map(|(res, _)| res);
+            if !matches!(got, Some((_, true))) {
+                leading.go();
+            }
+        }
+        let Some(acq_res) = early.map_or_else(|| self.acquire_image(acquire_sem), Some) else { return Ok(false) };
         if acq_res == VK_ERROR_OUT_OF_DATE_KHR {
             // Made for the old swapchain's size.
             generation = None;
+            if let Some(leading) = lead.take() {
+                leading.alone();
+            }
             if !self.recreate_swapchain()? {
                 return Ok(false);
             }
@@ -1349,6 +1412,9 @@ impl SwapchainPresenter {
 
         self.ctx.begin_commands(cmd, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT)?;
         crate::vk::probe::began(cmd, 0, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
+        if lead.is_some() || in_order::own() {
+            self.ctx.memory_barrier(cmd);
+        }
         let benchmark = attempt.is_some() && self.amd().is_none();
         let query = if benchmark || crate::light::sample_gpu(crate::light::Stage::Composition) {
             self.composition_query(slot, attempt.as_ref())
@@ -1688,6 +1754,7 @@ impl SwapchainPresenter {
                 &gen_signals,
                 batch_done,
                 &hud_layers,
+                self.format.format,
                 v_scene,
                 fence,
             ).inspect_err(|_| {
@@ -1725,7 +1792,9 @@ impl SwapchainPresenter {
             } else {
                 batch.waits[0].stageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
             }
-            self.ctx.graphics_queue().submit_marked(self.ctx, batch.view(), fence, true)
+            lead.as_deref_mut()
+                .and_then(|lead| lead.with(&batch, fence))
+                .unwrap_or_else(|| self.ctx.graphics_queue().submit_marked(self.ctx, batch.view(), fence, true))
                 .inspect_err(|_| discard(&mut self.dlssg))?;
             self.frames[slot].pending = Some(std::mem::take(retired));
             if recorded.is_some() {

@@ -109,6 +109,7 @@ pub struct VkExtensions {
     pub compute_derivative_groups: [bool; 2],
     pub image_view_min_lod: bool,
     pub conservative_rasterization: bool,
+    pub fragment_shading_rate: bool,
     pub image_alignment_4k: bool,
     pub shader_module_identifier: bool,
     pub shader_clock: bool,
@@ -1134,6 +1135,8 @@ impl VkContext {
         let anti_lag_exts = avail_dev_exts.contains_key("VK_AMD_anti_lag");
         query!(q_anti_lag, VkExtensionFeatures::new(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ANTI_LAG_FEATURES_AMD),
             anti_lag_exts);
+        query!(q_vrs, vk::PhysicalDeviceFragmentShadingRateFeaturesKHR::default(),
+            avail_dev_exts.contains_key("VK_KHR_fragment_shading_rate"));
         query!(q_maint8, VkExtensionFeatures::new(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_8_FEATURES_KHR),
             avail_dev_exts.contains_key("VK_KHR_maintenance8"));
         query!(q_fault, vk::PhysicalDeviceFaultFeaturesEXT::default(),
@@ -1422,6 +1425,18 @@ impl VkContext {
             enabled_dev_exts.push(c"VK_EXT_conservative_rasterization".as_ptr());
             exts.conservative_rasterization = true;
         }
+        let want_vrs = crate::settings::settings().vrs_enabled
+            || crate::settings::settings().fast_lighting;
+        let mut en_vrs = vk::PhysicalDeviceFragmentShadingRateFeaturesKHR::default()
+            .pipeline_fragment_shading_rate(true);
+        if want_vrs
+            && avail_dev_exts.contains_key("VK_KHR_fragment_shading_rate")
+            && q_vrs.pipeline_fragment_shading_rate != 0
+        {
+            enabled_dev_exts.push(c"VK_KHR_fragment_shading_rate".as_ptr());
+            exts.fragment_shading_rate = true;
+            chain_en!(en_vrs);
+        }
         if avail_dev_exts.contains_key("VK_MESA_image_alignment_control")
             && q_align.enabled != 0
             && (align_props.supportedImageAlignmentMask & 4096) != 0
@@ -1603,8 +1618,8 @@ impl VkContext {
         }
 
         let base_device_count = enabled_dev_exts.len();
-        let ngx = ngx.filter(|_| driver_id == VK_DRIVER_ID_NVIDIA_PROPRIETARY)
-            .and_then(|sr| sr.device(instance, physical_device, &avail_dev_exts, &enabled_dev_exts));
+        let ngx = ngx.filter(|sr| sr.driver_id() == driver_id)
+            .and_then(|sr| sr.device(instance, physical_device, (&device_name, &device_id.device_uuid), &avail_dev_exts, &enabled_dev_exts));
         let dlssg = super::dlssg::provisioned()
             && super::dlssg::EXTENSIONS.iter().all(|e| avail_dev_exts.contains_key(e.to_str().unwrap_or_default()));
 
@@ -1773,6 +1788,20 @@ impl VkContext {
         super::image::set_format_support(format_support);
         if let Some(features) = &mut um_caps.features {
             features.quad_mask = unsafe { (inst.get_device_proc_addr)(device, c"vkCmdSetQuadMaskPENGVIN".as_ptr()) }.is_some();
+        }
+        super::labels::register();
+        if let Some(watch) = unsafe { load_device_fn::<WatchCuts>(inst.get_device_proc_addr, device, c"vkWatchCutsPENGVIN") } {
+            unsafe { watch(device, pengvin_core::cuts::live_word()) };
+            for (cut, name) in QUEUE_CUTS.iter().chain(DRIVER_CUTS) {
+                cut.register(name);
+            }
+        }
+        if let Some(facts) = unsafe { load_device_fn(inst.get_device_proc_addr, device, c"vkGetShaderOrderPENGVIN") } {
+            let context = unsafe { load_device_fn(inst.get_device_proc_addr, device, c"vkGetContextKeyPENGVIN") };
+            super::tape::order::install(facts, context);
+        }
+        if let Some(warm) = unsafe { load_device_fn(inst.get_device_proc_addr, device, c"vkCmdWarmPENGVIN") } {
+            super::tape::warm::install(warm);
         }
         if exts.device_fault
             && let Some(f) = unsafe { (inst.get_device_proc_addr)(device, c"vkGetDeviceFaultInfoEXT".as_ptr()) }
@@ -2373,6 +2402,21 @@ impl VkContext {
         allowed_types: u32,
     ) -> Result<Buffer<'_>, VkError> {
         self.create_buffer_families(size, usage, memory_props, bda, &self.shared_families, allowed_types)
+    }
+
+    #[track_caller]
+    pub fn create_fed_buffer(&self, size: u64, usage: VkFlags, shared: bool) -> Result<Buffer<'_>, VkError> {
+        let families: &[u32] = if shared { &self.shared_families } else { &[] };
+        let host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        let card = host | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        if self.host().provider.shows_device_memory
+            && let Some(kind) = self.find_memory_type(u32::MAX, card, 0)
+            && self.device_local_fits(kind, size)
+            && let Ok(buffer) = self.create_buffer_families(size, usage, card, true, families, 1 << kind)
+        {
+            return Ok(buffer);
+        }
+        self.create_buffer_families(size, usage, host, true, families, u32::MAX)
     }
 
     #[track_caller]
@@ -3230,15 +3274,52 @@ fn physical_devices(instance: VkInstance, inst: &VkInstanceFns) -> Result<Vec<Ph
     Ok(cards)
 }
 
+static QUEUE_CUTS: &[(pengvin_core::cuts::Cut, &str)] = &[
+    (pengvin_core::cuts::Cut::new(5), "queue-own-order"),
+    (pengvin_core::cuts::Cut::new(6), "queue-card-waits"),
+    (pengvin_core::cuts::Cut::new(7), "queue-empty-batches"),
+    (pengvin_core::cuts::Cut::new(8), "queue-blank-lists"),
+    (pengvin_core::cuts::Cut::new(9), "queue-joined-lists"),
+];
+
 fn device_name(props: &VkPhysicalDeviceProperties) -> String {
     let bytes = bytemuck::cast_slice::<_, u8>(&props.device_name);
     let len = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
     String::from_utf8_lossy(&bytes[..len]).into_owned()
 }
 
+type WatchCuts = unsafe extern "system" fn(VkDevice, *const u64);
+
+static DRIVER_CUTS: &[(pengvin_core::cuts::Cut, &str)] = &[
+    (pengvin_core::cuts::Cut::new(25), "barriers-exact-flush"),
+    (pengvin_core::cuts::Cut::new(30), "clears-linear"),
+    (pengvin_core::cuts::Cut::new(31), "clears-copy"),
+    (pengvin_core::cuts::Cut::new(33), "clears-pixel"),
+    (pengvin_core::cuts::Cut::new(37), "rows-wave-region"),
+    (pengvin_core::cuts::Cut::new(41), "shadows-engines"),
+    (pengvin_core::cuts::Cut::new(50), "packets-context"),
+    (pengvin_core::cuts::Cut::new(51), "packets-base"),
+    (pengvin_core::cuts::Cut::new(52), "packets-registers"),
+    (pengvin_core::cuts::Cut::new(70), "targets-hiz-events"),
+    (pengvin_core::cuts::Cut::new(71), "targets-hiz-stencil"),
+    (pengvin_core::cuts::Cut::new(72), "targets-export-order"),
+    (pengvin_core::cuts::Cut::new(73), "targets-depth-bins"),
+    (pengvin_core::cuts::Cut::new(74), "targets-dispatch-split"),
+    (pengvin_core::cuts::Cut::new(80), "groups-joined"),
+    (pengvin_core::cuts::Cut::new(81), "groups-tiles"),
+    (pengvin_core::cuts::Cut::new(105), "rays-walk"),
+];
+
 static DEVICE_FAULT: OnceLock<(VkDevice, PFN_vkGetDeviceFaultInfoEXT, u64)> = OnceLock::new();
 
 pub fn fault_window(reported: u64, precision: u64) -> (u64, u64) {
+    // RADV sign-extends 48-bit GPUVM fault addresses (e.g. `0xffff_8003_...`), while
+    // `vkGetBufferDeviceAddress` and our tracked spans store zero-extended 48-bit VAs.
+    let reported = if reported >> 47 == 0x1_ffff {
+        reported & ((1u64 << 48) - 1)
+    } else {
+        reported
+    };
     let mask = precision.max(1).next_power_of_two() - 1;
     let start = reported & !mask;
     (start, (reported | mask) - start + 1)
@@ -3617,6 +3698,51 @@ mod device_tests {
 #[cfg(test)]
 mod um_caps_tests {
     use super::*;
+
+    #[test]
+    fn fault_window_normalizes_canonical_48_bit_sign_extension_and_aligns_precision() {
+        let cases = [
+            (
+                "radv sign-extended high va",
+                0xffff_8003_872d_2000,
+                4096,
+                (0x0000_8003_872d_2000, 4096),
+            ),
+            (
+                "radv sign-extended top 48-bit page",
+                0xffff_ffff_ffff_f123,
+                4096,
+                (0x0000_ffff_ffff_f000, 4096),
+            ),
+            (
+                "zero-extended high va unchanged",
+                0x0000_8003_872d_2456,
+                4096,
+                (0x0000_8003_872d_2000, 4096),
+            ),
+            (
+                "low va unchanged",
+                0x0000_000f_ac40_1234,
+                65536,
+                (0x0000_000f_ac40_0000, 65536),
+            ),
+            (
+                "non-canonical upper bits preserved",
+                0x1234_8003_872d_2000,
+                4096,
+                (0x1234_8003_872d_2000, 4096),
+            ),
+            (
+                "exact precision 1",
+                0xffff_8000_0000_0005,
+                1,
+                (0x0000_8000_0000_0005, 1),
+            ),
+        ];
+        for (name, reported, precision, want) in cases {
+            assert_eq!(fault_window(reported, precision), want, "case {name}");
+        }
+    }
 
     #[test]
     fn probe_clock_requires_both_device_and_monotonic_raw_domains() {

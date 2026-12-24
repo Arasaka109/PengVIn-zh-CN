@@ -212,7 +212,6 @@ struct Error {
 };
 
 struct Pool {
-    static constexpr u64 mapBytes = 4 << 20;
     using Digest = std::array<u64, 2>;
 
     std::deque<Resource> resources;
@@ -220,11 +219,6 @@ struct Pool {
     std::vector<std::pair<Digest, State *>> programs;
     bool ready{};
 
-    Resource *find(const ResourceDesc &desc) {
-        for (auto &r : resources)
-            if (r.desc.dimension == 1 && desc.dimension == 1 && r.desc.width == desc.width) return &r;
-        return nullptr;
-    }
     State *find(const Digest &digest) {
         for (auto &[known, state] : programs)
             if (known == digest) return state;
@@ -243,7 +237,8 @@ struct Device {
     std::deque<Root> roots;
     std::shared_ptr<Pool> pool;
     bool sparse;
-    Resource *mask{};
+    static constexpr u64 mapBytes = 4 << 20;
+    Resource *mask{}, *maps{};
     std::deque<Resource> resources;
     List list;
     Error error;
@@ -308,12 +303,10 @@ inline const Methods *resourceMethods() {
 }
 
 inline Resource *Device::allocate(ResourceDesc desc, bool upload) {
-    if (sparse && desc.dimension == 1 && !upload && desc.width >= Pool::mapBytes) {
-        auto *maps = pool->find(desc);
-        return &resources.emplace_back(this, maps ? *maps : lend(desc));
-    }
     auto &r = resources.emplace_back(resourceMethods(), this, vk, desc);
     r.allocate(memory, upload);
+    // Where a filter does not run, its network reads what is left there. That of another filter smears its picture.
+    if (sparse && desc.dimension == 1 && !upload && desc.width >= mapBytes) maps = &r;
     return &r;
 }
 

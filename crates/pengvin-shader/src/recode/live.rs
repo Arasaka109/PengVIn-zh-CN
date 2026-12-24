@@ -28,6 +28,20 @@ impl Set {
         }
     }
 
+    pub(crate) fn without(&self, other: &Self) -> Self {
+        Self(std::array::from_fn(|i| self.0[i] & !other.0[i]))
+    }
+
+    pub(crate) fn members(self) -> impl Iterator<Item = u16> {
+        self.0.into_iter().zip([0, 64, 128, 192]).flat_map(|(mut word, first)| {
+            std::iter::from_fn(move || {
+                let r = (word != 0).then(|| word.trailing_zeros() as u16)?;
+                word &= word - 1;
+                Some(first + r)
+            })
+        })
+    }
+
     pub(crate) fn meet(&mut self, other: &Self) {
         for (a, b) in self.0.iter_mut().zip(other.0) {
             *a &= b;

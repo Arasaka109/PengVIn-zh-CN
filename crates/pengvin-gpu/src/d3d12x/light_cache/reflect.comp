@@ -47,11 +47,12 @@ bool find(uvec2 p, uint at, out Learnt found, out uint material, out uint light)
     vec3 d = reflect(normalize(seen), facet);
     float reach = distanceTo(hit);
     vec3 from = seen * texelFetch(depths, ivec2(p), 0).x;
-    found.ray = at;
-    uint turns;
-    uint slot = recall(objects, hit, from + d * reach - world(), d, reach, found, turns);
     vec4 surface = texelFetch(surfaces, ivec2(q), 0);
     bool spread = surface.a >= ROUGH && dot(octahedral(bytes(surface.rgb)), facet) < MIRRORED;
+    bool allowCoarse = spread && (surface.a >= 0.45 || reach >= 12.0);
+    found.ray = at;
+    uint turns;
+    uint slot = recall(objects, hit, from + d * reach - world(), d, reach, allowCoarse, found, turns);
     light = UNLIT;
     if (frame.serving != 0u && spread && slot != ~0u) {
         uint bin = material & ~SPECIAL;

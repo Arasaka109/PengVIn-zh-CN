@@ -160,6 +160,16 @@ impl HostGfx {
 }
 
 pub const DISPATCH_THREADS: u32 = 32;
+pub const DISPATCH_TABLE: u32 = 32;
+
+pub struct DispatchRow;
+
+impl DispatchRow {
+    pub const WORDS: usize = 16;
+    pub const USERS: usize = 14;
+    pub const COLUMNS: usize = 14;
+    pub const LINES: usize = 15;
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct DispatchRows {
@@ -425,6 +435,10 @@ pub fn written_outputs(code: &[u8], opts: &ShaderOptions) -> Option<[u64; 4]> {
     lower::written_locations(code, opts)
 }
 
+pub fn stores(code: &[u8]) -> bool {
+    crate::gfx10::decode(code).map_or(true, |insts| insts.iter().any(mesh_stream::writes_memory))
+}
+
 pub fn program_id(code: &[u8]) -> u32 {
     code.iter().fold(0x811c_9dc5u32, |h, &b| (h ^ u32::from(b)).wrapping_mul(0x0100_0193))
 }
@@ -517,6 +531,8 @@ pub struct StageInputs {
     pub mesh_topology: MeshTopology,
     pub mesh_statistics: bool,
     pub mesh_rows: bool,
+    pub mesh_table: bool,
+    pub row_param: Option<u8>,
     pub mesh_draws: bool,
     pub ps_input_cntl: Vec<u32>,
     pub ps_input_splits: Vec<(u8, u8)>,
@@ -619,6 +635,8 @@ impl StageInputs {
             vs_out_config: self.vs_out_config,
             mesh_statistics: self.mesh_statistics,
             mesh_rows: self.mesh_rows,
+            mesh_table: self.mesh_table,
+            row_param: self.row_param,
             mesh_draws: self.mesh_draws,
             mesh_topology: self.mesh_topology,
             table_cbvs: self.table_cbvs.into(),
@@ -675,8 +693,11 @@ pub struct ShaderOptions {
     pub mesh_topology: MeshTopology,
     pub mesh_statistics: bool,
     pub mesh_rows: bool,
+    pub mesh_table: bool,
+    pub row_param: Option<u8>,
     pub mesh_draws: bool,
     pub dispatch_grid: bool,
+    pub dispatch_rows: bool,
     pub ngg_es_verts: u32,
     pub payload_bytes: u32,
     pub dispatch_threads: bool,
@@ -704,6 +725,18 @@ pub struct ShaderOptions {
     /// A ray-tracing part's switch: the word's address and the part's bit. While the bit is set, this
     /// program's ray queries see no TLAS, so its rays miss; the host flips it live, with no new build.
     pub rq_part_off: Option<(u64, u32)>,
+    /// Opt-in fast lighting: set compile-time `FORCE_OPAQUE` on ray queries so the driver folds out
+    /// candidate alpha-test callbacks and non-opaque traversal branches.
+    pub rq_force_opaque: bool,
+    /// Opt-in fast lighting: optional maximum ray distance (f32 bits) clamped at ray query init
+    /// while preserving original tmax on miss so distant sky/environment fallbacks trigger cleanly.
+    pub rq_tmax_cap: Option<u32>,
+    /// Opt-in fast lighting: select the lower-cost final gather shader variant (2 probes, 1-tap bent
+    /// normal, single-mip rough probe reflection).
+    pub fast_lighting_gather: bool,
+    /// Opt-in fast lighting: select the lower-cost reflection ray-binning variant (64 m primary cap,
+    /// skip far-TLAS continuation walk, cap alpha-test retries and Walk 7 range).
+    pub fast_lighting_ray_binning: bool,
     /// Set when the code is several compute programs merged into one.
     pub variants: Option<Variants>,
     pub pixel_offsets: Option<PixelOffsets>,
@@ -744,8 +777,11 @@ impl std::hash::Hash for ShaderOptions {
             mesh_topology,
             mesh_statistics,
             mesh_rows,
+            mesh_table,
+            row_param,
             mesh_draws,
             dispatch_grid,
+            dispatch_rows,
             ngg_es_verts,
             payload_bytes,
             dispatch_threads,
@@ -767,6 +803,10 @@ impl std::hash::Hash for ShaderOptions {
             table_views,
             rq_null_tlas_counter,
             rq_part_off,
+            rq_force_opaque,
+            rq_tmax_cap,
+            fast_lighting_gather,
+            fast_lighting_ray_binning,
             variants,
             pixel_offsets,
             mesh_offset,
@@ -898,11 +938,21 @@ impl std::hash::Hash for ShaderOptions {
         if *mesh_rows {
             state.write(b"pengvin-mesh-grid-v2");
         }
+        if *mesh_table {
+            state.write(b"pengvin-mesh-table-v1");
+        }
+        if let Some(param) = row_param {
+            state.write(b"pengvin-row-param-v1");
+            std::hash::Hash::hash(param, state);
+        }
         if *mesh_draws {
             state.write(b"pengvin-mesh-materials-v1");
         }
         if *dispatch_grid {
             state.write(b"pengvin-dispatch-grid-v2");
+        }
+        if *dispatch_rows {
+            state.write(b"pengvin-dispatch-rows-v1");
         }
         if *mesh_statistics {
             state.write(b"pengvin-mesh-statistics-v1");
@@ -1021,6 +1071,23 @@ impl std::hash::Hash for ShaderOptions {
             state.write(b"pengvin-rq-part-off-v1");
             std::hash::Hash::hash(part, state);
         }
+        // Only when set: every key made without fast-lighting opaque rays stays as it was.
+        if *rq_force_opaque {
+            state.write(b"pengvin-rq-force-opaque-v1");
+        }
+        // Only when set: every key made without fast-lighting ray distance cap stays as it was.
+        if let Some(cap) = rq_tmax_cap {
+            state.write(b"pengvin-rq-tmax-cap-v1");
+            std::hash::Hash::hash(cap, state);
+        }
+        // Only when set: every key made without fast-lighting gather stays as it was.
+        if *fast_lighting_gather {
+            state.write(b"pengvin-fast-lighting-gather-v1");
+        }
+        // Only when set: every key made without fast-lighting ray binning stays as it was.
+        if *fast_lighting_ray_binning {
+            state.write(b"pengvin-fast-lighting-ray-binning-v1");
+        }
         // Only when set: every key made without dual-source blending stays as it was.
         if *ps_dual_source {
             state.write(b"pengvin-ps-dual-source-v1");
@@ -1075,8 +1142,11 @@ impl Default for ShaderOptions {
             mesh_topology: MeshTopology::Triangles,
             mesh_statistics: false,
             mesh_rows: false,
+            mesh_table: false,
+            row_param: None,
             mesh_draws: false,
             dispatch_grid: false,
+            dispatch_rows: false,
             ngg_es_verts: 0,
             payload_bytes: 0,
             dispatch_threads: false,
@@ -1097,6 +1167,10 @@ impl Default for ShaderOptions {
             table_views: Vec::new(),
             rq_null_tlas_counter: None,
             rq_part_off: None,
+            rq_force_opaque: false,
+            rq_tmax_cap: None,
+            fast_lighting_gather: false,
+            fast_lighting_ray_binning: false,
             variants: None,
             pixel_offsets: None,
             mesh_offset: None,

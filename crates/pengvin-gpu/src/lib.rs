@@ -210,6 +210,8 @@ pub fn start_marks() -> impl Drop {
 pub use d3d12x::accounts::{device_budget, device_generation, device_pci_pdev, device_vendor_id};
 
 pub fn start_slot_map() {
+    d3d12x::list::boxes::register();
+    d3d12x::barriers::register_cuts();
     d3d12x::slot_map::start();
 }
 

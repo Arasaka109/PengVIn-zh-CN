@@ -16,12 +16,14 @@ pub struct Room {
     pub growth: u64,
     pub card: u64,
     pub spilled: u64,
+    pub spill_growth: u64,
+    pub ease: u64,
 }
 
 #[cfg(test)]
 impl Default for Room {
     fn default() -> Self {
-        Self { growth: u64::MAX, card: 0, spilled: 0 }
+        Self { growth: u64::MAX, card: 0, spilled: 0, spill_growth: u64::MAX, ease: 0 }
     }
 }
 
@@ -38,6 +40,7 @@ pub struct Stats {
     pub kept_spilled: u64,
     pub kept_spilled_bytes: u64,
     pub limit: u64,
+    pub worth: u64,
     pub from_kept: u64,
     pub from_kept_spilled: u64,
     pub from_shown: u64,
@@ -55,20 +58,109 @@ pub struct Stats {
     pub no_budget: u64,
 }
 
+const READ_COST: u64 = 60 << 10;
+const WORTH: u64 = 1 << 10;
+const MOST_USES: u32 = 255;
+const TRIMMED_A_LOOK: usize = 64;
+const TRIMMED_A_RELEASE: usize = 4;
+
+type Rank = (u64, u64);
+
 struct Stored<T> {
     texture: Arc<T>,
     desc: [u32; 14],
     users: u32,
-    since: u64,
+    rank: Rank,
+    let_go: u64,
+    uses: u32,
     bytes: u64,
     spilled: bool,
-    reused: bool,
+}
+
+const STEP: u64 = 128 << 20;
+const STEPS: usize = 64;
+const LEARNT: f64 = STEP as f64;
+const FADES: f64 = 64.0 * STEP as f64;
+const TAIL: f64 = 1.0 / 16.0;
+
+#[derive(Clone, Copy)]
+struct Gone {
+    let_go: u64,
+    uses: u32,
+    bytes: u64,
+}
+
+struct Reuse {
+    clock: u64,
+    gone: HashMap<Name, Gone>,
+    order: VecDeque<(u64, Name)>,
+    saved: [f64; STEPS],
+    beyond: f64,
+}
+
+impl Default for Reuse {
+    fn default() -> Self {
+        Self { clock: 0, gone: HashMap::new(), order: VecDeque::new(), saved: [0.0; STEPS], beyond: 0.0 }
+    }
+}
+
+impl Reuse {
+    fn back(&mut self, let_go: u64, bytes: u64) {
+        let cost = (READ_COST + bytes) as f64;
+        match self.saved.get_mut(((self.clock - let_go) / STEP) as usize) {
+            Some(saved) => *saved += cost,
+            None => self.beyond += cost,
+        }
+        if self.saved.iter().sum::<f64>() + self.beyond > FADES {
+            self.saved.iter_mut().for_each(|saved| *saved /= 2.0);
+            self.beyond /= 2.0;
+        }
+    }
+
+    fn missed(&mut self, name: Name) -> u32 {
+        let Some(gone) = self.gone.remove(&name) else {
+            return 0;
+        };
+        self.back(gone.let_go, gone.bytes);
+        gone.uses
+    }
+
+    fn dropped(&mut self, name: Name, gone: Gone) {
+        self.gone.insert(name, gone);
+        self.order.push_back((gone.let_go, name));
+        while let Some(&(let_go, name)) = self.order.front() {
+            if self.clock.saturating_sub(let_go) < STEP * STEPS as u64 {
+                break;
+            }
+            self.order.pop_front();
+            if self.gone.get(&name).is_some_and(|gone| gone.let_go == let_go) {
+                self.gone.remove(&name);
+            }
+        }
+    }
+
+    fn worth(&self) -> u64 {
+        let all = self.saved.iter().sum::<f64>();
+        if all < LEARNT {
+            return u64::MAX;
+        }
+        let mut tail = all;
+        for (i, saved) in self.saved.iter().enumerate() {
+            tail -= saved;
+            if tail <= all * TAIL {
+                return STEP * (i as u64 + 2);
+            }
+        }
+        u64::MAX
+    }
 }
 
 pub struct Store<T> {
     by_name: HashMap<Name, Stored<T>>,
-    kept: BTreeMap<u64, Name>,
-    kept_spilled: BTreeMap<u64, Name>,
+    kept: BTreeMap<Rank, Name>,
+    kept_spilled: BTreeMap<Rank, Name>,
+    floors: [u64; 2],
+    reuse: Reuse,
     tick: u64,
     kept_bytes: u64,
     kept_spilled_bytes: u64,
@@ -89,6 +181,8 @@ impl<T> Store<T> {
             by_name: HashMap::new(),
             kept: BTreeMap::new(),
             kept_spilled: BTreeMap::new(),
+            floors: [0; 2],
+            reuse: Reuse::default(),
             tick: 0,
             kept_bytes: 0,
             kept_spilled_bytes: 0,
@@ -115,6 +209,7 @@ impl<T> Store<T> {
             kept_spilled: self.kept_spilled.len() as u64,
             kept_spilled_bytes: self.kept_spilled_bytes,
             limit: self.limit,
+            worth: self.reuse.worth(),
             ..self.stats
         }
     }
@@ -134,11 +229,11 @@ impl<T> Store<T> {
             self.stats.not_found += 1;
             if s.users == 0 {
                 if s.spilled {
-                    self.kept_spilled.remove(&s.since);
+                    self.kept_spilled.remove(&s.rank);
                     self.going.push_back((self.looks, Keep::Spilled(s.bytes)));
                     self.kept_spilled_bytes = self.kept_spilled_bytes.saturating_sub(s.bytes);
                 } else {
-                    self.kept.remove(&s.since);
+                    self.kept.remove(&s.rank);
                     self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
                     self.going.push_back((self.looks, Keep::Card(s.bytes)));
                 }
@@ -160,14 +255,15 @@ impl<T> Store<T> {
         }
         if s.users == 0 {
             if s.spilled {
-                self.kept_spilled.remove(&s.since);
+                self.kept_spilled.remove(&s.rank);
                 self.kept_spilled_bytes = self.kept_spilled_bytes.saturating_sub(s.bytes);
                 self.stats.from_kept_spilled += 1;
             } else {
-                self.kept.remove(&s.since);
+                self.kept.remove(&s.rank);
                 self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
-                s.reused = true;
             }
+            s.uses = (s.uses + 1).min(MOST_USES);
+            self.reuse.back(s.let_go, s.bytes);
             self.stats.from_kept += 1;
         } else {
             self.stats.from_shown += 1;
@@ -189,10 +285,10 @@ impl<T> Store<T> {
                 return false;
             }
             if s.spilled {
-                self.kept_spilled.remove(&s.since);
+                self.kept_spilled.remove(&s.rank);
                 self.kept_spilled_bytes = self.kept_spilled_bytes.saturating_sub(s.bytes);
             } else {
-                self.kept.remove(&s.since);
+                self.kept.remove(&s.rank);
                 self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
             }
             self.stats.superseded += 1;
@@ -200,16 +296,18 @@ impl<T> Store<T> {
                 gone.push(old.texture);
             }
         }
+        let uses = self.reuse.missed(name);
         self.by_name.insert(
             name,
             Stored {
                 texture: texture.clone(),
                 desc,
                 users: 1,
-                since: 0,
+                rank: (0, 0),
+                let_go: 0,
+                uses: (uses + 1).min(MOST_USES),
                 bytes: 0,
                 spilled: false,
-                reused: false,
             },
         );
         self.stats.entered += 1;
@@ -239,20 +337,23 @@ impl<T> Store<T> {
             return;
         };
         self.tick += 1;
-        match kept {
-            Keep::Card(bytes) => {
-                (s.since, s.bytes, s.spilled) = (self.tick, bytes, false);
-                self.kept.insert(self.tick, name);
-                self.kept_bytes += bytes;
-            }
-            Keep::Spilled(bytes) => {
-                (s.since, s.bytes, s.spilled) = (self.tick, bytes, true);
-                self.kept_spilled.insert(self.tick, name);
-                self.kept_spilled_bytes += bytes;
-            }
+        let (bytes, spilled) = match kept {
+            Keep::Card(bytes) => (bytes, false),
+            Keep::Spilled(bytes) => (bytes, true),
+        };
+        let worth = u64::from(s.uses) * (READ_COST + bytes) * WORTH / bytes.max(1);
+        s.rank = (self.floors[usize::from(spilled)] + worth, self.tick);
+        (s.let_go, s.bytes, s.spilled) = (self.reuse.clock, bytes, spilled);
+        self.reuse.clock += bytes;
+        if spilled {
+            self.kept_spilled.insert(s.rank, name);
+            self.kept_spilled_bytes += bytes;
+        } else {
+            self.kept.insert(s.rank, name);
+            self.kept_bytes += bytes;
         }
         self.stats.kept_entered += 1;
-        self.trim_to_limit(gone);
+        self.trim_to_limit(TRIMMED_A_RELEASE, gone);
     }
 
     pub fn look(&mut self, room: Option<Room>, gone: &mut Vec<Arc<T>>) {
@@ -263,7 +364,7 @@ impl<T> Store<T> {
             self.stats.no_budget += 1;
             self.limit = 0;
             self.spill_limit = 0;
-            self.trim_to_limit(gone);
+            self.trim_to_limit(TRIMMED_A_LOOK, gone);
             return;
         };
         for &(_, freed) in &self.going {
@@ -274,60 +375,59 @@ impl<T> Store<T> {
         }
         for (spilled, mut need) in [(false, room.card), (true, room.spilled)] {
             while need != 0 {
-                let Some(bytes) = self.drop_oldest(spilled, gone) else { break };
+                let Some(bytes) = self.drop_least(spilled, gone) else { break };
                 need = need.saturating_sub(bytes);
             }
         }
-        self.limit = self.cap.min(self.kept_bytes.saturating_add(room.growth));
-        self.spill_limit = if room.spilled == 0 { self.cap } else { self.kept_spilled_bytes };
-        self.trim_to_limit(gone);
+        let most = self.cap.min(self.reuse.worth());
+        let growth = room.growth.saturating_sub(self.kept_bytes / 4);
+        self.limit = most.min(self.kept_bytes.saturating_add(growth));
+        self.spill_limit = if room.spilled == 0 {
+            most.min(self.kept_spilled_bytes.saturating_add(room.spill_growth))
+        } else {
+            self.kept_spilled_bytes
+        };
+        self.trim_to_limit(TRIMMED_A_LOOK, gone);
     }
 
-    fn spare_reused(&mut self) {
-        if self.limit == 0 || self.kept.len() < 2 {
-            return;
-        }
-        let Some((&at, &name)) = self.kept.first_key_value() else {
-            return;
-        };
-        let Some(s) = self.by_name.get_mut(&name) else {
-            return;
-        };
-        if !s.reused || s.bytes > self.limit {
-            return;
-        }
-        s.reused = false;
-        self.tick += 1;
-        s.since = self.tick;
-        self.kept.remove(&at);
-        self.kept.insert(s.since, name);
+    pub fn card_bytes(&self) -> u64 {
+        self.kept_bytes
     }
 
-    fn trim_to_limit(&mut self, gone: &mut Vec<Arc<T>>) {
-        while self.kept_bytes > self.limit || (self.limit == 0 && !self.kept.is_empty()) {
-            self.spare_reused();
-            if self.drop_oldest(false, gone).is_none() {
+    pub fn short(&self) -> u64 {
+        match self.cap.min(self.reuse.worth()) {
+            u64::MAX => 0,
+            most => most.saturating_sub(self.limit),
+        }
+    }
+
+    fn trim_to_limit(&mut self, most: usize, gone: &mut Vec<Arc<T>>) {
+        for _ in 0..most {
+            let over = self.kept_bytes > self.limit || (self.limit == 0 && !self.kept.is_empty());
+            if !over || self.drop_least(false, gone).is_none() {
                 break;
             }
         }
-        while self.kept_spilled_bytes > self.spill_limit
-            || (self.spill_limit == 0 && !self.kept_spilled.is_empty())
-        {
-            if self.drop_oldest(true, gone).is_none() {
+        for _ in 0..most {
+            let over = self.kept_spilled_bytes > self.spill_limit
+                || (self.spill_limit == 0 && !self.kept_spilled.is_empty());
+            if !over || self.drop_least(true, gone).is_none() {
                 break;
             }
         }
     }
 
-    fn drop_oldest(&mut self, spilled: bool, gone: &mut Vec<Arc<T>>) -> Option<u64> {
+    fn drop_least(&mut self, spilled: bool, gone: &mut Vec<Arc<T>>) -> Option<u64> {
         let (queue, total) = if spilled {
             (&mut self.kept_spilled, &mut self.kept_spilled_bytes)
         } else {
             (&mut self.kept, &mut self.kept_bytes)
         };
-        let (_, name) = queue.pop_first()?;
+        let ((worth, _), name) = queue.pop_first()?;
         let s = self.by_name.remove(&name)?;
         *total = total.saturating_sub(s.bytes);
+        self.floors[usize::from(spilled)] = worth;
+        self.reuse.dropped(name, Gone { let_go: s.let_go, uses: s.uses, bytes: s.bytes });
         let freed = if spilled { Keep::Spilled(s.bytes) } else { Keep::Card(s.bytes) };
         self.going.push_back((self.looks, freed));
         self.stats.dropped += 1;
@@ -564,7 +664,7 @@ mod tests {
         );
         s.release(name(1, 0), &reused, &mut gone);
 
-        // Adding more spilled textures past the cap evicts oldest spilled textures without touching card kept.
+        // Adding more spilled textures past the cap evicts the one worth least without touching card kept.
         s.enter(name(3, 0), D, &sp2, &mut gone);
         s.release(name(3, 0), &sp2, &mut gone);
         assert_eq!(
@@ -587,8 +687,8 @@ mod tests {
             (1, 2, 2 * MB, 1)
         );
         assert!(
-            Arc::ptr_eq(&gone[0], &sp1),
-            "oldest spilled texture evicted at cap"
+            Arc::ptr_eq(&gone[0], &sp2),
+            "the spilled texture worth least evicted at cap"
         );
 
         // Card VRAM pressure evicts card kept without wasting evictions on spilled textures.

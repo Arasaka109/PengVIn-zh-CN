@@ -81,7 +81,7 @@ void main() {
     uint cascade = mode == 16u ? index / bricks : index >> 29;
     uint probe = mode == 16u ? index % bricks : index & 0xfffffffu;
     uvec4 grid = scene(640u);
-    uvec2 cells = max(rawBufLoad2(0u, grid, 0x58cu, 0u, 0u, 0u), uvec2(1u));
+    uvec2 cells = max(rawBufLoad2(PROBE_RAW_BUF, grid, 0x58cu, 0u, 0u, 0u), uvec2(1u));
     uint xy = probe / cells.y;
     uvec3 cell = uvec3(xy / cells.x, xy % cells.x, probe % cells.y);
     vec3 local = (vec3(cell) + 0.5) / vec3(cells.xxy) * 2.0 - 1.0;

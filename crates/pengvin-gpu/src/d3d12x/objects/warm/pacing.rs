@@ -1,7 +1,7 @@
 use std::cell::Cell;
 use std::sync::{
     LazyLock,
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicU64, AtomicUsize, Ordering},
     mpsc,
 };
 use std::time::{Duration, Instant};
@@ -58,6 +58,19 @@ pub fn frontend(in_menu: bool) {
 pub(in crate::d3d12x) fn loading() -> bool {
     let last = LAST.load(Ordering::Relaxed);
     phase() < 3 && (last == 0 || now().saturating_sub(last) >= 150_000)
+}
+
+pub(in crate::d3d12x) fn draw_wait() -> std::time::Duration {
+    const EACH: u64 = 1_000;
+    const A_FRAME: u64 = 2;
+    static SPENT: AtomicU64 = AtomicU64::new(0);
+    let frame = FRAMES.load(Ordering::Relaxed) << 8;
+    let spent = SPENT
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |spent| {
+            let now = if spent & !0xff == frame { spent } else { frame };
+            (now & 0xff < A_FRAME).then_some(now + 1)
+        });
+    std::time::Duration::from_micros(if spent.is_ok() { EACH } else { 0 })
 }
 
 pub(super) fn phase() -> u8 {
@@ -126,9 +139,35 @@ pub(in crate::d3d12x) fn yield_to_title() {
 
 type Save = Box<dyn FnOnce() + Send>;
 
+pub(in crate::d3d12x) struct Backlog(usize);
+
+impl Backlog {
+    const LIMIT: usize = 64 << 20;
+
+    fn waiting() -> &'static AtomicUsize {
+        static WAITING: AtomicUsize = AtomicUsize::new(0);
+        &WAITING
+    }
+
+    pub(in crate::d3d12x) fn add(bytes: usize) -> Option<Self> {
+        Self::waiting()
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |waiting| {
+                waiting.checked_add(bytes).filter(|&all| all <= Self::LIMIT)
+            })
+            .ok()
+            .map(|_| Self(bytes))
+    }
+}
+
+impl Drop for Backlog {
+    fn drop(&mut self) {
+        Self::waiting().fetch_sub(self.0, Ordering::Relaxed);
+    }
+}
+
 pub(in crate::d3d12x) fn keep_binary(save: impl FnOnce() + Send + 'static) {
-    static WRITER: LazyLock<mpsc::SyncSender<Save>> = LazyLock::new(|| {
-        let (tx, rx) = mpsc::sync_channel::<Save>(64);
+    static WRITER: LazyLock<mpsc::Sender<Save>> = LazyLock::new(|| {
+        let (tx, rx) = mpsc::channel::<Save>();
         let _ = pengvin_linux::thread::spawn(pengvin_linux::thread::Class::Background, "shader-save", 0, move || {
             let _ = pengvin_linux::thread::fall_behind();
             for work in rx {
@@ -137,9 +176,7 @@ pub(in crate::d3d12x) fn keep_binary(save: impl FnOnce() + Send + 'static) {
         });
         tx
     });
-    if let Err(mpsc::TrySendError::Full(save) | mpsc::TrySendError::Disconnected(save)) =
-        WRITER.try_send(Box::new(save))
-    {
+    if let Err(mpsc::SendError(save)) = WRITER.send(Box::new(save)) {
         save();
     }
 }

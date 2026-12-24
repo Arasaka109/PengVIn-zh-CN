@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use pengvin_core::paths;
+use pengvin_gui::locale::en;
 use serde::Deserialize;
 
 use super::details;
@@ -252,7 +253,8 @@ pub(super) fn summary(rows: &[Row]) -> Option<((f64, Option<f64>, &str, String),
     let latest = rows.iter().find(|row| !row.instrumented && row.fps.is_some())?;
     let same = |row: &&Row| !row.instrumented && row.output == latest.output && row.preset == latest.preset;
     let best = rows.iter().filter(same).filter_map(|row| Some((row.fps?, row.when.as_str()))).max_by(|a, b| a.0.total_cmp(&b.0))?;
-    let setup = [latest.output.as_str(), latest.preset.as_str()].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ");
+    let preset = details::upscaler(&latest.preset);
+    let setup = [latest.output.as_str(), preset.as_str()].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ");
     Some(((latest.fps?, latest.low, latest.when.as_str(), setup), best))
 }
 
@@ -388,7 +390,7 @@ pub(super) fn history(dir: &Path) -> Vec<Row> {
                 .is_some_and(|setting| setting.value == "set");
             let p = header.evidence.provenance;
             if let Some([w, h]) = p.output_extent_px { row.output = format!("{w} × {h}"); }
-            if let Some(upscaler) = &p.upscaler { row.preset = details::upscaler(upscaler); }
+            if let Some(upscaler) = &p.upscaler { row.preset = upscaler.clone(); }
             let measured = header.statistics.as_ref().map(details::measurements_from_summary)
                 .or_else(|| details::read(&path).ok().map(|report| report.measurements));
             if let Some(measured) = measured {
@@ -405,7 +407,7 @@ pub(super) fn history(dir: &Path) -> Vec<Row> {
                 row.baseline = format!("{when}: {base:.1} FPS");
             }
         } else {
-            row.problem = "Unreadable report".into();
+            row.problem = en("Unreadable report").into();
         }
         rows.push(row);
     }

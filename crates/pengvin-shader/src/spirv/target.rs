@@ -288,6 +288,8 @@ impl Target {
         if self.recodes() {
             state.write(b"pengvin-recode-compact-v1");
             state.write(&crate::recode::VERSION.to_le_bytes());
+            state.write(b"pengvin-recode-stores");
+            state.write(b"pengvin-early-loads");
         }
         if self.card_buffers() {
             state.write(b"pengvin-card-formats");
@@ -544,8 +546,11 @@ mod tests {
             mesh_topology: MeshTopology::Lines,
             mesh_statistics: false,
             mesh_rows: false,
+            mesh_table: false,
+            row_param: None,
             mesh_draws: false,
             dispatch_grid: false,
+            dispatch_rows: false,
             ngg_es_verts: 97,
             payload_bytes: 101,
             dispatch_threads: true,
@@ -596,6 +601,10 @@ mod tests {
             }],
             rq_null_tlas_counter: None,
             rq_part_off: None,
+            rq_force_opaque: false,
+            rq_tmax_cap: None,
+            fast_lighting_gather: false,
+            fast_lighting_ray_binning: false,
             variants: None,
             pixel_offsets: None,
             mesh_offset: None,

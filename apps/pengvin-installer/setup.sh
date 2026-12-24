@@ -9,12 +9,16 @@ data=${XDG_DATA_HOME:-}
 [[ $data == /* ]] || data=$HOME/.local/share
 data=$data/PengVIn
 
+# The window shows a message translated: its English text keeps {placeholders}, and the value of its one placeholder
+# follows after a tab.
 report() {
-  printf '::pengvin::%s\n' "$*"
+  local IFS=$'\t' event=$1
+  shift
+  printf '::pengvin::%s\n' "$event${*:+ $*}"
 }
 
 fail() {
-  report error "$1"
+  report error "$@"
   exit 1
 }
 
@@ -83,7 +87,7 @@ packages() {
     done
   fi
   if ((${#missing[@]})); then
-    report packages "${#missing[@]} packages to install"
+    if ((${#missing[@]} == 1)); then report packages '1 package to install'; else report packages '{count} packages to install' "${#missing[@]}"; fi
     printf 'System packages: %s\n' "${missing[*]}"
     # By hand the package manager lists what it adds and asks first, so the shown command leaves out -y and --noconfirm.
     local shown=() part
@@ -102,13 +106,13 @@ packages() {
     report packages 'Already installed'
   fi
   for tool in cc c++ make git curl tar xz sha256sum flock timeout setsid openssl glslangValidator; do
-    command -v "$tool" >/dev/null || fail "Install $tool and try again."
+    command -v "$tool" >/dev/null || fail 'Install {tool} and try again.' "$tool"
   done
 }
 
 get() {
-  curl -q --proto '=https' --proto-redir '=https' --fail --show-error --silent --location --retry 2 --connect-timeout 15 --max-time 600 -o "$1" "$2" || fail "Could not download $1. Check your connection and try again."
-  printf '%s  %s\n' "$3" "$1" | sha256sum --check --status || fail "The downloaded $1 failed verification."
+  curl -q --proto '=https' --proto-redir '=https' --fail --show-error --silent --location --retry 2 --connect-timeout 15 --max-time 600 -o "$1" "$2" || fail 'Could not download {file}. Check your connection and try again.' "$1"
+  printf '%s  %s\n' "$3" "$1" | sha256sum --check --status || fail 'The downloaded {file} failed verification.' "$1"
 }
 
 rust() {
@@ -121,10 +125,10 @@ rust() {
     ./rustup-init -y --no-modify-path --profile minimal --default-toolchain none || fail 'Rustup could not be installed.'
   fi
   if rustup run "$channel" cargo --version >/dev/null 2>&1 && rustup run "$channel" rustfmt --version >/dev/null 2>&1 && rustup run "$channel" cargo-clippy --version >/dev/null 2>&1; then
-    if $added; then report rust-ready "Rust $channel"; else report rust-ready 'Already installed'; fi
+    if $added; then report rust-ready 'Rust {version}' "$channel"; else report rust-ready 'Already installed'; fi
   else
-    rustup toolchain install "$channel" --profile minimal --component rustfmt,clippy --no-self-update || fail "Rust $channel could not be installed."
-    report rust-ready "Rust $channel"
+    rustup toolchain install "$channel" --profile minimal --component rustfmt,clippy --no-self-update || fail 'Rust {version} could not be installed.' "$channel"
+    report rust-ready 'Rust {version}' "$channel"
   fi
 }
 

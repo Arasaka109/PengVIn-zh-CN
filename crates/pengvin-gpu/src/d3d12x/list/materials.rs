@@ -90,6 +90,11 @@ impl Pages {
 
 impl CommandList {
     pub(super) fn flush_compute_pass(&mut self) {
+        self.flush_joined();
+        self.flush_grouped();
+    }
+
+    pub(super) fn flush_grouped(&mut self) {
         self.flush_grid();
         self.flush_materials();
     }

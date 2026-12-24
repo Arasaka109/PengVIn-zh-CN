@@ -1,6 +1,6 @@
 mod pacing;
 pub use pacing::frontend;
-pub(in crate::d3d12x) use pacing::{background, can_follow, journal_activity, keep_binary, loading, moment, present, yield_to_title};
+pub(in crate::d3d12x) use pacing::{Backlog, background, can_follow, draw_wait, journal_activity, keep_binary, loading, moment, present, yield_to_title};
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -11,13 +11,13 @@ use pengvin_probe::Mutex;
 
 use super::{Asker, Link, Made, Maker, Registry, StageInput, StageObject, stage_in};
 use super::backend::{self, StageSubgroups};
-use super::super::{first_use, object_store::ObjectStore, precompile::lookahead};
+use super::super::{first_use, object_store::ObjectStore, pipeline, precompile::lookahead};
 
 const FILE: &str = "made.inputs";
 const RECORD: usize = 32 + 5 * 4;
 /// The newest inputs kept from one run to the next: a run asks for about 2,000.
 pub(crate) const MAX_INPUTS: usize = 65_536;
-const MAX_WARMED: usize = 4_096;
+const MAX_WARMED: usize = 8_192;
 
 pub(in crate::d3d12x) fn available() -> u64 {
     std::fs::read_to_string("/proc/meminfo")
@@ -127,6 +127,10 @@ pub(in crate::d3d12x) fn reads_on_demand() -> bool {
         && backend::shader_target().nvk_ir
 }
 
+pub(in crate::d3d12x) fn playing() -> bool {
+    WARMING.load(Ordering::Relaxed) && !loading()
+}
+
 /// A title's ask got `object`: its input is listed again, and the warm-up's hold on the object, if
 /// it made it, goes to the title.
 pub(crate) fn asked(input: &StageInput, object: &Arc<StageObject>) {
@@ -156,7 +160,10 @@ static ON_TRAIL: AtomicBool = AtomicBool::new(false);
 /// The objects the warm-up made that the title has not asked for yet: the registry holds them
 /// only weakly. Once the title asks for a key, the title holds its object, so the warm-up never
 /// holds that key again, whichever of the two got to it first.
-struct Held(Mutex<Option<HeldState>>);
+struct Held {
+    state: Mutex<Option<HeldState>>,
+    count: AtomicUsize,
+}
 
 #[derive(Default)]
 struct HeldState {
@@ -166,11 +173,19 @@ struct HeldState {
 
 impl Held {
     const fn new() -> Self {
-        Self(Mutex::new(None))
+        Self {
+            state: Mutex::new(None),
+            count: AtomicUsize::new(0),
+        }
     }
 
     fn with<T>(&self, then: impl FnOnce(&mut HeldState) -> T) -> T {
-        then(self.0.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HeldState::default))
+        then(
+            self.state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_or_insert_with(HeldState::default),
+        )
     }
 
     /// Holds `object` unless the title has asked for it already. What is not held is returned, to
@@ -180,14 +195,18 @@ impl Held {
             if held.asked.contains(object.key()) {
                 return Some(object);
             }
-            held.objects.insert(*object.key(), object)
+            let prev = held.objects.insert(*object.key(), object);
+            self.count.store(held.objects.len(), Ordering::Relaxed);
+            prev
         })
     }
 
     fn hand_over(&self, key: &[u8; 32]) -> Option<Arc<StageObject>> {
         self.with(|held| {
             held.asked.insert(*key);
-            held.objects.remove(key)
+            let prev = held.objects.remove(key);
+            self.count.store(held.objects.len(), Ordering::Relaxed);
+            prev
         })
     }
 
@@ -209,16 +228,19 @@ impl Held {
         let n = keys.len().saturating_sub(limit);
         for batch in keys[..n].chunks(64) {
             drop(self.with(|held| {
-                batch
+                let removed = batch
                     .iter()
                     .filter_map(|key| held.objects.remove(key))
-                    .collect::<Vec<_>>()
+                    .collect::<Vec<_>>();
+                self.count.store(held.objects.len(), Ordering::Relaxed);
+                removed
             }));
         }
     }
 
+    #[inline]
     fn len(&self) -> usize {
-        self.with(|held| held.objects.len())
+        self.count.load(Ordering::Relaxed)
     }
 }
 
@@ -669,9 +691,9 @@ fn restore(
 }
 
 /// Makes each of `inputs` from its stored binary on `threads` threads and gives each object made
-/// to `held`. An input with no stored binary, or one the driver refuses, is counted in `passed`
-/// and left to the title.
-fn make(
+/// to `held`, stopping early once `held.len() >= limit`. Returns `(made, scanned)` so callers can
+/// scan past missing binaries without wasting the startup warm-up budget.
+fn make_up_to(
     registry: &Arc<Registry>,
     maker: &(dyn Maker + Sync),
     inputs: &[StageInput],
@@ -679,13 +701,18 @@ fn make(
     threads: usize,
     held: &Held,
     passed: &AtomicUsize,
-) -> usize {
+    limit: usize,
+) -> (usize, usize) {
     let made = AtomicUsize::new(0);
     let next = AtomicUsize::new(0);
     std::thread::scope(|scope| {
         for _ in 0..threads.clamp(1, inputs.len().max(1)) {
             scope.spawn(|| {
-                while let Some(input) = inputs.get(next.fetch_add(1, Ordering::Relaxed)) {
+                while held.len() < limit {
+                    let idx = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(input) = inputs.get(idx) else {
+                        break;
+                    };
                     if held.asked(&input.key()) {
                         continue;
                     }
@@ -704,7 +731,22 @@ fn make(
             });
         }
     });
-    made.into_inner()
+    (made.into_inner(), next.into_inner().min(inputs.len()))
+}
+
+/// Makes each of `inputs` from its stored binary on `threads` threads and gives each object made
+/// to `held`. An input with no stored binary, or one the driver refuses, is counted in `passed`
+/// and left to the title.
+fn make(
+    registry: &Arc<Registry>,
+    maker: &(dyn Maker + Sync),
+    inputs: &[StageInput],
+    stored: &(dyn Fn(&[u8; 32]) -> Option<Vec<u8>> + Sync),
+    threads: usize,
+    held: &Held,
+    passed: &AtomicUsize,
+) -> usize {
+    make_up_to(registry, maker, inputs, stored, threads, held, passed, usize::MAX).0
 }
 
 fn restore_later(vk: &backend::VkBackend, mut later: Vec<(usize, StageInput)>) {
@@ -742,6 +784,46 @@ fn restore_later(vk: &backend::VkBackend, mut later: Vec<(usize, StageInput)>) {
     tracing::info!(restored, "NVK restored gameplay shaders beyond the opening path");
 }
 
+const AHEAD_AGAIN: std::time::Duration = std::time::Duration::from_secs(60);
+const AHEAD_NEEDS: u64 = 2 << 30;
+
+fn keep_known(vk: &'static backend::VkBackend) {
+    let store = &vk.object_store;
+    let Some(catalog) = store.catalog.as_ref().filter(|_| vk.keeps_objects()) else { return };
+    let started = std::time::Instant::now();
+    let (uses, ..) = first_use::uses();
+    let mut seen = HashSet::new();
+    let mut contents = Vec::new();
+    for uses in uses.chunks(128) {
+        let jobs: Vec<_> = uses.iter().map(|one| one.key).collect();
+        contents.extend(catalog.built_objects(&jobs).into_iter().filter(|content| seen.insert(*content)));
+    }
+    drop(seen);
+    while available() < AHEAD_NEEDS {
+        std::thread::park_timeout(AHEAD_AGAIN);
+    }
+    let (mut files, mut bytes) = (0u64, 0);
+    for (at, content) in contents.iter().enumerate() {
+        if let Some(size) = store.keep_ahead(content) {
+            files += 1;
+            bytes += size;
+        } else if store.keeps_no_more() {
+            break;
+        }
+        if at % 64 == 63 {
+            std::thread::park_timeout(std::time::Duration::from_millis(2));
+        }
+    }
+    tracing::info!(
+        uses = uses.len(),
+        objects = contents.len(),
+        files,
+        mb = bytes >> 20,
+        ms = started.elapsed().as_millis() as u64,
+        "shader objects: the known ones kept in memory for the title"
+    );
+}
+
 /// Starts listing the objects the title makes, and with `warm` makes the ones earlier runs listed
 /// once the device is up. Called once, by the title's process only: the precompile makes its
 /// objects through the same path and must not list them.
@@ -749,6 +831,9 @@ pub fn start(warm: bool, game: &Path, smart: bool) {
     let game = game.to_owned();
     WARMING.store(warm, Ordering::Relaxed);
     *NOTED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Noted::default());
+    if warm {
+        pipeline::plan::open();
+    }
     let threads = std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).clamp(1, 8));
     let spawned = pengvin_linux::thread::spawn(
         pengvin_linux::thread::Class::Background,
@@ -856,8 +941,17 @@ pub fn start(warm: bool, game: &Path, smart: bool) {
                         let warm_up = |inputs: &[StageInput], threads| {
                             make(Registry::global(), vk, inputs, &|key| vk.warm_object_binary(key), threads, &HELD, &passed)
                         };
-                        let startup = object_limit().min(listed.len());
-                        let warmed = warm_up(&listed[..startup], threads);
+                        let startup_limit = object_limit();
+                        let (warmed, scanned) = make_up_to(
+                            Registry::global(),
+                            vk,
+                            &listed,
+                            &|key| vk.warm_object_binary(key),
+                            threads,
+                            &HELD,
+                            &passed,
+                            startup_limit,
+                        );
                         let elapsed = started.elapsed();
                         let heaps_after = heap_usage();
                         tracing::info!(
@@ -868,7 +962,7 @@ pub fn start(warm: bool, game: &Path, smart: bool) {
                             host_heap_before_mib = heaps_before.map(|(_, host)| mb(host)),
                             host_heap_after_mib = heaps_after.map(|(_, host)| mb(host)),
                             listed = listed.len(),
-                            attempted = startup,
+                            attempted = scanned,
                             warmed,
                             held = HELD.len(),
                             passed = passed.load(Ordering::Relaxed),
@@ -876,7 +970,7 @@ pub fn start(warm: bool, game: &Path, smart: bool) {
                             ms = elapsed.as_millis() as u64,
                             "shader objects: restored from stored binaries at startup"
                         );
-                        for batch in listed[startup..].chunks(64) {
+                        for batch in listed[scanned..].chunks(64) {
                             while HELD.len() + batch.len() > object_limit() {
                                 std::thread::park_timeout(std::time::Duration::from_secs(1));
                             }
@@ -889,6 +983,22 @@ pub fn start(warm: bool, game: &Path, smart: bool) {
                 if let Err(why) = spawned {
                     tracing::warn!(%why, "shader objects: no thread to make the listed ones with");
                 }
+            }
+            if warm && let Err(why) = pengvin_linux::thread::spawn(
+                pengvin_linux::thread::Class::Background,
+                "pipeline-plans",
+                0,
+                move || pipeline::plan::run(vk),
+            ) {
+                tracing::warn!(%why, "pipelines: no thread to plan the known ones with");
+            }
+            if warm && let Err(why) = pengvin_linux::thread::spawn(
+                pengvin_linux::thread::Class::Background,
+                "shader-ahead",
+                0,
+                move || keep_known(vk),
+            ) {
+                tracing::warn!(%why, "shader objects: no thread to keep the known ones in memory with");
             }
             if nvk {
                 prefetch(|| super::super::kernels::warm(vk));
@@ -1069,5 +1179,23 @@ mod tests {
         assert_eq!(held.len(), 0, "the warm-up holds an object the title asked for first");
         assert_eq!(Arc::strong_count(&title_early), 1);
         assert_eq!(Arc::strong_count(&title_raced), 1);
+    }
+
+    #[test]
+    fn startup_warm_up_scans_past_missing_binaries_up_to_limit() {
+        let registry = Registry::new(Box::new(|_| {}));
+        let driver = Driver::default();
+        let inputs: Vec<StageInput> = (0..50).map(|i| input(i, VK_SHADER_STAGE_FRAGMENT_BIT, None)).collect();
+        // First 30 inputs are missing; last 20 are stored.
+        let stored_keys: HashSet<[u8; 32]> = inputs[30..].iter().map(StageInput::key).collect();
+        let stored = |key: &[u8; 32]| stored_keys.contains(key).then(|| vec![7u8; 16]);
+        let (held, passed) = (Held::new(), AtomicUsize::new(0));
+
+        let (made, scanned) = make_up_to(&registry, &driver, &inputs, &stored, 1, &held, &passed, 10);
+
+        assert_eq!(made, 10);
+        assert_eq!(held.len(), 10);
+        assert_eq!(passed.load(Ordering::SeqCst), 30);
+        assert_eq!(scanned, 40);
     }
 }

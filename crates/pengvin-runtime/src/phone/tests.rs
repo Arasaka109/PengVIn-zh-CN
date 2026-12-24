@@ -48,6 +48,7 @@ pub(crate) fn alone() -> MutexGuard<'static, ()> {
     scroll::hide();
     screen::hide();
     set_phone(None);
+    set_walks_in_apps(true);
     landing::pretend(0, 0);
     BASE.store(0, Ordering::Release);
     TEXTS.store(0, Ordering::Release);
@@ -664,7 +665,6 @@ fn an_app_of_the_title_s_opens_from_a_folder() {
     script.heard.clear();
     script.tap(at);
     assert!(is_open(folder));
-    assert!(pad(0, [0.0, 0.0]).1, "the stick is the window's too");
     script.press(&[keys::PAD_A]);
     assert_eq!(doing().open, None);
     script.frame();
@@ -1054,7 +1054,7 @@ fn the_title_sees_every_input_but_those_taken() {
     let all = PAD.iter().fold(0, |all, (button, _)| all | button);
     let (left, right) = (MOUSE_LEFT as u8, MOUSE_RIGHT as u8);
     script.tap(OURS);
-    assert_eq!(pad(0, [0.0; 2]), (all, true), "an app");
+    assert_eq!(pad(0, [0.0; 2]).0, all, "an app");
     assert_eq!(mouse(left | right | OTHER, 3), (OTHER, 0), "an app");
     mouse(0, 0);
     script.press(&[keys::PAD_B]);
@@ -1064,9 +1064,7 @@ fn the_title_sees_every_input_but_those_taken() {
     script.frame();
     pad(0, [0.0; 2]);
     let took = pad(PAD_A | PAD_Y | DOWN, [0.0; 2]);
-    assert_eq!(took, (PAD_Y | DOWN, false), "the home");
-    pad(0, [0.0; 2]);
-    assert_eq!(pad(PAD_A, [0.0, -1.0]), (DOWN, true), "the stick");
+    assert_eq!(took.0, PAD_Y | DOWN, "the home");
     assert_eq!(mouse(left | OTHER, 3), (left | OTHER, 3), "the home");
 }
 
@@ -1159,6 +1157,64 @@ fn the_screen_is_dark_until_the_app_paints_and_only_that_one_can() {
     assert_eq!(pixel(), [16, 16, 18, 255]);
     assert!(paint(id, &white));
     assert_eq!(pixel(), [255; 4]);
+}
+
+#[test]
+fn the_player_walks_with_an_app_open_unless_it_has_the_keys_and_the_stick() {
+    let _one = alone();
+    let (mut script, _, app) = phone_with_late(Does::Opens);
+    script.tap(OURS);
+    deliver();
+    app.told();
+    for (walk, key, title, told) in [
+        (true, b'W', true, false),
+        (true, b'A', true, false),
+        (true, b'S', true, false),
+        (true, b'D', true, false),
+        (true, keys::VK_UP, false, true),
+        (false, b'W', false, true),
+    ] {
+        set_walks_in_apps(walk);
+        keyboard(&mut Vec::new());
+        let mut held = vec![key];
+        keyboard(&mut held);
+        deliver();
+        assert_eq!(held == [key], title, "{walk} {key:#x}: the title sees it");
+        assert_eq!(
+            app.told() == ["press"],
+            told,
+            "{walk} {key:#x}: the app does"
+        );
+    }
+    for walk in [true, false] {
+        set_walks_in_apps(walk);
+        pad(0, [0.0; 2]);
+        let (_, kept) = pad(0, [0.0, 1.0]);
+        deliver();
+        assert_eq!(!kept, walk, "{walk} the stick: the title sees it");
+        assert_eq!(
+            app.told().is_empty(),
+            walk,
+            "{walk} the stick: the app does not"
+        );
+    }
+}
+
+#[test]
+fn the_player_walks_on_the_home_s_last_row_whatever_an_app_has() {
+    let _one = alone();
+    let (mut script, own) = phone_with(12);
+    set_walks_in_apps(false);
+    script.select(own[1]);
+    script.frame();
+    keyboard(&mut Vec::new());
+    pad(0, [0.0; 2]);
+    let mut held = vec![b'S'];
+    keyboard(&mut held);
+    assert_eq!(held, b"S");
+    assert_eq!(pad(0, [0.0, -1.0]), (0, false), "the stick");
+    script.frame();
+    assert_eq!(script.view()[0], STOCK[0], "the home stays where it is");
 }
 
 #[test]

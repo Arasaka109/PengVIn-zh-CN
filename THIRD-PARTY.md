@@ -594,7 +594,8 @@ are retained. The adapter loads through PengVIn's existing ABI 2.5 compatibility
 `mods/vise-bridge/sdk/` vendors the public VISE ABI 1.7 C/C++ headers (`include/vise.h`,
 `include/vise.hpp`, `include/vise_game.hpp`, `include/vise_natives.hpp`, `include/vise_story.hpp`)
 and clean-room compatibility headers (`compat/shvi/*`, `compat/vicehook/*`, `compat/vise_compat.hpp`)
-from VISE (<https://github.com/letilav0/VISE>, MIT license).
+from VISE (<https://github.com/letilav0/VISE>, Copyright (c) 2026 letilav0, MIT license; full text
+in `mods/vise-bridge/sdk/LICENSE`).
 
 ## Fluxer
 

@@ -388,8 +388,10 @@ fn settle(ui: &AppWindow) {
     }
 }
 
+/// Presses the control with the English `label`, as the window's language shows it.
 pub fn activate(ui: &AppWindow, label: &str) -> std::io::Result<()> {
     use i_slint_core::accessibility::AccessibleStringProperty;
+    let shown = crate::locale::lookup(&ui.global::<crate::Locale>().get_language(), label);
     let scope = Scope::of(WindowInner::from_pub(ui.window()));
     let control = scope
         .controls
@@ -399,7 +401,7 @@ pub fn activate(ui: &AppWindow, label: &str) -> std::io::Result<()> {
                 .item
                 .accessible_string_property(AccessibleStringProperty::Label)
                 .as_deref()
-                == Some(label)
+                == Some(shown.as_str())
         })
         .ok_or_else(|| std::io::Error::other(format!("No control named {label}")))?;
     focus(ui, control);

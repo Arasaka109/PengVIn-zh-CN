@@ -197,8 +197,20 @@ fn prepare_view_descriptor(
     Some(PreparedView { words, first, id })
 }
 
-fn commit_view_descriptor(handle: u64, address: u64, prepared: PreparedView) -> [u32; 8] {
-    slot::publish_image_slot(handle, address, prepared.first, prepared.id, prepared.words)
+fn commit_view_descriptor(
+    handle: u64,
+    address: u64,
+    prepared: PreparedView,
+    before_dirty: impl FnOnce(),
+) -> Option<[u32; 8]> {
+    slot::publish_image_slot(
+        handle,
+        address,
+        prepared.first,
+        prepared.id,
+        prepared.words,
+        before_dirty,
+    )
 }
 
 fn publish_image(
@@ -222,31 +234,47 @@ fn publish_image(
     let samples = res.sample_count.max(1);
     if let Some(vk) = backend::get() {
         let atomic_key = uav.then(|| vk.descriptors.atomic_uav_key(key)).flatten();
-        // Prepared out of lock and enqueued on the urgent lane BEFORE the CPU heap write, without holding `clocks.prologue`.
+        // Prepared out of lock; once `slot_map::publish_view` accepts the live image, enqueued
+        // on the urgent lane BEFORE marking the bindless-split block dirty.
         let want_urgent = handle != 0
             && !uav
             && super::bindless_split::contains(handle)
             && super::sync::has_urgent_lane();
         let alias = atomic_key.filter(|&alias| alias != key);
-        let got = textures::with_view(resource, key, alias, want_urgent, |native, view, alias_view| {
-            let cache = matches!(vk.descriptors, descriptors::DescriptorBackend::Native(_));
-            if cache && let Some(prepared) = view.native.get() {
-                return Some(*prepared);
-            }
-            let atomic_view = if atomic_key == Some(key) { Some(view.raw) } else { alias_view };
-            let prepared = prepare_view_descriptor(vk, key, view.format, samples, uav, native, view.raw, atomic_view)?;
-            if cache && prepared.id != 0 {
-                let _ = view.native.set(prepared);
-            }
-            Some(prepared)
-        });
-        if let Some((prepared, urgent)) = got {
-            if let Some(job) = urgent {
-                super::sync::enqueue_urgent(job, prepared.as_ref().map(|p| (handle, p.words.slot)));
-            }
+        for _ in 0..3 {
+            let got = textures::with_view(resource, key, alias, want_urgent, |native, view, alias_view| {
+                let cache = matches!(vk.descriptors, descriptors::DescriptorBackend::Native(_));
+                if cache && let Some(prepared) = view.native.get() {
+                    return Some(*prepared);
+                }
+                let atomic_view = if atomic_key == Some(key) { Some(view.raw) } else { alias_view };
+                let prepared = prepare_view_descriptor(vk, key, view.format, samples, uav, native, view.raw, atomic_view)?;
+                if cache && prepared.id != 0 {
+                    let _ = view.native.set(prepared);
+                }
+                Some(prepared)
+            });
+            let Some((prepared, mut urgent)) = got else {
+                break;
+            };
             if let Some(prepared) = prepared {
-                return commit_view_descriptor(handle, address, prepared);
+                let committed = commit_view_descriptor(handle, address, prepared, || {
+                    if let Some(job) = urgent.take() {
+                        super::sync::enqueue_urgent(job, Some((handle, prepared.words.slot)));
+                    }
+                });
+                if let Some(words) = committed {
+                    return words;
+                }
+                if let Some(job) = urgent {
+                    super::sync::enqueue_urgent(job, None);
+                }
+                continue;
             }
+            if let Some(job) = urgent {
+                super::sync::enqueue_urgent(job, None);
+            }
+            break;
         }
     }
     if backend::get().is_some() {

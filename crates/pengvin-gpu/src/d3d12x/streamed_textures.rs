@@ -671,9 +671,13 @@ impl<T, U, D: Default> Streamed<T, U, D> {
         let _ = self.kept.set(Mutex::new(store));
     }
 
-    pub fn kept_look(&self, room: Option<Room>) {
+    pub fn kept_look(&self, room: Option<Room>) -> (u64, u64) {
         let mut gone = Vec::new();
-        self.with_kept(|store| store.look(room, &mut gone));
+        self.with_kept(|store| {
+            store.look(room, &mut gone);
+            (store.card_bytes(), store.short())
+        })
+        .unwrap_or_default()
     }
 
     pub fn kept_stats(&self) -> Option<kept::Stats> {

@@ -1,4 +1,5 @@
 pub mod controller;
+pub mod locale;
 #[cfg(interpreted)]
 mod interface;
 pub mod navigation;

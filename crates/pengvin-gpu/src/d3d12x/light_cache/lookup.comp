@@ -30,7 +30,7 @@ bool find(uint ray, uvec2 objects, out Learnt found, out uint material, out floa
     vec3 from = unproject(uvec2(xy, xy >> 13u) & 8191u) * uintBitsToFloat(frame.probes.at[probe + 1u]);
     found.ray = ray;
     uint turns;
-    uint slot = recall(objects, hit, from + d * reach - world(), d, reach, found, turns);
+    uint slot = recall(objects, hit, from + d * reach - world(), d, reach, true, found, turns);
     light = UNLIT;
     if (slot != ~0u && skips(ray, material, frame.bins.at[material], turns)) {
         light = packLight(frame.cells.at[slot].light * frame.exposure.at[1]);

@@ -107,8 +107,7 @@ pub fn record(
     };
     let packed = (dest.format == VK_E5B9G9R9_UFLOAT)
         .then(|| {
-            own_image(dest.width, dest.height, DXGI_R32_UINT, "the packed RGB9E5 output")
-                .ok_or("cannot allocate the packed XeSS output")
+            e5b9::Packed::new(&destination)
         })
         .transpose()?;
     let target = View::of(&out, VK_IMAGE_USAGE_STORAGE_BIT)?;
@@ -132,7 +131,7 @@ pub fn record(
         result?;
         if out.image != dest.image {
             match &packed {
-                Some(packed) => e5b9::record(cmd, &out, packed, &dest)?,
+                Some(packed) => e5b9::record(cmd, &out, packed)?,
                 None => blit(cmd, &handle(&out), &dest),
             }
         }

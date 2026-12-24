@@ -35,6 +35,8 @@ pub struct Mips {
     pub ramp_address: CallSite,
     pub ramp_layout: CallSite,
     pub append_change: CallSite,
+    pub group_tier: CallSite,
+    pub look: CallSite,
     pub calls: MipsCalls,
     pub globals: MipsGlobals,
 }
@@ -167,6 +169,12 @@ pub struct MipsGlobals {
     /// `g_tex_mip_jobs_pending`, and `g_tex_mip_jobs_reading` with its tail.
     pub jobs_pending: usize,
     pub tick: usize,
+    pub groups: usize,
+    pub pool_used: usize,
+    pub pool_budget: usize,
+    pub viewer: usize,
+    pub zoom_per_reach: usize,
+    pub detail_per_zoom: usize,
     pub jobs_reading: usize,
     pub jobs_reading_tail: usize,
     /// `word_14A943AB8`: a texture is tracked (has a resource object of its
@@ -210,4 +218,5 @@ checks! { Mips {
     residency_update, release_levels, release_ready, drop_ready, swap_in, slot_free_memory,
     gpu_address, write_view, rewrite_view, readback_once, init_loaded, release, fills, bc_level0,
     wind_levels, rows_from_memory, top_detail, mip_ready, ramp_address, ramp_layout, append_change,
+    group_tier, look,
 } ignoring { calls, globals } }

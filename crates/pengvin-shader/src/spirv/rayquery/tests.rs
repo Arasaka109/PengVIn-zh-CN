@@ -733,6 +733,81 @@ fn a_switched_off_part_gates_its_rays_on_the_live_word() {
     }
 }
 
+#[test]
+fn force_opaque_sets_compile_time_opaque_flag_and_passes_validation() {
+    use std::hash::{Hash, Hasher};
+
+    let code = build_synthetic_bvh64_shader(false, false);
+    let base_opts = structures_compute_options();
+    let opaque_opts = ShaderOptions { rq_force_opaque: true, ..base_opts.clone() };
+
+    let hash_of = |opts: &ShaderOptions| {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        opts.hash(&mut h);
+        h.finish()
+    };
+    assert_ne!(hash_of(&base_opts), hash_of(&opaque_opts));
+
+    let compiled = translate_gfx10_to_spirv(&code, &opaque_opts).expect("translates with rq_force_opaque");
+    spirv_val(&compiled.words).expect("rq_force_opaque shader must pass spirv-val");
+    let insts = spirv_insts(&compiled.words);
+    let (_, init_args) = insts
+        .iter()
+        .find(|(op, _)| *op == OP_RAY_QUERY_INITIALIZE_KHR)
+        .expect("expected OpRayQueryInitializeKHR");
+    let flags_id = init_args[2];
+    let flags_val = insts
+        .iter()
+        .find(|(op, a)| *op == OP_CONSTANT && a.len() == 3 && a[1] == flags_id)
+        .map(|(_, a)| a[2])
+        .expect("expected compile-time constant ray_flags");
+    assert_ne!(flags_val & ray_flag::FORCE_OPAQUE, 0);
+    assert_eq!(flags_val & (ray_flag::FORCE_NON_OPAQUE | ray_flag::CULL_NON_OPAQUE), 0);
+}
+
+#[test]
+fn tmax_cap_clamps_ray_distance_with_tmin_guard_and_passes_validation() {
+    use std::hash::{Hash, Hasher};
+
+    let code = build_synthetic_bvh64_shader(false, false);
+    let base_opts = structures_compute_options();
+    let cap = 24.0f32.to_bits();
+    let capped_opts = ShaderOptions { rq_tmax_cap: Some(cap), ..base_opts.clone() };
+
+    let hash_of = |opts: &ShaderOptions| {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        opts.hash(&mut h);
+        h.finish()
+    };
+    assert_ne!(hash_of(&base_opts), hash_of(&capped_opts));
+
+    let base_compiled = translate_gfx10_to_spirv(&code, &base_opts).expect("base translates");
+    let capped_compiled = translate_gfx10_to_spirv(&code, &capped_opts).expect("capped translates");
+    spirv_val(&capped_compiled.words).expect("rq_tmax_cap shader must pass spirv-val");
+
+    let insts = spirv_insts(&capped_compiled.words);
+    assert!(
+        insts.iter().any(|(op, a)| *op == OP_CONSTANT && a.len() == 3 && a[2] == cap),
+        "expected cap constant 24.0f32 in capped SPIR-V"
+    );
+    let (_, init_args) = insts
+        .iter()
+        .find(|(op, _)| *op == OP_RAY_QUERY_INITIALIZE_KHR)
+        .expect("expected OpRayQueryInitializeKHR");
+    let (_, base_init_args) = spirv_insts(&base_compiled.words)
+        .into_iter()
+        .find(|(op, _)| *op == OP_RAY_QUERY_INITIALIZE_KHR)
+        .expect("expected base OpRayQueryInitializeKHR");
+    // tmax operand (index 7: rq, as, flags, mask, origin, tmin, dir, tmax) is clamped via NMin(tmax, NMax(cap, tmin)).
+    let tmax_id = init_args[7];
+    let nmin_inst = insts
+        .iter()
+        .find(|(op, a)| *op == 12 /* OpExtInst */ && a.get(1) == Some(&tmax_id))
+        .expect("expected OpExtInst NMin feeding OpRayQueryInitializeKHR tmax");
+    assert_eq!(nmin_inst.1[3], 79 /* GLSL_N_MIN */);
+    assert_ne!(base_init_args[7], 0);
+}
+
 #[derive(Debug)]
 struct TlasKeyCheck {
     query_idx: usize,

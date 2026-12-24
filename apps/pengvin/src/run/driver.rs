@@ -4,6 +4,7 @@ use std::sync::OnceLock;
 
 use pengvin_gpu::external::dlss::Arithmetic;
 use pengvin_gpu::settings::Card;
+use pengvin_gpu::vk::dlssg::Mode;
 use pengvin_gpu::vk::host::{MenuFacts, Rdna};
 
 use super::nvidia_cache;
@@ -20,6 +21,7 @@ const VM_UPDATE_MODE: &str = "/sys/module/amdgpu/parameters/vm_update_mode";
 
 pub use pengvin_core::gpu::{AMD, Gpu, NVIDIA, gpus};
 use pengvin_core::mesa::Driver as MesaDriver;
+use pengvin_game::resolution::Upscaler;
 
 fn shares_ram(gpu: &Gpu) -> bool {
     gpu.sysfs
@@ -113,16 +115,20 @@ pub struct Driver {
 }
 
 struct Ngx {
-    driver: u32,
+    /// `None` on NVK, whose version says nothing about NGX.
+    driver: Option<u32>,
     core: bool,
     cards: Vec<(u32, bool)>,
 }
 
 impl Ngx {
-    fn probe(gpus: &[Gpu]) -> Self {
-        let driver = nvidia_release().unwrap_or_default();
+    fn probe(gpus: &[Gpu], nvk: bool) -> Self {
+        let driver = (!nvk).then(|| nvidia_release().unwrap_or_default());
         let cards = gpus.iter().filter(|gpu| gpu.vendor == NVIDIA).filter_map(|gpu| {
             let device = gpu.device_id()?;
+            if nvk {
+                return Some((device, MenuFacts::resolve(NVIDIA, device, "").tensor_cores));
+            }
             let info = Path::new("/proc/driver/nvidia/gpus").join(gpu.sysfs.file_name()?).join("information");
             let rtx = std::fs::read_to_string(info).is_ok_and(|text| {
                 text.lines().any(|line| line.starts_with("Model:") && line.contains("RTX"))
@@ -134,7 +140,7 @@ impl Ngx {
 
     fn supports(&self, wanted: Option<Card>) -> bool {
         // SR 310.9.16 requires driver 470.0. Without a pin, any visible NVIDIA card may be selected.
-        self.core && self.driver >= 470 && match wanted {
+        self.core && self.driver.is_none_or(|version| version >= 470) && match wanted {
             Some(card) => card.vendor == NVIDIA && self.cards.contains(&(card.device, true)),
             None => !self.cards.is_empty() && self.cards.iter().all(|&(_, rtx)| rtx),
         }
@@ -162,11 +168,39 @@ impl Driver {
     }
 
     pub fn dlss_files(&self, settings: &Settings, gpus: &[Gpu]) -> pengvin_gpu::external::dlss::Files {
-        static NGX: OnceLock<Ngx> = OnceLock::new();
+        static NGX: [OnceLock<Ngx>; 2] = [const { OnceLock::new() }; 2];
+        let nvk = self.nvk_offers_nvx(settings);
         let native = self.family == Family::Nvidia && !settings.driver.overrides_icd()
-            && self.is_proprietary_nvidia(settings)
-            && NGX.get_or_init(|| Ngx::probe(gpus)).supports(settings.driver.gpu);
-        settings.dlss_files(native)
+            && (nvk || self.is_proprietary_nvidia(settings))
+            && NGX[usize::from(nvk)].get_or_init(|| Ngx::probe(gpus, nvk)).supports(settings.driver.gpu);
+        let mut files = settings.dlss_files(native);
+        files.nvml = native && nvk;
+        files
+    }
+
+    /// How DLSS Frame Generation reaches the card: `Some(true)` through nvxrt, `None` not at all.
+    pub fn dlssg_through_nvxrt(&self, settings: &Settings) -> Option<bool> {
+        let display = &settings.display;
+        settings.prepare_dlssg().then(|| {
+            let kernels = self.nvk_runs_kernels(settings);
+            dlssg_route(self.is_proprietary_nvidia(settings), kernels, display.upscaler, display.frame_generation.dlssg())
+        })?
+    }
+
+    /// NVK runs NVIDIA's compiled kernels itself, unless nvxrt stands in front of it.
+    fn nvk_offers_nvx(&self, settings: &Settings) -> bool {
+        self.nvk_runs_kernels(settings) && self.dlssg_through_nvxrt(settings).is_none()
+    }
+
+    /// NVIDIA's libraries bring kernels for RTX 50 as PTX only, which NVK can't compile.
+    fn nvk_runs_kernels(&self, settings: &Settings) -> bool {
+        self.mesa(settings) == Some(MesaDriver::Nvk) && {
+            let device = match settings.driver.gpu {
+                Some(card) => Some(card.device),
+                None => pick_gpu(settings, &gpus(), NVIDIA).and_then(Gpu::device_id),
+            };
+            !device.is_some_and(MenuFacts::nvidia_blackwell)
+        }
     }
 
     fn card(&self, settings: &Settings, gpus: &[Gpu]) -> Option<(u32, u32)> {
@@ -342,7 +376,11 @@ impl Driver {
                     set("radv_fp8_emulation", "1".to_owned());
                 }
             }
-            Family::Nvidia if nvk => {}
+            Family::Nvidia if nvk => {
+                if self.nvk_offers_nvx(settings) {
+                    set("NVK_EXPERIMENTAL", "dlss".to_owned());
+                }
+            }
             Family::Nvidia => {
                 let cache = settings.paths.nvidia_cache().to_string_lossy().into_owned();
                 set("__GL_SHADER_DISK_CACHE", "1".to_owned());
@@ -415,6 +453,15 @@ impl Driver {
     }
 }
 
+fn dlssg_route(proprietary: bool, nvk_kernels: bool, upscaler: Upscaler, mode: Mode) -> Option<bool> {
+    if proprietary {
+        return Some(false);
+    }
+    // nvxrt would also run native DLSS's kernels, and they come out black. NVK has only some of frame generation's.
+    let native_dlss = nvk_kernels && upscaler == Upscaler::Dlss && mode == Mode::Off;
+    (!native_dlss).then_some(true)
+}
+
 fn is_nvidia_icd(path: &Path) -> bool {
     icd_library(path).is_some_and(|lib| lib.ends_with(NVIDIA_LIBRARY))
 }
@@ -485,6 +532,8 @@ pub fn mangohud_layer() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::settings::FrameGeneration;
+    use pengvin_core::paths::Place;
 
     #[test]
     fn the_nvidia_manifest_is_found_by_library_in_any_loader_directory() {
@@ -511,7 +560,7 @@ mod tests {
     fn native_dlss_requires_a_supported_driver_core_and_selected_rtx() {
         let rtx = Card { vendor: NVIDIA, device: 0x2684 };
         let gtx = Card { vendor: NVIDIA, device: 0x1f82 };
-        let mut ngx = Ngx { driver: 470, core: true, cards: vec![(rtx.device, true)] };
+        let mut ngx = Ngx { driver: Some(470), core: true, cards: vec![(rtx.device, true)] };
         assert!(ngx.supports(None));
         ngx.cards.push((gtx.device, false));
         assert!(!ngx.supports(None));
@@ -520,8 +569,43 @@ mod tests {
         ngx.core = false;
         assert!(!ngx.supports(Some(rtx)));
         ngx.core = true;
-        ngx.driver = 469;
+        ngx.driver = Some(469);
         assert!(!ngx.supports(Some(rtx)));
+        ngx.driver = None;
+        assert!(ngx.supports(Some(rtx)));
+    }
+
+    #[test]
+    fn nvk_runs_either_native_dlss_or_nvxrt() {
+        for (proprietary, nvk, upscaler, mode, want) in [
+            (true, false, Upscaler::Dlss, Mode::Full, Some(false)),
+            (false, false, Upscaler::Dlss, Mode::Off, Some(true)),
+            (false, true, Upscaler::Dlss, Mode::Full, Some(true)),
+            (false, true, Upscaler::Dlss, Mode::Off, None),
+            (false, true, Upscaler::Fsr3, Mode::Off, Some(true)),
+        ] {
+            assert_eq!(dlssg_route(proprietary, nvk, upscaler, mode), want, "{proprietary} {nvk} {upscaler:?} {mode:?}");
+        }
+
+        let deps = tempfile::tempdir().unwrap();
+        const RTX_4070: u32 = 0x2709;
+        const RTX_5070_TI: u32 = 0x2c05;
+        for (device, mode, overrides, want) in [
+            (RTX_4070, FrameGeneration::Off, "", Some("dlss")),
+            (RTX_4070, FrameGeneration::Off, "NVK_EXPERIMENTAL = \"video\"", Some("video")),
+            (RTX_4070, FrameGeneration::Full, "", None),
+            (RTX_5070_TI, FrameGeneration::Off, "", None),
+        ] {
+            let mut settings = Settings::default();
+            settings.paths.deps = Place::new(deps.path());
+            settings.display.upscaler = Upscaler::Dlss;
+            settings.display.frame_generation = mode;
+            settings.driver.env = toml::from_str(overrides).unwrap();
+            settings.driver.gpu = Some(Card { vendor: NVIDIA, device });
+            let driver = Driver { family: Family::Nvidia, icd: Some(settings.paths.nvk_icd()), reason: String::new() };
+            let env = driver.env(&settings);
+            assert_eq!(env.get("NVK_EXPERIMENTAL").map(String::as_str), want, "{device:#x} {mode:?} {overrides}");
+        }
     }
 
     #[test]

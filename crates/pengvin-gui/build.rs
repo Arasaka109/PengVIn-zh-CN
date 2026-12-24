@@ -1,3 +1,5 @@
+#[path = "build/catalogs.rs"]
+mod catalogs;
 #[cfg(feature = "interpreted")]
 #[path = "build/interpreted.rs"]
 mod interpreted;
@@ -25,6 +27,9 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=build/interpreted.rs");
     println!("cargo:rustc-check-cfg=cfg(interpreted)");
+    println!("cargo:rerun-if-changed=build/catalogs.rs");
+    let root = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
+    catalogs::write(&root.join("translations"), &std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()));
     if interpret() {
         return;
     }

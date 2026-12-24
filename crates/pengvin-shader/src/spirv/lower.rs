@@ -1318,6 +1318,9 @@ pub(crate) fn lower_program<'a>(
     {
         return Err(SpirvError::Lowering("unsupported mesh multi-draw".into()));
     }
+    if opts.mesh_table || opts.row_param.is_some() {
+        return Err(SpirvError::Lowering("a table of meshes is for recoded programs".into()));
+    }
     if opts.mesh_rows && (mesh.as_ref().is_none_or(|plan| !opts.supports_mesh_grid(plan))
         || opts.target.uniform_mesh_outputs || opts.mesh_statistics || ctx.harness.is_some())
     {

@@ -1,7 +1,8 @@
 use std::rc::Rc;
 
 use super::view::s;
-use super::{App, post};
+use super::{App, post, said};
+use pengvin_gui::locale::en;
 use crate::priority::{self, Asked, State, Status};
 
 impl App {
@@ -36,12 +37,12 @@ impl App {
                     Asked::Done => {
                         let saved = app.state.borrow_mut().preferences.dismiss_priority();
                         app.preference_saved(saved);
-                        app.success(if on { "CPU priority is on." } else { "CPU priority is off and removed." }.to_owned());
+                        app.success(if on { en("CPU priority is on.") } else { en("CPU priority is off and removed.") }.to_owned());
                     }
                     Asked::Dismissed => {}
-                    Asked::Failed(why) => app.app().set_message(s(format!(
-                        "Could not turn {} CPU priority: {why}",
-                        if on { "on" } else { "off" }
+                    Asked::Failed(why) => app.app().set_message(s(said(
+                        if on { en("Could not turn on CPU priority: {why}") } else { en("Could not turn off CPU priority: {why}") },
+                        &[("why", &why.to_string())],
                     ))),
                 }
                 app.show_priority(status);

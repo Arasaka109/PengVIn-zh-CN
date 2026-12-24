@@ -55,6 +55,8 @@ pub struct Files {
     folder: PathBuf,
     pub preset: Preset,
     pub native: bool,
+    /// The native libraries need PengVIn's NVML stand-in, as NVK has no NVML.
+    pub nvml: bool,
     pub reconstruction: Reconstruction,
     pub arithmetic: Vec<Arithmetic>,
 }
@@ -64,6 +66,7 @@ impl Files {
         Self {
             folder: folder.to_owned(),
             native: false,
+            nvml: false,
             preset,
             reconstruction,
             arithmetic: Arithmetic::ALL.to_vec(),
@@ -331,6 +334,7 @@ struct Engine {
     raw: *mut c_void,
     output: [u32; 2],
     capacity: [u32; 2],
+    borrowed: guides::Borrowed,
     _model: Arc<Model>,
 }
 
@@ -364,6 +368,7 @@ impl Engine {
             born: sync::now(),
             output,
             capacity,
+            borrowed: guides::Borrowed::default(),
             _model: Arc::clone(model),
         })
     }
@@ -568,7 +573,7 @@ impl Transformer {
         Ok(Self { engine, model })
     }
 
-    fn record(&mut self, u: &Upscale, frame: &Frame, raw: RawFrame) -> Result<(), String> {
+    fn record(&mut self, u: &Upscale, frame: &Frame, mut raw: RawFrame) -> Result<(), String> {
         let lib = lib()?;
         let fits = self.engine.as_ref().is_some_and(|e| {
             e.output == frame.output
@@ -600,8 +605,21 @@ impl Transformer {
                 frame.render, engine.capacity
             ));
         }
+        // The engine's texture coordinates are fractions of its capacity, so a smaller frame has to be copied.
+        if engine.capacity == frame.render {
+            engine.borrowed.lend(&guides::sources(u, &raw, frame.render), &mut raw);
+            let lent = [raw.color, raw.motion, raw.depth].map(|plane| plane.view != 0);
+            static ONCE: OnceLock<()> = OnceLock::new();
+            if ONCE.set(()).is_ok() {
+                tracing::info!(colour = lent[0], motion = lent[1], depth = lent[2], "DLSS: reads the title's images without a copy");
+            }
+            if lent == [true; 3] {
+                // The engine waits for the work before it only when it copies an input.
+                sync::memory_barrier(u.cmd);
+            }
+        }
         // SAFETY: the engine records into the title's open list; the images are the title's, alive while it runs, and
-        // in GENERAL. The engine orders its work against everything before and after it with its own barriers.
+        // in GENERAL. The engine orders its work against everything after it, and its copies against everything before.
         if let Some(why) = error(unsafe { (lib.upscaler_record)(engine.raw, crate::vk::tape::driver(u.cmd), &raw) }) {
             return Err(why);
         }

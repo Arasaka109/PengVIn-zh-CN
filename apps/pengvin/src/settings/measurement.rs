@@ -186,6 +186,7 @@ impl Settings {
                     "title.console"
                         | "title.affinity"
                         | "title.fast_simulation"
+                        | "title.fast_lighting"
                         | "run.precompile"
                         | "run.warm_objects"
                         | "driver.vulkan"

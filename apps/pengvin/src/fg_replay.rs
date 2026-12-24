@@ -89,6 +89,9 @@ fn replay_vulkan(
     for (key, value) in driver.env(settings) {
         env.insert(key, Some(value.into()));
     }
+    if gpu.dlssg.as_ref().is_some_and(|asked| asked.use_nvxrt) {
+        env.remove("NVK_EXPERIMENTAL");
+    }
     Ok((gpu, env))
 }
 

@@ -11,6 +11,7 @@ thread_local! {
 
 const MAX_MODULE: usize = 128 << 20;
 
+#[derive(Clone)]
 pub(in crate::d3d12x) struct Module {
     pub words: Vec<u32>,
     pub proof: Option<Key>,
@@ -73,7 +74,8 @@ impl Module {
         recipe: &Key,
         shader: &super::super::backend::Recipe<'_>,
     ) -> Result<Self, String> {
-        let _claim = catalog.and_then(|c| c.claim("translation", recipe));
+        let deferred = catalog.and_then(Catalog::deferred);
+        let _claim = catalog.filter(|_| deferred.is_none()).and_then(|c| c.claim("translation", recipe));
         if let Some(hit) = catalog.and_then(|c| c.read_translation(recipe)) {
             return Ok(hit);
         }
@@ -90,10 +92,18 @@ impl Module {
         if let Some(c) = catalog {
             c.translated.fetch_add(1, Ordering::Relaxed);
             let cost = start.elapsed().as_micros() as u64;
-            if let Some(signature) = module.proof
-                && let Err(why) = c.write_translation(recipe, &signature, &module, cost)
-            {
-                tracing::debug!(%why,"translation not retained");
+            if let Some(c) = deferred {
+                if module.proof.is_some()
+                    && let Some(waiting) = super::super::objects::warm::Backlog::add(size_of_val(module.words.as_slice()))
+                {
+                    let (recipe, module) = (*recipe, module.clone());
+                    super::super::objects::warm::keep_binary(move || {
+                        c.keep_translation(&recipe, &module, cost);
+                        drop(waiting);
+                    });
+                }
+            } else {
+                c.keep_translation(recipe, &module, cost);
             }
         }
         Ok(module)
@@ -102,7 +112,7 @@ impl Module {
 
 impl Catalog {
     fn lookup_translation(&self, recipe: &Key) -> Option<(Module, u64, Key)> {
-        let (digest, cost, sig): (Key, u64, Key) = self.access(|db| {
+        let (digest, cost, sig): (Key, u64, Key) = self.look(|db| {
             let mut query = db.prepare_cached(
                 "SELECT paths,signature,digest,cost FROM translations WHERE recipe=? ORDER BY used DESC",
             )?;
@@ -168,19 +178,21 @@ impl Catalog {
         let (module, cost, sig) = self.lookup_translation(recipe)?;
         self.restored.fetch_add(1, Ordering::Relaxed);
         self.saved_us.fetch_add(cost, Ordering::Relaxed);
-        if super::super::objects::warm::listing() && !super::super::objects::warm::background() {
+        if let Some(catalog) = self.deferred() {
             let recipe = *recipe;
-            super::super::objects::warm::keep_binary(move || {
-                if let Some(catalog) =
-                    super::super::backend::initialized().and_then(|vk| vk.object_store.catalog.as_ref())
-                {
-                    catalog.touch_translation(&recipe, &sig);
-                }
-            });
+            super::super::objects::warm::keep_binary(move || catalog.touch_translation(&recipe, &sig));
         } else {
             self.touch_translation(recipe, &sig);
         }
         Some(module)
+    }
+
+    fn keep_translation(&self, recipe: &Key, module: &Module, cost: u64) {
+        if let Some(signature) = module.proof
+            && let Err(why) = self.write_translation(recipe, &signature, module, cost)
+        {
+            tracing::debug!(%why, "translation not retained");
+        }
     }
 
     fn write_translation(&self, recipe: &Key, signature: &Key, module: &Module, cost: u64) -> std::io::Result<()> {

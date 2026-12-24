@@ -1,4 +1,25 @@
 /*
+ * SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 PengVIn contributors
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in all
+ * copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
+ *
  * PengVIn Native Linux Mod ABI v1 (C11 / C++11 compatible)
  *
  * Export `pengvin_mod_entry` with signature `pengvin_mod_entry_fn`:
@@ -1358,8 +1379,9 @@ typedef struct pengvin_window_api {
 #define PENGVIN_PHONE_SCREEN_HEIGHT 1024u
 #define PENGVIN_PHONE_ICON_MOST 512u
 
-/* What was pressed, whatever it was pressed on: a pad's arrows and stick, A, B, X and Y; the arrow
-   keys and WASD, Enter, Escape or Backspace, Space and Tab; a mouse's left and right button. */
+/* What was pressed, whatever it was pressed on: a pad's arrows, A, B, X and Y; the arrow keys, Enter,
+   Escape or Backspace, Space and Tab; a mouse's left and right button. A pad's left stick and WASD are
+   arrows too unless the player walks with them. */
 #define PENGVIN_PHONE_UP 1u
 #define PENGVIN_PHONE_DOWN 2u
 #define PENGVIN_PHONE_LEFT 4u

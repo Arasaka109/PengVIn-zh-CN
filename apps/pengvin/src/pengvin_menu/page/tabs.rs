@@ -196,6 +196,7 @@ static PLACED: &[Setting] = &[
     toggle(SID_DOF, (0x5056_0417, c"Depth of Field"), (0x5056_0418, c"Blurs objects outside the camera's focus.")).noted(dof_note),
     toggle(SID_HEAT_HAZE, (0x5056_041B, c"Heat Haze"), (0x5056_041C, c"Controls the atmospheric distortion caused by hot air.")).when(crate::heat_haze::available),
     toggle(SID_SHOW_ADVANCED, (0x5056_043e, c"Show Advanced"), (0x5056_043f, c"Shows all graphics settings, grouped by category.")).then(Then::Rebuild),
+    toggle(SID_PHONE_WALK, (0x5056_0484, c"Walk and Drive in Phone Apps"), (0x5056_0485, c"Off uses WASD and the left stick in mods' apps.")),
     percent(SID_MOUSE_SENSITIVITY, (0x5056_0467, c"Mouse Sensitivity"), (0x5056_0468, c"Camera turn speed. Applies on the next launch."), config::SENSITIVITY_STEPS),
     percent(SID_AIM_SENSITIVITY, (0x5056_0469, c"Aim Sensitivity"), (0x5056_046a, c"Turn speed while aiming. Applies on the next launch."), config::SENSITIVITY_STEPS),
     toggle(SID_ADAPTIVE_TRIGGERS, (0x5056_0461, c"Adaptive Triggers"), (0x5056_0462, c"DualSense trigger resistance and vibration.")).then(Then::Dependents),

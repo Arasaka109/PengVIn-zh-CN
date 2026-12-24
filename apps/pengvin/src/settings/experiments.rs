@@ -3,7 +3,7 @@ use pengvin_gpu::settings::{DiscardPoison, DiscardZero, KeptMb};
 use serde::{Deserialize, Serialize};
 
 use super::{Family, RecordingThreads, Settings};
-use crate::run::driver::{AMD, Driver, Gpu};
+use crate::run::driver::{Driver, Gpu};
 
 pengvin_core::section! {
     pub struct Experiments / ExperimentsLayer for diagnostics {
@@ -21,8 +21,8 @@ pengvin_core::section! {
         pub linear_readback: Switch = Switch::Off,
         #[help = "Backs the title's second GPU pool only where it is used, saving about 600 MiB. Auto: on with 17 GiB of video memory or less."]
         pub slot2_demand: Switch = Switch::Auto,
-        #[help = "Caches up to this many MiB of released textures in VRAM to avoid reloading them. 0 disables the cache."]
-        pub kept_mb: KeptMb = KeptMb::default(),
+        #[help = "Limits the released textures kept in free VRAM to this many MiB. Empty sizes it automatically and 0 turns it off."]
+        pub kept_mb: Option<KeptMb> = None,
         #[title = "VRAM for streamed data"]
         #[help = "Uses spare video memory for streamed data even when little system memory is available to the GPU."]
         pub pager_card: Switch = Switch::Auto,
@@ -252,6 +252,7 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
+    use crate::run::driver::AMD;
 
     fn card(vendor: u32, device: &str) -> Gpu {
         Gpu {

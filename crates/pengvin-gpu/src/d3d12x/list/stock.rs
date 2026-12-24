@@ -1,7 +1,9 @@
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::hash::BuildHasherDefault;
 use std::sync::{LazyLock, OnceLock};
 use pengvin_probe::{Condvar, Mutex, MutexGuard};
+use smallvec::SmallVec;
 use std::time::{Duration, Instant};
 
 use crate::d3d12x::backend::{self, VkCommandBuffer, VkCommandPool};
@@ -11,7 +13,27 @@ use crate::vk::tape;
 const MAX_PENDING: usize = 512;
 const RESET_TOGETHER: usize = 32;
 const SPARE: usize = 16;
+const LOCAL_BATCH: usize = 4;
 const IDLE: Duration = Duration::from_secs(5);
+
+struct LocalCache(SmallVec<[(u32, VkCommandBuffer); LOCAL_BATCH]>);
+
+impl Drop for LocalCache {
+    fn drop(&mut self) {
+        if self.0.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let mut s = stock();
+        for (family, cmd) in self.0.drain(..) {
+            s.free.entry(family).or_default().push_back((cmd, now));
+        }
+    }
+}
+
+thread_local! {
+    static LOCAL_FREE: RefCell<LocalCache> = const { RefCell::new(LocalCache(SmallVec::new_const())) };
+}
 
 #[derive(Default)]
 struct Stock {
@@ -32,12 +54,45 @@ fn stock() -> MutexGuard<'static, Stock> {
 }
 
 pub(in crate::d3d12x) fn take(family: u32) -> Option<VkCommandBuffer> {
+    let cached = LOCAL_FREE
+        .try_with(|cache| {
+            let mut cache = cache.borrow_mut();
+            cache
+                .0
+                .iter()
+                .rposition(|&(f, _)| f == family)
+                .map(|i| cache.0.swap_remove(i).1)
+        })
+        .ok()
+        .flatten();
+    if let Some(cmd) = cached {
+        return Some(cmd);
+    }
     let pending = {
         let mut s = stock();
-        let free = s.free.get_mut(&family).and_then(|free| free.pop_back().map(|(cmd, _)| (cmd, free.len())));
-        if let Some((cmd, left)) = free {
-            let wake = left == SPARE && s.quiet;
+        let free = s.free.get_mut(&family).and_then(|free| {
+            let (cmd, _) = free.pop_back()?;
+            let mut extra = SmallVec::<[VkCommandBuffer; LOCAL_BATCH]>::new();
+            while extra.len() < LOCAL_BATCH - 1 && free.len() > SPARE {
+                if let Some((next, _)) = free.pop_back() {
+                    extra.push(next);
+                } else {
+                    break;
+                }
+            }
+            Some((cmd, extra, free.len()))
+        });
+        if let Some((cmd, extra, left)) = free {
+            let wake = left <= SPARE && s.quiet;
             drop(s);
+            if !extra.is_empty() {
+                let _ = LOCAL_FREE.try_with(|cache| {
+                    let mut cache = cache.borrow_mut();
+                    for c in extra {
+                        cache.0.push((family, c));
+                    }
+                });
+            }
             if wake {
                 USED.notify_one();
             }

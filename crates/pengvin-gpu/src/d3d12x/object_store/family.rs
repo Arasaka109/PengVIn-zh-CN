@@ -549,11 +549,15 @@ impl Alias {
         budget: usize,
         title: bool,
     ) -> Option<Vec<u8>> {
-        let (mut raw, digest) = read(
-            &store.entry_path(&self.input.key()),
-            MAX_BYTES.min(budget),
-            title,
-        )?;
+        let budget = MAX_BYTES.min(budget);
+        let content = store.content(&self.input.key());
+        let kept = store.kept(&content).filter(|raw| raw.len() <= HEADER_LEN + budget);
+        let (mut raw, digest) = kept
+            .and_then(|raw| {
+                let digest = check_entry(&raw).ok()?;
+                (digest.as_bytes() == &self.binary).then_some((raw, digest))
+            })
+            .or_else(|| read(&ObjectStore::entry_path_in(&store.root, &content), budget, title))?;
         if digest.as_bytes() != &self.binary {
             return None;
         }

@@ -46,6 +46,7 @@ fn main() {
     shader("neural_restore", "dlssnr/hdr.comp", &["-DRESTORE"]);
     shader("flow", "dlssg/xefg/flow.comp", &[]);
     shader("edge_guard", "dlssg/edge_guard.comp", &[]);
+    shader("rain", "dlssg/rain.comp", &[]);
     // Built without -Os: its float steps must reach the driver exactly as written, so nothing folds or reorders them first.
     let mod_layer = "src/hud/mod_layer.comp";
     println!("cargo:rerun-if-changed={mod_layer}");
@@ -61,6 +62,8 @@ fn main() {
     shader("combine_hdr", "compose/pixel.frag", &["-DCOMBINE", "-DHDR"]);
     shader("combine_comp", "compose/combine.comp", &[]);
     shader("combine_comp_hdr", "compose/combine.comp", &["-DHDR"]);
+    shader("combine_comp_swap", "compose/combine.comp", &["-DSWAP"]);
+    shader("swap_comp", "compose/combine.comp", &["-DSWAP", "-DBARE"]);
     for taps in -1..=5 {
         shader(&format!("plane{taps}"), "compose/plane.frag", &[&format!("-DTAPS={taps}")]);
     }

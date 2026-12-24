@@ -408,6 +408,16 @@ impl Files {
         let _reading = pengvin_probe::waiting(pengvin_probe::Wait::Io, 0, 0);
         self.first.read_at(out, offset)
     }
+
+    fn drop_cached(&self, offset: u64, len: usize) {
+        let (Ok(offset), Ok(len)) = (i64::try_from(offset), i64::try_from(len)) else {
+            return;
+        };
+        let _dropping = pengvin_probe::tally!("streaming: a read's file cache is dropped");
+        unsafe {
+            libc::posix_fadvise(self.first.as_raw_fd(), offset, len, libc::POSIX_FADV_DONTNEED);
+        }
+    }
 }
 
 static FILE_VTABLE: Methods<8> = Methods([
@@ -473,13 +483,20 @@ const COST: [u64; 3] = [100, 10, 1];
 const STAGING: u64 = 32 << 20;
 
 const WHILE_DRAWING: usize = 2;
-const PATIENCE: Duration = Duration::from_millis(80);
-const PATIENCE_STEP: Duration = Duration::from_millis(40);
+const PATIENCE: Duration = Duration::from_millis(300);
+const PATIENCE_STEP: Duration = Duration::from_millis(500);
 const HELD_RECHECK: Duration = Duration::from_millis(4);
 
-fn while_drawing(waited: Duration) -> usize {
-    let late = waited.checked_sub(PATIENCE).map_or(0, |over| 1 + (over.as_millis() / PATIENCE_STEP.as_millis()) as usize);
-    WHILE_DRAWING + late
+fn late(waited: Duration) -> usize {
+    waited.checked_sub(PATIENCE).map_or(0, |over| 1 + (over.as_millis() / PATIENCE_STEP.as_millis()) as usize)
+}
+
+fn drawing() -> bool {
+    pengvin_gpu::pacing::drawing() && !pengvin_game::mips::travelling()
+}
+
+fn simulating() -> Option<u64> {
+    pengvin_gpu::pacing::simulation_frame().filter(|_| !pengvin_game::mips::travelling())
 }
 
 static HELD: AtomicBool = AtomicBool::new(false);
@@ -599,13 +616,11 @@ impl DecodeLimit {
         if manual != 0 {
             return Self::Shared(manual);
         }
-        if pengvin_gpu::topology::worker_cpus().is_some() {
-            return Self::PerLane(WORKERS);
-        }
         let (topology, placement) = pengvin_linux::cpu::host();
         match topology.cores_in(&placement.all()) {
+            cores @ ..6 => Self::PerLane(cores.div_ceil(2).clamp(2, WORKERS)),
             6 => Self::Ramping,
-            cores => Self::PerLane(cores.div_ceil(2).clamp(2, WORKERS)),
+            _ => Self::Shared(WHILE_DRAWING),
         }
     }
 
@@ -613,15 +628,15 @@ impl DecodeLimit {
         !matches!(self, Self::PerLane(_))
     }
 
-    fn full(self, lane: &mut Lane, inflating: usize, frame: u64) -> bool {
+    fn full(self, lane: &mut Lane, inflating: usize, frame: u64, waited: Duration) -> bool {
         match self {
             Self::PerLane(n) => {
                 lane.running.len() - lane.parked >= n && *lane.limited_frame.get_or_insert(frame) == frame
             }
-            Self::Shared(n) => inflating >= n,
+            Self::Shared(n) => inflating >= n + late(waited),
             Self::Ramping => {
                 if blocks::decoded_active() {
-                    return inflating >= 2;
+                    return inflating >= WHILE_DRAWING + late(waited);
                 }
                 let Some(extra) = inflating.checked_sub(4) else {
                     return false;
@@ -647,7 +662,7 @@ fn scheduler() -> Option<&'static Scheduler> {
     let scheduler = SCHEDULER
         .get_or_init(|| {
             Some(Scheduler {
-                lanes: Mutex::new(Lanes::new(STAGING, DecodeLimit::current(), pengvin_gpu::pacing::drawing)),
+                lanes: Mutex::new(Lanes::new(STAGING, DecodeLimit::current(), drawing)),
                 work: Condvar::new(),
                 finished: Condvar::new(),
             })
@@ -736,7 +751,7 @@ fn work(scheduler: &'static Scheduler, index: usize) {
     let mut idle = None;
     let mut lanes = scheduler.lock();
     loop {
-        let Some(mut job) = lanes.start(pengvin_gpu::pacing::simulation_frame()) else {
+        let Some(mut job) = lanes.start(simulating()) else {
             let held = lanes.held;
             if held && !lanes.hold_until_drawn() {
                 continue;
@@ -797,7 +812,7 @@ fn work(scheduler: &'static Scheduler, index: usize) {
                 }
                 job.pending = Some(pending);
                 lanes.parked.push_back(job);
-                if lanes.resume(pengvin_gpu::pacing::simulation_frame()) {
+                if lanes.resume(simulating()) {
                     scheduler.work.notify_all();
                 }
                 continue;
@@ -814,7 +829,7 @@ fn work(scheduler: &'static Scheduler, index: usize) {
         if lanes.finish(&job, result) {
             scheduler.finished.notify_all();
         }
-        if lanes.resume(pengvin_gpu::pacing::simulation_frame()) {
+        if lanes.resume(simulating()) {
             scheduler.work.notify_all();
         }
         if job.read.destination.is_some() || job.pending.is_some() {
@@ -902,7 +917,8 @@ impl Lanes {
         let across = limit.shared();
         let waited_on = across && self.lanes.values().any(|l| l.waiting);
         let inflating = self.inflating;
-        let drawing = (self.drawing)().then(Instant::now);
+        let drawing = (self.drawing)();
+        let now = Instant::now();
         self.held = false;
         let ((_, _, class, _, _, id), span) = self
             .lanes
@@ -918,10 +934,11 @@ impl Lanes {
                     return None;
                 }
                 let packed = read.request.options & (ZLIB | BCPACK) != 0;
-                if let Some(now) = drawing
+                let waited = now.saturating_duration_since(read.asked);
+                if drawing
                     && packed
                     && !l.waiting
-                    && inflating >= while_drawing(now.saturating_duration_since(read.asked))
+                    && inflating >= WHILE_DRAWING + late(waited)
                 {
                     pengvin_probe::tally!("streaming: a request waits while the title draws", 1);
                     self.held = true;
@@ -931,7 +948,7 @@ impl Lanes {
                     && !l.waiting
                     && !waited_on
                     && packed
-                    && limit.full(l, inflating, frame)
+                    && limit.full(l, inflating, frame, waited)
                 {
                     self.deferred = Some(frame);
                     return None;
@@ -1556,9 +1573,9 @@ fn execute_into(request: &Request, mut target: Target<'_>) -> Delivery {
                 decoding as u32,
             )
         });
-    if let Some(key) = ram_key {
+    if let Some(key) = ram_key.filter(|&key| blocks::holds_decoded(key)) {
         let hit = match &mut target {
-            Target::Title => buffers::with(&buffers::STAGING, size, |staged| {
+            Target::Title => buffers::landing(size, |staged| {
                 if blocks::get_decoded_into(key, staged) {
                     Some(land_slice(request, staged))
                 } else {
@@ -1939,6 +1956,15 @@ mod buffers {
         result
     }
 
+    pub(super) fn landing<R>(len: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
+        if len > CAP && len <= MAX_REUSED {
+            let landed: Result<R, std::convert::Infallible> = shared(len, None, |data, _| Ok(f(data)));
+            let Ok(landed) = landed;
+            return landed;
+        }
+        with(&STAGING, len, f)
+    }
+
     thread_local! {
         pub(super) static SOURCE: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
         pub(super) static PACKED: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
@@ -2081,6 +2107,9 @@ fn read_from(request: &Request, out: &mut [u8], short: bool) -> Result<usize, HR
                 return Err(from_win32(&error));
             }
         }
+    }
+    if done >= PAGE && !blocks::room_for_file_cache() {
+        files.drop_cached(request.offset, done);
     }
     for ov in &overrides {
         ov.splice(request.offset, &mut out[..done]);

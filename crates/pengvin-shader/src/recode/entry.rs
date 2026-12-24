@@ -1,7 +1,13 @@
+mod shares;
+
 use crate::spirv::{DISPATCH_THREADS, MESH_ROW_COUNT, MESH_ROW_PREFIX, MESH_ROW_WORDS, mesh_row};
 
-use super::scalars::{ADD, AND, BFE, LSHL, MUL, OR, SELECT, SELECT64, SUB};
+use super::scalars::{ADD, AND, BFE, LSHL, MUL, OR, SELECT, SELECT64, SUB, XOR};
 use super::*;
+
+pub(crate) mod rows;
+pub mod table;
+mod joined;
 
 const SCC_BIT: Arg = Arg::Reg(SCC, 1);
 const LOAD8: u16 = 3;
@@ -103,11 +109,15 @@ fn compute(program: &mut Program<'_>) -> Result<(), Refused> {
             next += 1;
         }
     }
-    let except: Vec<u16> = system.iter().map(|&(_, r)| r).collect();
-    program.user_words(0, &except);
-    for &(source, r) in &system {
-        if live.has(r) {
-            program.input(source, 0, s(r, 1));
+    if program.options.dispatch_rows {
+        joined::begin(program, users, &system)?;
+    } else {
+        let except: Vec<u16> = system.iter().map(|&(_, r)| r).collect();
+        program.user_words(0, &except);
+        for &(source, r) in &system {
+            if live.has(r) {
+                program.input(source, 0, s(r, 1));
+            }
         }
     }
     let vectors = program.vectors_live();
@@ -122,7 +132,7 @@ fn compute(program: &mut Program<'_>) -> Result<(), Refused> {
     if limited {
         part_groups(program, &system)?;
     }
-    Ok(())
+    shares::cut(program, &system)
 }
 
 fn part_groups(program: &mut Program<'_>, system: &[(Source, u16)]) -> Result<(), Refused> {
@@ -197,8 +207,12 @@ fn pixel(program: &mut Program<'_>) -> Result<(), Refused> {
     if users != u16::from(program.options.user_sgpr_count) {
         program.note("the place of the attributes taken from the code");
     }
-    program.user_words(0, &[users]);
+    let row = program.options.row_param.is_some();
+    if !row {
+        program.user_words(0, &[users]);
+    }
     program.input(Source::PrimitiveMask, 0, s(users, 1));
+    let mut first = vec![];
     let mut enabled = program.options.ps_input_addr;
     let count = [2, 2, 2, 3, 2, 2, 2].into_iter().enumerate().map(|(i, n)| if enabled >> i & 1 != 0 { n } else { 0 }).sum::<u16>()
         + (enabled >> 7 & 0x1ff).count_ones() as u16;
@@ -207,14 +221,17 @@ fn pixel(program: &mut Program<'_>) -> Result<(), Refused> {
         let exec = program.exec();
         let save = s(program.early(program.lanes().into())?, program.lanes());
         let whole = Code::Console(if program.wave64() { 10 } else { 9 });
-        let mut list = vec![mov(save, exec), Inst::new(Format::Sop1, whole, &[exec, SCC_BIT], &[exec])];
-        list.extend((0..count).map(|r| mov(v(r, 1), v(r + 2, 1))));
-        list.push(mov(exec, save));
-        program.blocks[0].insts.splice(0..0, list);
+        first.extend([mov(save, exec), Inst::new(Format::Sop1, whole, &[exec, SCC_BIT], &[exec])]);
+        first.extend((0..count).map(|r| mov(v(r, 1), v(r + 2, 1))));
+        first.push(mov(exec, save));
         program.vgprs = program.vgprs.max(count + 2);
     }
     program.vgprs = program.vgprs.max(count);
     program.input(Source::PixelInputs, enabled, Arg::None);
+    if row {
+        return rows::pixel(program, users, count, first);
+    }
+    program.blocks[0].insts.splice(0..0, first);
     Ok(())
 }
 
@@ -245,6 +262,9 @@ fn mesh(program: &mut Program<'_>) -> Result<(), Refused> {
         let first = group_index_everywhere(program)?;
         program.blocks[0].insts.splice(0..0, first);
         return Ok(());
+    }
+    if options.mesh_table {
+        return table::mesh(program);
     }
     let wave = program.early(1)?;
     let group = program.early(4)?;

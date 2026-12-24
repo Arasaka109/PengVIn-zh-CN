@@ -190,6 +190,7 @@ fn describe((width, height): (u32, u32), render: (u32, u32), output: (u32, u32))
 struct Row {
     id: u32,
     need: bool,
+    proven: bool,
     format: u32,
     width: Side,
     height: Side,
@@ -197,6 +198,16 @@ struct Row {
     mips: u32,
     layers: u32,
     layout_after: u32,
+}
+
+impl Row {
+    fn classes(&self, render: (u32, u32), output: (u32, u32)) -> impl Iterator<Item = Class> {
+        let Row { format, depth, mips, layers, layout_after, .. } = *self;
+        let heights = self.height.at(render.1, output.1);
+        self.width.at(render.0, output.0).into_iter().flatten().flat_map(move |w| {
+            heights.into_iter().flatten().map(move |h| Class { format, extent: (w, h, depth), mips, layers, layout_after })
+        })
+    }
 }
 
 /// The rows `id need dxgi width height depth mips layers layout_after ...` of a class table; `#` lines and rows that do not read are left out.
@@ -208,6 +219,7 @@ fn rows_from(text: &str) -> Vec<Row> {
             Some(Row {
                 id: f.first()?.parse().ok()?,
                 need: *f.get(1)? != "0",
+                proven: *f.get(1)? != "?",
                 format: f.get(2)?.parse().ok()?,
                 width: Side::parse(f.get(3)?)?,
                 height: Side::parse(f.get(4)?)?,
@@ -222,6 +234,10 @@ fn rows_from(text: &str) -> Vec<Row> {
 
 const PERFORMANCE: ((u32, u32), (u32, u32)) = ((1920, 1080), (3840, 2160));
 const PERFORMANCE_ROWS: std::ops::RangeInclusive<u32> = 167..=245;
+const QUALITY_1080P: ((u32, u32), (u32, u32)) = ((1280, 720), (1920, 1080));
+#[cfg(test)]
+const QUALITY_1080P_ROWS: std::ops::RangeInclusive<u32> = 246..=289;
+const QUALITY_1080P_ONLY_ROWS: std::ops::RangeInclusive<u32> = 275..=286;
 
 fn built_in() -> &'static [Row] {
     static ROWS: OnceLock<Vec<Row>> = OnceLock::new();
@@ -235,17 +251,17 @@ fn resolve(rows: &[Row], render: (u32, u32), output: (u32, u32)) -> HashMap<Clas
     if render.0 == 0 || render.1 == 0 || output.0 == 0 || output.1 == 0 {
         return out;
     }
-    for row in rows {
+    for row in rows.iter().filter(|row| row.proven) {
         if PERFORMANCE_ROWS.contains(&row.id) && !row.need && (render, output) != PERFORMANCE {
             continue;
         }
-        for w in row.width.at(render.0, output.0).into_iter().flatten() {
-            for h in row.height.at(render.1, output.1).into_iter().flatten() {
-                let class = Class { format: row.format, extent: (w, h, row.depth), mips: row.mips, layers: row.layers, layout_after: row.layout_after };
-                let held = out.entry(class).or_insert((row.id, row.need));
-                if row.need && !held.1 {
-                    *held = (row.id, true);
-                }
+        if QUALITY_1080P_ONLY_ROWS.contains(&row.id) && !row.need && (render, output) != QUALITY_1080P {
+            continue;
+        }
+        for class in row.classes(render, output) {
+            let held = out.entry(class).or_insert((row.id, row.need));
+            if row.need && !held.1 {
+                *held = (row.id, true);
             }
         }
     }
@@ -255,11 +271,34 @@ fn resolve(rows: &[Row], render: (u32, u32), output: (u32, u32)) -> HashMap<Clas
             out.entry(Class { format: 62, extent: (w, h, 1), mips: 1, layers: 1, layout_after }).or_insert((id, false));
         }
     }
+    let (pw, ph) = probe_grid(render);
+    for (id, format) in [(26, 26), (43, 24), (44, 42)] {
+        out.entry(Class { format, extent: (pw, ph, 68), mips: 1, layers: 1, layout_after: 0x3 }).or_insert((id, false));
+    }
+    let atlas_h = probe_atlas_height(pw, ph);
+    out.entry(Class { format: 42, extent: (2048, atlas_h, 1), mips: 1, layers: 1, layout_after: 0x3 }).or_insert((45, false));
+    for row in rows.iter().filter(|row| !row.proven) {
+        for class in row.classes(render, output) {
+            out.entry(class).or_insert((row.id, true));
+        }
+    }
     out
 }
 
 fn full_radiance(render: (u32, u32)) -> Class {
     Class { format: 26, extent: (render.0, render.1, 1), mips: 1, layers: 1, layout_after: 0x3 }
+}
+
+/// The screen-space probe tile grid rounds `ceil(render / 16)` up to an even tile count (`142x80` at `2258x1270`,
+/// `120x68` at `1920x1080`, `80x46` at `1280x720`).
+fn probe_grid(render: (u32, u32)) -> (u32, u32) {
+    (render.0.div_ceil(16).next_multiple_of(2), render.1.div_ceil(16).next_multiple_of(2))
+}
+
+/// The probe atlas packs `8x8` texels per probe tile into a `2048`-wide texture whose height rounds up to a multiple
+/// of 8 (`2048x360` at `2258x1270`, `2048x256` at `1920x1080`, `2048x120` at `1280x720`).
+fn probe_atlas_height(pw: u32, ph: u32) -> u32 {
+    (pw * ph * 64).div_ceil(2048).next_multiple_of(8)
 }
 
 fn shadow_atlas(render_height: u32, rt_local_shadows: bool) -> (u32, u32) {
@@ -329,12 +368,13 @@ struct Extents {
     /// Render and output sizes, 16 bits each (0: unknown).
     sizes: AtomicU64,
     full_reflections: AtomicBool,
+    regenerated: AtomicBool,
     resolved: Mutex<Option<((u64, bool), Arc<Resolved>)>>,
 }
 
 impl Extents {
     const fn new() -> Self {
-        Self { sizes: AtomicU64::new(0), full_reflections: AtomicBool::new(false), resolved: Mutex::new(None) }
+        Self { sizes: AtomicU64::new(0), full_reflections: AtomicBool::new(false), regenerated: AtomicBool::new(false), resolved: Mutex::new(None) }
     }
 
     fn publish(&self, render: (u32, u32), output: (u32, u32)) {
@@ -345,8 +385,13 @@ impl Extents {
         unpack(self.sizes.load(Ordering::Relaxed))
     }
 
+    fn key(&self) -> (u64, bool) {
+        let replaced = self.full_reflections.load(Ordering::Relaxed) || self.regenerated.load(Ordering::Relaxed);
+        (self.sizes.load(Ordering::Relaxed), replaced)
+    }
+
     fn resolved(&self) -> Arc<Resolved> {
-        let key = (self.sizes.load(Ordering::Relaxed), self.full_reflections.load(Ordering::Relaxed));
+        let key = self.key();
         let mut held = self.resolved.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((at, map)) = held.as_ref()
             && *at == key
@@ -384,6 +429,12 @@ pub fn full_reflections(on: bool) {
     TITLE.full_reflections.store(on, Ordering::Relaxed);
 }
 
+/// Ray Regeneration stands in for the pass that writes the traced half of the title's full size reflections, and reads
+/// what that pass leaves as empty.
+pub fn regenerated() {
+    TITLE.regenerated.store(true, Ordering::Relaxed);
+}
+
 pub fn sizes() -> ((u32, u32), (u32, u32)) {
     TITLE.sizes()
 }
@@ -416,13 +467,29 @@ pub fn resets_skipped(amd: Option<pengvin_shader::HostGfx>) -> bool {
     amd == Some(pengvin_shader::HostGfx::Gfx10_3)
 }
 
+thread_local! {
+    static LOCAL_RESOLVED: std::cell::RefCell<Option<((u64, bool), Arc<Resolved>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// What `fill` and `need` do with a discard of `image` (`Zero` under `each`), and the table's row for its class.
 pub fn act(image: &NativeImage, layout_after: u32, mode: DiscardZero) -> (Act, Option<(u32, bool)>) {
     let policy = &crate::settings::settings().discard;
     if mode == DiscardZero::Each || (mode == DiscardZero::Fill && !policy.tally && policy.poison == DiscardPoison::None) {
         return (Act::Zero, None);
     }
-    let at = TITLE.resolved().get(&class_of(image, layout_after)).copied();
+    let key = TITLE.key();
+    let at = LOCAL_RESOLVED.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        let map = match cache.as_ref() {
+            Some((at, map)) if *at == key => map,
+            _ => {
+                let fresh = TITLE.resolved();
+                &cache.insert((key, fresh)).1
+            }
+        };
+        map.get(&class_of(image, layout_after)).copied()
+    });
     (decide(mode, at, &policy.poison), at)
 }
 
@@ -592,7 +659,13 @@ mod tests {
         for line in text.lines().filter(|l| !l.starts_with('#')) {
             let f: Vec<&str> = line.split('\t').collect();
             let row = rows_from(line)[0];
-            let (render, output) = if PERFORMANCE_ROWS.contains(&row.id) { PERFORMANCE } else { BALANCED };
+            let (render, output) = if PERFORMANCE_ROWS.contains(&row.id) {
+                PERFORMANCE
+            } else if QUALITY_1080P_ROWS.contains(&row.id) {
+                QUALITY_1080P
+            } else {
+                BALANCED
+            };
             let tallied: Vec<u32> = f[9].split('x').map(|v| v.parse().unwrap()).collect();
             assert_eq!((row.width, row.height), describe((tallied[0], tallied[1]), render, output), "row {} is written by the rule", row.id);
             let back = resolve(&[row], render, output);
@@ -743,6 +816,18 @@ mod tests {
     }
 
     #[test]
+    fn full_size_radiance_is_zeroed_where_its_first_writer_is_replaced() {
+        for (replaced, cause) in [(Extents::new(), "full size rays"), (Extents::new(), "regeneration")] {
+            let act = |c: Class| decide(DiscardZero::Need, replaced.resolved().get(&c).copied(), &DiscardPoison::None);
+            let full = class(26, QUALITY.0, 1, 0x3);
+            replaced.publish(QUALITY.0, QUALITY.1);
+            assert_eq!(act(full), Act::Skip, "{cause}: not yet");
+            if cause == "regeneration" { &replaced.regenerated } else { &replaced.full_reflections }.store(true, Ordering::Relaxed);
+            assert_eq!(act(full), Act::Zero, "{cause}");
+        }
+    }
+
+    #[test]
     fn the_half_size_pyramid_is_zeroed_at_every_render_size() {
         let sizes = [
             BALANCED,
@@ -792,6 +877,33 @@ mod tests {
                 assert_eq!(map.get(&class(62, extent, 1, layout_after)).map(|row| row.1), Some(false), "{extent:?} at {render:?}");
             }
         }
+    }
+
+    #[test]
+    fn the_probe_grid_and_atlas_are_named_at_every_render_size() {
+        let cases = [
+            ((1280, 720), (80, 46), 120),
+            ((1920, 1080), (120, 68), 256),
+            ((2258, 1270), (142, 80), 360),
+            ((2560, 1440), (160, 90), 456),
+        ];
+        for (render, (pw, ph), atlas_h) in cases {
+            assert_eq!(probe_grid(render), (pw, ph), "grid at {render:?}");
+            assert_eq!(probe_atlas_height(pw, ph), atlas_h, "atlas at {render:?}");
+            let map = resolve(built_in(), render, (3840, 2160));
+            for format in [26, 24, 42] {
+                let grid = Class { format, extent: (pw, ph, 68), mips: 1, layers: 1, layout_after: 0x3 };
+                assert_eq!(map.get(&grid).map(|row| row.1), Some(false), "grid dxgi {format} at {render:?}");
+            }
+            let atlas = class(42, (2048, atlas_h), 1, 0x3);
+            assert_eq!(map.get(&atlas).map(|row| row.1), Some(false), "atlas at {render:?}");
+        }
+        let map = resolve(built_in(), QUALITY_1080P.0, QUALITY_1080P.1);
+        assert_eq!(map.get(&Class { format: 28, extent: (256, 256, 16), mips: 1, layers: 1, layout_after: 0x3 }).map(|r| r.1), Some(true));
+        assert_eq!(map.get(&class(10, (960, 540), 1, 0x2)).map(|r| r.1), Some(true));
+        assert_eq!(map.get(&class(10, (960, 540), 1, 0x6)).map(|r| r.1), Some(true));
+        assert_eq!(map.get(&class(10, (240, 136), 1, 0x3)).map(|r| r.1), Some(false));
+        assert_eq!(map.get(&radiance(QUALITY_1080P.0)).map(|r| r.1), Some(true));
     }
 
     #[test]

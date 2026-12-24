@@ -157,6 +157,15 @@ pub(super) fn active(part: Part) -> bool {
 
 const RAYS: u32 = 3;
 const PANES: u32 = 6;
+/// Full size rays filtered at half size.
+const PICKED: u32 = 7;
+
+static FULL_SIZE: AtomicBool = AtomicBool::new(false);
+
+/// Whether full size rays are filtered at full size too.
+pub fn filter_full_size(on: bool) {
+    FULL_SIZE.store(on, Ordering::Relaxed);
+}
 
 type Refusal = Cow<'static, str>;
 
@@ -219,6 +228,7 @@ impl Bridge {
 
     pub fn install(self, api: Api) -> Result<(), String> {
         let _ = crate::hud::RAY_REGENERATION.set(shown);
+        crate::d3d12x::discard_zero::regenerated();
         PROVIDER
             .set(Mutex::new(Provider {
                 bridge: self,
@@ -753,6 +763,7 @@ impl Inputs {
         };
         Ok(Self {
             signal: match role {
+                Role::Raw(Layer::Opaque) if !FULL_SIZE.load(Ordering::Relaxed) => PICKED,
                 Role::Raw(layer) => RAYS + layer as u32,
                 Role::Panes => PANES,
                 role => role.part() as u32,
@@ -1081,7 +1092,7 @@ fn filter(cmd: VkCommandBuffer, role: Role, retrace: Result<Option<impl FnOnce()
     };
     let Provider { bridge, effects, .. } = &mut *state;
     let slot = role.slot();
-    let sibling = effects.iter().enumerate().filter(|&(at, _)| at != slot).find_map(|(_, effect)| effect.current.clone().filter(|c| c.signal >= RAYS || c.signal == 0));
+    let sibling = effects.iter().enumerate().filter(|&(at, _)| at != slot).find_map(|(_, effect)| effect.current.clone().filter(|c| c.signal != PICKED && (c.signal >= RAYS || c.signal == 0)));
     let effect = &mut effects[slot];
     if matches!(role, Role::Shadows | Role::Raw(Layer::Water | Layer::Glass) | Role::Panes) {
         effect.trace();

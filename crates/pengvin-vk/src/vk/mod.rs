@@ -30,6 +30,8 @@ pub mod hdr_surface;
 pub mod hdr_settings;
 pub mod host;
 pub mod image;
+pub mod in_order;
+pub mod labels;
 mod layout;
 pub mod memory;
 pub mod ngx;

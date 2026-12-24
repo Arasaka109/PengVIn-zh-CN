@@ -32,7 +32,7 @@ mod light_cache;
 pub(crate) mod list;
 pub use list::aside;
 #[cfg(feature = "frame-work")]
-pub use list::work;
+pub use list::{pictures, witness, work};
 mod native;
 pub(crate) mod object_store;
 pub(crate) mod objects;
@@ -48,6 +48,7 @@ pub mod streamed;
 pub mod texture_layers;
 pub mod texture_override;
 pub(crate) mod kernels;
+mod warm_plans;
 pub(crate) mod pipeline;
 pub mod precompile;
 pub(crate) mod queue;
@@ -61,6 +62,7 @@ mod rt_shadow_denoise;
 pub(crate) mod slot_map;
 pub(crate) mod ui_layouts;
 pub(crate) mod code_layouts;
+mod twins;
 pub(crate) mod views;
 pub use descriptors::{encode_typed_buffer_vsharp, encode_vertex_buffer_vsharp, staged};
 
@@ -251,6 +253,9 @@ fn mixed_tiles_handoff_needs_both_fits() {
 }
 
 pub fn enable_shadow_batch() {
+    list::depth::TABLES.register("shadows-tables");
+    list::rows::ROWS.register("rows-color");
+    list::rows::LOOSE.register("rows-any-order");
     SHADOW_BATCH.store(true, Ordering::Relaxed);
 }
 

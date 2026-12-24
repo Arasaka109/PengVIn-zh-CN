@@ -1,5 +1,6 @@
 use crate::run::driver::NVIDIA;
 use crate::settings::{FrameGeneration, Settings};
+use pengvin_gui::locale::en;
 use crate::setup::Step;
 use pengvin_game::{
     graphics_settings::Quality,
@@ -346,10 +347,10 @@ impl Search {
         let providers = options(setup.upscaler, &machine.upscalers);
         let caps = MenuFacts::resolve(machine.gpu.vendor, machine.gpu.device, &machine.gpu.name);
         if setup.upscaler == Some(Upscaler::Fsr4) && caps.rdna == Rdna::None {
-            return Err("FSR 4 needs a Radeon RDNA 2 or newer. Choose another upscaler.".into());
+            return Err(en("FSR 4 needs a Radeon RDNA 2 or newer. Choose another upscaler.").into());
         }
         if setup.upscaler == Some(Upscaler::Xess) && caps.dp4a != Dp4a::Present {
-            return Err("This card can’t run XeSS. Choose another upscaler.".into());
+            return Err(en("This card can’t run XeSS. Choose another upscaler.").into());
         }
         for upscaler in providers {
             display.upscaler = upscaler;
@@ -438,7 +439,7 @@ impl Search {
         }
         if candidates.is_empty() {
             return Err(
-                "Choose compatible upscaling and frame generation settings or set one to Auto."
+                en("Choose compatible upscaling and frame generation settings or set one to Auto.")
                     .into(),
             );
         }

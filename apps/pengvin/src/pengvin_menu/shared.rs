@@ -67,6 +67,7 @@ keys! {
     RECONSTRUCTION = "display.ray_reconstruction";
     MULTIPLIER = "display.frame_generation_frames";
     HDR = "display.hdr";
+    PHONE_WALK = "input.phone_walk";
     ADAPTIVE_TRIGGERS = "input.adaptive_triggers";
     TRIGGER_STRENGTH = "input.trigger_strength";
     RUMBLE_STRENGTH = "input.rumble_strength";

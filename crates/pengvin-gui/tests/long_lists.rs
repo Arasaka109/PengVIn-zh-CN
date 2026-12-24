@@ -8,7 +8,7 @@ use common::{center_of, popup_items};
 use i_slint_core::items::AccessibleRole;
 use pengvin_gui::slint::platform::{Key, PointerEventButton, WindowEvent};
 use pengvin_gui::slint::{Color, ComponentHandle, LogicalPosition, ModelRc, SharedString, VecModel};
-use pengvin_gui::{App, AppWindow, Ink, Offscreen, Page, ProfileItem, SettingItem, SettingKind};
+use pengvin_gui::{App, AppWindow, Ink, Locale, Offscreen, Page, ProfileItem, SettingItem, SettingKind};
 
 const MANY: usize = 20;
 
@@ -25,6 +25,8 @@ const SIZES: [(u32, u32); 3] = [(1280, 860), (1100, 700), (1100, 380)];
 fn window() -> (Offscreen, AppWindow) {
     let surface = Offscreen::new(SIZES[0].0, SIZES[0].1).expect("offscreen");
     let ui = AppWindow::new().expect("window");
+    // Texts with a value are filled in as the launcher fills them.
+    ui.global::<Locale>().on_fill(|text, name, value| pengvin_gui::locale::fill(&text, &name, &value).into());
     ui.global::<Ink>().set_motion(false);
     ui.invoke_skip_intro();
     ui.show().expect("show");

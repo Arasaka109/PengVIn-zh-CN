@@ -341,8 +341,7 @@ pub fn upscale(
             let h = own_image(out_img.width, out_img.height, DXGI_R16G16B16A16_FLOAT, "the intermediate upscaler output")
                 .ok_or("output: no image of our own to write it to")?;
             if pack {
-                let packed = own_image(out_img.width, out_img.height, DXGI_R32_UINT, "the packed RGB9E5 output")
-                    .ok_or("output: no image for packing RGB9E5")?;
+                let packed = e5b9::Packed::new(&destination).map_err(|e| format!("output: {e}"))?;
                 conversion = Some((h.clone(), packed));
             }
             (handle(&h), FFX_R16G16B16A16_FLOAT, h.typed_storage_view().unwrap_or(VK_NULL_HANDLE))
@@ -367,7 +366,7 @@ pub fn upscale(
         let ran = run(&args);
         if ran && written.image != out_img.image {
             if let Some((source, packed)) = &conversion {
-                e5b9::record(cmd, source, packed, &out_img)?;
+                e5b9::record(cmd, source, packed)?;
             } else {
                 blit(cmd, &written, &out_img);
             }

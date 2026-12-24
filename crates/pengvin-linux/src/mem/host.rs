@@ -50,6 +50,15 @@ fn images(mut visit: impl FnMut(Segments)) {
     unsafe { libc::dl_iterate_phdr(Some(each_image), (&raw mut visit).cast()) };
 }
 
+#[expect(clippy::undocumented_unsafe_blocks)]
+pub fn touch_own_code() -> std::io::Result<()> {
+    let (_, code) = image_at(touch_own_code as *const () as usize).ok_or(std::io::ErrorKind::NotFound)?;
+    if unsafe { libc::madvise(code.start as *mut c_void, code.len(), libc::MADV_POPULATE_READ) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// The image with a segment at `at`, and that segment.
 fn image_at(at: usize) -> Option<(Range<usize>, Range<usize>)> {
     let mut found = None;

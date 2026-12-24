@@ -453,6 +453,8 @@ struct Recorder {
 
 static SESSION: OnceLock<Mutex<Recorder>> = OnceLock::new();
 static ARMED: AtomicBool = AtomicBool::new(false);
+static ASKED: AtomicBool = AtomicBool::new(false);
+const SCENE: &str = "scene";
 
 pub fn start(dir: &Path, frames: &str, images: bool) -> Result<(), String> {
     let mut selected = BTreeSet::new();
@@ -486,6 +488,52 @@ pub fn start(dir: &Path, frames: &str, images: bool) -> Result<(), String> {
     if requested + selected.len() as u64 > 256 {
         return Err("select up to 256 frames".into());
     }
+    prepare(dir, selected, times, images)?;
+    ARMED.store(true, Ordering::Release);
+    Ok(())
+}
+
+pub fn open(dir: &Path, images: bool) -> Result<(), String> {
+    prepare(dir, BTreeSet::new(), BTreeMap::new(), images)?;
+    ARMED.store(true, Ordering::Release);
+    Ok(())
+}
+
+pub fn ask(frames: u32) -> Result<(), String> {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let session = SESSION.get().ok_or("no frame work folder was given")?;
+    if frames == 0 || frames > 64 || ASKED.load(Ordering::Acquire) {
+        return Err("frame work takes 1 to 64 frames, once at a time".into());
+    }
+    if !crate::frame::start_present_sampling(SCENE, 1, 0, || NEXT.fetch_add(1, Ordering::Relaxed)) {
+        return Err("presents are being sampled already".into());
+    }
+    let mut r = session.lock().unwrap_or_else(|e| e.into_inner());
+    let first = r.number + 4;
+    r.selected.extend(first..first + u64::from(frames));
+    recorded::pause(false);
+    ASKED.store(true, Ordering::Release);
+    ARMED.store(true, Ordering::Release);
+    Ok(())
+}
+
+pub fn busy() -> bool {
+    if !ASKED.load(Ordering::Acquire) {
+        return false;
+    }
+    let Some(session) = SESSION.get() else { return false };
+    let r = session.lock().unwrap_or_else(|e| e.into_inner());
+    if !r.selected.is_empty() || r.pending.values().any(|pending| pending.capture.is_some()) {
+        return true;
+    }
+    drop(r);
+    crate::frame::stop_present_sampling(SCENE);
+    recorded::pause(true);
+    ASKED.store(false, Ordering::Release);
+    false
+}
+
+fn prepare(dir: &Path, selected: BTreeSet<u64>, times: BTreeMap<u64, u64>, images: bool) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     for &number in &selected {
         let path = file(dir, number);
@@ -513,7 +561,6 @@ pub fn start(dir: &Path, frames: &str, images: bool) -> Result<(), String> {
             incomplete: None,
         }))
         .map_err(|_| "a frame work capture is already running")?;
-    ARMED.store(true, Ordering::Release);
     recorded::enable();
     Ok(())
 }
@@ -605,7 +652,7 @@ pub(in crate::d3d12x) fn present() -> Option<crate::frame::PresentCall> {
     if !ARMED.load(Ordering::Relaxed) {
         return enter();
     }
-    let Some(session) = SESSION.get().filter(|_| crate::frame::benchmark_measured_active()) else {
+    let Some(session) = SESSION.get().filter(|_| crate::frame::benchmark_measured_active() || ASKED.load(Ordering::Acquire)) else {
         return enter();
     };
     let mut session = session.lock().unwrap_or_else(|e| e.into_inner());

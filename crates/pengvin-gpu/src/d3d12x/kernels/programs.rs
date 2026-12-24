@@ -45,4 +45,8 @@ programs! {
     GridPacked("records", "mesh grid records", "GRID", "PACKED"),
     MaterialQueue("material_queue", "compact material dispatches"),
     ParallelGrids("mesh_grid", "parallel mesh grid records"),
+    Boxes("boxes", "the samples of the title's boxes"),
+    TableRows("table_rows", "rows of joined draws summed"),
+    Warm("warm", "memory read before the draws that need it"),
+    Twin("twin", "a pass compared with itself in another order"),
 }

@@ -1,3 +1,5 @@
+use pengvin_core::config::en;
+
 use crate::frame_rate::Patched;
 
 pub const MODES: [(u32, u32); 5] = [
@@ -532,13 +534,13 @@ impl Fsr4Preset {
 
     pub fn label(self, upscaler: Upscaler) -> &'static str {
         match self {
-            Self::NativeAA => "Native AA (100%)",
-            Self::UltraQuality => "Ultra Quality (77%)",
-            Self::Quality => "Quality (67%)",
-            Self::Balanced => "Balanced (59%)",
-            Self::Performance => "Performance (50%)",
-            Self::UltraPerformance if upscaler == Upscaler::Title => "Performance (50%)",
-            Self::UltraPerformance => "Ultra Performance (33%)",
+            Self::NativeAA => en("Native AA (100%)"),
+            Self::UltraQuality => en("Ultra Quality (77%)"),
+            Self::Quality => en("Quality (67%)"),
+            Self::Balanced => en("Balanced (59%)"),
+            Self::Performance => en("Performance (50%)"),
+            Self::UltraPerformance if upscaler == Upscaler::Title => en("Performance (50%)"),
+            Self::UltraPerformance => en("Ultra Performance (33%)"),
         }
     }
 

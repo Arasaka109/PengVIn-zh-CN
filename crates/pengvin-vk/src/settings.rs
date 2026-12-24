@@ -77,7 +77,7 @@ pub struct Settings {
     pub frame_warp: bool,
     pub hdr: Hdr,
     pub present_limit: Option<NonZeroU64>,
-    pub kept_mb: KeptMb,
+    pub kept_mb: Option<KeptMb>,
     pub linear_readback: bool,
     pub portable: Portable,
     pub compute_lanes: bool,
@@ -90,6 +90,8 @@ pub struct Settings {
     /// The `host_rt::parts` switched off at launch (`display.ray_tracing` Custom), as bits of `Part::bit`.
     pub ray_tracing_parts_off: u32,
     pub radiance_cache: bool,
+    pub fast_lighting: bool,
+    pub vrs_enabled: bool,
     /// `display.load_ray_tracing`: off, the title's prebuilt structures are never loaded and rays stay off for the whole run.
     pub load_ray_tracing: bool,
     pub dlss: Dlss,
@@ -349,7 +351,7 @@ pub struct Hdr {
 }
 
 pengvin_core::bounded!(
-    pub struct KeptMb(u64) = 512,
+    pub struct KeptMb(u64),
     megabytes if megabytes <= 1 << 20,
     "megabytes up to 1048576 (a terabyte)"
 );
@@ -383,7 +385,7 @@ impl Settings {
             frame_warp: false,
             hdr: Hdr::default(),
             present_limit: None,
-            kept_mb: KeptMb::default(),
+            kept_mb: None,
             linear_readback: false,
             portable: Portable::default(),
             compute_lanes: true,
@@ -394,6 +396,8 @@ impl Settings {
             ray_tracing: true,
             ray_tracing_parts_off: 0,
             radiance_cache: false,
+            fast_lighting: false,
+            vrs_enabled: false,
             load_ray_tracing: true,
             dlss: Dlss::Off,
             ngx: None,

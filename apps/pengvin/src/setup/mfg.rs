@@ -2,6 +2,7 @@
 //! shaders of AMD's frame generation DLL, which the FSR step fetches: the shaders it edits stay AMD's, cut from the
 //! user's own copy rather than carried here.
 
+use pengvin_core::config::en;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -48,7 +49,7 @@ pub fn build(dir: &Path, reporter: &Reporter) -> Result<(), Failure> {
     tool::require("FSR multi-frame generation", BUILD)?;
     let temp = tempfile::tempdir_in(dir).at(dir.display())?;
     let work = temp.path();
-    reporter.installing("Building FSR multi-frame generation…");
+    reporter.installing(en("Building FSR multi-frame generation…"));
     for (name, text) in SOURCES {
         fs::write(work.join(name), text).at(name)?;
     }

@@ -115,11 +115,12 @@ pub(crate) enum Order {
     /// submissions (such as a fresh `own_leaving` image block or a `keep_cpu` redirect).
     /// Overlapping ranges still serialize and overlapping flushes still wait on it.
     Private(u64),
+    Later,
 }
 
 impl Order {
-    pub(crate) fn is_private(self) -> bool {
-        matches!(self, Self::Private(_))
+    pub(crate) fn at_queue_point(self) -> bool {
+        !matches!(self, Self::Private(_) | Self::Later)
     }
 }
 
@@ -233,6 +234,18 @@ impl Entries {
             })
     }
 
+    fn need(&mut self, at: u64, end: u64) -> bool {
+        let later: Vec<u64> = self
+            .over(at, end)
+            .filter(|&(_, order)| order == Order::Later)
+            .map(|(bind, _)| bind.at)
+            .collect();
+        for start in &later {
+            self.0.get_mut(start).expect("an entry found a moment ago").order = Order::Next;
+        }
+        !later.is_empty()
+    }
+
     fn has(&self, order: Order) -> bool {
         self.0.values().any(|w| w.order == order)
     }
@@ -332,17 +345,17 @@ impl Pending {
     fn count(&self, queue: &Queue) {
         let in_flight: usize = queue.in_flight.iter().map(|flight| flight.taken.len()).sum();
         let n = queue.entries.0.len() + in_flight + queue.kept.len();
-        let mut public = queue.kept.iter().filter(|(order, _)| !order.is_private()).count();
+        let mut public = queue.kept.iter().filter(|(order, _)| order.at_queue_point()).count();
         let mut stripes = 0u64;
         for (&at, waiting) in &queue.entries.0 {
-            if !waiting.order.is_private() {
+            if waiting.order.at_queue_point() {
                 public += 1;
             }
             stripes |= stripe_mask(at, waiting.end);
         }
         for flight in &queue.in_flight {
             for &(bind, order) in &flight.taken {
-                if !order.is_private() {
+                if order.at_queue_point() {
                     public += 1;
                 }
                 stripes |= stripe_mask(bind.at, bind.end());
@@ -377,6 +390,49 @@ impl Pending {
         );
     }
 
+    pub(crate) fn stage_later(&self, bind: Bind, most: usize) {
+        let mut queue = self.queue();
+        let queue = queue.get_or_insert_with(Queue::default);
+        let replaces = queue.entries.over(bind.at, bind.end()).next().is_some();
+        let later = queue.entries.0.values().filter(|w| w.order == Order::Later).count();
+        let order = if replaces || later >= most { Order::Next } else { Order::Later };
+        queue.entries.put(bind, order);
+        self.count(queue);
+    }
+
+    pub(crate) fn waits_later(&self, at: u64, end: u64) -> bool {
+        if (self.busy_stripes.load(Ordering::Acquire) & stripe_mask(at, end)) == 0 {
+            return false;
+        }
+        self.queue()
+            .as_ref()
+            .is_some_and(|queue| queue.entries.over(at, end).any(|(_, order)| order == Order::Later))
+    }
+
+    pub(crate) fn first_later(&self) -> Option<(u64, u64)> {
+        if !self.busy() {
+            return None;
+        }
+        self.queue()
+            .as_ref()?
+            .entries
+            .0
+            .iter()
+            .find(|(_, w)| w.order == Order::Later)
+            .map(|(&at, w)| (at, w.end))
+    }
+
+    pub(crate) fn needed(&self, at: u64, end: u64) {
+        if (self.busy_stripes.load(Ordering::Acquire) & stripe_mask(at, end)) == 0 {
+            return;
+        }
+        if let Some(queue) = self.queue().as_mut()
+            && queue.entries.need(at, end)
+        {
+            self.count(queue);
+        }
+    }
+
     pub(crate) fn requeue(&self, from: Order, to: Order) {
         let mut queue = self.queue();
         let Some(queue) = queue.as_mut() else {
@@ -396,12 +452,12 @@ impl Pending {
         self.count(queue);
     }
 
-    pub(crate) fn len(&self) -> usize {
-        self.waiting.load(Ordering::Acquire)
-    }
-
     pub(crate) fn busy(&self) -> bool {
         self.waiting.load(Ordering::Acquire) != 0
+    }
+
+    pub(crate) fn public_len(&self) -> usize {
+        self.public_waiting.load(Ordering::Acquire)
     }
 
     pub(crate) fn public_busy(&self) -> bool {
@@ -412,10 +468,13 @@ impl Pending {
         if (self.busy_stripes.load(Ordering::Acquire) & stripe_mask(at, end)) == 0 {
             return bound(at, end);
         }
-        let queue = self.queue();
-        let Some(queue) = queue.as_ref() else {
+        let mut queue = self.queue();
+        let Some(queue) = queue.as_mut() else {
             return bound(at, end);
         };
+        if queue.entries.need(at, end) {
+            self.count(queue);
+        }
         let flying = queue
             .in_flight
             .iter()
@@ -870,7 +929,7 @@ mod tests {
         pending.requeue(Order::List(3), Order::Next);
         assert_eq!(flush_all(&pending), vec![pages(1, 0, P, 0)]);
         assert_eq!(Arc::strong_count(&pool), 1);
-        assert_eq!(pending.len(), 0);
+        assert!(!pending.busy());
     }
 
     struct ReleaseOnDrop(Option<std::sync::mpsc::Sender<()>>);
@@ -937,7 +996,7 @@ mod tests {
             assert_eq!(
                 pending.flush(
                     None,
-                    |o| !o.is_private(),
+                    Order::at_queue_point,
                     |b| {
                         seen.extend_from_slice(b);
                         Ok(())
@@ -1006,7 +1065,7 @@ mod tests {
                 let _clear = ClearContended(pending);
                 pending.flush(
                     None,
-                    |o| !o.is_private(),
+                    Order::at_queue_point,
                     |batch| {
                         assert!(
                             first_done.load(Ordering::SeqCst),
@@ -1049,7 +1108,7 @@ mod tests {
         assert_eq!(
             pending.flush(
                 None,
-                |o| !o.is_private(),
+                Order::at_queue_point,
                 |b| {
                     seen.extend_from_slice(b);
                     Ok(())
@@ -1094,7 +1153,7 @@ mod tests {
         assert_eq!(
             pending.flush(
                 None,
-                |o| !o.is_private(),
+                Order::at_queue_point,
                 |b| {
                     seen.extend_from_slice(b);
                     Ok(())

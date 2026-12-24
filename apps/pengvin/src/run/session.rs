@@ -1090,6 +1090,7 @@ impl<'a> BenchmarkHost<'a> {
             code,
             status,
             path: run.path.clone(),
+            measured: run.summary.is_some(),
         });
         state.outcome = Some((code, status));
     }
@@ -1594,6 +1595,37 @@ ack=${BASH_REMATCH[1]}
             assert_eq!(view.runs[1].run_id, format!("{session_id}-2"), "started={started}");
             assert!(host.state().attempt.is_some(), "started={started}");
             assert!(!timed_after_abandon, "started={started}: no deadline runs on the lost run's card");
+        }
+    }
+
+    #[test]
+    fn a_crashed_run_says_whether_its_report_has_fps_results() {
+        for (case, last, want) in [
+            ("after the measured part", Segment::Measured, true),
+            ("before the measured part", Segment::Warmup, false),
+        ] {
+            // Arrange: a title whose last word is the end of that segment.
+            let root = tempfile::tempdir().unwrap();
+            let reporter = Reporter::recording();
+            let host = host_at(root.path(), &reporter);
+            let run_id = format!("{}-1", host.id());
+            let say = |payload| host.heard(&Message::BenchmarkRun { run_id: run_id.clone(), payload: Box::new(payload) }, 0);
+            say(Message::BenchmarkStarted { epoch: 0, hash: None, launch: false, shader_object_cache: None });
+            for event in complete_run(&[16, 16]).events {
+                let ended = event.kind == EventKind::SegmentEnded { segment: last };
+                say(Message::BenchmarkEvent { event });
+                if ended { break; }
+            }
+            let crashed = Ran { exit: Exit::Signal(libc::SIGKILL), said: Vec::new(), stop: None, transport_errors: 0 };
+
+            // Act
+            host.finish(&Ok(Some(crashed)), false, None);
+
+            // Assert
+            let events = reporter.take_recorded();
+            let ended = events.iter().find(|event| event["event"] == "ended").expect(case);
+            assert_eq!(ended["status"], "title_failed", "{case}");
+            assert_eq!(ended["measured"], want, "{case}");
         }
     }
 

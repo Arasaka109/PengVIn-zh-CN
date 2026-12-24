@@ -3,6 +3,7 @@ mod mixer;
 mod native_jobs;
 pub(crate) use native_jobs::prepare::assets;
 mod native_tables;
+mod skins;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -205,6 +206,11 @@ fn finish_play() {
 }
 
 /// Whether this is a downtown or flight route run, which loads no mods.
+fn scene_run() -> bool {
+    let settings = pengvin_runtime::settings::settings();
+    settings.script.as_ref().is_some_and(|script| matches!(script.route, pengvin_runtime::route::Route::Scene(_)))
+}
+
 fn route_run() -> bool {
     matches!(
         pengvin_runtime::settings::settings().script.as_ref().map(|s| &s.route),
@@ -331,11 +337,26 @@ fn discover(exe: &Path, mode: Mode) -> Result<Discovery<'_>> {
         if let Err(error) = pengvin_linux::priority::ask() {
             tracing::warn!(%error, "CPU priority was not asked for");
         }
+        if scene_run() {
+            pengvin_core::cuts::offer_takes();
+        }
         if let Some(dir) = settings.dev.frame_work.as_ref() {
-            anyhow::ensure!(route, "frame work recording requires a benchmark route");
+            let scene = scene_run();
+            anyhow::ensure!(route || scene, "frame work recording requires a benchmark route or a scene");
             #[cfg(feature = "frame-work")]
-            pengvin_gpu::d3d12x::work::start(dir.as_ref(), settings.dev.frame_work_at.as_deref().unwrap_or("60"), settings.dev.frame_work_images)
-                .map_err(anyhow::Error::msg)?;
+            if scene {
+                use pengvin_core::takes::{Take, offer};
+                use pengvin_gpu::d3d12x::{pictures, witness, work};
+                work::open(dir.as_ref(), settings.dev.frame_work_images).map_err(anyhow::Error::msg)?;
+                witness::open(dir.as_ref()).map_err(anyhow::Error::msg)?;
+                pictures::open(dir.as_ref()).map_err(anyhow::Error::msg)?;
+                offer(Take { name: "work", start: work::ask, busy: work::busy });
+                offer(Take { name: "pictures", start: pictures::ask, busy: pictures::busy });
+                offer(Take { name: "witness", start: witness::ask, busy: witness::busy });
+            } else {
+                pengvin_gpu::d3d12x::work::start(dir.as_ref(), settings.dev.frame_work_at.as_deref().unwrap_or("60"), settings.dev.frame_work_images)
+                    .map_err(anyhow::Error::msg)?;
+            }
             #[cfg(not(feature = "frame-work"))]
             anyhow::bail!("recording frame work to {} needs the frame-work feature", dir.as_ref().display());
         }
@@ -395,7 +416,12 @@ fn resolve(discovery: Discovery<'_>) -> Result<(LaunchPlan<'_>, Vec<u8>)> {
     let plan = LaunchPlan {
         exe, hash, build,
         display: DisplayPlan { output, menu, scaling, shared, xess, interval_ms: frame_rate::asked_interval_ms() },
-        graphics: GraphicsPlan { selection, settings: graphics, sun: crate::shadows::Preset::from_graphics(graphics) },
+        graphics: GraphicsPlan {
+            selection,
+            settings: graphics,
+            sun: crate::shadows::Preset::from_graphics(graphics)
+                .with_fast_lighting(settings.title.fast_lighting),
+        },
         memory, patches,
         services: ServicePlan { mode, saves, route, rr_dir, require_rr },
     };
@@ -852,6 +878,9 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
     }
     if retail {
         unsafe { mixer::install(base) };
+        pengvin_game::scene_tables::install(base);
+        pengvin_gpu::um::arena::set_live(pengvin_game::scene_tables::live);
+        unsafe { skins::install(base) }?;
     }
     match gate_hooks {
         Some((hooks, gates, arena)) => {
@@ -881,6 +910,12 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
             unsafe { crate::arena::place(base, &arena) }
                 .map_err(|refused| anyhow::anyhow!("the title's structure arena could not be hooked: {refused}"))?;
             unsafe { native_jobs::install(base, hooks, crate::settings::get().title.fast_simulation) }?;
+            if let Some(plan) = &crate::settings::get().dev.cuts {
+                pengvin_core::cuts::announce();
+                if let Err(error) = pengvin_core::cuts::arrange(plan) {
+                    tracing::warn!(error, "cuts");
+                }
+            }
         }
         None => tracing::warn!(
             %hash,
@@ -1245,6 +1280,7 @@ fn play(Prepared { title, graphics: _graphics, services }: Prepared) -> Result<(
                     println!("attached       {name}");
                 }
                 if let Some(rr_dir) = rr_dir {
+                    pengvin_gpu::external::rr::filter_full_size(crate::settings::get().display.full_regeneration);
                     if let Err(why) = pengvin_hle::modules::fidelityfx::rr::attach(&rr_dir) {
                         if require_rr {
                             anyhow::bail!("AMD Ray Regeneration unavailable: {why}");

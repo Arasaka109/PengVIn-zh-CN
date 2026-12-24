@@ -114,6 +114,11 @@ const BATCH_SPINS: u32 = 1 << 14;
 pub(crate) const TEB_LANE: usize = 0x1ff8;
 const DRAIN_CHUNK: u64 = 1024;
 const INITIAL_CAP: usize = 16_384;
+/// Low-bit tag on `LANE_DSTS` entries written by `OwnLane::copy` when `plain_by_sign()` is active
+/// and dword 3 has bit 31 clear (CBV, buffer, or null view). Descriptor slots are 32-byte aligned,
+/// so bit 0 is always free and lets `CompactDrain` route the slot straight to `plain` without
+/// writing or reading the 32-byte `LANE_WORDS` entry across cores.
+const PLAIN_TAG: u64 = 1;
 
 const _: () = assert!(LANE_WORDS.is_multiple_of(32) && 4096usize.is_multiple_of(LANE_LINE));
 const _: () = assert!(4096 - LANE_LINE + LANE_WORDS + 32 * LANE_RECORDS <= LANE_BYTES);
@@ -427,7 +432,16 @@ impl OwnLane {
     #[inline]
     #[target_feature(enable = "avx2")]
     pub unsafe fn copy(&self, sources: &[usize], slots: &[usize]) {
-        use std::arch::x86_64::{__m256i, _mm256_loadu_si256, _mm256_storeu_si256};
+        unsafe { self.copy_with(sources, slots, plain_by_sign()) };
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn copy_with(&self, sources: &[usize], slots: &[usize], apart: bool) {
+        use std::arch::x86_64::{
+            __m256i, _mm256_castsi256_ps, _mm256_loadu_si256, _mm256_movemask_ps,
+            _mm256_storeu_si256,
+        };
 
         let count = sources.len().min(slots.len());
         self.enter(sources, slots);
@@ -438,11 +452,23 @@ impl OwnLane {
         let first = published.load(Ordering::Relaxed);
         for (i, (&source, &slot)) in sources.iter().zip(slots).enumerate() {
             let index = first as usize + i;
-            field(self.0, LANE_DSTS + 8 * (index & DEST_MASK)).store(slot as u64, Ordering::Relaxed);
             unsafe {
                 let words = _mm256_loadu_si256(source as *const __m256i);
                 _mm256_storeu_si256(slot as *mut __m256i, words);
-                _mm256_storeu_si256((self.0 + LANE_WORDS + 32 * (index & LANE_MASK)) as *mut __m256i, words);
+                let is_plain = apart
+                    && (slot & 1) == 0
+                    && (_mm256_movemask_ps(_mm256_castsi256_ps(words)) & 8) == 0;
+                if is_plain {
+                    field(self.0, LANE_DSTS + 8 * (index & DEST_MASK))
+                        .store((slot as u64) | PLAIN_TAG, Ordering::Relaxed);
+                } else {
+                    field(self.0, LANE_DSTS + 8 * (index & DEST_MASK))
+                        .store(slot as u64, Ordering::Relaxed);
+                    _mm256_storeu_si256(
+                        (self.0 + LANE_WORDS + 32 * (index & LANE_MASK)) as *mut __m256i,
+                        words,
+                    );
+                }
             }
         }
         published.store(first + count as u64, Ordering::Release);
@@ -750,8 +776,13 @@ pub fn scan_pool_writes(
 }
 
 #[inline]
-fn record_dst(lane: usize, index: u64) -> u64 {
+fn record_dst_raw(lane: usize, index: u64) -> u64 {
     field(lane, LANE_DSTS + 8 * (index as usize & DEST_MASK)).load(Ordering::Relaxed)
+}
+
+#[inline]
+fn record_dst(lane: usize, index: u64) -> u64 {
+    record_dst_raw(lane, index) & !PLAIN_TAG
 }
 
 #[inline]
@@ -873,29 +904,16 @@ impl<'a> CompactDrain<'a> {
         }
     }
 
-    fn part(&mut self, start: usize, bare: usize) {
-        let taken = self.records.len() - start;
-        self.plain.resize(bare + taken, 0);
-        let (records, plain) = (&mut self.records[start..], &mut self.plain[bare..]);
-        let (mut images, mut others) = (0, 0);
-        for i in 0..taken {
-            let record = records[i];
-            let image = (record.1[3] >> 31) as usize;
-            plain[others] = record.0;
-            records[images] = record;
-            others += 1 - image;
-            images += image;
-        }
-        self.records.truncate(start + images);
-        self.plain.truncate(bare + others);
-    }
-
     fn drain_batch(&mut self) -> Drained {
         self.drain_batch_observed(|_| {})
     }
 
     // `before_count` runs before each lane's counter is read, so a test can place a writer between two reads.
     fn drain_batch_observed(&mut self, mut before_count: impl FnMut(usize)) -> Drained {
+        self.drain_batch_with(plain_by_sign(), &mut before_count)
+    }
+
+    fn drain_batch_with(&mut self, apart: bool, mut before_count: impl FnMut(usize)) -> Drained {
         let epoch = (self.begin_epoch)();
         let made = self.lanes.made();
         let mut advanced = 0;
@@ -917,7 +935,6 @@ impl<'a> CompactDrain<'a> {
         }
         let mut lost = 0u64;
         let mut unmapped = 0;
-        let apart = plain_by_sign();
         for k in 0..advanced {
             let (l, mut next) = self.advanced[k];
             let taken = self.taken[l];
@@ -932,21 +949,80 @@ impl<'a> CompactDrain<'a> {
             while next < taken {
                 let end = taken.min(next + DRAIN_CHUNK);
                 let start = self.records.len();
-                self.records.extend(
-                    (next..end).map(|i| (record_dst(lane, i), record_words(lane, i))),
-                );
-                let whole = first_whole(lane, next, LANE_RECORDS);
-                if whole > next {
-                    let gone = (whole.min(end) - next) as usize;
-                    self.records.drain(start..start + gone);
-                    lost += gone as u64;
-                    unmapped += recover(lane, next, whole.min(end), &mut self.stragglers);
-                }
-                for i in whole..late.min(end) {
-                    self.stragglers.push(self.records[start + (i - whole) as usize].0);
-                }
+                let plain_start = self.plain.len();
                 if apart {
-                    self.part(start, self.plain.len());
+                    let mut tags = [0u8; DRAIN_CHUNK as usize];
+                    for (offset, i) in (next..end).enumerate() {
+                        let raw = record_dst_raw(lane, i);
+                        let dst = raw & !PLAIN_TAG;
+                        if raw & PLAIN_TAG != 0 {
+                            self.plain.push(dst);
+                            tags[offset] = 1;
+                        } else {
+                            let words = record_words(lane, i);
+                            if words[3] >> 31 == 0 {
+                                self.plain.push(dst);
+                                tags[offset] = 1;
+                            } else {
+                                self.records.push((dst, words));
+                            }
+                        }
+                    }
+                    let whole = first_whole(lane, next, LANE_RECORDS);
+                    if whole > next {
+                        let gone = (whole.min(end) - next) as usize;
+                        let gone_plain = tags[..gone].iter().map(|&t| usize::from(t)).sum::<usize>();
+                        let gone_rec = gone - gone_plain;
+                        self.plain.drain(plain_start..plain_start + gone_plain);
+                        self.records.drain(start..start + gone_rec);
+                        lost += gone as u64;
+                        unmapped += recover(lane, next, whole.min(end), &mut self.stragglers);
+                    }
+                    if whole < late.min(end) {
+                        let skip = (whole - next) as usize;
+                        let want = (late.min(end) - whole) as usize;
+                        let mut pi = plain_start;
+                        let mut ri = start;
+                        for &t in &tags[skip..skip + want] {
+                            if t != 0 {
+                                self.stragglers.push(self.plain[pi]);
+                                pi += 1;
+                            } else {
+                                self.stragglers.push(self.records[ri].0);
+                                ri += 1;
+                            }
+                        }
+                    }
+                } else {
+                    let mut tagged_fallback = Vec::new();
+                    for i in next..end {
+                        let raw = record_dst_raw(lane, i);
+                        let dst = raw & !PLAIN_TAG;
+                        if raw & PLAIN_TAG != 0 {
+                            // `OwnLane::copy` skipped `LANE_WORDS` under `plain_by_sign`; if it ever
+                            // flipped off mid-flight, force a reread via `stragglers` instead of
+                            // consuming stale ring words.
+                            self.records.push((dst, [0; 8]));
+                            tagged_fallback.push(i);
+                        } else {
+                            self.records.push((dst, record_words(lane, i)));
+                        }
+                    }
+                    let whole = first_whole(lane, next, LANE_RECORDS);
+                    if whole > next {
+                        let gone = (whole.min(end) - next) as usize;
+                        self.records.drain(start..start + gone);
+                        lost += gone as u64;
+                        unmapped += recover(lane, next, whole.min(end), &mut self.stragglers);
+                    }
+                    for i in whole..late.min(end) {
+                        self.stragglers.push(self.records[start + (i - whole) as usize].0);
+                    }
+                    for i in tagged_fallback {
+                        if i >= whole {
+                            self.stragglers.push(self.records[start + (i - whole) as usize].0);
+                        }
+                    }
                 }
                 next = end;
             }
@@ -1555,5 +1631,78 @@ mod pool_scan_tests {
         assert_eq!(MARK_ALL_COUNT.load(Ordering::Relaxed), 1, "a lapped lane marks the whole pool");
         assert_eq!(cursors[1].load(Ordering::Acquire), lapped);
         assert!(MARKED_SLOTS.lock().unwrap().iter().all(|&s| s == pool_start + 8192));
+    }
+
+    #[test]
+    fn plain_tag_skips_lane_words_and_strips_tag_on_drain_and_pool_scan() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        reset_rec();
+        let lanes = Box::new(Lanes::new());
+        let lane = lanes.make(0).expect("a lane");
+        let pool_start = 0x2_0000_0000u64;
+        let pool_bytes = 4 << 20;
+        let poison = [0xFFFF_FFFFu32; 8];
+        let image_words = [1, 2, 3, 0x8000_0004, 5, 6, 7, 8];
+        let plain_words = [1, 2, 3, 0x0000_0004, 5, 6, 7, 8];
+        // Pre-fill LANE_WORDS with bit 31 set so any erroneous read of LANE_WORDS for a
+        // PLAIN_TAG entry would misclassify it as an image record.
+        for idx in 0..4usize {
+            unsafe { ((lane + LANE_WORDS + 32 * idx) as *mut [u32; 8]).write_volatile(poison) };
+        }
+        // 0: tagged plain (no LANE_WORDS written), 1: untagged image, 2: untagged plain (asm stub), 3: tagged plain
+        let d0 = pool_start + 64;
+        let d1 = pool_start + 96;
+        let d2 = pool_start + 128;
+        let d3 = pool_start + 160;
+        field(lane, LANE_DSTS + 8 * 0).store(d0 | PLAIN_TAG, Ordering::Relaxed);
+        field(lane, LANE_DSTS + 8 * 1).store(d1, Ordering::Relaxed);
+        unsafe { ((lane + LANE_WORDS + 32 * 1) as *mut [u32; 8]).write_volatile(image_words) };
+        field(lane, LANE_DSTS + 8 * 2).store(d2, Ordering::Relaxed);
+        unsafe { ((lane + LANE_WORDS + 32 * 2) as *mut [u32; 8]).write_volatile(plain_words) };
+        field(lane, LANE_DSTS + 8 * 3).store(d3 | PLAIN_TAG, Ordering::Relaxed);
+        field(lane, LANE_CLAIMED).store(4, Ordering::Release);
+        field(lane, LANE_PUBLISHED).store(4, Ordering::Release);
+
+        // Pool scan strips PLAIN_TAG cleanly.
+        let cursors: [AtomicU64; MAX_LANES] = std::array::from_fn(|_| AtomicU64::new(0));
+        scan_lanes_for_pool(&lanes, &cursors, pool_start, pool_bytes, rec_slot, rec_all);
+        assert_eq!(*MARKED_SLOTS.lock().unwrap(), vec![d0]);
+
+        // CompactDrain with `apart = true` routes d0, d2, d3 to `plain` without reading poison words at 0 and 3.
+        fn noop_sink(_: &[CompactCopy], _: &[u64], _: u64, _: u64, _: u64, _: &[u64]) {}
+        fn noop_epoch() -> u64 { 1 }
+        let mut drain = CompactDrain::new(&lanes, noop_sink, noop_epoch);
+        let drained = drain.drain_batch_with(true, |_| {});
+        assert_eq!((drained.lost, drained.next), (0, 4));
+        assert_eq!(drain.plain, vec![d0, d2, d3]);
+        assert_eq!(drain.records, vec![(d1, image_words)]);
+
+        // End-to-end AVX2 `OwnLane::copy_with(..., true)` test: plain slot skips LANE_WORDS
+        // (leaving poison intact), while image slot writes LANE_WORDS and leaves bit 0 clear.
+        if is_x86_feature_detected!("avx2") {
+            let lane2 = lanes.make(1).expect("a second lane");
+            for idx in 0..2usize {
+                unsafe { ((lane2 + LANE_WORDS + 32 * idx) as *mut [u32; 8]).write_volatile(poison) };
+            }
+            #[repr(align(32))]
+            struct Aligned([[u32; 8]; 2]);
+            let srcs = Aligned([plain_words, image_words]);
+            let mut dsts = Aligned([[0u32; 8]; 2]);
+            let src_ptrs = [&srcs.0[0] as *const [u32; 8] as usize, &srcs.0[1] as *const [u32; 8] as usize];
+            let dst_ptrs = [&mut dsts.0[0] as *mut [u32; 8] as usize, &mut dsts.0[1] as *mut [u32; 8] as usize];
+            unsafe { OwnLane(lane2).copy_with(&src_ptrs, &dst_ptrs, true) };
+            assert_eq!(dsts.0[0], plain_words);
+            assert_eq!(dsts.0[1], image_words);
+            assert_eq!(record_dst_raw(lane2, 0), dst_ptrs[0] as u64 | PLAIN_TAG);
+            assert_eq!(record_dst_raw(lane2, 1), dst_ptrs[1] as u64);
+            assert_eq!(record_words(lane2, 0), poison, "plain copy must not touch LANE_WORDS");
+            assert_eq!(record_words(lane2, 1), image_words, "image copy must write LANE_WORDS");
+            drain.plain.clear();
+            drain.records.clear();
+            let drained2 = drain.drain_batch_with(true, |_| {});
+            assert_eq!(drained2.lost, 0);
+            assert_eq!(drain.plain, vec![dst_ptrs[0] as u64]);
+            assert_eq!(drain.records, vec![(dst_ptrs[1] as u64, image_words)]);
+        }
     }
 }

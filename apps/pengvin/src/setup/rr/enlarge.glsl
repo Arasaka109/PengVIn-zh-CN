@@ -26,7 +26,7 @@ const uint UNTRACED = 1u << 29, NONE = ~0u;
 #ifdef PANE
 const float NARROW = 1.2, SHARP = 1.5, SPARE = 2.0, WIDE = 1.5;
 #else
-const float NARROW = 2.5, SHARP = 8.0, SPARE = 0.05, WIDE = 0.4;
+const float NARROW = 2.5, SHARP = 8.0, SPARE = 0.05, WIDE = 1.0;
 #endif
 // One pixel in so many is traced where the filter has all it needs.
 const float ENOUGH = 12.0;
@@ -80,6 +80,7 @@ layout(binding = 6) uniform utexture2D surfaces;
 // How far from the glass what a ray shows is, below 0 for the sky.
 const float FAR = 65504.0;
 layout(binding = 12) uniform texture2D hits;
+layout(binding = 14) uniform texture2D surfaced;
 #define MASK 11
 
 bool inside(ivec2 q, ivec2 size) { return all(greaterThanEqual(q, ivec2(0))) && all(lessThan(q, size)); }
@@ -87,12 +88,19 @@ bool inside(ivec2 q, ivec2 size) { return all(greaterThanEqual(q, ivec2(0))) && 
 layout(binding = 6) uniform texture2D reflecting;
 layout(binding = 11) uniform texture2D depth;
 layout(binding = 12) uniform texture2D title;
-// The last is one over how far from the surface what it shows is, 0 for the sky and below without a ray.
-layout(binding = 15) uniform texture2D shown;
+// How the surface moved and how much closer it was. The last is one over how far from it what it shows is, 0 for the sky and
+// below without a ray.
+layout(binding = 15) uniform texture2D surfaced;
 // It fades from rays to its own light by chance: each pixel takes both by how many around it have a ray.
 #define TAPS unroll
 #include "traced.glsl"
 #define MASK 14
+#ifdef WHOLE
+// The title traces every pixel, of which `rays` has one in four.
+layout(binding = 16) uniform utexture2D wholes;
+// How much each pixel is among others as smooth.
+float among[4] = {1.0, 1.0, 1.0, 1.0};
+#endif
 #endif
 #include "mask.glsl"
 
@@ -125,6 +133,15 @@ vec4 lit(ivec2 q, float k, float scale) {
     return any(isnan(color)) || any(isinf(color)) || color == vec3(0.0) ? vec4(0.0) : vec4(holdDown(color / scale, k), 1.0);
 #endif
 }
+
+#ifdef WHOLE
+// The title leaves the light of a ray in the place of its own.
+vec4 brought(ivec2 q, uint ray, float k) {
+    if (ray == NONE || (ray & UNTRACED) != 0u) return vec4(0.0);
+    vec3 color = texelFetch(title, q, 0).rgb;
+    return any(isnan(color)) || any(isinf(color)) ? vec4(0.0) : vec4(holdDown(max(color, vec3(0.0)), k), 1.0);
+}
+#endif
 
 Near nearOf(vec4 color, vec3 normal, float roughness, vec3 place, vec4 own) {
     return Near(color, vec4(normal, dot(normal, place)), vec4(place, roughness), own);
@@ -169,7 +186,7 @@ struct Clear {
 // The title has one color for four pixels, that of one of them: along every edge half of them show another surface's.
 // Here each takes the light of what lies on its own. All four go through the pixels around them together.
 // The last is how well it fits.
-void gather(ivec2 p, Surface tops[4], int middle, float share, out vec4 found[4], inout Clear clears[4], out vec3 low, out vec3 high, out float beyond, out float curved) {
+void gather(ivec2 p, Surface tops[4], int middle, float share, out vec4 found[4], inout Clear clears[4], out vec3 low, out vec3 high, out float beyond, out float flatness, out float curved) {
     // Everything as if it were as far away as one.
     vec3 rays[4];
     float facing[4], least[4], costs[COUNT][4];
@@ -204,6 +221,9 @@ void gather(ivec2 p, Surface tops[4], int middle, float share, out vec4 found[4]
     vec2 turned = vec2(0.0, 1e-6);
     vec4 around = vec4(0.0);
     vec3 spread = vec3(0.0);
+#ifdef WHOLE
+    float roughest = 0.0;
+#endif
     [[unroll]] for (int y = -BOX; y <= BOX; ++y)
         [[unroll]] for (int x = -BOX; x <= BOX; ++x) {
             int at = middle + y * SIDE + x;
@@ -225,6 +245,9 @@ void gather(ivec2 p, Surface tops[4], int middle, float share, out vec4 found[4]
                 if (x != 0 || y != 0) turned += vec2(smoothstep(ROUND.x, ROUND.y, turn), 1.0);
                 bent += dot(facing, facing);
                 apart += dot(away, away);
+#ifdef WHOLE
+                roughest = max(roughest, there.w);
+#endif
             }
             if (color.a > 0.0 && unlike < 2.0) {
                 around += vec4(color.rgb, 1.0);
@@ -239,9 +262,11 @@ void gather(ivec2 p, Surface tops[4], int middle, float share, out vec4 found[4]
 #ifdef PANE
     float nearness = mean.a > 0.0 ? hit / mean.a : -1.0;
 #else
-    float nearness = texelFetch(shown, p, 0).w;
+    float nearness = texelFetch(surfaced, p, 0).w;
 #endif
-    beyond = nearness >= 0.0 ? 1.0 / max(nearness + 2.0 * max(sqrt(bent / apart) - 0.05, 0.0), 1.0 / 65504.0) : 0.0;
+    float turns = 2.0 * max(sqrt(bent / apart) - 0.05, 0.0);
+    beyond = nearness >= 0.0 ? 1.0 / max(nearness + turns, 1.0 / 65504.0) : 0.0;
+    flatness = 1.0 - turns * beyond;
     vec3 wide = sqrt(max(square / max(mean.a, 1e-6) - mean.rgb * mean.rgb, vec3(0.0))) * WIDE;
     low = mean.a > 0.0 ? mean.rgb - wide : vec3(1e9);
     high = mean.rgb + wide;
@@ -253,6 +278,10 @@ void gather(ivec2 p, Surface tops[4], int middle, float share, out vec4 found[4]
         low = around.a > 1.0 ? around.rgb - wide : vec3(1e9);
         high = around.rgb + wide;
     }
+#endif
+#ifdef WHOLE
+    [[unroll]] for (int i = 0; i < 4; ++i)
+        if (place.w < NOTHING && abs(dot(plane.xyz, rays[i]) * tops[i].z - plane.w) <= 0.02 * tops[i].z) among[i] = mirror(roughest);
 #endif
     // A pixel unlike all around it takes the least unlike.
     float scales[4];
@@ -284,24 +313,38 @@ void gather(ivec2 p, Surface tops[4], int middle, float share, out vec4 found[4]
     }
 }
 
-// Where a pixel's picture was in the last frame: what a surface shows lies behind it, and moves less. The last is how far
-// away the surface was there.
-vec2 whence(ivec2 q, vec2 moved, float depth, Surface top, float beyond, out float then) {
+// How far a surface went by itself since the last frame: on the screen, and closer to the camera.
+vec3 wentItself(ivec2 p, vec3 normal, out vec2 less) {
+    less = vec2(0.0);
+    float z = texelFetch(cleanDepth, p, 0).x;
+    if (z <= 0.0) return vec3(0.0);
+    uint ray = texelFetch(rays, p, 0).x;
+    ivec2 q = p * 2 + ivec2(uvec2(ray >> 24, ray >> 25) & 1u);
     vec2 size = vec2(textureSize(before, 0)), uv = (vec2(q) + 0.5) / size;
-    float z = top.z;
+    vec4 surface = texelFetch(surfaced, p, 0);
 #ifdef PANE
-    moved = steady(uv, z + beyond / length(viewRay(uv))) * size + drift(depth, moved, uv, z, 1.0 / size) * size;
+    vec2 moved = surface.xy;
 #else
-    if (beyond > 0.0 && z > 0.0) {
-        vec2 less = steady(uv, z + beyond / length(viewRay(uv))) - steady(uv, z);
-        float own = dot(top.normal, viewRay(uv)), there = dot(top.normal, viewRay(uv + less));
-        moved += less * size;
-        uv += less;
-        if (own * there > 0.0) z *= clamp(own / there, 0.5, 2.0);
-    }
+    vec2 moved = texelFetch(motion, q, 0).xy / size;
+    less = surface.xy - moved;
 #endif
-    then = dot(previousZ, vec4((uv * 2.0 - 1.0) * vec2(1.0, -1.0) * projection.xy * z, z, 1.0));
-    return moved;
+    vec2 itself = moved - steady(uv, z);
+    if (length(itself * size) < 0.1 + 0.002 * length(moved * size)) return vec3(0.0);
+    float then = z + surface.z;
+#ifndef PANE
+    // Kept for where its picture was.
+    vec3 facing = facedBefore(normal);
+    float own = dot(facing, sight(uv + moved)), there = dot(facing, sight(uv + surface.xy));
+    if (own * there > 0.0) then *= clamp(there / own, 0.5, 2.0);
+#endif
+    return vec3(itself, earlier(sight(uv) * z).z - then);
+}
+
+vec4[4] last(ivec2 q, vec2 moved) {
+    ivec2 from = ivec2(floor(vec2(q) + moved));
+    vec4 olds[4];
+    [[unroll]] for (int i = 0; i < 4; ++i) olds[i] = texelFetch(before, from + ivec2(i & 1, i >> 1), 0);
+    return olds;
 }
 
 // The average over the last frames, for as long as the surface moves by no more than a few pixels.
@@ -340,6 +383,24 @@ void main() {
     float scale = exposure.read * exposure.write;
     if (!(scale > 0.0 && scale < 1e30)) scale = 1.0;
     float k = glareWeight(exposure, Weight(floatBitsToUint(vec2(right.w, up.w))), texelFetch(adapted, ivec2(0), 0).x);
+#ifdef WHOLE
+    // Far from any ray there is only the title's own light, which is noisy on what is rough.
+    if (closed(textureSize(rays, 0), 1u)) {
+        [[unroll]] for (int i = 0; i < 4; ++i) {
+            ivec2 q = p * 2 + ivec2(i & 1, i >> 1);
+            Surface top = surfaceAt(q);
+            vec3 color = lit(q, k, scale).rgb;
+            if (top.inverse > 0.0) {
+                vec2 moved = texelFetch(motion, q, 0).xy, uv = (vec2(q) + 0.5) / vec2(textureSize(before, 0));
+                color = steadied(q, top.z, color, k, moved, last(q, moved), Clear(0.0, 1.0), top.roughness, vec3(1e9), vec3(0.0), 0.0, 0.0, earlier(sight(uv) * top.z).z);
+            }
+            color = letGo(color, k);
+            imageStore(after, q, vec4(min(color, vec3(65504.0)), top.inverse > 0.0 ? top.z : 0.0));
+            imageStore(reflection, q, uvec4(packLight(color * scale)));
+        }
+        return;
+    }
+#endif
     [[loop]] for (uint i = gl_LocalInvocationIndex; i < uint(SIDE * SIDE); i += 64u) {
         Near one = load(corner - BOX + ivec2(i % uint(SIDE), i / uint(SIDE)), k, scale);
         colors[i] = one.color;
@@ -354,32 +415,34 @@ void main() {
     // Far from any ray the filter does not run, and close to there its history has gaps.
 #ifdef PANE
     float share = 1.0;
+#elif defined(WHOLE)
+    float share = min(tracedAround(p, texelFetch(cleanDepth, p, 0).x) * ENOUGH, 1.0);
 #else
-    float share = closed(size, 1u) ? 0.0 : min(tracedAround(p) * ENOUGH, 1.0);
+    float share = closed(size, 1u) ? 0.0 : min(tracedAround(p, texelFetch(cleanDepth, p, 0).x) * ENOUGH, 1.0);
 #endif
     bool none = texelFetch(rays, p, 0).x == NONE;
     Surface tops[4];
     vec2 moved[4];
-    float depths[4], thens[4] = {0.0, 0.0, 0.0, 0.0}, followed[4] = {0.0, 0.0, 0.0, 0.0}, curves[4] = {0.0, 0.0, 0.0, 0.0};
+    float thens[4] = {0.0, 0.0, 0.0, 0.0}, followed[4] = {0.0, 0.0, 0.0, 0.0}, curves[4] = {0.0, 0.0, 0.0, 0.0};
     [[unroll]] for (int i = 0; i < 4; ++i) {
         ivec2 q = p * 2 + ivec2(i & 1, i >> 1);
         tops[i] = surfaceAt(q);
         moved[i] = texelFetch(motion, q, 0).xy;
-#ifdef PANE
-        depths[i] = texelFetch(sceneDepth, q, 0).x;
-#endif
     }
     Clear clears[4];
     [[unroll]] for (int i = 0; i < 4; ++i) clears[i] = Clear(mirror(tops[i].roughness), 1.0);
     vec3 low, high;
-    float beyond, curved;
-    vec4 found[4] = {vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0)}, olds[4][4];
+    float beyond, flatness, curved;
+    vec4 found[4] = {vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0)};
     if (max(max(tops[0].inverse, tops[1].inverse), max(tops[2].inverse, tops[3].inverse)) > 0.0) {
-        gather(p, tops, middle, share, found, clears, low, high, beyond, curved);
-        // All texels of the last frame at once: apart, each waits for what the others have pushed out of the cache.
+        gather(p, tops, middle, share, found, clears, low, high, beyond, flatness, curved);
+        vec2 full = vec2(textureSize(before, 0));
+        vec2 less;
+        vec3 itself = wentItself(p, planes[middle].xyz, less);
         [[unroll]] for (int i = 0; i < 4; ++i) {
             ivec2 q = p * 2 + ivec2(i & 1, i >> 1);
             curves[i] = curved;
+            float closer = itself.z;
 #ifdef PANE
             float follows = clears[i].share;
 #else
@@ -388,24 +451,64 @@ void main() {
             // What the texel shows is not that of the pixels of another surface in it, along an edge.
             if (places[middle].w >= NOTHING || abs(dot(planes[middle].xyz, rayOf(q)) * tops[i].z - planes[middle].w) > 0.02 * tops[i].z) {
                 curves[i] = follows;
-                follows = 0.0;
+                follows = closer = 0.0;
             }
 #endif
-            moved[i] = whence(q, moved[i], depths[i], tops[i], follows * beyond, thens[i]);
-            ivec2 from = ivec2(floor(vec2(q) + moved[i]));
-            [[unroll]] for (int j = 0; j < 4; ++j) olds[i][j] = texelFetch(before, from + ivec2(j & 1, j >> 1), 0);
+            if (tops[i].inverse > 0.0) {
+                vec2 uv = (vec2(q) + 0.5) / full;
+#ifdef PANE
+                vec2 own = steady(uv, tops[i].z) + itself.xy;
+#else
+                vec2 own = moved[i] / full;
+#endif
+                vec3 was = sight(uv + own) * (earlier(sight(uv) * tops[i].z).z - closer);
+#ifdef PANE
+                moved[i] = shownMoved(uv, tops[i].z, was, tops[i].normal, follows * beyond, follows * flatness, thens[i]) * full;
+#else
+                if (follows > 0.0) moved[i] += less * full;
+                vec3 facing = facedBefore(tops[i].normal);
+                float here = dot(facing, sight(uv + own)), there = dot(facing, sight(uv + moved[i] / full));
+                thens[i] = was.z * (here * there > 0.0 ? clamp(here / there, 0.5, 2.0) : 1.0);
+#endif
+            }
         }
     }
+#ifdef WHOLE
+    uint each[4];
+    [[unroll]] for (int i = 0; i < 4; ++i) each[i] = texelFetch(wholes, p * 2 + ivec2(i & 1, i >> 1), 0).x;
+#endif
     [[unroll]] for (int i = 0; i < 4; ++i) {
         ivec2 q = p * 2 + ivec2(i & 1, i >> 1);
         Surface top = tops[i];
+#ifdef WHOLE
+        none = each[i] == NONE;
+        // A mirror shows its own ray as it is, and what is unlike all around it has nothing else.
+        if (clears[i].share > 0.0 || found[i].a == 0.0) {
+            vec4 traced = brought(q, each[i], k);
+            if (traced.a > 0.0) {
+                // Of a few glossy pixels on a rougher surface one bright ray is a white spot.
+                traced.rgb = mix(min(traced.rgb, max(high, found[i].rgb)), traced.rgb, among[i]);
+                found[i] = vec4(mix(found[i].rgb, traced.rgb, found[i].a == 0.0 ? 1.0 : clears[i].share), 1.0);
+                clears[i].sure = 1.0;
+            }
+        }
+#endif
         vec4 mine = none ? lit(q, k, scale) : vec4(0.0);
+#ifdef WHOLE
+        // Here it leaves none empty: black is a color like others.
+        if (none) mine.a = 1.0;
+#endif
         vec3 color = mine.rgb;
         if (top.inverse > 0.0) {
             vec4 light = found[i];
             // A surface that none of those around lies on has only its own.
+#ifdef WHOLE
+            // Far from any ray the title's own light is sharper than what the few pixels around give.
+            light.a *= share;
+#endif
             color = mine.a > 0.0 ? mix(color, light.rgb, light.a) : light.rgb;
-            color = steadied(q, top.z, color, k, moved[i], olds[i], clears[i], top.roughness, low, high, curves[i], followed[i], thens[i]);
+            // Read only here: with the texels of all four pixels held at once, fewer waves fit.
+            color = steadied(q, top.z, color, k, moved[i], last(q, moved[i]), clears[i], top.roughness, low, high, curves[i], followed[i], thens[i]);
         }
         // Kept as it is without the exposure, which moves: held down for another one it would come out far too bright.
         color = letGo(color, k);

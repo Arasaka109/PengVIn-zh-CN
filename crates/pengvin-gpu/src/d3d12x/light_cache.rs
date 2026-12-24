@@ -194,10 +194,9 @@ impl Stream {
 
     fn learn(&self, vk: &VkBackend, cmd: VkCommandBuffer, push: &[u32]) -> Option<()> {
         let counters = self.counters.device_address;
-        for (pass, groups) in [(&LEARN, counters), (&SETTLE, counters + 16)] {
-            dispatch(vk, cmd, pass.shader(vk)?, push, Groups::Indirect(groups));
-            barrier(vk, cmd);
-        }
+        dispatch(vk, cmd, LEARN.shader(vk)?, push, Groups::Indirect(counters));
+        indirect_barrier(vk, cmd);
+        dispatch(vk, cmd, SETTLE.shader(vk)?, push, Groups::Indirect(counters + 16));
         Some(())
     }
 }
@@ -216,12 +215,7 @@ impl Cache {
             reflections: Stream::new(vk, REFLECTED)?,
             frames: vk
                 .ctx
-                .create_shared_buffer(
-                    (FRAMES * size_of::<Frame>()) as u64,
-                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-                    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                    true,
-                )
+                .create_fed_buffer((FRAMES * size_of::<Frame>()) as u64, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true)
                 .map_err(|why| why.to_string())?,
             opened: AtomicU32::new(0),
             now: AtomicU32::new(0),
@@ -421,16 +415,40 @@ fn reflected(global: u32, pass: u32, binned: bool) -> Option<Rays> {
     })
 }
 
-fn barrier(vk: &VkBackend, cmd: VkCommandBuffer) {
+fn compute_barrier(vk: &VkBackend, cmd: VkCommandBuffer) {
+    let compute = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    let shader = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT;
+    let memory = VkMemoryBarrier2::between((compute, VK_ACCESS_2_SHADER_WRITE_BIT), (compute, shader));
+    unsafe { vk.ctx.barriers(cmd, &[memory], &[], &[]) };
+}
+
+fn indirect_barrier(vk: &VkBackend, cmd: VkCommandBuffer) {
+    let compute = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    let shader = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT;
+    let memory = VkMemoryBarrier2::between(
+        (compute, VK_ACCESS_2_SHADER_WRITE_BIT),
+        (compute | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT, shader | VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT),
+    );
+    unsafe { vk.ctx.barriers(cmd, &[memory], &[], &[]) };
+}
+
+fn transfer_to_compute_barrier(vk: &VkBackend, cmd: VkCommandBuffer) {
     let compute = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
     let transfer = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
     let shader = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT;
     let memory = VkMemoryBarrier2::between(
         (compute | transfer, VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT),
-        (
-            compute | transfer | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
-            shader | VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT,
-        ),
+        (compute, shader),
+    );
+    unsafe { vk.ctx.barriers(cmd, &[memory], &[], &[]) };
+}
+
+fn compute_to_transfer_barrier(vk: &VkBackend, cmd: VkCommandBuffer) {
+    let compute = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
+    let transfer = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+    let memory = VkMemoryBarrier2::between(
+        (compute, VK_ACCESS_2_SHADER_WRITE_BIT),
+        (transfer, VK_ACCESS_2_TRANSFER_WRITE_BIT),
     );
     unsafe { vk.ctx.barriers(cmd, &[memory], &[], &[]) };
 }
@@ -475,15 +493,15 @@ fn looked_up(vk: &VkBackend, cmd: VkCommandBuffer, pass: u32) -> Option<()> {
     let slot = cache.open(&cache.light, Frame { now, ..traced });
     pending.kept = Some(Kept { cmd, slot, rays: traced.rays, requests: traced.requests, mirrored: None });
     drop(pending);
-    barrier(vk, cmd);
     let last = std::mem::replace(&mut *held(&cache.last), Instant::now());
+    compute_to_transfer_barrier(vk, cmd);
     if now == 1 || last.elapsed() > REST {
         cache.clear(vk, cmd);
     }
     cache.light.reset(vk, cmd);
-    barrier(vk, cmd);
+    transfer_to_compute_barrier(vk, cmd);
     dispatch(vk, cmd, shader, &cache.push(slot), Groups::Direct([traced.rays / RAYS_PER_PROBE, 2, 1]));
-    barrier(vk, cmd);
+    compute_barrier(vk, cmd);
     Some(())
 }
 
@@ -510,13 +528,13 @@ fn mirrored(vk: &VkBackend, cmd: VkCommandBuffer, pass: u32) -> Option<()> {
     }
     keep(&mut pending.mirrored, Mirrored { slot, global: rays.global, size: rays.size, lit: lit.clone() });
     drop(pending);
-    barrier(vk, cmd);
+    compute_to_transfer_barrier(vk, cmd);
     cache.reflections.reset(vk, cmd);
-    barrier(vk, cmd);
+    transfer_to_compute_barrier(vk, cmd);
     let [traced, depths, surfaces, materials] = rays.images.each_ref().map(|image| image.default_view);
     let groups = [rays.size[0].div_ceil(8), rays.size[1].div_ceil(8), 1];
     unsafe { run.dispatch(cmd, [traced, depths, surfaces, materials, kept], [], cache.push(slot), groups) };
-    barrier(vk, cmd);
+    compute_barrier(vk, cmd);
     sync::hold(cmd, (rays.images, lit));
     Some(())
 }
@@ -529,10 +547,10 @@ fn filled(vk: &VkBackend, cmd: VkCommandBuffer, global: u32, pass: u32) -> Optio
     SERVING.store(target.is_some(), Ordering::Relaxed);
     let (output, target) = (output?, target?);
     let push = cache.push(slot);
-    barrier(vk, cmd);
+    compute_barrier(vk, cmd);
     let groups = [size[0].div_ceil(8), size[1].div_ceil(8), 1];
     unsafe { fill(vk)?.dispatch(cmd, [output.default_view, target], [], push, groups) };
-    barrier(vk, cmd);
+    indirect_barrier(vk, cmd);
     cache.reflections.learn(vk, cmd, &push)?;
     sync::hold(cmd, (output, lit));
     static FIRST: std::sync::Once = std::sync::Once::new();
@@ -555,10 +573,10 @@ fn learnt(vk: &VkBackend, cmd: VkCommandBuffer, global: u32, pass: u32) -> Optio
         }
     }
     let push = cache.push(slot);
-    barrier(vk, cmd);
+    indirect_barrier(vk, cmd);
     cache.light.learn(vk, cmd, &push)?;
+    compute_barrier(vk, cmd);
     dispatch(vk, cmd, regions, &push, Groups::Direct([REGIONS / 64, 1, 1]));
-    barrier(vk, cmd);
     static FIRST: std::sync::Once = std::sync::Once::new();
     FIRST.call_once(|| tracing::info!("Radiance cache active"));
     Some(())

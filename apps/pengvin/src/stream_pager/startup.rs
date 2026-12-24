@@ -365,6 +365,19 @@ const RESERVE_EVERY: std::time::Duration = std::time::Duration::from_millis(100)
 const RECLAIM_TICKS: u32 = 5;
 const RECLAIM_PER_HOLD: usize = 8;
 const RECLAIM_PER_TICK: usize = 64;
+const CARD_MAP_PAUSE: std::time::Duration = std::time::Duration::from_millis(5);
+const RECLAIM_ROUND: std::time::Duration = std::time::Duration::from_millis(50);
+
+fn rest_showing_later(total: std::time::Duration) {
+    let until = std::time::Instant::now() + total;
+    while pengvin_gpu::um::show_one_later() {
+        std::thread::sleep(CARD_MAP_PAUSE);
+        if std::time::Instant::now() >= until {
+            return;
+        }
+    }
+    std::thread::sleep(until.saturating_duration_since(std::time::Instant::now()));
+}
 
 fn reclaim_vram_now() -> bool {
     let Some(runtime) = RUNTIME.get() else {
@@ -398,8 +411,9 @@ fn start_vram_reclaimer(runtime: &'static Runtime, pager_card: bool) {
         .spawn(move || {
             let mut tick = 0u32;
             let mut prev_pressure = Pressure::Tight;
+            let mut unfinished = false;
             loop {
-                std::thread::sleep(RESERVE_EVERY);
+                rest_showing_later(RESERVE_EVERY);
                 // Return slabs whose blocks finished retiring since the last tick before sampling
                 // VRAM, so `refresh_budget` sees the freed memory right away.
                 if prev_pressure != Pressure::Open {
@@ -409,10 +423,16 @@ fn start_vram_reclaimer(runtime: &'static Runtime, pager_card: bool) {
                 prev_pressure = pressure;
                 let keep = if pressure == Pressure::Open { pager_vram::SPARE_BLOCKS } else { 0 };
                 tick = (tick + 1) % RECLAIM_TICKS;
-                if pressure != Pressure::Open || tick == 0 {
+                if pressure != Pressure::Open || tick == 0 || unfinished {
+                    let until = std::time::Instant::now() + RECLAIM_ROUND;
                     let mut left = RECLAIM_PER_TICK;
+                    unfinished = false;
                     while left != 0 {
-                        let most = left.min(RECLAIM_PER_HOLD);
+                        if std::time::Instant::now() >= until {
+                            unfinished = true;
+                            break;
+                        }
+                        let most = left.min(if pressure == Pressure::Drain { 2 } else { 1 });
                         let unbound = {
                             let mut owner = super::held::hold(Holder::Reclaim, &runtime.owner);
                             let Some(owner) = owner.as_mut() else { break };
@@ -422,6 +442,7 @@ fn start_vram_reclaimer(runtime: &'static Runtime, pager_card: bool) {
                             break;
                         }
                         left -= unbound;
+                        std::thread::sleep(CARD_MAP_PAUSE);
                     }
                     pager_vram::release_free_slabs(keep, usize::MAX);
                 }

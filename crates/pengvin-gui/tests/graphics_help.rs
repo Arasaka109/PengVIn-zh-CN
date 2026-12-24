@@ -5,7 +5,7 @@ use std::time::Duration;
 use pengvin_gui::slint::platform::{Key, WindowEvent};
 use pengvin_gui::slint::{ComponentHandle, LogicalPosition, ModelRc, VecModel};
 use pengvin_gui::{
-    App, AppWindow, GraphicsChange, GraphicsHelp, GraphicsImpact, Ink, Offscreen, Optimizer, Page,
+    App, AppWindow, GraphicsChange, GraphicsHelp, GraphicsImpact, Ink, Locale, Offscreen, Optimizer, Page,
     SettingItem, SetupChoice, TrialResult, controller::Action, navigation,
 };
 
@@ -15,6 +15,8 @@ const COST: &str = "Higher resolutions require more GPU time.";
 fn window() -> (Offscreen, AppWindow) {
     let surface = Offscreen::new(1100, 700).unwrap();
     let ui = AppWindow::new().unwrap();
+    // Texts with a value are filled in as the launcher fills them.
+    ui.global::<Locale>().on_fill(|text, name, value| pengvin_gui::locale::fill(&text, &name, &value).into());
     ui.global::<Ink>().set_motion(false);
     ui.global::<GraphicsHelp>()
         .on_lookup(|key| match key.as_str() {

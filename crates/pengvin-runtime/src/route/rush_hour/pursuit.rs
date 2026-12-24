@@ -6,7 +6,8 @@ use super::{
     f, flag, nearby, path, press_enter, rendered_camera, reset_movement, turn, vector,
 };
 
-use super::gear::{C4, PISTOL, Weapon, current, select};
+use super::gear::{C4, PISTOL, WEAPONS, Weapon, current, select};
+use crate::route::downtown::{Spawning, hold_task};
 
 const BOARD: f32 = 100.85;
 const PLANT: f32 = 52.8;
@@ -126,17 +127,33 @@ impl Police {
     }
 }
 
+/// The shots of a burst, by the rounds in the clip at each tick: a reload within the burst fills the clip again, so
+/// its first and last counts alone can hide every shot.
+struct Burst {
+    clip: u32,
+    shots: u32,
+}
+
+impl Burst {
+    fn read(&mut self, clip: u32) {
+        self.shots += self.clip.saturating_sub(clip);
+        self.clip = clip;
+    }
+}
+
 pub(super) struct Pursuit {
     ped: Ped,
     original: u64,
     pistol: Weapon,
     c4: Weapon,
+    /// The weapons on their way, with the script thread that asked for each.
+    giving: Vec<(usize, u64, Spawning)>,
     crossing_fire: bool,
     stick: LookStick,
     police: Police,
     charges: u64,
     used: u64,
-    rounds_before_burst: Option<u32>,
+    burst: Option<Burst>,
     reloaded: bool,
     exploded: bool,
 }
@@ -148,20 +165,71 @@ impl Pursuit {
             original: current(n, ped),
             pistol: Weapon::new(n, ped, PISTOL),
             c4: Weapon::new(n, ped, C4),
+            giving: Vec::new(),
             crossing_fire: false,
             stick: LookStick::default(),
             police: Police::default(),
             charges: 0,
             used: 0,
-            rounds_before_burst: None,
+            burst: None,
             reloaded: false,
             exploded: false,
         }
     }
 
     pub(super) fn equip(&mut self, n: &Natives<'_>, token: u32) {
-        self.pistol.equip(n, self.ped, token);
-        self.c4.equip(n, self.ped, token);
+        for weapon in [&mut self.pistol, &mut self.c4] {
+            let Some(task) = weapon.equip(n, self.ped, token) else {
+                continue;
+            };
+            match hold_task(n, task, "give weapon") {
+                Ok(task) => self.giving.push((n.script_thread(), weapon.hash, task)),
+                Err(e) => tracing::warn!(weapon = weapon.hash, "Rush hour: {e}"),
+            }
+        }
+    }
+
+    pub(super) fn arming(&self) -> bool {
+        !self.giving.is_empty()
+    }
+
+    pub(super) fn arrive(&mut self, n: &Natives<'_>) {
+        let [a, b] = self.ped;
+        self.giving.retain_mut(|(thread, weapon, task)| {
+            if *thread != n.script_thread() {
+                // The script that asked may be gone, and only its thread may end the task.
+                return !task.expired();
+            }
+            let Some(ended) = task.ended(n) else {
+                return true;
+            };
+            let carried = flag(n, Native::CarryingWeapon, &[a, b, *weapon]);
+            tracing::info!(weapon = *weapon, ?ended, carried, "Rush hour: weapon given");
+            false
+        });
+    }
+
+    /// Checks the weapons before the drive. A player who could not take the pistol uses the sidearm carried instead.
+    pub(super) fn armed(&mut self, n: &Natives<'_>) -> Result<(), String> {
+        let [a, b] = self.ped;
+        let group = |weapon: u64| call(n, Native::WeaponGroup, &[weapon], 1)[0] as u32;
+        if !self.c4.carried(n, self.ped) {
+            return Err("The player could not be given the C4".into());
+        }
+        if !self.pistol.carried(n, self.ped) {
+            let sidearms = group(PISTOL);
+            self.pistol = WEAPONS
+                .iter()
+                .map(|&weapon| u64::from(weapon))
+                .filter(|&weapon| {
+                    flag(n, Native::CarryingWeapon, &[a, b, weapon]) && group(weapon) == sidearms
+                })
+                .map(|weapon| Weapon::new(n, self.ped, weapon))
+                .find(Weapon::takes_ammo)
+                .ok_or("The player could not be given the pistol")?;
+            tracing::info!(weapon = self.pistol.hash, "Rush hour: using the player's own sidearm");
+        }
+        Ok(())
     }
 
     pub(super) fn restore(&mut self, n: &Natives<'_>) {
@@ -202,14 +270,18 @@ impl Pursuit {
         for (aim, _, end) in BURSTS {
             if crossed(aim) {
                 // The reserve AmmoCount does not fall when the pistol fires; the clip does.
-                self.rounds_before_burst = self.pistol.clip_count(n, self.ped);
+                self.burst = self
+                    .pistol
+                    .clip_count(n, self.ped)
+                    .map(|clip| Burst { clip, shots: 0 });
+            } else if ((aim..end).contains(&t) || crossed(end))
+                && let Some(burst) = &mut self.burst
+                && let Some(clip) = self.pistol.clip_count(n, self.ped)
+            {
+                burst.read(clip);
             }
             if crossed(end) {
-                let shots = self
-                    .rounds_before_burst
-                    .take()
-                    .zip(self.pistol.clip_count(n, self.ped))
-                    .map_or(0, |(before, after)| before.saturating_sub(after));
+                let shots = self.burst.take().map_or(0, |burst| burst.shots);
                 if shots == 0 {
                     return Err(format!("No pistol shots after the explosion at {aim:.1} s"));
                 }
@@ -271,7 +343,7 @@ impl Pursuit {
             }
             self.pistol
                 .refill(n, self.ped, if t < FLEE { 60 } else { 8 })?;
-            select(n, self.ped, PISTOL);
+            select(n, self.ped, self.pistol.hash);
         }
         if (DRAW..VOLLEY).contains(&t) {
             self.pistol.remember(n, self.ped);
@@ -477,4 +549,25 @@ fn direction(t: f32, at: [f32; 3]) -> Option<(Movement, [f32; 3])> {
         ..99.85 => (Sprint(-444.2, -244.8), [-444., -254., 1.]),
         _ => (Walk(-445.15, -248.35, 1.), [-446., -257., 1.]),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Burst;
+
+    #[test]
+    fn a_reload_within_a_burst_hides_no_shots() {
+        for (name, clips, shots) in [
+            ("no reload", &[9, 9, 8, 7, 7][..], 2),
+            ("a reload after the clip ran out", &[2, 1, 0, 0, 15, 14], 3),
+            ("a reload alone", &[4, 4, 15, 15], 0),
+        ] {
+            let mut burst = Burst {
+                clip: clips[0],
+                shots: 0,
+            };
+            clips[1..].iter().for_each(|&clip| burst.read(clip));
+            assert_eq!(burst.shots, shots, "{name}");
+        }
+    }
 }

@@ -862,8 +862,7 @@ pub(crate) extern "win64" fn XMemAllocatePhysicalPages(
     };
     let stock = n.min(pengvin_game::ultrawide::STOCK_POOL_PAGES);
     const STEP: usize = 16 * MIB / PAGE;
-    let prefix = pengvin_gpu::um::descriptor_heap_prefix(size) / PAGE;
-    let sizes = [prefix, stock - prefix].into_iter().filter(|&pages| pages != 0)
+    let sizes = pengvin_gpu::um::graphics_heap_parts(stock * PAGE).map(|bytes| bytes / PAGE).into_iter().filter(|&pages| pages != 0)
         .chain((stock..n).step_by(STEP).map(|i| (n - i).min(STEP)));
     let Some(sections) = sizes.map(Section::allocate).collect::<Option<Vec<_>>>() else {
         pengvin_gpu::um::refuse();
@@ -882,7 +881,8 @@ pub(crate) extern "win64" fn XMemAllocatePhysicalPages(
         "XMemAllocatePhysicalPages"
     );
     let mut table = page_table_mut();
-    let first = table.next_page;
+    let first = table.next_page.next_multiple_of(2 * MIB >> 12);
+    table.next_page = first;
     for section in sections {
         for index in 0..section.pages {
             let number = table.next_page;

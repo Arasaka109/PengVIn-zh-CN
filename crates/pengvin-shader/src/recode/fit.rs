@@ -403,6 +403,7 @@ mod tests {
             card: Card::Rdna4,
             options,
             lds_bytes: 0,
+            shares: 1,
             code: &[],
             blocks: vec![Block { insts, next: vec![], kind: 0, depth: 0 }],
             inputs,
@@ -415,12 +416,14 @@ mod tests {
             color_mask: 0,
             depth: 0,
             depth_control: 0,
+            row: None,
             positions: 0,
             clip: 0,
             early: live::Set::default(),
             lanes_kept: 0,
             kept_away: 0,
             code_data: false,
+            stores: true,
             notes: BTreeMap::new(),
         }
     }

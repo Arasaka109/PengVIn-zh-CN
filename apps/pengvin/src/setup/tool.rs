@@ -7,6 +7,8 @@ use std::process::{Command, Stdio};
 
 use sha2::{Digest, Sha256};
 
+use pengvin_core::config::en;
+
 use crate::run::Event;
 use crate::run::Reporter;
 use crate::run::child::{self, Tracked};
@@ -133,7 +135,7 @@ pub(super) enum Distro {
     Immutable,
 }
 
-pub(crate) const IMMUTABLE_DISTROBOX_NOTE: &str = "Run PengVIn in a Distrobox (install.sh sets one up).";
+pub(crate) const IMMUTABLE_DISTROBOX_NOTE: &str = en("Run PengVIn in a Distrobox (install.sh sets one up).");
 
 fn os_release_values<'a>(text: &'a str, key: &str) -> impl Iterator<Item = &'a str> {
     text.lines()
@@ -350,7 +352,7 @@ pub fn fetched(command: &mut Command, what: &str, reporter: &Reporter) -> Result
     command.stdin(Stdio::null()).stdout(sink.try_clone().map_err(failed)?).stderr(sink);
     let (mut child, _tracked) = spawn(command, reporter).map_err(failed)?;
     command.stdout(Stdio::null()).stderr(Stdio::null());
-    reporter.installing(&format!("Downloading {what}…"));
+    reporter.installing_named(en("Downloading {name}…"), what);
     let mut pending = Vec::new();
     let mut last = None;
     let mut logged = None;
@@ -368,11 +370,12 @@ pub fn fetched(command: &mut Command, what: &str, reporter: &Reporter) -> Result
             }
             match git_progress(&line) {
                 Some((stage, percent, rest)) => {
-                    let verb = if stage == 0 { "Downloading" } else { "Unpacking" };
+                    let verb = if stage == 0 { en("Downloading {name}") } else { en("Unpacking {name}") };
                     let rest = if rest.is_empty() { String::new() } else { format!(" · {rest}") };
-                    let text = format!("{verb} {what} · {percent}%{rest}");
+                    let shown = format!(" · {percent}%{rest}");
+                    let text = format!("{verb}{shown}");
                     if last.as_ref() != Some(&text) {
-                        reporter.progress(&text);
+                        reporter.progress(verb, what, &shown);
                         reporter.event(Event::Building { what: "download", done: percent, total: 100 });
                         last = Some(text);
                     }
@@ -402,7 +405,7 @@ pub fn downloaded(command: &mut Command, what: &str, reporter: &Reporter) -> Res
     command.stdin(Stdio::null()).stdout(sink.try_clone().map_err(failed)?).stderr(sink);
     let (mut child, _tracked) = spawn(command, reporter).map_err(failed)?;
     command.stdout(Stdio::null()).stderr(Stdio::null());
-    reporter.installing(&format!("Downloading {what}…"));
+    reporter.installing_named(en("Downloading {name}…"), what);
     let mut pending = Vec::new();
     let mut last = None;
     let mut logged = None;
@@ -420,11 +423,11 @@ pub fn downloaded(command: &mut Command, what: &str, reporter: &Reporter) -> Res
             }
             match curl_progress(&line) {
                 Some(progress) => {
-                    let text = format!("Downloading {what} · {}%{}", progress.percent, progress.rest());
-                    if last.as_ref() != Some(&text) {
-                        reporter.progress(&text);
+                    let shown = format!(" · {}%{}", progress.percent, progress.rest());
+                    if last.as_ref() != Some(&shown) {
+                        reporter.progress(en("Downloading {name}"), what, &shown);
                         reporter.event(Event::Building { what: "download", done: progress.percent, total: 100 });
-                        last = Some(text);
+                        last = Some(shown);
                     }
                     let tenth = progress.percent / 10;
                     if logged != Some(tenth) && progress.total.is_some() {

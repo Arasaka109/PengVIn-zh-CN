@@ -1,6 +1,6 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
-use pengvin_linux::clock::Deadline;
+use pengvin_linux::clock::{self, Deadline};
 use pengvin_linux::{futex, wait};
 use pengvin_probe::Mutex;
 use smallvec::SmallVec;
@@ -10,6 +10,7 @@ use super::{Order, Pending};
 const IDLE_TICKS: u32 = 200_000;
 const SHORT_TICKS: u32 = 20_000;
 const LONG_TICKS: u32 = 136_000;
+const LOOK_EVERY: std::time::Duration = std::time::Duration::from_micros(200);
 
 struct Given {
     key: usize,
@@ -30,6 +31,7 @@ static PRESENTING_NS: AtomicU64 = AtomicU64::new(0);
 pub(super) enum Linger {
     Next,
     Whole,
+    Deep,
 }
 
 pub(super) fn start() {
@@ -111,12 +113,33 @@ fn ticks() -> u64 {
     unsafe { std::arch::x86_64::_rdtsc() }
 }
 
+pub(super) fn asked() -> bool {
+    ASKED.load(Ordering::SeqCst) != 0
+}
+
+fn doze() {
+    let seen = CALLS.load(Ordering::SeqCst);
+    let given = || asked() || WAITING.load(Ordering::Acquire) != 0;
+    if given() || wait::watch(&CALLS, seen, SHORT_TICKS) {
+        return;
+    }
+    PARKED.store(true, Ordering::SeqCst);
+    if CALLS.load(Ordering::SeqCst) == seen {
+        futex::wait(&CALLS, seen, Deadline::Monotonic(clock::monotonic() + LOOK_EVERY));
+    }
+    PARKED.store(false, Ordering::SeqCst);
+}
+
 pub(super) fn linger(until: Linger) {
+    if until == Linger::Deep {
+        doze();
+        return;
+    }
     let ticks_left = |end: u64| u32::try_from(end.saturating_sub(ticks())).unwrap_or(0);
     let end = ticks()
         + u64::from(match until {
             Linger::Next => SHORT_TICKS,
-            Linger::Whole => LONG_TICKS,
+            Linger::Whole | Linger::Deep => LONG_TICKS,
         });
     loop {
         let seen = CALLS.load(Ordering::SeqCst);

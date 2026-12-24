@@ -290,6 +290,10 @@ fn builtins(jobs: &mut Vec<Job<'static>>) {
             compile(name, RESOLVE, &[], &[define]);
         }));
     }
+    for (name, source) in [("boxes_vertex", "src/d3d12x/boxes.vert"), ("boxes_pixel", "src/d3d12x/boxes.frag")] {
+        println!("cargo:rerun-if-changed={source}");
+        jobs.push(Box::new(move || drop(compile(name, source, &[], &[]))));
+    }
     println!("cargo:rerun-if-changed=src/external/reflection.glsl");
     println!("cargo:rerun-if-changed=src/external/raw.comp");
     println!("cargo:rerun-if-changed=src/d3d12x/light_cache/common.glsl");
