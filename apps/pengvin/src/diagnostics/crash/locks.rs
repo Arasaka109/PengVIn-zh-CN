@@ -670,10 +670,17 @@ fn polls(host: &Host, modules: &Modules, traces: &[Trace], found: &mut Found) {
         found.note(
             thread,
             match state {
-                Some(polled) => format!(
-                    "waits for the card to reach {target}: it is at {}, and {} was sent to it",
-                    polled.value, polled.submitted
-                ),
+                Some(polled) => {
+                    let mut text = format!(
+                        "waits for the card to reach {target}: it is at {}, and {} was sent to it",
+                        polled.value, polled.submitted
+                    );
+                    if let Some(unsent) = host.unsent(target) {
+                        text.push_str("; ");
+                        text.push_str(&unsent);
+                    }
+                    text
+                }
                 None => format!("waits for the card to reach {target}"),
             },
         );

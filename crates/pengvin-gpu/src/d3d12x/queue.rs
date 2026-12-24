@@ -1,5 +1,6 @@
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Once, OnceLock};
 use pengvin_probe::{Condvar, Mutex, MutexGuard};
@@ -36,6 +37,7 @@ const QUEUE_IIDS: [Iid; 4] = [
     PAGEABLE_IIDS[2],
 ];
 
+const TELL_UNSENT_AFTER: Duration = Duration::from_secs(1);
 const TIMESTAMP_FREQUENCY: u64 = 100_000_000;
 const PAGE: u64 = 64 << 10;
 const SIGNALS_SLIDE_OVER: usize = 12;
@@ -1441,6 +1443,7 @@ pub(crate) fn start_drain() {
         let spawned = crate::host_thread::spawn(pengvin_linux::thread::Class::Present, "pengvin-drain", || {
             crate::topology::pin_background_worker();
             let (pending, wake) = &POST_REMAP_DRAIN;
+            let mut stuck = None;
             loop {
                 {
                     let mut p = pending.lock().unwrap_or_else(|e| e.into_inner());
@@ -1453,6 +1456,7 @@ pub(crate) fn start_drain() {
                     }
                     *p = false;
                 }
+                tell_unsent(&mut stuck);
                 cpu_signaled();
             }
         });
@@ -1460,6 +1464,56 @@ pub(crate) fn start_drain() {
             tracing::warn!(%error, "the drain thread did not start: waits on the title's stores depend on other drains");
         }
     });
+}
+
+fn tell_unsent(stuck: &mut Option<((u64, u64), Instant)>) {
+    let Some(wanted) = pengvin_linux::crash::external::ahead_of_sent() else {
+        *stuck = None;
+        return;
+    };
+    match stuck {
+        Some((same, since)) if *same == wanted => {
+            if since.elapsed() >= TELL_UNSENT_AFTER {
+                pengvin_linux::crash::external::unsent(wanted.1, &unsent(wanted));
+            }
+        }
+        _ => *stuck = Some((wanted, Instant::now())),
+    }
+}
+
+fn unsent((address, target): (u64, u64)) -> String {
+    let reaches = |pending: &Pending| {
+        matches!(&pending.op, Op::Signal { fence, value, .. } if fence.polled_at() == address && *value >= target)
+    };
+    let mut told = String::new();
+    let (unread, mut here) = sender::unread(reaches).unwrap_or_default();
+    if unread > 0 {
+        let _ = write!(told, ", {unread} not taken by the send thread");
+    }
+    let Ok(order) = ORDER.try_lock() else {
+        return format!("the queues are being sent{told}");
+    };
+    let mut lines: Vec<&Line> = order.iter().flat_map(|order| order.lines.values()).filter(|line| line.busy || !line.ops.is_empty()).collect();
+    lines.sort_by_key(|line| line.lane);
+    for line in lines {
+        here |= line.ops.iter().any(reaches);
+        let _ = write!(told, ", queue {} holds {}", line.lane, line.ops.len());
+        let Some((order, front)) = order.as_ref().zip(line.ops.front()) else {
+            continue;
+        };
+        told.push_str(match order.holding(line) {
+            Some(Holds::LINE) => " behind one being sent",
+            Some(Holds::COPY) => " behind a page move",
+            Some(Holds::MEMORY) => " behind a wait on memory",
+            Some(_) => " behind a fence",
+            None => " free to go",
+        });
+        if let Some(wait) = front.waits.iter().find(|wait| !ready(std::slice::from_ref(wait))) {
+            let _ = write!(told, " at {} that waits for {}", wait.fence.submitted_value(), wait.value);
+        }
+    }
+    let whose = if here { "PengVIn holds the work that reaches it" } else { "PengVIn does not hold the work that reaches it" };
+    format!("{whose}{told}")
 }
 
 fn wake_drain() {

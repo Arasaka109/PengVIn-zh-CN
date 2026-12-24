@@ -18,35 +18,41 @@ static MODULES: Mutex<BTreeMap<(VkDevice, VkShaderModule), (VkShaderModule, usiz
 
 pub(super) fn proc_addr(device: &Device, version: &str) -> usize {
     let original = super::gdpa_for_dll(device);
+    if !version.starts_with("4.") {
+        return original;
+    }
     if version == "4.1.2"
         && !device.fp8
         && fsr_matrix(device.device).is_some()
         && matches!(models::chosen(), Fsr4Model::Auto | Fsr4Model::Int8)
         && models::made().1.is_none_or(|m| m == Fsr4Model::Int8)
     {
-        lookup as *const () as usize
+        lookup::<true> as *const () as usize
     } else {
-        original
+        lookup::<false> as *const () as usize
     }
 }
 
-unsafe extern "win64" fn lookup(device: usize, name: *const c_char) -> Option<PfnWin64Void> {
+unsafe extern "win64" fn lookup<const MATRIX: bool>(
+    device: usize,
+    name: *const c_char,
+) -> Option<PfnWin64Void> {
     let original = unsafe { vkGetDeviceProcAddr_win64(device, name) }?;
     let hook = match unsafe { CStr::from_ptr(name) }.to_bytes() {
-        b"vkGetDeviceProcAddr" => lookup as *const (),
+        b"vkGetDeviceProcAddr" => lookup::<MATRIX> as *const (),
         b"vkCreateShaderModule" => {
             CREATE_SHADER.get_or_init(|| unsafe {
                 std::mem::transmute::<PfnWin64Void, CreateShader>(original)
             });
-            create_shader as *const ()
+            create_shader::<MATRIX> as *const ()
         }
-        b"vkDestroyShaderModule" => {
+        b"vkDestroyShaderModule" if MATRIX => {
             DESTROY_SHADER.get_or_init(|| unsafe {
                 std::mem::transmute::<PfnWin64Void, DestroyShader>(original)
             });
             destroy_shader as *const ()
         }
-        b"vkCreateComputePipelines" => {
+        b"vkCreateComputePipelines" if MATRIX => {
             CREATE_COMPUTE.get_or_init(|| unsafe {
                 std::mem::transmute::<PfnWin64Void, CreateCompute>(original)
             });
@@ -57,27 +63,53 @@ unsafe extern "win64" fn lookup(device: usize, name: *const c_char) -> Option<Pf
     Some(unsafe { std::mem::transmute::<*const (), PfnWin64Void>(hook) })
 }
 
-unsafe extern "win64" fn create_shader(
+fn module_info(code: &[u32]) -> VkShaderModuleCreateInfo {
+    VkShaderModuleCreateInfo {
+        sType: VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+        pNext: std::ptr::null(),
+        flags: 0,
+        codeSize: code.len() * 4,
+        pCode: code.as_ptr(),
+    }
+}
+
+unsafe extern "win64" fn create_shader<const MATRIX: bool>(
     device: VkDevice,
     raw: *const c_void,
     alloc: Allocator,
     module: *mut VkShaderModule,
 ) -> VkResult {
     let create = *CREATE_SHADER.get().unwrap();
-    let status = unsafe { create(device, raw, alloc, module) };
-    if status != VK_SUCCESS || DESTROY_SHADER.get().is_none() {
-        return status;
-    }
     let info = unsafe { &*raw.cast::<VkShaderModuleCreateInfo>() };
     if !info.pNext.is_null()
         || info.flags != 0
         || !info.codeSize.is_multiple_of(4)
-        || !(12000..=90000).contains(&info.codeSize)
+        || info.codeSize < 20
         || info.pCode.is_null()
+    {
+        return unsafe { create(device, raw, alloc, module) };
+    }
+    let words = unsafe { std::slice::from_raw_parts(info.pCode, info.codeSize / 4) };
+    if let Some(code) = fsr4::finite_history(words) {
+        let finite = module_info(&code);
+        let status = unsafe { create(device, (&raw const finite).cast(), alloc, module) };
+        tracing::info!(
+            status,
+            words = words.len(),
+            "FSR 4: the colour this shader hands to later frames stays finite"
+        );
+        if status == VK_SUCCESS {
+            return status;
+        }
+    }
+    let status = unsafe { create(device, raw, alloc, module) };
+    if !MATRIX
+        || status != VK_SUCCESS
+        || DESTROY_SHADER.get().is_none()
+        || !(12000..=90000).contains(&info.codeSize)
     {
         return status;
     }
-    let words = unsafe { std::slice::from_raw_parts(info.pCode, info.codeSize / 4) };
     let Some(matrix) = fsr_matrix(device) else {
         return status;
     };
@@ -88,13 +120,7 @@ unsafe extern "win64" fn create_shader(
     let Some((pass, code)) = rewrite(words) else {
         return status;
     };
-    let candidate = VkShaderModuleCreateInfo {
-        sType: VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
-        pNext: std::ptr::null(),
-        flags: 0,
-        codeSize: code.len() * 4,
-        pCode: code.as_ptr(),
-    };
+    let candidate = module_info(&code);
     let mut replacement = 0;
     if unsafe {
         create(

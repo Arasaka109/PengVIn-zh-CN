@@ -4282,7 +4282,9 @@ pub(crate) fn key_for_pad_source(code: u32, negative: Option<bool>) -> Option<u3
     if base() == 0 {
         return None;
     }
-    active_actions(code).find_map(|id| key_for_action(id, code, negative))
+    let mut actions: Vec<u32> = active_actions(code).collect();
+    actions.sort_by_key(|&id| id != SHOW_SWITCH_CHARACTER);
+    actions.into_iter().find_map(|id| key_for_action(id, code, negative))
 }
 
 pub(crate) fn key_of_action(id: u32, code: u32, negative: Option<bool>) -> Option<u32> {

@@ -164,6 +164,12 @@ pub(super) fn take(order: &mut Order) {
     }
 }
 
+pub(super) fn unread(wanted: impl Fn(&Pending) -> bool) -> Option<(usize, bool)> {
+    let inbox = INBOX.try_lock().ok()?;
+    let held = inbox.iter().any(|given| given.pending.iter().any(&wanted));
+    Some((inbox.len(), held))
+}
+
 fn ticks() -> u64 {
     unsafe { std::arch::x86_64::_rdtsc() }
 }

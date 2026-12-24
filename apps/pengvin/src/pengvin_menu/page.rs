@@ -360,6 +360,7 @@ unsafe extern "win64" fn hk_settings_on_exit(app: usize) {
     let was_pengvin = PENGVIN_PAGE_ACTIVE.swap(false, Ordering::SeqCst);
     let restart_now = was_pengvin && restart::take_now();
     if was_pengvin {
+        super::ultrawide::page_closed();
         mods::leave();
         SETTINGS_ACCEPT_APP.store(0, Ordering::Release);
         pengvin_hle::capture_settings_accept(None);

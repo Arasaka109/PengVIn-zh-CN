@@ -13,7 +13,7 @@ use crate::thread::collect::{self, Registers};
 use crate::{clock, fault};
 
 const MAGIC: u32 = 0x5243_5650;
-const VERSION: u32 = 7;
+const VERSION: u32 = 8;
 const PR_SET_PTRACER: c_int = 0x5961_6d61;
 const PAGE_FAULT: i64 = 14;
 const ASKED: u32 = 1;
@@ -28,6 +28,7 @@ pub const WAITS: usize = 32;
 pub const HOLDS: usize = 16 * 1024;
 pub const PATH: usize = 512;
 pub const PLACE: usize = 256;
+pub const UNSENT: usize = 320;
 pub const NAME: usize = 16;
 pub const STACK: usize = 32 * 1024;
 
@@ -167,6 +168,12 @@ struct Poll {
 }
 
 #[repr(C)]
+struct Unsent {
+    target: AtomicU64,
+    told: Bytes<UNSENT>,
+}
+
+#[repr(C)]
 struct Wait {
     tid: AtomicI32,
     programs: [AtomicU32; 4],
@@ -212,6 +219,7 @@ struct Shared {
     slots: [Slot; SLOTS],
     image: [Image; IMAGES],
     poll: Poll,
+    unsent: Unsent,
     waits: [Wait; WAITS],
     held: AtomicU64,
     holds: [Hold; HOLDS],
@@ -345,6 +353,21 @@ pub fn polled(address: u64, target: u64, value: u64, submitted: u64) {
         poll.value.store(value, Ordering::Relaxed);
         poll.submitted.store(submitted, Ordering::Relaxed);
         poll.tid.store(crate::wait::thread_id() as i32, Ordering::Release);
+    }
+}
+
+pub fn ahead_of_sent() -> Option<(u64, u64)> {
+    let poll = &shared()?.poll;
+    let target = poll.target.load(Ordering::Relaxed);
+    (poll.tid.load(Ordering::Acquire) > 0 && target > poll.submitted.load(Ordering::Relaxed))
+        .then(|| (poll.address.load(Ordering::Relaxed), target))
+}
+
+pub fn unsent(target: u64, told: &str) {
+    if let Some(shared) = shared() {
+        shared.unsent.target.store(0, Ordering::Release);
+        shared.unsent.told.put(told.as_bytes());
+        shared.unsent.target.store(target, Ordering::Release);
     }
 }
 
@@ -776,6 +799,12 @@ impl Host {
             value: poll.value.load(Ordering::Relaxed),
             submitted: poll.submitted.load(Ordering::Relaxed),
         })
+    }
+
+    pub fn unsent(&self, target: u64) -> Option<String> {
+        let unsent = &self.shared().unsent;
+        (target != 0 && unsent.target.load(Ordering::Acquire) == target)
+            .then(|| String::from_utf8_lossy(&unsent.told.get()).into_owned())
     }
 
     pub fn waits(&self) -> Vec<Waited> {

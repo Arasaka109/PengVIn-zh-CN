@@ -48011,7 +48011,7 @@ diff --git a/src/nouveau/compiler/nak/sm70_encode.rs b/src/nouveau/compiler/nak/
  impl SM70Encoder<'_> {
      fn get_rel_offset(&mut self, label: &Label) -> i64 {
          let ip = u64::try_from(self.ip).unwrap();
-@@ -4243,30 +4500,18 @@ impl SM70Op for OpWarpSync {
+@@ -4243,30 +4500,19 @@ impl SM70Op for OpWarpSync {
  }
  
  impl SM70Op for OpBar {
@@ -48048,10 +48048,11 @@ diff --git a/src/nouveau/compiler/nak/sm70_encode.rs b/src/nouveau/compiler/nak/
 +            e.set_reg_src(32..40, &self.id);
 +            e.set_field(42..54, 64_u16);
 +        }
++        e.set_bit(80, e.sm >= 80);
      }
  }
  
-@@ -4471,9 +4716,11 @@ impl SM70Op for OpVote {
+@@ -4471,9 +4717,11 @@ impl SM70Op for OpVote {
          if self.is_uniform() {
              e.set_opcode(0x886);
              e.set_udst(&self.ballot);
@@ -48063,7 +48064,7 @@ diff --git a/src/nouveau/compiler/nak/sm70_encode.rs b/src/nouveau/compiler/nak/
          }
  
          e.set_field(
-@@ -4485,7 +4732,6 @@ impl SM70Op for OpVote {
+@@ -4485,7 +4733,6 @@ impl SM70Op for OpVote {
              },
          );
  
@@ -48071,7 +48072,7 @@ diff --git a/src/nouveau/compiler/nak/sm70_encode.rs b/src/nouveau/compiler/nak/
          e.set_pred_src(87..90, 90, &self.pred);
      }
  }
-@@ -4726,6 +4972,10 @@ macro_rules! sm70_op_match {
+@@ -4726,6 +4973,10 @@ macro_rules! sm70_op_match {
              Op::Lea($x) => $y,
              Op::LeaX($x) => $y,
              Op::Lop3($x) => $y,
@@ -48082,7 +48083,7 @@ diff --git a/src/nouveau/compiler/nak/sm70_encode.rs b/src/nouveau/compiler/nak/
              Op::PopC($x) => $y,
              Op::Shf($x) => $y,
              Op::F2F($x) => $y,
-@@ -4763,6 +5013,12 @@ macro_rules! sm70_op_match {
+@@ -4763,6 +5014,12 @@ macro_rules! sm70_op_match {
              Op::LdTram($x) => $y,
              Op::CCtl($x) => $y,
              Op::MemBar($x) => $y,
@@ -48095,7 +48096,7 @@ diff --git a/src/nouveau/compiler/nak/sm70_encode.rs b/src/nouveau/compiler/nak/
              Op::BClear($x) => $y,
              Op::BMov($x) => $y,
              Op::Break($x) => $y,
-@@ -4818,29 +5074,78 @@ pub fn encode_sm70_shader(sm: &ShaderModel70, s: &Shader<'_>) -> Vec<u32> {
+@@ -4818,29 +5075,78 @@ pub fn encode_sm70_shader(sm: &ShaderModel70, s: &Shader<'_>) -> Vec<u32> {
      for b in &func.blocks {
          labels.insert(b.label, ip);
          for instr in &b.instrs {

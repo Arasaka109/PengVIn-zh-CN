@@ -203,6 +203,8 @@ impl<C> NativeProgram<C> {
                     code.to_mut()[at..at + 4].copy_from_slice(&word.to_le_bytes());
                 }
             }
+        } else if self.stage == HwStage::Cs {
+            crate::hit_sun::even(&mut code);
         }
         code
     }

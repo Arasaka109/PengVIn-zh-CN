@@ -333,6 +333,7 @@ pub const OP_F_MUL: u32 = 133;
 pub const OP_U_DIV: u32 = 134;
 pub const OP_F_DIV: u32 = 136;
 pub const OP_U_MOD: u32 = 137;
+pub const OP_VECTOR_TIMES_SCALAR: u32 = 142;
 pub const OP_I_ADD_CARRY: u32 = 149;
 pub const OP_I_SUB_BORROW: u32 = 150;
 pub const OP_U_MUL_EXTENDED: u32 = 151;

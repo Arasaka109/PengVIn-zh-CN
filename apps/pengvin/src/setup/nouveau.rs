@@ -42,13 +42,14 @@ const NEEDED: [&str; 2] = ["drivers/gpu/drm/nouveau", "include/uapi/drm/nouveau_
 
 struct Source {
     version: (u32, u32),
+    release: &'static str,
     sha256: &'static str,
 }
 
 const SOURCES: [Source; 3] = [
-    Source { version: (7, 2), sha256: "f9fef3d14c0df53819026f4be74459835c2a0b0dcbf5b5bbd9ea19f0829402b3" },
-    Source { version: (7, 3), sha256: "87363c24f10e06321eb362765521094e94471f6bff8bce2d6b3e40f39f004953" },
-    Source { version: (7, 4), sha256: "59e4a4492710120c2bbbb4308a230137d40e5c3addfda656ef443153f02c5db6" },
+    Source { version: (7, 2), release: "7.2.15", sha256: "d0f6b1d7324c937ccaeb5c4ca7084bfcf71db2edb3e2d3a31f0ad83a681809ab" },
+    Source { version: (7, 3), release: "7.3", sha256: "87363c24f10e06321eb362765521094e94471f6bff8bce2d6b3e40f39f004953" },
+    Source { version: (7, 4), release: "7.4", sha256: "59e4a4492710120c2bbbb4308a230137d40e5c3addfda656ef443153f02c5db6" },
 ];
 
 impl Source {
@@ -61,7 +62,7 @@ impl Source {
     }
 
     fn name(&self) -> String {
-        format!("linux-{}.{}", self.version.0, self.version.1)
+        format!("linux-{}", self.release)
     }
 
     fn download(&self) -> Download {

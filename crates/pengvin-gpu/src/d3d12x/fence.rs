@@ -103,6 +103,10 @@ impl FenceRef {
         self.0 as This
     }
 
+    pub(crate) fn polled_at(&self) -> u64 {
+        (self.0 + std::mem::offset_of!(Fence, value)) as u64
+    }
+
     pub(crate) fn submitted_value(&self) -> u64 {
         fence(self.this()).submitted_value.load(Ordering::Acquire)
     }

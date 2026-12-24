@@ -1,5 +1,8 @@
+mod history;
 mod layout;
 mod tensor;
+
+pub use history::finite_history;
 
 use super::ops::*;
 use std::collections::BTreeMap;

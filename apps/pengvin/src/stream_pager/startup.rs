@@ -1278,6 +1278,8 @@ struct ExternalPlan {
     store: usize,
     /// The texture dictionary store, whose requests' physical chunks go to RAM too.
     txd: usize,
+    /// The ray-tracing structure stores, routed to RAM the same way.
+    bvh: [usize; 2],
 }
 
 /// What [`install`] places, every byte of it checked against the image before anything is written.
@@ -1352,6 +1354,7 @@ fn plan(verified: pengvin_game::hooks::VerifiedHooks, image: &dyn pengvin_game::
         stock: base + entry.target(),
         store: base + p.external_maps.store(),
         txd: base + p.txd_store.store(),
+        bvh: [base + p.bvh_store.store(), base + p.bvh_store2.store()],
     };
     let vram = VramPlan {
         make_handle_index: base + p.post_fixup_calls[0].target(),
@@ -1380,7 +1383,7 @@ pub(crate) unsafe fn install(
     let v = &plan.vram;
     MAKE_HANDLE_INDEX.store(v.make_handle_index, std::sync::atomic::Ordering::Release);
     super::ledger::set_callers(v.families);
-    super::external::set_stock(v.external.store, v.external.txd, v.external.stock);
+    super::external::set_stock(v.external.store, v.external.txd, v.external.bvh, v.external.stock);
     unsafe { pengvin_loader::replace::replace_all(&plan.entries, &plan.calls) }?;
     let test_al: &[u8] = &[0xa8, 0x01, 0x90];
     let check = base + plan.pager.nothing_to_drop_check.0;
@@ -1388,12 +1391,15 @@ pub(crate) unsafe fn install(
     tracing::info!(
         "pager vram: external allocations: the streaming allocator's first call at {:#x} \
          ({:#x} -> {:#x}) patched; the physical chunks of the external store's requests (at \
-         {:#x}) and the texture dictionary store's (at {:#x}) go to RAM blocks",
+         {:#x}), the texture dictionary store's (at {:#x}) and the BVH stores' (at {:#x} and \
+         {:#x}) go to RAM blocks",
         v.external.call,
         v.external.stock,
         super::external::entry(),
         v.external.store,
-        v.external.txd
+        v.external.txd,
+        v.external.bvh[0],
+        v.external.bvh[1]
     );
     unsafe { place_slab_tripwire(base, plan.streamed) }?;
     // SAFETY: the verified retail image at base, before any title thread (this function's
@@ -1486,6 +1492,7 @@ mod tests {
             (0x501_420B, super::super::external::entry(), 0xF_7BD0, 0x764_A920)
         );
         assert_eq!(e.txd - base, 0xAB4_2E88, "the texture dictionary store");
+        assert_eq!(e.bvh.map(|b| b - base), [0x842_08C0, 0x842_0980], "the ray-tracing structure stores");
         // The image as `replace_all` leaves it, each call pointing elsewhere: checked only now, the
         // table refuses it (the launch stopped so before the check moved ahead of the writes).
         for c in &planned.calls {

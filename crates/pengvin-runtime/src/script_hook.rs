@@ -191,6 +191,9 @@ pub(crate) enum Native {
     RemoveWeapon,
     ExplosionNearby,
     LastVehicle,
+    HaltVehicle,
+    ResumeVehicle,
+    ModelDimensions,
     PopulationType,
     PassengerCapacity,
     SeatOccupant,
@@ -551,7 +554,10 @@ const WORLD_NATIVES: [(Native, &str, u64, usize); 12] = [
         0x44F_D090,
     ),
 ];
-const DRIVING_NATIVES: [(Native, &str, u64, usize); 57] = [
+const DRIVING_NATIVES: [(Native, &str, u64, usize); 60] = [
+    (Native::HaltVehicle, "BRING_VEHICLE_TO_HALT", 0x61CD_95DF_D9F4_170F, 0x4A7_F340),
+    (Native::ResumeVehicle, "STOP_BRINGING_VEHICLE_TO_HALT", 0x0225_E7D1_83F9_CCF4, 0x4A9_58C0),
+    (Native::ModelDimensions, "GET_MODEL_DIMENSIONS", 0x2FAB_5818_2347_222A, 0x3E8_67B0),
     (Native::DispatchAlways, "_SET_CRIME_INCIDENT_DISPATCH_ALWAYS", 0xC62E_B718_0D2D_9B96, 0x3E9_02E0),
     (Native::DispatchDelay, "_SET_CRIME_INCIDENT_DISPATCH_DELAY", 0x4095_C5D4_D9C3_7B64, 0x3E9_0330),
     (Native::LastVehicle, "GET_PLAYERS_LAST_VEHICLE", 0xF4F4_E615_D069_188D, 0x450_1530),
@@ -2136,9 +2142,9 @@ unsafe fn install(
         .chain(DRIVING_NATIVES.iter().filter(|n| flight || (player && matches!(n.0, Native::SeatOccupant))))
         .chain(WORLD_NATIVES.iter().take(if route_natives { WORLD_NATIVES.len() } else { 0 }));
     let extra_menu = MENU_NATIVES.iter().filter(|native| {
-        (presence && matches!(native.0, Native::GetEntityModel))
+        ((presence || flight) && matches!(native.0, Native::GetEntityModel))
             || ((flight || checking_view) && matches!(native.0, Native::GetHeading))
-            || (flight && matches!(native.0, Native::GetWantedLevel | Native::ClearWantedLevel | Native::IsPedJumping | Native::GetWeather | Native::SetEntityVelocity | Native::SetEntityAngularVelocity | Native::SetVehicleForwardSpeed))
+            || (flight && matches!(native.0, Native::GetWantedLevel | Native::ClearWantedLevel | Native::IsPedJumping | Native::GetWeather | Native::SetEntityVelocity | Native::SetEntityAngularVelocity | Native::SetVehicleForwardSpeed | Native::SetPedCanRagdoll))
     });
     let active = active.chain(extra_menu)
         .chain(RICO_NATIVES.iter().take(if player { RICO_NATIVES.len() } else { 0 }));

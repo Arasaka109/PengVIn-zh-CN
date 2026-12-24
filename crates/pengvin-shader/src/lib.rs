@@ -1,5 +1,6 @@
 pub mod dependencies;
 pub mod harness;
+mod hit_sun;
 include!(concat!(env!("OUT_DIR"), "/translator.rs"));
 
 pub use dxbc::{Container, FourCC, Part, selected_native_part};

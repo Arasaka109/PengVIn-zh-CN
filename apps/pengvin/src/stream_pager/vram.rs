@@ -233,9 +233,9 @@ pub(super) struct Sample {
     /// External allocations: chunks announced to the allocation, handed out in RAM by the map
     /// allocation and by the tiny one, announced and not allocated next
     /// ([`super::external::counts`]).
-    /// Texture dictionaries' physical chunks the same way, and the bytes of each store's handed
-    /// out in RAM (`[external, txd]`).
-    external: [[u64; 5]; 2],
+    /// Texture dictionaries' and BVH stores' physical chunks the same way, and the bytes of each
+    /// store's handed out in RAM (`[external, txd, bvh, bvh2]`).
+    external: [[u64; 5]; 4],
 }
 
 pub(super) fn sample(tally: &Tally, unplaced: (u64, u64), blocks: Blocks) -> Sample {
@@ -326,6 +326,8 @@ pub(super) fn line(s: &Sample, window_ms: u64) -> String {
          external_asked={} external_in_ram={} external_in_ram_tiny={} \
          external_dropped={} \
          txd_asked={} txd_in_ram={} txd_in_ram_tiny={} txd_in_ram_mib={} txd_dropped={} \
+         bvh_asked={} bvh_in_ram={} bvh_in_ram_tiny={} bvh_in_ram_mib={} bvh_dropped={} \
+         bvh2_asked={} bvh2_in_ram={} bvh2_in_ram_tiny={} bvh2_in_ram_mib={} bvh2_dropped={} \
          staged={} staged_kib={} staged_now={} \
          cancelled={} uploads={} upload_mib={} upload_failed={} reuse_waits={} fenced={} \
          unretired={} stale_vram={} maps_unread={} \
@@ -406,6 +408,16 @@ pub(super) fn line(s: &Sample, window_ms: u64) -> String {
         s.external[1][2],
         mib(s.external[1][4]),
         s.external[1][3],
+        s.external[2][0],
+        s.external[2][1],
+        s.external[2][2],
+        mib(s.external[2][4]),
+        s.external[2][3],
+        s.external[3][0],
+        s.external[3][1],
+        s.external[3][2],
+        mib(s.external[3][4]),
+        s.external[3][3],
         c.staged,
         kib(c.staged_bytes),
         c.pending,
