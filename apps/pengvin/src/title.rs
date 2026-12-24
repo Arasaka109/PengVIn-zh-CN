@@ -574,6 +574,11 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
             channel.send(&crate::run::channel::Message::FileFault { file: file.to_owned(), fault });
         }
     });
+    pengvin_hle::modules::dstorage::on_file_note(|note| {
+        if let Some(channel) = crate::CHANNEL.get() {
+            channel.send(&crate::run::channel::Message::FileNote { note });
+        }
+    });
     pengvin_hle::modules::on_map_limit(|most| {
         if let Some(channel) = crate::CHANNEL.get() {
             channel.send(&crate::run::channel::Message::MapLimit { most });
@@ -594,6 +599,12 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
         let dir = settings.paths.cache.join("decoded");
         pengvin_hle::modules::dstorage::open_decoded_store(dir.clone(), u64::from(gib) << 30);
         println!("streaming      unpacked textures kept in {} up to {gib} GiB (dev.decoded_store_gib)", dir.display());
+    }
+    if verified.is_some() {
+        pengvin_loader::explain_breakpoints(|module, offset, gpr| {
+            let refused = pengvin_game::resource_pointers::refused(module, offset, gpr)?;
+            pengvin_hle::modules::dstorage::explain_refused(refused.map, refused.pointer)
+        });
     }
     if let Some(checked) = verified {
         unsafe { crate::stream_pager::startup::install(checked, &mapped, base, dev.pager_drift, plan.memory.integrated) }?;

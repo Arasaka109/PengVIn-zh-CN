@@ -614,8 +614,32 @@ impl Recorder {
                 || !matches!(outcome, Outcome::Exited | Outcome::Interrupted);
             self.logs.performance(frames.finish(abnormal), true);
         }
+        add_file_notes(&mut report, evidence.said);
         self.logs.stability(report, true);
     }
+}
+
+fn add_file_notes(report: &mut Stability, said: &[Message]) {
+    let mut notes = said
+        .iter()
+        .filter_map(|message| match message {
+            Message::FileNote { note } => Some(note.clone()),
+            _ => None,
+        })
+        .peekable();
+    if notes.peek().is_none() {
+        return;
+    }
+    let kind = match report.outcome {
+        Outcome::Exited | Outcome::Interrupted => Kind::Requested,
+        _ => Kind::Interrupted,
+    };
+    let crash = report.crash.get_or_insert_with(|| Crash {
+        kind,
+        signature: safe::signature(kind, "", &[]),
+        ..Crash::default()
+    });
+    crash.related.extend(notes);
 }
 
 fn give_reason(report: &mut Stability, why: &str) {

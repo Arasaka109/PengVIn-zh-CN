@@ -44,6 +44,7 @@ pub mod recording_threads;
 pub mod pool_sizes;
 pub mod render_phases;
 pub mod resolution;
+pub mod resource_pointers;
 pub mod rt_local_shadows;
 pub mod scene_pool;
 pub mod scene_tables;

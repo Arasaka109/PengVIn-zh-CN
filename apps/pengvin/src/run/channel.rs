@@ -86,6 +86,7 @@ pub enum Message {
     DeviceLost { why: String },
     OutOfMemory { available_mib: u64, ram_mib: u64 },
     FileFault { file: String, fault: pengvin_core::diagnostics::FileFault },
+    FileNote { note: String },
     MapLimit { most: u64 },
     GpuFault { title: Box<pengvin_core::diagnostics::gpu::Title> },
     View(pengvin_core::measurement::view::View),

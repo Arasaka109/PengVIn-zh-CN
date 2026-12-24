@@ -2,6 +2,7 @@
 #![allow(non_snake_case)]
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::fd::AsRawFd;
@@ -40,8 +41,11 @@ const INVALID_DATA: HRESULT = 0x8007_000D_u32 as i32;
 const E_FAIL: HRESULT = 0x8000_4005_u32 as i32;
 
 mod blocks;
+mod disk;
+mod landings;
 mod store;
 
+pub use landings::explain_refused;
 pub use store::open as open_decoded_store;
 pub(crate) mod destinations;
 pub(crate) mod pager_allocations;
@@ -276,9 +280,22 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 ]);
 
 static ON_FILE_FAULT: OnceLock<fn(&str, FileFault)> = OnceLock::new();
+static ON_FILE_NOTE: OnceLock<fn(String)> = OnceLock::new();
+const NOTES: u32 = 16;
 
 pub fn on_file_fault(tell: fn(&str, FileFault)) {
     let _ = ON_FILE_FAULT.set(tell);
+}
+
+pub fn on_file_note(tell: fn(String)) {
+    let _ = ON_FILE_NOTE.set(tell);
+}
+
+fn noted(note: String) -> String {
+    if let Some(tell) = ON_FILE_NOTE.get() {
+        tell(note.clone());
+    }
+    note
 }
 
 struct File {
@@ -295,6 +312,27 @@ struct File {
 }
 
 impl File {
+    fn name(&self) -> &str {
+        self.raw_path.rsplit(['\\', '/']).next().unwrap_or(&self.raw_path)
+    }
+
+    fn edited(&self) -> bool {
+        self.claims.is_some() || HAS_MOD_OVERRIDES.load(Ordering::Acquire)
+    }
+
+    fn described(&self, what: &str) -> String {
+        format!("{} {what} ({})", self.name(), disk::filesystem(&self.files))
+    }
+
+    fn note(&self, what: &str) {
+        static NOTED: AtomicU32 = AtomicU32::new(0);
+        let note = self.described(what);
+        tracing::warn!("dstorage: {note}");
+        if !self.shown && NOTED.fetch_add(1, Ordering::Relaxed) < NOTES {
+            noted(note);
+        }
+    }
+
     fn tell(&self, fault: FileFault) {
         if let Some(tell) = ON_FILE_FAULT.get() {
             self.tell_with(fault, HAS_MOD_OVERRIDES.load(Ordering::Acquire), |name, fault| {
@@ -308,7 +346,7 @@ impl File {
             return;
         }
         if !self.fault_told.swap(true, Ordering::Relaxed) {
-            report(self.raw_path.rsplit(['\\', '/']).next().unwrap_or(&self.raw_path), fault);
+            report(self.name(), fault);
         }
     }
 }
@@ -835,6 +873,7 @@ fn work(scheduler: &'static Scheduler, index: usize) {
             }
             other => other.map(drop),
         };
+        landings::keep(read, result);
         drop(read.file.take());
         pengvin_gpu::splash::loaded(u64::from(read.request.destination_size));
         // Before the status entry is written: a title that sees the status finds the buffer's consumer told.
@@ -1156,6 +1195,7 @@ fn close_lane(id: u64) {
     if last {
         buffers::clear();
         blocks::clear();
+        landings::clear();
     }
     drop(dropped);
 }
@@ -1453,7 +1493,50 @@ enum Target<'a> {
     Buffer(&'a mut [u8]),
 }
 
+impl Target<'_> {
+    fn again(&mut self) -> Target<'_> {
+        match self {
+            Target::Title => Target::Title,
+            Target::Buffer(out) => Target::Buffer(out),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Attempt<'a> {
+    disk: Option<&'a [u8]>,
+    fault: Cell<Option<FileFault>>,
+}
+
 fn execute_into(request: &Request, mut target: Target<'_>) -> Delivery {
+    let first = Attempt::default();
+    let delivery = attempt(request, target.again(), &first);
+    let Some(fault) = first.fault.get() else {
+        return delivery;
+    };
+    let file = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
+    if file.edited() {
+        return delivery;
+    }
+    let again = match disk::Again::read(&file.files, request.offset, request.source_size as usize) {
+        Ok(again) => again,
+        Err(error) => {
+            file.note(&format!("{:#x}+{:#x}: {error}", request.offset, request.source_size));
+            let ended = error.kind() == std::io::ErrorKind::UnexpectedEof;
+            file.tell(if ended { fault } else { FileFault::Unreadable });
+            return delivery;
+        }
+    };
+    let second = Attempt { disk: Some(&again.bytes), ..Attempt::default() };
+    let delivery = attempt(request, target, &second);
+    file.note(&again.note(request.offset, fault, second.fault.get()));
+    if let Some(fault) = second.fault.get() {
+        file.tell(fault);
+    }
+    delivery
+}
+
+fn attempt(request: &Request, mut target: Target<'_>, attempt: &Attempt<'_>) -> Delivery {
     let options = request.options;
     let fail = |hr: HRESULT, why: &str| {
         tracing::warn!(
@@ -1469,7 +1552,7 @@ fn execute_into(request: &Request, mut target: Target<'_>) -> Delivery {
         );
         let damaged = hr == END_OF_FILE || hr == INVALID_DATA && options & (ZLIB | BCPACK) != 0;
         if damaged && options & MEMORY_SOURCE == 0 && !request.source.is_null() {
-            unsafe { &*request.source.cast::<Instance<File>>() }.state.tell(FileFault::Damaged);
+            attempt.fault.set(Some(FileFault::Damaged));
         }
         hr
     };
@@ -1489,8 +1572,8 @@ fn execute_into(request: &Request, mut target: Target<'_>) -> Delivery {
         let Some(claimed) = Claimed::of(request, &target) else {
             let read = match target {
                 // A list of pages may change during the read, so its bytes are kept apart until they land.
-                Target::Title if options & (PAGE_DESTINATION | MEMORY_SOURCE) == 0 => read_in_place(request, size).map(|()| None),
-                target => into_target(request, target, size, None, |out| read_into(request, out).map(|()| size)),
+                Target::Title if options & (PAGE_DESTINATION | MEMORY_SOURCE) == 0 => read_in_place(request, size, attempt).map(|()| None),
+                target => into_target(request, target, size, None, |out| read_into(request, out, attempt).map(|()| size)),
             };
             return read.map_err(|hr| fail(hr, "copying"));
         };
@@ -1498,7 +1581,7 @@ fn execute_into(request: &Request, mut target: Target<'_>) -> Delivery {
         let whole = request.destination_size as usize;
         let mut refused = false;
         return into_target(request, target, whole, None, |out| {
-            let filled = claimed.produce(out, size, |part| read_short(request, part))?;
+            let filled = claimed.produce(out, size, |part| read_short(request, part, attempt))?;
             // A file that ends early fails as it does unclaimed, unless the watchers serve the rest:
             // under any plan that asked the file for all of the source.
             let all_asked = match claimed.plan {
@@ -1625,7 +1708,7 @@ fn execute_into(request: &Request, mut target: Target<'_>) -> Delivery {
     let pending = if let Some(wanted) = wanted {
         into_target(request, target, size, None, |out| {
             if !wanted.get_into(out) {
-                with_payload(request, bc, skip, &fail, |source| decode(source, out))?;
+                with_payload(request, bc, skip, attempt, &fail, |source| decode(source, out))?;
                 wanted.keep(out);
             }
             if let Some(key) = ram_key {
@@ -1634,7 +1717,7 @@ fn execute_into(request: &Request, mut target: Target<'_>) -> Delivery {
             Ok(out.len())
         })?
     } else {
-        with_payload(request, bc, skip, &fail, |source| {
+        with_payload(request, bc, skip, attempt, &fail, |source| {
             let zlib = (options == ZLIB && claimed.is_none()).then_some(source);
             into_target(request, target, size, zlib, |out| {
                 let n = decode(source, out)?;
@@ -1670,6 +1753,7 @@ fn with_payload<T>(
     request: &Request,
     bc: u8,
     skip: bool,
+    attempt: &Attempt<'_>,
     fail: &impl Fn(HRESULT, &str) -> HRESULT,
     apply: impl FnOnce(&[u8]) -> Result<T, HRESULT>,
 ) -> Result<T, HRESULT> {
@@ -1684,7 +1768,7 @@ fn with_payload<T>(
         let source = if skip {
             &[][..]
         } else {
-            read_source(request, read).map_err(|hr| fail(hr, "reading the source"))?
+            read_source(request, read, attempt).map_err(|hr| fail(hr, "reading the source"))?
         };
         // The console's order: zlib first, then BCPack.
         let packed_len = if bc != 0 && options & ZLIB != 0 && !skip {
@@ -1830,13 +1914,13 @@ fn load_bcpack_tables() -> Result<Tables, String> {
     Tables::builtin().map_err(|e| format!("the built-in BCPack tables: {e}"))
 }
 
-fn read_source<'a>(request: &Request, read: &'a mut [u8]) -> Result<&'a [u8], HRESULT> {
+fn read_source<'a>(request: &Request, read: &'a mut [u8], attempt: &Attempt<'_>) -> Result<&'a [u8], HRESULT> {
     let size = request.source_size as usize;
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `size` bytes until completion.
         return Ok(unsafe { std::slice::from_raw_parts(request.source.cast(), size) });
     }
-    read_into(request, read)?;
+    read_into(request, read, attempt)?;
     Ok(read)
 }
 
@@ -1989,17 +2073,17 @@ fn zeroed_staging(len: usize) -> Vec<u8> {
     vec![0; len]
 }
 
-fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
-    read_from(request, out, false).map(drop)
+fn read_into(request: &Request, out: &mut [u8], attempt: &Attempt<'_>) -> Result<(), HRESULT> {
+    read_from(request, out, false, attempt).map(drop)
 }
 
 /// [`read_into`] for a claimed file: a file ending first is not an error; returns how many
 /// bytes were read (overrides spliced into them).
-fn read_short(request: &Request, out: &mut [u8]) -> Result<usize, HRESULT> {
-    read_from(request, out, true)
+fn read_short(request: &Request, out: &mut [u8], attempt: &Attempt<'_>) -> Result<usize, HRESULT> {
+    read_from(request, out, true, attempt)
 }
 
-fn read_from(request: &Request, out: &mut [u8], short: bool) -> Result<usize, HRESULT> {
+fn read_from(request: &Request, out: &mut [u8], short: bool, attempt: &Attempt<'_>) -> Result<usize, HRESULT> {
     if request.source.is_null() {
         return Err(E_INVALIDARG);
     }
@@ -2008,6 +2092,10 @@ fn read_from(request: &Request, out: &mut [u8], short: bool) -> Result<usize, HR
         out.copy_from_slice(unsafe {
             std::slice::from_raw_parts(request.source.cast(), out.len())
         });
+        return Ok(out.len());
+    }
+    if let Some(disk) = attempt.disk {
+        out.copy_from_slice(disk.get(..out.len()).ok_or(END_OF_FILE)?);
         return Ok(out.len());
     }
     let Some(req_end) = request.offset.checked_add(out.len() as u64) else {
@@ -2059,7 +2147,7 @@ fn read_from(request: &Request, out: &mut [u8], short: bool) -> Result<usize, HR
                     done,
                     "dstorage: a read of the file failed"
                 );
-                file.tell(FileFault::Unreadable);
+                attempt.fault.set(Some(FileFault::Unreadable));
                 return Err(from_win32(&error));
             }
         }
@@ -2110,10 +2198,10 @@ fn into_target(
 }
 
 /// Reads a file's bytes straight into their destination: there is nothing to decode, so nothing to keep them in.
-fn read_in_place(request: &Request, size: usize) -> Result<(), HRESULT> {
+fn read_in_place(request: &Request, size: usize, attempt: &Attempt<'_>) -> Result<(), HRESULT> {
     let at = request.destination as usize;
     let _landing = pengvin_probe::tally!("streaming: a request lands");
-    match pengvin_gpu::title_fill(at as u64, size, |out| read_into(request, out)) {
+    match pengvin_gpu::title_fill(at as u64, size, |out| read_into(request, out, attempt)) {
         Some(read) => read?,
         None => return Err(unmapped(at, size)),
     }
