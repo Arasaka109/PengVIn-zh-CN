@@ -556,6 +556,7 @@ static LIVE_OUTPUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 
 pub(super) fn output_applied(w: u32, h: u32) {
     LIVE_OUTPUT.store(u64::from(w) << 32 | u64::from(h), Ordering::Release);
+    pengvin_win32::window::set_picture(w, h);
     publish_performance_settings();
 }
 

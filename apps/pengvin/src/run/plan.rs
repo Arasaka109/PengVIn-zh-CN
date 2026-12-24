@@ -327,7 +327,7 @@ pub fn offer_gpu_dumps() {
 fn gpu_dump_note() -> Option<Note> {
     let rule = pengvin_core::paths::data_home().join("udev").join(GPU_DUMP_RULE);
     let text = std::fs::read_to_string(&rule).ok()?;
-    let etc = crate::priority::host().join("etc");
+    let etc = crate::setup::tool::host().join("etc");
     if etc.join("NIXOS").exists() {
         return None;
     }

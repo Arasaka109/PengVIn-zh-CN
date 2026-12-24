@@ -794,7 +794,7 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
     }
     let sun = plan.graphics.sun;
     let preset = Graphics::preset_values(graphics.preset);
-    let mut launch = graphics.clone();
+    let mut launch = graphics.over_the_console_preset();
     launch.sharpen_enabled = graphics.sharpen_enabled.or(preset.sharpen_enabled);
     if display.title_gi_off() {
         let own = graphics

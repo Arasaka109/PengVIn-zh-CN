@@ -36,6 +36,8 @@ pub const ADVANCED: usize = SYSTEM + 0x90;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Preset {
+    /// Series S, with less than any console draws, for the graphics of a handheld's processor.
+    Handheld,
     SeriesS,
     #[default]
     SeriesX,
@@ -45,6 +47,7 @@ pub enum Preset {
 }
 
 pengvin_core::choices!(Preset {
+    Preset::Handheld => "Handheld",
     Preset::SeriesS => "Xbox Series S",
     Preset::SeriesX => "Xbox Series X",
     Preset::Ps5 => "PS5",
@@ -56,7 +59,7 @@ impl Preset {
     pub fn key(self) -> u32 {
         use crate::console_preset as key;
         match self {
-            Preset::SeriesS => key::SERIES_S,
+            Preset::Handheld | Preset::SeriesS => key::SERIES_S,
             Preset::SeriesX => key::SERIES_X,
             Preset::Ps5 => key::PS5,
             Preset::Ps5Pro => key::PS5_PRO,
@@ -281,6 +284,7 @@ macro_rules! graphics {
             pub fn preset_values(preset: Preset) -> Graphics {
                 use {Quality::{High, Low, Medium, Ultra}, Switch::{Off, On}};
                 let column = match preset {
+                    Preset::Handheld => return Self::handheld(),
                     Preset::SeriesS => 0,
                     Preset::SeriesX => 1,
                     Preset::Ps5 => 2,
@@ -297,6 +301,10 @@ macro_rules! graphics {
                     $(stringify!($key) => Some(|value| <$ty as serde::Deserialize>::deserialize(value).is_ok_and(Member::valid)),)*
                     _ => None,
                 }
+            }
+
+            fn fill(&mut self, from: &Self) {
+                $(self.$key = self.$key.or(from.$key);)*
             }
 
             pub fn validate(&self) -> Result<(), String> {
@@ -443,6 +451,49 @@ graphics! {
     coarse_shading: bool = "vrsEnabled", FW_ADVANCED, 76, 0x139, 0x6c38_502, [Off, Off, Off, Off], "Variable Rate Shading", "Shades the ground, scenery and plants in blocks of pixels, which is faster but blurs textures.";
     timecycle_quality: Quality = "timecycleQuality", FW_ADVANCED, 77, 0x13c, 0x6c38_52e, [Low, Medium, Medium, Medium], "Time of Day Quality", "Probably: detail of time-of-day lighting and sky.";
     manual_mip_bias: f32 = "manualMipBias", FW_ADVANCED, 78, 0x140, 0x6c38_565, [-1.5, 0.0, 0.0, 0.0], "Texture Mip Bias", "Negative sharpens textures but can shimmer.";
+}
+
+impl Graphics {
+    fn handheld() -> Self {
+        use Quality::{Low, Medium};
+        Self {
+            ambient_lighting_quality: Some(Low),
+            sun_shadow_quality: Some(Low),
+            hair_quality: Some(Low),
+            lighting_quality: Some(Low),
+            mirror_quality: Some(Low),
+            particle_quality: Some(Low),
+            subsurface_scatter_quality: Some(Low),
+            alpha_transmission: Some(Low),
+            decal_quality: Some(Medium),
+            deepsurface_quality: Some(Low),
+            fur_display_quality: Some(Low),
+            grass_lod: Some(0.5),
+            pom_quality: Some(Low),
+            rt_dynamic_shadows: Some(false),
+            scattering_volume_quality: Some(Low),
+            shadow_soft_shadows: Some(Low),
+            terrain_shadow_quality: Some(Low),
+            volumetrics_raymarch_quality: Some(Low),
+            water_lighting_quality: Some(Low),
+            water_reflection_res_x: Some(256),
+            water_reflection_res_y: Some(128),
+            water_reflection_ssr: Some(false),
+            water_simulation_quality: Some(Low),
+            water_surface_wave_sim_quality: Some(Low),
+            ..Self::preset_values(Preset::SeriesS)
+        }
+    }
+
+    /// These settings with every one the player left alone at its preset's value, where the title has no such preset.
+    pub fn over_the_console_preset(&self) -> Self {
+        if self.preset != Preset::Handheld {
+            return self.clone();
+        }
+        let mut out = self.clone();
+        out.fill(&Self::handheld());
+        out
+    }
 }
 
 /// The parser's member name hash: Jenkins one-at-a-time over the name as written (case kept).

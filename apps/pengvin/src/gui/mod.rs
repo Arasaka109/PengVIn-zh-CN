@@ -375,7 +375,7 @@ impl State {
     fn suggested(&self) -> Option<(Suggested, String)> {
         let card = self.gpus.get(self.gpu)?;
         let loaded = self.snapshot.as_ref()?.loaded.as_ref().ok()?;
-        let chosen = if loaded.resolved.settings.graphics.preset == Preset::SeriesS { Console::SeriesS } else { Console::SeriesX };
+        let chosen = if matches!(loaded.resolved.settings.graphics.preset, Preset::Handheld | Preset::SeriesS) { Console::SeriesS } else { Console::SeriesX };
         Some((Suggested::of(card, self.output_size(), loaded.native_dlss, Some(chosen))?, gpu_label(card, None)))
     }
 

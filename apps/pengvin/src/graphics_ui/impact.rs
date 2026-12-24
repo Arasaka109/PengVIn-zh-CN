@@ -326,8 +326,8 @@ pub fn lookup(key: &str) -> Option<Impact> {
 
         // Preset and lighting
         "graphics.preset" => (
-            en("Replaces individual graphics choices with a console's lighting and detail levels."),
-            en("Series S saves video memory, while PS5 Pro adds costly ray-traced shadows."),
+            en("Replaces individual graphics choices with a console's detail, or less on Handheld."),
+            en("Handheld is the fastest, while PS5 Pro adds costly ray-traced shadows."),
         ),
         "graphics.ambient_lighting_quality" => (
             en("Refines the shading under cars and in corners where little light reaches."),

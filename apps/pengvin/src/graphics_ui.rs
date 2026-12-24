@@ -132,8 +132,8 @@ pub struct Row {
     pub base: Option<toml::Value>,
     /// The preset the next launch loads.
     pub preset: Preset,
-    /// The preset with none set: the title's pick for `title.console`.
-    pub console_preset: Preset,
+    /// The preset with none set.
+    pub default_preset: Preset,
     /// On the preset's row: a setting's value differs from the preset's, so the list names it "Custom".
     pub custom: bool,
 }
@@ -156,7 +156,7 @@ pub fn rows(resolved: &Resolved, values: &settings::Values) -> Vec<Row> {
                     .find(|entry| entry.key == *key && entry.source == Source::File)
                     .and_then(|entry| entry.value.clone()),
                 preset: settings.graphics.preset,
-                console_preset: settings::console_preset(settings.title.console),
+                default_preset: settings::default_preset(settings.title.console, settings.driver.gpu),
                 custom: false,
                 entry,
             }
@@ -204,7 +204,7 @@ impl Row {
             return value.clone();
         }
         if !self.optional() {
-            return pengvin_core::config::shown(&self.console_preset).expect("a preset is a string");
+            return pengvin_core::config::shown(&self.default_preset).expect("a preset is a string");
         }
         find(under(self.preset), &self.entry.key)
             .value
@@ -335,7 +335,7 @@ pub fn preset_label(preset: Preset) -> String {
 }
 
 fn under(preset: Preset) -> &'static [Entry] {
-    static UNDER: [OnceLock<Vec<Entry>>; 4] = [const { OnceLock::new() }; 4];
+    static UNDER: [OnceLock<Vec<Entry>>; 5] = [const { OnceLock::new() }; 5];
     UNDER[preset as usize].get_or_init(|| entries_of(&Graphics::preset_values(preset)))
 }
 

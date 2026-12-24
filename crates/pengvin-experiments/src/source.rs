@@ -27,6 +27,7 @@ const INPUTS: &[&str] = &[
     "mods",
     "patches",
     "rust-toolchain.toml",
+    "udev",
 ];
 
 pub struct Base {

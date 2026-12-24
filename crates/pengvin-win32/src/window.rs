@@ -290,6 +290,12 @@ pub fn set_fullscreen(fullscreen: bool) {
     });
 }
 
+pub fn set_picture(width: u32, height: u32) {
+    if let Ok(DisplayServer::Wayland(d)) = display() {
+        d.set_picture(width, height);
+    }
+}
+
 pub fn client_size() -> Option<(u32, u32)> {
     match display().ok()? {
         DisplayServer::Wayland(d) => d.client_size(),

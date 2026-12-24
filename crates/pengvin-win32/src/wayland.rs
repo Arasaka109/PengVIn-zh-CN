@@ -255,6 +255,7 @@ enum PendingOp {
     CursorHint(i32, i32),
     SetPointerConfined(bool),
     SetFullscreen(bool),
+    SetPicture((u32, u32)),
     RequestClose,
 }
 
@@ -309,6 +310,7 @@ struct WindowState {
     configured: bool,
     asked_size: (u32, u32),
     fixed_output: Option<(u32, u32)>,
+    picture: Option<(u32, u32)>,
     compositor_size: Option<(u32, u32)>,
     fullscreen: bool,
     has_viewport: bool,
@@ -351,6 +353,7 @@ impl WindowState {
             configured: false,
             asked_size: (0, 0),
             fixed_output: None,
+            picture: None,
             compositor_size: None,
             fullscreen: false,
             has_viewport: false,
@@ -515,7 +518,15 @@ impl WindowState {
         } else {
             configured
         };
-        let (w, h) = bound;
+        let (w, h) = self
+            .picture
+            .filter(|&picture| {
+                scaled_ok
+                    && picture.0 <= bound.0
+                    && picture.1 <= bound.1
+                    && fit_within(picture, configured) == configured
+            })
+            .unwrap_or(bound);
         self.client_width = w;
         self.client_height = h;
         let scaled = scaled_ok && (w, h) != configured;
@@ -560,8 +571,17 @@ impl WindowState {
         (scale > 120).then(|| (logical(self.client_width), logical(self.client_height)))
     }
 
+    fn on_picture(&mut self, picture: (u32, u32)) -> bool {
+        self.picture = Some(picture);
+        self.refit()
+    }
+
     fn on_surface_enter(&mut self, id: usize) -> bool {
         self.entered = Some(id);
+        self.refit()
+    }
+
+    fn refit(&mut self) -> bool {
         let Some(logical) = self.logical.filter(|_| self.fullscreen && self.configured) else {
             return false;
         };
@@ -1214,6 +1234,24 @@ impl Inner {
         );
     }
 
+    /// # Safety
+    /// On the event thread (or the standalone map), with the viewport live.
+    unsafe fn apply_picture(&self, size: (u32, u32)) {
+        let changed = {
+            let mut state = self.state();
+            state
+                .on_picture(size)
+                .then(|| ((state.client_width, state.client_height), state.take_destination_change()))
+        };
+        if let Some(((w, h), destination)) = changed {
+            if let Some(destination) = destination {
+                // SAFETY: the caller's.
+                unsafe { self.set_destination(destination) };
+            }
+            self.store_client_size(w, h);
+        }
+    }
+
     unsafe fn apply_fullscreen(&self, fullscreen: bool) {
         self.state().fullscreen = fullscreen;
         let toplevel = self.proxies().xdg_toplevel;
@@ -1305,6 +1343,7 @@ impl Inner {
                 PendingOp::CursorHint(x, y) => self.apply_cursor_hint(x, y),
                 PendingOp::SetPointerConfined(confined) => self.apply_pointer_confine(confined),
                 PendingOp::SetFullscreen(fullscreen) => self.apply_fullscreen(fullscreen),
+                PendingOp::SetPicture(size) => self.apply_picture(size),
                 PendingOp::RequestClose => self.state().on_toplevel_close(),
             }
         }
@@ -2230,7 +2269,9 @@ impl Display {
                 state.fullscreen = fullscreen;
                 state.has_viewport = !proxies.viewport.is_null();
                 if state.has_viewport {
-                    state.fixed_output = crate::settings::settings().fixed_output;
+                    let settings = crate::settings::settings();
+                    state.fixed_output = settings.fixed_output;
+                    state.picture = settings.output;
                 }
                 state.set_initial_size(width, height);
                 self.inner
@@ -2354,6 +2395,10 @@ impl Display {
 
     pub fn set_pointer_locked(&self, locked: bool) {
         self.submit(PendingOp::SetPointerLocked(locked));
+    }
+
+    pub fn set_picture(&self, width: u32, height: u32) {
+        self.submit(PendingOp::SetPicture((width, height)));
     }
 
     pub fn set_fullscreen(&self, fullscreen: bool) {

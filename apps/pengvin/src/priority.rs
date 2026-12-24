@@ -64,10 +64,6 @@ fn known(host: &Path) -> bool {
     launcher().is_some_and(|launcher| known.lines().any(|known| Path::new(known) == launcher))
 }
 
-pub fn host() -> PathBuf {
-    if tool::in_container() && Path::new("/run/host/usr").is_dir() { "/run/host".into() } else { "/".into() }
-}
-
 fn installed(host: &Path) -> Option<u32> {
     let output = Command::new(host.join(INSTALLED)).arg("version").stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
     let said = String::from_utf8(output.stdout).ok()?;
@@ -85,7 +81,7 @@ fn other() -> Option<String> {
 }
 
 pub fn status() -> Status {
-    let host = host();
+    let host = tool::host();
     let ready = Path::new("/sys/kernel/sched_ext").is_dir()
         && Path::new("/sys/kernel/btf/vmlinux").is_file()
         && host.join("run/systemd/system").is_dir()
@@ -110,7 +106,7 @@ pub enum Asked {
 }
 
 pub fn update() {
-    let host = host();
+    let host = tool::host();
     if !listens() || !known(&host) || installed(&host).is_none_or(|installed| installed >= bundled()) {
         return;
     }
@@ -121,7 +117,7 @@ pub fn update() {
 }
 
 fn as_root(on: bool, launcher: &Path) -> std::io::Result<Output> {
-    let host = host();
+    let host = tool::host();
     let mut command = if host == Path::new("/") {
         Command::new(PKEXEC)
     } else {

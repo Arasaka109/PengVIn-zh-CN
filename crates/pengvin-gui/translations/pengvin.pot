@@ -4370,11 +4370,11 @@ msgid "Showing or hiding these controls leaves rendering speed unchanged."
 msgstr ""
 
 #: apps/pengvin/src/graphics_ui/impact.rs
-msgid "Replaces individual graphics choices with a console's lighting and detail levels."
+msgid "Replaces individual graphics choices with a console's detail, or less on Handheld."
 msgstr ""
 
 #: apps/pengvin/src/graphics_ui/impact.rs
-msgid "Series S saves video memory, while PS5 Pro adds costly ray-traced shadows."
+msgid "Handheld is the fastest, while PS5 Pro adds costly ray-traced shadows."
 msgstr ""
 
 #: apps/pengvin/src/graphics_ui/impact.rs
@@ -11003,6 +11003,10 @@ msgstr ""
 
 #: crates/pengvin-game/src/frame_rate.rs
 msgid "10 ms"
+msgstr ""
+
+#: crates/pengvin-game/src/graphics_settings.rs
+msgid "Handheld"
 msgstr ""
 
 #: crates/pengvin-game/src/graphics_settings.rs

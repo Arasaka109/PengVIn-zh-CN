@@ -2345,10 +2345,24 @@ pub struct Values {
     pub inherited: Vec<Entry>,
 }
 
-/// The graphics preset with none set: the one the title picks for `console`.
+/// The graphics preset the title picks for `console`.
 pub fn console_preset(console: Console) -> pengvin_game::graphics_settings::Preset {
     use pengvin_game::graphics_settings::Preset;
     if console == Console::SeriesS { Preset::SeriesS } else { Preset::SeriesX }
+}
+
+/// The graphics preset with none set: Handheld on a handheld's graphics, else [`console_preset`].
+pub fn default_preset(console: Console, card: Option<Card>) -> pengvin_game::graphics_settings::Preset {
+    use pengvin_game::graphics_settings::Preset;
+    let card = card.or_else(|| {
+        let gpu = Card::for_defaults(None)?;
+        Some(Card { vendor: gpu.vendor, device: gpu.device_id()? })
+    });
+    if card.is_some_and(|card| pengvin_gpu::vk::host::MenuFacts::handheld(card.vendor, card.device)) {
+        Preset::Handheld
+    } else {
+        console_preset(console)
+    }
 }
 
 impl Settings {
@@ -2367,7 +2381,7 @@ impl Settings {
 
     fn apply_defaults(&mut self, origins: &Origins, gpu: Option<Card>) {
         if matches!(origins.of("graphics.preset"), Source::Default) {
-            self.graphics.preset = console_preset(self.title.console);
+            self.graphics.preset = default_preset(self.title.console, gpu);
         }
         self.apply_gpu_defaults(origins, gpu);
         if self.graphics.rt_directional_shadows.is_none() && self.sharpens_sun_shadows() {
@@ -2456,7 +2470,7 @@ fn session_settings(s: &Settings) -> (pengvin_runtime::settings::Settings, pengv
         frame_interval: s.display.frame_interval,
         hold_watchdog: s.dev.hold_watchdog,
         separate_ui: amd_fg || ngx_fg || s.prepare_xefg(),
-        series_s_ui: s.graphics.preset == pengvin_game::graphics_settings::Preset::SeriesS,
+        series_s_ui: matches!(s.graphics.preset, pengvin_game::graphics_settings::Preset::Handheld | pengvin_game::graphics_settings::Preset::SeriesS),
         first_person: s.title.first_person,
     };
     let runtime = pengvin_runtime::settings::Settings {
@@ -2714,14 +2728,16 @@ pub(crate) fn switched(settings: &Settings, driver: &crate::run::driver::Driver,
 
 pub fn install_title(settings: &Settings, decided: &Decided, measurement: bool) {
     let s = settings.clone();
+    let output = match s.display.output {
+        Some(Output::Size(w, h)) => Some((w, h)),
+        _ => None,
+    };
     pengvin_win32::settings::install(pengvin_win32::settings::Settings {
         fullscreen: s.display.fullscreen,
         monitor: s.display.monitor.clone(),
         window_system: s.display.window_system,
-        fixed_output: match s.display.output {
-            Some(Output::Size(w, h)) if measurement => Some((w, h)),
-            _ => None,
-        },
+        fixed_output: output.filter(|_| measurement),
+        output,
     });
     rico::settings::install(rico::settings::Settings {
         keyboard_mouse: s.input.keyboard_mouse,

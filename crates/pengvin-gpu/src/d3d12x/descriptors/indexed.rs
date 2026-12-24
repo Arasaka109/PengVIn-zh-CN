@@ -257,9 +257,10 @@ fn storage_class(key: ImageViewKey, vk_format: crate::d3d12x::backend::VkFormat)
 }
 
 // The title reads GFX10 T# dimensions directly for palettes, depth reduction, water culling and
-// the haze and wind volumes. Only a gather reads a minimum LOD from word 4, and no gather takes a
-// volume, so there the word holds the depth.
-fn set_extent(words: &mut [u32; 8], [width, height, depth]: [u32; 3], base_mip: u32) {
+// the haze and wind volumes, and the levels to choose one of the depth pyramid's in hidden object
+// tests. Only a gather reads a minimum LOD from word 4, and no gather takes a volume, so there the
+// word holds the depth.
+fn set_extent(words: &mut [u32; 8], [width, height, depth]: [u32; 3], base_mip: u32, last_mip: u32) {
     let last_x = width.clamp(1, 1 << 14) - 1;
     let last_y = match words[0] & 0xF {
         SDIM_1D | SDIM_1D_ARRAY => 0,
@@ -267,7 +268,7 @@ fn set_extent(words: &mut [u32; 8], [width, height, depth]: [u32; 3], base_mip: 
     };
     words[1] |= last_x << 30;
     words[2] = (last_x >> 2) | (last_y << 14);
-    words[3] = base_mip.min(0xF) << 12;
+    words[3] = base_mip.min(0xF) << 12 | last_mip.min(0xF) << 16;
     if words[0] & 0xF == SDIM_3D {
         words[4] = depth.clamp(1, 1 << 13) - 1;
     }
@@ -282,13 +283,13 @@ fn storage_handle(
     base_mip: u32,
 ) -> [u32; 8] {
     let mut words = encode_image_handle(dim, class, true, false, slot, atomic);
-    set_extent(&mut words, extent, base_mip);
+    set_extent(&mut words, extent, base_mip, base_mip);
     words
 }
 
 fn sampled_handle(dim: u32, class: u32, slot: u32, extent: [u32; 3], key: ImageViewKey) -> [u32; 8] {
     let mut words = encode_image_handle(dim, class, false, dim == SDIM_CUBE_ARRAY, slot, 0);
-    set_extent(&mut words, extent, key.base_mip);
+    set_extent(&mut words, extent, key.base_mip, key.base_mip + key.mip_count.max(1) - 1);
     if dim != SDIM_3D {
         let min_lod = (f32::from_bits(key.min_lod) - key.base_mip as f32).max(0.0);
         words[IMG_MIN_LOD_WORD] = (min_lod.clamp(0.0, 4095.0 / 256.0) * 256.0).round() as u32;
@@ -314,7 +315,7 @@ pub(crate) fn is_image_handle(words: &[u32; 8]) -> bool {
         SDIM_1D | SDIM_1D_ARRAY => 0xFFF,
         _ => 0x0FFF_CFFF,
     };
-    if dimensions & !mask != 0 || mip & !0xF000 != 0 {
+    if dimensions & !mask != 0 || mip & !0xF_F000 != 0 {
         return false;
     }
     let slot = slots & IMG_SLOT_MASK;

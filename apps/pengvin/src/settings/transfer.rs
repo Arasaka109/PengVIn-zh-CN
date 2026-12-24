@@ -8,7 +8,7 @@ use pengvin_game::graphics_settings::{Graphics, Preset};
 use toml::Value;
 
 use super::retired::{self, Part};
-use super::{Resolved, Settings, console_preset, layout, parsed};
+use super::{Resolved, Settings, default_preset, layout, parsed};
 
 /// The key that marks a file as an export: every other key it holds is a setting.
 const MARK: &str = "settings";
@@ -93,7 +93,7 @@ pub fn import(text: &str, resolved: &Resolved) -> Result<Import, String> {
     defaults.apply_gpu_defaults(&Origins::default(), resolved.settings.driver.gpu);
     let preset = Part::get(&table, PRESET).and_then(|value| value.try_into::<Preset>().ok()).unwrap_or_else(|| {
         let console = Part::get(&table, CONSOLE).and_then(|value| value.try_into().ok());
-        console_preset(console.unwrap_or(resolved.settings.title.console))
+        default_preset(console.unwrap_or(resolved.settings.title.console), resolved.settings.driver.gpu)
     });
     defaults.graphics = Graphics { preset, ..Graphics::preset_values(preset) };
     let mut entries = Vec::new();

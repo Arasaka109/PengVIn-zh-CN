@@ -842,6 +842,11 @@ impl MenuFacts {
         vendor == Self::VENDOR_AMD && device == 0x1586
     }
 
+    pub fn handheld(vendor: u32, device: u32) -> bool {
+        vendor == Self::VENDOR_AMD
+            && matches!(device, 0x15BF | 0x15C8 | 0x1900 | 0x1901 | 0x150E | 0x1114 | 0x1681 | 0x163F | 0x1435)
+    }
+
     fn rdna(device: u32) -> Rdna {
         if (0x7550..=0x75FF).contains(&device) {
             return Rdna::Rdna4;

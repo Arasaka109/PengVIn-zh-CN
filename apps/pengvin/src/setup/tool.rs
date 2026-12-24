@@ -154,6 +154,10 @@ pub(crate) fn in_container() -> bool {
     Path::new("/run/.containerenv").exists() || Path::new("/.dockerenv").exists()
 }
 
+pub(crate) fn host() -> PathBuf {
+    if in_container() && Path::new("/run/host/usr").is_dir() { "/run/host".into() } else { "/".into() }
+}
+
 pub(crate) fn is_immutable_host(os_release: &str, ostree_booted: bool, contained: bool) -> bool {
     !contained
         && (ostree_booted || os_release_values(os_release, "ID").any(|id| matches!(id, "steamos" | "bazzite")))

@@ -4612,15 +4612,12 @@ msgid "Showing or hiding these controls leaves rendering speed unchanged."
 msgstr "Mostrar ou esconder esses controles não muda a velocidade de renderização."
 
 #: apps/pengvin/src/graphics_ui/impact.rs
-msgid ""
-"Replaces individual graphics choices with a console's lighting and detail "
-"levels."
-msgstr "Troca as escolhas gráficas individuais pelos níveis de iluminação e detalhe de um console."
+msgid "Replaces individual graphics choices with a console's detail, or less on Handheld."
+msgstr "Troca cada ajuste gráfico pelo nível de detalhe de um console, ou menos no Portátil."
 
 #: apps/pengvin/src/graphics_ui/impact.rs
-msgid ""
-"Series S saves video memory, while PS5 Pro adds costly ray-traced shadows."
-msgstr "Series S economiza memória de vídeo; PS5 Pro adiciona sombras com ray tracing, que são pesadas."
+msgid "Handheld is the fastest, while PS5 Pro adds costly ray-traced shadows."
+msgstr "Portátil é o mais rápido; PS5 Pro adiciona sombras com ray tracing, que são pesadas."
 
 #: apps/pengvin/src/graphics_ui/impact.rs
 msgid ""
@@ -11798,6 +11795,10 @@ msgstr "Inferior direito"
 #: crates/pengvin-game/src/frame_rate.rs
 msgid "10 ms"
 msgstr "10 ms"
+
+#: crates/pengvin-game/src/graphics_settings.rs
+msgid "Handheld"
+msgstr "Portátil"
 
 #: crates/pengvin-game/src/graphics_settings.rs
 msgid "Xbox Series S"
