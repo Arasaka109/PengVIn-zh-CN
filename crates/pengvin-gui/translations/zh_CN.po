@@ -684,7 +684,7 @@ msgstr "新版本"
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Nightly update available"
-msgstr "有可用的每夜版更新"
+msgstr "有可用的 Nightly 更新"
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Close"
@@ -1096,7 +1096,7 @@ msgstr "稳定版"
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Nightly"
-msgstr "每夜版"
+msgstr "Nightly"
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Update source"

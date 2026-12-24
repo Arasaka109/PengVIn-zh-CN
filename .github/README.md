@@ -4,7 +4,7 @@
 
 这是 [PengVIn](https://app.radicle.xyz/nodes/seed.radicle.garden/rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b) 的简体中文分支。启动器、安装程序和游戏内 PengVIn 设置页都已汉化。
 
-- 基准版本：PengVIn 每夜版 commit `d0a98a4987b6fb91748d7d1b46bf7c2c24b8f93f`
+- 基准版本：PengVIn Nightly，commit `d0a98a4987b6fb91748d7d1b46bf7c2c24b8f93f`
 - 许可证：与上游相同，GPL-3.0-or-later（见 `LICENSE`）
 
 ## 改了什么
@@ -25,7 +25,8 @@
 1. 打开 PengVIn 启动器，进入「设置 → 更新」。
 2. 「更新源」选 **GitHub**。
 3. 地址填 `https://github.com/Arasaka109/PengVIn-zh-CN`。
-4. 点「更新并重启」，启动器会从本仓库拉取源码，构建并安装。
+4. 「更新通道」选 **Nightly**（本仓库 `unstable` 分支）。选 **稳定版** 会装到 `main` 分支的汉化版。
+5. 点「更新并重启」，启动器会从本仓库拉取源码，构建并安装。
 
 注意：来自自定义更新源的构建没有官方签名，启动器会提示。想换回官方版本时，把更新源改回 **Radicle** 再更新一次即可。
 
