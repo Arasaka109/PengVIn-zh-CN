@@ -147,7 +147,11 @@ pub fn lookup(key: &str) -> Option<Impact> {
         ),
         "display.neural_model" => (
             en("Changes how the model fills in details such as strands of hair and cloth."),
-            en("Silver Aardwold is larger than Small FP8 and may use more video memory."),
+            en("Silver Aardwold needs more GPU time than Small FP8, and the optimized models need less."),
+        ),
+        "display.neural_layers" => (
+            en("Lower levels change fine texture slightly compared with the full model."),
+            en("Each step down saves a little GPU time."),
         ),
         "display.neural_style" => (
             en("Changes colours and contrast, most visible in skin tones and shaded areas."),

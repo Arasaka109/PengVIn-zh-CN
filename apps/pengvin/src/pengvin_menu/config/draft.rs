@@ -190,6 +190,7 @@ rows! {
     SID_UPS_QUAL = 11: upscaler_quality, set_upscaler_quality, i32, [UPSCALER_QUALITY] s => shared::quality_index(s.display.upscaler_quality);
     SID_NEURAL_RENDERING = 86: neural_rendering, set_neural_rendering, bool, [NEURAL_RENDERING] s => s.display.neural_rendering;
     SID_NEURAL_MODEL = 87: neural_model, set_neural_model, i32, [NEURAL_MODEL] s => s.display.neural_model as i32;
+    SID_NEURAL_LAYERS = 55: neural_layers, set_neural_layers, i32, [NEURAL_LAYERS] s => s.display.neural_layers as i32;
     SID_NEURAL_STYLE = 88: neural_style, set_neural_style, i32, [NEURAL_STYLE] s => s.display.neural_style as i32;
     SID_NEURAL_INTENSITY = 89: neural_intensity, set_neural_intensity, f32, [NEURAL_INTENSITY] s => s.display.neural_intensity.get();
     SID_NEURAL_LOCAL_TONE = 91: neural_local_tone, set_neural_local_tone, f32, [NEURAL_LOCAL_TONE] s => s.display.neural_local_tone.get();
@@ -392,6 +393,22 @@ fn preview_light_bar() {
     }
 }
 
+/// The model that runs for the picked one with what is installed.
+pub fn neural_model_running() -> i32 {
+    let picked = crate::settings::NeuralModel::at(neural_model());
+    pengvin_gpu::vk::dlssnr::models().map_or(picked, |models| picked.running(models)) as i32
+}
+
+pub fn neural_layers_running() -> i32 {
+    let model = crate::settings::NeuralModel::at(neural_model_running());
+    let picked = crate::settings::NeuralLayers::at(neural_layers());
+    pengvin_gpu::vk::dlssnr::models().map_or(picked, |models| picked.running(models, model)) as i32
+}
+
+pub fn neural_optimized() -> bool {
+    crate::settings::NeuralModel::at(neural_model_running()).optimized()
+}
+
 /// Only rows already deferred by the menu. A saved pick from an earlier visit is not a new edit,
 /// and putting it back to the running value does not require a restart.
 pub fn needs_restart() -> bool {
@@ -399,6 +416,12 @@ pub fn needs_restart() -> bool {
     let model = neural_model();
     if model != super::neural_model() && model != boot.display.neural_model as i32
         && neural_rendering() && !super::pinned(shared::NEURAL_MODEL)
+    {
+        return true;
+    }
+    let layers = neural_layers();
+    if layers != super::neural_layers() && layers != boot.display.neural_layers as i32
+        && neural_rendering() && neural_optimized() && !super::pinned(shared::NEURAL_LAYERS)
     {
         return true;
     }

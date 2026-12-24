@@ -82,6 +82,8 @@ bindings! { s;
         draft::set_neural_rendering, s.display.neural_rendering;
     SID_NEURAL_MODEL, shared::NEURAL_MODEL, crate::settings::NeuralModel::at(super::neural_model()) =>
         draft::set_neural_model, s.display.neural_model as i32;
+    SID_NEURAL_LAYERS, shared::NEURAL_LAYERS, crate::settings::NeuralLayers::at(super::neural_layers()) =>
+        draft::set_neural_layers, s.display.neural_layers as i32;
     SID_NEURAL_STYLE, shared::NEURAL_STYLE, crate::settings::NeuralStyle::at(super::neural_style()) =>
         draft::set_neural_style, s.display.neural_style as i32;
     SID_NEURAL_INTENSITY, shared::NEURAL_INTENSITY, super::neural_intensity() =>

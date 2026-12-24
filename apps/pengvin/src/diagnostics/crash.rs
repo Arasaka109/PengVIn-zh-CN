@@ -769,7 +769,11 @@ impl Collector {
             .and_then(|thread| {
                 let frames = traced(&modules, thread)?.frames;
                 let title = title::Title::of(pid, &modules, &regions, &frames)?;
-                Some(title.notes(host.mod_archives()))
+                let reached = event
+                    .as_ref()
+                    .filter(|event| event.operation != external::Operation::None)
+                    .map(|event| event.address);
+                Some(title.notes(host.mod_archives(), reached))
             })
             .unwrap_or_default();
         if let Lead::Event(index, event) = lead {

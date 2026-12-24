@@ -214,11 +214,12 @@ pub(super) fn neural_rendering_issue(loaded: &Loaded, supported: bool) -> Option
 }
 
 fn entries(resolved: &Resolved, mut entries: Vec<Entry>, connectors: &[pengvin_linux::drm::ConnectorInfo]) -> Vec<Entry> {
-    use crate::settings::FrameGeneration;
+    use crate::settings::{FrameGeneration, NeuralLayers, NeuralModel};
     let display = &resolved.settings.display;
     let fsr_path = resolved.settings.paths.fsr4();
     let neural = pengvin_gpu::vk::dlssnr::inspect(&resolved.settings.paths.dlssnr());
     let adjustable = display.neural_rendering && neural.as_ref().is_some_and(|install| install.adjustable);
+    let neural_model = neural.as_ref().map(|install| display.neural_model.running(install.models));
     let fsr_gen = display.frame_generation == FrameGeneration::Fsr;
     let mfg = fsr_gen && display.frame_generation_frames.get() >= 3;
     let fsr_motion_on = display.fsr_motion_available()
@@ -227,7 +228,8 @@ fn entries(resolved: &Resolved, mut entries: Vec<Entry>, connectors: &[pengvin_l
     entries.retain(|entry| match entry.key.as_str() {
         key if layout::find(key).is_some_and(|(row, _)| row.ui == layout::Ui::Hidden) => false,
         shared::NEURAL_RENDERING => true,
-        shared::NEURAL_MODEL => display.neural_rendering && neural.as_ref().is_some_and(|install| install.selectable),
+        shared::NEURAL_MODEL => display.neural_rendering && neural_model.is_some() && NeuralModel::ALL.iter().filter(|model| neural.as_ref().is_some_and(|install| model.installed(install.models))).count() > 1,
+        shared::NEURAL_LAYERS => adjustable && neural_model.is_some_and(NeuralModel::optimized),
         shared::NEURAL_STYLE_GRADE => adjustable && display.neural_style != settings::NeuralStyle::Standard,
         shared::NEURAL_GRADE_ACCELERATION => adjustable && display.neural_style != settings::NeuralStyle::Standard && display.neural_style_grade,
         shared::NEURAL_SKIN_LINKED => adjustable && display.neural_automatic_mask,
@@ -291,6 +293,21 @@ fn entries(resolved: &Resolved, mut entries: Vec<Entry>, connectors: &[pengvin_l
             }
             shared::NEURAL_RENDERING if neural.as_ref().is_some_and(|install| !install.adjustable) => {
                 entry.help = en("Update DLSSNR-AMD in Graphics Components to unlock tuning.");
+            }
+            shared::NEURAL_MODEL if let Some(install) = &neural => {
+                if let Shape::Choice { options, .. } = &mut entry.shape {
+                    options.retain(|option| option.value.clone().try_into::<NeuralModel>().is_ok_and(|model| model.installed(install.models)));
+                }
+                entry.value = neural_model.map(|model| Choice::new(&model, "").value);
+                if !install.complete {
+                    entry.help = en("Update DLSSNR-AMD in Graphics Components to unlock the optimized models.");
+                }
+            }
+            shared::NEURAL_LAYERS if let (Some(install), Some(model)) = (&neural, neural_model) => {
+                if let Shape::Choice { options, .. } = &mut entry.shape {
+                    options.retain(|option| option.value.clone().try_into::<NeuralLayers>().is_ok_and(|level| level.offered(install.models, model)));
+                }
+                entry.value = Some(Choice::new(&display.neural_layers.running(install.models, model), "").value);
             }
             shared::NEURAL_INTENSITY | shared::NEURAL_LOCAL_TONE | shared::NEURAL_LOCAL_STRUCTURE
             | shared::NEURAL_SKIN_STRUCTURE | shared::NEURAL_HISTORY_STRENGTH

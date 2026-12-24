@@ -692,6 +692,7 @@ pub struct VkPhysicalDeviceShaderMixedFloatDotProductFeaturesVALVE {
     pub shaderMixedFloatDotProductFloat8AccFloat32: VkBool32,
 }
 
+pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_BINARY_FEATURES_KHR: VkStructureType = 1_000_483_000;
 pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT8_FEATURES_EXT: VkStructureType = 1_000_567_000;
 pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_UNIFIED_IMAGE_LAYOUTS_FEATURES_KHR: VkStructureType =
     1_000_527_000;

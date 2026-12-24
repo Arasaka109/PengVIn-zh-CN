@@ -275,6 +275,9 @@ pengvin_core::section! {
         #[title = "Model"]
         #[help = "Changes the neural rendering model on the next launch."]
         pub neural_model: NeuralModel = NeuralModel::Small,
+        #[title = "Model quality"]
+        #[help = "Lower is faster and stays close to the full model."]
+        pub neural_layers: NeuralLayers = NeuralLayers::Quality,
         #[title = "Style"]
         #[help = "Changes the colour and contrast of the picture."]
         pub neural_style: NeuralStyle = NeuralStyle::Standard,
@@ -529,7 +532,58 @@ menu_choice! {
     #[derive(Deserialize)]
     NeuralModel("display.neural_model", rows) {
         Small: "small_fp8" => "Small FP8",
+        SmallOptimized: "small_fp8_optimized" => "Small FP8 Optimized",
         Silver: "silver_aardwold" => "Silver Aardwold",
+        SilverOptimized: "silver_aardwold_optimized" => "Silver Aardwold Optimized",
+    }
+}
+
+impl NeuralModel {
+    pub fn optimized(self) -> bool {
+        pengvin_gpu::vk::dlssnr::Model::from(self).optimized()
+    }
+
+    pub fn installed(self, models: pengvin_gpu::vk::dlssnr::Models) -> bool {
+        models.has(self.into())
+    }
+
+    /// What runs for this choice with `models` installed.
+    pub fn running(self, models: pengvin_gpu::vk::dlssnr::Models) -> Self {
+        let running = models.closest(self.into());
+        Self::ALL.iter().copied().find(|&model| Some(model.into()) == running).unwrap_or(self)
+    }
+}
+
+impl From<NeuralModel> for pengvin_gpu::vk::dlssnr::Model {
+    fn from(model: NeuralModel) -> Self {
+        match model {
+            NeuralModel::Small => Self::Small,
+            NeuralModel::SmallOptimized => Self::SmallOptimized,
+            NeuralModel::Silver => Self::Silver,
+            NeuralModel::SilverOptimized => Self::SilverOptimized,
+        }
+    }
+}
+
+menu_choice! {
+    /// In the order of `nr::RuntimeConfig::layers`.
+    #[derive(Deserialize)]
+    NeuralLayers("display.neural_layers", rows) {
+        Quality: "quality" => "Quality",
+        Balanced: "balanced" => "Balanced",
+        Performance: "performance" => "Performance",
+        UltraPerformance: "ultra_performance" => "Ultra Performance",
+    }
+}
+
+impl NeuralLayers {
+    pub fn offered(self, models: pengvin_gpu::vk::dlssnr::Models, model: NeuralModel) -> bool {
+        models.offers(model.into(), self as i32)
+    }
+
+    /// What runs for this choice on `model`.
+    pub fn running(self, models: pengvin_gpu::vk::dlssnr::Models, model: NeuralModel) -> Self {
+        Self::at(models.closest_level(model.into(), self as i32))
     }
 }
 
@@ -2624,7 +2678,8 @@ pub fn install_title(settings: &Settings, decided: &Decided, measurement: bool) 
     pengvin_gpu::vk::dlssnr::configure(
         s.paths.dlssnr(),
         s.display.neural_rendering,
-        s.display.neural_model == NeuralModel::Silver,
+        s.display.neural_model.into(),
+        s.display.neural_layers as i32,
         s.display.neural_controls(),
     );
     pengvin_hle::settings::install(pengvin_hle::settings::Settings {

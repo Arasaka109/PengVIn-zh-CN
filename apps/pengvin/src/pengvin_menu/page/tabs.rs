@@ -5,7 +5,7 @@ use crate::pengvin_menu::config::draft::{Control, controls::*, ids};
 use crate::pengvin_menu::gameplay_fov::{self, Cam};
 use pengvin_game::resolution::Upscaler;
 use crate::pengvin_menu::{shared, ultrawide};
-use crate::settings::{AntiAliasing, AspectRatio, FrameGeneration, RayTracing, SmallObjects, TextureDetail};
+use crate::settings::{AntiAliasing, AspectRatio, FrameGeneration, NeuralLayers, NeuralModel, RayTracing, SmallObjects, TextureDetail};
 use crate::tree_lod;
 use pengvin_core::hud::{Corner, Level};
 use pengvin_game::pad_effects::{LightBarColor, LightBarLevel};
@@ -87,6 +87,8 @@ pub(super) enum Map {
     Degrees,
     Upscalers,
     Generations,
+    NeuralModels,
+    NeuralLayers,
 }
 
 pub(super) enum Then {
@@ -128,8 +130,10 @@ static PLACED: &[Setting] = &[
         .locked(|| (upscaler() == Upscaler::Off as i32).then_some(H_DIS_UPS_OFF)).noted(quality_note),
     toggle(SID_NEURAL_RENDERING, (0x5056_0397, c"DLSSNR-AMD"), (0x5056_0398, c"Refines fine detail at the cost of GPU time."))
         .when(|| draft::neural_rendering() || gpu_caps::neural_gpu()).locked(neural_rendering_lock).then(Then::Rebuild),
-    list(SID_NEURAL_MODEL, (0x5056_0901, c"Model"), (0x5056_0902, c"Changes the neural rendering model on the next launch."), crate::settings::NeuralModel::MENU)
-        .when(|| draft::neural_rendering() && gpu_caps::neural_gpu() && pengvin_gpu::vk::dlssnr::selectable()).locked(neural_controls_lock),
+    choice(SID_NEURAL_MODEL.showing(draft::neural_model_running), (0x5056_0901, c"Model"), (0x5056_0902, c"Changes the neural rendering model on the next launch."), Last::Open(|| neural_models().len() as i32 - 1), Label::Each(neural_model_label))
+        .mapped(Map::NeuralModels).when(|| draft::neural_rendering() && gpu_caps::neural_gpu() && neural_models().len() > 1).locked(neural_controls_lock).then(Then::Dependents),
+    choice(SID_NEURAL_LAYERS.showing(draft::neural_layers_running), (0x5056_091d, c"Model quality"), (0x5056_091e, c"Lower is faster and stays close to the full model. Applies on the next launch."), Last::Live(|| neural_levels().len() as i32 - 1), Label::Each(neural_level_label))
+        .mapped(Map::NeuralLayers).when(neural_controls).locked(neural_layers_lock),
     list(SID_NEURAL_STYLE, (0x5056_0903, c"Style"), (0x5056_0904, c"Changes the colour and contrast of the picture."), crate::settings::NeuralStyle::MENU)
         .when(neural_controls).locked(neural_controls_lock).then(Then::Rebuild),
     toggle(SID_NEURAL_STYLE_GRADE, (0x5056_0917, c"Style grading"), (0x5056_0918, c"Applies the selected style's colour grade."))
@@ -493,6 +497,8 @@ impl Map {
             Map::Degrees => gameplay_fov::index_of_degrees(value.max(0) as u32),
             Map::Upscalers => upscaler_compact_idx(value),
             Map::Generations => fg_backend_compact_idx(value),
+            Map::NeuralModels => neural_models().iter().position(|&model| model as i32 == value).unwrap_or(0) as i32,
+            Map::NeuralLayers => neural_levels().iter().position(|&level| level as i32 == value).unwrap_or(0) as i32,
         }
     }
 
@@ -502,6 +508,8 @@ impl Map {
             Map::Degrees => gameplay_fov::degrees_of_index(row) as i32,
             Map::Upscalers => compact_choices().upscalers.get(row as usize).copied().unwrap_or(Upscaler::Off) as i32,
             Map::Generations => compact_choices().fg_backends.get(row as usize).copied().unwrap_or(0),
+            Map::NeuralModels => neural_models().get(row as usize).copied().unwrap_or(NeuralModel::Small) as i32,
+            Map::NeuralLayers => neural_levels().get(row as usize).copied().unwrap_or(NeuralLayers::Quality) as i32,
         }
     }
 }
@@ -811,6 +819,29 @@ fn choose_output(row: i32) {
     }
 }
 
+/// The installed models.
+fn neural_models() -> Vec<NeuralModel> {
+    let models = pengvin_gpu::vk::dlssnr::models();
+    NeuralModel::ALL.into_iter().filter(|model| models.is_some_and(|models| model.installed(models))).collect()
+}
+
+/// The levels that differ for the picked model.
+fn neural_levels() -> Vec<NeuralLayers> {
+    let model = NeuralModel::at(draft::neural_model_running());
+    let models = pengvin_gpu::vk::dlssnr::models();
+    NeuralLayers::ALL.into_iter()
+        .filter(|&level| level == NeuralLayers::Quality || models.is_some_and(|models| level.offered(models, model)))
+        .collect()
+}
+
+fn neural_model_label(at: usize) -> Option<&'static [u8]> {
+    neural_models().get(at).and_then(|&model| NeuralModel::MENU.get(model as usize).copied())
+}
+
+fn neural_level_label(at: usize) -> Option<&'static [u8]> {
+    neural_levels().get(at).and_then(|&level| NeuralLayers::MENU.get(level as usize).copied())
+}
+
 fn neural_controls() -> bool {
     draft::neural_rendering() && gpu_caps::neural_gpu() && pengvin_gpu::vk::dlssnr::adjustable()
 }
@@ -828,6 +859,13 @@ fn neural_controls_lock() -> Option<u32> {
     gpu_caps::neural_issue().map(|issue| match issue {
         NeuralIssue::Gpu => H_DIS_NR_GPU,
         NeuralIssue::Model => H_DIS_NR_SETUP,
+    })
+}
+
+fn neural_layers_lock() -> Option<u32> {
+    neural_controls_lock().or_else(|| {
+        let update = !pengvin_gpu::vk::dlssnr::complete();
+        (!draft::neural_optimized()).then_some(if update { H_DIS_NR_UPDATE } else { H_DIS_NR_ORIGINAL })
     })
 }
 

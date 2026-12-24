@@ -43,6 +43,7 @@ keys! {
     UPSCALER_QUALITY = "display.upscaler_quality";
     NEURAL_RENDERING = "display.neural_rendering";
     NEURAL_MODEL = "display.neural_model";
+    NEURAL_LAYERS = "display.neural_layers";
     NEURAL_STYLE = "display.neural_style";
     NEURAL_INTENSITY = "display.neural_intensity";
     NEURAL_LOCAL_TONE = "display.neural_local_tone";

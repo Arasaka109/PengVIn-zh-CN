@@ -12,7 +12,7 @@ use pengvin_gpu::vk::dlssnr;
 use pengvin_gpu::settings::FrameStart;
 use pengvin_gpu::external::dlss::{Active, Preset, Reconstruction};
 use pengvin_probe::Mutex;
-use crate::settings::{AntiAliasing, AspectRatio, FrameGeneration, NeuralHistory, NeuralModel, NeuralStrength, NeuralStyle, RayTracing, SmallObjects, TextureDetail};
+use crate::settings::{AntiAliasing, AspectRatio, FrameGeneration, NeuralHistory, NeuralLayers, NeuralModel, NeuralStrength, NeuralStyle, RayTracing, SmallObjects, TextureDetail};
 use pengvin_game::{haptics, pad_effects};
 use crate::tree_lod;
 pub use crate::tree_lod::scale as tree_lod_distance;
@@ -145,6 +145,7 @@ static RAY_TRACED: [AtomicBool; 3] = [AtomicBool::new(true), AtomicBool::new(tru
 /// The Small Objects row: an index into `SmallObjects::ALL`.
 static SMALL_OBJECTS_ROW: AtomicI32 = AtomicI32::new(0);
 static NEURAL_MODEL: AtomicI32 = AtomicI32::new(0);
+static NEURAL_LAYERS: AtomicI32 = AtomicI32::new(0);
 static HDR_MODE: AtomicI32 = AtomicI32::new(0);
 
 static VERBOSE_LOGGING: AtomicBool = AtomicBool::new(false);
@@ -285,6 +286,7 @@ pub(super) fn seed() {
         FG_BACKEND.store(display.frame_generation as i32, Ordering::SeqCst);
         FG_MODE.store(of.frame_gen_mode(), Ordering::SeqCst);
         NEURAL_MODEL.store(of.neural_model(), Ordering::SeqCst);
+        NEURAL_LAYERS.store(of.neural_layers(), Ordering::SeqCst);
         HDR_MODE.store(of.hdr_mode(), Ordering::SeqCst);
         FRAME_START.store(display.frame_start as i32, Ordering::SeqCst);
         crate::vignette::set(of.vignette());
@@ -1001,6 +1003,9 @@ live! {
     NEURAL_MODEL: neural_model, set_neural_model,
         i32, NEURAL_MODEL.load(Ordering::Relaxed), |v| NeuralModel::ALL.get(v as usize).copied(),
         |v| NEURAL_MODEL.store(v as i32, Ordering::SeqCst);
+    NEURAL_LAYERS: neural_layers, set_neural_layers,
+        i32, NEURAL_LAYERS.load(Ordering::Relaxed), |v| NeuralLayers::ALL.get(v as usize).copied(),
+        |v| NEURAL_LAYERS.store(v as i32, Ordering::SeqCst);
     NEURAL_STYLE: neural_style, set_neural_style,
         i32, dlssnr::controls().style as i32, |v| NeuralStyle::ALL.get(v as usize).copied(),
         |v| dlssnr::edit_controls(|c| c.style = v as u32);

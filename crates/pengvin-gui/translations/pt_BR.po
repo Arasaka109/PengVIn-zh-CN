@@ -4132,8 +4132,16 @@ msgid ""
 msgstr "Muda como o modelo preenche detalhes como fios de cabelo e tecido."
 
 #: apps/pengvin/src/graphics_ui/impact.rs
-msgid "Silver Aardwold is larger than Small FP8 and may use more video memory."
-msgstr "Silver Aardwold é maior que Small FP8 e pode usar mais memória de vídeo."
+msgid "Silver Aardwold needs more GPU time than Small FP8, and the optimized models need less."
+msgstr "Silver Aardwold exige mais da GPU que Small FP8, e os modelos otimizados exigem menos."
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Lower levels change fine texture slightly compared with the full model."
+msgstr "Níveis mais baixos mudam um pouco a textura fina em relação ao modelo completo."
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Each step down saves a little GPU time."
+msgstr "Cada nível abaixo economiza um pouco de tempo da GPU."
 
 #: apps/pengvin/src/graphics_ui/impact.rs
 msgid ""
@@ -8192,6 +8200,10 @@ msgid "Update DLSSNR-AMD in Graphics Components to unlock tuning."
 msgstr "Atualize o DLSSNR-AMD em Componentes gráficos para liberar os ajustes."
 
 #: apps/pengvin/src/gui/view.rs
+msgid "Update DLSSNR-AMD in Graphics Components to unlock the optimized models."
+msgstr "Atualize o DLSSNR-AMD em Componentes gráficos para liberar os modelos otimizados."
+
+#: apps/pengvin/src/gui/view.rs
 msgid "Level default is 90% in Ultra, 100% otherwise."
 msgstr "O padrão do nível é 90% no Ultra e 100% nos demais."
 
@@ -9579,6 +9591,14 @@ msgid "Changes the neural rendering model on the next launch."
 msgstr "Troca o modelo de renderização neural no próximo início."
 
 #: apps/pengvin/src/settings.rs
+msgid "Model quality"
+msgstr "Qualidade do modelo"
+
+#: apps/pengvin/src/settings.rs
+msgid "Lower is faster and stays close to the full model."
+msgstr "Mais baixa é mais rápida e fica perto do modelo completo."
+
+#: apps/pengvin/src/settings.rs
 msgid "Style"
 msgstr "Estilo"
 
@@ -10119,8 +10139,16 @@ msgid "Small FP8"
 msgstr "Small FP8"
 
 #: apps/pengvin/src/settings.rs
+msgid "Small FP8 Optimized"
+msgstr "Small FP8 otimizado"
+
+#: apps/pengvin/src/settings.rs
 msgid "Silver Aardwold"
 msgstr "Silver Aardwold"
+
+#: apps/pengvin/src/settings.rs
+msgid "Silver Aardwold Optimized"
+msgstr "Silver Aardwold otimizado"
 
 #: apps/pengvin/src/settings.rs
 msgid "Standard"
@@ -11322,6 +11350,10 @@ msgstr "Baixando o DLSSNR-AMD…"
 #: apps/pengvin/src/setup/dlssnr.rs
 msgid "Extracting the DLSSNR-AMD model…"
 msgstr "Extraindo o modelo do DLSSNR-AMD…"
+
+#: apps/pengvin/src/setup/dlssnr.rs
+msgid "Preparing the optimized DLSSNR-AMD models…"
+msgstr "Preparando os modelos otimizados do DLSSNR-AMD…"
 
 #: apps/pengvin/src/setup/dlssnr.rs
 msgid "Building the DLSSNR-AMD Vulkan adapter…"

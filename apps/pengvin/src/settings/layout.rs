@@ -126,6 +126,7 @@ rows! {
         "Neural rendering": [
             "display.neural_rendering" Both Live,
             "display.neural_model" Both NextLaunch,
+            "display.neural_layers" Both NextLaunch,
             "display.neural_style" Both Live,
             "display.neural_style_grade" Both Live,
             "display.neural_grade_acceleration" Both Live,

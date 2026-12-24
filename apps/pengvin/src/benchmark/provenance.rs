@@ -585,6 +585,7 @@ fn setting_rule(key: &str) -> Option<Rule> {
         "display.gamma" | "display.fov_third_person_foot" | "display.fov_third_person_vehicle"
         | "display.fov_first_person_foot" | "display.fov_first_person_vehicle" => Rule::OptionalNumber,
         crate::settings::NeuralModel::KEY => Rule::Choice(crate::settings::NeuralModel::NAMES),
+        crate::settings::NeuralLayers::KEY => Rule::Choice(crate::settings::NeuralLayers::NAMES),
         crate::settings::NeuralStyle::KEY => Rule::Choice(crate::settings::NeuralStyle::NAMES),
         crate::settings::AspectRatio::KEY => Rule::Choice(crate::settings::AspectRatio::NAMES),
         crate::settings::AntiAliasing::KEY => Rule::Choice(crate::settings::AntiAliasing::NAMES),

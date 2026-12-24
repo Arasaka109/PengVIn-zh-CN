@@ -121,6 +121,7 @@ pub struct VkExtensions {
     /// FP8 matrices the driver lowers to FP16: enough for frame generation, too slow for everything else.
     pub fp8_emulated: bool,
     pub dlssnr: bool,
+    pub pipeline_binary: bool,
     pub fsr_int8_matrix: bool,
     pub dlss_dot2: bool,
     pub dlss_basic: bool,
@@ -1075,6 +1076,8 @@ impl VkContext {
         query!(q_workgroup, vk::PhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR::default(), neural);
         query!(q_robustness, vk::PhysicalDevicePipelineRobustnessFeaturesEXT::default(),
             neural && (robustness || api_version >= VK_API_VERSION_1_4));
+        query!(q_binary, VkExtensionFeatures::new(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_BINARY_FEATURES_KHR),
+            neural && super::dlssnr::needs_pipeline_binary() && avail_dev_exts.contains_key("VK_KHR_pipeline_binary"));
         // Enabling float8 for the presenter must not change the upscaler's network selection.
         let float8 = has_matrix && avail_dev_exts.contains_key("VK_EXT_shader_float8");
         let fp8_exts = float8 && crate::upscaler::fp8_wanted();
@@ -1508,6 +1511,11 @@ impl VkContext {
                     enabled_dev_exts.push(c"VK_EXT_pipeline_robustness".as_ptr());
                 }
                 chain_en!(q_robustness);
+            }
+            if q_binary.enabled != 0 && exts.maintenance5 {
+                enabled_dev_exts.push(c"VK_KHR_pipeline_binary".as_ptr());
+                exts.pipeline_binary = true;
+                chain_en!(q_binary);
             }
             exts.dlssnr = true;
         }

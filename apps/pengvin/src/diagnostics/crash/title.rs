@@ -12,6 +12,12 @@ use crate::run::plan::GAME_EXE;
 
 const TIMESTAMP: u32 = 1_794_606_036;
 const RSI: usize = 6;
+const NAMES: [&str; 16] = [
+    "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13",
+    "r14", "r15",
+];
+const FIELD_WITHIN: u64 = 1 << 16;
+const NOTE_BYTES: usize = 160;
 
 const FREE_REFUSED: u64 = 0x3bf4;
 
@@ -71,9 +77,12 @@ impl<'a> Title<'a> {
         })
     }
 
-    pub fn notes(&self, mod_archives: bool) -> Vec<String> {
+    pub fn notes(&self, mod_archives: bool, reached: Option<u64>) -> Vec<String> {
         let mut notes = self.freed();
         notes.extend(self.updated());
+        if notes.is_empty() {
+            notes.extend(self.held(reached));
+        }
         notes.extend(self.script(mod_archives));
         notes
     }
@@ -163,6 +172,42 @@ impl<'a> Title<'a> {
         let at = frame.gpr[RSI];
         let mut notes = vec![format!("Refused to free {}", self.pointer(at))];
         notes.extend(super::nearby_mapping(self.regions, at, Operation::Read));
+        notes
+    }
+
+    fn held(&self, reached: Option<u64>) -> Vec<String> {
+        let Some(frame) = self
+            .frames
+            .first()
+            .filter(|frame| self.offset(frame.rip).is_some())
+        else {
+            return Vec::new();
+        };
+        let registers = || NAMES.iter().zip(frame.gpr).enumerate();
+        let through = reached.and_then(|at| {
+            let (_, (name, value)) = registers()
+                .filter(|(_, (_, value))| at.wrapping_sub(*value) < FIELD_WITHIN)
+                .min_by_key(|(_, (_, value))| at.wrapping_sub(*value))?;
+            let field = at.wrapping_sub(value);
+            Some(format!("Reached {name}+{field:x}, {name} {}", self.pointer(value)))
+        });
+        let mut notes: Vec<String> = through.into_iter().collect();
+        let mut line = String::new();
+        for (index, (name, value)) in registers() {
+            let known = SPACE.contains(&(value as usize)) || self.offset(value).is_some();
+            if index == RSP || !known {
+                continue;
+            }
+            let part = format!("{name} {}", self.pointer(value));
+            if !line.is_empty() && line.len() + part.len() > NOTE_BYTES {
+                notes.push(std::mem::take(&mut line));
+            }
+            if !line.is_empty() {
+                line.push_str("; ");
+            }
+            line.push_str(&part);
+        }
+        notes.extend((!line.is_empty()).then_some(line));
         notes
     }
 

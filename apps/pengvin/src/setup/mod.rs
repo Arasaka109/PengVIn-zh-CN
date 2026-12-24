@@ -532,7 +532,7 @@ pub struct Status {
 fn neural(settings: &Settings) -> State {
     match pengvin_gpu::vk::dlssnr::inspect(&settings.paths.dlssnr()) {
         None => State::Unused,
-        Some(install) if !install.adjustable => State::Stale,
+        Some(install) if !install.adjustable || !install.complete => State::Stale,
         Some(_) => State::Current,
     }
 }
