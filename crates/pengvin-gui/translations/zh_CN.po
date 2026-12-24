@@ -1332,11 +1332,11 @@ msgstr "帧回放"
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Record Rush hour"
-msgstr "录制「高峰时段」"
+msgstr "录制基准测试"
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Start Rush hour"
-msgstr "开始「高峰时段」"
+msgstr "开始基准测试"
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "10 frames per scene"
@@ -2544,7 +2544,7 @@ msgstr "对比当前设置 · 150 秒"
 
 #: crates/pengvin-gui/ui/optimizer.slint
 msgid "Verify in Rush hour · 150 s"
-msgstr "在高峰时段中验证 · 150 秒"
+msgstr "用基准测试验证 · 150 秒"
 
 #: crates/pengvin-gui/ui/optimizer.slint
 msgid "Max tests"
@@ -4983,6 +4983,978 @@ msgid "Unreadable report"
 msgstr "无法读取的报告"
 
 #: apps/pengvin/src/gui/bindings.rs
+msgid "Attack"
+msgstr "攻击"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Change camera"
+msgstr "切换视角"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Cinematic cam"
+msgstr "电影镜头"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Cinematic cam change shot"
+msgstr "电影镜头切换画面"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Cinematic cam hold"
+msgstr "按住电影镜头"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Context a"
+msgstr "情境操作 A"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Context action alt"
+msgstr "情境操作（备用）"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Context b"
+msgstr "情境操作 B"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Context lt"
+msgstr "情境操作 LT"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Context rt"
+msgstr "情境操作 RT"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Context secondary"
+msgstr "次要情境操作"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Context x"
+msgstr "情境操作 X"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Context y"
+msgstr "情境操作 Y"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Cover"
+msgstr "掩护"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Cover aim"
+msgstr "掩护瞄准"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Crouch"
+msgstr "蹲下"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Cursor accept"
+msgstr "光标确认"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Cursor scroll down"
+msgstr "光标向下滚动"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Cursor scroll up"
+msgstr "光标向上滚动"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Dive"
+msgstr "潜水"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Dive ascend"
+msgstr "潜水上浮"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Document scroll down only"
+msgstr "文档向下滚动"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Document scroll up only"
+msgstr "文档向上滚动"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Drop"
+msgstr "丢下"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Drop ammo"
+msgstr "丢弃弹药"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Drop weapon"
+msgstr "丢弃武器"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Emote greet"
+msgstr "表情：打招呼"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Emote taunt"
+msgstr "表情：挑衅"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Enter vehicle"
+msgstr "上车"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Exit vehicle"
+msgstr "下车"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Feed interact"
+msgstr "动态互动"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Feed interact hold"
+msgstr "按住动态互动"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Focus cam"
+msgstr "聚焦镜头"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Focus cam hold"
+msgstr "按住聚焦镜头"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Game menu accept"
+msgstr "游戏菜单确认"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Game menu cancel"
+msgstr "游戏菜单取消"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Game menu down"
+msgstr "游戏菜单向下"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Game menu extra option"
+msgstr "游戏菜单额外选项"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Game menu ls"
+msgstr "游戏菜单左摇杆"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Game menu option"
+msgstr "游戏菜单选项"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Game menu rs"
+msgstr "游戏菜单右摇杆"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Game menu scroll backward"
+msgstr "游戏菜单向后滚动"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Game menu scroll forward"
+msgstr "游戏菜单向前滚动"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Game menu tab left"
+msgstr "游戏菜单左切页"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Game menu tab left alt"
+msgstr "游戏菜单左切页（备用）"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Game menu tab left secondary"
+msgstr "游戏菜单左切页（次要）"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Game menu tab right"
+msgstr "游戏菜单右切页"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Game menu tab right alt"
+msgstr "游戏菜单右切页（备用）"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Game menu tab right secondary"
+msgstr "游戏菜单右切页（次要）"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Game menu up"
+msgstr "游戏菜单向上"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Interact lockon a"
+msgstr "锁定互动 A"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Interact lockon neg"
+msgstr "锁定互动：负面"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Interact lockon pos"
+msgstr "锁定互动：正面"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Interact lockon rob"
+msgstr "锁定互动：抢劫"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Interact lockon study binoculars"
+msgstr "锁定互动：用望远镜观察"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Interact lockon target info"
+msgstr "锁定互动：目标信息"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Interact lockon toggle"
+msgstr "锁定互动切换"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Interact lockon track animal"
+msgstr "锁定互动：追踪动物"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Interact lockon y"
+msgstr "锁定互动 Y"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Interact neg"
+msgstr "互动：负面"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Interact option1"
+msgstr "互动选项 1"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Interact pos"
+msgstr "互动：正面"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Item inspect zoom"
+msgstr "物品查看缩放"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Jump"
+msgstr "跳跃"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Look behind"
+msgstr "向后看"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Loot"
+msgstr "搜刮"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Loot2"
+msgstr "搜刮 2"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Loot3"
+msgstr "搜刮 3"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Map"
+msgstr "地图"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Map menu accept"
+msgstr "地图菜单确认"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Map menu cancel"
+msgstr "地图菜单取消"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Map menu extra option"
+msgstr "地图菜单额外选项"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Map menu ls"
+msgstr "地图菜单左摇杆"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Map menu option"
+msgstr "地图菜单选项"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Map menu right"
+msgstr "地图菜单向右"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Map menu rs"
+msgstr "地图菜单右摇杆"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Map poi"
+msgstr "地图标记点"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Melee attack"
+msgstr "近战攻击"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Melee attack heavy"
+msgstr "近战重击"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Melee attack light"
+msgstr "近战轻击"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Melee block"
+msgstr "近战格挡"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Melee counter"
+msgstr "近战反击"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Melee grapple"
+msgstr "近战擒抱"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Melee grapple attack"
+msgstr "擒抱攻击"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Melee grapple attack heavy"
+msgstr "擒抱重击"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Melee grapple attack light"
+msgstr "擒抱轻击"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Melee grapple release"
+msgstr "松开擒抱"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Menu accept"
+msgstr "菜单确认"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Menu cancel"
+msgstr "菜单取消"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Menu down"
+msgstr "菜单向下"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Menu lb"
+msgstr "菜单 LB"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Menu ls"
+msgstr "菜单左摇杆"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Menu pause alternate"
+msgstr "暂停菜单（备用）"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Menu photo mode"
+msgstr "菜单照相模式"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Menu rb"
+msgstr "菜单 RB"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Menu rdown"
+msgstr "菜单右下键"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Menu rright"
+msgstr "菜单右右键"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Menu rs"
+msgstr "菜单右摇杆"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Menu social club secondary"
+msgstr "菜单 Social Club（次要）"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Menu up"
+msgstr "菜单向上"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Menu x"
+msgstr "菜单 X"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Menu y"
+msgstr "菜单 Y"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Minigame action"
+msgstr "小游戏操作"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Minigame fishing hook"
+msgstr "小游戏钓鱼提竿"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Minigame quit"
+msgstr "退出小游戏"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Minigame right action"
+msgstr "小游戏右侧操作"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Move back"
+msgstr "向后移动"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Move forward"
+msgstr "向前移动"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Move left"
+msgstr "向左移动"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Move right"
+msgstr "向右移动"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Multiplayer info"
+msgstr "多人游戏信息"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Next weapon"
+msgstr "下一把武器"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Open emote wheel"
+msgstr "打开表情轮盘"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Open photo mode"
+msgstr "打开照相模式"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Open wheel menu"
+msgstr "打开轮盘菜单"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Pad circle"
+msgstr "手柄 ○ 键"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Pad cross"
+msgstr "手柄 × 键"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Pad dpad down"
+msgstr "手柄方向键下"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Pad dpad left"
+msgstr "手柄方向键左"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Pad dpad right"
+msgstr "手柄方向键右"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Pad dpad up"
+msgstr "手柄方向键上"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Pad l1"
+msgstr "手柄 L1"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Pad l2"
+msgstr "手柄 L2"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Pad l3"
+msgstr "手柄 L3"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Pad options"
+msgstr "手柄 OPTIONS 键"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Pad r1"
+msgstr "手柄 R1"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Pad r2"
+msgstr "手柄 R2"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Pad r3"
+msgstr "手柄 R3"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Pad square"
+msgstr "手柄 □ 键"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Pad triangle"
+msgstr "手柄 △ 键"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Pad view"
+msgstr "手柄视图键"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Parachute attack"
+msgstr "跳伞攻击"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Parachute deploy"
+msgstr "打开降落伞"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Parachute toggle holster"
+msgstr "跳伞时收起/拿出武器"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Partial press"
+msgstr "轻按"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Phone"
+msgstr "手机"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Photo mode"
+msgstr "照相模式"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Pickup"
+msgstr "拾取"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Pickup carriable"
+msgstr "拾取可携带物"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Pickup carriable2"
+msgstr "拾取可携带物 2"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Player menu"
+msgstr "玩家菜单"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Prev weapon"
+msgstr "上一把武器"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Prompt page next"
+msgstr "提示下一页"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Quick equip item"
+msgstr "快速装备物品"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Quick use item"
+msgstr "快速使用物品"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Quick use item alt"
+msgstr "快速使用物品（备用）"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Quit"
+msgstr "退出"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Radial menu slot nav next"
+msgstr "轮盘菜单下一格"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Radial menu slot nav prev"
+msgstr "轮盘菜单上一格"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Release"
+msgstr "松开"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Reveal hud"
+msgstr "显示 HUD"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Script lb"
+msgstr "脚本 LB"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Script rdown"
+msgstr "脚本右下键"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Script rright"
+msgstr "脚本右右键"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Script rt"
+msgstr "脚本 RT"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Select next weapon"
+msgstr "选择下一把武器"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Select next wheel"
+msgstr "选择下一个轮盘"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Select prev weapon"
+msgstr "选择上一把武器"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Select radar mode"
+msgstr "切换雷达模式"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Shop bounty"
+msgstr "商店悬赏"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Shop buy"
+msgstr "商店购买"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Shop change currency"
+msgstr "商店切换货币"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Shop sell"
+msgstr "商店出售"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Shop special"
+msgstr "商店特殊选项"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Skip cutscene"
+msgstr "跳过过场动画"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Skip sequence"
+msgstr "跳过片段"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Sniper zoom in only"
+msgstr "狙击镜放大"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Sniper zoom in secondary"
+msgstr "狙击镜放大（次要）"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Sniper zoom out only"
+msgstr "狙击镜缩小"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Sniper zoom out secondary"
+msgstr "狙击镜缩小（次要）"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Special ability"
+msgstr "特殊能力"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Special ability action"
+msgstr "特殊能力操作"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Special ability exit"
+msgstr "退出特殊能力"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Sprint"
+msgstr "冲刺"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Switch camera"
+msgstr "切换镜头"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Switch character"
+msgstr "切换角色"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Switch firing mode"
+msgstr "切换射击模式"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Switch shoulder"
+msgstr "切换肩膀视角"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Talk"
+msgstr "交谈"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Toggle holster"
+msgstr "收起/拿出武器"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Toggle weapon scope"
+msgstr "切换武器瞄准镜"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Vehicle attack"
+msgstr "载具攻击"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Vehicle boat attack"
+msgstr "船只攻击"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Vehicle car aim"
+msgstr "汽车瞄准"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Vehicle car attack"
+msgstr "汽车攻击"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Vehicle car boost"
+msgstr "汽车加速"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Vehicle duck"
+msgstr "载具内低头"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Vehicle fly attack"
+msgstr "飞行器攻击"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Vehicle fly pitch down only"
+msgstr "飞行器俯冲"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Vehicle fly pitch up only"
+msgstr "飞行器拉升"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Vehicle fly select next weapon"
+msgstr "飞行器下一把武器"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Vehicle fly select prev weapon"
+msgstr "飞行器上一把武器"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Vehicle fly vertical flight mode"
+msgstr "飞行器垂直飞行模式"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Vehicle fly yaw left"
+msgstr "飞行器向左偏航"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Vehicle fly yaw right"
+msgstr "飞行器向右偏航"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Vehicle grappling hook"
+msgstr "载具抓钩"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Vehicle handbrake"
+msgstr "手刹"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Vehicle handbrake alt"
+msgstr "手刹（备用）"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Vehicle headlight"
+msgstr "车灯"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Vehicle horn"
+msgstr "喇叭"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Vehicle indicator left"
+msgstr "左转向灯"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Vehicle indicator right"
+msgstr "右转向灯"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Vehicle jump"
+msgstr "载具跳跃"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Vehicle melee"
+msgstr "载具近战"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Vehicle next radio"
+msgstr "下一个电台"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Vehicle next radio track"
+msgstr "电台下一首"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Vehicle passenger aim"
+msgstr "乘客瞄准"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Vehicle passenger attack"
+msgstr "乘客攻击"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Vehicle plane attack"
+msgstr "飞机攻击"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Vehicle plane pitch down only"
+msgstr "飞机俯冲"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Vehicle plane pitch up only"
+msgstr "飞机拉升"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Vehicle plane yaw left"
+msgstr "飞机向左偏航"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Vehicle plane yaw right"
+msgstr "飞机向右偏航"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Vehicle prev radio"
+msgstr "上一个电台"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Vehicle prev radio track"
+msgstr "电台上一首"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Vehicle pushbike jump"
+msgstr "自行车跳跃"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Vehicle pushbike sprint"
+msgstr "自行车冲刺"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Vehicle pushbike sprint alt"
+msgstr "自行车冲刺（备用）"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Vehicle radio wheel"
+msgstr "电台轮盘"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Vehicle reload"
+msgstr "载具装弹"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Vehicle roof"
+msgstr "车顶开合"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Vehicle select next weapon"
+msgstr "载具下一把武器"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Vehicle select prev weapon"
+msgstr "载具上一把武器"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Vehicle shuffle"
+msgstr "换座位"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Vehicle toggle holster"
+msgstr "载具内收起/拿出武器"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Vehicle accelerate"
+msgstr "加速"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Move lr"
+msgstr "左右移动"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Prompt context lt"
+msgstr "提示 LT"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Rico aiming"
+msgstr "瞄准中"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Rico legend open"
+msgstr "图例已打开"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Rico nitrous"
+msgstr "氮气"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Rico radio wheel open"
+msgstr "电台轮盘已打开"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Rico weapon wheel open"
+msgstr "武器轮盘已打开"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Rico in vehicle"
+msgstr "在载具中"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Rico passenger"
+msgstr "作为乘客"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Rico menu scroll"
+msgstr "菜单滚动"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Rico esc prompt"
+msgstr "Esc 提示"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "Start benchmark"
+msgstr "开始基准测试"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "if"
+msgstr "当"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "unless"
+msgstr "除非"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "exclusive"
+msgstr "独占"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "prompt"
+msgstr "提示"
+
+#: apps/pengvin/src/gui/bindings.rs
+msgid "shown"
+msgstr "显示"
+
+#: apps/pengvin/src/gui/bindings.rs
 msgid "No such key binding."
 msgstr "没有这个按键绑定。"
 
@@ -6188,7 +7160,7 @@ msgstr "未收到版本发布信息。"
 
 #: apps/pengvin/src/gui/mod.rs
 msgid "Recording Rush hour…"
-msgstr "正在录制高峰时段…"
+msgstr "正在录制基准测试…"
 
 #: apps/pengvin/src/gui/mod.rs
 msgid "Benchmark running"
@@ -6672,7 +7644,7 @@ msgstr "建议"
 
 #: apps/pengvin/src/gui/optimizer/mod.rs
 msgid "Rush hour"
-msgstr "高峰时段"
+msgstr "基准测试"
 
 #: apps/pengvin/src/gui/optimizer/mod.rs
 msgid "Full · current"
@@ -6696,7 +7668,7 @@ msgstr "预计 {fps} 渲染 FPS  ·  内部 {width} × {height}  ·  {quality}�
 
 #: apps/pengvin/src/gui/optimizer/mod.rs
 msgid "Keep your current settings for better results in Rush hour."
-msgstr "保留当前设置，在高峰时段中效果更好。"
+msgstr "保留当前设置，基准测试结果更好。"
 
 #: apps/pengvin/src/gui/optimizer/mod.rs
 msgid "Your profile caps play at {fps} FPS outside tests."
@@ -6772,11 +7744,11 @@ msgstr "缺少渲染 FPS。"
 
 #: apps/pengvin/src/gui/optimizer/testing.rs
 msgid "Current settings in Rush hour"
-msgstr "高峰时段中的当前设置"
+msgstr "基准测试中的当前设置"
 
 #: apps/pengvin/src/gui/optimizer/testing.rs
 msgid "Verifying with Rush hour"
-msgstr "正在用高峰时段验证"
+msgstr "正在用基准测试验证"
 
 #: apps/pengvin/src/gui/optimizer/testing.rs
 msgid "Current settings · {pass} of {limit}"
@@ -8601,6 +9573,26 @@ msgstr "进程内存"
 #: apps/pengvin/src/mod_builds.rs
 msgid "To build these mods, pick another Mods folder in Settings: this one belongs to your installed PengVIn."
 msgstr "要构建这些模组，请在设置中选择其他模组文件夹：当前文件夹属于已安装的 PengVIn。"
+
+#: apps/pengvin/src/pengvin_menu/shared.rs
+msgid "Not recommended: Wayland mailbox already prevents tearing, and without VRR ({hz} Hz fixed), VSync locks lower frame rates to a fraction of {hz} Hz."
+msgstr "不建议开启：Wayland mailbox 已能防止画面撕裂；且未检测到可变刷新率（固定 {hz} Hz），开启后较低帧率会被锁定为 {hz} Hz 的整数分之一。"
+
+#: apps/pengvin/src/pengvin_menu/shared.rs
+msgid "Not recommended: Wayland mailbox already prevents tearing, and without VRR, VSync locks lower frame rates to a fraction of the refresh rate."
+msgstr "不建议开启：Wayland mailbox 已能防止画面撕裂；且未检测到可变刷新率，开启后较低帧率会被锁定为刷新率的整数分之一。"
+
+#: apps/pengvin/src/pengvin_menu/shared.rs
+msgid "Not recommended: Wayland mailbox already prevents tearing without VSync's overhead."
+msgstr "不建议开启：Wayland mailbox 已能防止画面撕裂，且没有垂直同步的额外开销。"
+
+#: apps/pengvin/src/pengvin_menu/shared.rs
+msgid "Not recommended: no VRR detected ({hz} Hz fixed), so VSync locks lower frame rates to a fraction of {hz} Hz."
+msgstr "不建议开启：未检测到可变刷新率（固定 {hz} Hz），开启后较低帧率会被锁定为 {hz} Hz 的整数分之一。"
+
+#: apps/pengvin/src/pengvin_menu/shared.rs
+msgid "Not recommended: no VRR detected, so VSync locks lower frame rates to a fraction of the refresh rate."
+msgstr "不建议开启：未检测到可变刷新率，开启后较低帧率会被锁定为刷新率的整数分之一。"
 
 #: apps/pengvin/src/settings/experiments.rs
 msgid "Groups compatible shadows on NVIDIA (On only) or discrete RDNA 2–4 cards (patched RADV), plus opaque materials on RX 7000."

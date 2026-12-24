@@ -542,27 +542,34 @@ impl VsyncAdvice {
         }
     }
 
-    pub fn description(self) -> String {
+    /// The advice in English, with `{hz}` where the refresh rate goes, and that rate.
+    pub fn template(self) -> (&'static str, Option<u32>) {
+        use pengvin_core::config::en;
         match self {
-            Self::WaylandMailboxAndFixedRefresh(Some(hz)) => format!(
-                "Not recommended: Wayland mailbox already prevents tearing, and without VRR ({hz} Hz fixed), VSync locks lower frame rates to a fraction of {hz} Hz."
+            Self::WaylandMailboxAndFixedRefresh(Some(hz)) => (
+                en("Not recommended: Wayland mailbox already prevents tearing, and without VRR ({hz} Hz fixed), VSync locks lower frame rates to a fraction of {hz} Hz."),
+                Some(hz),
             ),
-            Self::WaylandMailboxAndFixedRefresh(None) => {
-                "Not recommended: Wayland mailbox already prevents tearing, and without VRR, VSync locks lower frame rates to a fraction of the refresh rate."
-                    .to_owned()
-            }
-            Self::WaylandMailbox => {
-                "Not recommended: Wayland mailbox already prevents tearing without VSync's overhead."
-                    .to_owned()
-            }
-            Self::FixedRefresh(Some(hz)) => format!(
-                "Not recommended: no VRR detected ({hz} Hz fixed), so VSync locks lower frame rates to a fraction of {hz} Hz."
+            Self::WaylandMailboxAndFixedRefresh(None) => (
+                en("Not recommended: Wayland mailbox already prevents tearing, and without VRR, VSync locks lower frame rates to a fraction of the refresh rate."),
+                None,
             ),
-            Self::FixedRefresh(None) => {
-                "Not recommended: no VRR detected, so VSync locks lower frame rates to a fraction of the refresh rate."
-                    .to_owned()
-            }
+            Self::WaylandMailbox => (en("Not recommended: Wayland mailbox already prevents tearing without VSync's overhead."), None),
+            Self::FixedRefresh(Some(hz)) => (
+                en("Not recommended: no VRR detected ({hz} Hz fixed), so VSync locks lower frame rates to a fraction of {hz} Hz."),
+                Some(hz),
+            ),
+            Self::FixedRefresh(None) => (
+                en("Not recommended: no VRR detected, so VSync locks lower frame rates to a fraction of the refresh rate."),
+                None,
+            ),
         }
+    }
+
+    /// The advice with `text` in place of its English, the refresh rate filled in.
+    pub fn worded(self, say: impl Fn(&str) -> String) -> String {
+        let (text, hz) = self.template();
+        say(text).replace("{hz}", &hz.map(|hz| hz.to_string()).unwrap_or_default())
     }
 }
 
