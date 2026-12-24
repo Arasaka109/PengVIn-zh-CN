@@ -69,6 +69,8 @@ pengvin_core::switch!(QUEUED_MOVES = "dev.gpu.queued_moves", Nvk, Live,
 pengvin_core::switch!(HELD_MOVES = "dev.gpu.held_moves", Nvk, Live,
     "Holds the title's lists back until the card has finished, once a busy card has refused to move its memory. Off, memory that fell into RAM stays there while frames are slow.");
 
+pengvin_core::switch!(WRITTEN_ON_CARD = "dev.gpu.written_on_card", Nvk, Launch,
+    "Keeps the buffers that shaders write on the card when it runs out of room, and textures leave instead.");
 pengvin_core::switch!(STREAMED_COPIES = "dev.gpu.streamed_copies", Nvk, Launch,
     "Streamed models stay in RAM for the title, and the card reads its own copy of them. Off, the title reads them from the card.", suspect);
 pengvin_core::switch!(JOINED_BINDS = "dev.gpu.joined_binds", Nvk, Live,
@@ -1116,9 +1118,8 @@ pub fn up() -> bool {
     get().is_some()
 }
 
-/// Only cards of 10 GiB and more: a kept page can push out textures in use, which smaller cards were not tested with.
 pub fn keeps_written_buffers() -> bool {
-    initialized().is_some_and(|um| um.ctx.host().keeps_written_buffers && um.ctx.local_vram_mib() >= 10 << 10)
+    initialized().is_some_and(|um| um.ctx.host().keeps_written_buffers) && WRITTEN_ON_CARD.on()
 }
 
 fn probe_view(name: binds::Name, offset: u64, cpu: usize, mark: u64) -> Option<bool> {
