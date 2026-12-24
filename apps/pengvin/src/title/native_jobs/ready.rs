@@ -3,8 +3,8 @@ mod crew;
 mod worker;
 
 pub(super) use worker::{
-    Origin, adopt, due, home_rests, identify, level, objects, origin, pressing, resting,
-    resting_at_home,
+    Origin, adopt, batch, due, home_rests, identify, level, objects, origin, pressing, resting,
+    resting_at_home, runs,
 };
 
 use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
