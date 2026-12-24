@@ -291,11 +291,6 @@ impl<T, D> Handles<T, D> {
     fn shard(&self, handle: u64) -> &Mutex<ShardSlots<T, D>> {
         &self.shards[handle_shard_of(handle)].lock
     }
-
-    #[cfg(test)]
-    fn any_locked(&self) -> bool {
-        self.shards.iter().any(|s| s.lock.try_lock().is_err())
-    }
 }
 
 struct Premises {

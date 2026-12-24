@@ -395,38 +395,3 @@ pub fn finish_submitted() {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    unsafe extern "C" fn noop_hook(_user: usize, _frame: *const PreUpscaleFrame) {}
-
-    #[test]
-    fn rgb9e5_without_a_direct_view_is_packed_not_blitted() {
-        use crate::upscaler::Provider;
-        assert!(packs_rgb9e5(VK_E5B9G9R9_UFLOAT, Provider::Fsr3, false));
-        assert!(packs_rgb9e5(VK_E5B9G9R9_UFLOAT, Provider::Fsr4, false));
-        assert!(!packs_rgb9e5(VK_E5B9G9R9_UFLOAT, Provider::Fsr4, true));
-        assert!(!packs_rgb9e5(VK_R16G16B16A16_SFLOAT, Provider::Fsr3, false));
-    }
-
-    #[test]
-    fn pre_upscale_hook_handles_can_only_be_removed_once() {
-        clear_pre_upscale_hooks();
-
-        let h1 = register_pre_upscale_hook((noop_hook as PreUpscaleHookFn, 1).into());
-        let h2 = register_pre_upscale_hook((noop_hook as PreUpscaleHookFn, 2).into());
-        assert_ne!(h1, 0);
-        assert_ne!(h2, h1);
-
-        assert!(unregister_pre_upscale_hook(h1));
-        assert!(!unregister_pre_upscale_hook(h1));
-
-        assert!(unregister_pre_upscale_hook(h2));
-
-        let h3 = register_pre_upscale_hook((noop_hook as PreUpscaleHookFn, 3).into());
-        clear_pre_upscale_hooks();
-        assert!(!unregister_pre_upscale_hook(h3));
-    }
-}

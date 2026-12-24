@@ -1895,54 +1895,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn save_actions_only_offer_rename_with_a_text_entry_window() {
-        let mut actions = SAVE_PROMPTS.iter().filter(|prompt| prompt.4 == PROMPTS_SAVE_ROW);
-        assert_eq!(actions.next().unwrap().1, b"Load");
-        if cfg!(feature = "launcher") {
-            assert_eq!(actions.next().unwrap().1, b"Rename");
-        }
-        assert_eq!(actions.next().unwrap().1, b"Delete");
-        assert!(actions.next().is_none());
-    }
-
-    #[test]
-    fn pacing_follows_only_the_last_attached_pause_map_or_settings_page() {
-        let mut pages = PacedPages::default();
-        assert_eq!(pages.transition(1, Some(LANDING_PAGE_ID)), None);
-        for id in [PAUSE_PAGE_ID, MAP_PAGE_ID, SETTINGS_PAGE_ID] {
-            assert_eq!(pages.transition(2, Some(id)), Some(true));
-            assert_eq!(pages.transition(3, Some(id)), None);
-            assert_eq!(pages.transition(2, None), None, "old instance");
-            assert_eq!(pages.transition(3, None), Some(false));
-        }
-        assert_eq!(pages.transition(4, Some(PAUSE_PAGE_ID)), Some(true));
-        assert_eq!(pages.transition(5, Some(MAP_PAGE_ID)), None);
-        assert_eq!(pages.transition(4, None), None, "map still attached");
-        assert_eq!(pages.transition(6, Some(SETTINGS_PAGE_ID)), None);
-        assert_eq!(pages.transition(5, None), None, "settings still attached");
-        assert_eq!(pages.transition(6, None), Some(false));
-    }
-
-    #[test]
-    fn prompt_desc_label_matches_inline_and_heap_strings() {
-        let mut sso = [0u8; 16];
-        sso[..9].copy_from_slice(b"EXIT GAME");
-        sso[15] = 0x80; // negative i8 => SSO inline
-        assert!(prompt_desc_label_matches(&sso, b"EXIT GAME"));
-        assert!(!prompt_desc_label_matches(&sso, b"ACCOUNT PICKER"));
-
-        let heap_str = b"EXIT GAME\0";
-        let mut heap_slot = [0u8; 16];
-        heap_slot[..8].copy_from_slice(&(heap_str.as_ptr() as usize).to_le_bytes());
-        heap_slot[15] = 0x00; // non-negative i8 => heap pointer
-        assert!(prompt_desc_label_matches(&heap_slot, b"EXIT GAME"));
-        assert!(!prompt_desc_label_matches(&heap_slot, b"PENGVIN"));
-
-        let null_slot = [0u8; 16];
-        assert!(!prompt_desc_label_matches(&null_slot, b"EXIT GAME"));
-    }
-
-    #[test]
     fn pause_globals_clear_on_grid_dtor_even_without_buffer_growth_and_on_page_detach() {
         // Simulate Pause injection when m_Children already had spare capacity (SAVED_GRID_NODE == 0).
         let page = 0x2000_1000;

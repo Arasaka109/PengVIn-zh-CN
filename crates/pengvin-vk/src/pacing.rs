@@ -766,11 +766,6 @@ impl Policy {
         };
         asked.clamp(1, MAX_FRAMES_ON_CARD)
     }
-
-    #[cfg(test)]
-    fn set_live_latency(&self, frames: u32) {
-        self.live_latency.store(frames, std::sync::atomic::Ordering::Relaxed);
-    }
 }
 
 /// What holds the title's frame beginnings for the choice `start`: Anti-Lag 2 only on a card that offers it

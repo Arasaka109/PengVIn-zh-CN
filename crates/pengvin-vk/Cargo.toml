@@ -32,10 +32,7 @@ zlib-rs.workspace = true
 jobserver = "0.1.35"
 
 [dev-dependencies]
-libdeflater.workspace = true
 libc.workspace = true
-pengvin-pe.workspace = true
-tempfile.workspace = true
 
 [features]
 diagnostics = ["frame-work", "pengvin-linux/diagnostics"]

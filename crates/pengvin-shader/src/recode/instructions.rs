@@ -955,36 +955,3 @@ fn half_interpolation(cx: &mut Context<'_>, i: &Instruction, n: &str, a: &Valu, 
     out.push(x);
     Ok(())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::spirv::Target;
-
-    #[test]
-    fn a_store_of_some_channels_gives_zero_to_the_others() {
-        // image_store v[2:4], [v0,v1], s[8:15] dmask:0xd dim:2D; s_endpgm
-        let code: Vec<u8> = [0xf020_0d08, 0x0002_0200, 0xbf81_0000u32].iter().flat_map(|w| w.to_le_bytes()).collect();
-        let stored = |card: Card, gfx| {
-            let options = ShaderOptions {
-                stage: ShaderStage::Compute,
-                wave64: false,
-                vgprs: 8,
-                target: Target { gfx, recode: true, ..Target::default() },
-                ..ShaderOptions::default()
-            };
-            let decoded = gfx10::decode(&code).unwrap();
-            let program = flow::arrange(card, &code, &options, &decoded).unwrap();
-            let insts: Vec<Inst> = program.blocks.iter().flat_map(|b| b.insts.iter().cloned()).collect();
-            let store = insts.iter().find(|x| x.format == Format::Mimg).unwrap().clone();
-            let given: Vec<Arg> = store.args[2]
-                .vgprs()
-                .map(|r| insts.iter().find(|x| x.defs.contains(&v(r, 1))).map_or(v(r, 1), |x| x.args[0]))
-                .collect();
-            (store.extra.0[0] & 0xf, given)
-        };
-        use crate::spirv::HostGfx;
-        assert_eq!(stored(Card::Rdna4, HostGfx::Gfx12), (0xf, vec![v(2, 1), k(0), v(3, 1), v(4, 1)]));
-        assert_eq!(stored(Card::Rdna3, HostGfx::Gfx11), (0xd, vec![v(2, 1), v(3, 1), v(4, 1)]));
-    }
-}

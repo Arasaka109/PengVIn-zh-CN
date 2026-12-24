@@ -4038,6 +4038,14 @@ msgid "Can improve FPS when the GPU limits performance."
 msgstr ""
 
 #: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Shortens the wait of frames that are late and leaves the others alone."
+msgstr ""
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Off uses the earlier frame pacing."
+msgstr ""
+
+#: apps/pengvin/src/graphics_ui/impact.rs
 msgid "Spaces each extra FSR frame more evenly between the two rendered frames."
 msgstr ""
 
@@ -8154,6 +8162,10 @@ msgid "Disk error reading {file}"
 msgstr ""
 
 #: apps/pengvin/src/gui/view.rs
+msgid "vm.max_map_count is too low"
+msgstr ""
+
+#: apps/pengvin/src/gui/view.rs
 msgid "Exited normally"
 msgstr ""
 
@@ -8606,7 +8618,7 @@ msgid "Slot2 demand"
 msgstr ""
 
 #: apps/pengvin/src/settings/experiments.rs
-msgid "Caches up to this many MiB of released textures in VRAM to avoid reloading them. 0 disables the cache."
+msgid "Limits the released textures kept in free VRAM to this many MiB. Empty sizes it automatically and 0 turns it off."
 msgstr ""
 
 #: apps/pengvin/src/settings/experiments.rs
@@ -9103,6 +9115,14 @@ msgstr ""
 
 #: apps/pengvin/src/settings.rs
 msgid "Can raise the frame rate when the graphics card is the limit."
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
+msgid "Late-frame catch-up"
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
+msgid "Shows late generated frames sooner, which can make motion less even."
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
@@ -9995,6 +10015,14 @@ msgstr ""
 
 #: apps/pengvin/src/settings.rs
 msgid "Logs each pause menu row as it is built and changed."
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
+msgid "Which cuts are live: all, none, names split by commas, or cycle:FRAMES. Empty leaves out those that have not run in the title yet."
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
+msgid "Cuts"
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
@@ -11182,7 +11210,7 @@ msgid "Variable Rate Shading"
 msgstr ""
 
 #: crates/pengvin-game/src/graphics_settings.rs
-msgid "PengVIn currently shades every pixel."
+msgid "Shades selected areas at lower pixel rates to reduce GPU load."
 msgstr ""
 
 #: crates/pengvin-game/src/graphics_settings.rs

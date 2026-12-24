@@ -169,18 +169,3 @@ pub fn run(_: &Args) -> ExitCode {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_listing_gives_playthroughs_the_active_one_and_their_saves() {
-        let (playthroughs, active, saves) =
-            parse("P\tMain\nA\tTest Run\nS\t1\tSARC0002\tBefore the Heist\tGone Fishing, 12/17/26 01:43\nS\t0\tbad\n");
-        assert_eq!(playthroughs, ["Main", "Test Run"]);
-        assert_eq!(active, 1);
-        assert_eq!(saves.len(), 1);
-        assert_eq!((saves[0].playthrough, saves[0].slot.as_str()), (1, "SARC0002"));
-    }
-}

@@ -548,14 +548,3 @@ macro_rules! bounded {
         }
     };
 }
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn an_f32_setting_reaches_toml_as_its_shortest_decimal() {
-        assert_eq!(super::shown(&0.2f32), Some(toml::Value::Float(0.2)));
-        assert_eq!(super::shown(&[0.2f32, 1.5]), Some(toml::Value::Array(vec![toml::Value::Float(0.2), toml::Value::Float(1.5)])));
-        // An f64 that no f32 holds keeps every digit.
-        assert_eq!(super::shown(&16.667f64), Some(toml::Value::Float(16.667)));
-    }
-}

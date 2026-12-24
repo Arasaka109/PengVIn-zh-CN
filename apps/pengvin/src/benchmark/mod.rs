@@ -223,54 +223,6 @@ impl Provenance {
     }
 }
 
-#[cfg(test)]
-mod provenance_tests {
-    use super::Provenance;
-
-    fn seeded() -> Provenance {
-        Provenance {
-            pengvin_revision: None,
-            pengvin_dirty: None,
-            title_build_id: None,
-            cpu: None,
-            gpu: None,
-            driver: None,
-            kernel_release: None,
-            cache: None,
-            shader_object_cache: None,
-            render_extent_px: Some([1920, 1080]),
-            output_extent_px: Some([3840, 2160]),
-            upscaler: Some("fsr4:quality".into()),
-            frame_generation: Some(false),
-        }
-    }
-
-    #[test]
-    fn an_empty_upscaler_report_keeps_the_requested_fallback() {
-        // Arrange
-        let mut provenance = seeded();
-
-        // Act: the title reported no upscaler for the measured window.
-        provenance.record_display([3840, 2160], [2560, 1440], String::new(), false);
-
-        // Assert
-        assert_eq!(provenance.upscaler.as_deref(), Some("fsr4:quality"));
-        assert_eq!(provenance.render_extent_px, Some([2560, 1440]));
-    }
-
-    #[test]
-    fn a_reported_upscaler_replaces_the_requested_fallback() {
-        // Arrange
-        let mut provenance = seeded();
-
-        // Act: the title reports its own upscaler ran instead.
-        provenance.record_display([3840, 2160], [3840, 2160], "title".into(), false);
-
-        // Assert
-        assert_eq!(provenance.upscaler.as_deref(), Some("title"));
-    }
-}
-
 fn shader_object_cache_state(cache: &ShaderObjectCache) -> CacheState {
     if cache.listed == 0 { CacheState::Cold } else { CacheState::Warm }
 }

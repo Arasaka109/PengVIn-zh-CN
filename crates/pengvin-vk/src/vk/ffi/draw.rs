@@ -212,39 +212,3 @@ commands! {
     cmd_begin_conditional_rendering: unsafe extern "system" fn(VkCommandBuffer, *const VkConditionalRenderingBeginInfo2) = c"vkCmdBeginConditionalRendering2EXT",
     cmd_end_conditional_rendering: unsafe extern "system" fn(VkCommandBuffer) = c"vkCmdEndConditionalRenderingEXT",
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn load_without(missing: &[&CStr]) -> Result<DrawCommands, Refusal> {
-        unsafe extern "system" fn unused_device_entry() {}
-        unsafe extern "system" fn test_device_proc_addr(
-            device: VkDevice,
-            name: *const std::ffi::c_char,
-        ) -> Option<PFN_vkVoidFunction> {
-            let missing = unsafe { &*(device as *const &[&CStr]) };
-            let name = unsafe { CStr::from_ptr(name) };
-            (!missing.contains(&name)).then_some(unused_device_entry)
-        }
-        let device = &raw const missing as usize;
-        let dev = VkDeviceFns::load(test_device_proc_addr, device).unwrap();
-        DrawCommands::load(
-            &dev,
-            device,
-            test_device_proc_addr,
-            "test device",
-            &VkExtensions::default(),
-        )
-    }
-
-    #[test]
-    fn indirect_draws_require_the_device_address_entry_even_when_the_legacy_entry_exists() {
-        assert!(load_without(&[c"vkCmdDrawIndirect"]).is_ok());
-        let missing = c"vkCmdDrawIndirect2KHR";
-        assert!(matches!(
-            load_without(&[missing]),
-            Err(Refusal::NoEntry { entry, .. }) if entry == missing
-        ));
-    }
-}

@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use base64::Engine;
-use pengvin_core::diagnostics::{Envelope, TEXT_LIMIT};
+use pengvin_core::diagnostics::{Envelope, Outcome, Payload, Stability, TEXT_LIMIT};
 use pengvin_link::Access;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -328,6 +328,33 @@ pub(super) fn checkpoint(id: &str, body: &Envelope, finish: bool) -> Result<()> 
     }
     let bytes = encode(body)?;
     open()?.execute("UPDATE reports SET body=?2, status=CASE WHEN ?3 THEN 'queued' ELSE 'recording' END WHERE id=?1 AND status='recording' AND target=?4", params![id,bytes,finish,CHANNEL])?;
+    Ok(())
+}
+
+pub(super) fn settle(id: &str, explain: impl FnOnce(u64, &mut Stability) -> Result<()>) -> Result<()> {
+    let db = open()?;
+    let found = db
+        .query_row(
+            "SELECT created,body FROM reports WHERE id=?1 AND kind='stability' AND status='recording' AND target=?2",
+            [id, CHANNEL],
+            |r| Ok((r.get::<_, u64>(0)?, r.get::<_, Vec<u8>>(1)?)),
+        )
+        .optional()?;
+    let Some((created, body)) = found else {
+        return Ok(());
+    };
+    let mut body = decode(&body)?;
+    if let Payload::Stability(report) = &mut body.payload
+        && report.outcome == Outcome::Incomplete
+        && report.exit_code.is_none()
+        && report.signal.is_none()
+    {
+        explain(created, report)?;
+        db.execute(
+            "UPDATE reports SET body=?2 WHERE id=?1 AND status='recording'",
+            params![id, encode(&body)?],
+        )?;
+    }
     Ok(())
 }
 

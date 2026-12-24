@@ -40,8 +40,6 @@ pub const EXEC_MODE_OUTPUT_TRIANGLE_STRIP: u32 = 29;
 pub const EXEC_MODE_OUTPUT_LINES_EXT: u32 = 5269;
 pub const EXEC_MODE_OUTPUT_TRIANGLES_EXT: u32 = 5298;
 pub const EXEC_MODE_OUTPUT_PRIMITIVES_EXT: u32 = 5270;
-#[cfg(test)]
-pub const EXEC_MODE_DERIVATIVE_GROUP_QUADS_KHR: u32 = 5289;
 pub const EXEC_MODE_DERIVATIVE_GROUP_LINEAR_KHR: u32 = 5290;
 
 pub const SC_UNIFORM_CONSTANT: u32 = 0;
@@ -241,8 +239,6 @@ pub const FUNC_CONTROL_NONE: u32 = 0;
 
 pub const OP_UNDEF: u32 = 1;
 pub const OP_NAME: u32 = 5;
-#[cfg(test)]
-pub const OP_MEMBER_NAME: u32 = 6;
 pub const OP_EXTENSION: u32 = 10;
 pub const OP_EXT_INST_IMPORT: u32 = 11;
 pub const OP_EXT_INST: u32 = 12;
@@ -440,8 +436,6 @@ pub const GLSL_FLOOR: u32 = 8;
 pub const GLSL_CEIL: u32 = 9;
 pub const GLSL_FRACT: u32 = 10;
 pub const GLSL_SIN: u32 = 13;
-#[cfg(test)]
-pub const GLSL_COS: u32 = 14;
 pub const GLSL_EXP2: u32 = 29;
 pub const GLSL_LOG2: u32 = 30;
 pub const GLSL_SQRT: u32 = 31;
@@ -581,22 +575,9 @@ pub use private_sets::*;
 mod private_sets {
     pub const RADV_RAW_DESC_EXT_NAME: &str = "RADV.raw_desc";
     pub const RADV_RAW_DESC_SAMPLE: u32 = 1;
-    pub const RADV_RAW_DESC_FETCH: u32 = 2;
-    pub const RADV_RAW_DESC_QUERY: u32 = 3;
-    pub const RADV_RAW_DESC_UAV_LOAD: u32 = 4;
-    pub const RADV_RAW_DESC_UAV_STORE: u32 = 5;
-    pub const RADV_RAW_DESC_UAV_ATOMIC: u32 = 6;
     pub const RADV_RAW_DESC_BUFFER_LOAD: u32 = 7;
     pub const RADV_RAW_DESC_BUFFER_STORE: u32 = 8;
-    pub const RADV_RAW_DESC_BUFFER_ATOMIC: u32 = 9;
-    pub const RADV_BVH64_EXT_NAME: &str = "RADV.bvh64";
-    pub const RADV_BVH64_INTERSECT_RAY: u32 = 1;
     pub const RADV_ALU_EXT_NAME: &str = "RADV.alu";
-    pub const RADV_ALU_SIN_TURNS: u32 = 1;
-    pub const RADV_ALU_COS_TURNS: u32 = 2;
-    pub const RADV_ALU_MIX_F16: u32 = 3;
-    pub const RADV_ALU_F2I32_SAT: u32 = 7;
-    pub const RADV_ALU_F2U32_SAT: u32 = 8;
     pub const RADV_ALU_FADD_RTZ: u32 = 9;
     pub const RADV_ALU_FMUL_RTZ: u32 = 10;
 }

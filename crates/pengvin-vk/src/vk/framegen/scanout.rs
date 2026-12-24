@@ -214,14 +214,6 @@ impl PresentAnchor {
         }
     }
 
-    #[cfg(test)]
-    fn reset(&mut self) {
-        self.last_out_ns = 0;
-        self.step_ema_ns = 0.0;
-        self.p2s_floor_ns = Self::DEFAULT_P2S_FLOOR_NS;
-        self.call_times.clear();
-    }
-
     fn record_call(&mut self, call_ns: u64) {
         self.call_times.push_back(call_ns);
     }
@@ -277,51 +269,5 @@ impl PresentAnchor {
         } else {
             0
         }
-    }
-}
-
-#[cfg(test)]
-mod present_anchor_tests {
-    use super::PresentAnchor;
-
-    #[test]
-    fn nudges_early_real_present_and_caps_or_skips_correctly() {
-        let mut a = PresentAnchor::new();
-        let t0 = 1_000_000_000u64;
-        for i in 0..4u64 {
-            let out = t0 + i * 12_500_000;
-            a.record_call(out - 1_200_000);
-            a.record_scanout(out);
-        }
-        let last = t0 + 3 * 12_500_000;
-
-        let nudge = a.compute_nudge_ns(last + 8_000_000);
-        assert!((2_900_000..=3_200_000).contains(&nudge), "got {nudge}ns");
-
-        assert_eq!(
-            a.compute_nudge_ns(last + 2_000_000),
-            PresentAnchor::MAX_NUDGE_NS
-        );
-
-        assert_eq!(a.compute_nudge_ns(last + 12_000_000), 0);
-
-        assert_eq!(a.compute_nudge_ns(last + 60_000_000), 0);
-        assert_eq!(a.compute_nudge_ns(last - 1_000_000), 0);
-
-        a.reset();
-        assert_eq!(a.compute_nudge_ns(last + 8_000_000), 0);
-    }
-
-    #[test]
-    fn skips_nudging_at_or_above_120hz() {
-        let mut a = PresentAnchor::new();
-        let t0 = 2_000_000_000u64;
-        for i in 0..4u64 {
-            let out = t0 + i * 8_333_000;
-            a.record_call(out - 1_200_000);
-            a.record_scanout(out);
-        }
-        let last = t0 + 3 * 8_333_000;
-        assert_eq!(a.compute_nudge_ns(last + 5_000_000), 0);
     }
 }

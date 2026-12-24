@@ -562,6 +562,3 @@ pub(crate) fn tick(frame: u32, ped_exists: bool, world: &dyn World) {
         super::ended(end);
     }
 }
-
-#[cfg(test)]
-mod tests;

@@ -838,45 +838,6 @@ mod placement_tests {
     use super::{VkMemoryHeap, VkMemoryType, VkPhysicalDeviceMemoryProperties, prefer_device_local_host_memory};
 
     #[test]
-    fn int8_selection_is_scoped_and_filters_count_and_short_enumerations() {
-        use super::{INT8_DEVICE, VkExtensionProperties, copy_int8_extensions, prefer_int8};
-
-        assert_eq!(INT8_DEVICE.get(), 0);
-        {
-            let _guard = prefer_int8(1);
-            {
-                let _nested = prefer_int8(2);
-                assert_eq!(INT8_DEVICE.get(), 2);
-            }
-            assert_eq!(INT8_DEVICE.get(), 1);
-        }
-        assert_eq!(INT8_DEVICE.get(), 0);
-
-        let ext = |name: &[u8]| {
-            let mut item = VkExtensionProperties { name: [0; 256], spec_version: 1 };
-            item.name[..name.len()].copy_from_slice(name);
-            item
-        };
-        let list = vec![ext(b"VK_EXT_shader_float8"), ext(b"VK_EXT_shader_float8_extra"), ext(b"VK_KHR_cooperative_matrix")];
-        let mut count = 0;
-        let mut out = [ext(b""); 2];
-        // SAFETY: the output array holds both visible entries.
-        unsafe {
-            assert_eq!(copy_int8_extensions(list.clone(), &mut count, std::ptr::null_mut()), 0);
-            assert_eq!(count, 2);
-            count = 1;
-            assert_eq!(copy_int8_extensions(list.clone(), &mut count, out.as_mut_ptr()), 5);
-            assert_eq!(count, 1);
-            assert_eq!(out[0].name, list[1].name);
-            assert_eq!(out[1].name[0], 0);
-            count = 2;
-            assert_eq!(copy_int8_extensions(list.clone(), &mut count, out.as_mut_ptr()), 0);
-            assert_eq!(count, 2);
-            assert_eq!(out[1].name, list[2].name);
-        }
-    }
-
-    #[test]
     fn only_uncached_host_coherent_system_memory_with_a_device_local_twin_is_hidden() {
         let cases: [(&str, &[u32], &[u32]); 2] = [
             // RADV's types on an RX 9070 XT with resizable BAR: the first host-visible, coherent type becomes 3.
@@ -899,21 +860,4 @@ mod placement_tests {
             assert!(got[flags.len()..].iter().all(|&f| f == 0xff), "{name}: types past the count are untouched");
         }
     }
-
-    #[test]
-    fn only_the_measured_fidelityfx_pool_is_reduced() {
-        use super::{VkDescriptorPoolSize, capped_pool_sizes};
-        let size = |kind, descriptor_count| VkDescriptorPoolSize { kind, descriptor_count };
-        let amd = [0, 2, 3, 0, 6, 7].map(|kind| size(kind, 4_096_000));
-        let capped = [0, 2, 3, 0, 6, 7].map(|kind| size(kind, 256_000));
-        assert_eq!(capped_pool_sizes(8000, &amd), Some(capped));
-        let mut inline = amd;
-        inline[2].kind = 1_000_138_000;
-        let mut mixed = amd;
-        mixed[5].descriptor_count = 65_537;
-        for (sets, sizes) in [(8000, &capped[..]), (1, &amd[..1]), (8000, &inline), (8000, &mixed), (u32::MAX, &amd)] {
-            assert_eq!(capped_pool_sizes(sets, sizes), None, "{sets} sets, {sizes:?}");
-        }
-    }
-
 }

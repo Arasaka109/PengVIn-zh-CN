@@ -33,6 +33,7 @@ pub struct Options {
     pub providers: Vec<PathBuf>,
     pub mods: Option<PathBuf>,
     pub dumps: Option<PathBuf>,
+    pub fast_simulation: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -86,6 +87,7 @@ struct State {
     alive: Option<Duration>,
     primary: Option<Captured>,
     hang: Option<Captured>,
+    overdue: Option<Captured>,
     related: Vec<String>,
 }
 
@@ -436,9 +438,9 @@ fn selected(
     hang: Option<Hang>,
 ) -> (Vec<usize>, Vec<Walked>) {
     let mut candidates = order(snapshot);
-    let crowded = hang.filter(|_| candidates.len() > THREADS);
+    let crowded = candidates.len() > THREADS;
     let mut ahead: Vec<Option<Walked>> = snapshot.threads.iter().map(|_| None).collect();
-    if let Some(hang) = crowded {
+    if crowded {
         for &index in &candidates {
             ahead[index] = Some(walked(modules, &snapshot.threads[index]));
         }
@@ -456,8 +458,9 @@ fn selected(
                 (thread.registers.is_none(), activity(thread))
             });
         let (service, compiling, working) = match hang {
-            Hang::Gpu => (1, 2, 3),
-            Hang::Cpu => (6, 1, 2),
+            Some(Hang::Gpu) => (1, 2, 3),
+            Some(Hang::Cpu) => (6, 1, 2),
+            None => (6, 5, 1),
         };
         candidates[1..].sort_by_key(|&index| {
             let thread = &snapshot.threads[index];
@@ -485,7 +488,7 @@ fn selected(
         let walk = ahead[index]
             .take()
             .unwrap_or_else(|| walked(modules, thread));
-        if crowded.is_some() && matches!(thread.name.as_str(), "title thread" | "pengvin-compile") {
+        if crowded && matches!(thread.name.as_str(), "title thread" | "pengvin-compile") {
             let calls: Vec<_> = walk
                 .frames
                 .iter()
@@ -796,10 +799,32 @@ impl Collector {
         true
     }
 
+    pub fn overdue(&self, stalled: Option<bool>) {
+        if !self.host.overdue() {
+            return;
+        }
+        let mut state = self.state();
+        if state.primary.is_none() && state.hang.is_none() && state.overdue.is_none() {
+            let mut taken = self.capture(&state, Lead::Hang(stalled.unwrap_or(false)), true);
+            if stalled.is_some() {
+                taken.stage = external::Stage::Running;
+            }
+            state.overdue = Some(taken);
+        }
+        drop(state);
+        self.host.answer_overdue();
+    }
+
     pub fn recovered(&self) {
         if let Some(hang) = self.state().hang.take() {
             forget(hang);
         }
+    }
+
+    fn related(&self, state: &State) -> Vec<String> {
+        let fast = self.options.fast_simulation;
+        let setting = fast.then(|| "Fast simulation".to_owned());
+        state.related.iter().cloned().chain(setting).collect()
     }
 
     fn build_id(&self) -> String {
@@ -918,7 +943,7 @@ impl Collector {
         } else {
             STALLED_WITHIN
         };
-        let mut related = state.related.clone();
+        let mut related = self.related(state);
         related.extend(self.bystander(captured.panic.as_ref(), captured.when, before));
         related.extend(captured.event.as_ref().and_then(|event| nearby_mapping(&regions, event)));
         let crash = Crash {
@@ -966,6 +991,14 @@ impl Collector {
         self.drain(&mut state, false);
         let captured = state.primary.take().or_else(|| state.hang.take());
         let captured = captured.or_else(|| self.unwound(&state, ended));
+        let closed = ended.requested || ended.code == Some(0);
+        let captured = match state.overdue.take() {
+            Some(overdue) if captured.is_none() && !closed => Some(overdue),
+            overdue => {
+                overdue.into_iter().for_each(forget);
+                captured
+            }
+        };
         if let Some(captured) = captured {
             let (crash, detail) = self.analysed(&captured, &state, ended);
             return Report {
@@ -1007,7 +1040,7 @@ impl Collector {
             _ => "",
         };
         let signature = safe::signature(kind, "", &[]);
-        let mut related = state.related.clone();
+        let mut related = self.related(&state);
         related.extend(self.bystander(None, state.alive.unwrap_or_default(), RELATED_WITHIN));
         let crash = Crash {
             kind,

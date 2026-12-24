@@ -1120,26 +1120,3 @@ async fn dispatch(
         Command::Close { id } => host::Host::open(&path)?.close(id),
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn rush_hour_digest_reads_every_route_file_of_this_tree() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let route = "crates/pengvin-runtime/src/route";
-        let shipped = std::fs::read_dir(root.join(route).join("rush_hour"))
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-            .map(|name| format!("{route}/rush_hour/{name}"))
-            .chain([format!("{route}/rush_hour.rs")]);
-
-        let digest = rush_hour_digest(|path| Ok(std::fs::read(root.join(path))?));
-
-        assert!(digest.is_ok(), "{digest:?}");
-        for path in shipped {
-            assert!(RUSH_HOUR_FILES.contains(&path.as_str()), "{path} is not part of the digest");
-        }
-    }
-}

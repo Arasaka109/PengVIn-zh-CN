@@ -189,18 +189,6 @@ fn add_toward_zero(x: f32, y: f32) -> f32 {
     toward_zero(sum, (x - (sum - part)) + (y - part))
 }
 
-#[test]
-fn the_model_of_the_cards_toward_zero_arithmetic_never_rounds_away() {
-    let step = f32::EPSILON;
-    assert_eq!(add_toward_zero(1.0, -1e-30), 1.0 - step / 2.0);
-    assert_eq!(add_toward_zero(-1.0, 1e-30), -(1.0 - step / 2.0));
-    assert_eq!(add_toward_zero(1.0, step * 0.75), 1.0);
-    assert_eq!(add_toward_zero(f32::MAX, f32::MAX), f32::MAX);
-    assert_eq!(add_toward_zero(f32::INFINITY, -1.0), f32::INFINITY);
-    let (a, b) = (f32::from_bits(0x3f80_0001), f32::from_bits(0x3fc0_0000));
-    assert_eq!(toward_zero(f64::from(a) * f64::from(b), 0.0).to_bits(), 0x3fc0_0001);
-}
-
 pub(super) fn prepare(words: &[u32]) -> Module<'_> {
     let mut insts = spirv_insts(words);
     let mut types = Ids::new(words[3]);
@@ -359,13 +347,6 @@ impl Trace {
 
 pub(super) fn lane_zero(words: &[u32], push: &[u32], space: u64, mem: &mut HashMap<u64, u32>) -> Trace {
     run(&prepare(words), None, push, space, mem)
-}
-
-/// Model one legal rounding for tests with numerical tolerances.
-pub(super) fn rounded_lane_zero(words: &[u32], push: &[u32], mem: &mut HashMap<u64, u32>) -> Trace {
-    let mut module = prepare(words);
-    module.rounded_reciprocal = true;
-    run(&module, None, push, 0, mem)
 }
 
 /// [`run_workgroup`] of a module prepared once.

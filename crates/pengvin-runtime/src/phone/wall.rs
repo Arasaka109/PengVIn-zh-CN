@@ -115,14 +115,6 @@ pub(super) fn show(t: Title, home: u64) -> Result<(), Fault> {
     t.set_background(home, key)
 }
 
-/// Has the picture of `choice` made, for a test; its key.
-#[cfg(test)]
-pub(super) fn pretend(choice: Choice) -> u64 {
-    let mut wall = wall();
-    wall.made.push(choice);
-    picture::pretend(FIRST + wall.made.len() as u32 - 1)
-}
-
 /// The key of the choice's picture, made now if it is ready and not made yet.
 fn key(t: Title) -> Result<Option<u64>, Fault> {
     let (choice, icon) = {

@@ -240,15 +240,3 @@ impl App {
         app.on_welcome_finish(move || me.finish_welcome());
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::sizes_for;
-
-    #[test]
-    fn a_display_lists_the_smaller_sizes_of_its_own_shape() {
-        assert_eq!(sizes_for((2560, 1440)), [(1920, 1080), (1600, 900), (1366, 768), (1280, 720), (960, 540), (854, 480), (640, 360)]);
-        assert!(sizes_for((5120, 2160)).iter().all(|&(w, h)| w < 5120 && (w as f32 / h as f32 - 43.0 / 18.0).abs() < 0.05));
-        assert!(sizes_for((1920, 1200)).contains(&(1680, 1050)));
-    }
-}

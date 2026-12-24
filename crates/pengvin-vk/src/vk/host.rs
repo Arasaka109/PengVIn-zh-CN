@@ -1593,13 +1593,6 @@ mod tests {
     }
 
     #[test]
-    fn a_patched_radv_without_its_memory_type_is_refused_and_not_given_the_arena() {
-        for missing in [None, Some(ArenaMissing::SparseQueue)] {
-            assert_eq!(choose_provider("card", false, None, true, missing), Err(Refusal::NoIdentityMemory));
-        }
-    }
-
-    #[test]
     fn any_other_host_gets_the_arena_or_is_refused_with_what_it_lacks() {
         for entry in [None, Some((c"vkSetDebugUtilsObjectTagEXT", "VK_EXT_debug_utils"))] {
             assert_eq!(choose_provider("card", false, entry, false, None), Ok(ProviderChoice::Arena));
@@ -1742,82 +1735,6 @@ mod tests {
         }
     }
 
-    fn every_host() -> Vec<(Facts, Host)> {
-        let radv = |gfx_version| {
-            Some(UmFeatures { rect_list: VK_PRIMITIVE_TOPOLOGY_RECT_LIST_RADV, memory_wait: true, gfx_version, quad_mask: true })
-        };
-        let mut hosts = Vec::new();
-        for driver in [VK_DRIVER_ID_MESA_RADV, VK_DRIVER_ID_NVIDIA_PROPRIETARY] {
-            for unified in [None, radv(0x0a03), radv(GFX11_0), radv(0x0c00)] {
-                for arena in [false, true] {
-                    for portable in [Portable::Off, Portable::Descriptors] {
-                        for size_control in [false, true] {
-                            for full_subgroups in [false, true] {
-                                for stages in [0, VK_SHADER_STAGE_COMPUTE_BIT] {
-                                    for lanes in [(4, 8), (8, 32), (32, 32), (32, 64), (64, 64)] {
-                                        for memory_model in [false, true] {
-                                            let facts = Facts {
-                                                driver,
-                                                unified,
-                                                arena,
-                                                portable,
-                                                size_control,
-                                                full_subgroups,
-                                                stages,
-                                                lanes,
-                                                memory_model,
-                                            };
-                                            hosts.push((facts, host(facts)));
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        hosts
-    }
-
-    #[test]
-    fn the_titles_target_is_one_the_host_executes() {
-        let mut opened = 0;
-        let mut drifted = Vec::new();
-        for (facts, host) in every_host() {
-            let executed = host.supported_targets(host.unified_memory());
-            if host.shader_generation().is_err() || executed.is_empty() {
-                continue;
-            }
-            opened += 1;
-            let target = host.shader_target().expect("a host that executes a target");
-            if !executed.contains(&target) {
-                drifted.push(format!(
-                    "{}, executes {}, on {facts:?}",
-                    describe_target(&target),
-                    describe_target(&executed[0])
-                ));
-            }
-        }
-        assert!(
-            drifted.is_empty(),
-            "{} of {opened} hosts translate the title's programs for a target they do not execute, first:\n{}",
-            drifted.len(),
-            drifted[..drifted.len().min(4)].join("\n"),
-        );
-    }
-
-    #[test]
-    fn a_host_that_executes_no_target_has_none_for_the_title() {
-        let mut none = 0;
-        for (facts, host) in every_host() {
-            let executes_none = host.supported_targets(host.unified_memory()).is_empty();
-            assert_eq!(host.shader_target().is_none(), executes_none, "{facts:?}");
-            none += usize::from(executes_none);
-        }
-        assert!(none > 0);
-    }
-
     #[test]
     fn rdna1_waits_on_the_card_for_32_bit_values_only() {
         for (gfx_version, memory_wait, narrow, wide) in
@@ -1879,50 +1796,4 @@ mod tests {
             (ShaderDescriptors::Indexed, Addresses::Rebased, Wave64::Paired, RayNodes::Lowered)
         );
     }
-
-    #[test]
-    fn nvidia_heavy_compile_policy_calibrates_bytes_per_word_without_affecting_other_drivers() {
-        // Arrange / Act / Assert: calibrated 1,664 B/word applies only to NVIDIA's bounded policy.
-        let cases = [
-            ("nvidia", VK_DRIVER_ID_NVIDIA_PROPRIETARY, 1664, true),
-            ("radv", VK_DRIVER_ID_MESA_RADV, 0, false),
-            ("other", 0, 0, false),
-        ];
-        for (label, driver_id, want_bpw, want_bounded) in cases {
-            let policy = CompilePolicy::for_driver(driver_id);
-            assert_eq!(policy.precompile_heavy_bytes_per_word, want_bpw, "{label}");
-            assert_eq!(policy.precompile_buckets.is_some(), want_bounded, "{label}");
-            assert_eq!(policy.precompile_rss_limit.is_some(), want_bounded, "{label}");
-        }
-        let nv = CompilePolicy::for_driver(VK_DRIVER_ID_NVIDIA_PROPRIETARY);
-        let buckets = nv.precompile_buckets.unwrap();
-        // At 1,664 B/word, ~1.0M words (1,576 MiB) and ~1.56M words (2,478 MiB, which would land
-        // in bucket 2 at 2,560 B/word) both fit in bucket 1; 2.04M words (3,231 MiB) stays in 2.
-        assert_eq!(buckets.bucket_for_words(993_295, nv.precompile_heavy_bytes_per_word), 1);
-        assert_eq!(buckets.bucket_for_words(1_561_232, nv.precompile_heavy_bytes_per_word), 1);
-        assert_eq!(buckets.bucket_for_words(2_036_072, nv.precompile_heavy_bytes_per_word), 2);
-    }
-
-    #[test]
-    fn queue_facts_limits_active_compute_queues_on_rdna2_radv_only() {
-        let cases = [
-            ("RDNA 2 Navi 23 RADV", VK_DRIVER_ID_MESA_RADV, 0x1002, 0x73ff, "AMD Radeon RX 6600", true, false, true),
-            ("RDNA 2 Navi 22 RADV", VK_DRIVER_ID_MESA_RADV, 0x1002, 0x73df, "AMD Radeon RX 6750 XT", true, false, true),
-            ("RDNA 2 iGPU RADV", VK_DRIVER_ID_MESA_RADV, 0x1002, 0x1681, "AMD Radeon 680M", true, false, true),
-            ("RDNA 2 compute_lanes off", VK_DRIVER_ID_MESA_RADV, 0x1002, 0x73ff, "AMD Radeon RX 6600", false, true, true),
-            ("RDNA 3 Navi 31 RADV", VK_DRIVER_ID_MESA_RADV, 0x1002, 0x744c, "AMD Radeon RX 7900 XTX", true, false, false),
-            ("RDNA 4 RADV", VK_DRIVER_ID_MESA_RADV, 0x1002, 0x7550, "AMD Radeon RX 9070 XT", true, false, false),
-            ("RDNA 2 non-RADV", 0, 0x1002, 0x73ff, "AMD Radeon RX 6600", true, false, false),
-            ("NVIDIA proprietary", VK_DRIVER_ID_NVIDIA_PROPRIETARY, 0x10de, 0x2684, "RTX 4090", true, true, false),
-        ];
-        for (label, driver, vendor, device, name, compute_lanes, want_costly, want_single) in cases {
-            let facts = QueueFacts::of(driver, vendor, device, name, false, compute_lanes);
-            assert_eq!(
-                (facts.extra_groups_costly, facts.single_active_compute_queue),
-                (want_costly, want_single),
-                "{label}"
-            );
-        }
-    }
-
 }

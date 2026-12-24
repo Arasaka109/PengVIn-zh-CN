@@ -25,12 +25,6 @@ impl Refusal {
         Self { text: text.to_owned(), values }
     }
 
-    /// The refusal in English, as the tests read it.
-    #[cfg(test)]
-    pub(super) fn said(&self) -> String {
-        self.values.iter().fold(self.text.clone(), |said, (name, value)| pengvin_gui::locale::fill(&said, name, value))
-    }
-
     /// The refusal in the window's language.
     fn worded(&self, ui: &AppWindow) -> String {
         let values: Vec<(&str, &str)> = self.values.iter().map(|(name, value)| (*name, value.as_str())).collect();

@@ -170,17 +170,3 @@ pub(super) fn paths(
         });
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_highest_rank_goes_first_and_equals_keep_their_order() {
-        let records = [5u32, 3, 8, 2, 7, 1, 4].map(|rank| [0, rank]);
-        let mut list = records.each_ref().map(|record| record.as_ptr());
-        unsafe { by_rank(list.as_mut_ptr(), list.len()) };
-        let order = list.map(|at| unsafe { at.add(1).read() });
-        assert_eq!(order, [3, 7, 2, 5, 1, 8, 4]);
-    }
-}

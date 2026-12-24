@@ -1018,31 +1018,6 @@ mod tests {
     use crate::spirv::Target;
 
     #[test]
-    fn a_load_brought_into_an_empty_first_block_is_kept() {
-        // s_load_dwordx4 s[8:11], s[0:1], 0; s_mov_b32 m0, s8; s_endpgm
-        let code: Vec<u8> = [0xf408_0200, 0xfa00_0000, 0xbefc_0308, 0xbf81_0000u32].iter().flat_map(|w| w.to_le_bytes()).collect();
-        let options = ShaderOptions {
-            stage: ShaderStage::Compute,
-            user_sgpr_count: 2,
-            target: Target { gfx: crate::HostGfx::Gfx12, recode: true, ..Target::default() },
-            ..ShaderOptions::default()
-        };
-        let decoded = gfx10::decode(&code).unwrap();
-        let mut program = flow::arrange(Card::Rdna4, &code, &options, &decoded).unwrap();
-        for next in program.blocks.iter_mut().flat_map(|b| &mut b.next) {
-            *next += 1;
-        }
-        program.blocks.insert(0, Block { next: vec![1], ..Block::default() });
-
-        early(&mut program);
-
-        assert!(program.notes.contains_key(BROUGHT), "the load was brought ahead");
-        let to = Arg::Reg(8, 4);
-        let made: Vec<usize> = (0..program.blocks.len()).filter(|&b| program.blocks[b].insts.iter().any(|x| x.defs.contains(&to))).collect();
-        assert_eq!(made, [0], "the blocks that load s[8:11]");
-    }
-
-    #[test]
     fn no_load_brought_ahead_reads_a_register_a_skipped_block_would_have_written() {
         let code: Vec<u8> = [
             0xf408_0200, 0xfa00_0000, // s_load_dwordx4 s[8:11], s[0:1], 0

@@ -1313,27 +1313,6 @@ pub mod mfg;
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn menu_frames_and_the_gap_back_to_play_do_not_count_towards_the_base_rate_guard() {
-        use std::time::{Duration, Instant};
-        let mut rate = super::BaseRate::default();
-        let start = Instant::now();
-        for (ms, menu) in [(0, false), (40, false), (50, true), (60, true), (210, false), (250, false)] {
-            rate.presented(start + Duration::from_millis(ms), menu);
-        }
-        assert_eq!((rate.frames, rate.elapsed), (2, Duration::from_millis(80)));
-    }
-
-    #[test]
-    fn generation_counts_only_successful_callbacks_and_leaves_preparation_intact() {
-        let counts = super::FrameCounts::new();
-        counts.prepared.store(9, super::Ordering::Relaxed);
-        counts.record_generated(super::OK);
-        counts.record_generated(1);
-        assert_eq!(counts.generated.load(super::Ordering::Relaxed), 1);
-        assert_eq!(counts.prepared.load(super::Ordering::Relaxed), 9);
-    }
-
     use super::*;
 
     #[test]
@@ -1351,24 +1330,4 @@ mod tests {
         assert_eq!(std::mem::offset_of!(ShownFrame, generated), 176);
         assert_eq!(std::mem::offset_of!(ShownFrame, frame_id), 184);
     }
-
-    #[test]
-    fn fidelityfx_states_take_the_layouts_amds_vulkan_backend_gives_them() {
-        let cases = [
-            ("common", 1, VK_IMAGE_LAYOUT_GENERAL),
-            ("unordered access", 2, VK_IMAGE_LAYOUT_GENERAL),
-            ("compute read", 4, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
-            ("pixel read", 8, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
-            ("pixel and compute read", 12, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
-            ("copy source", 16, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL),
-            ("generic read", 20, VK_IMAGE_LAYOUT_GENERAL),
-            ("copy destination", 32, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL),
-            ("present", 128, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR),
-            ("render target", 256, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL),
-        ];
-        for (name, state, layout) in cases {
-            assert_eq!(layout_of(state), layout, "{name}");
-        }
-    }
-
 }

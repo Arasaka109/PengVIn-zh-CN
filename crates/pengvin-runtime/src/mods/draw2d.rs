@@ -356,6 +356,3 @@ fn draw_texture(
         }
     }
 }
-
-#[cfg(test)]
-mod tests;

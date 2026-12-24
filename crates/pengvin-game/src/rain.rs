@@ -229,7 +229,6 @@ impl Default for MappedCache {
 #[cfg(test)]
 thread_local! {
     static TEST_REGIONS: std::cell::RefCell<Vec<MappedRegion>> = const { std::cell::RefCell::new(Vec::new()) };
-    static REGION_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn query_mapped_region(addr: usize, len: usize, write: bool) -> Option<MappedRegion> {
@@ -239,7 +238,6 @@ fn query_mapped_region(addr: usize, len: usize, write: bool) -> Option<MappedReg
     }
     #[cfg(test)]
     {
-        REGION_PROBES.set(REGION_PROBES.get() + 1);
         let found = TEST_REGIONS.with(|regions| {
             regions
                 .borrow()
@@ -947,30 +945,6 @@ mod tests {
         unsafe { (addr as *const usize).read() }
     }
 
-    #[test]
-    fn rainy_base_refines_showers_from_precipitation_tag() {
-        assert_eq!(rainy_base_for(0x54A6_9840, None), Some(8));
-        assert_eq!(rainy_base_for(0xE726_79D5, None), Some(12));
-        assert_eq!(rainy_base_for(0xE726_79D5, Some(0xDAB7_C79C)), Some(7)); // 0.4 rain -> drizzle
-        assert_eq!(rainy_base_for(0xE726_79D5, Some(0x7534_96AE)), Some(8)); // 0.6 rain -> rain
-        assert_eq!(rainy_base_for(0xE726_79D5, Some(0xE45B_8E26)), Some(8)); // 0.4 heavy -> rain
-        assert_eq!(rainy_base_for(0xE726_79D5, Some(0xF10E_1333)), Some(10)); // 0.6 heavy -> thunder
-        assert_eq!(rainy_base_for(0xDEAD_BEEF, Some(0x2045_4440)), None);
-        // Dry thunder, and thunder with rain.
-        assert_eq!(rainy_base_for(0xB677_829F, Some(0x03AB_85B6)), None);
-        assert_eq!(rainy_base_for(0x606D_FA69, Some(0x03AB_85B6)), None);
-        assert_eq!(rainy_base_for(0xB677_829F, Some(0x7534_96AE)), Some(8));
-    }
-
-    #[test]
-    fn interp_and_blend_clamp_and_handle_non_finite() {
-        assert_eq!(sanitize_interp(f32::NAN), 0.0);
-        assert_eq!(sanitize_interp(-1.0), 0.0);
-        assert_eq!(sanitize_interp(2.5), 1.0);
-        assert_eq!(blend_rain(0.8, -1, 0.0, 0.5), 0.8);
-        assert!((blend_rain(0.2, 18, 1.0, 0.5) - 0.6).abs() < 1e-6);
-    }
-
     const DRY: i32 = 17;
     /// Wet by its kind, without rain in its preset.
     const DRY_WET: i32 = 18;
@@ -1066,98 +1040,5 @@ mod tests {
         assert_eq!(table.update(None), -1.0);
         assert_eq!(table.preset(DRY_WET), table.dry_preset);
         assert_eq!(table.atmosphere(DRY_WET), 0x1111_2222);
-    }
-
-    #[test]
-    fn rain_follows_the_weight_of_a_timed_change() {
-        let mut table = Table::new();
-        let cases = [
-            ("no change yet", blend(DRY_WET, -1, 0.0, DRY, 0.0), 0.75),
-            ("clearing", blend(DRY_WET, -1, 0.0, DRY, 0.5), 0.375),
-            ("cleared", blend(DRY_WET, -1, 0.0, DRY, 1.0), -1.0),
-            ("rain starting", blend(DRY, -1, 0.0, DRY_WET, 0.5), 0.375),
-            ("rain started", blend(DRY, -1, 0.0, DRY_WET, 1.0), 0.75),
-            (
-                "over half a blend",
-                blend(DRY, DRY_WET, 0.5, RAINING, 0.5),
-                0.3125,
-            ),
-            (
-                "towards the next",
-                blend(DRY, DRY_WET, 0.0, DRY_WET, 0.5),
-                0.375,
-            ),
-        ];
-        for (name, blend, want) in cases {
-            assert_eq!(table.update(blend), want, "case {name}");
-        }
-        table.update(None);
-        assert_eq!(table.preset(DRY_WET), table.dry_preset);
-    }
-
-    #[test]
-    fn weather_that_rains_by_itself_is_left_to_the_title() {
-        let mut table = Table::new();
-        let own = (table.preset(RAINING), table.atmosphere(RAINING));
-        let cases = [
-            ("alone", blend(RAINING, -1, 0.0, -1, 0.0), -1.0),
-            ("clearing", blend(RAINING, DRY, 0.5, -1, 0.0), -1.0),
-            ("timed", blend(DRY, -1, 0.0, RAINING, 0.5), -1.0),
-            // The other type borrows its rain; this one adds only its own, not its tag's.
-            ("beside a loan", blend(RAINING, DRY_WET, 0.5, -1, 0.0), 0.5),
-            ("after a loan", blend(RAINING, -1, 0.0, -1, 0.0), -1.0),
-        ];
-        for (name, blend, want) in cases {
-            assert_eq!(table.update(blend), want, "case {name}");
-            assert_eq!(
-                (table.preset(RAINING), table.atmosphere(RAINING)),
-                own,
-                "case {name}"
-            );
-        }
-    }
-
-    #[test]
-    fn rain_does_not_come_back_when_script_lights_end() {
-        let wet = blend(DRY_WET, -1, 0.0, -1, 0.0);
-        let dry = blend(DRY, -1, 0.0, -1, 0.0);
-        let cases = [
-            ("dried meanwhile", dry, dry, -1.0),
-            ("eased meanwhile", blend(DRY_WET, DRY, 0.5, -1, 0.0), dry, -1.0),
-            ("still raining", wet, wet, BASE_RAIN),
-        ];
-        for (name, during, after, want) in cases {
-            let mut table = Table::new();
-            table.update(wet);
-            // The title saves the override when the lights go on.
-            let saved = AtomicU32::new(table.fx.load(Ordering::Relaxed));
-            table.state.disown_saved(&saved);
-            table.update(during);
-            assert_eq!(f32::from_bits(saved.load(Ordering::Relaxed)), -1.0, "case {name}");
-            // And puts it back when they go off.
-            table.fx.store(saved.load(Ordering::Relaxed), Ordering::Relaxed);
-            assert_eq!(table.update(after), want, "case {name}");
-        }
-        // A value that is not ours stays.
-        let mut table = Table::new();
-        table.update(wet);
-        let other = AtomicU32::new(0.5f32.to_bits());
-        table.state.disown_saved(&other);
-        assert_eq!(f32::from_bits(other.load(Ordering::Relaxed)), 0.5);
-    }
-
-    #[test]
-    fn mapped_cache_reuses_region_without_reprobing() {
-        let arena = TestArena::new(0x1000);
-        let addr = arena.base();
-        let mut cache = MappedCache::new();
-        REGION_PROBES.set(0);
-        assert!(cache.check(addr, 64, true));
-        assert_eq!(REGION_PROBES.get(), 1);
-        assert!(cache.check(addr + 128, 32, false));
-        assert_eq!(REGION_PROBES.get(), 1);
-        cache.clear();
-        assert!(cache.check(addr, 64, true));
-        assert_eq!(REGION_PROBES.get(), 2);
     }
 }

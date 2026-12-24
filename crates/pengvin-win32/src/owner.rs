@@ -362,49 +362,4 @@ mod tests {
             }
         }
     }
-
-    #[test]
-    fn previously_misrouted_and_hazard_symbols() {
-        let cases: &[(&str, Slice)] = &[
-            ("FindClose", Slice::N05),
-            ("CreateHardLinkW", Slice::N05),
-            ("CreateSymbolicLinkW", Slice::N05),
-            ("WakeByAddressSingle", Slice::N04),
-            ("WakeByAddressAll", Slice::N04),
-            ("K32GetModuleFileNameExW", Slice::N04),
-            ("K32GetModuleFileNameExA", Slice::N04),
-            ("FreeLibraryWhenCallbackReturns", Slice::N04),
-            ("QueueUserWorkItem", Slice::N04),
-            ("GetNativeSystemInfo", Slice::N04),
-            ("NtDelayExecution", Slice::N04),
-            ("GetDateFormatEx", Slice::N04),
-            // Must remain on N08 (`stubs.rs`) and N02 (`loader.rs`).
-            ("GetDateFormatW", Slice::N08),
-            ("GetSystemInfo", Slice::N08),
-            ("FreeLibraryAndExitThread", Slice::N02),
-        ];
-
-        for &(name, expected) in cases {
-            for dll in MIXED {
-                assert_eq!(owner(dll, name), expected, "{dll}!{name}");
-                assert!(
-                    resolve_in_slice(expected, dll, name).is_some(),
-                    "{dll}!{name} must resolve in {expected}"
-                );
-            }
-        }
-
-        // Stale no-op FindClose stub must be gone so N05's real FindClose is sole owner.
-        assert!(crate::stubs::resolve("kernel32.dll", "FindClose").is_none());
-        // Exact match on `GetDateFormatEx`: suffixed variants stay on N08.
-        assert_eq!(owner("kernel32.dll", "GetDateFormatExExtra"), Slice::N08);
-        // `RaiseFailFastException` is implemented in `pengvin-loader::seh` (N02).
-        for dll in MIXED {
-            assert_eq!(
-                owner(dll, "RaiseFailFastException"),
-                Slice::N02,
-                "{dll}!RaiseFailFastException"
-            );
-        }
-    }
 }

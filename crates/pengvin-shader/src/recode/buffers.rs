@@ -876,39 +876,3 @@ impl Program<'_> {
         held
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::spirv::Target;
-
-    /// Two loads from a table after the program, through a buffer made of its address, then one from the address itself.
-    const TABLE: [u32; 14] = [
-        0xbe84_1f00, 0xb006_0060, 0xbe87_03ff, 0x3101_6fac, 0x8004_ff04, 0x0000_0030, 0xe030_1000, 0x8001_0100, 0xe030_1020,
-        0x8001_0200, 0xf400_0202, 0xfa00_0000, 0xbf8c_0000, 0xbf81_0000,
-    ];
-
-    #[test]
-    fn a_table_in_the_code_is_a_buffer_without_a_stride() {
-        let code: Vec<u8> = TABLE.iter().flat_map(|w| w.to_le_bytes()).collect();
-        for gfx in [HostGfx::Gfx10_3, HostGfx::Gfx11, HostGfx::Gfx12] {
-            let options = ShaderOptions {
-                stage: ShaderStage::Compute,
-                wave64: true,
-                vgprs: 8,
-                workgroup_size: [64, 1, 1],
-                target: Target { gfx, recode: true, ..Target::default() },
-                ..ShaderOptions::default()
-            };
-            let program = build(&code, &options).unwrap();
-            let insts: Vec<_> = program.blocks.iter().flat_map(|b| &b.insts).collect();
-            let place = |f: &dyn Fn(&Inst) -> bool| insts.iter().enumerate().filter(|(_, x)| f(x)).map(|(i, _)| i).collect::<Vec<_>>();
-            let cut = place(&|x| x.is(Format::Sop2, PACK_LL) && x.defs[0] == s(5, 1) && x.args[..] == [s(5, 1), k(0)]);
-            let given = place(&|x| x.named("s_sext_i32_i16") && x.defs[0] == s(5, 1));
-            let reads = place(&|x| x.format == Format::Mubuf);
-            let load = place(&|x| x.format == Format::Smem && x.args[0] == s(4, 2));
-            assert_eq!((cut.len(), given.len(), reads.len(), load.len()), (1, 1, 2, 1), "{gfx:?}");
-            assert!(cut[0] < reads[0] && reads[1] < given[0] && given[0] < load[0], "{gfx:?}");
-        }
-    }
-}

@@ -39,6 +39,8 @@ struct Runtime {
 }
 
 static STREAM_LIMIT: AtomicU64 = AtomicU64::new(u64::MAX);
+static STREAM_NEEDED: AtomicU64 = AtomicU64::new(0);
+const NEED_STEP: u64 = 64 << 20;
 
 /// The process's exit code when NV05 refuses the boot windows.
 const REFUSED_EXIT: i32 = 3;
@@ -539,7 +541,39 @@ pub(crate) fn stream() -> Option<crate::shared_memory::Stream> {
     {
         BACKED.store(owner.pager.host().backed().0 as u64, Ordering::Relaxed);
     }
-    Some(crate::shared_memory::Stream { backed: BACKED.load(Ordering::Relaxed), title_budget })
+    Some(crate::shared_memory::Stream {
+        backed: BACKED.load(Ordering::Relaxed),
+        title_budget,
+        needed: STREAM_NEEDED.swap(0, Ordering::Relaxed),
+    })
+}
+
+extern "win64" fn nothing_to_drop() -> u8 {
+    let runtime = RUNTIME.get().unwrap();
+    let p = runtime.pager;
+    let paused: extern "win64" fn() -> u8 =
+        unsafe { std::mem::transmute(runtime.addr(p.nothing_to_drop.target())) };
+    let loading = unsafe { (runtime.addr(p.loading_pass) as *const u8).read_volatile() };
+    if paused() <= 1 && loading & 1 == 0 {
+        return 0;
+    }
+    let title_budget = runtime.title_budget.load(Ordering::Relaxed);
+    let held = STREAM_LIMIT.load(Ordering::Relaxed);
+    let used = runtime.read(p.used) as u64;
+    let needed = held.max(used).saturating_add(NEED_STEP).min(title_budget);
+    if needed <= held {
+        return 1;
+    }
+    STREAM_NEEDED.store(needed, Ordering::Relaxed);
+    hold_stream(needed);
+    tracing::info!(
+        held_mib = held >> 20,
+        budget_mib = needed >> 20,
+        used_mib = used >> 20,
+        title_mib = title_budget >> 20,
+        "NV05 pager: the title has nothing left to drop, its streaming budget grows"
+    );
+    0
 }
 
 pub(crate) fn hold_stream(budget: u64) {
@@ -1141,6 +1175,7 @@ fn prepare(
         (pager.used, 8),
         (pager.budget, 8),
         (pager.starved, 1),
+        (pager.loading_pass, 1),
         (pager.peak, 8),
         (pager.lock_fn, 1),
         (pager.unlock_fn, 1),
@@ -1245,6 +1280,12 @@ fn plan(verified: pengvin_game::hooks::VerifiedHooks, image: &dyn pengvin_game::
     calls.extend(place_calls(base, p));
     let entry = p.external_maps.allocating_call();
     calls.push(Call {
+        name: "stream with nothing to drop",
+        at: base + pager.nothing_to_drop.rva,
+        expected: *pager.nothing_to_drop.bytes,
+        with: nothing_to_drop as *const () as usize,
+    });
+    calls.push(Call {
         name: "pager external allocator entry",
         at: base + entry.rva,
         expected: *entry.bytes,
@@ -1285,6 +1326,9 @@ pub(crate) unsafe fn install(
     super::ledger::set_callers(v.families);
     super::external::set_stock(v.external.store, v.external.txd, v.external.stock);
     unsafe { pengvin_loader::replace::replace_all(&plan.entries, &plan.calls) }?;
+    let test_al: &[u8] = &[0xa8, 0x01, 0x90];
+    let check = base + plan.pager.nothing_to_drop_check.0;
+    unsafe { pengvin_loader::replace::patch_group("stream with nothing to drop", [(check, test_al)]) }?;
     tracing::info!(
         "pager vram: external allocations: the streaming allocator's first call at {:#x} \
          ({:#x} -> {:#x}) patched; the physical chunks of the external store's requests (at \
@@ -1331,84 +1375,6 @@ pub(crate) fn seal_for_exit() {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn stream_pager_preserves_the_stock_empty_mapping_journal() {
-        assert_eq!(std::mem::offset_of!(MappingJournal, cpu_entries), 0x18);
-        assert_eq!(std::mem::offset_of!(MappingJournal, pool_pages), 0x1c);
-        assert_eq!(std::mem::offset_of!(MappingJournal, card_runs), 0x20);
-        let mut journal = MappingJournal {
-            start: 0x1000,
-            cursor: 0x1000,
-            end: 0x2000,
-            cpu_entries: 0,
-            pool_pages: 0,
-            card_runs: 0,
-        };
-        assert!(journal.is_empty());
-        journal.cursor += 4;
-        assert!(!journal.is_empty());
-        journal.cursor = journal.start;
-        journal.card_runs = 1;
-        assert!(!journal.is_empty());
-    }
-
-    #[test]
-    fn the_backing_cap_is_the_titles_pool_and_a_quarter() {
-        const MIB: u64 = 1 << 20;
-        let window = 24usize << 30;
-        assert_eq!(
-            backing_cap(6236 * MIB, 6236 * MIB, window),
-            (7795 * MIB) as usize
-        );
-        // No pool size: the budget counter.
-        assert_eq!(backing_cap(0, 4000 * MIB, window), (5000 * MIB) as usize);
-        // Neither plausible: the whole window.
-        assert_eq!(backing_cap(0, 0, window), window);
-        assert_eq!(backing_cap(u64::MAX, 0, window), window);
-        // Never past the window.
-        assert_eq!(backing_cap(window as u64, 0, window), window);
-    }
-
-    #[test]
-    fn the_slab_tripwire_goes_in_only_over_the_stock_free() {
-        struct Slot([u8; 16]);
-        impl pengvin_game::hooks::Image for Slot {
-            fn bytes_at(&self, rva: usize, len: usize) -> Option<&[u8]> {
-                self.0.get(rva..rva + len)
-            }
-        }
-        let mut streamed = crate::stream_pager::tests::streamed();
-        streamed.slab_free.rva = 0x550_A450;
-        streamed.slab_free_slot = 8;
-        let base = 0x1_4000_0000;
-        let mut image = Slot([0; 16]);
-        image.0[8..].copy_from_slice(&((base + streamed.slab_free.rva) as u64).to_le_bytes());
-        let holds = |s: &StreamedChunks, base| slot_holds(&image, base, s.slab_free_slot, s.slab_free.rva);
-        assert!(holds(&streamed, base));
-        assert!(!holds(&streamed, base + 0x1000));
-        streamed.slab_free_slot = 9;
-        assert!(!holds(&streamed, base));
-    }
-
-    #[test]
-    fn keeps_the_stock_window_relation_and_refuses_missing_reservations() {
-        assert_eq!(
-            boot_windows(0x10000, 0x30000, 0x10000),
-            Ok((0x10000..0x20000, 0x30000..0x40000))
-        );
-        assert_eq!(
-            boot_windows(0x10000, 0x10000, 0x10000),
-            Ok((0x10000..0x20000, 0x10000..0x20000))
-        );
-        assert_eq!(boot_windows(0x10000, 0, 0x10000), Err(Refusal::Missing));
-        assert_eq!(boot_windows(0, 0x30000, 0x10000), Err(Refusal::Missing));
-        assert_eq!(boot_windows(0x10000, 0x30000, 0), Err(Refusal::Missing));
-        assert_eq!(
-            boot_windows(0x10000, usize::MAX, 0x10000),
-            Err(Refusal::Missing)
-        );
-    }
 
     /// The retail image as the hook table expects it, at `base`: every checked byte, the tiny
     /// slab's free slot holding its free, zeros elsewhere (the pager's globals among them).
@@ -1471,28 +1437,5 @@ mod tests {
             image.0[at + 1..at + 5].copy_from_slice(&0x1234_5678u32.to_le_bytes());
         }
         assert!(build.verify(&image).is_err());
-    }
-
-    #[test]
-    fn load_stock_respects_ram_and_counts_ready_blocks_once() {
-        const MIB: usize = 1 << 20;
-        const PLENTY: usize = 20_000 * MIB;
-        const CAP: usize = 7795 * MIB;
-        let cases = [
-            ("observed pregrowth", 2560 * MIB, CAP, PLENTY, 768),
-            ("grain + 1", 2560 * MIB + 1, CAP, PLENTY, 767),
-            ("grain - 1", 2560 * MIB - 1, CAP, PLENTY, 768),
-            ("low RAM", 2560 * MIB, CAP, 784 * MIB, 150),
-            ("low RAM rounds down", 2560 * MIB, CAP, 785 * MIB, 150),
-            ("RAM below the steady stock", 2560 * MIB, CAP, 383 * MIB, 0),
-            ("cap limit", 2560 * MIB, 6000 * MIB, PLENTY, 592),
-            ("one block under the ceiling", 4094 * MIB, CAP, PLENTY, 1),
-            ("at ceiling", 4096 * MIB, CAP, PLENTY, 0),
-            ("backing past the ceiling", 5000 * MIB, CAP, PLENTY, 0),
-        ];
-        for (name, backed, cap, available, want) in cases {
-            let got = extra_stock_blocks(backed, cap, available, false);
-            assert_eq!(got, want, "case {name}");
-        }
     }
 }

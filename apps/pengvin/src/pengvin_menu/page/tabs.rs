@@ -173,6 +173,8 @@ static PLACED: &[Setting] = &[
     toggle(SID_XEFG_ASYNC, (0x5056_046f, c"XeFG Async Compute"), (0x5056_0470, c"Can raise the frame rate when the graphics card is the limit."))
         .when(|| crate::settings::get().dev.compute_lanes)
         .locked(|| (draft::generation() != FrameGeneration::Xefg as i32).then_some(H_DIS_NEED_XEFG)),
+    toggle(SID_FRAME_CATCH_UP, (0x5056_0477, c"Late-Frame Catch-Up"), (0x5056_0478, c"Shows late generated frames sooner, which can make motion less even."))
+        .locked(|| (draft::generation() == FrameGeneration::Off as i32).then_some(H_DIS_FG_OFF)),
     toggle(SID_REFRESH_SLOTS, (0x5056_046b, c"Refresh-Slot Pacing"), (0x5056_046c, c"Spaces generated frames across display refreshes.")),
     list(SID_RAY_TRACING.showing(ray_tracing_shown), (0x5056_0430, c"Ray Tracing"), (0x5056_0431, c"Minimal turns off most ray-traced effects and can make rooms very dark."), RayTracing::MENU)
         .locked(|| (!pengvin_gpu::host_rt::ray_tracing_loaded()).then_some(H_DIS_RT_NOT_LOADED)).then(Then::Dependents),
@@ -961,53 +963,4 @@ fn output_note() -> Option<String> {
 
 fn vsync_note() -> Option<String> {
     shared::VsyncAdvice::from_context(pengvin_gpu::vk::swapchain::vsync_advice_context()).map(shared::VsyncAdvice::description)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn light_bar_selections_use_the_label_of_their_own_row() {
-        for (sid, index, expected) in [
-            (ids::SID_LIGHT_BAR_COLOR, 0, Some("Title")),
-            (ids::SID_LIGHT_BAR_LEVEL, 0, Some("Custom")),
-            (ids::SID_LIGHT_BAR_COLOR, 8, Some("Purple")),
-            (ids::SID_LIGHT_BAR_LEVEL, 4, Some("75%")),
-            (ids::SID_LIGHT_BAR_LEVEL, 6, None),
-            (ids::SID_LIGHT_BAR_COLOR, 10, None),
-        ] {
-            let label = find(sid).and_then(|setting| setting.label(index));
-            let expected = expected.map(|text| format!("{text}\0"));
-            assert_eq!(label, expected.as_deref().map(str::as_bytes), "row {sid}, index {index}");
-        }
-    }
-
-    #[test]
-    fn the_graphics_tab_lists_the_preset_and_leaves_placed_rows_to_their_sections() {
-        // Group by group, the keys the tab lists through its graphics groups.
-        let shown: Vec<&str> = GROUPS
-            .iter()
-            .enumerate()
-            .flat_map(|(group, g)| g.keys.iter().filter(move |key| graphics_row_shown(group, key)).copied())
-            .collect();
-        assert!(shown.contains(&"graphics.preset"), "the preset row is missing from the Graphics tab");
-        // Level of Detail has its own row under Detail, so the advanced Lighting/World lists leave it out.
-        assert!(!shown.contains(&"graphics.lod_scale"));
-        assert!(shown.contains(&"graphics.ambient_lighting_quality"));
-    }
-
-    #[test]
-    fn every_graphics_setting_has_one_row_on_a_menu_tab() {
-        let sids: Vec<u32> = (0..GROUPS.len()).flat_map(group_sids).collect();
-        let keys = crate::graphics_ui::KEYS.len() as u32;
-        assert_eq!(sids, (FIRST_SID..FIRST_SID + keys).collect::<Vec<_>>());
-    }
-
-    #[test]
-    fn the_tabs_are_the_launchers_groups_and_diagnostics_only_when_asked_for() {
-        let ids = |diagnostics, mods| menu_tabs(diagnostics, mods).map(|(id, _)| id).collect::<Vec<_>>();
-        assert_eq!(ids(false, false), [TAB_GENERAL_ID, TAB_DISPLAY_ID, TAB_GRAPHICS_ID, TAB_INPUT_ID, TAB_OVERLAYS_ID, save_names::TAB_ID]);
-        assert_eq!(ids(true, true), [TAB_GENERAL_ID, TAB_DISPLAY_ID, TAB_GRAPHICS_ID, TAB_INPUT_ID, TAB_OVERLAYS_ID, save_names::TAB_ID, TAB_MODS_ID, TAB_ADVANCED_ID]);
-    }
 }

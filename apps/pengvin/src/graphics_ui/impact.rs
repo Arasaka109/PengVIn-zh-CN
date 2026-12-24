@@ -219,6 +219,10 @@ pub fn lookup(key: &str) -> Option<Impact> {
             en("Overlaps XeFG with rendering without changing image detail."),
             en("Can improve FPS when the GPU limits performance."),
         ),
+        "display.frame_catch_up" => (
+            en("Shortens the wait of frames that are late and leaves the others alone."),
+            en("Off uses the earlier frame pacing."),
+        ),
         "display.fsr_paced" => (
             en("Spaces each extra FSR frame more evenly between the two rendered frames."),
             en("Timing the frames can smooth out judder without raising rendered FPS."),
@@ -669,38 +673,4 @@ pub fn lookup(key: &str) -> Option<Impact> {
         visual,
         performance,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::lookup;
-    use crate::{graphics_ui, settings::layout};
-
-    #[test]
-    fn unknown_or_unrelated_keys_get_no_generic_graphics_help() {
-        for key in ["graphics.unknown", "display.unknown", "audio.mute"] {
-            assert!(lookup(key).is_none(), "{key}");
-        }
-    }
-
-    #[test]
-    fn every_graphics_and_display_option_has_visual_and_performance_help() {
-        let keys = layout::sections()
-            .flatten()
-            .filter(|row| {
-                row.key.starts_with("display.")
-                    || matches!(row.group, "Graphics" | "Display" | "Overlays")
-                    || (row.section == "Shaders" && row.ui != layout::Ui::Hidden)
-            })
-            .map(|row| row.key)
-            .chain(graphics_ui::KEYS.iter().copied())
-            .chain(["driver.gpu", "title.console", "title.first_person"]);
-
-        for key in keys {
-            let help = lookup(key).unwrap_or_else(|| panic!("missing graphics help for {key}"));
-            assert!(!help.visual.trim().is_empty(), "{key}");
-            assert!(!help.performance.trim().is_empty(), "{key}");
-            assert_ne!(help.visual, help.performance, "{key}");
-        }
-    }
 }

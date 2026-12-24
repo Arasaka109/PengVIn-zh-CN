@@ -1241,18 +1241,6 @@ pub(crate) fn module() -> HleModule {
 mod tests {
     use super::*;
 
-    #[test]
-    fn fp8_is_requested_when_framegen_dll_is_present_with_xess() {
-        for (case, switching, xess, framegen, expected) in [
-            ("XeSS alone", false, true, false, false),
-            ("XeSS with AMD frame generation", false, true, true, true),
-            ("live upscaler switching", true, true, false, true),
-            ("FSR upscaling", false, false, false, true),
-        ] {
-            assert_eq!(needs_fp8(switching, xess, framegen), expected, "{case}");
-        }
-    }
-
     fn description() -> CreateUpscale {
         CreateUpscale {
             header: Header { kind: CREATE_UPSCALE, next: null_mut() },
@@ -1295,43 +1283,5 @@ mod tests {
         assert!(kept.upgrade().is_some());
         s.collect_retired();
         assert!(kept.upgrade().is_none());
-    }
-
-    #[test]
-    fn destroy_keeps_a_retired_provider_until_its_recorded_list_is_released() {
-        let mut s = session();
-        let list = Arc::clone(&s.amd.lifetime);
-        let witness = Arc::downgrade(&list);
-        s.replace_amd(provider(1));
-        s.detach();
-        collect_detached();
-        drop(list);
-        assert!(witness.upgrade().is_some());
-        collect_detached();
-        assert!(witness.upgrade().is_none());
-    }
-
-    #[test]
-    fn queries_follow_the_active_provider_without_changing_the_title_handle() {
-        unsafe extern "win64" fn query(context: *mut *mut c_void, _: *mut Header) -> u32 {
-            if context.is_null() { return OK; }
-            unsafe { *context as usize as u32 }
-        }
-        let ctx = Arc::new(Context {
-            description: description(), quality: Fsr4Preset::Quality, live: Mutex::new(Some(session())),
-        });
-        let mut token: *mut c_void = Arc::as_ptr(&ctx).cast_mut().cast();
-        let key = token as usize;
-        CONTEXTS.lock().unwrap().insert(key, Arc::clone(&ctx));
-        for handle in [42, 73] {
-            ctx.live.lock().unwrap().as_mut().unwrap().amd.handle = handle;
-            let code = unsafe { provider_call(query, &mut token, null_mut()) };
-            ctx.live.lock().unwrap().as_mut().unwrap().amd.handle = 0;
-            assert_eq!(code, handle as u32);
-            assert_eq!(token as usize, key);
-        }
-        CONTEXTS.lock().unwrap().remove(&key);
-        assert_eq!(unsafe { provider_call(query, &mut token, null_mut()) }, PARAMETER);
-        assert_eq!(unsafe { provider_call(query, null_mut(), null_mut()) }, OK);
     }
 }

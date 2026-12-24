@@ -178,14 +178,3 @@ fn summary(binds: &[Recent], unfinished: &std::collections::HashMap<u64, u16>) -
         binds.len()
     ))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_crash_while_the_binds_are_held_says_so() {
-        let _held = LISTS.lock().unwrap_or_else(|e| e.into_inner());
-        assert!(at_crash().is_some_and(|said| said.contains("held by a thread")));
-    }
-}

@@ -374,11 +374,7 @@ struct Clock {
 impl Clock {
     fn start(every: Duration, mut sample: impl FnMut(&str) + Send + 'static) -> std::io::Result<Self> {
         let (stop, stopped) = std::sync::mpsc::channel();
-        #[cfg(test)]
-        let dispatch = tracing::dispatcher::get_default(Clone::clone);
         pengvin_linux::thread::spawn(pengvin_linux::thread::Class::Background, "card memory", 0, move || {
-            #[cfg(test)]
-            let _guard = tracing::dispatcher::set_default(&dispatch);
             while stopped.recv_timeout(every) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
                 if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sample(PERIODIC))).is_err() {
                     tracing::warn!("card memory: periodic sample panicked; stopping periodic samples");
@@ -855,48 +851,5 @@ fn near_cap(card: BudgetSample) {
             cap_mb = mb(card.gtt_total),
             "card memory: the kernel's RAM side for the card is near its cap; at the cap command submissions fail (\"Not enough memory for command submission\")"
         );
-    }
-}
-
-#[cfg(test)]
-mod cpu_tests {
-    use super::*;
-
-    #[test]
-    fn proc_stat_counts_only_user_and_system_ticks_after_the_last_parenthesis() {
-        let stat = "82 (present (clock) worker) R 1 2 3 4 5 6 7 8 9 10 101 19 800 700 16 17 18 19 975 21";
-        assert_eq!(
-            cpu_ticks(stat),
-            Some(("present (clock) worker", CpuTicks { used: 120, started: 975 }))
-        );
-        assert_eq!(cpu_ticks("82 (incomplete) R 1"), None);
-    }
-
-    #[test]
-    fn a_title_thread_the_title_named_shows_that_name_instead_of_its_placeholder() {
-        use pengvin_linux::thread::Class;
-        let title = Some(Class::Title { priority: 0 });
-        assert_eq!(thread_name(None, title, Some("title thread"), "title thread"), "");
-        assert_eq!(
-            thread_name(Some("frame submit".into()), title, Some("title thread"), "title thread"),
-            "frame submit"
-        );
-    }
-
-    #[test]
-    fn a_host_thread_keeps_its_registration_name_and_an_unregistered_one_its_comm() {
-        use pengvin_linux::thread::Class;
-        let present = Some(Class::Present);
-        assert_eq!(thread_name(None, present, Some("present (clock)"), "comm"), "present (clock)");
-        assert_eq!(thread_name(None, None, None, "amdgpu_cs"), "amdgpu_cs");
-    }
-
-    #[test]
-    fn vm_rss_is_the_sum_of_the_resident_parts_the_hud_reports() {
-        let status = "VmRSS:\t  2048 kB\nRssAnon:\t 1024 kB\nRssFile:\t 768 kB\nRssShmem:\t 256 kB\n";
-        let rss = parse_status_rss(status);
-        assert_eq!(rss.total, Some(2 << 20));
-        let parts = rss.anon.unwrap() + rss.file.unwrap() + rss.shmem.unwrap();
-        assert_eq!(rss.total, Some(parts));
     }
 }

@@ -13,9 +13,11 @@ use crate::thread::collect::{self, Registers};
 use crate::{clock, fault};
 
 const MAGIC: u32 = 0x5243_5650;
-const VERSION: u32 = 4;
+const VERSION: u32 = 5;
 const PR_SET_PTRACER: c_int = 0x5961_6d61;
 const PAGE_FAULT: i64 = 14;
+const ASKED: u32 = 1;
+const ANSWERED: u32 = 2;
 
 pub const EVENTS: usize = 8;
 pub const SLOTS: usize = 768;
@@ -174,6 +176,7 @@ struct Shared {
     stack_owner: AtomicU32,
     armed: AtomicU32,
     panics: AtomicU32,
+    overdue: AtomicU32,
     stack_base: AtomicU64,
     stack: Bytes<STACK>,
     events: [Event; EVENTS],
@@ -306,6 +309,20 @@ pub fn stage(stage: Stage) {
     if let Some(shared) = shared() {
         shared.stage.fetch_max(stage as u32, Ordering::Release);
     }
+}
+
+pub fn overdue() {
+    let Some(shared) = shared() else {
+        return;
+    };
+    shared.overdue.store(ASKED, Ordering::Release);
+    shared.published.fetch_add(1, Ordering::AcqRel);
+    wake(&shared.published);
+    if shared.listening.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let patience = Duration::from_millis(u64::from(shared.patience_ms.load(Ordering::Relaxed)));
+    until(&shared.overdue, patience, |overdue| overdue != ASKED);
 }
 
 pub fn image(base: u64, path: &[u8]) {
@@ -637,6 +654,16 @@ impl Host {
         Stage::of(self.shared().stage.load(Ordering::Acquire))
     }
 
+    pub fn overdue(&self) -> bool {
+        self.shared().overdue.load(Ordering::Acquire) == ASKED
+    }
+
+    pub fn answer_overdue(&self) {
+        let shared = self.shared();
+        shared.overdue.store(ANSWERED, Ordering::Release);
+        wake(&shared.overdue);
+    }
+
     pub fn mod_faults(&self) -> u32 {
         self.shared().mod_faults.load(Ordering::Relaxed)
     }
@@ -797,6 +824,7 @@ impl Drop for Host {
     fn drop(&mut self) {
         self.shared().listening.store(0, Ordering::Release);
         self.release();
+        self.answer_overdue();
         for index in 0..EVENTS {
             self.serve(index);
         }

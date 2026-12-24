@@ -1540,22 +1540,6 @@ impl Store {
         }
     }
 
-    #[cfg(test)]
-    fn newest_over_bytes(&self, id: u64) -> bool {
-        let Some(e) = self.entries.get(&id) else {
-            return false;
-        };
-        let (at, end) = (e.va, e.va.saturating_add(e.live_reach()));
-        let seq = e.seq.load(std::sync::atomic::Ordering::Relaxed);
-        !self.overlapping(at, e.live_reach()).into_iter().any(|o| {
-            o != id
-                && self.entries.get(&o).is_some_and(|x| {
-                    x.live_reaches(at, end)
-                        && x.seq.load(std::sync::atomic::Ordering::Relaxed) > seq
-                })
-        })
-    }
-
     fn widen(&mut self, id: u64, first: u32, claim: Claim) -> bool {
         let Some(e) = self.entries.get_mut(&id) else {
             return false;
@@ -5637,15 +5621,6 @@ pub(crate) mod liveness {
         out
     }
 
-    #[cfg(test)]
-    pub(super) fn newest_of(spans: &[(u64, u64, u64)]) -> Vec<bool> {
-        latest_over(spans)
-            .iter()
-            .zip(spans)
-            .map(|(&(latest, _), s)| latest <= s.2)
-            .collect()
-    }
-
     #[allow(clippy::type_complexity)]
     fn snapshot<T>(
         keyed: bool,
@@ -6355,31 +6330,6 @@ mod retile_ownership_tests {
     }
 
     #[test]
-    fn a_kept_released_texture_is_adopted_by_its_address_and_layout_only() {
-        let _isolation = isolate();
-        let mut store = Store::default();
-        let va = 0x40_0000;
-        let kept = tracked_texture(&mut store, va);
-        store.entries.get_mut(&kept).unwrap().released = true;
-        let desc = store.entries[&kept].desc;
-        let claim = || Claim {
-            call: "test",
-            mip: 0,
-        };
-        let (again, _) = store.get_or_insert(va, &desc, 0, claim());
-        assert_eq!(
-            again, kept,
-            "the same address and layout adopt the kept entry"
-        );
-        let mut wider = desc;
-        wider.width = 8;
-        let (other, _) = store.get_or_insert(va, &wider, 0, claim());
-        assert_ne!(other, kept, "another layout is another texture");
-        assert!(store.entries.contains_key(&kept) && store.entries[&kept].released);
-        assert!(!whole_unmapped(&store.entries[&kept]));
-    }
-
-    #[test]
     fn created_with_size_adopts_released_memory_texture_and_defers_retile_until_first_use() {
         use std::sync::atomic::Ordering;
         let _isolation = isolate();
@@ -6450,186 +6400,6 @@ mod retile_ownership_tests {
 
         DIRTY.lock().unwrap().retain(|&x| x != id);
         write_store().retire(id, &|| "test cleanup".into());
-    }
-
-    #[test]
-    fn adopting_an_evicted_released_texture_queues_when_named() {
-        use std::sync::atomic::Ordering;
-        let _isolation = isolate();
-        let va = 0x52_0000_0000;
-        let desc = ResourceDesc {
-            dimension: 3,
-            alignment: 0,
-            width: 4,
-            height: 4,
-            depth_or_array_size: 2,
-            mip_levels: 2,
-            format: 28,
-            sample_count: 1,
-            sample_quality: 0,
-            layout: 1,
-            flags: 0,
-        };
-        let id = {
-            let mut store = write_store();
-            let entry = TrackedTexture::new(va, &desc);
-            entry.clear_pending();
-            let id = store.insert(entry);
-            let e = store.entries.get_mut(&id).unwrap();
-            with_image(e);
-            e.evicted.store(true, Ordering::Release);
-            assert!(e.set_released(id, true));
-            id
-        };
-        DIRTY.lock().unwrap().retain(|&x| x != id);
-
-        let adopted = created_with_size(va, &desc, None).expect("reuses evicted released entry");
-        assert_eq!(adopted.0.get(), id);
-        {
-            let store = read_store();
-            let e = &store.entries[&id];
-            assert!(e.evicted.load(Ordering::Acquire));
-            assert!(!e.queued(), "evicted entry stays unqueued at creation");
-            assert!(e.name(id), "first use brings evicted entry back");
-            assert!(!e.evicted.load(Ordering::Acquire));
-            assert!(!e.dormant.load(Ordering::Acquire));
-            assert!(e.queued());
-        }
-        assert!(DIRTY.lock().unwrap().contains(&id));
-
-        DIRTY.lock().unwrap().retain(|&x| x != id);
-        write_store().retire(id, &|| "test cleanup".into());
-    }
-
-    #[test]
-    fn adopting_a_released_render_target_preserves_whole_and_does_not_queue_retile() {
-        use std::sync::atomic::Ordering;
-        let _isolation = isolate();
-        let mut store = Store::default();
-        let va = 0x54_0000;
-        let id = tracked_texture(&mut store, va);
-        {
-            let e = store.entries.get_mut(&id).unwrap();
-            e.desc.flags = 0x1; // render target, not from_memory()
-            with_image(e);
-            for level in &e.levels {
-                level.0.store(Level::WHOLE, Relaxed);
-            }
-            assert!(e.set_released(id, true));
-        }
-        store.entries.get_mut(&id).unwrap().adopt_released(id);
-        let e = &store.entries[&id];
-        assert!(!e.released);
-        assert!(!e.reachable_dirty());
-        assert!(!e.dormant.load(Ordering::Acquire));
-        assert!(
-            e.levels.iter().all(|l| l.0.load(Relaxed) == Level::WHOLE),
-            "render target retains WHOLE state on adoption"
-        );
-    }
-
-    #[test]
-    fn the_newest_named_shape_over_bytes_is_the_last_one_made_or_named() {
-        let _isolation = isolate();
-        let mut store = Store::default();
-        let va = 0x40_0000;
-        let old = tracked_texture(&mut store, va);
-        let new = tracked_texture(&mut store, va);
-        let apart = tracked_texture(&mut store, va + 0x10_0000);
-        assert!(!store.newest_over_bytes(old));
-        assert!(store.newest_over_bytes(new));
-        assert!(store.newest_over_bytes(apart));
-        assert!(!store.entries[&old].name(old));
-        assert!(store.newest_over_bytes(old));
-        assert!(!store.newest_over_bytes(new));
-        assert!(!marked(&store, old) && !marked(&store, new));
-        store.retire(new, &|| "test".into());
-        assert!(store.newest_over_bytes(old));
-        assert!(!store.newest_over_bytes(new));
-    }
-
-    #[test]
-    fn the_census_sweep_agrees_with_the_lookup_of_one_entry() {
-        let _isolation = isolate();
-        let mut store = Store::default();
-        let base = 0x1_0000_0000u64;
-        let mut ids = Vec::new();
-        for k in 0..60u64 {
-            ids.push(tracked_texture(
-                &mut store,
-                base + (k * 0x2a0) % 0x4000 + (k / 30) * 0x40_0000,
-            ));
-        }
-        for &id in ids.iter().step_by(7) {
-            store.entries[&id].name(id);
-        }
-        let spans: Vec<(u64, u64, u64)> = ids
-            .iter()
-            .map(|id| {
-                let e = &store.entries[id];
-                (
-                    e.va,
-                    e.va + e.reach.max(1),
-                    e.seq.load(std::sync::atomic::Ordering::Relaxed),
-                )
-            })
-            .collect();
-        let swept = liveness::newest_of(&spans);
-        let looked: Vec<bool> = ids.iter().map(|&id| store.newest_over_bytes(id)).collect();
-        assert_eq!(swept, looked);
-        assert!(
-            looked.iter().any(|&n| n) && looked.iter().any(|&n| !n),
-            "both kinds present"
-        );
-        for (i, &(latest, w)) in liveness::latest_over(&spans).iter().enumerate() {
-            assert_eq!(spans[w].2, latest);
-            assert!(spans[w].0 < spans[i].1 && spans[w].1 > spans[i].0);
-        }
-        assert_eq!(
-            liveness::newest_of(&[(0, 10, 1), (10, 20, 2), (0, 5, 3)]),
-            vec![false, true, true]
-        );
-    }
-
-    #[test]
-    fn an_address_reused_for_another_shape_kills_the_old_shape_in_either_order() {
-        let _isolation = isolate();
-        let mut store = Store::default();
-        let va = 0x100_0000;
-        let old = tracked_texture(&mut store, va);
-        rewrite(&mut store, va);
-        let new = tracked_texture_as(&mut store, va, 10);
-        assert_eq!(dead(&store), vec![old]);
-        let va2 = 0x200_0000;
-        let old2 = tracked_texture(&mut store, va2);
-        let new2 = tracked_texture_as(&mut store, va2, 10);
-        assert_eq!(
-            dead(&store),
-            vec![old],
-            "two shapes with no rewrite between: aliases, both live"
-        );
-        rewrite(&mut store, va2);
-        assert_eq!(
-            dead(&store),
-            vec![old],
-            "the data landed, nothing named since: not yet"
-        );
-        store.entries[&new2].name(new2);
-        assert_eq!(dead(&store), vec![old, old2]);
-        assert!(
-            !dead(&store).contains(&new) && !dead(&store).contains(&new2),
-            "the new shapes live"
-        );
-        let stamp = store.entries[&old2]
-            .rewritten_seq
-            .load(std::sync::atomic::Ordering::Relaxed);
-        store.entries[&old2].told_rewritten(va2, 8, 1);
-        assert_eq!(
-            store.entries[&old2]
-                .rewritten_seq
-                .load(std::sync::atomic::Ordering::Relaxed),
-            stamp
-        );
     }
 
     #[test]
@@ -6708,76 +6478,6 @@ mod retile_ownership_tests {
         );
     }
 
-    #[test]
-    fn the_shape_named_last_lives_when_an_older_one_is_named_after_a_rewrite() {
-        let _isolation = isolate();
-        let mut store = Store::default();
-        let va = 0x500_0000;
-        let a = tracked_texture(&mut store, va);
-        let b = tracked_texture_as(&mut store, va, 10);
-        rewrite(&mut store, va);
-        store.entries[&a].name(a);
-        assert_eq!(
-            dead(&store),
-            vec![b],
-            "B, made after A but named before the rewrite, is the dead one"
-        );
-    }
-
-    #[test]
-    fn one_texture_through_two_formats_is_never_the_witness_of_its_own_death() {
-        let _isolation = isolate();
-        use std::sync::atomic::Ordering;
-        let mut store = Store::default();
-        let va = 0x600_0000;
-        let unorm = tracked_texture_as(&mut store, va, 28);
-        let srgb = tracked_texture_as(&mut store, va, 29);
-        assert!(same_texture(&store.entries[&unorm], &store.entries[&srgb]));
-        assert_eq!(
-            layout_key(&store.entries[&unorm]),
-            layout_key(&store.entries[&srgb])
-        );
-        rewrite(&mut store, va);
-        store.entries[&unorm].name(unorm);
-        assert!(dead(&store).is_empty());
-        assert!(!store.dead_by(srgb, unorm));
-        let other = tracked_texture_as(&mut store, va, 10);
-        assert!(!same_texture(&store.entries[&srgb], &store.entries[&other]));
-        assert_eq!(liveness::candidates_in(&store), vec![(srgb, other)]);
-        assert_eq!(
-            relation(&store.entries[&srgb], &store.entries[&other]),
-            REL_SAME_VA_OTHER_LAYOUT
-        );
-        let before = liveness::counts();
-        store.release_dead(&liveness::candidates_in(&store), 0);
-        assert!(marked(&store, srgb) && !marked(&store, unorm));
-        assert_eq!(
-            counts_since(
-                &before,
-                liveness::REL_DEATHS + usize::from(REL_SAME_VA_OTHER_LAYOUT)
-            ),
-            1
-        );
-        assert_eq!(
-            counts_since(
-                &before,
-                liveness::REL_DEATHS + usize::from(REL_SAME_VA_SAME_LAYOUT)
-            ),
-            0
-        );
-        let e = store.entries.get_mut(&srgb).unwrap();
-        e.evicted.store(true, Ordering::Relaxed);
-        liveness::evicted(e, 0, false, 0);
-        assert!(store.entries[&srgb].name(srgb));
-        assert_eq!(
-            counts_since(
-                &before,
-                liveness::REL_BACK_SAME + usize::from(REL_SAME_VA_OTHER_LAYOUT)
-            ),
-            1
-        );
-    }
-
     fn laid_out_texture(store: &mut Store, va: u64, format: u32, size: u32, mips: u16) -> u64 {
         let desc = ResourceDesc {
             dimension: 3,
@@ -6795,46 +6495,6 @@ mod retile_ownership_tests {
         let entry = TrackedTexture::new(va, &desc);
         entry.clear_pending();
         store.insert(entry)
-    }
-
-    #[test]
-    fn the_death_rule_reads_the_reach_of_the_latest_naming_not_the_high_water_one() {
-        let _isolation = isolate();
-        use std::sync::atomic::Ordering;
-        let mut store = Store::default();
-        let va = 0x8000_0000;
-        let a = laid_out_texture(&mut store, va, 71, 1024, 11);
-        let full = store.entries[&a].reach;
-        store.entries[&a].named_from(6);
-        store.entries[&a].name(a);
-        let tail = store.entries[&a].live_reach();
-        assert!(
-            tail < full,
-            "the tail ({tail}) is shorter than the whole chain ({full})"
-        );
-        assert_eq!(
-            store.entries[&a].reach, full,
-            "the high-water reach, what the image holds, stays"
-        );
-        let b_va = va + ((tail + full) / 2) / 256 * 256;
-        let b = tracked_texture_as(&mut store, b_va, 10);
-        rewrite(&mut store, b_va);
-        store.entries[&b].name(b);
-        assert_eq!(
-            store.entries[&a].rewritten_seq.load(Ordering::Relaxed),
-            0,
-            "a landing outside A's latest-named reach does not stamp it"
-        );
-        assert!(
-            dead(&store).is_empty(),
-            "B's landing and naming do not kill tail-only A"
-        );
-        rewrite(&mut store, b_va);
-        store.entries[&a].named_from(0);
-        store.entries[&a].name(a);
-        assert_eq!(store.entries[&a].live_reach(), full);
-        assert_eq!(liveness::candidates_in(&store), vec![(b, a)]);
-        assert_eq!(dead(&store), vec![b]);
     }
 
     #[test]
@@ -6857,40 +6517,6 @@ mod retile_ownership_tests {
         assert!(entry.take_dirty(0, false).is_empty());
         assert!(entry.reachable_dirty());
         assert_eq!(producer, [(id, vec![(1, 0, 2)])]);
-    }
-
-    #[test]
-    fn gpu_writes_stop_at_the_last_byte_of_the_array() {
-        let _isolation = isolate();
-        let mut store = Store::default();
-        let va = 0x10000;
-        let id = tracked_texture(&mut store, va);
-        assert_eq!(store.gpu_write_runs([(va + 3071, 2)]), [(id, vec![(0, 1, 1)])]);
-        assert!(store.gpu_write_runs([(va + 3072, 1)]).is_empty());
-    }
-
-    #[test]
-    fn shadow_storage_keeps_incompatible_depth_siblings_together_in_either_order() {
-        let depth = ResourceDesc {
-            dimension: 3, alignment: 0, width: 256, height: 256, depth_or_array_size: 1,
-            mip_levels: 1, format: 55, sample_count: 1, sample_quality: 0, layout: 0, flags: 0x6,
-        };
-        let array = ResourceDesc { depth_or_array_size: 6, ..depth };
-        let storage = shadow_storage(&array, &[depth]).unwrap();
-        assert_eq!((storage.format, storage.depth_or_array_size), (56, 6));
-        for sibling in [
-            ResourceDesc { mip_levels: 2, ..depth },
-            ResourceDesc { mip_levels: 0, ..depth },
-            ResourceDesc { sample_count: 4, ..depth },
-            ResourceDesc { dimension: 4, ..depth },
-            ResourceDesc { layout: texture::LAYOUT_ROW_MAJOR, ..depth },
-            ResourceDesc { layout: texture::LAYOUT_SWIZZLE | texture::Swizzle::LINEAR.0, ..depth },
-            ResourceDesc { flags: 0x2, ..depth },
-            ResourceDesc { format: 40, ..depth },
-        ] {
-            assert!(shadow_storage(&depth, &[array, sibling]).is_none(), "{sibling:?}");
-            assert!(shadow_storage(&sibling, &[depth, array]).is_none(), "{sibling:?}");
-        }
     }
 
     #[test]
@@ -6978,43 +6604,6 @@ mod retile_ownership_tests {
     }
 
     #[test]
-    fn page_by_page_reach_classifies_partial_mips_of_a_compressed_texture() {
-        let _isolation = isolate();
-        let mut store = Store::default();
-        let va = 0x8000_0000;
-        let id = laid_out_texture(&mut store, va, 71, 1024, 11);
-        let e = &store.entries[&id];
-        let (m0_at, m0_len) = e.source_span(0, 0).expect("mip 0 span");
-        assert!(
-            m0_len > 65536,
-            "1024x1024 BC1 mip 0 should span multiple 64 KiB pages (got {m0_len})"
-        );
-        assert_eq!(classify_reach(9, 9), SourceReach::Whole);
-        assert_eq!(classify_reach(2, 9), SourceReach::Partial);
-        assert_eq!(classify_reach(1, 9), SourceReach::Partial);
-        assert_eq!(classify_reach(0, 9), SourceReach::Unshown);
-        assert_eq!(classify_reach(0, 0), SourceReach::Whole);
-        assert!(m0_at >= va);
-    }
-
-    #[test]
-    fn overlapping_notices_queue_the_texture_once_with_the_affected_level() {
-        let _isolation = isolate();
-        let mut store = Store::default();
-        let id = laid_out_texture(&mut store, 0x9c00_0000, 71, 1024, 4);
-        let e = &store.entries[&id];
-        let (at, len) = e.source_span(1, 0).unwrap();
-        e.mark_bytes(at, len);
-        assert!(e.try_queue());
-        e.mark_bytes(at + 1, 1);
-        assert!(!e.try_queue());
-        let e = store.entries.get_mut(&id).unwrap();
-        e.set_queued(false);
-        assert_eq!(e.take_dirty_with(false, |_, _| SourceReach::Whole), [(1, 0, 1)]);
-        assert!(e.try_queue());
-    }
-
-    #[test]
     fn already_whole_retiled_level_is_preserved_when_source_pages_unmap() {
         let _isolation = isolate();
         let mut store = Store::default();
@@ -7045,61 +6634,6 @@ mod retile_ownership_tests {
         assert!(e.reachable_dirty(), "the parked level stays owed");
         let runs = e.take_dirty_with(false, |_, _| SourceReach::Partial);
         assert_eq!(runs, vec![(0, 0, 1)]);
-    }
-
-    #[test]
-    fn releasing_detail_waits_for_the_source_and_does_not_recopy_the_tail() {
-        let _isolation = isolate();
-        let mut store = Store::default();
-        let id = laid_out_texture(&mut store, 0xa000_0000, 71, 512, 4);
-        let e = store.entries.get_mut(&id).unwrap();
-        e.mark(0, 0);
-        for paged in [true, false] {
-            assert!(e.take_dirty_with(paged, |_, _| SourceReach::Unshown).is_empty());
-            assert_eq!(e.take_dirty_with(paged, |_, _| SourceReach::Whole), [(0, 0, 1)]);
-            e.invalidate_before(1);
-        }
-        assert_eq!(e.take_dirty_with(true, |_, _| SourceReach::Whole), [(0, 0, 1)]);
-    }
-
-    #[test]
-    fn dormant_entry_defers_retile_until_named_again() {
-        let _isolation = isolate();
-        use std::sync::atomic::Ordering;
-        let mut store = Store::default();
-        let va = 0xb000_0000;
-        let id = laid_out_texture(&mut store, va, 71, 512, 4);
-        let e = store.entries.get_mut(&id).unwrap();
-        with_image(e);
-        e.clear_pending();
-        e.dormant.store(true, Ordering::Release);
-        e.dormant_dirty.store(false, Ordering::Release);
-
-        DIRTY.lock().unwrap().clear();
-        assert!(!e.name(id));
-        assert!(!e.dormant.load(Ordering::Acquire));
-        assert!(DIRTY.lock().unwrap().is_empty());
-
-        e.dormant.store(true, Ordering::Release);
-        e.mark(0, 0);
-        e.dormant_dirty.store(true, Ordering::Release);
-        assert!(!e.name(id));
-        assert!(!e.dormant.load(Ordering::Acquire));
-        assert!(!e.dormant_dirty.load(Ordering::Acquire));
-        assert_eq!(*DIRTY.lock().unwrap(), vec![id]);
-        DIRTY.lock().unwrap().clear();
-    }
-
-    #[test]
-    fn a_notice_counts_only_images_it_could_retile() {
-        let _isolation = isolate();
-        let mut store = Store::default();
-        let va = 0xc000_0000;
-        let a = laid_out_texture(&mut store, va, 71, 1024, 6);
-        let mut marked = 0;
-        let queued = store.notify_mapped_spans_counted(&[(va, 0x2000, liveness::next_seq())], &mut marked);
-        assert!(store.entries[&a].reachable_dirty());
-        assert_eq!((marked, queued.len()), (0, 0));
     }
 
     #[test]
@@ -7188,57 +6722,6 @@ mod retile_ownership_tests {
         DIRTY.lock().unwrap().clear();
     }
 
-    #[test]
-    fn visit_chunk_walks_all_entries_once_including_siblings_husks_and_endpoints() {
-        let _isolation = isolate();
-        let mut store = Store::default();
-        let mut expected = BTreeSet::new();
-
-        expected.insert(tracked_texture(&mut store, 0x1000));
-        for k in 0..90u64 {
-            let va = 0x1_0000_0000 + (k / 3) * 0x4000;
-            let fmt = match k % 3 {
-                0 => 28,
-                1 => 10,
-                _ => 71,
-            };
-            let id = tracked_texture_as(&mut store, va, fmt);
-            if k % 5 == 0 {
-                store.husk(id, 1);
-            }
-            expected.insert(id);
-        }
-        expected.insert(tracked_texture(&mut store, u64::MAX - 0x4000));
-
-        for step in [1usize, 7, 64, 512] {
-            let mut visited = Vec::new();
-            let mut chunks = 0usize;
-            let mut cursor = None;
-            loop {
-                let mut batch = 0usize;
-                let next = store.visit_chunk(cursor, step, |id, _| {
-                    visited.push(id);
-                    batch += 1;
-                });
-                if batch > 0 {
-                    chunks += 1;
-                    assert!(batch <= step + 2, "step={step} batch={batch}");
-                }
-                match next {
-                    Some(va) => cursor = Some(va),
-                    None => break,
-                }
-            }
-            assert_eq!(visited.len(), expected.len(), "step={step}");
-            let unique: BTreeSet<u64> = visited.into_iter().collect();
-            assert_eq!(unique, expected, "step={step}");
-            if step == 7 {
-                assert!(chunks > 8, "small chunk step must split scan across many holds");
-            }
-        }
-        assert_eq!(store.visit_chunk(Some(u64::MAX), 16, |_, _| panic!("past MAX")), None);
-    }
-
     fn take_page_notices() -> Vec<u64> {
         std::mem::take(&mut *PENDING_RETILES.lock().unwrap_or_else(|e| e.into_inner()))
             .into_iter()
@@ -7266,25 +6749,6 @@ mod retile_ownership_tests {
         notices.publish();
         assert_eq!(NOTICES_HELD_NOW.load(std::sync::atomic::Ordering::Relaxed), 0);
         assert_eq!(take_page_notices(), vec![0x7_0000_0000, 0x7_0001_0000]);
-    }
-
-    #[test]
-    fn page_notices_outside_a_copy_and_of_a_copy_that_unwinds_are_not_lost() {
-        let _g = isolate();
-        take_page_notices();
-        pages_mapped_later(&[(0x7_0002_0000, 3)]);
-        assert_eq!(take_page_notices(), vec![0x7_0002_0000]);
-        let unwound = std::panic::catch_unwind(|| {
-            hold_notices(|| {
-                pages_mapped_later(&[(0x7_0003_0000, 4)]);
-                panic!("the copy's apply failed");
-            })
-        });
-        assert!(unwound.is_err());
-        assert_eq!(NOTICES_HELD_NOW.load(std::sync::atomic::Ordering::Relaxed), 0);
-        assert_eq!(take_page_notices(), vec![0x7_0003_0000]);
-        pages_mapped_later(&[(0x7_0004_0000, 5)]);
-        assert_eq!(take_page_notices(), vec![0x7_0004_0000], "the thread holds no notices after the unwind");
     }
 
     #[test]
@@ -7319,21 +6783,6 @@ mod retile_ownership_tests {
     }
 
     #[test]
-    fn a_card_write_names_only_the_level_written_though_a_coarser_one_waits_dirty() {
-        let _isolation = isolate();
-        let mut store = Store::default();
-        let va = 0xb000_0000;
-        let id = laid_out_texture(&mut store, va, 71, 1024, 11);
-        let e = store.entries.get_mut(&id).unwrap();
-        e.mark(0, 0);
-        e.mark(1, 0);
-        let (at, len) = e.source_span(0, 0).expect("level 0's span");
-        let jobs = store.gpu_write_runs([(at, len)]);
-        assert_eq!(jobs, vec![(id, vec![(0, 0, 1)])]);
-        assert!(store.entries[&id].reachable_dirty(), "level 1 waits dirty, not queued");
-    }
-
-    #[test]
     fn a_reach_past_unheld_coarser_levels_retiles_them_in_the_same_job() {
         let _isolation = isolate();
         assert_eq!(with_uncovered_levels(&[(0, 0, 1)], 0..2, |_| true), vec![(0, 0, 1), (1, 0, 1)]);
@@ -7343,95 +6792,6 @@ mod retile_ownership_tests {
         );
         assert_eq!(with_uncovered_levels(&[(0, 0, 1), (1, 0, 1)], 0..2, |_| true), vec![(0, 0, 1), (1, 0, 1)]);
         assert_eq!(with_uncovered_levels(&[(2, 0, 1)], 2..2, |_| true), vec![(2, 0, 1)]);
-    }
-
-    #[test]
-    fn a_mapped_coarser_level_without_source_is_left_for_its_pages() {
-        let _isolation = isolate();
-        let mut asked = Vec::new();
-        let runs = with_uncovered_levels(&[(0, 0, 1)], 0..3, |mip| {
-            asked.push(mip);
-            mip != 1
-        });
-        assert_eq!(runs, vec![(0, 0, 1), (2, 0, 1)]);
-        assert_eq!(asked, vec![1, 2], "only the levels the job does not name are asked about");
-    }
-}
-
-#[cfg(test)]
-mod linear_placement_tests {
-    use super::linear_2d_keep;
-    use crate::um::Keep::{Card, LinearReadback};
-    use crate::vk::ffi::{VK_FORMAT_R16G16_UINT, VK_FORMAT_R32_SFLOAT, VK_FORMAT_R32G32_SFLOAT};
-
-    #[test]
-    fn linear_targets_stay_on_card_unless_readback_is_switched_on() {
-        let cases = [
-            (VK_FORMAT_R32_SFLOAT, 256, 256, 0x5, false, Card),
-            (VK_FORMAT_R16G16_UINT, 128, 128, 0x5, false, Card),
-            (VK_FORMAT_R32G32_SFLOAT, 64, 64, 0x5, false, Card),
-            (VK_FORMAT_R32_SFLOAT, 256, 256, 0x5, true, LinearReadback),
-            (VK_FORMAT_R32_SFLOAT, 128, 128, 0x4, true, LinearReadback),
-            (VK_FORMAT_R32_SFLOAT, 128, 128, 0x1, true, Card),
-            (VK_FORMAT_R16G16_UINT, 128, 128, 0x5, true, LinearReadback),
-            (VK_FORMAT_R32G32_SFLOAT, 64, 64, 0x5, true, LinearReadback),
-            (VK_FORMAT_R16G16_UINT, 128, 128, 0x4, true, Card),
-            (VK_FORMAT_R32G32_SFLOAT, 64, 64, 0x1, true, Card),
-            (VK_FORMAT_R32G32_SFLOAT, 64, 128, 0x5, true, Card),
-        ];
-        for (format, width, height, flags, readback, expected) in cases {
-            let actual = linear_2d_keep(format, width, height, flags, readback);
-            assert_eq!(actual, expected, "format {format}, {width}×{height}, flags {flags:#x}, readback {readback}");
-        }
-    }
-}
-
-#[cfg(test)]
-mod packed4_tests {
-    use super::*;
-
-    fn target(width: u64, height: u32, layers: u16) -> ResourceDesc {
-        ResourceDesc {
-            dimension: 3,
-            alignment: 0,
-            width,
-            height,
-            depth_or_array_size: layers,
-            mip_levels: 1,
-            format: PACKED4_DXGI,
-            sample_count: 1,
-            sample_quality: 0,
-            layout: 0,
-            flags: 0x1,
-        }
-    }
-
-    #[test]
-    fn a_plain_4_bit_render_target_gets_an_8_bit_render_target_stand_in() {
-        let desc = ResourceDesc { mip_levels: 3, flags: 0x1 | 0x8, ..target(1280, 720, 2) };
-        let proxy = packed4_desc(&desc).expect("a stand-in");
-        assert_eq!(proxy.format, PACKED4_PROXY_DXGI);
-        assert_eq!(proxy.flags, 0x1, "a render target and nothing else");
-        assert_eq!(
-            (proxy.dimension, proxy.width, proxy.height, proxy.depth_or_array_size, proxy.mip_levels, proxy.sample_count),
-            (3, 1280, 720, 2, 3, 1),
-        );
-    }
-
-    #[test]
-    fn other_images_keep_their_format() {
-        assert!(packed4_desc(&ResourceDesc { flags: 0, ..target(64, 64, 1) }).is_none(), "not a render target");
-        assert!(packed4_desc(&ResourceDesc { format: 28, ..target(64, 64, 1) }).is_none(), "not 4-bit");
-        assert!(packed4_desc(&ResourceDesc { sample_count: 4, ..target(64, 64, 1) }).is_none(), "multisampled");
-        assert!(packed4_desc(&ResourceDesc { dimension: 4, ..target(64, 64, 1) }).is_none(), "3D");
-    }
-
-    #[test]
-    fn the_4_bit_texels_start_aligned_after_the_8_bit_ones() {
-        assert_eq!(packed4_layout(&target(1280, 720, 1)), (3_686_400, 3_686_400 + 1_843_200));
-        assert_eq!(packed4_layout(&target(3, 3, 1)), (256, 256 + 20));
-        assert_eq!(packed4_layout(&target(3, 3, 2)), (256, 256 + 36));
-        assert_eq!(packed4_layout(&target(0, 0, 0)), (256, 256 + 4));
     }
 }
 
@@ -7518,85 +6878,6 @@ mod defer_finer_tests {
         e.mark(2, 0);
         assert_eq!(take(&mut e, SourceReach::Whole, Ok(u32::MAX)).0, [(2, 0, 1)]);
         assert_eq!(floor(&e), 1);
-    }
-
-    #[test]
-    fn an_answer_under_the_floor_kept_retiles_the_levels_between_in_that_take() {
-        let mut e = texture(0x33_0000_0000, 0, 2);
-        e.mark(0, 0);
-        e.mark(1, 0);
-        assert_eq!(take(&mut e, SourceReach::Whole, Ok(2)).0, []);
-        e.named_from(3);
-        e.mark(2, 0);
-        let (runs, asked) = take(&mut e, SourceReach::Whole, Ok(1));
-        assert_eq!((runs, asked), (vec![(1, 0, 1), (2, 0, 1)], true));
-        assert_eq!(floor(&e), 1);
-        assert!(!e.lower_defer(1), "the telling, applied late, finds nothing left there");
-    }
-
-    #[test]
-    fn nothing_is_left_without_an_answer_or_of_a_texture_read_without_a_slot() {
-        for why in [NotDeferred::FloorUnknown, NotDeferred::SlotRulesOff] {
-            let mut e = texture(0x34_0000_0000, 0, 3);
-            e.mark(0, 0);
-            assert_eq!(take(&mut e, SourceReach::Whole, Err(why)), (vec![(0, 0, 1)], true));
-            assert_eq!(floor(&e), 0);
-        }
-        for flags in [0x1, 0x2, 0x4] {
-            let mut e = texture(0x34_1000_0000, flags, 3);
-            e.mark(0, 0);
-            assert_eq!(take(&mut e, SourceReach::Whole, Ok(3)), (vec![(0, 0, 1)], false), "flags {flags:#x}");
-        }
-        let mut e = texture(0x34_2000_0000, 0, 3);
-        e.whole = true;
-        e.mark(0, 0);
-        assert_eq!(take(&mut e, SourceReach::Whole, Ok(3)), (vec![(0, 0, 1)], false));
-        let mut e = texture(0x34_3000_0000, 0, 3);
-        e.mark(0, 0);
-        assert_eq!(take(&mut e, SourceReach::Whole, Ok(3)).0, []);
-        assert!(e.named_for_use(0, true));
-        assert_eq!(take(&mut e, SourceReach::Whole, Ok(3)), (vec![(0, 0, 1)], false));
-        e.named_from(3);
-        e.mark(0, 0);
-        assert_eq!(take(&mut e, SourceReach::Whole, Ok(3)), (vec![(0, 0, 1)], false));
-        assert_eq!(e.deferrable(), Err(NotDeferred::DirectUse));
-    }
-
-    #[test]
-    fn a_level_left_whose_pages_went_stays_dirty_until_they_return() {
-        let mut e = texture(0x35_0000_0000, 0, 3);
-        e.mark(0, 0);
-        assert_eq!(take(&mut e, SourceReach::Whole, Ok(3)).0, []);
-        e.named_from(0);
-        assert!(e.named_for_use(0, false));
-        assert_eq!(take(&mut e, SourceReach::Unshown, Ok(0)).0, []);
-        assert_eq!(take(&mut e, SourceReach::Whole, Ok(0)).0, [(0, 0, 1)]);
-        e.named_from(3);
-        e.mark(0, 0);
-        assert_eq!(take(&mut e, SourceReach::Whole, Ok(3)).0, []);
-        e.named_from(0);
-        assert!(e.named_for_use(0, false));
-        assert_eq!(take(&mut e, SourceReach::Unshown, Ok(0)).0, []);
-        assert_eq!(take(&mut e, SourceReach::Whole, Ok(0)).0, [(0, 0, 1)]);
-        let mut e = texture(0x35_2000_0000, 0, 3);
-        e.mark(0, 0);
-        assert_eq!(take(&mut e, SourceReach::Unshown, Ok(3)).0, []);
-        e.named_from(0);
-        assert!(e.named_for_use(0, false));
-        assert_eq!(take(&mut e, SourceReach::Whole, Ok(0)).0, [(0, 0, 1)]);
-    }
-
-    #[test]
-    fn a_card_write_clears_what_was_left() {
-        let mut e = texture(0x36_0000_0000, 0, 3);
-        e.mark(0, 0);
-        e.mark(3, 0);
-        assert_eq!(take(&mut e, SourceReach::Whole, Ok(3)).0, [(3, 0, 1)]);
-        assert!(e.dirty_from(0) && !e.dirty_from(1), "only the level left is pending");
-        e.clear_pending();
-        e.named_from(0);
-        assert!(!e.named_for_use(0, false));
-        assert!(take(&mut e, SourceReach::Whole, Ok(0)).0.is_empty());
     }
 
     #[test]

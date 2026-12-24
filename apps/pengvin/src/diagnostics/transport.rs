@@ -130,6 +130,7 @@ pub(super) fn drain(delivery: Delivery) -> Result<()> {
         );
         return Ok(());
     }
+    super::lost::settle();
     let mut db = storage::open()?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if running() {

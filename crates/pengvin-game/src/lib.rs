@@ -30,6 +30,7 @@ pub mod haptics;
 pub mod hdr_calibration;
 pub mod job_workers;
 pub mod leg_ik_bound;
+pub mod main_heap;
 pub mod mips;
 pub mod model_lists;
 pub mod native_pause;

@@ -186,6 +186,7 @@ pub fn classify(evidence: &Evidence) -> Kind {
         Source::TitleWatchdog | Source::Supervisor if evidence.gpu_wait => Kind::GpuHang,
         Source::TitleWatchdog => Kind::CpuHang,
         Source::Supervisor | Source::None if evidence.oom => Kind::OutOfMemory,
+        Source::Supervisor if evidence.stage == Stage::Shutdown => Kind::ShutdownFailure,
         Source::Supervisor => Kind::CpuHang,
         Source::Signal | Source::TitleException | Source::Panic
             if evidence.stage == Stage::Shutdown =>
@@ -268,6 +269,23 @@ pub fn function(name: &str) -> String {
         .nth(LABEL)
         .map_or(short.len(), |(at, _)| at);
     label(&short[..cut])
+}
+
+pub fn reason(text: &str) -> String {
+    let mut out = String::new();
+    for word in text.split_whitespace() {
+        let word = word.rsplit('/').next().unwrap_or_default();
+        let word: String = word.chars().filter(|c| c.is_ascii_graphic()).collect();
+        if word.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(&word);
+    }
+    out.truncate(LABEL);
+    out
 }
 
 pub fn file_name(path: &str) -> String {

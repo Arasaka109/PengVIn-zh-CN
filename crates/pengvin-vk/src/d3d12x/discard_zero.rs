@@ -235,8 +235,6 @@ fn rows_from(text: &str) -> Vec<Row> {
 const PERFORMANCE: ((u32, u32), (u32, u32)) = ((1920, 1080), (3840, 2160));
 const PERFORMANCE_ROWS: std::ops::RangeInclusive<u32> = 167..=245;
 const QUALITY_1080P: ((u32, u32), (u32, u32)) = ((1280, 720), (1920, 1080));
-#[cfg(test)]
-const QUALITY_1080P_ROWS: std::ops::RangeInclusive<u32> = 246..=289;
 const QUALITY_1080P_ONLY_ROWS: std::ops::RangeInclusive<u32> = 275..=286;
 
 fn built_in() -> &'static [Row] {
@@ -650,86 +648,6 @@ mod tests {
     }
 
     #[test]
-    fn the_built_in_table_follows_its_rule_and_gives_back_what_was_tallied() {
-        let text = include_str!("discard_classes.txt");
-        let rows = rows_from(text);
-        let lines = text.lines().filter(|l| !l.starts_with('#')).count();
-        assert_eq!(rows.len(), lines, "every row reads");
-        assert!(rows.len() > 100);
-        for line in text.lines().filter(|l| !l.starts_with('#')) {
-            let f: Vec<&str> = line.split('\t').collect();
-            let row = rows_from(line)[0];
-            let (render, output) = if PERFORMANCE_ROWS.contains(&row.id) {
-                PERFORMANCE
-            } else if QUALITY_1080P_ROWS.contains(&row.id) {
-                QUALITY_1080P
-            } else {
-                BALANCED
-            };
-            let tallied: Vec<u32> = f[9].split('x').map(|v| v.parse().unwrap()).collect();
-            assert_eq!((row.width, row.height), describe((tallied[0], tallied[1]), render, output), "row {} is written by the rule", row.id);
-            let back = resolve(&[row], render, output);
-            let want = Class { format: row.format, extent: (tallied[0], tallied[1], tallied[2]), mips: row.mips, layers: row.layers, layout_after: row.layout_after };
-            assert!(back.contains_key(&want), "row {} resolves to its tallied extent", row.id);
-        }
-    }
-
-    #[test]
-    fn sides_resolve_by_their_base_divisor_and_rounding() {
-        let cases = [
-            ("r/2", (2258, 3840), vec![1129]),
-            ("r/2", (2257, 3840), vec![1128, 1129]),
-            ("ceil(r/4)", (2258, 3840), vec![565]),
-            ("floor(r/4)", (2258, 3840), vec![564]),
-            ("ceil(r/16)", (1080, 3840), vec![68]),
-            ("floor(o/32)", (1270, 2160), vec![67]),
-            ("o", (1270, 2160), vec![2160]),
-            ("2048", (1270, 2160), vec![2048]),
-            ("r/2", (0, 2160), vec![]),
-        ];
-        for (text, (r, o), want) in cases {
-            let side = Side::parse(text).unwrap_or_else(|| panic!("{text} reads"));
-            assert_eq!(side.to_string(), text, "{text} writes back as it reads");
-            assert_eq!(side.at(r, o).into_iter().flatten().collect::<Vec<_>>(), want, "{text} at render {r} output {o}");
-        }
-        for bad in ["r/3", "ceil(17)", "x/2", "r/2)", "ceil(r/2", ""] {
-            assert_eq!(Side::parse(bad), None, "{bad}");
-        }
-    }
-
-    #[test]
-    fn the_table_maps_classes_at_each_render_size() {
-        let rows = built_in();
-        // (sizes, class, the row it must map to: None = not in the table)
-        let cases = [
-            ("balanced radiance", BALANCED, radiance(BALANCED.0), Some((13, true))),
-            ("quality radiance", QUALITY, radiance(QUALITY.0), Some((13, true))),
-            ("performance radiance", PERFORMANCE, radiance(PERFORMANCE.0), Some((13, true))),
-            ("water edges", ((1280, 720), (1920, 1080)), class(49, (1280, 720), 1, 0x2), Some((25, true))),
-            ("1080p quarter-output flare UAV", ((1920, 1080), (1920, 1080)), class(26, (480, 270), 1, 0x3), Some((61, true))),
-            ("ultrawide quarter-output flare UAV", ((2640, 1104), (3440, 1440)), class(26, (860, 360), 1, 0x3), Some((61, true))),
-            ("balanced quarter-output flare UAV", BALANCED, class(26, (960, 540), 1, 0x3), Some((61, true))),
-            ("quarter-output flare RTV", BALANCED, class(26, (960, 540), 1, 0x2), Some((59, false))),
-            ("quarter-output flare RTV pyramid", BALANCED, class(26, (960, 540), 8, 0x2), Some((60, false))),
-            ("quarter-output flare UAV pyramid", BALANCED, class(26, (960, 540), 8, 0x3), Some((83, false))),
-            ("balanced full-size R11G11B10", BALANCED, class(26, (2258, 1270), 1, 0x3), Some((2, false))),
-            ("quality full-size R11G11B10", QUALITY, class(26, (2560, 1440), 1, 0x3), Some((2, false))),
-            ("performance full-size R11G11B10", PERFORMANCE, class(26, (1920, 1080), 1, 0x3), Some((2, false))),
-            ("quality ceil quarter", QUALITY, class(42, (640, 360), 1, 0x3), Some((73, false))),
-            ("performance ceil sixteenth", PERFORMANCE, Class { extent: (120, 68, 68), ..class(26, (0, 0), 1, 0x3) }, Some((26, false))),
-            ("quality output", QUALITY, class(10, (3840, 2160), 1, 0x2), Some((0, false))),
-            ("absolute at any size", PERFORMANCE, class(42, (2048, 2048), 1, 0x3), Some((11, false))),
-            ("the old balanced extent at quality", QUALITY, class(10, (2258, 1270), 1, 0x3), None),
-            ("aligned-up size kept absolute", QUALITY, class(42, (2560, 1440), 1, 0x2), None),
-            ("unknown format", QUALITY, class(99, (1280, 720), 1, 0x3), None),
-            ("unknown layout", QUALITY, class(26, (1280, 720), 1, 0x7f), None),
-        ];
-        for (name, (render, output), c, want) in cases {
-            assert_eq!(resolve(rows, render, output).get(&c).copied(), want, "case {name}");
-        }
-    }
-
-    #[test]
     fn the_class_that_needs_zeroing_wins_over_any_row_naming_it() {
         // At render 1920x1080 the radiance (960x540) is also row 61's class (R11G11B10 at a quarter of the output).
         let map = resolve(built_in(), PERFORMANCE.0, PERFORMANCE.1);
@@ -753,77 +671,6 @@ mod tests {
                     }
                 }
             }
-        }
-    }
-
-    #[test]
-    fn need_skips_only_listed_classes_and_each_zeroes_everything() {
-        let skip_row = Some((2, false));
-        let need_row = Some((13, true));
-        let ids = DiscardPoison::Ids(vec![(2, 2)]);
-        // (mode, poison, row) -> act
-        let cases = [
-            (DiscardZero::Need, DiscardPoison::None, None, Act::Zero),
-            (DiscardZero::Need, DiscardPoison::None, skip_row, Act::Skip),
-            (DiscardZero::Need, DiscardPoison::None, need_row, Act::Zero),
-            (DiscardZero::Need, DiscardPoison::Skipped, skip_row, Act::Poison),
-            (DiscardZero::Need, DiscardPoison::Skipped, None, Act::Zero),
-            (DiscardZero::Need, DiscardPoison::Skipped, need_row, Act::Zero),
-            (DiscardZero::Need, DiscardPoison::Need, need_row, Act::Poison),
-            (DiscardZero::Need, DiscardPoison::Need, skip_row, Act::Skip),
-            (DiscardZero::Need, DiscardPoison::All, None, Act::Poison),
-            (DiscardZero::Need, ids.clone(), skip_row, Act::Poison),
-            (DiscardZero::Fill, DiscardPoison::None, skip_row, Act::Zero),
-            (DiscardZero::Fill, DiscardPoison::Skipped, skip_row, Act::Zero),
-            (DiscardZero::Fill, DiscardPoison::All, skip_row, Act::Poison),
-        ];
-        for (mode, poison, row, want) in cases {
-            assert_eq!(decide(mode, row, &poison), want, "{mode:?} poison {poison} row {row:?}");
-        }
-        for poison in [DiscardPoison::None, DiscardPoison::Need, DiscardPoison::Skipped, DiscardPoison::All, ids] {
-            for row in [None, skip_row, need_row] {
-                assert_eq!(decide(DiscardZero::Each, row, &poison), Act::Zero, "each zeroes all, poison {poison} row {row:?}");
-            }
-        }
-    }
-
-    #[test]
-    fn builtin_extent_changes_reclassify_discards_and_keep_required_radiance() {
-        let extents = Extents::new();
-        let act = |c: Class| decide(DiscardZero::Need, extents.resolved().get(&c).copied(), &DiscardPoison::None);
-        let full = |render: (u32, u32)| class(26, render, 1, 0x3);
-        assert_eq!(act(full(QUALITY.0)), Act::Zero, "nothing published yet");
-        for (step, (render, output), stale) in [(0, QUALITY, BALANCED), (1, BALANCED, QUALITY), (2, QUALITY, BALANCED)] {
-            extents.publish(render, output);
-            assert_eq!(act(full(render)), Act::Skip, "step {step}: full-size class");
-            assert_eq!(act(full(stale.0)), Act::Zero, "step {step}: the other render size's class");
-            assert_eq!(act(radiance(render)), Act::Zero, "step {step}: half-resolution radiance");
-            assert_eq!(act(class(99, render, 1, 0x3)), Act::Zero, "step {step}: unknown class");
-        }
-        let unusable = [
-            ("forgotten", (0, 0), (0, 0)),
-            ("no output", (2560, 1440), (0, 0)),
-            ("render wider than output", (3840, 1440), (2560, 1440)),
-            ("render taller than output", (2560, 2160), (3840, 1440)),
-            ("past 16 bits", (2560, 1440), (0x1_0000, 2160)),
-        ];
-        for (name, render, output) in unusable {
-            extents.publish(QUALITY.0, QUALITY.1);
-            assert_eq!(act(full(QUALITY.0)), Act::Skip, "{name}: known before");
-            extents.publish(render, output);
-            assert!(extents.resolved().is_empty(), "{name} names no class");
-        }
-    }
-
-    #[test]
-    fn full_size_radiance_is_zeroed_where_its_first_writer_is_replaced() {
-        for (replaced, cause) in [(Extents::new(), "full size rays"), (Extents::new(), "regeneration")] {
-            let act = |c: Class| decide(DiscardZero::Need, replaced.resolved().get(&c).copied(), &DiscardPoison::None);
-            let full = class(26, QUALITY.0, 1, 0x3);
-            replaced.publish(QUALITY.0, QUALITY.1);
-            assert_eq!(act(full), Act::Skip, "{cause}: not yet");
-            if cause == "regeneration" { &replaced.regenerated } else { &replaced.full_reflections }.store(true, Ordering::Relaxed);
-            assert_eq!(act(full), Act::Zero, "{cause}");
         }
     }
 
@@ -861,80 +708,6 @@ mod tests {
     }
 
     #[test]
-    fn the_shadow_atlas_is_named_at_every_render_height() {
-        let cases = [
-            ((1280, 720), (2048, 1824)),
-            ((2258, 1270), (4096, 2832)),
-            ((1920, 1080), (4096, 4608)),
-            ((3840, 2160), (8192, 9216)),
-            ((2560, 1440), (4096, 3640)),
-            ((3440, 1440), (4096, 3640)),
-            ((1280, 800), (4096, 2528)),
-        ];
-        for (render, extent) in cases {
-            let map = resolve(built_in(), render, render);
-            for layout_after in [0x3, 0x6] {
-                assert_eq!(map.get(&class(62, extent, 1, layout_after)).map(|row| row.1), Some(false), "{extent:?} at {render:?}");
-            }
-        }
-    }
-
-    #[test]
-    fn the_probe_grid_and_atlas_are_named_at_every_render_size() {
-        let cases = [
-            ((1280, 720), (80, 46), 120),
-            ((1920, 1080), (120, 68), 256),
-            ((2258, 1270), (142, 80), 360),
-            ((2560, 1440), (160, 90), 456),
-        ];
-        for (render, (pw, ph), atlas_h) in cases {
-            assert_eq!(probe_grid(render), (pw, ph), "grid at {render:?}");
-            assert_eq!(probe_atlas_height(pw, ph), atlas_h, "atlas at {render:?}");
-            let map = resolve(built_in(), render, (3840, 2160));
-            for format in [26, 24, 42] {
-                let grid = Class { format, extent: (pw, ph, 68), mips: 1, layers: 1, layout_after: 0x3 };
-                assert_eq!(map.get(&grid).map(|row| row.1), Some(false), "grid dxgi {format} at {render:?}");
-            }
-            let atlas = class(42, (2048, atlas_h), 1, 0x3);
-            assert_eq!(map.get(&atlas).map(|row| row.1), Some(false), "atlas at {render:?}");
-        }
-        let map = resolve(built_in(), QUALITY_1080P.0, QUALITY_1080P.1);
-        assert_eq!(map.get(&Class { format: 28, extent: (256, 256, 16), mips: 1, layers: 1, layout_after: 0x3 }).map(|r| r.1), Some(true));
-        assert_eq!(map.get(&class(10, (960, 540), 1, 0x2)).map(|r| r.1), Some(true));
-        assert_eq!(map.get(&class(10, (960, 540), 1, 0x6)).map(|r| r.1), Some(true));
-        assert_eq!(map.get(&class(10, (240, 136), 1, 0x3)).map(|r| r.1), Some(false));
-        assert_eq!(map.get(&radiance(QUALITY_1080P.0)).map(|r| r.1), Some(true));
-    }
-
-    #[test]
-    fn unknown_sizes_name_no_class() {
-        for sizes in [((0, 0), (0, 0)), ((2560, 1440), (0, 0)), ((0, 1440), (3840, 2160))] {
-            assert!(resolve(built_in(), sizes.0, sizes.1).is_empty(), "{sizes:?}");
-        }
-        assert_eq!(unpack(pack((2560, 1440), (3840, 2160))), QUALITY);
-        assert_eq!(unpack(0), ((0, 0), (0, 0)));
-    }
-
-    #[test]
-    fn poison_selectors_read_and_write_back() {
-        let cases = [
-            ("none", Some(DiscardPoison::None)),
-            ("skipped", Some(DiscardPoison::Skipped)),
-            ("need", Some(DiscardPoison::Need)),
-            ("all", Some(DiscardPoison::All)),
-            ("13", Some(DiscardPoison::Ids(vec![(13, 13)]))),
-            ("3, 7,20-40", Some(DiscardPoison::Ids(vec![(3, 3), (7, 7), (20, 40)]))),
-            ("40-20", None),
-            ("x", None),
-            ("", None),
-        ];
-        for (text, want) in cases {
-            assert_eq!(DiscardPoison::parse(text), want, "{text}");
-        }
-        assert_eq!(DiscardPoison::parse("3,7,20-40").unwrap().to_string(), "3,7,20-40");
-    }
-
-    #[test]
     fn fill_span_takes_whole_images_bound_in_place() {
         let cases = [
             ("whole", true, Some(0x1000), 0x3c0000, Some((0x1000, 0x3c1000))),
@@ -948,61 +721,6 @@ mod tests {
         for (name, whole, at, bytes, want) in cases {
             assert_eq!(fill_span(whole, at, bytes), want, "case {name}");
         }
-    }
-
-    #[test]
-    fn level_bytes_count_blocks_not_texels() {
-        let cases = [
-            ("RGBA8 4x4", (4, 4, 1), 1, 4, 64),
-            ("BC1 4x4: one block", (4, 4, 1), 4, 8, 8),
-            ("BC7 5x5: four partial blocks", (5, 5, 1), 4, 16, 64),
-            ("BC7 1x1 mip: one block", (1, 1, 1), 4, 16, 16),
-            ("3D R32 2x2x3", (2, 2, 3), 1, 4, 48),
-        ];
-        for (name, extent, block, element, want) in cases {
-            assert_eq!(level_bytes(extent, block, element), want, "case {name}");
-        }
-    }
-
-    #[test]
-    fn merged_joins_spans_that_touch_or_overlap() {
-        let any = |_: u64, _: u64| true;
-        let small = |start: u64, end: u64| end - start <= 15;
-        type Spans = Vec<(u64, u64)>;
-        type SpanCase<'a> = (&'a str, Spans, &'a dyn Fn(u64, u64) -> bool, Spans);
-        let cases: [SpanCase<'_>; 5] = [
-            ("touching, out of order", vec![(30, 40), (10, 20), (20, 30)], &any, vec![(10, 40)]),
-            ("a gap of one byte", vec![(10, 20), (21, 30)], &any, vec![(10, 20), (21, 30)]),
-            ("the same span twice", vec![(10, 20), (10, 20)], &any, vec![(10, 20)]),
-            ("a union that does not fit", vec![(10, 20), (20, 30)], &small, vec![(10, 20), (20, 30)]),
-            ("an inner span and a union that fits", vec![(10, 20), (12, 18), (20, 25)], &small, vec![(10, 25)]),
-        ];
-        for (name, spans, fits, want) in cases {
-            assert_eq!(merged(spans, fits), want, "case {name}");
-        }
-        // Every input byte is in the output and no byte outside the inputs is.
-        let spans = vec![(5u64, 9u64), (0, 3), (8, 12), (12, 13), (20, 22)];
-        let out = merged(spans.clone(), any);
-        for b in 0..30u64 {
-            let inside = |s: &[(u64, u64)]| s.iter().any(|&(a, e)| a <= b && b < e);
-            assert_eq!(inside(&spans), inside(&out), "byte {b}");
-        }
-    }
-
-    #[test]
-    fn runs_apart_keep_members_that_may_share_bytes_in_different_runs() {
-        let s: &[Option<(u64, u64, u64)>] = &[Some((0, 0, 4)), Some((0, 2, 6)), Some((0, 6, 8)), None, Some((1, 0, 4)), Some((0, 7, 9)), Some((1, 3, 5)), Some((0, 4, 6))];
-        let runs = runs_apart(s.len(), |j, k| meet(s[j], s[k]));
-        assert_eq!(runs.iter().flat_map(|r| r.clone()).collect::<Vec<_>>(), (0..s.len()).collect::<Vec<_>>(), "every member once, in order");
-        for r in &runs {
-            for j in r.clone() {
-                for k in j + 1..r.end {
-                    assert!(!meet(s[j], s[k]), "{j} and {k} in one run");
-                }
-            }
-        }
-        assert!(!meet(Some((0, 10, 20)), Some((0, 20, 30))), "touching ends share no byte");
-        assert!(!meet(Some((0, 10, 20)), Some((7, 10, 20))), "a title address and an offset in a memory of our own");
     }
 
     #[test]

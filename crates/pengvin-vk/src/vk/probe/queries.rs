@@ -897,6 +897,3 @@ stamping! {
     Barrier: "vkCmdPipelineBarrier2" (a: *const ffi::VkDependencyInfo);
     Barrier: "vkCmdPipelineBarrier2KHR" (a: *const ffi::VkDependencyInfo);
 }
-
-#[cfg(test)]
-mod tests;

@@ -179,15 +179,6 @@ fn ours(key: u64) -> Option<(u32, u32, u32)> {
         })
 }
 
-/// Has picture `number` made, for a test without the title's store; its key.
-#[cfg(test)]
-pub(super) fn pretend(number: u32) -> u64 {
-    let key = KEY_BASE | u64::from(number);
-    let free = MADE.iter().find(|m| m.key.load(Ordering::Acquire) == 0);
-    free.unwrap().key.store(key, Ordering::Release);
-    key
-}
-
 /// Whether `key` is of a picture of PengVIn's.
 pub(super) fn is_ours(key: u64) -> bool {
     ours(key).is_some()

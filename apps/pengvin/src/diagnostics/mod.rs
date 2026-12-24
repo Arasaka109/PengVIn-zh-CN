@@ -2,6 +2,7 @@ mod cli;
 mod crash;
 mod environment;
 pub(crate) mod gpu;
+mod lost;
 pub(crate) mod marker;
 mod perf;
 mod session;

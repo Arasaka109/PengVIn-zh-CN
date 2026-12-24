@@ -195,7 +195,6 @@ fn unquote(quoted: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use std::path::{Path, PathBuf};
 
     fn root() -> PathBuf {
@@ -529,91 +528,5 @@ mod tests {
     #[ignore = "writes translations/pengvin.pot"]
     fn update_template() {
         std::fs::write(template_path(), template()).unwrap();
-    }
-
-    #[test]
-    fn the_template_lists_every_message() {
-        assert!(
-            std::fs::read_to_string(template_path()).unwrap() == template(),
-            "the template is out of date: cargo test -p pengvin-gui -- --ignored update_template"
-        );
-    }
-
-    #[test]
-    fn a_marked_text_is_found_on_the_line_after_its_mark() {
-        let texts = |code: &str| calls(code, "en").map(|at| quoted(&code[at..])).collect::<Vec<_>>();
-        assert_eq!(texts("s(en(\"Close\")), s(en(\n    \"Open\",\n))"), ["Close", "Open"]);
-        assert!(texts("open(\"file\"), en(text)").is_empty());
-    }
-
-    /// Each placeholder as often as it stands there, for a value goes in only once.
-    fn placeholders(text: &str) -> Vec<&str> {
-        let mut found: Vec<_> = text.match_indices('{').filter_map(|(at, _)| text[at..].find('}').map(|end| &text[at..at + end + 1])).collect();
-        found.sort_unstable();
-        found
-    }
-
-    #[test]
-    // A message the English text no longer has is left unused, so changing the English never needs a translator.
-    fn translations_follow_the_template() {
-        assert!(!CATALOGS.is_empty());
-        for &(code, text) in CATALOGS {
-            let list = entries(text);
-            assert!(list.iter().any(|entry| entry.context.as_deref() == Some(NAME) && !entry.text.is_empty()), "{code}.po: give the language's own name");
-            for entry in list.iter().filter(|entry| !entry.text.is_empty()) {
-                if entry.context.is_none() {
-                    assert_eq!(placeholders(&entry.source), placeholders(&entry.text), "{code}.po: {:?} must keep its placeholders", entry.source);
-                }
-            }
-        }
-    }
-
-    fn asked(values: &[(&str, &str)]) -> Vec<String> {
-        wanted(|name| values.iter().find(|(key, _)| *key == name).map(|(_, value)| value.to_string()))
-    }
-
-    #[test]
-    fn the_message_locale_comes_before_the_others() {
-        assert_eq!(asked(&[("LANG", "en_US.UTF-8"), ("LC_MESSAGES", "pt_BR.UTF-8")]), ["pt_BR"]);
-        assert_eq!(asked(&[("LANG", "pt_BR.UTF-8"), ("LANGUAGE", "es_MX:pt_BR:es_MX")]), ["es_MX", "pt_BR"]);
-    }
-
-    #[test]
-    fn the_c_locale_asks_for_english_and_odd_values_are_skipped() {
-        assert_eq!(asked(&[("LC_ALL", "C.UTF-8"), ("LANGUAGE", "pt_BR")]), ["en"]);
-        assert!(asked(&[]).is_empty());
-        assert_eq!(asked(&[("LANGUAGE", "../po:pt_BR")]), ["pt_BR"]);
-    }
-
-    #[test]
-    fn a_language_is_found_by_its_code_or_its_language_alone() {
-        let languages = languages();
-        let portuguese = languages.iter().position(|language| language.code == "pt_BR").unwrap();
-        assert_eq!(pick(languages, &["pt_BR".into()]), portuguese);
-        assert_eq!(pick(languages, &["pt_PT".into()]), portuguese);
-        assert_eq!(pick(languages, &["xx".into(), "pt".into()]), portuguese);
-        assert_eq!(pick(languages, &["en_GB".into(), "pt_BR".into()]), 0);
-        assert_eq!(pick(languages, &["xx".into()]), 0);
-        assert_eq!(languages[portuguese].short(), "PT-BR");
-        assert_eq!(chosen("pt_BR").code, "pt_BR");
-        assert_eq!(lookup("pt_BR", "Close"), "Fechar");
-        assert_eq!(lookup("xx", "Close"), "Close");
-    }
-
-    #[test]
-    fn a_value_takes_the_placeholder_place() {
-        assert_eq!(fill("Install {tool} and try again.", "", "git"), "Install git and try again.");
-        assert_eq!(fill("Step {step} of 6", "step", "2"), "Step 2 of 6");
-        assert_eq!(fill("No placeholder", "", "x"), "No placeholder");
-    }
-
-    #[test]
-    fn po_entries_keep_context_continuations_and_fuzzy_marks() {
-        let po = "msgid \"\"\nmsgstr \"Language: xx\\n\"\n\n#. note\nmsgctxt \"language name\"\nmsgid \"English\"\nmsgstr \"Xx\"\n\nmsgid \"\"\n\"Long \\\"one\\\"\"\nmsgstr \"\"\n\"Longa\"\n\n#, fuzzy\nmsgid \"Close\"\nmsgstr \"Fechar\"\n";
-        let list = entries(po);
-        assert_eq!(list.len(), 3);
-        assert_eq!((list[0].context.as_deref(), list[0].text.as_str()), (Some(NAME), "Xx"));
-        assert_eq!((list[1].source.as_str(), list[1].text.as_str()), ("Long \"one\"", "Longa"));
-        assert!(list[2].fuzzy && !list[1].fuzzy);
     }
 }

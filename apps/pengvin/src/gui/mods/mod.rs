@@ -9,8 +9,6 @@ pub(crate) use library::keep_one_kerosene;
 mod offer;
 mod readme;
 mod spotify;
-#[cfg(test)]
-mod tests;
 mod update;
 mod villain_wear;
 

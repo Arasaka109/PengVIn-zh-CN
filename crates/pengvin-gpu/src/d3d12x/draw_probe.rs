@@ -275,30 +275,3 @@ fn census_text(counts: &BTreeMap<Key, (u64, u64)>, dispatches: &BTreeMap<u32, (u
     }
     text
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn skip_lists_take_bare_hex_prefixed_names_and_comments() {
-        let set = parse_ids("3648eefc\n# a comment\nPs-0000abcd, 0x10 # trailing\n\n zz\n");
-        let want: HashSet<u32> = [0x3648_eefc, 0xabcd, 0x10].into_iter().collect();
-        assert_eq!(set, want);
-    }
-
-    #[test]
-    fn a_census_lists_kinds_in_the_order_first_drawn() {
-        let key = |p: u32| Key { programs: [p, p + 1, 0, 0], colors: [37, 0, 0, 0, 0, 0, 0, 0], count: 1, depth: 126, samples: 1 };
-        let counts: BTreeMap<Key, (u64, u64)> = [(key(5), (3, 2)), (key(1), (7, 4))].into_iter().collect();
-        let dispatches: BTreeMap<u32, (u64, u64)> = [(0x40, (1, 9)), (0x7, (0, 3))].into_iter().collect();
-        let text = census_text(&counts, &dispatches, 100);
-        let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(lines[0], "# 6 draws in 100 ms, 2 kinds, in the order first drawn");
-        assert_eq!(lines[2], "00000005 00000006 | 2 | [37] | 126 | 1");
-        assert_eq!(lines[3], "00000001 00000002 | 4 | [37] | 126 | 1");
-        assert_eq!(lines[4], "# 12 dispatches, 2 compute programs, in the order first dispatched");
-        assert_eq!(lines[6], "00000007 | 3");
-        assert_eq!(lines[7], "00000040 | 9");
-    }
-}

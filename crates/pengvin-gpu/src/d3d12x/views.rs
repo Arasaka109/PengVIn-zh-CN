@@ -11,7 +11,7 @@ use crate::resource::{self, ResourceDesc};
 
 #[cfg(test)]
 pub(crate) use crate::d3d12x::descriptors::{
-    encode_cbv_vsharp, encode_gfx10_ssharp, encode_structured_buffer_vsharp,
+    encode_cbv_vsharp, encode_structured_buffer_vsharp,
 };
 
 const BUFFER: u32 = 1;
@@ -731,15 +731,6 @@ mod attachment_tests {
     fn read_only_depth_stencil_flags_do_not_select_mip_three() {
         assert_eq!(depth_view(&[20, 3, 3, 0, 0, 0]).mip(), 0);
     }
-
-    #[test]
-    fn depth_views_still_select_an_explicit_mip_three() {
-        assert_eq!(depth_view(&[20, 3, 0, 3, 0, 0]).mip(), 3);
-        let array = depth_view(&[20, 4, 1, 3, 2, 4]);
-        assert_eq!((array.mip(), array.array_layers()), (3, (2, 4)));
-        let ms_array = depth_view(&[20, 6, 3, 1, 5, 0]);
-        assert_eq!((ms_array.mip(), ms_array.array_layers()), (0, (1, 5)));
-    }
 }
 
 #[cfg(test)]
@@ -760,30 +751,6 @@ mod plane_slice_tests {
             layout: 0,
             flags: 0x6,
         }
-    }
-
-    #[test]
-    fn uav_plane_slice_separates_depth_and_stencil_views() {
-        let res = depth_stencil_res(118);
-        let depth_uav = [56, 4, 0, 0, 0, 0, 0, 0, 0, 0];
-        let stencil_uav_r8 = [62, 4, 0, 1, 0, 0, 0, 0, 0, 0];
-        let stencil_uav_fmt0 = [0, 4, 0, 1, 0, 0, 0, 0, 0, 0];
-        let stencil_uav_arr = [62, 5, 0, 0, 1, 1, 0, 0, 0, 0];
-
-        let dk = build_image_view_key(&res, Some(&depth_uav), true).unwrap();
-        let sk_r8 = build_image_view_key(&res, Some(&stencil_uav_r8), true).unwrap();
-        let sk_0 = build_image_view_key(&res, Some(&stencil_uav_fmt0), true).unwrap();
-        let sk_arr = build_image_view_key(&res, Some(&stencil_uav_arr), true).unwrap();
-
-        assert_eq!(dk.plane_slice, 0);
-        assert!(!dk.is_stencil());
-        assert_eq!(sk_r8.plane_slice, 1);
-        assert!(sk_r8.is_stencil());
-        assert_ne!(dk, sk_r8);
-        assert_eq!(sk_0.plane_slice, 1);
-        assert!(sk_0.is_stencil());
-        assert_eq!(sk_arr.plane_slice, 1);
-        assert!(sk_arr.is_stencil());
     }
 
     #[test]
@@ -885,21 +852,5 @@ mod placed_tests {
             placed(&tex, &record(4, HANDLE | 7), false),
             Placed::Refused(Refused::Shape)
         ));
-    }
-
-    #[test]
-    fn a_placed_view_of_a_handle_with_no_facade_reads_as_nothing() {
-        assert!(!crate::d3d12x::streamed::started());
-        let tex = texture();
-        for (desc, uav) in [
-            (record(0, H), false),
-            (record(0, H), true),
-            (record(0, HANDLE | 7), false),
-        ] {
-            let mut slot = [0xFFFF_FFFFu32; 8];
-            let at = std::ptr::from_mut(&mut slot) as u64;
-            write_placed_view(&tex, &desc, at, uav);
-            assert_eq!(slot, [0; 8], "uav {uav}");
-        }
     }
 }

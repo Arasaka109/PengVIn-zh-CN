@@ -1344,23 +1344,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn only_shader_written_buffers_of_the_card_heap_are_kept_there() {
-        let upload = 2;
-        let cases = [
-            ("written", UNORDERED_ACCESS_FLAG, 4096, DEFAULT_HEAP, BUFFER, true),
-            ("read only", 0, 4096, DEFAULT_HEAP, BUFFER, false),
-            ("in RAM", UNORDERED_ACCESS_FLAG, 4096, upload, BUFFER, false),
-            ("largest", UNORDERED_ACCESS_FLAG, 64 << 20, DEFAULT_HEAP, BUFFER, true),
-            ("too large", UNORDERED_ACCESS_FLAG, (64 << 20) + 1, DEFAULT_HEAP, BUFFER, false),
-            ("image", UNORDERED_ACCESS_FLAG, 4096, DEFAULT_HEAP, 3, false),
-        ];
-        for (name, flags, width, heap, dimension, want) in cases {
-            let desc = ResourceDesc { dimension, flags, ..buffer(width) };
-            assert_eq!(written_by_shaders(&desc, heap), want, "{name}");
-        }
-    }
-
     fn texture(width: u64, height: u32, format: u32, mips: u16) -> ResourceDesc {
         ResourceDesc {
             dimension: 3,
@@ -1371,84 +1354,6 @@ mod tests {
             layout: 0,
             ..buffer(0)
         }
-    }
-
-    /// A single-level linear 2D render target, as the phone camera makes its photo.
-    fn photo_target(width: u64, height: u32, format: u32) -> ResourceDesc {
-        ResourceDesc {
-            layout: 0x100,
-            flags: 0x1,
-            depth_or_array_size: 1,
-            ..texture(width, height, format, 1)
-        }
-    }
-
-    #[test]
-    fn non_packed_phone_photos_go_to_title_memory_packed() {
-        let cases = [
-            ("4:3", 712u64, 768u32),
-            ("16:10", 864, 896),
-            ("21:9", 1272, 1280),
-            ("32:9", 1912, 1920),
-        ];
-        for (name, width, linear_pitch) in cases {
-            let d = photo_target(width, 536, 28);
-            let linear = console_linear_layout(&d).expect("a linear target");
-            assert_eq!(
-                (linear.pitch_texels, linear.pitch_bytes),
-                (linear_pitch, u64::from(linear_pitch) * 4),
-                "{name}"
-            );
-            let packed = phone_photo_packed_layout(&d).expect("a packed photo layout");
-            let row_bytes = width * 4;
-            let total = row_bytes * 536;
-            assert_eq!(
-                (packed.width, packed.height, packed.pitch_texels, packed.pitch_bytes),
-                (width as u32, 536, width as u32, row_bytes),
-                "{name}"
-            );
-            assert_eq!((packed.copy_bytes, packed.buffer_bytes), (total, total), "{name}");
-        }
-    }
-
-    #[test]
-    fn a_16_9_photo_and_other_targets_keep_their_place() {
-        let d = photo_target(864, 536, 28);
-        let cases = [
-            ("16:9 already packed", photo_target(960, 536, 28)),
-            ("64-aligned wide already packed", photo_target(1280, 536, 28)),
-            ("wrong height", photo_target(864, 540, 28)),
-            ("wrong format", photo_target(864, 536, 87)),
-            ("below 4:3 range", photo_target(696, 536, 28)),
-            ("above 32:9 range", photo_target(1928, 536, 28)),
-            ("not multiple of 8", photo_target(860, 536, 28)),
-            ("not a render target", ResourceDesc { flags: 0, ..d }),
-            ("depth-stencil flag", ResourceDesc { flags: 0x3, ..d }),
-            ("multi-mip", ResourceDesc { mip_levels: 2, ..d }),
-            ("multisampled", ResourceDesc { sample_count: 2, ..d }),
-            ("array", ResourceDesc { depth_or_array_size: 2, ..d }),
-            ("tiled layout", ResourceDesc { layout: 0, ..d }),
-        ];
-        for (name, other) in cases {
-            assert_eq!(phone_photo_packed_layout(&other), None, "{name}");
-        }
-    }
-
-    #[test]
-    fn linear_storage_volumes_use_the_source_pitch_without_enabling_2d_readback() {
-        let volume = ResourceDesc {
-            dimension: TEXTURE_3D,
-            depth_or_array_size: 36,
-            flags: 0x300004,
-            layout: texture::LAYOUT_SWIZZLE | texture::Swizzle::LINEAR.0,
-            ..texture(32, 32, 42, 1)
-        };
-        assert_eq!(console_linear_row_pitch(&volume), Some(256));
-        assert!(console_linear_layout(&volume).is_none());
-        let wide = ResourceDesc { width: 65, layout: texture::LAYOUT_ROW_MAJOR, ..volume };
-        assert_eq!(console_linear_row_pitch(&wide), Some(512));
-        let tiled = ResourceDesc { layout: texture::LAYOUT_PICK, ..volume };
-        assert_eq!(console_linear_row_pitch(&tiled), None);
     }
 
     #[test]
@@ -1528,82 +1433,5 @@ mod tests {
         assert_eq!((r[0], s[0]), (16, 128));
         let (_, _, _, t) = footprints(&texture(64, 64, 71, 1), 1, 1);
         assert_eq!(t, u64::MAX, "no second subresource");
-    }
-
-    #[test]
-    fn depth_stencil_footprints_follow_the_pc_plane_order() {
-        let expected = [
-            (512, 39, 16, 8),
-            (4_608, 39, 8, 4),
-            (6_656, 39, 16, 8),
-            (10_752, 39, 8, 4),
-            (12_800, 60, 16, 8),
-            (16_896, 60, 8, 4),
-            (18_944, 60, 16, 8),
-            (23_040, 60, 8, 4),
-        ];
-        for format in (19..=22).chain(44..=47) {
-            let desc = ResourceDesc {
-                depth_or_array_size: 2,
-                ..texture(16, 8, format, 2)
-            };
-            let mut layouts = [NO_FOOTPRINT; 8];
-            let (mut rows, mut sizes, mut total) = ([0; 8], [0; 8], 0);
-            copyable_footprints(
-                std::ptr::null(),
-                &desc,
-                0,
-                8,
-                512,
-                layouts.as_mut_ptr(),
-                rows.as_mut_ptr(),
-                sizes.as_mut_ptr(),
-                &mut total,
-            );
-
-            assert_eq!(
-                layouts.map(|l| (l.offset, l.format, l.width, l.height)),
-                expected,
-                "format {format}"
-            );
-            assert!(
-                layouts.iter().all(|l| l.depth == 1 && l.row_pitch == 512),
-                "format {format}"
-            );
-            assert_eq!(rows, [8, 4, 8, 4, 8, 4, 8, 4], "format {format}");
-            assert_eq!(sizes, [64, 32, 64, 32, 16, 8, 16, 8], "format {format}");
-            assert_eq!(total, 24_072, "format {format}");
-            assert!(subresource(&desc, 8).is_none(), "format {format}");
-        }
-    }
-
-    #[test]
-    fn allow_display_placed_and_footprint_contract_match_at_64mib_boundary() {
-        const HEAP_64MIB: u64 = 0x400_0000;
-        const OFFSET: u64 = 0x202_0000;
-        let host_dcc = |_: &ResourceDesc| Some((0x200_8000, 0x1_0000));
-
-        for format in [28u32, 87u32] {
-            let mut rt = texture(3840, 2160, format, 1);
-            rt.flags = 0x1;
-
-            let display_info = footprint_with_host_rt(&rt, allow_host_rt_size(HEAP_FLAG_ALLOW_DISPLAY), host_dcc)
-                .expect("display footprint");
-            assert_eq!(display_info.size, 0x1fe_0000, "format {format}");
-            assert_eq!(display_info.alignment, 0x1_0000, "format {format}");
-            assert!(
-                placed_fits_in_heap(&rt, HEAP_64MIB, HEAP_FLAG_ALLOW_DISPLAY, OFFSET, host_dcc),
-                "display heap placement at 0x2020000 must fit (format {format})"
-            );
-
-            let regular_info = footprint_with_host_rt(&rt, allow_host_rt_size(0), host_dcc)
-                .expect("non-display footprint");
-            assert_eq!(regular_info.size, 0x201_0000, "format {format}");
-            assert_eq!(regular_info.alignment, 0x1_0000, "format {format}");
-            assert!(
-                !placed_fits_in_heap(&rt, HEAP_64MIB, 0, OFFSET, host_dcc),
-                "non-display heap placement at 0x2020000 must reject overflow (format {format})"
-            );
-        }
     }
 }

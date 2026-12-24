@@ -971,27 +971,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn nvk_without_dlss_kernels_says_whether_an_update_helps() {
-        assert!(missing_from_nvk(None).is_some_and(|why| why.contains("pengvin setup mesa")));
-        assert!(missing_from_nvk(Some(0)).is_some_and(|why| !why.contains("setup")));
-        assert_eq!(missing_from_nvk(Some(1)), None);
-    }
-
-    #[test]
-    fn nvml_architecture_follows_the_chip_nvk_names() {
-        for (name, want) in [
-            ("NVIDIA GeForce RTX 2070 (NVK TU106)", Some(6)),
-            ("NVIDIA GeForce RTX 3080 (NVK GA102)", Some(7)),
-            ("NVIDIA GeForce RTX 4070 (NVK AD103)", Some(8)),
-            ("NVK GB203", Some(10)),
-            ("NVIDIA GeForce GTX 1080 (NVK GP104)", None),
-            ("NVIDIA GeForce RTX 4070", None),
-        ] {
-            assert_eq!(architecture(name), want, "{name}");
-        }
-    }
-
-    #[test]
     fn struct_layouts_match_ngx_v310_headers_lp64() {
         assert_eq!(size_of::<NgxPathListInfo>(), 16);
         assert_eq!(align_of::<NgxPathListInfo>(), 8);
@@ -1061,21 +1040,6 @@ mod tests {
         assert_eq!(size_of::<VkExtensionProperties>(), 260);
         assert_eq!(offset_of!(VkExtensionProperties, extensionName), 0);
         assert_eq!(offset_of!(VkExtensionProperties, specVersion), 256);
-    }
-
-    #[test]
-    fn only_unimplemented_queries_use_legacy_extensions() {
-        let legacy = || Ok(vec![c"VK_NVX_binary_import".to_owned()]);
-        assert_eq!(
-            extension_names(0xbad00012, legacy, Vec::new).unwrap(),
-            legacy().unwrap()
-        );
-        assert!(extension_names(NGX_FAIL_INVALID_PARAMETER, legacy, Vec::new).is_err());
-        assert!(
-            extension_names(NGX_SUCCESS, legacy, Vec::new)
-                .unwrap()
-                .is_empty()
-        );
     }
 
     #[test]

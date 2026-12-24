@@ -52,12 +52,10 @@ pub(crate) fn encode(program: &Program<'_>) -> Vec<u32> {
     let mut names: Vec<&'static str> = vec![];
     let mut places: HashMap<&'static str, u32> = HashMap::new();
     let mut body = vec![];
-    let mut barrier = false;
     for b in &program.blocks {
         body.extend([b.kind, b.depth, b.next.len() as u32, b.insts.len() as u32]);
         body.extend(b.next.iter().map(|&n| n as u32));
         for x in &b.insts {
-            barrier |= x.format == Format::Barrier && !x.named("memory");
             body.push(
                 x.format as u32
                     | u32::from(x.e64) << 8
@@ -100,7 +98,7 @@ pub(crate) fn encode(program: &Program<'_>) -> Vec<u32> {
     words[0] = MAGIC;
     words[1] = VERSION;
     words[2] = stage_number(o.stage);
-    words[4] = u32::from(barrier) * HAS_BARRIER | u32::from(!program.stores) * NO_STORES;
+    words[4] = u32::from(program.has_barrier()) * HAS_BARRIER | u32::from(!program.stores) * NO_STORES;
     words[5] = match program.card {
         Card::Rdna2 => 0x0a03,
         Card::Rdna3 => 0x0b00,

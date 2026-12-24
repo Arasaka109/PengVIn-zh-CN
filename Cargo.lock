@@ -776,9 +776,7 @@ dependencies = [
 name = "cheat-menu"
 version = "0.1.0"
 dependencies = [
- "pengvin-canvas",
  "pengvin-mod",
- "tempfile",
 ]
 
 [[package]]
@@ -4646,7 +4644,6 @@ version = "0.3.1"
 dependencies = [
  "image",
  "pengvin-mod",
- "tempfile",
 ]
 
 [[package]]
@@ -4737,7 +4734,6 @@ dependencies = [
  "pengvin-game",
  "pengvin-linux",
  "pengvin-mod",
- "pengvin-pe",
  "pengvin-probe",
  "pengvin-shader",
  "pengvin-vk",
@@ -4833,7 +4829,6 @@ dependencies = [
  "gimli",
  "libc",
  "pengvin-probe",
- "tempfile",
  "tracing",
 ]
 
@@ -4852,7 +4847,6 @@ dependencies = [
  "pengvin-pe",
  "pengvin-probe",
  "pengvin-win32",
- "tempfile",
  "thiserror 2.0.21",
  "tracing",
 ]
@@ -4867,10 +4861,7 @@ version = "0.3.1"
 dependencies = [
  "anyhow",
  "clap",
- "libloading",
  "object",
- "pengvin-mod",
- "tempfile",
 ]
 
 [[package]]
@@ -4950,7 +4941,6 @@ version = "0.3.1"
 dependencies = [
  "blake3",
  "bumpalo",
- "pengvin-core",
  "proc-macro2",
  "sha2 0.10.9",
  "smallvec",
@@ -4971,21 +4961,18 @@ dependencies = [
  "image",
  "jobserver",
  "libc",
- "libdeflater",
  "once_cell",
  "pengvin-canvas",
  "pengvin-core",
  "pengvin-formats",
  "pengvin-linux",
  "pengvin-mod",
- "pengvin-pe",
  "pengvin-probe",
  "pengvin-shader",
  "pengvin-win32",
  "serde",
  "sha2 0.10.9",
  "smallvec",
- "tempfile",
  "tracing",
  "zlib-rs",
 ]

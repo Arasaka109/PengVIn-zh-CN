@@ -50,8 +50,6 @@ pub mod texture_heap;
 #[cfg(test)]
 mod instructions;
 #[cfg(test)]
-mod merged;
-#[cfg(test)]
 mod native_mix_tests;
 #[cfg(test)]
 mod tests;

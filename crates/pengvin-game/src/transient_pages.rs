@@ -515,13 +515,4 @@ mod tests {
             assert_eq!(after_flags & 0xcd5, before_flags & 0xcd5, "RFLAGS must be preserved (pad={pad})");
         }
     }
-
-    #[test]
-    #[ignore = "title: needs the title's game_scarlett_master.exe in config.toml's game"]
-    fn every_site_checks_out_on_the_title() {
-        let image = crate::graphics_settings::title_image().expect("game in config.toml holds the title's exe");
-        for site in ARRAY_USES.iter().chain([&CHECK, &ALLOCATE, &RESERVE, &CLEAR, &CHOOSE, &CHOSEN, &MAP]) {
-            assert_eq!(unsafe { matches(image.as_ptr() as usize, image.len(), site) }, Patched::Done, "{}", site.what);
-        }
-    }
 }

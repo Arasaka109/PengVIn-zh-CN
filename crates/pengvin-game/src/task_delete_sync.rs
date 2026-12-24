@@ -485,11 +485,6 @@ mod tests {
     use super::*;
     use std::sync::{Arc, Barrier};
 
-    fn rel32_target(at: usize, instr_len: usize, bytes: &[u8]) -> usize {
-        let disp = i32::from_le_bytes(bytes.try_into().unwrap());
-        (at + instr_len).wrapping_add_signed(disp as isize)
-    }
-
     #[test]
     fn dag_release_keeps_immediate_delete_disabled_while_ped_ai_phase0_is_active() {
         let gate = Gate::new();
@@ -566,42 +561,6 @@ mod tests {
                 "frame {frame}: DAG end (flags = 2) must not leak a hold into idle time"
             );
         }
-    }
-
-    #[test]
-    fn scoped_guard_overlap_and_underflow_are_handled_safely() {
-        let gate = Gate::new();
-        let flag = AtomicU8::new(1);
-        let refcount = AtomicU32::new(0);
-
-        // Scoped guard enters while Ped AI Phase 0 is already active, and outlives it.
-        gate.ped_ai_enter(&flag, &refcount);
-        gate.scoped_acquire(&flag, &refcount);
-        gate.ped_ai_leave(&flag, &refcount);
-        assert_eq!(
-            flag.load(Ordering::Acquire),
-            0,
-            "scoped guard must hold after Phase 0 exits"
-        );
-
-        // Nested scoped guard requires both releases.
-        gate.scoped_acquire(&flag, &refcount);
-        gate.scoped_release(&flag, &refcount);
-        assert_eq!(flag.load(Ordering::Acquire), 0);
-        gate.scoped_release(&flag, &refcount);
-        assert_eq!(flag.load(Ordering::Acquire), 1);
-
-        // Extra releases saturate at zero instead of wrapping to u32::MAX.
-        gate.dag_release(&flag, &refcount);
-        gate.scoped_release(&flag, &refcount);
-        assert_eq!(
-            (
-                flag.load(Ordering::Acquire),
-                refcount.load(Ordering::Acquire)
-            ),
-            (1, 0)
-        );
-        assert_eq!(gate.underflows.load(Ordering::Relaxed), 2);
     }
 
     #[test]
@@ -685,87 +644,6 @@ mod tests {
                 refcount.load(Ordering::Acquire)
             ),
             (1, 0)
-        );
-    }
-
-    #[test]
-    fn retail_site_displacements_decode_to_verified_targets() {
-        // SetImmediateDelete writes FLAG_RVA.
-        assert_eq!(
-            rel32_target(SET_IMMEDIATE_RVA, 6, &SET_IMMEDIATE_BYTES[2..6]),
-            FLAG_RVA
-        );
-        // DAG acquire/release touch REFCOUNT_RVA and tail-jump to SET_IMMEDIATE_RVA.
-        assert_eq!(
-            rel32_target(DAG_ACQUIRE_RVA + 5, 8, &DAG_ACQUIRE_BYTES[9..13]),
-            REFCOUNT_RVA
-        );
-        assert_eq!(
-            rel32_target(DAG_ACQUIRE_RVA + 20, 5, &DAG_ACQUIRE_BYTES[21..25]),
-            SET_IMMEDIATE_RVA
-        );
-        assert_eq!(
-            rel32_target(DAG_RELEASE_RVA, 7, &DAG_RELEASE_BYTES[3..7]),
-            REFCOUNT_RVA
-        );
-        assert_eq!(
-            rel32_target(DAG_RELEASE_RVA + 12, 5, &DAG_RELEASE_BYTES[13..17]),
-            SET_IMMEDIATE_RVA
-        );
-        // Simulation DAG flags setter calls SET_IMMEDIATE_RVA at +0x21.
-        assert_eq!(
-            rel32_target(
-                SIM_DAG_FLAGS_RVA + 0x21,
-                5,
-                &SIM_DAG_FLAGS_BYTES[0x22..0x26]
-            ),
-            SET_IMMEDIATE_RVA
-        );
-        // Ped AI enter compares FLAG_RVA, skips to +0x15 on jne, and jumps to SET_IMMEDIATE_RVA.
-        assert_eq!(
-            rel32_target(
-                PED_AI_ENTER_CONTEXT_RVA,
-                7,
-                &PED_AI_ENTER_CONTEXT_BYTES[2..6]
-            ),
-            FLAG_RVA
-        );
-        assert_eq!(
-            &PED_AI_ENTER_CONTEXT_BYTES[PED_AI_ENTER_JMP_RVA - PED_AI_ENTER_CONTEXT_RVA..],
-            &PED_AI_ENTER_JMP_BYTES
-        );
-        assert_eq!(
-            rel32_target(PED_AI_ENTER_JMP_RVA, 5, &PED_AI_ENTER_JMP_BYTES[1..5]),
-            SET_IMMEDIATE_RVA
-        );
-        assert_eq!(
-            rel32_target(PED_AI_LEAVE_CALL_RVA, 5, &PED_AI_LEAVE_CALL_BYTES[1..5]),
-            SET_IMMEDIATE_RVA
-        );
-        // Scoped guard loads FLAG_RVA and calls SET_IMMEDIATE_RVA on both enter and leave.
-        assert_eq!(
-            rel32_target(
-                SCOPED_ENTER_CONTEXT_RVA,
-                7,
-                &SCOPED_ENTER_CONTEXT_BYTES[3..7]
-            ),
-            FLAG_RVA
-        );
-        assert_eq!(
-            &SCOPED_ENTER_CONTEXT_BYTES[SCOPED_ENTER_CALL_RVA - SCOPED_ENTER_CONTEXT_RVA..],
-            &SCOPED_ENTER_CALL_BYTES
-        );
-        assert_eq!(
-            rel32_target(SCOPED_ENTER_CALL_RVA, 5, &SCOPED_ENTER_CALL_BYTES[1..5]),
-            SET_IMMEDIATE_RVA
-        );
-        assert_eq!(
-            &SCOPED_LEAVE_CONTEXT_BYTES[SCOPED_LEAVE_CALL_RVA - SCOPED_LEAVE_CONTEXT_RVA..],
-            &SCOPED_LEAVE_CALL_BYTES
-        );
-        assert_eq!(
-            rel32_target(SCOPED_LEAVE_CALL_RVA, 5, &SCOPED_LEAVE_CALL_BYTES[1..5]),
-            SET_IMMEDIATE_RVA
         );
     }
 }

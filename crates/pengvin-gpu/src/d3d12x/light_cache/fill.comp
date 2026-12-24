@@ -9,7 +9,7 @@ layout(binding = 1) uniform writeonly image2D lit;
 
 void main() {
     uvec2 p = gl_GlobalInvocationID.xy;
-    uvec2 size = uvec2(frame.screen.at[0], frame.screen.at[1]);
+    uvec2 size = picture();
     if (any(greaterThanEqual(p, size))) return;
     uint at = p.y * size.x + p.x;
     uint light = frame.radiance.at[at];

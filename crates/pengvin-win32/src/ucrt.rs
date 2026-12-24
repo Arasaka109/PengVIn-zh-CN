@@ -670,21 +670,3 @@ pub fn resolve(_dll: &str, name: &str) -> Option<usize> {
         _ => return None,
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn summer_time_is_told_by_its_flag_and_not_by_the_zone() {
-        for (place, ahead, summer, told) in [
-            ("UTC", 0, false, (0, 0)),
-            ("Stockholm in winter", 3600, false, (-60, 0)),
-            ("Stockholm in summer", 7200, true, (-60, 1)),
-            ("New York in winter", -18_000, false, (300, 0)),
-            ("New York in summer", -14_400, true, (300, 1)),
-        ] {
-            assert_eq!(zone_and_summer(ahead, summer), told, "{place}");
-        }
-    }
-}

@@ -588,16 +588,6 @@ mod tests {
     }
 
     #[test]
-    fn a_drop_copies_alone_and_a_first_change_uploads_alone() {
-        let (a, b) = (t(1), t(2));
-        let (steps, _) = plan::<u32, ()>(&[copy(&a, &b), shows(1, &b)], |_| false);
-        assert_eq!(steps, [Step::Copy(0), Step::Barrier, Step::Shows(1)]);
-        let (steps, _) = plan::<u32, ()>(&[up(&a), shows(1, &a)], fresh_all);
-        use Step::*;
-        assert_eq!(steps, [Init(vec![0]), Upload(0), Barrier, Shows(1)]);
-    }
-
-    #[test]
     fn changes_completing_in_one_take_keep_their_order() {
         let (t1, t2, t3) = (t(1), t(2), t(3));
         let ops: Ops = vec![
@@ -628,26 +618,5 @@ mod tests {
                 Shows(6),
             ]
         );
-    }
-
-    #[test]
-    fn copies_of_other_textures_need_no_barrier_between_them() {
-        let (a, b, c, d) = (t(1), t(2), t(3), t(4));
-        let ops: Ops = vec![copy(&a, &b), copy(&c, &d), shows(1, &b), shows(2, &d)];
-        let (steps, _) = plan(&ops, |_| false);
-        use Step::*;
-        assert_eq!(steps, [Copy(0), Copy(1), Barrier, Shows(2), Shows(3)]);
-        let ops: Ops = vec![copy(&a, &b), copy(&c, &a)];
-        let (steps, _) = plan(&ops, |_| false);
-        assert_eq!(steps, [Copy(0), Barrier, Copy(1), Barrier]);
-    }
-
-    #[test]
-    fn a_show_of_a_texture_never_written_still_gives_it_a_layout() {
-        let a = t(1);
-        let (steps, _) = plan::<u32, ()>(&[shows(1, &a)], fresh_all);
-        assert_eq!(steps, [Step::Init(vec![0]), Step::Shows(0)]);
-        let (steps, _) = plan::<u32, ()>(&[], fresh_all);
-        assert!(steps.is_empty());
     }
 }

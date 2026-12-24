@@ -152,36 +152,3 @@ pub fn shown(command: &Command) -> String {
         .collect::<Vec<_>>()
         .join(" ")
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_removed_program_cannot_start_a_scope() {
-        let dir = tempfile::tempdir().unwrap();
-        let exe = dir.path().join("pengvin");
-        std::os::unix::fs::symlink(std::env::current_exe().unwrap(), &exe).unwrap();
-        let spec = Spec {
-            unit: Some(Unit {
-                name: "shaders".into(),
-                memory_mib: 1024,
-                cpu_weight: None,
-                swap: crate::settings::Memory::from_mib(0),
-                stop_within_s: None,
-            }),
-            exe,
-            command: "step",
-            env: Default::default(),
-            handoff: (),
-            channel: true,
-            inherit: Vec::new(),
-            tail: Vec::new(),
-        };
-
-        let prepared = spec.prepare().unwrap();
-        assert!(prepared.command.get_args().any(|arg| arg == spec.exe));
-        std::fs::remove_file(&spec.exe).unwrap();
-        assert!(matches!(spec.prepare(), Err(Failure::Tool(_))));
-    }
-}

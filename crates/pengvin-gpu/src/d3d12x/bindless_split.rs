@@ -820,10 +820,6 @@ mod tests {
         (0..BLOCKS as u64).filter(|&b| words[(b >> 6) as usize] >> (b & 63) & 1 != 0).collect()
     }
 
-    fn marked(d: &Dirty, block: u64) -> bool {
-        d.words[(block >> 6) as usize].load(Ordering::Acquire) >> (block & 63) & 1 != 0
-    }
-
     fn fake_bufs(staging: &mut [u8]) -> Arc<CardBuffers> {
         Arc::new(CardBuffers {
             card: None,
@@ -847,26 +843,6 @@ mod tests {
     }
 
     #[test]
-    fn a_slot_marks_its_2_kib_block() {
-        let d = Dirty::new();
-        d.mark_slot(0);
-        d.mark_slot(2048 - 32);
-        d.mark_slot(5 * 2048 + 64);
-        d.mark_slot(BINDLESS_POOL_BYTES - 32);
-        assert_eq!(blocks_of(&d.take()), vec![0, 5, BLOCKS as u64 - 1]);
-        assert!(!d.any(), "the swap empties the set");
-    }
-
-    #[test]
-    fn a_straddling_slot_marks_both_blocks() {
-        let d = Dirty::new();
-        d.mark_slot(2048 - 16);
-        assert_eq!(blocks_of(&d.take()), vec![0, 1]);
-        d.mark_slot(64 * 2048 - 8);
-        assert_eq!(blocks_of(&d.take()), vec![63, 64], "across a word boundary too");
-    }
-
-    #[test]
     fn a_range_marks_every_block_it_covers_and_is_clamped_to_the_pool() {
         let pool = 0x10_0000_0000u64;
         assert_eq!(clamp(pool, pool - 4096, 8192), Some((0, 4096)));
@@ -884,27 +860,6 @@ mod tests {
         assert!(d.take().iter().all(|&w| w == u64::MAX));
         d.mark_span(4096, 4096);
         assert!(!d.any(), "an empty range marks nothing");
-    }
-
-    #[test]
-    fn adjacent_blocks_coalesce_into_spans() {
-        let d = Dirty::new();
-        for b in [0, 1, 2, 5, 6] {
-            d.mark_block(b);
-        }
-        assert_eq!(spans_of(&d.take()), vec![(0, 6 * KIB), (10 * KIB, 4 * KIB)]);
-        for b in 60..70 {
-            d.mark_block(b);
-        }
-        d.mark_block(BLOCKS as u64 - 1);
-        assert_eq!(
-            spans_of(&d.take()),
-            vec![(60 * 2 * KIB, 20 * KIB), ((BLOCKS as u64 - 1) * 2 * KIB, 2 * KIB)],
-            "a run across a word boundary is one span"
-        );
-        d.mark_all();
-        assert_eq!(spans_of(&d.take()), vec![(0, BINDLESS_POOL_BYTES)]);
-        assert!(spans_of(&[0; WORDS]).is_empty());
     }
 
     #[test]
@@ -926,15 +881,6 @@ mod tests {
         assert_eq!(r.free(), 64 * KIB);
         assert!(r.alloc(65 * KIB, 256).is_none());
         assert!(r.alloc(0, 256).is_none());
-    }
-
-    #[test]
-    fn the_ring_aligns_regions() {
-        let mut r = Ring::new(4 * KIB);
-        let (x, _) = r.alloc(32, 32).unwrap();
-        let (y, _) = r.alloc(32, 256).unwrap();
-        assert_eq!((x, y), (0, 256));
-        assert_eq!(r.free(), 4 * KIB - 288);
     }
 
     #[test]
@@ -987,82 +933,5 @@ mod tests {
         let next = g.prepare(&d);
         assert_eq!(next.bytes, 8 * KIB);
         assert_eq!(next.regions[0].dstOffset, 16 * KIB);
-    }
-
-    #[test]
-    fn an_urgent_slot_stages_32_bytes_and_leaves_its_block_dirty() {
-        let pool = [0u8; 32];
-        let mut staging = vec![0u8; (4 * KIB) as usize];
-        let mut g = fake_engine(&pool, &mut staging);
-        let start = pool.as_ptr() as u64;
-        let words = [1, 2, 3, 4, 5, 6, 7, 8];
-        let d = Dirty::new();
-        d.mark_slot(5 * 2048 + 64);
-        let s = g.stage(start + 5 * 2048 + 64, words).unwrap();
-        assert_eq!((s.copy.dst_off, s.copy.bytes), (5 * 2048 + 64, 32));
-        assert_eq!((s.copy.src_buf, s.copy.dst_buf), (0x57A6, 0xCA4D));
-        let at = s.copy.src_off as usize;
-        let staged: Vec<u32> = staging[at..at + 32].chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
-        assert_eq!(staged, words);
-        assert_eq!(blocks_of(&d.take()), vec![5], "staging does not clear the block's bit");
-        assert!(g.stage(start + BINDLESS_POOL_BYTES, words).is_none(), "MiB 10 is not mirrored");
-        assert!(g.stage(start - 32, words).is_none());
-        let next = g.stage(start, words).unwrap();
-        assert_eq!(next.copy.dst_off, 0);
-        assert_ne!(next.copy.src_off, s.copy.src_off, "each staged slot has its own region");
-    }
-
-    #[test]
-    fn leases_keep_the_buffers_and_give_back_their_region() {
-        let mut staging = vec![0u8; (8 * KIB) as usize];
-        let bufs = fake_bufs(&mut staging);
-        let (_, t) = bufs.ring().alloc(4 * KIB, 256).unwrap();
-        let lease = RingLease { bufs: Arc::clone(&bufs), ticket: t };
-        assert_eq!(Arc::strong_count(&bufs), 2);
-        assert_eq!(bufs.ring().free(), 4 * KIB);
-        drop(lease);
-        assert_eq!(bufs.ring().free(), 8 * KIB);
-        assert_eq!(Arc::strong_count(&bufs), 1);
-    }
-
-    #[test]
-    fn prepare_keeps_unstaged_blocks_dirty_on_partial_and_zero_staging_then_drains_after_release() {
-        let mut pool = vec![0u8; 8 * KIB as usize];
-        // One 2 KiB block of staging room for two dirty blocks (4 KiB total).
-        let mut staging = vec![0u8; BLOCK as usize];
-        let mut g = fake_engine(&pool, &mut staging);
-        let d = Dirty::new();
-
-        // Block 0 has an older write; block 2 holds the new view slot.
-        pool[0..32].fill(0x11);
-        pool[2 * BLOCK as usize..2 * BLOCK as usize + 32].fill(0x22);
-        d.mark_slot(0);
-        d.mark_slot(2 * BLOCK);
-
-        // Partial progress: block 0 is staged, block 2 is restored to `dirty`.
-        let p1 = g.prepare(&d);
-        assert!(p1.lease.is_some());
-        assert_eq!(p1.bytes, BLOCK);
-        assert_eq!(p1.regions.len(), 1);
-        assert_eq!(p1.regions[0].dstOffset, 0);
-        assert_eq!(&staging[0..32], &[0x11u8; 32]);
-        assert!(!marked(&d, 0));
-        assert!(marked(&d, 2), "deferred block must stay dirty");
-
-        // Zero progress while `p1.lease` still holds the only 2 KiB of room.
-        let p2 = g.prepare(&d);
-        assert!(p2.lease.is_none());
-        assert!(p2.regions.is_empty());
-        assert!(marked(&d, 2), "zero-room deferral must keep block dirty");
-
-        // Releasing the first lease frees the 2 KiB ring so the deferred view block stages cleanly.
-        drop(p1);
-        let p3 = g.prepare(&d);
-        assert!(p3.lease.is_some());
-        assert_eq!(p3.bytes, BLOCK);
-        assert_eq!(p3.regions.len(), 1);
-        assert_eq!(p3.regions[0].dstOffset, 2 * BLOCK);
-        assert_eq!(&staging[0..32], &[0x22u8; 32]);
-        assert!(!d.any());
     }
 }

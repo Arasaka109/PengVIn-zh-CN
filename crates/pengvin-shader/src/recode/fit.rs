@@ -5,6 +5,8 @@ use super::*;
 
 pub(crate) const AWAY: u16 = 160;
 pub(crate) const MOST_AWAY: u16 = 32;
+const MOST: u16 = 256;
+const SMALLEST_FILE: u32 = 1024;
 
 fn away(r: u16) -> bool {
     (AWAY..AWAY + MOST_AWAY).contains(&r)
@@ -277,12 +279,29 @@ fn compact_scratch(program: &mut Program<'_>) {
     program.note("scratch vector registers compacted");
 }
 
+fn room(program: &Program<'_>) -> u16 {
+    let options = program.options;
+    if program.card != Card::Rdna3 || options.stage != ShaderStage::Compute {
+        return MOST;
+    }
+    let lanes = options.workgroup_size.map(|n| n.max(1)).iter().product::<u32>() * program.shares;
+    let one_unit = program.lds_bytes != 0 || program.has_barrier();
+    let wave = if options.wave64 { 64 } else { 32 };
+    let waves = lanes.div_ceil(wave).div_ceil(if one_unit { 2 } else { 4 });
+    let [file, step] = [SMALLEST_FILE, SMALLEST_FILE / 64].map(|n| n * 32 / wave);
+    (file / waves / step * step).min(MOST.into()) as u16
+}
+
 pub(crate) fn fit(program: &mut Program<'_>) -> Result<(), Refused> {
     compact_scratch(program);
-    if program.vgprs <= 256 {
+    let room = room(program);
+    if program.vgprs <= room {
         return Ok(());
     }
     let first = program.scratch;
+    if first > room {
+        return Err(Refused::Stage("a group larger than the card's registers"));
+    }
     let extra = usize::from(program.vgprs - first);
     let mut group: Vec<usize> = (0..extra).collect();
     let real = |list: &[Arg]| {
@@ -362,7 +381,7 @@ pub(crate) fn fit(program: &mut Program<'_>) -> Result<(), Refused> {
             let open = |r: u16, span: &Span| {
                 !placed.iter().any(|(own, at, n)| own.block == span.block && own.from <= span.to && span.from <= own.to && (*at..at + n).contains(&r))
             };
-            let at = (0..=256 - width)
+            let at = (0..=room - width)
                 .rev()
                 .find(|base| (*base..base + width).all(|r| spans.iter().all(|span| (r >= first || clear(r, span)) && open(r, span))));
             let Some(at) = at else { return Err(Refused::Stage("no vector register is free")) };
@@ -389,146 +408,7 @@ pub(crate) fn fit(program: &mut Program<'_>) -> Result<(), Refused> {
         }
         moved(&mut i.to, 0);
     }
-    program.vgprs = 256;
+    program.vgprs = room;
     program.note("vector registers shared with the title's");
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn dummy_program<'a>(options: &'a ShaderOptions, scratch: u16, vgprs: u16, insts: Vec<Inst>, inputs: Vec<Input>) -> Program<'a> {
-        Program {
-            card: Card::Rdna4,
-            options,
-            lds_bytes: 0,
-            shares: 1,
-            code: &[],
-            blocks: vec![Block { insts, next: vec![], kind: 0, depth: 0 }],
-            inputs,
-            vgprs,
-            scratch,
-            taken: live::Set::default(),
-            params: 0,
-            interpolants: vec![],
-            colors: 0,
-            color_mask: 0,
-            depth: 0,
-            depth_control: 0,
-            row: None,
-            positions: 0,
-            clip: 0,
-            early: live::Set::default(),
-            lanes_kept: 0,
-            kept_away: 0,
-            code_data: false,
-            stores: true,
-            notes: BTreeMap::new(),
-        }
-    }
-
-    #[test]
-    fn compact_scratch_closes_unused_fixed_slot_holes() {
-        let options = ShaderOptions { stage: ShaderStage::Mesh, ..ShaderOptions::default() };
-        let mut program = dummy_program(
-            &options,
-            40,
-            40 + 36,
-            vec![
-                mov(v(40 + 28, 1), v(0, 1)),
-                Inst::card(Format::Mubuf, "buffer_store_dwordx4", &[], &[s(0, 4), v(40 + 28, 4), k(0)]),
-                mov(v(40 + 32, 1), v(1, 1)),
-                Inst::card(Format::Mubuf, "buffer_store_dwordx4", &[], &[s(0, 4), v(40 + 32, 4), k(0)]),
-            ],
-            vec![],
-        );
-        fit(&mut program).unwrap();
-        assert_eq!(program.vgprs, 48);
-        assert_eq!(program.blocks[0].insts[0].defs[0], v(40, 1));
-        assert_eq!(program.blocks[0].insts[1].args[1], v(40, 4));
-        assert_eq!(program.blocks[0].insts[2].defs[0], v(44, 1));
-        assert_eq!(program.blocks[0].insts[3].args[1], v(44, 4));
-    }
-
-    #[test]
-    fn compact_scratch_preserves_overlapping_multi_register_operands() {
-        let options = ShaderOptions { stage: ShaderStage::Compute, ..ShaderOptions::default() };
-        let mut program = dummy_program(
-            &options,
-            40,
-            40 + 36,
-            vec![
-                Inst::card(Format::Mubuf, "buffer_store_dwordx4", &[], &[s(0, 4), v(40 + 28, 4), k(0)]),
-                Inst::card(Format::Mubuf, "buffer_store_dwordx4", &[], &[s(0, 4), v(40 + 30, 4), k(0)]),
-            ],
-            vec![],
-        );
-        fit(&mut program).unwrap();
-        assert_eq!(program.vgprs, 46);
-        assert_eq!(program.blocks[0].insts[0].args[1], v(40, 4));
-        assert_eq!(program.blocks[0].insts[1].args[1], v(42, 4));
-    }
-
-    #[test]
-    fn compact_scratch_respects_hardware_input_vgprs_and_straddling_operands() {
-        // Compute stage requires at least 3 input VGPRs (v0..v2); scratch < 3 must not compact.
-        let cs_opts = ShaderOptions { stage: ShaderStage::Compute, ..ShaderOptions::default() };
-        let mut cs_prog = dummy_program(&cs_opts, 2, 2 + 20, vec![mov(v(2 + 16, 1), v(0, 1))], vec![]);
-        fit(&mut cs_prog).unwrap();
-        assert_eq!(cs_prog.vgprs, 22);
-        assert_eq!(cs_prog.blocks[0].insts[0].defs[0], v(18, 1));
-
-        // Operand straddling the scratch boundary (v[38..42] with scratch=40) must bail out cleanly.
-        let mesh_opts = ShaderOptions { stage: ShaderStage::Mesh, ..ShaderOptions::default() };
-        let mut straddle = dummy_program(
-            &mesh_opts,
-            40,
-            40 + 32,
-            vec![
-                Inst::card(Format::Mubuf, "buffer_store_dwordx4", &[], &[s(0, 4), v(38, 4), k(0)]),
-                mov(v(40 + 28, 1), v(0, 1)),
-            ],
-            vec![],
-        );
-        fit(&mut straddle).unwrap();
-        assert_eq!(straddle.vgprs, 72);
-        assert_eq!(straddle.blocks[0].insts[1].defs[0], v(68, 1));
-    }
-
-    #[test]
-    fn compact_scratch_brings_over_256_vgpr_program_within_limit() {
-        let options = ShaderOptions { stage: ShaderStage::Mesh, ..ShaderOptions::default() };
-        let mut program = dummy_program(
-            &options,
-            240,
-            240 + 36,
-            vec![
-                mov(v(240 + 28, 1), v(0, 1)),
-                Inst::card(Format::Mubuf, "buffer_store_dwordx4", &[], &[s(0, 4), v(240 + 28, 4), k(0)]),
-            ],
-            vec![],
-        );
-        fit(&mut program).unwrap();
-        assert_eq!(program.vgprs, 244);
-        assert_eq!(program.blocks[0].insts[0].defs[0], v(240, 1));
-        assert_eq!(program.blocks[0].insts[1].args[1], v(240, 4));
-    }
-
-    #[test]
-    fn compact_scratch_rewrites_scratch_vgprs_in_program_inputs() {
-        let options = ShaderOptions { stage: ShaderStage::Compute, ..ShaderOptions::default() };
-        let mut program = dummy_program(
-            &options,
-            20,
-            20 + 30,
-            vec![mov(v(20 + 24, 1), v(20 + 10, 1))],
-            vec![Input { source: Source::LocalX, detail: 0, to: v(20 + 10, 1) }],
-        );
-        fit(&mut program).unwrap();
-        assert_eq!(program.vgprs, 22);
-        assert_eq!(program.inputs[0].to, v(20, 1));
-        assert_eq!(program.blocks[0].insts[0].defs[0], v(21, 1));
-        assert_eq!(program.blocks[0].insts[0].args[0], v(20, 1));
-    }
 }

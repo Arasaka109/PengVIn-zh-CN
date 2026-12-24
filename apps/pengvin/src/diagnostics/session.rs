@@ -4,13 +4,14 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use pengvin_core::diagnostics::crash::{self as safe, Crash, Kind};
 use pengvin_core::diagnostics::{
     Envelope, Environment, Outcome, Payload, PerformanceReport, SCHEMA, Stability, StartupStep, gpu::Title,
     perf::Performance,
 };
 use serde::{Deserialize, Serialize};
 
-use super::{Consent, Runtime, crash, environment, gpu, home, marker, perf, storage};
+use super::{Consent, Runtime, crash, environment, gpu, home, lost, marker, perf, storage};
 use crate::run::{
     self, Session, TitleHandoff, channel::Message, child::Exit, driver::Gpu, failure::Failure,
     plan::Plan, spec::Spec,
@@ -195,6 +196,7 @@ struct Worker {
 }
 
 pub struct Recorder {
+    refusal: Option<Failure>,
     consent: Consent,
     logs: Logs,
     crash: Option<Arc<crash::Collector>>,
@@ -256,6 +258,10 @@ fn supervise(
                 logs.save_marks(stats, false);
             }
         }
+        if let Some(faults) = &faults {
+            let stall = frames.as_ref().and_then(perf::Collector::stall);
+            faults.overdue(stall.map(|stall| stall.gpu));
+        }
         let due = last.elapsed() >= Duration::from_secs(60);
         let progress = match &frames {
             Some(stats) => (stats.first_frame_ms(), stats.first_gameplay_ms()),
@@ -294,7 +300,7 @@ impl Recorder {
             return;
         }
         let mut report = stability(Outcome::StartupFailed);
-        report.exit_code = Some(i32::from(failure.code()));
+        explain(&mut report, failure);
         report.startup_step = Some(step);
         let env = Environment {
             revision: crate::revision::COMMIT.into(),
@@ -315,6 +321,7 @@ impl Recorder {
             return None;
         }
         let started = Instant::now();
+        lost::settle();
         if let Ok(db) = storage::open() {
             let _ = storage::recover(&db);
         }
@@ -346,6 +353,7 @@ impl Recorder {
             shaders_ms: None,
         };
         Some(Self {
+            refusal: None,
             consent,
             logs,
             crash: None,
@@ -353,6 +361,10 @@ impl Recorder {
             spawned: AtomicBool::new(false),
             frames: None,
         })
+    }
+
+    pub fn failed(&mut self, failure: &Failure) {
+        self.refusal = Some(failure.clone());
     }
 
     pub fn shaders_done(&mut self, started: Instant) {
@@ -386,6 +398,7 @@ impl Recorder {
                 ],
                 mods: plan.settings.title.mods.as_ref().map(|m| m.to_path_buf()),
                 dumps: dumps.then(|| home().join("evidence")),
+                fast_simulation: plan.settings.title.fast_simulation,
             };
             self.crash = crash::Collector::prepare(options)
                 .map(Arc::new)
@@ -445,6 +458,9 @@ impl Recorder {
 
     pub fn spawned(&self, pid: i32) {
         self.spawned.store(true, Ordering::Relaxed);
+        if let (Some(report), Ok(title)) = (&self.logs.stability, u32::try_from(pid)) {
+            lost::began(report, title);
+        }
         if let Some(faults) = &self.crash {
             faults.attach(pid);
         }
@@ -507,7 +523,7 @@ impl Recorder {
         }
     }
 
-    pub fn finish(mut self, exit: Exit, outcome: run::Outcome, evidence: &gpu::Evidence<'_>) {
+    pub fn finish(mut self, exit: Exit, outcome: run::Outcome, why: Option<&str>, evidence: &gpu::Evidence<'_>) {
         let frames = self.frames.take();
         let gpu = if self.logs.stability.is_some() {
             gpu::collect(evidence)
@@ -561,14 +577,20 @@ impl Recorder {
         if outcome == Outcome::Failed
             && report.signal.is_none()
             && report.gpu.is_none()
-            && report.crash.as_ref().is_none_or(|c| c.kind == pengvin_core::diagnostics::crash::Kind::Interrupted)
-            && let Some(step) = evidence.said.iter().find_map(|message| match message {
+            && report.crash.as_ref().is_none_or(|c| c.kind == Kind::Interrupted)
+        {
+            let step = evidence.said.iter().find_map(|message| match message {
                 Message::StartupError { step } => Some(*step),
                 _ => None,
-            })
-        {
-            report.outcome = Outcome::StartupFailed;
-            report.startup_step = Some(step);
+            });
+            let shown = frames.as_ref().and_then(|frames| frames.first_frame_ms()).or(report.first_frame_ms);
+            if step.is_some() || (why.is_some() && shown.is_none()) {
+                report.outcome = Outcome::StartupFailed;
+                report.startup_step = step;
+            }
+            if let Some(why) = why {
+                give_reason(&mut report, why);
+            }
         }
         if let Some(frames) = frames {
             self.logs.update(&frames, &mut report);
@@ -582,6 +604,22 @@ impl Recorder {
     }
 }
 
+fn give_reason(report: &mut Stability, why: &str) {
+    let why = safe::reason(why);
+    if !why.is_empty() {
+        let crash = report.crash.get_or_insert_with(|| Crash {
+            kind: Kind::Interrupted,
+            ..Crash::default()
+        });
+        crash.related.push(why);
+    }
+}
+
+fn explain(report: &mut Stability, failure: &Failure) {
+    report.exit_code = Some(i32::from(failure.code()));
+    give_reason(report, failure.message());
+}
+
 fn record_exit(report: &mut Stability, exit: Exit) {
     match exit {
         Exit::Code(code) => report.exit_code = Some(code),
@@ -591,6 +629,7 @@ fn record_exit(report: &mut Stability, exit: Exit) {
 
 impl Drop for Recorder {
     fn drop(&mut self) {
+        lost::ended();
         if self.logs.elapsed.is_some() {
             return;
         }
@@ -603,7 +642,16 @@ impl Drop for Recorder {
             } else {
                 Outcome::StartupFailed
             };
-            self.logs.stability(stability(outcome), true);
+            let mut report = stability(outcome);
+            if outcome == Outcome::StartupFailed && let Some(failure) = &self.refusal {
+                explain(&mut report, failure);
+            }
+            match (&self.refusal, &self.logs.stability) {
+                (Some(Failure::Locked(_)), Some(id)) => {
+                    let _ = storage::erase(Some(id));
+                }
+                _ => self.logs.stability(report, true),
+            }
             if let Some(id) = &self.logs.performance {
                 let _ = storage::erase(Some(id));
             }

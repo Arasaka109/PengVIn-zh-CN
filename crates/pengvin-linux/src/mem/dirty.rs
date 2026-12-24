@@ -573,9 +573,6 @@ pub(super) fn replace_prefix(
     faults::replace(at, end, method == Method::Faults, replace)
 }
 
-#[cfg(test)]
-pub(crate) use faults::pause_mprotect_fault_before_give;
-
 pub(super) fn protect(
     at: usize,
     end: usize,

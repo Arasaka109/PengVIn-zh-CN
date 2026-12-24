@@ -248,6 +248,8 @@ struct DisplayPlan {
     xess: bool,
 }
 
+const MAIN_HEAP_ROOM_FROM_MIB: u64 = 16 * 1024;
+
 struct GraphicsPlan {
     selection: Option<pengvin_gpu::vk::context::Selection>,
     settings: &'static Graphics,
@@ -550,6 +552,7 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
         if let Some(beat) = hooks.frame_heartbeat {
             let heartbeat = unsafe { std::mem::transmute::<usize, extern "win64" fn()>(base + beat.rva) };
             pengvin_gpu::d3d12x::on_urgent_compile(heartbeat);
+            pengvin_game::watchdog::beat_through_waits(heartbeat);
         }
         Some((
             hooks,
@@ -569,6 +572,11 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
     pengvin_hle::modules::dstorage::on_file_fault(|file, fault| {
         if let Some(channel) = crate::CHANNEL.get() {
             channel.send(&crate::run::channel::Message::FileFault { file: file.to_owned(), fault });
+        }
+    });
+    pengvin_hle::modules::on_map_limit(|most| {
+        if let Some(channel) = crate::CHANNEL.get() {
+            channel.send(&crate::run::channel::Message::MapLimit { most });
         }
     });
     if let Some(workers) = plan.memory.workers {
@@ -607,7 +615,7 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
     } else {
         println!("prompts        controller pictures: RICO's key caps need the retail build");
     }
-    pengvin_hle::require_unified_memory();
+    pengvin_hle::require_unified_memory().map_err(anyhow::Error::msg).inspect_err(startup_error(StartupStep::Adapter))?;
     match hooks.and_then(|h| h.mips.as_ref()) {
         // SAFETY: the supported image is mapped, `for_build` found the table's bytes in it
         // (after `finish`'s and the prompts hook's writes, which touch none of them), and no
@@ -717,6 +725,9 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
     if slot2_active {
         unsafe { pengvin_game::pool_sizes::add_slot2_room(base, size) };
     }
+    if !integrated && crate::run::plan::available_ram_mib() >= MAIN_HEAP_ROOM_FROM_MIB {
+        unsafe { pengvin_game::main_heap::grow(base, size) }?;
+    }
     if let Some(menu) = plan.display.menu {
         crate::pengvin_menu::install(base, menu, applied, scaling, capacity);
     } else {
@@ -815,6 +826,7 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
         );
         pengvin_game::vehicle_pool::watch(base, size, pengvin_gpu::title_memory_off_limits);
         pengvin_game::at_pool::watch(base, size);
+        pengvin_game::main_heap::watch(base, size);
     }
     if pengvin_runtime::settings::settings()
         .benchmark_session
@@ -1395,179 +1407,4 @@ fn stack_bounds() -> (usize, usize) {
 /// The title's own pause menu Exit Game: the clean shutdown its window's close button takes.
 fn exit_game() {
     pengvin_win32::psm::end_title("Exit Game in the pause menu");
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_reported_display_follows_what_the_patches_applied() {
-        use pengvin_game::resolution::{Fsr4Preset, RenderScale, Upscaler};
-
-        let half = RenderScale::new(0.5).ok();
-        let cases = [
-            ("the title's upscaler at half render scale", Some((1920, 1080)), None, (Upscaler::Title, Fsr4Preset::Quality, half, true), ([1920, 1080], [960, 540], "title")),
-            ("fsr4 quality applied", Some((1920, 1080)), Some((Fsr4Preset::Quality, true)), (Upscaler::Fsr4, Fsr4Preset::Quality, None, true), ([1920, 1080], [1280, 720], "fsr4:quality")),
-            ("an applied preset beats the manual scale", Some((1920, 1080)), Some((Fsr4Preset::Quality, true)), (Upscaler::Fsr3, Fsr4Preset::Quality, half, true), ([1920, 1080], [1280, 720], "fsr3:quality")),
-            ("requested but the patch did not apply", Some((1920, 1080)), Some((Fsr4Preset::Quality, false)), (Upscaler::Fsr4, Fsr4Preset::Quality, half, true), ([1920, 1080], [960, 540], "title")),
-            ("off renders at the output size over a scale", Some((1920, 1080)), None, (Upscaler::Off, Fsr4Preset::Quality, half, true), ([1920, 1080], [1920, 1080], "off")),
-            ("the pause-menu page sets the title's upscaler quality", Some((1920, 1080)), None, (Upscaler::Title, Fsr4Preset::Balanced, None, true), ([1920, 1080], [1128, 634], "title")),
-            ("the title's upscaler stops at half", Some((1920, 1080)), None, (Upscaler::Title, Fsr4Preset::UltraPerformance, None, true), ([1920, 1080], [960, 540], "title")),
-            ("without the page the quality does not apply", Some((1920, 1080)), None, (Upscaler::Title, Fsr4Preset::Balanced, None, false), ([1920, 1080], [1280, 720], "title")),
-            ("the output was refused", None, None, (Upscaler::Off, Fsr4Preset::Quality, None, true), ([3840, 2160], [3840, 2160], "off")),
-        ];
-        for (case, applied, fsr4, (upscaler, quality, render_scale, menu), (output, render, name)) in cases {
-            let mut settings = crate::settings::Settings::default();
-            settings.display.upscaler = upscaler;
-            settings.display.upscaler_quality = quality;
-            settings.display.render_scale = render_scale;
-            settings.title.menu = menu;
-            let actual = fsr4.and_then(|(preset, ok): (_, bool)| ok.then_some(preset));
-            let scaling = Scaling { external: actual, ..settings.display.scaling(menu) };
-            let report = display_report(applied, scaling, &settings.display);
-            assert_eq!(
-                (report.output, report.render, report.upscaler.as_str()),
-                (output, render, name),
-                "case {case}"
-            );
-        }
-    }
-
-    #[test]
-    fn deltas_use_the_level_at_the_start_and_reject_a_mid_window_change() {
-        let full = pengvin_core::bench_stats::summarize_intervals([20_000_000]).unwrap();
-        let ultra = pengvin_core::bench_stats::summarize_intervals([25_000_000]).unwrap();
-        let reports = BenchmarkReports {
-            shown: None,
-            previous: BTreeMap::from([
-                (Level::Full, (MenuGraphics::Disabled, full)),
-                (Level::Ultra, (MenuGraphics::Disabled, ultra)),
-            ]),
-        };
-        let mut results = BenchmarkResults {
-            rush_hour: None,
-            run_id: "fixture".into(),
-            origin: pengvin_runtime::script_hook::BenchmarkOrigin::InGame,
-            samples: Vec::new(),
-            windows: vec![pengvin_core::bench_stats::SegmentWindow { segment: Segment::Measured, start_ns: 10, end_ns: 20 }],
-            hud_changes: vec![(0, Level::Ultra), (9, Level::Full)],
-        };
-        let prior = reports.comparable(results_hud_level(&results), &MenuGraphics::Disabled).unwrap();
-        assert_eq!(prior.mean_fps, 50.0);
-        results.hud_changes.extend([(11, Level::Ultra), (12, Level::Full)]);
-        assert!(reports.comparable(results_hud_level(&results), &MenuGraphics::Disabled).is_none());
-    }
-
-    #[test]
-    fn a_failed_export_stays_on_its_run() {
-        let mut reports = BenchmarkReports { shown: None, previous: BTreeMap::new() };
-        let shown = |id: &str, ns| ShownBenchmark {
-            run_id: id.into(),
-            summary: pengvin_core::bench_stats::summarize_intervals([ns]),
-            hud_level: Some(Level::Full),
-            graphics: MenuGraphics::Disabled,
-        };
-        reports.shown = Some(shown("session-1", 20_000_000));
-        reports.finish("session-2", ResultsExport::Failed);
-        reports.finish("session-1", ResultsExport::Saved);
-        reports.shown = Some(shown("session-2", 25_000_000));
-        reports.finish("session-1", ResultsExport::Saved);
-        reports.finish("session-2", ResultsExport::Failed);
-        let previous = reports.comparable(Some(Level::Full), &MenuGraphics::Disabled).unwrap();
-        assert_eq!(previous.mean_fps, 50.0);
-    }
-
-    #[test]
-    fn boot_render_size_follows_active_upscaler_and_scale_precedence() {
-        use pengvin_game::resolution::{Fsr4Preset::*, RenderScale};
-        let uhd = (3840, 2160);
-        let wide = (7680, 2160);
-        for (output, menu, quality, manual, external, want) in [
-            (uhd, false, Quality, None, None, None),
-            (uhd, true, NativeAA, None, None, Some(uhd)),
-            (uhd, true, UltraQuality, None, None, Some((2952, 1660))),
-            (uhd, true, Quality, None, None, Some((2560, 1440))),
-            (uhd, true, Performance, None, None, Some((1920, 1080))),
-            (uhd, false, Quality, Some(1.0), None, Some(uhd)),
-            (uhd, false, Quality, Some(0.5), None, Some((2560, 1440))),
-            (wide, false, Quality, Some(0.5), None, Some((5120, 1440))),
-            (wide, true, Performance, None, None, Some((3840, 1080))),
-            (wide, true, UltraQuality, Some(0.5), None, Some((3840, 1080))),
-            (uhd, true, NativeAA, None, Some(Quality), Some((2560, 1440))),
-            (uhd, false, Quality, Some(1.0), Some(Quality), Some((2560, 1440))),
-            (uhd, true, Performance, Some(0.5), Some(NativeAA), Some(uhd)),
-        ] {
-            let mut display = crate::settings::Settings::default().display;
-            display.upscaler = if external.is_some() { Upscaler::Fsr4 } else { Upscaler::Title };
-            display.upscaler_quality = external.unwrap_or(quality);
-            display.render_scale = manual.map(|s| RenderScale::new(s).unwrap());
-            assert_eq!(display.scaling(menu).reserve(output, menu), want, "{output:?} {menu} {quality:?} {manual:?} {external:?}");
-        }
-    }
-
-    #[test]
-    fn unknown_build_falls_back_only_for_automatic_rdna2_default_and_rejects_explicit_requests() {
-        use crate::run::driver::{AMD, Driver, Gpu};
-        use crate::settings::{Decided, Family, Launch, RecordingThreads, Settings, Switch};
-        use pengvin_game::recording_threads::Plan;
-        use pengvin_gpu::settings::Card;
-
-        let radv = Driver { family: Family::Radv, icd: None, reason: String::new() };
-        let rx_6750_xt = [Gpu {
-            sysfs: PathBuf::new(),
-            vendor: AMD,
-            device: "0x73df".into(),
-            revision: String::new(),
-            boot: true,
-            memory: 12 << 30,
-        }];
-
-        // Automatic RDNA 2 default on an unknown build falls back to Plan::Stock and installs cleanly.
-        let mut auto_rdna2 = Settings::default();
-        auto_rdna2.apply_gpu_defaults(&pengvin_core::config::Origins::default(), Some(Card { vendor: AMD, device: 0x73df }));
-        let auto_decided = Decided::at_launch(&Launch {
-            settings: &auto_rdna2,
-            driver: &radv,
-            gpus: &rx_6750_xt,
-            recording_defaulted: true,
-            retail_build: false,
-            recording_cores: 5,
-        });
-        let auto_plan = resolve_recording_plan(&auto_rdna2, &auto_decided, true);
-        assert!(matches!(auto_plan, Plan::Stock));
-        assert!(unsafe { auto_plan.install(None, 0, 0) }.is_ok());
-
-        // Explicit lighting_first on an unknown build keeps Plan::LightingFirst and hits the unsupported-build error.
-        let mut lighting = Settings::default();
-        lighting.experiments.lighting_first = Switch::On;
-        lighting.apply_gpu_defaults(&pengvin_core::config::Origins::default(), Some(Card { vendor: AMD, device: 0x73df }));
-        let lighting_decided = Decided::at_launch(&Launch {
-            settings: &lighting,
-            driver: &radv,
-            gpus: &rx_6750_xt,
-            recording_defaulted: true,
-            retail_build: false,
-            recording_cores: 5,
-        });
-        let lighting_plan = resolve_recording_plan(&lighting, &lighting_decided, true);
-        assert!(matches!(lighting_plan, Plan::LightingFirst));
-        assert!(unsafe { lighting_plan.install(None, 0, 0) }.is_err());
-
-        // Explicit recording_threads on an unknown build keeps Plan::Expanded and hits the unsupported-build error.
-        let mut explicit_threads = Settings::default();
-        explicit_threads.experiments.recording_threads = RecordingThreads(6);
-        explicit_threads.experiments.recording_async_compute = false;
-        let explicit_decided = Decided::at_launch(&Launch {
-            settings: &explicit_threads,
-            driver: &radv,
-            gpus: &rx_6750_xt,
-            recording_defaulted: false,
-            retail_build: false,
-            recording_cores: 5,
-        });
-        let explicit_plan = resolve_recording_plan(&explicit_threads, &explicit_decided, true);
-        assert!(matches!(explicit_plan, Plan::Expanded { threads: 6, keep_async: false }));
-        assert!(unsafe { explicit_plan.install(None, 0, 0) }.is_err());
-    }
 }

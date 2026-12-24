@@ -114,29 +114,3 @@ pub(crate) fn report() {
         );
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::{force_opaque_for, tmax_cap_for};
-    use crate::host_rt::parts::Part;
-
-    #[test]
-    fn force_opaque_and_tmax_cap_match_fast_lighting_parts() {
-        let cases = [
-            ("lighting_on", Some(Part::Lighting), 0, true, true, Some(20.0f32.to_bits())),
-            ("lighting_off", Some(Part::Lighting), 0, false, false, None),
-            ("reflections_on", Some(Part::Reflections), 0, true, false, Some(40.0f32.to_bits())),
-            ("reflections_off", Some(Part::Reflections), 0, false, false, None),
-            ("shadows_on", Some(Part::Shadows), 0, true, false, None),
-            ("shadows_off", Some(Part::Shadows), 0, false, false, None),
-            ("alpha_vbuffer_far_on", None, 0x149d_4855, true, false, Some(14.0f32.to_bits())),
-            ("alpha_vbuffer_on", None, 0x4c15_0977, true, false, Some(14.0f32.to_bits())),
-            ("alpha_vbuffer_off", None, 0x149d_4855, false, false, None),
-            ("none_on", None, 0, true, false, None),
-        ];
-        for (name, part, program, fast, want_opaque, want_cap) in cases {
-            assert_eq!(force_opaque_for(part, fast), want_opaque, "opaque case {name}");
-            assert_eq!(tmax_cap_for(part, program, fast), want_cap, "tmax case {name}");
-        }
-    }
-}

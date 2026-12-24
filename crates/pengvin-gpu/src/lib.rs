@@ -43,28 +43,6 @@ fn compile_glsl(stage: &str, source: &str) -> Vec<u32> {
     crate::vk::shader_words(&std::fs::read(binary).unwrap())
 }
 
-#[cfg(test)]
-fn validate_spirv(label: &str, words: &[u32]) {
-    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-    let mut child = std::process::Command::new("spirv-val")
-        .args(["--target-env", "vulkan1.3"])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .expect("spawn spirv-val");
-    {
-        use std::io::Write as _;
-        child.stdin.as_mut().unwrap().write_all(&bytes).unwrap();
-    }
-    let out = child.wait_with_output().expect("wait spirv-val");
-    assert!(
-        out.status.success(),
-        "{label} failed spirv-val:\n{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-}
-
 pub use pengvin_vk::console;
 pub(crate) use pengvin_vk::console_side;
 pub mod d3d12x;

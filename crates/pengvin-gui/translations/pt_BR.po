@@ -4271,6 +4271,14 @@ msgid "Can improve FPS when the GPU limits performance."
 msgstr "Pode melhorar o FPS quando a GPU limita o desempenho."
 
 #: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Shortens the wait of frames that are late and leaves the others alone."
+msgstr "Encurta a espera dos quadros atrasados e não mexe nos outros."
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Off uses the earlier frame pacing."
+msgstr "Desligado, usa o ritmo de quadros anterior."
+
+#: apps/pengvin/src/graphics_ui/impact.rs
 msgid ""
 "Spaces each extra FSR frame more evenly between the two rendered frames."
 msgstr "Espaça cada quadro extra do FSR de forma mais uniforme entre os dois quadros renderizados."
@@ -8636,6 +8644,10 @@ msgid "Disk error reading {file}"
 msgstr "Erro de disco ao ler {file}"
 
 #: apps/pengvin/src/gui/view.rs
+msgid "vm.max_map_count is too low"
+msgstr "vm.max_map_count está baixo demais"
+
+#: apps/pengvin/src/gui/view.rs
 msgid "Exited normally"
 msgstr "Saiu normalmente"
 
@@ -9675,6 +9687,14 @@ msgstr "XeFG em computação assíncrona"
 #: apps/pengvin/src/settings.rs
 msgid "Can raise the frame rate when the graphics card is the limit."
 msgstr "Pode aumentar a taxa de quadros quando a placa de vídeo é o limite."
+
+#: apps/pengvin/src/settings.rs
+msgid "Late-frame catch-up"
+msgstr "Recuperação de quadros atrasados"
+
+#: apps/pengvin/src/settings.rs
+msgid "Shows late generated frames sooner, which can make motion less even."
+msgstr "Mostra antes os quadros gerados que atrasaram, o que pode deixar o movimento menos regular."
 
 #: apps/pengvin/src/settings.rs
 msgid "Paced FSR 2×"

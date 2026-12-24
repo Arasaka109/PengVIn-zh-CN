@@ -1178,14 +1178,10 @@ impl Um {
     }
 }
 
-pub fn require() {
-    let failed = match loaded() {
-        Err(why) => Some(refusal(Err(why), Ok(()))),
-        Ok(um) => crate::console_side::ready().err().map(|why| refusal(Ok(um.ctx.device_name.as_str()), Err(&why))),
-    };
-    if let Some(why) = failed {
-        tracing::error!("{why}");
-        std::process::exit(1);
+pub fn require() -> Result<(), String> {
+    match loaded() {
+        Err(why) => Err(refusal(Err(why), Ok(()))),
+        Ok(um) => crate::console_side::ready().map_err(|why| refusal(Ok(um.ctx.device_name.as_str()), Err(&why))),
     }
 }
 
@@ -1207,6 +1203,7 @@ pub fn pool(bytes: u64, combined: bool, paged: bool, origin: Origin) -> Option<(
 
 fn pool_leaving(bytes: u64, combined: bool, paged: bool, spare: u64, origin: Origin) -> Option<(u32, usize)> {
     let um = get()?;
+    let _waiting = pengvin_linux::title_wait::begin();
     let paged = paged || !um.provider.shows_device_memory || um.door.ordered_moves();
     let unpooled = &UNPOOLED[origin_index(origin)][usize::from(combined)];
     if paged {

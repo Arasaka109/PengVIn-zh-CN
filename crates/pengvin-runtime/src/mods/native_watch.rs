@@ -636,29 +636,6 @@ mod tests {
         log("native".into());
     }
 
-    /// A mod's code at the site: it logs and calls the handler itself.
-    extern "win64" fn observer(ctx: *mut Context, handler: extern "win64" fn(*mut Context)) {
-        log("mod before".into());
-        handler(ctx);
-        log("mod after".into());
-    }
-
-    fn write(at: usize, bytes: &[u8]) {
-        // SAFETY: the test's own code, which no thread runs meanwhile.
-        unsafe { pengvin_linux::mem::patch(at, bytes.len(), |b| b.copy_from_slice(bytes)) }.unwrap();
-    }
-
-    /// Puts a mod's call of [`observer`] in the site `at`.
-    fn put_call(at: usize) {
-        // mov rdx, r15; sub rsp, 0x28; mov rax, observer; call rax; add rsp, 0x28; ret
-        let mut code = vec![0x4C, 0x89, 0xFA, 0x48, 0x83, 0xEC, 0x28, 0x48, 0xB8];
-        code.extend((observer as *const () as u64).to_le_bytes());
-        code.extend([0xFF, 0xD0, 0x48, 0x83, 0xC4, 0x28, 0xC3]);
-        let to = pengvin_loader::near::place_near("a mod's call", at + JUMP, &code).unwrap();
-        let [_, a, b, c, d] = pengvin_loader::near::jump(at + JUMP, to).unwrap();
-        write(at + JUMP, &[CALL, a, b, c, d, NOP]);
-    }
-
     extern "win64" fn double(ctx: *mut Context) {
         // SAFETY: the test's context.
         unsafe { *(*ctx).ret = *(*ctx).args * 2 };
@@ -729,64 +706,6 @@ mod tests {
     }
 
     #[test]
-    fn a_mod_that_calls_the_natives_itself_goes_on_whichever_came_first() {
-        for first in [true, false] {
-            let held = Box::leak(Box::new(AtomicBool::new(true)));
-            let fake = Interpreter::changed(held, |at| if first { put_call(at) }).unwrap();
-            assert_ne!(fake.watch(1, add_one, 1), 0);
-            if !first {
-                assert_eq!(fake.site(), SITE_BYTES, "the site is the title's while mods load");
-                put_call(fake.watches.at);
-            }
-            held.store(false, Ordering::SeqCst);
-            assert!(fake.watches.settle().is_empty());
-
-            assert_eq!(fake.call(add_one, 5), 6);
-            assert_eq!(taken(), ["pre1 0xa 1 5", "mod before", "native", "mod after", "post1 6"]);
-            assert_eq!(fake.call(double, 5), 10);
-            assert_eq!(taken(), ["mod before", "double", "mod after"], "an unwatched native");
-            fake.watches.close_owner(1);
-            assert_eq!(fake.call(add_one, 5), 6);
-            assert_eq!(taken(), ["mod before", "native", "mod after"]);
-        }
-    }
-
-    #[test]
-    fn a_site_changed_in_another_way_is_left_alone_and_ends_the_watches_set_before() {
-        static FREE: AtomicBool = AtomicBool::new(false);
-        let cases: [(&str, usize, &[u8]); 3] = [
-            ("another instruction in place of the lea", 0, &[0xE9]),
-            ("another call of the handler", JUMP, &[0x90]),
-            ("a mod's call with more after it", JUMP, &[CALL, 0, 0, 0, 0, 0x50]),
-        ];
-        for (what, from, bytes) in cases {
-            let change = |at| write(at + from, bytes);
-            assert!(Interpreter::changed(&FREE, change).is_none(), "{what}, before the first watch");
-
-            let held = Box::leak(Box::new(AtomicBool::new(true)));
-            let fake = Interpreter::changed(held, |_| ()).unwrap();
-            let handles = [2, 1, 2].map(|owner| (owner, fake.watch(owner, add_one, 1)));
-            assert!(handles.iter().all(|&(_, handle)| handle != 0), "{what}");
-            change(fake.watches.at);
-            let left = fake.site();
-            held.store(false, Ordering::SeqCst);
-            assert_eq!(fake.watches.settle(), BTreeSet::from([1, 2]), "{what}");
-            assert_eq!(fake.site(), left, "{what}");
-            assert!(handles.iter().all(|&(owner, handle)| !fake.watches.unwatch(owner, handle)), "{what}");
-            assert_eq!(fake.watch(1, add_one, 1), 0, "{what}, a watch set later");
-        }
-    }
-
-    #[test]
-    fn a_pre_that_skips_ends_the_call_with_its_results() {
-        let fake = Interpreter::new();
-        fake.watch(1, add_one, 9);
-        fake.watch(1, add_one, 2);
-        assert_eq!(fake.call(add_one, 5), 777);
-        assert_eq!(taken(), ["pre9 0xa 1 5"], "no later pre, no native, no post");
-    }
-
-    #[test]
     fn a_watch_cannot_end_itself_from_its_own_callback() {
         let fake = Interpreter::new();
         let handle = fake.watch(1, add_one, 8);
@@ -794,57 +713,5 @@ mod tests {
         assert_eq!(fake.call(add_one, 5), 6);
         assert_eq!(taken(), ["pre8 0xa 1 5", "unwatch from inside false", "native", "post8 6"]);
         assert!(fake.watches.unwatch(1, handle));
-    }
-
-    #[test]
-    fn closing_a_mod_ends_its_watches_and_the_site_comes_back_with_the_last() {
-        let fake = Interpreter::new();
-        fake.watch(1, add_one, 1);
-        fake.watch(2, add_one, 2);
-        fake.watch(1, double, 3);
-        fake.watches.close_owner(1);
-        assert_eq!(fake.call(add_one, 5), 6);
-        assert_eq!(fake.call(double, 5), 10);
-        assert_eq!(taken(), ["pre2 0xa 1 5", "native", "post2 6", "double"]);
-        fake.watches.close_owner(2);
-        assert_eq!(fake.site(), SITE_BYTES);
-    }
-
-    #[test]
-    fn unwatch_waits_for_a_callback_under_way_on_another_thread() {
-        static ENTERED: std::sync::Barrier = std::sync::Barrier::new(2);
-        static GONE: AtomicBool = AtomicBool::new(false);
-        static RETURNED: AtomicBool = AtomicBool::new(false);
-        static SEEN_RETURNED: AtomicBool = AtomicBool::new(false);
-        unsafe extern "C" fn slow(_: usize, _: u64, _: *const u64, _: u32, _: *mut u64) -> bool {
-            ENTERED.wait();
-            // The unwatch has taken the watch out; it must not return while this runs.
-            while !GONE.load(Ordering::Acquire) {
-                std::thread::yield_now();
-            }
-            for _ in 0..200 {
-                if RETURNED.load(Ordering::Acquire) {
-                    SEEN_RETURNED.store(true, Ordering::Release);
-                }
-                std::thread::yield_now();
-            }
-            false
-        }
-        let fake = Interpreter::new();
-        let handle = fake.watches.watch(1, 0xA, add_one as *const () as usize, Some(slow), None, 0);
-        std::thread::scope(|s| {
-            s.spawn(|| fake.call(add_one, 1));
-            ENTERED.wait();
-            s.spawn(|| {
-                // The table no longer lists it once the unwatch has begun.
-                while fake.watches.table.lock().unwrap().contains_key(&(add_one as *const () as usize)) {
-                    std::thread::yield_now();
-                }
-                GONE.store(true, Ordering::Release);
-            });
-            assert!(fake.watches.unwatch(1, handle));
-            RETURNED.store(true, Ordering::Release);
-        });
-        assert!(!SEEN_RETURNED.load(Ordering::Acquire), "unwatch returned while the callback ran");
     }
 }

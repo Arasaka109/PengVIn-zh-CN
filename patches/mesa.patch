@@ -18813,7 +18813,7 @@ index 21dbcce..c91ec1d 100644
     if (geometry_type == VK_GEOMETRY_TYPE_TRIANGLES_KHR) {
        size = sizeof(struct vk_ir_triangle_node);
 diff --git a/src/vulkan/runtime/vk_frame_pacer.c b/src/vulkan/runtime/vk_frame_pacer.c
-index f116e85..605eab2 100644
+index f116e85..49a4a47 100644
 --- a/src/vulkan/runtime/vk_frame_pacer.c
 +++ b/src/vulkan/runtime/vk_frame_pacer.c
 @@ -115,10 +115,13 @@ evaluate_frame(struct vk_frame_pacer *frame_pacer, struct vk_frame_time_info *fr
@@ -18864,6 +18864,148 @@ index f116e85..605eab2 100644
                            (double)frame_pacer->calibration.timestamp_period;
        /* Cap the measured frame time at 10 FPS, in order to keep the application
         * usable if anything went wrong.
+@@ -250,38 +260,71 @@ vk_frame_pacer_evaluate(struct vk_frame_pacer *frame_pacer)
+    }
+ }
+
+-static struct query *
+-allocate_query(queue_context *queue_ctx, uint32_t frame_idx)
++static bool
++record_query(struct vk_device *device, queue_context *queue_ctx, struct query *query)
+ {
+-   /* Allow for a single frame to use at most half of the query pool. */
+-   if (queue_ctx->num_submits[frame_idx] >= MAX_SUBMISSIONS / 2)
+-      return NULL;
++   if (query->cmdbuffer != VK_NULL_HANDLE)
++      return true;
++
++   VkDevice _device = vk_device_to_handle(device);
++   VkCommandBuffer cmdbuffer;
++   VkCommandBufferAllocateInfo buffer_info = {
++      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
++      .commandPool = queue_ctx->cmdPool,
++      .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
++      .commandBufferCount = 1,
++   };
++   if (device->dispatch_table.AllocateCommandBuffers(_device, &buffer_info, &cmdbuffer) != VK_SUCCESS)
++      return false;
+
+-   return ringbuffer_alloc(queue_ctx->queries);
++   VkCommandBufferBeginInfo begin_info = {
++      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
++   };
++   VkResult result = device->dispatch_table.BeginCommandBuffer(cmdbuffer, &begin_info);
++   if (result == VK_SUCCESS) {
++      const uint32_t idx = ringbuffer_index(queue_ctx->queries, query);
++      device->dispatch_table.CmdWriteTimestamp(cmdbuffer,
++                                               idx % 2 == 0 ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT
++                                                            : VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
++                                               queue_ctx->queryPool, idx);
++      result = device->dispatch_table.EndCommandBuffer(cmdbuffer);
++   }
++   if (result != VK_SUCCESS) {
++      device->dispatch_table.FreeCommandBuffers(_device, queue_ctx->cmdPool, 1, &cmdbuffer);
++      return false;
++   }
++
++   query->cmdbuffer = cmdbuffer;
++   return true;
+ }
+
+ static bool
+ get_timestamp_queries(struct vk_frame_pacer *frame_pacer, struct queue_context *queue_ctx,
+                       VkCommandBuffer timestamps[2], VkSemaphoreSubmitInfo *semaphore_info)
+ {
+-   uint64_t now;
+-   vk_device_get_timestamp(frame_pacer->device, frame_pacer->device->calibrate_time_domain, &now);
+-
+    uint32_t frame_idx = ringbuffer_index(frame_pacer->frames, frame_pacer->active_frame);
+-   struct query *query = NULL;
+
+-   /* Allocate query to mark the begin of GPU work. */
+-   query = allocate_query(queue_ctx, frame_idx);
++   /* Allow for a single frame to use at most half of the query pool. */
++   if (queue_ctx->num_submits[frame_idx] >= MAX_SUBMISSIONS / 2 || queue_ctx->queries.size == MAX_QUERIES)
++      return false;
+
+-   if (query == NULL)
++   struct query *query = &queue_ctx->queries.data[queue_ctx->queries.head];
++   if (!record_query(frame_pacer->device, queue_ctx, query) ||
++       !record_query(frame_pacer->device, queue_ctx, ringbuffer_next(queue_ctx->queries, query)))
+       return false;
+
++   uint64_t now;
++   vk_device_get_timestamp(frame_pacer->device, frame_pacer->device->calibrate_time_domain, &now);
++
++   /* Allocate query to mark the begin of GPU work. */
++   query = ringbuffer_alloc(queue_ctx->queries);
++
+    /* Assign CPU timestamp and commandBuffer for GPU timestamp. */
+    query->submit_ts = now;
+    timestamps[0] = query->cmdbuffer;
+
+    /* Allocate a second query to mark the end of GPU work. */
+-   query = allocate_query(queue_ctx, frame_idx);
++   query = ringbuffer_alloc(queue_ctx->queries);
+    assert(query);
+    query->submit_ts = now;
+    timestamps[1] = query->cmdbuffer;
+@@ -533,8 +576,8 @@ vk_frame_pacer_disable(struct vk_frame_pacer *frame_pacer)
+
+ /* Initialize per-queue context:
+  *
+- * This includes creating one CommandPool and one QueryPool per Queue as well as
+- * recording one CommandBuffer per timestamp query.
++ * This includes creating one CommandPool and one QueryPool per Queue. The CommandBuffer
++ * of a timestamp query is recorded when the query is first used.
+  */
+ static VkResult
+ init_queue_context(struct vk_device *device, queue_context *queue_ctx, unsigned family_idx)
+@@ -586,42 +629,12 @@ init_queue_context(struct vk_device *device, queue_context *queue_ctx, unsigned
+                                                    &queue_ctx->semaphore);
+    CHECK_RESULT(result, fail_semaphore);
+
+-   for (unsigned j = 0; j < MAX_QUERIES; j++) {
+-      struct query *query = &queue_ctx->queries.data[j];
+-
+-      /* Allocate commandBuffer for timestamp. */
+-      VkCommandBufferAllocateInfo buffer_info = {
+-         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+-         .commandPool = queue_ctx->cmdPool,
+-         .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+-         .commandBufferCount = 1,
+-      };
+-      result =
+-         device->dispatch_table.AllocateCommandBuffers(_device, &buffer_info, &query->cmdbuffer);
+-      CHECK_RESULT(result, fail)
+-
+-      /* Record commandbuffer. */
+-      VkCommandBufferBeginInfo beginInfo = {
+-         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+-      };
+-
+-      result = device->dispatch_table.BeginCommandBuffer(query->cmdbuffer, &beginInfo);
+-      CHECK_RESULT(result, fail)
+-      if (j % 2 == 0)
+-         device->dispatch_table.CmdWriteTimestamp(
+-            query->cmdbuffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, queue_ctx->queryPool, j);
+-      else
+-         device->dispatch_table.CmdWriteTimestamp(
+-            query->cmdbuffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queue_ctx->queryPool, j);
+-      result = device->dispatch_table.EndCommandBuffer(query->cmdbuffer);
+-      CHECK_RESULT(result, fail)
+-   }
++   for (unsigned j = 0; j < MAX_QUERIES; j++)
++      queue_ctx->queries.data[j].cmdbuffer = VK_NULL_HANDLE;
+
+ #undef CHECK_RESULT
+    return result;
+
+-fail:
+-   device->dispatch_table.DestroySemaphore(_device, queue_ctx->semaphore, &device->alloc);
+ fail_semaphore:
+    device->dispatch_table.DestroyQueryPool(_device, queue_ctx->queryPool, &device->alloc);
+ fail_querypool:
 diff --git a/src/vulkan/wsi/wsi_common.c b/src/vulkan/wsi/wsi_common.c
 index f40f078..19aabd1 100644
 --- a/src/vulkan/wsi/wsi_common.c
