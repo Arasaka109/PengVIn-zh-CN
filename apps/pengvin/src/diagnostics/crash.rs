@@ -17,6 +17,7 @@ use pengvin_core::diagnostics::crash::{
     self as safe, Capture, Crash, Evidence, Exception, FRAMES, Frame, Kind, Memory, Module,
     OTHER_FRAMES, Operation, Origin, Source, Stage, THREADS, Target, Thread,
 };
+use pengvin_core::diagnostics::perf::Stall;
 use pengvin_linux::clock;
 use pengvin_linux::crash::external::{self, EVENTS, Host, Panicked, Reported, Watchdog};
 use pengvin_linux::thread::collect::{Syscall, syscall_name};
@@ -27,6 +28,9 @@ use process::{Region, Seen, Snapshot};
 const PATIENCE: Duration = Duration::from_secs(3);
 const RELATED_WITHIN: Duration = Duration::from_secs(5);
 const STALLED_WITHIN: Duration = Duration::from_secs(60);
+const STOPS: usize = 3;
+const STOP_THREADS: usize = 5;
+const STOP_LINE: usize = 200;
 const SAMPLE_EVERY: Duration = Duration::from_secs(1);
 const MAIN_THREAD: &str = "title main";
 
@@ -95,6 +99,7 @@ struct State {
     hang: Option<Captured>,
     overdue: Option<Captured>,
     related: Vec<String>,
+    stops: Vec<Vec<String>>,
 }
 
 pub struct Collector {
@@ -587,6 +592,26 @@ fn told(captured: &Captured, crash: &Crash, threads: &[(usize, Walked)]) -> Stri
     out
 }
 
+fn stop_line(head: &str, frames: &[Placed]) -> String {
+    let mut line = head.to_owned();
+    for Placed { frame, .. } in frames {
+        let step = match frame.origin {
+            Origin::Title => format!(" +{:#x}", frame.offset),
+            Origin::Pengvin => match frame.function.rsplit("::").find(|part| !part.starts_with('{')) {
+                Some(name) if !name.is_empty() => format!(" {name}"),
+                _ => continue,
+            },
+            Origin::Mod => " mod".to_owned(),
+            _ => continue,
+        };
+        if line.len() + step.len() > STOP_LINE {
+            break;
+        }
+        line.push_str(&step);
+    }
+    line
+}
+
 impl Collector {
     pub fn prepare(options: Options) -> std::io::Result<Self> {
         Ok(Self {
@@ -863,6 +888,39 @@ impl Collector {
         }
         drop(state);
         self.host.answer_overdue();
+    }
+
+    pub fn stopped(&self, stall: &Stall) {
+        let mut state = self.state();
+        let pid = self.pid(&state);
+        if state.stops.len() == STOPS || state.primary.is_some() || !process::alive(pid, state.born) {
+            return;
+        }
+        let taken = self.capture(&state, Lead::Hang(stall.gpu), true);
+        let (order, walks) = selected(&taken.snapshot, &taken.modules, Some(Hang::Cpu), &taken.found);
+        let threads = order.into_iter().zip(&walks).take(STOP_THREADS).map(|(index, walk)| {
+            let thread = &taken.snapshot.threads[index];
+            stop_line(&format!("{} {} {}:", thread.name, thread.tid, waiting(thread)), &walk.frames)
+        });
+        let head = format!(
+            "no frame for {} s in {:?}, {} s into the session",
+            stall.ms / 1000,
+            stall.phase,
+            stall.at_ms / 1000
+        );
+        let lines: Vec<String> = std::iter::once(head)
+            .chain(taken.found.lines.iter().cloned())
+            .chain(threads)
+            .collect();
+        for line in &lines {
+            tracing::warn!("{line}");
+        }
+        state.stops.push(lines);
+        forget(taken);
+    }
+
+    pub fn stops(&self) -> Vec<String> {
+        self.state().stops.concat()
     }
 
     pub fn recovered(&self) {

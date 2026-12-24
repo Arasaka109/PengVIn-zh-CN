@@ -920,6 +920,7 @@ pub fn last(last: &Last) -> LastRun {
     let outcome = match last.outcome {
         _ if last.cause == Some(record::Cause::SystemMemory) => en("Ended before the computer ran out of memory").to_owned(),
         _ if let Some(record::Cause::TitleFile { file, fault }) = &last.cause => match fault {
+            FileFault::Missing => super::said(en("{file} is missing"), &[("file", file)]),
             FileFault::Damaged => super::said(en("{file} is damaged"), &[("file", file)]),
             FileFault::Unreadable => super::said(en("Disk error reading {file}"), &[("file", file)]),
         },

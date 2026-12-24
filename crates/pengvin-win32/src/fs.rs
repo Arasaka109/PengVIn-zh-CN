@@ -1077,6 +1077,21 @@ pub fn take_std_file_claimed(handle: HANDLE) -> Option<(File, Option<Arc<file_ho
     Some((cloned, claims, shown))
 }
 
+pub struct Opened {
+    pub file: File,
+    pub name: String,
+    pub edited: bool,
+}
+
+pub fn opened(handle: HANDLE) -> Option<Opened> {
+    let open = get_file(handle)?;
+    Some(Opened {
+        file: open.file.try_clone().ok()?,
+        name: open.title_side().file_name()?.to_string_lossy().into_owned(),
+        edited: open.shown.is_some() || open.claims.is_some(),
+    })
+}
+
 pub fn open_std_file_read(win_path: &str) -> Result<File, u32> {
     let host = resolve_path(win_path, ResolveMode::Existing)?;
     win32(File::open(&host))

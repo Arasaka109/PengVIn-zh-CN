@@ -51,8 +51,8 @@ impl Again {
     pub(super) fn note(&self, offset: u64, first: FileFault, second: Option<FileFault>) -> String {
         let found = match (first, second) {
             (_, Some(_)) => "is damaged on the disk",
-            (FileFault::Damaged, None) => "was damaged in memory, whole on the disk",
             (FileFault::Unreadable, None) => "was unreadable once, whole when read again",
+            (_, None) => "was damaged in memory, whole on the disk",
         };
         format!("{offset:#x}+{:#x} {found}{}", self.bytes.len(), self.cached())
     }

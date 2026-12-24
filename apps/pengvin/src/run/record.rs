@@ -109,6 +109,7 @@ pub enum Cause {
 impl Cause {
     pub fn message(&self) -> Cow<'static, str> {
         let text = match self {
+            Self::TitleFile { file, fault: FileFault::Missing } => return format!("{file} is missing. Copy it to the title folder.").into(),
             Self::TitleFile { file, fault: FileFault::Damaged } => return format!("{file} is damaged. Copy it to the title folder again.").into(),
             Self::TitleFile { file, fault: FileFault::Unreadable } => {
                 return format!("The disk failed to read {file}. Check the disk, then copy the file again.").into();

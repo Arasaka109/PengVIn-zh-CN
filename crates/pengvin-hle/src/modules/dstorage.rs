@@ -40,11 +40,13 @@ const INVALID_DATA: HRESULT = 0x8007_000D_u32 as i32;
 /// `E_FAIL`: a worker panicked while reading, decoding or landing a request.
 const E_FAIL: HRESULT = 0x8000_4005_u32 as i32;
 
+mod archives;
 mod blocks;
 mod disk;
 mod landings;
 mod store;
 
+pub use archives::ARCHIVES;
 pub use landings::explain_refused;
 pub use store::open as open_decoded_store;
 pub(crate) mod destinations;

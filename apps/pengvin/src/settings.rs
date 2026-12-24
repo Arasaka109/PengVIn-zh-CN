@@ -2279,12 +2279,13 @@ impl Settings {
             Some(Card { vendor: gpu.vendor, device: gpu.device_id()? })
         });
         let rdna2 = card.is_some_and(|card| card.vendor == AMD && MenuFacts::discrete_rdna2(card.device));
-        let tuned = rdna2 || card.is_some_and(|card| MenuFacts::discrete_rdna3(card.vendor, card.device));
+        let strix_halo = card.is_some_and(|card| MenuFacts::strix_halo(card.vendor, card.device));
+        let tuned = rdna2 || strix_halo || card.is_some_and(|card| MenuFacts::discrete_rdna3(card.vendor, card.device));
         if matches!(origins.of("display.frame_start"), Source::Default) {
             let gpu_timed = card.is_some_and(|card| {
                 card.vendor == AMD && MenuFacts::discrete_rdna2(card.device)
                     || MenuFacts::discrete_rdna3(card.vendor, card.device)
-                    || card.vendor == AMD && card.device == 0x1586 && selected.is_some_and(|gpu| {
+                    || strix_halo && selected.is_some_and(|gpu| {
                         matches!(gpu.revision.as_str(), "0xc1" | "0xc3" | "0xc6" | "0xd1")
                     })
             });

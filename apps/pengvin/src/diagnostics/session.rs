@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use pengvin_core::diagnostics::crash::{self as safe, Crash, Kind};
 use pengvin_core::diagnostics::{
     Envelope, Environment, Mod, Outcome, Payload, PerformanceReport, SCHEMA, Stability, StartupStep, gpu::Title,
-    perf::Performance,
+    perf::{Performance, Phase},
 };
 use serde::{Deserialize, Serialize};
 
@@ -16,6 +16,8 @@ use crate::run::{
     self, Session, TitleHandoff, channel::Message, child::Exit, driver::Gpu, failure::Failure,
     plan::Plan, spec::Spec,
 };
+
+const STOPPED_MS: u32 = 10_000;
 
 #[derive(Serialize, Deserialize)]
 pub struct Handoff {
@@ -225,6 +227,7 @@ fn supervise(
     let mut recorded = None;
     let mut stalled = false;
     let mut captured = false;
+    let mut told = false;
     let cadence = Duration::from_millis(150);
     loop {
         let mut incident = false;
@@ -250,6 +253,14 @@ fn supervise(
             incident |= hang.is_some() || stalled != stalling;
             stalled = stalling;
             if let Some(faults) = &faults {
+                match stats.stall() {
+                    Some(stall) if !told && stall.ms >= STOPPED_MS && !matches!(stall.phase, Phase::Loading | Phase::Startup) => {
+                        faults.stopped(stall);
+                        told = true;
+                    }
+                    Some(_) => {}
+                    None => told = false,
+                }
                 if let Some(hang) = hang {
                     captured = faults.hang(hang.gpu);
                 } else if captured && stats.stall().is_none() {
@@ -554,7 +565,9 @@ impl Recorder {
         let mut report = stability(outcome);
         record_exit(&mut report, exit);
         report.gpu = gpu.fault;
+        let mut notes: Vec<String> = file_notes(evidence.said).collect();
         if let Some(collector) = self.crash.take() {
+            notes.extend(collector.stops());
             if frames.is_none() {
                 report.first_frame_ms = collector.first_frame_ms();
             }
@@ -614,20 +627,20 @@ impl Recorder {
                 || !matches!(outcome, Outcome::Exited | Outcome::Interrupted);
             self.logs.performance(frames.finish(abnormal), true);
         }
-        add_file_notes(&mut report, evidence.said);
+        add_notes(&mut report, notes);
         self.logs.stability(report, true);
     }
 }
 
-fn add_file_notes(report: &mut Stability, said: &[Message]) {
-    let mut notes = said
-        .iter()
-        .filter_map(|message| match message {
-            Message::FileNote { note } => Some(note.clone()),
-            _ => None,
-        })
-        .peekable();
-    if notes.peek().is_none() {
+fn file_notes(said: &[Message]) -> impl Iterator<Item = String> + '_ {
+    said.iter().filter_map(|message| match message {
+        Message::FileNote { note } => Some(note.clone()),
+        _ => None,
+    })
+}
+
+fn add_notes(report: &mut Stability, notes: Vec<String>) {
+    if notes.is_empty() {
         return;
     }
     let kind = match report.outcome {

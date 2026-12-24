@@ -14,6 +14,7 @@ pub use hooks::{SupportedBuild, identify};
 mod pad_speaker;
 mod sony_pad;
 mod vehicle_notch;
+pub mod archives;
 pub mod at_pool;
 pub mod console_preset;
 pub mod constant_heap;

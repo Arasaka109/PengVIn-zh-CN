@@ -8170,6 +8170,10 @@ msgid "Ended before the computer ran out of memory"
 msgstr ""
 
 #: apps/pengvin/src/gui/view.rs
+msgid "{file} is missing"
+msgstr ""
+
+#: apps/pengvin/src/gui/view.rs
 msgid "{file} is damaged"
 msgstr ""
 

@@ -21,6 +21,8 @@ mod warp;
 const FRAMES_IN_FLIGHT: usize = 3;
 const PRESENT_WAIT_NS: u64 = 100_000_000;
 const PACED_ACQUIRE_WAIT_NS: u64 = 1_000_000;
+const WITHHELD_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
+const RENEW_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Live VSync override (`0` = default / follow `display.vsync`, `1` = off / mailbox or immediate, `2` = on / FIFO).
 static LIVE_VSYNC: AtomicU8 = AtomicU8::new(0);
@@ -536,6 +538,8 @@ pub struct SwapchainPresenter {
     _pool: CommandPool<'static>,
     frames: Vec<FrameSlot>,
     held: smallvec::SmallVec<[Acquired; 4]>,
+    withheld: bool,
+    renewed: Option<std::time::Instant>,
     composition_clock: OnceLock<Option<CompositionClock>>,
     frame_index: usize,
     hud: crate::hud::Hud,
@@ -624,6 +628,8 @@ impl SwapchainPresenter {
             base_rate: super::framegen::BaseRate::default(),
             dlssg: None,
             held: Default::default(),
+            withheld: false,
+            renewed: None,
         };
         // Made before the first swapchain, which takes its extra images, usage and present settings only from a
         // generator that is there. AMD's frame generation (asked for: it holds a queue) takes the swapchain instead.
@@ -1176,6 +1182,8 @@ impl SwapchainPresenter {
     }
 
     fn acquire_image(&mut self, semaphore: VkSemaphore) -> Option<VkResult> {
+        let asked = std::time::Instant::now();
+        let patience = if self.withheld { std::time::Duration::from_nanos(PRESENT_WAIT_NS) } else { WITHHELD_AFTER };
         let deadline = (self.dlssg.is_some() && !self.held.is_empty())
             .then(|| std::time::Instant::now() + std::time::Duration::from_nanos(PRESENT_WAIT_NS));
         let mut attempt = 0u32;
@@ -1205,8 +1213,11 @@ impl SwapchainPresenter {
                 if timeout == 0 && res == VK_NOT_READY {
                     zero_not_ready_at = pacing.map(|(seen, _)| seen);
                 }
-                let keep_trying = self.held.is_empty()
-                    || deadline.is_some_and(|d| std::time::Instant::now() < d);
+                let keep_trying = if self.held.is_empty() {
+                    asked.elapsed() < patience
+                } else {
+                    deadline.is_some_and(|d| std::time::Instant::now() < d)
+                };
                 if keep_trying {
                     if let (Some(dlssg), Some((seen, true))) = (&self.dlssg, pacing) {
                         dlssg.wait_for_present(seen, std::time::Duration::from_millis(1));
@@ -1216,9 +1227,22 @@ impl SwapchainPresenter {
                     attempt = attempt.saturating_add(1);
                     continue;
                 }
+                if self.held.is_empty() {
+                    if !std::mem::replace(&mut self.withheld, true) {
+                        tracing::warn!("the compositor gives no image back: the title goes on, and its frames are not shown");
+                    }
+                    if self.renewed.is_none_or(|at| at.elapsed() >= RENEW_EVERY) {
+                        self.renewed = Some(std::time::Instant::now());
+                        self.needs_recreate = true;
+                    }
+                    return None;
+                }
                 return (!pengvin_win32::psm::ending()).then_some(res);
             }
             if present_accepted(res) {
+                if std::mem::take(&mut self.withheld) {
+                    tracing::info!("the title's frames are shown again");
+                }
                 if let (Some(seen_at_zero), Some(dlssg)) = (zero_not_ready_at, &self.dlssg)
                     && timeout > 0
                     && dlssg.pacing_snapshot().0 == seen_at_zero

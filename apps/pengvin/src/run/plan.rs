@@ -25,7 +25,8 @@ pub(crate) const TITLE_DLLS: [&str; 5] = [
     "Bink2Scarlett.dll",
 ];
 const CONTENT: [&str; 2] = [".rpf", ".ttpf"];
-const STARTUP_PACKS: [&str; 3] = [
+const STARTUP_PACKS: [&str; 4] = [
+    "appdata0.rpf",
     "packs.rpf",
     "pack/core_bvh4/core_bvh4.rpf",
     "pack/core_licenses/core_licenses_data.rpf",
@@ -152,10 +153,8 @@ impl GameDir {
             .filter_map(|entry| std::fs::read(entry.path()).ok())
             .map(|bytes| listed(&text(&bytes)));
         let Some(mut names) = layouts.next() else {
-            return Ok(STARTUP_PACKS.into_iter()
-                .filter(|name| file(&self.0, name).is_none())
-                .map(str::to_owned)
-                .collect());
+            STARTUP_PACKS.into_iter().try_for_each(|name| check_pack(&self.0, name))?;
+            return Ok(Vec::new());
         };
         for other in layouts {
             names.retain(|name| other.contains(name));

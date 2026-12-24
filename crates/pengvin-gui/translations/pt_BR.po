@@ -8656,6 +8656,10 @@ msgid "Ended before the computer ran out of memory"
 msgstr "Encerrado antes de o computador ficar sem memória"
 
 #: apps/pengvin/src/gui/view.rs
+msgid "{file} is missing"
+msgstr "{file} está faltando"
+
+#: apps/pengvin/src/gui/view.rs
 msgid "{file} is damaged"
 msgstr "{file} está danificado"
 

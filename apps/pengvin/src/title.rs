@@ -754,6 +754,7 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
     }
     let graphics = plan.graphics.settings;
     unsafe {
+        pengvin_game::archives::install(base, size, pengvin_hle::modules::dstorage::ARCHIVES);
         pengvin_game::job_workers::install(base, size);
         pengvin_game::event_pool::install(base, size);
         pengvin_game::vehicle_lod_distances::install(base, size);
