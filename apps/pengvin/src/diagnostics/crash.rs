@@ -445,6 +445,22 @@ enum Hang {
     Gpu,
 }
 
+const IDLE_CALLS: [&str; 13] = [
+    "futex",
+    "read",
+    "poll",
+    "ppoll",
+    "select",
+    "pselect6",
+    "epoll_wait",
+    "epoll_pwait",
+    "nanosleep",
+    "clock_nanosleep",
+    "rt_sigtimedwait",
+    "io_uring_enter",
+    "wait4",
+];
+
 const SCRIPT_WORK: [&str; 3] = ["script_hook::script_tick", "script_hook::Natives", "mods::fibers"];
 
 fn scripted(walk: &Walked) -> bool {
@@ -480,7 +496,7 @@ fn selected(
             ahead[index] = Some(walked(modules, &snapshot.threads[index]));
         }
         let activity = |thread: &Seen| match thread.blocked {
-            Some(Syscall::Blocked { nr: Some(nr), .. }) if syscall_name(nr) == Some("ioctl") => 0,
+            Some(Syscall::Blocked { nr: Some(nr), .. }) if syscall_name(nr).is_some_and(|name| !IDLE_CALLS.contains(&name)) => 0,
             Some(Syscall::Running) => 1,
             _ => 2,
         };
@@ -898,11 +914,11 @@ impl Collector {
         self.host.answer_overdue();
     }
 
-    pub fn stopped(&self, stall: &Stall) {
+    pub fn stopped(&self, stall: &Stall) -> bool {
         let mut state = self.state();
         let pid = self.pid(&state);
         if state.stops.len() == STOPS || state.primary.is_some() || !process::alive(pid, state.born) {
-            return;
+            return false;
         }
         let taken = self.capture(&state, Lead::Hang(stall.gpu), true);
         let (order, walks) = selected(&taken.snapshot, &taken.modules, Some(Hang::Cpu), &taken.found);
@@ -925,6 +941,15 @@ impl Collector {
         }
         state.stops.push(lines);
         forget(taken);
+        true
+    }
+
+    pub fn resumed(&self, after: Duration) {
+        let line = format!("frames came back {} s after they stopped", after.as_secs());
+        tracing::warn!("{line}");
+        if let Some(stop) = self.state().stops.last_mut() {
+            stop.push(line);
+        }
     }
 
     pub fn stops(&self) -> Vec<String> {

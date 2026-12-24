@@ -169,7 +169,13 @@ impl Runtime {
         if self.drift == crate::settings::PagerDrift::Off && a == b {
             tracing::warn!("NV05 pager: CPU and GPU share one window, keeping placed chunks in RAM");
         } else if self.drift == crate::settings::PagerDrift::Off && shared.is_some() {
-            tracing::info!("NV05 pager: the GPU's memory is the machine's RAM, keeping placed chunks in RAM");
+            let apart = pengvin_gpu::um::cpu_only_is(a, size)
+                && owner.keep_cpu_chunks_apart()
+                && owner.pager.host_mut().keep_cpu_chunks_in_ram();
+            tracing::info!(
+                cpu_chunks_apart = apart,
+                "NV05 pager: the GPU's memory is the machine's RAM, keeping placed chunks in RAM and the CPU's chunks out of the GPU's share"
+            );
         } else {
             assert!(
                 owner.keep_kinds_apart(Box::new(reuse_fence)) && owner.pager.host_mut().place_in_vram(),
@@ -303,7 +309,10 @@ fn start_pool_maker() {
                 start_vram_reclaimer(runtime, pager_card);
             }
             let mut grown = [0usize; 2];
-            let mut stopped = [false; 2];
+            let mut stopped = {
+                let owner = super::held::hold(Holder::Grow, &runtime.owner);
+                PREGROW.map(|(kind, _)| owner.as_ref().is_some_and(|owner| owner.pager.host().wants_ram(kind)))
+            };
             let mut until_sample = 0;
             let mut low_gtt = false;
             'pregrow: loop {
@@ -478,7 +487,14 @@ fn start_trimmer() {
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(50));
                 let over_cap = over(10);
-                let limit = if over_cap { 0 } else { pager_vram::cold_pool_limit(runtime.integrated) };
+                let ram_short = crate::shared_memory::ram_short();
+                let limit = if over_cap {
+                    0
+                } else if ram_short {
+                    pager_vram::SPARE_BLOCKS
+                } else {
+                    pager_vram::cold_pool_limit(runtime.integrated)
+                };
                 if !over_cap && limit == 0 {
                     continue;
                 }
@@ -487,7 +503,7 @@ fn start_trimmer() {
                         let owner = super::held::hold(Holder::Trim, &runtime.owner);
                         let Some(owner) = owner.as_ref() else { break };
                         let backing = owner.pager.host();
-                        if over_cap { backing.trim_candidates(64) } else { backing.cold_blocks(limit) }
+                        if over_cap { backing.trim_candidates(64) } else { backing.cold_blocks(limit, ram_short) }
                     };
                     if candidates.is_empty() {
                         break;
@@ -713,10 +729,11 @@ extern "win64" fn alloc_map(_commands: usize, map: *mut u8) -> u64 {
     // thread: the card never reads it from its own memory, so it goes to a CPU block.
     let ram = if super::ledger::on() { super::external::takes_map(bytes) } else { None };
     let in_ram = ram.is_some();
+    let requested = super::external::takes_virtual_map(bytes);
     let given = RUNTIME
         .get()
         .unwrap()
-        .with_owner(Holder::Alloc, |owner, counters| owner.allocate(counters, bytes, in_ram));
+        .with_owner(Holder::Alloc, |owner, counters| owner.allocate(counters, bytes, in_ram, requested));
     if !given {
         return 0;
     }
@@ -958,6 +975,9 @@ extern "win64" fn allocate_tiny(slab: *mut u8, size: u64, _alignment: usize) -> 
     // CPU block, as its larger ones are (`alloc_map`).
     let ram = if super::ledger::on() { super::external::takes_tiny(size, class != 0) } else { None };
     let in_ram = ram.is_some();
+    if class == 0 {
+        super::external::takes_virtual();
+    }
     let at = RUNTIME
         .get()
         .unwrap()

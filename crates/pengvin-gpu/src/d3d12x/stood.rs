@@ -86,12 +86,12 @@ pub(super) fn at_crash() -> Option<String> {
     (!seen.is_empty()).then(|| summary(&seen))
 }
 
-pub(super) fn tell(why: &str) -> Option<Vec<Bind>> {
+pub(super) fn tell(what: &str, why: &str) -> Option<Vec<Bind>> {
     let seen = found();
     if seen.is_empty() {
         return None;
     }
-    tracing::error!(why, "device fault: {}", summary(&seen));
+    tracing::error!(why, "{what}: {}", summary(&seen));
     let binds = seen
         .iter()
         .map(|s| Bind {

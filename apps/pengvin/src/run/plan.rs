@@ -704,7 +704,8 @@ impl Plan {
         let scope = !notes.iter().any(|note| matches!(note, Note::Memory));
         let available = available_mib();
         let step_room = crate::shared_memory::step_room_mib(&gpus, settings.driver.gpu, available);
-        let memory_max_mib = budget(crate::shared_memory::meminfo_mib("MemTotal"), settings.run.keep_free.mib());
+        let memory_max_mib = budget(crate::shared_memory::meminfo_mib("MemTotal"), settings.run.keep_free.mib())
+            + crate::shared_memory::cpu_chunks_mib(&gpus, settings.driver.gpu);
         let step_memory_max_mib = budget(step_room, settings.run.keep_free.mib());
         let compile_memory_max_mib = budget(available, settings.run.compile_keep_free.mib());
         Ok(Self {

@@ -100,7 +100,7 @@ impl Handout {
     fn trim(&mut self, keep: usize) -> Handout {
         let prefix = Handout {
             len: keep,
-            chunk: Chunk::new(keep as u64, None),
+            chunk: self.chunk.resized(keep as u64),
             released: std::mem::take(&mut self.released),
             ..*self
         };
@@ -308,6 +308,7 @@ pub(crate) struct StreamPagerOwner<H: Host> {
     /// again before this fence, made at its release, passes.
     fence: Option<Fence>,
     reuse_waits: u64,
+    cpu_chunks_apart: bool,
 }
 
 /// The stock block allocator's account of a block or range of `size` bytes: its bytes (64 KiB
@@ -335,6 +336,7 @@ impl<H: Host> StreamPagerOwner<H> {
             stopping: false,
             fence: None,
             reuse_waits: 0,
+            cpu_chunks_apart: false,
         })
     }
 
@@ -342,11 +344,20 @@ impl<H: Host> StreamPagerOwner<H> {
     /// (card memory), and holds each placed chunk given back from reuse until `fence`'s
     /// fence passes. Only before the first hand-out: false after it.
     pub(crate) fn keep_kinds_apart(&mut self, fence: Fence) -> bool {
-        if !self.pager.segregate() {
+        if !self.pager.segregate(Kind::Range) {
             return false;
         }
         self.fence = Some(fence);
         true
+    }
+
+    pub(crate) fn keep_cpu_chunks_apart(&mut self) -> bool {
+        self.cpu_chunks_apart = self.pager.segregate(Kind::Gpu);
+        self.cpu_chunks_apart
+    }
+
+    fn virtual_chunk(&self, size: u64, requested: bool) -> Chunk {
+        if self.cpu_chunks_apart && !requested { Chunk::virtual_for_card(size) } else { Chunk::new(size, None) }
     }
 
     /// The kind physical chunks of a hand-out are made as: a range's, or a resource map's.
@@ -414,6 +425,7 @@ impl<H: Host> StreamPagerOwner<H> {
         counters: &mut impl Counters,
         map: &mut [u8],
         in_ram: bool,
+        requested: bool,
     ) -> bool {
         let Some(chunks) = map_chunks(map) else {
             return false;
@@ -422,7 +434,7 @@ impl<H: Host> StreamPagerOwner<H> {
         let chunks: Vec<_> = chunks
             .enumerate()
             .map(|(i, (_, size))| {
-                Chunk::new(size, (i >= virtuals).then_some(Self::physical(in_ram)))
+                if i < virtuals { self.virtual_chunk(size, requested) } else { Chunk::new(size, Some(Self::physical(in_ram))) }
             })
             .collect();
         if chunks.is_empty() {
@@ -1007,7 +1019,7 @@ mod tests {
         map[16..24].copy_from_slice(&123u64.to_le_bytes());
         map[32..40].copy_from_slice(&(SLOT as u64).to_le_bytes());
         map[56..64].copy_from_slice(&(SLOT as u64).to_le_bytes());
-        assert!(owner.allocate(&mut budget, &mut map, false));
+        assert!(owner.allocate(&mut budget, &mut map, false, true));
         let first = usize::from_le_bytes(map[24..32].try_into().unwrap());
         assert_eq!(map[8..16], first.to_le_bytes());
         assert_eq!(map[16..24], 123u64.to_le_bytes());
@@ -1150,11 +1162,11 @@ mod tests {
         // A map as the loader's branch for external allocations writes it: one physical chunk.
         let mut external = placed(0, 2 * PAGE);
         external[24..32].fill(0);
-        assert!(owner.allocate(&mut budget, &mut external, true));
+        assert!(owner.allocate(&mut budget, &mut external, true, true));
         let at = usize::from_le_bytes(external[24..32].try_into().unwrap());
         // The same map not marked: a placed chunk's, in the region kept for them (card memory).
         let mut unmarked = placed(0, 2 * PAGE);
-        assert!(owner.allocate(&mut budget, &mut unmarked, false));
+        assert!(owner.allocate(&mut budget, &mut unmarked, false, true));
         let placed_at = usize::from_le_bytes(unmarked[24..32].try_into().unwrap());
         let shape = [Chunk::new(PAGE as u64, None)];
         let virt = owner.alloc_map(&mut budget, &shape).unwrap()[0];
@@ -1176,7 +1188,7 @@ mod tests {
         assert_eq!(made.load(Relaxed), 0);
         assert_eq!(owner.census().breaches, 0);
         let mut again = placed(0, 2 * PAGE);
-        assert!(owner.allocate(&mut budget, &mut again, true));
+        assert!(owner.allocate(&mut budget, &mut again, true, true));
         assert_eq!(usize::from_le_bytes(again[24..32].try_into().unwrap()), at);
         assert_eq!(owner.census().breaches, 0);
         // A tiny one: with the CPU's chunks too, where an unmarked tiny physical chunk is with

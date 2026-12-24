@@ -463,7 +463,7 @@ fn report_diagnostics(
                 memory.budget = fault::budget();
             }
         }
-        title.shaders = last_binds::tell(why);
+        title.shaders = last_binds::tell("device fault", why);
         LOSS_REPORT.named.store(true, Ordering::Release);
     }
     title.resources = looked.then_some(found);
@@ -471,6 +471,24 @@ fn report_diagnostics(
     let _ = send.send(title);
     crate::host_rt::run_ends();
     accounts::tell(AT_DEVICE_LOSS);
+}
+
+const FREEZE_REPORT_PATIENCE: std::time::Duration = std::time::Duration::from_secs(1);
+static TITLE_FROZE: AtomicBool = AtomicBool::new(false);
+
+pub fn title_froze() {
+    if !fault::enabled() || lost().is_some() || TITLE_FROZE.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let (send, done) = std::sync::mpsc::channel();
+    let look = move || {
+        let _ = send.send(fault::frozen());
+    };
+    let _ = std::thread::Builder::new().name("title froze".into()).spawn(look);
+    match done.recv_timeout(FREEZE_REPORT_PATIENCE) {
+        Ok(title) => fault::tell(&title),
+        Err(_) => tracing::warn!("title froze: what the card had left was not read in time"),
+    }
 }
 
 pub use crate::AT_DEVICE_LOSS;

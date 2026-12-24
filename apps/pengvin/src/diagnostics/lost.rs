@@ -9,8 +9,8 @@ use pengvin_core::diagnostics::crash::{
 use pengvin_core::diagnostics::{Outcome, Stability};
 use serde::{Deserialize, Serialize};
 
-use super::{gpu, home, now, storage};
-use crate::run::{self, bus::Bus, child::Exit, record};
+use super::{gpu, home, now, session, storage};
+use crate::run::{self, bus::Bus, channel::Message, child::Exit, record};
 
 const SLACK: u64 = 90;
 const SHUTDOWN: [&str; 3] = [
@@ -131,6 +131,10 @@ fn path() -> PathBuf {
     home().join("session.json")
 }
 
+fn told_path() -> PathBuf {
+    home().join("session-gpu.jsonl")
+}
+
 fn boot() -> Option<String> {
     let id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
     Some(id.trim().replace('-', ""))
@@ -149,6 +153,7 @@ pub(super) fn began(report: &str, title: u32) {
     let Some(boot) = boot() else {
         return;
     };
+    let _ = std::fs::remove_file(told_path());
     let trace = Trace {
         report: report.to_owned(),
         boot,
@@ -165,21 +170,46 @@ pub(super) fn began(report: &str, title: u32) {
     }
 }
 
+pub(super) fn heard(message: &Message) {
+    if !matches!(message, Message::GpuFault { .. } | Message::DeviceLost { .. }) {
+        return;
+    }
+    let saved = serde_json::to_vec(message)
+        .map_err(std::io::Error::from)
+        .and_then(|mut line| {
+            line.push(b'\n');
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(told_path())?
+                .write_all(&line)
+        });
+    if let Err(error) = saved {
+        tracing::warn!(%error, "A lost session will not say what the card was doing");
+    }
+}
+
 pub(super) fn ended() {
     let _ = std::fs::remove_file(path());
+    let _ = std::fs::remove_file(told_path());
 }
 
 pub(super) fn settle() {
     let Ok(trace) = std::fs::read(path()) else {
         return;
     };
+    let told = std::fs::read_to_string(told_path()).unwrap_or_default();
     ended();
+    let told: Vec<Message> = told
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect();
     let Ok(trace) = serde_json::from_slice::<Trace>(&trace) else {
         return;
     };
     let settled = storage::settle(&trace.report, |created, report| {
         let alive = created + u64::from(report.duration_secs);
-        explain(&trace, alive, report)
+        explain(&trace, &told, alive, report)
     });
     if let Err(error) = settled {
         tracing::warn!(%error, "Could not say how the last session ended");
@@ -281,7 +311,7 @@ impl Trace {
     }
 }
 
-fn explain(trace: &Trace, alive: u64, report: &mut Stability) -> Result<()> {
+fn explain(trace: &Trace, told: &[Message], alive: u64, report: &mut Stability) -> Result<()> {
     let mut lost = Crash {
         kind: Kind::Interrupted,
         stage: Stage::Running,
@@ -293,12 +323,15 @@ fn explain(trace: &Trace, alive: u64, report: &mut Stability) -> Result<()> {
         let gpus = pengvin_core::gpu::gpus();
         let bus = Bus::of(&gpus);
         let title = Some(trace.title);
+        let dump = (boot().as_deref() == Some(trace.boot.as_str()))
+            .then(|| gpus.iter().map(|gpu| gpu.sysfs.join("devcoredump/data")))
+            .and_then(|mut dumps| dumps.find(|dump| dump.exists()));
         let facts = record::scan_kernel(Some(log.path()), title, &gpus);
         let found = gpu::collect(&gpu::Evidence {
-            said: &[],
+            said: told,
             kernel_log: Some(log.path()),
             kernel: &facts,
-            dump: None,
+            dump: dump.as_deref(),
             title_pid: title,
             gpus: &gpus,
             bus: bus.as_ref(),
@@ -308,11 +341,15 @@ fn explain(trace: &Trace, alive: u64, report: &mut Stability) -> Result<()> {
             fault
         });
         let killed = Exit::Signal(libc::SIGKILL);
-        if record::outcome(killed, false, false, &facts, None) == run::Outcome::DeviceLost {
+        let device_lost = told
+            .iter()
+            .any(|message| matches!(message, Message::DeviceLost { .. }));
+        if record::outcome(killed, false, device_lost, &facts, None) == run::Outcome::DeviceLost {
             if !facts.out_of_memory {
                 run::hung::lost();
             }
             report.outcome = Outcome::DeviceLost;
+            session::add_notes(report, found.stood);
             return Ok(());
         }
         if trace.killed_for_memory(alive, &kernel) {

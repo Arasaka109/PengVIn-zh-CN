@@ -57,6 +57,7 @@ pub struct ImageServices {
     pub access_fault: fn(usize, usize, &[u64; 16]) -> Vec<String>,
     pub watchdog: fn(&str, usize, &[u8], u64, u64) -> Option<(pengvin_linux::crash::external::Watchdog, String)>,
     pub script_state: fn() -> Option<String>,
+    pub froze: fn(),
 }
 
 static SERVICES: std::sync::OnceLock<ImageServices> = std::sync::OnceLock::new();

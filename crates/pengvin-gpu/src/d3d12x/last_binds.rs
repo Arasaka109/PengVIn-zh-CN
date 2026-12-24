@@ -117,8 +117,8 @@ pub(crate) fn at_crash() -> Option<String> {
     summary(&newest(lists.iter().filter_map(Weak::upgrade).collect()), &Default::default())
 }
 
-pub(crate) fn tell(why: &str) -> Vec<pengvin_core::diagnostics::gpu::Bind> {
-    if let Some(stood) = super::stood::tell(why) {
+pub(crate) fn tell(what: &str, why: &str) -> Vec<pengvin_core::diagnostics::gpu::Bind> {
+    if let Some(stood) = super::stood::tell(what, why) {
         return stood;
     }
     let lists = LISTS.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(Weak::upgrade).collect();
@@ -126,7 +126,7 @@ pub(crate) fn tell(why: &str) -> Vec<pengvin_core::diagnostics::gpu::Bind> {
     let unfinished = super::sync::unconfirmed_closes();
     binds.sort_by_key(|b| (b.closed == RECORDING, !unfinished.contains_key(&b.closed)));
     if let Some(text) = summary(&binds, &unfinished) {
-        tracing::error!(why, "device fault: {text}");
+        tracing::error!(why, "{what}: {text}");
     }
     binds
         .iter()

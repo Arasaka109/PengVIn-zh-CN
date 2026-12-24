@@ -154,6 +154,10 @@ impl Pool {
     fn paged(&self) -> bool {
         matches!(self.name, binds::Name::Pool(_))
     }
+
+    fn plain(&self) -> bool {
+        matches!(self.name, binds::Name::Plain(_))
+    }
 }
 
 fn pages_of(bytes: u64, card: bool) -> Vec<Page> {
@@ -277,6 +281,20 @@ enum KeepCpuRefusal {
 const CHANGES: usize = 1 << 16;
 
 impl State {
+    fn add(&mut self, pool: Pool) -> u32 {
+        let id = self.pools.iter().position(Option::is_none).unwrap_or(self.pools.len());
+        if id == self.pools.len() {
+            self.pools.push(Some(pool));
+        } else {
+            self.pools[id] = Some(pool);
+        }
+        id as u32
+    }
+
+    fn plain(&self, id: u32) -> bool {
+        self.pools.get(id as usize).and_then(Option::as_ref).is_some_and(Pool::plain)
+    }
+
     fn touched(&mut self, at: usize, len: usize) {
         self.seq += 1;
         if self.changed.len() == CHANGES {
@@ -441,8 +459,22 @@ pub fn asked_heap() -> Vec<(u64, u64)> {
     lock(&ASKED).ranges(|range| range.heap)
 }
 
+fn may_share_ram() -> bool {
+    get().is_none_or(|um| um.ctx.properties.device_type == ash::vk::PhysicalDeviceType::INTEGRATED_GPU)
+}
+
 pub fn cpu_only(at: usize, len: usize) -> bool {
-    crate::cpu_only::REGISTRY.add(at, len)
+    let held = crate::cpu_only::REGISTRY.add(at, len);
+    if !held && may_share_ram() {
+        crate::cpu_only::leave_unheld(at, len);
+    }
+    held
+}
+
+pub fn cpu_only_unheld_gone(at: usize, len: usize) {
+    if may_share_ram() {
+        crate::cpu_only::drop_unheld(at, len);
+    }
 }
 
 pub fn cpu_only_holds(at: usize, len: usize) -> bool {
@@ -515,6 +547,19 @@ fn mark(map: &[AtomicU64], at: usize, len: usize, on: bool) {
             map[page / 64].fetch_and(!bit, Ordering::Release);
         }
     }
+}
+
+fn any_marked(map: &[AtomicU64], at: usize, len: usize) -> bool {
+    let range = pages(at, len.max(1));
+    if range.is_empty() {
+        return false;
+    }
+    (range.start / 64..range.end.div_ceil(64)).any(|word| {
+        let base = word * 64;
+        let lo = range.start.saturating_sub(base);
+        let hi = (range.end - base).min(64);
+        map[word].load(Ordering::Acquire) & (u64::MAX << lo) & (u64::MAX >> (64 - hi)) != 0
+    })
 }
 
 fn all_marked(map: &[AtomicU64], at: usize, len: usize) -> bool {
@@ -994,6 +1039,7 @@ impl Um {
                 }
             }
             binds::Name::Memory(memory) => unsafe { (self.ctx.dev.free_memory)(self.ctx.device, memory, std::ptr::null()) },
+            binds::Name::Plain(_) => {}
         }
     }
 
@@ -1230,12 +1276,7 @@ fn pool_leaving(bytes: u64, combined: bool, paged: bool, spare: u64, origin: Ori
     if paged {
         unpooled.fetch_sub(bytes, Ordering::Relaxed);
     }
-    let id = state
-        .pools
-        .iter()
-        .position(|p| p.is_none())
-        .unwrap_or(state.pools.len());
-    let pool = Some(Pool {
+    let id = state.add(Pool {
         origin,
         name,
         vram,
@@ -1245,11 +1286,6 @@ fn pool_leaving(bytes: u64, combined: bool, paged: bool, spare: u64, origin: Ori
         want_card: paged && combined,
         pages: if paged { pages_of(bytes, vram) } else { Vec::new() },
     });
-    if id == state.pools.len() {
-        state.pools.push(pool);
-    } else {
-        state.pools[id] = pool;
-    }
     drop(state);
     tracing::debug!(
         id,
@@ -1257,7 +1293,34 @@ fn pool_leaving(bytes: u64, combined: bool, paged: bool, spare: u64, origin: Ori
         vram,
         "unified memory: a pool of title memory in the card driver's own"
     );
-    Some((id as u32, cpu))
+    Some((id, cpu))
+}
+
+pub fn plain_pool(bytes: u64, origin: Origin) -> Option<(u32, usize)> {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let um = get().filter(|um| um.ctx.properties.device_type == ash::vk::PhysicalDeviceType::INTEGRATED_GPU)?;
+    let file = pengvin_linux::sys::memfd(c"title pages", libc::MFD_CLOEXEC, bytes as usize)
+        .inspect_err(|why| tracing::warn!(mb = bytes >> 20, %why, "unified memory: no RAM apart from the card for title pages"))
+        .ok()?;
+    let store = pengvin_linux::mem::store(pengvin_linux::mem::Pages {
+        kind: pengvin_linux::mem::Kind::Ram,
+        fd: std::os::fd::IntoRawFd::into_raw_fd(file),
+        ours: true,
+        bytes: bytes as usize,
+        grain: bytes.next_power_of_two() as usize,
+        offsets: vec![Some(0)],
+        whole: false,
+        window: true,
+    })
+    .ok()?;
+    let Some(cpu) = pengvin_linux::mem::window(store) else {
+        let _ = pengvin_linux::mem::close(store);
+        return None;
+    };
+    let name = binds::Name::Plain(NEXT.fetch_add(1, Ordering::Relaxed));
+    stores().insert(name, store);
+    let pool = Pool { origin, name, vram: false, bytes, views: 0, dead: false, want_card: false, pages: Vec::new() };
+    Some((um.state().add(pool), cpu))
 }
 
 /// Where a pool of physical pages lives is chosen once, before the title first maps it: the card for write-combined memory, RAM for the rest. Nothing moves after.
@@ -1265,7 +1328,7 @@ pub fn pool_to_card(id: u32) -> Option<usize> {
     let um = get()?;
     let mut state = um.state();
     let pool = state.pools.get_mut(id as usize)?.as_mut()?;
-    if pool.dead || pool.views != 0 {
+    if pool.dead || pool.views != 0 || pool.plain() {
         return None;
     }
     if pool.vram {
@@ -1458,7 +1521,7 @@ fn heap_from_host(id: u32, at: u64, len: u64) -> bool {
         let state = um.state();
         state.pools.get(id as usize).and_then(|pool| pool.as_ref()).and_then(|pool| match pool.name {
             binds::Name::Pool(pool) => Some(pool),
-            binds::Name::Memory(_) => None,
+            binds::Name::Memory(_) | binds::Name::Plain(_) => None,
         })
     };
     match um.door.show_from_host(pool, at, len) {
@@ -1508,13 +1571,18 @@ fn map_with(
     if offset.checked_add(len as u64).is_none_or(|end| end > pool.bytes) {
         return false;
     }
-    let name = pool.name;
+    let (name, plain) = (pool.name, pool.plain());
+    let left_out = plain && views_over(&state.views, at, at + len).all(|(_, _, id, _)| state.plain(id));
     let (_, mut dead_pools) = forget(&mut state, at, len);
     // Before the show is staged, so a texture's hide of a kept range stages before it (`hide_card_kept`).
     dead_pools.extend(unkeep_card(&mut state, at, len).1);
     state.touched(at, len);
     // Under the state lock: see `cpu_only`.
-    let cpu_only = crate::cpu_only::REGISTRY.holds(at, len);
+    let asked_cpu_only = crate::cpu_only::REGISTRY.holds(at, len);
+    if plain && !asked_cpu_only && !crate::cpu_only::unheld_covers(at, len) {
+        crate::cpu_only::mapped_for_card(at, len);
+    }
+    let cpu_only = left_out || asked_cpu_only;
     let shown = {
         let _showing =
             pengvin_probe::span!("unified memory: the driver shows pages at title addresses");
@@ -1527,7 +1595,7 @@ fn map_with(
     }
     // The card's part is staged under the state lock before the table's shown bit says the title shows it, so a reach that sees the bit sees the entry too.
     let step = crate::cpu_only::card_step(cpu_only, matches!(mode, MapMode::Deferred | MapMode::Later), true);
-    let entry = shows(name, offset, at, len, binds::Shadow::Follows);
+    let entry = if plain { shows_nothing(at, len) } else { shows(name, offset, at, len, binds::Shadow::Follows) };
     let now = if step == CardStep::Queue && matches!(mode, MapMode::Later) && dead_pools.is_empty() {
         WAITING.stage_later(entry, MOST_LATER);
         None
@@ -1711,7 +1779,8 @@ fn unmap(at: usize, len: usize, defer: bool, title: bool) -> bool {
     let keeps = CARD_KEEPS.with(std::cell::Cell::get);
     let (pieces, mut dead_pools) = forget(&mut state, at, len);
     // Under the state lock: see `cpu_only`.
-    let cpu_only = crate::cpu_only::REGISTRY.holds(at, len);
+    let left_out = !pieces.is_empty() && pieces.iter().all(|&(_, _, id)| state.plain(id));
+    let cpu_only = left_out || crate::cpu_only::REGISTRY.holds(at, len);
     let step = crate::cpu_only::card_step(cpu_only, defer, done && !pieces.is_empty());
     // The card's page-table writes, not their count, are what a page-mapping copy costs at its queue point
     // (#1010 P118), and a burst after an aim press hides about as many pages as it shows (#1985). The title
@@ -2577,7 +2646,25 @@ pub(crate) fn tight() -> bool {
     TIGHT.load(Ordering::Relaxed)
 }
 
+static KEPT_FROM_CARD: [AtomicU64; PAGES / 64] = [const { AtomicU64::new(0) }; PAGES / 64];
+static KEEPS_FROM_CARD: AtomicBool = AtomicBool::new(false);
+
+pub fn keep_from_card(at: usize, len: usize, kept: bool) {
+    mark(&KEPT_FROM_CARD, at, len, kept);
+    if kept {
+        KEEPS_FROM_CARD.store(true, Ordering::Relaxed);
+    }
+}
+
+#[inline]
+pub fn given(what: &str, at: u64, len: u64) {
+    if KEEPS_FROM_CARD.load(Ordering::Relaxed) && any_marked(&KEPT_FROM_CARD, at as usize, len as usize) {
+        crate::cpu_only::kept_from_card(what, at, len);
+    }
+}
+
 pub fn used(what: &str, at: u64, len: u64) {
+    given(what, at, len);
     if crate::cpu_only::REGISTRY.touches(at as usize, len as usize) {
         crate::cpu_only::reached(what, at, len);
     }
@@ -2647,6 +2734,7 @@ pub(crate) struct Account {
     /// of the above. The kernel holds anything from none to all of them, the card's in VRAM or GTT.
     pub unpooled_card: u64,
     pub unpooled_ram: u64,
+    pub plain: u64,
 }
 
 /// A pool of pages' bytes on the card and in RAM, as [`account_pages`] has them; given pages are in
@@ -2675,6 +2763,10 @@ fn account_pages(a: &mut Account, pool: &Pool) {
 
 fn account_pool(a: &mut Account, pool: &Pool) {
     let (bytes, paged) = (pool.bytes, pool.paged());
+    if pool.plain() {
+        a.plain += bytes;
+        return;
+    }
     if !paged {
         if pool.vram {
             a.vulkan_card += bytes;
@@ -2816,6 +2908,10 @@ fn lives_in(state: &State, index: usize, at: usize, len: usize, lives: &mut Live
             lives.nowhere += (hi - lo) as u64;
             continue;
         };
+        if pool.plain() {
+            lives.ram += (hi - lo) as u64;
+            continue;
+        }
         if !pool.paged() {
             if pool.vram {
                 lives.vram += (hi - lo) as u64;
@@ -3899,7 +3995,7 @@ fn title_entries(state: &State, at: usize, len: usize) -> Vec<binds::Bind> {
             out.push(shows_nothing(cur, lo - cur));
         }
         out.push(match state.pools.get(id as usize) {
-            Some(Some(pool)) => shows(pool.name, offset, lo, hi - lo, binds::Shadow::Follows),
+            Some(Some(pool)) if !pool.plain() => shows(pool.name, offset, lo, hi - lo, binds::Shadow::Follows),
             _ => shows_nothing(lo, hi - lo),
         });
         cur = hi;
@@ -4537,6 +4633,7 @@ pub fn reach(what: &'static str, at: u64, len: u64) -> bool {
     if inside && card_shows(at_usize, len_usize) {
         return true;
     }
+    given(what, at, len);
     let times = UNSHOWN_REACHES.fetch_add(1, Ordering::Relaxed) + 1;
     if !inside {
         let outside = OUTSIDE_REACHES.fetch_add(1, Ordering::Relaxed) + 1;

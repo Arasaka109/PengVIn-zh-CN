@@ -38,12 +38,13 @@ pub(crate) enum Shadow {
 pub(crate) enum Name {
     Pool(u64),
     Memory(u64),
+    Plain(u64),
 }
 
 impl Name {
     pub(crate) fn id(self) -> u64 {
         match self {
-            Self::Pool(id) | Self::Memory(id) => id,
+            Self::Pool(id) | Self::Memory(id) | Self::Plain(id) => id,
         }
     }
 }

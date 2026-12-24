@@ -210,6 +210,29 @@ pub struct Recorder {
     frames: Option<Box<perf::Collector>>,
 }
 
+enum Save {
+    Performance(Performance),
+    Stability(Stability),
+}
+
+fn save(logs: &Logs, saves: &mpsc::Receiver<Save>) {
+    while let Ok(first) = saves.recv() {
+        let (mut performance, mut stability) = (None, None);
+        for save in std::iter::once(first).chain(saves.try_iter()) {
+            match save {
+                Save::Performance(current) => performance = Some(current),
+                Save::Stability(report) => stability = Some(report),
+            }
+        }
+        if let Some(current) = performance {
+            logs.performance(current, false);
+        }
+        if let Some(report) = stability {
+            logs.stability(report, false);
+        }
+    }
+}
+
 fn supervise(
     rx: mpsc::Receiver<i32>,
     logs: Logs,
@@ -223,11 +246,20 @@ fn supervise(
     if let Some(stats) = &mut frames {
         stats.watch(pid as u32);
     }
+    let (send, saves) = mpsc::channel();
+    let saver = logs.clone();
+    let saver = pengvin_linux::thread::spawn(
+        pengvin_linux::thread::Class::Background,
+        "diagnostic-saver",
+        0,
+        move || save(&saver, &saves),
+    )
+    .inspect_err(|error| tracing::warn!(%error,"Could not start diagnostic saver"));
     let mut last = Instant::now();
     let mut recorded = None;
     let mut stalled = false;
     let mut captured = false;
-    let mut told = false;
+    let mut told: Option<(bool, u32, Instant)> = None;
     let cadence = Duration::from_millis(150);
     loop {
         let mut incident = false;
@@ -254,12 +286,16 @@ fn supervise(
             stalled = stalling;
             if let Some(faults) = &faults {
                 match stats.stall() {
-                    Some(stall) if !told && stall.ms >= STOPPED_MS && !matches!(stall.phase, Phase::Loading | Phase::Startup) => {
-                        faults.stopped(stall);
-                        told = true;
+                    Some(stall) if told.is_none() && stall.ms >= STOPPED_MS && !matches!(stall.phase, Phase::Loading | Phase::Startup) => {
+                        let at = Instant::now();
+                        told = Some((faults.stopped(stall), stall.ms, at));
                     }
                     Some(_) => {}
-                    None => told = false,
+                    None => {
+                        if let Some((true, ms, at)) = told.take() {
+                            faults.resumed(Duration::from_millis(ms.into()) + at.elapsed());
+                        }
+                    }
                 }
                 if let Some(hang) = hang {
                     captured = faults.hang(hang.gpu);
@@ -287,17 +323,21 @@ fn supervise(
             if let Some(stats) = &mut frames {
                 logs.update(stats, &mut report);
                 if due || incident || milestone {
-                    logs.performance(stats.summary(), false);
+                    let _ = send.send(Save::Performance(stats.summary()));
                 }
             } else {
                 report.first_frame_ms = progress.0;
             }
-            logs.stability(report, false);
+            let _ = send.send(Save::Stability(report));
             recorded = Some(progress);
         }
         if due {
             last = Instant::now();
         }
+    }
+    drop(send);
+    if let Ok(saver) = saver {
+        let _ = saver.join();
     }
     frames
 }
@@ -495,6 +535,9 @@ impl Recorder {
     }
 
     pub fn heard(&self, message: &Message, cards: &[Gpu]) {
+        if self.logs.stability.is_some() {
+            lost::heard(message);
+        }
         if let Message::Diagnostic(Runtime::Mark(mark)) = message
             && self.logs.performance.is_some()
         {
@@ -639,7 +682,7 @@ fn file_notes(said: &[Message]) -> impl Iterator<Item = String> + '_ {
     })
 }
 
-fn add_notes(report: &mut Stability, notes: Vec<String>) {
+pub(super) fn add_notes(report: &mut Stability, notes: Vec<String>) {
     if notes.is_empty() {
         return;
     }

@@ -555,6 +555,7 @@ pub(crate) extern "win64" fn create_cbv(_: This, desc: *const [u32; 4], handle: 
     match read_words(desc) {
         Some([lo, hi, size, _]) => {
             let va = u64::from(lo) | (u64::from(hi) << 32);
+            crate::um::given("a constant buffer view", va, u64::from(size));
             let available = descriptors::native::available_bytes("constant buffer view", va, u64::from(size), &[lo, hi, size]);
             if available < 16 {
                 slot::publish_null_slot(handle);

@@ -41,7 +41,7 @@
 //! `external_in_ram_tiny`, and `external_dropped` (a chunk announced that the thread's next
 //! allocation was not: left in card memory, where the `unplaced_in_vram_*` counts show it).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 /// The first chunk's size in a map ([`super::MAP_HEADER`], [`super::MAP_CHUNK`]).
@@ -191,6 +191,15 @@ impl Next {
 
 thread_local! {
     static NEXT: Next = const { Next::new() };
+    static VIRTUALS: Cell<u8> = const { Cell::new(0) };
+}
+
+pub(super) fn takes_virtual() -> bool {
+    VIRTUALS.with(|left| left.replace(left.get().saturating_sub(1)) != 0)
+}
+
+pub(super) fn takes_virtual_map(map: &[u8]) -> bool {
+    one_virtual(map) && takes_virtual()
 }
 
 /// By [`Store`]: requests whose chunks were announced; chunks handed out in RAM by the map
@@ -290,6 +299,7 @@ extern "win64" fn allocating(map: *const u8) -> u8 {
         let len = super::map_len(std::slice::from_raw_parts(map, 2)).unwrap();
         (map.sub(REQUEST_MAP).cast::<u32>().read_unaligned(), std::slice::from_raw_parts(map, len))
     };
+    VIRTUALS.set(bytes[0]);
     let announced = in_ram(index, bytes, [store_range(Store::External), store_range(Store::Txd)]);
     if let Some((store, _)) = &announced {
         count(*store, ASKED, 1);

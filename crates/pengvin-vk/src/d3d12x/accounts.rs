@@ -767,6 +767,7 @@ pub fn tell(when: &str) {
         title_committed_ram_mb = mb(title.ram),
         title_pages_card_mb = mb(pages.card),
         title_pages_ram_mb = mb(pages.ram),
+        title_pages_off_the_card_mb = mb(pages.plain),
         title_resources_card_mb = mb(resources.card),
         title_resources_ram_mb = mb(resources.ram),
         image_blocks_card_mb = mb(images.card),

@@ -47,6 +47,7 @@ const GRAPHICS_HEAP: u64 = 0x27;
 /// (flags 0x3, 0x7, 0x23, 0x27, 0x183, 0x283), clear in the ones it asks for at protection 0x4
 /// (0x21, 0x181).
 const GPU_FLAG: u64 = 2;
+const SPARSE_ARRAY_PAGES: u64 = 0x180;
 /// XMem flags and protection of the title's heaps of the boot pool's kind (563 MiB, 596 MiB and
 /// the 1,172 MiB boot pool), which the card reads from RAM on hosts that place them in the
 /// [`pengvin_gpu::um::host_window`].
@@ -157,6 +158,7 @@ pub(crate) fn virtual_alloc(
     );
     if !base.is_null() && !cpu_only_memory(asked, flags) {
         pengvin_gpu::um::cpu_only_gone(base as usize, size, "the title asks for GPU access in it");
+        pengvin_gpu::um::cpu_only_unheld_gone(base as usize, size);
     }
     let mut protect = match protect & HOST_PROTECTION {
         0 => PAGE_NOACCESS,
@@ -727,9 +729,11 @@ struct Home {
 }
 
 impl Section {
-    fn allocate(pages: usize) -> Option<Arc<Self>> {
+    fn allocate(pages: usize, cpu_only: bool) -> Option<Arc<Self>> {
         let bytes = (pages * PAGE) as u64;
-        let (id, window) = pengvin_gpu::um::pool(bytes, false, true, pengvin_gpu::um::Origin::TitlePages)?;
+        let origin = pengvin_gpu::um::Origin::TitlePages;
+        let plain = cpu_only.then(|| pengvin_gpu::um::plain_pool(bytes, origin)).flatten();
+        let (id, window) = plain.or_else(|| pengvin_gpu::um::pool(bytes, false, true, origin))?;
         Some(Arc::new(Self {
             handle: (UNIFIED_HANDLE | id as usize) as HANDLE,
             um: id,
@@ -881,7 +885,7 @@ pub(crate) extern "win64" fn XMemAllocatePhysicalPages(
     const STEP: usize = 16 * MIB / PAGE;
     let sizes = pengvin_gpu::um::graphics_heap_parts(stock * PAGE).map(|bytes| bytes / PAGE).into_iter().filter(|&pages| pages != 0)
         .chain((stock..n).step_by(STEP).map(|i| (n - i).min(STEP)));
-    let Some(sections) = sizes.map(Section::allocate).collect::<Option<Vec<_>>>() else {
+    let Some(sections) = sizes.map(|pages| Section::allocate(pages, flags == SPARSE_ARRAY_PAGES)).collect::<Option<Vec<_>>>() else {
         pengvin_gpu::um::refuse();
         tracing::warn!(
             mb = size >> 20,
@@ -1581,6 +1585,7 @@ extern "win64" fn title_virtual_free(address: *mut c_void, size: usize, kind: u3
     // First, while the reservation is still cpu_only's if it was: the card never saw
     // those pages, and must not be shown them on the way out.
     unmap_released(address as usize);
+    pengvin_gpu::um::cpu_only_unheld_gone(address as usize, 1);
     let cpu_only = pengvin_gpu::um::cpu_only_touches(address as usize, 1);
     let gpu_only = pengvin_gpu::gpu_only::touches(address as usize, 1);
     if cpu_only || gpu_only {

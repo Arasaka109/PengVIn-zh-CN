@@ -198,6 +198,11 @@ pub(crate) unsafe fn unhandled(pointers: *const ExceptionPointers) {
         return;
     };
     let reason = watchdog_reason(record, context);
+    if reason.is_some()
+        && let Some(services) = crate::SERVICES.get()
+    {
+        (services.froze)();
+    }
     publish(record, context, reason.as_ref().map_or(Watchdog::None, |r| r.0));
     // SAFETY: as above.
     let mut text = unsafe { describe("unhandled exception", record, context, reason.as_ref().map(|r| r.1.as_str())) };

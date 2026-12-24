@@ -9,10 +9,9 @@
 //! pager makes no pool, show, hide or bind call at all, so the card's page tables over the
 //! windows stop changing.
 //!
-//! Every block is shown at B, whatever kind of chunk made it: the allocator packs the CPU's
-//! (virtual) chunks from the bottom of the window and the GPU's (physical) from the top, so blocks
-//! are of one kind but where the two meet; nothing shows yet that the title never hands the card a
-//! virtual chunk's B address, so B is kept for them. With card memory the allocator
+//! Every block made of a pool is shown at B, whatever kind of chunk made it: the allocator packs
+//! the CPU's (virtual) chunks from the bottom of the window and the GPU's (physical) from the top,
+//! so blocks are of one kind but where the two meet. With card memory the allocator
 //! keeps the kinds in blocks of their own, and a block of placed chunks is shown whole and its
 //! B view bound to card memory once ([`ProviderBacking::place_in_vram`]); it is unbound before
 //! its views go, or when RAM chunks take it over idle.
@@ -55,6 +54,13 @@ pub(crate) trait Views {
     fn let_go(&mut self, at: usize, len: usize, images: bool);
     /// The title was handed `[at, at + len)` of a view again over kept backing, as at a mapping.
     fn handed_again(&mut self, at: usize, len: usize);
+    fn commit_ram(&mut self, _at: usize, _len: usize) -> bool {
+        false
+    }
+    fn free_ram(&mut self, _at: usize, _len: usize) -> bool {
+        false
+    }
+    fn keep_from_card(&mut self, _at: usize, _len: usize, _kept: bool) {}
     /// Moves the card's view of the whole block at window-B address `b` (shown at B) to card
     /// memory.
     fn bind_vram(&mut self, b: usize) -> pengvin_gpu::pager_vram::Bind;
@@ -287,6 +293,20 @@ impl Views for UnifiedMemory {
         um::notify_mapped(at as u64, len as u64);
     }
 
+    fn commit_ram(&mut self, at: usize, len: usize) -> bool {
+        mem::commit(at, len, mem::Access::ReadWrite)
+            .inspect_err(|why| tracing::error!(at = format_args!("{at:#x}"), len, %why, "stream pager: RAM for the CPU's chunks was refused"))
+            .is_ok()
+    }
+
+    fn free_ram(&mut self, at: usize, len: usize) -> bool {
+        mem::decommit(at, len).is_ok()
+    }
+
+    fn keep_from_card(&mut self, at: usize, len: usize, kept: bool) {
+        um::keep_from_card(at, len, kept);
+    }
+
     fn bind_vram(&mut self, b: usize) -> pengvin_gpu::pager_vram::Bind {
         pengvin_gpu::pager_vram::bind(b)
     }
@@ -333,7 +353,7 @@ struct PagePool {
 /// One backing block.
 #[derive(Clone, Copy, Debug)]
 struct Block {
-    pool: u32,
+    pool: Option<u32>,
     shared_streaming: bool,
     /// 64 KiB pages of live extents in it.
     live: u32,
@@ -390,6 +410,7 @@ pub(crate) struct ProviderBacking<V = UnifiedMemory> {
     reserve_next: bool,
     /// Placed chunks' blocks are bound to card memory at B.
     vram: bool,
+    cpu_in_ram: bool,
     /// When the driver last refused a bind ([`VRAM_BIND_PAUSE`]).
     bind_refused: Option<Instant>,
     counts: BackingCounts,
@@ -425,6 +446,7 @@ pub(crate) struct BackingCounts {
     pub backed_blocks: u64,
     pub backed_bytes: u64,
     pub backed_gpu_bytes: u64,
+    pub backed_ram_bytes: u64,
     pub stuck: u64,
     /// The cap on backed bytes.
     pub cap: u64,
@@ -498,6 +520,7 @@ impl<V: Views> ProviderBacking<V> {
             rollback_failed: false,
             reserve_next: false,
             vram: false,
+            cpu_in_ram: false,
             bind_refused: None,
             counts: BackingCounts::default(),
             retiring: std::sync::Arc::default(),
@@ -530,6 +553,9 @@ impl<V: Views> ProviderBacking<V> {
             counts.backed_bytes += bytes;
             if block.kind == Kind::Gpu {
                 counts.backed_gpu_bytes += bytes;
+            }
+            if block.pool.is_none() {
+                counts.backed_ram_bytes += bytes;
             }
             counts.stuck += u64::from(block.stuck);
             counts.kinds[block.kind.class()] += 1;
@@ -631,13 +657,18 @@ impl<V: Views> ProviderBacking<V> {
     /// Makes block `index`'s pool (shown nowhere yet: [`Self::show_part`] shows it).
     fn make(&mut self, index: usize, kind: Kind) -> bool {
         let len = self.block_range(index).len();
-        self.counts.calls += 1;
         let shared = self.wants_vram(kind).then(|| self.views.shared_streaming_pool(len)).flatten();
-        let Some(pool) = shared.or_else(|| self.views.pool(len)) else {
-            self.counts.refused_pools += 1;
-            return false;
+        let pool = if self.wants_ram(kind) {
+            None
+        } else {
+            self.counts.calls += 1;
+            let Some(pool) = shared.or_else(|| self.views.pool(len)) else {
+                self.counts.refused_pools += 1;
+                return false;
+            };
+            self.counts.made += 1;
+            Some(pool)
         };
-        self.counts.made += 1;
         self.backed += len;
         self.blocks.insert(
             index,
@@ -666,6 +697,15 @@ impl<V: Views> ProviderBacking<V> {
         }
         self.vram = true;
         true
+    }
+
+    pub(crate) fn keep_cpu_chunks_in_ram(&mut self) -> bool {
+        self.cpu_in_ram = self.blocks.is_empty() && self.cpu != self.card;
+        self.cpu_in_ram
+    }
+
+    pub(crate) fn wants_ram(&self, kind: Kind) -> bool {
+        self.cpu_in_ram && kind == Kind::Cpu
     }
 
     /// The kind the pages a reserved range maps are backed as: a range's.
@@ -807,16 +847,17 @@ impl<V: Views> ProviderBacking<V> {
     /// memory that RAM chunks now use is unbound. Blocks wanting card memory are bound after
     /// their show.
     fn ready_memory(&mut self, blocks: Range<usize>, kind: Kind) -> bool {
-        if !self.vram {
+        if !self.vram && !self.cpu_in_ram {
             return true;
         }
         let want = self.wants_vram(kind);
+        let ram = self.wants_ram(kind);
         for index in blocks {
             let Some(&block) = self.blocks.get(&index) else {
                 continue;
             };
             // A block of placed chunks left in RAM by a refused bind takes more of them there.
-            if block.live > 0 && self.wants_vram(block.kind) != want {
+            if block.live > 0 && (self.wants_vram(block.kind) != want || block.pool.is_none() != ram) {
                 self.counts.vram_mixed += 1;
                 tracing::error!(
                     at = format_args!("{:#x}", self.block_range(index).start),
@@ -826,7 +867,7 @@ impl<V: Views> ProviderBacking<V> {
                 );
                 return false;
             }
-            if block.shared_streaming && !want {
+            if block.shared_streaming && !want || block.pool.is_none() != ram {
                 if !self.trim(Victim::Block(index, block.idle_since)) {
                     return false;
                 }
@@ -870,6 +911,7 @@ impl<V: Views> ProviderBacking<V> {
         let later = self.wants_vram(self.blocks[&index].kind);
         for (first, pages) in self.runs(index, from, to, false) {
             let at = start + first as usize * PAGE;
+            let twin = self.twin(at);
             let len = pages as usize * PAGE;
             if !self.retiring.wait(at, len) {
                 self.counts.refused_shows += 1;
@@ -885,7 +927,19 @@ impl<V: Views> ProviderBacking<V> {
                     return false;
                 }
             }
-            if self.show_both(pool, first as usize * PAGE, at, len, later).is_err() {
+            let shown = match pool {
+                Some(pool) => self.show_both(pool, first as usize * PAGE, at, len, later).is_ok(),
+                None => {
+                    self.counts.calls += 1;
+                    let committed = self.views.commit_ram(at, len);
+                    if committed {
+                        self.views.keep_from_card(twin, len, true);
+                        self.views.handed_again(at, len);
+                    }
+                    committed
+                }
+            };
+            if !shown {
                 return false;
             }
             let bits = if pages == 32 {
@@ -939,7 +993,8 @@ impl<V: Views> ProviderBacking<V> {
                 self.handed_again(page, bytes);
             }
             // A block in card memory is bound whole: shown whole first.
-            let (show_from, show_to) = if want_vram { (range.start, range.end) } else { (from, to) };
+            let whole = want_vram || self.wants_ram(kind);
+            let (show_from, show_to) = if whole { (range.start, range.end) } else { (from, to) };
             if !self.show_part(index, show_from, show_to) {
                 return false;
             }
@@ -1267,11 +1322,11 @@ impl<V: Views> ProviderBacking<V> {
         self.cap = cap.max(GRAIN);
     }
 
-    pub(crate) fn cold_blocks(&self, limit: usize) -> Vec<Victim> {
+    pub(crate) fn cold_blocks(&self, limit: usize, ram_short: bool) -> Vec<Victim> {
         let now = Instant::now();
         let mut idle: Vec<_> = self.blocks.iter()
             .filter(|(_, b)| {
-                b.live == 0 && !b.stuck
+                b.live == 0 && !b.stuck && (ram_short || b.pool.is_some())
                     && (!b.used || b.emptied.is_some_and(|t| now.saturating_duration_since(t) >= VRAM_IDLE))
             })
             .collect();
@@ -1337,13 +1392,14 @@ impl<V: Views> ProviderBacking<V> {
                     .get(&at)
                     .filter(|p| !p.live && p.idle_since == since)?;
                 self.pages.remove(&at);
-                (at..at + PAGE, page.pool, vec![(at, PAGE)], None)
+                (at..at + PAGE, Some(page.pool), vec![(at, PAGE)], None)
             }
         };
+        let twin = self.twin(range.start);
         let mut views = Vec::with_capacity(runs.len() * 2);
         for (at, len) in runs {
             let twin = self.twin(at);
-            if twin != at {
+            if twin != at && pool.is_some() {
                 views.push((twin, len));
             }
             views.push((at, len));
@@ -1357,6 +1413,7 @@ impl<V: Views> ProviderBacking<V> {
             victim,
             range,
             pool,
+            twin,
             views,
             block,
             retiring: self.retiring.clone(),
@@ -1374,7 +1431,7 @@ impl<V: Views> ProviderBacking<V> {
             (_, Some((index, block))) => {
                 tracing::error!(
                     at = detached.range.start,
-                    pool = block.pool,
+                    pool = ?block.pool,
                     "stream pager could not retire a view"
                 );
                 self.blocks.insert(
@@ -1386,15 +1443,18 @@ impl<V: Views> ProviderBacking<V> {
                 );
             }
             (Victim::Page(at, since), None) => {
+                let Some(pool) = detached.pool else {
+                    unreachable!("a detached page pool carries its pool")
+                };
                 tracing::error!(
                     at,
-                    pool = detached.pool,
+                    pool,
                     "stream pager could not retire a page view"
                 );
                 self.pages.insert(
                     at,
                     PagePool {
-                        pool: detached.pool,
+                        pool,
                         live: false,
                         idle_since: since,
                     },
@@ -1428,7 +1488,8 @@ pub(crate) struct Detached {
     victim: Victim,
     /// Its window-A addresses, retiring until hidden.
     range: Range<usize>,
-    pool: u32,
+    pool: Option<u32>,
+    twin: usize,
     /// Its shown views (card's first, as they were taken away before), `(at, len)`.
     views: Vec<(usize, usize)>,
     block: Option<(usize, Block)>,
@@ -1441,12 +1502,17 @@ pub(crate) struct Detached {
 /// stay retiring, marked failed, until then).
 pub(crate) fn retire<V: Views>(views: &mut V, detached: Detached) -> Result<(), Box<Detached>> {
     for &(at, len) in &detached.views {
-        if !views.hide(at, len) {
+        let hidden = if detached.pool.is_some() { views.hide(at, len) } else { views.free_ram(at, len) };
+        if !hidden {
             detached.retiring.fail(&detached.range);
             return Err(Box::new(detached));
         }
     }
-    views.discard(detached.pool);
+    if let Some(pool) = detached.pool {
+        views.discard(pool);
+    } else {
+        views.keep_from_card(detached.twin, detached.range.len(), false);
+    }
     detached.retiring.remove(&detached.range);
     Ok(())
 }

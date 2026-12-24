@@ -1080,6 +1080,7 @@ pub(crate) extern "win64" fn create_at_address(
         layout,
         "resource at an address"
     );
+    crate::um::given("a resource at an address", address, 1);
     hand_out_at(desc, Backing::Address(address as *mut u8), clear, iid, out)
 }
 

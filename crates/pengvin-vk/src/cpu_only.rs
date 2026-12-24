@@ -1,6 +1,7 @@
 //! Decisions and registry removal happen under unified memory's state lock; readers take none, and a half-written slot reads as no slot (the card is shown more, never less).
 
-use pengvin_probe::Mutex;
+use pengvin_probe::{Mutex, MutexGuard};
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 const SLOTS: usize = 32;
@@ -192,6 +193,32 @@ impl Registry {
 
 pub(crate) static REGISTRY: Registry = Registry::new();
 
+static UNHELD: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
+
+fn unheld() -> MutexGuard<'static, BTreeMap<usize, usize>> {
+    UNHELD.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub(crate) fn leave_unheld(at: usize, len: usize) {
+    unheld().insert(at, len);
+}
+
+pub(crate) fn unheld_covers(at: usize, len: usize) -> bool {
+    unheld().range(..=at).next_back().is_some_and(|(&start, &held)| at.saturating_add(len) <= start + held)
+}
+
+pub(crate) fn drop_unheld(at: usize, len: usize) {
+    let mut unheld = unheld();
+    while let Some(start) = unheld
+        .range(..at.saturating_add(len))
+        .next_back()
+        .filter(|&(&start, &held)| start + held > at)
+        .map(|(&start, _)| start)
+    {
+        unheld.remove(&start);
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CardStep {
     Reveal,
@@ -233,10 +260,40 @@ pub fn left_out_totals() -> [u64; 3] {
 }
 
 static REACHED: AtomicU64 = AtomicU64::new(0);
+static KEPT_FROM_CARD: AtomicU64 = AtomicU64::new(0);
+static MAPPED_FOR_CARD: AtomicU64 = AtomicU64::new(0);
+
+fn told(counter: &AtomicU64) -> Option<u64> {
+    let times = counter.fetch_add(1, Ordering::Relaxed) + 1;
+    (times <= 32 || times.is_power_of_two()).then_some(times)
+}
+
+pub(crate) fn kept_from_card(what: &str, at: u64, len: u64) {
+    if let Some(times) = told(&KEPT_FROM_CARD) {
+        tracing::error!(
+            what,
+            at = format_args!("{at:#x}"),
+            len = format_args!("{len:#x}"),
+            frame = crate::frame::current(),
+            times,
+            "the card is given an address in a streamed chunk kept in the CPU's memory alone; it does not read the chunk there"
+        );
+    }
+}
+
+pub(crate) fn mapped_for_card(at: usize, len: usize) {
+    if let Some(times) = told(&MAPPED_FOR_CARD) {
+        tracing::error!(
+            at = format_args!("{at:#x}"),
+            len = format_args!("{len:#x}"),
+            times,
+            "title pages kept out of the card's memory are mapped where the title asked for GPU access; the card does not read them there"
+        );
+    }
+}
 
 pub(crate) fn reached(what: &str, at: u64, len: u64) {
-    let times = REACHED.fetch_add(1, Ordering::Relaxed) + 1;
-    if times <= 32 || times.is_power_of_two() {
+    if let Some(times) = told(&REACHED) {
         tracing::error!(
             what,
             at = format_args!("{at:#x}"),
