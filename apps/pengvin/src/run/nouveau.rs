@@ -256,6 +256,8 @@ const UNIT: &str = "pengvin-driver";
 const KEEP: &str = "/run/pengvin-driver-keep";
 /// Where `pengvin driver nvidia` asks a waiting switch to go back at once.
 const BACK: &str = "/run/pengvin-driver-back";
+const UNDONE: &str = "/run/pengvin-driver-undone";
+const HIDDEN: &str = "/run/pengvin-driver-hidden";
 /// How long a switch to Nouveau waits for a login, or `pengvin driver keep`, before it goes back.
 const KEEP_SECONDS: u32 = 180;
 
@@ -287,12 +289,15 @@ fn script(root: &str, cards: &[(&str, Driver)], to: Driver, module: Option<&Path
     let waits = u8::from(to != Driver::Nvidia);
     let to = to.name();
     let dm = u8::from(display_manager);
+    let icds = SYSTEM_ICD_DIRS.join(" ");
     format!(
         r#"set -u
 root={root}
 cards="{cards}"
 keep="$root{KEEP}"
 back="$root{BACK}"
+undone="$root{UNDONE}"
+hidden="$root{HIDDEN}"
 log() {{ echo "pengvin driver: $*"; }}
 slots() {{ for c in $cards; do echo "$c" | sed 's/=.*//'; done; }}
 had() {{ for c in $cards; do echo "$c" | sed 's/.*=//'; done; }}
@@ -331,6 +336,7 @@ restore() {{
     drop || log "a driver did not unload: $(holders | tr '\n' ' ')"
     for d in nvidia nouveau; do had | grep -qx "$d" && load "$d"; done
     wait_bound
+    [ -n "$reason" ] && any_on nvidia && echo "$reason" > "$undone"
     log "the NVIDIA cards run: $(for s in $(slots); do echo "$s $(driver "$s" || echo none)"; done | tr '\n' ' ')"
 }}
 move() {{
@@ -339,6 +345,27 @@ move() {{
     close
     restore
     return 1
+}}
+hide() {{
+    for icds in {icds}; do for d in "$root$icds" "$root${{icds%icd.d}}implicit_layer.d"; do
+        files=$(grep -ls libGLX_nvidia "$d"/*.json) || continue
+        mkdir -p "$hidden$d/new" "$hidden$d/work"
+        chcon --reference="$d" "$hidden$d/new" 2>/dev/null
+        if mount -t overlay pengvin-driver -o "lowerdir=$d,upperdir=$hidden$d/new,workdir=$hidden$d/work" "$d"; then
+            rm -f $files
+        else
+            rm -rf "$hidden$d"
+            for f in $files; do mount --bind /dev/null "$f"; done
+        fi
+        log "hiding NVIDIA's Vulkan from the desktop: $(echo $files)"
+    done; done
+}}
+show() {{
+    for icds in {icds}; do for d in "$root$icds" "$root${{icds%icd.d}}implicit_layer.d"; do
+        for f in "$d"/*.json; do [ -c "$f" ] && umount -l "$f"; done
+        [ -d "$hidden$d" ] && umount -l "$d" 2>/dev/null
+    done; done
+    rm -rf "$hidden"
 }}
 services="nvidia-persistenced nvidia-powerd"
 around() {{
@@ -350,13 +377,15 @@ around() {{
     "$@"
     result=$?
     consoles 1
+    if any_on nvidia; then show; else hide; fi
     if any_on nvidia; then for unit in $services; do systemctl is-enabled -q "$unit" 2>/dev/null && systemctl start "$unit"; done; fi
     [ {dm} = 0 ] || systemctl start display-manager
     return $result
 }}
 sessions() {{ loginctl list-sessions --no-legend 2>/dev/null | while read -r id _; do echo "$id"; done | tr '\n' ' '; }}
-rm -f "$keep" "$back"
+rm -f "$keep" "$back" "$undone"
 before=$(sessions)
+reason=failed
 around move {to} || exit 1
 [ {waits} = 1 ] || exit 0
 greeted=0
@@ -374,6 +403,7 @@ for _ in $(seq {wait}); do
     done
 done
 log "$why, so each card goes back to the driver it had"
+[ "$why" = "asked to go back" ] && reason= || reason=late
 around restore
 "#
     )
@@ -491,6 +521,14 @@ fn as_root(mut command: Command) -> Asked {
 
 fn sudo(args: &[&str]) -> bool {
     Command::new("sudo").args(args).status().is_ok_and(|status| status.success())
+}
+
+pub fn undone() -> Option<&'static str> {
+    match std::fs::read_to_string(UNDONE).ok()?.trim() {
+        "late" => Some(en("Nobody kept the driver within 3 minutes, so NVIDIA’s came back.")),
+        "failed" => Some(en("The switch failed, so NVIDIA’s driver came back.")),
+        _ => None,
+    }
 }
 
 /// Whether a switch to Nouveau waits to be kept.

@@ -939,8 +939,8 @@ msgid "Your programs close and you are logged out."
 msgstr "Seus programas fecham e sua sessão é encerrada."
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "Log in again within 3 minutes to keep it. If the screen stays dark, wait: NVIDIA’s driver comes back by itself."
-msgstr "Entre de novo em até 3 minutos para mantê-lo. Se a tela ficar escura, espere: o driver da NVIDIA volta sozinho."
+msgid "Log in again within 3 minutes to keep it until you restart. If the screen stays dark, wait: NVIDIA’s driver comes back by itself."
+msgstr "Entre de novo em até 3 minutos para mantê-lo até reiniciar. Se a tela ficar escura, espere: o driver da NVIDIA volta sozinho."
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Switch and log out"
@@ -9272,6 +9272,14 @@ msgstr ""
 #: apps/pengvin/src/run/nouveau.rs
 msgid "The desktop needs your distribution’s NVK driver first: install vulkan-nouveau, or mesa-vulkan-drivers."
 msgstr "A área de trabalho precisa antes do driver NVK da sua distribuição: instale vulkan-nouveau ou mesa-vulkan-drivers."
+
+#: apps/pengvin/src/run/nouveau.rs
+msgid "Nobody kept the driver within 3 minutes, so NVIDIA’s came back."
+msgstr "Ninguém manteve o driver em 3 minutos, então o da NVIDIA voltou."
+
+#: apps/pengvin/src/run/nouveau.rs
+msgid "The switch failed, so NVIDIA’s driver came back."
+msgstr "A troca falhou, então o driver da NVIDIA voltou."
 
 #: apps/pengvin/src/run/nouveau.rs
 msgid "Secure Boot blocks the module PengVIn builds. Turn it off in the BIOS."

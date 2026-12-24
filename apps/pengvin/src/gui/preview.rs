@@ -40,6 +40,7 @@ impl App {
             Trouble::Computer => en("Your PC stopped during your last session."),
         });
         app.set_preview_trouble(s(trouble.unwrap_or_default()));
+        app.set_preview_undone(s((stage == Some(Stage::Switch)).then(nouveau::undone).flatten().unwrap_or_default()));
     }
 
     /// Once what the player asked to set up is built, the next step comes up by itself.

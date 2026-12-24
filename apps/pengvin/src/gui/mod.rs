@@ -3278,6 +3278,13 @@ fn screenshots(app: &App, surface: &pengvin_gui::Offscreen, folder: &Path) -> st
         surface.save(&path)?;
         println!("{}", path.display());
     }
+    app.app().set_preview(PreviewStage::Driver);
+    app.app().set_preview_undone(s(en("Nobody kept the driver within 3 minutes, so NVIDIA’s came back.")));
+    let path = folder.join("nvidia-home-undone.png");
+    surface.save(&path)?;
+    println!("{}", path.display());
+    app.app().set_preview_undone(s(""));
+    app.app().set_preview(PreviewStage::Ready);
     for (name, trouble) in [("notice", ""), ("notice-after-crash", en("Your PC stopped during your last session."))] {
         app.app().set_preview_trouble(s(trouble));
         app.app().set_preview_driver(!trouble.is_empty());

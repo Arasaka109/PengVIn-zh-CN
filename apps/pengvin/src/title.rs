@@ -269,7 +269,7 @@ struct MemoryPlan {
 
 struct PatchPlan {
     recording: pengvin_game::recording_threads::Plan,
-    tall: bool,
+    unlisted: bool,
     shadows: pengvin_gpu::d3d12x::pro_shadows::Passes,
     small_light_occlusion: bool,
 }
@@ -407,7 +407,7 @@ fn resolve(discovery: Discovery<'_>) -> Result<(LaunchPlan<'_>, Vec<u8>)> {
     };
     let patches = PatchPlan {
         recording: resolve_recording_plan(settings, crate::settings::decided(), execute),
-        tall: build.is_some() && menu.is_none() && output.is_some_and(resolution::native_tall),
+        unlisted: build.is_some() && menu.is_none() && output.is_some_and(resolution::unlisted),
         shadows: settings.rt_shadow_passes(),
         small_light_occlusion: settings.dev.small_light_occlusion,
     };
@@ -696,7 +696,7 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
         (Some(st), Some((w, h))) if st.use_vi_ultrawide => pengvin_game::ultrawide::apply_boot_patches(
             base, w, h, st.aspect_override, f64::from(st.hud_scale), st.native_pool, minimum,
         ),
-        (None, Some((w, h))) if plan.patches.tall => {
+        (None, Some((w, h))) if plan.patches.unlisted => {
             let native = fsr4.is_none_or(|preset| preset == Fsr4Preset::NativeAA);
             pengvin_game::ultrawide::apply_boot_patches(base, w, h, None, 1.0, native, minimum)
         }

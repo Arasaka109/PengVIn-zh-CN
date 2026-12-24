@@ -906,7 +906,7 @@ msgid "Your programs close and you are logged out."
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "Log in again within 3 minutes to keep it. If the screen stays dark, wait: NVIDIA’s driver comes back by itself."
+msgid "Log in again within 3 minutes to keep it until you restart. If the screen stays dark, wait: NVIDIA’s driver comes back by itself."
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
@@ -6506,6 +6506,10 @@ msgid "The benchmark ended without FPS results."
 msgstr ""
 
 #: apps/pengvin/src/gui/mod.rs
+msgid "Nobody kept the driver within 3 minutes, so NVIDIA’s came back."
+msgstr ""
+
+#: apps/pengvin/src/gui/mod.rs
 msgid "Your PC stopped during your last session."
 msgstr ""
 
@@ -8803,6 +8807,10 @@ msgstr ""
 
 #: apps/pengvin/src/run/nouveau.rs
 msgid "The switch did not start."
+msgstr ""
+
+#: apps/pengvin/src/run/nouveau.rs
+msgid "The switch failed, so NVIDIA’s driver came back."
 msgstr ""
 
 #: apps/pengvin/src/settings/experiments.rs
