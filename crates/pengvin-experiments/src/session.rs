@@ -629,7 +629,7 @@ async fn list(
     let mut worker = Executor::new(services, profile, bases, compiler)?;
     let mut caps = Capabilities {
         protocol: crate::model::PROTOCOL,
-        radv: crate::radv::available(&worker.profile).then(crate::radv::recipe),
+        mesa: crate::mesa::available(&worker.profile).map(crate::mesa::recipe),
         schedule: Vec::new(),
         until,
         hardware: worker.hardware.clone(),

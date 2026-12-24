@@ -988,6 +988,7 @@ pub fn last(last: &Last) -> LastRun {
         Outcome::DeviceLost => match &last.cause {
             Some(record::Cause::GpuMemoryRebarOff) => en("GPU out of memory: Resizable BAR off").to_owned(),
             Some(record::Cause::GpuMemory) => en("GPU out of memory").to_owned(),
+            Some(record::Cause::NeedsRestart) => en("GPU device lost: restart the computer").to_owned(),
             _ => en("GPU device lost").to_owned(),
         },
         Outcome::Killed => en("Stopped").to_owned(),

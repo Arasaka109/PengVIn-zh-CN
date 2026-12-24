@@ -27,6 +27,8 @@ use crate::settings::{Flag, Precompile, Settings, SettingsLayer};
 const DEFAULT_STARTUP: u32 = 180;
 
 use pengvin_core::measurement::{self, Task};
+#[cfg(feature = "launcher")]
+use pengvin_core::mesa::Driver as Mesa;
 
 #[cfg(feature = "launcher")]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -880,10 +882,12 @@ fn experiment_profile(config: Option<&Path>, profile: Option<&str>, card: Option
         game.is_dir() && settings.paths.deps.is_absolute(),
         "The title is not installed."
     );
+    let mesa = driver.mesa(settings);
     Ok(pengvin_experiments::Profile {
         install_profile: pengvin_hle::modules::install_experiment_profile,
         gpu,
-        mesa: driver.mesa(settings),
+        mesa,
+        builds_mesa: mesa != Some(Mesa::Nvk) || builds_nvk(driver.selected_gpu(settings, &cards)),
         game: game.to_path_buf(),
         shader_cache: settings.paths.cache.to_path_buf(),
         deps: settings.paths.deps.to_path_buf(),
@@ -893,6 +897,12 @@ fn experiment_profile(config: Option<&Path>, profile: Option<&str>, card: Option
         config,
         check_graphics: crate::settings::Settings::check_graphics,
     })
+}
+#[cfg(feature = "launcher")]
+/// Whether NVK built here can run the title as an experiment needs it: with the patched Nouveau module.
+fn builds_nvk(gpu: Option<&run::driver::Gpu>) -> bool {
+    gpu.is_some_and(|gpu| run::nouveau::of(gpu) == run::nouveau::Module::Patched)
+        && crate::setup::mesa::missing(Mesa::Nvk).is_none()
 }
 #[cfg(feature = "launcher")]
 fn experiment_blocker(settings: &Settings) -> Option<&'static str> {

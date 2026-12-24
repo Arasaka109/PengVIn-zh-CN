@@ -1683,7 +1683,8 @@ impl App {
                             state.output.line(&cause.said());
                             if let crate::run::record::Cause::Display(_)
                                 | crate::run::record::Cause::TitleFile { .. }
-                                | crate::run::record::Cause::MapLimit { .. } = cause
+                                | crate::run::record::Cause::MapLimit { .. }
+                                | crate::run::record::Cause::NeedsRestart = cause
                             {
                                 app.set_message(s(cause.message()));
                             }

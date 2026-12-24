@@ -4,7 +4,7 @@ use crate::{
     model, sandbox, storage,
 };
 use anyhow::{Result, ensure};
-use pengvin_core::mesa::{COMMIT, Driver};
+use pengvin_core::mesa::{COMMIT, Driver, part_for};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File},
@@ -17,30 +17,64 @@ use tokio::{process::Command, sync::watch};
 
 const BINARY_LIMIT: u64 = 128 << 20;
 
-pub fn recipe() -> String {
-    model::digest(format!("radv-1 {COMMIT} {}", Driver::Radv.options()).as_bytes())
+pub fn recipe(driver: Driver) -> String {
+    let name = match driver {
+        Driver::Radv => "radv-1".to_owned(),
+        // Parts of NVK are written in Rust, so a build from another toolchain is another driver.
+        Driver::Nvk => format!("nvk-1 rust-{}", sandbox::channel().unwrap_or_default()),
+    };
+    model::digest(format!("{name} {COMMIT} {}", driver.options()).as_bytes())
 }
 
-pub fn available(profile: &sandbox::Profile) -> bool {
-    profile.mesa == Some(Driver::Radv)
+/// The driver this PC can build and run.
+pub fn available(profile: &sandbox::Profile) -> Option<Driver> {
+    let ready = profile.builds_mesa
         && profile.deps.join("mesa/.git/objects").is_dir()
-        && profile.deps.join("venv/bin/python").is_file()
+        && profile.deps.join("venv/bin/python").is_file();
+    profile.mesa.filter(|_| ready)
+}
+
+/// What of a setup's patch the driver is built from. RADV keeps taking all of it: launchers before protocol
+/// `NVK_BUILDS` check the whole patch, and the builds they have are named after it.
+fn own(driver: Driver, patch: Vec<u8>) -> Vec<u8> {
+    match driver {
+        Driver::Radv => patch,
+        Driver::Nvk => part_for(driver, &patch),
+    }
+}
+
+fn radv() -> Driver {
+    Driver::Radv
+}
+
+fn is_radv(driver: &Driver) -> bool {
+    *driver == radv()
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Plan {
+    #[serde(default = "radv", skip_serializing_if = "is_radv")]
+    pub driver: Driver,
     pub upstream: String,
     pub recipe: String,
     pub patches: Vec<String>,
 }
 
 impl Plan {
-    pub fn new(patches: Vec<String>) -> Self {
+    pub fn new(driver: Driver, patches: Vec<Vec<u8>>) -> Self {
         Self {
+            driver,
             upstream: COMMIT.into(),
-            recipe: recipe(),
-            patches,
+            recipe: recipe(driver),
+            patches: patches.into_iter().map(|patch| model::digest(&own(driver, patch))).collect(),
+        }
+    }
+    /// The first protocol whose launchers can read this plan.
+    pub fn protocol(&self) -> u16 {
+        match self.driver {
+            Driver::Radv => 1,
+            Driver::Nvk => model::NVK_BUILDS,
         }
     }
     pub fn valid(&self, variants: usize) -> bool {
@@ -53,17 +87,17 @@ impl Plan {
         model::digest(format!("{}:{}", self.recipe, self.patches[variant]).as_bytes())
     }
     fn current(&self) -> bool {
-        self.upstream == COMMIT && self.recipe == recipe()
+        self.upstream == COMMIT && self.recipe == recipe(self.driver)
     }
     pub fn supported(&self, profile: &sandbox::Profile) -> bool {
-        self.current() && available(profile)
+        self.current() && available(profile) == Some(self.driver)
     }
     pub fn cached(&self, variant: usize) -> Option<Artifact> {
         if !self.current() {
             return None;
         }
-        let folder = cache().join(self.key(variant));
-        let binary = folder.join("libvulkan_radeon.so");
+        let folder = cache(self.driver).join(self.key(variant));
+        let binary = folder.join(self.driver.library());
         let digest = checksum(&binary).ok()?;
         if fs::read_to_string(folder.join("checksum")).ok()? != digest {
             return None;
@@ -78,16 +112,17 @@ impl Plan {
         tree: &Path,
         cancel: &mut watch::Receiver<bool>,
     ) -> Result<Artifact> {
-        ensure!(self.supported(profile), "this RADV toolchain is unavailable");
+        ensure!(self.supported(profile), "this {} toolchain is unavailable", self.driver.name());
         let patch = tree.join("patches/mesa.patch");
         let mut data = Vec::new();
         regular(&patch, model::EXPANDED_LIMIT as u64)?.read_to_end(&mut data)?;
+        let data = own(self.driver, data);
         ensure!(
             model::digest(&data) == self.patches[variant],
             "Mesa patch does not match the plan"
         );
         let key = self.key(variant);
-        let folder = cache();
+        let folder = cache(self.driver);
         storage::folder(&folder)?;
         let draft = tempfile::tempdir_in(&folder)?;
         let patch = draft.path().join("mesa.patch");
@@ -112,17 +147,17 @@ impl Plan {
         let root = draft.path().join("work");
         storage::folder(&root)?;
         compiler::run(
-            sandbox::radv(&root, &archive, &patch, profile, &key)?,
+            sandbox::mesa(self.driver, &root, &archive, &patch, profile, &key)?,
             &root,
             cancel,
             Duration::from_secs(2400),
             None::<fn(u64)>,
         )
         .await?;
-        let built = root.join("libvulkan_radeon.so");
+        let built = root.join(self.driver.library());
         let digest = checksum(&built)?;
         let stage = tempfile::tempdir_in(&folder)?;
-        fs::copy(&built, stage.path().join("libvulkan_radeon.so"))?;
+        fs::copy(&built, stage.path().join(self.driver.library()))?;
         fs::write(stage.path().join("checksum"), &digest)?;
         let dest = folder.join(&key);
         if dest.exists() {
@@ -130,21 +165,21 @@ impl Plan {
         }
         fs::rename(stage.path(), &dest)?;
         Ok(Artifact {
-            binary: dest.join("libvulkan_radeon.so"),
+            binary: dest.join(self.driver.library()),
             digest,
         })
     }
 }
 
-fn cache() -> PathBuf {
-    storage::cache().join("radv")
+fn cache(driver: Driver) -> PathBuf {
+    storage::cache().join(driver.id())
 }
 
 pub fn prune(active: &Plan) {
     let protected = (0..active.patches.len())
         .map(|i| active.key(i))
         .collect::<Vec<_>>();
-    let mut entries = fs::read_dir(cache())
+    let mut entries = fs::read_dir(cache(active.driver))
         .into_iter()
         .flatten()
         .flatten()
@@ -166,7 +201,7 @@ pub fn prune(active: &Plan) {
 }
 
 fn checksum(path: &Path) -> Result<String> {
-    elf_digest(path, BINARY_LIMIT, "invalid RADV library")
+    elf_digest(path, BINARY_LIMIT, "invalid driver library")
 }
 
 pub struct Artifact {

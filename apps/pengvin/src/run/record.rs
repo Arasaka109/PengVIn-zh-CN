@@ -90,6 +90,7 @@ pub struct KernelReport {
     pub xids: Vec<Xid>,
     /// amdgpu refused a command submission for want of memory on the title's card.
     pub out_of_memory: bool,
+    pub compute_dead: bool,
 }
 
 /// Why a device loss happened, when the run's evidence says.
@@ -104,6 +105,7 @@ pub enum Cause {
     Display(WindowSystem),
     TitleFile { file: String, fault: FileFault },
     MapLimit { most: u64 },
+    NeedsRestart,
 }
 
 impl Cause {
@@ -130,13 +132,14 @@ impl Cause {
             Self::Display(WindowSystem::Wayland) => "Wayland failed: set Window system to Auto.",
             Self::Display(WindowSystem::X11) => "X11 failed: set Window system to Auto.",
             Self::Display(WindowSystem::Auto) => "Could not connect to Wayland or X11.",
+            Self::NeedsRestart => pengvin_gui::locale::en("The graphics card did not recover. Restart the computer."),
         };
         text.into()
     }
 
     pub fn said(&self) -> String {
         match self {
-            Self::Display(_) | Self::TitleFile { .. } | Self::MapLimit { .. } => self.message().into_owned(),
+            Self::Display(_) | Self::TitleFile { .. } | Self::MapLimit { .. } | Self::NeedsRestart => self.message().into_owned(),
             Self::SystemMemory => format!("PengVIn ended the title: {}", self.message()),
             Self::GpuMemory | Self::GpuMemoryRebarOff => format!("GPU device lost: {}", self.message()),
         }
@@ -150,7 +153,7 @@ pub fn cause(outcome: Outcome, kernel: &KernelReport, lost_why: &[&str], unreach
     }
     let full = kernel.out_of_memory || lost_why.iter().any(|why| why.contains(pengvin_gpu::d3d12x::RAM_SIDE_FULL));
     match (full, unreached) {
-        (false, _) => None,
+        (false, _) => kernel.compute_dead.then_some(Cause::NeedsRestart),
         (true, false) => Some(Cause::GpuMemory),
         (true, true) => Some(Cause::GpuMemoryRebarOff),
     }
@@ -186,6 +189,9 @@ pub fn scan_kernel(kernel: Option<&Path>, title_pid: Option<u32>, gpus: &[Gpu]) 
 
 fn parse_kernel(text: &str, title_pid: Option<u32>, gpu_pcis: &[String]) -> KernelReport {
     let mut report = KernelReport::default();
+    let mut pending = None;
+    let mut stuck = false;
+    let mut silent = false;
     for line in text.lines() {
         if line.contains("GPU reset")
             || line.split_once("ring ").is_some_and(|(_, rest)| rest.contains(" timeout"))
@@ -196,13 +202,32 @@ fn parse_kernel(text: &str, title_pid: Option<u32>, gpu_pcis: &[String]) -> Kern
         if line.contains("Not enough memory for command submission") && amdgpu_line_applies(line, gpu_pcis) {
             report.out_of_memory = true;
         }
+        if line.contains("amdgpu") && amdgpu_line_applies(line, gpu_pcis) {
+            if line.contains("GPU reset(") && line.contains("succeeded") {
+                pending = None;
+                stuck = false;
+                silent = false;
+            } else if line.contains("MES") && line.contains("failed to respond") {
+                silent = true;
+            } else if let Some(left) = compute_timeout(line) {
+                stuck |= pending == Some(left);
+                pending = Some(left);
+            }
+        }
         if let Some(xid) = parse_xid(line)
             && xid.applies_to(title_pid, gpu_pcis)
         {
             report.xids.push(xid);
         }
     }
+    report.compute_dead = silent && stuck;
     report
+}
+
+fn compute_timeout(line: &str) -> Option<u64> {
+    let (_, timeout) = line.split_once("ring comp")?.1.split_once(" timeout")?;
+    let seq = |key: &str| timeout.split_once(key)?.1.split(|c: char| !c.is_ascii_digit()).next()?.parse::<u64>().ok();
+    seq("emitted seq=")?.checked_sub(seq("signaled seq=")?).filter(|&left| left > 0)
 }
 
 /// Whether an `amdgpu 0000:09:00.0: ...` line is about one of the run's cards; a line naming no card is.

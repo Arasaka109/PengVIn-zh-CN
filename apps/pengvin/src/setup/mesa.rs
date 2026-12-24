@@ -6,7 +6,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use pengvin_core::mesa::{COMMIT, TAG, Driver};
+use pengvin_core::mesa::{COMMIT, TAG, Driver, foreign, part_for};
 use pengvin_gpu::vk::ffi::VK_UNIFIED_MEMORY_ABI_VERSION_PENGVIN;
 use pengvin_shader::NUMBERED_VERSION;
 use serde::{Deserialize, Serialize};
@@ -85,6 +85,11 @@ fn requirements(driver: Driver) -> Vec<Need> {
     needs
 }
 
+/// What this system lacks to build a driver.
+pub fn missing(driver: Driver) -> Option<String> {
+    tool::missing(&requirements(driver))
+}
+
 fn replace(path: &Path, bytes: &[u8]) -> Result<(), Failure> {
     let dir = path.parent().unwrap();
     std::fs::create_dir_all(dir).at(dir.display())?;
@@ -92,30 +97,6 @@ fn replace(path: &Path, bytes: &[u8]) -> Result<(), Failure> {
     temp.write_all(bytes).at(path.display())?;
     temp.persist(path).map_err(|error| error.error).at(path.display())?;
     Ok(())
-}
-
-/// What of Mesa only the other driver is built from. A change there leaves this one as it is.
-fn foreign(driver: Driver) -> &'static [&'static str] {
-    match driver {
-        Driver::Radv => &["src/nouveau/", "include/drm-uapi/nouveau_drm.h"],
-        Driver::Nvk => &["src/amd/"],
-    }
-}
-
-fn part_for(driver: Driver, patch: &[u8]) -> Vec<u8> {
-    let foreign = |path: &str| foreign(driver).iter().any(|dir| path.starts_with(dir));
-    let mut keep = true;
-    let mut part = Vec::with_capacity(patch.len());
-    for line in patch.split_inclusive(|&byte| byte == b'\n') {
-        if let Some(paths) = line.strip_prefix(b"diff --git a/") {
-            let paths = String::from_utf8_lossy(paths);
-            keep = !paths.split_once(" b/").is_some_and(|(old, new)| foreign(old) && foreign(new));
-        }
-        if keep {
-            part.extend_from_slice(line);
-        }
-    }
-    part
 }
 
 /// The patch a driver was built from. Installs from before the drivers had one each hold the second, over all of it.
@@ -673,7 +654,7 @@ impl Mesa {
             },
             Source::Edited(_) => format!("would build {at} as it is, which has changes the patch does not, into {to}"),
         };
-        Ok(match tool::missing(&requirements(self.driver)) {
+        Ok(match missing(self.driver) {
             Some(missing) => format!("{text}\n{missing}"),
             None => text,
         })

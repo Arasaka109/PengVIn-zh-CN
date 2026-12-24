@@ -8856,6 +8856,10 @@ msgid "GPU out of memory"
 msgstr "GPU sem memória"
 
 #: apps/pengvin/src/gui/view.rs
+msgid "GPU device lost: restart the computer"
+msgstr "Dispositivo da GPU perdido: reinicie o computador"
+
+#: apps/pengvin/src/gui/view.rs
 msgid "GPU device lost"
 msgstr "Dispositivo da GPU perdido"
 
@@ -12922,3 +12926,7 @@ msgstr "Rust {version}"
 
 #~ msgid "Diagnostic"
 #~ msgstr "Diagnóstico"
+
+#: apps/pengvin/src/run/record.rs
+msgid "The graphics card did not recover. Restart the computer."
+msgstr "A placa de vídeo não se recuperou. Reinicie o computador."

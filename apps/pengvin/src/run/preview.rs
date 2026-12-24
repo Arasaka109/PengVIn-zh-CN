@@ -72,7 +72,7 @@ fn file() -> PathBuf {
     pengvin_core::paths::state_home().join("nvidia-session")
 }
 
-fn boot() -> String {
+pub(super) fn boot() -> String {
     std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap_or_default().trim().to_owned()
 }
 

@@ -8394,6 +8394,10 @@ msgid "GPU out of memory"
 msgstr ""
 
 #: apps/pengvin/src/gui/view.rs
+msgid "GPU device lost: restart the computer"
+msgstr ""
+
+#: apps/pengvin/src/gui/view.rs
 msgid "GPU device lost"
 msgstr ""
 
@@ -8815,6 +8819,10 @@ msgstr ""
 
 #: apps/pengvin/src/run/nouveau.rs
 msgid "The switch failed, so NVIDIA’s driver came back."
+msgstr ""
+
+#: apps/pengvin/src/run/record.rs
+msgid "The graphics card did not recover. Restart the computer."
 msgstr ""
 
 #: apps/pengvin/src/settings/experiments.rs

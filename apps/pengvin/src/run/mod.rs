@@ -619,6 +619,10 @@ fn played(
     spec.handoff.measurement = wanted.evidence;
     spec.handoff.trail = counts && !wanted.evidence && hung::lately();
     spec.handoff.compute = wanted.compute.clone();
+    if !wanted.evidence && hung::compute_dead() {
+        spec.handoff.settings.dev.compute_lanes = false;
+        reporter.note("The title may run slower until you restart the computer: the graphics card did not recover");
+    }
     spec.handoff.round = wanted.round.map(|round| round.handoff.clone());
     spec.handoff.shaders_beside = beside;
     let shots = wanted.scene.as_ref().map(|_| {
@@ -746,6 +750,9 @@ fn played(
     };
     let kernel = record::kernel_log(&clock::journal(started), &logs.join(format!("{run}.kernel.log")));
     let kernel_report = record::scan_kernel(kernel.as_deref(), title_pid, &plan.gpus);
+    if kernel_report.compute_dead {
+        hung::compute_lost();
+    }
     let lost = ran.said.iter().any(|message| matches!(message, Message::DeviceLost { .. }));
     let interrupted = diagnostics.as_ref()
         .and_then(|recorder| recorder.interrupted(exit))
@@ -793,7 +800,7 @@ fn played(
     } else {
         record::cause(outcome, &kernel_report, &lost_why, rebar_off)
     };
-    if outcome == Outcome::DeviceLost && cause.is_none() && !wanted.evidence {
+    if outcome == Outcome::DeviceLost && matches!(cause, None | Some(record::Cause::NeedsRestart)) && !wanted.evidence {
         hung::lost();
     }
     if plan.driver.family == crate::settings::Family::Nvidia {
