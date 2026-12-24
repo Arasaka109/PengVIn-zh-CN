@@ -834,6 +834,10 @@ impl MenuFacts {
         vendor == Self::VENDOR_AMD && matches!(device, 0x744c | 0x747e | 0x7480 | 0x7483)
     }
 
+    pub fn rdna3(vendor: u32, device: u32) -> bool {
+        vendor == Self::VENDOR_AMD && Self::rdna(device) == Rdna::Rdna3
+    }
+
     pub fn strix_halo(vendor: u32, device: u32) -> bool {
         vendor == Self::VENDOR_AMD && device == 0x1586
     }

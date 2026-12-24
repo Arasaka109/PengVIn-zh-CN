@@ -197,6 +197,7 @@ static PLACED: &[Setting] = &[
     percent(SID_MBLUR_SCALE, (0x5056_0405, c"Motion Blur Strength"), (0x5056_0406, c"How much fast movement blurs."), config::BLUR_SCALE_STEPS)
         .locked(|| (!draft::motion_blur()).then_some(H_DIS_NEED_MBLUR)),
     toggle(SID_VIGNETTE, (0x5056_0415, c"Vignette"), (0x5056_0416, c"Also controls the screen colour gradient.")),
+    toggle(SID_WATER_FILTER, (0x5056_0488, c"Water Filter"), (0x5056_0489, c"Less grain in water reflections.")),
     toggle(SID_COLOUR_FILTER, (0x5056_046d, c"Colour Filter"), (0x5056_046e, c"Removes the warm yellow-green tint.")),
     toggle(SID_DOF, (0x5056_0417, c"Depth of Field"), (0x5056_0418, c"Blurs objects outside the camera's focus.")).noted(dof_note),
     toggle(SID_HEAT_HAZE, (0x5056_041B, c"Heat Haze"), (0x5056_041C, c"Controls the atmospheric distortion caused by hot air.")).when(crate::heat_haze::available),

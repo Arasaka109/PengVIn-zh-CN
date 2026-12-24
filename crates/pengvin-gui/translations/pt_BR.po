@@ -209,8 +209,8 @@ msgid "Not ready to play. Only on Nightly."
 msgstr "Ainda não dá para jogar. Só no Nightly."
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "Needs an RTX 40 or RTX 50 card."
-msgstr "Precisa de uma placa RTX 40 ou RTX 50."
+msgid "Needs an RTX 30, RTX 40 or RTX 50 card."
+msgstr "Precisa de uma placa RTX 30, RTX 40 ou RTX 50."
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Needs Linux 7.2, 7.3 or 7.4."
@@ -993,9 +993,9 @@ msgid "NVIDIA's upscaler, for GeForce RTX cards."
 msgstr "O upscaler da NVIDIA, para placas GeForce RTX."
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "NVIDIA's frame generation, for GeForce RTX 40 cards and newer."
+msgid "NVIDIA's frame generation, for GeForce RTX 30 cards and newer."
 msgstr ""
-"A geração de quadros da NVIDIA, para placas GeForce RTX 40 e mais novas."
+"A geração de quadros da NVIDIA, para placas GeForce RTX 30 e mais novas."
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Intel's upscaler, for most recent cards."
@@ -9295,11 +9295,8 @@ msgstr "A troca não começou."
 
 #: apps/pengvin/src/settings/experiments.rs
 msgid ""
-"Groups compatible shadows on NVIDIA (On only) or discrete RDNA 2–4 cards "
-"(patched RADV), plus opaque materials on RX 7000."
-msgstr ""
-"Agrupa sombras compatíveis na NVIDIA (só Ligado) ou em placas dedicadas RDNA"
-" 2–4 (Patched RADV), e também materiais opacos na RX 7000."
+"Groups compatible shadows on NVIDIA (On only) or discrete RDNA 2, RDNA 3 and RDNA 4 cards (patched RADV), plus opaque materials on RDNA 3."
+msgstr "Agrupa sombras compatíveis na NVIDIA (só Ligado) ou em placas RDNA 2 dedicadas, RDNA 3 e RDNA 4 (Patched RADV), e também materiais opacos na RDNA 3."
 
 #: apps/pengvin/src/settings/experiments.rs
 msgid "Shadow batch"

@@ -1445,7 +1445,7 @@ component PreviewNote inherits HorizontalLayout {
     VerticalLayout { alignment: center; Pill { label: Locale.t("NVIDIA preview"); variant: PillVariant.warn; } }
     Text {
         text: App.preview == PreviewStage.nightly ? Locale.t("Not ready to play. Only on Nightly.")
-            : App.preview == PreviewStage.card ? Locale.t("Needs an RTX 40 or RTX 50 card.")
+            : App.preview == PreviewStage.card ? Locale.t("Needs an RTX 30, RTX 40 or RTX 50 card.")
             : App.preview == PreviewStage.kernel ? Locale.t("Needs Linux 7.2, 7.3 or 7.4.")
             : App.preview == PreviewStage.keep ? Locale.t("NVIDIA’s driver comes back in 3 minutes.")
             : Locale.t("Not ready to play.");
@@ -3234,7 +3234,7 @@ component WelcomeComponent inherits Rectangle {
         : root.item.component == Component.fsr-mfg ? Locale.t("Adds up to three generated frames for each one rendered.")
         : root.item.component == Component.ray-regeneration ? Locale.t("Cleaner reflections, indirect light and shadows on Radeon RX 6000 cards and newer.")
         : root.item.component == Component.dlss ? Locale.t("NVIDIA's upscaler, for GeForce RTX cards.")
-        : root.item.component == Component.dlssg ? Locale.t("NVIDIA's frame generation, for GeForce RTX 40 cards and newer.")
+        : root.item.component == Component.dlssg ? Locale.t("NVIDIA's frame generation, for GeForce RTX 30 cards and newer.")
         : root.item.component == Component.xess ? Locale.t("Intel's upscaler, for most recent cards.")
         : root.item.component == Component.dlssnr ? Locale.t("Refines detail on Radeon RX 9000 cards.")
         : root.item.component == Component.xefg ? Locale.t("Intel's frame generation.")

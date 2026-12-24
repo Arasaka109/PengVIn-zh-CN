@@ -67,15 +67,6 @@ uint surface(ivec2 p, out float depth) {
 #endif
 }
 
-uint rgb9e5(vec3 c) {
-    c = clamp(c, vec3(0.0), vec3(65408.0));
-    float peak = max(uintBitsToFloat(0x37800000u), max(c.r, max(c.g, c.b)));
-    uint bias = (floatBitsToUint(peak) + 0x07804000u) & 0x7f800000u;
-    precise vec3 mantissa = c + uintBitsToFloat(bias);
-    uvec3 m = floatBitsToUint(mantissa) & 511u;
-    return m.r | (m.g << 9) | (m.b << 18) | ((bias << 4) + 0x10000000u);
-}
-
 bool traced(uint ray) {
     return ray != NONE && (ray & UNTRACED) == 0u;
 }

@@ -237,6 +237,7 @@ rows! {
     SID_VERBOSE = 46: verbose_logging, set_verbose_logging, bool, [MENU_VERBOSE] s => s.dev.menu_verbose;
     SID_VIGNETTE = 48: vignette, set_vignette, bool, [VIGNETTE] s => s.display.vignette;
     SID_COLOUR_FILTER = 82: colour_filter, set_colour_filter, bool, [COLOUR_FILTER] s => s.display.colour_filter;
+    SID_WATER_FILTER = 45: water_filter, set_water_filter, bool, [WATER_FILTER] s => s.display.water_filter;
     SID_DOF = 49: depth_of_field, set_depth_of_field, bool, [DEPTH_OF_FIELD] s => s.display.depth_of_field;
     SID_HEAT_HAZE = 51: heat_haze, set_heat_haze, bool, [HEAT_HAZE] s => s.display.heat_haze;
     SID_TREE_LOD = 72: tree_lod_distance, set_tree_lod_distance, f32, [TREE_LOD] s => s.display.tree_lod_distance.get() as f32;

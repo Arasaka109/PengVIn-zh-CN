@@ -377,6 +377,9 @@ pengvin_core::section! {
         #[title = "Heat haze"]
         #[help = "Controls the atmospheric distortion caused by hot air."]
         pub heat_haze: bool = true,
+        #[title = "Water filter"]
+        #[help = "Less grain in water reflections."]
+        pub water_filter: bool = true,
         #[title = "Colour filter"]
         #[help = "Removes the warm yellow-green tint."]
         pub colour_filter: bool = false,

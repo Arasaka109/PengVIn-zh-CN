@@ -15,7 +15,7 @@
 
 Windows is not and will not be supported.
 
-NVIDIA is a preview on Nightly, for RTX 40 and RTX 50 cards. It is not ready to play: it can freeze or restart the whole PC.
+NVIDIA is a preview on Nightly, for RTX 30, RTX 40 and RTX 50 cards. It is not ready to play: it can freeze or restart the whole PC.
 
 
 ## Requirements

@@ -50,6 +50,8 @@ bindings! { s;
         draft::set_vsync_enabled, s.display.vsync;
     SID_COLOUR_FILTER, shared::COLOUR_FILTER, super::colour_filter() =>
         draft::set_colour_filter, s.display.colour_filter;
+    SID_WATER_FILTER, shared::WATER_FILTER, super::water_filter() =>
+        draft::set_water_filter, s.display.water_filter;
     SID_GAMMA, shared::GAMMA, super::gamma() as u32 =>
         draft::set_gamma, required(s.display.gamma)?.title() as f32;
     SID_FOV_THIRD_FOOT, shared::FOV[0], live_fov(Cam::ThirdFoot) =>

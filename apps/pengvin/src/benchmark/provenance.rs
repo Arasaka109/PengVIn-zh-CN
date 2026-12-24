@@ -485,6 +485,7 @@ fn setting_rule(key: &str) -> Option<Rule> {
         | "display.vignette"
         | "display.heat_haze"
         | "display.colour_filter"
+        | "display.water_filter"
         | "display.depth_of_field"
         | "display.neural_automatic_mask"
         | "display.neural_skin_linked"

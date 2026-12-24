@@ -1123,7 +1123,7 @@ impl VkContext {
             && subgroup.supported_stages.as_raw() & VK_SHADER_STAGE_FRAGMENT_BIT != 0
             && subgroup.supported_operations.as_raw() & pixel_ops == pixel_ops;
         let rdna3_mesh = quad.mesh_multi_draw
-            && (MenuFacts::discrete_rdna3(props.vendor_id, props.device_id)
+            && (MenuFacts::rdna3(props.vendor_id, props.device_id)
                 || props.vendor_id == pengvin_core::gpu::AMD && MenuFacts::discrete_rdna2(props.device_id));
         let quad_exts = (pixel_packets || rdna3_mesh)
             && avail_dev_exts.contains_key("VK_KHR_shader_quad_control")

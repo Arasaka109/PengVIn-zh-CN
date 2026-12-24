@@ -31,6 +31,8 @@ pub(crate) enum Role {
     Raw(Layer),
     /// Half size reflections of glass.
     Panes,
+    /// Those of water.
+    Waves,
     Light(Light),
     Shadows,
 }
@@ -44,6 +46,7 @@ impl Role {
             0x47d5_ac13 => Self::Resolving,
             0xb4ff_554d | 0x1c6b_5e12 => Self::Settling,
             0xcf9a_cf21 => Self::Panes,
+            0x1aa8_68fc => Self::Waves,
             0x0fd6_e973 | 0xebd6_852d | 0xec00_f895 | 0x106b_e9ce | 0x49fe_ac3c | 0x7092_fb0d | 0x6214_2fc4
             | 0x07a7_2baf => Self::Rays(Part::Lighting),
             0x845c_3237 | 0x20bf_e5a6 => light(15, 27, false),
@@ -57,7 +60,7 @@ impl Role {
     fn part(self) -> Part {
         match self {
             Self::Rays(part) => part,
-            Self::Reflections | Self::Resolving | Self::Settling | Self::Raw(_) | Self::Panes => Part::Reflections,
+            Self::Reflections | Self::Resolving | Self::Settling | Self::Raw(_) | Self::Panes | Self::Waves => Part::Reflections,
             Self::Light(_) => Part::Lighting,
             Self::Shadows => Part::Shadows,
         }
@@ -148,6 +151,9 @@ pub(crate) fn installed() -> bool {
 }
 
 pub(crate) fn wants(role: Role) -> bool {
+    if role == Role::Waves {
+        return super::water::enabled();
+    }
     active(role.part()) && (installed() || role == Role::Reflections && guides::native_enabled())
 }
 
@@ -167,7 +173,7 @@ pub fn filter_full_size(on: bool) {
     FULL_SIZE.store(on, Ordering::Relaxed);
 }
 
-type Refusal = Cow<'static, str>;
+pub(super) type Refusal = Cow<'static, str>;
 
 pub const DLL: &str = "amd_fidelityfx_denoiser_dx12.dll";
 pub const LIB: &str = "libpengvin_rr.so";
@@ -421,7 +427,7 @@ pub fn shortfall() -> Option<String> {
 
 type Matrix = [[f32; 4]; 4];
 #[repr(C)]
-struct Frame {
+pub(super) struct Frame {
     inputs: [VkImageView; 8],
     output: VkImageView,
     view: Matrix,
@@ -435,6 +441,25 @@ struct Frame {
     glare: VkImageView,
     weight: u64,
     enlarged: [VkImageView; 2],
+}
+
+impl Frame {
+    /// What a shader places the pixels of this frame and of the last by.
+    pub(super) fn geometry(&self) -> [f32; 28] {
+        let (view, clip) = (&self.view, &self.projection);
+        let scale = [1.0 / clip[0][0], 1.0 / clip[1][1]];
+        let axis = |at: usize, scale: f32| [view[0][at] * scale, view[1][at] * scale, view[2][at] * scale, 0.0];
+        let rows = [
+            [scale[0], scale[1], clip[2][2], clip[3][2]],
+            self.previous[0],
+            self.previous[1],
+            self.previous[2],
+            axis(0, scale[0]),
+            axis(1, scale[1]),
+            axis(2, 1.0),
+        ];
+        std::array::from_fn(|i| rows[i / 4][i % 4])
+    }
 }
 
 const _: () = {
@@ -464,7 +489,7 @@ fn follows(last: u64, next: u64) -> bool {
     next.checked_sub(last).is_some_and(|gap| gap <= FRAME_JITTER)
 }
 
-struct Camera {
+pub(super) struct Camera {
     number: u64,
     position: Option<[f32; 3]>,
     axes: [[f32; 3]; 3],
@@ -586,17 +611,17 @@ fn shadow_pattern(global: u32) -> Option<u32> {
     words::<1>(constants(global, 10)? + 0x5f0).map(|[frame]| frame & 3)
 }
 
-struct Inputs {
+pub(super) struct Inputs {
     signal: u32,
-    size: [u32; 2],
-    camera: Camera,
+    pub(super) size: [u32; 2],
+    pub(super) camera: Camera,
     before: Option<Before>,
-    images: [Arc<NativeImage>; 8],
-    output: VkImageView,
-    written: Option<Arc<NativeImage>>,
+    pub(super) images: [Arc<NativeImage>; 8],
+    pub(super) output: VkImageView,
+    pub(super) written: Option<Arc<NativeImage>>,
     pattern: u32,
-    exposure: u64,
-    glare: Option<(Arc<NativeImage>, u64)>,
+    pub(super) exposure: u64,
+    pub(super) glare: Option<(Arc<NativeImage>, u64)>,
     /// What bringing half size reflections to full size reads and writes besides, or the light in thin surfaces.
     enlarged: Option<([VkImageView; 2], Arc<NativeImage>)>,
     /// The title's own light where it sent no ray.
@@ -614,12 +639,13 @@ fn skipped_tiles(global: u32) -> Option<Arc<NativeImage>> {
 }
 
 impl Inputs {
-    fn read(global: u32, pass: u32, role: Role, traced: Option<Traced>) -> Result<Self, Refusal> {
+    pub(super) fn read(global: u32, pass: u32, role: Role, traced: Option<Traced>) -> Result<Self, Refusal> {
         let (projection, view_slot) = match role {
             Role::Reflections => (1, 11),
             Role::Raw(Layer::Opaque) => (1, 18),
             Role::Raw(_) => (1, 12),
             Role::Panes => (1, 20),
+            Role::Waves => (1, 19),
             Role::Light(light) => (0, light.view),
             Role::Shadows => (4, 12),
             Role::Rays(_) | Role::Resolving | Role::Settling => return Err("it only traces".into()),
@@ -641,7 +667,7 @@ impl Inputs {
         let size = if matches!(role, Role::Raw(_)) { full } else { [w / 2, h / 2] };
         let number = crate::frame::current();
         let (surface, velocity) = match role {
-            Role::Raw(Layer::Water | Layer::Glass) | Role::Panes => (None, None),
+            Role::Raw(Layer::Water | Layer::Glass) | Role::Panes | Role::Waves => (None, None),
             Role::Light(_) => (Some(image(global, 86, &[20], full, "scene depth")?), None),
             Role::Shadows => (None, Some(image(pass, 9, &[34], full, "motion")?)),
             _ => (Some(image(global, 56, &[20], full, "scene depth")?), Some(image(global, 66, &[34], full, "motion")?)),
@@ -698,6 +724,22 @@ impl Inputs {
                     image(pass, 2, &[34], size, "hit distance")?,
                     light,
                     surface,
+                ]
+            }
+            (Role::Waves, _) => {
+                let (scale, held) = raw::exposure(global)?;
+                (exposure, glare) = (scale, Some(held));
+                written = Some(image(pass, 18, &[42], full, "output")?);
+                let light = image(pass, 13, &[26], size, "light")?;
+                [
+                    image(pass, 6, &[42], size, "rays")?,
+                    image(pass, 12, SURFACE, full, "surface")?,
+                    image(pass, 4, raw::DEPTH, full, "depth")?,
+                    image(pass, 10, SURFACE, full, "last surface")?,
+                    light.clone(),
+                    image(pass, 2, &[34], size, "hit distance")?,
+                    light.clone(),
+                    light,
                 ]
             }
             (Role::Light(light), Some(depth)) => {
@@ -819,7 +861,7 @@ impl Inputs {
         before.cut(now).map_or(Ok(before), Err)
     }
 
-    fn frame(&self, last: Option<&Camera>) -> Option<(Frame, Option<&'static str>)> {
+    pub(super) fn frame(&self, last: Option<&Camera>) -> Option<(Frame, Option<&'static str>)> {
         let now = &self.camera;
         let [up, right, forward] = now.axes;
         let view = dlssg::invert(&dlssg::view_to_world(&[[0.0; 3], up, right, forward], [0.0; 3]))?;
@@ -1050,7 +1092,7 @@ pub(crate) fn traced(part: Part) {
 
 /// Whether the title's own pass has nothing left to do after the filter.
 pub(crate) fn replaces(role: Role) -> bool {
-    matches!(role, Role::Shadows | Role::Resolving | Role::Panes) || role == Role::Reflections && !guides::native_enabled()
+    matches!(role, Role::Shadows | Role::Resolving | Role::Panes | Role::Waves) || role == Role::Reflections && !guides::native_enabled()
 }
 
 /// The rays of half size reflections, or why they cannot be filtered, until the title has added its own light where it sent
@@ -1108,6 +1150,9 @@ pub(crate) fn record(cmd: VkCommandBuffer, global: u32, pass: u32, role: Role, r
         let done = filter(cmd, role, retrace, || resolve(pass).inspect(|input| written = input.written.as_ref().map(|image| image.image)));
         *enlarged() = written.filter(|_| done);
         return done;
+    }
+    if role == Role::Waves {
+        return super::water::record(cmd, global, pass);
     }
     filter(cmd, role, retrace, || Inputs::read(global, pass, role, None))
 }

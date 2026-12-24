@@ -151,19 +151,24 @@ impl<'a> Fatbin<'a> {
         self.objects().any(|object| object.kind == COMPILED && object.sm == sm)
     }
 
-    pub fn source(self, sm: u32) -> Option<Source> {
-        let object = self.objects().filter(|object| object.kind == SOURCE && object.sm <= sm).max_by_key(|object| object.sm)?;
+    pub fn source(self, sm: u32) -> Option<(Source, u32)> {
+        let sources = || self.objects().filter(|object| object.kind == SOURCE);
+        let object = sources()
+            .filter(|object| object.sm <= sm)
+            .max_by_key(|object| object.sm)
+            .or_else(|| sources().min_by_key(|object| object.sm))?;
         let packed = match object.packed {
             0 => object.payload,
             size => object.payload.get(..size)?,
         };
-        Some(if object.flags & LZ4 != 0 {
+        let source = if object.flags & LZ4 != 0 {
             Source::Text(unpack(packed, object.unpacked)?)
         } else if object.flags & ZSTD != 0 {
             Source::Zstd(packed.to_vec(), object.unpacked)
         } else {
             Source::Text(packed.to_vec())
-        })
+        };
+        Some((source, object.sm))
     }
 }
 

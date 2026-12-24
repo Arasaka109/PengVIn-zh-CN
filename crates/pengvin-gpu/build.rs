@@ -286,6 +286,7 @@ fn builtins(jobs: &mut Vec<Job<'static>>) {
         ("external", "materials"),
         ("external", "layers"),
         ("external", "thin"),
+        ("external", "water"),
         ("d3d12x/light_cache", "lookup"),
         ("d3d12x/light_cache", "learn"),
         ("d3d12x/light_cache", "settle"),

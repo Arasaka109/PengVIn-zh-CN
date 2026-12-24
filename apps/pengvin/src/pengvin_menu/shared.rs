@@ -77,6 +77,7 @@ keys! {
     FRAME_START = "display.frame_start";
     VIGNETTE = "display.vignette";
     COLOUR_FILTER = "display.colour_filter";
+    WATER_FILTER = "display.water_filter";
     ADVANCED_GRAPHICS = "display.advanced_graphics";
     DEPTH_OF_FIELD = "display.depth_of_field";
     TEXTURE_DETAIL = crate::settings::TextureDetail::KEY;

@@ -291,6 +291,7 @@ pub(super) fn seed() {
         FRAME_START.store(shared::frame_start_row(display.frame_start), Ordering::SeqCst);
         crate::vignette::set(of.vignette());
         pengvin_gpu::vk::compose::grade::set(of.colour_filter());
+        pengvin_gpu::external::water::set(of.water_filter());
         DEPTH_OF_FIELD.store(of.depth_of_field(), Ordering::SeqCst);
         ADVANCED_GRAPHICS.store(of.advanced_graphics(), Ordering::SeqCst);
         let boot = Applied {
@@ -1050,6 +1051,8 @@ live! {
         |v| dlssnr::edit_controls(|c| c.history_f16 = v);
     COLOUR_FILTER: colour_filter, set_colour_filter,
         bool, pengvin_gpu::vk::compose::grade::enabled(), Some, pengvin_gpu::vk::compose::grade::set;
+    WATER_FILTER: water_filter, set_water_filter,
+        bool, pengvin_gpu::external::water::enabled(), Some, pengvin_gpu::external::water::set;
     REFRESH_SLOTS: refresh_slots, set_refresh_slots,
         bool, pengvin_gpu::vk::dlssg::refresh_slots(), Some, pengvin_gpu::vk::dlssg::set_refresh_slots;
     XEFG_ASYNC: xefg_async, set_xefg_async,

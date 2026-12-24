@@ -161,6 +161,7 @@ rows! {
             "display.ray_traced_lighting" Both Live,
             "display.ray_traced_shadows" Both Live,
             "display.sharp_sun_shadows" Launcher NextLaunch,
+            "display.water_filter" Both Live,
             "display.full_reflections" Launcher NextLaunch,
             "display.radiance_cache" Launcher NextLaunch,
         ],

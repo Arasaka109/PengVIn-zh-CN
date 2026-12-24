@@ -218,7 +218,7 @@ msgid "Not ready to play. Only on Nightly."
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "Needs an RTX 40 or RTX 50 card."
+msgid "Needs an RTX 30, RTX 40 or RTX 50 card."
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
@@ -954,7 +954,7 @@ msgid "NVIDIA's upscaler, for GeForce RTX cards."
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "NVIDIA's frame generation, for GeForce RTX 40 cards and newer."
+msgid "NVIDIA's frame generation, for GeForce RTX 30 cards and newer."
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
@@ -4343,6 +4343,14 @@ msgstr ""
 
 #: apps/pengvin/src/graphics_ui/impact.rs
 msgid "Disabling the distortion can save a little GPU time in hot scenes."
+msgstr ""
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Calms the grain in water reflections, most of all in water far away."
+msgstr ""
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Uses a little more GPU time when water fills the screen."
 msgstr ""
 
 #: apps/pengvin/src/graphics_ui/impact.rs
@@ -8798,7 +8806,7 @@ msgid "The switch did not start."
 msgstr ""
 
 #: apps/pengvin/src/settings/experiments.rs
-msgid "Groups compatible shadows on NVIDIA (On only) or discrete RDNA 2–4 cards (patched RADV), plus opaque materials on RX 7000."
+msgid "Groups compatible shadows on NVIDIA (On only) or discrete RDNA 2, RDNA 3 and RDNA 4 cards (patched RADV), plus opaque materials on RDNA 3."
 msgstr ""
 
 #: apps/pengvin/src/settings/experiments.rs
@@ -9467,6 +9475,14 @@ msgstr ""
 
 #: apps/pengvin/src/settings.rs
 msgid "Controls the atmospheric distortion caused by hot air."
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
+msgid "Water filter"
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
+msgid "Less grain in water reflections."
 msgstr ""
 
 #: apps/pengvin/src/settings.rs

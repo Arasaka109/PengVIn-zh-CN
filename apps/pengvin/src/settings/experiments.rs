@@ -7,7 +7,7 @@ use crate::run::driver::{Driver, Gpu};
 
 pengvin_core::section! {
     pub struct Experiments / ExperimentsLayer for diagnostics {
-        #[help = "Groups compatible shadows on NVIDIA (On only) or discrete RDNA 2–4 cards (patched RADV), plus opaque materials on RX 7000."]
+        #[help = "Groups compatible shadows on NVIDIA (On only) or discrete RDNA 2, RDNA 3 and RDNA 4 cards (patched RADV), plus opaque materials on RDNA 3."]
         pub shadow_batch: Switch = Switch::Auto,
         #[help = "Uses more CPU threads to prepare each frame on the retail build."]
         pub recording_threads: RecordingThreads = RecordingThreads(5),
@@ -208,7 +208,7 @@ fn batches_shadows(gpus: &[Gpu]) -> bool {
     use pengvin_gpu::vk::host::MenuFacts;
     gpus.iter().any(|gpu| {
         crate::run::driver::discrete_rdna2(gpu)
-            || gpu.device_id().is_some_and(|id| MenuFacts::discrete_rdna3(gpu.vendor, id))
+            || gpu.device_id().is_some_and(|id| MenuFacts::rdna3(gpu.vendor, id))
             || crate::run::driver::rdna4(gpu)
     })
 }

@@ -311,6 +311,10 @@ pub fn lookup(key: &str) -> Option<Impact> {
             en("Makes distant scenery ripple when viewed through hot air."),
             en("Disabling the distortion can save a little GPU time in hot scenes."),
         ),
+        "display.water_filter" => (
+            en("Calms the grain in water reflections, most of all in water far away."),
+            en("Uses a little more GPU time when water fills the screen."),
+        ),
         "display.colour_filter" => (
             en("Neutralises the yellow-green cast so whites and greys look less warm."),
             en("Changing the colour balance has little effect on FPS."),

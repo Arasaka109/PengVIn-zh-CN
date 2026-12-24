@@ -10,7 +10,7 @@ use crate::vk::dlssg::{OwnImage, barrier};
 use crate::vk::ffi::*;
 use crate::vk::{NativeImage, VkContext};
 
-const DEPTH: &[u32] = &[20, 40, 41];
+pub(super) const DEPTH: &[u32] = &[20, 40, 41];
 const DISTANCE: &[u32] = &[34];
 const RAYS: &[u32] = &[42];
 const LAYER: &[u32] = &[17];
@@ -289,7 +289,7 @@ fn resolved(state: &State, layer: Layer, pass: u32) -> Option<Traced> {
     Some(Traced { distance: image(pass, 2, DISTANCE, size)?, rays, water })
 }
 
-fn own(size: [u32; 2], format: VkFormat, what: &str) -> Result<Arc<OwnImage>, String> {
+pub(super) fn own(size: [u32; 2], format: VkFormat, what: &str) -> Result<Arc<OwnImage>, String> {
     let ctx = backend::get().ok_or("no Vulkan device")?.ctx;
     // d4r copies what it is given without a view.
     let usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;

@@ -4179,7 +4179,7 @@ fn mesh_batch_allowed(
     let supported = match host_gfx {
         Gfx10_1 => false,
         Gfx10_3 => MenuFacts::discrete_rdna2(card.device),
-        Gfx11 => MenuFacts::discrete_rdna3(card.vendor, card.device),
+        Gfx11 => MenuFacts::rdna3(card.vendor, card.device),
         Gfx12 => true,
     };
     if !supported {

@@ -227,7 +227,7 @@ impl Driver {
             return FrameGenerationKernels::Driver;
         }
         self.architecture(settings, gpus)
-            .filter(|card| matches!(card, Architecture::Ada | Architecture::Blackwell))
+            .filter(|card| matches!(card, Architecture::Ampere | Architecture::Ada | Architecture::Blackwell))
             .filter(|_| self.mesa(settings) == Some(MesaDriver::Nvk))
             .map_or(FrameGenerationKernels::Nvxrt, FrameGenerationKernels::Compiled)
     }

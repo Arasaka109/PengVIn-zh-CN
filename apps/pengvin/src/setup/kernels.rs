@@ -67,14 +67,24 @@ fn sources(library: &Path, architecture: Architecture) -> Result<Vec<Kernel>, Fa
         if kernels.iter().any(|kernel| kernel.name == name) {
             continue;
         }
-        let mut source = match fatbin.source(sm).ok_or_else(unreadable)? {
+        let (source, written_for) = fatbin.source(sm).ok_or_else(unreadable)?;
+        let mut source = match source {
             Source::Text(text) => text,
             Source::Zstd(packed, size) => zstd::bulk::decompress(&packed, size).at(library.display())?,
         };
+        if written_for > sm {
+            source = retarget(source, written_for, sm).ok_or_else(unreadable)?;
+        }
         source.truncate(source.iter().rposition(|&byte| byte != 0).map_or(0, |last| last + 1));
         kernels.push(Kernel { name, source });
     }
     Ok(kernels)
+}
+
+fn retarget(source: Vec<u8>, from: u32, to: u32) -> Option<Vec<u8>> {
+    let text = String::from_utf8(source).ok()?;
+    let target = format!(".target sm_{from}");
+    text.contains(&target).then(|| text.replacen(&target, &format!(".target sm_{to}"), 1).into_bytes())
 }
 
 fn compiler(work: &Path, reporter: &Reporter) -> Result<(), Failure> {
