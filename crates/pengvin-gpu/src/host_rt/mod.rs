@@ -3679,7 +3679,7 @@ pub fn record_builds_runtime(list_ptr: *mut c_void, builds: &[OwnedBuild]) -> bo
     let Some(m) = runtime() else {
         return false;
     };
-    let recorded = list::record_foreign(list_ptr.cast::<crate::object::Object>() as This, |cmd| {
+    let recorded = list::record_foreign(list_ptr.cast::<crate::object::Object>() as This, *b"RTAS", builds.len() as u32, |cmd| {
         let mut engine = m.engine.lock().unwrap_or_else(|e| e.into_inner());
         let fails_before = engine.stats.failures.load(Ordering::Relaxed);
         let mut pinned = PinnedResources::default();
@@ -3701,7 +3701,7 @@ pub fn record_copy_runtime(list_ptr: *mut c_void, dest_va: u64, src_va: u64, mod
     let Some(m) = runtime() else {
         return;
     };
-    list::record_foreign(list_ptr.cast::<crate::object::Object>() as This, |cmd| {
+    list::record_foreign(list_ptr.cast::<crate::object::Object>() as This, *b"RTCP", mode, |cmd| {
         let mut engine = m.engine.lock().unwrap_or_else(|e| e.into_inner());
         if let Ok((_, pinned)) = engine.record_copy(cmd, dest_va, src_va, mode) {
             sync::hold(cmd, pinned);

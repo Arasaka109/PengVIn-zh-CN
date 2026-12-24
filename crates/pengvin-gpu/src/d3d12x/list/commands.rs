@@ -16,6 +16,7 @@ use crate::d3d12x::marks::InternalSite;
 use crate::object::This;
 use crate::um::to_gpu_va;
 use crate::vk::ffi::VkUmWaitTagRADV;
+use crate::vk::trail::Pen;
 use crate::{query, resource};
 
 const STAGE_MESH_SHADER: u64 = 0x0010_0000;
@@ -314,6 +315,7 @@ pub(super) struct Batch {
     grids: bool,
     dirty: barriers::DirtyStages,
     streams: Option<Streams>,
+    pen: Pen,
 }
 
 /// The batch's mesh draws: a row of `table` places each in the mesh stream and writes its record.
@@ -1007,6 +1009,7 @@ impl CommandList {
                 stride,
             };
             crate::um::reach("query results", results, dst.size);
+            self.own_site(InternalSite::GatherQueries);
             unsafe {
                 (vk.fns.cmd_copy_query_results)(
                     self.cmd,
@@ -1048,6 +1051,7 @@ impl CommandList {
                 pad: 0,
             };
             let groups = (entries.len() as u32).div_ceil(64);
+            self.own(*b"KRNL", Kernel::GatherQueries as u32);
             run_kernel(vk, self.cmd, Kernel::GatherQueries, bytes_of(&args), InternalSite::GatherQueries, groups);
         }
         barriers::emit(
@@ -1116,6 +1120,7 @@ impl CommandList {
             render_if_zero: u32::from(op != 0),
             pad: 0,
         };
+        self.own(*b"KRNL", Kernel::Predicate as u32);
         if !run_kernel(vk, self.cmd, Kernel::Predicate, bytes_of(&args), InternalSite::Predicate, 1) {
             return;
         }
@@ -1161,6 +1166,7 @@ impl CommandList {
             compareOp: func - 1,
             wide: u32::from(wide),
         };
+        self.own(*b"WAIT", 0);
         match vk.ctx.cmd_wait_memory(self.cmd, wait) {
             Ok(_) => {
                 crate::d3d12x::sync::gpu_wait(self.cmd);
@@ -1197,7 +1203,8 @@ impl CommandList {
         self.seg_work = true;
         let mut records = std::mem::take(&mut self.spare_records);
         records.clear();
-        self.batch = Some(Batch { cmd: self.cmd, vk, records, grids: false, dirty: self.dirty_stages, streams: None });
+        let pen = std::mem::take(&mut self.pen);
+        self.batch = Some(Batch { cmd: self.cmd, vk, records, grids: false, dirty: self.dirty_stages, streams: None, pen });
         self.go_on(next);
         true
     }
@@ -1210,6 +1217,8 @@ impl CommandList {
             return;
         };
         let (cmd, vk) = (batch.cmd, batch.vk);
+        std::mem::swap(&mut self.pen, &mut batch.pen);
+        self.pen.rest(cmd);
         let streams = batch.streams.take();
         if streams.is_some() {
             // The draws before this one may still read the stream, in this list or in one submitted before it.
@@ -1225,6 +1234,7 @@ impl CommandList {
         }
         for run in batch.records.chunk_by(|a, b| a.kernel == b.kernel) {
             let grids = batch.grids && matches!(run[0].kernel, Kernel::MeshRecords);
+            self.pen.own(cmd, *b"KRNL", run[0].kernel as u32);
             if !self.run_tabled(cmd, vk, run, grids) {
                 run_each(cmd, vk, run, grids);
             }
@@ -1234,8 +1244,10 @@ impl CommandList {
         let generated = !batch.grids && streams.as_ref().is_some_and(|s| s.generate(self, cmd, vk));
         if !generated {
             if let Some(streams) = &streams {
+                self.pen.own(cmd, *b"KRNL", Kernel::MeshRegions as u32);
                 streams.place(cmd, vk);
             }
+            self.pen.rest(cmd);
             let storage = if batch.grids { STAGE_MESH_SHADER } else { 0 }
                 | if summed { crate::vk::ffi::VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT } else { 0 }
                 | if streams.is_some() { backend::VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT } else { 0 };
@@ -1250,13 +1262,17 @@ impl CommandList {
         if let Some(mut streams) = streams {
             if !generated {
                 vk.descriptors.bind(cmd, backend::VK_PIPELINE_BIND_POINT_COMPUTE, vk.pipeline_layout);
+                self.pen.own(cmd, *b"MSTR", 0);
                 streams.run_individual(cmd, vk);
             }
+            self.pen.rest(cmd);
             Streams::publish(cmd);
             self.stream_rows.recycle(streams.draws, !vk.rdna1() || crate::settings::settings().rdna1_reuse_batches);
         }
+        self.pen.rest(cmd);
         self.record_result(vk.try_end_command_buffer(cmd));
-        crate::d3d12x::sync::closed(cmd);
+        self.pen.close(crate::d3d12x::sync::closed(cmd));
+        std::mem::swap(&mut self.pen, &mut batch.pen);
         batch.records.clear();
         self.spare_records = batch.records;
     }
@@ -1309,10 +1325,13 @@ impl CommandList {
         };
         self.pause_rendering();
         self.quiesce();
+        self.rest();
         barriers::before_records(self.cmd, &mut self.dirty_stages);
+        self.pen.own(self.cmd, *b"KRNL", kernel as u32);
         if !run_kernel(vk, self.cmd, kernel, args, InternalSite::RecordsHere, max.div_ceil(64)) {
             return false;
         }
+        self.rest();
         barriers::emit(
             self.cmd,
             backend::VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,

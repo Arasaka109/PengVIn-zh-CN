@@ -128,6 +128,7 @@ impl CommandList {
                 };
                 self.pause_rendering();
                 self.quiesce();
+                self.rest();
                 barriers::emit(
                     self.cmd,
                     backend::VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
@@ -144,8 +145,10 @@ impl CommandList {
                 compute[STREAM_FIRST_GROUP as usize] = first;
                 self.push_changed(vk, &compute, 256);
                 self.title_work_outside();
+                self.pen.own(self.cmd, *b"MSTR", 0);
                 deferred::emit(vk, self.cmd, dispatch, None, None);
                 self.quiesce();
+                self.rest();
                 self.compute_clobbered();
                 barriers::emit(
                     self.cmd,

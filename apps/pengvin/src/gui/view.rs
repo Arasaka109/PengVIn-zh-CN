@@ -696,6 +696,17 @@ pub fn checks(snapshot: &Snapshot) -> Vec<CheckItem> {
                 checks.push(item);
                 continue;
             }
+            Note::GpuDump(rule) => {
+                let mut item = check(
+                    en("GPU crash dump"),
+                    en("Blocked by the system. Run this to save the next one.").to_owned(),
+                    Mark::Note,
+                    CheckAction::None,
+                );
+                item.command = s(crate::run::plan::rule_command(rule));
+                checks.push(item);
+                continue;
+            }
         };
         checks.push(check(title, detail.to_owned(), Mark::Note, action));
     }

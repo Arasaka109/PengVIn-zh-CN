@@ -6,6 +6,7 @@ pub mod clock;
 pub mod console;
 pub mod driver;
 pub mod failure;
+pub mod hung;
 pub mod lock;
 mod nvidia_cache;
 pub mod plan;
@@ -188,6 +189,8 @@ pub struct TitleHandoff {
     #[serde(default)]
     pub measurement: bool,
     #[serde(default)]
+    pub trail: bool,
+    #[serde(default)]
     pub compute: Vec<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lap: Option<pengvin_core::cuts::lap::Lap>,
@@ -226,6 +229,7 @@ pub(crate) fn title_spec(plan: &Plan, resolved: &crate::settings::Resolved, titl
             allocations: false,
             study_gpu: false,
             measurement: false,
+            trail: false,
             compute: vec![],
             lap: None,
             settings: plan.settings.clone(),
@@ -531,6 +535,7 @@ fn played(
     spec.handoff.allocations = wanted.allocations;
     spec.handoff.study_gpu = wanted.study_gpu;
     spec.handoff.measurement = wanted.evidence;
+    spec.handoff.trail = counts && !wanted.evidence && hung::lately();
     spec.handoff.compute = wanted.compute.clone();
     let shots = wanted.scene.as_ref().map(|_| {
         let script = &mut spec.handoff.settings.dev.script;
@@ -686,6 +691,9 @@ fn played(
     } else {
         record::cause(outcome, &kernel_report, &lost_why, rebar_off)
     };
+    if outcome == Outcome::DeviceLost && cause.is_none() && !wanted.evidence {
+        hung::lost();
+    }
     if let Some(recorder) = diagnostics {
         recorder.finish(exit, outcome, why, &crate::diagnostics::gpu::Evidence {
             said: &ran.said,

@@ -82,7 +82,7 @@ pub fn record(list: *const c_void, packed: *const c_void, target: *const c_void)
     let pass = PASS.get_or_init(|| {
         Storage::new(ctx, UNPACK, "the RT local shadow atlas unpacked").map_err(|e| e.to_string())
     }).as_ref().map_err(Clone::clone)?;
-    let recorded = list::record_foreign(list.cast::<crate::object::Object>() as This, |cmd| {
+    let recorded = list::record_foreign(list.cast::<crate::object::Object>() as This, *b"SHUN", 0, |cmd| {
         let groups = [w.div_ceil(GROUP), h.div_ceil(GROUP), 1];
         unsafe { pass.dispatch(cmd, [src_view, dst_view], [], [w, h], groups) };
         sync::hold(cmd, (src.clone(), dst.clone()));
@@ -195,7 +195,7 @@ pub fn record_composite(list: *const c_void, packed: usize, target: usize, sec: 
     let c = composite()?;
     let resolve = resolve_pipeline(sec.product, [prim_pitch, sec_pitch, dst_pitch])?;
     let ctx = backend::get().ok_or("no Vulkan backend")?.ctx;
-    let recorded = list::record_foreign(list.cast::<crate::object::Object>() as This, |cmd| {
+    let recorded = list::record_foreign(list.cast::<crate::object::Object>() as This, *b"SHCO", 0, |cmd| {
         let counters = c.counters.buffer;
         let work = c.work.buffer;
         let product = u32::from(sec.product);

@@ -78,6 +78,7 @@ impl Engine {
     pub(super) fn fits(&self, render: [u32; 2], upscaler: u32) -> bool {
         self.render == render && self.flags == flags(upscaler)
     }
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn generate(
         &mut self,
         cmd: VkCommandBuffer,
@@ -85,6 +86,7 @@ impl Engine {
         back: &OwnImage,
         out: &OwnImage,
         count: usize,
+        pen: &Pen,
         emit: impl FnMut(),
     ) -> Result<(), String> {
         let (prev, v) = self.previous.as_ref().ok_or("XeFG has no previous frame")?;
@@ -106,6 +108,7 @@ impl Engine {
             &mut ops,
             tensors,
             count,
+            pen,
             emit,
         )?;
         self.model.recycle(ops);

@@ -6,6 +6,7 @@ use super::{CommandList, DrawCall, allocator, backend, barriers, bound, deferred
 use crate::d3d12x::objects::StageObject;
 use crate::vk::ffi::*;
 use crate::vk::generated::{CAPACITY, ComputePass, ROOT_WORDS};
+use crate::vk::trail::own;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -20,6 +21,7 @@ const _: () = assert!(size_of::<Job>() == 176 && CAPACITY == kernels::REGION_ROW
 
 pub(super) struct Material {
     shader: Arc<StageObject>,
+    program: u32,
     address: u64,
     job: Job,
     layout: Option<DispatchRows>,
@@ -32,7 +34,11 @@ impl Material {
         let at = pengvin_shader::spirv::STREAM_BASE as usize;
         let base = to_gpu_va(address + kernels::STREAM_RECORD - 4);
         root[at..at + 2].copy_from_slice(&halves(base));
-        Self { shader: Arc::clone(shader), address, layout: None, job: Job { grid: to_gpu_va(address), count: 0, destination: 0, root } }
+        Self { shader: Arc::clone(shader), program: 0, address, layout: None, job: Job { grid: to_gpu_va(address), count: 0, destination: 0, root } }
+    }
+
+    fn programs(&self) -> [u32; 4] {
+        if self.program == 0 { own(*b"MSTR", 0) } else { [self.program, 0, 0, 0] }
     }
 }
 
@@ -127,6 +133,7 @@ impl CommandList {
         }
         let Some(held) = self.compute_resolved.held(self.compute.resolved) else { return false };
         let Some(shader) = held.bound.indirect_shader().cloned() else { return false };
+        let program = held.bound.programs()[0];
         let layout = if grid {
             if !held.bound.dispatch_grid || held.bound.variant().is_some() { return false }
             Some(DispatchRows::new(args.user.sgprs))
@@ -144,7 +151,7 @@ impl CommandList {
         self.fill_stage_file(&mut root[..32], args.user, false);
         self.dirty_stages.mark(barriers::DirtyStages::COMPUTE);
         let job = Job { grid: to_gpu_va(va), count: 0, destination: 0, root };
-        self.materials.push(Material { shader, address: va, job, layout });
+        self.materials.push(Material { shader, program, address: va, job, layout });
         if self.materials.len() == CAPACITY {
             self.flush_materials();
         }
@@ -174,7 +181,11 @@ impl CommandList {
             let mut valid = 0;
             for row in rows {
                 let next = row.shader.shader();
-                if shader.replace(next) != Some(next) {
+                let changed = shader.replace(next) != Some(next);
+                if self.pen.marks() && (changed || self.pen.unsaid(false)) {
+                    self.step_in(cmd, false, row.programs());
+                }
+                if changed {
                     vk.cmd_bind_shaders(cmd, &[VK_SHADER_STAGE_COMPUTE_BIT], &[next]);
                 }
                 super::push_batch(vk, cmd, &mut root, &mut valid, &row.job.root);
@@ -182,6 +193,16 @@ impl CommandList {
                 deferred::emit(vk, cmd, call, None, None);
             }
         }
+    }
+
+    #[cold]
+    fn say_materials(&mut self, cmd: VkCommandBuffer, rows: &[Material]) {
+        self.step_in(cmd, false, rows[0].programs());
+        let calls = self.draws_recorded + self.dispatches_recorded;
+        for pair in rows.windows(2).filter(|pair| pair[0].program != pair[1].program) {
+            self.pen.also(false, calls, pair[1].programs());
+        }
+        self.say_programs_again();
     }
 
     pub(super) fn generate_materials(
@@ -230,6 +251,7 @@ impl CommandList {
         if regions.is_none() {
             barriers::emit(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT, compute, VK_ACCESS_2_SHADER_READ_BIT);
         }
+        self.pen.own(cmd, *b"KRNL", program as u32);
         kernel.bind(vk, cmd);
         if let Some((address, size)) = regions {
             let [lo, hi] = halves(to_gpu_va(address));
@@ -238,12 +260,16 @@ impl CommandList {
             push_words(vk, cmd, 0, &[a, b, c, d, rows.len() as u32]);
         }
         unsafe { (vk.fns.cmd_dispatch)(cmd, 1, 1, 1) };
+        self.pen.rest(cmd);
         barriers::emit(cmd, compute, VK_ACCESS_2_SHADER_WRITE_BIT,
             VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_2_COMMAND_PREPROCESS_BIT_EXT
                 | if regions.is_some() { compute } else { 0 },
             VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_2_COMMAND_PREPROCESS_READ_BIT_EXT
                 | if regions.is_some() { VK_ACCESS_2_SHADER_READ_BIT } else { 0 });
         vk.cmd_bind_shaders(cmd, &[VK_SHADER_STAGE_COMPUTE_BIT], &shaders[..1]);
+        if self.pen.marks() {
+            self.say_materials(cmd, rows);
+        }
         unsafe { pass.record(cmd, &shaders) };
         true
     }

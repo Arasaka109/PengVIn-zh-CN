@@ -111,7 +111,8 @@ pub fn record(
         })
         .transpose()?;
     let target = View::of(&out, VK_IMAGE_USAGE_STORAGE_BIT)?;
-    list::record_foreign(list.cast::<crate::object::Object>() as This, |cmd| {
+    let provider = crate::upscaler::Provider::Xess as u32;
+    list::record_foreign(list.cast::<crate::object::Object>() as This, *b"UPSC", provider, |cmd| {
         sync::hold(cmd, (color, motion, depth, destination));
         transition(
             ctx,

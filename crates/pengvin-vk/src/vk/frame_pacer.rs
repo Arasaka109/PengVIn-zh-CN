@@ -258,8 +258,9 @@ impl Calibration {
     fn update(&mut self, device_ts: u64, host_ts: u64) {
         let predicted = self.predicted_ticks(host_ts);
         let error = device_ts.wrapping_sub(predicted) as i64;
+        let stopped = error.unsigned_abs() as f64 * self.timestamp_period_ns > MAX_FRAME_TIME_NS as f64;
         self.base_host_ts = host_ts;
-        self.base_device_ts = predicted.wrapping_add_signed(error / 4);
+        self.base_device_ts = if stopped { device_ts } else { predicted.wrapping_add_signed(error / 4) };
     }
 
     /// Convert a GPU device timestamp tick into calibrated host monotonic nanoseconds.

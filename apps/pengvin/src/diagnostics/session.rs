@@ -565,7 +565,7 @@ impl Recorder {
         let mut report = stability(outcome);
         record_exit(&mut report, exit);
         report.gpu = gpu.fault;
-        let mut notes: Vec<String> = file_notes(evidence.said).collect();
+        let mut notes: Vec<String> = file_notes(evidence.said).chain(gpu.stood).collect();
         if let Some(collector) = self.crash.take() {
             notes.extend(collector.stops());
             if frames.is_none() {

@@ -6,6 +6,7 @@ pub(crate) mod bindless_split;
 mod buffer_pool;
 pub(crate) mod bound;
 pub(crate) mod last_binds;
+mod stood;
 mod fault;
 pub use fault::on_device_fault;
 pub(crate) mod marks;
@@ -343,6 +344,18 @@ pub(crate) fn report_failure(why: &'static str, device_lost: bool) {
         f(told);
     }
     tracing::error!(why = told, "d3d12x device failure");
+}
+
+/// [`report_failure`] for a thread that would end the process itself after a device loss: when another thread is
+/// already writing the report, this waits for it, so that thread can end the title.
+#[cold]
+pub(crate) fn report_loss(why: &'static str) {
+    let until = std::time::Instant::now() + LOSS_REPORT_PATIENCE;
+    report_failure(why, true);
+    if let Some(binds) = at_crash() {
+        tracing::error!(why, "device fault: {binds}");
+    }
+    std::thread::sleep(until.saturating_duration_since(std::time::Instant::now()));
 }
 
 /// The words a device loss carries when the kernel's RAM side for the card was full; the launcher looks for them.

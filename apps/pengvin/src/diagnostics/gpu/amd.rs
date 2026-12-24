@@ -1,5 +1,6 @@
+mod stood;
+
 use std::collections::HashSet;
-use std::path::Path;
 
 use pengvin_core::diagnostics::gpu::{
     Amd, Attribution, Client, Coredump, Hub, KERNEL_EVENTS, PageFault, Reset, ResetScope, Ring,
@@ -8,6 +9,8 @@ use pengvin_core::diagnostics::gpu::{
 
 use super::{after, attribution, number};
 use crate::run::record;
+
+pub(super) use stood::stood;
 
 struct Fault {
     hub: Hub,
@@ -280,12 +283,11 @@ fn detail(line: &str, decoded: &mut PageFault) -> bool {
     true
 }
 
-pub(super) fn coredump(path: &Path, title: Option<u32>) -> Option<Coredump> {
-    let bytes = std::fs::read(path).ok()?;
+pub(super) fn coredump(text: &str, title: Option<u32>) -> Coredump {
     let mut dump = Coredump::default();
     let mut vmid = None;
     let mut fault_hub = None;
-    for line in String::from_utf8_lossy(&bytes).lines() {
+    for line in text.lines() {
         if let Some(rest) = line.strip_prefix("vmid:") {
             vmid = number(rest);
         } else if let Some(rest) = line.strip_prefix("process_name:") {
@@ -312,5 +314,5 @@ pub(super) fn coredump(path: &Path, title: Option<u32>) -> Option<Coredump> {
             dump.vram_lost = true;
         }
     }
-    Some(dump)
+    dump
 }

@@ -175,6 +175,7 @@ fn assemble(
 pub struct Collected {
     pub fault: Option<GpuFault>,
     pub title_oom_killed: bool,
+    pub stood: Vec<String>,
 }
 
 pub fn collect(evidence: &Evidence<'_>) -> Collected {
@@ -199,9 +200,11 @@ pub fn collect(evidence: &Evidence<'_>) -> Collected {
         .as_deref()
         .map(|text| amd::scan(text, evidence.title_pid, &cards))
         .unwrap_or_default();
-    amd.amd.coredump = evidence
-        .dump
-        .and_then(|path| amd::coredump(path, evidence.title_pid));
+    let dump = evidence.dump.and_then(|path| std::fs::read(path).ok());
+    let dump = dump.as_deref().map(String::from_utf8_lossy);
+    amd.amd.coredump = dump
+        .as_deref()
+        .map(|text| amd::coredump(text, evidence.title_pid));
     let nvidia = nvidia::facts(&evidence.kernel.xids, evidence.title_pid);
     let memory = memory::facts(
         title.and_then(|title| title.memory),
@@ -213,6 +216,7 @@ pub fn collect(evidence: &Evidence<'_>) -> Collected {
         title.is_some() || device_lost || concerns_title(&amd.amd) || !nvidia.xids.is_empty();
     Collected {
         title_oom_killed: memory.title_oom_killed,
+        stood: dump.as_deref().map(amd::stood).unwrap_or_default(),
         fault: report.then(|| assemble(title, device_lost, amd, nvidia, memory)),
     }
 }

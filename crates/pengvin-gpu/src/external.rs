@@ -348,7 +348,7 @@ pub fn upscale(
         }
     };
     let output = image(&written, ffx, FFX_USAGE_UAV);
-    list::record_foreign(list.cast::<crate::object::Object>() as This, |cmd| {
+    list::record_foreign(list.cast::<crate::object::Object>() as This, *b"UPSC", provider as u32, |cmd| {
         let args = Upscale {
             cmd,
             color,

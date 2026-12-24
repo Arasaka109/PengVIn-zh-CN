@@ -299,7 +299,7 @@ fn ours(thread: &Seen, steps: &[Step]) -> Option<Asked> {
     let function = steps[at].frame.function.as_str();
     let futex = steps[0].registers.gpr[RDI];
     let (kind, word) = if function.contains("EnterCriticalSection") {
-        (Kind::Windows, futex.wrapping_sub(24))
+        (Kind::Windows, futex.saturating_sub(24))
     } else if function.contains("AcquireSRWLock") {
         (Kind::Slim, futex & !7)
     } else if function.contains("Mutex>::lock_contended") {
@@ -342,7 +342,7 @@ fn asked(modules: &Modules, thread: &Seen, steps: &[Step]) -> Option<Asked> {
                             title(at).is_some_and(|start| SECTION_TAKES.contains(&start))
                         })
                         .count();
-                    let word = word.wrapping_sub(8);
+                    let word = word.saturating_sub(8);
                     return Some(Asked {
                         kind: Kind::Section,
                         word,

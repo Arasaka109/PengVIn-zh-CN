@@ -497,6 +497,9 @@ fn dispatch(command: Command) -> Result<ExitCode> {
             if handoff.allocations {
                 pengvin_gpu::light::enable_allocations();
             }
+            if handoff.trail {
+                pengvin_gpu::vk::trail::want();
+            }
             if handoff.measurement && handoff.settings.run.performance_history {
                 pengvin_runtime::route::on_view(|mut view| {
                     view.at_us = pengvin_gpu::light::at_us();

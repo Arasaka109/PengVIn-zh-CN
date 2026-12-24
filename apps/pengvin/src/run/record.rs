@@ -439,6 +439,9 @@ impl GpuDumps {
     }
 
     fn failed(&mut self, path: &Path, error: std::io::Error, note: &impl Fn(&str)) {
+        if error.kind() == std::io::ErrorKind::PermissionDenied {
+            super::plan::offer_gpu_dumps();
+        }
         let message = format!("Could not save the GPU dump from {}: {error}", path.display());
         note(&message);
         self.errors.push(message);

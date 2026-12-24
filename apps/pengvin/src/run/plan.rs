@@ -225,6 +225,7 @@ pub enum Note {
     /// A connected pad whose effects this user may not send: the udev rule that hands it over,
     /// written where the fix command can install it from.
     Controller(Controller),
+    GpuDump(PathBuf),
 }
 
 pub struct Controller {
@@ -237,8 +238,12 @@ pub struct Controller {
 impl Controller {
     /// The command that installs the rule and applies it to pads already connected.
     pub fn command(&self) -> String {
-        fix_command(&self.rule, &pengvin_core::paths::home())
+        rule_command(&self.rule)
     }
+}
+
+pub fn rule_command(rule: &Path) -> String {
+    fix_command(rule, &pengvin_core::paths::home())
 }
 
 /// Characters a POSIX shell takes literally in a word.
@@ -294,12 +299,40 @@ fn controller_note() -> Option<Note> {
         .iter()
         .filter(|found| pad::access_problem(found).is_some())
         .find_map(|found| udev_rule(found.kind).map(|rule| (found, rule)))?;
+    let rule = saved_rule(file, text)?;
+    Some(Note::Controller(Controller { name: found.name.clone(), off, rule }))
+}
+
+fn saved_rule(file: &str, text: &str) -> Option<PathBuf> {
     let rule = pengvin_core::paths::data_home().join("udev").join(file);
     if std::fs::read_to_string(&rule).ok().as_deref() != Some(text) {
         std::fs::create_dir_all(rule.parent()?).ok()?;
         std::fs::write(&rule, text).ok()?;
     }
-    Some(Note::Controller(Controller { name: found.name.clone(), off, rule }))
+    Some(rule)
+}
+
+const GPU_DUMP_RULE: &str = "70-pengvin-gpu-dump.rules";
+
+pub fn offer_gpu_dumps() {
+    let user = unsafe { libc::getuid() };
+    let text = format!(
+        "SUBSYSTEM==\"devcoredump\", ACTION!=\"remove\", TEST==\"failing_device/drm\", RUN+=\"/bin/chown {user} %S%p/data\"\n"
+    );
+    if saved_rule(GPU_DUMP_RULE, &text).is_none() {
+        tracing::warn!("GPU dump: the udev rule could not be written");
+    }
+}
+
+fn gpu_dump_note() -> Option<Note> {
+    let rule = pengvin_core::paths::data_home().join("udev").join(GPU_DUMP_RULE);
+    let text = std::fs::read_to_string(&rule).ok()?;
+    let etc = crate::priority::host().join("etc");
+    if etc.join("NIXOS").exists() {
+        return None;
+    }
+    let installed = std::fs::read_to_string(etc.join("udev/rules.d").join(GPU_DUMP_RULE)).ok();
+    (installed.as_deref() != Some(text.as_str())).then_some(Note::GpuDump(rule))
 }
 
 impl Note {
@@ -349,6 +382,7 @@ impl Note {
             Self::Hud => "hud: display.hud is on but MangoHud is not installed: the title runs with no overlay",
             Self::Memory => "memory: no systemd user session available to set a separate limit",
             Self::Controller(_) => "controller: this user may not write the pad's hidraw node; install its udev rule",
+            Self::GpuDump(_) => "gpu dump: this user may not read what the kernel saves of a hung card; install its udev rule",
         }
     }
 }
@@ -634,6 +668,9 @@ impl Plan {
             && let Some(mode) = super::driver::cpu_page_tables()
         {
             notes.push(Note::page_tables(mode));
+        }
+        if driver.family == Family::Radv {
+            notes.extend(gpu_dump_note());
         }
         notes.extend(controller_note());
         Ok((game, notes))

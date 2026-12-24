@@ -17,6 +17,7 @@ mod driver;
 
 pub(super) const GFX10_1: u32 = 0x0a01;
 const GFX11_0: u32 = 0x0b00;
+const GFX11_5: u32 = 0x0b05;
 
 static GFX11_NATIVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
@@ -1432,7 +1433,7 @@ impl Host {
     }
 
     pub fn waits_by_label(&self) -> bool {
-        self.unified.is_some() && self.provider.wide_memory_waits_on_card
+        self.unified.is_some_and(|f| f.gfx_version != GFX11_5) && self.provider.wide_memory_waits_on_card
     }
 
     pub fn gfx11_0(&self) -> bool {

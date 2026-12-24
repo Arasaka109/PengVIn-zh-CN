@@ -309,6 +309,9 @@ fn explain(trace: &Trace, alive: u64, report: &mut Stability) -> Result<()> {
         });
         let killed = Exit::Signal(libc::SIGKILL);
         if record::outcome(killed, false, false, &facts, None) == run::Outcome::DeviceLost {
+            if !facts.out_of_memory {
+                run::hung::lost();
+            }
             report.outcome = Outcome::DeviceLost;
             return Ok(());
         }

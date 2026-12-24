@@ -310,6 +310,7 @@ impl Compute {
         );
         Ok(())
     }
+    #[allow(clippy::too_many_arguments)]
     pub fn record(
         &mut self,
         cmd: VkCommandBuffer,
@@ -317,6 +318,7 @@ impl Compute {
         ops: &mut [Op],
         tensors: Vec<Tensor>,
         count: usize,
+        pen: &Pen,
         mut emit: impl FnMut(),
     ) -> Result<(), String> {
         if !tensors.is_empty() {
@@ -326,7 +328,7 @@ impl Compute {
             self.init(cmd, tensors, ops)?;
         }
         if count == 1 {
-            self.encode(cmd, external, ops)?;
+            self.encode(cmd, external, ops, pen)?;
             emit();
             return Ok(());
         }
@@ -355,18 +357,18 @@ impl Compute {
             self.buffers.insert(flow::OUTPUT, buffer);
             self.retime = Some(pass);
         }
-        self.encode(cmd, external, shared)?;
+        self.encode(cmd, external, shared, pen)?;
         for k in 1..=count {
             if k > 1 {
-                self.encode(cmd, external, &[Op::Clear(motion.depth)])?;
+                self.encode(cmd, external, &[Op::Clear(motion.depth)], pen)?;
             }
             let t = k as f32 / (count + 1) as f32;
             let pass = self.retime.as_mut().unwrap();
             motion.position(frames, pass, t);
             if t != 0.5 {
-                self.encode(cmd, external, self.retime.as_slice())?;
+                self.encode(cmd, external, self.retime.as_slice(), pen)?;
             }
-            self.encode(cmd, external, frames)?;
+            self.encode(cmd, external, frames, pen)?;
             emit();
         }
         Ok(())
@@ -376,9 +378,11 @@ impl Compute {
         cmd: VkCommandBuffer,
         external: [VkImageView; 8],
         ops: &[Op],
+        pen: &Pen,
     ) -> Result<(), String> {
         let vk = &self.ctx.dev;
         for op in ops {
+            pen.rest(cmd);
             barrier(self.ctx, cmd, &[]);
             let (kernel, groups, views, push) = match op {
                 Op::Clear(i) => {
@@ -440,6 +444,7 @@ impl Compute {
                     }
                 }
             }
+            pen.own(cmd, *b"XeFG", program.id);
             unsafe {
                 p.pass.dispatch(cmd, &writes[..views.len()], &push[..program.push as usize / 4], groups);
             }

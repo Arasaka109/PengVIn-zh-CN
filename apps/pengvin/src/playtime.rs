@@ -34,6 +34,10 @@ pub fn read(profile: Option<&str>) -> Played {
     all(&file()).get(key(profile)).copied().unwrap_or_default()
 }
 
+pub fn total() -> u64 {
+    all(&file()).values().map(|played| played.seconds).sum()
+}
+
 fn add_to(path: &Path, profile: Option<&str>, seconds: u64, now: i64) {
     let mut all = all(path);
     let played = all.entry(key(profile).to_owned()).or_default();

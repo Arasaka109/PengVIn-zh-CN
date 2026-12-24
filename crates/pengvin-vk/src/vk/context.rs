@@ -792,6 +792,10 @@ impl VkContext {
         GLOBAL.get_or_init(Self::create).as_ref().map_err(Clone::clone)
     }
 
+    pub(super) fn opened() -> Option<&'static VkContext> {
+        GLOBAL.get()?.as_ref().ok()
+    }
+
     pub(super) fn is_global(&self) -> bool {
         matches!(GLOBAL.get(), Some(Ok(ctx)) if std::ptr::eq(ctx, self))
     }

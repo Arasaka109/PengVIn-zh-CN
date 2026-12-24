@@ -8018,6 +8018,14 @@ msgid "{problem}. Run this, then reconnect the controller."
 msgstr ""
 
 #: apps/pengvin/src/gui/view.rs
+msgid "GPU crash dump"
+msgstr ""
+
+#: apps/pengvin/src/gui/view.rs
+msgid "Blocked by the system. Run this to save the next one."
+msgstr ""
+
+#: apps/pengvin/src/gui/view.rs
 msgid "1 file missing."
 msgstr ""
 

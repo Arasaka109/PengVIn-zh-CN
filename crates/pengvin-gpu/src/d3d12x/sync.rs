@@ -61,18 +61,26 @@ impl RecentCloses {
         recent.push_back((closed, value));
     }
 
-    fn unconfirmed(&self, completed: Points) -> HashMap<u64, u16> {
-        const { assert!(LANES <= u16::BITS as usize) }
-        let mut mask = HashMap::new();
+    fn sent(&self, completed: Points) -> HashMap<u64, Sent> {
+        const { assert!(LANES < u16::BITS as usize) }
+        let mut found = HashMap::<u64, Sent>::new();
         for (lane, sent) in self.recent.iter().enumerate() {
             for &(closed, value) in sent {
+                let lanes = found.entry(closed).or_default();
+                lanes.on |= 1 << lane;
                 if value > completed[lane] {
-                    *mask.entry(closed).or_default() |= 1 << lane;
+                    lanes.unconfirmed |= 1 << lane;
                 }
             }
         }
-        mask
+        found
     }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct Sent {
+    pub(super) on: u16,
+    pub(super) unconfirmed: u16,
 }
 
 static LISTS: std::sync::LazyLock<[ListShard; LIST_SHARDS]> =
@@ -732,12 +740,24 @@ pub(crate) fn hold<T: Send + 'static>(cmd: VkCommandBuffer, thing: T) {
     attached(&mut list_shard(cmd), cmd).things.push(thing);
 }
 
-pub(super) fn unconfirmed_closes() -> HashMap<u64, u16> {
+pub(super) fn sent_closes() -> HashMap<u64, Sent> {
     let lanes = active_lanes();
     let Ok(recent) = RECENT.try_lock() else { return Default::default() };
-    recent.unconfirmed(std::array::from_fn(|i| {
+    recent.sent(std::array::from_fn(|i| {
         lanes.get(i).map_or(u64::MAX, |lane| lane.completed.load(Ordering::Acquire))
     }))
+}
+
+pub(super) fn unconfirmed_closes() -> HashMap<u64, u16> {
+    sent_closes()
+        .into_iter()
+        .filter(|(_, sent)| sent.unconfirmed != 0)
+        .map(|(closed, sent)| (closed, sent.unconfirmed))
+        .collect()
+}
+
+pub(super) fn generator_lane() -> usize {
+    backend::initialized().map_or(0, |vk| vk.lanes().clamp(1, LANES))
 }
 
 pub(crate) fn progress(execution: &mut pengvin_core::diagnostics::gpu::Execution) {
@@ -765,6 +785,11 @@ pub(crate) fn progress(execution: &mut pengvin_core::diagnostics::gpu::Execution
             submitted: clock.map_or_else(|| LAST[lane].load(Ordering::Acquire), |clock| clock.claimed.load(Ordering::Acquire)),
             completed: clock.map(|clock| clock.read(vk).unwrap_or_else(|_| clock.completed.load(Ordering::Acquire))),
         });
+    }
+    if let Some((submitted, completed)) = crate::vk::trail::generated()
+        && execution.lanes.len() < TOLD
+    {
+        execution.lanes.push(Lane { queue: Queue::Other, submitted, completed: Some(completed) });
     }
 }
 

@@ -46,6 +46,7 @@ mod smem_shadow;
 pub mod swapchain;
 pub mod tape;
 pub mod texture_heap;
+pub mod trail;
 
 #[cfg(test)]
 mod instructions;

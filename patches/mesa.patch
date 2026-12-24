@@ -16941,7 +16941,7 @@ new file mode 100644
 +{
 +   const struct radv_amdgpu_winsys *ws = ctx->ws;
 +   const unsigned ring = submit->queue_index;
-+   const bool same = submit->ordered, across = radv_pv_cut(RADV_PV_CUT_CARD_WAITS);
++   const bool same = submit->ordered, across = ws->info.gfx_level != GFX11_5 && radv_pv_cut(RADV_PV_CUT_CARD_WAITS);
 +   if (ws->info.gfx_level < GFX10 || (!same && !across) || (ip != AMD_IP_GFX && ip != AMD_IP_COMPUTE) ||
 +       submit->secure || !ctx->fence_map || ring >= MAX_RINGS_PER_TYPE)
 +      return false;
@@ -19337,10 +19337,40 @@ index 21dbcce..c91ec1d 100644
     if (geometry_type == VK_GEOMETRY_TYPE_TRIANGLES_KHR) {
        size = sizeof(struct vk_ir_triangle_node);
 diff --git a/src/vulkan/runtime/vk_frame_pacer.c b/src/vulkan/runtime/vk_frame_pacer.c
-index f116e85..49a4a47 100644
+index f116e85..dd70e9e 100644
 --- a/src/vulkan/runtime/vk_frame_pacer.c
 +++ b/src/vulkan/runtime/vk_frame_pacer.c
-@@ -115,10 +115,13 @@ evaluate_frame(struct vk_frame_pacer *frame_pacer, struct vk_frame_time_info *fr
+@@ -3,6 +3,8 @@
+  * SPDX-License-Identifier: MIT
+  */
+ #include "vk_frame_pacer.h"
++
++#include <math.h>
+ #include "util/hash_table.h"
+ #include "util/list.h"
+ #include "util/ringbuffer.h"
+@@ -16,6 +18,7 @@
+ #define MAX_FRAMES      8
+ #define MAX_SUBMISSIONS 256
+ #define MAX_QUERIES     (MAX_SUBMISSIONS * 2)
++#define MAX_MEASURED_NS (ONE_SECOND_IN_NS / 10)
+
+ struct query {
+    uint64_t submit_ts;
+@@ -80,8 +83,11 @@ vk_frame_pacer_calibrate(struct vk_frame_pacer *frame_pacer)
+          frame_pacer->calibration.base_device_ts +
+          (uint64_t)((double)elapsed / frame_pacer->calibration.timestamp_period);
+       int64_t error = device_ts - predicted_device_ts;
++      const bool stopped =
++         fabs((double)error * frame_pacer->calibration.timestamp_period) > MAX_MEASURED_NS;
+       frame_pacer->calibration.base_host_ts = host_ts;
+-      frame_pacer->calibration.base_device_ts = predicted_device_ts + error / 4;
++      frame_pacer->calibration.base_device_ts =
++         stopped ? device_ts : predicted_device_ts + error / 4;
+    }
+ }
+
+@@ -115,10 +121,13 @@ evaluate_frame(struct vk_frame_pacer *frame_pacer, struct vk_frame_time_info *fr
     uint64_t gpu_start_time = UINT64_MAX;
     uint64_t gpu_end_time = 0;
     int64_t min_delay = INT64_MAX;
@@ -19354,7 +19384,7 @@ index f116e85..49a4a47 100644
 
        /* As this function must be externally synchronized and is the only place where queries are
         * free'd, we don't need to lock the query ringbuffer here in order to read the first entry.
-@@ -139,6 +142,7 @@ evaluate_frame(struct vk_frame_pacer *frame_pacer, struct vk_frame_time_info *fr
+@@ -139,6 +148,7 @@ evaluate_frame(struct vk_frame_pacer *frame_pacer, struct vk_frame_time_info *fr
           cpu_start_time = MIN2(cpu_start_time, query_begin->submit_ts);
 
           for (unsigned i = 0; i < num_timestamps; i += 2) {
@@ -19362,7 +19392,7 @@ index f116e85..49a4a47 100644
              /* Calibrate GPU begin timestamp. */
              uint64_t begin_gpu_ts =
                 frame_pacer->calibration.base_host_ts +
-@@ -155,6 +159,8 @@ evaluate_frame(struct vk_frame_pacer *frame_pacer, struct vk_frame_time_info *fr
+@@ -155,6 +165,8 @@ evaluate_frame(struct vk_frame_pacer *frame_pacer, struct vk_frame_time_info *fr
 
              /* Take the maximum of all GPU end timestamps. */
              gpu_end_time = MAX2(gpu_end_time, query_end->gpu_ts);
@@ -19371,7 +19401,7 @@ index f116e85..49a4a47 100644
           }
 
           /* Reset Query Pool. */
-@@ -180,11 +186,15 @@ evaluate_frame(struct vk_frame_pacer *frame_pacer, struct vk_frame_time_info *fr
+@@ -180,17 +192,21 @@ evaluate_frame(struct vk_frame_pacer *frame_pacer, struct vk_frame_time_info *fr
           num_timestamps = queue_ctx->num_submits[frame_idx] * 2;
        }
        assert(queue_ctx->num_submits[frame_idx] == 0);
@@ -19388,7 +19418,15 @@ index f116e85..49a4a47 100644
                            (double)frame_pacer->calibration.timestamp_period;
        /* Cap the measured frame time at 10 FPS, in order to keep the application
         * usable if anything went wrong.
-@@ -250,38 +260,71 @@ vk_frame_pacer_evaluate(struct vk_frame_pacer *frame_pacer)
+        */
+-      frame->frame_time = MIN2(frame->frame_time, ONE_SECOND_IN_NS / 10);
+-      frame->min_delay = MAX2(0, min_delay);
++      frame->frame_time = MIN2(frame->frame_time, MAX_MEASURED_NS);
++      frame->min_delay = CLAMP(min_delay, 0, MAX_MEASURED_NS);
+    }
+
+    return true;
+@@ -250,38 +266,71 @@ vk_frame_pacer_evaluate(struct vk_frame_pacer *frame_pacer)
     }
  }
 
@@ -19474,7 +19512,7 @@ index f116e85..49a4a47 100644
     assert(query);
     query->submit_ts = now;
     timestamps[1] = query->cmdbuffer;
-@@ -533,8 +576,8 @@ vk_frame_pacer_disable(struct vk_frame_pacer *frame_pacer)
+@@ -533,8 +582,8 @@ vk_frame_pacer_disable(struct vk_frame_pacer *frame_pacer)
 
  /* Initialize per-queue context:
   *
@@ -19485,7 +19523,7 @@ index f116e85..49a4a47 100644
   */
  static VkResult
  init_queue_context(struct vk_device *device, queue_context *queue_ctx, unsigned family_idx)
-@@ -586,42 +629,12 @@ init_queue_context(struct vk_device *device, queue_context *queue_ctx, unsigned
+@@ -586,42 +635,12 @@ init_queue_context(struct vk_device *device, queue_context *queue_ctx, unsigned
                                                     &queue_ctx->semaphore);
     CHECK_RESULT(result, fail_semaphore);
 
@@ -35604,7 +35642,7 @@ diff --git a/src/amd/vulkan/radv_pv_label_impl.h b/src/amd/vulkan/radv_pv_label_
 new file mode 100644
 --- /dev/null
 +++ b/src/amd/vulkan/radv_pv_label_impl.h
-@@ -0,0 +1,35 @@
+@@ -0,0 +1,45 @@
 +/* SPDX-License-Identifier: MIT */
 +#ifndef RADV_PV_LABEL_IMPL_H
 +#define RADV_PV_LABEL_IMPL_H
@@ -35618,11 +35656,21 @@ new file mode 100644
 +   const struct radv_physical_device *pdev = radv_device_physical(device);
 +   struct radv_cmd_stream *cs = cmd_buffer->cs;
 +
-+   if (pdev->info.gfx_level < GFX10 || (info->stage & RADV_PV_RELEASED_STAGES) != RADV_PV_RELEASED_STAGES ||
++   if (pdev->info.gfx_level < GFX10 ||
 +       (cmd_buffer->qf != RADV_QUEUE_GENERAL && cmd_buffer->qf != RADV_QUEUE_COMPUTE))
 +      return false;
 +
 +   const uint64_t va = info->dstRange.address;
++   if (info->stage == VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT) {
++      radeon_check_space(device->ws, cs->b, 12);
++      radv_cs_emit_write_event_eop(cs, pdev->info.gfx_level, V_028A90_BOTTOM_OF_PIPE_TS, 0, EOP_DST_SEL_MEM,
++                                   EOP_INT_SEL_SEND_DATA_AFTER_WR_CONFIRM, EOP_DATA_SEL_VALUE_32BIT, va,
++                                   info->marker, cmd_buffer->eop_bug_va);
++      return true;
++   }
++   if ((info->stage & RADV_PV_RELEASED_STAGES) != RADV_PV_RELEASED_STAGES)
++      return false;
++
 +   const bool wide = info->dstRange.size >= 8;
 +   assert(!(va & (wide ? 7 : 3)));
 +

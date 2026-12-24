@@ -42,6 +42,7 @@ impl CommandList {
     pub(super) fn sum_tables(&mut self, vk: &backend::VkBackend, cmd: VkCommandBuffer) -> bool {
         let any = !self.table_jobs.0.is_empty();
         for (at, n) in self.table_jobs.0.drain(..) {
+            self.pen.own(cmd, *b"KRNL", kernels::Kernel::TableRows as u32);
             commands::run_kernel(vk, cmd, kernels::Kernel::TableRows, &to_gpu_va(at).to_le_bytes(), InternalSite::TabledRecords, n);
         }
         any

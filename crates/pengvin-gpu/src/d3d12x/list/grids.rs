@@ -6,6 +6,7 @@ use crate::vk::ffi::{VK_PIPELINE_BIND_POINT_COMPUTE, VK_SHADER_STAGE_COMPUTE_BIT
 pub(super) struct Grid {
     shader: VkShaderEXT,
     id: BoundId,
+    program: u32,
     root: [u32; 64],
     groups: [u32; 3],
     layout: DispatchRows,
@@ -24,6 +25,7 @@ impl CommandList {
         }
         let shader = held.bound.shaders()[0];
         let id = held.bound.id();
+        let program = held.bound.programs()[0];
         self.compute_resolved.activate(self.compute.resolved);
         self.flush_materials();
         self.end_rendering();
@@ -45,7 +47,7 @@ impl CommandList {
             let mut data = [0; 64];
             data[..common].copy_from_slice(&root[..common]);
             data[count + 1..count + 3].copy_from_slice(&[ny, nz]);
-            Grid { shader, id, root: data, groups: [0, y, z], layout, rows: 0 }
+            Grid { shader, id, program, root: data, groups: [0, y, z], layout, rows: 0 }
         });
         if grid.rows != 0 {
             grid.root[layout.starts().start + grid.rows - 1] = !grid.groups[0];
@@ -64,7 +66,11 @@ impl CommandList {
     pub(super) fn flush_grid(&mut self) {
         let Some(grid) = self.grid.take() else { return };
         let vk = backend::get().unwrap();
-        if self.compute.bound != Some(grid.id) {
+        let bound = self.compute.bound == Some(grid.id);
+        if self.pen.marks() && (!bound || self.pen.unsaid(false)) {
+            self.step(false, [grid.program, 0, 0, 0]);
+        }
+        if !bound {
             vk.cmd_bind_shaders(self.cmd, &[VK_SHADER_STAGE_COMPUTE_BIT], &[grid.shader]);
             if self.compute.bound.is_none() {
                 vk.descriptors.bind(self.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, vk.pipeline_layout);

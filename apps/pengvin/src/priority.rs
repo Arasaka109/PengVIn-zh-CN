@@ -29,7 +29,7 @@ fn bundled() -> Option<PathBuf> {
     std::env::current_exe().ok()?.canonicalize().ok().map(|exe| exe.with_file_name(PROGRAM)).filter(|program| program.is_file())
 }
 
-fn host() -> PathBuf {
+pub fn host() -> PathBuf {
     if tool::in_container() && Path::new("/run/host/usr").is_dir() { "/run/host".into() } else { "/".into() }
 }
 
