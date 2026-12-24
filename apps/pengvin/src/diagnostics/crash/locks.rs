@@ -675,7 +675,7 @@ fn polls(host: &Host, modules: &Modules, traces: &[Trace], found: &mut Found) {
                         "waits for the card to reach {target}: it is at {}, and {} was sent to it",
                         polled.value, polled.submitted
                     );
-                    if let Some(unsent) = host.unsent(target) {
+                    if let Some(unsent) = host.unsent(&polled) {
                         text.push_str("; ");
                         text.push_str(&unsent);
                     }

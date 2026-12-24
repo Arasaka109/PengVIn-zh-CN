@@ -1474,7 +1474,7 @@ fn tell_unsent(stuck: &mut Option<((u64, u64), Instant)>) {
     match stuck {
         Some((same, since)) if *same == wanted => {
             if since.elapsed() >= TELL_UNSENT_AFTER {
-                pengvin_linux::crash::external::unsent(wanted.1, &unsent(wanted));
+                pengvin_linux::crash::external::unsent(wanted.0, wanted.1, &unsent(wanted));
             }
         }
         _ => *stuck = Some((wanted, Instant::now())),

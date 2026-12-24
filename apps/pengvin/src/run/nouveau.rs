@@ -461,7 +461,8 @@ fn prepare(to: Driver, module: Option<&Path>) -> Result<Prepared, String> {
         .stderr(Stdio::null())
         .status()
         .is_ok_and(|status| status.success());
-    let script = script("", &back, to, module.as_deref(), display_manager, KEEP_SECONDS);
+    // systemd fills in `${...}` in a service's command itself, unless each dollar sign is doubled.
+    let script = script("", &back, to, module.as_deref(), display_manager, KEEP_SECONDS).replace('$', "$$");
     Ok(Prepared { script, had, display_manager })
 }
 
