@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use crate::takes::{Take, offer};
 
 static IDLE: AtomicU64 = AtomicU64::new(0);
-const WAITING: [u32; 16] = [33, 35, 36, 37, 40, 41, 45, 46, 47, 50, 51, 52, 65, 66, 67, 68];
+const WAITING: [u32; 15] = [33, 35, 36, 37, 40, 41, 46, 47, 50, 51, 52, 65, 66, 67, 68];
 const READY: u128 = {
     let mut ready = u128::MAX;
     let mut at = 0;

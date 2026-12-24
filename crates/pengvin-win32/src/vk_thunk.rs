@@ -38,6 +38,21 @@ pub struct SwapchainHooks {
 
 pub static SWAPCHAIN_HOOKS: OnceLock<SwapchainHooks> = OnceLock::new();
 
+pub struct MemoryHooks {
+    pub allocated: fn(usize, u64, u64),
+    pub freeing: fn(usize, u64),
+}
+
+pub static MEMORY_HOOKS: OnceLock<MemoryHooks> = OnceLock::new();
+
+#[repr(C)]
+struct VkMemoryAllocateInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    allocation_size: u64,
+    memory_type_index: u32,
+}
+
 fn native_vk() -> Option<&'static NativeVulkan> {
     NATIVE_VK
         .get_or_init(|| {
@@ -215,6 +230,8 @@ macro_rules! def_vk_thunks {
                 "vkGetPhysicalDeviceMemoryProperties2KHR" => Some(memory_props2_khr as *const ()),
                 // The DLLs reserve descriptors by the million; the pool is made smaller (`capped_pool`).
                 "vkCreateDescriptorPool" => Some(capped_pool as *const ()),
+                "vkAllocateMemory" => Some(told_allocate as *const ()),
+                "vkFreeMemory" => Some(told_free as *const ()),
                 _ => None,
             };
             if let Some(f) = override_fn {
@@ -222,6 +239,21 @@ macro_rules! def_vk_thunks {
                 return thunk.map(|_| unsafe { std::mem::transmute::<*const (), PfnWin64Void>(f) });
             }
             thunk
+        }
+
+        unsafe extern "win64" fn told_allocate(device: usize, info: *const c_void, alloc: Allocator, out: *mut u64) -> i32 {
+            let result = unsafe { wrappers::vkAllocateMemory(device, info, alloc, out) };
+            if result == 0 && let Some(h) = MEMORY_HOOKS.get() {
+                unsafe { (h.allocated)(device, *out, (*info.cast::<VkMemoryAllocateInfo>()).allocation_size) };
+            }
+            result
+        }
+
+        unsafe extern "win64" fn told_free(device: usize, memory: u64, alloc: Allocator) {
+            if let Some(h) = MEMORY_HOOKS.get() {
+                (h.freeing)(device, memory);
+            }
+            unsafe { wrappers::vkFreeMemory(device, memory, alloc) };
         }
 
         unsafe extern "win64" fn create_swapchain(device: usize, info: *const c_void, alloc: Allocator, out: *mut u64) -> i32 {

@@ -435,11 +435,11 @@ fn report_diagnostics(
             }
         }
         let looked = textures_looked && ring_looked;
-        if looked && owners.is_empty() && gone.is_empty() {
+        if looked && owners.is_empty() && gone.is_empty() && blocks.is_empty() {
             tracing::error!(
                 address = format_args!("{reported:#x}"),
                 %range,
-                "device fault: no image of ours overlaps the possible fault range now, and none of the last 65,536 image ranges let go does"
+                "device fault: no memory of ours overlaps the possible fault range now, and none given back recently did"
             );
         }
     }

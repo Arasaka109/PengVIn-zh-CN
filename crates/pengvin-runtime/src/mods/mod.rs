@@ -2305,7 +2305,9 @@ fn library_copy(path: &Path) -> std::io::Result<Option<tempfile::NamedTempFile>>
         return Err(io::Error::from(ErrorKind::InvalidInput));
     }
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let mut copy = match tempfile::Builder::new().prefix(".pengvin-mod-").tempfile_in(parent) {
+    let id = path.file_stem().and_then(|id| id.to_str()).filter(|id| id.len() <= 200);
+    let prefix = id.map_or_else(|| ".pengvin-mod-".to_owned(), |id| format!(".pengvin-mod-{id}-"));
+    let mut copy = match tempfile::Builder::new().prefix(&prefix).tempfile_in(parent) {
         Ok(copy) => copy,
         Err(e) if matches!(e.kind(), ErrorKind::ReadOnlyFilesystem | ErrorKind::PermissionDenied) => {
             return Ok(None);

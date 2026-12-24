@@ -1928,6 +1928,7 @@ pub(super) fn screenshots(
             consent: Consent {
                 performance: true,
                 stability: true,
+                mods: false,
                 dumps: false,
             },
             invite: true,

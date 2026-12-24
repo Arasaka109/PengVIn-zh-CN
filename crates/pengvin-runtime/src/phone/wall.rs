@@ -6,6 +6,7 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
 use super::lock;
 use super::places::View;
+use super::state::Home;
 use super::title::{Fault, Title};
 use super::{Icon, SCREEN, backgrounds, picture};
 
@@ -72,8 +73,8 @@ pub(super) fn prepare() {
 }
 
 /// The key of the title's own background, whether it shows or not; on the script thread.
-pub(super) fn title_key(home: u64) -> Option<u64> {
-    let now = Title::background(home)?;
+pub(super) fn title_key(t: Title, home: Home) -> Option<u64> {
+    let now = t.background(home)?;
     if picture::is_ours(now) {
         wall().kept
     } else {
@@ -87,9 +88,9 @@ pub(super) fn changed() -> bool {
 }
 
 /// Puts the choice, or the title's own again, behind the grid of `home`.
-pub(super) fn show(t: Title, home: u64) -> Result<(), Fault> {
+pub(super) fn show(t: Title, home: Home) -> Result<(), Fault> {
     CHANGED.store(false, Ordering::Release);
-    let Some(now) = Title::background(home) else {
+    let Some(now) = t.background(home) else {
         return Ok(());
     };
     if !picture::is_ours(now) {

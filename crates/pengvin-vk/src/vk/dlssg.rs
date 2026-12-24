@@ -2153,6 +2153,11 @@ impl Pacer {
         r
     }
 
+    fn snapshot(&self) -> (u64, bool) {
+        let state = lock(&self.state);
+        (state.stats.presents, !state.queue.is_empty())
+    }
+
     fn wait_for_present(&self, seen: u64, timeout: Duration) {
         let state = lock(&self.state);
         if state.stats.presents == seen {
@@ -2467,8 +2472,8 @@ impl Generator {
         self.pacer.reserve(acquirable, frames.min(self.frames))
     }
 
-    pub(crate) fn presents_count(&self) -> u64 {
-        lock(&self.pacer.state).stats.presents
+    pub(crate) fn pacing_snapshot(&self) -> (u64, bool) {
+        self.pacer.snapshot()
     }
 
     pub(crate) fn wait_for_present(&self, seen: u64, timeout: Duration) {

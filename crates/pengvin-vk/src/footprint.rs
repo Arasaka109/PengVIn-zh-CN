@@ -9,8 +9,11 @@ use std::panic::Location;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{LazyLock, Mutex, OnceLock};
 
+use pengvin_core::diagnostics::gpu::Owner;
+
 use crate::d3d12x::accounts::mb;
 use crate::vk::ffi::*;
+use crate::vk::memory::{forget_held, note_held};
 
 pub(crate) const ON: bool = cfg!(feature = "diagnostics");
 
@@ -33,11 +36,47 @@ pub enum Site {
     Anchor,
 }
 
+impl Site {
+    fn owner(self) -> Owner {
+        match self {
+            Self::TextureHeap => Owner::Texture,
+            Self::ImageBlock | Self::SharedHeap | Self::ComposeGrid | Self::FrameGeneration | Self::Capture => Owner::ImageMemory,
+            Self::ArenaChunk | Self::UmPool | Self::PagerSlab => Owner::TitleMemory,
+            Self::Untagged | Self::BindlessPool | Self::FeedCopies | Self::Buffer | Self::DescriptorHeap | Self::Anchor => Owner::Heap,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct Tag {
+pub(crate) struct Tag {
     site: Site,
     file: &'static str,
     line: u32,
+}
+
+impl Tag {
+    const fn of(site: Site) -> Self {
+        Self { site, file: "", line: 0 }
+    }
+
+    #[track_caller]
+    pub(crate) fn buffer() -> Self {
+        let at = Location::caller();
+        Self { site: Site::Buffer, file: at.file(), line: at.line() }
+    }
+
+    pub(crate) fn owner(&self) -> Owner {
+        self.site.owner()
+    }
+}
+
+impl std::fmt::Display for Tag {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.site {
+            Site::Buffer => write!(f, "buffer from {}:{}", self.file.rsplit('/').next().unwrap_or_default(), self.line),
+            site => write!(f, "{site:?} memory"),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -70,28 +109,42 @@ impl Ledger {
     }
 }
 
+struct Real {
+    allocate: PFN_vkAllocateMemory,
+    free: PFN_vkFreeMemory,
+    address: Option<PFN_vkGetDeviceMemoryOpaqueCaptureAddress>,
+}
+
+impl Real {
+    fn address_of(&self, device: VkDevice, memory: VkDeviceMemory) -> Option<u64> {
+        let of = self.address.filter(|_| memory != VK_NULL_HANDLE)?;
+        let info = VkDeviceMemoryOpaqueCaptureAddressInfo {
+            sType: VK_STRUCTURE_TYPE_DEVICE_MEMORY_OPAQUE_CAPTURE_ADDRESS_INFO,
+            pNext: std::ptr::null(),
+            memory,
+        };
+        let at = unsafe { of(device, &info) };
+        (at >= crate::um::SPACE.1 as u64).then_some(at)
+    }
+}
+
 static LEDGER: LazyLock<Mutex<Ledger>> = LazyLock::new(Default::default);
-static REAL: OnceLock<(PFN_vkAllocateMemory, PFN_vkFreeMemory)> = OnceLock::new();
+static REAL: OnceLock<Real> = OnceLock::new();
 static DEVICE_LOCAL_TYPES: AtomicU32 = AtomicU32::new(0);
 
 thread_local! {
-    static NEXT: Cell<Tag> = const { Cell::new(Tag { site: Site::Untagged, file: "", line: 0 }) };
+    static NEXT: Cell<Tag> = const { Cell::new(Tag::of(Site::Untagged)) };
 }
 
 /// Names what the next `vkAllocateMemory` on this thread is for.
 pub fn site(site: Site) {
-    if ON {
-        NEXT.set(Tag { site, file: "", line: 0 });
-    }
+    NEXT.set(Tag::of(site));
 }
 
 /// Like [`site`] for a buffer, told apart by the line that asked for it.
 #[track_caller]
 pub fn buffer() {
-    if ON {
-        let at = Location::caller();
-        NEXT.set(Tag { site: Site::Buffer, file: at.file(), line: at.line() });
-    }
+    NEXT.set(Tag::buffer());
 }
 
 pub(crate) fn memory_types(props: &VkPhysicalDeviceMemoryProperties) {
@@ -103,30 +156,55 @@ pub(crate) fn memory_types(props: &VkPhysicalDeviceMemoryProperties) {
 }
 
 /// Puts the ledger between the title's layers and the driver's `vkAllocateMemory` and `vkFreeMemory`.
-pub(crate) fn intercept(dev: &mut VkDeviceFns) {
-    if ON && REAL.set((dev.allocate_memory, dev.free_memory)).is_ok() {
+pub(crate) fn intercept(dev: &mut VkDeviceFns, address: Option<PFN_vkGetDeviceMemoryOpaqueCaptureAddress>) {
+    let real = Real { allocate: dev.allocate_memory, free: dev.free_memory, address };
+    if (ON || address.is_some()) && REAL.set(real).is_ok() {
         dev.allocate_memory = allocate;
         dev.free_memory = free;
+        pengvin_win32::vk_thunk::MEMORY_HOOKS.get_or_init(|| pengvin_win32::vk_thunk::MemoryHooks {
+            allocated: dll_allocated,
+            freeing: dll_freeing,
+        });
+    }
+}
+
+fn dll_allocated(device: usize, memory: u64, bytes: u64) {
+    if let Some(at) = REAL.get().and_then(|real| real.address_of(device, memory)) {
+        note_held(at, bytes, Tag::of(Site::FrameGeneration));
+    }
+}
+
+fn dll_freeing(device: usize, memory: u64) {
+    if let Some(at) = REAL.get().and_then(|real| real.address_of(device, memory)) {
+        forget_held(at);
     }
 }
 
 unsafe extern "system" fn allocate(device: VkDevice, info: *const VkMemoryAllocateInfo, host: *const c_void, out: *mut VkDeviceMemory) -> VkResult {
-    let Some(&(real, _)) = REAL.get() else { return VK_ERROR_INITIALIZATION_FAILED };
-    let res = unsafe { real(device, info, host, out) };
-    let tag = NEXT.replace(Tag { site: Site::Untagged, file: "", line: 0 });
+    let Some(real) = REAL.get() else { return VK_ERROR_INITIALIZATION_FAILED };
+    let res = unsafe { (real.allocate)(device, info, host, out) };
+    let tag = NEXT.replace(Tag::of(Site::Untagged));
     if res == VK_SUCCESS {
-        let info = unsafe { &*info };
-        if info.memoryTypeIndex < 32 && DEVICE_LOCAL_TYPES.load(Ordering::Relaxed) >> info.memoryTypeIndex & 1 != 0 {
-            LEDGER.lock().unwrap_or_else(|e| e.into_inner()).took(tag, unsafe { *out }, info.allocationSize);
+        let (info, memory) = unsafe { (&*info, *out) };
+        if let Some(at) = real.address_of(device, memory) {
+            note_held(at, info.allocationSize, tag);
+        }
+        if ON && info.memoryTypeIndex < 32 && DEVICE_LOCAL_TYPES.load(Ordering::Relaxed) >> info.memoryTypeIndex & 1 != 0 {
+            LEDGER.lock().unwrap_or_else(|e| e.into_inner()).took(tag, memory, info.allocationSize);
         }
     }
     res
 }
 
 unsafe extern "system" fn free(device: VkDevice, memory: VkDeviceMemory, host: *const c_void) {
-    let Some(&(_, real)) = REAL.get() else { return };
-    LEDGER.lock().unwrap_or_else(|e| e.into_inner()).gave(memory);
-    unsafe { real(device, memory, host) };
+    let Some(real) = REAL.get() else { return };
+    if let Some(at) = real.address_of(device, memory) {
+        forget_held(at);
+    }
+    if ON {
+        LEDGER.lock().unwrap_or_else(|e| e.into_inner()).gave(memory);
+    }
+    unsafe { (real.free)(device, memory, host) };
 }
 
 /// What the driver says each heap holds before anything of ours is allocated.

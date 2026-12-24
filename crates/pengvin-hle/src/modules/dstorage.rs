@@ -483,12 +483,24 @@ const COST: [u64; 3] = [100, 10, 1];
 const STAGING: u64 = 32 << 20;
 
 const WHILE_DRAWING: usize = 2;
-const PATIENCE: Duration = Duration::from_millis(300);
-const PATIENCE_STEP: Duration = Duration::from_millis(500);
+const ON_FOOT: Patience = Patience { first: Duration::from_millis(300), step: Duration::from_millis(500) };
+const DRIVING: Patience = Patience { first: Duration::from_millis(80), step: Duration::from_millis(40) };
 const HELD_RECHECK: Duration = Duration::from_millis(4);
 
-fn late(waited: Duration) -> usize {
-    waited.checked_sub(PATIENCE).map_or(0, |over| 1 + (over.as_millis() / PATIENCE_STEP.as_millis()) as usize)
+struct Patience {
+    first: Duration,
+    step: Duration,
+}
+
+impl Patience {
+    fn at(moving: f32) -> Self {
+        let between = |foot: Duration, driving: Duration| foot - (foot - driving).mul_f32(moving);
+        Self { first: between(ON_FOOT.first, DRIVING.first), step: between(ON_FOOT.step, DRIVING.step) }
+    }
+
+    fn late(&self, waited: Duration) -> usize {
+        waited.checked_sub(self.first).map_or(0, |over| 1 + (over.as_millis() / self.step.as_millis()) as usize)
+    }
 }
 
 fn drawing() -> bool {
@@ -608,6 +620,7 @@ enum DecodeLimit {
     PerLane(usize),
     Shared(usize),
     Ramping,
+    Moving,
 }
 
 impl DecodeLimit {
@@ -620,7 +633,7 @@ impl DecodeLimit {
         match topology.cores_in(&placement.all()) {
             cores @ ..6 => Self::PerLane(cores.div_ceil(2).clamp(2, WORKERS)),
             6 => Self::Ramping,
-            _ => Self::Shared(WHILE_DRAWING),
+            _ => Self::Moving,
         }
     }
 
@@ -628,15 +641,18 @@ impl DecodeLimit {
         !matches!(self, Self::PerLane(_))
     }
 
-    fn full(self, lane: &mut Lane, inflating: usize, frame: u64, waited: Duration) -> bool {
+    fn full(self, lane: &mut Lane, inflating: usize, frame: u64, late: usize, moving: f32) -> bool {
         match self {
             Self::PerLane(n) => {
                 lane.running.len() - lane.parked >= n && *lane.limited_frame.get_or_insert(frame) == frame
             }
-            Self::Shared(n) => inflating >= n + late(waited),
+            Self::Shared(n) => inflating >= n,
+            Self::Moving => {
+                inflating >= WHILE_DRAWING + late + ((WORKERS - WHILE_DRAWING) as f32 * moving) as usize
+            }
             Self::Ramping => {
                 if blocks::decoded_active() {
-                    return inflating >= WHILE_DRAWING + late(waited);
+                    return inflating >= WHILE_DRAWING + late;
                 }
                 let Some(extra) = inflating.checked_sub(4) else {
                     return false;
@@ -918,6 +934,8 @@ impl Lanes {
         let waited_on = across && self.lanes.values().any(|l| l.waiting);
         let inflating = self.inflating;
         let drawing = (self.drawing)();
+        let moving = pengvin_game::mips::moving();
+        let patience = Patience::at(moving);
         let now = Instant::now();
         self.held = false;
         let ((_, _, class, _, _, id), span) = self
@@ -934,11 +952,11 @@ impl Lanes {
                     return None;
                 }
                 let packed = read.request.options & (ZLIB | BCPACK) != 0;
-                let waited = now.saturating_duration_since(read.asked);
+                let late = patience.late(now.saturating_duration_since(read.asked));
                 if drawing
                     && packed
                     && !l.waiting
-                    && inflating >= WHILE_DRAWING + late(waited)
+                    && inflating >= WHILE_DRAWING + late
                 {
                     pengvin_probe::tally!("streaming: a request waits while the title draws", 1);
                     self.held = true;
@@ -948,7 +966,7 @@ impl Lanes {
                     && !l.waiting
                     && !waited_on
                     && packed
-                    && limit.full(l, inflating, frame, waited)
+                    && limit.full(l, inflating, frame, late, moving)
                 {
                     self.deferred = Some(frame);
                     return None;

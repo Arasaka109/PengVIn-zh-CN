@@ -46,7 +46,7 @@ use open::{Apps, News, Source};
 use pengvin_mod::input as keys;
 use places::{Place, Setup, View};
 use state::{
-    EDIT_ID, EXIT, Event, FOCUS, Loan, Made, Phone, Pill, Reaction, SELECT, Take, is_window,
+    EDIT_ID, EXIT, Event, FOCUS, Home, Loan, Made, Phone, Pill, Reaction, SELECT, Take, is_window,
 };
 use title::{Fault, Title};
 
@@ -432,7 +432,7 @@ pub struct Doing {
 }
 
 pub fn doing() -> Doing {
-    let at = with(|p| (p.home() != 0, p.selected().zip(p.slot())));
+    let at = with(|p| (p.home().at != 0, p.selected().zip(p.slot())));
     let (home, selected) = at.unwrap_or_default();
     let over = Some(OVER.load(Ordering::Acquire)).filter(|&id| id != 0);
     let open = open_now().or(over);
@@ -572,14 +572,17 @@ pub fn mouse(buttons: u8, wheel: i32) -> (u8, i32) {
     )
 }
 
-/// The home, while the title has it.
-fn home() -> Option<u64> {
-    with(|p| p.home()).filter(|&home| home != 0)
+/// The home where it is now, while the title has it; on a thread of its scripts.
+fn home() -> Option<Home> {
+    let last = with(|p| p.home()).filter(|home| home.at != 0)?;
+    let found = title()?.find(last).map_err(|why| faulted(Err(why)));
+    let at = found.ok().flatten()?;
+    with(|p| p.moved(at))
 }
 
 /// The key of the title's own picture behind the home screen; on the script thread.
 fn title_background() -> Option<u64> {
-    home().and_then(wall::title_key)
+    wall::title_key(title()?, home()?)
 }
 
 /// The app or window that is open.
@@ -808,7 +811,7 @@ fn watch() {
     use crate::mods::native_watch::watch_builtin as w;
     let watched = [
         w(REGISTER, None, Some(registered)),
-        w(UNREGISTER, None, Some(unregistered)),
+        w(UNREGISTER, Some(unregisters), Some(unregistered)),
         w(CLEARED, None, Some(cleared)),
         w(FIELD_CHANGED, None, Some(field_changed)),
         w(TEXT_CREATED, Some(before), Some(text_created)),
@@ -866,7 +869,7 @@ fn picture_of(
 
 /// Makes the grid of `home` show what the player wants there. In one built anew the focus goes to the
 /// place `land`, else to the tile that has it, or the one now in its place.
-fn arrange(t: Title, home: u64, land: Option<usize>) -> Result<(), Fault> {
+fn arrange(t: Title, home: Home, land: Option<usize>) -> Result<(), Fault> {
     CHANGED.store(false, Ordering::Release);
     let wanted = desk().wanted();
     let Some(Wanted { mut board, tiles }) = wanted else {
@@ -919,8 +922,8 @@ fn arrange(t: Title, home: u64, land: Option<usize>) -> Result<(), Fault> {
 }
 
 /// The script filled the grid of `home`: PengVIn's tiles go on it.
-fn filled(t: Title, home: u64) -> Result<(), Fault> {
-    let Some(mut board) = Title::board(home) else {
+fn filled(t: Title, home: Home) -> Result<(), Fault> {
+    let Some(mut board) = t.board(home) else {
         tracing::warn!("phone: the grid is not as known; no apps on it");
         return Ok(());
     };
@@ -937,11 +940,11 @@ fn filled(t: Title, home: u64) -> Result<(), Fault> {
 
 /// The marks of the title's apps in folders, which the script changes past a fill: a folder shows
 /// theirs.
-fn read_marks(home: u64) {
+fn read_marks(t: Title, home: Home) {
     let inside = desk().inside();
     let mut changed = false;
     for (slot, id, was) in inside {
-        if let Some(dot) = Title::dot(home, slot, id).filter(|&dot| dot != was) {
+        if let Some(dot) = t.dot(home, slot, id).filter(|&dot| dot != was) {
             desk().set_dot(slot, dot);
             changed = true;
         }
@@ -1005,13 +1008,20 @@ unsafe extern "C" fn registered(_: usize, _: u64, a: *const u64, argc: u32, _: *
     let Some([name, object]) = (unsafe { args::<2>(a, argc) }) else {
         return;
     };
-    if name as u32 == CALL_SCREEN {
+    let call = name as u32 == CALL_SCREEN;
+    if call {
         close(Why::Call);
         deliver();
     }
-    let Some(home) = Title::home_of(name as u32, object) else {
+    let Some(at) = Title::home_of(name as u32, object) else {
+        with(|p| p.put_up(call));
         return;
     };
+    let number = match title().map_or(Ok(0), Title::home_number) {
+        Ok(number) => number,
+        Err(why) => return faulted(Err(why)),
+    };
+    let home = Home { at, number };
     if with(|p| p.registered(home)) == Some(true) {
         away();
         deliver();
@@ -1019,6 +1029,13 @@ unsafe extern "C" fn registered(_: usize, _: u64, a: *const u64, argc: u32, _: *
     if let Some(t) = title() {
         faulted(wall::show(t, home));
     }
+}
+
+/// The script is about to let go of an object: the last time the home can be found, whose place
+/// [`unregistered`] goes by.
+unsafe extern "C" fn unregisters(_: usize, _: u64, _: *const u64, _: u32, _: *mut u64) -> bool {
+    home();
+    false
 }
 
 unsafe extern "C" fn unregistered(_: usize, _: u64, a: *const u64, argc: u32, _: *const u64) {
@@ -1033,11 +1050,13 @@ unsafe extern "C" fn unregistered(_: usize, _: u64, a: *const u64, argc: u32, _:
 
 unsafe extern "C" fn cleared(_: usize, _: u64, a: *const u64, argc: u32, _: *const u64) {
     // SAFETY: as in `before`.
-    let (Some([field]), Some(t)) = (unsafe { args::<1>(a, argc) }, title()) else {
+    let (Some([field]), Some(t), Some(home)) = (unsafe { args::<1>(a, argc) }, title(), home())
+    else {
         return;
     };
-    let cleared = with(|p| p.cleared(field).map(|f| (p.home(), f))).flatten();
-    let Some((home, focus)) = cleared else { return };
+    let Some(focus) = with(|p| p.cleared(field)).flatten() else {
+        return;
+    };
     desk().set_grid(None);
     if let Some(focus) = focus {
         faulted(t.restore(home, focus));
@@ -1046,19 +1065,18 @@ unsafe extern "C" fn cleared(_: usize, _: u64, a: *const u64, argc: u32, _: *con
 
 unsafe extern "C" fn field_changed(_: usize, _: u64, a: *const u64, argc: u32, _: *const u64) {
     // SAFETY: as in `before`.
-    let (Some([field]), Some(t)) = (unsafe { args::<1>(a, argc) }, title()) else {
+    let (Some([field]), Some(t), Some(home)) = (unsafe { args::<1>(a, argc) }, title(), home())
+    else {
         return;
     };
-    if let Some(home) = home().filter(|&home| field == home + title::BACKGROUND) {
+    if field == home.at + title::BACKGROUND {
         return faulted(wall::show(t, home));
     }
-    let Some(home) = with(|p| p.focus().map(|_| p.home())).flatten() else {
+    let which = with(|p| p.focus().and_then(|_| Title::pill_field(home.at, field)));
+    let Some(which) = which.flatten() else {
         return;
     };
-    let Some(which) = Title::pill_field(home, field) else {
-        return;
-    };
-    let Some(value) = Title::pill_value(home, which) else {
+    let Some(value) = t.pill_value(home, which) else {
         return;
     };
     if let Some(Some(shown)) = with(|p| p.script_wrote(which, value)) {
@@ -1077,7 +1095,7 @@ unsafe extern "C" fn text_created(_: usize, _: u64, a: *const u64, _: u32, _: *c
     if with(|p| p.filled()) == Some(true) {
         faulted(filled(t, home));
     } else {
-        read_marks(home);
+        read_marks(t, home);
     }
 }
 
@@ -1113,9 +1131,13 @@ fn event_read(record: u64, results: u64) {
     let (Some(t), Some(home)) = (title(), home()) else {
         return;
     };
-    let inputs = title::read::<u8>(home + title::INPUTS) == Some(1);
+    let inputs = title::read::<u8>(home.at + title::INPUTS) == Some(1);
     match title::read::<u64>(results) {
-        Some(0) => return faulted(queue_empty(t, home, inputs, (record, results))),
+        Some(0) => {
+            // What is over the home has the player's input.
+            let inputs = inputs && with(|p| p.covered()) == Some(false);
+            return faulted(queue_empty(t, home, inputs, (record, results)));
+        }
         Some(1) => {}
         _ => return,
     }
@@ -1128,14 +1150,16 @@ fn event_read(record: u64, results: u64) {
         index: word(4),
         param: word(8),
     };
-    // An app over the home keeps the player's input from it: this is the home's again.
+    let open = open_now().is_some();
+    let read = with(|p| (p.event(record, event, inputs, open), p.covered()));
+    let Some((r, false)) = read else {
+        // It is of the app that is over the home.
+        return;
+    };
+    // An app that draws itself keeps the player's input from the home: this is the home's again.
     if event.kind == FOCUS || event.param == EXIT {
         uncover();
     }
-    let open = open_now().is_some();
-    let Some(r) = with(|p| p.event(record, event, inputs, open)) else {
-        return;
-    };
     if event.kind == FOCUS {
         records()[0] = raw;
     } else if event.kind == SELECT && r.launched.is_some() {
@@ -1159,7 +1183,7 @@ fn records() -> MutexGuard<'static, [Record; 2]> {
 
 /// The script read all events: what PengVIn does each frame of the home, and may give it an event
 /// in the queue's place at `cells`, the record and the result.
-fn queue_empty(t: Title, home: u64, inputs: bool, cells: (u64, u64)) -> Result<(), Fault> {
+fn queue_empty(t: Title, home: Home, inputs: bool, cells: (u64, u64)) -> Result<(), Fault> {
     if let Some(pill) = with(|p| p.queue_empty()).flatten() {
         t.show(home, pill)?;
     }
@@ -1202,7 +1226,7 @@ fn queue_empty(t: Title, home: u64, inputs: bool, cells: (u64, u64)) -> Result<(
     } else if free {
         let asked = open_apps(Apps::asked);
         if asked & SECOND != 0 {
-            edit(home);
+            edit(t, home);
         } else if let Some(slot) = slot.filter(|_| asked & past != 0) {
             let land = desk().scroll(asked & past, slot);
             if land.is_some() {
@@ -1215,7 +1239,7 @@ fn queue_empty(t: Title, home: u64, inputs: bool, cells: (u64, u64)) -> Result<(
 
 /// The tile the player selected on `home`: PengVIn's that has the focus, else the title's that the
 /// home names. The first focus comes before the home takes input, so events do not always tell.
-fn selected(home: u64) -> Option<Tile> {
+fn selected(t: Title, home: Home) -> Option<Tile> {
     let (ours, last, lands) = with(|p| (p.focus().map(|f| f.app), p.selected(), p.lands()))?;
     if lands {
         return desk().tile(last?);
@@ -1223,7 +1247,7 @@ fn selected(home: u64) -> Option<Tile> {
     if let Some(id) = ours {
         return desk().tile(id);
     }
-    let label = Title::pill(home).map_or(0, Pill::label);
+    let label = t.pill(home).map_or(0, Pill::label);
     let name = text_of(label);
     let desk = desk();
     let named = desk.named(label, name.as_deref(), last);
@@ -1241,8 +1265,8 @@ fn selected(home: u64) -> Option<Tile> {
 }
 
 /// Opens the window that changes the home screen, on the selected tile.
-fn edit(home: u64) {
-    let on = match selected(home) {
+fn edit(t: Title, home: Home) {
+    let on = match selected(t, home) {
         Some(Tile::Folder(number)) => On::Folder(number),
         Some(app) => desk()
             .entry(app)
@@ -1264,11 +1288,11 @@ fn launch(id: u32, on: On) {
 
 /// Gives the script what `made` says: a step of one of the title's apps opening from a folder, or
 /// the focus the title did not tell of.
-fn lend(t: Title, home: u64, made: Made, (record, results): (u64, u64)) -> Result<(), Fault> {
+fn lend(t: Title, home: Home, made: Made, (record, results): (u64, u64)) -> Result<(), Fault> {
     let raw = match made {
         Made::Focus(Loan { tile, app, slot }, restore) => {
             // Read again, the tile has the app's id already.
-            let changed = Title::change_id(home, slot, tile, app);
+            let changed = t.change_id(home, slot, tile, app);
             if let Some(focus) = restore {
                 t.restore(home, focus)?;
                 if !changed {
@@ -1287,7 +1311,7 @@ fn lend(t: Title, home: u64, made: Made, (record, results): (u64, u64)) -> Resul
         Made::Lost(focus) => return t.restore(home, focus),
         Made::Launch => records()[1],
         Made::Over { loan, take, opened } => {
-            Title::change_id(home, loan.slot, loan.app, loan.tile);
+            t.change_id(home, loan.slot, loan.app, loan.tile);
             if !opened {
                 tracing::warn!(
                     app = format_args!("{:#x}", loan.app),
@@ -1307,8 +1331,8 @@ fn lend(t: Title, home: u64, made: Made, (record, results): (u64, u64)) -> Resul
 }
 
 /// Shows the name of the tile of PengVIn's that took the focus; false when the pill is not there.
-fn focus(t: Title, home: u64, take: Take) -> Result<bool, Fault> {
-    let Some(kept) = Title::pill(home) else {
+fn focus(t: Title, home: Home, take: Take) -> Result<bool, Fault> {
+    let Some(kept) = t.pill(home) else {
         return Ok(false);
     };
     let Some(focus) = with(|p| p.focused(take, kept)) else {
@@ -1318,10 +1342,10 @@ fn focus(t: Title, home: u64, take: Take) -> Result<bool, Fault> {
     Ok(true)
 }
 
-fn react(t: Title, home: u64, record: u64, r: Reaction) -> Result<(), Fault> {
+fn react(t: Title, home: Home, record: u64, r: Reaction) -> Result<(), Fault> {
     let mut consume = r.consume;
     if let Some(loan) = r.settle {
-        Title::change_id(home, loan.slot, loan.app, loan.tile);
+        t.change_id(home, loan.slot, loan.app, loan.tile);
     }
     if let Some(focus) = r.restore {
         t.restore(home, focus)?;

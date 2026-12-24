@@ -761,6 +761,7 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
         pengvin_game::entity_components::install(base, size);
         pengvin_game::entity_lookup::install(base, size);
         pengvin_game::leg_ik_bound::install(base, size);
+        pengvin_game::secmo_colliders::install(base, size);
         pengvin_game::console_preset::apply(base, size, graphics.preset.key());
     }
     let sun = plan.graphics.sun;

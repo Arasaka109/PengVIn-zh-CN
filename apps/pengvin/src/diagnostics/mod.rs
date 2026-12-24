@@ -44,6 +44,7 @@ pub const EXTENSIONS: &[&str] = &[
 pub struct Consent {
     pub performance: bool,
     pub stability: bool,
+    pub mods: bool,
     pub dumps: bool,
 }
 
@@ -286,6 +287,10 @@ fn manifest() -> &'static Manifest {
                         .into_iter()
                         .flat_map(|o| o.keys())
                     {
+                        let permission = match (name, key.as_str()) {
+                            ("Mod", _) | ("Stability", "mods") => "mods",
+                            _ => permission,
+                        };
                         fields.insert((permission.into(), format!("{name}.{key}")));
                     }
                 }

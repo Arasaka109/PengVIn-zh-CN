@@ -172,6 +172,10 @@ impl Layer {
     pub fn files(&self) -> usize {
         self.entries.values().filter(|e| !e.folder).count()
     }
+
+    pub fn archives(&self) -> bool {
+        self.entries.iter().any(|(path, e)| !e.folder && path.ends_with(".rpf"))
+    }
 }
 
 /// Whether `path` is a folder; refused unless it is that or a plain file.

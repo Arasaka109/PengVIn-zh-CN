@@ -127,8 +127,15 @@ fn gpu_reset(amd: &mut Amd, succeeded: Option<bool>) {
     }
 }
 
-pub(super) fn scan(text: &str, title: Option<u32>, cards: &[String]) -> Amd {
+#[derive(Default)]
+pub(super) struct Scan {
+    pub amd: Amd,
+    pub refused_last: bool,
+}
+
+pub(super) fn scan(text: &str, title: Option<u32>, cards: &[String]) -> Scan {
     let mut amd = Amd::default();
+    let mut refused_last = false;
     let mut pages = HashSet::new();
     let mut fault: Option<Fault> = None;
     let mut subject = Subject::None;
@@ -187,6 +194,7 @@ pub(super) fn scan(text: &str, title: Option<u32>, cards: &[String]) -> Amd {
             && !name.contains(' ')
         {
             let soft_recovered = tail.contains("soft recovered");
+            refused_last &= soft_recovered;
             let pending = after(tail, "emitted seq=")
                 .and_then(number)
                 .zip(after(tail, "signaled seq=").and_then(number))
@@ -226,6 +234,7 @@ pub(super) fn scan(text: &str, title: Option<u32>, cards: &[String]) -> Amd {
                 ring_reset(&mut amd, ring(name), succeeded);
             }
         } else if line.contains("GPU reset begin") {
+            refused_last = false;
             gpu_reset(&mut amd, None);
         } else if line.contains("GPU reset(") && line.contains("succeeded") {
             gpu_reset(&mut amd, Some(true));
@@ -243,11 +252,12 @@ pub(super) fn scan(text: &str, title: Option<u32>, cards: &[String]) -> Amd {
             amd.vram_lost = true;
         } else if line.contains("Not enough memory for command submission") {
             amd.submissions_refused = amd.submissions_refused.saturating_add(1);
+            refused_last = true;
         }
     }
     settle(&mut amd, &mut pages, fault);
     amd.pages = pages.len().min(u32::MAX as usize) as u32;
-    amd
+    Scan { amd, refused_last }
 }
 
 fn detail(line: &str, decoded: &mut PageFault) -> bool {

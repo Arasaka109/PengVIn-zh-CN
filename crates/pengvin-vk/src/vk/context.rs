@@ -236,7 +236,7 @@ impl std::ops::Deref for Buffer<'_> {
 
 impl Drop for Buffer<'_> {
     fn drop(&mut self) {
-        super::memory::forget_buffer(self.device_address);
+        super::memory::forget_held(self.device_address);
         let ctx = self.ctx;
         unsafe {
             if !self.mapped.is_null() {
@@ -1715,7 +1715,10 @@ impl VkContext {
             }
             VkError::Loader(why)
         })?;
-        crate::footprint::intercept(&mut dev);
+        let memory_address = (driver_id == VK_DRIVER_ID_MESA_RADV)
+            .then(|| unsafe { load_device_fn(inst.get_device_proc_addr, device, c"vkGetDeviceMemoryOpaqueCaptureAddress") })
+            .flatten();
+        crate::footprint::intercept(&mut dev, memory_address);
         let pending_device = Pending(device, dev.destroy_device);
         let mut um_caps = UmCaps::read(unified_memory_facts(inst.get_device_proc_addr, device))?;
         crate::footprint::device_created(&inst, physical_device, &memory_properties, exts.memory_budget);
@@ -2517,7 +2520,7 @@ impl VkContext {
                 buffer,
             };
             alloc.info.device_address = unsafe { (self.dev.get_buffer_device_address)(self.device, &bda_info) };
-            super::memory::note_buffer(alloc.device_address, size);
+            super::memory::note_held(alloc.device_address, size, crate::footprint::Tag::buffer());
         }
         Ok(alloc)
     }

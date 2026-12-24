@@ -71,6 +71,9 @@ fn show(c: &ModContext, path: &str, source: &str) -> Result<(u64, usize), String
     let source = own_source(Path::new(&c.mod_dir), Path::new(&c.data_dir), source)?;
     let layer = Layer::read(Path::new(&c.title_dir), path, &source)?;
     let files = layer.files();
+    if layer.archives() {
+        pengvin_linux::crash::external::mod_archive();
+    }
     let mut shown = Err("the mod has ended".into());
     c.calls.register(HookKind::Overlay, || {
         shown = file_overlay::add(layer, &c.identity.id);

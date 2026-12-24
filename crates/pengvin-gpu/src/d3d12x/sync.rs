@@ -1999,7 +1999,7 @@ struct RecordedPrologue {
     inits: Vec<ImageInit>,
     used: crate::d3d12x::textures::RetileHold,
     compacts: Vec<crate::d3d12x::textures::CompactDone>,
-    commits: Option<crate::d3d12x::bindless_split::RingLease>,
+    commits: Option<crate::d3d12x::bindless_split::Commits>,
     /// The NV05 pager's staged title writes copied into its card memory (`pager_vram`).
     vram: Option<crate::pager_vram::Upload>,
     streamed: Option<crate::d3d12x::host_textures::send::Recorded<'static>>,

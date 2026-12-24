@@ -105,6 +105,15 @@ pub struct Stability {
     pub outcome: Outcome,
     pub crash: Option<crash::Crash>,
     pub gpu: Option<gpu::GpuFault>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mods: Vec<Mod>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Mod {
+    pub name: String,
+    pub version: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

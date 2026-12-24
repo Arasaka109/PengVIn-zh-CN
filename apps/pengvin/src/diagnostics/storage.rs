@@ -65,7 +65,17 @@ impl Preferences {
     }
 
     pub fn changed(&self) -> bool {
-        self.consent != self.effective()
+        let effective = self.effective();
+        self.consent != effective || effective.stability && self.unasked("mods")
+    }
+
+    fn unasked(&self, permission: &str) -> bool {
+        self.manifest.as_ref().is_some_and(|accepted| {
+            manifest()
+                .fields
+                .difference(&accepted.fields)
+                .any(|(kind, _)| kind == permission)
+        })
     }
 
     pub fn effective(&self) -> Consent {
@@ -84,6 +94,7 @@ impl Preferences {
             match kind.as_str() {
                 "performance" => valid.performance = false,
                 "stability" => valid.stability = false,
+                "mods" => valid.mods = false,
                 "dumps" => valid.dumps = false,
                 _ => (),
             }
@@ -174,6 +185,7 @@ pub(super) fn configure(choice: Option<(Consent, u64)>) -> Result<()> {
     let mut db = open()?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let mut p = prefs(&tx)?;
+    let named = p.effective().mods;
     p.dismissed = true;
     if let Some((consent, epoch)) = choice {
         p.reviewed(epoch)?;
@@ -184,8 +196,9 @@ pub(super) fn configure(choice: Option<(Consent, u64)>) -> Result<()> {
     p.manifest = Some(manifest().clone());
     p.accepted = CHANNEL.to_owned();
     p.save(&tx)?;
+    let unnamed = named && !p.effective().mods;
     for kind in ["performance", "stability"] {
-        if !p.allows(kind) {
+        if !p.allows(kind) || unnamed && kind == "stability" {
             tx.execute("DELETE FROM reports WHERE kind=?1 AND attempted=0 AND status IN ('recording','queued','failed')", [kind])?;
             tx.execute(
                 "UPDATE reports SET status='unconfirmed',failure='' WHERE kind=?1 AND status IN ('queued','failed')",

@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use pengvin_core::diagnostics::crash::{self as safe, Crash, Kind};
 use pengvin_core::diagnostics::{
-    Envelope, Environment, Outcome, Payload, PerformanceReport, SCHEMA, Stability, StartupStep, gpu::Title,
+    Envelope, Environment, Mod, Outcome, Payload, PerformanceReport, SCHEMA, Stability, StartupStep, gpu::Title,
     perf::Performance,
 };
 use serde::{Deserialize, Serialize};
@@ -59,6 +59,7 @@ struct Logs {
     stability: Option<String>,
     environment: Arc<Mutex<Environment>>,
     pending: Arc<Mutex<Vec<marker::Mark>>>,
+    mods: Vec<Mod>,
     started: Instant,
     elapsed: Option<Duration>,
     shaders_ms: Option<u32>,
@@ -88,6 +89,7 @@ fn stability(outcome: Outcome) -> Stability {
         outcome,
         crash: None,
         gpu: None,
+        mods: Vec::new(),
     }
 }
 
@@ -174,6 +176,7 @@ impl Logs {
         if let Some(id) = &self.stability {
             report.duration_secs = self.elapsed.unwrap_or_else(|| self.started.elapsed()).as_secs() as u32;
             report.shaders_ms = self.shaders_ms;
+            report.mods.clone_from(&self.mods);
             self.record(id, Payload::Stability(report), complete);
         }
     }
@@ -330,14 +333,19 @@ impl Recorder {
         } else {
             Environment::default()
         };
+        let mods: Vec<Mod> = if consent.stability && consent.mods {
+            let enabled = environment::mods(&session.plan.settings);
+            enabled.iter().map(environment::shared).collect()
+        } else {
+            Vec::new()
+        };
         let stability = if consent.stability {
+            let mut report = stability(Outcome::Incomplete);
+            report.mods.clone_from(&mods);
             storage::begin(
                 &prefs,
                 "stability",
-                &envelope(
-                    env.clone(),
-                    Payload::Stability(stability(Outcome::Incomplete)),
-                ),
+                &envelope(env.clone(), Payload::Stability(report)),
             )
             .ok()
         } else {
@@ -348,6 +356,7 @@ impl Recorder {
             stability,
             environment: Arc::new(Mutex::new(env)),
             pending: Arc::default(),
+            mods,
             started,
             elapsed: None,
             shaders_ms: None,
@@ -397,6 +406,11 @@ impl Recorder {
                     paths.apex_nr().join(apex::DLL),
                 ],
                 mods: plan.settings.title.mods.as_ref().map(|m| m.to_path_buf()),
+                mod_names: (current.mods && self.consent.mods).then(|| {
+                    let enabled = environment::mods(&plan.settings);
+                    let named = enabled.iter().map(|found| (found.id.clone(), environment::shared(found).name));
+                    named.collect()
+                }),
                 dumps: dumps.then(|| home().join("evidence")),
                 fast_simulation: plan.settings.title.fast_simulation,
             };

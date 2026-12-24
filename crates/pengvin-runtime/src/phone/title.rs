@@ -7,7 +7,7 @@ use super::grid::{
     Board, Cell, ITEM_DOT, ITEM_ICON, ITEM_ID, ITEM_LABEL, ITEM_SHOWN, ITEM_SIZE, Slot,
 };
 use super::landing;
-use super::state::{Focus, GRID_FIELD, Pill, SPARE_ID};
+use super::state::{Focus, GRID_FIELD, Home, Pill, SPARE_ID};
 use super::{COLUMNS, ROWS};
 
 /// Code of the title's: what it is, where, and the bytes there.
@@ -39,7 +39,7 @@ pub(super) const UNLOCK: usize = 0x4D9_DAB0;
 /// The scripts' UI lock.
 const LOCK_OBJECT: usize = 0xAAD_44E0;
 
-pub(super) const FUNCTIONS: [Code; 7] = [
+pub(super) const FUNCTIONS: [Code; 8] = [
     (
         "new",
         NEW,
@@ -94,6 +94,13 @@ pub(super) const FUNCTIONS: [Code; 7] = [
             0x48, 0x8B, 0x01, 0xFF, 0x49, 0x10, 0x75, 0x2A, 0x49, 0xB8, 0, 0, 0, 0, 0xFF, 0xFF,
         ],
     ),
+    (
+        "object of a number",
+        NUMBERED,
+        &[
+            0x56, 0x48, 0x83, 0xEC, 0x30, 0x85, 0xC9, 0x0F, 0x84, 0x8D, 0, 0, 0, 0x89, 0xCE,
+        ],
+    ),
 ];
 
 /// The title's check for a text: it takes the texts' lock and looks in any table.
@@ -144,6 +151,21 @@ const WRAPPER_ITEM: u64 = 0x8;
 const WRAPPER_WORD: u64 = 0x10;
 /// An item's fields start past its class.
 const ITEM_FIELDS: u64 = 0x8;
+
+/// The objects the scripts registered: in how many groups, and past that where the first is.
+pub(super) const REGISTRY: usize = 0x9E2_4948;
+const FIRST_GROUP: u64 = 0x8;
+const MOST_GROUPS: u32 = 64;
+/// A group has a byte for each of its places, negative for a free one, and then the places.
+const GROUP: u64 = 0x190;
+const GROUP_PLACES: u32 = 16;
+/// A place: the name, and past that what the title keeps of the object.
+const PLACE: u64 = 0x18;
+const PLACE_KEPT: u64 = 0x8;
+/// The collector's number for the object.
+const KEPT_NUMBER: u64 = 0x4C0;
+/// Finds the object of such a number.
+pub(super) const NUMBERED: usize = 0x154_0FD0;
 
 /// Why the title's phone cannot take PengVIn's apps any more.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -259,10 +281,13 @@ impl Title {
         Some(text).filter(|text| !text.is_empty())
     }
 
-    /// The notify of `field` under the scripts' UI lock, as the title's own natives call it.
-    fn notify_field(self, field: u64) -> Result<(), Fault> {
+    /// The notify of the home's `field` under the scripts' UI lock, as the title's own natives call it.
+    fn notify_field(self, home: Home, field: u64) -> Result<(), Fault> {
+        let Some(at) = self.at(home) else {
+            return Ok(());
+        };
         self.lock()?;
-        let notified = self.call(NOTIFY_FIELD, [field, 0, 0], "a notify faulted");
+        let notified = self.call(NOTIFY_FIELD, [at + field, 0, 0], "a notify faulted");
         self.unlock()?;
         notified.map(drop)
     }
@@ -276,8 +301,50 @@ impl Title {
         (read::<u32>(class + CLASS_TYPE)? == HOME_CLASS).then_some(object + 8)
     }
 
-    fn grid(home: u64) -> Option<Grid> {
-        let list = read::<u64>(home + GRID_FIELD).filter(|&l| l != 0)?;
+    /// The collector's number for the home the scripts registered, 0 when it is not found.
+    pub(super) fn home_number(self) -> Result<u32, Fault> {
+        self.lock()?;
+        let number = self.number();
+        self.unlock()?;
+        if number.is_none() {
+            tracing::warn!("phone: the home has no number; it is lost once the title moves it");
+        }
+        Ok(number.unwrap_or(0))
+    }
+
+    /// That number as the registry has it, under the scripts' UI lock.
+    fn number(self) -> Option<u32> {
+        let registry = (self.base + REGISTRY) as u64;
+        let groups = read::<u32>(registry)?.min(MOST_GROUPS);
+        let first = read::<u64>(registry + FIRST_GROUP)?;
+        let kept = (0..groups * GROUP_PLACES).find_map(|i| {
+            let (group, at) = (i / GROUP_PLACES, u64::from(i % GROUP_PLACES));
+            let group = first + u64::from(group) * GROUP;
+            let place = group + u64::from(GROUP_PLACES) + at * PLACE;
+            let taken = read::<i8>(group + at)? >= 0 && read::<u32>(place)? == HOME_NAME;
+            let kept = taken.then(|| read::<u64>(place + PLACE_KEPT)).flatten();
+            kept.filter(|&kept| kept != 0)
+        })?;
+        read(kept + KEPT_NUMBER)
+    }
+
+    /// Where `home` is now, if the title still has it.
+    pub(super) fn find(self, home: Home) -> Result<Option<u64>, Fault> {
+        let object = match home.number {
+            0 => home.at.wrapping_sub(8),
+            number => self.call(NUMBERED, [number.into(), 0, 0], "finding the home faulted")?,
+        };
+        Ok(Self::home_of(HOME_NAME, object))
+    }
+
+    /// The same, anew for each use: any call of the title's may have moved the home. A fault is left
+    /// for [`super::home`] to tell of.
+    fn at(self, home: Home) -> Option<u64> {
+        self.find(home).ok().flatten()
+    }
+
+    fn grid(self, home: Home) -> Option<Grid> {
+        let list = read::<u64>(self.at(home)? + GRID_FIELD).filter(|&l| l != 0)?;
         let storage = read::<u64>(list + LIST_STORAGE).filter(|&s| s != 0)?;
         let grid = Grid {
             list,
@@ -326,8 +393,8 @@ impl Title {
     }
 
     /// The grid of `home` as the script filled it.
-    pub(super) fn board(home: u64) -> Option<Board> {
-        let grid = Self::grid(home).filter(|g| g.count != 0)?;
+    pub(super) fn board(self, home: Home) -> Option<Board> {
+        let grid = self.grid(home).filter(|g| g.count != 0)?;
         let cells = (0..grid.count).map(|slot| Self::cell(Self::tile(&grid, slot)?));
         Some(Board::new(cells.collect::<Option<_>>()?))
     }
@@ -346,7 +413,7 @@ impl Title {
     /// script's fill, the one time PengVIn may allocate.
     pub(super) fn make_spares(
         self,
-        home: u64,
+        home: Home,
         board: &mut Board,
     ) -> Result<Result<(), Refused>, Fault> {
         let Some(spare) = board.template().map(|c| c.made(SPARE_ID, 0, None, false)) else {
@@ -356,10 +423,10 @@ impl Title {
         let faded = board.title.iter().filter(|cell| !cell.enabled()).count();
         let wanted = ROWS * COLUMNS + faded;
         let mut done = Ok(());
-        if Self::grid(home).is_some_and(|g| (g.room as usize) < wanted) {
+        if self.grid(home).is_some_and(|g| (g.room as usize) < wanted) {
             done = self.grow(home, board, wanted as u32)?;
         }
-        let room = Self::grid(home).map_or(0, |g| g.room as usize).min(wanted);
+        let room = self.grid(home).map_or(0, |g| g.room as usize).min(wanted);
         while board.slots.len() < room {
             let mut made = self.make_spare(home, board, spare)?;
             if made == Err(MOVED) {
@@ -378,8 +445,8 @@ impl Title {
 
     /// Gives the grid of `home`, which is as `board` has it, a storage with room for `room` tiles or
     /// more, as the title does when a list is full.
-    fn grow(self, home: u64, board: &Board, room: u32) -> Result<Result<(), Refused>, Fault> {
-        let grid = || Self::grid(home).filter(|g| g.count as usize == board.shown);
+    fn grow(self, home: Home, board: &Board, room: u32) -> Result<Result<(), Refused>, Fault> {
+        let grid = || self.grid(home).filter(|g| g.count as usize == board.shown);
         let known = self.has(NEW_ARRAY, &NEW_ARRAY_BYTES);
         let Some(was) = grid().filter(|_| known) else {
             return Ok(Err("larger storage"));
@@ -440,13 +507,16 @@ impl Title {
 
     fn make_spare(
         self,
-        home: u64,
+        home: Home,
         board: &Board,
         cell: Cell,
     ) -> Result<Result<(), Refused>, Fault> {
         let slot = board.slots.len() as u32;
         // Every address is read again after an allocation.
-        let grid = || Self::grid(home).filter(|g| g.count as usize == board.shown && slot < g.room);
+        let grid = || {
+            self.grid(home)
+                .filter(|g| g.count as usize == board.shown && slot < g.room)
+        };
         let classes = |grid: &Grid| {
             let (wrapper, item) = Self::tile(grid, 0)?;
             Some((read::<u64>(wrapper)?, read::<u64>(item - ITEM_FIELDS)?))
@@ -503,7 +573,7 @@ impl Title {
     /// view was built anew: the focus is then to go to the tile at `land`.
     pub(super) fn arrange(
         self,
-        home: u64,
+        home: Home,
         board: &mut Board,
         wanted: &[(u32, Option<Cell>)],
         land: usize,
@@ -528,14 +598,14 @@ impl Title {
     /// Shows the tiles there are past those the grid shows, up to `count` in all.
     fn append(
         self,
-        home: u64,
+        home: Home,
         board: &mut Board,
         count: usize,
     ) -> Result<Result<(), Refused>, Fault> {
         for slot in board.shown..count {
             let id = board.slots[slot].cell.id();
-            // The notifies allocate.
-            let grid = Self::grid(home).filter(|g| g.count as usize == slot);
+            // The notifies may allocate.
+            let grid = self.grid(home).filter(|g| g.count as usize == slot);
             let there = grid.filter(|g| Self::id_at(g, slot as u32) == Some(id));
             if !there.is_some_and(|g| Self::count(&g, slot as u32 + 1)) {
                 return Ok(Err("tile check"));
@@ -548,7 +618,7 @@ impl Title {
 
     fn arrange_locked(
         self,
-        home: u64,
+        home: Home,
         board: &mut Board,
         wanted: &[(u32, Option<Cell>)],
         land: usize,
@@ -557,7 +627,7 @@ impl Title {
         let Some(order) = board.plan(&ids) else {
             return Ok(Err("too few tiles"));
         };
-        let Some(grid) = Self::grid(home) else {
+        let Some(grid) = self.grid(home) else {
             return Ok(Err("grid read"));
         };
         if !Self::is(&grid, board) {
@@ -580,7 +650,7 @@ impl Title {
         let count = made.take_while(|s| s.cell.id() != SPARE_ID).count();
         if anew {
             landing::want(land.min(count.saturating_sub(1)), count);
-            let Some(grid) = Self::grid(home).filter(|g| Self::count(g, 0)) else {
+            let Some(grid) = self.grid(home).filter(|g| Self::count(g, 0)) else {
                 return Ok(Err("count"));
             };
             debug_assert_eq!(grid.count as usize, shown);
@@ -594,7 +664,7 @@ impl Title {
     /// Makes the objects of the grid, which are in order, show `wanted`.
     fn dress_all(
         self,
-        home: u64,
+        home: Home,
         board: &mut Board,
         wanted: &[(u32, Option<Cell>)],
     ) -> Result<Result<(), Refused>, Fault> {
@@ -618,7 +688,7 @@ impl Title {
     /// Puts the object now at `order[i]` of the storage at `i`, for each `i`.
     fn reorder(
         self,
-        home: u64,
+        home: Home,
         board: &mut Board,
         order: &[usize],
     ) -> Result<Result<(), Refused>, Fault> {
@@ -630,7 +700,7 @@ impl Title {
             if from == to {
                 continue;
             }
-            let pair = Self::grid(home).and_then(|g| {
+            let pair = self.grid(home).and_then(|g| {
                 let element = |slot: usize| Self::element(&g, slot as u32);
                 Some((g, element(from)?, element(to)?))
             });
@@ -646,8 +716,8 @@ impl Title {
     }
 
     /// Makes the tile at `slot`, which shows `old`, show `new`; false when it cannot be written.
-    fn dress(self, home: u64, slot: u32, old: Cell, new: Cell) -> Result<bool, Fault> {
-        let tile = || Self::grid(home).and_then(|g| Self::tile(&g, slot));
+    fn dress(self, home: Home, slot: u32, old: Cell, new: Cell) -> Result<bool, Fault> {
+        let tile = || self.grid(home).and_then(|g| Self::tile(&g, slot));
         let Some((_, item)) = tile() else {
             return Ok(false);
         };
@@ -675,15 +745,18 @@ impl Title {
             && write(grid.list + LIST_CHANGES, grid.changes.wrapping_add(1))
     }
 
-    fn notify(self, notify: usize, home: u64) -> Result<(), Fault> {
-        self.call(notify, [home + GRID_FIELD, 0, 0], "a notify faulted")
+    fn notify(self, notify: usize, home: Home) -> Result<(), Fault> {
+        let Some(at) = self.at(home) else {
+            return Ok(());
+        };
+        self.call(notify, [at + GRID_FIELD, 0, 0], "a notify faulted")
             .map(drop)
     }
 
     /// Changes the id of the tile at `slot` on the grid of `home` from `from` to `to`, unseen by its
     /// view; false when it is another.
-    pub(super) fn change_id(home: u64, slot: u32, from: u32, to: u32) -> bool {
-        let grid = Self::grid(home).filter(|g| slot < g.count);
+    pub(super) fn change_id(self, home: Home, slot: u32, from: u32, to: u32) -> bool {
+        let grid = self.grid(home).filter(|g| slot < g.count);
         let Some((_, item)) = grid.and_then(|g| Self::tile(&g, slot)) else {
             return false;
         };
@@ -691,63 +764,64 @@ impl Title {
     }
 
     /// Whether the title marks the tile at `slot` of the storage, when that is tile `id`.
-    pub(super) fn dot(home: u64, slot: usize, id: u32) -> Option<bool> {
-        let grid = Self::grid(home)?;
+    pub(super) fn dot(self, home: Home, slot: usize, id: u32) -> Option<bool> {
+        let grid = self.grid(home)?;
         let cell = Self::cell(Self::tile(&grid, slot as u32)?)?;
         (cell.id() == id).then(|| cell.dot())
     }
 
     /// Puts picture `key` behind the home's grid.
-    pub(super) fn set_background(self, home: u64, key: u64) -> Result<(), Fault> {
-        if write(home + BACKGROUND, key) {
-            self.notify_field(home + BACKGROUND)?;
+    pub(super) fn set_background(self, home: Home, key: u64) -> Result<(), Fault> {
+        if self.at(home).is_some_and(|at| write(at + BACKGROUND, key)) {
+            self.notify_field(home, BACKGROUND)?;
         }
         Ok(())
     }
 
     /// The key of the home's background.
-    pub(super) fn background(home: u64) -> Option<u64> {
-        read(home + BACKGROUND)
+    pub(super) fn background(self, home: Home) -> Option<u64> {
+        read(self.at(home)? + BACKGROUND)
     }
 
     /// The home's name pill and Select state.
-    pub(super) fn pill(home: u64) -> Option<Pill> {
+    pub(super) fn pill(self, home: Home) -> Option<Pill> {
         let mut pill = Pill::default();
         for (which, field) in pill.0.iter_mut().enumerate() {
-            *field = Self::pill_value(home, which)?;
+            *field = self.pill_value(home, which)?;
         }
         Some(pill)
     }
 
     /// What pill field `which` of the home is.
-    pub(super) fn pill_value(home: u64, which: usize) -> Option<u32> {
+    pub(super) fn pill_value(self, home: Home, which: usize) -> Option<u32> {
+        let at = self.at(home)?;
         match PILL[which] {
-            (field, true) => read::<u8>(home + field).map(u32::from),
-            (field, false) => read(home + field),
+            (field, true) => read::<u8>(at + field).map(u32::from),
+            (field, false) => read(at + field),
         }
     }
 
-    fn set_pill(home: u64, which: usize, value: u32) -> bool {
-        match PILL[which] {
-            (field, true) => write(home + field, value as u8),
-            (field, false) => write(home + field, value),
-        }
+    fn set_pill(self, home: Home, which: usize, value: u32) -> bool {
+        self.at(home).is_some_and(|at| match PILL[which] {
+            (field, true) => write(at + field, value as u8),
+            (field, false) => write(at + field, value),
+        })
     }
 
     /// Shows `pill` on the home.
-    pub(super) fn show(self, home: u64, pill: Pill) -> Result<(), Fault> {
+    pub(super) fn show(self, home: Home, pill: Pill) -> Result<(), Fault> {
         let written: [bool; PILL.len()] =
-            std::array::from_fn(|which| Self::set_pill(home, which, pill.0[which]));
+            std::array::from_fn(|which| self.set_pill(home, which, pill.0[which]));
         for ((field, _), _) in PILL.into_iter().zip(written).filter(|&(_, done)| done) {
-            self.notify_field(home + field)?;
+            self.notify_field(home, field)?;
         }
         Ok(())
     }
 
     /// Puts back the title's pill where it still shows that of `focus`.
-    pub(super) fn restore(self, home: u64, focus: Focus) -> Result<(), Fault> {
+    pub(super) fn restore(self, home: Home, focus: Focus) -> Result<(), Fault> {
         let now: [Option<u32>; PILL.len()] =
-            std::array::from_fn(|which| Self::pill_value(home, which));
+            std::array::from_fn(|which| self.pill_value(home, which));
         for (which, now) in now.into_iter().enumerate() {
             if now == Some(focus.shown.0[which]) {
                 self.write_pill(home, which, focus.kept.0[which])?;
@@ -756,15 +830,15 @@ impl Title {
         Ok(())
     }
 
-    /// Which pill field `field` is, 0 to 3, on the home.
+    /// Which pill field `field` is, 0 to 3, on the home that is at `home`.
     pub(super) fn pill_field(home: u64, field: u64) -> Option<usize> {
         PILL.iter().position(|&(at, _)| home + at == field)
     }
 
     /// Writes pill field `which` as `value`.
-    pub(super) fn write_pill(self, home: u64, which: usize, value: u32) -> Result<(), Fault> {
-        if Self::set_pill(home, which, value) {
-            self.notify_field(home + PILL[which].0)?;
+    pub(super) fn write_pill(self, home: Home, which: usize, value: u32) -> Result<(), Fault> {
+        if self.set_pill(home, which, value) {
+            self.notify_field(home, PILL[which].0)?;
         }
         Ok(())
     }

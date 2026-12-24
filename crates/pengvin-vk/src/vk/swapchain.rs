@@ -20,6 +20,7 @@ mod warp;
 
 const FRAMES_IN_FLIGHT: usize = 3;
 const PRESENT_WAIT_NS: u64 = 100_000_000;
+const PACED_ACQUIRE_WAIT_NS: u64 = 1_000_000;
 
 /// Live VSync override (`0` = default / follow `display.vsync`, `1` = off / mailbox or immediate, `2` = on / FIFO).
 static LIVE_VSYNC: AtomicU8 = AtomicU8::new(0);
@@ -506,6 +507,10 @@ struct Active {
     dedicated_present: bool,
     /// The swapchain images were created with `VK_SHARING_MODE_CONCURRENT` including `ctx.compute_queue()`.
     concurrent_with_compute: bool,
+    /// Latched when `timeout == 0` returns `VK_NOT_READY` and a subsequent non-zero-timeout acquire
+    /// succeeds without any intervening paced present (e.g. NVIDIA Wayland `MAILBOX`), so paced
+    /// acquires start at `PACED_ACQUIRE_WAIT_NS` instead of stalling 1 ms in `wait_for_present`.
+    acquire_needs_wait: bool,
 }
 
 pub struct SwapchainPresenter {
@@ -1011,6 +1016,7 @@ impl SwapchainPresenter {
             refresh,
             dedicated_present: dedicated,
             concurrent_with_compute,
+            acquire_needs_wait: false,
         });
         self.format = chosen_format;
         self.composite_alpha = composite_alpha;
@@ -1170,25 +1176,55 @@ impl SwapchainPresenter {
     }
 
     fn acquire_image(&mut self, semaphore: VkSemaphore) -> Option<VkResult> {
-        let timeout = if self.dlssg.is_some() { 0 } else { PRESENT_WAIT_NS };
         let deadline = (self.dlssg.is_some() && !self.held.is_empty())
             .then(|| std::time::Instant::now() + std::time::Duration::from_nanos(PRESENT_WAIT_NS));
+        let mut attempt = 0u32;
+        let mut zero_not_ready_at = None;
         while !pengvin_win32::psm::ending() {
-            let seen = self.dlssg.as_ref().map(|d| d.presents_count());
+            let pacing = self.dlssg.as_ref().map(super::dlssg::Generator::pacing_snapshot);
+            let paced_pending = pacing.is_some_and(|(_, pending)| pending);
+            let needs_wait = self.active.as_ref().unwrap().acquire_needs_wait;
+            // Keep attempt 0 non-blocking while the pacer has queued frames so `shown::presenting()`
+            // is not held across a wait. When the pacer is idle, once latched for a WSI that skips
+            // image reclaim at `timeout == 0`, or after a non-blocking attempt sees no image ready,
+            // pass >= 1 ms so blocking acquire paths can dispatch compositor release events.
+            let timeout = if paced_pending {
+                if !needs_wait && attempt == 0 { 0 } else { PACED_ACQUIRE_WAIT_NS }
+            } else {
+                deadline.map_or(PRESENT_WAIT_NS, |d| {
+                    let left = u64::try_from(
+                        d.saturating_duration_since(std::time::Instant::now()).as_nanos(),
+                    )
+                    .unwrap_or(u64::MAX);
+                    left.clamp(PACED_ACQUIRE_WAIT_NS, PRESENT_WAIT_NS)
+                })
+            };
             let mut index = 0;
             let res = self.active.as_ref().unwrap().chain.acquire(semaphore, timeout, &mut index);
             if matches!(res, VK_TIMEOUT | VK_NOT_READY) {
+                if timeout == 0 && res == VK_NOT_READY {
+                    zero_not_ready_at = pacing.map(|(seen, _)| seen);
+                }
                 let keep_trying = self.held.is_empty()
                     || deadline.is_some_and(|d| std::time::Instant::now() < d);
                 if keep_trying {
-                    if let (Some(dlssg), Some(seen)) = (&self.dlssg, seen) {
+                    if let (Some(dlssg), Some((seen, true))) = (&self.dlssg, pacing) {
                         dlssg.wait_for_present(seen, std::time::Duration::from_millis(1));
+                    } else if res == VK_NOT_READY {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
                     }
+                    attempt = attempt.saturating_add(1);
                     continue;
                 }
                 return (!pengvin_win32::psm::ending()).then_some(res);
             }
             if present_accepted(res) {
+                if let (Some(seen_at_zero), Some(dlssg)) = (zero_not_ready_at, &self.dlssg)
+                    && timeout > 0
+                    && dlssg.pacing_snapshot().0 == seen_at_zero
+                {
+                    self.active.as_mut().unwrap().acquire_needs_wait = true;
+                }
                 self.held.push(Acquired { index, ready: semaphore });
             }
             return Some(res);

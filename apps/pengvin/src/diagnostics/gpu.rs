@@ -84,7 +84,7 @@ fn access(resources: &Resources) -> Finding {
     }
 }
 
-fn finding(fault: &GpuFault) -> Finding {
+fn finding(fault: &GpuFault, refused_last: bool) -> Finding {
     let card = fault.memory.card;
     let amd = fault.amd.as_ref();
     let xid = |number: u32| {
@@ -93,9 +93,7 @@ fn finding(fault: &GpuFault) -> Finding {
             .as_ref()
             .is_some_and(|nvidia| nvidia.xids.iter().any(|xid| xid.number == number))
     };
-    if amd.is_some_and(|amd| amd.submissions_refused > 0)
-        || card.is_some_and(|card| card.ram_side_full)
-    {
+    if refused_last || card.is_some_and(|card| card.ram_side_full) {
         return if fault.memory.rebar == Some(false) || card.is_some_and(|card| card.card_unreached)
         {
             Finding::SubmissionRefusedRebarOff
@@ -135,7 +133,7 @@ fn finding(fault: &GpuFault) -> Finding {
 fn assemble(
     title: Option<&Title>,
     device_lost: bool,
-    amd: Amd,
+    amd::Scan { amd, refused_last }: amd::Scan,
     nvidia: Nvidia,
     memory: Memory,
 ) -> GpuFault {
@@ -151,23 +149,25 @@ fn assemble(
         shaders: title.map(|title| title.shaders.clone()).unwrap_or_default(),
         resources: title.and_then(|title| title.resources.clone()),
     };
-    let scalar_read = fault.amd.as_ref().is_some_and(|amd| {
-        amd.page_faults == 1
-            && amd.page_fault.is_some_and(|page| {
-                page.attribution == Attribution::Title
-                    && page.client == Client::ShaderData
-                    && !page.write
-                    && !page.more_faults
-            })
+    let placed_read = fault.amd.as_ref().is_some_and(|amd| {
+        amd.page_fault.is_some_and(|page| {
+            page.attribution == Attribution::Title
+                && !page.write
+                && match page.client {
+                    Client::ShaderData => amd.page_faults == 1 && !page.more_faults,
+                    Client::TextureCache => true,
+                    _ => false,
+                }
+        })
     });
     if let Some(vulkan) = &mut fault.vulkan
-        && (!scalar_read || vulkan.addresses_reported != 1)
+        && (!placed_read || vulkan.addresses_reported != 1)
     {
         for address in &mut vulkan.addresses {
             address.rewrite = None;
         }
     }
-    fault.finding = finding(&fault);
+    fault.finding = finding(&fault, refused_last);
     fault
 }
 
@@ -199,7 +199,7 @@ pub fn collect(evidence: &Evidence<'_>) -> Collected {
         .as_deref()
         .map(|text| amd::scan(text, evidence.title_pid, &cards))
         .unwrap_or_default();
-    amd.coredump = evidence
+    amd.amd.coredump = evidence
         .dump
         .and_then(|path| amd::coredump(path, evidence.title_pid));
     let nvidia = nvidia::facts(&evidence.kernel.xids, evidence.title_pid);
@@ -209,7 +209,8 @@ pub fn collect(evidence: &Evidence<'_>) -> Collected {
         kernel.as_deref(),
         evidence.title_pid,
     );
-    let report = title.is_some() || device_lost || concerns_title(&amd) || !nvidia.xids.is_empty();
+    let report =
+        title.is_some() || device_lost || concerns_title(&amd.amd) || !nvidia.xids.is_empty();
     Collected {
         title_oom_killed: memory.title_oom_killed,
         fault: report.then(|| assemble(title, device_lost, amd, nvidia, memory)),

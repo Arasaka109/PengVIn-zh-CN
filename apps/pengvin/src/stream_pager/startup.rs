@@ -1391,7 +1391,7 @@ mod tests {
                 image.0[m.rva..m.rva + m.expected.len()].copy_from_slice(&m.expected);
             }
             let (pager, streamed) = crate::stream_pager::preflight(pengvin_game::identify(pengvin_game::RETAIL_BLAKE3).unwrap().verify(&image).unwrap()).unwrap();
-            let globals = [pager.window_a, pager.window_b, pager.block_totals[1], pager.peak, pager.budget];
+            let globals = [pager.window_a, pager.window_b, pager.block_totals[1], pager.peak, pager.budget, pager.loading_pass];
             let end = globals.into_iter().max().unwrap().max(streamed.slab_free_slot) + 8;
             if image.0.len() < end {
                 image.0.resize(end, 0);
@@ -1418,8 +1418,8 @@ mod tests {
         assert_eq!(vram.writes.sites().len(), 10);
         assert_eq!(
             planned.calls.len(),
-            4 + 30 + 3 + 1,
-            "NV05's calls, the place callers', the fix-up sites', the streaming allocator's first"
+            4 + 30 + 3 + 1 + 1,
+            "NV05's calls, the place callers', the fix-up sites', the stream's with nothing to drop, the streaming allocator's first"
         );
         // The streaming allocator's first call goes to the entry, the stock test kept for it to
         // run; the store is the external allocations'.

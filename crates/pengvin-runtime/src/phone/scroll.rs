@@ -84,7 +84,8 @@ impl ScreenWatch for Watch {
     /// The phone's screen was drawn: paints the bar when it is another than it was.
     fn read(&self, screen: u64, _: &[u8]) {
         let mut state = state();
-        if *state.screen.get_or_insert(screen) != screen {
+        // The last one can come while it is being hidden.
+        if state.watcher == 0 || *state.screen.get_or_insert(screen) != screen {
             return;
         }
         // The script can stop with the home still up, as when the title is paused.

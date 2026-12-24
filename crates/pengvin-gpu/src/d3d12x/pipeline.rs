@@ -694,8 +694,12 @@ impl ObjectCell {
         self.bound.get().is_some()
     }
 
-    fn get_or_make(&self, make: impl FnOnce() -> Option<Arc<Binding>>) -> Option<Arc<Binding>> {
-        let _waiting = if self.made() { None } else { pengvin_linux::title_wait::begin() };
+    fn get_or_make(
+        &self,
+        programs: impl FnOnce() -> [u32; 4],
+        make: impl FnOnce() -> Option<Arc<Binding>>,
+    ) -> Option<Arc<Binding>> {
+        let _waiting = if self.made() { None } else { pengvin_linux::title_wait::begin(programs) };
         self.bound
             .get_or_init(|| {
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(make)).ok().flatten().map(CachedBinding::new)
@@ -892,8 +896,9 @@ impl PipelineState {
         let c = self.compute_template()?;
         self.first_compute(c, counted);
         let cell = c.cell(counted);
-        let binding = cell.get_or_make(|| {
-            if let Some((_, bound)) = cell.planned(|| [c.program.code.program_id(), 0, 0, 0]) {
+        let programs = || [c.program.code.program_id(), 0, 0, 0];
+        let binding = cell.get_or_make(programs, || {
+            if let Some((_, bound)) = cell.planned(programs) {
                 return Some(Binding::new_compute(bound));
             }
             let (bound, temporary) = use_compute(&c.program, counted)?;
@@ -1009,7 +1014,10 @@ impl PipelineState {
         if let Some(ahead) = cell.ahead.get() && !cell.made() {
             ahead.priority.register_wait();
         }
-        let binding = cell.get_or_make(|| self.make_graphics(t, targets, |key| self.first_graphics(t, targets, key)));
+        let binding = cell.get_or_make(
+            || t.program_ids(),
+            || self.make_graphics(t, targets, |key| self.first_graphics(t, targets, key)),
+        );
         if let Some(&key) = cell.ahead.get().and_then(|ahead| ahead.key.get())
             && !cell.noted.load(Ordering::Relaxed)
             && !cell.noted.swap(true, Ordering::Relaxed)
@@ -1028,11 +1036,14 @@ impl PipelineState {
         let cell = &t.variant(*targets).cell;
         let Some(ahead) = cell.ahead.get().filter(|_| !cell.made()) else { return };
         Arc::clone(&ahead.priority).make(|| {
-            drop(cell.get_or_make(|| {
-                self.make_graphics(t, targets, |key| {
-                    let _ = ahead.key.set(key);
-                })
-            }));
+            drop(cell.get_or_make(
+                || t.program_ids(),
+                || {
+                    self.make_graphics(t, targets, |key| {
+                        let _ = ahead.key.set(key);
+                    })
+                },
+            ));
         });
     }
 

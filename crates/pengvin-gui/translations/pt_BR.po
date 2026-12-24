@@ -2753,8 +2753,8 @@ msgid "Delete this file?"
 msgstr "Apagar este arquivo?"
 
 #: crates/pengvin-gui/ui/privacy.slint
-msgid "With either permission"
-msgstr "Com qualquer uma das permissões"
+msgid "With Performance or Stability"
+msgstr "Com Desempenho ou Estabilidade"
 
 #: crates/pengvin-gui/ui/privacy.slint
 msgid "Your PC"
@@ -2824,6 +2824,22 @@ msgid ""
 msgstr ""
 "Códigos de erro, threads ativas, funções e módulos envolvidos em um "
 "travamento, e falhas do driver de vídeo."
+
+#: crates/pengvin-gui/ui/privacy.slint
+msgid "Mod names"
+msgstr "Nomes dos mods"
+
+#: crates/pengvin-gui/ui/privacy.slint
+msgid "Your mods"
+msgstr "Seus mods"
+
+#: crates/pengvin-gui/ui/privacy.slint
+msgid ""
+"Names and versions of the mods turned on, and which ones were running in a "
+"crash."
+msgstr ""
+"Nomes e versões dos mods ligados, e quais estavam em execução em um "
+"travamento."
 
 #: crates/pengvin-gui/ui/privacy.slint
 msgid "Last recorded values"
@@ -7202,6 +7218,10 @@ msgstr "Taxas de quadros, engasgos e detalhes do sistema."
 #: apps/pengvin/src/gui/privacy.rs
 msgid "Failures and system details, without memory dumps."
 msgstr "Falhas e detalhes do sistema, sem despejos de memória."
+
+#: apps/pengvin/src/gui/privacy.rs
+msgid "Names and versions of your mods, in stability reports."
+msgstr "Nomes e versões dos seus mods, nos relatórios de estabilidade."
 
 #: apps/pengvin/src/gui/privacy.rs
 msgid "Today, {time}"

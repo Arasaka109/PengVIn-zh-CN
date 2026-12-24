@@ -6,6 +6,7 @@ pub const FRAMES: usize = 48;
 pub const OTHER_FRAMES: usize = 16;
 const SIGNED: usize = 6;
 const LABEL: usize = 200;
+const MOD_NAME: usize = 80;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -288,6 +289,17 @@ pub fn reason(text: &str) -> String {
     out
 }
 
+pub fn mod_name(text: &str) -> String {
+    let mut out = String::new();
+    for c in text.trim().chars().filter(|c| !c.is_control()) {
+        if out.len() + c.len_utf8() > MOD_NAME {
+            break;
+        }
+        out.push(c);
+    }
+    out
+}
+
 pub fn file_name(path: &str) -> String {
     let name = path.rsplit('/').next().unwrap_or(path);
     let fits = !name.is_empty() && name.len() <= 80 && name.bytes().all(plain);
@@ -395,8 +407,9 @@ pub fn noise(function: &str) -> bool {
     PREFIXES.iter().any(|prefix| function.starts_with(prefix)) || NAMES.contains(&function)
 }
 
-fn signed(frame: &Frame) -> String {
+fn signed(kind: Kind, frame: &Frame) -> String {
     match (frame.function.is_empty(), frame.origin) {
+        (true, Origin::Mod) if kind != Kind::ModFailure => "mod".to_owned(),
         (false, _) => format!("{}!{}", frame.module, generic(&frame.function)),
         (true, Origin::Title) => format!(
             "{}+{:x}",
@@ -442,7 +455,7 @@ pub fn signature(kind: Kind, exception: &str, frames: &[Frame]) -> String {
     let mut text = format!("{kind:?}|{exception}");
     for frame in significant(frames).take(SIGNED) {
         text.push('|');
-        text.push_str(&signed(frame));
+        text.push_str(&signed(kind, frame));
     }
     if let (Kind::ModFailure, [site]) = (kind, frames)
         && site.origin == Origin::Mod

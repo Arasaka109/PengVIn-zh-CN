@@ -2622,7 +2622,7 @@ msgid "Delete this file?"
 msgstr ""
 
 #: crates/pengvin-gui/ui/privacy.slint
-msgid "With either permission"
+msgid "With Performance or Stability"
 msgstr ""
 
 #: crates/pengvin-gui/ui/privacy.slint
@@ -2675,6 +2675,18 @@ msgstr ""
 
 #: crates/pengvin-gui/ui/privacy.slint
 msgid "Error codes, active threads, functions and modules involved in a crash, and graphics driver faults."
+msgstr ""
+
+#: crates/pengvin-gui/ui/privacy.slint
+msgid "Mod names"
+msgstr ""
+
+#: crates/pengvin-gui/ui/privacy.slint
+msgid "Your mods"
+msgstr ""
+
+#: crates/pengvin-gui/ui/privacy.slint
+msgid "Names and versions of the mods turned on, and which ones were running in a crash."
 msgstr ""
 
 #: crates/pengvin-gui/ui/privacy.slint
@@ -6827,6 +6839,10 @@ msgstr ""
 
 #: apps/pengvin/src/gui/privacy.rs
 msgid "Failures and system details, without memory dumps."
+msgstr ""
+
+#: apps/pengvin/src/gui/privacy.rs
+msgid "Names and versions of your mods, in stability reports."
 msgstr ""
 
 #: apps/pengvin/src/gui/privacy.rs

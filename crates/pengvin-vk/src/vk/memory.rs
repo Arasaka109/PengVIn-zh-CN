@@ -4,6 +4,8 @@ use std::sync::OnceLock;
 use pengvin_probe::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use crate::footprint::Tag;
+
 use super::VkError;
 use super::context::VkContext;
 use super::ffi::{
@@ -573,23 +575,22 @@ struct Kind {
     refused: Option<(u64, Instant, u64)>,
 }
 
-struct Buffer {
+struct Held {
     size: u64,
-    site: &'static std::panic::Location<'static>,
+    tag: Tag,
 }
 
-static BUFFERS: Mutex<BTreeMap<u64, Buffer>> = Mutex::new(BTreeMap::new());
+static HELD: Mutex<BTreeMap<u64, Held>> = Mutex::new(BTreeMap::new());
 
-#[track_caller]
-pub(super) fn note_buffer(address: u64, size: u64) {
+pub(crate) fn note_held(address: u64, size: u64, tag: Tag) {
     if address != 0 {
-        locked(&BUFFERS).insert(address, Buffer { size, site: std::panic::Location::caller() });
+        locked(&HELD).insert(address, Held { size, tag });
     }
 }
 
-pub(super) fn forget_buffer(address: u64) {
-    if address != 0 && let Some(buffer) = locked(&BUFFERS).remove(&address) {
-        note_freed(address, buffer.size, Some(buffer.site));
+pub(crate) fn forget_held(address: u64) {
+    if address != 0 && let Some(held) = locked(&HELD).remove(&address) {
+        note_freed(address, held.size, Some(held.tag));
     }
 }
 
@@ -597,18 +598,13 @@ struct Returned {
     from: u64,
     size: u64,
     frame: u64,
-    site: Option<&'static std::panic::Location<'static>>,
-}
-
-fn buffer_origin(site: &std::panic::Location<'_>) -> String {
-    let file = site.file().rsplit('/').next().unwrap_or_default();
-    format!("buffer from {file}:{}", site.line())
+    tag: Option<Tag>,
 }
 
 static FREED: Mutex<std::collections::VecDeque<Returned>> = Mutex::new(std::collections::VecDeque::new());
 const FREED_KEPT: usize = 4096;
 
-fn note_freed(address: u64, size: u64, site: Option<&'static std::panic::Location<'static>>) {
+fn note_freed(address: u64, size: u64, tag: Option<Tag>) {
     if address == 0 {
         return;
     }
@@ -616,7 +612,7 @@ fn note_freed(address: u64, size: u64, site: Option<&'static std::panic::Locatio
     if ring.len() >= FREED_KEPT {
         ring.pop_front();
     }
-    ring.push_back(Returned { from: address, size, frame: crate::frame::current(), site });
+    ring.push_back(Returned { from: address, size, frame: crate::frame::current(), tag });
 }
 
 fn free_at(free: &BTreeMap<u64, u64>, offset: u64) -> bool {
@@ -654,20 +650,18 @@ pub fn whose(at: u64, len: u64) -> Vec<Whose> {
     use pengvin_core::diagnostics::gpu::Owner;
     let end = at.saturating_add(len.max(1));
     let mut out = Vec::new();
-    match without_waiting(&BUFFERS) {
-        Some(buffers) => {
-            for (&from, buffer) in buffers.range(..end) {
-                let size = buffer.size;
+    match without_waiting(&HELD) {
+        Some(held) => {
+            for (&from, &Held { size, tag }) in held.range(..end) {
                 if from.saturating_add(size) <= at {
                     continue;
                 }
-                let origin = buffer_origin(buffer.site);
                 let offset = at.saturating_sub(from);
                 out.push(Whose::Live(FaultBlock {
-                    owner: Owner::Heap,
+                    owner: tag.owner(),
                     in_use: true,
                     frames_since: None,
-                    text: format!("{origin} at {from:#x}+{size:#x}: the overlap begins at offset {offset:#x}"),
+                    text: format!("{tag} at {from:#x}+{size:#x}: the overlap begins at offset {offset:#x}"),
                 }));
             }
         }
@@ -675,7 +669,7 @@ pub fn whose(at: u64, len: u64) -> Vec<Whose> {
             owner: Owner::Heap,
             in_use: false,
             frames_since: None,
-            text: "buffers: another thread holds their lock, not looked at".to_string(),
+            text: "memory held: another thread holds its lock, not looked at".to_string(),
         })),
     }
     if let Some(heap) = HEAP.get() {
@@ -685,10 +679,10 @@ pub fn whose(at: u64, len: u64) -> Vec<Whose> {
         Some(ring) => {
             let now = crate::frame::current();
             let hits = ring.iter().rev().filter(|r| r.from < end && r.from.saturating_add(r.size) > at);
-            for &Returned { from, size, frame, site } in hits.take(4) {
-                let origin = site.map_or_else(|| "a block".to_string(), buffer_origin);
+            for &Returned { from, size, frame, tag } in hits.take(4) {
+                let origin = tag.map_or_else(|| "a block".to_string(), |tag| tag.to_string());
                 out.push(Whose::Freed(FaultBlock {
-                    owner: Owner::Heap,
+                    owner: tag.map_or(Owner::Heap, |tag| tag.owner()),
                     in_use: false,
                     frames_since: Some(now.saturating_sub(frame)),
                     text: format!("{origin} at {from:#x}+{size:#x}, given back in frame {frame} (now {now})"),

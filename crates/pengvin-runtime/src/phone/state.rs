@@ -35,6 +35,8 @@ pub(super) const FOCUS_LOST: u32 = 0xDA4D_50F6;
 pub(super) const SELECT: u32 = 0xB841_988C;
 pub(super) const LAUNCH: u32 = 0xE15D_E0A1;
 pub(super) const EXIT: u32 = 0xDE4D_21CB;
+/// The id of what has none: a row of an app, or a tile of a view that is still being built.
+const NO_ID: u32 = 0;
 
 /// The grid list's field in the home.
 pub(super) const GRID_FIELD: u64 = 0x28;
@@ -205,14 +207,30 @@ impl App {
     }
 }
 
+/// The title's home object. The collector of its scripts moves it now and then; the number stays.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct Home {
+    /// Where it was last, 0 for no home.
+    pub at: u64,
+    /// The collector's number for it, 0 for none known.
+    pub number: u32,
+}
+
 #[derive(Debug)]
 pub(super) struct Phone {
-    home: u64,
+    home: Home,
     fill_open: bool,
     apps: Vec<App>,
     /// The id of the next app: one that is gone never comes back as another.
     next: u32,
     folders: [App; MAX_FOLDERS as usize],
+    /// The ids of the tiles on the grid.
+    grid: Vec<u32>,
+    /// The title was told to open an app, and the reads of the queue left in which it can come up.
+    launching: u32,
+    /// One of the title's apps is over its home, which goes on reading events, the app's too: only
+    /// a focus on one of its tiles says that it is back.
+    covered: bool,
     /// The tile that has the focus changed and the pill does not show it yet.
     changed: bool,
     /// The tile that has the focus, by its slot and id.
@@ -228,7 +246,7 @@ pub(super) struct Phone {
 impl Phone {
     pub(super) fn new() -> Self {
         Self {
-            home: 0,
+            home: Home::default(),
             fill_open: false,
             apps: Vec::new(),
             next: FIRST_ID,
@@ -238,6 +256,9 @@ impl Phone {
                 locked: false,
                 added: false,
             }),
+            grid: Vec::new(),
+            launching: 0,
+            covered: false,
             changed: false,
             at: None,
             lent: None,
@@ -291,7 +312,13 @@ impl Phone {
         }
     }
 
-    pub(super) fn home(&self) -> u64 {
+    pub(super) fn home(&self) -> Home {
+        self.home
+    }
+
+    /// The home is at `at` now, with all it had.
+    pub(super) fn moved(&mut self, at: u64) -> Home {
+        self.home.at = at;
         self.home
     }
 
@@ -299,31 +326,38 @@ impl Phone {
         self.tiles().copied().find(|a| a.id == id)
     }
 
-    /// The home object came up at `home`. A different home has none of the apps on its grid.
-    pub(super) fn registered(&mut self, home: u64) -> bool {
+    /// The home object came up as `home`. A different home has none of the apps on its grid.
+    pub(super) fn registered(&mut self, home: Home) -> bool {
         if self.home == home {
             return false;
         }
-        self.home = home;
-        self.forget_grid();
+        self.change_home(home);
         true
     }
 
     /// The script let go of `object`; true when it was the home.
     pub(super) fn unregistered(&mut self, object: u64) -> bool {
-        if self.home == 0 || object != self.home.wrapping_sub(8) {
+        if self.home.at == 0 || object != self.home.at.wrapping_sub(8) {
             return false;
         }
-        self.home = 0;
+        self.change_home(Home::default());
         self.fill_open = false;
-        self.forget_grid();
         true
+    }
+
+    /// The home is `home` now, none once the phone is away: what was over the last one, or about to
+    /// be, went with it.
+    fn change_home(&mut self, home: Home) {
+        self.home = home;
+        self.launching = 0;
+        self.covered = false;
+        self.forget_grid();
     }
 
     /// The script cleared the list at `field`. When it is the grid, the grid is about to be filled
     /// again: the answer is the focus whose pill goes back.
     pub(super) fn cleared(&mut self, field: u64) -> Option<Option<Focus>> {
-        if self.home == 0 || field != self.home + GRID_FIELD {
+        if self.home.at == 0 || field != self.home.at + GRID_FIELD {
             return None;
         }
         self.fill_open = true;
@@ -334,7 +368,7 @@ impl Phone {
 
     /// The script's fill of the grid ends: true once after the grid was cleared.
     pub(super) fn filled(&mut self) -> bool {
-        std::mem::take(&mut self.fill_open) && self.home != 0
+        std::mem::take(&mut self.fill_open) && self.home.at != 0
     }
 
     /// The grid shows the tiles `ids`; `anew` when its view was built again, which then says where
@@ -343,6 +377,7 @@ impl Phone {
         for app in self.apps.iter_mut().chain(&mut self.folders) {
             app.added = ids.contains(&app.id);
         }
+        self.grid = ids.to_vec();
         let Some(land) = anew else { return };
         self.accept = None;
         self.at = None;
@@ -382,6 +417,7 @@ impl Phone {
     /// The event queue read empty: the next Accept is a new tap, even in the same record. The
     /// answer is what the pill must show from now on, if that changed.
     pub(super) fn queue_empty(&mut self) -> Option<Pill> {
+        self.launching = self.launching.saturating_sub(1);
         self.accept = None;
         self.back = None;
         let changed = std::mem::take(&mut self.changed);
@@ -407,6 +443,26 @@ impl Phone {
             return true;
         }
         false
+    }
+
+    /// Whether one of the title's apps is over its home.
+    pub(super) fn covered(&self) -> bool {
+        self.covered
+    }
+
+    /// The title put up a screen that is not the home, that of a `call` or another.
+    pub(super) fn put_up(&mut self, call: bool) {
+        self.covered |= call || std::mem::take(&mut self.launching) != 0;
+    }
+
+    /// Whether what has the focus is a tile of the home's; none when that cannot be told.
+    fn on_grid(&self, slot: u32, id: u32) -> Option<bool> {
+        let lent = self.lent.is_some_and(|l| l.loan.app == id);
+        if lent || self.grid.contains(&id) {
+            return Some(true);
+        }
+        // Another mod may have tiles past those that are known.
+        (id != NO_ID && (slot as usize) < self.grid.len()).then_some(false)
     }
 
     /// Whether one of the title's apps is open from a tile of PengVIn's, or about to be.
@@ -443,6 +499,7 @@ impl Phone {
                 made = Some(if lent.step == Step::Focus {
                     Made::Focus(lent.loan, self.focus.take())
                 } else {
+                    self.launching = MOST_WAITS;
                     Made::Launch
                 });
             }
@@ -562,6 +619,15 @@ impl Phone {
         if let Some(first) = &mut self.first {
             first.shown = false;
         }
+        if event.kind == FOCUS
+            && let Some(tile) = self.on_grid(event.index, event.param)
+        {
+            self.covered = !tile;
+        }
+        if self.covered {
+            // The app's own.
+            return r;
+        }
         if event.kind == FOCUS {
             self.first = None;
         }
@@ -599,6 +665,9 @@ impl Phone {
                 // The script would open what had the focus before the grid was built anew, or before
                 // an app that is gone.
                 r.consume = open || self.first.is_some() || self.focus.is_some();
+                if !r.consume {
+                    self.launching = MOST_WAITS;
+                }
                 return r;
             };
             r.consume = true;
@@ -699,6 +768,7 @@ impl Phone {
         self.at = None;
         self.lent = None;
         self.first = None;
+        self.grid.clear();
         for app in self.apps.iter_mut().chain(&mut self.folders) {
             app.added = false;
         }

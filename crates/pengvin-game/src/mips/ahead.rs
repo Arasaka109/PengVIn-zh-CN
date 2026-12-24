@@ -24,6 +24,12 @@ const LEVEL_DOUBLES: f32 = 2.0;
 const LONGEST_STEP: f32 = 0.25;
 const CALM_READS: u64 = 16 << 20;
 
+static MOVING: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
+
+pub(super) fn moving() -> f32 {
+    f32::from_bits(MOVING.load(Ordering::Relaxed))
+}
+
 pub(super) struct Ahead {
     last: Option<(Instant, [f32; 3])>,
     speed: f32,
@@ -65,13 +71,16 @@ impl Ahead {
             self.speed += (speed - self.speed) * (1.0 - (-since / SPEED_SETTLES).exp());
         }
         self.learn(zoom, since);
-        let still = 1.0 - ((self.speed - ON_FOOT) / (DRIVING - ON_FOOT)).clamp(0.0, 1.0);
-        let roof = self.base * (1.0 + (self.aim - 1.0) * still * (1.0 - seen.pressure));
+        let roof = self.base * (1.0 + (self.aim - 1.0) * (1.0 - self.moving()) * (1.0 - seen.pressure));
         if seen.pressure == 0.0 && seen.reads < CALM_READS {
             self.level *= (since / LEVEL_DOUBLES).exp2();
         }
         self.level = self.level.min(roof).max(zoom);
         self.level
+    }
+
+    fn moving(&self) -> f32 {
+        ((self.speed - ON_FOOT) / (DRIVING - ON_FOOT)).clamp(0.0, 1.0)
     }
 
     pub(super) fn travelling(&self) -> bool {
@@ -107,7 +116,11 @@ fn look_with(t: &At) {
         }
         let pressure = hold::pressure(t);
         let seen = Seen { zoom, at: get(viewer + POSITION), pressure, reads: t.layer.reads_in_flight() };
-        let level = locked(&t.state.ahead).step(Instant::now(), &seen);
+        let (level, moving) = {
+            let mut ahead = locked(&t.state.ahead);
+            (ahead.step(Instant::now(), &seen), ahead.moving())
+        };
+        MOVING.store(moving.to_bits(), Ordering::Relaxed);
         pengvin_probe::tally!(
             "streaming: detail asked for ahead of an aim, percent",
             ((level / zoom - 1.0) * 100.0) as u64

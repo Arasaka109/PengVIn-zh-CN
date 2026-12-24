@@ -190,6 +190,7 @@ fn parse_kernel(text: &str, title_pid: Option<u32>, gpu_pcis: &[String]) -> Kern
             || line.split_once("ring ").is_some_and(|(_, rest)| rest.contains(" timeout"))
         {
             report.reset = true;
+            report.out_of_memory = false;
         }
         if line.contains("Not enough memory for command submission") && amdgpu_line_applies(line, gpu_pcis) {
             report.out_of_memory = true;

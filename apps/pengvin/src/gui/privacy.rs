@@ -11,7 +11,7 @@ use super::{App, open, post, s, said, short, view, worded};
 use crate::diagnostics::{self, Consent, Delivery, Entry, Evidence, Field, Snapshot};
 use crate::run::clock;
 
-const PERMISSIONS: [(&str, &str, &str); 2] = [
+const PERMISSIONS: [(&str, &str, &str); 3] = [
     (
         "performance",
         en("Performance"),
@@ -21,6 +21,11 @@ const PERMISSIONS: [(&str, &str, &str); 2] = [
         "stability",
         en("Stability"),
         en("Failures and system details, without memory dumps."),
+    ),
+    (
+        "mods",
+        en("Mod names"),
+        en("Names and versions of your mods, in stability reports."),
     ),
 ];
 
@@ -516,6 +521,7 @@ impl App {
         let allowed = |key: &str| match key {
             "performance" => snapshot.consent.performance,
             "stability" => snapshot.consent.stability,
+            "mods" => snapshot.consent.mods,
             _ => false,
         };
         let added = |key: &str| {
@@ -726,6 +732,7 @@ impl App {
         match key {
             "performance" => consent.performance = on,
             "stability" => consent.stability = on,
+            "mods" => consent.mods = on,
             "dumps" => consent.dumps = on,
             _ => return,
         }

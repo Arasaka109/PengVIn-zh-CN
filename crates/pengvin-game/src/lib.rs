@@ -48,6 +48,7 @@ pub mod rt_local_shadows;
 pub mod scene_pool;
 pub mod scene_tables;
 pub mod script_heap;
+pub mod secmo_colliders;
 pub mod spin_fixes;
 pub mod table_copies;
 pub mod task_delete_sync;
