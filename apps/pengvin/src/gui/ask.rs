@@ -22,6 +22,7 @@ fn limit(text: &str, max: u32) -> String {
 
 fn typed(args: &Args) -> Result<Option<String>, pengvin_gui::slint::PlatformError> {
     let ui = AskWindow::new()?;
+    super::i18n::install(&ui);
     if let Ok(preferences) = super::preferences::Preferences::load() {
         ui.global::<Ink>().set_theme(preferences.theme());
     }

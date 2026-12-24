@@ -59,6 +59,7 @@ fn picked(listing: &str) -> Result<Option<String>, pengvin_gui::slint::PlatformE
     let (playthroughs, active, saves) = parse(listing);
     let saves = Rc::new(saves);
     let ui = PickWindow::new()?;
+    super::i18n::install(&ui);
     if let Ok(preferences) = super::preferences::Preferences::load() {
         ui.global::<Ink>().set_theme(preferences.theme());
     }

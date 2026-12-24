@@ -175,7 +175,7 @@ pub fn sidebar_label_override(node: usize) -> Option<(&'static [u8], bool)> {
     }
     if node == EXIT_TEXT_NODE.load(Ordering::Acquire) {
         return Some((
-            EXIT_LABEL_CSTR,
+            super::page::localize(EXIT_LABEL_CSTR),
             EXIT_OVERRIDES.fetch_add(1, Ordering::Relaxed) == 0,
         ));
     }
@@ -1232,7 +1232,7 @@ unsafe extern "win64" fn hk_ui_prompt_submit(mgr: usize, is_new: u8, desc: usize
     if LANDING_EXIT_BAG.load(Ordering::Acquire) != 0 && desc >= 0x10000 {
         // SAFETY: `desc` is a valid prompt descriptor struct passed by `0x14226128c`.
         let slot = unsafe { std::ptr::read_volatile((desc + 0x38) as *const [u8; 16]) };
-        if prompt_desc_label_matches(&slot, b"EXIT GAME") {
+        if prompt_desc_label_matches(&slot, b"EXIT GAME") || prompt_desc_label_matches(&slot, "退出游戏".as_bytes()) {
             unsafe { std::ptr::write_volatile((desc + 0x88) as *mut i32, i32::MIN) };
         }
     }

@@ -6,6 +6,7 @@ mod controls;
 mod benchmark;
 mod details;
 mod experiments;
+pub(crate) mod i18n;
 mod logs;
 mod mods;
 pub(crate) use mods::keep_one_kerosene;
@@ -2805,14 +2806,14 @@ fn screenshots(app: &App, surface: &pengvin_gui::Offscreen, folder: &Path) -> st
     app.app().set_page(Page::Settings);
     app.app().set_controls_ready(true);
     for (name, device) in [("controls", 0), ("controls-dualsense", 1), ("controls-ds4", 2), ("controls-switch", 3), ("controls-steam", 4), ("controls-keyboard", 5)] {
-        pengvin_gui::navigation::activate(&app.ui, "Controls")?;
+        pengvin_gui::navigation::activate(&app.ui, &i18n::shown("Controls"))?;
         app.app().set_controls_device(device);
         let path = folder.join(format!("{name}.png"));
         surface.save(&path)?;
         println!("{}", path.display());
     }
     app.app().set_controls_ready(false);
-    pengvin_gui::navigation::activate(&app.ui, "Import and export")?;
+    pengvin_gui::navigation::activate(&app.ui, &i18n::shown("Import and export"))?;
     let path = folder.join("settings-transfer.png");
     surface.save(&path)?;
     println!("{}", path.display());
@@ -2982,7 +2983,7 @@ fn screenshots(app: &App, surface: &pengvin_gui::Offscreen, folder: &Path) -> st
         },
     ]));
     surface.save(&folder.join("experiments.png"))?;
-    pengvin_gui::navigation::activate(&app.ui, "Automatic runs")?;
+    pengvin_gui::navigation::activate(&app.ui, &i18n::shown("Automatic runs"))?;
     surface.save(&folder.join("experiments-confirm.png"))?;
     pengvin_gui::navigation::dismiss_popup(&app.ui);
     use pengvin_experiments::session::{
@@ -3210,6 +3211,7 @@ fn opened(args: Args) -> Result<(), String> {
     let failed = |error: slint::PlatformError| error.to_string();
     let surface = args.screenshot.as_ref().map(|_| pengvin_gui::Offscreen::new(1280, 800)).transpose().map_err(failed)?;
     let ui = AppWindow::new().map_err(failed)?;
+    i18n::install(&ui);
     // set_xdg_app_id needs a Slint context; the backend reads it when it creates the OS window on show().
     slint::set_xdg_app_id("pengvin").map_err(failed)?;
     let (preferences, refused) = match Preferences::load() {

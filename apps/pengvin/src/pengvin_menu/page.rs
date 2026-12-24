@@ -226,18 +226,37 @@ fn is_graphics_sid(sid: u32) -> bool {
     (FIRST_SID..FIRST_SID + (KEYS.len() + graphics::listed().len()) as u32).contains(&sid)
 }
 
+pub(super) fn localize(raw: &'static [u8]) -> &'static [u8] {
+    if !crate::gui::i18n::enabled() {
+        return raw;
+    }
+    let body = raw.strip_suffix(b"\0").unwrap_or(raw);
+    let Ok(text) = std::str::from_utf8(body) else {
+        return raw;
+    };
+    match crate::gui::i18n::translate_text(text) {
+        std::borrow::Cow::Borrowed(s) if s.as_ptr() == text.as_ptr() => raw,
+        translated => intern(&translated),
+    }
+}
+
 /// The text of one of the page's own title or static description hashes.
 fn own_text(hash: u32) -> Option<&'static [u8]> {
     if hash == H_DESC_MARK && let Some(key) = marker::key() {
-        return Some(intern(&format!("Saves this moment for a problem report you review after playing. {key} marks during play.")));
+        return Some(intern(&if crate::gui::i18n::enabled() {
+            format!("保存当前时刻，便于游玩结束后提交问题报告。游玩中按 {key} 可快速标记。")
+        } else {
+            format!("Saves this moment for a problem report you review after playing. {key} marks during play.")
+        }));
     }
-    match hash & 0xffff_0000 {
+    let raw = match hash & 0xffff_0000 {
         save_names::TEXT | save_names::SAVE_TITLE | save_names::SAVE_DESC => save_names::text(hash),
         mods::H_MOD_HOTKEY_TITLE_BASE => mods::mod_hotkey_title_bytes(hash),
         mods::H_MOD_TEXT_BASE => mods::mod_text_bytes(hash),
         0x5056_0000 => gameplay_fov::text(hash).map(|text| intern(&text)).or_else(|| built_in(hash)),
         _ => graphics_text(hash),
-    }
+    };
+    raw.map(localize)
 }
 
 struct AboutStrings {
@@ -693,7 +712,17 @@ fn described(hash: u32) -> Option<*const u8> {
     let setting = tabs::settings().find(|setting| setting.desc.hash() == hash)?;
     let note = setting.note.and_then(|note| note());
     let pinned = setting.keys().iter().any(|key| config::pinned(key)).then(|| "Launch options override saved settings.".to_owned());
-    let notes: Vec<String> = note.into_iter().chain(pinned).collect();
+    let notes: Vec<String> = note
+        .into_iter()
+        .chain(pinned)
+        .map(|n| {
+            if crate::gui::i18n::enabled() {
+                crate::gui::i18n::translate_text(&n).into_owned()
+            } else {
+                n
+            }
+        })
+        .collect();
     let help = own_text(hash).and_then(|text| std::str::from_utf8(text.strip_suffix(b"\0").unwrap_or(text)).ok()).unwrap_or("");
     help_with_notes(help, &notes).map(|text| intern(&text).as_ptr())
 }

@@ -170,6 +170,7 @@ pub fn window() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    super::i18n::install(&ui);
     if let Ok(preferences) = super::preferences::Preferences::load() {
         ui.global::<Ink>().set_theme(preferences.theme());
     }

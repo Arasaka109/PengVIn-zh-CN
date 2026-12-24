@@ -366,7 +366,7 @@ pub fn override_choice_text(node: usize, text_addr: usize) -> Option<&'static [u
     // The Frame Rate Limit slider stands at an index into its caps: it shows the cap's FPS, and Off past the top. The
     // value column is about 3 digits wide, so the word is short.
     match sid.and_then(tabs::find).map(|setting| &setting.kind) {
-        Some(Kind::Rate(_)) => return Some(shared::slider_label(position)),
+        Some(Kind::Rate(_)) => return Some(super::localize(shared::slider_label(position))),
         Some(Kind::Slider { percent: true, .. }) => {
             if let Some(percent) = percent_text(s) {
                 return Some(intern(&percent));
@@ -379,7 +379,7 @@ pub fn override_choice_text(node: usize, text_addr: usize) -> Option<&'static [u
     if !(1..=256).contains(&num) || !is_stepper_numerator(node) {
         return None;
     }
-    let label = stepper_label(sid?, num - 1)?;
+    let label = super::localize(stepper_label(sid?, num - 1)?);
     if let Ok(mut counters) = COUNTERS.lock() {
         note_counter(&mut counters, node);
     }
