@@ -4,11 +4,13 @@ pub(crate) mod backend;
 pub(crate) mod barriers;
 pub mod waves;
 mod frame;
+mod fog_tiles;
 mod reach;
 pub(crate) mod bindless_split;
 mod buffer_pool;
 pub(crate) mod bound;
 pub(crate) mod last_binds;
+mod standstill;
 mod stood;
 mod fault;
 pub use fault::{on_device_fault, on_fault_note};
@@ -507,6 +509,13 @@ pub fn title_froze() {
     match done.recv_timeout(FREEZE_REPORT_PATIENCE) {
         Ok(title) => fault::tell(&title),
         Err(_) => tracing::warn!("title froze: what the card had left was not read in time"),
+    }
+}
+
+pub(crate) fn card_moves() {
+    TITLE_FROZE.store(false, Ordering::Release);
+    if fault::enabled() && lost().is_none() {
+        fault::tell(&Default::default());
     }
 }
 

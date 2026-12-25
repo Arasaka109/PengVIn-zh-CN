@@ -1614,6 +1614,11 @@ fn completed_lanes(clocks: &Clocks) -> [u64; LANES] {
     })
 }
 
+fn unfinished_lanes(clocks: &Clocks) -> Option<Points> {
+    let done = completed_lanes(clocks);
+    (0..clocks.lanes.len()).any(|k| done[k] < LAST[k].load(Ordering::Acquire)).then_some(done)
+}
+
 fn extract_completed(retired: &mut Vec<Retired>, done: &[u64; LANES], dead: &mut Vec<Retired>) {
     let mut i = 0;
     while i < retired.len() {
@@ -1798,12 +1803,14 @@ fn reaper_loop() {
     let mut promoted = Vec::new();
     let mut dead = Vec::new();
     let mut last_pending_sweep: Option<std::time::Instant> = None;
+    let mut standstill = super::standstill::Standstill::default();
     loop {
         if last_pending_sweep.is_none_or(|t| t.elapsed() >= PENDING_SWEEP_INTERVAL) {
             sweep_pending_since(clocks, &mut open_scratch, &mut promoted);
             last_pending_sweep = Some(std::time::Instant::now());
         }
         collect_into(clocks, &mut dead);
+        standstill.look(|| unfinished_lanes(clocks));
         super::readback::drain_completed();
         if PENDING_SINCE_COUNT.load(Ordering::Acquire) == 0
             && RETIRED_COUNT.load(Ordering::Acquire) == 0
@@ -1984,8 +1991,7 @@ pub(crate) fn shift(force: bool, place: impl FnOnce() -> bool, timeout: std::tim
         }
         let clocks = &vk.clocks;
         if !force {
-            let done = completed_lanes(clocks);
-            if (0..clocks.lanes.len()).any(|k| done[k] < LAST[k].load(Ordering::Acquire)) {
+            if unfinished_lanes(clocks).is_some() {
                 return Shift::Busy;
             }
         }

@@ -196,6 +196,7 @@ pub fn fetch(url: &str, digest: &str, path: &Path, reporter: &Reporter) -> Resul
         "=https",
         "--retry",
         "3",
+        "--retry-all-errors",
         "--connect-timeout",
         "30",
         // A terminal gets curl's bar; a window its meter, read for the step's ring; anything else stays quiet.

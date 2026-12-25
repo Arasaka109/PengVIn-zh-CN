@@ -293,7 +293,17 @@ fn compiled_for_this_card(fatbin: Fatbin<'_>) -> Option<Vec<u8>> {
         .flatten()
         .find_map(|folder| std::fs::read(compiled_in(folder, architecture).join(compiled_name(&name))).ok());
     if found.is_none() {
-        tracing::warn!(name, card = architecture.series(), "NVIDIA ships this DLSS kernel without code for the card. Run pengvin setup");
+        if folders.into_iter().flatten().any(|folder| has_compiled_kernels(folder, architecture)) {
+            tracing::debug!(name, card = architecture.series(), "NVIDIA ships this DLSS kernel without code for the card");
+        } else {
+            tracing::warn!(name, card = architecture.series(), "NVIDIA ships this DLSS kernel without code for the card. Run pengvin setup");
+        }
     }
     found
+}
+
+fn has_compiled_kernels(folder: &Path, architecture: Architecture) -> bool {
+    std::fs::read_dir(compiled_in(folder, architecture)).is_ok_and(|entries| {
+        entries.flatten().any(|entry| entry.file_name().to_string_lossy().ends_with(".txt"))
+    })
 }

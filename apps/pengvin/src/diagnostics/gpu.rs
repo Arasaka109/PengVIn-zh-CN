@@ -190,7 +190,8 @@ pub fn collect(evidence: &Evidence<'_>) -> Collected {
         .find_map(|message| match message {
             Message::GpuFault { title } => Some(title.as_ref()),
             _ => None,
-        });
+        })
+        .filter(|title| **title != Title::default());
     let device_lost = evidence
         .said
         .iter()
@@ -213,7 +214,7 @@ pub fn collect(evidence: &Evidence<'_>) -> Collected {
     stood.extend(amd.reached.take());
     let nvidia = nvidia::facts(&evidence.kernel.xids, evidence.title_pid);
     let on_nvidia = evidence.gpus.iter().any(|gpu| gpu.vendor == NVIDIA);
-    if device_lost && on_nvidia {
+    if on_nvidia && (device_lost || !nvidia.xids.is_empty()) {
         stood.extend(nvidia::wrote(kernel.as_deref(), !nvidia.xids.is_empty()));
         stood.extend(evidence.log.and_then(nvidia::refused));
     }

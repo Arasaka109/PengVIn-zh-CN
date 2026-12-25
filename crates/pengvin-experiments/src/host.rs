@@ -126,7 +126,7 @@ impl Host {
         let mut db = Connection::open(path.join("host.sqlite"))?;
         db.busy_timeout(Duration::from_secs(3))?;
         db.execute_batch(
-            "PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA temp_store=MEMORY;",
+            "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA temp_store=MEMORY;",
         )?;
         db.execute_batch(SCHEMA)?;
         Self::index_samples(&mut db)?;

@@ -2336,6 +2336,7 @@ impl<'a> Recipe<'a> {
         self.program = super::native::fix_low_gi(&self.code, &self.options)
             .or_else(|| super::imposters::sharpen(self.id, &self.code, self.mip_bias))
             .or_else(|| super::hit_cutouts::take_turns(self.id, &self.code))
+            .or_else(|| super::fog_tiles::keep_on_screen(self.id, &self.code))
             .map_or(Program::Title, Program::Corrected);
     }
 

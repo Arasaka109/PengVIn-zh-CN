@@ -26,6 +26,7 @@ use pengvin_linux::thread::collect::{Syscall, syscall_name};
 use modules::{Code, File, Modules};
 use process::{Region, Seen, Snapshot};
 
+const TITLE_FRAMES: usize = 4;
 const PATIENCE: Duration = Duration::from_secs(3);
 const RELATED_WITHIN: Duration = Duration::from_secs(5);
 const STALLED_WITHIN: Duration = Duration::from_secs(60);
@@ -1064,6 +1065,14 @@ impl Collector {
                         .frames
                         .iter()
                         .take(most)
+                        .chain(
+                            walked
+                                .frames
+                                .iter()
+                                .skip(most)
+                                .filter(|placed| placed.frame.origin == Origin::Title)
+                                .take(TITLE_FRAMES),
+                        )
                         .map(|placed| placed.frame.clone())
                         .collect(),
                     end: if walked.frames.len() > most {
