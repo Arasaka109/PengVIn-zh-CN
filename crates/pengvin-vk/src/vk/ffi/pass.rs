@@ -105,11 +105,22 @@ pub struct VkPlayAgainPENGVIN {
     pub pad: u32,
     pub pLaunches: *const VkLaunchAgainPENGVIN,
     pub pMarks: *const u32,
+    pub pMarkAddresses: *const u64,
     pub pSends: *const u64,
 }
 
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+#[allow(non_snake_case)]
+pub struct VkPieceBeginPENGVIN {
+    pub list: VkCommandBuffer,
+    pub piece: u32,
+    pub passes: u32,
+}
+
+const _: () = assert!(size_of::<VkPieceBeginPENGVIN>() == 16);
 const _: () = assert!(size_of::<VkLaunchAgainPENGVIN>() == 32);
-const _: () = assert!(size_of::<VkPlayAgainPENGVIN>() == 48);
+const _: () = assert!(size_of::<VkPlayAgainPENGVIN>() == 56);
 
 pub const LATE_MARKS: u32 = 0x10000;
 pub const STARTS_LIST: u32 = 0x20000;
@@ -117,6 +128,9 @@ pub const OUTER: u32 = u32::MAX;
 
 pub type PFN_vkAwaitPassesPENGVIN = unsafe extern "system" fn(VkCommandBuffer, u32, u32, *const u32, Stale) -> super::VkResult;
 pub type PFN_vkKeepCommandsPENGVIN = unsafe extern "system" fn(VkCommandBuffer) -> super::VkResult;
+pub type PFN_vkCmdBeginPiecePENGVIN = unsafe extern "system" fn(VkCommandBuffer, *const VkPieceBeginPENGVIN) -> super::VkResult;
+pub type PFN_vkCmdEndPiecePENGVIN = unsafe extern "system" fn(VkCommandBuffer) -> super::VkResult;
+pub type PFN_vkChangePiecePENGVIN = unsafe extern "system" fn(VkCommandBuffer, u32, u32, *const u32) -> super::VkResult;
 pub type PFN_vkPlayAgainPENGVIN = unsafe extern "system" fn(VkCommandBuffer, *const VkPlayAgainPENGVIN) -> super::VkResult;
 pub type PFN_vkCmdBeginPassPENGVIN = unsafe extern "system" fn(VkCommandBuffer, *const VkPassBeginPENGVIN);
 pub type PFN_vkCmdEndPassPENGVIN = unsafe extern "system" fn(VkCommandBuffer, *const VkPassEndPENGVIN);

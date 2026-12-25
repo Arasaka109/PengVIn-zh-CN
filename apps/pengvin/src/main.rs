@@ -256,6 +256,12 @@ fn main() -> ExitCode {
     }
     let window = maps_the_title().then(|| pengvin_linux::mem::hold(pengvin_linux::mem::SPACE));
     let _logging = crate::logging::init();
+    #[cfg(feature = "launcher")]
+    if window.is_some() {
+        let prefs = gui::preferences::Preferences::load().ok();
+        let code = prefs.as_ref().map_or("", |p| p.language());
+        pengvin_core::hud::set_menu_zh_cn(pengvin_gui::locale::chosen(code).code == "zh_CN");
+    }
     pengvin_linux::sys::register_exit_flush(crate::logging::flush);
     pengvin_linux::crash::register_log_pending(
         crate::logging::pending_flag(),

@@ -96,6 +96,7 @@ impl Score {
         let now = crate::frame::current();
         let mut shape = frame.shape(given);
         let plan = shape.as_ref().and_then(|shape| kept::find(shape, now)).inspect(|_| sends::note(Note::Kept));
+        let known = plan.is_some();
         clock.lap(Note::FindNs);
         let plan = plan.unwrap_or_else(|| {
             let landed = fuse::landed();
@@ -110,8 +111,8 @@ impl Score {
         clock.lap(Note::BuildNs);
         let reached = frame.reached(given, &plan);
         clock.lap(Note::ReachNs);
-        let family = self.family.filter(|_| passes.is_some() && !reached.anywhere() && ready::wanted(vk));
-        let kept = family.and_then(|family| Some((family, Parts::of(&frame, given, &plan)?)));
+        let family = self.family.filter(|_| passes.is_some() && ready::wanted(vk));
+        let kept = family.and_then(|family| Some((family, Parts::of(&frame, given, &plan, known)?)));
         let (result, reached, lease) = perform(vk, (&frame, given), &plan, (passes, self.family), reached, kept, (list, cmd));
         *held(&self.played) = Played {
             seen: Seen { look, mapped: frame.mapped() },
@@ -183,7 +184,7 @@ fn perform(
     (list, own): Lists,
 ) -> (Result<(), VkResult>, Arc<Reached>, Option<Lease>) {
     tape::stand_in(list, 0);
-    let found = kept.as_ref().and_then(|(family, parts)| ready::find(*family, plan, parts, &reached));
+    let found = kept.as_ref().and_then(|(family, parts)| ready::find(vk, *family, plan, parts, &reached));
     if let Some(found) = found {
         match found.reached(reached) {
             Some(mut now) => {
@@ -203,17 +204,21 @@ fn perform(
                 sends::note(Note::Ready);
                 return (Ok(()), Arc::clone(&now), Some(found.lend(&now)));
             }
-            None => reached = frame.reached(given, plan),
+            None => {
+                found.leave();
+                reached = frame.reached(given, plan);
+            }
         }
     }
     let fresh = kept.and_then(|(family, parts)| Some((ready::fresh(vk, family, plan)?, parts)));
     reached.number(fresh.as_ref().map_or_else(|| number(plan.nodes), |(fresh, _)| fresh.first()));
     let cmd = fresh.as_ref().map_or(own, |(fresh, _)| fresh.cmd());
-    let result = record(vk, (frame, given, family), plan, passes, &reached, (cmd, fresh.is_some()));
+    let recorded = record(vk, (frame, given, family), plan, passes, &reached, (cmd, fresh.is_some()));
+    let (result, whole) = recorded.map_or_else(|refused| (Err(refused), false), |whole| (Ok(()), whole));
     let reached = Arc::new(reached);
     let lease = fresh.filter(|_| result.is_ok()).map(|(fresh, parts)| {
         tape::stand_in(list, cmd);
-        fresh.lend(parts, &reached)
+        fresh.lend(parts, &reached, whole)
     });
     (result, reached, lease)
 }
@@ -293,6 +298,8 @@ struct Hand<'a> {
     cmd: VkCommandBuffer,
     seat: Seat,
     marks: Option<Marks>,
+    keeps: bool,
+    whole: bool,
 }
 
 impl Hand<'_> {
@@ -360,6 +367,9 @@ impl Hand<'_> {
             if !matches!(pass.body, Body::Launch(_)) {
                 self.seat.rise(vk, cmd);
             }
+            let kept = self.keeps && ready::is_piece(turn, self.marks_late, &pass.body);
+            let begun = kept && ready::begin(vk, cmd, 0, 0, 0) == VK_SUCCESS;
+            self.whole &= begun == kept;
             match &pass.body {
                 Body::Launch(launch) => {
                     launch.record(vk, cmd, &mut self.seat);
@@ -373,6 +383,9 @@ impl Hand<'_> {
                 Body::Hits(step) => step.record(vk, cmd),
                 Body::Ordered(step) => step.record(vk, cmd),
                 Body::Nothing => {}
+            }
+            if begun {
+                self.whole &= ready::end(vk, cmd) == VK_SUCCESS;
             }
             self.seat = Seat::default();
         }
@@ -394,7 +407,7 @@ fn record(
     passes: Option<Passes>,
     reached: &Reached,
     (cmd, keeps): (VkCommandBuffer, bool),
-) -> Result<(), VkResult> {
+) -> Result<bool, VkResult> {
     vk.try_begin_command_buffer_for(cmd, 0, || None)?;
     if let Some(keep) = vk.fns.keep_commands.filter(|_| keeps) {
         match unsafe { keep(cmd) } {
@@ -403,7 +416,7 @@ fn record(
         }
     }
     let rooms = vk.fns.await_passes.is_some();
-    let mut hand = Hand { vk, frame, given, passes, reached, marks_late: marks_late && rooms, rooms, cmd, seat: Seat::default(), marks: Marks::of(cmd, turns.len(), family) };
+    let mut hand = Hand { vk, frame, given, passes, reached, marks_late: marks_late && rooms, rooms, cmd, seat: Seat::default(), marks: Marks::of(cmd, turns.len(), family), keeps, whole: true };
     turns.iter().zip(0..).for_each(|(turn, at)| hand.turn(at, turn));
     if let Some(marks) = hand.marks.take() {
         marks.close(keeps);
@@ -421,7 +434,8 @@ fn record(
     for (why, crowded) in [(Note::GuardedCall, false), (Note::GuardedMany, true)] {
         sends::count(why, turns.iter().filter(|turn| turn.guard.is_some() && turn.crowded == crowded).count() as u64);
     }
-    vk.try_end_command_buffer(cmd)
+    let whole = hand.whole;
+    vk.try_end_command_buffer(cmd).map(|()| whole)
 }
 
 pub(in crate::d3d12x) fn settle(cmds: &[VkCommandBuffer]) -> Result<(), VkResult> {

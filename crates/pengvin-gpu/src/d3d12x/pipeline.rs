@@ -741,7 +741,11 @@ impl ObjectCell {
         programs: impl FnOnce() -> [u32; 4],
         make: impl FnOnce() -> Option<Arc<Binding>>,
     ) -> Option<Arc<Binding>> {
-        let _waiting = if self.made() { None } else { pengvin_linux::title_wait::begin(programs) };
+        let made = self.made();
+        if !made && pengvin_win32::psm::ending() {
+            return None;
+        }
+        let _waiting = if made { None } else { pengvin_linux::title_wait::begin(programs) };
         self.bound
             .get_or_init(|| {
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(make)).ok().flatten().map(CachedBinding::new)

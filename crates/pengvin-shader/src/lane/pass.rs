@@ -824,6 +824,7 @@ impl Rebuild<'_> {
 }
 
 pub(super) fn rebuild(old: &Func) -> Func {
+    super::stop_if_closing();
     let g = Graph::of(old);
     let stands = equal_phis(old, &g);
     let live = needed(old, &g.order);

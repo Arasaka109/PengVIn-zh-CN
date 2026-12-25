@@ -960,7 +960,7 @@ impl HeavySemaphore {
                     let free = pengvin_linux::mem::available() as u64;
                     room = HeavyRoom::Bytes(free.saturating_sub(GIB).saturating_sub(held.bytes));
                 }
-                if room.fits(charge) {
+                if room.fits(charge) || pengvin_win32::psm::ending() {
                     break;
                 }
                 by_rss || charge != 0

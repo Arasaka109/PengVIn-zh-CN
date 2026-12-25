@@ -494,6 +494,7 @@ static BACKEND: OnceLock<Result<VkBackend, String>> = OnceLock::new();
 static PRESENT_COUNT: AtomicU64 = AtomicU64::new(0);
 
 fn init_backend() -> Result<VkBackend, String> {
+    pengvin_shader::lane::stop_when(pengvin_win32::psm::ending);
     super::twins::register();
     let mut why = String::new();
     let made = make_backend(&mut why).ok_or_else(|| {

@@ -279,10 +279,6 @@ impl Reached {
         self.plan.has(&self.known, turn)
     }
 
-    pub(super) fn anywhere(&self) -> bool {
-        self.whole
-    }
-
     pub(super) fn told(&self, turn: &Turn, at: u32) -> bool {
         turn.marks && self.plan.marks_late
             || !turn.waits.is_empty()

@@ -20,6 +20,8 @@ pub enum Stage {
     Kernel,
     /// NVK or its Nouveau module is not built yet.
     Setup,
+    /// The Nouveau module was set up by another PengVIn, of other patches.
+    Update,
     /// Both are built, and the card still runs another kernel driver or an older module.
     Switch,
     /// The card runs the module, and goes back to its driver unless the player keeps it.
@@ -51,7 +53,7 @@ pub fn stage(settings: &Settings, driver: &Driver, gpus: &[Gpu], stable: bool) -
     // An older NVK is built again before the title starts, as RADV is.
     let built = matches!(nvk.installed(), Installed::Current | Installed::Stale);
     if !built || !module.current() {
-        return Some(Stage::Setup);
+        return Some(if built && module.outdated() { Stage::Update } else { Stage::Setup });
     }
     Some(match nouveau::current() {
         true if nouveau::pending() => Stage::Keep,

@@ -233,6 +233,18 @@ fn is_graphics_sid(sid: u32) -> bool {
 
 /// The text of one of the page's own title or static description hashes.
 fn own_text(hash: u32) -> Option<&'static [u8]> {
+    let raw = source_text(hash)?;
+    match hash & 0xffff_0000 {
+        0x5056_0000 | H_GFX_GROUP | H_GFX_TITLE | H_GFX_DESC | H_SECTION | save_names::TEXT => {
+            Some(zh::label(raw))
+        }
+        _ => Some(raw),
+    }
+}
+
+mod zh;
+
+fn source_text(hash: u32) -> Option<&'static [u8]> {
     if hash == H_DESC_MARK && let Some(key) = marker::key() {
         return Some(intern(&format!("Saves this moment for a problem report you review after playing. {key} marks during play.")));
     }
@@ -713,7 +725,7 @@ fn described(hash: u32) -> Option<*const u8> {
     let setting = tabs::settings().find(|setting| setting.desc.hash() == hash)?;
     let note = setting.note.and_then(|note| note());
     let pinned = setting.keys().iter().any(|key| config::pinned(key));
-    focused_help(setting, note, pinned).map(|text| intern(&text).as_ptr())
+    focused_help(setting, note, pinned).map(|text| intern(&zh::translate(&text)).as_ptr())
 }
 
 fn focused_help(setting: &tabs::Setting, note: Option<String>, pinned: bool) -> Option<String> {

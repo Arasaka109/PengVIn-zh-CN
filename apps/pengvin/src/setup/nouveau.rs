@@ -19,8 +19,9 @@ macro_rules! patches {
     };
 }
 
-const FILES: [(&str, &[u8]); 24] = patches![
+const FILES: [(&str, &[u8]); 25] = patches![
     "build-nouveau.sh",
+    "nouveau.sed",
     "nouveau.patch",
     "nouveau-pages.patch",
     "nouveau-queue.patch",
@@ -157,6 +158,11 @@ impl Module {
         std::fs::read_to_string(self.stamp()).is_ok_and(|stamp| stamp == version())
     }
 
+    /// Whether the module was set up by another PengVIn, of other patches.
+    pub fn outdated(&self) -> bool {
+        self.present() && !self.current()
+    }
+
     pub fn plan(&self) -> String {
         if self.current() {
             return "current".into();
@@ -231,7 +237,8 @@ impl Module {
 
 /// The version `build-nouveau.sh` gives a module made of these files.
 pub fn version() -> String {
-    let mut sums = FILES.map(|(_, content)| tool::sha256(content) + "\n");
+    let patches = FILES.iter().filter(|(name, _)| *name != "build-nouveau.sh");
+    let mut sums: Vec<_> = patches.map(|(_, content)| tool::sha256(content) + "\n").collect();
     sums.sort_unstable();
     tool::sha256(sums.concat().as_bytes())
 }

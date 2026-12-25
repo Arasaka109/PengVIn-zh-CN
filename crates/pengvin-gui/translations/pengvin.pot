@@ -230,6 +230,10 @@ msgid "Needs Linux 7.2, 7.3 or 7.4."
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
+msgid "Needs a driver update."
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
 msgid "NVIDIA’s driver comes back in 3 minutes."
 msgstr ""
 
@@ -243,6 +247,10 @@ msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Set up the preview"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Update driver"
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint

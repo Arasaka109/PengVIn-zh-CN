@@ -1,3 +1,5 @@
+use std::sync::atomic::AtomicU64;
+
 use pengvin_core::gpu::nvidia::Plan;
 use smallvec::SmallVec;
 
@@ -66,6 +68,7 @@ pub(super) struct Planned {
     pub every: Vec<u64>,
     pub marks_late: bool,
     pub places: Option<Vec<u32>>,
+    pub rests: AtomicU64,
     bits: Vec<u32>,
     over: Vec<u64>,
 }
@@ -720,6 +723,7 @@ pub(super) fn plan(frame: &Frame, card: &Plan, passes: bool) -> Planned {
     }
     let places = in_waves().then_some(places);
     Planned {
+        rests: AtomicU64::new(0),
         nodes: nodes as u32,
         places,
         runs,

@@ -2533,6 +2533,26 @@ pub(crate) fn send_streamed_now() -> Result<(), VkResult> {
     Ok(())
 }
 
+/// Sends what the title's next submission would bring along: its images, its uploads and the descriptors written since the last one.
+pub(super) fn send_prologue_now() -> Result<(), VkResult> {
+    let Some(vk) = backend::get() else { return Ok(()) };
+    let clocks = &vk.clocks;
+    let mut pauses = crate::vk::tape::AGAIN_AFTER.into_iter();
+    while let Some(Uploads { p, work, compacts, urgent }) = uploads(clocks, vk, GRAPHICS)? {
+        let done = completed_lanes(clocks);
+        let lane = if work.needs_graphics() { GRAPHICS } else { work_lane(clocks, &done, GRAPHICS) };
+        let work = match record_prologue_cmd(vk, p, lane, done[lane], work, compacts, Tail::Prologue(urgent), #[cfg(feature = "frame-work")] None) {
+            Ok(work) => work,
+            Err(res) if recorded_again(clocks, res, &mut pauses) => continue,
+            Err(res) => return Err(res),
+        };
+        let streamed = submit_standalone_prologue(clocks, vk, lane, work, None, None)?;
+        streamed_submitted(streamed);
+        break;
+    }
+    Ok(())
+}
+
 const BESIDE_BYTES: u64 = 512 << 10;
 
 fn send_uploads_beside(clocks: &'static Clocks, vk: &backend::VkBackend, lane: usize) -> Result<(), VkResult> {

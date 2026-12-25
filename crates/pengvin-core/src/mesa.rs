@@ -95,7 +95,7 @@ impl Driver {
     fn own_flags(self) -> &'static [&'static str] {
         match self {
             Self::Radv => &[],
-            Self::Nvk => &["-Drust_args=-Ccodegen-units=1,-Ctarget-cpu=native"],
+            Self::Nvk => &["-Drust_args=-Ccodegen-units=1 -Ctarget-cpu=native"],
         }
     }
 

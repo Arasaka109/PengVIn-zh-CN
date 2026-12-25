@@ -3429,6 +3429,7 @@ fn screenshots(app: &App, surface: &pengvin_gui::Offscreen, folder: &Path) -> st
         ("stable", PreviewStage::Nightly),
         ("card", PreviewStage::Card),
         ("setup", PreviewStage::Setup),
+        ("update", PreviewStage::Update),
         ("ready", PreviewStage::Ready),
     ] {
         app.app().set_preview(stage);

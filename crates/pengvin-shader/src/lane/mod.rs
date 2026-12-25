@@ -41,6 +41,7 @@ mod warp;
 use std::cell::RefCell;
 use crate::lane::maps::{HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::OnceLock;
 
 use crate::gfx10::Instruction;
 use crate::spirv::{CompiledShader, LiteralSamplerSlot, MESH_ROW_WORDS, ShaderOptions, ShaderStage, mesh_row};
@@ -66,6 +67,18 @@ fn specialized(opts: &ShaderOptions, bit: u32) -> bool {
 
 thread_local! {
     static REFUSAL: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+static CLOSING: OnceLock<fn() -> bool> = OnceLock::new();
+
+pub fn stop_when(closing: fn() -> bool) {
+    let _ = CLOSING.set(closing);
+}
+
+fn stop_if_closing() {
+    if CLOSING.get().is_some_and(|closing| closing()) {
+        std::panic::resume_unwind(Box::new("the title is closing"));
+    }
 }
 
 type Literals = Vec<([u32; 4], bool)>;
