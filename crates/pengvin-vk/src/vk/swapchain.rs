@@ -3,7 +3,6 @@ use std::sync::{Arc, OnceLock};
 use crate::frame::{
     CompositionClock, CompositionQuery, CompositionTiming, PresentAttempt, PresentMetrics,
 };
-use crate::pacing::Target;
 use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
 use super::VkError;
@@ -1879,9 +1878,12 @@ impl SwapchainPresenter {
 
         let present_id = self.present_ids.is_ok().then(|| super::reflex::present_id(title_frame));
         let timing_asked = present_id.is_some() && self.present_timing.is_ok() && super::shown::may_time(swapchain);
-        let aimed = plan.map(|p| p.target).filter(|t| self.present_at && t.not_before != 0 && shown_in_order(self.present_mode));
+        // Given no time, Mesa's Wayland swapchain asks for half a millisecond before the next refresh. A compositor that
+        // picks its picture earlier misses that refresh each time, and vsync halves the rate: ask for the frame at once.
+        let not_before = (self.present_at && shown_in_order(self.present_mode))
+            .then(|| plan.map(|p| p.target.not_before).filter(|&t| t != 0).unwrap_or_else(crate::frame::monotonic_ns));
         let domain = self.present_timing.unwrap_or_default();
-        let timing = present_timing(aimed, domain, |t| {
+        let timing = present_timing(not_before, domain, |t| {
             super::shown::to_domain(self.ctx, swapchain, self.present_timing.ok()?, t)
         });
         let timings = VkPresentTimingsInfoEXT {
@@ -2065,12 +2067,12 @@ fn timing_from_surface(res: i32, supported: bool, stages: u32) -> Result<(), &'s
 /// hands a present's timing to it) and Mesa's Wayland swapchain take just under half a refresh off a time with it,
 /// gamescope half of the window's cycle, which its frame limiter lengthens; with it, frames went out a refresh before
 /// their target.
-pub(super) fn present_timing(aimed: Option<Target>, domain: u64, to_domain: impl FnOnce(u64) -> Option<u64>) -> VkPresentTimingInfoEXT {
+pub(super) fn present_timing(not_before: Option<u64>, domain: u64, to_domain: impl FnOnce(u64) -> Option<u64>) -> VkPresentTimingInfoEXT {
     VkPresentTimingInfoEXT {
         sType: VK_STRUCTURE_TYPE_PRESENT_TIMING_INFO_EXT,
         pNext: std::ptr::null(),
         flags: 0,
-        targetTime: aimed.and_then(|t| to_domain(t.not_before)).unwrap_or(0),
+        targetTime: not_before.and_then(to_domain).unwrap_or(0),
         timeDomainId: domain,
         presentStageQueries: VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_OUT_BIT_EXT,
         targetTimeDomainPresentStage: VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_OUT_BIT_EXT,

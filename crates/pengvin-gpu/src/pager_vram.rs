@@ -155,6 +155,7 @@ struct Budget {
     ceiling: u64,
     retain: u64,
     share: u64,
+    starved: bool,
     short: Option<Instant>,
 }
 
@@ -172,6 +173,7 @@ impl Budget {
         pager_card: bool,
         restorable: u64,
         held: u64,
+        waiting: u64,
     ) {
         let previous = self.sampled.replace(now);
         let recently_above = std::mem::take(&mut self.above_floor)
@@ -182,17 +184,23 @@ impl Budget {
         let gtt_free = sample.gtt_total.saturating_sub(sample.gtt_used);
         self.share = heap.as_ref().map_or(0, share_of);
         let lack = self.share.saturating_sub(held);
+        let starved = waiting >= GROWTH;
+        self.starved = starved;
+        let starved_floor = (self.share / 4 / GROWTH) * GROWTH;
         let mut placement_room = 0;
         let mut owed = 0;
         let mut short = sample.displaced() != 0;
+        let mut starved_drain = false;
         let (room, urgent, evicting) = heap.as_ref().map_or((0, false, sample.displaced() != 0), |card| {
             let heap = card.budget;
             let free = sample.card_free(heap.free);
-            let room = free.saturating_sub(heap.reserve);
+            let room = heap.beyond(sample, heap.reserve);
             let floor = heap.headroom + GROWTH;
+            let promote_floor = (2 * heap.headroom).max(floor) + GROWTH;
             self.above_floor = free >= floor;
-            short |= free < heap.headroom / 2;
-            if pager_card && lack != 0 {
+            starved_drain = starved && free < promote_floor && held > starved_floor;
+            short |= free < heap.headroom / 2 || starved_drain;
+            if pager_card && lack != 0 && !starved {
                 owed = lack.min(card.room(sample, PagerRequest::Share)) / GROWTH * GROWTH;
             }
             if self.above_floor && pager_card {
@@ -222,11 +230,10 @@ impl Budget {
         self.short = if short { self.short.or(Some(now)) } else { None };
         let waited = self.short.is_some_and(|since| now.duration_since(since) >= SHORT_AT_MOST);
         let keeps = !waited && self.share != 0 && held <= self.share;
-        let room = if sample.evicted_vram == 0 { room } else { 0 };
         let preallocate = self.preallocation.limit(now, if gtt_tight { 0 } else { room });
         let place = self.placement.limit(now, placement_room);
         let place = place.min(room.max(restorable));
-        self.pressure = if (urgent || evicting) && !keeps {
+        self.pressure = if (urgent || evicting || starved_drain) && !keeps {
             Pressure::Drain
         } else if preallocate != 0 {
             self.ceiling += preallocate;
@@ -793,11 +800,21 @@ pub fn refresh_budget(pager_card: bool) -> Pressure {
     let issued = store(|s| s.issued);
     let sample = crate::d3d12x::accounts::refresh_budget();
     let heap = crate::um::pager_heap();
+    let waiting = crate::um::geometry_and_targets_waiting();
     store(|s| {
         use pengvin_core::diagnostics::perf::shared::Gauge;
         pengvin_core::diagnostics::perf::title::gauge(Gauge::PagerBytes, s.counts.slab_bytes);
         pengvin_core::diagnostics::perf::title::gauge(Gauge::PagerSkips, s.counts.budget_skips);
-        s.budget.update(Instant::now(), sample, heap, issued, pager_card, s.restorable(), s.counts.slab_bytes);
+        s.budget.update(
+            Instant::now(),
+            sample,
+            heap,
+            issued,
+            pager_card,
+            s.restorable(),
+            s.counts.slab_bytes,
+            waiting,
+        );
         if s.budget.pressure != Pressure::Drain {
             s.draining_slab = None;
         }
@@ -934,7 +951,7 @@ pub unsafe fn bind_live(Reserved(g): Reserved, a: usize, b: usize) -> Bind {
 }
 
 pub fn returns_one() -> bool {
-    let (pressure, keeps) = store(|s| (s.budget.pressure, s.counts.slab_bytes < s.budget.share));
+    let (pressure, keeps) = store(|s| (s.budget.pressure, !s.budget.starved && s.counts.slab_bytes < s.budget.share));
     STREAMED_RETURNS.on()
         && matches!(pressure, Pressure::Open | Pressure::OnDemand)
         && (keeps || crate::um::take_streamed_room(BLOCK as u64))
@@ -943,9 +960,9 @@ pub fn returns_one() -> bool {
 pub fn wait_in_ram(blocks: usize) {
     const ROOM: u64 = 4 * GROWTH;
     let (waits, owed) = crate::um::pager_heap().filter(|_| blocks != 0).map_or((0, 0), |heap| {
-        let (held, share) = store(|s| (s.counts.slab_bytes, s.budget.share));
+        let (held, share, starved) = store(|s| (s.counts.slab_bytes, s.budget.share, s.budget.starved));
         let asked = (blocks * BLOCK) as u64;
-        let owed = share.saturating_sub(held).min(asked.next_multiple_of(GROWTH));
+        let owed = if starved { 0 } else { share.saturating_sub(held).min(asked.next_multiple_of(GROWTH)) };
         ((heap.capacity / 6).saturating_sub(held).min(ROOM).min(asked), owed)
     });
     crate::um::streamed_wait(waits, owed);
@@ -1295,6 +1312,22 @@ pub(crate) fn waiting_bytes() -> u64 {
 pub(crate) struct Upload {
     id: u64,
     staging: Option<crate::vk::VkBufferAlloc>,
+    writes: Vec<Write>,
+}
+
+impl Upload {
+    pub(crate) fn recorded(&mut self) {
+        self.writes = Vec::new();
+    }
+
+    pub(crate) fn give_back(mut self) {
+        let writes = std::mem::take(&mut self.writes);
+        store(|s| {
+            s.requeue(self.id, writes);
+            STAGED.store(!s.pending.is_empty(), Ordering::Release);
+            s.counts.upload_failed += 1;
+        });
+    }
 }
 
 impl Drop for Upload {
@@ -1396,7 +1429,7 @@ pub(crate) fn record(vk: &crate::d3d12x::backend::VkBackend, cmd: crate::vk::ffi
         (writes, spare, id, buffers)
     });
     if writes.is_empty() {
-        drop(Upload { id, staging: spare });
+        drop(Upload { id, staging: spare, writes });
         return None;
     }
     let (steps, total, all) = plan(&writes);
@@ -1420,7 +1453,7 @@ pub(crate) fn record(vk: &crate::d3d12x::backend::VkBackend, cmd: crate::vk::ffi
                         s.counts.upload_failed += 1;
                     });
                     tracing::error!(bytes = total, "pager vram: no staging buffer for the title's writes; they wait for the next prologue");
-                    drop(Upload { id, staging: None });
+                    drop(Upload { id, staging: None, writes: Vec::new() });
                     return None;
                 }
             }
@@ -1488,7 +1521,7 @@ pub(crate) fn record(vk: &crate::d3d12x::backend::VkBackend, cmd: crate::vk::ffi
         s.counts.uploads += 1;
         s.counts.uploaded_bytes += all;
     });
-    Some(Upload { id, staging })
+    Some(Upload { id, staging, writes })
 }
 
 #[cfg(test)]

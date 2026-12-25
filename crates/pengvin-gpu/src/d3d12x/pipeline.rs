@@ -777,6 +777,7 @@ pub(crate) struct PipelineState {
     pub depth_bounds: bool,
     pub vrs_mode: VrsMode,
     pub regeneration: Option<crate::external::rr::Role>,
+    pub counts_draws: bool,
     derived_parts: Option<u8>,
     depth_flags: u8,
     mesh_batch_depth: bool,
@@ -1298,6 +1299,7 @@ impl PipelineState {
             strip_cut: 0,
             root_flags: None,
             regeneration: None,
+            counts_draws: false,
             compute: false,
             mesh: false,
             storage: true,
@@ -3086,6 +3088,9 @@ fn classify_vrs_mode(programs: &GraphicsPrograms) -> VrsMode {
     if resolves { VrsMode::FullRes } else { VrsMode::Auto }
 }
 
+/// Culls the lights and windows of distant buildings and writes the counts of the draws that tint them.
+const COUNTS_LIGHT_DRAWS: u32 = 0x45c8_3551;
+
 fn build_compute_pso(mut cs: NativeProgram, compact: bool) -> PipelineState {
     super::pro_shadows::apply(&mut cs);
     super::sun_rays::apply(&mut cs);
@@ -3111,6 +3116,7 @@ fn build_compute_pso(mut cs: NativeProgram, compact: bool) -> PipelineState {
             user: StageUser { kind: StageKind::Compute, sgprs },
         }),
         regeneration,
+        counts_draws: shipped == COUNTS_LIGHT_DRAWS,
         compute: true,
         wave32,
         ..PipelineState::new(&PIPELINE_FUNCTIONS, PipelineKind::Compute(ComputeTemplate::new(program)))

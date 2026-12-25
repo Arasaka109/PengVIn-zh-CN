@@ -12,7 +12,8 @@ const UNSEEN: u32 = 0x3a83_126f;
 /// with it once it is about in front of the surface.
 const FACED: (u32, u32) = (0xf8, 0x3e22_f983);
 const LITERAL: u32 = 0xff;
-const SGPRS: u32 = 106;
+/// The scalar registers a weight can be in: the general ones and `vcc`.
+const SGPRS: u32 = 108;
 /// How far the test at the end of the round is from its jump, and the one for the probe already tried from the
 /// round's start, in words.
 const NEAR: usize = 24;

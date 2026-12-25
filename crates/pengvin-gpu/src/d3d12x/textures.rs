@@ -3982,15 +3982,28 @@ pub(crate) fn gpu_write_jobs(spans: impl IntoIterator<Item = (u64, u64)>) -> Vec
         .collect()
 }
 
+struct Retiled {
+    id: u64,
+    image: Arc<NativeImage>,
+    runs: Vec<(u32, u32, u32)>,
+}
+
 pub(crate) struct RetileHold {
-    _images: Vec<Arc<NativeImage>>,
+    retiled: Vec<Retiled>,
+    images: Vec<Arc<NativeImage>>,
     _gpu_writes: Vec<GpuWriteGuard>,
     _sources: Vec<crate::vk::VkBufferAlloc>,
 }
 
 impl RetileHold {
     pub(crate) fn with_capacity(cap: usize) -> Self {
-        Self { _images: Vec::with_capacity(cap), _gpu_writes: Vec::new(), _sources: Vec::new() }
+        Self { retiled: Vec::with_capacity(cap), images: Vec::new(), _gpu_writes: Vec::new(), _sources: Vec::new() }
+    }
+
+    pub(super) fn give_back(self) {
+        for done in &self.retiled {
+            requeue_runs(done.id, &done.image, &done.runs);
+        }
     }
 
     pub(super) fn record(&mut self, cmd: VkCommandBuffer, jobs: Vec<RetileJob>) {
@@ -4020,7 +4033,7 @@ impl RetileJob {
         use crate::vk::ffi::{VK_ERROR_MEMORY_MAP_FAILED, VK_ERROR_OUT_OF_DEVICE_MEMORY, VK_ERROR_OUT_OF_HOST_MEMORY};
         let retry = matches!(why, crate::vk::VkError::Vulkan(_, VK_ERROR_OUT_OF_HOST_MEMORY | VK_ERROR_OUT_OF_DEVICE_MEMORY | VK_ERROR_MEMORY_MAP_FAILED));
         if retry {
-            requeue_runs(self, runs);
+            requeue_runs(self.id, &self.image, runs);
         }
         tracing::warn!(%why, va = format_args!("{:#x}", self.va), mip = runs[0].0, retry, "retile not recorded");
     }
@@ -4054,7 +4067,7 @@ fn record_retile_job(
     let mut copied = None;
     if let Some(what) = copy_source {
         let Some(copy) = source_from_cpu(ctx, src_va, source_len, what) else {
-            requeue_runs(&job, &job.runs);
+            requeue_runs(job.id, &job.image, &job.runs);
             return;
         };
         copied = Some(copy.device_address);
@@ -4182,7 +4195,7 @@ fn record_retile_job(
                 continue;
             }
         }
-        if let Err(why) = upload.level(mip, mip, layer, count, &mut hold._images) {
+        if let Err(why) = upload.level(mip, mip, layer, count, &mut hold.images) {
             job.refused(pending, &why);
             break;
         }
@@ -4190,7 +4203,7 @@ fn record_retile_job(
         converted(mip, count);
         pending = &pending[1..];
     }
-    hold._images.push(job.image);
+    hold.retiled.push(Retiled { id: job.id, image: job.image, runs: job.runs });
     if let Some(g) = job.gpu_write {
         hold._gpu_writes.push(g);
     }
@@ -4207,21 +4220,20 @@ fn retile_again(job: &RetileJob, runs: &[(u32, u32, u32)]) {
             "retile not recorded: no memory for the level; it is asked for again at the next prologue"
         );
     }
-    requeue_runs(job, runs);
+    requeue_runs(job.id, &job.image, runs);
 }
 
-fn requeue_runs(job: &RetileJob, runs: &[(u32, u32, u32)]) {
-    let id = job.id;
+fn requeue_runs(id: u64, image: &Arc<NativeImage>, runs: &[(u32, u32, u32)]) {
     let queued = {
         let mut store = write_store();
-        let Some(e) = store.entries.get_mut(&id).filter(|e| e.vk_image.as_ref().is_some_and(|i| Arc::ptr_eq(i, &job.image))) else {
+        let Some(e) = store.entries.get_mut(&id).filter(|e| e.vk_image.as_ref().is_some_and(|i| Arc::ptr_eq(i, image))) else {
             return;
         };
         for &(mip, layer, count) in runs {
             let start = e.index(mip, layer);
             e.levels[start..start + count as usize].iter_mut().for_each(Level::invalidate);
         }
-        let queue = if job.image.urgent_init_pending() { promote(id, e) } else { e.queue() };
+        let queue = if image.urgent_init_pending() { promote(id, e) } else { e.queue() };
         queue.then_some(id)
     };
     if let Some(id) = queued {

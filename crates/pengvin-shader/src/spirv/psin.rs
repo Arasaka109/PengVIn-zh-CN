@@ -534,7 +534,7 @@ impl Lanes {
         let is_exec = |o: Option<&Operand>| o.and_then(scalar_code) == Some(EXEC_LO);
         let saved = |me: &Self, o: Option<&Operand>| o.and_then(scalar_code).and_then(|c| me.saved.get(&c).copied());
         let mut wrote_exec = name.starts_with("v_cmpx");
-        scalars_written(fields, |c| wrote_exec |= c == EXEC_LO);
+        scalars_written(fields, name, |c| wrote_exec |= c == EXEC_LO);
         let saveexec = name.contains("_saveexec_");
         let (dst, src) = match fields {
             Fields::Sop { dst, src, .. } => (dst.as_ref(), src.as_slice()),
@@ -583,7 +583,7 @@ impl Lanes {
             None
         };
         if !self.saved.is_empty() {
-            scalars_written(fields, |c| {
+            scalars_written(fields, name, |c| {
                 if c != EXEC_LO {
                     self.saved.remove(&c);
                     self.saved.remove(&c.wrapping_sub(1));
@@ -616,7 +616,7 @@ fn scalar_code(o: &Operand) -> Option<u8> {
     }
 }
 
-fn scalars_written(f: &Fields, mut visit: impl FnMut(u8)) {
+fn scalars_written(f: &Fields, name: &str, mut visit: impl FnMut(u8)) {
     let mut op = |o: &Option<Operand>| {
         if let Some(Operand::Scalar { code, dwords }) = *o {
             for k in 0..dwords.max(1) {
@@ -628,7 +628,9 @@ fn scalars_written(f: &Fields, mut visit: impl FnMut(u8)) {
         Fields::Sop { dst, .. } => op(dst),
         Fields::Smem { data, .. } => op(data),
         Fields::Valu(v) => {
-            op(&v.dst);
+            if !name.starts_with("v_cmpx") {
+                op(&v.dst);
+            }
             op(&v.carry);
         }
         _ => {}
@@ -733,7 +735,7 @@ impl Coverage {
                 _ => {}
             }
         }
-        scalars_written(f, |c| {
+        scalars_written(f, name, |c| {
             self.facts.remove(&c);
         });
         if let Some((d, kind, p)) = learned {
@@ -949,7 +951,7 @@ pub(crate) fn plan(
 
     let prim_kept = !cfg.blocks.iter().flat_map(|b| &b.insts).any(|i| {
         let mut hit = false;
-        scalars_written(&i.fields(wave64), |c| hit |= c == prim_mask);
+        scalars_written(&i.fields(wave64), i.name().unwrap_or(""), |c| hit |= c == prim_mask);
         hit
     });
 

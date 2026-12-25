@@ -53,7 +53,7 @@ pub fn stage(settings: &Settings, driver: &Driver, gpus: &[Gpu], stable: bool) -
     if !built || !module.current() {
         return Some(Stage::Setup);
     }
-    Some(match nouveau::runs(&module.file()) {
+    Some(match nouveau::current() {
         true if nouveau::pending() => Stage::Keep,
         true => Stage::Ready,
         false => Stage::Switch,

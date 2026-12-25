@@ -5,6 +5,7 @@ use std::process::{Command, Output, Stdio};
 use pengvin_core::paths;
 use pengvin_linux::priority::{FOLDERS, socket};
 
+use crate::run::nouveau::refused;
 use crate::setup::tool;
 
 static PROGRAM: &[u8] = include_bytes!("../../pengvin-priority/signed/pengvin-priority");
@@ -26,7 +27,6 @@ chmod 700 "$folder/program"
 shift 2
 "$folder/program" "$@""#;
 const DISMISSED: i32 = 126;
-const REFUSED: i32 = 127;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum State {
@@ -148,7 +148,6 @@ pub fn ask(on: bool) -> Asked {
     tracing::warn!(status = %output.status, said = %said.trim(), "CPU priority");
     match output.status.code() {
         Some(DISMISSED) => Asked::Dismissed,
-        Some(REFUSED) => Asked::Failed("This desktop didn’t ask for your password.".into()),
-        _ => Asked::Failed(said.lines().next().unwrap_or("It stopped without saying why.").to_owned()),
+        _ => Asked::Failed(refused(&said).or(said.lines().next()).unwrap_or("It stopped without saying why.").to_owned()),
     }
 }

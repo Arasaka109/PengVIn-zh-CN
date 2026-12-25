@@ -29,6 +29,8 @@ impl Target {
 pub struct Shortcut {
     target: Target,
     exe: String,
+    /// The executable itself, which a shortcut made before the distrobox was entered names.
+    direct: Option<String>,
     start: String,
     options: String,
     artwork: Vec<(&'static str, Vec<u8>)>,
@@ -50,6 +52,7 @@ impl Shortcut {
         Self::prepare(
             target,
             &exe,
+            super::Distrobox::current().as_ref(),
             &std::env::current_dir()?,
             config,
             profile,
@@ -60,6 +63,7 @@ impl Shortcut {
     fn prepare(
         target: Target,
         exe: &Path,
+        distrobox: Option<&super::Distrobox>,
         start: &Path,
         config: &Path,
         profile: Option<&str>,
@@ -76,6 +80,19 @@ impl Shortcut {
         if let Some(profile) = profile {
             options.push_str(&format!(" --profile {}", quote(profile)?));
         }
+        let direct = quote(path_text(exe)?)?;
+        let (exe, direct) = match distrobox {
+            // Steam runs on the host, which may lack the box's libraries. Its LD_PRELOAD is not for distrobox.
+            Some(distrobox) => {
+                options = format!(
+                    "-u LD_PRELOAD {} enter -n {} -- {direct} {options}",
+                    quote(&distrobox.enter)?,
+                    quote(&distrobox.name)?
+                );
+                (quote("/usr/bin/env")?, Some(direct))
+            }
+            None => (direct, None),
+        };
         let icon = match target {
             Target::Launcher => pengvin_gui::ICON_LARGE,
             Target::Title => pengvin_gui::TITLE_ICON_LARGE,
@@ -126,7 +143,8 @@ impl Shortcut {
         }
         Ok(Self {
             target,
-            exe: quote(path_text(exe)?)?,
+            exe,
+            direct,
             start: quote(path_text(start)?)?,
             options,
             artwork,
@@ -204,11 +222,18 @@ impl Shortcut {
         );
         let name = vdf::string(self.target.name());
         let exe = vdf::string(&self.exe);
-        let found = entries.iter().position(|(_, value)| match value {
-            Value::Map(entry) => {
-                vdf::get(entry, "AppName") == Some(&name) && vdf::get(entry, "Exe") == Some(&exe)
-            }
-            _ => false,
+        let naming = |exe: &Value| {
+            entries.iter().position(|(_, value)| match value {
+                Value::Map(entry) => {
+                    vdf::get(entry, "AppName") == Some(&name) && vdf::get(entry, "Exe") == Some(exe)
+                }
+                _ => false,
+            })
+        };
+        let found = naming(&exe).or_else(|| {
+            self.direct
+                .as_deref()
+                .and_then(|direct| naming(&vdf::string(direct)))
         });
         let mut entry = match found {
             Some(index) => match &entries[index].1 {

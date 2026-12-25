@@ -2701,10 +2701,6 @@ msgid "Remove {mod}?"
 msgstr "Remover {mod}?"
 
 #: crates/pengvin-gui/ui/mods.slint
-msgid "Remove {count} disabled mods?"
-msgstr "Remover {count} mods desativados?"
-
-#: crates/pengvin-gui/ui/mods.slint
 msgid "Needed by {mods}."
 msgstr "Necessário para {mods}."
 
@@ -7405,6 +7401,10 @@ msgid "Couldn’t delete the photo: {error}"
 msgstr "Não foi possível excluir a foto: {error}"
 
 #: apps/pengvin/src/gui/preview.rs
+msgid "Building the driver. You are logged out when it’s ready."
+msgstr "Montando o driver. Quando terminar, sua sessão é encerrada."
+
+#: apps/pengvin/src/gui/preview.rs
 msgid "The graphics card stopped in your last session."
 msgstr "A placa de vídeo parou na sua última sessão."
 
@@ -9355,8 +9355,16 @@ msgid "The switch failed, so NVIDIA’s driver came back."
 msgstr "A troca falhou, então o driver da NVIDIA voltou."
 
 #: apps/pengvin/src/run/nouveau.rs
-msgid "Secure Boot blocks the module PengVIn builds. Turn it off in the BIOS."
-msgstr "O Secure Boot bloqueia o módulo que o PengVIn compila. Desligue-o na BIOS."
+msgid "Secure Boot needs a key enrolled on this PC to sign PengVIn’s module. Without one, turn it off in the BIOS."
+msgstr "O Secure Boot precisa de uma chave cadastrada neste PC para assinar o módulo do PengVIn. Sem ela, desligue-o na BIOS."
+
+#: apps/pengvin/src/run/nouveau.rs
+msgid "With Secure Boot on, switch the driver in the launcher."
+msgstr "Com o Secure Boot ligado, troque o driver pelo launcher."
+
+#: apps/pengvin/src/run/nouveau.rs
+msgid "The driver did not build. The log is /var/lib/pengvin/nouveau/build.log."
+msgstr "O driver não pôde ser montado. O registro está em /var/lib/pengvin/nouveau/build.log."
 
 #: apps/pengvin/src/run/nouveau.rs
 msgid "A switch is still waiting for you to log in."
@@ -11687,6 +11695,10 @@ msgstr "Removendo {name}…"
 #: apps/pengvin/src/setup/nouveau.rs
 msgid "The Nouveau module builds on Linux 7.2, 7.3 and 7.4 only."
 msgstr "O módulo Nouveau só compila no Linux 7.2, 7.3 e 7.4."
+
+#: apps/pengvin/src/setup/nouveau.rs
+msgid "The kernel’s source on this PC was changed. Set up the preview again."
+msgstr "O código do kernel neste PC foi alterado. Prepare a prévia de novo."
 
 #: apps/pengvin/src/setup/nouveau.rs
 msgid "Install the headers of the kernel you are running (linux-headers or kernel-devel), then try again."

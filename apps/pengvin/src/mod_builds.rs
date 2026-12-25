@@ -390,7 +390,7 @@ impl Source {
         }
         let status = cargo.status().context("cargo")?;
         if !status.success() {
-            let why = log.and_then(last_error).unwrap_or_else(|| format!("cargo {status}"));
+            let why = log.and_then(build_error).unwrap_or_else(|| format!("cargo {status}"));
             match log {
                 Some(log) => bail!("{} did not build: {why}. The build log is {}.", spec.name, log.display()),
                 None => bail!("{} did not build: {why}", spec.name),
@@ -657,13 +657,38 @@ fn on_path(program: &str, path: &OsString) -> bool {
     std::env::split_paths(path).any(|folder| folder.join(program).is_file())
 }
 
-/// The last line of a cargo log that says what failed.
-fn last_error(log: &Path) -> Option<String> {
-    let text = fs::read_to_string(log).ok()?;
-    text.lines()
-        .rev()
-        .find(|line| line.starts_with("error"))
-        .map(|line| line.trim().to_owned())
+/// The line of a cargo log that says what failed.
+pub(crate) fn build_error(log: &Path) -> Option<String> {
+    let text = fs::read(log).ok()?;
+    let text = String::from_utf8_lossy(&text);
+    let error = text.lines().find(|line| line.starts_with("error"));
+    let cause = match error {
+        // Cargo names only the script here.
+        Some(line) if line.starts_with("error: failed to run custom build command") => script_error(&text).or(error),
+        Some(_) => error,
+        None => text.lines().rev().find(|line| !line.trim().is_empty()),
+    };
+    cause.map(|line| line.trim().to_owned())
+}
+
+/// What the C or C++ compiler of a failed build script said, else what the script did.
+fn script_error(text: &str) -> Option<&str> {
+    // Cargo shows a compiler's output as warnings of the package: `warning: vise@0.2.3: a.cpp:1:10: fatal error: ...`.
+    let compiler = text.lines().find_map(|line| {
+        let (package, said) = line.strip_prefix("warning: ")?.split_once(": ")?;
+        (package.contains('@') && said.contains("error: ")).then_some(said)
+    });
+    compiler.or_else(|| {
+        let mut said = text
+            .lines()
+            .map(str::trim)
+            .skip_while(|line| *line != "--- stderr")
+            .skip(1)
+            .filter(|line| !line.is_empty());
+        let first = said.next()?;
+        // A panic's message is on the line after its place.
+        if first.starts_with("thread '") { said.next() } else { Some(first) }
+    })
 }
 
 /// The model and features of the first CPU in `cpuinfo`, which a native build depends on.

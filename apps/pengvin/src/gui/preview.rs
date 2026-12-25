@@ -12,6 +12,10 @@ use crate::run::preview::{self, Stage, Trouble};
 use crate::setup::Step;
 use crate::setup::nouveau::Module;
 
+fn building() {
+    post(|app| app.app().set_message(s(en("Building the driver. You are logged out when it’s ready."))));
+}
+
 fn shown(stage: Option<Stage>) -> PreviewStage {
     match stage {
         None => PreviewStage::None,
@@ -108,12 +112,12 @@ impl App {
         let module = preview.then(|| {
             let state = self.state.borrow();
             let loaded = state.snapshot.as_ref()?.loaded.as_ref().ok()?;
-            Some(Module::of(&loaded.resolved.settings).file())
+            Some(Module::of(&loaded.resolved.settings))
         });
         match module {
             Some(None) => {}
-            Some(module) => self.ask_driver(move || nouveau::ask(module.as_deref())),
-            None => self.ask_driver(|| nouveau::ask(None)),
+            Some(module) => self.ask_driver(move || nouveau::ask(module.as_ref(), building)),
+            None => self.ask_driver(|| nouveau::ask(None, || {})),
         }
     }
 

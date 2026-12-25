@@ -331,6 +331,7 @@ impl ControllerWorker {
                         None => ControllerFamily::Disconnected,
                         Some(id) if pads.is_sony(id) => ControllerFamily::PlayStation,
                         Some(id) if pads.is_nintendo(id) => ControllerFamily::Nintendo,
+                        Some(id) if pads.is_steam(id) => ControllerFamily::Steam,
                         _ => ControllerFamily::Xbox,
                     };
                     if shown_family != Some(family) || !actions.is_empty() {

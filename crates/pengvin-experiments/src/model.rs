@@ -1285,6 +1285,22 @@ impl Execution {
         self.measurements.iter().map(|m| m.measured_ms).sum()
     }
 
+    /// True when the failure was a transient network drop or timeout while downloading
+    /// experiment payloads, rather than a local disk/setup error.
+    pub fn transient_download(&self) -> bool {
+        matches!(self.failure, Some(Failure::Source))
+            && !self.gpu_failed()
+            && self.stopped.as_ref().is_some_and(|s| {
+                s.stage == Stage::Downloading
+                    && s.reason.as_deref().is_some_and(|r| {
+                        r.starts_with("Download interrupted after ")
+                            || r == "The download reached its 90-second limit"
+                            || r == "The connection dropped during download"
+                            || r.starts_with("The host closed the connection during download")
+                    })
+            })
+    }
+
     pub fn pass_mismatch(&self, exp: &Experiment, pass: usize) -> Option<([u32; 2], [u32; 2])> {
         let m = self.measurements.get(pass)?;
         let requested = exp.config(m.variant).resolution?;

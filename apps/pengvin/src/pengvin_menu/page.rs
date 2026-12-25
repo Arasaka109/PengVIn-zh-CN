@@ -166,6 +166,7 @@ menu_text! {
     H_DIS_UPS_OFF = 0x5056_070c, c"Requires upscaling.";
     H_DIS_NEED_FSR4 = 0x5056_0718, c"Requires AMD FSR 4.";
     H_DIS_NEED_XEFG = 0x5056_0719, c"Requires Intel XeFG.";
+    H_DIS_NEED_TAAU = 0x5056_071a, c"Requires Built-in TAAU.";
     H_DIS_FRAME_GEN = 0x5056_070f, c"Choose FSR, DLSS or XeSS upscaling.";
     H_DIS_UPS_ACTIVE_AA = 0x5056_070d, c"Controlled by the upscaler.";
     H_DIS_RT_NOT_LOADED = 0x5056_0710, c"Requires Load Ray Tracing in the PengVIn launcher.";

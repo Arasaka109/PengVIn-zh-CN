@@ -901,7 +901,7 @@ fn experiment_profile(config: Option<&Path>, profile: Option<&str>, card: Option
 #[cfg(feature = "launcher")]
 /// Whether NVK built here can run the title as an experiment needs it: with the patched Nouveau module.
 fn builds_nvk(gpu: Option<&run::driver::Gpu>) -> bool {
-    gpu.is_some_and(|gpu| run::nouveau::of(gpu) == run::nouveau::Module::Patched)
+    gpu.is_some_and(|gpu| matches!(run::nouveau::of(gpu), run::nouveau::Module::Patched | run::nouveau::Module::Older))
         && crate::setup::mesa::missing(Mesa::Nvk).is_none()
 }
 #[cfg(feature = "launcher")]

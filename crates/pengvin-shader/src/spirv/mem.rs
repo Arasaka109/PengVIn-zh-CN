@@ -3107,7 +3107,7 @@ impl<'a> LoweringCtx<'a> {
     }
 
     fn d16_narrow_raw32(&mut self, value: u32, nfmt: u32) -> u32 {
-        let (u32_ty, f32_ty, bool_ty, vec2_ty) = (self.b.ty_u32(), self.b.ty_f32(), self.b.ty_bool(), self.b.ty_vec2_f32());
+        let (u32_ty, f32_ty, bool_ty) = (self.b.ty_u32(), self.b.ty_f32(), self.b.ty_bool());
         let zero = self.b.const_u32(0);
         let c1 = self.b.const_u32(1);
         let c5 = self.b.const_u32(5);
@@ -3122,9 +3122,7 @@ impl<'a> LoweringCtx<'a> {
         let clamped_s = self.b.glsl(u32_ty, GLSL_S_CLAMP, &[value, min_s, max_s]);
         let sint = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[clamped_s, max_u]);
         let f = self.b.bitcast(f32_ty, value);
-        let zf = self.b.const_f32(0.0);
-        let v2 = self.b.composite_construct(vec2_ty, &[f, zf]);
-        let rtz = self.b.glsl(u32_ty, GLSL_PACK_HALF_2X16, &[v2]);
+        let rtz = self.half_bits_toward_zero(f);
         let nan = self.b.emit_res(OP_IS_NAN, bool_ty, &[f]);
         let sign_bit = self.b.const_u32(0x8000);
         let high = self.b.emit_res(OP_SHIFT_RIGHT_LOGICAL, u32_ty, &[value, c16]);

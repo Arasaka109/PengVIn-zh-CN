@@ -2171,14 +2171,15 @@ fn record_prologue_body(
     tail: Tail,
 ) -> Result<RecordedPrologue, (VkResult, Vec<ImageInit>)> {
     let streamed = !matches!(tail, Tail::Urgent(_) | Tail::Uploads);
+    let copied = tail.copied();
     let barred = streamed && in_order::own();
     if barred {
         memory_barrier(cmd);
     }
     // Placed chunks' copies first: the retiles below may read a chunk placed since the last
     // prologue, from card memory. The upload ends with a barrier.
-    let vram = match tail {
-        Tail::Uploads | Tail::Prologue(_) | Tail::AfterDma(_) => crate::pager_vram::record(vk, cmd),
+    let mut vram = match tail {
+        Tail::Uploads | Tail::Prologue(_) | Tail::AfterDma(..) => crate::pager_vram::record(vk, cmd),
         Tail::Streamed | Tail::Urgent(_) => None,
     };
     if !inits.is_empty() {
@@ -2210,7 +2211,7 @@ fn record_prologue_body(
     memory_barrier(cmd);
     let mut commits = None;
     match tail {
-        Tail::Prologue(batch) | Tail::AfterDma(batch) => {
+        Tail::Prologue(batch) | Tail::AfterDma(batch, _) => {
             commits = crate::d3d12x::bindless_split::record_prologue_commits_synced(vk, cmd);
             let mut late = ImageWork::default();
             for job in URGENT_QUEUE.sync_before_submit(batch, commits.is_some()) {
@@ -2245,8 +2246,16 @@ fn record_prologue_body(
         }
     }
     if let Err(res) = vk.try_end_command_buffer(cmd) {
+        if res != crate::vk::ffi::VK_ERROR_DEVICE_LOST {
+            wait_for_copies(vk, copied);
+            clear_urgent_init_pending(&inits);
+            used.give_back();
+            commits.into_iter().for_each(crate::d3d12x::bindless_split::Commits::give_back);
+            vram.into_iter().for_each(crate::pager_vram::Upload::give_back);
+        }
         return Err((res, inits));
     }
+    vram.iter_mut().for_each(crate::pager_vram::Upload::recorded);
     Ok(RecordedPrologue {
         barred,
         descriptors_only: !required && streamed.is_none() && commits.is_some(),
@@ -2259,6 +2268,24 @@ fn record_prologue_body(
         vram,
         streamed,
     })
+}
+
+fn wait_for_copies(vk: &backend::VkBackend, copied: Option<(VkSemaphore, u64)>) {
+    if let Some((sem, value)) = copied
+        && let Err(res) = vk.ctx.wait_card(sem, value)
+    {
+        tracing::warn!(res, "the copies a refused prologue follows were not waited for");
+    }
+}
+
+fn recorded_again(clocks: &Clocks, res: VkResult, pauses: &mut impl Iterator<Item = std::time::Duration>) -> bool {
+    if res == crate::vk::ffi::VK_ERROR_DEVICE_LOST || clocks.prologue_failure.get().is_some() {
+        return false;
+    }
+    let Some(pause) = pauses.next() else { return false };
+    tracing::warn!(res, "the driver refused the commands required before a submission, which are recorded again");
+    std::thread::sleep(pause);
+    true
 }
 
 fn publish_failure(
@@ -2311,16 +2338,14 @@ fn record_prologue_cmd(
     let cmd = match opened {
         Ok(cmd) => cmd,
         Err(res) => {
-            // Unrecorded work can still be returned under the prologue lock,
-            // except after DMA, where the retry would lose its semaphore wait.
-            if res != crate::vk::ffi::VK_ERROR_DEVICE_LOST && !matches!(tail, Tail::AfterDma(_)) {
+            if res != crate::vk::ffi::VK_ERROR_DEVICE_LOST {
+                wait_for_copies(vk, tail.copied());
                 work.put_back();
                 return Err(res);
             }
             return Err(prologue_failure(&vk.clocks, "opening", res, &work.inits, || drop(p)));
         }
     };
-    let streamed_only = matches!(tail, Tail::Streamed);
     let record = || record_prologue_body(vk, cmd, work, compacts, tail);
     #[cfg(feature = "frame-work")]
     let record = || super::work::prologue(mark, lane, cmd, record);
@@ -2328,7 +2353,8 @@ fn record_prologue_cmd(
         Ok(rec) => Ok(Inline { rec, p }),
         Err((res, inits)) => {
             p.lanes[lane].spare.push((cmd, 0));
-            if streamed_only && inits.is_empty() && res != crate::vk::ffi::VK_ERROR_DEVICE_LOST {
+            if res != crate::vk::ffi::VK_ERROR_DEVICE_LOST {
+                ImageWork { inits, retiles: Vec::new() }.put_back();
                 return Err(res);
             }
             Err(prologue_failure(&vk.clocks, "recording", res, &inits, || drop(p)))
@@ -2517,24 +2543,32 @@ fn flush_after_dma(clocks: &'static Clocks, vk: &backend::VkBackend, from: usize
     for r in &retiles {
         crate::d3d12x::textures::prepare_retile_job(r);
     }
-    crate::d3d12x::textures::prepare_pending_unlocked();
-    crate::d3d12x::bindless_split::sync_table_writes();
-    let p = clocks.lock_prologue();
-    crate::d3d12x::bindless_split::sync_table_writes();
-    let (work, popped_batch) = collect_images(retiles);
-    if work.is_empty() && !pending_commits(popped_batch) {
-        return clocks.prologue_failure.get().copied().map_or(Ok(()), Err);
+    let mut retiles = retiles;
+    let mut pauses = crate::vk::tape::AGAIN_AFTER.into_iter();
+    loop {
+        crate::d3d12x::textures::prepare_pending_unlocked();
+        crate::d3d12x::bindless_split::sync_table_writes();
+        let p = clocks.lock_prologue();
+        crate::d3d12x::bindless_split::sync_table_writes();
+        let (work, popped_batch) = collect_images(std::mem::take(&mut retiles));
+        if work.is_empty() && !pending_commits(popped_batch) {
+            return clocks.prologue_failure.get().copied().map_or(Ok(()), Err);
+        }
+        let done = completed_lanes(clocks);
+        let lane = if work.needs_graphics() {
+            GRAPHICS
+        } else {
+            work_lane(clocks, &done, from)
+        };
+        let work = match record_prologue_cmd(vk, p, lane, done[lane], work, Vec::new(), Tail::AfterDma(popped_batch, after), #[cfg(feature = "frame-work")] None) {
+            Ok(work) => work,
+            Err(res) if recorded_again(clocks, res, &mut pauses) => continue,
+            Err(res) => return Err(res),
+        };
+        let streamed = submit_standalone_prologue(clocks, vk, lane, work, Some(after), None)?;
+        streamed_submitted(streamed);
+        return Ok(());
     }
-    let done = completed_lanes(clocks);
-    let lane = if work.needs_graphics() {
-        GRAPHICS
-    } else {
-        work_lane(clocks, &done, from)
-    };
-    let work = record_prologue_cmd(vk, p, lane, done[lane], work, Vec::new(), Tail::AfterDma(popped_batch), #[cfg(feature = "frame-work")] None)?;
-    let streamed = submit_standalone_prologue(clocks, vk, lane, work, Some(after), None)?;
-    streamed_submitted(streamed);
-    Ok(())
 }
 
 // Lock order, prologue path: `clocks.prologue` -> `URGENT_QUEUE.state` (leaf) / texture store / `ENGINE` (leaf) -> `clocks.lanes[lane].lock` -> `VkQueueHandle::lock`.
@@ -2552,9 +2586,18 @@ pub(crate) struct UrgentSlotCopy {
 enum Tail {
     Uploads,
     Prologue(u64),
-    AfterDma(u64),
+    AfterDma(u64, (VkSemaphore, u64)),
     Streamed,
     Urgent(Vec<UrgentSlotCopy>),
+}
+
+impl Tail {
+    fn copied(&self) -> Option<(VkSemaphore, u64)> {
+        match self {
+            Self::AfterDma(_, after) => Some(*after),
+            _ => None,
+        }
+    }
 }
 
 const MAX_URGENT_BATCH: usize = 64;
@@ -2912,9 +2955,13 @@ fn submit_urgent_batch(
                     order.urgent_failed(handle);
                 }
             }
-            // A waiting submitter can already have recorded the descriptor commit.
-            // It cannot consume a retry posted to the next prologue.
-            finish.fail(clocks, "opening", res, &work.inits);
+            if res == crate::vk::ffi::VK_ERROR_DEVICE_LOST {
+                finish.fail(clocks, "opening", res, &work.inits);
+            } else {
+                tracing::warn!(res, "the driver refused an urgent retile batch: it waits for the next prologue");
+                work.put_back();
+                finish.finish();
+            }
             return;
         }
     };
@@ -2948,7 +2995,13 @@ fn submit_urgent_batch(
                     order.urgent_failed(handle);
                 }
             }
-            finish.fail(clocks, "recording", res, &inits);
+            if res == crate::vk::ffi::VK_ERROR_DEVICE_LOST {
+                finish.fail(clocks, "recording", res, &inits);
+            } else {
+                tracing::warn!(res, "the driver refused an urgent retile batch: it waits for the next prologue");
+                ImageWork { inits, retiles: Vec::new() }.put_back();
+                finish.finish();
+            }
             return;
         }
     };
@@ -3152,18 +3205,25 @@ fn uploads(clocks: &'static Clocks, vk: &backend::VkBackend, lane: usize) -> Res
 pub(super) fn before_frame(lane: usize, mark: Option<crate::frame::PresentMark>) -> Result<(), VkResult> {
     let Some(vk) = backend::get() else { return Ok(()) };
     let clocks = &vk.clocks;
-    let Some(Uploads { p, work, compacts, urgent }) = uploads(clocks, vk, GRAPHICS)? else { return Ok(()) };
-    let done = completed_lanes(clocks);
-    let lane = if work.needs_graphics() {
-        GRAPHICS
-    } else if super::queue::card_waits_running() {
-        work_lane(clocks, &done, lane)
-    } else {
-        lane
-    };
-    let work = record_prologue_cmd(vk, p, lane, done[lane], work, compacts, Tail::Prologue(urgent), #[cfg(feature = "frame-work")] mark)?;
-    let streamed = submit_standalone_prologue(clocks, vk, lane, work, None, mark)?;
-    streamed_submitted(streamed);
+    let mut pauses = crate::vk::tape::AGAIN_AFTER.into_iter();
+    while let Some(Uploads { p, work, compacts, urgent }) = uploads(clocks, vk, GRAPHICS)? {
+        let done = completed_lanes(clocks);
+        let lane = if work.needs_graphics() {
+            GRAPHICS
+        } else if super::queue::card_waits_running() {
+            work_lane(clocks, &done, lane)
+        } else {
+            lane
+        };
+        let work = match record_prologue_cmd(vk, p, lane, done[lane], work, compacts, Tail::Prologue(urgent), #[cfg(feature = "frame-work")] mark) {
+            Ok(work) => work,
+            Err(res) if recorded_again(clocks, res, &mut pauses) => continue,
+            Err(res) => return Err(res),
+        };
+        let streamed = submit_standalone_prologue(clocks, vk, lane, work, None, mark)?;
+        streamed_submitted(streamed);
+        break;
+    }
     Ok(())
 }
 
@@ -3287,7 +3347,8 @@ fn submit_inner(
     let mut inline_prologue: Option<Inline<RecordedPrologue, PrologueGuard>> = None;
     let mut standalone_streamed = None;
 
-    if needs_prologue
+    let mut pauses = crate::vk::tape::AGAIN_AFTER.into_iter();
+    while needs_prologue
         && let Some(Uploads { p, work, compacts, urgent }) = uploads(clocks, vk, lane)?
     {
         let done = completed_lanes(clocks);
@@ -3318,12 +3379,17 @@ fn submit_inner(
             None
         };
         let target = standalone.unwrap_or(lane);
-        let work = record_prologue_cmd(vk, p, target, done[target], work, compacts, Tail::Prologue(urgent), #[cfg(feature = "frame-work")] mark)?;
+        let work = match record_prologue_cmd(vk, p, target, done[target], work, compacts, Tail::Prologue(urgent), #[cfg(feature = "frame-work")] mark) {
+            Ok(work) => work,
+            Err(res) if recorded_again(clocks, res, &mut pauses) => continue,
+            Err(res) => return Err(res),
+        };
         if standalone.is_some() {
             standalone_streamed = Some(submit_standalone_prologue(clocks, vk, target, work, None, mark)?);
         } else {
             inline_prologue = Some(work);
         }
+        break;
     }
     if let Some(streamed) = standalone_streamed {
         streamed_submitted(streamed);
@@ -4241,6 +4307,8 @@ mod recording_generation_tests {
 
     #[test]
     fn old_submit_cleanup_preserves_a_reused_buffer() {
+        use super::super::readback::{TestSemaphore, drain_for_test};
+        let sem = TestSemaphore::new();
         for (cmd, allocator_discarded) in [(0x2195_0001, false), (0x2195_0002, true)] {
             let old = opened(cmd);
             let batch = deferred(&[cmd]);
@@ -4263,16 +4331,19 @@ mod recording_generation_tests {
                 })));
             });
 
-            batch.submitted(0, (0, 42));
+            batch.submitted(0, (sem.handle(), 42));
 
             let preserved = (
                 next.get() > old && turn(cmd) == next.get(),
                 super::super::readback::recorded_on(&[cmd]),
                 passed_points(&[cmd]).is_err(),
             );
-            pending.take().unwrap().submitted(0, (0, 43));
+            pending.take().unwrap().submitted(0, (sem.handle(), 43));
             assert_eq!(passed_points(&[cmd]).unwrap()[0], 43);
             discarded(&[cmd]);
+            let (copies, vals) = drain_for_test(sem.handle(), 43);
+            assert_eq!(copies, [(cmd as u64 + 0x100, vec![0x55; 4])]);
+            assert_eq!(vals, [(cmd as u64 + 0x200, vec![0x77; 4])]);
 
             assert_eq!(
                 preserved,

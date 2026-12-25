@@ -1,5 +1,6 @@
 //! The phone table (ABI v1.7): one mod's apps on the in-game phone, served by [`crate::phone`].
 
+use std::mem::MaybeUninit;
 use std::sync::Arc;
 
 use pengvin_mod::phone::{
@@ -14,10 +15,8 @@ use crate::phone::{self, Does, Face, Icon, Kind, Listing, Why};
 const MOST_KEY: usize = 64;
 const MOST_NAME: usize = 128;
 const STATE_SIZE: usize = 24;
-const FLAGS: u32 = PhoneApp::LOCKED | PhoneApp::MARK | PhoneApp::OVERLAY;
+const FLAGS: u32 = PhoneApp::LOCKED | PhoneApp::MARK | PhoneApp::OVERLAY | PhoneApp::LANDSCAPE | PhoneApp::ROTATES;
 
-// A grown struct needs a read of only the fields a mod's `size` covers.
-const _: () = assert!(size_of::<PhoneApp>() == PhoneApp::SIZE_V1_7 as usize);
 const _: () = assert!(size_of::<PhoneState>() == STATE_SIZE);
 const _: () = assert!(ICON_MOST == phone::ICON_MAX_SIDE);
 
@@ -56,6 +55,10 @@ impl phone::App for Ffi {
 
     fn wheel(&self, notches: i32) {
         self.call(|a| a.on_wheel.map(|f| unsafe { f(a.user, notches) }));
+    }
+
+    fn rotated(&self, landscape: bool) {
+        self.call(|a| a.on_rotated.map(|f| unsafe { f(a.user, landscape) }));
     }
 
     fn closed(&self, why: Why) {
@@ -100,7 +103,8 @@ unsafe extern "C" fn prepare(ctx: usize) -> bool {
 /// # Safety
 /// What `app` lends can be read.
 unsafe fn listing(app: &PhoneApp) -> Option<Listing> {
-    if app.flags & !FLAGS != 0 || app.reserved != 0 {
+    let rotates = app.flags & PhoneApp::ROTATES != 0;
+    if app.flags & !FLAGS != 0 || app.reserved != 0 || rotates && app.on_rotated.is_none() {
         return None;
     }
     // SAFETY: as the caller promises.
@@ -132,6 +136,8 @@ unsafe fn listing(app: &PhoneApp) -> Option<Listing> {
         face,
         locked: app.flags & PhoneApp::LOCKED != 0,
         mark: app.flags & PhoneApp::MARK != 0,
+        landscape: app.flags & PhoneApp::LANDSCAPE != 0,
+        rotates,
         does,
     })
 }
@@ -140,11 +146,22 @@ unsafe extern "C" fn add(ctx: usize, app: *const PhoneApp) -> u32 {
     // SAFETY: the table's `ctx`.
     let Some(c) = (unsafe { mod_ctx(ctx) }) else { return 0 };
     // SAFETY: the mod lends a table that starts with its `size`, for this call only.
-    if app.is_null() || unsafe { app.cast::<u32>().read_unaligned() } < PhoneApp::SIZE_V1_7 {
+    let size = if app.is_null() { 0 } else { unsafe { app.cast::<u32>().read_unaligned() } };
+    if size < PhoneApp::SIZE_V1_7 {
         return 0;
     }
-    // SAFETY: `size` says the v1.7 fields are there; they are copied before returning.
-    let app = unsafe { app.read_unaligned() };
+    let mut whole = MaybeUninit::<PhoneApp>::zeroed();
+    // Whole versions of it only: a size between two would leave a part of a callback.
+    let len = match size as usize {
+        size if size >= size_of::<PhoneApp>() => size_of::<PhoneApp>(),
+        _ => PhoneApp::SIZE_V1_7 as usize,
+    };
+    // SAFETY: `size` says that much of it is there, copied before returning; a field that is not is
+    // null, none or 0, which each can be.
+    let app = unsafe {
+        std::ptr::copy_nonoverlapping(app.cast::<u8>(), whole.as_mut_ptr().cast(), len);
+        whole.assume_init()
+    };
     // SAFETY: as above.
     let key = unsafe { app.key.text(MOST_KEY) }.filter(|k| !k.is_empty() && !k.contains(char::is_control));
     let (Some(key), Some(listing)) = (key, unsafe { listing(&app) }) else { return 0 };
@@ -164,10 +181,11 @@ unsafe extern "C" fn remove(ctx: usize, id: u32) -> bool {
 }
 
 unsafe extern "C" fn mark(ctx: usize, id: u32, flags: u32) -> bool {
+    let has = |flag| flags & flag != 0;
     // SAFETY: the table's `ctx`.
     unsafe { owner(ctx, id) }.is_some()
-        && flags & !FLAGS == 0
-        && phone::mark_app(id, flags & PhoneApp::LOCKED != 0, flags & PhoneApp::MARK != 0)
+        && !has(!FLAGS)
+        && phone::mark_app(id, has(PhoneApp::LOCKED), has(PhoneApp::MARK))
 }
 
 unsafe extern "C" fn paint(ctx: usize, id: u32, rgba: *const u8, len: usize) -> bool {
@@ -190,19 +208,28 @@ unsafe extern "C" fn close(ctx: usize, id: u32) -> bool {
     unsafe { owner(ctx, id) }.is_some() && phone::close_app(id)
 }
 
+/// Those of `flags` that are on.
+fn all(flags: &[(bool, u32)]) -> u32 {
+    flags.iter().filter(|(on, _)| *on).fold(0, |all, (_, flag)| all | flag)
+}
+
 unsafe extern "C" fn state(_: usize, out: *mut PhoneState) -> bool {
     // SAFETY: the mod's struct, which starts with its `size`.
     if out.is_null() || (unsafe { out.cast::<u32>().read_unaligned() } as usize) < STATE_SIZE {
         return false;
     }
     let doing = phone::doing();
-    let flag = |on: bool, flag: u32| if on { flag } else { 0 };
+    let flags = [
+        (doing.home, PhoneState::HOME),
+        (doing.free, PhoneState::FREE),
+        (doing.side, PhoneState::LANDSCAPE),
+    ];
     // SAFETY: `size` says so many bytes are there.
     unsafe {
         let size = out.cast::<u32>().read_unaligned();
         out.write_unaligned(PhoneState {
             size,
-            flags: flag(doing.home, PhoneState::HOME) | flag(doing.free, PhoneState::FREE),
+            flags: all(&flags),
             selected: doing.selected.map_or(0, |(id, _)| id),
             slot: doing.selected.map_or(-1, |(_, slot)| slot as i32),
             open: doing.open.unwrap_or(0),
@@ -225,13 +252,14 @@ unsafe extern "C" fn tiles(_: usize, out: *mut PhoneTile, stride: u32, cap: u32)
             (!tile.enabled, PhoneTile::LOCKED),
             (tile.mark, PhoneTile::MARK),
             (tile.shown, PhoneTile::SHOWN),
+            (tile.landscape, PhoneTile::LANDSCAPE),
         ];
         let mut name = [0; 96];
         let end = tile.name.floor_char_boundary(name.len() - 1);
         name[..end].copy_from_slice(&tile.name.as_bytes()[..end]);
         let told = PhoneTile {
             id: tile.id,
-            flags: flags.iter().filter(|(on, _)| *on).fold(0, |all, (_, flag)| all | flag),
+            flags: all(&flags),
             label: tile.label,
             folder: tile.folder.unwrap_or(0),
             icon: tile.icon,

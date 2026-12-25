@@ -293,11 +293,8 @@ pub(super) fn can_split(
                     return Err("mask register written");
                 }
                 if linear {
-                    let cmp = v.dst.filter(|_| name.starts_with("v_cmp"));
+                    let cmp = v.dst.filter(|_| name.starts_with("v_cmp_"));
                     for out in [v.carry, cmp].into_iter().flatten() {
-                        if name.starts_with("v_cmpx") && matches!(out, Operand::Scalar { code: NULL, .. }) {
-                            continue;
-                        }
                         add_pair(&mut pairs, &mut masks, out);
                     }
                 }
@@ -350,15 +347,7 @@ fn expand_masks(cfg: &Cfg, masks: &mut HashSet<u8>, pairs: &mut HashSet<u8>) {
             let name = inst.name().unwrap_or("");
             match inst.fields(true) {
                 Fields::Valu(v) => {
-                    // A `v_cmpx` writes its destination besides exec unless that is exec or
-                    // `null`.
-                    let compare = match v.dst {
-                        Some(Operand::Scalar {
-                            code: NULL | 126, ..
-                        }) if name.starts_with("v_cmpx") => None,
-                        dst if name.starts_with("v_cmp") => dst,
-                        _ => None,
-                    };
+                    let compare = v.dst.filter(|_| name.starts_with("v_cmp_"));
                     for o in [v.carry, compare].into_iter().flatten() {
                         add_pair(pairs, masks, o);
                     }

@@ -240,8 +240,9 @@ An unavailable measure is null.
 
 `provenance` has
 `pengvin_revision`, `pengvin_dirty`, `title_build_id`, `cpu`, `gpu`,
-`driver`, `kernel_release`, `cache`, `shader_object_cache`, `render_extent_px`,
-`output_extent_px`, `upscaler`, and `frame_generation`. Extents are arrays
+`driver`, `radv_pin`, `radv_current`, `kernel_release`, `cache`,
+`shader_object_cache`, `render_extent_px`, `output_extent_px`, `upscaler`,
+and `frame_generation`. Extents are arrays
 `[width, height]` in pixels. Build and host identity fields and upscaler
 are strings, and the dirty and frame-generation fields are booleans.
 The extents and upscaler are the values the title reports after applying its
@@ -251,6 +252,14 @@ reports none. `upscaler` is `fsr4:<quality>` or `fsr3:<quality>` when
 FidelityFX runs, `title` when the title's own upscaler runs, and `off` when
 none does. Exports from before `display.upscaler` carry the FSR 4 preset
 alone, or `off` for the title's own upscaler.
+
+`driver` names the library the title loaded. When that is the RADV setup
+built, `radv_pin` is the Mesa commit and patch it was built from
+(`mesa <commit> patch <sha256>`, each cut to 12 digits), and `radv_current` is
+false when the running build's setup would build another one. A result with
+`radv_current: false` measured an older driver than its `pengvin_revision`
+carries. Both fields are absent for any other driver, for a Mesa tree with
+local changes, and in older exports.
 
 `shader_object_cache` identifies the shader-object store by its versioned key
 and reports `listed`, the distinct object keys on its capped preload list.

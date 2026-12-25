@@ -89,7 +89,6 @@ enum Cleaner {
 }
 
 static OFFERED: OnceLock<()> = OnceLock::new();
-static EXPECTED: OnceLock<()> = OnceLock::new();
 static REGENERATION: OnceLock<()> = OnceLock::new();
 static WORD: AtomicU32 = AtomicU32::new(0);
 static FULL: AtomicBool = AtomicBool::new(false);
@@ -106,14 +105,10 @@ pub fn offered() -> bool {
     OFFERED.get().is_some()
 }
 
-pub fn expect_reconstruction() {
-    let _ = EXPECTED.set(());
-}
-
 /// The places in a pixel the title moves its camera through, when the upscaler asks for `count` of them. The title asks
-/// once, before the first frame.
-pub fn jitter_phases(count: i32) -> i32 {
-    if EXPECTED.get().is_some() && JITTER.on() { count.max(JITTER_PHASES) } else { count }
+/// each time it makes its upscaler.
+pub fn jitter_phases(count: i32, reconstructs: bool) -> i32 {
+    if reconstructs && JITTER.on() { count.max(JITTER_PHASES) } else { count }
 }
 
 pub fn allow_regeneration() {

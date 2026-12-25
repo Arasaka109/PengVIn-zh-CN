@@ -376,6 +376,10 @@ fn entries(resolved: &Resolved, mut entries: Vec<Entry>, connectors: &[pengvin_l
                     _ if fsr && !fsr_path.join(DLL).is_file() => en("AMD FSR installs before launch."),
                     _ => en("Renders lower, then upscales. FSR 4 needs RDNA 2+. DLSS and XeSS install from Graphics Components."),
                 };
+                // Also with d4r's files in place: they don't make it run.
+                if selected == Upscaler::Dlss && let Some(why) = setup::dlss_refusal(&resolved.settings) {
+                    entry.help = why;
+                }
             }
             "display.ray_reconstruction" => {
                 let files = setup::dlss_files(&resolved.settings);
@@ -722,12 +726,18 @@ pub fn checks(snapshot: &Snapshot) -> Vec<CheckItem> {
         };
         check(title, detail, Mark::Problem, action)
     }).collect();
+    // Not from the plan's notes: with d4r's files in place there is nothing to install, and it still can't run.
+    let no_dlss = loaded.plan.is_ok() && settings.display.upscaler == Upscaler::Dlss && setup::dlss_refusal(settings).is_some();
+    if no_dlss {
+        checks.push(check(Step::Dlss.title(), en("Can't run here. The title starts with FSR.").to_owned(), Mark::Note, CheckAction::None));
+    }
     for note in loaded.plan.iter().flatten() {
         let (title, detail, action) = match note {
             Note::Graphics(Step::Mesa, _) if loaded.driver.mesa(settings) == Some(pengvin_core::mesa::Driver::Nvk) => {
                 (en("Vulkan driver"), en("Patched NVK rebuilds before launch."), CheckAction::Setup)
             }
             Note::Graphics(Step::Mesa, _) => (en("Vulkan driver"), en("Patched RADV rebuilds before launch."), CheckAction::Setup),
+            Note::Graphics(Step::Dlss, _) if no_dlss => continue,
             Note::Graphics(step, _) => (step.title(), en("Installs before launch."), CheckAction::Setup),
             Note::Hud => ("MangoHud", en("Overlay not installed."), CheckAction::None),
             Note::Memory => (en("Memory limit unavailable"), en("Requires systemd-run."), CheckAction::None),
@@ -737,6 +747,7 @@ pub fn checks(snapshot: &Snapshot) -> Vec<CheckItem> {
                 en("Makes the title stutter. Remove it from the kernel command line."),
                 CheckAction::None,
             ),
+            Note::Module(_) => (Step::Nouveau.title(), en("From another PengVIn version."), CheckAction::Setup),
             // Home shows resizable BAR in the card's row, read from the same bus as this note.
             Note::Rebar(_) => continue,
             Note::Files(..) => continue,

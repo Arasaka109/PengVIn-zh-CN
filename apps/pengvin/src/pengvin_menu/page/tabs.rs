@@ -5,7 +5,7 @@ use crate::pengvin_menu::config::draft::{Control, controls::*, ids};
 use crate::pengvin_menu::gameplay_fov::{self, Cam};
 use pengvin_game::resolution::Upscaler;
 use crate::pengvin_menu::{shared, ultrawide};
-use crate::settings::{AntiAliasing, AspectRatio, FrameGeneration, NeuralLayers, NeuralModel, RayTracing, SmallObjects, TextureDetail};
+use crate::settings::{AntiAliasing, AspectRatio, FogSmoothing, FrameGeneration, NeuralLayers, NeuralModel, RayTracing, SmallObjects, TextureDetail};
 use crate::tree_lod;
 use pengvin_core::hud::{Corner, Level};
 use pengvin_game::pad_effects::{LightBarColor, LightBarLevel};
@@ -198,6 +198,7 @@ static PLACED: &[Setting] = &[
         .locked(|| (!draft::motion_blur()).then_some(H_DIS_NEED_MBLUR)),
     toggle(SID_VIGNETTE, (0x5056_0415, c"Vignette"), (0x5056_0416, c"Also controls the screen colour gradient.")),
     toggle(SID_WATER_FILTER, (0x5056_0488, c"Water Filter"), (0x5056_0489, c"Less grain in water reflections.")),
+    list(SID_FOG_SMOOTHING, (0x5056_048a, c"Fog Smoothing"), (0x5056_048b, c"Less blocky fog and smoke. Full looks best, uses more GPU time and needs an AMD card."), FogSmoothing::MENU),
     toggle(SID_COLOUR_FILTER, (0x5056_046d, c"Colour Filter"), (0x5056_046e, c"Removes the warm yellow-green tint.")),
     toggle(SID_DOF, (0x5056_0417, c"Depth of Field"), (0x5056_0418, c"Blurs objects outside the camera's focus.")).noted(dof_note),
     toggle(SID_HEAT_HAZE, (0x5056_041B, c"Heat Haze"), (0x5056_041C, c"Controls the atmospheric distortion caused by hot air.")).when(crate::heat_haze::available),

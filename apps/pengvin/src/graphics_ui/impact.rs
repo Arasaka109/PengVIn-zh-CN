@@ -315,6 +315,10 @@ pub fn lookup(key: &str) -> Option<Impact> {
             en("Calms the grain in water reflections, most of all in water far away."),
             en("Uses a little more GPU time when water fills the screen."),
         ),
+        "display.fog_smoothing" => (
+            en("Filter evens out the blocky pattern in fog and smoke. On AMD cards it also keeps them off the edges of what stands in them, and Full renews them in every frame wherever they change, so moving light breaks up less."),
+            en("Filter costs very little GPU time. Full uses more, in clear weather too and most of all in fog."),
+        ),
         "display.colour_filter" => (
             en("Neutralises the yellow-green cast so whites and greys look less warm."),
             en("Changing the colour balance has little effect on FPS."),

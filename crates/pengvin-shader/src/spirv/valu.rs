@@ -1827,11 +1827,6 @@ impl<'a> LoweringCtx<'a> {
             let yes = self.b.const_bool(true);
             let bit = if active == yes { pred } else { self.b.emit_res(OP_LOGICAL_AND, bool_ty, &[pred, active]) };
             self.write_mask(126, bit);
-            if let Some(Operand::Scalar { code, .. }) = v.dst
-                && code != 126 && code != NULL
-            {
-                self.define_mask(code, bit);
-            }
         } else if is_cmpx {
             let (lo, hi) = if is_scalar_uniform {
                 let zero = self.b.const_u32(0);
@@ -1848,13 +1843,7 @@ impl<'a> LoweringCtx<'a> {
             } else {
                 self.ballot_lane_bool(pred, true)
             };
-            let copy = match v.dst {
-                Some(Operand::Scalar { code, .. }) if code != 126 && code != NULL => Some(code),
-                _ => None,
-            };
-            for code in std::iter::once(126).chain(copy) {
-                self.write_mask_words(code, lo, hi);
-            }
+            self.write_mask_words(126, lo, hi);
         } else {
             let dst_code = match v.dst {
                 Some(Operand::Scalar { code, .. }) => code,

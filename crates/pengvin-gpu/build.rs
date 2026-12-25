@@ -266,6 +266,15 @@ fn builtins(jobs: &mut Vec<Job<'static>>) {
             compile(name, source, &[], defines);
         }));
     }
+    println!("cargo:rerun-if-changed=src/external/sanitize.comp");
+    for (name, define) in [("sanitize_colour", "-DCOLOUR"), ("sanitize_motion", "-DMOTION")] {
+        jobs.push(Box::new(move || {
+            compile(name, "src/external/sanitize.comp", &[], &[define]);
+        }));
+    }
+    jobs.push(Box::new(|| {
+        compile("steady_sanitized", "src/external/steady.comp", &[], &["-DSANITIZE"]);
+    }));
     println!("cargo:rerun-if-changed=src/d3d12x/changed_rows.comp");
     for (name, bytes) in [
         ("changed_rows_1", "-DBYTES=1"),
@@ -288,6 +297,15 @@ fn builtins(jobs: &mut Vec<Job<'static>>) {
         ("external", "steady"),
         ("external", "thin"),
         ("external", "water"),
+        ("external", "fog"),
+        ("external", "fog_rays"),
+        ("external", "fog_lamps"),
+        ("external", "fog_pick"),
+        ("external", "fog_view"),
+        ("external", "fog_lay"),
+        ("external", "fog_tiles"),
+        ("external", "fog_cull"),
+        ("external", "fog_fill"),
         ("d3d12x/light_cache", "lookup"),
         ("d3d12x/light_cache", "learn"),
         ("d3d12x/light_cache", "settle"),

@@ -4,8 +4,8 @@ export { GraphicsImpact, GraphicsHelp }
 import { Ink, Motion, Modal, Theme, Tone, Locale, Pressable, Glyph, Action, Button, ActionKind, Card, Toggle, Select, ChoiceList, MenuCard, Slider, Pill, PillVariant, Icon, TextLink, MonoText, TextField, PrimaryButton, Segmented, Row, Tab, IconButton, PageTitle, SectionTitle, BodyText, Caption } from "kit.slint";
 import { Optimizer, SetupChoice, GraphicsChange, TrialResult, OptimizerModal } from "optimizer.slint";
 export { Optimizer, SetupChoice, GraphicsChange, TrialResult }
-import { ModsPage, DropFolderModal, RemoveModsModal, Mods, ModEntry, ModSetting, ModSettingKind, StylePack, KeroseneSettings, BlockKind, ReadmeBlock, ModPicture, BrowserMod, BrowserDep, BrowserStatus, BrowserSource } from "mods.slint";
-export { Mods, ModEntry, ModSetting, ModSettingKind, StylePack, KeroseneSettings, BlockKind, ReadmeBlock, ModPicture, BrowserMod, BrowserDep, BrowserStatus, BrowserSource }
+import { ModsPage, DropFolderModal, RemoveModsModal, Mods, ModEntry, RemovalChoice, ModSetting, ModSettingKind, StylePack, KeroseneSettings, BlockKind, ReadmeBlock, ModPicture, BrowserMod, BrowserDep, BrowserStatus, BrowserSource } from "mods.slint";
+export { Mods, ModEntry, RemovalChoice, ModSetting, ModSettingKind, StylePack, KeroseneSettings, BlockKind, ReadmeBlock, ModPicture, BrowserMod, BrowserDep, BrowserStatus, BrowserSource }
 import { ScrollView, ListView } from "kit.slint";
 import { LogPane } from "log.slint";
 import { FramedWindow, TitleBar, WindowAction } from "window.slint";
@@ -27,7 +27,7 @@ export { ShaderWindow, ShaderTotals } from "shaders.slint";
 
 export enum Page { home, mods, profiles, settings, logs, setup, updates, benchmark, details, bindings, captures, experiments, privacy, reports, photos }
 export enum Activity { idle, playing, setting-up, updating, benchmarking }
-export enum ControllerFamily { disconnected, xbox, play-station, nintendo }
+export enum ControllerFamily { disconnected, xbox, play-station, nintendo, steam }
 export global Nav {
     in property <ControllerFamily> controller-family;
     in-out property <int> cancel;
@@ -40,8 +40,8 @@ export global Nav {
     in-out property <int> requests;
     in-out property <Page> asked;
     public function go(page: Page) { root.asked = page; root.requests += 1; }
-    out property <string> left-shoulder: root.controller-family == ControllerFamily.play-station ? "L1" : root.controller-family == ControllerFamily.nintendo ? "L" : "LB";
-    out property <string> right-shoulder: root.controller-family == ControllerFamily.play-station ? "R1" : root.controller-family == ControllerFamily.nintendo ? "R" : "RB";
+    out property <string> left-shoulder: root.controller-family == ControllerFamily.play-station || root.controller-family == ControllerFamily.steam ? "L1" : root.controller-family == ControllerFamily.nintendo ? "L" : "LB";
+    out property <string> right-shoulder: root.controller-family == ControllerFamily.play-station || root.controller-family == ControllerFamily.steam ? "R1" : root.controller-family == ControllerFamily.nintendo ? "R" : "RB";
 }
 export struct PreviousBuild { id: string, short: string, date: string, subject: string, notes: string }
 export enum UpdateStage { sync, verify, build, install }

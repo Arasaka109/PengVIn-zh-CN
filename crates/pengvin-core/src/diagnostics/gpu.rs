@@ -2,6 +2,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 pub const ADDRESSES: usize = 8;
+pub const INSTRUCTIONS: usize = 128;
 pub const OVERLAPS: usize = 32;
 pub const BINDS: usize = 64;
 pub const LANES: usize = 16;
@@ -57,6 +58,8 @@ pub struct Vulkan {
     pub device_fault: DeviceFault,
     pub addresses: Vec<FaultAddress>,
     pub addresses_reported: u32,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub instruction_offsets: Vec<u64>,
     pub vendor_records: u32,
     pub vendor_binary: bool,
 }
@@ -122,6 +125,15 @@ impl Access {
             6 => Self::InstructionPointerFault,
             _ => Self::Other,
         }
+    }
+
+    pub fn is_instruction(self) -> bool {
+        matches!(
+            self,
+            Self::InstructionPointerUnknown
+                | Self::InstructionPointerInvalid
+                | Self::InstructionPointerFault
+        )
     }
 
     pub fn text(self) -> &'static str {

@@ -50,7 +50,7 @@ use crate::graphics_ui::suggested::Suggested;
 use crate::install::{self, Channel, Updated};
 use crate::pengvin_menu::shared;
 use crate::run::failure::Failure;
-use crate::run::{self, Asked, Event, Phase, Reporter, Said, Stage, child};
+use crate::run::{self, Asked, Event, Phase, Reporter, Said, Stage, child, driver};
 use crate::settings;
 use crate::setup::{self, Step};
 use logs::Output;
@@ -58,6 +58,7 @@ use notices::{Check, Notices};
 use pengvin_game::graphics_settings::Preset;
 use preferences::Preferences;
 use pengvin_gpu::vk::context::{Adapter, parse_gpu};
+use pengvin_gpu::vk::cuda::Architecture;
 use view::{Snapshot, s, short, strings};
 
 const FLUXER_URL: &str = "https://fluxer.gg/eP3RLDyP";
@@ -255,6 +256,29 @@ fn gpu_label(card: &Adapter, pci_ids: Option<&str>) -> String {
         .find_map(|maker| name.strip_prefix(maker))
         .unwrap_or(name)
         .to_owned()
+}
+
+/// The cards to pick from: those Vulkan shows, best first, and before integrated graphics the NVIDIA cards it misses
+/// because NVK isn't set up yet.
+fn cards(mut shown: Vec<Adapter>, gpus: &[driver::Gpu]) -> Vec<Adapter> {
+    let pci_ids = pengvin_core::gpu::pci_table();
+    for gpu in gpus.iter().filter(|gpu| gpu.vendor == driver::NVIDIA && driver::runnable(gpu)) {
+        let Some(device) = gpu.device_id().filter(|&device| Architecture::of_device(device).is_some()) else { continue };
+        if shown.iter().any(|card| (card.vendor, card.device) == (gpu.vendor, device)) {
+            continue;
+        }
+        let name = pci_ids.as_deref().and_then(|ids| pci_name(ids, gpu.vendor, device));
+        let place = shown.iter().position(|card| card.integrated).unwrap_or(shown.len());
+        shown.insert(place, Adapter {
+            vendor: gpu.vendor,
+            device,
+            name: name.unwrap_or_else(|| format!("NVIDIA {device:04x}")),
+            integrated: false,
+            local_vram_mib: gpu.memory >> 20,
+            preference: 0,
+        });
+    }
+    shown
 }
 
 /// A device's name in pci.ids: its marketing name in brackets when there is one ("Granite Ridge [Radeon 610M]").
@@ -3643,7 +3667,7 @@ fn opened(args: Args) -> Result<(), String> {
     app.show_activity();
     if args.screenshot.is_none() {
         std::thread::spawn(|| {
-            let gpus = pengvin_gpu::vk::context::adapters();
+            let gpus = cards(pengvin_gpu::vk::context::adapters(), &driver::gpus());
             post(move |app| {
                 app.show_gpus(gpus);
                 app.refresh();

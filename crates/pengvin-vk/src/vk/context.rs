@@ -1959,8 +1959,7 @@ impl VkContext {
         );
         let sparse_images = sparse_images_missing.is_none();
 
-        let rdna1 = um_caps.features.is_some_and(|f| f.gfx_version == super::host::GFX10_1);
-        let format_support = super::image::FormatSupport::probe(&inst, physical_device, rdna1);
+        let format_support = super::image::FormatSupport::probe(&inst, physical_device);
         super::image::set_format_support(format_support);
         if let Some(features) = &mut um_caps.features {
             features.quad_mask = unsafe { (inst.get_device_proc_addr)(device, c"vkCmdSetQuadMaskPENGVIN".as_ptr()) }.is_some();
@@ -3565,13 +3564,6 @@ static DRIVER_CUTS: &[(pengvin_core::cuts::Cut, &str)] = &[
 static DEVICE_FAULT: OnceLock<(VkDevice, PFN_vkGetDeviceFaultInfoEXT, u64)> = OnceLock::new();
 
 pub fn fault_window(reported: u64, precision: u64) -> (u64, u64) {
-    // RADV sign-extends 48-bit GPUVM fault addresses (e.g. `0xffff_8003_...`), while
-    // `vkGetBufferDeviceAddress` and our tracked spans store zero-extended 48-bit VAs.
-    let reported = if reported >> 47 == 0x1_ffff {
-        reported & ((1u64 << 48) - 1)
-    } else {
-        reported
-    };
     let mask = precision.max(1).next_power_of_two() - 1;
     let start = reported & !mask;
     (start, (reported | mask) - start + 1)
@@ -3624,11 +3616,15 @@ pub fn on_fault(tell: fn(&str)) {
     let _ = ON_FAULT.set(tell);
 }
 
+/// Each address to look up: the driver's index for it, the address, its precision, and the alias it was decoded
+/// from when it is not the reported address itself.
+pub type FaultLookup = (usize, u64, u64, Option<pengvin_core::diagnostics::gpu::Alias>);
+
 /// Tells `note` whether each page of the title the card faulted on was mapped for it.
 pub fn report_device_fault(
     facts: &mut pengvin_core::diagnostics::gpu::Vulkan,
     note: impl Fn(String),
-) -> Vec<(usize, u64, u64)> {
+) -> Vec<FaultLookup> {
     use pengvin_core::diagnostics::gpu;
     if let Some(lost) = ON_LOST.get() {
         lost();
@@ -3679,6 +3675,17 @@ pub fn report_device_fault(
         facts.addresses_reported = counts.addressInfoCount;
         facts.vendor_records = counts.vendorInfoCount;
         facts.vendor_binary = counts.vendorBinarySize != 0;
+        let mut instructions: Vec<u64> = addresses
+            .iter()
+            .take(counts.addressInfoCount as usize)
+            .filter(|a| gpu::Access::of(a.addressType).is_instruction())
+            .map(|a| a.reportedAddress)
+            .collect();
+        instructions.sort_unstable();
+        instructions.dedup();
+        instructions.truncate(gpu::INSTRUCTIONS);
+        let lowest = instructions.first().copied().unwrap_or_default();
+        facts.instruction_offsets = instructions.into_iter().map(|at| at - lowest).collect();
     }
     let text = |c: &[c_char; 256]| unsafe { std::ffi::CStr::from_ptr(c.as_ptr()) }.to_string_lossy().into_owned();
     tracing::error!(
@@ -3713,7 +3720,7 @@ pub fn report_device_fault(
             tracing::error!(
                 address = format_args!("{:#x}", a.reportedAddress),
                 precision = a.addressPrecision,
-                "device fault: if this was a scalar load, possible {} of {:#x}+{:#x}, {}; looking up the reported address",
+                "device fault: if this was a scalar load, possible {} of {:#x}+{:#x}, {}; looking up the reported address and that one",
                 t.kind.text(),
                 t.start,
                 t.len,
@@ -3726,7 +3733,11 @@ pub fn report_device_fault(
                 gpu::Access::ReadInvalid | gpu::Access::WriteInvalid | gpu::Access::ExecuteInvalid
             )
         {
-            named.push((index, a.reportedAddress, a.addressPrecision));
+            named.extend(
+                super::smem_shadow::lookups(a.reportedAddress, a.addressPrecision, rewrite)
+                    .into_iter()
+                    .map(|(at, precision, alias)| (index, at, precision, alias)),
+            );
             let page = rewrite.map_or(fault_window(a.reportedAddress, a.addressPrecision).0, |t| t.start) as usize;
             if let Some(mapped) = crate::um::card_mapped(page) {
                 tracing::error!(
@@ -3767,8 +3778,8 @@ pub fn report_device_fault(
                 v.vendorFaultData
             );
         }
-        let windows: Vec<_> = named.iter().filter(|&&(_, addr, _)| addr != 0)
-            .map(|&(_, addr, precision)| fault_window(addr, precision)).collect();
+        let windows: Vec<_> = named.iter().filter(|&&(_, addr, _, _)| addr != 0)
+            .map(|&(_, addr, precision, _)| fault_window(addr, precision)).collect();
         for line in super::warps::matching_windows(&windows) {
             let _ = write!(said, "\n{line}");
         }

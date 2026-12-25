@@ -530,9 +530,6 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
     }
     if settings.raw_reflections() {
         pengvin_gpu::external::raw::offer();
-        if settings.reconstructs_rays() {
-            pengvin_gpu::external::raw::expect_reconstruction();
-        }
         if settings.regenerates_raw_reflections() {
             pengvin_gpu::external::raw::allow_regeneration();
         }
@@ -550,13 +547,17 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
         None
     };
     if let Some(selection) = plan.graphics.selection {
-        if let Some(adapter) = selection.adapter().filter(|adapter| adapter.integrated) {
+        if let Some(adapter) = selection.adapter() {
             crate::shared_memory::start(&adapter);
         }
         selection.activate();
         pengvin_gpu::vk::VkContext::global().inspect_err(other_driver).inspect_err(startup_error(StartupStep::Adapter))?;
         if pengvin_hle::modules::bvh_builder::enable_if_supported() {
-            println!("ray tracing    host acceleration structures (XboxBvhBuilder.dll replaced)");
+            if pengvin_gpu::host_rt::ray_tracing_loaded() {
+                println!("ray tracing    host acceleration structures (XboxBvhBuilder.dll replaced)");
+            } else {
+                println!("ray tracing    unloaded (XboxBvhBuilder.dll sizing only, BVH work skipped)");
+            }
         } else {
             println!("ray tracing    the console's BVH, built by the title's XboxBvhBuilder.dll");
         }
@@ -694,7 +695,9 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
         }
         if settings.display.hdr {
             // SAFETY: as above.
-            unsafe { pengvin_game::hdr_calibration::install(base, size) };
+            if let Err(left) = unsafe { pengvin_game::hdr_calibration::install(base, size) } {
+                anyhow::bail!("HDR calibration: a failed write left the title's code patched or writable: {left}");
+            }
         }
         // SAFETY: as above.
         unsafe { pengvin_game::phone_exposure::install(base, size) };
@@ -804,6 +807,7 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
         pengvin_game::leg_ik_bound::install(base, size);
         pengvin_game::secmo_colliders::install(base, size);
         pengvin_game::ccd_pair_lookup::install(base, size);
+        pengvin_game::skeleton_bone_lookup::install(base, size);
         pengvin_game::console_preset::apply(base, size, graphics.preset.key());
     }
     let sun = plan.graphics.sun;
@@ -1012,6 +1016,7 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
     crate::vignette::set(display.vignette);
     pengvin_gpu::vk::compose::grade::set(display.colour_filter);
     pengvin_gpu::external::water::set(display.water_filter);
+    display.fog_smoothing.apply();
     if display.colour_filter {
         println!("colour filter  on");
     }

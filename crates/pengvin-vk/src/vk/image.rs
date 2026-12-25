@@ -237,7 +237,7 @@ pengvin_core::switch!(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FormatSupport {
     pub d16_unorm_s8_uint: bool,
-    /// The card renders to the shared-exponent format; GFX10.1 only samples it.
+    /// The card renders to the shared-exponent format; GFX10.1 and NVIDIA Turing only sample it.
     pub e5b9g9r9_color: bool,
     pub b4g4r4a4_color: bool,
 }
@@ -263,14 +263,14 @@ impl FormatSupport {
         Self { e5b9g9r9_color: optimal_features & NEEDED == NEEDED, ..self }
     }
 
-    pub fn probe(inst: &VkInstanceFns, physical_device: VkPhysicalDevice, rdna1: bool) -> Self {
+    pub fn probe(inst: &VkInstanceFns, physical_device: VkPhysicalDevice) -> Self {
         let optimal = |format| {
             let mut props = VkFormatProperties::default();
             unsafe { (inst.get_physical_device_format_properties)(physical_device, format, &mut props) };
             props.optimalTilingFeatures
         };
-        let support = Self::from_features(optimal(VK_FORMAT_D16_UNORM_S8_UINT));
-        let support = if rdna1 { support.with_e5b9g9r9(optimal(VK_FORMAT_E5B9G9R9_UFLOAT_PACK32)) } else { support };
+        let support = Self::from_features(optimal(VK_FORMAT_D16_UNORM_S8_UINT))
+            .with_e5b9g9r9(optimal(VK_FORMAT_E5B9G9R9_UFLOAT_PACK32));
         let drawn = || renders_and_blends(optimal(VK_FORMAT_A4R4G4B4_UNORM_PACK16), 0, false);
         Self { b4g4r4a4_color: !WIDE_4BIT_TARGETS.on() || drawn(), ..support }
     }
@@ -807,7 +807,7 @@ pub struct NativeImage {
     pub dsv_view: Option<VkImageView>,
 
     storage_views: Mutex<HashMap<(u32, u32, VkFormat), VkImageView>>,
-    retile_views: Box<[std::sync::atomic::AtomicU64]>,
+    retile_views: Mutex<Option<std::sync::Arc<RetileViews>>>,
     paged: Option<Paged>,
     share: Option<super::shared_targets::Share>,
     pub(crate) generated_hud: std::sync::OnceLock<Mutex<super::compose::floating::Generated>>,
@@ -1973,9 +1973,7 @@ impl NativeImage {
             stencil_view: None,
             dsv_view: None,
             storage_views: Mutex::new(HashMap::new()),
-            retile_views: (0..desc.mip_levels.max(1))
-                .map(|_| std::sync::atomic::AtomicU64::new(VK_NULL_HANDLE))
-                .collect(),
+            retile_views: Mutex::new(None),
             paged: None,
             share: None,
             generated_hud: Default::default(),
@@ -2487,8 +2485,24 @@ impl NativeImage {
         self.desc.mip_element_extent(mip, self.format_info.block_dim)
     }
 
+    pub fn hold_retile_views(&self) -> std::sync::Arc<RetileViews> {
+        let mut views = self.retile_views.lock().unwrap_or_else(|e| e.into_inner());
+        views.get_or_insert_with(|| std::sync::Arc::new(RetileViews::new(self.ctx, self.desc.mip_levels))).clone()
+    }
+
+    /// destroys the views with the last hold: each takes a place in the driver's table, and RTX 50 cards run out.
+    pub fn release_retile_views(&self, held: std::sync::Arc<RetileViews>) {
+        let mut views = self.retile_views.lock().unwrap_or_else(|e| e.into_inner());
+        drop(held);
+        if views.as_ref().is_some_and(|views| std::sync::Arc::strong_count(views) == 1) {
+            *views = None;
+        }
+    }
+
+    /// the view lives until the last hold of [`Self::hold_retile_views`] goes, or as long as the image if nobody holds.
     pub fn storage_view_for_retile(&self, mip: u32) -> Result<VkImageView, VkError> {
-        let Some(slot) = self.retile_views.get(mip as usize) else {
+        let views = self.hold_retile_views();
+        let Some(slot) = views.views.get(mip as usize) else {
             return Err(VkError::InvalidArgument(format!(
                 "mip {mip} out of range (mips={})",
                 self.desc.mip_levels
@@ -2664,6 +2678,28 @@ impl NativeImage {
     }
 }
 
+/// one storage view for each level, made when a retile first writes it.
+pub struct RetileViews {
+    ctx: &'static VkContext,
+    views: Box<[std::sync::atomic::AtomicU64]>,
+}
+
+impl RetileViews {
+    fn new(ctx: &'static VkContext, levels: u32) -> Self {
+        let views = (0..levels.max(1)).map(|_| std::sync::atomic::AtomicU64::new(VK_NULL_HANDLE)).collect();
+        Self { ctx, views }
+    }
+}
+
+impl Drop for RetileViews {
+    fn drop(&mut self) {
+        for view in self.views.iter_mut().map(|view| *view.get_mut()).filter(|&view| view != VK_NULL_HANDLE) {
+            // SAFETY: a view made here; whoever recorded with it held it until the card was done.
+            unsafe { (self.ctx.dev.destroy_image_view)(self.ctx.device, view, std::ptr::null()) };
+        }
+    }
+}
+
 impl Drop for NativeImage {
     fn drop(&mut self) {
         let dev = &self.ctx.dev;
@@ -2676,12 +2712,8 @@ impl Drop for NativeImage {
             }
         }
         drop(cache);
-        for slot in &self.retile_views {
-            let view = slot.swap(VK_NULL_HANDLE, std::sync::atomic::Ordering::Relaxed);
-            if view != VK_NULL_HANDLE {
-                unsafe { (dev.destroy_image_view)(device, view, std::ptr::null()) };
-            }
-        }
+        // the views go before the image they are of.
+        *self.retile_views.get_mut().unwrap_or_else(|e| e.into_inner()) = None;
 
         let views = [Some(self.default_view), self.depth_view, self.stencil_view, self.dsv_view];
         for (i, &view) in views.iter().enumerate() {

@@ -783,6 +783,7 @@ pub struct ShaderOptions {
     pub vertex_buffer_extents: HashedVertexExtents,
     pub table_cbvs: HashedTableCbvs,
     pub table_views: Vec<crate::native::UsedResource>,
+    /// `Some(0)` forces translated ray queries down the miss path without reading a TLAS or counter.
     pub rq_null_tlas_counter: Option<u64>,
     /// A ray-tracing part's switch: the word's address and the part's bit. While the bit is set, this
     /// program's ray queries see no TLAS, so its rays miss; the host flips it live, with no new build.

@@ -261,6 +261,9 @@ fn woven(
     lane.at = entry;
     lane.begin()?;
     lane.run(insts, code.len())?;
+    if !lane.torn.is_empty() {
+        return Err(Stop::Torn(lane.torn, Refused("lanes of a mask counted where only some of them go".into())));
+    }
     let more = lane.own_views();
     if !more.is_empty() {
         return Err(Stop::Own(more));
@@ -309,6 +312,9 @@ fn woven(
 
 fn lower(raised: Raised, opts: &ShaderOptions, code: &[u8], short: bool) -> Result<CompiledShader, Refused> {
     let Raised { mut f, literals, quads, shapes, strides } = raised;
+    if opts.stage == ShaderStage::Pixel && opts.target.nvidia_sm != 0 {
+        pixel::read_in_quads(&mut f);
+    }
     let geometry = mesh::geometry(opts);
     flow::guard_regions(&mut f);
     atomics::turn_floats(&mut f);

@@ -143,6 +143,7 @@ pub mod pictures;
 #[cfg(feature = "frame-work")]
 use work::Input;
 mod direct_depth;
+mod fog;
 mod mesh;
 mod mesh_stream;
 mod materials;
@@ -1646,6 +1647,7 @@ pub(crate) struct CommandList {
     plan: Option<Box<plan::Plan>>,
     mesh_shape: Option<[u32; pengvin_shader::spirv::MESH_SHAPE as usize]>,
     joined: joined::Joined,
+    counts_unread: bool,
     mesh_batch: MeshBatch,
     unread_mesh: Option<DrawCall>,
     applied_dynamic: AppliedDynamic,
@@ -1840,6 +1842,18 @@ pub(crate) fn record_foreign<R>(this: This, name: [u8; 4], part: u32, f: impl Fn
     between_calls(this)?.plainly(|l| l.record_between(name, part, crate::d3d12x::sync::memory_barrier, f))
 }
 
+/// Whether the title's list is being recorded for the card's graphics queue.
+pub(crate) fn on_graphics_queue(this: This) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    // Its reset may still be under way on the barrier thread.
+    aside::settle(this);
+    let list = unsafe { &*this.cast::<CommandList>() };
+    // Only while it is recorded is its allocator sure to be there.
+    list.cmd != 0 && !list.closed && backend::get().is_some_and(|vk| list.on_graphics_queue(vk))
+}
+
 /// Records `f` with `order` before and after it: what waits for `f` beyond that waits in the title's own barriers.
 pub(crate) fn record_ordered<R>(
     this: This,
@@ -1911,6 +1925,10 @@ impl Drop for CommandList {
 }
 
 impl CommandList {
+    fn on_graphics_queue(&self, vk: &backend::VkBackend) -> bool {
+        self.kind == 0 && allocator(self.allocator).and_then(CommandAllocator::family) == Some(vk.queue_family(QueueKind::Graphics))
+    }
+
     fn barrier_queue(&self) -> QueueKind {
         let kind = QueueKind::from_d3d12(self.kind).unwrap_or(QueueKind::Graphics);
         backend::get().map_or(kind, |vk| vk.barrier_queue_kind(kind))
@@ -2191,6 +2209,7 @@ impl CommandList {
         self.dispatches_recorded = 0;
         self.binds.began();
         self.seg_work = false;
+        self.counts_unread = false;
         self.reset_commands();
         if self.kind == 1 {
             warn_once!("bundle command lists are not supported: their commands are not recorded");
@@ -4133,6 +4152,21 @@ impl CommandList {
             return rr::settled(self.compute_user[5]);
         }
         let Some(vk) = backend::get() else { return false };
+        if role == Role::FogOver {
+            return self.lay_fog(pso, call);
+        }
+        let after = matches!(role, Role::Fog(_) | Role::FogRays(_));
+        if after {
+            self.dispatch_here(pso, None, call);
+        }
+        match role {
+            Role::FogRays(_) => {
+                self.keep_fog_lamps();
+                return true;
+            }
+            Role::Fog(1) if crate::external::every::runs() => self.trace_fog(),
+            _ => {}
+        }
         let trace = if role == Role::Shadows { pso.trace_bound().map(Some) } else { Ok(None) };
         self.end_rendering();
         self.title_work_outside();
@@ -4160,7 +4194,7 @@ impl CommandList {
             self.compute_clobbered();
         }
         self.shadows_traced |= filtered && role == Role::Shadows;
-        filtered && rr::replaces(role)
+        after || filtered && rr::replaces(role)
     }
 
     fn finish_shadows(&mut self) {
@@ -4232,7 +4266,16 @@ impl CommandList {
                 self.dispatch_bound(&pso, threads, call);
             }
         }
+        self.counts_unread |= pso.counts_draws && self.kind == 0;
         self.compute.pso = Some(pso);
+    }
+
+    /// Without async compute the title asks for this wait before it culls, not after, so the draws
+    /// could read their counts too soon and draw nothing.
+    fn wait_for_counts(&mut self) {
+        if self.counts_unread {
+            self.full_barrier();
+        }
     }
 
     fn compute_material<'a>(&self, held: &'a Binding, pso: &pipeline::PipelineState, threads: Option<[u32; 3]>, call: DrawCall) -> &'a super::objects::Bound {
@@ -4258,6 +4301,9 @@ impl CommandList {
         self.note_dispatch(pso);
         let empty = matches!(call, DrawCall::Dispatch(groups) if groups.contains(&0))
             || matches!(call, DrawCall::DispatchIndirect { count: 0, .. });
+        if let Some(role) = pso.regeneration {
+            self.note_fog(pso, role, call);
+        }
         if !empty && threads.is_none()
             && let Some(role) = pso.regeneration
             && crate::external::rr::wants(role)
@@ -4526,6 +4572,7 @@ impl CommandList {
     }
 
     pub(crate) fn record_indirect(&mut self, kind: u32, va: u64, stride: u32, max: u32, count_va: u64) {
+        self.wait_for_counts();
         if self.boxes.pending()
             || (self.mesh_rows.is_some() || self.mesh_batch.emit.is_some() || self.rows.any()) && (kind != indirect::ARG_DISPATCH_MESH || max != 1)
         {
@@ -4817,6 +4864,7 @@ impl CommandList {
 
     fn full_barrier(&mut self) {
         self.barrier_point();
+        self.counts_unread = false;
         if self.planned() {
             return self.full_ask();
         }
@@ -5151,6 +5199,7 @@ impl CommandList {
             plan: None,
             mesh_shape: None,
             joined: Default::default(),
+            counts_unread: false,
             mesh_batch: MeshBatch::default(),
             unread_mesh: None,
             applied_dynamic: AppliedDynamic::default(),
@@ -5290,6 +5339,7 @@ fn close_now(this: This) -> HRESULT {
     let _closing = pengvin_probe::span!("d3d12x: a command list closes");
     let l = list(this);
     screen_finished(l);
+    l.wait_for_counts();
     l.run_batch();
     if l.shadows_traced {
         l.finish_shadows();
@@ -7440,9 +7490,10 @@ mod queued_allocator_reset_tests {
 
     #[test]
     fn allocator_reset_over_queued_list_keeps_readbacks_and_values_until_submitted_and_drained() {
+        use crate::d3d12x::readback::{TestSemaphore, drain_for_test, record_pair, recorded_on};
         let cmd: VkCommandBuffer = 0x1842_0001;
         let (copy_va, val_va) = (0x1842_1000u64, 0x1842_2000u64);
-        let sem: crate::d3d12x::backend::VkSemaphore = 0x0018_4201;
+        let sem = TestSemaphore::new();
         let mut alloc_this: This = std::ptr::null_mut();
         assert_eq!(create_allocator(std::ptr::null(), 0, &ALLOCATOR_IIDS[0], &mut alloc_this), S_OK);
         {
@@ -7453,16 +7504,15 @@ mod queued_allocator_reset_tests {
         }
 
         let batch = crate::d3d12x::sync::deferred(&[cmd]);
-        use crate::d3d12x::readback::{drain_for_test, record_pair, recorded_on};
         record_pair(cmd, copy_va, val_va);
         assert_eq!(allocator_reset(alloc_this), S_OK);
         allocator_release(alloc_this);
         assert!(recorded_on(&[cmd]));
-        batch.submitted(0, (sem, 1));
+        batch.submitted(0, (sem.handle(), 1));
         assert!(!recorded_on(&[cmd]));
-        assert_eq!(drain_for_test(sem, 0), (vec![], vec![]));
-        assert_eq!(drain_for_test(sem, 1), (vec![(copy_va, vec![0x55; 4])], vec![(val_va, vec![0x77; 4])]));
-        assert_eq!(drain_for_test(sem, 1), (vec![], vec![]));
+        assert_eq!(drain_for_test(sem.handle(), 0), (vec![], vec![]));
+        assert_eq!(drain_for_test(sem.handle(), 1), (vec![(copy_va, vec![0x55; 4])], vec![(val_va, vec![0x77; 4])]));
+        assert_eq!(drain_for_test(sem.handle(), 1), (vec![], vec![]));
     }
 }
 

@@ -686,7 +686,7 @@ fn make_amd_now(host: &Host, title: CreateUpscale, fsr3: bool, dropped: Vec<Stri
     let fsr4 = name.starts_with("4.");
     if fsr4 {
         once!(warn, version = name, ?offered, fp8 = device.fp8,
-            "FidelityFX: AMD's upscaler DLL runs FSR 4 on PengVIn's device, experimentally: hair and skin glitter, as under every upscaler on this path (the colour PengVIn renders for it holds NaN and overflowed values, issue #40)");
+            "FidelityFX: AMD's upscaler DLL runs FSR 4 on PengVIn's device, experimentally: the colour PengVIn renders for it holds NaN and overflowed values, which are repaired first (issue #40)");
     } else if !fsr3 {
         once!(warn, version = name, ?offered, fp8 = device.fp8,
             "FidelityFX: AMD's upscaler DLL offers no FSR 4 for PengVIn's device; it runs this version");
@@ -852,7 +852,9 @@ fn device_context() -> *mut c_void {
 
 fn more_phases(asked: i32) -> i32 {
     static LAST: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
-    let phases = pengvin_gpu::external::raw::jitter_phases(asked);
+    let (upscaler, _, (_, reconstruction)) = selected();
+    let reconstructs = upscaler == Upscaler::Dlss && reconstruction.active().is_some();
+    let phases = pengvin_gpu::external::raw::jitter_phases(asked, reconstructs);
     if LAST.swap(phases, AtomicOrdering::Relaxed) != phases {
         tracing::info!(asked, phases, "camera places in a pixel");
     }

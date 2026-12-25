@@ -358,7 +358,11 @@ pub(crate) fn operands(fields: &Fields, name: &str) -> Scalars {
                 read.operand(s);
             }
             for d in v.dst.iter().chain(&v.carry) {
-                write.operand(d);
+                match *d {
+                    // Its VOP3 and SDWA forms can name another SGPR, which keeps its value: a `v_cmpx` writes exec alone.
+                    Operand::Scalar { dwords, .. } if name.starts_with("v_cmpx_") => write.span(EXEC, dwords),
+                    _ => write.operand(d),
+                }
             }
         }
         Fields::Buffer { rsrc, soffset, .. } => {

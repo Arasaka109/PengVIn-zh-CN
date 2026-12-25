@@ -1582,7 +1582,7 @@ impl Discard {
 fn effective_discard_mode() -> (DiscardZero, bool) {
     let discard = &crate::settings::settings().discard;
     let amd = backend::get().and_then(|vk| vk.ctx.host().generation());
-    (super::discard_zero::effective_mode(discard.zero, amd, &discard.poison), super::discard_zero::resets_skipped(amd))
+    (discard.zero, super::discard_zero::resets_skipped(amd))
 }
 
 fn discard_target(entry: *const u8, discard_mode: DiscardZero, reset: bool) -> Option<Discard> {

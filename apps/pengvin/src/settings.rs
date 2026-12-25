@@ -380,6 +380,9 @@ pengvin_core::section! {
         #[title = "Water filter"]
         #[help = "Less grain in water reflections."]
         pub water_filter: bool = true,
+        #[title = "Fog smoothing"]
+        #[help = "Less blocky fog and smoke. Full looks best, uses more GPU time and needs an AMD card."]
+        pub fog_smoothing: FogSmoothing = FogSmoothing::Filter,
         #[title = "Colour filter"]
         #[help = "Removes the warm yellow-green tint."]
         pub colour_filter: bool = false,
@@ -827,6 +830,7 @@ pengvin_core::choices!(ControllerIcons {
     ControllerIcons::Xbox => "Xbox",
     ControllerIcons::PlayStation => "PlayStation",
     ControllerIcons::Nintendo => "Nintendo Switch",
+    ControllerIcons::Steam => "Steam Controller",
 });
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -837,6 +841,7 @@ pub enum ControllerIcons {
     #[serde(rename = "playstation")]
     PlayStation,
     Nintendo,
+    Steam,
 }
 
 impl ControllerIcons {
@@ -847,6 +852,7 @@ impl ControllerIcons {
             Self::Xbox => Icons::Xbox,
             Self::PlayStation => Icons::PlayStation,
             Self::Nintendo => Icons::Nintendo,
+            Self::Steam => Icons::Steam,
         }
     }
 }
@@ -868,7 +874,10 @@ pengvin_core::section! {
         pub phone_walk: bool = true,
         #[title = "Mark moment key"]
         #[help = "A key like Shift+F4 marks a moment for a problem report while you play; off for no key."]
-        pub mark_key: pengvin_runtime::hud::MarkKey = pengvin_runtime::hud::MarkKey::default(),
+        pub mark_key: pengvin_runtime::hud::Hotkey = pengvin_runtime::hud::Hotkey::default(),
+        #[title = "Rotate phone key"]
+        #[help = "Turns the phone on its side on the home screen and in apps that allow it; off for no key."]
+        pub rotate_phone_key: pengvin_runtime::hud::Hotkey = pengvin_runtime::phone::ROTATE_KEY,
         #[title = "Mouse tuning file"]
         #[help = "Custom curve and dead zone. Unset uses the built-in one."]
         pub mouse_tune: Option<Place> = None,
@@ -1204,6 +1213,32 @@ impl SmallObjects {
 }
 
 menu_choice! {
+    /// `display.fog_smoothing`: the title's own fog and smoke, filtered, or filtered and traced for every pixel.
+    #[derive(Deserialize)]
+    FogSmoothing("display.fog_smoothing", rows) {
+        Off: "off" => "Off",
+        Filter: "filter" => "Filter",
+        Full: "full" => "Full",
+    }
+}
+
+impl FogSmoothing {
+    pub fn apply(self) {
+        pengvin_gpu::external::fog::set(self != Self::Off);
+        pengvin_gpu::external::every::set(self == Self::Full);
+    }
+
+    /// What runs now.
+    pub fn running() -> Self {
+        match (pengvin_gpu::external::fog::enabled(), pengvin_gpu::external::every::enabled()) {
+            (false, _) => Self::Off,
+            (true, false) => Self::Filter,
+            (true, true) => Self::Full,
+        }
+    }
+}
+
+menu_choice! {
     /// `display.ray_tracing`: every part, the fewest (lighting and shadows left out), or the parts picked one by one.
     RayTracing("display.ray_tracing", rows) {
         On: "on" => "On",
@@ -1419,7 +1454,8 @@ pengvin_core::section! {
         pub decoded_store_gib: Option<StoreGib> = None,
         #[help = "Off: native descriptors where patched RADV maps title memory. Descriptors: indexed always."]
         pub portable: Portable = Portable::Off,
-        #[help = "Turning this off can prevent half-second stalls on AMD cards but may disable FSR frame generation."]
+        #[title = "Compute queues"]
+        #[help = "Turning this off can prevent half-second stalls on AMD cards but may lower the frame rate and disable FSR frame generation."]
         pub compute_lanes: bool = true,
         #[title = "Shared memory on NVIDIA"]
         #[help = "Leaves more video memory free on NVIDIA cards, using more system RAM."]
@@ -2830,6 +2866,7 @@ pub fn install_title(settings: &Settings, decided: &Decided, measurement: bool) 
     pengvin_runtime::hud::start(s.display.perf_hud, crate::pengvin_menu::config::perf_hud_pressed);
     pengvin_runtime::hud::set_mark_key(s.input.mark_key);
     pengvin_runtime::phone::set_walks_in_apps(s.input.phone_walk);
+    pengvin_runtime::phone::set_rotate_key(s.input.rotate_phone_key);
     pengvin_gpu::hud::configure(
         s.display.perf_hud_look(),
         s.display.fidelityfx().preset().map_or("off", |preset| preset.name()),

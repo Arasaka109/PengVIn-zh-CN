@@ -814,6 +814,7 @@ unsafe extern "win64" fn hk_page_on_attach(page: usize) {
 
     let id = read64(page + 0x80).unwrap_or(0) as u64;
     pace_page(page, Some(id));
+    pengvin_runtime::phone::page(page, id);
     if id == LANDING_PAGE_ID && PAGE_DETACH_HOOKED.load(Ordering::Acquire) {
         let settings = crate::settings::get();
         let skip = settings.title.skip_press_play

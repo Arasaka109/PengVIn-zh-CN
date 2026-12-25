@@ -317,6 +317,12 @@ impl Lane<'_> {
     }
 
     fn top_tree(&mut self, query: &Query, active: V) -> (V, bool, V, V) {
+        if self.opts.rq_null_tlas_counter == Some(0) {
+            let zero = self.f.word(0);
+            let null = self.f.pure(Op::Join64, Ty::U64, &[zero, zero]);
+            let no = self.f.yes(false);
+            return (null, true, no, no);
+        }
         let lo = self.ray_input(query.tlas.base_lo);
         let hi = self.ray_input(query.tlas.base_hi);
         let byte = self.f.word(0xff);
@@ -358,6 +364,9 @@ impl Lane<'_> {
     }
 
     fn part_on(&mut self) -> V {
+        if self.opts.rq_null_tlas_counter == Some(0) {
+            return self.f.yes(true);
+        }
         let Some((word, bit)) = self.opts.rq_part_off else { return self.f.yes(true) };
         let [x, y] = self.fixed_wide(word);
         let off = self.f.anchor(self.at, Op::Title { dwords: 1, offset: 0, wide: false }, Ty::Words(1), &[x, y]);
@@ -368,7 +377,7 @@ impl Lane<'_> {
     }
 
     fn count_lost(&mut self, active: V, valid: V, named: V) {
-        let Some(counter) = self.opts.rq_null_tlas_counter else { return };
+        let Some(counter) = self.opts.rq_null_tlas_counter.filter(|&va| va != 0) else { return };
         let lost = self.f.not(valid);
         let lost = self.f.and(active, lost);
         let [x, y] = self.fixed_wide(counter);
@@ -448,9 +457,26 @@ impl Lane<'_> {
         let far = self.ray_input(query.tmax_src);
         let origin = query.origin_srcs.map(|s| self.ray_input(s));
         let along = query.dir_srcs.map(|s| self.ray_input(s));
-        let near = match query.tmin {
-            TMin::Zero => self.f.word(0),
-            TMin::Reg(r) => self.ray_reg(r),
+        // The console only compares each hit's distance with the ray's bounds, so it takes any. A host's query may be
+        // given no negative or NaN bound and no lower one past the upper: a negative lower bound lets every hit through,
+        // as 0 does, and with the others the ray misses. As bits, a negative or NaN bound is past infinity.
+        let zero = self.f.word(0);
+        let infinity = self.f.word(f32::INFINITY.to_bits());
+        let far_fits = self.f.b(Op::UCmp(Cmp::Le), &[far, infinity]);
+        let (near, bounds_fit) = match query.tmin {
+            TMin::Zero => (zero, far_fits),
+            TMin::Reg(r) => {
+                let bits = self.ray_reg(r);
+                let magnitude = self.f.word(0x7FFF_FFFF);
+                let magnitude = self.f.u(Op::And, &[bits, magnitude]);
+                let number = self.f.b(Op::UCmp(Cmp::Le), &[magnitude, infinity]);
+                let negative = self.f.b(Op::SCmp(Cmp::Lt), &[bits, zero]);
+                let clamped = self.f.select(negative, zero, bits);
+                let ordered = self.f.b(Op::UCmp(Cmp::Le), &[clamped, far]);
+                let fits = self.f.and(number, ordered);
+                let fits = self.f.and(fits, far_fits);
+                (clamped, fits)
+            }
         };
         let mask = self.ray_mask(query);
         let visibility = self.opts.target.tunes(12) && plan.stops_at_hit(q, self.wave64);
@@ -465,8 +491,8 @@ impl Lane<'_> {
         }
         let can = self.f.and(active, valid);
         let can = self.f.and(can, on);
+        let can = self.f.and(can, bounds_fit);
         let can = if self.opts.target.tunes(12) {
-            let zero = self.f.word(0);
             let visible = self.f.b(Op::UCmp(Cmp::Ne), &[mask, zero]);
             self.f.and(can, visible)
         } else {

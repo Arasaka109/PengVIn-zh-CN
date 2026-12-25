@@ -410,8 +410,11 @@ fn report_diagnostics(
     let mut found = Resources::default();
     let faults = if device_lost { crate::vk::context::report_device_fault(&mut title.vulkan, fault::note) } else { Vec::new() };
     let looked = !faults.is_empty();
-    for (index, reported, precision) in faults {
+    for (index, reported, precision, alias) in faults {
         let (at, len) = crate::vk::context::fault_window(reported, precision);
+        if let Some(alias) = alias {
+            tracing::error!(address = format_args!("{reported:#x}"), ?alias, "device fault: looking up where the scalar load meant to read");
+        }
         match crate::host_rt::report_fault(at, len) {
             Some(owners) => owners.into_iter().for_each(|owner| found.overlap(index, owner, State::Live, None)),
             None => found.unchecked(Owner::RayTracingBuffer),

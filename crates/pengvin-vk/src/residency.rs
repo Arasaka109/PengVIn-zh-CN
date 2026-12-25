@@ -157,11 +157,18 @@ impl HeapBudget {
         self.free.saturating_sub(self.headroom)
     }
 
+    /// What may still be taken with `reserve` left free and the card's evicted bytes back on it.
+    /// The kernel can leave a few evicted bytes in RAM for good, so they cost their own size and
+    /// not all the room.
+    pub fn beyond(self, sample: BudgetSample, reserve: u64) -> u64 {
+        sample.card_free(self.free).saturating_sub(reserve).saturating_sub(sample.evicted_vram)
+    }
+
     pub fn optional(self, sample: BudgetSample) -> u64 {
-        if sample.evicted_vram != 0 || sample.gtt_deficit() != 0 {
+        if sample.gtt_deficit() != 0 {
             return 0;
         }
-        sample.card_free(self.free).saturating_sub(self.reserve)
+        self.beyond(sample, self.reserve)
     }
 
     pub fn lendable(self, sample: BudgetSample) -> u64 {

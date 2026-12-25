@@ -44,6 +44,7 @@ pub struct TextureHeap {
     ctx: &'static VkContext,
     state: Mutex<State>,
     expansion: [Mutex<()>; KEYS],
+    card_growth: Mutex<()>,
     calls: Arc<DriverCalls>,
     budget_cache: Mutex<Option<BudgetSample>>,
     spilled_blocks: AtomicU64,
@@ -150,6 +151,7 @@ impl TextureHeap {
             ctx,
             state: Mutex::new(state),
             expansion: [const { Mutex::new(()) }; KEYS],
+            card_growth: Mutex::new(()),
             calls: Arc::default(),
             budget_cache: Mutex::new(None),
             spilled_blocks: AtomicU64::new(0),
@@ -266,7 +268,8 @@ impl TextureHeap {
             req,
             card,
             spill,
-            |need| !pool.spill_textures_on_budget || self.card_fits(card, need),
+            pool.spill_textures_on_budget
+                .then_some((&self.card_growth, |need| self.card_fits(card, need))),
             allocate,
             |img, mem, off| unsafe { (ctx.dev.bind_image_memory)(ctx.device, img, mem, off) },
             |mem| self.free(mem),
@@ -291,6 +294,7 @@ impl TextureHeap {
         let bound = move_into(
             &self.state,
             &self.expansion,
+            &self.card_growth,
             image,
             req,
             to,
@@ -579,7 +583,7 @@ fn bind_into(
     req: VkMemoryRequirements,
     card: u32,
     spill: Option<u32>,
-    fits_card: impl FnOnce(u64) -> bool,
+    budget: Option<(&Mutex<()>, impl FnOnce(u64) -> bool)>,
     allocate: impl Fn(u64, u32, &'static str) -> Result<VkDeviceMemory, VkError>,
     bind_memory: impl FnOnce(VkImage, VkDeviceMemory, VkDeviceSize) -> VkResult,
     free: impl FnOnce(VkDeviceMemory),
@@ -593,25 +597,48 @@ fn bind_into(
                 .into(),
         ));
     }
-    let (fit, placed_in) = pack_in(state_lock, card, req);
+    let (mut fit, mut placed_in) = pack_in(state_lock, card, req);
     let mut memory_type = card;
     let mut spilled = false;
-    let initial = if let Some(spill_type) = spill_target(card, fit, req.size, spill, fits_card) {
-        // Before spilling to host RAM, try existing card blocks of any size class so already-owned
-        // card gaps are reused before allocating a fresh host block.
-        if matches!(fit, Fit::NewBlock(_))
-            && let Some((place, mem)) = pack_any_class_in(state_lock, card, req)
-        {
-            Some((Fit::Placed(place), mem))
+    // All size classes and dedicated images share a budget. A per-class
+    // expansion lock alone lets two threads spend the same remaining bytes.
+    // Hold the gate from the budget check through the allocation that
+    // invalidates the cached sample, and release it before binding the image,
+    // spilling to host RAM, or retrying on another memory type.
+    let mut growing = None;
+    let initial = if let Some(spill_type) = spill.filter(|&s| s != card)
+        && let Some((gate, fits)) = budget
+        && growth_need(fit, req.size) != 0
+    {
+        let guard = gate.lock().unwrap_or_else(PoisonError::into_inner);
+        if matches!(fit, Fit::NewBlock(_)) {
+            (fit, placed_in) = pack_in(state_lock, card, req);
+        }
+        let need = growth_need(fit, req.size);
+        if need == 0 {
+            drop(guard);
+            Some((fit, placed_in))
+        } else if fits(need) {
+            growing = Some(guard);
+            Some((fit, placed_in))
         } else {
-            memory_type = spill_type;
-            spilled = true;
-            None
+            drop(guard);
+            // Before spilling to host RAM, try existing card blocks of any size class so
+            // already-owned card gaps are reused before allocating a fresh host block.
+            if matches!(fit, Fit::NewBlock(_))
+                && let Some((place, mem)) = pack_any_class_in(state_lock, card, req)
+            {
+                Some((Fit::Placed(place), mem))
+            } else {
+                memory_type = spill_type;
+                spilled = true;
+                None
+            }
         }
     } else {
         Some((fit, placed_in))
     };
-    let (memory, place) = match place_for(
+    let first = place_for(
         state_lock,
         expansion,
         req,
@@ -619,7 +646,9 @@ fn bind_into(
         spilled,
         initial,
         &allocate,
-    ) {
+    );
+    drop(growing);
+    let (memory, place) = match first {
         Ok(placed) => placed,
         Err(
             first_err @ VkError::Vulkan(
@@ -680,6 +709,7 @@ fn bind_into(
 fn move_into(
     state_lock: &Mutex<State>,
     expansion: &[Mutex<()>; KEYS],
+    card_growth: &Mutex<()>,
     image: VkImage,
     req: VkMemoryRequirements,
     to: MoveTo,
@@ -702,16 +732,32 @@ fn move_into(
         }
         MoveTo::Card { spare } => {
             let card = card?;
-            let (fit, placed_in) = pack_in(state_lock, card, req);
-            let need = match fit {
-                Fit::Placed(_) => 0,
-                Fit::NewBlock(_) => BLOCK,
-                Fit::Own => req.size,
-            };
-            if need != 0 && !fits_card(need + spare) {
-                return None;
+            let (mut fit, mut placed_in) = pack_in(state_lock, card, req);
+            let mut growing = None;
+            if growth_need(fit, req.size) != 0 {
+                let guard = card_growth.lock().unwrap_or_else(PoisonError::into_inner);
+                if matches!(fit, Fit::NewBlock(_)) {
+                    (fit, placed_in) = pack_in(state_lock, card, req);
+                }
+                let need = growth_need(fit, req.size);
+                if need != 0 {
+                    if !fits_card(need + spare) {
+                        return None;
+                    }
+                    growing = Some(guard);
+                }
             }
-            (card, false, place_for(state_lock, expansion, req, card, false, Some((fit, placed_in)), &allocate))
+            let placed = place_for(
+                state_lock,
+                expansion,
+                req,
+                card,
+                false,
+                Some((fit, placed_in)),
+                &allocate,
+            );
+            drop(growing);
+            (card, false, placed)
         }
         MoveTo::Ram => {
             let spill = spill.filter(|&spill| Some(spill) != card)?;
@@ -787,23 +833,12 @@ fn trim_spilled_into(
     }
 }
 
-fn spill_target(
-    card: u32,
-    fit: Fit,
-    size: u64,
-    spill: Option<u32>,
-    fits_card: impl FnOnce(u64) -> bool,
-) -> Option<u32> {
-    let need = match fit {
+fn growth_need(fit: Fit, size: u64) -> u64 {
+    match fit {
         Fit::Placed(_) => 0,
         Fit::NewBlock(_) => BLOCK,
         Fit::Own => size,
-    };
-    if need == 0 {
-        return None;
     }
-    let spill_type = spill.filter(|&s| s != card)?;
-    (!fits_card(need)).then_some(spill_type)
 }
 
 #[cfg(test)]

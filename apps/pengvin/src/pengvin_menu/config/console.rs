@@ -2,7 +2,7 @@ use super::draft::ids::*;
 use super::{Cam, Fsr4Model, SENSITIVITY_KEYS, draft, shared};
 use crate::pengvin_menu::gpu_caps;
 use crate::settings::{
-    AntiAliasing, AspectRatio, Display, FrameGeneration, HudScale, RayTracing, Settings, SmallObjects, TextureDetail,
+    AntiAliasing, AspectRatio, Display, FogSmoothing, FrameGeneration, HudScale, RayTracing, Settings, SmallObjects, TextureDetail,
 };
 use pengvin_core::config::shown;
 use pengvin_core::hud::{Corner, Level};
@@ -52,6 +52,8 @@ bindings! { s;
         draft::set_colour_filter, s.display.colour_filter;
     SID_WATER_FILTER, shared::WATER_FILTER, super::water_filter() =>
         draft::set_water_filter, s.display.water_filter;
+    SID_FOG_SMOOTHING, shared::FOG_SMOOTHING, FogSmoothing::running() =>
+        draft::set_fog_smoothing, s.display.fog_smoothing as i32;
     SID_GAMMA, shared::GAMMA, super::gamma() as u32 =>
         draft::set_gamma, required(s.display.gamma)?.title() as f32;
     SID_FOV_THIRD_FOOT, shared::FOV[0], live_fov(Cam::ThirdFoot) =>

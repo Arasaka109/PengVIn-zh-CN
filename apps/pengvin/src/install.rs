@@ -510,21 +510,22 @@ fn is_commit(id: &str) -> bool {
     id.len() == 40 && id.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-/// Combines a commit's subject and body the way `git show --format=%B` does, for places that do
-/// not already show the subject beside the notes.
-fn full_notes(subject: &str, body: &str) -> String {
-    let subject = subject.trim();
-    let body = body.trim();
-    match (subject.is_empty(), body.is_empty()) {
-        (true, true) => String::new(),
-        (false, true) => subject.to_owned(),
-        (true, false) => body.to_owned(),
-        (false, false) => format!("{subject}\n\n{body}"),
+/// Notes shown below the subject when rolling back to an earlier build: the body after a blank
+/// line, or the whole message when a plain multi-line list has no separate title.
+fn previous_notes(message: &str) -> &str {
+    if let Some((_, body)) = message.split_once("\n\n") {
+        body.trim()
+    } else if let Some((_, body)) = message.split_once("\r\n\r\n") {
+        body.trim()
+    } else if message.contains('\n') {
+        message
+    } else {
+        ""
     }
 }
 
 /// `install.sh --check --history` prints the newest release ID on its own line, then one NUL-ended
-/// record per build: commit, date, subject and body, split by tabs.
+/// record per build: commit, date, subject and whole message, split by tabs.
 fn parse_history(text: &str, current: &str) -> Result<Releases, Failure> {
     let (newest, history) = text.split_once('\n').unwrap_or((text, ""));
     let newest = newest.trim_end_matches('\r');
@@ -545,19 +546,19 @@ fn parse_history(text: &str, current: &str) -> Result<Releases, Failure> {
         if !is_commit(commit) {
             continue;
         }
-        let body = fields.next().unwrap_or_default().trim();
+        let message = fields.next().unwrap_or_default().trim();
         if short(commit) == current {
-            installed_notes = full_notes(subject, body);
+            installed_notes = message.to_owned();
         } else if commit == newest {
             if let Some(offer) = &mut offer {
-                offer.notes = full_notes(subject, body);
+                offer.notes = message.to_owned();
             }
         } else {
             previous.push(Build {
                 commit: commit.to_owned(),
                 date: date.to_owned(),
                 subject: subject.to_owned(),
-                notes: body.to_owned(),
+                notes: previous_notes(message).to_owned(),
             });
         }
     }

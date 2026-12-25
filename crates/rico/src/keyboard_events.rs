@@ -4821,6 +4821,7 @@ pub enum PadKind {
     Xbox = 0,
     PlayStation = 1,
     Nintendo = 2,
+    Steam = 3,
 }
 
 static PAD_KIND: AtomicU8 = AtomicU8::new(PadKind::Xbox as u8);
@@ -4840,12 +4841,26 @@ pub fn pad_used(kind: PadKind, switch_labels: bool) {
     claim_pad_device();
 }
 
+/// The one the prompts show now.
+pub fn pad_kind() -> PadKind {
+    match PAD_KIND.load(Relaxed) {
+        1 => PadKind::PlayStation,
+        2 => PadKind::Nintendo,
+        3 => PadKind::Steam,
+        _ => PadKind::Xbox,
+    }
+}
+
 pub fn playstation() -> bool {
     PAD_KIND.load(Relaxed) == PadKind::PlayStation as u8
 }
 
 pub fn nintendo() -> bool {
     PAD_KIND.load(Relaxed) == PadKind::Nintendo as u8
+}
+
+pub fn steam() -> bool {
+    PAD_KIND.load(Relaxed) == PadKind::Steam as u8
 }
 
 /// Picks which binding belongs at `list[0]` for `pad_first`, or `None` if `list[0]` is already

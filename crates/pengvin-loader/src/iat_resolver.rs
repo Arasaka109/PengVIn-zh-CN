@@ -171,7 +171,8 @@ fn resolve_n02(dll: &str, function: &str) -> Option<*const c_void> {
         "RtlPcToFileHeader" => Some(crate::native_loader::pc_to_file_header as *const c_void),
         _ => crate::teb_peb::last_error_export(function)
             .or_else(|| crate::seh::export(function))
-            .or_else(|| pengvin_win32::loader::resolve(dll, function).map(|a| a as *const c_void)),
+            .or_else(|| pengvin_win32::loader::resolve(dll, function).map(|a| a as *const c_void))
+            .or_else(|| pengvin_win32::resource::resolve(dll, function).map(|a| a as *const c_void)),
     }
 }
 
@@ -258,6 +259,15 @@ mod tests {
             ("KERNEL32.dll", "GetPrivateProfileStringA"),
             ("KERNEL32.dll", "WritePrivateProfileStringA"),
             ("KERNEL32.dll", "GetModuleHandleExA"),
+            ("KERNEL32.dll", "FindResourceW"),
+            ("KERNEL32.dll", "FindResourceA"),
+            ("KERNEL32.dll", "FindResourceExW"),
+            ("KERNEL32.dll", "FindResourceExA"),
+            ("KERNEL32.dll", "LoadResource"),
+            ("KERNEL32.dll", "LockResource"),
+            ("KERNEL32.dll", "SizeofResource"),
+            ("KERNEL32.dll", "FreeResource"),
+            ("api-ms-win-core-libraryloader-l1-2-0.dll", "FindResourceExW"),
             ("KERNEL32.dll", "SetThreadStackGuarantee"),
             ("KERNEL32.dll", "CreateWaitableTimerExW"),
             ("KERNEL32.dll", "SetWaitableTimer"),

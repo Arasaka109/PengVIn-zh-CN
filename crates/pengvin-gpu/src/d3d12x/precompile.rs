@@ -4470,7 +4470,11 @@ pub fn run(
         process_rss_bytes,
     );
     if crate::host_rt::probe() {
-        note("ray tracing: the host's acceleration structures, every walk a ray query");
+        note(if crate::host_rt::ray_tracing_loaded() {
+            "ray tracing: the host's acceleration structures, every walk a ray query"
+        } else {
+            "ray tracing: unloaded, ray queries forced to miss"
+        });
     }
     use pengvin_core::measurement::instruments::span_us;
     let reading = span_us("prep.open_us");
@@ -5038,7 +5042,11 @@ fn alone_measured(game: &Path, which: Alone, spirv: Option<&Path>, mut note: imp
     super::compiler::set_pool_workers(1);
     super::backend::get().ok_or("no Vulkan device")?;
     if crate::host_rt::probe() {
-        note("ray tracing: the host's acceleration structures, every walk a ray query");
+        note(if crate::host_rt::ray_tracing_loaded() {
+            "ray tracing: the host's acceleration structures, every walk a ray query"
+        } else {
+            "ray tracing: unloaded, ray queries forced to miss"
+        });
     }
     let db = Shipped::open(game)?;
     if !which.merged_with.is_empty() {

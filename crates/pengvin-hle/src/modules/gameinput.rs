@@ -430,6 +430,7 @@ fn pc_keyboard(keys: &[KeyState], driving: bool) -> PadState {
 }
 
 use pengvin_runtime::mods::{Pad as PadState, PadVendor};
+use rico::keyboard_events::PadKind;
 
 /// One key held down: scan code (0xE0xx when extended), character, key.
 #[repr(C)]
@@ -461,7 +462,8 @@ const _: () = assert!(size_of::<KeyState>() == 12 && size_of::<PadState>() == 28
 struct Sample {
     pads: [Option<PadState>; PADS],
     own: [u32; PADS],
-    vendors: [PadVendor; PADS],
+    /// The button pictures each seat's pad shows in the prompts.
+    prompts: [PadKind; PADS],
     switch_labels: [bool; PADS],
     keys: Vec<KeyState>,
     marked: Vec<u8>,
@@ -983,7 +985,7 @@ impl Hub {
         let Sample {
             mut pads,
             own,
-            vendors,
+            prompts,
             switch_labels,
             mut keys,
             mut marked,
@@ -1084,7 +1086,7 @@ impl Hub {
         };
         let polled = Polled {
             pads,
-            vendors,
+            prompts,
             switch_labels,
             keys,
             marked: &marked,
@@ -1142,7 +1144,7 @@ enum MouseSample {
 
 struct Polled<'a> {
     pads: [Option<PadState>; PADS],
-    vendors: [PadVendor; PADS],
+    prompts: [PadKind; PADS],
     switch_labels: [bool; PADS],
     keys: Vec<KeyState>,
     marked: &'a [u8],
@@ -1153,7 +1155,7 @@ struct Polled<'a> {
 
 impl State {
     fn poll(&mut self, devices: &[Device; DEVICES], polled: Polled<'_>) -> Vec<Event> {
-        let Polled { pads, vendors, switch_labels, keys, marked, benchmark_escape, landing_accept, mouse } = polled;
+        let Polled { pads, prompts, switch_labels, keys, marked, benchmark_escape, landing_accept, mouse } = polled;
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
         let mut keys = keys;
@@ -1393,14 +1395,8 @@ impl State {
                 pengvin_probe::Mutex::new([PadSeen::NONE; PADS]);
             let mut seen = SEEN.lock().unwrap_or_else(|p| p.into_inner());
             let mut claimed = None;
-            for (i, ((slot, pad), vendor)) in seen.iter_mut().zip(pads.iter()).zip(vendors).enumerate() {
+            for (i, ((slot, pad), kind)) in seen.iter_mut().zip(pads.iter()).zip(prompts).enumerate() {
                 if pad_claims(slot, pad.as_ref()) {
-                    use rico::keyboard_events::PadKind;
-                    let kind = match vendor {
-                        PadVendor::PlayStation => PadKind::PlayStation,
-                        PadVendor::Switch => PadKind::Nintendo,
-                        _ => PadKind::Xbox,
-                    };
                     claimed = Some((kind, switch_labels[i]));
                 }
             }
@@ -3262,6 +3258,12 @@ mod x11_host {
                 Some(_) => PadVendor::Xbox,
                 None => PadVendor::Generic,
             });
+            let prompts = self.pad_slots.map(|seat| match seat {
+                Some(id) if self.pads.is_sony(id) => PadKind::PlayStation,
+                Some(id) if self.pads.is_nintendo(id) => PadKind::Nintendo,
+                Some(id) if self.pads.is_steam(id) => PadKind::Steam,
+                _ => PadKind::Xbox,
+            });
             let seated: [bool; PADS] =
                 std::array::from_fn(|slot| pad_active && self.pad_slots[slot].is_some());
             for (slot, vendor) in vendors.into_iter().enumerate() {
@@ -3333,10 +3335,13 @@ mod x11_host {
             };
             let (filtered, own) = if pengvin_runtime::phone::holds() {
                 let stick = [results_pad.left_x, results_pad.left_y];
-                let (mask, stick) = pengvin_runtime::phone::pad(results_pad.buttons, stick);
-                let (mut pads, own) = filter_pads(filtered, own, mask);
-                for pad in pads.iter_mut().flatten().filter(|_| stick) {
-                    (pad.left_x, pad.left_y) = (0.0, 0.0);
+                let phone = pengvin_runtime::phone::pad(results_pad.buttons, stick);
+                let (mut pads, own) = filter_pads(filtered, own, phone.hidden);
+                for pad in pads.iter_mut().flatten() {
+                    pad.buttons |= phone.pressed;
+                    if phone.stick {
+                        (pad.left_x, pad.left_y) = (0.0, 0.0);
+                    }
                 }
                 (pads, own)
             } else {
@@ -3450,7 +3455,7 @@ mod x11_host {
             Sample {
                 pads: filtered,
                 own,
-                vendors,
+                prompts,
                 switch_labels,
                 keys,
                 marked,
@@ -3522,7 +3527,7 @@ mod tests {
             Sample {
                 pads: host.pads,
                 own: host.own,
-                vendors: [PadVendor::Generic; PADS],
+                prompts: [PadKind::Xbox; PADS],
                 switch_labels: [false; PADS],
                 keys: host.keys.clone(),
                 marked: host.marked.clone(),

@@ -102,7 +102,7 @@ pub(super) struct Resources {
     sources: [Option<Arc<NativeImage>>; 3],
 }
 
-fn sampled(native: Arc<NativeImage>, format: i32, size: [u32; 2]) -> Option<Arc<NativeImage>> {
+pub(in crate::external) fn sampled(native: Arc<NativeImage>, format: i32, size: [u32; 2]) -> Option<Arc<NativeImage>> {
     let desc = &native.desc;
     if [desc.width, desc.height] != size
         || desc.image_type != VK_IMAGE_TYPE_2D

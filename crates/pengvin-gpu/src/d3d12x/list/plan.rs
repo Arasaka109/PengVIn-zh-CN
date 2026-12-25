@@ -634,6 +634,9 @@ impl CommandList {
         let empty = matches!(call, DrawCall::Dispatch(groups) if groups.contains(&0))
             || matches!(call, DrawCall::DispatchIndirect { count: 0, .. });
         self.note_dispatch(pso);
+        if let Some(role) = pso.regeneration {
+            self.note_fog(pso, role, call);
+        }
         if let Some(role) = pso.regeneration.filter(|&role| !empty && threads.is_none() && rr::wants(role)) {
             match role {
                 Role::Rays(part) => rr::traced(part),

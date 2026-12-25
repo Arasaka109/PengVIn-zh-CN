@@ -17,6 +17,8 @@ use crate::run::plan::on_path;
 
 const TAIL: usize = 30;
 const LLVM_VERSION: char = '*';
+/// Where Debian keeps kmod's tools, which a user's `PATH` leaves out.
+const SBIN: &str = "/usr/sbin";
 
 #[derive(Clone, Copy)]
 pub struct Need {
@@ -64,7 +66,7 @@ pub const fn header(what: &'static str, arch: &'static str, fedora: &'static str
 impl Need {
     fn there(&self, config: &PkgConfig) -> bool {
         match self.kind {
-            Kind::Tool => on_path(self.what),
+            Kind::Tool => on_path(self.what) || Path::new(SBIN).join(self.what).is_file(),
             Kind::Python => quiet(Command::new("python3").args(["-c", &format!("import {}", self.what)])),
             Kind::Module => {
                 let mut probe = Command::new("pkg-config");
@@ -162,10 +164,12 @@ pub(crate) fn host() -> PathBuf {
 /// Runs `program` on the host, also from a Distrobox.
 pub(crate) fn on_host(program: &str) -> Command {
     if host() == Path::new("/") {
-        return Command::new(program);
+        let mut command = Command::new(program);
+        command.env("PATH", format!("{}:{SBIN}", std::env::var("PATH").unwrap_or_else(|_| "/usr/bin".into())));
+        return command;
     }
     let mut command = Command::new("distrobox-host-exec");
-    command.arg(program);
+    command.args(["sh", "-c", &format!("PATH=$PATH:{SBIN} exec \"$0\" \"$@\""), program]);
     command
 }
 

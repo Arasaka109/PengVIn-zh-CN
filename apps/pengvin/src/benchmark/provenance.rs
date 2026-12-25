@@ -584,6 +584,7 @@ fn setting_rule(key: &str) -> Option<Rule> {
         // Exports from before graphics.lod_scale and graphics.grass_lod carry these keys; they stay readable.
         "display.detail_distance" | "display.grass_distance" => Rule::Choice(&["full", "three_quarters", "half", "quarter"]),
         crate::settings::SmallObjects::KEY => Rule::Choice(crate::settings::SmallObjects::NAMES),
+        crate::settings::FogSmoothing::KEY => Rule::Choice(crate::settings::FogSmoothing::NAMES),
         "display.tree_lod_distance" | "display.minimap_zoom" => Rule::Unsigned,
         "display.hud_scale" => Rule::Number,
         "display.hud_placement" => Rule::Choice(&["edges", "centered"]),
@@ -631,6 +632,10 @@ pub(crate) fn collect(settings: &Resolved) -> Provenance {
     let secrets = identity_secrets();
     let fact = |text| fact(text, &secrets);
     let nvrm = driver.uses_nvrm().then(driver::nvidia_version_text).flatten();
+    let radv = (!settings.driver.overrides_icd())
+        .then_some(driver.icd.as_deref())
+        .flatten()
+        .and_then(|icd| crate::setup::mesa::identity(settings, icd));
     Provenance {
         pengvin_revision: fact(Some(crate::revision::COMMIT.to_owned())),
         pengvin_dirty: dirty(),
@@ -640,6 +645,8 @@ pub(crate) fn collect(settings: &Resolved) -> Provenance {
         )),
         gpu: fact(gpu_name(driver.selected_gpu(settings, &cards))),
         driver: driver_fact(&driver, settings, &cards, nvrm.as_deref(), &secrets),
+        radv_current: radv.as_ref().map(|radv| radv.current),
+        radv_pin: radv.map(|radv| radv.pin),
         kernel_release: fact(kernel_release()),
         cache: None,
         shader_object_cache: None,

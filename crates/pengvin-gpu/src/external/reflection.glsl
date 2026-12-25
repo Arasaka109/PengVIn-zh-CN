@@ -18,3 +18,7 @@ uint rgb9e5(vec3 c) {
     uvec3 m = floatBitsToUint(mantissa) & 511u;
     return m.r | (m.g << 9) | (m.b << 18) | ((bias << 4) + 0x10000000u);
 }
+
+vec3 light9(uint packed) {
+    return vec3((uvec3(packed) >> uvec3(0, 9, 18)) & 511u) * uintBitsToFloat(((packed >> 27) + 103u) << 23);
+}

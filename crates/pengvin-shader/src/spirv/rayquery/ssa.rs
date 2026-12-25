@@ -301,7 +301,8 @@ fn inst_rw(fields: &Fields, name: &str, wave64: bool) -> (Vec<Reg>, Vec<Reg>) {
             for s in &v.src {
                 push_op(&mut reads, s);
             }
-            if let Some(d) = &v.dst {
+            // A `v_cmpx` writes exec alone (below), whatever destination it names.
+            if let Some(d) = v.dst.as_ref().filter(|_| !name.starts_with("v_cmpx_")) {
                 if rmw {
                     push_op(&mut reads, d);
                 }

@@ -23,6 +23,7 @@ use std::sync::{Arc, OnceLock, Weak};
 use pengvin_probe::Mutex;
 use std::time::{Duration, Instant};
 
+use crate::d3d12x::descriptors::handle_views::TITLE_SPACE;
 use crate::d3d12x::rq_null_tlas::{self, LivingTop};
 use crate::d3d12x::{list, sync};
 use crate::object::This;
@@ -587,8 +588,15 @@ enum GeometryLayout {
         vertices: u32,
         index_type: u32,
         transformed: bool,
+        decoded: bool,
     },
     Aabbs { primitives: u32, flags: VkFlags },
+}
+
+/// An update has to keep every triangle as active as it was, and only the card knows which vertices a decode made NaN:
+/// a structure of decoded positions is built again.
+fn refits(old: &[GeometryLayout], new: &[GeometryLayout]) -> bool {
+    old == new && !new.iter().any(|g| matches!(g, GeometryLayout::Triangles { decoded: true, .. }))
 }
 
 /// What a structure and all that are updated or copied from it have in common.
@@ -655,6 +663,45 @@ struct Compacted {
     list: Arc<()>,
 }
 
+/// The top trees by title address. Those that live in the title's memory are also kept as `(address, bytes)` in the
+/// same order, for the overlap check every in-place update makes.
+#[derive(Default)]
+struct Tops {
+    all: BTreeMap<u64, Tlas>,
+    in_place: Vec<(u64, u64)>,
+}
+
+impl Tops {
+    fn insert(&mut self, va: u64, top: Tlas) {
+        let at = self.in_place.binary_search_by_key(&va, |&(va, _)| va);
+        match (at, top.as_obj.is_in_place()) {
+            (Ok(at), true) => self.in_place[at].1 = top.as_obj.size,
+            (Ok(at), false) => {
+                self.in_place.remove(at);
+            }
+            (Err(at), true) => self.in_place.insert(at, (va, top.as_obj.size)),
+            (Err(_), false) => {}
+        }
+        self.all.insert(va, top);
+    }
+
+    fn remove(&mut self, va: u64) -> Option<Tlas> {
+        let top = self.all.remove(&va)?;
+        if let Ok(at) = self.in_place.binary_search_by_key(&va, |&(va, _)| va) {
+            self.in_place.remove(at);
+        }
+        Some(top)
+    }
+}
+
+impl std::ops::Deref for Tops {
+    type Target = BTreeMap<u64, Tlas>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.all
+    }
+}
+
 const ROOMY_CARD: u64 = 11 << 30;
 
 fn card_bytes(ctx: &VkContext) -> u64 {
@@ -696,13 +743,14 @@ struct Device {
     records: bool,
     /// The card has memory to spare for structures made for tracing: NVIDIA's are half as large again.
     roomy: bool,
-    budgets: Arc<Mutex<PrebuildBudgetTracker>>,
+    budgets: Option<Arc<Mutex<PrebuildBudgetTracker>>>,
     calls: Count,
 }
 
 pub struct HostRtEngine {
     device: Arc<Device>,
     in_place_mode: bool,
+    title_memory: bool,
     /// NVIDIA with shared memory: every structure is pooled, and a top tree's title address holds its record.
     records: bool,
     pace: Pace,
@@ -731,8 +779,7 @@ pub struct HostRtEngine {
     bounds_one: Option<CompactedSizeSlot>,
     query_pools: QueryPoolRing,
     blases: BTreeMap<u64, BlasEntry>,
-    /// By title address.
-    tlases: BTreeMap<u64, Tlas>,
+    tlases: Tops,
     compact_sources: HashMap<usize, Weak<OwnedAs>>,
     retirement: Retirement,
     blocks: blocks::Blocks<Arc<blocks::BlockBuf>>,
@@ -756,28 +803,24 @@ impl HostRtEngine {
         if let Some(active) = BUDGETS.get() {
             budgets.buffers = active.lock().unwrap_or_else(|e| e.into_inner()).buffers.clone();
         }
-        Self::with_budgets(ctx, Arc::new(Mutex::new(budgets)))
+        Self::with_budgets(ctx, Arc::new(Mutex::new(budgets)), false)
     }
 
-    fn with_budgets(ctx: &'static VkContext, budgets: Arc<Mutex<PrebuildBudgetTracker>>) -> Result<Self, String> {
+    fn with_budgets(
+        ctx: &'static VkContext,
+        budgets: Arc<Mutex<PrebuildBudgetTracker>>,
+        title_memory: bool,
+    ) -> Result<Self, String> {
         if !ctx.extensions.acceleration_structure {
             return Err("VK_KHR_acceleration_structure not enabled on VkContext".into());
         }
         let pipelines = HostRtPipelines::new(ctx)?;
-        let scratch_align = ctx.scratch_alignment;
-        let position_fetch = ctx.extensions.ray_tracing_position_fetch;
-        let records = crate::um::shared() && active();
+        let device = Arc::new(Device::new(ctx, Some(budgets)));
+        let records = device.records;
         Ok(Self {
-            device: Arc::new(Device {
-                ctx,
-                scratch_align,
-                position_fetch,
-                records,
-                roomy: card_bytes(ctx) >= ROOMY_CARD,
-                budgets,
-                calls: Count::default(),
-            }),
+            device,
             in_place_mode: crate::um::identity_type().is_some(),
+            title_memory,
             records,
             pace: Pace::default(),
             outlived: Vec::new(),
@@ -801,7 +844,7 @@ impl HostRtEngine {
             bounds_one: None,
             query_pools: QueryPoolRing::new(ctx),
             blases: BTreeMap::new(),
-            tlases: BTreeMap::new(),
+            tlases: Tops::default(),
             compact_sources: HashMap::new(),
             retirement: Retirement::default(),
             blocks: blocks::Blocks::default(),
@@ -1154,7 +1197,7 @@ impl HostRtEngine {
     }
 
     fn end_top(&mut self, va: u64, pinned: &mut PinnedResources) {
-        if let Some(top) = self.tlases.remove(&va)
+        if let Some(top) = self.tlases.remove(va)
             && self.records
         {
             let list = Arc::new(());
@@ -1419,6 +1462,18 @@ fn kept_scratch(build: &OwnedBuild, refit: bool) -> u64 {
 }
 
 impl Device {
+    fn new(ctx: &'static VkContext, budgets: Option<Arc<Mutex<PrebuildBudgetTracker>>>) -> Self {
+        Self {
+            ctx,
+            scratch_align: ctx.scratch_alignment,
+            position_fetch: ctx.extensions.ray_tracing_position_fetch,
+            records: crate::um::shared() && active(),
+            roomy: card_bytes(ctx) >= ROOMY_CARD,
+            budgets,
+            calls: Count::default(),
+        }
+    }
+
     fn build_flags(&self, asked: u32, is_blas: bool) -> (VkFlags, bool) {
         let (mut flags, update) = vk_build_flags(asked, is_blas, is_blas && self.position_fetch);
         if !self.records && is_blas {
@@ -1554,10 +1609,12 @@ impl Device {
             sizes.updateScratchSize,
             self.scratch_align,
         );
-        self.budgets
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .record_prebuild(key, aligned);
+        if let Some(budgets) = &self.budgets {
+            budgets
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record_prebuild(key, aligned);
+        }
         Ok(aligned)
     }
 
@@ -2018,7 +2075,10 @@ impl HostRtEngine {
         (needed_as, dest_bytes): (u64, u64),
         (scratch_va, scratch_size): (u64, u64),
     ) -> Result<(), String> {
-        let check = self.device.budgets.lock().unwrap_or_else(|e| e.into_inner()).check_build(
+        let Some(budgets) = &self.device.budgets else {
+            return Ok(());
+        };
+        let check = budgets.lock().unwrap_or_else(|e| e.into_inner()).check_build(
             key,
             update,
             dest_va,
@@ -2095,13 +2155,10 @@ impl HostRtEngine {
                     if prim_count == 0 || (index_format == ROCKSTAR_MESHLET_IFMT && index_buffer == 0) {
                         continue;
                     }
+                    let quant24 = (vertex_format == ROCKSTAR_QUANT24_VFMT)
+                        .then(|| quant24_input(vertex_buffer, vertex_count, eff_stride, self.title_memory));
                     if let Some(list) = &mut parts {
-                        let form = match vertex_format {
-                            ROCKSTAR_QUANT24_VFMT => Some(near::Form::Quant24),
-                            1 | 2 | 5 | 6 => Some(near::Form::Extremes),
-                            _ => None,
-                        };
-                        match form {
+                        match bounds_form(vertex_format, quant24) {
                             Some(form) => {
                                 let at = (vertex_buffer, vertex_count, eff_stride as u32, transform3x4);
                                 list.push(self.bounds_part(form, at, pinned, decode)?);
@@ -2109,14 +2166,16 @@ impl HostRtEngine {
                             None => parts = None,
                         }
                     }
-                    let vb_va = if vertex_format == ROCKSTAR_QUANT24_VFMT {
+                    let vb_va = if let Some((src_stride, readable)) = quant24 {
                         let out_bytes = u64::from(vertex_count).saturating_mul(12);
                         let dst_va = self.staging.alloc_pinned(out_bytes, pinned)?;
                         let args = DecodeQuant24Args {
                             src_vb: to_gpu_va(vertex_buffer),
                             dst_vb: dst_va,
                             vertex_count,
-                            src_stride: (eff_stride.max(8)) as u32,
+                            src_stride,
+                            readable,
+                            _pad: 0,
                         };
                         if build.is_rehydrate && !wants_update && build.postbuild.is_empty() {
                             decode.vertices.push(args);
@@ -2143,7 +2202,7 @@ impl HostRtEngine {
                             tri_count: prim_count,
                             vertex_count,
                             flip_winding: u32::from(flip_winding),
-                            _pad: 0,
+                            src_bytes: available_input(index_buffer & !3, MESHLET_IB_MOST, self.title_memory) as u32,
                         };
                         meshlets.push(Meshlets { geometry: vk_geoms.len(), short: vk_itype == VK_INDEX_TYPE_UINT16, args });
                         0
@@ -2183,6 +2242,7 @@ impl HostRtEngine {
                             vertices: vertex_count,
                             index_type: vk_itype,
                             transformed: xfm_va != 0,
+                            decoded: vertex_format == ROCKSTAR_QUANT24_VFMT,
                         });
                     }
                 }
@@ -2229,7 +2289,7 @@ impl HostRtEngine {
             src_key,
             vk_flags,
             src_entry.map(|e| (e.as_obj.as_ref(), e.vk_flags)),
-            |old| matches!(old, UpdateLayout::Blas(had) if *had.geometries == *layout),
+            |old| matches!(old, UpdateLayout::Blas(had) if refits(&had.geometries, &layout)),
         )?;
         let scratch = kept_scratch(build, can_update);
         let refit = src_entry.filter(|_| can_update);
@@ -2253,7 +2313,7 @@ impl HostRtEngine {
             self.within_budget(&key, can_update, build.dest_va, (needed_as, dst_needed), (scratch, scratch_size))?;
         }
 
-        let in_place = wants_update
+        let in_place = can_update
             && validate_update_placement(false, build.dest_va, src_key, src_size.unwrap(), dst_needed)?;
         // The console updates in place too, so the title keeps other queues from tracing the source meanwhile.
         let changes = |src: &OwnedAs| !self.records || switches::UPDATE_IN_PLACE.on() && !src.shared.load(Ordering::Relaxed);
@@ -2826,14 +2886,8 @@ impl HostRtEngine {
     }
 
     fn in_place_overlaps(&self, batch: &[(usize, u64, u64, bool)]) -> Result<(), String> {
-        let live_tlases: Vec<(u64, u64)> = self
-            .tlases
-            .iter()
-            .filter(|(_, tlas)| tlas.as_obj.is_in_place())
-            .map(|(&va, tlas)| (va, tlas.as_obj.size))
-            .collect();
         let in_place = |e: &BlasEntry| e.as_obj.is_in_place().then_some(e.as_obj.size);
-        check_in_place_overlaps_indexed(&self.blases, in_place, &live_tlases, batch)
+        check_in_place_overlaps_indexed(&self.blases, in_place, &self.tlases.in_place, batch)
     }
 
     fn record_postbuild_batch(
@@ -3588,6 +3642,80 @@ fn covers(buffers: &BTreeMap<u64, u64>, va: u64) -> bool {
     buffers.range(..=va).rev().any(|(&start, &len)| range_contains(start, len, va))
 }
 
+/// Past every meshlet index buffer: 2048 meshlets, 2^17 + 127 indices and 3 M triangles take less.
+const MESHLET_IB_MOST: u64 = 16 << 20;
+
+/// How many of the `most` bytes from `at` on the title has reserved. How many it shows now bounds nothing: it may show
+/// the rest, and write it, up to when the list runs. Where nothing is reserved no end is known, so all of them count
+/// that lie in the title's space, where the card reads zeros. Outside it a read faults, so none count.
+fn reserved(at: u64, most: u64) -> u64 {
+    if most == 0 || at < crate::um::SPACE.0 as u64 || at >= TITLE_SPACE {
+        return 0;
+    }
+    let most = most.min(TITLE_SPACE - at);
+    let start = at as usize;
+    let limit = start.saturating_add(most as usize);
+    // What is shown is reserved, and that is known without the table's lock.
+    if pengvin_linux::mem::shown(start, most as usize) {
+        return most;
+    }
+    let end = pengvin_linux::mem::transact(|table| {
+        let mut end = start;
+        // The title splits a reservation to map its parts, so a buffer may lie over several.
+        while end < limit && let Some(held) = table.reservation(end) {
+            end = held.range.end;
+        }
+        end
+    });
+    if end == start { most } else { (end.min(limit) - start) as u64 }
+}
+
+/// Without title memory (standalone [`HostRtEngine::new`] callers using driver buffers), inputs are not in the title's
+/// CPU reservation table and may live at any non-zero device address.
+fn available_input(at: u64, most: u64, title_memory: bool) -> u64 {
+    if title_memory {
+        reserved(at, most)
+    } else if at == 0 {
+        0
+    } else {
+        most.min(u64::MAX - at)
+    }
+}
+
+/// How many of the vertices at `at` are the title's, whole and with the header before them.
+fn readable_vertices(at: u64, count: u32, stride: u32, title_memory: bool) -> u32 {
+    const HEADER: u64 = 32;
+    const VERTEX: u64 = 8;
+    if count == 0 || stride == 0 {
+        return 0;
+    }
+    let Some(header) = at.checked_sub(HEADER) else {
+        return 0;
+    };
+    let most = HEADER + u64::from(count - 1) * u64::from(stride) + VERTEX;
+    let bytes = available_input(header, most, title_memory);
+    bytes.checked_sub(HEADER + VERTEX).map_or(0, |past_first| (past_first / u64::from(stride)) as u32 + 1)
+}
+
+/// The step between the 24-bit positions at `at`, and how many of them may be read: none with a step no card address
+/// can take.
+fn quant24_input(at: u64, count: u32, stride: u64, title_memory: bool) -> (u32, u32) {
+    match u32::try_from(stride.max(8)) {
+        Ok(stride) => (stride, readable_vertices(at, count, stride, title_memory)),
+        Err(_) => (8, 0),
+    }
+}
+
+/// Where a geometry's bounds are read. Those of 24-bit positions are in the header before them, which is the title's
+/// only when at least one position after it is.
+fn bounds_form(vertex_format: u32, quant24: Option<(u32, u32)>) -> Option<near::Form> {
+    match vertex_format {
+        ROCKSTAR_QUANT24_VFMT => quant24.filter(|&(_, readable)| readable > 0).map(|_| near::Form::Quant24),
+        1 | 2 | 5 | 6 => Some(near::Form::Extremes),
+        _ => None,
+    }
+}
+
 struct PostbuildItem<'a> {
     dst_as: &'a OwnedAs,
     vk_flags: VkFlags,
@@ -4158,7 +4286,7 @@ pub(crate) fn hidden_seen(va: u64) -> Option<hidden::Seen> {
 
 /// bounds enforcement. Zero-cost no-op when host RT is inactive.
 pub fn note_buffer_allocation(start: u64, len: u64) {
-    if start == 0 || len == 0 || !active() {
+    if start == 0 || len == 0 || !active() || !ray_tracing_loaded() {
         return;
     }
     budgets().lock().unwrap_or_else(|e| e.into_inner()).note_buffer(start, len);
@@ -4175,7 +4303,7 @@ fn release_budgets(start: u64, len: u64) {
 }
 
 fn runtime() -> Option<&'static Runtime> {
-    if !active() {
+    if !active() || !ray_tracing_loaded() {
         return None;
     }
     RUNTIME
@@ -4187,7 +4315,7 @@ fn runtime() -> Option<&'static Runtime> {
                     return None;
                 }
             };
-            match HostRtEngine::with_budgets(ctx, Arc::clone(budgets())) {
+            match HostRtEngine::with_budgets(ctx, Arc::clone(budgets()), true) {
                 Ok(engine) => {
                     tracing::info!(
                         device = %ctx.device_name,
@@ -4273,11 +4401,30 @@ pub fn prebuild_info_runtime(inputs: *const XboxBuildInputs) -> Option<XboxPrebu
     }
     let inp = read_inputs(inputs)?;
     let geometries = read_geometries(&inp);
+    // The title allocates backing memory from this answer even with rays unloaded.
+    // Query sizes only; do not instantiate HostRtEngine, pipelines, or pools.
+    if !ray_tracing_loaded() {
+        static SIZING: OnceLock<Device> = OnceLock::new();
+        let ctx = VkContext::global().ok()?;
+        let device = SIZING.get_or_init(|| Device::new(ctx, None));
+        let info = device.prebuild_info(&inp, &geometries).ok()?;
+        static FIRST: std::sync::Once = std::sync::Once::new();
+        FIRST.call_once(|| {
+            tracing::info!(
+                bytes = info.result_data_max_size,
+                "host_rt: Load ray tracing is off: sizing only, skipping BVH engine"
+            );
+        });
+        return Some(info);
+    }
     runtime()?.device.prebuild_info(&inp, &geometries).ok()
 }
 
 /// Joins the builds to those of the title's calls right before this one.
 pub fn join_builds_runtime(list_ptr: *mut c_void, builds: Vec<OwnedBuild>) {
+    if !ray_tracing_loaded() {
+        return;
+    }
     if !switches::JOIN_BUILDS.on() {
         record_builds_runtime(list_ptr, &builds);
     } else if !list_ptr.is_null() && runtime().is_some() {
@@ -4302,6 +4449,9 @@ fn record_alone<R>(
 }
 
 pub fn record_builds_runtime(list_ptr: *mut c_void, builds: &[OwnedBuild]) -> bool {
+    if !ray_tracing_loaded() {
+        return true;
+    }
     if builds.is_empty() {
         return true;
     }
@@ -4327,6 +4477,9 @@ pub fn record_builds_runtime(list_ptr: *mut c_void, builds: &[OwnedBuild]) -> bo
 }
 
 pub fn record_copy_runtime(list_ptr: *mut c_void, dest_va: u64, src_va: u64, mode: u32) {
+    if !ray_tracing_loaded() {
+        return;
+    }
     if list_ptr.is_null() || dest_va == 0 || src_va == 0 {
         return;
     }
@@ -4342,6 +4495,9 @@ pub fn record_copy_runtime(list_ptr: *mut c_void, dest_va: u64, src_va: u64, mod
 }
 
 pub fn record_rehydrate_cpu_runtime(build: &OwnedBuild) -> bool {
+    if !ray_tracing_loaded() {
+        return true;
+    }
     if build.dest_va == 0 {
         return false;
     }

@@ -90,7 +90,7 @@ pub fn record(
         ));
     }
     let exposure = (!exposure.is_null()).then(|| texture(exposure)).transpose()?.map(|(_, _, image)| image);
-    let lights = steady::Lights::of(&color, exposure.as_ref());
+    let lights = steady::Lights::of(&color, exposure.as_ref(), false);
     let color = lights.as_ref().map_or(color, |lights| lights.steadied.clone());
     let inputs = [
         View::of(&color, VK_IMAGE_USAGE_SAMPLED_BIT)?,

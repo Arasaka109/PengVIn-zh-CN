@@ -48,7 +48,7 @@ const DEBUG: [(&str, &[&str]); 3] = [
             "staleloads", "strongmemory", "zeroundef",
         ],
     ),
-    ("NVK_EXPERIMENTAL", &["chains_anyway", "dlss", "every_zcull_wait", "keep_sked", "late_binds", "one_class_waits", "reenter_zcull", "shader_copies", "unbounded_depth", "video"]),
+    ("NVK_EXPERIMENTAL", &["chains_anyway", "dlss", "every_zcull_wait", "keep_sked", "late_binds", "one_class_waits", "shader_copies", "unbounded_depth", "video"]),
 ];
 
 #[derive(clap::Args)]
@@ -165,7 +165,10 @@ fn hide_places(settings: &settings::Settings) {
 fn machine(resolved: &Resolved) -> BTreeMap<String, String> {
     let facts = crate::benchmark::provenance::collect(resolved);
     let ram = ram_gib().map(|gib| format!("{gib} GB"));
-    let nouveau = std::fs::read_to_string("/sys/module/nouveau/srcversion").ok().map(|text| text.trim().to_owned());
+    let nouveau = std::fs::read_to_string("/sys/module/nouveau/srcversion").ok().map(|text| {
+        let other = if crate::run::nouveau::current() { "" } else { ", not the one this PengVIn builds" };
+        format!("{}{other}", text.trim())
+    });
     let env = debugging(resolved.settings.driver.env.iter().map(|(name, value)| (name.as_str(), value.as_str())));
     [("nouveau", nouveau), ("env", env), ("gpu", facts.gpu), ("driver", facts.driver), ("cpu", facts.cpu), ("kernel", facts.kernel_release), ("ram", ram)]
         .into_iter()

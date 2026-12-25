@@ -177,7 +177,7 @@ impl Runtime {
                 tracing::warn!(%why, "NV05 pager: the title reads the card's blocks from the card, slowly");
             }
             tracing::info!("NV05 pager: the card's blocks live once, in card memory");
-        } else if self.drift == crate::settings::PagerDrift::Off && shared.is_some() {
+        } else if self.drift == crate::settings::PagerDrift::Off && self.integrated && shared.is_some() {
             let apart = pengvin_gpu::um::cpu_only_is(a, size)
                 && owner.keep_cpu_chunks_apart()
                 && owner.pager.host_mut().keep_cpu_chunks_in_ram();
@@ -190,9 +190,20 @@ impl Runtime {
                 owner.keep_kinds_apart(Box::new(reuse_fence)) && owner.pager.host_mut().place_in_vram(),
                 "NV05 could not keep placed chunks apart in card memory (one shared window, or a hand-out already made)"
             );
+            let cpu_in_ram = self.drift == crate::settings::PagerDrift::Off
+                && shared.is_some_and(crate::shared_memory::Machine::tight_gtt)
+                && owner.keep_cpu_chunks_out_of_card()
+                && owner.pager.host_mut().keep_cpu_chunks_in_ram();
             super::ledger::set_switches(Switches { vram: true, drift: self.drift });
             println!("pager vram     placed chunks in card memory, the title's writes into them told");
-            tracing::info!("NV05 pager: placed chunks in card memory at window B");
+            if cpu_in_ram {
+                tracing::info!(
+                    gtt_mib = shared.map_or(0, |m| m.gtt >> 20),
+                    "NV05 pager: placed chunks in card memory at window B, and the CPU's chunks in plain RAM out of the card's GTT"
+                );
+            } else {
+                tracing::info!("NV05 pager: placed chunks in card memory at window B");
+            }
         }
         let _ = ARENA.set(a..a + size);
         let _ = ALLOCATIONS.set(owner.allocations.clone());
@@ -269,7 +280,10 @@ const PREGROW: [(pengvin_game::pager::Kind, usize); 2] = [
 ];
 
 fn load_stock(runtime: &Runtime) -> usize {
-    if runtime.integrated || pengvin_gpu::device_vendor_id() != Some(0x1002) {
+    if runtime.integrated
+        || crate::shared_memory::machine().is_some_and(crate::shared_memory::Machine::tight_gtt)
+        || pengvin_gpu::device_vendor_id() != Some(0x1002)
+    {
         return 0;
     }
     let (backed, cap) = {
@@ -531,13 +545,15 @@ fn start_trimmer() {
                 std::thread::sleep(std::time::Duration::from_millis(50));
                 let over_cap = over(10);
                 let ram_short = crate::shared_memory::ram_short();
+                let gtt_short = crate::shared_memory::gtt_short();
                 let limit = if over_cap {
                     0
-                } else if ram_short {
+                } else if ram_short || gtt_short {
                     pager_vram::SPARE_BLOCKS
                 } else {
                     pager_vram::cold_pool_limit(runtime.integrated)
                 };
+                let urgent = ram_short || gtt_short || (!runtime.integrated && limit != 0);
                 let card_limit = if over_cap { 0 } else { super::backing::card_shortage().div_ceil(super::backing::GRAIN) };
                 let stray_limit = if over_cap { 0 } else { super::backing::stray_limit() };
                 if !over_cap && limit == 0 && card_limit == 0 && stray_limit == 0 {
@@ -551,8 +567,8 @@ fn start_trimmer() {
                         if over_cap {
                             backing.trim_candidates(64)
                         } else {
-                            let mut cold = backing.cold_blocks(limit, false, ram_short);
-                            cold.extend(backing.cold_blocks(card_limit, true, ram_short));
+                            let mut cold = backing.cold_blocks(limit, false, ram_short, urgent);
+                            cold.extend(backing.cold_blocks(card_limit, true, ram_short, false));
                             cold.extend(backing.strays(stray_limit));
                             cold
                         }
@@ -1027,14 +1043,12 @@ extern "win64" fn allocate_tiny(slab: *mut u8, size: u64, _alignment: usize) -> 
     // CPU block, as its larger ones are (`alloc_map`).
     let ram = if super::external::on() { super::external::takes_tiny(size, class != 0) } else { None };
     let in_ram = ram.is_some();
-    if class == 0 {
-        super::external::takes_virtual();
-    }
+    let requested = class == 0 && super::external::takes_virtual();
     let at = RUNTIME
         .get()
         .unwrap()
         .with_owner(Holder::Tiny, |owner, counters| {
-            owner.allocate_tiny(counters, size, class != 0, in_ram).unwrap_or(0)
+            owner.allocate_tiny(counters, size, class != 0, in_ram, requested).unwrap_or(0)
         });
     unsafe { slab.add(0x31).write(0) };
     if at != 0

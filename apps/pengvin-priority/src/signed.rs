@@ -1,6 +1,6 @@
 use ed25519_dalek::{Signature, VerifyingKey};
 
-pub const RELEASE: u32 = 2;
+pub const RELEASE: u32 = 3;
 
 static KEY: &[u8; 32] = include_bytes!("signer.pub");
 

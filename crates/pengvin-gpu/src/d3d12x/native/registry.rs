@@ -156,10 +156,11 @@ shaders! {
         automatic: true,
     }
 
+    // Selected on no card: the ray_bin_offsets replay times the parallel kernel against it.
     ray_bin_offsets("ray_bin_offsets.comp", []) {
         stage: Compute(Raw, Integer),
         matches: ray_bin_offsets::matches,
-        architectures: &[Architecture::Rdna3],
+        architectures: &[],
         lds_dwords: 0,
         uses_raw_desc: true,
         automatic: true,
@@ -167,7 +168,7 @@ shaders! {
     ray_bin_offsets_gfx12("ray_bin_offsets.comp", ["-DPARALLEL_TILES"]) {
         stage: Compute(Raw, Integer),
         matches: ray_bin_offsets::matches,
-        architectures: &[Architecture::Rdna4],
+        architectures: &[Architecture::Rdna3, Architecture::Rdna4],
         workgroup_size: [512, 1, 1],
         lds_dwords: 2 * 8 * 64 + 2 * 8,
         uses_raw_desc: true,

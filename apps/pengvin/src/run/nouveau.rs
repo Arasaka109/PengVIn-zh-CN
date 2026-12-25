@@ -3,12 +3,12 @@
 use std::fs::{File, OpenOptions};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 
-use object::Object;
 use pengvin_core::config::en;
 
 use super::driver::{Gpu, NVIDIA};
+use crate::setup::nouveau::{Module as Built, TRUSTED};
 use crate::setup::tool;
 
 /// The kernel side of an NVIDIA card, as NVK sees it.
@@ -16,6 +16,8 @@ use crate::setup::tool;
 pub enum Module {
     /// The patched Nouveau module drives the card.
     Patched,
+    /// A Nouveau module patched by another PengVIn version drives the card.
+    Older,
     /// The standard Nouveau module drives the card.
     Standard,
     /// Another kernel driver drives the card, named as the kernel names it.
@@ -31,6 +33,7 @@ impl Module {
     pub fn advice(&self) -> String {
         match self {
             Self::Patched => "NVK can share the title's memory with this card.".to_owned(),
+            Self::Older => "NVK can share the title's memory with this card, but its Nouveau module is from another PengVIn version.".to_owned(),
             Self::Standard => "NVK needs the patched Nouveau module to share the title's memory.".to_owned(),
             Self::Other(name) if name == "nvidia" => "The card runs NVIDIA's own driver: NVK needs the Nouveau module.".to_owned(),
             Self::Other(name) => format!("The card runs the {name} kernel driver: NVK needs the Nouveau module."),
@@ -45,16 +48,11 @@ pub fn of(gpu: &Gpu) -> Module {
     module(&gpu.sysfs, Path::new("/dev/dri"))
 }
 
-/// Whether the Nouveau module in the kernel is the one in `file`.
-pub fn runs(file: &Path) -> bool {
-    let Ok(notes) = std::fs::read("/sys/module/nouveau/notes/.note.gnu.build-id") else {
-        return false;
-    };
-    let Ok(module) = std::fs::read(file) else {
-        return false;
-    };
-    let id = object::File::parse(&*module).ok().and_then(|module| module.build_id().ok()?.map(<[u8]>::to_vec));
-    id.is_some_and(|id| !id.is_empty() && notes.ends_with(&id))
+/// Whether the Nouveau module in the kernel is made of this build's patches, whoever built it.
+pub fn current() -> bool {
+    let version = std::fs::read_to_string("/sys/module/nouveau/version").unwrap_or_default();
+    // A profile of `build-nouveau.sh` follows the version after a dash.
+    version.trim().split('-').next() == Some(&*crate::setup::nouveau::version())
 }
 
 fn module(sysfs: &Path, dev: &Path) -> Module {
@@ -65,11 +63,14 @@ fn module(sysfs: &Path, dev: &Path) -> Module {
     if name != "nouveau" {
         return Module::Other(name);
     }
+    if current() {
+        return Module::Patched;
+    }
     let Some(file) = render_node(sysfs, dev) else {
         return Module::Unreadable;
     };
     match pengvin_linux::drm::nouveau_place_version(file.as_raw_fd()) {
-        Ok(_) => Module::Patched,
+        Ok(_) => Module::Older,
         Err(libc::EINVAL) => Module::Standard,
         Err(_) => Module::Unreadable,
     }
@@ -120,7 +121,7 @@ impl Driver {
     /// an unbound card reserved with `driver_override` in sysfs, is left alone.
     fn of(module: &Module) -> Option<Self> {
         match module {
-            Module::Patched => Some(Self::File),
+            Module::Patched | Module::Older => Some(Self::File),
             Module::Standard | Module::Unreadable => Some(Self::Nouveau),
             Module::Other(name) if name == "nvidia" => Some(Self::Nvidia),
             Module::Other(_) => None,
@@ -161,6 +162,7 @@ enum Refusal {
     Missing(Vec<&'static str>),
     OtherKernel { file: String, kernel: String },
     Unsigned,
+    FromFile,
 }
 
 impl std::fmt::Display for Refusal {
@@ -172,7 +174,10 @@ impl std::fmt::Display for Refusal {
             Self::NoDesktopNvk => f.write_str(en(
                 "The desktop needs your distribution’s NVK driver first: install vulkan-nouveau, or mesa-vulkan-drivers.",
             )),
-            Self::Unsigned => f.write_str(en("Secure Boot blocks the module PengVIn builds. Turn it off in the BIOS.")),
+            Self::Unsigned => f.write_str(en(
+                "Secure Boot needs a key enrolled on this PC to sign PengVIn’s module. Without one, turn it off in the BIOS.",
+            )),
+            Self::FromFile => f.write_str(en("With Secure Boot on, switch the driver in the launcher.")),
             Self::Missing(modules) => write!(
                 f,
                 "The running kernel has no {} module, as after a kernel update: restart the computer first.",
@@ -192,11 +197,66 @@ struct Machine {
     missing: Vec<&'static str>,
     /// The kernel the `--module` file was built for, and the running one.
     kernels: Option<(String, String)>,
-    /// The kernel only loads modules signed by its distribution.
+    /// The kernel only loads signed modules.
     signed_only: bool,
+    signing_key: bool,
+    from_file: bool,
 }
 
-fn signed_only() -> bool {
+const LOADED: &str = "/run/pengvin-driver-nouveau.ko";
+const LABEL: &str = "{ chcon -t modules_object_t /run/pengvin-driver-nouveau.ko 2>/dev/null || true; }";
+const BUILDING: &str = "building";
+const SIGNING_KEYS: [(&str, &str); 3] = [
+    ("/var/lib/dkms/mok.key", "/var/lib/dkms/mok.pub"),
+    ("/var/lib/shim-signed/mok/MOK.priv", "/var/lib/shim-signed/mok/MOK.der"),
+    ("/etc/pki/akmods/private/private_key.priv", "/etc/pki/akmods/certs/public_key.der"),
+];
+
+fn has_signing_key(host: &Path) -> bool {
+    SIGNING_KEYS.iter().any(|(_, certificate)| {
+        host.join(certificate.trim_start_matches('/')).try_exists().unwrap_or(true)
+    })
+}
+
+fn build_signed(module: &str) -> String {
+    let module = quoted(module);
+    let keys = SIGNING_KEYS.map(|(key, certificate)| format!("{key}:{certificate}")).join(" ");
+    let unsigned = quoted(&Refusal::Unsigned.to_string());
+    let unbuilt = quoted(en("The driver did not build. The log is /var/lib/pengvin/nouveau/build.log."));
+    format!(
+        r#"set -u
+umask 022
+module={module}
+build=/lib/modules/$(uname -r)/build
+hash=$(sed -n 's/^CONFIG_MODULE_SIG_HASH="\(.*\)"$/\1/p' "$build/.config" 2>/dev/null)
+sign() {{ "$build/scripts/sign-file" "${{hash:-sha256}}" "${{1%:*}}" "${{1#*:}}" {LOADED} 2>/dev/null; }}
+trusted() {{
+    head -c 64 /dev/zero > {LOADED} && sign "$1" && {LABEL} || return 1
+    LC_ALL=C insmod {LOADED} 2>&1 | grep -q 'Invalid module format'
+}}
+refuse() {{ rm -rf {LOADED} ${{work:+"$work"}}; echo "$1" >&2; exit 1; }}
+key=
+for pair in {keys}; do
+    if trusted "$pair"; then key=$pair; break; fi
+done
+[ -n "$key" ] || refuse {unsigned}
+if [ ! -f "$module" ]; then
+    echo {BUILDING}
+    mkdir -p {TRUSTED} && work=$(mktemp -d) || refuse {unbuilt}
+    {{
+        tar -xf - --no-same-owner -C "$work" &&
+            bash "$work/patches/build-nouveau.sh" "$work/linux" "$work/nouveau.ko" "$build" "$(nproc)" </dev/null &&
+            rm -f {TRUSTED}/*.ko && cp "$work/nouveau.ko" "$module.new" && mv "$module.new" "$module"
+    }} > {TRUSTED}/build.log 2>&1 || refuse {unbuilt}
+    rm -rf "$work"
+fi
+cp "$module" {LOADED} && sign "$key" || refuse {unsigned}
+exec "$@"
+"#
+    )
+}
+
+pub fn signed_only() -> bool {
     let read = |path: &str| std::fs::read_to_string(path).unwrap_or_default();
     let locked = read("/sys/kernel/security/lockdown");
     read("/sys/module/module/parameters/sig_enforce").trim() == "Y" || !locked.is_empty() && !locked.contains("[none]")
@@ -230,7 +290,9 @@ fn refusal(cards: &[Driver], to: Driver, machine: &Machine) -> Option<Refusal> {
         Some(Refusal::Missing(needed))
     } else if let Some((file, kernel)) = machine.kernels.as_ref().filter(|(file, kernel)| file != kernel) {
         Some(Refusal::OtherKernel { file: file.clone(), kernel: kernel.clone() })
-    } else if to == Driver::File && machine.signed_only {
+    } else if to == Driver::File && machine.signed_only && machine.from_file {
+        Some(Refusal::FromFile)
+    } else if to == Driver::File && machine.signed_only && !machine.signing_key {
         Some(Refusal::Unsigned)
     } else if to != Driver::Nvidia && !machine.desktop_nvk {
         // On recent cards Mesa's OpenGL for Nouveau runs on NVK, so without it the desktop starts with a dark screen.
@@ -256,10 +318,73 @@ fn desktop_nvk(host: &Path) -> bool {
 }
 
 /// The kernel a module was built for, from its vermagic.
-fn built_for(module: &str) -> Option<String> {
+pub fn built_for(module: &str) -> Option<String> {
     let out = tool::on_host("modinfo").args(["-F", "vermagic", module]).output().ok()?;
     let text = String::from_utf8_lossy(&out.stdout);
     text.split_whitespace().next().filter(|_| out.status.success()).map(str::to_owned)
+}
+
+/// The target module of a `modprobe.d` `install` command such as Debian's
+/// `modprobe nvidia-modeset ; modprobe -i nvidia-current-drm $CMDLINE_OPTS`.
+fn install_target(command: &str) -> Option<&str> {
+    let mut target = None;
+    for part in command.split([';', '&', '|']) {
+        let mut words = part.split_whitespace();
+        let Some(program) = words.next() else {
+            continue;
+        };
+        if program != "modprobe" && !program.ends_with("/modprobe") {
+            continue;
+        }
+        let mut ignore_install = false;
+        for word in words {
+            if word == "--ignore-install"
+                || (word.starts_with('-')
+                    && !word.starts_with("--")
+                    && word.as_bytes().contains(&b'i'))
+            {
+                ignore_install = true;
+            } else if word.starts_with('-') || word.starts_with('$') {
+                continue;
+            } else if ignore_install {
+                let name = word.trim_matches(['"', '\'']);
+                if !name.is_empty() {
+                    target = Some(name);
+                    break;
+                }
+            }
+        }
+    }
+    target
+}
+
+/// Whether `module` is installed for the running kernel. `modinfo` ignores `modprobe.d` rules, so
+/// when it does not find `module` directly (as on Debian, where DKMS installs `nvidia-current-*`,
+/// `nvidia-current-open-*`, or `nvidia-tesla-*-*` behind `install` rules), ask `modprobe` what it
+/// would load and check that module with `modinfo`.
+fn module_present(module: &str) -> bool {
+    if built_for(module).is_some() {
+        return true;
+    }
+    let Ok(out) = tool::on_host("modprobe")
+        .args(["--show-depends", module])
+        .output()
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut target = None;
+    for line in text.lines().map(str::trim) {
+        if let Some(rest) = line.strip_prefix("install ") {
+            target = install_target(rest);
+        } else if let Some(rest) = line.strip_prefix("insmod ") {
+            target = rest.split_whitespace().next();
+        }
+    }
+    target.is_some_and(|name| built_for(name).is_some())
 }
 
 /// The system service the switch runs as.
@@ -294,8 +419,10 @@ fn slot_name(name: &str) -> bool {
 fn script(root: &str, cards: &[(&str, Driver)], to: Driver, module: Option<&Path>, display_manager: bool, wait: u32) -> String {
     let file = match module {
         Some(file) => {
+            let done = if file == Path::new(LOADED) { format!(" && rm -f {LOADED}") } else { String::new() };
             let file = quoted(&file.to_string_lossy());
-            format!("modprobe -a $(modinfo -F depends {file} | tr , ' ') && insmod {file}")
+            // SELinux only lets the kernel load files labelled as modules, which a file in the home folder is not.
+            format!("chcon -t modules_object_t {file} 2>/dev/null; modprobe -a $(modinfo -F depends {file} | tr , ' ') && insmod {file}{done}")
         }
         None => "false".to_owned(),
     };
@@ -374,6 +501,19 @@ reach() {{
     fi
     case $1 in nvidia) bound && any_on nvidia ;; *) on nouveau ;; esac
 }}
+revive() {{
+    for s in $(slots); do
+        [ -z "$(driver "$s")" ] || continue
+        card=$(readlink -f "$root/sys/bus/pci/devices/$s")
+        log "no driver could start $s, so the card is reset"
+        if [ -d "$card" ]; then
+            for way in "${{card%/*}}/reset_subordinate" "$card/reset"; do
+                [ -e "$way" ] && echo 1 > "$way" && continue 2
+            done 2>/dev/null
+        fi
+        log "$s could not be reset"
+    done
+}}
 returned() {{
     for c in $cards; do case $c in *=none) ;; *) [ "$(driver "${{c%=*}}")" = "${{c#*=}}" ] || return 1 ;; esac; done
     ! any_on nvidia || {{ loaded nvidia_drm && loaded nvidia_uvm; }}
@@ -396,6 +536,7 @@ move() {{
     if drop && load "$1" && reach "$1"; then log "the NVIDIA cards run $(driver "$(slots | head -n 1)")"; return 0; fi
     log "the switch failed with the cards on: $(now), so each goes back to the driver it had"
     close
+    revive
     restore
     return 1
 }}
@@ -466,14 +607,20 @@ around restore
 
 /// A switch that nothing seen on this computer rules out.
 struct Prepared {
+    signed: Option<(String, Vec<u8>)>,
     script: String,
     had: Vec<Driver>,
     display_manager: bool,
 }
 
 impl Prepared {
-    fn command(&self) -> [&str; 7] {
-        ["systemd-run", "--unit=pengvin-driver", "--collect", "--quiet", "/bin/sh", "-c", &self.script]
+    fn command(&self) -> Vec<&str> {
+        let mut command = match &self.signed {
+            Some((build, _)) => vec!["/bin/sh", "-c", build, "sh"],
+            None => Vec::new(),
+        };
+        command.extend(["systemd-run", "--unit=pengvin-driver", "--collect", "--quiet", "/bin/sh", "-c", &self.script]);
+        command
     }
 }
 
@@ -487,7 +634,7 @@ fn reserved_override(sysfs: &Path) -> bool {
     })
 }
 
-fn prepare(to: Driver, module: Option<&Path>) -> Result<Prepared, String> {
+fn prepare(to: Driver, module: Option<&Path>, built: Option<&Built>) -> Result<Prepared, String> {
     // The service runs in /, so a relative path would name another file there.
     let module = match module.map(|file| (file, std::fs::canonicalize(file))) {
         Some((_, Ok(file))) if file.is_file() => Some(file),
@@ -518,9 +665,11 @@ fn prepare(to: Driver, module: Option<&Path>) -> Result<Prepared, String> {
     let kernel = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default().trim().to_owned();
     let machine = Machine {
         desktop_nvk: desktop_nvk(&tool::host()),
-        missing: ["nvidia_drm", "nvidia_uvm", "nouveau"].into_iter().filter(|name| built_for(name).is_none()).collect(),
+        missing: ["nvidia_drm", "nvidia_uvm", "nouveau"].into_iter().filter(|name| !module_present(name)).collect(),
         kernels: module.as_ref().map(|file| (built_for(&file.to_string_lossy()).unwrap_or_default(), kernel)),
         signed_only: signed_only(),
+        signing_key: has_signing_key(&tool::host()),
+        from_file: built.is_none(),
     };
     if let Some(refusal) = refusal(&had, to, &machine) {
         return Err(refusal.to_string());
@@ -532,9 +681,14 @@ fn prepare(to: Driver, module: Option<&Path>) -> Result<Prepared, String> {
         .stderr(Stdio::null())
         .status()
         .is_ok_and(|status| status.success());
+    let signed = match built.filter(|_| machine.signed_only) {
+        Some(built) => Some((build_signed(&built.trusted()), built.sources()?)),
+        None => None,
+    };
+    let module = if signed.is_some() { Some(Path::new(LOADED)) } else { module.as_deref() };
     // systemd fills in `${...}` in a service's command itself, unless each dollar sign is doubled.
-    let script = script("", &back, to, module.as_deref(), display_manager, KEEP_SECONDS).replace('$', "$$");
-    Ok(Prepared { script, had, display_manager })
+    let script = script("", &back, to, module, display_manager, KEEP_SECONDS).replace('$', "$$");
+    Ok(Prepared { signed, script, had, display_manager })
 }
 
 pub enum Asked {
@@ -545,7 +699,7 @@ pub enum Asked {
 
 /// Asks for the administrator's password in a window, then moves the cards to the Nouveau module in `module`, or back
 /// to NVIDIA's driver without one. The desktop ends a moment later.
-pub fn ask(module: Option<&Path>) -> Asked {
+pub fn ask(module: Option<&Built>, building: impl FnOnce()) -> Asked {
     let waiting = pending();
     if waiting && module.is_some() {
         return Asked::Failed(en("A switch is still waiting for you to log in.").to_owned());
@@ -553,16 +707,22 @@ pub fn ask(module: Option<&Path>) -> Asked {
     let mut command = tool::on_host("pkexec");
     if waiting {
         command.args(["touch", BACK]);
-    } else {
-        match prepare(if module.is_some() { Driver::File } else { Driver::Nvidia }, module) {
-            Ok(prepared) if !prepared.display_manager => {
-                return Asked::Failed(en("This PC has no login screen to come back to. Use “pengvin driver” from a console.").to_owned());
-            }
-            Ok(prepared) => command.args(prepared.command()),
-            Err(why) => return Asked::Failed(why),
-        };
+        return as_root(command);
     }
-    as_root(command)
+    let to = if module.is_some() { Driver::File } else { Driver::Nvidia };
+    let file = module.filter(|_| !signed_only()).map(Built::file);
+    let prepared = match prepare(to, file.as_deref(), module) {
+        Ok(prepared) if !prepared.display_manager => {
+            return Asked::Failed(en("This PC has no login screen to come back to. Use “pengvin driver” from a console.").to_owned());
+        }
+        Ok(prepared) => prepared,
+        Err(why) => return Asked::Failed(why),
+    };
+    command.args(prepared.command());
+    match prepared.signed {
+        Some((_, sources)) => build_as_root(command, sources, building),
+        None => as_root(command),
+    }
 }
 
 /// Keeps the switch that is waiting, for a desktop that came back without a login screen.
@@ -572,21 +732,58 @@ pub fn keep() -> Asked {
     as_root(command)
 }
 
+/// Why pkexec gave no administrator rights, where it says so. It returns 127 for every reason but a closed window.
+pub fn refused(said: &str) -> Option<&'static str> {
+    if said.contains("Not authorized") {
+        Some(en("The password was wrong, or this account can’t act as administrator."))
+    } else if said.contains("authentication agent") {
+        Some(en("This desktop didn’t ask for your password."))
+    } else {
+        None
+    }
+}
+
 fn as_root(mut command: Command) -> Asked {
+    match command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn() {
+        Ok(child) => finished(child),
+        Err(error) => Asked::Failed(error.to_string()),
+    }
+}
+
+fn build_as_root(mut command: Command, sources: Vec<u8>, building: impl FnOnce()) -> Asked {
+    use std::io::{BufRead, BufReader, Write};
+    let mut child = match command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
+        Ok(child) => child,
+        Err(error) => return Asked::Failed(error.to_string()),
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(&sources);
+        });
+    }
+    let mut line = String::new();
+    if let Some(stdout) = child.stdout.take()
+        && BufReader::new(stdout).read_line(&mut line).is_ok()
+        && line.trim() == BUILDING
+    {
+        building();
+    }
+    finished(child)
+}
+
+fn finished(child: Child) -> Asked {
     const DISMISSED: i32 = 126;
-    const REFUSED: i32 = 127;
-    let output = match command.stdin(Stdio::null()).output() {
+    let output = match child.wait_with_output() {
         Ok(output) => output,
         Err(error) => return Asked::Failed(error.to_string()),
     };
     match output.status.code() {
         Some(0) => Asked::Done,
         Some(DISMISSED) => Asked::Dismissed,
-        Some(REFUSED) => Asked::Failed(en("This desktop didn’t ask for your password.").to_owned()),
         _ => {
             let said = String::from_utf8_lossy(&output.stderr);
             tracing::warn!(status = %output.status, said = %said.trim(), "the driver switch did not start");
-            Asked::Failed(said.lines().next().unwrap_or(en("The switch did not start.")).to_owned())
+            Asked::Failed(refused(&said).or(said.lines().next()).unwrap_or(en("The switch did not start.")).to_owned())
         }
     }
 }
@@ -640,14 +837,14 @@ pub fn switch(args: Args) -> std::process::ExitCode {
         (Choice::Nouveau, Some(_)) => Driver::File,
         (Choice::Nouveau, None) => Driver::Nouveau,
     };
-    let prepared = match prepare(to, args.module.as_deref()) {
+    let prepared = match prepare(to, args.module.as_deref(), None) {
         Ok(prepared) => prepared,
         Err(why) => {
             eprintln!("{why}");
             return std::process::ExitCode::from(2);
         }
     };
-    let Prepared { script, had, display_manager } = &prepared;
+    let Prepared { script, had, display_manager, .. } = &prepared;
     if args.dry_run {
         print!("{script}");
         return std::process::ExitCode::SUCCESS;

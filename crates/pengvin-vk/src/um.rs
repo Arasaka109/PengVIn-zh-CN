@@ -113,6 +113,14 @@ pub fn waiting() -> u64 {
     TEXTURES_WAIT.load(Ordering::Relaxed) + GEOMETRY_WAITS.load(Ordering::Relaxed) + crate::vk::memory::targets_in_ram()
 }
 
+/// Geometry/committed pools and render targets waiting in RAM (excluding evicted textures).
+pub fn geometry_and_targets_waiting() -> u64 {
+    if !IDLE_YIELDS.on() {
+        return 0;
+    }
+    GEOMETRY_WAITS.load(Ordering::Relaxed) + crate::vk::memory::targets_in_ram()
+}
+
 pub fn waiting_for_card() -> u64 {
     let Some(um) = initialized() else {
         return 0;
@@ -681,8 +689,27 @@ pub fn asked_heap() -> Vec<(u64, u64)> {
     lock(&ASKED).ranges(|range| range.heap)
 }
 
+const TIGHT_GTT: u64 = 12 << 30;
+
+fn tight_ram_side(um: &Um) -> bool {
+    static TIGHT: OnceLock<bool> = OnceLock::new();
+    *TIGHT.get_or_init(|| {
+        if um.ctx.properties.device_type == ash::vk::PhysicalDeviceType::INTEGRATED_GPU {
+            return true;
+        }
+        um.ctx
+            .host()
+            .pci_pdev
+            .as_deref()
+            .and_then(crate::d3d12x::accounts::card_dir)
+            .and_then(|dir| std::fs::read_to_string(dir.join("mem_info_gtt_total")).ok())
+            .and_then(|text| text.trim().parse::<u64>().ok())
+            .is_some_and(|gtt| gtt != 0 && gtt <= TIGHT_GTT)
+    })
+}
+
 fn may_share_ram() -> bool {
-    get().is_none_or(|um| um.ctx.properties.device_type == ash::vk::PhysicalDeviceType::INTEGRATED_GPU)
+    get().is_none_or(tight_ram_side)
 }
 
 pub fn cpu_only(at: usize, len: usize) -> bool {
@@ -1514,7 +1541,7 @@ impl Um {
         if !fits && VRAM_RECLAIMER.get().is_some_and(|reclaim| reclaim()) {
             fits = self.ctx.device_local_fits(kind, need);
         }
-        if !fits && shared() && GEOMETRY_FIRST.on() {
+        if !fits && (shared() || arena::on_nvk()) && GEOMETRY_FIRST.on() && origin != Origin::Images {
             fits = self.into_headroom(kind, need, origin);
         }
         if !fits && origin == Origin::Images && TARGETS_FIRST.on() && arena::on_nvk() {
@@ -1537,6 +1564,7 @@ impl Um {
 
     fn into_headroom(&self, kind: u32, need: u64, origin: Origin) -> bool {
         let kept = match origin {
+            Origin::TitleCommitted | Origin::TitleResources if arena::on_nvk() => 2,
             Origin::TitleCommitted | Origin::TitleResources => 8,
             Origin::TitlePages => 2,
             Origin::Images if arena::on_nvk() => 2,
@@ -1741,7 +1769,7 @@ fn pool_leaving(bytes: u64, combined: bool, paged: bool, spare: u64, origin: Ori
 
 pub fn plain_pool(bytes: u64, origin: Origin) -> Option<(u32, usize)> {
     static NEXT: AtomicU64 = AtomicU64::new(1);
-    let um = get().filter(|um| um.ctx.properties.device_type == ash::vk::PhysicalDeviceType::INTEGRATED_GPU)?;
+    let um = get().filter(|um| tight_ram_side(um))?;
     let file = pengvin_linux::sys::memfd(c"title pages", libc::MFD_CLOEXEC, bytes as usize)
         .inspect_err(|why| tracing::warn!(mb = bytes >> 20, %why, "unified memory: no RAM apart from the card for title pages"))
         .ok()?;
@@ -2615,7 +2643,7 @@ impl PagerHeap {
             return self.budget.optional(sample);
         }
         let gtt_free = sample.gtt_total.saturating_sub(sample.gtt_used);
-        if sample.evicted_vram != 0 || (sample.gtt_total != 0 && gtt_free < GTT_BIND_FLOOR) {
+        if sample.gtt_total != 0 && gtt_free < GTT_BIND_FLOOR {
             return 0;
         }
         let restores = matches!(request, PagerRequest::Restore)
@@ -2626,7 +2654,7 @@ impl PagerHeap {
         } else {
             self.budget.reserve
         };
-        sample.card_free(self.budget.free).saturating_sub(reserve)
+        self.budget.beyond(sample, reserve)
     }
 }
 

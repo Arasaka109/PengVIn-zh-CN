@@ -571,8 +571,12 @@ fn line(
             }
             "v_readfirstlane_b32" => {}
             _ => {
-                let implied = (v.carry.is_none() && name.contains("_co_")).then_some(Operand::Scalar { code: VCC as u8, dwords: 2 });
-                let out: Vec<usize> = v.dst.iter().chain(&v.carry).chain(&implied).filter_map(|o| scalar(o, 0)).collect();
+                let out: Vec<usize> = if name.starts_with("v_cmpx_") {
+                    vec![EXEC]
+                } else {
+                    let implied = (v.carry.is_none() && name.contains("_co_")).then_some(Operand::Scalar { code: VCC as u8, dwords: 2 });
+                    v.dst.iter().chain(&v.carry).chain(&implied).filter_map(|o| scalar(o, 0)).collect()
+                };
                 if !out.is_empty() {
                     line.op = Some(Op {
                         parts: out.len().min(2),

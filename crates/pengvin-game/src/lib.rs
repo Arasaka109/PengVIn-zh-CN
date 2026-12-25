@@ -56,6 +56,7 @@ pub mod scene_tables;
 pub mod script_heap;
 pub mod script_shutdown_gc;
 pub mod secmo_colliders;
+pub mod skeleton_bone_lookup;
 pub mod spin_fixes;
 pub mod table_copies;
 pub mod task_delete_sync;

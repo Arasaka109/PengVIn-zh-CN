@@ -7,11 +7,13 @@ use std::process::Command;
 
 use pengvin_core::config::en;
 use sha2::{Digest, Sha256};
+use walkdir::WalkDir;
 
 use super::sdk::{self, Download};
 use super::tool::{self, Need, tool};
 use crate::run::Reporter;
 use crate::run::failure::{At, Failure};
+use crate::run::nouveau::signed_only;
 use crate::settings::Settings;
 
 macro_rules! patches {
@@ -45,16 +47,19 @@ const FILES: [(&str, &[u8]); 20] = patches![
 ];
 const NEEDED: [&str; 2] = ["drivers/gpu/drm/nouveau", "include/uapi/drm/nouveau_drm.h"];
 
+pub const TRUSTED: &str = "/var/lib/pengvin/nouveau";
+
 struct Source {
     version: (u32, u32),
     release: &'static str,
     sha256: &'static str,
+    kept: &'static str,
 }
 
 const SOURCES: [Source; 3] = [
-    Source { version: (7, 2), release: "7.2.15", sha256: "d0f6b1d7324c937ccaeb5c4ca7084bfcf71db2edb3e2d3a31f0ad83a681809ab" },
-    Source { version: (7, 3), release: "7.3", sha256: "87363c24f10e06321eb362765521094e94471f6bff8bce2d6b3e40f39f004953" },
-    Source { version: (7, 4), release: "7.4", sha256: "59e4a4492710120c2bbbb4308a230137d40e5c3addfda656ef443153f02c5db6" },
+    Source { version: (7, 2), release: "7.2.15", sha256: "d0f6b1d7324c937ccaeb5c4ca7084bfcf71db2edb3e2d3a31f0ad83a681809ab", kept: "11c7f836a239e199af53b1e4493ec97f40ac2bd736eefffc0d2438f6bb6872ca" },
+    Source { version: (7, 3), release: "7.3", sha256: "87363c24f10e06321eb362765521094e94471f6bff8bce2d6b3e40f39f004953", kept: "555c12a58bb12923ff7fe73fb2a97613f22ded53bfaa20646954cd611ef89ace" },
+    Source { version: (7, 4), release: "7.4", sha256: "59e4a4492710120c2bbbb4308a230137d40e5c3addfda656ef443153f02c5db6", kept: "3a83fd41bedbfbc094c804af62546b985ddc9214b50fbdbef9850a741a4070a7" },
 ];
 
 impl Source {
@@ -123,12 +128,37 @@ impl Module {
         self.folder().join("patches")
     }
 
+    pub fn trusted(&self) -> String {
+        format!("{TRUSTED}/{}-{}.ko", self.kernel, version())
+    }
+
+    pub fn sources(&self) -> Result<Vec<u8>, String> {
+        let source = Source::of(&self.kernel).ok_or(en("The Nouveau module builds on Linux 7.2, 7.3 and 7.4 only."))?;
+        let root = self.root.join(source.name());
+        let files = kept(&root).unwrap_or_default();
+        if digest(files.iter().map(|(name, content)| (name.as_str(), content.as_slice()))) != source.kept {
+            let _ = std::fs::remove_dir_all(&root);
+            let _ = std::fs::remove_file(self.stamp());
+            return Err(en("The kernel’s source on this PC was changed. Set up the preview again.").into());
+        }
+        let mut archive = tar::Builder::new(Vec::new());
+        let patches = FILES.iter().map(|(name, content)| (format!("patches/{name}"), *content));
+        let linux = files.iter().map(|(name, content)| (format!("linux/{name}"), content.as_slice()));
+        for (name, content) in patches.chain(linux) {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(content.len() as u64);
+            header.set_mode(0o644);
+            archive.append_data(&mut header, name, content).map_err(|error| error.to_string())?;
+        }
+        archive.into_inner().map_err(|error| error.to_string())
+    }
+
     pub fn present(&self) -> bool {
         self.file().is_file()
     }
 
     pub fn current(&self) -> bool {
-        self.present() && std::fs::read_to_string(self.stamp()).is_ok_and(|stamp| stamp == patches())
+        (self.present() || signed_only()) && std::fs::read_to_string(self.stamp()).is_ok_and(|stamp| stamp == version())
     }
 
     pub fn plan(&self) -> String {
@@ -151,6 +181,11 @@ impl Module {
         };
         let headers = headers(&self.kernel);
         let Ok(config) = std::fs::read_to_string(headers.join(".config")) else {
+            if crate::run::nouveau::built_for("nouveau").is_none() {
+                return Err(Failure::Requirement(
+                    en("The running kernel’s modules are gone, as after a kernel update: restart the computer first.").into(),
+                ));
+            }
             return Err(Failure::Requirement(
                 en("Install the headers of the kernel you are running (linux-headers or kernel-devel), then try again.").into(),
             ));
@@ -160,6 +195,12 @@ impl Module {
         self.forget_old_kernels();
         let temp = tempfile::tempdir_in(&self.root).at(self.root.display())?;
         let tree = self.source(source, temp.path(), reporter)?;
+        let folder = self.folder();
+        std::fs::create_dir_all(&folder).at(folder.display())?;
+        if signed_only() {
+            let _ = std::fs::remove_file(self.file());
+            return std::fs::write(self.stamp(), version()).at(self.stamp().display());
+        }
         let patches = temp.path().join("patches");
         std::fs::create_dir(&patches).at(patches.display())?;
         for (name, content) in FILES {
@@ -176,11 +217,9 @@ impl Module {
         command.arg(&script).args([&tree, &built, &headers]).arg(threads.to_string());
         tool::logged(command, &mut log, "Nouveau", reporter)
             .map_err(|why| Failure::Build(format!("The Nouveau module did not build for Linux {}. The log is {}.\n{why}", self.kernel, log_file.display())))?;
-        let folder = self.folder();
-        std::fs::create_dir_all(&folder).at(folder.display())?;
         let _ = std::fs::remove_file(self.stamp());
         std::fs::rename(&built, self.file()).at(self.file().display())?;
-        std::fs::write(self.stamp(), self::patches()).at(self.stamp().display())
+        std::fs::write(self.stamp(), version()).at(self.stamp().display())
     }
 
     /// The part of the kernel's source the module is made from: the archive is large, so only that is kept.
@@ -207,7 +246,7 @@ impl Module {
     fn forget_old_kernels(&self) {
         let installed = tool::host().join("lib/modules");
         let folders = std::fs::read_dir(&self.root).into_iter().flatten().flatten();
-        for folder in folders.filter(|folder| folder.path().join("nouveau.ko").is_file()) {
+        for folder in folders.filter(|folder| folder.path().join("patches").is_file()) {
             if folder.file_name().to_str() != Some(&self.kernel) && !installed.join(folder.file_name()).is_dir() {
                 let _ = std::fs::remove_dir_all(folder.path());
             }
@@ -215,9 +254,28 @@ impl Module {
     }
 }
 
-fn patches() -> String {
+/// The version `build-nouveau.sh` gives a module made of these files.
+pub fn version() -> String {
+    let mut sums = FILES.map(|(_, content)| tool::sha256(content) + "\n");
+    sums.sort_unstable();
+    tool::sha256(sums.concat().as_bytes())
+}
+
+fn kept(root: &Path) -> std::io::Result<Vec<(String, Vec<u8>)>> {
+    let mut files = Vec::new();
+    for entry in NEEDED.iter().flat_map(|path| WalkDir::new(root.join(path)).sort_by_file_name()) {
+        let entry = entry?;
+        if entry.file_type().is_file() {
+            let name = entry.path().strip_prefix(root).unwrap_or(entry.path()).to_string_lossy().into_owned();
+            files.push((name, std::fs::read(entry.path())?));
+        }
+    }
+    Ok(files)
+}
+
+fn digest<'a>(files: impl IntoIterator<Item = (&'a str, &'a [u8])>) -> String {
     let mut hash = Sha256::new();
-    for (name, content) in FILES {
+    for (name, content) in files {
         hash.update(name.as_bytes());
         hash.update((content.len() as u64).to_le_bytes());
         hash.update(content);

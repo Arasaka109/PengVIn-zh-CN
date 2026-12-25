@@ -178,6 +178,7 @@ rows! {
             "display.vignette" Both Live,
             "display.depth_of_field" Both Live,
             "display.heat_haze" Both Live,
+            "display.fog_smoothing" Both Live,
             "display.colour_filter" Both Live,
         ],
         "Advanced": [
@@ -191,6 +192,7 @@ rows! {
             "input.key_binds" Launcher NextLaunch,
             "input.phone_walk" Both Live,
             "input.mark_key" Launcher NextLaunch,
+            "input.rotate_phone_key" Launcher NextLaunch,
             "input.style" Hidden NextLaunch,
         ],
         "Mouse": [
@@ -258,7 +260,7 @@ rows! {
             "driver.vulkan" Hidden NextLaunch,
             "driver.gpu" Hidden NextLaunch,
             "driver.env" Hidden NextLaunch,
-            "dev.compute_lanes" Hidden NextLaunch,
+            "dev.compute_lanes" Launcher NextLaunch,
             "dev.unified_nvidia" Hidden NextLaunch,
             "dev.rt_cores" Hidden NextLaunch,
             "dev.recoded_shaders" Hidden NextLaunch,

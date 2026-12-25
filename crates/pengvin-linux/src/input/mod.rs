@@ -4,6 +4,7 @@ pub mod icons;
 pub mod pad;
 pub mod report;
 pub mod steam;
+pub mod steam_virtual;
 
 mod evdev;
 mod hid;

@@ -1,5 +1,5 @@
 use pengvin_core::config::Entry;
-use pengvin_gpu::settings::{DiscardPoison, DiscardZero, KeptMb};
+use pengvin_gpu::settings::KeptMb;
 use serde::{Deserialize, Serialize};
 
 use super::{Family, RecordingThreads, Settings};
@@ -83,8 +83,6 @@ pub struct Decided {
     pub linear_readback: Decision,
     pub slot2_demand: Decision,
     pub pager_card: Decision,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub discard_zero: Option<DiscardZero>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub recording_stock_fallback: bool,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -128,7 +126,6 @@ impl Decided {
             linear_readback: decide(asked.linear_readback, |_| Decision::off("opt-in only")),
             slot2_demand: decide(asked.slot2_demand, |_| Decision::later("decided as the title starts, from the card's video memory")),
             pager_card: decide(asked.pager_card, |_| Decision::on("uses spare VRAM on demand with at least 512 MiB of GTT free")),
-            discard_zero: launch.and_then(effective_discard_zero),
             recording_stock_fallback: launch.is_some_and(|launch| {
                 launch.recording_defaulted
                     && !launch.retail_build
@@ -170,10 +167,6 @@ impl Decided {
         for entry in &mut entries {
             if let Some((_, decision)) = each.iter().find(|(key, decision)| *key == entry.key && decision.on.is_some()) {
                 entry.value = Some(decision.shown().into());
-            } else if entry.key == "dev.discard_zero"
-                && let Some(mode) = self.discard_zero
-            {
-                entry.value = Some(pengvin_core::config::name(&mode).into());
             } else if self.recording_stock_fallback {
                 match entry.key.as_str() {
                     "experiments.recording_threads" => entry.value = Some(5i64.into()),
@@ -211,20 +204,6 @@ fn batches_shadows(gpus: &[Gpu]) -> bool {
             || gpu.device_id().is_some_and(|id| MenuFacts::rdna3(gpu.vendor, id))
             || crate::run::driver::rdna4(gpu)
     })
-}
-
-fn effective_discard_zero(launch: &Launch<'_>) -> Option<DiscardZero> {
-    if launch.driver.family != Family::Radv
-        || launch.settings.dev.discard_zero != DiscardZero::Need
-        || launch.settings.dev.discard_poison != DiscardPoison::None
-    {
-        return None;
-    }
-    launch
-        .driver
-        .selected_gpu(launch.settings, launch.gpus)
-        .is_some_and(crate::run::driver::rdna3)
-        .then_some(DiscardZero::Fill)
 }
 
 pub fn slot2_demand(decided: &Decision, local_mib: Option<u64>, integrated: bool, retail_hooks: bool) -> (bool, &str) {

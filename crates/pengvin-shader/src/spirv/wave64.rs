@@ -2176,17 +2176,6 @@ impl<'a> CoopLocalEnv<'a> {
             state.set_exec_words(HalfTaint::Mask, zd);
             tracker.narrow_exec(state);
             writes.sgpr = writes.sgpr.or(Sgprs::EXEC);
-            if let Some(Operand::Scalar { code, .. }) = v.dst
-                && code < 125
-            {
-                let dc = usize::from(code);
-                let exec_ids = [state.words[126].val_id, state.words[127].val_id];
-                for (k, c) in [dc, dc + 1].into_iter().enumerate() {
-                    state.set_word(c, HalfTaint::Mask, k as u8, zd, exec_ids[k], None);
-                    state.invalidate_scc_pair(c);
-                    writes.sgpr.add(c);
-                }
-            }
             return true;
         }
 

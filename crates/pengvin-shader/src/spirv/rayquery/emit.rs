@@ -67,9 +67,7 @@ pub(super) fn cb_exec_within_entry(cb: &Callback, wave64: bool) -> bool {
         }
         let written = e.sgpr.write.minus(Sgprs::EXEC);
         let produces_sub = match &fields {
-            Fields::Valu(v)
-                if name.starts_with("v_cmp_") || name.starts_with("v_cmpx_") =>
-            {
+            Fields::Valu(v) if name.starts_with("v_cmp_") => {
                 match v.dst {
                     Some(Operand::Scalar { code, dwords })
                         if dwords == if wave64 { 2 } else { 1 }
@@ -715,11 +713,24 @@ impl<'a> LoweringCtx<'a> {
 
         let tmax_u32 = self.rq_read_input(q.tmax_src);
         let tmax_f32 = self.b.bitcast(f32_ty, tmax_u32);
-        let tmin_f32 = match q.tmin {
-            TMin::Zero => self.b.const_f32(0.0),
+        // The console only compares each hit's distance with the ray's bounds, so it takes any. A host's query may be
+        // given no negative or NaN bound and no lower one past the upper: a negative lower bound lets every hit through,
+        // as 0 does, and with the others the ray misses. As bits, a negative or NaN bound is past infinity.
+        let infinity = self.b.const_u32(f32::INFINITY.to_bits());
+        let tmax_fits = self.b.emit_res(OP_U_LESS_THAN_EQUAL, bool_ty, &[tmax_u32, infinity]);
+        let (tmin_f32, bounds_fit) = match q.tmin {
+            TMin::Zero => (self.b.const_f32(0.0), tmax_fits),
             TMin::Reg(r) => {
-                let u = self.rq_read_reg(r);
-                self.b.bitcast(f32_ty, u)
+                let bits = self.rq_read_reg(r);
+                let magnitude = self.b.const_u32(0x7FFF_FFFF);
+                let magnitude = self.b.emit_res(OP_BITWISE_AND, u32_ty, &[bits, magnitude]);
+                let number = self.b.emit_res(OP_U_LESS_THAN_EQUAL, bool_ty, &[magnitude, infinity]);
+                let negative = self.b.emit_res(OP_S_LESS_THAN, bool_ty, &[bits, c0]);
+                let clamped = self.b.select(u32_ty, negative, c0, bits);
+                let ordered = self.b.emit_res(OP_U_LESS_THAN_EQUAL, bool_ty, &[clamped, tmax_u32]);
+                let fits = self.b.emit_res(OP_LOGICAL_AND, bool_ty, &[number, ordered]);
+                let fits = self.b.emit_res(OP_LOGICAL_AND, bool_ty, &[fits, tmax_fits]);
+                (self.b.bitcast(f32_ty, clamped), fits)
             }
         };
         let ray_tmax_f32 = if let Some(cap_bits) = self.opts.rq_tmax_cap {
@@ -827,14 +838,19 @@ impl<'a> LoweringCtx<'a> {
                 .emit_res(OP_LOGICAL_AND, bool_ty, &[lane_active, m_bit]);
         }
 
-        let (mut host_tlas_bda, mut has_valid_tlas) = self.title_va_checked(console_tlas_va, 256);
+        let force_miss = self.opts.rq_null_tlas_counter == Some(0);
+        let (mut host_tlas_bda, mut has_valid_tlas) = if force_miss {
+            (self.b.const_u64(0), c_false)
+        } else {
+            self.title_va_checked(console_tlas_va, 256)
+        };
         let named = has_valid_tlas;
-        if let Some(list) = self.opts.rq_living_tops {
+        if let Some(list) = self.opts.rq_living_tops.filter(|_| !force_miss) {
             let living;
             (host_tlas_bda, living) = self.rq_recorded_top(console_tlas_va, list);
             has_valid_tlas = self.b.emit_res(OP_LOGICAL_AND, bool_ty, &[named, living]);
         }
-        if let Some(counter_va) = self.opts.rq_null_tlas_counter {
+        if let Some(counter_va) = self.opts.rq_null_tlas_counter.filter(|&va| va != 0) {
             let not_valid = self.b.emit_res(OP_LOGICAL_NOT, bool_ty, &[has_valid_tlas]);
             let null_active = self
                 .b
@@ -858,7 +874,7 @@ impl<'a> LoweringCtx<'a> {
             self.invalidate_cache();
         }
         // After the null count: a part switched off is not a title fault.
-        let has_valid_tlas = match self.opts.rq_part_off {
+        let has_valid_tlas = match self.opts.rq_part_off.filter(|_| !force_miss) {
             Some((word_va, bit)) => {
                 let at = self.b.const_u64(word_va);
                 let word = self.title_word(at);
@@ -876,6 +892,8 @@ impl<'a> LoweringCtx<'a> {
         } else {
             has_valid_tlas
         };
+        // As with no structure, the query is not begun and the ray misses.
+        let has_valid_tlas = self.b.emit_res(OP_LOGICAL_AND, bool_ty, &[has_valid_tlas, bounds_fit]);
         let can_trace = self
             .b
             .emit_res(OP_LOGICAL_AND, bool_ty, &[lane_active, has_valid_tlas]);

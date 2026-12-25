@@ -385,6 +385,17 @@ pub(crate) struct Commits {
     _lease: Option<RingLease>,
     _spilled: Option<crate::vk::VkBufferAlloc>,
     commit: u64,
+    copied: Vec<VkBufferCopy>,
+    pool_at: u64,
+}
+
+impl Commits {
+    pub(crate) fn give_back(mut self) {
+        self.commit = 0;
+        for copy in &self.copied {
+            DIRTY.put_back(copy.dstOffset - self.pool_at, copy.size);
+        }
+    }
 }
 
 impl Drop for Commits {
@@ -428,6 +439,10 @@ struct Prepared {
 }
 
 impl Engine {
+    fn pool_at(&self) -> u64 {
+        if self.heap.is_some() { u64::from(HEAP_POOL_AT) * SLOT } else { 0 }
+    }
+
     unsafe fn copy_out(&self, at: u64, to: *mut u8, len: u64) {
         let from = (self.pool_start + at) as *const u8;
         match self.heap {
@@ -460,7 +475,7 @@ impl Engine {
         let got = if room == 0 { None } else { ring.alloc(room, REGION_ALIGN) };
         drop(ring);
         let (base, room) = got.map_or((0, 0), |(base, _)| (base, room));
-        let first = if self.heap.is_some() { u64::from(HEAP_POOL_AT) * SLOT } else { 0 };
+        let first = self.pool_at();
         let mut used = 0u64;
         let mut rest = Vec::new();
         for &(at, len) in &spans {
@@ -833,6 +848,7 @@ pub(crate) fn record_prologue_commits_synced(vk: &backend::VkBackend, cmd: VkCom
     }
     let (staging, card) = (g.bufs.staging_buf, g.bufs.card_buf);
     let stats = g.stats;
+    let pool_at = g.pool_at();
     drop(e);
     super::pass_time::about(|| "descriptors".to_owned());
     super::pass_time::inner(cmd, super::pass_time::Inner::Uploads);
@@ -860,7 +876,12 @@ pub(crate) fn record_prologue_commits_synced(vk: &backend::VkBackend, cmd: VkCom
         );
     }
     tracing::trace!(spans = prepared.regions.len(), bytes = prepared.bytes, "split bindless heap: a prologue's commits");
-    Some(Commits { _lease: prepared.lease, _spilled: prepared.spilled.map(|(buffer, _)| buffer), commit: prepared.commit })
+    let mut copied = prepared.regions;
+    let spilled = prepared.spilled.map(|(buffer, regions)| {
+        copied.extend(regions);
+        buffer
+    });
+    Some(Commits { _lease: prepared.lease, _spilled: spilled, commit: prepared.commit, copied, pool_at })
 }
 
 fn commit_barrier() -> VkMemoryBarrier2 {

@@ -203,14 +203,25 @@ pub fn encode_typed_buffer_vsharp(
     dxgi_format: u32,
     mapping: u32,
 ) -> [u32; 4] {
+    for_card(console_typed_vsharp(va, num_records, stride, dxgi_format, mapping))
+}
+
+#[inline]
+fn console_typed_vsharp(
+    va: u64,
+    num_records: u32,
+    stride: u32,
+    dxgi_format: u32,
+    mapping: u32,
+) -> [u32; 4] {
     let (gfx_fmt, selects) = dxgi_to_gfx10_buf_format(dxgi_format);
     let dst_sel = apply_component_mapping(selects, mapping);
-    for_card([
+    [
         va as u32,
         ((va >> 32) as u32 & 0xFFFF) | ((stride & 0x3FFF) << 16),
         num_records,
         dst_sel | (gfx_fmt << 12) | (1 << 24) | (1 << 28),
-    ])
+    ]
 }
 
 pub fn encode_vertex_buffer_vsharp(va: u64, size_in_bytes: u32, stride: u32) -> [u32; 4] {
@@ -462,11 +473,15 @@ pub(crate) fn encode_buffer_view(
     } else if structured {
         encode_structured_buffer_vsharp(va, count, stride)
     } else {
-        encode_typed_buffer_vsharp(va, count, step, format, mapping)
+        let mut words = console_typed_vsharp(va, count, step, format, mapping);
+        if card_buffers() {
+            if !super::mirror::buffer::holds(words) {
+                tell_unusual_view(Unusual::TypedStride, va, &[format, count, stride, flags]);
+            }
+            card_vsharp_in_place(&mut words);
+        }
+        words
     };
-    if !raw && !structured && card_buffers() && !super::mirror::buffer::holds(words) {
-        tell_unusual_view(Unusual::TypedStride, va, &[format, count, stride, flags]);
-    }
     let mut words = widen(words);
     if !raw && (!structured || step == 4)
         && let Some(cells) = backend::initialized().and_then(|vk| vk.descriptors.cells())

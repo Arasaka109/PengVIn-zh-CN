@@ -78,6 +78,7 @@ keys! {
     VIGNETTE = "display.vignette";
     COLOUR_FILTER = "display.colour_filter";
     WATER_FILTER = "display.water_filter";
+    FOG_SMOOTHING = crate::settings::FogSmoothing::KEY;
     ADVANCED_GRAPHICS = "display.advanced_graphics";
     DEPTH_OF_FIELD = "display.depth_of_field";
     TEXTURE_DETAIL = crate::settings::TextureDetail::KEY;
@@ -542,15 +543,13 @@ pub fn is_old_ini_line(line: &str) -> bool {
 pub enum VsyncAdvice {
     WaylandMailbox,
     FixedRefresh(Option<u32>),
-    WaylandMailboxAndFixedRefresh(Option<u32>),
 }
 
 impl VsyncAdvice {
     pub fn from_context(ctx: pengvin_gpu::vk::swapchain::VsyncAdviceContext) -> Option<Self> {
         use pengvin_gpu::vk::swapchain::RefreshSupport;
         match (ctx.wayland_mailbox, ctx.refresh) {
-            (true, RefreshSupport::Fixed(hz)) => Some(Self::WaylandMailboxAndFixedRefresh(hz)),
-            (true, RefreshSupport::Unknown | RefreshSupport::Variable) => Some(Self::WaylandMailbox),
+            (true, _) => Some(Self::WaylandMailbox),
             (false, RefreshSupport::Fixed(hz)) => Some(Self::FixedRefresh(hz)),
             (false, RefreshSupport::Unknown | RefreshSupport::Variable) => None,
         }
@@ -558,13 +557,6 @@ impl VsyncAdvice {
 
     pub fn description(self) -> String {
         match self {
-            Self::WaylandMailboxAndFixedRefresh(Some(hz)) => format!(
-                "Not recommended: Wayland mailbox already prevents tearing, and without VRR ({hz} Hz fixed), VSync locks lower frame rates to a fraction of {hz} Hz."
-            ),
-            Self::WaylandMailboxAndFixedRefresh(None) => {
-                "Not recommended: Wayland mailbox already prevents tearing, and without VRR, VSync locks lower frame rates to a fraction of the refresh rate."
-                    .to_owned()
-            }
             Self::WaylandMailbox => {
                 "Not recommended: Wayland mailbox already prevents tearing without VSync's overhead."
                     .to_owned()

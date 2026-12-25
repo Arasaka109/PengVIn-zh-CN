@@ -190,6 +190,12 @@ pub struct Provenance {
     pub cpu: Option<String>,
     pub gpu: Option<String>,
     pub driver: Option<String>,
+    /// The Mesa commit and patch setup built the title's RADV from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub radv_pin: Option<String>,
+    /// Whether that build is the one this PengVIn's setup makes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub radv_current: Option<bool>,
     pub kernel_release: Option<String>,
     pub cache: Option<CacheState>,
     pub shader_object_cache: Option<ShaderObjectCache>,

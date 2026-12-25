@@ -31,6 +31,9 @@ const MAX_SUBMISSIONS: usize = 256;
 const MAX_QUERIES: usize = MAX_SUBMISSIONS * 2;
 const ONE_MS_NS: u64 = 1_000_000;
 const MAX_FRAME_TIME_NS: u64 = 100_000_000; // 10 FPS cap, matching Mesa vk_frame_pacer.c
+/// Past the first `STALL_WARMUP_FRAMES` a frame counts for at most twice the average, a cap never below `STALL_FLOOR_NS`.
+const STALL_WARMUP_FRAMES: u32 = 8;
+const STALL_FLOOR_NS: u64 = 40_000_000;
 const RECALIBRATE_INTERVAL_NS: u64 = 8_000_000_000;
 
 const OFF: u8 = 0;
@@ -283,6 +286,7 @@ struct Controller {
     adjust: i64,
     prior_end_ns: u64,
     reserve_ns: u64,
+    samples: u32,
 }
 
 impl Controller {
@@ -291,8 +295,16 @@ impl Controller {
     }
 
     /// Update control state from a completed title frame's measured GPU time and minimum queuing delay.
-    fn on_frame(&mut self, frame_time: u64, min_delay: u64) {
+    fn on_frame(&mut self, mut frame_time: u64, mut min_delay: u64) {
+        // Half of a stall (a shader compile, a load) would go into the average, and the next input wait for it: a second
+        // hitch. A scene that did get slower still raises the average each frame, and the cap with it.
+        if self.samples >= STALL_WARMUP_FRAMES {
+            let cap = self.avg_frame_time.saturating_mul(2).max(STALL_FLOOR_NS);
+            frame_time = frame_time.min(cap);
+            min_delay = min_delay.min(cap);
+        }
         if frame_time > 0 {
+            self.samples = self.samples.saturating_add(1);
             let expected_total = self.queuing_delay + self.avg_frame_time as i64;
             let current_total = min_delay as i64 + frame_time as i64;
             let deviation = (expected_total - current_total).unsigned_abs();

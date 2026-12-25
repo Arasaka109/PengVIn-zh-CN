@@ -14,7 +14,7 @@ fn variable(entry: &Entry) -> bool {
     match section {
         "graphics" | "experiments" | "audio" => true,
         "display" => !matches!(key, "monitor" | "window_system" | "hud"),
-        "input" => !matches!(key, "key_binds" | "mark_key"),
+        "input" => !matches!(key, "key_binds" | "mark_key" | "rotate_phone_key"),
         "title" => !matches!(key, "mod_menu" | "mods"),
         "run" => matches!(key, "precompile" | "warm_objects"),
         "dev" => matches!(
@@ -216,6 +216,7 @@ impl Settings {
                 && !(entry.key.starts_with("display.neural_") && !settings.display.neural_rendering)
                 && !(entry.key == "display.colour_filter" && !settings.display.colour_filter)
                 && !(entry.key == "display.water_filter" && settings.display.water_filter)
+                && !(entry.key == "display.fog_smoothing" && settings.display.fog_smoothing == FogSmoothing::Filter)
                 && !(legacy
                     && (entry.diagnostic
                         || key.contains('.')

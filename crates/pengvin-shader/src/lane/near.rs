@@ -26,6 +26,8 @@ struct Turn {
 pub(super) struct Shore {
     pub parts: bool,
     pub near: Option<Set>,
+    /// the innermost branch around the piece that only some lanes take
+    pub way: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -290,6 +292,7 @@ pub(super) fn shores(list: &[Piece], walks: &[Set], together: &HashSet<usize>, w
         all[top as usize].parts = true;
         for &b in &inside {
             all[b as usize].near = Some(EVERY);
+            all[b as usize].way = Some(list[top as usize].id);
         }
         regions.push((top, on, gone, inside));
     }

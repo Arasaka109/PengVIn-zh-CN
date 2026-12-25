@@ -303,12 +303,19 @@ fn graph(
 
 fn system(export: &Value) -> Vec<Fact> {
     let provenance = &export["evidence"]["provenance"];
-    vec![
+    let mut facts = vec![
         fact("CPU", provenance["cpu"].as_str()),
         fact("GPU", provenance["gpu"].as_str()),
         fact(en("Driver"), provenance["driver"].as_str()),
-        fact(en("Kernel"), provenance["kernel_release"].as_str()),
-    ]
+    ];
+    if provenance["radv_current"] == Value::Bool(false) {
+        facts.push(Fact {
+            label: en("Driver build"),
+            value: en("Not this version's build").into(),
+        });
+    }
+    facts.push(fact(en("Kernel"), provenance["kernel_release"].as_str()));
+    facts
 }
 
 pub(super) fn upscaler(value: &str) -> String {

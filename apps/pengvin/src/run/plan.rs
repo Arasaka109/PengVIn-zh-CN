@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::io::Read;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -32,8 +33,8 @@ const STARTUP_PACKS: [&str; 4] = [
     "pack/core_licenses/core_licenses_data.rpf",
 ];
 const SHOWN: usize = 3;
-const TITLE_TUNABLES: &str = "glibc.pthread.rseq=0:glibc.malloc.arena_max=2:glibc.malloc.trim_threshold=131072";
-const TITLE_MODS_TUNABLES: &str = "glibc.pthread.rseq=0:glibc.malloc.arena_max=2:glibc.malloc.trim_threshold=131072:glibc.rtld.optional_static_tls=8192";
+const TITLE_TUNABLES: &str = "glibc.pthread.rseq=0:glibc.malloc.arena_max=8:glibc.malloc.trim_threshold=131072";
+const TITLE_MODS_TUNABLES: &str = "glibc.pthread.rseq=0:glibc.malloc.arena_max=8:glibc.malloc.trim_threshold=131072:glibc.rtld.optional_static_tls=8192";
 const STEP_TUNABLES: &str = "glibc.pthread.rseq=0";
 
 fn text(bytes: &[u8]) -> String {
@@ -221,6 +222,8 @@ pub enum Note {
     /// Resizable BAR is off on the card the run lands on.
     Rebar(String),
     PageTables(String),
+    /// The card runs a Nouveau module from another PengVIn version.
+    Module(String),
     Files(usize, String),
     /// A connected pad whose effects this user may not send: the udev rule that hands it over,
     /// written where the fix command can install it from.
@@ -358,6 +361,14 @@ impl Note {
         ))
     }
 
+    fn module(settings: &Settings) -> Self {
+        Self::Module(format!(
+            "nouveau: the card runs a module from another PengVIn version: build this one's with `pengvin setup nouveau`, \
+             then load it with `pengvin driver nouveau --module {}`",
+            shell_path(&crate::setup::nouveau::Module::of(settings).file(), &pengvin_core::paths::home())
+        ))
+    }
+
     pub fn files(game: &GameDir, lacking: &[String]) -> Self {
         let shown: Vec<&str> = lacking.iter().take(SHOWN).map(String::as_str).collect();
         let more = match lacking.len().saturating_sub(SHOWN) {
@@ -378,6 +389,7 @@ impl Note {
             | Self::Settings(text)
             | Self::Rebar(text)
             | Self::PageTables(text)
+            | Self::Module(text)
             | Self::Files(_, text) => text,
             Self::Hud => "hud: display.hud is on but MangoHud is not installed: the title runs with no overlay",
             Self::Memory => "memory: no systemd user session available to set a separate limit",
@@ -529,6 +541,9 @@ fn stamp(game: &GameDir, driver: &Driver, gpus: &[Gpu], settings: &Settings, dec
     };
     field(include_bytes!(concat!(env!("OUT_DIR"), "/shader_inputs")));
     field(pengvin_shader::SOURCE_HASH.as_bytes());
+    if !settings.display.load_ray_tracing {
+        field(b"zero-bvh-v1");
+    }
     field(&settings.rt_shadow_passes().shader_key());
     if decided.shadow_batch.is_on() {
         field(b"shadow_batch");
@@ -573,13 +588,9 @@ fn stamp(game: &GameDir, driver: &Driver, gpus: &[Gpu], settings: &Settings, dec
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && name.ends_with(".dll") => continue,
             result => result.at(path.display())?,
         };
-        let modified = metadata
-            .modified()
-            .at(path.display())?
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default();
+        let modified = (i128::from(metadata.mtime()) * 1_000_000_000 + i128::from(metadata.mtime_nsec())).max(0);
         field(name.as_bytes());
-        field(format!("{} {}", metadata.len(), modified.as_nanos()).as_bytes());
+        field(format!("{} {modified}", metadata.len()).as_bytes());
     }
     field(driver.identity(gpus).at("the Vulkan driver's library")?.as_bytes());
     for gpu in gpus {
@@ -691,6 +702,9 @@ impl Plan {
         {
             notes.push(Note::page_tables(mode));
         }
+        if driver.selected_gpu(settings, &super::driver::gpus()).map(super::nouveau::of) == Some(super::nouveau::Module::Older) {
+            notes.push(Note::module(settings));
+        }
         if driver.family == Family::Radv {
             notes.extend(gpu_dump_note());
         }
@@ -735,7 +749,8 @@ impl Plan {
         let memory_max_mib = budget(ram_mib, reserve);
         let sharing_mib = memory_max_mib - budget(ram_mib, settings.run.keep_free.mib());
         let step_room = crate::shared_memory::step_room_mib(&gpus, settings.driver.gpu, available);
-        let memory_max_mib = memory_max_mib + crate::shared_memory::cpu_chunks_mib(&gpus, settings.driver.gpu);
+        let memory_max_mib = memory_max_mib
+            + crate::shared_memory::cpu_chunks_mib(&gpus, settings.driver.gpu, driver.family == Family::Radv);
         let step_memory_max_mib = budget(step_room, settings.run.keep_free.mib());
         let compile_memory_max_mib = budget(available, settings.run.compile_keep_free.mib());
         Ok(Self {

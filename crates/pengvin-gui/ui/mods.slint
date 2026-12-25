@@ -84,6 +84,9 @@ export struct BrowserSource {
     builtin: bool,
 }
 
+// A mod the removal dialog lists, and whether it is ticked.
+export struct RemovalChoice { name: string, ticked: bool }
+
 export struct ModEntry {
     file: string, title: string, label: string, byline: string, description: string,
     problem: string, enabled: bool, switchable: bool, load-error: string,
@@ -180,9 +183,11 @@ export global Mods {
     // Asks before removing the row with this file, or with "", every mod from Browse that is off.
     callback ask-remove(string);
     in-out property <bool> remove-open;
-    in property <string> remove-name;
+    // The mods the dialog asks about, and how many of them are ticked.
+    in property <[RemovalChoice]> remove-choices;
     in property <int> remove-count;
-    in property <string> remove-list;
+    // Ticks the choice at this index, or takes its tick.
+    callback tick-removal(int, bool);
     in property <string> remove-needed-by;
     callback remove();
     // The chosen mod's README, in place of its description.
@@ -234,6 +239,10 @@ export global Mods {
     in property <bool> browser-loading;
     in property <string> browser-error;
     in property <string> browser-status;
+    in property <string> browser-status-detail;
+    // 0..1 when known, negative for indeterminate progress.
+    in property <float> browser-progress: -1;
+    in property <bool> browser-cancelling;
     in-out property <string> browser-query;
     in property <[string]> browser-categories;
     in-out property <int> browser-category;
@@ -257,6 +266,7 @@ export global Mods {
     callback browser-install(string);
     callback browser-install-source(string);
     callback browser-update(string);
+    callback browser-cancel();
     callback browser-remove(string);
     // Sources: extra catalogs or single mods added by GitHub, GTAHub or Radicle link.
     in-out property <bool> browser-sources-open;
@@ -1043,9 +1053,47 @@ component BrowserDetail inherits Card {
             VerticalLayout { alignment: start; spacing: 16px; padding-right: Ink.space-4;
                 if Mods.browser-status != "": Rectangle {
                     background: Ink.well; border-radius: Ink.control-radius;
-                    HorizontalLayout { padding: Ink.space-3; spacing: Ink.space-2;
-                        VerticalLayout { alignment: center; Glyph { name: "activity"; colour: Ink.accent; } }
-                        BodyText { text: Locale.t(Mods.browser-status); vertical-alignment: center; horizontal-stretch: 1; }
+                    VerticalLayout { padding: Ink.space-3; spacing: Ink.space-2;
+                        HorizontalLayout { spacing: Ink.space-2;
+                            VerticalLayout { alignment: center; Glyph { name: "activity"; colour: Ink.accent; } }
+                            BodyText {
+                                text: Mods.browser-cancelling ? Locale.t("Cancelling…") : Locale.t(Mods.browser-status);
+                                vertical-alignment: center; horizontal-stretch: 1;
+                            }
+                            if Mods.browser-progress >= 0 && !Mods.browser-cancelling: Caption {
+                                text: Math.round(clamp(Mods.browser-progress, 0, 1) * 100) + "%";
+                                vertical-alignment: center; horizontal-alignment: right;
+                            }
+                            if Mods.build-busy && !Mods.updating-all: VerticalLayout { alignment: center;
+                                Action {
+                                    label: Locale.t("Cancel");
+                                    target-height: 32px;
+                                    enabled: !Mods.browser-cancelling;
+                                    activate => { Mods.browser-cancel(); }
+                                }
+                            }
+                        }
+                        Rectangle {
+                            horizontal-stretch: 1; height: Ink.space-2; border-radius: self.height / 2; background: Ink.line; clip: true;
+                            accessible-role: progress-indicator;
+                            accessible-label: Mods.browser-cancelling ? Locale.t("Cancelling") : Locale.t(Mods.browser-status);
+                            accessible-value: Mods.browser-progress >= 0 ? Math.round(clamp(Mods.browser-progress, 0, 1) * 100) + "%" : "";
+                            if Mods.browser-progress >= 0: Rectangle {
+                                property <float> progress: clamp(Mods.browser-progress, 0, 1);
+                                animate progress { duration: Motion.quick; easing: linear; enabled: Ink.motion; }
+                                x: 0; width: parent.width * self.progress; height: parent.height;
+                                border-radius: self.height / 2; background: Ink.accent;
+                            }
+                            if Mods.browser-progress < 0: Rectangle {
+                                property <float> phase: Ink.motion && !Mods.browser-cancelling ? mod(animation-tick(), 2s) / 1s : 0.0;
+                                x: (parent.width - self.width) * (1 - abs(1 - self.phase)); width: parent.width * 0.25; height: parent.height;
+                                border-radius: self.height / 2; background: Ink.accent;
+                            }
+                        }
+                        if Mods.browser-status-detail != "": Caption {
+                            text: Mods.browser-status-detail;
+                            wrap: no-wrap; overflow: elide;
+                        }
                     }
                 }
                 if Mods.folder == "": BodyText {
@@ -1439,22 +1487,51 @@ export component DropFolderModal inherits Question {
     }
 }
 
+// A name to tick in a list: the whole row takes the click.
+component TickRow inherits Pressable {
+    in property <string> label;
+    in property <bool> ticked;
+    callback toggled(bool);
+    height: Ink.compact-height;
+    accessible-role: checkbox; accessible-label: root.label; accessible-checked: root.ticked;
+    HorizontalLayout {
+        padding-left: Ink.space-2; padding-right: Ink.space-2; spacing: Ink.space-3;
+        VerticalLayout { alignment: center;
+            Rectangle {
+                width: 18px; height: 18px; border-radius: 4px;
+                background: root.ticked ? Ink.accent : transparent;
+                border-width: root.ticked ? 0px : 1.5px; border-color: Ink.muted;
+                if root.ticked: Glyph { name: "check"; colour: Ink.on-accent; width: 14px; height: 14px; stroke-width: 2.5px; }
+            }
+        }
+        Text { text: root.label; color: root.ticked ? Ink.text : Ink.muted; font-size: Ink.body-size; overflow: elide; vertical-alignment: center; horizontal-stretch: 1; }
+    }
+    activate => { root.toggled(!root.ticked); }
+}
+
 // Before mods from Browse leave the folder: one, or every one that is off.
 export component RemoveModsModal inherits Question {
     in property <bool> editable;
-    title: Mods.remove-count == 1 ? Locale.fill(Locale.t("Remove {mod}?"), "mod", Mods.remove-name)
-        : Locale.fill(Locale.t("Remove {count} disabled mods?"), "count", Mods.remove-count);
+    property <int> choices: Mods.remove-choices.length;
+    title: root.choices == 1 ? Locale.fill(Locale.t("Remove {mod}?"), "mod", Mods.remove-choices[0].name)
+        : Locale.fill(Locale.t("Remove disabled mods ({count})"), "count", Mods.remove-count);
     dismissed => { Mods.remove-open = false; }
-    if Mods.remove-count > 1: Rectangle {
+    if root.choices > 1: Rectangle {
         border-radius: Ink.control-radius;
         background: Ink.well;
-        height: min(names.preferred-height + Ink.space-2 * 2, 220px);
+        height: min(root.choices * Ink.compact-height + Ink.space-1 * 2, 260px);
         list := ScrollView {
-            x: Ink.space-3; y: Ink.space-2;
-            width: parent.width - Ink.space-3 * 2; height: parent.height - Ink.space-2 * 2;
+            x: Ink.space-1; y: Ink.space-1;
+            width: parent.width - Ink.space-1 * 2; height: parent.height - Ink.space-1 * 2;
             content-width: self.visible-width;
-            content-height: names.preferred-height;
-            names := BodyText { x: 0; y: 0; width: list.visible-width; text: Mods.remove-list; }
+            content-height: root.choices * Ink.compact-height;
+            for choice[i] in Mods.remove-choices: TickRow {
+                x: 0; y: i * self.height;
+                // The row stops short of the scroll bar.
+                width: list.visible-width - (list.content-height > list.visible-height ? Ink.space-3 : 0px);
+                label: choice.name; ticked: choice.ticked;
+                toggled(on) => { Mods.tick-removal(i, on); }
+            }
         }
     }
     if Mods.remove-needed-by != "": BodyText { text: Locale.fill(Locale.t("Needed by {mods}."), "mods", Mods.remove-needed-by); color: Ink.warn-text; }
@@ -1462,6 +1539,6 @@ export component RemoveModsModal inherits Question {
     HorizontalLayout {
         spacing: Ink.space-2; alignment: end;
         Action { label: Locale.t("Cancel"); kind: ActionKind.secondary; activate => { Mods.remove-open = false; } }
-        Action { label: Locale.t("Remove"); kind: ActionKind.danger; enabled: root.editable; activate => { Mods.remove-open = false; Mods.remove(); } }
+        Action { label: Locale.t("Remove"); kind: ActionKind.danger; enabled: root.editable && Mods.remove-count > 0; activate => { Mods.remove-open = false; Mods.remove(); } }
     }
 }

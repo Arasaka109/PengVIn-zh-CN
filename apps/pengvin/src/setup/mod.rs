@@ -189,6 +189,19 @@ pub fn dlss_files(settings: &Settings) -> dlss::Files {
     Driver::choose(settings, &gpus).dlss_files(settings, &gpus)
 }
 
+pub fn dlss_refusal(settings: &Settings) -> Option<&'static str> {
+    let gpus = driver::gpus();
+    let driver = Driver::choose(settings, &gpus);
+    driver.dlss_refusal(settings, &driver.dlss_files(settings, &gpus), pengvin_gpu::vk::ngx::core_available())
+}
+
+pub fn replace_refused_dlss(settings: &mut Settings) -> Option<String> {
+    let gpus = driver::gpus();
+    let driver = Driver::choose(settings, &gpus);
+    let files = driver.dlss_files(settings, &gpus);
+    driver.replace_refused_dlss(settings, &files, pengvin_gpu::vk::ngx::core_available())
+}
+
 fn dlssg_kernels(settings: &Settings) -> FrameGenerationKernels {
     let gpus = driver::gpus();
     Driver::choose(settings, &gpus).frame_generation_kernels(settings, &gpus)
@@ -381,7 +394,9 @@ fn setup(args: &Args, reporter: &Reporter) -> Result<(), Failure> {
                 Step::Xefg => Sdk::xefg(settings).plan(),
                 Step::Dlss => {
                     let files = dlss_files(settings);
-                    if nvidia::dlss_current(&files) {
+                    if let Some(why) = dlss_refusal(settings) {
+                        why.into()
+                    } else if nvidia::dlss_current(&files) {
                         "current".into()
                     } else {
                         let action = if files.native_only() { "fetch" } else { "build d4r and prepare" };
@@ -532,7 +547,10 @@ fn install_with_model(
             Step::Xess => Sdk::xess(settings).run(reporter)?,
             Step::Xefg => Sdk::xefg(settings).run(reporter)?,
             Step::ApexNr => sdk::apex(settings, reporter)?,
-            Step::Dlss => nvidia::dlss(&dlss_files(settings), reporter)?,
+            Step::Dlss => match dlss_refusal(settings) {
+                Some(why) => return Err(Failure::Config(why.into())),
+                None => nvidia::dlss(&dlss_files(settings), reporter)?,
+            },
             Step::Dlssg => nvidia::dlssg(&settings.paths.dlssg(), dlssg_kernels(settings), reporter)?,
         }
         if step != Step::Mesa && !step.installed(settings) {
@@ -593,7 +611,7 @@ pub fn status(settings: &Settings, driver: &Driver) -> Vec<Status> {
     let graphics = |step: Step, place| {
         let state = if step.installed(settings) {
             State::Current
-        } else if step.wanted(settings) {
+        } else if step.wanted(settings) && (step != Step::Dlss || dlss_refusal(settings).is_none()) {
             State::Missing
         } else {
             State::Unused

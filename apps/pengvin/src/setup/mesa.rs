@@ -75,7 +75,7 @@ fn requirements(driver: Driver) -> Vec<Need> {
     if driver == Driver::Nvk {
         needs.extend([
             tool("rustc", "rust", "rust", "rustc"),
-            tool("bindgen", "rust-bindgen", "rust-bindgen-cli", "bindgen"),
+            tool("bindgen", "rust-bindgen", "bindgen-cli", "bindgen"),
             tool("cbindgen", "cbindgen", "cbindgen", "cbindgen"),
             tool("llvm-config", "llvm clang", "llvm-devel clang-devel", "llvm-dev libclang-dev libclang-cpp-dev"),
             module("libelf", "libelf", "elfutils-libelf-devel", "libelf-dev"),
@@ -153,6 +153,30 @@ impl Built {
         }
         None
     }
+
+    /// The Mesa commit and patch it came from, shortened, and whether they and its options are this build's.
+    /// Nothing for a tree with changes of its own.
+    fn identity(&self, driver: Driver, patch: &[u8]) -> Option<Identity> {
+        let (commit, patch_sha) = self.pin.as_deref()?.split_once(' ')?;
+        let hex = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_hexdigit());
+        if !hex(commit) || !hex(patch_sha) {
+            return None;
+        }
+        fn short(hash: &str) -> &str {
+            &hash[..hash.len().min(12)]
+        }
+        Some(Identity {
+            pin: format!("mesa {} patch {}", short(commit), short(patch_sha)),
+            current: self.outdated(driver, patch).is_none(),
+        })
+    }
+}
+
+/// What setup built the patched RADV from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Identity {
+    pub pin: String,
+    pub current: bool,
 }
 
 enum Source {
@@ -822,4 +846,13 @@ pub fn probe_mismatch(settings: &Settings) -> Option<String> {
         "profiling: RADV uses probe schema {schema:016x}, expected {expected:016x}. GPU command times and counters will be missing. update the probe hooks in {} and run pengvin setup mesa",
         mesa.source.display()
     ))
+}
+
+/// What the RADV `icd` names was built from, if it is the one setup built.
+pub fn identity(settings: &Settings, icd: &Path) -> Option<Identity> {
+    let mesa = Mesa::for_driver(settings, Driver::Radv);
+    if !same(icd, &mesa.icd) {
+        return None;
+    }
+    mesa.built()?.identity(mesa.driver, PATCH)
 }

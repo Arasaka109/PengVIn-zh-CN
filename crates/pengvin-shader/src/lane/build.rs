@@ -96,9 +96,10 @@ impl Touched {
                     }
                     return;
                 }
-                v.dst.iter().chain(&v.carry).for_each(|d| self.mark(d));
                 if name.starts_with("v_cmpx") {
                     self.scalars |= 3 << EXEC;
+                } else {
+                    v.dst.iter().chain(&v.carry).for_each(|d| self.mark(d));
                 }
                 if name.starts_with("v_swap") {
                     v.src.iter().for_each(|d| self.mark(d));
@@ -181,6 +182,7 @@ pub(super) struct Lane<'a> {
     pub alone: bool,
     pub guarded: Vec<V>,
     pub together: HashSet<usize>,
+    pub torn: HashSet<usize>,
     near: Option<Set>,
     pub piece: usize,
     pub over: Vec<Option<At>>,
@@ -271,9 +273,11 @@ fn mask_step(held: Set, inst: &Instruction, wave64: bool) -> Set {
         }
         Fields::Smem { data: Some(data), .. } => write(data, false),
         Fields::Valu(v) => {
-            let compares = name.starts_with("v_cmp");
-            if let Some(dst) = v.dst.as_ref() {
-                write(dst, compares);
+            if !name.starts_with("v_cmpx") {
+                let compares = name.starts_with("v_cmp_");
+                if let Some(dst) = v.dst.as_ref() {
+                    write(dst, compares);
+                }
             }
             if let Some(carry) = v.carry.as_ref() {
                 write(carry, true);
@@ -484,6 +488,7 @@ impl<'a> Lane<'a> {
             alone: false,
             guarded: Vec::new(),
             together: HashSet::default(),
+            torn: HashSet::default(),
             near: None,
             piece: 0,
             over: Vec::new(),
@@ -739,6 +744,13 @@ impl<'a> Lane<'a> {
         let (Some(near), Some((code, _))) = (self.near, scalar(op)) else { return false };
         let own = pair(code, self.wave64);
         near & own != own
+    }
+
+    /// Whether `inst` counts the lanes of a mask that may hold lanes that are not here: a count sees only the lanes that are.
+    fn counts_far(&self, inst: &Instruction) -> bool {
+        let wave = if self.wave64 { "s_bcnt1_i32_b64" } else { "s_bcnt1_i32_b32" };
+        inst.name() == Some(wave)
+            && matches!(&inst.fields(self.wave64), Fields::Sop { src, .. } if self.is_mask(&src[0]) && self.far(&src[0]))
     }
 
     pub fn mask_words(&mut self, op: &Operand) -> Result<[V; 2], Refused> {
@@ -1300,6 +1312,9 @@ impl<'a> Lane<'a> {
             self.note_picks();
             for inst in body.insts.iter() {
                 self.offset = inst.offset;
+                if self.counts_far(inst) {
+                    self.torn.extend(shores[b].way);
+                }
                 self.near = self.near.map(|near| passed(near, inst, self.wave64));
                 self.inst(inst).map_err(|why| why.at(inst))?;
             }

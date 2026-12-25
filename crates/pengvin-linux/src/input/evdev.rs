@@ -11,7 +11,7 @@ use crate::input::pad::{
     self, ABS_BYTES, AbsInfo, Found, Kind, Pad as LinuxPad,
 };
 use crate::input::icons;
-use crate::input::steam;
+use crate::input::{steam, steam_virtual};
 
 use super::sdl_map;
 use super::hid::{Generic, Sony, generic, normalise, pedal};
@@ -528,9 +528,8 @@ struct Pad {
     layout: Layout,
     abs: [u8; ABS_BYTES],
     rx_ry_triggers: bool,
-    sony: bool,
-    /// Labelled as a Nintendo Switch pad is (and not Sony's): the prompts show its letters.
-    nintendo: bool,
+    /// The family of button pictures the pad's ids (or, behind Steam Input, Steam's word) name.
+    prompts: icons::Family,
     /// An SDL mapping for the pad, with its buttons and axes in SDL's numbering: read through it, not `layout`.
     sdl: Option<(&'static sdl_map::Mapping, sdl_map::Numbering)>,
     last: ControllerState,
@@ -565,6 +564,19 @@ impl Pad {
         // Nintendo prompts for Switch-labelled pads: hid-nintendo's, Nintendo's, and those SDL's list types so.
         let nintendo =
             !sony && (matches!(pad.found.driver.as_str(), "nintendo" | "hid-nintendo") || sdl_map::nintendo(pad.found.vendor, pad.found.product));
+        // Steam Input's virtual pad stands for the controller Steam says is behind it.
+        let behind_steam = steam_virtual::is_virtual(pad.found.vendor, pad.found.product)
+            .then(|| steam_virtual::family(&pad.found.name))
+            .flatten();
+        let prompts = behind_steam.unwrap_or(match pad.found.kind {
+            _ if sony => icons::Family::PlayStation,
+            _ if nintendo => icons::Family::Nintendo,
+            Kind::SteamController2015 | Kind::SteamController2026 => icons::Family::Steam,
+            _ if pad.found.vendor == steam_virtual::VENDOR && pad.found.product == 0x1205 => {
+                icons::Family::Steam
+            }
+            _ => icons::Family::Xbox,
+        });
         // `SDL_GAMECONTROLLERCONFIG` maps any pad. The community database maps a pad only on a driver that leaves
         // its buttons as HID button numbers with no names: a pad a driver names keeps the layout above.
         let database = hid_numbered(&pad.found.driver) && !sony_driver;
@@ -623,8 +635,8 @@ impl Pad {
             vendor = format_args!("{:04x}", pad.found.vendor),
             product = format_args!("{:04x}", pad.found.product),
             version = format_args!("{:04x}", pad.found.version),
-            playstation_prompts = sony,
-            nintendo_prompts = nintendo,
+            ?prompts,
+            behind_steam_input = behind_steam.is_some(),
             can_rumble = pad.can_rumble(),
             touchpad = ?pad.found.touchpad.as_ref().map(|t| t.display().to_string()),
             rx_ry_triggers,
@@ -655,8 +667,7 @@ impl Pad {
             layout,
             abs,
             rx_ry_triggers,
-            sony,
-            nintendo,
+            prompts,
             sdl,
             last: ControllerState::default(),
             create_down: false,
@@ -911,6 +922,7 @@ impl Controllers {
                 .iter()
                 .any(|f| f.idle_joystick() && f.event == pad.path())
         });
+        self.refresh_steam_virtual_prompts();
         if self.focused {
             self.open_steam(&clients, &found, ignored);
         }
@@ -977,6 +989,35 @@ impl Controllers {
                 }
                 Err(NotSeated::Unreadable) => self.unfit.push(device),
                 Err(NotSeated::Resting(_)) => {}
+            }
+        }
+    }
+
+    fn refresh_steam_virtual_prompts(&mut self) {
+        if !self
+            .pads
+            .iter()
+            .any(|p| steam_virtual::is_virtual(p.pad.found.vendor, p.pad.found.product))
+        {
+            return;
+        }
+        let Some(text) = steam_virtual::read() else {
+            return;
+        };
+        for pad in &mut self.pads {
+            if !steam_virtual::is_virtual(pad.pad.found.vendor, pad.pad.found.product) {
+                continue;
+            }
+            if let Some(prompts) = steam_virtual::refresh(&text, &pad.pad.found.name)
+                && prompts != pad.prompts
+            {
+                tracing::info!(
+                    path = %pad.path().display(),
+                    previous = ?pad.prompts,
+                    ?prompts,
+                    "evdev pad behind Steam Input changed controller family"
+                );
+                pad.prompts = prompts;
             }
         }
     }
@@ -1064,8 +1105,18 @@ impl Controllers {
         self.icons(id) == icons::Family::Nintendo
     }
 
+    /// Whether the pad's prompts show Steam Controller buttons: it is one, Steam Input says one is behind it, or
+    /// the player chose them.
+    pub fn is_steam(&self, id: u64) -> bool {
+        self.icons(id) == icons::Family::Steam
+    }
+
     pub fn has_switch_labels(&self, id: u64) -> bool {
-        self.pads.iter().any(|pad| pad.id == id && pad.nintendo && pad.pad.found.vendor == NINTENDO)
+        self.pads.iter().any(|pad| {
+            pad.id == id
+                && pad.prompts == icons::Family::Nintendo
+                && pad.pad.found.vendor == NINTENDO
+        })
     }
 
     pub fn by_label(&self, id: u64, state: ControllerState) -> ControllerState {
@@ -1078,10 +1129,12 @@ impl Controllers {
     }
 
     fn icons(&self, id: u64) -> icons::Family {
-        let named = match self.pads.iter().find(|p| p.id == id) {
-            Some(pad) if pad.sony => icons::Family::PlayStation,
-            Some(pad) if pad.nintendo => icons::Family::Nintendo,
-            _ => icons::Family::Xbox,
+        let named = if let Some(pad) = self.pads.iter().find(|p| p.id == id) {
+            pad.prompts
+        } else if self.steam.iter().any(|(i, _)| *i == id) {
+            icons::Family::Steam
+        } else {
+            icons::Family::Xbox
         };
         icons::shown(named)
     }

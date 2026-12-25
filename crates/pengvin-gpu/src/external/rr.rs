@@ -1,4 +1,4 @@
-use super::{constants, dlss::guides, raw::{self, Layer, SURFACE}, words};
+use super::{constants, dlss::guides, every::Step, raw::{self, Layer, SURFACE}, words};
 use crate::d3d12x::{backend, release_slots, sync, textures};
 use crate::host_rt::{
     self,
@@ -33,6 +33,12 @@ pub(crate) enum Role {
     Panes,
     /// Those of water.
     Waves,
+    /// Fog and smoke, after the title's own pass, and how many places further that one has its images.
+    Fog(u8),
+    /// A pass that leads up to those.
+    FogRays(Step),
+    /// The pass that lays them over the picture.
+    FogOver,
     Light(Light),
     Shadows,
 }
@@ -47,13 +53,16 @@ impl Role {
             0xb4ff_554d | 0x1c6b_5e12 => Self::Settling,
             0xcf9a_cf21 => Self::Panes,
             0x1aa8_68fc => Self::Waves,
+            0xe2c9_b517 | 0x192e_ea33 => Self::Fog(0),
+            0x5633_f1ab => Self::Fog(1),
+            0x6b90_7872 | 0x8dec_20b3 => Self::FogOver,
             0x0fd6_e973 | 0xebd6_852d | 0xec00_f895 | 0x106b_e9ce | 0x49fe_ac3c | 0x7092_fb0d | 0x6214_2fc4
             | 0x07a7_2baf => Self::Rays(Part::Lighting),
             0x845c_3237 | 0x20bf_e5a6 => light(15, 27, false),
             0xbae8_096a | 0x33f4_6662 => light(15, 27, true),
             0xde16_4000 | 0x052d_394a => light(16, 28, true),
             // Keep the title's own distant shadow filter (avoids swaying-foliage boiling with AMD's AO denoiser).
-            _ => return None,
+            _ => return Step::of(program).map(Self::FogRays),
         })
     }
 
@@ -61,7 +70,7 @@ impl Role {
         match self {
             Self::Rays(part) => part,
             Self::Reflections | Self::Resolving | Self::Settling | Self::Raw(_) | Self::Panes | Self::Waves => Part::Reflections,
-            Self::Light(_) => Part::Lighting,
+            Self::Light(_) | Self::Fog(_) | Self::FogRays(_) | Self::FogOver => Part::Lighting,
             Self::Shadows => Part::Shadows,
         }
     }
@@ -151,8 +160,12 @@ pub(crate) fn installed() -> bool {
 }
 
 pub(crate) fn wants(role: Role) -> bool {
-    if role == Role::Waves {
-        return super::water::enabled();
+    match role {
+        Role::Waves => return super::water::enabled(),
+        Role::Fog(_) => return super::fog::enabled(),
+        Role::FogOver => return super::fog::enabled() && super::every::takes_tables(),
+        Role::FogRays(step) => return step == Step::LastLamps && super::every::runs(),
+        _ => {}
     }
     active(role.part()) && (installed() || role == Role::Reflections && guides::native_enabled())
 }
@@ -648,7 +661,7 @@ impl Inputs {
             Role::Waves => (1, 19),
             Role::Light(light) => (0, light.view),
             Role::Shadows => (4, 12),
-            Role::Rays(_) | Role::Resolving | Role::Settling => return Err("it only traces".into()),
+            Role::Rays(_) | Role::Resolving | Role::Settling | Role::Fog(_) | Role::FogRays(_) | Role::FogOver => return Err("it only traces".into()),
         };
         let cb = constants(pass, projection).and_then(words::<19>).ok_or("its projection is not bound")?.map(f32::from_bits);
         let [w, h] = [cb[17] as u32, cb[18] as u32];
@@ -1151,8 +1164,11 @@ pub(crate) fn record(cmd: VkCommandBuffer, global: u32, pass: u32, role: Role, r
         *enlarged() = written.filter(|_| done);
         return done;
     }
-    if role == Role::Waves {
-        return super::water::record(cmd, global, pass);
+    match role {
+        Role::Waves => return super::water::record(cmd, global, pass),
+        Role::Fog(moved) => return super::fog::record(cmd, pass, moved.into()),
+        Role::FogRays(_) | Role::FogOver => return false,
+        _ => {}
     }
     filter(cmd, role, retrace, || Inputs::read(global, pass, role, None))
 }

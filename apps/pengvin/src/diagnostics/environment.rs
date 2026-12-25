@@ -150,10 +150,8 @@ pub(super) fn initial(session: &Session) -> Environment {
 fn nouveau(settings: &crate::settings::Settings, driver: &Driver) -> Option<String> {
     let gpus = crate::run::driver::gpus();
     let module = match nouveau::of(driver.selected_gpu(settings, &gpus)?) {
-        nouveau::Module::Patched => {
-            let built = crate::setup::nouveau::Module::of(settings);
-            if built.current() && nouveau::runs(&built.file()) { "current" } else { "older" }
-        }
+        nouveau::Module::Patched => "current",
+        nouveau::Module::Older => "older",
         nouveau::Module::Standard => "standard",
         _ => return None,
     };

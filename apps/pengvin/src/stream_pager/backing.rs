@@ -1454,13 +1454,14 @@ impl<V: Views> ProviderBacking<V> {
         self.cap = cap.max(GRAIN);
     }
 
-    /// Up to `limit` blocks never used or long unused, whose memory is the card's (`on_card`) or RAM.
-    pub(crate) fn cold_blocks(&self, limit: usize, on_card: bool, ram_short: bool) -> Vec<Victim> {
+    /// Up to `limit` blocks never used or long unused (or any idle block when `urgent`), whose
+    /// memory is the card's (`on_card`) or RAM.
+    pub(crate) fn cold_blocks(&self, limit: usize, on_card: bool, ram_short: bool, urgent: bool) -> Vec<Victim> {
         let now = Instant::now();
         let mut idle: Vec<_> = self.blocks.iter()
             .filter(|(_, b)| {
                 b.live == 0 && !b.stuck && b.homed == on_card && (ram_short || b.pool.is_some())
-                    && (!b.used || b.emptied.is_some_and(|t| now.saturating_duration_since(t) >= VRAM_IDLE))
+                    && (urgent || !b.used || b.emptied.is_some_and(|t| now.saturating_duration_since(t) >= VRAM_IDLE))
             })
             .collect();
         if idle.len() > limit {

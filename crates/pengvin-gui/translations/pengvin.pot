@@ -2370,6 +2370,14 @@ msgid "Build from source"
 msgstr ""
 
 #: crates/pengvin-gui/ui/mods.slint
+msgid "Cancelling…"
+msgstr ""
+
+#: crates/pengvin-gui/ui/mods.slint
+msgid "Cancelling"
+msgstr ""
+
+#: crates/pengvin-gui/ui/mods.slint
 msgid "Choose a mods folder first to install community mods."
 msgstr ""
 
@@ -2591,10 +2599,6 @@ msgstr ""
 
 #: crates/pengvin-gui/ui/mods.slint
 msgid "Remove {mod}?"
-msgstr ""
-
-#: crates/pengvin-gui/ui/mods.slint
-msgid "Remove {count} disabled mods?"
 msgstr ""
 
 #: crates/pengvin-gui/ui/mods.slint
@@ -4434,6 +4438,14 @@ msgid "Uses a little more GPU time when water fills the screen."
 msgstr ""
 
 #: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Filter evens out the blocky pattern in fog and smoke. On AMD cards it also keeps them off the edges of what stands in them, and Full renews them in every frame wherever they change, so moving light breaks up less."
+msgstr ""
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Filter costs very little GPU time. Full uses more, in clear weather too and most of all in fog."
+msgstr ""
+
+#: apps/pengvin/src/graphics_ui/impact.rs
 msgid "Neutralises the yellow-green cast so whites and greys look less warm."
 msgstr ""
 
@@ -5339,6 +5351,14 @@ msgstr ""
 
 #: apps/pengvin/src/gui/details.rs
 msgid "Driver"
+msgstr ""
+
+#: apps/pengvin/src/gui/details.rs
+msgid "Driver build"
+msgstr ""
+
+#: apps/pengvin/src/gui/details.rs
+msgid "Not this version's build"
 msgstr ""
 
 #: apps/pengvin/src/gui/details.rs
@@ -6626,6 +6646,10 @@ msgid "Installing {mod}…"
 msgstr ""
 
 #: apps/pengvin/src/gui/mods/browser.rs
+msgid "Updating {mod}…"
+msgstr ""
+
+#: apps/pengvin/src/gui/mods/browser.rs
 msgid "Preparing installation…"
 msgstr ""
 
@@ -6635,6 +6659,14 @@ msgstr ""
 
 #: apps/pengvin/src/gui/mods/browser.rs
 msgid "Updated {mods}."
+msgstr ""
+
+#: apps/pengvin/src/gui/mods/browser.rs
+msgid "Cancelled installing {mod}."
+msgstr ""
+
+#: apps/pengvin/src/gui/mods/browser.rs
+msgid "Cancelled updating {mod}."
 msgstr ""
 
 #: apps/pengvin/src/gui/mods/browser.rs
@@ -6843,10 +6875,6 @@ msgstr ""
 
 #: apps/pengvin/src/gui/mods/update.rs
 msgid "Gets its newest build and keeps your settings."
-msgstr ""
-
-#: apps/pengvin/src/gui/mods/update.rs
-msgid "Updating {mod}…"
 msgstr ""
 
 #: apps/pengvin/src/gui/mods/update.rs
@@ -7063,6 +7091,10 @@ msgstr ""
 
 #: apps/pengvin/src/gui/photos.rs
 msgid "Couldn’t delete the photo: {error}"
+msgstr ""
+
+#: apps/pengvin/src/gui/preview.rs
+msgid "Building the driver. You are logged out when it’s ready."
 msgstr ""
 
 #: apps/pengvin/src/gui/preview.rs
@@ -8258,6 +8290,10 @@ msgid "Patched RADV not installed."
 msgstr ""
 
 #: apps/pengvin/src/gui/view.rs
+msgid "Can't run here. The title starts with FSR."
+msgstr ""
+
+#: apps/pengvin/src/gui/view.rs
 msgid "Patched NVK rebuilds before launch."
 msgstr ""
 
@@ -8283,6 +8319,10 @@ msgstr ""
 
 #: apps/pengvin/src/gui/view.rs
 msgid "Makes the title stutter. Remove it from the kernel command line."
+msgstr ""
+
+#: apps/pengvin/src/gui/view.rs
+msgid "From another PengVIn version."
 msgstr ""
 
 #: apps/pengvin/src/gui/view.rs
@@ -8885,12 +8925,40 @@ msgstr ""
 msgid "To build these mods, pick another Mods folder in Settings: this one belongs to your installed PengVIn."
 msgstr ""
 
+#: apps/pengvin/src/run/driver.rs
+msgid "NVK can't run this Ray Reconstruction preset. Choose another one."
+msgstr ""
+
+#: apps/pengvin/src/run/driver.rs
+msgid "DLSS on NVK needs libnvidia-ngx.so.1 from NVIDIA's driver package. Install it, or choose FSR."
+msgstr ""
+
+#: apps/pengvin/src/run/driver.rs
+msgid "On NVK, DLSS doesn't run while driver.env names a Vulkan driver. Remove that entry, or choose FSR."
+msgstr ""
+
+#: apps/pengvin/src/run/driver.rs
+msgid "To use DLSS on NVK, choose the RTX card as the graphics card in the settings."
+msgstr ""
+
+#: apps/pengvin/src/run/driver.rs
+msgid "DLSS on NVK needs a GeForce RTX card. Choose FSR."
+msgstr ""
+
 #: apps/pengvin/src/run/nouveau.rs
 msgid "The desktop needs your distribution’s NVK driver first: install vulkan-nouveau, or mesa-vulkan-drivers."
 msgstr ""
 
 #: apps/pengvin/src/run/nouveau.rs
-msgid "Secure Boot blocks the module PengVIn builds. Turn it off in the BIOS."
+msgid "Secure Boot needs a key enrolled on this PC to sign PengVIn’s module. Without one, turn it off in the BIOS."
+msgstr ""
+
+#: apps/pengvin/src/run/nouveau.rs
+msgid "With Secure Boot on, switch the driver in the launcher."
+msgstr ""
+
+#: apps/pengvin/src/run/nouveau.rs
+msgid "The driver did not build. The log is /var/lib/pengvin/nouveau/build.log."
 msgstr ""
 
 #: apps/pengvin/src/run/nouveau.rs
@@ -8899,6 +8967,10 @@ msgstr ""
 
 #: apps/pengvin/src/run/nouveau.rs
 msgid "This PC has no login screen to come back to. Use “pengvin driver” from a console."
+msgstr ""
+
+#: apps/pengvin/src/run/nouveau.rs
+msgid "The password was wrong, or this account can’t act as administrator."
 msgstr ""
 
 #: apps/pengvin/src/run/nouveau.rs
@@ -9598,6 +9670,14 @@ msgid "Less grain in water reflections."
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
+msgid "Fog smoothing"
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
+msgid "Less blocky fog and smoke. Full looks best, uses more GPU time and needs an AMD card."
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
 msgid "Colour filter"
 msgstr ""
 
@@ -9906,6 +9986,10 @@ msgid "Nintendo Switch"
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
+msgid "Steam Controller"
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
 msgid "Keyboard and mouse"
 msgstr ""
 
@@ -9942,6 +10026,14 @@ msgid "A key like Shift+F4 marks a moment for a problem report while you play; o
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
+msgid "Rotate phone key"
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
+msgid "Turns the phone on its side on the home screen and in apps that allow it; off for no key."
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
 msgid "Mouse tuning file"
 msgstr ""
 
@@ -9963,6 +10055,14 @@ msgstr ""
 
 #: apps/pengvin/src/settings.rs
 msgid "Turn speed while aiming."
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
+msgid "Invert vertical mouse"
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
+msgid "Moving the mouse up looks down."
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
@@ -10046,11 +10146,27 @@ msgid "Auto shows the buttons of the controller in use."
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
+msgid "Drive with the left stick"
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
+msgid "In land vehicles and boats, up accelerates and down brakes."
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
 msgid "Background controller input"
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
 msgid "Keep the controller active when you switch to another window."
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
+msgid "Use Switch button labels"
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
+msgid "On Nintendo controllers, the button that says A accepts and B goes back. Turn it off if your controller has Xbox letters."
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
@@ -10278,6 +10394,14 @@ msgid "Fewest"
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
+msgid "Filter"
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
+msgid "Full"
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
 msgid "Minimal"
 msgstr ""
 
@@ -10450,11 +10574,11 @@ msgid "Portable"
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
-msgid "Turning this off can prevent half-second stalls on AMD cards but may disable FSR frame generation."
+msgid "Compute queues"
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
-msgid "Compute lanes"
+msgid "Turning this off can prevent half-second stalls on AMD cards but may lower the frame rate and disable FSR frame generation."
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
@@ -10926,6 +11050,14 @@ msgid "The Nouveau module builds on Linux 7.2, 7.3 and 7.4 only."
 msgstr ""
 
 #: apps/pengvin/src/setup/nouveau.rs
+msgid "The running kernel’s modules are gone, as after a kernel update: restart the computer first."
+msgstr ""
+
+#: apps/pengvin/src/setup/nouveau.rs
+msgid "The kernel’s source on this PC was changed. Set up the preview again."
+msgstr ""
+
+#: apps/pengvin/src/setup/nouveau.rs
 msgid "Install the headers of the kernel you are running (linux-headers or kernel-devel), then try again."
 msgstr ""
 
@@ -11079,10 +11211,6 @@ msgstr ""
 
 #: crates/pengvin-core/src/hud.rs
 msgid "Frame timing"
-msgstr ""
-
-#: crates/pengvin-core/src/hud.rs
-msgid "Full"
 msgstr ""
 
 #: crates/pengvin-core/src/hud.rs

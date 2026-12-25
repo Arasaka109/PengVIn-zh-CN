@@ -3,7 +3,7 @@
 //! Run with TITLE_DIR --expect-selected --parity-only; add --candidate-first
 //! to reverse creation order.
 //! Omit --parity-only for synthetic GPU timings.
-//! On GFX12, --compare-serial measures the selected kernel against the old native kernel instead.
+//! On GFX11 and GFX12, --compare-serial measures the selected kernel against the old native kernel instead.
 //! --expect-selected also verifies the production callback.
 //! --fallback-off and --fallback-software-buffers check translated fallback in
 //! separate processes because the backend translation target is fixed once.
@@ -399,9 +399,6 @@ fn verify_matcher(code: &[u8], opts: &ShaderOptions) {
     use pengvin_shader::{ResourceType, RootType};
     assert!(matcher::matches(code, opts));
     let mutations: &[(&str, fn(&mut ShaderOptions))] = &[
-        ("architecture", |o| {
-            o.target.nvidia_shapes = !o.target.nvidia_shapes
-        }),
         ("descriptors", |o| {
             o.target.descriptors = match o.target.descriptors {
                 Descriptors::Raw => Descriptors::Indexed,
@@ -542,8 +539,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 || target.gfx == HostGfx::Gfx11 && target.gfx11_native_buffers),
         "requires GFX10.3, GFX11 or GFX12 with native buffers"
     );
-    if serial && (target.gfx != HostGfx::Gfx12 || fallback.is_some() || parity_only) {
-        return Err("--compare-serial requires GFX12 without fallback or parity-only".into());
+    if serial
+        && (!matches!(target.gfx, HostGfx::Gfx11 | HostGfx::Gfx12)
+            || fallback.is_some()
+            || parity_only)
+    {
+        return Err(
+            "--compare-serial requires GFX11 or GFX12 without fallback or parity-only".into(),
+        );
     }
     if let Some((label, disable)) = fallback {
         if label == "native buffers unavailable" && target.gfx != HostGfx::Gfx11 {
@@ -581,18 +584,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         env!("OUT_DIR"),
         "/ray_bin_offsets.identity.native.spv"
     ));
-    let bytes: &[u8] = if target.gfx == HostGfx::Gfx12 {
-        include_bytes!(concat!(
-            env!("OUT_DIR"),
-            "/ray_bin_offsets_gfx12.identity.native.spv"
-        ))
-    } else if target.gfx == HostGfx::Gfx10_3 {
+    let bytes: &[u8] = if target.gfx == HostGfx::Gfx10_3 {
         include_bytes!(concat!(
             env!("OUT_DIR"),
             "/ray_bin_offsets_gfx103.identity.native.spv"
         ))
     } else {
-        original
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/ray_bin_offsets_gfx12.identity.native.spv"
+        ))
     };
     let candidate = spv::words(bytes);
     let request = |index: usize| -> Result<Vec<u32>, Box<dyn std::error::Error>> {

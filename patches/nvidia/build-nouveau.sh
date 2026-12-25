@@ -6,6 +6,8 @@ out=${2:?output .ko path}
 headers=$(realpath -e "${3:-/lib/modules/$(uname -r)/build}")
 here=$(realpath -e "$(dirname "$0")")
 patches=("$here"/nouveau{,-pages,-queue,-copies,-clocks,-l2,-beside,-page-switch,-page-waits,-page-order,-page-faults,-page-refs,-preempt,-card-memory,-ram-in-l2,-evict,-own-room,-flush,-finished}.patch)
+# The launcher reads this from the running module, to tell whether it is made of the same patches as its own.
+version=$(sha256sum "$here/build-nouveau.sh" "${patches[@]}" | cut -c-64 | LC_ALL=C sort | sha256sum | cut -c-64)${5:+-$5}
 case ${5:-} in
     ad103-hdmi)
         printf '%s\n' 'Experimental HDMI support. Hardware testing was limited to one RTX 4070 Ti SUPER and Philips UHDTV.' \
@@ -37,6 +39,7 @@ grep -q 'dma_fence_wait(done_fence, false)' "$work/$module/nouveau_sched.c" || {
     echo 'nouveau_sched.c has no wait for a synchronous bind that a signal cannot cut short' >&2
     exit 1
 }
+echo "MODULE_VERSION(\"$version\");" >>"$work/$module/nouveau_drm.c"
 echo '#include <drm/drm.h>' >"$work/$uapi/drm.h"
 ln -s "$work/include/uapi" "$work/$module/uapi"
 llvm=()

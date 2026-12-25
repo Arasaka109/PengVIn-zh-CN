@@ -282,6 +282,34 @@ impl<T: Lands + 'static> Readbacks<T> {
         drop(ready);
         landed
     }
+
+    /// Removes every in-flight entry naming `sem` unconditionally, bypassing `take_ready`'s
+    /// per-VA FIFO blocking so dropping a test semaphore cannot leave its handle queued behind
+    /// another semaphore's entry on the same VA.
+    #[cfg(test)]
+    fn purge_semaphore(&self, sem: VkSemaphore) {
+        let serial = self.drain.lock().unwrap_or_else(|e| e.into_inner());
+        let mut removed = Vec::new();
+        {
+            let mut in_flight = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+            let mut i = 0;
+            while i < in_flight.len() {
+                if in_flight[i].sem == sem {
+                    removed.push(in_flight.remove(i).unwrap());
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        for item in &removed {
+            item.staged.in_flight.fetch_sub(1, Ordering::AcqRel);
+        }
+        if !removed.is_empty() {
+            self.in_flight_count.fetch_sub(removed.len(), Ordering::Release);
+        }
+        drop(serial);
+        drop(removed);
+    }
 }
 
 type Land = Box<dyn FnOnce(&[u8]) + Send>;
@@ -1293,6 +1321,44 @@ fn report_values() {
 }
 
 #[cfg(test)]
+pub(crate) struct TestSemaphore(VkSemaphore);
+
+#[cfg(test)]
+impl TestSemaphore {
+    /// A real Vulkan timeline semaphore at value 0.
+    ///
+    /// Tests that insert into the global `COPIES` / `VALUES` / `FRAMES` in-flight queues must not
+    /// use made-up integers: once the Vulkan backend is initialized, the retirement reaper polls
+    /// `drain_completed()` -> `vkGetSemaphoreCounterValue` on every queued handle.
+    pub(crate) fn new() -> Self {
+        let sem = crate::vk::VkContext::global()
+            .unwrap()
+            .create_timeline_semaphore(0)
+            .unwrap();
+        Self(sem)
+    }
+
+    pub(crate) fn handle(&self) -> VkSemaphore {
+        self.0
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestSemaphore {
+    fn drop(&mut self) {
+        // `purge_semaphore` holds `self.drain` and removes every entry naming `self.0`
+        // regardless of per-VA FIFO order, so no reaper call can inspect `self.0` after
+        // it is destroyed.
+        COPIES.purge_semaphore(self.0);
+        VALUES.purge_semaphore(self.0);
+        FRAMES.purge_semaphore(self.0);
+        if let Ok(ctx) = crate::vk::VkContext::global() {
+            ctx.destroy_semaphore(self.0);
+        }
+    }
+}
+
+#[cfg(test)]
 fn filled(pool: &'static Pool, bytes: &[u8]) -> Pooled {
     let buffer = pool.take(crate::vk::VkContext::global().unwrap(), bytes.len() as u64).unwrap();
     unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), buffer.mapped, bytes.len()) };
@@ -1388,8 +1454,10 @@ mod tests {
             buffer_bytes: 512,
         };
         let staging = filled(&COPIES.pool, &[0x5a; 512]);
+        let sem = TestSemaphore::new();
+        let handle = sem.handle();
         let test_va = 0x7777_0000u64;
-        fly(&COPIES, 42, 1, TargetCopy { va: test_va, layout, image: Weak::new(), audit: false }, staging);
+        fly(&COPIES, handle, 1, TargetCopy { va: test_va, layout, image: Weak::new(), audit: false }, staging);
 
         let (entered_tx, entered_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
@@ -1398,7 +1466,7 @@ mod tests {
         let wrote = Arc::clone(&rows_written);
         let t1 = std::thread::spawn(move || {
             drain_with(
-                |sem, pt| sem == 42 && pt == 1,
+                |sem, pt| sem == handle && pt == 1,
                 |va, l, src| {
                     assert_eq!(va, test_va);
                     entered_tx.send(()).unwrap();
@@ -1445,13 +1513,15 @@ mod tests {
     #[test]
     fn values_are_stored_once_their_point_is_reached_and_never_an_older_over_a_newer() {
         let (x, y) = (0x5151_0000u64, 0x5151_1000u64);
-        for (sem, point, va, byte) in [(0x51, 1, x, 1), (0x51, 2, x, 2), (0x52, 1, y, 3)] {
+        let (sem_a, sem_b) = (TestSemaphore::new(), TestSemaphore::new());
+        let (a, b) = (sem_a.handle(), sem_b.handle());
+        for (sem, point, va, byte) in [(a, 1, x, 1), (a, 2, x, 2), (b, 1, y, 3)] {
             let span = vec![ValueSpan { va, offset: 0, len: 4 }];
             fly(&VALUES, sem, point, span, filled(&VALUES.pool, &[byte; 8]));
         }
         let mut stores = Vec::new();
         let stored = drain_values_with(
-            |sem, point| (sem, point) == (0x51, 2) || sem == 0x52,
+            |sem, point| (sem, point) == (a, 2) || sem == b,
             |spans| {
                 for &(va, src) in spans {
                     stores.push((va, src.to_vec()));
@@ -1463,7 +1533,7 @@ mod tests {
         assert_eq!(stores, [(y, vec![3; 4])]);
         stores.clear();
         let stored = drain_values_with(
-            |sem, _| sem == 0x51,
+            |sem, _| sem == a,
             |spans| {
                 for &(va, src) in spans {
                     stores.push((va, src.to_vec()));

@@ -86,6 +86,37 @@ fn material(op: Op) -> bool {
     matches!(op, Op::Color { .. } | Op::Depth | Op::Stencil | Op::Coverage | Op::Leave | Op::Demote)
 }
 
+/// The console takes a slope from all four pixels of a quad, also from those whose lanes are off. NVIDIA takes it only from
+/// the lanes that run the read, so all four run it as soon as one of them wants it.
+pub(super) fn read_in_quads(f: &mut Func) {
+    for b in 0..f.blocks.len() {
+        let body = std::mem::take(&mut f.blocks[b].body);
+        let mut next = Vec::with_capacity(body.len());
+        let mut asked: HashMap<V, V> = HashMap::default();
+        for v in body {
+            let sloped = match f.op(v) {
+                Op::QueryLod(_) => true,
+                Op::Sample(s) => s.gather.is_none() && matches!(s.lod, Lod::Implicit | Lod::Bias),
+                _ => false,
+            };
+            if let Some(on) = f.insts[v.0 as usize].guard.filter(|_| sloped) {
+                let any = match asked.get(&on) {
+                    Some(&any) => any,
+                    None => {
+                        let any = f.raw(Op::QuadAny, Ty::Bool, Args::from_slice(&[on]), b as At);
+                        next.push(any);
+                        asked.insert(on, any);
+                        any
+                    }
+                };
+                f.insts[v.0 as usize].guard = Some(any);
+            }
+            next.push(v);
+        }
+        f.blocks[b].body = next;
+    }
+}
+
 fn reuse(f: &mut Func, g: &Graph, live: &[bool]) -> usize {
     let mut found: HashMap<_, Vec<(At, V)>> = HashMap::default();
     let mut replacements = HashMap::default();

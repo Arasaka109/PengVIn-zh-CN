@@ -13,7 +13,7 @@ use super::{
 use crate::d3d12x::slot_map::FastHasher;
 use crate::d3d12x::streamed_textures::{CopyRange, Op};
 use crate::vk::ffi::*;
-use crate::vk::image::NativeImage;
+use crate::vk::image::{NativeImage, RetileViews};
 use crate::vk::retile::{GpuRetiler, cmd_image_barriers, image_transition};
 
 pub trait ShowSeam {
@@ -74,12 +74,36 @@ fn publish(owner: &HostTextures, shows: &[Show], seam: &mut dyn ShowSeam, pendin
     seam.shows_batch(shows, pending);
 }
 
+/// the level views an upload writes through.
+struct Written {
+    texture: Arc<HostTexture>,
+    views: Arc<RetileViews>,
+}
+
+impl Written {
+    fn hold(texture: &Arc<HostTexture>) -> Option<Self> {
+        let views = texture.image()?.hold_retile_views();
+        Some(Self { texture: texture.clone(), views })
+    }
+}
+
 #[must_use = "what the ops hold is kept until the card is done with their submission"]
 #[derive(Default)]
 pub struct Sent {
+    written: Vec<Written>,
     _textures: Vec<Arc<HostTexture>>,
     _staged: Vec<Staged>,
     _images: Vec<Arc<NativeImage>>,
+}
+
+impl Drop for Sent {
+    fn drop(&mut self) {
+        for Written { texture, views } in self.written.drain(..) {
+            if let Some(image) = texture.image() {
+                image.release_retile_views(views);
+            }
+        }
+    }
 }
 
 #[must_use = "the shows are made with Recorded::submitted"]
@@ -91,6 +115,7 @@ pub struct Recorded<'m> {
     inited: Vec<usize>,
     unwritten: Vec<Arc<HostTexture>>,
     images: Vec<Arc<NativeImage>>,
+    written: Vec<Written>,
     tally: Tally,
     owner: Arc<HostTextures>,
     model: &'m Model,
@@ -176,6 +201,7 @@ impl Recorded<'_> {
             })
             .collect();
         let sent = Sent {
+            written: std::mem::take(&mut self.written),
             _textures: std::mem::take(&mut self.textures),
             _staged: staged,
             _images: std::mem::take(&mut self.images),
@@ -307,6 +333,7 @@ impl HostTextures {
         let mut inited = Vec::new();
         let mut unwritten: Vec<Arc<HostTexture>> = Vec::new();
         let mut images = Vec::new();
+        let mut written = Vec::new();
         let mut regions = Vec::new();
         let mut tally = Tally::default();
         let mut last_pipeline = VK_NULL_HANDLE;
@@ -342,6 +369,7 @@ impl HostTextures {
                 }
                 Step::Upload(i) => {
                     if let Op::Upload { into, upload } = &ops[i] {
+                        written.extend(Written::hold(into));
                         let pipeline = &mut last_pipeline;
                         let _timer =
                             pengvin_core::measurement::instruments::sum_ns("stream.upload_ns");
@@ -414,6 +442,7 @@ impl HostTextures {
             inited,
             unwritten,
             images,
+            written,
             tally,
             owner: self.clone(),
             model,

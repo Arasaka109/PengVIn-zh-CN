@@ -13,10 +13,15 @@ use crate::vk::ffi::*;
 pub mod camera;
 pub mod capture;
 mod e5b9;
+pub mod every;
+pub mod fog;
+mod fog_lay;
+pub(crate) use fog_lay::lay as lay_fog;
 pub mod dlss;
 pub mod raw;
 pub mod replay;
 pub mod rr;
+mod sanitize;
 mod steady;
 mod thin;
 pub mod water;
@@ -136,11 +141,11 @@ pub fn clear_pre_upscale_hooks() {
     HAS_PRE_UPSCALE_HOOKS.store(false, Ordering::Release);
 }
 
-fn run_pre_upscale_hooks(args: &Upscale) {
+fn run_pre_upscale_hooks(args: &Upscale) -> bool {
     if !HAS_PRE_UPSCALE_HOOKS.load(Ordering::Acquire) {
-        return;
+        return false;
     }
-    let Some(dev) = device() else { return };
+    let Some(dev) = device() else { return false };
     let frame = PreUpscaleFrame {
         size: size_of::<PreUpscaleFrame>() as u32,
         device: dev.device,
@@ -158,10 +163,11 @@ fn run_pre_upscale_hooks(args: &Upscale) {
         let hooks = PRE_UPSCALE_HOOKS.lock().unwrap_or_else(|e| e.into_inner());
         hooks.iter().map(|e| e.callback.clone()).collect()
     };
-    for callback in entries {
+    for callback in &entries {
         // SAFETY: command buffer is recording and Vulkan handles stay live for this pass.
         callback.dispatch(|cb, user| unsafe { cb(user, &frame) });
     }
+    !entries.is_empty()
 }
 
 pub struct Upscale {
@@ -376,17 +382,20 @@ pub fn upscale(
         }
     };
     let output = image(&written, ffx, FFX_USAGE_UAV);
-    let lights = steady::Lights::of(&color_source, exposure_source.as_ref());
-    list::record_foreign(list.cast::<crate::object::Object>() as This, *b"UPSC", provider as u32, |cmd| {
-        let (color_source, color) = match lights {
+    let fsr4 = provider == crate::upscaler::Provider::Fsr4;
+    let lights = steady::Lights::of(&color_source, exposure_source.as_ref(), fsr4);
+    let list = list.cast::<crate::object::Object>() as This;
+    let graphics = list::on_graphics_queue(list);
+    list::record_foreign(list, *b"UPSC", provider as u32, |cmd| {
+        let (color_source, color, color_repaired) = match lights {
             Some(lights) => {
                 lights.record(cmd)?;
                 let color = image(&handle(&lights.steadied), FFX_R16G16B16A16_FLOAT, 0);
-                (lights.steadied, color)
+                (lights.steadied, color, lights.sanitized)
             }
-            None => (color_source, color),
+            None => (color_source, color, false),
         };
-        let args = Upscale {
+        let mut args = Upscale {
             cmd,
             color,
             depth,
@@ -399,8 +408,14 @@ pub fn upscale(
             destination: Some(destination),
             output_view,
         };
-        run_pre_upscale_hooks(&args);
+        let hooked = run_pre_upscale_hooks(&args);
+        // Captures and frame generation still take the title's own.
+        let (color, motion) = (args.color, args.motion);
+        if fsr4 {
+            sanitize::record(&mut args, graphics, color_repaired && !hooked);
+        }
         let ran = run(&args);
+        (args.color, args.motion) = (color, motion);
         if ran && written.image != out_img.image {
             if let Some((source, packed)) = &conversion {
                 e5b9::record(cmd, source, packed)?;

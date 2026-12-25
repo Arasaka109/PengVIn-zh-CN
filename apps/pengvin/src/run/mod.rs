@@ -448,7 +448,8 @@ pub fn run(args: Args) -> ExitCode {
         return refused(&reporter, &[failure]);
     }
     if args.dry_run {
-        return dry_run(&asked, &args.title_args, args.json, profiling);
+        let play = args.bench.is_none() && args.scene.is_none();
+        return dry_run(&asked, &args.title_args, args.json, profiling, play);
     }
     let wanted = Wanted {
         evidence: false,
@@ -485,7 +486,7 @@ fn started(asked: &Asked, command: &str, wanted: &Wanted<'_>, reporter: &Reporte
     let opened = if wanted.evidence {
         Session::measurement(asked)
     } else {
-        Session::opening(asked, command, session::Setup::Gameplay(reporter), &mut step)
+        Session::opening(asked, command, session::Setup::Gameplay { reporter, play }, &mut step)
     };
     let code = match opened {
         Ok(mut session) => {
@@ -496,7 +497,7 @@ fn started(asked: &Asked, command: &str, wanted: &Wanted<'_>, reporter: &Reporte
                     Err(failure) => break refused(reporter, &[failure]),
                     Ok(After::Restart) => {}
                 }
-                session = match session.reopen(asked, command, reporter) {
+                session = match session.reopen(asked, command, reporter, play) {
                     Ok(session) => session,
                     Err(failures) => break refused(reporter, &failures),
                 };
@@ -905,14 +906,15 @@ fn played(
     Ok(launcher.after(&ran.said, outcome, child::stopped(), code))
 }
 
-fn dry_run(asked: &Asked, title_args: &[String], json: bool, profiling: bool) -> ExitCode {
+fn dry_run(asked: &Asked, title_args: &[String], json: bool, profiling: bool, play: bool) -> ExitCode {
     let reporter = Reporter::new(json);
-    let resolved = match asked.resolve() {
+    let mut resolved = match asked.resolve() {
         Ok(resolved) => resolved,
         Err(failure) => return refused(&reporter, &[failure]),
     };
-    let planned = Plan::new(&resolved);
     let entries = resolved.entries();
+    let replaced = play.then(|| crate::setup::replace_refused_dlss(&mut resolved.settings)).flatten();
+    let planned = Plan::new(&resolved);
     let prepared = planned.as_ref().ok().map(|plan| title_spec(plan, &resolved, title_args, None).prepare());
     // A real run moves an old pause-menu ini's display settings into config.toml first: say what that changes.
     // An ini that cannot be read stops a real run, so it stops the dry run too.
@@ -932,6 +934,7 @@ fn dry_run(asked: &Asked, title_args: &[String], json: bool, profiling: bool) ->
         .unwrap_or_default()
         .into_iter()
         .chain(ini_move)
+        .chain(replaced)
         .chain(prepared.as_ref().and_then(|r| r.as_ref().ok()?.note).map(str::to_owned))
         .collect();
     let command = match &prepared {
@@ -1000,10 +1003,6 @@ fn dry_run(asked: &Asked, title_args: &[String], json: bool, profiling: bool) ->
         match decided.and_then(|decided| decided.of(&entry.key)).filter(|_| auto) {
             Some(decision) if decision.on.is_some() => println!("  {pair:<width$}  {}, {}: {}", entry.source, decision.shown(), decision.why),
             Some(decision) => println!("  {pair:<width$}  {}, {}", entry.source, decision.why),
-            None if entry.key == "dev.discard_zero" => match decided.and_then(|d| d.discard_zero) {
-                Some(mode) => println!("  {pair:<width$}  {}, {}: RDNA 3 falls back from need", entry.source, pengvin_core::config::name(&mode)),
-                None => println!("  {pair:<width$}  {}", entry.source),
-            },
             None => println!("  {pair:<width$}  {}", entry.source),
         }
     }

@@ -563,12 +563,13 @@ impl<'a> View<'a> {
                     _ => {
                         if name.starts_with("v_cmpx_") {
                             lanes(self, &Operand::Scalar { code: EXEC as u8, dwords: 2 }, &mut assigns)?;
-                        }
-                        for op in v.dst.iter().chain(&v.carry) {
-                            lanes(self, op, &mut assigns)?;
-                        }
-                        if v.carry.is_none() && name.contains("_co_") {
-                            lanes(self, &Operand::Scalar { code: VCC as u8, dwords: 2 }, &mut assigns)?;
+                        } else {
+                            for op in v.dst.iter().chain(&v.carry) {
+                                lanes(self, op, &mut assigns)?;
+                            }
+                            if v.carry.is_none() && name.contains("_co_") {
+                                lanes(self, &Operand::Scalar { code: VCC as u8, dwords: 2 }, &mut assigns)?;
+                            }
                         }
                     }
                 }

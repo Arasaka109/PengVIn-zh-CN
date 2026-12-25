@@ -1404,6 +1404,14 @@ typedef struct pengvin_window_api {
 /* It draws and reads its input itself. The home screen stays as it is until close, or until the
    player's input reaches the home again. */
 #define PENGVIN_PHONE_APP_OVERLAY 4u
+/* The phone is on its side while the app is open: the screen is 1024 wide and 512 high. With neither
+   this nor PENGVIN_PHONE_APP_ROTATES it is upright. Once the app is closed it is as the player held it
+   before. */
+#define PENGVIN_PHONE_APP_LANDSCAPE 8u
+/* The player can turn the phone while the app is open, with the key they set for it or a pad's right
+   stick pressed, and it stays so once the app is closed. The app opens the way they hold the phone, or
+   on its side with PENGVIN_PHONE_APP_LANDSCAPE. Needs on_rotated. */
+#define PENGVIN_PHONE_APP_ROTATES 16u
 
 /* An app: a tile on the home screen, which the player can put in folders. Choosing it gives it the
    phone's screen and the player's presses until Back. Every callback is optional, comes on the
@@ -1436,10 +1444,16 @@ typedef struct pengvin_phone_app {
     void (*on_wheel)(uintptr_t user, int32_t notches);
     void (*on_closed)(uintptr_t user, uint32_t why); /* PENGVIN_PHONE_CLOSED_* */
     uintptr_t user;
+    /* The phone is on its side for landscape, or upright, and the screen is that way round from now on:
+       the player turned it, and it shows the last picture turned with it until the app paints; or they
+       hold it another way than the app last had it, which comes before on_opened, or after on_chosen
+       with PENGVIN_PHONE_APP_OVERLAY. Only with PENGVIN_PHONE_APP_ROTATES. */
+    void (*on_rotated)(uintptr_t user, bool landscape);
 } pengvin_phone_app_t;
 
 #define PENGVIN_PHONE_STATE_HOME 1u /* the home screen is up, maybe under an app */
 #define PENGVIN_PHONE_STATE_FREE 2u /* the home screen takes the player's input */
+#define PENGVIN_PHONE_STATE_LANDSCAPE 4u /* the phone is on its side, or on its way there */
 
 typedef struct pengvin_phone_state {
     uint32_t size; /* set by the caller: sizeof(pengvin_phone_state_t) */
@@ -1455,6 +1469,9 @@ typedef struct pengvin_phone_state {
 #define PENGVIN_PHONE_TILE_LOCKED 4u /* it cannot be opened now */
 #define PENGVIN_PHONE_TILE_MARK 8u
 #define PENGVIN_PHONE_TILE_SHOWN 16u /* it is on one of the rows that show */
+/* It has a layout for the phone on its side, as the title's apps and folders do. The phone is upright
+   while an app without one is open, and then as the player held it. */
+#define PENGVIN_PHONE_TILE_LANDSCAPE 32u
 
 typedef struct pengvin_phone_tile {
     uint32_t id;
@@ -1473,7 +1490,7 @@ typedef struct pengvin_phone_api {
     bool (*prepare)(uintptr_t ctx);
     /* Adds an app, or changes this mod's app of the same key. Everything is copied. Its id, never
        another app's in this run; or 0 if refused: a bad size, flag, key, name or icon, something
-       reserved, 64 apps already, 128 icons or 65536 names in this run from every mod together, or a
+       reserved, 65536 names in this run or 128 icons no app has any more from every mod together, or a
        phone not made ready while the mod loaded. A call under way on the script thread as an app
        changes can still end with what it was. */
     uint32_t (*add)(uintptr_t ctx, const pengvin_phone_app_t *app);
@@ -1481,11 +1498,14 @@ typedef struct pengvin_phone_api {
        once from inside one; none starts from then on. Not under a lock its callbacks wait for. All
        go when the mod shuts down. */
     bool (*remove)(uintptr_t ctx, uint32_t id);
-    /* Sets PENGVIN_PHONE_APP_LOCKED and _MARK of one of this mod's apps. False for a flag that is
-       none. */
+    /* Sets PENGVIN_PHONE_APP_LOCKED and _MARK of one of this mod's apps: each it leaves out is off.
+       The other flags are ignored: add with the same key changes those. While the app is open that
+       turns the phone at once as they say, but with PENGVIN_PHONE_APP_ROTATES leaves it as it is.
+       false for a flag that is none. */
     bool (*mark)(uintptr_t ctx, uint32_t id, uint32_t flags);
-    /* Shows 512 x 1024 RGBA pixels, rows packed, while this mod's app id has the screen. Copied.
-       false when it has not, or len is another. */
+    /* Shows 512 x 1024 RGBA pixels, or 1024 x 512 while the phone is on its side for the app, rows
+       packed, while this mod's app id has the screen. Copied. false when it has not, or len is
+       another. */
     bool (*paint)(uintptr_t ctx, uint32_t id, const uint8_t *rgba, size_t len);
     /* Opens this mod's app id as if the player chose it, at the home's next frame. false unless the
        home takes input, or for one that is locked or opens the title's. */
@@ -1666,7 +1686,7 @@ PENGVIN_STATIC_ASSERT(sizeof(pengvin_window_api_t) == 24, "pengvin_window_api_t 
 PENGVIN_STATIC_ASSERT(sizeof(pengvin_http_answer_t) == 32, "pengvin_http_answer_t size mismatch");
 PENGVIN_STATIC_ASSERT(sizeof(pengvin_http_get_t) == 72, "pengvin_http_get_t size mismatch");
 PENGVIN_STATIC_ASSERT(sizeof(pengvin_http_api_t) == 24, "pengvin_http_api_t size mismatch");
-PENGVIN_STATIC_ASSERT(sizeof(pengvin_phone_app_t) == 120, "pengvin_phone_app_t size mismatch");
+PENGVIN_STATIC_ASSERT(sizeof(pengvin_phone_app_t) == 128, "pengvin_phone_app_t size mismatch");
 PENGVIN_STATIC_ASSERT(sizeof(pengvin_phone_state_t) == 24, "pengvin_phone_state_t size mismatch");
 PENGVIN_STATIC_ASSERT(sizeof(pengvin_phone_tile_t) == 120, "pengvin_phone_tile_t size mismatch");
 PENGVIN_STATIC_ASSERT(sizeof(pengvin_phone_api_t) == 80, "pengvin_phone_api_t size mismatch");

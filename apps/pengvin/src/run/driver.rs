@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 
 use pengvin_gpu::external::dlss::Arithmetic;
 use pengvin_gpu::settings::Card;
@@ -43,6 +42,7 @@ pengvin_core::switch!(LATE_BINDS = "dev.gpu.late_binds", Nvk, Launch,
     "A thread that asks for card memory goes on while Nouveau maps it, and what is sent next waits for it on the card. Off, the thread waits behind every change of pages that came before.");
 
 pub use pengvin_core::gpu::{AMD, Gpu, NVIDIA, gpus};
+use pengvin_core::config::en;
 use pengvin_core::mesa::Driver as MesaDriver;
 use pengvin_core::switch::{Host, Switch};
 use pengvin_game::resolution::Upscaler;
@@ -65,7 +65,7 @@ fn kernel_driver(gpu: &Gpu) -> Option<String> {
     Some(link.file_name()?.to_str()?.to_owned())
 }
 
-fn runnable(gpu: &Gpu) -> bool {
+pub(crate) fn runnable(gpu: &Gpu) -> bool {
     let driver = kernel_driver(gpu);
     matches!((gpu.vendor, driver.as_deref()), (AMD, Some("amdgpu")) | (NVIDIA, Some("nvidia" | "nouveau")))
 }
@@ -107,11 +107,6 @@ pub(crate) fn discrete_rdna2(gpu: &Gpu) -> bool {
 pub(crate) fn rdna4(gpu: &Gpu) -> bool {
     gpu.device_id()
         .is_some_and(|id| MenuFacts::resolve(gpu.vendor, id, "").rdna == Rdna::Rdna4)
-}
-
-pub(crate) fn rdna3(gpu: &Gpu) -> bool {
-    gpu.device_id()
-        .is_some_and(|id| MenuFacts::resolve(gpu.vendor, id, "").rdna == Rdna::Rdna3)
 }
 
 pub(crate) fn nvidia_version_text() -> Option<String> {
@@ -178,17 +173,26 @@ struct Ngx {
 impl Ngx {
     fn probe(gpus: &[Gpu], nvk: bool) -> Self {
         let driver = (!nvk).then(|| nvidia_release().unwrap_or_default());
-        let cards = gpus.iter().filter(|gpu| gpu.vendor == NVIDIA).filter_map(|gpu| {
-            let device = gpu.device_id()?;
-            if nvk {
-                return Some((device, MenuFacts::resolve(NVIDIA, device, "").tensor_cores));
-            }
-            let info = Path::new("/proc/driver/nvidia/gpus").join(gpu.sysfs.file_name()?).join("information");
-            let rtx = std::fs::read_to_string(info).is_ok_and(|text| {
-                text.lines().any(|line| line.starts_with("Model:") && line.contains("RTX"))
-            });
-            Some((device, rtx))
-        }).collect();
+        // PCI enumeration includes unbound cards and cards held by another kernel driver
+        // (such as vfio-pci). Only cards bound to the selected driver are visible to NGX.
+        let kernel = if nvk { "nouveau" } else { "nvidia" };
+        let cards = gpus
+            .iter()
+            .filter(|gpu| gpu.vendor == NVIDIA && kernel_driver(gpu).as_deref() == Some(kernel))
+            .filter_map(|gpu| {
+                let device = gpu.device_id()?;
+                if nvk {
+                    return Some((device, MenuFacts::resolve(NVIDIA, device, "").tensor_cores));
+                }
+                let info = Path::new("/proc/driver/nvidia/gpus")
+                    .join(gpu.sysfs.file_name()?)
+                    .join("information");
+                let rtx = std::fs::read_to_string(info).is_ok_and(|text| {
+                    text.lines().any(|line| line.starts_with("Model:") && line.contains("RTX"))
+                });
+                Some((device, rtx))
+            })
+            .collect();
         Self { driver, core: pengvin_gpu::vk::ngx::core_available(), cards }
     }
 
@@ -222,11 +226,10 @@ impl Driver {
     }
 
     pub fn dlss_files(&self, settings: &Settings, gpus: &[Gpu]) -> pengvin_gpu::external::dlss::Files {
-        static NGX: [OnceLock<Ngx>; 2] = [const { OnceLock::new() }; 2];
         let nvk = self.nvk_offers_nvx(settings);
         let native = self.family == Family::Nvidia && !settings.driver.overrides_icd()
             && (nvk || self.is_proprietary_nvidia(settings))
-            && NGX[usize::from(nvk)].get_or_init(|| Ngx::probe(gpus, nvk)).supports(settings.driver.gpu);
+            && Ngx::probe(gpus, nvk).supports(settings.driver.gpu);
         let mut files = settings.dlss_files(native);
         files.nvml = native && nvk;
         files.kernels = files.nvml.then(|| self.architecture(settings, gpus)).flatten().filter(|&card| card == Architecture::Blackwell);
@@ -260,6 +263,38 @@ impl Driver {
     /// NVK runs NVIDIA's compiled kernels itself, unless nvxrt stands in front of it.
     fn nvk_offers_nvx(&self, settings: &Settings) -> bool {
         self.mesa(settings) == Some(MesaDriver::Nvk) && self.dlssg_through_nvxrt(settings) != Some(true)
+    }
+
+    /// Why DLSS can't run here. NVK has none of the arithmetic d4r needs, so only NVIDIA's libraries work on it.
+    /// `core`: whether NVIDIA's `libnvidia-ngx.so.1`, which loads the others, is on this PC.
+    pub fn dlss_refusal(&self, settings: &Settings, files: &pengvin_gpu::external::dlss::Files, core: bool) -> Option<&'static str> {
+        if self.mesa(settings) != Some(MesaDriver::Nvk) || files.native_only() {
+            return None;
+        }
+        let tensor_cores = |id| MenuFacts::resolve(NVIDIA, id, "").tensor_cores;
+        let rtx = || self.card(settings, &gpus()).is_some_and(|(vendor, id)| vendor == NVIDIA && tensor_cores(id));
+        Some(if files.native {
+            en("NVK can't run this Ray Reconstruction preset. Choose another one.")
+        } else if !core && rtx() {
+            en("DLSS on NVK needs libnvidia-ngx.so.1 from NVIDIA's driver package. Install it, or choose FSR.")
+        } else if settings.driver.overrides_icd() && rtx() {
+            en("On NVK, DLSS doesn't run while driver.env names a Vulkan driver. Remove that entry, or choose FSR.")
+        } else if gpus().iter().any(|gpu| gpu.vendor == NVIDIA && gpu.device_id().is_some_and(tensor_cores)) {
+            en("To use DLSS on NVK, choose the RTX card as the graphics card in the settings.")
+        } else {
+            en("DLSS on NVK needs a GeForce RTX card. Choose FSR.")
+        })
+    }
+
+    /// Puts FSR in the place of a DLSS that can't run here, and says why. Only for the launch at hand: the config
+    /// keeps DLSS, so it is back once it can run.
+    pub fn replace_refused_dlss(&self, settings: &mut Settings, files: &pengvin_gpu::external::dlss::Files, core: bool) -> Option<String> {
+        if settings.display.upscaler != Upscaler::Dlss {
+            return None;
+        }
+        let why = self.dlss_refusal(settings, files, core)?;
+        settings.display.upscaler = Upscaler::Fsr3;
+        Some(format!("{why} This launch uses FSR."))
     }
 
     fn card(&self, settings: &Settings, gpus: &[Gpu]) -> Option<(u32, u32)> {

@@ -15,8 +15,8 @@ use super::icon;
 use super::super::{App, post, s, view, worded};
 use super::{ago, byline, count, kept};
 use crate::mod_browser::{
-    self, Catalog, CatalogMod, CatalogSnapshot, InstallMode, ModStatus, Origin, SourceKind,
-    dependents_of_cached, resolve_install_plan_cached, scan_statuses, sources,
+    self, Catalog, CatalogMod, CatalogSnapshot, InstallMode, InstallProgress, ModStatus, Origin,
+    SourceKind, dependents_of_cached, resolve_install_plan_cached, scan_statuses, sources,
 };
 
 #[derive(Default)]
@@ -32,7 +32,7 @@ pub(super) struct BrowserState {
     pub sources_file: Option<PathBuf>,
     /// Set to stop the running load's fetches once a newer load replaces it.
     pub cancel_load: Arc<AtomicBool>,
-    /// Set to stop an in-flight mod install/update fetch when the launcher closes.
+    /// Set to stop an in-flight mod install/update when the user clicks Cancel or the launcher closes.
     pub cancel_install: Arc<AtomicBool>,
     /// Why the sources file could not be read, as last shown; cleared once it reads again.
     pub file_problem: String,
@@ -561,6 +561,33 @@ impl App {
         self.browser_run(key, mode.map_or(Action::Update, Action::Install));
     }
 
+    /// Updates the browser detail status card with a live install/update progress event.
+    pub(super) fn show_browser_progress(&self, update: InstallProgress) {
+        let ui = self.mods_ui();
+        ui.set_browser_status(s(update.stage));
+        ui.set_browser_status_detail(s(update.detail));
+        ui.set_browser_progress(update.fraction.unwrap_or(-1.0));
+    }
+
+    /// Resets the browser detail status card when an install or update finishes or advances.
+    pub(super) fn clear_browser_progress(&self) {
+        let ui = self.mods_ui();
+        ui.set_browser_cancelling(false);
+        ui.set_browser_status(s(""));
+        ui.set_browser_status_detail(s(""));
+        ui.set_browser_progress(-1.0);
+    }
+
+    /// Cancels an in-flight single-mod browser install or update.
+    pub(super) fn browser_cancel(&self) {
+        let ui = self.mods_ui();
+        if !ui.get_build_busy() || ui.get_updating_all() {
+            return;
+        }
+        self.mods.borrow().browser.cancel_install.store(true, Ordering::Relaxed);
+        ui.set_browser_cancelling(true);
+    }
+
     /// Signals any in-flight mod-browser catalog or install git fetches to stop.
     pub(in super::super) fn close_browser(&self) {
         let shelf = self.mods.borrow();
@@ -595,35 +622,47 @@ impl App {
         };
         let target_key = key.to_owned();
         let shown = target_key.clone();
-        let name = snapshot.catalog.entry(key).map_or(key, |item| item.name.as_str());
-        ui.set_working(s(en("Installing {mod}…")));
-        ui.set_working_mod(s(name));
+        let name = snapshot.catalog.entry(key).map_or(key, |item| item.name.as_str()).to_owned();
+        let working = if matches!(action, Action::Install(_)) { en("Installing {mod}…") } else { en("Updating {mod}…") };
+        ui.set_working(s(working));
+        ui.set_working_mod(s(&name));
         ui.set_build_busy(true);
+        ui.set_browser_cancelling(false);
         ui.set_browser_status(s(en("Preparing installation…")));
+        ui.set_browser_status_detail(s(""));
+        ui.set_browser_progress(-1.0);
         self.app().set_message(s(""));
         self.off_thread(
             false,
             move || {
-                let progress = |msg: String| post(move |app| app.mods_ui().set_browser_status(s(msg)));
+                let progress = |update: InstallProgress| post(move |app| app.show_browser_progress(update));
                 match action {
                     Action::Install(mode) => mod_browser::install_mod(&snapshot, &target_key, &root, mode, &cancel, progress),
                     Action::Update => mod_browser::update_mod(&snapshot, &target_key, &root, &cancel, progress),
                     Action::MoveKerosene => mod_browser::migrate_old_kerosene(&snapshot, &target_key, &root, &cancel, progress),
                 }
-                .map_err(|why| format!("{why:#}"))
+                .map_err(|why| (mod_browser::is_cancelled(&why), format!("{why:#}")))
             },
             move |app, result| {
                 let ui = app.mods_ui();
                 ui.set_build_busy(false);
                 ui.set_working(s(""));
-                ui.set_browser_status(s(""));
+                app.clear_browser_progress();
                 match result {
                     Ok(names) => {
                         let done = if matches!(action, Action::Install(_)) { en("Installed {mods}.") } else { en("Updated {mods}.") };
                         app.app().set_success(s(worded(&app.ui, done, &[("mods", &names.join(", "))])));
                         app.fill_mods(None);
                     }
-                    Err(why) => app.app().set_message(s(why)),
+                    Err((true, _)) => {
+                        let cancelled = if matches!(action, Action::Install(_)) {
+                            en("Cancelled installing {mod}.")
+                        } else {
+                            en("Cancelled updating {mod}.")
+                        };
+                        app.app().set_message(s(worded(&app.ui, cancelled, &[("mod", &name)])));
+                    }
+                    Err((false, why)) => app.app().set_message(s(why)),
                 }
                 app.rescan_browser(Some(shown));
             },
@@ -672,6 +711,8 @@ impl App {
         ui.on_browser_install_source(move |id| me.browser_install(&id, Some(InstallMode::SourceOnly)));
         let me = self.clone();
         ui.on_browser_update(move |id| me.browser_update(&id));
+        let me = self.clone();
+        ui.on_browser_cancel(move || me.browser_cancel());
         let me = self.clone();
         ui.on_browser_remove(move |id| me.browser_remove(&id));
         let me = self.clone();
