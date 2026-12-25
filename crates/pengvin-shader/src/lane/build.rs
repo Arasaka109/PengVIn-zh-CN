@@ -8,7 +8,7 @@ use super::ours::Own;
 use super::{Refused, refuse};
 use crate::gfx10::blocks::{self, Block, Cond, Terminator};
 use crate::gfx10::effects::vgprs;
-use crate::gfx10::{Fields, ImageOp, Instruction, NULL, Operand, inline};
+use crate::gfx10::{Dpp, Fields, ImageOp, Instruction, NULL, Operand, Valu, inline};
 use crate::spirv::raw_reflections::Edits;
 use crate::spirv::roots::Chosen;
 use crate::spirv::sun_alpha::ConeRead;
@@ -643,6 +643,7 @@ impl<'a> Lane<'a> {
             }
             Reg::Low(n) | Reg::High(n) if self.initial.contains_key(&Reg::Word(n)) => self.derive(0, reg, false),
             Reg::Scalar(NULL) | Reg::Own(_) => self.f.word(0),
+            Reg::Word(n) if self.wave64 && self.opts.vgprs != 0 && u16::from(n) >= self.opts.vgprs => self.f.word(0),
             Reg::Scalar(EXEC) | Reg::Scalar(127) => self.derive(0, reg, false),
             _ => self.f.undef(reg.ty()),
         }
@@ -1373,13 +1374,75 @@ impl<'a> Lane<'a> {
         self.opts.stage == ShaderStage::Pixel
     }
 
+    /// Whether this may touch a register past the program's own, of which a wave of 64 has one for both halves.
+    fn shares(&self, name: &str, fields: &Fields) -> bool {
+        let one_wave = self.f.paired && self.opts.workgroup_size.iter().map(|&n| n.max(1)).product::<u32>() == 64;
+        one_wave
+            && match fields {
+                Fields::Valu(v) => name == "v_mov_b32" && v.sdwa.is_none(),
+                Fields::Ds { gds, .. } => name == "ds_bpermute_b32" && !gds,
+                _ => false,
+            }
+    }
+
+    /// Each half has its own copy of a shared register, and both copies always hold the same. The console runs the lower
+    /// half first, so an instruction that writes one runs for one half after the other, and the resting half takes the copy
+    /// of the one that wrote.
+    fn half_by_half(&mut self, reg: u8, name: &str, fields: &Fields) -> Result<(), Refused> {
+        let onto = Operand::Scalar { code: EXEC, dwords: 1 };
+        let exec = self.exec();
+        for upper in [false, true] {
+            let rows = if upper { 12 } else { 3 };
+            if matches!(fields, Fields::Valu(Valu { dpp: Some(Dpp::Row { row_mask, .. }), .. }) if row_mask & rows == 0) || self.rests(exec, upper) {
+                continue;
+            }
+            let (lane, half) = (self.lane(), self.f.word(32));
+            let writes = self.f.b(Op::UCmp(if upper { Cmp::Ge } else { Cmp::Lt }), &[lane, half]);
+            let on = self.f.and(exec, writes);
+            self.write_mask(&onto, on);
+            match fields {
+                Fields::Valu(v) => self.valu(name, v)?,
+                _ => self.shared(name, fields)?,
+            }
+            self.write_mask(&onto, exec);
+            let start = self.opts.lds_bytes / 4 + 1;
+            self.f.shared = Some(start + 32);
+            let (last, start) = (self.f.word(31), self.f.word(start));
+            let place = self.f.u(Op::And, &[lane, last]);
+            let place = self.f.u(Op::IAdd, &[place, start]);
+            let mine = self.read(Reg::Word(reg));
+            let store = self.f.anchor(self.at, Op::StoreShared, Ty::None, &[place, mine]);
+            self.f.only_where(store, Some(writes));
+            let theirs = self.f.anchor(self.at, Op::LoadShared, Ty::U32, &[place]);
+            let both = self.f.select(writes, mine, theirs);
+            self.set(reg, both);
+        }
+        Ok(())
+    }
+
+    fn rests(&self, mask: V, upper: bool) -> bool {
+        let args = self.f.args(mask);
+        match self.f.op(mask) {
+            Op::Const(0) => true,
+            Op::LaneBit => args.get(usize::from(upper)).is_some_and(|&word| self.f.is(word, 0)),
+            Op::UCmp(Cmp::Lt) => upper && self.f.op(args[0]) == Op::Input(Input::LaneInWave) && self.f.constant(args[1]).is_some_and(|n| n <= 32),
+            Op::BAnd => args.iter().any(|&arg| self.rests(arg, upper)),
+            _ => false,
+        }
+    }
+
     fn inst(&mut self, inst: &Instruction) -> Result<(), Refused> {
         let Some(name) = inst.name() else { return refuse("an instruction with no name") };
         let fields = inst.fields(self.wave64);
+        let mut shared = None;
         if self.wave64 && self.opts.vgprs != 0 {
             let used = vgprs(&fields, name);
-            if !used.relative && used.read.or(used.write).regs().any(|reg| u16::from(reg) >= self.opts.vgprs) {
-                return refuse("a register both halves of the wave share");
+            let past = |reg: &u8| u16::from(*reg) >= self.opts.vgprs;
+            if !used.relative && used.read.or(used.write).regs().any(|reg| past(&reg)) {
+                if !self.shares(name, &fields) {
+                    return refuse("a register both halves of the wave share");
+                }
+                shared = used.write.regs().find(past);
             }
         }
         self.ours();
@@ -1391,6 +1454,9 @@ impl<'a> Lane<'a> {
         };
         if let Some(load) = self.hit_load(inst.offset) {
             return self.hit_read(&fields, load);
+        }
+        if let Some(reg) = shared {
+            return self.half_by_half(reg, name, &fields);
         }
         match &fields {
             Fields::Sop { dst, src, imm } => self.salu(name, dst.as_ref(), src, *imm),

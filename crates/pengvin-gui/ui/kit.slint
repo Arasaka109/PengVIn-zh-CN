@@ -631,14 +631,15 @@ export component Toggle inherits Pressable {
     Rectangle {
         border-radius: root.height / 2;
         // Greyed out, the track stays visible (a well with an outline) so the control reads as there but unavailable.
-        background: root.enabled ? (root.checked ? Ink.accent : Ink.control-hover) : Ink.well;
+        // One that is on keeps some of the accent, so it does not read as off.
+        background: root.enabled ? (root.checked ? Ink.accent : Ink.control-hover) : root.checked ? Ink.accent.mix(Ink.well, 50%) : Ink.well;
         border-width: (Ink.focus-visible && root.has-focus) ? 2px : root.enabled ? 0px : 1px;
         border-color: (Ink.focus-visible && root.has-focus) ? Ink.focus : Ink.line;
         animate background { duration: Motion.quick; easing: Motion.ease-hover; enabled: Ink.motion; }
         knob := Rectangle {
             x: root.checked ? root.width - root.inset - root.knob-size : root.inset; y: root.inset;
             width: root.knob-size; height: root.knob-size; border-radius: root.knob-size / 2;
-            background: root.enabled ? (root.checked ? Ink.on-accent : Ink.muted) : Ink.disabled;
+            background: root.enabled ? (root.checked ? Ink.on-accent : Ink.muted) : root.checked ? Ink.on-accent.transparentize(35%) : Ink.disabled;
             animate x { duration: Motion.moderate; easing: Motion.ease-in-out; enabled: Ink.motion; }
             animate background { duration: Motion.moderate; easing: Motion.ease-hover; enabled: Ink.motion; }
         }

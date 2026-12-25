@@ -69,6 +69,7 @@ fn transition(
 pub fn record(
     list: *const c_void,
     [color, motion, depth, output]: [*const c_void; 4],
+    exposure: *const c_void,
     run: impl FnOnce(VkCommandBuffer, [View; 3], View) -> Result<(), String>,
     prepare: impl FnOnce(VkCommandBuffer, &Image, &Image),
 ) -> Result<(), String> {
@@ -88,6 +89,9 @@ pub fn record(
             c.format, m.format, z.format
         ));
     }
+    let exposure = (!exposure.is_null()).then(|| texture(exposure)).transpose()?.map(|(_, _, image)| image);
+    let lights = steady::Lights::of(&color, exposure.as_ref());
+    let color = lights.as_ref().map_or(color, |lights| lights.steadied.clone());
     let inputs = [
         View::of(&color, VK_IMAGE_USAGE_SAMPLED_BIT)?,
         View::of(&motion, VK_IMAGE_USAGE_SAMPLED_BIT)?,
@@ -113,6 +117,9 @@ pub fn record(
     let target = View::of(&out, VK_IMAGE_USAGE_STORAGE_BIT)?;
     let provider = crate::upscaler::Provider::Xess as u32;
     list::record_foreign(list.cast::<crate::object::Object>() as This, *b"UPSC", provider, |cmd| {
+        if let Some(lights) = &lights {
+            lights.record(cmd)?;
+        }
         sync::hold(cmd, (color, motion, depth, destination));
         transition(
             ctx,

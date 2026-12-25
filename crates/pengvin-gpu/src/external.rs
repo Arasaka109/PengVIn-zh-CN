@@ -17,6 +17,7 @@ pub mod dlss;
 pub mod raw;
 pub mod replay;
 pub mod rr;
+mod steady;
 mod thin;
 pub mod water;
 pub mod xess;
@@ -225,6 +226,12 @@ fn own_image(width: u32, height: u32, format: u32, what: &str) -> Option<Arc<Nat
     if let Some(img) = own.iter().find(|i| i.desc.width == width && i.desc.height == height && i.desc.dxgi_format == format) {
         return Some(img.clone());
     }
+    let img = fresh_image(width, height, format, what)?;
+    own.push(img.clone());
+    Some(img)
+}
+
+fn fresh_image(width: u32, height: u32, format: u32, what: &str) -> Option<Arc<NativeImage>> {
     let desc = crate::resource::ResourceDesc {
         dimension: 3,
         alignment: 0,
@@ -241,7 +248,6 @@ fn own_image(width: u32, height: u32, format: u32, what: &str) -> Option<Arc<Nat
     let (img, _) = backend::get()?.create_native_image(&desc, None, false)?;
     sync::init_image(img.clone());
     tracing::info!(width, height, format, "upscaler: an image of our own, {what}");
-    own.push(img.clone());
     Some(img)
 }
 
@@ -330,9 +336,9 @@ pub fn upscale(
     };
     let (motion_source, motion) = input(motion, "motion vectors", &[(VK_R16G16_SFLOAT, FFX_R16G16_FLOAT)])?;
     let optional = |resource: *const c_void, name, formats: &[(u32, u32)]| {
-        (!resource.is_null()).then(|| input(resource, name, formats).map(|(_, image)| image)).transpose()
+        (!resource.is_null()).then(|| input(resource, name, formats)).transpose()
     };
-    let exposure = optional(
+    let (exposure_source, exposure) = optional(
         exposure,
         "exposure",
         &[
@@ -344,10 +350,11 @@ pub fn upscale(
             (VK_R16G16_SFLOAT, FFX_R16G16_FLOAT),
             (VK_R16G16B16A16_SFLOAT, FFX_R16G16B16A16_FLOAT),
         ],
-    )?;
+    )?
+    .unzip();
     let mask = [(VK_R8_UNORM, FFX_R8_UNORM)];
-    let reactive = optional(reactive, "reactive mask", &mask)?;
-    let transparency = optional(transparency, "transparency and composition mask", &mask)?;
+    let reactive = optional(reactive, "reactive mask", &mask)?.map(|(_, image)| image);
+    let transparency = optional(transparency, "transparency and composition mask", &mask)?.map(|(_, image)| image);
     let (out_va, out_img, destination) = texture(output).map_err(|e| format!("output: {e}"))?;
     let direct_ok = out_img.format == VK_E5B9G9R9_UFLOAT
         && provider == crate::upscaler::Provider::Fsr4
@@ -369,7 +376,16 @@ pub fn upscale(
         }
     };
     let output = image(&written, ffx, FFX_USAGE_UAV);
+    let lights = steady::Lights::of(&color_source, exposure_source.as_ref());
     list::record_foreign(list.cast::<crate::object::Object>() as This, *b"UPSC", provider as u32, |cmd| {
+        let (color_source, color) = match lights {
+            Some(lights) => {
+                lights.record(cmd)?;
+                let color = image(&handle(&lights.steadied), FFX_R16G16B16A16_FLOAT, 0);
+                (lights.steadied, color)
+            }
+            None => (color_source, color),
+        };
         let args = Upscale {
             cmd,
             color,

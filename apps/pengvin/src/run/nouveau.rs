@@ -283,6 +283,9 @@ fn slot_name(name: &str) -> bool {
 /// and always starts the desktop again. When the cards do not reach the new driver, each goes back to the one it had.
 /// A card that NVIDIA's driver refuses, such as one too old for it, goes back to Nouveau.
 ///
+/// Other programs can load NVIDIA's driver at any moment. Such a load can block the unloading of that driver or make
+/// loading it fail, so on the way back to it Nouveau is unloaded first, and going back is tried a few times.
+///
 /// A switch to Nouveau then waits: a login after the login screen showed keeps it, as does `pengvin driver keep`.
 /// Without either within `KEEP_SECONDS`, as when the screen stays dark or the session started by itself, or when
 /// `pengvin driver nvidia` asks, it goes back the same way. A switch to NVIDIA's driver, which every restart loads
@@ -326,7 +329,32 @@ settle() {{ for m in nvidia_drm nouveau; do for _ in $(seq 25); do [ "$(cat "$ro
 nodes() {{ for s in $(slots); do for n in "$root/sys/bus/pci/devices/$s/drm/"card* "$root/sys/bus/pci/devices/$s/drm/"renderD*; do [ -e "$n" ] && echo "/dev/dri/$(basename "$n")"; done; done; }}
 uses() {{ for fd in "$1"/fd/*; do t=$(readlink "$fd" 2>/dev/null) || continue; case $t in /dev/nvidia*) return 0 ;; esac; for x in $2; do [ "$t" = "$x" ] && return 0; done; done; return 1; }}
 holders() {{ n=$(nodes); for p in "$root"/proc/[0-9]*; do case $(cat "$p/comm" 2>/dev/null) in systemd|systemd-logind) continue ;; esac; [ "$(basename "$p")" = $$ ] || ! uses "$p" "$n" || basename "$p"; done; }}
+stopped_sys=""
+stop_owners() {{
+    for p in $1; do
+        cg=$(sed -n 's/^0:://p' "$root/proc/$p/cgroup" 2>/dev/null) || continue
+        case $cg in
+            /system.slice/*.service)
+                unit=${{cg##*/}}
+                case $unit in {UNIT}.service|display-manager.service|nvidia-persistenced.service|nvidia-powerd.service) continue ;; esac
+                case " $stopped_sys " in *" $unit "*) continue ;; esac
+                log "stopping service $unit"
+                systemctl stop "$unit" 2>/dev/null && stopped_sys="$stopped_sys $unit"
+                ;;
+            /user.slice/user-*.slice/user@*.service/*.service)
+                uid=${{cg#/user.slice/user-}}
+                uid=${{uid%%.slice/*}}
+                unit=${{cg##*/}}
+                log "stopping user $uid service $unit"
+                systemctl --machine="${{uid}}@.host" --user stop "$unit" 2>/dev/null
+                ;;
+        esac
+    done
+}}
 close() {{
+    pids=$(holders)
+    [ -n "$pids" ] || return 0
+    stop_owners "$pids"
     pids=$(holders)
     [ -n "$pids" ] || return 0
     log "closing what still uses the cards: $(for p in $pids; do cat "$root/proc/$p/comm" 2>/dev/null; done | tr '\n' ' ')"
@@ -346,11 +374,20 @@ reach() {{
     fi
     case $1 in nvidia) bound && any_on nvidia ;; *) on nouveau ;; esac
 }}
+returned() {{
+    for c in $cards; do case $c in *=none) ;; *) [ "$(driver "${{c%=*}}")" = "${{c#*=}}" ] || return 1 ;; esac; done
+    ! any_on nvidia || {{ loaded nvidia_drm && loaded nvidia_uvm; }}
+}}
 restore() {{
     claim ""
-    drop || log "a driver did not unload: $(holders | tr '\n' ' ')"
-    for d in nvidia nouveau; do had | grep -qx "$d" && load "$d"; done
-    wait_bound
+    for n in 1 2 3 4 5; do
+        if had | grep -qx nvidia && loaded nouveau; then rmmod nouveau; fi
+        drop || [ $n != 5 ] || log "a driver did not unload: $(holders | tr '\n' ' ')"
+        for d in nvidia nouveau; do had | grep -qx "$d" && load "$d"; done
+        [ $n != 1 ] || wait_bound
+        returned && break
+        sleep 0.4
+    done
     [ -n "$reason" ] && any_on nvidia && echo "$reason" > "$undone"
     log "the NVIDIA cards run: $(now)"
 }}
@@ -385,6 +422,7 @@ show() {{
 }}
 services="nvidia-persistenced nvidia-powerd"
 around() {{
+    stopped_sys=""
     for unit in $services; do systemctl stop "$unit" 2>/dev/null; done
     [ {dm} = 0 ] || systemctl stop display-manager
     close
@@ -395,6 +433,7 @@ around() {{
     consoles 1
     if any_on nvidia; then show; else hide; fi
     if any_on nvidia; then for unit in $services; do systemctl is-enabled -q "$unit" 2>/dev/null && systemctl start "$unit"; done; fi
+    for unit in $stopped_sys; do systemctl start "$unit" 2>/dev/null; done
     [ {dm} = 0 ] || systemctl start display-manager
     return $result
 }}

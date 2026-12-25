@@ -358,6 +358,7 @@ fn dispatch(
     xess::record(
         d.list.cast_const(),
         [resource(0), resource(2), resource(1), resource(6)],
+        resource(3),
         |cmd, [color, motion, depth], output| {
             if [color, motion, depth]
                 .iter()

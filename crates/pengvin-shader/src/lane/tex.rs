@@ -159,9 +159,9 @@ impl Lane<'_> {
             let Some(face) = self.f.constant(at[2]).map(f32::from_bits).filter(|k| k.fract() == 0.0 && (0.0..6.0).contains(k)) else {
                 let mut face = self.bare_float(at[2]);
                 while matches!(self.f.op(face), Op::Select) {
-                    face = self.f.args(face)[1];
+                    face = self.bare_float(self.f.args(face)[1]);
                 }
-                if !matches!(self.f.op(face), Op::Const(_) | Op::UToF | Op::Round | Op::Floor) {
+                if !matches!(self.f.op(face), Op::Const(_) | Op::UToF | Op::Round | Op::Floor | Op::CubeFace) {
                     return Err(Refused(format!("a cube face chosen by hand ({:?})", self.f.op(face))));
                 }
                 let face = self.f.cast(at[2], Ty::F32);
