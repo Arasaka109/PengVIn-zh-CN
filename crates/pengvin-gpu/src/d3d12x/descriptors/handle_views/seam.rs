@@ -74,6 +74,7 @@ pub(super) struct Entry {
     generation: u64,
     shown: Option<(u32, Arc<HostTexture>)>,
     order: u64,
+    extent: [u32; 3],
     views: Vec<(ImageViewKey, PreparedView)>,
     waiting: Option<Instant>,
     since: u64,
@@ -201,6 +202,7 @@ impl HandleViews {
             generation: self.next_gen.fetch_add(1, Relaxed) + 1,
             shown: None,
             order: 0,
+            extent: [0; 3],
             views: Vec::new(),
             waiting: None,
             since,
@@ -254,12 +256,12 @@ impl HandleViews {
                 self.count(RELEASED_UNSHOWN, 1);
             }
             let mut change = self.change(handle, entry.since);
-            let generation = entry.generation;
+            let (generation, extent) = (entry.generation, entry.extent);
             let mut repointed = 0;
             entry.since = sync::now();
             entry.views.retain_mut(|(key, view)| {
                 let old = *view;
-                let made = next.and_then(|(first, texture, _)| self.make(texture, first, key));
+                let made = next.and_then(|(first, texture, _)| self.make(texture, first, key, extent));
                 match &*self.card {
                     Card::Indexed(_, slots) => match made {
                         Some(new) => repointed += slots.repoint(old.view, new.view),
@@ -418,10 +420,12 @@ impl HandleViews {
         if let Some(&(_, made)) = entry.views.iter().find(|(key, _)| *key == view.key) {
             return Some(made);
         }
+        entry.extent = view.extent();
         let made = match &entry.shown {
-            Some((first, texture)) => self.make(texture, *first, &view.key)?,
+            Some((first, texture)) => self.make(texture, *first, &view.key, entry.extent)?,
             None => {
-                let Some(made) = self.card.placeholder(&view.key) else {
+                let made = self.card.placeholder(&view.key);
+                let Some(made) = made.and_then(|made| self.card.slotted(made, &view.key, entry.extent)) else {
                     self.count(UNMADE, 1);
                     return None;
                 };
@@ -450,12 +454,15 @@ impl HandleViews {
         texture.make_ready(&keys, |image, key| self.card.prepare(image, key));
     }
 
-    fn make(&self, texture: &HostTexture, first: u32, key: &ImageViewKey) -> Option<PreparedView> {
+    fn make(&self, texture: &HostTexture, first: u32, key: &ImageViewKey, extent: [u32; 3]) -> Option<PreparedView> {
         let (host, clamped) = host_key(key, first, texture.desc().mip_levels);
         if clamped {
             self.count(CLAMPED, 1);
         }
-        let made = texture.take_ready(&host).or_else(|| self.card.prepare(texture.image()?, &host));
+        let made = texture
+            .take_ready(&host)
+            .or_else(|| self.card.prepare(texture.image()?, &host))
+            .and_then(|made| self.card.slotted(made, key, extent));
         self.count(if made.is_some() { MADE } else { UNMADE }, 1);
         made
     }

@@ -169,6 +169,7 @@ pub(super) extern "win64" fn residency_update(job: u64) -> u64 {
 
 fn update(t: &At, job: usize) -> Done<u64> {
     super::lod_scale::apply(t);
+    super::imposters::apply(t);
     let mut counter: i32 = 0;
     // SAFETY: the title's job, its ring and entries, its lists; under the title's lock.
     unsafe {
@@ -604,7 +605,12 @@ fn swap_levels(t: &At, texinfo: usize, entry: Entry) {
     let (cur, w) = (entry.cur(), entry.wanted());
     let class = t.class(texinfo);
     let n = class.n();
-    if cur != 0 && (n >= cur || n >= w) {
+    let moves = cur != 0 && (n >= cur || n >= w);
+    let next = if moves { entry.memory() } else { memory(texture) };
+    if streamed::is_handle(next) {
+        t.layer.make_now(next);
+    }
+    if moves {
         let old = memory(texture);
         let pitch = if n >= cur {
             // 0x43C4C78

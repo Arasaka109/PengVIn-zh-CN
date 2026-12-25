@@ -463,14 +463,14 @@ fn offer(
     if !settings.collect.is_empty() {
         facts.push(fact(en("Shares"), collectors(&data)));
     }
-    if let Some(plan) = &settings.radv {
+    if let Some(plan) = &settings.mesa {
         let count = plan
             .patches
             .iter()
             .collect::<std::collections::HashSet<_>>()
             .len();
         facts.push(fact(
-            "RADV",
+            plan.driver.name(),
             if count == 1 {
                 en("One experimental driver").to_owned()
             } else {

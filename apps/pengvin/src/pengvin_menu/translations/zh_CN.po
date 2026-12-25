@@ -484,3 +484,24 @@ msgstr "是"
 
 msgid "Late-Frame Catch-Up"
 msgstr "迟到帧追赶"
+
+msgid "Fog Smoothing"
+msgstr "雾气平滑"
+
+msgid "Lower is faster and stays close to the full model. Applies on the next launch."
+msgstr "越低越快，效果接近完整模型。下次启动生效。"
+
+msgid "Requires an optimized model."
+msgstr "需要优化模型。"
+
+msgid "Requires Built-in TAAU."
+msgstr "需要先选择内置 TAAU。"
+
+msgid "Steam Controller HD Haptics"
+msgstr "Steam 手柄 HD 触觉反馈"
+
+msgid "Update DLSSNR-AMD in Graphics Components and restart."
+msgstr "请在「图形组件」中更新 DLSSNR-AMD 并重启。"
+
+msgid "Water Filter"
+msgstr "水面过滤"

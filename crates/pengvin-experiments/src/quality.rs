@@ -219,7 +219,7 @@ impl Execution {
             || m.settings.cpu != base.settings.cpu
             || m.settings.title != base.settings.title
             || m.settings.route != base.settings.route
-            || (s.radv.is_none() && m.settings.driver != base.settings.driver)
+            || (s.mesa.is_none() && m.settings.driver != base.settings.driver)
         {
             return Some("The device, driver or route changed between passes".into());
         }

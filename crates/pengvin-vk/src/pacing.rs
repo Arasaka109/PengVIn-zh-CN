@@ -24,6 +24,7 @@
 //!
 //! Times are CLOCK_MONOTONIC nanoseconds; frame statistics carry the title's QueryPerformanceCounter.
 
+pub mod early;
 pub(crate) mod schedule;
 
 use std::collections::VecDeque;
@@ -370,7 +371,7 @@ impl Policy {
         self.menu_open.store(open, Ordering::Release);
         let interval_ns = st.interval();
         drop(st);
-        let generated = crate::vk::framegen::generated() + crate::vk::dlssg::generated_frames();
+        let generated = crate::generated_frames();
         tracing::info!(open, interval_ns, frame = crate::frame::current(), generated, "menu frame pacing");
     }
 
@@ -743,6 +744,7 @@ impl Policy {
             FrameStart::AntiLag => 3,
             FrameStart::GpuTimed => 4,
             FrameStart::GpuWait => 5,
+            FrameStart::Reflex => 6,
         };
         self.live_start.store(row, std::sync::atomic::Ordering::Relaxed);
     }
@@ -754,6 +756,7 @@ impl Policy {
             3 => FrameStart::AntiLag,
             4 => FrameStart::GpuTimed,
             5 => FrameStart::GpuWait,
+            6 => FrameStart::Reflex,
             _ => crate::settings::settings().frame_start,
         }
     }
@@ -768,22 +771,27 @@ impl Policy {
     }
 }
 
-/// What holds the title's frame beginnings for the choice `start`: Anti-Lag 2 only on a card that offers it
-/// (`anti_lag`), present-timed in its place otherwise. Anti-Lag 2 also steps aside while more than one frame may be on
+/// What holds the title's frame beginnings for the choice `start`: Anti-Lag 2 and Reflex only on a card that offers
+/// them (`offered`), present-timed in its place otherwise. Anti-Lag 2 also steps aside while more than one frame may be on
 /// the card (`display.frame_latency`): its delay holds a frame so that one is on the card, the very bubble the deeper
 /// flip wait removes, and present-timed pacing counts the frames begun and not yet presented itself
 /// ([`Policy::pace_sim_origin`]).
-fn runs(start: FrameStart, anti_lag: bool, frames_on_card: u32) -> FrameStart {
+fn runs(start: FrameStart, offered: bool, frames_on_card: u32) -> FrameStart {
     match start {
-        FrameStart::AntiLag if !anti_lag => FrameStart::PresentTimed,
-        FrameStart::AntiLag | FrameStart::GpuTimed | FrameStart::GpuWait if frames_on_card > 1 => FrameStart::PresentTimed,
+        FrameStart::AntiLag | FrameStart::Reflex if !offered => FrameStart::PresentTimed,
+        FrameStart::AntiLag | FrameStart::Reflex | FrameStart::GpuTimed | FrameStart::GpuWait if frames_on_card > 1 => FrameStart::PresentTimed,
         start => start,
     }
 }
 
 /// What holds the title's frame beginnings now.
 pub(crate) fn frame_start_running() -> FrameStart {
-    runs(policy().frame_start(), crate::vk::anti_lag::offered(), policy().frames_on_card())
+    let start = policy().frame_start();
+    let offered = match start {
+        FrameStart::Reflex => crate::vk::reflex::offered(),
+        _ => crate::vk::anti_lag::offered(),
+    };
+    runs(start, offered, policy().frames_on_card())
 }
 
 // The title marks simulation on the thread that starts the frame, between
@@ -797,13 +805,6 @@ pub fn simulation_frame() -> Option<u64> {
     (frame != u64::MAX).then_some(frame)
 }
 
-static RECORDING: AtomicU64 = AtomicU64::new(u64::MAX);
-
-/// The monotonic title frame currently recording commands, updated only at `RECORDING_START`.
-pub fn recording_frame() -> Option<u64> {
-    let frame = RECORDING.load(Ordering::Acquire);
-    (frame != u64::MAX).then_some(frame)
-}
 
 static DRAWING_SINCE: AtomicU64 = AtomicU64::new(0);
 static DREW_FROM: AtomicU64 = AtomicU64::new(0);
@@ -849,8 +850,7 @@ pub fn render_room(spent: std::time::Duration) -> Option<std::time::Duration> {
 }
 
 /// The title's `gfxFrameTrace_Mark(frame, phase, value)`, which its frame-start hook calls before the title's own: at
-/// its pace wait (phase 0xb), the frame's beginning is held as `display.frame_start` says. A choice for NVIDIA Reflex
-/// (`VK_NV_low_latency2`'s sleep) would go in here, as Hufflez's does.
+/// its pace wait (phase 0xb), the frame's beginning is held as `display.frame_start` says.
 pub fn frame_trace_mark(frame: u64, phase: u8) -> bool {
     const SIMULATION_START: u8 = 1;
     const SIMULATION_END: u8 = 2;
@@ -861,11 +861,11 @@ pub fn frame_trace_mark(frame: u64, phase: u8) -> bool {
         SIMULATION_START => SIMULATION.store(frame, Ordering::Relaxed),
         SIMULATION_END => {
             SIMULATION.store(u64::MAX, Ordering::Relaxed);
+            crate::vk::reflex::simulated();
             crate::frame_cost::simulation_ended();
         }
         PACE_WAIT => SIMULATION.store(u64::MAX, Ordering::Relaxed),
         RECORDING_START => {
-            RECORDING.store(frame, Ordering::Release);
             drawing_began(crate::frame::monotonic_ns());
             crate::frame_cost::recording_began();
         }
@@ -883,7 +883,7 @@ pub fn frame_trace_mark(frame: u64, phase: u8) -> bool {
     if start.is_some() { crate::light::simulation(); }
     let _held = crate::frame_cost::wait();
     match frame_start_running() {
-        mode @ (FrameStart::AntiLag | FrameStart::GpuTimed | FrameStart::GpuWait) => {
+        mode @ (FrameStart::AntiLag | FrameStart::Reflex | FrameStart::GpuTimed | FrameStart::GpuWait) => {
             policy().gpu_input(frame, mode);
             crate::light::Counter::AntiLag.since(start);
         }

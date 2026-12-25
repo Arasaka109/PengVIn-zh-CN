@@ -1,4 +1,5 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::time::Duration;
 
 use pengvin_linux::clock::{self, Deadline};
 use pengvin_linux::{futex, wait};
@@ -6,11 +7,15 @@ use pengvin_probe::Mutex;
 use smallvec::SmallVec;
 
 use super::{Order, Pending};
+use crate::vk::sent::idle;
+
+pengvin_core::switch!(PRESENT_BESIDE = "dev.gpu.present_beside", NvidiaAndNvk, Live, "Lets the title begin its next frame while the last one is being shown.");
 
 const IDLE_TICKS: u32 = 200_000;
 const SHORT_TICKS: u32 = 20_000;
 const LONG_TICKS: u32 = 136_000;
-const LOOK_EVERY: std::time::Duration = std::time::Duration::from_micros(200);
+pub(super) const LOOK_AGAIN: Duration = Duration::from_micros(100);
+const LOOK_EVERY: Duration = Duration::from_micros(200);
 
 struct Given {
     key: usize,
@@ -22,15 +27,18 @@ static INBOX: Mutex<Vec<Given>> = Mutex::new(Vec::new());
 static WAITING: AtomicU32 = AtomicU32::new(0);
 static CALLS: AtomicU32 = AtomicU32::new(0);
 static PARKED: AtomicBool = AtomicBool::new(false);
+static HOLDING: AtomicBool = AtomicBool::new(false);
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static ASKED: AtomicU32 = AtomicU32::new(0);
 static DONE: AtomicU32 = AtomicU32::new(0);
 static PRESENTING_NS: AtomicU64 = AtomicU64::new(0);
+static MOVED_ON: AtomicU32 = AtomicU32::new(0);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Linger {
     Next,
     Whole,
+    More,
     Deep,
 }
 
@@ -51,10 +59,23 @@ pub(super) fn on() -> bool {
 
 pub(super) fn call() -> u32 {
     let called = CALLS.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
-    if PARKED.swap(false, Ordering::SeqCst) {
+    // Only the send thread clears `PARKED`: a caller held up between counting and checking can
+    // arrive after the sender served that count and marked itself parked, before `futex::wait`.
+    // Clearing `PARKED` here would hide the sleeping sender from later calls.
+    if PARKED.load(Ordering::SeqCst) {
         futex::wake(&CALLS, 1);
     }
     called
+}
+
+/// Sleeps while `CALLS` stays at `seen`, until woken or `deadline`. Only the send thread writes
+/// `PARKED`.
+fn sleep(seen: u32, deadline: Deadline) {
+    PARKED.store(true, Ordering::SeqCst);
+    if CALLS.load(Ordering::SeqCst) == seen {
+        futex::wait(&CALLS, seen, deadline);
+    }
+    PARKED.store(false, Ordering::SeqCst);
 }
 
 pub(super) fn rouse() {
@@ -73,13 +94,47 @@ pub(super) fn hand(key: usize, lane: usize, pending: SmallVec<[Pending; 1]>) -> 
 }
 
 pub(super) fn presenting() {
-    PRESENTING_NS.store(crate::frame::monotonic_ns(), Ordering::Release);
+    PRESENTING_NS.store(crate::frame::monotonic_ns(), Ordering::SeqCst);
+    move_on();
+}
+
+fn move_on() {
+    MOVED_ON.fetch_add(1, Ordering::SeqCst);
+    if ASKED.load(Ordering::SeqCst) != 0 {
+        futex::wake(&MOVED_ON, i32::MAX as u32);
+    }
+}
+
+pub(super) fn hand_and_present(key: usize, lane: usize, pending: SmallVec<[Pending; 1]>) -> u64 {
+    if !PRESENT_BESIDE.on() {
+        return hand_and_wait(key, lane, pending);
+    }
+    let asked_ns = crate::frame::monotonic_ns();
+    ASKED.fetch_add(1, Ordering::SeqCst);
+    let called = hand(key, lane, pending);
+    if HOLDING.swap(false, Ordering::SeqCst) {
+        futex::wake(&CALLS, 1);
+    }
+    loop {
+        let seen = MOVED_ON.load(Ordering::SeqCst);
+        if PRESENTING_NS.load(Ordering::SeqCst) >= asked_ns || DONE.load(Ordering::SeqCst).wrapping_sub(called) as i32 >= 0 {
+            break;
+        }
+        if !wait::watch(&MOVED_ON, seen, IDLE_TICKS) {
+            futex::wait(&MOVED_ON, seen, Deadline::Never);
+        }
+    }
+    ASKED.fetch_sub(1, Ordering::SeqCst);
+    crate::frame::monotonic_ns() - asked_ns
 }
 
 pub(super) fn hand_and_wait(key: usize, lane: usize, pending: SmallVec<[Pending; 1]>) -> u64 {
     let asked_ns = crate::frame::monotonic_ns();
     ASKED.fetch_add(1, Ordering::SeqCst);
     let called = hand(key, lane, pending);
+    if HOLDING.swap(false, Ordering::SeqCst) {
+        futex::wake(&CALLS, 1);
+    }
     loop {
         let done = DONE.load(Ordering::SeqCst);
         if done.wrapping_sub(called) as i32 >= 0 {
@@ -109,6 +164,12 @@ pub(super) fn take(order: &mut Order) {
     }
 }
 
+pub(super) fn unread(wanted: impl Fn(&Pending) -> bool) -> Option<(usize, bool)> {
+    let inbox = INBOX.try_lock().ok()?;
+    let held = inbox.iter().any(|given| given.pending.iter().any(&wanted));
+    Some((inbox.len(), held))
+}
+
 fn ticks() -> u64 {
     unsafe { std::arch::x86_64::_rdtsc() }
 }
@@ -123,35 +184,49 @@ fn doze() {
     if given() || wait::watch(&CALLS, seen, SHORT_TICKS) {
         return;
     }
-    PARKED.store(true, Ordering::SeqCst);
-    if CALLS.load(Ordering::SeqCst) == seen {
-        futex::wait(&CALLS, seen, Deadline::Monotonic(clock::monotonic() + LOOK_EVERY));
-    }
-    PARKED.store(false, Ordering::SeqCst);
+    sleep(seen, Deadline::Monotonic(clock::monotonic() + LOOK_EVERY));
 }
 
-pub(super) fn linger(until: Linger) {
+fn hold() -> u64 {
+    let began = crate::frame::monotonic_ns();
+    let seen = CALLS.load(Ordering::SeqCst);
+    HOLDING.store(true, Ordering::SeqCst);
+    if !asked() {
+        futex::wait(&CALLS, seen, Deadline::Monotonic(Duration::from_nanos(began) + LOOK_AGAIN));
+    }
+    HOLDING.store(false, Ordering::SeqCst);
+    if asked() {
+        return u64::MAX;
+    }
+    crate::frame::monotonic_ns().saturating_sub(began).max(1)
+}
+
+pub(super) fn linger(until: Linger) -> u64 {
+    let _waiting = idle::doing(idle::What::Linger);
+    if until == Linger::More {
+        return hold();
+    }
     if until == Linger::Deep {
         doze();
-        return;
+        return 0;
     }
     let ticks_left = |end: u64| u32::try_from(end.saturating_sub(ticks())).unwrap_or(0);
     let end = ticks()
         + u64::from(match until {
             Linger::Next => SHORT_TICKS,
-            Linger::Whole | Linger::Deep => LONG_TICKS,
+            Linger::Whole | Linger::More | Linger::Deep => LONG_TICKS,
         });
     loop {
         let seen = CALLS.load(Ordering::SeqCst);
         if ASKED.load(Ordering::SeqCst) != 0 {
-            return;
+            return 0;
         }
         if until == Linger::Next && WAITING.load(Ordering::Acquire) != 0 {
-            return;
+            return 0;
         }
         let left = ticks_left(end);
         if left == 0 || !wait::watch(&CALLS, seen, left) {
-            return;
+            return 0;
         }
     }
 }
@@ -167,15 +242,12 @@ fn run() {
             if ASKED.load(Ordering::SeqCst) != 0 {
                 futex::wake(&DONE, i32::MAX as u32);
             }
+            move_on();
             continue;
         }
         if wait::watch(&CALLS, seen, IDLE_TICKS) {
             continue;
         }
-        PARKED.store(true, Ordering::SeqCst);
-        if CALLS.load(Ordering::SeqCst) == seen {
-            futex::wait(&CALLS, seen, Deadline::Never);
-        }
-        PARKED.store(false, Ordering::SeqCst);
+        sleep(seen, Deadline::Never);
     }
 }

@@ -17,6 +17,7 @@ use crate::run::channel::Message;
 use crate::run::child::{self, Exit, Ran, Stop, Supervision};
 use crate::run::failure::{At, Failure};
 use crate::run::precompile::{self, Passed};
+use crate::run::recording::{self, Recording, Sampling};
 use crate::run::report::{Event as Lifecycle, Phase as LifecyclePhase, Reporter, Stage as LifecycleStage};
 use crate::run::session::{
     ResultsPresentation, RouteSelection, Session, Setup, export_directory, valid_run_id,
@@ -26,6 +27,8 @@ use crate::settings::{Flag, Precompile, Settings, SettingsLayer};
 const DEFAULT_STARTUP: u32 = 180;
 
 use pengvin_core::measurement::{self, Task};
+#[cfg(feature = "launcher")]
+use pengvin_core::mesa::Driver as Mesa;
 
 #[cfg(feature = "launcher")]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -61,7 +64,7 @@ pub(crate) struct Cli {
     export: Option<PathBuf>,
     /// Keep frame generation enabled during the benchmark (diagnostic run; records both base and shown/paced FPS).
     #[arg(long)]
-    pub(super) allow_fg: bool,
+    pub(crate) allow_fg: bool,
     /// Capture real FG inputs (color, depth, motion vectors, camera) to a `.pvfg` file during the measured segment for deterministic `fg-replay`.
     #[arg(long, value_name = "FILE")]
     capture_fg: Option<PathBuf>,
@@ -92,6 +95,10 @@ pub(crate) struct Cli {
     /// Maximum seconds for each attempt after the title starts, including warmup and cooldown.
     #[arg(long, default_value_t = 900, value_parser = clap::value_parser!(u32).range(1..))]
     timeout: u32,
+    #[arg(long, help = "Record the lap: frame rate from clean stretches, where the time goes, and what each piece costs. Read it with profiling lap.")]
+    profiling: bool,
+    #[arg(long, value_name = "NAME,...", value_delimiter = ',', requires = "profiling", help = "The pieces that take turns, by name or first word. All of them when left out; none leaves them on.")]
+    pieces: Option<Vec<String>>,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -112,6 +119,8 @@ enum Command {
     },
     /// Run a deterministic matrix of upscalers, qualities, and frame generation modes.
     Matrix(super::matrix::MatrixArgs),
+    #[command(about = "Measure this card on its own: find what stops it, time every option and pass, and save one file to share.")]
+    Round(super::round::command::Args),
 }
 
 static INSTRUMENTS: std::sync::OnceLock<(bool, measurement::Instruments)> =
@@ -120,6 +129,19 @@ static INSTRUMENTS: std::sync::OnceLock<(bool, measurement::Instruments)> =
 pub(crate) fn instruments(step: bool) -> Option<measurement::Instruments> {
     let (prepare, selected) = INSTRUMENTS.get()?;
     (step == *prepare).then(|| selected.clone())
+}
+
+pub(crate) fn switches() -> Result<Vec<Flag>, Failure> {
+    let Some((step, inputs)) = INSTRUMENTS.get() else { return Ok(Vec::new()) };
+    let asked = inputs.parameters.iter().filter(|(name, _)| name.starts_with(pengvin_core::switch::PREFIX));
+    let mut sets: Vec<String> = asked.map(|(name, on)| format!("{name}={}", *on != 0)).collect();
+    if inputs.parameters.get("switches.safe").is_some_and(|on| *on != 0) {
+        sets.extend(super::round::launcher::safest(false));
+    }
+    if *step {
+        sets.extend(super::round::command::first_set(inputs));
+    }
+    sets.iter().map(|set| Flag::set(set)).collect()
 }
 
 pub(crate) fn configuration(settings: &Settings, decided: &crate::settings::Decided) {
@@ -147,7 +169,10 @@ pub(crate) fn measure(path: PathBuf) -> anyhow::Result<ExitCode> {
         })?
     );
     if let Some(inputs) = request.instruments {
-        let step = matches!(request.task, Task::Prepare | Task::Probe { .. });
+        let step = matches!(request.task, Task::Prepare | Task::Identify | Task::Probe { .. });
+        if super::round::command::wanted(&inputs) {
+            crate::settings::accept_other_versions();
+        }
         let _ = INSTRUMENTS.set((step, inputs));
     }
     let precompile = if INSTRUMENTS.get().is_some_and(|(_, i)| i.precompile_off) {
@@ -157,7 +182,11 @@ pub(crate) fn measure(path: PathBuf) -> anyhow::Result<ExitCode> {
     } else {
         Precompile::All
     };
+    let round = instruments(false).filter(super::round::command::wanted);
     match request.task {
+        Task::Gameplay { route: measurement::Route::Tour, .. } if round.is_some() => {
+            super::round::command::measure(&round.expect("checked"), precompile)
+        }
         Task::Gameplay {
             route,
             diagnostics,
@@ -213,6 +242,7 @@ pub(crate) fn run_with(cli: Cli, reporter: &Reporter) -> anyhow::Result<ExitCode
             super::matrix::run(args)?;
             return Ok(ExitCode::SUCCESS);
         }
+        Some(Command::Round(args)) => return super::round::command::run(args),
         None => launch(&cli, reporter, None),
     };
     Ok(result.unwrap_or_else(|failure| run::refused(reporter, &[failure])))
@@ -235,6 +265,9 @@ pub(super) fn launch(
     reporter: &Reporter,
     trial: Option<&super::tuning::Trial>,
 ) -> Result<ExitCode, Failure> {
+    if cli.profiling {
+        recording::probed()?;
+    }
     let manual = cli.route.as_ref().map(pengvin_core::paths::Place::new);
     let route = manual.as_deref().map_or(RouteSelection::BuiltIn, RouteSelection::Manual);
     let mut asked = cli.config.asked(None, cli.precompile)?;
@@ -369,6 +402,11 @@ pub(super) fn launch(
     for note in &session.plan.notes {
         reporter.note(note.message());
     }
+    if cli.profiling {
+        for note in recording::notes(&session.plan, Sampling::InTurns) {
+            reporter.note(&note);
+        }
+    }
     let unit = format!("pengvin-shaders-{}", std::process::id());
     let reused = preparing && precompile::ready(&steps, wanted);
     let passed = if measuring || reused {
@@ -390,7 +428,7 @@ pub(super) fn launch(
         });
         return Ok(if done { ExitCode::SUCCESS } else { ExitCode::FAILURE });
     }
-    let mut host = session.arm(session_id, route, cli.export.as_deref(), reporter)?;
+    let mut host = session.arm(session_id.clone(), route, cli.export.as_deref(), reporter)?;
     if let Some(trial) = trial {
         host.isolate(trial.dir.path());
     }
@@ -402,7 +440,16 @@ pub(super) fn launch(
     });
     let (ran, before_title) = match passed {
         Ok(Passed::Done) => {
-            let mut title = run::title_spec(&session.plan, &session.resolved, &[], None);
+            let recording = Recording::start(
+                &session.plan,
+                &logs.join(format!("{session_id}.pvprof")),
+                &session_id,
+                session.resolved.profile.as_deref(),
+                cli.profiling.then_some(Sampling::InTurns),
+                reporter,
+            );
+            let mut title = run::title_spec(&session.plan, &session.resolved, &[], recording.probes());
+            title.handoff.lap = cli.profiling.then(|| pengvin_core::cuts::lap::Lap { pieces: cli.pieces.clone() });
             let _saves = ((manual.is_none() || trial.is_some()) && cli.task.is_none())
                 .then(|| run::benchmark_profile(&session.plan, &mut title.handoff))
                 .transpose()?;
@@ -435,6 +482,7 @@ pub(super) fn launch(
                 reporter,
                 Some(&log),
                 Supervision {
+                    spawned: &|pid| recording.watch(pid),
                     heard: &|message, lost| {
                         if diagnostics && let Message::Performance { batch } = message {
                             run::emit(measurement::Event::Samples { batch });
@@ -448,6 +496,14 @@ pub(super) fn launch(
                     stop: &stop,
                 },
             );
+            let ended = ran.as_ref().ok().and_then(Option::as_ref);
+            let code = ended.map_or(1, |ran| ran.exit.code());
+            let outcome = match ended {
+                Some(ran) if ran.said.iter().any(|message| matches!(message, Message::DeviceLost { .. })) => run::Outcome::DeviceLost,
+                Some(_) if code == 0 => run::Outcome::Exited,
+                _ => run::Outcome::Failed,
+            };
+            recording.finish(code, outcome, reporter);
             (ran, None)
         }
         Ok(Passed::Interrupted) => (Ok(None), Some(Status::Cancelled)),
@@ -826,10 +882,12 @@ fn experiment_profile(config: Option<&Path>, profile: Option<&str>, card: Option
         game.is_dir() && settings.paths.deps.is_absolute(),
         "The title is not installed."
     );
+    let mesa = driver.mesa(settings);
     Ok(pengvin_experiments::Profile {
         install_profile: pengvin_hle::modules::install_experiment_profile,
         gpu,
-        mesa: driver.mesa(settings),
+        mesa,
+        builds_mesa: mesa != Some(Mesa::Nvk) || builds_nvk(driver.selected_gpu(settings, &cards)),
         game: game.to_path_buf(),
         shader_cache: settings.paths.cache.to_path_buf(),
         deps: settings.paths.deps.to_path_buf(),
@@ -839,6 +897,12 @@ fn experiment_profile(config: Option<&Path>, profile: Option<&str>, card: Option
         config,
         check_graphics: crate::settings::Settings::check_graphics,
     })
+}
+#[cfg(feature = "launcher")]
+/// Whether NVK built here can run the title as an experiment needs it: with the patched Nouveau module.
+fn builds_nvk(gpu: Option<&run::driver::Gpu>) -> bool {
+    gpu.is_some_and(|gpu| matches!(run::nouveau::of(gpu), run::nouveau::Module::Patched | run::nouveau::Module::Older))
+        && crate::setup::mesa::missing(Mesa::Nvk).is_none()
 }
 #[cfg(feature = "launcher")]
 fn experiment_blocker(settings: &Settings) -> Option<&'static str> {

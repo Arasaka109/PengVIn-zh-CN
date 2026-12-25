@@ -766,10 +766,10 @@ mod tests {
             prepare: 8, add: 16, remove: 24, mark: 32, paint: 40, open: 48, close: 56, state: 64,
             tiles: 72,
         );
-        layout!(phone::PhoneApp, pengvin_phone_app_t, 120,
+        layout!(phone::PhoneApp, pengvin_phone_app_t, 128,
             size: 0, flags: 4, key: 8, name: 24, icon: 40, icon_width: 48, icon_height: 52,
             title_icon: 56, title_app: 64, reserved: 68, on_chosen: 72, on_opened: 80,
-            on_press: 88, on_wheel: 96, on_closed: 104, user: 112,
+            on_press: 88, on_wheel: 96, on_closed: 104, user: 112, on_rotated: 120,
         );
         layout!(phone::PhoneState, pengvin_phone_state_t, 24,
             size: 0, flags: 4, selected: 8, slot: 12, open: 16, reserved: 20,
@@ -798,13 +798,17 @@ mod tests {
             ("PENGVIN_PHONE_APP_LOCKED", phone::PhoneApp::LOCKED),
             ("PENGVIN_PHONE_APP_MARK", phone::PhoneApp::MARK),
             ("PENGVIN_PHONE_APP_OVERLAY", phone::PhoneApp::OVERLAY),
+            ("PENGVIN_PHONE_APP_LANDSCAPE", phone::PhoneApp::LANDSCAPE),
+            ("PENGVIN_PHONE_APP_ROTATES", phone::PhoneApp::ROTATES),
             ("PENGVIN_PHONE_STATE_HOME", phone::PhoneState::HOME),
             ("PENGVIN_PHONE_STATE_FREE", phone::PhoneState::FREE),
+            ("PENGVIN_PHONE_STATE_LANDSCAPE", phone::PhoneState::LANDSCAPE),
             ("PENGVIN_PHONE_TILE_MOD", phone::PhoneTile::MOD),
             ("PENGVIN_PHONE_TILE_FOLDER", phone::PhoneTile::FOLDER),
             ("PENGVIN_PHONE_TILE_LOCKED", phone::PhoneTile::LOCKED),
             ("PENGVIN_PHONE_TILE_MARK", phone::PhoneTile::MARK),
             ("PENGVIN_PHONE_TILE_SHOWN", phone::PhoneTile::SHOWN),
+            ("PENGVIN_PHONE_TILE_LANDSCAPE", phone::PhoneTile::LANDSCAPE),
         ] {
             check(name, value as usize);
         }

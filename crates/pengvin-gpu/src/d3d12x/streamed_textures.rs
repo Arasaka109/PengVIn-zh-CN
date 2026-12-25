@@ -735,6 +735,67 @@ impl<T, U, D: Default> Streamed<T, U, D> {
         done
     }
 
+    pub fn resting(&self, which: impl Fn(&T) -> bool) -> Vec<(u64, Arc<T>)> {
+        let mut out = Vec::new();
+        for shard in &self.handles.shards {
+            let slots = locked(&shard.lock);
+            out.extend(slots.slots.each().filter_map(|(handle, r)| {
+                let (_, texture) = r.shown.as_ref().filter(|_| r.changes.is_empty())?;
+                which(texture).then(|| (handle, texture.clone()))
+            }));
+        }
+        out
+    }
+
+    pub fn may_move(&self, handle: u64, from: &Arc<T>) -> bool {
+        self.with_shard(handle, |h| {
+            let Ok(r) = h.slots.get(handle) else {
+                return false;
+            };
+            let Some(first) = r.shown.as_ref().filter(|(_, t)| Arc::ptr_eq(t, from)).map(|(first, _)| *first) else {
+                return false;
+            };
+            r.changes.is_empty()
+                && first < r.range.levels
+                && r.range.slices != 0
+                && r.name(first).is_none_or(|name| self.with_kept(|store| store.alone(name, from)).unwrap_or(true))
+        })
+    }
+
+    pub fn moves(&self, handle: u64, from: &Arc<T>, into: &Arc<T>) -> bool {
+        self.with_shard(handle, |h| {
+            let Ok(r) = h.slots.get(handle) else {
+                return false;
+            };
+            let (levels, slices) = (r.range.levels, r.range.slices);
+            let Some(first) = r.shown.as_ref().filter(|(_, t)| Arc::ptr_eq(t, from)).map(|(first, _)| *first) else {
+                return false;
+            };
+            if !r.changes.is_empty() || first >= levels || slices == 0 {
+                return false;
+            }
+            let copy = Op::Copy { from: from.clone(), into: into.clone(), range: CopyRange { levels: first..levels, slices } };
+            let shows = Op::Shows { handle, first, texture: into.clone() };
+            let queue = || locked(&self.ops).extend([copy, shows]);
+            let queued = match r.name(first).filter(|_| self.kept.get().is_some()) {
+                Some(name) => self.with_kept(|store| store.moves(name, from, into, queue)).unwrap_or(false),
+                None => {
+                    queue();
+                    true
+                }
+            };
+            if queued && let Some((_, old)) = r.shown.replace((first, into.clone())) {
+                h.gone_textures.push(old);
+            }
+            queued
+        })
+    }
+
+    pub fn drop_kept(&self, which: impl Fn(&T) -> bool) -> u64 {
+        let mut gone = Vec::new();
+        self.with_kept(|store| store.drop_kept(which, &mut gone)).unwrap_or(0)
+    }
+
     pub fn set_levels_kept(&self, handle: u64, first: u32) -> bool {
         if self.kept.get().is_none() {
             return false;
@@ -852,6 +913,14 @@ impl<T, U, D: Default> Streamed<T, U, D> {
             c.phase = Phase::Issued;
             c.lost |= !ok;
         });
+    }
+
+    pub fn making(&self, handle: u64) -> Option<(u64, Arc<T>)> {
+        self.with_shard(handle, |h| {
+            let r = h.slots.get(handle).ok()?;
+            let c = r.changes.iter().find(|c| c.phase == Phase::Making)?;
+            Some((c.id, c.texture.clone()?))
+        })
     }
 
     pub fn reads_pending(&self, handle: u64) -> bool {

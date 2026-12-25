@@ -31,6 +31,7 @@ impl Row {
 struct Set {
     shader: VkShaderEXT,
     id: BoundId,
+    program: u32,
     joined: Option<Arc<pipeline::Binding>>,
     rows: Vec<Row>,
 }
@@ -79,7 +80,7 @@ impl CommandList {
         if held.bound.compute_special || held.bound.dispatch_grid || held.bound.variant().is_some() {
             return false;
         }
-        let (shader, id) = (held.bound.shaders()[0], held.bound.id());
+        let (shader, id, program) = (held.bound.shaders()[0], held.bound.id(), held.bound.programs()[0]);
         if bound::sampling(self.dispatches_recorded, pso.serial) {
             self.bound_work(bound::Stage::Compute, pso, false);
         }
@@ -90,7 +91,7 @@ impl CommandList {
         self.dirty_stages.mark(barriers::DirtyStages::COMPUTE);
         let Joined { sets, spare } = &mut self.joined;
         let at = sets.iter().rposition(|set| set.shader == shader).unwrap_or_else(|| {
-            sets.push(Set { shader, id, joined: None, rows: spare.pop().unwrap_or_default() });
+            sets.push(Set { shader, id, program, joined: None, rows: spare.pop().unwrap_or_default() });
             sets.len() - 1
         });
         let set = &mut sets[at];
@@ -116,7 +117,7 @@ impl CommandList {
         let mut sets = std::mem::take(&mut self.joined.sets);
         for mut set in sets.drain(..) {
             match set.joined.take() {
-                Some(joined) if self.send_table(vk, &joined, &mut set.rows) => self.kept.push(joined),
+                Some(joined) if self.send_table(vk, &joined, set.program, &mut set.rows) => {}
                 _ => self.send_each(vk, &set),
             }
             set.rows.clear();
@@ -129,8 +130,12 @@ impl CommandList {
         self.dirty_stages.mark(barriers::DirtyStages::COMPUTE);
     }
 
-    fn bind_set(&mut self, vk: &backend::VkBackend, shader: VkShaderEXT, id: BoundId) {
-        if self.compute.bound == Some(id) {
+    fn bind_set(&mut self, vk: &backend::VkBackend, shader: VkShaderEXT, id: BoundId, program: u32) {
+        let bound = self.compute.bound == Some(id);
+        if self.pen.marks() && (!bound || self.pen.unsaid(false)) {
+            self.step(false, [program, 0, 0, 0]);
+        }
+        if bound {
             return;
         }
         vk.cmd_bind_shaders(self.cmd, &[VK_SHADER_STAGE_COMPUTE_BIT], &[shader]);
@@ -141,7 +146,7 @@ impl CommandList {
     }
 
     fn send_each(&mut self, vk: &backend::VkBackend, set: &Set) {
-        self.bind_set(vk, set.shader, set.id);
+        self.bind_set(vk, set.shader, set.id, set.program);
         for row in &set.rows {
             let mut words = [0; 32];
             words[..DispatchRow::USERS].copy_from_slice(&row.0[..DispatchRow::USERS]);
@@ -151,7 +156,7 @@ impl CommandList {
         }
     }
 
-    fn send_table(&mut self, vk: &backend::VkBackend, joined: &pipeline::Binding, rows: &mut [Row]) -> bool {
+    fn send_table(&mut self, vk: &backend::VkBackend, joined: &pipeline::Binding, program: u32, rows: &mut [Row]) -> bool {
         const AT: usize = DISPATCH_TABLE as usize;
         let table = self.transient(size_of_val(rows));
         if table == 0 {
@@ -164,7 +169,7 @@ impl CommandList {
             });
         }
         unsafe { std::ptr::copy_nonoverlapping(rows.as_ptr(), table as *mut Row, rows.len()) };
-        self.bind_set(vk, joined.bound.shaders()[0], joined.bound.id());
+        self.bind_set(vk, joined.bound.shaders()[0], joined.bound.id(), program);
         let mut first = to_gpu_va(table);
         for ([x, y], run) in runs(rows) {
             let words = halves(first);

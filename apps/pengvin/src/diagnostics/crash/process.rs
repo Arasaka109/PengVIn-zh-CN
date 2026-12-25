@@ -96,7 +96,7 @@ pub fn read(pid: i32, from: u64, len: u64) -> Vec<u8> {
     let mut remote = Vec::new();
     let (mut at, end) = (from, from.saturating_add(len));
     while at < end {
-        let next = ((at / PAGE + 1) * PAGE).min(end);
+        let next = (at / PAGE + 1).saturating_mul(PAGE).min(end);
         remote.push(libc::iovec {
             iov_base: at as *mut libc::c_void,
             iov_len: (next - at) as usize,

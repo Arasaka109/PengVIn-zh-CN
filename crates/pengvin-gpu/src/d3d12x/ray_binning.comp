@@ -8,6 +8,7 @@
 #extension GL_KHR_shader_subgroup_ballot : require
 #extension GL_EXT_spirv_intrinsics : require
 #extension GL_EXT_ray_query : require
+#extension GL_EXT_ray_flags_primitive_culling : require
 #extension GL_EXT_ray_tracing_position_fetch : require
 #extension GL_EXT_control_flow_attributes : require
 
@@ -48,6 +49,14 @@ const uint RAW_BUF = 0x9u;
 const uint RAW_BUF_SCALAR = 0x80009u;
 const uint RAW_BUF_FMT = 0x100009u;
 const uint RAW_BUF_FMT_D16_1 = 0x300009u;
+// Emit SPV_KHR_ray_traversal_primitive_culling + RayTraversalPrimitiveCullingKHR (4478):
+// glslang folds gl_RayFlagsSkipAABBEXT to a plain uint constant without declaring the capability.
+spirv_instruction(
+    extensions = ["SPV_KHR_ray_traversal_primitive_culling"],
+    capabilities = [4478],
+    id = 83
+) uint rayFlagSkipAABBs(uint flag);
+#define RAY_FLAG_SKIP_AABBS rayFlagSkipAABBs(gl_RayFlagsSkipAABBEXT)
 const uint RAW_BUF_FMT_D16_4 = 0xf00009u;
 const uint RAW_BUF_ATOMIC_ADD = 0x29u;
 
@@ -367,36 +376,44 @@ bool alphaTestCandidate(
     uvec2 kind = rawLoad2(materials, offset, 0u);
     if ((kind.y & 0x40u) != 0u) corners = corners.zyx;
 
-    uvec4 uv_desc = bindlessDesc(subgroupBroadcastFirst(rawLoad1(materials, offset, 16u)));
-    uvec4 uvs = rawBuffer(uv_desc);
-    uint form = rawLoad1(uvs, 12u, 0u);
-    uint stride = (form >> 3) & 60u;
-    uint base = (form >> 7) & 0x01fffffcu;
+    // The title reads every ray's coordinates through the first ray's mesh, which breaks cut-outs up in runs.
+    uint uv_slot = rawLoad1(materials, offset, 16u);
     vec2 uv[3];
-    if ((form & 15u) == 2u) {
-        [[unroll]] for (int c = 0; c < 3; c++) {
-            uint o = stride * corners[c] + base;
-            uv[c] = uintBitsToFloat(rawLoad2(uvs, o, 0u));
-        }
-    } else {
-        float scale = uintBitsToFloat(cbvLoad1(uvs, 0x7cu));
-        uvec2 uv_select = (uvec2(uv_desc.w) >> uvec2(0u, 3u)) & 7u;
-        uvec2 uv_fill = uvec2(equal(uv_select, uvec2(7u)));
-        uvec2 uv_mapped = mix(uv_select, uv_fill, greaterThanEqual(uv_select, uvec2(6u)));
-        uint uv_select_bits = (uv_desc.w & 0xfc0u) | uv_mapped.x | (uv_mapped.y << 3u);
+    for (;;) {
+        uint k = subgroupBroadcastFirst(uv_slot);
+        if (uv_slot == k) {
+            uvec4 uv_desc = bindlessDesc(k);
+            uvec4 uvs = rawBuffer(uv_desc);
+            uint form = rawLoad1(uvs, 12u, 0u);
+            uint stride = (form >> 3) & 60u;
+            uint base = (form >> 7) & 0x01fffffcu;
+            if ((form & 15u) == 2u) {
+                [[unroll]] for (int c = 0; c < 3; c++) {
+                    uint o = stride * corners[c] + base;
+                    uv[c] = uintBitsToFloat(rawLoad2(uvs, o, 0u));
+                }
+            } else {
+                float scale = uintBitsToFloat(cbvLoad1(uvs, 0x7cu));
+                uvec2 uv_select = (uvec2(uv_desc.w) >> uvec2(0u, 3u)) & 7u;
+                uvec2 uv_fill = uvec2(equal(uv_select, uvec2(7u)));
+                uvec2 uv_mapped = mix(uv_select, uv_fill, greaterThanEqual(uv_select, uvec2(6u)));
+                uint uv_select_bits = (uv_desc.w & 0xfc0u) | uv_mapped.x | (uv_mapped.y << 3u);
 #if defined(RAY_BINNING_GFX11) || defined(RAY_BINNING_GFX12)
-        uvec4 uvs_snorm = uvec4(uvs.x, uvs.y, uvs.z, 0x30018000u | uv_select_bits);
+                uvec4 uvs_snorm = uvec4(uvs.x, uvs.y, uvs.z, 0x30018000u | uv_select_bits);
 #else
-        uvec4 uvs_snorm = uvec4(uvs.x, uvs.y, uvs.z, (uvs.w & ~0x0007ffffu) | (24u << 12) | uv_select_bits);
+                uvec4 uvs_snorm = uvec4(uvs.x, uvs.y, uvs.z, (uvs.w & ~0x0007ffffu) | (24u << 12) | uv_select_bits);
 #endif
-        [[unroll]] for (int c = 0; c < 3; c++) {
-            uint o = stride * corners[c] + base;
-            vec2 raw_snorm = uintBitsToFloat(rawBufLoad2(RAW_BUF_FMT, uvs_snorm, o, 0u, 0u, 0u));
-            if (uvs.z < 4u || o > uvs.z - 4u) {
-                raw_snorm = mix(raw_snorm, vec2(0.0), equal(uv_select, uvec2(7u)));
+                [[unroll]] for (int c = 0; c < 3; c++) {
+                    uint o = stride * corners[c] + base;
+                    vec2 raw_snorm = uintBitsToFloat(rawBufLoad2(RAW_BUF_FMT, uvs_snorm, o, 0u, 0u, 0u));
+                    if (uvs.z < 4u || o > uvs.z - 4u) {
+                        raw_snorm = mix(raw_snorm, vec2(0.0), equal(uv_select, uvec2(7u)));
+                    }
+                    precise vec2 scaled = scale * raw_snorm;
+                    uv[c] = scaled;
+                }
             }
-            precise vec2 scaled = scale * raw_snorm;
-            uv[c] = scaled;
+            break;
         }
     }
 
@@ -479,7 +496,7 @@ bool runPrimaryWalk(
     if (!tlasCanTrace(va)) {
         return false;
     }
-    rayQueryInitializeEXT(rq, accelerationStructureEXT(va), gl_RayFlagsCullBackFacingTrianglesEXT, mask, ray_origin, 0.0, ray_dir, tmax);
+    rayQueryInitializeEXT(rq, accelerationStructureEXT(va), gl_RayFlagsCullBackFacingTrianglesEXT | RAY_FLAG_SKIP_AABBS, mask, ray_origin, 0.0, ray_dir, tmax);
     while (rayQueryProceedEXT(rq)) {
         if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
             uint inst_custom = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false);
@@ -1157,7 +1174,7 @@ void main() {
                         uint64_t vis_va = tlasAddress(0xe0u);
                         if (tlasCanTrace(vis_va)) {
                             float near_nonopaque = 10000.0;
-                            rayQueryInitializeEXT(rq, accelerationStructureEXT(vis_va), gl_RayFlagsNoOpaqueEXT, 0xffu, origin, 0.0, ray_dir, vis_tmax);
+                            rayQueryInitializeEXT(rq, accelerationStructureEXT(vis_va), gl_RayFlagsNoOpaqueEXT | RAY_FLAG_SKIP_AABBS, 0xffu, origin, 0.0, ray_dir, vis_tmax);
                             while (rayQueryProceedEXT(rq)) {
                                 if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
                                     float ct = rayQueryGetIntersectionTEXT(rq, false);
@@ -1187,11 +1204,7 @@ void main() {
                 }
 
                 // 9. Vertex-color / signed RGB9E5 image store to pass[0x220] when view == 0 (0x0b700..0x0c014)
-#ifdef RAY_BINNING_FAST
-                if (view == 0u && !screen_space_hit) {
-#else
                 if (view == 0u) {
-#endif
                     uvec4 materials = rawBuffer(globalDesc(0x240u));
                     uint mat_off = (hit.material & 0x3fffu) * 0x74u;
                     uint mat_w1 = rawLoad1(materials, mat_off, 4u);

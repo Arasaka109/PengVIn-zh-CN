@@ -18,8 +18,14 @@ programs! {
     pub const DROPPED: usize = 4;
     /// The most stream one batch asked for since the CPU last cleared it, in [`WANTED_UNIT`]s.
     pub const WANTED: usize = 5;
+    pub const CANDIDATES: usize = 6;
+    pub const VISIBLE: usize = 7;
     pub const ODD_AT: usize = 14;
     pub const ODD: usize = 16;
+
+    pub const HIT_MOST_ROWS: u32 = 512;
+    pub const HIT_MOST_BINS: u32 = 65536;
+    pub const HIT_WIDEST: u32 = 65535;
 
     =>
     DispatchRecords("records", "an indirect dispatch's records read", "DISPATCH"),
@@ -45,6 +51,11 @@ programs! {
     GridPacked("records", "mesh grid records", "GRID", "PACKED"),
     MaterialQueue("material_queue", "compact material dispatches"),
     ParallelGrids("mesh_grid", "parallel mesh grid records"),
+    VisibleDraws("visible_draws", "visible draws selected"),
+    VisibleTable("visible_draws", "visible draws selected across a pass", "TABLE"),
+    HitRows("hits", "materials of every ray hit program counted", "HIT_ROWS"),
+    HitBins("hits", "ray hits of every material counted", "HIT_BINS"),
+    HitSpans("hits", "ray hits lined up by shader and material", "HIT_SPANS"),
     Boxes("boxes", "the samples of the title's boxes"),
     TableRows("table_rows", "rows of joined draws summed"),
     Warm("warm", "memory read before the draws that need it"),

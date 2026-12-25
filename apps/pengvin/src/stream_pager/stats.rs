@@ -136,19 +136,19 @@ pub(super) fn line(now: &Sample, before: &Sample, limits: &Limits, window_ms: u6
     let (t, b) = (&now.census.tally, &before.census.tally);
     let d = |now: u64, before: u64| now.saturating_sub(before);
     let handed = d(
-        t.blocks_cpu + t.blocks_gpu + t.slots_cpu + t.slots_gpu,
-        b.blocks_cpu + b.blocks_gpu + b.slots_cpu + b.slots_gpu,
+        t.blocks_cpu + t.blocks_gpu + t.blocks_range + t.slots_cpu + t.slots_gpu + t.slots_range,
+        b.blocks_cpu + b.blocks_gpu + b.blocks_range + b.slots_cpu + b.slots_gpu + b.slots_range,
     );
     let freed = d(
-        t.freed_cpu + t.freed_gpu + t.freed_slots_cpu + t.freed_slots_gpu,
-        b.freed_cpu + b.freed_gpu + b.freed_slots_cpu + b.freed_slots_gpu,
+        t.freed_cpu + t.freed_gpu + t.freed_range + t.freed_slots_cpu + t.freed_slots_gpu + t.freed_slots_range,
+        b.freed_cpu + b.freed_gpu + b.freed_range + b.freed_slots_cpu + b.freed_slots_gpu + b.freed_slots_range,
     );
     let (c, p) = (&now.census, &now.backing);
     let (pb, lb) = (&before.backing, &before.leases);
     format!(
         "stats: pager handouts={} handout_mib={} gpu={} tiny={} retiring={} resting={} counted_mib={} \
          free_mib={} used_mib={} budget_mib={} peak_mib={} extents={} backed_blocks={} backed_mib={} \
-         backed_gpu_mib={} cap_mib={} stuck={} sealed={} handed={handed} freed={freed} commits={} \
+         backed_gpu_mib={} backed_ram_mib={} cap_mib={} stuck={} sealed={} handed={handed} freed={freed} commits={} \
          decommits={} rested={} refused_budget={} refused_room={} refused_maps={} kept_commits={} \
          growing_commits={} backing_calls={} pools_made={} pools_gone={} pools_refused={} \
          view_refusals={} cap_hits={} evicted={} past_cap={} leases={} leases_refused={} \
@@ -171,6 +171,7 @@ pub(super) fn line(now: &Sample, before: &Sample, limits: &Limits, window_ms: u6
         p.backed_blocks,
         mib(p.backed_bytes),
         mib(p.backed_gpu_bytes),
+        mib(p.backed_ram_bytes),
         mib(p.cap),
         p.stuck,
         u8::from(p.sealed),

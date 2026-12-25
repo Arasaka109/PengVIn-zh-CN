@@ -338,6 +338,19 @@ impl Shape {
     }
 }
 
+pengvin_core::switch!(
+    pub(crate) DIRECT_DEPTH = "dev.gpu.direct_depth", NvidiaAndNvk, Launch,
+    "Reads depth where it was drawn. Off copies it after every pass."
+);
+pengvin_core::switch!(
+    DIRECT_STENCIL_DEPTH = "dev.gpu.direct_stencil_depth", NvidiaAndNvk, Launch,
+    "Does the same for depth that has stencil between its texels, as cards before the RTX 50 store it."
+);
+pengvin_core::switch!(
+    SHARED_SHADOWS = "dev.gpu.shared_shadows", NvidiaAndNvk, Launch,
+    "Keeps the shadow maps that compute writes too in one texture on NVK. Off copies them each time compute takes them or gives them back."
+);
+
 pub(crate) struct TrackedTexture {
     pub va: u64,
     pub size: u64,
@@ -574,6 +587,9 @@ impl TrackedTexture {
         const REBUILD_FRAMES: u64 = 60;
         self.credit_through = if released { crate::frame::current() + REBUILD_FRAMES } else { 0 };
         self.set_returning(released);
+        for image in images_of(&self.vk_image, &self.twin, &self.stencil_twin) {
+            super::readback::set_retired(image, released);
+        }
         crate::um::released_images(&self.pinned, released);
         spans::set(id, self.va, (!released).then_some(self.size));
         let mut held = RELEASED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1666,7 +1682,9 @@ impl Store {
         if !was_husk {
             self.bucket_remove(id, va, size);
         }
-        crate::d3d12x::slot_map::gone(&images_of(&gone.1, &gone.2, &gone.3));
+        let images = images_of(&gone.1, &gone.2, &gone.3);
+        images.iter().copied().for_each(super::readback::retired);
+        crate::d3d12x::slot_map::gone(&images);
         sync::retire_since((gone, pins), born);
         if held == 0 {
             crate::d3d12x::slot_map::res_note(|r| r.husks_empty += 1);
@@ -1675,9 +1693,13 @@ impl Store {
     }
 
     fn retire_after(&mut self, id: u64, since: Option<u64>, why: &dyn Fn() -> String) {
-        let Some(e) = self.entries.remove(&id) else {
-            return;
-        };
+        if let Some((parts, born)) = self.take_out(id, why) {
+            sync::retire_since(parts, since.unwrap_or(born));
+        }
+    }
+
+    fn take_out(&mut self, id: u64, why: &dyn Fn() -> String) -> Option<(impl Send + use<>, u64)> {
+        let e = self.entries.remove(&id)?;
         if let Some(index) = self.sweep.get_mut() {
             index.remove(&sweep_key(id));
         }
@@ -1693,7 +1715,9 @@ impl Store {
         {
             crate::d3d12x::slot_map::destroyed_any(native.image, &why());
         }
-        crate::d3d12x::slot_map::gone(&images_of(&e.vk_image, &e.twin, &e.stencil_twin));
+        let images = images_of(&e.vk_image, &e.twin, &e.stencil_twin);
+        images.iter().copied().for_each(super::readback::retired);
+        crate::d3d12x::slot_map::gone(&images);
         if let Some(ids) = self.at.get_mut(&e.va) {
             ids.retain(|&k| k != id);
             if ids.is_empty() {
@@ -1705,10 +1729,7 @@ impl Store {
             self.bucket_remove(id, e.va, e.size);
         }
         let pins = ResidencyPins(e.residency, e.pinned);
-        sync::retire_since(
-            (e.views, e.vk_image, e.twin, e.stencil_twin, e.packed4, [e.read_depth, e.paired_depth], pins),
-            since.unwrap_or(e.born),
-        );
+        Some(((e.views, e.vk_image, e.twin, e.stencil_twin, e.packed4, [e.read_depth, e.paired_depth], pins), e.born))
     }
 
     fn get_or_insert(&mut self, va: u64, desc: &ResourceDesc, first: u32, claim: Claim) -> (u64, bool) {
@@ -2244,6 +2265,51 @@ fn allocate_native_image_with_reason(
     Some((handle, img, reason))
 }
 
+fn shares(e: &TrackedTexture) -> bool {
+    use crate::vk::shared_targets;
+    let desc = &e.desc;
+    let written = e.written_by_gpu() || desc.flags & 0x4 != 0 && shared_targets::storage_too();
+    let scene_depth = e.depth && desc.dimension == 3 && desc.depth_or_array_size <= 1 && desc.width != u64::from(desc.height);
+    e.owners != 0
+        && written
+        && !scene_depth
+        && desc.flags & 0x6 != 0x6
+        && !shared_targets::kept_apart(desc.format)
+        && resource::console_linear_row_pitch(desc).is_none()
+}
+
+type Sharing = (u64, u64, ResourceDesc);
+
+fn shares_alone(store: &Store, e: &TrackedTexture) -> Option<Sharing> {
+    (shares(e) && store.at.get(&e.va).is_none_or(|ids| ids.len() < 2)).then_some((e.va, e.size, e.desc))
+}
+
+fn shared_member(&(va, size, desc): &Sharing) -> Option<crate::vk::shared_targets::Member> {
+    let under = crate::um::section_pages(usize::try_from(va).ok()?, usize::try_from(size).ok()?)?;
+    Some(crate::vk::shared_targets::Member::new(under, size, desc.format))
+}
+
+fn allocate_native_image_shared(one: &Sharing, others: Vec<Sharing>) -> Option<(NativeImageHandle, Arc<NativeImage>)> {
+    let vk = backend::get()?;
+    if !others.is_empty() {
+        vk.plan_sharing(others.iter().filter_map(|other| Some((other.0, other.2, shared_member(other)?))).collect());
+    }
+    let image = vk.create_native_image_sharing(&one.2, one.0, shared_member(one)?)?;
+    Some(finish_native_image(&one.2, image, false))
+}
+
+pub(crate) fn taken_up(resource: &Made) -> Option<NativeImageHandle> {
+    let made = lookup_kept(resource);
+    if made.is_none() {
+        let id = resource.texture?.0.get();
+        if !read_store().entries.get(&id).is_some_and(shares) {
+            return None;
+        }
+        ensure_reaching(resource, 0, Claim { call: "a transient target taken into use", mip: 0 }, false)?;
+    }
+    made.or_else(|| lookup_kept(resource)).filter(|(_, image)| image.shares_memory()).map(|(handle, _)| handle)
+}
+
 fn consider_alias_candidate(
     current: &mut Option<crate::vk::memory::ImageMemory>,
     candidate: Option<crate::vk::memory::ImageMemory>,
@@ -2299,6 +2365,12 @@ pub(crate) fn created_with_size(va: u64, desc: &ResourceDesc, allocated_size: Op
     }
     let mut store = write_store();
     let (id, queue) = store.get_or_insert(va, desc, 0, Claim { call: "the creation of its resource", mip: 0 });
+    if store.entries.get(&id).is_some_and(|e| e.owners == 0 && e.vk_image.as_ref().is_some_and(|image| image.shares_memory())) {
+        store.husk(id, crate::frame::current());
+    }
+    if desc.flags & 0x7 != 0 {
+        crate::vk::shared_targets::target_made();
+    }
     if let Some(e) = store.entries.get_mut(&id) {
         e.named_from(0);
         e.owners += 1;
@@ -2486,6 +2558,7 @@ fn retire_released(frame: u64) {
         .iter()
         .copied()
         .collect();
+    let mut unmapped = Vec::new();
     for chunk in ids.chunks(256) {
         let entries: Vec<_> = {
             let store = read_store();
@@ -2493,6 +2566,10 @@ fn retire_released(frame: u64) {
                 .iter()
                 .filter_map(|&id| {
                     let e = store.entries.get(&id).filter(|e| e.released)?;
+                    if !title_mapped(e) {
+                        unmapped.push(id);
+                        return None;
+                    }
                     Some((id, e.native?.image, e.credit_expired(frame)))
                 })
                 .collect()
@@ -2516,7 +2593,35 @@ fn retire_released(frame: u64) {
             }
         }
     }
+    retire_unmapped_released(&unmapped);
 }
+
+fn retire_unmapped_released(ids: &[u64]) {
+    static NAMED: Mutex<Vec<(Vec<u64>, Box<dyn std::any::Any + Send>)>> = Mutex::new(Vec::new());
+    let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
+    for chunk in ids.chunks(64) {
+        let mut store = write_store();
+        for &id in chunk {
+            let Some(e) = store.entries.get(&id).filter(|e| e.released && !title_mapped(e)) else { continue };
+            let images = images_of(&e.vk_image, &e.twin, &e.stencil_twin);
+            let images = images.into_iter().map(super::slot_map::image_id).collect();
+            if let Some((parts, _)) = store.take_out(id, &|| "the title released it and unmapped its memory".into()) {
+                named.push((images, Box::new(parts)));
+            }
+        }
+    }
+    if named.is_empty() {
+        return;
+    }
+    let left = super::slot_map::zero_slots(named.iter().flat_map(|(images, _)| images).copied().collect());
+    let settled = sync::settled();
+    for (_, parts) in named.extract_if(.., |(images, _)| !images.iter().any(|id| left.contains(id))) {
+        sync::retire_since(parts, settled);
+    }
+    UNMAPPED_NAMED.store(!named.is_empty(), std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) static UNMAPPED_NAMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 static RELEASED: Mutex<std::collections::BTreeSet<u64>> =
     Mutex::new(std::collections::BTreeSet::new());
@@ -2610,7 +2715,7 @@ fn ensure_reaching_urgent(
             return Some((id, None));
         }
     }
-    let (id, image_desc, place, by_level, alias_primary, alias_twin, sib_descs, sib_twin_descs) = {
+    let (id, image_desc, place, by_level, alias_primary, alias_twin, paired, sib_descs, sib_twin_descs, sharing) = {
         let mut store = write_store();
         let (id, queue) = match registered {
             Some(id) => (id, store.widen(id, first, claim)),
@@ -2633,6 +2738,7 @@ fn ensure_reaching_urgent(
         let is_owned_dsv = e.owners != 0 && (e.depth || e.desc.flags & 0x2 != 0);
         let mut alias_primary = None;
         let mut alias_twin = None;
+        let mut paired = None;
         let mut sib_descs = Vec::new();
         let mut sib_twin_descs = Vec::new();
         if is_owned_dsv
@@ -2653,6 +2759,10 @@ fn ensure_reaching_urgent(
                 if let Some(td) = twin_desc(&sib.desc) {
                     sib_twin_descs.push(td);
                 }
+                if sib.shared_shadow {
+                    consider_alias_candidate(&mut paired, sib.vk_image.as_ref().and_then(|i| i.shared_allocation()));
+                    continue;
+                }
                 consider_alias_candidate(
                     &mut alias_primary,
                     sib.vk_image.as_ref().and_then(|i| i.shared_allocation()),
@@ -2663,24 +2773,32 @@ fn ensure_reaching_urgent(
                 );
             }
         }
-        (id, image_desc, place, by_level, alias_primary, alias_twin, sib_descs, sib_twin_descs)
+        let sharing = shares_alone(&store, e)
+            .filter(|_| backend::get().is_some_and(|vk| crate::vk::shared_targets::on(vk.ctx)))
+            .map(|one| {
+                let plans = crate::vk::shared_targets::plan_due();
+                let others = store.entries.values().filter(|e| plans && e.native.is_none());
+                (one, others.filter_map(|e| shares_alone(&store, e)).collect::<Vec<_>>())
+            });
+        (id, image_desc, place, by_level, alias_primary, alias_twin, paired, sib_descs, sib_twin_descs, sharing)
     };
     // Several array shapes can name this address. An existing allocation wins:
     // neither member of a pair may silently leave an owned alias group.
-    let pair = if alias_primary.is_none()
+    let pair = if (!DIRECT_DEPTH.on() || SHARED_SHADOWS.on())
+        && alias_primary.is_none()
         && alias_twin.is_none()
         && let Some(storage) = shadow_storage(&image_desc, &sib_descs)
-        && let Some([depth, twin]) = backend::get()?.bound_shadow_pair(&image_desc, &storage, place)
+        && let Some(([depth, twin], reason)) = backend::get()?.shadow_pair(&image_desc, &storage, &sib_descs, place, paired)
     {
         Some((finish_native_image(&image_desc, Arc::new(depth), false),
-            finish_native_image(&storage, Arc::new(twin), true)))
+            finish_native_image(&storage, Arc::new(twin), true), reason))
     } else {
         None
     };
     let shared_shadow = pair.is_some();
     let mut paired_depth = None;
-    let (made, twin, bound_reason) = if let Some((depth, twin)) = pair {
-        (Some(depth), Some(twin), "bound")
+    let (made, twin, bound_reason) = if let Some((depth, twin, reason)) = pair {
+        (Some(depth), Some(twin), reason)
     } else {
         let made_with_reason = if let Some(alloc) = alias_primary
             && let Some((h, i)) = allocate_native_image_aliased_from(&image_desc, place, alloc, false)
@@ -2688,6 +2806,8 @@ fn ensure_reaching_urgent(
             Some((h, i, "aliased_dsv"))
         } else if !sib_descs.is_empty() {
             allocate_native_image_aliased_min(&image_desc, place, &sib_descs, false)
+        } else if let Some((h, i)) = sharing.and_then(|(one, others)| allocate_native_image_shared(&one, others)) {
+            Some((h, i, "shared"))
         } else {
             allocate_native_image_with_reason(&image_desc, place, by_level, false)
         };
@@ -2715,6 +2835,10 @@ fn ensure_reaching_urgent(
     let mut store = write_store();
     let placed = store.entries.get(&id).map(|e| e.native);
     if !matches!(placed, Some(None)) {
+        made.iter()
+            .chain(&twin)
+            .chain(&stencil_twin)
+            .for_each(|(h, _)| super::readback::retired(h.image));
         sync::retire_since((made, twin, stencil_twin, paired_depth), sync::now());
         return placed?.map(|_| (id, None));
     }
@@ -3022,7 +3146,13 @@ impl TrackedTexture {
             return Some((view.raw, view.format));
         }
         if !attachment && !stencil && self.twin.is_some() {
-            twin_view_resized(desc, image, key.dxgi_format);
+            if !self.read_as_drawn() {
+                twin_view_resized(desc, image, key.dxgi_format);
+            } else if !self.shared_shadow && key.usage & crate::vk::ffi::VK_IMAGE_USAGE_STORAGE_BIT == 0 && !reads_fractions(key.dxgi_format) {
+                static SEEN: std::sync::Once = std::sync::Once::new();
+                SEEN.call_once(|| tracing::warn!(resource_format = desc.format, view_format = key.dxgi_format,
+                    "the title reads depth as whole numbers, and the drawn texture gives fractions: dev.gpu.direct_depth=false copies it instead"));
+            }
         }
         let made = make_view(native, image, desc.dimension, key, attachment, stencil);
         let (view, format) = made?;
@@ -3050,13 +3180,16 @@ impl TrackedTexture {
                 .as_ref()
                 .is_some_and(|i| i.format_info.has_stencil);
         let stencil = key.is_stencil() || (has_stencil && matches!(key.dxgi_format, 60..=62));
+        let in_twin = key.usage & crate::vk::ffi::VK_IMAGE_USAGE_STORAGE_BIT != 0
+            || !self.read_as_drawn()
+            || self.shared_shadow && !reads_fractions(key.dxgi_format);
         let (native, image) = if !attachment && stencil {
-            match &self.stencil_twin {
+            match self.stencil_twin.as_ref().filter(|_| in_twin) {
                 Some((handle, twin)) => (*handle, twin.clone()),
                 None => (native, self.vk_image.clone()?),
             }
         } else if !attachment {
-            match &self.twin {
+            match self.twin.as_ref().filter(|_| in_twin) {
                 Some((handle, twin)) => (*handle, twin.clone()),
                 None => (native, self.vk_image.clone()?),
             }
@@ -3065,6 +3198,11 @@ impl TrackedTexture {
         };
         Some((native, image, attachment, stencil))
     }
+}
+
+fn reads_fractions(dxgi_format: u32) -> bool {
+    use pengvin_shader::spirv::indexed_abi::{NUM_F32, dxgi_numeric_class};
+    dxgi_numeric_class(dxgi_format) == NUM_F32
 }
 
 fn stencil_in_green(dxgi_format: u32, mapping: u32) -> u32 {
@@ -3278,10 +3416,32 @@ pub(crate) fn depth_twin(va: u64, image: VkImage) -> Option<(NativeImageHandle, 
 
 pub(crate) fn twins(va: u64, image: VkImage) -> (Option<NativeImageHandle>, Option<NativeImageHandle>, bool) {
     let store = read_store();
-    let Some(entry) = twin_source(&store, va, image) else {
+    let Some(entry) = twin_source(&store, va, image).filter(|entry| !entry.read_as_drawn()) else {
         return (None, None, false);
     };
     (entry.twin.as_ref().map(|(h, _)| *h), entry.stencil_twin.as_ref().map(|(h, _)| *h), entry.shared_shadow)
+}
+
+pub(crate) struct DrawnApart {
+    pub drawn: NativeImageHandle,
+    pub read_as_drawn: bool,
+    pub planes: [Option<NativeImageHandle>; 2],
+    pub target: Option<VkImageView>,
+    pub views: [Option<VkImageView>; 2],
+    pub written: u8,
+}
+
+pub(crate) fn drawn_apart(resource: &Made) -> Option<DrawnApart> {
+    let store = read_store();
+    let entry = store.entries.get(&resource.texture?.0.get()).filter(|entry| !entry.shared_shadow)?;
+    Some(DrawnApart {
+        drawn: entry.native?,
+        read_as_drawn: entry.read_as_drawn(),
+        planes: [&entry.twin, &entry.stencil_twin].map(|twin| twin.as_ref().map(|(handle, _)| *handle)),
+        target: entry.vk_image.as_ref().and_then(|image| image.dsv_view),
+        views: [&entry.twin, &entry.stencil_twin].map(|twin| twin.as_ref().map(|(_, image)| image.default_view)),
+        written: entry.twin_uav_mask.load(std::sync::atomic::Ordering::Acquire),
+    })
 }
 
 pub(crate) fn twin_uav_mask(va: u64, image: VkImage) -> u8 {
@@ -3297,6 +3457,15 @@ pub(crate) fn twin_uav_mask(va: u64, image: VkImage) -> u8 {
 }
 
 impl TrackedTexture {
+    fn read_as_drawn(&self) -> bool {
+        DIRECT_DEPTH.on() && (DIRECT_STENCIL_DEPTH.on() || !self.stencil_between_depths())
+    }
+
+    fn stencil_between_depths(&self) -> bool {
+        let (Some(image), Some((_, depth))) = (&self.vk_image, &self.twin) else { return false };
+        self.stencil_twin.is_some() && image.memory_size > depth.memory_size + depth.memory_size / 2
+    }
+
     fn note_twin_uav(&self, stencil: bool) {
         self.twin_uav_mask
             .fetch_or(1u8 << u8::from(stencil), std::sync::atomic::Ordering::Release);
@@ -3357,8 +3526,64 @@ pub(crate) fn from_slot(va: u64, id: u64) -> Option<Arc<NativeImage>> {
         return None;
     }
     let store = read_store();
-    store.at.get(&va)?.iter().filter_map(|key| store.entries.get(key)?.vk_image.as_ref())
+    store.at.get(&va)?.iter().filter_map(|key| store.entries.get(key))
+        .flat_map(|e| e.vk_image.iter().chain(e.stencil_twin.iter().map(|(_, image)| image)))
         .find(|native| super::slot_map::image_id(native.image) == id).cloned()
+}
+
+pub(super) fn memory_of(va: u64, id: u64) -> Option<(u64, u64)> {
+    const KEPT: usize = 256;
+    thread_local! {
+        static SEEN: std::cell::Cell<[(u64, u64, u64, u64); KEPT]> = const { std::cell::Cell::new([(0, 0, 0, 0); KEPT]) };
+    }
+    if super::streamed_textures::handles::is_handle(va) {
+        return Some((va, 1));
+    }
+    let slot = id as usize % KEPT;
+    SEEN.with(|seen| {
+        let seen = seen.as_array_of_cells();
+        let (kept, address, revision, bytes) = seen[slot].get();
+        let generation = store_gen();
+        if id != 0 && kept == id && va == address && revision == generation {
+            return Some((va, bytes));
+        }
+        let store = textures().try_read().ok()?;
+        let bytes = store
+            .at
+            .get(&va)?
+            .iter()
+            .filter_map(|key| store.entries.get(key))
+            .map(|e| e.vk_image.as_ref().filter(|image| !image.owns_memory()).map_or(e.size, |image| e.size.max(image.memory_size)))
+            .max()?;
+        seen[slot].set((id, va, generation, bytes));
+        Some((va, bytes))
+    })
+}
+
+pub(super) fn memory_of_resource(made: &Made) -> Option<(u64, u64)> {
+    let bytes = if made.desc.dimension < 2 {
+        made.desc.width
+    } else {
+        let tracked = made.texture.and_then(|id| memory_of(made.address, id.0.get()));
+        match tracked {
+            Some((_, bytes)) => bytes,
+            None => crate::resource::texture_layout(&made.desc)?.size,
+        }
+    };
+    (made.address != 0 && bytes != 0).then(|| (made.address, made.address.saturating_add(bytes)))
+}
+
+pub(super) fn memory_of_target(va: u64, image: VkImage) -> Option<(u64, u64)> {
+    match memory_of(va, image >> 4) {
+        Some((_, bytes)) => (va != 0 && bytes != 0).then(|| (va, va.saturating_add(bytes))),
+        None => own_memory_of_target(va, image),
+    }
+}
+
+pub(super) fn own_memory_of_target(va: u64, image: VkImage) -> Option<(u64, u64)> {
+    let (native, size) = native_at(va, image)?;
+    let bytes = if native.owns_memory() { size } else { size.max(native.memory_size) };
+    (va != 0 && bytes != 0).then(|| (va, va.saturating_add(bytes)))
 }
 
 pub(crate) fn native_at(va: u64, image: VkImage) -> Option<(Arc<NativeImage>, u64)> {
@@ -3757,15 +3982,28 @@ pub(crate) fn gpu_write_jobs(spans: impl IntoIterator<Item = (u64, u64)>) -> Vec
         .collect()
 }
 
+struct Retiled {
+    id: u64,
+    image: Arc<NativeImage>,
+    runs: Vec<(u32, u32, u32)>,
+}
+
 pub(crate) struct RetileHold {
-    _images: Vec<Arc<NativeImage>>,
+    retiled: Vec<Retiled>,
+    images: Vec<Arc<NativeImage>>,
     _gpu_writes: Vec<GpuWriteGuard>,
     _sources: Vec<crate::vk::VkBufferAlloc>,
 }
 
 impl RetileHold {
     pub(crate) fn with_capacity(cap: usize) -> Self {
-        Self { _images: Vec::with_capacity(cap), _gpu_writes: Vec::new(), _sources: Vec::new() }
+        Self { retiled: Vec::with_capacity(cap), images: Vec::new(), _gpu_writes: Vec::new(), _sources: Vec::new() }
+    }
+
+    pub(super) fn give_back(self) {
+        for done in &self.retiled {
+            requeue_runs(done.id, &done.image, &done.runs);
+        }
     }
 
     pub(super) fn record(&mut self, cmd: VkCommandBuffer, jobs: Vec<RetileJob>) {
@@ -3787,11 +4025,15 @@ impl RetileHold {
 }
 
 impl RetileJob {
+    pub(super) fn memory(&self) -> Option<(u64, u64)> {
+        memory_of(self.va, self.id).map(|(start, bytes)| (start, start.saturating_add(bytes)))
+    }
+
     fn refused(&self, runs: &[(u32, u32, u32)], why: &crate::vk::VkError) {
         use crate::vk::ffi::{VK_ERROR_MEMORY_MAP_FAILED, VK_ERROR_OUT_OF_DEVICE_MEMORY, VK_ERROR_OUT_OF_HOST_MEMORY};
         let retry = matches!(why, crate::vk::VkError::Vulkan(_, VK_ERROR_OUT_OF_HOST_MEMORY | VK_ERROR_OUT_OF_DEVICE_MEMORY | VK_ERROR_MEMORY_MAP_FAILED));
         if retry {
-            requeue_runs(self, runs);
+            requeue_runs(self.id, &self.image, runs);
         }
         tracing::warn!(%why, va = format_args!("{:#x}", self.va), mip = runs[0].0, retry, "retile not recorded");
     }
@@ -3825,7 +4067,7 @@ fn record_retile_job(
     let mut copied = None;
     if let Some(what) = copy_source {
         let Some(copy) = source_from_cpu(ctx, src_va, source_len, what) else {
-            requeue_runs(&job, &job.runs);
+            requeue_runs(job.id, &job.image, &job.runs);
             return;
         };
         copied = Some(copy.device_address);
@@ -3953,7 +4195,7 @@ fn record_retile_job(
                 continue;
             }
         }
-        if let Err(why) = upload.level(mip, mip, layer, count, &mut hold._images) {
+        if let Err(why) = upload.level(mip, mip, layer, count, &mut hold.images) {
             job.refused(pending, &why);
             break;
         }
@@ -3961,7 +4203,7 @@ fn record_retile_job(
         converted(mip, count);
         pending = &pending[1..];
     }
-    hold._images.push(job.image);
+    hold.retiled.push(Retiled { id: job.id, image: job.image, runs: job.runs });
     if let Some(g) = job.gpu_write {
         hold._gpu_writes.push(g);
     }
@@ -3978,21 +4220,20 @@ fn retile_again(job: &RetileJob, runs: &[(u32, u32, u32)]) {
             "retile not recorded: no memory for the level; it is asked for again at the next prologue"
         );
     }
-    requeue_runs(job, runs);
+    requeue_runs(job.id, &job.image, runs);
 }
 
-fn requeue_runs(job: &RetileJob, runs: &[(u32, u32, u32)]) {
-    let id = job.id;
+fn requeue_runs(id: u64, image: &Arc<NativeImage>, runs: &[(u32, u32, u32)]) {
     let queued = {
         let mut store = write_store();
-        let Some(e) = store.entries.get_mut(&id).filter(|e| e.vk_image.as_ref().is_some_and(|i| Arc::ptr_eq(i, &job.image))) else {
+        let Some(e) = store.entries.get_mut(&id).filter(|e| e.vk_image.as_ref().is_some_and(|i| Arc::ptr_eq(i, image))) else {
             return;
         };
         for &(mip, layer, count) in runs {
             let start = e.index(mip, layer);
             e.levels[start..start + count as usize].iter_mut().for_each(Level::invalidate);
         }
-        let queue = if job.image.urgent_init_pending() { promote(id, e) } else { e.queue() };
+        let queue = if image.urgent_init_pending() { promote(id, e) } else { e.queue() };
         queue.then_some(id)
     };
     if let Some(id) = queued {
@@ -5238,6 +5479,14 @@ pub(crate) fn hidden_under_images() -> [u64; 2] {
 
 pub fn held(at: u64, len: u64) -> bool {
     !read_store().overlapping(at, len).is_empty()
+}
+
+/// Whether a texture other than `image` takes its texels from memory in `[at, at + len)`.
+pub(crate) fn fills_another(at: u64, len: u64, image: &NativeImage) -> bool {
+    let store = read_store();
+    store.overlapping(at, len).iter().filter_map(|id| store.entries.get(id)).any(|entry| {
+        entry.from_memory() && entry.vk_image.as_ref().is_none_or(|held| held.image != image.image)
+    })
 }
 
 pub fn held_bytes(at: u64, len: u64) -> u64 {

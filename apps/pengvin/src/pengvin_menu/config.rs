@@ -12,7 +12,7 @@ use pengvin_gpu::vk::dlssnr;
 use pengvin_gpu::settings::FrameStart;
 use pengvin_gpu::external::dlss::{Active, Preset, Reconstruction};
 use pengvin_probe::Mutex;
-use crate::settings::{AntiAliasing, AspectRatio, FrameGeneration, NeuralHistory, NeuralModel, NeuralStrength, NeuralStyle, RayTracing, SmallObjects, TextureDetail};
+use crate::settings::{AntiAliasing, AspectRatio, FogSmoothing, FrameGeneration, NeuralHistory, NeuralLayers, NeuralModel, NeuralStrength, NeuralStyle, RayTracing, SmallObjects, TextureDetail};
 use pengvin_game::{haptics, pad_effects};
 use crate::tree_lod;
 pub use crate::tree_lod::scale as tree_lod_distance;
@@ -145,6 +145,7 @@ static RAY_TRACED: [AtomicBool; 3] = [AtomicBool::new(true), AtomicBool::new(tru
 /// The Small Objects row: an index into `SmallObjects::ALL`.
 static SMALL_OBJECTS_ROW: AtomicI32 = AtomicI32::new(0);
 static NEURAL_MODEL: AtomicI32 = AtomicI32::new(0);
+static NEURAL_LAYERS: AtomicI32 = AtomicI32::new(0);
 static HDR_MODE: AtomicI32 = AtomicI32::new(0);
 
 static VERBOSE_LOGGING: AtomicBool = AtomicBool::new(false);
@@ -285,10 +286,13 @@ pub(super) fn seed() {
         FG_BACKEND.store(display.frame_generation as i32, Ordering::SeqCst);
         FG_MODE.store(of.frame_gen_mode(), Ordering::SeqCst);
         NEURAL_MODEL.store(of.neural_model(), Ordering::SeqCst);
+        NEURAL_LAYERS.store(of.neural_layers(), Ordering::SeqCst);
         HDR_MODE.store(of.hdr_mode(), Ordering::SeqCst);
-        FRAME_START.store(display.frame_start as i32, Ordering::SeqCst);
+        FRAME_START.store(shared::frame_start_row(display.frame_start), Ordering::SeqCst);
         crate::vignette::set(of.vignette());
         pengvin_gpu::vk::compose::grade::set(of.colour_filter());
+        pengvin_gpu::external::water::set(of.water_filter());
+        FogSmoothing::at(of.fog_smoothing()).apply();
         DEPTH_OF_FIELD.store(of.depth_of_field(), Ordering::SeqCst);
         ADVANCED_GRAPHICS.store(of.advanced_graphics(), Ordering::SeqCst);
         let boot = Applied {
@@ -440,7 +444,7 @@ fn performance_settings() -> pengvin_core::diagnostics::perf::Settings {
             FrameStart::PresentTimed => Start::PresentTimed,
             FrameStart::GpuTimed => Start::GpuTimed,
             FrameStart::GpuWait => Start::GpuWait,
-            FrameStart::AntiLag => Start::AntiLag,
+            FrameStart::AntiLag | FrameStart::Reflex => Start::AntiLag,
         },
         ray_tracing: match ray_tracing_mode() {
             crate::settings::RayTracing::On => RayTracing::On,
@@ -553,6 +557,7 @@ static LIVE_OUTPUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 
 pub(super) fn output_applied(w: u32, h: u32) {
     LIVE_OUTPUT.store(u64::from(w) << 32 | u64::from(h), Ordering::Release);
+    pengvin_win32::window::set_picture(w, h);
     publish_performance_settings();
 }
 
@@ -882,8 +887,11 @@ fn available_frame_start(row: i32) -> i32 {
     if row > frame_start_last() { FrameStart::PresentTimed as i32 } else { row.max(0) }
 }
 pub fn frame_start() -> i32 { available_frame_start(FRAME_START.load(Ordering::Relaxed)) }
-/// The row's last choice: AMD Anti-Lag 2 only on a card that offers it.
-pub fn frame_start_last() -> i32 { shared::frame_start_last(pengvin_gpu::anti_lag_offered()) }
+/// The row's last choice: AMD Anti-Lag 2 or NVIDIA Reflex only on a card that offers it.
+pub fn frame_start_last() -> i32 { shared::frame_start_last(pengvin_gpu::anti_lag_offered() || pengvin_gpu::reflex_offered()) }
+pub fn frame_start_label(row: usize) -> Option<&'static [u8]> {
+    FrameStart::MENU.get(shared::frame_start_of(row as i32) as usize).copied()
+}
 /// Saved to config.toml and applied from the title's next frame on.
 fn set_frame_start(v: i32, write: Write) {
     let c = available_frame_start(v);
@@ -1001,6 +1009,9 @@ live! {
     NEURAL_MODEL: neural_model, set_neural_model,
         i32, NEURAL_MODEL.load(Ordering::Relaxed), |v| NeuralModel::ALL.get(v as usize).copied(),
         |v| NEURAL_MODEL.store(v as i32, Ordering::SeqCst);
+    NEURAL_LAYERS: neural_layers, set_neural_layers,
+        i32, NEURAL_LAYERS.load(Ordering::Relaxed), |v| NeuralLayers::ALL.get(v as usize).copied(),
+        |v| NEURAL_LAYERS.store(v as i32, Ordering::SeqCst);
     NEURAL_STYLE: neural_style, set_neural_style,
         i32, dlssnr::controls().style as i32, |v| NeuralStyle::ALL.get(v as usize).copied(),
         |v| dlssnr::edit_controls(|c| c.style = v as u32);
@@ -1042,6 +1053,10 @@ live! {
         |v| dlssnr::edit_controls(|c| c.history_f16 = v);
     COLOUR_FILTER: colour_filter, set_colour_filter,
         bool, pengvin_gpu::vk::compose::grade::enabled(), Some, pengvin_gpu::vk::compose::grade::set;
+    WATER_FILTER: water_filter, set_water_filter,
+        bool, pengvin_gpu::external::water::enabled(), Some, pengvin_gpu::external::water::set;
+    FOG_SMOOTHING: fog_smoothing, set_fog_smoothing,
+        i32, FogSmoothing::running() as i32, |v| Some(FogSmoothing::at(v)), FogSmoothing::apply;
     REFRESH_SLOTS: refresh_slots, set_refresh_slots,
         bool, pengvin_gpu::vk::dlssg::refresh_slots(), Some, pengvin_gpu::vk::dlssg::set_refresh_slots;
     XEFG_ASYNC: xefg_async, set_xefg_async,
@@ -1062,6 +1077,8 @@ live! {
     RUMBLE_STRENGTH: rumble_strength, set_rumble_strength,
         f32 as pengvin_hle::settings::RumbleStrength, pengvin_hle::modules::rumble_strength().get(), |v| pengvin_hle::settings::RumbleStrength::new(v).ok(),
         pengvin_hle::modules::set_rumble_strength;
+    STEAM_HAPTICS: steam_haptics, set_steam_haptics,
+        bool, pengvin_linux::input::steam::grips::enabled(), Some, pengvin_linux::input::steam::grips::set_enabled;
     HAPTICS_STRENGTH: haptics_strength, set_haptics_strength,
         f32 as haptics::HapticsStrength, haptics::haptics_strength().get(), |v| haptics::HapticsStrength::new(v).ok(),
         haptics::set_haptics_strength;
@@ -1174,11 +1191,15 @@ fn set_motion_blur_scale(v: f32, write: Write) {
 pub fn sensitivity(which: usize) -> f32 {
     f32::from_bits(SENSITIVITY_BITS[which].load(Ordering::Relaxed))
 }
-/// On the slider's 1% grid; written to config.toml for the next launch.
+/// On the slider's 1% grid.
 fn set_sensitivity(which: usize, v: f32, write: Write) {
     let snapped = write.adjust(v, |v| on(v, SENSITIVITY_STEPS));
     SENSITIVITY_BITS[which].store(snapped.to_bits(), Ordering::SeqCst);
-    write.save(SENSITIVITY_KEYS[which], pengvin_hle::settings::Sensitivity::new(snapped).ok());
+    let value = pengvin_hle::settings::Sensitivity::new(snapped).ok();
+    if let Some(value) = value {
+        [pengvin_hle::modules::set_mouse_sensitivity, pengvin_hle::modules::set_aim_sensitivity][which](value);
+    }
+    write.save(SENSITIVITY_KEYS[which], value);
 }
 pub fn mouse_sensitivity() -> f32 { sensitivity(0) }
 fn set_mouse_sensitivity(v: f32, write: Write) { set_sensitivity(0, v, write) }

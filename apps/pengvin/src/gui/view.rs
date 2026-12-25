@@ -25,6 +25,7 @@ use crate::run::bus::{Bus, Cause, Link};
 use crate::run::driver::{self, Driver};
 use crate::run::failure::Failure;
 use crate::run::plan::{Note, Plan};
+use crate::run::preview::{self, Stage};
 use crate::run::record::{self, Last};
 use crate::settings::{self, Resolved, layout};
 use crate::setup::{self, State as Kept, Status, Step};
@@ -44,9 +45,11 @@ pub struct Loaded {
     pub driver: Driver,
     pub neural_candidate: bool,
     pub neural_installed: bool,
+    pub native_dlss: bool,
+    pub preview: Option<Stage>,
     /// How the card the title runs on reaches the CPU, when it hangs off a PCIe link.
     pub bus: Option<Bus>,
-    pub components: [Status; Step::ALL.len()],
+    pub components: Vec<Status>,
     pub last: Option<Last>,
 }
 
@@ -62,6 +65,13 @@ pub struct Snapshot {
     pub connectors: Vec<pengvin_linux::drm::ConnectorInfo>,
     pub played: crate::playtime::Played,
     pub achievements: Vec<pengvin_win32::achievements::AchievementView>,
+}
+
+impl Loaded {
+    /// Whether the card runs the driver the NVIDIA preview put it on, so there is one to go back from.
+    pub fn preview_driver(&self) -> bool {
+        self.driver.mesa(&self.resolved.settings) == Some(pengvin_core::mesa::Driver::Nvk)
+    }
 }
 
 impl Snapshot {
@@ -89,6 +99,9 @@ impl Snapshot {
             if !resolved.settings.display.ray_regeneration && !driver.supports_ray_regeneration(&resolved.settings, &gpus) {
                 entries.retain(|entry| !matches!(entry.key.as_str(), "display.ray_regeneration" | "display.full_regeneration"));
             }
+            if !crate::priority::docks() {
+                entries.retain(|entry| entry.key != "title.docked_power");
+            }
             let selected = resolved.settings.driver.gpu;
             let supported = driver.family == settings::Family::Radv && gpus.iter().any(|gpu| {
                 selected.is_none_or(|card| card.vendor == gpu.vendor && Some(card.device) == gpu.device_id())
@@ -97,6 +110,8 @@ impl Snapshot {
             Loaded {
                 neural_candidate: supported,
                 neural_installed: pengvin_gpu::vk::dlssnr::installed(&resolved.settings.paths.dlssnr()),
+                native_dlss: driver.dlss_files(&resolved.settings, &gpus).native,
+                preview: preview::stage(&resolved.settings, &driver, &gpus, install::stable_release()),
                 entries,
                 resettable,
                 inherited_monitor,
@@ -214,11 +229,12 @@ pub(super) fn neural_rendering_issue(loaded: &Loaded, supported: bool) -> Option
 }
 
 fn entries(resolved: &Resolved, mut entries: Vec<Entry>, connectors: &[pengvin_linux::drm::ConnectorInfo]) -> Vec<Entry> {
-    use crate::settings::FrameGeneration;
+    use crate::settings::{FrameGeneration, NeuralLayers, NeuralModel};
     let display = &resolved.settings.display;
     let fsr_path = resolved.settings.paths.fsr4();
     let neural = pengvin_gpu::vk::dlssnr::inspect(&resolved.settings.paths.dlssnr());
     let adjustable = display.neural_rendering && neural.as_ref().is_some_and(|install| install.adjustable);
+    let neural_model = neural.as_ref().map(|install| display.neural_model.running(install.models));
     let fsr_gen = display.frame_generation == FrameGeneration::Fsr;
     let mfg = fsr_gen && display.frame_generation_frames.get() >= 3;
     let fsr_motion_on = display.fsr_motion_available()
@@ -227,7 +243,8 @@ fn entries(resolved: &Resolved, mut entries: Vec<Entry>, connectors: &[pengvin_l
     entries.retain(|entry| match entry.key.as_str() {
         key if layout::find(key).is_some_and(|(row, _)| row.ui == layout::Ui::Hidden) => false,
         shared::NEURAL_RENDERING => true,
-        shared::NEURAL_MODEL => display.neural_rendering && neural.as_ref().is_some_and(|install| install.selectable),
+        shared::NEURAL_MODEL => display.neural_rendering && neural_model.is_some() && NeuralModel::ALL.iter().filter(|model| neural.as_ref().is_some_and(|install| model.installed(install.models))).count() > 1,
+        shared::NEURAL_LAYERS => adjustable && neural_model.is_some_and(NeuralModel::optimized),
         shared::NEURAL_STYLE_GRADE => adjustable && display.neural_style != settings::NeuralStyle::Standard,
         shared::NEURAL_GRADE_ACCELERATION => adjustable && display.neural_style != settings::NeuralStyle::Standard && display.neural_style_grade,
         shared::NEURAL_SKIN_LINKED => adjustable && display.neural_automatic_mask,
@@ -236,6 +253,7 @@ fn entries(resolved: &Resolved, mut entries: Vec<Entry>, connectors: &[pengvin_l
         "display.dlss_preset" | "display.ray_reconstruction" => display.upscaler == Upscaler::Dlss,
         "display.ray_regeneration" | "display.full_regeneration" => display.can_regenerate(),
         "display.full_reflections" => !resolved.settings.reconstructs_rays(),
+        "display.sharp_sun_shadows" => display.traces_shadows() && (resolved.settings.reconstructs_rays() || resolved.settings.amd_ray_regeneration()) && resolved.settings.graphics.rt_directional_shadows != Some(pengvin_game::graphics_settings::Quality::Low),
         "display.fsr4_model" => display.upscaler == Upscaler::Fsr4,
         "display.anti_aliasing" => display.upscaler == Upscaler::Off,
         "display.fsr_sharpness" => matches!(display.upscaler, Upscaler::Fsr4 | Upscaler::Fsr3),
@@ -291,6 +309,21 @@ fn entries(resolved: &Resolved, mut entries: Vec<Entry>, connectors: &[pengvin_l
             shared::NEURAL_RENDERING if neural.as_ref().is_some_and(|install| !install.adjustable) => {
                 entry.help = en("Update DLSSNR-AMD in Graphics Components to unlock tuning.");
             }
+            shared::NEURAL_MODEL if let Some(install) = &neural => {
+                if let Shape::Choice { options, .. } = &mut entry.shape {
+                    options.retain(|option| option.value.clone().try_into::<NeuralModel>().is_ok_and(|model| model.installed(install.models)));
+                }
+                entry.value = neural_model.map(|model| Choice::new(&model, "").value);
+                if !install.complete {
+                    entry.help = en("Update DLSSNR-AMD in Graphics Components to unlock the optimized models.");
+                }
+            }
+            shared::NEURAL_LAYERS if let (Some(install), Some(model)) = (&neural, neural_model) => {
+                if let Shape::Choice { options, .. } = &mut entry.shape {
+                    options.retain(|option| option.value.clone().try_into::<NeuralLayers>().is_ok_and(|level| level.offered(install.models, model)));
+                }
+                entry.value = Some(Choice::new(&display.neural_layers.running(install.models, model), "").value);
+            }
             shared::NEURAL_INTENSITY | shared::NEURAL_LOCAL_TONE | shared::NEURAL_LOCAL_STRUCTURE
             | shared::NEURAL_SKIN_STRUCTURE | shared::NEURAL_HISTORY_STRENGTH
             | shared::PERF_HUD_ALPHA | shared::PERF_HUD_BACKGROUND | shared::PERF_HUD_SCALE | shared::HUD_SCALE | shared::LIGHT_BAR_BRIGHTNESS => {
@@ -343,6 +376,10 @@ fn entries(resolved: &Resolved, mut entries: Vec<Entry>, connectors: &[pengvin_l
                     _ if fsr && !fsr_path.join(DLL).is_file() => en("AMD FSR installs before launch."),
                     _ => en("Renders lower, then upscales. FSR 4 needs RDNA 2+. DLSS and XeSS install from Graphics Components."),
                 };
+                // Also with d4r's files in place: they don't make it run.
+                if selected == Upscaler::Dlss && let Some(why) = setup::dlss_refusal(&resolved.settings) {
+                    entry.help = why;
+                }
             }
             "display.ray_reconstruction" => {
                 let files = setup::dlss_files(&resolved.settings);
@@ -623,6 +660,19 @@ pub(super) fn missing_driver(settings: &settings::Settings, driver: &Driver) -> 
     })
 }
 
+pub fn rebuild_refusal(loaded: &Loaded, kind: &str, message: &str) -> Option<String> {
+    let text = match kind {
+        "fetch" => en("Couldn’t download {driver}"),
+        "build" => en("Couldn’t build {driver}"),
+        _ => return None,
+    };
+    if !message.starts_with("mesa: ") {
+        return None;
+    }
+    let driver = loaded.driver.mesa(&loaded.resolved.settings)?;
+    Some(said(text, &[("driver", driver.title())]))
+}
+
 pub fn checks(snapshot: &Snapshot) -> Vec<CheckItem> {
     let check = |title: &str, detail: String, mark: Mark, action: CheckAction| CheckItem {
         title: s(title),
@@ -648,6 +698,11 @@ pub fn checks(snapshot: &Snapshot) -> Vec<CheckItem> {
     let settings = &loaded.resolved.settings;
     let problems: &[Failure] = loaded.plan.as_ref().err().map_or(&[], Vec::as_slice);
     let mut checks: Vec<CheckItem> = problems.iter().map(|problem| {
+        if matches!(problem, Failure::Driver(_)) && let Some(version) = loaded.driver.outdated(settings) {
+            let mut item = check(en("Vulkan driver"), en("NVIDIA {version} is too old. Install 615 or newer.").to_owned(), Mark::Problem, CheckAction::None);
+            item.detail_value = s(version);
+            return item;
+        }
         let (title, detail, action) = match problem {
             Failure::Game(_) => {
                 let detail = match &settings.game {
@@ -671,12 +726,18 @@ pub fn checks(snapshot: &Snapshot) -> Vec<CheckItem> {
         };
         check(title, detail, Mark::Problem, action)
     }).collect();
+    // Not from the plan's notes: with d4r's files in place there is nothing to install, and it still can't run.
+    let no_dlss = loaded.plan.is_ok() && settings.display.upscaler == Upscaler::Dlss && setup::dlss_refusal(settings).is_some();
+    if no_dlss {
+        checks.push(check(Step::Dlss.title(), en("Can't run here. The title starts with FSR.").to_owned(), Mark::Note, CheckAction::None));
+    }
     for note in loaded.plan.iter().flatten() {
         let (title, detail, action) = match note {
             Note::Graphics(Step::Mesa, _) if loaded.driver.mesa(settings) == Some(pengvin_core::mesa::Driver::Nvk) => {
                 (en("Vulkan driver"), en("Patched NVK rebuilds before launch."), CheckAction::Setup)
             }
             Note::Graphics(Step::Mesa, _) => (en("Vulkan driver"), en("Patched RADV rebuilds before launch."), CheckAction::Setup),
+            Note::Graphics(Step::Dlss, _) if no_dlss => continue,
             Note::Graphics(step, _) => (step.title(), en("Installs before launch."), CheckAction::Setup),
             Note::Hud => ("MangoHud", en("Overlay not installed."), CheckAction::None),
             Note::Memory => (en("Memory limit unavailable"), en("Requires systemd-run."), CheckAction::None),
@@ -686,6 +747,7 @@ pub fn checks(snapshot: &Snapshot) -> Vec<CheckItem> {
                 en("Makes the title stutter. Remove it from the kernel command line."),
                 CheckAction::None,
             ),
+            Note::Module(_) => (Step::Nouveau.title(), en("From another PengVIn version."), CheckAction::Setup),
             // Home shows resizable BAR in the card's row, read from the same bus as this note.
             Note::Rebar(_) => continue,
             Note::Files(..) => continue,
@@ -693,6 +755,17 @@ pub fn checks(snapshot: &Snapshot) -> Vec<CheckItem> {
                 let mut item = check(&pad.name, en("{problem}. Run this, then reconnect the controller.").to_owned(), Mark::Note, CheckAction::None);
                 item.detail_value = s(&pad.off);
                 item.command = s(pad.command());
+                checks.push(item);
+                continue;
+            }
+            Note::GpuDump(rule) => {
+                let mut item = check(
+                    en("GPU crash dump"),
+                    en("Blocked by the system. Run this to save the next one.").to_owned(),
+                    Mark::Note,
+                    CheckAction::None,
+                );
+                item.command = s(crate::run::plan::rule_command(rule));
                 checks.push(item);
                 continue;
             }
@@ -720,17 +793,18 @@ pub fn checks(snapshot: &Snapshot) -> Vec<CheckItem> {
         && !loaded.plan.iter().flatten().any(|note| matches!(note, Note::Graphics(Step::Mesa, _)))
     {
         let (driver, mark) = driver(loaded.driver.family);
-        checks.push(check(en("Vulkan driver"), driver.to_owned(), mark, CheckAction::None));
+        let action = if loaded.preview_driver() { CheckAction::NvidiaDriver } else { CheckAction::None };
+        checks.push(check(en("Vulkan driver"), driver.to_owned(), mark, action));
     }
     checks.extend(loaded.bus.as_ref().map(card));
     checks
 }
 
-/// The Vulkan driver row. NVIDIA runs, but far from playable, so it is a warning rather than a tick.
+/// The Vulkan driver row. NVIDIA is a preview, so it is a warning rather than a tick.
 fn driver(family: settings::Family) -> (&'static str, Mark) {
     match family {
         settings::Family::Radv => ("RADV", Mark::Ok),
-        settings::Family::Nvidia => (en("NVIDIA: not playable yet, with very low frame rates and visual errors."), Mark::Note),
+        settings::Family::Nvidia => (en("NVIDIA preview: expect crashes, broken graphics and low frame rates."), Mark::Note),
     }
 }
 
@@ -783,6 +857,7 @@ pub fn headline(snapshot: &Snapshot) -> &'static str {
         return en("Configuration error");
     };
     match &loaded.plan {
+        Ok(_) if loaded.preview.is_some() => en("NVIDIA preview, not ready to play"),
         // The title runs far too slowly on a card short of resizable BAR or PCIe lanes, so neither is ready.
         Ok(_) => match &loaded.bus {
             Some(bus) if bus.rebar() == Some(false) => en("Resizable BAR off"),
@@ -796,7 +871,9 @@ pub fn headline(snapshot: &Snapshot) -> &'static str {
                 en("Title folder not found")
             }
         }
-        Err(problems) if problems.iter().any(|problem| matches!(problem, Failure::Driver(_))) => en("Vulkan driver not found"),
+        Err(problems) if problems.iter().any(|problem| matches!(problem, Failure::Driver(_))) => {
+            if loaded.driver.outdated(&loaded.resolved.settings).is_some() { en("NVIDIA driver too old") } else { en("Vulkan driver not found") }
+        }
         Err(_) => en("Not ready"),
     }
 }
@@ -920,6 +997,7 @@ pub fn last(last: &Last) -> LastRun {
     let outcome = match last.outcome {
         _ if last.cause == Some(record::Cause::SystemMemory) => en("Ended before the computer ran out of memory").to_owned(),
         _ if let Some(record::Cause::TitleFile { file, fault }) = &last.cause => match fault {
+            FileFault::Missing => super::said(en("{file} is missing"), &[("file", file)]),
             FileFault::Damaged => super::said(en("{file} is damaged"), &[("file", file)]),
             FileFault::Unreadable => super::said(en("Disk error reading {file}"), &[("file", file)]),
         },
@@ -928,6 +1006,7 @@ pub fn last(last: &Last) -> LastRun {
         Outcome::DeviceLost => match &last.cause {
             Some(record::Cause::GpuMemoryRebarOff) => en("GPU out of memory: Resizable BAR off").to_owned(),
             Some(record::Cause::GpuMemory) => en("GPU out of memory").to_owned(),
+            Some(record::Cause::NeedsRestart) => en("GPU device lost: restart the computer").to_owned(),
             _ => en("GPU device lost").to_owned(),
         },
         Outcome::Killed => en("Stopped").to_owned(),
@@ -1189,6 +1268,7 @@ pub fn settings_place(snapshot: &Snapshot) -> String {
 pub fn component(step: Step) -> Component {
     match step {
         Step::Mesa => Component::Mesa,
+        Step::Nouveau => Component::Nouveau,
         Step::Fsr4 => Component::Fsr4,
         Step::FsrMfg => Component::FsrMfg,
         Step::RayRegeneration => Component::RayRegeneration,
@@ -1208,6 +1288,7 @@ pub fn step(status: &Status) -> StepItem {
         (_, Kept::Stale) => (StepState::Needed, en("Update required").to_owned()),
         (Step::Mesa, Kept::Missing) => (StepState::Needed, en("Required for this profile").to_owned()),
         (Step::Mesa, Kept::Unused) => (StepState::Skipped, en("Not used by this profile").to_owned()),
+        (Step::Dlss, Kept::Missing) if status.removable => (StepState::Needed, en("Needs setup for these settings").to_owned()),
         (_, Kept::Missing) => (StepState::Needed, en("Installs before launch").to_owned()),
         (_, Kept::Unused) => (StepState::Optional, en("Optional").to_owned()),
     };

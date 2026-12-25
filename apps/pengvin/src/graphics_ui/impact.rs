@@ -147,7 +147,11 @@ pub fn lookup(key: &str) -> Option<Impact> {
         ),
         "display.neural_model" => (
             en("Changes how the model fills in details such as strands of hair and cloth."),
-            en("Silver Aardwold is larger than Small FP8 and may use more video memory."),
+            en("Silver Aardwold needs more GPU time than Small FP8, and the optimized models need less."),
+        ),
+        "display.neural_layers" => (
+            en("Lower levels change fine texture slightly compared with the full model."),
+            en("Each step down saves a little GPU time."),
         ),
         "display.neural_style" => (
             en("Changes colours and contrast, most visible in skin tones and shaded areas."),
@@ -269,6 +273,10 @@ pub fn lookup(key: &str) -> Option<Impact> {
             en("Follows the outlines of objects blocking sunlight and nearby lamps more closely."),
             en("Turning this off helps most when many lights cast ray-traced shadows."),
         ),
+        "display.sharp_sun_shadows" => (
+            en("Keeps leaves, railings and wires apart in the shadows they cast in sunlight."),
+            en("Traces the sun for every pixel, which takes GPU time in daylight."),
+        ),
         "display.full_reflections" => (
             en("Renders reflections at full detail so street signs look sharper in glass."),
             en("Tracing more pixels can take substantial GPU time at high resolutions."),
@@ -303,6 +311,14 @@ pub fn lookup(key: &str) -> Option<Impact> {
             en("Makes distant scenery ripple when viewed through hot air."),
             en("Disabling the distortion can save a little GPU time in hot scenes."),
         ),
+        "display.water_filter" => (
+            en("Calms the grain in water reflections, most of all in water far away."),
+            en("Uses a little more GPU time when water fills the screen."),
+        ),
+        "display.fog_smoothing" => (
+            en("Filter evens out the blocky pattern in fog and smoke. On AMD cards it also keeps them off the edges of what stands in them, and Full renews them in every frame wherever they change, so moving light breaks up less."),
+            en("Filter costs very little GPU time. Full uses more, in clear weather too and most of all in fog."),
+        ),
         "display.colour_filter" => (
             en("Neutralises the yellow-green cast so whites and greys look less warm."),
             en("Changing the colour balance has little effect on FPS."),
@@ -314,8 +330,8 @@ pub fn lookup(key: &str) -> Option<Impact> {
 
         // Preset and lighting
         "graphics.preset" => (
-            en("Replaces individual graphics choices with a console's lighting and detail levels."),
-            en("Series S saves video memory, while PS5 Pro adds costly ray-traced shadows."),
+            en("Replaces individual graphics choices with a console's detail, or less on Handheld."),
+            en("Handheld is the fastest, while PS5 Pro adds costly ray-traced shadows."),
         ),
         "graphics.ambient_lighting_quality" => (
             en("Refines the shading under cars and in corners where little light reaches."),
@@ -595,9 +611,9 @@ pub fn lookup(key: &str) -> Option<Impact> {
             en("More samples may clean up edges where objects block reflections on screen."),
             en("Taking more samples can cost GPU time on reflective surfaces."),
         ),
-        "graphics.vrs_enabled" => (
-            en("Lets the title shade selected passes at coarser pixel rates."),
-            en("Can save a small amount of GPU work on devices with hardware VRS."),
+        "graphics.coarse_shading" => (
+            en("Blurs textures, which can shimmer in motion."),
+            en("Saves GPU time on cards with hardware VRS."),
         ),
         "graphics.transfer_queues_enabled" => (
             en("Lets the GPU copy new scenery while drawing, keeping detail the same."),
@@ -650,6 +666,10 @@ pub fn lookup(key: &str) -> Option<Impact> {
         "title.first_person" => (
             en("Adds a fourth camera view through your character's eyes on foot and in vehicles."),
             en("The option itself costs little, though the new view can change GPU load."),
+        ),
+        "title.docked_power" => (
+            en("Keeps the picture as it is."),
+            en("Raises FPS where the graphics are the limit, with more heat and fan noise."),
         ),
         "run.precompile" => (
             en("Prepares effects ahead of time without changing how they look."),

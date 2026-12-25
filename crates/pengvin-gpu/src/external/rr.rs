@@ -1,4 +1,4 @@
-use super::{constants, dlss::guides, raw::{self, Layer, SURFACE}, words};
+use super::{constants, dlss::guides, every::Step, raw::{self, Layer, SURFACE}, words};
 use crate::d3d12x::{backend, release_slots, sync, textures};
 use crate::host_rt::{
     self,
@@ -31,6 +31,14 @@ pub(crate) enum Role {
     Raw(Layer),
     /// Half size reflections of glass.
     Panes,
+    /// Those of water.
+    Waves,
+    /// Fog and smoke, after the title's own pass, and how many places further that one has its images.
+    Fog(u8),
+    /// A pass that leads up to those.
+    FogRays(Step),
+    /// The pass that lays them over the picture.
+    FogOver,
     Light(Light),
     Shadows,
 }
@@ -44,21 +52,25 @@ impl Role {
             0x47d5_ac13 => Self::Resolving,
             0xb4ff_554d | 0x1c6b_5e12 => Self::Settling,
             0xcf9a_cf21 => Self::Panes,
+            0x1aa8_68fc => Self::Waves,
+            0xe2c9_b517 | 0x192e_ea33 => Self::Fog(0),
+            0x5633_f1ab => Self::Fog(1),
+            0x6b90_7872 | 0x8dec_20b3 => Self::FogOver,
             0x0fd6_e973 | 0xebd6_852d | 0xec00_f895 | 0x106b_e9ce | 0x49fe_ac3c | 0x7092_fb0d | 0x6214_2fc4
             | 0x07a7_2baf => Self::Rays(Part::Lighting),
             0x845c_3237 | 0x20bf_e5a6 => light(15, 27, false),
             0xbae8_096a | 0x33f4_6662 => light(15, 27, true),
             0xde16_4000 | 0x052d_394a => light(16, 28, true),
-            0x3a87_e43f | 0xddbc_f64c | 0xc7dc_d663 | 0x6fcc_4cb0 => Self::Shadows,
-            _ => return None,
+            // Keep the title's own distant shadow filter (avoids swaying-foliage boiling with AMD's AO denoiser).
+            _ => return Step::of(program).map(Self::FogRays),
         })
     }
 
     fn part(self) -> Part {
         match self {
             Self::Rays(part) => part,
-            Self::Reflections | Self::Resolving | Self::Settling | Self::Raw(_) | Self::Panes => Part::Reflections,
-            Self::Light(_) => Part::Lighting,
+            Self::Reflections | Self::Resolving | Self::Settling | Self::Raw(_) | Self::Panes | Self::Waves => Part::Reflections,
+            Self::Light(_) | Self::Fog(_) | Self::FogRays(_) | Self::FogOver => Part::Lighting,
             Self::Shadows => Part::Shadows,
         }
     }
@@ -148,6 +160,13 @@ pub(crate) fn installed() -> bool {
 }
 
 pub(crate) fn wants(role: Role) -> bool {
+    match role {
+        Role::Waves => return super::water::enabled(),
+        Role::Fog(_) => return super::fog::enabled(),
+        Role::FogOver => return super::fog::enabled() && super::every::takes_tables(),
+        Role::FogRays(step) => return step == Step::LastLamps && super::every::runs(),
+        _ => {}
+    }
     active(role.part()) && (installed() || role == Role::Reflections && guides::native_enabled())
 }
 
@@ -167,7 +186,7 @@ pub fn filter_full_size(on: bool) {
     FULL_SIZE.store(on, Ordering::Relaxed);
 }
 
-type Refusal = Cow<'static, str>;
+pub(super) type Refusal = Cow<'static, str>;
 
 pub const DLL: &str = "amd_fidelityfx_denoiser_dx12.dll";
 pub const LIB: &str = "libpengvin_rr.so";
@@ -421,7 +440,7 @@ pub fn shortfall() -> Option<String> {
 
 type Matrix = [[f32; 4]; 4];
 #[repr(C)]
-struct Frame {
+pub(super) struct Frame {
     inputs: [VkImageView; 8],
     output: VkImageView,
     view: Matrix,
@@ -435,6 +454,25 @@ struct Frame {
     glare: VkImageView,
     weight: u64,
     enlarged: [VkImageView; 2],
+}
+
+impl Frame {
+    /// What a shader places the pixels of this frame and of the last by.
+    pub(super) fn geometry(&self) -> [f32; 28] {
+        let (view, clip) = (&self.view, &self.projection);
+        let scale = [1.0 / clip[0][0], 1.0 / clip[1][1]];
+        let axis = |at: usize, scale: f32| [view[0][at] * scale, view[1][at] * scale, view[2][at] * scale, 0.0];
+        let rows = [
+            [scale[0], scale[1], clip[2][2], clip[3][2]],
+            self.previous[0],
+            self.previous[1],
+            self.previous[2],
+            axis(0, scale[0]),
+            axis(1, scale[1]),
+            axis(2, 1.0),
+        ];
+        std::array::from_fn(|i| rows[i / 4][i % 4])
+    }
 }
 
 const _: () = {
@@ -464,7 +502,7 @@ fn follows(last: u64, next: u64) -> bool {
     next.checked_sub(last).is_some_and(|gap| gap <= FRAME_JITTER)
 }
 
-struct Camera {
+pub(super) struct Camera {
     number: u64,
     position: Option<[f32; 3]>,
     axes: [[f32; 3]; 3],
@@ -586,33 +624,44 @@ fn shadow_pattern(global: u32) -> Option<u32> {
     words::<1>(constants(global, 10)? + 0x5f0).map(|[frame]| frame & 3)
 }
 
-struct Inputs {
+pub(super) struct Inputs {
     signal: u32,
-    size: [u32; 2],
-    camera: Camera,
+    pub(super) size: [u32; 2],
+    pub(super) camera: Camera,
     before: Option<Before>,
-    images: [Arc<NativeImage>; 8],
-    output: VkImageView,
-    written: Option<Arc<NativeImage>>,
+    pub(super) images: [Arc<NativeImage>; 8],
+    pub(super) output: VkImageView,
+    pub(super) written: Option<Arc<NativeImage>>,
     pattern: u32,
-    exposure: u64,
-    glare: Option<(Arc<NativeImage>, u64)>,
+    pub(super) exposure: u64,
+    pub(super) glare: Option<(Arc<NativeImage>, u64)>,
     /// What bringing half size reflections to full size reads and writes besides, or the light in thin surfaces.
     enlarged: Option<([VkImageView; 2], Arc<NativeImage>)>,
     /// The title's own light where it sent no ray.
     own: Option<Arc<NativeImage>>,
+    thin: Option<super::thin::Mask>,
+}
+
+const THIN_MASK: u64 = 8;
+const SKIPPED_TILES: u64 = 56;
+
+/// The 16x16 tiles the title lights nothing in.
+fn skipped_tiles(global: u32) -> Option<Arc<NativeImage>> {
+    let on: [u32; 2] = words(constants(global, 123)? + 0x9d8)?;
+    on.iter().all(|&on| on != 0).then(|| bound(global, SKIPPED_TILES)).flatten()
 }
 
 impl Inputs {
-    fn read(global: u32, pass: u32, role: Role, traced: Option<Traced>) -> Result<Self, Refusal> {
+    pub(super) fn read(global: u32, pass: u32, role: Role, traced: Option<Traced>) -> Result<Self, Refusal> {
         let (projection, view_slot) = match role {
             Role::Reflections => (1, 11),
             Role::Raw(Layer::Opaque) => (1, 18),
             Role::Raw(_) => (1, 12),
             Role::Panes => (1, 20),
+            Role::Waves => (1, 19),
             Role::Light(light) => (0, light.view),
             Role::Shadows => (4, 12),
-            Role::Rays(_) | Role::Resolving | Role::Settling => return Err("it only traces".into()),
+            Role::Rays(_) | Role::Resolving | Role::Settling | Role::Fog(_) | Role::FogRays(_) | Role::FogOver => return Err("it only traces".into()),
         };
         let cb = constants(pass, projection).and_then(words::<19>).ok_or("its projection is not bound")?.map(f32::from_bits);
         let [w, h] = [cb[17] as u32, cb[18] as u32];
@@ -631,7 +680,7 @@ impl Inputs {
         let size = if matches!(role, Role::Raw(_)) { full } else { [w / 2, h / 2] };
         let number = crate::frame::current();
         let (surface, velocity) = match role {
-            Role::Raw(Layer::Water | Layer::Glass) | Role::Panes => (None, None),
+            Role::Raw(Layer::Water | Layer::Glass) | Role::Panes | Role::Waves => (None, None),
             Role::Light(_) => (Some(image(global, 86, &[20], full, "scene depth")?), None),
             Role::Shadows => (None, Some(image(pass, 9, &[34], full, "motion")?)),
             _ => (Some(image(global, 56, &[20], full, "scene depth")?), Some(image(global, 66, &[34], full, "motion")?)),
@@ -650,6 +699,7 @@ impl Inputs {
         let mut glare = None;
         let mut written = None;
         let mut enlarged = None;
+        let mut mask = None;
         let storage = |image: &NativeImage| image.typed_storage_view().map_err(|why| format!("its output cannot be written: {why}"));
         let images = match (role, &surface) {
             (Role::Raw(layer), _) => {
@@ -689,6 +739,22 @@ impl Inputs {
                     surface,
                 ]
             }
+            (Role::Waves, _) => {
+                let (scale, held) = raw::exposure(global)?;
+                (exposure, glare) = (scale, Some(held));
+                written = Some(image(pass, 18, &[42], full, "output")?);
+                let light = image(pass, 13, &[26], size, "light")?;
+                [
+                    image(pass, 6, &[42], size, "rays")?,
+                    image(pass, 12, SURFACE, full, "surface")?,
+                    image(pass, 4, raw::DEPTH, full, "depth")?,
+                    image(pass, 10, SURFACE, full, "last surface")?,
+                    light.clone(),
+                    image(pass, 2, &[34], size, "hit distance")?,
+                    light.clone(),
+                    light,
+                ]
+            }
             (Role::Light(light), Some(depth)) => {
                 let [base, normal, specular, motion] = materials()?;
                 let radiance = match image(pass, light.radiance, &[42], full, "light") {
@@ -698,7 +764,18 @@ impl Inputs {
                 pattern = u32::from(light.checkerboard);
                 // The light of both sides of thin cloth and leaves, which the title lights with it instead.
                 let held = [radiance.desc.width, radiance.desc.height];
-                let thin = light.thin.and_then(|slot| image(pass, slot, &[26], held, "light in thin surfaces").ok());
+                mask = light.thin.and_then(|_| bound(pass, THIN_MASK)).and_then(|image| super::thin::Mask::of(image, full))
+                    .map(|mask| mask.skipping(skipped_tiles(global)));
+                if light.thin.is_some() && mask.is_none() {
+                    static ONCE: std::sync::Once = std::sync::Once::new();
+                    ONCE.call_once(|| {
+                        let found = bound(pass, THIN_MASK).map(|image| (image.desc.dxgi_format, image.desc.width, image.desc.height));
+                        let held = words::<8>(u64::from(pass) + THIN_MASK * 32);
+                        let view = held.as_ref().and_then(release_slots::view_of);
+                        tracing::warn!(?found, ?held, ?view, "ray regeneration: no mask of the light in thin surfaces, which is left out");
+                    });
+                }
+                let thin = light.thin.filter(|_| mask.is_some()).and_then(|slot| image(pass, slot, &[26], held, "light in thin surfaces").ok());
                 enlarged = thin.as_ref().and_then(|thin| Some(([0, thin.typed_storage_view().ok()?], thin.clone())));
                 let thin = thin.unwrap_or_else(|| normal.clone());
                 [radiance, specular, depth.clone(), motion, normal.clone(), base, thin, normal]
@@ -779,6 +856,7 @@ impl Inputs {
             glare,
             enlarged,
             own: None,
+            thin: mask,
         })
     }
 
@@ -796,7 +874,7 @@ impl Inputs {
         before.cut(now).map_or(Ok(before), Err)
     }
 
-    fn frame(&self, last: Option<&Camera>) -> Option<(Frame, Option<&'static str>)> {
+    pub(super) fn frame(&self, last: Option<&Camera>) -> Option<(Frame, Option<&'static str>)> {
         let now = &self.camera;
         let [up, right, forward] = now.axes;
         let view = dlssg::invert(&dlssg::view_to_world(&[[0.0; 3], up, right, forward], [0.0; 3]))?;
@@ -982,6 +1060,9 @@ impl Effect {
             return Err(why);
         }
         retrace();
+        if let (Some(mask), Some((views, light))) = (&input.thin, &input.enlarged) {
+            super::thin::clear(cmd, mask, views[1], light)?;
+        }
         unsafe { (bridge.record)(context.handle, crate::vk::tape::driver(cmd), &frame) };
         if self.previous.is_none() {
             tracing::info!(?size, part, passes, "AMD Ray Regeneration active");
@@ -1024,7 +1105,7 @@ pub(crate) fn traced(part: Part) {
 
 /// Whether the title's own pass has nothing left to do after the filter.
 pub(crate) fn replaces(role: Role) -> bool {
-    matches!(role, Role::Shadows | Role::Resolving | Role::Panes) || role == Role::Reflections && !guides::native_enabled()
+    matches!(role, Role::Shadows | Role::Resolving | Role::Panes | Role::Waves) || role == Role::Reflections && !guides::native_enabled()
 }
 
 /// The rays of half size reflections, or why they cannot be filtered, until the title has added its own light where it sent
@@ -1082,6 +1163,12 @@ pub(crate) fn record(cmd: VkCommandBuffer, global: u32, pass: u32, role: Role, r
         let done = filter(cmd, role, retrace, || resolve(pass).inspect(|input| written = input.written.as_ref().map(|image| image.image)));
         *enlarged() = written.filter(|_| done);
         return done;
+    }
+    match role {
+        Role::Waves => return super::water::record(cmd, global, pass),
+        Role::Fog(moved) => return super::fog::record(cmd, pass, moved.into()),
+        Role::FogRays(_) | Role::FogOver => return false,
+        _ => {}
     }
     filter(cmd, role, retrace, || Inputs::read(global, pass, role, None))
 }

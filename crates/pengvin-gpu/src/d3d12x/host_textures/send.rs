@@ -13,7 +13,7 @@ use super::{
 use crate::d3d12x::slot_map::FastHasher;
 use crate::d3d12x::streamed_textures::{CopyRange, Op};
 use crate::vk::ffi::*;
-use crate::vk::image::NativeImage;
+use crate::vk::image::{NativeImage, RetileViews};
 use crate::vk::retile::{GpuRetiler, cmd_image_barriers, image_transition};
 
 pub trait ShowSeam {
@@ -51,27 +51,9 @@ impl Shows {
         self.shows.is_empty()
     }
 
-    /// The shows `now` takes, then the rest.
-    pub fn split(self, now: impl Fn(u64) -> bool) -> (Shows, Shows) {
-        let mut taken = self.shows;
-        let rest = taken.extract_if(.., |s| !now(s.handle)).collect();
-        let owner = self.owner;
-        (
-            Shows { shows: taken, owner: owner.clone() },
-            Shows { shows: rest, owner },
-        )
-    }
-
     pub fn made(self, seam: &mut dyn ShowSeam, pending: bool) {
         let owner = &self.owner;
-        owner.count(SHOWS, self.shows.len() as u64);
-        if !self.shows.is_empty() {
-            let _publish = pengvin_core::measurement::instruments::span_us("stream.views_us");
-            if let Some(m) = pengvin_core::measurement::instruments::metric("stream.views") {
-                m.record(self.shows.len() as f64);
-            }
-            seam.shows_batch(&self.shows, pending);
-        }
+        publish(owner, &self.shows, seam, pending);
         owner.move_shows(
             self.shows.iter().map(|s| &*s.texture),
             Shown::Submitted,
@@ -80,22 +62,60 @@ impl Shows {
     }
 }
 
+fn publish(owner: &HostTextures, shows: &[Show], seam: &mut dyn ShowSeam, pending: bool) {
+    owner.count(SHOWS, shows.len() as u64);
+    if shows.is_empty() {
+        return;
+    }
+    let _publish = pengvin_core::measurement::instruments::span_us("stream.views_us");
+    if let Some(m) = pengvin_core::measurement::instruments::metric("stream.views") {
+        m.record(shows.len() as f64);
+    }
+    seam.shows_batch(shows, pending);
+}
+
+/// the level views an upload writes through.
+struct Written {
+    texture: Arc<HostTexture>,
+    views: Arc<RetileViews>,
+}
+
+impl Written {
+    fn hold(texture: &Arc<HostTexture>) -> Option<Self> {
+        let views = texture.image()?.hold_retile_views();
+        Some(Self { texture: texture.clone(), views })
+    }
+}
+
 #[must_use = "what the ops hold is kept until the card is done with their submission"]
 #[derive(Default)]
 pub struct Sent {
+    written: Vec<Written>,
     _textures: Vec<Arc<HostTexture>>,
     _staged: Vec<Staged>,
     _images: Vec<Arc<NativeImage>>,
+}
+
+impl Drop for Sent {
+    fn drop(&mut self) {
+        for Written { texture, views } in self.written.drain(..) {
+            if let Some(image) = texture.image() {
+                image.release_retile_views(views);
+            }
+        }
+    }
 }
 
 #[must_use = "the shows are made with Recorded::submitted"]
 pub struct Recorded<'m> {
     ops: Vec<HostOp>,
     shows: Vec<Show>,
+    made: Vec<Show>,
     textures: Vec<Arc<HostTexture>>,
     inited: Vec<usize>,
     unwritten: Vec<Arc<HostTexture>>,
     images: Vec<Arc<NativeImage>>,
+    written: Vec<Written>,
     tally: Tally,
     owner: Arc<HostTextures>,
     model: &'m Model,
@@ -135,8 +155,15 @@ impl Recorded<'_> {
         self.inited.iter().map(|&i| self.textures[i].id()).collect()
     }
 
+    pub fn make_now(&mut self, seam: &mut dyn ShowSeam, now: impl Fn(u64) -> bool, pending: bool) {
+        let made: Vec<Show> = self.shows.extract_if(.., |s| now(s.handle)).collect();
+        publish(&self.owner, &made, seam, pending);
+        self.made.extend(made);
+    }
+
     pub fn submitted(mut self) -> (Sent, Shows) {
         let shows = std::mem::take(&mut self.shows);
+        let made = std::mem::take(&mut self.made);
         let owner = self.owner.clone();
         for (&what, &n) in TALLIED.iter().zip(&std::mem::take(&mut self.tally).0) {
             if n != 0 {
@@ -159,6 +186,9 @@ impl Recorded<'_> {
                 Shown::Submitted,
             );
         }
+        if !made.is_empty() {
+            owner.move_shows(made.iter().map(|s| &*s.texture), Shown::Recorded, Shown::Made);
+        }
         self.inited.clear();
         for texture in std::mem::take(&mut self.unwritten) {
             texture.mark_unwritten();
@@ -171,6 +201,7 @@ impl Recorded<'_> {
             })
             .collect();
         let sent = Sent {
+            written: std::mem::take(&mut self.written),
             _textures: std::mem::take(&mut self.textures),
             _staged: staged,
             _images: std::mem::take(&mut self.images),
@@ -183,9 +214,9 @@ impl Drop for Recorded<'_> {
     fn drop(&mut self) {
         #[cfg(debug_assertions)]
         HELD.with(|n| n.set(n.get() - 1));
-        if !self.shows.is_empty() {
+        if !self.shows.is_empty() || !self.made.is_empty() {
             self.owner.move_shows(
-                self.shows.iter().map(|s| &*s.texture),
+                self.shows.iter().chain(&self.made).map(|s| &*s.texture),
                 Shown::Recorded,
                 Shown::No,
             );
@@ -302,6 +333,7 @@ impl HostTextures {
         let mut inited = Vec::new();
         let mut unwritten: Vec<Arc<HostTexture>> = Vec::new();
         let mut images = Vec::new();
+        let mut written = Vec::new();
         let mut regions = Vec::new();
         let mut tally = Tally::default();
         let mut last_pipeline = VK_NULL_HANDLE;
@@ -337,6 +369,7 @@ impl HostTextures {
                 }
                 Step::Upload(i) => {
                     if let Op::Upload { into, upload } = &ops[i] {
+                        written.extend(Written::hold(into));
                         let pipeline = &mut last_pipeline;
                         let _timer =
                             pengvin_core::measurement::instruments::sum_ns("stream.upload_ns");
@@ -404,10 +437,12 @@ impl HostTextures {
         Recorded {
             ops,
             shows,
+            made: Vec::new(),
             textures,
             inited,
             unwritten,
             images,
+            written,
             tally,
             owner: self.clone(),
             model,

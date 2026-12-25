@@ -2,7 +2,32 @@ use super::Addresses;
 use super::lower::LoweringCtx;
 use super::ops::*;
 
+pub(crate) const TITLE_HIGH_WORD: u32 = 0x1f;
+
 impl LoweringCtx<'_> {
+    fn reads_can_leave_the_title(&self) -> bool {
+        self.opts.target.addresses == Addresses::Identity && self.harness.is_none() && self.title_space()
+    }
+
+    pub(super) fn buffer_high_word(&self, writes: bool) -> u32 {
+        if !writes && self.reads_can_leave_the_title() { 0x3FFF_0000 | TITLE_HIGH_WORD } else { 0x3FFF_FFFF }
+    }
+
+    pub(super) fn scalar_load_base(&mut self, pointer: u32) -> u32 {
+        let ty = self.b.ty_u64();
+        let pointer = if self.reads_can_leave_the_title() {
+            let word = self.b.ty_u32();
+            let (low, high) = self.unpack_u64(pointer);
+            let keep = self.b.const_u32(TITLE_HIGH_WORD);
+            let high = self.b.emit_res(OP_BITWISE_AND, word, &[high, keep]);
+            self.pack_u64(low, high)
+        } else {
+            pointer
+        };
+        let align = self.b.const_u64(!3);
+        self.b.emit_res(OP_BITWISE_AND, ty, &[pointer, align])
+    }
+
     pub(crate) fn title_va(&mut self, address: u32, bytes: u64) -> u32 {
         match self.opts.target.addresses {
             Addresses::Identity => address,
@@ -55,6 +80,9 @@ impl LoweringCtx<'_> {
     fn rebased_checked_bytes(&mut self, address: u32, bytes: u32) -> (u32, u32) {
         let u64_ty = self.b.ty_u64();
         let (offset, inside) = self.arena_offset(address, bytes);
+        if self.opts.null_window() {
+            return (self.window_address(address), inside);
+        }
         if self.opts.target.addresses == Addresses::Direct {
             return (offset, inside);
         }

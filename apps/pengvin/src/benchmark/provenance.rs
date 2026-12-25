@@ -422,6 +422,7 @@ fn env_rule(key: &str) -> Option<Rule> {
         | "__GL_SHADER_DISK_CACHE_SKIP_CLEANUP" => Rule::Bool,
         "__GL_SHADER_DISK_CACHE_MAX_SIZE" | "__GL_SHADER_DISK_CACHE_SIZE" => Rule::Unsigned,
         "MESA_SHADER_CACHE_MAX_SIZE" => Rule::Size,
+        "__GL_YIELD" => Rule::Choice(&["USLEEP", "NOTHING"]),
         "RADV_DEBUG" => Rule::Flags(&["nocache", "noibchaining", "nodcc"]),
         "RADV_EXPERIMENTAL" => Rule::Flags(&["transfer_queue"]),
         "RADV_PERFTEST" => Rule::Flags(&["localbos", "nosam", "sam"]),
@@ -479,10 +480,12 @@ fn setting_rule(key: &str) -> Option<Rule> {
         | "display.frame_warp"
         | "display.ray_regeneration"
         | "display.full_reflections"
+        | "display.sharp_sun_shadows"
         | "display.full_regeneration"
         | "display.vignette"
         | "display.heat_haze"
         | "display.colour_filter"
+        | "display.water_filter"
         | "display.depth_of_field"
         | "display.neural_automatic_mask"
         | "display.neural_skin_linked"
@@ -500,6 +503,7 @@ fn setting_rule(key: &str) -> Option<Rule> {
         | "display.ray_traced_shadows"
         | "display.radiance_cache"
         | "audio.mute"
+        | "title.docked_power"
         | "title.fast_simulation"
         | "title.fast_lighting"
         | "run.warm_objects"
@@ -519,6 +523,8 @@ fn setting_rule(key: &str) -> Option<Rule> {
         | "dev.frame_work_images"
         | "dev.marks"
         | "dev.compute_lanes"
+        | "dev.unified_nvidia"
+        | "dev.rt_cores"
         | "dev.recoded_shaders"
         | "dev.lighting_first"
         | "dev.shadow_batch"
@@ -567,7 +573,7 @@ fn setting_rule(key: &str) -> Option<Rule> {
         "display.frame_interval" => Rule::Interval,
         "display.output" => Rule::Output,
         "display.upscaler" => Rule::Choice(&["title", "fsr4", "fsr3", "dlss", "xess", "off"]),
-        "display.frame_start" => Rule::Choice(&["off", "present_timed", "gpu_timed", "gpu_wait", "anti_lag"]),
+        "display.frame_start" => Rule::Choice(&["off", "present_timed", "gpu_timed", "gpu_wait", "anti_lag", "reflex"]),
         "display.frame_latency" => Rule::Unsigned,
         // Exports from before display.frame_start carry this key; they stay readable.
         "dev.anti_lag" => Rule::Bool,
@@ -578,12 +584,14 @@ fn setting_rule(key: &str) -> Option<Rule> {
         // Exports from before graphics.lod_scale and graphics.grass_lod carry these keys; they stay readable.
         "display.detail_distance" | "display.grass_distance" => Rule::Choice(&["full", "three_quarters", "half", "quarter"]),
         crate::settings::SmallObjects::KEY => Rule::Choice(crate::settings::SmallObjects::NAMES),
+        crate::settings::FogSmoothing::KEY => Rule::Choice(crate::settings::FogSmoothing::NAMES),
         "display.tree_lod_distance" | "display.minimap_zoom" => Rule::Unsigned,
         "display.hud_scale" => Rule::Number,
         "display.hud_placement" => Rule::Choice(&["edges", "centered"]),
         "display.gamma" | "display.fov_third_person_foot" | "display.fov_third_person_vehicle"
         | "display.fov_first_person_foot" | "display.fov_first_person_vehicle" => Rule::OptionalNumber,
         crate::settings::NeuralModel::KEY => Rule::Choice(crate::settings::NeuralModel::NAMES),
+        crate::settings::NeuralLayers::KEY => Rule::Choice(crate::settings::NeuralLayers::NAMES),
         crate::settings::NeuralStyle::KEY => Rule::Choice(crate::settings::NeuralStyle::NAMES),
         crate::settings::AspectRatio::KEY => Rule::Choice(crate::settings::AspectRatio::NAMES),
         crate::settings::AntiAliasing::KEY => Rule::Choice(crate::settings::AntiAliasing::NAMES),
@@ -607,6 +615,7 @@ fn setting_rule(key: &str) -> Option<Rule> {
         "dev.targets_on_card" => Rule::Choice(&["auto", "off", "all"]),
         "audio.speakers" => Rule::Choice(&["auto", "stereo", "5.1", "7.1"]),
         "experiments.kept_mb" => Rule::KeptMb,
+        _ if key.starts_with(pengvin_core::switch::PREFIX) => Rule::Bool,
         _ if key.starts_with("experiments.") => Rule::Experiment,
         "graphics.preset" => Rule::Graphic(|value| {
             <pengvin_game::graphics_settings::Preset as serde::Deserialize>::deserialize(value).is_ok()
@@ -623,6 +632,10 @@ pub(crate) fn collect(settings: &Resolved) -> Provenance {
     let secrets = identity_secrets();
     let fact = |text| fact(text, &secrets);
     let nvrm = driver.uses_nvrm().then(driver::nvidia_version_text).flatten();
+    let radv = (!settings.driver.overrides_icd())
+        .then_some(driver.icd.as_deref())
+        .flatten()
+        .and_then(|icd| crate::setup::mesa::identity(settings, icd));
     Provenance {
         pengvin_revision: fact(Some(crate::revision::COMMIT.to_owned())),
         pengvin_dirty: dirty(),
@@ -632,6 +645,8 @@ pub(crate) fn collect(settings: &Resolved) -> Provenance {
         )),
         gpu: fact(gpu_name(driver.selected_gpu(settings, &cards))),
         driver: driver_fact(&driver, settings, &cards, nvrm.as_deref(), &secrets),
+        radv_current: radv.as_ref().map(|radv| radv.current),
+        radv_pin: radv.map(|radv| radv.pin),
         kernel_release: fact(kernel_release()),
         cache: None,
         shader_object_cache: None,
@@ -709,7 +724,7 @@ fn without_identity(text: &str, secrets: &[String]) -> String {
     text
 }
 
-fn identity_secrets() -> Vec<String> {
+pub(crate) fn identity_secrets() -> Vec<String> {
     let mut secrets: Vec<String> = ["USER", "LOGNAME", "HOSTNAME"]
         .into_iter()
         .filter_map(|key| std::env::var(key).ok())

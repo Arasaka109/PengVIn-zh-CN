@@ -333,7 +333,7 @@ macro_rules! def_vk_thunks {
                     return wrappers::vkCreateDescriptorPool(device, pInfo, pAlloc, pPool);
                 };
                 let info = VkDescriptorPoolCreateInfo { p_pool_sizes: sizes.as_ptr(), ..*asked };
-                tracing::info!(max_sets = asked.max_sets, "FidelityFX descriptor pool: 256,000 descriptors per entry");
+                tracing::info!(max_sets = asked.max_sets, per_entry = sizes[0].descriptor_count, "FidelityFX descriptor pool made smaller");
                 wrappers::vkCreateDescriptorPool(device, (&raw const info).cast(), pAlloc, pPool)
             }
         }
@@ -652,10 +652,11 @@ const _: () = assert!(std::mem::offset_of!(VkDescriptorPoolCreateInfo, pool_size
 const _: () = assert!(std::mem::offset_of!(VkDescriptorPoolCreateInfo, p_pool_sizes) == 32);
 
 fn capped_pool_sizes(max_sets: u32, sizes: &[VkDescriptorPoolSize]) -> Option<[VkDescriptorPoolSize; FFX_POOL_KINDS.len()]> {
-    if max_sets != 8000 || sizes.len() != FFX_POOL_KINDS.len() {
+    if max_sets == 0 || !max_sets.is_multiple_of(8000) || sizes.len() != FFX_POOL_KINDS.len() {
         return None;
     }
-    if !sizes.iter().zip(FFX_POOL_KINDS).all(|(size, kind)| size.kind == kind && size.descriptor_count == 4_096_000) {
+    let asked = max_sets.checked_mul(512)?;
+    if !sizes.iter().zip(FFX_POOL_KINDS).all(|(size, kind)| size.kind == kind && size.descriptor_count == asked) {
         return None;
     }
     Some(FFX_POOL_KINDS.map(|kind| VkDescriptorPoolSize { kind, descriptor_count: max_sets * 32 }))
@@ -665,6 +666,7 @@ const DEVICE_LOCAL: u32 = 0x1;
 const HOST_VISIBLE: u32 = 0x2;
 const HOST_COHERENT: u32 = 0x4;
 const HOST_CACHED: u32 = 0x8;
+const PROTECTED: u32 = 0x20;
 
 #[repr(C)]
 struct VkMemoryType {
@@ -707,6 +709,9 @@ fn prefer_device_local_host_memory(props: &mut VkPhysicalDeviceMemoryProperties)
     let host = HOST_VISIBLE | HOST_COHERENT;
     let kind = |t: &VkMemoryType| t.property_flags & (DEVICE_LOCAL | host | HOST_CACHED);
     let types = &mut props.memory_types[..(props.memory_type_count as usize).min(32)];
+    for t in types.iter_mut().filter(|t| t.property_flags & PROTECTED != 0) {
+        t.property_flags &= !DEVICE_LOCAL;
+    }
     if !types.iter().any(|t| kind(t) == DEVICE_LOCAL | host) {
         return;
     }
@@ -793,7 +798,7 @@ unsafe extern "win64" fn create_compute_pipelines_named(
         for k in 0..count as usize {
             // SAFETY: the driver wrote `count` handles, a failed one as null.
             let pipeline = unsafe { *pipelines.add(k) };
-            if pipeline != 0 && pengvin_probe::attached() {
+            if pipeline != 0 && pengvin_probe::wired() {
                 use pengvin_probe::facts::{PipelineKind, Shader, Stage};
                 let n = MADE.fetch_add(1, Ordering::Relaxed);
                 let id = (1 << 40) + n as u64;

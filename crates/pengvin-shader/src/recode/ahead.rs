@@ -17,7 +17,7 @@ const MOST_BLOCKS: usize = 512;
 const REGISTERS: usize = 256;
 const LOAD: u16 = 0;
 const BUFFER_LOAD: u16 = 8;
-const TITLE_HIGH: u32 = 1 << 14 | 0x1f;
+const TITLE_HIGH: u32 = 1 << 14 | crate::spirv::TITLE_HIGH_WORD;
 const GET_MODE: u16 = 0x12;
 const SET_MODE: u16 = 0x13;
 const SET_MODE_VALUE: u16 = 0x15;
@@ -87,6 +87,19 @@ struct Values {
 }
 
 impl Values {
+    fn read_once(&self) -> HashSet<Id> {
+        let mut once = HashSet::new();
+        let mut seen = HashSet::new();
+        for id in self.steps.iter().flat_map(Step::words) {
+            if seen.insert(id) {
+                once.insert(id);
+            } else {
+                once.remove(&id);
+            }
+        }
+        once
+    }
+
     fn id(&mut self, value: Value) -> Id {
         if let Some(&id) = self.places.get(&value) {
             return id;
@@ -536,6 +549,7 @@ impl Held {
 
 struct Batch<'a> {
     values: &'a Values,
+    read_once: &'a HashSet<Id>,
     held: Held,
     runs: Vec<(u16, Words)>,
     made: HashMap<Id, u16>,
@@ -621,8 +635,22 @@ impl Batch<'_> {
         }
         let mut args: SmallVec<[Arg; 8]> = SmallVec::new();
         let mut flag = None;
-        for (a, shape) in step.inst.args.iter().zip(&step.args) {
-            if a.sgpr() == Some(SCC) {
+        let changed = tied(&step.inst);
+        let mut to = to;
+        for (i, (a, shape)) in step.inst.args.iter().zip(&step.args).enumerate() {
+            if changed == Some(i)
+                && let Shape::Words(w) = shape
+                && let [id] = w[..]
+                && self.read_once.contains(&id)
+                && self.known(id).is_none()
+                && let Value::Part(before, _) = values.list[id as usize]
+                && values.steps[before as usize].inst.defs[0].dwords() == 1
+            {
+                self.make(before, to)?;
+                let made = self.known(id)?;
+                to = made.sgpr();
+                args.push(made);
+            } else if a.sgpr() == Some(SCC) {
                 let Shape::Words(w) = shape else { return None };
                 flag = Some(w[0]);
                 args.push(*a);
@@ -655,7 +683,7 @@ impl Batch<'_> {
             }
             defs.push(s(r, d.dwords()));
         }
-        if let Some(at) = tied(&step.inst)
+        if let Some(at) = changed
             && args[at] != defs[0]
         {
             self.out.push(mov(defs[0], args[at]));
@@ -719,6 +747,7 @@ struct Planner<'a, 'p> {
     program: &'a Program<'p>,
     shaped: &'a Shaped,
     values: &'a Values,
+    read_once: &'a HashSet<Id>,
     sites: &'a [Site],
     points: &'a [Place],
     around: &'a [Vec<bool>],
@@ -886,7 +915,7 @@ impl Planner<'_, '_> {
         for m in self.moved.iter().filter(|m| m.batch == batch) {
             self.sites[m.site].to.sgprs().for_each(|r| free.cut(r));
         }
-        let mut writer = Batch { values: self.values, held: self.held(batch), runs: vec![], made: HashMap::new(), free, out: vec![] };
+        let mut writer = Batch { values: self.values, read_once: self.read_once, held: self.held(batch), runs: vec![], made: HashMap::new(), free, out: vec![] };
         let own: Vec<(u32, Arg)> = self
             .kept
             .iter()
@@ -948,11 +977,13 @@ pub(crate) fn early(program: &mut Program<'_>) {
     let states: Vec<Vec<Id>> = points.iter().map(|&p| state_at(program, &shaped, &mut found, p)).collect();
     let blocks = &program.blocks;
     let around: Vec<Vec<bool>> = points.iter().map(|p| walk(blocks, shaped.start, Some(p.block), |b| forward(blocks, b))).collect();
+    let read_once = found.values.read_once();
     let (moved, texts) = {
         let mut planner = Planner {
             program,
             shaped: &shaped,
             values: &found.values,
+            read_once: &read_once,
             sites: &found.sites,
             points: &points,
             around: &around,

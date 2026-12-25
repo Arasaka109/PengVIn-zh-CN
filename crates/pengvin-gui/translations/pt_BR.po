@@ -129,6 +129,10 @@ msgid "Open Graphics Components"
 msgstr "Abrir Componentes gráficos"
 
 #: crates/pengvin-gui/ui/app.slint
+msgid "Use NVIDIA’s driver"
+msgstr "Usar o driver da NVIDIA"
+
+#: crates/pengvin-gui/ui/app.slint
 msgid "Choose folder…"
 msgstr "Escolher pasta…"
 
@@ -195,6 +199,46 @@ msgstr "Entrar na comunidade do PengVIn no Fluxer"
 #: crates/pengvin-gui/ui/app.slint
 msgid "View log"
 msgstr "Ver log"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "NVIDIA preview"
+msgstr "Prévia da NVIDIA"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Not ready to play. Only on Nightly."
+msgstr "Ainda não dá para jogar. Só no Nightly."
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Needs a GTX 16, RTX 20, RTX 30, RTX 40 or RTX 50 card."
+msgstr "Precisa de uma placa GTX 16, RTX 20, RTX 30, RTX 40 ou RTX 50."
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Needs Linux 7.2, 7.3 or 7.4."
+msgstr "Precisa do Linux 7.2, 7.3 ou 7.4."
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "NVIDIA’s driver comes back in 3 minutes."
+msgstr "O driver da NVIDIA volta em 3 minutos."
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Not ready to play."
+msgstr "Ainda não dá para jogar."
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Switch to Nightly"
+msgstr "Mudar para o Nightly"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Set up the preview"
+msgstr "Preparar a prévia"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Switch driver"
+msgstr "Trocar o driver"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Keep this driver"
+msgstr "Manter este driver"
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Play"
@@ -421,8 +465,8 @@ msgid "Search results"
 msgstr "Resultados da busca"
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "Find optimized settings"
-msgstr "Encontrar configurações otimizadas"
+msgid "Find optimized settings (Alpha)"
+msgstr "Buscar ajustes ideais (Alfa)"
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Reset all"
@@ -839,6 +883,70 @@ msgid "Keep ray tracing"
 msgstr "Manter o ray tracing"
 
 #: crates/pengvin-gui/ui/app.slint
+msgid "NVIDIA support is not ready to play"
+msgstr "O suporte à NVIDIA ainda não está pronto para jogar"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Your whole PC can freeze or restart"
+msgstr "Seu PC inteiro pode travar ou reiniciar"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Save your work and close everything else first."
+msgstr "Salve seu trabalho e feche todo o resto antes."
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Crashes, broken graphics and low frame rates"
+msgstr "Quedas, imagem quebrada e taxa de quadros baixa"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "NVIDIA’s driver is replaced until you restart"
+msgstr "O driver da NVIDIA é trocado até você reiniciar"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "CUDA and NVENC stop working meanwhile."
+msgstr "CUDA e NVENC não funcionam nesse meio-tempo."
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Crash reports are sent"
+msgstr "Relatórios de falha são enviados"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "This turns on stability reports in Privacy."
+msgstr "Isso liga os relatórios de estabilidade em Privacidade."
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "I saved my work and my PC may crash"
+msgstr "Salvei meu trabalho e sei que meu PC pode travar"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Go back"
+msgstr "Voltar"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Start anyway"
+msgstr "Começar mesmo assim"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Go back to NVIDIA’s driver?"
+msgstr "Voltar ao driver da NVIDIA?"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Switch to the preview’s driver?"
+msgstr "Trocar para o driver da prévia?"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Your programs close and you are logged out."
+msgstr "Seus programas fecham e sua sessão é encerrada."
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Log in again within 3 minutes to keep it until you restart. If the screen stays dark, wait: NVIDIA’s driver comes back by itself."
+msgstr "Entre de novo em até 3 minutos para mantê-lo até reiniciar. Se a tela ficar escura, espere: o driver da NVIDIA volta sozinho."
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Switch and log out"
+msgstr "Trocar e sair"
+
+#: crates/pengvin-gui/ui/app.slint
 msgid "Driver, upscalers, and runtime components"
 msgstr "Driver, upscalers e componentes de execução"
 
@@ -857,6 +965,10 @@ msgstr "Não mostrar de novo"
 #: crates/pengvin-gui/ui/app.slint
 msgid "The graphics driver the title runs on. Required on AMD cards."
 msgstr "O driver de vídeo em que o jogo roda. Obrigatório em placas AMD."
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "The kernel side of the NVIDIA preview."
+msgstr "A parte do kernel da prévia da NVIDIA."
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "AMD's upscaler: a sharper picture from a lower render resolution."
@@ -881,9 +993,9 @@ msgid "NVIDIA's upscaler, for GeForce RTX cards."
 msgstr "O upscaler da NVIDIA, para placas GeForce RTX."
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "NVIDIA's frame generation, for GeForce RTX 40 cards and newer."
+msgid "NVIDIA's frame generation, for GeForce RTX 30 cards and newer."
 msgstr ""
-"A geração de quadros da NVIDIA, para placas GeForce RTX 40 e mais novas."
+"A geração de quadros da NVIDIA, para placas GeForce RTX 30 e mais novas."
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Intel's upscaler, for most recent cards."
@@ -972,6 +1084,10 @@ msgstr "Resolução"
 #: crates/pengvin-gui/ui/app.slint
 msgid "Console"
 msgstr "Console"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Suggested for {card}."
+msgstr "Sugerido para {card}."
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Lighter on the card."
@@ -2088,6 +2204,22 @@ msgid "About {setting}"
 msgstr "Sobre {setting}"
 
 #: crates/pengvin-gui/ui/mods.slint
+msgid "Show all mods"
+msgstr "Mostrar todos os mods"
+
+#: crates/pengvin-gui/ui/mods.slint
+msgid "Show favorites only"
+msgstr "Mostrar só os favoritos"
+
+#: crates/pengvin-gui/ui/mods.slint
+msgid "Remove from favorites"
+msgstr "Remover dos favoritos"
+
+#: crates/pengvin-gui/ui/mods.slint
+msgid "Add to favorites"
+msgstr "Adicionar aos favoritos"
+
+#: crates/pengvin-gui/ui/mods.slint
 msgid "Built in"
 msgstr "Integrado"
 
@@ -2116,8 +2248,20 @@ msgid "Search by mod, author or API"
 msgstr "Buscar por mod, autor ou API"
 
 #: crates/pengvin-gui/ui/mods.slint
+msgid "By name"
+msgstr "Por nome"
+
+#: crates/pengvin-gui/ui/mods.slint
+msgid "Enabled first"
+msgstr "Ativados primeiro"
+
+#: crates/pengvin-gui/ui/mods.slint
 msgid "No matching mods"
 msgstr "Nenhum mod encontrado"
+
+#: crates/pengvin-gui/ui/mods.slint
+msgid "No favorites yet"
+msgstr "Nenhum favorito ainda"
 
 #: crates/pengvin-gui/ui/mods.slint
 msgid "Reading mods…"
@@ -2142,6 +2286,10 @@ msgstr "Escolher pasta"
 #: crates/pengvin-gui/ui/mods.slint
 msgid "Run logs"
 msgstr "Logs de execução"
+
+#: crates/pengvin-gui/ui/mods.slint
+msgid "Remove disabled mods ({count})"
+msgstr "Remover mods desativados ({count})"
 
 #: crates/pengvin-gui/ui/mods.slint
 msgid "Stop using folder"
@@ -2256,6 +2404,14 @@ msgid "Search mods, authors or category"
 msgstr "Buscar mods, autores ou categoria"
 
 #: crates/pengvin-gui/ui/mods.slint
+msgid "Catalog order"
+msgstr "Ordem do catálogo"
+
+#: crates/pengvin-gui/ui/mods.slint
+msgid "Newest first"
+msgstr "Mais recentes"
+
+#: crates/pengvin-gui/ui/mods.slint
 msgid "Loading catalog…"
 msgstr "Carregando o catálogo…"
 
@@ -2282,6 +2438,10 @@ msgstr "+1 fonte"
 #: crates/pengvin-gui/ui/mods.slint
 msgid "+{count} sources"
 msgstr "+{count} fontes"
+
+#: crates/pengvin-gui/ui/mods.slint
+msgid "Updated {when}"
+msgstr "Atualizado {when}"
 
 #: crates/pengvin-gui/ui/mods.slint
 msgid "Remove {mod} from your mods folder?"
@@ -2453,6 +2613,10 @@ msgid "Try a different name or author."
 msgstr "Tente outro nome ou autor."
 
 #: crates/pengvin-gui/ui/mods.slint
+msgid "Star a mod to list it here."
+msgstr "Marque um mod com a estrela para ele aparecer aqui."
+
+#: crates/pengvin-gui/ui/mods.slint
 msgid "Fix the config file to manage mods."
 msgstr "Corrija o arquivo de configuração para gerenciar os mods."
 
@@ -2531,6 +2695,18 @@ msgstr "Parar de usar esta pasta?"
 #: crates/pengvin-gui/ui/mods.slint
 msgid "Stop using it"
 msgstr "Parar de usar"
+
+#: crates/pengvin-gui/ui/mods.slint
+msgid "Remove {mod}?"
+msgstr "Remover {mod}?"
+
+#: crates/pengvin-gui/ui/mods.slint
+msgid "Needed by {mods}."
+msgstr "Necessário para {mods}."
+
+#: crates/pengvin-gui/ui/mods.slint
+msgid "Settings are kept for the next install."
+msgstr "As configurações ficam guardadas para a próxima instalação."
 
 #: crates/pengvin-gui/ui/optimizer.slint
 msgid "Favor performance"
@@ -2643,6 +2819,10 @@ msgstr "Mantenha suas configurações atuais."
 #: crates/pengvin-gui/ui/optimizer.slint
 msgid "Your settings already match."
 msgstr "Suas configurações já são essas."
+
+#: crates/pengvin-gui/ui/optimizer.slint
+msgid "Find optimized settings"
+msgstr "Encontrar configurações otimizadas"
 
 #: crates/pengvin-gui/ui/optimizer.slint
 msgid "Compare settings"
@@ -4132,8 +4312,16 @@ msgid ""
 msgstr "Muda como o modelo preenche detalhes como fios de cabelo e tecido."
 
 #: apps/pengvin/src/graphics_ui/impact.rs
-msgid "Silver Aardwold is larger than Small FP8 and may use more video memory."
-msgstr "Silver Aardwold é maior que Small FP8 e pode usar mais memória de vídeo."
+msgid "Silver Aardwold needs more GPU time than Small FP8, and the optimized models need less."
+msgstr "Silver Aardwold exige mais da GPU que Small FP8, e os modelos otimizados exigem menos."
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Lower levels change fine texture slightly compared with the full model."
+msgstr "Níveis mais baixos mudam um pouco a textura fina em relação ao modelo completo."
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Each step down saves a little GPU time."
+msgstr "Cada nível abaixo economiza um pouco de tempo da GPU."
 
 #: apps/pengvin/src/graphics_ui/impact.rs
 msgid ""
@@ -4488,15 +4676,12 @@ msgid "Showing or hiding these controls leaves rendering speed unchanged."
 msgstr "Mostrar ou esconder esses controles não muda a velocidade de renderização."
 
 #: apps/pengvin/src/graphics_ui/impact.rs
-msgid ""
-"Replaces individual graphics choices with a console's lighting and detail "
-"levels."
-msgstr "Troca as escolhas gráficas individuais pelos níveis de iluminação e detalhe de um console."
+msgid "Replaces individual graphics choices with a console's detail, or less on Handheld."
+msgstr "Troca cada ajuste gráfico pelo nível de detalhe de um console, ou menos no Portátil."
 
 #: apps/pengvin/src/graphics_ui/impact.rs
-msgid ""
-"Series S saves video memory, while PS5 Pro adds costly ray-traced shadows."
-msgstr "Series S economiza memória de vídeo; PS5 Pro adiciona sombras com ray tracing, que são pesadas."
+msgid "Handheld is the fastest, while PS5 Pro adds costly ray-traced shadows."
+msgstr "Portátil é o mais rápido; PS5 Pro adiciona sombras com ray tracing, que são pesadas."
 
 #: apps/pengvin/src/graphics_ui/impact.rs
 msgid ""
@@ -5066,12 +5251,12 @@ msgid "Taking more samples can cost GPU time on reflective surfaces."
 msgstr "Usar mais amostras pode custar tempo de GPU em superfícies reflexivas."
 
 #: apps/pengvin/src/graphics_ui/impact.rs
-msgid "Lets the title shade selected passes at coarser pixel rates."
-msgstr "Permite que o jogo sombreie algumas etapas com menos detalhe por pixel."
+msgid "Blurs textures, which can shimmer in motion."
+msgstr "Borra as texturas, que podem tremer em movimento."
 
 #: apps/pengvin/src/graphics_ui/impact.rs
-msgid "Can save a small amount of GPU work on devices with hardware VRS."
-msgstr "Pode poupar um pouco da GPU em placas com VRS por hardware."
+msgid "Saves GPU time on cards with hardware VRS."
+msgstr "Poupa tempo de GPU em placas com VRS por hardware."
 
 #: apps/pengvin/src/graphics_ui/impact.rs
 msgid "Lets the GPU copy new scenery while drawing, keeping detail the same."
@@ -5189,6 +5374,14 @@ msgid ""
 msgstr "A opção em si custa pouco, mas a nova câmera pode mudar a carga da GPU."
 
 #: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Keeps the picture as it is."
+msgstr "Mantém a imagem como está."
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Raises FPS where the graphics are the limit, with more heat and fan noise."
+msgstr "Aumenta o FPS quando a GPU é o limite, com mais calor e barulho."
+
+#: apps/pengvin/src/graphics_ui/impact.rs
 msgid "Prepares effects ahead of time without changing how they look."
 msgstr "Prepara os efeitos antes, sem mudar a aparência deles."
 
@@ -5224,6 +5417,10 @@ msgstr "Usa shaders mais rápidos, feitos para manter as mesmas cores, iluminaç
 #: apps/pengvin/src/graphics_ui/impact.rs
 msgid "Auto can speed up selected effects and On tries all compatible shaders."
 msgstr "Automático pode acelerar alguns efeitos; Ligado tenta todos os shaders compatíveis."
+
+#: apps/pengvin/src/graphics_ui/suggested.rs
+msgid "Suggested for {card}: {value}."
+msgstr "Sugerido para {card}: {value}."
 
 #: apps/pengvin/src/graphics_ui.rs
 msgid "Applies on next launch."
@@ -6684,6 +6881,10 @@ msgid "The benchmark ended without FPS results."
 msgstr "O benchmark terminou sem resultados de FPS."
 
 #: apps/pengvin/src/gui/mod.rs
+msgid "Your PC stopped during your last session."
+msgstr "Seu PC parou durante sua última sessão."
+
+#: apps/pengvin/src/gui/mod.rs
 msgid "System language"
 msgstr "Idioma do sistema"
 
@@ -6905,6 +7106,10 @@ msgstr "Escolher uma pasta"
 #: apps/pengvin/src/gui/mods/offer.rs
 msgid "Switching it on takes a few minutes the first time."
 msgstr "Ativar leva alguns minutos na primeira vez."
+
+#: apps/pengvin/src/gui/mods/tidy.rs
+msgid "Removed {count} mods."
+msgstr "{count} mods removidos."
 
 #: apps/pengvin/src/gui/mods/update.rs
 msgid "Stopping after {mod}…"
@@ -7195,6 +7400,14 @@ msgstr "A foto mudou. Nada foi excluído."
 msgid "Couldn’t delete the photo: {error}"
 msgstr "Não foi possível excluir a foto: {error}"
 
+#: apps/pengvin/src/gui/preview.rs
+msgid "Building the driver. You are logged out when it’s ready."
+msgstr "Montando o driver. Quando terminar, sua sessão é encerrada."
+
+#: apps/pengvin/src/gui/preview.rs
+msgid "The graphics card stopped in your last session."
+msgstr "A placa de vídeo parou na sua última sessão."
+
 #: apps/pengvin/src/gui/priority.rs
 msgid "CPU priority is on."
 msgstr "A prioridade de CPU está ligada."
@@ -7479,6 +7692,10 @@ msgstr "Não foi possível apagar o registro: {error}"
 #: apps/pengvin/src/gui/privacy.rs
 msgid "Couldn’t save the choice: {error}"
 msgstr "Não foi possível salvar a escolha: {error}"
+
+#: apps/pengvin/src/gui/preview.rs
+msgid "Could not switch the driver: {why}"
+msgstr "Não foi possível trocar o driver: {why}"
 
 #: apps/pengvin/src/gui/privacy.rs
 msgid "Couldn’t delete everything: {error}"
@@ -8192,6 +8409,10 @@ msgid "Update DLSSNR-AMD in Graphics Components to unlock tuning."
 msgstr "Atualize o DLSSNR-AMD em Componentes gráficos para liberar os ajustes."
 
 #: apps/pengvin/src/gui/view.rs
+msgid "Update DLSSNR-AMD in Graphics Components to unlock the optimized models."
+msgstr "Atualize o DLSSNR-AMD em Componentes gráficos para liberar os modelos otimizados."
+
+#: apps/pengvin/src/gui/view.rs
 msgid "Level default is 90% in Ultra, 100% otherwise."
 msgstr "O padrão do nível é 90% no Ultra e 100% nos demais."
 
@@ -8384,6 +8605,14 @@ msgid "Install Patched NVK in Graphics Components."
 msgstr "Instale o Patched NVK em Componentes gráficos."
 
 #: apps/pengvin/src/gui/view.rs
+msgid "Couldn’t download {driver}"
+msgstr "Não foi possível baixar {driver}"
+
+#: apps/pengvin/src/gui/view.rs
+msgid "Couldn’t build {driver}"
+msgstr "Não foi possível compilar {driver}"
+
+#: apps/pengvin/src/gui/view.rs
 msgid "Invalid setting: {key}"
 msgstr "Configuração inválida: {key}"
 
@@ -8436,6 +8665,14 @@ msgid "{problem}. Run this, then reconnect the controller."
 msgstr "{problem}. Rode isto e reconecte o controle."
 
 #: apps/pengvin/src/gui/view.rs
+msgid "GPU crash dump"
+msgstr "Dump da falha da GPU"
+
+#: apps/pengvin/src/gui/view.rs
+msgid "Blocked by the system. Run this to save the next one."
+msgstr "O sistema bloqueou. Rode isto para salvar o próximo."
+
+#: apps/pengvin/src/gui/view.rs
 msgid "1 file missing."
 msgstr "Falta 1 arquivo."
 
@@ -8444,9 +8681,8 @@ msgid "{count} files missing."
 msgstr "Faltam {count} arquivos."
 
 #: apps/pengvin/src/gui/view.rs
-msgid "NVIDIA: not playable yet, with very low frame rates and visual errors."
-msgstr ""
-"NVIDIA: ainda não jogável, com taxas de quadros muito baixas e erros visuais."
+msgid "NVIDIA preview: expect crashes, broken graphics and low frame rates."
+msgstr "Prévia da NVIDIA: espere quedas, imagem quebrada e taxa de quadros baixa."
 
 #: apps/pengvin/src/gui/view.rs
 msgid "Resizable BAR on"
@@ -8491,6 +8727,10 @@ msgstr ""
 #: apps/pengvin/src/gui/view.rs
 msgid "Configuration error"
 msgstr "Erro de configuração"
+
+#: apps/pengvin/src/gui/view.rs
+msgid "NVIDIA preview, not ready to play"
+msgstr "Prévia da NVIDIA, ainda não dá para jogar"
 
 #: apps/pengvin/src/gui/view.rs
 msgid "PCIe lanes reduced"
@@ -8656,6 +8896,10 @@ msgid "Ended before the computer ran out of memory"
 msgstr "Encerrado antes de o computador ficar sem memória"
 
 #: apps/pengvin/src/gui/view.rs
+msgid "{file} is missing"
+msgstr "{file} está faltando"
+
+#: apps/pengvin/src/gui/view.rs
 msgid "{file} is damaged"
 msgstr "{file} está danificado"
 
@@ -8678,6 +8922,10 @@ msgstr "GPU sem memória: Resizable BAR desligado"
 #: apps/pengvin/src/gui/view.rs
 msgid "GPU out of memory"
 msgstr "GPU sem memória"
+
+#: apps/pengvin/src/gui/view.rs
+msgid "GPU device lost: restart the computer"
+msgstr "Dispositivo da GPU perdido: reinicie o computador"
 
 #: apps/pengvin/src/gui/view.rs
 msgid "GPU device lost"
@@ -8714,6 +8962,10 @@ msgstr "Obrigatório para este perfil"
 #: apps/pengvin/src/gui/view.rs
 msgid "Not used by this profile"
 msgstr "Não usado por este perfil"
+
+#: apps/pengvin/src/gui/view.rs
+msgid "Needs setup for these settings"
+msgstr "Precisa ser preparado para estas configurações"
 
 #: apps/pengvin/src/gui/view.rs
 msgid "Installs before launch"
@@ -9090,13 +9342,50 @@ msgstr ""
 "Para compilar estes mods, escolha outra pasta de mods nas Configurações: "
 "esta pertence ao seu PengVIn instalado."
 
+#: apps/pengvin/src/run/nouveau.rs
+msgid "The desktop needs your distribution’s NVK driver first: install vulkan-nouveau, or mesa-vulkan-drivers."
+msgstr "A área de trabalho precisa antes do driver NVK da sua distribuição: instale vulkan-nouveau ou mesa-vulkan-drivers."
+
+#: apps/pengvin/src/run/nouveau.rs
+msgid "Nobody kept the driver within 3 minutes, so NVIDIA’s came back."
+msgstr "Ninguém manteve o driver em 3 minutos, então o da NVIDIA voltou."
+
+#: apps/pengvin/src/run/nouveau.rs
+msgid "The switch failed, so NVIDIA’s driver came back."
+msgstr "A troca falhou, então o driver da NVIDIA voltou."
+
+#: apps/pengvin/src/run/nouveau.rs
+msgid "Secure Boot needs a key enrolled on this PC to sign PengVIn’s module. Without one, turn it off in the BIOS."
+msgstr "O Secure Boot precisa de uma chave cadastrada neste PC para assinar o módulo do PengVIn. Sem ela, desligue-o na BIOS."
+
+#: apps/pengvin/src/run/nouveau.rs
+msgid "With Secure Boot on, switch the driver in the launcher."
+msgstr "Com o Secure Boot ligado, troque o driver pelo launcher."
+
+#: apps/pengvin/src/run/nouveau.rs
+msgid "The driver did not build. The log is /var/lib/pengvin/nouveau/build.log."
+msgstr "O driver não pôde ser montado. O registro está em /var/lib/pengvin/nouveau/build.log."
+
+#: apps/pengvin/src/run/nouveau.rs
+msgid "A switch is still waiting for you to log in."
+msgstr "Uma troca ainda está esperando você entrar na sessão."
+
+#: apps/pengvin/src/run/nouveau.rs
+msgid "This PC has no login screen to come back to. Use “pengvin driver” from a console."
+msgstr "Este PC não tem tela de login para onde voltar. Use “pengvin driver” em um console."
+
+#: apps/pengvin/src/run/nouveau.rs
+msgid "This desktop didn’t ask for your password."
+msgstr "Esta área de trabalho não pediu sua senha."
+
+#: apps/pengvin/src/run/nouveau.rs
+msgid "The switch did not start."
+msgstr "A troca não começou."
+
 #: apps/pengvin/src/settings/experiments.rs
 msgid ""
-"Groups compatible shadows on NVIDIA (On only) or discrete RDNA 2–4 cards "
-"(patched RADV), plus opaque materials on RX 7000."
-msgstr ""
-"Agrupa sombras compatíveis na NVIDIA (só Ligado) ou em placas dedicadas RDNA"
-" 2–4 (Patched RADV), e também materiais opacos na RX 7000."
+"Groups compatible shadows on NVIDIA (On only) or discrete RDNA 2, RDNA 3 and RDNA 4 cards (patched RADV), plus opaque materials on RDNA 3."
+msgstr "Agrupa sombras compatíveis na NVIDIA (só Ligado) ou em placas RDNA 2 dedicadas, RDNA 3 e RDNA 4 (Patched RADV), e também materiais opacos na RDNA 3."
 
 #: apps/pengvin/src/settings/experiments.rs
 msgid "Shadow batch"
@@ -9339,6 +9628,14 @@ msgstr ""
 "deixa o Linux decidir."
 
 #: apps/pengvin/src/settings.rs
+msgid "Docked power"
+msgstr "Potência na tomada"
+
+#: apps/pengvin/src/settings.rs
+msgid "Lets the Xbox Ally X use 45 W while it is plugged in. Needs CPU priority."
+msgstr "Deixa o Xbox Ally X usar 45 W enquanto está na tomada. Precisa da prioridade de CPU."
+
+#: apps/pengvin/src/settings.rs
 msgid ""
 "First person as the fourth step of the View button's camera, and an entry of "
 "the camera menu."
@@ -9364,11 +9661,11 @@ msgstr "Simulação rápida"
 
 #: apps/pengvin/src/settings.rs
 msgid ""
-"Higher frame rate by updating global illumination, dynamic ray geometry, and "
-"distant shadows less aggressively."
+"Higher frame rate. Indirect light, distant shadows and transparent effects "
+"are less precise."
 msgstr ""
-"Mais quadros por segundo. A luz indireta e as sombras distantes ficam menos "
-"precisas."
+"Mais quadros por segundo. A luz indireta, as sombras distantes e os efeitos "
+"transparentes ficam menos precisos."
 
 #: apps/pengvin/src/settings.rs
 msgid "Fast lighting"
@@ -9567,6 +9864,14 @@ msgid "Changes the neural rendering model on the next launch."
 msgstr "Troca o modelo de renderização neural no próximo início."
 
 #: apps/pengvin/src/settings.rs
+msgid "Model quality"
+msgstr "Qualidade do modelo"
+
+#: apps/pengvin/src/settings.rs
+msgid "Lower is faster and stays close to the full model."
+msgstr "Mais baixa é mais rápida e fica perto do modelo completo."
+
+#: apps/pengvin/src/settings.rs
 msgid "Style"
 msgstr "Estilo"
 
@@ -9697,8 +10002,8 @@ msgid "Pause below 30 base FPS"
 msgstr "Pausar abaixo de 30 FPS base"
 
 #: apps/pengvin/src/settings.rs
-msgid "Resumes above 40 base FPS."
-msgstr "Volta acima de 40 FPS base."
+msgid "Resumes above 40 base FPS, or close to your FPS limit when it is lower."
+msgstr "Volta acima de 40 FPS base, ou perto do teu limite de FPS quando ele é menor."
 
 #: apps/pengvin/src/settings.rs
 msgid "XeFG async compute"
@@ -10107,8 +10412,16 @@ msgid "Small FP8"
 msgstr "Small FP8"
 
 #: apps/pengvin/src/settings.rs
+msgid "Small FP8 Optimized"
+msgstr "Small FP8 otimizado"
+
+#: apps/pengvin/src/settings.rs
 msgid "Silver Aardwold"
 msgstr "Silver Aardwold"
+
+#: apps/pengvin/src/settings.rs
+msgid "Silver Aardwold Optimized"
+msgstr "Silver Aardwold otimizado"
 
 #: apps/pengvin/src/settings.rs
 msgid "Standard"
@@ -10772,6 +11085,22 @@ msgid "Compute lanes"
 msgstr "Filas de computação"
 
 #: apps/pengvin/src/settings.rs
+msgid "Shared memory on NVIDIA"
+msgstr "Memória compartilhada na NVIDIA"
+
+#: apps/pengvin/src/settings.rs
+msgid "Leaves more video memory free on NVIDIA cards, using more system RAM."
+msgstr "Deixa mais memória de vídeo livre em placas NVIDIA, usando mais RAM do sistema."
+
+#: apps/pengvin/src/settings.rs
+msgid "Ray tracing cores on NVIDIA"
+msgstr "Núcleos de ray tracing na NVIDIA"
+
+#: apps/pengvin/src/settings.rs
+msgid "Traces rays faster on NVIDIA cards. Needs shared memory."
+msgstr "Traça raios mais rápido em placas NVIDIA. Precisa da memória compartilhada."
+
+#: apps/pengvin/src/settings.rs
 msgid ""
 "Runs the title's own shader code on the card where the driver supports it. "
 "Off translates every shader."
@@ -11312,8 +11641,20 @@ msgid "Extracting the DLSSNR-AMD model…"
 msgstr "Extraindo o modelo do DLSSNR-AMD…"
 
 #: apps/pengvin/src/setup/dlssnr.rs
+msgid "Preparing the optimized DLSSNR-AMD models…"
+msgstr "Preparando os modelos otimizados do DLSSNR-AMD…"
+
+#: apps/pengvin/src/setup/dlssnr.rs
 msgid "Building the DLSSNR-AMD Vulkan adapter…"
 msgstr "Compilando o adaptador Vulkan do DLSSNR-AMD…"
+
+#: apps/pengvin/src/setup/kernels.rs
+msgid "Downloading NVIDIA's kernel compiler…"
+msgstr "Baixando o compilador de kernels da NVIDIA…"
+
+#: apps/pengvin/src/setup/kernels.rs
+msgid "Compiling DLSS kernels for {name}…"
+msgstr "Compilando kernels do DLSS para {name}…"
 
 #: apps/pengvin/src/setup/mesa.rs
 msgid "Rebuilding Patched RADV after a system update…"
@@ -11336,6 +11677,10 @@ msgid "Building FSR multi-frame generation…"
 msgstr "Compilando o FSR Multi-Frame Generation…"
 
 #: apps/pengvin/src/setup/mod.rs
+msgid "Nouveau module"
+msgstr "Módulo Nouveau"
+
+#: apps/pengvin/src/setup/mod.rs
 msgid "Neural rendering (DLSSNR-AMD)"
 msgstr "Renderização neural (DLSSNR-AMD)"
 
@@ -11346,6 +11691,30 @@ msgstr "Salvando {name}…"
 #: apps/pengvin/src/setup/mod.rs
 msgid "Removing {name}…"
 msgstr "Removendo {name}…"
+
+#: apps/pengvin/src/setup/nouveau.rs
+msgid "The Nouveau module builds on Linux 7.2, 7.3 and 7.4 only."
+msgstr "O módulo Nouveau só compila no Linux 7.2, 7.3 e 7.4."
+
+#: apps/pengvin/src/setup/nouveau.rs
+msgid "The kernel’s source on this PC was changed. Set up the preview again."
+msgstr "O código do kernel neste PC foi alterado. Prepare a prévia de novo."
+
+#: apps/pengvin/src/setup/nouveau.rs
+msgid "Install the headers of the kernel you are running (linux-headers or kernel-devel), then try again."
+msgstr "Instale os headers do kernel que você está usando (linux-headers ou kernel-devel) e tente de novo."
+
+#: apps/pengvin/src/setup/nouveau.rs
+msgid "Building the Nouveau module…"
+msgstr "Compilando o módulo Nouveau…"
+
+#: apps/pengvin/src/setup/nouveau.rs
+msgid "Downloading the kernel’s source…"
+msgstr "Baixando o código-fonte do kernel…"
+
+#: apps/pengvin/src/setup/nouveau.rs
+msgid "Unpacking the kernel’s source…"
+msgstr "Extraindo o código-fonte do kernel…"
 
 #: apps/pengvin/src/setup/nvidia.rs
 msgid "Downloading the DLSS model builder…"
@@ -11514,6 +11883,10 @@ msgstr "Inferior direito"
 #: crates/pengvin-game/src/frame_rate.rs
 msgid "10 ms"
 msgstr "10 ms"
+
+#: crates/pengvin-game/src/graphics_settings.rs
+msgid "Handheld"
+msgstr "Portátil"
 
 #: crates/pengvin-game/src/graphics_settings.rs
 msgid "Xbox Series S"
@@ -12126,8 +12499,8 @@ msgid "Variable Rate Shading"
 msgstr "Variable Rate Shading"
 
 #: crates/pengvin-game/src/graphics_settings.rs
-msgid "PengVIn currently shades every pixel."
-msgstr "O PengVIn hoje sombreia todos os pixels."
+msgid "Shades the ground, scenery and plants in blocks of pixels, which is faster but blurs textures."
+msgstr "Sombreia chão, cenário e plantas em blocos de pixels, o que é mais rápido mas borra as texturas."
 
 #: crates/pengvin-game/src/graphics_settings.rs
 msgid "Time of Day Quality"
@@ -12329,6 +12702,10 @@ msgstr "GPU Wait"
 #: crates/pengvin-vk/src/settings.rs
 msgid "AMD Anti-Lag 2"
 msgstr "AMD Anti-Lag 2"
+
+#: crates/pengvin-vk/src/settings.rs
+msgid "NVIDIA Reflex"
+msgstr "NVIDIA Reflex"
 
 #: crates/pengvin-vk/src/settings.rs
 msgid "Each range"
@@ -12564,6 +12941,10 @@ msgid "Another installation is running."
 msgstr "Outra instalação já está em andamento."
 
 #: apps/pengvin-installer/setup.sh
+msgid "NVIDIA cards only run on Nightly, as a preview that is not ready to play."
+msgstr "Placas NVIDIA só funcionam no Nightly, como uma prévia que ainda não está pronta para jogar."
+
+#: apps/pengvin-installer/setup.sh
 msgid ""
 "No AMD graphics card detected. The stable release requires AMD RDNA 2 or "
 "newer."
@@ -12625,3 +13006,7 @@ msgstr "Rust {version}"
 
 #~ msgid "Diagnostic"
 #~ msgstr "Diagnóstico"
+
+#: apps/pengvin/src/run/record.rs
+msgid "The graphics card did not recover. Restart the computer."
+msgstr "A placa de vídeo não se recuperou. Reinicie o computador."

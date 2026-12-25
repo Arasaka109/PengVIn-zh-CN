@@ -4,11 +4,10 @@ use crate::d3d12x::compiler;
 pub(super) fn draw(
     vk: &'static backend::VkBackend,
     template: &GraphicsTemplate,
-    targets: Targets,
+    (targets, mip_bias): (Targets, i16),
     key: [u8; 32],
     plan: &[Planned],
     make: &mut MakeStage<'_>,
-    mut select: impl FnMut(&Planned) -> Option<MadeStage>,
 ) -> Result<Vec<MadeStage>, Refusal> {
     let registry = objects::Registry::global();
     if plan.len() < 2
@@ -20,26 +19,18 @@ pub(super) fn draw(
             .nth(1)
             .is_none()
     {
-        return plan
-            .iter()
-            .map(|p| select(p).map_or_else(|| make(p), Ok))
-            .collect();
+        return plan.iter().map(make).collect();
     }
-    let ready: smallvec::SmallVec<[Option<MadeStage>; 3]> = plan.iter().map(&mut select).collect();
     let partner = plan
         .iter()
         .enumerate()
-        .filter(|&(index, p)| {
-            ready[index].is_none()
-                && matches!(p.source, Source::Title(_))
-                && !objects::warm::current_ready(vk, &p.input)
-        })
+        .filter(|(_, p)| matches!(p.source, Source::Title(_)) && !objects::warm::current_ready(vk, &p.input))
         .nth(1);
     let offered = partner.and_then(|(index, &expected)| {
         let programs = Arc::clone(&template.programs);
         let state = template.state.clone();
         let slot = compiler::offer_stage(move || {
-            let staging = Staging::new(&programs, &state, &targets);
+            let staging = Staging::new(&programs, &state, &targets, mip_bias);
             if staging.key() != key {
                 return None;
             }
@@ -58,11 +49,7 @@ pub(super) fn draw(
         Some((index, slot))
     });
     let mut stages = Vec::with_capacity(plan.len());
-    for (index, (planned, stage)) in plan.iter().zip(ready).enumerate() {
-        if let Some(stage) = stage {
-            stages.push(stage);
-            continue;
-        }
+    for (index, planned) in plan.iter().enumerate() {
         if let Some((at, slot)) = &offered
             && index == *at
         {

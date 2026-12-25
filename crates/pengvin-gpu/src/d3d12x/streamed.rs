@@ -14,6 +14,7 @@ pub use crate::d3d12x::streamed_textures::handles::{HANDLE, is_handle};
 pub use crate::d3d12x::streamed_textures::kept::{Content, Room, Stats as KeptStats};
 pub use crate::d3d12x::streamed_textures::{Destination, Hold, Kind, Premise, Range, Unshown, UnshownWhy};
 
+use crate::d3d12x::descriptors::DescriptorBackend;
 use crate::d3d12x::descriptors::handle_views::HandleView;
 use crate::d3d12x::descriptors::handle_views::card::Card;
 use crate::d3d12x::descriptors::handle_views::native::NativeViews;
@@ -26,6 +27,8 @@ use crate::vk::image::{NativeImageDesc, dxgi_format_info};
 use crate::vk::retile::GpuRetiler;
 
 pub use pengvin_core::gpu::streamed::{Desc, Loaded, MipStream, Note, Reader};
+
+mod homes;
 
 static FRONT: OnceLock<Box<Front>> = OnceLock::new();
 
@@ -40,17 +43,24 @@ pub fn start() -> Result<&'static dyn MipStream, String> {
     let backend = crate::d3d12x::backend::get().ok_or("no Vulkan backend")?;
     let ctx = backend.ctx;
     ctx.retiler().map_err(|why| why.to_string())?;
+    let started = FRONT.get().is_some();
     let service = FRONT.get_or_init(|| {
         let hosts = HostTextures::after_submissions(ctx);
-        let card = match &backend.descriptors {
-            crate::d3d12x::descriptors::DescriptorBackend::Indexed(indexed) => Card::Indexed(ctx, indexed.clone()),
-            crate::d3d12x::descriptors::DescriptorBackend::Native(native) => Card::Native(Box::new(NativeViews::new(ctx, native))),
+        let (card, share_shown) = match (&backend.descriptors, backend.descriptors.native()) {
+            (_, Some(native)) => (Card::Native(Box::new(NativeViews::new(ctx, native))), false),
+            (DescriptorBackend::Indexed(indexed), None) if indexed.numbered() => {
+                (Card::Native(Box::new(NativeViews::numbered(ctx, indexed.clone()))), true)
+            }
+            (DescriptorBackend::Indexed(indexed), None) => (Card::Indexed(ctx, indexed.clone()), true),
+            (DescriptorBackend::Native(_), None) => unreachable!("native descriptors make their own words"),
         };
-        let share_shown = matches!(card, Card::Indexed(..));
         let front = Front::new(hosts, HandleViews::after_lists(card), maker());
         front.keep(kept_cap(), share_shown, card_room);
         Box::new(front)
     });
+    if !started {
+        homes::start(service);
+    }
     let hosts = service.hosts.clone();
     let ahead = pengvin_linux::thread::spawn(pengvin_linux::thread::Class::Io, "texture staging", 0, move || {
         crate::topology::pin_background_worker();
@@ -193,14 +203,8 @@ fn kept_given(texture: &HostTexture) -> bool {
 }
 
 fn card_room(hosts: &HostTextures) -> Option<Room> {
-    use crate::vk::ffi::VK_MEMORY_HEAP_DEVICE_LOCAL_BIT;
     let ctx = hosts.ctx();
-    let props = &ctx.memory_properties;
-    let heaps = &props.memoryHeaps[..props.memoryHeapCount as usize];
-    let heap = (0..heaps.len())
-        .filter(|&h| heaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT != 0)
-        .max_by_key(|&h| heaps[h].size)?;
-    let room = ctx.measured_heap(heap as u32)?;
+    let room = ctx.measured_heap(homes::card_heap(ctx)?)?;
     let physical = crate::d3d12x::accounts::cached_budget_sample();
     let blocks = hosts.heap().stats();
     let unused = blocks.block_bytes.saturating_sub(blocks.used_bytes);
@@ -210,7 +214,7 @@ fn card_room(hosts: &HostTextures) -> Option<Room> {
     let ram = ram();
     Some(Room {
         growth,
-        card: room.reclaim(physical).saturating_sub(unused),
+        card: room.reclaim(physical).max(crate::um::waiting()).saturating_sub(unused),
         spilled: if roomy { u64::MAX } else { physical.gtt_deficit().max(ram.short).saturating_sub(spilled) },
         spill_growth: if roomy { 0 } else { (ram.spare / 2).min(physical.gtt_ease()) },
         ease: room.reserve / 2,
@@ -361,12 +365,10 @@ pub(crate) fn submitted(recorded: Recorded<'_>) -> (Sent, Shows) {
         .submitted(recorded)
 }
 
-/// The shows of handles that show no texture yet (their views read the placeholder), then the
-/// rest.
-pub(crate) fn first_shows(shows: Shows) -> (Shows, Shows) {
+pub(crate) fn make_first_shows(recorded: &mut Recorded<'_>, pending: bool) {
     front()
-        .expect("streamed::first_shows before streamed::start")
-        .first_shows(shows)
+        .expect("streamed::make_first_shows before streamed::start")
+        .make_first_shows(recorded, pending)
 }
 
 pub(crate) fn make_shows(shows: Shows, pending: bool) {
@@ -1272,6 +1274,12 @@ impl MipStream for Front {
         }
     }
 
+    fn make_now(&self, handle: u64) {
+        if let Some((change, texture)) = self.model.making(handle) {
+            self.made(handle, change, &texture);
+        }
+    }
+
     fn reads_pending(&self, handle: u64) -> bool {
         self.model.reads_pending(handle)
     }
@@ -1531,8 +1539,8 @@ impl Front {
         shows.made(&mut &self.views, pending)
     }
 
-    fn first_shows(&self, shows: Shows) -> (Shows, Shows) {
-        shows.split(|handle| !self.views.showing(handle))
+    fn make_first_shows(&self, recorded: &mut Recorded<'_>, pending: bool) {
+        recorded.make_now(&mut &self.views, |handle| !self.views.showing(handle), pending);
     }
 
     fn stats(&self) -> Stats {

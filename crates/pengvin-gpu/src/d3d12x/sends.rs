@@ -1,4 +1,5 @@
 use crate::vk::Submission;
+use crate::vk::sent::idle;
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
@@ -24,20 +25,64 @@ thread_local! {
     static NAMED: Cell<Kind> = const { Cell::new(Kind::Other) };
 }
 
+pengvin_core::switch!(COUNT_SENDS = "dev.gpu.count_sends", Never, Live, "Logs what is sent to each queue every 5 seconds.", tool);
+
 fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    cfg!(feature = "diagnostics") && *ON.get_or_init(|| std::env::var("RADV_UM_STATS").is_ok_and(|v| !v.is_empty() && v != "0"))
+    COUNT_SENDS.on()
+        || cfg!(feature = "diagnostics") && *ON.get_or_init(|| std::env::var("RADV_UM_STATS").is_ok_and(|v| !v.is_empty() && v != "0"))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Note {
+    OwnWait,
+    Apart,
+    Planned,
+    Passes,
+    Beside,
+    Waits,
+    Guards,
+    Crossing,
+    Fused,
+    Removed,
+    Original,
+    Changed,
+    Aliased,
+    Empty,
+    Checked,
+    Visible,
+    Dense,
+}
+
+const NOTES: usize = Note::Dense as usize + 1;
+static NOTED: [AtomicU64; NOTES] = [const { AtomicU64::new(0) }; NOTES];
+
+pub(crate) fn note(what: Note) {
+    count(what, 1);
+}
+
+pub(super) fn count(what: Note, amount: u64) {
+    if on() {
+        NOTED[what as usize].fetch_add(amount, Ordering::Relaxed);
+    }
 }
 
 pub(crate) fn naming(kind: Kind) -> Named {
-    Named(on().then(|| NAMED.with(|n| n.replace(kind))))
+    Named { was: on().then(|| NAMED.with(|n| n.replace(kind))), _idle: idle::naming(NAMES[kind as usize]) }
 }
 
-pub(crate) struct Named(Option<Kind>);
+pub(crate) fn naming_uploads() -> Option<Named> {
+    idle::named(NAMES[Kind::Title as usize]).then(|| naming(Kind::InlinePrologue))
+}
+
+pub(crate) struct Named {
+    was: Option<Kind>,
+    _idle: idle::Naming,
+}
 
 impl Drop for Named {
     fn drop(&mut self) {
-        if let Some(was) = self.0 {
+        if let Some(was) = self.was {
             NAMED.with(|n| n.set(was));
         }
     }
@@ -122,13 +167,34 @@ fn report() {
     drop(last);
     let rows: [[u64; 4]; KINDS] = std::array::from_fn(|k| std::array::from_fn(|c| COUNTS[k][c].swap(0, Ordering::Relaxed)));
     let Some((_, presents_then)) = was else {
-        for n in RIDES.iter().chain(&BEHIND) {
+        for n in RIDES.iter().chain(&BEHIND).chain(&NOTED) {
             n.store(0, Ordering::Relaxed);
         }
         return;
     };
     let line = |c: usize| NAMES.iter().zip(&rows).map(|(name, r)| format!("{name}={}", r[c])).collect::<Vec<_>>().join(" ");
+    let [
+        own_waits, apart, planned, passes, beside, waits, guards, crossing, fused, removed,
+        original, changed, aliased, empty, checked, visible, dense,
+    ] = NOTED.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
     tracing::info!(
+        own_waits,
+        prologues_apart = apart,
+        frame_plans = planned,
+        passes,
+        passes_beside = beside,
+        pass_waits = waits,
+        full_barriers = guards,
+        queue_waits = crossing,
+        passes_joined = fused,
+        passes_never_read = removed,
+        plans_without_page_views = original,
+        descriptors_changed = changed,
+        descriptors_written_by_the_card = aliased,
+        direct_calls_saved = empty,
+        indirect_draws_checked = checked,
+        indirect_draws_visible = visible,
+        dense_draws_sent_directly = dense,
         presents = presents.saturating_sub(presents_then),
         cs = rows.iter().map(|r| r[2]).sum::<u64>(),
         calls = %line(0),

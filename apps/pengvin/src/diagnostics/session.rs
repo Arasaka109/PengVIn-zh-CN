@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use pengvin_core::diagnostics::crash::{self as safe, Crash, Kind};
 use pengvin_core::diagnostics::{
     Envelope, Environment, Mod, Outcome, Payload, PerformanceReport, SCHEMA, Stability, StartupStep, gpu::Title,
-    perf::Performance,
+    perf::{Performance, Phase},
 };
 use serde::{Deserialize, Serialize};
 
@@ -16,6 +16,8 @@ use crate::run::{
     self, Session, TitleHandoff, channel::Message, child::Exit, driver::Gpu, failure::Failure,
     plan::Plan, spec::Spec,
 };
+
+const STOPPED_MS: u32 = 10_000;
 
 #[derive(Serialize, Deserialize)]
 pub struct Handoff {
@@ -32,6 +34,12 @@ fn device_fault(title: &Title) {
     }
 }
 
+fn fault_note(note: String) {
+    if let Some(channel) = crate::CHANNEL.get() {
+        channel.send(&Message::Note { note });
+    }
+}
+
 impl Handoff {
     pub fn install(self) {
         if let Some(fd) = self.frames
@@ -44,6 +52,7 @@ impl Handoff {
         }
         if self.stability {
             pengvin_gpu::d3d12x::on_device_fault(device_fault);
+            pengvin_gpu::d3d12x::on_fault_note(fault_note);
         }
         if let Some(fd) = self.crash
             && let Err(error) = pengvin_linux::crash::external::install(fd)
@@ -208,6 +217,29 @@ pub struct Recorder {
     frames: Option<Box<perf::Collector>>,
 }
 
+enum Save {
+    Performance(Performance),
+    Stability(Stability),
+}
+
+fn save(logs: &Logs, saves: &mpsc::Receiver<Save>) {
+    while let Ok(first) = saves.recv() {
+        let (mut performance, mut stability) = (None, None);
+        for save in std::iter::once(first).chain(saves.try_iter()) {
+            match save {
+                Save::Performance(current) => performance = Some(current),
+                Save::Stability(report) => stability = Some(report),
+            }
+        }
+        if let Some(current) = performance {
+            logs.performance(current, false);
+        }
+        if let Some(report) = stability {
+            logs.stability(report, false);
+        }
+    }
+}
+
 fn supervise(
     rx: mpsc::Receiver<i32>,
     logs: Logs,
@@ -221,10 +253,20 @@ fn supervise(
     if let Some(stats) = &mut frames {
         stats.watch(pid as u32);
     }
+    let (send, saves) = mpsc::channel();
+    let saver = logs.clone();
+    let saver = pengvin_linux::thread::spawn(
+        pengvin_linux::thread::Class::Background,
+        "diagnostic-saver",
+        0,
+        move || save(&saver, &saves),
+    )
+    .inspect_err(|error| tracing::warn!(%error,"Could not start diagnostic saver"));
     let mut last = Instant::now();
     let mut recorded = None;
     let mut stalled = false;
     let mut captured = false;
+    let mut told: Option<(bool, u32, Instant)> = None;
     let cadence = Duration::from_millis(150);
     loop {
         let mut incident = false;
@@ -250,6 +292,18 @@ fn supervise(
             incident |= hang.is_some() || stalled != stalling;
             stalled = stalling;
             if let Some(faults) = &faults {
+                match stats.stall() {
+                    Some(stall) if told.is_none() && stall.ms >= STOPPED_MS && !matches!(stall.phase, Phase::Loading | Phase::Startup) => {
+                        let at = Instant::now();
+                        told = Some((faults.stopped(stall), stall.ms, at));
+                    }
+                    Some(_) => {}
+                    None => {
+                        if let Some((true, ms, at)) = told.take() {
+                            faults.resumed(Duration::from_millis(ms.into()) + at.elapsed());
+                        }
+                    }
+                }
                 if let Some(hang) = hang {
                     captured = faults.hang(hang.gpu);
                 } else if captured && stats.stall().is_none() {
@@ -276,17 +330,21 @@ fn supervise(
             if let Some(stats) = &mut frames {
                 logs.update(stats, &mut report);
                 if due || incident || milestone {
-                    logs.performance(stats.summary(), false);
+                    let _ = send.send(Save::Performance(stats.summary()));
                 }
             } else {
                 report.first_frame_ms = progress.0;
             }
-            logs.stability(report, false);
+            let _ = send.send(Save::Stability(report));
             recorded = Some(progress);
         }
         if due {
             last = Instant::now();
         }
+    }
+    drop(send);
+    if let Ok(saver) = saver {
+        let _ = saver.join();
     }
     frames
 }
@@ -484,6 +542,9 @@ impl Recorder {
     }
 
     pub fn heard(&self, message: &Message, cards: &[Gpu]) {
+        if self.logs.stability.is_some() {
+            lost::heard(message);
+        }
         if let Message::Diagnostic(Runtime::Mark(mark)) = message
             && self.logs.performance.is_some()
         {
@@ -554,7 +615,9 @@ impl Recorder {
         let mut report = stability(outcome);
         record_exit(&mut report, exit);
         report.gpu = gpu.fault;
+        let mut notes: Vec<String> = title_notes(evidence.said).chain(gpu.stood).collect();
         if let Some(collector) = self.crash.take() {
+            notes.extend(collector.stops());
             if frames.is_none() {
                 report.first_frame_ms = collector.first_frame_ms();
             }
@@ -614,8 +677,32 @@ impl Recorder {
                 || !matches!(outcome, Outcome::Exited | Outcome::Interrupted);
             self.logs.performance(frames.finish(abnormal), true);
         }
+        add_notes(&mut report, notes);
         self.logs.stability(report, true);
     }
+}
+
+fn title_notes(said: &[Message]) -> impl Iterator<Item = String> + '_ {
+    said.iter().filter_map(|message| match message {
+        Message::Note { note } => Some(note.clone()),
+        _ => None,
+    })
+}
+
+pub(super) fn add_notes(report: &mut Stability, notes: Vec<String>) {
+    if notes.is_empty() {
+        return;
+    }
+    let kind = match report.outcome {
+        Outcome::Exited | Outcome::Interrupted => Kind::Requested,
+        _ => Kind::Interrupted,
+    };
+    let crash = report.crash.get_or_insert_with(|| Crash {
+        kind,
+        signature: safe::signature(kind, "", &[]),
+        ..Crash::default()
+    });
+    crash.related.extend(notes);
 }
 
 fn give_reason(report: &mut Stability, why: &str) {

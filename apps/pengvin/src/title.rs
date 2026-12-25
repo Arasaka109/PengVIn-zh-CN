@@ -1,4 +1,5 @@
 mod ahead;
+mod map_types;
 mod mixer;
 mod native_jobs;
 pub(crate) use native_jobs::prepare::assets;
@@ -26,11 +27,13 @@ struct ShownBenchmark {
     summary: Option<Summary>,
     hud_level: Option<Level>,
     graphics: MenuGraphics,
+    generated: bool,
 }
 
 struct BenchmarkReports {
     shown: Option<ShownBenchmark>,
-    previous: BTreeMap<Level, (MenuGraphics, Summary)>,
+    /// By HUD level and whether frame generation ran.
+    previous: BTreeMap<(Level, bool), (MenuGraphics, Summary)>,
 }
 
 static BENCHMARK_REPORTS: Mutex<BenchmarkReports> = Mutex::new(BenchmarkReports {
@@ -44,12 +47,12 @@ impl BenchmarkReports {
             && export == ResultsExport::Saved
             && let (Some(level), Some(summary)) = (shown.hud_level, shown.summary)
         {
-            self.previous.insert(level, (shown.graphics, summary));
+            self.previous.insert((level, shown.generated), (shown.graphics, summary));
         }
     }
 
-    fn comparable(&self, hud_level: Option<Level>, graphics: &MenuGraphics) -> Option<Summary> {
-        let (prior, summary) = self.previous.get(&hud_level?)?;
+    fn comparable(&self, hud_level: Option<Level>, generated: bool, graphics: &MenuGraphics) -> Option<Summary> {
+        let (prior, summary) = self.previous.get(&(hud_level?, generated))?;
         (graphics == prior).then(|| summary.clone())
     }
 }
@@ -83,7 +86,8 @@ fn show_benchmark_results(results: BenchmarkResults) -> Report {
             render_extent: source.render_extent_px,
             output_extent: source.output_extent_px,
             upscaler: source.upscaler,
-            frame_generation: source.frame_generation,
+            frame_generation: results.frame_generation,
+            shown_fps: results.shown_fps,
             shader_object_cache,
             cache: source.cache.map(|state| match state {
                 CacheState::Cold => "Cold".into(),
@@ -94,13 +98,14 @@ fn show_benchmark_results(results: BenchmarkResults) -> Report {
     let mut reports = BENCHMARK_REPORTS.lock().unwrap_or_else(|e| e.into_inner());
     let hud_level = results_hud_level(&results);
     let graphics = MenuGraphics::current();
+    let generated = results.frame_generation == Some(true);
     let report = Report::new(Results {
         run_id: results.run_id.clone(),
         rush_hour: results.rush_hour,
         origin: results.origin,
         samples: results.samples,
         windows: results.windows,
-        previous: reports.comparable(hud_level, &graphics),
+        previous: reports.comparable(hud_level, generated, &graphics),
         system,
         settings,
         timestamp: None,
@@ -110,6 +115,7 @@ fn show_benchmark_results(results: BenchmarkResults) -> Report {
         summary: report.summary().cloned(),
         hud_level,
         graphics,
+        generated,
     });
     report
 }
@@ -268,7 +274,7 @@ struct MemoryPlan {
 
 struct PatchPlan {
     recording: pengvin_game::recording_threads::Plan,
-    tall: bool,
+    unlisted: bool,
     shadows: pengvin_gpu::d3d12x::pro_shadows::Passes,
     small_light_occlusion: bool,
 }
@@ -285,6 +291,14 @@ struct Prepared {
     graphics: pengvin_gpu::frame::Active,
     title: pengvin_loader::NativeTitle,
     services: ServicePlan,
+}
+
+fn other_driver(error: &pengvin_gpu::vk::VkError) {
+    if matches!(error, pengvin_gpu::vk::VkError::OtherDriver(_))
+        && let Some(channel) = crate::CHANNEL.get()
+    {
+        channel.send(&crate::run::channel::Message::OtherDriver);
+    }
 }
 
 fn startup_error<E>(step: StartupStep) -> impl FnOnce(&E) {
@@ -336,7 +350,7 @@ fn discover(exe: &Path, mode: Mode) -> Result<Discovery<'_>> {
         if let Err(error) = pengvin_linux::thread::open_nursery() {
             tracing::warn!(%error, "threads started by background work keep its low priority");
         }
-        if let Err(error) = pengvin_linux::priority::ask() {
+        if let Err(error) = pengvin_linux::priority::ask(settings.title.docked_power) {
             tracing::warn!(%error, "CPU priority was not asked for");
         }
         if scene_run() {
@@ -406,7 +420,7 @@ fn resolve(discovery: Discovery<'_>) -> Result<(LaunchPlan<'_>, Vec<u8>)> {
     };
     let patches = PatchPlan {
         recording: resolve_recording_plan(settings, crate::settings::decided(), execute),
-        tall: build.is_some() && menu.is_none() && output.is_some_and(resolution::native_tall),
+        unlisted: build.is_some() && menu.is_none() && output.is_some_and(resolution::unlisted),
         shadows: settings.rt_shadow_passes(),
         small_light_occlusion: settings.dev.small_light_occlusion,
     };
@@ -444,8 +458,11 @@ fn resolve_recording_plan(
     if execute && decided.recording_wide {
         return pengvin_game::recording_threads::Plan::Wide;
     }
+    let threads = decided
+        .recording_threads_cap
+        .map_or(settings.experiments.recording_threads.0 as usize, usize::from);
     pengvin_game::recording_threads::Plan::resolve(
-        settings.experiments.recording_threads.0 as usize,
+        threads,
         settings.experiments.recording_async_compute,
         execute && decided.lighting_first.is_on(),
     )
@@ -517,6 +534,9 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
             pengvin_gpu::external::raw::allow_regeneration();
         }
     }
+    if settings.sharpens_sun_shadows() && let Some(game) = exe.parent() {
+        pengvin_gpu::d3d12x::sun_rays::configure(game, settings.reconstructs_rays());
+    }
     let fsr4 = if xess && !shared {
         pengvin_hle::modules::fidelityfx::xess::ask(&settings.paths.xess(), &settings.paths.fsr4(), display.upscaler_quality)
             .map_err(anyhow::Error::msg).inspect_err(startup_error(StartupStep::Upscaler))?;
@@ -527,16 +547,21 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
         None
     };
     if let Some(selection) = plan.graphics.selection {
-        if let Some(adapter) = selection.adapter().filter(|adapter| adapter.integrated) {
+        if let Some(adapter) = selection.adapter() {
             crate::shared_memory::start(&adapter);
         }
         selection.activate();
-        pengvin_gpu::vk::VkContext::global().inspect_err(startup_error(StartupStep::Adapter))?;
+        pengvin_gpu::vk::VkContext::global().inspect_err(other_driver).inspect_err(startup_error(StartupStep::Adapter))?;
         if pengvin_hle::modules::bvh_builder::enable_if_supported() {
-            println!("ray tracing    host acceleration structures (XboxBvhBuilder.dll replaced)");
+            if pengvin_gpu::host_rt::ray_tracing_loaded() {
+                println!("ray tracing    host acceleration structures (XboxBvhBuilder.dll replaced)");
+            } else {
+                println!("ray tracing    unloaded (XboxBvhBuilder.dll sizing only, BVH work skipped)");
+            }
         } else {
             println!("ray tracing    the console's BVH, built by the title's XboxBvhBuilder.dll");
         }
+        crate::shared_memory::settle_limit();
     }
     let title = bind(exe, bytes, plan.services.mode).inspect_err(startup_error(StartupStep::TitleLoad))?;
     if !execute {
@@ -574,6 +599,12 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
             channel.send(&crate::run::channel::Message::FileFault { file: file.to_owned(), fault });
         }
     });
+    pengvin_hle::modules::dstorage::on_file_note(|note| {
+        if let Some(channel) = crate::CHANNEL.get() {
+            channel.send(&crate::run::channel::Message::Note { note });
+        }
+    });
+    pengvin_win32::fs::on_failed_read(pengvin_hle::modules::dstorage::read_failed);
     pengvin_hle::modules::on_map_limit(|most| {
         if let Some(channel) = crate::CHANNEL.get() {
             channel.send(&crate::run::channel::Message::MapLimit { most });
@@ -594,6 +625,12 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
         let dir = settings.paths.cache.join("decoded");
         pengvin_hle::modules::dstorage::open_decoded_store(dir.clone(), u64::from(gib) << 30);
         println!("streaming      unpacked textures kept in {} up to {gib} GiB (dev.decoded_store_gib)", dir.display());
+    }
+    if verified.is_some() {
+        pengvin_loader::explain_breakpoints(|module, offset, gpr| {
+            let refused = pengvin_game::resource_pointers::refused(module, offset, gpr)?;
+            pengvin_hle::modules::dstorage::explain_refused(refused.map, refused.pointer)
+        });
     }
     if let Some(checked) = verified {
         unsafe { crate::stream_pager::startup::install(checked, &mapped, base, dev.pager_drift, plan.memory.integrated) }?;
@@ -623,7 +660,7 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
         Some(m) => match unsafe { crate::mips::install(base, m, pengvin_gpu::streamed::start, || {
             use crate::pengvin_menu::config;
             (!config::picked_lod_scale()).then(config::lod_scale)
-        }, pengvin_gpu::pacing::render_room) } {
+        }, pengvin_gpu::frame::world_mip_bias, pengvin_gpu::pacing::render_room) } {
             Ok(sites) => println!("streamed       the mips group placed: {sites} sites"),
             Err(crate::mips::NotPlaced::Refused(why)) => {
                 println!("streamed       the mips group is not placed: {why}")
@@ -658,7 +695,9 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
         }
         if settings.display.hdr {
             // SAFETY: as above.
-            unsafe { pengvin_game::hdr_calibration::install(base, size) };
+            if let Err(left) = unsafe { pengvin_game::hdr_calibration::install(base, size) } {
+                anyhow::bail!("HDR calibration: a failed write left the title's code patched or writable: {left}");
+            }
         }
         // SAFETY: as above.
         unsafe { pengvin_game::phone_exposure::install(base, size) };
@@ -673,7 +712,7 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
         (Some(st), Some((w, h))) if st.use_vi_ultrawide => pengvin_game::ultrawide::apply_boot_patches(
             base, w, h, st.aspect_override, f64::from(st.hud_scale), st.native_pool, minimum,
         ),
-        (None, Some((w, h))) if plan.patches.tall => {
+        (None, Some((w, h))) if plan.patches.unlisted => {
             let native = fsr4.is_none_or(|preset| preset == Fsr4Preset::NativeAA);
             pengvin_game::ultrawide::apply_boot_patches(base, w, h, None, 1.0, native, minimum)
         }
@@ -695,7 +734,7 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
     let report = display_report(applied_output, scaling, &settings.display);
     let output = (report.output[0], report.output[1]);
     let renderer = crate::frame_input::session(
-        pengvin_gpu::frame::DisplayState { listed_wide: applied.listed_wide, interval_ms: interval },
+        pengvin_gpu::frame::DisplayState { output: Some(output), listed_wide: applied.listed_wide, interval_ms: interval },
         scaling, display.upscaler, output,
     ).begin().context("a renderer is already active").inspect_err(startup_error(StartupStep::Renderer))?;
     let boot_render = scaling.reserve(output, plan.display.menu.is_some());
@@ -743,18 +782,23 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
     }
     let graphics = plan.graphics.settings;
     unsafe {
+        pengvin_game::archives::install(base, size, pengvin_hle::modules::dstorage::ARCHIVES);
         pengvin_game::job_workers::install(base, size);
+        pengvin_game::async_job_pool::install(base, size);
         pengvin_game::event_pool::install(base, size);
         pengvin_game::vehicle_lod_distances::install(base, size);
         pengvin_game::x3d_fixes::install(base, size);
         pengvin_game::task_delete_sync::install(base, size);
         pengvin_game::world_clear_sync::install(base, size);
+        pengvin_game::script_shutdown_gc::install(base, size);
+        pengvin_game::page_transitions::install(base, size);
         pengvin_game::watchdog::apply_asked(base, size);
         pengvin_game::photo_flash::apply(base, size);
+        pengvin_game::fast_turn::apply(base, size);
         pengvin_game::weather::apply(base, size);
         pengvin_game::cull_area::apply(base, size);
         let full = crate::settings::get().full_reflections();
-        if full || pengvin_gpu::external::raw::offered() {
+        if display.load_ray_tracing || pengvin_gpu::external::raw::offered() {
             pengvin_game::raw_reflections::install(base, size, full, pengvin_gpu::external::raw::begin);
         }
         pengvin_game::scene_pool::apply(base, size)?;
@@ -762,11 +806,13 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
         pengvin_game::entity_lookup::install(base, size);
         pengvin_game::leg_ik_bound::install(base, size);
         pengvin_game::secmo_colliders::install(base, size);
+        pengvin_game::ccd_pair_lookup::install(base, size);
+        pengvin_game::skeleton_bone_lookup::install(base, size);
         pengvin_game::console_preset::apply(base, size, graphics.preset.key());
     }
     let sun = plan.graphics.sun;
     let preset = Graphics::preset_values(graphics.preset);
-    let mut launch = graphics.clone();
+    let mut launch = graphics.over_the_console_preset();
     launch.sharpen_enabled = graphics.sharpen_enabled.or(preset.sharpen_enabled);
     if display.title_gi_off() {
         let own = graphics
@@ -890,10 +936,14 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
         unsafe { native_tables::install(base) };
     }
     if retail {
+        unsafe { map_types::install(base) }?;
         unsafe { mixer::install(base) };
-        pengvin_game::scene_tables::install(base);
-        pengvin_gpu::um::arena::set_live(pengvin_game::scene_tables::live);
-        unsafe { skins::install(base) }?;
+        unsafe { mixer::chains::install(base) }?;
+        if pengvin_gpu::um::arena::offered() {
+            pengvin_game::scene_tables::install(base);
+            pengvin_gpu::um::arena::set_live(pengvin_game::scene_tables::live);
+            unsafe { skins::install(base) }?;
+        }
     }
     match gate_hooks {
         Some((hooks, gates, arena)) => {
@@ -965,6 +1015,8 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
     let display = &settings.display;
     crate::vignette::set(display.vignette);
     pengvin_gpu::vk::compose::grade::set(display.colour_filter);
+    pengvin_gpu::external::water::set(display.water_filter);
+    display.fog_smoothing.apply();
     if display.colour_filter {
         println!("colour filter  on");
     }
@@ -1034,7 +1086,7 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
     } else {
         println!("slot2          full heap ({slot2_reason}, local_vram_mib={local_vram_mib:?})");
     }
-    if dev.marks {
+    if dev.marks || crate::benchmark::round::title::asked() {
         match hooks.and_then(|h| h.render_phases) {
             Some(phases) => {
                 let mapped = Mapped { base, size };
@@ -1243,6 +1295,9 @@ fn bind(exe: &Path, bytes: Vec<u8>, mode: Mode) -> Result<pengvin_loader::Native
 
 fn play(Prepared { title, graphics: _graphics, services }: Prepared) -> Result<()> {
     title.main.promote_code_pages();
+    for dll in &title.dlls {
+        dll.promote_code_pages();
+    }
     let base = title.main.image_base as usize;
     if crate::run::console::enabled() {
         anyhow::ensure!(crate::pengvin_menu::engine::installed(), "The console needs the settings hook");

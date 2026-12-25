@@ -9,7 +9,12 @@ use crate::vk::image::{FormatInfo, NativeImageDesc};
 
 pub use pengvin_core::gpu::streamed::{Plain, PlainLayout, ReadError};
 
+/// The title stops at a refused read, so a lost card is reported before the error is only text. The waits report it
+/// themselves, which leaves the submit.
 fn card(error: VkError) -> ReadError {
+    if matches!(error, VkError::Vulkan(_, VK_ERROR_DEVICE_LOST)) {
+        crate::d3d12x::report_loss("VK_ERROR_DEVICE_LOST in vkQueueSubmit2");
+    }
     ReadError::Card(error.to_string())
 }
 

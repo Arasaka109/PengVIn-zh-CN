@@ -12,7 +12,6 @@ use crate::d3d12x::backend::{
     VK_ATTACHMENT_LOAD_OP_LOAD,
     VK_ATTACHMENT_STORE_OP_STORE, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_ASPECT_DEPTH_BIT,
     VK_IMAGE_ASPECT_STENCIL_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_NULL_HANDLE,
-    VK_PIPELINE_BIND_POINT_COMPUTE, VK_PIPELINE_BIND_POINT_GRAPHICS,
     VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, VK_SHADER_STAGE_ALL,
     VK_STENCIL_FACE_BACK_BIT, VK_STENCIL_FACE_FRONT_BIT,
     VK_STRUCTURE_TYPE_BIND_INDEX_BUFFER_3_INFO_KHR, VK_STRUCTURE_TYPE_COPY_DEVICE_MEMORY_IMAGE_INFO_KHR,
@@ -27,6 +26,8 @@ use crate::d3d12x::backend::{
     VkViewport,
 };
 use crate::d3d12x::barriers::{self, D3d12BarrierGroup, D3d12ResourceBarrier};
+use crate::d3d12x::frame::memory::Uses;
+use crate::d3d12x::frame::pass::Kind;
 use crate::d3d12x::marks::{self, InternalSite};
 use crate::d3d12x::objects::{BoundId, ComputeVariant};
 use crate::d3d12x::pipeline::Binding;
@@ -37,6 +38,8 @@ use crate::object::{
 };
 use crate::resource::{self, PAGEABLE_IIDS};
 use crate::um::to_gpu_va;
+use crate::vk::ffi::pass::Units;
+use crate::vk::trail::Pen;
 use crate::vk::{NativeImage, VkContext};
 
 const ALLOCATOR_IIDS: [Iid; 4] = [
@@ -139,9 +142,13 @@ pub mod witness;
 pub mod pictures;
 #[cfg(feature = "frame-work")]
 use work::Input;
+mod direct_depth;
+mod fog;
+mod mesh;
 mod mesh_stream;
 mod materials;
-mod grids;
+mod plan;
+mod roots;
 mod prepass;
 pub(super) mod joined;
 mod template;
@@ -152,6 +159,7 @@ include!("c2_draw.rs");
 
 pub(crate) use commands::{Records, report_refused};
 use deferred::DrawCall;
+use plan::Memory;
 
 #[derive(Default)]
 struct AllocatorPool {
@@ -235,9 +243,10 @@ impl CommandAllocator {
         self.pool.lock().unwrap_or_else(|e| e.into_inner()).family
     }
 
-    fn acquire_cmd(&self) -> VkCommandBuffer {
+    fn acquire_cmd(&self, planned: bool) -> VkCommandBuffer {
         let mut p = self.pool.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(cmd) = p.family.and_then(stock::take) else {
+        let taken = |family| if planned { crate::vk::tape::reel() } else { stock::take(family) };
+        let Some(cmd) = p.family.and_then(taken) else {
             return 0;
         };
         p.used_cmds.push(cmd);
@@ -377,6 +386,19 @@ fn halves(value: u64) -> [u32; 2] {
     [value as u32, (value >> 32) as u32]
 }
 
+/// Shared mode: makes the card's writes so far visible to the title's CPU, before any marker or copy that follows.
+pub(super) fn host_barrier(cmd: VkCommandBuffer) {
+    if crate::um::shared() {
+        barriers::emit(
+            cmd,
+            VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+            backend::VK_ACCESS_2_MEMORY_WRITE_BIT,
+            backend::VK_PIPELINE_STAGE_2_HOST_BIT | backend::VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+            backend::VK_ACCESS_2_HOST_READ_BIT | backend::VK_ACCESS_2_TRANSFER_WRITE_BIT,
+        );
+    }
+}
+
 #[inline]
 fn marked<R>(cmd: VkCommandBuffer, site: InternalSite, f: impl FnOnce() -> R) -> R {
     let mark = marks::begin_internal(cmd, site);
@@ -386,12 +408,17 @@ fn marked<R>(cmd: VkCommandBuffer, site: InternalSite, f: impl FnOnce() -> R) ->
 }
 
 #[inline]
-fn push_words<T>(vk: &backend::VkBackend, cmd: VkCommandBuffer, offset: u32, words: &[T]) {
+pub(super) fn push_words<T>(vk: &backend::VkBackend, cmd: VkCommandBuffer, offset: u32, words: &[T]) {
     record_push(&vk.fns, vk.pipeline_layout, cmd, offset, words);
 }
 
 #[inline]
 fn record_push<T>(fns: &backend::DrawCommands, layout: backend::VkPipelineLayout, cmd: VkCommandBuffer, offset: u32, words: &[T]) {
+    if let Some(push) = fns.cmd_push_data {
+        // SAFETY: `cmd` is recording and `words` outlive the call.
+        unsafe { push(cmd, &crate::vk::heap::push_data(offset, words)) };
+        return;
+    }
     unsafe {
         (fns.cmd_push_constants)(
             cmd,
@@ -451,7 +478,7 @@ fn copy_device_memory(vk: &backend::VkBackend, cmd: VkCommandBuffer, site: Inter
     marked(cmd, site, || unsafe { (vk.fns.cmd_copy_memory)(cmd, &info) });
 }
 
-fn copy_memory_image(
+pub(super) fn copy_memory_image(
     vk: &backend::VkBackend,
     cmd: VkCommandBuffer,
     image: backend::VkImage,
@@ -465,11 +492,18 @@ fn copy_memory_image(
         regionCount: regions.len() as u32,
         regions: regions.as_ptr(),
     };
+    let bytes = regions.iter().map(|region| region.range.size).sum::<u64>();
+    super::pass_time::about(|| sized(bytes));
     if to_image {
         marked(cmd, InternalSite::CopyMemoryToImage, || unsafe { (vk.fns.cmd_copy_memory_to_image)(cmd, &info) });
     } else {
         marked(cmd, InternalSite::CopyImageToMemory, || unsafe { (vk.fns.cmd_copy_image_to_memory)(cmd, &info) });
     }
+    super::pass_time::copied(cmd, bytes);
+}
+
+fn sized(bytes: u64) -> String {
+    format!("up to {} bytes", bytes.max(1).next_power_of_two())
 }
 
 fn attachment(view: VkImageView, clear: Option<VkClearValue>) -> VkRenderingAttachmentInfo {
@@ -863,7 +897,7 @@ enum TwinCopy {
     ReadDepth,
 }
 
-fn sync_twin(cmd: VkCommandBuffer, att: &BoundAttachment, copy: TwinCopy) -> bool {
+fn sync_twin(cmd: VkCommandBuffer, att: &BoundAttachment, copy: TwinCopy, ordered: bool) -> bool {
     let to_depth = copy != TwinCopy::FromDepth;
     let Some(depth) = att.native else {
         return false;
@@ -987,7 +1021,9 @@ fn sync_twin(cmd: VkCommandBuffer, att: &BoundAttachment, copy: TwinCopy) -> boo
         }
         barriers::emit_images(cmd, &imgs[..n]);
     };
-    around_copy(true);
+    if ordered {
+        around_copy(true);
+    }
     for (twin, ds_aspect) in [
         (depth_twin, VK_IMAGE_ASPECT_DEPTH_BIT),
         (stencil_twin, VK_IMAGE_ASPECT_STENCIL_BIT),
@@ -1001,11 +1037,15 @@ fn sync_twin(cmd: VkCommandBuffer, att: &BoundAttachment, copy: TwinCopy) -> boo
             (depth, twin, ds_aspect, VK_IMAGE_ASPECT_COLOR_BIT)
         };
         let region = VkImageCopy2::whole(att.level(src_aspect), att.level(dst_aspect), [extent.width, extent.height, extent.depth]);
+        super::pass_time::about(|| format!("format {} {}x{}, level {} of {}, {}",
+            depth.format, extent.width, extent.height, att.mip, depth.mip_levels, if to_depth { "to depth" } else { "from depth" }));
         marked(cmd, InternalSite::SyncTwin, || unsafe {
             vk.ctx.copy_image(cmd, (src.image, VK_IMAGE_LAYOUT_GENERAL), (dst.image, VK_IMAGE_LAYOUT_GENERAL), &[region]);
         });
     }
-    around_copy(false);
+    if ordered {
+        around_copy(false);
+    }
     copied_all
 }
 
@@ -1017,8 +1057,8 @@ pub(crate) struct BoundIndexBuffer {
 }
 
 const LIST_UPLOAD_CHUNK: usize = 8 << 10;
-const GRAPHICS_RESOLVED: usize = 256;
-const COMPUTE_RESOLVED: usize = 128;
+const GRAPHICS_RESOLVED: usize = 512;
+const COMPUTE_RESOLVED: usize = 256;
 const UNRESOLVED: u16 = u16::MAX;
 const USED_PAGE_SLOTS: usize = 128;
 
@@ -1057,11 +1097,18 @@ impl ResolvedKey for u32 {
 
 trait ResolvedValue {
     fn may_specialize(&self) -> bool;
+    fn needs_recheck(&self) -> bool;
 }
 
 impl ResolvedValue for Binding {
+    #[inline]
     fn may_specialize(&self) -> bool {
         Binding::may_specialize(self)
+    }
+
+    #[inline]
+    fn needs_recheck(&self) -> bool {
+        Binding::needs_recheck(self)
     }
 }
 
@@ -1073,23 +1120,21 @@ struct Slot<K, V = Binding> {
 
 struct Resolved<K, const N: usize, V = Binding> {
     slots: Box<[Slot<K, V>; N]>,
-    /// 3-bit tree-PLRU state per 4-way set (up to 64 sets for N <= 256).
-    plru: [u8; 64],
-    occupied: [u64; 4],
-    used_in_recording: [u64; 4],
-    unspecialized: [u64; 4],
+    /// 3-bit tree-PLRU state per 4-way set (up to 128 sets for N <= 512).
+    plru: [u8; 128],
+    occupied: [u64; 8],
+    unspecialized: [u64; 8],
     active: u16,
 }
 
 impl<K: ResolvedKey, const N: usize, V: ResolvedValue> Resolved<K, N, V> {
     fn new() -> Self {
-        const { assert!(N.is_power_of_two() && N >= 4 && N <= 256) };
+        const { assert!(N.is_power_of_two() && N >= 4 && N <= 512) };
         Self {
             slots: Box::new(std::array::from_fn(|_| Slot { pso: 0, key: K::default(), held: None })),
-            plru: [0; 64],
-            occupied: [0; 4],
-            used_in_recording: [0; 4],
-            unspecialized: [0; 4],
+            plru: [0; 128],
+            occupied: [0; 8],
+            unspecialized: [0; 8],
             active: UNRESOLVED,
         }
     }
@@ -1106,10 +1151,6 @@ impl<K: ResolvedKey, const N: usize, V: ResolvedValue> Resolved<K, N, V> {
         (at >> 6, 1u64 << (at & 63))
     }
 
-    fn used_in_recording_count(&self) -> usize {
-        self.used_in_recording.iter().map(|w| w.count_ones() as usize).sum()
-    }
-
     fn held(&self, at: u16) -> Option<&V> {
         self.slots.get(usize::from(at)).and_then(|slot| slot.held.as_deref())
     }
@@ -1119,8 +1160,6 @@ impl<K: ResolvedKey, const N: usize, V: ResolvedValue> Resolved<K, N, V> {
         let held = self.slots.get(idx)?.held.as_deref()?;
         let same = self.active == at;
         self.active = at;
-        let (w, bit) = Self::word_bit(idx);
-        self.used_in_recording[w] |= bit;
         Some((held, same))
     }
 
@@ -1147,15 +1186,13 @@ impl<K: ResolvedKey, const N: usize, V: ResolvedValue> Resolved<K, N, V> {
             let slot = &self.slots[at];
             if slot.held.is_some() && slot.pso == pso && slot.key == *key {
                 self.used(at);
-                let (w, bit) = Self::word_bit(at);
-                self.used_in_recording[w] |= bit;
                 return Some(at as u16);
             }
         }
         None
     }
 
-    fn place(&mut self, pso: usize, key: K, held: Arc<V>, kept: &mut Vec<Arc<V>>) -> u16 {
+    fn place(&mut self, pso: usize, key: K, held: Arc<V>) -> u16 {
         let set = Self::set_of(pso, &key);
         let at = (set..set + 4)
             .find(|&i| self.slots[i].held.is_none())
@@ -1171,16 +1208,11 @@ impl<K: ResolvedKey, const N: usize, V: ResolvedValue> Resolved<K, N, V> {
         let (w, bit) = Self::word_bit(at);
         let may_spec = held.may_specialize();
         let slot = &mut self.slots[at];
-        if let Some(old) = slot.held.replace(held)
-            && self.used_in_recording[w] & bit != 0
-        {
-            kept.push(old);
-        }
+        slot.held = Some(held);
         if self.active == at as u16 {
             self.active = UNRESOLVED;
         }
         self.occupied[w] |= bit;
-        self.used_in_recording[w] |= bit;
         if may_spec {
             self.unspecialized[w] |= bit;
         } else {
@@ -1191,50 +1223,41 @@ impl<K: ResolvedKey, const N: usize, V: ResolvedValue> Resolved<K, N, V> {
         at as u16
     }
 
-    fn hold_used(&mut self, kept: &mut Vec<Arc<V>>) {
+    #[inline]
+    fn clear_active(&mut self) {
         self.active = UNRESOLVED;
-        for w in 0..4 {
-            let mut mask = self.used_in_recording[w];
-            if mask == 0 {
-                continue;
-            }
-            self.used_in_recording[w] = 0;
-            let base = w << 6;
-            while mask != 0 {
-                let at = base + mask.trailing_zeros() as usize;
-                mask &= mask - 1;
-                if let Some(held) = &self.slots[at].held {
-                    kept.push(Arc::clone(held));
-                }
-            }
-        }
     }
 
     fn reset_recording(&mut self) {
         self.active = UNRESOLVED;
-        self.used_in_recording = [0; 4];
-        for w in 0..4 {
+        for w in 0..8 {
             let mut mask = self.unspecialized[w];
             if mask == 0 {
                 continue;
             }
-            self.unspecialized[w] = 0;
-            self.occupied[w] &= !mask;
             let base = w << 6;
+            let mut drop_mask = 0u64;
             while mask != 0 {
+                let bit = mask & mask.wrapping_neg();
                 let at = base + mask.trailing_zeros() as usize;
-                mask &= mask - 1;
-                self.slots[at].held = None;
+                mask ^= bit;
+                if self.slots[at].held.as_deref().is_some_and(V::needs_recheck) {
+                    self.slots[at].held = None;
+                    drop_mask |= bit;
+                }
+            }
+            if drop_mask != 0 {
+                self.unspecialized[w] &= !drop_mask;
+                self.occupied[w] &= !drop_mask;
             }
         }
     }
 
     fn clear(&mut self) {
         self.active = UNRESOLVED;
-        self.plru = [0; 64];
-        self.used_in_recording = [0; 4];
-        self.unspecialized = [0; 4];
-        for w in 0..4 {
+        self.plru = [0; 128];
+        self.unspecialized = [0; 8];
+        for w in 0..8 {
             let mut mask = self.occupied[w];
             if mask == 0 {
                 continue;
@@ -1377,14 +1400,10 @@ fn fast_lighting_vrs_rate(
     }
     match vrs_mode {
         pipeline::VrsMode::FullRes => [1, 1],
-        pipeline::VrsMode::Coarse2x2 => {
-            if targets.count > 0 { [2, 2] } else { [1, 1] }
-        }
         pipeline::VrsMode::Auto => {
-            // Apply 2x2 hardware VRS to rgba16f forward transparency, local/volumetric light,
-            // particle, subsurface, and terrain-glint deferred passes (1 or 2 color targets with
-            // an active depth buffer), while keeping depth edges, 6-MRT G-buffer geometry, and
-            // standard/skin deferred PBR resolve (`FullRes`) at 1x1.
+            // Apply 2x2 hardware VRS to rgba16f forward transparency, local/volumetric light, particle and
+            // subsurface passes (1 or 2 color targets with an active depth buffer), while keeping depth
+            // edges, G-buffer geometry and deferred resolves (`FullRes`) at 1x1.
             if targets.depth != 0
                 && matches!(targets.count, 1 | 2)
                 && targets.colors[0] == VK_FORMAT_R16G16B16A16_SFLOAT
@@ -1458,7 +1477,7 @@ fn push_batch<const N: usize>(
 }
 
 #[inline]
-fn push_diff_range<const N: usize>(cmd_pushed: &[u32; 64], valid_bytes: u32, next: &[u32; N], bytes: u32) -> Option<(u32, u32)> {
+pub(super) fn push_diff_range<const N: usize>(cmd_pushed: &[u32; 64], valid_bytes: u32, next: &[u32; N], bytes: u32) -> Option<(u32, u32)> {
     let n = ((bytes / 4) as usize).min(64).min(N);
     if n == 0 {
         return None;
@@ -1519,6 +1538,7 @@ fn push_diff_range<const N: usize>(cmd_pushed: &[u32; 64], valid_bytes: u32, nex
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct RootPlan {
+    material_words: u32,
     spill: u32,
     end: u8,
     first_heap: u8,
@@ -1531,7 +1551,23 @@ impl RootPlan {
         let indexed = flags & 0xc00;
         let count = indexed.count_ones() as u8;
         let memory = layout.is_some_and(|l| l.memory);
+        let mut material_words = 0;
+        if let Some(layout) = layout && backend::initialized().is_some() {
+            let host = backend::shader_target();
+            if host.nvk_ir && host.lane_ir && host.tunes(20) {
+                for param in &layout.params {
+                    if param.kind == crate::root_signature::PARAM_32BIT_CONSTANTS
+                        && let RootLocation::UserSgpr(at) = param.location
+                    {
+                        for word in at..at.saturating_add(param.dwords).min(pengvin_shader::spirv::ROOT_SHIFTS - 32) {
+                            material_words |= 1 << word;
+                        }
+                    }
+                }
+            }
+        }
         Self {
+            material_words,
             spill: layout.map_or(0, |l| l.spill_dwords),
             end: layout.map_or(u8::MAX, |l| l.end.min(u8::MAX as u32) as u8),
             first_heap: u8::from(indexed == 0x800),
@@ -1542,6 +1578,21 @@ impl RootPlan {
 
     fn spills(self) -> bool {
         self.spill != 0 || self.spilled_heaps != 0
+    }
+
+    fn stage_word(self, at: u8, user: &[u32], heaps: [u32; 2]) -> Option<u32> {
+        if at < 2 && self.spills() {
+            return None;
+        }
+        if self.inline_heaps != 0 {
+            if self.end == u8::MAX {
+                return None;
+            }
+            if let Some(heap) = at.checked_sub(self.end).filter(|&heap| heap < self.inline_heaps) {
+                return heaps.get(usize::from(heap)).copied();
+            }
+        }
+        user.get(usize::from(at)).copied()
     }
 
     fn heap_words(self, heaps: [u64; 2]) -> [u32; 2] {
@@ -1577,24 +1628,28 @@ pub(crate) struct CommandList {
 
     graphics: BindPoint,
     compute: BindPoint,
-    graphics_variant: pipeline::GraphicsVariant,
     compute_variant: Option<ComputeVariant>,
     graphics_layout: Option<Arc<RootLayout>>,
     compute_layout: Option<Arc<RootLayout>>,
     graphics_user: [u32; USER_DATA],
     compute_user: [u32; USER_DATA],
     descriptor_heaps: [u64; 2],
+    roots: Box<roots::RootBuffers>,
     cmd_pushed: [u32; 64],
     cmd_pushed_bytes: u32,
     cmd_pushed_pso: usize,
+    heap_seen: Option<u32>,
     mesh_rows: Option<MeshRows>,
     depth: depth::Pending,
     rows: rows::Pending,
     table_jobs: tables::Jobs,
     materials: Vec<materials::Material>,
-    grid: Option<grids::Grid>,
+    plan: Option<Box<plan::Plan>>,
+    mesh_shape: Option<[u32; pengvin_shader::spirv::MESH_SHAPE as usize]>,
     joined: joined::Joined,
+    counts_unread: bool,
     mesh_batch: MeshBatch,
+    unread_mesh: Option<DrawCall>,
     applied_dynamic: AppliedDynamic,
     dynamic_dirty: u16,
     upload_cur: [(usize, usize); 2],
@@ -1605,7 +1660,6 @@ pub(crate) struct CommandList {
     vb_dirty: bool,
     index_buffer: BoundIndexBuffer,
     ib_dirty: bool,
-    stream_index_bound: bool,
     /// Distant shadows were traced here and may still have to be filtered.
     shadows_traced: bool,
 
@@ -1630,13 +1684,15 @@ pub(crate) struct CommandList {
     quad_hidden: u8,
     /// The mask `vkCmdSetQuadMaskPENGVIN` last gave `cmd`. It is set back to every sample only where `cmd`
     /// begins: ClearState and our own recordings into `cmd` leave the card's mask as it was.
-    quad_on_card: u64,
+    quad_on_card: Option<u64>,
     depth_bounds_min: f32,
     depth_bounds_max: f32,
     depth_bias: Option<(f32, f32, f32)>,
     shading_rate: [u32; 2],
-    /// Monotonic frame index snapshotted at list reset for atomic `fast_lighting` cadence decisions.
-    fast_lighting_frame: u64,
+    /// True when the Vulkan device enabled `VK_KHR_fragment_shading_rate` (`cmd_set_fragment_shading_rate`).
+    vrs_active: bool,
+    /// Snapshot of `settings().fast_lighting` refreshed at list reset / `ClearState`.
+    fast_lighting: bool,
 
     #[cfg(feature = "frame-work")]
     work: Option<Box<work::List>>,
@@ -1651,15 +1707,14 @@ pub(crate) struct CommandList {
     boxes: boxes::Boxes,
     predicate: commands::Predicate,
     restart: Option<bool>,
-    kept: Vec<Arc<Binding>>,
     gates: Vec<(usize, Hold)>,
     batch: Option<commands::Batch>,
+    overdue: Vec<commands::Batch>,
     builds: Vec<crate::host_rt::OwnedBuild>,
     spare_records: Vec<commands::Recorded>,
     stream_rows: commands::StreamRows,
     seg_work: bool,
     opened: Vec<(VkCommandBuffer, u64)>,
-    barriers: u64,
     dirty_stages: barriers::DirtyStages,
     pending_clears: Vec<PendingClear>,
     used_pages: [u64; USED_PAGE_SLOTS],
@@ -1668,6 +1723,7 @@ pub(crate) struct CommandList {
     resolved_epoch: u64,
     readback: ReadbackListState,
     binds: Arc<super::last_binds::Binds>,
+    pen: Pen,
     c2_pass: Option<BoundAttachment>,
     c2_clears: Vec<super::c2::Initialization>,
     read_depth: Option<BoundAttachment>,
@@ -1739,12 +1795,12 @@ fn compute_state<'a>(this: This) -> &'a mut CommandList {
 }
 
 fn staging<'a>(this: This) -> &'a mut CommandList {
-    let l = accessed(this);
+    let l = settled(this);
     l.seg_work = true;
     l
 }
 
-fn accessed<'a>(this: This) -> &'a mut CommandList {
+fn settled<'a>(this: This) -> &'a mut CommandList {
     aside::settle(this);
     let list = unsafe { &mut *(this as *mut CommandList) };
     if !list.builds.is_empty() {
@@ -1782,7 +1838,41 @@ fn record_joined(this: This, builds: &[crate::host_rt::OwnedBuild]) {
     crate::host_rt::record_builds_runtime(this.cast_mut().cast(), builds);
 }
 
-pub(crate) fn record_foreign<R>(this: This, f: impl FnOnce(VkCommandBuffer) -> R) -> Option<R> {
+pub(crate) fn record_foreign<R>(this: This, name: [u8; 4], part: u32, f: impl FnOnce(VkCommandBuffer) -> R) -> Option<R> {
+    between_calls(this)?.plainly(|l| l.record_between(name, part, crate::d3d12x::sync::memory_barrier, f))
+}
+
+/// Whether the title's list is being recorded for the card's graphics queue.
+pub(crate) fn on_graphics_queue(this: This) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    // Its reset may still be under way on the barrier thread.
+    aside::settle(this);
+    let list = unsafe { &*this.cast::<CommandList>() };
+    // Only while it is recorded is its allocator sure to be there.
+    list.cmd != 0 && !list.closed && backend::get().is_some_and(|vk| list.on_graphics_queue(vk))
+}
+
+/// Records `f` with `order` before and after it: what waits for `f` beyond that waits in the title's own barriers.
+pub(crate) fn record_ordered<R>(
+    this: This,
+    name: [u8; 4],
+    part: u32,
+    builds: &[crate::host_rt::OwnedBuild],
+    order: impl Fn(VkCommandBuffer),
+    f: impl FnOnce(VkCommandBuffer) -> R,
+) -> Option<R> {
+    let l = between_calls(this)?;
+    if l.planned() {
+        return Some(l.structures(builds, f));
+    }
+    let out = l.record_between(name, part, order, f);
+    l.dirty_stages.mark(barriers::DirtyStages::COMPUTE | barriers::DirtyStages::TRANSFER);
+    Some(out)
+}
+
+fn between_calls<'a>(this: This) -> Option<&'a mut CommandList> {
     if this.is_null() {
         return None;
     }
@@ -1792,12 +1882,7 @@ pub(crate) fn record_foreign<R>(this: This, f: impl FnOnce(VkCommandBuffer) -> R
     }
     l.run_batch();
     l.end_rendering();
-    crate::d3d12x::sync::memory_barrier(l.cmd);
-    let out = f(l.cmd);
-    crate::d3d12x::sync::memory_barrier(l.cmd);
-    l.reset_cmd_vulkan_state();
-    l.seg_work = true;
-    Some(out)
+    Some(l)
 }
 
 pub(super) fn append_recording(
@@ -1811,6 +1896,7 @@ pub(super) fn append_recording(
     let Some(l) = (unsafe { this.cast::<CommandList>().as_ref() }).filter(|l| l.closed && !l.opened.is_empty()) else {
         return 0;
     };
+    l.roots.sent();
     l.hud.submit();
     for clear in &l.c2_clears {
         clear.submit();
@@ -1839,10 +1925,31 @@ impl Drop for CommandList {
 }
 
 impl CommandList {
+    fn on_graphics_queue(&self, vk: &backend::VkBackend) -> bool {
+        self.kind == 0 && allocator(self.allocator).and_then(CommandAllocator::family) == Some(vk.queue_family(QueueKind::Graphics))
+    }
+
     fn barrier_queue(&self) -> QueueKind {
         let kind = QueueKind::from_d3d12(self.kind).unwrap_or(QueueKind::Graphics);
         backend::get().map_or(kind, |vk| vk.barrier_queue_kind(kind))
     }
+
+    fn record_between<R>(&mut self, name: [u8; 4], part: u32, order: impl Fn(VkCommandBuffer), f: impl FnOnce(VkCommandBuffer) -> R) -> R {
+        self.rest();
+        order(self.cmd);
+        let cmd = self.cmd;
+        self.pen.own(cmd, name, part);
+        let out = self.pen.lend(|| f(cmd));
+        self.rest();
+        order(self.cmd);
+        if crate::um::shared() && crate::host_rt::active() {
+            self.dirty_stages.mark(barriers::DirtyStages::TRANSFER);
+        }
+        self.reset_cmd_vulkan_state();
+        self.seg_work = true;
+        out
+    }
+
     fn abandon(&mut self) {
         self.c2_clears.clear();
         self.depth.abandon();
@@ -1859,6 +1966,7 @@ impl CommandList {
     }
 
     pub(super) fn open(&mut self, cmd: VkCommandBuffer) {
+        self.pen = Pen::list();
         let turn = match self.opened.first() {
             None => super::sync::opened(cmd),
             Some(&(_, start)) => super::sync::opened_in(cmd, Some(start)),
@@ -1876,6 +1984,7 @@ impl CommandList {
     fn record_result(&mut self, result: Result<(), backend::VkResult>) -> bool {
         let Err(res) = result else { return true };
         tracing::error!(res, kind = self.kind, "command list: the driver refused the recording");
+        super::queue::count_refused(res);
         self.recording_error = match res {
             backend::VK_ERROR_OUT_OF_HOST_MEMORY | backend::VK_ERROR_OUT_OF_DEVICE_MEMORY => object::E_OUTOFMEMORY,
             _ => E_INVALIDARG,
@@ -1887,6 +1996,10 @@ impl CommandList {
     }
 
     fn begin(&self, vk: &backend::VkBackend, cmd: VkCommandBuffer) -> Result<(), backend::VkResult> {
+        if crate::vk::tape::is_reel(cmd) {
+            crate::vk::tape::open(cmd);
+            return Ok(());
+        }
         vk.try_begin_command_buffer_for(cmd, self.owner(), || {
             let family = allocator(self.allocator).and_then(CommandAllocator::family)?;
             if !vk.supports_clock_query(family) {
@@ -1898,7 +2011,7 @@ impl CommandList {
     }
 
     fn continuation(&self, vk: &backend::VkBackend) -> Option<VkCommandBuffer> {
-        let cmd = allocator(self.allocator)?.acquire_cmd();
+        let cmd = allocator(self.allocator)?.acquire_cmd(self.planned());
         if cmd == 0 {
             return None;
         }
@@ -1939,7 +2052,58 @@ impl CommandList {
         );
     }
 
+    fn note_image_writes(&mut self, pso: &pipeline::PipelineState, graphics: bool) {
+        let Some(writes) = pso.image_writes() else {
+            self.readback.unsure = true;
+            if !graphics {
+                self.note_compute_uav_readbacks();
+            }
+            return;
+        };
+        self.readback.unsure |= writes.elsewhere;
+        if writes.slots.is_empty() && writes.words.is_empty() {
+            return;
+        }
+        let root = self.point(graphics).root;
+        let heaps = root.heap_words(self.descriptor_heaps);
+        let user = self.user(graphics);
+        let word = |at: u8| root.stage_word(at, user, heaps);
+        let mut found = smallvec::SmallVec::<[backend::VkImage; 8]>::new();
+        let mut unsure = false;
+        for &(sgpr, offset) in &writes.slots {
+            let mut raw = [0; 32];
+            match word(sgpr) {
+                Some(0) => {}
+                Some(base) if crumbs::peek(u64::from(base) + u64::from(offset), &mut raw) => {
+                    let words = std::array::from_fn(|i| u32::from_le_bytes(raw[4 * i..4 * i + 4].try_into().unwrap()));
+                    found.extend(super::readback::image_for_uav_descriptor(&words));
+                }
+                _ => unsure = true,
+            }
+        }
+        for (first, words) in &writes.words {
+            let read = |at| {
+                let mut raw = [0; 4];
+                crumbs::peek(at, &mut raw).then(|| u32::from_le_bytes(raw))
+            };
+            match pengvin_shader::gfx10::samplers::resolve(words, |r| word(r.checked_sub(*first)?), read) {
+                Ok(words) => found.extend(super::readback::image_for_uav_descriptor(&words)),
+                Err(_) => unsure = true,
+            }
+        }
+        self.readback.unsure |= unsure;
+        for image in found {
+            self.readback.shown(image);
+        }
+    }
+
     fn record_readbacks(&mut self) {
+        if self.cmd != 0 && let Some(ended_loops) = super::loop_cap::owed() {
+            self.readback.values.push(ended_loops);
+        }
+        let known = self.readback.known();
+        let compute = self.kind != 3;
+        let read = self.plan_readbacks();
         self.record_readbacks_with(
             super::readback::has_targets,
             super::readback::uav_targets,
@@ -1948,12 +2112,35 @@ impl CommandList {
                     super::readback::record_values_for_cmd(vk, cmd, values);
                 }
             },
-            |cmd, marked| {
+            |cmd, marked, audit| {
                 if let Some(vk) = backend::get() {
-                    super::readback::record_copies_marked_for_cmd(vk, cmd, marked);
+                    super::readback::record_copies_marked_for_cmd(vk, cmd, marked, audit, compute, &known);
                 }
             },
         );
+        if let Some(uses) = read {
+            self.seal_after(uses);
+        }
+    }
+
+    fn plan_readbacks(&mut self) -> Option<Uses> {
+        if !self.planned() || self.cmd == 0 || self.readback.is_empty() {
+            return None;
+        }
+        self.stray();
+        let mut uses = Uses::default();
+        for &(at, bytes) in &self.readback.values {
+            uses.add(at, bytes, plan::RETILES, false);
+        }
+        let marked = self.readback.written.iter().chain(&self.readback.dispatch_only);
+        let spans: Option<Vec<_>> = marked.map(|&image| super::readback::memory_of(image)).collect();
+        if spans.is_none() || self.readback.null_uav_barrier {
+            uses.unnamed(plan::RETILES, false);
+        }
+        for (start, end) in spans.into_iter().flatten() {
+            uses.add(start, end - start, plan::RETILES, true);
+        }
+        Some(uses)
     }
 
     fn record_readbacks_with(
@@ -1961,7 +2148,7 @@ impl CommandList {
         has_targets: impl FnOnce() -> bool,
         uav_targets: impl FnOnce() -> Vec<backend::VkImage>,
         record_values: impl FnOnce(VkCommandBuffer, &[(u64, u64)]),
-        record_copies: impl FnOnce(VkCommandBuffer, &[(backend::VkImage, bool)]),
+        record_copies: impl FnOnce(VkCommandBuffer, &[(backend::VkImage, bool)], bool),
     ) {
         if self.cmd != 0 && !self.readback.values.is_empty() {
             record_values(self.cmd, &self.readback.values);
@@ -1972,18 +2159,22 @@ impl CommandList {
             return;
         }
         let marked = self.readback.finish(uav_targets);
-        if !marked.is_empty() {
-            record_copies(self.cmd, &marked);
+        let audit = std::mem::take(&mut self.readback.audit);
+        if audit || !marked.is_empty() {
+            record_copies(self.cmd, &marked, audit);
         }
         debug_assert!(self.readback.is_empty());
     }
 
     fn reset_state(&mut self, alloc: This, initial_pso: This) {
         self.abandon();
+        self.roots.reset();
         #[cfg(feature = "frame-work")]
         { self.work = work::List::new(self.kind); self.witness = witness::Log::begin(); }
         self.readback.clear();
+        self.readback.exact = EXACT_READBACKS.on();
         self.batch = None;
+        self.overdue.clear();
         self.spare_records.clear();
         self.stream_rows.reset();
         self.allocator = alloc;
@@ -1998,7 +2189,6 @@ impl CommandList {
             self.compute_resolved.reset_recording();
             self.graphics_resolved.reset_recording();
         }
-        self.kept.clear();
         self.put = std::ptr::null_mut();
         self.limit = std::ptr::null_mut();
         self.limit_draw = std::ptr::null_mut();
@@ -2019,13 +2209,22 @@ impl CommandList {
         self.dispatches_recorded = 0;
         self.binds.began();
         self.seg_work = false;
+        self.counts_unread = false;
         self.reset_commands();
         if self.kind == 1 {
             warn_once!("bundle command lists are not supported: their commands are not recorded");
             self.cmd = 0;
             return;
         }
-        self.cmd = allocator(alloc).map_or(0, |a| a.acquire_cmd());
+        self.plan = self.wants_plan().then(|| self.plan.take().unwrap_or_default());
+        if let Some(plan) = &mut self.plan {
+            plan.reset();
+        }
+        self.cmd = allocator(alloc).map_or(0, |a| a.acquire_cmd(self.planned()));
+        if self.cmd == 0 && self.plan.take().is_some() {
+            warn_once!("a list cannot be planned with this driver or probe: it is recorded as the title gives it");
+            self.cmd = allocator(alloc).map_or(0, |a| a.acquire_cmd(false));
+        }
         if self.cmd == 0 && allocator(alloc).and_then(CommandAllocator::family).is_some() {
             self.recording_error = object::E_OUTOFMEMORY;
             return;
@@ -2039,7 +2238,7 @@ impl CommandList {
                 self.cmd = 0;
                 return;
             }
-            self.quad_on_card = sample_mask::ALL;
+            self.quad_on_card = self.fresh_mask();
             self.open(self.cmd);
         }
         if !initial_pso.is_null() {
@@ -2057,7 +2256,9 @@ impl CommandList {
             return;
         }
         self.calls = self.calls.wrapping_add(1);
-        crate::vk::probe::tag(self.cmd, self.calls);
+        if !self.planned() || self.rendering {
+            crate::vk::probe::tag(self.cmd, self.calls);
+        }
     }
 
     fn pass_begins(&mut self, depth_attachment: Option<BoundAttachment>) {
@@ -2094,7 +2295,6 @@ impl CommandList {
     fn reset_api_state(&mut self) {
         self.graphics = BindPoint::default();
         self.compute = BindPoint::default();
-        self.graphics_variant = pipeline::GraphicsVariant::default();
         self.compute_variant = None;
         self.graphics_layout = None;
         self.compute_layout = None;
@@ -2108,7 +2308,7 @@ impl CommandList {
         self.vb_table_va = 0;
         self.vb_dirty = true;
         self.index_buffer = BoundIndexBuffer::default();
-        self.stream_index_bound = false;
+        self.mesh_shape = None;
         self.ib_dirty = true;
         self.rtvs = [None; 8];
         self.rtv_count = 0;
@@ -2130,7 +2330,11 @@ impl CommandList {
         self.depth_bounds_max = 1.0;
         self.depth_bias = None;
         self.shading_rate = [1, 1];
-        self.fast_lighting_frame = crate::pacing::recording_frame().unwrap_or_else(backend::presents_completed);
+        self.vrs_active = backend::get().is_some_and(|vk| vk.fns.cmd_set_fragment_shading_rate.is_some());
+        self.fast_lighting = crate::settings::settings().fast_lighting;
+        if !self.vrs_active {
+            self.dynamic_dirty &= !DYN_VRS;
+        }
         self.restart = None;
     }
 
@@ -2220,6 +2424,7 @@ impl CommandList {
         let Ok(ctx) = VkContext::global() else {
             return;
         };
+        self.stray();
         let mut rest = &clears[..];
         while !rest.is_empty() {
             let (pass, after) = rest.split_at(clears_in_one_pass(rest));
@@ -2239,6 +2444,7 @@ impl CommandList {
             }
             let info = rendering_info((w, h, layers), &colors[..color_count], depth.as_ref(), stencil.as_ref());
             clear_pass(ctx, self.cmd, &info, || {});
+            self.seal_clears(pass.iter().map(|pc| (pc.att, pc.depth, !pc.depth || pc.aspect == backend::vk_format_aspect(pc.att.format))));
         }
     }
 
@@ -2260,7 +2466,14 @@ impl CommandList {
         if same.is_some() && same == self.twin_same {
             return;
         }
-        if sync_twin(self.cmd, att, copy) {
+        if copy == TwinCopy::ToDepth && same.is_some() && textures::DIRECT_DEPTH.on() {
+            self.twin_same = same;
+            return;
+        }
+        if att.twin.is_some() || att.stencil_twin.is_some() {
+            self.own_site(InternalSite::SyncTwin);
+        }
+        if self.twin_synced(att, copy) {
             self.dirty_stages.mark(barriers::DirtyStages::TRANSFER);
             self.twin_same = same;
         } else if copy == TwinCopy::FromDepth {
@@ -2278,6 +2491,9 @@ impl CommandList {
             VK_FORMAT_R32_SFLOAT,
         };
 
+        if textures::DIRECT_DEPTH.on() {
+            return;
+        }
         if self.read_depth.is_some() {
             if !eligible() {
                 debug_assert!(self.rendering);
@@ -2321,14 +2537,18 @@ impl CommandList {
         self.targets.depth = depth.format;
         self.targets.stencil = 0;
         self.graphics.resolved = UNRESOLVED;
-        self.dynamic_dirty |= DYN_VRS;
+        if self.vrs_active {
+            self.dynamic_dirty |= DYN_VRS;
+        }
     }
 
     fn restore_depth(&mut self) {
         self.read_depth = None;
         self.targets = rendering_targets(&self.rtvs[..self.rtv_count], self.dsv);
         self.graphics.resolved = UNRESOLVED;
-        self.dynamic_dirty |= DYN_VRS;
+        if self.vrs_active {
+            self.dynamic_dirty |= DYN_VRS;
+        }
     }
 
     fn resolve_with_depth(&mut self, mut resolve: impl FnMut(&mut Self) -> bool) -> bool {
@@ -2358,9 +2578,11 @@ impl CommandList {
             unsafe { (vk.ctx.dev.cmd_end_rendering)(self.cmd) };
             self.pass_ends();
             self.rendering = false;
+            self.seal_draws();
             self.flush_pending_clocks(vk);
             if let Some(pass) = self.c2_pass.take() {
                 self.c2_publish(vk, pass);
+                self.stray();
             }
             if self.read_depth.is_none() && let Some(dsv) = self.dsv {
                 self.twin_to(&dsv, TwinCopy::FromDepth);
@@ -2371,18 +2593,23 @@ impl CommandList {
         if self.read_depth.is_some() {
             self.restore_depth();
         }
+        self.run_due_batch();
     }
 
     fn sync_packed4(&mut self, clears: &[Option<VkClearValue>; 8], mut sync: impl FnMut(VkCommandBuffer, &BoundAttachment) -> bool) {
         let mut bound = false;
-        for (slot, clear) in self.rtvs[..self.rtv_count].iter().zip(clears) {
-            if clear.is_none() && let Some(att) = slot.filter(BoundAttachment::drawn) {
+        for slot in 0..self.rtv_count {
+            if clears[slot].is_none() && let Some(att) = self.rtvs[slot].filter(BoundAttachment::drawn) {
+                if att.packed4.is_some() {
+                    self.own_site(InternalSite::SyncPacked4);
+                }
                 bound |= sync(self.cmd, &att);
             }
         }
         if bound {
             self.compute_clobbered();
             self.dirty_stages.mark(barriers::DirtyStages::TRANSFER);
+            self.stray();
         }
     }
 
@@ -2402,6 +2629,7 @@ impl CommandList {
         if let Some(log) = &mut self.work {
             log.add(self.cmd, Input::Pass { colors: self.targets.count, depth: self.targets.depth });
         }
+        self.stray();
         mark_rendered_inner(&self.rtvs[..self.rtv_count], self.dsv, !self.targets_dirty_cleared);
         if self.rtv_count > 1 {
             for att in self.rtvs[..self.rtv_count].iter().flatten() {
@@ -2419,7 +2647,8 @@ impl CommandList {
         }
         self.targets_dirty_cleared = true;
         if let Some(depth) = self.read_depth {
-            sync_twin(self.cmd, &depth, TwinCopy::ReadDepth);
+            self.own_site(InternalSite::SyncTwin);
+            self.twin_synced(&depth, TwinCopy::ReadDepth);
             self.dirty_stages.mark(barriers::DirtyStages::TRANSFER);
         } else if let Some(dsv) = self.dsv
             && dsv.view != VK_NULL_HANDLE
@@ -2445,6 +2674,7 @@ impl CommandList {
             let images = [z.image, dsv.twin.map_or(0, |t| t.image)];
             crate::external::camera::observe(self.graphics_user[9], images, motion.image);
         }
+        self.begin_draws(depth, color_clears.map(|clear| clear.is_some()), depth_clear.map_or(0, |(aspect, _)| aspect));
         crate::vk::tape::twin::targets(self.cmd, || twin_targets(&self.rtvs[..self.rtv_count], depth));
         begin_rendering(ctx, self.cmd, &self.rtvs[..self.rtv_count], depth, &color_clears, depth_clear);
         self.rendering = true;
@@ -2460,17 +2690,24 @@ impl CommandList {
     pub(super) fn reset_cmd_vulkan_state(&mut self) {
         #[cfg(feature = "frame-work")]
         self.work(|| Input::Reset);
+        self.forget_state();
+        self.queries.reset_clock_pool();
+    }
+
+    fn forget_state(&mut self) {
+        if self.planned() {
+            self.quad_on_card = None;
+        }
         self.graphics.bound = None;
         self.compute.bound = None;
+        self.heap_seen = None;
         self.cmd_pushed_bytes = 0;
         self.cmd_pushed_pso = 0;
         self.applied_dynamic = AppliedDynamic::default();
         self.dynamic_dirty = DYN_ALL;
         self.restart = None;
-        self.stream_index_bound = false;
         self.ib_dirty = true;
         self.dirty_stages = barriers::DirtyStages::ALL;
-        self.queries.reset_clock_pool();
     }
 
     #[inline]
@@ -2503,7 +2740,7 @@ impl CommandList {
         let fast = fast_lighting_vrs_rate(
             &self.targets,
             self.graphics.vrs_mode,
-            crate::settings::settings().fast_lighting,
+            self.fast_lighting,
         );
         [self.shading_rate[0].max(fast[0]), self.shading_rate[1].max(fast[1])]
     }
@@ -2512,6 +2749,7 @@ impl CommandList {
         (u16::from(mesh) * DYN_TOPOLOGY)
             | (u16::from(self.targets.stencil == 0) * DYN_STENCIL)
             | (u16::from(self.targets.depth == 0) * DYN_DEPTH_BOUNDS)
+            | (u16::from(!self.vrs_active) * DYN_VRS)
     }
 
     fn apply_dynamic_state(
@@ -2520,7 +2758,6 @@ impl CommandList {
         dirty: u16,
         #[cfg(feature = "frame-work")] replay: Option<(u32, &draw_state::DrawState)>,
     ) {
-        let rate = self.draw_rate();
         let a = &mut self.applied_dynamic;
         if !a.fixed {
             draw_state::set_fixed_state(fns, self.cmd);
@@ -2619,6 +2856,12 @@ impl CommandList {
             if dirty & DYN_VRS != 0
                 && let Some(f) = fns.cmd_set_fragment_shading_rate
             {
+                let fl = fast_lighting_vrs_rate(
+                    &self.targets,
+                    self.graphics.vrs_mode,
+                    self.fast_lighting,
+                );
+                let rate = [self.shading_rate[0].max(fl[0]), self.shading_rate[1].max(fl[1])];
                 if a.vrs != Some(rate) {
                     let size = VkExtent2D { width: rate[0], height: rate[1] };
                     let ops = [crate::vk::ffi::VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR; 2];
@@ -2647,6 +2890,7 @@ impl CommandList {
             self.cmd_pushed_pso = 0;
             return;
         };
+        let pso = pso.current();
         #[cfg(feature = "frame-work")]
         self.work(|| {
             let (programs, origin) = pso.work_identity();
@@ -2656,7 +2900,7 @@ impl CommandList {
         let changed = point.serial != pso.serial;
         let mut dyn_dirty = 0u16;
         if changed {
-            point.pso = Some(PipelineRef::new(pso_ptr));
+            point.pso = Some(PipelineRef::new(std::ptr::from_ref(pso).cast()));
             point.serial = pso.serial;
             point.resolved = UNRESOLVED;
             if !pso.compute {
@@ -2677,7 +2921,9 @@ impl CommandList {
                 }
                 if point.vrs_mode != pso.vrs_mode {
                     point.vrs_mode = pso.vrs_mode;
-                    dyn_dirty |= DYN_VRS;
+                    if self.vrs_active {
+                        dyn_dirty |= DYN_VRS;
+                    }
                 }
                 if (point.depth_bias.0.to_bits(), point.depth_bias.1.to_bits(), point.depth_bias.2.to_bits())
                     != (pso.depth_bias.0.to_bits(), pso.depth_bias.1.to_bits(), pso.depth_bias.2.to_bits())
@@ -2899,18 +3145,36 @@ impl CommandList {
     }
 
     fn fill_stage_file(&mut self, f: &mut [u32], user: pipeline::StageUser, graphics: bool) {
+        let own = match user.kind {
+            pipeline::StageKind::Vertex => self.vb_table_va,
+            pipeline::StageKind::Pixel | pipeline::StageKind::Compute | pipeline::StageKind::Mesh
+                if self.point(graphics).root.spills() => self.spill_table(graphics),
+            _ => 0,
+        };
+        self.place_words(f, user, graphics, own);
+        const SHAPE: usize = pengvin_shader::spirv::MESH_SHAPE_WORD as usize;
+        if graphics
+            && user.kind == pipeline::StageKind::Mesh
+            && let Some(shape) = self.mesh_shape
+            && usize::from(user.sgprs).min(32) <= SHAPE
+            && f.len() == 32
+        {
+            f[SHAPE..].copy_from_slice(&shape);
+        }
+    }
+
+    fn place_words(&self, f: &mut [u32], user: pipeline::StageUser, graphics: bool, own: u64) {
         let n = usize::from(user.sgprs).min(32);
         f[..n].copy_from_slice(&self.user(graphics)[..n]);
         let root = self.point(graphics).root;
         match user.kind {
             pipeline::StageKind::Vertex => {
-                f[..2].copy_from_slice(&halves(self.vb_table_va));
+                f[..2].copy_from_slice(&halves(own));
                 f[2] = 0;
             }
             pipeline::StageKind::Pixel | pipeline::StageKind::Compute | pipeline::StageKind::Mesh => {
                 if root.spills() {
-                    let va = self.spill_table(graphics);
-                    f[..2].copy_from_slice(&halves(va));
+                    f[..2].copy_from_slice(&halves(own));
                 }
             }
             pipeline::StageKind::Geometry | pipeline::StageKind::Amplification => {}
@@ -2979,8 +3243,7 @@ impl CommandList {
                 }
                 low_filled = true;
             }
-            let len = if self.graphics_variant.is_empty() { 32 } else { usize::from(user.sgprs).clamp(3, 32) };
-            self.fill_stage_file(&mut pc[at..at + len], user, true);
+            self.fill_stage_file(&mut pc[at..at + 32], user, true);
         }
         if has_amp {
             let va = self.spill_table(true);
@@ -2995,8 +3258,8 @@ impl CommandList {
             let at = pengvin_shader::spirv::PIXEL_OFFSETS as usize;
             pc[at..at + offsets.len()].copy_from_slice(&offsets);
         }
+        pc[roots::AT..roots::AT + 2].copy_from_slice(&self.roots.shifts(true));
         pc[pengvin_shader::spirv::QUAD_HIDDEN as usize] = u32::from(self.quad_hidden);
-        self.graphics_variant.write(pc);
     }
 
     fn push(
@@ -3007,13 +3270,14 @@ impl CommandList {
         threads: Option<[u32; 3]>,
         variant: Option<ComputeVariant>,
     ) {
+        self.keep_heap(vk);
         let point = self.point(graphics);
         const AT: usize = pengvin_shader::spirv::DISPATCH_THREADS as usize;
         const VARIANT: usize = pengvin_shader::spirv::VARIANT as usize;
         const _: () = assert!(AT + 3 == VARIANT && VARIANT + 1 == 36);
         let words = variant.as_ref().map_or(&[][..], ComputeVariant::words);
         let mesh_only = point.mesh_user.is_some();
-        let bytes = if mesh_only && self.graphics_variant.is_empty() && vk.quad_mask_on_card().is_some() {
+        let bytes = if mesh_only && vk.quad_mask_on_card().is_some() {
             128
         } else if graphics {
             256
@@ -3154,7 +3418,7 @@ impl CommandList {
                 let Some(held) = made else {
                     return false;
                 };
-                self.graphics_resolved.place(pso.serial, key, held, &mut self.kept)
+                self.graphics_resolved.place(pso.serial, key, held)
             }
         };
         self.graphics.resolved = at;
@@ -3182,7 +3446,7 @@ impl CommandList {
                 let Some(held) = pso.compute_bound(counted) else {
                     return false;
                 };
-                self.compute_resolved.place(pso.serial, counted, held, &mut self.kept)
+                self.compute_resolved.place(pso.serial, counted, held)
             }
         };
         self.compute.resolved = at;
@@ -3201,30 +3465,97 @@ impl CommandList {
     }
 
     fn bind_resolved_graphics(&mut self, vk: &backend::VkBackend, resolved: u16) -> Option<[u32; 4]> {
+        self.bind_graphics_material(vk, resolved, None)
+    }
+
+    fn bind_graphics_material(&mut self, vk: &backend::VkBackend, resolved: u16, direct: Option<&pipeline::PipelineState>) -> Option<[u32; 4]> {
+        let words = self.graphics.root.material_words;
+        let material = if words == 0 { None } else { direct.zip(self.graphics_resolved.key(resolved).copied()) };
         let (held, same) = self.graphics_resolved.activate(resolved).expect("resolved graphics state");
-        let programs = marks::enabled().then(|| held.bound.programs());
-        if same && self.graphics.bound.is_some() {
+        let bound = match material {
+            Some((pso, targets)) => held.material(pso, Some(targets), words, &self.graphics_user),
+            None => &held.bound,
+        };
+        let programs = marks::enabled().then(|| bound.programs());
+        super::pass_time::draws(self.cmd, bound, || {
+            material.and_then(|_| held.timed_material(words, &self.graphics_user, bound))
+        });
+        super::waves::drawn(bound);
+        if same && self.graphics.bound == Some(bound.id()) {
             return programs;
         }
-        let variant = held.draw_variant;
-        if self.graphics_variant != variant {
-            self.graphics_variant = variant;
-            self.cmd_pushed_pso = 0;
-        }
-        let id = held.bound.id();
+        let (id, ids) = (bound.id(), bound.programs());
         #[cfg(feature = "frame-work")]
-        if let Some(log) = &mut self.work { log.bind(self.cmd, &held.bound, self.graphics.bound, false); }
-        let changed = held.bound.bind_diff(vk, self.cmd, self.graphics.bound.as_ref());
+        if let Some(log) = &mut self.work { log.bind(self.cmd, bound, self.graphics.bound, false); }
+        let changed = bound.bind_diff(vk, self.cmd, self.graphics.bound.as_ref());
         #[cfg(feature = "frame-work")]
         if let Some(log) = &mut self.work { log.add(self.cmd, Input::Resume); }
         if changed {
-            self.binds.bound(id.word(), true, self.draws_recorded, held.bound.programs());
+            self.binds.bound(true, self.draws_recorded, ids);
             if self.graphics.bound.is_none() {
-                vk.descriptors.bind(self.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.pipeline_layout);
+                self.bind_sets(vk, true);
             }
             self.graphics.bound = Some(id);
         }
+        if self.pen.marks() && (changed || self.pen.unsaid(true)) {
+            self.step(true, ids);
+        }
         programs
+    }
+
+    #[inline]
+    fn rest(&mut self) {
+        if self.pen.marks() {
+            self.rest_marked();
+        }
+    }
+
+    #[cold]
+    fn rest_marked(&mut self) {
+        self.pen.rest(self.cmd);
+        self.say_programs_again();
+    }
+
+    #[inline]
+    pub(super) fn own(&mut self, name: [u8; 4], part: u32) {
+        if self.pen.marks() {
+            self.own_marked(name, part);
+        }
+    }
+
+    #[cold]
+    fn own_marked(&mut self, name: [u8; 4], part: u32) {
+        self.pen.own(self.cmd, name, part);
+        self.say_programs_again();
+    }
+
+    #[inline]
+    pub(super) fn own_site(&mut self, site: InternalSite) {
+        self.own(*b"WORK", site as u32);
+    }
+
+    #[inline]
+    fn rest_begun(&mut self) {
+        if self.pen.marks() {
+            self.rest_marked();
+            self.pen.begin(self.cmd);
+        }
+    }
+
+    fn step(&mut self, graphics: bool, programs: [u32; 4]) {
+        self.step_in(self.cmd, graphics, programs);
+    }
+
+    #[cold]
+    fn step_in(&mut self, cmd: VkCommandBuffer, graphics: bool, programs: [u32; 4]) {
+        if self.pen.step(cmd, graphics, self.draws_recorded + self.dispatches_recorded, programs) {
+            self.say_programs_again();
+        }
+    }
+
+    fn say_programs_again(&mut self) {
+        self.graphics_resolved.active = UNRESOLVED;
+        self.compute_resolved.active = UNRESOLVED;
     }
 
     #[inline]
@@ -3238,10 +3569,12 @@ impl CommandList {
     ) {
         #[cfg(feature = "frame-work")]
         if let Some(log) = &mut self.work { log.add(cmd, Input::Emit(call)); }
+        let counted = if super::pass_time::counting() && call.draws() { super::pass_time::count(cmd, self.title_counts()) } else { None };
         if self.rendering && self.queries.occluding() {
             self.count_samples();
         }
         deferred::emit(vk, cmd, call, programs, root);
+        if let Some(at) = counted { super::pass_time::counted(cmd, at); }
         #[cfg(feature = "frame-work")]
         if let Some(log) = &mut self.work { log.add(cmd, Input::Resume); }
     }
@@ -3272,6 +3605,7 @@ impl CommandList {
             crate::vk::probe::tag(self.cmd, rows.tag);
         }
         let programs = self.bind_resolved_graphics(rows.vk, rows.resolved);
+        self.push_row_roots(rows.vk, rows.resolved, &mut rows.words);
         let bytes = if rows.count == 1 && rows.vk.quad_mask_on_card().is_some() { 128 } else { 256 };
         self.push_changed(rows.vk, &rows.words, bytes);
         self.cmd_pushed_pso = 0;
@@ -3464,6 +3798,11 @@ impl CommandList {
         if self.cmd == 0 {
             return;
         }
+        if matches!(call, DrawCall::Vertices { count, instances, .. } | DrawCall::Indexed { count, instances, .. } if count == 0 || instances == 0)
+            && self.omit_empty_call()
+        {
+            return;
+        }
         let Some(pso) = self.graphics.pso.take() else { return };
         if self.shadows_traced {
             self.finish_shadows();
@@ -3505,6 +3844,9 @@ impl CommandList {
             pengvin_probe::tally!("pipeline: depth held back until its colour is drawn", 1);
             return;
         }
+        if self.readback.exact && super::readback::has_targets() {
+            self.note_image_writes(pso, true);
+        }
         crate::vk::tape::warm::plan(self.cmd, true, || pso.first_reads());
         let indirect_mesh = match call {
             DrawCall::Indirect { kind: indirect::ARG_DISPATCH_MESH, range, count, max: 1 }
@@ -3512,6 +3854,10 @@ impl CommandList {
             _ => None,
         };
         let quad_mask = if self.pipeline_after_mask { sample_mask::ALL } else { self.sample_mask };
+        if mesh && mesh::native(vk) && self.continue_meshes(vk, pso, call, quad_mask) {
+            self.note_draw(pso, call);
+            return;
+        }
         if self.mesh_batch.emit.is_some() {
             if let Some(address) = indirect_mesh
                 && self.mesh_batch.serial == pso.serial
@@ -3603,13 +3949,15 @@ impl CommandList {
             }
             return;
         }
-        if mesh && vk.mesh_via_compute() {
-            self.draw_stream(vk, pso, call, quad_mask);
+        if mesh && self.graphics_resolved.held(self.graphics.resolved).is_some_and(|held| held.bound.streams()) {
+            self.draw_stream(vk, pso, self.unread_mesh.unwrap_or(call), quad_mask);
             return;
         }
         self.prepare_draw(vk, pso, quad_mask);
+        self.note_draw(pso, call);
         let programs = if packed.is_none() && !self.rows.begins() {
-            self.bind_resolved_graphics(vk, self.graphics.resolved)
+            let direct = matches!(call, DrawCall::Vertices { .. } | DrawCall::Indexed { .. } | DrawCall::Mesh(_));
+            self.bind_graphics_material(vk, self.graphics.resolved, direct.then_some(pso))
         } else {
             None
         };
@@ -3642,10 +3990,13 @@ impl CommandList {
             });
             return;
         }
+        if mesh && mesh::native(vk) && self.open_meshes(vk, pso, call, quad_mask, programs.is_some()) {
+            return;
+        }
         if let Some(address) = indirect_mesh
             && let Some(emit) = vk.fns.cmd_draw_mesh_batch
             && supports_mesh_batch(vk.host_gfx)
-            && programs.is_none() && !super::dispatch_time::draws_active()
+            && programs.is_none() && !super::dispatch_time::draws_active() && !super::pass_time::counting()
             && self.rendering && self.mesh_rows_allowed()
         {
             self.mesh_batch.emit = Some(emit);
@@ -3655,11 +4006,13 @@ impl CommandList {
             self.batch_mesh_draw(vk, pso, address);
             return;
         }
+        self.push_graphics_roots(vk);
         self.push(vk, true, pso, None, None);
         if call.indexed() && !self.bind_index_buffer() {
             return;
         }
         if matches!(call, DrawCall::Mesh(_))
+            && !backend::shader_target().nvk_ir
             && super::SUN_FIT.load(std::sync::atomic::Ordering::Relaxed) & super::OUTER != 0
             && self.outer_cable()
         {
@@ -3700,11 +4053,11 @@ impl CommandList {
             }
         }
         if let Some(set) = vk.quad_mask_on_card()
-            && self.quad_on_card != quad_mask
+            && self.quad_on_card != Some(quad_mask)
         {
             // SAFETY: `self.cmd` is recording, and the call only stores the mask in its state.
             unsafe { set(self.cmd, quad_mask) };
-            self.quad_on_card = quad_mask;
+            self.quad_on_card = Some(quad_mask);
         }
     }
 
@@ -3784,7 +4137,6 @@ impl CommandList {
         }
         if self.ib_dirty {
             bind_index(self.cmd, self.index_buffer);
-            self.stream_index_bound = false;
             self.ib_dirty = false;
         }
         true
@@ -3800,28 +4152,49 @@ impl CommandList {
             return rr::settled(self.compute_user[5]);
         }
         let Some(vk) = backend::get() else { return false };
+        if role == Role::FogOver {
+            return self.lay_fog(pso, call);
+        }
+        let after = matches!(role, Role::Fog(_) | Role::FogRays(_));
+        if after {
+            self.dispatch_here(pso, None, call);
+        }
+        match role {
+            Role::FogRays(_) => {
+                self.keep_fog_lamps();
+                return true;
+            }
+            Role::Fog(1) if crate::external::every::runs() => self.trace_fog(),
+            _ => {}
+        }
         let trace = if role == Role::Shadows { pso.trace_bound().map(Some) } else { Ok(None) };
         self.end_rendering();
         self.title_work_outside();
         let cmd = self.cmd;
         let [global, pass] = [self.compute_user[4], self.compute_user[5]];
+        self.rest_begun();
         let list = &mut *self;
         let retrace = trace.map(|trace| trace.map(|held| move || {
             list.compute_clobbered();
             held.bound.bind(vk, cmd);
-            vk.descriptors.bind(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, vk.pipeline_layout);
+            list.bind_sets(vk, false);
             list.push(vk, false, pso, None, None);
+            list.push_compute_roots(vk, Some(held.bound.roots()));
             let programs = marks::enabled().then(|| held.bound.programs());
             let root = programs.map(|_| compute_push_words_from(&list.cmd_pushed, None));
+            if list.pen.marks() {
+                list.step(false, held.bound.programs());
+            }
             list.emit_call(vk, cmd, call, programs, root.as_ref());
-            list.kept.push(held);
         }));
         let filtered = rr::record(cmd, global, pass, role, retrace);
         if filtered {
+            self.pen.own(cmd, *b"RRGN", pso.compute_program_id().unwrap_or_default());
+            self.rest();
             self.compute_clobbered();
         }
         self.shadows_traced |= filtered && role == Role::Shadows;
-        filtered && rr::replaces(role)
+        after || filtered && rr::replaces(role)
     }
 
     fn finish_shadows(&mut self) {
@@ -3829,14 +4202,33 @@ impl CommandList {
         self.flush_compute_pass();
         self.end_rendering();
         self.title_work_outside();
+        self.rest_begun();
         if crate::external::rr::finish(self.cmd) {
+            self.pen.own(self.cmd, *b"RRGN", 0);
+            self.rest();
             self.compute_clobbered();
+        }
+    }
+
+    #[cold]
+    fn copy_sky(&mut self, program: u32) {
+        let Some(vk) = backend::get() else { return };
+        self.flush_compute_pass();
+        self.end_rendering();
+        self.title_work_outside();
+        self.rest_begun();
+        if super::sky::copy(vk, self.cmd, program, [self.compute_user[4], self.compute_user[5]]) {
+            self.pen.own(self.cmd, *b"SKYR", program);
+            self.rest();
         }
     }
 
     fn dispatch(&mut self, threads: Option<[u32; 3]>, call: DrawCall) {
         self.dispatches_recorded += u64::from(call.dispatches());
         if self.cmd == 0 {
+            return;
+        }
+        if matches!(call, DrawCall::Dispatch(groups) if groups.contains(&0)) && self.omit_empty_call() {
             return;
         }
         let Some(pso) = self.compute.pso.take() else { return };
@@ -3847,45 +4239,71 @@ impl CommandList {
         if self.shadows_traced && pso.regeneration != Some(crate::external::rr::Role::Shadows) {
             self.finish_shadows();
         }
-        if pso.fast_lighting_cadence.skips(
-            crate::settings::settings().fast_lighting,
-            self.fast_lighting_frame,
-        ) {
-            static LOGGED: std::sync::Once = std::sync::Once::new();
-            LOGGED.call_once(|| {
-                tracing::info!("fast_lighting: staggered temporal lighting/volumetric amortization active");
-            });
-            self.compute.pso = Some(pso);
-            return;
+        if let Some(program) = super::sky::wanted(|| pso.compute_program_id()) {
+            self.plainly(|list| list.copy_sky(program));
         }
-        let queued = match call {
-            DrawCall::Dispatch(groups) if groups.into_iter().all(|n| (1..=65535).contains(&n)) => {
-                self.queue_joined(&pso, groups, threads) || self.queue_grid(&pso, groups, threads)
-            }
-            DrawCall::DispatchIndirect { .. } if threads.is_none() => self.queue_material(&pso, call),
-            _ => false,
-        };
-        if !queued {
-            if matches!(call, DrawCall::DispatchIndirect { .. }) {
-                self.flush_grouped();
-            } else {
-                self.flush_compute_pass();
-            }
-            self.dispatch_bound(&pso, threads, call);
+        if self.readback.exact && super::readback::has_targets() {
+            self.note_image_writes(&pso, false);
         }
+        if self.planned() {
+            self.launch(&pso, threads, call);
+        } else {
+            let queued = match call {
+                DrawCall::Dispatch(groups) if groups.into_iter().all(|n| (1..=65535).contains(&n)) => {
+                    self.queue_joined(&pso, groups, threads)
+                }
+                DrawCall::DispatchIndirect { .. } if threads.is_none() && pengvin_core::gpu::nvidia::plan().is_none() => {
+                    self.queue_material(&pso, call)
+                }
+                _ => false,
+            };
+            if !queued {
+                if matches!(call, DrawCall::DispatchIndirect { .. }) {
+                    self.flush_materials();
+                } else {
+                    self.flush_compute_pass();
+                }
+                self.dispatch_bound(&pso, threads, call);
+            }
+        }
+        self.counts_unread |= pso.counts_draws && self.kind == 0;
         self.compute.pso = Some(pso);
     }
 
-    fn dispatch_bound(&mut self, pso: &pipeline::PipelineState, threads: Option<[u32; 3]>, call: DrawCall) {
-        self.dirty_stages.mark(barriers::DirtyStages::COMPUTE);
-        if super::readback::has_targets() {
+    /// Without async compute the title asks for this wait before it culls, not after, so the draws
+    /// could read their counts too soon and draw nothing.
+    fn wait_for_counts(&mut self) {
+        if self.counts_unread {
+            self.full_barrier();
+        }
+    }
+
+    fn compute_material<'a>(&self, held: &'a Binding, pso: &pipeline::PipelineState, threads: Option<[u32; 3]>, call: DrawCall) -> &'a super::objects::Bound {
+        let words = self.compute.root.material_words;
+        if words != 0 && !held.bound.compute_special && threads.is_none() && matches!(call, DrawCall::Dispatch(_)) {
+            held.material(pso, None, words, &self.compute_user)
+        } else {
+            &held.bound
+        }
+    }
+
+    fn note_dispatch(&mut self, pso: &pipeline::PipelineState) {
+        if !self.readback.exact && super::readback::has_targets() {
             self.note_compute_uav_readbacks();
         }
         if bound::sampling(self.dispatches_recorded, pso.serial) {
             self.bound_work(bound::Stage::Compute, pso, false);
         }
+    }
+
+    fn dispatch_bound(&mut self, pso: &pipeline::PipelineState, threads: Option<[u32; 3]>, call: DrawCall) {
+        self.dirty_stages.mark(barriers::DirtyStages::COMPUTE);
+        self.note_dispatch(pso);
         let empty = matches!(call, DrawCall::Dispatch(groups) if groups.contains(&0))
             || matches!(call, DrawCall::DispatchIndirect { count: 0, .. });
+        if let Some(role) = pso.regeneration {
+            self.note_fog(pso, role, call);
+        }
         if !empty && threads.is_none()
             && let Some(role) = pso.regeneration
             && crate::external::rr::wants(role)
@@ -3893,8 +4311,11 @@ impl CommandList {
         {
             return;
         }
-        let resolved = !(empty && pso.unopened_compute_family(threads.is_some()))
-            && self.resolve_compute(pso, threads.is_some());
+        self.dispatch_here(pso, threads, call);
+    }
+
+    fn dispatch_here(&mut self, pso: &pipeline::PipelineState, threads: Option<[u32; 3]>, call: DrawCall) {
+        let resolved = self.resolve_compute(pso, threads.is_some());
         self.end_rendering();
         if !resolved {
             return;
@@ -3902,6 +4323,11 @@ impl CommandList {
         let Some(vk) = backend::get() else {
             return;
         };
+        if self.pen.marks()
+            && self.compute_resolved.held(self.compute.resolved).is_some_and(|held| held.bound.compute_special)
+        {
+            self.rest_begun();
+        }
         let Some((held, same)) = self.compute_resolved.activate(self.compute.resolved) else {
             return;
         };
@@ -3912,6 +4338,7 @@ impl CommandList {
             && let Some(step) = crate::external::raw::step(c2_program)
             && crate::external::raw::record(self.cmd, self.compute_user[4], self.compute_user[5], step)
         {
+            self.pen.own(self.cmd, *b"RRAW", c2_program);
             self.compute_clobbered();
             return;
         }
@@ -3919,43 +4346,69 @@ impl CommandList {
             && let Some(step) = super::light_cache::step(c2_program)
             && super::light_cache::record(vk, self.cmd, step, [4, 5, 6].map(|at| self.compute_user[at]))
         {
+            self.pen.own(self.cmd, *b"LITE", c2_program);
             self.compute.bound = None;
             self.cmd_pushed_bytes = 0;
             self.cmd_pushed_pso = 0;
             self.dirty_stages.mark_all();
         }
-        if !same || self.compute.bound.is_none() {
-            let id = held.bound.id();
+        let unbound = self.compute.bound.is_none();
+        if unbound {
+            self.bind_sets(vk, false);
+        }
+        let Some(held) = self.compute_resolved.held(self.compute.resolved) else {
+            return;
+        };
+        let bound = self.compute_material(held, pso, threads, call);
+        if !same || unbound || self.compute.bound != Some(bound.id()) {
+            let id = bound.id();
             let changed = self.compute.bound != Some(id);
             #[cfg(feature = "frame-work")]
-            if let Some(log) = &mut self.work { log.bind(self.cmd, &held.bound, self.compute.bound, true); }
+            if let Some(log) = &mut self.work { log.bind(self.cmd, bound, self.compute.bound, true); }
             if changed {
-                held.bound.bind(vk, self.cmd);
+                bound.bind(vk, self.cmd);
             }
             #[cfg(feature = "frame-work")]
             if let Some(log) = &mut self.work { log.add(self.cmd, Input::Resume); }
             if changed {
-                if self.compute.bound.is_none() {
-                    vk.descriptors.bind(self.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, vk.pipeline_layout);
-                }
                 self.compute.bound = Some(id);
             }
-            let variant = held.bound.variant();
-            if changed || variant != self.compute_variant {
-                self.binds.bound(id.word(), false, self.draws_recorded, held.bound.programs());
+            let variant = bound.variant();
+            let other = changed || variant != self.compute_variant;
+            if other {
+                self.binds.bound(false, self.draws_recorded, bound.programs());
                 if variant != self.compute_variant {
                     self.cmd_pushed_pso = 0;
                 }
                 self.compute_variant = variant;
             }
+            if self.pen.marks()
+                && (other || self.pen.unsaid(false))
+                && self.pen.step(self.cmd, false, self.draws_recorded + self.dispatches_recorded, bound.programs())
+            {
+                self.graphics_resolved.active = UNRESOLVED;
+            }
         }
+        super::pass_time::compute(self.cmd, bound, || {
+            if threads.is_none() && matches!(call, DrawCall::Dispatch(_)) {
+                held.timed_material(self.compute.root.material_words, &self.compute_user, bound)
+            } else {
+                None
+            }
+        });
+        super::waves::dispatched(bound.shaders()[0], bound.programs()[0]);
         let timed = (super::dispatch_time::active() && call.dispatches() == 1)
-            .then(|| super::dispatch_time::binding(&held.bound));
+            .then(|| super::dispatch_time::binding(bound));
         crate::vk::tape::warm::plan(self.cmd, false, || pso.first_reads());
         self.push(vk, false, pso, threads, self.compute_variant);
+        self.push_compute_roots(vk, None);
         if special {
             if crate::external::raw::offered() && pengvin_shader::spirv::raw_reflection_program(c2_program) {
-                self.push_at(vk, pengvin_shader::spirv::RAW_REFLECTION_FRAME as usize, &[crate::external::raw::word()]);
+                self.push_at(vk, pengvin_shader::spirv::RAW_REFLECTION_FRAME as usize, &[crate::external::raw::word_for(c2_program)]);
+            }
+            if crate::external::raw::light_program(c2_program) {
+                let raw = u32::from(crate::external::raw::reconstructs());
+                self.push_at(vk, pengvin_shader::spirv::RAW_REFLECTION_FRAME as usize, &[raw]);
             }
             if matches!(c2_program, pengvin_shader::spirv::TREE_CULL | pengvin_shader::spirv::CHILD_CULL) {
                 const AT: u32 = pengvin_shader::spirv::TREE_FADE_WORD;
@@ -3972,7 +4425,7 @@ impl CommandList {
             if super::c2::resolve(c2_program) {
                 // Keep the command-list shadow of the shared graphics push range coherent.
                 let words = super::c2::words(c2_program, self.cmd_pushed[4], &self.c2_clears);
-                if words != [0; 8] {
+                if words != [0; 8] && !self.planned() {
                     // A full private clear may have been emitted by end_rendering above.
                     let (stage, access) = barriers::mask_for_queue(
                         self.barrier_queue(),
@@ -3991,8 +4444,15 @@ impl CommandList {
                 }
                 self.push_at(vk, 40, &words);
             }
-            if c2_program == super::objects::BVH_DECOMPRESS && super::readback::values_copied() {
-                self.readback.decompressed_header(&self.cmd_pushed);
+            if c2_program == super::objects::BVH_DECOMPRESS
+                && (super::readback::values_copied() || crate::um::shared())
+                && let Some(header) = decompressed_in_place(&self.cmd_pushed)
+            {
+                if super::readback::values_copied() {
+                    self.readback.values.push((header, 4));
+                } else {
+                    super::sync::hold(self.cmd, pengvin_linux::mem::far::direct(header as usize));
+                }
             }
             if super::c2::long_program(c2_program) {
                 // Always publish both values, including when a camera rejects a fit.
@@ -4008,7 +4468,7 @@ impl CommandList {
             }
         }
         self.title_work_outside();
-        if special && matches!(c2_program, super::objects::COUNT_LUMINANCE | super::objects::REDUCE_LUMINANCE) {
+        if special && !self.planned() && plan::counts_luminance(c2_program) {
             let compute = backend::VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
             let read = backend::VK_ACCESS_2_SHADER_READ_BIT;
             let write = backend::VK_ACCESS_2_SHADER_WRITE_BIT;
@@ -4028,6 +4488,7 @@ impl CommandList {
 
     fn compute_clobbered(&mut self) {
         self.compute.bound = None;
+        self.heap_seen = None;
         self.cmd_pushed_bytes = 0;
         self.cmd_pushed_pso = 0;
         self.dirty_stages.mark_all();
@@ -4111,12 +4572,12 @@ impl CommandList {
     }
 
     pub(crate) fn record_indirect(&mut self, kind: u32, va: u64, stride: u32, max: u32, count_va: u64) {
+        self.wait_for_counts();
         if self.boxes.pending()
             || (self.mesh_rows.is_some() || self.mesh_batch.emit.is_some() || self.rows.any()) && (kind != indirect::ARG_DISPATCH_MESH || max != 1)
         {
             self.flush_mesh_rows();
         }
-        self.flush_grid();
         if !self.joined.is_empty() && !(matches!(kind, indirect::ARG_DISPATCH | indirect::ARG_DISPATCH_SINGLE)
             && can_direct_indirect(kind, va, u64::from(stride), count_va))
         {
@@ -4133,7 +4594,18 @@ impl CommandList {
         }
         #[cfg(feature = "frame-work")]
         self.witness_indirect(kind, va, stride, max, count_va);
+        let fenced = INDIRECT_BARRIERS.on()
+            && matches!(kind, indirect::ARG_DISPATCH | indirect::ARG_DISPATCH_SINGLE)
+            && self.cmd != 0
+            && self.compute.pso.is_some();
+        if fenced {
+            self.flush_compute_pass();
+            self.full_barrier();
+        }
         self.record_indirect_calls(kind, va, stride, max, count_va);
+        if fenced {
+            self.full_barrier();
+        }
     }
 
     fn record_indirect_calls(&mut self, kind: u32, va: u64, stride: u32, max: u32, count_va: u64) {
@@ -4163,6 +4635,10 @@ impl CommandList {
                 if self.cmd == 0 || self.graphics.pso.as_ref().is_none_or(|p| !p.mesh) {
                     return;
                 }
+                if let Some(call) = mesh::raw(va, stride, max, count_va) {
+                    self.draw(true, call);
+                    return;
+                }
                 if backend::get().is_some_and(|vk| vk.mesh_via_compute()) {
                     self.draw(true, DrawCall::indirect(kind, va, stride, max, count_va));
                     return;
@@ -4175,21 +4651,26 @@ impl CommandList {
                     warn_once!("an indirect mesh dispatch whose records could not be read is not run");
                     return;
                 };
+                self.unread_mesh = Some(DrawCall::indirect(kind, va, stride, max, count_va));
                 self.draw(true, DrawCall::indirect(kind, records, 12, max, 0));
+                self.unread_mesh = None;
             }
             indirect::ARG_DRAW | indirect::ARG_DRAW_INDEXED => {
                 if self.cmd == 0 || self.graphics.pso.as_ref().is_none_or(|p| p.mesh) {
                     return;
                 }
+                let words = if kind == indirect::ARG_DRAW { 4 } else { 5 };
                 if direct {
                     crate::um::reach("indirect draw arguments", va, stride * u64::from(max));
                     if count_va != 0 {
                         crate::um::reach("an indirect draw count", count_va, 4);
+                    } else if let Some((records, count)) = self.visible_draws(va, stride as u32, max, words) {
+                        self.draw(false, DrawCall::indirect(kind, records, kernels::DRAW_RECORD, max, count));
+                        return;
                     }
                     self.draw(false, DrawCall::indirect(kind, va, stride, max, count_va));
                     return;
                 }
-                let words = if kind == indirect::ARG_DRAW { 4 } else { 5 };
                 let Some(records) = self.draw_records(va, stride as u32, max, count_va, words) else {
                     warn_once!("an indirect draw whose records could not be read is not run");
                     return;
@@ -4215,8 +4696,13 @@ impl CommandList {
         let Some(vk) = self.outside_pass() else {
             return;
         };
+        self.stray();
+        self.own_site(InternalSite::CopyMemory);
+        super::pass_time::about(|| sized(bytes));
         copy_device_memory(vk, self.cmd, InternalSite::CopyMemory, dst, src, bytes);
+        super::pass_time::copied(self.cmd, bytes);
         self.dirty_stages.mark(barriers::DirtyStages::TRANSFER | barriers::DirtyStages::BUF_TRANSFER);
+        self.plan_copy(Kind::Copy, Units::COPY, Memory::Part(src, src + bytes), Memory::Whole(dst, dst + bytes), bytes);
         self.gpu_wrote(dst, bytes);
     }
 
@@ -4239,9 +4725,12 @@ impl CommandList {
         let Some(vk) = self.outside_pass() else {
             return;
         };
+        self.stray();
         let cmd = self.cmd;
+        self.own_site(InternalSite::FillMemory);
         let unit = 4 * pattern.len() as u64;
         let bytes = bytes / unit * unit;
+        super::pass_time::about(|| sized(bytes));
         if pattern.iter().all(|&w| w == pattern[0]) {
             let range = VkDeviceAddressRange { address: to_gpu_va(dst), size: bytes };
             marked(cmd, InternalSite::FillMemory, || unsafe { (vk.fns.cmd_fill_memory)(cmd, &range, 0, pattern[0]) });
@@ -4260,8 +4749,17 @@ impl CommandList {
                 filled += n;
             }
         }
+        super::pass_time::copied(cmd, bytes);
         self.dirty_stages.mark(barriers::DirtyStages::TRANSFER | barriers::DirtyStages::BUF_TRANSFER);
+        self.plan_copy(Kind::Clear, plan::WIPES, Memory::Nowhere, Memory::Whole(dst, dst + bytes), bytes / 2);
         self.gpu_wrote(dst, bytes);
+    }
+
+    fn host_visible(&mut self) {
+        if !self.planned() && crate::um::shared() && self.dirty_stages.show_host() {
+            self.pause_rendering();
+            host_barrier(self.cmd);
+        }
     }
 
     fn write_marker(&mut self, dst: u64, values: &[u32], bottom: bool) {
@@ -4281,13 +4779,18 @@ impl CommandList {
         self.witnessed("marker", &[u64::from(stage != VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT), u64::from(values[0])], &[(witness::Usage::Marker, dst, 4 * values.len() as u64, 0)]);
         self.seg_work = true;
         self.run_batch();
-        if stage == RELEASED || self.queries.has_pending_clocks() {
+        if stage == RELEASED || self.planned() || self.queries.has_pending_clocks() {
             self.end_rendering();
         }
+        self.stray();
         let Some(vk) = backend::get() else {
             return;
         };
         crate::um::reach("a marker's destination", dst, 4 * values.len() as u64);
+        let bottom = stage != VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+        if bottom {
+            self.host_visible();
+        }
         let mark = |at: u64, size: u64, marker: u32| {
             let info = VkMemoryMarkerInfo {
                 sType: VK_STRUCTURE_TYPE_MEMORY_MARKER_INFO_AMD,
@@ -4304,6 +4807,11 @@ impl CommandList {
             _ => values.iter().enumerate().for_each(|(k, &v)| mark(dst + 4 * k as u64, 4, v)),
         }
         self.dirty_stages.mark(barriers::DirtyStages::TRANSFER | barriers::DirtyStages::BUF_TRANSFER);
+        if bottom {
+            // The title may poll the value before the list ends.
+            self.host_visible();
+        }
+        self.plan_marker(dst, 4 * values.len() as u64);
         self.readback.value_written(dst, 4 * values.len() as u64);
         let mark = match *values {
             [value] => Some((u64::from(value), false)),
@@ -4325,11 +4833,15 @@ impl CommandList {
         self.witnessed("clock", &[], &[(witness::Usage::Marker, dst, 8, 0)]);
         self.seg_work = true;
         self.run_batch();
+        self.stray();
         let Some(vk) = backend::get() else {
             return true;
         };
         match self.record_clock(vk, dst) {
             commands::ClockWriteOutcome::Written => {
+                if !self.rendering {
+                    self.plan_marker(dst, 8);
+                }
                 self.dirty_stages.mark(barriers::DirtyStages::TRANSFER | barriers::DirtyStages::BUF_TRANSFER);
                 self.readback.value_written(dst, 8);
                 crate::um::reach("a marker's destination", dst, 8);
@@ -4347,11 +4859,15 @@ impl CommandList {
     fn barrier_point(&mut self) {
         self.run_batch();
         self.pause_rendering();
-        self.barriers += 1;
+        self.rest();
     }
 
     fn full_barrier(&mut self) {
         self.barrier_point();
+        self.counts_unread = false;
+        if self.planned() {
+            return self.full_ask();
+        }
         barriers::full_barrier(self.cmd);
         self.dirty_stages.clear_all();
     }
@@ -4397,8 +4913,10 @@ impl CommandList {
         self.end_rendering();
         self.quiesce();
         self.record_readbacks();
-        self.record_result(vk.try_end_command_buffer(self.cmd));
-        crate::d3d12x::sync::closed(self.cmd);
+        self.pen.rest(self.cmd);
+        self.host_visible();
+        self.end_cmd(vk);
+        self.pen.close(super::sync::closed(self.cmd));
         self.gates.push((self.opened.len(), hold));
         self.go_on(next);
         true
@@ -4407,13 +4925,15 @@ impl CommandList {
     fn go_on(&mut self, next: VkCommandBuffer) {
         self.switch_cmd(next, |list, cmd| {
             list.open(cmd);
-            crate::vk::probe::tag(cmd, list.calls);
+            if !list.planned() {
+                crate::vk::probe::tag(cmd, list.calls);
+            }
         });
     }
 
     fn switch_cmd(&mut self, next: VkCommandBuffer, on_open: impl FnOnce(&mut Self, VkCommandBuffer)) {
         self.cmd = next;
-        self.quad_on_card = sample_mask::ALL;
+        self.quad_on_card = self.fresh_mask();
         on_open(self, next);
         self.reset_cmd_vulkan_state();
     }
@@ -4434,9 +4954,16 @@ impl CommandList {
             return;
         }
         self.quiesce();
+        if self.planned() {
+            return self.plan_retiles(jobs);
+        }
+        self.rest();
         crate::d3d12x::sync::memory_barrier(self.cmd);
+        self.pen.own(self.cmd, *b"RTIL", jobs.len() as u32);
         let mut used = textures::RetileHold::with_capacity(jobs.len());
+        super::pass_time::inner(self.cmd, super::pass_time::Inner::Retiles);
         used.record(self.cmd, jobs);
+        self.rest();
         crate::d3d12x::sync::hold(self.cmd, used);
         crate::d3d12x::sync::memory_barrier(self.cmd);
         self.compute_clobbered();
@@ -4461,6 +4988,7 @@ impl CommandList {
             return;
         };
         self.hud.other_write(image.image, made.desc.format);
+        self.stray();
         crate::d3d12x::sync::memory_barrier(self.cmd);
         for layer in layers {
             let at = self.transient(layer.upload_bytes());
@@ -4484,14 +5012,22 @@ impl CommandList {
                     extent: VkExtent3D { width: right - left, height: bottom - top, depth: 1 },
                 })
                 .collect();
+            self.own_site(InternalSite::CopyMemoryToImage);
             copy_memory_image(vk, self.cmd, image.image, &regions, true);
             layer.count();
         }
         crate::d3d12x::sync::memory_barrier(self.cmd);
+        self.stray();
         self.note_readback_image(image.image);
     }
 
-    fn copy_buffer_texture(&mut self, to_image: bool, image: NativeImageHandle, region: VkDeviceMemoryImageCopy, copy: PlacedCopy) {
+    fn copy_buffer_texture(
+        &mut self,
+        to_image: bool,
+        (image, memory): (NativeImageHandle, Memory),
+        region: VkDeviceMemoryImageCopy,
+        copy: PlacedCopy,
+    ) {
         if self.cmd == 0 {
             return;
         }
@@ -4504,10 +5040,15 @@ impl CommandList {
             range: VkDeviceAddressRange { address: to_gpu_va(region.range.address), ..region.range },
             ..region
         };
+        self.stray();
+        self.own_site(if to_image { InternalSite::CopyMemoryToImage } else { InternalSite::CopyImageToMemory });
         copy_memory_image(vk, self.cmd, image.image, &[card], to_image);
         // Both directions touch a buffer (`to_image` reads a buffer, `!to_image` writes one), so
         // keep `COPY_BIT` live for subsequent WAR/RAW buffer barriers on this command list.
         self.dirty_stages.mark(barriers::DirtyStages::TRANSFER | barriers::DirtyStages::BUF_TRANSFER);
+        let placed = Memory::Part(region.range.address, region.range.address + region.range.size);
+        let (reads, writes) = if to_image { (placed, memory) } else { (memory, placed) };
+        self.plan_copy(Kind::Copy, Units::COPY, reads, writes, region.range.size);
         if !to_image && textures::held(region.range.address, region.range.size) {
             self.gpu_wrote_spans(copy.spans(region.range.address));
         }
@@ -4517,9 +5058,14 @@ impl CommandList {
         &mut self,
         (src_dxgi, (src, src_image)): (u32, (NativeImageHandle, Arc<NativeImage>)),
         (dst_va, dst_dxgi, (dst, dst_image)): (u64, u32, (NativeImageHandle, Arc<NativeImage>)),
+        [reads, writes]: [Memory; 2],
         regions: &[VkImageCopy2],
     ) {
         if self.cmd == 0 || regions.is_empty() {
+            return;
+        }
+        if (src_dxgi, dst_dxgi) == (textures::PACKED4_DXGI, textures::PACKED4_DXGI) && src.format != dst.format {
+            warn_once!("a copy between a 4-bit target and a 4-bit texture is not recorded (dev.gpu.wide_4bit_targets=false records it)");
             return;
         }
         self.hud.other_write(dst.image, dst_dxgi);
@@ -4540,11 +5086,17 @@ impl CommandList {
         let Some(vk) = self.outside_pass() else {
             return;
         };
+        self.stray();
         let cmd = self.cmd;
+        self.own_site(InternalSite::CopyImage);
+        super::pass_time::about(|| format!("format {} to {}, {}x{}, {} regions",
+            src.format, dst.format, regions[0].extent.width, regions[0].extent.height, regions.len()));
         marked(cmd, InternalSite::CopyImage, || unsafe {
             vk.ctx.copy_image(cmd, (src.image, VK_IMAGE_LAYOUT_GENERAL), (dst.image, VK_IMAGE_LAYOUT_GENERAL), regions);
         });
         self.dirty_stages.mark(barriers::DirtyStages::TRANSFER);
+        let texels = regions.iter().map(|r| u64::from(r.extent.width) * u64::from(r.extent.height) * u64::from(r.extent.depth.max(r.dstSubresource.layerCount)));
+        self.plan_copy(Kind::Copy, Units::COPY, reads, writes, (8 * texels.sum::<u64>()).min(reads.bytes()).min(writes.bytes()));
     }
 
     #[cfg(test)]
@@ -4628,24 +5180,28 @@ impl CommandList {
             targets: pipeline::Targets::default(),
             graphics: BindPoint::default(),
             compute: BindPoint::default(),
-            graphics_variant: pipeline::GraphicsVariant::default(),
             compute_variant: None,
             graphics_layout: None,
             compute_layout: None,
             graphics_user: [0; USER_DATA],
             compute_user: [0; USER_DATA],
             descriptor_heaps: [0; 2],
+            roots: Box::default(),
             cmd_pushed: [0; 64],
             cmd_pushed_bytes: 0,
             cmd_pushed_pso: 0,
+            heap_seen: None,
             mesh_rows: None,
             depth: depth::Pending::default(),
             rows: rows::Pending::default(),
             table_jobs: tables::Jobs::default(),
             materials: Vec::new(),
-            grid: None,
+            plan: None,
+            mesh_shape: None,
             joined: Default::default(),
+            counts_unread: false,
             mesh_batch: MeshBatch::default(),
+            unread_mesh: None,
             applied_dynamic: AppliedDynamic::default(),
             dynamic_dirty: DYN_ALL,
             upload_cur: [(0, 0); 2],
@@ -4655,7 +5211,6 @@ impl CommandList {
             vb_dirty: true,
             index_buffer: BoundIndexBuffer::default(),
             ib_dirty: true,
-            stream_index_bound: false,
             shadows_traced: false,
             rtvs: [None; 8],
             rtv_count: 0,
@@ -4674,12 +5229,13 @@ impl CommandList {
             sample_mask: sample_mask::ALL,
             pipeline_after_mask: false,
             quad_hidden: 0,
-            quad_on_card: sample_mask::ALL,
+            quad_on_card: Some(sample_mask::ALL),
             depth_bounds_min: 0.0,
             depth_bounds_max: 1.0,
             depth_bias: None,
             shading_rate: [1, 1],
-            fast_lighting_frame: 0,
+            vrs_active: false,
+            fast_lighting: false,
             #[cfg(feature = "frame-work")]
             work: None,
             #[cfg(feature = "frame-work")]
@@ -4693,15 +5249,14 @@ impl CommandList {
             boxes: Default::default(),
             predicate: Default::default(),
             restart: None,
-            kept: Vec::new(),
             gates: Vec::new(),
             batch: None,
+            overdue: Vec::new(),
             builds: Vec::new(),
             spare_records: Vec::new(),
             stream_rows: commands::StreamRows::default(),
             seg_work: false,
             opened: Vec::new(),
-            barriers: 0,
             dirty_stages: barriers::DirtyStages::ALL,
             pending_clears: Vec::new(),
             used_pages: [0; USED_PAGE_SLOTS],
@@ -4710,6 +5265,7 @@ impl CommandList {
             resolved_epoch: pipeline::release_epoch(),
             readback: ReadbackListState::default(),
             binds: super::last_binds::Binds::kept(),
+            pen: Pen::default(),
             c2_pass: None,
             c2_clears: Vec::new(),
             read_depth: None,
@@ -4783,6 +5339,7 @@ fn close_now(this: This) -> HRESULT {
     let _closing = pengvin_probe::span!("d3d12x: a command list closes");
     let l = list(this);
     screen_finished(l);
+    l.wait_for_counts();
     l.run_batch();
     if l.shadows_traced {
         l.finish_shadows();
@@ -4791,10 +5348,12 @@ fn close_now(this: This) -> HRESULT {
     l.end_rendering();
     l.quiesce();
     l.record_readbacks();
+    l.pen.rest(l.cmd);
+    l.host_visible();
     if l.cmd != 0
         && let Some(vk) = backend::get()
     {
-        l.record_result(vk.try_end_command_buffer(l.cmd));
+        l.end_cmd(vk);
     }
     #[cfg(feature = "frame-work")]
     if let Some(log) = &mut l.work {
@@ -4811,27 +5370,25 @@ fn close_now(this: This) -> HRESULT {
         l.cmd = 0;
         return l.recording_error;
     }
-    let mut kept = std::mem::take(&mut l.kept);
-    kept.reserve(
-        l.compute_resolved.used_in_recording_count()
-            + l.graphics_resolved.used_in_recording_count(),
-    );
-    l.compute_resolved.hold_used(&mut kept);
-    l.graphics_resolved.hold_used(&mut kept);
-    if !kept.is_empty() {
+    l.compute_resolved.clear_active();
+    l.graphics_resolved.clear_active();
+    let rows = l.roots.finished();
+    if !rows.is_empty() {
         if l.gates.iter().any(|&(end, _)| end != 0) {
-            let bindings = Arc::new(kept);
+            let rows = Arc::new(rows);
             for &(end, _) in &l.gates {
                 if end != 0 {
-                    super::sync::hold(l.opened[end - 1].0, Arc::clone(&bindings));
+                    super::sync::hold(l.opened[end - 1].0, Arc::clone(&rows));
                 }
             }
-            super::sync::hold(l.cmd, bindings);
+            super::sync::hold(l.cmd, rows);
         } else {
-            super::sync::hold(l.cmd, kept);
+            super::sync::hold(l.cmd, rows);
         }
     }
-    l.binds.closed(crate::d3d12x::sync::closed(l.cmd));
+    let closed = super::sync::closed(l.cmd);
+    l.binds.closed(closed);
+    l.pen.close(closed);
     S_OK
 }
 
@@ -4848,7 +5405,11 @@ extern "win64" fn reset(this: This, allocator_ptr: This, pipeline_ptr: This) -> 
 fn reset_now(this: This, allocator_ptr: This, pipeline_ptr: This) -> HRESULT {
     let l = list(this);
     if !l.closed && let Some(vk) = l.outside_pass() && l.cmd != 0 {
-        vk.end_command_buffer(l.cmd);
+        if l.planned() {
+            crate::vk::tape::seal(l.cmd);
+        } else {
+            vk.end_command_buffer(l.cmd);
+        }
     }
     l.reset_state(allocator_ptr, pipeline_ptr);
     l.recording_error
@@ -4968,7 +5529,7 @@ extern "win64" fn descriptor_heaps(this: This, n: u32, heaps_ptr: *const This) {
 
 fn heaps_now(this: This, n: u32, heaps_ptr: *const This) {
     // Selecting heaps only changes CPU state, so a wait can still lead the list.
-    let l = accessed(this);
+    let l = settled(this);
     let heaps = unsafe { std::slice::from_raw_parts(heaps_ptr, n as usize) };
     let mut changed = false;
     for &h in heaps {
@@ -5214,12 +5775,14 @@ fn screen_finished(l: &mut CommandList) {
     let Some(vk) = backend::get() else { return };
     l.run_batch();
     l.pause_rendering();
+    l.stray();
     l.note_readback_image(native.image);
     let screen = super::screens::Screen { image: native.image, mip: att.mip, layer: att.first_layer };
     let cmd = l.cmd;
     if super::screens::record(vk.ctx, cmd, screen, id, &work, |thing| crate::d3d12x::sync::hold(cmd, thing)) {
         l.compute_clobbered();
     }
+    l.stray();
 }
 
 /// A screen's id: the title's address of the resource and the subresource drawn, mixed (SplitMix64's finalizer) into
@@ -5267,7 +5830,9 @@ extern "win64" fn targets(this: This, count: u32, rtv_handles: *const u64, singl
     if l.targets != next_targets {
         l.targets = next_targets;
         l.graphics.resolved = UNRESOLVED;
-        l.dynamic_dirty |= DYN_VRS;
+        if l.vrs_active {
+            l.dynamic_dirty |= DYN_VRS;
+        }
     }
     l.targets_dirty_cleared = false;
 }
@@ -5276,10 +5841,16 @@ extern "win64" fn barrier(this: This, n: u32, ptr: *const D3d12ResourceBarrier) 
     if n == 0 || ptr.is_null() {
         return 0;
     }
-    let l = list(this);
-    l.barrier_point();
+    let l = compute_state(this);
     let slice = unsafe { std::slice::from_raw_parts(ptr, n as usize) };
     let queue = l.barrier_queue();
+    let mut asks = barriers::Asks::new();
+    if l.planned() {
+        barriers::asks_of_resources(slice, &mut asks);
+        l.before_asks();
+    } else {
+        l.barrier_point();
+    }
     #[cfg(feature = "frame-work")]
     l.witness_states(slice);
     #[cfg(feature = "frame-work")]
@@ -5325,11 +5896,16 @@ extern "win64" fn barrier(this: This, n: u32, ptr: *const D3d12ResourceBarrier) 
     if super::texture_layers::any() {
         barriers::left_by_states(slice, |res| l.lay_over(res));
     }
-    barriers::record_resource_barriers(
-        l.cmd, queue, slice, &mut l.dirty_stages,
-        #[cfg(feature = "frame-work")]
-        l.work.as_deref_mut(),
-    );
+    if l.planned() {
+        l.plan_barrier(asks);
+    } else {
+        barriers::record_resource_barriers(
+            l.cmd, queue, slice, &mut l.dirty_stages,
+            #[cfg(feature = "frame-work")]
+            l.work.as_deref_mut(),
+        );
+    }
+    l.cross_states(slice);
     0
 }
 
@@ -5341,7 +5917,13 @@ extern "win64" fn barrier_groups(this: This, n: u32, groups: *const D3d12Barrier
 }
 
 fn barriers_now(this: This, n: u32, groups: *const D3d12BarrierGroup) {
-    let l = list(this);
+    let l = compute_state(this);
+    let slice = unsafe { std::slice::from_raw_parts(groups, n as usize) };
+    let native = l.barrier_queue();
+    let queue = if l.kind == 2 { QueueKind::Compute } else { native };
+    if l.planned() {
+        return l.plan_groups(slice, queue);
+    }
     l.run_batch();
     let paused_pass = l.rendering;
     let empty_range = VkImageSubresourceRange::whole(0, 1, 1);
@@ -5368,11 +5950,7 @@ fn barriers_now(this: This, n: u32, groups: *const D3d12BarrierGroup) {
         depth_fallback,
         images: &paused_imgs[..paused_len],
     };
-    l.pause_rendering();
-    l.barriers += 1;
-    let slice = unsafe { std::slice::from_raw_parts(groups, n as usize) };
-    let native = l.barrier_queue();
-    let queue = if l.kind == 2 { QueueKind::Compute } else { native };
+    l.barrier_point();
     #[cfg(feature = "frame-work")]
     l.witness_groups(slice);
     #[cfg(feature = "frame-work")]
@@ -5405,12 +5983,12 @@ fn barriers_now(this: This, n: u32, groups: *const D3d12BarrierGroup) {
         #[cfg(feature = "frame-work")]
         l.work.as_deref_mut(),
     );
+    l.cross_groups(slice);
     if super::readback::has_targets() {
         for img in cleared {
             l.note_readback_image(img);
         }
     }
-    // SAFETY: the title passes `n` groups, each of `count` barriers of its type.
 }
 
 extern "win64" fn sync_x(this: This, _: u32, _: u32, _: u64, _: u64) {
@@ -5472,7 +6050,9 @@ fn clear_attachment(
     if rects.is_empty() {
         return false;
     }
-    l.run_batch();
+    if !l.planned() || att.packed4.is_some() || l.has_predicate() {
+        l.run_batch();
+    }
     let full = matches!(rects, [r] if r.offset.x == 0 && r.offset.y == 0 && r.extent.width == att.width && r.extent.height == att.height);
     if !depth && let Some(n) = att.native {
         l.hud.other_write(n.image, att.dxgi_format);
@@ -5486,7 +6066,7 @@ fn clear_attachment(
         let was_rendering = l.rendering;
         l.pause_rendering_keep_clears();
         if was_rendering {
-            barriers::order_attachments(l.cmd);
+            l.order_attachments();
         }
         let img = att.native.map_or(0, |n| n.image);
         if let Some(existing) = l
@@ -5509,7 +6089,7 @@ fn clear_attachment(
         } else {
             if img != 0 && l.pending_clears.iter().any(|pc| pc.image() == img) {
                 l.flush_pending_clears();
-                barriers::order_attachments(l.cmd);
+                l.order_attachments();
             }
             l.pending_clears.push(PendingClear { att, depth, aspect, value });
         }
@@ -5525,7 +6105,7 @@ fn clear_attachment(
     let had_pass = l.rendering || !l.pending_clears.is_empty();
     l.pause_rendering();
     if had_pass {
-        barriers::order_attachments(l.cmd);
+        l.order_attachments();
     }
     let need_twin_in = att.shared_shadow
         || !full
@@ -5545,17 +6125,20 @@ fn clear_attachment(
                 let Some(native) = att.native else { break 'native };
                 let range = att.range(VK_IMAGE_ASPECT_COLOR_BIT);
                 ctx.memory_barrier(l.cmd);
+                l.own_site(InternalSite::ClearColorImage);
                 marked(l.cmd, InternalSite::ClearColorImage, || unsafe {
                     (ctx.dev.cmd_clear_color_image)(l.cmd, native.image, VK_IMAGE_LAYOUT_GENERAL, &color, 1, &range);
                 });
                 ctx.memory_barrier(l.cmd);
                 l.dirty_stages.mark(barriers::DirtyStages::TRANSFER);
+                l.stray();
                 // Endpoint colours survive the round trip, so LOAD_OP_CLEAR can initialise the proxy.
                 l.pending_clears.push(PendingClear { att, depth, aspect, value });
                 return true;
             }
             Packed4Clear::ClearProxy => {}
             Packed4Clear::UnpackAndClearProxy => {
+                l.own_site(InternalSite::SyncPacked4);
                 packed4_bound = commands::sync_packed4(l.cmd, &att, true);
             }
         }
@@ -5576,6 +6159,7 @@ fn clear_attachment(
         rendering_info(area, std::slice::from_ref(&target), None, None)
     };
     let cmd = l.cmd;
+    l.own_site(InternalSite::ClearAttachments);
     if clear.is_some() {
         clear_pass(ctx, cmd, &info, || {});
     } else {
@@ -5599,12 +6183,20 @@ fn clear_attachment(
         });
     }
     l.dirty_stages.mark(drawn);
-    if depth && sync_twin(l.cmd, &att, TwinCopy::FromDepth) {
+    if depth && (att.twin.is_some() || att.stencil_twin.is_some()) {
+        l.own_site(InternalSite::SyncTwin);
+    }
+    if !packed4 {
+        l.seal_clears([(att, depth, clear.is_some() && (!depth || aspect == backend::vk_format_aspect(att.format)))]);
+    }
+    if depth && l.twin_synced(&att, TwinCopy::FromDepth) {
         l.twin_same = TwinSame::of(l.cmd, &att);
     }
     if packed4 {
         l.quiesce();
+        l.own_site(InternalSite::SyncPacked4);
         packed4_bound |= commands::sync_packed4(l.cmd, &att, false);
+        l.stray();
     }
     if packed4_bound {
         l.compute_clobbered();
@@ -5696,14 +6288,14 @@ fn clear_uav(l: &mut CommandList, cpu: u64, res: This, value: VkClearColorValue,
         let (at, bytes) = buffer.map_or((made.address, 0), |(va, bytes, _)| (va, bytes));
         l.witnessed("clear view", &raw.map(u64::from), &[(witness::Usage::Clear, at, bytes, 0)]);
     }
-    let queue = l.barrier_queue();
     if made.desc.dimension < 2 {
         if let Some((va, bytes, stride)) = super::descriptors::read_uav_buffer_range(cpu) {
             let words = (stride / 4).clamp(1, 4) as usize;
             if bytes >= 4 * words as u64 && l.cmd != 0 {
-                barriers::uav_pre_clear_barrier(l.cmd, queue, &mut l.dirty_stages);
+                let memory = Memory::Whole(va, va + bytes);
+                l.before_wipe(memory);
                 l.fill_memory(va, bytes, &raw[..words]);
-                barriers::uav_clear_barrier(l.cmd, queue, &mut l.dirty_stages);
+                l.after_wipe(memory, None);
             }
         }
         return;
@@ -5717,19 +6309,22 @@ fn clear_uav(l: &mut CommandList, cpu: u64, res: This, value: VkClearColorValue,
     let native = vk.descriptors.resolve_uav_clear_image(made.address, native, cpu);
     l.hud.other_write(native.image, made.desc.format);
     l.overwritten(made.address, native.image);
-    barriers::uav_pre_clear_barrier(l.cmd, queue, &mut l.dirty_stages);
+    let memory = match textures::memory_of_resource(&made) {
+        Some((start, end)) if !shared_shadow => Memory::Whole(start, end),
+        memory => Memory::from(memory),
+    };
+    l.stray();
+    l.before_wipe(memory);
     let range = VkImageSubresourceRange::whole(VK_IMAGE_ASPECT_COLOR_BIT, native.mip_levels, native.array_layers);
     let cmd = l.cmd;
+    l.own_site(InternalSite::ClearColorImage);
+    super::pass_time::about(|| format!("format {} {}x{}", native.format, native.width, native.height));
     marked(cmd, InternalSite::ClearColorImage, || unsafe {
         (vk.ctx.dev.cmd_clear_color_image)(cmd, native.image, VK_IMAGE_LAYOUT_GENERAL, &value, 1, &range);
     });
     l.dirty_stages.mark(barriers::DirtyStages::TRANSFER);
-    if shared_shadow {
-        // A subsequent transfer can read through the other image of the pair.
-        barriers::uav_clear_barrier(l.cmd, queue, &mut l.dirty_stages);
-    } else {
-        barriers::uav_clear_image_barrier(l.cmd, queue, native.image, range, &mut l.dirty_stages);
-    }
+    l.plan_copy(Kind::Clear, plan::WIPES, Memory::Nowhere, memory, 0);
+    l.after_wipe(memory, (!shared_shadow).then_some((native.image, range)));
 }
 
 extern "win64" fn clear_uav_uint(this: This, _gpu: u64, cpu: u64, res: This, v: *const [u32; 4], _n: u32, _r: *const [i32; 4]) {
@@ -5801,7 +6396,9 @@ extern "win64" fn copy_resource_x(this: This, dst: This, src: This, _flags: u32)
         return;
     }
     let regions = full_copy_regions(&s_img, &d_img, backend::vk_format_aspect(d_img.format));
-    l.copy_images((s.desc.format, (s_img, s_kept)), (d.address, d.desc.format, (d_img, d_kept)), &regions);
+    let writes = Memory::from(textures::memory_of_resource(&d)).whole();
+    let memory = [Memory::from(textures::memory_of_resource(&s)), writes];
+    l.copy_images((s.desc.format, (s_img, s_kept)), (d.address, d.desc.format, (d_img, d_kept)), memory, &regions);
 }
 
 extern "win64" fn copy_resource(this: This, dst: This, src: This) {
@@ -5976,7 +6573,8 @@ extern "win64" fn copy_texture_region(
                 (image_layers(aspect, d_mip, d_layer, 1), offset3([dst_x, dst_y, dst_z])),
                 extent,
             );
-            l.copy_images((s.desc.format, (s_img, s_kept)), (d.address, d.desc.format, (d_img, d_kept)), &[region]);
+            let memory = [&s, &d].map(|made| Memory::from(textures::memory_of_resource(made)));
+            l.copy_images((s.desc.format, (s_img, s_kept)), (d.address, d.desc.format, (d_img, d_kept)), memory, &[region]);
         }
         (0, 1) | (1, 0) => {
             let to_image = dst.ty == 0;
@@ -6040,6 +6638,10 @@ extern "win64" fn copy_texture_region(
             };
             let native_elem = PlacedCopy::element_bytes(img.format, aspect, info.element_bytes);
             let native = Some((native_elem, info.block_dim));
+            if desc.format == textures::PACKED4_DXGI && native_elem != elem {
+                refuse("a 4-bit target is an 8-bit image here (dev.gpu.wide_4bit_targets=false copies it)", native);
+                return;
+            }
             let Some(copy) = PlacedCopy::new(row_length, fp.height, extent, native_elem, info.block_dim) else {
                 refuse("the extent does not fit the footprint, or its size overflows", native);
                 return;
@@ -6079,7 +6681,7 @@ extern "win64" fn copy_texture_region(
                 l.hud.other_write(img.image, tex.desc.format);
                 l.overwritten(tex.address, img.image);
             }
-            l.copy_buffer_texture(to_image, img, region, copy);
+            l.copy_buffer_texture(to_image, (img, Memory::from(textures::memory_of_resource(&tex))), region, copy);
         }
         _ => {}
     }
@@ -6127,11 +6729,15 @@ extern "win64" fn resolve(this: This, dst: This, dst_sub: u32, src: This, src_su
         dstOffset: VkOffset3D::default(),
         extent: VkExtent3D { depth: 1, ..mip_extent(&d_img, d_mip) },
     };
+    l.stray();
     let cmd = l.cmd;
+    l.own_site(InternalSite::ResolveImage);
     marked(cmd, InternalSite::ResolveImage, || unsafe {
         (vk.fns.cmd_resolve_image)(cmd, s_img.image, VK_IMAGE_LAYOUT_GENERAL, d_img.image, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
     });
     l.dirty_stages.mark(barriers::DirtyStages::TRANSFER);
+    let [reads, writes] = [&s, &d].map(|made| Memory::from(textures::memory_of_resource(made)));
+    l.plan_copy(Kind::Copy, plan::RESOLVES, reads, writes, reads.bytes());
 }
 
 extern "win64" fn execute_indirect_fn(
@@ -6145,6 +6751,11 @@ extern "win64" fn execute_indirect_fn(
 ) {
     indirect::execute_indirect(staging(this), signature, max, args, offset, count, count_offset);
 }
+
+pengvin_core::switch!(
+    INDIRECT_BARRIERS = "dev.gpu.indirect_barriers", Never, Live,
+    "Waits for all earlier work before each indirect dispatch, and for the dispatch before anything after it."
+);
 
 const BOP_GPU_TIMESTAMP: u32 = 1;
 const FLUSH_FOR_QUEUES: u32 = 0x800;
@@ -6256,7 +6867,9 @@ extern "win64" fn shading_rate(this: This, rate: u32, combiners: *const [u32; 2]
     if l.shading_rate != next {
         l.flush_mesh_rows();
         l.shading_rate = next;
-        l.dynamic_dirty |= DYN_VRS;
+        if l.vrs_active {
+            l.dynamic_dirty |= DYN_VRS;
+        }
     }
     let combined = unsafe { combiners.as_ref() }.is_some_and(|c| c.iter().any(|&k| k != 0));
     if combined {
@@ -6565,57 +7178,47 @@ mod tests {
     }
 
     #[test]
-    fn only_in_place_bvh_decompression_reads_back_a_complete_header_word() {
-        use pengvin_linux::mem::{self, Access, Owner, PAGE, Place};
-
-        let place = Place::Within { lowest: 0x8_0001_0000, highest: 1 << 36 };
-        let args = mem::reserve(place, PAGE, PAGE, Owner::Title).unwrap();
-        mem::commit(args, PAGE, Access::ReadWrite).unwrap();
-        let mut root = [0; 64];
-        root[0] = args as u32;
-        root[1] = (args >> 32) as u32 | 0x100;
-        let last = mem::SPACE.end as u64 - 4;
-        let mut state = super::ReadbackListState::default();
-        for pair in [[last - 8, last - 4], [0, 0], [last + 1, last + 1], [last, last]] {
-            // SAFETY: both addresses fit in the writable argument page above.
-            unsafe { ((args + 0x4c) as *mut [u64; 2]).write_unaligned(pair) };
-            state.decompressed_header(&root);
-        }
-        mem::release(args).unwrap();
-        assert_eq!(state.values, [(last, 4)]);
-    }
-
-    #[test]
     fn resolved_cache_tracks_usage_eviction_reset_and_epoch_clear() {
         use super::{Arc, CommandList, Resolved, ResolvedValue, UNRESOLVED, pipeline};
 
-        #[derive(Debug, PartialEq, Eq)]
+        #[derive(Debug)]
         struct FakeBinding {
             id: u32,
             may_spec: bool,
+            recheck: std::sync::atomic::AtomicBool,
+        }
+        impl FakeBinding {
+            fn new(id: u32, may_spec: bool) -> Arc<Self> {
+                Arc::new(Self {
+                    id,
+                    may_spec,
+                    recheck: std::sync::atomic::AtomicBool::new(false),
+                })
+            }
         }
         impl ResolvedValue for FakeBinding {
             fn may_specialize(&self) -> bool {
                 self.may_spec
             }
+            fn needs_recheck(&self) -> bool {
+                self.recheck.load(std::sync::atomic::Ordering::Relaxed)
+            }
         }
 
         let mut cache: Resolved<u32, 4, FakeBinding> = Resolved::new();
-        let mut kept: Vec<Arc<FakeBinding>> = Vec::new();
         let (pso_a, pso_b, pso_c, pso_d, pso_e) = (0x1000usize, 0x1040, 0x1080, 0x10c0, 0x1100);
 
-        let b1 = Arc::new(FakeBinding { id: 1, may_spec: false });
-        let b2 = Arc::new(FakeBinding { id: 2, may_spec: true });
-        let b3 = Arc::new(FakeBinding { id: 3, may_spec: false });
-        let b4 = Arc::new(FakeBinding { id: 4, may_spec: false });
-        let b5 = Arc::new(FakeBinding { id: 5, may_spec: false });
+        let b1 = FakeBinding::new(1, false);
+        let b2 = FakeBinding::new(2, true);
+        let b3 = FakeBinding::new(3, false);
+        let b4 = FakeBinding::new(4, false);
+        let b5 = FakeBinding::new(5, false);
 
-        let s1 = cache.place(pso_a, 10, Arc::clone(&b1), &mut kept);
-        let s2 = cache.place(pso_b, 20, Arc::clone(&b2), &mut kept);
-        let s3 = cache.place(pso_c, 30, Arc::clone(&b3), &mut kept);
-        let s4 = cache.place(pso_d, 40, Arc::clone(&b4), &mut kept);
+        let s1 = cache.place(pso_a, 10, Arc::clone(&b1));
+        let s2 = cache.place(pso_b, 20, Arc::clone(&b2));
+        let s3 = cache.place(pso_c, 30, Arc::clone(&b3));
+        let s4 = cache.place(pso_d, 40, Arc::clone(&b4));
         assert_eq!([s1, s2, s3, s4], [0, 1, 2, 3]);
-        assert!(kept.is_empty());
 
         // `activate` marks `same` only on back-to-back activations of the same slot.
         assert_eq!(cache.activate(s1).map(|(v, same)| (v.id, same)), Some((1, false)));
@@ -6626,35 +7229,31 @@ mod tests {
         assert_eq!(cache.find(pso_a, &10), Some(s1));
         assert_eq!(cache.find(pso_c, &30), Some(s3));
         assert_eq!(cache.find(pso_d, &40), Some(s4));
-        let s5 = cache.place(pso_e, 50, Arc::clone(&b5), &mut kept);
+        let s5 = cache.place(pso_e, 50, Arc::clone(&b5));
         assert_eq!(s5, s2, "tree-PLRU victim s2 should be overwritten");
-        assert_eq!(kept.iter().map(|v| v.id).collect::<Vec<_>>(), vec![2], "evicted used slot must be held in kept");
         // Overwriting the previously active slot clears `active`, so the next activation is not `same`.
         assert_eq!(cache.activate(s5).map(|(v, same)| (v.id, same)), Some((5, false)));
 
-        // `hold_used` snapshots every slot used in the current recording into `kept` and clears `used_in_recording`.
-        kept.clear();
-        cache.hold_used(&mut kept);
-        let mut held_ids: Vec<u32> = kept.iter().map(|v| v.id).collect();
-        held_ids.sort_unstable();
-        assert_eq!(held_ids, vec![1, 3, 4, 5]);
-        assert_eq!(cache.used_in_recording, [0; 4]);
+        // `clear_active` resets the active marker on command-list close while keeping entries resident.
+        cache.clear_active();
         assert_eq!(cache.active, UNRESOLVED);
 
-        // Second recording: `s3` is tree-PLRU and unused since `hold_used`, so placing `b6` evicts
-        // an unused slot without pushing it to `kept`, while `s5` remains resident.
-        kept.clear();
-        let b6 = Arc::new(FakeBinding { id: 6, may_spec: true });
-        let s6 = cache.place(pso_b, 21, Arc::clone(&b6), &mut kept);
+        // Second recording: `s3` is tree-PLRU, so placing `b6` evicts `s3` while `s5` remains resident.
+        let b6 = FakeBinding::new(6, true);
+        let s6 = cache.place(pso_b, 21, Arc::clone(&b6));
         assert_ne!(s6, s5);
-        assert!(kept.is_empty(), "evicting a slot unused in the current recording needs no kept push");
         assert!(cache.held(s6).is_some());
 
-        // `reset_recording` drops unspecialized entries (`may_spec == true`) and keeps specialized ones.
+        // `reset_recording` keeps unspecialized entries resident while `needs_recheck()` is false,
+        // then drops them once specialization lands or promotion is due.
         cache.reset_recording();
-        assert!(cache.find(pso_b, &21).is_none(), "unspecialized slot must be dropped on reset_recording");
+        assert_eq!(cache.find(pso_b, &21), Some(s6), "pending unspecialized slot stays resident until recheck");
         assert_eq!(cache.find(pso_e, &50), Some(s5), "specialized slot survives reset_recording");
-        assert_eq!(cache.unspecialized, [0; 4]);
+        b6.recheck.store(true, std::sync::atomic::Ordering::Relaxed);
+        cache.reset_recording();
+        assert!(cache.find(pso_b, &21).is_none(), "unspecialized slot must be dropped once needs_recheck is true");
+        assert_eq!(cache.find(pso_e, &50), Some(s5), "specialized slot survives reset_recording");
+        assert_eq!(cache.unspecialized, [0; 8]);
 
         // Key-mixed set hashing spreads `(pso, mesh_rows=false)` and `(pso, mesh_rows=true)` into different sets.
         let t_plain = pipeline::Targets { count: 6, mesh_rows: false, ..pipeline::Targets::default() };
@@ -6667,8 +7266,7 @@ mod tests {
 
         // `clear` (used when `pipeline::release_epoch()` advances) drops every retained slot.
         cache.clear();
-        assert_eq!(cache.occupied, [0; 4]);
-        assert_eq!(cache.used_in_recording, [0; 4]);
+        assert_eq!(cache.occupied, [0; 8]);
         assert_eq!(cache.active, UNRESOLVED);
         assert!(cache.find(pso_e, &50).is_none());
         assert!(cache.held(s5).is_none());
@@ -6681,31 +7279,36 @@ mod tests {
     }
 }
 
+/// The header XboxBvhBuilder's 04_DecompressHeader clears COMPRESSED in on the card. A stale CPU flag makes the title
+/// decompress the expanded nodes a second time.
+fn decompressed_in_place(root: &[u32; 64]) -> Option<u64> {
+    use pengvin_linux::mem::{SPACE, read_words};
+
+    // The shader masks s1 to eight bits before loading the two VAs at +0x4c.
+    let args = root[0] as usize | ((root[1] as usize & 0xff) << 32);
+    let mut addresses = [0; 2];
+    read_words(args + 0x4c, &mut addresses).ok()?;
+    let [src, dst] = addresses;
+    (src == dst && (SPACE.start..=SPACE.end - 4).contains(&(dst as usize))).then_some(dst)
+}
+
+pengvin_core::switch!(pub(super) EXACT_READBACKS = "dev.gpu.exact_readbacks", NvidiaAndNvk, Live, "Copies back to the title's memory only the linear targets a list wrote, instead of all of them at each barrier that names none.");
+
+static UNSURE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 #[derive(Default)]
 struct ReadbackListState {
     written: Vec<backend::VkImage>,
     dispatch_only: Vec<backend::VkImage>,
+    dispatched: Vec<backend::VkImage>,
     null_uav_barrier: bool,
     values: Vec<(u64, u64)>,
+    exact: bool,
+    unsure: bool,
+    audit: bool,
 }
 
 impl ReadbackListState {
-    // XboxBvhBuilder's 04_DecompressHeader clears COMPRESSED on the card. A stale
-    // CPU flag makes the title decompress the expanded nodes a second time.
-    fn decompressed_header(&mut self, root: &[u32; 64]) {
-        use pengvin_linux::mem::{SPACE, read_words};
-
-        // The shader masks s1 to eight bits before loading the two VAs at +0x4c.
-        let args = root[0] as usize | ((root[1] as usize & 0xff) << 32);
-        let mut addresses = [0; 2];
-        if read_words(args + 0x4c, &mut addresses).is_ok() {
-            let [src, dst] = addresses;
-            if src == dst && (SPACE.start..=SPACE.end - 4).contains(&(dst as usize)) {
-                self.values.push((dst, 4));
-            }
-        }
-    }
-
     fn is_empty(&self) -> bool {
         self.written.is_empty()
             && self.dispatch_only.is_empty()
@@ -6716,8 +7319,24 @@ impl ReadbackListState {
     fn clear(&mut self) {
         self.written.clear();
         self.dispatch_only.clear();
+        self.dispatched.clear();
         self.null_uav_barrier = false;
         self.values.clear();
+        self.unsure = false;
+        self.audit = false;
+    }
+
+    fn shown(&mut self, img: backend::VkImage) {
+        if !self.written.contains(&img) && !self.dispatch_only.contains(&img) {
+            self.dispatch_only.push(img);
+        }
+    }
+
+    fn known(&mut self) -> Vec<backend::VkImage> {
+        let mut known = std::mem::take(&mut self.dispatched);
+        known.extend_from_slice(&self.written);
+        known.extend_from_slice(&self.dispatch_only);
+        known
     }
 
     fn value_written(&mut self, dst: u64, bytes: u64) {
@@ -6735,7 +7354,9 @@ impl ReadbackListState {
 
     fn null_barrier(&mut self) {
         self.null_uav_barrier = true;
-        self.dispatch_only.clear();
+        if !self.exact {
+            self.dispatched.append(&mut self.dispatch_only);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -6753,12 +7374,6 @@ impl ReadbackListState {
         const MAX_UNBOUNDED_UAV_SLOTS: u32 = 64;
         const DESCRIPTOR_BYTES: usize = 32;
 
-        let mut note = |img: backend::VkImage| {
-            if !self.written.contains(&img) && !self.dispatch_only.contains(&img) {
-                self.dispatch_only.push(img);
-            }
-        };
-
         for (param, slot) in layout.params.iter().enumerate() {
             if slot.kind != 4 || !param_set(given, param) {
                 continue;
@@ -6772,7 +7387,7 @@ impl ReadbackListState {
                 if va != 0
                     && let Some(img) = resolve_va(va)
                 {
-                    note(img);
+                    self.shown(img);
                 }
             }
         }
@@ -6818,7 +7433,7 @@ impl ReadbackListState {
                     u32::from_le_bytes(raw[4 * i..4 * i + 4].try_into().unwrap())
                 });
                 if let Some(img) = resolve_desc(&words) {
-                    note(img);
+                    self.shown(img);
                 }
             }
             if range.count == u32::MAX && !stopped_early {
@@ -6839,7 +7454,18 @@ impl ReadbackListState {
     ) -> Vec<(backend::VkImage, bool)> {
         let written = std::mem::take(&mut self.written);
         let dispatch_only = std::mem::take(&mut self.dispatch_only);
-        let null_uav_barrier = std::mem::take(&mut self.null_uav_barrier);
+        let mut null_uav_barrier = std::mem::take(&mut self.null_uav_barrier);
+        let unsure = std::mem::take(&mut self.unsure);
+        if self.exact {
+            if !null_uav_barrier {
+                if unsure {
+                    UNSURE.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            } else if !unsure && !UNSURE.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                null_uav_barrier = false;
+                self.audit = true;
+            }
+        }
         let mut out: Vec<(backend::VkImage, bool)> =
             written.into_iter().map(|img| (img, false)).collect();
         if null_uav_barrier {
@@ -6864,9 +7490,10 @@ mod queued_allocator_reset_tests {
 
     #[test]
     fn allocator_reset_over_queued_list_keeps_readbacks_and_values_until_submitted_and_drained() {
+        use crate::d3d12x::readback::{TestSemaphore, drain_for_test, record_pair, recorded_on};
         let cmd: VkCommandBuffer = 0x1842_0001;
         let (copy_va, val_va) = (0x1842_1000u64, 0x1842_2000u64);
-        let sem: crate::d3d12x::backend::VkSemaphore = 0x0018_4201;
+        let sem = TestSemaphore::new();
         let mut alloc_this: This = std::ptr::null_mut();
         assert_eq!(create_allocator(std::ptr::null(), 0, &ALLOCATOR_IIDS[0], &mut alloc_this), S_OK);
         {
@@ -6877,16 +7504,15 @@ mod queued_allocator_reset_tests {
         }
 
         let batch = crate::d3d12x::sync::deferred(&[cmd]);
-        use crate::d3d12x::readback::{drain_for_test, record_pair, recorded_on};
         record_pair(cmd, copy_va, val_va);
         assert_eq!(allocator_reset(alloc_this), S_OK);
         allocator_release(alloc_this);
         assert!(recorded_on(&[cmd]));
-        batch.submitted(0, (sem, 1));
+        batch.submitted(0, (sem.handle(), 1));
         assert!(!recorded_on(&[cmd]));
-        assert_eq!(drain_for_test(sem, 0), (vec![], vec![]));
-        assert_eq!(drain_for_test(sem, 1), (vec![(copy_va, vec![0x55; 4])], vec![(val_va, vec![0x77; 4])]));
-        assert_eq!(drain_for_test(sem, 1), (vec![], vec![]));
+        assert_eq!(drain_for_test(sem.handle(), 0), (vec![], vec![]));
+        assert_eq!(drain_for_test(sem.handle(), 1), (vec![(copy_va, vec![0x55; 4])], vec![(val_va, vec![0x77; 4])]));
+        assert_eq!(drain_for_test(sem.handle(), 1), (vec![], vec![]));
     }
 }
 

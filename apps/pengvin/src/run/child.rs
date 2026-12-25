@@ -190,6 +190,7 @@ pub(crate) enum Stop {
 pub(crate) type Listener<'a> = dyn Fn(&Message, u64) + Sync + 'a;
 
 pub(crate) struct Supervision<'a> {
+    pub spawned: &'a dyn Fn(i32),
     pub heard: &'a Listener<'a>,
     pub stop: &'a dyn Fn() -> Option<Stop>,
 }
@@ -273,13 +274,13 @@ pub(crate) fn supervised<H: Serialize>(
         spec,
         reporter,
         log,
-        &|_| {},
+        supervision.spawned,
         supervision.heard,
         Some(supervision.stop),
     )
 }
 
-fn supervise<H: Serialize>(
+pub(super) fn supervise<H: Serialize>(
     spec: &Spec<H>,
     reporter: &Reporter,
     log: Option<&File>,
@@ -367,7 +368,7 @@ fn supervise<H: Serialize>(
                             super::emit(pengvin_core::measurement::Event::Readings { data })
                         }
                         Message::Progress(progress) => reporter.event(Event::Shaders(progress)),
-                        Message::BenchmarkRun { .. } | Message::Performance { .. } => {}
+                        Message::BenchmarkRun { .. } | Message::Performance { .. } | Message::Round(_) => {}
                         other => heard.push(other),
                     }
                 });

@@ -110,6 +110,7 @@ struct Tally {
     first_builds: AtomicU64,
     busy_us: AtomicU64,
     built_total: AtomicU64,
+    compiled_total: AtomicU64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -135,6 +136,7 @@ impl Tally {
             first_builds: AtomicU64::new(0),
             busy_us: AtomicU64::new(0),
             built_total: AtomicU64::new(0),
+            compiled_total: AtomicU64::new(0),
         }
     }
 
@@ -147,6 +149,9 @@ impl Tally {
         };
         count.fetch_add(1, Ordering::Relaxed);
         self.built_total.fetch_add(1, Ordering::Relaxed);
+        if !hit {
+            self.compiled_total.fetch_add(1, Ordering::Relaxed);
+        }
         if first_lane {
             self.first_builds.fetch_add(1, Ordering::Relaxed);
         }
@@ -172,6 +177,19 @@ impl Tally {
 }
 
 static TALLY: Tally = Tally::new();
+
+pub fn building() -> (usize, u64) {
+    let left = POOL.get().map_or(0, |pool| {
+        let q = lock(pool);
+        q.running + q.urgent.len() + q.first.len() + q.later.len() + q.scans.len() + q.following.len() + q.specializations.len()
+    });
+    (left, TALLY.built_total.load(Ordering::Relaxed))
+}
+
+pub fn compiled() -> u64 {
+    TALLY.compiled_total.load(Ordering::Relaxed)
+}
+
 static STARTED_AT: OnceLock<std::time::Instant> = OnceLock::new();
 static LAST_LOGGED_MS: AtomicU64 = AtomicU64::new(0);
 
@@ -310,6 +328,28 @@ pub(super) fn working_ahead() -> bool {
 
 pub(crate) fn host_threads() -> usize {
     std::thread::available_parallelism().map_or(1, |n| n.get())
+}
+
+static BESIDE: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn beside() {
+    BESIDE.store(true, Ordering::Relaxed);
+    let _ = pengvin_linux::thread::fall_behind();
+}
+
+pub(crate) fn is_beside() -> bool {
+    BESIDE.load(Ordering::Relaxed)
+}
+
+pub(crate) fn pass_threads() -> usize {
+    if is_beside() { workers() } else { host_threads() }
+}
+
+pub(crate) fn wait_for_room() {
+    const ROOM: u64 = 3 << 30;
+    while is_beside() && super::objects::warm::available() < ROOM {
+        std::thread::park_timeout(std::time::Duration::from_millis(250));
+    }
 }
 
 fn worker_processors() -> usize {

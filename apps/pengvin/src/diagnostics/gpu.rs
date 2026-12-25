@@ -4,6 +4,7 @@ mod nvidia;
 
 use std::path::Path;
 
+use pengvin_core::gpu::NVIDIA;
 use pengvin_core::diagnostics::gpu::{
     Amd, Attribution, Client, Finding, GpuFault, Memory, Nvidia, Resources, Title,
 };
@@ -16,6 +17,7 @@ use crate::run::record::{self, KernelReport};
 pub struct Evidence<'a> {
     pub said: &'a [Message],
     pub kernel_log: Option<&'a Path>,
+    pub log: Option<&'a Path>,
     pub kernel: &'a KernelReport,
     pub dump: Option<&'a Path>,
     pub title_pid: Option<u32>,
@@ -133,7 +135,9 @@ fn finding(fault: &GpuFault, refused_last: bool) -> Finding {
 fn assemble(
     title: Option<&Title>,
     device_lost: bool,
-    amd::Scan { amd, refused_last }: amd::Scan,
+    amd::Scan {
+        amd, refused_last, ..
+    }: amd::Scan,
     nvidia: Nvidia,
     memory: Memory,
 ) -> GpuFault {
@@ -175,6 +179,7 @@ fn assemble(
 pub struct Collected {
     pub fault: Option<GpuFault>,
     pub title_oom_killed: bool,
+    pub stood: Vec<String>,
 }
 
 pub fn collect(evidence: &Evidence<'_>) -> Collected {
@@ -185,7 +190,8 @@ pub fn collect(evidence: &Evidence<'_>) -> Collected {
         .find_map(|message| match message {
             Message::GpuFault { title } => Some(title.as_ref()),
             _ => None,
-        });
+        })
+        .filter(|title| **title != Title::default());
     let device_lost = evidence
         .said
         .iter()
@@ -199,10 +205,22 @@ pub fn collect(evidence: &Evidence<'_>) -> Collected {
         .as_deref()
         .map(|text| amd::scan(text, evidence.title_pid, &cards))
         .unwrap_or_default();
-    amd.amd.coredump = evidence
-        .dump
-        .and_then(|path| amd::coredump(path, evidence.title_pid));
+    let dump = evidence.dump.and_then(|path| std::fs::read(path).ok());
+    let dump = dump.as_deref().map(String::from_utf8_lossy);
+    amd.amd.coredump = dump
+        .as_deref()
+        .map(|text| amd::coredump(text, evidence.title_pid));
+    let mut stood = dump.as_deref().map(amd::stood).unwrap_or_default();
+    stood.extend(amd.reached.take());
     let nvidia = nvidia::facts(&evidence.kernel.xids, evidence.title_pid);
+    let on_nvidia = evidence.gpus.iter().any(|gpu| gpu.vendor == NVIDIA);
+    if on_nvidia && (device_lost || !nvidia.xids.is_empty()) {
+        stood.extend(nvidia::wrote(kernel.as_deref(), !nvidia.xids.is_empty()));
+        stood.extend(evidence.log.and_then(nvidia::refused));
+    }
+    if on_nvidia {
+        stood.extend(evidence.log.map(nvidia::turned_down).unwrap_or_default());
+    }
     let memory = memory::facts(
         title.and_then(|title| title.memory),
         evidence.bus.and_then(Bus::rebar),
@@ -213,6 +231,7 @@ pub fn collect(evidence: &Evidence<'_>) -> Collected {
         title.is_some() || device_lost || concerns_title(&amd.amd) || !nvidia.xids.is_empty();
     Collected {
         title_oom_killed: memory.title_oom_killed,
+        stood,
         fault: report.then(|| assemble(title, device_lost, amd, nvidia, memory)),
     }
 }

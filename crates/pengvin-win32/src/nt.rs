@@ -25,7 +25,6 @@ pub const STATUS_INVALID_PARAMETER: NTSTATUS = status(0xC000_000D);
 pub const STATUS_END_OF_FILE: NTSTATUS = status(0xC000_0011);
 pub const STATUS_ACCESS_DENIED: NTSTATUS = status(0xC000_0022);
 pub const STATUS_DISK_FULL: NTSTATUS = status(0xC000_007F);
-pub const STATUS_IO_DEVICE_ERROR: NTSTATUS = status(0xC000_0185);
 
 /// (status, Win32 error), sorted by status.
 const DOS_ERRORS: &[(u32, u32)] = &[
@@ -104,7 +103,6 @@ fn status_of(error: u32) -> NTSTATUS {
         fs::ERROR_INVALID_PARAMETER => STATUS_INVALID_PARAMETER,
         fs::ERROR_HANDLE_EOF => STATUS_END_OF_FILE,
         fs::ERROR_DISK_FULL => STATUS_DISK_FULL,
-        fs::ERROR_READ_FAULT => STATUS_IO_DEVICE_ERROR,
         _ => STATUS_UNSUCCESSFUL,
     }
 }

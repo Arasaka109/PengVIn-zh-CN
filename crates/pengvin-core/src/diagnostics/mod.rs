@@ -70,6 +70,10 @@ pub struct Environment {
     pub memory_limit_mib: Option<u64>,
     pub shader_cache: Option<bool>,
     pub mods: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nouveau: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ram_in_l2: Option<bool>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -119,6 +123,7 @@ pub struct Mod {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FileFault {
+    Missing,
     Damaged,
     Unreadable,
 }

@@ -1,8 +1,7 @@
 use std::sync::LazyLock;
 
 use pengvin_shader::{
-    Addresses, CompiledShader, Descriptors, HostGfx, LiteralSamplerSlot, ShaderOptions,
-    ShaderStage, Target, Wave64,
+    Addresses, CompiledShader, Descriptors, HostGfx, ShaderOptions, ShaderStage, Target, Wave64,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -10,16 +9,12 @@ enum Architecture {
     Rdna2,
     Rdna3,
     Rdna4,
-    Nvidia,
 }
 
 impl Architecture {
     fn of(target: &Target) -> Option<Self> {
         if !target.fast_shaders && !target.automatic_shaders {
             return None;
-        }
-        if target.indexed_nvidia() {
-            return Some(Self::Nvidia);
         }
         match (target.nvidia_shapes, target.addresses, target.descriptors) {
             (false, Addresses::Identity, Descriptors::Raw) => Some(match target.gfx {
@@ -65,14 +60,11 @@ enum PushLayout {
 }
 
 struct Variant {
-    addresses: Addresses,
     wave64: Option<Wave64>,
     push: PushLayout,
     ftz: Option<bool>,
     bytes: &'static [u8],
     validation: &'static [u8],
-    samplers: &'static [LiteralSamplerSlot],
-    validation_samplers: &'static [LiteralSamplerSlot],
     hash: &'static LazyLock<blake3::Hash>,
 }
 
@@ -88,103 +80,19 @@ impl std::fmt::Debug for Module {
     }
 }
 
-const fn sampler_slots<const N: usize>(
-    bytes: &[u8],
-    bindings: [(u32, [u32; 4], bool); N],
-) -> [LiteralSamplerSlot; N] {
-    const OP_DECORATE: u32 = 71;
-    const SPEC_ID: u32 = 1;
-    const OP_TYPE_INT: u32 = 21;
-    const OP_SPEC_CONSTANT: u32 = 50;
-    let (words, tail) = bytes.as_chunks::<4>();
-    assert!(tail.is_empty());
-    let mut ids = [0; N];
-    let mut slots = [LiteralSamplerSlot {
-        ssharp: [0; 4],
-        compare: false,
-        word_offset: 0,
-    }; N];
-    let mut uint = 0;
-    let mut found = 0;
-    let mut at = 5;
-    while found < N && at < words.len() {
-        let head = u32::from_le_bytes(words[at]);
-        let size = (head >> 16) as usize;
-        assert!(size != 0);
-        if size == 4 {
-            let a = u32::from_le_bytes(words[at + 1]);
-            let b = u32::from_le_bytes(words[at + 2]);
-            let c = u32::from_le_bytes(words[at + 3]);
-            match head & 0xffff {
-                OP_TYPE_INT if b == 32 && c == 0 => uint = a,
-                OP_DECORATE if b == SPEC_ID => {
-                    let mut i = 0;
-                    while i < N {
-                        if c == bindings[i].0 {
-                            assert!(ids[i] == 0, "duplicate sampler SpecId");
-                            ids[i] = a;
-                        }
-                        i += 1;
-                    }
-                }
-                OP_SPEC_CONSTANT => {
-                    let mut i = 0;
-                    while i < N {
-                        if b == ids[i] {
-                            assert!(
-                                a == uint && c == 0,
-                                "sampler must be a uint defaulting to zero"
-                            );
-                            let (_, ssharp, compare) = bindings[i];
-                            slots[i] = LiteralSamplerSlot {
-                                ssharp,
-                                compare,
-                                word_offset: at + 3,
-                            };
-                            found += 1;
-                        }
-                        i += 1;
-                    }
-                }
-                _ => {}
-            }
-        }
-        at += size;
-    }
-    assert!(found == N, "missing sampler specialization constant");
-    slots
-}
-
-fn module_hash(bytes: &[u8], samplers: &[LiteralSamplerSlot]) -> blake3::Hash {
-    let mut h = blake3::Hasher::new();
-    h.update(bytes);
-    for sampler in samplers {
-        h.update(&(sampler.word_offset as u64).to_le_bytes());
-        for word in sampler.ssharp {
-            h.update(&word.to_le_bytes());
-        }
-        h.update(&[u8::from(sampler.compare)]);
-    }
-    h.finalize()
-}
-
 #[allow(unused_macros)]
 macro_rules! modules {
-    ($name:ident, $bindings:expr; $( $address:ident($stem:literal, $args:expr, $wave64:expr, $push:ident) => [$(($suffix:literal, $ftz:expr $(, $strip:literal)?)),+], )+) => {
+    ($name:ident; $( ($stem:literal, $args:expr, $wave64:expr, $push:ident) => [$(($suffix:literal, $ftz:expr $(, $strip:literal)?)),+], )+) => {
         &[$($({
             const BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/", stringify!($name), $stem, $suffix, ".spv"));
             const VALIDATION: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/", stringify!($name), $stem, $suffix, $($strip,)? ".spv"));
-            const SAMPLERS: &[LiteralSamplerSlot] = &sampler_slots(BYTES, $bindings);
-            static HASH: LazyLock<blake3::Hash> = LazyLock::new(|| module_hash(BYTES, SAMPLERS));
+            static HASH: LazyLock<blake3::Hash> = LazyLock::new(|| blake3::hash(BYTES));
             Variant {
-                addresses: Addresses::$address,
                 wave64: $wave64,
                 push: PushLayout::$push,
                 ftz: $ftz,
                 bytes: BYTES,
                 validation: VALIDATION,
-                samplers: SAMPLERS,
-                validation_samplers: &sampler_slots(VALIDATION, $bindings),
                 hash: &HASH,
             }
         },)+)+]
@@ -218,7 +126,6 @@ macro_rules! shaders {
     (@check $module:ident::$check:ident) => { $module::$check };
     ($($name:ident($($build:tt)*) {
         stage: $stage:ident $(($lanes:ident, $math:ident))?,
-        $(literal_samplers: [$($sampler:expr),* $(,)?],)?
         matches: $module:ident::$check:ident,
         architectures: $architectures:expr,
         $(workgroup_size: $group:expr,)?
@@ -233,7 +140,7 @@ macro_rules! shaders {
                 name: stringify!($name),
                 stage: ShaderStage::$stage,
                 matches: shaders!(@check $module::$check),
-                variants: variants!($stage $(($lanes, $math))?, modules, $name, [$($($sampler),*)?]),
+                variants: variants!($stage $(($lanes, $math))?, modules, $name),
                 architectures: $architectures,
                 workgroup_size: shaders!(@group $($group)?),
                 lds_dwords: $lds_dwords,
@@ -289,7 +196,7 @@ fn select_shader(
     {
         return None;
     }
-    let push = match (opts.stage, opts.mesh_rows, opts.target.quad_mask_word) {
+    let push = match (opts.stage, opts.mesh_rows, opts.target.quad_mask_word && !opts.no_hidden_pixels) {
         (ShaderStage::Mesh, true, _) => PushLayout::MeshRows,
         (_, true, _) => return None,
         (ShaderStage::Pixel, false, true) => PushLayout::QuadMask,
@@ -302,13 +209,8 @@ fn select_shader(
     {
         return None;
     }
-    let addresses = match architecture {
-        Architecture::Nvidia => Addresses::Rebased,
-        _ => opts.target.addresses,
-    };
     let variant = shader.variants.iter().find(|v| {
-        v.addresses == addresses
-            && v.push == push
+        v.push == push
             && v.wave64
                 .is_none_or(|wave| opts.wave64 && wave == opts.target.wave64)
             && v.ftz
@@ -390,48 +292,25 @@ pub(super) fn hash(automatic: bool) -> Option<blake3::Hash> {
 }
 
 impl Module {
-    pub(super) fn assembled(&self, sm: u32) -> Option<(&'static str, &'static [u8], &'static [LiteralSamplerSlot])> {
-        let data: &[u8] = match (self.shader.name, sm) {
-            ("final_gather_nvidia", 89) => include_bytes!(concat!(env!("OUT_DIR"), "/gather.sm89")),
-            ("final_gather_nvidia", 120) => include_bytes!(concat!(env!("OUT_DIR"), "/gather.sm120")),
-            ("final_gather_transmission_nvidia", 89) => include_bytes!(concat!(env!("OUT_DIR"), "/transmission.sm89")),
-            ("final_gather_transmission_nvidia", 120) => include_bytes!(concat!(env!("OUT_DIR"), "/transmission.sm120")),
-            _ => return None,
-        };
-        Some((self.shader.name, data, self.variant.samplers))
-    }
-
     pub(super) fn hash(&self) -> blake3::Hash {
         **self.variant.hash
     }
 
     pub(super) fn compile(&self, opts: &ShaderOptions) -> CompiledShader {
         let strip = opts.strip_custom_ext_for_validation;
-        let (bytes, samplers) = if strip {
-            (self.variant.validation, self.variant.validation_samplers)
-        } else {
-            (self.variant.bytes, self.variant.samplers)
-        };
+        let bytes = if strip { self.variant.validation } else { self.variant.bytes };
         CompiledShader {
             stage: self.shader.stage,
-            words: bytes
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .copied()
-                .map(u32::from_le_bytes)
-                .collect(),
+            words: bytes.as_chunks::<4>().0.iter().copied().map(u32::from_le_bytes).collect(),
             entry_point: opts.entry_point.clone(),
             workgroup_size: self.shader.workgroup_size.unwrap_or(opts.workgroup_size),
             lds_dwords: self.shader.lds_dwords,
-            uses_raw_desc: self.shader.uses_raw_desc
-                && self.variant.addresses == Addresses::Identity
-                && !strip,
+            uses_raw_desc: self.shader.uses_raw_desc && !strip,
             uses_bvh64: false,
             uses_demote: self.shader.uses_demote || self.variant.push == PushLayout::QuadMask,
             wave64: opts.wave64,
             harness_points: Vec::new(),
-            literal_samplers: samplers.to_vec(),
+            literal_samplers: Vec::new(),
         }
     }
 }

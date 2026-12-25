@@ -17,6 +17,8 @@ pub struct System {
     pub last: u64,
 }
 
+const TICK_US: u64 = 10_000;
+
 fn number(text: &str) -> Option<u64> {
     text.trim().parse().ok()
 }
@@ -44,6 +46,17 @@ fn io_written(text: &str) -> Option<u64> {
     Some(text.lines().filter_map(|line| field(line, "", "wbytes=")).sum())
 }
 
+fn machine_busy(text: &str) -> Option<u64> {
+    let mut ticks = text.lines().next()?.strip_prefix("cpu ")?.split_ascii_whitespace().map_while(|word| word.parse::<u64>().ok());
+    let running: u64 = ticks.by_ref().take(3).sum();
+    Some((running + ticks.skip(2).take(3).sum::<u64>()) * TICK_US)
+}
+
+fn own_busy(text: &str) -> Option<u64> {
+    let after = text.rsplit_once(')')?.1;
+    Some(after.split_ascii_whitespace().skip(11).take(2).filter_map(|word| word.parse::<u64>().ok()).sum::<u64>() * TICK_US)
+}
+
 fn cpu_usage(text: &str) -> Option<u64> {
     text.lines().find_map(|line| line.strip_prefix("usage_usec ")?.trim().parse().ok())
 }
@@ -69,7 +82,7 @@ impl System {
         for hwmon in std::fs::read_dir("/sys/class/hwmon").into_iter().flatten().flatten() {
             let dir = hwmon.path();
             let chip = std::fs::read_to_string(dir.join("name")).unwrap_or_default().trim().to_owned();
-            if !["k10temp", "coretemp", "zenpower", "amdgpu", "nvidia"].contains(&chip.as_str()) {
+            if !["k10temp", "coretemp", "zenpower", "amdgpu", "nouveau", "nvidia"].contains(&chip.as_str()) {
                 continue;
             }
             for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
@@ -88,13 +101,15 @@ impl System {
                 };
                 system.add(&format!("{chip} {label}"), unit, entry.path(), number);
             }
-            if chip == "amdgpu" {
-                system.add("amdgpu power", "µW", dir.join("power1_average"), number);
+            if ["amdgpu", "nouveau"].contains(&chip.as_str()) {
+                system.add(&format!("{chip} power"), "µW", dir.join("power1_average"), number);
             }
         }
         for (index, gpu) in gpus.iter().enumerate() {
             let named = |what: &str| if gpus.len() > 1 { format!("gpu {index} {what}") } else { format!("gpu {what}") };
             system.add(&named("busy"), "%", gpu.join("gpu_busy_percent"), number);
+            system.add(&named("performance state"), "P", gpu.join("gpu_pstate"), number);
+            system.add(&named("throttle reasons"), "mask", gpu.join("gpu_throttle_reasons"), number);
             system.add(&named("memory busy"), "%", gpu.join("mem_busy_percent"), number);
             system.add(&named("vram used"), "bytes", gpu.join("mem_info_vram_used"), number);
             system.add(&named("vram total"), "bytes", gpu.join("mem_info_vram_total"), number);
@@ -102,6 +117,9 @@ impl System {
         system.add("memory pressure", "µs stalled", PathBuf::from("/proc/pressure/memory"), pressure);
         system.add("io pressure", "µs stalled", PathBuf::from("/proc/pressure/io"), pressure);
         system.add("cpu pressure", "µs stalled", PathBuf::from("/proc/pressure/cpu"), pressure);
+        system.add("machine cpu", "µs", PathBuf::from("/proc/stat"), machine_busy);
+        system.add("title process cpu", "µs", PathBuf::from(format!("/proc/{pid}/stat")), own_busy);
+        system.add("recorder cpu", "µs", PathBuf::from("/proc/self/stat"), own_busy);
         let cgroup = std::fs::read_to_string(format!("/proc/{pid}/cgroup"))
             .ok()
             .and_then(|text| text.lines().find_map(|line| line.strip_prefix("0::").map(str::to_owned)))

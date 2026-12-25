@@ -336,6 +336,9 @@ impl CommandList {
         if self.graphics.bound.is_none() {
             vk.descriptors.bind(self.cmd, backend::VK_PIPELINE_BIND_POINT_GRAPHICS, vk.pipeline_layout);
         }
+        if self.pen.marks() {
+            self.step(true, crate::vk::trail::own(*b"BOXS", 0));
+        }
         open.program.bind_diff(vk, self.cmd, self.graphics.bound.as_ref());
         self.graphics.bound = Some(open.program.id());
         self.graphics_resolved.active = UNRESOLVED;
@@ -407,6 +410,7 @@ impl CommandList {
                     sums: (wholes.len() - part * SUMS).min(SUMS) as u32,
                     empty: u32::from(last && !keep),
                 };
+                self.own(*b"KRNL", Kernel::Boxes as u32);
                 super::commands::run_kernel(vk, self.cmd, Kernel::Boxes, super::commands::bytes_of(&args), InternalSite::GatherQueries, 1);
             }
         }

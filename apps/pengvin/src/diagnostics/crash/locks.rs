@@ -8,7 +8,7 @@ use pengvin_profile::unwind::{RSP, Registers};
 
 use super::modules::{Code, Modules};
 use super::process::{self, Seen, Snapshot};
-use super::{MAIN_THREAD, placed, traced};
+use super::{MAIN_THREAD, placed, queues, traced};
 use crate::run::plan::GAME_EXE;
 
 const RBX: usize = 3;
@@ -226,16 +226,15 @@ pub struct Found {
 
 impl Found {
     pub fn state(&self, thread: usize, waiting: String) -> String {
-        let notes = self.notes.get(&thread).into_iter().flatten().cloned();
-        let parts: Vec<String> = std::iter::once(waiting)
-            .filter(|waiting| !waiting.is_empty())
-            .chain(notes)
-            .collect();
-        let whole = parts.join(", ");
-        match safe::label(&whole) {
-            fits if fits.is_empty() => parts.into_iter().next().unwrap_or_default(),
-            fits => fits,
+        let notes = self.notes.get(&thread).into_iter().flatten();
+        let mut told = waiting;
+        for note in notes {
+            let longer = if told.is_empty() { note.clone() } else { format!("{told}, {note}") };
+            if !safe::label(&longer).is_empty() {
+                told = longer;
+            }
         }
+        told
     }
 
     fn note(&mut self, thread: usize, text: String) {
@@ -299,7 +298,7 @@ fn ours(thread: &Seen, steps: &[Step]) -> Option<Asked> {
     let function = steps[at].frame.function.as_str();
     let futex = steps[0].registers.gpr[RDI];
     let (kind, word) = if function.contains("EnterCriticalSection") {
-        (Kind::Windows, futex.wrapping_sub(24))
+        (Kind::Windows, futex.saturating_sub(24))
     } else if function.contains("AcquireSRWLock") {
         (Kind::Slim, futex & !7)
     } else if function.contains("Mutex>::lock_contended") {
@@ -342,7 +341,7 @@ fn asked(modules: &Modules, thread: &Seen, steps: &[Step]) -> Option<Asked> {
                             title(at).is_some_and(|start| SECTION_TAKES.contains(&start))
                         })
                         .count();
-                    let word = word.wrapping_sub(8);
+                    let word = word.saturating_sub(8);
                     return Some(Asked {
                         kind: Kind::Section,
                         word,
@@ -655,6 +654,20 @@ fn told(
     text
 }
 
+fn wrapped(text: &str) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    for part in text.split(", ").filter(|part| !part.is_empty()) {
+        match lines.last_mut().filter(|line| line.len() + 2 + part.len() <= LINE) {
+            Some(line) => {
+                line.push_str(", ");
+                line.push_str(part);
+            }
+            None => lines.push(part.chars().take(LINE).collect()),
+        }
+    }
+    lines
+}
+
 fn polls(host: &Host, modules: &Modules, traces: &[Trace], found: &mut Found) {
     let polled = host.polled();
     for (thread, trace) in traces.iter().enumerate() {
@@ -667,6 +680,8 @@ fn polls(host: &Host, modules: &Modules, traces: &[Trace], found: &mut Found) {
         };
         let (address, target) = (step.registers.gpr[RDI], step.registers.gpr[RSI]);
         let state = polled.filter(|polled| polled.address == address && polled.target == target);
+        let unsent = state.and_then(|polled| host.unsent(&polled)).unwrap_or_default();
+        found.lines.extend(wrapped(&unsent));
         found.note(
             thread,
             match state {
@@ -717,12 +732,14 @@ pub fn find(host: &Host, snapshot: &Snapshot, modules: &Modules) -> Found {
     let (mut locks, waits) = gathered(modules, snapshot.pid, threads, &traces);
     sighted(threads, &traces, &mut locks);
     let mut found = Found::default();
+    let mut jobs = false;
     polls(host, modules, &traces, &mut found);
     for (number, index) in ordered(threads, &traces, &locks, &waits)
         .into_iter()
         .enumerate()
     {
         let lock = &locks[index];
+        jobs |= lock.kind == Kind::Jobs;
         let number = number + 1;
         let name = format!("{} {number}", lock.kind.label());
         let line = told(modules, threads, &traces, lock, number);
@@ -742,6 +759,9 @@ pub fn find(host: &Host, snapshot: &Snapshot, modules: &Modules) -> Found {
         if let Some(&first) = lock.waiters.first() {
             found.want(first);
         }
+    }
+    if jobs {
+        found.lines.extend(queues::told(snapshot.pid, modules).unwrap_or_default());
     }
     waited(host, threads, &mut found);
     found

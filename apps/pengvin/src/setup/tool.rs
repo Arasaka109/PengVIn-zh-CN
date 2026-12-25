@@ -16,6 +16,9 @@ use crate::run::failure::{Failure, MissingPackages};
 use crate::run::plan::on_path;
 
 const TAIL: usize = 30;
+const LLVM_VERSION: char = '*';
+/// Where Debian keeps kmod's tools, which a user's `PATH` leaves out.
+const SBIN: &str = "/usr/sbin";
 
 #[derive(Clone, Copy)]
 pub struct Need {
@@ -63,7 +66,7 @@ pub const fn header(what: &'static str, arch: &'static str, fedora: &'static str
 impl Need {
     fn there(&self, config: &PkgConfig) -> bool {
         match self.kind {
-            Kind::Tool => on_path(self.what),
+            Kind::Tool => on_path(self.what) || Path::new(SBIN).join(self.what).is_file(),
             Kind::Python => quiet(Command::new("python3").args(["-c", &format!("import {}", self.what)])),
             Kind::Module => {
                 let mut probe = Command::new("pkg-config");
@@ -154,6 +157,22 @@ pub(crate) fn in_container() -> bool {
     Path::new("/run/.containerenv").exists() || Path::new("/.dockerenv").exists()
 }
 
+pub(crate) fn host() -> PathBuf {
+    if in_container() && Path::new("/run/host/usr").is_dir() { "/run/host".into() } else { "/".into() }
+}
+
+/// Runs `program` on the host, also from a Distrobox.
+pub(crate) fn on_host(program: &str) -> Command {
+    if host() == Path::new("/") {
+        let mut command = Command::new(program);
+        command.env("PATH", format!("{}:{SBIN}", std::env::var("PATH").unwrap_or_else(|_| "/usr/bin".into())));
+        return command;
+    }
+    let mut command = Command::new("distrobox-host-exec");
+    command.args(["sh", "-c", &format!("PATH=$PATH:{SBIN} exec \"$0\" \"$@\""), program]);
+    command
+}
+
 pub(crate) fn is_immutable_host(os_release: &str, ostree_booted: bool, contained: bool) -> bool {
     !contained
         && (ostree_booted || os_release_values(os_release, "ID").any(|id| matches!(id, "steamos" | "bazzite")))
@@ -179,6 +198,38 @@ fn distro() -> Option<Distro> {
     detect_distro(&text, ostree_booted, in_container())
 }
 
+fn apt_shows(package: &str) -> Option<String> {
+    let mut show = Command::new("apt-cache");
+    show.args(["show", "--no-all-versions", package]);
+    output(show).ok()
+}
+
+fn apt_llvm() -> Option<String> {
+    let mut config = Command::new("llvm-config");
+    config.arg("--version");
+    let version = output(config).ok().or_else(|| {
+        let shown = apt_shows("llvm-dev")?;
+        let version = shown.lines().find_map(|line| line.strip_prefix("Version: "))?;
+        Some(version.rsplit(':').next()?.to_owned())
+    })?;
+    let major = version.split('.').next()?;
+    major.parse::<u32>().is_ok().then(|| major.to_owned())
+}
+
+fn apt_name(name: &str) -> String {
+    if let Some((new, old)) = name.split_once('|') {
+        return if apt_shows(new).is_some() { new } else { old }.to_owned();
+    }
+    match name.contains(LLVM_VERSION).then(apt_llvm).flatten() {
+        Some(major) => name.replace(LLVM_VERSION, &major),
+        None => name.to_owned(),
+    }
+}
+
+fn apt_packages(lacking: &[&Need]) -> String {
+    packages(lacking, |need| need.debian).split(' ').map(apt_name).collect::<Vec<_>>().join(" ")
+}
+
 fn packages(lacking: &[&Need], of: fn(&Need) -> &'static str) -> String {
     let mut names: Vec<&str> = Vec::new();
     for name in lacking.iter().flat_map(|need| of(need).split_whitespace()) {
@@ -196,17 +247,16 @@ pub(super) fn missing_for(lacking: &[&Need], distro: Option<Distro>) -> Option<M
     let what: Vec<&str> = lacking.iter().map(|need| need.what).collect();
     let arch = packages(lacking, |need| need.arch);
     let fedora = packages(lacking, |need| need.fedora);
-    let debian = packages(lacking, |need| need.debian);
     let command = match distro {
         Some(Distro::Arch) => Some(format!("sudo pacman -S --needed {arch}")),
         Some(Distro::Fedora) => Some(format!("sudo dnf install {fedora}")),
-        Some(Distro::Debian) => Some(format!("sudo apt install {debian}")),
+        Some(Distro::Debian) => Some(format!("sudo apt install {}", apt_packages(lacking))),
         Some(Distro::Immutable) | None => None,
     };
     let note = matches!(distro, Some(Distro::Immutable)).then(|| IMMUTABLE_DISTROBOX_NOTE.to_owned());
     let names = what.join(", ");
     let install = note.as_deref().or(command.as_deref()).map_or_else(
-        || format!("Arch: {arch}\n  Fedora: {fedora}\n  Debian or Ubuntu: {debian}"),
+        || format!("Arch: {arch}\n  Fedora: {fedora}\n  Debian or Ubuntu: {}", apt_packages(lacking)),
         str::to_owned,
     );
     Some(MissingPackages {

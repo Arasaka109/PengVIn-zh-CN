@@ -33,7 +33,9 @@ pub fn current(source: &crate::settings::Resolved) -> Current {
         .map(|(key, value)| (key.to_owned(), value))
         .collect();
     for entry in source.entries() {
-        if (entry.key.starts_with("graphics.") || entry.key.starts_with("display."))
+        if (entry.key.starts_with("graphics.")
+            || entry.key.starts_with("display.")
+            || entry.key == "title.fast_simulation")
             && let Some(v) = entry.value
         {
             values.insert(entry.key, v);
@@ -797,6 +799,9 @@ impl Candidate {
             }
         };
         let wide = level >= 9 && budget >= 9_000 && machine.threads >= 8;
+        if level < 2 {
+            set("title.fast_simulation", true.into());
+        }
         set(
             "display.small_objects",
             if level < 2 { "fewer" } else { "default" }.into(),

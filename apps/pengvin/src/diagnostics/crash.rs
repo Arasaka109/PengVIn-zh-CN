@@ -2,6 +2,7 @@ mod locks;
 mod minidump;
 mod modules;
 mod process;
+mod queues;
 mod title;
 mod walk;
 
@@ -17,6 +18,7 @@ use pengvin_core::diagnostics::crash::{
     self as safe, Capture, Crash, Evidence, Exception, FRAMES, Frame, Kind, Memory, Module,
     OTHER_FRAMES, Operation, Origin, Source, Stage, THREADS, Target, Thread,
 };
+use pengvin_core::diagnostics::perf::Stall;
 use pengvin_linux::clock;
 use pengvin_linux::crash::external::{self, EVENTS, Host, Panicked, Reported, Watchdog};
 use pengvin_linux::thread::collect::{Syscall, syscall_name};
@@ -24,9 +26,13 @@ use pengvin_linux::thread::collect::{Syscall, syscall_name};
 use modules::{Code, File, Modules};
 use process::{Region, Seen, Snapshot};
 
+const TITLE_FRAMES: usize = 4;
 const PATIENCE: Duration = Duration::from_secs(3);
 const RELATED_WITHIN: Duration = Duration::from_secs(5);
 const STALLED_WITHIN: Duration = Duration::from_secs(60);
+const STOPS: usize = 3;
+const STOP_THREADS: usize = 5;
+const STOP_LINE: usize = 200;
 const SAMPLE_EVERY: Duration = Duration::from_secs(1);
 const MAIN_THREAD: &str = "title main";
 
@@ -95,6 +101,7 @@ struct State {
     hang: Option<Captured>,
     overdue: Option<Captured>,
     related: Vec<String>,
+    stops: Vec<Vec<String>>,
 }
 
 pub struct Collector {
@@ -141,6 +148,14 @@ fn aborted(host: &Host, event: &Reported) -> Option<Panicked> {
         panic.tid == event.tid && panic.at <= event.at && event.at - panic.at <= RELATED_WITHIN
     };
     host.panics().into_iter().filter(|_| abort).find(led)
+}
+
+fn closes(primary: &Captured, event: &Reported) -> bool {
+    event.source == external::Source::Signal
+        && event.signal == libc::SIGABRT
+        && primary.event.as_ref().is_some_and(|before| {
+            before.source == external::Source::Exception && before.tid == event.tid
+        })
 }
 
 fn staged(stage: external::Stage) -> Stage {
@@ -432,6 +447,22 @@ enum Hang {
     Gpu,
 }
 
+const IDLE_CALLS: [&str; 13] = [
+    "futex",
+    "read",
+    "poll",
+    "ppoll",
+    "select",
+    "pselect6",
+    "epoll_wait",
+    "epoll_pwait",
+    "nanosleep",
+    "clock_nanosleep",
+    "rt_sigtimedwait",
+    "io_uring_enter",
+    "wait4",
+];
+
 const SCRIPT_WORK: [&str; 3] = ["script_hook::script_tick", "script_hook::Natives", "mods::fibers"];
 
 fn scripted(walk: &Walked) -> bool {
@@ -447,6 +478,13 @@ fn scripted(walk: &Walked) -> bool {
         .position(|placed| placed.frame.origin == Origin::Title);
     walk.frames.iter().any(ticking)
         || title.is_some_and(|at| walk.frames[at..].iter().any(foreign))
+}
+
+fn awaits_sender(walk: &Walked) -> bool {
+    walk.frames.iter().any(|placed| {
+        placed.frame.origin == Origin::Pengvin
+            && placed.frame.function.contains("sender::hand_and_wait")
+    })
 }
 
 fn selected(
@@ -467,7 +505,7 @@ fn selected(
             ahead[index] = Some(walked(modules, &snapshot.threads[index]));
         }
         let activity = |thread: &Seen| match thread.blocked {
-            Some(Syscall::Blocked { nr: Some(nr), .. }) if syscall_name(nr) == Some("ioctl") => 0,
+            Some(Syscall::Blocked { nr: Some(nr), .. }) if syscall_name(nr).is_some_and(|name| !IDLE_CALLS.contains(&name)) => 0,
             Some(Syscall::Running) => 1,
             _ => 2,
         };
@@ -479,9 +517,10 @@ fn selected(
                 let thread = &snapshot.threads[i];
                 (thread.registers.is_none(), activity(thread))
             });
+        let sending = ahead.iter().flatten().any(awaits_sender);
         let (service, compiling, working) = match hang {
             Some(Hang::Gpu) => (1, 2, 3),
-            Some(Hang::Cpu) if found.polls => (1, 2, 3),
+            Some(Hang::Cpu) if found.polls || sending => (1, 2, 3),
             Some(Hang::Cpu) => (6, 1, 2),
             None => (6, 5, 1),
         };
@@ -585,6 +624,26 @@ fn told(captured: &Captured, crash: &Crash, threads: &[(usize, Walked)]) -> Stri
         }
     }
     out
+}
+
+fn stop_line(head: &str, frames: &[Placed]) -> String {
+    let mut line = head.to_owned();
+    for Placed { frame, .. } in frames {
+        let step = match frame.origin {
+            Origin::Title => format!(" +{:#x}", frame.offset),
+            Origin::Pengvin => match frame.function.rsplit("::").find(|part| !part.starts_with('{')) {
+                Some(name) if !name.is_empty() => format!(" {name}"),
+                _ => continue,
+            },
+            Origin::Mod => " mod".to_owned(),
+            _ => continue,
+        };
+        if line.len() + step.len() > STOP_LINE {
+            break;
+        }
+        line.push_str(&step);
+    }
+    line
 }
 
 impl Collector {
@@ -719,8 +778,12 @@ impl Collector {
         let notes = crashed
             .and_then(|thread| {
                 let frames = traced(&modules, thread)?.frames;
-                let title = title::Title::of(pid, &modules, &regions, &frames)?;
-                Some(title.notes(host.mod_archives()))
+                let title = title::Title::of(pid, &modules, &regions, &frames, host, when)?;
+                let reached = event
+                    .as_ref()
+                    .filter(|event| event.operation != external::Operation::None)
+                    .map(|event| event.address);
+                Some(title.notes(host.mod_archives(), reached))
             })
             .unwrap_or_default();
         if let Lead::Event(index, event) = lead {
@@ -811,7 +874,7 @@ impl Collector {
             if state
                 .primary
                 .as_ref()
-                .is_some_and(|primary| primary.at.elapsed() < RELATED_WITHIN)
+                .is_some_and(|primary| primary.at.elapsed() < RELATED_WITHIN || closes(primary, &event))
             {
                 state.related.push(named(&event));
                 self.host.serve(index);
@@ -863,6 +926,48 @@ impl Collector {
         }
         drop(state);
         self.host.answer_overdue();
+    }
+
+    pub fn stopped(&self, stall: &Stall) -> bool {
+        let mut state = self.state();
+        let pid = self.pid(&state);
+        if state.stops.len() == STOPS || state.primary.is_some() || !process::alive(pid, state.born) {
+            return false;
+        }
+        let taken = self.capture(&state, Lead::Hang(stall.gpu), true);
+        let (order, walks) = selected(&taken.snapshot, &taken.modules, Some(Hang::Cpu), &taken.found);
+        let threads = order.into_iter().zip(&walks).take(STOP_THREADS).map(|(index, walk)| {
+            let thread = &taken.snapshot.threads[index];
+            stop_line(&format!("{} {} {}:", thread.name, thread.tid, waiting(thread)), &walk.frames)
+        });
+        let head = format!(
+            "no frame for {} s in {:?}, {} s into the session",
+            stall.ms / 1000,
+            stall.phase,
+            stall.at_ms / 1000
+        );
+        let lines: Vec<String> = std::iter::once(head)
+            .chain(taken.found.lines.iter().cloned())
+            .chain(threads)
+            .collect();
+        for line in &lines {
+            tracing::warn!("{line}");
+        }
+        state.stops.push(lines);
+        forget(taken);
+        true
+    }
+
+    pub fn resumed(&self, after: Duration) {
+        let line = format!("frames came back {} s after they stopped", after.as_secs());
+        tracing::warn!("{line}");
+        if let Some(stop) = self.state().stops.last_mut() {
+            stop.push(line);
+        }
+    }
+
+    pub fn stops(&self) -> Vec<String> {
+        self.state().stops.concat()
     }
 
     pub fn recovered(&self) {
@@ -960,6 +1065,14 @@ impl Collector {
                         .frames
                         .iter()
                         .take(most)
+                        .chain(
+                            walked
+                                .frames
+                                .iter()
+                                .skip(most)
+                                .filter(|placed| placed.frame.origin == Origin::Title)
+                                .take(TITLE_FRAMES),
+                        )
                         .map(|placed| placed.frame.clone())
                         .collect(),
                     end: if walked.frames.len() > most {

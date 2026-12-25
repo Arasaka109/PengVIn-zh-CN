@@ -40,6 +40,9 @@ const UPSCALE: usize = 0x6b4_df58;
 const FILTERS: usize = 0x6b4_e030;
 const CUT: usize = 0x6b4_e038;
 const GRIDS: [usize; 3] = [0x6b4_d780, 0x6b4_d880, 0x6b4_d980];
+const LIGHTING_QUALITY: usize = 0x6b4_def4;
+const QUALITIES: i32 = 4;
+const QUALITY_STRIDE: usize = 0x100;
 const HALF: [u8; 12] = [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0];
 const FULL: [u8; 12] = [0; 12];
 
@@ -69,7 +72,7 @@ fn screen_space(base: usize) -> Vec<u8> {
 
 extern "win64" fn frame() -> u8 {
     let Some(title) = TITLE.get() else { return 1 };
-    let whole = full_grid() == Some(true);
+    let whole = traces_whole(title.base);
     let raw = (title.begin)(whole);
     let regridded = WHOLE.swap(whole, Ordering::Relaxed) != whole;
     let changed = RAW.swap(raw, Ordering::Relaxed) != raw;
@@ -97,6 +100,14 @@ extern "win64" fn frame() -> u8 {
         }
         let camera_cut: extern "win64" fn() -> u8 = std::mem::transmute(title.base + CAMERA_CUT);
         camera_cut()
+    }
+}
+
+fn traces_whole(base: usize) -> bool {
+    unsafe {
+        let quality = AtomicI32::from_ptr((base + LIGHTING_QUALITY) as *mut i32).load(Ordering::Relaxed);
+        let record = quality.clamp(0, QUALITIES - 1) as usize * QUALITY_STRIDE;
+        ((base + GRIDS[0] + record) as *const [u8; 12]).read() == FULL
     }
 }
 

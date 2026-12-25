@@ -107,6 +107,10 @@ pub fn automatic_output_for((width, height): (u32, u32)) -> Option<(u32, u32)> {
     MODES.iter().rev().copied().find(|&(w, h)| w <= width && h <= height).filter(|&size| size != FOUR_K)
 }
 
+pub fn unlisted(size: (u32, u32)) -> bool {
+    !MODES.contains(&size) && !wide(size)
+}
+
 pub fn output() -> (u32, u32) {
     asked_output().unwrap_or(FOUR_K)
 }

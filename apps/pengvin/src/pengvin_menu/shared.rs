@@ -43,6 +43,7 @@ keys! {
     UPSCALER_QUALITY = "display.upscaler_quality";
     NEURAL_RENDERING = "display.neural_rendering";
     NEURAL_MODEL = "display.neural_model";
+    NEURAL_LAYERS = "display.neural_layers";
     NEURAL_STYLE = "display.neural_style";
     NEURAL_INTENSITY = "display.neural_intensity";
     NEURAL_LOCAL_TONE = "display.neural_local_tone";
@@ -67,6 +68,7 @@ keys! {
     ADAPTIVE_TRIGGERS = "input.adaptive_triggers";
     TRIGGER_STRENGTH = "input.trigger_strength";
     RUMBLE_STRENGTH = "input.rumble_strength";
+    STEAM_HAPTICS = "input.steam_haptics";
     HAPTICS_STRENGTH = "input.haptics_strength";
     LIGHT_BAR_COLOR = "input.light_bar_color";
     LIGHT_BAR_LEVEL = "input.light_bar_level";
@@ -75,6 +77,8 @@ keys! {
     FRAME_START = "display.frame_start";
     VIGNETTE = "display.vignette";
     COLOUR_FILTER = "display.colour_filter";
+    WATER_FILTER = "display.water_filter";
+    FOG_SMOOTHING = crate::settings::FogSmoothing::KEY;
     ADVANCED_GRAPHICS = "display.advanced_graphics";
     DEPTH_OF_FIELD = "display.depth_of_field";
     TEXTURE_DETAIL = crate::settings::TextureDetail::KEY;
@@ -119,12 +123,23 @@ pub fn hdr_of(mode: i32) -> Option<bool> {
 }
 
 pub fn frame_start_of(index: i32) -> FrameStart {
-    FrameStart::ALL.get(index as usize).copied().unwrap_or_default()
+    match FrameStart::ALL.get(index as usize).copied().unwrap_or_default() {
+        FrameStart::AntiLag if pengvin_gpu::reflex_offered() => FrameStart::Reflex,
+        start => start,
+    }
 }
 
-/// The last Low Latency row: AMD Anti-Lag 2 only on a card that offers it.
-pub fn frame_start_last(anti_lag_offered: bool) -> i32 {
-    (if anti_lag_offered { FrameStart::AntiLag } else { FrameStart::GpuWait }) as i32
+/// Anti-Lag 2 and Reflex share the last row: no card offers both.
+pub fn frame_start_row(start: FrameStart) -> i32 {
+    match start {
+        FrameStart::Reflex => FrameStart::AntiLag as i32,
+        start => start as i32,
+    }
+}
+
+/// The last Low Latency row: AMD Anti-Lag 2 or NVIDIA Reflex only on a card that offers it.
+pub fn frame_start_last(offered: bool) -> i32 {
+    (if offered { FrameStart::AntiLag } else { FrameStart::GpuWait }) as i32
 }
 
 /// The size at `aspect` whose height is nearest `height`: a picked size kept across an aspect change.
@@ -528,15 +543,13 @@ pub fn is_old_ini_line(line: &str) -> bool {
 pub enum VsyncAdvice {
     WaylandMailbox,
     FixedRefresh(Option<u32>),
-    WaylandMailboxAndFixedRefresh(Option<u32>),
 }
 
 impl VsyncAdvice {
     pub fn from_context(ctx: pengvin_gpu::vk::swapchain::VsyncAdviceContext) -> Option<Self> {
         use pengvin_gpu::vk::swapchain::RefreshSupport;
         match (ctx.wayland_mailbox, ctx.refresh) {
-            (true, RefreshSupport::Fixed(hz)) => Some(Self::WaylandMailboxAndFixedRefresh(hz)),
-            (true, RefreshSupport::Unknown | RefreshSupport::Variable) => Some(Self::WaylandMailbox),
+            (true, _) => Some(Self::WaylandMailbox),
             (false, RefreshSupport::Fixed(hz)) => Some(Self::FixedRefresh(hz)),
             (false, RefreshSupport::Unknown | RefreshSupport::Variable) => None,
         }
@@ -546,14 +559,6 @@ impl VsyncAdvice {
     pub fn template(self) -> (&'static str, Option<u32>) {
         use pengvin_core::config::en;
         match self {
-            Self::WaylandMailboxAndFixedRefresh(Some(hz)) => (
-                en("Not recommended: Wayland mailbox already prevents tearing, and without VRR ({hz} Hz fixed), VSync locks lower frame rates to a fraction of {hz} Hz."),
-                Some(hz),
-            ),
-            Self::WaylandMailboxAndFixedRefresh(None) => (
-                en("Not recommended: Wayland mailbox already prevents tearing, and without VRR, VSync locks lower frame rates to a fraction of the refresh rate."),
-                None,
-            ),
             Self::WaylandMailbox => (en("Not recommended: Wayland mailbox already prevents tearing without VSync's overhead."), None),
             Self::FixedRefresh(Some(hz)) => (
                 en("Not recommended: no VRR detected ({hz} Hz fixed), so VSync locks lower frame rates to a fraction of {hz} Hz."),
@@ -566,7 +571,7 @@ impl VsyncAdvice {
         }
     }
 
-    /// The advice with `text` in place of its English, the refresh rate filled in.
+    /// The advice with `say` putting its English in the window's language, the refresh rate filled in.
     pub fn worded(self, say: impl Fn(&str) -> String) -> String {
         let (text, hz) = self.template();
         say(text).replace("{hz}", &hz.map(|hz| hz.to_string()).unwrap_or_default())

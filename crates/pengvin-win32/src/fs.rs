@@ -7,7 +7,7 @@ pub use crate::winerror::{
     ERROR_DISK_FULL, ERROR_FILE_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_FILENAME_EXCED_RANGE,
     ERROR_HANDLE_EOF, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_HANDLE, ERROR_INVALID_NAME,
     ERROR_INVALID_PARAMETER, ERROR_IO_PENDING, ERROR_MORE_DATA, ERROR_NO_MORE_FILES,
-    ERROR_NOT_ENOUGH_MEMORY, ERROR_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_READ_FAULT,
+    ERROR_NOT_ENOUGH_MEMORY, ERROR_NOT_FOUND, ERROR_PATH_NOT_FOUND,
     ERROR_SHARING_VIOLATION, ERROR_SUCCESS, ERROR_TOO_MANY_OPEN_FILES, ERROR_WAIT_TIMEOUT,
 };
 use crate::{file_hooks, file_overlay};
@@ -21,7 +21,7 @@ use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::{AsRawFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::{Duration, Instant};
 
 pub type HANDLE = *mut c_void;
@@ -557,7 +557,7 @@ fn parse_win_path(raw: &str) -> Result<(PathBuf, Vec<String>), u32> {
 
 /// The one settings shadow installed before the title starts. In a normal run path resolution
 /// checks an empty slot without taking a lock or doing any extra filesystem work.
-static SHADOW: std::sync::OnceLock<Shadow> = std::sync::OnceLock::new();
+static SHADOW: OnceLock<Shadow> = OnceLock::new();
 
 struct Shadow {
     original: PathBuf,
@@ -950,6 +950,27 @@ struct OpenFile {
     iocp: Mutex<Option<(Arc<Iocp>, usize)>>,
     /// The watchers that claimed this file when the title opened it to read.
     claims: Option<Arc<file_hooks::Claims>>,
+    read_failed: AtomicBool,
+}
+
+pub enum ReadFailure {
+    Disk(io::Error),
+    Mod,
+}
+
+pub struct FailedRead<'a> {
+    pub file: &'a File,
+    pub path: &'a Path,
+    pub from_mod: bool,
+    pub offset: u64,
+    pub len: usize,
+    pub failure: ReadFailure,
+}
+
+static ON_FAILED_READ: OnceLock<fn(&FailedRead<'_>) -> bool> = OnceLock::new();
+
+pub fn on_failed_read(look: fn(&FailedRead<'_>) -> bool) {
+    let _ = ON_FAILED_READ.set(look);
 }
 
 impl Drop for OpenFile {
@@ -969,6 +990,52 @@ impl OpenFile {
     /// The path the title knows it by, on the host.
     fn title_side(&self) -> &Path {
         self.shown.as_deref().unwrap_or(&self.path)
+    }
+
+    fn read_file(&self, buf: &mut [u8], offset: Option<u64>) -> io::Result<usize> {
+        let _reading = pengvin_probe::waiting(pengvin_probe::Wait::Io, 0, 0);
+        loop {
+            let read = match offset {
+                Some(offset) => self.file.read_at(buf, offset),
+                None => (&self.file).read(buf),
+            };
+            match read {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                read => return read,
+            }
+        }
+    }
+
+    fn read(&self, buf: &mut [u8], offset: Option<u64>) -> Result<usize, u32> {
+        let error = match self.read_file(buf, offset) {
+            Ok(count) => return Ok(count),
+            Err(error) => error,
+        };
+        let code = io_error_to_win32(&error);
+        if self.whole_again(offset, buf.len(), ReadFailure::Disk(error))
+            && let Ok(count) = self.read_file(buf, offset)
+        {
+            return Ok(count);
+        }
+        Err(code)
+    }
+
+    #[cold]
+    fn whole_again(&self, offset: Option<u64>, len: usize, failure: ReadFailure) -> bool {
+        if self.read_failed.swap(true, Ordering::Relaxed) {
+            return false;
+        }
+        let Some(look) = ON_FAILED_READ.get() else {
+            return false;
+        };
+        look(&FailedRead {
+            file: &self.file,
+            path: self.title_side(),
+            from_mod: self.shown.is_some(),
+            offset: offset.or_else(|| (&self.file).stream_position().ok()).unwrap_or(0),
+            len,
+            failure,
+        })
     }
 
     fn post(&self, overlapped: *mut OVERLAPPED, bytes: u32) {
@@ -1075,6 +1142,21 @@ pub fn take_std_file_claimed(handle: HANDLE) -> Option<(File, Option<Arc<file_ho
     drop(arc);
     crate::sync::CloseHandle(handle);
     Some((cloned, claims, shown))
+}
+
+pub struct Opened {
+    pub file: File,
+    pub name: String,
+    pub edited: bool,
+}
+
+pub fn opened(handle: HANDLE) -> Option<Opened> {
+    let open = get_file(handle)?;
+    Some(Opened {
+        file: open.file.try_clone().ok()?,
+        name: open.title_side().file_name()?.to_string_lossy().into_owned(),
+        edited: open.shown.is_some() || open.claims.is_some(),
+    })
 }
 
 pub fn open_std_file_read(win_path: &str) -> Result<File, u32> {
@@ -1327,6 +1409,7 @@ fn open_file(
         delete_on_close: AtomicBool::new(flags & FILE_FLAG_DELETE_ON_CLOSE != 0),
         iocp: Mutex::new(None),
         claims,
+        read_failed: AtomicBool::new(false),
     };
     Ok((open, code))
 }
@@ -1507,14 +1590,8 @@ pub unsafe extern "win64" fn ReadFile(
         // SAFETY: valid POSIX stdio fd and writable buffer.
         Target::Std(fd) => fd_count(unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) }),
         Target::File(open, offset) => match &open.claims {
-            Some(claims) => read_claimed(claims, &open.file, buf, offset, lpBuffer as u64),
-            None => {
-                let _reading = pengvin_probe::waiting(pengvin_probe::Wait::Io, 0, 0);
-                win32(match offset {
-                    Some(offset) => open.file.read_at(buf, offset),
-                    None => (&open.file).read(buf),
-                })
-            }
+            Some(claims) => read_claimed(claims, open, buf, offset, lpBuffer as u64),
+            None => open.read(buf, offset),
         },
     };
     unsafe { transfer(hFile, lpOverlapped, lpNumberOfBytesRead, len > 0, read) }
@@ -1522,19 +1599,19 @@ pub unsafe extern "win64" fn ReadFile(
 
 /// `ReadFile` of a claimed file at `offset`, or else at the file position, which then moves past
 /// the bytes served, into `buf` (the title's buffer at `destination`): the watchers plan the read,
-/// then see and may edit its bytes. Returns the count served, or the Win32 error: a disk error as
-/// for any file, `ERROR_READ_FAULT` when a watcher fails the read. Reading at or past the end is
-/// not an error here; the watchers decide what is served.
+/// then see and may edit its bytes. Returns the count served, or the Win32 error. When a watcher
+/// fails the read the file's own bytes are served: the title repeats a failed read for good.
+/// Reading at or past the end is not an error here; the watchers decide what is served.
 fn read_claimed(
     claims: &file_hooks::Claims,
-    mut file: &File,
+    open: &OpenFile,
     buf: &mut [u8],
     offset: Option<u64>,
     destination: u64,
 ) -> Result<usize, u32> {
     let start = match offset {
         Some(offset) => offset,
-        None => win32(file.stream_position())?,
+        None => win32((&open.file).stream_position())?,
     };
     let asked = buf.len();
     let read = file_hooks::Read {
@@ -1553,24 +1630,23 @@ fn read_claimed(
         file_hooks::Plan::Skip => 0,
     };
     let mut filled = 0;
-    {
-        let _reading = pengvin_probe::waiting(pengvin_probe::Wait::Io, 0, 0);
-        while filled < wanted {
-            match file.read_at(&mut buf[filled..wanted], start + filled as u64) {
-                Ok(0) => break,
-                Ok(n) => filled += n,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(e) => return Err(io_error_to_win32(&e)),
-            }
+    while filled < wanted {
+        match open.read(&mut buf[filled..wanted], Some(start + filled as u64))? {
+            0 => break,
+            n => filled += n,
         }
     }
     // The title's buffer may hold old bytes: the watchers see zeros past what the file filled.
     buf[filled..].fill(0);
-    let served = claims
-        .after(&read, buf, filled, &cookies)
-        .ok_or(ERROR_READ_FAULT)?;
+    let served = match claims.after(&read, buf, filled, &cookies) {
+        Some(served) => served,
+        None => {
+            open.whole_again(Some(start), asked, ReadFailure::Mod);
+            open.read(buf, Some(start))?
+        }
+    };
     if offset.is_none() {
-        win32(file.seek(SeekFrom::Start(start + served as u64)))?;
+        win32((&open.file).seek(SeekFrom::Start(start + served as u64)))?;
     }
     Ok(served)
 }
@@ -1595,6 +1671,7 @@ pub unsafe extern "win64" fn WriteFile(
     } else {
         unsafe { std::slice::from_raw_parts(lpBuffer.cast::<u8>(), len) }
     };
+    let _kept = pengvin_linux::mem::far::kept(lpBuffer as usize, len);
     let write = |target: Target<'_>| match target {
         // SAFETY: valid POSIX stdio fd and readable buffer.
         Target::Std(fd) => fd_count(unsafe { libc::write(fd, buf.as_ptr().cast(), buf.len()) }),
@@ -2842,6 +2919,7 @@ pub fn from_std_file(file: File, path: PathBuf) -> HANDLE {
         delete_on_close: AtomicBool::new(false),
         iocp: Mutex::new(None),
         claims: None,
+        read_failed: AtomicBool::new(false),
     };
     register_handle(Arc::new(open), INVALID_HANDLE_VALUE)
 }

@@ -3,7 +3,6 @@ use std::sync::{Arc, OnceLock};
 use crate::frame::{
     CompositionClock, CompositionQuery, CompositionTiming, PresentAttempt, PresentMetrics,
 };
-use crate::pacing::Target;
 use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
 use super::VkError;
@@ -21,6 +20,8 @@ mod warp;
 const FRAMES_IN_FLIGHT: usize = 3;
 const PRESENT_WAIT_NS: u64 = 100_000_000;
 const PACED_ACQUIRE_WAIT_NS: u64 = 1_000_000;
+const WITHHELD_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
+const RENEW_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Live VSync override (`0` = default / follow `display.vsync`, `1` = off / mailbox or immediate, `2` = on / FIFO).
 static LIVE_VSYNC: AtomicU8 = AtomicU8::new(0);
@@ -274,6 +275,8 @@ fn surface_modes(
     })
 }
 
+const COMPOSITOR_HOLDS: u32 = 2;
+
 pub(crate) fn present_mode_for(modes: &[u32], synced: bool) -> u32 {
     if synced {
         VK_PRESENT_MODE_FIFO_KHR
@@ -479,6 +482,7 @@ impl Chain {
     }
 
     fn acquire(&self, ready: VkSemaphore, timeout: u64, index: &mut u32) -> VkResult {
+        let _waiting = super::sent::idle::doing(super::sent::idle::What::Acquire);
         let _presenting = super::shown::presenting();
         unsafe {
             match &self.amd {
@@ -536,6 +540,8 @@ pub struct SwapchainPresenter {
     _pool: CommandPool<'static>,
     frames: Vec<FrameSlot>,
     held: smallvec::SmallVec<[Acquired; 4]>,
+    withheld: bool,
+    renewed: Option<std::time::Instant>,
     composition_clock: OnceLock<Option<CompositionClock>>,
     frame_index: usize,
     hud: crate::hud::Hud,
@@ -624,6 +630,8 @@ impl SwapchainPresenter {
             base_rate: super::framegen::BaseRate::default(),
             dlssg: None,
             held: Default::default(),
+            withheld: false,
+            renewed: None,
         };
         // Made before the first swapchain, which takes its extra images, usage and present settings only from a
         // generator that is there. AMD's frame generation (asked for: it holds a queue) takes the swapchain instead.
@@ -856,7 +864,8 @@ impl SwapchainPresenter {
             self.ctx, chosen_format, caps.supportedUsageFlags, extent,
         );
         let dlssg_extra = self.dlssg.as_ref().map_or(0, super::dlssg::Generator::extra_swapchain_images);
-        let mut image_count = (caps.minImageCount + 1 + dlssg_extra).max(FRAMES_IN_FLIGHT as u32);
+        let held = if self.surface.wayland && !stands && present_mode == VK_PRESENT_MODE_MAILBOX_KHR { COMPOSITOR_HOLDS } else { 0 };
+        let mut image_count = (caps.minImageCount + 1 + held + dlssg_extra).max(FRAMES_IN_FLIGHT as u32);
         if caps.maxImageCount > 0 {
             image_count = image_count.min(caps.maxImageCount);
         }
@@ -891,9 +900,10 @@ impl SwapchainPresenter {
         let gfx_family = self.ctx.graphics_queue().family();
         let (dedicated_present_family, concurrent_families) =
             dedicated_present_sharing(prefer_dedicated, stands, supported_present_family, gfx_family);
+        let latency = (!stands).then(|| super::reflex::create_info(self.ctx, self.surface.handle, present_mode)).flatten();
         let ci = VkSwapchainCreateInfoKHR {
             sType: VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
-            pNext: std::ptr::null(),
+            pNext: latency.as_ref().map_or(std::ptr::null(), |info| std::ptr::from_ref(info).cast()),
             flags: 0,
             surface: self.surface.handle,
             minImageCount: image_count,
@@ -936,6 +946,7 @@ impl SwapchainPresenter {
         } else {
             self.neural_build.retire();
         }
+        super::reflex::swapchain(VK_NULL_HANDLE);
         let _retiring = super::shown::retiring();
         self.needs_recreate = true;
         let (old, composer) = match self.active.take() {
@@ -946,6 +957,9 @@ impl SwapchainPresenter {
             None => (None, next_composer.expect("first swapchain")),
         };
         let chain = Chain::replace(self.ctx, old, ci, timing_surface.is_ok(), stands.then_some(pace_amd), format_changed)?;
+        if latency.is_some() {
+            super::reflex::swapchain(chain.raw);
+        }
         let dedicated = dedicated_present_family.is_some() && chain.amd.is_none();
         let concurrent_with_compute = chain.amd.is_none()
             && concurrent_families.is_some_and(|f| f.contains(&self.ctx.compute_queue().family()));
@@ -1176,6 +1190,8 @@ impl SwapchainPresenter {
     }
 
     fn acquire_image(&mut self, semaphore: VkSemaphore) -> Option<VkResult> {
+        let asked = std::time::Instant::now();
+        let patience = if self.withheld { std::time::Duration::from_nanos(PRESENT_WAIT_NS) } else { WITHHELD_AFTER };
         let deadline = (self.dlssg.is_some() && !self.held.is_empty())
             .then(|| std::time::Instant::now() + std::time::Duration::from_nanos(PRESENT_WAIT_NS));
         let mut attempt = 0u32;
@@ -1205,8 +1221,11 @@ impl SwapchainPresenter {
                 if timeout == 0 && res == VK_NOT_READY {
                     zero_not_ready_at = pacing.map(|(seen, _)| seen);
                 }
-                let keep_trying = self.held.is_empty()
-                    || deadline.is_some_and(|d| std::time::Instant::now() < d);
+                let keep_trying = if self.held.is_empty() {
+                    asked.elapsed() < patience
+                } else {
+                    deadline.is_some_and(|d| std::time::Instant::now() < d)
+                };
                 if keep_trying {
                     if let (Some(dlssg), Some((seen, true))) = (&self.dlssg, pacing) {
                         dlssg.wait_for_present(seen, std::time::Duration::from_millis(1));
@@ -1216,9 +1235,22 @@ impl SwapchainPresenter {
                     attempt = attempt.saturating_add(1);
                     continue;
                 }
+                if self.held.is_empty() {
+                    if !std::mem::replace(&mut self.withheld, true) {
+                        tracing::warn!("the compositor gives no image back: the title goes on, and its frames are not shown");
+                    }
+                    if self.renewed.is_none_or(|at| at.elapsed() >= RENEW_EVERY) {
+                        self.renewed = Some(std::time::Instant::now());
+                        self.needs_recreate = true;
+                    }
+                    return None;
+                }
                 return (!pengvin_win32::psm::ending()).then_some(res);
             }
             if present_accepted(res) {
+                if std::mem::take(&mut self.withheld) {
+                    tracing::info!("the title's frames are shown again");
+                }
                 if let (Some(seen_at_zero), Some(dlssg)) = (zero_not_ready_at, &self.dlssg)
                     && timeout > 0
                     && dlssg.pacing_snapshot().0 == seen_at_zero
@@ -1844,11 +1876,14 @@ impl SwapchainPresenter {
             crate::light::query(crate::light::Stage::Composition, Arc::clone(query));
         }
 
-        let present_id = self.present_ids.is_ok().then(super::shown::next_id);
+        let present_id = self.present_ids.is_ok().then(|| super::reflex::present_id(title_frame));
         let timing_asked = present_id.is_some() && self.present_timing.is_ok() && super::shown::may_time(swapchain);
-        let aimed = plan.map(|p| p.target).filter(|t| self.present_at && t.not_before != 0 && shown_in_order(self.present_mode));
+        // Given no time, Mesa's Wayland swapchain asks for half a millisecond before the next refresh. A compositor that
+        // picks its picture earlier misses that refresh each time, and vsync halves the rate: ask for the frame at once.
+        let not_before = (self.present_at && shown_in_order(self.present_mode))
+            .then(|| plan.map(|p| p.target.not_before).filter(|&t| t != 0).unwrap_or_else(crate::frame::monotonic_ns));
         let domain = self.present_timing.unwrap_or_default();
-        let timing = present_timing(aimed, domain, |t| {
+        let timing = present_timing(not_before, domain, |t| {
             super::shown::to_domain(self.ctx, swapchain, self.present_timing.ok()?, t)
         });
         let timings = VkPresentTimingsInfoEXT {
@@ -1934,7 +1969,7 @@ impl SwapchainPresenter {
                 crate::light::rendered(self.extent.width, self.extent.height, hdr10);
             }
         }
-        super::anti_lag::present_done();
+        super::anti_lag::present_done(title_frame);
         let timed = match (present_id, &guard) {
             (Some(id), Some(guard)) if timing_asked => super::shown::time_asked(guard, swapchain, id, pres_res),
             _ => false,
@@ -2032,12 +2067,12 @@ fn timing_from_surface(res: i32, supported: bool, stages: u32) -> Result<(), &'s
 /// hands a present's timing to it) and Mesa's Wayland swapchain take just under half a refresh off a time with it,
 /// gamescope half of the window's cycle, which its frame limiter lengthens; with it, frames went out a refresh before
 /// their target.
-pub(super) fn present_timing(aimed: Option<Target>, domain: u64, to_domain: impl FnOnce(u64) -> Option<u64>) -> VkPresentTimingInfoEXT {
+pub(super) fn present_timing(not_before: Option<u64>, domain: u64, to_domain: impl FnOnce(u64) -> Option<u64>) -> VkPresentTimingInfoEXT {
     VkPresentTimingInfoEXT {
         sType: VK_STRUCTURE_TYPE_PRESENT_TIMING_INFO_EXT,
         pNext: std::ptr::null(),
         flags: 0,
-        targetTime: aimed.and_then(|t| to_domain(t.not_before)).unwrap_or(0),
+        targetTime: not_before.and_then(to_domain).unwrap_or(0),
         timeDomainId: domain,
         presentStageQueries: VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_OUT_BIT_EXT,
         targetTimeDomainPresentStage: VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_OUT_BIT_EXT,
@@ -2067,6 +2102,7 @@ impl Drop for SwapchainPresenter {
         {
             let _ = pq.wait_idle(self.ctx);
         }
+        super::reflex::swapchain(VK_NULL_HANDLE);
         let _retiring = super::shown::retiring();
         drop(self.active.take());
         self.hud.destroy();

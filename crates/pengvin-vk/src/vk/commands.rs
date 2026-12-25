@@ -321,7 +321,14 @@ impl VkQueueHandle {
             signals.push(VkSemaphoreSubmitInfo::point(semaphore, value));
             raw[index] = Submission { signals: &signals, ..last }.raw();
         }
-        unsafe { (ctx.dev.queue_submit2)(**queue, raw.len() as u32, raw.as_ptr(), fence) }
+        super::sent::note(**queue, submits);
+        let frame = super::reflex::submission();
+        if let Some(frame) = &frame {
+            raw.iter_mut().for_each(|submit| submit.pNext = std::ptr::from_ref(frame).cast());
+        }
+        super::sent::submit(|| ctx.queue_by_handle(**queue), submits, signal, "submit", || {
+            super::stalls::timed(super::stalls::Call::Submit, || unsafe { (ctx.dev.queue_submit2)(**queue, raw.len() as u32, raw.as_ptr(), fence) })
+        })
     }
 
     pub(super) fn submit_copy(
@@ -338,7 +345,9 @@ impl VkQueueHandle {
             signals: &[VkSemaphoreSubmitInfo::point(done.0, done.1)],
         };
         let queue = self.lock();
-        let sent = unsafe { send(*queue, 1, &batch.raw(), VK_NULL_HANDLE) };
+        let sent = super::sent::submit(|| Some(self), &[batch], None, "copy", || unsafe {
+            send(*queue, 1, &batch.raw(), VK_NULL_HANDLE)
+        });
         if sent != VK_SUCCESS {
             return Err(sent);
         }
@@ -452,11 +461,18 @@ impl VkContext {
         let info = VkCommandBufferBeginInfo {
             sType: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
             pNext: null(),
-            flags,
+            flags: usage(flags),
             pInheritanceInfo: null(),
         };
         VkError::check("vkBeginCommandBuffer", unsafe { (self.dev.begin_command_buffer)(cmd, &info) })
     }
+}
+
+pengvin_core::switch!(PLAIN_COMMANDS = "dev.gpu.plain_commands", Nvidia, Live,
+    "Our own command buffers begin as ones that may be sent again, which the driver leaves out of the analysis one of its threads spins on.");
+
+pub(crate) fn usage(flags: VkFlags) -> VkFlags {
+    if PLAIN_COMMANDS.on() { flags | VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT } else { flags }
 }
 
 struct Recording<'a> {

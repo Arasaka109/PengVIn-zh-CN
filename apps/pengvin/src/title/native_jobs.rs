@@ -17,6 +17,7 @@ mod instance_indices;
 mod light_volumes;
 mod lone;
 mod peek;
+mod pose_locks;
 pub(super) mod prepare;
 mod ready;
 mod scene;
@@ -69,6 +70,7 @@ pub(super) unsafe fn install(
         }
         unsafe { idle_locks::install(base) }?;
         unsafe { waiters::install(base) }?;
+        pose_locks::install()?;
         draws::install()?;
         texture_table::install()?;
         instance_indices::install();

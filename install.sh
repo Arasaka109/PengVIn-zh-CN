@@ -3,8 +3,8 @@ set -euo pipefail
 
 rid=z2K8fticzSEZb5PF9YDFk2GHY3V3b
 delegate=z6MkkqggdCL9gzKmDcrEYVjT4NW5TbB8E6jmkrnW34sj9oih
-stable_base=2aba0df3a036603e61fdfbdd8408781f5c2bd4c9
-unstable_base=772690b089b8a168ff2a3c9e80ecfc8ea78d8c81
+stable_base=d3d6687c86508514d4ecc9861c2f8fd6825ef52e
+unstable_base=65fb330fe35c8262f0f697140990d9654611d27b
 box=pengvin
 box_image=docker.io/library/archlinux:latest
 box_mark=/etc/pengvin-installer-box
@@ -436,8 +436,19 @@ install_release() {
   stop "The new version did not start." 40
 }
 
+fetch_crates() {
+  local command=(cargo fetch --locked --target x86_64-unknown-linux-gnu)
+  (cd "$build" && "${command[@]}" --offline) >/dev/null 2>&1 && return
+  step "Downloading what the build needs"
+  (cd "$build" && "${command[@]}") >&2 && return
+  step "Downloading again, one file at a time"
+  (cd "$build" && CARGO_HTTP_MULTIPLEXING=false CARGO_NET_RETRY=10 CARGO_HTTP_TIMEOUT=60 "${command[@]}") >&2 ||
+    stop "Could not download what the build needs. Check your connection and try again." 20
+}
+
 build_release() {
   progress build
+  fetch_crates
   step "Building PengVIn"
   local jobs=() count
   if [[ $installer == true && -z ${CARGO_BUILD_JOBS:-} ]]; then
@@ -606,7 +617,7 @@ main() {
   if [[ $mode == --check ]]; then
     echo "$release"
     if [[ $history == true ]]; then
-      git -C "$store" log -z --first-parent --no-show-signature --format='%H%x09%cs%x09%s%x09%b' "$release" -- ||
+      git -C "$store" log -z --first-parent --no-show-signature --format='%H%x09%cs%x09%s%x09%B' "$release" -- ||
         stop "Cannot read the $branch history." 30
     fi
     return

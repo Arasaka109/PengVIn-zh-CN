@@ -2,7 +2,7 @@ use super::draft::ids::*;
 use super::{Cam, Fsr4Model, SENSITIVITY_KEYS, draft, shared};
 use crate::pengvin_menu::gpu_caps;
 use crate::settings::{
-    AntiAliasing, AspectRatio, Display, FrameGeneration, HudScale, RayTracing, Settings, SmallObjects, TextureDetail,
+    AntiAliasing, AspectRatio, Display, FogSmoothing, FrameGeneration, HudScale, RayTracing, Settings, SmallObjects, TextureDetail,
 };
 use pengvin_core::config::shown;
 use pengvin_core::hud::{Corner, Level};
@@ -50,6 +50,10 @@ bindings! { s;
         draft::set_vsync_enabled, s.display.vsync;
     SID_COLOUR_FILTER, shared::COLOUR_FILTER, super::colour_filter() =>
         draft::set_colour_filter, s.display.colour_filter;
+    SID_WATER_FILTER, shared::WATER_FILTER, super::water_filter() =>
+        draft::set_water_filter, s.display.water_filter;
+    SID_FOG_SMOOTHING, shared::FOG_SMOOTHING, FogSmoothing::running() =>
+        draft::set_fog_smoothing, s.display.fog_smoothing as i32;
     SID_GAMMA, shared::GAMMA, super::gamma() as u32 =>
         draft::set_gamma, required(s.display.gamma)?.title() as f32;
     SID_FOV_THIRD_FOOT, shared::FOV[0], live_fov(Cam::ThirdFoot) =>
@@ -82,6 +86,8 @@ bindings! { s;
         draft::set_neural_rendering, s.display.neural_rendering;
     SID_NEURAL_MODEL, shared::NEURAL_MODEL, crate::settings::NeuralModel::at(super::neural_model()) =>
         draft::set_neural_model, s.display.neural_model as i32;
+    SID_NEURAL_LAYERS, shared::NEURAL_LAYERS, crate::settings::NeuralLayers::at(super::neural_layers()) =>
+        draft::set_neural_layers, s.display.neural_layers as i32;
     SID_NEURAL_STYLE, shared::NEURAL_STYLE, crate::settings::NeuralStyle::at(super::neural_style()) =>
         draft::set_neural_style, s.display.neural_style as i32;
     SID_NEURAL_INTENSITY, shared::NEURAL_INTENSITY, super::neural_intensity() =>
@@ -127,7 +133,7 @@ bindings! { s;
     SID_FRAME_CATCH_UP, shared::FRAME_CATCH_UP, super::frame_catch_up() =>
         draft::set_frame_catch_up, s.display.frame_catch_up;
     SID_FRAME_START, shared::FRAME_START, shared::frame_start_of(super::frame_start()) =>
-        draft::set_frame_start, s.display.frame_start as i32;
+        draft::set_frame_start, shared::frame_start_row(s.display.frame_start);
     SID_TAA, shared::ANTI_ALIASING, AntiAliasing::ALL[super::taa_mode() as usize] =>
         draft::set_taa_mode, required(s.display.anti_aliasing)? as i32;
     SID_MBLUR, shared::MOTION_BLUR, super::motion_blur() =>
@@ -160,6 +166,8 @@ bindings! { s;
         draft::set_trigger_strength, step(s.input.trigger_strength.get(), TriggerStrength::STEPS[2])?;
     SID_RUMBLE_STRENGTH, shared::RUMBLE_STRENGTH, super::rumble_strength() =>
         draft::set_rumble_strength, step(s.input.rumble_strength.get(), RumbleStrength::STEPS[2])?;
+    SID_STEAM_HAPTICS, shared::STEAM_HAPTICS, super::steam_haptics() =>
+        draft::set_steam_haptics, s.input.steam_haptics;
     SID_HAPTICS_STRENGTH, shared::HAPTICS_STRENGTH, super::haptics_strength() =>
         draft::set_haptics_strength, step(s.input.haptics_strength.get(), HapticsStrength::STEPS[2])?;
     SID_MOUSE_SENSITIVITY, SENSITIVITY_KEYS[0], super::mouse_sensitivity() =>
@@ -294,9 +302,9 @@ fn validate(sid: u32, settings: &Settings) -> Result<(), String> {
             }
         }
         SID_FRAME_START
-            if display.frame_start as i32 > super::frame_start_last() =>
+            if shared::frame_start_row(display.frame_start) > super::frame_start_last() =>
         {
-            return Err("AMD Anti-Lag 2 is unavailable.".into());
+            return Err(format!("{} is unavailable.", display.frame_start.label()));
         }
         SID_TAA if backend != Off => {
             return Err("Turn off upscaling to change anti-aliasing.".into());

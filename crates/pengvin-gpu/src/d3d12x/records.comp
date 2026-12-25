@@ -70,10 +70,6 @@ void main() {
         uint n = min(capacity, left);
         uint64_t at = draw.destination + uint64_t(i * windows + w) * STREAM_RECORD;
         stream(at, n, draw.most >> 16, 0);
-        if (draw.gridRows != 0u) {
-            uint64_t indexDraw = at + uint64_t(draw.maxDraws * windows) * STREAM_RECORD;
-            indexedStream(indexDraw, n, draw.most >> 16, 0u, 0u, draw.gridRows);
-        }
         left -= n;
     }
 #else

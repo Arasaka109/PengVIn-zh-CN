@@ -19,6 +19,7 @@ pub mod apex;
 pub mod capture;
 mod cut;
 mod edge_guard;
+mod nvml;
 mod rain;
 pub mod replay;
 pub mod xefg;
@@ -36,6 +37,7 @@ use super::VkError;
 use super::context::VkContext;
 use super::ffi::*;
 use super::framegen::paused;
+use super::trail::Pen;
 
 macro_rules! once {
     ($level:ident, $($arg:tt)*) => {{
@@ -48,6 +50,11 @@ macro_rules! once {
 fn lock<T>(mutex: &Mutex<T>) -> pengvin_probe::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
+
+pengvin_core::switch!(
+    STAND_IN = "dev.gpu.frame_generation_stand_in", NvidiaAndNvk, Launch,
+    "NVIDIA's frame generation learns of the card from PengVIn's NVML also while DLSS holds NVIDIA's own, which offers 3x and up and Lite only to RTX 50."
+);
 
 /// What `display.frame_generation` asks of NVIDIA's DLSS-G, and the provider serving at present.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -727,6 +734,9 @@ fn load(ctx: &'static VkContext, folder: &Path) -> Result<Library, String> {
     unsafe { set_uuid(uuid.as_ptr()) };
     let path = library_in(folder).ok_or_else(|| format!("no {LIBRARY_NAME} in {}", folder.display()))?;
     let lib = open(&path)?;
+    if ctx.properties.vendor_id == pengvin_core::gpu::NVIDIA && STAND_IN.on() {
+        nvml::answer(lib, &nvml_path)?;
+    }
     // SAFETY: the library's exports, by their C signatures (`nvsdk_ngx_vk.h`).
     let (init, populate, mut library) = unsafe {
         (
@@ -746,6 +756,10 @@ fn load(ctx: &'static VkContext, folder: &Path) -> Result<Library, String> {
     // `wchar_t` is 32 bits on Linux.
     let wide: Vec<u32> = data.to_string_lossy().chars().map(u32::from).chain(Some(0)).collect();
     let mut init_params = Params::new();
+    let mut lookup = (ctx.lib.get_instance_proc_addr, ctx.inst.get_device_proc_addr);
+    if ctx.driver_id == VK_DRIVER_ID_MESA_NVK && !crate::settings::settings().dlssg.as_ref().is_some_and(|asked| asked.use_nvxrt) {
+        lookup = super::cuda::through_nvk(lookup, ctx.device, &ctx.device_name)?;
+    }
     // SAFETY: NGX's init on PengVIn's instance and device, which outlive it; the loader's proc-address functions.
     let r = unsafe {
         init(
@@ -754,8 +768,8 @@ fn load(ctx: &'static VkContext, folder: &Path) -> Result<Library, String> {
             ctx.instance,
             ctx.physical_device,
             ctx.device,
-            ctx.lib.get_instance_proc_addr as *const c_void,
-            ctx.inst.get_device_proc_addr as *const c_void,
+            lookup.0 as *const c_void,
+            lookup.1 as *const c_void,
             NGX_VERSION_API,
             init_params.as_ptr(),
         )
@@ -1507,8 +1521,12 @@ struct Stats {
     /// many records were still unread.
     asked: u64,
     unasked: u64,
-    /// Presents whose timing record was asked for and not read yet: id, when the present began, generated.
-    inflight: std::collections::VecDeque<(u64, Instant, bool)>,
+    /// Presents whose timing record was asked for and not read yet: id, when the present began, generated, and
+    /// whether the present just before it was timed too.
+    inflight: std::collections::VecDeque<(u64, Instant, bool, bool)>,
+    /// The next timed present does not follow another: there was a flush, where pacing may have paused, or a present
+    /// without a timing record.
+    apart: bool,
     /// Read records: not shown, by kind; and for those shown, the time from the present call to the first pixel.
     not_shown: [u64; 2],
     to_screen: [Gaps; 2],
@@ -1831,6 +1849,8 @@ impl Pacer {
     fn flush(&self) -> bool {
         let mut state = lock(&self.state);
         self.present_all_now(&mut state, 0);
+        state.stats.last = None;
+        state.stats.apart = true;
         self.stale.swap(false, Ordering::AcqRel)
     }
 
@@ -1996,6 +2016,7 @@ impl Pacer {
             state.stats.since = Some(start);
             state.stats.last = s.last;
             state.stats.last_out = s.last_out;
+            state.stats.apart = s.apart;
             state.stats.inflight = std::mem::take(&mut s.inflight);
             let ms = |g: &Gaps| format!("{:.2} [{:.2}, {:.2}] n={}", g.mean_ms(), g.min.unwrap_or_default().as_secs_f64() * 1e3,
                 g.max.as_secs_f64() * 1e3, g.count);
@@ -2035,15 +2056,20 @@ impl Pacer {
     /// Matches the timing records read back since the last present with the presents that asked for them.
     fn settle_outcomes(stats: &mut Stats, refresh: Option<Duration>) {
         for (id, outcome) in super::shown::outcomes() {
-            while stats.inflight.front().is_some_and(|&(asked, _, _)| asked < id) {
+            while stats.inflight.front().is_some_and(|&(asked, ..)| asked < id) {
                 stats.inflight.pop_front();
+                stats.last_out = None;
             }
-            let Some((_, start, generated)) = stats.inflight.pop_front().filter(|&(asked, _, _)| asked == id) else {
+            let Some((_, start, generated, follows)) = stats.inflight.pop_front().filter(|&(asked, ..)| asked == id) else {
+                stats.last_out = None;
                 continue;
             };
+            if !follows {
+                stats.last_out = None;
+            }
             match outcome {
                 None => stats.not_shown[usize::from(generated)] += 1,
-                Some(None) => {}
+                Some(None) => stats.last_out = None,
                 Some(Some(out)) => {
                     stats.to_screen[usize::from(generated)].add(out.saturating_duration_since(start), None);
                     if let Some(last) = stats.last_out.replace(out) {
@@ -2120,16 +2146,20 @@ impl Pacer {
         let waited = locked.saturating_duration_since(start);
         state.stats.locks[usize::from(p.generated)].add(waited, None);
         state.stats.call[usize::from(p.generated)].add(called, None);
+        let mut recorded = false;
         if asked {
             let id = super::shown::next_id();
-            if super::shown::time_asked(&guard, p.swapchain, id, r) {
+            recorded = super::shown::time_asked(&guard, p.swapchain, id, r);
+            if recorded {
+                let follows = !state.stats.apart;
                 let inflight = &mut state.stats.inflight;
                 if inflight.len() >= 512 {
                     inflight.pop_front();
                 }
-                inflight.push_back((id, start, p.generated));
+                inflight.push_back((id, start, p.generated, follows));
             }
         }
+        state.stats.apart = !recorded;
         // The refresh is read until known on this swapchain, then now and then in case it changes.
         state.unread += 1;
         if p.domain.is_some() && (state.refresh(p.swapchain).is_none() || state.unread >= 256) {
@@ -2393,7 +2423,9 @@ impl Generator {
             }
         };
         let async_fsr = (matches!(mode, Mode::Fsr | Mode::Xefg | Mode::Full | Mode::Lite)
-            && prefer_dedicated(mode, crate::settings::settings().fsr_graphics_present))
+            && prefer_dedicated(mode, crate::settings::settings().fsr_graphics_present)
+            // Shared mode has one compute queue, and this runs only beside presents with a queue of their own.
+            && (!crate::um::shared() && !super::host::COMPUTE_QUEUE.on() || ctx.framegen_present_queue().is_some()))
             .then(|| AsyncFsr::new(ctx, slots))
             .flatten();
         Some(Self {
@@ -2784,12 +2816,17 @@ impl Generator {
         let begin_info = VkCommandBufferBeginInfo {
             sType: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
             pNext: std::ptr::null(),
-            flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+            flags: super::commands::usage(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT),
             pInheritanceInfo: std::ptr::null(),
         };
         VkError::check("vkBeginCommandBuffer(async_fsr)", unsafe {
             (ctx.dev.begin_command_buffer)(cmd, &begin_info)
         })?;
+        let mut pen = Pen::generator();
+        let settle = || {
+            pen.rest(cmd);
+            barrier(ctx, cmd, &[]);
+        };
         let sources: Vec<&OwnImage> = self.outputs.iter().take(generated.len().max(1)).collect();
         let layers = VkImageSubresourceLayers::single(VK_IMAGE_ASPECT_COLOR_BIT, 0, 0);
         let region = VkImageCopy2::whole(layers, layers, [size[0], size[1], 1]);
@@ -2804,6 +2841,7 @@ impl Generator {
                 (Some(_), false) if g.pq => async_fsr.combine_hdr.raw,
                 (Some(_), false) => async_fsr.combine_sdr.raw,
             };
+            pen.own(cmd, *b"HUDC", 0);
             let gx = size[0].div_ceil(16);
             let gy = size[1].div_ceil(16);
             let frame_info = VkDescriptorImageInfo {
@@ -2856,6 +2894,7 @@ impl Generator {
             .collect();
         barrier(ctx, cmd, &to_dst);
         let copy = |from: VkImage, to: VkImage, layout| {
+            pen.own(cmd, *b"COPY", 0);
             // SAFETY: matching formats and extents, images in GENERAL / `layout`.
             unsafe { ctx.copy_image(cmd, (from, VK_IMAGE_LAYOUT_GENERAL), (to, layout), &[region]) };
         };
@@ -2870,6 +2909,7 @@ impl Generator {
                     back: back_image,
                     outputs: &images,
                 };
+                pen.own(cmd, *b"FSRG", 0);
                 let made = match engine.generate(cmd, &frame) {
                     Ok(()) => generated.len(),
                     Err(why) => {
@@ -2877,7 +2917,7 @@ impl Generator {
                         0
                     }
                 };
-                barrier(ctx, cmd, &[]);
+                settle();
                 // Only a successfully generated SDR midpoint, before HUD composition and copy to swapchain.
                 if let Some(guard) = &mut self.edge_guard
                     && made == 1
@@ -2886,13 +2926,14 @@ impl Generator {
                     && let Some(&out) = sources.first()
                     && let Some(params) = edge_guard::Params::new(size, &g.inputs, &g.values)
                 {
+                    pen.own(cmd, *b"EDGE", 0);
                     guard.record_frame(cmd, out, back, &g.inputs, params, g.title_frame);
-                    barrier(ctx, cmd, &[]);
+                    settle();
                 }
                 for (k, source) in sources.iter().take(made).enumerate() {
                     combine_hud(source, ui(k));
                 }
-                barrier(ctx, cmd, &[]);
+                settle();
                 for (source, &target) in sources.iter().zip(generated).take(made) {
                     copy(source.image, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
                 }
@@ -2902,14 +2943,14 @@ impl Generator {
                 // One output image serves every generated frame in turn.
                 let out = sources[0];
                 let mut made = 0;
-                if let Err(why) = xe.generate(cmd, &g, back, out, generated.len(), || {
-                    barrier(ctx, cmd, &[]);
+                if let Err(why) = xe.generate(cmd, &g, back, out, generated.len(), &pen, || {
+                    settle();
                     if let Some(view) = ui(made) {
                         combine_hud(out, Some(view));
-                        barrier(ctx, cmd, &[]);
+                        settle();
                     }
                     copy(out.image, generated[made], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-                    barrier(ctx, cmd, &[]);
+                    settle();
                     made += 1;
                 }) {
                     xefg::failed(&why);
@@ -2918,16 +2959,20 @@ impl Generator {
             }
             Backend::Ngx(feature) => {
                 let out = sources[0];
+                pen.own(cmd, *b"DLSG", 1);
                 Self::evaluate(feature, cmd, &g, back, out, generated, |k, target, made| {
-                    barrier(ctx, cmd, &[]);
+                    settle();
                     if !made {
                         copy(back_image, out.image, VK_IMAGE_LAYOUT_GENERAL);
-                        barrier(ctx, cmd, &[]);
+                        settle();
                     }
                     combine_hud(out, ui(k));
-                    barrier(ctx, cmd, &[]);
+                    settle();
                     copy(out.image, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-                    barrier(ctx, cmd, &[]);
+                    settle();
+                    if k + 1 < generated.len() {
+                        pen.own(cmd, *b"DLSG", k as u32 + 2);
+                    }
                 })
             }
         };
@@ -2935,11 +2980,11 @@ impl Generator {
         if made < generated.len() && !matches!(backend, Backend::Ngx(_)) {
             // Substitute frames still carry the HUD when generation fails so the HUD does not flicker out.
             if let (Some(view), Some(&scratch)) = (ui(made), sources.first()) {
-                barrier(ctx, cmd, &[]);
+                settle();
                 copy(back_image, scratch.image, VK_IMAGE_LAYOUT_GENERAL);
-                barrier(ctx, cmd, &[]);
+                settle();
                 combine_hud(scratch, Some(view));
-                barrier(ctx, cmd, &[]);
+                settle();
                 fallback = scratch.image;
             }
             for &target in &generated[made..] {
@@ -2950,6 +2995,7 @@ impl Generator {
             .iter()
             .map(|&img| image_barrier(img, COLOUR, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR))
             .collect();
+        pen.rest(cmd);
         barrier(ctx, cmd, &to_present);
         if let Err(err) = VkError::check("vkEndCommandBuffer(async_fsr)", unsafe {
             (ctx.dev.end_command_buffer)(cmd)
@@ -2983,6 +3029,7 @@ impl Generator {
             }
             return Err(err);
         }
+        pen.close(v_done);
         async_fsr.last_done = v_done;
         if let Backend::Xe(xe) = backend {
             xe.remember(slot, &g, back);
@@ -3027,7 +3074,9 @@ impl Generator {
             cap.record(cmd, slot, back, &g, generated.len(), compose.is_some());
         }
 
+        let mut pen = Pen::generator();
         let emit_from = |k: usize, image: VkImage, source: &OwnImage| {
+            pen.rest(cmd);
             barrier(ctx, cmd, &[]);
             if let Some(cap) = &self.capture {
                 cap.intermediate(slot, cmd, k, source.image);
@@ -3040,10 +3089,13 @@ impl Generator {
                 } else {
                     (generated.len() - k) as f32 / (generated.len() + 1) as f32
                 };
+                pen.own(cmd, *b"HUDC", 0);
                 compose(k, source.view, remaining);
             } else {
+                pen.own(cmd, *b"COPY", 0);
                 blit(ctx, cmd, (source.image, VK_IMAGE_LAYOUT_GENERAL), (image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL), size);
             }
+            pen.rest(cmd);
             barrier(ctx, cmd, &[]);
         };
         let emit = |k: usize, image: VkImage, made: bool| emit_from(k, image, if made { out } else { &*back });
@@ -3058,6 +3110,7 @@ impl Generator {
                     back: back.image,
                     outputs: &images,
                 };
+                pen.own(cmd, *b"FSRG", 0);
                 let made = match engine.generate(cmd, &frame) {
                     Ok(()) => generated.len(),
                     Err(why) => {
@@ -3073,7 +3126,9 @@ impl Generator {
                     && generated.len() == 1
                     && let Some(params) = edge_guard::Params::new(size, &g.inputs, &g.values)
                 {
+                    pen.rest(cmd);
                     barrier(ctx, cmd, &[]);
+                    pen.own(cmd, *b"EDGE", 0);
                     guard.record_frame(cmd, out, back, &g.inputs, params, g.title_frame);
                 }
                 for (k, &image) in generated.iter().enumerate() {
@@ -3083,7 +3138,7 @@ impl Generator {
             }
             Some(Backend::Xe(xe)) => {
                 let mut made = 0;
-                if !generated.is_empty() && let Err(why) = xe.generate(cmd, &g, back, out, generated.len(), || {
+                if !generated.is_empty() && let Err(why) = xe.generate(cmd, &g, back, out, generated.len(), &pen, || {
                     emit(made, generated[made], true);
                     made += 1;
                 }) {
@@ -3095,10 +3150,14 @@ impl Generator {
                 }
                 made
             }
-            Some(Backend::Ngx(feature)) => Self::evaluate(feature, cmd, &g, back, out, generated, emit),
+            Some(Backend::Ngx(feature)) => {
+                pen.own(cmd, *b"DLSG", 0);
+                Self::evaluate(feature, cmd, &g, back, out, generated, emit)
+            }
             None => return 0,
         };
         if let Some(compose) = compose {
+            pen.own(cmd, *b"HUDC", 0);
             compose(generated.len(), back.view, 0.0);
         } else {
             let real = real.expect("the unsplit scene comes from the swapchain");
@@ -3108,6 +3167,8 @@ impl Generator {
             }
             barrier(ctx, cmd, &last);
         }
+        pen.rest(cmd);
+        pen.close(g.title_frame);
         if let Some(Backend::Xe(xe)) = &mut self.backend {
             xe.remember(slot, &g, back);
         }

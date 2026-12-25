@@ -64,7 +64,7 @@ pub(super) fn during_tick(run: impl FnOnce()) {
 }
 
 /// Runs `run` as on the script thread, also when already there (a watched native's callback).
-pub(super) fn as_script_thread<R>(run: impl FnOnce() -> R) -> R {
+pub(crate) fn as_script_thread<R>(run: impl FnOnce() -> R) -> R {
     struct Scope(bool);
     impl Drop for Scope {
         fn drop(&mut self) {
@@ -364,6 +364,13 @@ unsafe fn call_in(
     let address = *registry?.handlers.get(&hash)?;
     // SAFETY: checked script thread, arg bound, and verified handler address; guarded against faults.
     unsafe { script_hook::mod_call_16_guarded(hash, address, args) }.ok()
+}
+
+/// Calls the native `hash` for PengVIn itself; none off the script thread, for one that is not there
+/// or when it faults.
+pub(crate) fn call(hash: u64, args: &[u64]) -> Option<[u64; MAX_NATIVE_RESULTS]> {
+    // SAFETY: forwarded against the published global registry.
+    unsafe { call_in(REGISTRY.get(), hash, args) }
 }
 
 unsafe fn invoke_in(

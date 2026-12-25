@@ -2,9 +2,17 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_ray_query : require
+#extension GL_EXT_ray_flags_primitive_culling : require
 #extension GL_EXT_spirv_intrinsics : require
 #extension GL_KHR_shader_subgroup_basic : require
-#ifdef PROBE_TRACE_RAW
+// Emit SPV_KHR_ray_traversal_primitive_culling + RayTraversalPrimitiveCullingKHR (4478):
+// glslang folds gl_RayFlagsSkipAABBEXT to a plain uint constant without declaring the capability.
+spirv_instruction(
+    extensions = ["SPV_KHR_ray_traversal_primitive_culling"],
+    capabilities = [4478],
+    id = 83
+) uint rayFlagSkipAABBs(uint flag);
+#define RAY_FLAG_SKIP_AABBS rayFlagSkipAABBs(gl_RayFlagsSkipAABBEXT)
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer DescMem {
     uvec4 q[];
 };
@@ -60,15 +68,6 @@ uint bufSizeBytes(uvec4 d) {
 uint loadWordSafe(uint64_t addr) {
     return va_in_arena(addr, 4ul) ? ReadWords(addr).w[0] : 0u;
 }
-#else
-#include "indexed_buffers.glsl"
-
-const uint PROBE_RAW_BUF = 0u;
-
-uint64_t arena_base() {
-    return globals.arena;
-}
-#endif
 
 layout(push_constant, std430) uniform Root {
     uint sgpr[64];

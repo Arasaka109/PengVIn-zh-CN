@@ -9,7 +9,7 @@ use crate::futex;
 mod handoff;
 pub use handoff::{
     changed, drives, enable_driver_handoffs, enable_worker_handoffs, on_driver_stall, set_handoff_windows, skip_handoff,
-    watch, worker_window,
+    watch, watch_driver_stalls, worker_window,
 };
 mod standing;
 pub use standing::{pass_wakes_before_suspend, standing};
@@ -80,12 +80,24 @@ pub trait Waitable: Sync {
 }
 
 #[derive(Debug, Default)]
-struct Notification(AtomicU32);
+struct Notification {
+    seq: AtomicU32,
+    sleepers: AtomicU32,
+}
 
 impl Notification {
+    const fn new() -> Self {
+        Self {
+            seq: AtomicU32::new(0),
+            sleepers: AtomicU32::new(0),
+        }
+    }
+
     fn publish(&self, n: u32) {
-        self.0.fetch_add(1, Ordering::Release);
-        futex::wake(&self.0, n);
+        self.seq.fetch_add(1, Ordering::SeqCst);
+        if self.sleepers.load(Ordering::SeqCst) != 0 {
+            futex::wake(&self.seq, n);
+        }
     }
 }
 
@@ -194,7 +206,7 @@ pub struct Semaphore {
 impl Semaphore {
     pub const fn new(count: u32, max: u32) -> Self {
         Self {
-            changed: Notification(AtomicU32::new(0)),
+            changed: Notification::new(),
             count: AtomicU32::new(count),
             max,
             by: pengvin_probe::By::new(),
@@ -227,8 +239,12 @@ impl Semaphore {
 }
 
 impl Waitable for Semaphore {
+    fn sleepers(&self) -> Option<&AtomicU32> {
+        Some(&self.changed.sleepers)
+    }
+
     fn word(&self) -> &AtomicU32 {
-        &self.changed.0
+        &self.changed.seq
     }
 
     fn kind(&self) -> Kind {
@@ -331,8 +347,12 @@ impl Mutex {
 }
 
 impl Waitable for Mutex {
+    fn sleepers(&self) -> Option<&AtomicU32> {
+        Some(&self.changed.sleepers)
+    }
+
     fn word(&self) -> &AtomicU32 {
-        &self.changed.0
+        &self.changed.seq
     }
 
     fn holder(&self) -> u32 {
@@ -561,7 +581,7 @@ fn wait_on<const N: usize>(
             probed.get_or_insert_with(|| waiting(objects, names));
         }
         if sleeping == 1 {
-            let rescue = handoff::stall().filter(|_| role == handoff::Role::Driver);
+            let rescue = handoff::stall().filter(|_| N == 1 && timeout.is_none());
             if let Some(rescue) = rescue {
                 let look = clock::Deadline::Monotonic(clock::monotonic() + handoff::STALL_AFTER);
                 if futex::wait(word(on[0]), seen[on[0]], look) == futex::Woke::TimedOut {

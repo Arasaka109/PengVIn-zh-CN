@@ -298,7 +298,7 @@ fn load(written: &Written, booted: &Settings) -> Result<Vec<Item>, Failure> {
     if pinned("title.console") {
         resolved.settings.title.console = booted.title.console;
         if matches!(resolved.origins.of("graphics.preset"), pengvin_core::config::Source::Default) {
-            resolved.settings.graphics.preset = settings::console_preset(booted.title.console);
+            resolved.settings.graphics.preset = settings::default_preset(booted.title.console, booted.driver.gpu);
         }
     }
     let mut values = resolved.values();

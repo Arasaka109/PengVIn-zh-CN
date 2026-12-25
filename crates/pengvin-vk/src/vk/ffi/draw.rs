@@ -136,6 +136,7 @@ commands! {
     trim_command_pool: unsafe extern "system" fn(VkDevice, VkCommandPool, u32) = c"vkTrimCommandPool" or c"vkTrimCommandPoolKHR" => "Vulkan 1.1 or VK_KHR_maintenance1",
 
     cmd_push_constants: PFN_vkCmdPushConstants = c"vkCmdPushConstants" from cmd_push_constants => "Vulkan 1.0",
+    cmd_push_data: crate::vk::heap::PushDataFn = c"vkCmdPushDataEXT" if descriptor_heap,
     cmd_draw: PFN_vkCmdDraw = c"vkCmdDraw" from cmd_draw => "Vulkan 1.0",
     cmd_dispatch: PFN_vkCmdDispatch = c"vkCmdDispatch" from cmd_dispatch => "Vulkan 1.0",
     cmd_draw_indexed: unsafe extern "system" fn(VkCommandBuffer, u32, u32, u32, i32, u32) = c"vkCmdDrawIndexed" => "Vulkan 1.0",
@@ -195,6 +196,9 @@ commands! {
     cmd_draw_indirect_count2: DrawCount = c"vkCmdDrawIndirectCount2KHR" => COUNT,
     cmd_draw_indexed_indirect_count2: DrawCount = c"vkCmdDrawIndexedIndirectCount2KHR" => COUNT,
     cmd_dispatch_indirect2: unsafe extern "system" fn(VkCommandBuffer, *const VkDispatchIndirect2Info) = c"vkCmdDispatchIndirect2KHR" => ADDRESS,
+    cmd_dispatch_filled: PFN_vkCmdDispatchFilledPENGVIN = c"vkCmdDispatchFilledPENGVIN",
+    cmd_begin_pass: super::pass::PFN_vkCmdBeginPassPENGVIN = c"vkCmdBeginPassPENGVIN",
+    cmd_end_pass: super::pass::PFN_vkCmdEndPassPENGVIN = c"vkCmdEndPassPENGVIN",
     cmd_draw_mesh_tasks_indirect2: DrawIndirect = c"vkCmdDrawMeshTasksIndirect2EXT",
     cmd_draw_mesh_tasks_indirect_count2: DrawCount = c"vkCmdDrawMeshTasksIndirectCount2EXT",
 

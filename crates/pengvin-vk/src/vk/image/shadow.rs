@@ -87,8 +87,17 @@ impl Pair {
         mut self,
         memory: VkDeviceMemory,
         offset: u64,
+        room: u64,
+        kind: u32,
         allocation: Option<ImageMemory>,
     ) -> Option<[NativeImage; 2]> {
+        if self.reqs.iter().any(|r| {
+            r.memoryTypeBits & (1 << kind) == 0
+                || !offset.is_multiple_of(r.alignment.max(1))
+                || r.size > room
+        }) {
+            return None;
+        }
         let ctx = self.ctx;
         let mut owned = [allocation.clone(), allocation];
         let mut bind = |i: usize| {
@@ -114,6 +123,24 @@ impl Pair {
         };
         Some([bind(0)?, bind(1)?])
     }
+
+    fn allocate(&self, siblings: &[NativeImageDesc]) -> Option<ImageMemory> {
+        let ctx = self.ctx;
+        let siblings = siblings.iter().map(|desc| NativeImage::query_memory_requirements(ctx, desc, true).ok());
+        let mut group = self.reqs[0];
+        for r in siblings.chain([Some(self.reqs[1])]) {
+            let r = r?;
+            group.size = group.size.max(r.size);
+            group.alignment = group.alignment.max(r.alignment);
+            group.memoryTypeBits &= r.memoryTypeBits;
+        }
+        let usage = spill_use(&self.descs[0], &self.params[0]);
+        let mut allocation = crate::vk::memory::allocate_card_only(ctx, &group, usage)
+            .or_else(|| crate::vk::memory::allocate(ctx, &group, usage).ok())?;
+        allocation.mark_aliasable();
+        let tally = Tally::record(false, allocation.size, || layout_sum(&self.descs[0], self.info[0], &self.reqs[0]));
+        Some(ImageMemory::new(allocation, tally))
+    }
 }
 
 impl NativeImage {
@@ -125,15 +152,19 @@ impl NativeImage {
         room: u64,
         kind: u32,
     ) -> Option<[Self; 2]> {
+        Pair::create(ctx, descs)?.bind(memory, offset, room, kind, None)
+    }
+
+    pub fn own_shadow_pair(
+        ctx: &'static VkContext,
+        descs: [NativeImageDesc; 2],
+        siblings: &[NativeImageDesc],
+        of: Option<ImageMemory>,
+    ) -> Option<[Self; 2]> {
         let pair = Pair::create(ctx, descs)?;
-        if pair.reqs.iter().any(|r| {
-            r.memoryTypeBits & (1 << kind) == 0
-                || !offset.is_multiple_of(r.alignment.max(1))
-                || r.size > room
-        }) {
-            return None;
-        }
-        pair.bind(memory, offset, None)
+        let held = of.or_else(|| pair.allocate(siblings))?;
+        let (memory, offset, room, kind) = (held.memory, held.offset, held.size, held.memory_type);
+        pair.bind(memory, offset, room, kind, Some(held))
     }
 
     pub fn held_shadow_pair(
@@ -155,6 +186,7 @@ impl NativeImage {
         allocation.mark_aliasable();
         let tally = Tally::record(false, allocation.size, || layout_sum(&descs[1], pair.info[1], storage));
         let block = ImageMemory::new(allocation, tally);
-        pair.bind(block.memory, block.offset, Some(block))
+        let (memory, offset, room, kind) = (block.memory, block.offset, block.size, block.memory_type);
+        pair.bind(memory, offset, room, kind, Some(block))
     }
 }

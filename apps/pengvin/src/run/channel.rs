@@ -38,6 +38,7 @@ pub use pengvin_core::measurement::Progress;
 pub enum Message {
     Diagnostic(crate::diagnostics::Runtime),
     StartupError { step: pengvin_core::diagnostics::StartupStep },
+    OtherDriver,
     Coverage {
         first: bool,
         all: bool,
@@ -55,6 +56,7 @@ pub enum Message {
     Performance {
         batch: Box<pengvin_gpu::light::Batch>,
     },
+    Round(Box<crate::benchmark::round::Note>),
     Dispatches {
         rows: Vec<[u64; 6]>,
         paths: Vec<pengvin_core::measurement::ComputePath>,
@@ -86,6 +88,7 @@ pub enum Message {
     DeviceLost { why: String },
     OutOfMemory { available_mib: u64, ram_mib: u64 },
     FileFault { file: String, fault: pengvin_core::diagnostics::FileFault },
+    Note { note: String },
     MapLimit { most: u64 },
     GpuFault { title: Box<pengvin_core::diagnostics::gpu::Title> },
     View(pengvin_core::measurement::view::View),
@@ -273,7 +276,10 @@ struct Producer {
     peak_vram: Option<u64>,
     next_memory: Instant,
     sampling: bool,
-    /// Whether frame generation served the title when sampling stopped: it may resume after.
+    /// The generated frames counted when the measured part began.
+    generated_before: Option<u64>,
+    /// Whether the measured part had generated frames, or for a run without a whole one, whether frame generation
+    /// served the title when sampling stopped: it may resume after.
     generated: Option<bool>,
     no_present_progress: bool,
     /// The run's messages in order, not sent yet: only the pump and the run's flush send them.
@@ -474,6 +480,7 @@ impl Producer {
             id: id.into(),
             origin,
             sampling,
+            generated_before: None,
             generated: None,
             lost: u64::from(!sampling),
             presents: Vec::new(),
@@ -747,8 +754,18 @@ fn session_event(run_id: &str, at_ns: u64, event: BenchmarkSessionEvent) {
             frame_generation: pengvin_gpu::frame_generation_running(),
         });
     }
+    count_generated(run, &event, pengvin_gpu::generated_frames());
     if take_session_event(run, at_ns, event) {
         sink.wake.notify_one();
+    }
+}
+
+/// Compares the count of generated frames at the ends of the measured part: generation can pause and resume within it.
+fn count_generated(run: &mut Producer, event: &BenchmarkSessionEvent, frames: u64) {
+    match event {
+        BenchmarkSessionEvent::MeasureOpened => run.generated_before = Some(frames),
+        BenchmarkSessionEvent::MeasureClosed => run.generated = run.generated_before.map(|before| frames > before),
+        _ => {}
     }
 }
 
@@ -835,11 +852,11 @@ fn stop_sampling(
     let generated = generation();
     let batch = stop(&run.id)?;
     run.sampling = false;
-    run.generated = Some(generated);
+    run.generated.get_or_insert(generated);
     Some(batch)
 }
 
-/// The run's last samples and whether frame generation served it, as read when sampling stopped.
+/// The run's last samples and whether frame generation served it.
 fn finish_sampling(
     run: &mut Producer,
     generation: impl Fn() -> bool,
@@ -897,6 +914,8 @@ fn frozen_results(
         samples,
         windows,
         hud_changes,
+        frame_generation: None,
+        shown_fps: None,
     }
 }
 
@@ -1063,6 +1082,8 @@ fn recover(card: Card, run_id: &str, origin: BenchmarkOrigin, progress: &FlushPr
         samples: Vec::new(),
         windows: Vec::new(),
         hud_changes: Vec::new(),
+        frame_generation: None,
+        shown_fps: None,
     };
     if !progress.shown.get() && catch_unwind(AssertUnwindSafe(|| (card.show)(empty()))).is_err() {
         if let Err(why) = (card.leave)() {
@@ -1136,6 +1157,7 @@ fn flush_run_on(sink: &BenchmarkSink, job: FinishJob, progress: &FlushProgress) 
     let FinishJob { mut run, silent, samples, hud_changes, generated } = job;
     let run_id = run.id.clone();
     let writing = sink.flush_writes(&mut run, samples, || {});
+    let mut shown_fps = None;
     if !run.focus_losses.is_empty() {
         let losses = std::mem::take(&mut run.focus_losses);
         sink.event(&mut run, sink.elapsed(), EventKind::FocusRun { losses });
@@ -1166,6 +1188,9 @@ fn flush_run_on(sink: &BenchmarkSink, job: FinishJob, progress: &FlushProgress) 
             }
             if !timestamps_ns.is_empty() {
                 timestamps_ns.sort_unstable();
+                shown_fps = bench_stats::summarize_intervals(timestamps_ns.windows(2).map(|w| w[1] - w[0]))
+                    .map(|summary| summary.mean_fps)
+                    .filter(|_| generated);
                 sink.event(&mut run, sink.elapsed(), EventKind::ShownRun {
                     timestamps_ns,
                     generated_count: generated_known.then_some(generated_count),
@@ -1180,6 +1205,8 @@ fn flush_run_on(sink: &BenchmarkSink, job: FinishJob, progress: &FlushProgress) 
         &run.boundaries,
         hud_changes,
     );
+    results.frame_generation = Some(generated);
+    results.shown_fps = shown_fps;
     if run.rush_hour
         && let Some(&measured) = results
             .windows

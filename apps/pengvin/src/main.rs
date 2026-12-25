@@ -298,6 +298,12 @@ fn game(resolved: &settings::Resolved) -> Result<run::plan::GameDir> {
 
 static CHANNEL: std::sync::OnceLock<run::channel::Channel> = std::sync::OnceLock::new();
 
+pub(crate) fn tell(message: &run::channel::Message) {
+    if let Some(channel) = CHANNEL.get() {
+        channel.send(message);
+    }
+}
+
 fn device_lost(why: &str) {
     pengvin_game::constant_heap::at_device_loss();
     if let Some(channel) = CHANNEL.get() {
@@ -487,6 +493,9 @@ fn dispatch(command: Command) -> Result<ExitCode> {
                     None => pengvin_gpu::light::at_us(),
                 });
             }
+            if let Some(round) = handoff.round {
+                benchmark::round::title::install(round);
+            }
             pengvin_gpu::d3d12x::on_device_lost(device_lost);
             pengvin_hle::modules::d3d12x::on_host_failure(refused);
             pengvin_loader::set_crash_supplement(pengvin_gpu::d3d12x::at_crash);
@@ -496,6 +505,10 @@ fn dispatch(command: Command) -> Result<ExitCode> {
             }
             if handoff.allocations {
                 pengvin_gpu::light::enable_allocations();
+            }
+            if handoff.trail {
+                pengvin_gpu::vk::trail::want();
+                pengvin_core::cuts::leave_off(&["targets-dispatch-split", "groups-tiles"]);
             }
             if handoff.measurement && handoff.settings.run.performance_history {
                 pengvin_runtime::route::on_view(|mut view| {
@@ -542,6 +555,9 @@ fn dispatch(command: Command) -> Result<ExitCode> {
             #[cfg(feature = "profiling")]
             if let Some(fd) = handoff.probes {
                 profiling::attach(fd)?;
+                if let Some(lap) = handoff.lap {
+                    pengvin_core::cuts::lap::plan(lap);
+                }
             }
             pengvin_hle::runtime::set_title_args(title_args);
             if let Some(path) = &handoff.settings.dev.threads_log {
@@ -559,6 +575,10 @@ fn dispatch(command: Command) -> Result<ExitCode> {
             pengvin_win32::achievements::set_active_profile(handoff.profile.as_deref());
             pengvin_win32::achievements::set_popups(handoff.settings.title.achievement_popups);
             pengvin_hle::modules::audio::sink::install_achievement_chime();
+            shared_memory::SHARING_MIB.store(handoff.sharing_mib, std::sync::atomic::Ordering::Relaxed);
+            if handoff.shaders_beside {
+                pengvin_gpu::d3d12x::filled_beside();
+            }
             let execution = title::run(&handoff.exe, title::Mode::Execute { play });
             if let Some(channel) = CHANNEL.get() {
                 channel.flush_instruments();

@@ -206,13 +206,12 @@ impl CommandList {
             let _ = pso.graphics_soon(&key, std::time::Duration::ZERO);
             return None;
         }
-        let held = pso.graphics_bound(&key).filter(|held| held.draw_variant.is_empty());
-        let Some(held) = held else {
+        let Some(held) = pso.graphics_bound(&key) else {
             pso.refuse_rows();
             return None;
         };
         self.graphics.resolved = UNRESOLVED;
-        self.graphics_resolved.place(pso.serial, key, Arc::clone(&held), &mut self.kept);
+        self.graphics_resolved.place(pso.serial, key, Arc::clone(&held));
         Some((key, held))
     }
 
@@ -221,14 +220,12 @@ impl CommandList {
         let plain_key = pipeline::Targets { mesh_table: false, ..key };
         let plain = self.graphics_resolved.held(self.graphics.resolved).expect("resolved graphics state");
         let same = self.graphics_resolved.key(self.graphics.resolved) == Some(&plain_key) && plain.draw_state_id == held.draw_state_id;
-        let previous = std::mem::replace(&mut self.graphics_variant, plain.draw_variant);
-        let short = self.graphics.mesh_user.filter(|_| self.graphics_variant.is_empty() && vk.quad_mask_on_card().is_some());
+        let short = self.graphics.mesh_user.filter(|_| vk.quad_mask_on_card().is_some());
         let mut plain = [0; 64];
         match short {
             Some(user) => self.fill_stage_file(&mut plain[..32], user, true),
             None => self.graphics_words_into(&mut plain, pso),
         }
-        self.graphics_variant = previous;
         let rows = &mut self.rows;
         rows.table = Some((key, held));
         rows.serial = pso.serial;
@@ -296,7 +293,7 @@ impl CommandList {
             Some(at) => at,
             None => {
                 self.graphics.resolved = UNRESOLVED;
-                self.graphics_resolved.place(rows.serial, *key, Arc::clone(held), &mut self.kept)
+                self.graphics_resolved.place(rows.serial, *key, Arc::clone(held))
             }
         };
         let programs = self.bind_resolved_graphics(vk, at);

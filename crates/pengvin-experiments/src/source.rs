@@ -27,6 +27,7 @@ const INPUTS: &[&str] = &[
     "mods",
     "patches",
     "rust-toolchain.toml",
+    "udev",
 ];
 
 pub struct Base {
@@ -409,7 +410,7 @@ impl<'a> Composer<'a> {
     }
 }
 
-pub fn unpack(view: &Path, base: &Base, delta: &Delta, packed: &[u8]) -> Result<()> {
+pub fn unpack(view: &Path, base: &Base, delta: &Delta, packed: &[u8], protocol: u16) -> Result<()> {
     ensure!(
         base.id == delta.base && packed.len() <= model::DELTA_LIMIT && delta.matches(packed),
         "source delta did not match the offer"
@@ -421,7 +422,7 @@ pub fn unpack(view: &Path, base: &Base, delta: &Delta, packed: &[u8]) -> Result<
     let paths = output(
         git(&base.repo)
             .args(["ls-tree", "--name-only", "-z", &base.id, "--"])
-            .args(INPUTS),
+            .args(INPUTS.iter().filter(|input| protocol >= model::UDEV_SOURCES || **input != "udev")),
     )?;
     let paths = entries(&paths)
         .map(std::str::from_utf8)

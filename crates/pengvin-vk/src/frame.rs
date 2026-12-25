@@ -25,6 +25,7 @@ pub fn set_benchmark_uncapped(active: bool) {
 
 #[derive(Default)]
 pub struct DisplayState {
+    pub output: Option<(u32, u32)>,
     pub listed_wide: Option<(u32, u32)>,
     pub interval_ms: Option<f64>,
 }
@@ -161,7 +162,11 @@ pub fn phase_name(id: u32) -> Option<&'static str> {
 }
 
 pub fn world_mip_bias() -> f32 {
-    SESSION.load().as_ref().map_or(0.0, |s| (s.world_mip_bias)())
+    SESSION.load().as_ref().map_or_else(|| crate::settings::settings().world_mip_bias, |s| (s.world_mip_bias)())
+}
+
+pub fn output() -> Option<(u32, u32)> {
+    SESSION.load().as_ref()?.display.output
 }
 
 pub fn listed_wide() -> Option<(u32, u32)> {
@@ -938,6 +943,15 @@ pub fn coalesce_title_submissions(mark: PresentMark, merged: u64) {
     }
 }
 
+pub fn split_title_submissions(mark: PresentMark, more: u64) {
+    let mut slot = present_sampler();
+    if let Some(sampler) = slot.as_mut().filter(|sampler| sampler.run.generation == mark.epoch)
+        && let Some(outstanding) = sampler.title_outstanding.get_mut(&mark.boundary)
+    {
+        *outstanding += more;
+    }
+}
+
 pub fn record_title_submission(
     mark: PresentMark,
     graphics: bool,
@@ -1380,6 +1394,13 @@ impl<NextSequence: FnMut() -> u64> PresentSampler<NextSequence> {
             if let Some(busy) = timing.gpu_busy_ns {
                 crate::frame_cost::card_worked(busy + timing.composition_gpu_span_ns.unwrap_or(0));
             }
+            pengvin_probe::emit!(Shown {
+                ago: now_ns.saturating_sub(self.origin_ns + pending.sample.at_ns),
+                cpu: pending.sample.timing.cpu_busy_ns.unwrap_or(0),
+                card: pending.sample.timing.gpu_busy_ns.unwrap_or(0),
+                draws: pending.sample.draws,
+                urgent: pending.sample.urgent_compiles + pending.sample.urgent_links,
+            });
             self.samples
                 .push(self.pending.pop_front().expect("pending front").sample);
         }
@@ -1460,8 +1481,9 @@ pub extern "win64" fn wait(
             // SAFETY: as above.
             let flip = unsafe { token.read() };
             let _waiting = crate::frame_cost::wait();
+            let _doing = crate::vk::sent::idle::doing(crate::vk::sent::idle::What::Flip);
             policy.flip(flip, timeout_ms, flags, |point, left| {
-                crate::console_side::wait(&[point], left.unwrap_or(u64::MAX)).unwrap_or(true)
+                crate::console_side::wait(&[crate::pacing::early::point(point)], left.unwrap_or(u64::MAX)).unwrap_or(true)
             })
         }
         _ => E_INVALIDARG,

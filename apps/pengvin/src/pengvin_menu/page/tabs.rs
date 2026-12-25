@@ -5,11 +5,10 @@ use crate::pengvin_menu::config::draft::{Control, controls::*, ids};
 use crate::pengvin_menu::gameplay_fov::{self, Cam};
 use pengvin_game::resolution::Upscaler;
 use crate::pengvin_menu::{shared, ultrawide};
-use crate::settings::{AntiAliasing, AspectRatio, FrameGeneration, RayTracing, SmallObjects, TextureDetail};
+use crate::settings::{AntiAliasing, AspectRatio, FogSmoothing, FrameGeneration, NeuralLayers, NeuralModel, RayTracing, SmallObjects, TextureDetail};
 use crate::tree_lod;
 use pengvin_core::hud::{Corner, Level};
 use pengvin_game::pad_effects::{LightBarColor, LightBarLevel};
-use pengvin_gpu::settings::FrameStart;
 use pengvin_hle::modules::fidelityfx::{self, models::Fsr4Model};
 use pengvin_runtime::script_hook::benchmark_availability;
 use std::ffi::CStr;
@@ -87,6 +86,8 @@ pub(super) enum Map {
     Degrees,
     Upscalers,
     Generations,
+    NeuralModels,
+    NeuralLayers,
 }
 
 pub(super) enum Then {
@@ -112,7 +113,7 @@ static PLACED: &[Setting] = &[
     choice(Control { id: ids::SID_OUT_RES, read: config::output_res_preset, write: choose_output, keys: &[shared::OUTPUT] }, (0x5056_0203, c"Output Resolution"), (0x5056_0204, c"Size of the final picture."), Last::Live(config::output_res_last), Label::Each(output_label)).noted(output_note),
     rate(SID_FPS_CAP, (0x5056_0205, c"Frame Rate Limit"), (0x5056_0206, c"Move past 240 to uncap gameplay.")).noted(rate_note),
     toggle(SID_VSYNC, (0x5056_0207, c"VSync"), (0x5056_0208, c"Stops tearing. Adds some input lag.")).noted(vsync_note),
-    choice(SID_FRAME_START, (0x5056_0329, c"Low Latency"), (0x5056_032a, c"GPU Wait can reduce input lag at the cost of frame rate."), Last::Open(config::frame_start_last), Label::List(FrameStart::MENU)),
+    choice(SID_FRAME_START, (0x5056_0329, c"Low Latency"), (0x5056_032a, c"GPU Wait can reduce input lag at the cost of frame rate."), Last::Open(config::frame_start_last), Label::Each(config::frame_start_label)),
     slider(SID_GAMMA, (0x5056_0209, c"Gamma"), (0x5056_020a, c"Midtone brightness. 15 is the middle."), crate::settings::Gamma::STEPS),
     fov(SID_FOV_THIRD_FOOT, Cam::ThirdFoot),
     fov(SID_FOV_THIRD_VEHICLE, Cam::ThirdVehicle),
@@ -128,8 +129,10 @@ static PLACED: &[Setting] = &[
         .locked(|| (upscaler() == Upscaler::Off as i32).then_some(H_DIS_UPS_OFF)).noted(quality_note),
     toggle(SID_NEURAL_RENDERING, (0x5056_0397, c"DLSSNR-AMD"), (0x5056_0398, c"Refines fine detail at the cost of GPU time."))
         .when(|| draft::neural_rendering() || gpu_caps::neural_gpu()).locked(neural_rendering_lock).then(Then::Rebuild),
-    list(SID_NEURAL_MODEL, (0x5056_0901, c"Model"), (0x5056_0902, c"Changes the neural rendering model on the next launch."), crate::settings::NeuralModel::MENU)
-        .when(|| draft::neural_rendering() && gpu_caps::neural_gpu() && pengvin_gpu::vk::dlssnr::selectable()).locked(neural_controls_lock),
+    choice(SID_NEURAL_MODEL.showing(draft::neural_model_running), (0x5056_0901, c"Model"), (0x5056_0902, c"Changes the neural rendering model on the next launch."), Last::Open(|| neural_models().len() as i32 - 1), Label::Each(neural_model_label))
+        .mapped(Map::NeuralModels).when(|| draft::neural_rendering() && gpu_caps::neural_gpu() && neural_models().len() > 1).locked(neural_controls_lock).then(Then::Dependents),
+    choice(SID_NEURAL_LAYERS.showing(draft::neural_layers_running), (0x5056_091d, c"Model quality"), (0x5056_091e, c"Lower is faster and stays close to the full model. Applies on the next launch."), Last::Live(|| neural_levels().len() as i32 - 1), Label::Each(neural_level_label))
+        .mapped(Map::NeuralLayers).when(neural_controls).locked(neural_layers_lock),
     list(SID_NEURAL_STYLE, (0x5056_0903, c"Style"), (0x5056_0904, c"Changes the colour and contrast of the picture."), crate::settings::NeuralStyle::MENU)
         .when(neural_controls).locked(neural_controls_lock).then(Then::Rebuild),
     toggle(SID_NEURAL_STYLE_GRADE, (0x5056_0917, c"Style grading"), (0x5056_0918, c"Applies the selected style's colour grade."))
@@ -194,17 +197,20 @@ static PLACED: &[Setting] = &[
     percent(SID_MBLUR_SCALE, (0x5056_0405, c"Motion Blur Strength"), (0x5056_0406, c"How much fast movement blurs."), config::BLUR_SCALE_STEPS)
         .locked(|| (!draft::motion_blur()).then_some(H_DIS_NEED_MBLUR)),
     toggle(SID_VIGNETTE, (0x5056_0415, c"Vignette"), (0x5056_0416, c"Also controls the screen colour gradient.")),
+    toggle(SID_WATER_FILTER, (0x5056_0488, c"Water Filter"), (0x5056_0489, c"Less grain in water reflections.")),
+    list(SID_FOG_SMOOTHING, (0x5056_048a, c"Fog Smoothing"), (0x5056_048b, c"Less blocky fog and smoke. Full looks best, uses more GPU time and needs an AMD card."), FogSmoothing::MENU),
     toggle(SID_COLOUR_FILTER, (0x5056_046d, c"Colour Filter"), (0x5056_046e, c"Removes the warm yellow-green tint.")),
     toggle(SID_DOF, (0x5056_0417, c"Depth of Field"), (0x5056_0418, c"Blurs objects outside the camera's focus.")).noted(dof_note),
     toggle(SID_HEAT_HAZE, (0x5056_041B, c"Heat Haze"), (0x5056_041C, c"Controls the atmospheric distortion caused by hot air.")).when(crate::heat_haze::available),
     toggle(SID_SHOW_ADVANCED, (0x5056_043e, c"Show Advanced"), (0x5056_043f, c"Shows all graphics settings, grouped by category.")).then(Then::Rebuild),
     toggle(SID_PHONE_WALK, (0x5056_0484, c"Walk and Drive in Phone Apps"), (0x5056_0485, c"Off uses WASD and the left stick in mods' apps.")),
-    percent(SID_MOUSE_SENSITIVITY, (0x5056_0467, c"Mouse Sensitivity"), (0x5056_0468, c"Camera turn speed. Applies on the next launch."), config::SENSITIVITY_STEPS),
-    percent(SID_AIM_SENSITIVITY, (0x5056_0469, c"Aim Sensitivity"), (0x5056_046a, c"Turn speed while aiming. Applies on the next launch."), config::SENSITIVITY_STEPS),
+    percent(SID_MOUSE_SENSITIVITY, (0x5056_0467, c"Mouse Sensitivity"), (0x5056_0468, c"Camera turn speed."), config::SENSITIVITY_STEPS),
+    percent(SID_AIM_SENSITIVITY, (0x5056_0469, c"Aim Sensitivity"), (0x5056_046a, c"Turn speed while aiming."), config::SENSITIVITY_STEPS),
     toggle(SID_ADAPTIVE_TRIGGERS, (0x5056_0461, c"Adaptive Triggers"), (0x5056_0462, c"DualSense trigger resistance and vibration.")).then(Then::Dependents),
     slider(SID_TRIGGER_STRENGTH, (0x5056_0471, c"Trigger Strength"), (0x5056_0472, c"Set to 0 to release the DualSense triggers."), pengvin_game::pad_effects::TriggerStrength::STEPS)
         .locked(|| (!draft::adaptive_triggers()).then_some(0)),
     slider(SID_RUMBLE_STRENGTH, (0x5056_0473, c"Rumble Strength"), (0x5056_0474, c"Set to 0 to turn off rumble."), pengvin_hle::settings::RumbleStrength::STEPS),
+    toggle(SID_STEAM_HAPTICS, (0x5056_0486, c"Steam Controller HD Haptics"), (0x5056_0487, c"Use PengVIn’s rumble strength for detailed grip feedback over USB or the Puck.")),
     slider(SID_HAPTICS_STRENGTH, (0x5056_0475, c"USB Haptics Strength"), (0x5056_0476, c"How strongly a wired DualSense's haptics play."), pengvin_game::haptics::HapticsStrength::STEPS),
     toggle(SID_CONTROLLER_SPEAKER, (0x5056_0463, c"DualSense Speaker"), (0x5056_0464, c"Route controller audio to the DualSense speaker (wired only). Off sends it to the main audio output.")),
     choice(SID_LIGHT_BAR_COLOR, (0x5056_0480, c"Light Bar Color"), (0x5056_0481, c"Follow the title or choose a fixed light bar color."), Last::Fixed(LightBarColor::ALL.len() as i32 - 1), Label::Each(color_label)),
@@ -493,6 +499,8 @@ impl Map {
             Map::Degrees => gameplay_fov::index_of_degrees(value.max(0) as u32),
             Map::Upscalers => upscaler_compact_idx(value),
             Map::Generations => fg_backend_compact_idx(value),
+            Map::NeuralModels => neural_models().iter().position(|&model| model as i32 == value).unwrap_or(0) as i32,
+            Map::NeuralLayers => neural_levels().iter().position(|&level| level as i32 == value).unwrap_or(0) as i32,
         }
     }
 
@@ -502,6 +510,8 @@ impl Map {
             Map::Degrees => gameplay_fov::degrees_of_index(row) as i32,
             Map::Upscalers => compact_choices().upscalers.get(row as usize).copied().unwrap_or(Upscaler::Off) as i32,
             Map::Generations => compact_choices().fg_backends.get(row as usize).copied().unwrap_or(0),
+            Map::NeuralModels => neural_models().get(row as usize).copied().unwrap_or(NeuralModel::Small) as i32,
+            Map::NeuralLayers => neural_levels().get(row as usize).copied().unwrap_or(NeuralLayers::Quality) as i32,
         }
     }
 }
@@ -811,6 +821,29 @@ fn choose_output(row: i32) {
     }
 }
 
+/// The installed models.
+fn neural_models() -> Vec<NeuralModel> {
+    let models = pengvin_gpu::vk::dlssnr::models();
+    NeuralModel::ALL.into_iter().filter(|model| models.is_some_and(|models| model.installed(models))).collect()
+}
+
+/// The levels that differ for the picked model.
+fn neural_levels() -> Vec<NeuralLayers> {
+    let model = NeuralModel::at(draft::neural_model_running());
+    let models = pengvin_gpu::vk::dlssnr::models();
+    NeuralLayers::ALL.into_iter()
+        .filter(|&level| level == NeuralLayers::Quality || models.is_some_and(|models| level.offered(models, model)))
+        .collect()
+}
+
+fn neural_model_label(at: usize) -> Option<&'static [u8]> {
+    neural_models().get(at).and_then(|&model| NeuralModel::MENU.get(model as usize).copied())
+}
+
+fn neural_level_label(at: usize) -> Option<&'static [u8]> {
+    neural_levels().get(at).and_then(|&level| NeuralLayers::MENU.get(level as usize).copied())
+}
+
 fn neural_controls() -> bool {
     draft::neural_rendering() && gpu_caps::neural_gpu() && pengvin_gpu::vk::dlssnr::adjustable()
 }
@@ -828,6 +861,13 @@ fn neural_controls_lock() -> Option<u32> {
     gpu_caps::neural_issue().map(|issue| match issue {
         NeuralIssue::Gpu => H_DIS_NR_GPU,
         NeuralIssue::Model => H_DIS_NR_SETUP,
+    })
+}
+
+fn neural_layers_lock() -> Option<u32> {
+    neural_controls_lock().or_else(|| {
+        let update = !pengvin_gpu::vk::dlssnr::complete();
+        (!draft::neural_optimized()).then_some(if update { H_DIS_NR_UPDATE } else { H_DIS_NR_ORIGINAL })
     })
 }
 

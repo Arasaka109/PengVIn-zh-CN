@@ -31,6 +31,9 @@ const MAX_SUBMISSIONS: usize = 256;
 const MAX_QUERIES: usize = MAX_SUBMISSIONS * 2;
 const ONE_MS_NS: u64 = 1_000_000;
 const MAX_FRAME_TIME_NS: u64 = 100_000_000; // 10 FPS cap, matching Mesa vk_frame_pacer.c
+/// Past the first `STALL_WARMUP_FRAMES` a frame counts for at most twice the average, a cap never below `STALL_FLOOR_NS`.
+const STALL_WARMUP_FRAMES: u32 = 8;
+const STALL_FLOOR_NS: u64 = 40_000_000;
 const RECALIBRATE_INTERVAL_NS: u64 = 8_000_000_000;
 
 const OFF: u8 = 0;
@@ -258,8 +261,9 @@ impl Calibration {
     fn update(&mut self, device_ts: u64, host_ts: u64) {
         let predicted = self.predicted_ticks(host_ts);
         let error = device_ts.wrapping_sub(predicted) as i64;
+        let stopped = error.unsigned_abs() as f64 * self.timestamp_period_ns > MAX_FRAME_TIME_NS as f64;
         self.base_host_ts = host_ts;
-        self.base_device_ts = predicted.wrapping_add_signed(error / 4);
+        self.base_device_ts = if stopped { device_ts } else { predicted.wrapping_add_signed(error / 4) };
     }
 
     /// Convert a GPU device timestamp tick into calibrated host monotonic nanoseconds.
@@ -282,6 +286,7 @@ struct Controller {
     adjust: i64,
     prior_end_ns: u64,
     reserve_ns: u64,
+    samples: u32,
 }
 
 impl Controller {
@@ -290,8 +295,16 @@ impl Controller {
     }
 
     /// Update control state from a completed title frame's measured GPU time and minimum queuing delay.
-    fn on_frame(&mut self, frame_time: u64, min_delay: u64) {
+    fn on_frame(&mut self, mut frame_time: u64, mut min_delay: u64) {
+        // Half of a stall (a shader compile, a load) would go into the average, and the next input wait for it: a second
+        // hitch. A scene that did get slower still raises the average each frame, and the cap with it.
+        if self.samples >= STALL_WARMUP_FRAMES {
+            let cap = self.avg_frame_time.saturating_mul(2).max(STALL_FLOOR_NS);
+            frame_time = frame_time.min(cap);
+            min_delay = min_delay.min(cap);
+        }
         if frame_time > 0 {
+            self.samples = self.samples.saturating_add(1);
             let expected_total = self.queuing_delay + self.avg_frame_time as i64;
             let current_total = min_delay as i64 + frame_time as i64;
             let deviation = (expected_total - current_total).unsigned_abs();
@@ -501,7 +514,7 @@ impl GpuPacer {
         };
         st.calibration = Calibration::new(dev_ts, host_ts, f64::from(self.ctx.properties.limits.timestamp_period));
         st.active_frame = Some(FrameRecord::default());
-        st.timing = if self.ctx.host().gfx11_0() || self.ctx.radeon_8060s() {
+        st.timing = if self.ctx.host().gfx11_0() || self.ctx.gfx11_5() {
             Timing::Bookends
         } else if self.ctx.host().generation() == Some(HostGfx::Gfx12) {
             Timing::XefgBookends
@@ -799,7 +812,7 @@ impl GpuPacer {
     }
 }
 
-fn read_calibrated_pair(ctx: &VkContext) -> Option<(u64, u64)> {
+pub(super) fn read_calibrated_pair(ctx: &VkContext) -> Option<(u64, u64)> {
     let get = ctx.dev.get_calibrated_timestamps_khr?;
     let infos = [
         VkCalibratedTimestampInfoKHR {

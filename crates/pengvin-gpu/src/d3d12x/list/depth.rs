@@ -403,17 +403,17 @@ impl CommandList {
         };
         let resolved = match self.graphics_resolved.find(table.serial, &table.key) {
             Some(at) => at,
-            None => self.graphics_resolved.place(table.serial, table.key, Arc::clone(&table.held), &mut self.kept),
+            None => self.graphics_resolved.place(table.serial, table.key, Arc::clone(&table.held)),
         };
         let applied = self.applied_dynamic.stencil_front.zip(self.applied_dynamic.stencil_back);
         if let Some(references) = table.look.stencil.or(applied) {
             (self.stencil_ref_front, self.stencil_ref_back) = references;
         }
         if let Some(set) = vk.quad_mask_on_card()
-            && self.quad_on_card != table.look.quad_mask
+            && self.quad_on_card != Some(table.look.quad_mask)
         {
             unsafe { set(self.cmd, table.look.quad_mask) };
-            self.quad_on_card = table.look.quad_mask;
+            self.quad_on_card = Some(table.look.quad_mask);
         }
         self.graphics.resolved = resolved;
         self.graphics.cull = table.look.cull;

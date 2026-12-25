@@ -139,6 +139,10 @@ msgid "Open Graphics Components"
 msgstr "打开图形组件"
 
 #: crates/pengvin-gui/ui/app.slint
+msgid "Use NVIDIA’s driver"
+msgstr "使用 NVIDIA 驱动"
+
+#: crates/pengvin-gui/ui/app.slint
 msgid "Choose folder…"
 msgstr "选择文件夹…"
 
@@ -205,6 +209,46 @@ msgstr "加入 PengVIn Fluxer 社区"
 #: crates/pengvin-gui/ui/app.slint
 msgid "View log"
 msgstr "查看日志"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "NVIDIA preview"
+msgstr "NVIDIA 预览版"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Not ready to play. Only on Nightly."
+msgstr "尚不能用于游玩。仅限 Nightly。"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Needs a GTX 16, RTX 20, RTX 30, RTX 40 or RTX 50 card."
+msgstr "需要 GTX 16、RTX 20、RTX 30、RTX 40 或 RTX 50 系列显卡。"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Needs Linux 7.2, 7.3 or 7.4."
+msgstr "需要 Linux 7.2、7.3 或 7.4。"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "NVIDIA’s driver comes back in 3 minutes."
+msgstr "NVIDIA 驱动将在 3 分钟后恢复。"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Not ready to play."
+msgstr "尚不能用于游玩。"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Switch to Nightly"
+msgstr "切换到 Nightly"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Set up the preview"
+msgstr "设置预览版"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Switch driver"
+msgstr "切换驱动"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Keep this driver"
+msgstr "保留此驱动"
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Play"
@@ -431,8 +475,8 @@ msgid "Search results"
 msgstr "搜索结果"
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "Find optimized settings"
-msgstr "查找优化设置"
+msgid "Find optimized settings (Alpha)"
+msgstr "查找优化设置（Alpha）"
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Reset all"
@@ -807,6 +851,70 @@ msgid "Keep ray tracing"
 msgstr "保留光线追踪"
 
 #: crates/pengvin-gui/ui/app.slint
+msgid "NVIDIA support is not ready to play"
+msgstr "NVIDIA 支持尚不能用于游玩"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Your whole PC can freeze or restart"
+msgstr "整台电脑可能会卡死或重启"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Save your work and close everything else first."
+msgstr "请先保存工作并关闭其他所有程序。"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Crashes, broken graphics and low frame rates"
+msgstr "崩溃、画面异常和帧率低"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "NVIDIA’s driver is replaced until you restart"
+msgstr "重启前，NVIDIA 驱动将被替换"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "CUDA and NVENC stop working meanwhile."
+msgstr "在此期间 CUDA 和 NVENC 将无法使用。"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Crash reports are sent"
+msgstr "将发送崩溃报告"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "This turns on stability reports in Privacy."
+msgstr "这会在“隐私”中开启稳定性报告。"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "I saved my work and my PC may crash"
+msgstr "我已保存工作，并知道电脑可能崩溃"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Go back"
+msgstr "返回"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Start anyway"
+msgstr "仍然开始"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Go back to NVIDIA’s driver?"
+msgstr "恢复为 NVIDIA 驱动？"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Switch to the preview’s driver?"
+msgstr "切换到预览版驱动？"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Your programs close and you are logged out."
+msgstr "你的程序将关闭，并且你将被注销。"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Log in again within 3 minutes to keep it until you restart. If the screen stays dark, wait: NVIDIA’s driver comes back by itself."
+msgstr "请在 3 分钟内重新登录，以便在重启前保留该驱动。如果屏幕一直黑屏，请稍候：NVIDIA 驱动会自动恢复。"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Switch and log out"
+msgstr "切换并注销"
+
+#: crates/pengvin-gui/ui/app.slint
 msgid "Driver, upscalers, and runtime components"
 msgstr "显卡驱动、超分辨率与运行时组件"
 
@@ -827,6 +935,10 @@ msgid "The graphics driver the title runs on. Required on AMD cards."
 msgstr "游戏运行所用的显卡驱动。AMD 显卡必需。"
 
 #: crates/pengvin-gui/ui/app.slint
+msgid "The kernel side of the NVIDIA preview."
+msgstr "NVIDIA 预览版的内核部分。"
+
+#: crates/pengvin-gui/ui/app.slint
 msgid "AMD's upscaler: a sharper picture from a lower render resolution."
 msgstr "AMD 的超分辨率技术：用更低的渲染分辨率得到更清晰的画面。"
 
@@ -843,8 +955,8 @@ msgid "NVIDIA's upscaler, for GeForce RTX cards."
 msgstr "NVIDIA 的超分辨率技术，适用于 GeForce RTX 显卡。"
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "NVIDIA's frame generation, for GeForce RTX 40 cards and newer."
-msgstr "NVIDIA 的帧生成，适用于 GeForce RTX 40 系列及更新显卡。"
+msgid "NVIDIA's frame generation, for GeForce RTX 30 cards and newer."
+msgstr "NVIDIA 的帧生成，适用于 GeForce RTX 30 系列及更新的显卡。"
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Intel's upscaler, for most recent cards."
@@ -923,6 +1035,10 @@ msgid "Console"
 msgstr "控制台"
 
 #: crates/pengvin-gui/ui/app.slint
+msgid "Suggested for {card}."
+msgstr "建议用于 {card}。"
+
+#: crates/pengvin-gui/ui/app.slint
 msgid "Lighter on the card."
 msgstr "显卡负担较轻。"
 
@@ -957,6 +1073,14 @@ msgstr "无需导入"
 #: crates/pengvin-gui/ui/app.slint
 msgid "{count} folders"
 msgstr "{count} 个文件夹"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Upscaler"
+msgstr "超分辨率技术"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Upscaler quality"
+msgstr "超分辨率画质"
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "None installed"
@@ -1275,10 +1399,6 @@ msgid "Output"
 msgstr "输出分辨率"
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "Upscaler"
-msgstr "超分辨率技术"
-
-#: crates/pengvin-gui/ui/app.slint
 msgid "Avg FPS"
 msgstr "平均 FPS"
 
@@ -1337,6 +1457,18 @@ msgstr "录制基准测试"
 #: crates/pengvin-gui/ui/app.slint
 msgid "Start Rush hour"
 msgstr "开始基准测试"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Frame generation"
+msgstr "帧生成"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Keep frame generation on; average FPS still counts only real frames."
+msgstr "保持帧生成开启；平均 FPS 仍只计算真实帧。"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Frame generation is off in Settings."
+msgstr "帧生成已在设置中关闭。"
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "10 frames per scene"
@@ -1983,6 +2115,22 @@ msgid "About {setting}"
 msgstr "关于{setting}"
 
 #: crates/pengvin-gui/ui/mods.slint
+msgid "Show all mods"
+msgstr "显示所有模组"
+
+#: crates/pengvin-gui/ui/mods.slint
+msgid "Show favorites only"
+msgstr "仅显示收藏"
+
+#: crates/pengvin-gui/ui/mods.slint
+msgid "Remove from favorites"
+msgstr "取消收藏"
+
+#: crates/pengvin-gui/ui/mods.slint
+msgid "Add to favorites"
+msgstr "添加到收藏"
+
+#: crates/pengvin-gui/ui/mods.slint
 msgid "Built in"
 msgstr "内置"
 
@@ -2011,8 +2159,20 @@ msgid "Search by mod, author or API"
 msgstr "按模组、作者或 API 搜索"
 
 #: crates/pengvin-gui/ui/mods.slint
+msgid "By name"
+msgstr "按名称"
+
+#: crates/pengvin-gui/ui/mods.slint
+msgid "Enabled first"
+msgstr "已启用优先"
+
+#: crates/pengvin-gui/ui/mods.slint
 msgid "No matching mods"
 msgstr "没有匹配的模组"
+
+#: crates/pengvin-gui/ui/mods.slint
+msgid "No favorites yet"
+msgstr "暂无收藏"
 
 #: crates/pengvin-gui/ui/mods.slint
 msgid "Reading mods…"
@@ -2037,6 +2197,10 @@ msgstr "选择文件夹"
 #: crates/pengvin-gui/ui/mods.slint
 msgid "Run logs"
 msgstr "运行日志"
+
+#: crates/pengvin-gui/ui/mods.slint
+msgid "Remove disabled mods ({count})"
+msgstr "移除已禁用的模组（{count}）"
 
 #: crates/pengvin-gui/ui/mods.slint
 msgid "Stop using folder"
@@ -2151,6 +2315,14 @@ msgid "Search mods, authors or category"
 msgstr "搜索模组、作者或分类"
 
 #: crates/pengvin-gui/ui/mods.slint
+msgid "Catalog order"
+msgstr "目录顺序"
+
+#: crates/pengvin-gui/ui/mods.slint
+msgid "Newest first"
+msgstr "最新优先"
+
+#: crates/pengvin-gui/ui/mods.slint
 msgid "Loading catalog…"
 msgstr "正在加载目录…"
 
@@ -2179,6 +2351,10 @@ msgid "+{count} sources"
 msgstr "+{count} 个来源"
 
 #: crates/pengvin-gui/ui/mods.slint
+msgid "Updated {when}"
+msgstr "更新于 {when}"
+
+#: crates/pengvin-gui/ui/mods.slint
 msgid "Remove {mod} from your mods folder?"
 msgstr "要从模组文件夹中移除 {mod} 吗？"
 
@@ -2193,6 +2369,14 @@ msgstr "安装（+{count} 个依赖）"
 #: crates/pengvin-gui/ui/mods.slint
 msgid "Build from source"
 msgstr "从源码构建"
+
+#: crates/pengvin-gui/ui/mods.slint
+msgid "Cancelling…"
+msgstr "正在取消…"
+
+#: crates/pengvin-gui/ui/mods.slint
+msgid "Cancelling"
+msgstr "正在取消"
 
 #: crates/pengvin-gui/ui/mods.slint
 msgid "Choose a mods folder first to install community mods."
@@ -2331,6 +2515,10 @@ msgid "Try a different name or author."
 msgstr "换个名称或作者试试。"
 
 #: crates/pengvin-gui/ui/mods.slint
+msgid "Star a mod to list it here."
+msgstr "为模组加星标即可在此列出。"
+
+#: crates/pengvin-gui/ui/mods.slint
 msgid "Fix the config file to manage mods."
 msgstr "请先修复配置文件，再管理模组。"
 
@@ -2409,6 +2597,18 @@ msgstr "停止使用此文件夹？"
 #: crates/pengvin-gui/ui/mods.slint
 msgid "Stop using it"
 msgstr "停止使用"
+
+#: crates/pengvin-gui/ui/mods.slint
+msgid "Remove {mod}?"
+msgstr "移除 {mod}？"
+
+#: crates/pengvin-gui/ui/mods.slint
+msgid "Needed by {mods}."
+msgstr "{mods} 需要它。"
+
+#: crates/pengvin-gui/ui/mods.slint
+msgid "Settings are kept for the next install."
+msgstr "设置将保留，供下次安装使用。"
 
 #: crates/pengvin-gui/ui/optimizer.slint
 msgid "Favor performance"
@@ -2517,6 +2717,10 @@ msgstr "保留当前设置。"
 #: crates/pengvin-gui/ui/optimizer.slint
 msgid "Your settings already match."
 msgstr "你的设置已与推荐一致。"
+
+#: crates/pengvin-gui/ui/optimizer.slint
+msgid "Find optimized settings"
+msgstr "查找优化设置"
 
 #: crates/pengvin-gui/ui/optimizer.slint
 msgid "Compare settings"
@@ -3911,8 +4115,16 @@ msgid "Changes how the model fills in details such as strands of hair and cloth.
 msgstr "改变模型补充发丝、布料等细节的方式。"
 
 #: apps/pengvin/src/graphics_ui/impact.rs
-msgid "Silver Aardwold is larger than Small FP8 and may use more video memory."
-msgstr "Silver Aardwold 比 Small FP8 更大，可能占用更多显存。"
+msgid "Silver Aardwold needs more GPU time than Small FP8, and the optimized models need less."
+msgstr "Silver Aardwold 比 Small FP8 需要更多 GPU 时间，而优化模型需要更少。"
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Lower levels change fine texture slightly compared with the full model."
+msgstr "与完整模型相比，较低等级会略微改变精细纹理。"
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Each step down saves a little GPU time."
+msgstr "每降低一级可节省少量 GPU 时间。"
 
 #: apps/pengvin/src/graphics_ui/impact.rs
 msgid "Changes colours and contrast, most visible in skin tones and shaded areas."
@@ -4147,6 +4359,14 @@ msgid "Turning this off helps most when many lights cast ray-traced shadows."
 msgstr "当许多灯光投射光线追踪阴影时，关闭此项效果最明显。"
 
 #: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Keeps leaves, railings and wires apart in the shadows they cast in sunlight."
+msgstr "在阳光投下的阴影中，让树叶、栏杆和电线彼此分明。"
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Traces the sun for every pixel, which takes GPU time in daylight."
+msgstr "为每个像素追踪太阳光，白天会占用 GPU 时间。"
+
+#: apps/pengvin/src/graphics_ui/impact.rs
 msgid "Renders reflections at full detail so street signs look sharper in glass."
 msgstr "以全细节渲染反射，让玻璃中的路牌更清晰。"
 
@@ -4211,6 +4431,22 @@ msgid "Disabling the distortion can save a little GPU time in hot scenes."
 msgstr "在炎热场景中，关闭扭曲效果可稍微节省 GPU 时间。"
 
 #: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Calms the grain in water reflections, most of all in water far away."
+msgstr "减少水面反射中的噪点，远处水面尤为明显。"
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Uses a little more GPU time when water fills the screen."
+msgstr "水面占满屏幕时会多占用一些 GPU 时间。"
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Filter evens out the blocky pattern in fog and smoke. On AMD cards it also keeps them off the edges of what stands in them, and Full renews them in every frame wherever they change, so moving light breaks up less."
+msgstr "“过滤”可消除雾和烟中的块状图案。在 AMD 显卡上，它还能防止雾和烟溢到其中物体的边缘；“完整”会在每一帧中更新发生变化的区域，因此光源移动时画面更少破碎。"
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Filter costs very little GPU time. Full uses more, in clear weather too and most of all in fog."
+msgstr "“过滤”几乎不占用 GPU 时间。“完整”占用更多，晴天也是如此，雾天最多。"
+
+#: apps/pengvin/src/graphics_ui/impact.rs
 msgid "Neutralises the yellow-green cast so whites and greys look less warm."
 msgstr "中和黄绿色偏，使白色和灰色看起来不那么偏暖。"
 
@@ -4227,12 +4463,12 @@ msgid "Showing or hiding these controls leaves rendering speed unchanged."
 msgstr "显示或隐藏这些控制项不影响渲染速度。"
 
 #: apps/pengvin/src/graphics_ui/impact.rs
-msgid "Replaces individual graphics choices with a console's lighting and detail levels."
-msgstr "用主机的光照和细节级别替换各项图形设置。"
+msgid "Replaces individual graphics choices with a console's detail, or less on Handheld."
+msgstr "用主机的细节等级取代各项单独的图形选项，“掌机”则更低。"
 
 #: apps/pengvin/src/graphics_ui/impact.rs
-msgid "Series S saves video memory, while PS5 Pro adds costly ray-traced shadows."
-msgstr "Series S 节省显存，PS5 Pro 则增加开销较高的光线追踪阴影。"
+msgid "Handheld is the fastest, while PS5 Pro adds costly ray-traced shadows."
+msgstr "“掌机”速度最快，而 PS5 Pro 会添加开销较大的光线追踪阴影。"
 
 #: apps/pengvin/src/graphics_ui/impact.rs
 msgid "Refines the shading under cars and in corners where little light reaches."
@@ -4763,12 +4999,12 @@ msgid "Taking more samples can cost GPU time on reflective surfaces."
 msgstr "采样越多，反光表面上的 GPU 时间可能越多。"
 
 #: apps/pengvin/src/graphics_ui/impact.rs
-msgid "Lets the title shade selected passes at coarser pixel rates."
-msgstr "允许游戏以较粗的像素率渲染部分步骤。"
+msgid "Blurs textures, which can shimmer in motion."
+msgstr "使纹理变模糊，运动时可能闪烁。"
 
 #: apps/pengvin/src/graphics_ui/impact.rs
-msgid "Can save a small amount of GPU work on devices with hardware VRS."
-msgstr "在支持硬件 VRS 的设备上可节省少量 GPU 负载。"
+msgid "Saves GPU time on cards with hardware VRS."
+msgstr "在支持硬件 VRS 的显卡上节省 GPU 时间。"
 
 #: apps/pengvin/src/graphics_ui/impact.rs
 msgid "Lets the GPU copy new scenery while drawing, keeping detail the same."
@@ -4867,6 +5103,14 @@ msgid "The option itself costs little, though the new view can change GPU load."
 msgstr "该选项本身开销很小，但新视角可能改变 GPU 负载。"
 
 #: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Keeps the picture as it is."
+msgstr "保持画面原样。"
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Raises FPS where the graphics are the limit, with more heat and fan noise."
+msgstr "在图形性能成为瓶颈时提高 FPS，但发热和风扇噪音会增加。"
+
+#: apps/pengvin/src/graphics_ui/impact.rs
 msgid "Prepares effects ahead of time without changing how they look."
 msgstr "提前准备效果，不改变其外观。"
 
@@ -4897,6 +5141,10 @@ msgstr "使用更快的着色器，力求保持相同的色彩、光照和效果
 #: apps/pengvin/src/graphics_ui/impact.rs
 msgid "Auto can speed up selected effects and On tries all compatible shaders."
 msgstr "自动可加速部分效果，开则尝试所有兼容的着色器。"
+
+#: apps/pengvin/src/graphics_ui/suggested.rs
+msgid "Suggested for {card}: {value}."
+msgstr "建议用于 {card}：{value}。"
 
 #: apps/pengvin/src/graphics_ui.rs
 msgid "Applies on next launch."
@@ -4969,6 +5217,10 @@ msgstr "在使用 PS5 Pro 预设且其他设置为极高的 4K 测试中导致�
 #: apps/pengvin/src/graphics_ui.rs
 msgid "Crashed the title in a 4K test on its own."
 msgstr "单独在 4K 测试中导致游戏崩溃。"
+
+#: apps/pengvin/src/gui/benchmark.rs
+msgid "Frame gen"
+msgstr "帧生成"
 
 #: apps/pengvin/src/gui/benchmark.rs
 msgid "Unreadable report"
@@ -6075,6 +6327,14 @@ msgid "Driver"
 msgstr "驱动"
 
 #: apps/pengvin/src/gui/details.rs
+msgid "Driver build"
+msgstr "驱动构建版本"
+
+#: apps/pengvin/src/gui/details.rs
+msgid "Not this version's build"
+msgstr "不是此版本的构建版本"
+
+#: apps/pengvin/src/gui/details.rs
 msgid "Kernel"
 msgstr "内核"
 
@@ -6101,10 +6361,6 @@ msgstr "超高性能"
 #: apps/pengvin/src/gui/details.rs
 msgid "Render"
 msgstr "渲染"
-
-#: apps/pengvin/src/gui/details.rs
-msgid "Frame generation"
-msgstr "帧生成"
 
 #: apps/pengvin/src/gui/details.rs
 msgid "Field of view"
@@ -7063,6 +7319,10 @@ msgid "Couldn’t read log: {error}"
 msgstr "无法读取日志：{error}"
 
 #: apps/pengvin/src/gui/mod.rs
+msgid "With frame gen"
+msgstr "开启帧生成时"
+
+#: apps/pengvin/src/gui/mod.rs
 msgid "Fastest 1% FPS"
 msgstr "最快 1% FPS"
 
@@ -7323,6 +7583,14 @@ msgid "The benchmark ended without FPS results."
 msgstr "基准测试结束，但没有 FPS 结果。"
 
 #: apps/pengvin/src/gui/mod.rs
+msgid "Nobody kept the driver within 3 minutes, so NVIDIA’s came back."
+msgstr "3 分钟内无人保留该驱动，因此已恢复 NVIDIA 驱动。"
+
+#: apps/pengvin/src/gui/mod.rs
+msgid "Your PC stopped during your last session."
+msgstr "你的电脑在上次会话中停止运行。"
+
+#: apps/pengvin/src/gui/mod.rs
 msgid "System language"
 msgstr "系统语言"
 
@@ -7351,6 +7619,10 @@ msgid "Installing {mod}…"
 msgstr "正在安装 {mod}…"
 
 #: apps/pengvin/src/gui/mods/browser.rs
+msgid "Updating {mod}…"
+msgstr "正在更新 {mod}…"
+
+#: apps/pengvin/src/gui/mods/browser.rs
 msgid "Preparing installation…"
 msgstr "正在准备安装…"
 
@@ -7361,6 +7633,14 @@ msgstr "已安装 {mods}。"
 #: apps/pengvin/src/gui/mods/browser.rs
 msgid "Updated {mods}."
 msgstr "已更新 {mods}。"
+
+#: apps/pengvin/src/gui/mods/browser.rs
+msgid "Cancelled installing {mod}."
+msgstr "已取消安装 {mod}。"
+
+#: apps/pengvin/src/gui/mods/browser.rs
+msgid "Cancelled updating {mod}."
+msgstr "已取消更新 {mod}。"
 
 #: apps/pengvin/src/gui/mods/browser.rs
 msgid "Removed {mod}."
@@ -7522,6 +7802,10 @@ msgstr "选择文件夹"
 msgid "Switching it on takes a few minutes the first time."
 msgstr "首次开启需要几分钟。"
 
+#: apps/pengvin/src/gui/mods/tidy.rs
+msgid "Removed {count} mods."
+msgstr "已移除 {count} 个模组。"
+
 #: apps/pengvin/src/gui/mods/update.rs
 msgid "Stopping after {mod}…"
 msgstr "将在 {mod} 之后停止…"
@@ -7565,10 +7849,6 @@ msgstr "更新到 {to}，并保留你的设置。"
 #: apps/pengvin/src/gui/mods/update.rs
 msgid "Gets its newest build and keeps your settings."
 msgstr "获取其最新构建版本，并保留你的设置。"
-
-#: apps/pengvin/src/gui/mods/update.rs
-msgid "Updating {mod}…"
-msgstr "正在更新 {mod}…"
 
 #: apps/pengvin/src/gui/mods/update.rs
 msgid "{mod} updated to {version}."
@@ -7785,6 +8065,22 @@ msgstr "照片已变化。未删除任何内容。"
 #: apps/pengvin/src/gui/photos.rs
 msgid "Couldn’t delete the photo: {error}"
 msgstr "无法删除照片：{error}"
+
+#: apps/pengvin/src/gui/preview.rs
+msgid "Building the driver. You are logged out when it’s ready."
+msgstr "正在构建驱动。准备就绪后你将被注销。"
+
+#: apps/pengvin/src/gui/preview.rs
+msgid "The graphics card stopped in your last session."
+msgstr "显卡在上次会话中停止运行。"
+
+#: apps/pengvin/src/gui/preview.rs
+msgid "Couldn’t save the choice: {error}"
+msgstr "无法保存该选择：{error}"
+
+#: apps/pengvin/src/gui/preview.rs
+msgid "Could not switch the driver: {why}"
+msgstr "无法切换驱动：{why}"
 
 #: apps/pengvin/src/gui/priority.rs
 msgid "CPU priority is on."
@@ -8065,10 +8361,6 @@ msgstr "无法导出记录：{error}"
 #: apps/pengvin/src/gui/privacy.rs
 msgid "Couldn’t delete the record: {error}"
 msgstr "无法删除记录：{error}"
-
-#: apps/pengvin/src/gui/privacy.rs
-msgid "Couldn’t save the choice: {error}"
-msgstr "无法保存该选择：{error}"
 
 #: apps/pengvin/src/gui/privacy.rs
 msgid "Couldn’t delete everything: {error}"
@@ -8759,6 +9051,10 @@ msgid "Update DLSSNR-AMD in Graphics Components to unlock tuning."
 msgstr "请在图形组件中更新 DLSSNR-AMD 以解锁调校。"
 
 #: apps/pengvin/src/gui/view.rs
+msgid "Update DLSSNR-AMD in Graphics Components to unlock the optimized models."
+msgstr "在图形组件中更新 DLSSNR-AMD，即可解锁优化模型。"
+
+#: apps/pengvin/src/gui/view.rs
 msgid "Level default is 90% in Ultra, 100% otherwise."
 msgstr "Ultra 档默认 90%，其余档位默认 100%。"
 
@@ -8935,16 +9231,28 @@ msgid "Install Patched NVK in Graphics Components."
 msgstr "请在图形组件中安装 Patched NVK。"
 
 #: apps/pengvin/src/gui/view.rs
+msgid "Couldn’t download {driver}"
+msgstr "无法下载 {driver}"
+
+#: apps/pengvin/src/gui/view.rs
+msgid "Couldn’t build {driver}"
+msgstr "无法构建 {driver}"
+
+#: apps/pengvin/src/gui/view.rs
 msgid "Invalid setting: {key}"
 msgstr "无效设置：{key}"
 
 #: apps/pengvin/src/gui/view.rs
-msgid "Requires game_scarlett_master.exe and shaders.rpf."
-msgstr "需要包含 game_scarlett_master.exe 和 shaders.rpf。"
-
-#: apps/pengvin/src/gui/view.rs
 msgid "Vulkan driver"
 msgstr "Vulkan 驱动"
+
+#: apps/pengvin/src/gui/view.rs
+msgid "NVIDIA {version} is too old. Install 615 or newer."
+msgstr "NVIDIA {version} 版本过旧。请安装 615 或更新版本。"
+
+#: apps/pengvin/src/gui/view.rs
+msgid "Requires game_scarlett_master.exe and shaders.rpf."
+msgstr "需要包含 game_scarlett_master.exe 和 shaders.rpf。"
 
 #: apps/pengvin/src/gui/view.rs
 msgid "Patched NVK not installed."
@@ -8953,6 +9261,10 @@ msgstr "未安装 Patched NVK。"
 #: apps/pengvin/src/gui/view.rs
 msgid "Patched RADV not installed."
 msgstr "未安装 Patched RADV。"
+
+#: apps/pengvin/src/gui/view.rs
+msgid "Can't run here. The title starts with FSR."
+msgstr "无法在此运行。游戏将以 FSR 启动。"
 
 #: apps/pengvin/src/gui/view.rs
 msgid "Patched NVK rebuilds before launch."
@@ -8983,8 +9295,20 @@ msgid "Makes the title stutter. Remove it from the kernel command line."
 msgstr "会导致游戏卡顿。请将其从内核命令行中移除。"
 
 #: apps/pengvin/src/gui/view.rs
+msgid "From another PengVIn version."
+msgstr "来自其他 PengVIn 版本。"
+
+#: apps/pengvin/src/gui/view.rs
 msgid "{problem}. Run this, then reconnect the controller."
 msgstr "{problem}。请运行此命令，然后重新连接控制器。"
+
+#: apps/pengvin/src/gui/view.rs
+msgid "GPU crash dump"
+msgstr "GPU 崩溃转储"
+
+#: apps/pengvin/src/gui/view.rs
+msgid "Blocked by the system. Run this to save the next one."
+msgstr "被系统阻止。运行此命令以保存下一次转储。"
 
 #: apps/pengvin/src/gui/view.rs
 msgid "1 file missing."
@@ -8995,8 +9319,8 @@ msgid "{count} files missing."
 msgstr "缺少 {count} 个文件。"
 
 #: apps/pengvin/src/gui/view.rs
-msgid "NVIDIA: not playable yet, with very low frame rates and visual errors."
-msgstr "NVIDIA：暂无法游玩，帧率极低且存在画面错误。"
+msgid "NVIDIA preview: expect crashes, broken graphics and low frame rates."
+msgstr "NVIDIA 预览版：可能出现崩溃、画面错误和低帧率。"
 
 #: apps/pengvin/src/gui/view.rs
 msgid "Resizable BAR on"
@@ -9031,6 +9355,10 @@ msgid "Configuration error"
 msgstr "配置错误"
 
 #: apps/pengvin/src/gui/view.rs
+msgid "NVIDIA preview, not ready to play"
+msgstr "NVIDIA 预览版，尚不可正常游玩"
+
+#: apps/pengvin/src/gui/view.rs
 msgid "PCIe lanes reduced"
 msgstr "PCIe 通道数减少"
 
@@ -9041,6 +9369,10 @@ msgstr "可以开始游戏"
 #: apps/pengvin/src/gui/view.rs
 msgid "Title folder not found"
 msgstr "未找到游戏目录"
+
+#: apps/pengvin/src/gui/view.rs
+msgid "NVIDIA driver too old"
+msgstr "NVIDIA 驱动过旧"
 
 #: apps/pengvin/src/gui/view.rs
 msgid "Vulkan driver not found"
@@ -9139,6 +9471,10 @@ msgid "Ended before the computer ran out of memory"
 msgstr "已在电脑内存耗尽前结束"
 
 #: apps/pengvin/src/gui/view.rs
+msgid "{file} is missing"
+msgstr "缺少 {file}"
+
+#: apps/pengvin/src/gui/view.rs
 msgid "{file} is damaged"
 msgstr "{file} 已损坏"
 
@@ -9161,6 +9497,10 @@ msgstr "显存不足：Resizable BAR 已关闭"
 #: apps/pengvin/src/gui/view.rs
 msgid "GPU out of memory"
 msgstr "显存不足"
+
+#: apps/pengvin/src/gui/view.rs
+msgid "GPU device lost: restart the computer"
+msgstr "GPU 设备丢失：请重启电脑"
 
 #: apps/pengvin/src/gui/view.rs
 msgid "GPU device lost"
@@ -9197,6 +9537,10 @@ msgstr "此配置方案需要"
 #: apps/pengvin/src/gui/view.rs
 msgid "Not used by this profile"
 msgstr "此配置方案未使用"
+
+#: apps/pengvin/src/gui/view.rs
+msgid "Needs setup for these settings"
+msgstr "这些设置需要先进行配置"
 
 #: apps/pengvin/src/gui/view.rs
 msgid "Installs before launch"
@@ -9555,14 +9899,6 @@ msgid "To build these mods, pick another Mods folder in Settings: this one belon
 msgstr "要构建这些模组，请在设置中选择其他模组文件夹：当前文件夹属于已安装的 PengVIn。"
 
 #: apps/pengvin/src/pengvin_menu/shared.rs
-msgid "Not recommended: Wayland mailbox already prevents tearing, and without VRR ({hz} Hz fixed), VSync locks lower frame rates to a fraction of {hz} Hz."
-msgstr "不建议开启：Wayland mailbox 已能防止画面撕裂；且未检测到可变刷新率（固定 {hz} Hz），开启后较低帧率会被锁定为 {hz} Hz 的整数分之一。"
-
-#: apps/pengvin/src/pengvin_menu/shared.rs
-msgid "Not recommended: Wayland mailbox already prevents tearing, and without VRR, VSync locks lower frame rates to a fraction of the refresh rate."
-msgstr "不建议开启：Wayland mailbox 已能防止画面撕裂；且未检测到可变刷新率，开启后较低帧率会被锁定为刷新率的整数分之一。"
-
-#: apps/pengvin/src/pengvin_menu/shared.rs
 msgid "Not recommended: Wayland mailbox already prevents tearing without VSync's overhead."
 msgstr "不建议开启：Wayland mailbox 已能防止画面撕裂，且没有垂直同步的额外开销。"
 
@@ -9574,9 +9910,73 @@ msgstr "不建议开启：未检测到可变刷新率（固定 {hz} Hz），开�
 msgid "Not recommended: no VRR detected, so VSync locks lower frame rates to a fraction of the refresh rate."
 msgstr "不建议开启：未检测到可变刷新率，开启后较低帧率会被锁定为刷新率的整数分之一。"
 
+#: apps/pengvin/src/run/driver.rs
+msgid "NVK can't run this Ray Reconstruction preset. Choose another one."
+msgstr "NVK 无法运行此光线重建预设。请选择其他预设。"
+
+#: apps/pengvin/src/run/driver.rs
+msgid "DLSS on NVK needs libnvidia-ngx.so.1 from NVIDIA's driver package. Install it, or choose FSR."
+msgstr "在 NVK 上使用 DLSS 需要 NVIDIA 驱动包中的 libnvidia-ngx.so.1。请安装它，或选择 FSR。"
+
+#: apps/pengvin/src/run/driver.rs
+msgid "On NVK, DLSS doesn't run while driver.env names a Vulkan driver. Remove that entry, or choose FSR."
+msgstr "在 NVK 上，当 driver.env 指定了 Vulkan 驱动时，DLSS 无法运行。请删除该条目，或选择 FSR。"
+
+#: apps/pengvin/src/run/driver.rs
+msgid "To use DLSS on NVK, choose the RTX card as the graphics card in the settings."
+msgstr "要在 NVK 上使用 DLSS，请在设置中将 RTX 显卡选为显卡。"
+
+#: apps/pengvin/src/run/driver.rs
+msgid "DLSS on NVK needs a GeForce RTX card. Choose FSR."
+msgstr "在 NVK 上使用 DLSS 需要 GeForce RTX 显卡。请选择 FSR。"
+
+#: apps/pengvin/src/run/nouveau.rs
+msgid "The desktop needs your distribution’s NVK driver first: install vulkan-nouveau, or mesa-vulkan-drivers."
+msgstr "桌面需要先安装发行版自带的 NVK 驱动：请安装 vulkan-nouveau 或 mesa-vulkan-drivers。"
+
+#: apps/pengvin/src/run/nouveau.rs
+msgid "Secure Boot needs a key enrolled on this PC to sign PengVIn’s module. Without one, turn it off in the BIOS."
+msgstr "Secure Boot 需要在此电脑上注册密钥才能为 PengVIn 的模块签名。若没有密钥，请在 BIOS 中关闭它。"
+
+#: apps/pengvin/src/run/nouveau.rs
+msgid "With Secure Boot on, switch the driver in the launcher."
+msgstr "Secure Boot 开启时，请在启动器中切换驱动。"
+
+#: apps/pengvin/src/run/nouveau.rs
+msgid "The driver did not build. The log is /var/lib/pengvin/nouveau/build.log."
+msgstr "驱动构建失败。日志位于 /var/lib/pengvin/nouveau/build.log。"
+
+#: apps/pengvin/src/run/nouveau.rs
+msgid "A switch is still waiting for you to log in."
+msgstr "仍有一项切换在等待你登录。"
+
+#: apps/pengvin/src/run/nouveau.rs
+msgid "This PC has no login screen to come back to. Use “pengvin driver” from a console."
+msgstr "此电脑没有可返回的登录界面。请在控制台中使用“pengvin driver”。"
+
+#: apps/pengvin/src/run/nouveau.rs
+msgid "The password was wrong, or this account can’t act as administrator."
+msgstr "密码错误，或此账户无法以管理员身份操作。"
+
+#: apps/pengvin/src/run/nouveau.rs
+msgid "This desktop didn’t ask for your password."
+msgstr "此桌面未要求输入密码。"
+
+#: apps/pengvin/src/run/nouveau.rs
+msgid "The switch did not start."
+msgstr "切换未启动。"
+
+#: apps/pengvin/src/run/nouveau.rs
+msgid "The switch failed, so NVIDIA’s driver came back."
+msgstr "切换失败，已恢复 NVIDIA 驱动。"
+
+#: apps/pengvin/src/run/record.rs
+msgid "The graphics card did not recover. Restart the computer."
+msgstr "显卡未能恢复。请重启电脑。"
+
 #: apps/pengvin/src/settings/experiments.rs
-msgid "Groups compatible shadows on NVIDIA (On only) or discrete RDNA 2–4 cards (patched RADV), plus opaque materials on RX 7000."
-msgstr "在 NVIDIA（仅“开”时）或独立 RDNA 2–4 显卡（Patched RADV）上合并兼容的阴影，并在 RX 7000 上合并不透明材质。"
+msgid "Groups compatible shadows on NVIDIA (On only) or discrete RDNA 2, RDNA 3 and RDNA 4 cards (patched RADV), plus opaque materials on RDNA 3."
+msgstr "在 NVIDIA（仅限开）或独立 RDNA 2、RDNA 3 和 RDNA 4 显卡（修补版 RADV）上对兼容阴影进行分组，并在 RDNA 3 上对不透明材质进行分组。"
 
 #: apps/pengvin/src/settings/experiments.rs
 msgid "Shadow batch"
@@ -9787,6 +10187,14 @@ msgid "Split keeps title threads on separate cores. All cores lets Linux decide.
 msgstr "“分离核心”将游戏线程分配到独立核心；“全部核心”由 Linux 调度器决定。"
 
 #: apps/pengvin/src/settings.rs
+msgid "Docked power"
+msgstr "底座供电"
+
+#: apps/pengvin/src/settings.rs
+msgid "Lets the Xbox Ally X use 45 W while it is plugged in. Needs CPU priority."
+msgstr "让 Xbox Ally X 在接通电源时使用 45 W 功率。需要 CPU 优先级。"
+
+#: apps/pengvin/src/settings.rs
 msgid "First person as the fourth step of the View button's camera, and an entry of the camera menu."
 msgstr "将第一人称加入视角切换循环的第四档及视角菜单中。"
 
@@ -9803,8 +10211,8 @@ msgid "Fast simulation"
 msgstr "快速模拟"
 
 #: apps/pengvin/src/settings.rs
-msgid "Higher frame rate by updating global illumination, dynamic ray geometry, and distant shadows less aggressively."
-msgstr "通过降低全局光照、动态光线几何体和远处阴影的更新频率来提高帧率。"
+msgid "Higher frame rate. Indirect light, distant shadows and transparent effects are less precise."
+msgstr "帧率更高。间接光照、远处阴影和透明效果的精度会降低。"
 
 #: apps/pengvin/src/settings.rs
 msgid "Fast lighting"
@@ -9963,10 +10371,6 @@ msgid "Overrides quality for built-in TAAU (0.5 to 1.0)."
 msgstr "覆盖内置 TAAU 的渲染比例（0.5 至 1.0）。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Upscaler quality"
-msgstr "超分辨率画质"
-
-#: apps/pengvin/src/settings.rs
 msgid "Lower is faster but blurrier."
 msgstr "越低越流畅，但画面越模糊。"
 
@@ -9985,6 +10389,14 @@ msgstr "模型"
 #: apps/pengvin/src/settings.rs
 msgid "Changes the neural rendering model on the next launch."
 msgstr "下次启动时切换神经渲染模型。"
+
+#: apps/pengvin/src/settings.rs
+msgid "Model quality"
+msgstr "模型质量"
+
+#: apps/pengvin/src/settings.rs
+msgid "Lower is faster and stays close to the full model."
+msgstr "越低越快，且效果接近完整模型。"
 
 #: apps/pengvin/src/settings.rs
 msgid "Style"
@@ -10111,8 +10523,8 @@ msgid "Pause below 30 base FPS"
 msgstr "基础帧率低于 30 时暂停"
 
 #: apps/pengvin/src/settings.rs
-msgid "Resumes above 40 base FPS."
-msgstr "当基础帧率高于 40 时自动恢复。"
+msgid "Resumes above 40 base FPS, or close to your FPS limit when it is lower."
+msgstr "基础帧率高于 40 FPS 时恢复；若你的 FPS 上限更低，则在接近上限时恢复。"
 
 #: apps/pengvin/src/settings.rs
 msgid "XeFG async compute"
@@ -10235,6 +10647,22 @@ msgid "Controls the atmospheric distortion caused by hot air."
 msgstr "控制热空气造成的大气扭曲效果。"
 
 #: apps/pengvin/src/settings.rs
+msgid "Water filter"
+msgstr "水面过滤"
+
+#: apps/pengvin/src/settings.rs
+msgid "Less grain in water reflections."
+msgstr "减少水面反射中的颗粒感。"
+
+#: apps/pengvin/src/settings.rs
+msgid "Fog smoothing"
+msgstr "雾效平滑"
+
+#: apps/pengvin/src/settings.rs
+msgid "Less blocky fog and smoke. Full looks best, uses more GPU time and needs an AMD card."
+msgstr "减少雾和烟的块状感。“完整”效果最佳，但占用更多 GPU 时间，且需要 AMD 显卡。"
+
+#: apps/pengvin/src/settings.rs
 msgid "Colour filter"
 msgstr "色彩滤镜"
 
@@ -10355,6 +10783,14 @@ msgid "With Ray tracing on Custom: the sun's and lights' ray-traced shadows, whe
 msgstr "光追为“自定义”时生效：太阳与光源的光线追踪阴影。"
 
 #: apps/pengvin/src/settings.rs
+msgid "Sharp sun shadows"
+msgstr "清晰阳光阴影"
+
+#: apps/pengvin/src/settings.rs
+msgid "Shows fine detail such as single leaves in sun shadows, at a lower frame rate."
+msgstr "在阳光阴影中显示单片树叶等细节，但帧率会降低。"
+
+#: apps/pengvin/src/settings.rs
 msgid "Small objects"
 msgstr "小物体细节"
 
@@ -10471,8 +10907,16 @@ msgid "Small FP8"
 msgstr "小型 FP8"
 
 #: apps/pengvin/src/settings.rs
+msgid "Small FP8 Optimized"
+msgstr "Small FP8 优化版"
+
+#: apps/pengvin/src/settings.rs
 msgid "Silver Aardwold"
 msgstr "Silver Aardwold"
+
+#: apps/pengvin/src/settings.rs
+msgid "Silver Aardwold Optimized"
+msgstr "Silver Aardwold 优化版"
 
 #: apps/pengvin/src/settings.rs
 msgid "Standard"
@@ -10527,6 +10971,10 @@ msgid "Nintendo Switch"
 msgstr "Nintendo Switch"
 
 #: apps/pengvin/src/settings.rs
+msgid "Steam Controller"
+msgstr "Steam Controller"
+
+#: apps/pengvin/src/settings.rs
 msgid "Keyboard and mouse"
 msgstr "启用键鼠控制 (RICO)"
 
@@ -10563,6 +11011,14 @@ msgid "A key like Shift+F4 marks a moment for a problem report while you play; o
 msgstr "游玩时按快捷键（如 Shift+F4）标记问题时刻，设为 off 禁用。"
 
 #: apps/pengvin/src/settings.rs
+msgid "Rotate phone key"
+msgstr "旋转手机按键"
+
+#: apps/pengvin/src/settings.rs
+msgid "Turns the phone on its side on the home screen and in apps that allow it; off for no key."
+msgstr "在主屏幕和支持的应用中将手机横置；关闭则不设按键。"
+
+#: apps/pengvin/src/settings.rs
 msgid "Mouse tuning file"
 msgstr "鼠标调校文件"
 
@@ -10585,6 +11041,14 @@ msgstr "瞄准灵敏度"
 #: apps/pengvin/src/settings.rs
 msgid "Turn speed while aiming."
 msgstr "瞄准时的视角转动速度。"
+
+#: apps/pengvin/src/settings.rs
+msgid "Invert vertical mouse"
+msgstr "反转鼠标垂直方向"
+
+#: apps/pengvin/src/settings.rs
+msgid "Moving the mouse up looks down."
+msgstr "向上移动鼠标时视角向下。"
 
 #: apps/pengvin/src/settings.rs
 msgid "Mouse capture for mods"
@@ -10617,6 +11081,14 @@ msgstr "震动强度"
 #: apps/pengvin/src/settings.rs
 msgid "Set to 0 to turn off rumble."
 msgstr "设为 0 关闭震动。"
+
+#: apps/pengvin/src/settings.rs
+msgid "Steam Controller HD haptics"
+msgstr "Steam Controller HD 触觉反馈"
+
+#: apps/pengvin/src/settings.rs
+msgid "Use PengVIn’s rumble strength for detailed grip feedback over USB or the Puck."
+msgstr "通过 USB 或 Puck 连接时，使用 PengVIn 的震动强度提供细腻的握持反馈。"
 
 #: apps/pengvin/src/settings.rs
 msgid "USB haptics strength"
@@ -10659,12 +11131,28 @@ msgid "Auto shows the buttons of the controller in use."
 msgstr "自动显示当前所用手柄的按键图标。"
 
 #: apps/pengvin/src/settings.rs
+msgid "Drive with the left stick"
+msgstr "用左摇杆驾驶"
+
+#: apps/pengvin/src/settings.rs
+msgid "In land vehicles and boats, up accelerates and down brakes."
+msgstr "驾驶陆地载具和船只时，向上加速，向下刹车。"
+
+#: apps/pengvin/src/settings.rs
 msgid "Background controller input"
 msgstr "后台接收手柄输入"
 
 #: apps/pengvin/src/settings.rs
 msgid "Keep the controller active when you switch to another window."
 msgstr "切换到其他窗口时仍保持手柄输入有效。"
+
+#: apps/pengvin/src/settings.rs
+msgid "Use Switch button labels"
+msgstr "使用 Switch 按键标识"
+
+#: apps/pengvin/src/settings.rs
+msgid "On Nintendo controllers, the button that says A accepts and B goes back. Turn it off if your controller has Xbox letters."
+msgstr "在任天堂手柄上，标有 A 的按键为确认，B 为返回。如果你的手柄使用 Xbox 字母标识，请关闭此项。"
 
 #: apps/pengvin/src/settings.rs
 msgid "Buttons"
@@ -10891,6 +11379,14 @@ msgid "Fewest"
 msgstr "最少"
 
 #: apps/pengvin/src/settings.rs
+msgid "Filter"
+msgstr "过滤"
+
+#: apps/pengvin/src/settings.rs
+msgid "Full"
+msgstr "完整"
+
+#: apps/pengvin/src/settings.rs
 msgid "Minimal"
 msgstr "最低"
 
@@ -11063,12 +11559,28 @@ msgid "Portable"
 msgstr "便携"
 
 #: apps/pengvin/src/settings.rs
-msgid "Turning this off can prevent half-second stalls on AMD cards but may disable FSR frame generation."
-msgstr "关闭此项可避免 AMD 显卡偶发半秒卡顿，但可能会禁用 FSR 帧生成。"
+msgid "Compute queues"
+msgstr "计算队列"
 
 #: apps/pengvin/src/settings.rs
-msgid "Compute lanes"
-msgstr "计算通道"
+msgid "Turning this off can prevent half-second stalls on AMD cards but may lower the frame rate and disable FSR frame generation."
+msgstr "关闭此项可避免 AMD 显卡上出现半秒的停顿，但可能降低帧率并禁用 FSR 帧生成。"
+
+#: apps/pengvin/src/settings.rs
+msgid "Shared memory on NVIDIA"
+msgstr "NVIDIA 共享内存"
+
+#: apps/pengvin/src/settings.rs
+msgid "Leaves more video memory free on NVIDIA cards, using more system RAM."
+msgstr "在 NVIDIA 显卡上留出更多空闲显存，但会占用更多系统内存。"
+
+#: apps/pengvin/src/settings.rs
+msgid "Ray tracing cores on NVIDIA"
+msgstr "NVIDIA 光线追踪核心"
+
+#: apps/pengvin/src/settings.rs
+msgid "Traces rays faster on NVIDIA cards. Needs shared memory."
+msgstr "在 NVIDIA 显卡上更快地追踪光线。需要开启共享内存。"
 
 #: apps/pengvin/src/settings.rs
 msgid "Runs the title's own shader code on the card where the driver supports it. Off translates every shader."
@@ -11467,8 +11979,20 @@ msgid "Extracting the DLSSNR-AMD model…"
 msgstr "正在解压 DLSSNR-AMD 模型…"
 
 #: apps/pengvin/src/setup/dlssnr.rs
+msgid "Preparing the optimized DLSSNR-AMD models…"
+msgstr "正在准备优化的 DLSSNR-AMD 模型…"
+
+#: apps/pengvin/src/setup/dlssnr.rs
 msgid "Building the DLSSNR-AMD Vulkan adapter…"
 msgstr "正在构建 DLSSNR-AMD Vulkan 适配器…"
+
+#: apps/pengvin/src/setup/kernels.rs
+msgid "Downloading NVIDIA's kernel compiler…"
+msgstr "正在下载 NVIDIA 的内核编译器…"
+
+#: apps/pengvin/src/setup/kernels.rs
+msgid "Compiling DLSS kernels for {name}…"
+msgstr "正在为 {name} 编译 DLSS 内核…"
 
 #: apps/pengvin/src/setup/mesa.rs
 msgid "Rebuilding Patched RADV after a system update…"
@@ -11491,6 +12015,10 @@ msgid "Building FSR multi-frame generation…"
 msgstr "正在构建 FSR 多帧生成…"
 
 #: apps/pengvin/src/setup/mod.rs
+msgid "Nouveau module"
+msgstr "Nouveau 模块"
+
+#: apps/pengvin/src/setup/mod.rs
 msgid "Neural rendering (DLSSNR-AMD)"
 msgstr "神经渲染（DLSSNR-AMD）"
 
@@ -11501,6 +12029,34 @@ msgstr "正在保存 {name}…"
 #: apps/pengvin/src/setup/mod.rs
 msgid "Removing {name}…"
 msgstr "正在移除 {name}…"
+
+#: apps/pengvin/src/setup/nouveau.rs
+msgid "The Nouveau module builds on Linux 7.2, 7.3 and 7.4 only."
+msgstr "Nouveau 模块仅支持在 Linux 7.2、7.3 和 7.4 上构建。"
+
+#: apps/pengvin/src/setup/nouveau.rs
+msgid "The kernel’s source on this PC was changed. Set up the preview again."
+msgstr "此电脑上的内核源码已被更改。请重新设置预览版。"
+
+#: apps/pengvin/src/setup/nouveau.rs
+msgid "The running kernel’s modules are gone, as after a kernel update: restart the computer first."
+msgstr "当前运行内核的模块已不存在（如内核更新后）：请先重启电脑。"
+
+#: apps/pengvin/src/setup/nouveau.rs
+msgid "Install the headers of the kernel you are running (linux-headers or kernel-devel), then try again."
+msgstr "请安装当前运行内核的头文件（linux-headers 或 kernel-devel），然后重试。"
+
+#: apps/pengvin/src/setup/nouveau.rs
+msgid "Building the Nouveau module…"
+msgstr "正在构建 Nouveau 模块…"
+
+#: apps/pengvin/src/setup/nouveau.rs
+msgid "Downloading the kernel’s source…"
+msgstr "正在下载内核源码…"
+
+#: apps/pengvin/src/setup/nouveau.rs
+msgid "Unpacking the kernel’s source…"
+msgstr "正在解压内核源码…"
 
 #: apps/pengvin/src/setup/nvidia.rs
 msgid "Downloading the DLSS model builder…"
@@ -11643,10 +12199,6 @@ msgid "Frame timing"
 msgstr "帧时间"
 
 #: crates/pengvin-core/src/hud.rs
-msgid "Full"
-msgstr "完整"
-
-#: crates/pengvin-core/src/hud.rs
 msgid "Ultra"
 msgstr "超高"
 
@@ -11669,6 +12221,10 @@ msgstr "右下"
 #: crates/pengvin-game/src/frame_rate.rs
 msgid "10 ms"
 msgstr "10 ms"
+
+#: crates/pengvin-game/src/graphics_settings.rs
+msgid "Handheld"
+msgstr "掌机"
 
 #: crates/pengvin-game/src/graphics_settings.rs
 msgid "Xbox Series S"
@@ -12219,8 +12775,8 @@ msgid "Variable Rate Shading"
 msgstr "可变速率着色"
 
 #: crates/pengvin-game/src/graphics_settings.rs
-msgid "Shades selected areas at lower pixel rates to reduce GPU load."
-msgstr "以较低的像素着色率渲染选定区域，降低 GPU 负载。"
+msgid "Shades the ground, scenery and plants in blocks of pixels, which is faster but blurs textures."
+msgstr "以像素块为单位为地面、景物和植物着色，速度更快，但会使纹理模糊。"
 
 #: crates/pengvin-game/src/graphics_settings.rs
 msgid "Time of Day Quality"
@@ -12421,6 +12977,10 @@ msgstr "GPU 等待"
 #: crates/pengvin-vk/src/settings.rs
 msgid "AMD Anti-Lag 2"
 msgstr "AMD Anti-Lag 2"
+
+#: crates/pengvin-vk/src/settings.rs
+msgid "NVIDIA Reflex"
+msgstr "NVIDIA Reflex"
 
 #: crates/pengvin-vk/src/settings.rs
 msgid "Each range"
@@ -12637,6 +13197,10 @@ msgstr "Radicle 节点未响应。"
 #: apps/pengvin-installer/setup.sh
 msgid "Another installation is running."
 msgstr "另一个安装正在进行中。"
+
+#: apps/pengvin-installer/setup.sh
+msgid "NVIDIA cards only run on Nightly, as a preview that is not ready to play."
+msgstr "NVIDIA 显卡仅可在 Nightly 上运行，且为尚不可正常游玩的预览版。"
 
 #: apps/pengvin-installer/setup.sh
 msgid "No AMD graphics card detected. The stable release requires AMD RDNA 2 or newer."
