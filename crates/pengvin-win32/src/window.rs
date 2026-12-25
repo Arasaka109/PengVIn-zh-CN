@@ -328,6 +328,13 @@ pub fn focused() -> bool {
     }
 }
 
+pub fn hidden() -> bool {
+    match (display().ok(), title_handle()) {
+        (Some(DisplayServer::Wayland(d)), Some(WindowHandle::Wayland(_))) => d.hidden(),
+        _ => false,
+    }
+}
+
 pub fn keys_down() -> Vec<u8> {
     let mut down = match display().ok() {
         Some(DisplayServer::Wayland(d)) => d.keys_down(),

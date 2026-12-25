@@ -37,9 +37,9 @@ pub(super) fn refused(log: &Path) -> Option<String> {
     Some(format!("The kernel refused the last work sent to the card: {}", crash::reason(line.1.trim())))
 }
 
-pub(super) fn silence(kernel: Option<&str>) -> String {
+pub(super) fn wrote(kernel: Option<&str>, numbered: bool) -> Option<String> {
     let Some(kernel) = kernel else {
-        return "The kernel log couldn't be read, so the reason the card stopped is missing".into();
+        return (!numbered).then(|| "The kernel log couldn't be read, so the reason the card stopped is missing".into());
     };
     let mut said: Vec<&str> = Vec::new();
     for line in kernel.lines().rev().filter_map(driver_line) {
@@ -51,11 +51,12 @@ pub(super) fn silence(kernel: Option<&str>) -> String {
         }
     }
     if said.is_empty() {
-        return "The kernel log was read, and the graphics driver wrote nothing in it".into();
+        return (!numbered).then(|| "The kernel log was read, and the graphics driver wrote nothing in it".into());
     }
     said.reverse();
     let said: Vec<String> = said.into_iter().map(crash::reason).collect();
-    format!("The kernel log gives no error number. The graphics driver wrote: {}", said.join("; "))
+    let number = if numbered { "" } else { "The kernel log gives no error number. " };
+    Some(format!("{number}The graphics driver wrote: {}", said.join("; ")))
 }
 
 pub(super) fn facts(xids: &[record::Xid], title: Option<u32>) -> Nvidia {

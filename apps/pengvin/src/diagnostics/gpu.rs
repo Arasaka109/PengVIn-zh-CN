@@ -213,10 +213,8 @@ pub fn collect(evidence: &Evidence<'_>) -> Collected {
     stood.extend(amd.reached.take());
     let nvidia = nvidia::facts(&evidence.kernel.xids, evidence.title_pid);
     let on_nvidia = evidence.gpus.iter().any(|gpu| gpu.vendor == NVIDIA);
-    if device_lost && on_nvidia && nvidia.xids.is_empty() {
-        stood.push(nvidia::silence(kernel.as_deref()));
-    }
     if device_lost && on_nvidia {
+        stood.extend(nvidia::wrote(kernel.as_deref(), !nvidia.xids.is_empty()));
         stood.extend(evidence.log.and_then(nvidia::refused));
     }
     let memory = memory::facts(

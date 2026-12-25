@@ -1511,7 +1511,7 @@ fn unsent((address, target): (u64, u64)) -> String {
         if let Some(wait) = front.waits.iter().find(|wait| !ready(std::slice::from_ref(wait))) {
             let _ = write!(told, " at {} that waits for {}", wait.fence.submitted_value(), wait.value);
         } else if let Some(Hold::Memory(gate)) = &front.hold {
-            tell_gate(&mut told, gate, &lines);
+            tell_gate(&mut told, gate, &lines, order);
         }
     }
     let whose = if here { "PengVIn holds the work that reaches it" } else { "PengVIn does not hold the work that reaches it" };
@@ -1527,7 +1527,7 @@ fn queue_name(lines: &[&Line], at: usize) -> String {
     format!("{lane}{}", char::from(b'a' + before.min(25) as u8))
 }
 
-fn tell_gate(told: &mut String, gate: &Gate, lines: &[&Line]) {
+fn tell_gate(told: &mut String, gate: &Gate, lines: &[&Line], order: &Order) {
     let mut bytes = [0; 8];
     if crumbs::peek(gate.at, &mut bytes[..if gate.wide { 8 } else { 4 }]) {
         let value = u64::from_le_bytes(bytes);
@@ -1537,22 +1537,32 @@ fn tell_gate(told: &mut String, gate: &Gate, lines: &[&Line]) {
             return;
         }
     }
-    let _ = write!(told, " that waits for {}", gate.reference);
-    let writes = |pending: &Pending| {
-        pending.dependencies.marks.iter().any(|mark| {
+    let _ = write!(told, " that waits for {}{}", if gate.func == 3 { "exactly " } else { "" }, gate.reference);
+    let written = |pending: &Pending| {
+        pending.dependencies.marks.iter().find_map(|mark| {
             Mark { released_in: None, value: mark.value, wide: mark.wide, sem: 0, point: 0, seq: 0 }
                 .shows(mark.at, gate)
-                .is_some_and(|value| gate.met(value))
+                .filter(|&value| gate.met(value))
         })
     };
-    let writer = lines.iter().enumerate().find_map(|(at, line)| Some((at, line.ops.iter().position(writes)?)));
+    let writer = lines
+        .iter()
+        .enumerate()
+        .find_map(|(at, line)| line.ops.iter().enumerate().find_map(|(before, op)| Some((at, before, written(op)?))));
     match writer {
-        Some((at, before)) => {
+        Some((at, before, value)) => {
             let _ = write!(told, " from queue {} after {before}", queue_name(lines, at));
+            if value & gate.mask != gate.reference {
+                let _ = write!(told, " as {}", value & gate.mask);
+            }
         }
         None if published_covers(gate) => told.push_str(" from the title"),
         None if marker_written(gate) => told.push_str(" from a list not handed in"),
         None => told.push_str(" from nowhere"),
+    }
+    let sent = order.marks.get(&gate.at).into_iter().flatten().filter_map(|mark| Some((mark.seq, mark.shows(gate.at, gate)?))).max();
+    if let Some((_, value)) = sent {
+        let _ = write!(told, " last sent {}", value & gate.mask);
     }
 }
 

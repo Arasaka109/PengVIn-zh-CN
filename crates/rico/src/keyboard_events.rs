@@ -4159,14 +4159,14 @@ fn typing_screen(walking: bool, script_triggers: bool, pad_in_use: bool) -> bool
 
 fn report_phase(found: bool, control: bool, menu: bool) {
     static POLLS: AtomicU32 = AtomicU32::new(0);
-    static FOCUSED: AtomicBool = AtomicBool::new(true);
+    static IN_FRONT: AtomicBool = AtomicBool::new(true);
     if !pengvin_core::diagnostics::perf::title::on() {
         return;
     }
     if POLLS.fetch_add(1, Relaxed).is_multiple_of(4) {
-        FOCUSED.store(pengvin_win32::window::focused(), Relaxed);
+        IN_FRONT.store(pengvin_win32::window::focused() && !pengvin_win32::window::hidden(), Relaxed);
     }
-    pengvin_core::diagnostics::perf::title::input(found, control, menu, FOCUSED.load(Relaxed));
+    pengvin_core::diagnostics::perf::title::input(found, control, menu, IN_FRONT.load(Relaxed));
 }
 
 const RESUMING: Duration = Duration::from_millis(500);

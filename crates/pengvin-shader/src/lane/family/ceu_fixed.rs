@@ -14,6 +14,7 @@ const LEAST_CONE: usize = 10;
 const LEAST_CHOICE: usize = 8;
 const CLOSE: f64 = 1e-6;
 const TABLE: u32 = 1 << 31;
+const MOST_FIELDS: usize = 2;
 
 pub(super) struct Fixed;
 
@@ -203,11 +204,52 @@ impl Idiom for Fixed {
     }
 }
 
+struct Field {
+    from: u32,
+    bits: u32,
+    by: u32,
+}
+
+fn stepped(row: &[u32], shift: u32) -> Option<(Vec<Field>, u32)> {
+    let first = row[0] >> shift;
+    let steps: Vec<u32> = (0..row.len().ilog2()).map(|bit| (row[1 << bit] >> shift).wrapping_sub(first)).collect();
+    let even = row.iter().enumerate().all(|(k, &bits)| {
+        let sum = steps.iter().enumerate().filter(|(bit, _)| k >> bit & 1 != 0).fold(first, |sum, (_, &step)| sum.wrapping_add(step));
+        sum == bits >> shift
+    });
+    if !even || steps.iter().any(|&step| step != 0 && !step.is_power_of_two()) {
+        return None;
+    }
+    let mut fields: Vec<Field> = Vec::new();
+    for (bit, step) in steps.iter().enumerate().filter(|(_, step)| **step != 0) {
+        let (bit, by) = (bit as u32, step.trailing_zeros());
+        match fields.last_mut() {
+            Some(held) if held.from + held.bits == bit && held.by + held.bits == by => held.bits += 1,
+            _ => fields.push(Field { from: bit, bits: 1, by }),
+        }
+    }
+    (fields.len() <= MOST_FIELDS).then_some((fields, first))
+}
+
 fn listed(f: &mut Func, index: V, row: &[u32]) -> V {
     if let [bits] = row {
         return f.word(*bits);
     }
     let shift = row.iter().fold(0u32, |all, bits| all | bits).trailing_zeros().min(31);
+    if let Some((fields, first)) = stepped(row, shift) {
+        let mut sum = f.word(0);
+        for Field { from, bits, by } in fields {
+            let (from, mask, by) = (f.word(from), f.word((1 << bits) - 1), f.word(by));
+            let own = f.u(Op::Shr, &[index, from]);
+            let own = f.u(Op::And, &[own, mask]);
+            let own = f.u(Op::Shl, &[own, by]);
+            sum = f.u(Op::IAdd, &[sum, own]);
+        }
+        let first = f.word(first);
+        let value = f.u(Op::IAdd, &[sum, first]);
+        let shift = f.word(shift);
+        return f.u(Op::Shl, &[value, shift]);
+    }
     let last = f.word(row.len() as u32 - 1);
     let mut args = Args::new();
     args.push(f.u(Op::And, &[index, last]));

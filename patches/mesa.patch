@@ -49315,6 +49315,7 @@ diff --git a/src/nouveau/vulkan/meson.build b/src/nouveau/vulkan/meson.build
    'cl/nvk_query.cl',
    'cl/nvk_copy_indirect.cl',
 diff --git a/src/nouveau/vulkan/nvk_cmd_buffer.h b/src/nouveau/vulkan/nvk_cmd_buffer.h
+index 2261c84..30475ff 100644
 --- a/src/nouveau/vulkan/nvk_cmd_buffer.h
 +++ b/src/nouveau/vulkan/nvk_cmd_buffer.h
 @@ -25,10 +25,13 @@ struct nvk_cbuf;
@@ -49766,7 +49767,7 @@ diff --git a/src/nouveau/vulkan/nvk_cmd_buffer.h b/src/nouveau/vulkan/nvk_cmd_bu
  VkResult nvk_cmd_buffer_alloc_mem(struct nvk_cmd_buffer *cmd,
                                    bool force_gart,
                                    struct nvk_cmd_mem **mem_out);
-@@ -411,12 +738,36 @@ VkResult nvk_cmd_buffer_upload_data(struct nvk_cmd_buffer *cmd,
+@@ -411,12 +738,32 @@ VkResult nvk_cmd_buffer_upload_data(struct nvk_cmd_buffer *cmd,
  
  VkResult nvk_cmd_buffer_alloc_qmd(struct nvk_cmd_buffer *cmd,
                                    uint32_t size, uint32_t alignment,
@@ -49777,10 +49778,6 @@ diff --git a/src/nouveau/vulkan/nvk_cmd_buffer.h b/src/nouveau/vulkan/nvk_cmd_bu
                              const VkDependencyInfo *dep,
                              bool wait);
  
-+/* Macros read memory in order with the methods before them, the barrier's wait
-+ * for idle included, and need the membar alone.  The host fetches push segments
-+ * ahead of the methods and has to wait for the channel itself.
-+ */
 +#define NVK_INDIRECT_MME  (1 << 0)
 +#define NVK_INDIRECT_HOST (1 << 1)
 +#define NVK_INDIRECT_COMPUTE_MME (1 << 2)
@@ -49803,7 +49800,7 @@ diff --git a/src/nouveau/vulkan/nvk_cmd_buffer.h b/src/nouveau/vulkan/nvk_cmd_bu
  void nvk_cmd_invalidate_deps(struct nvk_cmd_buffer *cmd,
                               uint32_t dep_count,
                               const VkDependencyInfo *deps);
-@@ -442,13 +793,14 @@ nvk_cmd_buffer_get_cbuf_descriptor_addr(struct nvk_cmd_buffer *cmd,
+@@ -442,13 +789,14 @@ nvk_cmd_buffer_get_cbuf_descriptor_addr(struct nvk_cmd_buffer *cmd,
  
  VkResult nvk_cmd_flush_cs_qmd(struct nvk_cmd_buffer *cmd,
                                const struct nvk_cmd_state *state,
@@ -49819,7 +49816,7 @@ diff --git a/src/nouveau/vulkan/nvk_cmd_buffer.h b/src/nouveau/vulkan/nvk_cmd_bu
  
  void nvk_cmd_dispatch_shader(struct nvk_cmd_buffer *cmd,
                               struct nvk_shader *shader,
-@@ -475,6 +827,18 @@ void nvk_cmd_copy_memory_to_image_ce(struct nvk_cmd_buffer *cmd,
+@@ -475,6 +823,18 @@ void nvk_cmd_copy_memory_to_image_ce(struct nvk_cmd_buffer *cmd,
                                       const VkCopyDeviceMemoryImageInfoKHR *pCopyMemoryInfo);
  void nvk_cmd_copy_image_to_memory_ce(struct nvk_cmd_buffer *cmd,
                                       const VkCopyDeviceMemoryImageInfoKHR *pCopyMemoryInfo);
@@ -62471,6 +62468,7 @@ diff --git a/src/nouveau/vulkan/nvk_buffer_view.c b/src/nouveau/vulkan/nvk_buffe
        features |= VK_FORMAT_FEATURE_2_VERTEX_BUFFER_BIT;
  
 diff --git a/src/nouveau/vulkan/nvk_cmd_buffer.c b/src/nouveau/vulkan/nvk_cmd_buffer.c
+index 168e00a..e511f4c 100644
 --- a/src/nouveau/vulkan/nvk_cmd_buffer.c
 +++ b/src/nouveau/vulkan/nvk_cmd_buffer.c
 @@ -15,6 +15,7 @@
@@ -63196,7 +63194,7 @@ diff --git a/src/nouveau/vulkan/nvk_cmd_buffer.c b/src/nouveau/vulkan/nvk_cmd_bu
        struct nv_push *p = nvk_cmd_buffer_push(cmd, 8);
        uint32_t last_subchannel = nvk_cmd_buffer_last_subchannel(cmd);
  
-@@ -706,15 +1058,117 @@ nvk_cmd_flush_wait_dep(struct nvk_cmd_buffer *cmd,
+@@ -706,15 +1058,116 @@ nvk_cmd_flush_wait_dep(struct nvk_cmd_buffer *cmd,
           P_NV906F_MEM_OP_B(p, {.operation = OPERATION_L2_SYSMEM_INVALIDATE});
        }
     }
@@ -63268,9 +63266,10 @@ diff --git a/src/nouveau/vulkan/nvk_cmd_buffer.c b/src/nouveau/vulkan/nvk_cmd_bu
 +            !(nvk_cmd_buffer_engines(cmd) & NVKMD_ENGINE_3D))
 +      readers = (readers & ~NVK_INDIRECT_MME) | NVK_INDIRECT_COMPUTE_MME;
 +
-+   const uint8_t due = cmd->indirect_pending & readers;
++   uint8_t due = cmd->indirect_pending & readers;
 +   if (likely(!due))
 +      return;
++   due |= cmd->indirect_pending & NVK_INDIRECT_HOST;
 +   cmd->indirect_pending &= ~due;
 +   cmd->indirect_told &= ~due;
 +
@@ -63299,8 +63298,6 @@ diff --git a/src/nouveau/vulkan/nvk_cmd_buffer.c b/src/nouveau/vulkan/nvk_cmd_bu
 +
 +      if ((due & NVK_INDIRECT_COMPUTE_MME) &&
 +          pdev->info.cls_compute >= AMPERE_COMPUTE_B) {
-+         if (!(due & NVK_INDIRECT_HOST))
-+            __push_immd(p, SUBC_NVA0C0, NVC56F_WFI, 0);
 +         P_IMMD(p, NVC7C0, MME_DMA_SYSMEMBAR, 0);
 +         cmd->stats[NVK_CMD_MME_FENCES]++;
 +      }
@@ -63319,7 +63316,7 @@ diff --git a/src/nouveau/vulkan/nvk_cmd_buffer.c b/src/nouveau/vulkan/nvk_cmd_bu
  
     enum nvk_barrier barriers = 0;
  
-@@ -723,13 +1177,13 @@ nvk_cmd_invalidate_deps(struct nvk_cmd_buffer *cmd,
+@@ -723,13 +1176,13 @@ nvk_cmd_invalidate_deps(struct nvk_cmd_buffer *cmd,
  
        for (uint32_t i = 0; i < dep->memoryBarrierCount; i++) {
           const VkMemoryBarrier2 *bar = &dep->pMemoryBarriers[i];
@@ -63335,7 +63332,7 @@ diff --git a/src/nouveau/vulkan/nvk_cmd_buffer.c b/src/nouveau/vulkan/nvk_cmd_bu
                                               bar->dstAccessMask);
  
           if (bar->dstQueueFamilyIndex == VK_QUEUE_FAMILY_FOREIGN_EXT)
-@@ -738,7 +1192,7 @@ nvk_cmd_invalidate_deps(struct nvk_cmd_buffer *cmd,
+@@ -738,7 +1191,7 @@ nvk_cmd_invalidate_deps(struct nvk_cmd_buffer *cmd,
  
        for (uint32_t i = 0; i < dep->imageMemoryBarrierCount; i++) {
           const VkImageMemoryBarrier2 *bar = &dep->pImageMemoryBarriers[i];
@@ -63344,7 +63341,7 @@ diff --git a/src/nouveau/vulkan/nvk_cmd_buffer.c b/src/nouveau/vulkan/nvk_cmd_bu
                                               bar->dstAccessMask);
  
           if (bar->dstQueueFamilyIndex == VK_QUEUE_FAMILY_FOREIGN_EXT)
-@@ -750,7 +1204,7 @@ nvk_cmd_invalidate_deps(struct nvk_cmd_buffer *cmd,
+@@ -750,7 +1203,7 @@ nvk_cmd_invalidate_deps(struct nvk_cmd_buffer *cmd,
        if (mem_barriers_info) {
           for (uint32_t i = 0; i < mem_barriers_info->memoryRangeBarrierCount; i++) {
              const VkMemoryRangeBarrierKHR *bar = &mem_barriers_info->pMemoryRangeBarriers[i];
@@ -63353,7 +63350,7 @@ diff --git a/src/nouveau/vulkan/nvk_cmd_buffer.c b/src/nouveau/vulkan/nvk_cmd_bu
                                                  bar->dstAccessMask);
  
              if (bar->dstQueueFamilyIndex == VK_QUEUE_FAMILY_FOREIGN_EXT)
-@@ -759,20 +1213,74 @@ nvk_cmd_invalidate_deps(struct nvk_cmd_buffer *cmd,
+@@ -759,20 +1212,74 @@ nvk_cmd_invalidate_deps(struct nvk_cmd_buffer *cmd,
        }
     }
  
@@ -63433,7 +63430,7 @@ diff --git a/src/nouveau/vulkan/nvk_cmd_buffer.c b/src/nouveau/vulkan/nvk_cmd_bu
     if (!barriers)
        return;
  
-@@ -811,8 +1319,27 @@ nvk_cmd_invalidate_deps(struct nvk_cmd_buffer *cmd,
+@@ -811,8 +1318,27 @@ nvk_cmd_invalidate_deps(struct nvk_cmd_buffer *cmd,
         dev->vk.enabled_features.pipelineFragmentShadingRate)
        P_IMMD(p, NVC597, INVALIDATE_RASTER_CACHE_NO_WFI, 0);
  
@@ -63463,7 +63460,7 @@ diff --git a/src/nouveau/vulkan/nvk_cmd_buffer.c b/src/nouveau/vulkan/nvk_cmd_bu
        if (nvk_cmd_buffer_last_subchannel(cmd) == SUBC_NVA097) {
           P_IMMD(p, NVA097, INVALIDATE_SHADER_CACHES_NO_WFI, {
              .global_data = (barriers & NVK_BARRIER_INVALIDATE_SHADER_DATA) != 0,
-@@ -827,6 +1354,7 @@ nvk_cmd_invalidate_deps(struct nvk_cmd_buffer *cmd,
+@@ -827,6 +1353,7 @@ nvk_cmd_invalidate_deps(struct nvk_cmd_buffer *cmd,
     }
  
     if (barriers & NVK_BARRIER_HOST_WFI_FLUSH_SYSMEM) {
@@ -63471,7 +63468,7 @@ diff --git a/src/nouveau/vulkan/nvk_cmd_buffer.c b/src/nouveau/vulkan/nvk_cmd_bu
        uint32_t last_subchannel = nvk_cmd_buffer_last_subchannel(cmd);
        if (pdev->info.cls_eng3d >= HOPPER_A) {
           __push_immd(p, last_subchannel, NVC86F_WFI, 0);
-@@ -840,27 +1368,112 @@ nvk_cmd_invalidate_deps(struct nvk_cmd_buffer *cmd,
+@@ -840,27 +1367,112 @@ nvk_cmd_invalidate_deps(struct nvk_cmd_buffer *cmd,
        }
     }
  
@@ -63601,7 +63598,7 @@ diff --git a/src/nouveau/vulkan/nvk_cmd_buffer.c b/src/nouveau/vulkan/nvk_cmd_bu
  }
  
  static void
-@@ -872,6 +1485,10 @@ nvk_cmd_image_layout_transition(struct nvk_cmd_buffer *cmd,
+@@ -872,6 +1484,10 @@ nvk_cmd_image_layout_transition(struct nvk_cmd_buffer *cmd,
        if (bar->oldLayout == VK_IMAGE_LAYOUT_UNDEFINED &&
            bar->newLayout != VK_IMAGE_LAYOUT_UNDEFINED) {
           VK_FROM_HANDLE(nvk_image, image, bar->image);
@@ -63612,7 +63609,7 @@ diff --git a/src/nouveau/vulkan/nvk_cmd_buffer.c b/src/nouveau/vulkan/nvk_cmd_bu
           /*
            * zcull hardware kills the context if we try to LOAD_ZCULL on garbage
            * data. Handle this by initializing the zcull data to zero.
-@@ -882,15 +1499,59 @@ nvk_cmd_image_layout_transition(struct nvk_cmd_buffer *cmd,
+@@ -882,15 +1498,59 @@ nvk_cmd_image_layout_transition(struct nvk_cmd_buffer *cmd,
     }
  }
  
@@ -63674,7 +63671,7 @@ diff --git a/src/nouveau/vulkan/nvk_cmd_buffer.c b/src/nouveau/vulkan/nvk_cmd_bu
  }
  
  void
-@@ -907,8 +1568,10 @@ nvk_cmd_bind_shaders(struct vk_command_buffer *vk_cmd,
+@@ -907,8 +1567,10 @@ nvk_cmd_bind_shaders(struct vk_command_buffer *vk_cmd,
           container_of(shaders[i], struct nvk_shader, vk);
  
        if (shader != NULL) {
@@ -63687,7 +63684,7 @@ diff --git a/src/nouveau/vulkan/nvk_cmd_buffer.c b/src/nouveau/vulkan/nvk_cmd_bu
        }
  
        if (stages[i] == MESA_SHADER_COMPUTE ||
-@@ -944,23 +1607,11 @@ nvk_cmd_dirty_cbufs_for_descriptors(struct nvk_cmd_buffer *cmd,
+@@ -944,23 +1606,11 @@ nvk_cmd_dirty_cbufs_for_descriptors(struct nvk_cmd_buffer *cmd,
     u_foreach_bit(g, groups) {
        struct nvk_cbuf_group *group = &cmd->state.gfx.cbuf_groups[g];
  
@@ -63715,7 +63712,7 @@ diff --git a/src/nouveau/vulkan/nvk_cmd_buffer.c b/src/nouveau/vulkan/nvk_cmd_bu
           }
        }
     }
-@@ -1057,6 +1708,7 @@ nvk_bind_descriptor_sets(struct nvk_cmd_buffer *cmd,
+@@ -1057,6 +1707,7 @@ nvk_bind_descriptor_sets(struct nvk_cmd_buffer *cmd,
     }
     assert(dyn_buffer_end <= NVK_MAX_DYNAMIC_BUFFERS);
     assert(next_dyn_offset <= info->dynamicOffsetCount);
@@ -63723,7 +63720,7 @@ diff --git a/src/nouveau/vulkan/nvk_cmd_buffer.c b/src/nouveau/vulkan/nvk_cmd_bu
  
     for (int i = 0; i < 4; i++)
        nvk_descriptor_state_set_root_array(cmd, desc, dynamic_buffers[i],
-@@ -1346,8 +1998,8 @@ nvk_cmd_buffer_get_cbuf_addr(struct nvk_cmd_buffer *cmd,
+@@ -1346,8 +1997,8 @@ nvk_cmd_buffer_get_cbuf_addr(struct nvk_cmd_buffer *cmd,
  
     case NVK_CBUF_TYPE_SHADER_DATA:
        *addr_out = (struct nvk_buffer_address) {

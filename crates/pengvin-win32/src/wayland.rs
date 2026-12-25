@@ -317,6 +317,7 @@ struct WindowState {
     preferred_scale: Option<u32>,
     destination: Option<(u32, u32)>,
     destination_sent: Option<(u32, u32)>,
+    hidden: bool,
     keyboard_focus: bool,
     keys_down: Vec<u32>,
     keyboard_layout: Option<crate::keyboard_layout::Layout>,
@@ -360,6 +361,7 @@ impl WindowState {
             preferred_scale: None,
             destination: None,
             destination_sent: None,
+            hidden: false,
             keyboard_focus: false,
             keys_down: Vec::new(),
             keyboard_layout: None,
@@ -633,9 +635,10 @@ impl WindowState {
         }
     }
 
-    fn on_toplevel_configure(&mut self, width: i32, height: i32) {
+    fn on_toplevel_configure(&mut self, width: i32, height: i32, hidden: bool) {
         self.pending_width = width;
         self.pending_height = height;
+        self.hidden = hidden;
     }
 
     fn on_surface_configure(&mut self) -> (u32, u32) {
@@ -1382,7 +1385,7 @@ unsafe extern "C" fn dispatch_registry(
                     bind(interface::<wl_compositor::WlCompositor>(), version.min(4));
             }
             b"xdg_wm_base" if proxies.xdg_wm_base.is_null() => {
-                let p = bind(interface::<xdg_wm_base::XdgWmBase>(), version.min(1));
+                let p = bind(interface::<xdg_wm_base::XdgWmBase>(), version.min(6));
                 if !p.is_null() {
                     (wl.proxy_add_dispatcher)(
                         p,
@@ -1639,7 +1642,14 @@ unsafe extern "C" fn dispatch_xdg_toplevel(
     match opcode as u16 {
         xdg_toplevel::EVT_CONFIGURE_OPCODE => {
             let (w, h) = unsafe { ((*args).i, (*args.add(1)).i) };
-            inner.state().on_toplevel_configure(w, h);
+            let states = match unsafe { (*args.add(2)).a.as_ref() } {
+                Some(array) if !array.data.is_null() => unsafe {
+                    std::slice::from_raw_parts(array.data.cast::<u32>(), array.size / size_of::<u32>())
+                },
+                _ => &[],
+            };
+            let hidden = states.contains(&xdg_toplevel::State::Suspended.into());
+            inner.state().on_toplevel_configure(w, h, hidden);
         }
         xdg_toplevel::EVT_CLOSE_OPCODE => {
             inner.state().on_toplevel_close();
@@ -2334,6 +2344,10 @@ impl Display {
 
     pub fn focused(&self) -> bool {
         self.inner.state().keyboard_focus
+    }
+
+    pub fn hidden(&self) -> bool {
+        self.inner.state().hidden
     }
 
     pub fn keys_down(&self) -> Vec<u8> {
