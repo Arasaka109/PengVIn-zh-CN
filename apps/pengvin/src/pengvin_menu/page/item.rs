@@ -426,6 +426,9 @@ unsafe extern "win64" fn push_binding_action(this: *mut PengActionItem, path: us
 }
 
 fn follow(setting: &Setting) {
+    if setting.note.is_some() {
+        PENDING_INFO_REFRESH.store(true, Ordering::SeqCst);
+    }
     match setting.after {
         Then::Nothing => {}
         Then::Dependents => sync_dependent_rows_in_place(),

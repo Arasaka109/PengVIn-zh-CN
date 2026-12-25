@@ -461,6 +461,24 @@ core::arch::global_asm!(
     "mov eax, 1",
     "ret",
     ".size pengvin_linux_guarded_slots32, . - pengvin_linux_guarded_slots32",
+    ".globl pengvin_linux_guarded_rows32",
+    ".hidden pengvin_linux_guarded_rows32",
+    ".type pengvin_linux_guarded_rows32, @function",
+    "pengvin_linux_guarded_rows32:",
+    "mfence",
+    "2:",
+    "mov rax, qword ptr [rsi]",
+    "movntdqa xmm0, xmmword ptr [rax]",
+    "movntdqa xmm1, xmmword ptr [rax + 16]",
+    "movdqu xmmword ptr [rdi], xmm0",
+    "movdqu xmmword ptr [rdi + 16], xmm1",
+    "add rsi, 8",
+    "add rdi, 32",
+    "dec rdx",
+    "jnz 2b",
+    "mov eax, 1",
+    "ret",
+    ".size pengvin_linux_guarded_rows32, . - pengvin_linux_guarded_rows32",
     ".globl pengvin_linux_guarded_exit",
     ".hidden pengvin_linux_guarded_exit",
     ".type pengvin_linux_guarded_exit, @function",
@@ -581,6 +599,7 @@ unsafe extern "C" {
         offsets: *const u32,
         count: usize,
     ) -> u32;
+    fn pengvin_linux_guarded_rows32(to: *mut u8, from: *const u64, count: usize) -> u32;
     fn pengvin_linux_guarded_exit();
     fn pengvin_linux_guarded_zero_lines(at: *mut u8, lines: usize) -> usize;
     fn pengvin_linux_guarded_zero_exit();
@@ -708,6 +727,16 @@ pub(crate) fn read_slots32(at: usize, offsets: &[u32], out: &mut [u8]) -> bool {
         block += n;
     }
     true
+}
+
+pub(crate) fn read_rows32(at: &[u64], out: &mut [[u8; 32]]) -> bool {
+    if at.is_empty() {
+        return true;
+    }
+    if at.len() > out.len() || install().is_err() {
+        return false;
+    }
+    unsafe { pengvin_linux_guarded_rows32(out.as_mut_ptr().cast(), at.as_ptr(), at.len()) != 0 }
 }
 
 /// # Safety

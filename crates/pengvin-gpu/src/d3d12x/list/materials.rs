@@ -92,6 +92,10 @@ impl Pages {
 
 impl CommandList {
     pub(super) fn flush_compute_pass(&mut self) {
+        self.measured = None;
+        self.close_launches();
+        self.close_swarms();
+        self.flush_hits();
         self.flush_joined();
         self.flush_materials();
     }

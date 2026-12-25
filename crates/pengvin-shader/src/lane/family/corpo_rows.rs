@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use crate::lane::maps::{HashMap, HashSet};
+use crate::lane::maps::HashMap;
 
 use super::super::flow::swap_values;
 use super::super::ir::*;
@@ -9,13 +9,10 @@ use super::{Idiom, Seen, Site, Sum};
 use crate::spirv::{ShaderOptions, ShaderStage};
 
 const ROW: u32 = 16;
-const PAIR: u32 = 8;
 const DEEP: u32 = 8;
-const FEWEST_WORDS: usize = 3;
 const FEWEST_BYTES: u32 = 12;
 
 pub(super) struct Rows;
-pub(super) struct Spans;
 pub(super) struct Straddles;
 
 #[derive(Clone)]
@@ -140,23 +137,11 @@ fn either(f: &mut Func, all: &[V]) -> V {
     any
 }
 
-fn checked(f: &Func, inside: V) -> bool {
-    let of = f.args(inside);
-    match f.op(inside) {
-        Op::BAnd => of.iter().any(|&part| checked(f, part)),
-        Op::UCmp(Cmp::Eq | Cmp::Ne) => {
-            let low = |v: V| f.is(v, ROW - 1) || f.is(v, PAIR - 1);
-            f.is(of[1], 0) && f.op(of[0]) == Op::And && low(f.args(of[0])[1])
-        }
-        _ => false,
-    }
-}
-
 fn whole_words(seen: &Seen, v: V) -> Option<Piece> {
     let f = seen.f;
     let own = piece(f, v)?;
     let split = seen.uses(v).values.iter().all(|&u| matches!(f.op(u), Op::Part(_)));
-    (split && !checked(f, f.args(v)[1])).then_some(own)
+    split.then_some(own)
 }
 
 fn together(ways: &Ways, list: Vec<V>, loose: bool) -> Vec<Vec<V>> {
@@ -314,121 +299,6 @@ impl Idiom for Rows {
         for &v in &site.values {
             let home = f.insts[v.0 as usize].home;
             f.blocks[home as usize].body.retain(|&x| x != v);
-        }
-        swap_values(f, &swaps);
-        Ok(())
-    }
-}
-
-impl Idiom for Spans {
-    fn name(&self) -> &'static str {
-        "neighbours read in one row where their buffer starts on one"
-    }
-
-    fn find(&self, seen: &Seen) -> Vec<Site> {
-        let f = seen.f;
-        if seen.opts.stage != ShaderStage::Compute {
-            return Vec::new();
-        }
-        let mut places: BTreeMap<(V, Option<V>), Vec<(V, Piece)>> = BTreeMap::new();
-        for (_, v) in seen.body() {
-            if let Some(own) = whole_words(seen, v) {
-                places.entry((own.base, own.index)).or_default().push((v, own));
-            }
-        }
-        places.retain(|_, held| held.len() > 1);
-        if places.is_empty() {
-            return Vec::new();
-        }
-        let ways = Ways::of(seen);
-        let mut out = Vec::new();
-        for ((base, _), held) in places {
-            let loose = read_only(f, seen.opts, base);
-            let mut rows: BTreeMap<u32, Vec<V>> = BTreeMap::new();
-            for (v, own) in &held {
-                if own.fixed % ROW + own.bytes <= ROW {
-                    rows.entry(own.fixed / ROW).or_default().push(*v);
-                }
-            }
-            let (values, pieces): (Vec<V>, Vec<Piece>) = held.into_iter().unzip();
-            if Grid::of(f, &pieces).is_some() {
-                continue;
-            }
-            let mut taken: HashSet<V> = HashSet::default();
-            for (row, list) in rows {
-                for values in together(&ways, list, loose).into_iter().filter(|group| group.len() >= FEWEST_WORDS) {
-                    taken.extend(&values);
-                    out.push(Site { words: vec![ROW * row, ROW], values, ..Site::default() });
-                }
-            }
-            let mut pairs: BTreeMap<u32, Vec<V>> = BTreeMap::new();
-            for (&v, own) in values.iter().zip(&pieces) {
-                if own.bytes == PAIR / 2 && !taken.contains(&v) {
-                    pairs.entry(own.fixed / PAIR).or_default().push(v);
-                }
-            }
-            for (at, list) in pairs {
-                for values in together(&ways, list, loose).into_iter().filter(|group| group.len() > 1) {
-                    out.push(Site { words: vec![PAIR * at, PAIR], values, ..Site::default() });
-                }
-            }
-        }
-        out
-    }
-
-    fn rewrite(&self, f: &mut Func, site: &Site, _: &ShaderOptions) -> Result<(), Refused> {
-        let &[start, unit] = &site.words[..] else { return refuse("a row of memory with no measure") };
-        let pieces: Option<Vec<Piece>> = site.values.iter().map(|&v| piece(f, v)).collect();
-        let Some(pieces) = pieces else { return refuse("a row of memory read another way") };
-        let (base, index) = (pieces[0].base, pieces[0].index);
-        let fits = |own: &Piece| (own.base, own.index) == (base, index) && own.fixed >= start && own.fixed - start + own.bytes <= unit;
-        if !pieces.iter().all(fits) {
-            return refuse("a row of memory in two places");
-        }
-        let lead = site.values[0];
-        let home = f.insts[lead.0 as usize].home;
-        let Some(spot) = f.blocks[home as usize].body.iter().position(|&v| v == lead) else {
-            return refuse("a row of memory no longer read");
-        };
-        let low = if f.op(base) == Op::Join64 { f.args(base)[0] } else { f.u(Op::Low64, &[base]) };
-        let all = index.map_or(low, |index| f.u(Op::Or, &[low, index]));
-        let (last, zero) = (f.word(unit - 1), f.word(0));
-        let past = f.u(Op::And, &[all, last]);
-        let level = f.b(Op::UCmp(Cmp::Eq), &[past, zero]);
-        if f.constant(level).is_some() {
-            return refuse("a row of memory whose start is known");
-        }
-        let apart = f.not(level);
-        let mut checks: Vec<V> = Vec::new();
-        for &v in &site.values {
-            let inside = f.args(v)[1];
-            if !checks.contains(&inside) {
-                checks.push(inside);
-            }
-        }
-        let whole = either(f, &checks);
-        let reads = f.and(level, whole);
-        let mut at = index.map_or(base, |index| f.pure(Op::Add64, Ty::U64, &[base, index]));
-        if start != 0 {
-            let start = f.word(start);
-            at = f.pure(Op::Add64, Ty::U64, &[at, start]);
-        }
-        let dwords = (unit / 4) as u8;
-        let op = Op::Memory { dwords, align: unit as u8, coherent: false, fixed: false };
-        let row = f.raw(op, Ty::Words(dwords), Args::from_slice(&[at, reads]), home);
-        f.only_where(row, f.insts[lead.0 as usize].guard);
-        f.blocks[home as usize].body.insert(spot, row);
-        let mut swaps = HashMap::default();
-        for (&v, own) in site.values.iter().zip(&pieces) {
-            let inside = f.args(v)[1];
-            for k in 0..own.bytes / 4 {
-                let old = f.part(v, k as u8);
-                let word = f.part(row, ((own.fixed - start) / 4 + k) as u8);
-                let word = if inside == whole { word } else { f.select(inside, word, zero) };
-                swaps.insert(old, f.u(Op::Or, &[word, old]));
-            }
-            let own = f.and(inside, apart);
-            f.insts[v.0 as usize].args[1] = own;
         }
         swap_values(f, &swaps);
         Ok(())

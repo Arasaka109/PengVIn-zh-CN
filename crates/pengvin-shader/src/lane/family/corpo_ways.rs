@@ -5,7 +5,7 @@ use super::super::ir::*;
 use super::super::pass::{Facts, learn};
 use super::Seen;
 use crate::native::ResourceType;
-use crate::spirv::{DispatchRows, ShaderOptions};
+use crate::spirv::ShaderOptions;
 
 pub(in crate::lane) struct Ways<'a> {
     seen: &'a Seen<'a>,
@@ -44,11 +44,7 @@ pub(super) fn fails(f: &Func, facts: &Facts, c: V) -> bool {
 fn user(f: &Func, opts: &ShaderOptions, table: V) -> Option<u32> {
     let word = match f.op(table) {
         Op::Push(word) => u32::from(word),
-        Op::PushAt if opts.dispatch_grid => {
-            let at = f.args(table)[0];
-            let field = if f.op(at) == Op::IAdd { f.constant(f.args(at)[1])? } else { 0 };
-            DispatchRows::COMMON as u32 + field
-        }
+        Op::Row(word) => return Some(word.into()),
         _ => return None,
     };
     word.checked_sub(opts.user_sgpr_base)

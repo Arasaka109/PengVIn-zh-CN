@@ -596,7 +596,7 @@ fn unit(a: [f32; 3]) -> [f32; 3] {
     a.map(|v| v / dot(a, a).sqrt())
 }
 
-fn bound(table: u32, slot: u64) -> Option<Arc<NativeImage>> {
+pub(crate) fn bound(table: u32, slot: u64) -> Option<Arc<NativeImage>> {
     let (va, 0, id) = release_slots::view_of(&words(u64::from(table) + slot * 32)?)? else {
         return None;
     };

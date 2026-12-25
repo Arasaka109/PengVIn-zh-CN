@@ -134,6 +134,15 @@ enum Place {
     Push(Offset),
     Block(u32, Option<u32>),
     Deref { deref: u32, channel: Option<(u32, u32)> },
+    Variable(u32),
+    Parts(Rc<[Rc<Place>]>),
+}
+
+/// How an inlined function that ends in more than one place tells its caller so.
+#[derive(Clone)]
+struct Ends {
+    over: u32,
+    value: Option<Rc<Place>>,
 }
 
 #[derive(Clone, Debug)]
@@ -189,6 +198,10 @@ struct Writer<'a> {
     reached: HashMap<u32, bool>,
     returned: Option<Value>,
     inlined: u32,
+    locals: Vec<u32>,
+    ends: HashMap<u32, Option<Ends>>,
+    ending: Option<Ends>,
+    left: usize,
 }
 
 fn push(out: &mut Vec<u32>, op: u32, words: &[u32]) {
@@ -334,6 +347,10 @@ impl<'a> Writer<'a> {
             reached: HashMap::new(),
             returned: None,
             inlined: 0,
+            locals: Vec::new(),
+            ends: HashMap::new(),
+            ending: None,
+            left: 0,
         }
     }
 
@@ -488,7 +505,7 @@ impl<'a> Writer<'a> {
         let mut words = vec![id, class];
         words.extend([d.location.unwrap_or(NONE), d.builtin.unwrap_or(NONE), d.component | d.index << 8, d.flags]);
         let mut of = ty;
-        while let Ty::Array(inner, n) = self.ty(of)? {
+        while let Ty::Array(inner, n) | Ty::Matrix(inner, n) = self.ty(of)? {
             lens.push(*n);
             of = *inner;
         }
@@ -725,10 +742,151 @@ impl<'a> Writer<'a> {
         }
     }
 
+    fn whole(&self, ty: u32) -> bool {
+        match self.types.get(&ty) {
+            Some(Ty::Struct(_)) => false,
+            Some(&(Ty::Array(of, _) | Ty::Matrix(of, _))) => self.whole(of),
+            _ => true,
+        }
+    }
+
+    fn spread(&mut self, ty: u32, class: u32, lens: &[u32]) -> Result<Rc<Place>, Refused> {
+        Ok(Rc::new(match self.ty(ty)?.clone() {
+            Ty::Struct(members) if lens.is_empty() => {
+                let parts: Result<Vec<Rc<Place>>, Refused> = members.into_iter().map(|member| self.spread(member, class, lens)).collect();
+                Place::Parts(parts?.into())
+            }
+            _ if self.whole(ty) => {
+                let id = self.fresh();
+                self.declare_variable(id, class, &Decorated::default(), lens.to_vec(), ty, None)?;
+                Place::Variable(id)
+            }
+            other => return Err(format!("a variable of {other:?}")),
+        }))
+    }
+
+    fn reached_place(&mut self, place: &Rc<Place>) -> Rc<Place> {
+        let Place::Variable(id) = **place else { return place.clone() };
+        let deref = self.fresh();
+        self.emit(DEREF_VARIABLE, &[deref, id]);
+        Rc::new(Place::Deref { deref, channel: None })
+    }
+
+    fn ends_early(&mut self, function: u32, body: &Body) -> Result<Option<Ends>, Refused> {
+        if let Some(ends) = self.ends.get(&function) {
+            return Ok(ends.clone());
+        }
+        let returns: Vec<u32> = body
+            .blocks
+            .iter()
+            .filter(|block| matches!(self.code.insts[block.end - 1].op, OP_RETURN | OP_RETURN_VALUE))
+            .map(|block| block.label)
+            .collect();
+        let ends = if returns.len() > 1 || returns.iter().any(|&at| self.within(body, at)) {
+            let over = self.fresh();
+            push(&mut self.head, VARIABLE, &[over, SC_FUNCTION, NONE, NONE, 0, 0, 1 | 1 << 8 | 3 << 16, 0]);
+            let (begin, _) = self.ranges[&function];
+            let gives = self.code.insts[begin].ty;
+            let value = match self.ty(gives)? {
+                Ty::Void => None,
+                _ => Some(self.spread(gives, SC_FUNCTION, &[])?),
+            };
+            Some(Ends { over, value })
+        } else {
+            None
+        };
+        self.ends.insert(function, ends.clone());
+        Ok(ends)
+    }
+
+    /// Whether a loop or a selection holds this block, which no path reaches past its merge.
+    fn within(&self, body: &Body, to: u32) -> bool {
+        body.blocks.iter().any(|block| {
+            let inst = block.end.checked_sub(2).filter(|&k| k > block.start).map(|k| self.code.insts[k]);
+            let Some(merge) = inst.filter(|inst| matches!(inst.op, OP_SELECTION_MERGE | OP_LOOP_MERGE)) else { return false };
+            let past = body.at[&self.code.args(&merge)[0]];
+            let mut seen = vec![false; body.blocks.len()];
+            seen[past] = true;
+            let mut stack = body.blocks[body.at[&block.label]].succs.to_vec();
+            while let Some(at) = stack.pop() {
+                if !std::mem::replace(&mut seen[at], true) {
+                    if body.blocks[at].label == to {
+                        return true;
+                    }
+                    stack.extend(&body.blocks[at].succs);
+                }
+            }
+            false
+        })
+    }
+
+    fn tell(&mut self, over: u32, on: bool) {
+        let deref = self.fresh();
+        self.emit(DEREF_VARIABLE, &[deref, over]);
+        let on = self.literal(1, &[u64::from(on)]);
+        self.emit(STORE_DEREF, &[deref, on, NONE]);
+    }
+
+    fn told(&mut self, over: u32) -> u32 {
+        let (deref, id) = (self.fresh(), self.fresh());
+        self.emit(DEREF_VARIABLE, &[deref, over]);
+        self.emit(LOAD_DEREF, &[id, 1 | 1 << 8, deref]);
+        id
+    }
+
+    fn leave(&mut self, ends: &Ends, value: Option<u32>) -> Result<(), Refused> {
+        if let (Some(place), Some(value)) = (&ends.value, value) {
+            let value = self.value(value)?;
+            self.put(place, &value, 0, 0)?;
+        }
+        self.tell(ends.over, true);
+        self.left += 1;
+        if !self.loops.is_empty() {
+            self.emit(BREAK, &[]);
+        }
+        Ok(())
+    }
+
+    fn falls(body: &Body, from: u32, to: u32) -> bool {
+        let to = body.at[&to];
+        let mut seen = vec![false; body.blocks.len()];
+        let mut stack = vec![body.at[&from]];
+        while let Some(at) = stack.pop() {
+            if at == to {
+                return true;
+            }
+            if !std::mem::replace(&mut seen[at], true) {
+                stack.extend(&body.blocks[at].succs);
+            }
+        }
+        false
+    }
+
+    /// What comes after a selection or a loop some path may have returned from.
+    fn after(&mut self, body: &Body, at: u32, end: Option<u32>, maybe: bool) -> Result<bool, Refused> {
+        let Some(ends) = self.ending.clone().filter(|_| maybe) else { return self.walk(body, at, end) };
+        let over = self.told(ends.over);
+        if !self.loops.is_empty() {
+            self.emit(IF, &[over, 0]);
+            self.emit(BREAK, &[]);
+            self.emit(END_IF, &[]);
+            return self.walk(body, at, end);
+        }
+        self.emit(IF, &[over, 0]);
+        self.emit(ELSE, &[]);
+        self.walk(body, at, end)?;
+        self.emit(END_IF, &[]);
+        Ok(true)
+    }
+
     fn function(&mut self, id: u32) -> Result<(), Refused> {
         self.known.clear();
         self.undefined.clear();
         self.parts.clear();
+        self.ends.clear();
+        for local in std::mem::take(&mut self.locals) {
+            self.globals.remove(&local);
+        }
         for (constant, value) in self.specialized.clone() {
             let entry = id == self.module.entry;
             if entry {
@@ -813,6 +971,7 @@ impl<'a> Writer<'a> {
             {
                 let args = self.code.args(&merge);
                 let (after, next) = (args[0], args[1]);
+                let left = self.left;
                 self.reached.insert(after, false);
                 self.reached.insert(next, false);
                 self.emit(LOOP, &[]);
@@ -828,6 +987,9 @@ impl<'a> Writer<'a> {
                 self.emit(END_LOOP, &[]);
                 if !self.reached[&after] {
                     return Ok(false);
+                }
+                if self.left != left {
+                    return self.after(body, after, end, true);
                 }
                 at = after;
                 continue;
@@ -850,17 +1012,30 @@ impl<'a> Writer<'a> {
                     let condition = self.def(condition)?;
                     if let Some((after, control)) = after {
                         self.reached.insert(after, false);
-                        self.open.extend(end);
-                        self.emit(IF, &[condition, control]);
-                        self.arm(body, at, yes, Some(after))?;
-                        self.emit(ELSE, &[]);
-                        self.arm(body, at, no, Some(after))?;
-                        self.emit(END_IF, &[]);
-                        if end.is_some() {
-                            self.open.pop();
+                        let left = self.left;
+                        let falls = [yes, no].map(|arm| Self::falls(body, arm, after));
+                        let nested = self.ending.is_some() && self.loops.is_empty() && falls[0] != falls[1];
+                        for (k, arm) in [yes, no].into_iter().enumerate() {
+                            if k == 0 { self.emit(IF, &[condition, control]) } else { self.emit(ELSE, &[]) }
+                            let before = self.left;
+                            self.open.extend(end);
+                            self.arm(body, at, arm, Some(after))?;
+                            if end.is_some() {
+                                self.open.pop();
+                            }
+                            if nested && falls[k] && self.reached[&after] {
+                                self.after(body, after, end, self.left != before)?;
+                            }
                         }
+                        self.emit(END_IF, &[]);
                         if !self.reached[&after] {
                             return Ok(false);
+                        }
+                        if nested {
+                            return Ok(true);
+                        }
+                        if self.left != left && self.loops.is_empty() {
+                            return self.after(body, after, end, true);
                         }
                         at = after;
                         continue;
@@ -895,6 +1070,7 @@ impl<'a> Writer<'a> {
                 }
                 (OP_SWITCH, &[selector, default, ref cases @ ..]) => {
                     let (after, _) = after.ok_or("a switch without a merge")?;
+                    let left = self.left;
                     self.reached.insert(after, false);
                     self.open.extend(end);
                     self.switch(body, at, selector, default, cases, after)?;
@@ -903,6 +1079,9 @@ impl<'a> Writer<'a> {
                     }
                     if !self.reached[&after] {
                         return Ok(false);
+                    }
+                    if self.left != left && self.loops.is_empty() {
+                        return self.after(body, after, end, true);
                     }
                     at = after;
                 }
@@ -919,7 +1098,9 @@ impl<'a> Writer<'a> {
                     return Ok(false);
                 }
                 (OP_RETURN, _) => {
-                    if self.inlined == 0 {
+                    if let Some(ends) = self.ending.clone() {
+                        self.leave(&ends, None)?;
+                    } else if self.inlined == 0 {
                         self.emit(RETURN, &[]);
                     } else if end.is_some() || !self.loops.is_empty() {
                         return Err("a return inside an inlined function's flow".into());
@@ -927,6 +1108,10 @@ impl<'a> Writer<'a> {
                     return Ok(false);
                 }
                 (OP_RETURN_VALUE, &[value]) => {
+                    if let Some(ends) = self.ending.clone() {
+                        self.leave(&ends, Some(value))?;
+                        return Ok(false);
+                    }
                     if end.is_some() || !self.loops.is_empty() {
                         return Err("a return inside an inlined function's flow".into());
                     }
@@ -1398,8 +1583,25 @@ impl<'a> Writer<'a> {
 
     fn local(&mut self, inst: &Inst, init: Option<u32>) -> Result<(), Refused> {
         let ty = self.pointee(inst.ty)?;
+        if !self.whole(ty) {
+            let place = match self.globals.get(&inst.id) {
+                Some(Value::Pointer(place)) => place.clone(),
+                _ => {
+                    let place = self.spread(ty, SC_FUNCTION, &[])?;
+                    self.globals.insert(inst.id, Value::Pointer(place.clone()));
+                    self.locals.push(inst.id);
+                    place
+                }
+            };
+            if let Some(init) = init {
+                let value = self.value(init)?;
+                self.put(&place, &value, 0, 0)?;
+            }
+            return Ok(());
+        }
         let init = init.filter(|init| !matches!(self.constants.get(init), Some((_, Constant::Undefined))));
         if self.globals.insert(inst.id, Value::None).is_none() {
+            self.locals.push(inst.id);
             self.variable(inst.id, SC_FUNCTION, ty, init.filter(|_| self.inlined == 0))?;
         }
         if self.inlined > 0
@@ -1425,14 +1627,25 @@ impl<'a> Writer<'a> {
             self.set(param, value);
         }
         let body = self.body(function);
+        let ends = self.ends_early(function, &body)?;
+        if let Some(ends) = &ends {
+            self.tell(ends.over, false);
+        }
         let loops = std::mem::take(&mut self.loops);
         let open = std::mem::take(&mut self.open);
+        let ending = std::mem::replace(&mut self.ending, ends.clone());
+        let left = self.left;
         self.inlined += 1;
         self.walk(&body, body.blocks[0].label, None)?;
         self.inlined -= 1;
+        self.left = left;
+        self.ending = ending;
         self.loops = loops;
         self.open = open;
-        if let Some(value) = self.returned.take() {
+        if let Some(place) = ends.and_then(|ends| ends.value) {
+            let value = self.take(inst.ty, &place, &[])?;
+            self.set(inst, value);
+        } else if let Some(value) = self.returned.take() {
             self.set(inst, value);
         }
         Ok(())
@@ -1463,6 +1676,9 @@ impl<'a> Writer<'a> {
 
     fn chain(&mut self, base: u32, path: &[u32]) -> Result<Place, Refused> {
         let mut place = (*self.place(base)?).clone();
+        if let Place::Variable(_) = place {
+            place = (*self.reached_place(&Rc::new(place))).clone();
+        }
         let mut ty = self.pointee(self.type_of(base)?)?;
         for &index in path {
             let (next, of) = match (place, self.ty(ty)?.clone()) {
@@ -1482,6 +1698,34 @@ impl<'a> Writer<'a> {
                         let to = self.fresh();
                         self.emit(OP_I_ADD, &[to, 64 | 1 << 8, address, by]);
                         to
+                    };
+                    (Place::Global { address, access }, of)
+                }
+                (Place::Global { address, access }, Ty::Array(of, _)) => {
+                    let stride = self.strides.get(&ty).copied().ok_or("an array without a stride")?;
+                    let by = match self.scalar(index) {
+                        Some(_) => u64::from(self.word(index)?) * u64::from(stride),
+                        None => u64::MAX,
+                    };
+                    let by = match by {
+                        0 => None,
+                        u64::MAX => {
+                            let index = self.def(index)?;
+                            let (wide, stride) = (self.fresh(), self.literal(64, &[u64::from(stride)]));
+                            self.emit(OP_U_CONVERT, &[wide, 64 | 1 << 8, index]);
+                            let by = self.fresh();
+                            self.emit(OP_I_MUL, &[by, 64 | 1 << 8, wide, stride]);
+                            Some(by)
+                        }
+                        by => Some(self.literal(64, &[by])),
+                    };
+                    let address = match by {
+                        None => address,
+                        Some(by) => {
+                            let to = self.fresh();
+                            self.emit(OP_I_ADD, &[to, 64 | 1 << 8, address, by]);
+                            to
+                        }
                     };
                     (Place::Global { address, access }, of)
                 }
@@ -1510,7 +1754,12 @@ impl<'a> Writer<'a> {
                 (Place::Deref { deref, channel: None }, Ty::Vector(of, n)) if self.scalar(index).is_some() => {
                     (Place::Deref { deref, channel: Some((self.word(index)?, n)) }, of)
                 }
-                (Place::Deref { deref, channel: None }, Ty::Array(of, _) | Ty::Vector(of, _)) => {
+                (Place::Parts(parts), Ty::Struct(members)) => {
+                    let k = self.word(index)? as usize;
+                    let part = self.reached_place(&parts[k]);
+                    ((*part).clone(), members[k])
+                }
+                (Place::Deref { deref, channel: None }, Ty::Array(of, _) | Ty::Matrix(of, _) | Ty::Vector(of, _)) => {
                     let index = self.def(index)?;
                     let id = self.fresh();
                     self.emit(DEREF_ARRAY, &[id, deref, index]);
@@ -1534,18 +1783,24 @@ impl<'a> Writer<'a> {
     }
 
     fn load(&mut self, ty: u32, from: u32, how: &[u32]) -> Result<Value, Refused> {
-        let (extra, align) = Self::how(how)?;
         let place = self.place(from)?;
-        if let (&Place::Deref { deref, channel: None }, &Ty::Array(of, n)) = (&*place, self.ty(ty)?) {
+        self.take(ty, &place, how)
+    }
+
+    fn take(&mut self, ty: u32, place: &Rc<Place>, how: &[u32]) -> Result<Value, Refused> {
+        let (extra, align) = Self::how(how)?;
+        let place = self.reached_place(place);
+        if let (Place::Parts(parts), Ty::Struct(members)) = (&*place, self.ty(ty)?.clone()) {
+            let values: Result<Vec<Value>, Refused> = parts.iter().zip(members).map(|(part, of)| self.take(of, part, how)).collect();
+            return Ok(Value::Many(values?.into()));
+        }
+        if let (&Place::Deref { deref, channel: None }, &(Ty::Array(of, n) | Ty::Matrix(of, n))) = (&*place, self.ty(ty)?) {
             let mut parts = Vec::new();
             for k in 0..n {
                 let index = self.literal(32, &[u64::from(k)]);
                 let at = self.fresh();
                 self.emit(DEREF_ARRAY, &[at, deref, index]);
-                let (bits, n) = self.shape(of)?;
-                let id = self.fresh();
-                self.emit(LOAD_DEREF, &[id, bits | n << 8, at]);
-                parts.push(Value::One(id));
+                parts.push(self.take(of, &Rc::new(Place::Deref { deref: at, channel: None }), how)?);
             }
             return Ok(Value::Many(parts.into()));
         }
@@ -1565,7 +1820,7 @@ impl<'a> Writer<'a> {
                 self.emit(LOAD_DEREF, &[id, bits | n << 8, deref]);
                 return Ok(Value::One(self.channel(id, bits, k)));
             }
-            Place::Block(..) => return Err("a load of a whole block".into()),
+            Place::Block(..) | Place::Variable(_) | Place::Parts(_) => return Err("a load of a whole block".into()),
         }
         Ok(Value::One(id))
     }
@@ -1579,6 +1834,15 @@ impl<'a> Writer<'a> {
 
     fn put(&mut self, place: &Place, value: &Value, extra: u32, align: u32) -> Result<(), Refused> {
         match (place, value) {
+            (Place::Variable(_), _) => {
+                let place = self.reached_place(&Rc::new(place.clone()));
+                self.put(&place, value, extra, align)?;
+            }
+            (Place::Parts(places), Value::Many(parts)) => {
+                for (place, part) in places.iter().zip(parts.iter()) {
+                    self.put(place, part, extra, align)?;
+                }
+            }
             (&Place::Global { address, access }, &Value::One(value)) => {
                 self.emit(STORE_GLOBAL, &[value, address, access | extra, align]);
             }

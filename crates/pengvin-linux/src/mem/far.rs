@@ -258,6 +258,10 @@ pub fn covers(at: usize, len: usize) -> bool {
     FAR.get().is_some_and(|far| [far.at.start, far.twin].iter().any(|&start| at < start + far.at.len() && start < at + len))
 }
 
+pub fn holds(at: usize, len: usize) -> bool {
+    FAR.get().is_some() && (at & !(UNIT - 1)..at + len).step_by(UNIT).filter_map(entry).any(|entry| entry.load(Ordering::Relaxed) != 0)
+}
+
 /// Keeps a unit at its title address while the card may write it.
 #[derive(Debug)]
 pub struct Direct(usize);

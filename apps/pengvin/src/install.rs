@@ -497,6 +497,8 @@ pub struct Build {
 pub struct Offer {
     pub commit: String,
     pub notes: String,
+    /// Whether the currently installed commit appears in the channel's release history.
+    pub installed_in_history: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -535,7 +537,9 @@ fn parse_history(text: &str, current: &str) -> Result<Releases, Failure> {
     let mut offer = (current != short(newest)).then(|| Offer {
         commit: short(newest).to_owned(),
         notes: String::new(),
+        installed_in_history: false,
     });
+    let mut installed_in_history = false;
     let mut installed_notes = String::new();
     let mut previous = Vec::new();
     for record in history.split('\0') {
@@ -548,6 +552,7 @@ fn parse_history(text: &str, current: &str) -> Result<Releases, Failure> {
         }
         let message = fields.next().unwrap_or_default().trim();
         if short(commit) == current {
+            installed_in_history = true;
             installed_notes = message.to_owned();
         } else if commit == newest {
             if let Some(offer) = &mut offer {
@@ -561,6 +566,9 @@ fn parse_history(text: &str, current: &str) -> Result<Releases, Failure> {
                 notes: previous_notes(message).to_owned(),
             });
         }
+    }
+    if let Some(offer) = &mut offer {
+        offer.installed_in_history = installed_in_history;
     }
     Ok(Releases { offer, installed_notes, previous })
 }

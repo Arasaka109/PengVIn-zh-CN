@@ -4,7 +4,7 @@
 
 use std::ffi::{CStr, c_char, c_void};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 pub type PfnSysvVoid = unsafe extern "C" fn();
 pub type PfnWin64Void = unsafe extern "win64" fn();
@@ -44,6 +44,35 @@ pub struct MemoryHooks {
 }
 
 pub static MEMORY_HOOKS: OnceLock<MemoryHooks> = OnceLock::new();
+
+/// The device zeroes memory on request (`VK_EXT_zero_initialize_device_memory`).
+pub static ZEROES_MEMORY: AtomicBool = AtomicBool::new(false);
+
+const VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO: u32 = 1_000_060_000;
+const VK_MEMORY_ALLOCATE_ZERO_INITIALIZE_BIT_EXT: u32 = 0x8;
+
+#[repr(C)]
+struct VkMemoryAllocateFlagsInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    flags: u32,
+    device_mask: u32,
+}
+
+/// Whether a `VkMemoryAllocateInfo`'s chain has its flags already: it may have them only once.
+///
+/// # Safety
+/// `next` is null or a chain of Vulkan structures.
+unsafe fn has_flags(mut next: *const c_void) -> bool {
+    // SAFETY: each structure of the chain starts with its type and the next one.
+    while let Some(header) = unsafe { next.cast::<VkOutHeader>().as_ref() } {
+        if header.s_type == VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO {
+            return true;
+        }
+        next = header.p_next.cast_const().cast();
+    }
+    false
+}
 
 #[repr(C)]
 struct VkMemoryAllocateInfo {
@@ -241,8 +270,25 @@ macro_rules! def_vk_thunks {
             thunk
         }
 
+        /// Every DLL gets zeroed memory where the driver has it: AMD's frame generation reads images of its own before it wrote
+        /// them. amdgpu wipes card memory, Nouveau doesn't, and there every other generated frame could be warped.
         unsafe extern "win64" fn told_allocate(device: usize, info: *const c_void, alloc: Allocator, out: *mut u64) -> i32 {
-            let result = unsafe { wrappers::vkAllocateMemory(device, info, alloc, out) };
+            // SAFETY: the DLL's VkMemoryAllocateInfo, whose chain the copy keeps, and `zeroed` live through the call.
+            let result = unsafe {
+                let asked = &*info.cast::<VkMemoryAllocateInfo>();
+                let zeroed = VkMemoryAllocateFlagsInfo {
+                    s_type: VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
+                    p_next: asked.p_next,
+                    flags: VK_MEMORY_ALLOCATE_ZERO_INITIALIZE_BIT_EXT,
+                    device_mask: 0,
+                };
+                let zeroes = ZEROES_MEMORY.load(Ordering::Relaxed) && !has_flags(asked.p_next);
+                let info = VkMemoryAllocateInfo {
+                    p_next: if zeroes { (&raw const zeroed).cast() } else { asked.p_next },
+                    ..*asked
+                };
+                wrappers::vkAllocateMemory(device, (&raw const info).cast(), alloc, out)
+            };
             if result == 0 && let Some(h) = MEMORY_HOOKS.get() {
                 unsafe { (h.allocated)(device, *out, (*info.cast::<VkMemoryAllocateInfo>()).allocation_size) };
             }

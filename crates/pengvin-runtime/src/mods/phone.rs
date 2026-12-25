@@ -7,6 +7,7 @@ use pengvin_mod::phone::{
     CLOSED_AWAY, CLOSED_BACK, CLOSED_CALL, CLOSED_MENU, CLOSED_UNDRAWN, ICON_MOST, PhoneApi, PhoneApp, PhoneState,
     PhoneTile,
 };
+use pengvin_mod::Utf8;
 
 use super::{ModContext, mod_ctx, natives};
 use super::callbacks::{Callbacks, HookKind};
@@ -98,6 +99,39 @@ unsafe extern "C" fn prepare(ctx: usize) -> bool {
     unsafe { mod_ctx(ctx) }.is_some_and(|c| !c.calls.closed()) && phone::prepare()
 }
 
+/// A name the phone can show.
+///
+/// # Safety
+/// What `name` lends can be read.
+pub(super) unsafe fn name(name: Utf8) -> Option<String> {
+    // SAFETY: as the caller promises.
+    let name = unsafe { name.text(MOST_NAME) }.filter(|n| !n.is_empty() && !n.contains(char::is_control));
+    name.map(str::to_owned)
+}
+
+/// The picture of the title's of `key`, or of the RGBA `pixels`; none when their sizes cannot be.
+///
+/// # Safety
+/// `pixels` is null or as many as `width` and `height` say.
+pub(super) unsafe fn face(key: u64, pixels: *const u8, (width, height): (u32, u32)) -> Option<Face> {
+    let icon = if pixels.is_null() {
+        None
+    } else {
+        if !(1..=ICON_MOST).contains(&width) || !(1..=ICON_MOST).contains(&height) {
+            return None;
+        }
+        let len = width as usize * height as usize * 4;
+        // SAFETY: as the caller promises.
+        let rgba = unsafe { std::slice::from_raw_parts(pixels, len) }.to_vec();
+        Some(Icon { width, height, rgba })
+    };
+    Some(match (key, icon) {
+        (0, None) => Face::Stock,
+        (0, Some(icon)) => Face::Own(icon),
+        (key, icon) => Face::Title(key, icon),
+    })
+}
+
 /// What `app` says of its tile; none when something of it cannot be.
 ///
 /// # Safety
@@ -108,31 +142,16 @@ unsafe fn listing(app: &PhoneApp) -> Option<Listing> {
         return None;
     }
     // SAFETY: as the caller promises.
-    let name = unsafe { app.name.text(MOST_NAME) }.filter(|n| !n.is_empty() && !n.contains(char::is_control))?;
-    let icon = if app.icon.is_null() {
-        None
-    } else {
-        let (width, height) = (app.icon_width, app.icon_height);
-        if !(1..=ICON_MOST).contains(&width) || !(1..=ICON_MOST).contains(&height) {
-            return None;
-        }
-        let len = width as usize * height as usize * 4;
-        // SAFETY: as the caller promises.
-        let rgba = unsafe { std::slice::from_raw_parts(app.icon, len) }.to_vec();
-        Some(Icon { width, height, rgba })
-    };
-    let face = match (app.title_icon, icon) {
-        (0, None) => Face::Stock,
-        (0, Some(icon)) => Face::Own(icon),
-        (key, icon) => Face::Title(key, icon),
-    };
+    let name = unsafe { name(app.name) }?;
+    // SAFETY: as the caller promises.
+    let face = unsafe { face(app.title_icon, app.icon, (app.icon_width, app.icon_height)) }?;
     let does = match app.title_app {
         0 if app.flags & PhoneApp::OVERLAY != 0 => Does::Overlays,
         0 => Does::Opens,
         id => Does::Title(id),
     };
     Some(Listing {
-        name: name.to_owned(),
+        name,
         face,
         locked: app.flags & PhoneApp::LOCKED != 0,
         mark: app.flags & PhoneApp::MARK != 0,

@@ -4067,6 +4067,14 @@ msgid ""
 msgstr "Limita o FPS do jogo para um movimento mais estável, enquanto os menus seguem a atualização da tela."
 
 #: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Settings and Help draw the world behind them, so without a limit they can use more power than playing."
+msgstr "As configurações e a ajuda desenham o mundo por trás; sem limite, podem gastar mais energia do que o jogo."
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "The cursor and the map move less smoothly at 30 FPS. Gameplay keeps its own limit."
+msgstr "O cursor e o mapa se movem com menos fluidez a 30 FPS. O jogo mantém o próprio limite."
+
+#: apps/pengvin/src/graphics_ui/impact.rs
 msgid "A lower cap frees up the GPU but can make controls feel slower."
 msgstr "Um limite menor alivia a GPU, mas pode deixar os controles mais lentos."
 
@@ -4475,8 +4483,8 @@ msgid "Can improve FPS when the GPU limits performance."
 msgstr "Pode melhorar o FPS quando a GPU limita o desempenho."
 
 #: apps/pengvin/src/graphics_ui/impact.rs
-msgid "Shortens the wait of frames that are late and leaves the others alone."
-msgstr "Encurta a espera dos quadros atrasados e não mexe nos outros."
+msgid "Spreads the delay of a late frame over the frames around it."
+msgstr "Distribui o atraso de um quadro atrasado pelos quadros ao redor."
 
 #: apps/pengvin/src/graphics_ui/impact.rs
 msgid "Off uses the earlier frame pacing."
@@ -9420,12 +9428,9 @@ msgid "Async compute"
 msgstr "Computação assíncrona"
 
 #: apps/pengvin/src/settings/experiments.rs
-msgid ""
-"With 6 to 8 recording threads, turn this off to run compute and graphics "
-"work in sequence."
+msgid "Turn this off to run compute and graphics work in sequence."
 msgstr ""
-"Com 6 a 8 threads de gravação, desligue para executar o trabalho de "
-"computação e o gráfico em sequência."
+"Desligue para executar o trabalho de computação e o gráfico em sequência."
 
 #: apps/pengvin/src/settings/experiments.rs
 msgid "Starts lighting earlier with the retail build's five recording threads."
@@ -9820,6 +9825,14 @@ msgstr ""
 "usam a taxa de atualização da tela."
 
 #: apps/pengvin/src/settings.rs
+msgid "Menu frame rate limit"
+msgstr "Limite de FPS nos menus"
+
+#: apps/pengvin/src/settings.rs
+msgid "Uses less power while the pause menu, map or settings are open."
+msgstr "Gasta menos energia com o menu de pausa, o mapa ou as configurações abertos."
+
+#: apps/pengvin/src/settings.rs
 msgid "Low latency"
 msgstr "Baixa latência"
 
@@ -10030,12 +10043,12 @@ msgid "Can raise the frame rate when the graphics card is the limit."
 msgstr "Pode aumentar a taxa de quadros quando a placa de vídeo é o limite."
 
 #: apps/pengvin/src/settings.rs
-msgid "Late-frame catch-up"
-msgstr "Recuperação de quadros atrasados"
+msgid "Even frame pacing"
+msgstr "Ritmo regular de quadros"
 
 #: apps/pengvin/src/settings.rs
-msgid "Shows late generated frames sooner, which can make motion less even."
-msgstr "Mostra antes os quadros gerados que atrasaram, o que pode deixar o movimento menos regular."
+msgid "Spaces generated frames more evenly."
+msgstr "Espaça os quadros gerados com mais regularidade."
 
 #: apps/pengvin/src/settings.rs
 msgid "Paced FSR 2×"
@@ -11721,10 +11734,6 @@ msgid "Install the headers of the kernel you are running (linux-headers or kerne
 msgstr "Instale os headers do kernel que você está usando (linux-headers ou kernel-devel) e tente de novo."
 
 #: apps/pengvin/src/setup/nouveau.rs
-msgid "Building the Nouveau module…"
-msgstr "Compilando o módulo Nouveau…"
-
-#: apps/pengvin/src/setup/nouveau.rs
 msgid "Downloading the kernel’s source…"
 msgstr "Baixando o código-fonte do kernel…"
 
@@ -11791,6 +11800,10 @@ msgstr "Baixando {name}…"
 #: apps/pengvin/src/setup/sdk.rs
 msgid "Downloading Apex NR FG Beta from Apex Compute…"
 msgstr "Baixando o Apex NR FG Beta da Apex Compute…"
+
+#: apps/pengvin/src/setup/tool.rs
+msgid "Install them outside the Distrobox. If your system is immutable, restart the computer afterwards."
+msgstr "Instale fora do Distrobox. Se o seu sistema for imutável, reinicie o computador depois."
 
 #: apps/pengvin/src/setup/tool.rs
 msgid "Run PengVIn in a Distrobox (install.sh sets one up)."
@@ -13026,3 +13039,19 @@ msgstr "Rust {version}"
 #: apps/pengvin/src/run/record.rs
 msgid "The graphics card did not recover. Restart the computer."
 msgstr "A placa de vídeo não se recuperou. Reinicie o computador."
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Delete {name}?"
+msgstr "Excluir {name}?"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Its saves stay on disk, and config.toml is backed up first."
+msgstr "Os saves dele continuam no disco, e o config.toml é copiado antes."
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Delete this profile"
+msgstr "Excluir este perfil"
+
+#: apps/pengvin/src/gui/mod.rs
+msgid "Deleted {name}. Backup: {path}"
+msgstr "{name} excluído. Cópia de segurança: {path}"

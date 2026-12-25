@@ -11,6 +11,9 @@
 #define COMPACT [[dont_unroll]]
 spirv_instruction(set = "RADV.alu", id = 1) float sine_turns(float angle);
 spirv_instruction(set = "RADV.alu", id = 2) float cosine_turns(float angle);
+#ifdef PENGVIN_NVK
+#include "nvk.glsl"
+#else
 spirv_instruction(set = "RADV.raw_desc", id = 7) uint raw_ld1(uint f, uvec4 d, uint vo, uint so, uint ix, uint b);
 spirv_instruction(set = "RADV.raw_desc", id = 7) uvec2 raw_ld2(uint f, uvec4 d, uint vo, uint so, uint ix, uint b);
 spirv_instruction(set = "RADV.raw_desc", id = 7) uvec3 raw_ld3(uint f, uvec4 d, uint vo, uint so, uint ix, uint b);
@@ -26,12 +29,18 @@ const uint RAW_W3 = 0x31016facu;
 const uint RAW_OOB_LEVEL = 0x30000000u;
 const uint RAW_W3 = 0x30016facu;
 #endif
+#endif
 
 layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
 
+#ifndef PENGVIN_ROWS
 layout(push_constant, std430) uniform Inputs {
     uint p[64];
 } root;
+#define userWords root.p
+#define dispatchGroup gl_WorkGroupID.x
+#define takeRow(index)
+#endif
 
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer Words {
     uint w[];
@@ -49,6 +58,64 @@ layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Des
 // Addressing and V# buffer helpers
 // ---------------------------------------------------------------------------
 
+#ifdef PENGVIN_NVK
+#define TypedDesc uvec3
+#define table_desc(slot, byte_off) tableRow(userWords[slot], byte_off)
+
+uvec4 bindless_desc(uint slot_idx) {
+    return moduleLoad4(titleTable(userWords[10]), slot_idx << 5u, true, 0u, 16u, FIXED);
+}
+
+uvec3 bindless_texels(uint slot_idx) {
+    return moduleLoad4(titleTable(userWords[10]), slot_idx << 5u, true, 16u, 16u, FIXED).xyz;
+}
+
+struct RawBuf {
+    Bytes bytes;
+};
+
+RawBuf to_raw_buf(uvec4 d) {
+    return RawBuf(bytesOf(d, 4u));
+}
+
+// Buffers of records of 48, 128 and 176 bytes start on 16.
+RawBuf to_row_buf(uvec4 d) {
+    return RawBuf(bytesOf(d, 16u));
+}
+
+uint raw_load_u32(RawBuf b, uint off) { return load1(b.bytes, off, 0u); }
+uvec2 raw_load_uvec2(RawBuf b, uint off) { return load2(b.bytes, off, 0u, 4u); }
+uvec3 raw_load_uvec3(RawBuf b, uint off) { return load3(b.bytes, off, 0u, 4u); }
+uvec4 raw_load_uvec4(RawBuf b, uint off) { return load4(b.bytes, off, 0u, 4u); }
+uvec4 row_load_uvec4(RawBuf b, uint off) { return load4(b.bytes, off, 0u, 16u); }
+#define scalar_load_u32(b, off) load1((b).bytes, off, 0u)
+#define scalar_load_uvec2(b, off) load2((b).bytes, off, 0u, 4u)
+#define scalar_load_uvec4(b, off) load4((b).bytes, off, 0u, 4u)
+#define scalar_load_row(b, off, at) load4((b).bytes, off, at, 16u)
+
+void raw_store_vec3(RawBuf b, uint off, vec3 v) {
+    store3(b.bytes, off, 0u, 4u, floatBitsToUint(v));
+}
+
+vec3 raw_load_vec3(RawBuf b, uint off) {
+    return uintBitsToFloat(raw_load_uvec3(b, off));
+}
+
+vec4 raw_load_vec4(RawBuf b, uint off) {
+    return uintBitsToFloat(row_load_uvec4(b, off));
+}
+
+void store_uav_outputs(uvec3 cell, uint out_stride, uint out_elem, uint packed_nt, bool write_vel, uint packed_vel) {
+    writeCell(cell, out_elem, uvec4(packed_nt));
+    if (write_vel) {
+        writeCell(cell, out_elem + 1u, uvec4(packed_vel));
+    }
+}
+#else
+#define TypedDesc uvec4
+#define bindless_texels bindless_desc
+#define to_row_buf to_raw_buf
+#define scalar_load_row(b, off, at) scalar_load_uvec4(b, (off) + (at))
 uint64_t title_va(uint64_t addr, uint64_t bytes) {
     return addr;
 }
@@ -62,11 +129,11 @@ uvec4 load_desc_at(uint64_t va) {
 }
 
 uvec4 table_desc(uint slot, uint byte_off) {
-    return load_desc_at(uint64_t(root.p[slot]) + uint64_t(byte_off));
+    return load_desc_at(uint64_t(userWords[slot]) + uint64_t(byte_off));
 }
 
 uvec4 bindless_desc(uint slot_idx) {
-    return load_desc_at(uint64_t(root.p[10]) + uint64_t(slot_idx << 5));
+    return load_desc_at(uint64_t(userWords[10]) + uint64_t(slot_idx << 5));
 }
 
 struct RawBuf {
@@ -189,12 +256,16 @@ void store_uav_outputs(uvec4 d, uint out_stride, uint out_elem, uint packed_nt, 
         format_store_splat_u32_idxen(d, out_elem + k, (k == 0u) ? packed_nt : packed_vel);
     }
 }
+#endif
 
 // ---------------------------------------------------------------------------
 // Math & float-semantics helpers (GFX10 float_mode = 0xc0)
 // ---------------------------------------------------------------------------
 
 uint f2u_sat(float a) {
+#ifdef PENGVIN_NVK
+    return uint(a);
+#else
     if (isnan(a) || a <= 0.0) {
         return 0u;
     }
@@ -202,6 +273,7 @@ uint f2u_sat(float a) {
         return 0xffffffffu;
     }
     return uint(a);
+#endif
 }
 
 float clamp01(float x) {
@@ -370,9 +442,9 @@ BoneMat3x4 load_bone(RawBuf palette, uint bone_idx) {
 BoneMat3x4 load_bone_scalar(RawBuf palette, uint bone_idx) {
     uint off = bone_idx * 48u;
     return BoneMat3x4(
-        uintBitsToFloat(scalar_load_uvec4(palette, off)),
-        uintBitsToFloat(scalar_load_uvec4(palette, off + 16u)),
-        uintBitsToFloat(scalar_load_uvec4(palette, off + 32u))
+        uintBitsToFloat(scalar_load_row(palette, off, 0u)),
+        uintBitsToFloat(scalar_load_row(palette, off, 16u)),
+        uintBitsToFloat(scalar_load_row(palette, off, 32u))
     );
 }
 
@@ -498,7 +570,7 @@ void apply_squash(RawBuf byte_buf, uint mat_off, BoneMat3x4 cur_skin, inout vec3
     vec3 m2 = uintBitsToFloat(scalar_load_uvec4(byte_buf, mbase + 32u)).xyz;
     vec3 m3 = uintBitsToFloat(scalar_load_uvec4(byte_buf, mbase + 48u)).xyz;
 
-    uint pbase = root.p[9] & ~3u;
+    uint pbase = userWords[9] & ~3u;
     vec4 P0 = uintBitsToFloat(scalar_load_uvec4(byte_buf, pbase));
     vec4 P1 = uintBitsToFloat(scalar_load_uvec4(byte_buf, pbase + 16u));
     vec4 P2 = uintBitsToFloat(scalar_load_uvec4(byte_buf, pbase + 32u));
@@ -684,18 +756,18 @@ void process_batch(
     uint out_idx = (out_base_raw & 0x00ffffffu) + gid;
 
     // Issue all wave-uniform batch metadata and table descriptors together in one SMEM burst.
-    uvec4 b0 = scalar_load_uvec4(batch_tbl, batch_off);
-    uvec4 b1 = scalar_load_uvec4(batch_tbl, batch_off + 16u);
-    uvec4 b2 = scalar_load_uvec4(batch_tbl, batch_off + 32u);
-    uvec4 b3 = scalar_load_uvec4(batch_tbl, batch_off + 48u);
+    uvec4 b0 = scalar_load_row(batch_tbl, batch_off, 0u);
+    uvec4 b1 = scalar_load_row(batch_tbl, batch_off, 16u);
+    uvec4 b2 = scalar_load_row(batch_tbl, batch_off, 32u);
+    uvec4 b3 = scalar_load_row(batch_tbl, batch_off, 48u);
     uvec2 remap_rigid = scalar_load_uvec2(batch_tbl, batch_off + 96u);
-    uvec4 bone_mat = scalar_load_uvec4(batch_tbl, batch_off + 112u);
+    uvec4 bone_mat = scalar_load_row(batch_tbl, batch_off, 112u);
     uvec2 world_prev_u = scalar_load_uvec2(batch_tbl, batch_off + 168u);
     RawBuf vb = to_raw_buf(bindless_desc(vb_slot));
-    RawBuf palette = to_raw_buf(table_desc(4u, 0x020u));
-    RawBuf world_tbl = to_raw_buf(table_desc(5u, 0x040u));
+    RawBuf palette = to_row_buf(table_desc(4u, 0x020u));
+    RawBuf world_tbl = to_row_buf(table_desc(5u, 0x040u));
 
-    bool flag_bit1 = (root.p[8] & 2u) != 0u;
+    bool flag_bit1 = (userWords[8] & 2u) != 0u;
     uint remap_off = flag_bit1 ? f2u_sat(uintBitsToFloat(remap_rigid.x)) : 0xffffffffu;
     bool is_rigid = (uintBitsToFloat(remap_rigid.y) != 0.0);
     uint bone_offset = f2u_sat(uintBitsToFloat(bone_mat.y));
@@ -756,7 +828,7 @@ void process_batch(
     }
 
     // 2. Optional bitset-rank bone index remap (only live bones need remapping)
-    bool do_squash = flag_bit1 && (remap_off == 0xffffffffu) && (bone_offset == 0u) && (root.p[9] != 0xffffffffu);
+    bool do_squash = flag_bit1 && (remap_off == 0xffffffffu) && (bone_offset == 0u) && (userWords[9] != 0xffffffffu);
     bool do_local_xform = (mat_off != 0xffffffffu) && flag_bit1 && !do_squash;
     RawBuf byte_buf;
     if (remap_off != 0xffffffffu || do_squash || do_local_xform) {
@@ -855,20 +927,20 @@ void process_batch(
     bool need_prev_skin = false;
     vec3 W0 = vec3(0.0), W1 = vec3(0.0), W2 = vec3(0.0), W3 = vec3(0.0);
     vec3 PW0 = vec3(0.0), PW1 = vec3(0.0), PW2 = vec3(0.0), PW3 = vec3(0.0);
-    uvec4 out_uav = bindless_desc(out_info & 0x00ffffffu);
+    TypedDesc out_uav = bindless_texels(out_info & 0x00ffffffu);
     if (write_vel) {
         world_idx = f2u_sat(uintBitsToFloat(world_prev_u.x));
         prev_bone_base = f2u_sat(uintBitsToFloat(world_prev_u.y));
         need_prev_skin = do_local_xform || (prev_bone_base != bone_base);
         uint w_off = world_idx << 7;
-        W0 = uintBitsToFloat(scalar_load_uvec4(world_tbl, w_off)).xyz;
-        W1 = uintBitsToFloat(scalar_load_uvec4(world_tbl, w_off + 16u)).xyz;
-        W2 = uintBitsToFloat(scalar_load_uvec4(world_tbl, w_off + 32u)).xyz;
-        W3 = uintBitsToFloat(scalar_load_uvec4(world_tbl, w_off + 48u)).xyz;
-        PW0 = uintBitsToFloat(scalar_load_uvec4(world_tbl, w_off + 64u)).xyz;
-        PW1 = uintBitsToFloat(scalar_load_uvec4(world_tbl, w_off + 80u)).xyz;
-        PW2 = uintBitsToFloat(scalar_load_uvec4(world_tbl, w_off + 96u)).xyz;
-        PW3 = uintBitsToFloat(scalar_load_uvec4(world_tbl, w_off + 112u)).xyz;
+        W0 = uintBitsToFloat(scalar_load_row(world_tbl, w_off, 0u)).xyz;
+        W1 = uintBitsToFloat(scalar_load_row(world_tbl, w_off, 16u)).xyz;
+        W2 = uintBitsToFloat(scalar_load_row(world_tbl, w_off, 32u)).xyz;
+        W3 = uintBitsToFloat(scalar_load_row(world_tbl, w_off, 48u)).xyz;
+        PW0 = uintBitsToFloat(scalar_load_row(world_tbl, w_off, 64u)).xyz;
+        PW1 = uintBitsToFloat(scalar_load_row(world_tbl, w_off, 80u)).xyz;
+        PW2 = uintBitsToFloat(scalar_load_row(world_tbl, w_off, 96u)).xyz;
+        PW3 = uintBitsToFloat(scalar_load_row(world_tbl, w_off, 112u)).xyz;
     }
 
     uint packed_nt = pack_normal_tangent(N, T, bitangent_sign);
@@ -906,14 +978,30 @@ void process_batch(
 }
 
 void main() {
-    uint gid = gl_GlobalInvocationID.x;
-    uint batch_start = root.p[6];
-    uint batch_count = root.p[7];
+    takeRow(gl_WorkGroupID.z);
+    uint gid = (dispatchGroup << 5u) + gl_LocalInvocationID.x;
+    uint batch_start = userWords[6];
+    uint batch_count = userWords[7];
     if (batch_count == 0u) {
         return;
     }
 
-    RawBuf batch_tbl = to_raw_buf(table_desc(4u, 0x1c0u));
+    RawBuf batch_tbl = to_row_buf(table_desc(4u, 0x1c0u));
+#ifdef PENGVIN_NVK
+    for (uint i = 0u; i < batch_count; i++) {
+        uvec4 range_vb = scalar_load_row(batch_tbl, (batch_start + i) * 176u, 64u);
+        if (gid >= range_vb.x && gid < range_vb.x + range_vb.y) {
+            batch_count = 0u;
+            batch_start += i;
+            break;
+        }
+    }
+    if (batch_count != 0u || batch_start == 0xffffffffu) {
+        return;
+    }
+    uvec4 range_vb = scalar_load_row(batch_tbl, batch_start * 176u, 64u);
+    process_batch(batch_tbl, batch_start, range_vb.x, range_vb.z, range_vb.w, gid);
+#else
     // 4-way batched SMEM search outside process_batch so multi-batch dispatches pay 4x fewer
     // SMEM waits and process_batch runs with wave-uniform batch_idx & range_vb.
     uint batch_idx = 0xffffffffu;
@@ -921,10 +1009,10 @@ void main() {
     uint i = 0u;
     for (; i + 3u < batch_count; i += 4u) {
         uint c0 = batch_start + i;
-        uvec4 rv0 = scalar_load_uvec4(batch_tbl, c0 * 176u + 64u);
-        uvec4 rv1 = scalar_load_uvec4(batch_tbl, (c0 + 1u) * 176u + 64u);
-        uvec4 rv2 = scalar_load_uvec4(batch_tbl, (c0 + 2u) * 176u + 64u);
-        uvec4 rv3 = scalar_load_uvec4(batch_tbl, (c0 + 3u) * 176u + 64u);
+        uvec4 rv0 = scalar_load_row(batch_tbl, c0 * 176u, 64u);
+        uvec4 rv1 = scalar_load_row(batch_tbl, (c0 + 1u) * 176u, 64u);
+        uvec4 rv2 = scalar_load_row(batch_tbl, (c0 + 2u) * 176u, 64u);
+        uvec4 rv3 = scalar_load_row(batch_tbl, (c0 + 3u) * 176u, 64u);
         if (batch_idx == 0xffffffffu) {
             if (gid >= rv0.x && gid < rv0.x + rv0.y) {
                 batch_idx = c0;
@@ -947,7 +1035,7 @@ void main() {
     if (!subgroupAll(batch_idx != 0xffffffffu)) {
         for (; i < batch_count; i++) {
             uint c = batch_start + i;
-            uvec4 rv = scalar_load_uvec4(batch_tbl, c * 176u + 64u);
+            uvec4 rv = scalar_load_row(batch_tbl, c * 176u, 64u);
             if (batch_idx == 0xffffffffu && gid >= rv.x && gid < rv.x + rv.y) {
                 batch_idx = c;
                 range_vb = rv;
@@ -970,4 +1058,5 @@ void main() {
             break;
         }
     }
+#endif
 }

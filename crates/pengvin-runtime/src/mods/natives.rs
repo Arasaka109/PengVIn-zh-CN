@@ -418,6 +418,7 @@ pub(super) unsafe extern "C" fn invoke(
     results: *mut u64,
     result_cap: usize,
 ) -> bool {
+    super::fibers::leave_if_ending();
     // SAFETY: forwarded against the published global registry.
     unsafe { invoke_in(REGISTRY.get(), hash, args, arg_count, results, result_cap) }
 }

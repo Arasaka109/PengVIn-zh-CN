@@ -3,15 +3,26 @@ use pengvin_game::archives::Host;
 use pengvin_win32::fs::{self, HANDLE};
 
 use super::disk::{self, Again};
-use super::{Files, ON_FILE_FAULT, noted};
+use super::{Files, ON_FILE_FAULT, OPENED_FILES, noted};
 
 const INDEX: u64 = 1 << 20;
+const DIRECT_FILE_HANDLE: usize = 0x30;
 
 pub const ARCHIVES: Host = Host { refused, unopened, pack_refused, note };
 
+fn direct_file(file: usize) -> Option<fs::Opened> {
+    if u32::try_from(file).is_ok() || !file.is_multiple_of(8) || file == usize::MAX {
+        return None;
+    }
+    let object = unsafe { *(file as *const usize) };
+    let ours = OPENED_FILES.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|(opened, _)| *opened == object);
+    ours.then(|| unsafe { *((file + DIRECT_FILE_HANDLE) as *const HANDLE) }).and_then(fs::opened)
+}
+
 fn refused(handle: HANDLE, name: &str, retry: &mut dyn FnMut() -> bool) {
-    let Some(open) = fs::opened(handle) else {
-        let note = format!("{name}: the index was refused (unknown file handle)");
+    let Some(open) = fs::opened(handle).or_else(|| direct_file(handle as usize)) else {
+        let found = if retry() { "was accepted when read again" } else { "was refused twice" };
+        let note = format!("{name}: the index {found} (unknown file handle)");
         tracing::warn!("archives: {note}");
         noted(note);
         return;

@@ -7,7 +7,7 @@ use crate::gfx10::{Fields, Instruction, NULL, Operand};
 use crate::native::{ResourceType, UsedResource, VERTEX_TABLE_ENTRIES};
 use crate::spirv::indexed_abi::{HEADER_SIGNED, HEADER_UNSIGNED, NUM_I32, NUM_U32};
 use crate::spirv::roots::{Root, Source};
-use crate::spirv::{DispatchRows, MESH_ROW_WORDS, ShaderStage};
+use crate::spirv::{MESH_ROW_WORDS, ShaderStage};
 
 type Done = Result<(), Refused>;
 pub(super) type Spot = (usize, usize);
@@ -530,6 +530,11 @@ impl Lane<'_> {
         if view.stride == Some(0) {
             return records;
         }
+        if let Some(stride) = view.stride {
+            let (most, stride) = (self.f.word(u32::MAX / stride), self.f.word(stride));
+            let records = self.f.u(Op::UMin, &[records, most]);
+            return self.f.u(Op::IMul, &[records, stride]);
+        }
         let (step, one) = (self.view_stride(view), self.f.word(1));
         let step = self.f.u(Op::UMax, &[step, one]);
         let bytes = self.f.u(Op::IMul, &[records, step]);
@@ -610,11 +615,11 @@ impl Lane<'_> {
     pub fn user_word(&self, v: V) -> Option<u32> {
         match self.f.op(v) {
             Op::Push(word) => Some(word.into()),
+            Op::Row(word) => Some(self.opts.user_sgpr_base + u32::from(word)),
             Op::PushAt => {
                 let at = self.f.args(v)[0];
                 let field = if self.f.op(at) == Op::IAdd { self.f.constant(self.f.args(at)[1])? } else { 0 };
-                let first = if self.opts.mesh_rows { MESH_ROW_WORDS.start } else { DispatchRows::COMMON };
-                Some(first as u32 + field)
+                Some(MESH_ROW_WORDS.start as u32 + field)
             }
             _ => None,
         }

@@ -3,7 +3,7 @@ use pengvin_shader::spirv::{CULL_AHEAD, CULL_BEHIND, CULL_OUTSIDE, CULL_SMALL, M
 use super::{CommandList, DrawCall, backend, bound, indirect, pipeline};
 
 const MOST: usize = 32;
-const KNOWN: u64 = 1 << 63;
+const KNOWN: u64 = backend::MESH_GROUPS_KNOWN;
 
 struct Launches {
     first: u64,
@@ -27,6 +27,16 @@ impl Launches {
 
 pub(super) fn native(vk: &backend::VkBackend) -> bool {
     backend::shader_target().nvk_ir && !vk.mesh_via_compute()
+}
+
+pub(super) fn tables() -> bool {
+    backend::get().is_some_and(|vk| {
+        native(vk)
+            && vk.fns.cmd_draw_mesh_table.is_some()
+            && vk.fns.cmd_draw_mesh_batch.is_some()
+            && !crate::d3d12x::marks::enabled()
+            && !timed()
+    })
 }
 
 pub(super) fn raw(va: u64, stride: u64, max: u32, count_va: u64) -> Option<DrawCall> {
@@ -85,12 +95,7 @@ impl CommandList {
         quad_mask: u64,
         marked: bool,
     ) -> bool {
-        let amplified = pso.users().iter().any(|user| user.kind == pipeline::StageKind::Amplification);
-        let shape = (!amplified).then(|| self.triangle_shape(pso));
-        if self.mesh_shape != shape {
-            self.mesh_shape = shape;
-            self.cmd_pushed_pso = 0;
-        }
+        self.take_shape(pso);
         if marked || timed() {
             return false;
         }
@@ -140,7 +145,16 @@ impl CommandList {
         })
     }
 
-    fn triangle_shape(&self, pso: &pipeline::PipelineState) -> [u32; MESH_SHAPE as usize] {
+    pub(super) fn take_shape(&mut self, pso: &pipeline::PipelineState) {
+        let amplified = pso.users().iter().any(|user| user.kind == pipeline::StageKind::Amplification);
+        let shape = (!amplified).then(|| self.triangle_shape(pso));
+        if self.mesh_shape != shape {
+            self.mesh_shape = shape;
+            self.cmd_pushed_pso = 0;
+        }
+    }
+
+    pub(super) fn triangle_shape(&self, pso: &pipeline::PipelineState) -> [u32; MESH_SHAPE as usize] {
         const FRONT: u32 = 1;
         const BACK: u32 = 2;
         const CLOCKWISE: u32 = 1;
@@ -166,7 +180,7 @@ impl CommandList {
     }
 }
 
-fn timed() -> bool {
+pub(super) fn timed() -> bool {
     super::super::dispatch_time::draws_active() || super::super::pass_time::counting()
 }
 

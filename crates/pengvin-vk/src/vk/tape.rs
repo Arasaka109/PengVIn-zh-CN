@@ -3,7 +3,7 @@ use std::cell::UnsafeCell;
 use std::collections::VecDeque;
 use std::ffi::{CStr, c_void};
 use std::ptr::{NonNull, null, null_mut};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use pengvin_probe::{Condvar, Mutex, MutexGuard};
@@ -47,6 +47,8 @@ pub const AGAIN_AFTER: [Duration; 4] = [Duration::from_millis(1), Duration::from
 pengvin_core::switch!(pub ONE_QUEUE = "dev.gpu.one_queue", Never, Live, "Runs the title's compute lists on the graphics queue.");
 pengvin_core::switch!(TURNS_ON_GRAPHICS = "dev.gpu.turns_on_graphics", Nvk, Live, "Runs the title's compute lists on the graphics queue while the driver can only let the two queues take turns.");
 
+pengvin_core::switch!(TAPE_AT_ONCE = "dev.gpu.tape_at_once", Other, Live, "The thread that recorded a list hands it to the driver itself when the list is short or ours are all busy, so the thread that sends finds every list ready.");
+
 const KIND: u32 = 7;
 const IDLE: u32 = 0;
 const WRITING: u32 = 2;
@@ -56,6 +58,7 @@ const SEALED: u32 = 5;
 const WAITED: u32 = 8;
 const TURN: u32 = 16;
 
+pub static WRITTEN_NS: AtomicU64 = AtomicU64::new(0);
 static KNOWN: AtomicBool = AtomicBool::new(false);
 static TURNS: AtomicBool = AtomicBool::new(false);
 static MIXED: AtomicBool = AtomicBool::new(false);
@@ -105,6 +108,7 @@ struct Ink {
     tag: *mut u32,
     ops: u32,
     reel: bool,
+    play: Option<Box<dyn Fn(VkCommandBuffer) -> VkResult + Send>>,
     works: u32,
     plans: [Option<&'static warm::Plan>; 2],
     chunks: SmallVec<[Chunk; 4]>,
@@ -117,6 +121,7 @@ struct Tape {
     state: AtomicU32,
     result: AtomicI32,
     real: AtomicUsize,
+    other: AtomicUsize,
     ink: UnsafeCell<Ink>,
 }
 
@@ -153,7 +158,7 @@ fn on(cmd: VkCommandBuffer) -> On {
     match tape(cmd) {
         None => On::Driver(cmd),
         Some(tape) if tape.state.load(Ordering::Relaxed) & KIND == WRITING => On::Tape(tape),
-        Some(tape) => On::Driver(tape.real.load(Ordering::Relaxed)),
+        Some(tape) => On::Driver(tape.sent()),
     }
 }
 
@@ -204,6 +209,7 @@ impl Ink {
             tag: null_mut(),
             ops: 0,
             reel: false,
+            play: None,
             works: 0,
             plans: [None; 2],
             chunks: SmallVec::new(),
@@ -308,6 +314,7 @@ impl Ink {
     }
 
     fn clear(&mut self) {
+        self.play = None;
         self.owned.clear();
         (self.at, self.end, self.first, self.last, self.tag) = (0, 0, null(), null_mut(), null_mut());
         (self.ops, self.works, self.plans) = (0, 0, [None; 2]);
@@ -340,6 +347,13 @@ impl Tape {
         self.real.load(Ordering::Relaxed)
     }
 
+    fn sent(&self) -> VkCommandBuffer {
+        match self.other.load(Ordering::Relaxed) {
+            0 => self.real(),
+            other => other,
+        }
+    }
+
     fn set(&self, kind: u32) -> u32 {
         let word = self.state.load(Ordering::Relaxed) & !(KIND | WAITED) | kind;
         self.state.store(word, Ordering::Release);
@@ -347,11 +361,34 @@ impl Tape {
     }
 
     fn flush(&self) -> VkCommandBuffer {
+        let from = std::time::Instant::now();
+        let cmd = self.write();
+        WRITTEN_NS.fetch_add(from.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        cmd
+    }
+
+    fn write(&self) -> VkCommandBuffer {
         let cmd = self.real();
         let ink = self.ink();
         if ink.reel {
-            static TOLD: std::sync::Once = std::sync::Once::new();
-            TOLD.call_once(|| tracing::error!("a planned list was asked for a driver's command buffer, which it has none of"));
+            match &ink.play {
+                Some(play) => {
+                    let mut refused = play(cmd);
+                    for pause in AGAIN_AFTER {
+                        if matches!(refused, VK_SUCCESS | VK_ERROR_DEVICE_LOST) {
+                            break;
+                        }
+                        tracing::warn!(refused, "the driver refused a planned list, which is recorded again");
+                        std::thread::sleep(pause);
+                        refused = play(cmd);
+                    }
+                    self.fail(refused);
+                }
+                None => {
+                    static TOLD: std::sync::Once = std::sync::Once::new();
+                    TOLD.call_once(|| tracing::error!("a planned list was asked for the driver's command buffer before it was closed"));
+                }
+            }
             return cmd;
         }
         unsafe { play_from(ink.first, ink.works, cmd) };
@@ -372,6 +409,10 @@ impl Tape {
 
     fn open(&self) {
         self.cancel();
+        if std::mem::take(&mut self.ink().reel) {
+            self.ink().clear();
+        }
+        self.other.store(0, Ordering::Relaxed);
         self.result.store(VK_SUCCESS, Ordering::Relaxed);
         let word = self.state.load(Ordering::Relaxed);
         self.state.store(
@@ -392,7 +433,7 @@ impl Tape {
     }
 
     fn close(&'static self) {
-        if self.ink().reel {
+        if self.ink().reel && self.ink().play.is_none() {
             self.set(SEALED);
         } else {
             self.queue();
@@ -400,8 +441,13 @@ impl Tape {
     }
 
     fn queue(&'static self) {
-        let heavy = self.ink().ops >= HEAVY;
+        let reel = self.ink().reel;
+        let heavy = reel || self.ink().ops >= HEAVY;
+        let at_once = !reel && TAPE_AT_ONCE.on();
         let word = self.set(QUEUED);
+        if at_once && !heavy {
+            return self.play_here(word);
+        }
         let mut line = line();
         while line.next > 0
             && line
@@ -412,12 +458,21 @@ impl Tape {
             line.live.pop_front();
             line.next -= 1;
         }
+        if at_once && line.idle <= line.live.len() - line.next {
+            drop(line);
+            return self.play_here(word);
+        }
         line.live.push_back((self, word));
         let ring = line.idle > 0 && (heavy || line.live.len() - line.next >= TOGETHER);
         drop(line);
         if ring {
             BELL.notify_one();
         }
+    }
+
+    fn play_here(&self, word: u32) {
+        let _playing = pengvin_probe::span!("vk: tape: played by who recorded it");
+        self.try_play(word);
     }
 
     fn over(&self, word: u32) -> bool {
@@ -608,6 +663,9 @@ commands! {
         let bytes: usize = std::slice::from_raw_parts(draws, count as usize).iter().map(|draw| usize::from(draw.size)).sum();
         Some((count, ink.copy(draws, count as usize), ink.copy(words, bytes.div_ceil(4))))
     };
+    c"vkCmdDrawMeshTablePENGVIN" draw_mesh_table(count: u32, groups: *const u64, ends: u32) |ink| {
+        Some((count, ink.copy(groups, count as usize), ends))
+    };
     c"vkCmdDrawIndirect2KHR" draw_indirect(info: *const VkDrawIndirect2Info) |ink| { Some((ink.chained(info, 1)?,)) };
     c"vkCmdDrawIndexedIndirect2KHR" draw_indexed_indirect(info: *const VkDrawIndirect2Info) |ink| { Some((ink.chained(info, 1)?,)) };
     c"vkCmdDrawMeshTasksIndirect2EXT" draw_mesh_indirect(info: *const VkDrawIndirect2Info) |ink| { Some((ink.chained(info, 1)?,)) };
@@ -615,7 +673,8 @@ commands! {
     c"vkCmdDrawIndexedIndirectCount2KHR" draw_indexed_count(info: *const VkDrawIndirectCount2Info) |ink| { Some((ink.chained(info, 1)?,)) };
     c"vkCmdDrawMeshTasksIndirectCount2EXT" draw_mesh_count(info: *const VkDrawIndirectCount2Info) |ink| { Some((ink.chained(info, 1)?,)) };
     c"vkCmdDispatchIndirect2KHR" dispatch_indirect(info: *const VkDispatchIndirect2Info) |ink| { Some((ink.chained(info, 1)?,)) };
-    c"vkCmdDispatchFilledPENGVIN" dispatch_filled(groups: u64, place: *mut [u64; 2]);
+    c"vkCmdDispatchFilledPENGVIN" dispatch_filled(groups: u64, place: *mut [u64; 3], send: *mut [u32; 4]);
+    c"vkCmdSendFilledPENGVIN" send_filled(sends: u64, count: u32);
 
     c"vkCmdPushConstants" push_constants(layout: VkPipelineLayout, stages: VkFlags, offset: u32, size: u32, values: *const c_void) |ink| {
         Some((layout, stages, offset, size, ink.copy(values.cast::<u8>(), size as usize).cast()))
@@ -725,6 +784,7 @@ commands! {
     };
     c"vkCmdSetLineWidth" set_line_width(value: f32);
     c"vkCmdSetQuadMaskPENGVIN" set_quad_mask(mask: u64);
+    c"vkCmdShadersWroteDepthPENGVIN" shaders_wrote_depth(depth: VkImage);
 
     c"vkCmdResolveImage" resolve_image(from: VkImage, from_layout: VkImageLayout, to: VkImage, to_layout: VkImageLayout, count: u32, regions: *const VkImageResolve) |ink| {
         Some((from, from_layout, to, to_layout, count, ink.copy(regions, count as usize)))
@@ -795,6 +855,7 @@ commands! {
         Some((ink.copy(range, 1), flags, value))
     };
     c"vkCmdWriteMarkerToMemoryAMD" write_marker(info: *const VkMemoryMarkerInfo) |ink| { Some((ink.chained(info, 1)?,)) };
+    c"vkCmdMarkPENGVIN" mark(address: u64, value: u32);
     c"vkCmdCopyBuffer" copy_buffer(from: VkBuffer, to: VkBuffer, count: u32, regions: *const VkBufferCopy) |ink| {
         Some((from, to, count, ink.copy(regions, count as usize)))
     };
@@ -831,6 +892,9 @@ commands! {
             *span = ink.copy(*span, n);
         }
         Some((count, kept.cast_const(), spans.cast_const()))
+    };
+    c"vkCmdRefitTopsPENGVIN" refit_tops(count: u32, refits: *const VkTopRefitPENGVIN) |ink| {
+        Some((count, ink.copy(refits, count as usize)))
     };
     c"vkCmdCopyAccelerationStructureKHR" copy_structure(info: *const VkCopyAccelerationStructureInfoKHR) |ink| {
         if !ink.reel {
@@ -883,9 +947,6 @@ unsafe extern "system" fn begin(
         On::Driver(cmd) => return unsafe { real()(cmd, info) },
         On::Tape(tape) => tape,
     };
-    if tape.ink().reel {
-        return VK_SUCCESS;
-    }
     let kept = unsafe { info.read() };
     if !kept.pNext.is_null() || !kept.pInheritanceInfo.is_null() {
         return unsafe { real()(tape.flush(), info) };
@@ -900,9 +961,7 @@ unsafe extern "system" fn end(cmd: VkCommandBuffer) -> VkResult {
     match on(cmd) {
         On::Driver(cmd) => unsafe { real()(cmd) },
         On::Tape(tape) => {
-            if !tape.ink().reel {
-                laid_as(tape, Kind::end, move |cmd| tape.fail(unsafe { real()(cmd) }));
-            }
+            laid_as(tape, Kind::end, move |cmd| tape.fail(unsafe { real()(cmd) }));
             tape.close();
             VK_SUCCESS
         }
@@ -1039,39 +1098,44 @@ pub fn over(cmd: VkCommandBuffer) -> VkCommandBuffer {
     if !records() || cmd == 0 || !crewed() {
         return cmd;
     }
-    wound(cmd, false)
+    wound(cmd)
 }
 
-pub fn reel() -> Option<VkCommandBuffer> {
-    #[cfg(feature = "frame-work")]
-    if super::recorded::enabled() {
-        return None;
+pub fn reels(cmd: VkCommandBuffer) -> bool {
+    tape(cmd).is_some() && supported()
+}
+
+pub fn open_reel(cmd: VkCommandBuffer) {
+    if let Some(tape) = tape(cmd) {
+        tape.open();
+        tape.ink().reel = true;
     }
-    supported().then(|| wound(0, true))
 }
 
 pub fn is_reel(cmd: VkCommandBuffer) -> bool {
-    tape(cmd).is_some_and(|tape| tape.real() == 0)
+    tape(cmd).is_some_and(|tape| tape.ink().reel)
 }
 
-fn wound(cmd: VkCommandBuffer, reel: bool) -> VkCommandBuffer {
+fn wound(cmd: VkCommandBuffer) -> VkCommandBuffer {
     let spare = TAPES.lock().unwrap_or_else(|e| e.into_inner()).pop();
     let tape = spare.unwrap_or_else(|| {
         Box::leak(Box::new(Tape {
             state: AtomicU32::new(IDLE),
             result: AtomicI32::new(VK_SUCCESS),
             real: AtomicUsize::new(0),
+            other: AtomicUsize::new(0),
             ink: UnsafeCell::new(Ink::new()),
         }))
     });
     tape.real.store(cmd, Ordering::Relaxed);
-    tape.ink().reel = reel;
+    tape.other.store(0, Ordering::Relaxed);
     MARK << MARK_AT | std::ptr::from_ref(tape) as usize
 }
 
 pub fn give_back(cmd: VkCommandBuffer) {
     if let Some(tape) = tape(cmd) {
         tape.cancel();
+        spend(cmd);
         TAPES.lock().unwrap_or_else(|e| e.into_inner()).push(tape);
     }
 }
@@ -1082,9 +1146,34 @@ pub fn open(cmd: VkCommandBuffer) {
     }
 }
 
-pub fn seal(cmd: VkCommandBuffer) {
+pub fn seal(cmd: VkCommandBuffer, play: impl Fn(VkCommandBuffer) -> VkResult + Send + 'static) {
+    if let On::Tape(tape) = on(cmd) {
+        tape.ink().play = Some(Box::new(play));
+        tape.close();
+    }
+}
+
+pub fn unsealed(cmd: VkCommandBuffer) {
     if let On::Tape(tape) = on(cmd) {
         tape.close();
+    }
+}
+
+pub fn again(cmd: VkCommandBuffer) -> Result<(), VkResult> {
+    let Some(tape) = tape(cmd) else { return Ok(()) };
+    tape.result.store(VK_SUCCESS, Ordering::Relaxed);
+    tape.flush();
+    match tape.result.load(Ordering::Relaxed) {
+        VK_SUCCESS => Ok(()),
+        result => Err(result),
+    }
+}
+
+pub fn spend(cmd: VkCommandBuffer) {
+    if let Some(tape) = tape(cmd)
+        && tape.state.load(Ordering::Acquire) & KIND == IDLE
+    {
+        tape.ink().clear();
     }
 }
 
@@ -1093,6 +1182,40 @@ pub fn cut(cmd: VkCommandBuffer) -> Option<Cut> {
     let (first, works) = tape.ink().take();
     let turn = tape.state.load(Ordering::Relaxed) & !(TURN - 1);
     (!first.is_null()).then_some(Cut { tape, first, works, turn })
+}
+
+pub fn stand_in(cmd: VkCommandBuffer, other: VkCommandBuffer) {
+    if let Some(tape) = tape(cmd) {
+        tape.other.store(other, Ordering::Relaxed);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Mark {
+    pub address: u64,
+    pub size: u64,
+    pub stage: u64,
+    pub value: u32,
+}
+
+pub fn marks(cut: Cut) -> Option<SmallVec<[Mark; 2]>> {
+    if cut.tape.state.load(Ordering::Acquire) & !(TURN - 1) != cut.turn {
+        return None;
+    }
+    let mut out = SmallVec::new();
+    let mut op = cut.first;
+    while let Some(head) = unsafe { op.as_ref() } {
+        match head.kind {
+            Kind::write_marker => {
+                let info = unsafe { &*args!(op, write_marker).info };
+                out.push(Mark { address: info.dst.address, size: info.dst.size, stage: info.stage, value: info.marker });
+            }
+            Kind::tag => {}
+            _ => return None,
+        }
+        op = head.next;
+    }
+    Some(out)
 }
 
 pub fn replay(cut: Cut, cmd: VkCommandBuffer) {
@@ -1120,8 +1243,8 @@ pub fn call(cmd: VkCommandBuffer, run: impl Fn(VkCommandBuffer) + Send + Sync + 
     });
 }
 
-pub(crate) fn handle(cmd: VkCommandBuffer) -> VkCommandBuffer {
-    tape(cmd).map_or(cmd, Tape::real)
+pub fn handle(cmd: VkCommandBuffer) -> VkCommandBuffer {
+    tape(cmd).map_or(cmd, Tape::sent)
 }
 
 pub(crate) fn writes(cmd: VkCommandBuffer) -> bool {

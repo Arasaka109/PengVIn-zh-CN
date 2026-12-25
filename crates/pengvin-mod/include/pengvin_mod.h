@@ -45,9 +45,9 @@ extern "C" {
 #endif
 
 #define PENGVIN_MOD_ABI_VERSION 1u
-/* Newest minor ABI version this header describes (1.8); a mod names the one it needs as
+/* Newest minor ABI version this header describes (1.9); a mod names the one it needs as
  * `abi = "1.8"` in mod.toml, and a host refuses one newer than its own. */
-#define PENGVIN_MOD_ABI_MINOR 8u
+#define PENGVIN_MOD_ABI_MINOR 9u
 #define PENGVIN_MOD_ENTRY_SYMBOL "pengvin_mod_entry"
 
 /* Borrowed UTF-8 byte view (no trailing NUL required). */
@@ -1550,6 +1550,55 @@ typedef struct pengvin_files_api {
     bool (*remove)(uintptr_t ctx, uint64_t handle);
 } pengvin_files_api_t;
 
+/* --- ABI v1.9: calls on the in-game phone --- */
+
+/* What on_news tells. From PENGVIN_CALL_HUNG_UP on it is the end of the call, and the last it hears. */
+#define PENGVIN_CALL_RINGS 1u /* the phone rings, or dials */
+/* It was answered. A call the player's phone dials is, by itself, after a few seconds. */
+#define PENGVIN_CALL_ANSWERED 2u
+#define PENGVIN_CALL_HUNG_UP 3u /* the player hung up */
+#define PENGVIN_CALL_DECLINED 4u /* the player declined it */
+#define PENGVIN_CALL_MISSED 5u /* the player let it ring until the title gave up, after about 17 seconds */
+#define PENGVIN_CALL_OVER 6u /* the mod ended it, or the title did: with another save it forgets its calls */
+#define PENGVIN_CALL_REFUSED 7u /* the title takes no calls from mods */
+
+#define PENGVIN_CALL_SIZE_V1_9 64u
+#define PENGVIN_CALL_DIALS 1u /* the player's phone dials instead of ringing */
+
+/* A call on the title's own call screen, with its ringtone and buttons. One is on the phone at a time
+   and the others wait, the title's first; all wait while the player has the phone out. The line of an
+   answered call stays open and silent until the player hangs up or the mod ends it: what is said is for
+   the mod to play. */
+typedef struct pengvin_call {
+    uint32_t size; /* sizeof(pengvin_call_t) */
+    uint32_t flags; /* PENGVIN_CALL_DIALS */
+    pengvin_utf8_t name; /* who it is with, 1 to 128 bytes */
+    /* picture_width * picture_height RGBA pixels, each side at most PENGVIN_PHONE_ICON_MOST; or NULL.
+       A round part of it is shown, as of the title's own contacts; best is a square one. */
+    const uint8_t *picture;
+    uint32_t picture_width;
+    uint32_t picture_height;
+    /* The key of a picture in the title's store to show in place of picture, or 0. Without either it is
+       the title's for somebody unknown. */
+    uint64_t title_picture;
+    /* One PENGVIN_CALL_RINGS.._REFUSED, on the title's script thread; must return at once. Optional. */
+    void (*on_news)(uintptr_t user, uint32_t id, uint32_t news);
+    uintptr_t user;
+} pengvin_call_t;
+
+/* Any thread. */
+typedef struct pengvin_calls_api {
+    uintptr_t ctx;
+    /* Has the phone ring or dial. Everything is copied. The call's id, never another's in this run; or
+       0 if refused: a bad size, flag, name or picture, 8 calls already, 65536 names in this run or 128
+       pictures no app has from every mod together, or a phone not made ready with phone.prepare or an
+       app during pengvin_mod_entry. */
+    uint32_t (*start)(uintptr_t ctx, const pengvin_call_t *call);
+    /* Hangs up one of this mod's calls, or takes it back before it is answered; on_news tells when it
+       is over. false when it is over or ends already. All end when the mod shuts down. */
+    bool (*end)(uintptr_t ctx, uint32_t id);
+} pengvin_calls_api_t;
+
 /* --- Root HostApi & ModCallbacks --- */
 
 typedef struct pengvin_host_api {
@@ -1608,6 +1657,8 @@ typedef struct pengvin_host_api {
     pengvin_phone_api_t phone;
     /* ABI v1.8 */
     pengvin_files_api_t files;
+    /* ABI v1.9 */
+    pengvin_calls_api_t calls;
 } pengvin_host_api_t;
 
 typedef struct pengvin_mod_callbacks {
@@ -1691,7 +1742,9 @@ PENGVIN_STATIC_ASSERT(sizeof(pengvin_phone_state_t) == 24, "pengvin_phone_state_
 PENGVIN_STATIC_ASSERT(sizeof(pengvin_phone_tile_t) == 120, "pengvin_phone_tile_t size mismatch");
 PENGVIN_STATIC_ASSERT(sizeof(pengvin_phone_api_t) == 80, "pengvin_phone_api_t size mismatch");
 PENGVIN_STATIC_ASSERT(sizeof(pengvin_files_api_t) == 24, "pengvin_files_api_t size mismatch");
-PENGVIN_STATIC_ASSERT(sizeof(pengvin_host_api_t) == 1728, "pengvin_host_api_t size mismatch");
+PENGVIN_STATIC_ASSERT(sizeof(pengvin_call_t) == 64, "pengvin_call_t size mismatch");
+PENGVIN_STATIC_ASSERT(sizeof(pengvin_calls_api_t) == 24, "pengvin_calls_api_t size mismatch");
+PENGVIN_STATIC_ASSERT(sizeof(pengvin_host_api_t) == 1752, "pengvin_host_api_t size mismatch");
 #endif
 
 #ifdef __cplusplus

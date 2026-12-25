@@ -38,6 +38,7 @@ keys! {
     PERF_HUD_ALPHA = "display.perf_hud_alpha";
     PERF_HUD_BACKGROUND = "display.perf_hud_background";
     FRAME_INTERVAL = "display.frame_interval";
+    MENU_FRAME_RATE = crate::settings::MenuFrameRate::KEY;
     VSYNC = "display.vsync";
     UPSCALER = "display.upscaler";
     UPSCALER_QUALITY = "display.upscaler_quality";

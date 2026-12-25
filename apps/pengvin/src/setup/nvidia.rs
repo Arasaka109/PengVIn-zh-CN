@@ -993,7 +993,7 @@ pub fn dlssg(dir: &Path, kernels: FrameGenerationKernels, reporter: &Reporter) -
     let mut needs = vec![RUSTC];
     if kernels == FrameGenerationKernels::Nvxrt {
         needs.extend_from_slice(BUILD);
-        needs.push(tool("make", "make", "make", "make"));
+        needs.extend([tool("make", "make", "make", "make"), tool("spirv-val", "spirv-tools", "spirv-tools", "spirv-tools")]);
         if !Mma::of(&gpus()).scalar.is_empty() {
             needs.push(tool("patch", "patch", "patch", "patch"));
         }

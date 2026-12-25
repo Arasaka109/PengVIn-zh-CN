@@ -3,6 +3,7 @@ use std::rc::Rc;
 
 use super::graph::{Graph, Loop, NONE};
 use super::ir::*;
+use crate::spirv::indexed_abi::{CELL_READY, CELL_SLOT, CELL_STATE, IMAGE_NUMBER_MASK, IMAGE_NUMBER_STAMP};
 
 const NOTHING: V = V(u32::MAX);
 
@@ -534,7 +535,7 @@ pub(super) fn comes_from_a_table(f: &Func, v: V, seen: &mut HashSet<V>) -> bool 
     }
     match f.op(v) {
         Op::Part(_) => matches!(f.op(f.args(v)[0]), Op::Title { .. }),
-        Op::Root { .. } | Op::Push(_) | Op::PushAt | Op::Undef => true,
+        Op::Root { .. } | Op::Push(_) | Op::PushAt | Op::Row(_) | Op::Undef => true,
         Op::Select => f.args(v)[1..].iter().all(|&a| comes_from_a_table(f, a, seen)),
         Op::Phi => f.args(v).iter().all(|&a| comes_from_a_table(f, a, seen)),
         _ => false,
@@ -596,6 +597,62 @@ pub(super) fn settle_slots(f: &mut Func, literals: &mut super::Literals) -> Resu
     }
     super::flow::swap_values(f, &swaps);
     Ok(swaps.len())
+}
+
+fn image_number(f: &mut Func, word: V, checked: bool) -> V {
+    let mask = f.word(IMAGE_NUMBER_MASK);
+    if !checked {
+        return f.u(Op::And, &[word, mask]);
+    }
+    let (stamp, none) = (f.word(IMAGE_NUMBER_STAMP), f.word(0));
+    let number = f.u(Op::Xor, &[word, stamp]);
+    let image = f.b(Op::UCmp(Cmp::Le), &[number, mask]);
+    f.select(image, number, none)
+}
+
+fn cell_state(f: &mut Func, number: V) -> Option<V> {
+    let Op::Part(k) = f.op(number) else { return None };
+    let row = f.args(number)[0];
+    let state = k + (CELL_STATE - CELL_SLOT) as u8;
+    let in_row = match f.op(row) {
+        Op::Title { dwords, offset, .. } => state < dwords && (offset + 4 * i32::from(k)).rem_euclid(32) == 4 * CELL_SLOT as i32,
+        Op::Select | Op::Phi => k == 0 && f.insts[row.0 as usize].ty == Ty::Words(4),
+        _ => false,
+    };
+    in_row.then(|| f.part(row, state))
+}
+
+pub(super) fn check_slots(f: &mut Func, opts: &crate::spirv::ShaderOptions) -> usize {
+    let numbered = opts.target.image_handles && !opts.texture_mirror();
+    let checked = opts.target.tunes(super::SLOT_CHECKS);
+    if !numbered && !checked {
+        return 0;
+    }
+    let live = needed(f, &Graph::of(f).order);
+    let mut found: HashMap<V, V> = HashMap::default();
+    let mut changed = 0;
+    for k in (0..live.len()).filter(|&k| live[k]) {
+        let op = f.insts[k].op;
+        let image = numbered && super::fuse::pictured(op).is_some();
+        if !image && !(checked && matches!(op, Op::Typed { .. } | Op::StoreTyped { .. })) {
+            continue;
+        }
+        let word = f.insts[k].args[0];
+        let to = match found.get(&word) {
+            Some(&to) => to,
+            None if image => image_number(f, word, checked),
+            None => {
+                let Some(state) = cell_state(f, word) else { continue };
+                let (ready, none) = (f.word(CELL_READY), f.word(0));
+                let ready = f.b(Op::UCmp(Cmp::Eq), &[state, ready]);
+                f.select(ready, word, none)
+            }
+        };
+        found.insert(word, to);
+        f.insts[k].args[0] = to;
+        changed += 1;
+    }
+    changed
 }
 
 pub(super) fn roots(f: &Func, order: &[At]) -> Vec<V> {
@@ -679,7 +736,7 @@ pub(super) fn visible_results(f: &mut Func) {
             }
             Op::Phi | Op::Color { .. } | Op::Depth | Op::Stencil | Op::Coverage => {}
             op if !op.pure() || op.fixed_read() => roots.push(v),
-            Op::Root { .. } | Op::Table { .. } | Op::PushAt => roots.push(v),
+            Op::Root { .. } | Op::Table { .. } | Op::PushAt | Op::Row(_) => roots.push(v),
             _ => {}
         }
         roots.extend(inst.guard);
@@ -775,6 +832,7 @@ pub(super) fn rebuild(old: &Func) -> Func {
     r.new.paired = old.paired;
     r.new.by_slot = old.by_slot;
     r.new.mixed = old.mixed;
+    r.new.parted = old.parted;
     r.new.size = old.size;
     r.new.shared = old.shared;
     r.new.joined = old.joined;
@@ -975,7 +1033,7 @@ pub(super) fn rebuild(old: &Func) -> Func {
 
 fn pointer(f: &Func, v: V) -> bool {
     match f.op(v) {
-        Op::Push(_) | Op::PushAt => true,
+        Op::Push(_) | Op::PushAt | Op::Row(_) => true,
         Op::Part(_) => matches!(f.op(f.args(v)[0]), Op::Title { .. }),
         _ => false,
     }

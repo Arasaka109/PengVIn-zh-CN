@@ -271,20 +271,99 @@ pub(super) fn latest(f: &Func, g: &Graph, live: &[bool]) -> Vec<At> {
     late
 }
 
+const MOST_COPIED: usize = 3;
+
+type Truth = Vec<(V, bool)>;
+
+fn truth(f: &Func, c: V) -> (Truth, bool) {
+    if f.op(c) == Op::BNot {
+        let (of, turned) = truth(f, f.args(c)[0]);
+        return (of, !turned);
+    }
+    let whole = f.op(c);
+    if !matches!(whole, Op::BOr | Op::BAnd) {
+        return (vec![(c, true)], false);
+    }
+    let every = whole == Op::BAnd;
+    let mut of = Truth::new();
+    let mut stack = f.args(c).to_vec();
+    while let Some(part) = stack.pop() {
+        if f.op(part) == whole {
+            stack.extend(f.args(part).iter().copied());
+        } else if f.op(part) == Op::BNot {
+            of.push((f.args(part)[0], every));
+        } else {
+            of.push((part, !every));
+        }
+    }
+    of.sort_unstable();
+    of.dedup();
+    (of, every)
+}
+
+struct Meeting {
+    join: At,
+    sides: Vec<bool>,
+    plain: bool,
+}
+
+fn meeting(f: &Func, g: &Graph, top: At, yes: At, no: At, join: At) -> Option<Meeting> {
+    let arm = |side: At, p: At| side != join && f.blocks[side as usize].preds.len() == 1 && g.dominates(side, p);
+    let mut sides = Vec::new();
+    for &p in &f.blocks[join as usize].preds {
+        sides.push(if p == top {
+            yes == join
+        } else if arm(yes, p) {
+            true
+        } else if arm(no, p) {
+            false
+        } else {
+            return None;
+        });
+    }
+    let plain = no == join && f.blocks[yes as usize].end == End::Jump(join) && sides.len() == 2;
+    (yes != no && sides.contains(&true) && sides.contains(&false)).then_some(Meeting { join, sides, plain })
+}
+
+fn at_hand(f: &Func, g: &Graph, early: &[At], v: V, at: At) -> bool {
+    let mut stack = vec![v];
+    let mut seen = HashSet::default();
+    while let Some(v) = stack.pop() {
+        if !seen.insert(v) {
+            continue;
+        }
+        let home = f.insts[v.0 as usize].home;
+        if home != NOWHERE {
+            if !g.dominates(home, at) {
+                return false;
+            }
+        } else if (v.0 as usize) < early.len() {
+            if !g.dominates(early[v.0 as usize], at) {
+                return false;
+            }
+        } else {
+            stack.extend(f.args(v).iter().copied());
+        }
+    }
+    true
+}
+
 pub(super) fn sink_choices(f: &mut Func) -> usize {
     let g = Graph::of(f);
     let live = needed(f, &g.order);
     let early = earliest(f, &g);
     let late = latest(f, &g, &live);
-    let mut regions: HashMap<V, Vec<(At, At, At)>> = HashMap::default();
-    for &b in &g.order {
-        if let End::If(c, yes, no) = f.blocks[b as usize].end
-            && f.blocks[yes as usize].preds.len() == 1
-            && f.blocks[yes as usize].end == End::Jump(no)
-            && f.blocks[no as usize].preds.len() == 2
-            && g.idom[no as usize] == b
-        {
-            regions.entry(c).or_default().push((b, yes, no));
+    let mut regions: HashMap<Truth, Vec<Meeting>> = HashMap::default();
+    for &join in &g.order {
+        let top = g.idom[join as usize];
+        if f.blocks[join as usize].preds.len() < 2 {
+            continue;
+        }
+        let End::If(c, yes, no) = f.blocks[top as usize].end else { continue };
+        let (c, turned) = truth(f, c);
+        let (yes, no) = if turned { (no, yes) } else { (yes, no) };
+        if let Some(found) = meeting(f, &g, top, yes, no, join) {
+            regions.entry(c).or_default().push(found);
         }
     }
     let mut swaps: HashMap<V, V> = HashMap::default();
@@ -295,59 +374,34 @@ pub(super) fn sink_choices(f: &mut Func) -> usize {
             continue;
         }
         let [c, a, b] = [f.args(v)[0], f.args(v)[1], f.args(v)[2]];
-        let (c, a, b) = if f.op(c) == Op::BNot { (f.args(c)[0], b, a) } else { (c, a, b) };
+        let (c, over) = truth(f, c);
+        let (a, b) = if over { (b, a) } else { (a, b) };
         let Some(list) = regions.get(&c) else { continue };
-        for &(top, then, join) in list {
+        for Meeting { join, sides, plain } in list {
+            let join = *join;
             if !g.dominates(join, late[k]) {
                 continue;
             }
-            let held: HashMap<V, V> = f.blocks[join as usize]
-                .phis
-                .iter()
-                .map(|&p| {
-                    let k = f.blocks[join as usize].preds.iter().position(|&x| x == then).unwrap();
-                    (p, f.args(p)[k])
-                })
-                .collect();
-            let skip: HashMap<V, V> = f.blocks[join as usize]
-                .phis
-                .iter()
-                .map(|&p| {
-                    let k = f.blocks[join as usize].preds.iter().position(|&x| x == top).unwrap();
-                    (p, f.args(p)[k])
-                })
-                .collect();
-            let mut inside = Swap::new(&held);
-            let x = inside.map(f, a);
-            let mut outside = Swap::new(&skip);
-            let y = outside.map(f, b);
-            let ready = |f: &Func, v: V, at: At| {
-                let mut stack = vec![v];
-                let mut seen = HashSet::default();
-                while let Some(v) = stack.pop() {
-                    if !seen.insert(v) {
-                        continue;
-                    }
-                    let home = f.insts[v.0 as usize].home;
-                    if home != NOWHERE {
-                        if !g.dominates(home, at) {
-                            return false;
-                        }
-                    } else if (v.0 as usize) < early.len() {
-                        if !g.dominates(early[v.0 as usize], at) {
-                            return false;
-                        }
-                    } else {
-                        stack.extend(f.args(v).iter().copied());
-                    }
-                }
-                true
-            };
-            if !ready(f, x, then) || !ready(f, y, top) {
+            if !plain && f.ty(v) == Ty::Bool {
+                continue;
+            }
+            let mut turned = false;
+            let mut args = Args::new();
+            let before = f.insts.len();
+            for (at, &side) in sides.iter().enumerate() {
+                let phis = f.blocks[join as usize].phis.iter();
+                let held: HashMap<V, V> = phis.map(|&p| (p, f.args(p)[at])).collect();
+                let kept = if side { a } else { b };
+                let value = Swap::new(&held).map(f, kept);
+                turned |= value != kept;
+                args.push(value);
+            }
+            let preds = f.blocks[join as usize].preds.clone();
+            let ready = args.iter().zip(&preds).all(|(&value, &p)| at_hand(f, &g, &early, value, p));
+            if !ready || !plain && (!turned || f.insts.len() - before > MOST_COPIED) {
                 continue;
             }
             let phi = f.phi(join, f.ty(v));
-            let args: Args = f.blocks[join as usize].preds.iter().map(|&p| if p == then { x } else { y }).collect();
             f.insts[phi.0 as usize].args = args;
             fresh.insert(phi);
             swaps.insert(v, phi);

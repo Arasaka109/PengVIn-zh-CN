@@ -13,6 +13,7 @@ pub use commands::{Submission, SubmitBatch, Submitted};
 pub mod compose;
 pub mod compute;
 pub mod context;
+mod cuts;
 pub mod cuda;
 pub mod descriptors;
 pub mod generated;
@@ -55,6 +56,7 @@ pub mod swapchain;
 pub mod tape;
 pub mod texture_heap;
 pub mod trail;
+pub mod reach;
 pub mod warps;
 
 #[cfg(test)]

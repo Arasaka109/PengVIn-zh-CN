@@ -95,7 +95,7 @@ void main() {
     if (i == 0u && pc.rows != 0u) placeDraws(Stats(row.stats));
     barrier();
     if (i >= pc.rows) return;
-    stream(row.destination, count[i], row.vertices, place[i]);
+    stream(row.destination, count[i], row.vertices, place[i], row.groupBytes);
 #ifdef QUEUED
     if (count[i] != 0u) enqueue(pc.jobs, pc.commands, i, slot[i], uvec3(count[i], 1, 1));
 #endif

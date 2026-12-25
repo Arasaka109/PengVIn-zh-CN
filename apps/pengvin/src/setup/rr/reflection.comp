@@ -101,7 +101,7 @@ void main() {
     float k = layered == 0u ? glareWeight(exposure, weight, texelFetch(adapted, ivec2(0), 0).x) : 0.0;
     if (ray == NONE && layered == 0u) {
         color = texelFetch(light, p, 0).rgb;
-        float share = closed(textureSize(rays, 0), 1u) ? 0.0 : smoothstep(0.0, ENOUGH, tracedAround(p, texelFetch(depth, p, 0).x));
+        float share = closed(textureSize(rays, 0), 1u) ? 0.0 : smoothstep(0.0, ENOUGH, tracedAround(p, texelFetch(depth, p, 0).x, ENOUGH));
         vec3 cleaned = texelFetch(filtered, p, 0).rgb;
         if (share > 0.0 && texelFetch(depth, p, 0).x > 0.0 && all(greaterThanEqual(cleaned, vec3(0.0))) && !any(isinf(cleaned)))
             color = mix(color, steadied(p, cleaned, k) * scale, share);

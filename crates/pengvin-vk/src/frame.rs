@@ -114,6 +114,7 @@ pub struct Session {
     pub display: DisplayState,
     pub world_mip_bias: Box<dyn Fn() -> f32 + Send + Sync>,
     pub hud: fn() -> crate::hud::Status,
+    pub external_upscaler: Box<dyn Fn() -> bool + Send + Sync>,
     pub input: fn(Option<(u32, u32)>) -> FrameContext,
     pub hud_inset: fn(u32, u32) -> Option<i32>,
     pub camera: fn() -> Option<[f32; 3]>,
@@ -159,6 +160,11 @@ pub fn camera() -> Option<[f32; 3]> {
 
 pub fn phase_name(id: u32) -> Option<&'static str> {
     (SESSION.load().as_ref()?.phase_name)(id)
+}
+
+/// Whether FSR, DLSS or XeSS runs in place of the title's own upscaler.
+pub fn external_upscaler() -> bool {
+    SESSION.load().as_ref().is_some_and(|s| (s.external_upscaler)())
 }
 
 pub fn world_mip_bias() -> f32 {

@@ -7,6 +7,7 @@
 
 mod apps;
 mod backgrounds;
+mod calls;
 mod desk;
 mod draw;
 mod files;
@@ -27,6 +28,7 @@ mod shape;
 mod side;
 mod state;
 mod status;
+mod texts;
 mod title;
 mod turn;
 mod wall;
@@ -34,6 +36,7 @@ mod wall;
 pub use apps::{
     Does, Face, Kind, Listed, Listing, add_app, app_of, change_app, listed, mark_app, remove_app,
 };
+pub use calls::{Asked, Caller, News as CallNews, call, drop_call, end_call};
 pub use open::{ACCEPT, BACK, DOWN, FIRST, LEFT, RIGHT, SECOND, UP, Why};
 pub use picture::{Icon, MAX_SIDE as ICON_MAX_SIDE};
 pub use screen::SIZE as SCREEN;
@@ -984,6 +987,7 @@ fn end(why: &str) {
     }
     *phone() = None;
     away();
+    calls::refuse_all();
 }
 
 /// The home is gone, and what was over it.
@@ -1020,6 +1024,9 @@ fn watch() {
         return end(&why);
     }
     pictures(base);
+    if let Err(why) = texts::install(base) {
+        tracing::warn!(why, "phone: texts the title makes show no names from mods");
+    }
     if SEALED.load(Ordering::Acquire) {
         lands();
     }
@@ -1028,8 +1035,8 @@ fn watch() {
         w(REGISTER, None, Some(registered)),
         w(UNREGISTER, Some(unregisters), Some(unregistered)),
         w(CLEARED, None, Some(cleared)),
-        w(FIELD_CHANGED, None, Some(field_changed)),
-        w(TEXT_CREATED, Some(before), Some(text_created)),
+        w(FIELD_CHANGED, Some(field_changes), Some(field_changed)),
+        w(TEXT_CREATED, Some(making_text), Some(text_created)),
         w(PEEK, Some(before), Some(peeked)),
         w(POP, Some(popping), None),
     ];
@@ -1250,6 +1257,18 @@ unsafe extern "C" fn before(_: usize, _: u64, a: *const u64, argc: u32, results:
     false
 }
 
+unsafe extern "C" fn making_text(
+    user: usize,
+    native: u64,
+    a: *const u64,
+    argc: u32,
+    results: *mut u64,
+) -> bool {
+    calls::text_made(a, argc);
+    // SAFETY: as it was called.
+    unsafe { before(user, native, a, argc, results) }
+}
+
 /// What [`before`] kept for the call whose cells are at `a`; a call whose post never ran is dropped.
 fn kept(a: *const u64) -> Option<([u64; 3], u64)> {
     BEFORE.with_borrow_mut(|b| {
@@ -1318,6 +1337,20 @@ unsafe extern "C" fn cleared(_: usize, _: u64, a: *const u64, argc: u32, _: *con
     if let Some(focus) = focus {
         faulted(t.restore(home, focus));
     }
+}
+
+unsafe extern "C" fn field_changes(
+    _: usize,
+    _: u64,
+    a: *const u64,
+    argc: u32,
+    _: *mut u64,
+) -> bool {
+    // SAFETY: as in `before`.
+    if let Some([field]) = unsafe { args::<1>(a, argc) } {
+        calls::field_written(field);
+    }
+    false
 }
 
 unsafe extern "C" fn field_changed(_: usize, _: u64, a: *const u64, argc: u32, _: *const u64) {

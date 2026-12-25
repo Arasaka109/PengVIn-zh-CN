@@ -495,6 +495,25 @@ impl<S: Structure, T: Table> Ledger<S, T> {
         self.cache.visible.len()
     }
 
+    pub(super) fn standing(&self, cmd: VkCommandBuffer, turn: u64) -> impl Fn(u64) -> bool + '_ {
+        let mut own = HashMap::new();
+        if let Some(r) = self.recorded.get(&cmd).filter(|r| turn != 0 && r.turn == turn) {
+            for step in &r.steps {
+                match step {
+                    Step::Built(va, _) => own.insert(*va, true),
+                    Step::Unbuilt(va) => own.insert(*va, false),
+                    Step::Tlas(..) | Step::Sent(_) => None,
+                };
+            }
+        }
+        let cache = &self.cache;
+        move |va| {
+            own.get(&va).copied().unwrap_or_else(|| {
+                if cache.valid { remap_row(&cache.slots, va).is_some() } else { cache.visible.contains_key(&va) }
+            })
+        }
+    }
+
     pub(crate) fn restamp(&mut self, va: u64, s: &S) {
         if self.cache.has(va, s)
             && let Some(r) = self.cache.visible.get_mut(&va)
@@ -507,7 +526,7 @@ impl<S: Structure, T: Table> Ledger<S, T> {
 
     pub(super) fn previous_tlas(&self, cmd: VkCommandBuffer, turn: u64) -> Option<&T> {
         let r = self.recorded.get(&cmd)?;
-        match r.steps.last()? {
+        match r.steps.iter().rfind(|step| !matches!(step, Step::Sent(_)))? {
             Step::Tlas(_, table, ..) if turn != 0 && r.turn == turn => Some(table),
             _ => None,
         }

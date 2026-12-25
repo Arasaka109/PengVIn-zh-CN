@@ -54,7 +54,7 @@ use crate::run::{self, Asked, Event, Phase, Reporter, Said, Stage, child, driver
 use crate::settings;
 use crate::setup::{self, Step};
 use logs::Output;
-use notices::{Check, Notices};
+use notices::{Check, CheckMode, Notices};
 use pengvin_game::graphics_settings::Preset;
 use preferences::Preferences;
 use pengvin_gpu::vk::context::{Adapter, parse_gpu};
@@ -100,7 +100,13 @@ enum Done {
     Played,
     SetUp(Step, Result<(), Failure>),
     Removed(Step, Result<(), Failure>),
-    Updated(Result<Updated, Failure>),
+    Updated {
+        result: Result<Updated, Failure>,
+        restoring: bool,
+        channel: Channel,
+        source: install::UpdateSource,
+        offered: Option<String>,
+    },
     Benchmarked(Result<ExitCode, String>),
     Tuned(Box<optimizer::Outcome>),
     Panicked,
@@ -1388,6 +1394,7 @@ impl App {
         let app = self.app();
         let state = self.state.borrow();
         app.set_notify_updates(state.notices.enabled);
+        app.set_auto_update(state.preferences.auto_update());
         app.set_unstable_updates(state.notices.channel == Channel::Unstable);
         let (commit, notes) = match &state.notices.check {
             Check::Available(offer) if !app.get_restart_offered() && state.activity != Activity::Updating => {
@@ -1426,10 +1433,10 @@ impl App {
         app.set_output_name(s(name));
     }
 
-    fn check_updates(&self, manual: bool) {
+    fn check_updates(&self, mode: CheckMode) {
         let (channel, source, check_id) = {
             let mut state = self.state.borrow_mut();
-            if (!manual && !state.notices.enabled)
+            if (mode == CheckMode::Notify && !state.notices.enabled)
                 || state.activity == Activity::Updating
                 || state.notices.check == Check::Checking
                 || !install::runs_installed()
@@ -1446,7 +1453,11 @@ impl App {
         };
         self.fill_notices();
         std::thread::spawn(move || {
-            let found = install::available(channel, &source, manual);
+            let (found, refreshed, fallback_error) =
+                check_available(mode, |refresh| install::available(channel, &source, refresh));
+            if let Some(failure) = fallback_error {
+                eprintln!("pengvin: {failure}");
+            }
             post(move |app| {
                 let mut state = app.state.borrow_mut();
                 if state.notices.check != Check::Checking || state.notices.check_id != check_id {
@@ -1477,8 +1488,47 @@ impl App {
                 };
                 drop(state);
                 app.fill_notices();
+                if refreshed
+                    && app.auto_update_ready(mode)
+                    && install::runs_installed()
+                {
+                    app.start(Activity::Updating);
+                }
             });
         });
+    }
+
+    fn auto_update_ready(&self, mode: CheckMode) -> bool {
+        let state = self.state.borrow();
+        let app = self.app();
+        let Check::Available(offer) = &state.notices.check else {
+            return false;
+        };
+        mode == CheckMode::AutoUpdate
+            && offer.installed_in_history
+            && !state.closing
+            && state.pending_quick.is_empty()
+            && state.confirming.is_none()
+            && app.get_free()
+            && !app.get_restart_offered()
+            && !app.get_bindings_dirty()
+            && app.get_confirm().is_empty()
+            && !app.get_achievements_reset_confirm()
+            && !app.get_adding_to_steam()
+            && !app.get_priority_asking()
+            && !app.get_driver_asking()
+            && !self.ui.get_modal_open()
+            && state.preferences.still_auto_updating(state.notices.channel, &state.notices.source, &offer.commit)
+            && !run::session::run_locked(&pengvin_core::paths::state_home())
+    }
+
+    fn record_restart_failure(&self, channel: Channel, source: &install::UpdateSource, commit: String) {
+        let mut state = self.state.borrow_mut();
+        if state.preferences.auto_update()
+            && let Err(failure) = state.preferences.record_auto_update_failure(channel, source, commit)
+        {
+            tracing::warn!(why = %failure.message(), "auto-update failure state not saved");
+        }
     }
 
     fn start(&self, activity: Activity) {
@@ -1487,15 +1537,22 @@ impl App {
 
     fn start_job(&self, activity: Activity, restore: Option<String>, flags: Vec<settings::Flag>, model: Option<PathBuf>) {
         if !self.flush_quick(false) { return; }
-        let (profile, gpu, config) = {
+        let (profile, gpu, config, offered) = {
             let mut state = self.state.borrow_mut();
             if !self.app().get_free() || state.activity != Activity::Idle || self.app().get_restart_offered() && activity == Activity::Updating {
                 return;
             }
             state.activity = activity;
-            if activity == Activity::Updating {
+            let offered = if activity == Activity::Updating {
+                let offered = match &state.notices.check {
+                    Check::Available(offer) if restore.is_none() => Some(offer.commit.clone()),
+                    _ => None,
+                };
                 state.notices.check = Check::Idle;
-            }
+                offered
+            } else {
+                None
+            };
             state.job_id += 1;
             // Watch from the UI thread before the Cancel affordance appears, so a click that lands
             // before the work starts is still one this activity honours. Nested watches (the
@@ -1509,7 +1566,7 @@ impl App {
             if activity == Activity::Playing {
                 state.opened = Opened::Live;
             }
-            (state.profile.clone(), Self::picked_gpu(&state), state.config.clone())
+            (state.profile.clone(), Self::picked_gpu(&state), state.config.clone(), offered)
         };
         let experiments = self.experiments.borrow().clone();
         if activity == Activity::Playing
@@ -1572,7 +1629,13 @@ impl App {
                 };
                 work(move || {
                     let _watch = child::watch();
-                    Done::Updated(install::update(&reporter, channel, &source, restore.as_deref(), clean_builds))
+                    Done::Updated {
+                        result: install::update(&reporter, channel, &source, restore.as_deref(), clean_builds),
+                        restoring: restore.is_some(),
+                        channel,
+                        source,
+                        offered,
+                    }
                 });
             }
             Activity::Benchmarking(mode) => {
@@ -1753,7 +1816,7 @@ impl App {
                 && !stopped && !state.closing && app.get_page() == Page::Benchmark)
                 .then(|| state.benchmark_report.clone()).flatten()
         };
-        let restart = matches!(&done, Done::Updated(Ok(Updated::To(_)))) && !stopped;
+        let mut restart = matches!(&done, Done::Updated { result: Ok(Updated::To(_)), .. }) && !stopped;
         let recorded = matches!(&done, Done::Played | Done::Benchmarked(_))
             || matches!(&done, Done::Panicked) && self.state.borrow().activity == Activity::Playing;
         let closing = {
@@ -1798,7 +1861,7 @@ impl App {
                     state.output.line(&format!("pengvin: {failure}"));
                     state.failed = Some((step, FailedAction::Setup, failure));
                 }
-                Done::Updated(Ok(updated)) => {
+                Done::Updated { result: Ok(updated), restoring, .. } => {
                     self.desk.borrow_mut().mended(None);
                     state.notices.check = Check::Current;
                     app.set_has_install(true);
@@ -1810,9 +1873,28 @@ impl App {
                         app.set_installed(s(commit));
                         app.set_update_message(s(en("Update installed")));
                     }
+                    // Keep the next launch from immediately undoing the rollback.
+                    if restoring && state.preferences.auto_update() {
+                        if let Err(failure) = state.preferences.set_auto_update(false) {
+                            restart = false;
+                            app.set_update_error(s(failure.message()));
+                        }
+                    } else if !restoring
+                        && let Err(failure) = state.preferences.clear_auto_update_failure()
+                    {
+                        tracing::warn!(why = %failure.message(), "auto-update failure state not cleared");
+                    }
                 }
-                Done::Updated(Err(_)) if stopped => app.set_update_message(s(en("Update cancelled"))),
-                Done::Updated(Err(failure)) => {
+                Done::Updated { result: Err(_), .. } if stopped => app.set_update_message(s(en("Update cancelled"))),
+                Done::Updated { result: Err(failure), restoring, channel, source, offered } => {
+                    if !restoring
+                        && !matches!(failure, Failure::Locked(_))
+                        && state.preferences.auto_update()
+                        && let Some(commit) = offered
+                        && let Err(save_error) = state.preferences.record_auto_update_failure(channel, &source, commit)
+                    {
+                        tracing::warn!(why = %save_error.message(), "auto-update failure state not saved");
+                    }
                     let target = app.get_update_progress().target;
                     let trouble = reports::Trouble::new(
                         None,
@@ -2331,6 +2413,41 @@ impl App {
         }
     }
 
+    /// Deletes the profile picked on Profiles, by the name its confirmation showed.
+    fn delete_profile(&self, name: &str) {
+        if !self.flush_quick(false) { return; }
+        let file = {
+            let state = self.state.borrow();
+            let Some(snapshot) = state.snapshot.as_ref().filter(|_| state.activity == Activity::Idle) else {
+                return;
+            };
+            if state.profile.as_deref() != Some(name) {
+                return;
+            }
+            snapshot.file()
+        };
+        // A title started outside this window would write its profile back.
+        let _lock = match crate::run::session::take_run_lock(&pengvin_core::paths::state_home(), "pengvin gui", None) {
+            Ok(lock) => lock,
+            Err(why) => return self.app().set_message(s(why.message())),
+        };
+        self.app().set_deleting_profile(s(""));
+        match settings::remove_profile(&file, name) {
+            Ok(backup) => {
+                {
+                    let mut state = self.state.borrow_mut();
+                    state.profile = None;
+                    state.revealed_achievements.clear();
+                    state.opened = Opened::None;
+                }
+                self.remember_profile();
+                self.success(worded(&self.ui, en("Deleted {name}. Backup: {path}"), &[("name", name), ("path", &short(&backup))]));
+            }
+            Err(failure) => self.app().set_message(s(failure.message())),
+        }
+        self.refresh();
+    }
+
     fn restart(&self) {
         if !self.flush_quick(false) { return; }
         let state = self.state.borrow();
@@ -2341,6 +2458,8 @@ impl App {
             self.app().set_update_error(s(en("The installed build is missing.")));
             return;
         };
+        let channel = state.notices.channel;
+        let source = state.preferences.update_source().clone();
         let mut next = std::process::Command::new(&target.exe);
         next.arg("gui");
         if let Some(profile) = &state.profile {
@@ -2362,6 +2481,7 @@ impl App {
                     let _ = slint::quit_event_loop();
                 }
                 Err(why) => {
+                    app.record_restart_failure(channel, &source, target.commit);
                     let _ = app.ui.show();
                     app.refresh();
                     app.app().set_update_message(s(en("Couldn’t open the new build")));
@@ -2465,7 +2585,7 @@ impl App {
             self.app().set_update_error(s(""));
         }
         if changed {
-            self.check_updates(switched);
+            self.check_updates(if switched { CheckMode::Manual } else { CheckMode::Notify });
         }
         self.fill_notices();
     }
@@ -2549,6 +2669,8 @@ impl App {
         app.on_select_profile(move |index| me.select_profile(usize::try_from(index).unwrap_or(0)));
         let me = self.clone();
         app.on_create_profile(move |name| me.create_profile(&name));
+        let me = self.clone();
+        app.on_delete_profile(move |name| me.delete_profile(&name));
         self.wire_preview();
         let me = self.clone();
         app.on_select_gpu(move |index| {
@@ -2689,7 +2811,7 @@ impl App {
             }
         });
         let me = self.clone();
-        app.on_check_updates(move || me.check_updates(true));
+        app.on_check_updates(move || me.check_updates(CheckMode::Manual));
         let me = self.clone();
         app.on_remove_shortcut(move || {
             match install::remove_shortcut() {
@@ -2711,6 +2833,11 @@ impl App {
         let me = self.clone();
         app.on_set_update_notice(move |enabled| {
             let saved = me.state.borrow_mut().preferences.set_notify_updates(enabled);
+            me.preference_saved(saved);
+        });
+        let me = self.clone();
+        app.on_set_auto_update(move |enabled| {
+            let saved = me.state.borrow_mut().preferences.set_auto_update(enabled);
             me.preference_saved(saved);
         });
         let me = self.clone();
@@ -3233,7 +3360,7 @@ fn screenshots(app: &App, surface: &pengvin_gui::Offscreen, folder: &Path) -> st
         lanes: 8, card_lanes: 16, slot_lanes: Some(8), speed: Some(16.0), card_speed: Some(16.0), slot_speed: Some(32.0),
         cause: crate::run::bus::Cause::Drive("0000:05:00.0".into()),
     };
-    let short = crate::run::bus::Bus { vendor: 0x1002, window: 256 << 20, memory: Some(16 << 30), lanes: Some(8), narrowed: Some((8, 16)), link: Some(link) };
+    let short = crate::run::bus::Bus { vendor: 0x1002, window: 256 << 20, memory: Some(16 << 30), largest: Some(16 << 30), lanes: Some(8), narrowed: Some((8, 16)), link: Some(link) };
     // The notice follows the card picked on Home, read from this PC; without one it reads the snapshot's.
     let picked = std::mem::take(&mut app.state.borrow_mut().gpus);
     let swap = |bus| {
@@ -3339,6 +3466,14 @@ fn screenshots(app: &App, surface: &pengvin_gui::Offscreen, folder: &Path) -> st
     surface.save(&path)?;
     println!("{}", path.display());
     app.app().set_new_profile_name(s(""));
+    // The question before a profile is deleted.
+    if !app.app().get_default_profile() {
+        app.app().set_deleting_profile(app.app().get_profile());
+        let path = folder.join("profile-delete.png");
+        surface.save(&path)?;
+        println!("{}", path.display());
+        app.app().set_deleting_profile(s(""));
+    }
     app.app().set_page(Page::Experiments);
     app.lab().set_gpu(s("AMD Radeon RX 9070 XT"));
     app.lab().set_ready(true);
@@ -3614,6 +3749,22 @@ pub fn local_date() -> (i32, u32, u32) {
     (tm.tm_year + 1900, (tm.tm_mon + 1) as u32, tm.tm_mday as u32)
 }
 
+/// Checks for available updates, falling back to local history when an automatic startup refresh fails offline.
+fn check_available(
+    mode: CheckMode,
+    mut fetch: impl FnMut(bool) -> Result<install::Releases, Failure>,
+) -> (Result<install::Releases, Failure>, bool, Option<Failure>) {
+    let refresh = mode != CheckMode::Notify;
+    match fetch(refresh) {
+        Ok(releases) => (Ok(releases), refresh, None),
+        Err(failure) if mode == CheckMode::AutoUpdate => match fetch(false) {
+            Ok(releases) => (Ok(releases), false, Some(failure)),
+            Err(_) => (Err(failure), false, None),
+        },
+        Err(failure) => (Err(failure), false, None),
+    }
+}
+
 fn open_next(mut next: std::process::Command, exe: &Path) -> std::io::Result<()> {
     use std::io::Read;
     use std::os::fd::OwnedFd;
@@ -3686,7 +3837,8 @@ fn opened(args: Args) -> Result<(), String> {
         return screenshots(&app, surface, folder).map_err(|error| format!("{}: {error}", folder.display()));
     }
     app.refresh();
-    app.check_updates(false);
+    let auto_update = !args.report_opened && app.state.borrow().preferences.auto_update();
+    app.check_updates(if auto_update { CheckMode::AutoUpdate } else { CheckMode::Notify });
     let show_fluxer = !app.state.borrow().preferences.fluxer_dismissed();
     if show_fluxer {
         app.ui.invoke_skip_intro();

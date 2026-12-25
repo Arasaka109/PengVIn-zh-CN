@@ -144,13 +144,18 @@ pub mod pictures;
 use work::Input;
 mod direct_depth;
 mod fog;
+mod leaves;
 mod mesh;
 mod mesh_stream;
 mod materials;
+mod hits;
+pub(super) mod measured;
+pub(super) mod launches;
 mod plan;
 mod roots;
 mod prepass;
 pub(super) mod joined;
+pub(super) mod swarm;
 mod template;
 pub(crate) mod deferred;
 pub(super) mod stock;
@@ -168,6 +173,7 @@ struct AllocatorPool {
     used_cmds: Vec<VkCommandBuffer>,
     uploads: [Slabs; 2],
     materials: materials::Pages,
+    hits: Vec<super::frame::hits::Room>,
     boxes: boxes::Blocks,
 }
 
@@ -243,10 +249,9 @@ impl CommandAllocator {
         self.pool.lock().unwrap_or_else(|e| e.into_inner()).family
     }
 
-    fn acquire_cmd(&self, planned: bool) -> VkCommandBuffer {
+    fn acquire_cmd(&self) -> VkCommandBuffer {
         let mut p = self.pool.lock().unwrap_or_else(|e| e.into_inner());
-        let taken = |family| if planned { crate::vk::tape::reel() } else { stock::take(family) };
-        let Some(cmd) = p.family.and_then(taken) else {
+        let Some(cmd) = p.family.and_then(stock::take) else {
             return 0;
         };
         p.used_cmds.push(cmd);
@@ -339,6 +344,7 @@ extern "win64" fn allocator_reset(this: This) -> HRESULT {
     p.release();
     commands::reset_query_pools(&mut p);
     p.materials.reset();
+    p.hits.clear();
     for slabs in &mut p.uploads {
         slabs.reset();
     }
@@ -579,12 +585,25 @@ struct BoundAttachment {
     twin: Option<NativeImageHandle>,
     stencil_twin: Option<NativeImageHandle>,
     shared_shadow: bool,
+    tested_in_twin: bool,
     packed4: Option<textures::Packed4Target>,
 }
 
 impl BoundAttachment {
     fn drawn(&self) -> bool {
         self.view != VK_NULL_HANDLE
+    }
+
+    fn tested_alone(self, (depth, view): (NativeImageHandle, VkImageView), dxgi_format: u32) -> Self {
+        Self {
+            native: Some(depth),
+            view,
+            format: depth.format,
+            dxgi_format,
+            stencil_twin: None,
+            shared_shadow: textures::reads_the_twin(self.va, depth.image),
+            ..self
+        }
     }
 
     fn level(&self, aspect: u32) -> VkImageSubresourceLayers {
@@ -1155,6 +1174,10 @@ impl<K: ResolvedKey, const N: usize, V: ResolvedValue> Resolved<K, N, V> {
         self.slots.get(usize::from(at)).and_then(|slot| slot.held.as_deref())
     }
 
+    fn shared(&self, at: u16) -> Option<Arc<V>> {
+        self.slots.get(usize::from(at)).and_then(|slot| slot.held.clone())
+    }
+
     fn activate(&mut self, at: u16) -> Option<(&V, bool)> {
         let idx = usize::from(at);
         let held = self.slots.get(idx)?.held.as_deref()?;
@@ -1641,12 +1664,18 @@ pub(crate) struct CommandList {
     heap_seen: Option<u32>,
     mesh_rows: Option<MeshRows>,
     depth: depth::Pending,
+    leaves: leaves::Pending,
     rows: rows::Pending,
     table_jobs: tables::Jobs,
     materials: Vec<materials::Material>,
+    hits: Vec<hits::Held>,
+    launches: launches::Launches,
+    swarms: swarm::Swarms,
     plan: Option<Box<plan::Plan>>,
     mesh_shape: Option<[u32; pengvin_shader::spirv::MESH_SHAPE as usize]>,
     joined: joined::Joined,
+    measured: Option<measured::Measured>,
+    instead: Option<(Arc<Binding>, [u32; 2])>,
     counts_unread: bool,
     mesh_batch: MeshBatch,
     unread_mesh: Option<DrawCall>,
@@ -1726,6 +1755,7 @@ pub(crate) struct CommandList {
     pen: Pen,
     c2_pass: Option<BoundAttachment>,
     c2_clears: Vec<super::c2::Initialization>,
+    foreign: bool,
     read_depth: Option<BoundAttachment>,
     aside: std::sync::atomic::AtomicU32,
 }
@@ -1788,7 +1818,7 @@ fn list<'a>(this: This) -> &'a mut CommandList {
 
 fn compute_state<'a>(this: This) -> &'a mut CommandList {
     let l = staging(this);
-    if l.boxes.pending() || l.mesh_rows.is_some() || l.mesh_batch.emit.is_some() || l.rows.any() {
+    if l.boxes.pending() || l.mesh_rows.is_some() || l.mesh_batch.emit.is_some() || l.rows.any() || l.leaves.any() {
         l.flush_mesh_rows();
     }
     l
@@ -1946,6 +1976,9 @@ impl CommandList {
         order(self.cmd);
         let cmd = self.cmd;
         self.pen.own(cmd, name, part);
+        if name == *b"UPSC" {
+            super::pass_time::inner(cmd, super::pass_time::Inner::Upscaler);
+        }
         let out = self.pen.lend(|| f(cmd));
         self.rest();
         order(self.cmd);
@@ -1960,6 +1993,7 @@ impl CommandList {
     fn abandon(&mut self) {
         self.c2_clears.clear();
         self.depth.abandon();
+        self.leaves.abandon();
         self.rows.abandon();
         self.table_jobs.clear();
         #[cfg(feature = "frame-work")]
@@ -1973,7 +2007,8 @@ impl CommandList {
     }
 
     pub(super) fn open(&mut self, cmd: VkCommandBuffer) {
-        self.pen = Pen::list();
+        self.pen = if self.planned() { Pen::default() } else { Pen::list() };
+        self.pen.begin(cmd);
         let turn = match self.opened.first() {
             None => super::sync::opened(cmd),
             Some(&(_, start)) => super::sync::opened_in(cmd, Some(start)),
@@ -2003,10 +2038,14 @@ impl CommandList {
     }
 
     fn begin(&self, vk: &backend::VkBackend, cmd: VkCommandBuffer) -> Result<(), backend::VkResult> {
-        if crate::vk::tape::is_reel(cmd) {
-            crate::vk::tape::open(cmd);
+        if self.planned() {
+            crate::vk::tape::open_reel(cmd);
             return Ok(());
         }
+        self.begin_plain(vk, cmd)
+    }
+
+    fn begin_plain(&self, vk: &backend::VkBackend, cmd: VkCommandBuffer) -> Result<(), backend::VkResult> {
         vk.try_begin_command_buffer_for(cmd, self.owner(), || {
             let family = allocator(self.allocator).and_then(CommandAllocator::family)?;
             if !vk.supports_clock_query(family) {
@@ -2018,7 +2057,7 @@ impl CommandList {
     }
 
     fn continuation(&self, vk: &backend::VkBackend) -> Option<VkCommandBuffer> {
-        let cmd = allocator(self.allocator)?.acquire_cmd(self.planned());
+        let cmd = allocator(self.allocator)?.acquire_cmd();
         if cmd == 0 {
             return None;
         }
@@ -2224,13 +2263,16 @@ impl CommandList {
             return;
         }
         self.plan = self.wants_plan().then(|| self.plan.take().unwrap_or_default());
+        if self.plan.is_some() {
+            super::heap::keep_tables_in_ram();
+        }
         if let Some(plan) = &mut self.plan {
             plan.reset();
         }
-        self.cmd = allocator(alloc).map_or(0, |a| a.acquire_cmd(self.planned()));
-        if self.cmd == 0 && self.plan.take().is_some() {
+        self.cmd = allocator(alloc).map_or(0, CommandAllocator::acquire_cmd);
+        if self.cmd != 0 && self.planned() && !crate::vk::tape::reels(self.cmd) {
             warn_once!("a list cannot be planned with this driver or probe: it is recorded as the title gives it");
-            self.cmd = allocator(alloc).map_or(0, |a| a.acquire_cmd(false));
+            self.plan = None;
         }
         if self.cmd == 0 && allocator(alloc).and_then(CommandAllocator::family).is_some() {
             self.recording_error = object::E_OUTOFMEMORY;
@@ -2474,6 +2516,9 @@ impl CommandList {
             return;
         }
         if copy == TwinCopy::ToDepth && same.is_some() && textures::DIRECT_DEPTH.on() {
+            if att.tested_in_twin {
+                self.carry_to_depth(att);
+            }
             self.twin_same = same;
             return;
         }
@@ -2498,7 +2543,8 @@ impl CommandList {
             VK_FORMAT_R32_SFLOAT,
         };
 
-        if textures::DIRECT_DEPTH.on() {
+        let in_twin = self.dsv.is_some_and(|dsv| dsv.tested_in_twin);
+        if textures::DIRECT_DEPTH.on() && !in_twin {
             return;
         }
         if self.read_depth.is_some() {
@@ -2528,25 +2574,41 @@ impl CommandList {
         }
         // Limit the optimisation to the measured tiled lighting and subsurface resolve passes.
         let color = |i: usize| self.rtvs[i].filter(BoundAttachment::drawn).map(|rtv| rtv.dxgi_format);
-        if !matches!(self.rtv_count, 1 | 2) || color(0) != Some(10) || (self.rtv_count == 2 && color(1) != Some(42)) {
+        if !in_twin && (!matches!(self.rtv_count, 1 | 2) || color(0) != Some(10) || (self.rtv_count == 2 && color(1) != Some(42))) {
             return;
         }
-        let Some((depth, view)) = read_depth(att.va, native.image) else { return };
-        self.read_depth = Some(BoundAttachment {
-            native: Some(depth),
-            view,
-            format: depth.format,
-            dxgi_format: read_dxgi,
-            stencil_twin: None,
-            shared_shadow: textures::reads_the_twin(att.va, depth.image),
-            ..att
-        });
-        self.targets.depth = depth.format;
+        let Some(read) = read_depth(att.va, native.image) else { return };
+        self.read_depth = Some(att.tested_alone(read, read_dxgi));
+        self.targets.depth = read.0.format;
         self.targets.stencil = 0;
         self.graphics.resolved = UNRESOLVED;
         if self.vrs_active {
             self.dynamic_dirty |= DYN_VRS;
         }
+    }
+
+    fn clear_in_twin(&mut self, att: &BoundAttachment, aspect: u32, value: VkClearValue, rects: &[VkRect2D]) -> bool {
+        let (Some(native), Some(vk)) = (att.native, backend::get().filter(|_| self.cmd != 0)) else { return false };
+        let Some(read) = textures::read_depth(att.va, native.image) else { return false };
+        let stencil = VkClearColorValue { uint32: [unsafe { value.depthStencil.stencil }, 0, 0, 0] };
+        if aspect & VK_IMAGE_ASPECT_STENCIL_BIT != 0 && let Some(plane) = att.stencil_twin {
+            self.pause_rendering_keep_clears();
+            let memory = Memory::from(plan::attachment_memory(att));
+            self.stray();
+            self.before_wipe(memory);
+            self.own_site(InternalSite::ClearColorImage);
+            let range = VkImageSubresourceRange::whole(VK_IMAGE_ASPECT_COLOR_BIT, 1, 1);
+            marked(self.cmd, InternalSite::ClearColorImage, || unsafe {
+                (vk.ctx.dev.cmd_clear_color_image)(self.cmd, plane.image, VK_IMAGE_LAYOUT_GENERAL, &stencil, 1, &range);
+            });
+            self.dirty_stages.mark(barriers::DirtyStages::TRANSFER);
+            self.plan_copy(Kind::Clear, plan::WIPES, Memory::Nowhere, memory, 0);
+            self.after_wipe(memory, None);
+        }
+        self.twin_same = None;
+        let alone = BoundAttachment { twin: None, shared_shadow: false, tested_in_twin: false, ..att.tested_alone(read, 40) };
+        aspect & VK_IMAGE_ASPECT_DEPTH_BIT == 0
+            || clear_attachment(self, alone, true, VK_IMAGE_ASPECT_DEPTH_BIT, value, rects)
     }
 
     fn restore_depth(&mut self) {
@@ -2654,9 +2716,11 @@ impl CommandList {
         }
         self.targets_dirty_cleared = true;
         if let Some(depth) = self.read_depth {
-            self.own_site(InternalSite::SyncTwin);
-            self.twin_synced(&depth, TwinCopy::ReadDepth);
-            self.dirty_stages.mark(barriers::DirtyStages::TRANSFER);
+            if !depth.tested_in_twin || !depth.shared_shadow {
+                self.own_site(InternalSite::SyncTwin);
+                self.twin_synced(&depth, TwinCopy::ReadDepth);
+                self.dirty_stages.mark(barriers::DirtyStages::TRANSFER);
+            }
         } else if let Some(dsv) = self.dsv
             && dsv.view != VK_NULL_HANDLE
         {
@@ -3589,6 +3653,7 @@ impl CommandList {
     fn flush_mesh_rows(&mut self) {
         use pengvin_shader::spirv::{MATERIAL_PREFIX, MESH_ROW_PREFIX};
         let mut max = 1;
+        self.flush_leaves();
         self.flush_boxes();
         self.flush_rows();
         self.mesh_batch.flush(self.cmd);
@@ -3943,8 +4008,9 @@ impl CommandList {
                 && (self.targets.count != 0 || self.targets.stencil == 0
                     || self.stencil_ref_front == self.stencil_ref_back || !pso.writes_stencil())
         });
+        let in_twin = self.dsv.is_some_and(|dsv| dsv.tested_in_twin);
         self.select_read_depth(
-            || vk.ctx.extensions.maintenance8 && pso.tests_equal_depth_only(),
+            || if in_twin { pso.leaves_stencil() } else { vk.ctx.extensions.maintenance8 && pso.tests_equal_depth_only() },
             textures::read_depth,
         );
         if !self.resolve_with_depth(|list| list.resolve_graphics(pso, topology_type, masked, false, geometry)) {
@@ -3960,6 +4026,7 @@ impl CommandList {
             self.draw_stream(vk, pso, self.unread_mesh.unwrap_or(call), quad_mask);
             return;
         }
+        self.flush_leaves();
         self.prepare_draw(vk, pso, quad_mask);
         self.note_draw(pso, call);
         let programs = if packed.is_none() && !self.rows.begins() {
@@ -4262,12 +4329,12 @@ impl CommandList {
         if self.planned() {
             self.launch(&pso, threads, call);
         } else {
-            let queued = match call {
+            let queued = self.measured(&pso, threads, call) || match call {
                 DrawCall::Dispatch(groups) if groups.into_iter().all(|n| (1..=65535).contains(&n)) => {
                     self.queue_joined(&pso, groups, threads)
                 }
-                DrawCall::DispatchIndirect { .. } if threads.is_none() && pengvin_core::gpu::nvidia::plan().is_none() => {
-                    self.queue_material(&pso, call)
+                DrawCall::DispatchIndirect { .. } if threads.is_none() => {
+                    if pengvin_core::gpu::nvidia::plan().is_none() { self.queue_material(&pso, call) } else { self.queue_hit(&pso, call) }
                 }
                 _ => false,
             };
@@ -4276,6 +4343,9 @@ impl CommandList {
                     self.flush_materials();
                 } else {
                     self.flush_compute_pass();
+                }
+                if threads.is_none() && !self.swarm(&pso, call) {
+                    self.open_launches(&pso, call);
                 }
                 self.dispatch_bound(&pso, threads, call);
             }
@@ -4337,9 +4407,10 @@ impl CommandList {
         let Some(vk) = backend::get() else {
             return;
         };
-        if self.pen.marks()
-            && self.compute_resolved.held(self.compute.resolved).is_some_and(|held| held.bound.compute_special)
-        {
+        if self.compute_resolved.held(self.compute.resolved).is_some_and(|held| held.bound.compute_special) {
+            self.close_launches();
+            self.close_swarms();
+            self.flush_hits();
             self.rest_begun();
         }
         let Some((held, same)) = self.compute_resolved.activate(self.compute.resolved) else {
@@ -4352,6 +4423,7 @@ impl CommandList {
             && let Some(step) = crate::external::raw::step(c2_program)
             && crate::external::raw::record(self.cmd, self.compute_user[4], self.compute_user[5], step)
         {
+            self.foreign = true;
             self.pen.own(self.cmd, *b"RRAW", c2_program);
             self.compute_clobbered();
             return;
@@ -4360,6 +4432,7 @@ impl CommandList {
             && let Some(step) = super::light_cache::step(c2_program)
             && super::light_cache::record(vk, self.cmd, step, [4, 5, 6].map(|at| self.compute_user[at]))
         {
+            self.foreign = true;
             self.pen.own(self.cmd, *b"LITE", c2_program);
             self.compute.bound = None;
             self.cmd_pushed_bytes = 0;
@@ -4373,7 +4446,10 @@ impl CommandList {
         let Some(held) = self.compute_resolved.held(self.compute.resolved) else {
             return;
         };
-        let bound = self.compute_material(held, pso, threads, call);
+        let bound = match &self.instead {
+            Some((both, _)) => &both.bound,
+            None => self.compute_material(held, pso, threads, call),
+        };
         if !same || unbound || self.compute.bound != Some(bound.id()) {
             let id = bound.id();
             let changed = self.compute.bound != Some(id);
@@ -4396,11 +4472,13 @@ impl CommandList {
                 }
                 self.compute_variant = variant;
             }
-            if self.pen.marks()
-                && (other || self.pen.unsaid(false))
-                && self.pen.step(self.cmd, false, self.draws_recorded + self.dispatches_recorded, bound.programs())
-            {
-                self.graphics_resolved.active = UNRESOLVED;
+            if self.pen.marks() && (other || self.pen.unsaid(false)) {
+                let calls = self.draws_recorded + self.dispatches_recorded;
+                if self.launches.open() {
+                    self.launches.say(calls, bound.programs());
+                } else if self.pen.step(self.cmd, false, calls, bound.programs()) {
+                    self.graphics_resolved.active = UNRESOLVED;
+                }
             }
         }
         super::pass_time::compute(self.cmd, bound, || {
@@ -4416,6 +4494,7 @@ impl CommandList {
         crate::vk::tape::warm::plan(self.cmd, false, || pso.first_reads());
         self.push(vk, false, pso, threads, self.compute_variant);
         self.push_compute_roots(vk, None);
+        self.push_measured(vk);
         if special {
             if crate::external::raw::offered() && pengvin_shader::spirv::raw_reflection_program(c2_program) {
                 self.push_at(vk, pengvin_shader::spirv::RAW_REFLECTION_FRAME as usize, &[crate::external::raw::word_for(c2_program)]);
@@ -4439,6 +4518,7 @@ impl CommandList {
             if super::c2::resolve(c2_program) {
                 // Keep the command-list shadow of the shared graphics push range coherent.
                 let words = super::c2::words(c2_program, self.cmd_pushed[4], &self.c2_clears);
+                self.foreign |= words != [0; 8];
                 if words != [0; 8] && !self.planned() {
                     // A full private clear may have been emitted by end_rendering above.
                     let (stage, access) = barriers::mask_for_queue(
@@ -4495,7 +4575,7 @@ impl CommandList {
             let mark = super::dispatch_time::begin(vk, self.cmd, self.kind, pso, binding, groups);
             self.emit_call(vk, self.cmd, call, programs, root_args.as_ref());
             if let Some(mark) = mark { super::dispatch_time::end(vk, self.cmd, mark); }
-        } else {
+        } else if threads.is_some() || !(self.swarm_filled(vk, call) || self.launch_filled(vk, call)) {
             self.emit_call(vk, self.cmd, call, programs, root_args.as_ref());
         }
     }
@@ -4597,9 +4677,12 @@ impl CommandList {
         {
             self.flush_joined();
         }
-        if !self.materials.is_empty() && (max != 1 || !matches!(kind, indirect::ARG_DISPATCH | indirect::ARG_DISPATCH_SINGLE)
+        if (self.launches.open() || self.swarms.open() || !self.materials.is_empty() || !self.hits.is_empty()) && (max != 1 || !matches!(kind, indirect::ARG_DISPATCH | indirect::ARG_DISPATCH_SINGLE)
             || !can_direct_indirect(kind, va, u64::from(stride), count_va))
         {
+            self.close_launches();
+            self.close_swarms();
+            self.flush_hits();
             self.flush_materials();
         }
         self.mark_used_range(va, u64::from(stride) * u64::from(max.max(1)));
@@ -4649,6 +4732,10 @@ impl CommandList {
                 if self.cmd == 0 || self.graphics.pso.as_ref().is_none_or(|p| !p.mesh) {
                     return;
                 }
+                let groups = depth::Groups::Read { source: va, count: count_va };
+                if max == 1 && mesh::tables() && self.join_depth(groups) {
+                    return;
+                }
                 if let Some(call) = mesh::raw(va, stride, max, count_va) {
                     self.draw(true, call);
                     return;
@@ -4657,7 +4744,6 @@ impl CommandList {
                     self.draw(true, DrawCall::indirect(kind, va, stride, max, count_va));
                     return;
                 }
-                let groups = depth::Groups::Read { source: va, count: count_va };
                 if max == 1 && (self.join_depth(groups) || self.join_rows(groups)) {
                     return;
                 }
@@ -4982,7 +5068,7 @@ impl CommandList {
         crate::d3d12x::sync::memory_barrier(self.cmd);
         self.pen.own(self.cmd, *b"RTIL", jobs.len() as u32);
         let mut used = textures::RetileHold::with_capacity(jobs.len());
-        super::pass_time::inner(self.cmd, super::pass_time::Inner::Retiles);
+        textures::time_retiles(self.cmd, &jobs);
         used.record(self.cmd, jobs);
         self.rest();
         crate::d3d12x::sync::hold(self.cmd, used);
@@ -5214,12 +5300,18 @@ impl CommandList {
             heap_seen: None,
             mesh_rows: None,
             depth: depth::Pending::default(),
+            leaves: leaves::Pending::default(),
             rows: rows::Pending::default(),
             table_jobs: tables::Jobs::default(),
             materials: Vec::new(),
+            hits: Vec::new(),
+            launches: Default::default(),
+            swarms: Default::default(),
             plan: None,
             mesh_shape: None,
             joined: Default::default(),
+            measured: None,
+            instead: None,
             counts_unread: false,
             mesh_batch: MeshBatch::default(),
             unread_mesh: None,
@@ -5289,6 +5381,7 @@ impl CommandList {
             pen: Pen::default(),
             c2_pass: None,
             c2_clears: Vec::new(),
+            foreign: false,
             read_depth: None,
             aside: Default::default(),
         })
@@ -5427,7 +5520,7 @@ fn reset_now(this: This, allocator_ptr: This, pipeline_ptr: This) -> HRESULT {
     let l = list(this);
     if !l.closed && let Some(vk) = l.outside_pass() && l.cmd != 0 {
         if l.planned() {
-            crate::vk::tape::seal(l.cmd);
+            crate::vk::tape::unsealed(l.cmd);
         } else {
             vk.end_command_buffer(l.cmd);
         }
@@ -5750,11 +5843,7 @@ fn bound_attachment(handle: u64, depth: bool) -> Option<BoundAttachment> {
         (Some((img, v, f)), None) => (Some(img), v, f),
         (None, _) => (None, VK_NULL_HANDLE, 0),
     };
-    let (twin, stencil_twin, shared_shadow) = if depth {
-        native.map_or((None, None, false), |n| textures::twins(va, n.image))
-    } else {
-        (None, None, false)
-    };
+    let twins = native.filter(|_| depth).map_or_else(textures::Twins::default, |n| textures::twins(va, n.image));
     Some(BoundAttachment {
         va,
         native,
@@ -5766,9 +5855,10 @@ fn bound_attachment(handle: u64, depth: bool) -> Option<BoundAttachment> {
         mip,
         first_layer,
         layer_count,
-        twin,
-        stencil_twin,
-        shared_shadow,
+        twin: twins.depth,
+        stencil_twin: twins.stencil,
+        shared_shadow: twins.shared,
+        tested_in_twin: twins.tested,
         packed4,
     })
 }
@@ -5865,12 +5955,14 @@ extern "win64" fn barrier(this: This, n: u32, ptr: *const D3d12ResourceBarrier) 
     let l = compute_state(this);
     let slice = unsafe { std::slice::from_raw_parts(ptr, n as usize) };
     let queue = l.barrier_queue();
+    let measured = l.measured;
     let mut asks = barriers::Asks::new();
     if l.planned() {
         barriers::asks_of_resources(slice, &mut asks);
         l.before_asks();
     } else {
         l.barrier_point();
+        l.measured = measured;
     }
     #[cfg(feature = "frame-work")]
     l.witness_states(slice);
@@ -5945,6 +6037,7 @@ fn barriers_now(this: This, n: u32, groups: *const D3d12BarrierGroup) {
     if l.planned() {
         return l.plan_groups(slice, queue);
     }
+    let measured = l.measured;
     l.run_batch();
     let paused_pass = l.rendering;
     let empty_range = VkImageSubresourceRange::whole(0, 1, 1);
@@ -5972,6 +6065,7 @@ fn barriers_now(this: This, n: u32, groups: *const D3d12BarrierGroup) {
         images: &paused_imgs[..paused_len],
     };
     l.barrier_point();
+    l.measured = measured;
     #[cfg(feature = "frame-work")]
     l.witness_groups(slice);
     #[cfg(feature = "frame-work")]
@@ -6081,6 +6175,9 @@ fn clear_attachment(
     let layers = att.layer_count.max(1);
     let packed4 = att.packed4.is_some();
     let predicated = l.has_predicate();
+    if depth && full && !predicated && att.tested_in_twin && l.clear_in_twin(&att, aspect, value, rects) {
+        return true;
+    }
     let has_twin = att.shared_shadow || att.twin.is_some() || att.stencil_twin.is_some();
     let drawn = if depth { barriers::DirtyStages::DEPTH_ATT } else { barriers::DirtyStages::COLOR_ATT };
     if full && !packed4 && !predicated && att.native.is_some() && (!depth || !has_twin) {
@@ -6419,7 +6516,9 @@ extern "win64" fn copy_resource_x(this: This, dst: This, src: This, _flags: u32)
     let regions = full_copy_regions(&s_img, &d_img, backend::vk_format_aspect(d_img.format));
     let writes = Memory::from(textures::memory_of_resource(&d)).whole();
     let memory = [Memory::from(textures::memory_of_resource(&s)), writes];
+    l.before_copying(&s);
     l.copy_images((s.desc.format, (s_img, s_kept)), (d.address, d.desc.format, (d_img, d_kept)), memory, &regions);
+    l.after_copying(&d);
 }
 
 extern "win64" fn copy_resource(this: This, dst: This, src: This) {
@@ -6595,7 +6694,10 @@ extern "win64" fn copy_texture_region(
                 extent,
             );
             let memory = [&s, &d].map(|made| Memory::from(textures::memory_of_resource(made)));
+            l.before_copying(&s);
+            l.before_copying(&d);
             l.copy_images((s.desc.format, (s_img, s_kept)), (d.address, d.desc.format, (d_img, d_kept)), memory, &[region]);
+            l.after_copying(&d);
         }
         (0, 1) | (1, 0) => {
             let to_image = dst.ty == 0;
@@ -6702,7 +6804,11 @@ extern "win64" fn copy_texture_region(
                 l.hud.other_write(img.image, tex.desc.format);
                 l.overwritten(tex.address, img.image);
             }
+            l.before_copying(&tex);
             l.copy_buffer_texture(to_image, (img, Memory::from(textures::memory_of_resource(&tex))), region, copy);
+            if to_image {
+                l.after_copying(&tex);
+            }
         }
         _ => {}
     }
@@ -6782,9 +6888,7 @@ const BOP_GPU_TIMESTAMP: u32 = 1;
 const FLUSH_FOR_QUEUES: u32 = 0x800;
 const RELEASED: u64 = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT | backend::VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT;
 
-extern "win64" fn write32(this: This, dst: u64, value: u32, _flush: u32, _flags: u32) {
-    list(this).write_marker(dst, &[value], true);
-}
+extern "win64" fn write_breadcrumb(_: This, _dst: u64, _value: u32, _flush: u32, _flags: u32) {}
 
 extern "win64" fn write64(this: This, dst: u64, value: u64, flush: u32, flags: u32) {
     if flags == BOP_GPU_TIMESTAMP && list(this).write_clock(dst) {
@@ -6992,7 +7096,7 @@ const fn table(newer: bool) -> [*const (); 160] {
         (68, quiet1 as *const ()),
         (69, flush_pipeline_x as *const ()),
         (70, depth_bounds as *const ()),
-        (71, write32 as *const ()),
+        (71, write_breadcrumb as *const ()),
         (72, write64 as *const ()),
         (73, commands::wait32 as *const ()),
         (74, commands::wait64 as *const ()),
@@ -7040,7 +7144,7 @@ const fn table(newer: bool) -> [*const (); 160] {
         (132, sync_x as *const ()),
         (135, quiet2 as *const ()),
         (136, quiet1 as *const ()),
-        (137, write32 as *const ()),
+        (137, write_breadcrumb as *const ()),
         (138, write64 as *const ()),
         (139, reset_x as *const ()),
     ];

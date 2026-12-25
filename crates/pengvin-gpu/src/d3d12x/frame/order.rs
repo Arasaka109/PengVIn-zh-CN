@@ -105,6 +105,7 @@ fn step(from: &Pass, of: &Launch, bound: &Arc<Binding>, room: &Arc<Room>, uses: 
         bytes: 4 * (AT + ORDER_WORDS) as u32,
         threads: None,
         call: of.call,
+        sized: None,
         tag: of.tag,
     };
     Pass {
@@ -129,15 +130,14 @@ fn split(vk: &VkBackend, from: &Pass) -> Option<Vec<Pass>> {
     let pair = launch.bound.ordered(&launch.program)?;
     let windows = pair.worth.windows().clamp(FEWEST, MOST).next_power_of_two().min(most);
     let room = Arc::new(Room::new(vk, windows, &pair.worth)?);
-    let mut reads = from.uses.clone();
+    let mut reads = from.uses.without_rows();
     reads.spans.retain(|span| !span.write);
-    reads.slots.retain(|slot| !slot.write);
     reads.unnamed_writes = Units::NONE;
     let lanes = u64::from(windows * ORDER_WINDOW);
     let sorts = Work { instructions: lanes * KEY, bytes: 2 * lanes, ..Work::default() };
     Some(vec![
         step(from, launch, &pair.keys, &room, reads, sorts),
-        step(from, launch, &pair.body, &room, from.uses.clone(), from.work),
+        step(from, launch, &pair.body, &room, from.uses.without_rows(), from.work),
     ])
 }
 

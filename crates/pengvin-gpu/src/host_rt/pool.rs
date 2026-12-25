@@ -54,6 +54,8 @@ struct AsSlab {
     buf: VkBufferAlloc,
     free: Vec<(u64, u64)>,
     used_bytes: u64,
+    /// Card-pool slab that fell back to system memory under VRAM pressure.
+    spilled: bool,
 }
 
 struct AsSlabPoolInner {
@@ -81,6 +83,7 @@ enum AsBacking {
     },
     Dedicated {
         ram: bool,
+        spilled: bool,
         pool: Arc<Mutex<AsSlabPoolInner>>,
         buf: Option<VkBufferAlloc>,
     },
@@ -119,11 +122,11 @@ impl Drop for AsBacking {
                 drop(inner);
                 drop(gone);
             }
-            Self::Dedicated { pool, buf, .. } => {
+            Self::Dedicated { pool, buf, spilled, .. } => {
                 let Some(buf) = buf.take() else {
                     return;
                 };
-                if buf.size > AS_SPARE_BYTES {
+                if *spilled || buf.size > AS_SPARE_BYTES {
                     return;
                 }
                 let mut inner = pool.lock().unwrap_or_else(|e| e.into_inner());
@@ -144,12 +147,13 @@ impl Drop for AsBacking {
 
 impl AsSlabPoolInner {
     #[track_caller]
-    fn create(ctx: &'static VkContext, usage: VkFlags, ram: bool, size: u64, label: &str) -> Result<VkBufferAlloc, String> {
+    fn create(ctx: &'static VkContext, usage: VkFlags, ram: bool, size: u64, label: &str) -> Result<(VkBufferAlloc, bool), String> {
         if !ram {
             let on_card = ctx.create_buffer(size, usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, true);
-            return on_card_or_system(ctx, on_card, size, usage, label).map(|(buf, _)| buf);
+            return on_card_or_system(ctx, on_card, size, usage, label).map(|(buf, on_card)| (buf, !on_card));
         }
         ctx.create_buffer(size, usage, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, true)
+            .map(|buf| (buf, false))
             .map_err(|e| format!("{label} in RAM ({size}B): {e}"))
     }
 
@@ -167,44 +171,47 @@ impl AsSlabPoolInner {
                 .map(|(i, _)| i);
             let spare = best.and_then(|i| inner.large.remove(i));
             drop(inner);
-            let buf = match spare {
+            let (buf, spilled) = match spare {
                 Some((_, buf)) => {
                     pengvin_probe::tally!("ray tracing: large structure bytes reused", alloc_size);
-                    buf
+                    (buf, false)
                 }
                 None => {
-                    let made = Self::create(ctx, usage, ram, alloc_size, "host_rt dedicated AS")?;
+                    let (made, spilled) = Self::create(ctx, usage, ram, alloc_size, "host_rt dedicated AS")?;
                     pengvin_probe::tally!(
                         "ray tracing: large structure bytes allocated",
                         alloc_size
                     );
-                    made
+                    (made, spilled)
                 }
             };
             return Ok(AsBacking::Dedicated {
                 ram,
+                spilled,
                 pool: Arc::clone(pool_arc),
                 buf: Some(buf),
             });
         }
 
-        let mut best: Option<(usize, usize, u64, u64)> = None;
+        let mut best: Option<(usize, usize, bool, u64, u64)> = None;
         for (si, slab) in inner.slabs.iter().enumerate() {
             for (fi, &(_, len)) in slab.free.iter().enumerate() {
                 if len >= alloc_size {
                     let better = match best {
                         None => true,
-                        Some((_, _, best_len, best_used)) => {
-                            len < best_len || (len == best_len && slab.used_bytes > best_used)
+                        Some((_, _, best_spilled, best_len, best_used)) => {
+                            (!slab.spilled && best_spilled)
+                                || (slab.spilled == best_spilled
+                                    && (len < best_len || (len == best_len && slab.used_bytes > best_used)))
                         }
                     };
                     if better {
-                        best = Some((si, fi, len, slab.used_bytes));
+                        best = Some((si, fi, slab.spilled, len, slab.used_bytes));
                     }
                 }
             }
         }
-        if let Some((si, fi, _, _)) = best {
+        if let Some((si, fi, _, _, _)) = best {
             let slab = &mut inner.slabs[si];
             let (off, len) = slab.free[fi];
             if len == alloc_size {
@@ -224,7 +231,7 @@ impl AsSlabPoolInner {
         }
 
         drop(inner);
-        let buf = Self::create(ctx, usage, ram, AS_SLAB_BYTES, "host_rt AS slab")?;
+        let (buf, spilled) = Self::create(ctx, usage, ram, AS_SLAB_BYTES, "host_rt AS slab")?;
         let mut inner = pool_arc.lock().unwrap_or_else(|e| e.into_inner());
         let id = inner.next_id;
         inner.next_id += 1;
@@ -241,6 +248,7 @@ impl AsSlabPoolInner {
             buf,
             free,
             used_bytes: alloc_size,
+            spilled,
         });
         Ok(AsBacking::Slab {
             ram,
@@ -280,8 +288,9 @@ impl AsSlabPoolInner {
         }
 
         if slab.used_bytes == 0 {
-            let empty_count = self.slabs.iter().filter(|s| s.used_bytes == 0).count();
-            if empty_count > 1 {
+            let spilled = slab.spilled;
+            let empty_count = self.slabs.iter().filter(|s| !s.spilled && s.used_bytes == 0).count();
+            if spilled || empty_count > 1 {
                 let dead = self.slabs.swap_remove(si);
                 self.total_slab_bytes = self.total_slab_bytes.saturating_sub(dead.buf.size);
                 return Some(dead.buf);

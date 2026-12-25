@@ -143,7 +143,7 @@ fn fused(programs: &[Program<'_>], relation: &Relation, warps: &dyn Fn(u32, u32)
         if opts.wave64 != first.wave64 || opts.float_mode != first.float_mode {
             return refuse("programs of two kinds of wave");
         }
-        if opts.dispatch_grid || opts.scratch_bytes != 0 || opts.user_sgpr_base != 0 {
+        if opts.dispatch_rows || opts.scratch_bytes != 0 || opts.user_sgpr_base != 0 {
             return refuse("a program with a root of another form");
         }
     }
@@ -438,7 +438,7 @@ fn texel_parts(dim: u8) -> Option<usize> {
     }
 }
 
-fn pictured(op: Op) -> Option<bool> {
+pub(super) fn pictured(op: Op) -> Option<bool> {
     match op {
         Op::Sample(_) | Op::Fetch { .. } | Op::ImageRead { .. } | Op::ImageWrite { .. } | Op::QueryLod(_) | Op::QuerySize(_) => Some(false),
         Op::ImageAtomic { .. } => Some(true),

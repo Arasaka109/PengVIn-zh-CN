@@ -48,7 +48,7 @@ const DEBUG: [(&str, &[&str]); 3] = [
             "staleloads", "strongmemory", "zeroundef",
         ],
     ),
-    ("NVK_EXPERIMENTAL", &["chains_anyway", "dlss", "every_zcull_wait", "keep_sked", "late_binds", "one_class_waits", "shader_copies", "unbounded_depth", "video"]),
+    ("NVK_EXPERIMENTAL", &["chains_anyway", "dlss", "every_zcull_wait", "keep_sked", "late_binds", "no_latches", "one_class_waits", "shader_copies", "stage_waits", "unbounded_depth", "video"]),
 ];
 
 #[derive(clap::Args)]
@@ -367,7 +367,7 @@ pub(crate) fn measure(inputs: &Instruments, precompile: Precompile) -> anyhow::R
         losses: number("round.losses", 1).clamp(1, 2),
         known: number("round.known", 0) != 0,
         fps: false,
-        waves: false,
+        waves: number("round.waves", 0) != 0,
         marks: number("round.marks", 1) != 0,
         hold_s: number("round.hold", 60),
         window_ms: number("round.window", 2500),

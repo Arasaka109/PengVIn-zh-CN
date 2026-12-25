@@ -403,6 +403,10 @@ impl Lane<'_> {
         let last = if tail { at.pop() } else { None };
         let cube = sdim == SDIM_CUBE as u8;
         let (at, sdim) = if cube {
+            if matches!(filter.lod, gfx10::Lod::Level | gfx10::Lod::Zero) {
+                let exec = self.exec();
+                at.iter_mut().for_each(|v| *v = self.where_run(exec, *v));
+            }
             let (at, layered) = self.cube(&at)?;
             if !slopes.is_empty() {
                 let Some(d) = [at[0], at[1], at[2]].get(..3).map(Args::from_slice) else {

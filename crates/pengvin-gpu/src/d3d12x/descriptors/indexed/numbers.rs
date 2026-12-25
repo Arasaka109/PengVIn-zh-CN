@@ -1,7 +1,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 
 use pengvin_shader::indexed_abi::{
-    HEAP_SAMPLER_BASE, IMG_ATOMIC_NUMBER_WORD, IMG_NUMBER_WORD, IMAGE_NUMBER_MASK, SAMP_NUMBER_SHIFT,
+    HEAP_SAMPLER_BASE, IMG_ATOMIC_NUMBER_WORD, IMG_NUMBER_WORD, IMAGE_NUMBER_MASK, IMAGE_NUMBER_STAMP, SAMP_NUMBER_SHIFT,
 };
 
 use super::LITERAL_SAMPLERS;
@@ -27,6 +27,10 @@ pub(crate) fn wide_atomics() -> bool {
 
 pub(super) fn null() -> u32 {
     NULL.load(Relaxed) & IMAGE_NUMBER_MASK
+}
+
+pub(super) fn is_number(word: u32) -> bool {
+    word == 0 || given() && word.min(word ^ IMAGE_NUMBER_STAMP) <= IMAGE_NUMBER_MASK
 }
 
 pub(crate) fn literal(slot: u32) -> u32 {
@@ -80,7 +84,7 @@ impl Numbers {
         let kind = if storage { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE } else { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE };
         match ask(ctx, *get, view, kind, VK_NULL_HANDLE) & IMAGE_NUMBER_MASK {
             0 => null(),
-            number => number,
+            number => number | IMAGE_NUMBER_STAMP,
         }
     }
 

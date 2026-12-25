@@ -267,13 +267,6 @@ fn make(vk: &backend::VkBackend, family: u32) -> Option<(VkCommandPool, VkComman
 }
 
 pub(in crate::d3d12x) fn give(family: u32, mut cmds: Vec<VkCommandBuffer>) {
-    cmds.retain(|&cmd| {
-        let reel = tape::is_reel(cmd);
-        if reel {
-            tape::give_back(cmd);
-        }
-        !reel
-    });
     if SHARING.load(Ordering::Relaxed) && !cmds.is_empty() {
         let mut s = stock();
         cmds.retain(|&cmd| !s.back(cmd));

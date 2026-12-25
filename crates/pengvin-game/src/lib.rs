@@ -45,6 +45,7 @@ pub mod photo_flash;
 pub mod rain;
 pub mod rainrange;
 pub mod raw_reflections;
+pub mod ray_instances;
 pub mod recording_threads;
 pub mod pool_sizes;
 pub mod render_phases;

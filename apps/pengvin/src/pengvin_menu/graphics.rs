@@ -212,13 +212,17 @@ pub(super) fn applied(key: &str) -> Option<Option<toml::Value>> {
 }
 
 pub(super) fn apply_live(key: &'static str, value: Option<&toml::Value>) {
-    if key == "display.hud_placement" || key.starts_with("input.buttons.") {
+    if matches!(key, "display.hud_placement" | "display.cutscenes") || key.starts_with("input.buttons.") {
         if let Ok(mut applied) = APPLIED.lock() {
             applied.insert(key, value.cloned());
         }
     }
     if key == "display.hud_placement" {
         pengvin_game::ultrawide::center_hud(value.and_then(toml::Value::as_str) == Some("centered"));
+    }
+    if key == "display.cutscenes" {
+        let cutscenes = value.and_then(|value| value.clone().try_into::<settings::Cutscenes>().ok()).unwrap_or_default();
+        pengvin_game::ultrawide::frame_cutscenes(cutscenes.into());
     }
     if let Some((from, to)) = settings::button_pair(key, value) {
         rico::pad::layout::set(from, to);

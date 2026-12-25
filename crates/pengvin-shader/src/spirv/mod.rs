@@ -83,7 +83,7 @@ mod buffer_modes;
 pub use buffer_modes::census as buffer_modes_census;
 pub(crate) mod mesh_stream;
 pub(crate) use mesh_stream::writes_memory;
-pub use mesh_stream::{MeshStream, STREAM_ADDRESS, STREAM_BASE, STREAM_FIRST_GROUP};
+pub use mesh_stream::{MeshStream, STREAM_ADDRESS, STREAM_BASE, STREAM_FIRST_GROUP, STREAM_INDEXED, STREAM_RECORD};
 mod task;
 #[cfg(test)]
 mod tests;
@@ -192,54 +192,13 @@ impl DispatchRow {
     pub const LINES: usize = 15;
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct DispatchRows {
-    width: usize,
+pub struct DispatchCell;
+
+impl DispatchCell {
+    pub const WORDS: usize = 2;
+    pub const BYTES: u32 = 4 * Self::WORDS as u32;
+    pub const LINE: u32 = 64 / Self::BYTES;
 }
-
-impl DispatchRows {
-    pub const COMMON: usize = 4;
-
-    pub const fn new(user: u8) -> Self {
-        Self { width: if user > 10 { 7 } else { 6 } }
-    }
-
-    pub const fn count(self) -> usize {
-        if self.width == 6 { 7 } else { 6 }
-    }
-
-    pub const fn starts(self) -> std::ops::Range<usize> {
-        Self::COMMON + self.width..16
-    }
-
-    pub const fn words(self, index: usize) -> std::ops::Range<usize> {
-        let start = match index {
-            0 => Self::COMMON,
-            1 | 2 => 8 + index * 8,
-            _ => DISPATCH_THREADS as usize + 3 + (index - 3) * (self.width + 1),
-        };
-        start..start + self.width
-    }
-
-    pub const fn threads(self, index: usize) -> usize {
-        if index == 0 { DISPATCH_THREADS as usize } else { self.words(index).end }
-    }
-}
-
-const _: () = {
-    let mut user = 5;
-    while user <= 11 {
-        let layout = DispatchRows::new(user);
-        assert!(layout.words(0).end >= user as usize);
-        assert!(layout.starts().end - layout.starts().start == layout.count() - 1);
-        assert!(layout.starts().end <= layout.words(1).start);
-        assert!(layout.threads(1) < layout.words(2).start);
-        assert!(layout.threads(2) < layout.threads(0));
-        assert!(layout.threads(0) + 2 < layout.words(3).start);
-        assert!(layout.threads(layout.count() - 1) < 64);
-        user += 1;
-    }
-};
 
 pub const QUAD_HIDDEN: u32 = 63;
 pub const PIXEL_OFFSETS: u32 = 32;
@@ -758,7 +717,6 @@ pub struct ShaderOptions {
     pub mesh_table: bool,
     pub row_param: Option<u8>,
     pub mesh_draws: bool,
-    pub dispatch_grid: bool,
     pub dispatch_rows: bool,
     pub ngg_es_verts: u32,
     pub payload_bytes: u32,
@@ -852,7 +810,6 @@ impl std::hash::Hash for ShaderOptions {
             mesh_table,
             row_param,
             mesh_draws,
-            dispatch_grid,
             dispatch_rows,
             ngg_es_verts,
             payload_bytes,
@@ -1007,7 +964,7 @@ impl std::hash::Hash for ShaderOptions {
             && (*stage == ShaderStage::Mesh
                 || *stage == ShaderStage::Pixel && (!target.nvk_ir || psin::primitive_count(*ps_in_control) != 0))
         {
-            state.write(b"mesh-stream-v1");
+            state.write(b"mesh-stream-v2");
         }
         if *stage == ShaderStage::Mesh && pixel_reads.0.is_some() && target.compact_mesh_streams() {
             state.write(b"pengvin-compact-mesh-stream-v1");
@@ -1067,9 +1024,6 @@ impl std::hash::Hash for ShaderOptions {
         if *mesh_draws {
             state.write(b"pengvin-mesh-materials-v1");
         }
-        if *dispatch_grid {
-            state.write(b"pengvin-dispatch-grid-v2");
-        }
         if *dispatch_rows {
             state.write(b"pengvin-dispatch-rows-v1");
         }
@@ -1119,7 +1073,7 @@ impl std::hash::Hash for ShaderOptions {
             features.nvidia_tuning &= !(1 << 8 | 1 << 14);
         }
         if *stage != ShaderStage::Mesh {
-            features.nvidia_tuning &= !(1 << crate::lane::LEAN_MESHES);
+            features.nvidia_tuning &= !(1 << crate::lane::LEAN_MESHES | 1 << crate::lane::PLIED_MESHES);
         }
         if *stage != ShaderStage::Pixel {
             features.nvidia_tuning &= !(1 << 6 | 1 << 7 | 1 << 22 | 1 << 23);
@@ -1379,7 +1333,6 @@ impl Default for ShaderOptions {
             mesh_table: false,
             row_param: None,
             mesh_draws: false,
-            dispatch_grid: false,
             dispatch_rows: false,
             ngg_es_verts: 0,
             payload_bytes: 0,

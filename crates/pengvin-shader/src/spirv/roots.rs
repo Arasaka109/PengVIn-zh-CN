@@ -96,7 +96,7 @@ impl ShaderOptions {
             && self.probe.is_none()
             && self.pixel_offsets.is_none()
             && self.mesh_offset.is_none()
-            && !(self.full_buffers || self.dispatch_grid || self.mesh_rows || self.mesh_draws || self.mesh_statistics)
+            && !(self.full_buffers || self.dispatch_rows || self.mesh_rows || self.mesh_draws || self.mesh_statistics || self.mesh_table || self.row_param.is_some())
     }
 }
 

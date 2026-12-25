@@ -22,6 +22,7 @@ fn lanes(recording: &Recording, sent: &HashMap<u64, Sent>) -> Sent {
         return Sent {
             on,
             unconfirmed: if recording.finished() { 0 } else { on },
+            told: false,
         };
     }
     recording
@@ -32,10 +33,13 @@ fn lanes(recording: &Recording, sent: &HashMap<u64, Sent>) -> Sent {
 }
 
 fn unfinished(recording: &Recording, sent: &HashMap<u64, Sent>) -> Vec<Seen> {
-    let Sent { on, unconfirmed } = lanes(recording, sent);
+    let Sent { on, unconfirmed, told } = lanes(recording, sent);
+    if recording.finished() || told && on != 0 && unconfirmed == 0 {
+        return Vec::new();
+    }
     let stretch = recording.standing();
     let from = match recording.reached {
-        Some(reached) => reached,
+        Some(_) => stretch.start,
         None if on != 0 => 0,
         None => return Vec::new(),
     };

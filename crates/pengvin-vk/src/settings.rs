@@ -54,7 +54,7 @@ pub struct Settings {
     /// `display.xefg_async` at launch: XeFG runs on the compute queue where it can (the menu switches it live,
     /// [`crate::vk::dlssg::set_xefg_async`]).
     pub xefg_async: bool,
-    /// `display.frame_catch_up` at launch: batches that wait for their turn give back part of the wait (the menu
+    /// `display.frame_catch_up` at launch: generated frames are spaced evenly when batches run late (the menu
     /// switches it live, [`crate::vk::dlssg::set_frame_catch_up`]).
     pub frame_catch_up: bool,
     pub fsr_frames: Option<crate::vk::dlssg::Shown>,

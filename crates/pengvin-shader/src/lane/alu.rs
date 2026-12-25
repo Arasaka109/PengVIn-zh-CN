@@ -1256,6 +1256,21 @@ impl Lane<'_> {
                 self.write_half(reg, v.opsel >> 3 & 1 != 0, h);
                 return Ok(());
             }
+            "v_lshlrev_b16" | "v_lshrrev_b16" | "v_ashrrev_i16" if !v.clamp => {
+                let Some(Operand::Vector { reg, .. }) = v.dst else { return refuse("a half result in a scalar") };
+                let (n, x) = (self.source_short(v, 0, false)?, self.source_short(v, 1, name == "v_ashrrev_i16")?);
+                let most = self.word(15);
+                let n = self.f.u(Op::And, &[n, most]);
+                let op = match name {
+                    "v_lshlrev_b16" => Op::Shl,
+                    "v_lshrrev_b16" => Op::Shr,
+                    _ => Op::Sar,
+                };
+                let r = self.f.u(op, &[x, n]);
+                let h = self.f.pure(Op::HalfOf(0), Ty::Half, &[r]);
+                self.write_half(reg, v.opsel >> 3 & 1 != 0, h);
+                return Ok(());
+            }
             "v_mov_b32" => {
                 if let (Some(s), Operand::Vector { reg, .. }, Some(Operand::Vector { reg: to, .. })) = (v.sdwa, v.src[0], v.dst)
                     && matches!(s.src_sel[0], 4 | 5)
@@ -1360,11 +1375,7 @@ impl Lane<'_> {
     fn fraction(&mut self, ty: Ty, a: V) -> V {
         let r = self.f.pure(Op::Fract, ty, &[a]);
         let most = if ty == Ty::Half { self.f.half(half_value(0x3bff)) } else { self.f.float_bits(0x3f7f_ffff) };
-        if self.f.span(a, 5).finite() {
-            return self.f.pure(Op::FMin, ty, &[r, most]);
-        }
-        let over = self.f.b(Op::FCmp(Cmp::Gt, true), &[r, most]);
-        self.f.select(over, most, r)
+        self.f.pure(Op::FMin, ty, &[r, most])
     }
 
     fn turned_once(&mut self, ty: Ty, a: V) -> V {
@@ -1515,6 +1526,10 @@ impl Lane<'_> {
                     let up = self.f.pure(Op::FMax, ty, &[free, lo]);
                     return Ok(Some(self.f.pure(Op::FMin, ty, &[up, hi])));
                 }
+                if self.clamps(a, b, c) {
+                    let up = self.f.pure(Op::FMax, ty, &[a, b]);
+                    return Ok(Some(self.f.pure(Op::FMin, ty, &[up, c])));
+                }
                 if all.iter().any(|&x| self.f.span(x, 5).nan) {
                     let [ab, bc, ca] = [(a, b), (b, c), (c, a)].map(|(x, y)| self.f.pure(Op::FMax, ty, &[x, y]));
                     let two = self.f.pure(Op::FMin, ty, &[ab, bc]);
@@ -1542,6 +1557,10 @@ impl Lane<'_> {
             }
             _ => return Ok(None),
         }))
+    }
+
+    fn clamps(&self, x: V, lo: V, hi: V) -> bool {
+        self.f.constant(x).is_none() && self.f.constant(hi).is_none() && (self.f.ty(lo) != Ty::U32 || self.f.constant(lo).is_some())
     }
 
     fn class_of(&mut self, word: V, half: bool, abs: bool, neg: bool) -> V {
@@ -1752,6 +1771,37 @@ impl Lane<'_> {
         Ok(())
     }
 
+    fn paired(&mut self, base: &str, reg: u8, v: &Valu) -> Result<Option<V>, Refused> {
+        const KEEPS_HALF_DENORMALS: u8 = 3 << 6;
+        let (kind, count) = match base {
+            "add" => (Pair::Add, 2),
+            "mul" => (Pair::Mul, 2),
+            "fma" | "fmac" => (Pair::Fma, 3),
+            _ => return Ok(None),
+        };
+        let plain = self.opts.float_mode & KEEPS_HALF_DENORMALS == KEEPS_HALF_DENORMALS;
+        let used = (1u8 << v.src.len()) - 1;
+        if !plain || v.clamp || v.dpp.is_some() || v.sdwa.is_some() || self.toward_zero() || (v.neg ^ v.neg_hi) & used != 0 {
+            return Ok(None);
+        }
+        let mut words = Vec::with_capacity(count);
+        for op in &v.src {
+            words.push(match *op {
+                Operand::Const(code) if code != 253 => {
+                    let bits = inline(code, if code < 240 { 32 } else { 16 }).ok_or(Refused("a special half source".into()))?;
+                    self.word(bits as u32)
+                }
+                _ => self.scalar32(op)?,
+            });
+        }
+        if words.len() < count {
+            words.push(self.seen(Reg::Word(reg)));
+        }
+        let high = if base == "fmac" { [0, 7] } else { [v.opsel, v.opsel_hi] };
+        let picks = Picks::new(high, v.neg & used);
+        Ok(Some(self.f.u(Op::Paired(kind, picks), &words)))
+    }
+
     fn packed(&mut self, rest: &str, v: &Valu) -> Done {
         let Some(Operand::Vector { reg, .. }) = v.dst else { return refuse("a packed result in a scalar") };
         if let Some((op, signed)) = match rest {
@@ -1778,6 +1828,10 @@ impl Lane<'_> {
             return Ok(());
         }
         let Some(base) = rest.strip_suffix("_f16") else { return Err(Refused(format!("v_pk_{rest} is not translated"))) };
+        if let Some(word) = self.paired(base, reg, v)? {
+            self.write(reg, word);
+            return Ok(());
+        }
         let mut out = [self.f.half(0.0); 2];
         for (lane, slot) in out.iter_mut().enumerate() {
             let sel = match (base, lane) {
@@ -2191,6 +2245,14 @@ impl Lane<'_> {
                     let free = all[3 - p - q];
                     let (lo, hi) = if value(self, all[p]) <= value(self, all[q]) { (all[p], all[q]) } else { (all[q], all[p]) };
                     let up = self.f.u(max, &[free, lo]);
+                    self.f.u(min, &[up, hi])
+                } else if self.clamps(a, b, c) {
+                    let up = self.f.u(max, &[a, b]);
+                    self.f.u(min, &[up, c])
+                } else if let Some(free) = (0..3).find(|&k| (0..3).all(|j| j == k || self.f.uniform(all[j]))) {
+                    let (p, q) = (all[(free + 1) % 3], all[(free + 2) % 3]);
+                    let (lo, hi) = (self.f.u(min, &[p, q]), self.f.u(max, &[p, q]));
+                    let up = self.f.u(max, &[all[free], lo]);
                     self.f.u(min, &[up, hi])
                 } else {
                     let least = self.f.u(min, &[a, b]);

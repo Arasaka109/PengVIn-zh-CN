@@ -20,9 +20,11 @@ use crate::um::to_gpu_va;
 use crate::vk::ffi::pass::Units;
 use crate::vk::ffi::{VK_PIPELINE_BIND_POINT_COMPUTE, VkCommandBuffer};
 
-const FEWEST: usize = 4;
+pub(in crate::d3d12x) const FEWEST: usize = 4;
 const APART: usize = 32;
 const PARTS: u64 = 4;
+const WAVE: u32 = 32;
+const BLOCKS: u32 = HIT_MOST_BINS / 256;
 const GROUPS: u64 = 16;
 const STARTS: u64 = GROUPS + 4 * (HIT_MOST_ROWS as u64 + 4);
 const SUMS: u64 = HIT_MOST_BINS as u64 / 64;
@@ -40,7 +42,7 @@ pub(in crate::d3d12x) struct Stretch {
 struct Row {
     user: [u32; 32],
     variant: u32,
-    spare: u32,
+    together: u32,
     arguments: u64,
     constants: u32,
     materials: u32,
@@ -75,14 +77,14 @@ struct Told {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum What {
+pub(in crate::d3d12x) enum What {
     Rows,
     Bins,
     Spans,
     Shade,
 }
 
-struct Room {
+pub(in crate::d3d12x) struct Room {
     table: Pooled,
     place: Pooled,
     rows: u32,
@@ -94,12 +96,16 @@ pub(in crate::d3d12x) struct Step {
     room: Arc<Room>,
 }
 
-struct Shot<'a> {
+pub(in crate::d3d12x) struct Shot<'a> {
+    pub root: &'a [u32],
+    pub arguments: u64,
+    pub hit: Hit,
+}
+
+struct Seen<'a> {
     at: usize,
     pass: &'a Pass,
-    root: &'a [u32; 64],
-    arguments: u64,
-    hit: Hit,
+    shot: Shot<'a>,
 }
 
 fn title() -> u64 {
@@ -108,7 +114,8 @@ fn title() -> u64 {
 }
 
 impl Room {
-    fn new(vk: &VkBackend, shots: &[Shot<'_>]) -> Option<Self> {
+    pub(in crate::d3d12x) fn new(vk: &VkBackend, mut shots: Vec<Shot<'_>>) -> Option<Self> {
+        shots.sort_by_key(|Shot { hit, .. }| (Arc::as_ptr(&hit.family) as usize, hit.variant));
         let mut families: Vec<Arc<Family>> = Vec::new();
         let mut spans: Vec<Span> = Vec::new();
         for (k, shot) in shots.iter().enumerate() {
@@ -122,13 +129,13 @@ impl Room {
         let place = PLACES.take(vk.ctx, STARTS + SUMS + u64::from(BIN_BYTES * HIT_MOST_BINS))?;
         let rows = table.mapped.cast::<Row>();
         for (k, shot) in shots.iter().enumerate() {
-            let Hit { variant, lists, .. } = &shot.hit;
+            let Hit { family, variant, lists } = &shot.hit;
             let mut user = [0; 32];
             user.copy_from_slice(&shot.root[..32]);
             let row = Row {
                 user,
                 variant: *variant,
-                spare: 0,
+                together: if family.whole { WAVE } else { 1 },
                 arguments: shot.arguments,
                 constants: lists.constants,
                 materials: lists.materials,
@@ -172,6 +179,20 @@ impl Room {
         }
     }
 
+    pub(in crate::d3d12x) fn record(&self, what: What, vk: &VkBackend, cmd: VkCommandBuffer) {
+        if vk.descriptors.heap().is_some() {
+            vk.descriptors.regain(cmd, &mut None);
+        } else {
+            vk.descriptors.bind(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, vk.pipeline_layout);
+        }
+        let Some(kernel) = what.kernel() else { return self.shade(vk, cmd) };
+        let Some(kernel) = kernels::bound(kernel) else { return };
+        kernel.bind(vk, cmd);
+        push_words(vk, cmd, 0, &[self.told()]);
+        let groups = if what == What::Rows { 1 } else { BLOCKS };
+        unsafe { (vk.fns.cmd_dispatch)(cmd, groups, 1, 1) };
+    }
+
     fn shade(&self, vk: &VkBackend, cmd: VkCommandBuffer) {
         let base = title();
         let from = |address: u64| {
@@ -180,7 +201,8 @@ impl Room {
         };
         for (k, family) in self.families.iter().enumerate() {
             let span = self.spans() + size_of::<Span>() as u64 * k as u64;
-            let words = [from(self.table.device_address), from(self.bins()), from(span), from(family.constants)];
+            let entries = span + offset_of!(Span, entries) as u64;
+            let words = [from(self.table.device_address), from(self.bins()), from(entries), from(family.constants)];
             const _: () = assert!(size_of::<[[u32; 2]; 4]>() == 4 * (PUSH_WORDS - ROWS) as usize);
             vk.cmd_bind_shaders(cmd, &[VK_SHADER_STAGE_COMPUTE_BIT], &[family.shader]);
             push_words(vk, cmd, 4 * ROWS, words.as_flattened());
@@ -200,6 +222,8 @@ fn indirect(vk: &VkBackend, cmd: VkCommandBuffer, address: u64) {
 }
 
 impl What {
+    pub(in crate::d3d12x) const ALL: [Self; 4] = [Self::Rows, Self::Bins, Self::Spans, Self::Shade];
+
     fn kernel(self) -> Option<Kernel> {
         match self {
             Self::Rows => Some(Kernel::HitRows),
@@ -212,44 +236,34 @@ impl What {
 
 impl Step {
     pub(in crate::d3d12x) fn record(&self, vk: &VkBackend, cmd: VkCommandBuffer) {
-        if vk.descriptors.heap().is_some() {
-            vk.descriptors.regain(cmd, &mut None);
-        } else {
-            vk.descriptors.bind(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, vk.pipeline_layout);
-        }
-        let Some(kernel) = self.what.kernel() else { return self.room.shade(vk, cmd) };
-        let Some(kernel) = kernels::bound(kernel) else { return };
-        kernel.bind(vk, cmd);
-        push_words(vk, cmd, 0, &[self.room.told()]);
-        if self.what == What::Rows {
-            unsafe { (vk.fns.cmd_dispatch)(cmd, 1, 1, 1) };
-        } else {
-            indirect(vk, cmd, self.room.starts());
-        }
+        self.room.record(self.what, vk, cmd);
     }
 }
 
-fn shot(at: usize, pass: &Pass) -> Option<Shot<'_>> {
+pub(in crate::d3d12x) fn ready() -> bool {
+    What::ALL.into_iter().filter_map(What::kernel).all(|kernel| kernels::bound(kernel).is_some())
+}
+
+fn seen(at: usize, pass: &Pass) -> Option<Seen<'_>> {
     let Body::Launch(launch) = &pass.body else { return None };
     let DrawCall::DispatchIndirect { va, count: 1, .. } = launch.call else { return None };
     if launch.threads.is_some() || va == 0 {
         return None;
     }
     let hit = launch.bound.hit(&launch.program)?;
-    Some(Shot { at, pass, root: &launch.root, arguments: to_gpu_va(va), hit })
+    Some(Seen { at, pass, shot: Shot { root: &launch.root, arguments: to_gpu_va(va), hit } })
 }
 
-fn stretch(vk: &VkBackend, mut shots: Vec<Shot<'_>>) -> Option<Stretch> {
-    let like = shots.iter().max_by_key(|shot| shot.at)?.pass;
-    let members = shots.iter().map(|shot| shot.at as u32).collect();
-    shots.sort_by_key(|shot| (Arc::as_ptr(&shot.hit.family) as usize, shot.hit.variant, shot.at));
-    let room = Arc::new(Room::new(vk, &shots)?);
+fn stretch(vk: &VkBackend, part: Vec<Seen<'_>>) -> Option<Stretch> {
+    let like = part.iter().max_by_key(|seen| seen.at)?.pass;
+    let members = part.iter().map(|seen| seen.at as u32).collect();
+    let room = Arc::new(Room::new(vk, part.into_iter().map(|seen| seen.shot).collect())?);
     let card = nvidia::plan()?;
     let shading = Work {
         instructions: card.budget_ns(like.family) / PARTS * u64::from(card.sms) * u64::from(card.core_mhz) * 128 / 1000,
         ..Work::default()
     };
-    let chain = [What::Rows, What::Bins, What::Spans, What::Shade].map(|what| {
+    let chain = What::ALL.map(|what| {
         let shade = what == What::Shade;
         let mut uses = Uses::default();
         uses.unnamed(Units::COMPUTE, false);
@@ -257,7 +271,7 @@ fn stretch(vk: &VkBackend, mut shots: Vec<Shot<'_>>) -> Option<Stretch> {
         Pass {
             kind: Kind::Compute,
             family: like.family,
-            units: if what == What::Rows { Units::COMPUTE } else { FRONT },
+            units: if shade { FRONT } else { Units::COMPUTE },
             uses,
             work: if shade { shading } else { Work { bytes: STARTS, ..Work::default() } },
             program: like.program.filter(|_| shade),
@@ -276,19 +290,18 @@ pub(in crate::d3d12x) fn stretches<'a, 'b>(
     let Some(vk) = backend::get().filter(|_| backend::ray_hits() && !crate::vk::warps::asked()) else { return Vec::new() };
     hits::tick();
     let mut level = vec![0u32; count];
-    let mut found: BTreeMap<u32, Vec<Vec<Shot<'a>>>> = BTreeMap::new();
+    let mut found: BTreeMap<u32, Vec<Vec<Seen<'a>>>> = BTreeMap::new();
     for at in 0..count {
         let deep = near(at).iter().map(|&near| level[near as usize]).max().unwrap_or(0);
         level[at] = deep;
-        let Some(shot) = shot(at, pass(at)) else { continue };
+        let Some(seen) = seen(at, pass(at)) else { continue };
         level[at] = deep + 1;
         let parts = found.entry(deep).or_default();
         match parts.last_mut().filter(|part| part.len() < HIT_MOST_ROWS as usize && at - part[part.len() - 1].at <= APART) {
-            Some(part) => part.push(shot),
-            None => parts.push(vec![shot]),
+            Some(part) => part.push(seen),
+            None => parts.push(vec![seen]),
         }
     }
-    let ready = || [What::Rows, What::Bins, What::Spans].into_iter().filter_map(What::kernel).all(|kernel| kernels::bound(kernel).is_some());
     let parts: Vec<_> = found.into_values().flatten().filter(|part| part.len() >= FEWEST).collect();
     if parts.is_empty() || !ready() {
         return Vec::new();

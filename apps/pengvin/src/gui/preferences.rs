@@ -11,6 +11,9 @@ use crate::run::failure::{At, Failure};
 #[serde(default)]
 struct Stored {
     notify_updates: bool,
+    auto_update: bool,
+    /// The release commit whose last automatic update failed to install or open; skipped until a newer one is offered.
+    auto_update_failed: Option<String>,
     update_channel: Channel,
     theme: String,
     /// The windows' language by its code, as `pt_BR`; empty follows the desktop.
@@ -51,6 +54,8 @@ impl Default for Stored {
     fn default() -> Self {
         Self {
             notify_updates: true,
+            auto_update: false,
+            auto_update_failed: None,
             update_channel: Channel::Stable,
             theme: String::new(),
             language: String::new(),
@@ -184,6 +189,51 @@ impl Preferences {
         self.stored.notify_updates
     }
 
+    pub fn auto_update(&self) -> bool {
+        self.stored.auto_update
+    }
+
+    pub fn set_auto_update(&mut self, enabled: bool) -> Result<(), Failure> {
+        let source = self.update_source().clone();
+        self.update(|stored| {
+            if !enabled || stored.update_source == source {
+                stored.auto_update = enabled;
+                stored.auto_update_failed = None;
+            }
+        })
+    }
+
+    /// Remember a release commit that failed to install or open so startup does not retry it in a loop.
+    pub fn record_auto_update_failure(
+        &mut self,
+        channel: Channel,
+        source: &UpdateSource,
+        commit: String,
+    ) -> Result<(), Failure> {
+        self.update(|stored| {
+            if stored.auto_update && stored.update_channel == channel && stored.update_source == *source {
+                stored.auto_update_failed = Some(commit);
+            }
+        })
+    }
+
+    pub fn clear_auto_update_failure(&mut self) -> Result<(), Failure> {
+        self.update(|stored| stored.auto_update_failed = None)
+    }
+
+    /// A check can take long enough for another window to change the update settings.
+    pub fn still_auto_updating(&self, channel: Channel, source: &UpdateSource, offer: &str) -> bool {
+        self.auto_update()
+            && self.update_source() == source
+            && self.stored.auto_update_failed.as_deref() != Some(offer)
+            && read(&self.file).is_ok_and(|stored| {
+                stored.auto_update
+                    && stored.update_channel == channel
+                    && stored.update_source == *source
+                    && stored.auto_update_failed.as_deref() != Some(offer)
+            })
+    }
+
     pub fn update_channel(&self) -> Channel {
         self.stored.update_channel
     }
@@ -193,11 +243,23 @@ impl Preferences {
     }
 
     pub fn set_update_source(&mut self, source: UpdateSource) -> Result<(), Failure> {
-        self.update(|stored| stored.update_source = source)
+        self.update(|stored| {
+            // A different source can supply unsigned builds or run a custom fetch command.
+            if stored.update_source != source {
+                stored.auto_update = false;
+                stored.auto_update_failed = None;
+                stored.update_source = source;
+            }
+        })
     }
 
     pub fn set_update_channel(&mut self, channel: Channel) -> Result<(), Failure> {
-        self.update(|stored| stored.update_channel = channel)
+        self.update(|stored| {
+            if stored.update_channel != channel {
+                stored.auto_update_failed = None;
+                stored.update_channel = channel;
+            }
+        })
     }
 
     pub fn theme(&self) -> Theme {

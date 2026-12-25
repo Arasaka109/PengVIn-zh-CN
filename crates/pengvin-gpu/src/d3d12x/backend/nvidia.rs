@@ -13,7 +13,8 @@ switch!(RESOURCE_FACTS = "dev.gpu.resource_facts", NvidiaAndNvk, Launch, "Uses k
 switch!(CONSTANT_ROWS = "dev.gpu.constant_rows", NvidiaAndNvk, Launch, "Reuses values from the same row of constants.");
 switch!(MATERIAL_VARIANTS = "dev.gpu.material_variants", NvidiaAndNvk, Launch, "Reuses shaders specialized for recurring material settings.");
 switch!(LEAN_MESHES = "dev.gpu.lean_meshes", Nvk, Launch, "Drops the triangles nobody can see inside each mesh and works out attributes only for the vertices that are left.");
-switch!(SLOT_CHECKS = "dev.gpu.slot_checks", Nvk, Launch, "Reads a texture slot that holds no texture as empty.", fix);
+switch!(PLIED_MESHES = "dev.gpu.plied_meshes", Nvk, Launch, "Reads the vertices and triangles of a mesh all at once instead of 32 at a time.");
+switch!(SLOT_CHECKS = "dev.gpu.slot_checks", NvidiaAndNvk, Launch, "Reads a texture slot that holds no texture as empty.", fix);
 switch!(DWORD_VIEWS = "dev.gpu.dword_views", NvidiaAndNvk, Launch, "Preserves each buffer's starting word even between 16-byte rows.", fix);
 switch!(CONSTANT_STEPS = "dev.gpu.constant_steps", NvidiaAndNvk, Launch, "Starts every constant buffer on a 16-byte row, so rows are read whole and one handle serves the buffer.");
 switch!(RECORD_STEPS = "dev.gpu.record_steps", NvidiaAndNvk, Launch, "Starts structured buffers on the step of their records, so a record is read in wide pieces.");
@@ -37,6 +38,7 @@ pub(super) fn specialize(target: &mut Target) {
         (26, &RECORD_STEPS),
         (27, &TABLE_STEPS),
         (28, &LEAN_MESHES),
+        (29, &PLIED_MESHES),
     ];
     for (i, path) in paths {
         target.nvidia_tuning |= u32::from(path.on()) << i;

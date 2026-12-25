@@ -482,8 +482,8 @@ msgstr "将系统与设置详情写入 pengvin-menu.log。"
 msgid "YES"
 msgstr "是"
 
-msgid "Late-Frame Catch-Up"
-msgstr "迟到帧追赶"
+msgid "Even Frame Pacing"
+msgstr "均匀帧节奏"
 
 msgid "Fog Smoothing"
 msgstr "雾气平滑"
@@ -505,3 +505,9 @@ msgstr "请在「图形组件」中更新 DLSSNR-AMD 并重启。"
 
 msgid "Water Filter"
 msgstr "水面过滤"
+
+msgid "Menu Frame Rate Limit"
+msgstr "菜单帧率上限"
+
+msgid "Requires 3x, or Paced FSR 2x in the PengVIn launcher."
+msgstr "需要 3x，或先在 PengVIn 启动器中开启“均匀节奏 FSR 2×”。"

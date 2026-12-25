@@ -283,6 +283,7 @@ export global App {
     in property <bool> force-available;
     in property <string> update-message;
     in property <bool> notify-updates;
+    in property <bool> auto-update;
     in property <bool> unstable-updates;
     in property <string> update-offer;
     in property <string> update-notes;
@@ -389,6 +390,8 @@ export global App {
     in-out property <string> new-profile-name;
     // A new profile keeps its saves (and the in-game settings beside them) apart unless this is turned off.
     in-out property <bool> new-profile-own-saves: true;
+    // The profile Profiles asks about before it is deleted.
+    in-out property <string> deleting-profile;
     // The setting a Profiles pencil opened, picked out on Settings.
     in property <string> focus-key;
     callback navigate(Page);
@@ -405,6 +408,7 @@ export global App {
     callback select-monitor(int);
     callback select-console(int);
     callback create-profile(string);
+    callback delete-profile(string);
     callback play();
     callback benchmark();
     callback record-frames(bool);
@@ -434,6 +438,7 @@ export global App {
     callback dismiss-priority();
     callback restart();
     callback set-update-notice(bool);
+    callback set-auto-update(bool);
     callback set-unstable-updates(bool);
     // Where updates come from: host Radicle, GitHub, GitLab or custom; fetch with git, gh or a command.
     in property <int> update-host;
@@ -1834,7 +1839,13 @@ component HomePage inherits Rectangle {
 component ProfilesPage inherits Rectangle {
     property <bool> adding;
     property <int> cancel: Nav.cancel;
-    changed cancel => { root.adding = false; App.new-profile-name = ""; }
+    changed cancel => { root.adding = false; App.new-profile-name = ""; App.deleting-profile = ""; }
+    // Only the profile it was asked for: picking another one drops the question.
+    property <bool> confirming: !App.default-profile && App.deleting-profile == App.profile;
+    property <string> shown: App.profile;
+    changed shown => { App.deleting-profile = ""; }
+    // Leaving Profiles drops it too.
+    init => { App.deleting-profile = ""; }
     // A profile that was added closes the name field.
     property <int> count: App.profiles.length;
     changed count => { root.adding = false; }
@@ -1891,7 +1902,23 @@ component ProfilesPage inherits Rectangle {
                                 PageTitle { text: App.profile; vertical-alignment: center; }
                                 VerticalLayout { alignment: center; Pill { label: Locale.t("Active"); variant: PillVariant.ok; } }
                             }
+                            if !App.default-profile && !root.confirming: VerticalLayout { alignment: start;
+                                Action { label: Locale.t("Delete"); icon: "trash"; kind: ActionKind.danger; enabled: App.free; activate => { App.deleting-profile = App.profile; } } }
                             VerticalLayout { alignment: start; Action { label: Locale.t("Open config.toml"); icon: "folder"; enabled: App.config-exists; activate => { App.open(App.config-path); } } }
+                        }
+                        if root.confirming: VerticalLayout { padding-top: Ink.space-4;
+                            Rectangle {
+                                background: Ink.well; border-radius: Ink.control-radius;
+                                HorizontalLayout {
+                                    padding: Ink.space-3; padding-left: Ink.space-4; spacing: Ink.space-3;
+                                    VerticalLayout { alignment: center; spacing: 2px; horizontal-stretch: 1;
+                                        Text { text: Locale.fill(Locale.t("Delete {name}?"), "name", App.profile); color: Ink.text; font-size: Ink.label-size; font-weight: Ink.semibold; wrap: word-wrap; }
+                                        Text { text: Locale.t("Its saves stay on disk, and config.toml is backed up first."); color: Ink.muted; font-size: Ink.caption-size; wrap: word-wrap; }
+                                    }
+                                    VerticalLayout { alignment: center; Action { label: Locale.t("Keep"); activate => { App.deleting-profile = ""; } } }
+                                    VerticalLayout { alignment: center; Action { label: Locale.t("Delete this profile"); icon: "trash"; kind: ActionKind.danger; enabled: App.free; activate => { App.delete-profile(App.profile); } } }
+                                }
+                            }
                         }
                         Rectangle { height: Ink.space-7; }
                         SectionTitle { text: App.default-profile ? Locale.t("Settings") : Locale.t("Overrides"); }
@@ -3562,7 +3589,9 @@ component PreviousBuilds inherits Card {
     }
 }
 
-component UpdatesPage inherits Rectangle {
+component UpdatesPage inherits ScrollView {
+    content-width: self.visible-width;
+    content-height: max(contents.preferred-height, self.visible-height);
     property <bool> busy: App.activity == Activity.updating;
     property <bool> has-log: App.output-name == "pengvin update" && App.output != "";
     property <bool> hide-log;
@@ -3595,8 +3624,10 @@ component UpdatesPage inherits Rectangle {
     property <bool> show-installed-notes: root.history && !root.restoring && App.installed-notes != "";
     property <bool> show-restore-notes: root.restoring && App.previous-builds[root.selected].notes != "";
     property <bool> has-notes: root.show-offer-notes || root.show-installed-notes || root.show-restore-notes;
-    changed busy => { if root.busy { root.hide-log = false; } }
-    VerticalLayout {
+    changed busy => { if root.busy { root.hide-log = false; root.content-y = 0px; } }
+    changed restoring => { if root.restoring { root.content-y = 0px; } }
+    contents := VerticalLayout {
+        width: parent.width; height: root.content-height;
         padding-left: Ink.page-padding; padding-right: Ink.page-padding; padding-top: Ink.space-6; padding-bottom: Ink.page-padding;
         spacing: root.has-notes && root.height < 920px ? Ink.space-4 : Ink.space-5;
         PageHeader { title: Locale.t("Updates");
@@ -3676,7 +3707,7 @@ component UpdatesPage inherits Rectangle {
                 }
             }
         }
-        if root.show-log: LogPane { vertical-stretch: 1; name: Locale.t("Update log"); text: App.output; source: App.output-source; }
+        if root.show-log: LogPane { min-height: 160px; vertical-stretch: 1; name: Locale.t("Update log"); text: App.output; source: App.output-source; }
         if !App.restart-offered: Card {
             VerticalLayout {
                 padding-left: Ink.space-5; padding-right: Ink.space-5;
@@ -3716,6 +3747,10 @@ component UpdatesPage inherits Rectangle {
                         edited(text) => { App.set-update-source(App.update-host, App.update-address, App.update-fetch, text); }
                     }
                 }
+                if App.has-install: Row { title: Locale.t("Auto Update"); control-width: 44px;
+                    help: Locale.t("When PengVIn opens, it installs available updates and restarts.");
+                    Toggle { label: Locale.t("Auto Update"); checked: App.auto-update; enabled: !root.busy; toggled(value) => { App.set-auto-update(value); } }
+                }
                 if App.has-install: Row { title: Locale.t("Update notifications"); control-width: 44px; divider: false;
                     Toggle { label: Locale.t("Update notifications"); checked: App.notify-updates; toggled(value) => { App.set-update-notice(value); } } }
             }
@@ -3735,7 +3770,7 @@ component UpdatesPage inherits Rectangle {
                 if App.space-error != "": Caption { text: App.space-error; color: Ink.warn-text; wrap: word-wrap; }
             }
         }
-        if root.history && App.previous-builds.length > 0: PreviousBuilds { vertical-stretch: 1; selected <=> root.selected; }
+        if root.history && App.previous-builds.length > 0: PreviousBuilds { min-height: 200px; vertical-stretch: 1; selected <=> root.selected; }
         if root.history && App.previous-builds.length == 0 && !root.failed: HorizontalLayout {
             alignment: start;
             if root.current || App.update-offer != "": Caption { text: Locale.t("No earlier builds to roll back to"); }
@@ -4908,6 +4943,12 @@ export component AppWindow inherits FramedWindow {
     changed nav-requests => { root.switch-tab(Nav.asked); }
     switching := Timer { interval: 220ms; running: false; triggered => { self.running = false; App.navigate(Nav.target); Nav.leaving = false; } }
     property <bool> viewing-photo: App.page == Page.photos && App.photo-zoomed >= 0 && App.photo-zoomed < App.photos.length;
+    out property <bool> modal-open: App.achievements-open || App.rt-warning-open || App.preview-open
+        || App.driver-switch-open || App.checks-open || App.lanes-open
+        || (App.update-open && App.has-install && (App.update-offer != "" || App.restart-offered))
+        || App.welcome-open || App.setup-open || Optimizer.opened || App.transfer-open
+        || App.fluxer-open || App.cleanup-open || Mods.drop-open || Mods.remove-open
+        || Reports.review-open || Reports.sheet-open;
     // A theme change fades the colours and art over from the theme before, in about half a second.
     // The launcher sets where a theme change fades from along with the theme; this only runs the fade.
     property <Theme> seen-theme: Ink.theme;

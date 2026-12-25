@@ -246,3 +246,17 @@ pub(super) fn peek_slots(at: u64, offsets: &[u32], out: &mut [u8]) -> bool {
     }
     pengvin_linux::mem::read_slots32(at as usize, offsets, out).is_ok()
 }
+
+pub(super) fn peek_rows(at: &[u64], out: &mut Vec<[u8; 32]>, lost: &mut Vec<bool>) {
+    out.clear();
+    out.resize(at.len(), [0; 32]);
+    lost.clear();
+    lost.resize(at.len(), false);
+    let held = !super::guarded() && at.iter().all(|&at| at >= 0x1_0000);
+    if held && pengvin_linux::mem::read_rows32(at, out) {
+        return;
+    }
+    for ((&at, row), lost) in at.iter().zip(out).zip(lost) {
+        *lost = !peek(at, row);
+    }
+}

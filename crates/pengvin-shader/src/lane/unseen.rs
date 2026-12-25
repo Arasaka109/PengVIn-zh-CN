@@ -73,7 +73,7 @@ fn beside(op: Op) -> bool {
 }
 
 fn loose(inst: &Inst) -> bool {
-    inst.op.fixed_read() || matches!(inst.op, Op::Root { .. } | Op::Table { .. } | Op::PushAt) || inst.home == NOWHERE && !inst.op.pure()
+    inst.op.fixed_read() || matches!(inst.op, Op::Root { .. } | Op::Table { .. } | Op::PushAt | Op::Row(_)) || inst.home == NOWHERE && !inst.op.pure()
 }
 
 fn masks(f: &Func) -> Vec<bool> {

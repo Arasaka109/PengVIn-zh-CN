@@ -32,7 +32,7 @@ pub(super) fn tell(title: &Title) {
     }
 }
 
-fn operation(why: &str) -> Operation {
+pub(super) fn operation(why: &str) -> Operation {
     match why.strip_prefix("VK_ERROR_DEVICE_LOST ") {
         Some("in vkQueueSubmit2") => Operation::QueueSubmit,
         Some("in ExecuteCommandLists") => Operation::ExecuteCommandLists,

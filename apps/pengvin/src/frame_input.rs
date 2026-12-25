@@ -9,6 +9,7 @@ pub fn session(display: DisplayState, scaling: Scaling, upscaler: Upscaler, outp
     Session {
         display,
         world_mip_bias: Box::new(move || crate::pengvin_menu::ultrawide::world_mip_bias(scaling, upscaler, output)),
+        external_upscaler: Box::new(move || crate::pengvin_menu::ultrawide::external_upscaler(scaling)),
         input,
         hud: pengvin_runtime::hud::status,
         hud_inset,

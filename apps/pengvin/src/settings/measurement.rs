@@ -213,9 +213,11 @@ impl Settings {
                 && !(entry.key == "display.frame_catch_up" && settings.display.frame_catch_up)
                 && !(entry.key == "display.fsr_graphics_present" && !settings.display.fsr_graphics_present)
                 && !(entry.key == "display.hud_placement" && settings.display.hud_placement == HudPlacement::Edges)
+                && !(entry.key == "display.cutscenes" && settings.display.cutscenes == Cutscenes::default())
                 && !(entry.key.starts_with("display.neural_") && !settings.display.neural_rendering)
                 && !(entry.key == "display.colour_filter" && !settings.display.colour_filter)
                 && !(entry.key == "display.water_filter" && settings.display.water_filter)
+                && !(entry.key == "display.menu_frame_rate" && settings.display.menu_frame_rate == MenuFrameRate::Off)
                 && !(entry.key == "display.fog_smoothing" && settings.display.fog_smoothing == FogSmoothing::Filter)
                 && !(legacy
                     && (entry.diagnostic

@@ -140,6 +140,9 @@ pub(crate) struct RegionArgs {
 const _: () = assert!(size_of::<RegionArgs>() as u64 == RECORD_ROW);
 
 const _: () = assert!(MESH_ROW_COUNT == 7 && RECORD_ROW == 48);
+const _: () = assert!(
+    STREAM_RECORD == pengvin_shader::spirv::STREAM_RECORD as u64 && STREAM_INDEXED == pengvin_shader::spirv::STREAM_INDEXED
+);
 
 #[cfg(test)]
 mod tests {

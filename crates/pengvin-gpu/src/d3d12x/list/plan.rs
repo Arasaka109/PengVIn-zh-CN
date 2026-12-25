@@ -3,14 +3,19 @@ use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 use pengvin_core::gpu::nvidia::{Pass as Family, Work};
 
+use super::joined::Crowd;
+use super::launches::Sizes;
 use super::{
     BoundAttachment, BoundIndexBuffer, CommandList, DrawCall, TwinCopy, VkCommandBuffer, allocator, backend,
     barriers, indirect, pipeline, rendering_area, sample_mask, spill_start, sync_twin, textures,
 };
 use crate::d3d12x::frame::fuse::Launch;
 use crate::d3d12x::frame::memory::{STRUCTURES, Uses};
+use crate::d3d12x::frame::play;
 use crate::d3d12x::frame::pass::{Ask, Body, CARD, EVERYTHING, Kind, Pass, Place, SHADING, Step};
-use crate::d3d12x::reach::{Followed, Given, SPILL, Side, Stage, VERTEX};
+use crate::d3d12x::marks::InternalSite;
+use crate::d3d12x::sends::{self, Note};
+use crate::d3d12x::reach::{Followed, Given, SPILL, Seen, Side, Stage, VERTEX};
 use crate::host_rt::{OwnedBuild, OwnedGeometry};
 use crate::vk::ffi::pass::{Stale, Units};
 use crate::vk::tape;
@@ -44,7 +49,10 @@ pub(super) struct Plan {
     drawn: u32,
     index: BoundIndexBuffer,
     lately: Box<[u64; LATELY]>,
+    seen: Seen,
     followed: Followed,
+    pub(super) sizes: Option<Sizes>,
+    pub(super) crowds: Vec<Crowd>,
 }
 
 struct Depth {
@@ -69,7 +77,10 @@ impl Default for Plan {
             drawn: 0,
             index: BoundIndexBuffer::default(),
             lately: Box::new([0; LATELY]),
+            seen: Seen::default(),
             followed: Followed::default(),
+            sizes: None,
+            crowds: Vec::new(),
         }
     }
 }
@@ -80,6 +91,8 @@ impl Plan {
         self.steps.clear();
         self.list = NEXT.fetch_add(1, Relaxed);
         self.given = 0;
+        self.sizes = None;
+        self.crowds.clear();
         self.followed.take();
         self.over();
     }
@@ -92,6 +105,7 @@ impl Plan {
         (self.pixels, self.pixel, self.drawn) = (0, 0, 0);
         self.index = BoundIndexBuffer::default();
         self.lately.fill(0);
+        self.seen.clear();
     }
 
     fn take(&mut self) -> Vec<Step> {
@@ -132,7 +146,7 @@ impl Plan {
             uses,
             work,
             program: lead.map(|(_, program)| u64::from(program)).filter(|&program| program != 0),
-            place: Place { given: 0, list: self.list, call: self.given + self.steps.len() as u32 },
+            place: Place { list: self.list, call: self.given + self.steps.len() as u32 },
             body,
         })
     }
@@ -143,6 +157,60 @@ impl Plan {
             self.step(Step::Barrier(Default::default()));
         }
         at
+    }
+
+    pub(super) fn passes_since(&mut self, step: usize) -> impl Iterator<Item = &mut Pass> {
+        let since = self.steps.get_mut(step..).unwrap_or_default();
+        since.iter_mut().filter_map(|step| match step {
+            Step::Pass(pass) => Some(pass),
+            Step::Barrier(_) => None,
+        })
+    }
+
+    pub(super) fn next_step(&self) -> usize {
+        self.steps.len()
+    }
+
+    pub(super) fn barred(&self, step: usize, uses: &Uses) -> bool {
+        let units = uses.units();
+        let unnamed = !uses.unnamed_constants.with(uses.unnamed_reads).with(uses.unnamed_writes).is_empty();
+        let meets = |ask: &Ask| {
+            ask.to.meets(units)
+                && ask.memory.is_none_or(|(start, end)| unnamed || uses.spans.iter().any(|used| used.start < end && start < used.end))
+        };
+        let since = self.steps.get(step + 1..).unwrap_or_default();
+        since.len() > PATIENCE
+            || since.iter().any(|step| match step {
+                Step::Barrier(asks) => asks.iter().any(meets),
+                Step::Pass(pass) => pass.kind == Kind::Wall,
+            })
+    }
+
+    pub(super) fn absorb(&mut self, step: usize, uses: &mut Uses) {
+        let Some(Step::Pass(pass)) = self.steps.get_mut(step) else { return };
+        self.followed.retell(uses.ticket, pass.uses.ticket);
+        pass.units = pass.units.with(uses.units());
+        pass.uses.take_in(std::mem::take(uses));
+        if pass.uses.spans.len() > CROWD {
+            pass.uses.settle();
+        }
+    }
+
+    pub(super) fn recast(&mut self, step: usize, body: impl FnOnce(Body) -> Body) {
+        if let Some(Step::Pass(pass)) = self.steps.get_mut(step) {
+            pass.uses.settle();
+            pass.body = body(std::mem::replace(&mut pass.body, Body::Nothing));
+        }
+    }
+
+    pub(super) fn catch_up(&mut self) {
+        let Some(sizes) = &mut self.sizes else { return };
+        for step in &self.steps[sizes.seen..] {
+            if let Step::Barrier(asks) = step {
+                sizes.asked.extend(asks.iter().filter(|ask| ask.to.meets(Units::FRONT)).map(|ask| ask.memory));
+            }
+        }
+        sizes.seen = self.steps.len();
     }
 
     pub(super) fn asked_since(&self, at: usize, uses: &Uses) -> bool {
@@ -157,11 +225,28 @@ impl Plan {
             })
     }
 
+    pub(super) fn shown_since(&self, at: usize) -> bool {
+        let since = self.steps.get(at + 2..).unwrap_or_default();
+        let read = Units::GEOMETRY.with(Units::FRONT);
+        since.len() > PATIENCE
+            || since.iter().any(|step| match step {
+                Step::Barrier(asks) => asks.iter().any(|ask| ask.to.meets(read)),
+                Step::Pass(_) => false,
+            })
+    }
+
     pub(super) fn fill(&mut self, at: usize, uses: Uses, cut: tape::Cut) {
+        let (mut read, mut stale) = (Units::FRONT, Stale::INDIRECT);
+        if !uses.unnamed_reads.is_empty()
+            && let Some(Step::Barrier(asks)) = self.steps.get_mut(at)
+        {
+            asks.push(Ask { from: CARD, to: Units::COMPUTE, stale: SHOWN.with(Stale::CONSTANT), memory: Some(EVERYTHING) });
+            (read, stale) = (read.with(Units::GEOMETRY), stale.with(Stale::DATA));
+        }
         for used in &uses.spans {
             let memory = Some((used.start, used.end));
             let (step, ask) = if used.write {
-                (at + 2, Ask { from: Units::COMPUTE, to: Units::FRONT, stale: Stale::INDIRECT, memory })
+                (at + 2, Ask { from: Units::COMPUTE, to: read, stale, memory })
             } else {
                 (at, Ask { from: CARD, to: Units::COMPUTE, stale: Stale::DATA, memory })
             };
@@ -344,10 +429,12 @@ impl CommandList {
             return;
         }
         self.stray();
+        self.fill_sizes();
+        self.seat_crowds();
         let Some(plan) = &mut self.plan else { return };
         let (steps, told) = (plan.take(), plan.followed.take());
-        tape::seal(self.cmd);
-        crate::d3d12x::sync::planned(self.cmd, steps, told);
+        let family = allocator(self.allocator).and_then(|allocator| allocator.family());
+        play::hand(self.cmd, steps, told, family);
     }
 
     pub(super) fn plainly<R>(&mut self, run: impl FnOnce(&mut Self) -> R) -> Option<R> {
@@ -355,8 +442,8 @@ impl CommandList {
             return Some(run(self));
         }
         let vk = backend::get()?;
-        let own = allocator(self.allocator)?.acquire_cmd(false);
-        if own == 0 || self.begin(vk, own).is_err() {
+        let own = allocator(self.allocator)?.acquire_cmd();
+        if own == 0 || self.begin_plain(vk, own).is_err() {
             return None;
         }
         let next = self.continuation(vk)?;
@@ -451,12 +538,14 @@ impl CommandList {
             heaps: &heaps[..usize::from(root.spilled_heaps).min(2)],
             vertex: &self.vertex_buffers,
         };
-        stage.gather(&given, units, by.follow, by.uses);
+        stage.gather(&given, units, by.follow, by.seen, by.uses);
     }
 
     pub(super) fn note_draw(&mut self, pso: &pipeline::PipelineState, call: DrawCall) {
         let Some(mut plan) = self.plan.take() else { return };
+        let mut clock = sends::Clock::start();
         self.gather_draw(&mut plan, pso, call);
+        clock.lap(Note::NameNs);
         self.plan = Some(plan);
     }
 
@@ -530,7 +619,7 @@ impl CommandList {
             };
             match user {
                 Some(user) => {
-                    let by = Gatherer { uses: &mut plan.uses, lately: Some(&mut *plan.lately), follow: None };
+                    let by = Gatherer { uses: &mut plan.uses, lately: Some(&mut *plan.lately), seen: Some(&mut plan.seen), follow: None };
                     self.reached(&part.stage, part.first, user, true, units, by);
                 }
                 None => {
@@ -656,6 +745,7 @@ impl CommandList {
         self.end_rendering();
         self.stray();
         let Some(mut plan) = self.plan.take() else { return };
+        let mut clock = sends::Clock::start();
         let mut uses = Uses::default();
         let mut units = Units::COMPUTE;
         if let DrawCall::DispatchIndirect { va, stride, count } = call
@@ -674,7 +764,7 @@ impl CommandList {
             Some(reach) => {
                 lead.0 = reach.family;
                 for part in &reach.parts {
-                    let by = Gatherer { uses: &mut uses, lately: None, follow: Some(&mut plan.followed) };
+                    let by = Gatherer { uses: &mut uses, lately: None, seen: None, follow: Some(&mut plan.followed) };
                     self.reached(&part.stage, part.first, args.user, false, Units::COMPUTE, by);
                     if let DrawCall::Dispatch(groups) = call {
                         let invocations = groups.into_iter().chain(args.threads).fold(1u64, |n, x| n.saturating_mul(u64::from(x)));
@@ -690,6 +780,7 @@ impl CommandList {
             }
         }
         self.plan = Some(plan);
+        clock.lap(Note::NameNs);
         let slot = usize::from(self.compute.resolved);
         let Some(held) = self.compute_resolved.slots.get(slot).and_then(|slot| slot.held.clone()) else { return };
         let special = held.bound.compute_special;
@@ -699,10 +790,9 @@ impl CommandList {
             met.into_iter().for_each(|memory| self.ask(Units::COMPUTE, Units::COMPUTE, SHOWN, memory));
         }
         if special || !held.bound.roots().is_empty() || !self.outside_queries_and_predication() {
-            let id = held.bound.programs()[0];
-            let ours = special
-                && (crate::external::raw::step(id).is_some() || super::super::light_cache::step(id).is_some() || super::super::c2::resolve(id));
+            self.foreign = false;
             self.dispatch_here(pso, threads, call);
+            let ours = self.foreign;
             if ours {
                 uses.unnamed(CARD, true);
             }
@@ -729,6 +819,7 @@ impl CommandList {
         self.binds.bound(false, self.draws_recorded, programs);
         super::super::waves::dispatched(shader, programs[0]);
         self.fill_stage_file(&mut root[..32], args.user, false);
+        let sized = if threads.is_none() { self.size_later(&mut uses, call) } else { None };
         let launch = Launch {
             program: Arc::clone(program),
             pso: pso.serial,
@@ -738,8 +829,12 @@ impl CommandList {
             bytes,
             threads,
             call,
+            sized,
             tag: self.calls,
         };
+        if self.crowd(pso, &launch, &mut uses) {
+            return;
+        }
         let Some(plan) = &mut self.plan else { return };
         let pass = plan.pass(Kind::Compute, units, uses, work, Some(lead), Body::Launch(Box::new(launch)));
         plan.step(pass);
@@ -770,7 +865,7 @@ impl CommandList {
             }
         }
         let mut used = textures::RetileHold::with_capacity(jobs.len());
-        super::super::pass_time::inner(self.cmd, super::super::pass_time::Inner::Retiles);
+        textures::time_retiles(self.cmd, &jobs);
         used.record(self.cmd, jobs);
         crate::d3d12x::sync::hold(self.cmd, used);
         let bytes = uses.spans.iter().map(|used| used.end - used.start).sum();
@@ -837,7 +932,11 @@ impl CommandList {
         if super::super::texture_layers::any() {
             barriers::left_by_groups(groups, |res| self.lay_over(res));
         }
-        if barriers::settles_contents(groups, queue) {
+        let contents = barriers::contents(groups, queue);
+        if let barriers::Contents::Wiped(wipes) = contents {
+            self.flush_pending_clears();
+            wipes.into_iter().for_each(|wipe| self.plan_wipe(wipe));
+        } else if matches!(contents, barriers::Contents::Recorded) {
             self.flush_pending_clears();
             self.stray();
             let mut settled = Vec::new();
@@ -857,6 +956,30 @@ impl CommandList {
         }
         self.plan_barrier(asks);
         self.cross_groups(groups);
+    }
+
+    fn plan_wipe(&mut self, wipe: barriers::Wipe) {
+        let Some(vk) = backend::get() else { return };
+        let memory = if wipe.whole { Memory::from(wipe.memory).whole() } else { Memory::from(wipe.memory) };
+        self.stray();
+        self.before_wipe(memory);
+        match wipe.value {
+            Some(value) => {
+                self.own_site(InternalSite::ClearColorImage);
+                unsafe { (vk.ctx.dev.cmd_clear_color_image)(self.cmd, wipe.image, backend::VK_IMAGE_LAYOUT_GENERAL, &value, 1, &wipe.range) };
+                self.plan_copy(Kind::Clear, WIPES, Memory::Nowhere, memory, memory.bytes());
+            }
+            None => {
+                wipe.begin(self.cmd);
+                let mut uses = Uses { kept: true, ..Uses::default() };
+                memory.used(&mut uses, Units::COPY, true);
+                self.seal(Kind::Clear, Units::COPY, uses, Work::default(), None);
+            }
+        }
+        self.after_wipe(memory, None);
+        if wipe.value.is_some() {
+            self.note_readback_image(wipe.image);
+        }
     }
 
     pub(super) fn plan_marker(&mut self, dst: u64, bytes: u64) {
@@ -932,5 +1055,6 @@ pub(super) fn counts_luminance(program: u32) -> bool {
 struct Gatherer<'a> {
     uses: &'a mut Uses,
     lately: Option<&'a mut [u64; LATELY]>,
+    seen: Option<&'a mut Seen>,
     follow: Option<&'a mut Followed>,
 }

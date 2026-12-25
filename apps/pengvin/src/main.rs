@@ -238,6 +238,9 @@ fn maps_the_title() -> bool {
         .is_some_and(|command| command == "title" || command == "bind")
 }
 
+#[global_allocator]
+static REGIONS: pengvin_linux::region::Regions = pengvin_linux::region::Regions;
+
 fn main() -> ExitCode {
     let helper = std::env::args_os().nth(1);
     if helper.as_ref().is_some_and(|command| command == pengvin_win32::steam_overlay::HELPER) {
@@ -308,6 +311,18 @@ fn device_lost(why: &str) {
     pengvin_game::constant_heap::at_device_loss();
     if let Some(channel) = CHANNEL.get() {
         channel.send(&run::channel::Message::DeviceLost { why: why.to_owned() });
+    }
+}
+
+fn card_stopped(at: String) {
+    if let Some(channel) = CHANNEL.get() {
+        channel.send(&run::channel::Message::CardStopped { at });
+    }
+}
+
+fn lost_measured() {
+    if let Some(channel) = CHANNEL.get() {
+        channel.flush_instruments();
     }
 }
 
@@ -487,6 +502,9 @@ fn dispatch(command: Command) -> Result<ExitCode> {
                         }
                     });
                 }
+                if inputs.metrics.iter().any(|name| name == "lost.program") {
+                    pengvin_gpu::vk::trail::ask();
+                }
                 let origin = handoff.benchmark.as_ref().map(|b| b.origin_ns);
                 pengvin_core::measurement::instruments::install(inputs, move || match origin {
                     Some(ns) => benchmark::cli::now_ns().saturating_sub(ns) / 1000,
@@ -497,6 +515,8 @@ fn dispatch(command: Command) -> Result<ExitCode> {
                 benchmark::round::title::install(round);
             }
             pengvin_gpu::d3d12x::on_device_lost(device_lost);
+            pengvin_gpu::d3d12x::on_card_stopped(card_stopped);
+            pengvin_gpu::d3d12x::on_lost_measured(lost_measured);
             pengvin_hle::modules::d3d12x::on_host_failure(refused);
             pengvin_loader::set_crash_supplement(pengvin_gpu::d3d12x::at_crash);
             pengvin_runtime::route::on_end(route_ended);

@@ -30,7 +30,7 @@ pub const COPIES: &str = "copies and twins";
 pub const OURS: &str = "our own kernels";
 pub const MESHES: &str = "meshes in compute";
 const MIXED: &str = "mixed dispatch passes";
-const INNER: [&str; 4] = ["acceleration structures", "our uploads", "textures retiled", "copies to the title's RAM"];
+const INNER: [&str; 5] = ["upscale", "acceleration structures", "our uploads", "textures retiled", "copies to the title's RAM"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Detail {
@@ -163,6 +163,7 @@ struct Last {
 
 #[derive(Clone, Copy)]
 pub(crate) enum Inner {
+    Upscaler,
     Structures,
     Uploads,
     Retiles,
@@ -238,7 +239,7 @@ fn named(program: u32) -> Option<u8> {
 
 fn copies(what: u64) -> bool {
     let (pass, names) = (what / PASS, names());
-    pass == u64::from(COPYING) || pass > u64::from(names.inner) && pass < names.passes.len() as u64
+    pass == u64::from(COPYING) || pass > u64::from(names.inner + Inner::Structures as u8) && pass < names.passes.len() as u64
 }
 
 fn copy_named(what: u64) -> &'static str {

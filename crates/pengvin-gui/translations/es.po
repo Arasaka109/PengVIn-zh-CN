@@ -3881,6 +3881,14 @@ msgid "Caps gameplay FPS for steadier motion while menus follow the screen refre
 msgstr "Limita los FPS al jugar para un movimiento más estable; los menús siguen a la pantalla."
 
 #: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Settings and Help draw the world behind them, so without a limit they can use more power than playing."
+msgstr "Los ajustes y la ayuda dibujan el mundo detrás; sin límite, pueden consumir más energía que el juego."
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "The cursor and the map move less smoothly at 30 FPS. Gameplay keeps its own limit."
+msgstr "El cursor y el mapa se mueven con menos fluidez a 30 FPS. El juego mantiene su propio límite."
+
+#: apps/pengvin/src/graphics_ui/impact.rs
 msgid "A lower cap frees up the GPU but can make controls feel slower."
 msgstr "Un límite más bajo libera la GPU, pero los controles pueden sentirse más lentos."
 
@@ -4245,8 +4253,8 @@ msgid "Can improve FPS when the GPU limits performance."
 msgstr "Puede mejorar los FPS cuando el límite es la GPU."
 
 #: apps/pengvin/src/graphics_ui/impact.rs
-msgid "Shortens the wait of frames that are late and leaves the others alone."
-msgstr "Acorta la espera de los fotogramas que llegan tarde y deja los demás igual."
+msgid "Spreads the delay of a late frame over the frames around it."
+msgstr "Reparte el retraso de un fotograma tardío entre los que lo rodean."
 
 #: apps/pengvin/src/graphics_ui/impact.rs
 msgid "Off uses the earlier frame pacing."
@@ -8985,8 +8993,8 @@ msgid "Async compute"
 msgstr "Cómputo asíncrono"
 
 #: apps/pengvin/src/settings/experiments.rs
-msgid "With 6 to 8 recording threads, turn this off to run compute and graphics work in sequence."
-msgstr "Con 6 a 8 hilos de grabación, desactívalo para hacer cómputo y gráficos en orden."
+msgid "Turn this off to run compute and graphics work in sequence."
+msgstr "Desactívalo para hacer cómputo y gráficos en orden."
 
 #: apps/pengvin/src/settings/experiments.rs
 msgid "Starts lighting earlier with the retail build's five recording threads."
@@ -9329,6 +9337,14 @@ msgid "Caps gameplay FPS while pause, map and settings menus use the display ref
 msgstr "Limita los FPS al jugar; la pausa, el mapa y los menús usan la frecuencia de la pantalla."
 
 #: apps/pengvin/src/settings.rs
+msgid "Menu frame rate limit"
+msgstr "Límite de FPS en los menús"
+
+#: apps/pengvin/src/settings.rs
+msgid "Uses less power while the pause menu, map or settings are open."
+msgstr "Consume menos energía con el menú de pausa, el mapa o los ajustes abiertos."
+
+#: apps/pengvin/src/settings.rs
 msgid "Low latency"
 msgstr "Baja latencia"
 
@@ -9525,12 +9541,12 @@ msgid "Can raise the frame rate when the graphics card is the limit."
 msgstr "Puede subir los FPS cuando el límite es la tarjeta gráfica."
 
 #: apps/pengvin/src/settings.rs
-msgid "Late-frame catch-up"
-msgstr "Recuperar fotogramas tardíos"
+msgid "Even frame pacing"
+msgstr "Ritmo de fotogramas parejo"
 
 #: apps/pengvin/src/settings.rs
-msgid "Shows late generated frames sooner, which can make motion less even."
-msgstr "Muestra antes los fotogramas generados que llegan tarde; el movimiento puede ser menos parejo."
+msgid "Spaces generated frames more evenly."
+msgstr "Espacia los fotogramas generados de forma más pareja."
 
 #: apps/pengvin/src/settings.rs
 msgid "Paced FSR 2×"
@@ -12206,3 +12222,19 @@ msgstr "Ya instalado"
 
 msgid "Rust {version}"
 msgstr "Rust {version}"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Delete {name}?"
+msgstr "¿Borrar {name}?"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Its saves stay on disk, and config.toml is backed up first."
+msgstr "Sus partidas guardadas siguen en el disco y antes se hace una copia de config.toml."
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Delete this profile"
+msgstr "Borrar este perfil"
+
+#: apps/pengvin/src/gui/mod.rs
+msgid "Deleted {name}. Backup: {path}"
+msgstr "{name} borrado. Copia: {path}"

@@ -86,6 +86,7 @@ pub enum Message {
     Finished,
     Failed { why: String },
     DeviceLost { why: String },
+    CardStopped { at: String },
     OutOfMemory { available_mib: u64, ram_mib: u64 },
     FileFault { file: String, fault: pengvin_core::diagnostics::FileFault },
     Note { note: String },

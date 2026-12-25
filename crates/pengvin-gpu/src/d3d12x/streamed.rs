@@ -12,7 +12,11 @@ pub use crate::d3d12x::host_textures::Counts as HostCounts;
 pub use crate::d3d12x::host_textures::readback::{Plain, PlainLayout, ReadError};
 pub use crate::d3d12x::streamed_textures::handles::{HANDLE, is_handle};
 pub use crate::d3d12x::streamed_textures::kept::{Content, Room, Stats as KeptStats};
-pub use crate::d3d12x::streamed_textures::{Destination, Hold, Kind, Premise, Range, Unshown, UnshownWhy};
+pub use crate::d3d12x::streamed_textures::{
+    Destination, Hold, Kind, Premise, Range, Unshown, UnshownWhy,
+    STAGE_COUNT, STAGE_GATE_BUDGET, STAGE_GATE_DRAWING, STAGE_GATE_SPAN, STAGE_GATE_STAGING,
+    STAGE_LANDED_DETILE, STAGE_OPQ_REC, STAGE_QUEUE, STAGE_REC_SUB, STAGE_RUN,
+};
 
 use crate::d3d12x::descriptors::DescriptorBackend;
 use crate::d3d12x::descriptors::handle_views::HandleView;
@@ -324,6 +328,14 @@ pub fn destination(at: usize, len: usize) -> Destination {
     front().map_or(Destination::Title, |f| f.model.destination(at, len))
 }
 
+/// Fold one measured latency segment (nanoseconds) into the stage counters printed
+/// in the streamed stats line. No-op before the front exists.
+pub fn stage_fold(stage: u8, ns: u64) {
+    if let Some(f) = front() {
+        f.model.stage_fold(stage, ns);
+    }
+}
+
 pub fn landed(into: Destination, ok: bool) {
     match front() {
         Some(f) => f.landed(into, ok),
@@ -487,6 +499,11 @@ pub struct Stats {
     pub views_null: u64,
     pub views_refused: [u64; 5],
     pub waiting: u64,
+    pub stages: [(u64, u64); crate::d3d12x::streamed_textures::STAGE_COUNT],
+    pub ops_len: usize,
+    pub view_wait_ns: u64,
+    pub view_wait_n: u64,
+    pub view_wait_max_ns: u64,
     pub stuck: [u64; 10],
 }
 
@@ -648,6 +665,11 @@ impl Stats {
             put(&format!("view_refused_{why}"), &self.views_refused[i]);
         }
         put("waiting", &self.waiting);
+        put("view_wait_ms", &(self.view_wait_ns / 1_000_000));
+        put("view_wait_n", &self.view_wait_n);
+        put("view_wait_max_ms", &(self.view_wait_max_ns / 1_000_000));
+        put("ops_len", &self.ops_len);
+        put("stages", &self.stages.iter().enumerate().map(|(i, (n, s))| format!("{i}:{}ms/{n}", s / 1_000_000)).collect::<Vec<_>>().join(","));
         put("stuck", &self.stuck.iter().sum::<u64>());
         for (i, why) in STUCK.iter().enumerate() {
             put(&format!("stuck_{why}"), &self.stuck[i]);
@@ -1106,6 +1128,11 @@ impl Front {
             views_null: c.views_null.load(Relaxed),
             views_refused: crate::d3d12x::views::placed_refused(),
             waiting,
+            stages: self.model.stage_stats(),
+            ops_len: self.model.ops_len(),
+            view_wait_ns: v.view_wait_ns,
+            view_wait_n: v.view_wait_n,
+            view_wait_max_ns: v.view_wait_max_ns,
             stuck,
         }
     }
@@ -1441,6 +1468,7 @@ impl Front {
             return;
         };
         let layout = self.details(landed.handle, |s| (s.layout.clone(), s.shift, s.kept.tracked));
+        let run_end = landed.run_end;
         match layout {
             Some((layout, shift, tracked)) => {
                 self.views
@@ -1456,6 +1484,12 @@ impl Front {
                 }
             }
             None => self.model.detiled(landed, std::iter::empty(), None),
+        }
+        if let Some(t) = run_end {
+            self.model.stage_fold(
+                crate::d3d12x::streamed_textures::STAGE_LANDED_DETILE,
+                t.elapsed().as_nanos() as u64,
+            );
         }
     }
 

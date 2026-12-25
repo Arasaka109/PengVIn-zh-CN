@@ -1497,6 +1497,11 @@ fn barrier_subresources(words: [u32; 6], mips: u32, layers: u32) -> Option<(u32,
 
 fn taken_up(groups: &[D3d12BarrierGroup]) -> Vec<VkImageMemoryBarrier2> {
     let mut out = Vec::new();
+    each_taken_up(groups, |barrier, _| out.push(barrier));
+    out
+}
+
+fn each_taken_up(groups: &[D3d12BarrierGroup], mut each: impl FnMut(VkImageMemoryBarrier2, This)) {
     for g in groups.iter().filter(|g| g.ty == 1 && !g.ptr.is_null() && g.count <= MOST_READ) {
         for k in 0..g.count as usize {
             let (before, after, flags, words, res) = unsafe {
@@ -1519,7 +1524,7 @@ fn taken_up(groups: &[D3d12BarrierGroup]) -> Vec<VkImageMemoryBarrier2> {
             let Some((base_mip_level, level_count, base_array_layer, layer_count)) = barrier_subresources(words, mips, layers) else {
                 continue;
             };
-            out.push(VkImageMemoryBarrier2 {
+            let barrier = VkImageMemoryBarrier2 {
                 oldLayout: VK_IMAGE_LAYOUT_UNDEFINED,
                 ..image_barrier(
                     VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
@@ -1535,10 +1540,10 @@ fn taken_up(groups: &[D3d12BarrierGroup]) -> Vec<VkImageMemoryBarrier2> {
                         layerCount: layer_count,
                     },
                 )
-            });
+            };
+            each(barrier, res);
         }
     }
-    out
 }
 
 struct Discard {
@@ -2156,9 +2161,65 @@ pub(super) fn asks_of_groups(groups: &[D3d12BarrierGroup], asks: &mut Asks) -> b
     read
 }
 
-pub(super) fn settles_contents(groups: &[D3d12BarrierGroup], queue: QueueKind) -> bool {
-    if crate::vk::shared_targets::any() && !taken_up(groups).is_empty() {
-        return true;
+pub(super) struct Wipe {
+    pub(super) image: u64,
+    pub(super) range: VkImageSubresourceRange,
+    pub(super) value: Option<VkClearColorValue>,
+    pub(super) memory: Option<(u64, u64)>,
+    pub(super) whole: bool,
+}
+
+impl Wipe {
+    fn started_over(barrier: &VkImageMemoryBarrier2, res: This) -> Option<Self> {
+        let range = barrier.subresourceRange;
+        let memory = crate::resource::made(res).as_ref().and_then(super::textures::memory_of_resource);
+        let depth = range.aspectMask & crate::vk::ffi::VK_IMAGE_ASPECT_DEPTH_BIT != 0;
+        depth.then_some(Self { image: barrier.image, range, value: None, memory, whole: false })
+    }
+
+    pub(super) fn begin(&self, cmd: VkCommandBuffer) {
+        const NOTHING: (VkPipelineStageFlags2, VkAccessFlags2) = (VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE);
+        let ((ss, sa), (ds, da)) = (NOTHING, NOTHING);
+        emit_images(cmd, &[VkImageMemoryBarrier2 { oldLayout: VK_IMAGE_LAYOUT_UNDEFINED, ..image_barrier(ss, sa, ds, da, self.image, self.range) }]);
+    }
+
+    fn of(discard: &Discard) -> Self {
+        let made = crate::resource::made(unsafe { (discard.entry as *const u8).add(TEXTURE_BARRIER_RESOURCE).cast::<This>().read_unaligned() });
+        let memory = made.as_ref().and_then(super::textures::memory_of_resource);
+        let shared = made.as_ref().is_none_or(|made| super::textures::lookup_with_shadow_gen(made).0.is_none_or(|(_, _, shared)| shared));
+        let whole = VkImageSubresourceRange::whole(VK_IMAGE_ASPECT_COLOR_BIT, discard.native.desc.mip_levels, discard.native.desc.array_layers);
+        let covers = (whole.levelCount, whole.layerCount) == (discard.range.levelCount, discard.range.layerCount);
+        Self {
+            image: discard.image,
+            range: discard.range,
+            value: Some(match discard.act {
+                super::discard_zero::Act::Poison => VkClearColorValue { float32: [super::discard_zero::POISON; 4] },
+                _ => VkClearColorValue { uint32: [0; 4] },
+            }),
+            memory,
+            whole: covers && !shared,
+        }
+    }
+}
+
+pub(super) enum Contents {
+    Kept,
+    Wiped(Vec<Wipe>),
+    Recorded,
+}
+
+pub(super) fn contents(groups: &[D3d12BarrierGroup], queue: QueueKind) -> Contents {
+    let mut wipes = Vec::new();
+    if crate::vk::shared_targets::any() {
+        let nvk = backend::get().is_some_and(|vk| vk.ctx.driver_id == crate::vk::ffi::VK_DRIVER_ID_MESA_NVK);
+        let mut any = false;
+        each_taken_up(groups, |barrier, res| {
+            any = true;
+            wipes.extend(Wipe::started_over(&barrier, res));
+        });
+        if any && !nvk {
+            return Contents::Recorded;
+        }
     }
     let discarded = groups.iter().filter(|g| g.ty == 1 && !g.ptr.is_null() && g.count <= MOST_READ).any(|g| {
         (0..g.count as usize).any(|k| {
@@ -2166,12 +2227,20 @@ pub(super) fn settles_contents(groups: &[D3d12BarrierGroup], queue: QueueKind) -
             flags & TEXTURE_BARRIER_FLAG_DISCARD != 0
         })
     });
+    let started_over = |wipes: Vec<Wipe>| if wipes.is_empty() { Contents::Kept } else { Contents::Wiped(wipes) };
     if !discarded {
-        return false;
+        return started_over(wipes);
     }
     let (mode, reset) = effective_discard_mode();
     let (zeroed, skipped) = discards(groups, queue, mode, reset);
-    !zeroed.is_empty() || !skipped.is_empty()
+    if zeroed.is_empty() && skipped.is_empty() {
+        return started_over(wipes);
+    }
+    if super::discard_zero::tally_on() || zeroed.iter().any(|discard| discard.act == super::discard_zero::Act::Reset) {
+        return Contents::Recorded;
+    }
+    wipes.extend(zeroed.iter().map(Wipe::of));
+    started_over(wipes)
 }
 
 fn with_paused_pass(

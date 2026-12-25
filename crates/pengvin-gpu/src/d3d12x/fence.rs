@@ -39,7 +39,6 @@ pub(crate) struct Fence {
     flags: u32,
     semaphore: VkSemaphore,
     submitted_value: AtomicU64,
-    sent_on: AtomicU64,
     events: Mutex<Vec<(u64, Arc<pengvin_linux::wait::Event>)>>,
     event_resolver: Option<Arc<dyn crate::device::EventResolver>>,
 }
@@ -77,12 +76,6 @@ pub(crate) fn notify_gpu_signal(this: This, value: u64) {
     }
 }
 
-const _: () = assert!(super::sync::LANES < 15);
-
-fn sent_word(value: u64, lane: usize) -> u64 {
-    if value >> 60 == 0 { value << 4 | (lane as u64 + 1) } else { 0 }
-}
-
 pub(crate) struct FenceRef(usize);
 
 impl FenceRef {
@@ -111,16 +104,8 @@ impl FenceRef {
         fence(self.this()).submitted_value.load(Ordering::Acquire)
     }
 
-    pub(crate) fn mark_submitted(&self, value: u64, lane: usize) {
-        let fence = fence(self.this());
-        if fence.submitted_value.fetch_max(value, Ordering::Release) <= value {
-            fence.sent_on.store(sent_word(value, lane), Ordering::Release);
-        }
-    }
-
-    pub(crate) fn sent_on(&self, lane: usize, value: u64) -> bool {
-        let word = fence(self.this()).sent_on.load(Ordering::Acquire);
-        word & 15 == lane as u64 + 1 && word >> 4 >= value
+    pub(crate) fn mark_submitted(&self, value: u64) {
+        fence(self.this()).submitted_value.fetch_max(value, Ordering::Release);
     }
 }
 
@@ -409,7 +394,6 @@ pub(crate) extern "win64" fn create(
             flags,
             semaphore: sem,
             submitted_value: AtomicU64::new(initial),
-            sent_on: AtomicU64::new(0),
             events: Mutex::new(Vec::new()),
             event_resolver: crate::device::event_resolver(parent),
         });
@@ -709,7 +693,6 @@ mod tests {
             flags: 0,
             semaphore: VK_NULL_HANDLE,
             submitted_value: AtomicU64::new(value),
-            sent_on: AtomicU64::new(0),
             events: Mutex::new(Vec::new()),
             event_resolver: Some(Arc::new(TestEventResolver(Arc::clone(&event)))),
         };

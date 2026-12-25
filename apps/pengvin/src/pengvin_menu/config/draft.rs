@@ -173,6 +173,7 @@ rows! {
     ]
     SID_WIN_MODE = 1: window_mode, set_window_mode, i32, [FULLSCREEN] s => i32::from(!s.display.fullscreen);
     SID_FPS_CAP = 3: frame_rate_interval, set_frame_rate_interval, Interval, [FRAME_INTERVAL] s => s.display.frame_interval;
+    SID_MENU_RATE = 22: menu_frame_rate, set_menu_frame_rate, i32, [MENU_FRAME_RATE] s => s.display.menu_frame_rate as i32;
     SID_VSYNC = 4: vsync_enabled, set_vsync_enabled, bool, [VSYNC] s => s.display.vsync;
     SID_GAMMA = 5: gamma, set_gamma, f32, [GAMMA] s => s.display.gamma.map_or_else(engine::boot_gamma, |gamma| gamma.title() as f32);
     SID_FOV_THIRD_FOOT = 68: fov_third_foot, set_fov_third_foot, i32, [FOV_THIRD_FOOT] s => fov(s.display.fov_third_person_foot);

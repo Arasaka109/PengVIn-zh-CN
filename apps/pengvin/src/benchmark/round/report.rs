@@ -1470,9 +1470,20 @@ pub(crate) fn rows(round: &Round, launch: &Launch, asked: &[String]) -> Vec<Read
                 out.add("round.clock_us", subject, stops.each_us);
                 out.may("round.waits_estimate_ms", subject, stops.all_ms());
             }
-        } else if let Some(profile) = passes.evidence.as_ref().and_then(|e| e.activity.as_ref()) {
-            let stop = u32::from(passes.stop) << 24;
+            continue;
+        }
+        let stop = u32::from(passes.stop) << 24;
+        if let Some(profile) = passes.evidence.as_ref().and_then(|e| e.activity.as_ref()) {
             profile.emit(|name, value| out.add(name, stop, value));
+        }
+        let Some(waves) = &passes.waves else { continue };
+        out.add("round.wave_sms", stop, f64::from(waves.busy_sms));
+        out.may("round.wave_mhz", stop, waves.mhz);
+        for wave in &waves.rows {
+            let Some(program) = wave.programs.first() else { continue };
+            out.add("round.wave_count", *program, wave.waves);
+            out.add("round.wave_lanes", *program, wave.lanes);
+            out.add("round.wave_cycles", *program, wave.cycles);
         }
     }
     out.rows

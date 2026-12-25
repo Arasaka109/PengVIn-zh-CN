@@ -14,6 +14,9 @@ pub(crate) mod remap;
 mod near;
 mod steps;
 mod switches;
+mod tops;
+
+pub use tops::told_instances;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
@@ -771,6 +774,9 @@ pub struct HostRtEngine {
     flags_said: HashSet<(u32, bool, bool)>,
     settled: Option<(bool, u64)>,
     near: near::Near,
+    tops: HashMap<u64, tops::Kept>,
+    tops_said: tops::Said,
+    tops_aged: u64,
     scratch: DeviceRing,
     staging: DeviceRing,
     decode_tables: DeviceRing,
@@ -836,6 +842,9 @@ impl HostRtEngine {
             flags_said: HashSet::new(),
             settled: Some((true, 0)),
             near: near::Near::default(),
+            tops: HashMap::new(),
+            tops_said: tops::Said::default(),
+            tops_aged: 0,
             scratch: make_scratch_ring(ctx),
             staging: make_staging_ring(ctx),
             decode_tables: DeviceRing::decode_tables(ctx),
@@ -975,6 +984,7 @@ impl HostRtEngine {
 
     /// Called once a present.
     fn say_pace(&mut self) {
+        self.tops_said.present();
         self.pace.frames += 1;
         let since = *self.pace.since.get_or_insert_with(Instant::now);
         if !self.records || since.elapsed() < STATS_LOG_INTERVAL {
@@ -1197,6 +1207,7 @@ impl HostRtEngine {
     }
 
     fn end_top(&mut self, va: u64, pinned: &mut PinnedResources) {
+        self.tops.remove(&va);
         if let Some(top) = self.tlases.remove(va)
             && self.records
         {
@@ -1539,6 +1550,19 @@ impl Device {
         Ok(sizes)
     }
 
+    fn top_sizes(&self, slots: u32) -> Option<VkTopSizesPENGVIN> {
+        let dev = &self.ctx.dev;
+        let get_sizes = dev.get_top_sizes_pengvin.filter(|_| dev.cmd_refit_tops_pengvin.is_some())?;
+        let mut sizes = VkTopSizesPENGVIN::default();
+        unsafe { get_sizes(self.ctx.device, slots, &mut sizes) };
+        Some(sizes)
+    }
+
+    fn moving_top(&self, count: u32) -> Option<(u32, VkTopSizesPENGVIN)> {
+        let room = count.checked_add(self.top_sizes(count)?.spareSlots)?;
+        Some((room, self.top_sizes(room)?))
+    }
+
     fn prebuild_info(
         &self,
         inputs: &XboxBuildInputs,
@@ -1555,7 +1579,10 @@ impl Device {
                 VK_NULL_HANDLE,
                 std::slice::from_ref(&geometry),
             );
-            (self.build_sizes(&info, &[inputs.num_descs])?, PrebuildKey::tlas(inputs.num_descs, vk_flags))
+            let mut sizes = self.build_sizes(&info, &[inputs.num_descs])?;
+            let moving = self.moving_top(inputs.num_descs).map_or(0, |(_, moving)| top_bytes(&moving));
+            sizes.accelerationStructureSize = sizes.accelerationStructureSize.max(moving);
+            (sizes, PrebuildKey::tlas(inputs.num_descs, vk_flags))
         } else {
             let mut vk_geoms = Vec::with_capacity(geometries.len());
             let mut prim_counts = Vec::with_capacity(geometries.len());
@@ -1674,10 +1701,9 @@ impl HostRtEngine {
             return Ok((None, pinned));
         }
         let sub = self.next_sub();
-        let mut remapped = false;
         let res = if build.is_tlas {
             let mut pending = PendingTlases::default();
-            let result = self.record_tlas(cmd, build, sub, &mut pinned, &mut remapped, &mut pending);
+            let result = self.record_tlas(cmd, build, sub, &mut pinned, &mut pending);
             self.flush_tlases(cmd, &mut pending);
             result.map(Some)
         } else {
@@ -1691,9 +1717,6 @@ impl HostRtEngine {
                 None => Ok(None),
             }
         };
-        if remapped {
-            self.barrier_remap_stats_to_host(cmd);
-        }
         if res.is_err() {
             self.stats.failures.fetch_add(1, Ordering::Relaxed);
         }
@@ -1743,7 +1766,6 @@ impl HostRtEngine {
         pinned: &mut PinnedResources,
     ) -> Result<usize, String> {
         let mut recorded = 0usize;
-        let mut remapped = false;
         let runs = partition_blas_batches(builds);
         let mut pending = PendingTlases::default();
         let mut memory = BatchMemory::default();
@@ -1771,7 +1793,7 @@ impl HostRtEngine {
                 if build.dest_va == 0 {
                     continue;
                 }
-                let res = self.record_tlas(cmd, build, sub, pinned, &mut remapped, &mut pending);
+                let res = self.record_tlas(cmd, build, sub, pinned, &mut pending);
                 match res {
                     Ok(_) => recorded += 1,
                     Err(why) => {
@@ -1866,26 +1888,8 @@ impl HostRtEngine {
         }
 
         self.flush_tlases(cmd, &mut pending);
-        if remapped {
-            self.barrier_remap_stats_to_host(cmd);
-        }
 
         failed.map_or(Ok(recorded), Err)
-    }
-
-    /// Makes `RemapForTlas` compute shader writes to the remap stats tail visible to host reads
-    /// (`collect_remap_stats` / `read_stats`) once per batch rather than on every TLAS build.
-    fn barrier_remap_stats_to_host(&self, cmd: VkCommandBuffer) {
-        unsafe {
-            self.device.ctx.order(
-                cmd,
-                (
-                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-                    VK_ACCESS_2_SHADER_WRITE_BIT,
-                ),
-                (VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT),
-            )
-        }
     }
 
     fn note_compact_source(&mut self, src: &Arc<OwnedAs>) {
@@ -2638,24 +2642,8 @@ impl HostRtEngine {
             )?;
             self.stats.quant24_dispatches.add(dispatched);
         }
-        if !decode.marks.is_empty() {
-            self.decode_rows(cmd, pinned, &mut decode.bounds, PrepKernel::CopyDwords, PrepKernel::CopyDwordsBatch, |c| c.count)?;
-            self.decode_rows(cmd, pinned, &mut decode.extremes, PrepKernel::VertexExtremes, PrepKernel::VertexExtremesBatch, |_| EXTREMES_THREADS)?;
-            unsafe {
-                self.device.ctx.order(
-                    cmd,
-                    (
-                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-                        VK_ACCESS_2_SHADER_WRITE_BIT,
-                    ),
-                    (
-                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-                        VK_ACCESS_2_SHADER_WRITE_BIT,
-                    ),
-                )
-            }
-            self.decode_rows(cmd, pinned, &mut decode.marks, PrepKernel::CopyDwords, PrepKernel::CopyDwordsBatch, |c| c.count)?;
-        }
+        self.decode_rows(cmd, pinned, &mut decode.bounds, PrepKernel::CopyDwords, PrepKernel::CopyDwordsBatch, |c| c.count)?;
+        self.decode_rows(cmd, pinned, &mut decode.extremes, PrepKernel::VertexExtremes, PrepKernel::VertexExtremesBatch, |_| EXTREMES_THREADS)?;
         for (rows, single, batch) in [
             (&mut decode.short_indices, PrepKernel::DecodeMeshletIb16, PrepKernel::MeshletBatch16),
             (&mut decode.indices, PrepKernel::DecodeMeshletIb, PrepKernel::MeshletBatch),
@@ -2768,10 +2756,16 @@ impl HostRtEngine {
                         VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,
                     ),
                     (
-                        VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
-                        VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR,
+                        VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                        VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR | VK_ACCESS_2_SHADER_WRITE_BIT,
                     ),
                 )
+            }
+            let marked =
+                self.decode_rows(cmd, pinned, &mut decode.marks, PrepKernel::CopyDwords, PrepKernel::CopyDwordsBatch, |c| c.count);
+            if let Err(why) = marked {
+                self.drop_all_unbuilt(cmd, prepared);
+                return Err(why);
             }
             decode.dispatched = false;
         }
@@ -3169,6 +3163,187 @@ impl HostRtEngine {
         Some(Arc::clone(&top.as_obj))
     }
 
+    /// Made even when no BLAS is live, so the instance pass always has a stats tail to count into.
+    fn claim_table(&mut self, cmd: VkCommandBuffer) -> Result<(RemapTableBuf, u64), String> {
+        let turn = sync::turn(cmd);
+        let clocked = turn != 0 && sync::last_point(sync::GRAPHICS).is_some();
+        let (room, shared) = {
+            let ledger = self.remap.lock();
+            let room = self.blases.len().max(ledger.visible());
+            let shared = ledger.previous_tlas(cmd, turn)
+                .filter(|_| clocked)
+                .and_then(|t| t.next_tail(room));
+            (room, shared)
+        };
+        let on_card = switches::CARD_TABLE.on() && (self.records || self.device.ctx.host().provider.shows_device_memory);
+        let table = match shared.or_else(|| self.remap_pool.try_acquire(room, on_card)) {
+            Some(t) => Ok(t),
+            None => {
+                self.collect_remap_stats();
+                match self.remap_pool.try_acquire(room, on_card) {
+                    Some(t) => Ok(t),
+                    None => self.remap_pool.make(self.device.ctx, room, on_card),
+                }
+            }
+        };
+        Ok((table?, turn))
+    }
+
+    fn follow_top(&mut self, cmd: VkCommandBuffer, build: &OwnedBuild, rays: bool, vk_flags: VkFlags) -> Option<Followed> {
+        let had = self.tops.remove(&build.dest_va);
+        let ctx = self.device.ctx;
+        let count = build.num_descs;
+        let (room, wide) = self.device.moving_top(count)?;
+        if !rays || self.records || !self.in_place_mode || build.wants_update() || !build.postbuild.is_empty() {
+            return None;
+        }
+        let rows = tops::told(build.instance_descs_va, count).or_else(|| read_instances(build.instance_descs_va, count))?;
+        let (turn, now) = (sync::turn(cmd), crate::d3d12x::backend::presents_completed());
+        let due = had.as_ref().is_some_and(tops::Kept::aged) && self.tops_aged != now;
+        let pace = had.as_ref().map(tops::Kept::pace).unwrap_or_default();
+        let remap = Arc::clone(&self.remap);
+        let mut ledger = remap.lock();
+        let followed = match had {
+            Some(mut kept) if !due => kept.follow(rows, ledger.standing(cmd, turn)).map(|()| kept),
+            _ => Err(rows),
+        };
+        let (kept, scratch) = match followed {
+            Ok(kept) => (kept, None),
+            Err(rows) => {
+                let bytes = top_bytes(&wide);
+                let key = PrebuildKey::tlas(count, vk_flags);
+                self.within_budget(&key, false, build.dest_va, (bytes, bytes), (0, 0)).ok()?;
+                let geometry = instances(0);
+                let info = build_info(
+                    VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
+                    frame_flags(&wide),
+                    false,
+                    VK_NULL_HANDLE,
+                    std::slice::from_ref(&geometry),
+                );
+                let (frame_bytes, scratch) = needs(&self.device.build_sizes(&info, &[room]).ok()?, false);
+                let frame = create_as_in_pool(ctx, &self.as_pool, VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR, frame_bytes).ok()?;
+                if due {
+                    self.tops_aged = now;
+                }
+                let sent = Arc::new(AtomicBool::new(false));
+                let kept = tops::Kept::new(Arc::new(frame), Arc::clone(&sent), rows, room, pace, ledger.standing(cmd, turn));
+                ledger.when_sent(cmd, turn, sent);
+                (kept, Some(scratch))
+            }
+        };
+        drop(ledger);
+        self.tops_said.add(scratch.is_some(), &kept);
+        let made = if kept.room == room { wide } else { self.device.top_sizes(kept.room)? };
+        let followed = Followed {
+            frame: Arc::clone(&kept.frame),
+            room: kept.room,
+            bytes: top_bytes(&made),
+            flags: frame_flags(&made),
+            places: kept.places(),
+            scratch,
+        };
+        self.tops.insert(build.dest_va, kept);
+        Some(followed)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_moved(
+        &mut self,
+        cmd: VkCommandBuffer,
+        build: &OwnedBuild,
+        vk_flags: VkFlags,
+        followed: Followed,
+        pinned: &mut PinnedResources,
+        pending: &mut PendingTlases,
+    ) -> Result<Arc<OwnedAs>, String> {
+        let Followed { frame, room, bytes, flags, places, scratch } = followed;
+        let count = build.num_descs;
+        let pipe = self.pipelines.pipeline(PrepKernel::RemapForTlas)?;
+        let tlas = self
+            .create_as_for_va(build.dest_va, VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR, bytes, false, false)?
+            .with_layout(UpdateLayout::Tlas(count));
+        let (places_va, places_buf) = self.decode_tables.alloc(size_of_val(&places[..]) as u64, 16)?;
+        if places_buf.mapped.is_null() {
+            return Err("no memory to tell the card where the instances go".into());
+        }
+        unsafe {
+            let to = places_buf.mapped.add((places_va - places_buf.device_address) as usize);
+            std::ptr::copy_nonoverlapping(places.as_ptr().cast::<u8>(), to, size_of_val(&places[..]));
+        }
+        pinned.push_buf(places_buf);
+        let filled = if scratch.is_some() { room } else { count };
+        let instances_va = self.staging.alloc_pinned(u64::from(filled.max(1)) * 64, pinned)?;
+        let frame_build = match scratch {
+            Some(bytes) => {
+                let (scratch_va, scratch_buf) = self.scratch.alloc(bytes, self.device.scratch_align)?;
+                pinned.push_buf(scratch_buf);
+                Some(TopBuild {
+                    geom: instances(instances_va),
+                    info: VkAccelerationStructureBuildGeometryInfoKHR {
+                        pGeometries: std::ptr::null(),
+                        dstAccelerationStructure: frame.handle,
+                        scratchData: VkDeviceOrHostAddressKHR { deviceAddress: scratch_va },
+                        ..build_info(VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR, flags, false, VK_NULL_HANDLE, &[instances(0)])
+                    },
+                    range: build_range(room),
+                })
+            }
+            None => None,
+        };
+        let (table, turn) = self.claim_table(cmd)?;
+        steps::reach(build, placed(&tlas), None, (0, 0));
+
+        let dest = tlas.bda..tlas.bda.saturating_add(tlas.size);
+        let kept = frame.bda..frame.bda.saturating_add(frame.size);
+        let descs = build.instance_descs_va..build.instance_descs_va.saturating_add(u64::from(count) * 64);
+        let descs = std::slice::from_ref(&descs);
+        if pending.builds.len() >= MAX_BLAS_BATCH || !pending.memory.admits(&dest, descs) || !pending.memory.admits(&kept, &[]) {
+            self.flush_tlases(cmd, pending);
+        }
+        pending.memory.add(dest, descs);
+        pending.memory.add(kept, &[]);
+
+        table.pin(pinned);
+        let args = RemapInstancesArgs {
+            src_va: to_gpu_va(build.instance_descs_va),
+            dst_va: instances_va,
+            table_va: table.table_va(),
+            stats_va: table.stats_va(),
+            num_instances: count,
+            table_mask: table.cap - 1,
+            passthrough_unmapped: 0,
+            near_radius: 0,
+            room: filled,
+            _pad: 0,
+        };
+        self.pipelines.dispatch_pipeline(cmd, pipe, &args, filled.div_ceil(64));
+        pending.builds.push(PreparedTlas {
+            to: build.dest_va,
+            record: None,
+            scratch: scratch.unwrap_or(0),
+            remap: true,
+            build: frame_build,
+            refit: Some(VkTopRefitPENGVIN {
+                frame: frame.bda,
+                structure: tlas.bda,
+                instances: instances_va,
+                places: places_va,
+                slotCount: room,
+                instanceCount: count,
+            }),
+        });
+
+        let top = Tlas { as_obj: Arc::clone(&tlas), vk_flags, compacted_slot: None, rays: true };
+        self.insert_top((cmd, turn), build.dest_va, top, pinned);
+        self.stats.tlas_builds.add(1);
+        self.pace.top(scratch.is_none());
+        pinned.push_as(frame);
+        pinned.push_as(Arc::clone(&tlas));
+        self.remap.lock().tlas(cmd, turn, build.dest_va, table, tlas.named.as_ref());
+        Ok(tlas)
+    }
+
     /// Everything that can fail comes first and records nothing, so a failed build leaves no instance pass or table.
     fn record_tlas(
         &mut self,
@@ -3176,7 +3351,6 @@ impl HostRtEngine {
         build: &OwnedBuild,
         sub: u64,
         pinned: &mut PinnedResources,
-        remapped: &mut bool,
         pending: &mut PendingTlases,
     ) -> Result<Arc<OwnedAs>, String> {
         self
@@ -3217,6 +3391,13 @@ impl HostRtEngine {
         }
         self.move_pooled(cmd, rays, pinned);
         self.compact_measured(cmd, pinned);
+        if let Some(followed) = self.follow_top(cmd, build, rays, vk_flags) {
+            let moved = self.record_moved(cmd, build, vk_flags, followed, pinned, pending);
+            if moved.is_err() {
+                self.tops.remove(&build.dest_va);
+            }
+            return moved;
+        }
 
         let src_key = build.source_key();
         let src_slot = self.tlases.get(&src_key);
@@ -3279,29 +3460,8 @@ impl HostRtEngine {
             let pipe = self.pipelines.pipeline(PrepKernel::RemapForTlas)?;
             let remapped_bytes = u64::from(num_inst).saturating_mul(64);
             let dst_va = self.staging.alloc_pinned(remapped_bytes, pinned)?;
-            // Made even when no BLAS is live, so the instance pass always has a stats tail to count into.
-            let turn = sync::turn(cmd);
-            let clocked = turn != 0 && sync::last_point(sync::GRAPHICS).is_some();
-            let (room, shared) = {
-                let ledger = self.remap.lock();
-                let room = self.blases.len().max(ledger.visible());
-                let shared = ledger.previous_tlas(cmd, turn)
-                    .filter(|_| clocked)
-                    .and_then(|t| t.next_tail(room));
-                (room, shared)
-            };
-            let on_card = switches::CARD_TABLE.on() && (self.records || self.device.ctx.host().provider.shows_device_memory);
-            let table = match shared.or_else(|| self.remap_pool.try_acquire(room, on_card)) {
-                Some(t) => Ok(t),
-                None => {
-                    self.collect_remap_stats();
-                    match self.remap_pool.try_acquire(room, on_card) {
-                        Some(t) => Ok(t),
-                        None => self.remap_pool.make(self.device.ctx, room, on_card),
-                    }
-                }
-            };
-            Some((pipe, dst_va, table?, turn))
+            let (table, turn) = self.claim_table(cmd)?;
+            Some((pipe, dst_va, table, turn))
         } else {
             None
         };
@@ -3333,10 +3493,11 @@ impl HostRtEngine {
                 table_mask: table.cap - 1,
                 passthrough_unmapped: 0,
                 near_radius: if near { near::RADIUS.to_bits() } else { 0 },
+                room: 0,
+                _pad: 0,
             };
             self.pipelines
                 .dispatch_pipeline(cmd, *pipe, &args, num_inst.div_ceil(64));
-            *remapped = true;
             *dst_va
         } else {
             0
@@ -3362,11 +3523,10 @@ impl HostRtEngine {
         pending.builds.push(PreparedTlas {
             to: build.dest_va,
             record,
-            geom,
-            info,
-            range: build_range(num_inst),
             scratch: scratch_size,
             remap: instance_pass.is_some(),
+            build: Some(TopBuild { geom, info, range: build_range(num_inst) }),
+            refit: None,
         });
         if single {
             self.flush_tlases(cmd, pending);
@@ -3401,6 +3561,19 @@ impl HostRtEngine {
         Ok(tlas)
     }
 
+    fn build_tops<'a>(&self, cmd: VkCommandBuffer, tops: impl Iterator<Item = &'a PreparedTlas>) -> bool {
+        let (infos, ranges): (Vec<_>, Vec<_>) = tops
+            .filter_map(|top| top.build.as_ref())
+            .map(|top| (VkAccelerationStructureBuildGeometryInfoKHR { pGeometries: &top.geom, ..top.info }, &raw const top.range))
+            .unzip();
+        if infos.is_empty() {
+            return false;
+        }
+        let cmd_build = self.device.ctx.dev.cmd_build_acceleration_structures_khr.expect("checked before preparing TLAS");
+        unsafe { cmd_build(cmd, infos.len() as u32, infos.as_ptr(), ranges.as_ptr()) };
+        true
+    }
+
     /// The remap dispatches write separate staging slices. Make them visible together and
     /// let the driver schedule the independent builds in one command.
     fn flush_tlases(&self, cmd: VkCommandBuffer, pending: &mut PendingTlases) {
@@ -3409,7 +3582,8 @@ impl HostRtEngine {
         if pending.is_empty() {
             return;
         }
-        if pending.iter().any(|p| p.remap) {
+        let remapped = pending.iter().any(|p| p.remap);
+        if remapped {
             unsafe {
                 self.device.ctx.order(
                     cmd,
@@ -3424,36 +3598,46 @@ impl HostRtEngine {
                 )
             }
         }
-        // Only take pointers once the backing vector has stopped growing.
-        let mut infos = Vec::with_capacity(pending.len());
-        let mut ranges = Vec::with_capacity(pending.len());
-        for p in pending.iter() {
-            infos.push(VkAccelerationStructureBuildGeometryInfoKHR { pGeometries: &p.geom, ..p.info });
-            ranges.push(&p.range as *const _);
-        }
-        let cmd_build = self.device.ctx.dev.cmd_build_acceleration_structures_khr.expect("checked before preparing TLAS");
         crate::d3d12x::pass_time::inner(cmd, crate::d3d12x::pass_time::Inner::Structures);
         trail::within(cmd, *b"TLAS", || pending.len() as u32);
-        unsafe { cmd_build(cmd, infos.len() as u32, infos.as_ptr(), ranges.as_ptr()) };
+        if self.build_tops(cmd, pending.iter().filter(|p| p.refit.is_some())) {
+            self.device.order_builds(cmd);
+        }
+        self.build_tops(cmd, pending.iter().filter(|p| p.refit.is_none()));
+        let refits: Vec<_> = pending.iter().filter_map(|p| p.refit).collect();
+        if !refits.is_empty() {
+            let cmd_refit = self.device.ctx.dev.cmd_refit_tops_pengvin.expect("checked before preparing TLAS");
+            unsafe { cmd_refit(cmd, refits.len() as u32, refits.as_ptr()) };
+        }
         if pengvin_probe::ON {
-            let updates = pending.iter().filter(|p| p.info.mode == VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR).count();
-            let primitives = pending.iter().map(|p| u64::from(p.range.primitiveCount)).sum();
+            let updates = pending.iter().filter(|p| p.updates()).count();
+            let primitives = pending.iter().map(PreparedTlas::instances).sum();
             let scratch = pending.iter().map(|p| p.scratch).sum();
             crate::vk::probe::ray_build(cmd, true, pending.len() as u32, updates as u32, 0, primitives, scratch);
         }
+        let (counted, told) = if remapped {
+            (
+                (VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT),
+                (VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT),
+            )
+        } else {
+            ((VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE), (VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE))
+        };
         unsafe {
             self.device.ctx.order(
                 cmd,
                 (
-                    VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
-                    VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
+                    VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR | counted.0,
+                    VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR | counted.1,
                 ),
                 (
                     VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT
-                        | VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                        | VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR
+                        | told.0,
                     VK_ACCESS_2_TRANSFER_WRITE_BIT
                         | VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR
-                        | VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
+                        | VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR
+                        | told.1,
                 ),
             )
         }
@@ -3781,14 +3965,55 @@ enum Copied {
     Tlas(bool),
 }
 
-struct PreparedTlas {
-    to: u64,
-    record: Option<(u64, [u64; 2])>,
+struct TopBuild {
     geom: VkAccelerationStructureGeometryKHR,
     info: VkAccelerationStructureBuildGeometryInfoKHR,
     range: VkAccelerationStructureBuildRangeInfoKHR,
+}
+
+struct PreparedTlas {
+    to: u64,
+    record: Option<(u64, [u64; 2])>,
     scratch: u64,
     remap: bool,
+    build: Option<TopBuild>,
+    refit: Option<VkTopRefitPENGVIN>,
+}
+
+impl PreparedTlas {
+    fn updates(&self) -> bool {
+        self.build.as_ref().is_none_or(|top| top.info.mode == VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR)
+    }
+
+    fn instances(&self) -> u64 {
+        let built = self.build.as_ref().map(|top| top.range.primitiveCount);
+        u64::from(self.refit.map(|refit| refit.instanceCount).or(built).unwrap_or(0))
+    }
+}
+
+struct Followed {
+    frame: Arc<OwnedAs>,
+    room: u32,
+    bytes: u64,
+    flags: VkFlags,
+    places: Vec<u32>,
+    scratch: Option<u64>,
+}
+
+fn read_instances(at: u64, count: u32) -> Option<Vec<tops::Row>> {
+    let mut descs = vec![0u8; count as usize * 64];
+    if count != 0 && (at == 0 || pengvin_linux::mem::far::holds(at as usize, descs.len()) || !crate::d3d12x::crumbs::peek(at, &mut descs)) {
+        return None;
+    }
+    Some(tops::rows(&descs))
+}
+
+fn top_bytes(sizes: &VkTopSizesPENGVIN) -> u64 {
+    sizes.structureSize.max(256).next_multiple_of(256)
+}
+
+fn frame_flags(sizes: &VkTopSizesPENGVIN) -> VkFlags {
+    sizes.frameFlag | VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR
 }
 
 #[derive(Default)]

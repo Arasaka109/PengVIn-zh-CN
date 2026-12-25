@@ -348,7 +348,7 @@ pengvin_core::switch!(
 );
 pengvin_core::switch!(
     SHARED_SHADOWS = "dev.gpu.shared_shadows", NvidiaAndNvk, Launch,
-    "Keeps the shadow maps that compute writes too in one texture on NVK. Off copies them each time compute takes them or gives them back."
+    "Keeps the depth that compute writes too in one texture on NVK. Off copies it each time compute takes it or gives it back."
 );
 
 pub(crate) struct TrackedTexture {
@@ -1971,24 +1971,47 @@ impl ReadDepth {
 
 static PAIRED: pengvin_core::cuts::Cut = pengvin_core::cuts::Cut::new(32);
 
-fn paired_twin(desc: &ResourceDesc) -> Option<(ReadDepth, (NativeImageHandle, Arc<NativeImage>))> {
-    let storage = twin_desc(desc)?;
+fn screen_depth(desc: &ResourceDesc) -> bool {
+    crate::vk::image::depth_family(desc.format) == Some(118)
+        && desc.dimension == 3
+        && desc.depth_or_array_size == 1
+        && desc.sample_count <= 1
+        && mip_count(desc) == 1
+        && desc.layout != texture::LAYOUT_ROW_MAJOR
+        && desc.layout != (texture::LAYOUT_SWIZZLE | texture::Swizzle::LINEAR.0)
+}
+
+type Held = (NativeImageHandle, Arc<NativeImage>);
+
+fn depth_planes(desc: &ResourceDesc) -> Option<[Held; 3]> {
     let vk = backend::get()?;
-    if vk.host_gfx != pengvin_shader::HostGfx::Gfx12
-        || crate::vk::image::depth_family(desc.format) != Some(118)
-        || storage.format != 56
-        || desc.dimension != 3
-        || desc.depth_or_array_size != 1
-        || desc.sample_count > 1
-        || mip_count(desc) != 1
-        || desc.layout == texture::LAYOUT_ROW_MAJOR
-        || desc.layout == (texture::LAYOUT_SWIZZLE | texture::Swizzle::LINEAR.0)
-        || desc.width * u64::from(desc.height) < 1 << 20
-    {
+    if !SHARED_SHADOWS.on() || !vk.ctx.host().shares_depth() || !screen_depth(desc) {
         return None;
     }
-    PAIRED.register("clears-shared-depth");
-    let desc = ResourceDesc { format: 55, flags: 2, mip_levels: 1, ..*desc };
+    let descs = [*desc, twin_desc(desc)?, stencil_twin_desc(desc)?].map(|desc| ResourceDesc { mip_levels: 1, ..desc });
+    let [depth, storage, stencil] = vk.depth_planes(&descs)?;
+    Some([
+        finish_native_image(&descs[0], Arc::new(depth), false),
+        finish_native_image(&descs[1], Arc::new(storage), true),
+        finish_native_image(&descs[2], Arc::new(stencil), true),
+    ])
+}
+
+fn paired_twin(desc: &ResourceDesc) -> Option<(ReadDepth, Held)> {
+    let storage = twin_desc(desc)?;
+    let vk = backend::get()?;
+    let format = match storage.format {
+        56 if vk.host_gfx == pengvin_shader::HostGfx::Gfx12 && desc.width * u64::from(desc.height) >= 1 << 20 => 55,
+        41 if SHARED_SHADOWS.on() && vk.ctx.host().shares_depth() => 40,
+        _ => return None,
+    };
+    if !screen_depth(desc) {
+        return None;
+    }
+    if format == 55 {
+        PAIRED.register("clears-shared-depth");
+    }
+    let desc = ResourceDesc { format, flags: 2, mip_levels: 1, ..*desc };
     let storage = ResourceDesc { mip_levels: 1, ..storage };
     let [depth, twin] = vk.held_shadow_pair(&desc, &storage)?;
     let depth = ReadDepth::new(finish_native_image(&desc, Arc::new(depth), false))?;
@@ -2008,10 +2031,10 @@ pub(super) fn read_depth(va: u64, image: VkImage) -> Option<(NativeImageHandle, 
             store.entries.get(id).is_some_and(|e| e.native.is_some_and(|n| n.image == image))
         })?;
         let entry = store.entries.get(&id)?;
-        if entry.twin_uav_mask.load(std::sync::atomic::Ordering::Acquire) & 1 == 0 {
+        if !entry.tested_in_the_twin() && entry.twin_uav_mask.load(std::sync::atomic::Ordering::Acquire) & 1 == 0 {
             return None;
         }
-        if let Some(depth) = entry.paired_depth.as_ref().filter(|_| PAIRED.on()).or(entry.read_depth.as_ref()) {
+        if let Some(depth) = entry.paired_depth.as_ref().filter(|_| entry.tested_in_the_twin() || PAIRED.on()).or(entry.read_depth.as_ref()) {
             return Some((depth.handle, depth.view.raw));
         }
         let read_dxgi = if entry.native?.format == crate::vk::ffi::VK_FORMAT_D16_UNORM_S8_UINT { 55 } else { 40 };
@@ -2213,12 +2236,16 @@ fn stencil_twin_desc(desc: &ResourceDesc) -> Option<ResourceDesc> {
     }
 }
 
-fn shadow_storage(desc: &ResourceDesc, siblings: &[ResourceDesc]) -> Option<ResourceDesc> {
+fn shadow_storage(desc: &ResourceDesc, siblings: &[ResourceDesc], screens: bool) -> Option<ResourceDesc> {
     // The pair has no allocation a later owned sibling can inherit. Keep the
     // whole group on the alias path if any of its shapes needs a separate twin.
     let eligible = |d: &ResourceDesc| {
         d.flags & 0x6 == 0x6
-            && crate::vk::image::depth_family(d.format) == Some(55)
+            && match crate::vk::image::depth_family(d.format) {
+                Some(55) => true,
+                Some(40) => screens && d.depth_or_array_size <= 1 && d.width != u64::from(d.height),
+                _ => false,
+            }
             && d.dimension == 3
             && mip_count(d) == 1
             && d.sample_count <= 1
@@ -2782,12 +2809,25 @@ fn ensure_reaching_urgent(
             });
         (id, image_desc, place, by_level, alias_primary, alias_twin, paired, sib_descs, sib_twin_descs, sharing)
     };
+    let apart = backend::get()?.ctx.host().pairs_shadows_apart();
+    let storage = shadow_storage(&image_desc, if apart { &[] } else { &sib_descs }, apart);
+    let (paired, alias_primary) = match (apart, &storage) {
+        (true, Some(_)) => (paired.or_else(|| alias_primary.clone()), alias_primary),
+        (true, None) => (None, alias_primary.or(paired)),
+        (false, _) => (paired, alias_primary),
+    };
+    let (planes, stencil_plane) = match sib_descs.is_empty().then(|| depth_planes(&image_desc)).flatten() {
+        Some([depth, twin, stencil]) => (Some((depth, twin, "paired")), Some(stencil)),
+        None => (None, None),
+    };
     // Several array shapes can name this address. An existing allocation wins:
     // neither member of a pair may silently leave an owned alias group.
-    let pair = if (!DIRECT_DEPTH.on() || SHARED_SHADOWS.on())
-        && alias_primary.is_none()
+    let pair = if planes.is_some() {
+        planes
+    } else if (!DIRECT_DEPTH.on() || SHARED_SHADOWS.on())
+        && (apart || alias_primary.is_none())
         && alias_twin.is_none()
-        && let Some(storage) = shadow_storage(&image_desc, &sib_descs)
+        && let Some(storage) = storage
         && let Some(([depth, twin], reason)) = backend::get()?.shadow_pair(&image_desc, &storage, &sib_descs, place, paired)
     {
         Some((finish_native_image(&image_desc, Arc::new(depth), false),
@@ -2830,8 +2870,9 @@ fn ensure_reaching_urgent(
         });
         (made, twin, bound_reason)
     };
-    let stencil_twin =
-        made.as_ref().and_then(|_| stencil_twin_desc(&image_desc)).and_then(|d| allocate_native_image(&d, None, false, true));
+    let stencil_twin = stencil_plane.or_else(|| {
+        made.as_ref().and_then(|_| stencil_twin_desc(&image_desc)).and_then(|d| allocate_native_image(&d, None, false, true))
+    });
     let mut store = write_store();
     let placed = store.entries.get(&id).map(|e| e.native);
     if !matches!(placed, Some(None)) {
@@ -3145,7 +3186,7 @@ impl TrackedTexture {
         if let Some(view) = self.views.get(&key) {
             return Some((view.raw, view.format));
         }
-        if !attachment && !stencil && self.twin.is_some() {
+        if !attachment && !stencil && self.twin.is_some() && !self.tested_in_the_twin() {
             if !self.read_as_drawn() {
                 twin_view_resized(desc, image, key.dxgi_format);
             } else if !self.shared_shadow && key.usage & crate::vk::ffi::VK_IMAGE_USAGE_STORAGE_BIT == 0 && !reads_fractions(key.dxgi_format) {
@@ -3414,12 +3455,25 @@ pub(crate) fn depth_twin(va: u64, image: VkImage) -> Option<(NativeImageHandle, 
     twin_source(&read_store(), va, image)?.twin.clone()
 }
 
-pub(crate) fn twins(va: u64, image: VkImage) -> (Option<NativeImageHandle>, Option<NativeImageHandle>, bool) {
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Twins {
+    pub depth: Option<NativeImageHandle>,
+    pub stencil: Option<NativeImageHandle>,
+    pub shared: bool,
+    pub tested: bool,
+}
+
+pub(crate) fn twins(va: u64, image: VkImage) -> Twins {
     let store = read_store();
     let Some(entry) = twin_source(&store, va, image).filter(|entry| !entry.read_as_drawn()) else {
-        return (None, None, false);
+        return Twins::default();
     };
-    (entry.twin.as_ref().map(|(h, _)| *h), entry.stencil_twin.as_ref().map(|(h, _)| *h), entry.shared_shadow)
+    Twins {
+        depth: entry.twin.as_ref().map(|(h, _)| *h),
+        stencil: entry.stencil_twin.as_ref().map(|(h, _)| *h),
+        shared: entry.shared_shadow,
+        tested: entry.tested_in_the_twin(),
+    }
 }
 
 pub(crate) struct DrawnApart {
@@ -3433,15 +3487,23 @@ pub(crate) struct DrawnApart {
 
 pub(crate) fn drawn_apart(resource: &Made) -> Option<DrawnApart> {
     let store = read_store();
-    let entry = store.entries.get(&resource.texture?.0.get()).filter(|entry| !entry.shared_shadow)?;
-    Some(DrawnApart {
-        drawn: entry.native?,
-        read_as_drawn: entry.read_as_drawn(),
-        planes: [&entry.twin, &entry.stencil_twin].map(|twin| twin.as_ref().map(|(handle, _)| *handle)),
-        target: entry.vk_image.as_ref().and_then(|image| image.dsv_view),
-        views: [&entry.twin, &entry.stencil_twin].map(|twin| twin.as_ref().map(|(_, image)| image.default_view)),
-        written: entry.twin_uav_mask.load(std::sync::atomic::Ordering::Acquire),
-    })
+    store.entries.get(&resource.texture?.0.get()).filter(|entry| !entry.shared_shadow && !entry.tested_in_the_twin())?.drawn_apart()
+}
+
+/// The depth image over the memory compute writes, where both are the same bytes.
+pub(crate) fn drawn_over_storage(resource: &Made) -> Option<VkImage> {
+    let store = read_store();
+    let entry = store.entries.get(&resource.texture?.0.get()).filter(|entry| entry.shared_shadow)?;
+    Some(entry.native?.image)
+}
+
+pub(crate) fn tested_apart(resource: &Made) -> Option<DrawnApart> {
+    let id = resource.texture.filter(|_| resource.desc.flags & 0x6 == 0x6)?.0.get();
+    read_store().entries.get(&id).filter(|entry| entry.tested_in_the_twin())?.drawn_apart()
+}
+
+pub(crate) fn drawn_at(va: u64, image: VkImage) -> Option<DrawnApart> {
+    twin_source(&read_store(), va, image)?.drawn_apart()
 }
 
 pub(crate) fn twin_uav_mask(va: u64, image: VkImage) -> u8 {
@@ -3457,8 +3519,23 @@ pub(crate) fn twin_uav_mask(va: u64, image: VkImage) -> u8 {
 }
 
 impl TrackedTexture {
+    fn drawn_apart(&self) -> Option<DrawnApart> {
+        Some(DrawnApart {
+            drawn: self.native?,
+            read_as_drawn: self.read_as_drawn(),
+            planes: [&self.twin, &self.stencil_twin].map(|twin| twin.as_ref().map(|(handle, _)| *handle)),
+            target: self.vk_image.as_ref().and_then(|image| image.dsv_view),
+            views: [&self.twin, &self.stencil_twin].map(|twin| twin.as_ref().map(|(_, image)| image.default_view)),
+            written: self.twin_uav_mask.load(std::sync::atomic::Ordering::Acquire),
+        })
+    }
+
+    fn tested_in_the_twin(&self) -> bool {
+        DIRECT_DEPTH.on() && self.paired_depth.is_some()
+    }
+
     fn read_as_drawn(&self) -> bool {
-        DIRECT_DEPTH.on() && (DIRECT_STENCIL_DEPTH.on() || !self.stencil_between_depths())
+        DIRECT_DEPTH.on() && self.paired_depth.is_none() && (DIRECT_STENCIL_DEPTH.on() || !self.stencil_between_depths())
     }
 
     fn stencil_between_depths(&self) -> bool {
@@ -4037,6 +4114,16 @@ impl RetileJob {
         }
         tracing::warn!(%why, va = format_args!("{:#x}", self.va), mip = runs[0].0, retry, "retile not recorded");
     }
+}
+
+pub(super) fn time_retiles(cmd: VkCommandBuffer, jobs: &[RetileJob]) {
+    super::pass_time::about(|| {
+        let largest = jobs.iter().max_by_key(|job| job.image.memory_size);
+        largest.map_or_else(String::new, |job| format!("{} textures, the largest format {} {}x{}x{} at {:#x}, written by the {}",
+            jobs.len(), job.desc.format, job.desc.width, job.desc.height, job.desc.depth_or_array_size, job.va,
+            if job.gpu_write.is_some() { "card" } else { "processor" }))
+    });
+    super::pass_time::inner(cmd, super::pass_time::Inner::Retiles);
 }
 
 fn record_retile_job(

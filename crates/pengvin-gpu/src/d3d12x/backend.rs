@@ -300,7 +300,6 @@ pub(crate) struct VkBackend {
     stage_set: crate::d3d12x::objects::StageSet,
     mesh_scratch: OnceLock<Option<crate::vk::VkBufferAlloc>>,
     lane_barriers: [LaneCommand; super::sync::LANES],
-    lane_shows: [LaneCommand; super::sync::LANES],
     presenter: Mutex<NativePresentation>,
 }
 
@@ -480,7 +479,7 @@ impl TitleBatch {
 
 impl Drop for VkBackend {
     fn drop(&mut self) {
-        for slot in self.lane_barriers.iter().chain(&self.lane_shows) {
+        for slot in &self.lane_barriers {
             if let Some((pool, _)) = slot.made.lock().unwrap_or_else(|e| e.into_inner()).take() {
                 self.destroy_command_pool(pool);
             }
@@ -506,6 +505,8 @@ fn init_backend() -> Result<VkBackend, String> {
         super::compiler::submit_later(super::warm_plans::make_ready);
     }
     crate::d3d12x::list::joined::install();
+    crate::d3d12x::list::swarm::install();
+    crate::d3d12x::list::measured::install();
     made
 }
 
@@ -716,7 +717,6 @@ fn make_backend(why: &mut String) -> Option<VkBackend> {
         ),
         mesh_scratch: OnceLock::new(),
         lane_barriers: [const { LaneCommand::new() }; super::sync::LANES],
-        lane_shows: [const { LaneCommand::new() }; super::sync::LANES],
         presenter: Mutex::new(NativePresentation::default()),
     })
 }
@@ -978,6 +978,7 @@ impl VkBackend {
         unsafe { (self.ctx.dev.cmd_write_timestamp2)(cmd, stage, pool, query) };
     }
 
+    #[cfg(test)]
     pub(crate) fn query_results<const N: usize>(&self, pool: VkQueryPool, first: u32) -> Option<[u64; N]> {
         let get = self.ctx.dev.get_query_pool_results;
         let mut out = [0u64; N];
@@ -1043,18 +1044,6 @@ impl VkBackend {
         }
         if pengvin_probe::ON {
             crate::vk::probe::began_ordered(cmd, owner, info.flags, order_queries);
-        }
-        Ok(())
-    }
-
-    pub(super) fn begin_once(&self, cmd: VkCommandBuffer) -> Result<(), VkResult> {
-        super::pass_time::began(cmd);
-        let flags = crate::vk::ffi::VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        if self.ctx.begin_commands(cmd, flags).is_err() {
-            return Err(crate::vk::ffi::VK_ERROR_OUT_OF_HOST_MEMORY);
-        }
-        if pengvin_probe::ON {
-            crate::vk::probe::began_ordered(cmd, 0, flags, || None);
         }
         Ok(())
     }
@@ -1168,10 +1157,6 @@ impl VkBackend {
     /// Reusable `SIMULTANEOUS_USE` command buffer holding a full `ALL_COMMANDS` memory barrier for `lane`.
     pub(crate) fn lane_barrier_cmd(&self, lane: usize) -> Option<VkCommandBuffer> {
         self.lane_command(self.lane_barriers.get(lane)?, lane, |cmd| self.ctx.memory_barrier(cmd))
-    }
-
-    pub(crate) fn lane_show_cmd(&self, lane: usize) -> Option<VkCommandBuffer> {
-        self.lane_command(self.lane_shows.get(lane)?, lane, super::list::host_barrier)
     }
 
     fn lane_command(&self, slot: &LaneCommand, lane: usize, record: impl FnOnce(VkCommandBuffer)) -> Option<VkCommandBuffer> {
@@ -1298,12 +1283,11 @@ impl VkBackend {
         card_waits: &[(VkSemaphore, u64)],
         title: bool,
         mark: Option<crate::frame::PresentMark>,
-        apart: bool,
         around: Around,
     ) -> Result<bool, VkResult> {
         let first = segments.first().ok_or(VK_ERROR_INITIALIZATION_FAILED)?;
         let completion = segments.last().and_then(|s| s.signals.last().copied());
-        if !apart && !super::queue::card_waits_running() {
+        if !super::queue::card_waits_running() {
             let (merged_cmds, merged_waits, merged_signals) = Self::merge_prologue_submission(
                 prologue_cmds,
                 prologue_waits,
@@ -1579,11 +1563,10 @@ impl VkBackend {
         } else {
             submission
         };
-        let commands = super::command_stats::read(self.ctx, batches);
         let _named = if inline { super::sends::naming_uploads() } else { None };
         let res = queue_handle.deliver(self.ctx, &queue, submission, fence, graphics.then_some(false));
         if res == VK_SUCCESS {
-            if let Some(commands) = commands {
+            if let Some(commands) = super::command_stats::read(self.ctx, batches) {
                 commands.sent();
             }
             if let Some(query) = light {
@@ -1635,10 +1618,11 @@ impl VkBackend {
     }
 
     pub(crate) fn mesh_scratch(&self) -> Option<&crate::vk::VkBufferAlloc> {
-        use crate::vk::ffi::{VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT};
+        use crate::vk::ffi::{VK_BUFFER_USAGE_INDEX_BUFFER_BIT, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT};
+        const USAGE: u32 = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
         self.mesh_scratch.get_or_init(|| {
             for &mib in mesh_stream_mib(self.ctx.local_vram_mib()) {
-                if let Ok(alloc) = self.ctx.create_buffer(mib << 20, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, true) {
+                if let Ok(alloc) = self.ctx.create_buffer(mib << 20, USAGE, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, true) {
                     return Some(alloc);
                 }
             }
@@ -2053,13 +2037,21 @@ impl VkBackend {
         }
         let images = [Self::native_image_desc(desc)?, Self::native_image_desc(storage)?];
         let siblings: Vec<_> = siblings.iter().filter_map(Self::native_image_desc).collect();
-        let pair = crate::vk::NativeImage::own_shadow_pair(self.ctx, images, &siblings, paired)?;
+        let pair = crate::vk::NativeImage::own_shared_depth(self.ctx, images, &siblings, paired)?;
         static FIRST_PAIR: std::sync::Once = std::sync::Once::new();
-        FIRST_PAIR.call_once(|| tracing::info!("D16 shadows and the R16 textures compute writes share memory of their own"));
-        tracing::debug!(width = desc.width, height = desc.height, layers = desc.depth_or_array_size,
-            bytes = pair[0].memory_size, "D16/R16 shadow pair in memory of its own");
+        FIRST_PAIR.call_once(|| tracing::info!("depth and the textures compute writes share memory of their own"));
+        tracing::debug!(width = desc.width, height = desc.height, layers = desc.depth_or_array_size, format = desc.format,
+            bytes = pair[0].memory_size, "depth and what compute writes in memory of their own");
         note_target_place(desc, &pair[0], "aliased");
         Some((pair, "paired"))
+    }
+
+    pub(super) fn depth_planes(&self, descs: &[crate::resource::ResourceDesc; 3]) -> Option<[crate::vk::NativeImage; 3]> {
+        let [depth, storage, stencil] = descs.each_ref().map(Self::native_image_desc);
+        let planes = crate::vk::NativeImage::own_shared_depth(self.ctx, [depth?, storage?, stencil?], &[], None)?;
+        tracing::debug!(width = descs[0].width, height = descs[0].height, bytes = planes[0].memory_size,
+            "depth, stencil and what compute writes in memory of their own");
+        Some(planes)
     }
 
     fn bound_shadow_pair(
@@ -2093,6 +2085,9 @@ impl VkBackend {
         storage: &crate::resource::ResourceDesc,
     ) -> Option<[crate::vk::NativeImage; 2]> {
         let images = [Self::native_image_desc(desc)?, Self::native_image_desc(storage)?];
+        if self.ctx.host().shares_depth() {
+            return crate::vk::NativeImage::own_shared_depth(self.ctx, images, &[], None);
+        }
         crate::vk::NativeImage::held_shadow_pair(self.ctx, images)
     }
 
@@ -2340,6 +2335,11 @@ impl<'a> Recipe<'a> {
             .map_or(Program::Title, Program::Corrected);
     }
 
+    pub(super) fn stream(&self) -> Result<pengvin_shader::spirv::MeshStream, pengvin_shader::spirv::SpirvError> {
+        let stream = pengvin_shader::spirv::MeshStream::new(&self.code, &self.options)?;
+        if matches!(self.program, Program::Native(_)) { stream.whole(&self.code, &self.options) } else { Ok(stream) }
+    }
+
     pub(super) fn source(&self) -> &[u8] {
         match &self.program {
             Program::Corrected(code) => code,
@@ -2357,9 +2357,9 @@ impl<'a> Recipe<'a> {
         } else {
             &self.options
         };
-        let mut compiled = self.emit(options, &mut None)?;
+        let mut compiled = pengvin_linux::region::scope(|| self.emit(options, &mut None))?;
         bind_literals(&mut compiled.words, &compiled.literal_samplers, |_, _| {});
-        Ok(compiled.words)
+        Ok(compiled.words.to_vec())
     }
 
     pub(super) fn compile(&self, previous: &mut Option<Box<pengvin_shader::spirv::Decoded>>) -> Result<pengvin_shader::CompiledShader, String> {
@@ -2371,7 +2371,10 @@ impl<'a> Recipe<'a> {
             return Err("empty GFX10 shader binary".into());
         }
         if let Program::Native(module) = self.program {
-            return Ok(module.compile(options));
+            match module.compile(options) {
+                Ok(compiled) => return Ok(compiled),
+                Err(why) => tracing::error!(?module, %why, "our own shader is no module of the driver's, translating the title's instead"),
+            }
         }
         if options.target.recodes() {
             match pengvin_shader::recode::recode(self.source(), options) {
@@ -2380,7 +2383,7 @@ impl<'a> Recipe<'a> {
                 Err(why) => tracing::debug!(program = format_args!("{:08x}", self.id), stage = ?self.stage, %why, "translated instead of recoded"),
             }
         }
-        if options.dispatch_rows {
+        if options.dispatch_rows && !options.target.joins_dispatches() {
             return Err("only the title's own code takes joined dispatches".into());
         }
         let (before, _) = pengvin_shader::spirv::graph_refusals();
@@ -2538,6 +2541,7 @@ pengvin_core::switch!(
 pengvin_core::switch!(LANE_PIXELS = "dev.gpu.lane_pixels", NvidiaAndNvk, Launch, "Translates pixel shaders one lane at a time.", suspect);
 pengvin_core::switch!(LANE_COMPUTE = "dev.gpu.lane_compute", NvidiaAndNvk, Launch, "Translates compute shaders one lane at a time.", suspect);
 pengvin_core::switch!(pub(crate) LONG_MESHES = "dev.gpu.long_meshes", Nvk, Launch, "Makes the triangles of very long mesh shaders in a compute pass instead of the mesh stage.");
+pengvin_core::switch!(pub(crate) LEAVES_FIRST = "dev.gpu.leaves_first", Nvk, Launch, "Draws the depth of leaves before their colours, so that only the leaves in front are shaded.");
 pengvin_core::switch!(LANE_GEOMETRY = "dev.gpu.lane_geometry", NvidiaAndNvk, Launch, "Translates mesh and vertex shaders one lane at a time.", suspect);
 
 pub(crate) fn ray_hits() -> bool {
@@ -2639,7 +2643,6 @@ fn options_for(id: u32, code: &[u8], stage: HwStage, input: StageInputs) -> Shad
 
 pub(crate) struct PresentPlane {
     pub image: Option<std::sync::Arc<crate::vk::NativeImage>>,
-    pub memory: Option<(u64, u64)>,
     pub space: crate::vk::compose::Space,
     pub source: Option<[i32; 4]>,
     pub placement: Option<[f32; 4]>,

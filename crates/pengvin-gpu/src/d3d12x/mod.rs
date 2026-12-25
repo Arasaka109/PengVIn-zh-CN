@@ -10,9 +10,12 @@ pub(crate) mod bindless_split;
 mod buffer_pool;
 pub(crate) mod bound;
 pub(crate) mod last_binds;
+mod reached;
 mod standstill;
 mod stood;
 mod fault;
+mod lost;
+pub use lost::on_lost_measured;
 pub use fault::{on_device_fault, on_fault_note};
 pub mod marks;
 pub(crate) mod capture;
@@ -38,6 +41,7 @@ pub(crate) mod heap;
 pub(crate) mod card_formats;
 mod hit_cutouts;
 mod imposters;
+pub use imposters::world_mip_bias as tree_mip_bias;
 pub(crate) mod indirect;
 mod light_cache;
 pub(crate) mod list;
@@ -264,6 +268,7 @@ pub(crate) fn on_failure(report: fn(&str) -> !) {
 }
 
 static ON_DEVICE_LOST: std::sync::OnceLock<fn(&str)> = std::sync::OnceLock::new();
+static ON_CARD_STOPPED: std::sync::OnceLock<fn(String)> = std::sync::OnceLock::new();
 
 pub fn on_shader_object_cache_opened(report: fn(pengvin_core::bench_stats::ShaderObjectCache)) {
     object_store::on_cache_opened(report);
@@ -275,6 +280,10 @@ pub fn shader_object_cache() -> Option<pengvin_core::bench_stats::ShaderObjectCa
 
 pub fn on_device_lost(tell: fn(&str)) {
     let _ = ON_DEVICE_LOST.set(tell);
+}
+
+pub fn on_card_stopped(tell: fn(String)) {
+    let _ = ON_CARD_STOPPED.set(tell);
 }
 
 const LOSS_REPORT_PATIENCE: std::time::Duration = std::time::Duration::from_secs(1);
@@ -350,8 +359,18 @@ pub(crate) fn report_failure(why: &'static str, device_lost: bool) {
     if device_lost && let Some(tell) = ON_DEVICE_LOST.get() {
         tell(told);
     }
+    if device_lost && let Some(tell) = ON_CARD_STOPPED.get() {
+        tell(sync::stopped_at());
+    }
     let (send, done) = std::sync::mpsc::channel();
-    let report = move || LOSS_REPORT.write(|| report_diagnostics(why, card, send));
+    let report = move || {
+        LOSS_REPORT.write(|| {
+            if device_lost {
+                lost::measure(fault::operation(why));
+            }
+            report_diagnostics(why, card, send);
+        });
+    };
     let _ = std::thread::Builder::new().name("gpu loss".into()).spawn(report);
     let list = || device_lost.then(last_binds::at_crash).flatten();
     let (facts, binds) = LOSS_REPORT.found(&done, list, LOSS_REPORT_PATIENCE);
@@ -409,6 +428,9 @@ fn report_diagnostics(
     let mut title = fault::unfinished(why, card);
     let mut found = Resources::default();
     let faults = if device_lost { crate::vk::context::report_device_fault(&mut title.vulkan, fault::note) } else { Vec::new() };
+    if device_lost {
+        lost::faults();
+    }
     let looked = !faults.is_empty();
     for (index, reported, precision, alias) in faults {
         let (at, len) = crate::vk::context::fault_window(reported, precision);
@@ -488,6 +510,7 @@ fn report_diagnostics(
             }
         }
         title.shaders = last_binds::tell("device fault", why);
+        reached::tell();
         LOSS_REPORT.named.store(true, Ordering::Release);
     }
     title.resources = looked.then_some(found);
@@ -501,6 +524,14 @@ const FREEZE_REPORT_PATIENCE: std::time::Duration = std::time::Duration::from_se
 static TITLE_FROZE: AtomicBool = AtomicBool::new(false);
 
 pub fn title_froze() {
+    if lost().is_none() {
+        let _ = std::thread::Builder::new().name("card stopped".into()).spawn(|| {
+            if let Some(tell) = ON_CARD_STOPPED.get() {
+                tell(sync::stopped_at());
+            }
+            lost::measure(pengvin_core::diagnostics::gpu::Operation::Other);
+        });
+    }
     if !fault::enabled() || lost().is_some() || TITLE_FROZE.swap(true, Ordering::AcqRel) {
         return;
     }

@@ -1,91 +1,91 @@
-floats, wave32: de6f40373b9ee154   3675 words
-integers, wave32: 99f44a644eaabc51   2682 words
-halves, wave32: 9e5d12a124212df8   2197 words
-packed halves, wave32: b71afb0c4655b614   2774 words
-conversions, wave32: 29498fac2211a5b9   1767 words
-64-bit integers, wave32: 7672a7c7934c5962   1129 words
-doubles, wave32: 2c1383dbc05ef21b   1300 words
-modifiers and literals, wave32: 16e035e3883f7075   1781 words
-byte and half selections, wave32: 9fab896ac01060a3   1297 words
-division, wave32: 3d8196cacb9eb802    967 words
-rounding, wave32: 7f0cab797268f42c   1147 words
-comparisons, wave32: 63a74c5a64a53be8   1918 words
-scalars, wave32: 1233afa7d3c9e376   1936 words
-branches, wave32: 732b89e8d355389d   1246 words
-constants chosen by a branch, wave32: 6660a255a6778ac7   1231 words
-loops, wave32: 92678d18e644b0a9   1148 words
-uniform branches, wave32: c0f889270fe0b55d   1373 words
-waterfall, wave32: acc7b28a7213d194   1824 words
-constants, wave32: fb8dbd5993acd05e   1321 words
-buffers, wave32: 831e6cc8c838eb9b   2955 words
-buffer formats, wave32: a73a8a5bafebb701  15192 words
-buffer atomics, wave32: cc79d3e4ed2239e6   1911 words
-global memory, wave32: a753f2a68ecc8aea   2854 words
-group memory, wave32: a40f3fa4b082d7dd   1632 words
-group atomics, wave32: 96d8eccef01990ff   1153 words
-counters, wave32: 2d477eb63f56a999    965 words
-lanes, wave32: 8310929bfe85a313   2311 words
-image loads and stores, wave32: d93a3fc06ed0a28d   5328 words
-image atomics, wave32: c596c37132e8d009   2147 words
-ray nodes, wave32: cc19005f28a0c612   3971 words
-ray nodes, 64-bit, wave32: 62470773ccec8167   3985 words
-samples, wave32: ff895d1c1c91b594   1956 words
-sample shapes, wave32: 6f431b5e1432cf43   2219 words
-gathers, wave32: 3ddce13245e36480   2581 words
-opaque pixels, wave32: 06c0dcdac7971717    886 words
-cut-out pixels, wave32: 1b7195a183a8b1df    770 words
+floats, wave32: 8c68bae7091bedd5   3675 words
+integers, wave32: 97fca5a97b328b40   2682 words
+halves, wave32: 4d655a9eb1fc37f2   2197 words
+packed halves, wave32: ba5cf2733043b47c   2774 words
+conversions, wave32: 708ca2b5a47d28b5   1767 words
+64-bit integers, wave32: 082d9980ce1da4e1   1129 words
+doubles, wave32: 690bd48599772fbb   1300 words
+modifiers and literals, wave32: 29395597b13e97ae   1781 words
+byte and half selections, wave32: 67e9692caf3d230c   1297 words
+division, wave32: 124922ba79a75f4d    967 words
+rounding, wave32: 549ce568f1c0dfcd   1147 words
+comparisons, wave32: 8968629a22908a71   1918 words
+scalars, wave32: 9bc7f462abd17ef2   1936 words
+branches, wave32: bac36f4ef254002e   1246 words
+constants chosen by a branch, wave32: d188b3a3e3cfc522   1231 words
+loops, wave32: 05a9a511983d253f   1148 words
+uniform branches, wave32: 8d2d4926bb0cf732   1373 words
+waterfall, wave32: 13e6fca089e14781   1824 words
+constants, wave32: f95014ce59b77ff0   1321 words
+buffers, wave32: 5b8d66b55620b7c0   2955 words
+buffer formats, wave32: 51937ac81094a84c  15192 words
+buffer atomics, wave32: 6b66decedf40d24b   1911 words
+global memory, wave32: ef140fcb3d8316f7   2854 words
+group memory, wave32: f36e1e9065c21ce9   1632 words
+group atomics, wave32: 656350f9d312d26c   1153 words
+counters, wave32: 7af7a3b18474f074    965 words
+lanes, wave32: 0c1d58fa98e56258   2311 words
+image loads and stores, wave32: 3db86c7efd053af2   5328 words
+image atomics, wave32: 415c5f38ac9d7e0b   2147 words
+ray nodes, wave32: 9bf835eff8fcc662   3971 words
+ray nodes, 64-bit, wave32: fd2e00279167261d   3985 words
+samples, wave32: 8c9b898bb3fff119   1956 words
+sample shapes, wave32: 55f88998bbf058ec   2219 words
+gathers, wave32: 4e0bf5c8549c03b2   2581 words
+opaque pixels, wave32: 0805bbfb3dea51e5    886 words
+cut-out pixels, wave32: 65ca4d0f955b0fdd    770 words
 depth and position, wave32: 769625f96685d848    438 words
 half attributes, wave32: c385e248180f93ef    481 words
-pixel stores, wave32: 1aa762b438354062    876 words
-pixel stores, no depth register, wave32: 1aa762b438354062    876 words
-mesh, wave32: 68e3dc2fef2d3f58   7649 words
-mesh with clip distances, wave32: 1c29b5dbf581e19c   7776 words
-mesh read in part, wave32: refused
-vertices, wave32: c5e5f1d698e33b04   6840 words
-task, wave32: refused
-floats, wave64: 0b8ae7d143ab1d64   3671 words
-integers, wave64: 177a9b1d85358a63   2678 words
-halves, wave64: c751094fcf306c9d   2193 words
-packed halves, wave64: 24cdb3d0d2fd89d1   2770 words
-conversions, wave64: ae8887a8a0b4a862   1763 words
-64-bit integers, wave64: cc6b923002750c24   1125 words
-doubles, wave64: a3154da334e67c8c   1296 words
-modifiers and literals, wave64: f38dd830e4437242   1777 words
-byte and half selections, wave64: 0715697d1d840234   1293 words
-division, wave64: c4cde420c747701b    963 words
-rounding, wave64: ba29f5eb3bb37d0b   1143 words
-comparisons, wave64: f7161bc4575a5912   2382 words
-scalars, wave64: 22b2b60972b7de64   1932 words
-branches, wave64: ca7ab284b9276a52   1498 words
-constants chosen by a branch, wave64: da9202940facf313   1227 words
-loops, wave64: 9a190392215d152a   1234 words
-uniform branches, wave64: ee6313a444c040c8   1369 words
-waterfall, wave64: a690faca95427858   2129 words
-constants, wave64: 83966490627b6242   1317 words
-buffers, wave64: 9c25d12a7f313dd0   2938 words
-buffer formats, wave64: 4675a7a729da9313  15188 words
-buffer atomics, wave64: a05a5b47bff69e49   1907 words
-global memory, wave64: a5b2643fdef35b67   2830 words
-group memory, wave64: b17e45399722a214   1628 words
-group atomics, wave64: dfb524dcf7ba6753   1197 words
-counters, wave64: be36c4be5e0261e8   1054 words
-lanes, wave64: 1c2b7fcdec12d2b3   2528 words
-image loads and stores, wave64: c5cd7ca341a82ccb   5324 words
-image atomics, wave64: 051d46df9b9f0ab0   2143 words
-ray nodes, wave64: 3f32f56074d2e6e4   3967 words
-ray nodes, 64-bit, wave64: 6826e3dfa87cb124   3981 words
-samples, wave64: 3d97b0f10c1901f4   1952 words
-sample shapes, wave64: 94563746bdf342a3   2215 words
-gathers, wave64: 6c47df011c8f5e8b   2577 words
-opaque pixels, wave64: a18babffdaad14af    886 words
-cut-out pixels, wave64: ad036ba8f67bda1b    780 words
+pixel stores, wave32: cadc940b4cb583f0    876 words
+pixel stores, no depth register, wave32: cadc940b4cb583f0    876 words
+mesh, wave32: 6890f87596d64294   7495 words
+mesh with clip distances, wave32: 274c61e8d9f92945   7580 words
+mesh read in part, wave32: 2b919becf5863265   7511 words
+vertices, wave32: 510635293fb24add   6840 words
+task, wave32: c2a0541b13c4898c    818 words
+floats, wave64: 7375087fab94a8f9   3671 words
+integers, wave64: 10cbc24c3465e854   2678 words
+halves, wave64: e7b3b8e0c745f44c   2193 words
+packed halves, wave64: bff50be64dfa6625   2770 words
+conversions, wave64: f30e9019ebf7048e   1763 words
+64-bit integers, wave64: 6695862259e97912   1125 words
+doubles, wave64: 7a1fc880dfbb1d52   1296 words
+modifiers and literals, wave64: a7348fec7a86ae8b   1777 words
+byte and half selections, wave64: 43bcb7b6d1f0f178   1293 words
+division, wave64: ef14ebc151c7b283    963 words
+rounding, wave64: 31d3da2c485b83dd   1143 words
+comparisons, wave64: b745da4fb72ab6ac   2382 words
+scalars, wave64: feeeadc9c595f33e   1932 words
+branches, wave64: cb493da514c5652f   1498 words
+constants chosen by a branch, wave64: 32b1eff35199de8b   1227 words
+loops, wave64: 499eae21f517a085   1234 words
+uniform branches, wave64: 70e9be3c861290c9   1369 words
+waterfall, wave64: 77f7353fa6fa44a4   2129 words
+constants, wave64: 7b21d38cecb12eaf   1317 words
+buffers, wave64: fa015660f8ec6026   2938 words
+buffer formats, wave64: c844eba989cb923b  15188 words
+buffer atomics, wave64: 6795892622ef38f7   1907 words
+global memory, wave64: d59594ef01757223   2830 words
+group memory, wave64: cb20d6861097adca   1628 words
+group atomics, wave64: fe5ac1ab4c82c341   1197 words
+counters, wave64: 18c954d1e429baea   1054 words
+lanes, wave64: 3e4657bda3900e49   2528 words
+image loads and stores, wave64: 556a25055f503e64   5324 words
+image atomics, wave64: 7233e850b5f44bd7   2143 words
+ray nodes, wave64: a056929c7a355c39   3967 words
+ray nodes, 64-bit, wave64: e89212ce39a11a80   3981 words
+samples, wave64: aa5e59c74acfee44   1952 words
+sample shapes, wave64: 6085d715e8d90f6e   2215 words
+gathers, wave64: 93f7cbe2c89a90c7   2577 words
+opaque pixels, wave64: ee685cca85310427    886 words
+cut-out pixels, wave64: 1f9b500d6f51f1e3    780 words
 depth and position, wave64: 65500713ad99a56e    438 words
 half attributes, wave64: 48c5c66193fc4695    481 words
-pixel stores, wave64: 763ee3663fc89c12    876 words
-pixel stores, no depth register, wave64: 763ee3663fc89c12    876 words
-mesh, wave64: 285dcfa2a9ce9e3c   7861 words
-mesh with clip distances, wave64: ea576c49660f6bf5   8004 words
-mesh read in part, wave64: refused
-vertices, wave64: a89ddfaa4c0ee08a   6853 words
-task, wave64: refused
-registers shared by both halves, wave64: 0c1425bb4632d58c   1080 words
+pixel stores, wave64: bd54b28731dd08b0    876 words
+pixel stores, no depth register, wave64: bd54b28731dd08b0    876 words
+mesh, wave64: e0c42b233be4bb57   7738 words
+mesh with clip distances, wave64: e1e55be812d3ba62   7831 words
+mesh read in part, wave64: 005aa38db58ae148   7754 words
+vertices, wave64: c1244123edbc9bfc   6853 words
+task, wave64: c667c5a172d39217    900 words
+registers shared by both halves, wave64: d63a45a69566341b   1080 words

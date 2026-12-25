@@ -36,6 +36,9 @@ pub(super) const NOTIFY_FIELD: usize = 0x151_7F10;
 pub(super) const NOTIFY_APPENDED: usize = 0x44D_1310;
 /// What the title's own clear of a list runs: the views let go of its tiles.
 const NOTIFY_CLEARED: usize = 0x5A7_4BB0;
+/// Runs a script's function: the script's thread, the function, how many arguments and where they
+/// are, where its results go and how many.
+pub(super) const SCRIPT_CALL: usize = 0x3DE_1F10;
 pub(super) const LOCK: usize = 0x4B40;
 pub(super) const UNLOCK: usize = 0x4D9_DAB0;
 /// The scripts' UI lock.
@@ -124,7 +127,7 @@ const HOME_CLASS: u32 = 0x910D_6A0F;
 const WRAPPER_CLASS: u32 = 0x3300_F2B0;
 const ITEM_CLASS: u32 = 0x5E56_4F80;
 /// A class's type, and its flags: a wrapper with a finalizer or of a value class is no template.
-const CLASS_TYPE: u64 = 0x18;
+pub(super) const CLASS_TYPE: u64 = 0x18;
 const CLASS_FLAGS: u64 = 0x6C;
 const CLASS_FLAGS_REFUSED: u32 = 0x405C;
 
@@ -270,6 +273,22 @@ impl Title {
         let args = [skeleton, u64::from(name), (&raw mut bone) as u64];
         let found = self.call(rva, args, "looking up a bone faulted")? as u8 != 0;
         Ok(u32::try_from(bone).ok().filter(|_| found))
+    }
+
+    /// Runs `function` on the script's `thread` with one result, as [`SCRIPT_CALL`] takes them.
+    pub(super) fn run_script(
+        self,
+        thread: u64,
+        function: u64,
+        args: &[u64],
+        result: u64,
+    ) -> Result<(), Fault> {
+        let at = args.as_ptr() as u64;
+        let all = [thread, function, args.len() as u64, at, result, 1, 0, 0];
+        // SAFETY: a title function checked by its bytes, given the arguments it takes.
+        unsafe { title_read::call_win64_guarded_at(self.base + SCRIPT_CALL, &all) }
+            .map(drop)
+            .map_err(|_why| Fault("a function of the phone's script faulted"))
     }
 
     pub(super) fn lock(self) -> Result<(), Fault> {

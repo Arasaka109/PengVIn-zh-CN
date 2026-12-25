@@ -8,6 +8,7 @@ pub(crate) mod graph;
 mod gvn;
 mod invariants;
 mod lane_values;
+pub mod lift;
 mod masks;
 mod mem2reg;
 pub(crate) mod nir;

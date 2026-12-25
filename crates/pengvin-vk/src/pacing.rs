@@ -149,6 +149,8 @@ struct State {
     menu_open: bool,
     /// One refresh, including on VRR and when frame generation owns presentation. Zero until known.
     menu_refresh_ns: u64,
+    /// The most frames a second `display.menu_frame_rate` allows on a menu page, 0 for no limit of its own.
+    menu_limit: u32,
     benchmark_uncapped: bool,
     origin_phase: u64,
     sim_phase: u64,
@@ -177,6 +179,7 @@ impl State {
             asked: None,
             menu_open: false,
             menu_refresh_ns: 0,
+            menu_limit: 0,
             benchmark_uncapped: false,
             origin_phase: 0,
             sim_phase: 0,
@@ -202,16 +205,19 @@ impl State {
         if self.benchmark_uncapped {
             return 0;
         }
-        if self.menu_open && self.menu_refresh_ns != 0 {
-            return self.menu_refresh_ns;
+        let limit = 1_000_000_000u64.checked_div(self.menu_limit.into()).unwrap_or(0);
+        let menu = self.menu_refresh_ns.max(limit);
+        if self.menu_open && menu != 0 {
+            return menu;
         }
         self.asked.unwrap_or_else(|| interval_for(self.period_us))
     }
 
-    fn update_menu(&mut self, open: bool, refresh_ns: u64) {
+    fn update_menu(&mut self, open: bool, refresh_ns: u64, limit: u32) {
         let previous = self.interval();
         self.menu_open = open;
         self.menu_refresh_ns = refresh_ns;
+        self.menu_limit = limit;
         if self.interval() != previous {
             // Rebase the next deadline on the last actual present. A queued gameplay slot
             // can be several refreshes away, and is stale by the time the menu closes.
@@ -222,7 +228,7 @@ impl State {
     }
 
     fn set_menu_refresh(&mut self, refresh_ns: u64) {
-        self.update_menu(self.menu_open, refresh_ns);
+        self.update_menu(self.menu_open, refresh_ns, self.menu_limit);
     }
 
     /// When the next present is to be authorised: the screen's slot, else a cadence after the present before; 0 for
@@ -366,8 +372,8 @@ impl Policy {
     /// to the gameplay interval underneath it, including a request for no cap.
     pub fn set_menu_open(&self, open: bool) {
         let mut st = self.state();
-        let refresh = st.menu_refresh_ns;
-        st.update_menu(open, refresh);
+        let (refresh, limit) = (st.menu_refresh_ns, st.menu_limit);
+        st.update_menu(open, refresh, limit);
         self.menu_open.store(open, Ordering::Release);
         let interval_ns = st.interval();
         drop(st);
@@ -381,6 +387,17 @@ impl Policy {
 
     pub(crate) fn set_menu_refresh(&self, refresh_ns: u64) {
         self.state().set_menu_refresh(refresh_ns);
+    }
+
+    /// The most frames a second a menu page may draw, below the screen's own rate; 0 for no limit of its own.
+    pub fn set_menu_limit(&self, fps: u32) {
+        let mut st = self.state();
+        let (open, refresh) = (st.menu_open, st.menu_refresh_ns);
+        st.update_menu(open, refresh, fps);
+    }
+
+    pub fn menu_limit(&self) -> u32 {
+        self.state().menu_limit
     }
 
     pub(crate) fn interval(&self) -> u64 {

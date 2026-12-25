@@ -343,8 +343,28 @@ msgid "Active"
 msgstr "启用中"
 
 #: crates/pengvin-gui/ui/app.slint
+msgid "Delete"
+msgstr "删除"
+
+#: crates/pengvin-gui/ui/app.slint
 msgid "Open config.toml"
 msgstr "打开 config.toml"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Delete {name}?"
+msgstr "删除 {name}？"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Its saves stay on disk, and config.toml is backed up first."
+msgstr "它的存档会保留在磁盘上，config.toml 会先备份。"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Keep"
+msgstr "保留"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Delete this profile"
+msgstr "删除此配置方案"
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Overrides"
@@ -1263,6 +1283,14 @@ msgid "Updates come from what it fetches. $1 is the mirror folder, $2 the addres
 msgstr "更新来自该命令拉取的内容。$1 是镜像文件夹，$2 是地址。"
 
 #: crates/pengvin-gui/ui/app.slint
+msgid "Auto Update"
+msgstr "自动更新"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "When PengVIn opens, it installs available updates and restarts."
+msgstr "PengVIn 打开时会安装可用更新并重启。"
+
+#: crates/pengvin-gui/ui/app.slint
 msgid "Update notifications"
 msgstr "更新通知"
 
@@ -1357,14 +1385,6 @@ msgstr "正在保存照片…"
 #: crates/pengvin-gui/ui/app.slint
 msgid "Save a copy"
 msgstr "另存副本"
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Delete"
-msgstr "删除"
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Keep"
-msgstr "保留"
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Delete this photo"
@@ -3903,6 +3923,14 @@ msgid "A lower cap frees up the GPU but can make controls feel slower."
 msgstr "较低的帧率上限可释放 GPU 资源，但可能让操作感觉更迟缓。"
 
 #: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Settings and Help draw the world behind them, so without a limit they can use more power than playing."
+msgstr "设置和帮助页面会在背后绘制游戏画面，不设上限时可能比游玩时更耗电。"
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "The cursor and the map move less smoothly at 30 FPS. Gameplay keeps its own limit."
+msgstr "30 FPS 时光标和地图移动不够流畅。游玩时的帧率上限不受影响。"
+
+#: apps/pengvin/src/graphics_ui/impact.rs
 msgid "Keeps two frames from appearing on screen at once during camera pans."
 msgstr "防止镜头平移时屏幕上同时出现两帧画面。"
 
@@ -3989,6 +4017,14 @@ msgstr "在宽屏上将 HUD 保持在中间附近，或移到边缘。"
 #: apps/pengvin/src/graphics_ui/impact.rs
 msgid "Moving the HUD has no meaningful rendering cost."
 msgstr "移动 HUD 几乎没有渲染开销。"
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "On a wide screen, choose more of the scene at the sides, side bars, or a cropped shot."
+msgstr "在宽屏上，可选择两侧显示更多画面、加两侧黑边或裁切画面。"
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "This choice has no meaningful effect on FPS."
+msgstr "此选项对 FPS 没有明显影响。"
 
 #: apps/pengvin/src/graphics_ui/impact.rs
 msgid "Go below the default of 5 to see more streets or above it for a closer view."
@@ -4263,8 +4299,8 @@ msgid "Can improve FPS when the GPU limits performance."
 msgstr "在 GPU 限制性能时可提高 FPS。"
 
 #: apps/pengvin/src/graphics_ui/impact.rs
-msgid "Shortens the wait of frames that are late and leaves the others alone."
-msgstr "缩短迟到帧的等待时间，其他帧不受影响。"
+msgid "Spreads the delay of a late frame over the frames around it."
+msgstr "把迟到帧的延迟分摊到前后的帧上。"
 
 #: apps/pengvin/src/graphics_ui/impact.rs
 msgid "Off uses the earlier frame pacing."
@@ -7523,6 +7559,10 @@ msgid "Setting reset. Backup: {path}"
 msgstr "设置已重置。备份：{path}"
 
 #: apps/pengvin/src/gui/mod.rs
+msgid "Deleted {name}. Backup: {path}"
+msgstr "已删除 {name}。备份：{path}"
+
+#: apps/pengvin/src/gui/mod.rs
 msgid "The installed build is missing."
 msgstr "已安装的构建版本缺失。"
 
@@ -9359,8 +9399,12 @@ msgid "The title will run out of GPU memory. In the BIOS, turn on Above 4G Decod
 msgstr "游戏将耗尽显存。请在 BIOS 中开启 Above 4G Decoding 和 Re-Size BAR，并关闭 CSM。"
 
 #: apps/pengvin/src/gui/view.rs
-msgid "The title's memory stays in system RAM. In the BIOS, turn on Above 4G Decoding and Re-Size BAR, and turn off CSM."
-msgstr "游戏的内存将停留在系统内存中。请在 BIOS 中开启 Above 4G Decoding 和 Re-Size BAR，并关闭 CSM。"
+msgid "Only a VBIOS update can turn it on, and RTX 20 and GTX 16 cards have none, so the title runs slower."
+msgstr "只有更新 VBIOS 才能开启，而 RTX 20 和 GTX 16 显卡没有这种更新，因此游戏会运行得更慢。"
+
+#: apps/pengvin/src/gui/view.rs
+msgid "The title runs slower without it. In the BIOS, turn on Above 4G Decoding and Re-Size BAR, and turn off CSM."
+msgstr "没有它游戏会运行得更慢。请在 BIOS 中开启 Above 4G Decoding 和 Re-Size BAR，并关闭 CSM。"
 
 #: apps/pengvin/src/gui/view.rs
 msgid "Use the top slot, and check the BIOS for lanes shared with M.2 drives or a second card."
@@ -9461,6 +9505,14 @@ msgstr "请在 BIOS 中开启 Above 4G Decoding 和 Re-Size BAR。请重新插�
 #: apps/pengvin/src/gui/view.rs
 msgid "Turn on Above 4G Decoding and Re-Size BAR in the BIOS. Use the top slot, and check the BIOS for lanes shared with M.2 drives."
 msgstr "请在 BIOS 中开启 Above 4G Decoding 和 Re-Size BAR。请使用最上方的插槽，并在 BIOS 中检查是否有与 M.2 硬盘共享的通道。"
+
+#: apps/pengvin/src/gui/view.rs
+msgid "This card has no Resizable BAR: the title may run poorly"
+msgstr "此显卡不支持 Resizable BAR：游戏可能运行不佳"
+
+#: apps/pengvin/src/gui/view.rs
+msgid "This card has no Resizable BAR and runs on PCIe x{lanes} of x{max}: the title may run poorly"
+msgstr "此显卡不支持 Resizable BAR，且运行在 PCIe x{lanes}（共 x{max}）：游戏可能运行不佳"
 
 #: apps/pengvin/src/gui/view.rs
 msgid "Resizable BAR is off and the card is short of PCIe lanes: the title may run poorly"
@@ -9951,6 +10003,10 @@ msgid "The desktop needs your distribution’s NVK driver first: install vulkan-
 msgstr "桌面需要先安装发行版自带的 NVK 驱动：请安装 vulkan-nouveau 或 mesa-vulkan-drivers。"
 
 #: apps/pengvin/src/run/nouveau.rs
+msgid "The card needs your distribution’s NVIDIA firmware first: install linux-firmware-nvidia, or nvidia-gpu-firmware."
+msgstr "显卡需要先安装发行版自带的 NVIDIA 固件：请安装 linux-firmware-nvidia 或 nvidia-gpu-firmware。"
+
+#: apps/pengvin/src/run/nouveau.rs
 msgid "Secure Boot needs a key enrolled on this PC to sign PengVIn’s module. Without one, turn it off in the BIOS."
 msgstr "Secure Boot 需要在此电脑上注册密钥才能为 PengVIn 的模块签名。若没有密钥，请在 BIOS 中关闭它。"
 
@@ -10011,8 +10067,8 @@ msgid "Async compute"
 msgstr "异步计算"
 
 #: apps/pengvin/src/settings/experiments.rs
-msgid "With 6 to 8 recording threads, turn this off to run compute and graphics work in sequence."
-msgstr "使用 6 到 8 个录制线程时，关闭此项可按顺序执行计算和图形工作。"
+msgid "Turn this off to run compute and graphics work in sequence."
+msgstr "关闭此项可按顺序执行计算和图形工作。"
 
 #: apps/pengvin/src/settings/experiments.rs
 msgid "Starts lighting earlier with the retail build's five recording threads."
@@ -10355,6 +10411,14 @@ msgid "Caps gameplay FPS while pause, map and settings menus use the display ref
 msgstr "限制游玩时的帧率，暂停、地图和设置菜单仍使用显示器刷新率。"
 
 #: apps/pengvin/src/settings.rs
+msgid "Menu frame rate limit"
+msgstr "菜单帧率上限"
+
+#: apps/pengvin/src/settings.rs
+msgid "Uses less power while the pause menu, map or settings are open."
+msgstr "打开暂停菜单、地图或设置时更省电。"
+
+#: apps/pengvin/src/settings.rs
 msgid "Low latency"
 msgstr "低延迟模式"
 
@@ -10551,12 +10615,12 @@ msgid "Can raise the frame rate when the graphics card is the limit."
 msgstr "在显卡成为瓶颈时可提高帧率。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Late-frame catch-up"
-msgstr "迟到帧追赶"
+msgid "Even frame pacing"
+msgstr "均匀帧节奏"
 
 #: apps/pengvin/src/settings.rs
-msgid "Shows late generated frames sooner, which can make motion less even."
-msgstr "更早显示迟到的生成帧，可能让画面运动不够平滑。"
+msgid "Spaces generated frames more evenly."
+msgstr "让生成帧的间隔更均匀。"
 
 #: apps/pengvin/src/settings.rs
 msgid "Paced FSR 2×"
@@ -10893,6 +10957,14 @@ msgstr "HUD 位置"
 #: apps/pengvin/src/settings.rs
 msgid "Centered keeps the HUD in a 16:9 area on ultrawide screens."
 msgstr "在超宽屏上将 HUD 居中限制在 16:9 区域内。"
+
+#: apps/pengvin/src/settings.rs
+msgid "Cutscenes"
+msgstr "过场动画"
+
+#: apps/pengvin/src/settings.rs
+msgid "On ultrawide screens, Full width shows more at the sides, Original adds side bars, and Fill screen crops the top and bottom."
+msgstr "在超宽屏上，“全宽”在两侧显示更多画面，“经典”添加两侧黑边，“填满屏幕”裁掉上下部分。"
 
 #: apps/pengvin/src/settings.rs
 msgid "Minimap zoom"
@@ -11387,12 +11459,28 @@ msgid "Centered"
 msgstr "居中 (16:9)"
 
 #: apps/pengvin/src/settings.rs
+msgid "Full width"
+msgstr "全宽"
+
+#: apps/pengvin/src/settings.rs
+msgid "Fill screen"
+msgstr "填满屏幕"
+
+#: apps/pengvin/src/settings.rs
 msgid "Fewer"
 msgstr "较少"
 
 #: apps/pengvin/src/settings.rs
 msgid "Fewest"
 msgstr "最少"
+
+#: apps/pengvin/src/settings.rs
+msgid "60 FPS"
+msgstr "60 FPS"
+
+#: apps/pengvin/src/settings.rs
+msgid "30 FPS"
+msgstr "30 FPS"
 
 #: apps/pengvin/src/settings.rs
 msgid "Filter"
@@ -12063,10 +12151,6 @@ msgid "Install the headers of the kernel you are running (linux-headers or kerne
 msgstr "请安装当前运行内核的头文件（linux-headers 或 kernel-devel），然后重试。"
 
 #: apps/pengvin/src/setup/nouveau.rs
-msgid "Building the Nouveau module…"
-msgstr "正在构建 Nouveau 模块…"
-
-#: apps/pengvin/src/setup/nouveau.rs
 msgid "Downloading the kernel’s source…"
 msgstr "正在下载内核源码…"
 
@@ -12133,6 +12217,10 @@ msgstr "正在下载 {name}…"
 #: apps/pengvin/src/setup/sdk.rs
 msgid "Downloading Apex NR FG Beta from Apex Compute…"
 msgstr "正在从 Apex Compute 下载 Apex NR FG Beta…"
+
+#: apps/pengvin/src/setup/tool.rs
+msgid "Install them outside the Distrobox. If your system is immutable, restart the computer afterwards."
+msgstr "请在 Distrobox 之外安装。如果你的系统是不可变系统，安装后请重启电脑。"
 
 #: apps/pengvin/src/setup/tool.rs
 msgid "Run PengVIn in a Distrobox (install.sh sets one up)."
