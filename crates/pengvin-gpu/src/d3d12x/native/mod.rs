@@ -1,7 +1,8 @@
 use std::sync::LazyLock;
 
 use pengvin_shader::{
-    Addresses, CompiledShader, Descriptors, HostGfx, ShaderOptions, ShaderStage, Target, Wave64,
+    Addresses, CompiledShader, Descriptors, HostGfx, LiteralSamplerSlot, ShaderOptions, ShaderStage, Target,
+    Wave64, spirv::NvkFeatures,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -9,12 +10,20 @@ enum Architecture {
     Rdna2,
     Rdna3,
     Rdna4,
+    /// NVK where images are read by the numbers the engine keeps in the title's slots.
+    Nvk,
+    /// NVK where the card reads the title's own descriptor heap.
+    NvkHeap,
 }
 
 impl Architecture {
     fn of(target: &Target) -> Option<Self> {
         if !target.fast_shaders && !target.automatic_shaders {
             return None;
+        }
+        if target.on_nvk() {
+            let heap = target.nvk_features.has(NvkFeatures::TEXTURE_MIRROR);
+            return Some(if heap { Self::NvkHeap } else { Self::Nvk });
         }
         match (target.nvidia_shapes, target.addresses, target.descriptors) {
             (false, Addresses::Identity, Descriptors::Raw) => Some(match target.gfx {
@@ -40,6 +49,10 @@ struct Shader {
     uses_demote: bool,
     explicit: bool,
     automatic: bool,
+    streamed: bool,
+    lays: bool,
+    // The program's own samplers on NVK, as the title writes them, by the number of their specialization constant.
+    samplers: &'static [[u32; 4]],
     variants: &'static [Variant],
 }
 
@@ -57,6 +70,7 @@ enum PushLayout {
     Plain,
     MeshRows,
     QuadMask,
+    DispatchRows,
 }
 
 struct Variant {
@@ -100,6 +114,7 @@ macro_rules! modules {
 }
 
 mod animated_foliage;
+mod antialias;
 mod cascade;
 mod compute;
 mod deferred_textured_alpha_clip_mesh;
@@ -107,12 +122,17 @@ mod deferred_textured_alpha_clip_pixel;
 mod deferred_textured_terrain_normal_tint_mesh;
 mod fluid_projection;
 mod foliage;
+mod foliage_meshlets;
+mod foliage_pixels;
 mod prop_foliage_deferred_mesh_gfx103;
 mod radix_scatter;
 mod ray_bin_offsets;
 mod s13;
+mod shadow_dilate;
 mod temporal_resolve;
 mod terrain_material;
+mod tiled_lighting;
+mod transmission_blur;
 mod vehicle;
 mod vehicle_nodeform_gfx103;
 mod vehicle_nodeform_pixel;
@@ -122,7 +142,12 @@ mod vehicle_skin4_gfx103;
 macro_rules! shaders {
     (@group) => { None };
     (@group $group:expr) => { Some($group) };
+    (@streamed Stream) => { true };
+    (@streamed $($lanes:ident)?) => { false };
+    (@samplers) => { &[] };
+    (@samplers $samplers:expr) => { $samplers };
     (@check compute::$program:ident) => { |code, opts| compute::$program.matches(code, opts) };
+    (@check tiled_lighting::$program:ident) => { |code, opts| tiled_lighting::$program.matches(code, opts) };
     (@check $module:ident::$check:ident) => { $module::$check };
     ($($name:ident($($build:tt)*) {
         stage: $stage:ident $(($lanes:ident, $math:ident))?,
@@ -134,6 +159,8 @@ macro_rules! shaders {
         $(uses_demote: $uses_demote:expr,)?
         $(explicit: $explicit:expr,)?
         $(automatic: $automatic:expr,)?
+        $(lays: $lays:expr,)?
+        $(samplers: $samplers:expr,)?
     })*) => {
         static SHADERS: &[Shader] = &[
             $(Shader {
@@ -148,6 +175,9 @@ macro_rules! shaders {
                 uses_demote: false $(|| $uses_demote)?,
                 explicit: false $(|| $explicit)?,
                 automatic: false $(|| $automatic)?,
+                streamed: shaders!(@streamed $($lanes)?),
+                lays: false $(|| $lays)?,
+                samplers: shaders!(@samplers $($samplers)?),
             },)*
         ];
     };
@@ -185,7 +215,8 @@ fn select_shader(
     if code.is_empty()
         || opts.entry_point != "main"
         || opts.dispatch_threads
-        || opts.stage == ShaderStage::Mesh && opts.target.mesh_via_compute
+        || shader.lays != (opts.stage == ShaderStage::Pixel && opts.ps_unused_channels == u32::MAX)
+        || shader.streamed != (opts.stage == ShaderStage::Mesh && opts.target.mesh_via_compute)
         || opts.mesh_draws
         || opts.variants.is_some()
         || opts.harness.is_some()
@@ -197,6 +228,7 @@ fn select_shader(
         return None;
     }
     let push = match (opts.stage, opts.mesh_rows, opts.target.quad_mask_word && !opts.no_hidden_pixels) {
+        (ShaderStage::Compute, false, _) if opts.dispatch_rows => PushLayout::DispatchRows,
         (ShaderStage::Mesh, true, _) => PushLayout::MeshRows,
         (_, true, _) => return None,
         (ShaderStage::Pixel, false, true) => PushLayout::QuadMask,
@@ -229,6 +261,14 @@ fn select_in(shaders: &'static [Shader], code: &[u8], opts: &ShaderOptions) -> O
 
 pub(super) fn select(code: &[u8], opts: &ShaderOptions) -> Option<Module> {
     select_in(SHADERS, code, opts)
+}
+
+pub(super) fn measuring(code: &[u8], opts: &ShaderOptions) -> Option<Module> {
+    let architecture = Architecture::of(&opts.target)?;
+    SHADERS
+        .iter()
+        .filter(|shader| shader.name.starts_with("antialias_measuring"))
+        .find_map(|shader| select_shader(shader, architecture, code, opts))
 }
 
 fn select_pair_in(
@@ -296,12 +336,22 @@ impl Module {
         **self.variant.hash
     }
 
-    pub(super) fn compile(&self, opts: &ShaderOptions) -> CompiledShader {
+    pub(super) fn compile(&self, opts: &ShaderOptions) -> Result<CompiledShader, String> {
         let strip = opts.strip_custom_ext_for_validation;
         let bytes = if strip { self.variant.validation } else { self.variant.bytes };
-        CompiledShader {
+        let mut words: Vec<u32> = bytes.as_chunks::<4>().0.iter().copied().map(u32::from_le_bytes).collect();
+        let mut literal_samplers = Vec::new();
+        if opts.target.on_nvk() {
+            let module = pengvin_shader::lift(&words)?;
+            for (number, word_offset) in module.specialized {
+                let ssharp = *self.shader.samplers.get(number as usize).ok_or_else(|| format!("no sampler {number}"))?;
+                literal_samplers.push(LiteralSamplerSlot { ssharp, compare: ssharp[0] >> 12 & 7 != 0, word_offset });
+            }
+            words = module.words;
+        }
+        Ok(CompiledShader {
             stage: self.shader.stage,
-            words: bytes.as_chunks::<4>().0.iter().copied().map(u32::from_le_bytes).collect(),
+            words,
             entry_point: opts.entry_point.clone(),
             workgroup_size: self.shader.workgroup_size.unwrap_or(opts.workgroup_size),
             lds_dwords: self.shader.lds_dwords,
@@ -310,7 +360,7 @@ impl Module {
             uses_demote: self.shader.uses_demote || self.variant.push == PushLayout::QuadMask,
             wave64: opts.wave64,
             harness_points: Vec::new(),
-            literal_samplers: Vec::new(),
-        }
+            literal_samplers,
+        })
     }
 }

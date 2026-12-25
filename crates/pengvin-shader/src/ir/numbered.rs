@@ -233,6 +233,31 @@ pub(super) fn form(op: u32, args: &[u32]) -> Result<Form, &'static str> {
     })
 }
 
+pub(super) fn takes(op: u32, args: &[u32]) -> Result<Vec<Takes>, String> {
+    let name = name(op).ok_or_else(|| format!("instruction {op:#x}"))?;
+    form(op, args).map(|form| form.takes).map_err(|why| format!("{name}: {why}"))
+}
+
+/// Where the numbers lie that say which form an instruction has.
+pub(super) fn numbers(op: u32) -> std::ops::Range<usize> {
+    match op {
+        CONSTANTS | LOAD_AT => 3..6,
+        STORE_AT => 4..7,
+        IMAGE_ATOMIC => 0..2,
+        SAMPLE..=IMAGE_STORE => 0..1,
+        _ => 0..0,
+    }
+}
+
+/// The offset an access moves by, and the number it adds to it.
+pub(super) fn offset(op: u32) -> Option<(usize, usize)> {
+    match op {
+        CONSTANTS | LOAD_AT => Some((1, 3)),
+        STORE_AT => Some((2, 4)),
+        _ => None,
+    }
+}
+
 pub(super) const fn head(op: u32) -> (std::ops::Range<usize>, usize) {
     match op {
         CONSTANTS | LOAD_AT => (0..3, usize::MAX),

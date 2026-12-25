@@ -1571,6 +1571,27 @@ impl<'a> Emit<'a> {
                 let pair = self.vector(f, &[half, zero]);
                 self.b.define(OP_GLSL + GLSL_PACK_HALF_2X16, ty, id, &[pair]);
             }
+            Op::Paired(kind, picks) => {
+                let half = self.b.ty_f16();
+                let two = self.b.ty_vec(half, 2);
+                let mut pairs = Vec::with_capacity(ids.len());
+                for (k, &word) in ids.iter().enumerate() {
+                    let mut pair = self.t(OP_BITCAST, two, &[word]);
+                    let from = [0, 1].map(|lane| u32::from(picks.of(k, lane)));
+                    if from != [0, 1] {
+                        let parts = from.map(|at| self.t(OP_COMPOSITE_EXTRACT, half, &[pair, at]));
+                        pair = self.t(OP_COMPOSITE_CONSTRUCT, two, &parts);
+                    }
+                    pairs.push(if picks.neg(k) { self.t(OP_F_NEGATE, two, &[pair]) } else { pair });
+                }
+                let code = match kind {
+                    Pair::Add => OP_F_ADD,
+                    Pair::Mul => OP_F_MUL,
+                    Pair::Fma => OP_GLSL + GLSL_FMA,
+                };
+                let made = self.t(code, two, &pairs);
+                self.b.define(OP_BITCAST, ty, id, &[made]);
+            }
             Op::PackUnorm8(_) => return refuse("a byte packed"),
             Op::IAdd => direct(self, OP_I_ADD),
             Op::ISub if self.opts.target.abs_as_select && ty_ == Ty::U32 && self.f.is(args[0], 0) => {
@@ -2103,7 +2124,7 @@ impl<'a> Emit<'a> {
             Op::Counts | Op::Position | Op::Distance { .. } | Op::Param { .. } | Op::Triangle => {
                 self.shapes.put(&mut self.b, self.opts, op, &ids)?;
             }
-            Op::Demote | Op::Leave | Op::Phi | Op::Const(_) | Op::Undef | Op::ToHalf | Op::CutHalf | Op::FromHalf => unreachable!(),
+            Op::Demote | Op::Leave | Op::Phi | Op::Const(_) | Op::Row(_) | Op::Undef | Op::ToHalf | Op::CutHalf | Op::FromHalf => unreachable!(),
         }
         if exact && matches!(op, Op::FAdd | Op::FMul | Op::Fma) {
             self.b.decorate(id, DEC_NO_CONTRACTION, &[]);

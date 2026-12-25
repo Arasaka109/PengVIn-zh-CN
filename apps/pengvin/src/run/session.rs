@@ -248,6 +248,10 @@ pub(crate) fn take_run_lock(
     lock::acquire(&state.join("run.lock"), &holder, "run")
 }
 
+pub(crate) fn run_locked(state: &Path) -> bool {
+    lock::held(&state.join("run.lock"))
+}
+
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum ResultsPresentation {

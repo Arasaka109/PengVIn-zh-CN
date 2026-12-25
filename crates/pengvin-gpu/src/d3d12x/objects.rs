@@ -1034,7 +1034,6 @@ pub(crate) struct Bound {
     id: BoundId,
     variant: Option<ComputeVariant>,
     pub(super) native_compute: bool,
-    pub(super) dispatch_grid: bool,
     pub(super) compute_special: bool,
     pub(super) pending_batch: bool,
     pub(super) timed_pixel: Option<u32>,
@@ -1042,6 +1041,13 @@ pub(crate) struct Bound {
     roots: Arc<[Root]>,
     _objects: Box<[Arc<StageObject>]>,
     stream: Option<(pengvin_shader::spirv::MeshStream, Arc<StageObject>)>,
+    leaves: Option<Box<Leaves>>,
+}
+
+pub(crate) struct Leaves {
+    pub(super) lay: Bound,
+    pub(super) shade: Bound,
+    pub(super) greater: bool,
 }
 
 impl Bound {
@@ -1088,7 +1094,6 @@ impl Bound {
             id: BoundId(serials),
             variant: None,
             native_compute: false,
-            dispatch_grid: false,
             compute_special: false,
             pending_batch: false,
             timed_pixel: None,
@@ -1096,11 +1101,21 @@ impl Bound {
             roots: Arc::default(),
             _objects: objects.into(),
             stream: None,
+            leaves: None,
         })
     }
 
     pub(crate) fn with_stream(self, stream: Option<(pengvin_shader::spirv::MeshStream, Arc<StageObject>)>) -> Self {
         Self { stream, ..self }
+    }
+
+    pub(super) fn with_leaves(self, leaves: Option<Leaves>) -> Self {
+        Self { leaves: leaves.map(Box::new), ..self }
+    }
+
+    #[inline]
+    pub(super) fn leaves(&self) -> Option<&Leaves> {
+        self.leaves.as_deref()
     }
 
     pub(crate) fn streams(&self) -> bool {
@@ -1374,7 +1389,6 @@ mod tests {
                 id: BoundId(serials),
                 variant: None,
                 native_compute: false,
-                dispatch_grid: false,
                 compute_special: false,
                 pending_batch: false,
                 timed_pixel: None,
@@ -1382,6 +1396,7 @@ mod tests {
                 roots: Arc::default(),
                 _objects: Box::new([]),
                 stream: None,
+                leaves: None,
             }
         };
         let ms1_ps1 = make(&[(4, 0x101, 1), (6, 0x201, 2)]);

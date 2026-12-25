@@ -1061,6 +1061,7 @@ stamping! {
     DrawIndexedIndirect: "vkCmdDrawIndexedIndirectCount2KHR" (a: *const c_void);
     Mesh: "vkCmdDrawMeshTasksEXT" (a: u32, b: u32, c: u32);
     Mesh: "vkCmdDrawMeshBatchPENGVIN" (a: u32, b: *const ffi::MeshBatchDraw, c: *const u32);
+    Mesh: "vkCmdDrawMeshTablePENGVIN" (a: u32, b: *const u64, c: u32);
     MeshIndirect: "vkCmdDrawMeshTasksIndirectEXT" (a: ffi::VkBuffer, b: ffi::VkDeviceSize, c: u32, d: u32);
     MeshIndirect: "vkCmdDrawMeshTasksIndirectCountEXT" (a: ffi::VkBuffer, b: ffi::VkDeviceSize, c: ffi::VkBuffer, d: ffi::VkDeviceSize, e: u32, f: u32);
     MeshIndirect: "vkCmdDrawMeshTasksIndirect2EXT" (a: *const c_void);

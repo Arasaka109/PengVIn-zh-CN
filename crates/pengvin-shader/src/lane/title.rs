@@ -21,7 +21,8 @@ struct Guard<'a> {
     f: &'a mut Func,
     user: Range<u32>,
     past: Past,
-    held: HashMap<(V, bool), Option<V>>,
+    reads: bool,
+    held: HashMap<(V, bool, bool), Option<V>>,
 }
 
 impl Guard<'_> {
@@ -56,6 +57,10 @@ impl Guard<'_> {
         let Past::Window { least } = self.past else { return Some(v) };
         if self.f.most(v, DEPTH) <= TITLE_HIGH {
             return Some(v);
+        }
+        if self.reads {
+            let mask = self.f.word(TITLE_HIGH - 1);
+            return Some(self.f.u(Op::And, &[v, mask]));
         }
         let end = self.f.word(TITLE_HIGH);
         if least {
@@ -124,11 +129,11 @@ impl Guard<'_> {
     }
 
     fn held(&mut self, at: V, words: bool) -> Option<V> {
-        if let Some(&held) = self.held.get(&(at, words)) {
+        if let Some(&held) = self.held.get(&(at, words, self.reads)) {
             return held;
         }
         let held = self.address(at, words, SUMS);
-        self.held.insert((at, words), held);
+        self.held.insert((at, words, self.reads), held);
         held
     }
 
@@ -161,12 +166,13 @@ pub(super) fn hold(f: &mut Func, opts: &ShaderOptions) -> usize {
     };
     let base = opts.user_sgpr_base;
     let user = base..base + u32::from(opts.user_sgpr_count);
-    let mut guard = Guard { f, user, past, held: HashMap::default() };
+    let mut guard = Guard { f, user, past, reads: false, held: HashMap::default() };
     let mut changed = 0;
     for i in 0..guard.f.insts.len() {
         let inst = &guard.f.insts[i];
         let old = inst.args.clone();
-        let words = match inst.op {
+        guard.reads = matches!(inst.op, Op::Title { .. } | Op::Block { .. } | Op::Memory { .. });
+        let words = match guard.f.insts[i].op {
             Op::Title { offset, .. } => {
                 let Some(table) = guard.table(old[0], old[1], offset) else { continue };
                 let mut args = old.clone();

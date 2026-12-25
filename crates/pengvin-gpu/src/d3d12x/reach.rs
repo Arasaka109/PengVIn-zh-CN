@@ -7,11 +7,12 @@ use pengvin_shader::gfx10::loads::{At, Load, Recipe, Touch, Touches, What, touch
 use pengvin_shader::native::HwStage;
 
 use super::crumbs::{self, Shaders};
-use super::frame::memory::{Told, Uses, made_lately};
+use super::frame::memory::{Rows, Told, Uses, made_lately};
+use super::sends::{self, Note};
+use super::slot_map::FastMap;
 use crate::vk::ffi::pass::Units;
 
 const SLOT: u32 = 32;
-const WIDEST_TABLE: u32 = 64 << 10;
 const OWN: std::ops::Range<u64> = SPILL..VERTEX + 0x1000;
 pub(super) const SPILL: u64 = 0x1000;
 pub(super) const VERTEX: u64 = 0x2000;
@@ -29,16 +30,65 @@ struct Kept {
     kind: Wants,
 }
 
-struct Table {
+pub(super) struct Table {
     user: u8,
     slots: Box<[u32]>,
     kinds: Box<[Wants]>,
 }
 
+impl Table {
+    pub(super) fn slots(&self) -> &[u32] {
+        &self.slots
+    }
+
+    pub(super) fn written(&self) -> impl Iterator<Item = bool> + '_ {
+        self.kinds.iter().map(|&kind| kind == Wants::Written)
+    }
+}
+
+type Row = [u8; 32];
+
+enum Got {
+    Nothing,
+    Lost,
+    Held(u64, Arc<[Row]>),
+    Asked(u64, usize),
+}
+
+#[derive(Default)]
+struct Asked {
+    at: Vec<u64>,
+    rows: Vec<Row>,
+    lost: Vec<bool>,
+    values: Vec<Option<u32>>,
+}
+
+const SEEN: usize = 256;
+
+pub(super) struct Seen(Box<[u64; SEEN]>);
+
+impl Default for Seen {
+    fn default() -> Self {
+        Self(Box::new([0; SEEN]))
+    }
+}
+
+impl Seen {
+    pub(super) fn clear(&mut self) {
+        self.0.fill(0);
+    }
+
+    fn again(&mut self, table: &Arc<Table>, base: u64, units: Units) -> bool {
+        const MIX: u64 = 0x9e37_79b9_7f4a_7c15;
+        let key = ((Arc::as_ptr(table).addr() as u64 ^ u64::from(units.0) << 48).wrapping_mul(MIX) ^ base).wrapping_mul(MIX) | 1;
+        std::mem::replace(&mut self.0[(key >> 56) as usize % SEEN], key) == key
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Stage {
-    tables: Box<[Table]>,
-    written: Box<[Table]>,
+    tables: Box<[Arc<Table>]>,
+    written: Box<[Arc<Table>]>,
     indexed: Box<[(Load, bool)]>,
     pointers: Box<[(u8, u32, u32)]>,
     far: Box<[Touch]>,
@@ -48,6 +98,8 @@ pub(super) struct Stage {
     unnamed_constants: bool,
     unnamed_reads: bool,
     unnamed_writes: bool,
+    flattens: bool,
+    pub flat_writes: bool,
     pub writes: bool,
     pub words: u64,
     pub code: u32,
@@ -85,7 +137,7 @@ impl Cell {
         }
         if !self.asked.load(Relaxed) && !self.asked.swap(true, Relaxed) {
             let (cell, shaders) = (Arc::clone(self), shaders());
-            super::compiler::scan_tables(move || {
+            super::compiler::scan_reach(move || {
                 let _ = cell.found.set(Arc::new(Reach::of(&shaders)));
             });
         }
@@ -125,20 +177,22 @@ impl Reach {
     }
 }
 
-fn tables(kept: &[(u8, Kept)]) -> Box<[Table]> {
+fn tables(kept: &[(u8, Kept)]) -> Box<[Arc<Table>]> {
     kept.chunk_by(|a, b| a.0 == b.0)
-        .map(|of| Table {
-            user: of[0].0,
-            slots: of.iter().map(|(_, kept)| kept.slot).collect(),
-            kinds: of.iter().map(|(_, kept)| kept.kind).collect(),
+        .map(|of| {
+            Arc::new(Table {
+                user: of[0].0,
+                slots: of.iter().map(|(_, kept)| kept.slot).collect(),
+                kinds: of.iter().map(|(_, kept)| kept.kind).collect(),
+            })
         })
         .collect()
 }
 
 impl Stage {
     pub(super) fn of(code: &[u8], wave64: bool) -> Self {
-        let Touches { found, recipe } = touches(code, wave64);
-        let mut stage = Self { words: recipe.users(), code: code.len() as u32, recipe, ..Self::default() };
+        let Touches { found, recipe, flattens, flat_writes } = touches(code, wave64);
+        let mut stage = Self { words: recipe.users(), code: code.len() as u32, recipe, flattens, flat_writes, ..Self::default() };
         let mut slots: Vec<(u8, Kept)> = Vec::new();
         let mut indexed: Vec<(Load, bool)> = Vec::new();
         let mut pointers = Vec::new();
@@ -214,17 +268,17 @@ impl Stage {
     }
 
     pub(super) fn hides(&self) -> bool {
-        !self.far.is_empty()
+        self.flattens || !self.far.is_empty()
     }
 
-    pub(super) fn gather(&self, given: &Given<'_>, units: Units, mut follow: Option<&mut Followed>, uses: &mut Uses) {
+    pub(super) fn gather(&self, given: &Given<'_>, units: Units, mut follow: Option<&mut Followed>, mut seen: Option<&mut Seen>, uses: &mut Uses) {
         thread_local! {
-            static ROWS: RefCell<(Vec<u8>, Vec<Option<u32>>)> = const { RefCell::new((Vec::new(), Vec::new())) };
+            static ASKED: RefCell<Asked> = RefCell::default();
         }
         let compute = follow.is_some();
         let blind = self.unnamed_reads && !compute;
         let user = |at: u8| at.checked_sub(given.first).filter(|&at| at < given.count).and_then(|at| given.user.get(usize::from(at)).copied());
-        let name = |uses: &mut Uses, at: u64, row: [u8; 32], write: bool| {
+        let name = |uses: &mut Uses, at: u64, row: Row, write: bool| {
             if compute { uses.slot(at, row, units, write) } else { uses.row(row, units, write) }
         };
         let lost = |uses: &mut Uses, what: What, write: bool| {
@@ -243,35 +297,79 @@ impl Stage {
             uses.constants(units);
         }
         let tables = if blind { &self.written } else { &self.tables };
-        ROWS.with_borrow_mut(|(rows, values)| {
-            for table in tables {
-                let (Some(&first), Some(&last)) = (table.slots.first(), table.slots.last()) else { continue };
-                let base = user(table.user).map(|base| u64::from(base & !3));
-                if base == Some(0) {
-                    continue;
-                }
-                let len = last - first + SLOT;
-                rows.resize(rows.len().max(len as usize), 0);
-                let base = base.filter(|base| {
-                    len <= WIDEST_TABLE && crumbs::peek_slots(base + u64::from(first), &table.slots, &mut rows[..len as usize])
-                });
-                for (&slot, &kind) in table.slots.iter().zip(&table.kinds) {
-                    let write = kind == Wants::Written;
-                    let found = base.and_then(|base| {
-                        let row = rows[(slot - first) as usize..][..SLOT as usize].try_into().unwrap();
-                        name(uses, base + u64::from(slot), row, write)
+        ASKED.with_borrow_mut(|asked| {
+            asked.at.clear();
+            let got: smallvec::SmallVec<[Got; 8]> = tables
+                .iter()
+                .map(|table| {
+                    let base = match user(table.user).map(|base| u64::from(base & !3)) {
+                        Some(0) => return Got::Nothing,
+                        Some(base) => base,
+                        None => return Got::Lost,
+                    };
+                    if let Some(rows) = follow.as_deref().and_then(|follow| follow.table(table, base)) {
+                        return Got::Held(base, rows);
+                    }
+                    if seen.as_deref_mut().is_some_and(|seen| seen.again(table, base, units)) {
+                        return Got::Nothing;
+                    }
+                    let from = asked.at.len();
+                    asked.at.extend(table.slots.iter().map(|&slot| base + u64::from(slot)));
+                    Got::Asked(base, from)
+                })
+                .collect();
+            let indexed: smallvec::SmallVec<[(usize, bool); 8]> = self
+                .indexed
+                .iter()
+                .filter(|(_, write)| *write || !blind)
+                .map(|(load, write)| {
+                    let from = load.at(user).map_or(usize::MAX, |at| {
+                        asked.at.push(at & !3);
+                        asked.at.len() - 1
                     });
-                    if found.is_none() {
-                        lost(uses, if kind == Wants::Constants { What::Constants } else { What::Buffer }, write);
+                    (from, *write)
+                })
+                .collect();
+            self.follow(given, &user, follow.as_deref_mut(), asked);
+            for (table, got) in tables.iter().zip(got) {
+                let (base, rows) = match got {
+                    Got::Nothing => continue,
+                    Got::Held(base, rows) => (base, Some(rows)),
+                    Got::Lost => (0, None),
+                    Got::Asked(base, from) => {
+                        let held = from..from + table.slots.len();
+                        let rows = &asked.rows[held.clone()];
+                        if asked.lost[held].contains(&true) {
+                            (base, None)
+                        } else if let Some(follow) = follow.as_deref_mut() {
+                            (base, Some(follow.keep(table, base, rows)))
+                        } else {
+                            for (&row, &kind) in rows.iter().zip(&table.kinds) {
+                                self.tabled(uses, row, kind, units);
+                            }
+                            continue;
+                        }
+                    }
+                };
+                match rows {
+                    Some(words) => {
+                        for (&row, &kind) in words.iter().zip(&table.kinds) {
+                            self.tabled(uses, row, kind, units);
+                        }
+                        if compute {
+                            uses.tables.push(Rows { base, of: Arc::clone(table), words });
+                        }
+                    }
+                    None => {
+                        for &kind in &table.kinds {
+                            lost(uses, if kind == Wants::Constants { What::Constants } else { What::Buffer }, kind == Wants::Written);
+                        }
                     }
                 }
             }
-            for &(load, write) in &self.indexed {
-                if blind && !write {
-                    continue;
-                }
-                let found = load.at(user).map(|at| at & !3).and_then(|at| name(uses, at, row_at(at)?, write));
-                if found.is_none() {
+            for (from, write) in indexed {
+                let row = asked.rows.get(from).filter(|_| !asked.lost[from]).copied();
+                if row.and_then(|row| name(uses, asked.at[from], row, write)).is_none() {
                     uses.unnamed(units, write);
                 }
             }
@@ -289,23 +387,34 @@ impl Stage {
             if self.far.is_empty() {
                 return;
             }
-            self.recipe.run(user, |at| given.own(at).or_else(|| follow.as_deref_mut()?.read(at)), values);
+            self.recipe.run(user, |at| given.own(at).or_else(|| follow.as_deref_mut()?.read(at)), &mut asked.values);
+            asked.at.clear();
+            for touch in &self.far {
+                if let At::Far(at) = &touch.at
+                    && (touch.write || !blind)
+                    && let Some(at) = at.at(&asked.values).filter(|at| !OWN.contains(at))
+                {
+                    asked.at.push(at);
+                }
+            }
+            crumbs::peek_rows(&asked.at, &mut asked.rows, &mut asked.lost);
+            let mut rows = asked.at.iter().zip(&asked.rows).zip(&asked.lost);
             for &Touch { at, what, write } in &self.far {
                 let hidden = blind && !write;
                 let found = match at {
-                    At::Far(at) => match at.at(values) {
+                    At::Far(at) => match at.at(&asked.values) {
                         Some(at) if OWN.contains(&at) => given.own_row(at).and_then(|row| uses.row(row, units, write)),
                         _ if hidden => continue,
-                        Some(at) => row_at(at).and_then(|row| name(uses, at, row, write)),
+                        Some(_) => rows.next().filter(|(_, lost)| !**lost).and_then(|((&at, &row), _)| name(uses, at, row, write)),
                         None => None,
                     },
                     _ if hidden => continue,
                     At::Words(words) => words
                         .iter()
-                        .map(|&at| values.get(usize::from(at)).copied().flatten())
+                        .map(|&at| asked.values.get(usize::from(at)).copied().flatten())
                         .collect::<Option<smallvec::SmallVec<[u32; 4]>>>()
                         .and_then(|words| uses.row(padded(&words), units, write)),
-                    At::Memory { at, bytes } => at.at(values).map(|at| {
+                    At::Memory { at, bytes } => at.at(&asked.values).map(|at| {
                         if !OWN.contains(&at) {
                             uses.add(at, u64::from(bytes), units, false);
                         }
@@ -318,11 +427,43 @@ impl Stage {
             }
         });
     }
-}
 
-fn row_at(at: u64) -> Option<[u8; 32]> {
-    let mut row = [0; 32];
-    crumbs::peek(at, &mut row).then_some(row)
+    fn tabled(&self, uses: &mut Uses, row: Row, kind: Wants, units: Units) {
+        let write = kind == Wants::Written;
+        if uses.row(row, units, write).is_none() {
+            if kind == Wants::Constants { uses.constants(units) } else { uses.unnamed(units, write) }
+        }
+    }
+
+    fn follow(&self, given: &Given<'_>, user: &impl Fn(u8) -> Option<u32>, follow: Option<&mut Followed>, asked: &mut Asked) {
+        let mut clock = sends::Clock::start();
+        let own = asked.at.len();
+        sends::count(Note::TableSlots, own as u64);
+        let Some(follow) = follow.filter(|_| !self.far.is_empty()) else {
+            crumbs::peek_rows(&asked.at, &mut asked.rows, &mut asked.lost);
+            clock.lap(Note::TableNs);
+            return;
+        };
+        follow.asked.clear();
+        self.recipe.run(user, |at| given.own(at).or_else(|| follow.ask(at)), &mut asked.values);
+        asked.at.extend_from_slice(&follow.asked);
+        follow.timed(|| crumbs::peek_rows(&asked.at, &mut asked.rows, &mut asked.lost));
+        follow.learn(&asked.rows[own..], &asked.lost[own..]);
+        clock.lap(Note::TableNs);
+        let (mut rows, mut lost) = (Vec::new(), Vec::new());
+        for _ in 0..DEEPEST {
+            self.recipe.run(user, |at| given.own(at).or_else(|| follow.ask(at)), &mut asked.values);
+            if follow.asked.is_empty() {
+                break;
+            }
+            sends::count(Note::Words, follow.asked.len() as u64);
+            let at = std::mem::take(&mut follow.asked);
+            follow.timed(|| crumbs::peek_rows(&at, &mut rows, &mut lost));
+            follow.asked = at;
+            follow.learn(&rows, &lost);
+        }
+        clock.lap(Note::WordNs);
+    }
 }
 
 fn padded(words: &[u32]) -> [u8; 32] {
@@ -358,27 +499,27 @@ impl Given<'_> {
     }
 }
 
-const FOLLOWED: usize = 64;
-const SLOW_TICKS: u64 = 1200;
+const DEEPEST: usize = 6;
+const SLOW_TICKS: u64 = 16 << 10;
 static ASKED: AtomicU64 = AtomicU64::new(0);
 static TICKS: AtomicU64 = AtomicU64::new(0);
 static STOPPED: AtomicBool = AtomicBool::new(false);
 
+#[derive(Default)]
 pub(super) struct Followed {
-    kept: Box<[(u64, u32); FOLLOWED]>,
+    tables: FastMap<(usize, u64), (Arc<Table>, Arc<[Row]>)>,
+    lines: FastMap<u64, Option<Row>>,
+    words: FastMap<u64, u32>,
+    asked: Vec<u64>,
     told: Told,
     ticket: u32,
 }
 
-impl Default for Followed {
-    fn default() -> Self {
-        Self { kept: Box::new([(0, 0); FOLLOWED]), told: Told::default(), ticket: 0 }
-    }
-}
-
 impl Followed {
     pub(super) fn take(&mut self) -> Told {
-        self.kept.fill((0, 0));
+        self.tables.clear();
+        self.lines.clear();
+        self.words.clear();
         self.ticket = 0;
         std::mem::take(&mut self.told)
     }
@@ -388,20 +529,55 @@ impl Followed {
         self.ticket
     }
 
-    fn read(&mut self, at: u64) -> Option<u32> {
-        let kept = &mut self.kept[(at >> 2).wrapping_mul(0x9e37_79b9_7f4a_7c15).wrapping_shr(58) as usize % FOLLOWED];
-        if kept.0 == at {
-            self.told.by.push((kept.1, self.ticket));
-            return Some(self.told.words[kept.1 as usize].1);
+    pub(super) fn retell(&mut self, from: u32, to: u32) {
+        self.told.by.iter_mut().rev().take_while(|(_, ticket)| *ticket == from).for_each(|(_, ticket)| *ticket = to);
+    }
+
+    fn table(&self, table: &Arc<Table>, base: u64) -> Option<Arc<[Row]>> {
+        self.tables.get(&(Arc::as_ptr(table).addr(), base)).map(|(_, rows)| Arc::clone(rows))
+    }
+
+    fn keep(&mut self, table: &Arc<Table>, base: u64, rows: &[Row]) -> Arc<[Row]> {
+        let rows: Arc<[Row]> = rows.into();
+        self.tables.insert((Arc::as_ptr(table).addr(), base), (Arc::clone(table), Arc::clone(&rows)));
+        rows
+    }
+
+    fn word(&self, at: u64) -> Option<Option<u32>> {
+        let line = self.lines.get(&(at >> 5))?;
+        let from = (at & 31) as usize;
+        Some(line.and_then(|line| Some(u32::from_le_bytes(line.get(from..from + 4)?.try_into().ok()?))))
+    }
+
+    fn ask(&mut self, at: u64) -> Option<u32> {
+        if let Some(word) = self.word(at) {
+            return word.filter(|_| !made_lately(at));
         }
-        if STOPPED.load(Relaxed) || made_lately(at) {
-            return None;
+        if !STOPPED.load(Relaxed) && !made_lately(at) {
+            for line in [at & !63, at & !63 | 32] {
+                if !self.asked.contains(&line) {
+                    self.asked.push(line);
+                }
+            }
+        }
+        None
+    }
+
+    fn learn(&mut self, rows: &[Row], lost: &[bool]) {
+        for ((&at, &row), &lost) in self.asked.iter().zip(rows).zip(lost) {
+            self.lines.insert(at >> 5, (!lost).then_some(row));
+        }
+        self.asked.clear();
+    }
+
+    fn timed(&self, read: impl FnOnce()) {
+        if self.asked.is_empty() {
+            return read();
         }
         let began = unsafe { std::arch::x86_64::_rdtsc() };
-        let mut word = [0; 4];
-        let read = crumbs::peek(at, &mut word);
-        let took = unsafe { std::arch::x86_64::_rdtsc() }.wrapping_sub(began);
-        let (asked, ticks) = (ASKED.fetch_add(1, Relaxed) + 1, TICKS.fetch_add(took.min(1 << 16), Relaxed) + took.min(1 << 16));
+        read();
+        let took = unsafe { std::arch::x86_64::_rdtsc() }.wrapping_sub(began).min(1 << 20);
+        let (asked, ticks) = (ASKED.fetch_add(1, Relaxed) + 1, TICKS.fetch_add(took, Relaxed) + took);
         if asked == 4096 {
             if ticks / asked > SLOW_TICKS && !STOPPED.swap(true, Relaxed) {
                 tracing::info!(ticks = ticks / asked, "the title's constants are slow to read from here: what they name is left to its barriers");
@@ -409,13 +585,18 @@ impl Followed {
             ASKED.store(0, Relaxed);
             TICKS.store(0, Relaxed);
         }
-        if !read {
-            return None;
+    }
+
+    fn read(&mut self, at: u64) -> Option<u32> {
+        if let Some(&word) = self.words.get(&at) {
+            self.told.by.push((word, self.ticket));
+            return Some(self.told.words[word as usize].1);
         }
-        let value = u32::from_le_bytes(word);
-        *kept = (at, self.told.words.len() as u32);
+        let value = self.word(at)?.filter(|_| !made_lately(at))?;
+        let word = self.told.words.len() as u32;
+        self.words.insert(at, word);
         self.told.words.push((at, value));
-        self.told.by.push((kept.1, self.ticket));
+        self.told.by.push((word, self.ticket));
         Some(value)
     }
 }

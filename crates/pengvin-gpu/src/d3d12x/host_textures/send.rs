@@ -38,6 +38,8 @@ pub struct Show {
     pub handle: u64,
     pub first: u32,
     pub texture: Arc<HostTexture>,
+    /// When the show was recorded (instrumentation).
+    pub recorded: std::time::Instant,
 }
 
 #[must_use = "the shows are made with Shows::made once their submission is sent or retired"]
@@ -162,6 +164,12 @@ impl Recorded<'_> {
     }
 
     pub fn submitted(mut self) -> (Sent, Shows) {
+        for s in &self.shows {
+            self.model.stage_fold(
+                crate::d3d12x::streamed_textures::STAGE_REC_SUB,
+                s.recorded.elapsed().as_nanos() as u64,
+            );
+        }
         let shows = std::mem::take(&mut self.shows);
         let made = std::mem::take(&mut self.made);
         let owner = self.owner.clone();
@@ -402,6 +410,7 @@ impl HostTextures {
                         handle,
                         first,
                         texture,
+                        queued,
                     } = &ops[i]
                     {
                         if texture.left_out() {
@@ -415,11 +424,16 @@ impl HostTextures {
                             );
                             continue;
                         }
+                        model.stage_fold(
+                            crate::d3d12x::streamed_textures::STAGE_OPQ_REC,
+                            queued.elapsed().as_nanos() as u64,
+                        );
                         shows.push(Show {
                             order: self.next_show.fetch_add(1, Relaxed) + 1,
                             handle: *handle,
                             first: *first,
                             texture: texture.clone(),
+                            recorded: std::time::Instant::now(),
                         });
                     }
                 }
@@ -594,6 +608,7 @@ mod tests {
             handle,
             first: 0,
             texture: texture.clone(),
+            queued: std::time::Instant::now(),
         }
     }
 

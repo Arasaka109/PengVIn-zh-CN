@@ -12,10 +12,12 @@ struct Queues {
     urgent: VecDeque<Job>,
     ahead: VecDeque<Job>,
     making_ahead: usize,
+    reaches: VecDeque<Job>,
     first: VecDeque<Job>,
     later: VecDeque<Job>,
     scans: VecDeque<Job>,
     scanning: usize,
+    soon: VecDeque<Job>,
     following: VecDeque<Job>,
     specializations: VecDeque<Job>,
     specializing: usize,
@@ -29,9 +31,11 @@ impl Queues {
         self.running == 0
             && self.urgent.is_empty()
             && self.ahead.is_empty()
+            && self.reaches.is_empty()
             && self.first.is_empty()
             && self.later.is_empty()
             && self.scans.is_empty()
+            && self.soon.is_empty()
             && self.following.is_empty()
             && self.specializations.is_empty()
     }
@@ -44,13 +48,18 @@ impl Queues {
             self.making_ahead += 1;
             return Some((job, Lane::Ahead));
         }
+        if let Some(job) = self.reaches.pop_front() {
+            return Some((job, Lane::Reach));
+        }
         if place == Place::Urgent {
             return None;
         }
         if let Some(job) = self.first.pop_front() {
             return Some((job, Lane::First));
         }
-        if self.specializing < self.specialization_limit && let Some(job) = self.following.pop_front() {
+        if self.specializing < self.specialization_limit
+            && let Some(job) = self.soon.pop_front().or_else(|| self.following.pop_front())
+        {
             self.specializing += 1;
             return Some((job, Lane::Follow));
         }
@@ -181,7 +190,7 @@ static TALLY: Tally = Tally::new();
 pub fn building() -> (usize, u64) {
     let left = POOL.get().map_or(0, |pool| {
         let q = lock(pool);
-        q.running + q.urgent.len() + q.first.len() + q.later.len() + q.scans.len() + q.following.len() + q.specializations.len()
+        q.running + q.urgent.len() + q.first.len() + q.later.len() + q.scans.len() + q.soon.len() + q.following.len() + q.specializations.len()
     });
     (left, TALLY.built_total.load(Ordering::Relaxed))
 }
@@ -233,7 +242,7 @@ fn window_from(tally: &Tally, window_ms: u64) -> Counts {
     w.window_ms = window_ms;
     if let Some(p) = POOL.get() {
         let q = lock(p);
-        w.queued = [q.urgent.len(), q.first.len(), q.ahead.len() + q.later.len() + q.scans.len() + q.following.len() + q.specializations.len()];
+        w.queued = [q.urgent.len(), q.first.len(), q.ahead.len() + q.later.len() + q.scans.len() + q.soon.len() + q.following.len() + q.specializations.len()];
     }
     w
 }
@@ -1074,6 +1083,7 @@ fn trim_glibc_heaps(force: bool) {
             unsafe {
                 let _ = libc::malloc_trim(0);
             }
+            pengvin_linux::region::trim();
         },
     );
 }
@@ -1334,6 +1344,10 @@ pub(super) fn specialize(job: impl FnOnce() + Send + 'static) {
     push(Box::new(job), Lane::Specialize);
 }
 
+pub(super) fn specialize_soon(job: impl FnOnce() + Send + 'static) {
+    push(Box::new(job), Lane::Soon);
+}
+
 pub(super) fn follow(job: impl FnOnce() + Send + 'static) {
     push(Box::new(job), Lane::Follow);
 }
@@ -1374,6 +1388,10 @@ pub(super) fn scan_tables(job: impl FnOnce() + Send + 'static) {
     }
 }
 
+pub(super) fn scan_reach(job: impl FnOnce() + Send + 'static) {
+    push(Box::new(job), Lane::Reach);
+}
+
 pub(crate) fn submit_urgent(job: impl FnOnce() + Send + 'static) {
     push(Box::new(job), Lane::Urgent);
 }
@@ -1385,10 +1403,12 @@ pub(super) fn submit_ahead(job: impl FnOnce() + Send + 'static) {
 enum Lane {
     Urgent,
     Ahead,
+    Reach,
     First,
     Later,
     Scan,
     Follow,
+    Soon,
     Specialize,
 }
 
@@ -1422,18 +1442,22 @@ fn push(job: Job, lane: Lane) {
                     return;
                 }
             }
+            Lane::Reach => {
+                q.reaches.push_back(job);
+                p.asked.notify_one();
+            }
             Lane::First => q.first.push_back(job),
             Lane::Later => q.later.push_back(job),
-            Lane::Specialize | Lane::Follow => {
+            Lane::Specialize | Lane::Soon | Lane::Follow => {
                 if q.specialization_limit == 0 {
                     q.specialization_limit = workers().saturating_sub(1).clamp(1, 2);
                 }
-                if matches!(lane, Lane::Follow) {
-                    q.following.push_back(job);
-                } else {
-                    q.specializations.push_back(job);
+                match lane {
+                    Lane::Follow => q.following.push_back(job),
+                    Lane::Soon => q.soon.push_back(job),
+                    _ => q.specializations.push_back(job),
                 }
-                if q.specializing + q.following.len() + q.specializations.len() > q.specialization_limit {
+                if q.specializing + q.soon.len() + q.following.len() + q.specializations.len() > q.specialization_limit {
                     return;
                 }
             }

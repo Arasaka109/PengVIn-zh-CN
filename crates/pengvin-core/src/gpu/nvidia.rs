@@ -69,6 +69,9 @@ pub fn plan() -> Option<&'static Plan> {
 }
 
 fn scaled(value: u64, mult: u64, div: u64) -> u64 {
+    if let Some(value) = value.checked_mul(mult) {
+        return value.div_ceil(div.max(1));
+    }
     let value = u128::from(value) * u128::from(mult);
     value.div_ceil(u128::from(div.max(1))).min(u128::from(u64::MAX)) as u64
 }

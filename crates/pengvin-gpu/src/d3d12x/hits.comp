@@ -16,7 +16,7 @@ layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Wor
 struct Row {
     uint user[32];
     uint variant;
-    uint spare;
+    uint together;
     uvec2 arguments;
     uint constants;
     uint materials;
@@ -32,7 +32,7 @@ layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Ro
 };
 
 layout(buffer_reference, std430, buffer_reference_align = 16) buffer Starts {
-    uvec3 groups;
+    uvec3 spare;
     uint total;
     uint at[];
 };
@@ -112,7 +112,6 @@ void main() {
             sum += n;
         }
         total = min(sum, HIT_MOST_BINS);
-        pc.starts.groups = uvec3((total + GROUP - 1u) / GROUP, 1u, 1u);
         pc.starts.total = total;
         pc.starts.at[pc.row_count] = total;
     }
@@ -167,6 +166,7 @@ void main() {
     uint own = lane();
     uint bin = gl_WorkGroupID.x * GROUP + own;
     uint total = pc.starts.total;
+    if (gl_WorkGroupID.x * GROUP >= total) return;
     uint count = 0u;
     uint row = 0u;
     uint line = 0u;
@@ -182,7 +182,8 @@ void main() {
             }
         }
         line = bin - pc.starts.at[row];
-        count = rays(row, line);
+        uint rest = pc.rows.at[row].together - 1u;
+        count = (rays(row, line) + rest) & ~rest;
     }
     uint before = subgroupExclusiveAdd(count);
     if (gl_SubgroupInvocationID == 31u) warps[gl_SubgroupID] = before + count;
@@ -212,6 +213,7 @@ void main() {
     uint own = lane();
     uint total = pc.starts.total;
     uint groups = (total + GROUP - 1u) / GROUP;
+    if (gl_WorkGroupID.x >= max(groups, 1u)) return;
     uint n = own < groups ? pc.sums.at[own] : 0u;
     uint before = subgroupExclusiveAdd(n);
     if (gl_SubgroupInvocationID == 31u) warps[gl_SubgroupID] = before + n;

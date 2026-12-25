@@ -203,8 +203,8 @@ struct Context {
                 for (auto type : {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE}) prepare.bindings.push_back({type});
         }
         if (diffuse) {
-            prepare.init(diffuse_spv, sizeof(diffuse_spv), 0, sizeof(Geometry));
-            compose.init(relight_spv, sizeof(relight_spv), 0, sizeof(Geometry));
+            prepare.init(diffuse_spv, sizeof(diffuse_spv), 32, sizeof(Geometry));
+            compose.init(relight_spv, sizeof(relight_spv), 32, sizeof(Geometry));
         } else if (shadows) {
             prepare.init(shadow_spv, sizeof(shadow_spv), 0, sizeof(Geometry));
             compose.init(visibility_spv, sizeof(visibility_spv), 0);

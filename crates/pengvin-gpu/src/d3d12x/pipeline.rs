@@ -584,6 +584,8 @@ struct ComputeTemplate {
     counted: ObjectCell,
     trace: Arc<TraceCell>,
     joined: Arc<joined::JoinedCell>,
+    measuring: Arc<joined::JoinedCell>,
+    resolves: OnceLock<bool>,
 }
 
 impl ComputeTemplate {
@@ -596,6 +598,8 @@ impl ComputeTemplate {
             counted: ObjectCell::empty(),
             trace: Arc::default(),
             joined: Arc::default(),
+            measuring: Arc::default(),
+            resolves: OnceLock::new(),
         }
     }
 
@@ -750,7 +754,8 @@ impl ObjectCell {
 const DEPTH_WRITES: u8 = 1 << 0;
 const STENCIL_WRITES: u8 = 1 << 1;
 const DEPTH_OR_STENCIL_TESTS: u8 = 1 << 2;
-const DEPTH_FLAGS_ALL: u8 = DEPTH_WRITES | STENCIL_WRITES | DEPTH_OR_STENCIL_TESTS;
+const STENCIL_TESTS: u8 = 1 << 3;
+const DEPTH_FLAGS_ALL: u8 = DEPTH_WRITES | STENCIL_WRITES | DEPTH_OR_STENCIL_TESTS | STENCIL_TESTS;
 
 static PIPELINE_RELEASES: AtomicU64 = AtomicU64::new(0);
 
@@ -811,6 +816,14 @@ impl PipelineState {
         }
     }
 
+    pub(crate) fn resolves_hits(&self) -> bool {
+        self.wave32
+            && self.dispatch.is_some_and(|args| args.threads == [32, 1, 1])
+            && self.compute_template().is_some_and(|c| {
+                *c.resolves.get_or_init(|| pengvin_shader::spirv::resolves_hits(&c.program.code.bytes()))
+            })
+    }
+
     pub(crate) fn compute_program_id(&self) -> Option<u32> {
         self.compute_template().map(|c| c.program.code.program_id())
     }
@@ -863,6 +876,10 @@ impl PipelineState {
 
     pub(super) fn tests_equal_depth_only(&self) -> bool {
         !self.mesh && self.graphics_template().is_some_and(|g| g.state.read_only_equal())
+    }
+
+    pub(super) fn leaves_stencil(&self) -> bool {
+        !self.mesh && self.depth_flags & STENCIL_TESTS == 0
     }
 
     #[inline]
@@ -1332,7 +1349,8 @@ impl PipelineState {
             && (template.state.depth[17] != 0 || template.state.stencil_back_masks.is_some_and(|m| m[1] != 0));
         let depth_flags = (u8::from(writes_depth) * DEPTH_WRITES)
             | (u8::from(writes_stencil) * STENCIL_WRITES)
-            | (u8::from(depth_test || stencil_test) * DEPTH_OR_STENCIL_TESTS);
+            | (u8::from(depth_test || stencil_test) * DEPTH_OR_STENCIL_TESTS)
+            | (u8::from(stencil_test) * STENCIL_TESTS);
         let mesh_batch_depth =
             matches!(&*template.programs, [(HwStage::Ms, _, opts)] if opts.mesh_rows) && writes_depth;
         let mesh_batch_depth_stencil = mesh_batch_depth && (!writes_stencil || template.state.replaces_stencil_on_depth_pass());
@@ -2395,39 +2413,12 @@ impl objects::Maker for ComputeMaker<'_> {
     }
 }
 
-fn dispatch_grid(recipe: &Recipe<'_>) -> bool {
-    let o = &recipe.options;
-    let program = match &recipe.program {
-        Program::Title => o.target.compute_ssa || !pengvin_shader::spirv::resolves_hits(&recipe.code),
-        Program::Native(_) | Program::Corrected(_) => false,
-    };
-    let joins = (o.target.compute_ssa || o.target.nvidia_shapes) && super::frame::FRAME_COMPILER.on();
-    if !joins || !program || o.user_sgpr_base != 0
-        || o.variants.is_some() || o.probe.is_some() || o.harness.is_some() || o.scratch_bytes != 0
-        || o.card_check.is_some() || o.card_range.is_some() || o.rq_part_off.is_some()
-    {
-        return false;
-    }
-    let user = o.user_sgpr_count;
-    let registers = o.compute_rsrc2 & 0x3ff;
-    let x = 0x80 | u32::from(user) << 1;
-    match (o.wave64, user, o.workgroup_size) {
-        (false, 7 | 8 | 10 | 11, [32, 1, 1]) | (true, 6 | 8..=11, [64, 1, 1]) | (true, 10, [128, 1, 1]) => registers == x,
-        (true, 7, [64, 1, 1]) | (true, 5, [_, _, 1]) => registers == x || registers == (x | 0x100),
-        _ => false,
-    }
-}
-
 impl<'a> Recipe<'a> {
     fn compute<C>(cs: &'a NativeProgram<C>, counted: bool) -> Self
     where
         &'a C: Into<Cow<'a, [u8]>>,
     {
-        let mut recipe = Self::resolve(cs.patched(), cs.stage, compute_options(cs, counted));
-        if dispatch_grid(&recipe) {
-            recipe.options.dispatch_grid = true;
-        }
-        recipe
+        Self::resolve(cs.patched(), cs.stage, compute_options(cs, counted))
     }
 
     fn key(&self) -> [u8; 32] {
@@ -2440,7 +2431,6 @@ impl<'a> Recipe<'a> {
             .ok()?;
         let mut bound = self.rooted(bound);
         bound.native_compute = matches!(self.program, Program::Native(_));
-        bound.dispatch_grid = self.options.dispatch_grid;
         Some(bound.of_programs(programs))
     }
 
@@ -2650,9 +2640,8 @@ fn use_compute(cs: &CompactCompute, counted: bool) -> Option<Bound> {
     if recipe.options.target.nvidia_shapes || recipe.material(vk) {
         let input = recipe.input(vk);
         if recipe.options.target.nvidia_shapes
-            && let Some(mut bound) = use_merged(vk, &input, programs[0], counted)
+            && let Some(bound) = use_merged(vk, &input, programs[0], counted)
         {
-            bound.dispatch_grid = recipe.options.dispatch_grid && bound.variant().is_none();
             return Some(recipe.rooted(bound).of_programs(programs));
         }
         if let Some(direct) = input.direct()
@@ -3195,6 +3184,9 @@ impl<'a> Linked<'a> {
 
     fn stream(&mut self) {
         self.recipe.options.target.mesh_via_compute = true;
+        if self.recipe.stage == HwStage::Ms {
+            self.recipe.select();
+        }
         self.key = self.recipe.translation();
     }
 
@@ -3239,6 +3231,10 @@ impl<'a> Linked<'a> {
             (self.recipe.program, self.key) = (native, key);
         }
         recodes
+    }
+
+    fn translates(&self) -> bool {
+        !matches!(self.recipe.program, Program::Native(_)) && cached(&self.recipe, self.key).words.is_ok()
     }
 
     fn recodes(&self) -> bool {
@@ -3479,8 +3475,55 @@ impl<'a> Staging<'a> {
         let mut made = Self { mip_bias, programs, state, targets: *targets, staged, fills_rect: corners.is_some() };
         if made.by_compute(false) {
             made.staged.iter_mut().for_each(Linked::stream);
+            made.split_leaves();
         }
         made
+    }
+
+    fn split_leaves(&mut self) {
+        const KILL_ENABLE: u32 = 1 << 6;
+        const EVERY_CHANNEL: u32 = u32::MAX;
+        let targets = &self.targets;
+        if !backend::LEAVES_FIRST.on()
+            || targets.count == 0 || targets.depth == 0 || targets.samples != 1
+            || targets.masked || targets.rect || targets.mesh_statistics
+            || self.state.alpha_to_coverage()
+            || depth::colors_the_nearest(self.state, self.programs, targets).is_none()
+        {
+            return;
+        }
+        let Some(pixel) = self.staged.iter().find(|s| s.recipe.stage == HwStage::Ps).map(|s| &s.recipe) else { return };
+        let opts = &pixel.options;
+        if !opts.target.lane_ir || opts.ps_z_format != 0 || opts.ps_dual_source || opts.ps_per_sample
+            || opts.db_shader_control & (KILL_ENABLE | DEPTH_BEFORE_SHADER) != KILL_ENABLE
+            || pengvin_shader::spirv::stores(&pixel.code)
+        {
+            return;
+        }
+        let another = |change: &dyn Fn(&mut pengvin_shader::ShaderOptions)| {
+            let mut recipe = Recipe {
+                code: pixel.code.clone(),
+                options: pixel.options.clone(),
+                program: Program::Title,
+                stage: pixel.stage,
+                id: pixel.id,
+                full_groups: pixel.full_groups,
+                resolves: pixel.resolves,
+                mip_bias: pixel.mip_bias,
+            };
+            change(&mut recipe.options);
+            recipe
+        };
+        let mut lay = another(&|opts| (opts.ps_unused_channels, opts.ps_normalized) = (EVERY_CHANNEL, 0));
+        lay.select();
+        let mut shade = another(&|opts| opts.db_shader_control |= DEPTH_BEFORE_SHADER);
+        shade.select();
+        self.staged.extend([Linked::new(lay), Linked::new(shade)]);
+    }
+
+    fn leaves(&self) -> Option<[usize; 2]> {
+        let own = self.programs.len();
+        (self.staged.len() == own + 2).then_some([own, own + 1])
     }
 
     fn by_compute(&self, refused: bool) -> bool {
@@ -3489,7 +3532,9 @@ impl<'a> Staging<'a> {
         self.staged.iter().find(|s| s.recipe.stage == HwStage::Ms).is_some_and(|mesh| {
             let options = &mesh.recipe.options;
             let target = &options.target;
-            let long = mesh.recipe.code.len() >= LONG_MESH && backend::LONG_MESHES.on();
+            let long = mesh.recipe.code.len() >= LONG_MESH
+                && backend::LONG_MESHES.on()
+                && !matches!(mesh.recipe.program, Program::Native(_));
             target.nvk_ir && !target.mesh_via_compute && options.payload_bytes == 0 && (refused || target.whole_waves.geometry || long)
         })
     }
@@ -3720,18 +3765,31 @@ impl<'a> Staging<'a> {
             Ok::<_, Refusal>((stages, roots))
         });
         let (mut stages, roots) = made.ok()?.ok()?;
+        let leaves = self.leaves().map(|[lay, shade]| {
+            let shade = stages.remove(shade);
+            (stages.remove(lay), shade)
+        });
         let stream = if let Some(at) = stages.iter().position(|s| s.object.stage() == VK_SHADER_STAGE_COMPUTE_BIT) {
             let mesh = &staged.iter().find(|s| s.recipe.stage == HwStage::Ms)?.recipe;
-            let layout = pengvin_shader::spirv::MeshStream::new(&mesh.code, &mesh.options).ok()?;
-            Some((at, layout))
+            Some((at, mesh.stream().ok()?))
         } else {
             None
         };
         let ids: Vec<String> = programs.iter().map(|(_, code, _)| format!("{:08x}", code.program_id())).collect();
         used_in_title(&stages, &ids.join("/"), "graphics", || key);
         let stream = stream.map(|(at, layout)| (layout, stages.remove(at).object));
+        let program_ids = std::array::from_fn(|k| programs.get(k).map_or(0, |(_, code, _)| code.program_id()));
+        let leaves = leaves.and_then(|(lay, shade)| {
+            let vertex = stages.iter().find(|s| s.object.stage() == VK_SHADER_STAGE_VERTEX_BIT)?;
+            let with = |pixel: MadeStage| {
+                let objects = vec![Arc::clone(&vertex.object), pixel.object];
+                Some(Bound::graphics(vk.stage_set(), objects).ok()?.of_programs(program_ids))
+            };
+            let greater = depth::colors_the_nearest(self.state, programs, &self.targets)?;
+            Some(objects::Leaves { lay: with(lay)?, shade: with(shade)?, greater })
+        });
         Bound::graphics(vk.stage_set(), stages.into_iter().map(|stage| stage.object).collect())
-            .map(|bound| bound.with_stream(stream).with_roots(roots))
+            .map(|bound| bound.with_stream(stream).with_roots(roots).with_leaves(leaves))
             .inspect_err(|why| {
                 static REFUSED: std::sync::Once = std::sync::Once::new();
                 REFUSED.call_once(|| tracing::error!(%why, programs = ids.join("/"), "a program's stage objects cannot be bound on this device: its draws are skipped (this logs once)"));
@@ -3739,8 +3797,7 @@ impl<'a> Staging<'a> {
             .ok()
             .map(|mut bound| {
                 bound.timed_pixel = self.timed_pixel();
-                let ids = std::array::from_fn(|k| programs.get(k).map_or(0, |(_, code, _)| code.program_id()));
-                bound.of_programs(ids)
+                bound.of_programs(program_ids)
             })
     }
 
@@ -3974,7 +4031,10 @@ struct Planned {
 impl Planned {
     fn program(&self, programs: &[(HwStage, CodeBlob, StageInputs)]) -> u32 {
         match self.source {
-            Source::Title(at) | Source::MeshVertex(at) | Source::Rect { vertex: Some(at), .. } => programs[at].1.program_id(),
+            Source::Title(at) | Source::MeshVertex(at) | Source::Rect { vertex: Some(at), .. } => {
+                let pixel = || programs.iter().find(|(stage, ..)| *stage == HwStage::Ps);
+                programs.get(at).or_else(pixel).map_or(0, |(_, code, _)| code.program_id())
+            }
             Source::Rect { vertex: None, .. } => 0,
         }
     }
@@ -4018,8 +4078,7 @@ fn planned_spirv_with(
         Source::MeshVertex(at) => {
             let recording = pengvin_shader::dependencies::Recording::start();
             let mesh = &staged[at].recipe;
-            let stream = pengvin_shader::spirv::MeshStream::new(&mesh.code, &mesh.options)
-                .map_err(|e| refused(at, &e.to_string()))?;
+            let stream = mesh.stream().map_err(|e| refused(at, &e.to_string()))?;
             Ok(objects::Spirv::recorded(stream.vertex(&mesh.options), &recording.finish(), &[]))
         }
         Source::Rect { vertex, pixel } => {
@@ -4607,14 +4666,27 @@ pub(crate) fn replay_recorded(kind: u8, payload: &[u8]) -> Result<PipelineState,
 /// way [`create_stream`] makes it.
 pub(crate) fn from_containers(entry: &PipelineState, containers: [Option<&[u8]>; 6], layout: &[InputElement]) -> Result<PipelineState, String> {
     let t = entry.graphics_template().ok_or("an entry without graphics state")?;
-    graphics_from_containers(containers, layout, (*t.state).clone(), false)
+    graphics_from_files(containers, layout, (*t.state).clone())
+}
+
+/// NVK has no code for a vertex shader whose out-of-line fetch `layout` does not link, so the
+/// precompile makes the other stages without it.
+fn graphics_from_files(containers: [Option<&[u8]>; 6], layout: &[InputElement], state: FixedState) -> Result<PipelineState, String> {
+    let mut stages = container_stages(containers, layout, false)?;
+    if backend::shader_target().nvk_ir {
+        stages.retain(|(stage, code, _)| *stage != HwStage::Vs || !calls_its_fetch(code));
+    }
+    build_graphics_pso(stages, state, false)
 }
 
 /// The vertex program of a shader file, where it calls its attribute fetch out of line.
 fn swappc_vertex(file: &[u8]) -> Option<NativeProgram> {
     let vs = pick(&container_programs(file).ok()?, &[HwStage::Vs])?;
-    let insts = pengvin_shader::gfx10::decode(&vs.patched()).ok()?;
-    (insts.iter().filter(|i| i.name() == Some("s_swappc_b64")).count() == 1).then_some(vs)
+    calls_its_fetch(&vs.patched()).then_some(vs)
+}
+
+fn calls_its_fetch(code: &[u8]) -> bool {
+    pengvin_shader::gfx10::decode(code).is_ok_and(|insts| insts.iter().filter(|i| i.name() == Some("s_swappc_b64")).count() == 1)
 }
 
 /// Whether `file` is a vertex shader that calls its fetch out of line, so that its input layout is
@@ -4686,7 +4758,7 @@ pub(crate) fn from_files_alone(containers: [Option<&[u8]>; 6], rtv: [u32; 8], la
         rtv_formats: rtv,
         ..FixedState::default()
     };
-    graphics_from_containers(containers, layout, s, false)
+    graphics_from_files(containers, layout, s)
 }
 
 /// D31: `pso` drawn into its first colour target alone with dual-source blending (the pixel
@@ -6060,8 +6132,7 @@ fn compile_dump_graphics(
         let opts = &recipe.options;
         let (words, info) = translate_dump_stage(&recipe, validate)?;
         if stage == HwStage::Ms && opts.target.mesh_via_compute {
-            let layout = pengvin_shader::spirv::MeshStream::new(&recipe.code, opts).map_err(|e| e.to_string())?;
-            let vertex = layout.vertex(opts);
+            let vertex = recipe.stream().map_err(|e| e.to_string())?.vertex(opts);
             infos.push(DumpStage { stage: HwStage::Cs, ..info });
             vk_stages.push((VK_SHADER_STAGE_COMPUTE_BIT, opts.wave64, words));
             infos.push(DumpStage {

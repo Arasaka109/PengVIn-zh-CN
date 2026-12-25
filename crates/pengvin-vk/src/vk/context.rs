@@ -447,6 +447,8 @@ pub struct VkContext {
     pub filter_minmax_image_component_mapping: bool,
 
     queues: Vec<(VkQueue, VkQueueHandle)>,
+    /// The graphics queue's, from the first time submissions may be cut ([`super::cuts`]).
+    backlog: std::sync::OnceLock<Option<std::sync::Mutex<super::cuts::Backlog>>>,
     graphics_queue: VkQueueHandle,
     compute_queue: VkQueueHandle,
     transfer_queue: VkQueueHandle,
@@ -1213,6 +1215,9 @@ impl VkContext {
             sType: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_TIMING_FEATURES_EXT,
             ..Default::default()
         }, present_timing_exts);
+        let zero_memory_ext = avail_dev_exts.contains_key("VK_EXT_zero_initialize_device_memory");
+        query!(q_zero_memory, VkExtensionFeatures::new(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ZERO_INITIALIZE_DEVICE_MEMORY_FEATURES_EXT),
+            zero_memory_ext);
         let anti_lag_exts = avail_dev_exts.contains_key("VK_AMD_anti_lag");
         query!(q_anti_lag, VkExtensionFeatures::new(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ANTI_LAG_FEATURES_AMD),
             anti_lag_exts);
@@ -1510,6 +1515,11 @@ impl VkContext {
             enabled_dev_exts.push(c"VK_EXT_memory_priority".as_ptr());
             exts.memory_priority = true;
             chain_en!(q_mem_priority);
+        }
+        if zero_memory_ext && q_zero_memory.enabled != 0 {
+            enabled_dev_exts.push(c"VK_EXT_zero_initialize_device_memory".as_ptr());
+            pengvin_win32::vk_thunk::ZEROES_MEMORY.store(true, std::sync::atomic::Ordering::Relaxed);
+            chain_en!(q_zero_memory);
         }
         if avail_dev_exts.contains_key("VK_KHR_maintenance8") && q_maint8.enabled != 0 {
             enabled_dev_exts.push(c"VK_KHR_maintenance8".as_ptr());
@@ -2236,6 +2246,7 @@ impl VkContext {
             sparse_queue,
             title_provider,
             arena_facts,
+            backlog: std::sync::OnceLock::new(),
             queues: queue_handles.into_iter().map(|(_, handle)| {
                 let raw = *handle.lock();
                 (raw, handle)
@@ -2422,6 +2433,16 @@ impl VkContext {
 
     pub(super) fn queue_by_handle(&self, raw: VkQueue) -> Option<&VkQueueHandle> {
         self.queues.iter().find(|(q, _)| *q == raw).map(|(_, queue)| queue)
+    }
+
+    pub(super) fn backlog(&self) -> Option<&std::sync::Mutex<super::cuts::Backlog>> {
+        self.backlog.get_or_init(|| super::cuts::Backlog::new(self)).as_ref()
+    }
+
+    /// The backlog, once submissions may be cut.
+    pub(super) fn with_backlog<R: Default>(&self, f: impl FnOnce(&mut super::cuts::Backlog) -> R) -> R {
+        let backlog = self.backlog.get().and_then(Option::as_ref);
+        backlog.map_or_else(R::default, |b| f(&mut b.lock().unwrap_or_else(|e| e.into_inner())))
     }
 
     pub(super) fn wait_device(&self) -> VkResult {
@@ -3076,6 +3097,9 @@ impl Drop for VkContext {
         let _ = unsafe { (self.dev.device_wait_idle)(self.device) };
         super::warps::end(self);
         drop(self.ngx.take());
+        if let Some(Some(backlog)) = self.backlog.take() {
+            self.destroy_semaphore(backlog.into_inner().unwrap_or_else(|e| e.into_inner()).semaphore());
+        }
         self.descriptors.destroy_all();
         if let Ok(Provider::Arena(memory)) = &self.title_provider {
             unsafe { memory.destroy() };
@@ -3600,6 +3624,14 @@ fn connect_address_watch() {
     }
 }
 
+type Faults = (Vec<(u32, u64)>, Vec<(u64, u64)>);
+
+static TOLD_FAULTS: std::sync::Mutex<Faults> = std::sync::Mutex::new((Vec::new(), Vec::new()));
+
+pub fn told_faults() -> Faults {
+    std::mem::take(&mut *TOLD_FAULTS.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
 pub fn on_lost(then: fn()) {
     let _ = ON_LOST.set(then);
 }
@@ -3686,6 +3718,12 @@ pub fn report_device_fault(
         instructions.truncate(gpu::INSTRUCTIONS);
         let lowest = instructions.first().copied().unwrap_or_default();
         facts.instruction_offsets = instructions.into_iter().map(|at| at - lowest).collect();
+    }
+    if res >= 0 {
+        *TOLD_FAULTS.lock().unwrap_or_else(|e| e.into_inner()) = (
+            addresses.iter().take(counts.addressInfoCount as usize).take(16).map(|a| (a.addressType, a.reportedAddress)).collect(),
+            vendors.iter().take(counts.vendorInfoCount as usize).take(16).map(|v| (v.vendorFaultCode, v.vendorFaultData)).collect(),
+        );
     }
     let text = |c: &[c_char; 256]| unsafe { std::ffi::CStr::from_ptr(c.as_ptr()) }.to_string_lossy().into_owned();
     tracing::error!(

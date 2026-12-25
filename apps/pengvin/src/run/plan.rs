@@ -352,16 +352,21 @@ fn gpu_dump_note() -> Option<Note> {
 impl Note {
     /// The card's bus, with resizable BAR off.
     pub fn rebar(bus: &Bus) -> Self {
-        let cost = if bus.runs_out() {
-            "where it runs out and the GPU is lost within seconds of play"
+        let mb = bus.window >> 20;
+        let fix = "Turn on Above 4G Decoding and Re-Size BAR (Smart Access Memory) in the BIOS, with CSM off";
+        Self::Rebar(if bus.runs_out() {
+            format!(
+                "resizable BAR is off: the CPU reaches {mb} MB of the card's memory, so the title's memory stays in \
+                 system RAM, where it runs out and the GPU is lost within seconds of play. {fix}"
+            )
+        } else if !bus.bar_grows() {
+            format!(
+                "resizable BAR is off: the CPU reaches {mb} MB of the card's memory, which costs frame rate. Only a VBIOS \
+                 update can give it more, and RTX 20 and GTX 16 cards have none"
+            )
         } else {
-            "which costs frame rate"
-        };
-        Self::Rebar(format!(
-            "resizable BAR is off: the CPU reaches {} MB of the card's memory, so the title's memory stays in system RAM, \
-             {cost}. Turn on Above 4G Decoding and Re-Size BAR (Smart Access Memory) in the BIOS, with CSM off",
-            bus.window >> 20
-        ))
+            format!("resizable BAR is off: the CPU reaches {mb} MB of the card's memory, which costs frame rate. {fix}")
+        })
     }
 
     pub fn page_tables(mode: i32) -> Self {
@@ -372,12 +377,12 @@ impl Note {
         ))
     }
 
-    fn module(settings: &Settings) -> Self {
-        Self::Module(format!(
-            "nouveau: the card runs a module from another PengVIn version: build this one's with `pengvin setup nouveau`, \
-             then load it with `pengvin driver nouveau --module {}`",
-            shell_path(&crate::setup::nouveau::Module::of(settings).file(), &pengvin_core::paths::home())
-        ))
+    fn module() -> Self {
+        Self::Module(
+            "nouveau: the card runs a module from another PengVIn version: get this one's with `pengvin setup nouveau`, \
+             then load it with `pengvin driver nouveau --patched`"
+                .to_owned(),
+        )
     }
 
     pub fn files(game: &GameDir, lacking: &[String]) -> Self {
@@ -730,7 +735,7 @@ impl Plan {
             notes.push(Note::page_tables(mode));
         }
         if driver.selected_gpu(settings, &super::driver::gpus()).map(super::nouveau::of) == Some(super::nouveau::Module::Older) {
-            notes.push(Note::module(settings));
+            notes.push(Note::module());
         }
         if driver.family == Family::Radv {
             notes.extend(gpu_dump_note());

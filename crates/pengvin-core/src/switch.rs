@@ -16,6 +16,7 @@ pub enum Starts {
     Nvidia,
     Nvk,
     NvidiaAndNvk,
+    Other,
     Never,
 }
 
@@ -26,6 +27,7 @@ impl Starts {
             Self::Nvidia => matches!(host, Host::Nvidia),
             Self::Nvk => matches!(host, Host::Nvk),
             Self::NvidiaAndNvk => matches!(host, Host::Nvidia | Host::Nvk),
+            Self::Other => matches!(host, Host::Other),
             Self::Never => false,
         }
     }

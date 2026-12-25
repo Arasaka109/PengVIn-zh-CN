@@ -781,7 +781,7 @@ void main() {
     precise float l3 = sqrt(fma(bn3.z, bn3.z, fma(bn3.x, bn3.x, bn3.y * bn3.y)));
     precise float l4 = sqrt(fma(bn4.z, bn4.z, fma(bn4.x, bn4.x, bn4.y * bn4.y)));
 
-    const float tapW = uintBitsToFloat(0x3f4ccccdu);
+    const float tapW = 0.8;
     bool ok1 = -(surfN.x * bn1.x) < fma(surfN.y, bn1.y, surfN.z * bn1.z);
     float w1 = ok1 ? tapW : 0.0;
     float wSum = ok1 ? uintBitsToFloat(0x3fe66666u) : 1.0;

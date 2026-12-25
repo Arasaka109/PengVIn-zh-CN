@@ -9,6 +9,7 @@ pub use native::{
     HwStage, NativeProgram, ResourceType, RootParam, RootType, UsedResource, fspx_compute_slices,
     native_programs,
 };
+pub use ir::lift::{Lifted, lift};
 pub use ir::nir::{NUMBERED_VERSION, VERSION as NIR_VERSION};
 pub use spirv::{
     Addresses, CompiledShader, Descriptors, HostGfx, LdsLimits,

@@ -1456,6 +1456,10 @@ impl Host {
         self.unified.is_some_and(|f| f.gfx_version >= 0x0c00)
     }
 
+    pub fn shares_depth(&self) -> bool {
+        self.shader_facts.nvk_shader_version != 0
+    }
+
     pub fn pairs_shadows_apart(&self) -> bool {
         self.shader_facts.nvk_shader_version != 0 && self.shader_facts.nvk_shader_model != TURING
     }

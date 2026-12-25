@@ -36,6 +36,9 @@ const SETTINGS_APP_ACTIVE: u8 = 2;
 const SETTINGS_VM: usize = 0x80;
 const SETTINGS_VM_FOCUSED_ROW: usize = 0x1b70;
 
+/// Set in a row's second description hash, which names the same text.
+const OTHER_HASH: u32 = 0x4000;
+
 const FN_CTEXT_GET_RVA: usize = 0x375d280;
 const FN_UIFLOW_TRIGGER_EVENT_RVA: usize = 0x4043390;
 const FN_POPULATE_TABS_RVA: usize = 0x23a5590;
@@ -167,6 +170,7 @@ menu_text! {
     H_DIS_NEED_FSR4 = 0x5056_0718, c"Requires AMD FSR 4.";
     H_DIS_NEED_XEFG = 0x5056_0719, c"Requires Intel XeFG.";
     H_DIS_NEED_TAAU = 0x5056_071a, c"Requires Built-in TAAU.";
+    H_DIS_FSR_NOT_PACED = 0x5056_071b, c"Requires 3x, or Paced FSR 2x in the PengVIn launcher.";
     H_DIS_FRAME_GEN = 0x5056_070f, c"Choose FSR, DLSS or XeSS upscaling.";
     H_DIS_UPS_ACTIVE_AA = 0x5056_070d, c"Controlled by the upscaler.";
     H_DIS_RT_NOT_LOADED = 0x5056_0710, c"Requires Load Ray Tracing in the PengVIn launcher.";
@@ -683,12 +687,25 @@ unsafe extern "win64" fn hk_settings_update(app: usize) {
             unsafe { item::repoll_active_tab_steppers() };
         }
         if reread {
+            swap_noted_hashes();
             let base = GAME_BASE.load(Ordering::Relaxed);
             let refresh_info: extern "win64" fn(usize) =
                 unsafe { std::mem::transmute(base + FN_REFRESH_INFO_RVA) };
             refresh_info(app + SETTINGS_VM);
         }
         rows::sync_totals(true);
+    }
+}
+
+/// Gives every row with a note its other description hash, since the panel skips a hash it holds.
+fn swap_noted_hashes() {
+    let Ok(items) = ACTIVE_TAB_ITEMS.lock() else { return };
+    for &(_, ptr, _) in items.iter() {
+        let hdr = unsafe { &mut *(ptr as *mut PengItemHeader) };
+        let noted = |setting: &tabs::Setting| setting.note.is_some() && setting.desc.hash() == hdr.desc_hash & !OTHER_HASH;
+        if tabs::settings().any(noted) {
+            hdr.desc_hash ^= OTHER_HASH;
+        }
     }
 }
 
@@ -732,6 +749,7 @@ unsafe extern "win64" fn hk_ctext_get(ctx: usize, hash: u32, flag: u32) -> *cons
     {
         return reason;
     }
+    let hash = if hash & (0xffff_0000 | OTHER_HASH) == 0x5056_0000 | OTHER_HASH { hash & !OTHER_HASH } else { hash };
     if (hash & 0xffff_0000) == 0x5056_0000 {
         match hash {
             H_DESC_ABOUT_VER => return about_strings().ver_desc.as_ptr(),

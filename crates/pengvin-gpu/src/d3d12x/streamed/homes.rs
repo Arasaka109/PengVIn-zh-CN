@@ -167,7 +167,9 @@ impl Homes {
         if TEXTURE_RETURN.on() && seen.spilled != 0 && !seen.squeezed() && self.returns_after.is_none_or(|after| now >= after) {
             busy |= self.bring_back(front, seen, &mut left);
         }
-        if (TEXTURE_YIELD.on() || TEXTURE_COMPACT.on()) && (seen.geometry != 0 || seen.free < seen.reserve) && (seen.spilled == 0 || seen.squeezed()) {
+        if (TEXTURE_YIELD.on() || TEXTURE_COMPACT.on())
+            && (seen.geometry != 0 || (seen.free < seen.reserve && (seen.spilled == 0 || seen.squeezed())))
+        {
             front.trim_heap(self.heap, true);
         }
         busy

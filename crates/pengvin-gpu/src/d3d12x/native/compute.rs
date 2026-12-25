@@ -54,13 +54,18 @@ const fn cbv(user_data: u8, slot: u8, byte_offset: u32, lower_bound: u32) -> Use
 }
 
 fn raw(t: &Target) -> bool {
-    t.native_lanes()
-        && t.declares_f32_flush()
-        && (t.gfx != HostGfx::Gfx11 || t.gfx11_native_buffers)
+    t.on_nvk()
+        || t.native_lanes()
+            && t.declares_f32_flush()
+            && (t.gfx != HostGfx::Gfx11 || t.gfx11_native_buffers)
+}
+
+fn turns(t: &Target) -> bool {
+    t.on_nvk() || t.turns
 }
 
 fn irradiance(t: &Target) -> bool {
-    raw(t) && t.f2i_sat && t.log2
+    raw(t) && (t.on_nvk() || t.f2i_sat && t.log2)
 }
 
 pub(super) const GATHER: Kernel = Kernel {
@@ -128,7 +133,7 @@ pub(super) const TEMPORAL: Kernel = Kernel {
         cbv(5, 1, 0x360, 0),
         cbv(5, 1, 0x380, 3),
     ],
-    supports: |o| raw(&o.target) && o.target.f2i_sat,
+    supports: |o| raw(&o.target) && (o.target.on_nvk() || o.target.f2i_sat),
 };
 
 pub(super) const TEMPORAL_FAST: Kernel = Kernel {
@@ -136,6 +141,44 @@ pub(super) const TEMPORAL_FAST: Kernel = Kernel {
         o.fast_lighting_gather && !o.target.indexed_nvidia() && raw(&o.target) && o.target.f2i_sat
     },
     ..TEMPORAL
+};
+
+pub(super) const TILED_SUN_SHADOW: Kernel = Kernel {
+    bytes: 16_896,
+    digest: [
+        0xfa, 0x05, 0xd0, 0x7d, 0x2f, 0x99, 0x61, 0x53, 0xf2, 0xf1, 0x1a, 0x29, 0x20, 0x57, 0x6a,
+        0xa8, 0x3f, 0xf6, 0x78, 0xf0, 0x02, 0x51, 0xf8, 0x0a, 0x37, 0xdb, 0x39, 0x99, 0x47, 0x13,
+        0xa5, 0x76,
+    ],
+    vgprs: 64,
+    sgprs: 7,
+    group: [16, 16, 1],
+    rsrc2: 0x88e,
+    lds: 0,
+    wave64: true,
+    constants: &[
+        cbv(4, 0, 0x840, 5),
+        cbv(4, 0, 0x860, 11),
+        cbv(4, 0, 0x880, 15),
+        cbv(4, 0, 0x8a0, 13),
+        cbv(5, 1, 0xc0, 27),
+        cbv(5, 1, 0xe0, 23),
+        cbv(5, 1, 0x100, 0),
+        cbv(5, 1, 0x120, 22),
+    ],
+    supports: |o| o.target.on_nvk(),
+};
+
+pub(super) const TILED_SUN_SHADOW_CHECKERED: Kernel = Kernel {
+    bytes: 40_000,
+    digest: [
+        0x1e, 0x0f, 0x96, 0x47, 0x05, 0xc9, 0x37, 0x2b, 0xb3, 0x73, 0x3d, 0xfe, 0x5d, 0x8b, 0xd8,
+        0xaf, 0x80, 0x38, 0x58, 0xcb, 0xc3, 0x9b, 0xd6, 0xf5, 0x15, 0x46, 0x51, 0xf3, 0xb0, 0xfd,
+        0x1d, 0x5e,
+    ],
+    vgprs: 80,
+    group: [8, 16, 1],
+    ..TILED_SUN_SHADOW
 };
 
 pub(super) const SKINNING: Kernel = Kernel {
@@ -152,7 +195,7 @@ pub(super) const SKINNING: Kernel = Kernel {
     lds: 0,
     wave64: false,
     constants: &[cbv(5, 1, 0x100, 9)],
-    supports: |o| raw(&o.target) && o.target.turns && o.target.f2i_sat,
+    supports: |o| raw(&o.target) && turns(&o.target) && (o.target.on_nvk() || o.target.f2i_sat),
 };
 
 pub(super) const RIGID: Kernel = Kernel {
@@ -162,7 +205,7 @@ pub(super) const RIGID: Kernel = Kernel {
         0xe3, 0xdf, 0xbc, 0x8b, 0x1b, 0xc3, 0xf8, 0xc6, 0x3b, 0x06, 0xb2, 0x1b, 0x97, 0x3b, 0x43,
         0xb1, 0xe9,
     ],
-    supports: |o| raw(&o.target) && o.target.turns,
+    supports: |o| raw(&o.target) && turns(&o.target),
     ..SKINNING
 };
 
@@ -188,12 +231,12 @@ pub(super) const SHADE_VERIFY: Kernel = Kernel {
         cbv(5, 1, 0x220, 0),
         cbv(5, 1, 0x240, 3),
     ],
-    supports: |o| irradiance(&o.target) && o.target.turns,
+    supports: |o| irradiance(&o.target) && turns(&o.target),
 };
 
 fn probe_rays(o: &ShaderOptions) -> bool {
     irradiance(&o.target)
-        && o.target.turns
+        && turns(&o.target)
         && o.target.ray_nodes == RayNodes::Structures
         && o.target.ray_traversal_primitive_culling
         && o.rq_null_tlas_counter == Some(0x1f_fec0_0000)
@@ -253,6 +296,16 @@ pub(super) const PROBE_GATHER_PRIMARY_FAST: Kernel = Kernel {
     supports: |o| o.fast_lighting_ray_binning && probe_rays(o),
 };
 
+pub(super) const PROBE_GATHER_PRIMARY: Kernel = Kernel {
+    supports: probe_rays,
+    ..PROBE_GATHER_PRIMARY_FAST
+};
+
+pub(super) const PROBE_GATHER_CACHE: Kernel = Kernel {
+    supports: probe_rays,
+    ..PROBE_GATHER_CACHE_FAST
+};
+
 pub(super) const PROBE_GATHER_CACHE_FAST: Kernel = Kernel {
     bytes: 37_824,
     digest: [
@@ -291,7 +344,7 @@ pub(super) const SHADE: Kernel = Kernel {
         cbv(5, 1, 0x1e0, 0),
         cbv(5, 1, 0x200, 3),
     ],
-    supports: |o| irradiance(&o.target) && o.target.turns && o.target.wave64 == Wave64::Native,
+    supports: |o| irradiance(&o.target) && turns(&o.target) && (o.target.on_nvk() || o.target.wave64 == Wave64::Native),
 };
 
 pub(super) const RAY_BINNING: Kernel = Kernel {
@@ -315,7 +368,7 @@ pub(super) const RAY_BINNING: Kernel = Kernel {
     supports: |o| {
         const COUNTER: u64 = (1 << 37) - (20 << 20);
         irradiance(&o.target)
-            && o.target.turns
+            && turns(&o.target)
             && o.target.ray_nodes == RayNodes::Structures
             && o.target.ray_traversal_primitive_culling
             && o.rq_null_tlas_counter == Some(COUNTER)
@@ -328,7 +381,7 @@ pub(super) const RAY_BINNING_FAST: Kernel = Kernel {
         const COUNTER: u64 = (1 << 37) - (20 << 20);
         o.fast_lighting_ray_binning
             && irradiance(&o.target)
-            && o.target.turns
+            && turns(&o.target)
             && o.target.ray_nodes == RayNodes::Structures
             && o.target.ray_traversal_primitive_culling
             && o.rq_null_tlas_counter == Some(COUNTER)
@@ -376,5 +429,5 @@ pub(super) const PRIMARY_SHADE: Kernel = Kernel {
         cbv(5, 1, 0x200, 0),
         cbv(5, 1, 0x220, 3),
     ],
-    supports: |o| irradiance(&o.target) && o.target.turns,
+    supports: |o| irradiance(&o.target) && turns(&o.target),
 };

@@ -390,6 +390,12 @@ fn found(state: &State, global: u32, pass: u32, layer: Layer) -> Result<rr::Trac
     })
 }
 
+/// The rays of water, one for every pixel.
+pub(super) fn waves(global: u32, pass: u32) -> Result<rr::Traced, String> {
+    let traced = found(&state(), global, pass, Layer::Water)?;
+    Ok(rr::Traced { glare: Some(exposure(global)?.1), ..traced })
+}
+
 fn replace(cmd: VkCommandBuffer, global: u32, pass: u32, layer: Layer) -> Result<(), String> {
     let ctx = backend::get().ok_or("no Vulkan device")?.ctx;
     let mut state = state();
@@ -420,7 +426,8 @@ pub(crate) fn record(cmd: VkCommandBuffer, global: u32, pass: u32, step: Step) -
         return false;
     }
     match step {
-        Step::Rays(Layer::Water) | Step::Resolve(Layer::Water) if cleaned_by(Cleaner::Regeneration) => false,
+        Step::Rays(Layer::Water) | Step::Resolve(Layer::Water) if cleaned_by(Cleaner::Regeneration) && !super::water::enabled() => false,
+        Step::Resolve(Layer::Water) if cleaned_by(Cleaner::Regeneration) => super::water::record_whole(cmd, global, pass),
         Step::Rays(layer) => {
             let traced = rays(layer, pass);
             let mut state = state();

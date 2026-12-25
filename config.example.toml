@@ -13,11 +13,12 @@
 # [display]
 # output = "monitor"             # render size: "monitor" or WIDTHxHEIGHT like "2560x1440"; default: unset (the monitor's size)
 # fullscreen = true              # default: false
+# menu_frame_rate = "30"         # the most FPS the pause, map and settings pages draw: "60", "30" or "off" (default), the screen's refresh rate
 # frame_start = "present_timed"  # what holds a frame's beginning: "off", "present_timed" or "anti_lag" (AMD Anti-Lag 2); default: "anti_lag"
 # frame_latency = 2              # frames the card may still be drawing: 2 records the next frame while the card draws the one before, at one frame more latency, and runs with frame_start "off" or "present_timed" ("anti_lag" steps aside); default: 1
 # refresh_slots = true           # frame generation presents one frame per refresh, mid-slot, so a compositor that keeps only the newest frame (niri) shows them all; default: false
 # xefg_async = false             # XeFG holds the graphics queue instead of overlapping the next frame on the compute queue; default: true
-# frame_catch_up = false         # generated frames are paced as they were before late batches gave back part of their wait; default: true
+# frame_catch_up = false         # late generated frames keep their delay instead of spreading it over the frames around them; default: true
 # upscaler = "fsr4"              # "title" (the title's own), "fsr4", "fsr3" or "off"; default: "title"; FSR needs AMD's DLLs: pengvin setup fsr4
 # upscaler_quality = "quality"   # "native", "ultra_quality", "quality", "balanced", "performance" or "ultra_performance"; default: "quality"
 # neural_rendering = false      # DLSSNR-AMD on RDNA 4 with SDR or HDR10; needs its files: pengvin setup dlssnr

@@ -168,7 +168,8 @@ pub fn switch(mode: Mode, shown: Shown, amd: bool) {
     NEXT.store(if code == 0 { 1 + usize::from(amd) } else { (code << 4) | shown.get() as usize }, Ordering::Release);
 }
 
-fn fsr_paced(shown: u32) -> bool {
+/// Whether PengVIn paces FSR's frames at this multiplier, and not AMD's presenter.
+pub fn fsr_paced(shown: u32) -> bool {
     crate::settings::settings().fsr_presenter.paced_on(super::framegen::device_kept(), shown)
 }
 
@@ -270,7 +271,8 @@ pub fn set_xefg_async(on: bool) {
 /// `display.frame_catch_up` as the menu last set it: 0 not set (the launch setting holds), 1 off, 2 on.
 static FRAME_CATCH_UP: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
-/// Batches that wait for their turn give back part of the wait; off, only XeFG catches up, by the length of the queue.
+/// Late batches spread their lateness over their steps, and the title's long submissions are cut for the compositor;
+/// off, only XeFG catches up, by the length of the queue.
 pub fn frame_catch_up() -> bool {
     match FRAME_CATCH_UP.load(Ordering::Relaxed) {
         0 => crate::settings::settings().frame_catch_up,
@@ -1408,6 +1410,13 @@ struct Feature {
     params: Box<Params>,
 }
 
+fn nvk_vram_free(ctx: &'static VkContext) -> Option<u64> {
+    let heap = (0..ctx.memory_properties.memoryHeapCount as usize)
+        .filter(|&h| ctx.memory_properties.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT != 0)
+        .max_by_key(|&h| ctx.memory_properties.memoryHeaps[h].size)?;
+    Some(ctx.measured_heap(heap as u32)?.free)
+}
+
 impl Feature {
     fn create(ctx: &'static VkContext, library: &'static Library, mode: Mode, size: [u32; 2], format: VkFormat, render: [u32; 2], pq: bool) -> Result<Self, String> {
         let mut params = if mode == Mode::Apex { apex::params() } else { Params::new() };
@@ -1437,6 +1446,9 @@ impl Feature {
             params.u32(c"DLSSG.LiteCandidateBlendingEnabled", 1);
             params.u32(c"DLSSG.UserInterfaceRecompositionEnabled", 0);
         }
+        let free_before_mib = (ctx.driver_id == VK_DRIVER_ID_MESA_NVK)
+            .then(|| nvk_vram_free(ctx).map(|b| b >> 20))
+            .flatten();
         let mut handle: *mut c_void = std::ptr::null_mut();
         let mut code = NGX_FAIL;
         let started = Instant::now();
@@ -1454,7 +1466,11 @@ impl Feature {
         if !ngx_ok(code) || handle.is_null() {
             return Err(format!("NVSDK_NGX_VULKAN_CreateFeature1 failed ({code:#x})"));
         }
+        let free_after_mib = (ctx.driver_id == VK_DRIVER_ID_MESA_NVK)
+            .then(|| nvk_vram_free(ctx).map(|b| b >> 20))
+            .flatten();
         tracing::info!(?size, format, ?render, ?mode, ms = started.elapsed().as_millis() as u64,
+            ?free_before_mib, ?free_after_mib,
             "Frame generation: the feature is made");
         Ok(Self { mode, library, handle, size, format, render, pq, cut, params })
     }
@@ -2132,6 +2148,9 @@ impl Pacer {
         }
         drop(state);
         self.wake.notify_one();
+        if let Some(ctx) = self.ctx {
+            ctx.with_backlog(super::cuts::Backlog::next_frame);
+        }
         r
     }
 
@@ -2214,6 +2233,9 @@ impl Pacer {
     /// Presents `p` on the graphics queue. Callers hold `state`, so presents keep their order.
     fn present(&self, state: &mut PacerState, p: &Pending) {
         let start = Instant::now();
+        if let Some(ctx) = self.ctx {
+            ctx.with_backlog(|b| b.presented(ctx));
+        }
         match self.present_now(state, p, start) {
             VK_SUCCESS => {}
             VK_ERROR_OUT_OF_DATE_KHR | VK_SUBOPTIMAL_KHR => self.stale.store(true, Ordering::Release),
@@ -2249,6 +2271,7 @@ impl Pacer {
             let ms = |g: &Gaps| format!("{:.2} [{:.2}, {:.2}] n={}", g.mean_ms(), g.min.unwrap_or_default().as_secs_f64() * 1e3,
                 g.max.as_secs_f64() * 1e3, g.count);
             let [real, generated] = s.to.map(|g| (ms(&g), g.within_refresh));
+            let cut = self.ctx.map(|ctx| ctx.with_backlog(super::cuts::Backlog::take)).unwrap_or_default();
             tracing::info!(
                 presents = s.presents,
                 generated = s.generated,
@@ -2282,6 +2305,12 @@ impl Pacer {
                 uneven_ms = ms(&s.uneven),
                 screen_uneven_ms = ms(&s.screen_uneven),
                 real_early_ms = ms(&s.early),
+                cut_submissions = cut.submissions,
+                cut_pieces = cut.pieces,
+                not_cut_for_room = cut.whole,
+                most_unfinished = cut.most_unfinished,
+                longest_submit_ms = cut.longest.as_secs_f64() * 1e3,
+                unfinished_at_longest = cut.unfinished_at_longest,
                 to_generated_ms = format_args!("{} within_refresh={}", generated.0, generated.1),
                 to_real_ms = format_args!("{} within_refresh={}", real.0, real.1),
                 "Frame generation: last 5 s of paced presents (gaps between present calls: mean [min, max])"
@@ -2836,7 +2865,8 @@ impl Generator {
             return Ok(None);
         }
         let fresh = match self.ready(size, format, render, values.upscaler_flags, pq, surface.format) {
-            Ok(fresh) => fresh,
+            Ok(Some(fresh)) => fresh,
+            Ok(None) => return Ok(None),
             Err(VkError::Unsupported(why)) => {
                 give_up(&why);
                 return Ok(None);
@@ -2865,7 +2895,24 @@ impl Generator {
         PRESENTED.store(values.map_or(0, |(_, shown)| shown), Ordering::Release);
     }
 
-    fn ready(&mut self, size: [u32; 2], format: VkFormat, render: [u32; 2], flags: u32, pq: bool, surface: VkFormat) -> Result<bool, VkError> {
+    fn nvk_vram_low(&self) -> Option<(u64, u64)> {
+        if self.ctx.driver_id != VK_DRIVER_ID_MESA_NVK
+            || !matches!(self.mode, Mode::Full | Mode::Lite)
+            || self.ctx.local_vram_mib() > 10 << 10
+        {
+            return None;
+        }
+        // NVK's streaming reserve holds total/12 (~680 MiB on 8 GB) free, so stay below
+        // that floor and defer instead of giving up permanently when VRAM is momentarily tight.
+        let need = match self.mode {
+            Mode::Full => 384 << 20,
+            _ => 256 << 20,
+        };
+        let free = nvk_vram_free(self.ctx)?;
+        (free < need).then_some((free, need))
+    }
+
+    fn ready(&mut self, size: [u32; 2], format: VkFormat, render: [u32; 2], flags: u32, pq: bool, surface: VkFormat) -> Result<Option<bool>, VkError> {
         // Match the composer's attachment format for the two sampled XeFG inputs.
         // Generated storage images and capture files still use the library format.
         let scene = self.scene_format(surface).unwrap_or(format);
@@ -2875,7 +2922,14 @@ impl Generator {
             && self.backbuffer.as_ref().is_some_and(|b| b.fits(size, scene))
             && self.outputs.len() == outputs && self.outputs.iter().all(|o| o.fits(size, format));
         if images_fit && self.backend.as_ref().is_some_and(|b| b.fits(size, format, render, flags, pq)) {
-            return Ok(false);
+            return Ok(Some(false));
+        }
+        if self.backend.is_none()
+            && let Some((free, need)) = self.nvk_vram_low()
+        {
+            once!(warn, free_mib = free >> 20, need_mib = need >> 20,
+                "Frame generation: deferring DLSS-G creation on NVK while free card memory is low");
+            return Ok(None);
         }
         // Never smaller than before: dynamic resolution moves the render size up and down.
         let render = match &self.backend {
@@ -2890,6 +2944,11 @@ impl Generator {
         self.backend = None;
         self.edge_guard = None;
         drain_retired();
+        if let Some((free, need)) = self.nvk_vram_low() {
+            once!(warn, free_mib = free >> 20, need_mib = need >> 20,
+                "Frame generation: deferring DLSS-G creation on NVK while free card memory is low");
+            return Ok(None);
+        }
         if !images_fit {
             self.backbuffer = None;
             self.outputs.clear();
@@ -2928,7 +2987,7 @@ impl Generator {
             }
         }
         self.unsubmitted = false;
-        Ok(true)
+        Ok(Some(true))
     }
 
     fn scene_format(&self, surface: VkFormat) -> Option<VkFormat> {

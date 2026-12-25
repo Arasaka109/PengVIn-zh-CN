@@ -98,16 +98,55 @@ impl CommandList {
 
     fn cross(&mut self, resource: This, crossing: Crossing, part: impl FnOnce(&NativeImageHandle) -> Part) {
         let Some(made) = resource::made(resource).filter(|made| made.desc.flags & 0x6 == 0x6) else { return };
-        let Some(textures::DrawnApart { drawn, read_as_drawn, planes, target, views, written }) = textures::drawn_apart(&made) else { return };
-        if crossing == Crossing::ToTwin && !read_as_drawn {
+        if crossing == Crossing::ToDepth && let Some(depth) = textures::drawn_over_storage(&made) {
+            return self.shaders_wrote_depth(depth);
+        }
+        let Some(apart) = textures::drawn_apart(&made) else { return };
+        if crossing == Crossing::ToTwin && !apart.read_as_drawn {
             return;
         }
+        let part = part(&apart.drawn);
+        self.carry(apart, crossing, part, textures::memory_of_resource(&made));
+    }
+
+    /// The card's coarse depth still holds what was drawn before, and would hide what compute uncovered.
+    fn shaders_wrote_depth(&mut self, depth: backend::VkImage) {
+        let Some(told) = backend::get().filter(|_| self.cmd != 0).and_then(|vk| vk.fns.cmd_shaders_wrote_depth) else { return };
+        self.pause_rendering();
+        self.stray();
+        // SAFETY: `self.cmd` is recording outside a pass, and the store keeps the image alive as long as the list.
+        unsafe { told(self.cmd, depth) };
+    }
+
+    pub(super) fn carry_to_depth(&mut self, att: &BoundAttachment) {
+        let Some(apart) = att.native.and_then(|native| textures::drawn_at(att.va, native.image)) else { return };
+        self.carry_whole(apart, Crossing::ToDepth, plan::attachment_memory(att));
+    }
+
+    pub(super) fn before_copying(&mut self, from: &resource::Made) {
+        if let Some(apart) = textures::tested_apart(from) {
+            self.carry_whole(apart, Crossing::ToDepth, textures::memory_of_resource(from));
+        }
+    }
+
+    pub(super) fn after_copying(&mut self, into: &resource::Made) {
+        if let Some(apart) = textures::tested_apart(into) {
+            self.carry_whole(apart, Crossing::ToTwin, textures::memory_of_resource(into));
+        }
+    }
+
+    fn carry_whole(&mut self, apart: textures::DrawnApart, crossing: Crossing, memory: Option<(u64, u64)>) {
+        let part = Part::index(ALL, &apart.drawn);
+        self.carry(textures::DrawnApart { written: 0b11, ..apart }, crossing, part, memory);
+    }
+
+    fn carry(&mut self, apart: textures::DrawnApart, crossing: Crossing, part: Part, memory: Option<(u64, u64)>) {
+        let textures::DrawnApart { drawn, planes, target, views, written, .. } = apart;
         let Some(vk) = backend::get().filter(|_| self.cmd != 0) else { return };
         let asked = match crossing {
             Crossing::ToTwin if written == 0 => 0b11,
             _ => written,
         };
-        let part = part(&drawn);
         let planes: Vec<_> = (0..)
             .zip([(planes[0], VK_IMAGE_ASPECT_DEPTH_BIT), (planes[1], VK_IMAGE_ASPECT_STENCIL_BIT)])
             .filter(|(plane, _)| asked >> plane & 1 != 0 && part.planes.contains(plane))
@@ -150,7 +189,6 @@ impl CommandList {
         self.pause_rendering();
         // The title's predicate would skip the draws, and its statistics would count them.
         self.quiesce();
-        let memory = textures::memory_of_resource(&made);
         let others = plan::TITLE.with(Units::DEPTH);
         if self.planned() {
             self.stray();

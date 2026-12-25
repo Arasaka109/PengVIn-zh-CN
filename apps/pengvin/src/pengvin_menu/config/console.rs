@@ -2,7 +2,7 @@ use super::draft::ids::*;
 use super::{Cam, Fsr4Model, SENSITIVITY_KEYS, draft, shared};
 use crate::pengvin_menu::gpu_caps;
 use crate::settings::{
-    AntiAliasing, AspectRatio, Display, FogSmoothing, FrameGeneration, HudScale, RayTracing, Settings, SmallObjects, TextureDetail,
+    AntiAliasing, AspectRatio, Display, FogSmoothing, FrameGeneration, HudScale, MenuFrameRate, RayTracing, Settings, SmallObjects, TextureDetail,
 };
 use pengvin_core::config::shown;
 use pengvin_core::hud::{Corner, Level};
@@ -46,6 +46,8 @@ bindings! { s;
         super::pick_output, Some(required(s.display.output)?);
     SID_FPS_CAP, shared::FRAME_INTERVAL, super::frame_rate_interval() =>
         draft::set_frame_rate_interval, s.display.frame_interval;
+    SID_MENU_RATE, shared::MENU_FRAME_RATE, MenuFrameRate::running() =>
+        draft::set_menu_frame_rate, s.display.menu_frame_rate as i32;
     SID_VSYNC, shared::VSYNC, super::vsync_enabled() =>
         draft::set_vsync_enabled, s.display.vsync;
     SID_COLOUR_FILTER, shared::COLOUR_FILTER, super::colour_filter() =>

@@ -47,7 +47,7 @@ fn early(target: &pengvin_shader::Target, keeps_objects: bool, unlisted: bool) -
 
 enum Shape {
     Graphics { timed_pixel: Option<u32> },
-    Compute { native: bool, grid: bool },
+    Compute { native: bool },
 }
 
 pub(super) struct Plan {
@@ -116,10 +116,9 @@ impl Plan {
                 bound.timed_pixel = timed_pixel;
                 bound
             }
-            Shape::Compute { native, grid } => {
+            Shape::Compute { native } => {
                 let mut bound = Bound::compute(objects.pop()?).ok()?;
                 bound.native_compute = native;
-                bound.dispatch_grid = grid;
                 bound
             }
         };
@@ -263,7 +262,6 @@ impl PipelineState {
                     inputs: smallvec::smallvec![(recipe.input(vk), recipe.id)],
                     shape: Shape::Compute {
                         native: matches!(recipe.program, Program::Native(_)),
-                        grid: recipe.options.dispatch_grid,
                     },
                 };
                 (cell, plan)

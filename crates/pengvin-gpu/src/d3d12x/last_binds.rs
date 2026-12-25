@@ -145,6 +145,24 @@ pub(crate) fn tell(what: &str, why: &str) -> Vec<Bind> {
         .collect()
 }
 
+pub(super) fn waiting() -> Vec<u32> {
+    let lists = match LISTS.try_lock() {
+        Ok(lists) => lists,
+        Err(TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(TryLockError::WouldBlock) => return Vec::new(),
+    };
+    let unfinished = super::sync::unconfirmed_closes();
+    let mut ids: Vec<u32> = told(newest(lists.iter().filter_map(Weak::upgrade).collect()), &unfinished)
+        .iter()
+        .take_while(|bind| unfinished.contains_key(&bind.closed))
+        .take(OLDEST)
+        .flat_map(|bind| bind.ids)
+        .filter(|&id| id != 0)
+        .collect();
+    ids.dedup();
+    ids
+}
+
 fn newest(lists: Vec<Arc<Binds>>) -> Vec<Recent> {
     let mut binds = Vec::new();
     for (list, held) in lists.into_iter().enumerate() {

@@ -5,6 +5,7 @@
 
 pub mod audio;
 mod actions;
+mod calls;
 mod canvases;
 mod code;
 mod commands;
@@ -687,6 +688,7 @@ impl ModContext {
             },
             phone: phone::api(ctx_ptr),
             files: files::api(ctx_ptr),
+            calls: calls::api(ctx_ptr),
         }
     }
 
@@ -699,6 +701,7 @@ impl ModContext {
         let services = &session.services;
         self.screens.close();
         phone::close_owner(&self.calls);
+        calls::close_owner(&self.calls);
         if services.graphics { tex::release_custom_bc7(&self.calls, callbacks.is_some()); }
         self.watchers.unwatch_all();
         self.audio.stop_taps();

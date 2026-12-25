@@ -69,7 +69,7 @@ void main() {
     for (uint w = 0; w < windows; ++w) {
         uint n = min(capacity, left);
         uint64_t at = draw.destination + uint64_t(i * windows + w) * STREAM_RECORD;
-        stream(at, n, draw.most >> 16, 0);
+        stream(at, n, draw.most >> 16, 0, 0);
         left -= n;
     }
 #else

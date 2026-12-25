@@ -63,11 +63,14 @@ fn table_word(f: &Func, opts: &ShaderOptions, v: V) -> Option<(u8, u32)> {
     let load = &f.insts[f.args(v)[0].0 as usize];
     let Op::Title { offset, .. } = load.op else { return None };
     let &[lo, hi] = load.args.as_slice() else { return None };
-    let Op::Push(word) = f.op(lo) else { return None };
+    let user = match f.op(lo) {
+        Op::Push(word) => u32::from(word).checked_sub(opts.user_sgpr_base)?,
+        Op::Row(word) => word.into(),
+        _ => return None,
+    };
     if load.home != NOWHERE || !f.is(hi, 0) || offset & 3 != 0 {
         return None;
     }
-    let user = u32::from(word).checked_sub(opts.user_sgpr_base)?;
     (user < u32::from(opts.user_sgpr_count)).then_some((user as u8, u32::try_from(offset).ok()? / 4 + u32::from(k)))
 }
 
@@ -156,7 +159,7 @@ fn field(f: &Func, v: V) -> Option<(u8, u32, u32)> {
     }
     let args = f.args(v);
     let (source, mask, shift) = match f.op(v) {
-        Op::Push(slot) => return Some((slot, u32::MAX, 0)),
+        Op::Push(slot) | Op::Row(slot) => return Some((slot, u32::MAX, 0)),
         Op::And => (args[0], f.constant(args[1])?, 0),
         Op::Shr => {
             let shift = f.constant(args[1])? & 31;
@@ -170,7 +173,7 @@ fn field(f: &Func, v: V) -> Option<(u8, u32, u32)> {
         }
         _ => return None,
     };
-    let Op::Push(slot) = f.op(source) else { return None };
+    let (Op::Push(slot) | Op::Row(slot)) = f.op(source) else { return None };
     (mask != 0).then_some((slot, mask, shift))
 }
 

@@ -41,12 +41,15 @@ struct Access {
 fn name(f: &Func, v: V, depth: u32) -> Option<u64> {
     let inst = &f.insts[v.0 as usize];
     // arithmetic and what differs from lane to lane could reach one place in two ways
-    let fixed = matches!(inst.op, Op::Const(_) | Op::Push(_) | Op::Root { .. } | Op::Part(_) | Op::Join64 | Op::Low64 | Op::High64 | Op::Bits);
+    let fixed = matches!(inst.op, Op::Const(_) | Op::Push(_) | Op::Row(_) | Op::Root { .. } | Op::Part(_) | Op::Join64 | Op::Low64 | Op::High64 | Op::Bits);
     if depth == 0 || !fixed && !inst.op.fixed_read() {
         return None;
     }
     let mut h = DefaultHasher::new();
     format!("{:?}", inst.op).hash(&mut h);
+    if matches!(inst.op, Op::Row(_)) {
+        return Some(h.finish());
+    }
     for &a in &inst.args {
         name(f, a, depth - 1)?.hash(&mut h);
     }
@@ -76,7 +79,7 @@ fn roots(f: &Func, v: V) -> Option<BTreeSet<(u64, i64)>> {
                 let at = if let Some(&at) = args.first() { name(f, at, 12)? & 0xffff_ffff } else { 0 };
                 out.insert((u64::from(binding) << 32 | at, i64::MIN + part / 8));
             }
-            Op::Push(k) => {
+            Op::Push(k) | Op::Row(k) => {
                 out.insert((1, i64::from(k) / 4));
             }
             _ if f.insts[v.0 as usize].home == NOWHERE && !args.is_empty() => stack.extend(args.iter().map(|&a| (a, 0))),

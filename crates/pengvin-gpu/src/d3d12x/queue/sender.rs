@@ -14,7 +14,6 @@ pengvin_core::switch!(PRESENT_BESIDE = "dev.gpu.present_beside", NvidiaAndNvk, L
 const IDLE_TICKS: u32 = 200_000;
 const SHORT_TICKS: u32 = 20_000;
 const LONG_TICKS: u32 = 136_000;
-pub(super) const LOOK_AGAIN: Duration = Duration::from_micros(100);
 const LOOK_EVERY: Duration = Duration::from_micros(200);
 
 struct Given {
@@ -27,7 +26,6 @@ static INBOX: Mutex<Vec<Given>> = Mutex::new(Vec::new());
 static WAITING: AtomicU32 = AtomicU32::new(0);
 static CALLS: AtomicU32 = AtomicU32::new(0);
 static PARKED: AtomicBool = AtomicBool::new(false);
-static HOLDING: AtomicBool = AtomicBool::new(false);
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static ASKED: AtomicU32 = AtomicU32::new(0);
 static DONE: AtomicU32 = AtomicU32::new(0);
@@ -38,7 +36,6 @@ static MOVED_ON: AtomicU32 = AtomicU32::new(0);
 pub(super) enum Linger {
     Next,
     Whole,
-    More,
     Deep,
 }
 
@@ -112,9 +109,6 @@ pub(super) fn hand_and_present(key: usize, lane: usize, pending: SmallVec<[Pendi
     let asked_ns = crate::frame::monotonic_ns();
     ASKED.fetch_add(1, Ordering::SeqCst);
     let called = hand(key, lane, pending);
-    if HOLDING.swap(false, Ordering::SeqCst) {
-        futex::wake(&CALLS, 1);
-    }
     loop {
         let seen = MOVED_ON.load(Ordering::SeqCst);
         if PRESENTING_NS.load(Ordering::SeqCst) >= asked_ns || DONE.load(Ordering::SeqCst).wrapping_sub(called) as i32 >= 0 {
@@ -132,9 +126,6 @@ pub(super) fn hand_and_wait(key: usize, lane: usize, pending: SmallVec<[Pending;
     let asked_ns = crate::frame::monotonic_ns();
     ASKED.fetch_add(1, Ordering::SeqCst);
     let called = hand(key, lane, pending);
-    if HOLDING.swap(false, Ordering::SeqCst) {
-        futex::wake(&CALLS, 1);
-    }
     loop {
         let done = DONE.load(Ordering::SeqCst);
         if done.wrapping_sub(called) as i32 >= 0 {
@@ -187,25 +178,8 @@ fn doze() {
     sleep(seen, Deadline::Monotonic(clock::monotonic() + LOOK_EVERY));
 }
 
-fn hold() -> u64 {
-    let began = crate::frame::monotonic_ns();
-    let seen = CALLS.load(Ordering::SeqCst);
-    HOLDING.store(true, Ordering::SeqCst);
-    if !asked() {
-        futex::wait(&CALLS, seen, Deadline::Monotonic(Duration::from_nanos(began) + LOOK_AGAIN));
-    }
-    HOLDING.store(false, Ordering::SeqCst);
-    if asked() {
-        return u64::MAX;
-    }
-    crate::frame::monotonic_ns().saturating_sub(began).max(1)
-}
-
 pub(super) fn linger(until: Linger) -> u64 {
     let _waiting = idle::doing(idle::What::Linger);
-    if until == Linger::More {
-        return hold();
-    }
     if until == Linger::Deep {
         doze();
         return 0;
@@ -214,7 +188,7 @@ pub(super) fn linger(until: Linger) -> u64 {
     let end = ticks()
         + u64::from(match until {
             Linger::Next => SHORT_TICKS,
-            Linger::Whole | Linger::More | Linger::Deep => LONG_TICKS,
+            Linger::Whole | Linger::Deep => LONG_TICKS,
         });
     loop {
         let seen = CALLS.load(Ordering::SeqCst);

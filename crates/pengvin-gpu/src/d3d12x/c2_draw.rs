@@ -54,6 +54,7 @@ fn c2_attachment(
         height: side,
         twin: None,
         shared_shadow: false,
+        tested_in_twin: false,
         stencil_twin: None,
         packed4: None,
         ..atlas

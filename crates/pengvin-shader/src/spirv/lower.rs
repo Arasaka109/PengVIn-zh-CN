@@ -269,13 +269,6 @@ struct MeshGrid {
     join: u32,
 }
 
-#[derive(Clone, Copy)]
-struct DispatchGrid {
-    group: u32,
-    words: u32,
-    threads: u32,
-}
-
 pub(crate) struct LoweringCtx<'a> {
     pub b: Builder,
     pub cfg: &'a Cfg,
@@ -327,7 +320,6 @@ pub(crate) struct LoweringCtx<'a> {
 
     subgroup_local_id_var: Option<u32>,
     workgroup_id_var: Option<u32>,
-    dispatch_grid: Option<DispatchGrid>,
     mesh_grid: Option<MeshGrid>,
     local_invocation_id_var: Option<u32>,
     local_invocation_index_var: Option<u32>,
@@ -362,7 +354,7 @@ pub(crate) struct LoweringCtx<'a> {
     vs_clip_out: Option<u32>,
     vs_cull_out: Option<u32>,
     vs_param_outputs: BTreeMap<u8, u32>,
-    mesh_stream: Option<(super::MeshStream, u32)>,
+    mesh_stream: Option<(super::MeshStream, super::mesh_stream::Place)>,
     mesh_pos_out: Option<u32>,
     mesh_prim_indices_out: Option<u32>,
     mesh_cull_prim_out: Option<u32>,
@@ -1125,7 +1117,6 @@ pub(crate) fn lower_program<'a>(
         inline_gather_format: native_amd && multi_mimg_compute,
         subgroup_local_id_var: None,
         workgroup_id_var: None,
-        dispatch_grid: None,
         mesh_grid: None,
         local_invocation_id_var: None,
         local_invocation_index_var: None,
@@ -1476,6 +1467,9 @@ pub(crate) fn lower_program<'a>(
     {
         return Err(SpirvError::Lowering("unsupported mesh multi-draw".into()));
     }
+    if opts.dispatch_rows {
+        return Err(SpirvError::Lowering("a table of dispatches is for the lane translator".into()));
+    }
     if opts.mesh_table || opts.row_param.is_some() {
         return Err(SpirvError::Lowering("a table of meshes is for recoded programs".into()));
     }
@@ -1494,10 +1488,8 @@ pub(crate) fn lower_program<'a>(
             let word = ctx.b.ty_u32();
             let id = ctx.load_workgroup_id();
             let group = ctx.b.composite_extract(word, id, 0);
-            let base = super::mesh_stream::base(&mut ctx.b);
-            let start = layout.group(&mut ctx.b, super::STREAM_ADDRESS, base);
-            let address = super::MeshStream::advance(&mut ctx.b, start, group, layout.group_bytes());
-            ctx.mesh_stream = Some((layout, address));
+            let place = layout.open(&mut ctx.b, group);
+            ctx.mesh_stream = Some((layout, place));
         }
         ctx.init_stage_inputs(exact_mesh, pixel_draw.map(|(row, _)| row))?;
         if ctx.ngg() && !exact_mesh && paired_mesh.is_none() {
@@ -3501,10 +3493,7 @@ impl<'a> LoweringCtx<'a> {
             if size <= 1 {
                 continue;
             }
-            let at = match self.dispatch_grid {
-                Some(grid) if c == 0 => grid.threads,
-                _ => self.b.const_u32(super::DISPATCH_THREADS + c),
-            };
+            let at = self.b.const_u32(super::DISPATCH_THREADS + c);
             let ptr = self.b.access_chain(ptr_ty, pc_var, &[c0, at]);
             let count = self.b.load(u32_ty, ptr);
             let g = self.b.composite_extract(u32_ty, group, c);
@@ -4400,9 +4389,6 @@ impl<'a> LoweringCtx<'a> {
     }
 
     fn init_stage_inputs(&mut self, exact_mesh: bool, pixel_row: Option<u32>) -> Result<(), SpirvError> {
-        if self.opts.dispatch_grid {
-            self.dispatch_grid = Some(self.begin_dispatch_grid());
-        }
         self.init_exec();
         let pc_var = self.b.push_constants_var();
         self.b.add_interface_var(pc_var);
@@ -4463,10 +4449,7 @@ impl<'a> LoweringCtx<'a> {
             };
             let val = match dword {
                 Some(d) => {
-                    let idx_c = if let Some(grid) = self.dispatch_grid && d >= super::DispatchRows::COMMON as u32 {
-                        let field = self.b.const_u32(d - super::DispatchRows::COMMON as u32);
-                        self.b.emit_res(OP_I_ADD, u32_ty, &[field, grid.words])
-                    } else if let Some(row) = mesh_row && varying.contains(&(d as usize)) {
+                    let idx_c = if let Some(row) = mesh_row && varying.contains(&(d as usize)) {
                         let field = self.b.const_u32(d - varying.start as u32);
                         self.b.emit_res(OP_I_ADD, u32_ty, &[field, row])
                     } else {
@@ -4776,39 +4759,7 @@ impl<'a> LoweringCtx<'a> {
         self.invalidate_cache();
     }
 
-    fn begin_dispatch_grid(&mut self) -> DispatchGrid {
-        let word = self.b.ty_u32();
-        let boolean = self.b.ty_bool();
-        let triple = self.b.ty_uvec3();
-        let id = self.load_workgroup_id();
-        let x = self.b.composite_extract(word, id, 0);
-        let y = self.b.composite_extract(word, id, 1);
-        let z = self.b.composite_extract(word, id, 2);
-        let mut base = self.b.const_u32(0);
-        let layout = super::DispatchRows::new(self.opts.user_sgpr_count);
-        let mut words = self.b.const_u32(super::DispatchRows::COMMON as u32);
-        let mut threads = self.b.const_u32(layout.threads(0) as u32);
-        for (i, slot) in layout.starts().enumerate() {
-            let encoded = self.push_word(slot as u32);
-            let start = self.b.emit_res(OP_NOT, word, &[encoded]);
-            let past = self.b.emit_res(OP_U_GREATER_THAN_EQUAL, boolean, &[x, start]);
-            let first = self.b.const_u32(layout.words(i + 1).start as u32);
-            words = self.b.select(word, past, first, words);
-            base = self.b.select(word, past, start, base);
-            if self.opts.dispatch_threads {
-                let count = self.b.const_u32(layout.threads(i + 1) as u32);
-                threads = self.b.select(word, past, count, threads);
-            }
-        }
-        let local = self.b.emit_res(OP_I_SUB, word, &[x, base]);
-        let group = self.b.composite_construct(triple, &[local, y, z]);
-        DispatchGrid { group, words, threads }
-    }
-
     fn load_workgroup_id(&mut self) -> u32 {
-        if let Some(grid) = self.dispatch_grid {
-            return grid.group;
-        }
         let uvec3_ty = self.b.ty_uvec3();
         let var = self.builtin_once(self.workgroup_id_var, uvec3_ty, BUILTIN_WORKGROUP_ID);
         self.workgroup_id_var = Some(var);
@@ -5319,8 +5270,7 @@ impl<'a> LoweringCtx<'a> {
                 let offset = self.b.const_u32(start);
                 let index = self.b.emit_res(OP_I_ADD, u32_ty, &[lane, offset]);
                 self.stream_lane(index, prims, |ctx| {
-                    let ptr = layout.pointer(&mut ctx.b, group, index, 20).unwrap();
-                    ctx.b.store_aligned(ptr, culled, 4);
+                    layout.store_packed(&mut ctx.b, group, index, culled);
                 });
             }
             return;
@@ -8009,6 +7959,9 @@ impl<'a> LoweringCtx<'a> {
             };
             self.emit_guarded(|ctx| {
                 ctx.stream_lane(lane, limit, |ctx| {
+                    if target == 20 {
+                        return layout.store_packed(&mut ctx.b, group, lane, value);
+                    }
                     let Some(ptr) = layout.pointer(&mut ctx.b, group, lane, target) else { return };
                     if matches!(target, 13 | 14) && src.iter().any(Option::is_none) {
                         let float = ctx.b.ty_f32();
@@ -8022,7 +7975,7 @@ impl<'a> LoweringCtx<'a> {
                             }
                         }
                     } else {
-                        ctx.b.store_aligned(ptr, value, if target == 20 { 4 } else { 16 });
+                        ctx.b.store_aligned(ptr, value, 16);
                     }
                 });
             });

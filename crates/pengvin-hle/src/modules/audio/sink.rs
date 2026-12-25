@@ -914,11 +914,48 @@ fn muted() -> bool {
     crate::settings::settings().mute
 }
 
+const ANSWERS_WITHIN: Duration = Duration::from_secs(2);
+
+type Late = std::sync::Mutex<Option<JoinHandle<()>>>;
+
+static LATE_PULSE: Late = Late::new(None);
+static LATE_ALSA: Late = Late::new(None);
+
+fn open_in_time<B: AudioBackend + 'static>(
+    kind: SinkBackend,
+    late: &'static Late,
+    spec: AudioSpec,
+    open: fn(AudioSpec) -> Result<B, SinkError>,
+) -> Result<Box<dyn AudioBackend>, SinkError> {
+    let late = || late.lock().unwrap_or_else(|e| e.into_inner());
+    if late().as_ref().is_some_and(|helper| !helper.is_finished()) {
+        return Err(SinkError::OpenFailed("the sound server still doesn't answer".into()));
+    }
+    let (answer, opened) = std::sync::mpsc::sync_channel(1);
+    let helper = pengvin_linux::thread::spawn(
+        pengvin_linux::thread::Class::Audio,
+        "pengvin audio open",
+        0,
+        move || {
+            let _ = answer.send(open(spec));
+        },
+    )
+    .map_err(|e| SinkError::OpenFailed(format!("no thread to open it on: {e}")))?;
+    match opened.recv_timeout(ANSWERS_WITHIN) {
+        Ok(backend) => Ok(Box::new(backend?)),
+        Err(_) => {
+            *late() = Some(helper);
+            tracing::warn!(backend = ?kind, "audio sink: the sound server didn't answer, so the title goes on without it");
+            Err(SinkError::OpenFailed("the sound server didn't answer".into()))
+        }
+    }
+}
+
 fn open_kind(spec: AudioSpec, kind: SinkBackend) -> Result<Box<dyn AudioBackend>, SinkError> {
     match kind {
         SinkBackend::Null => Ok(Box::new(NullBackend::new(spec))),
-        SinkBackend::PipeWirePulse => Ok(Box::new(linux_backends::PulseSimpleBackend::open(spec)?)),
-        SinkBackend::Alsa => Ok(Box::new(linux_backends::AlsaBackend::open(spec)?)),
+        SinkBackend::PipeWirePulse => open_in_time(kind, &LATE_PULSE, spec, linux_backends::PulseSimpleBackend::open),
+        SinkBackend::Alsa => open_in_time(kind, &LATE_ALSA, spec, linux_backends::AlsaBackend::open),
     }
 }
 

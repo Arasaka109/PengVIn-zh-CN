@@ -1,5 +1,6 @@
 mod abreast;
 mod alu;
+mod arms;
 mod atomics;
 mod build;
 mod collectives;
@@ -10,10 +11,12 @@ mod family;
 mod flow;
 pub mod fuse;
 mod graph;
+mod halves;
 mod heap;
 mod interval;
 mod io;
 mod ir;
+mod lean;
 mod locality;
 mod lone;
 mod meet;
@@ -29,6 +32,7 @@ mod rays;
 mod reorder;
 mod room;
 mod sun;
+pub mod table;
 mod tex;
 mod title;
 mod unseen;
@@ -44,7 +48,7 @@ use crate::spirv::{CompiledShader, LiteralSamplerSlot, MESH_ROW_WORDS, ShaderOpt
 pub use family::{Covered, covered};
 pub use pixel::{PixelWork, pixel_work};
 
-pub const VERSION: u32 = 34;
+pub const VERSION: u32 = 35;
 
 const LANE_SAMPLER: &str = "a sampler of the title's heap picked lane by lane";
 const FAMILIES: u32 = 0;
@@ -54,6 +58,7 @@ const CONSTANT_STEPS: u32 = 25;
 const RECORD_STEPS: u32 = 26;
 const TABLE_STEPS: u32 = 27;
 pub(crate) const LEAN_MESHES: u32 = 28;
+pub(crate) const PLIED_MESHES: u32 = 29;
 
 fn specialized(opts: &ShaderOptions, bit: u32) -> bool {
     opts.stage == ShaderStage::Compute && opts.target.nvidia_sm >= 75 && opts.target.tunes(bit)
@@ -181,6 +186,7 @@ fn raise_as(code: &[u8], opts: &ShaderOptions, short: bool, plain: bool) -> Resu
         return refuse("a count of every loop's turns");
     }
     mesh::covers(opts)?;
+    table::covers(opts)?;
     let insts = crate::gfx10::decode(code).map_err(|e| Refused(e.to_string()))?;
     let roots = crate::spirv::roots::chosen(code, opts).map_err(|e| Refused(e.to_string()))?;
     let mut together = HashSet::default();
@@ -286,6 +292,9 @@ fn woven(
     if meet::numbers(&mut f)? != 0 {
         f = pass::clean(f);
     }
+    if opts.stage == ShaderStage::Pixel && opts.target.nvidia_sm != 0 && pixel::take_helpers_along(&mut f) {
+        f = pass::clean(f);
+    }
     let settled = if opts.texture_mirror() { heap::settle(&mut f, &mut literals, short, !opts.target.tunes(SLOT_CHECKS))? } else { pass::settle_slots(&mut f, &mut literals)? };
     if settled != 0 {
         f = pass::clean(f);
@@ -316,13 +325,24 @@ fn lower(raised: Raised, opts: &ShaderOptions, code: &[u8], short: bool) -> Resu
         pixel::read_in_quads(&mut f);
     }
     let geometry = mesh::geometry(opts);
+    if halves::settle(&mut f) != 0 {
+        f = pass::clean(f);
+    }
     flow::guard_regions(&mut f);
     atomics::turn_floats(&mut f);
     if opts.stage == ShaderStage::Pixel {
         pass::visible_results(&mut f);
     }
     title::hold(&mut f, opts);
+    pass::check_slots(&mut f, opts);
+    table::spread(&mut f, opts);
     f = pass::clean(f);
+    if opts.target.nvidia_sm != 0 && lean::drop_unread_bits(&mut f) != 0 {
+        f = pass::clean(f);
+    }
+    if matches!(opts.stage, ShaderStage::Compute | ShaderStage::Pixel) && opts.target.nvidia_sm != 0 && lean::fuse_sums(&mut f) != 0 {
+        f = pass::clean(f);
+    }
     if flow::sink_choices(&mut f) != 0 {
         f = pass::clean(f);
     }
@@ -341,6 +361,9 @@ fn lower(raised: Raised, opts: &ShaderOptions, code: &[u8], short: bool) -> Resu
         pass::settle_uniform(&mut f);
     }
     flow::straighten(&mut f);
+    if f.parted {
+        arms::keep_apart(&mut f);
+    }
     let mut pixels = if opts.stage == ShaderStage::Pixel { pixel::plan(&mut f, &opts.target) } else { None };
     let shape = flow::shape(&mut f)?;
     let (at, live) = flow::place(&f, opts.stage == ShaderStage::Mesh);

@@ -221,7 +221,8 @@ pub fn collect(evidence: &Evidence<'_>) -> Collected {
     let on_nvidia = evidence.gpus.iter().any(|gpu| gpu.vendor == NVIDIA);
     if on_nvidia && (device_lost || !nvidia.xids.is_empty()) {
         stood.extend(nvidia::wrote(kernel.as_deref(), !nvidia.xids.is_empty()));
-        stood.extend(evidence.log.and_then(nvidia::refused));
+        stood.extend(evidence.log.map(nvidia::nvk_said).unwrap_or_default());
+        stood.extend(nvidia::iommu(evidence.gpus));
     }
     if on_nvidia {
         stood.extend(evidence.log.map(nvidia::turned_down).unwrap_or_default());

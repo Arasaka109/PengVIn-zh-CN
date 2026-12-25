@@ -19,6 +19,8 @@ const TAIL: usize = 30;
 const LLVM_VERSION: char = '*';
 /// Where Debian keeps kmod's tools, which a user's `PATH` leaves out.
 const SBIN: &str = "/usr/sbin";
+pub(crate) const ROOT_PATH: &str = "/usr/sbin:/usr/bin:/sbin:/bin";
+const OUTSIDE_NOTE: &str = en("Install them outside the Distrobox. If your system is immutable, restart the computer afterwards.");
 
 #[derive(Clone, Copy)]
 pub struct Need {
@@ -298,6 +300,7 @@ pub(super) fn missing_for(lacking: &[&Need], distro: Option<Distro>) -> Option<M
         names,
         command,
         note,
+        outside: false,
     })
 }
 
@@ -356,6 +359,31 @@ pub(super) fn require(step: &str, needs: &[Need]) -> Result<PkgConfig, Failure> 
         missing.message = format!("{step}: {}", missing.message);
         Failure::Packages(Box::new(missing))
     })
+}
+
+pub(super) fn require_for_root(step: &str, needs: &[Need]) -> Result<(), Failure> {
+    let mut probe = on_host("sh");
+    probe.arg("-c");
+    probe.arg(format!("PATH={ROOT_PATH}; for tool; do command -v \"$tool\" >/dev/null || echo \"$tool\"; done"));
+    probe.arg("sh").args(needs.iter().map(|need| need.what));
+    let absent = output(probe).map_err(Failure::Tool)?;
+    let lacking: Vec<&Need> = needs.iter().filter(|need| absent.lines().any(|name| name == need.what)).collect();
+    let text = std::fs::read_to_string(host().join("etc/os-release")).unwrap_or_default();
+    let Some(mut missing) = missing_for(&lacking, detect_distro(&text, false, true)) else {
+        return Ok(());
+    };
+    if host().join("run/ostree-booted").exists() {
+        let command = format!("rpm-ostree install {}", packages(&lacking, |need| need.fedora));
+        missing.message = format!("install first: {}\n  {command}", missing.names);
+        missing.command = Some(command);
+    }
+    if in_container() {
+        missing.outside = true;
+        missing.message += &format!("\n  {OUTSIDE_NOTE}");
+        missing.note = Some(OUTSIDE_NOTE.to_owned());
+    }
+    missing.message = format!("{step}: {}", missing.message);
+    Err(Failure::Packages(Box::new(missing)))
 }
 
 fn spawn(command: &mut Command, reporter: &Reporter) -> std::io::Result<(std::process::Child, Option<Tracked>)> {

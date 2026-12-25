@@ -92,13 +92,20 @@ impl Driver {
         ]
     }
 
+    fn own_flags(self) -> &'static [&'static str] {
+        match self {
+            Self::Radv => &[],
+            Self::Nvk => &["-Drust_args=-Ccodegen-units=1,-Ctarget-cpu=native"],
+        }
+    }
+
     pub fn options(self) -> String {
-        self.flags().join(" ")
+        [&self.flags()[..], self.own_flags()].concat().join(" ")
     }
 
     pub fn meson(self, build_id: &str) -> impl Iterator<Item = String> {
         let id = (self == Self::Radv).then(|| format!("-Dradv-build-id={build_id}"));
-        self.flags().into_iter().map(str::to_owned).chain(id)
+        self.flags().into_iter().chain(self.own_flags().iter().copied()).map(str::to_owned).chain(id)
     }
 }
 

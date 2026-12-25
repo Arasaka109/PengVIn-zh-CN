@@ -134,6 +134,10 @@ msgid "Details"
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
+msgid "Turn off"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
 msgid "Open Graphics Components"
 msgstr ""
 
@@ -338,7 +342,27 @@ msgid "Active"
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
+msgid "Delete"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
 msgid "Open config.toml"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Delete {name}?"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Its saves stay on disk, and config.toml is backed up first."
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Keep"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Delete this profile"
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
@@ -627,10 +651,6 @@ msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Update"
-msgstr ""
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Turn off"
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
@@ -1262,6 +1282,14 @@ msgid "Updates come from what it fetches. $1 is the mirror folder, $2 the addres
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
+msgid "Auto Update"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "When PengVIn opens, it installs available updates and restarts."
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
 msgid "Update notifications"
 msgstr ""
 
@@ -1355,14 +1383,6 @@ msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Save a copy"
-msgstr ""
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Delete"
-msgstr ""
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Keep"
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
@@ -3902,6 +3922,14 @@ msgid "A lower cap frees up the GPU but can make controls feel slower."
 msgstr ""
 
 #: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Settings and Help draw the world behind them, so without a limit they can use more power than playing."
+msgstr ""
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "The cursor and the map move less smoothly at 30 FPS. Gameplay keeps its own limit."
+msgstr ""
+
+#: apps/pengvin/src/graphics_ui/impact.rs
 msgid "Keeps two frames from appearing on screen at once during camera pans."
 msgstr ""
 
@@ -3987,6 +4015,14 @@ msgstr ""
 
 #: apps/pengvin/src/graphics_ui/impact.rs
 msgid "Moving the HUD has no meaningful rendering cost."
+msgstr ""
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "On a wide screen, choose more of the scene at the sides, side bars, or a cropped shot."
+msgstr ""
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "This choice has no meaningful effect on FPS."
 msgstr ""
 
 #: apps/pengvin/src/graphics_ui/impact.rs
@@ -4262,7 +4298,7 @@ msgid "Can improve FPS when the GPU limits performance."
 msgstr ""
 
 #: apps/pengvin/src/graphics_ui/impact.rs
-msgid "Shortens the wait of frames that are late and leaves the others alone."
+msgid "Spreads the delay of a late frame over the frames around it."
 msgstr ""
 
 #: apps/pengvin/src/graphics_ui/impact.rs
@@ -6550,6 +6586,10 @@ msgid "Setting reset. Backup: {path}"
 msgstr ""
 
 #: apps/pengvin/src/gui/mod.rs
+msgid "Deleted {name}. Backup: {path}"
+msgstr ""
+
+#: apps/pengvin/src/gui/mod.rs
 msgid "The installed build is missing."
 msgstr ""
 
@@ -7666,6 +7706,10 @@ msgid "PengVIn update error"
 msgstr ""
 
 #: apps/pengvin/src/gui/reports.rs
+msgid "Driver switch error"
+msgstr ""
+
+#: apps/pengvin/src/gui/reports.rs
 msgid "Log"
 msgstr ""
 
@@ -8314,6 +8358,10 @@ msgid "Overlay not installed."
 msgstr ""
 
 #: apps/pengvin/src/gui/view.rs
+msgid "It closed the title last time."
+msgstr ""
+
+#: apps/pengvin/src/gui/view.rs
 msgid "Memory limit unavailable"
 msgstr ""
 
@@ -8378,7 +8426,11 @@ msgid "The title will run out of GPU memory. In the BIOS, turn on Above 4G Decod
 msgstr ""
 
 #: apps/pengvin/src/gui/view.rs
-msgid "The title's memory stays in system RAM. In the BIOS, turn on Above 4G Decoding and Re-Size BAR, and turn off CSM."
+msgid "Only a VBIOS update can turn it on, and RTX 20 and GTX 16 cards have none, so the title runs slower."
+msgstr ""
+
+#: apps/pengvin/src/gui/view.rs
+msgid "The title runs slower without it. In the BIOS, turn on Above 4G Decoding and Re-Size BAR, and turn off CSM."
 msgstr ""
 
 #: apps/pengvin/src/gui/view.rs
@@ -8479,6 +8531,14 @@ msgstr ""
 
 #: apps/pengvin/src/gui/view.rs
 msgid "Turn on Above 4G Decoding and Re-Size BAR in the BIOS. Use the top slot, and check the BIOS for lanes shared with M.2 drives."
+msgstr ""
+
+#: apps/pengvin/src/gui/view.rs
+msgid "This card has no Resizable BAR: the title may run poorly"
+msgstr ""
+
+#: apps/pengvin/src/gui/view.rs
+msgid "This card has no Resizable BAR and runs on PCIe x{lanes} of x{max}: the title may run poorly"
 msgstr ""
 
 #: apps/pengvin/src/gui/view.rs
@@ -8958,6 +9018,10 @@ msgid "The desktop needs your distribution’s NVK driver first: install vulkan-
 msgstr ""
 
 #: apps/pengvin/src/run/nouveau.rs
+msgid "The card needs your distribution’s NVIDIA firmware first: install linux-firmware-nvidia, or nvidia-gpu-firmware."
+msgstr ""
+
+#: apps/pengvin/src/run/nouveau.rs
 msgid "Secure Boot needs a key enrolled on this PC to sign PengVIn’s module. Without one, turn it off in the BIOS."
 msgstr ""
 
@@ -9018,7 +9082,7 @@ msgid "Async compute"
 msgstr ""
 
 #: apps/pengvin/src/settings/experiments.rs
-msgid "With 6 to 8 recording threads, turn this off to run compute and graphics work in sequence."
+msgid "Turn this off to run compute and graphics work in sequence."
 msgstr ""
 
 #: apps/pengvin/src/settings/experiments.rs
@@ -9362,6 +9426,14 @@ msgid "Caps gameplay FPS while pause, map and settings menus use the display ref
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
+msgid "Menu frame rate limit"
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
+msgid "Uses less power while the pause menu, map or settings are open."
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
 msgid "Low latency"
 msgstr ""
 
@@ -9558,11 +9630,11 @@ msgid "Can raise the frame rate when the graphics card is the limit."
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
-msgid "Late-frame catch-up"
+msgid "Even frame pacing"
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
-msgid "Shows late generated frames sooner, which can make motion less even."
+msgid "Spaces generated frames more evenly."
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
@@ -9899,6 +9971,14 @@ msgstr ""
 
 #: apps/pengvin/src/settings.rs
 msgid "Centered keeps the HUD in a 16:9 area on ultrawide screens."
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
+msgid "Cutscenes"
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
+msgid "On ultrawide screens, Full width shows more at the sides, Original adds side bars, and Fill screen crops the top and bottom."
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
@@ -10394,11 +10474,27 @@ msgid "Centered"
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
+msgid "Fill screen"
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
+msgid "Full width"
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
 msgid "Fewer"
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
 msgid "Fewest"
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
+msgid "60 FPS"
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
+msgid "30 FPS"
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
@@ -11058,19 +11154,15 @@ msgid "The Nouveau module builds on Linux 7.2, 7.3 and 7.4 only."
 msgstr ""
 
 #: apps/pengvin/src/setup/nouveau.rs
-msgid "The running kernel’s modules are gone, as after a kernel update: restart the computer first."
-msgstr ""
-
-#: apps/pengvin/src/setup/nouveau.rs
 msgid "The kernel’s source on this PC was changed. Set up the preview again."
 msgstr ""
 
 #: apps/pengvin/src/setup/nouveau.rs
-msgid "Install the headers of the kernel you are running (linux-headers or kernel-devel), then try again."
+msgid "The running kernel’s modules are gone, as after a kernel update: restart the computer first."
 msgstr ""
 
 #: apps/pengvin/src/setup/nouveau.rs
-msgid "Building the Nouveau module…"
+msgid "Install the headers of the kernel you are running (linux-headers or kernel-devel), then try again."
 msgstr ""
 
 #: apps/pengvin/src/setup/nouveau.rs
@@ -11139,6 +11231,10 @@ msgstr ""
 
 #: apps/pengvin/src/setup/sdk.rs
 msgid "Downloading Apex NR FG Beta from Apex Compute…"
+msgstr ""
+
+#: apps/pengvin/src/setup/tool.rs
+msgid "Install them outside the Distrobox. If your system is immutable, restart the computer afterwards."
 msgstr ""
 
 #: apps/pengvin/src/setup/tool.rs

@@ -659,6 +659,7 @@ pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEVICE_ADDRESS_COMMANDS_FEATURES_KHR
     1_000_318_006;
 pub const VK_STRUCTURE_TYPE_PRESENT_ID_KHR: VkStructureType = 1_000_294_000;
 pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_8_FEATURES_KHR: VkStructureType = 1_000_574_000;
+pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ZERO_INITIALIZE_DEVICE_MEMORY_FEATURES_EXT: VkStructureType = 1_000_620_000;
 pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MODULE_IDENTIFIER_FEATURES_EXT:
     VkStructureType = 1_000_462_000;
 pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_BARYCENTRIC_FEATURES_KHR:
@@ -815,7 +816,41 @@ const _: () = assert!(size_of::<MeshBatchDraw>() == 16);
 
 pub type PFN_vkCmdDrawMeshBatchPENGVIN = unsafe extern "system" fn(VkCommandBuffer, u32, *const MeshBatchDraw, *const u32);
 
-pub type PFN_vkCmdDispatchFilledPENGVIN = unsafe extern "system" fn(VkCommandBuffer, u64, *mut [u64; 2]);
+pub const MESH_GROUPS_KNOWN: u64 = 1 << 63;
+
+pub type PFN_vkCmdDrawMeshTablePENGVIN = unsafe extern "system" fn(VkCommandBuffer, u32, *const u64, u32);
+
+pub type PFN_vkCmdDispatchFilledPENGVIN = unsafe extern "system" fn(VkCommandBuffer, u64, *mut [u64; 3], *mut [u32; 4]);
+pub type PFN_vkCmdSendFilledPENGVIN = unsafe extern "system" fn(VkCommandBuffer, u64, u32);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+#[allow(non_snake_case)]
+pub struct VkTopSizesPENGVIN {
+    pub frameSize: u64,
+    pub structureSize: u64,
+    pub spareSlots: u32,
+    pub frameFlag: VkFlags,
+}
+
+const _: () = assert!(size_of::<VkTopSizesPENGVIN>() == 24);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+#[allow(non_snake_case)]
+pub struct VkTopRefitPENGVIN {
+    pub frame: u64,
+    pub structure: u64,
+    pub instances: u64,
+    pub places: u64,
+    pub slotCount: u32,
+    pub instanceCount: u32,
+}
+
+const _: () = assert!(size_of::<VkTopRefitPENGVIN>() == 40);
+
+pub type PFN_vkGetTopSizesPENGVIN = unsafe extern "system" fn(VkDevice, u32, *mut VkTopSizesPENGVIN);
+pub type PFN_vkCmdRefitTopsPENGVIN = unsafe extern "system" fn(VkCommandBuffer, u32, *const VkTopRefitPENGVIN);
 
 /// The title's `PA_SC_AA_MASK` for the draws that follow: bits `16 * pixel ..` are the samples kept for the pixel at
 /// `(x & 1) + 2 * (y & 1)` of each 2x2 quad (patches/mesa.patch, `radv_um.h`).
@@ -3277,6 +3312,8 @@ dispatch! {
     cmd_build_acceleration_structures_khr: opt PFN_vkCmdBuildAccelerationStructuresKHR,
     cmd_copy_acceleration_structure_khr: opt PFN_vkCmdCopyAccelerationStructureKHR,
     cmd_write_acceleration_structures_properties_khr: opt PFN_vkCmdWriteAccelerationStructuresPropertiesKHR,
+    get_top_sizes_pengvin: opt PFN_vkGetTopSizesPENGVIN,
+    cmd_refit_tops_pengvin: opt PFN_vkCmdRefitTopsPENGVIN,
 
     create_swapchain_khr: opt PFN_vkCreateSwapchainKHR,
     destroy_swapchain_khr: opt PFN_vkDestroySwapchainKHR,

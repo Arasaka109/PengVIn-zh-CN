@@ -254,6 +254,9 @@ pengvin_core::section! {
         #[title = "Frame rate limit"]
         #[help = "Caps gameplay FPS while pause, map and settings menus use the display refresh rate."]
         pub frame_interval: Interval = Interval::Ms(10.0),
+        #[title = "Menu frame rate limit"]
+        #[help = "Uses less power while the pause menu, map or settings are open."]
+        pub menu_frame_rate: MenuFrameRate = MenuFrameRate::Off,
         #[title = "Low latency"]
         #[help = "GPU Wait can reduce input lag at the cost of frame rate."]
         pub frame_start: FrameStart = FrameStart::default(),
@@ -335,8 +338,8 @@ pengvin_core::section! {
         #[title = "XeFG async compute"]
         #[help = "Can raise the frame rate when the graphics card is the limit."]
         pub xefg_async: bool = true,
-        #[title = "Late-frame catch-up"]
-        #[help = "Shows late generated frames sooner, which can make motion less even."]
+        #[title = "Even frame pacing"]
+        #[help = "Spaces generated frames more evenly."]
         pub frame_catch_up: bool = true,
         #[title = "Paced FSR 2×"]
         #[help = "Smoother frame timing at 2×."]
@@ -474,6 +477,9 @@ pengvin_core::section! {
         #[title = "HUD placement"]
         #[help = "Centered keeps the HUD in a 16:9 area on ultrawide screens."]
         pub hud_placement: HudPlacement = HudPlacement::Edges,
+        #[title = "Cutscenes"]
+        #[help = "On ultrawide screens, Full width shows more at the sides, Original adds side bars, and Fill screen crops the top and bottom."]
+        pub cutscenes: Cutscenes = Cutscenes::default(),
         #[title = "Minimap zoom"]
         #[help = "Lower values show more of the map. The default is 5."]
         pub minimap_zoom: MinimapZoom = MinimapZoom::default(),
@@ -1200,6 +1206,31 @@ pub enum HudPlacement {
     Centered,
 }
 
+pengvin_core::choices!(Cutscenes {
+    Cutscenes::FullWidth => "Full width",
+    Cutscenes::Original => "Original",
+    Cutscenes::Fill => "Fill screen",
+});
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Cutscenes {
+    #[default]
+    FullWidth,
+    Original,
+    Fill,
+}
+
+impl From<Cutscenes> for pengvin_game::ultrawide::CutsceneFrame {
+    fn from(cutscenes: Cutscenes) -> Self {
+        match cutscenes {
+            Cutscenes::FullWidth => Self::FullWidth,
+            Cutscenes::Original => Self::Original,
+            Cutscenes::Fill => Self::Fill,
+        }
+    }
+}
+
 menu_choice! {
     /// `display.small_objects`: how much larger than the title's own size an object must be to be drawn.
     #[derive(Deserialize)]
@@ -1214,6 +1245,30 @@ impl SmallObjects {
     /// What the title's own small-object size is multiplied by.
     pub fn scale(self) -> f32 {
         [1.0, 2.0, 4.0][self as usize]
+    }
+}
+
+menu_choice! {
+    /// `display.menu_frame_rate`: the most frames a second the pause, map and settings pages draw.
+    #[derive(Deserialize)]
+    MenuFrameRate("display.menu_frame_rate", rows) {
+        Off: "off" => "Off",
+        Sixty: "60" => "60 FPS",
+        Thirty: "30" => "30 FPS",
+    }
+}
+
+impl MenuFrameRate {
+    const FPS: [u32; 3] = [0, 60, 30];
+
+    pub fn apply(self) {
+        pengvin_gpu::pacing::policy().set_menu_limit(Self::FPS[self as usize]);
+    }
+
+    /// What runs now.
+    pub fn running() -> Self {
+        let fps = pengvin_gpu::pacing::policy().menu_limit();
+        Self::at(Self::FPS.iter().position(|&f| f == fps).unwrap_or(0) as i32)
     }
 }
 
@@ -1899,14 +1954,19 @@ pub fn repair(file: &Path, original: &str) -> Result<PathBuf, Failure> {
             return Err("Configuration changed. Reload before trying again.".into());
         }
         let (_, fixed) = repair_line(text).ok_or("Could not isolate a single setting.")?;
-        let saved = tempfile::Builder::new().prefix("config-").suffix(".toml.bak")
-            .tempfile_in(file.parent().ok_or("Missing configuration folder")?).map_err(|e| e.to_string())?;
-        std::io::Write::write_all(&mut saved.as_file(), text.as_bytes()).map_err(|e| e.to_string())?;
-        saved.as_file().sync_all().map_err(|e| e.to_string())?;
-        backup = saved.keep().map_err(|e| e.to_string())?.1;
+        backup = backed_up(file, text)?;
         Ok(fixed)
     })?;
     Ok(backup)
+}
+
+/// Keeps `text`, what `file` held, beside it before an edit that cannot be undone from the launcher.
+fn backed_up(file: &Path, text: &str) -> Result<PathBuf, String> {
+    let saved = tempfile::Builder::new().prefix("config-").suffix(".toml.bak")
+        .tempfile_in(file.parent().ok_or("Missing configuration folder")?).map_err(|e| e.to_string())?;
+    std::io::Write::write_all(&mut saved.as_file(), text.as_bytes()).map_err(|e| e.to_string())?;
+    saved.as_file().sync_all().map_err(|e| e.to_string())?;
+    Ok(saved.keep().map_err(|e| e.to_string())?.1)
 }
 
 pub fn write(file: &Path, profile: Option<&str>, key: &str, value: Option<&toml::Value>) -> Result<(), Failure> {
@@ -2166,6 +2226,30 @@ fn with_profile(text: &str, name: &str, saves: Option<&Path>) -> Result<String, 
         Some(saves) => edited(&document.to_string(), Some(name), &[("paths.saves", Some(&toml::Value::String(saves.display().to_string())))]),
         None => Ok(document.to_string()),
     }
+}
+
+/// Takes profile `name` out of `file`, and gives the backup made of the file first. Only its settings go: its saves
+/// stay on disk, and a profile made again under the same name with its own saves finds them.
+#[cfg(feature = "launcher")]
+pub fn remove_profile(file: &Path, name: &str) -> Result<PathBuf, Failure> {
+    let mut backup = PathBuf::new();
+    rewrite(file, |text| {
+        let without = without_profile(text, name)?;
+        backup = backed_up(file, text)?;
+        Ok(without)
+    })?;
+    Ok(backup)
+}
+
+#[cfg(feature = "launcher")]
+fn without_profile(text: &str, name: &str) -> Result<String, String> {
+    let mut document: toml_edit::DocumentMut = text.parse().map_err(|error| format!("{error}"))?;
+    document
+        .get_mut("profile")
+        .and_then(toml_edit::Item::as_table_like_mut)
+        .and_then(|profiles| profiles.remove(name))
+        .ok_or_else(|| format!("no profile {name}"))?;
+    Ok(document.to_string())
 }
 
 impl Flag {
@@ -2810,6 +2894,7 @@ pub fn install_title(settings: &Settings, decided: &Decided, measurement: bool) 
     runtime.frame_generation |= s.live_upscaling() && gpu.ngx.as_ref().is_some_and(|libs| libs.reconstruction);
     pengvin_runtime::settings::install(runtime, title);
     pengvin_game::ultrawide::center_hud(s.display.hud_placement == HudPlacement::Centered);
+    pengvin_game::ultrawide::frame_cutscenes(s.display.cutscenes.into());
     for name in pengvin_core::switch::unknown(&s.dev.gpu) {
         tracing::warn!("{}{name} is not in this build", pengvin_core::switch::PREFIX);
     }

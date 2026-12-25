@@ -381,6 +381,19 @@ impl Target {
         self.recode && self.native_lanes() && !self.nvidia_shapes && !self.mesh_via_compute
     }
 
+    /// Whether this is NVK reading the title's memory at its own addresses and images by their numbers.
+    pub fn on_nvk(&self) -> bool {
+        self.nvk_ir
+            && self.lane_ir
+            && self.image_handles
+            && self.addresses == Addresses::Direct
+            && self.descriptors == Descriptors::Indexed
+    }
+
+    pub fn joins_dispatches(&self) -> bool {
+        self.nvk_ir && self.lane_ir && self.image_handles
+    }
+
     pub fn card_buffers(&self) -> bool {
         self.card_formats && matches!(self.gfx, HostGfx::Gfx11 | HostGfx::Gfx12)
     }

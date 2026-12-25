@@ -1,8 +1,10 @@
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 
 use smallvec::SmallVec;
 
 use super::super::bound::{Access, memory_of};
+use super::super::reach::Table;
 use crate::vk::ffi::pass::Units;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18,14 +20,36 @@ pub(in crate::d3d12x) struct Use {
 pub(in crate::d3d12x) struct Slot {
     pub at: u64,
     pub words: [u8; 32],
-    pub access: Access,
     pub write: bool,
+}
+
+#[derive(Clone)]
+pub(in crate::d3d12x) struct Rows {
+    pub base: u64,
+    pub of: Arc<Table>,
+    pub words: Arc<[[u8; 32]]>,
+}
+
+impl Rows {
+    pub(in crate::d3d12x) fn at(&self) -> impl Iterator<Item = u64> + '_ {
+        self.of.slots().iter().map(|&slot| self.base + u64::from(slot))
+    }
+
+    pub(in crate::d3d12x) fn slots(&self) -> impl Iterator<Item = Slot> + '_ {
+        self.at().zip(self.of.written()).zip(self.words.iter()).map(|((at, write), &words)| Slot { at, words, write })
+    }
+
+    pub(in crate::d3d12x) fn span(&self) -> (u64, u64) {
+        let (first, last) = (self.of.slots().first().copied().unwrap_or(0), self.of.slots().last().copied().unwrap_or(0));
+        (self.base + u64::from(first), self.base + u64::from(last) + 32)
+    }
 }
 
 pub(in crate::d3d12x) const STRUCTURES: (u64, u64) = (16, 32);
 
 const NEAR: u64 = 256;
 const LATELY: usize = 6;
+const SHARED: usize = 16;
 const WIDEST: u64 = 1 << 30;
 const MOST: usize = 192;
 const WORDS: usize = 1 << 14;
@@ -68,10 +92,12 @@ pub(in crate::d3d12x) fn made_lately(at: u64) -> bool {
 #[derive(Clone, Default)]
 pub(in crate::d3d12x) struct Uses {
     pub spans: SmallVec<[Use; 8]>,
-    pub slots: SmallVec<[Slot; 2]>,
+    pub tables: SmallVec<[Rows; 1]>,
+    pub slots: SmallVec<[Slot; 1]>,
     pub unnamed_constants: Units,
     pub unnamed_reads: Units,
     pub unnamed_writes: Units,
+    pub kept: bool,
     pub ticket: u32,
 }
 
@@ -147,9 +173,26 @@ impl Uses {
         self.spans.extend(reads);
     }
 
+    pub(in crate::d3d12x) fn named(&self) -> impl Iterator<Item = (Slot, Access)> + '_ {
+        self.tables.iter().flat_map(Rows::slots).chain(self.slots.iter().copied()).filter_map(|slot| {
+            let access = memory_of(&slot.words)?;
+            access.span.is_none_or(|(_, bytes)| bytes <= WIDEST).then_some((slot, access))
+        })
+    }
+
+    pub(in crate::d3d12x) fn without_rows(&self) -> Self {
+        Self { spans: self.spans.clone(), tables: SmallVec::new(), slots: SmallVec::new(), ..*self }
+    }
+
     pub(in crate::d3d12x) fn units(&self) -> Units {
         let unnamed = self.unnamed_constants.with(self.unnamed_reads).with(self.unnamed_writes);
         self.spans.iter().fold(unnamed, |all, held| all.with(held.units))
+    }
+
+    pub(in crate::d3d12x) fn drop_read(&mut self, start: u64, bytes: u64, units: Units) -> bool {
+        let read = Use { start, end: start.saturating_add(bytes), units, write: false, whole: false };
+        let at = self.spans.iter().rposition(|held| *held == read);
+        at.map(|at| self.spans.swap_remove(at)).is_some()
     }
 
     pub(in crate::d3d12x) fn cover(&mut self, start: u64, bytes: u64, units: Units) {
@@ -161,12 +204,24 @@ impl Uses {
     }
 
     pub(in crate::d3d12x) fn slot(&mut self, at: u64, words: [u8; 32], units: Units, write: bool) -> Option<()> {
-        let access = memory_of(&words).filter(|access| access.span.is_none_or(|(_, bytes)| bytes <= WIDEST))?;
-        if let Some((start, bytes)) = access.span {
-            self.add(start, bytes, units, write);
-        }
-        self.slots.push(Slot { at, words, access, write });
+        self.row(words, units, write)?;
+        self.slots.push(Slot { at, words, write });
         Some(())
+    }
+
+    pub(in crate::d3d12x) fn take_in(&mut self, other: Self) {
+        for span in other.spans {
+            if span.whole {
+                self.spans.push(span);
+            } else if !self.spans.iter().take(SHARED).any(|held| *held == span) {
+                self.add(span.start, span.end - span.start, span.units, span.write);
+            }
+        }
+        self.tables.extend(other.tables);
+        self.slots.extend(other.slots);
+        self.unnamed_constants = self.unnamed_constants.with(other.unnamed_constants);
+        self.unnamed_reads = self.unnamed_reads.with(other.unnamed_reads);
+        self.unnamed_writes = self.unnamed_writes.with(other.unnamed_writes);
     }
 
     pub(in crate::d3d12x) fn unnamed(&mut self, units: Units, write: bool) {

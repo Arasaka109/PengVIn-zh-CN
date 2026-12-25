@@ -41,7 +41,7 @@ fn asked(f: &Func, opts: &ShaderOptions) -> Made<Func> {
     if opts.stage != ShaderStage::Compute
         || opts.wave64
         || opts.dispatch_threads
-        || opts.dispatch_grid
+        || opts.dispatch_rows
         || f.paired
         || f.joined != 0
         || family::threads(f, opts) != LANES

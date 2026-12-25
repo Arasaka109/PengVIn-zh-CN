@@ -9,7 +9,7 @@ const TRANSFORM_SKIN: [u8; 32] = [
 
 pub(super) fn mesh_abi(opts: &ShaderOptions, vgprs: u16) -> bool {
     let target = &opts.target;
-    let supported = target.native_lanes() && target.native_mix_f16 && target.turns && target.f2i_sat;
+    let supported = target.on_nvk() || target.native_lanes() && target.native_mix_f16 && target.turns && target.f2i_sat;
     supported
         && opts.wave64
         && opts.vgprs == vgprs

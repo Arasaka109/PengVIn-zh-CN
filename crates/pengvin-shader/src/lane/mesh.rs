@@ -11,7 +11,7 @@ use crate::ir::builder::{Builder, StructKind};
 use crate::ir::ops::*;
 use crate::native::clip_distances;
 use crate::spirv::{
-    CULL_AHEAD, CULL_BEHIND, CULL_OUTSIDE, CULL_SMALL, MESH_SHAPE_WORD, MeshStream, MeshTopology, STREAM_ADDRESS, STREAM_FIRST_GROUP,
+    CULL_AHEAD, CULL_BEHIND, CULL_OUTSIDE, CULL_SMALL, MESH_SHAPE_WORD, MeshStream, MeshTopology, STREAM_FIRST_GROUP,
     ShaderOptions, ShaderStage, mesh_stream as stream, param_places,
 };
 
@@ -27,6 +27,9 @@ const LAST_VERTEX: u32 = 255;
 const MOST_OUTPUT: u32 = 32 << 10;
 const WIDEST: f32 = 8192.0;
 const SNAP: f32 = 1.0 / 128.0;
+const MOST_PLIES: u32 = 4;
+const PLIED_WORK: u32 = 3600;
+const PAIR: u32 = 2 * LANES;
 
 pub(super) fn geometry(opts: &ShaderOptions) -> bool {
     matches!(opts.stage, ShaderStage::Mesh | ShaderStage::Vertex)
@@ -110,7 +113,10 @@ impl Lane<'_> {
             self.begin_with(Reg::Scalar(3), info);
             let index = self.input(Input::Index);
             self.begin_with(Reg::Word(0), index);
-            let group = self.input(Input::GroupId(0));
+            let group = match self.rows {
+                Some((group, _)) => group,
+                None => self.input(Input::GroupId(0)),
+            };
             self.begin_with(Reg::Word(5), group);
             return Ok(());
         }
@@ -765,6 +771,16 @@ struct Body {
     cut: At,
     end: End,
     region: Vec<At>,
+    graph: Graph,
+}
+
+impl Body {
+    fn take(f: &mut Func, cut: At, end: End, region: Vec<At>) -> Self {
+        f.blocks[cut as usize].end = end;
+        let graph = Graph::of(f);
+        f.blocks[cut as usize].end = End::Open;
+        Self { cut, end, region, graph }
+    }
 }
 
 fn work(f: &Func, outputs: &[V], known: &HashMap<V, V>) -> Option<u32> {
@@ -849,29 +865,42 @@ struct Lap {
     lane: V,
     total: V,
     gate: Option<(At, At, V)>,
+    plies: u32,
 }
 
 impl Lap {
-    fn open(f: &mut Func, at: At, count: V, most: u32) -> Self {
+    fn open(f: &mut Func, at: At, count: V, most: u32, plies: u32) -> Self {
         let thread = f.u(Op::Input(Input::Thread), &[]);
-        if most <= LANES {
-            return Self { at, lane: thread, total: f.word(0), gate: None };
+        if most <= plies * LANES {
+            return Self { at, lane: thread, total: f.word(0), gate: None, plies };
         }
         let (head, inside, after) = (f.block(), f.block(), f.block());
         f.end(at, End::Jump(head));
         let (base, total) = (f.phi(head, Ty::U32), f.phi(head, Ty::U32));
         let on = f.b(Op::UCmp(Cmp::Gt), &[count, base]);
         f.end(head, End::If(on, inside, after));
-        let laps = f.word((most.next_power_of_two() - 1) & !(LANES - 1));
+        let laps = f.word((most.next_power_of_two() - 1) & !(plies * LANES - 1));
         let first = f.u(Op::And, &[base, laps]);
         let lane = f.u(Op::IAdd, &[first, thread]);
-        Self { at: inside, lane, total, gate: Some((head, after, base)) }
+        Self { at: inside, lane, total, gate: Some((head, after, base)), plies }
+    }
+
+    fn lanes(&self, f: &mut Func) -> Vec<V> {
+        (0..self.plies)
+            .map(|ply| match ply {
+                0 => self.lane,
+                _ => {
+                    let past = f.word(ply * LANES);
+                    f.u(Op::IAdd, &[self.lane, past])
+                }
+            })
+            .collect()
     }
 
     fn close(self, f: &mut Func, at: At, more: V) -> (At, V) {
         let Some((head, after, base)) = self.gate else { return (at, more) };
         f.end(at, End::Jump(head));
-        let (zero, step) = (f.word(0), f.word(LANES));
+        let (zero, step) = (f.word(0), f.word(self.plies * LANES));
         let next = f.u(Op::IAdd, &[base, step]);
         f.insts[base.0 as usize].args = Args::from_slice(&[zero, next]);
         f.insts[self.total.0 as usize].args = Args::from_slice(&[zero, more]);
@@ -882,7 +911,7 @@ impl Lap {
         f.b(Op::UCmp(Cmp::Gt), &[count, self.lane])
     }
 
-    fn pack(&self, f: &mut Func, at: At, on: V) -> (V, V) {
+    fn pack(&self, f: &mut Func, at: At, on: V, total: V) -> (V, V) {
         let word = f.anchor(at, Op::MaskWord(0), Ty::U32, &[on]);
         let thread = f.u(Op::Input(Input::Thread), &[]);
         let (one, all) = (f.word(1), f.word(u32::MAX));
@@ -890,7 +919,7 @@ impl Lap {
         let below = f.u(Op::IAdd, &[own, all]);
         let before = f.u(Op::And, &[word, below]);
         let [before, count] = [before, word].map(|word| f.u(Op::BitCount, &[word]));
-        (f.u(Op::IAdd, &[self.total, before]), f.u(Op::IAdd, &[self.total, count]))
+        (f.u(Op::IAdd, &[total, before]), f.u(Op::IAdd, &[total, count]))
     }
 }
 
@@ -898,6 +927,267 @@ struct Parts<'a> {
     body: &'a Body,
     known: &'a HashMap<V, V>,
     counts: [V; 2],
+    even: &'a [bool],
+}
+
+/// How many laps of 32 go through one body side by side, so that they wait for memory together.
+fn plies(f: &Func, parts: &Parts<'_>, outs: &[V], most: u32, opts: &ShaderOptions) -> u32 {
+    let wanted = most.div_ceil(LANES).next_power_of_two().min(MOST_PLIES);
+    if wanted == 1 || outs.is_empty() || !opts.target.tunes(super::PLIED_MESHES) {
+        return 1;
+    }
+    match work(f, outs, parts.known) {
+        Some(work) if work * wanted <= PLIED_WORK => wanted,
+        Some(work) if work * 2 <= PLIED_WORK => 2,
+        _ => 1,
+    }
+}
+
+/// Where two ways meet again. `on` says which plies came by the first; `other` is the block whose edge leads
+/// here when none did, or with a `middle`, when every ply that wants the second way still has to take it.
+struct Fork {
+    other: At,
+    middle: Option<At>,
+    on: Vec<V>,
+}
+
+struct Arms {
+    join: At,
+    yes: Option<At>,
+    no: Option<At>,
+}
+
+fn arms(f: &Func, g: &Graph, region: &[At], b: At, yes: At, no: At) -> Option<Arms> {
+    let single = |side: At| f.blocks[side as usize].preds == [b];
+    let join = match (single(yes), single(no)) {
+        (true, false) => no,
+        (false, true) => yes,
+        (true, true) => {
+            let mut met = region.iter().copied().filter(|&at| g.idom[at as usize] == b && at != yes && at != no);
+            let join = met.next()?;
+            if met.next().is_some() {
+                return None;
+            }
+            join
+        }
+        (false, false) => return None,
+    };
+    let preds = &f.blocks[join as usize].preds;
+    if preds.len() != 2 {
+        return None;
+    }
+    let last = |side: At| {
+        if side == join {
+            return Some(None);
+        }
+        let last = preds.iter().copied().find(|&p| g.dominates(side, p))?;
+        (f.blocks[last as usize].end == End::Jump(join)).then_some(Some(last))
+    };
+    Some(Arms { join, yes: last(yes)?, no: last(no)? })
+}
+
+fn speculative(op: Op) -> bool {
+    matches!(op, Op::Typed { coherent: false, .. } | Op::Fetch { .. } | Op::ImageRead { coherent: false, .. })
+}
+
+/// Lays the body down once for all plies. A way that only some of them take is taken where any does: its reads
+/// and outputs keep the ply's own condition, and what it leaves is picked by it.
+fn braid(f: &mut Func, body: &Body, entry: At, froms: &[HashMap<V, V>], outs: &[V], even: &[bool]) -> Option<(Vec<At>, Vec<HashSet<V>>)> {
+    let map: HashMap<At, At> = body.region.iter().map(|&b| (b, f.block())).collect();
+    let place: HashMap<At, usize> = body.region.iter().enumerate().map(|(k, &b)| (b, k)).collect();
+    let mut swaps: Vec<Swap<'_>> = froms.iter().map(Swap::new).collect();
+    let mut made = vec![HashSet::default(); froms.len()];
+    let mut ways: HashMap<At, Vec<V>> = HashMap::default();
+    let mut forks: HashMap<At, Fork> = HashMap::default();
+    let mut detours: HashMap<At, At> = HashMap::default();
+    let mut doors: HashMap<At, At> = HashMap::default();
+    let g = &body.graph;
+    let mut ends = Vec::new();
+    let steps = std::iter::once((body.cut, None)).chain(body.region.iter().map(|&b| (b, Some(b))));
+    for (b, copied) in steps.collect::<Vec<_>>() {
+        let to = match copied {
+            None => entry,
+            Some(b) => {
+                let to = map[&b];
+                let preds = f.blocks[b as usize].preds.clone();
+                let door = doors.get(&b).copied();
+                let new = |p: &At| door.or(detours.get(p).copied()).unwrap_or_else(|| if *p == body.cut { entry } else { map[p] });
+                f.blocks[to as usize].preds = preds.iter().map(new).collect();
+                if !ways.contains_key(&b) && let Some(way) = ways.get(&g.idom[b as usize]).cloned() {
+                    ways.insert(b, way);
+                }
+                let fork = forks.remove(&b).map(|fork| (preds.iter().position(|&p| p == fork.other).unwrap(), fork));
+                for p in f.blocks[b as usize].phis.clone() {
+                    if froms[0].contains_key(&p) {
+                        continue;
+                    }
+                    let (ty, old) = (f.ty(p), Args::from_slice(f.args(p)));
+                    let mut first: Option<(Args, V)> = None;
+                    for (ply, swap) in swaps.iter_mut().enumerate() {
+                        let mut args: Args = old.iter().map(|&a| swap.map(f, a)).collect();
+                        if let Some((at, Fork { middle, on, .. })) = &fork {
+                            match middle {
+                                None => args[1 - at] = f.select(on[ply], args[1 - at], args[*at]),
+                                Some(middle) if args[0] != args[1] => {
+                                    let (hole, came) = (f.undef(ty), args[1 - at]);
+                                    let held = f.phi(*middle, ty);
+                                    f.insts[held.0 as usize].args = Args::from_slice(&[hole, came]);
+                                    args[1 - at] = held;
+                                    args[*at] = f.select(on[ply], held, args[*at]);
+                                }
+                                Some(_) => {}
+                            }
+                        }
+                        let own = match &first {
+                            Some((known, own)) if *known == args => *own,
+                            _ if args.iter().all(|&a| a == args[0]) => args[0],
+                            _ => {
+                                let own = f.phi(to, ty);
+                                f.insts[own.0 as usize].args = args.clone();
+                                own
+                            }
+                        };
+                        first.get_or_insert((args, own));
+                        swap.keep(p, own);
+                    }
+                }
+                let way = ways.get(&b).cloned();
+                for v in f.blocks[b as usize].body.clone() {
+                    let shown = shows(f.op(v));
+                    if shown && !outs.contains(&v) || froms[0].contains_key(&v) {
+                        continue;
+                    }
+                    let (op, ty, exact, guard) = {
+                        let inst = &f.insts[v.0 as usize];
+                        (inst.op, inst.ty, inst.exact, inst.guard)
+                    };
+                    let old = Args::from_slice(f.args(v));
+                    let mut first: Option<(Args, Option<V>, V)> = None;
+                    for (ply, swap) in swaps.iter_mut().enumerate() {
+                        let mut args: Args = old.iter().map(|&a| swap.map(f, a)).collect();
+                        let mut guard = guard.map(|g| swap.map(f, g)).filter(|&g| !f.is(g, 1));
+                        if let Some(way) = way.as_ref().filter(|_| !speculative(op)) {
+                            guard = Some(guard.map_or(way[ply], |g| f.and(g, way[ply])));
+                        }
+                        if matches!(op, Op::Memory { .. }) && let Some(on) = guard.take() {
+                            args[1] = f.and(args[1], on);
+                        }
+                        let own = match &first {
+                            Some((known, on, own)) if !shown && *known == args && *on == guard => *own,
+                            _ => {
+                                let own = f.anchor(to, op, ty, &args);
+                                f.insts[own.0 as usize].exact = exact;
+                                f.only_where(own, guard);
+                                if shown {
+                                    made[ply].insert(own);
+                                }
+                                own
+                            }
+                        };
+                        first.get_or_insert((args, guard, own));
+                        swap.keep(v, own);
+                    }
+                }
+                to
+            }
+        };
+        let end = if copied.is_some() { f.blocks[b as usize].end } else { body.end };
+        let ahead = |to: At| place.get(&to).is_some_and(|&at| copied.is_none_or(|b| at > place[&b]));
+        f.blocks[to as usize].end = match end {
+            End::Stop | End::Open => {
+                ends.push(to);
+                End::Open
+            }
+            End::Jump(next) if ahead(next) => End::Jump(detours.get(&b).copied().unwrap_or(map[&next])),
+            End::If(c, yes, no) if ahead(yes) && ahead(no) => {
+                let on: Vec<V> = swaps.iter_mut().map(|swap| swap.map(f, c)).collect();
+                if yes == no || even_of(f, even, c) || on.iter().all(|&own| own == on[0]) {
+                    End::If(on[0], map[&yes], map[&no])
+                } else {
+                    let Arms { join, yes: first, no: second } = arms(f, g, &body.region, b, yes, no)?;
+                    let idle = |f: &Func, side: At, last: Option<At>| {
+                        last.is_none_or(|last| {
+                            let shut = |&v: &V| shows(f.op(v)) && !outs.contains(&v) || froms[0].contains_key(&v);
+                            last == side && f.blocks[side as usize].body.iter().all(shut)
+                        })
+                    };
+                    let off: Vec<V> = on.iter().map(|&own| f.not(own)).collect();
+                    let within = |f: &mut Func, on: &[V]| -> Vec<V> {
+                        match ways.get(&b) {
+                            Some(way) => on.iter().zip(way).map(|(&own, &way)| f.and(own, way)).collect(),
+                            None => on.to_vec(),
+                        }
+                    };
+                    let (taking, leaving) = (within(f, &on), within(f, &off));
+                    let any = |f: &mut Func, on: &[V]| on.iter().copied().reduce(|a, b| f.or(a, b)).unwrap();
+                    let (taken, rest) = (any(f, &taking), any(f, &leaving));
+                    for (side, way) in [(yes, taking), (no, leaving)] {
+                        if side != join {
+                            ways.insert(side, way);
+                        }
+                    }
+                    if idle(f, no, second) {
+                        forks.insert(join, Fork { other: second.unwrap_or(b), middle: None, on });
+                        End::If(taken, map[&yes], map[&no])
+                    } else if idle(f, yes, first) {
+                        forks.insert(join, Fork { other: first.unwrap_or(b), middle: None, on: off });
+                        End::If(rest, map[&no], map[&yes])
+                    } else {
+                        let (last, other) = (first?, second?);
+                        let middle = f.block();
+                        f.blocks[middle as usize].preds = vec![to, map[&last]];
+                        f.blocks[middle as usize].end = End::If(rest, map[&no], map[&join]);
+                        detours.insert(last, middle);
+                        doors.insert(no, middle);
+                        forks.insert(join, Fork { other, middle: Some(middle), on });
+                        End::If(taken, map[&yes], middle)
+                    }
+                }
+            }
+            _ => return None,
+        };
+    }
+    Some((ends, made))
+}
+
+/// Lanes past the count do the last one again, and write the same values to the same place.
+fn visit_plied(
+    f: &mut Func,
+    (at, join): (At, At),
+    parts: &Parts<'_>,
+    outs: &[V],
+    lanes: &[V],
+    on: V,
+    opts: &ShaderOptions,
+) -> Option<Vec<HashSet<V>>> {
+    let index = f.u(Op::Input(Input::Index), &[]);
+    let count = parts.counts[usize::from(per_primitive(f.op(outs[0])))];
+    let own = f.b(Op::UCmp(Cmp::Gt), &[count, index]);
+    let mut facts = Facts::default();
+    learn(f, &mut facts, own, true);
+    let facts: Vec<(V, V)> = facts.into_iter().map(|(v, on)| (v, f.yes(on))).collect();
+    let froms: Vec<HashMap<V, V>> = lanes
+        .iter()
+        .map(|&lane| {
+            let mut from = parts.known.clone();
+            renumber(f, &mut from, index, lane, opts);
+            from.extend(facts.iter().copied());
+            from
+        })
+        .collect();
+    let entry = f.block();
+    let (ends, made) = braid(f, parts.body, entry, &froms, outs, parts.even)?;
+    f.end(at, End::If(on, entry, join));
+    for last in ends {
+        f.end(last, End::Jump(join));
+    }
+    Some(made)
+}
+
+fn held_back(f: &mut Func, lanes: &[V], count: V) -> Vec<V> {
+    let less = f.word(u32::MAX);
+    let last = f.u(Op::IAdd, &[count, less]);
+    lanes.iter().map(|&lane| f.u(Op::UMin, &[lane, last])).collect()
 }
 
 fn visit(f: &mut Func, (at, join): (At, At), parts: &Parts<'_>, outs: &[V], (lane, on): (V, V), opts: &ShaderOptions) {
@@ -932,7 +1222,7 @@ fn visit(f: &mut Func, (at, join): (At, At), parts: &Parts<'_>, outs: &[V], (lan
     }
 }
 
-fn carried(f: &mut Func, (at, join): (At, At), corners: usize) -> Args {
+fn carried(f: &mut Func, (at, join): (At, At), corners: usize, own: Option<&HashSet<V>>) -> Args {
     let (zero, no) = (f.word(0), f.yes(false));
     let none: Args = std::iter::repeat_n(zero, corners).chain([no]).collect();
     let g = Graph::of(f);
@@ -956,7 +1246,7 @@ fn carried(f: &mut Func, (at, join): (At, At), corners: usize) -> Args {
         let body = std::mem::take(&mut f.blocks[b as usize].body);
         let mut kept = Vec::with_capacity(body.len());
         for v in body {
-            if f.op(v) != Op::Triangle {
+            if f.op(v) != Op::Triangle || own.is_some_and(|own| !own.contains(&v)) {
                 kept.push(v);
                 continue;
             }
@@ -1098,10 +1388,186 @@ fn faces(f: &mut Func, b: At, ends: &[V], opts: &ShaderOptions) -> (V, [V; 3]) {
     (f.not(gone), corners.map(|corner| corner[0]))
 }
 
+struct Outs<'a> {
+    of: &'a [V],
+    count: V,
+    most: u32,
+    listed: Option<V>,
+    cull: bool,
+}
+
+/// Where more than a pair of laps is left, the plies share one body, and a smaller group goes round as before.
+fn crowded(f: &mut Func, at: At, count: V) -> (At, At, At) {
+    let (many, few, after) = (f.block(), f.block(), f.block());
+    let pair = f.word(PAIR);
+    let more = f.b(Op::UCmp(Cmp::Gt), &[count, pair]);
+    f.end(at, End::If(more, many, few));
+    (many, few, after)
+}
+
+fn vertices_of(f: &mut Func, at: At, parts: &Parts<'_>, outs: &Outs<'_>, opts: &ShaderOptions) -> At {
+    let plies = plies(f, parts, outs.of, outs.most, opts);
+    if plies > 1 {
+        let start = f.blocks.len();
+        let split = outs.most > PAIR;
+        let (many, few, after) = if split { crowded(f, at, outs.count) } else { (at, at, NONE) };
+        let held = f.blocks[many as usize].body.len();
+        if let Some(end) = vertices_in(f, many, parts, outs, plies, opts) {
+            if !split {
+                return end;
+            }
+            let pair = Outs { most: PAIR, ..*outs };
+            let last = vertices_in(f, few, parts, &pair, 1, opts).unwrap();
+            f.end(end, End::Jump(after));
+            f.end(last, End::Jump(after));
+            return after;
+        }
+        f.blocks[many as usize].body.truncate(held);
+        f.blocks.truncate(start);
+        f.blocks[at as usize].end = End::Open;
+    }
+    vertices_in(f, at, parts, outs, 1, opts).unwrap()
+}
+
+fn vertices_in(f: &mut Func, at: At, parts: &Parts<'_>, outs: &Outs<'_>, plies: u32, opts: &ShaderOptions) -> Option<At> {
+    let Outs { of, count, most, listed, cull } = *outs;
+    let start = f.blocks.len();
+    let lap = Lap::open(f, at, count, most, plies);
+    let join = f.block();
+    let on = lap.within(f, count);
+    let vertex = |f: &mut Func, lane: V| match listed {
+        None => lane,
+        Some(list) => {
+            let from = f.u(Op::IAdd, &[lane, list]);
+            let lane = f.anchor(lap.at, Op::LoadShared, Ty::U32, &[from]);
+            let last = f.word(LAST_VERTEX);
+            f.u(Op::And, &[lane, last])
+        }
+    };
+    if plies == 1 {
+        let lane = vertex(f, lap.lane);
+        visit(f, (lap.at, join), parts, of, (lane, on), opts);
+    } else {
+        let lanes = lap.lanes(f);
+        let lanes: Vec<V> = held_back(f, &lanes, count).into_iter().map(|lane| vertex(f, lane)).collect();
+        visit_plied(f, (lap.at, join), parts, of, &lanes, on, opts)?;
+    }
+    if cull {
+        tell_corners(f, start, opts);
+    }
+    let zero = f.word(0);
+    Some(lap.close(f, join, zero).0)
+}
+
+struct Faces<'a> {
+    of: &'a [V],
+    beside: &'a [V],
+    counts: [V; 2],
+    most: u32,
+    cull: bool,
+    marks: bool,
+}
+
+fn triangles_of(f: &mut Func, at: At, parts: &Parts<'_>, faces: &Faces<'_>, opts: &ShaderOptions) -> (At, V) {
+    let plies = plies(f, parts, faces.of, faces.most, opts);
+    if plies > 1 {
+        let start = f.blocks.len();
+        let split = faces.most > PAIR;
+        let (many, few, after) = if split { crowded(f, at, faces.counts[1]) } else { (at, at, NONE) };
+        if let Some((end, total)) = triangles_in(f, many, parts, faces, plies, opts) {
+            if !split {
+                return (end, total);
+            }
+            let pair = Faces { most: PAIR, ..*faces };
+            let (last, less) = triangles_in(f, few, parts, &pair, 1, opts).unwrap();
+            f.end(end, End::Jump(after));
+            f.end(last, End::Jump(after));
+            let sum = f.phi(after, Ty::U32);
+            f.insts[sum.0 as usize].args = Args::from_slice(&[total, less]);
+            return (after, sum);
+        }
+        f.blocks.truncate(start);
+        f.blocks[at as usize].end = End::Open;
+    }
+    triangles_in(f, at, parts, faces, 1, opts).unwrap()
+}
+
+fn triangles_in(f: &mut Func, at: At, parts: &Parts<'_>, all: &Faces<'_>, plies: u32, opts: &ShaderOptions) -> Option<(At, V)> {
+    let Faces { of, beside, counts: [vertices, primitives], most, cull, marks } = *all;
+    let corners = f.args(of[0]).len() - 2;
+    let (yes, seen) = (f.yes(true), f.word(SEEN));
+    let lap = Lap::open(f, at, primitives, most, plies);
+    let join = f.block();
+    let on = lap.within(f, primitives);
+    let lanes = lap.lanes(f);
+    let made = if plies == 1 {
+        visit(f, (lap.at, join), parts, of, (lap.lane, on), opts);
+        None
+    } else {
+        let held = held_back(f, &lanes, primitives);
+        Some(visit_plied(f, (lap.at, join), parts, of, &held, on, opts)?)
+    };
+    let mut found = Vec::new();
+    for (ply, &lane) in lanes.iter().enumerate() {
+        let mut ends = carried(f, (lap.at, join), corners, made.as_ref().map(|made| &made[ply]));
+        let mut live = ends.pop().unwrap();
+        if made.is_some() {
+            let own = f.b(Op::UCmp(Cmp::Gt), &[primitives, lane]);
+            live = f.and(live, own);
+        }
+        for &end in &ends {
+            let real = f.b(Op::UCmp(Cmp::Lt), &[end, vertices]);
+            live = f.and(live, real);
+        }
+        let mut codes = Vec::new();
+        if cull {
+            let (seen, own) = faces(f, join, &ends, opts);
+            live = f.and(live, seen);
+            codes.extend(own);
+        }
+        found.push((lane, ends, live, codes));
+    }
+    let mut more = lap.total;
+    let mut placed = Vec::new();
+    for (_, _, live, _) in &found {
+        let (place, next) = lap.pack(f, join, *live, more);
+        placed.push(place);
+        more = next;
+    }
+    let mut from = join;
+    for ((lane, ends, live, codes), place) in found.into_iter().zip(placed) {
+        let (put, next) = (f.block(), f.block());
+        f.end(from, End::If(live, put, next));
+        let shown: Args = ends.iter().copied().chain([place, yes]).collect();
+        f.anchor(put, Op::Triangle, Ty::None, &shown);
+        if marks {
+            for (&end, code) in ends.iter().zip(codes) {
+                let code = f.u(Op::Or, &[code, seen]);
+                f.anchor(put, Op::StoreShared, Ty::None, &[end, code]);
+            }
+        }
+        if beside.is_empty() {
+            f.end(put, End::Jump(next));
+        } else {
+            let start = f.blocks.len();
+            visit(f, (put, next), parts, beside, (lane, yes), opts);
+            for b in start..f.blocks.len() {
+                for v in f.blocks[b].body.clone() {
+                    if per_primitive(f.op(v)) {
+                        *f.insts[v.0 as usize].args.last_mut().unwrap() = place;
+                    }
+                }
+            }
+        }
+        from = next;
+    }
+    Some(lap.close(f, from, more))
+}
+
 fn meshlet(f: &mut Func, mut at: At, parts: &Parts<'_>, vertex: Vec<V>, triangle: Vec<V>, opts: &ShaderOptions) -> At {
     let most = limits(opts);
     let [vertices, primitives] = parts.counts.map(|v| Swap::new(parts.known).map(f, v));
-    let (zero, yes, seen) = (f.word(0), f.yes(true), f.word(SEEN));
+    let (zero, seen) = (f.word(0), f.word(SEEN));
     let cull = culls(opts) && vertex.iter().any(|&v| f.op(v) == Op::Position);
     let (first, later): (Vec<V>, Vec<V>) = if cull && worth_apart(f, &vertex, parts.known) {
         vertex.into_iter().partition(|&v| placed(f.op(v)))
@@ -1109,94 +1575,61 @@ fn meshlet(f: &mut Func, mut at: At, parts: &Parts<'_>, vertex: Vec<V>, triangle
         (vertex, Vec::new())
     };
     if !first.is_empty() {
-        let start = f.blocks.len();
-        let lap = Lap::open(f, at, vertices, most[0]);
-        let join = f.block();
-        let on = lap.within(f, vertices);
-        visit(f, (lap.at, join), parts, &first, (lap.lane, on), opts);
-        if cull {
-            tell_corners(f, start, opts);
-        }
-        at = lap.close(f, join, zero).0;
+        at = vertices_of(f, at, parts, &Outs { of: &first, count: vertices, most: most[0], listed: None, cull }, opts);
     }
 
     let (faced, beside): (Vec<V>, Vec<V>) = triangle.into_iter().partition(|&v| f.op(v) == Op::Triangle);
-    let corners = f.args(faced[0]).len() - 2;
-    let lap = Lap::open(f, at, primitives, most[1]);
-    let join = f.block();
-    let on = lap.within(f, primitives);
-    visit(f, (lap.at, join), parts, &faced, (lap.lane, on), opts);
-    let mut ends = carried(f, (lap.at, join), corners);
-    let mut live = ends.pop().unwrap();
-    for &end in &ends {
-        let real = f.b(Op::UCmp(Cmp::Lt), &[end, vertices]);
-        live = f.and(live, real);
-    }
-    let mut codes = Vec::new();
-    if cull {
-        let (seen, own) = faces(f, join, &ends, opts);
-        live = f.and(live, seen);
-        codes.extend(own);
-    }
-    let (place, more) = lap.pack(f, join, live);
-    let (put, next) = (f.block(), f.block());
-    f.end(join, End::If(live, put, next));
-    let shown: Args = ends.iter().copied().chain([place, yes]).collect();
-    f.anchor(put, Op::Triangle, Ty::None, &shown);
-    if !later.is_empty() {
-        for (&end, code) in ends.iter().zip(codes) {
-            let code = f.u(Op::Or, &[code, seen]);
-            f.anchor(put, Op::StoreShared, Ty::None, &[end, code]);
-        }
-    }
-    if beside.is_empty() {
-        f.end(put, End::Jump(next));
-    } else {
-        let start = f.blocks.len();
-        visit(f, (put, next), parts, &beside, (lap.lane, yes), opts);
-        for b in start..f.blocks.len() {
-            for v in f.blocks[b].body.clone() {
-                if per_primitive(f.op(v)) {
-                    *f.insts[v.0 as usize].args.last_mut().unwrap() = place;
-                }
-            }
-        }
-    }
-    let (after, total) = lap.close(f, next, more);
+    let counts = [vertices, primitives];
+    let faces = Faces { of: &faced, beside: &beside, counts, most: most[1], cull, marks: !later.is_empty() };
+    let (after, total) = triangles_of(f, at, parts, &faces, opts);
     f.anchor(after, Op::Counts, Ty::None, &[vertices, total]);
     if later.is_empty() {
         return after;
     }
 
-    let lap = Lap::open(f, after, vertices, most[0]);
-    let own = lap.within(f, vertices);
-    let code = f.anchor(lap.at, Op::LoadShared, Ty::U32, &[lap.lane]);
-    let used = f.u(Op::And, &[code, seen]);
-    let used = f.b(Op::UCmp(Cmp::Ne), &[used, zero]);
-    let used = f.and(own, used);
     if most[0] <= LANES {
+        let lap = Lap::open(f, after, vertices, most[0], 1);
+        let own = lap.within(f, vertices);
+        let code = f.anchor(lap.at, Op::LoadShared, Ty::U32, &[lap.lane]);
+        let used = f.u(Op::And, &[code, seen]);
+        let used = f.b(Op::UCmp(Cmp::Ne), &[used, zero]);
+        let used = f.and(own, used);
         let join = f.block();
         visit(f, (lap.at, join), parts, &later, (lap.lane, used), opts);
         return join;
     }
     let list = f.word(LIST * row(opts));
-    let (place, more) = lap.pack(f, lap.at, used);
-    let (keep, next) = (f.block(), f.block());
-    f.end(lap.at, End::If(used, keep, next));
-    let to = f.u(Op::IAdd, &[place, list]);
-    f.anchor(keep, Op::StoreShared, Ty::None, &[to, lap.lane]);
-    f.end(keep, End::Jump(next));
-    let (after, total) = lap.close(f, next, more);
-
-    let lap = Lap::open(f, after, total, most[0]);
-    let on = lap.within(f, total);
-    let from = f.u(Op::IAdd, &[lap.lane, list]);
-    let lane = f.anchor(lap.at, Op::LoadShared, Ty::U32, &[from]);
-    let last = f.word(LAST_VERTEX);
-    let lane = f.u(Op::And, &[lane, last]);
-    let join = f.block();
-    visit(f, (lap.at, join), parts, &later, (lane, on), opts);
-    lap.close(f, join, zero).0
+    let plies = if opts.target.tunes(super::PLIED_MESHES) { most[0].div_ceil(LANES).next_power_of_two().min(MOST_PLIES) } else { 1 };
+    let lap = Lap::open(f, after, vertices, most[0], plies);
+    let lanes = lap.lanes(f);
+    let used: Vec<V> = lanes
+        .iter()
+        .map(|&lane| {
+            let own = f.b(Op::UCmp(Cmp::Gt), &[vertices, lane]);
+            let code = f.anchor(lap.at, Op::LoadShared, Ty::U32, &[lane]);
+            let used = f.u(Op::And, &[code, seen]);
+            let used = f.b(Op::UCmp(Cmp::Ne), &[used, zero]);
+            f.and(own, used)
+        })
+        .collect();
+    let mut more = lap.total;
+    let mut placed = Vec::new();
+    for &used in &used {
+        let (place, next) = lap.pack(f, lap.at, used, more);
+        placed.push(place);
+        more = next;
+    }
+    let mut from = lap.at;
+    for ((lane, used), place) in lanes.into_iter().zip(used).zip(placed) {
+        let (keep, next) = (f.block(), f.block());
+        f.end(from, End::If(used, keep, next));
+        let to = f.u(Op::IAdd, &[place, list]);
+        f.anchor(keep, Op::StoreShared, Ty::None, &[to, lane]);
+        f.end(keep, End::Jump(next));
+        from = next;
+    }
+    let (after, total) = lap.close(f, from, more);
+    vertices_of(f, after, parts, &Outs { of: &later, count: total, most: most[0], listed: Some(list), cull: false }, opts)
 }
 
 fn compose(mut f: Func, opts: &ShaderOptions) -> Result<Func, Refused> {
@@ -1251,7 +1684,8 @@ fn compose(mut f: Func, opts: &ShaderOptions) -> Result<Func, Refused> {
     let (mut at, body, known) = match cut {
         Some(cut) => {
             let region = g.order.iter().copied().filter(|&b| b != cut && g.dominates(cut, b)).collect();
-            let body = Body { cut, end: std::mem::replace(&mut f.blocks[cut as usize].end, End::Open), region };
+            let end = f.blocks[cut as usize].end;
+            let body = Body::take(&mut f, cut, end, region);
             (cut, body, HashMap::default())
         }
         None if ready(&f, &g, verts, exit) && ready(&f, &g, prims, exit) => {
@@ -1265,7 +1699,7 @@ fn compose(mut f: Func, opts: &ShaderOptions) -> Result<Func, Refused> {
             let first = split(&mut f, 0, 0);
             f.blocks[first as usize].preds = vec![0];
             let region: Vec<At> = g.order.iter().map(|&b| if b == 0 { first } else { b }).collect();
-            let body = Body { cut: 0, end: End::Jump(first), region };
+            let body = Body::take(&mut f, 0, End::Jump(first), region);
             let entry = f.block();
             let (ends, mut known) = copy(&mut f, &body, entry, HashMap::default(), &[], false, None);
             let [last] = ends[..] else { return refuse("a mesh that ends in several places") };
@@ -1285,7 +1719,7 @@ fn compose(mut f: Func, opts: &ShaderOptions) -> Result<Func, Refused> {
         return refuse("primitives with no corners");
     }
     if lean(opts) {
-        let parts = Parts { body: &body, known: &known, counts: [verts, prims] };
+        let parts = Parts { body: &body, known: &known, counts: [verts, prims], even: &even };
         at = meshlet(&mut f, at, &parts, vertex, triangle, opts);
     } else {
         let mut real = verts;
@@ -1376,7 +1810,8 @@ fn gather(mut f: Func, opts: &ShaderOptions) -> Result<Func, Refused> {
     if !streams(opts) {
         let outs: Vec<V> = shown.into_iter().map(|(_, v)| v).collect();
         let region = g.order.iter().map(|&b| if b == 0 { first } else { b }).collect();
-        warps(&mut f, Body { cut: 0, end: End::Jump(first), region }, &outs, index, corners, fits, opts);
+        let body = Body::take(&mut f, 0, End::Jump(first), region);
+        warps(&mut f, body, &outs, index, corners, fits, opts);
         return Ok(f);
     }
     f.blocks[0].end = End::Jump(first);
@@ -1690,7 +2125,7 @@ pub(super) fn group_size(f: &Func, opts: &ShaderOptions) -> [u32; 3] {
 
 struct Stream {
     layout: MeshStream,
-    address: u32,
+    place: stream::Place,
 }
 
 #[derive(Default)]
@@ -1719,10 +2154,7 @@ impl Shapes {
 
     pub fn begin(&mut self, b: &mut Builder, group: u32) {
         let Some(layout) = self.layout else { return };
-        let base = stream::base(b);
-        let start = layout.group(b, STREAM_ADDRESS, base);
-        let address = MeshStream::advance(b, start, group, layout.group_bytes());
-        self.stream = Some(Stream { layout, address });
+        self.stream = Some(Stream { layout, place: layout.open(b, group) });
     }
 
     pub fn streamed(&self) -> bool {
@@ -1914,39 +2346,27 @@ impl Shapes {
     }
 
     fn pour(&mut self, b: &mut Builder, opts: &ShaderOptions, op: Op, ids: &[u32]) -> Done {
-        let Some(Stream { layout, address }) = self.stream else { unreachable!() };
+        let Some(Stream { layout, place }) = self.stream else { unreachable!() };
         let (float, four) = Self::vec4(b, false);
         match op {
             Op::Position | Op::Param { .. } => {
                 let value = b.composite_construct(four, &ids[..4]);
                 let target = if let Op::Param { at, .. } = op { 32 + at } else { 12 };
-                if let Some(to) = layout.pointer(b, address, ids[4], target) {
+                if let Some(to) = layout.pointer(b, place, ids[4], target) {
                     b.store_aligned(to, value, 16);
                 }
             }
             Op::Distance { cull, at } => {
                 let n = u32::from(at) + if cull { distances(opts)?.0 } else { 0 };
-                let Some(row) = layout.pointer(b, address, ids[1], 13 + (n / 4) as u8) else { return Ok(()) };
+                let Some(row) = layout.pointer(b, place, ids[1], 13 + (n / 4) as u8) else { return Ok(()) };
                 let ptr = b.ty_ptr(SC_PHYSICAL_STORAGE_BUFFER, float);
                 let c = b.const_u32(n % 4);
                 let to = b.access_chain(ptr, row, &[c]);
                 b.store_aligned(to, ids[0], 4);
             }
             Op::Triangle => {
-                let word = b.ty_u32();
                 let n = ids.len() - 2;
-                let (lane, alive) = (ids[n], ids[n + 1]);
-                let mut packed = ids[0];
-                for (k, &corner) in ids[1..n].iter().enumerate() {
-                    let at = b.const_u32(10 * (k as u32 + 1));
-                    let moved = b.emit_res(OP_SHIFT_LEFT_LOGICAL, word, &[corner, at]);
-                    packed = b.emit_res(OP_BITWISE_OR, word, &[packed, moved]);
-                }
-                let gone = b.const_u32(1 << 31);
-                let packed = b.select(word, alive, packed, gone);
-                if let Some(to) = layout.pointer(b, address, lane, 20) {
-                    b.store_aligned(to, packed, 4);
-                }
+                layout.store_primitive(b, place, ids[n], &ids[..n], ids[n + 1]);
             }
             Op::Counts => {}
             _ => unreachable!("{op:?} is no output"),

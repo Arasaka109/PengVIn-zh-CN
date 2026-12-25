@@ -69,6 +69,8 @@ pub struct Recipe(Box<[Node]>);
 pub struct Touches {
     pub found: Vec<Touch>,
     pub recipe: Recipe,
+    pub flattens: bool,
+    pub flat_writes: bool,
 }
 
 impl Load {
@@ -145,6 +147,8 @@ struct Gather {
     seen: HashSet<Touch>,
     pointers: HashMap<u8, (u32, u32)>,
     found: Vec<Touch>,
+    flattens: bool,
+    flat_writes: bool,
 }
 
 impl Gather {
@@ -205,11 +209,14 @@ impl Gather {
         self.found.push(touch);
     }
 
-    fn descriptor(&mut self, words: &[Value]) -> Option<At> {
+    fn descriptor(&mut self, words: &[Value], write: bool) -> Option<At> {
         if words.iter().take(2).any(|word| word.why().is_some_and(|why| why.cause == Cause::ProgramCounter)) {
             return None;
         }
-        if let Some((lo, hi, more, imm)) = together(words) {
+        let whole = together(words);
+        if let Some((lo, hi, more, imm)) = whole.or_else(|| flattened(words)) {
+            self.flattens |= whole.is_none();
+            self.flat_writes |= whole.is_none() && write;
             if let Some(slot) = slot(lo, hi, more, imm) {
                 return Some(At::Slot(slot));
             }
@@ -266,6 +273,33 @@ fn together(words: &[Value]) -> Option<(&Value, &Value, &Value, i32)> {
     follows.then_some((lo, hi, soffset, *imm))
 }
 
+fn with(value: &Value, op: Op) -> impl Iterator<Item = (&Value, &Value)> {
+    let args = match value.kind() {
+        Kind::Op(held, args) if *held == op => args.as_slice(),
+        _ => &[],
+    };
+    let pair = <&[Value; 2]>::try_from(args).ok();
+    pair.into_iter().flat_map(|[a, b]| [(a, b), (b, a)])
+}
+
+fn flattened(words: &[Value]) -> Option<(&Value, &Value, &Value, i32)> {
+    const STRIDE: u32 = 14 << 16 | 16;
+    const RAW: u32 = 3 << 28;
+    let [low, high, records, modes] = words else { return None };
+    let Kind::Load { lo, hi, soffset, imm, buffer: None } = low.kind() else { return None };
+    let word = |value: &Value, k: i32| {
+        matches!(value.kind(), Kind::Load { lo: a, hi: b, soffset: c, imm: at, buffer: None }
+            if *at == imm.wrapping_add(4 * k) && a == lo && b == hi && c == soffset)
+    };
+    let field = |value: &Value| matches!(value.kind(), Kind::Op(Op::BfeU, args) if word(&args[0], 1) && args[1].as_const() == Some(STRIDE));
+    let stride = |value: &Value| with(value, Op::MaxU).any(|(held, least)| least.as_const() == Some(1) && field(held));
+    let kept = |value: &Value| word(value, 3) || with(value, Op::And).any(|(held, mask)| word(held, 3) && mask.as_const().is_some());
+    let based = with(high, Op::And).any(|(held, mask)| word(held, 1) && mask.as_const().is_some_and(|mask| mask & 0x3fff_ffff == 0xffff));
+    let sized = with(records, Op::Mul).any(|(count, by)| word(count, 2) && stride(by));
+    let raw = with(modes, Op::Or).any(|(held, more)| kept(held) && more.as_const().is_some_and(|more| more & RAW == RAW));
+    (based && sized && raw).then_some((lo, hi, soffset, *imm))
+}
+
 fn slot(lo: &Value, hi: &Value, more: &Value, imm: i32) -> Option<Load> {
     let (Kind::Start(base), Some(0)) = (lo.kind(), hi.as_const()) else { return None };
     let (index, more) = match more.as_const() {
@@ -316,7 +350,7 @@ pub fn touches(code: &[u8], wave64: bool) -> Touches {
     let Ok(program) = Program::new(code, wave64) else {
         return Touches {
             found: vec![unknown(What::Constants, false), unknown(What::Buffer, false), unknown(What::Buffer, true)],
-            recipe: Recipe::default(),
+            ..Touches::default()
         };
     };
     let mut gather = Gather::default();
@@ -356,7 +390,7 @@ pub fn touches(code: &[u8], wave64: bool) -> Touches {
             _ => return,
         };
         let at = match state.ok().and_then(|state| words(state, of, count)) {
-            Some(words) => gather.descriptor(&words),
+            Some(words) => gather.descriptor(&words, write),
             None => Some(At::Unknown),
         };
         if let Some(at) = at {
@@ -368,5 +402,5 @@ pub fn touches(code: &[u8], wave64: bool) -> Touches {
     for (user, (from, end)) in pointers {
         gather.touch(At::Pointer { user, from, bytes: end - from }, What::Constants, false);
     }
-    Touches { found: gather.found, recipe: Recipe(gather.nodes.into()) }
+    Touches { found: gather.found, recipe: Recipe(gather.nodes.into()), flattens: gather.flattens, flat_writes: gather.flat_writes }
 }

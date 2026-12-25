@@ -55,9 +55,12 @@ pub(crate) struct Counts {
     pub stale_views: u64,
     pub placeholders: u64,
     pub released_unshown: u64,
+    pub view_wait_ns: u64,
+    pub view_wait_n: u64,
+    pub view_wait_max_ns: u64,
 }
 
-const COUNTS: usize = 11;
+const COUNTS: usize = 13;
 const MADE: usize = 0;
 const CLAMPED: usize = 1;
 const UNMADE: usize = 2;
@@ -69,6 +72,8 @@ const PLACEHOLDERS: usize = 7;
 const LATE_SHOWS: usize = 8;
 const REPOINTED_PENDING: usize = 9;
 const RELEASED_UNSHOWN: usize = 10;
+const VIEW_WAIT_NS: usize = 11;
+const VIEW_WAIT_N: usize = 12;
 
 pub(super) struct Entry {
     generation: u64,
@@ -120,6 +125,7 @@ pub(crate) struct HandleViews {
     handles: [Shard; SHARDS],
     next_gen: AtomicU64,
     counts: [AtomicU64; COUNTS],
+    view_wait_max: AtomicU64,
 }
 
 impl HandleViews {
@@ -130,6 +136,7 @@ impl HandleViews {
             handles: std::array::from_fn(|_| Shard(Mutex::new(FastMap::default()))),
             next_gen: AtomicU64::new(0),
             counts: std::array::from_fn(|_| AtomicU64::new(0)),
+            view_wait_max: AtomicU64::new(0),
         }
     }
 
@@ -163,6 +170,9 @@ impl HandleViews {
             stale_views: c(STALE_VIEWS),
             placeholders: c(PLACEHOLDERS),
             released_unshown: c(RELEASED_UNSHOWN),
+            view_wait_ns: c(VIEW_WAIT_NS),
+            view_wait_n: c(VIEW_WAIT_N),
+            view_wait_max_ns: self.view_wait_max.load(Relaxed),
         }
     }
 
@@ -283,6 +293,12 @@ impl HandleViews {
             if let Some((first, texture, _)) = next {
                 change.gone.views.extend(texture.unused_ready());
                 entry.shown = Some((first, texture.clone()));
+                if let Some(since) = entry.waiting {
+                    let ns = since.elapsed().as_nanos() as u64;
+                    self.count(VIEW_WAIT_NS, ns);
+                    self.count(VIEW_WAIT_N, 1);
+                    self.view_wait_max.fetch_max(ns, Relaxed);
+                }
                 entry.waiting = None;
             } else {
                 handles.remove(&handle);

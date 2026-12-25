@@ -37,7 +37,7 @@ impl Source {
     fn selector(&self, words: u32) -> Option<Selector> {
         let choose = |recipe: &Recipe<'_>| {
             let o = &recipe.options;
-            if !matches!(recipe.program, Program::Title) || o.dispatch_grid || o.mesh_rows || o.variants.is_some() {
+            if !matches!(recipe.program, Program::Title) || o.mesh_rows || o.variants.is_some() {
                 return None;
             }
             pengvin_shader::lane::material_word(recipe.source(), o, words)
@@ -199,7 +199,7 @@ impl Binding {
                 }
                 Source::Graphics(Arc::clone(&template.programs), template.state.clone(), targets, template.mip_bias())
             } else {
-                if self.bound.dispatch_grid || self.bound.compute_special || self.bound.native_compute {
+                if self.bound.compute_special || self.bound.native_compute {
                     return None;
                 }
                 Source::Compute(Arc::clone(&pso.compute_template()?.program))

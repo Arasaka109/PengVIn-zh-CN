@@ -41,8 +41,10 @@ pub struct RemapInstancesArgs {
     /// Non-zero: unmapped valid BLAS VAs pass through (in-place host structure); zero: they are zeroed as misses.
     pub passthrough_unmapped: u32,
     pub near_radius: u32,
+    pub room: u32,
+    pub _pad: u32,
 }
-const _: () = assert!(size_of::<RemapInstancesArgs>() == 48);
+const _: () = assert!(size_of::<RemapInstancesArgs>() == 56);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RemapStats {

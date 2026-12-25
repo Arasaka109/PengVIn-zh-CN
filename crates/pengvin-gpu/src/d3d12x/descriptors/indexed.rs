@@ -59,7 +59,7 @@ use pengvin_shader::indexed_abi::{
     BINDING_CELLS, BINDING_GLOBALS, BINDING_SAMPLED_BASE, BINDING_SAMPLERS, BINDING_STORAGE_BASE,
     BINDING_STORED_CELLS, HEADER_PACKED, MAX_CELLS,
     IMG_ATOMIC_NUMBER_WORD, IMG_FLAG_IS_CUBE_ARRAY, IMG_FLAG_IS_R32_ATOMIC, IMG_FLAG_IS_UAV, IMG_MAGIC_HI, IMG_MIN_LOD_WORD,
-    IMG_NUMBER_WORD, IMG_SLOT_MASK, IMAGE_NUMBER_MASK, MAX_SAMPLED_IMAGES, MAX_SAMPLERS, MAX_STORAGE_IMAGES, NUM_COUNT, NUM_F32, NUM_I32,
+    IMG_NUMBER_WORD, IMG_SLOT_MASK, IMG_WIDE, MAX_SAMPLED_IMAGES, MAX_SAMPLERS, MAX_STORAGE_IMAGES, NUM_COUNT, NUM_F32, NUM_I32,
     NUM_U32, RuntimeGlobals, SDIM_1D, SDIM_1D_ARRAY, SDIM_2D, SDIM_2D_ARRAY, SDIM_2DMS, SDIM_2DMS_ARRAY,
     SDIM_3D, SDIM_COUNT, SDIM_CUBE, SDIM_CUBE_ARRAY, TOTAL_BINDINGS, UAV_B5G5R5A1, UDIM_1D,
     UDIM_1D_ARRAY, UDIM_2D_ARRAY, UDIM_2DMS, UDIM_2DMS_ARRAY, UDIM_3D, UDIM_COUNT, UFAM_F32_UNKNOWN, UFAM_I32_UNKNOWN,
@@ -274,6 +274,10 @@ fn set_extent(words: &mut [u32; 8], [width, height, depth]: [u32; 3], base_mip: 
     }
 }
 
+fn four_floats(vk_format: crate::d3d12x::backend::VkFormat) -> u32 {
+    u32::from(vk_format as VkFormat == VK_FORMAT_R32G32B32A32_SFLOAT) << IMG_WIDE.1
+}
+
 fn storage_handle(
     dim: u32,
     class: u32,
@@ -302,7 +306,7 @@ pub(crate) fn is_image_handle(words: &[u32; 8]) -> bool {
     if w0 >> 16 != IMG_MAGIC_HI
         || w0 & 0xFE00 != 0
         || w0 & 0xF >= SDIM_COUNT
-        || words[IMG_NUMBER_WORD..JOINED_WORD].iter().any(|&number| number > if numbers::given() { IMAGE_NUMBER_MASK } else { 0 })
+        || words[IMG_NUMBER_WORD..JOINED_WORD].iter().any(|&word| !numbers::is_number(word))
         || words[JOINED_WORD] != 0 && !JOINED_IMAGES.on() && !LANE.on()
     {
         return false;
@@ -315,7 +319,7 @@ pub(crate) fn is_image_handle(words: &[u32; 8]) -> bool {
         SDIM_1D | SDIM_1D_ARRAY => 0xFFF,
         _ => 0x0FFF_CFFF,
     };
-    if dimensions & !mask != 0 || mip & !0xF_F000 != 0 {
+    if dimensions & !mask != 0 || mip & !(0xF_F000 | 1 << IMG_WIDE.1) != 0 {
         return false;
     }
     let slot = slots & IMG_SLOT_MASK;
@@ -1070,6 +1074,7 @@ impl IndexedDescriptors {
         let class = dxgi_numeric_class(handle_format(key, vk_format));
         let slot = self.image_slot(view, sampled_binding(class, dim))?;
         let mut words = sampled_handle(dim, class, slot, extent, key);
+        words[IMG_WIDE.0] |= four_floats(vk_format);
         self.join(&mut words, slot);
         if let Some(numbers) = &self.numbers {
             words[IMG_NUMBER_WORD] = numbers.image(view, false, slot, words[JOINED_WORD]);
@@ -1109,6 +1114,7 @@ impl IndexedDescriptors {
             .and_then(|atomic| self.image_slot(atomic, storage_binding(atomic_family, udim)))
             .unwrap_or(0);
         let mut words = storage_handle(dim, class, slot, atomic, extent, key.base_mip);
+        words[IMG_WIDE.0] |= four_floats(vk_format);
         self.join(&mut words, slot);
         if let Some(numbers) = &self.numbers {
             words[IMG_NUMBER_WORD] = numbers.image(view, true, slot, words[JOINED_WORD]);
@@ -1429,7 +1435,7 @@ fn literal_sampler_desc(
     if !compare {
         guest.compare = 0;
     }
-    let mut desc = to_vk_sampler_desc(&guest);
+    let mut desc = to_vk_sampler_desc(&SamplerDesc { bias_secondary: 0.0, ..guest });
     indexed_reduction(
         &mut desc,
         sampler_filter_minmax,

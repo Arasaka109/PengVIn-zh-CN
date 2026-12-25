@@ -912,7 +912,10 @@ impl Composer {
             && planes.iter().all(|p| p.space == Space::Srgb && p.image.desc.dxgi_format == 28)
             && shapes[0].rect() == [0, 0, shapes[0].width as i32, shapes[0].height as i32]
             && shapes[0].spot() == [0.0, 0.0, 1.0, 1.0]
-            && placed[0].is_some_and(|p| p.footprint == [1.0, 1.0])
+            && placed[0].is_some_and(|p| {
+                p.footprint == [1.0, 1.0]
+                    || crisp_reduction([shapes[0].width, shapes[0].height], &p)
+            })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1234,6 +1237,14 @@ fn aligned_taps(src: u32, dst: f32) -> Option<u32> {
     let taps = src.div_ceil(dst);
     let extra = src - (taps - 1) * dst;
     dst.is_multiple_of(extra).then_some(taps)
+}
+
+const CRISP_MAX: f32 = 1.34;
+
+fn crisp_reduction(size: [u32; 2], placed: &Placed) -> bool {
+    FILTERS.get(reduction(size, placed)) == Some(&Filter::Aligned(2))
+        && placed.footprint[0] < CRISP_MAX
+        && placed.footprint[1] < CRISP_MAX
 }
 
 fn reduction([width, height]: [u32; 2], placed: &Placed) -> usize {

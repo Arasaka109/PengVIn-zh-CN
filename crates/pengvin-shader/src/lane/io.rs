@@ -3,7 +3,7 @@ use super::ir::*;
 use super::{Refused, refuse};
 use crate::gfx10::Operand;
 use crate::spirv::psin::{AttrMode, Read};
-use crate::spirv::{DispatchRows, MESH_ROW_COUNT, MESH_ROW_WORDS, ShaderStage, mesh_row};
+use crate::spirv::{MESH_ROW_COUNT, MESH_ROW_WORDS, ShaderStage, mesh_row};
 
 type Done = Result<(), Refused>;
 
@@ -25,11 +25,9 @@ impl Lane<'_> {
         let base = self.opts.user_sgpr_base;
         let count = u32::from(self.opts.user_sgpr_count).min(64u32.saturating_sub(base));
         let first = crate::spirv::first_user_sgpr(self.opts);
-        let row = if self.opts.dispatch_grid {
-            Some((self.begin_grid(), DispatchRows::COMMON..usize::MAX))
-        } else {
-            self.opts.mesh_rows.then(|| (self.begin_rows(), MESH_ROW_WORDS))
-        };
+        let row = self.opts.mesh_rows.then(|| (self.begin_rows(), MESH_ROW_WORDS));
+        let table = self.begin_table();
+        let held = self.held_words();
         for s in 0..count {
             let v = match &row {
                 Some((words, own)) if own.contains(&(s as usize)) => {
@@ -37,7 +35,10 @@ impl Lane<'_> {
                     let at = self.f.u(Op::IAdd, &[*words, field]);
                     self.f.u(Op::PushAt, &[at])
                 }
-                _ => self.f.u(Op::Push((base + s) as u8), &[]),
+                _ => match table {
+                    Some(row) if held.contains(&(s as usize)) => self.f.u(Op::Row(s as u8), &[row]),
+                    _ => self.f.u(Op::Push((base + s) as u8), &[]),
+                },
             };
             self.begin_with(Reg::Scalar(first + s as u8), v);
         }
@@ -48,27 +49,6 @@ impl Lane<'_> {
             ShaderStage::Vertex => self.begin_vertex(),
             _ => refuse("a stage the title draws nothing with"),
         }
-    }
-
-    fn begin_grid(&mut self) -> V {
-        let layout = DispatchRows::new(self.opts.user_sgpr_count);
-        let x = self.input(Input::GroupId(0));
-        let mut base = self.f.word(0);
-        let mut words = self.f.word(DispatchRows::COMMON as u32);
-        let mut threads = self.f.word(layout.threads(0) as u32);
-        for (i, slot) in layout.starts().enumerate() {
-            let told = self.f.u(Op::Push(slot as u8), &[]);
-            let start = self.f.u(Op::Not, &[told]);
-            let past = self.f.b(Op::UCmp(Cmp::Ge), &[x, start]);
-            let first = self.f.word(layout.words(i + 1).start as u32);
-            words = self.f.select(past, first, words);
-            base = self.f.select(past, start, base);
-            let count = self.f.word(layout.threads(i + 1) as u32);
-            threads = self.f.select(past, count, threads);
-        }
-        let group = self.f.u(Op::ISub, &[x, base]);
-        self.grid = Some((group, threads));
-        words
     }
 
     fn begin_rows(&mut self) -> V {
@@ -93,10 +73,7 @@ impl Lane<'_> {
     }
 
     fn group(&mut self, k: u8) -> V {
-        match self.grid {
-            Some((group, _)) if k == 0 => group,
-            _ => self.input(Input::GroupId(k)),
-        }
+        if k == 2 && self.opts.dispatch_rows { self.f.word(0) } else { self.input(Input::GroupId(k)) }
     }
 
     fn begin_compute(&mut self) -> Done {
@@ -144,10 +121,7 @@ impl Lane<'_> {
                 let first = self.f.u(Op::IMul, &[group, size]);
                 let local = self.input(Input::LocalId(k));
                 let at = self.f.u(Op::IAdd, &[first, local]);
-                let most = match self.grid {
-                    Some((_, threads)) if k == 0 => self.f.u(Op::PushAt, &[threads]),
-                    _ => self.f.u(Op::Push(crate::spirv::DISPATCH_THREADS as u8 + k), &[]),
-                };
+                let most = self.f.u(Op::Push(crate::spirv::DISPATCH_THREADS as u8 + k), &[]);
                 let inside = self.f.b(Op::UCmp(Cmp::Lt), &[at, most]);
                 live = self.f.and(live, inside);
             }

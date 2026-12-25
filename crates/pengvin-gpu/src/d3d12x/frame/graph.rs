@@ -1,40 +1,79 @@
+use std::cell::RefCell;
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BinaryHeap, HashMap, VecDeque};
-use std::hash::BuildHasherDefault;
-use std::sync::{Arc, Mutex};
+use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
+use std::hash::{BuildHasherDefault, Hash, Hasher};
+use std::sync::Mutex;
 
+use pengvin_core::gpu::nvidia::Plan;
 use smallvec::{SmallVec, smallvec};
 
-use super::super::fence::FenceRef;
-use super::super::list::a8_copy;
 use super::super::sends::{self, Note};
-use super::super::sync::{LANES, Points};
 use super::super::slot_map::FastHasher;
 use super::super::{bound, crumbs};
-use super::areas::{Anywhere, Area, Areas, CROWDED, Late, Log, Made, Of, View};
-use super::clock::{self, Keys};
+use super::areas::{Anywhere, Area, Areas, Late, Log, Of, View};
+use super::cells::Cells;
 use super::closure::Closure;
-use super::cost::{Cost, Costs, Guess, Load};
-use super::memory::{STRUCTURES, Told, Use};
+use super::cost::{Cost, Load};
+use super::link::{Reached, Span, Touched};
+use super::memory::{Rows, STRUCTURES, Slot, Told, Use};
 use super::pass::{Ask, EVERYTHING, Kind, Pass, Place, SHADING, Step};
+use super::schedule::{Planned, Steps, Turn};
 use super::{fuse, hits, order};
 use crate::um::{self, Backing};
 use crate::vk::ffi::pass::{Stale, Units};
-use crate::vk::ffi::{VkCommandBuffer, VkSemaphore};
-
-pub(in crate::d3d12x) type Steps = Arc<Recorded>;
 
 #[derive(Default)]
-pub(in crate::d3d12x) struct Recorded {
+pub(super) struct Recorded {
     steps: Vec<Step>,
     acts: Vec<Act>,
     asks: Vec<Asked>,
-    named: Vec<Named>,
+    named: Vec<Touch>,
     ranges: Vec<(u64, u64)>,
     wrote: Vec<u32>,
-    slots: Vec<(u64, u32, u32)>,
+    rows: Vec<u32>,
     words: Vec<(u64, u32)>,
+    placed: Vec<(u64, u32)>,
     by: Vec<(u32, u32)>,
+}
+
+pub(super) struct Shape {
+    pub words: Vec<u64>,
+    pub soft: bool,
+}
+
+#[derive(Default)]
+pub(super) struct Look {
+    rows: Vec<[u8; 32]>,
+    words: Vec<Option<u32>>,
+}
+
+#[derive(Default)]
+struct Reading {
+    at: Vec<u64>,
+    rows: Vec<[u8; 32]>,
+    lost: Vec<bool>,
+    seen: HashSet<(usize, u64), BuildHasherDefault<FastHasher>>,
+}
+
+impl Reading {
+    fn read(&mut self) {
+        crumbs::peek_rows(&self.at, &mut self.rows, &mut self.lost);
+    }
+}
+
+thread_local! {
+    static READING: RefCell<Reading> = RefCell::default();
+}
+
+struct Taken<'a>(Option<&'a [[u8; 32]]>);
+
+impl<'a> Taken<'a> {
+    fn next(&mut self, given: &'a [[u8; 32]]) -> &'a [[u8; 32]] {
+        let Some(left) = &mut self.0 else { return given };
+        let (now, rest) = left.split_at(given.len());
+        *left = rest;
+        now
+    }
 }
 
 enum Act {
@@ -52,32 +91,24 @@ struct Run {
     steps: std::ops::Range<usize>,
     named: std::ops::Range<usize>,
     kind: Kind,
-    guess: Guess,
+    cost: Cost,
     units: Units,
     made: Units,
     unknown: Units,
     reads: Units,
     constants: Units,
     bytes: u64,
+    kept: bool,
     program: Option<u64>,
     place: Place,
-    mark: Option<u64>,
 }
 
 #[derive(Clone, Copy)]
-struct Named {
+struct Touch {
     range: u32,
     units: Units,
     write: bool,
     whole: bool,
-}
-
-impl std::ops::Deref for Recorded {
-    type Target = [Step];
-
-    fn deref(&self) -> &[Step] {
-        &self.steps
-    }
 }
 
 #[derive(Default)]
@@ -87,6 +118,11 @@ struct Ranges {
 }
 
 impl Ranges {
+    fn clear(&mut self) {
+        self.known.clear();
+        self.told.clear();
+    }
+
     fn name(&mut self, ranges: &mut Vec<(u64, u64)>, range: (u64, u64)) -> u32 {
         *self.known.entry(range).or_insert_with(|| {
             ranges.push(range);
@@ -96,12 +132,21 @@ impl Ranges {
     }
 }
 
-impl From<Vec<Step>> for Recorded {
-    fn from(steps: Vec<Step>) -> Self {
+impl Recorded {
+    pub(super) fn new(steps: Vec<Step>, told: Told) -> Self {
+        thread_local! {
+            static RANGES: RefCell<Ranges> = RefCell::default();
+        }
+        RANGES.with_borrow_mut(|ranges| {
+            ranges.clear();
+            Self::of(steps, told, ranges)
+        })
+    }
+
+    fn of(steps: Vec<Step>, told: Told, ranges: &mut Ranges) -> Self {
         let card = super::card();
-        let guess = |pass: &Pass| card.map_or(Guess::NONE, |card| Guess::of(card, pass));
-        let mut out = Self::default();
-        let mut ranges = Ranges::default();
+        let cost = |pass: &Pass| card.map_or(Cost::NONE, |card| Cost::of(card, pass));
+        let mut out = Self { acts: Vec::with_capacity(steps.len()), ..Self::default() };
         let mut next = 0;
         while let Some(step) = steps.get(next) {
             let first = next;
@@ -114,37 +159,38 @@ impl From<Vec<Step>> for Recorded {
                         let range = named_by(ask).map_or(NONE, |range| ranges.name(&mut out.ranges, range));
                         out.asks.push(Asked { ask: *ask, range, again: asks[..at].iter().rev().take(8).any(same) });
                     }
-                    out.acts.push(Act::Asks(from..out.asks.len()));
+                    if out.asks.len() > from {
+                        out.acts.push(Act::Asks(from..out.asks.len()));
+                    }
                     continue;
                 }
                 Step::Pass(pass) => pass,
             };
-            let mut all = guess(pass);
-            let mut ns = clock::paced(all.ns);
+            let mut all = cost(pass);
             let mut program = pass.program;
-            if light(pass, ns) {
+            if light(pass, all.ns) {
                 while let Some(Step::Pass(other)) = steps.get(next).filter(|_| next - first < MOST_TOGETHER) {
-                    let more = guess(other);
-                    let took = clock::paced(more.ns);
-                    if other.kind != pass.kind || !light(other, took) || ns + took > TOGETHER {
+                    let more = cost(other);
+                    if other.kind != pass.kind || !light(other, more.ns) || all.ns + more.ns > TOGETHER {
                         break;
                     }
-                    ns += took;
                     all = all.with(more);
                     program = program.filter(|_| other.program == program);
                     next += 1;
                 }
             }
-            let run = out.run(&steps, first..next, &mut ranges);
-            out.acts.push(Act::Run(Run { guess: all, program, ..run }));
+            let run = out.run(&steps, first..next, ranges);
+            out.acts.push(Act::Run(Run { cost: all, program, ..run }));
         }
         out.steps = steps;
+        out.follow(told);
         out
     }
-}
 
-impl Recorded {
-    pub(in crate::d3d12x) fn follows(mut self, told: Told) -> Self {
+    fn follow(&mut self, told: Told) {
+        if told.words.is_empty() {
+            return;
+        }
         let mut at = HashMap::new();
         for (step, held) in self.steps.iter().enumerate() {
             if let Step::Pass(pass) = held
@@ -155,7 +201,111 @@ impl Recorded {
         }
         self.by = told.by.iter().filter_map(|(word, ticket)| Some((*word, *at.get(ticket)?))).collect();
         self.words = told.words;
-        self
+        self.placed = self.words.iter().zip(0..).map(|(&(at, _), word)| (at, word)).collect();
+        self.placed.sort_unstable();
+    }
+
+    pub(super) fn forget_sizes(&self) {
+        for step in &self.steps {
+            if let Step::Pass(Pass { body: super::pass::Body::Launch(launch), .. }) = step {
+                launch.forget_size();
+            }
+        }
+    }
+
+    pub(super) fn ranges(&self) -> &[(u64, u64)] {
+        &self.ranges
+    }
+
+    pub(super) fn lead(&self, steps: &Steps) -> (Option<u64>, Place) {
+        let mut passes = steps.iter().cloned().flatten().filter_map(|step| self.step(step));
+        let Some(first) = passes.next() else { return (None, Place::default()) };
+        (first.program.filter(|_| passes.all(|pass| pass.program == first.program)), first.place)
+    }
+
+    fn uses(&self) -> impl Iterator<Item = (u32, &Pass)> {
+        self.rows.iter().filter_map(|&step| Some((step, self.step(step)?)))
+    }
+
+    fn slots_at(&self) -> impl Iterator<Item = u64> + '_ {
+        self.uses().flat_map(|(_, pass)| pass.uses.tables.iter().flat_map(Rows::at).chain(pass.uses.slots.iter().map(|slot| slot.at)))
+    }
+
+    pub(super) fn look(&self) -> Look {
+        READING.with_borrow_mut(|reading| {
+            reading.at.clear();
+            reading.at.extend(self.slots_at());
+            reading.read();
+            let row = |(row, &lost): (&[u8; 32], &bool)| if lost { [0xff; 32] } else { *row };
+            let rows = reading.rows.iter().zip(&reading.lost).map(row).collect();
+            let mut words = vec![None; self.words.len()];
+            self.reread(reading, |word, now| {
+                words[word as usize] = now;
+                true
+            });
+            Look { rows, words }
+        })
+    }
+
+    pub(super) fn still(&self, look: Option<&Look>) -> bool {
+        READING.with_borrow_mut(|reading| {
+            let rows = match look {
+                Some(look) => {
+                    reading.at.clear();
+                    reading.at.extend(self.slots_at());
+                    reading.read();
+                    reading.rows.iter().zip(&reading.lost).zip(&look.rows).all(|((now, lost), was)| !lost && now == was)
+                }
+                None => self.unmoved(reading),
+            };
+            rows && self.reread(reading, |word, now| now == look.map_or(Some(self.words[word as usize].1), |look| look.words[word as usize]))
+        })
+    }
+
+    fn unmoved(&self, reading: &mut Reading) -> bool {
+        reading.at.clear();
+        reading.seen.clear();
+        let mut was: SmallVec<[&[[u8; 32]]; 64]> = SmallVec::new();
+        for (_, pass) in self.uses() {
+            for table in &pass.uses.tables {
+                if reading.seen.insert((std::sync::Arc::as_ptr(&table.words).addr(), table.base)) {
+                    reading.at.extend(table.at());
+                    was.push(&table.words);
+                }
+            }
+            for slot in &pass.uses.slots {
+                reading.at.push(slot.at);
+                was.push(std::slice::from_ref(&slot.words));
+            }
+        }
+        reading.read();
+        !reading.lost.contains(&true) && was.into_iter().flatten().eq(&reading.rows)
+    }
+
+    fn reread(&self, reading: &mut Reading, mut with: impl FnMut(u32, Option<u32>) -> bool) -> bool {
+        reading.at.clear();
+        for &(at, _) in &self.placed {
+            if reading.at.last() != Some(&(at & !31)) {
+                reading.at.push(at & !31);
+            }
+        }
+        reading.read();
+        let mut row = 0;
+        self.placed.iter().all(|&(at, word)| {
+            while reading.at[row] != at & !31 {
+                row += 1;
+            }
+            let from = (at & 31) as usize;
+            let now = reading.rows[row].get(from..from + 4).filter(|_| !reading.lost[row]);
+            with(word, now.and_then(|now| Some(u32::from_le_bytes(now.try_into().ok()?))))
+        })
+    }
+
+    fn step(&self, step: u32) -> Option<&Pass> {
+        match self.steps.get(step as usize) {
+            Some(Step::Pass(pass)) => Some(pass),
+            _ => None,
+        }
     }
 
     fn run(&mut self, steps: &[Step], held: std::ops::Range<usize>, ranges: &mut Ranges) -> Run {
@@ -164,16 +314,16 @@ impl Recorded {
             steps: held.clone(),
             named: from..from,
             kind: Kind::Wall,
-            guess: Guess::NONE,
+            cost: Cost::NONE,
             units: Units::NONE,
             made: Units::NONE,
             unknown: Units::NONE,
             reads: Units::NONE,
             constants: Units::NONE,
             bytes: 0,
+            kept: false,
             program: None,
             place: Place::default(),
-            mark: None,
         };
         for at in held.clone() {
             let Step::Pass(pass) = &steps[at] else { continue };
@@ -181,11 +331,14 @@ impl Recorded {
                 (run.kind, run.place) = (pass.kind, pass.place);
             }
             let uses = &pass.uses;
+            run.kept |= uses.kept;
             run.units = run.units.with(pass.units);
             run.unknown = run.unknown.with(uses.unnamed_writes);
             run.reads = run.reads.with(uses.unnamed_reads);
             run.constants = run.constants.with(uses.unnamed_constants);
-            self.slots.extend(uses.slots.iter().enumerate().map(|(slot, held)| (held.at, at as u32, slot as u32)));
+            if !uses.tables.is_empty() || !uses.slots.is_empty() {
+                self.rows.push(at as u32);
+            }
             for span in &uses.spans {
                 let range = ranges.name(&mut self.ranges, (span.start, span.end));
                 let told = &mut ranges.told[range as usize];
@@ -202,11 +355,8 @@ impl Recorded {
                 run.bytes = run.bytes.saturating_add(span.end - span.start);
                 if span.write {
                     run.made = run.made.with(span.units);
-                    if run.kind == Kind::Wall && run.mark.is_none() && span.end - span.start <= 8 {
-                        run.mark = Some(span.start);
-                    }
                 }
-                self.named.push(Named { range, units: span.units, write: span.write, whole: span.whole });
+                self.named.push(Touch { range, units: span.units, write: span.write, whole: span.whole });
             }
         }
         run.named.end = self.named.len();
@@ -214,29 +364,27 @@ impl Recorded {
     }
 }
 
-pub(super) const QUEUES: usize = 12;
 const UNITS: usize = 9;
 const KINDS: usize = 5;
 const SHADERS: [Units; 3] = [Units::GEOMETRY, Units::PIXEL, Units::COMPUTE];
 const READS: usize = 0;
 const CONSTANTS: usize = 1;
-const OUTSIDE: u8 = u8::MAX;
 const RASTER: Units = Units(Units::DEPTH.0 | Units::COLOR.0);
 const PARTS: usize = 1 << 16;
-const ROWS: usize = 32;
-const WINDOW: usize = 1024;
-const NEARBY: u64 = 64;
+pub(super) const FIRST: u32 = 1;
 const NONE: u32 = u32::MAX;
+const SPACE: u32 = 48;
+const FAR: u64 = 1 << SPACE;
+const MOST_SPACES: usize = 60_000;
 const MOST_TOGETHER: usize = 48;
 const TOGETHER: u64 = 150_000;
 const LIGHT: u64 = 20_000;
 const MOST_KIN: usize = 4;
+const MOST_BLENDED: usize = 12;
+const NEAREST: usize = 8;
 const LEAST_KIN: u64 = 64 << 10;
-pub(super) const EVERY: Stale = Stale(0x1f);
+const EVERY: Stale = Stale(0x1f);
 const SEEN: Stale = Stale(Stale::TEXTURE.0 | Stale::DATA.0);
-
-pub(super) type Space = Option<Backing>;
-type Reach = [[u64; UNITS]; QUEUES];
 
 pub(super) fn each(units: Units) -> impl Iterator<Item = usize> {
     let mut left = units.0;
@@ -301,71 +449,51 @@ pub(super) struct Edge {
 }
 
 pub(super) enum What {
-    Pass { list: u32, step: u32 },
+    Past,
+    Pass(u32),
     Batch(u32),
     Joined(u32),
-    Whole(u32),
-    Staged(Arc<a8_copy::Copy>),
-    Signal(u32),
-    Outside(SmallVec<[(VkSemaphore, u64); 2]>, Option<FenceRef>),
     Meet,
     Merged(u32),
-    Sent,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(super) struct Sent {
-    pub lane: usize,
-    pub value: u64,
-    pub told: Units,
-    pub queues: u32,
 }
 
 pub(super) struct Node {
     pub what: What,
-    pub queue: u8,
-    pub home: u8,
-    pub free: bool,
     pub kind: Kind,
     pub units: Units,
     pub made: Units,
     pub before: SmallVec<[Edge; 4]>,
     pub kin: SmallVec<[(u32, u64); 4]>,
     pub ns: u64,
-    pub guess: u64,
-    pub keys: Keys,
     pub load: Load,
     pub bytes: u64,
-    pub sent: Option<Sent>,
     pub turn: u32,
     pub program: Option<u64>,
     pub place: Place,
+    pub marks: bool,
+    pub mark_read: bool,
     at: u64,
     fleeting: bool,
     rough: bool,
 }
 
 impl Node {
-    fn new(what: What, queue: usize, at: u64) -> Self {
+    fn new(what: What, at: u64) -> Self {
         Self {
             what,
-            queue: queue as u8,
-            home: 0,
-            free: false,
             kind: Kind::Wall,
             units: Units::ALL,
             made: Units::ALL,
             before: SmallVec::new(),
             kin: SmallVec::new(),
             ns: 0,
-            guess: 0,
-            keys: [0; 2],
             load: Load::Unknown,
             bytes: 0,
-            sent: None,
             turn: u32::MAX,
             program: None,
             place: Place::default(),
+            marks: false,
+            mark_read: false,
             at,
             fleeting: false,
             rough: true,
@@ -383,11 +511,8 @@ struct Fact {
     current: u32,
     units: Units,
     made: Units,
-    queue: u8,
-    over: bool,
     seen: bool,
     merged: bool,
-    outside: bool,
 }
 
 impl Fact {
@@ -398,19 +523,10 @@ impl Fact {
             current: 0,
             units: node.units,
             made: node.made,
-            queue: node.queue,
-            over: false,
             seen: false,
             merged: false,
-            outside: matches!(node.what, What::Outside(..)),
         }
     }
-}
-
-pub(super) struct List {
-    pub cmd: VkCommandBuffer,
-    pub op: u32,
-    steps: Steps,
 }
 
 enum Member {
@@ -419,73 +535,48 @@ enum Member {
 }
 
 struct Batch {
-    list: u32,
     rough: bool,
     parts: Vec<Member>,
 }
 
-struct Dense {
+#[derive(Default)]
+pub(super) struct Dense {
     words: usize,
     sets: Vec<u64>,
-    chosen: Vec<u32>,
-    near: Vec<SmallVec<[u32; 6]>>,
-}
-
-pub(in crate::d3d12x) enum Event {
-    List { key: usize, lane: usize, op: u32, cmd: VkCommandBuffer, steps: Option<Steps>, strict: bool },
-    Staged { key: usize, lane: usize, copy: Arc<a8_copy::Copy> },
-    Signal { key: usize, lane: usize, sem: VkSemaphore, value: u64 },
-    Fence { key: usize, lane: usize, fence: FenceRef, sem: VkSemaphore, value: u64 },
-    Memory { key: usize, lane: usize, at: u64, points: SmallVec<[(VkSemaphore, u64); 2]>, within: bool },
+    pub place: Vec<u32>,
+    pub chosen: Vec<u32>,
+    pub near: Vec<SmallVec<[u32; 6]>>,
 }
 
 #[derive(Clone, Copy)]
 pub(super) struct Access {
     pub node: u32,
     pub units: Units,
-    pub queue: u8,
     pub seen: bool,
     pub at: u64,
+    over: u32,
+    under: Units,
 }
 
 #[derive(Clone, Default)]
 struct Piece {
-    space: Space,
-    start: u64,
-    end: u64,
+    start: u32,
+    end: u32,
     made: bool,
     writes: SmallVec<[Access; 2]>,
-    reads: Vec<Access>,
+    reads: SmallVec<[Access; 2]>,
 }
 
-impl Piece {
-    fn is(&self, part: &Part) -> bool {
-        self.start == part.start && self.end == part.end && self.space == part.space
-    }
-}
-
-#[derive(Clone, Copy)]
-struct Part {
-    space: Space,
-    start: u64,
-    end: u64,
-    piece: u32,
-    young: Option<bool>,
-}
-
-impl Part {
-    fn new((space, start, end): (Space, u64, u64)) -> Self {
-        Self { space, start, end, piece: NONE, young: None }
-    }
-}
+type Part = (u32, u32);
 
 struct Range {
     first: u32,
     end: u32,
-    quiet: u32,
+    quiet: bool,
     lost: bool,
 }
 
+type Sorted = (Vec<Access>, Vec<Access>);
 type Names = HashMap<(u64, u64), u32, BuildHasherDefault<FastHasher<16>>>;
 
 #[derive(Default)]
@@ -495,8 +586,13 @@ struct Pool {
 }
 
 impl Pool {
-    fn of(node: u32) -> Self {
+    fn only(node: u32) -> Self {
         Self { join: Some(node), fresh: Vec::new() }
+    }
+
+    fn reset(&mut self, join: Option<u32>) {
+        self.join = join;
+        self.fresh.clear();
     }
 
     fn push(&mut self, node: u32) {
@@ -506,81 +602,60 @@ impl Pool {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Mark {
-    Nothing,
-    Read,
-    Shown,
-}
 
-struct Snapshot {
-    node: u32,
-    reach: Box<Reach>,
-    writers: Option<u32>,
-    readers: Option<u32>,
-    walls: SmallVec<[(u8, u32); 4]>,
-}
-
-struct Queue {
-    key: usize,
-    home: usize,
-    closed: bool,
+struct Line {
     at: u64,
     turns: u64,
-    reach: Box<[Reach; UNITS]>,
-    stale: Box<[[[u64; QUEUES]; KINDS]; UNITS]>,
+    own: [[u64; UNITS]; UNITS],
+    clean: [[u64; KINDS]; UNITS],
     all: Pool,
     writers: Pool,
     released: [[Pool; 2]; 3],
     loose: [[Vec<u32>; 2]; 3],
     readers: [Pool; 3],
     fenced: Pool,
-    told: Pool,
-    walls: SmallVec<[(u8, u32); 4]>,
+    wall: Option<u32>,
 }
 
-impl Queue {
-    fn new(key: usize, home: usize) -> Self {
+impl Default for Line {
+    fn default() -> Self {
         Self {
-            key,
-            home,
-            closed: false,
             at: 1,
             turns: 1,
-            reach: Box::new([[[0; UNITS]; QUEUES]; UNITS]),
-            stale: Box::new([[[0; QUEUES]; KINDS]; UNITS]),
+            own: [[0; UNITS]; UNITS],
+            clean: [[0; KINDS]; UNITS],
             all: Pool::default(),
             writers: Pool::default(),
             released: Default::default(),
             loose: Default::default(),
             readers: Default::default(),
             fenced: Pool::default(),
-            told: Pool::default(),
-            walls: SmallVec::new(),
+            wall: None,
         }
     }
+}
 
-    fn walled(&mut self, from: u8, node: u32) {
-        match self.walls.iter_mut().find(|(held, _)| from != OUTSIDE && *held == from) {
-            Some((_, held)) => *held = node,
-            None => self.walls.push((from, node)),
-        }
+impl Line {
+    fn reset(&mut self) {
+        (self.at, self.turns, self.wall) = (1, 1, None);
+        (self.own, self.clean) = ([[0; UNITS]; UNITS], [[0; KINDS]; UNITS]);
+        self.loose.iter_mut().flatten().for_each(Vec::clear);
+        let shaders = self.released.iter_mut().flatten().chain(&mut self.readers);
+        shaders.chain([&mut self.all, &mut self.writers, &mut self.fenced]).for_each(|pool| pool.reset(None));
     }
 
-    fn refresh(&mut self, own: usize, known: usize, unit: usize, kinds: impl Iterator<Item = usize>, at: u64) {
-        let reach = &self.reach[unit];
-        for kind in kinds {
-            for (source, (held, reach)) in self.stale[unit][kind].iter_mut().zip(reach).take(known).enumerate() {
-                let now = if source == own { at } else { reach.iter().copied().max().unwrap_or(0) };
-                *held = (*held).max(now);
-            }
-        }
+    fn until(&self, to: Units, from: Units) -> u64 {
+        each(to).flat_map(|to| each(from).map(move |from| self.own[to][from])).max().unwrap_or(0)
     }
 }
 
 fn light(pass: &Pass, ns: u64) -> bool {
     let traces = |span: &Use| !span.write && (span.start, span.end) == STRUCTURES;
     matches!(pass.kind, Kind::Compute | Kind::Draws | Kind::Copy | Kind::Clear) && ns <= LIGHT && !fuse::chosen(&pass.body) && !pass.uses.spans.iter().any(traces)
+}
+
+fn marks(kind: Kind, unknown: Units, made: Units) -> bool {
+    kind == Kind::Wall && unknown.is_empty() && made.meets(Units::HOST)
 }
 
 fn late(program: Option<u64>) {
@@ -598,30 +673,71 @@ fn named_by(ask: &Ask) -> Option<(u64, u64)> {
     ask.memory.filter(|&(start, end)| start < end && (start, end) != EVERYTHING)
 }
 
-fn spread(parts: &mut &[(usize, Backing, u64, u64)], range: usize, (start, end): (u64, u64), out: &mut Vec<Part>) {
+#[derive(Default)]
+struct Spaces(HashMap<Backing, u64, BuildHasherDefault<FastHasher<16>>>);
+
+impl Spaces {
+    fn full(&self) -> bool {
+        self.0.len() >= MOST_SPACES
+    }
+
+    fn flat(&mut self, backing: Backing, offset: u64, bytes: u64) -> (u64, u64) {
+        let next = self.0.len() as u64 + 2;
+        let base = match backing {
+            Backing::Place => 1,
+            backing => *self.0.entry(backing).or_insert(next),
+        } << SPACE;
+        (base + offset.min(FAR), base + offset.saturating_add(bytes).min(FAR))
+    }
+}
+
+fn whose(backing: Backing) -> u64 {
+    match backing {
+        Backing::Place => 1,
+        Backing::Pool(pool) => 2 + 2 * u64::from(pool),
+        Backing::Redirect(memory) => memory.wrapping_mul(2).wrapping_add(3),
+    }
+}
+
+fn spread(
+    spaces: &mut Spaces,
+    parts: &mut &[(usize, Backing, u64, u64)],
+    range: usize,
+    (start, end): (u64, u64),
+    out: &mut Vec<(u64, u64)>,
+    held: &mut Vec<Span>,
+) {
     let mut pooled = 0;
     while let Some((&(_, backing, offset, bytes), rest)) = parts.split_first().filter(|(part, _)| part.0 == range) {
         if matches!(backing, Backing::Pool(_) | Backing::Place) {
             pooled += bytes;
         }
-        out.push(Part::new((Some(backing), offset, offset.saturating_add(bytes))));
+        out.push(spaces.flat(backing, offset, bytes));
+        held.push((whose(backing), offset, offset.saturating_add(bytes)));
         *parts = rest;
     }
     if pooled < end - start {
-        out.push(Part::new((None, start, end)));
+        out.push((start.min(FAR), end.min(FAR)));
+        held.push((0, start, end));
     }
 }
 
-fn furthest(into: &mut [[u64; UNITS]], from: &[[u64; UNITS]]) {
-    for (into, from) in into.iter_mut().flatten().zip(from.iter().flatten()) {
-        *into = (*into).max(*from);
+fn blend(into: &mut SmallVec<[Access; 2]>, from: &[Access]) {
+    for held in from {
+        match into.iter_mut().find(|own| own.node == held.node) {
+            Some(own) => (own.units, own.under) = (own.units.with(held.units), own.under.with(held.under)),
+            None => into.push(*held),
+        }
     }
+}
+
+fn furthest(into: &mut [u64], from: &[u64]) {
+    into.iter_mut().zip(from).for_each(|(into, from)| *into = (*into).max(*from));
 }
 
 #[derive(Clone, Copy)]
 struct Reaching {
     id: u32,
-    queue: usize,
     units: Units,
     write: bool,
     whole: bool,
@@ -631,8 +747,7 @@ struct Reaching {
 struct Aim {
     id: u32,
     units: Units,
-    until: [u64; QUEUES],
-    read: bool,
+    until: u64,
 }
 
 #[derive(Default)]
@@ -644,360 +759,346 @@ struct Extra {
     constants: Units,
 }
 
+impl Extra {
+    fn touches(&self) -> impl Iterator<Item = Touch> {
+        self.spans.iter().zip(&self.ranges).map(|(span, &range)| Touch { range, units: span.units, write: span.write, whole: span.whole })
+    }
+}
+
+#[derive(Default)]
+struct Met {
+    members: Vec<(u32, Units)>,
+    known: HashMap<u64, (std::ops::Range<usize>, u32), BuildHasherDefault<FastHasher<16>>>,
+}
+
+#[derive(Default)]
+struct Written(Vec<(u64, u64)>);
+
+impl Written {
+    fn take(&mut self, spans: impl Iterator<Item = (u64, u64)>) {
+        self.0.clear();
+        self.0.extend(spans);
+        self.0.sort_unstable();
+        self.0.dedup_by(|next, held| {
+            let joins = next.0 <= held.1;
+            if joins {
+                held.1 = held.1.max(next.1);
+            }
+            joins
+        });
+    }
+
+    fn meets(&self, (start, end): (u64, u64)) -> bool {
+        self.0.get(self.0.partition_point(|span| span.1 <= start)).is_some_and(|span| span.0 < end)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Frame {
-    pub(super) base: u32,
-    pub(super) first: u32,
-    pub(super) nodes: VecDeque<Node>,
-    facts: VecDeque<Fact>,
-    pub(super) lists: Vec<List>,
+    pub(super) nodes: Vec<Node>,
+    facts: Vec<Fact>,
     pub(super) joined: Vec<Pass>,
+    waiting: fuse::Waiting,
     batches: Vec<Batch>,
-    pub(super) signals: Vec<(VkSemaphore, u64)>,
-    queues: Vec<Queue>,
-    memory: BTreeMap<(Space, u64), u32>,
+    pub(super) runs: Vec<u32>,
+    opens: Vec<(u32, u32)>,
+    line: Line,
+    cells: Cells,
     pieces: Vec<Piece>,
     free: Vec<u32>,
     areas: Areas,
     everywhere: Anywhere,
-    made: Made,
+    met: Met,
+    pub(super) dense: Dense,
     closure: Closure,
     aim: Aim,
-    tidy: usize,
-    fences: VecDeque<(VkSemaphore, u64, Arc<Snapshot>)>,
-    marks: HashMap<u64, Arc<Snapshot>>,
-    extra: HashMap<(u32, u32), Extra>,
+    extra: HashMap<u32, Extra>,
     ranges: Vec<(u64, u64)>,
-    named: Names,
-    names: Vec<u32>,
-    heads: Vec<usize>,
     known: Vec<Range>,
-    laid: Vec<Part>,
+    laid: Vec<(u64, u64)>,
+    held: Vec<Span>,
+    spots: Vec<Part>,
     parts: Vec<(usize, Backing, u64, u64)>,
     lost: Vec<usize>,
+    written: Written,
     strays: bool,
+    sorted: Sorted,
     blind: bool,
     titles: um::Names,
+    spaces: Spaces,
 }
 
 impl Frame {
-    pub(super) fn index(&self, id: u32) -> Option<usize> {
-        let at = id.wrapping_sub(self.base) as usize;
-        (at < self.nodes.len()).then_some(at)
+    pub(super) fn node(&self, id: u32) -> &Node {
+        &self.nodes[id as usize]
     }
 
-    pub(super) fn node(&self, id: u32) -> Option<&Node> {
-        self.nodes.get(id.wrapping_sub(self.base) as usize)
+    pub(super) fn mapped(&self) -> u64 {
+        self.titles.seq()
     }
 
-    fn node_mut(&mut self, id: u32) -> Option<&mut Node> {
-        self.nodes.get_mut(id.wrapping_sub(self.base) as usize)
-    }
-
-    fn fact(&self, id: u32) -> Option<&Fact> {
-        self.facts.get(id.wrapping_sub(self.base) as usize)
-    }
-
-    fn fact_mut(&mut self, id: u32) -> Option<&mut Fact> {
-        self.facts.get_mut(id.wrapping_sub(self.base) as usize)
-    }
-
-    pub(super) fn ended(&self, at: usize) -> bool {
-        self.facts[at].over
-    }
-
-    pub(super) fn live(&self, id: u32) -> bool {
-        self.fact(id).is_some_and(|fact| !fact.over)
-    }
-
-    pub(super) fn real(&self, mut id: u32) -> u32 {
-        while self.fact(id).is_some_and(|fact| fact.merged)
-            && let Some(Node { what: What::Merged(to), .. }) = self.node(id)
+    fn real(&self, mut id: u32) -> u32 {
+        while self.facts[id as usize].merged
+            && let What::Merged(to) = self.nodes[id as usize].what
         {
-            id = *to;
+            id = to;
         }
         id
     }
 
-    fn step(&self, list: u32, step: u32) -> Option<&Pass> {
-        match self.lists[list as usize].steps.get(step as usize) {
-            Some(Step::Pass(pass)) => Some(pass),
-            _ => None,
-        }
-    }
-
-    pub(super) fn pass(&self, node: &Node) -> Option<&Pass> {
+    fn pass<'a>(&'a self, given: &'a Recorded, node: &Node) -> Option<&'a Pass> {
         match node.what {
-            What::Pass { list, step } => self.step(list, step),
+            What::Pass(step) => given.step(step),
             What::Joined(at) => self.joined.get(at as usize),
             _ => None,
         }
     }
 
-    pub(super) fn passes(&self, node: &Node) -> impl Iterator<Item = &Pass> {
+    pub(super) fn guessed(&self, turn: &Turn) -> bool {
+        !self.extra.is_empty() && turn.steps.iter().flatten().any(|steps| steps.clone().any(|step| self.extra.contains_key(&step)))
+    }
+
+    pub(super) fn played<'a>(&'a self, given: &'a Recorded, turn: &Turn) -> impl Iterator<Item = &'a Pass> {
+        let steps = turn.steps.iter().flatten().cloned().flatten().filter_map(|step| given.step(step));
+        let made = turn.steps.is_none().then(|| self.passes(given, self.node(turn.node)));
+        steps.chain(made.into_iter().flatten())
+    }
+
+    fn passes<'a>(&'a self, given: &'a Recorded, node: &Node) -> impl Iterator<Item = &'a Pass> {
         let batch = match node.what {
             What::Batch(at) => self.batches.get(at as usize),
             _ => None,
         };
         let held = batch.into_iter().flat_map(|batch| {
             batch.parts.iter().filter_map(|part| match *part {
-                Member::Step(step) => self.step(batch.list, step),
+                Member::Step(step) => given.step(step),
                 Member::Joined(at) => self.joined.get(at as usize),
             })
         });
-        self.pass(node).into_iter().chain(held)
-    }
-
-    pub(super) fn count(&self, node: &Node) -> usize {
-        match node.what {
-            What::Batch(at) => self.batches[at as usize].parts.len(),
-            _ => 1,
-        }
-    }
-
-    pub(super) fn list_of(&self, node: &Node) -> Option<u32> {
-        match node.what {
-            What::Pass { list, .. } | What::Whole(list) => Some(list),
-            What::Batch(at) => Some(self.batches[at as usize].list),
-            _ => None,
-        }
+        self.pass(given, node).into_iter().chain(held)
     }
 
     fn push(&mut self, mut node: Node) -> u32 {
-        loop {
-            let id = self.base.wrapping_add(self.nodes.len() as u32);
-            if id != 0 {
-                node.turn = node.turn.min(id.wrapping_sub(self.first));
-                self.facts.push_back(Fact::of(&node));
-                self.nodes.push_back(node);
-                self.closure.open(id);
-                return id;
-            }
-            let blank = Node::new(What::Meet, 0, 0);
-            self.facts.push_back(Fact::of(&blank));
-            self.nodes.push_back(blank);
-            self.closure.open(id);
-        }
+        let id = self.nodes.len() as u32;
+        node.turn = node.turn.min(id);
+        self.facts.push(Fact::of(&node));
+        self.nodes.push(node);
+        self.closure.open(id);
+        id
     }
 
-    pub(super) fn begin(&mut self, done: &Points, passed: &dyn Fn(VkSemaphore, u64) -> bool) {
-        if self.base == 0 && self.nodes.is_empty() {
-            self.base = 1;
+    fn begin(&mut self) {
+        self.nodes.clear();
+        self.facts.clear();
+        self.joined.clear();
+        self.waiting = fuse::Waiting::Nothing;
+        self.batches.clear();
+        self.runs.clear();
+        self.opens.clear();
+        self.extra.clear();
+        self.pieces.clear();
+        self.free.clear();
+        self.areas.reset();
+        self.everywhere.reset();
+        self.met.members.clear();
+        self.met.known.clear();
+        self.line.reset();
+        self.aim = Aim { id: NONE, ..Aim::default() };
+        let past = self.push(Node::new(What::Past, self.line.at));
+        self.line.at += 1;
+        self.line.all.push(past);
+        self.line.writers.push(past);
+        self.line.loose.iter_mut().flatten().for_each(|loose| loose.push(past));
+        let own = self.access(past, Units::ALL);
+        self.everywhere.wrote.push(own);
+        self.everywhere.ran.push(own);
+    }
+
+    pub(super) fn gather_memory(&mut self, given: &Recorded, look: Option<&Look>) {
+        self.begin();
+        self.collect(given, look);
+    }
+
+    pub(super) fn build(&mut self, card: &Plan, given: &Recorded) {
+        self.list(given);
+        self.kill();
+        self.join(card, given);
+    }
+
+    pub(super) fn steady(&self) -> bool {
+        self.joined.is_empty() && self.waiting != fuse::Waiting::Frames
+    }
+
+    pub(super) fn waits_for_a_shader(&self) -> bool {
+        self.waiting == fuse::Waiting::Shader
+    }
+
+    pub(super) fn steps(&self, node: &Node) -> Option<Steps> {
+        let mut out = Steps::new();
+        match node.what {
+            What::Pass(step) => out.push(step..step + 1),
+            What::Batch(at) => {
+                for part in &self.batches.get(at as usize)?.parts {
+                    let Member::Step(step) = *part else { return None };
+                    match out.last_mut() {
+                        Some(run) if run.end == step => run.end += 1,
+                        _ => out.push(step..step + 1),
+                    }
+                }
+            }
+            What::Joined(_) => return None,
+            What::Past | What::Meet | What::Merged(_) => {}
         }
-        for at in 0..self.nodes.len() {
-            if self.facts[at].over {
+        Some(out)
+    }
+
+    fn soft(&self, extra: &Extra) -> bool {
+        let named = extra.reads.with(extra.writes).with(extra.constants).is_empty();
+        named && extra.touches().all(|held| {
+            let Range { quiet, lost, .. } = self.known[held.range as usize];
+            quiet && !lost && !held.write
+        })
+    }
+
+    pub(super) fn shape(&self, given: &Recorded) -> Option<Shape> {
+        if self.blind {
+            return None;
+        }
+        let mut out = Vec::with_capacity(given.named.len() * 4 + given.asks.len() * 3 + given.acts.len() * 3);
+        let units = |a: Units, b: Units, c: Units| u64::from(a.0) | u64::from(b.0) << 16 | u64::from(c.0) << 32;
+        let place = |out: &mut Vec<u64>, range: u32| {
+            if range == NONE {
+                return out.push(u64::MAX);
+            }
+            let held = &self.known[range as usize];
+            let spots = &self.spots[held.first as usize..held.end as usize];
+            out.push(u64::from(held.quiet) | u64::from(held.lost) << 1 | (spots.len() as u64) << 2);
+            if !held.quiet && !held.lost {
+                out.extend(spots.iter().map(|&(start, end)| u64::from(start) << 32 | u64::from(end)));
+            }
+        };
+        for act in &given.acts {
+            match act {
+                Act::Asks(asks) => {
+                    out.push(asks.len() as u64);
+                    for Asked { ask, range, again } in &given.asks[asks.clone()] {
+                        let memory = match ask.memory {
+                            None => 0,
+                            Some(EVERYTHING) => 1,
+                            Some(STRUCTURES) => 2,
+                            Some(_) => 3,
+                        };
+                        out.push(units(ask.from, ask.to, Units::NONE) | u64::from(ask.stale.0) << 32 | memory << 60 | u64::from(*again) << 63);
+                        place(&mut out, *range);
+                    }
+                }
+                Act::Run(run) => {
+                    out.push(1 << 63 | (run.kind as u64) << 56 | u64::from(run.kept) << 55 | (run.steps.len() as u64) << 32 | run.steps.start as u64);
+                    out.push(units(run.units, run.made, run.unknown));
+                    out.push(run.program.unwrap_or(0));
+                    out.push(units(run.reads, run.constants, Units::NONE) | (run.named.len() as u64) << 32);
+                    for held in &given.named[run.named.clone()] {
+                        out.push(units(held.units, Units::NONE, Units::NONE) | u64::from(held.write) << 16 | u64::from(held.whole) << 17);
+                        place(&mut out, held.range);
+                    }
+                }
+            }
+        }
+        let mut extras: SmallVec<[(&u32, &Extra); 16]> = self.extra.iter().filter(|(_, extra)| !self.soft(extra)).collect();
+        let soft = extras.len() < self.extra.len();
+        extras.sort_unstable_by_key(|(step, _)| **step);
+        for (&step, extra) in extras {
+            out.push(1 << 62 | u64::from(step) << 32 | extra.spans.len() as u64);
+            out.push(units(extra.reads, extra.writes, extra.constants));
+            for held in extra.touches() {
+                out.push(units(held.units, Units::NONE, Units::NONE) | u64::from(held.write) << 16 | u64::from(held.whole) << 17);
+                place(&mut out, held.range);
+            }
+        }
+        Some(Shape { words: out, soft })
+    }
+
+    pub(super) fn ends(&self, run: u32) -> (u32, u32) {
+        let (mut first, mut last) = (run, run);
+        let into = |id: u32| match self.nodes[id as usize].what {
+            What::Merged(to) if self.facts[id as usize].merged => Some(to),
+            _ => None,
+        };
+        while let Some(to) = into(first) {
+            first = self.opens.iter().find(|held| held.0 == to).map_or(to, |held| held.1);
+        }
+        while let Some(to) = into(last) {
+            last = to;
+        }
+        (first, last)
+    }
+
+    pub(super) fn reached(&self, given: &Recorded, plan: &std::sync::Arc<Planned>) -> Reached {
+        let mut out = Reached::new(plan, self.titles.renamed(), self.known.len());
+        if self.blind {
+            out.anything();
+            return out;
+        }
+        let runs: SmallVec<[&Run; 64]> = given.acts.iter().filter_map(|act| if let Act::Run(run) = act { Some(run) } else { None }).collect();
+        for &at in &plan.order {
+            let run = runs[at as usize];
+            let turns = plan.runs[at as usize];
+            let mut by = Touched { turns, reads: run.reads.with(run.constants), writes: run.unknown, wall: run.kind == Kind::Wall };
+            let mut added = SmallVec::<[Touch; 4]>::new();
+            if !self.extra.is_empty() {
+                for extra in run.steps.clone().filter_map(|step| self.extra.get(&(step as u32))) {
+                    by.reads = by.reads.with(extra.reads).with(extra.constants);
+                    by.writes = by.writes.with(extra.writes);
+                    added.extend(extra.touches());
+                }
+            }
+            let named = given.named[run.named.clone()].iter().chain(&added);
+            if self.strays {
+                for held in named.clone().filter(|held| self.known[held.range as usize].lost) {
+                    let blurred = if held.write { &mut by.writes } else { &mut by.reads };
+                    *blurred = blurred.with(held.units);
+                }
+            }
+            if marks(run.kind, by.writes, run.made) {
+                named.for_each(|held| out.marked(self.spans(held.range)));
                 continue;
             }
-            let node = &self.nodes[at];
-            let over = match (&node.what, node.sent) {
-                (_, Some(sent)) => done[sent.lane] >= sent.value,
-                (What::Outside(points, _), _) => points.iter().all(|&(sem, value)| passed(sem, value)),
-                (What::Merged(to), _) => !self.live(*to),
-                (What::Meet, _) => node.before.iter().all(|edge| !self.live(self.real(edge.node))),
-                _ => true,
-            };
-            self.facts[at].over = over;
-        }
-        while self.facts.front().is_some_and(|fact| fact.over) {
-            self.facts.pop_front();
-            self.nodes.pop_front();
-            self.base = self.base.wrapping_add(1);
-        }
-        self.first = self.base.wrapping_add(self.nodes.len() as u32);
-        let (mut fences, mut marks) = (std::mem::take(&mut self.fences), std::mem::take(&mut self.marks));
-        fences.retain(|(_, _, told)| self.live(told.node));
-        marks.retain(|_, told| self.live(told.node));
-        (self.fences, self.marks) = (fences, marks);
-        let mut queues = std::mem::take(&mut self.queues);
-        for held in &mut queues {
-            let pools = held.released.iter_mut().flatten().chain(&mut held.readers).chain([&mut held.all, &mut held.writers, &mut held.fenced, &mut held.told]);
-            for pool in pools {
-                pool.join = pool.join.filter(|&id| self.live(id));
-                pool.fresh.retain(|&id| self.live(id));
+            out.pass(&by, !run.made.with(by.writes).is_empty() || added.iter().any(|held| held.write));
+            for held in named.filter(|held| !self.known[held.range as usize].lost) {
+                out.touch(&by, held.range, self.ranges[held.range as usize], held.units, held.write);
             }
-            held.loose.iter_mut().flatten().for_each(|loose| loose.retain(|&id| self.live(id)));
-            held.walls.retain(|&mut (_, id)| self.live(id));
         }
-        self.queues = queues;
-        self.lists.clear();
-        self.joined.clear();
-        self.batches.clear();
-        self.signals.clear();
-        self.extra.clear();
+        out.settle(|range| self.spans(range));
+        out
     }
 
-    pub(super) fn close(&mut self, key: usize) {
-        if let Some(queue) = self.queues.iter_mut().find(|queue| queue.key == key && !queue.closed) {
-            queue.closed = true;
-        }
+    fn spans(&self, range: u32) -> &[Span] {
+        let held = &self.known[range as usize];
+        &self.held[held.first as usize..held.end as usize]
     }
 
-    fn queue(&mut self, key: usize, home: usize) -> usize {
-        if let Some(at) = self.queues.iter().position(|queue| queue.key == key && !queue.closed) {
-            return at;
+    fn collect(&mut self, given: &Recorded, look: Option<&Look>) {
+        if !given.rows.is_empty() || !given.words.is_empty() {
+            self.written.take(given.wrote.iter().map(|&at| given.ranges[at as usize]));
+            self.retable(given, look);
+            self.recheck(given, look);
         }
-        if self.queues.len() < QUEUES {
-            self.queues.push(Queue::new(key, home));
-            return self.queues.len() - 1;
-        }
-        let at = self.queues.iter().position(|queue| queue.closed).unwrap_or(QUEUES - 1);
-        (self.queues[at].key, self.queues[at].home, self.queues[at].closed) = (key, home, false);
-        at
-    }
-
-    pub(super) fn build(&mut self, costs: Costs, events: Vec<Event>, passed: &dyn Fn(VkSemaphore, u64) -> bool) {
-        let events: Vec<_> = events
-            .into_iter()
-            .map(|event| match event {
-                Event::List { key, lane, op, cmd, steps, strict } => {
-                    let whole = steps.is_none();
-                    self.lists.push(List { cmd, op, steps: steps.unwrap_or_default() });
-                    (Event::List { key, lane, op, cmd, steps: None, strict }, whole)
-                }
-                event => (event, false),
-            })
-            .collect();
-        self.collect();
-        let mut next = 0;
-        for (event, whole) in events {
-            match event {
-                Event::List { key, lane, cmd, strict, .. } => {
-                    let list = next;
-                    next += 1;
-                    let queue = self.queue(key, lane);
-                    let again = self.lists[..list].iter().any(|held| held.cmd == cmd);
-                    if whole {
-                        self.whole(queue, What::Whole(list as u32));
-                    } else {
-                        self.list(costs, queue, list, strict || again || self.blind);
-                    }
-                }
-                Event::Staged { key, lane, copy } => {
-                    let queue = self.queue(key, lane);
-                    self.whole(queue, What::Staged(copy));
-                }
-                Event::Signal { key, lane, sem, value } => {
-                    let queue = self.queue(key, lane);
-                    self.signal(queue, sem, value);
-                }
-                Event::Fence { key, lane, fence, sem, value } => {
-                    let queue = self.queue(key, lane);
-                    let told = self.fences.iter().find(|&&(held, at, _)| held == sem && at >= value).map(|(_, _, told)| Arc::clone(told));
-                    match told {
-                        Some(told) => self.follow(queue, &told),
-                        None if passed(sem, value) => {}
-                        None => self.outside(queue, smallvec![(sem, value)], Some(fence)),
-                    }
-                }
-                Event::Memory { key, lane, at, mut points, within } => {
-                    let queue = self.queue(key, lane);
-                    let told: SmallVec<[Arc<Snapshot>; 2]> =
-                        [at, at.wrapping_add(4), at.wrapping_sub(4)].iter().filter_map(|at| self.marks.get(at)).cloned().collect();
-                    points.retain(|&mut (sem, value)| !passed(sem, value));
-                    for told in &told {
-                        self.follow(queue, told);
-                    }
-                    if !told.is_empty() {
-                        continue;
-                    }
-                    if within {
-                        self.behind_all(queue);
-                    }
-                    if !points.is_empty() {
-                        self.outside(queue, points, None);
-                    }
-                }
-            }
-        }
-        self.kill();
-        self.join(costs);
-    }
-
-    fn collect(&mut self) {
-        let mut rows: Vec<(u64, u32, u32, u32)> = Vec::new();
-        for (list, held) in self.lists.iter().enumerate() {
-            rows.extend(held.steps.slots.iter().map(|&(at, step, slot)| (at, list as u32, step, slot)));
-        }
-        rows.sort_unstable();
-        let lists = std::mem::take(&mut self.lists);
-        let slot = |&(_, list, step, slot): &(u64, u32, u32, u32)| match &lists[list as usize].steps[step as usize] {
-            Step::Pass(pass) => (&pass.uses.slots[slot as usize], pass.units),
-            Step::Barrier(_) => unreachable!("only passes name descriptors"),
-        };
-        let mut run = 0;
-        while run < rows.len() {
-            let start = rows[run].0;
-            let mut end = run;
-            let mut bytes = 32;
-            while let Some(row) = rows.get(end) {
-                let apart = row.0 - start;
-                if !apart.is_multiple_of(32) || apart > bytes as u64 || apart >= 32 * ROWS as u64 {
-                    break;
-                }
-                bytes = bytes.max(apart as usize + 32);
-                end += 1;
-            }
-            let mut now = [0u8; 32 * ROWS];
-            let read = crumbs::peek(start, &mut now[..bytes]);
-            for row in &rows[run..end] {
-                let (held, units) = slot(row);
-                let words: [u8; 32] = now[(row.0 - start) as usize..][..32].try_into().unwrap();
-                let access = if read { bound::memory_of(&words) } else { None };
-                if words == held.words && access == Some(held.access) {
-                    continue;
-                }
-                sends::note(Note::Changed);
-                let extra = self.extra.entry((row.1, row.2)).or_default();
-                match access {
-                    Some(access) => extra.spans.extend(access.span.filter(|&(_, bytes)| bytes != 0).map(|(start, bytes)| Use {
-                        start,
-                        end: start.saturating_add(bytes),
-                        units,
-                        write: held.write,
-                        whole: false,
-                    })),
-                    None if held.write => extra.writes = extra.writes.with(units),
-                    None => extra.reads = extra.reads.with(units),
-                }
-            }
-            run = end;
-        }
-        for held in lists.iter().filter(|_| !rows.is_empty()) {
-            for &(start, end) in held.steps.wrote.iter().map(|&at| &held.steps.ranges[at as usize]) {
-                let first = rows.partition_point(|row| row.0 + 32 <= start);
-                for row in rows[first..].iter().take_while(|row| row.0 < end) {
-                    let (held, units) = slot(row);
-                    let extra = self.extra.entry((row.1, row.2)).or_default();
-                    let blurred = if held.write { &mut extra.writes } else { &mut extra.reads };
-                    *blurred = blurred.with(units);
-                    sends::note(Note::Aliased);
-                }
-            }
-        }
-        self.recheck(&lists);
         self.ranges.clear();
+        self.ranges.extend_from_slice(&given.ranges);
+        for extra in self.extra.values_mut() {
+            let from = self.ranges.len() as u32;
+            self.ranges.extend(extra.spans.iter().map(|span| (span.start, span.end)));
+            extra.ranges = (from..self.ranges.len() as u32).collect();
+        }
         self.parts.clear();
         self.known.clear();
         self.laid.clear();
-        self.named.clear();
-        self.names.clear();
-        self.heads.clear();
-        let (ranges, named) = (&mut self.ranges, &mut self.named);
-        let mut name = |range: (u64, u64)| {
-            *named.entry(range).or_insert_with(|| {
-                ranges.push(range);
-                ranges.len() as u32 - 1
-            })
-        };
-        for held in &lists {
-            self.heads.push(self.names.len());
-            self.names.extend(held.steps.ranges.iter().map(|&range| name(range)));
+        self.held.clear();
+        let full = self.spaces.full();
+        if full {
+            self.spaces = Spaces::default();
         }
-        for extra in self.extra.values_mut() {
-            extra.ranges = extra.spans.iter().map(|span| name((span.start, span.end))).collect();
-        }
-        self.lists = lists;
-        self.blind = um::keeps_views() && !self.titles.of(&self.ranges, &mut self.parts, &mut self.lost, PARTS);
+        self.blind = um::keeps_views() && !self.titles.of(&self.ranges, &mut self.parts, &mut self.lost, PARTS) || full;
         if self.blind {
             self.parts.clear();
             sends::note(Note::Original);
@@ -1005,9 +1106,22 @@ impl Frame {
         let mut parts = &self.parts[..];
         for (at, &range) in self.ranges.iter().enumerate() {
             let first = self.laid.len() as u32;
-            spread(&mut parts, at, range, &mut self.laid);
-            self.known.push(Range { first, end: self.laid.len() as u32, quiet: 0, lost: false });
+            spread(&mut self.spaces, &mut parts, at, range, &mut self.laid, &mut self.held);
+            self.known.push(Range { first, end: self.laid.len() as u32, quiet: true, lost: false });
         }
+        let changed = self.extra.values().flat_map(|extra| extra.spans.iter().zip(&extra.ranges)).filter(|(span, _)| span.write).map(|(_, &range)| range);
+        let wrote = given.wrote.iter().copied().chain(changed).flat_map(|range| {
+            let Range { first, end, .. } = self.known[range as usize];
+            self.laid[first as usize..end as usize].iter().copied()
+        });
+        self.written.take(wrote);
+        for held in &mut self.known {
+            held.quiet = !self.laid[held.first as usize..held.end as usize].iter().any(|&span| self.written.meets(span));
+        }
+        self.spots.clear();
+        self.spots.resize(self.laid.len(), (0, 0));
+        let loud = self.known.iter().filter(|held| !held.quiet).flat_map(|held| held.first as usize..held.end as usize);
+        self.cells.lay(loud.map(|at| (at, self.laid[at])), &mut self.spots);
         self.strays = !self.lost.is_empty();
         for at in self.lost.drain(..) {
             self.known[at].lost = true;
@@ -1015,94 +1129,89 @@ impl Frame {
         }
     }
 
-    fn recheck(&mut self, lists: &[List]) {
-        let mut words: Vec<(u64, u32, u32)> = Vec::new();
-        for (list, held) in lists.iter().enumerate() {
-            words.extend(held.steps.words.iter().enumerate().map(|(word, &(at, _))| (at, list as u32, word as u32)));
+    fn retable(&mut self, given: &Recorded, look: Option<&Look>) {
+        let mut taken = Taken(look.map(|look| &look.rows[..]));
+        for (step, pass) in given.uses() {
+            for table in &pass.uses.tables {
+                let now = taken.next(&table.words);
+                let aliased = self.written.meets(table.span());
+                if !aliased && *now == *table.words {
+                    continue;
+                }
+                for (slot, now) in table.slots().zip(now) {
+                    self.reslot(step, pass.units, &slot, now);
+                }
+            }
+            for slot in &pass.uses.slots {
+                let [now] = taken.next(std::slice::from_ref(&slot.words)) else { continue };
+                self.reslot(step, pass.units, slot, now);
+            }
         }
-        if words.is_empty() {
+    }
+
+    fn reslot(&mut self, step: u32, units: Units, held: &Slot, now: &[u8; 32]) {
+        let same = *now == held.words;
+        let aliased = self.written.meets((held.at, held.at + 32));
+        if same && !aliased {
             return;
         }
-        words.sort_unstable();
-        let mut changed: Vec<(u32, u32)> = Vec::new();
-        let mut now = [0u8; WINDOW];
-        let mut run = 0;
-        while run < words.len() {
-            let start = words[run].0;
-            let mut end = run;
-            let mut bytes = 4;
-            while let Some(word) = words.get(end).filter(|word| word.0 <= start + bytes as u64 + NEARBY && word.0 - start <= (WINDOW - 4) as u64) {
-                bytes = bytes.max((word.0 - start) as usize + 4);
-                end += 1;
-            }
-            let read = crumbs::peek(start, &mut now[..bytes]);
-            changed.extend(words[run..end].iter().filter_map(|&(at, list, word)| {
-                let told = now[(at - start) as usize..][..4].try_into().unwrap();
-                let same = read && u32::from_le_bytes(told) == lists[list as usize].steps.words[word as usize].1;
-                (!same).then_some((list, word))
-            }));
-            run = end;
+        let words = Some(*now).filter(|words| *words != [0xff; 32]);
+        let access = words.filter(|_| !same).and_then(|words| bound::memory_of(&words));
+        let extra = self.extra.entry(step).or_default();
+        if aliased || access.is_none() {
+            let blurred = if held.write { &mut extra.writes } else { &mut extra.reads };
+            *blurred = blurred.with(units);
+            sends::note(if aliased { Note::Aliased } else { Note::Changed });
         }
-        for held in lists {
-            for &(start, end) in held.steps.wrote.iter().map(|&at| &held.steps.ranges[at as usize]) {
-                let first = words.partition_point(|word| word.0 + 4 <= start);
-                changed.extend(words[first..].iter().take_while(|word| word.0 < end).map(|&(_, list, word)| (list, word)));
-            }
+        if let Some(access) = access {
+            sends::note(Note::Changed);
+            extra.spans.extend(access.span.filter(|&(_, bytes)| bytes != 0).map(|(start, bytes)| Use {
+                start,
+                end: start.saturating_add(bytes),
+                units,
+                write: held.write,
+                whole: false,
+            }));
+        }
+    }
+
+    fn recheck(&mut self, given: &Recorded, look: Option<&Look>) {
+        let told = given.words.iter().zip(0u32..);
+        let now = |word: u32| look.map(|look| look.words[word as usize]);
+        let mut changed: Vec<u32> = told.clone().filter(|((_, was), word)| now(*word).is_some_and(|now| now != Some(*was))).map(|(_, word)| word).collect();
+        if !self.written.0.is_empty() {
+            changed.extend(told.filter(|((at, _), _)| self.written.meets((*at, at + 4))).map(|(_, word)| word));
         }
         if changed.is_empty() {
             return;
         }
         changed.sort_unstable();
         changed.dedup();
-        for of in changed.chunk_by(|a, b| a.0 == b.0) {
-            let list = of[0].0;
-            let steps = &lists[list as usize].steps;
-            for &(_, step) in steps.by.iter().filter(|(word, _)| of.binary_search(&(list, *word)).is_ok()) {
-                let Step::Pass(pass) = &steps[step as usize] else { continue };
-                let extra = self.extra.entry((list, step)).or_default();
-                let units = Units(pass.units.0 & SHADING.0);
-                (extra.reads, extra.constants) = (extra.reads.with(units), extra.constants.with(units));
-                if pass.uses.spans.iter().any(|span| span.write) {
-                    extra.writes = extra.writes.with(units);
-                }
-                sends::note(Note::Changed);
-                late(pass.program);
+        for &(_, step) in given.by.iter().filter(|(word, _)| changed.binary_search(word).is_ok()) {
+            let Some(pass) = given.step(step) else { continue };
+            let extra = self.extra.entry(step).or_default();
+            let units = Units(pass.units.0 & SHADING.0);
+            (extra.reads, extra.constants) = (extra.reads.with(units), extra.constants.with(units));
+            if pass.uses.spans.iter().any(|span| span.write) {
+                extra.writes = extra.writes.with(units);
             }
+            sends::note(Note::Changed);
+            late(pass.program);
         }
     }
 
-    fn quiet(&mut self, range: usize) -> bool {
-        let now = self.made.version();
-        let Range { first, end, quiet, .. } = &mut self.known[range];
-        if *quiet == now {
-            return true;
-        }
-        let still = self.laid[*first as usize..*end as usize].iter().all(|part| !self.made.any(part.space, part.start, part.end));
-        if still {
-            *quiet = now;
-        }
-        still
-    }
-
-    fn visit(&mut self, range: usize, mut with: impl FnMut(&mut Self, &mut Part)) {
+    fn visit(&mut self, range: usize, mut with: impl FnMut(&mut Self, Part)) {
         for at in self.known[range].first as usize..self.known[range].end as usize {
-            let mut part = self.laid[at];
-            with(self, &mut part);
-            self.laid[at] = part;
+            with(self, self.spots[at]);
         }
     }
 
-    fn find(&self, part: &mut Part) -> Option<u32> {
-        if self.pieces.get(part.piece as usize).is_some_and(|piece| piece.is(part)) {
-            return Some(part.piece);
-        }
-        let piece = self.memory.get(&(part.space, part.start)).copied().filter(|&at| self.pieces[at as usize].end == part.end)?;
-        part.piece = piece;
-        Some(piece)
+    fn find(&self, (start, end): Part) -> Option<u32> {
+        self.cells.get(start).filter(|&at| self.pieces[at as usize].end == end)
     }
 
     fn keep(&mut self, piece: Piece) -> u32 {
-        let key = (piece.space, piece.start);
+        let start = piece.start;
         let at = match self.free.pop() {
             Some(at) => {
                 self.pieces[at as usize] = piece;
@@ -1113,32 +1222,31 @@ impl Frame {
                 self.pieces.len() as u32 - 1
             }
         };
-        self.memory.insert(key, at);
+        self.cells.put(start, at);
         at
     }
 
-    fn drop_piece(&mut self, space: Space, start: u64) {
-        if let Some(at) = self.memory.remove(&(space, start)) {
+    fn drop_piece(&mut self, start: u32) {
+        if let Some(at) = self.cells.take(start) {
             self.pieces[at as usize] = Piece::default();
             self.free.push(at);
         }
     }
 
     fn tie(&mut self, id: u32, edge: Edge) {
-        let edge = Edge { node: self.real(edge.node), ..edge };
         if edge.node == id {
             return;
         }
-        let Some(source) = self.fact(edge.node).filter(|fact| !fact.over).map(|fact| fact.units) else { return };
+        let source = self.facts[edge.node as usize].units;
         if edge.wait {
             if edge.stale == Stale::NONE && self.closure.has(id, edge.node) {
                 return;
             }
-            if self.fact(id).is_some_and(|fact| within(fact.units, after(edge.to))) {
+            if within(self.facts[id as usize].units, after(edge.to)) {
                 self.closure.follow(id, edge.node, within(source, before(edge.from)));
             }
         }
-        let Some(node) = self.node_mut(id) else { return };
+        let node = &mut self.nodes[id as usize];
         let Some(held) = node.before.iter_mut().rev().take(16).find(|held| held.node == edge.node) else {
             node.before.push(edge);
             return;
@@ -1152,88 +1260,102 @@ impl Frame {
     }
 
     fn thin(&mut self, id: u32) {
-        let Some(node) = self.node_mut(id) else { return };
-        if node.before.len() < 2 {
-            return;
-        }
-        let mut before = std::mem::take(&mut node.before);
-        before.sort_unstable_by_key(|edge| Reverse(edge.node.wrapping_sub(self.base)));
-        let mut kept = 0;
-        for at in 0..before.len() {
-            let edge = before[at];
-            let cover = before[..kept].iter_mut().find(|held| {
-                held.wait && self.closure.has(held.node, edge.node) && (!edge.wait || within(edge.to, held.to))
-            });
-            match cover {
-                Some(held) => (held.stale, held.bytes) = (held.stale.with(edge.stale), held.bytes.saturating_add(edge.bytes)),
-                None => {
-                    before[kept] = edge;
-                    kept += 1;
+        let mut before = std::mem::take(&mut self.nodes[id as usize].before);
+        if before.len() >= 2 {
+            before.sort_unstable_by_key(|edge| Reverse(edge.node));
+            let mut kept = 0;
+            for at in 0..before.len() {
+                let edge = before[at];
+                let cover = before[..kept].iter_mut().find(|held| {
+                    held.wait && self.closure.has(held.node, edge.node) && (!edge.wait || within(edge.to, held.to))
+                });
+                match cover {
+                    Some(held) => (held.stale, held.bytes) = (held.stale.with(edge.stale), held.bytes.saturating_add(edge.bytes)),
+                    None => {
+                        before[kept] = edge;
+                        kept += 1;
+                    }
                 }
             }
+            before.truncate(kept);
         }
-        before.truncate(kept);
-        if let Some(node) = self.node_mut(id) {
-            node.before = before;
-        }
+        self.nodes[id as usize].before = before;
     }
 
-    fn meeting(&mut self, queue: usize, wait: bool, nodes: impl IntoIterator<Item = (u32, Units)>) -> u32 {
-        let at = self.queues[queue].at.saturating_sub(1);
-        let id = self.push(Node::new(What::Meet, queue, at));
-        for (node, from) in nodes {
+    fn meeting(&mut self, wait: bool, nodes: impl IntoIterator<Item = (u32, Units)>) -> u32 {
+        let from = self.met.members.len();
+        self.met.members.extend(nodes);
+        let members = from..self.met.members.len();
+        let mut hash = FastHasher::<16>::default();
+        wait.hash(&mut hash);
+        self.met.members[members.clone()].iter().for_each(|&(node, from)| hash.write_u64(u64::from(node) << 16 | u64::from(from.0)));
+        let hash = hash.finish();
+        if let Some((known, id)) = self.met.known.get(&hash)
+            && self.met.members[known.clone()] == self.met.members[members.clone()]
+        {
+            self.met.members.truncate(from);
+            return *id;
+        }
+        let id = self.push(Node::new(What::Meet, self.line.at - 1));
+        for member in members.clone() {
+            let (node, from) = self.met.members[member];
             self.tie(id, Edge { node, from, to: Units::ALL, stale: Stale::NONE, wait, bytes: 0 });
         }
+        self.met.known.insert(hash, (members, id));
         id
     }
 
-    fn gather(&mut self, queue: usize, mark: Mark, part: fn(&Fact) -> Units, pick: impl Fn(&mut Queue) -> &mut Pool) -> Option<u32> {
-        let mut pool = std::mem::take(pick(&mut self.queues[queue]));
-        pool.fresh.retain(|&id| self.live(id));
-        for &id in &pool.fresh {
-            if mark != Mark::Nothing && let Some(fact) = self.fact_mut(id) {
-                fact.seen |= mark == Mark::Read || fact.current > 0;
+    fn outermost<T: Copy>(&self, left: &mut Vec<T>, node: impl Fn(&T) -> u32, join: impl Fn(&mut T, &T)) {
+        left.sort_unstable_by_key(|held| Reverse(node(held)));
+        let mut kept = 0;
+        for at in 0..left.len() {
+            let held = left[at];
+            if let Some(last) = left[..kept].last_mut().filter(|last| node(last) == node(&held)) {
+                join(last, &held);
+                continue;
+            }
+            if !left[..kept].iter().take(NEAREST).any(|other| self.closure.has(node(other), node(&held))) {
+                left[kept] = held;
+                kept += 1;
             }
         }
-        let covers = |one: u32, other: u32| one == other || self.closure.has(one, other);
-        pool.join = match (pool.join, pool.fresh.as_slice()) {
-            (join, []) => join,
-            (None, &[one]) => Some(one),
-            (join, &[ref rest @ .., one]) if rest.iter().chain(&join).all(|&other| covers(one, other)) => Some(one),
-            (join, fresh) => {
-                let members: SmallVec<[(u32, Units); 16]> = fresh
-                    .iter()
-                    .rev()
-                    .map(|&id| (id, self.fact(id).map_or(Units::ALL, part)))
-                    .chain(join.map(|id| (id, Units::ALL)))
-                    .collect();
-                Some(self.meeting(queue, true, members))
-            }
-        };
+        left.truncate(kept);
+    }
+
+    fn gather(&mut self, read: bool, part: fn(&Fact) -> Units, pick: impl Fn(&mut Line) -> &mut Pool) -> Option<u32> {
+        let mut pool = std::mem::take(pick(&mut self.line));
+        if read {
+            pool.fresh.iter().for_each(|&id| self.facts[id as usize].seen = true);
+        }
+        if !pool.fresh.is_empty() {
+            pool.fresh.extend(pool.join);
+            self.outermost(&mut pool.fresh, |&node| node, |_, _| {});
+            pool.join = match pool.fresh.as_slice() {
+                &[one] => Some(one),
+                left => {
+                    let members = left.iter().map(|&id| (id, if pool.join == Some(id) { Units::ALL } else { part(&self.facts[id as usize]) })).collect::<SmallVec<[_; 16]>>();
+                    Some(self.meeting(true, members))
+                }
+            };
+        }
         pool.fresh.clear();
         let join = pool.join;
-        *pick(&mut self.queues[queue]) = pool;
+        *pick(&mut self.line) = pool;
         join
     }
 
-    fn ordered(&self, queue: usize, to: Units, node: &Fact, from: Units) -> bool {
-        let reach = &self.queues[queue].reach;
-        each(to).any(|to| {
-            let reach = &reach[to][usize::from(node.queue)];
-            each(from).any(|from| node.at < reach[from])
-        })
+    fn ordered(&self, to: Units, node: &Fact, from: Units) -> bool {
+        node.at < self.line.until(to, from)
     }
 
-    fn staled(&self, queue: usize, to: Units, node: &Fact) -> Stale {
-        let stale = &self.queues[queue].stale;
-        let source = usize::from(node.queue);
-        each(to).flat_map(|to| (0..KINDS).filter(move |&kind| node.at < stale[to][kind][source])).fold(Stale::NONE, |all, kind| all.with(Stale(1 << kind)))
+    fn staled(&self, to: Units, node: &Fact) -> Stale {
+        each(to).flat_map(|to| (0..KINDS).filter(move |&kind| node.at < self.line.clean[to][kind])).fold(Stale::NONE, |all, kind| all.with(Stale(1 << kind)))
     }
 
     fn link(&mut self, held: Access, by: Reaching, wrote: bool, bytes: u64) -> bool {
-        let Some(node) = self.fact(held.node) else { return true };
-        let ordered = node.outside || self.ordered(by.queue, by.units, node, held.units);
-        let stale = if ordered && wrote { self.staled(by.queue, by.units, node) } else { Stale::NONE };
+        let node = &self.facts[held.node as usize];
+        let ordered = self.ordered(by.units, node, held.units);
+        let stale = if ordered && wrote { self.staled(by.units, node) } else { Stale::NONE };
         let (id, from, to, known) = node.tied;
         if ordered && id == by.id && within(held.units, from) && within(by.units, to) && stale.0 & !known.0 == 0 {
             return true;
@@ -1242,58 +1364,78 @@ impl Frame {
             return false;
         }
         self.tie(by.id, Edge { node: held.node, from: held.units, to: by.units, stale, wait: ordered, bytes });
-        if ordered && let Some(node) = self.fact_mut(held.node) {
-            node.tied = if id == by.id { (id, from.with(held.units), to.with(by.units), known.with(stale)) } else { (by.id, held.units, by.units, stale) };
+        self.read_mark(held.node, by.id);
+        if ordered {
+            self.facts[held.node as usize].tied =
+                if id == by.id { (id, from.with(held.units), to.with(by.units), known.with(stale)) } else { (by.id, held.units, by.units, stale) };
         }
         ordered
     }
 
+    fn read_mark(&mut self, mark: u32, by: u32) {
+        if self.nodes[mark as usize].marks && !self.nodes[by as usize].marks {
+            self.nodes[mark as usize].mark_read = true;
+        }
+    }
+
     fn access(&self, node: u32, units: Units) -> Access {
-        let (queue, at) = self.fact(node).map_or((0, 0), |held| (held.queue, if held.outside { 0 } else { held.at }));
-        Access { node, units, queue, seen: false, at }
+        Access { node, units, seen: false, at: self.facts[node as usize].at, over: NONE, under: Units::NONE }
     }
 
     fn aim(&mut self, by: Reaching) {
         if self.aim.id == by.id && self.aim.units == by.units {
             return;
         }
-        let mut until = [0; QUEUES];
-        for to in each(by.units) {
-            for (until, reach) in until.iter_mut().zip(&self.queues[by.queue].reach[to][..self.queues.len()]) {
-                *until = reach.iter().fold(*until, |until, &at| until.max(at));
-            }
-        }
-        self.aim = Aim { id: by.id, units: by.units, until, read: false };
+        self.aim = Aim { id: by.id, units: by.units, until: self.line.until(by.units, Units::ALL) };
     }
 
     fn beyond(&self, held: &Access, by: Reaching) -> bool {
-        held.at != 0 && held.at >= self.aim.until[usize::from(held.queue)] && !(held.units.meets(RASTER) && by.units.meets(RASTER))
+        held.at >= self.aim.until && !(held.units.meets(RASTER) && by.units.meets(RASTER))
     }
 
-    fn split(&mut self, space: Space, at: u64) {
-        let Some((key, &index)) = self.memory.range(..(space, at)).next_back() else { return };
+    fn split(&mut self, at: u32) {
+        let Some(index) = self.cells.before(at) else { return };
         let held = &mut self.pieces[index as usize];
-        if key.0 != space || held.end <= at {
+        if held.end <= at {
             return;
         }
         let right = Piece { start: at, ..held.clone() };
         held.end = at;
-        for write in &right.writes {
-            if let Some(fact) = self.facts.get_mut(write.node.wrapping_sub(self.base) as usize) {
-                fact.current += 1;
-            }
+        for write in right.writes.iter().filter(|write| write.over == NONE) {
+            self.facts[write.node as usize].current += 1;
         }
         self.keep(right);
+    }
+
+    fn passed(&self, held: &Access, by: Reaching) -> bool {
+        held.over != NONE && held.over != by.id && self.facts[held.over as usize].at < self.line.until(by.units, held.under)
+    }
+
+    fn overtake(&mut self, held: &mut Access, by: Reaching, wrote: bool, bytes: u64) -> bool {
+        if self.passed(held, by) {
+            return false;
+        }
+        if self.beyond(held, by) || !self.link(*held, by, wrote, bytes) {
+            return true;
+        }
+        if held.over == by.id {
+            held.under = held.under.with(by.units);
+        } else if held.over == NONE {
+            (held.over, held.under) = (by.id, by.units);
+            if wrote {
+                let fact = &mut self.facts[held.node as usize];
+                fact.current = fact.current.saturating_sub(1);
+                fact.seen |= !by.whole;
+            }
+        }
+        true
     }
 
     fn meet(&mut self, by: Reaching, piece: u32) -> bool {
         let at = piece as usize;
         let Piece { start, end, ref mut writes, .. } = self.pieces[at];
-        let bytes = end - start;
         let mut writes = std::mem::take(writes);
-        if writes.first().is_some_and(|held| !self.live(held.node)) {
-            writes.retain(|held| self.live(held.node));
-        }
+        let bytes = self.cells.bytes(start, end);
         let mut mine = false;
         if by.write {
             let mut reads = std::mem::take(&mut self.pieces[at].reads);
@@ -1303,7 +1445,7 @@ impl Frame {
                     units = units.with(held.units);
                     return false;
                 }
-                self.beyond(held, by) || self.live(held.node) && !self.link(*held, by, false, bytes)
+                self.overtake(held, by, false, bytes)
             });
             writes.retain(|held| {
                 if held.node == by.id {
@@ -1311,21 +1453,13 @@ impl Frame {
                     mine = true;
                     return true;
                 }
-                if self.beyond(held, by) {
-                    return true;
-                }
-                let ordered = self.link(*held, by, true, bytes);
-                if ordered && let Some(fact) = self.fact_mut(held.node) {
-                    fact.current = fact.current.saturating_sub(1);
-                    fact.seen |= !by.whole;
-                }
-                !ordered
+                self.overtake(held, by, true, bytes)
             });
             if !mine {
                 writes.push(self.access(by.id, units));
-                self.facts[by.id.wrapping_sub(self.base) as usize].current += 1;
+                self.facts[by.id as usize].current += 1;
             }
-            let alone = reads.is_empty() && writes.len() == 1;
+            let alone = writes.iter().all(|held| held.node == by.id || held.over == by.id) && reads.iter().all(|held| held.over == by.id);
             let piece = &mut self.pieces[at];
             (piece.made, piece.writes, piece.reads) = (true, writes, reads);
             return alone;
@@ -1335,8 +1469,11 @@ impl Frame {
                 mine = true;
                 continue;
             }
-            if !std::mem::replace(&mut held.seen, true) && let Some(fact) = self.fact_mut(held.node) {
-                fact.seen = true;
+            if self.passed(held, by) {
+                continue;
+            }
+            if !std::mem::replace(&mut held.seen, true) {
+                self.facts[held.node as usize].seen = true;
             }
             if !self.beyond(held, by) {
                 self.link(*held, by, true, bytes);
@@ -1357,27 +1494,22 @@ impl Frame {
                 return;
             }
             let kin = (last.node, bytes);
-            let node = &mut self.nodes[id.wrapping_sub(self.base) as usize];
+            let node = &mut self.nodes[id as usize];
             if bytes >= LEAST_KIN && node.kin.len() < MOST_KIN {
                 node.kin.push(kin);
             }
-        }
-        if reads.len() >= 64 && reads.len().is_power_of_two() {
-            let mut held = std::mem::take(reads);
-            held.retain(|held| self.live(held.node));
-            self.pieces[piece].reads = held;
         }
         let own = self.access(id, units);
         self.pieces[piece].reads.push(own);
     }
 
-    fn pieces(&mut self, space: Space, start: u64, end: u64) -> (SmallVec<[u32; 16]>, SmallVec<[(u64, u64); 4]>) {
-        self.split(space, start);
-        self.split(space, end);
+    fn pieces(&mut self, start: u32, end: u32) -> (SmallVec<[u32; 16]>, SmallVec<[Part; 4]>) {
+        self.split(start);
+        self.split(end);
         let mut held = SmallVec::new();
         let mut gaps = SmallVec::new();
         let mut at = start;
-        for (&(_, from), &piece) in self.memory.range((space, start)..(space, end)) {
+        while let Some((from, piece)) = self.cells.next(at, end) {
             if at < from {
                 gaps.push((at, from));
             }
@@ -1399,38 +1531,36 @@ impl Frame {
         if log.held().is_empty() {
             return log;
         }
-        let at = log.view(by.queue, by.units, 0);
-        let (found, mut slack) = self.sort(&mut log, at, by.id, wrote);
+        let at = log.view(by.units, 0);
+        let (mut found, mut slack) = self.sort(&mut log, at, by.id, wrote);
         if !(wrote && by.write && by.units.meets(RASTER)) {
             slack.clear();
         }
         slack.retain(|held| held.units.meets(RASTER));
+        found.iter().for_each(|held| self.read_mark(held.node, by.id));
         let view = &mut log.views[at];
-        view.join = view.join.filter(|join| self.live(join.node));
-        view.loose = view.loose.filter(|&id| self.live(id));
-        view.join = match (view.join, found.as_slice()) {
-            (join, []) => join,
-            (None, &[one]) => Some(one),
-            (join, _) => {
-                let members = found.into_iter().rev().chain(join).map(|held| (held.node, held.units));
-                let node = self.meeting(by.queue, true, members);
-                Some(self.access(node, Units::ALL))
-            }
-        };
+        if !found.is_empty() {
+            found.extend(view.join);
+            self.outermost(&mut found, |held| held.node, |held, other| held.units = held.units.with(other.units));
+            let join = match found.as_slice() {
+                &[one] => (one.node, one.units),
+                left => (self.meeting(true, left.iter().map(|held| (held.node, held.units))), Units::ALL),
+            };
+            view.join = Some(self.access(join.0, join.1));
+        }
         view.loose = match (view.loose, slack.as_slice()) {
             (loose, []) => loose,
             (None, &[one]) => Some(one.node),
-            (loose, _) => Some(self.meeting(by.queue, false, loose.into_iter().chain(slack.iter().map(|held| held.node)).map(|node| (node, Units::ALL)))),
+            (loose, _) => Some(self.meeting(false, loose.into_iter().chain(slack.iter().map(|held| held.node)).map(|node| (node, Units::ALL)))),
         };
+        self.sorted = (found, slack);
+        let view = &log.views[at];
         if let Some(Access { node, units, .. }) = view.join {
             let mut stale = Stale::NONE;
             if wrote {
-                let held = &self.queues[by.queue].stale;
-                for (to, kind) in each(by.units).flat_map(|to| (0..KINDS).map(move |kind| (to, kind))) {
-                    if view.oldest.iter().zip(&held[to][kind]).any(|(at, stale)| at < stale) {
-                        stale = stale.with(Stale(1 << kind));
-                    }
-                }
+                let (held, oldest) = (&self.line, view.oldest);
+                let kinds = each(by.units).flat_map(|to| (0..KINDS).filter(move |&kind| oldest < held.clean[to][kind]));
+                stale = kinds.fold(stale, |all, kind| all.with(Stale(1 << kind)));
             }
             self.tie(by.id, Edge { node, from: units, to: by.units, stale, wait: true, bytes: 0 });
         }
@@ -1440,55 +1570,51 @@ impl Frame {
         log
     }
 
-    fn anywhere(&mut self, by: Reaching, made: Units, unknown: Units) {
+    fn anywhere(&mut self, by: Reaching, unknown: Units, marks: bool) {
         let own = self.access(by.id, by.units);
         let mut held = std::mem::take(&mut self.everywhere);
         held.wrote = self.through(held.wrote, by, true);
         if !unknown.is_empty() {
             let by = Reaching { units: unknown, write: true, ..by };
-            held.writes = self.through(held.writes, by, true);
-            held.reads = self.through(held.reads, by, false);
+            held.ran = self.through(held.ran, by, true);
             held.wrote.push(Access { units: unknown, ..own });
         }
-        if !made.is_empty() {
-            held.writes.push(Access { units: made, ..own });
+        if !marks {
+            held.ran.push(own);
         }
-        held.reads.push(own);
         self.everywhere = held;
     }
 
-    fn sort(&mut self, log: &mut Log, at: usize, own: u32, wrote: bool) -> (SmallVec<[Access; 8]>, SmallVec<[Access; 8]>) {
-        let (mut found, mut slack) = (SmallVec::new(), SmallVec::new());
+    fn sort(&mut self, log: &mut Log, at: usize, own: u32, wrote: bool) -> Sorted {
+        let (mut found, mut slack) = std::mem::take(&mut self.sorted);
+        found.clear();
+        slack.clear();
         let end = log.end();
         let next = std::mem::replace(&mut log.views[at].next, end);
         let mut view = std::mem::replace(&mut log.views[at], View::blank());
         for held in log.since(next) {
-            let (queue, place) = (usize::from(held.queue), held.at);
-            if wrote && held.node != own && let Some(fact) = self.fact_mut(held.node) {
+            if wrote && held.node != own {
+                let fact = &mut self.facts[held.node as usize];
                 fact.seen |= fact.current > 0;
             }
-            let known = view.late.iter().position(|late| late.queue == queue && late.units == held.units);
+            let known = view.late.iter().position(|late| late.units == held.units);
             let late = known.unwrap_or_else(|| {
-                view.late.push(Late { queue, units: held.units, held: VecDeque::new(), known: 0 });
+                view.late.push(Late { units: held.units, held: VecDeque::new(), known: 0 });
                 view.late.len() - 1
             });
-            view.late[late].held.push_back((held.node, place));
+            view.late[late].held.push_back((held.node, held.at));
         }
-        let turns = self.queues[view.queue].turns;
-        let turned = std::mem::replace(&mut view.turns, turns) != turns;
+        let turned = std::mem::replace(&mut view.turns, self.line.turns) != self.line.turns;
         for late in &mut view.late {
             if late.held.is_empty() || !turned && late.known == late.held.len() {
                 continue;
             }
-            let reach = &self.queues[view.queue].reach;
-            let until = each(view.units).flat_map(|to| each(late.units).map(move |from| (to, from))).map(|(to, from)| reach[to][late.queue][from]).max().unwrap_or(0);
-            while let Some(&(node, place)) = late.held.front().filter(|&&(node, place)| node != own && (place < until || place == 0)) {
+            let until = self.line.until(view.units, late.units);
+            while let Some(&(node, place)) = late.held.front().filter(|&&(node, place)| node != own && place < until) {
                 late.held.pop_front();
                 late.known = late.known.saturating_sub(1);
-                if self.live(node) {
-                    view.oldest[late.queue] = view.oldest[late.queue].min(place);
-                    found.push(self.access(node, late.units));
-                }
+                view.oldest = view.oldest.min(place);
+                found.push(self.access(node, late.units));
             }
             while let Some(&(node, _)) = late.held.get(late.known).filter(|&&(node, _)| node != own) {
                 late.known += 1;
@@ -1499,32 +1625,34 @@ impl Frame {
         (found, slack)
     }
 
-    fn area(&mut self, space: Space, start: u64, end: u64) -> Option<usize> {
-        if let Some(area) = self.areas.exact(space, start, end) {
+    fn area(&mut self, start: u32, end: u32) -> Option<usize> {
+        if let Some(area) = self.areas.exact(start, end) {
             return Some(area);
         }
-        if self.memory.range((space, start)..(space, end)).take(CROWDED + 1).count() <= CROWDED {
+        if !self.cells.crowded(start, end) {
             return None;
         }
-        let area = self.areas.add(space, start, end);
+        let area = self.areas.add(start, end);
         self.recall(area, Of::Writes, Of::Wrote, |held| &held.writes);
         Some(area)
     }
 
-    fn over(&self, space: Space, start: u64, end: u64) -> impl Iterator<Item = &Piece> {
-        let piece = |(_, &at): (_, &u32)| &self.pieces[at as usize];
-        let first = self.memory.range(..(space, start)).next_back().map(piece).filter(|held| held.space == space && held.end > start);
-        first.into_iter().chain(self.memory.range((space, start)..(space, end)).map(piece))
+    fn over(&self, start: u32, end: u32) -> impl Iterator<Item = &Piece> {
+        let mut next = self.cells.before(start).filter(|&at| self.pieces[at as usize].end > start).or_else(|| self.cells.next(start, end).map(|(_, at)| at));
+        std::iter::from_fn(move || {
+            let held = &self.pieces[next? as usize];
+            next = self.cells.next(held.end, end).map(|(_, at)| at);
+            Some(held)
+        })
     }
 
     fn recall(&mut self, area: usize, into: Of, wide: Of, part: for<'a> fn(&'a Piece) -> &'a [Access]) {
-        let &Area { space, start, end, .. } = &self.areas.all[area];
-        let mut all: Vec<Access> = self.over(space, start, end).flat_map(part).copied().collect();
-        for at in self.areas.meeting(space, start, end).into_iter().filter(|&at| at != area) {
+        let &Area { start, end, .. } = &self.areas.all[area];
+        let mut all: Vec<Access> = self.over(start, end).flat_map(part).copied().collect();
+        for at in self.areas.meeting(start, end).into_iter().filter(|&at| at != area) {
             all.extend_from_slice(self.areas.all[at].held(wide));
         }
-        all.retain(|held| self.live(held.node));
-        all.sort_unstable_by_key(|held| (held.node.wrapping_sub(self.base), held.units.0));
+        all.sort_unstable_by_key(|held| (held.node, held.units.0));
         all.dedup_by(|next, held| {
             let same = next.node == held.node;
             if same {
@@ -1537,23 +1665,19 @@ impl Frame {
         all.into_iter().for_each(|held| area.log(into).push(held));
     }
 
-    fn touch(&mut self, by: Reaching, part: &mut Part) {
-        let Part { space, start, end, .. } = *part;
+    fn touch(&mut self, by: Reaching, part: Part) {
+        let (start, end) = part;
         self.aim(by);
         let own = self.access(by.id, by.units);
-        if by.write && *part.young.get_or_insert_with(|| self.made.note(space, start, end)) && !std::mem::replace(&mut self.aim.read, true) {
-            let reads = std::mem::take(&mut self.everywhere.reads);
-            self.everywhere.reads = self.through(reads, by, false);
-        }
         let area = match self.find(part) {
             Some(piece) => {
                 self.meet(by, piece);
                 None
             }
             None => {
-                let area = self.area(space, start, end);
+                let area = self.area(start, end);
                 if area.is_none() {
-                    self.cut(by, space, start, end);
+                    self.cut(by, start, end);
                 }
                 area
             }
@@ -1566,7 +1690,7 @@ impl Frame {
                 }
                 [Of::Writes, Of::Reads, Of::Near].into_iter().for_each(|of| self.behind(area, of, by));
                 self.areas.all[area].log(Of::Wrote).push(own);
-                self.facts[by.id.wrapping_sub(self.base) as usize].current += 1;
+                self.facts[by.id as usize].current += 1;
             }
             Some(area) => {
                 self.behind(area, Of::Writes, by);
@@ -1574,7 +1698,10 @@ impl Frame {
             }
             None => {}
         }
-        for other in self.areas.meeting(space, start, end) {
+        if self.areas.all.is_empty() {
+            return;
+        }
+        for other in self.areas.meeting(start, end) {
             let tracks = self.areas.all[other].tracks;
             if !by.write && !tracks {
                 continue;
@@ -1594,43 +1721,49 @@ impl Frame {
         }
     }
 
-    fn cut(&mut self, by: Reaching, space: Space, start: u64, end: u64) {
-        let (held, gaps) = self.pieces(space, start, end);
+    fn cut(&mut self, by: Reaching, start: u32, end: u32) {
+        let (held, gaps) = self.pieces(start, end);
         let mut alone = by.write;
         for &piece in &held {
             alone &= self.meet(by, piece);
         }
         let own = self.access(by.id, by.units);
-        let at = by.id.wrapping_sub(self.base) as usize;
+        let at = by.id as usize;
         if alone && held.len() + gaps.len() > 1 {
+            let mut whole = Piece { start, end, made: true, writes: smallvec![own], reads: SmallVec::new() };
             for &piece in &held {
-                self.drop_piece(space, self.pieces[piece as usize].start);
+                let Piece { writes, reads, .. } = &self.pieces[piece as usize];
+                blend(&mut whole.writes, writes);
+                blend(&mut whole.reads, reads);
             }
-            self.facts[at].current = self.facts[at].current.saturating_sub(held.len() as u32) + 1;
-            self.keep(Piece { space, start, end, made: true, writes: smallvec![own], reads: Vec::new() });
-            return;
+            if whole.writes.len() + whole.reads.len() <= MOST_BLENDED {
+                for &piece in &held {
+                    self.drop_piece(self.pieces[piece as usize].start);
+                }
+                self.facts[at].current = self.facts[at].current.saturating_sub(held.len() as u32) + 1;
+                self.keep(whole);
+                return;
+            }
         }
         for (start, end) in gaps {
-            let (writes, reads) = if by.write { (smallvec![own], Vec::new()) } else { (SmallVec::new(), vec![own]) };
+            let (writes, reads) = if by.write { (smallvec![own], SmallVec::new()) } else { (SmallVec::new(), smallvec![own]) };
             self.facts[at].current += u32::from(by.write);
-            self.keep(Piece { space, start, end, made: by.write, writes, reads });
+            self.keep(Piece { start, end, made: by.write, writes, reads });
         }
     }
 
-    fn read_by(&mut self, reader: Access, part: &mut Part) {
-        let Part { space, start, end, .. } = *part;
-        if !self.made.any(space, start, end) {
-            self.everywhere.reads.push(reader);
-            return;
-        }
+    fn read_by(&mut self, reader: Access, part: Part) {
+        let (start, end) = part;
         let whole = self.find(part);
-        let area = if whole.is_some() { None } else { self.area(space, start, end) };
-        for at in self.areas.meeting(space, start, end) {
-            let other = &mut self.areas.all[at];
-            if area == Some(at) {
-                other.log(Of::Reads).push(reader);
-            } else if other.tracks {
-                other.log(Of::Near).push(reader);
+        let area = if whole.is_some() { None } else { self.area(start, end) };
+        if !self.areas.all.is_empty() {
+            for at in self.areas.meeting(start, end) {
+                let other = &mut self.areas.all[at];
+                if area == Some(at) {
+                    other.log(Of::Reads).push(reader);
+                } else if other.tracks {
+                    other.log(Of::Near).push(reader);
+                }
             }
         }
         if area.is_some() {
@@ -1638,240 +1771,218 @@ impl Frame {
         }
         let (held, gaps) = match whole {
             Some(piece) => (smallvec![piece], SmallVec::new()),
-            None => self.pieces(space, start, end),
+            None => self.pieces(start, end),
         };
         for piece in held {
             let reads = &mut self.pieces[piece as usize].reads;
-            if reads.last().is_none_or(|last| last.node != reader.node) {
-                reads.push(reader);
+            match reads.iter_mut().rev().take(4).find(|held| held.node == reader.node) {
+                Some(held) => held.units = held.units.with(reader.units),
+                None => reads.push(reader),
             }
         }
         for (start, end) in gaps {
-            self.keep(Piece { space, start, end, made: false, writes: SmallVec::new(), reads: vec![reader] });
+            self.keep(Piece { start, end, made: false, writes: SmallVec::new(), reads: smallvec![reader] });
         }
     }
 
-    fn free(&mut self, area: usize, of: Of, queue: usize, freed: [[bool; 2]; 3]) {
+    fn free(&mut self, area: usize, of: Of, freed: [[bool; 2]; 3]) {
         let log = std::mem::take(self.areas.all[area].log(of));
-        *self.areas.all[area].log(of) = self.freed(log, queue, freed);
+        *self.areas.all[area].log(of) = self.freed(log, freed);
     }
 
-    fn freed(&mut self, mut log: Log, queue: usize, freed: [[bool; 2]; 3]) -> Log {
+    fn freed(&mut self, mut log: Log, freed: [[bool; 2]; 3]) -> Log {
         if log.held().is_empty() {
             return log;
         }
         for (slot, unit) in SHADERS.into_iter().enumerate() {
             for class in [READS, CONSTANTS].into_iter().filter(|&class| freed[slot][class]) {
-                let at = log.view(queue, unit, 1 + class as u8);
-                let (found, _) = self.sort(&mut log, at, 0, false);
-                found.into_iter().for_each(|held| self.queues[queue].released[slot][class].push(held.node));
+                let at = log.view(unit, 1 + class as u8);
+                self.sorted = self.sort(&mut log, at, NONE, false);
+                let pool = &mut self.line.released[slot][class];
+                self.sorted.0.iter().for_each(|held| pool.push(held.node));
             }
         }
         log
     }
 
-    fn release(&mut self, queue: usize, freed: [[bool; 2]; 3], part: &mut Part) {
-        let Part { space, start, end, .. } = *part;
+    fn release(&mut self, freed: [[bool; 2]; 3], part: Part) {
+        let (start, end) = part;
         let mut writes = SmallVec::<[Access; 8]>::new();
         if let Some(piece) = self.find(part) {
             writes.extend_from_slice(&self.pieces[piece as usize].writes);
-        } else if let Some(area) = self.area(space, start, end) {
-            self.free(area, Of::Writes, queue, freed);
+        } else if let Some(area) = self.area(start, end) {
+            self.free(area, Of::Writes, freed);
             return;
         } else {
-            for write in self.over(space, start, end).flat_map(|held| &held.writes) {
+            for write in self.over(start, end).flat_map(|held| &held.writes) {
                 if !writes.iter().rev().take(4).any(|held| held.node == write.node) {
                     writes.push(*write);
                 }
             }
         }
-        for area in self.areas.meeting(space, start, end) {
-            if self.areas.all[area].tracks {
-                self.free(area, Of::Wrote, queue, freed);
+        if !self.areas.all.is_empty() {
+            for area in self.areas.meeting(start, end) {
+                if self.areas.all[area].tracks {
+                    self.free(area, Of::Wrote, freed);
+                }
             }
         }
         for write in writes {
             for (slot, unit) in SHADERS.into_iter().enumerate().filter(|(slot, _)| freed[*slot].contains(&true)) {
-                if !self.fact(write.node).is_some_and(|node| !node.over && self.ordered(queue, unit, node, write.units)) {
+                if !self.ordered(unit, &self.facts[write.node as usize], write.units) {
                     continue;
                 }
                 for class in [READS, CONSTANTS].into_iter().filter(|&class| freed[slot][class]) {
-                    self.queues[queue].released[slot][class].push(write.node);
+                    self.line.released[slot][class].push(write.node);
                 }
             }
         }
     }
 
-    fn order(&mut self, queue: usize, ask: &Ask) {
+    fn order(&mut self, ask: &Ask) {
         let (from, to) = (before(ask.from), after(ask.to));
-        let known = self.queues.len();
-        let held = &mut self.queues[queue];
+        let held = &mut self.line;
         held.turns += 1;
         let at = held.at;
-        let mut joined: Reach = [[0; UNITS]; QUEUES];
+        let mut joined = [0; UNITS];
         for from in each(from) {
-            furthest(&mut joined[..known], &held.reach[from][..known]);
+            furthest(&mut joined, &held.own[from]);
         }
         for from in each(from) {
-            joined[queue][from] = at;
+            joined[from] = at;
         }
         for to in each(to) {
-            furthest(&mut held.reach[to][..known], &joined[..known]);
-            held.refresh(queue, known, to, (0..KINDS).filter(|kind| ask.stale.0 >> kind & 1 != 0), at);
+            furthest(&mut held.own[to], &joined);
+            for kind in (0..KINDS).filter(|kind| ask.stale.0 >> kind & 1 != 0) {
+                held.clean[to][kind] = at;
+            }
         }
     }
 
-    fn ask(&mut self, queue: usize, Asked { ask, again, .. }: &Asked, range: Option<usize>) {
-        if !again {
-            self.order(queue, ask);
+    fn asks(&mut self, asked: &[Asked]) {
+        let (mut wide, mut named, mut fenced, mut read) = ([[false; 2]; 3], [[false; 2]; 3], [false; 3], [false; 3]);
+        let mut ranges = SmallVec::<[(usize, [[bool; 2]; 3], Units); 8]>::new();
+        for Asked { ask, range, again } in asked {
+            if !again {
+                self.order(ask);
+            }
+            let to = after(ask.to);
+            let whole = ask.stale == Stale::NONE || ask.stale.0 & Stale::TEXTURE.0 != 0;
+            let freed = SHADERS.map(|unit| {
+                let reads = whole || unit == Units::COMPUTE && ask.stale.0 & Stale::DATA.0 != 0;
+                [to.meets(unit) && reads, to.meets(unit) && ask.stale.0 & Stale::CONSTANT.0 != 0]
+            });
+            let range = (*range != NONE).then_some(*range as usize);
+            let into = match range {
+                Some(range) if !self.known[range].lost => {
+                    if !self.known[range].quiet {
+                        let freed = if ask.memory == Some(STRUCTURES) { [[false; 2]; 3] } else { freed };
+                        ranges.push((range, freed, ask.from));
+                        read.iter_mut().zip(SHADERS).for_each(|(read, unit)| *read |= ask.from.meets(unit));
+                    }
+                    &mut named
+                }
+                None if ask.memory.is_some_and(|memory| memory != EVERYTHING) => continue,
+                _ => {
+                    fenced.iter_mut().zip(SHADERS).for_each(|(fenced, unit)| *fenced |= ask.memory.is_some() && ask.from.meets(unit));
+                    &mut wide
+                }
+            };
+            into.as_flattened_mut().iter_mut().zip(freed.as_flattened()).for_each(|(into, freed)| *into |= freed);
         }
-        let to = after(ask.to);
-        let whole = ask.stale == Stale::NONE || ask.stale.0 & Stale::TEXTURE.0 != 0;
-        let freed = SHADERS.map(|unit| {
-            let reads = whole || unit == Units::COMPUTE && ask.stale.0 & Stale::DATA.0 != 0;
-            [to.meets(unit) && reads, to.meets(unit) && ask.stale.0 & Stale::CONSTANT.0 != 0]
-        });
-        if let Some(range) = range.filter(|&range| !self.known[range].lost) {
-            if freed.as_flattened().contains(&true) && !self.everywhere.wrote.held().is_empty() {
-                let wrote = std::mem::take(&mut self.everywhere.wrote);
-                self.everywhere.wrote = self.freed(wrote, queue, freed);
+        if named.as_flattened().contains(&true) && !self.everywhere.wrote.held().is_empty() {
+            let wrote = std::mem::take(&mut self.everywhere.wrote);
+            self.everywhere.wrote = self.freed(wrote, named);
+        }
+        let mut readers = [None; 3];
+        for (slot, unit) in SHADERS.into_iter().enumerate().filter(|&(slot, _)| read[slot]) {
+            let node = self.gather(false, |node| node.units, |line| &mut line.readers[slot]);
+            readers[slot] = node.map(|node| self.access(node, unit));
+        }
+        for (range, freed, from) in ranges {
+            if freed.as_flattened().contains(&true) {
+                self.visit(range, |frame, part| frame.release(freed, part));
             }
-            let quiet = self.quiet(range);
-            if !quiet && ask.memory != Some(STRUCTURES) && freed.as_flattened().contains(&true) {
-                self.visit(range, |frame, part| frame.release(queue, freed, part));
-            }
-            for (slot, unit) in SHADERS.into_iter().enumerate().filter(|(_, unit)| ask.from.meets(*unit)) {
-                if let Some(node) = self.gather(queue, Mark::Nothing, |node| node.units, |queue| &mut queue.readers[slot]) {
-                    let reader = self.access(node, unit);
+            for (reader, _) in readers.iter().zip(SHADERS).filter(|(_, unit)| from.meets(*unit)) {
+                if let Some(reader) = *reader {
                     self.visit(range, |frame, part| frame.read_by(reader, part));
                 }
             }
-            return;
-        }
-        if range.is_none() && ask.memory.is_some_and(|memory| memory != EVERYTHING) {
-            return;
         }
         for (slot, unit) in SHADERS.into_iter().enumerate() {
-            for class in [READS, CONSTANTS].into_iter().filter(|&class| freed[slot][class]) {
-                let mut loose = std::mem::take(&mut self.queues[queue].loose[slot][class]);
+            for class in [READS, CONSTANTS].into_iter().filter(|&class| wide[slot][class]) {
+                let mut loose = std::mem::take(&mut self.line.loose[slot][class]);
                 let mut found = SmallVec::<[u32; 16]>::new();
                 loose.retain(|&id| {
-                    let Some(node) = self.fact(id).filter(|node| !node.over) else { return false };
-                    let ordered = self.ordered(queue, unit, node, node.made);
+                    let node = &self.facts[id as usize];
+                    let ordered = self.ordered(unit, node, node.made);
                     if ordered {
                         found.push(id);
                     }
                     !ordered
                 });
-                self.queues[queue].loose[slot][class] = loose;
-                found.into_iter().for_each(|id| self.queues[queue].released[slot][class].push(id));
+                self.line.loose[slot][class] = loose;
+                found.into_iter().for_each(|id| self.line.released[slot][class].push(id));
             }
-            if ask.memory.is_some() && ask.from.meets(unit)
-                && let Some(node) = self.gather(queue, Mark::Nothing, |node| node.units, |queue| &mut queue.readers[slot])
-            {
-                self.queues[queue].fenced.push(node);
-            }
-        }
-    }
-
-    fn walls(&self, queue: usize, units: Units) -> impl Iterator<Item = Edge> + use<> {
-        let walls = self.queues[queue].walls.clone();
-        walls.into_iter().map(move |(_, node)| Edge { node, from: Units::ALL, to: units, stale: EVERY, wait: true, bytes: 0 })
-    }
-
-    fn all(&mut self, queue: usize, units: Units, stale: Stale, wait: bool) -> Option<Edge> {
-        let node = self.gather(queue, Mark::Nothing, |node| node.units, |queue| &mut queue.all)?;
-        Some(Edge { node, from: Units::ALL, to: units, stale, wait, bytes: 0 })
-    }
-
-    fn tied(&mut self, node: Node, links: impl IntoIterator<Item = Edge>) -> u32 {
-        let id = self.push(node);
-        for edge in links {
-            self.tie(id, edge);
-        }
-        id
-    }
-
-    fn wall(&mut self, queue: usize, id: u32) {
-        for id in std::mem::take(&mut self.queues[queue].writers).fresh {
-            if let Some(fact) = self.fact_mut(id) {
-                fact.seen |= fact.current > 0;
+            if fenced[slot] {
+                let held = &mut self.line;
+                for node in held.readers[slot].join.into_iter().chain(held.readers[slot].fresh.iter().copied()) {
+                    held.fenced.push(node);
+                }
+                held.readers[slot].reset(None);
             }
         }
-        let known = self.queues.len();
-        let held = &mut self.queues[queue];
+    }
+
+    fn wall(&mut self, id: u32) {
+        for &id in &self.line.writers.fresh {
+            let fact = &mut self.facts[id as usize];
+            fact.seen |= fact.current > 0;
+        }
+        let held = &mut self.line;
         held.turns += 1;
-        let at = held.at;
-        for unit in 0..UNITS {
-            held.reach[unit][queue] = [at; UNITS];
-            held.refresh(queue, known, unit, 0..KINDS, at);
-        }
-        held.walls = smallvec![(queue as u8, id)];
-        held.released = Default::default();
-        held.readers = Default::default();
+        (held.own, held.clean) = ([[held.at; UNITS]; UNITS], [[held.at; KINDS]; UNITS]);
+        held.wall = Some(id);
+        held.released.iter_mut().flatten().chain(&mut held.readers).for_each(|pool| pool.reset(None));
         held.loose.iter_mut().flatten().for_each(Vec::clear);
-        held.fenced = Pool::default();
-        held.writers = Pool::of(id);
-        held.told = Pool::of(id);
+        held.fenced.reset(None);
+        held.writers.reset(Some(id));
     }
 
-    fn whole(&mut self, queue: usize, what: What) {
-        let home = self.queues[queue].home;
-        let last = &self.queues[queue].all;
-        let chained = match (last.join, last.fresh.as_slice()) {
-            (Some(one), []) | (None, &[one]) => {
-                self.node(one).is_some_and(|node| matches!(node.what, What::Whole(_)) && usize::from(node.home) == home)
-            }
-            _ => false,
-        };
-        let links: SmallVec<[Edge; 8]> = self.all(queue, Units::ALL, EVERY, !chained).into_iter().chain(self.walls(queue, Units::ALL).filter(|_| !chained)).collect();
-        let at = self.queues[queue].at;
-        let id = self.tied(Node { home: home as u8, ns: 100_000, ..Node::new(what, queue, at) }, links);
-        self.queues[queue].all = Pool::of(id);
-        self.queues[queue].at += 1;
-        self.wall(queue, id);
-    }
-
-    fn list(&mut self, costs: Costs, queue: usize, list: usize, strict: bool) {
-        let steps = Arc::clone(&self.lists[list].steps);
-        let home = self.queues[queue].home as u8;
-        let head = self.heads[list];
-        for act in &steps.acts {
+    fn list(&mut self, given: &Recorded) {
+        let strict = self.blind;
+        for act in &given.acts {
             let run = match act {
                 Act::Asks(asks) => {
-                    for asked in &steps.asks[asks.clone()] {
-                        let range = (asked.range != NONE).then(|| self.names[head + asked.range as usize] as usize);
-                        self.ask(queue, asked, range);
-                    }
+                    self.asks(&given.asks[asks.clone()]);
                     continue;
                 }
                 Act::Run(run) => run,
             };
-            let named = &steps.named[run.named.clone()];
+            let named = &given.named[run.named.clone()];
             let alone = run.steps.len() == 1;
             let mut changed = false;
             let Run { kind, mut unknown, mut reads, mut constants, mut units, mut made, mut bytes, .. } = *run;
-            let mut added = SmallVec::<[Named; 4]>::new();
+            let mut added = SmallVec::<[Touch; 4]>::new();
             if !self.extra.is_empty() {
                 for step in run.steps.clone() {
-                    let Some(extra) = self.extra.remove(&(list as u32, step as u32)) else { continue };
+                    let Some(extra) = self.extra.get(&(step as u32)) else { continue };
                     changed = true;
                     unknown = unknown.with(extra.writes);
                     reads = reads.with(extra.reads);
                     constants = constants.with(extra.constants);
-                    for (span, &range) in extra.spans.iter().zip(&extra.ranges) {
-                        units = units.with(span.units);
-                        bytes = bytes.saturating_add(span.end - span.start);
-                        if span.write {
-                            made = made.with(span.units);
+                    bytes = extra.spans.iter().fold(bytes, |all, span| all.saturating_add(span.end - span.start));
+                    for held in extra.touches() {
+                        units = units.with(held.units);
+                        if held.write {
+                            made = made.with(held.units);
                         }
-                        added.push(Named { range, units: span.units, write: span.write, whole: span.whole });
+                        added.push(held);
                     }
                 }
             }
             if self.strays {
-                let own = named.iter().map(|held| Named { range: self.names[head + held.range as usize], ..*held });
-                for held in own.chain(added.iter().copied()).filter(|held| self.known[held.range as usize].lost) {
+                for held in named.iter().chain(&added).filter(|held| self.known[held.range as usize].lost) {
                     let blurred = if held.write { &mut unknown } else { &mut reads };
                     *blurred = blurred.with(held.units);
                 }
@@ -1882,237 +1993,180 @@ impl Frame {
             units = units.with(reads).with(constants);
             let mut links = SmallVec::<[Edge; 8]>::new();
             let last = wall || kind == Kind::Wall;
-            if last {
-                links.extend(self.all(queue, units, if wall { EVERY } else { Stale::NONE }, true));
+            let link = |node, to, stale| Edge { node, from: Units::ALL, to, stale, wait: true, bytes: 0 };
+            if last && let Some(node) = self.gather(false, |node| node.units, |line| &mut line.all) {
+                links.push(link(node, units, if wall { EVERY } else { Stale::NONE }));
             }
-            links.extend(self.walls(queue, units));
+            links.extend(self.line.wall.map(|node| link(node, units, EVERY)));
             if !made.is_empty()
-                && let Some(node) = self.gather(queue, Mark::Nothing, |node| node.units, |queue| &mut queue.fenced)
+                && let Some(node) = self.gather(false, |node| node.units, |line| &mut line.fenced)
             {
-                links.push(Edge { node, from: Units::ALL, to: made, stale: Stale::NONE, wait: true, bytes: 0 });
+                links.push(link(node, made, Stale::NONE));
             }
             for (class, units, stale) in [(READS, reads, SEEN), (CONSTANTS, constants, Stale::CONSTANT)] {
                 for (slot, to) in shading(units) {
-                    if let Some(node) = self.gather(queue, Mark::Read, |node| node.made, |queue| &mut queue.released[slot][class]) {
-                        links.push(Edge { node, from: Units::ALL, to, stale, wait: true, bytes: 0 });
+                    if let Some(node) = self.gather(true, |node| node.made, |line| &mut line.released[slot][class]) {
+                        links.push(link(node, to, stale));
                     }
                 }
             }
-            let at = self.queues[queue].at;
-            let Cost { ns, guess, keys, load } = costs.told(&run.guess);
+            let Cost { ns, load } = run.cost;
             let what = match alone {
-                true => What::Pass { list: list as u32, step: run.steps.start as u32 },
+                true => What::Pass(run.steps.start as u32),
                 false => {
                     let parts = run.steps.clone().map(|at| Member::Step(at as u32)).collect();
-                    self.batches.push(Batch { list: list as u32, rough: changed || strict, parts });
+                    self.batches.push(Batch { rough: changed || strict, parts });
                     What::Batch(self.batches.len() as u32 - 1)
                 }
             };
-            let node = Node {
-                home,
-                free: matches!(kind, Kind::Compute | Kind::Build) && !units.meets(Units(Units::DRAWS.0 & !Units::FRONT.0)) && !strict,
+            let id = self.push(Node {
                 kind,
                 units,
                 made,
                 ns,
-                guess,
-                keys,
                 load,
                 bytes,
-                fleeting: alone && !wall && unknown.is_empty() && !made.is_empty() && matches!(kind, Kind::Draws | Kind::Compute | Kind::Copy | Kind::Clear),
+                fleeting: alone && !run.kept && !wall && unknown.is_empty() && !made.is_empty() && matches!(kind, Kind::Draws | Kind::Compute | Kind::Copy | Kind::Clear),
                 rough: changed || strict || !alone,
                 program: run.program,
                 place: run.place,
-                ..Node::new(what, queue, at)
-            };
-            let id = self.tied(node, links);
-            self.anywhere(Reaching { id, queue, units, write: false, whole: false }, made, unknown);
-            for (at, held) in named.iter().chain(&added).enumerate() {
-                let range = if at < named.len() { self.names[head + held.range as usize] } else { held.range } as usize;
-                if self.strays && self.known[range].lost {
-                    continue;
-                }
-                let by = Reaching { id, queue, units: held.units, write: held.write, whole: held.whole };
-                if by.write || !self.quiet(range) {
-                    self.visit(range, |frame, part| frame.touch(by, part));
+                marks: marks(kind, unknown, made) && !units.meets(Units::COPY),
+                ..Node::new(what, self.line.at)
+            });
+            self.runs.push(id);
+            links.into_iter().for_each(|edge| self.tie(id, edge));
+            self.anywhere(Reaching { id, units, write: false, whole: false }, unknown, marks(kind, unknown, made));
+            for write in [false, true] {
+                for held in named.iter().chain(&added).filter(|held| held.write == write) {
+                    let Range { quiet, lost, .. } = self.known[held.range as usize];
+                    if !quiet && !lost {
+                        let by = Reaching { id, units: held.units, write, whole: held.whole };
+                        self.visit(held.range as usize, |frame, part| frame.touch(by, part));
+                    }
                 }
             }
             self.thin(id);
-            let held = &mut self.queues[queue];
+            let held = &mut self.line;
             held.at += 1;
             if last {
-                held.all = Pool::of(id);
+                held.all = Pool::only(id);
             } else {
                 held.all.push(id);
             }
             for (slot, _) in shading(reads.with(constants)) {
                 held.readers[slot].push(id);
             }
-            if !made.is_empty() {
+            if !made.is_empty() && !marks(kind, unknown, made) {
                 held.writers.push(id);
                 held.loose.iter_mut().flatten().for_each(|loose| loose.push(id));
             }
             if wall {
-                self.wall(queue, id);
-            }
-            if let Some(mark) = run.mark {
-                let told = Arc::new(self.snapshot(queue, id));
-                self.marks.insert(mark, told);
+                self.wall(id);
             }
         }
-    }
-
-    fn snapshot(&mut self, queue: usize, node: u32) -> Snapshot {
-        for slot in 0..SHADERS.len() {
-            if let Some(readers) = self.gather(queue, Mark::Nothing, |node| node.units, |queue| &mut queue.readers[slot]) {
-                self.queues[queue].told.push(readers);
-            }
-        }
-        let writers = self.gather(queue, Mark::Shown, |node| node.made, |queue| &mut queue.writers);
-        let readers = self.gather(queue, Mark::Nothing, |node| node.units, |queue| &mut queue.told);
-        let held = &self.queues[queue];
-        let mut reach: Box<Reach> = Box::new([[0; UNITS]; QUEUES]);
-        for from in held.reach.iter() {
-            furthest(&mut reach[..], &from[..]);
-        }
-        reach[queue] = [held.at; UNITS];
-        Snapshot { node, reach, writers, readers, walls: held.walls.clone() }
-    }
-
-    fn signal(&mut self, queue: usize, sem: VkSemaphore, value: u64) {
-        self.signals.push((sem, value));
-        let index = self.signals.len() as u32 - 1;
-        let mut links: SmallVec<[Edge; 8]> = self.all(queue, Units::ALL, Stale::NONE, true).into_iter().collect();
-        let last = self.fences.iter().rev().find(|(held, ..)| *held == sem).map(|(_, _, told)| told.node);
-        links.extend(last.map(|node| Edge { node, from: Units::ALL, to: Units::ALL, stale: Stale::NONE, wait: true, bytes: 0 }));
-        let (home, at) = (self.queues[queue].home, self.queues[queue].at);
-        let id = self.tied(Node { home: home as u8, made: Units::NONE, ..Node::new(What::Signal(index), queue, at) }, links);
-        self.queues[queue].all = Pool::of(id);
-        self.queues[queue].at += 1;
-        let told = self.snapshot(queue, id);
-        self.fences.push_back((sem, value, Arc::new(told)));
-    }
-
-    fn follow(&mut self, queue: usize, told: &Snapshot) {
-        let known = self.queues.len();
-        let held = &mut self.queues[queue];
-        held.turns += 1;
-        let own = told.reach[queue].iter().copied().max().unwrap_or(0);
-        for unit in 0..UNITS {
-            furthest(&mut held.reach[unit][..], &told.reach[..]);
-            held.refresh(queue, known, unit, 0..KINDS, own);
-        }
-        if let Some(writers) = told.writers {
-            held.released.iter_mut().flatten().for_each(|pool| pool.push(writers));
-            held.writers.push(writers);
-        }
-        if let Some(readers) = told.readers {
-            held.fenced.push(readers);
-            held.told.push(readers);
-        }
-        for &(from, wall) in &told.walls {
-            held.walled(from, wall);
-        }
-        held.all.push(told.node);
-    }
-
-    fn outside(&mut self, queue: usize, points: SmallVec<[(VkSemaphore, u64); 2]>, kept: Option<FenceRef>) {
-        let at = self.queues[queue].at.saturating_sub(1);
-        let id = self.push(Node::new(What::Outside(points, kept), queue, at));
-        let held = &mut self.queues[queue];
-        held.walled(OUTSIDE, id);
-        held.all.push(id);
-        held.writers.push(id);
-        held.told.push(id);
-    }
-
-    fn behind_all(&mut self, queue: usize) {
-        for other in 0..self.queues.len() {
-            if other == queue {
-                continue;
-            }
-            if let Some(node) = self.gather(other, Mark::Nothing, |node| node.units, |queue| &mut queue.all) {
-                let told = self.snapshot(other, node);
-                self.follow(queue, &told);
-                self.queues[queue].walled(OUTSIDE, node);
-            }
-        }
-    }
-
-    pub(super) fn shown(&mut self, key: usize, home: usize, lane: usize, (sem, value): (VkSemaphore, u64), memory: Option<Vec<(u64, u64)>>) {
-        let queue = self.queue(key, home);
-        let at = self.queues[queue].at;
-        let sent = Some(Sent { lane, value, told: Units::NONE, queues: 0 });
-        let id = self.push(Node { home: lane as u8, sent, ..Node::new(What::Outside(smallvec![(sem, value)], None), queue, at) });
-        self.queues[queue].at += 1;
-        let (mut parts, mut lost) = (Vec::new(), Vec::new());
-        let named = memory.filter(|memory| !um::keeps_views() || self.titles.of(memory, &mut parts, &mut lost, PARTS) && lost.is_empty());
-        let Some(memory) = named else {
-            self.queues[queue].all = Pool::of(id);
-            self.wall(queue, id);
-            return;
-        };
-        self.queues[queue].all.push(id);
-        self.queues[queue].told.push(id);
-        let (mut parts, mut laid) = (&parts[..], Vec::new());
-        memory.iter().enumerate().for_each(|(at, &range)| spread(&mut parts, at, range, &mut laid));
-        for mut part in laid {
-            self.read_by(self.access(id, Units::ALL), &mut part);
-        }
-    }
-
-    fn window(&self) -> std::ops::Range<usize> {
-        self.first.wrapping_sub(self.base) as usize..self.nodes.len()
     }
 
     fn kill(&mut self) {
-        for at in self.window() {
-            if self.nodes[at].fleeting && !self.facts[at].seen && self.facts[at].current == 0 {
-                self.nodes[at].what = What::Meet;
+        for (node, fact) in self.nodes.iter_mut().zip(&self.facts) {
+            if node.fleeting && !fact.seen && fact.current == 0 {
+                node.what = What::Meet;
                 sends::note(Note::Removed);
             }
         }
     }
 
-    fn dense(&self) -> Dense {
-        let first = self.window().start;
-        let count = self.nodes.len() - first;
-        let words = count.div_ceil(64);
-        let mut left = vec![0u32; count];
-        let mut next: Vec<SmallVec<[u32; 4]>> = vec![SmallVec::new(); count];
-        for at in 0..count {
-            for edge in &self.nodes[first + at].before {
-                let near = edge.node.wrapping_sub(self.first) as usize;
-                if near < count {
-                    next[near].push(at as u32);
-                    left[at] += 1;
+    fn window(&self) -> &[Node] {
+        &self.nodes[FIRST as usize..]
+    }
+
+    fn near(&self, node: u32) -> Option<usize> {
+        node.checked_sub(FIRST).map(|at| at as usize)
+    }
+
+    fn deep(&self) -> Vec<u32> {
+        let nodes = self.window();
+        let mut turns = Vec::with_capacity(nodes.len());
+        let mut seen = vec![false; nodes.len()];
+        let mut stack: Vec<(u32, u32)> = Vec::new();
+        for at in 0..nodes.len() as u32 {
+            if !std::mem::replace(&mut seen[at as usize], true) {
+                stack.push((at, 0));
+            }
+            while let Some((at, next)) = stack.last_mut() {
+                let Some(edge) = nodes[*at as usize].before.get(*next as usize) else {
+                    turns.push(*at);
+                    stack.pop();
+                    continue;
+                };
+                *next += 1;
+                if let Some(near) = self.near(edge.node)
+                    && !std::mem::replace(&mut seen[near], true)
+                {
+                    stack.push((near as u32, 0));
                 }
             }
         }
-        let turn = |at: usize| Reverse((self.nodes[first + at].turn, at as u32));
+        turns
+    }
+
+    fn turns(&self) -> Vec<u32> {
+        let nodes = self.window();
+        let count = nodes.len();
+        if !self.facts.iter().any(|fact| fact.merged) {
+            return self.deep();
+        }
+        let mut left = vec![0u32; count];
+        let mut next: Vec<SmallVec<[u32; 4]>> = vec![SmallVec::new(); count];
+        for at in 0..count {
+            for near in nodes[at].before.iter().filter_map(|edge| self.near(edge.node)) {
+                next[near].push(at as u32);
+                left[at] += 1;
+            }
+        }
+        let turn = |at: usize| Reverse((nodes[at].turn, at as u32));
         let mut ready: BinaryHeap<_> = (0..count).filter(|&at| left[at] == 0).map(turn).collect();
+        let mut placed = vec![false; count];
+        let mut turns = Vec::with_capacity(count);
+        while turns.len() < count {
+            let Some(at) = ready.pop().map(|Reverse((_, at))| at as usize).or_else(|| {
+                tracing::error!(turns = turns.len(), count, "a list's passes wait for each other in a circle, which is cut");
+                (0..count).find(|&at| !placed[at])
+            }) else {
+                break;
+            };
+            if std::mem::replace(&mut placed[at], true) {
+                continue;
+            }
+            turns.push(at as u32);
+            for &later in &next[at] {
+                left[later as usize] = left[later as usize].saturating_sub(1);
+                if left[later as usize] == 0 {
+                    ready.push(turn(later as usize));
+                }
+            }
+        }
+        turns
+    }
+
+    fn dense(&self) -> Dense {
+        let nodes = self.window();
+        let count = nodes.len();
+        let words = nodes.iter().filter(|node| !node.unreal()).count().div_ceil(64);
         let mut sets = vec![0u64; count * words];
         let mut flat: Vec<SmallVec<[u32; 6]>> = vec![SmallVec::new(); count];
-        let mut placed = vec![0u32; count];
-        let mut dense = vec![u32::MAX; count];
+        let mut place = vec![u32::MAX; count];
         let mut chosen = Vec::<u32>::with_capacity(count);
         let mut near = Vec::with_capacity(count);
         let mut mine = vec![0u64; words];
         let mut found = Vec::<u32>::new();
-        let mut turns = 0;
-        while let Some(Reverse((_, at))) = ready.pop() {
+        for at in self.turns() {
             let at = at as usize;
-            turns += 1;
-            placed[at] = turns;
+            let node = &nodes[at];
             found.clear();
-            for edge in &self.nodes[first + at].before {
-                let near = edge.node.wrapping_sub(self.first) as usize;
-                if near >= count {
-                    continue;
-                }
-                if self.nodes[first + near].unreal() { found.extend(&flat[near]) } else { found.push(near as u32) }
+            for near in node.before.iter().filter_map(|edge| self.near(edge.node)) {
+                if place[near] == u32::MAX { found.extend(&flat[near]) } else { found.push(place[near]) }
             }
-            found.sort_unstable_by_key(|&near| Reverse(placed[near as usize]));
+            found.sort_unstable_by_key(|&near| Reverse(near));
             found.dedup();
             mine.fill(0);
             let mut kept = SmallVec::<[u32; 6]>::new();
@@ -2121,58 +2175,52 @@ impl Frame {
                 if mine[word] >> bit & 1 != 0 {
                     continue;
                 }
-                for (mine, other) in mine.iter_mut().zip(&sets[near as usize * words..]) {
-                    *mine |= other;
-                }
+                let row = chosen[near as usize] as usize * words;
+                mine.iter_mut().zip(&sets[row..]).for_each(|(mine, other)| *mine |= other);
                 mine[word] |= 1 << bit;
                 kept.push(near);
             }
             sets[at * words..][..words].copy_from_slice(&mine);
-            if !self.nodes[first + at].unreal() {
-                dense[at] = chosen.len() as u32;
-                chosen.push(at as u32);
-                let mut before: SmallVec<[u32; 6]> = kept.iter().map(|&near| dense[near as usize]).collect();
-                before.sort_unstable();
-                near.push(before);
+            if node.unreal() {
+                flat[at] = kept;
+                continue;
             }
-            flat[at] = kept;
-            for &later in &next[at] {
-                left[later as usize] -= 1;
-                if left[later as usize] == 0 {
-                    ready.push(turn(later as usize));
-                }
-            }
+            place[at] = chosen.len() as u32;
+            chosen.push(at as u32);
+            kept.reverse();
+            near.push(kept);
         }
-        Dense { words, sets, chosen, near }
+        Dense { words, sets, place, chosen, near }
     }
 
-    fn candidate<'a>(&'a self, dense: &Dense, blank: &'a Pass, at: usize) -> &'a Pass {
-        let node = &self.nodes[self.window().start + dense.chosen[at] as usize];
-        if node.kind == Kind::Wall || node.rough { blank } else { self.pass(node).unwrap_or(blank) }
+    fn candidate<'a>(&'a self, given: &'a Recorded, dense: &Dense, blank: &'a Pass, at: usize) -> &'a Pass {
+        let node = &self.window()[dense.chosen[at] as usize];
+        if node.kind == Kind::Wall || node.rough { blank } else { self.pass(given, node).unwrap_or(blank) }
     }
 
-    fn fate(&self, dense: &Dense, at: usize, memory: (u64, u64)) -> fuse::Fate {
-        let node = &self.nodes[self.window().start + dense.chosen[at] as usize];
+    fn fate(&self, given: &Recorded, dense: &Dense, at: usize, memory: (u64, u64)) -> fuse::Fate {
+        let node = &self.window()[dense.chosen[at] as usize];
         let known = match node.what {
-            What::Pass { .. } | What::Joined(_) => !node.rough,
-            What::Batch(at) => self.batches.get(at as usize).is_some_and(|batch| !batch.rough),
+            What::Pass(_) | What::Joined(_) => !node.rough,
+            What::Batch(at) => !self.batches[at as usize].rough,
             _ => false,
         };
         if !known || node.kind == Kind::Wall {
             return fuse::Fate::Needed;
         }
-        fuse::Fate::after(self.passes(node).map(|pass| &pass.uses), memory)
+        fuse::Fate::after(self.passes(given, node).map(|pass| &pass.uses), memory)
     }
 
-    fn join_batches(&mut self) {
+    fn join_batches(&mut self, given: &Recorded) {
+        let blank = Pass::blank();
         for at in 0..self.batches.len() {
-            let Batch { list, rough, parts } = &self.batches[at];
+            let Batch { rough, parts } = &self.batches[at];
             if *rough {
                 continue;
             }
             let steps: Vec<u32> = parts.iter().filter_map(|part| if let Member::Step(step) = part { Some(*step) } else { None }).collect();
-            let blank = Pass::blank();
-            let joins = fuse::joins(steps.len(), |at| self.step(*list, steps[at]).unwrap_or(&blank), |_| &[], |_, _| fuse::Fate::Needed);
+            let (joins, waiting) = fuse::joins(steps.len(), |at| given.step(steps[at]).unwrap_or(&blank), |_| &[], |_, _| fuse::Fate::Needed);
+            self.waiting = self.waiting.max(waiting);
             for fuse::Join { members, pass } in joins {
                 sends::note(Note::Fused);
                 self.joined.push(pass);
@@ -2192,47 +2240,50 @@ impl Frame {
         }
     }
 
-    fn join(&mut self, costs: Costs) {
-        self.join_batches();
+    fn join(&mut self, card: &Plan, given: &Recorded) {
+        self.join_batches(given);
         let blank = Pass::blank();
         let mut dense = self.dense();
         let count = dense.chosen.len();
-        let mut stretches = hits::stretches(count, |at| self.candidate(&dense, &blank, at), |at| &dense.near[at][..]);
-        stretches.extend(order::stretches(count, |at| self.candidate(&dense, &blank, at)));
+        let mut stretches = hits::stretches(count, |at| self.candidate(given, &dense, &blank, at), |at| &dense.near[at][..]);
+        stretches.extend(order::stretches(count, |at| self.candidate(given, &dense, &blank, at)));
         if !stretches.is_empty() {
             for stretch in stretches {
-                self.contract(costs, &dense, &stretch.members, stretch.chain);
+                self.contract(card, &dense, &stretch.members, stretch.chain);
             }
             self.rename();
             dense = self.dense();
         }
-        let joins = fuse::joins(
+        let (joins, waiting) = fuse::joins(
             dense.chosen.len(),
-            |at| self.candidate(&dense, &blank, at),
+            |at| self.candidate(given, &dense, &blank, at),
             |at| &dense.near[at][..],
-            |at, memory| self.fate(&dense, at, memory),
+            |at, memory| self.fate(given, &dense, at, memory),
         );
+        self.waiting = self.waiting.max(waiting);
         if !joins.is_empty() {
             for join in joins {
-                self.contract(costs, &dense, &join.members, vec![join.pass]);
+                self.contract(card, &dense, &join.members, vec![join.pass]);
             }
             self.rename();
+            dense = self.dense();
         }
+        self.dense = dense;
     }
 
-    fn contract(&mut self, costs: Costs, dense: &Dense, members: &[u32], chain: Vec<Pass>) {
+    fn contract(&mut self, card: &Plan, dense: &Dense, members: &[u32], chain: Vec<Pass>) {
         if members.is_empty() || chain.is_empty() {
             return;
         }
         sends::note(Note::Fused);
-        let first = self.window().start;
+        let first = FIRST as usize;
         let words = dense.words;
-        let known = dense.sets.len() / words;
-        let members: SmallVec<[usize; 8]> = members.iter().map(|&at| dense.chosen[at as usize] as usize).collect();
+        let known = dense.place.len();
         let mut inside = vec![0u64; words];
-        for &at in &members {
-            inside[at / 64] |= 1 << (at % 64);
+        for &at in members {
+            inside[at as usize / 64] |= 1 << (at % 64);
         }
+        let members: SmallVec<[usize; 8]> = members.iter().map(|&at| dense.chosen[at as usize] as usize).collect();
         let mut before = SmallVec::<[Edge; 4]>::new();
         let mut kin = SmallVec::<[(u32, u64); 4]>::new();
         for &at in &members {
@@ -2240,9 +2291,9 @@ impl Frame {
             kin.extend(node.kin.iter().copied());
             let mut left: SmallVec<[Edge; 16]> = node.before.iter().copied().collect();
             while let Some(edge) = left.pop() {
-                let near = edge.node.wrapping_sub(self.first) as usize;
-                if near < known {
-                    if inside[near / 64] >> (near % 64) & 1 != 0 {
+                if let Some(near) = self.near(edge.node).filter(|&near| near < known) {
+                    let place = dense.place[near] as usize;
+                    if inside.get(place / 64).is_some_and(|word| word >> (place % 64) & 1 != 0) {
                         continue;
                     }
                     let set = &dense.sets[near * words..][..words];
@@ -2256,8 +2307,9 @@ impl Frame {
         }
         let bytes = members.iter().map(|&at| self.nodes[first + at].bytes).max().unwrap_or(0);
         let last = members.iter().map(|&at| &self.nodes[first + at]).max_by_key(|node| node.turn).unwrap();
-        let (home, free, queue, place, turn) = (last.home, last.free, usize::from(last.queue), last.at, last.turn);
+        let (place, turn) = (last.at, last.turn);
         let mut id = None;
+        let opens = self.nodes.len() as u32;
         if chain.len() > 1 {
             for edge in before.iter_mut().filter(|edge| edge.to.meets(Units::FRONT)) {
                 (edge.to, edge.stale) = (edge.to.with(Units::COMPUTE), edge.stale.with(Stale::DATA));
@@ -2276,27 +2328,26 @@ impl Frame {
                 });
             }
             let made = pass.uses.spans.iter().filter(|span| span.write).fold(pass.uses.unnamed_writes, |all, span| all.with(span.units));
-            let Cost { ns, guess, keys, load } = costs.of(&pass);
+            let Cost { ns, load } = Cost::of(card, &pass);
             let node = Node {
-                home,
-                free,
                 kind: pass.kind,
                 units,
                 made,
                 before: std::mem::take(&mut before),
                 kin: std::mem::take(&mut kin),
                 ns,
-                guess,
-                keys,
                 load,
                 bytes,
                 turn,
                 program: pass.program,
                 place: pass.place,
-                ..Node::new(What::Joined(self.joined.len() as u32), queue, place)
+                ..Node::new(What::Joined(self.joined.len() as u32), place)
             };
             self.joined.push(pass);
             id = Some(self.push(node));
+        }
+        if id != Some(opens) {
+            self.opens.extend(id.map(|last| (last, opens)));
         }
         for &at in &members {
             self.facts[first + at].merged = true;
@@ -2306,128 +2357,14 @@ impl Frame {
     }
 
     fn rename(&mut self) {
-        for at in self.window() {
-            let mut before = std::mem::take(&mut self.nodes[at].before);
-            let id = self.base.wrapping_add(at as u32);
+        for id in FIRST..self.nodes.len() as u32 {
+            let node = &mut self.nodes[id as usize];
+            let (mut before, mut kin) = (std::mem::take(&mut node.before), std::mem::take(&mut node.kin));
             before.iter_mut().for_each(|edge| edge.node = self.real(edge.node));
             before.retain(|edge| edge.node != id);
-            self.nodes[at].before = before;
-            let mut kin = std::mem::take(&mut self.nodes[at].kin);
             kin.iter_mut().for_each(|kin| kin.0 = self.real(kin.0));
-            self.nodes[at].kin = kin;
+            let node = &mut self.nodes[id as usize];
+            (node.before, node.kin) = (before, kin);
         }
-    }
-
-    pub(super) fn points(&self, key: usize) -> (Points, SmallVec<[(VkSemaphore, u64); 2]>) {
-        let mut points: Points = [0; LANES];
-        let mut outside = SmallVec::<[(VkSemaphore, u64); 2]>::new();
-        let Some(queue) = self.queues.iter().find(|queue| queue.key == key && !queue.closed) else { return (points, outside) };
-        let mut left: Vec<u32> = queue.all.join.iter().chain(&queue.all.fresh).copied().collect();
-        while let Some(id) = left.pop() {
-            let id = self.real(id);
-            let Some(node) = self.node(id).filter(|_| self.live(id)) else { continue };
-            match (&node.what, node.sent) {
-                (_, Some(sent)) => points[sent.lane] = points[sent.lane].max(sent.value),
-                (What::Outside(waits, _), None) => outside.extend(waits.iter().copied()),
-                (What::Meet, None) => left.extend(node.before.iter().map(|edge| edge.node)),
-                _ => {}
-            }
-        }
-        (points, outside)
-    }
-
-    pub(super) fn open(&self) -> Vec<bool> {
-        let mut open = vec![false; self.nodes.len()];
-        for held in self.memory.values().map(|&at| &self.pieces[at as usize]) {
-            let reads = if held.made { &held.reads[..] } else { &[] };
-            for access in held.writes.iter().chain(reads) {
-                if let Some(at) = self.index(self.real(access.node)) {
-                    open[at] = true;
-                }
-            }
-        }
-        for access in self.everywhere.wrote.held().iter().chain(if self.everywhere.wrote.held().is_empty() { &[] } else { self.everywhere.reads.held() }) {
-            if let Some(at) = self.index(self.real(access.node)) {
-                open[at] = true;
-            }
-        }
-        for area in &self.areas.all {
-            let reads = if area.made { area.held(Of::Reads) } else { &[] };
-            for access in area.held(Of::Wrote).iter().chain(reads) {
-                if let Some(at) = self.index(self.real(access.node)) {
-                    open[at] = true;
-                }
-            }
-        }
-        for pool in self.queues.iter().flat_map(|queue| queue.released.iter().flatten()) {
-            for &id in pool.join.iter().chain(&pool.fresh) {
-                if let Some(at) = self.index(self.real(id)) {
-                    open[at] = true;
-                }
-            }
-        }
-        for at in (0..open.len()).rev() {
-            if open[at] && matches!(self.nodes[at].what, What::Meet) {
-                for edge in &self.nodes[at].before {
-                    if let Some(at) = self.index(self.real(edge.node)) {
-                        open[at] = true;
-                    }
-                }
-            }
-        }
-        open
-    }
-
-    pub(super) fn ran(&mut self, id: u32, sent: Sent) {
-        if let Some(node) = self.node_mut(id) {
-            node.sent = Some(sent);
-        }
-    }
-
-    pub(super) fn settle(&mut self, at: usize, front: SmallVec<[Edge; 4]>) {
-        self.nodes[at].before = front;
-    }
-
-    pub(super) fn finish(&mut self) -> Vec<Pass> {
-        for at in self.window() {
-            let node = &mut self.nodes[at];
-            if !node.unreal() && !matches!(node.what, What::Outside(..) | What::Whole(_)) {
-                node.what = What::Sent;
-            }
-            node.kin = SmallVec::new();
-            if node.sent.is_some() {
-                node.before = SmallVec::new();
-            }
-        }
-        self.lists.clear();
-        let mut areas = std::mem::take(&mut self.areas);
-        areas.tidy(|id| self.live(id));
-        self.areas = areas;
-        let mut everywhere = std::mem::take(&mut self.everywhere);
-        everywhere.tidy(&|id| self.live(id));
-        self.everywhere = everywhere;
-        self.made.turn(self.base, self.base.wrapping_add(self.nodes.len() as u32));
-        if self.memory.len() > 2 * self.tidy + 4096 {
-            let (mut memory, mut pieces) = (std::mem::take(&mut self.memory), std::mem::take(&mut self.pieces));
-            memory.retain(|_, &mut at| {
-                let held = &mut pieces[at as usize];
-                held.writes.retain(|access| self.live(access.node));
-                held.reads.retain(|access| self.live(access.node));
-                let stays = !held.writes.is_empty() || !held.reads.is_empty();
-                if !stays {
-                    *held = Piece::default();
-                    self.free.push(at);
-                }
-                stays
-            });
-            self.tidy = memory.len();
-            (self.memory, self.pieces) = (memory, pieces);
-        }
-        std::mem::take(&mut self.joined)
-    }
-
-    pub(super) fn forget(&mut self) {
-        let (base, signals) = (self.base.wrapping_add(self.nodes.len() as u32), std::mem::take(&mut self.signals));
-        *self = Self { base, first: base, signals, ..Self::default() };
     }
 }

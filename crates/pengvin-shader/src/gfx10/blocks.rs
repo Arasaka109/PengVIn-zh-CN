@@ -68,6 +68,13 @@ impl<S: Clone, F: FnMut(usize, &mut S, &S) -> bool> Forward<S, F> {
         Some((b, self.inputs[b].clone().unwrap()))
     }
 
+    pub fn earliest(&mut self) -> Option<(usize, S)> {
+        let at = (0..self.pending.len()).min_by_key(|&at| self.pending[at])?;
+        let last = self.pending.len() - 1;
+        self.pending.swap(at, last);
+        self.next()
+    }
+
     pub fn send(&mut self, next: usize, state: &S) {
         let Some(slot) = self.inputs.get_mut(next) else { return };
         if let Some(old) = slot {

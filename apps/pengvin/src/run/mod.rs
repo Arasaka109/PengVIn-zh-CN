@@ -223,7 +223,7 @@ pub(crate) fn refused(reporter: &Reporter, failures: &[Failure]) -> ExitCode {
 pub(crate) fn title_spec(plan: &Plan, resolved: &crate::settings::Resolved, title_args: &[String], probes: Option<RawFd>) -> Spec<TitleHandoff> {
     Spec {
         unit: plan.scope.then(|| Unit {
-            name: format!("pengvin-title-{}", std::process::id()),
+            name: format!("pengvin-title-{}-{}", std::process::id(), pengvin_linux::clock::wall().as_secs()),
             memory_mib: plan.memory_max_mib,
             cpu_weight: pengvin_linux::cpu::title_weight(),
             swap: plan.settings.run.swap_max,
@@ -872,7 +872,8 @@ fn played(
     });
     std::fs::write(&record_path, format!("{record:#}\n")).at(record_path.display())?;
     record::link(&record_path, "last.json");
-    if let Some(benched) = &benched {
+    let ends_first = outcome == Outcome::DeviceLost;
+    if let Some(benched) = benched.as_ref().filter(|_| !ends_first) {
         reporter.event(Event::Bench(benched.clone()));
     }
     if let Some(scened) = &scened {
@@ -888,6 +889,9 @@ fn played(
         xids,
         cause,
     });
+    if let Some(benched) = benched.as_ref().filter(|_| ends_first) {
+        reporter.event(Event::Bench(benched.clone()));
+    }
 
     let code = match (scened, benched) {
         (Some(scene), _) => scene.exit(exit),

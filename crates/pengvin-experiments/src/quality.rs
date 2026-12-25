@@ -222,7 +222,7 @@ impl Execution {
                 if config == reference {
                     let expected = &first.readings.configuration;
                     let actual = &t.readings.configuration;
-                    if let Some(key) = expected.keys().chain(actual.keys()).find(|k| expected.get(*k) != actual.get(*k)) {
+                    if let Some((key, _)) = expected.iter().find(|(k, v)| actual.get(*k).is_some_and(|now| now != *v)) {
                         return Some(format!("The applied {key} changed between identical setups"));
                     }
                 }

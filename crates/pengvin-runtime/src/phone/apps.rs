@@ -73,7 +73,7 @@ struct Own {
 }
 
 #[derive(Clone)]
-enum Shown {
+pub(super) enum Shown {
     Stock,
     /// The icon of this place among [`ICONS`].
     Own(usize),
@@ -107,7 +107,7 @@ fn of<R>(id: u32, f: impl FnOnce(&mut Own) -> R) -> Option<R> {
 
 /// Keeps `face` for the title; none when its sizes do not hold together or the apps left too many
 /// behind.
-fn keep(face: Face) -> Option<Shown> {
+pub(super) fn keep(face: Face) -> Option<Shown> {
     let icon = match face {
         Face::Stock => return Some(Shown::Stock),
         Face::Title(_, Some(icon)) if !icon.valid() => return None,
@@ -310,12 +310,17 @@ fn has_landscape(id: u32) -> bool {
 
 /// The key of the icon of app `id`, made now if it is not yet; none for a stock one.
 pub(super) fn icon(t: Title, id: u32) -> Result<Option<u64>, Fault> {
-    match of(id, |own| own.face.clone()) {
-        Some(Shown::Title(key, _)) => Ok(Some(key)),
-        Some(Shown::Own(at)) => super::picture_of(t, FIRST_ICON + at as u32, || {
+    of(id, |own| own.face.clone()).map_or(Ok(None), |face| key(t, &face))
+}
+
+/// The key of the picture `face` is, made now if it is not yet; none for a stock one.
+pub(super) fn key(t: Title, face: &Shown) -> Result<Option<u64>, Fault> {
+    match *face {
+        Shown::Title(key, _) => Ok(Some(key)),
+        Shown::Own(at) => super::picture_of(t, FIRST_ICON + at as u32, || {
             icons().get(at).map(Arc::clone)
         }),
-        Some(Shown::Stock) | None => Ok(None),
+        Shown::Stock => Ok(None),
     }
 }
 

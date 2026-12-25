@@ -18,7 +18,7 @@ use crate::d3d12x::kernels::{self, Kernel};
 use crate::d3d12x::marks::InternalSite;
 use crate::object::This;
 use crate::um::to_gpu_va;
-use crate::vk::ffi::VkUmWaitTagRADV;
+use crate::vk::ffi::{VK_ACCESS_2_INDEX_READ_BIT, VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT, VkUmWaitTagRADV};
 use crate::vk::ffi::pass::{Stale, Units};
 use crate::vk::trail::Pen;
 use crate::{query, resource};
@@ -239,8 +239,8 @@ impl Streams {
             cmd,
             backend::VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
             backend::VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-            backend::VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
-            backend::VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+            backend::VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT,
+            backend::VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_INDEX_READ_BIT,
         );
     }
 
@@ -958,6 +958,7 @@ impl CommandList {
         };
         let ended = std::mem::take(&mut self.queries.ended);
         let whole = |e: &Ended| e.segments.is_empty() && e.boxes.len() == 1;
+        let boxed: Vec<u64> = ended.iter().filter(|e| whole(e)).map(|e| e.destination).collect();
         let mut wanted: Vec<(Run, u64)> = ended.iter().filter(|e| whole(e))
             .map(|e| (e.boxes[0], to_gpu_va(e.destination) | u64::from(e.binary)))
             .collect();
@@ -1092,7 +1093,7 @@ impl CommandList {
         }
         if self.planned() {
             let mut uses = Uses::default();
-            for &(destination, ..) in &entries {
+            for destination in entries.iter().map(|entry| entry.0).chain(boxed) {
                 uses.add(destination, 8, Units::COMPUTE, true);
             }
             let written: Vec<_> = uses.spans.iter().map(|span| (span.start, span.end)).collect();
@@ -1269,6 +1270,23 @@ impl CommandList {
         }
     }
 
+    fn split_streams(&mut self) {
+        if self.overdue.iter().any(|batch| batch.streams.is_some()) {
+            return self.run_streams();
+        }
+        let at = self.batch.as_ref().and_then(|batch| batch.place.as_ref()).map(|place| place.at);
+        if at.zip(self.plan.as_ref()).is_some_and(|(at, plan)| plan.shown_since(at)) {
+            self.run_streams();
+        }
+    }
+
+    fn run_streams(&mut self) {
+        if self.planned() && self.rendering {
+            self.pause_rendering_keep_clears();
+        }
+        self.run_batch();
+    }
+
     pub(super) fn open_batch(&mut self) -> bool {
         if self.batch.is_some() {
             return true;
@@ -1326,9 +1344,12 @@ impl CommandList {
 
     fn play(&mut self, mut batch: Batch) {
         let (cmd, vk) = (batch.cmd, batch.vk);
-        if let Some(place) = batch.place.take() {
+        if let Some(mut place) = batch.place.take() {
             self.stray();
             self.play_records(cmd, vk, &batch.records, false);
+            if let Some(streams) = batch.streams.take() {
+                self.play_streams(cmd, vk, streams, &mut place.uses);
+            }
             if let Some(cut) = crate::vk::tape::cut(cmd)
                 && let Some(plan) = &mut self.plan
             {
@@ -1393,6 +1414,26 @@ impl CommandList {
         std::mem::swap(&mut self.pen, &mut batch.pen);
         batch.records.clear();
         self.spare_records = batch.records;
+    }
+
+    fn play_streams(&mut self, cmd: VkCommandBuffer, vk: &'static backend::VkBackend, mut streams: Streams, uses: &mut Uses) {
+        streams.place(cmd, vk);
+        barriers::emit(
+            cmd,
+            backend::VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            backend::VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+            backend::VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT | backend::VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            backend::VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT | backend::VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+        );
+        vk.descriptors.bind(cmd, backend::VK_PIPELINE_BIND_POINT_COMPUTE, vk.pipeline_layout);
+        streams.run_individual(cmd, vk);
+        uses.unnamed(Units::COMPUTE, false);
+        uses.constants(Units::COMPUTE);
+        uses.add(streams.records, kernels::STREAM_RECORD * u64::from(streams.rows), Units::COMPUTE, true);
+        if let Some(buffer) = vk.mesh_scratch() {
+            uses.add(buffer.device_address, buffer.size, Units::COMPUTE, true);
+        }
+        self.stream_rows.recycle(streams.draws, !vk.rdna1() || crate::settings::settings().rdna1_reuse_batches);
     }
 
     fn play_records(&mut self, cmd: VkCommandBuffer, vk: &backend::VkBackend, records: &[Recorded], grids: bool) {
@@ -1563,7 +1604,7 @@ impl CommandList {
     pub(super) fn stream_records(&mut self, va: u64, stride: u32, max: u32, count_va: u64, capacity: u32, layout: pengvin_shader::spirv::MeshStream) -> Option<u64> {
         let records = max.checked_mul(kernels::MESH_GROUPS.div_ceil(capacity))?;
         let bytes = records as usize * kernels::STREAM_RECORD as usize;
-        let args = record_args(va, count_va, stride, max, capacity | (layout.draw_vertices() << 16));
+        let args = record_args(va, count_va, stride, max, capacity | (layout.record_vertices() << 16));
         self.record_rows((Kernel::MeshStreams, Records::Mesh), (bytes, 256), max, Source::of(va, stride, max, count_va), args)
     }
 
@@ -1576,7 +1617,7 @@ impl CommandList {
         words: &[u32; 64],
         call: DrawCall,
     ) -> Option<(u64, u32)> {
-        if self.planned() || layout.writes_memory() || self.counting_statistics() || self.predicate.open || self.predicate.value != 0 {
+        if layout.writes_memory() || self.counting_statistics() || self.predicate.open || self.predicate.value != 0 {
             return None;
         }
         let limit = BATCH_DRAWS.load(std::sync::atomic::Ordering::Relaxed).min(draws_that_fit(size));
@@ -1601,10 +1642,11 @@ impl CommandList {
             return None;
         }
         let mut reserved = needed;
+        self.split_streams();
         if let Some(stream) = self.batch.as_ref().and_then(|b| b.streams.as_ref()) {
             let end = stream.reserved.next_multiple_of(bytes) + needed;
             if end > size || stream.rows + max > limit || !self.stream_rows.holds(max) {
-                self.run_batch();
+                self.run_streams();
             } else {
                 reserved = end;
             }
@@ -1622,6 +1664,12 @@ impl CommandList {
         });
         self.stream_rows = rows;
         let (table, records) = taken?;
+        if let Some(place) = self.batch.as_mut().and_then(|batch| batch.place.as_mut()) {
+            place.uses.add(source, stride * u64::from(max - 1) + 12, Units::COMPUTE, false);
+            if count != 0 {
+                place.uses.add(count, 4, Units::COMPUTE, false);
+            }
+        }
         // A batch's later draws take the rows right after its first, or it would have run above.
         let streams = self.batch.as_mut()?.streams.get_or_insert_with(|| Streams {
             table, records, rows: 0, size: size as u32, reserved: 0, draws: self.stream_rows.take_draws(),
@@ -1637,7 +1685,7 @@ impl CommandList {
                 count: to_gpu_va(count),
                 stats: to_gpu_va(stats),
                 index,
-                vertices: layout.draw_vertices(),
+                vertices: layout.record_vertices(),
                 group_bytes: layout.group_bytes(),
                 pad: 0,
             };

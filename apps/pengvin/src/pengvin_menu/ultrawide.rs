@@ -290,6 +290,10 @@ pub(super) fn running_scale(boot: &super::Boot) -> Scaling {
     live_selection().map_or(boot.scaling, |(backend, quality)| choice(backend, quality))
 }
 
+pub(crate) fn external_upscaler(boot: Scaling) -> bool {
+    live_selection().map_or(boot, |(backend, quality)| choice(backend, quality)).external.is_some()
+}
+
 pub(crate) fn world_mip_bias(boot: Scaling, upscaler: Upscaler, output: (u32, u32)) -> f32 {
     let (upscaler, scaling) = live_selection().map_or((upscaler, boot), |(backend, quality)| {
         (gpu_caps::upscaler(backend), choice(backend, quality))

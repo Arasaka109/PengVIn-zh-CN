@@ -21,6 +21,25 @@ pub struct Counters {
     pub skipped_draws: u64,
 }
 
+impl Counters {
+    const NONE: Self = Self {
+        lists: 0,
+        launches: 0,
+        compiled: 0,
+        indirect: 0,
+        chained: 0,
+        barriers: 0,
+        deferred: 0,
+        idle_waits: 0,
+        shader_flushes: 0,
+        constant_invalidates: 0,
+        sked_invalidates: 0,
+        mme_fences: 0,
+        host_fences: 0,
+        skipped_draws: 0,
+    };
+}
+
 const FIELDS: usize = 13;
 type Get = unsafe extern "system" fn(VkCommandBuffer, u32, *mut u32) -> VkResult;
 
@@ -51,6 +70,34 @@ pub fn snapshot() -> Counters {
         mme_fences,
         host_fences,
         skipped_draws,
+    }
+}
+
+pub(super) fn measure() {
+    use pengvin_core::measurement::metric;
+    if metric("nvk.idle_waits").is_none() {
+        return;
+    }
+    static LAST: Mutex<Counters> = Mutex::new(Counters::NONE);
+    let now = snapshot();
+    let was = std::mem::replace(&mut *LAST.lock().unwrap_or_else(|e| e.into_inner()), now);
+    for (name, now, was) in [
+        ("nvk.lists", now.lists, was.lists),
+        ("nvk.launches", now.launches, was.launches),
+        ("nvk.indirect", now.indirect, was.indirect),
+        ("nvk.chained", now.chained, was.chained),
+        ("nvk.barriers", now.barriers, was.barriers),
+        ("nvk.deferred", now.deferred, was.deferred),
+        ("nvk.idle_waits", now.idle_waits, was.idle_waits),
+        ("nvk.shader_flushes", now.shader_flushes, was.shader_flushes),
+        ("nvk.constant_invalidates", now.constant_invalidates, was.constant_invalidates),
+        ("nvk.sked_invalidates", now.sked_invalidates, was.sked_invalidates),
+        ("nvk.mme_fences", now.mme_fences, was.mme_fences),
+        ("nvk.host_fences", now.host_fences, was.host_fences),
+    ] {
+        if let Some(metric) = metric(name) {
+            metric.record(now.saturating_sub(was) as f64);
+        }
     }
 }
 

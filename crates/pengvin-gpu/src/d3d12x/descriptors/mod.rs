@@ -93,12 +93,17 @@ fn border_code(color: [f32; 4]) -> u32 {
     BORDERS.iter().position(|&b| b == color).map_or(0, |i| i as u32)
 }
 
+/// The title writes its bias for the upscaler into `bias_secondary` of its shared samplers, always FidelityFX's amount:
+/// with an upscaler of ours running it only marks them, and `offset` is that upscaler's amount, 0 at native included.
 fn world_bias(desc: &SamplerDesc, offset: impl FnOnce() -> f32) -> f32 {
-    if desc.min >= 2 && desc.mip >= 2 && !desc.unnormalized {
-        desc.bias + offset()
-    } else {
-        desc.bias
+    let title = if desc.bias_secondary.is_finite() { desc.bias_secondary.clamp(-2.0, 1.9375) } else { 0.0 };
+    let world = desc.min >= 2 && desc.mip >= 2;
+    if desc.unnormalized || !world && title == 0.0 {
+        return desc.bias;
     }
+    let offset = offset();
+    let ours = offset != 0.0 || crate::frame::external_upscaler();
+    desc.bias + if ours { offset } else { title }
 }
 
 pub(crate) fn to_vk_sampler_desc(desc: &SamplerDesc) -> crate::vk::SamplerDesc {

@@ -84,6 +84,33 @@ pub(super) enum Reduce {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum Pair {
+    Add,
+    Mul,
+    Fma,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct Picks(pub u16);
+
+impl Picks {
+    pub fn new(high: [u8; 2], neg: u8) -> Self {
+        Self((0..3).fold(0, |all, k| {
+            let bits = u16::from(high[0] >> k & 1) | u16::from(high[1] >> k & 1) << 1 | u16::from(neg >> k & 1) << 2;
+            all | bits << (4 * k)
+        }))
+    }
+
+    pub fn of(self, k: usize, lane: usize) -> u8 {
+        (self.0 >> (4 * k + lane) & 1) as u8
+    }
+
+    pub fn neg(self, k: usize) -> bool {
+        self.0 >> (4 * k + 2) & 1 != 0
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Atomic {
     Swap,
     CmpSwap,
@@ -223,6 +250,7 @@ pub(super) enum Op {
     PackHalves,
     ConvertHalves(bool),
     HalfBits,
+    Paired(Pair, Picks),
     PackUnorm8(u8),
 
     IAdd,
@@ -298,6 +326,7 @@ pub(super) enum Op {
 
     Push(u8),
     PushAt,
+    Row(u8),
     Input(Input),
     Interp { at: u8, chan: u8, mode: Interp },
     InterpHalf { at: u8, chan: u8, mode: Interp },
@@ -546,6 +575,7 @@ pub(super) struct Func {
     pub paired: bool,
     pub by_slot: bool,
     pub mixed: bool,
+    pub parted: bool,
     pub size: Option<[u32; 3]>,
     pub shared: Option<u32>,
     pub joined: u8,
@@ -676,7 +706,7 @@ impl Func {
     }
 
     pub fn given(&self, v: V) -> bool {
-        matches!(self.op(v), Op::Push(_) | Op::PushAt | Op::Const(_))
+        matches!(self.op(v), Op::Push(_) | Op::PushAt | Op::Row(_) | Op::Const(_))
     }
 
     pub fn is(&self, v: V, bits: u32) -> bool {
@@ -941,7 +971,7 @@ impl Func {
             let either = self.or(c, other);
             return Some(self.pure(Op::Select, ty, &[either, a, rest]));
         }
-        None
+        if ty == Ty::F32 { self.turned_by_sign(c, a, b) } else { None }
     }
 
     fn fold_bool(&mut self, op: Op, args: &[V]) -> Option<V> {
@@ -1260,6 +1290,7 @@ impl Func {
             Op::Input(Input::WaveInGroup) => 31,
             Op::Input(Input::MeshWave) => 15,
             Op::Input(Input::MeshGroup) => (1 << 22) - 1,
+            Op::Input(Input::GroupId(_)) => (1 << 20) - 1,
             Op::Input(Input::LocalId(_) | Input::Index) => 1023,
             _ => u32::MAX,
         }
@@ -1422,6 +1453,21 @@ impl Func {
         }
     }
 
+    fn shorter(&self, v: V, n: u32) -> bool {
+        let (of, c) = match self.op(v) {
+            Op::IAdd => match self.constant(self.args(v)[1]) {
+                Some(c) => (self.args(v)[0], c),
+                None => return false,
+            },
+            _ => (v, 0),
+        };
+        self.op(of) == Op::Shl
+            && self.constant(self.args(of)[1]).is_some_and(|m| (n..32).contains(&m))
+            && c & ((1 << n) - 1) == 0
+            && self.most(of, 12) != u32::MAX
+            && self.most(of, 12).checked_add(c).is_some()
+    }
+
     fn index_of(&self, lane: V, base: V) -> bool {
         self.op(lane) == Op::Input(Input::LaneInWave)
             && self.op(base) == Op::Shl
@@ -1497,6 +1543,9 @@ impl Func {
             }
         }
         let a = args.first().copied()?;
+        if matches!(op, Op::FToU | Op::FToS) {
+            return self.whole_word(a, op == Op::FToS);
+        }
         if op == Op::PushAt {
             return x.map(|word| self.u(Op::Push(word as u8), &[]));
         }
@@ -1520,6 +1569,10 @@ impl Func {
                 let (inner, first) = (self.args(a)[0], self.constant(self.args(a)[1]).unwrap());
                 let c = self.word(first.wrapping_add(c));
                 self.u(Op::IAdd, &[inner, c])
+            }
+            (Op::Or, Some(c)) if self.op(a) == Op::And && self.constant(self.args(a)[1]).is_some_and(|kept| kept | c == u32::MAX) => {
+                let inner = self.args(a)[0];
+                self.u(Op::Or, &[inner, args[1]])
             }
             (Op::And, Some(c)) => {
                 if c & c.wrapping_add(1) == 0 && self.most(a, 6) <= c {
@@ -1562,6 +1615,17 @@ impl Func {
                 let kept = if gone[0] { of[1] } else if gone[1] { of[0] } else { return None };
                 self.u(Op::Shr, &[kept, args[1]])
             }
+            (Op::Shr, Some(n)) if n < 32 && self.shorter(a, n) => {
+                let (of, c) = match self.op(a) {
+                    Op::IAdd => (self.args(a)[0], self.constant(self.args(a)[1]).unwrap_or(0)),
+                    _ => (a, 0),
+                };
+                let (inner, m) = (self.args(of)[0], self.constant(self.args(of)[1])?);
+                let by = self.word(m - n);
+                let at = self.u(Op::Shl, &[inner, by]);
+                let c = self.word(c >> n);
+                self.u(Op::IAdd, &[at, c])
+            }
             (Op::Shr, Some(n)) if self.op(a) == Op::Shl && self.is(self.args(a)[1], n) && n < 32 => {
                 let inner = self.args(a)[0];
                 let mask = self.word(u32::MAX >> n);
@@ -1571,6 +1635,14 @@ impl Func {
                 let inner = self.args(a)[0];
                 let mask = self.word(u32::MAX << n);
                 self.u(Op::And, &[inner, mask])
+            }
+            (Op::Shr, Some(n)) if self.op(a) == Op::Shr && self.constant(self.args(a)[1]).is_some() => {
+                let (inner, first) = (self.args(a)[0], self.constant(self.args(a)[1]).unwrap());
+                if first + n > 31 {
+                    return Some(self.word(0));
+                }
+                let n = self.word(first + n);
+                self.u(Op::Shr, &[inner, n])
             }
             (Op::UMin, Some(c)) if self.most(a, 6) <= c => a,
             (Op::Not, _) if self.op(a) == Op::Not => self.args(a)[0],
@@ -1597,6 +1669,17 @@ impl Func {
                 if let Some(x) = x {
                     let mask = if n >= 32 { u32::MAX } else { (1 << n) - 1 };
                     return Some(self.word(x >> (at & 31) & mask));
+                }
+                if n < 32
+                    && at < 32
+                    && matches!(self.op(a), Op::Shl | Op::Shr)
+                    && let Some(by) = self.constant(self.args(a)[1])
+                {
+                    let (inner, down) = (self.args(a)[0], self.op(a) == Op::Shr);
+                    if down && at + by + n <= 32 || !down && by <= at {
+                        let at = self.word(if down { at + by } else { at - by });
+                        return Some(self.u(Op::UBits, &[inner, at, args[2]]));
+                    }
                 }
                 if n < 32 && at < 32 {
                     let field = ((1u32 << n) - 1) << at;
@@ -1767,6 +1850,17 @@ impl Func {
                         self.pure(Op::HalfOf(0), ty, &[inner])
                     }
                     (Op::FmaLegacy, _) if x == Some(0.0) || y == Some(0.0) => args[2],
+                    (Op::FMul, _) if ty == Ty::F32 && self.masked_product(a, args[1]).is_some() => {
+                        self.masked_product(a, args[1])?
+                    }
+                    (Op::FMul, _) if ty == Ty::F32 && self.field_product(a, args[1]).is_some() => {
+                        let by = self.field_product(a, args[1])?;
+                        self.pure(op, ty, &by)
+                    }
+                    (Op::Fma, _) if ty == Ty::F32 && self.field_product(a, args[1]).is_some() => {
+                        let [x, k] = self.field_product(a, args[1])?;
+                        self.pure(op, ty, &[x, k, args[2]])
+                    }
                     (Op::FMul, _) if y == Some(1.0) => a,
                     (Op::FMul, _) if y == Some(-1.0) => self.pure(Op::FNeg, ty, &[a]),
                     (Op::Fma, _) if y == Some(1.0) => self.pure(Op::FAdd, ty, &[a, args[2]]),

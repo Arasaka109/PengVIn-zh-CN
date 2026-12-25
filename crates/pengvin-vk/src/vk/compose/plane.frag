@@ -157,7 +157,54 @@ void main() {
     colour = vec4(encode_pq(scene), 1.0);
 }
 #else
+#if TAPS == 2
+// The scene shown smaller than it was drawn, 2560x1440 on a 1920x1080 screen: Catmull-Rom in linear light. The
+// average below softens it. Unwidened, so only for reductions up to 4:3, where little is skipped. Held to the four
+// nearest texels, it cannot ring.
+vec4 catmull(float t) {
+    float t2 = t * t;
+    float t3 = t2 * t;
+    return vec4(
+        -0.5 * t3 + t2 - 0.5 * t,
+         1.5 * t3 - 2.5 * t2 + 1.0,
+        -1.5 * t3 + 2.0 * t2 + 0.5 * t,
+         0.5 * t3 - 0.5 * t2
+    );
+}
+
+vec3 crisp(vec2 centre) {
+    ivec2 near = ivec2(floor(centre - 0.5));
+    ivec2 first = near - 1;
+    vec2 t = centre - 0.5 - vec2(near);
+    vec4 wx = catmull(t.x);
+    vec4 wy = catmull(t.y);
+    vec3 sum = vec3(0), least = vec3(1e9), most = vec3(0);
+    [[unroll]] for (int y = 0; y < 4; ++y) {
+        vec3 row = vec3(0);
+        [[unroll]] for (int x = 0; x < 4; ++x) {
+            Average one = Average(vec3(0), vec3(0), 0.0, 0.0, 0.0);
+            sample_texel(one, read_texel(first + ivec2(x, y)), 1.0);
+            row += one.light * wx[x];
+            if ((x == 1 || x == 2) && (y == 1 || y == 2)) {
+                least = min(least, one.light);
+                most = max(most, one.light);
+            }
+        }
+        sum += row * wy[y];
+    }
+    return clamp(sum, least, most);
+}
+#endif
+
 void main() {
+#if TAPS == 2
+    if (!over && aligned && all(lessThan(pc.footprint, vec2(1.34)))) {
+        vec3 light = crisp(uv * pc.size);
+        vec3 seen = sdr_output ? encode(light) : light;
+        colour = keyed(!graded ? seen : sdr_output ? correct(light) : correct_hdr(light), seen, 1.0);
+        return;
+    }
+#endif
     vec2 footprint = sdr_output && !pq_input ? pc.footprint : max(pc.footprint, vec2(1));
     vec2 centre = uv * pc.size;
     vec2 low = max(centre - footprint * 0.5, min(pc.rect.xy, pc.rect.zw) * pc.size);

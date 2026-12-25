@@ -87,6 +87,7 @@ rows! {
             "display.monitor" Launcher NextLaunch,
             "display.window_system" Both NextLaunch,
             "display.frame_interval" Both Live,
+            "display.menu_frame_rate" Both Live,
             "display.vsync" Both Live,
             "display.frame_start" Both Live,
             "display.frame_warp" Launcher NextLaunch,
@@ -102,6 +103,7 @@ rows! {
             "display.fov_first_person_vehicle" Both Live,
             "display.hud_scale" Both Live,
             "display.hud_placement" Both Live,
+            "display.cutscenes" Both Live,
             "display.minimap_zoom" Both Live,
         ],
         "HDR": [

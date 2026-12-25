@@ -363,6 +363,8 @@ struct Place {
 }
 
 const PLACE: u64 = K64 as u64;
+static RENAMED: AtomicU64 = AtomicU64::new(0);
+static CHANGED: AtomicU64 = AtomicU64::new(0);
 
 impl Pool {
     fn paged(&self) -> bool {
@@ -384,7 +386,11 @@ impl Pool {
         }
         for (k, place) in self.places_in(offset, len) {
             if place.views == 0 {
-                place.name = (at as u64).wrapping_sub(offset).wrapping_add(k * PLACE);
+                let name = (at as u64).wrapping_sub(offset).wrapping_add(k * PLACE);
+                let before = std::mem::replace(&mut place.name, name);
+                if before != 0 && before != name {
+                    RENAMED.fetch_add(1, Ordering::Relaxed);
+                }
             }
             place.views += 1;
         }
@@ -546,6 +552,23 @@ impl State {
             self.changed.pop_front();
         }
         self.changed.push_back((self.seq, at, len));
+        CHANGED.store(self.seq, Ordering::Release);
+    }
+
+    fn changed_since(&self, seq: u64) -> Option<Vec<(u64, u64)>> {
+        let first = self.changed.front().map_or(self.seq.saturating_add(1), |&(seq, _, _)| seq);
+        let skipped = seq.saturating_add(1).checked_sub(first)?;
+        let changed = self.changed.iter().skip(skipped as usize);
+        let mut changed: Vec<(u64, u64)> = changed.map(|&(_, at, len)| (at as u64, at.saturating_add(len.max(1)) as u64)).collect();
+        changed.sort_unstable();
+        changed.dedup_by(|next, held| {
+            let joins = next.0 <= held.1;
+            if joins {
+                held.1 = held.1.max(next.1);
+            }
+            joins
+        });
+        Some(changed)
     }
 
     fn pins(&mut self, id: u32, gained: u64, lost: u64) -> Option<Pool> {
@@ -3274,6 +3297,7 @@ pub enum Keep {
     ReleasedImage,
     Host,
     LinearReadback,
+    Tables,
 }
 
 /// Each mark's address, length and where it is kept, by id.
@@ -3499,7 +3523,7 @@ pub struct Under {
     pub offset: u64,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Backing {
     Pool(u32),
     Redirect(u64),
@@ -3515,13 +3539,35 @@ struct Named {
 #[derive(Default)]
 pub struct Names {
     seq: u64,
+    renamed: u64,
     round: u32,
     held: FastMap<(u64, u64), Named>,
 }
 
 const NAMES_KEPT: u32 = 256;
 
+pub fn moved(seq: u64, ranges: &[(u64, u64)]) -> bool {
+    let Some(um) = initialized() else { return false };
+    if CHANGED.load(Ordering::Acquire) == seq {
+        return false;
+    }
+    let Some(changed) = um.state().changed_since(seq) else { return true };
+    ranges.iter().any(|&range| meets(&changed, range))
+}
+
+fn meets(changed: &[(u64, u64)], (start, end): (u64, u64)) -> bool {
+    changed.get(changed.partition_point(|span| span.1 <= start)).is_some_and(|span| span.0 < end)
+}
+
 impl Names {
+    pub fn seq(&self) -> u64 {
+        self.seq
+    }
+
+    pub fn renamed(&self) -> u64 {
+        self.renamed
+    }
+
     pub fn of(
         &mut self,
         ranges: &[(u64, u64)],
@@ -3532,15 +3578,18 @@ impl Names {
         let Some(um) = initialized() else { return false };
         (parts.clear(), lost.clear());
         parts.reserve(ranges.len().min(limit));
-        let state = um.state();
-        self.follow(&state);
+        let mut held = None;
+        if self.seq != CHANGED.load(Ordering::Acquire) {
+            self.follow(held.get_or_insert_with(|| um.state()));
+        }
+        self.renamed = RENAMED.load(Ordering::Relaxed);
         self.round = self.round.wrapping_add(1);
         let round = self.round;
         if round.is_multiple_of(NAMES_KEPT) {
             self.held.retain(|_, named| round.wrapping_sub(named.round) < NAMES_KEPT);
         }
         for (i, &range) in ranges.iter().enumerate() {
-            let named = self.held.entry(range).or_insert_with(|| name_range(&state, range));
+            let named = self.held.entry(range).or_insert_with(|| name_range(held.get_or_insert_with(|| um.state()), range));
             named.round = round;
             if parts.len() + named.parts.len() > limit {
                 return false;
@@ -3557,24 +3606,9 @@ impl Names {
         if self.seq == state.seq {
             return;
         }
-        let first = state.changed.front().map_or(u64::MAX, |&(seq, _, _)| seq);
-        if self.seq.saturating_add(1) < first {
-            self.held.clear();
-        } else {
-            let changed = state.changed.iter().skip((self.seq + 1 - first) as usize);
-            let mut changed: Vec<(u64, u64)> = changed.map(|&(_, at, len)| (at as u64, at.saturating_add(len.max(1)) as u64)).collect();
-            changed.sort_unstable();
-            changed.dedup_by(|next, held| {
-                let joins = next.0 <= held.1;
-                if joins {
-                    held.1 = held.1.max(next.1);
-                }
-                joins
-            });
-            self.held.retain(|&(start, end), _| {
-                let near = changed.partition_point(|span| span.1 <= start);
-                changed.get(near).is_none_or(|span| span.0 >= end)
-            });
+        match state.changed_since(self.seq) {
+            Some(changed) => self.held.retain(|&range, _| !meets(&changed, range)),
+            None => self.held.clear(),
         }
         self.seq = state.seq;
     }
@@ -3815,6 +3849,7 @@ enum Reach {
     Card,
     LinearReadback,
     Kept,
+    Tables,
 }
 
 type Reached = (Reach, u64, u64);
@@ -3940,6 +3975,7 @@ struct PageReach {
     marked: u64,
     kept: bool,
     readback: bool,
+    tables: bool,
     released: bool,
     shown: bool,
     full: bool,
@@ -4137,6 +4173,10 @@ fn pick_moves_in(
             return;
         }
         let whole = lo == u64::from(page) * GRAIN && hi == (lo + GRAIN).min(*bytes);
+        if reach == Reach::Tables {
+            c.tables |= whole;
+            return;
+        }
         let reach = match reach {
             Reach::ReleasedImage if whole && *origin == Origin::Images => {
                 c.released = true;
@@ -4175,6 +4215,7 @@ fn pick_moves_in(
             Keep::Card | Keep::LinearReadback => Reach::Card,
             Keep::Host => Reach::Host,
             Keep::ReleasedImage => Reach::ReleasedImage,
+            Keep::Tables => Reach::Tables,
         };
         pages_under(&snapshot.views, at, len, |id, page, lo, hi| {
             add(coverage, spans, id, page, reach, lo, hi)
@@ -4225,12 +4266,12 @@ fn pick_moves_in(
                 && !urgent && !tight && ram_room > RESIDENCY_STEP as i64
                 && (page.how == Asked::Never || tick.wrapping_sub(page.asked) > RECENT_TICKS)
                 && page.activity.at(tick).gpu == 0;
-            if page.card && !return_to_ram && (!reach.kept || *want_card) && (!reach.readback || reach.kept) {
+            if page.card && !return_to_ram && !reach.tables && (!reach.kept || *want_card) && (!reach.readback || reach.kept) {
                 on_card.push((id, i as u32));
                 continue;
             }
             let class = if page.card { 0 } else { reach.class(*want_card, span, spans, &mut here, &mut union) };
-            let home = home && !reach.released && !cold(page);
+            let home = home && !reach.released && !reach.tables && !cold(page);
             let relieves = !page.card && ram_room < 0;
             if !page.card && class == 0 && !home && !relieves {
                 continue;
@@ -4246,6 +4287,12 @@ fn pick_moves_in(
                 page: i as u32,
                 bytes: span.1 - span.0,
             };
+            if reach.tables {
+                if page.card {
+                    picked.kept_down.push(pick);
+                }
+                continue;
+            }
             if return_to_ram {
                 borrowed.push(pick);
                 continue;
@@ -4460,7 +4507,7 @@ fn pick_moves_in(
                         || (p.class == 1 && c.class == 1 && tick.wrapping_sub(p.last) >= IDLE_TICKS)
                         || (policy.heat && {
                             let reach = coverage[starts[p.id as usize] + p.page as usize];
-                            !reach.kept && !reach.readback && live(c.id).zip(live(p.id)).is_some_and(|(want, old)| {
+                            !reach.kept && !reach.readback && !reach.tables && live(c.id).zip(live(p.id)).is_some_and(|(want, old)| {
                                 policy.replace(tick, &c, p, &want.3[c.page as usize], &old.3[p.page as usize])
                             })
                         }))

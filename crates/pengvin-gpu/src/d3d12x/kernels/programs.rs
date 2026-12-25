@@ -4,7 +4,8 @@ programs! {
     pub const MESH_ROW_COUNT: u32 = mesh::MESH_ROW_COUNT;
     pub const DRAW_RECORD: u64 = 20;
 
-    pub const STREAM_RECORD: u64 = 28;
+    pub const STREAM_RECORD: u64 = 36;
+    pub const STREAM_INDEXED: u32 = 1 << 15;
 
     /// What [`stat::WANTED`] counts in: 256 draws of the most groups stay far below 32 bits.
     pub const WANTED_UNIT: u64 = 4096;
@@ -50,6 +51,8 @@ programs! {
     MeshPacked("records", "small mesh records packed", "PACKED"),
     GridPacked("records", "mesh grid records", "GRID", "PACKED"),
     MaterialQueue("material_queue", "compact material dispatches"),
+    Launches("launches", "sizes of a run of dispatches"),
+    Swarm("swarm", "indirect dispatches of one program joined"),
     ParallelGrids("mesh_grid", "parallel mesh grid records"),
     VisibleDraws("visible_draws", "visible draws selected"),
     VisibleTable("visible_draws", "visible draws selected across a pass", "TABLE"),

@@ -20,10 +20,13 @@ use crate::vk::ffi::{VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VkShaderEXT};
 type Key = [u8; 32];
 
 const QUIET: u64 = 240;
+const SPARE: u64 = 3 << 30;
 
 pub(in crate::d3d12x) struct Family {
     pub shader: VkShaderEXT,
     pub constants: u64,
+    pub whole: bool,
+    full: bool,
     members: Vec<Key>,
     sketch: Vec<u32>,
     _object: Arc<objects::StageObject>,
@@ -142,7 +145,7 @@ impl Binding {
         let cell = &self.hits;
         if !cell.asked.load(Relaxed) && !cell.asked.swap(true, Relaxed) {
             let (cell, program) = (Arc::clone(cell), Arc::clone(program));
-            compiler::specialize(move || {
+            compiler::specialize_soon(move || {
                 let _ = cell.member.set(find(&program));
             });
         }
@@ -218,7 +221,7 @@ fn restore(vk: &'static backend::VkBackend, key: Key) -> Option<Arc<Family>> {
 }
 
 fn place(vk: &'static backend::VkBackend, object: Arc<objects::StageObject>, kept: Kept) -> Option<Arc<Family>> {
-    let Kept { members, table, sketch, .. } = kept;
+    let Kept { members, table, sketch, whole, full, .. } = kept;
     let bytes = size_of_val(&table[..]);
     let constants = vk.ctx.create_fed_buffer(bytes as u64, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true).ok()?;
     if constants.mapped.is_null() || constants.device_address == 0 || !constants.device_address.is_multiple_of(16) {
@@ -228,6 +231,8 @@ fn place(vk: &'static backend::VkBackend, object: Arc<objects::StageObject>, kep
     Some(Arc::new(Family {
         shader: object.shader(),
         constants: constants.device_address,
+        whole,
+        full,
         members,
         sketch,
         _object: object,
@@ -245,13 +250,18 @@ fn seat(family: &Arc<Family>) {
 }
 
 pub(in crate::d3d12x) fn tick() {
-    if WAITING.load(Relaxed) == 0
-        || crate::frame::current().saturating_sub(LAST.load(Relaxed)) < QUIET
-        || BUSY.swap(true, Acquire)
-    {
+    let now = crate::frame::current();
+    if WAITING.load(Relaxed) == 0 || now.saturating_sub(LAST.load(Relaxed)) < QUIET || BUSY.load(Relaxed) {
         return;
     }
-    compiler::specialize(|| {
+    if (pengvin_linux::mem::available() as u64) < SPARE {
+        LAST.store(now, Relaxed);
+        return;
+    }
+    if BUSY.swap(true, Acquire) {
+        return;
+    }
+    compiler::specialize_soon(|| {
         struct Done;
         impl Drop for Done {
             fn drop(&mut self) {
@@ -269,7 +279,7 @@ fn grown(book: &Book, lead: &Member) -> Option<(Vec<Arc<Member>>, Vec<u32>)> {
     }
     let near = |family: &&Arc<Family>| 2 * shared(&family.sketch, lead.sketch()) >= lead.sketch().len();
     let made = book.families.values().filter_map(|cell| cell.get()?.as_ref());
-    let family = made.filter(|family| family.members.len() < book.most).filter(near).max_by_key(|family| shared(&family.sketch, lead.sketch()))?;
+    let family = made.filter(|family| !family.full && family.members.len() < book.most).filter(near).max_by_key(|family| shared(&family.sketch, lead.sketch()))?;
     let members = family.members.iter().map(|key| book.members.get(key).cloned()).collect::<Option<Vec<_>>>()?;
     Some((members, family.sketch.clone()))
 }
@@ -341,9 +351,9 @@ fn gather(vk: &'static backend::VkBackend, cluster: &Cluster) -> Result<Option<(
     let old = *old;
     let recipes: Vec<Recipe<'_>> = members.iter().map(|member| told(&member.program)).collect();
     let parts: Vec<_> = recipes.iter().map(|recipe| merge::Member { code: recipe.source(), options: &recipe.options }).collect();
-    let (made, trace) = merge::gather(&parts).map_err(|why| why.0)?;
-    let Gathered { mut shader, taken, width, table } = made;
-    if old != 0 && (taken.len() <= old || taken[..old].iter().enumerate().any(|(k, &at)| k != at)) {
+    let (made, trace) = merge::gather(&parts, old).map_err(|why| why.0)?;
+    let Gathered { mut shader, whole, full, taken, width, table } = made;
+    if old != 0 && (taken.len() <= old || (0..old).any(|k| !taken.contains(&k))) {
         return Ok(None);
     }
     let mut bound = 0;
@@ -351,9 +361,10 @@ fn gather(vk: &'static backend::VkBackend, cluster: &Cluster) -> Result<Option<(
     if bound != shader.literal_samplers.len() {
         return Err("one of its samplers has no number".to_owned());
     }
+    let sketch = taken.iter().filter(|&&k| k >= old).fold(sketch.clone(), |all, &k| united(&all, members[k].sketch()));
     let taken: Vec<&Arc<Member>> = taken.iter().map(|&k| &members[k]).collect();
     let mut hash = blake3::Hasher::new();
-    hash.update(b"ray-hits-v1");
+    hash.update(b"ray-hits-v2");
     taken.iter().for_each(|member| {
         hash.update(&member.key);
     });
@@ -367,7 +378,9 @@ fn gather(vk: &'static backend::VkBackend, cluster: &Cluster) -> Result<Option<(
         members: taken.iter().map(|member| member.key).collect(),
         width,
         table,
-        sketch: taken[old..].iter().fold(sketch.clone(), |all, member| united(&all, member.sketch())),
+        sketch,
+        whole,
+        full,
     };
     let saved = store_objects(vk, &[stage])
         .and_then(|()| vk.object_store.save_family(&key, &kept, spirv.proofs.first()).map_err(|why| why.to_string()));

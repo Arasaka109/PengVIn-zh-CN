@@ -1,18 +1,19 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock};
 
 use pengvin_core::gpu::nvidia::{Plan, Work};
 use pengvin_shader::lane::fuse::{Grain, Link, MOST_WORDS, Member, Relation, Texel};
 use pengvin_shader::native::StageIo;
-use pengvin_shader::spirv::{DISPATCH_THREADS, DispatchRows};
 use smallvec::{SmallVec, smallvec};
 
 use super::super::list::deferred::{self, DrawCall};
-use super::super::objects::BoundId;
+use super::super::list::launches::{self, Sized, Unsent};
 use super::super::pipeline::{self, Binding, CompactCompute};
 use super::super::reach::Stage;
+use super::super::sends::{self, Note};
 use super::super::textures::ImageViewKey;
 use super::super::{backend, compiler, descriptors, list, waves};
 use super::cost;
@@ -47,7 +48,23 @@ pub(in crate::d3d12x) struct Launch {
     pub(in crate::d3d12x) bytes: u32,
     pub(in crate::d3d12x) threads: Option<[u32; 3]>,
     pub(in crate::d3d12x) call: DrawCall,
+    pub(in crate::d3d12x) sized: Option<Sized>,
     pub(in crate::d3d12x) tag: u32,
+}
+
+pub(in crate::d3d12x) struct Sent<'a> {
+    pub(in crate::d3d12x) launch: &'a Launch,
+    pub(in crate::d3d12x) bound: &'a Arc<Binding>,
+    pub(in crate::d3d12x) shader: VkShaderEXT,
+    pub(in crate::d3d12x) root: Cow<'a, [u32; 64]>,
+    pub(in crate::d3d12x) bytes: u32,
+    pub(in crate::d3d12x) call: DrawCall,
+}
+
+impl<'a> From<&'a Launch> for Sent<'a> {
+    fn from(launch: &'a Launch) -> Self {
+        Self { launch, bound: &launch.bound, shader: launch.shader, root: Cow::Borrowed(&launch.root), bytes: launch.bytes, call: launch.call }
+    }
 }
 
 pub(in crate::d3d12x) trait Body {
@@ -86,6 +103,7 @@ pub(in crate::d3d12x) struct Join<B> {
 }
 
 pub(in crate::d3d12x) struct Seat {
+    unsent: Unsent,
     shader: Option<VkShaderEXT>,
     sets: bool,
     heap: Option<u32>,
@@ -95,35 +113,85 @@ pub(in crate::d3d12x) struct Seat {
 
 impl Default for Seat {
     fn default() -> Self {
-        Self { shader: None, sets: false, heap: None, root: [0; 64], valid: 0 }
+        Self { unsent: Unsent::default(), shader: None, sets: false, heap: None, root: [0; 64], valid: 0 }
+    }
+}
+
+impl Seat {
+    pub(in crate::d3d12x) fn rise(&mut self, vk: &backend::VkBackend, cmd: VkCommandBuffer) {
+        self.unsent.send(vk, cmd);
+    }
+
+    fn sit(&mut self, vk: &backend::VkBackend, cmd: VkCommandBuffer, (shader, root, bytes): (VkShaderEXT, &[u32; 64], u32)) {
+        if vk.descriptors.regain(cmd, &mut self.heap) {
+            self.valid = 0;
+        }
+        if !self.sets {
+            self.sets = true;
+            if vk.descriptors.heap().is_none() {
+                vk.descriptors.bind(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, vk.pipeline_layout);
+            }
+        }
+        if self.shader.replace(shader) != Some(shader) {
+            vk.cmd_bind_shaders(cmd, &[VK_SHADER_STAGE_COMPUTE_BIT], &[shader]);
+        }
+        if let Some((first, last)) = list::push_diff_range(&self.root, self.valid, root, bytes) {
+            let span = first as usize..=last as usize;
+            list::push_words(vk, cmd, 4 * first, &root[span.clone()]);
+            self.root[span.clone()].copy_from_slice(&root[span]);
+            self.valid = self.valid.max(bytes);
+        }
     }
 }
 
 impl Launch {
     pub(in crate::d3d12x) fn record(&self, vk: &backend::VkBackend, cmd: VkCommandBuffer, seat: &mut Seat) {
-        if vk.descriptors.regain(cmd, &mut seat.heap) {
-            seat.valid = 0;
+        seat.sit(vk, cmd, (self.shader, &self.root, self.bytes));
+        self.called(cmd);
+        if !self.sized.as_ref().is_some_and(|sized| sized.record(vk, cmd, self.call, &mut seat.unsent)) {
+            deferred::emit(vk, cmd, self.call, None, None);
         }
-        if !seat.sets {
-            seat.sets = true;
-            if vk.descriptors.heap().is_none() {
-                vk.descriptors.bind(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, vk.pipeline_layout);
-            }
-        }
-        if seat.shader.replace(self.shader) != Some(self.shader) {
-            vk.cmd_bind_shaders(cmd, &[VK_SHADER_STAGE_COMPUTE_BIT], &[self.shader]);
-        }
-        if let Some((first, last)) = list::push_diff_range(&seat.root, seat.valid, &self.root, self.bytes) {
-            let span = first as usize..=last as usize;
-            list::push_words(vk, cmd, 4 * first, &self.root[span.clone()]);
-            seat.root[span.clone()].copy_from_slice(&self.root[span]);
-            seat.valid = seat.valid.max(self.bytes);
-        }
+    }
+
+    pub(in crate::d3d12x) fn send(&self, vk: &backend::VkBackend, cmd: VkCommandBuffer, seat: &mut Seat, with: (VkShaderEXT, &[u32; 64], u32), call: DrawCall) {
+        seat.sit(vk, cmd, with);
+        self.called(cmd);
+        deferred::emit(vk, cmd, call, None, None);
+    }
+
+    fn called(&self, cmd: VkCommandBuffer) {
         if pengvin_probe::ON {
             crate::vk::probe::tag(cmd, self.tag);
         }
         waves::dispatched(self.shader, self.program.code.program_id());
-        deferred::emit(vk, cmd, self.call, None, None);
+    }
+
+    pub(in crate::d3d12x) fn filled(&self) -> bool {
+        self.sized.as_ref().is_some_and(Sized::filled)
+    }
+
+    pub(in crate::d3d12x) fn row(&self) -> Option<(u64, u32)> {
+        self.sized.as_ref().filter(|sized| sized.filled()).map(Sized::row)
+    }
+
+    pub(in crate::d3d12x) fn filled_with(&self) -> Option<([u64; 3], [u32; 4])> {
+        self.sized.as_ref().filter(|sized| sized.filled()).map(Sized::filled_with)
+    }
+
+    pub(in crate::d3d12x) fn fill(&self, place: [u64; 3], send: [u32; 4]) {
+        if let Some(sized) = &self.sized {
+            sized.fill(self.call, place, send);
+        }
+    }
+
+    pub(in crate::d3d12x) fn forget_size(&self) {
+        if let Some(sized) = self.sized.as_ref().filter(|sized| sized.filled()) {
+            sized.forget();
+        }
+    }
+
+    pub(in crate::d3d12x) fn sent_by(table: u64, row: u32) -> u64 {
+        launches::sent_by(table, row)
     }
 
     fn size(&self) -> Option<[u32; 3]> {
@@ -135,7 +203,7 @@ impl Launch {
 
     fn users(&self) -> usize {
         match &self.program.io {
-            StageIo::Cs(io) => usize::from(io.user_sgprs()).min(DISPATCH_THREADS as usize),
+            StageIo::Cs(io) => usize::from(io.user_sgprs()).min(pengvin_shader::spirv::DISPATCH_THREADS as usize),
             _ => 0,
         }
     }
@@ -362,12 +430,27 @@ struct Known {
 static KNOWN: LazyLock<Mutex<Known>> = LazyLock::new(Default::default);
 static ASKED: AtomicUsize = AtomicUsize::new(0);
 
+static LANDED: AtomicU64 = AtomicU64::new(0);
+
+pub(in crate::d3d12x) fn landed() -> u64 {
+    LANDED.load(Acquire)
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(in crate::d3d12x) enum Waiting {
+    #[default]
+    Nothing,
+    Shader,
+    Frames,
+}
+
 struct Flight(Made);
 
 impl Drop for Flight {
     fn drop(&mut self) {
         let _ = self.0.set(None);
         ASKED.fetch_sub(1, Relaxed);
+        LANDED.fetch_add(1, Release);
     }
 }
 
@@ -375,14 +458,14 @@ fn ask(programs: SmallVec<[Arc<CompactCompute>; MOST]>, relation: Relation) -> M
     let made = Made::default();
     let flight = Flight(Arc::clone(&made));
     ASKED.fetch_add(1, Relaxed);
-    compiler::specialize(move || {
+    compiler::specialize_soon(move || {
         let ids: SmallVec<[u32; MOST]> = programs.iter().map(|program| program.code.program_id()).collect();
         match pipeline::fused(&programs, &relation) {
             Ok(binding) => {
                 tracing::info!(programs = format_args!("{ids:08x?}"), "passes joined into one shader");
                 let _ = flight.0.set(Some(binding));
             }
-            Err(why) => tracing::debug!(programs = format_args!("{ids:08x?}"), %why, "passes left apart"),
+            Err(why) => tracing::info!(programs = format_args!("{ids:08x?}"), %why, "passes left apart"),
         }
     });
     made
@@ -422,10 +505,14 @@ impl Known {
         }
     }
 
-    fn refused(&self, parts: &[Part<'_>], relation: &Relation) -> bool {
+    fn waits_for(&self, parts: &[Part<'_>], relation: &Relation) -> Option<Waiting> {
         let programs = parts.iter().map(|part| Arc::as_ptr(&part.launch.program) as usize).collect();
         let shape = Shape { programs, relation: relation.clone() };
-        self.shapes.get(&shape).is_some_and(|entry| matches!(entry.state, State::Refused))
+        match self.shapes.get(&shape).map(|entry| &entry.state) {
+            Some(State::Refused) => None,
+            Some(State::Seen(times)) if *times < WARM => Some(Waiting::Frames),
+            _ => Some(Waiting::Shader),
+        }
     }
 
     fn bored(&mut self, pair: u64, now: u64) {
@@ -459,7 +546,7 @@ impl<'a> Part<'a> {
             _ => false,
         };
         let stage: &Stage = launch.program.code.stage(launch.program.wave64);
-        if !fits || stage.rays() {
+        if !fits || stage.rays() || stage.flat_writes {
             return None;
         }
         Some(Self { launch, uses: &pass.uses, stage, size: launch.size()? })
@@ -504,18 +591,19 @@ enum Spot {
     Buffer(u64),
 }
 
-struct Touch<'a> {
+struct Touch {
     member: usize,
     seat: Option<(u8, u32)>,
     constant: bool,
-    slot: &'a Slot,
+    slot: Slot,
+    image: Option<(u64, u32, u64)>,
     start: u64,
     end: u64,
     shown: Option<Shown>,
     spot: Option<Spot>,
 }
 
-impl Touch<'_> {
+impl Touch {
     fn plain(&self) -> bool {
         self.seat.is_some() && !self.constant
     }
@@ -524,7 +612,7 @@ impl Touch<'_> {
         if self.start >= other.end || other.start >= self.end {
             return false;
         }
-        match (self.slot.access.image, other.slot.access.image, &self.shown, &other.shown) {
+        match (self.image, other.image, &self.shown, &other.shown) {
             (Some(a), Some(b), Some(mine), Some(other)) if a.2 == b.2 => mine.meets(other),
             _ => true,
         }
@@ -606,19 +694,19 @@ fn domain(parts: &[Part<'_>]) -> Option<Domain> {
     })
 }
 
-fn touched<'a>(parts: &[Part<'a>], views: &FastMap<[u32; 8], Shown>) -> Vec<Touch<'a>> {
+fn touched(parts: &[Part<'_>], views: &FastMap<[u32; 8], Shown>) -> Vec<Touch> {
     let mut out = Vec::new();
     for (member, part) in parts.iter().enumerate() {
         let first = out.len();
-        for slot in &part.uses.slots {
-            let (start, bytes) = slot.access.span.unwrap_or((0, 0));
-            let shown = slot.access.image.and_then(|_| views.get(&words_of(&slot.words)).copied());
-            let spot = match (slot.access.image, &shown) {
+        for (slot, access) in part.uses.named() {
+            let (start, bytes) = access.span.unwrap_or((0, 0));
+            let shown = access.image.and_then(|_| views.get(&words_of(&slot.words)).copied());
+            let spot = match (access.image, &shown) {
                 (Some((.., id)), Some(shown)) => Some(Spot::Image { id, mip: shown.mips.0, layer: shown.layers.0, plane: shown.plane }),
                 (Some(_), None) => None,
                 (None, _) => Some(Spot::Buffer(start)),
             };
-            out.push(Touch { member, seat: None, constant: false, slot, start, end: start.saturating_add(bytes), shown, spot });
+            out.push(Touch { member, seat: None, constant: false, slot, image: access.image, start, end: start.saturating_add(bytes), shown, spot });
         }
         let mut next = first;
         for (user, offset, constant) in part.stage.named() {
@@ -808,21 +896,6 @@ fn relate(parts: &[Part<'_>], direct: &[[bool; MOST]; MOST], unread: &dyn Fn(u64
     })
 }
 
-#[derive(Clone, PartialEq, Eq, Hash)]
-struct RowKey {
-    id: BoundId,
-    shader: VkShaderEXT,
-    common: [u32; DispatchRows::COMMON],
-    sides: [u32; 4],
-    wide: bool,
-}
-
-struct Rows {
-    layout: DispatchRows,
-    groups: u32,
-    members: SmallVec<[u32; 8]>,
-}
-
 struct Chain {
     members: SmallVec<[u32; MOST]>,
     made: Option<(Arc<Binding>, Related)>,
@@ -836,6 +909,7 @@ struct Joiner<'a, B, P, W, F> {
     order: Order,
     card: &'static Plan,
     now: u64,
+    waiting: Waiting,
     of: std::marker::PhantomData<&'a B>,
 }
 
@@ -852,49 +926,6 @@ where
 
     fn waited(&self, a: u32, b: u32) -> bool {
         (self.waits)(a.max(b) as usize).contains(&a.min(b))
-    }
-
-    fn rows(&mut self) -> Vec<Rows> {
-        let mut open: HashMap<RowKey, usize> = HashMap::new();
-        let mut rows: Vec<Rows> = Vec::new();
-        for at in 0..self.count as u32 {
-            let Some(launch) = self.launch(at) else { continue };
-            let users = launch.users();
-            let bound = &launch.bound.bound;
-            if !bound.dispatch_grid || bound.variant().is_some() || !(5..=11).contains(&users) {
-                continue;
-            }
-            let Some([x, y, z]) = launch.groups() else { continue };
-            let [_, ny, nz] = launch.threads.unwrap_or_default();
-            let layout = DispatchRows::new(users as u8);
-            let key = RowKey {
-                id: bound.id(),
-                shader: launch.shader,
-                common: std::array::from_fn(|k| launch.root[k]),
-                sides: [y, z, ny, nz],
-                wide: users > 10,
-            };
-            if let Some(&held) = open.get(&key) {
-                let row = &rows[held];
-                let (first, last) = (row.members[0], row.members[row.members.len() - 1]);
-                if row.members.len() < layout.count()
-                    && row.groups + x <= WIDEST
-                    && at - last <= NEAR
-                    && self.order.near(first, at)
-                    && !row.members.iter().any(|&member| self.waited(member, at))
-                    && self.order.join(first, at)
-                {
-                    let row = &mut rows[held];
-                    row.groups += x;
-                    row.members.push(at);
-                    continue;
-                }
-            }
-            open.insert(key, rows.len());
-            rows.push(Rows { layout, groups: x, members: smallvec![at] });
-        }
-        rows.retain(|row| row.members.len() > 1);
-        rows
     }
 
     fn unread(&self, members: &[u32], start: u64, end: u64) -> bool {
@@ -929,39 +960,50 @@ where
             return None;
         }
         let members: SmallVec<[u32; MOST]> = chain.members.iter().copied().chain([at]).collect();
-        let parts: SmallVec<[Part<'_>; MOST]> = members.iter().map(|&at| Part::of((self.pass)(at as usize))).collect::<Option<_>>()?;
+        let parts: Option<SmallVec<[Part<'_>; MOST]>> = members.iter().map(|&at| Part::of((self.pass)(at as usize))).collect();
+        let Some(parts) = parts else {
+            sends::note(Note::ApartUnfit);
+            return None;
+        };
         let mut direct = [[false; MOST]; MOST];
         for (b, &later) in members.iter().enumerate() {
             for (a, &before) in members[..b].iter().enumerate() {
                 direct[a][b] = self.waited(before, later);
             }
         }
-        let related = relate(&parts, &direct, &|start, end| self.unread(&members, start, end)).filter(|related| {
-            let drained = if direct.iter().flatten().any(|&direct| direct) { cost::BUBBLE } else { 0 };
-            drained + cost::moved_ns(self.card, related.saved) >= LEAST
-        });
-        let Some(related) = related else {
+        let Some(related) = relate(&parts, &direct, &|start, end| self.unread(&members, start, end)) else {
+            sends::note(Note::ApartUnlike);
             known.bored(pair, self.now);
             return None;
         };
+        let drained = if direct.iter().flatten().any(|&direct| direct) { cost::BUBBLE } else { 0 };
+        if drained + cost::moved_ns(self.card, related.saved) < LEAST {
+            sends::note(Note::ApartCheap);
+            known.bored(pair, self.now);
+            return None;
+        }
         let Some(binding) = known.find(&parts, related.relation.clone(), self.now) else {
-            if known.refused(&parts, &related.relation) {
-                known.bored(pair, self.now);
+            match known.waits_for(&parts, &related.relation) {
+                Some(waiting) => {
+                    sends::note(Note::ApartWaiting);
+                    self.waiting = self.waiting.max(waiting);
+                }
+                None => {
+                    sends::note(Note::ApartRefused);
+                    known.bored(pair, self.now);
+                }
             }
             return None;
         };
         self.order.join(last, at).then_some((binding, related))
     }
 
-    fn chains(&mut self, taken: &[bool]) -> Vec<Chain> {
+    fn chains(&mut self) -> Vec<Chain> {
         let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
         let mut chains: Vec<Chain> = Vec::new();
         let mut home = vec![u32::MAX; self.count];
         let mut lately: FastMap<Field, SmallVec<[u32; 2]>> = FastMap::default();
         for at in 0..self.count as u32 {
-            if taken[at as usize] {
-                continue;
-            }
             let Some(part) = Part::of((self.pass)(at as usize)) else { continue };
             let field = part.field();
             let mut tries: SmallVec<[u32; TRIES]> = SmallVec::new();
@@ -1020,39 +1062,6 @@ where
         Join { members, pass }
     }
 
-    fn row(&self, rows: Rows) -> Option<Join<B>> {
-        let Rows { layout, groups, members } = rows;
-        let first = self.launch(members[0])?;
-        let [_, y, z] = first.groups()?;
-        let sides = DISPATCH_THREADS as usize;
-        let mut root = [0u32; 64];
-        root[..DispatchRows::COMMON].copy_from_slice(&first.root[..DispatchRows::COMMON]);
-        root[sides + 1..sides + 3].copy_from_slice(&first.root[sides + 1..sides + 3]);
-        let mut start = 0;
-        for (k, &at) in members.iter().enumerate() {
-            let launch = self.launch(at)?;
-            if k != 0 {
-                root[layout.starts().start + k - 1] = !start;
-            }
-            root[layout.words(k)].copy_from_slice(&launch.root[layout.words(0)]);
-            root[layout.threads(k)] = launch.threads.map_or(0, |threads| threads[0]);
-            start += launch.groups()?[0];
-        }
-        let launch = Launch {
-            program: Arc::clone(&first.program),
-            pso: first.pso,
-            bound: Arc::clone(&first.bound),
-            shader: first.shader,
-            root,
-            bytes: size_of::<[u32; 64]>() as u32,
-            threads: first.threads,
-            call: DrawCall::Dispatch([groups, y, z]),
-            tag: first.tag,
-        };
-        let lead = members[0];
-        Some(self.pass(members, lead, launch))
-    }
-
     fn chain(&self, chain: Chain) -> Option<Join<B>> {
         let (binding, related) = chain.made?;
         let lead = *chain.members.get(usize::from(related.relation.lead))?;
@@ -1066,6 +1075,7 @@ where
             bytes: 4 * u32::from(related.relation.words),
             threads: None,
             call: related.call,
+            sized: None,
             tag: main.tag,
         };
         Some(self.pass(chain.members.iter().copied().collect(), lead, launch))
@@ -1081,21 +1091,15 @@ pub(in crate::d3d12x) fn joins<'a, B: Body + 'a>(
     pass: impl Fn(usize) -> &'a Pass<B>,
     waits: impl Fn(usize) -> &'a [u32],
     fate: impl Fn(usize, (u64, u64)) -> Fate,
-) -> Vec<Join<B>> {
-    let Some(card) = pengvin_core::gpu::nvidia::plan() else { return Vec::new() };
+) -> (Vec<Join<B>>, Waiting) {
+    let Some(card) = pengvin_core::gpu::nvidia::plan() else { return (Vec::new(), Waiting::Nothing) };
     if (0..count).filter(|&at| pass(at).body.launch().is_some()).nth(1).is_none() {
-        return Vec::new();
+        return (Vec::new(), Waiting::Nothing);
     }
     let order = Order::new(count, &waits);
     let now = crate::frame::current();
-    let mut joiner = Joiner { count, pass, waits, fate, order, card, now, of: std::marker::PhantomData::<&'a B> };
-    let rows = joiner.rows();
-    let mut taken = vec![false; count];
-    for &at in rows.iter().flat_map(|row| &row.members) {
-        taken[at as usize] = true;
-    }
-    let chains = joiner.chains(&taken);
-    let mut out: Vec<Join<B>> = rows.into_iter().filter_map(|row| joiner.row(row)).collect();
-    out.extend(chains.into_iter().filter_map(|chain| joiner.chain(chain)));
-    out
+    let mut joiner = Joiner { count, pass, waits, fate, order, card, now, waiting: Waiting::Nothing, of: std::marker::PhantomData::<&'a B> };
+    let chains = joiner.chains();
+    let out = chains.into_iter().filter_map(|chain| joiner.chain(chain)).collect();
+    (out, joiner.waiting)
 }

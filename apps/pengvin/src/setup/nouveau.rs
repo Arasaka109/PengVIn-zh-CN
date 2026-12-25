@@ -1,7 +1,5 @@
 //! The patched Nouveau module NVK needs to share the title's memory with an NVIDIA card, built for the running kernel.
 
-use std::fs::File;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -13,7 +11,6 @@ use super::sdk::{self, Download};
 use super::tool::{self, Need, tool};
 use crate::run::Reporter;
 use crate::run::failure::{At, Failure};
-use crate::run::nouveau::signed_only;
 use crate::settings::Settings;
 
 macro_rules! patches {
@@ -22,8 +19,7 @@ macro_rules! patches {
     };
 }
 
-const SCRIPT: &str = "build-nouveau.sh";
-const FILES: [(&str, &[u8]); 22] = patches![
+const FILES: [(&str, &[u8]); 24] = patches![
     "build-nouveau.sh",
     "nouveau.patch",
     "nouveau-pages.patch",
@@ -44,6 +40,8 @@ const FILES: [(&str, &[u8]); 22] = patches![
     "nouveau-own-room.patch",
     "nouveau-flush.patch",
     "nouveau-finished.patch",
+    "nouveau-zcull.patch",
+    "nouveau-ring.patch",
     "nouveau-falcon-dma.patch",
     "nouveau-explicit-flips.patch",
 ];
@@ -122,10 +120,6 @@ impl Module {
         self.root.join(&self.kernel)
     }
 
-    pub fn file(&self) -> PathBuf {
-        self.folder().join("nouveau.ko")
-    }
-
     fn stamp(&self) -> PathBuf {
         self.folder().join("patches")
     }
@@ -156,11 +150,11 @@ impl Module {
     }
 
     pub fn present(&self) -> bool {
-        self.file().is_file()
+        self.stamp().is_file()
     }
 
     pub fn current(&self) -> bool {
-        (self.present() || signed_only()) && std::fs::read_to_string(self.stamp()).is_ok_and(|stamp| stamp == version())
+        std::fs::read_to_string(self.stamp()).is_ok_and(|stamp| stamp == version())
     }
 
     pub fn plan(&self) -> String {
@@ -168,7 +162,7 @@ impl Module {
             return "current".into();
         }
         match Source::of(&self.kernel) {
-            Some(source) => format!("would fetch {} and build the Nouveau module in {}", source.name(), self.folder().display()),
+            Some(source) => format!("would fetch the source of {} into {}. `pengvin driver nouveau --patched` builds it", source.name(), self.root.display()),
             None => format!("cannot build for Linux {}", self.kernel),
         }
     }
@@ -192,43 +186,23 @@ impl Module {
                 en("Install the headers of the kernel you are running (linux-headers or kernel-devel), then try again.").into(),
             ));
         };
-        tool::require("nouveau", &needs(&config))?;
+        tool::require("nouveau", &HERE)?;
+        tool::require_for_root("nouveau", &needs(&config))?;
         std::fs::create_dir_all(&self.root).at(self.root.display())?;
         self.forget_old_kernels();
         let temp = tempfile::tempdir_in(&self.root).at(self.root.display())?;
-        let tree = self.source(source, temp.path(), reporter)?;
+        self.source(source, temp.path(), reporter)?;
         let folder = self.folder();
+        super::remove_path(&folder)?;
         std::fs::create_dir_all(&folder).at(folder.display())?;
-        if signed_only() {
-            let _ = std::fs::remove_file(self.file());
-            return std::fs::write(self.stamp(), version()).at(self.stamp().display());
-        }
-        let patches = temp.path().join("patches");
-        std::fs::create_dir(&patches).at(patches.display())?;
-        for (name, content) in FILES {
-            std::fs::write(patches.join(name), content).at(name)?;
-        }
-        let script = patches.join(SCRIPT);
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).at(script.display())?;
-        let log_file = self.root.join("build.log");
-        let mut log = File::create(&log_file).at(log_file.display())?;
-        reporter.installing(en("Building the Nouveau module…"));
-        let built = temp.path().join("nouveau.ko");
-        let threads = std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
-        let mut command = Command::new("bash");
-        command.arg(&script).args([&tree, &built, &headers]).arg(threads.to_string());
-        tool::logged(command, &mut log, "Nouveau", reporter)
-            .map_err(|why| Failure::Build(format!("The Nouveau module did not build for Linux {}. The log is {}.\n{why}", self.kernel, log_file.display())))?;
-        let _ = std::fs::remove_file(self.stamp());
-        std::fs::rename(&built, self.file()).at(self.file().display())?;
         std::fs::write(self.stamp(), version()).at(self.stamp().display())
     }
 
     /// The part of the kernel's source the module is made from: the archive is large, so only that is kept.
-    fn source(&self, source: &Source, temp: &Path, reporter: &Reporter) -> Result<PathBuf, Failure> {
+    fn source(&self, source: &Source, temp: &Path, reporter: &Reporter) -> Result<(), Failure> {
         let kept = self.root.join(source.name());
         if NEEDED.iter().all(|path| kept.join(path).exists()) {
-            return Ok(kept);
+            return Ok(());
         }
         super::remove_path(&kept)?;
         let file = source.download();
@@ -241,8 +215,7 @@ impl Module {
         unpack.arg("-xJf").arg(&archive).arg("-C").arg(temp).args(NEEDED.map(|path| format!("{}/{path}", source.name())));
         tool::shows(&mut unpack, reporter).map_err(Failure::Source)?;
         std::fs::remove_file(&archive).at(archive.display())?;
-        std::fs::rename(&tree, &kept).at(kept.display())?;
-        Ok(kept)
+        std::fs::rename(&tree, &kept).at(kept.display())
     }
 
     fn forget_old_kernels(&self) {
@@ -285,14 +258,14 @@ fn digest<'a>(files: impl IntoIterator<Item = (&'a str, &'a [u8])>) -> String {
     hash.finalize().iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+const HERE: [Need; 3] = [tool("curl", "curl", "curl", "curl"), tool("tar", "tar", "tar", "tar"), tool("xz", "xz", "xz", "xz-utils")];
+
 fn needs(config: &str) -> Vec<Need> {
     let mut needs = vec![
         tool("bash", "bash", "bash", "bash"),
-        tool("curl", "curl", "curl", "curl"),
         tool("git", "git", "git", "git"),
         tool("make", "make", "make", "make"),
         tool("tar", "tar", "tar", "tar"),
-        tool("xz", "xz", "xz", "xz-utils"),
         tool("modinfo", "kmod", "kmod", "kmod"),
     ];
     if config.lines().any(|line| line == "CONFIG_CC_IS_CLANG=y") {

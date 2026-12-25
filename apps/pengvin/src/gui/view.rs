@@ -823,8 +823,10 @@ fn card(bus: &Bus) -> CheckItem {
     if bus.rebar() == Some(false) {
         let detail = if bus.runs_out() {
             en("The title will run out of GPU memory. In the BIOS, turn on Above 4G Decoding and Re-Size BAR, and turn off CSM.")
+        } else if !bus.bar_grows() {
+            en("Only a VBIOS update can turn it on, and RTX 20 and GTX 16 cards have none, so the title runs slower.")
         } else {
-            en("The title's memory stays in system RAM. In the BIOS, turn on Above 4G Decoding and Re-Size BAR, and turn off CSM.")
+            en("The title runs slower without it. In the BIOS, turn on Above 4G Decoding and Re-Size BAR, and turn off CSM.")
         };
         short.push(CheckPart { title: s(en("Resizable BAR off")), detail: s(detail), detail_value: SharedString::default(), mark: Mark::Note });
     }
@@ -963,6 +965,8 @@ fn card_notice(bus: &Bus) -> CardNotice {
     let notice = |warning, fix| CardNotice { warning, fix, ..CardNotice::default() };
     let short = |warning, (lanes, max): (u32, u32)| CardNotice { warning, lanes: lanes.to_string(), max: max.to_string(), fix: fix() };
     match (bus.rebar() == Some(false), narrowed) {
+        (true, None) if !bus.bar_grows() => notice(en("This card has no Resizable BAR: the title may run poorly"), ""),
+        (true, Some(lanes)) if !bus.bar_grows() => short(en("This card has no Resizable BAR and runs on PCIe x{lanes} of x{max}: the title may run poorly"), lanes),
         (true, Some(_)) => notice(en("Resizable BAR is off and the card is short of PCIe lanes: the title may run poorly"), both()),
         (true, None) => notice(en("Resizable BAR is off: the title may run poorly"), en("Turn on Above 4G Decoding and Re-Size BAR in the BIOS.")),
         (false, Some(lanes)) if plenty => short(en("The card runs on PCIe x{lanes} of x{max}, which may cost some frame rate"), lanes),
@@ -1326,7 +1330,7 @@ pub fn setup_failure(step: &mut StepItem, failure: &Failure) {
             step.install_command = missing
                 .command
                 .as_deref()
-                .map_or_else(SharedString::default, |command| s(install::from_host(command)));
+                .map_or_else(SharedString::default, |command| if missing.outside { s(command) } else { s(install::from_host(command)) });
             let packages = said(en("Missing: {packages}"), &[("packages", &missing.names)]);
             match &missing.note {
                 Some(note) => s(format!("{packages}\n{}", said(note, &[]))),

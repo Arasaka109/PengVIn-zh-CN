@@ -190,8 +190,8 @@ pub(super) struct Lane<'a> {
     pub calm: bool,
     pub coherent: bool,
     pub stream: Option<crate::spirv::MeshStream>,
-    pub grid: Option<(V, V)>,
     pub rows: Option<(V, V)>,
+    pub row: Option<V>,
     pub raw: Option<&'static Edits>,
     pub cone: HashMap<usize, ConeRead>,
     pub own: super::mem::Own,
@@ -496,8 +496,8 @@ impl<'a> Lane<'a> {
             calm: false,
             coherent: false,
             stream: None,
-            grid: None,
             rows: None,
+            row: None,
             raw: None,
             cone: HashMap::default(),
             own: HashMap::default(),
@@ -663,12 +663,16 @@ impl<'a> Lane<'a> {
         if self.pixel() || self.f.constant(exec).is_some() {
             return v;
         }
+        self.where_run(exec, v)
+    }
+
+    pub fn where_run(&mut self, exec: V, v: V) -> V {
         match self.f.op(v) {
             Op::Select => self.under_exec(exec, v),
             op @ (Op::Bits | Op::HalfOf(_) | Op::HalfBits | Op::PackHalves | Op::Insert(..)) => {
                 let ty = self.f.ty(v);
                 let args = Args::from_slice(self.f.args(v));
-                let args: Args = args.into_iter().map(|a| self.active(a)).collect();
+                let args: Args = args.into_iter().map(|a| self.where_run(exec, a)).collect();
                 self.f.pure(op, ty, &args)
             }
             _ => v,

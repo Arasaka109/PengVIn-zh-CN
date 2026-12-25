@@ -27,27 +27,8 @@ const vec2 CHANGED = vec2(0.2, 0.6);
 const float STRAYED = 0.25;
 
 const int REACH = 2;
-const int GROUP = int(gl_WorkGroupSize.x);
-const int SIDE = (GROUP - 1) * 4 + 2 * REACH + 1;
-
-// Neighbouring pixels share most of what they read: the group reads each texel once.
-struct Texel {
-    // Below 0 where there is thin light.
-    float depth;
-    uint normal;
-    uint light;
-};
-shared Texel texels[SIDE * SIDE];
 // Whether any of the pixels the group is for has thin light: most of the picture has none.
 shared uint anyThrough;
-
-// The light, and whether it is that of a thin surface.
-uint lightAt(ivec2 q, out bool through) {
-    q = pattern == 1u ? ivec2(q.x, q.y >> 1) : q;
-    vec3 light = anyThrough != 0u ? texelFetch(thin, q, 0).rgb : vec3(0.0);
-    through = light != vec3(0.0);
-    return through ? packLight(light) : texelFetch(signal, q, 0).x;
-}
 
 bool holdsLight(ivec2 offset) {
     return pattern == 0u || ((offset.x ^ offset.y) & 1) == 0;
@@ -96,7 +77,6 @@ vec3 steadied(ivec2 p, vec3 now, vec4 surface, float side, vec2 full) {
 
 void main() {
     ivec2 size = textureSize(depth, 0);
-    ivec2 corner = ivec2(gl_WorkGroupID.xy) * GROUP * 4 - REACH;
     if (gl_LocalInvocationIndex == 0u) anyThrough = 0u;
     barrier();
     ivec2 centre = ivec2(gl_GlobalInvocationID.xy) * 4;
@@ -107,21 +87,6 @@ void main() {
     }
     if (near) atomicOr(anyThrough, 1u);
     barrier();
-    for (int y = int(gl_LocalInvocationID.y); y < SIDE; y += GROUP) {
-        for (int x = int(gl_LocalInvocationID.x); x < SIDE; x += GROUP) {
-            ivec2 at = corner + ivec2(x, y);
-            Texel texel = Texel(0.0, 0u, 0u);
-            if (holdsLight(at) && all(greaterThanEqual(at, ivec2(0))) && all(lessThan(at, size))) {
-                bool through;
-                uint light = lightAt(at, through);
-                float d = texelFetch(depth, at, 0).x;
-                texel = Texel(through ? -d : d, octahedronBits(texelFetch(normalGloss, at, 0)), light);
-            }
-            texels[y * SIDE + x] = texel;
-        }
-    }
-    barrier();
-
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
     if (any(greaterThanEqual(p, imageSize(noisy)))) return;
     vec2 invSize = 1.0 / vec2(size);
@@ -129,25 +94,46 @@ void main() {
     vec4 surface = storeSurface(p, q, invSize);
     imageStore(albedo, p, texelFetch(base, q, 0));
 
-    int middle = (int(gl_LocalInvocationID.y) * 4 + REACH) * SIDE + int(gl_LocalInvocationID.x) * 4 + REACH;
+    // Asked for all at once: one that waits for another costs far more than its reading.
+    const int SIDE = 2 * REACH + 1, middle = REACH * SIDE + REACH;
+    float depths[SIDE * SIDE];
+    vec3 materials[SIDE * SIDE];
+    uint lights[SIDE * SIDE];
+    [[unroll]] for (int i = 0; i < SIDE * SIDE; ++i) {
+        ivec2 at = q + ivec2(i % SIDE, i / SIDE) - REACH;
+        depths[i] = holdsLight(at) ? texelFetch(depth, at, 0).x : 0.0;
+        materials[i] = texelFetch(normalGloss, at, 0).gba;
+        lights[i] = texelFetch(signal, pattern == 1u ? ivec2(at.x, at.y >> 1) : at, 0).x;
+    }
+    // Outside of the picture there is nothing.
+    if (any(lessThan(q, ivec2(REACH))) || any(greaterThanEqual(q, size - REACH))) {
+        [[unroll]] for (int i = 0; i < SIDE * SIDE; ++i)
+            if (any(greaterThanEqual(uvec2(q + ivec2(i % SIDE, i / SIDE) - REACH), uvec2(size)))) depths[i] = 0.0;
+    }
+    if (anyThrough != 0u) {
+        [[unroll]] for (int i = 0; i < SIDE * SIDE; ++i) {
+            ivec2 at = q + ivec2(i % SIDE, i / SIDE) - REACH;
+            vec3 light = texelFetch(thin, pattern == 1u ? ivec2(at.x, at.y >> 1) : at, 0).rgb;
+            if (light != vec3(0.0)) depths[i] = -depths[i], lights[i] = packLight(light);
+        }
+    }
     uint bits = 0u;
     for (int i = 0; anyThrough != 0u && i < 16; ++i)
-        if (texels[middle + ((i >> 2) - REACH) * SIDE + (i & 3) - REACH].depth < 0.0) bits |= 1u << i;
+        if (depths[(i >> 2) * SIDE + (i & 3)] < 0.0) bits |= 1u << i;
     imageStore(lit, p, uvec4(bits));
-    Texel here = texels[middle];
     // Of thin surfaces and of others: the pixel is what most around it are.
     vec4 sums[2] = {vec4(0.0), vec4(0.0)};
-    sums[here.depth < 0.0 ? 1 : 0] = vec4(unpackLight(here.light), 1.0);
-    if (here.depth != 0.0) {
-        Point own = Point(inverseZ(abs(here.depth)), viewRay((vec2(q) + 0.5) * invSize), direction(octahedron(here.normal)));
-        for (int y = -REACH; y <= REACH; ++y) {
-            for (int x = -REACH; x <= REACH; ++x) {
+    sums[depths[middle] < 0.0 ? 1 : 0] = vec4(unpackLight(lights[middle]), 1.0);
+    if (depths[middle] != 0.0) {
+        Point own = Point(inverseZ(abs(depths[middle])), viewRay((vec2(q) + 0.5) * invSize), direction(octahedron(vec4(0.0, materials[middle]))));
+        [[unroll]] for (int y = -REACH; y <= REACH; ++y) {
+            [[unroll]] for (int x = -REACH; x <= REACH; ++x) {
                 if ((x == 0 && y == 0) || !holdsLight(ivec2(x, y))) continue;
-                Texel other = texels[middle + y * SIDE + x];
-                if (other.depth == 0.0 || !sameSurface(own, inverseZ(abs(other.depth)), viewRay((vec2(q + ivec2(x, y)) + 0.5) * invSize))) continue;
+                int at = middle + y * SIDE + x;
+                if (depths[at] == 0.0 || !sameSurface(own, inverseZ(abs(depths[at])), viewRay((vec2(q + ivec2(x, y)) + 0.5) * invSize))) continue;
                 float weight = (abs(x) == REACH ? 0.5 : 1.0) * (abs(y) == REACH ? 0.5 : 1.0)
-                    * smoothstep(0.95, 1.0, dot(own.normal, direction(octahedron(other.normal))));
-                sums[other.depth < 0.0 ? 1 : 0] += vec4(unpackLight(other.light), 1.0) * weight;
+                    * smoothstep(0.95, 1.0, dot(own.normal, direction(octahedron(vec4(0.0, materials[at])))));
+                sums[depths[at] < 0.0 ? 1 : 0] += vec4(unpackLight(lights[at]), 1.0) * weight;
             }
         }
     }

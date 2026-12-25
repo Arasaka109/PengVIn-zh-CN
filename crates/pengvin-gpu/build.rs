@@ -60,8 +60,8 @@ fn float_modes(stage: &str, ftz: Option<bool>) -> FloatModes {
             capabilities: &[CAP_SIGNED_ZERO_INF_NAN_PRESERVE],
             modes: &[(SIGNED_ZERO_INF_NAN_PRESERVE, 32)],
         },
-        ("Compute" | "Mesh", None) => FloatModes {
-            anchor: if stage == "Mesh" { OUTPUT_VERTICES } else { LOCAL_SIZE },
+        ("Compute" | "Mesh" | "Pixel", None) => FloatModes {
+            anchor: if stage == "Pixel" { ORIGIN_UPPER_LEFT } else { LOCAL_SIZE },
             capabilities: &[],
             modes: &[],
         },
@@ -163,7 +163,7 @@ fn module(bytes: &[u8], modes: &FloatModes, strip_custom: bool) -> Vec<u8> {
         module.splice(at..at, decorations);
     }
     let entry = entry.expect("missing entry point");
-    let at = anchor.expect("missing stage execution mode");
+    let at = if modes.modes.is_empty() { module.len() } else { anchor.expect("missing stage execution mode") };
     let missing = modes.modes.iter().filter(|mode| !declared.contains(*mode));
     let instructions =
         missing.flat_map(|&(mode, width)| [4 << 16 | EXECUTION_MODE, entry, mode, width]);
@@ -249,6 +249,12 @@ fn builtins(jobs: &mut Vec<Job<'static>>) {
     println!("cargo:rerun-if-changed=src/external/raw.comp");
     println!("cargo:rerun-if-changed=src/d3d12x/light_cache/common.glsl");
     println!("cargo:rerun-if-changed=src/d3d12x/light_cache/recall.glsl");
+    println!("cargo:rerun-if-changed=src/external/water.comp");
+    for (name, whole) in [("water", "-DWHOLE=0"), ("water_whole", "-DWHOLE=1")] {
+        jobs.push(Box::new(move || {
+            compile(name, "src/external/water.comp", &[], &[whole]);
+        }));
+    }
     for (name, glass, water) in [
         ("raw_opaque", "-DGLASS=0", "-DWATER=0"),
         ("raw_water", "-DGLASS=0", "-DWATER=1"),
@@ -296,7 +302,6 @@ fn builtins(jobs: &mut Vec<Job<'static>>) {
         ("external", "layers"),
         ("external", "steady"),
         ("external", "thin"),
-        ("external", "water"),
         ("external", "fog"),
         ("external", "fog_rays"),
         ("external", "fog_lamps"),
@@ -334,6 +339,9 @@ macro_rules! shaders {
             println!("cargo:rerun-if-changed=src/d3d12x/probe_trace.glsl");
             println!("cargo:rerun-if-changed=src/d3d12x/typed_buffer_gfx12.glsl");
             println!("cargo:rerun-if-changed=src/d3d12x/texture_gfx12.glsl");
+            println!("cargo:rerun-if-changed=src/d3d12x/nvk.glsl");
+            println!("cargo:rerun-if-changed=src/d3d12x/foliage_access.glsl");
+            println!("cargo:rerun-if-changed=src/d3d12x/foliage_wind.glsl");
             let mut modules = BTreeSet::new();
             $(
                 assert!(modules.insert(stringify!($name)), "duplicate native shader: {}", stringify!($name));

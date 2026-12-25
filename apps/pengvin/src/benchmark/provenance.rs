@@ -584,10 +584,12 @@ fn setting_rule(key: &str) -> Option<Rule> {
         // Exports from before graphics.lod_scale and graphics.grass_lod carry these keys; they stay readable.
         "display.detail_distance" | "display.grass_distance" => Rule::Choice(&["full", "three_quarters", "half", "quarter"]),
         crate::settings::SmallObjects::KEY => Rule::Choice(crate::settings::SmallObjects::NAMES),
+        crate::settings::MenuFrameRate::KEY => Rule::Choice(crate::settings::MenuFrameRate::NAMES),
         crate::settings::FogSmoothing::KEY => Rule::Choice(crate::settings::FogSmoothing::NAMES),
         "display.tree_lod_distance" | "display.minimap_zoom" => Rule::Unsigned,
         "display.hud_scale" => Rule::Number,
         "display.hud_placement" => Rule::Choice(&["edges", "centered"]),
+        "display.cutscenes" => Rule::Choice(&["full_width", "original", "fill"]),
         "display.gamma" | "display.fov_third_person_foot" | "display.fov_third_person_vehicle"
         | "display.fov_first_person_foot" | "display.fov_first_person_vehicle" => Rule::OptionalNumber,
         crate::settings::NeuralModel::KEY => Rule::Choice(crate::settings::NeuralModel::NAMES),

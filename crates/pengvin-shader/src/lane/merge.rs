@@ -23,7 +23,9 @@ pub const MOST_VARIANTS: usize = 32;
 pub const WIDEST_GRID: u32 = 65535;
 
 const MOST_COLUMNS: usize = 2048;
-const MOST_LIVE: usize = 72_000;
+const MOST_LIVE: usize = 100_000;
+const ALIKE: u64 = 800;
+const GROWTH: usize = 8;
 const MOST_LITERALS: usize = 250;
 const STACK: usize = 256 << 20;
 pub(super) const WHICH: u8 = 200;
@@ -33,6 +35,7 @@ const DEEP: usize = 5;
 const DEPTH: u32 = 96;
 const HEAVY: u32 = 6;
 const ROUNDS: usize = 24;
+const LOOKS: usize = 6;
 
 pub struct Member<'a> {
     pub code: &'a [u8],
@@ -41,6 +44,8 @@ pub struct Member<'a> {
 
 pub struct Gathered {
     pub shader: CompiledShader,
+    pub whole: bool,
+    pub full: bool,
     pub taken: Vec<usize>,
     pub width: u32,
     pub table: Vec<u32>,
@@ -183,7 +188,8 @@ fn column_in(f: &Func, v: V) -> Option<usize> {
     (f.op(f.args(row)[0]) == Op::Push(CONSTANTS as u8)).then_some(offset as usize / 4 + usize::from(k))
 }
 
-fn alone(f: &Func, live: &[bool]) -> Result<(), Refused> {
+fn needs_wave(f: &Func, live: &[bool]) -> Result<bool, Refused> {
+    let mut whole = false;
     for (inst, _) in f.insts.iter().zip(live).filter(|(_, on)| **on) {
         if inst.guard.is_some() {
             return refuse("an effect of a gathered program left under a mask");
@@ -195,16 +201,17 @@ fn alone(f: &Func, live: &[bool]) -> Result<(), Refused> {
             ),
             Op::Abreast | Op::Barrier | Op::LoadShared | Op::StoreShared | Op::SharedAtomic(_) => false,
             Op::RayStart { .. } | Op::RayStep { .. } | Op::RayTake { .. } | Op::RayGet { .. } => false,
-            Op::Demote | Op::Leave | Op::PushAt | Op::Root { .. } | Op::LaneBit => false,
+            Op::Demote | Op::Leave | Op::PushAt | Op::Root { .. } => false,
             Op::Image | Op::Twin | Op::Kind | Op::Sampler { .. } | Op::Cell(_) => false,
             Op::Push(word) => u32::from(word) < ROWS,
-            op => !op.lanes(),
+            _ => true,
         };
         if !fits {
-            return Err(Refused(format!("a gathered program that needs its own wave: {:?}", inst.op)));
+            return Err(Refused(format!("a gathered program that needs its own group: {:?}", inst.op)));
         }
+        whole |= inst.op.lanes();
     }
-    Ok(())
+    Ok(whole || super::family::sloped(f))
 }
 
 fn plain_bits(f: &mut Func) -> usize {
@@ -225,13 +232,14 @@ fn plain_bits(f: &mut Func) -> usize {
     swaps.len()
 }
 
-fn ready(mut f: Func) -> Result<Func, Refused> {
+fn ready(mut f: Func) -> Result<(Func, bool), Refused> {
     if f.paired || f.size.is_some() || f.shared.is_some() || f.joined != 0 {
         return refuse("a gathered program with a group of its own");
     }
     flow::guard_regions(&mut f);
     f = pass::clean(f);
-    if plain_bits(&mut f) != 0 {
+    let whole = needs_wave(&f, &needed(&f, &Graph::of(&f).order))?;
+    if !whole && plain_bits(&mut f) != 0 {
         f = pass::clean(f);
     }
     one_stop(&mut f);
@@ -250,8 +258,7 @@ fn ready(mut f: Func) -> Result<Func, Refused> {
     if g.order.iter().any(|&b| f.blocks[b as usize].end == End::Open) {
         return refuse("a gathered program that ends nowhere");
     }
-    alone(&f, &needed(&f, &g.order))?;
-    Ok(f)
+    Ok((f, whole))
 }
 
 struct Side {
@@ -411,6 +418,13 @@ impl<'s> Twins<'s> {
         twins
     }
 
+    fn apart(a: &'s Side, b: &'s Side) -> Self {
+        let mut twins =
+            Self { a, b, close: false, to_b: vec![NONE; a.f.blocks.len()], to_a: vec![NONE; b.f.blocks.len()], turned: HashSet::default() };
+        (twins.to_b[0], twins.to_a[0]) = (0, 0);
+        twins
+    }
+
     fn walk(&mut self, xs: &[Item], ys: &[Item], sa: &mut Vec<At>, sb: &mut Vec<At>, forced: bool) {
         let skip = usize::from(forced && !xs.is_empty() && !ys.is_empty());
         let mut pairs: Vec<(usize, usize)> = (0..skip).map(|k| (k, k)).collect();
@@ -498,6 +512,33 @@ impl<'s> Twins<'s> {
             sa.push(join);
             self.walk(&items, ys, sa, sb, false);
             sa.pop();
+            return;
+        }
+        if self.close {
+            return;
+        }
+        let total: usize = xs.iter().map(|x| x.near.len() + x.form.len()).sum();
+        let mut best: Option<(usize, At, Vec<Item>)> = None;
+        for y in ys.iter().filter(|y| y.round.is_none() && !y.odd) {
+            let End::If(c, yes, no) = self.b.f.blocks[y.at as usize].end else { continue };
+            if !chosen(&self.b.f, c) {
+                continue;
+            }
+            let join = self.b.next[y.at as usize];
+            sb.push(join);
+            for arm in [yes, no] {
+                let items = self.b.items(&self.b.chain(arm, sb), self.b.inner[y.at as usize], sb);
+                let score = likeness(xs, &items);
+                if score * 2 >= total && score != 0 && best.as_ref().is_none_or(|held| held.0 < score) {
+                    best = Some((score, join, items));
+                }
+            }
+            sb.pop();
+        }
+        if let Some((_, join, items)) = best {
+            sb.push(join);
+            self.walk(xs, &items, sa, sb, false);
+            sb.pop();
         }
     }
 
@@ -567,6 +608,74 @@ enum Fill {
     Two(V, V, V, At),
 }
 
+struct Looks {
+    names: Vec<u64>,
+    rounds: Vec<Vec<u64>>,
+    uses: Vec<Vec<(V, usize)>>,
+}
+
+impl Looks {
+    fn of(weave: &Weave<'_>, twins: &Twins<'_>, way: Way) -> Self {
+        let side = weave.side(way);
+        let name = |k: usize| {
+            let (v, inst) = (V(k as u32), &side.f.insts[k]);
+            match (inst.op, way) {
+                (Op::Phi, Way::A) => digest(&(inst.ty, inst.home)),
+                (Op::Phi, _) => digest(&(inst.ty, twins.to_a[inst.home as usize])),
+                (_, Way::A) if weave.wed.contains_key(&v) => digest(&("wed", v)),
+                (_, Way::B) if weave.mates.contains_key(&v) => digest(&("wed", weave.mates[&v])),
+                _ => digest(&(kind(inst.op), inst.ty)),
+            }
+        };
+        let count = side.f.insts.len();
+        let names: Vec<u64> = (0..count).map(name).collect();
+        let mut uses: Vec<Vec<(V, usize)>> = vec![Vec::new(); count];
+        for k in (0..count).filter(|&k| side.live[k]) {
+            let inst = &side.f.insts[k];
+            for (n, a) in inst.args.iter().enumerate() {
+                let at = if inst.op.commutes() || inst.op == Op::Phi { 0 } else { n };
+                uses[a.0 as usize].push((V(k as u32), at));
+            }
+        }
+        let mut rounds = vec![names.clone()];
+        for _ in 0..LOOKS {
+            let last = &rounds[rounds.len() - 1];
+            let next = (0..count)
+                .map(|k| {
+                    let inst = &side.f.insts[k];
+                    let anchored = inst.home != NOWHERE && inst.op != Op::Phi;
+                    if !side.live[k] || anchored || inst.args.is_empty() {
+                        return names[k];
+                    }
+                    let mut of: Vec<u64> = inst.args.iter().map(|a| last[a.0 as usize]).collect();
+                    if inst.op.commutes() || inst.op == Op::Phi {
+                        of.sort_unstable();
+                    }
+                    digest(&(names[k], of))
+                })
+                .collect();
+            rounds.push(next);
+        }
+        Self { names, rounds, uses }
+    }
+
+    fn phi(&self, side: &Side, v: V) -> Vec<u64> {
+        let mut out = Vec::new();
+        for (n, round) in self.rounds.iter().enumerate() {
+            out.push(digest(&(0, n, round[v.0 as usize])));
+            out.extend(side.f.args(v).iter().map(|a| digest(&(1, n, round[a.0 as usize]))));
+        }
+        for &(user, at) in &self.uses[v.0 as usize] {
+            let own = self.names[user.0 as usize];
+            out.push(digest(&(2, at, own)));
+            out.push(digest(&(3, at, self.rounds[2][user.0 as usize])));
+            out.extend(self.uses[user.0 as usize].iter().map(|&(next, to)| digest(&(4, at, own, to, self.names[next.0 as usize]))));
+        }
+        out.sort_unstable();
+        out
+    }
+}
+
 struct Weave<'s> {
     a: &'s Side,
     b: &'s Side,
@@ -574,11 +683,12 @@ struct Weave<'s> {
     m: Func,
     pick: V,
     close: bool,
-    count: usize,
+    counts: [usize; 2],
     sites: Vec<Site>,
     heads: [Vec<At>; 2],
     conds: HashMap<At, Cond>,
     wed: HashMap<V, V>,
+    mates: HashMap<V, V>,
     spot: [HashMap<V, At>; 2],
     held: [HashMap<V, V>; 2],
     g: Graph,
@@ -592,18 +702,17 @@ struct Weave<'s> {
     singles: HashMap<(Way, V, At), V>,
     doubles: HashMap<(V, V, At), V>,
     pending: Vec<Fill>,
-    old: &'s [Vec<u32>],
-    columns: Vec<Vec<u32>>,
-    open: HashSet<usize>,
+    old: [&'s [Vec<u32>]; 2],
+    columns: Vec<[Option<Vec<u32>>; 2]>,
 }
 
 impl<'s> Weave<'s> {
-    fn new(a: &'s Side, b: &'s Side, old: &'s [Vec<u32>], count: usize, code: &'s [u8], close: bool) -> Self {
+    fn new(a: &'s Side, b: &'s Side, old: [&'s [Vec<u32>]; 2], counts: [usize; 2], code: &'s [u8], close: bool) -> Self {
         let mut m = Func::default();
         m.by_slot = a.f.by_slot;
         let which = m.u(Op::Push(WHICH), &[]);
-        let own = m.word(count as u32);
-        let pick = m.b(Op::UCmp(Cmp::Eq), &[which, own]);
+        let own = m.word(counts[0] as u32);
+        let pick = m.b(Op::UCmp(if close { Cmp::Eq } else { Cmp::Ge }), &[which, own]);
         Self {
             a,
             b,
@@ -611,11 +720,12 @@ impl<'s> Weave<'s> {
             m,
             pick,
             close,
-            count,
+            counts,
             sites: Vec::new(),
             heads: [vec![NONE; a.f.blocks.len()], vec![NONE; b.f.blocks.len()]],
             conds: HashMap::default(),
             wed: HashMap::default(),
+            mates: HashMap::default(),
             spot: Default::default(),
             held: Default::default(),
             g: Graph::default(),
@@ -631,7 +741,6 @@ impl<'s> Weave<'s> {
             pending: Vec::new(),
             old,
             columns: Vec::new(),
-            open: HashSet::default(),
         }
     }
 
@@ -655,10 +764,54 @@ impl<'s> Weave<'s> {
             Step::Both(v, w) => {
                 self.spot[0].insert(v, at);
                 self.spot[1].insert(w, at);
-                self.wed.insert(v, w);
+                self.marry(v, w);
             }
         }
         self.sites[at as usize].steps.push(step);
+    }
+
+    fn marry(&mut self, x: V, y: V) {
+        self.wed.insert(x, y);
+        self.mates.insert(y, x);
+    }
+
+    fn couple(&self, way: Way, v: V) -> Option<(V, V)> {
+        match way {
+            _ if self.close => None,
+            Way::B => self.mates.get(&v).map(|&x| (x, v)),
+            _ => self.wed.get(&v).map(|&y| (v, y)),
+        }
+    }
+
+    fn marry_phis(&mut self, twins: &Twins<'s>) {
+        let looks = [Way::A, Way::B].map(|way| Looks::of(self, twins, way));
+        for &x in &self.a.g.order {
+            let y = twins.to_b[x as usize];
+            if y == NONE {
+                continue;
+            }
+            let phis = |side: &Side, looks: &Looks, b: At| -> Vec<(V, Vec<u64>)> {
+                let live = side.f.blocks[b as usize].phis.iter().filter(|v| side.live[v.0 as usize]);
+                live.map(|&v| (v, looks.phi(side, v))).collect()
+            };
+            let (xs, ys) = (phis(self.a, &looks[0], x), phis(self.b, &looks[1], y));
+            let mut pairs: Vec<(usize, usize, usize)> = Vec::new();
+            for (i, (v, p)) in xs.iter().enumerate() {
+                for (j, (w, q)) in ys.iter().enumerate() {
+                    if self.a.f.ty(*v) == self.b.f.ty(*w) {
+                        pairs.push((overlap(p, q), i, j));
+                    }
+                }
+            }
+            pairs.sort_unstable_by_key(|&(score, i, j)| (std::cmp::Reverse(score), i, j));
+            let (mut left, mut right) = (vec![true; xs.len()], vec![true; ys.len()]);
+            for (_, i, j) in pairs {
+                if left[i] && right[j] {
+                    (left[i], right[j]) = (false, false);
+                    self.marry(xs[i].0, ys[j].0);
+                }
+            }
+        }
     }
 
     fn lay(&mut self, twins: &Twins<'s>) {
@@ -932,7 +1085,15 @@ impl<'s> Weave<'s> {
     fn reach(&mut self, way: Way, v: V, at: At) -> V {
         let side = self.side(way);
         let d = self.home(way, v);
-        match self.nearest(d, at) {
+        let near = self.nearest(d, at);
+        if let Some((x, y)) = self.couple(way, v) {
+            return match near {
+                Some(z) if z == d && side.f.op(v) != Op::Phi => self.held[way as usize][&v],
+                Some(z) => self.double(x, y, z),
+                None => self.m.undef(side.f.ty(v)),
+            };
+        }
+        match near {
             Some(z) if z == d => {
                 if side.f.op(v) == Op::Phi { self.single(way, v, d) } else { self.held[way as usize][&v] }
             }
@@ -984,11 +1145,12 @@ impl<'s> Weave<'s> {
             let inst = &side.f.insts[top.0 as usize];
             let to = if inst.home != NOWHERE {
                 self.reach(way, top, at)
-            } else if way == Way::A
-                && !self.close
+            } else if !self.close
                 && let Some(c) = column_in(&side.f, top)
             {
-                self.column(self.old[c].clone(), None, inst.ty)
+                let mut held = [None, None];
+                held[way as usize] = Some(self.old[way as usize][c].clone());
+                self.column(held, inst.ty)
             } else {
                 let before = stack.len();
                 stack.extend(inst.args.iter().copied().filter(|&a| self.known(way, a, at).is_none()));
@@ -1004,29 +1166,21 @@ impl<'s> Weave<'s> {
         self.known(way, v, at).unwrap()
     }
 
-    fn column(&mut self, held: Vec<u32>, more: Option<u32>, ty: Ty) -> V {
+    fn column(&mut self, held: [Option<Vec<u32>>; 2], ty: Ty) -> V {
         if self.close {
-            let first = self.m.pure(Op::Const(held[0]), ty, &[]);
-            let Some(bits) = more else { return first };
-            let second = self.m.pure(Op::Const(bits), ty, &[]);
-            return self.m.select(self.pick, second, first);
+            let [first, second] = held.map(|all| all.map(|all| self.m.pure(Op::Const(all[0]), ty, &[])));
+            return match (first, second) {
+                (Some(first), Some(second)) => self.m.select(self.pick, second, first),
+                (first, second) => first.or(second).unwrap(),
+            };
         }
-        let n = self.count;
-        let fits = |k: usize, c: &Vec<u32>, open: &HashSet<usize>| {
-            c[..n] == held[..] && more.is_none_or(|m| c[n] == m || open.contains(&k))
-        };
-        let found = self.columns.iter().enumerate().position(|(k, c)| fits(k, c, &self.open));
-        let at = found.unwrap_or_else(|| {
-            let mut all = held;
-            all.push(more.unwrap_or(0));
-            self.columns.push(all);
-            self.open.insert(self.columns.len() - 1);
+        let fits = |all: &[Option<Vec<u32>>; 2]| all.iter().zip(&held).all(|(a, b)| a.is_none() || b.is_none() || a == b);
+        let at = self.columns.iter().position(fits).unwrap_or_else(|| {
+            self.columns.push([None, None]);
             self.columns.len() - 1
         });
-        if let Some(bits) = more
-            && self.open.remove(&at)
-        {
-            self.columns[at][n] = bits;
+        for (all, own) in self.columns[at].iter_mut().zip(held) {
+            *all = all.take().or(own);
         }
         let of = [CONSTANTS as u8, CONSTANTS as u8 + 1, COLUMN].map(|k| self.m.u(Op::Push(k), &[]));
         let row = Op::Title { dwords: 4, offset: (at / 4 * 16) as i32, wide: true };
@@ -1041,14 +1195,15 @@ impl<'s> Weave<'s> {
         }
     }
 
-    fn values(&self, x: V) -> Option<Vec<u32>> {
-        if !matches!(self.a.f.ty(x), Ty::U32 | Ty::F32 | Ty::Half) {
+    fn values(&self, way: Way, v: V) -> Option<Vec<u32>> {
+        let f = &self.side(way).f;
+        if !matches!(f.ty(v), Ty::U32 | Ty::F32 | Ty::Half) {
             return None;
         }
-        match self.a.f.constant(x) {
-            Some(bits) => Some(vec![bits; self.count]),
+        match f.constant(v) {
+            Some(bits) => Some(vec![bits; self.counts[way as usize]]),
             None if self.close => None,
-            None => column_in(&self.a.f, x).map(|c| self.old[c].clone()),
+            None => column_in(f, v).map(|c| self.old[way as usize][c].clone()),
         }
     }
 
@@ -1063,6 +1218,10 @@ impl<'s> Weave<'s> {
         n == m && words(a).is_some() && words(a) == words(b)
     }
 
+    fn single_both(&self, x: V, y: V) -> bool {
+        self.couple(Way::A, x).is_none() && self.couple(Way::B, y).is_none()
+    }
+
     fn same(&self, x: V, y: V) -> bool {
         let (p, q) = (&self.a.f.insts[x.0 as usize], &self.b.f.insts[y.0 as usize]);
         if p.op == Op::Undef || q.op == Op::Undef {
@@ -1072,7 +1231,7 @@ impl<'s> Weave<'s> {
             return false;
         }
         match (p.home == NOWHERE, q.home == NOWHERE) {
-            (false, false) if p.op == Op::Phi && q.op == Op::Phi => self.home(Way::A, x) == self.home(Way::B, y),
+            (false, false) if p.op == Op::Phi && q.op == Op::Phi && self.single_both(x, y) => self.home(Way::A, x) == self.home(Way::B, y),
             (false, false) => self.wed.get(&x) == Some(&y),
             (true, true) => {
                 p.args.is_empty() && q.args.is_empty() && self.translated(Way::A, p.op) == self.translated(Way::B, q.op)
@@ -1090,7 +1249,7 @@ impl<'s> Weave<'s> {
             || p.ty != q.ty
             || p.args.is_empty()
             || p.args.len() != q.args.len()
-            || !self.close && column_in(&a.f, x).is_some()
+            || !self.close && (column_in(&a.f, x).is_some() || column_in(&b.f, y).is_some())
         {
             return None;
         }
@@ -1179,7 +1338,7 @@ impl<'s> Weave<'s> {
     }
 
     fn reach_two(&mut self, x: V, y: V, d: At, at: At) -> V {
-        let wed = self.wed.get(&x) == Some(&y);
+        let wed = self.wed.get(&x) == Some(&y) && self.a.f.op(x) != Op::Phi;
         match self.nearest(d, at) {
             Some(z) if z == d && wed => self.held[0][&x],
             Some(z) => self.double(x, y, z),
@@ -1207,15 +1366,16 @@ impl<'s> Weave<'s> {
             return self.one(Way::A, x, at);
         }
         if self.wed.get(&x) == Some(&y) {
-            return self.reach_two(x, y, self.spot[0][&x], at);
+            return self.reach_two(x, y, self.home(Way::A, x), at);
         }
         if p.ty == q.ty
-            && let (Some(held), Some(bits)) = (self.values(x), b.f.constant(y))
+            && let (Some(held), Some(more)) = (self.values(Way::A, x), self.values(Way::B, y))
         {
-            if held.iter().all(|&h| h == bits) {
+            let bits = held[0];
+            if held.iter().chain(&more).all(|&h| h == bits) {
                 return self.m.pure(Op::Const(bits), p.ty, &[]);
             }
-            return self.column(held, Some(bits), p.ty);
+            return self.column([Some(held), Some(more)], p.ty);
         }
         if p.home == NOWHERE && q.home == NOWHERE && self.same(x, y) {
             return self.one(Way::A, x, at);
@@ -1229,7 +1389,7 @@ impl<'s> Weave<'s> {
             (None, Some(k)) if self.free(Way::A, x, k) => Some(k),
             _ => None,
         };
-        if let Some(h) = joint.filter(|&h| self.sites[h as usize].way == Way::Both) {
+        if let Some(h) = joint.filter(|&h| self.sites[h as usize].way == Way::Both && self.single_both(x, y)) {
             return self.reach_two(x, y, h, at);
         }
         match self.facing(x, y, DEPTH) {
@@ -1249,19 +1409,24 @@ impl<'s> Weave<'s> {
     }
 
     fn level(&mut self, p: Op, q: Op, mut args: Args) -> (Op, Args) {
-        let (first, second) = match (p, q) {
-            (Op::Title { offset: s, .. }, Op::Title { offset: t, .. }) if s != t => (s as u32, t as u32),
-            (Op::Block { offset: s, .. }, Op::Block { offset: t, .. }) if s != t => (s, t),
+        let (op, first, second) = match (p, q) {
+            (Op::Title { dwords, offset: s, wide }, Op::Title { offset: t, .. }) if s != t => {
+                let level = (s ^ t) & 15 == 0;
+                let low = if level { s & 15 } else { 0 };
+                (Op::Title { dwords, offset: low, wide: wide && level }, (s - low) as u32, (t - low) as u32)
+            }
+            (Op::Block { offset: s, .. }, Op::Block { offset: t, .. }) if s != t => (kind(p), s, t),
             _ => return (self.translated(Way::A, p), args),
         };
-        let by = self.column(vec![first; self.count], Some(second), Ty::U32);
+        let [held, more] = [(first, 0), (second, 1)].map(|(at, k)| Some(vec![at; self.counts[k]]));
+        let by = self.column([held, more], Ty::U32);
         let more = match args.get(2).copied() {
             Some(more) => self.m.u(Op::IAdd, &[more, by]),
             None => by,
         };
         args.truncate(2);
         args.push(more);
-        (kind(p), args)
+        (op, args)
     }
 
     fn emit(&mut self) {
@@ -1368,7 +1533,7 @@ pub(super) fn stitch(a: Func, b: Func, count: usize) -> Result<Func, Refused> {
     deep(move || {
         let numbers: Vec<u8> = (0..=u8::MAX).collect();
         let (a, b) = (Side::of(a, numbers.clone(), 0), Side::of(b, numbers, 0));
-        weave(&a, &b, &[], count, &[], true).map(|made| made.0)
+        weave(&a, &b, [&[], &[]], [count, 1], &[], true, false).map(|made| made.0)
     })
 }
 
@@ -1385,14 +1550,18 @@ pub(super) fn parted(mut f: Func) -> Func {
 fn weave(
     a: &Side,
     b: &Side,
-    old: &[Vec<u32>],
-    count: usize,
+    old: [&[Vec<u32>]; 2],
+    counts: [usize; 2],
     code: &[u8],
     close: bool,
+    alone: bool,
 ) -> Result<(Func, Vec<Vec<u32>>), Refused> {
-    let twins = Twins::of(a, b, close);
-    let mut w = Weave::new(a, b, old, count, code, close);
+    let twins = if alone { Twins::apart(a, b) } else { Twins::of(a, b, close) };
+    let mut w = Weave::new(a, b, old, counts, code, close);
     w.lay(&twins);
+    if !close {
+        w.marry_phis(&twins);
+    }
     w.survey();
     if !w.g.reducible(&w.m) {
         return refuse("two programs whose loops cross");
@@ -1403,7 +1572,43 @@ fn weave(
         return refuse("more constants than a variant has room for");
     }
     super::family::sound::check(&w.m)?;
-    Ok((pass::clean(w.m), w.columns))
+    let columns = w.columns.into_iter().map(|held| {
+        let sides = held.into_iter().zip(counts);
+        sides.flat_map(|(own, count)| own.unwrap_or_else(|| vec![0; count])).collect()
+    });
+    let columns = columns.collect();
+    Ok((pass::clean(w.m), columns))
+}
+
+fn seat_together(f: &mut Func) -> usize {
+    let g = Graph::of(f);
+    let live = needed(f, &g.order);
+    let mut swaps: HashMap<V, V> = HashMap::default();
+    for &b in &g.order {
+        let mut kept: Vec<(V, Args)> = Vec::new();
+        for p in f.blocks[b as usize].phis.clone() {
+            if !live[p.0 as usize] {
+                continue;
+            }
+            let own = f.insts[p.0 as usize].args.clone();
+            let fits = |all: &Args| all.iter().zip(&own).all(|(&a, &b)| a == b || f.undefined(a) || f.undefined(b));
+            let Some((seat, all)) = kept.iter_mut().find(|(q, all)| f.ty(*q) == f.ty(p) && fits(all)) else {
+                kept.push((p, own));
+                continue;
+            };
+            for (a, &b) in all.iter_mut().zip(&own) {
+                if f.undefined(*a) {
+                    *a = b;
+                }
+            }
+            swaps.insert(p, *seat);
+        }
+        for (p, all) in kept {
+            f.insts[p.0 as usize].args = all;
+        }
+    }
+    swap_uses(f, &swaps, |_| true, &HashSet::default());
+    swaps.len()
 }
 
 fn weight(op: Op) -> u32 {
@@ -1564,7 +1769,7 @@ fn part_choices(f: &mut Func) -> usize {
     count
 }
 
-fn seat(f: &mut Func, opts: &ShaderOptions, width: u32) {
+fn seat(f: &mut Func, opts: &ShaderOptions, width: u32, whole: bool) {
     let base = opts.user_sgpr_base;
     let user = base..base + u32::from(opts.user_sgpr_count);
     let body = split(f, 0, 0);
@@ -1574,8 +1779,8 @@ fn seat(f: &mut Func, opts: &ShaderOptions, width: u32) {
     let (most, last) = (f.word(WIDEST_GRID), f.word(31));
     let line = f.u(Op::IMul, &[gy, most]);
     let group = f.u(Op::IAdd, &[line, gx]);
-    let entry = f.u(Op::Shl, &[group, five]);
-    let entry = f.u(Op::IAdd, &[entry, lane]);
+    let lead = f.u(Op::Shl, &[group, five]);
+    let entry = if whole { lead } else { f.u(Op::IAdd, &[lead, lane]) };
     let load = |f: &mut Func, table: u32, more: Option<V>, first: u32, dwords: u8| {
         let mut args = Args::from_slice(&[f.u(Op::Push(table as u8), &[]), f.u(Op::Push(table as u8 + 1), &[])]);
         args.extend(more);
@@ -1625,15 +1830,16 @@ fn seat(f: &mut Func, opts: &ShaderOptions, width: u32) {
             Op::Push(k) if user.contains(&u32::from(k)) => word(f, u32::from(k)),
             Op::Input(Input::GroupId(0)) => f.u(Op::Shr, &[index, five]),
             Op::Input(Input::GroupId(1)) => line,
-            Op::Input(Input::LocalId(0) | Input::LaneInWave | Input::Index | Input::Thread) => own,
-            Op::Input(Input::LocalId(_) | Input::WaveInGroup) => none,
+            Op::Input(Input::LocalId(0) | Input::LaneInWave | Input::Index | Input::Thread) if !whole => own,
+            Op::Input(Input::LocalId(1 | 2) | Input::WaveInGroup) => none,
             _ => continue,
         };
         swaps.insert(v, to);
     }
     let front = [0, out, search, turn];
     swap_uses(f, &swaps, |b| !front.contains(&b), &HashSet::default());
-    f.mixed = true;
+    f.mixed = !whole;
+    f.parted = true;
 }
 
 fn fits(lead: &ShaderOptions, own: &ShaderOptions) -> bool {
@@ -1643,102 +1849,214 @@ fn fits(lead: &ShaderOptions, own: &ShaderOptions) -> bool {
         && own.lds_bytes == 0
         && own.scratch_bytes == 0
         && !own.dispatch_threads
-        && !own.dispatch_grid
+        && !own.dispatch_rows
         && own.material_word.is_none()
         && own.user_sgpr_base + u32::from(own.user_sgpr_count) <= ROWS
         && (own.user_sgpr_base, own.user_sgpr_count, own.compute_rsrc2, own.float_mode)
             == (lead.user_sgpr_base, lead.user_sgpr_count, lead.compute_rsrc2, lead.float_mode)
 }
 
-fn raised(member: &Member<'_>) -> Result<Raised, Refused> {
+fn raised(member: &Member<'_>) -> Result<(Raised, bool), Refused> {
     let made = caught(|| raise(member.code, member.options, true))?;
-    if made.quads.is_some() {
-        return refuse("a gathered program that takes slopes");
-    }
     let Raised { f, literals, quads, shapes, strides } = made;
-    Ok(Raised { f: caught(|| ready(f))?, literals, quads, shapes, strides })
+    let (f, whole) = caught(|| ready(f))?;
+    Ok((Raised { f, literals, quads, shapes, strides }, whole))
 }
 
 fn live(f: &Func) -> usize {
     pass::size(f).0
 }
 
-fn gathered(members: &[Member<'_>]) -> Result<Gathered, Refused> {
+struct Branch {
+    f: Func,
+    quads: Option<(u32, u32)>,
+    columns: Vec<Vec<u32>>,
+    members: Vec<usize>,
+    size: usize,
+}
+
+struct Shared {
+    literals: Literals,
+    code: Vec<u8>,
+}
+
+impl Shared {
+    fn take(&mut self, own: &mut Raised, code: &[u8]) -> bool {
+        let mut all = self.literals.clone();
+        let mut spare = Func::default();
+        let mut numbers: Vec<u8> = Vec::new();
+        for &key in &own.literals {
+            let Ok(at) = interned(&mut spare, &mut all, key) else { return false };
+            match spare.op(at) {
+                Op::Literal(k) if usize::from(k) < MOST_LITERALS && all.len() < MOST_LITERALS => numbers.push(k),
+                _ => return false,
+            }
+        }
+        let first = (self.code.len() / 4) as u32;
+        for inst in &mut own.f.insts {
+            match &mut inst.op {
+                Op::Literal(k) => *k = numbers[usize::from(*k)],
+                Op::Table { at, .. } => *at += first,
+                _ => {}
+            }
+        }
+        self.literals = all;
+        self.code.extend_from_slice(code);
+        self.code.resize(self.code.len().next_multiple_of(4), 0);
+        true
+    }
+}
+
+fn after_first(f: &mut Func, count: u32) {
+    for k in 0..f.insts.len() {
+        let inst = &f.insts[k];
+        let Some(n) = inst.args.iter().position(|&a| f.op(a) == Op::Push(WHICH)) else { continue };
+        let (op, which) = (inst.op, inst.args[n]);
+        let other = inst.args.get(1 - n.min(1)).copied();
+        match (op, other.and_then(|other| f.constant(other))) {
+            (Op::UCmp(_), Some(bits)) => {
+                let bits = f.word(bits + count);
+                f.insts[k].args[1 - n] = bits;
+            }
+            _ => {
+                let less = f.word(count.wrapping_neg());
+                let own = f.u(Op::IAdd, &[which, less]);
+                f.insts[k].args[n] = own;
+            }
+        }
+    }
+}
+
+fn joined(a: &Branch, b: &Branch, shared: &Shared, alone: bool) -> Result<Option<Branch>, Refused> {
+    let counts = [a.members.len(), b.members.len()];
+    let numbers: Vec<u8> = (0..shared.literals.len() as u8).collect();
+    let mut second = b.f.clone();
+    after_first(&mut second, counts[0] as u32);
+    let (x, y) = (Side::of(a.f.clone(), numbers.clone(), 0), Side::of(second, numbers, 0));
+    let (f, columns) = weave(&x, &y, [&a.columns, &b.columns], counts, &shared.code, false, alone)?;
+    let size = live(&f);
+    let (small, large) = (a.size.min(b.size), a.size.max(b.size));
+    if size > MOST_LIVE || !alone && size.saturating_sub(large) * GROWTH > small {
+        return Ok(None);
+    }
+    let members = a.members.iter().chain(&b.members).copied().collect();
+    Ok(Some(Branch { f, quads: a.quads.or(b.quads), columns, members, size }))
+}
+
+fn grown(leaves: Vec<Branch>, count: usize, old: usize, shared: &Shared) -> Option<Branch> {
+    let looks: Vec<(usize, Vec<u64>)> = leaves
+        .iter()
+        .map(|leaf| {
+            let g = Graph::of(&leaf.f);
+            let on = needed(&leaf.f, &g.order);
+            let all = marks(&leaf.f, &on, DEEP, kind);
+            let mut all: Vec<u64> = all.into_iter().zip(on).filter(|(_, on)| *on).map(|(mark, _)| mark).collect();
+            all.sort_unstable();
+            (leaf.members[0], all)
+        })
+        .collect();
+    let mut near = vec![0u64; count * count];
+    for (i, (a, x)) in looks.iter().enumerate() {
+        for (b, y) in &looks[..i] {
+            let part = (overlap(x, y) * 1024 / x.len().max(y.len()).max(1)) as u64;
+            near[a * count + b] = part;
+            near[b * count + a] = part;
+        }
+    }
+    let like = |a: &Branch, b: &Branch| {
+        let row = |x: usize| b.members.iter().map(|&y| near[x * count + y]).sum::<u64>();
+        a.members.iter().map(|&x| row(x)).sum::<u64>() / (a.members.len() * b.members.len()) as u64
+    };
+    let mut trees = leaves;
+    let mut apart: HashSet<(usize, usize)> = HashSet::default();
+    loop {
+        let mut best: Option<(u64, usize, usize)> = None;
+        for j in 0..trees.len() {
+            for i in 0..j {
+                let (a, b) = (&trees[i], &trees[j]);
+                if a.members.len() + b.members.len() > MOST_VARIANTS || apart.contains(&(a.members[0], b.members[0])) {
+                    continue;
+                }
+                let score = like(a, b);
+                if score >= ALIKE && best.is_none_or(|(held, ..)| held < score) {
+                    best = Some((score, i, j));
+                }
+            }
+        }
+        let Some((_, i, j)) = best else { break };
+        match caught(|| joined(&trees[i], &trees[j], shared, false)) {
+            Ok(Some(tree)) => {
+                trees.swap_remove(j);
+                trees[i] = tree;
+            }
+            _ => {
+                apart.insert((trees[i].members[0], trees[j].members[0]));
+            }
+        }
+    }
+    trees.sort_by_key(|tree| (tree.members.iter().all(|&k| k >= old.max(1)), tree.size / tree.members.len(), tree.members[0]));
+    trees.into_iter().reduce(|all, tree| {
+        let room = all.members.len() + tree.members.len() <= MOST_VARIANTS && all.size + tree.size <= MOST_LIVE;
+        match caught(|| if room { joined(&all, &tree, shared, true) } else { Ok(None) }) {
+            Ok(Some(more)) => more,
+            _ => all,
+        }
+    })
+}
+
+fn gathered(members: &[Member<'_>], old: usize) -> Result<Gathered, Refused> {
     let Some(first) = members.first() else { return refuse("a family of nobody") };
-    let mut literals = Literals::new();
-    let mut code: Vec<u8> = Vec::new();
-    let mut columns: Vec<Vec<u32>> = Vec::new();
-    let mut woven: Option<Raised> = None;
-    let mut taken = Vec::new();
+    let mut shared = Shared { literals: Literals::new(), code: Vec::new() };
+    let mut leaves: Vec<Branch> = Vec::new();
+    let mut frame = None;
+    let mut whole = None;
+    let mut held = 0;
     for (k, member) in members.iter().enumerate() {
-        if taken.len() == MOST_VARIANTS {
+        if held > MOST_LIVE + MOST_LIVE / 2 {
             break;
         }
         if !fits(first.options, member.options) {
             continue;
         }
-        let own = match raised(member) {
+        let (mut own, wave) = match raised(member) {
             Ok(own) => own,
             Err(why) if members.len() == 1 => return Err(why),
             Err(_) => continue,
         };
-        let mut all = literals.clone();
-        let mut spare = Func::default();
-        let numbers: Option<Vec<u8>> = own
-            .literals
-            .iter()
-            .map(|&key| {
-                let at = interned(&mut spare, &mut all, key).ok()?;
-                match spare.op(at) {
-                    Op::Literal(k) if usize::from(k) < MOST_LITERALS && all.len() < MOST_LITERALS => Some(k),
-                    _ => None,
-                }
-            })
-            .collect();
-        let Some(numbers) = numbers else { continue };
-        let mut text = code.clone();
-        text.extend_from_slice(member.code);
-        text.resize(text.len().next_multiple_of(4), 0);
-        match &mut woven {
-            None if numbers.iter().enumerate().any(|(k, &n)| k != usize::from(n)) => continue,
-            None => {
-                columns.clear();
-                woven = Some(own);
-            }
-            Some(held) => {
-                let size = live(&own.f);
-                let a = Side::of(held.f.clone(), (0..literals.len() as u8).collect(), 0);
-                let b = Side::of(own.f, numbers, (code.len() / 4) as u32);
-                let before = live(&a.f);
-                let Ok((f, next)) = caught(|| weave(&a, &b, &columns, taken.len(), &text, false)) else { continue };
-                let after = live(&f);
-                if after > MOST_LIVE || after.saturating_sub(before) * 2 > size {
-                    continue;
-                }
-                held.f = f;
-                columns = next;
-            }
+        if *whole.get_or_insert(wave) != wave || !shared.take(&mut own, member.code) {
+            continue;
         }
-        literals = all;
-        code = text;
-        taken.push(k);
+        let Raised { f, quads, shapes, strides, .. } = own;
+        let size = live(&f);
+        frame.get_or_insert((shapes, strides));
+        held += size;
+        leaves.push(Branch { f, quads, columns: Vec::new(), members: vec![k], size });
     }
-    let Some(mut held) = woven else { return refuse("no program of the family can be gathered") };
-    held.f = parted(held.f);
+    let (Some(tree), Some((shapes, strides))) = (grown(leaves, members.len(), old, &shared), frame) else {
+        return refuse("no program of the family can be gathered");
+    };
+    let Branch { f, quads, columns, members: taken, size } = tree;
+    let full = taken.len() == MOST_VARIANTS || 4 * size > 3 * MOST_LIVE;
+    let mut f = parted(f);
+    while seat_together(&mut f) != 0 {
+        f = pass::clean(f);
+    }
     let width = (columns.len() as u32).next_multiple_of(4).max(4);
     let options = members[taken[0]].options;
-    seat(&mut held.f, options, width);
-    held.f = pass::clean(held.f);
-    super::family::sound::check(&held.f)?;
-    held.literals = literals;
+    let whole = whole == Some(true);
+    seat(&mut f, options, width, whole);
+    f = pass::clean(f);
+    super::family::sound::check(&f)?;
+    let quads = quads.filter(|_| super::family::sloped(&f));
     let mut table = vec![0; taken.len() * width as usize];
     for (c, column) in columns.iter().enumerate() {
         for (v, &bits) in column.iter().enumerate() {
             table[v * width as usize + c] = bits;
         }
     }
-    let shader = lower(held, options, &code, true)?;
-    Ok(Gathered { shader, taken, width, table })
+    let held = Raised { f, literals: shared.literals, quads, shapes, strides };
+    let shader = lower(held, options, &shared.code, true)?;
+    Ok(Gathered { shader, whole, full, taken, width, table })
 }
 
 fn deep<T: Send>(make: impl FnOnce() -> Result<T, Refused> + Send) -> Result<T, Refused> {
@@ -1749,12 +2067,12 @@ fn deep<T: Send>(make: impl FnOnce() -> Result<T, Refused> + Send) -> Result<T, 
     })
 }
 
-pub fn gather(members: &[Member<'_>]) -> Result<(Gathered, Trace), Refused> {
+pub fn gather(members: &[Member<'_>], old: usize) -> Result<(Gathered, Trace), Refused> {
     if members.iter().any(|member| !member.options.target.lane_ir) {
         return refuse("a family outside the lanes");
     }
     deep(|| {
-        let (made, trace) = dependencies::trace(|| gathered(members));
+        let (made, trace) = dependencies::trace(|| gathered(members, old));
         Ok((made?, trace))
     })
 }
@@ -1764,7 +2082,7 @@ pub fn sketch(member: &Member<'_>) -> Result<Vec<u32>, Refused> {
         return refuse("a program that shades alone");
     }
     deep(|| {
-        let own = raised(member)?;
+        let (own, _) = raised(member)?;
         let g = Graph::of(&own.f);
         let live = needed(&own.f, &g.order);
         let near = marks(&own.f, &live, NEAR, kind);

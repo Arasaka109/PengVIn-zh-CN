@@ -68,10 +68,13 @@ pub const CELL_MISSED: u32 = 2;
 /// The card's own number of the image a handle shows, bits 0-19: sampled in an SRV's handle, storage in a UAV's.
 /// Word 6 is that of the view a UAV's atomics go through: its R32 view, or on NVK its R32G32_UINT view for 64-bit ones.
 /// Where there is none it is the driver's null: 0 on NVK, all ones on NVIDIA's.
+/// The bit, by its word and place, of an image that keeps four floats of 32 bits a texel.
+pub const IMG_WIDE: (usize, u32) = (3, 20);
 pub const IMG_NUMBER_WORD: usize = 5;
 pub const IMG_ATOMIC_NUMBER_WORD: usize = 6;
 /// The bits of a word that hold an image's number.
 pub const IMAGE_NUMBER_MASK: u32 = 0xF_FFFF;
+pub const IMAGE_NUMBER_STAMP: u32 = 0xE5A << 20;
 /// Where word 3 of a sampler handle holds the card's own number of the sampler, 12 bits wide.
 pub const SAMP_NUMBER_SHIFT: u32 = 16;
 

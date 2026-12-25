@@ -1112,6 +1112,10 @@ impl<'a> Driver<'a> {
                 self.target = false;
                 died = matches!(end?, End::Lost | End::Froze);
             }
+            if !died {
+                self.time_the_waves()?;
+                died = self.round.launches.last().is_some_and(Launch::died);
+            }
             let first = |driver: &Self| Tour::first(&driver.options.stops[0], driver.options.window_ms);
             let turns = |driver: &Self, id: usize| {
                 let arm = &driver.round.arms[id];

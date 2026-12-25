@@ -487,8 +487,11 @@ impl<'a> LoweringCtx<'a> {
             (index, if bound.non_uniform { APART } else { 0 })
         } else {
             let (words, _) = self.read_desc_words::<8>(rsrc, 8);
-            let mask = self.b.const_u32(IMAGE_NUMBER_MASK);
-            (self.b.emit_res(OP_BITWISE_AND, word, &[words[IMG_ATOMIC_NUMBER_WORD], mask]), NUMBERED)
+            let (flag, none) = (self.b.ty_bool(), self.b.const_u32(0));
+            let [stamp, mask] = [IMAGE_NUMBER_STAMP, IMAGE_NUMBER_MASK].map(|k| self.b.const_u32(k));
+            let number = self.b.emit_res(OP_BITWISE_XOR, word, &[words[IMG_ATOMIC_NUMBER_WORD], stamp]);
+            let image = self.b.emit_res(OP_U_LESS_THAN_EQUAL, flag, &[number, mask]);
+            (self.b.select(word, image, number, none), NUMBERED)
         };
         let at = self.indexed_pack_ivec(&coord_arr[..udim_coord_count(udim)]);
         let old = self.b.temp_var(wide, zero);

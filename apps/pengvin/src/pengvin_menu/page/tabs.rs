@@ -5,7 +5,7 @@ use crate::pengvin_menu::config::draft::{Control, controls::*, ids};
 use crate::pengvin_menu::gameplay_fov::{self, Cam};
 use pengvin_game::resolution::Upscaler;
 use crate::pengvin_menu::{shared, ultrawide};
-use crate::settings::{AntiAliasing, AspectRatio, FogSmoothing, FrameGeneration, NeuralLayers, NeuralModel, RayTracing, SmallObjects, TextureDetail};
+use crate::settings::{AntiAliasing, AspectRatio, FogSmoothing, FrameGeneration, MenuFrameRate, NeuralLayers, NeuralModel, RayTracing, SmallObjects, TextureDetail};
 use crate::tree_lod;
 use pengvin_core::hud::{Corner, Level};
 use pengvin_game::pad_effects::{LightBarColor, LightBarLevel};
@@ -112,6 +112,7 @@ static PLACED: &[Setting] = &[
         .then(Then::Dependents).noted(aspect_note),
     choice(Control { id: ids::SID_OUT_RES, read: config::output_res_preset, write: choose_output, keys: &[shared::OUTPUT] }, (0x5056_0203, c"Output Resolution"), (0x5056_0204, c"Size of the final picture."), Last::Live(config::output_res_last), Label::Each(output_label)).noted(output_note),
     rate(SID_FPS_CAP, (0x5056_0205, c"Frame Rate Limit"), (0x5056_0206, c"Move past 240 to uncap gameplay.")).noted(rate_note),
+    list(SID_MENU_RATE, (0x5056_048c, c"Menu Frame Rate Limit"), (0x5056_048d, c"Uses less power while the pause menu, map or settings are open."), MenuFrameRate::MENU),
     toggle(SID_VSYNC, (0x5056_0207, c"VSync"), (0x5056_0208, c"Stops tearing. Adds some input lag.")).noted(vsync_note),
     choice(SID_FRAME_START, (0x5056_0329, c"Low Latency"), (0x5056_032a, c"GPU Wait can reduce input lag at the cost of frame rate."), Last::Open(config::frame_start_last), Label::Each(config::frame_start_label)),
     slider(SID_GAMMA, (0x5056_0209, c"Gamma"), (0x5056_020a, c"Midtone brightness. 15 is the middle."), crate::settings::Gamma::STEPS),
@@ -172,12 +173,12 @@ static PLACED: &[Setting] = &[
         .mapped(Map::Generations).locked(|| (!config::supports_generation(upscaler())).then_some(H_DIS_FRAME_GEN))
         .then(Then::Dependents).noted(generation_note),
     choice(SID_FG_MODE.showing(draft::multiplier), (0x5056_0321, c"Multiplier"), (0x5056_0322, c"Shown frames per rendered frame. FSR: 2x only."), Last::Live(|| draft::multiplier_top(draft::generation())), Label::List(MULTIPLIERS))
-        .locked(multiplier_lock).noted(generation_note),
+        .locked(multiplier_lock).then(Then::Dependents).noted(generation_note),
     toggle(SID_XEFG_ASYNC, (0x5056_046f, c"XeFG Async Compute"), (0x5056_0470, c"Can raise the frame rate when the graphics card is the limit."))
         .when(|| crate::settings::get().dev.compute_lanes)
         .locked(|| (draft::generation() != FrameGeneration::Xefg as i32).then_some(H_DIS_NEED_XEFG)),
-    toggle(SID_FRAME_CATCH_UP, (0x5056_0477, c"Late-Frame Catch-Up"), (0x5056_0478, c"Shows late generated frames sooner, which can make motion less even."))
-        .locked(|| (draft::generation() == FrameGeneration::Off as i32).then_some(H_DIS_FG_OFF)),
+    toggle(SID_FRAME_CATCH_UP, (0x5056_0477, c"Even Frame Pacing"), (0x5056_0478, c"Spaces generated frames more evenly."))
+        .locked(pacing_lock),
     toggle(SID_REFRESH_SLOTS, (0x5056_046b, c"Refresh-Slot Pacing"), (0x5056_046c, c"Spaces generated frames across display refreshes.")),
     list(SID_RAY_TRACING.showing(ray_tracing_shown), (0x5056_0430, c"Ray Tracing"), (0x5056_0431, c"Minimal turns off most ray-traced effects and can make rooms very dark."), RayTracing::MENU)
         .locked(|| (!pengvin_gpu::host_rt::ray_tracing_loaded()).then_some(H_DIS_RT_NOT_LOADED)).then(Then::Dependents),
@@ -875,6 +876,16 @@ fn multiplier_lock() -> Option<u32> {
     let backend = draft::generation();
     let only_double = backend == FrameGeneration::Fsr as i32;
     (draft::multiplier_top(backend) == 0).then_some(if only_double { H_DIS_FSR3_2X_ONLY } else { H_DIS_FG_OFF })
+}
+
+/// At 2x AMD's presenter shows FSR's frames unless Paced FSR 2x is on, and the switch does not reach it.
+fn pacing_lock() -> Option<u32> {
+    let backend = draft::generation();
+    if backend == FrameGeneration::Off as i32 {
+        return Some(H_DIS_FG_OFF);
+    }
+    let paced = backend != FrameGeneration::Fsr as i32 || pengvin_gpu::vk::dlssg::fsr_paced(draft::multiplier() as u32 + 2);
+    (!paced).then_some(H_DIS_FSR_NOT_PACED)
 }
 
 fn overlay_lock() -> Option<u32> {

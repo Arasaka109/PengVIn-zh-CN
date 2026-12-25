@@ -133,7 +133,7 @@ impl App {
             post(move |app| {
                 app.app().set_driver_asking(false);
                 if let Asked::Failed(why) = asked {
-                    let log = format!("{}\n{why}\n", nouveau::machine());
+                    let log = format!("{}\n{why}\n{}", nouveau::machine(), nouveau::build_log(&why));
                     app.desk.borrow_mut().failed(Report::switch(clock::now() as u64, &log));
                     app.app().set_message(s(said(en("Could not switch the driver: {why}"), &[("why", &said(&why, &[]))])));
                 }

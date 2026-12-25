@@ -167,6 +167,10 @@ impl NvkStuckPass {
     const NEVER_SENT: u32 = 2;
     const UNREAD: u32 = 3;
 
+    pub fn waits(&self) -> bool {
+        self.state != Self::NEVER_SENT
+    }
+
     pub fn told(&self) -> String {
         let Self { pass, awaited, family, awaited_family, ended, jobs, state } = *self;
         match state {

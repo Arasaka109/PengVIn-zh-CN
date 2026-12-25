@@ -35,6 +35,10 @@ pub fn lookup(key: &str) -> Option<Impact> {
             en("Caps gameplay FPS for steadier motion while menus follow the screen refresh."),
             en("A lower cap frees up the GPU but can make controls feel slower."),
         ),
+        "display.menu_frame_rate" => (
+            en("Settings and Help draw the world behind them, so without a limit they can use more power than playing."),
+            en("The cursor and the map move less smoothly at 30 FPS. Gameplay keeps its own limit."),
+        ),
         "display.vsync" => (
             en("Keeps two frames from appearing on screen at once during camera pans."),
             en("Waiting for the next refresh can delay input and limit FPS."),
@@ -80,6 +84,10 @@ pub fn lookup(key: &str) -> Option<Impact> {
         "display.hud_placement" => (
             en("Keeps the HUD near the centre on wide screens or moves it to the edges."),
             en("Moving the HUD has no meaningful rendering cost."),
+        ),
+        "display.cutscenes" => (
+            en("On a wide screen, choose more of the scene at the sides, side bars, or a cropped shot."),
+            en("This choice has no meaningful effect on FPS."),
         ),
         "display.minimap_zoom" => (
             en("Go below the default of 5 to see more streets or above it for a closer view."),
@@ -224,7 +232,7 @@ pub fn lookup(key: &str) -> Option<Impact> {
             en("Can improve FPS when the GPU limits performance."),
         ),
         "display.frame_catch_up" => (
-            en("Shortens the wait of frames that are late and leaves the others alone."),
+            en("Spreads the delay of a late frame over the frames around it."),
             en("Off uses the earlier frame pacing."),
         ),
         "display.fsr_paced" => (

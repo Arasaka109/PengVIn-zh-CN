@@ -3,7 +3,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use super::exec::Program;
-use super::effects::{self, Vgprs};
+use super::effects::{self, Sgprs, Vgprs};
 use super::{Fields, ImageOp, Instruction, NULL, Operand, blocks};
 
 /// The sampler fields that decide how a point sampler rounds its coordinates, from a GFX10 S#.
@@ -535,6 +535,18 @@ pub(super) struct State {
     lanes: Vec<Value>,
 }
 
+fn followed(inst: &Instruction, fields: &Fields, lane_map: &LaneMap, wave64: bool) -> bool {
+    let name = inst.name().unwrap_or("");
+    let lanes = || {
+        let written = effects::vgprs(fields, name).write;
+        written == Vgprs::ALL || written.regs().any(|reg| lane_map.by_vgpr.contains_key(&reg))
+    };
+    matches!(fields, Fields::Sop { .. } | Fields::Smem { .. })
+        || matches!(name, "v_readlane_b32" | "v_writelane_b32")
+        || effects::sgprs(fields, name, wave64).write != Sgprs::NONE
+        || !lane_map.by_vgpr.is_empty() && lanes()
+}
+
 impl State {
     pub(super) fn get(&self, op: &Operand) -> Value {
         match *op {
@@ -920,6 +932,8 @@ pub(super) fn walk(program: &Program, mut visit: impl FnMut(&Instruction, &Field
     };
     let returns = blocks::Terminator::returns(blocks.iter().map(|block| &block.term));
     let lane_map = LaneMap::of(program);
+    let follows: Vec<bool> =
+        program.insts.iter().zip(&program.fields).map(|(inst, fields)| followed(inst, fields, &lane_map, program.wave64)).collect();
     let start = State {
         s: (0..128).map(|r| Value::start(r as u8)).collect(),
         scc: Value::unknown_at(Cause::NotFollowed("SCC at the start"), Site::StartScc),
@@ -928,13 +942,13 @@ pub(super) fn walk(program: &Program, mut visit: impl FnMut(&Instruction, &Field
     let mut flow = blocks::Forward::new(blocks.len(), start, join);
     let mut settled = true;
     let mut remaining = (130 + lane_map.len()) * blocks.len() + 64;
-    while let Some((b, mut state)) = flow.next() {
+    while let Some((b, mut state)) = flow.earliest() {
         if remaining == 0 {
             settled = false;
             break;
         }
         remaining -= 1;
-        for k in blocks[b].range.clone() {
+        for k in blocks[b].range.clone().filter(|&k| follows[k]) {
             state.step(k, &program.insts[k], &program.fields[k], &lane_map, program.wave64);
         }
         for next in blocks[b].term.outgoing(&returns) {
@@ -950,7 +964,7 @@ pub(super) fn walk(program: &Program, mut visit: impl FnMut(&Instruction, &Field
                 Some(s) => Ok(s),
             };
             visit(inst, fields, here);
-            if let Some(s) = &mut state {
+            if let Some(s) = state.as_mut().filter(|_| follows[k]) {
                 s.step(k, inst, fields, &lane_map, program.wave64);
             }
         }

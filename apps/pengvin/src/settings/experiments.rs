@@ -12,7 +12,7 @@ pengvin_core::section! {
         #[help = "Uses more CPU threads to prepare each frame on the retail build."]
         pub recording_threads: RecordingThreads = RecordingThreads(5),
         #[title = "Async compute"]
-        #[help = "With 6 to 8 recording threads, turn this off to run compute and graphics work in sequence."]
+        #[help = "Turn this off to run compute and graphics work in sequence."]
         pub recording_async_compute: bool = true,
         #[help = "Starts lighting earlier with the retail build's five recording threads."]
         pub lighting_first: Switch = Switch::Off,
@@ -139,10 +139,13 @@ impl Decided {
                     && launch.recording_cores >= pengvin_game::recording_threads::WIDEST
             }),
             recording_threads_cap: launch.and_then(|launch| {
-                if !launch.recording_defaulted || !launch.retail_build || asked.recording_threads.0 <= 6 {
+                if !launch.recording_defaulted || !launch.retail_build || asked.recording_threads.0 <= 5 {
                     return None;
                 }
-                let capped = launch.recording_cores.clamp(6, asked.recording_threads.0 as usize) as u8;
+                let capped = match launch.recording_cores {
+                    ..=6 => 5,
+                    cores => cores.min(asked.recording_threads.0 as usize) as u8,
+                };
                 (u32::from(capped) < asked.recording_threads.0).then_some(capped)
             }),
         }
@@ -219,7 +222,7 @@ pub fn slot2_demand(decided: &Decision, local_mib: Option<u64>, integrated: bool
 impl Experiments {
     pub fn conflict(&self) -> Option<&'static str> {
         match self.recording_threads.0 {
-            5 if !self.recording_async_compute => Some("Disabling async compute requires 6 to 8 recording threads."),
+            5 if self.lighting_first == Switch::On && !self.recording_async_compute => Some("Lighting first requires async compute."),
             6..=8 if self.lighting_first == Switch::On => Some("Lighting first requires 5 recording threads."),
             _ => None,
         }

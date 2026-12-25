@@ -3,6 +3,7 @@ use smallvec::SmallVec;
 
 use super::fuse::{self, Launch};
 use super::memory::Uses;
+use super::super::list::joined::Crowded;
 use crate::vk::ffi::pass::{Stale, Units};
 use crate::vk::tape::Cut;
 
@@ -22,7 +23,6 @@ pub(in crate::d3d12x) enum Kind {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(in crate::d3d12x) struct Place {
-    pub given: u64,
     pub list: u32,
     pub call: u32,
 }
@@ -38,6 +38,7 @@ pub(in crate::d3d12x) struct Ask {
 pub(in crate::d3d12x) enum Body {
     Cut(Cut),
     Launch(Box<Launch>),
+    Crowded(Box<Crowded>),
     Ordered(Box<super::order::Step>),
     Hits(Box<super::hits::Step>),
     Nothing,
@@ -47,7 +48,7 @@ impl fuse::Body for Body {
     fn launch(&self) -> Option<&Launch> {
         match self {
             Self::Launch(launch) => Some(launch),
-            Self::Cut(_) | Self::Ordered(_) | Self::Hits(_) | Self::Nothing => None,
+            Self::Cut(_) | Self::Crowded(_) | Self::Ordered(_) | Self::Hits(_) | Self::Nothing => None,
         }
     }
 

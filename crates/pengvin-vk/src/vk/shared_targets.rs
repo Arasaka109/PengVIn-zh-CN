@@ -12,6 +12,17 @@ pengvin_core::switch!(SHARE_STORAGE = "dev.gpu.share_storage", NvidiaAndNvk, Lau
 pengvin_core::switch!(SHARE_ANY_CARD = "dev.gpu.share_any_card", Never, Launch,
     "Shares the transient pool's card memory on any card and at any resolution.");
 
+pengvin_core::switch!(SHARE_COMPRESSED = "dev.gpu.share_compressed", NvidiaAndNvk, Launch,
+    "Compresses the render targets that share the transient pool's card memory, where NVK can.");
+
+const VK_STRUCTURE_TYPE_MEMORY_COMPRESSED_IMAGES_PENGVIN: VkStructureType = 1_000_999_031;
+
+#[repr(C)]
+struct VkMemoryCompressedImagesPENGVIN {
+    s_type: VkStructureType,
+    next: *const std::ffi::c_void,
+}
+
 const PAGE: u64 = 64 << 10;
 const BLOCK: u64 = 128 << 20;
 const SMALL_CARD: u64 = 11 << 30;
@@ -278,9 +289,14 @@ fn fit(ctx: &'static VkContext, state: &mut State, one: Wanted, waits: bool) -> 
 }
 
 fn allocate(ctx: &'static VkContext, bytes: u64, kind: u32) -> Option<VkDeviceMemory> {
+    let compressed = VkMemoryCompressedImagesPENGVIN {
+        s_type: VK_STRUCTURE_TYPE_MEMORY_COMPRESSED_IMAGES_PENGVIN,
+        next: std::ptr::null(),
+    };
+    let compresses = SHARE_COMPRESSED.on() && ctx.host().compresses_alone();
     let info = VkMemoryAllocateInfo {
         sType: VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-        pNext: std::ptr::null(),
+        pNext: if compresses { (&raw const compressed).cast() } else { std::ptr::null() },
         allocationSize: bytes,
         memoryTypeIndex: kind,
     };

@@ -660,7 +660,7 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
         Some(m) => match unsafe { crate::mips::install(base, m, pengvin_gpu::streamed::start, || {
             use crate::pengvin_menu::config;
             (!config::picked_lod_scale()).then(config::lod_scale)
-        }, pengvin_gpu::frame::world_mip_bias, pengvin_gpu::pacing::render_room) } {
+        }, pengvin_gpu::d3d12x::tree_mip_bias, pengvin_gpu::pacing::render_room) } {
             Ok(sites) => println!("streamed       the mips group placed: {sites} sites"),
             Err(crate::mips::NotPlaced::Refused(why)) => {
                 println!("streamed       the mips group is not placed: {why}")
@@ -797,6 +797,7 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
         pengvin_game::fast_turn::apply(base, size);
         pengvin_game::weather::apply(base, size);
         pengvin_game::cull_area::apply(base, size);
+        pengvin_game::ray_instances::install(base, size, pengvin_gpu::host_rt::told_instances);
         let full = crate::settings::get().full_reflections();
         if display.load_ray_tracing || pengvin_gpu::external::raw::offered() {
             pengvin_game::raw_reflections::install(base, size, full, pengvin_gpu::external::raw::begin);
@@ -1022,6 +1023,7 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
     pengvin_gpu::vk::compose::grade::set(display.colour_filter);
     pengvin_gpu::external::water::set(display.water_filter);
     display.fog_smoothing.apply();
+    display.menu_frame_rate.apply();
     if display.colour_filter {
         println!("colour filter  on");
     }

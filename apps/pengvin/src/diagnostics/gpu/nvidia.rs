@@ -2,7 +2,9 @@ use std::path::Path;
 
 use pengvin_core::diagnostics::crash;
 use pengvin_core::diagnostics::gpu::{Attribution, KERNEL_EVENTS, Nvidia, Xid};
+use pengvin_core::gpu::NVIDIA;
 
+use crate::run::driver::Gpu;
 use crate::run::record;
 
 pub(super) const FELL_OFF_BUS: u32 = 79;
@@ -49,11 +51,33 @@ fn driver_line(line: &str) -> Option<&str> {
     Some(said.trim()).filter(|said| !said.is_empty())
 }
 
-pub(super) fn refused(log: &Path) -> Option<String> {
-    let log = std::fs::read(log).ok()?;
+pub(super) fn nvk_said(log: &Path) -> Vec<String> {
+    let Ok(log) = std::fs::read(log) else {
+        return Vec::new();
+    };
     let log = String::from_utf8_lossy(&log);
-    let line = log.lines().rev().find_map(|line| line.split_once("NVK: the kernel refused submitted work: "))?;
-    Some(format!("The kernel refused the last work sent to the card: {}", crash::reason(line.1.trim())))
+    let after = |said: &'static str| log.lines().filter_map(move |line| Some(line.split_once(said)?.1.trim()));
+    let mut told = Vec::new();
+    if let Some(why) = after("NVK: the kernel refused submitted work: ").next_back() {
+        told.push(format!("The kernel refused the last work sent to the card: {}", crash::reason(why)));
+    }
+    told.extend(
+        after("NVK: lost work: ")
+            .take(DRIVER_LINES)
+            .map(|said| format!("NVK read the lost work back: {}", crash::reason(said))),
+    );
+    if log.contains("NVK: a command buffer was given back before the card ended it") {
+        told.push("A command buffer was given back before the card ended it".into());
+    }
+    told
+}
+
+pub(super) fn iommu(gpus: &[Gpu]) -> Option<String> {
+    let card = gpus.iter().find(|gpu| gpu.vendor == NVIDIA)?;
+    Some(match std::fs::read_to_string(card.sysfs.join("iommu_group/type")) {
+        Ok(kind) => format!("The card reads the PC's memory through an IOMMU set to {}", crash::reason(kind.trim())),
+        Err(_) => "The card reads the PC's memory without an IOMMU".into(),
+    })
 }
 
 pub(super) fn turned_down(log: &Path) -> Vec<String> {

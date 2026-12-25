@@ -81,5 +81,42 @@ const _: () = assert!(size_of::<VkPassWaitPENGVIN>() == 12);
 const _: () = assert!(size_of::<VkPassBeginPENGVIN>() == 24);
 const _: () = assert!(size_of::<VkPassEndPENGVIN>() == 12);
 
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+#[allow(non_snake_case)]
+pub struct VkLaunchAgainPENGVIN {
+    pub launch: u32,
+    pub first: u32,
+    pub count: u32,
+    pub pad: u32,
+    pub groups: u64,
+    pub pWords: *const u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+#[allow(non_snake_case)]
+pub struct VkPlayAgainPENGVIN {
+    pub passes: u32,
+    pub launchCount: u32,
+    pub markCount: u32,
+    pub sendCount: u32,
+    pub launchesKept: u32,
+    pub pad: u32,
+    pub pLaunches: *const VkLaunchAgainPENGVIN,
+    pub pMarks: *const u32,
+    pub pSends: *const u64,
+}
+
+const _: () = assert!(size_of::<VkLaunchAgainPENGVIN>() == 32);
+const _: () = assert!(size_of::<VkPlayAgainPENGVIN>() == 48);
+
+pub const LATE_MARKS: u32 = 0x10000;
+pub const STARTS_LIST: u32 = 0x20000;
+pub const OUTER: u32 = u32::MAX;
+
+pub type PFN_vkAwaitPassesPENGVIN = unsafe extern "system" fn(VkCommandBuffer, u32, u32, *const u32, Stale) -> super::VkResult;
+pub type PFN_vkKeepCommandsPENGVIN = unsafe extern "system" fn(VkCommandBuffer) -> super::VkResult;
+pub type PFN_vkPlayAgainPENGVIN = unsafe extern "system" fn(VkCommandBuffer, *const VkPlayAgainPENGVIN) -> super::VkResult;
 pub type PFN_vkCmdBeginPassPENGVIN = unsafe extern "system" fn(VkCommandBuffer, *const VkPassBeginPENGVIN);
 pub type PFN_vkCmdEndPassPENGVIN = unsafe extern "system" fn(VkCommandBuffer, *const VkPassEndPENGVIN);

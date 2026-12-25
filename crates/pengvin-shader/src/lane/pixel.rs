@@ -82,6 +82,33 @@ fn quad(op: Op) -> bool {
     }
 }
 
+fn tells_lanes(op: Op) -> bool {
+    quad(op) && !matches!(op, Op::Sample(Sampling { gather: Some(_), .. }))
+        || matches!(
+            op,
+            Op::MaskWord(_) | Op::HalfMask | Op::ReadLane | Op::Shuffle | Op::LaneXor(_) | Op::Prefix | Op::Meet | Op::LaneBit
+                | Op::Input(Input::LaneInWave | Input::SampleMask)
+        )
+}
+
+/// A pixel a quad only borrows writes nothing. Where nothing reads a neighbour either, it can go along as one of the
+/// quad's own, and no value has to keep what the borrowed pixels would have held.
+pub(super) fn take_helpers_along(f: &mut Func) -> bool {
+    let live = needed(f, &Graph::of(f).order);
+    let mut masks = Vec::new();
+    for (k, inst) in f.insts.iter().enumerate().filter(|&(k, _)| live[k]) {
+        if inst.op == Op::Input(Input::Live) {
+            masks.push(k);
+        } else if tells_lanes(inst.op) || inst.op.writes() && !material(inst.op) {
+            return false;
+        }
+    }
+    for &k in &masks {
+        f.insts[k].op = Op::Const(1);
+    }
+    !masks.is_empty()
+}
+
 fn material(op: Op) -> bool {
     matches!(op, Op::Color { .. } | Op::Depth | Op::Stencil | Op::Coverage | Op::Leave | Op::Demote)
 }
@@ -215,7 +242,7 @@ fn uses(f: &Func, graph: &Graph, live: &[bool]) -> Vec<Option<Use>> {
             stack.push((inst.args[1], Use { when: Some((test, positive)), ..next }));
             stack.push((inst.args[2], Use { when: Some((test, !positive)), ..next }));
         } else {
-            let use_ = if inst.op.reads() || inst.op.fixed_read() || matches!(inst.op, Op::Root { .. } | Op::Table { .. } | Op::PushAt) {
+            let use_ = if inst.op.reads() || inst.op.fixed_read() || matches!(inst.op, Op::Root { .. } | Op::Table { .. } | Op::PushAt | Op::Row(_)) {
                 Use::all(next.at)
             } else {
                 next

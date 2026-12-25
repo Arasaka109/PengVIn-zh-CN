@@ -42,6 +42,9 @@ pengvin_core::switch!(DRIVER_SLEEPS = "dev.gpu.driver_sleeps", Nvidia, Launch,
 pengvin_core::switch!(LATE_BINDS = "dev.gpu.late_binds", Nvk, Launch,
     "A thread that asks for card memory goes on while Nouveau maps it, and what is sent next waits for it on the card. Off, the thread waits behind every change of pages that came before.");
 
+pengvin_core::switch!(COMPUTE_CHAINS = "dev.gpu.compute_chains", Nvk, Launch,
+    "Compute work that waits for earlier compute work starts on the card by itself once that work is done. Off, the card stops for each wait.");
+
 pub use pengvin_core::gpu::{AMD, Gpu, NVIDIA, gpus};
 use pengvin_core::config::en;
 use pengvin_core::mesa::Driver as MesaDriver;
@@ -484,7 +487,8 @@ impl Driver {
             }
             Family::Nvidia if nvk => {
                 let late = crate::settings::switched(settings, self, &LATE_BINDS);
-                let words: Vec<_> = [("dlss", self.nvk_offers_nvx(settings)), ("late_binds", late)]
+                let stops = !crate::settings::switched(settings, self, &COMPUTE_CHAINS);
+                let words: Vec<_> = [("dlss", self.nvk_offers_nvx(settings)), ("late_binds", late), ("stage_waits", stops)]
                     .into_iter()
                     .filter_map(|(word, on)| on.then_some(word))
                     .collect();
