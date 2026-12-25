@@ -21,7 +21,7 @@ macro_rules! patches {
 }
 
 const SCRIPT: &str = "build-nouveau.sh";
-const FILES: [(&str, &[u8]); 19] = patches![
+const FILES: [(&str, &[u8]); 20] = patches![
     "build-nouveau.sh",
     "nouveau.patch",
     "nouveau-pages.patch",
@@ -41,6 +41,7 @@ const FILES: [(&str, &[u8]); 19] = patches![
     "nouveau-evict.patch",
     "nouveau-own-room.patch",
     "nouveau-flush.patch",
+    "nouveau-finished.patch",
 ];
 const NEEDED: [&str; 2] = ["drivers/gpu/drm/nouveau", "include/uapi/drm/nouveau_drm.h"];
 

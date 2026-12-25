@@ -1,5 +1,5 @@
 diff --git a/drivers/gpu/drm/nouveau/gv100_fence.c b/drivers/gpu/drm/nouveau/gv100_fence.c
-index 317e516..a3029bd 100644
+index 317e516..cc7fd92 100644
 --- a/drivers/gpu/drm/nouveau/gv100_fence.c
 +++ b/drivers/gpu/drm/nouveau/gv100_fence.c
 @@ -18,10 +18,17 @@ gv100_fence_emit32(struct nouveau_channel *chan, u64 virtual, u32 sequence)
@@ -7,7 +7,7 @@ index 317e516..a3029bd 100644
  	int ret;
  
 -	ret = PUSH_WAIT(push, 13);
-+	ret = PUSH_WAIT(push, 15);
++	ret = PUSH_WAIT(push, 20);
  	if (ret)
  		return ret;
  
@@ -21,18 +21,6 @@ index 317e516..a3029bd 100644
  	PUSH_MTHD(push, NVC36F, SEM_ADDR_LO, lower_32_bits(virtual),
  				SEM_ADDR_HI, upper_32_bits(virtual),
  				SEM_PAYLOAD_LO, sequence);
-@@ -32,11 +39,6 @@ gv100_fence_emit32(struct nouveau_channel *chan, u64 virtual, u32 sequence)
- 		  NVDEF(NVC36F, SEM_EXECUTE, PAYLOAD_SIZE, 32BIT) |
- 		  NVDEF(NVC36F, SEM_EXECUTE, RELEASE_TIMESTAMP, DIS));
- 
--	PUSH_MTHD(push, NVC36F, MEM_OP_A, 0,
--				MEM_OP_B, 0,
--				MEM_OP_C, NVDEF(NVC36F, MEM_OP_C, MEMBAR_TYPE, SYS_MEMBAR),
--				MEM_OP_D, NVDEF(NVC36F, MEM_OP_D, OPERATION, MEMBAR));
--
- 	PUSH_MTHD(push, NVC36F, NON_STALL_INTERRUPT, 0);
- 
- 	PUSH_KICK(push);
 diff --git a/drivers/gpu/drm/nouveau/include/nvhw/class/clc36f.h b/drivers/gpu/drm/nouveau/include/nvhw/class/clc36f.h
 index 338f74b..1c0f94a 100644
 --- a/drivers/gpu/drm/nouveau/include/nvhw/class/clc36f.h
@@ -62,7 +50,7 @@ index c610852..a825596 100644
  	if (!drm->sched_wq)
  		return -ENOMEM;
 diff --git a/drivers/gpu/drm/nouveau/nouveau_exec.c b/drivers/gpu/drm/nouveau/nouveau_exec.c
-index 67633fd..2b2dd3b 100644
+index 67633fd..58ba32c 100644
 --- a/drivers/gpu/drm/nouveau/nouveau_exec.c
 +++ b/drivers/gpu/drm/nouveau/nouveau_exec.c
 @@ -109,9 +109,8 @@ nouveau_exec_job_submit(struct nouveau_job *job,
@@ -98,7 +86,7 @@ index 67633fd..2b2dd3b 100644
 +		waits = true;
 +	}
 +
-+	ret = nvif_chan_gpfifo_wait(&chan->chan, exec_job->push.count + 1, 24);
++	ret = nvif_chan_gpfifo_wait(&chan->chan, exec_job->push.count + 1, 32);
  	if (ret) {
  		NV_PRINTK(err, job->cli, "nv50cal_space: %d\n", ret);
  		return ERR_PTR(ret);

@@ -17,6 +17,7 @@ use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
 pub(super) mod mouse;
+pub use mouse::{set_aim_sensitivity, set_mouse_sensitivity};
 
 pub(crate) const DEVICE_DISCONNECTED: HRESULT = 0x838A_0001_u32 as i32;
 pub(crate) const DEVICE_NOT_FOUND: HRESULT = 0x838A_0002_u32 as i32;
@@ -443,6 +444,7 @@ struct KeyState {
 /// Keep the host representation separate from the public mod/GameInput ABI.
 fn title_pad(state: pengvin_linux::input::ControllerState) -> PadState {
     use pengvin_linux::input as host;
+    let state = rico::pad::layout::drive_with_stick(state);
     let buttons = [(host::MENU, MENU), (host::VIEW, VIEW), (host::A, A), (host::B, B),
         (host::X, X), (host::Y, Y), (host::UP, UP), (host::DOWN, DOWN),
         (host::LEFT, LEFT), (host::RIGHT, RIGHT), (host::LEFT_SHOULDER, LEFT_SHOULDER),

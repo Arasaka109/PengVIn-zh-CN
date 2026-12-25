@@ -365,6 +365,8 @@ fn keychron(s: &Snapshot) -> ControllerState {
 }
 
 /// `BTN_JOYSTICK` + n is HID button n + 1 (hid-input's numbering).
+const JOYSTICK_BUTTONS: u16 = 16;
+
 fn joystick(s: &Snapshot, rx_ry_triggers: bool) -> ControllerState {
     let hat = match s.hat() {
         (0, -1) => Some(0),
@@ -381,7 +383,7 @@ fn joystick(s: &Snapshot, rx_ry_triggers: bool) -> ControllerState {
         axes: [ABS_X, ABS_Y, ABS_Z, ABS_RX, ABS_RY, ABS_RZ].map(|code| s.axis(code)),
         hat,
         pedals: [s.pedal(ABS_BRAKE), s.pedal(ABS_GAS)],
-        buttons: (0..16u16)
+        buttons: (0..JOYSTICK_BUTTONS)
             .filter(|n| s.held(BTN_JOYSTICK + n))
             .map(|n| n + 1)
             .collect(),
@@ -465,6 +467,54 @@ impl Activity {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum StickRange {
+    #[default]
+    Unknown,
+    Settling { sticks: [f32; 4], since: Instant },
+    Full,
+    Half([f32; 4]),
+}
+
+const HALF_REST: std::ops::RangeInclusive<f32> = 0.35..=0.65;
+const STEADY: f32 = 0.02;
+const SETTLED_AFTER: Duration = Duration::from_millis(250);
+
+impl StickRange {
+    fn observe(&mut self, sticks: [f32; 4], now: Instant) -> bool {
+        let since = match *self {
+            Self::Full | Self::Half(_) => return false,
+            _ if sticks == [0.0; 4] => return false,
+            Self::Settling { sticks: from, since } if sticks.iter().zip(from).all(|(at, from)| (at - from).abs() <= STEADY) => since,
+            _ => {
+                *self = Self::Settling { sticks, since: now };
+                return false;
+            }
+        };
+        if now.duration_since(since) < SETTLED_AFTER {
+            return false;
+        }
+        if sticks.iter().all(|v| HALF_REST.contains(&v.abs())) {
+            tracing::info!(?sticks, "evdev pad's sticks rest halfway: read from there");
+            *self = Self::Half(sticks);
+            return true;
+        }
+        if sticks.iter().all(|v| v.abs() < *HALF_REST.start()) {
+            *self = Self::Full;
+        }
+        false
+    }
+
+    fn apply(self, sticks: [f32; 4]) -> [f32; 4] {
+        let Self::Half(rest) = self else { return sticks };
+        std::array::from_fn(|i| {
+            let (moved, rest) = (sticks[i] - rest[i], rest[i]);
+            let reach = if moved * rest < 0.0 { rest.abs() } else { 1.0 - rest.abs() };
+            (moved / reach).clamp(-1.0, 1.0)
+        })
+    }
+}
+
 struct LeftOut {
     pad: LinuxPad,
     centred: bool,
@@ -473,6 +523,7 @@ struct LeftOut {
 struct Pad {
     id: u64,
     activity: Activity,
+    stick_range: StickRange,
     pad: LinuxPad,
     layout: Layout,
     abs: [u8; ABS_BYTES],
@@ -485,6 +536,7 @@ struct Pad {
     last: ControllerState,
     create_down: bool,
     create_pressed: bool,
+    latched: Option<u16>,
     read_failure: Option<std::io::ErrorKind>,
     taken: bool,
 }
@@ -598,6 +650,7 @@ impl Pad {
         Ok(Pad {
             id,
             activity: Activity::Unread,
+            stick_range: StickRange::default(),
             pad,
             layout,
             abs,
@@ -608,6 +661,7 @@ impl Pad {
             last: ControllerState::default(),
             create_down: false,
             create_pressed: false,
+            latched: None,
             read_failure: None,
             taken: false,
         })
@@ -618,6 +672,19 @@ impl Pad {
     }
 
     /// The pad's state now; `None` once the device is gone (`ENODEV`). Any other failure keeps the last state, so the title sees no disconnect.
+    fn let_go_of_latched(&mut self, keys: &mut [u8]) {
+        if self.layout != Layout::Joystick || self.sdl.is_some() {
+            return;
+        }
+        let codes = || (0..JOYSTICK_BUTTONS).map(|n| (n, BTN_JOYSTICK + n));
+        let down = codes().filter(|&(_, code)| bit(keys, code)).fold(0u16, |all, (n, _)| all | 1 << n);
+        let latched = self.latched.map_or(down, |latched| latched & down);
+        self.latched = Some(latched);
+        for (_, code) in codes().filter(|&(n, _)| latched & 1 << n != 0) {
+            keys[usize::from(code / 8)] &= !(1 << (code % 8));
+        }
+    }
+
     fn state(&mut self) -> Option<ControllerState> {
         self.create_pressed = false;
         if let Err(err) = self.pad.refresh() {
@@ -632,6 +699,7 @@ impl Pad {
         if self.pad.taken() != self.taken {
             self.taken = !self.taken;
             self.activity = Activity::Unread;
+            self.latched = None;
             tracing::info!(path = %self.path().display(), taken = self.taken, "evdev pad held by another program");
         }
         if self.taken {
@@ -639,7 +707,8 @@ impl Pad {
             self.create_down = false;
             return Some(self.last);
         }
-        let keys = *self.pad.keys();
+        let mut keys = *self.pad.keys();
+        self.let_go_of_latched(&mut keys);
         let steam = self.pad.found.driver == "hid-steam";
         let right_pad_up = steam
             && self.pad.found.kind == Kind::SteamController2015
@@ -665,6 +734,13 @@ impl Pad {
             }
             None => read(self.layout, self.rx_ry_triggers, &snapshot),
         };
+        if self.pad.found.driver == "nintendo" {
+            let sticks = [self.last.left_x, self.last.left_y, self.last.right_x, self.last.right_y];
+            if self.stick_range.observe(sticks, Instant::now()) {
+                self.activity = Activity::Unread;
+            }
+            [self.last.left_x, self.last.left_y, self.last.right_x, self.last.right_y] = self.stick_range.apply(sticks);
+        }
         let touchpad = self.pad.has_touchpad().then(|| self.pad.touchpad_state());
         let (buttons, extras, pressed) =
             create_and_touchpad((self.last.buttons, self.last.extras), &mut self.create_down, touchpad);

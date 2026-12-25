@@ -1033,6 +1033,11 @@ pub fn set_vehicle(in_vehicle: bool, driver: bool, aircraft: bool, nitrous: bool
     }
 }
 
+pub fn driving_on_ground() -> bool {
+    let route = capture();
+    route.vehicle && !route.wheel && SEAT.load(Relaxed) & !NITROUS == SEAT_DRIVER
+}
+
 fn vehicle_state(in_vehicle: bool, driver: bool, aircraft: bool, nitrous: bool) -> u8 {
     let seat = seat_of(in_vehicle, driver);
     if in_vehicle && aircraft {
@@ -3100,6 +3105,13 @@ impl PanelLatch {
         }
     }
 
+    fn latched(self) -> Option<u32> {
+        match self {
+            Self::Open { key } | Self::Closing { key, .. } => Some(key),
+            _ => None,
+        }
+    }
+
     /// Close active panels without focus; menus only close panels latched by a tap.
     /// The caller must have a relay target before committing this transition.
     fn poll(&mut self, in_menu: bool, focused: bool) -> Option<u32> {
@@ -3702,17 +3714,18 @@ fn release_all_held(into_menu: bool) {
     }
 }
 
-/// [`release_all_held`] into a menu from the menu watch ([`watch_menus`]), which has no TEB: on
+/// Releases into a menu from the menu watch ([`watch_menus`]), which has no TEB: on
 /// a thread of its own that gets one, joined, so the keys are let go before the watch goes on as
 /// when it sent them itself. From the watch the handler took a SIGSEGV at title +0x4b52 (`mov
 /// rax, gs:[0x58]`) on the bar's menu opened with E. If the thread does not start,
 /// the release goes with the next key ([`PENDING`]).
-fn release_all_held_into_menu() {
+fn release_into_menu(release: impl Fn(bool) + Clone + Send + 'static) {
+    let now = release.clone();
     let started = pengvin_win32::thread::spawn_with_teb(
         pengvin_linux::thread::Class::Io,
         "menu release",
         0,
-        || release_all_held(true),
+        move || now(true),
     );
     match started {
         Ok(thread) => match thread.join() {
@@ -3724,9 +3737,13 @@ fn release_all_held_into_menu() {
         },
         Err(e) => {
             tracing::warn!(target: "keyboard_events", "no thread for the menu's key release ({e}): sent with the next key");
-            release_all_held(false);
+            release(false);
         }
     }
+}
+
+fn release_all_held_into_menu() {
+    release_into_menu(release_all_held);
 }
 
 /// A held key's moves between its line's actions this hold: `(key, from, to, when)`, the last one
@@ -3859,6 +3876,51 @@ fn prune_presses(held: &mut Vec<DeepPress>, down: impl Fn(u32) -> bool) -> Vec<D
         p.missed = missed;
         lost
     }).collect()
+}
+
+fn lost_natives(missed: &mut Vec<u32>, held: &[HeldKey], keys_down: &[u32], down: impl Fn(u32) -> bool) -> Vec<u32> {
+    let mut up: Vec<u32> = held.iter().map(|h| h.key).chain(keys_down.iter().copied())
+        .filter(|&key| key <= 0xff && !matches!(key, 0x81 | 0x82) && !down(key))
+        .collect();
+    up.sort_unstable();
+    up.dedup();
+    let lost = up.iter().copied().filter(|key| missed.contains(key)).collect();
+    *missed = up;
+    lost
+}
+
+fn prune_native_held() {
+    static MISSED: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+    if base() == 0 {
+        return;
+    }
+    let panel = lock(&PANEL).latched();
+    let lost = {
+        let (held, keys_down) = (lock(&HELD), lock(&DOWN));
+        lost_natives(&mut lock(&MISSED), &held, &keys_down, |key| panel == Some(key) || key_down_in_title(key))
+    };
+    if lost.is_empty() {
+        return;
+    }
+    tracing::info!(target: "keyboard_events", keys = ?lost.iter().map(|k| format!("{k:#x}")).collect::<Vec<_>>(), "native keys: recovered a lost release");
+    lock(&DOWN).retain(|key| !lost.contains(key));
+    end_wheel_hold(|owner| lost.contains(&owner));
+    let release = move |now: bool| {
+        let Some(me) = relay_target() else { return };
+        let mut held = lock(&HELD);
+        for &key in &lost {
+            if now {
+                apply_release(&mut held, key, me.emit());
+            } else {
+                apply_release(&mut held, key, queue);
+            }
+        }
+    };
+    if capture().menu {
+        release_into_menu(release);
+    } else {
+        release(false);
+    }
 }
 
 /// Deep keys the code thinks are held but that are up in the title's own keyboard state in two
@@ -4107,10 +4169,13 @@ fn report_phase(found: bool, control: bool, menu: bool) {
     pengvin_core::diagnostics::perf::title::input(found, control, menu, FOCUSED.load(Relaxed));
 }
 
+const RESUMING: Duration = Duration::from_millis(500);
+
 fn watch_menus() {
     let mut retranslate_tick = 0u32;
     let mut bend_latched = false;
     let mut screen_watch = screen::Watch::default();
+    let (mut stick_screen, mut paused) = (false, Instant::now());
     loop {
         let ramp_running = lock(&STEER_RAMP).active();
         std::thread::sleep(Duration::from_millis(if ramp_running { 16 } else { 50 }));
@@ -4123,6 +4188,7 @@ fn watch_menus() {
             lock(&STEER_RAMP).tick(now);
         }
         prune_deep_held();
+        prune_native_held();
         let start = capture();
         let listen = crate::settings::settings().rico.listen;
         let actions = ActionTable::read(base());
@@ -4176,10 +4242,17 @@ fn watch_menus() {
         }
         let Capture { menu, wheel, walking, map, hotwire, vehicle: veh, .. } = next;
         let sticks = !menu && !wheel && !crate::turn::in_alt_view();
+        if menu || wheel {
+            paused = now;
+        }
+        stick_screen &= menu || wheel || next.scripted() && (screen::mouse_on_right_stick(&bound)
+            || bound.is_empty() && now.duration_since(paused) < RESUMING);
+        let prompt_up = prompt_up || stick_screen && next.scripted();
         if sticks && cfg!(feature = "diagnostics") {
             log_unseen_right_stick(&bound, bound.contains(&LOOK_LR));
         }
         let rotate = sticks && (rotate_screen(prompt_up, bound.contains(&LOOK_LR), script_stick) || look_prompt);
+        stick_screen |= rotate;
         let gym = !menu && !wheel && typing_screen(walking, SCRIPT_TRIGGERS.into_iter().all(on), pad_first());
         next.tabs = tabs;
         next.cue = sticks && bound.contains(&CUE_AIM);

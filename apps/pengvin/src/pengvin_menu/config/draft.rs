@@ -446,19 +446,6 @@ pub fn needs_restart() -> bool {
     {
         return true;
     }
-    let input = &boot.input;
-    for (i, picked, running) in [
-        (0, mouse_sensitivity(), input.mouse_sensitivity.get()),
-        (1, aim_sensitivity(), input.mouse_aim_sensitivity.get()),
-    ] {
-        let saved = super::sensitivity(i);
-        if picked != saved && !super::pinned(super::SENSITIVITY_KEYS[i]) {
-            let snapped = super::on(picked, super::SENSITIVITY_STEPS);
-            if snapped != saved && snapped != running {
-                return true;
-            }
-        }
-    }
     let dof = depth_of_field();
     let rate = frame_rate_interval();
     let hud = hud_scale();

@@ -438,9 +438,13 @@ INPUT_SKIP_CUTSCENE = Enter
 INPUT_SKIP_SEQUENCE = Enter
 # The scripts' LB (the partner menu's TAKE WEAPON, shown as "?" with no key): Q, LB's home key.
 INPUT_SCRIPT_LB = Q
+INPUT_SCRIPT_RB = R
 # The minigames' action (the bench press's extra effort): Space first, so its prompt shows Space
 # (Space already does it through the native keys); Enter still does it.
 INPUT_MINIGAME_ACTION = Space, Enter
+INPUT_MINIGAME_PUZZLE_RB = E
+INPUT_MINIGAME_ARCADE_HUNTER_WEAPON_NEXT = E
+INPUT_MINIGAME_ARCADE_TWINSHOOTER_RELOAD = R
 # Phone calls: decline / hang up (the two unnamed actions on B during a call), accept on Enter.
 # Esc first, as the phone's back is: with Backspace alone, Esc was tried on a call before the
 # Backspace its prompt showed (2026-12-11 01:06).

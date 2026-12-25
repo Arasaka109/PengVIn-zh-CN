@@ -194,8 +194,8 @@ rows! {
             "input.style" Hidden NextLaunch,
         ],
         "Mouse": [
-            "input.mouse_sensitivity" Both NextLaunch,
-            "input.mouse_aim_sensitivity" Both NextLaunch,
+            "input.mouse_sensitivity" Both Live,
+            "input.mouse_aim_sensitivity" Both Live,
             "input.mouse_invert_y" Launcher NextLaunch,
             "input.mouse_tune" Launcher NextLaunch,
             "input.mouse_capture" Hidden NextLaunch,
@@ -211,6 +211,7 @@ rows! {
             "input.light_bar_level" Both Live,
             "input.light_bar_brightness" Both Live,
             "input.controller_icons" Launcher NextLaunch,
+            "input.drive_with_stick" Launcher NextLaunch,
             "input.background_gamepad" Both NextLaunch,
             "input.nintendo_by_label" Launcher NextLaunch,
         ],

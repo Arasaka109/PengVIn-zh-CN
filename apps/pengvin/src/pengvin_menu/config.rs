@@ -1188,11 +1188,15 @@ fn set_motion_blur_scale(v: f32, write: Write) {
 pub fn sensitivity(which: usize) -> f32 {
     f32::from_bits(SENSITIVITY_BITS[which].load(Ordering::Relaxed))
 }
-/// On the slider's 1% grid; written to config.toml for the next launch.
+/// On the slider's 1% grid.
 fn set_sensitivity(which: usize, v: f32, write: Write) {
     let snapped = write.adjust(v, |v| on(v, SENSITIVITY_STEPS));
     SENSITIVITY_BITS[which].store(snapped.to_bits(), Ordering::SeqCst);
-    write.save(SENSITIVITY_KEYS[which], pengvin_hle::settings::Sensitivity::new(snapped).ok());
+    let value = pengvin_hle::settings::Sensitivity::new(snapped).ok();
+    if let Some(value) = value {
+        [pengvin_hle::modules::set_mouse_sensitivity, pengvin_hle::modules::set_aim_sensitivity][which](value);
+    }
+    write.save(SENSITIVITY_KEYS[which], value);
 }
 pub fn mouse_sensitivity() -> f32 { sensitivity(0) }
 fn set_mouse_sensitivity(v: f32, write: Write) { set_sensitivity(0, v, write) }

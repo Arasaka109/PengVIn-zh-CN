@@ -46,7 +46,7 @@ pub(super) fn shop_preview() -> bool {
 
 /// The rule on trial (#2675): the mouse drives the right stick when the camera's look is off it
 /// and another of its actions is on. `active` is the right stick's active actions, sorted.
-fn mouse_on_right_stick(active: &[u32]) -> bool {
+pub(super) fn mouse_on_right_stick(active: &[u32]) -> bool {
     !active.iter().any(|id| LOOK.contains(id)) && !active.is_empty()
 }
 

@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use pengvin_linux::input::{self as host, ControllerState};
 use serde::{Deserialize, Serialize};
@@ -142,6 +142,30 @@ impl Button {
 
     pub fn of_control(control: PadControl) -> Option<Self> {
         Self::PHYSICAL.into_iter().find(|button| button.control() == Some(control))
+    }
+}
+
+static STICK_DRIVES: AtomicBool = AtomicBool::new(false);
+const STICK_REST: f32 = 0.15;
+
+pub fn set_stick_drives(on: bool) {
+    STICK_DRIVES.store(on, Ordering::Relaxed);
+}
+
+pub fn stick_drives() -> bool {
+    STICK_DRIVES.load(Ordering::Relaxed)
+}
+
+pub fn drive_with_stick(state: ControllerState) -> ControllerState {
+    if !stick_drives() || !crate::keyboard_events::driving_on_ground() {
+        return state;
+    }
+    let push = |level: f32| ((level - STICK_REST) / (1.0 - STICK_REST)).clamp(0.0, 1.0);
+    ControllerState {
+        left_trigger: state.left_trigger.max(push(-state.left_y)),
+        right_trigger: state.right_trigger.max(push(state.left_y)),
+        left_y: 0.0,
+        ..state
     }
 }
 

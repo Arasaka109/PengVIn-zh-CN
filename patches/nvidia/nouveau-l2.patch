@@ -78,7 +78,7 @@ index 2b2dd3b..288a2d6 100644
 +			return ERR_PTR(ret);
 +	}
 +
- 	ret = nvif_chan_gpfifo_wait(&chan->chan, exec_job->push.count + 1, 24);
+ 	ret = nvif_chan_gpfifo_wait(&chan->chan, exec_job->push.count + 1, 32);
  	if (ret) {
  		NV_PRINTK(err, job->cli, "nv50cal_space: %d\n", ret);
 @@ -261,7 +268,7 @@ nouveau_exec_job_init(struct nouveau_exec_job **pjob,

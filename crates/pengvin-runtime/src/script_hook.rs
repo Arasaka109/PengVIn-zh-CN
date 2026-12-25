@@ -1900,7 +1900,7 @@ pub unsafe fn install_asked(base: usize, info: &pengvin_pe::ImageInfo, sample: f
     };
     // The Discord status reads the player through these natives when mission or location is on, and
     // keyboard and mouse the player's seat (`vehicle_seat.rs`).
-    let seat = !downtown && flight.is_none() && rico::enabled();
+    let seat = !downtown && flight.is_none() && crate::vehicle_seat::wanted();
     let presence_natives = presence_for_hook.is_some() || seat;
     let session = !downtown && settings.benchmark_session.is_some();
     let camera = settings.frame_generation;
@@ -2127,6 +2127,7 @@ unsafe fn install(
     let checking_view = crate::route::checking_view();
     let startup = downtown || flight || checking_view || route_startup;
     let player = presence && rico::enabled();
+    let seat = presence && crate::vehicle_seat::wanted();
     let player_camera = |native| player && matches!(native, Native::IsGameplayCamRendering | Native::IsCutscenePlaying);
     let active = NATIVES
         .iter()
@@ -2139,7 +2140,7 @@ unsafe fn install(
         .chain(LOADING_NATIVES.iter().filter(|_| startup))
         .chain(STARTUP_NATIVES.iter().filter(|n| startup || player_camera(n.0)))
         .chain(CAMERA_NATIVES.iter().filter(|_| camera || flight || checking_view))
-        .chain(DRIVING_NATIVES.iter().filter(|n| flight || (player && matches!(n.0, Native::SeatOccupant))))
+        .chain(DRIVING_NATIVES.iter().filter(|n| flight || (seat && matches!(n.0, Native::SeatOccupant))))
         .chain(WORLD_NATIVES.iter().take(if route_natives { WORLD_NATIVES.len() } else { 0 }));
     let extra_menu = MENU_NATIVES.iter().filter(|native| {
         ((presence || flight) && matches!(native.0, Native::GetEntityModel))
@@ -2147,7 +2148,7 @@ unsafe fn install(
             || (flight && matches!(native.0, Native::GetWantedLevel | Native::ClearWantedLevel | Native::IsPedJumping | Native::GetWeather | Native::SetEntityVelocity | Native::SetEntityAngularVelocity | Native::SetVehicleForwardSpeed | Native::SetPedCanRagdoll))
     });
     let active = active.chain(extra_menu)
-        .chain(RICO_NATIVES.iter().take(if player { RICO_NATIVES.len() } else { 0 }));
+        .chain(RICO_NATIVES.iter().take(if seat { RICO_NATIVES.len() } else { 0 }));
     let required = active.clone().count();
     let reads = LOADING_NATIVES
         .iter()

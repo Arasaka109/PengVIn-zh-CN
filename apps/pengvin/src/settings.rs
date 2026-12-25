@@ -910,6 +910,9 @@ pengvin_core::section! {
         #[title = "Button icons"]
         #[help = "Auto shows the buttons of the controller in use."]
         pub controller_icons: ControllerIcons = ControllerIcons::Auto,
+        #[title = "Drive with the left stick"]
+        #[help = "In land vehicles and boats, up accelerates and down brakes."]
+        pub drive_with_stick: bool = false,
         #[title = "Background controller input"]
         #[help = "Keep the controller active when you switch to another window."]
         pub background_gamepad: bool = false,
@@ -2820,6 +2823,7 @@ pub fn install_title(settings: &Settings, decided: &Decided, measurement: bool) 
     pengvin_game::pad_effects::set_light_bar_brightness(s.input.light_bar_brightness);
     pengvin_linux::input::set_switch_labels(s.input.nintendo_by_label);
     pengvin_linux::input::icons::set(s.input.controller_icons.icons());
+    rico::pad::layout::set_stick_drives(s.input.drive_with_stick);
     pengvin_game::haptics::set_controller_speaker(s.audio.controller_speaker);
     pengvin_gpu::console::set(s.title.console);
     crate::mips::set_texture_detail(s.display.texture_detail.drop());
