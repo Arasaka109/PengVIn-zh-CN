@@ -971,6 +971,7 @@ fn load() -> Result<Um, String> {
         ));
     }
 
+    let ram_in_l2 = nvk::keep_ram_in_l2(ctx, door);
     let mut um = Um {
         refs: nvk::keep_refs(ctx, door),
         ctx,
@@ -1038,6 +1039,7 @@ fn load() -> Result<Um, String> {
         ?memory,
         local_window = local,
         reuse_tables = um.refs,
+        ram_in_l2,
         "unified memory: title VA [4 MiB, 128 GiB) bound to single VkContext VkDevice"
     );
     Ok(um)
@@ -3195,6 +3197,7 @@ pub fn pressed() -> bool {
 const RESIDENCY_PERIOD: std::time::Duration = std::time::Duration::from_millis(100);
 const HELD_AT_MOST: std::time::Duration = std::time::Duration::from_secs(2);
 const HELD_PASSES: usize = 4;
+const HELD_MOVES_AT_MOST: std::time::Duration = std::time::Duration::from_millis(500);
 const CODE_RESIDENCY_PERIOD: std::time::Duration = std::time::Duration::from_secs(1);
 const RESIDENCY_URGENT_STEP: u64 = 128 << 20;
 const ORDERED_BATCH: usize = 32;
@@ -4540,10 +4543,14 @@ impl Um {
                     "title memory residency: microseconds lists waited for a move to find the card done",
                     start.elapsed().as_micros() as u64
                 );
+                let moving = Instant::now();
+                let worth = moving.duration_since(start).min(HELD_MOVES_AT_MOST);
                 self.carry_ordered(moves, pace);
-                for _ in 1..HELD_PASSES {
+                let mut passes = 1;
+                while pace.refusals() == 0 && (passes < HELD_PASSES || moving.elapsed() < worth) {
                     let Some(more) = self.settle_residency(mirror, load, pace) else { break };
                     self.carry_ordered(&more, pace);
+                    passes += 1;
                 }
             }
         });

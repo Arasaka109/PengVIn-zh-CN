@@ -1,3 +1,5 @@
+mod nouveau;
+
 use std::borrow::Cow;
 use std::fmt;
 use std::io::Write;
@@ -221,6 +223,7 @@ fn parse_kernel(text: &str, title_pid: Option<u32>, gpu_pcis: &[String]) -> Kern
         }
     }
     report.compute_dead = silent && stuck;
+    nouveau::read(text, title_pid, gpu_pcis, &mut report);
     report
 }
 

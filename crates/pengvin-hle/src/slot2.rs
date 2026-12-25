@@ -1367,13 +1367,28 @@ pub extern "win64" fn reserve_heap(
 pub extern "win64" fn alloc_low(guest: usize, size: u64, align: u64) -> u64 {
     let cpu_only = take_cpu_only();
     // SAFETY: the title calls it on its allocator object.
-    unsafe { heap().alloc_low(guest, size, align, cpu_only) }
+    let va = unsafe { heap().alloc_low(guest, size, align, cpu_only) };
+    clear(guest, va, size, cpu_only);
+    va
 }
 
 pub extern "win64" fn alloc_high(guest: usize, size: u64, align: u64) -> u64 {
     let cpu_only = take_cpu_only();
     // SAFETY: as in `alloc_low`.
-    unsafe { heap().alloc_high(guest, size, align, cpu_only) }
+    let va = unsafe { heap().alloc_high(guest, size, align, cpu_only) };
+    clear(guest, va, size, cpu_only);
+    va
+}
+
+/// After a device reset the title's indirect light takes in what its atlases held when it got them. The card hands out
+/// memory as it was last used, and rooms turned red, green or blue from it. The title takes blocks this large only as it
+/// starts or resets its device. The smaller ones stay as they are: with them cleared too, the ground outside lost its
+/// light.
+fn clear(guest: usize, va: u64, size: u64, cpu_only: bool) {
+    if va != 0 && !cpu_only && (PART..=CHUNK).contains(&size) && heap().root == Some(guest) {
+        // SAFETY: the heap has just handed out these bytes, and backs them.
+        unsafe { std::ptr::write_bytes(va as *mut u8, 0, size as usize) };
+    }
 }
 
 pub extern "win64" fn free(guest: usize, va: u64) {

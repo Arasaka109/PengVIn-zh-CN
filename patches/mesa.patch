@@ -55025,7 +55025,7 @@ diff --git a/src/nouveau/vulkan/nvk_um.c b/src/nouveau/vulkan/nvk_um.c
 new file mode 100644
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvk_um.c
-@@ -0,0 +1,2062 @@
+@@ -0,0 +1,2125 @@
 +#include "nvk_pengvin.h"
 +#include "nvk_buffer.h"
 +#include "nvk_shader.h"
@@ -55065,6 +55065,7 @@ new file mode 100644
 +   bool card;
 +   bool released;
 +   bool moving;
++   bool fresh;
 +};
 +
 +struct nvk_um_pool {
@@ -55351,6 +55352,7 @@ new file mode 100644
 +      nouveau_ws_bo_destroy(page->bo);
 +      page->bo = NULL;
 +      page->moving = false;
++      page->fresh = false;
 +   }
 +}
 +
@@ -55524,8 +55526,60 @@ new file mode 100644
 +}
 +
 +static VkResult
-+um_back(struct nvk_um *um, struct nvk_um_pool *pool, uint32_t first, uint32_t count, bool restore, bool card)
++um_submit(struct nvk_device *dev, struct drm_nouveau_vm_bind_op *ops, uint32_t count,
++          uint32_t wait_count, const struct drm_nouveau_sync *after,
++          VkUnifiedMemoryPointPENGVIN *signal);
++
++/* nouveau hands out VRAM as its last user left it, and the title expects new pages to read zero.
++ * They have no address yet, so the copy engine fills them at one of their own.
++ */
++static VkResult
++um_clear(struct nvk_device *dev, struct nvk_um_pool *pool, uint32_t first, uint32_t count)
 +{
++   uint32_t fresh = 0;
++   for (uint32_t i = first; i < first + count; i++)
++      fresh += pool->pages[i].fresh;
++   if (!fresh)
++      return VK_SUCCESS;
++
++   const uint64_t stride = align64(pool->grain, UM_BLOCK);
++   struct nvkmd_va *va;
++   VkResult result = nvkmd_dev_alloc_va(dev->nvkmd, &dev->vk.base, NVKMD_VA_SPARSE, 0,
++                                        fresh * stride, UM_BLOCK, 0, &va);
++   if (result != VK_SUCCESS)
++      return result;
++   struct drm_nouveau_vm_bind_op *ops = calloc(fresh, sizeof(*ops));
++   if (!ops) {
++      nvkmd_va_free(va);
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++   }
++   for (uint32_t i = first, n = 0; i < first + count; i++) {
++      if (!pool->pages[i].fresh)
++         continue;
++      ops[n] = (struct drm_nouveau_vm_bind_op) {
++         .op = DRM_NOUVEAU_VM_BIND_OP_MAP,
++         .handle = pool->pages[i].bo->handle,
++         .addr = va->addr + n * stride,
++         .range = pool->pages[i].bo->size,
++      };
++      n++;
++   }
++   result = um_submit(dev, ops, fresh, 0, NULL, NULL);
++   for (uint32_t n = 0; result == VK_SUCCESS && n < fresh; n++)
++      result = nvk_upload_queue_fill(dev, &dev->upload, ops[n].addr, 0, ops[n].range);
++   if (result == VK_SUCCESS)
++      result = nvk_upload_queue_sync(dev, &dev->upload);
++   free(ops);
++   nvkmd_va_free(va);
++   for (uint32_t i = first; result == VK_SUCCESS && i < first + count; i++)
++      pool->pages[i].fresh = false;
++   return result;
++}
++
++static VkResult
++um_back(struct nvk_device *dev, struct nvk_um_pool *pool, uint32_t first, uint32_t count, bool restore, bool card)
++{
++   struct nvk_um *um = dev->um;
 +   for (uint32_t i = first; i < first + count; i++) {
 +      struct nvk_um_page *page = &pool->pages[i];
 +      if (page->bo || (page->released && !restore))
@@ -55549,6 +55603,15 @@ new file mode 100644
 +         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
 +      }
 +      p_atomic_add(&um->heaps[page->card]->used, page->bo->size);
++      page->fresh = page->card;
++   }
++   VkResult result = um_clear(dev, pool, first, count);
++   if (result != VK_SUCCESS) {
++      for (uint32_t i = first; i < first + count; i++) {
++         if (pool->pages[i].fresh)
++            um_drop(um, &pool->pages[i]);
++      }
++      return result;
 +   }
 +   if (restore) {
 +      for (uint32_t i = first; i < first + count; i++)
@@ -55567,7 +55630,7 @@ new file mode 100644
 +   struct nvk_um_pool *pool = um_lookup(um, id);
 +   if (!pool || first > pool->count || count > pool->count - first || (count && !out))
 +      goto done;
-+   result = um_back(um, pool, first, count, false, false);
++   result = um_back(dev, pool, first, count, false, false);
 +   if (result != VK_SUCCESS)
 +      goto done;
 +   for (uint32_t i = 0; i < count; i++) {
@@ -55646,7 +55709,7 @@ new file mode 100644
 +      }
 +      return VK_SUCCESS;
 +   case VK_UNIFIED_MEMORY_RESTORE_PENGVIN:
-+      return um_back(um, pool, first, count, true, u->card);
++      return um_back(dev, pool, first, count, true, u->card);
 +   default:
 +      return VK_ERROR_FEATURE_NOT_PRESENT;
 +   }

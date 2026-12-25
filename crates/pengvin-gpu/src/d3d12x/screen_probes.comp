@@ -29,12 +29,6 @@ bool closest(vec3 origin, vec3 direction, float extent, uint phase, inout Volume
     uint64_t va = structureAt(phase == 1u ? 96u : 32u);
     if (va == 0ul) return false;
     rayQueryEXT q;
-#ifdef SCREEN_PROBES_FAST
-    rayQueryInitializeEXT(q, accelerationStructureEXT(va),
-                          gl_RayFlagsOpaqueEXT | gl_RayFlagsCullBackFacingTrianglesEXT | RAY_FLAG_SKIP_AABBS,
-                          0xdau, origin, 0.0, direction, extent);
-    while (rayQueryProceedEXT(q)) {}
-#else
     rayQueryInitializeEXT(q, accelerationStructureEXT(va), gl_RayFlagsCullBackFacingTrianglesEXT | RAY_FLAG_SKIP_AABBS,
                           0xdau, origin, 0.0, direction, extent);
     while (rayQueryProceedEXT(q)) {
@@ -70,7 +64,6 @@ bool closest(vec3 origin, vec3 direction, float extent, uint phase, inout Volume
             rayQueryConfirmIntersectionEXT(q);
         }
     }
-#endif
     if (rayQueryGetIntersectionTypeEXT(q, true) != gl_RayQueryCommittedIntersectionTriangleEXT) return false;
     surface.distance = rayQueryGetIntersectionTEXT(q, true);
     surface.geometry = rayQueryGetIntersectionGeometryIndexEXT(q, true);

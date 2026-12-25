@@ -754,14 +754,11 @@ impl<'a> LoweringCtx<'a> {
             const_ray_flags |= ray_flag::SKIP_AABBS;
         }
         let force_opaque = self.opts.rq_force_opaque
-            && !matches!(
+            && matches!(
                 q.callback.as_ref().map(|cb| cb.commit_decision),
-                Some(CommitDecision::Never)
+                None | Some(CommitDecision::Always)
             );
         if force_opaque {
-            // Compile-time constant FORCE_OPAQUE lets drivers constant-fold traversal flags and
-            // dead-code-eliminate candidate alpha-test loops. Never apply to walks whose callback
-            // intentionally commits nothing (CommitDecision::Never).
             const_ray_flags = (const_ray_flags
                 & !(ray_flag::FORCE_NON_OPAQUE | ray_flag::CULL_NON_OPAQUE))
                 | ray_flag::FORCE_OPAQUE;

@@ -1196,11 +1196,7 @@ void main() {
                 }
 
                 // 9. Vertex-color / signed RGB9E5 image store to pass[0x220] when view == 0 (0x0b700..0x0c014)
-#ifdef RAY_BINNING_FAST
-                if (view == 0u && !screen_space_hit) {
-#else
                 if (view == 0u) {
-#endif
                     uvec4 materials = rawBuffer(globalDesc(0x240u));
                     uint mat_off = (hit.material & 0x3fffu) * 0x74u;
                     uint mat_w1 = rawLoad1(materials, mat_off, 4u);

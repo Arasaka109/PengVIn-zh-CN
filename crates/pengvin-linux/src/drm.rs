@@ -40,6 +40,11 @@ pub fn nouveau_keep_page_tables(fd: RawFd) -> bool {
     nouveau_parameter(fd, NOUVEAU_GETPARAM_PENGVIN_PAGE_REFS, 1) == Ok(1)
 }
 
+pub fn nouveau_keep_ram_in_l2(fd: RawFd) -> bool {
+    const NOUVEAU_GETPARAM_PENGVIN_RAM_IN_L2: u64 = 0x5056_470a;
+    nouveau_parameter(fd, NOUVEAU_GETPARAM_PENGVIN_RAM_IN_L2, 1) == Ok(1)
+}
+
 pub fn nouveau_reused_bytes(fd: RawFd) -> Option<u64> {
     nouveau_getparam(fd, NOUVEAU_GETPARAM_PENGVIN_PAGE_REFS).ok()
 }
