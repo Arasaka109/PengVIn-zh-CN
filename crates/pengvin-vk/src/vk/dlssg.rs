@@ -376,6 +376,12 @@ pub(crate) fn generating() -> bool {
     mode().is_some_and(can_generate)
 }
 
+/// The pacer evens out the gaps on the screen itself ([`OnScreen`]), so each present asks when it was shown.
+/// Only at two frames a title frame, where a real frame is moved earlier between generated ones.
+pub(super) fn evens_screen() -> bool {
+    frame_catch_up() && generating() && chosen().1 == 1
+}
+
 fn can_generate(mode: Mode) -> bool {
     provider_up(mode) && (matches!(mode, Mode::Xefg | Mode::Apex | Mode::Fsr) || DEVICE_READY.load(Ordering::Acquire))
 }
@@ -1494,6 +1500,8 @@ struct Pending {
     step: Duration,
     /// The most each `step` of its batch may shrink by when the batch waits for its turn.
     spare: Duration,
+    /// Its batch may stretch its steps by the recent [`Overrun`] of GPU batches.
+    stretches: bool,
     due: Instant,
 }
 
@@ -1541,6 +1549,25 @@ struct Stats {
     last: Option<Instant>,
     to: [Gaps; 2],
     step: Duration,
+    /// The longest [`Overrun`] the batches were spaced for.
+    overrun: Duration,
+    /// The wait batches were to keep for the next late one.
+    cushion: Gaps,
+    /// How far past their turn batches completed, for those that did: what the gap before a generated frame grew by.
+    late_by: Gaps,
+    /// What each step of a batch grew by for its lateness or the cushion, for the batches stretched.
+    stretched: Gaps,
+    /// What each step of a batch shrank by to give a wait back, for those batches.
+    shortened: Gaps,
+    /// The gap before a title frame's first generated frame, until its real frame is out.
+    before_generated: Option<Duration>,
+    /// How far apart that gap and the one before the real frame were, between present calls.
+    uneven: Gaps,
+    /// The same on the screen, by first pixel: the camera shake itself.
+    out_before_generated: Option<Duration>,
+    screen_uneven: Gaps,
+    /// How much earlier than half way real frames were presented ([`OnScreen`]).
+    early: Gaps,
 }
 
 /// Gaps between the starts of consecutive presents that each have a refresh of their own.
@@ -1606,6 +1633,138 @@ fn on_refresh(due: Instant, step: Duration, now: Instant, last: Option<Instant>,
     RefreshSlot { start, at: (start + after).max(now), next_due: due + step }
 }
 
+/// By how much GPU batches recently took longer than the title's frame interval. A late batch makes the gap before its
+/// first frame long, whatever the pacer does. When the frames after it keep the usual step, and the batches after it
+/// give their wait back at once, long and short gaps alternate and a camera pan shakes. So a late batch spreads its
+/// lateness over its steps, and while batches keep overrunning, each waits a little for its turn: a cushion, in which
+/// the next late one completes.
+#[derive(Default)]
+struct Overrun {
+    last_done: Option<Instant>,
+    /// What each of the last [`Self::RECENT`] batches took over the pace of the ones just before it.
+    recent: std::collections::VecDeque<Duration>,
+    /// What the last three batches took.
+    took: std::collections::VecDeque<Duration>,
+}
+
+/// What [`Overrun`] asks of the next batch.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Need {
+    /// The most of its lateness a late batch may spread over its steps.
+    overrun: Duration,
+    /// The wait to keep for the next late batch.
+    cushion: Duration,
+    /// How much longer than the title's smoothed interval batches take right now.
+    slower: Duration,
+}
+
+impl Overrun {
+    /// Less than this is the timer and the scheduler, not the GPU.
+    const NOISE: Duration = Duration::from_micros(250);
+    /// Completions further apart are a pause, a load or a reset.
+    const PAUSE: Duration = Duration::from_millis(100);
+    /// About a second of batches: late ones come a few times a second.
+    const RECENT: usize = 64;
+
+    /// Takes in a batch completed at `now` and `waited` ahead of its turn, for a title that needs `interval` per frame, shown
+    /// `step` apart. A single hitch of over two intervals does not count, nor a batch still half a step ahead: it needs no
+    /// cushion, and may have completed before the pacing thread, busy with the frames before it, looked.
+    ///
+    /// The title's interval is smoothed and takes about ten batches to follow the GPU. Until then every batch is late, but
+    /// by a change of pace, not by jitter: the steps take that in at once (`slower`), and only what a batch takes over the
+    /// new pace counts for the cushion. Else a cushion for the old pace is left just as the GPU speeds up again, where
+    /// batches gather a wait by themselves, and with both the title runs out of swapchain images.
+    ///
+    /// On a busy GPU a batch starts when the one before it ends, so overruns in a row add up: the cushion is for two.
+    /// It leaves out the longest, so one spike never builds one, as it is latency. It fades with the overruns' age and is
+    /// never above a third of a step or so.
+    fn observe(&mut self, now: Instant, waited: Duration, interval: Duration, step: Duration) -> Need {
+        if let Some(last) = self.last_done.replace(now) {
+            let took = now.saturating_duration_since(last);
+            if took >= Self::PAUSE {
+                self.recent.clear();
+                self.took.clear();
+            } else {
+                let over = took.saturating_sub(self.pace(interval));
+                let counts = over >= Self::NOISE && over <= interval && waited < step / 2;
+                if self.recent.len() == Self::RECENT {
+                    self.recent.pop_front();
+                }
+                self.recent.push_back(if counts { over } else { Duration::ZERO });
+                if self.took.len() == 3 {
+                    self.took.pop_front();
+                }
+                self.took.push_back(took);
+            }
+        }
+        let [mut longest, mut cushion, mut most_both, mut before] = [Duration::ZERO; 4];
+        for (age, &over) in (0..self.recent.len() as u32).rev().zip(&self.recent) {
+            longest = over.max(longest);
+            let half = Self::RECENT as u32 / 2;
+            let both = (over + over.min(before)) * (2 * half - age).min(half) / half;
+            before = over;
+            cushion = both.min(most_both).max(cushion);
+            most_both = both.max(most_both);
+        }
+        Need {
+            overrun: longest.min(step),
+            cushion: cushion.min(step * 7 / 20),
+            slower: self.pace(interval).saturating_sub(interval).saturating_sub(Self::NOISE),
+        }
+    }
+
+    /// The median of the last three batches, which one spike does not move, from the title's interval to half over it.
+    fn pace(&self, interval: Duration) -> Duration {
+        let [a, b, c] = [0, 1, 2].map(|n| self.took.get(n).copied());
+        let (Some(a), Some(b), Some(c)) = (a, b, c) else { return interval };
+        a.min(b).max(a.max(b).min(c)).clamp(interval, interval * 3 / 2)
+    }
+}
+
+/// How long real and generated frames recently took from their present to the screen, smoothed (seconds). A generated
+/// frame is presented as its batch completes, on an idle card, the real one while the card renders the next title frame,
+/// where the compositor's drawing takes longer. Even present calls then make uneven gaps on the screen.
+#[derive(Default)]
+struct OnScreen {
+    took: [Option<f64>; 2],
+    /// The last few of each kind. Only their median is smoothed: around a load a frame or two takes many times longer,
+    /// and would have real frames presented milliseconds early for the second after.
+    last: [std::collections::VecDeque<f64>; 2],
+}
+
+impl OnScreen {
+    const MEDIAN_OF: usize = 9;
+
+    fn observe(&mut self, generated: bool, took: Duration) {
+        if took >= Overrun::PAUSE {
+            return;
+        }
+        let last = &mut self.last[usize::from(generated)];
+        if last.len() == Self::MEDIAN_OF {
+            last.pop_front();
+        }
+        last.push_back(took.as_secs_f64());
+        if last.len() < Self::MEDIAN_OF {
+            return;
+        }
+        let mut sorted = [0.0; Self::MEDIAN_OF];
+        for (dst, &src) in sorted.iter_mut().zip(last.iter()) {
+            *dst = src;
+        }
+        sorted.sort_by(f64::total_cmp);
+        let took = sorted[Self::MEDIAN_OF / 2];
+        let smoothed = &mut self.took[usize::from(generated)];
+        *smoothed = Some(smoothed.map_or(took, |before| before + (took - before) / 32.0));
+    }
+
+    /// How much earlier to present the real frame, complete since its batch was, so it is shown half way between
+    /// generated ones. At most a third of a step: a frame the compositor cannot draw sooner gains nothing by more.
+    fn early(&self, step: Duration) -> Duration {
+        let [Some(real), Some(generated)] = self.took else { return Duration::ZERO };
+        Duration::from_secs_f64((real - generated).max(0.0)).min(step / 3)
+    }
+}
+
 #[derive(Default)]
 struct PacerState {
     /// In presentation order: a title frame's later generated frames, then its real frame.
@@ -1624,6 +1783,8 @@ struct PacerState {
     /// The refresh interval the last frame with a refresh of its own went out in, where presents keep to refresh slots.
     last_slot: Option<(VkSwapchainKHR, Duration, Instant)>,
     late: Duration,
+    overrun: Overrun,
+    on_screen: OnScreen,
     stats: Stats,
 }
 
@@ -1757,6 +1918,9 @@ struct Pacer {
 }
 
 impl Pacer {
+    /// The wait, in steps, a batch that [`Pending::stretches`] leaves to the next one at most, where its steps can give it back.
+    const MOST_WAIT: f64 = 0.6;
+
     fn start(ctx: Option<&'static VkContext>, mode: Mode) -> Result<(Arc<Self>, std::thread::JoinHandle<()>), String> {
         let pacer = Arc::new(Self {
             mode,
@@ -1791,8 +1955,16 @@ impl Pacer {
     /// Schedules all queued frames belonging to `ready` once its GPU batch has completed at `now`,
     /// preserving `state.next_due` across batch boundaries. A batch that waits for its turn is behind, up to an
     /// extra title frame: it gives back half of its wait, as far as its `spare` goes. One on time keeps its steps.
+    ///
+    /// A batch that [`Pending::stretches`] instead steps at the pace of the GPU ([`Overrun`]): a late one spreads its lateness
+    /// over its steps, and one that waits less than the cushion fills it slowly. A wait over the cushion is given back at
+    /// up to a fifth of a step per frame, and over [`Self::MOST_WAIT`] faster still: when the GPU speeds up, batches come
+    /// in quicker than the smoothed interval steps, and a wait of a step or more leaves the title without a swapchain
+    /// image, for which a frame would go out right behind the one before it.
     fn schedule_ready(state: &mut PacerState, ready: (VkSemaphore, u64), now: Instant) {
-        let Some((front_delay, spare)) = state.queue.iter().find(|p| p.ready == Some(ready)).map(|p| (p.delay, p.spare)) else {
+        let Some((front_delay, spare, step, stretches)) =
+            state.queue.iter().find(|p| p.ready == Some(ready)).map(|p| (p.delay, p.spare, p.step, p.stretches))
+        else {
             return;
         };
         let earliest = now + front_delay;
@@ -1800,11 +1972,58 @@ impl Pacer {
         let waited = front_due.saturating_duration_since(earliest);
         state.stats.waited.add(waited, None);
         let shown = state.queue.iter().filter(|p| p.ready == Some(ready)).count() as u32;
-        let cut = spare.min(waited / (2 * shown));
+        let late = state.next_due.map_or(Duration::ZERO, |next| earliest.saturating_duration_since(next));
+        let (grow, cut) = if stretches {
+            let Need { overrun, cushion, slower } = state.overrun.observe(now, waited, step * shown, step);
+            state.stats.overrun = state.stats.overrun.max(overrun);
+            state.stats.cushion.add(cushion, None);
+            let slower = slower / shown;
+            let (grow, cut) = if late.is_zero() {
+                let fill = spare.min(cushion.saturating_sub(waited) / (7 * shown));
+                // Gently while it is little, as every change of the steps is itself uneven.
+                let over = waited.saturating_sub(cushion);
+                let gentle = over / (if cushion.is_zero() { 2 } else { 4 } * shown);
+                let firm = over.saturating_sub(step / 20) * 4 / (5 * shown);
+                (slower + fill, gentle.max(firm).min(step / 5))
+            } else {
+                (slower.max(late.min(overrun) / shown), Duration::ZERO)
+            };
+            let left = (waited + grow * shown).saturating_sub(cut * shown);
+            let cut = cut + left.saturating_sub(step.mul_f64(Self::MOST_WAIT)) / shown;
+            // Each frame keeps a refresh of its own, and most of its step.
+            let gap = state.queue.front().map_or(Duration::ZERO, |p| state.min_gap(p.swapchain));
+            (grow, cut.min(grow + (step * 3 / 10).min(step.saturating_sub(gap))))
+        } else {
+            state.overrun = Overrun::default();
+            (Duration::ZERO, spare.min(waited / (2 * shown)))
+        };
+        if late >= Overrun::NOISE {
+            state.stats.late_by.add(late, None);
+        }
+        if grow > cut {
+            state.stats.stretched.add(grow.saturating_sub(cut), None);
+        } else if stretches && cut > grow {
+            state.stats.shortened.add(cut.saturating_sub(grow), None);
+        }
         for (k, p) in (0..).zip(state.queue.iter_mut().filter(|p| p.ready == Some(ready))) {
             p.ready = None;
-            p.due = front_due + p.delay.saturating_sub(front_delay + cut * k);
-            p.step = p.step.saturating_sub(cut);
+            p.due = front_due + (p.delay + grow * k).saturating_sub(front_delay + cut * k);
+            p.step = (p.step + grow).saturating_sub(cut);
+        }
+        // The step after the real frame takes what the one before it gives, so the next batch's turn stays where it was.
+        let early = if stretches && shown == 2 { state.on_screen.early(step) } else { Duration::ZERO };
+        if !early.is_zero()
+            && let Some(at) = state.queue.iter().position(|p| p.due == front_due && p.generated)
+            && let Some(real) = state.queue.get(at + 1).filter(|p| !p.generated)
+        {
+            // Still a refresh of its own.
+            let early = early.min(real.due.saturating_duration_since(front_due).saturating_sub(state.min_gap(real.swapchain)));
+            if let Some(due) = real.due.checked_sub(early) {
+                state.queue[at].step = state.queue[at].step.saturating_sub(early);
+                state.queue[at + 1].due = due;
+                state.queue[at + 1].step += early;
+                state.stats.early.add(early, None);
+            }
         }
     }
 
@@ -1882,6 +2101,8 @@ impl Pacer {
         } else {
             (kept_step, Duration::ZERO)
         };
+        // Only where a batch that waits also gives its wait back, so the stretch never piles up as latency.
+        let stretches = frame_catch_up() && !spare.is_zero();
         state.late = late;
         state.stats.step = step;
         state.stats.squeezed += (shown - kept) as u64;
@@ -1905,6 +2126,7 @@ impl Pacer {
                 delay,
                 step: if own { kept_step } else { Duration::ZERO },
                 spare,
+                stretches,
                 due: base + delay,
             });
         }
@@ -2001,14 +2223,20 @@ impl Pacer {
             }
         }
         let refresh = state.refresh(p.swapchain);
-        Self::settle_outcomes(&mut state.stats, refresh);
+        Self::settle_outcomes(&mut state.stats, &mut state.on_screen, refresh);
         let stats = &mut state.stats;
         stats.presents += 1;
         stats.generated += u64::from(p.generated);
         if !p.step.is_zero()
             && let Some(last) = stats.last.replace(start)
         {
-            stats.to[usize::from(p.generated)].add(start.saturating_duration_since(last), refresh);
+            let gap = start.saturating_duration_since(last);
+            stats.to[usize::from(p.generated)].add(gap, refresh);
+            if p.generated {
+                stats.before_generated.get_or_insert(gap);
+            } else if let Some(before) = stats.before_generated.take() {
+                stats.uneven.add(gap.abs_diff(before), None);
+            }
         }
         let since = *stats.since.get_or_insert(start);
         if start.saturating_duration_since(since) >= STATS_EVERY {
@@ -2046,6 +2274,14 @@ impl Pacer {
                 resets = RESETS.swap(0, Ordering::Relaxed),
                 refresh_ms = refresh.map_or(0.0, |r| r.as_secs_f64() * 1e3),
                 step_ms = s.step.as_secs_f64() * 1e3,
+                overrun_ms = s.overrun.as_secs_f64() * 1e3,
+                cushion_ms = ms(&s.cushion),
+                late_by_ms = ms(&s.late_by),
+                stretched_ms = ms(&s.stretched),
+                shortened_ms = ms(&s.shortened),
+                uneven_ms = ms(&s.uneven),
+                screen_uneven_ms = ms(&s.screen_uneven),
+                real_early_ms = ms(&s.early),
                 to_generated_ms = format_args!("{} within_refresh={}", generated.0, generated.1),
                 to_real_ms = format_args!("{} within_refresh={}", real.0, real.1),
                 "Frame generation: last 5 s of paced presents (gaps between present calls: mean [min, max])"
@@ -2054,7 +2290,7 @@ impl Pacer {
     }
 
     /// Matches the timing records read back since the last present with the presents that asked for them.
-    fn settle_outcomes(stats: &mut Stats, refresh: Option<Duration>) {
+    fn settle_outcomes(stats: &mut Stats, on_screen: &mut OnScreen, refresh: Option<Duration>) {
         for (id, outcome) in super::shown::outcomes() {
             while stats.inflight.front().is_some_and(|&(asked, ..)| asked < id) {
                 stats.inflight.pop_front();
@@ -2071,9 +2307,17 @@ impl Pacer {
                 None => stats.not_shown[usize::from(generated)] += 1,
                 Some(None) => stats.last_out = None,
                 Some(Some(out)) => {
-                    stats.to_screen[usize::from(generated)].add(out.saturating_duration_since(start), None);
-                    if let Some(last) = stats.last_out.replace(out) {
-                        stats.on_screen.add(out.saturating_duration_since(last), refresh.map(|r| r.saturating_sub(REFRESH_MARGIN)));
+                    let took = out.saturating_duration_since(start);
+                    stats.to_screen[usize::from(generated)].add(took, None);
+                    on_screen.observe(generated, took);
+                    let gap = stats.last_out.replace(out).map(|last| out.saturating_duration_since(last));
+                    if let Some(gap) = gap {
+                        stats.on_screen.add(gap, refresh.map(|r| r.saturating_sub(REFRESH_MARGIN)));
+                    }
+                    if generated {
+                        stats.out_before_generated = gap;
+                    } else if let (Some(before), Some(gap)) = (stats.out_before_generated.take(), gap) {
+                        stats.screen_uneven.add(gap.abs_diff(before), None);
                     }
                 }
             }
@@ -2208,6 +2452,8 @@ impl Pacer {
         state.apart = None;
         state.last_slot = None;
         state.late = Duration::ZERO;
+        state.overrun = Overrun::default();
+        state.on_screen = OnScreen::default();
         self.gone.notify_all();
     }
 }
@@ -3415,6 +3661,7 @@ mod tests {
             delay: Duration::ZERO,
             step: Duration::ZERO,
             spare: Duration::ZERO,
+            stretches: false,
             due: later,
         });
         pacer.wake.notify_one();

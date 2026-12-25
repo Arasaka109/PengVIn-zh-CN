@@ -15,6 +15,7 @@ const BLOCKS: usize = 1 << 12;
 const STEPS: usize = 32;
 const HELD: usize = 64;
 const STRETCH: u32 = 32;
+const PLACES: usize = 64;
 const RECORDING: u64 = u64::MAX;
 const GRAPHICS: u64 = 1 << 32;
 const FIRST: u64 = 1 << 33;
@@ -41,10 +42,12 @@ struct Take {
     steps: AtomicU32,
     generator: AtomicBool,
     blocks: [AtomicU32; HELD],
+    marks: [AtomicU32; PLACES],
 }
 
 struct Board {
     write: WriteMarker,
+    places: usize,
     memory: VkBufferAlloc,
     takes: Box<[Take]>,
     blocks: Box<[Block]>,
@@ -62,7 +65,8 @@ impl Board {
     fn new() -> Option<Self> {
         const NAME: &std::ffi::CStr = c"vkCmdWriteMarkerToMemoryAMD";
         let ctx = VkContext::opened()?;
-        let marks = matches!(ctx.driver_id, VK_DRIVER_ID_MESA_RADV | VK_DRIVER_ID_MESA_NVK)
+        let each_dispatch = ctx.driver_id == VK_DRIVER_ID_NVIDIA_PROPRIETARY;
+        let marks = (each_dispatch || matches!(ctx.driver_id, VK_DRIVER_ID_MESA_RADV | VK_DRIVER_ID_MESA_NVK))
             && ctx.extensions.buffer_marker;
         if !marks {
             return None;
@@ -71,7 +75,8 @@ impl Board {
             load_device_fn::<WriteMarker>(ctx.inst.get_device_proc_addr, ctx.device, NAME)
         };
         let write = tape::laid(found, NAME)?;
-        let bytes = 4 * TAKES;
+        let places = if each_dispatch { PLACES } else { 1 };
+        let bytes = 4 * TAKES * places;
         let memory = ctx
             .create_shared_buffer(
                 bytes as u64,
@@ -90,6 +95,7 @@ impl Board {
         tracing::info!("the card was lost in a recent session: it marks how far it gets");
         Some(Self {
             write,
+            places,
             memory,
             takes: (0..TAKES)
                 .map(|_| Take {
@@ -98,6 +104,7 @@ impl Board {
                     steps: AtomicU32::new(0),
                     generator: AtomicBool::new(false),
                     blocks: [const { AtomicU32::new(0) }; HELD],
+                    marks: [const { AtomicU32::new(0) }; PLACES],
                 })
                 .collect(),
             blocks: (0..BLOCKS)
@@ -112,13 +119,17 @@ impl Board {
         })
     }
 
+    fn place(&self, number: u64, position: u32) -> usize {
+        number as usize % TAKES * self.places + position as usize % self.places
+    }
+
     fn mark(&self, cmd: VkCommandBuffer, number: u64, position: u32) {
         let info = VkMemoryMarkerInfo {
             sType: VK_STRUCTURE_TYPE_MEMORY_MARKER_INFO_AMD,
             pNext: std::ptr::null(),
             stage: VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT,
             dst: VkDeviceAddressRange {
-                address: self.memory.device_address + 4 * (number % TAKES as u64),
+                address: self.memory.device_address + 4 * self.place(number, position) as u64,
                 size: 4,
             },
             flags: 0,
@@ -127,17 +138,27 @@ impl Board {
         unsafe { (self.write)(cmd, &info) };
     }
 
-    fn reached(&self, number: u64) -> Option<u32> {
-        let word = unsafe {
-            AtomicU32::from_ptr(
-                self.memory
-                    .mapped
-                    .cast::<u32>()
-                    .add(number as usize % TAKES),
-            )
-            .load(Acquire)
-        };
+    fn seen(&self, number: u64, position: u32) -> Option<u32> {
+        let at = self.place(number, position);
+        let word = unsafe { AtomicU32::from_ptr(self.memory.mapped.cast::<u32>().add(at)).load(Acquire) };
         (word >> 16 == reached_word(number, 0) >> 16).then_some(word & 0xffff)
+    }
+
+    fn reached(&self, number: u64) -> Option<u32> {
+        (0..self.places as u32).filter_map(|place| self.seen(number, place)).max()
+    }
+
+    fn late(&self, number: u64, take: &Take, reached: u32) -> Vec<Range<u32>> {
+        if self.places == 1 {
+            return Vec::new();
+        }
+        let mut marks: Vec<u32> = take.marks.iter().filter_map(|mark| mark.load(Acquire).checked_sub(1)).collect();
+        marks.sort_unstable();
+        marks
+            .windows(2)
+            .filter(|pair| pair[1] < reached && self.seen(number, pair[1]) != Some(pair[1]))
+            .map(|pair| pair[0]..pair[1])
+            .collect()
     }
 
     fn take(&self, number: u64) -> Option<&Take> {
@@ -306,7 +327,7 @@ impl Strokes {
         if cmd == 0 {
             return false;
         }
-        let marked = self.reach(cmd);
+        let marked = self.reach(cmd, graphics);
         self.also(graphics, calls, programs);
         marked
     }
@@ -320,7 +341,7 @@ impl Strokes {
     #[cold]
     fn own(&self, cmd: VkCommandBuffer, name: [u8; 4], part: u32) {
         if cmd != 0 {
-            self.reach(cmd);
+            self.reach(cmd, false);
             self.write(false, u64::from(self.steps.get()), own(name, part));
         }
     }
@@ -352,12 +373,13 @@ impl Strokes {
         true
     }
 
-    fn reach(&self, cmd: VkCommandBuffer) -> bool {
+    fn reach(&self, cmd: VkCommandBuffer, graphics: bool) -> bool {
         if self.begin(cmd) {
             return true;
         }
         let at = self.steps.get();
-        if at - self.marked.get() < STRETCH {
+        let stretch = if self.board.places != 1 && !graphics { 1 } else { STRETCH };
+        if at - self.marked.get() < stretch {
             return false;
         }
         self.mark(cmd, at);
@@ -371,6 +393,7 @@ impl Strokes {
         take.steps.store(0, Release);
         take.closed.store(RECORDING, Release);
         take.generator.store(self.generator, Release);
+        take.marks.iter().for_each(|mark| mark.store(0, Release));
         take.number.store(number, Release);
         self.number.set(number);
     }
@@ -378,7 +401,8 @@ impl Strokes {
     fn mark(&self, cmd: VkCommandBuffer, position: u32) {
         self.marked.set(position);
         self.unsaid.set(ALL_UNSAID);
-        if self.board.take(self.number.get()).is_some() {
+        if let Some(take) = self.board.take(self.number.get()) {
+            take.marks[position as usize % PLACES].store(position + 1, Release);
             self.board.mark(cmd, self.number.get(), position);
         }
     }
@@ -440,6 +464,7 @@ pub struct Recording {
     pub generator: bool,
     pub closed: Option<u64>,
     pub reached: Option<u32>,
+    pub late: Vec<Range<u32>>,
     pub count: u32,
     pub steps: Vec<Step>,
 }
@@ -476,11 +501,13 @@ impl Recording {
             }
         }
         let closed = take.closed.load(Acquire);
+        let reached = board.reached(number);
         let found = Self {
             number,
             generator: take.generator.load(Acquire),
             closed: (closed != RECORDING).then_some(closed),
-            reached: board.reached(number),
+            reached,
+            late: reached.map(|at| board.late(number, take, at)).unwrap_or_default(),
             count,
             steps,
         };
@@ -488,7 +515,7 @@ impl Recording {
     }
 
     pub fn finished(&self) -> bool {
-        self.reached.is_some_and(|at| at >= self.count)
+        self.reached.is_some_and(|at| at >= self.count) && self.late.is_empty()
     }
 
     pub fn standing(&self) -> Range<u32> {

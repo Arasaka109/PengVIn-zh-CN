@@ -11,7 +11,7 @@ use pengvin_gpu::vk::ffi::VK_UNIFIED_MEMORY_ABI_VERSION_PENGVIN;
 use pengvin_shader::NUMBERED_VERSION;
 use serde::{Deserialize, Serialize};
 
-use super::tool::{self, Need, module, tool};
+use super::tool::{self, Need, llvm_module, module, tool};
 use crate::run::Reporter;
 use crate::run::failure::{At, Failure};
 use crate::settings::{Family, Settings};
@@ -79,7 +79,7 @@ fn requirements(driver: Driver) -> Vec<Need> {
             tool("cbindgen", "cbindgen", "cbindgen", "cbindgen"),
             tool("llvm-config", "llvm clang", "llvm-devel clang-devel", "llvm-dev libclang-dev libclang-cpp-dev"),
             module("libelf", "libelf", "elfutils-libelf-devel", "libelf-dev"),
-            module("LLVMSPIRVLib", "spirv-llvm-translator", "spirv-llvm-translator-devel", "libllvmspirvlib-*-dev"),
+            llvm_module("LLVMSPIRVLib", "llvm spirv-llvm-translator", "llvm-devel spirv-llvm-translator-devel", "libllvmspirvlib-*-dev"),
             module("SPIRV-Tools", "spirv-tools", "spirv-tools-devel", "spirv-tools-dev|spirv-tools"),
         ]);
     }

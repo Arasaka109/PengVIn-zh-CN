@@ -492,6 +492,21 @@ close() {{
 probe() {{ for s in $(slots); do [ -n "$(driver "$s")" ] || echo "$s" > "$root/sys/bus/pci/drivers_probe" 2>/dev/null; done; }}
 load() {{ case $1 in nvidia) modprobe nvidia_drm && modprobe nvidia_uvm ;; nouveau) modprobe nouveau ;; file) {file} ;; none) true ;; esac && probe; }}
 drop() {{ for m in nvidia_drm nvidia_modeset nvidia_uvm nvidia nouveau; do if loaded "$m"; then rmmod "$m" || return 1; fi; done; }}
+widen() {{
+    for s in $(slots); do
+        card="$root/sys/bus/pci/devices/$s"
+        sizes=$(cat "$card/resource1_resize" 2>/dev/null) || continue
+        old=$(sed -n 2p "$card/resource" | {{ read -r from to _; echo $((($to - $from + 1) >> 20)); }})
+        new=$old
+        for n in $(seq 31 -1 0); do
+            [ $((1 << n)) -gt "$old" ] || break
+            [ $((0x$sizes >> n & 1)) = 1 ] || continue
+            if echo $n 2>/dev/null > "$card/resource1_resize"; then new=$((1 << n)); break; fi
+        done
+        [ "$new" = "$old" ] || log "the processor reaches $new MB of $s, up from $old MB"
+    done
+    return 0
+}}
 reach() {{
     wait_bound
     if [ "$1" = nvidia ] && ! bound; then
@@ -533,7 +548,7 @@ restore() {{
 }}
 move() {{
     claim "$1"
-    if drop && load "$1" && reach "$1"; then log "the NVIDIA cards run $(driver "$(slots | head -n 1)")"; return 0; fi
+    if drop && {{ [ "$1" = nvidia ] || widen; }} && load "$1" && reach "$1"; then log "the NVIDIA cards run $(driver "$(slots | head -n 1)")"; return 0; fi
     log "the switch failed with the cards on: $(now), so each goes back to the driver it had"
     close
     revive

@@ -428,6 +428,9 @@ impl Differing {
             (false, false) if named && !self.radv && !self.nvk => {
                 Some(if vendor == Some(Vendor::Nvidia) { Driver::Nvk } else { Driver::Radv })
             }
+            (false, false) if vendor == Some(Vendor::Nvidia) && target.driver.to_ascii_lowercase().contains("nouveau") => {
+                Some(Driver::Nvk)
+            }
             (false, false) => None,
         })
     }

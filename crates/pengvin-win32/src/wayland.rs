@@ -46,7 +46,9 @@ use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_ba
 
 use crate::x11::Pointer;
 
+mod answer;
 mod color;
+pub use answer::Question;
 pub use color::Luminance;
 
 type WlDisplay = c_void;

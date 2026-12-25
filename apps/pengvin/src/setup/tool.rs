@@ -34,6 +34,7 @@ enum Kind {
     Tool,
     Python,
     Module,
+    LlvmModule,
     Library,
     Header,
 }
@@ -50,6 +51,11 @@ pub const fn module(what: &'static str, arch: &'static str, fedora: &'static str
     Need { what, kind: Kind::Module, arch, fedora, debian }
 }
 
+/// A library built on LLVM, which Mesa takes only from the release of the LLVM it builds with.
+pub const fn llvm_module(what: &'static str, arch: &'static str, fedora: &'static str, debian: &'static str) -> Need {
+    Need { what, kind: Kind::LlvmModule, arch, fedora, debian }
+}
+
 /// A shared library the linker must find (`lib<what>.so`), checked via `pkg-config` or `cc -print-file-name`:
 /// Fedora splits `vulkan-loader-devel` from `vulkan-headers` and `vulkan-loader`, and a host without `pkg-config`
 /// still has `cc` to probe the unversioned `.so` symlink.
@@ -64,6 +70,13 @@ pub const fn header(what: &'static str, arch: &'static str, fedora: &'static str
 }
 
 impl Need {
+    fn name(&self) -> String {
+        match (self.kind, llvm_release()) {
+            (Kind::LlvmModule, Some([major, minor])) => format!("{} {major}.{minor}", self.what),
+            _ => self.what.to_owned(),
+        }
+    }
+
     fn there(&self, config: &PkgConfig) -> bool {
         match self.kind {
             Kind::Tool => on_path(self.what) || Path::new(SBIN).join(self.what).is_file(),
@@ -72,6 +85,17 @@ impl Need {
                 let mut probe = Command::new("pkg-config");
                 config.apply(&mut probe);
                 !on_path("pkg-config") || quiet(probe.args(["--exists", self.what]))
+            }
+            Kind::LlvmModule => {
+                let mut probe = Command::new("pkg-config");
+                config.apply(&mut probe);
+                match llvm_release() {
+                    Some([major, minor]) => {
+                        probe.args(["--exists", &format!("{} >= {major}.{minor}", self.what), &format!("{} < {major}.{}", self.what, minor + 1)])
+                    }
+                    None => probe.args(["--exists", self.what]),
+                };
+                !on_path("pkg-config") || quiet(&mut probe)
             }
             Kind::Library => has_library(self.what),
             Kind::Header => !on_path("cc") || compiles(&format!("#include <{}>\n", self.what)),
@@ -204,10 +228,20 @@ fn apt_shows(package: &str) -> Option<String> {
     output(show).ok()
 }
 
-fn apt_llvm() -> Option<String> {
+fn llvm_version() -> Option<String> {
     let mut config = Command::new("llvm-config");
     config.arg("--version");
-    let version = output(config).ok().or_else(|| {
+    output(config).ok()
+}
+
+fn llvm_release() -> Option<[u32; 2]> {
+    let version = llvm_version()?;
+    let mut numbers = version.trim().split('.').map(|part| part.parse().ok());
+    Some([numbers.next()??, numbers.next()??])
+}
+
+fn apt_llvm() -> Option<String> {
+    let version = llvm_version().or_else(|| {
         let shown = apt_shows("llvm-dev")?;
         let version = shown.lines().find_map(|line| line.strip_prefix("Version: "))?;
         Some(version.rsplit(':').next()?.to_owned())
@@ -244,7 +278,7 @@ pub(super) fn missing_for(lacking: &[&Need], distro: Option<Distro>) -> Option<M
     if lacking.is_empty() {
         return None;
     }
-    let what: Vec<&str> = lacking.iter().map(|need| need.what).collect();
+    let what: Vec<String> = lacking.iter().map(|need| need.name()).collect();
     let arch = packages(lacking, |need| need.arch);
     let fedora = packages(lacking, |need| need.fedora);
     let command = match distro {
@@ -296,7 +330,7 @@ fn check(needs: &[Need]) -> Result<PkgConfig, MissingPackages> {
     let mut config = PkgConfig::Inherited;
     let mut lacking = missing(&config);
     for (name, candidate) in [("PKG_CONFIG_LIBDIR", PkgConfig::SystemWithExtras), ("PKG_CONFIG_PATH", PkgConfig::System)] {
-        if !lacking.iter().any(|need| matches!(need.kind, Kind::Module)) {
+        if !lacking.iter().any(|need| matches!(need.kind, Kind::Module | Kind::LlvmModule)) {
             break;
         }
         if std::env::var_os(name).is_some() {
