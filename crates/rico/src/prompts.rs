@@ -170,7 +170,7 @@ pub(crate) fn pressed_picture(number: i32) -> Option<i32> {
     }
     let asked = u32::try_from(number).ok()?;
     let to = PRESSABLE.iter().find(|p| p.0 == asked).and_then(|p| Button::of_control(p.1))?;
-    match layout::pressed_by(to) {
+    match layout::pressed_by(to).map(|from| from.position(events::switch_labels())) {
         Some(from) if from == to => None,
         Some(from) => {
             let control = from.control()?;

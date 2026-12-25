@@ -4,7 +4,7 @@ export { GraphicsImpact, GraphicsHelp }
 import { Ink, Motion, Modal, Theme, Tone, Locale, Pressable, Glyph, Action, Button, ActionKind, Card, Toggle, Select, ChoiceList, MenuCard, Slider, Pill, PillVariant, Icon, TextLink, MonoText, TextField, PrimaryButton, Segmented, Row, Tab, IconButton, PageTitle, SectionTitle, BodyText, Caption } from "kit.slint";
 import { Optimizer, SetupChoice, GraphicsChange, TrialResult, OptimizerModal } from "optimizer.slint";
 export { Optimizer, SetupChoice, GraphicsChange, TrialResult }
-import { ModsPage, DropFolderModal, Mods, ModEntry, ModSetting, ModSettingKind, StylePack, KeroseneSettings, BlockKind, ReadmeBlock, ModPicture, BrowserMod, BrowserDep, BrowserStatus, BrowserSource } from "mods.slint";
+import { ModsPage, DropFolderModal, RemoveModsModal, Mods, ModEntry, ModSetting, ModSettingKind, StylePack, KeroseneSettings, BlockKind, ReadmeBlock, ModPicture, BrowserMod, BrowserDep, BrowserStatus, BrowserSource } from "mods.slint";
 export { Mods, ModEntry, ModSetting, ModSettingKind, StylePack, KeroseneSettings, BlockKind, ReadmeBlock, ModPicture, BrowserMod, BrowserDep, BrowserStatus, BrowserSource }
 import { ScrollView, ListView } from "kit.slint";
 import { LogPane } from "log.slint";
@@ -73,7 +73,7 @@ export struct LogItem { name: string, path: string, when: string, live: bool }
 // `own` for a file photo mode saved, which the launcher may delete; the phone camera's photos are the title's.
 export struct PhotoItem { path: string, when: string, thumb: image, own: bool }
 export struct BenchmarkSummary { shown: bool, fps: string, low: string, when: string, setup: string, best: string, best-when: string }
-export struct BenchmarkRunItem { id: string, name: string, when: string, preset: string, output: string, fps: string, low: string, delta: string, baseline: string, problem: string, instrumented: bool, replay: bool }
+export struct BenchmarkRunItem { id: string, name: string, when: string, preset: string, output: string, fps: string, low: string, shown: string, delta: string, baseline: string, problem: string, instrumented: bool, replay: bool }
 
 
 // One label of the Controls drawing and the button it points at, in drawing units. Align: 0 left, 1 centre, 2 right.
@@ -269,6 +269,8 @@ export global App {
     in property <string> shader-time;
     in property <string> shader-percent;
     out property <bool> preparing: root.shader-stage != "";
+    // The version of the build this launcher runs, like "0.3.1".
+    in property <string> version;
     in property <string> installed;
     // The installed build came from the unstable channel: the home page shows a moon in place of the sun.
     in property <bool> on-unstable;
@@ -339,6 +341,8 @@ export global App {
     in property <[RunFact]> benchmark-detail-frames;
     in property <[RunFact]> benchmark-detail-work;
     in-out property <bool> frame-options;
+    in property <bool> benchmark-frame-generation;
+    in property <bool> frame-generation;
     in property <[FrameBand]> benchmark-detail-bands;
     in property <string> benchmark-detail-graph-note;
     in property <string> benchmark-detail-graph-max;
@@ -2665,7 +2669,8 @@ component UpdateBuilds inherits HorizontalLayout {
     in property <string> target;
     alignment: start; spacing: Ink.space-2;
     if App.has-install: Caption { text: Locale.t("Installed"); vertical-alignment: center; }
-    if App.has-install: MonoText { text: App.installed; vertical-alignment: center; }
+    // The version is the running build's, so it waits for the restart onto a newly installed one.
+    if App.has-install: MonoText { text: App.restart-offered ? App.installed : App.version + " · " + App.installed; vertical-alignment: center; }
     if root.target != "" && root.target != App.installed: HorizontalLayout {
         padding-left: App.has-install ? Ink.space-4 : 0px; spacing: Ink.space-2;
         Caption { text: Locale.t("New build"); vertical-alignment: center; }
@@ -4016,7 +4021,7 @@ component HistoryCells inherits Rectangle {
         HorizontalLayout {
             spacing: Ink.space-2; horizontal-stretch: 1;
             if !root.heading && root.item.problem != "": VerticalLayout { alignment: center; Pill { label: Locale.t(root.item.problem); variant: PillVariant.warn; } }
-            Text { text: root.heading ? Locale.t("Upscaler") : root.item.preset; color: root.tone; font-size: root.size; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
+            Text { text: root.heading ? Locale.t("Upscaler") : root.item.preset + (root.item.shown != "" ? " (" + root.item.shown + " FPS)" : ""); color: root.tone; font-size: root.size; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
         }
         Text { text: root.heading ? Locale.t("Avg FPS") : root.item.fps != "" ? root.item.fps : "—"; width: 80px; color: root.heading || root.item.fps != "" ? root.tone : Ink.disabled; font-size: root.size; font-weight: root.heading ? Ink.medium : Ink.semibold; horizontal-alignment: right; vertical-alignment: center; }
         Text { text: root.heading ? Locale.t("1% low") : root.item.low != "" ? root.item.low : "—"; width: 74px; color: root.heading || root.item.low != "" ? root.tone : Ink.disabled; font-size: root.size; horizontal-alignment: right; vertical-alignment: center; }
@@ -4105,6 +4110,10 @@ component BenchmarkPage inherits Rectangle {
                 activate => { if App.frame-options { App.record-frames(root.save-images); } else { App.benchmark(); } }
             }
             if App.benchmarking: StopAction {}
+        }
+        if !App.frame-options && !App.benchmarking: HorizontalLayout { spacing: Ink.space-2; alignment: start;
+            VerticalLayout { alignment: center; Toggle { checked: App.frame-generation && App.benchmark-frame-generation; enabled: App.free && App.frame-generation; label: Locale.t("Frame generation"); toggled(on) => { App.set-switch("dev.benchmark_allow_fg", on); } } }
+            Caption { text: App.frame-generation ? Locale.t("Keep frame generation on; average FPS still counts only real frames.") : Locale.t("Frame generation is off in Settings."); vertical-alignment: center; }
         }
         if App.frame-options && !App.benchmarking: Card { VerticalLayout {
             padding: Ink.space-5; spacing: Ink.space-3;
@@ -5082,6 +5091,7 @@ export component AppWindow inherits FramedWindow {
         width: parent.width; height: parent.height;
         cancel: Nav.cancel; running: App.benchmarking; stopping: App.stopping;
         status: App.benchmark-status; force-available: App.force-available;
+        output: App.output; output-source: App.output-source;
         stop => { App.stop(); }
         force-stop => { App.force-stop(); }
     }
@@ -5108,6 +5118,10 @@ export component AppWindow inherits FramedWindow {
     }
     if Mods.drop-open: DropFolderModal {
         cancel: Nav.cancel;
+        width: parent.width; height: parent.height;
+    }
+    if Mods.remove-open: RemoveModsModal {
+        cancel: Nav.cancel; editable: App.free && !Mods.busy && !Mods.build-busy;
         width: parent.width; height: parent.height;
     }
     if Reports.review-open: ReviewModal {

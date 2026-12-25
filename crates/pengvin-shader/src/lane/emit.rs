@@ -83,6 +83,7 @@ pub(super) struct Emit<'a> {
     pub module: bool,
     in_heap: bool,
     pub short: bool,
+    settled: bool,
     feeds: crate::lane::maps::HashSet<V>,
     entry: u32,
     lanes: u32,
@@ -144,6 +145,7 @@ impl<'a> Emit<'a> {
             module: super::module(opts),
             in_heap: super::module(opts) && opts.texture_mirror(),
             short: false,
+            settled: false,
             feeds: Default::default(),
             entry,
             lanes: if opts.wave64 { 64 } else { 32 },
@@ -1258,7 +1260,11 @@ impl<'a> Emit<'a> {
     }
 
     fn come_abreast(&mut self) -> Result<(), Refused> {
-        let order = MEM_SEM_ACQUIRE_RELEASE | MEM_SEM_WORKGROUP_MEMORY;
+        let mut order = MEM_SEM_ACQUIRE_RELEASE | MEM_SEM_WORKGROUP_MEMORY;
+        // the fence before the wait lets earlier accesses end, the wait itself keeps later ones behind it
+        if std::mem::take(&mut self.settled) {
+            order |= MEM_SEM_UNIFORM_MEMORY | MEM_SEM_IMAGE_MEMORY;
+        }
         if halves(self.f, self.opts) <= 2 {
             self.wait(order);
             return Ok(());
@@ -1750,7 +1756,13 @@ impl<'a> Emit<'a> {
                     .collect();
                 self.b.define(if parts.len() == 1 { OP_COPY_OBJECT } else { OP_COMPOSITE_CONSTRUCT }, ty, id, &parts);
             }
-            Op::Abreast => self.wait(MEM_SEM_ACQUIRE_RELEASE | MEM_SEM_WORKGROUP_MEMORY),
+            Op::Abreast => self.come_abreast()?,
+            Op::Settle => {
+                let order = MEM_SEM_ACQUIRE_RELEASE | MEM_SEM_UNIFORM_MEMORY | MEM_SEM_IMAGE_MEMORY;
+                let (scope, order) = (self.k(SCOPE_WORKGROUP), self.k(order));
+                self.b.emit(OP_MEMORY_BARRIER, &[scope, order]);
+                self.settled = true;
+            }
             Op::Reduce(kind) | Op::ReduceHalf(kind) => {
                 self.b.add_capability(CAP_GROUP_NON_UNIFORM_ARITHMETIC);
                 let scope = self.scope();
@@ -2083,6 +2095,7 @@ impl<'a> Emit<'a> {
                 self.atomic(kind, texel, SCOPE_DEVICE, ids[1 + n], ids.get(2 + n).copied(), id);
             }
             Op::Barrier => {
+                self.settled = false;
                 self.wait(MEM_SEM_ACQUIRE_RELEASE | MEM_SEM_WORKGROUP_MEMORY | MEM_SEM_UNIFORM_MEMORY | MEM_SEM_IMAGE_MEMORY);
             }
             Op::Fence | Op::Reorder { .. } => {}

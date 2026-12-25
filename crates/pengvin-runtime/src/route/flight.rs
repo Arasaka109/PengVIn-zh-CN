@@ -825,6 +825,10 @@ pub struct BenchmarkResults {
     pub windows: Vec<pengvin_core::bench_stats::SegmentWindow>,
     /// The run's HUD level changes, frozen with its samples.
     pub hud_changes: Vec<(u64, pengvin_core::hud::Level)>,
+    /// Whether the measured part had generated frames, when known.
+    pub frame_generation: Option<bool>,
+    /// The measured average with the generated frames counted, for a run that kept frame generation on.
+    pub shown_fps: Option<f64>,
 }
 
 #[derive(Debug, Clone, Copy)]

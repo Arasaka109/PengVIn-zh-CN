@@ -94,6 +94,21 @@ impl Button {
         }
     }
 
+    /// Switch A is on the right and X is at the top. The same exchange maps
+    /// a prompt back to its physical position after reversing custom bindings.
+    pub(crate) fn position(self, switch_labels: bool) -> Self {
+        if !switch_labels {
+            return self;
+        }
+        match self {
+            Self::A => Self::B,
+            Self::B => Self::A,
+            Self::X => Self::Y,
+            Self::Y => Self::X,
+            other => other,
+        }
+    }
+
     fn level(self, state: &ControllerState) -> f32 {
         match self {
             Self::Lt => state.left_trigger,
@@ -159,12 +174,16 @@ pub fn pressed_by(to: Button) -> Option<Button> {
     Button::PHYSICAL.into_iter().find(|&from| sends(from) == to)
 }
 
-pub fn remap(state: ControllerState) -> ControllerState {
+pub fn remap(state: ControllerState, switch_labels: bool) -> ControllerState {
+    mapped(state, switch_labels, sends)
+}
+
+fn mapped(state: ControllerState, switch_labels: bool, binding: impl Fn(Button) -> Button) -> ControllerState {
     let physical = Button::PHYSICAL.iter().fold(0, |bits, button| bits | button.bit());
     let start = ControllerState { buttons: state.buttons & !physical, left_trigger: 0.0, right_trigger: 0.0, ..state };
     Button::PHYSICAL.into_iter().fold(start, |mut out, from| {
-        let level = from.level(&state);
-        match sends(from) {
+        let level = from.position(switch_labels).level(&state);
+        match binding(from) {
             Button::Lt => out.left_trigger = out.left_trigger.max(level),
             Button::Rt => out.right_trigger = out.right_trigger.max(level),
             to if level >= TRIGGER_PRESS => out.buttons |= to.bit(),

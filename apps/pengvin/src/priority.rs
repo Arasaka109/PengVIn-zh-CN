@@ -118,13 +118,7 @@ pub fn update() {
 
 fn as_root(on: bool, launcher: &Path) -> std::io::Result<Output> {
     let host = tool::host();
-    let mut command = if host == Path::new("/") {
-        Command::new(PKEXEC)
-    } else {
-        let mut command = Command::new("distrobox-host-exec");
-        command.arg(PKEXEC);
-        command
-    };
+    let mut command = tool::on_host(PKEXEC);
     let trusted = if on { installed(&host).is_some() } else { host.join(INSTALLED).is_file() };
     let mut copy = None;
     if trusted {

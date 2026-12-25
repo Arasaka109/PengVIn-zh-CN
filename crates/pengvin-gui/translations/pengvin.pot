@@ -1458,6 +1458,18 @@ msgid "Start Rush hour"
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
+msgid "Frame generation"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Keep frame generation on; average FPS still counts only real frames."
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Frame generation is off in Settings."
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
 msgid "10 frames per scene"
 msgstr ""
 
@@ -2102,6 +2114,22 @@ msgid "About {setting}"
 msgstr ""
 
 #: crates/pengvin-gui/ui/mods.slint
+msgid "Show all mods"
+msgstr ""
+
+#: crates/pengvin-gui/ui/mods.slint
+msgid "Show favorites only"
+msgstr ""
+
+#: crates/pengvin-gui/ui/mods.slint
+msgid "Remove from favorites"
+msgstr ""
+
+#: crates/pengvin-gui/ui/mods.slint
+msgid "Add to favorites"
+msgstr ""
+
+#: crates/pengvin-gui/ui/mods.slint
 msgid "Built in"
 msgstr ""
 
@@ -2130,7 +2158,19 @@ msgid "Search by mod, author or API"
 msgstr ""
 
 #: crates/pengvin-gui/ui/mods.slint
+msgid "By name"
+msgstr ""
+
+#: crates/pengvin-gui/ui/mods.slint
+msgid "Enabled first"
+msgstr ""
+
+#: crates/pengvin-gui/ui/mods.slint
 msgid "No matching mods"
+msgstr ""
+
+#: crates/pengvin-gui/ui/mods.slint
+msgid "No favorites yet"
 msgstr ""
 
 #: crates/pengvin-gui/ui/mods.slint
@@ -2155,6 +2195,10 @@ msgstr ""
 
 #: crates/pengvin-gui/ui/mods.slint
 msgid "Run logs"
+msgstr ""
+
+#: crates/pengvin-gui/ui/mods.slint
+msgid "Remove disabled mods ({count})"
 msgstr ""
 
 #: crates/pengvin-gui/ui/mods.slint
@@ -2270,6 +2314,14 @@ msgid "Search mods, authors or category"
 msgstr ""
 
 #: crates/pengvin-gui/ui/mods.slint
+msgid "Catalog order"
+msgstr ""
+
+#: crates/pengvin-gui/ui/mods.slint
+msgid "Newest first"
+msgstr ""
+
+#: crates/pengvin-gui/ui/mods.slint
 msgid "Loading catalog…"
 msgstr ""
 
@@ -2295,6 +2347,10 @@ msgstr ""
 
 #: crates/pengvin-gui/ui/mods.slint
 msgid "+{count} sources"
+msgstr ""
+
+#: crates/pengvin-gui/ui/mods.slint
+msgid "Updated {when}"
 msgstr ""
 
 #: crates/pengvin-gui/ui/mods.slint
@@ -2450,6 +2506,10 @@ msgid "Try a different name or author."
 msgstr ""
 
 #: crates/pengvin-gui/ui/mods.slint
+msgid "Star a mod to list it here."
+msgstr ""
+
+#: crates/pengvin-gui/ui/mods.slint
 msgid "Fix the config file to manage mods."
 msgstr ""
 
@@ -2527,6 +2587,22 @@ msgstr ""
 
 #: crates/pengvin-gui/ui/mods.slint
 msgid "Stop using it"
+msgstr ""
+
+#: crates/pengvin-gui/ui/mods.slint
+msgid "Remove {mod}?"
+msgstr ""
+
+#: crates/pengvin-gui/ui/mods.slint
+msgid "Remove {count} disabled mods?"
+msgstr ""
+
+#: crates/pengvin-gui/ui/mods.slint
+msgid "Needed by {mods}."
+msgstr ""
+
+#: crates/pengvin-gui/ui/mods.slint
+msgid "Settings are kept for the next install."
 msgstr ""
 
 #: crates/pengvin-gui/ui/optimizer.slint
@@ -5130,6 +5206,10 @@ msgid "Crashed the title in a 4K test on its own."
 msgstr ""
 
 #: apps/pengvin/src/gui/benchmark.rs
+msgid "Frame gen"
+msgstr ""
+
+#: apps/pengvin/src/gui/benchmark.rs
 msgid "Unreadable report"
 msgstr ""
 
@@ -5287,10 +5367,6 @@ msgstr ""
 
 #: apps/pengvin/src/gui/details.rs
 msgid "Render"
-msgstr ""
-
-#: apps/pengvin/src/gui/details.rs
-msgid "Frame generation"
 msgstr ""
 
 #: apps/pengvin/src/gui/details.rs
@@ -6250,6 +6326,10 @@ msgid "Couldn’t read log: {error}"
 msgstr ""
 
 #: apps/pengvin/src/gui/mod.rs
+msgid "With frame gen"
+msgstr ""
+
+#: apps/pengvin/src/gui/mod.rs
 msgid "Fastest 1% FPS"
 msgstr ""
 
@@ -6715,6 +6795,10 @@ msgstr ""
 
 #: apps/pengvin/src/gui/mods/offer.rs
 msgid "Switching it on takes a few minutes the first time."
+msgstr ""
+
+#: apps/pengvin/src/gui/mods/tidy.rs
+msgid "Removed {count} mods."
 msgstr ""
 
 #: apps/pengvin/src/gui/mods/update.rs
@@ -8154,11 +8238,15 @@ msgid "Invalid setting: {key}"
 msgstr ""
 
 #: apps/pengvin/src/gui/view.rs
-msgid "Requires game_scarlett_master.exe and shaders.rpf."
+msgid "Vulkan driver"
 msgstr ""
 
 #: apps/pengvin/src/gui/view.rs
-msgid "Vulkan driver"
+msgid "NVIDIA {version} is too old. Install 615 or newer."
+msgstr ""
+
+#: apps/pengvin/src/gui/view.rs
+msgid "Requires game_scarlett_master.exe and shaders.rpf."
 msgstr ""
 
 #: apps/pengvin/src/gui/view.rs
@@ -8267,6 +8355,10 @@ msgstr ""
 
 #: apps/pengvin/src/gui/view.rs
 msgid "Title folder not found"
+msgstr ""
+
+#: apps/pengvin/src/gui/view.rs
+msgid "NVIDIA driver too old"
 msgstr ""
 
 #: apps/pengvin/src/gui/view.rs

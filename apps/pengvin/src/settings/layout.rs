@@ -212,6 +212,7 @@ rows! {
             "input.light_bar_brightness" Both Live,
             "input.controller_icons" Launcher NextLaunch,
             "input.background_gamepad" Both NextLaunch,
+            "input.nintendo_by_label" Launcher NextLaunch,
         ],
         "Controller buttons": [
             "input.buttons.a" Both Live,

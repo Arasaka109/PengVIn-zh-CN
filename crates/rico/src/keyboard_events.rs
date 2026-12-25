@@ -4752,7 +4752,14 @@ pub enum PadKind {
 
 static PAD_KIND: AtomicU8 = AtomicU8::new(PadKind::Xbox as u8);
 
-pub fn pad_used(kind: PadKind) {
+static SWITCH_LABELS: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn switch_labels() -> bool {
+    SWITCH_LABELS.load(Relaxed)
+}
+
+pub fn pad_used(kind: PadKind, switch_labels: bool) {
+    SWITCH_LABELS.store(switch_labels, Relaxed);
     if PAD_KIND.swap(kind as u8, Relaxed) != kind as u8 {
         tracing::info!(target: "keyboard_events", ?kind, "prompts: the controller in use changed kind");
     }

@@ -149,6 +149,10 @@ impl HeapBudget {
         }
     }
 
+    pub fn least(self) -> u64 {
+        (self.reserve / 2).max(2 * self.headroom)
+    }
+
     pub fn available(self) -> u64 {
         self.free.saturating_sub(self.headroom)
     }

@@ -1,3 +1,4 @@
+mod abreast;
 mod alu;
 mod atomics;
 mod build;

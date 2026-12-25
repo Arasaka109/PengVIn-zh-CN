@@ -39,6 +39,12 @@ struct Stored {
     christmas_year: i32,
     /// Where updates come from.
     update_source: UpdateSource,
+    /// The starred mods, by id: the same mod is starred in the mods folder and in the catalog.
+    favorite_mods: std::collections::BTreeSet<String>,
+    /// The Installed list shows the mods that are on first, rather than every mod by name.
+    enabled_mods_first: bool,
+    /// The catalog shows what was updated last first, rather than its own order.
+    newest_mods_first: bool,
 }
 
 impl Default for Stored {
@@ -62,6 +68,9 @@ impl Default for Stored {
             christmas_splash: true,
             christmas_year: 0,
             update_source: UpdateSource::default(),
+            favorite_mods: std::collections::BTreeSet::new(),
+            enabled_mods_first: false,
+            newest_mods_first: false,
         }
     }
 }
@@ -221,6 +230,36 @@ impl Preferences {
 
     pub fn set_language(&mut self, code: &str) -> Result<(), Failure> {
         self.update(|stored| stored.language = code.to_owned())
+    }
+
+    pub fn favorite_mods(&self) -> &std::collections::BTreeSet<String> {
+        &self.stored.favorite_mods
+    }
+
+    pub fn set_favorite_mod(&mut self, id: &str, on: bool) -> Result<(), Failure> {
+        self.update(|stored| {
+            if on {
+                stored.favorite_mods.insert(id.to_owned());
+            } else {
+                stored.favorite_mods.remove(id);
+            }
+        })
+    }
+
+    pub fn enabled_mods_first(&self) -> bool {
+        self.stored.enabled_mods_first
+    }
+
+    pub fn set_enabled_mods_first(&mut self, on: bool) -> Result<(), Failure> {
+        self.update(|stored| stored.enabled_mods_first = on)
+    }
+
+    pub fn newest_mods_first(&self) -> bool {
+        self.stored.newest_mods_first
+    }
+
+    pub fn set_newest_mods_first(&mut self, on: bool) -> Result<(), Failure> {
+        self.update(|stored| stored.newest_mods_first = on)
     }
 
     pub fn snow(&self) -> bool {

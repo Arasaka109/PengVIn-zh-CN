@@ -1,6 +1,6 @@
 //! What stands between an NVIDIA card and NVK sharing the title's memory with it.
 
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -9,6 +9,7 @@ use object::Object;
 use pengvin_core::config::en;
 
 use super::driver::{Gpu, NVIDIA};
+use crate::setup::tool;
 
 /// The kernel side of an NVIDIA card, as NVK sees it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,10 +65,7 @@ fn module(sysfs: &Path, dev: &Path) -> Module {
     if name != "nouveau" {
         return Module::Other(name);
     }
-    let node = std::fs::read_dir(sysfs.join("drm")).ok().and_then(|entries| {
-        entries.flatten().map(|entry| entry.file_name()).find(|name| name.to_string_lossy().starts_with("renderD"))
-    });
-    let Some(file) = node.and_then(|node| OpenOptions::new().read(true).write(true).open(dev.join(node)).ok()) else {
+    let Some(file) = render_node(sysfs, dev) else {
         return Module::Unreadable;
     };
     match pengvin_linux::drm::nouveau_place_version(file.as_raw_fd()) {
@@ -75,6 +73,19 @@ fn module(sysfs: &Path, dev: &Path) -> Module {
         Err(libc::EINVAL) => Module::Standard,
         Err(_) => Module::Unreadable,
     }
+}
+
+fn render_node(sysfs: &Path, dev: &Path) -> Option<File> {
+    let mut entries = std::fs::read_dir(sysfs.join("drm")).ok()?.flatten().map(|entry| entry.file_name());
+    let node = entries.find(|name| name.to_string_lossy().starts_with("renderD"))?;
+    OpenOptions::new().read(true).write(true).open(dev.join(node)).ok()
+}
+
+pub fn lost_work(gpu: &Gpu) -> bool {
+    gpu.vendor == NVIDIA
+        && render_node(&gpu.sysfs, Path::new("/dev/dri"))
+            .and_then(|card| pengvin_linux::drm::nouveau_lost_channels(card.as_raw_fd()))
+            .is_some_and(|channels| channels > 0)
 }
 
 /// The kernel driver a card runs, or should run, as the switch names it.
@@ -237,7 +248,8 @@ fn quoted(text: &str) -> String {
 const SYSTEM_ICD_DIRS: [&str; 3] = ["/etc/vulkan/icd.d", "/usr/local/share/vulkan/icd.d", "/usr/share/vulkan/icd.d"];
 
 /// Whether the system has NVK for the desktop, not only PengVIn's own build.
-fn desktop_nvk(dirs: &[&str]) -> bool {
+fn desktop_nvk(host: &Path) -> bool {
+    let dirs = SYSTEM_ICD_DIRS.map(|dir| host.join(dir.trim_start_matches('/')));
     dirs.iter().filter_map(|dir| std::fs::read_dir(dir).ok()).flatten().flatten().any(|entry| {
         std::fs::read_to_string(entry.path()).is_ok_and(|manifest| manifest.contains("libvulkan_nouveau"))
     })
@@ -245,7 +257,7 @@ fn desktop_nvk(dirs: &[&str]) -> bool {
 
 /// The kernel a module was built for, from its vermagic.
 fn built_for(module: &str) -> Option<String> {
-    let out = Command::new("modinfo").args(["-F", "vermagic", module]).output().ok()?;
+    let out = tool::on_host("modinfo").args(["-F", "vermagic", module]).output().ok()?;
     let text = String::from_utf8_lossy(&out.stdout);
     text.split_whitespace().next().filter(|_| out.status.success()).map(str::to_owned)
 }
@@ -450,7 +462,7 @@ fn prepare(to: Driver, module: Option<&Path>) -> Result<Prepared, String> {
     let had: Vec<Driver> = cards.iter().map(|(_, driver)| *driver).collect();
     let kernel = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default().trim().to_owned();
     let machine = Machine {
-        desktop_nvk: desktop_nvk(&SYSTEM_ICD_DIRS),
+        desktop_nvk: desktop_nvk(&tool::host()),
         missing: ["nvidia_drm", "nvidia_uvm", "nouveau"].into_iter().filter(|name| built_for(name).is_none()).collect(),
         kernels: module.as_ref().map(|file| (built_for(&file.to_string_lossy()).unwrap_or_default(), kernel)),
         signed_only: signed_only(),
@@ -459,7 +471,7 @@ fn prepare(to: Driver, module: Option<&Path>) -> Result<Prepared, String> {
         return Err(refusal.to_string());
     }
     let back: Vec<_> = slots.iter().map(String::as_str).zip(had.iter().copied()).collect();
-    let display_manager = Command::new("systemctl")
+    let display_manager = tool::on_host("systemctl")
         .args(["cat", "display-manager.service"])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -483,7 +495,7 @@ pub fn ask(module: Option<&Path>) -> Asked {
     if waiting && module.is_some() {
         return Asked::Failed(en("A switch is still waiting for you to log in.").to_owned());
     }
-    let mut command = Command::new("pkexec");
+    let mut command = tool::on_host("pkexec");
     if waiting {
         command.args(["touch", BACK]);
     } else {
@@ -500,7 +512,7 @@ pub fn ask(module: Option<&Path>) -> Asked {
 
 /// Keeps the switch that is waiting, for a desktop that came back without a login screen.
 pub fn keep() -> Asked {
-    let mut command = Command::new("pkexec");
+    let mut command = tool::on_host("pkexec");
     command.args(["touch", KEEP]);
     as_root(command)
 }
@@ -525,11 +537,11 @@ fn as_root(mut command: Command) -> Asked {
 }
 
 fn sudo(args: &[&str]) -> bool {
-    Command::new("sudo").args(args).status().is_ok_and(|status| status.success())
+    tool::on_host("sudo").args(args).status().is_ok_and(|status| status.success())
 }
 
 pub fn undone() -> Option<&'static str> {
-    match std::fs::read_to_string(UNDONE).ok()?.trim() {
+    match std::fs::read_to_string(tool::host().join(UNDONE.trim_start_matches('/'))).ok()?.trim() {
         "late" => Some(en("Nobody kept the driver within 3 minutes, so NVIDIA’s came back.")),
         "failed" => Some(en("The switch failed, so NVIDIA’s driver came back.")),
         _ => None,
@@ -538,7 +550,7 @@ pub fn undone() -> Option<&'static str> {
 
 /// Whether a switch to Nouveau waits to be kept.
 pub fn pending() -> bool {
-    Command::new("systemctl").args(["is-active", "-q", UNIT]).status().is_ok_and(|status| status.success())
+    tool::on_host("systemctl").args(["is-active", "-q", UNIT]).status().is_ok_and(|status| status.success())
 }
 
 /// Switches the NVIDIA cards between NVIDIA's driver and Nouveau without a reboot: the desktop is stopped and

@@ -290,6 +290,7 @@ pub(super) enum Op {
     ReduceHalf(Reduce),
     Meet,
     Abreast,
+    Settle,
     QuadLane(u8),
     LaneXor(u8),
     Slope { down: bool, coarse: bool },
@@ -367,6 +368,7 @@ impl Op {
                 | Op::ReduceHalf(_)
                 | Op::Meet
                 | Op::Abreast
+                | Op::Settle
                 | Op::QuadLane(_)
                 | Op::LaneXor(_)
                 | Op::Slope { .. }
@@ -421,6 +423,7 @@ impl Op {
                 | Op::RayTake { .. }
                 | Op::Meet
                 | Op::Abreast
+                | Op::Settle
                 | Op::Demote
                 | Op::Leave
                 | Op::Barrier

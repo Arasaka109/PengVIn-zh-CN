@@ -324,6 +324,7 @@ impl ControllerWorker {
                         .connected(false)
                         .into_iter()
                         .filter(|(id, _)| pads.is_readable(*id))
+                        .map(|(id, state)| (id, pads.by_label(id, state)))
                         .collect();
                     let actions = input.poll(start.elapsed(), &connected);
                     let family = match input.hint_device(&connected) {

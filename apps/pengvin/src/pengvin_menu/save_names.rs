@@ -585,7 +585,7 @@ pub(super) fn take_boot_slot() -> Option<u32> {
 #[cfg(feature = "launcher")]
 fn boot_listing() -> String {
     let clean = |s: &str| s.replace(['\t', '\n', '\r'], " ");
-    let mut out = String::new();
+    let mut out = if pengvin_linux::input::switch_labels() { String::new() } else { "B\tposition\n".to_owned() };
     for (i, p) in xgamesave::playthroughs_list().iter().enumerate() {
         out += &format!("{}\t{}\n", if p.active { "A" } else { "P" }, clean(&p.name));
         for save in xgamesave::story_saves_of(i) {

@@ -171,7 +171,7 @@ pub fn scan_table_writes_ahead() {
     d3d12x::bindless_split::scan_table_writes_ahead();
 }
 
-pub use pengvin_vk::{AT_DEVICE_LOSS, frame_generation_running};
+pub use pengvin_vk::{AT_DEVICE_LOSS, frame_generation_running, generated_frames};
 
 pub fn lowest_descriptor_heap() -> usize {
     if d3d12x::descriptors::mirror::is_open() { pengvin_vk::vk::native_heap::LOWEST_HEAP } else { 0 }

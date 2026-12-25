@@ -37,6 +37,8 @@ mod rva {
     pub const CAMERA_ASPECT_CALLS: [usize; 5] = [0x417AB11, 0x4193A69, 0x418AAC9, 0x41798AA, 0x4163225];
     pub const FOV_ASPECT_DISP: usize = 0x4163244;
     pub const FOV_DEFAULT_ASPECT: usize = 0x615A1C0;
+    pub const LETTERBOX_ACTIVE_HOOK: usize = 0x1914897;
+    pub const LETTERBOX_CAVE: usize = 0x5F40F00;
 
 
     pub const FIT_HOOK: usize = 0x12A5002;
@@ -190,6 +192,7 @@ pub(crate) struct Boot {
     ui_px: u64,
     hud_addr: Option<usize>,
     menu_cave: bool,
+    letterbox_cave: bool,
 }
 
 /// The UI size the HUD scaling draws at for `rx`x`ry` (the output size when the HUD isn't scaled).
@@ -463,7 +466,7 @@ fn menu_cave(w: u32, h: u32, s: f64, state: usize) -> Vec<u8> {
     }
     c.extend(hex("56574883ec68e9"));
     c.extend(rel(rva::SETVP + 6, rva::MENU_CAVE + c.len() + 4));
-    assert!(c.len() <= rva::DEVICE_SLOT - rva::MENU_CAVE);
+    assert!(c.len() <= rva::LETTERBOX_CAVE - rva::MENU_CAVE);
     c
 }
 
@@ -764,6 +767,36 @@ fn fit_dialog_cave() -> Vec<u8> {
         .b("c5fa5f8198000000c5fa118198000000")
         .l("out").b("e9").to(rva::DESIGN_GETTER);
     a.resolve();
+    a.c
+}
+
+fn needs_letterbox_cave(aspect: f32) -> bool {
+    aspect > 16.0 / 9.0 + 0.01
+}
+
+/// Keeps `m_fAlpha` (`0x98C16CC`) running for script getters (`0x3214300`) and suppresses only
+/// `m_bActive` (`0x98C16D5`) when the live output aspect is at least as wide as the requested
+/// cutscene ratio in `xmm8` (`0x3238DE0`). Live size changes only rewrite the 4-byte aligned
+/// `f32` at `LETTERBOX_CAVE`.
+fn letterbox_cave(aspect: f32) -> Vec<u8> {
+    let mut a = Asm::new(rva::LETTERBOX_CAVE);
+    a.c.extend((aspect + 0.01).to_le_bytes());
+    a.b("08d8") // or al, bl
+        .b("20c8") // and al, cl
+        .b("84c0") // test al, al
+        .j("0f84", "done")
+        .b("c5fa1005") // vmovss xmm0, [rip + disp32] -> LETTERBOX_CAVE
+        .to(rva::LETTERBOX_CAVE)
+        .b("c4c1782ec0") // vucomiss xmm0, xmm8
+        .j("0f8a", "done") // jp done (unordered/NaN -> keep bars)
+        .j("0f82", "done") // jb done (output narrower than requested ratio -> keep bars)
+        .b("30c0") // xor al, al
+        .l("done")
+        .b("89f1") // mov ecx, esi
+        .b("e9")
+        .to(rva::LETTERBOX_ACTIVE_HOOK + 6);
+    a.resolve();
+    assert!(a.c.len() <= rva::DEVICE_SLOT - rva::LETTERBOX_CAVE);
     a.c
 }
 
@@ -1074,6 +1107,15 @@ fn patch_for_size(
         rel(rva::FOV_DEFAULT_ASPECT, rva::FOV_ASPECT_DISP + 4).to_vec(),
         rel(entry, rva::FOV_ASPECT_DISP + 4).to_vec(),
     ));
+    let letterbox_cave_installed = live.map_or_else(|| needs_letterbox_cave(aspect), |boot| boot.letterbox_cave);
+    if letterbox_cave_installed {
+        let cave = letterbox_cave(aspect);
+        patches.push((rva::LETTERBOX_CAVE, vec![0; cave.len()], cave));
+        let mut jmp = vec![0xe9];
+        jmp.extend(rel(rva::LETTERBOX_CAVE + 4, rva::LETTERBOX_ACTIVE_HOOK + 5));
+        jmp.push(0x90);
+        patches.push((rva::LETTERBOX_ACTIVE_HOOK, hex("08d820c889f1"), jmp));
+    }
 
     let fit = fit_dialog_cave();
     patches.push((rva::FIT_CAVE, vec![0; fit.len()], fit));
@@ -1183,6 +1225,7 @@ fn patch_for_size(
         ui_px: u64::from(uw) * u64::from(uh),
         hud_addr,
         menu_cave: hud_k.is_some_and(|k| k > 1.001),
+        letterbox_cave: letterbox_cave_installed,
     };
     tracing::info!(
         separate,
@@ -1208,6 +1251,7 @@ mod tests {
                 ui_px: u64::from(uw) * u64::from(uh),
                 hud_addr: k.map(|_| 0x7000_0000),
                 menu_cave: k.is_some_and(|k| k > 1.001),
+                letterbox_cave: needs_letterbox_cave(w as f32 / h as f32),
             }
         };
         let cases = [

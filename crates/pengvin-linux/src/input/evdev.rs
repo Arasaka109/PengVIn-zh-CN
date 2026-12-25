@@ -512,7 +512,7 @@ impl Pad {
         let sony = sony_driver || sdl_map::playstation(pad.found.vendor, pad.found.product);
         // Nintendo prompts for Switch-labelled pads: hid-nintendo's, Nintendo's, and those SDL's list types so.
         let nintendo =
-            !sony && (pad.found.driver == "hid-nintendo" || sdl_map::nintendo(pad.found.vendor, pad.found.product));
+            !sony && (matches!(pad.found.driver.as_str(), "nintendo" | "hid-nintendo") || sdl_map::nintendo(pad.found.vendor, pad.found.product));
         // `SDL_GAMECONTROLLERCONFIG` maps any pad. The community database maps a pad only on a driver that leaves
         // its buttons as HID button numbers with no names: a pad a driver names keeps the layout above.
         let database = hid_numbered(&pad.found.driver) && !sony_driver;
@@ -986,6 +986,19 @@ impl Controllers {
     /// Whether the pad's prompts show Nintendo Switch buttons: its ids name a Switch pad, or the player chose them.
     pub fn is_nintendo(&self, id: u64) -> bool {
         self.icons(id) == icons::Family::Nintendo
+    }
+
+    pub fn has_switch_labels(&self, id: u64) -> bool {
+        self.pads.iter().any(|pad| pad.id == id && pad.nintendo && pad.pad.found.vendor == NINTENDO)
+    }
+
+    pub fn by_label(&self, id: u64, state: ControllerState) -> ControllerState {
+        if !super::switch_labels() || !self.has_switch_labels(id) {
+            return state;
+        }
+        let swapped = [(super::A, super::B), (super::B, super::A), (super::X, super::Y), (super::Y, super::X)];
+        let faces = swapped.iter().fold(0, |bits, &(from, to)| if state.buttons & from != 0 { bits | to } else { bits });
+        ControllerState { buttons: state.buttons & !(super::A | super::B | super::X | super::Y) | faces, ..state }
     }
 
     fn icons(&self, id: u64) -> icons::Family {

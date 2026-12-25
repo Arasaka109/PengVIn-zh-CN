@@ -460,6 +460,7 @@ struct Sample {
     pads: [Option<PadState>; PADS],
     own: [u32; PADS],
     vendors: [PadVendor; PADS],
+    switch_labels: [bool; PADS],
     keys: Vec<KeyState>,
     marked: Vec<u8>,
     landing_key: bool,
@@ -981,6 +982,7 @@ impl Hub {
             mut pads,
             own,
             vendors,
+            switch_labels,
             mut keys,
             mut marked,
             landing_key,
@@ -1081,6 +1083,7 @@ impl Hub {
         let polled = Polled {
             pads,
             vendors,
+            switch_labels,
             keys,
             marked: &marked,
             benchmark_escape,
@@ -1138,6 +1141,7 @@ enum MouseSample {
 struct Polled<'a> {
     pads: [Option<PadState>; PADS],
     vendors: [PadVendor; PADS],
+    switch_labels: [bool; PADS],
     keys: Vec<KeyState>,
     marked: &'a [u8],
     benchmark_escape: bool,
@@ -1147,7 +1151,7 @@ struct Polled<'a> {
 
 impl State {
     fn poll(&mut self, devices: &[Device; DEVICES], polled: Polled<'_>) -> Vec<Event> {
-        let Polled { pads, vendors, keys, marked, benchmark_escape, landing_accept, mouse } = polled;
+        let Polled { pads, vendors, switch_labels, keys, marked, benchmark_escape, landing_accept, mouse } = polled;
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
         let mut keys = keys;
@@ -1387,21 +1391,22 @@ impl State {
                 pengvin_probe::Mutex::new([PadSeen::NONE; PADS]);
             let mut seen = SEEN.lock().unwrap_or_else(|p| p.into_inner());
             let mut claimed = None;
-            for ((slot, pad), vendor) in seen.iter_mut().zip(pads.iter()).zip(vendors) {
+            for (i, ((slot, pad), vendor)) in seen.iter_mut().zip(pads.iter()).zip(vendors).enumerate() {
                 if pad_claims(slot, pad.as_ref()) {
                     use rico::keyboard_events::PadKind;
-                    claimed = Some(match vendor {
+                    let kind = match vendor {
                         PadVendor::PlayStation => PadKind::PlayStation,
                         PadVendor::Switch => PadKind::Nintendo,
                         _ => PadKind::Xbox,
-                    });
+                    };
+                    claimed = Some((kind, switch_labels[i]));
                 }
             }
-            if let Some(kind) = claimed {
+            if let Some((kind, labels)) = claimed {
                 if route.preview {
                     mouse::release_preview(&mut stand_in);
                 }
-                rico::keyboard_events::pad_used(kind);
+                rico::keyboard_events::pad_used(kind, labels);
             }
         }
         let pad = pads.into_iter().flatten().fold(stand_in, merged);
@@ -3215,8 +3220,10 @@ mod x11_host {
             } else {
                 Vec::new()
             };
+            let labels = pengvin_linux::input::switch_labels();
+            let by_label = |id| labels && self.pads.has_switch_labels(id);
             let connected: Vec<_> = host.into_iter()
-                .map(|(id, state)| (id, title_pad(rico::pad::layout::remap(state)))).collect();
+                .map(|(id, state)| (id, title_pad(rico::pad::layout::remap(state, by_label(id))))).collect();
             let touring = pengvin_runtime::tour_pad();
             let driver = pengvin_runtime::route::driver_pad();
             let camera_nudge = pengvin_runtime::route::camera_nudge();
@@ -3246,6 +3253,7 @@ mod x11_host {
             // Seats whose whole input is blocked this poll (results, a mod's full block or swallow):
             // Create asks no camera change there.
             let mut blocked = [results; PADS];
+            let switch_labels = self.pad_slots.map(|seat| seat.is_some_and(by_label));
             let vendors = self.pad_slots.map(|seat| match seat {
                 Some(id) if self.pads.is_sony(id) => PadVendor::PlayStation,
                 Some(id) if self.pads.is_nintendo(id) => PadVendor::Switch,
@@ -3441,6 +3449,7 @@ mod x11_host {
                 pads: filtered,
                 own,
                 vendors,
+                switch_labels,
                 keys,
                 marked,
                 landing_key,
@@ -3512,6 +3521,7 @@ mod tests {
                 pads: host.pads,
                 own: host.own,
                 vendors: [PadVendor::Generic; PADS],
+                switch_labels: [false; PADS],
                 keys: host.keys.clone(),
                 marked: host.marked.clone(),
                 landing_key: false,

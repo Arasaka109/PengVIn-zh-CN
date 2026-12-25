@@ -1379,6 +1379,33 @@ impl Lane<'_> {
         part
     }
 
+    /// The console's reciprocal is rarely above the true value, and the title relies on that to compare two
+    /// sizes: it rounds `1968 * rcp(984)` up to get 2. NVIDIA's is one step too large for 984, which gives 3.
+    fn exact_quotient(&mut self, ty: Ty, a: V) -> V {
+        let bare = |f: &Func, mut v: V| {
+            while f.op(v) == Op::Bits {
+                v = f.args(v)[0];
+            }
+            v
+        };
+        let quotient = bare(&self.f, a);
+        let nvidia = self.opts.target.nvk_ir || self.opts.target.nvidia_shapes;
+        if !nvidia || ty != Ty::F32 || self.f.op(quotient) != Op::FMul {
+            return a;
+        }
+        let of = [0, 1].map(|k| bare(&self.f, self.f.args(quotient)[k]));
+        let Some(k) = of.iter().position(|&v| self.f.op(v) == Op::Rcp) else { return a };
+        let (by, over) = (of[k], self.f.args(quotient)[1 - k]);
+        let less = self.f.args(by)[0];
+        let less = self.f.pure(Op::FNeg, ty, &[less]);
+        let was = std::mem::replace(&mut self.f.exact, true);
+        let rest = self.f.pure(Op::Fma, ty, &[less, quotient, over]);
+        let near = self.f.pure(Op::Fma, ty, &[by, rest, quotient]);
+        self.f.exact = was;
+        let known = self.f.b(Op::FCmp(Cmp::Eq, true), &[near, near]);
+        self.f.select(known, near, quotient)
+    }
+
     fn float_op(&mut self, base: &str, v: &Valu, kind: Kind) -> Result<Option<V>, Refused> {
         let ty = if kind == Kind::Half { Ty::Half } else { Ty::F32 };
         let binary = match base {
@@ -1434,7 +1461,11 @@ impl Lane<'_> {
         };
         if let Some(op) = unary {
             let a = self.source(v, 0, kind)?;
-            let a = if matches!(op, Op::Sin | Op::Cos) { self.turned_once(ty, a) } else { a };
+            let a = match op {
+                Op::Sin | Op::Cos => self.turned_once(ty, a),
+                Op::Ceil => self.exact_quotient(ty, a),
+                _ => a,
+            };
             return Ok(Some(if op == Op::Fract { self.fraction(ty, a) } else { self.f.pure(op, ty, &[a]) }));
         }
         Ok(Some(match base {

@@ -88,10 +88,12 @@ const TRANSIENT_LEAST: u64 = 256 << 20;
 static TEXTURES_WAIT: AtomicU64 = AtomicU64::new(0);
 static GEOMETRY_WAITS: AtomicU64 = AtomicU64::new(0);
 static STREAMED_WAITS: AtomicU64 = AtomicU64::new(0);
+static STREAMED_OWED: AtomicU64 = AtomicU64::new(0);
 static STREAMED_ROOM: AtomicU64 = AtomicU64::new(0);
 
-pub fn streamed_wait(bytes: u64) {
+pub fn streamed_wait(bytes: u64, owed: u64) {
     STREAMED_WAITS.store(bytes, Ordering::Relaxed);
+    STREAMED_OWED.store(owed, Ordering::Relaxed);
 }
 
 pub fn take_streamed_room(bytes: u64) -> bool {
@@ -2598,6 +2600,7 @@ pub enum PagerRequest {
     Prefetch,
     Bind,
     Restore,
+    Share,
 }
 
 impl PagerHeap {
@@ -2609,11 +2612,11 @@ impl PagerHeap {
         if sample.evicted_vram != 0 || (sample.gtt_total != 0 && gtt_free < GTT_BIND_FLOOR) {
             return 0;
         }
-        let reserve = if matches!(request, PagerRequest::Restore)
+        let restores = matches!(request, PagerRequest::Restore)
             && self.rdna == crate::vk::host::Rdna::Rdna4
-            && (15 << 30..=16 << 30).contains(&self.capacity)
-        {
-            (self.budget.reserve / 2).max(2 * self.budget.headroom)
+            && (15 << 30..=16 << 30).contains(&self.capacity);
+        let reserve = if restores || matches!(request, PagerRequest::Share) {
+            self.budget.least()
         } else {
             self.budget.reserve
         };
@@ -4546,7 +4549,12 @@ impl Um {
         let ours = card_bytes(&snapshot.pools);
         let mut migration = load.migration(free, headroom, ours, tight());
         let ram_room = mirror.pressure.adjust(nvk::Policy::current(), &mut migration, physical, free, ours);
-        let Migration { settled, held, reserve, urgent, trim, keep_free } = migration;
+        let Migration { settled, held, mut reserve, urgent, trim, mut keep_free } = migration;
+        if let owed @ 1.. = STREAMED_OWED.load(Ordering::Relaxed) {
+            let more = (room.least() + owed.min(2 * RESIDENCY_STEP)).saturating_sub(reserve);
+            reserve += more;
+            keep_free += more;
+        }
         TIGHT.store(trim, Ordering::Relaxed);
         KEEP_FREE.store(keep_free, Ordering::Relaxed);
         if reserve > 2 * headroom {

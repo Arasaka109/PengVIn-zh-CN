@@ -913,6 +913,9 @@ pengvin_core::section! {
         #[title = "Background controller input"]
         #[help = "Keep the controller active when you switch to another window."]
         pub background_gamepad: bool = false,
+        #[title = "Use Switch button labels"]
+        #[help = "On Nintendo controllers, the button that says A accepts and B goes back. Turn it off if your controller has Xbox letters."]
+        pub nintendo_by_label: bool = true,
     }
     sections {
         pub buttons: Buttons,
@@ -1007,6 +1010,11 @@ pengvin_core::section! {
 }
 
 impl Driver {
+    /// Whether the player picked the driver, which then is theirs to try.
+    pub fn picked(&self) -> bool {
+        self.vulkan != Vulkan::Auto || self.overrides_icd()
+    }
+
     pub fn overrides_icd(&self) -> bool {
         self.env.keys().any(|key| {
             matches!(key.as_str(), "VK_DRIVER_FILES" | "VK_ICD_FILENAMES" | "VK_ADD_DRIVER_FILES")
@@ -2810,6 +2818,7 @@ pub fn install_title(settings: &Settings, decided: &Decided, measurement: bool) 
     pengvin_game::pad_effects::set_light_bar_color(s.input.light_bar_color);
     pengvin_game::pad_effects::set_light_bar_level(s.input.light_bar_level);
     pengvin_game::pad_effects::set_light_bar_brightness(s.input.light_bar_brightness);
+    pengvin_linux::input::set_switch_labels(s.input.nintendo_by_label);
     pengvin_linux::input::icons::set(s.input.controller_icons.icons());
     pengvin_game::haptics::set_controller_speaker(s.audio.controller_speaker);
     pengvin_gpu::console::set(s.title.console);

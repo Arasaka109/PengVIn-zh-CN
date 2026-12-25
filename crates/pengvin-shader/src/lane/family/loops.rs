@@ -330,7 +330,7 @@ fn touch(f: &Func, home: At, v: V) -> Option<Touch> {
     }
 }
 
-pub(super) fn touches(seen: &Seen) -> Vec<Touch> {
+pub(in crate::lane) fn touches(seen: &Seen) -> Vec<Touch> {
     seen.body().filter_map(|(b, v)| touch(seen.f, b, v)).collect()
 }
 

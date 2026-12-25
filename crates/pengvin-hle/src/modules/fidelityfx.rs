@@ -981,8 +981,8 @@ impl Session {
             (files.preset, files.reconstruction) = models;
             let mode = match quality {
                 Fsr4Preset::NativeAA => dlss::Quality::Dlaa,
-                Fsr4Preset::UltraQuality => dlss::Quality::UltraQuality,
-                Fsr4Preset::Quality => dlss::Quality::Quality,
+                // NGX refuses its own UltraQuality. Quality takes the larger render size.
+                Fsr4Preset::UltraQuality | Fsr4Preset::Quality => dlss::Quality::Quality,
                 Fsr4Preset::Balanced => dlss::Quality::Balanced,
                 Fsr4Preset::Performance => dlss::Quality::Performance,
                 Fsr4Preset::UltraPerformance => dlss::Quality::UltraPerformance,

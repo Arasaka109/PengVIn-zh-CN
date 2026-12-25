@@ -75,8 +75,11 @@ use super::pass::{self, Among};
 use super::{Literals, Refused, meet, refuse};
 use crate::spirv::{ShaderOptions, ShaderStage};
 
+pub(super) use ceu_copy::split_sum;
+pub(super) use ceu_lanes::Lanes;
+pub(super) use corpo_ways::Ways;
 pub(super) use craft::Craft;
-pub(super) use loops::{Does, Place, Sum, Tally, Touch, Turns};
+pub(super) use loops::{Does, Place, Sum, Tally, Touch, Turns, touches};
 
 const MOST_ROUNDS: usize = 8;
 const MOST_IDLE: u32 = 2;

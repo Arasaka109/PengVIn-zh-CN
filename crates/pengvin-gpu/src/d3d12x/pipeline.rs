@@ -1172,6 +1172,7 @@ impl Drop for Asked {
 struct Held(std::ptr::NonNull<PipelineState>);
 
 unsafe impl Send for Held {}
+unsafe impl Sync for Held {}
 
 impl Held {
     fn new(pso: &PipelineState) -> Self {

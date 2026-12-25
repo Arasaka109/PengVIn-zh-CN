@@ -64,7 +64,7 @@ pub(crate) struct Cli {
     export: Option<PathBuf>,
     /// Keep frame generation enabled during the benchmark (diagnostic run; records both base and shown/paced FPS).
     #[arg(long)]
-    pub(super) allow_fg: bool,
+    pub(crate) allow_fg: bool,
     /// Capture real FG inputs (color, depth, motion vectors, camera) to a `.pvfg` file during the measured segment for deterministic `fg-replay`.
     #[arg(long, value_name = "FILE")]
     capture_fg: Option<PathBuf>,

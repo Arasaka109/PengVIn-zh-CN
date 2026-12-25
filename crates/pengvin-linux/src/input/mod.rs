@@ -24,6 +24,16 @@ pub struct ControllerState {
     pub extras: u32,
 }
 
+static SWITCH_LABELS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+pub fn set_switch_labels(on: bool) {
+    SWITCH_LABELS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn switch_labels() -> bool {
+    SWITCH_LABELS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 // Extra buttons, as `PENGVIN_PAD_EXTRA_*`.
 /// Guide, PS or Home.
 pub const GUIDE: u32 = 1 << 0;

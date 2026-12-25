@@ -326,6 +326,10 @@ pub struct CatalogMod {
     pub name: String,
     #[serde(default)]
     pub version: String,
+    /// When this version came out, as `2026-12-24` or a full RFC 3339 time. A mod whose code the catalog
+    /// doesn't carry needs it to be dated: the others are dated by their folder ([`changed_folders`]).
+    #[serde(default)]
+    pub updated: String,
     #[serde(default)]
     pub author: String,
     #[serde(default)]
@@ -1159,8 +1163,47 @@ struct GtaHubCommit {
     id: String,
 }
 
+#[derive(Deserialize)]
+struct GtaHubEntry {
+    path: String,
+    last_commit_when: Option<String>,
+}
+
+fn gtahub_api() -> String {
+    format!("https://{}/api/v1/repos/{GTAHUB_REPOSITORY}", sources::GTAHUB_HOST)
+}
+
+/// When each folder of the built-in catalog's repository last changed as of `commit`, by its path, in
+/// seconds since 1970. The forge walks its history to answer, which takes longer than the catalog
+/// itself, so the catalog is shown without waiting for this.
+pub fn changed_folders(commit: &str) -> Result<HashMap<String, u64>> {
+    let (status, body) = curl_get(&format!("{}/contents?ref={commit}", gtahub_api()), "Accept: application/json", None)
+        .context("GTAHub folder dates")?;
+    ensure!(status == 200, "GTAHub returned HTTP {status} for the folder dates.");
+    let entries: Vec<GtaHubEntry> = serde_json::from_str(&body).context("unexpected GTAHub contents response")?;
+    Ok(entries.into_iter().filter_map(|entry| Some((entry.path, moment(&entry.last_commit_when?)?))).collect())
+}
+
+/// The seconds since 1970 of a date (its midnight, UTC) or an RFC 3339 time; `None` for anything else.
+pub fn moment(text: &str) -> Option<u64> {
+    let parsed: toml::value::Datetime = text.trim().parse().ok()?;
+    let date = parsed.date?;
+    // Years counted from March, so a leap day is a year's last.
+    let (year, month) = (i64::from(date.year), i64::from(date.month));
+    let (year, month) = if month > 2 { (year, month - 3) } else { (year - 1, month + 9) };
+    let days = year * 365 + year / 4 - year / 100 + year / 400 + (month * 153 + 2) / 5 + i64::from(date.day) - 719_469;
+    let clock = parsed.time.map_or(0, |time| {
+        i64::from(time.hour) * 3600 + i64::from(time.minute) * 60 + i64::from(time.second.unwrap_or(0))
+    });
+    let ahead = match parsed.offset {
+        Some(toml::value::Offset::Custom { minutes }) => i64::from(minutes) * 60,
+        _ => 0,
+    };
+    u64::try_from(days * 86_400 + clock - ahead).ok()
+}
+
 fn fetch_catalog_gtahub() -> Result<CatalogSnapshot> {
-    let api = format!("https://{}/api/v1/repos/{GTAHUB_REPOSITORY}", sources::GTAHUB_HOST);
+    let api = gtahub_api();
     let (status, body) = curl_get(&format!("{api}/branches/{GTAHUB_BRANCH}"), "Accept: application/json", None)
         .context("GTAHub mod catalog")?;
     match status {
@@ -2931,6 +2974,15 @@ fn kept_off(catalog: &Catalog, target: &str, mods_root: &Path) -> Result<Vec<Str
         .filter(|(id, key)| statuses.get(key).is_some_and(ModStatus::is_installed) && !switched_on(id))
         .map(|(id, _)| id)
         .collect())
+}
+
+/// Whether [`remove_mod`] would remove the package `id`: Browse installed it, so Browse can bring it back.
+pub fn removable(mods_root: &Path, id: &str) -> bool {
+    let folder = mods_root.join(id);
+    is_safe_segment(id)
+        && fs::symlink_metadata(&folder).is_ok_and(|meta| meta.is_dir())
+        && !folder.join(BUILTIN_MARK).is_file()
+        && folder.join(RECORD_FILE).is_file()
 }
 
 /// Removes a mod package the browser installed from `mods_root` while keeping its

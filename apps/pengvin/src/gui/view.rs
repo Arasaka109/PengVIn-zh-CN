@@ -694,6 +694,11 @@ pub fn checks(snapshot: &Snapshot) -> Vec<CheckItem> {
     let settings = &loaded.resolved.settings;
     let problems: &[Failure] = loaded.plan.as_ref().err().map_or(&[], Vec::as_slice);
     let mut checks: Vec<CheckItem> = problems.iter().map(|problem| {
+        if matches!(problem, Failure::Driver(_)) && let Some(version) = loaded.driver.outdated(settings) {
+            let mut item = check(en("Vulkan driver"), en("NVIDIA {version} is too old. Install 615 or newer.").to_owned(), Mark::Problem, CheckAction::None);
+            item.detail_value = s(version);
+            return item;
+        }
         let (title, detail, action) = match problem {
             Failure::Game(_) => {
                 let detail = match &settings.game {
@@ -855,7 +860,9 @@ pub fn headline(snapshot: &Snapshot) -> &'static str {
                 en("Title folder not found")
             }
         }
-        Err(problems) if problems.iter().any(|problem| matches!(problem, Failure::Driver(_))) => en("Vulkan driver not found"),
+        Err(problems) if problems.iter().any(|problem| matches!(problem, Failure::Driver(_))) => {
+            if loaded.driver.outdated(&loaded.resolved.settings).is_some() { en("NVIDIA driver too old") } else { en("Vulkan driver not found") }
+        }
         Err(_) => en("Not ready"),
     }
 }

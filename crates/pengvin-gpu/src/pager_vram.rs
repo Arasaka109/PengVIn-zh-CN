@@ -44,6 +44,9 @@ pengvin_core::switch!(SMALL_BLOCK_RESERVE = "dev.gpu.small_block_reserve", Nvk, 
 pengvin_core::switch!(STREAMED_RETURNS = "dev.gpu.streamed_returns", Always, Live,
     "Streamed models that fell into RAM go back to the card once it has room. Off, each stays in RAM until the title frees it.");
 
+pengvin_core::switch!(STREAMED_SHARE = "dev.gpu.streamed_share", NvidiaAndNvk, Live,
+    "Streamed models keep an eighth of a full card and other memory leaves it instead. Off, they are the first to leave.");
+
 /// A block of the pager's backing, moved whole.
 pub const BLOCK: usize = 2 << 20;
 /// Card memory made at once.
@@ -52,6 +55,7 @@ const BLOCKS_PER_SLAB: u32 = (SLAB / BLOCK) as u32;
 const GROWTH: u64 = SLAB as u64;
 const REUSE_HEADROOM: u64 = 1 << 30;
 const REUSE_LIMIT: u64 = 2 << 30;
+const SHORT_AT_MOST: Duration = Duration::from_secs(2);
 pub const SPARE_BLOCKS: usize = GROWTH as usize / BLOCK;
 const FEW_BLOCKS: usize = 8;
 static REFILLER: OnceLock<std::thread::Thread> = OnceLock::new();
@@ -150,6 +154,12 @@ struct Budget {
     above_floor: bool,
     ceiling: u64,
     retain: u64,
+    share: u64,
+    short: Option<Instant>,
+}
+
+fn share_of(heap: &PagerHeap) -> u64 {
+    if STREAMED_SHARE.on() { heap.capacity / 8 / GROWTH * GROWTH } else { 0 }
 }
 
 impl Budget {
@@ -161,6 +171,7 @@ impl Budget {
         issued: u64,
         pager_card: bool,
         restorable: u64,
+        held: u64,
     ) {
         let previous = self.sampled.replace(now);
         let recently_above = std::mem::take(&mut self.above_floor)
@@ -169,13 +180,21 @@ impl Budget {
         self.retain = 0;
         let gtt_tight = sample.gtt_deficit() != 0;
         let gtt_free = sample.gtt_total.saturating_sub(sample.gtt_used);
+        self.share = heap.as_ref().map_or(0, share_of);
+        let lack = self.share.saturating_sub(held);
         let mut placement_room = 0;
+        let mut owed = 0;
+        let mut short = sample.displaced() != 0;
         let (room, urgent, evicting) = heap.as_ref().map_or((0, false, sample.displaced() != 0), |card| {
             let heap = card.budget;
             let free = sample.card_free(heap.free);
             let room = free.saturating_sub(heap.reserve);
             let floor = heap.headroom + GROWTH;
             self.above_floor = free >= floor;
+            short |= free < heap.headroom / 2;
+            if pager_card && lack != 0 {
+                owed = lack.min(card.room(sample, PagerRequest::Share)) / GROWTH * GROWTH;
+            }
             if self.above_floor && pager_card {
                 let request = if restorable > room { PagerRequest::Restore } else { PagerRequest::Bind };
                 placement_room = card.room(sample, request);
@@ -196,21 +215,27 @@ impl Budget {
             && sample.vram_total >= 11 << 30
             && sample.evicted_vram == 0
             && room >= REUSE_HEADROOM + GROWTH
-            && heap.is_some_and(|heap| heap.rdna == crate::vk::host::Rdna::Rdna2)
+            && heap.as_ref().is_some_and(|heap| heap.rdna == crate::vk::host::Rdna::Rdna2)
         {
             self.retain = issued.min(REUSE_LIMIT.saturating_sub(issued)) / GROWTH * GROWTH;
         }
+        self.short = if short { self.short.or(Some(now)) } else { None };
+        let waited = self.short.is_some_and(|since| now.duration_since(since) >= SHORT_AT_MOST);
+        let keeps = !waited && self.share != 0 && held <= self.share;
         let room = if sample.evicted_vram == 0 { room } else { 0 };
         let preallocate = self.preallocation.limit(now, if gtt_tight { 0 } else { room });
         let place = self.placement.limit(now, placement_room);
         let place = place.min(room.max(restorable));
-        self.pressure = if urgent || evicting {
+        self.pressure = if (urgent || evicting) && !keeps {
             Pressure::Drain
         } else if preallocate != 0 {
             self.ceiling += preallocate;
             Pressure::Open
         } else if place != 0 {
             self.ceiling += place;
+            Pressure::OnDemand
+        } else if owed != 0 {
+            self.ceiling += owed;
             Pressure::OnDemand
         } else {
             Pressure::Tight
@@ -772,7 +797,7 @@ pub fn refresh_budget(pager_card: bool) -> Pressure {
         use pengvin_core::diagnostics::perf::shared::Gauge;
         pengvin_core::diagnostics::perf::title::gauge(Gauge::PagerBytes, s.counts.slab_bytes);
         pengvin_core::diagnostics::perf::title::gauge(Gauge::PagerSkips, s.counts.budget_skips);
-        s.budget.update(Instant::now(), sample, heap, issued, pager_card, s.restorable());
+        s.budget.update(Instant::now(), sample, heap, issued, pager_card, s.restorable(), s.counts.slab_bytes);
         if s.budget.pressure != Pressure::Drain {
             s.draining_slab = None;
         }
@@ -838,7 +863,9 @@ fn grant() -> Result<Grant, Bind> {
         if let Some(g) = s.take(s.budget.pressure) {
             Source::Free(g)
         } else if let Some(bytes) = s.reserve_slab() {
-            let request = if s.budget.pressure == Pressure::OnDemand && s.allocating <= s.restorable() {
+            let request = if s.counts.slab_bytes + s.allocating <= s.budget.share {
+                PagerRequest::Share
+            } else if s.budget.pressure == Pressure::OnDemand && s.allocating <= s.restorable() {
                 PagerRequest::Restore
             } else {
                 PagerRequest::Bind
@@ -907,20 +934,21 @@ pub unsafe fn bind_live(Reserved(g): Reserved, a: usize, b: usize) -> Bind {
 }
 
 pub fn returns_one() -> bool {
+    let (pressure, keeps) = store(|s| (s.budget.pressure, s.counts.slab_bytes < s.budget.share));
     STREAMED_RETURNS.on()
-        && matches!(store(|s| s.budget.pressure), Pressure::Open | Pressure::OnDemand)
-        && crate::um::take_streamed_room(BLOCK as u64)
+        && matches!(pressure, Pressure::Open | Pressure::OnDemand)
+        && (keeps || crate::um::take_streamed_room(BLOCK as u64))
 }
 
 pub fn wait_in_ram(blocks: usize) {
     const ROOM: u64 = 4 * GROWTH;
-    let waits = if blocks == 0 {
-        0
-    } else {
-        let held = store(|s| s.counts.slab_bytes);
-        crate::um::pager_heap().map_or(0, |heap| (heap.capacity / 6).saturating_sub(held).min(ROOM).min((blocks * BLOCK) as u64))
-    };
-    crate::um::streamed_wait(waits);
+    let (waits, owed) = crate::um::pager_heap().filter(|_| blocks != 0).map_or((0, 0), |heap| {
+        let (held, share) = store(|s| (s.counts.slab_bytes, s.budget.share));
+        let asked = (blocks * BLOCK) as u64;
+        let owed = share.saturating_sub(held).min(asked.next_multiple_of(GROWTH));
+        ((heap.capacity / 6).saturating_sub(held).min(ROOM).min(asked), owed)
+    });
+    crate::um::streamed_wait(waits, owed);
 }
 
 fn show_block(g: Grant, b: usize) -> Bind {

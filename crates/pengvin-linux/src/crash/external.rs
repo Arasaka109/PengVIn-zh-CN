@@ -28,7 +28,7 @@ pub const WAITS: usize = 32;
 pub const HOLDS: usize = 16 * 1024;
 pub const PATH: usize = 512;
 pub const PLACE: usize = 256;
-pub const UNSENT: usize = 320;
+pub const UNSENT: usize = 768;
 pub const NAME: usize = 16;
 pub const STACK: usize = 32 * 1024;
 

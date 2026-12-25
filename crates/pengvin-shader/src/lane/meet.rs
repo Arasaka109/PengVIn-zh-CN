@@ -622,17 +622,17 @@ fn ready(f: &Func, b: At, v: V) -> usize {
 }
 
 pub(super) fn abreast(f: &mut Func, opts: &ShaderOptions) -> bool {
-    if halves(f, opts) > 2 {
-        return true;
-    }
     let g = Graph::of(f);
-    let live = needed(f, &g.order);
     let dark = torn(f, &g, &spread(f, Among::Group));
-    let all = fences(f, &g, &live, &dark);
-    if !all.inside.is_empty() {
-        return false;
+    if halves(f, opts) <= 2 {
+        let live = needed(f, &g.order);
+        let all = fences(f, &g, &live, &dark);
+        if !all.inside.is_empty() {
+            return false;
+        }
+        stand_abreast(f, all.before);
     }
-    stand_abreast(f, all.before);
+    super::abreast::stand(f, opts, &dark);
     true
 }
 
@@ -1157,6 +1157,7 @@ pub(super) fn join(f: &mut Func, opts: &ShaderOptions, plain: bool) -> Result<us
     if !shared.before.is_empty() {
         stops.extend(shared.near);
     }
+    stops.extend(super::abreast::near(f, opts, &dark));
     let mut gates: Vec<(V, At)> = Vec::new();
     for &b in &g.order {
         if let End::If(c, yes, no) = f.blocks[b as usize].end
@@ -1223,6 +1224,7 @@ pub(super) fn join(f: &mut Func, opts: &ShaderOptions, plain: bool) -> Result<us
         let stops = fences(f, &g, &live, &dark).before;
         made += stand_abreast(f, stops);
     }
+    made += super::abreast::stand(f, opts, &dark);
     if !plain {
         super::exchange::pack(f);
     }

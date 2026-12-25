@@ -371,7 +371,7 @@ impl Policy {
         self.menu_open.store(open, Ordering::Release);
         let interval_ns = st.interval();
         drop(st);
-        let generated = crate::vk::framegen::generated() + crate::vk::dlssg::generated_frames();
+        let generated = crate::generated_frames();
         tracing::info!(open, interval_ns, frame = crate::frame::current(), generated, "menu frame pacing");
     }
 

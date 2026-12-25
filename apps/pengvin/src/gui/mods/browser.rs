@@ -1,9 +1,11 @@
 //! Community Mod Browser UI controller for the Mods page.
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, UNIX_EPOCH};
 
 use pengvin_gui::locale::en;
 use pengvin_gui::slint::{Image, ModelRc};
@@ -11,7 +13,7 @@ use pengvin_gui::{BrowserDep, BrowserMod, BrowserSource, BrowserStatus, ModEntry
 
 use super::icon;
 use super::super::{App, post, s, view, worded};
-use super::{byline, count, kept};
+use super::{ago, byline, count, kept};
 use crate::mod_browser::{
     self, Catalog, CatalogMod, CatalogSnapshot, InstallMode, ModStatus, Origin, SourceKind,
     dependents_of_cached, resolve_install_plan_cached, scan_statuses, sources,
@@ -36,6 +38,24 @@ pub(super) struct BrowserState {
     pub file_problem: String,
     /// The icons the catalog gives its mods, decoded once per catalog.
     pub icons: HashMap<String, Image>,
+    /// When each folder of the built-in catalog last changed ([`mod_browser::changed_folders`]). They
+    /// come after the catalog; until then those of the load before stand.
+    pub dates: HashMap<String, u64>,
+}
+
+/// What the catalog's list is narrowed to.
+struct Search {
+    query: String,
+    category: Option<String>,
+    /// The starred mods, when only they are listed.
+    favorites: Option<BTreeSet<String>>,
+}
+
+impl Search {
+    fn finds(&self, item: &CatalogMod) -> bool {
+        self.favorites.as_ref().is_none_or(|favorites| favorites.contains(&item.id))
+            && matches_browser(item, &self.query, self.category.as_deref())
+    }
 }
 
 /// What an install from the catalog does.
@@ -60,6 +80,13 @@ pub(super) struct BrowserLoad {
 }
 
 impl BrowserState {
+    /// When `item` was last updated, in seconds since 1970: what its catalog says, or when its folder
+    /// changed, whichever is later. An added source's folders are not the built-in catalog's.
+    fn updated(&self, item: &CatalogMod) -> Option<u64> {
+        let folder = self.dates.get(&item.path).filter(|_| item.origin_key.is_empty()).copied();
+        mod_browser::moment(&item.updated).max(folder)
+    }
+
     fn sources_file(&self) -> PathBuf {
         self.sources_file.clone().unwrap_or_else(sources::sources_file)
     }
@@ -249,8 +276,30 @@ impl App {
         self.off_thread(
             false,
             move || mod_browser::fetch_all(source, &links, prune, &cancel),
-            move |app, snapshot| app.browser_loaded(id, snapshot, file_problem),
+            move |app, snapshot| {
+                app.browser_loaded(id, snapshot, file_problem);
+                app.browser_date(id);
+            },
         );
+    }
+
+    /// Finds out when the mods of load `id`'s built-in catalog were last updated, then shows it.
+    fn browser_date(&self, id: u64) {
+        let commit = match &self.mods.borrow().browser {
+            browser if browser.loading_id != id => return,
+            browser => browser.snapshot.as_ref().filter(|found| found.source == SourceKind::GtaHub).map(|found| found.commit.clone()),
+        };
+        let Some(commit) = commit.filter(|commit| !commit.is_empty()) else { return };
+        self.off_thread(false, move || mod_browser::changed_folders(&commit), move |app, found| {
+            if app.mods.borrow().browser.loading_id != id {
+                return;
+            }
+            match found {
+                Ok(dates) => app.mods.borrow_mut().browser.dates = dates,
+                Err(why) => return tracing::warn!("mod catalog dates: {why:#}"),
+            }
+            app.show_browser(None);
+        });
     }
 
     /// Starts a load from `source`: stops the load it replaces, reads the sources file, and lists
@@ -377,30 +426,50 @@ impl App {
         self.rescan_browser(None);
     }
 
-    fn browser_search(&self) -> (String, Option<String>) {
+    fn browser_search(&self) -> Search {
         let ui = self.mods_ui();
         let at = usize::try_from(ui.get_browser_category()).unwrap_or(0);
         let category = if at > 0 { self.mods.borrow().browser.categories.get(at).cloned() } else { None };
-        (ui.get_browser_query().to_lowercase(), category)
+        let favorites = ui.get_browser_favorites_only().then(|| self.state.borrow().preferences.favorite_mods().clone());
+        Search { query: ui.get_browser_query().to_lowercase(), category, favorites }
     }
 
     /// Filters and renders the browser list purely from the cached catalog and status map, choosing
     /// the entry `select_key` ([`CatalogMod::key`]) when given.
     pub(super) fn show_browser(&self, select_key: Option<String>) {
         let ui = self.mods_ui();
-        let (query, category) = self.browser_search();
+        let search = self.browser_search();
+        let state = self.state.borrow();
+        let favorites = state.preferences.favorite_mods();
         let shelf = self.mods.borrow();
         let Some(snapshot) = shelf.browser.snapshot.as_ref() else {
             return;
         };
         let has_root = shelf.root.is_some();
 
-        let shown: Vec<BrowserMod> = snapshot
+        let mut found: Vec<_> = snapshot
             .catalog
             .mods
             .iter()
-            .filter(|item| matches_browser(item, &query, category.as_deref()))
-            .map(|item| to_browser_mod(snapshot, item, &shelf.browser.statuses, has_root, &shelf.all, shelf.browser.icons.get(&item.key())))
+            .filter(|item| search.finds(item))
+            .map(|item| (shelf.browser.updated(item), item))
+            .collect();
+        if state.preferences.newest_mods_first() {
+            // The undated go last, and mods updated together keep the catalog's order.
+            found.sort_by_key(|&(updated, _)| Reverse(updated));
+        }
+        let shown: Vec<BrowserMod> = found
+            .into_iter()
+            .map(|(updated, item)| {
+                let when = updated.and_then(|at| UNIX_EPOCH.checked_add(Duration::from_secs(at)));
+                let (updated, updated_count) = when.map(ago).unwrap_or_default();
+                BrowserMod {
+                    favorite: favorites.contains(&item.id),
+                    updated: s(updated),
+                    updated_count,
+                    ..to_browser_mod(snapshot, item, &shelf.browser.statuses, has_root, &shelf.all, shelf.browser.icons.get(&item.key()))
+                }
+            })
             .collect();
 
         let wanted = select_key.unwrap_or_else(|| ui.get_browser_chosen().key.to_string());
@@ -411,6 +480,7 @@ impl App {
         ui.set_browser_items(view::model(shown));
         ui.set_browser_chosen(chosen);
         drop(shelf);
+        drop(state);
         self.fill_browser_relations();
     }
 
@@ -458,7 +528,7 @@ impl App {
     }
 
     pub(super) fn browser_select_id(&self, key: &str) {
-        let (query, category) = self.browser_search();
+        let search = self.browser_search();
         let visible = self
             .mods
             .borrow()
@@ -466,11 +536,12 @@ impl App {
             .snapshot
             .as_ref()
             .and_then(|snap| snap.catalog.entry(key))
-            .is_some_and(|item| matches_browser(item, &query, category.as_deref()));
+            .is_some_and(|item| search.finds(item));
         if !visible {
             let ui = self.mods_ui();
             ui.set_browser_query(s(""));
             ui.set_browser_category(0);
+            ui.set_browser_favorites_only(false);
         }
         self.show_browser(Some(key.to_owned()));
     }

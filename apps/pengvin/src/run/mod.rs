@@ -577,6 +577,7 @@ fn played(
         None
     };
     let _awake = record::keep_gpus_awake(&plan.gpus);
+    let lost_before = plan.gpus.iter().any(nouveau::lost_work);
     let steps = plan.steps();
     let unit = format!("pengvin-shaders-{}", std::process::id());
     let preparing = diagnostics.as_ref().map(|_| std::time::Instant::now());
@@ -798,7 +799,7 @@ fn played(
     {
         Some(record::Cause::MapLimit { most })
     } else {
-        record::cause(outcome, &kernel_report, &lost_why, rebar_off)
+        record::cause(outcome, &kernel_report, &lost_why, rebar_off, lost_before)
     };
     if outcome == Outcome::DeviceLost && matches!(cause, None | Some(record::Cause::NeedsRestart)) && !wanted.evidence {
         hung::lost();

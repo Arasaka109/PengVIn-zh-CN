@@ -45,6 +45,11 @@ pub fn nouveau_keep_ram_in_l2(fd: RawFd) -> bool {
     nouveau_parameter(fd, NOUVEAU_GETPARAM_PENGVIN_RAM_IN_L2, 1) == Ok(1)
 }
 
+pub fn nouveau_lost_channels(fd: RawFd) -> Option<u64> {
+    const NOUVEAU_GETPARAM_PENGVIN_LOST_CHANNELS: u64 = 0x5056_470b;
+    nouveau_getparam(fd, NOUVEAU_GETPARAM_PENGVIN_LOST_CHANNELS).ok()
+}
+
 pub fn nouveau_reused_bytes(fd: RawFd) -> Option<u64> {
     nouveau_getparam(fd, NOUVEAU_GETPARAM_PENGVIN_PAGE_REFS).ok()
 }

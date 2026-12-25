@@ -19,6 +19,10 @@ const NVIDIA_LIBRARY: &str = "libGLX_nvidia.so.0";
 pub(crate) const NVIDIA_CACHE: &str = "__GL_SHADER_DISK_CACHE";
 pub(crate) const NVIDIA_CACHE_COMPATIBILITY: &str = "__GL_SHADER_DISK_CACHE_FORMAT_COMPATIBILITY";
 const WIDE_CACHE_RELEASE: u32 = 580;
+/// The oldest release of NVIDIA's driver with VK_KHR_device_address_commands, which every draw needs.
+const NVIDIA_OLDEST: u32 = 615;
+// NVIDIA's Vulkan developer drivers got the extension long before the releases did.
+const NVIDIA_DEVELOPER: &str = "595.44.";
 const NVIDIA_GENERATOR: &str = "__GL_B730C21A";
 const NVIDIA_COMPILER: &str = "__GL_F9092C03";
 const NVIDIA_COMPILER_RELEASE: u32 = 620;
@@ -114,8 +118,16 @@ pub(crate) fn nvidia_version_text() -> Option<String> {
     std::fs::read_to_string(NVIDIA_VERSION).ok()
 }
 
+fn nvidia_module() -> Option<String> {
+    Some(std::fs::read_to_string("/sys/module/nvidia/version").ok()?.trim().to_owned())
+}
+
+fn release(version: &str) -> Option<u32> {
+    version.split('.').next()?.parse().ok()
+}
+
 fn nvidia_release() -> Option<u32> {
-    std::fs::read_to_string("/sys/module/nvidia/version").ok()?.split('.').next()?.parse().ok()
+    release(&nvidia_module()?)
 }
 
 fn nvidia_version() -> Option<String> {
@@ -387,7 +399,17 @@ impl Driver {
         }
     }
 
+    /// The version of NVIDIA's own driver, picked in the settings and too old for the title. Auto leads to NVK instead.
+    pub fn outdated(&self, settings: &Settings) -> Option<String> {
+        let version = nvidia_module().filter(|version| !version.starts_with(NVIDIA_DEVELOPER))?;
+        let old = release(&version)? < NVIDIA_OLDEST;
+        (old && settings.driver.picked() && self.is_proprietary_nvidia(settings)).then_some(version)
+    }
+
     pub fn problem(&self, settings: &Settings) -> Option<String> {
+        if let Some(version) = self.outdated(settings) {
+            return Some(format!("NVIDIA driver {version} is too old. Install {NVIDIA_OLDEST} or newer."));
+        }
         let icd = self.icd.as_ref()?;
         if icd.is_file() {
             return None;

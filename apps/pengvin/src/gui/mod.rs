@@ -571,9 +571,12 @@ impl App {
             app.set_checks_mark(view::checks_mark(&check_items, is_ready));
             app.set_checks(view::model(check_items));
             app.set_performance_history(snapshot.loaded.as_ref().is_ok_and(|l| l.resolved.settings.run.performance_history));
+            app.set_benchmark_frame_generation(snapshot.loaded.as_ref().is_ok_and(|l| l.resolved.settings.dev.benchmark_allow_fg));
+            app.set_frame_generation(snapshot.loaded.as_ref().is_ok_and(|l| l.resolved.settings.display.frame_generation != crate::settings::FrameGeneration::Off));
             pengvin_linux::input::icons::set(snapshot.loaded.as_ref().map_or(Default::default(), |l| {
                 l.resolved.settings.input.controller_icons.icons()
             }));
+            pengvin_linux::input::set_switch_labels(snapshot.loaded.as_ref().map_or(true, |l| l.resolved.settings.input.nintendo_by_label));
             app.set_ready(is_ready);
             app.set_console_mode(i32::from(state.console() == Console::SeriesX));
             app.set_headline(s(view::headline(snapshot)));
@@ -1074,17 +1077,16 @@ impl App {
 
     fn show_output(&self) {
         let app = self.app();
-        if app.get_setup_open() {
+        let page = app.get_page();
+        if app.get_setup_open()
+            || matches!(page, Page::Setup | Page::Updates | Page::Benchmark)
+            || matches!(self.state.borrow().activity, Activity::Benchmarking(BenchmarkMode::Tuning { .. }))
+        {
             let state = self.state.borrow();
             app.set_output(s(logs::shown(state.output.lines(), "", None)));
         }
-        match app.get_page() {
-            Page::Setup | Page::Updates | Page::Benchmark => {
-                let state = self.state.borrow();
-                app.set_output(s(logs::shown(state.output.lines(), "", None)));
-            }
-            Page::Logs if self.state.borrow().opened == Opened::Live => self.show_log(),
-            _ => {}
+        if page == Page::Logs && self.state.borrow().opened == Opened::Live {
+            self.show_log();
         }
     }
 
@@ -1125,13 +1127,14 @@ impl App {
             best_when: s(best_when),
         }));
         let runs = rows.into_iter().map(|row| BenchmarkRunItem {
+            preset: s(row.setup()),
             id: s(row.id),
             name: s(row.name),
             when: s(row.when),
             output: s(row.output),
-            preset: s(details::upscaler(&row.preset)),
             fps: s(row.fps.map_or_else(String::new, |fps| format!("{fps:.1}"))),
             low: s(row.low.map_or_else(String::new, |low| format!("{low:.1}"))),
+            shown: s(row.shown.map_or_else(String::new, |shown| format!("{shown:.1}"))),
             delta: s(row.delta.map_or_else(String::new, |delta| format!("{delta:+.1}%"))),
             baseline: s(row.baseline),
             problem: s(row.problem),
@@ -1185,6 +1188,7 @@ impl App {
         app.set_benchmark_detail_fps(view::model(vec![
             fps(en("Median FPS"), median, true),
             fps(en("Average FPS"), measurements.mean_fps, median.is_none()),
+            fps(en("With frame gen"), report.shown_fps, false),
             fps(en("1% low FPS"), measurements.low_1_percent_fps, false),
             fps(en("Fastest 1% FPS"), measurements.fastest_1_percent_fps.filter(|_| rush.is_none()), false),
             fps(en("0.1% low FPS"), measurements.low_0_1_percent_fps, false),
@@ -1549,6 +1553,7 @@ impl App {
             }
             Activity::Benchmarking(mode) => {
                 app.set_benchmark_status(s(en("Starting benchmark…")));
+                let allow_fg = app.get_benchmark_frame_generation();
                 let tuning = match mode {
                     BenchmarkMode::Tuning { full, automatic } => {
                         Some(self.tuning_job(full, automatic))
@@ -1566,6 +1571,7 @@ impl App {
                             config.as_deref(),
                             profile.as_deref(),
                             mode,
+                            allow_fg,
                             &reporter,
                         )),
                     };
@@ -3478,6 +3484,7 @@ fn assemble(ui: AppWindow, preferences: Preferences, config: Option<PathBuf>, pr
     ui.global::<Ink>().set_snow(preferences.snow());
     ui.global::<Ink>().set_christmas_splash(preferences.christmas_splash());
     show_update_source(&ui, preferences.update_source());
+    ui.global::<Ui>().set_version(s(env!("CARGO_PKG_VERSION")));
     let notices = Notices {
         enabled: preferences.notify_updates(),
         channel: preferences.update_channel(),

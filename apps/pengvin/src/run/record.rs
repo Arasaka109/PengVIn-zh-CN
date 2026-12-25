@@ -156,13 +156,13 @@ impl Cause {
 }
 
 /// The cause of a device loss: the kernel log's refused submissions, or the title's own word on the loss.
-pub fn cause(outcome: Outcome, kernel: &KernelReport, lost_why: &[&str], unreached: bool) -> Option<Cause> {
+pub fn cause(outcome: Outcome, kernel: &KernelReport, lost_why: &[&str], unreached: bool, lost_before: bool) -> Option<Cause> {
     if outcome != Outcome::DeviceLost {
         return None;
     }
     let full = kernel.out_of_memory || lost_why.iter().any(|why| why.contains(pengvin_gpu::d3d12x::RAM_SIDE_FULL));
     match (full, unreached) {
-        (false, _) => kernel.compute_dead.then_some(Cause::NeedsRestart),
+        (false, _) => (kernel.compute_dead || lost_before).then_some(Cause::NeedsRestart),
         (true, false) => Some(Cause::GpuMemory),
         (true, true) => Some(Cause::GpuMemoryRebarOff),
     }

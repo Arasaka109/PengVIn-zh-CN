@@ -7,7 +7,7 @@ use super::Seen;
 use crate::native::ResourceType;
 use crate::spirv::{DispatchRows, ShaderOptions};
 
-pub(super) struct Ways<'a> {
+pub(in crate::lane) struct Ways<'a> {
     seen: &'a Seen<'a>,
     facts: Vec<Rc<Facts>>,
     spots: Vec<usize>,

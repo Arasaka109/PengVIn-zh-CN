@@ -465,7 +465,7 @@ pub(super) fn like(f: &Func, a: V, b: V, loose: &impl Fn(V, V) -> bool, pairs: &
     false
 }
 
-pub(super) fn split_sum(seen: &Seen, sum: &Sum) -> (Sum, Sum) {
+pub(in crate::lane) fn split_sum(seen: &Seen, sum: &Sum) -> (Sum, Sum) {
     let even = |v: V| seen.even(v, Among::Group);
     let (still, moving): (Vec<_>, Vec<_>) = sum.terms.iter().copied().partition(|term| even(term.0));
     (Sum { terms: still, fixed: sum.fixed }, Sum { terms: moving, fixed: 0 })

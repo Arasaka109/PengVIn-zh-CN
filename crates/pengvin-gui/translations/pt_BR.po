@@ -2204,6 +2204,22 @@ msgid "About {setting}"
 msgstr "Sobre {setting}"
 
 #: crates/pengvin-gui/ui/mods.slint
+msgid "Show all mods"
+msgstr "Mostrar todos os mods"
+
+#: crates/pengvin-gui/ui/mods.slint
+msgid "Show favorites only"
+msgstr "Mostrar só os favoritos"
+
+#: crates/pengvin-gui/ui/mods.slint
+msgid "Remove from favorites"
+msgstr "Remover dos favoritos"
+
+#: crates/pengvin-gui/ui/mods.slint
+msgid "Add to favorites"
+msgstr "Adicionar aos favoritos"
+
+#: crates/pengvin-gui/ui/mods.slint
 msgid "Built in"
 msgstr "Integrado"
 
@@ -2232,8 +2248,20 @@ msgid "Search by mod, author or API"
 msgstr "Buscar por mod, autor ou API"
 
 #: crates/pengvin-gui/ui/mods.slint
+msgid "By name"
+msgstr "Por nome"
+
+#: crates/pengvin-gui/ui/mods.slint
+msgid "Enabled first"
+msgstr "Ativados primeiro"
+
+#: crates/pengvin-gui/ui/mods.slint
 msgid "No matching mods"
 msgstr "Nenhum mod encontrado"
+
+#: crates/pengvin-gui/ui/mods.slint
+msgid "No favorites yet"
+msgstr "Nenhum favorito ainda"
 
 #: crates/pengvin-gui/ui/mods.slint
 msgid "Reading mods…"
@@ -2258,6 +2286,10 @@ msgstr "Escolher pasta"
 #: crates/pengvin-gui/ui/mods.slint
 msgid "Run logs"
 msgstr "Logs de execução"
+
+#: crates/pengvin-gui/ui/mods.slint
+msgid "Remove disabled mods ({count})"
+msgstr "Remover mods desativados ({count})"
 
 #: crates/pengvin-gui/ui/mods.slint
 msgid "Stop using folder"
@@ -2372,6 +2404,14 @@ msgid "Search mods, authors or category"
 msgstr "Buscar mods, autores ou categoria"
 
 #: crates/pengvin-gui/ui/mods.slint
+msgid "Catalog order"
+msgstr "Ordem do catálogo"
+
+#: crates/pengvin-gui/ui/mods.slint
+msgid "Newest first"
+msgstr "Mais recentes"
+
+#: crates/pengvin-gui/ui/mods.slint
 msgid "Loading catalog…"
 msgstr "Carregando o catálogo…"
 
@@ -2398,6 +2438,10 @@ msgstr "+1 fonte"
 #: crates/pengvin-gui/ui/mods.slint
 msgid "+{count} sources"
 msgstr "+{count} fontes"
+
+#: crates/pengvin-gui/ui/mods.slint
+msgid "Updated {when}"
+msgstr "Atualizado {when}"
 
 #: crates/pengvin-gui/ui/mods.slint
 msgid "Remove {mod} from your mods folder?"
@@ -2569,6 +2613,10 @@ msgid "Try a different name or author."
 msgstr "Tente outro nome ou autor."
 
 #: crates/pengvin-gui/ui/mods.slint
+msgid "Star a mod to list it here."
+msgstr "Marque um mod com a estrela para ele aparecer aqui."
+
+#: crates/pengvin-gui/ui/mods.slint
 msgid "Fix the config file to manage mods."
 msgstr "Corrija o arquivo de configuração para gerenciar os mods."
 
@@ -2647,6 +2695,22 @@ msgstr "Parar de usar esta pasta?"
 #: crates/pengvin-gui/ui/mods.slint
 msgid "Stop using it"
 msgstr "Parar de usar"
+
+#: crates/pengvin-gui/ui/mods.slint
+msgid "Remove {mod}?"
+msgstr "Remover {mod}?"
+
+#: crates/pengvin-gui/ui/mods.slint
+msgid "Remove {count} disabled mods?"
+msgstr "Remover {count} mods desativados?"
+
+#: crates/pengvin-gui/ui/mods.slint
+msgid "Needed by {mods}."
+msgstr "Necessário para {mods}."
+
+#: crates/pengvin-gui/ui/mods.slint
+msgid "Settings are kept for the next install."
+msgstr "As configurações ficam guardadas para a próxima instalação."
 
 #: crates/pengvin-gui/ui/optimizer.slint
 msgid "Favor performance"
@@ -7046,6 +7110,10 @@ msgstr "Escolher uma pasta"
 #: apps/pengvin/src/gui/mods/offer.rs
 msgid "Switching it on takes a few minutes the first time."
 msgstr "Ativar leva alguns minutos na primeira vez."
+
+#: apps/pengvin/src/gui/mods/tidy.rs
+msgid "Removed {count} mods."
+msgstr "{count} mods removidos."
 
 #: apps/pengvin/src/gui/mods/update.rs
 msgid "Stopping after {mod}…"

@@ -8,7 +8,7 @@ use smallvec::SmallVec;
 use std::time::{Duration, Instant};
 
 use crate::d3d12x::backend::{self, QueueKind, VkCommandBuffer, VkResult, VkSemaphore};
-use crate::d3d12x::{fence, frame, list, sync, textures};
+use crate::d3d12x::{crumbs, fence, frame, list, sync, textures};
 use crate::host_rt::Holds;
 use crate::object::{
     self, E_INVALIDARG, HRESULT, Iid, Object, QUEUE, S_OK, Table, This, guid,
@@ -1495,9 +1495,9 @@ fn unsent((address, target): (u64, u64)) -> String {
     };
     let mut lines: Vec<&Line> = order.iter().flat_map(|order| order.lines.values()).filter(|line| line.busy || !line.ops.is_empty()).collect();
     lines.sort_by_key(|line| line.lane);
-    for line in lines {
+    for (at, line) in lines.iter().enumerate() {
         here |= line.ops.iter().any(reaches);
-        let _ = write!(told, ", queue {} holds {}", line.lane, line.ops.len());
+        let _ = write!(told, ", queue {} holds {}", queue_name(&lines, at), line.ops.len());
         let Some((order, front)) = order.as_ref().zip(line.ops.front()) else {
             continue;
         };
@@ -1510,10 +1510,50 @@ fn unsent((address, target): (u64, u64)) -> String {
         });
         if let Some(wait) = front.waits.iter().find(|wait| !ready(std::slice::from_ref(wait))) {
             let _ = write!(told, " at {} that waits for {}", wait.fence.submitted_value(), wait.value);
+        } else if let Some(Hold::Memory(gate)) = &front.hold {
+            tell_gate(&mut told, gate, &lines);
         }
     }
     let whose = if here { "PengVIn holds the work that reaches it" } else { "PengVIn does not hold the work that reaches it" };
     format!("{whose}{told}")
+}
+
+fn queue_name(lines: &[&Line], at: usize) -> String {
+    let lane = lines[at].lane;
+    if lines.iter().filter(|line| line.lane == lane).count() < 2 {
+        return lane.to_string();
+    }
+    let before = lines[..at].iter().filter(|line| line.lane == lane).count();
+    format!("{lane}{}", char::from(b'a' + before.min(25) as u8))
+}
+
+fn tell_gate(told: &mut String, gate: &Gate, lines: &[&Line]) {
+    let mut bytes = [0; 8];
+    if crumbs::peek(gate.at, &mut bytes[..if gate.wide { 8 } else { 4 }]) {
+        let value = u64::from_le_bytes(bytes);
+        let _ = write!(told, " at {}", value & gate.mask);
+        if gate.met(value) {
+            told.push_str(" that is there already");
+            return;
+        }
+    }
+    let _ = write!(told, " that waits for {}", gate.reference);
+    let writes = |pending: &Pending| {
+        pending.dependencies.marks.iter().any(|mark| {
+            Mark { released_in: None, value: mark.value, wide: mark.wide, sem: 0, point: 0, seq: 0 }
+                .shows(mark.at, gate)
+                .is_some_and(|value| gate.met(value))
+        })
+    };
+    let writer = lines.iter().enumerate().find_map(|(at, line)| Some((at, line.ops.iter().position(writes)?)));
+    match writer {
+        Some((at, before)) => {
+            let _ = write!(told, " from queue {} after {before}", queue_name(lines, at));
+        }
+        None if published_covers(gate) => told.push_str(" from the title"),
+        None if marker_written(gate) => told.push_str(" from a list not handed in"),
+        None => told.push_str(" from nowhere"),
+    }
 }
 
 fn wake_drain() {

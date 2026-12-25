@@ -702,7 +702,6 @@ pub enum Quality {
     Balanced = 1,
     Quality = 2,
     UltraPerformance = 3,
-    UltraQuality = 4,
     Dlaa = 5,
 }
 
@@ -714,7 +713,6 @@ impl Quality {
                 Self::Balanced => c"RayReconstruction.Hint.Render.Preset.Balanced",
                 Self::Quality => c"RayReconstruction.Hint.Render.Preset.Quality",
                 Self::UltraPerformance => c"RayReconstruction.Hint.Render.Preset.UltraPerformance",
-                Self::UltraQuality => c"RayReconstruction.Hint.Render.Preset.UltraQuality",
                 Self::Dlaa => c"RayReconstruction.Hint.Render.Preset.DLAA",
             };
         }
@@ -723,7 +721,6 @@ impl Quality {
             Self::Balanced => c"DLSS.Hint.Render.Preset.Balanced",
             Self::Quality => c"DLSS.Hint.Render.Preset.Quality",
             Self::UltraPerformance => c"DLSS.Hint.Render.Preset.UltraPerformance",
-            Self::UltraQuality => c"DLSS.Hint.Render.Preset.UltraQuality",
             Self::Dlaa => c"DLSS.Hint.Render.Preset.DLAA",
         }
     }

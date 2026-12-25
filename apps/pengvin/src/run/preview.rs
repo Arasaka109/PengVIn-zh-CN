@@ -7,7 +7,7 @@ use pengvin_gpu::vk::cuda::Architecture;
 
 use super::driver::{Driver, Gpu};
 use super::nouveau;
-use crate::settings::{Family, Settings, Vulkan};
+use crate::settings::{Family, Settings};
 use crate::setup::mesa::{Installed, Mesa};
 use crate::setup::nouveau::{Module, supported};
 
@@ -36,7 +36,7 @@ pub fn stage(settings: &Settings, driver: &Driver, gpus: &[Gpu], stable: bool) -
     if stable {
         return Some(Stage::Nightly);
     }
-    if settings.driver.vulkan != Vulkan::Auto || settings.driver.overrides_icd() {
+    if settings.driver.picked() {
         return Some(Stage::Ready);
     }
     let card = driver.selected_gpu(settings, gpus).and_then(Gpu::device_id).and_then(Architecture::of_device);

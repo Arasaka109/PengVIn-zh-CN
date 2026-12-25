@@ -204,7 +204,11 @@ impl<C> NativeProgram<C> {
                 }
             }
         } else if self.stage == HwStage::Cs {
-            crate::hit_sun::even(&mut code);
+            let lookups = crate::hit_sun::lookups(&code);
+            if !lookups.is_empty() {
+                crate::hit_sun::even(&mut code, lookups);
+                crate::hit_probes::retry(&mut code);
+            }
         }
         code
     }

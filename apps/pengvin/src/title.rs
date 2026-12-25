@@ -27,11 +27,13 @@ struct ShownBenchmark {
     summary: Option<Summary>,
     hud_level: Option<Level>,
     graphics: MenuGraphics,
+    generated: bool,
 }
 
 struct BenchmarkReports {
     shown: Option<ShownBenchmark>,
-    previous: BTreeMap<Level, (MenuGraphics, Summary)>,
+    /// By HUD level and whether frame generation ran.
+    previous: BTreeMap<(Level, bool), (MenuGraphics, Summary)>,
 }
 
 static BENCHMARK_REPORTS: Mutex<BenchmarkReports> = Mutex::new(BenchmarkReports {
@@ -45,12 +47,12 @@ impl BenchmarkReports {
             && export == ResultsExport::Saved
             && let (Some(level), Some(summary)) = (shown.hud_level, shown.summary)
         {
-            self.previous.insert(level, (shown.graphics, summary));
+            self.previous.insert((level, shown.generated), (shown.graphics, summary));
         }
     }
 
-    fn comparable(&self, hud_level: Option<Level>, graphics: &MenuGraphics) -> Option<Summary> {
-        let (prior, summary) = self.previous.get(&hud_level?)?;
+    fn comparable(&self, hud_level: Option<Level>, generated: bool, graphics: &MenuGraphics) -> Option<Summary> {
+        let (prior, summary) = self.previous.get(&(hud_level?, generated))?;
         (graphics == prior).then(|| summary.clone())
     }
 }
@@ -84,7 +86,8 @@ fn show_benchmark_results(results: BenchmarkResults) -> Report {
             render_extent: source.render_extent_px,
             output_extent: source.output_extent_px,
             upscaler: source.upscaler,
-            frame_generation: source.frame_generation,
+            frame_generation: results.frame_generation,
+            shown_fps: results.shown_fps,
             shader_object_cache,
             cache: source.cache.map(|state| match state {
                 CacheState::Cold => "Cold".into(),
@@ -95,13 +98,14 @@ fn show_benchmark_results(results: BenchmarkResults) -> Report {
     let mut reports = BENCHMARK_REPORTS.lock().unwrap_or_else(|e| e.into_inner());
     let hud_level = results_hud_level(&results);
     let graphics = MenuGraphics::current();
+    let generated = results.frame_generation == Some(true);
     let report = Report::new(Results {
         run_id: results.run_id.clone(),
         rush_hour: results.rush_hour,
         origin: results.origin,
         samples: results.samples,
         windows: results.windows,
-        previous: reports.comparable(hud_level, &graphics),
+        previous: reports.comparable(hud_level, generated, &graphics),
         system,
         settings,
         timestamp: None,
@@ -111,6 +115,7 @@ fn show_benchmark_results(results: BenchmarkResults) -> Report {
         summary: report.summary().cloned(),
         hud_level,
         graphics,
+        generated,
     });
     report
 }

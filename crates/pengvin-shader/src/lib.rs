@@ -1,5 +1,6 @@
 pub mod dependencies;
 pub mod harness;
+mod hit_probes;
 mod hit_sun;
 include!(concat!(env!("OUT_DIR"), "/translator.rs"));
 

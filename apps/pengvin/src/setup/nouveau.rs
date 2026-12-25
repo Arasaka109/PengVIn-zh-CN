@@ -21,7 +21,7 @@ macro_rules! patches {
 }
 
 const SCRIPT: &str = "build-nouveau.sh";
-const FILES: [(&str, &[u8]); 16] = patches![
+const FILES: [(&str, &[u8]); 17] = patches![
     "build-nouveau.sh",
     "nouveau.patch",
     "nouveau-pages.patch",
@@ -38,6 +38,7 @@ const FILES: [(&str, &[u8]); 16] = patches![
     "nouveau-preempt.patch",
     "nouveau-card-memory.patch",
     "nouveau-ram-in-l2.patch",
+    "nouveau-evict.patch",
 ];
 const NEEDED: [&str; 2] = ["drivers/gpu/drm/nouveau", "include/uapi/drm/nouveau_drm.h"];
 
@@ -78,6 +79,14 @@ pub fn root(settings: &Settings) -> PathBuf {
 
 fn running() -> String {
     std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default().trim().to_owned()
+}
+
+/// The headers of `kernel`. Fedora links them by their full path, which a Distrobox has under `/run/host`.
+fn headers(kernel: &str) -> PathBuf {
+    let host = tool::host();
+    let build = host.join("lib/modules").join(kernel).join("build");
+    let linked = build.read_link().ok().and_then(|to| Some(host.join(to.strip_prefix("/").ok()?)));
+    linked.unwrap_or(build)
 }
 
 /// Whether PengVIn's changes apply to the kernel this computer runs.
@@ -137,7 +146,7 @@ impl Module {
         let Some(source) = Source::of(&self.kernel) else {
             return Err(Failure::Requirement(en("The Nouveau module builds on Linux 7.2, 7.3 and 7.4 only.").into()));
         };
-        let headers = Path::new("/lib/modules").join(&self.kernel).join("build");
+        let headers = headers(&self.kernel);
         let Ok(config) = std::fs::read_to_string(headers.join(".config")) else {
             return Err(Failure::Requirement(
                 en("Install the headers of the kernel you are running (linux-headers or kernel-devel), then try again.").into(),
@@ -193,9 +202,10 @@ impl Module {
     }
 
     fn forget_old_kernels(&self) {
+        let installed = tool::host().join("lib/modules");
         let folders = std::fs::read_dir(&self.root).into_iter().flatten().flatten();
         for folder in folders.filter(|folder| folder.path().join("nouveau.ko").is_file()) {
-            if folder.file_name().to_str() != Some(&self.kernel) && !Path::new("/lib/modules").join(folder.file_name()).is_dir() {
+            if folder.file_name().to_str() != Some(&self.kernel) && !installed.join(folder.file_name()).is_dir() {
                 let _ = std::fs::remove_dir_all(folder.path());
             }
         }

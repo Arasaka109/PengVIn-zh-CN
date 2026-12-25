@@ -38,13 +38,16 @@ fn scales(words: &[u32], at: usize) -> bool {
     }
 }
 
-pub(crate) fn even(code: &mut Cow<'_, [u8]>) {
+/// Where a program that shades a hit looks the sun up. Empty for every other program.
+pub(crate) fn lookups(code: &[u8]) -> Vec<usize> {
     let (raw, _) = code.as_chunks::<4>();
     let load = CAP.to_le_bytes();
     let caps: Vec<usize> = raw.iter().enumerate().filter_map(|(at, word)| (*word == load).then_some(at)).collect();
-    if caps.len() != LOOKUPS {
-        return;
-    }
+    if caps.len() == LOOKUPS { caps } else { Vec::new() }
+}
+
+pub(crate) fn even(code: &mut Cow<'_, [u8]>, caps: Vec<usize>) {
+    let (raw, _) = code.as_chunks::<4>();
     let words: Vec<u32> = raw.iter().map(|word| u32::from_le_bytes(*word)).collect();
     for cap in caps {
         let near = cap + 2..words.len().min(cap + REACH);

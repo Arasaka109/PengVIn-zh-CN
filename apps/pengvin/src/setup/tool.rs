@@ -159,6 +159,16 @@ pub(crate) fn host() -> PathBuf {
     if in_container() && Path::new("/run/host/usr").is_dir() { "/run/host".into() } else { "/".into() }
 }
 
+/// Runs `program` on the host, also from a Distrobox.
+pub(crate) fn on_host(program: &str) -> Command {
+    if host() == Path::new("/") {
+        return Command::new(program);
+    }
+    let mut command = Command::new("distrobox-host-exec");
+    command.arg(program);
+    command
+}
+
 pub(crate) fn is_immutable_host(os_release: &str, ostree_booted: bool, contained: bool) -> bool {
     !contained
         && (ostree_booted || os_release_values(os_release, "ID").any(|id| matches!(id, "steamos" | "bazzite")))

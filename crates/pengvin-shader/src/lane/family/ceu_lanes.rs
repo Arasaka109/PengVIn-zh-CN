@@ -11,9 +11,9 @@ use crate::spirv::ShaderStage;
 const DEEP: u32 = 256;
 const MOST_THREADS: u32 = 1024;
 
-pub(super) type Row = Rc<[Option<u32>]>;
+pub(in crate::lane) type Row = Rc<[Option<u32>]>;
 
-pub(super) struct Lanes<'s, 'a> {
+pub(in crate::lane) struct Lanes<'s, 'a> {
     pub seen: &'s Seen<'a>,
     pub ways: &'s Ways<'s>,
     pub threads: u32,
