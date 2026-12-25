@@ -4,15 +4,20 @@
 
 这是 [PengVIn](https://app.radicle.xyz/nodes/seed.radicle.garden/rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b) 的简体中文分支。启动器、安装程序和游戏内 PengVIn 设置页都已汉化。
 
-- 基准版本：PengVIn Nightly，commit `6e79763402654ed3ef189c1b40f7713471353b4b`
+- 对应官方版本：Nightly（commit `6e79763402654ed3ef189c1b40f7713471353b4b`）；正式版见 `main` 分支
 - 许可证：与上游相同，GPL-3.0-or-later（见 `LICENSE`）
+
+## 本版汉化更新
+
+- 补全本版新增的 156 条启动器文字和 7 条游戏内文字。
+- 适配官方改动后的垂直同步提示。
 
 ## 改了什么
 
 | 文件 | 作用 |
 |---|---|
-| `crates/pengvin-gui/translations/zh_CN.po` | 启动器和安装程序的中文词表（3302 条，全部译完） |
-| `apps/pengvin/src/pengvin_menu/translations/zh_CN.po` | 游戏内设置页独有的文字（168 条） |
+| `crates/pengvin-gui/translations/zh_CN.po` | 启动器和安装程序的中文词表 |
+| `apps/pengvin/src/pengvin_menu/translations/zh_CN.po` | 游戏内设置页独有的文字 |
 | `apps/pengvin/src/pengvin_menu/lang.rs` | 游戏内设置页的翻译查找 |
 | `apps/pengvin/src/pengvin_menu/page.rs` 等 | 把游戏内设置页的标题、说明、选项接入翻译 |
 
@@ -20,12 +25,12 @@
 
 ## 使用方法
 
-### 方法一：在启动器里切换更新源（推荐）
+### 方法一：在启动器里切换更新源（推荐，适合第一次用Linux的小白）
 
 1. 打开 PengVIn 启动器，进入「设置 → 更新」。
 2. 「更新源」选 **GitHub**。
 3. 地址填 `https://github.com/Arasaka109/PengVIn-zh-CN`。
-4. 「更新通道」选 **Nightly**（本仓库 `unstable` 分支）。选 **稳定版** 会装到 `main` 分支的汉化版。
+4. 「更新通道」选 **稳定版**（本仓库 `main` 分支，对应官方正式版）或 **Nightly**（本仓库 `unstable` 分支，对应官方 Nightly）。
 5. 点「更新并重启」，启动器会从本仓库拉取源码，构建并安装。
 
 注意：来自自定义更新源的构建没有官方签名，启动器会提示。想换回官方版本时，把更新源改回 **Radicle** 再更新一次即可。
@@ -39,7 +44,7 @@ cargo build --release -p pengvin
 ./target/release/pengvin install
 ```
 
-### 方法三：只用补丁
+### 方法三：从release下载补丁
 
 在 [Releases](https://github.com/Arasaka109/PengVIn-zh-CN/releases) 下载 `pengvin-zh-cn.patch`，打到对应版本的官方源码上：
 
@@ -52,10 +57,3 @@ git apply pengvin-zh-cn.patch
 - 启动器的语言菜单里选「简体中文」。游戏内设置页跟随启动器的选择。
 - 选「系统语言」时，系统语言以 `zh` 开头就显示中文。
 
-## 尚未汉化
-
-- 游戏内设置页里由程序拼出来的动态文字，如 `Current: …`。
-- 游戏内存档页底部按键提示（Load / Rename / Delete / Save / Start）和模组热键页。
-- 模组自带的名称和描述，以及实验服务器下发的实验名称。
-
-欢迎提交 Issue 或 Pull Request。
