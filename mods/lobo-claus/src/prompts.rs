@@ -35,7 +35,7 @@ const ALL: [(u8, u32, &str, &str); 6] = [
         "INPUT_OPEN_WHEEL_MENU",
         "INPUT_MELEE_COUNTER",
     ),
-    (SHARE, 0x3318_C129, "INPUT_CONTEXT_X", "INPUT_CONTEXT_X"),
+    (SHARE, 0xC24C_5876, "INPUT_CONTEXT_X", "INPUT_CONTEXT_X"),
     (PET, 0x3878_E6B2, "INPUT_CONTEXT_A", "INPUT_CONTEXT_Y"),
 ];
 

@@ -58,6 +58,8 @@ pub fn host_window() -> Option<HostWindow> {
 
 pengvin_core::switch!(GEOMETRY_FIRST = "dev.gpu.geometry_first", Nvidia, Live,
     "The title's geometry and graphics heap take the room kept free on the card instead of going to RAM.");
+pengvin_core::switch!(TARGETS_FIRST = "dev.gpu.targets_first", Always, Live,
+    "Render targets that fell into RAM trade places with cold textures while the card is full. Off, they wait for room that streaming takes first.");
 pengvin_core::switch!(HEAP_PARTS = "dev.gpu.heap_parts", Nvk, Launch,
     "Splits the title's graphics heap so its descriptor tables and constants can live on the card. Off, card_constants, card_skins and card_scene_tables do nothing.");
 pengvin_core::switch!(IDLE_YIELDS = "dev.gpu.idle_yields", NvidiaAndNvk, Live,
@@ -1515,6 +1517,9 @@ impl Um {
         if !fits && shared() && GEOMETRY_FIRST.on() {
             fits = self.into_headroom(kind, need, origin);
         }
+        if !fits && origin == Origin::Images && TARGETS_FIRST.on() && arena::on_nvk() {
+            fits = self.into_headroom(kind, bytes, origin);
+        }
         if !fits {
             static LEFT: [AtomicU64; ORIGINS.len()] = [const { AtomicU64::new(0) }; ORIGINS.len()];
             let times = LEFT[origin_index(origin)].fetch_add(1, Ordering::Relaxed) + 1;
@@ -1534,6 +1539,7 @@ impl Um {
         let kept = match origin {
             Origin::TitleCommitted | Origin::TitleResources => 8,
             Origin::TitlePages => 2,
+            Origin::Images if arena::on_nvk() => 2,
             Origin::Images | Origin::Ours => return false,
         };
         let heap = self.ctx.memory_properties.memoryTypes[kind as usize].heapIndex;
@@ -3946,6 +3952,8 @@ struct Picked {
     /// Card pages of pools that start in RAM, so residency put them there, sent back because a keep-cpu redirect
     /// covers part of their span: the card reads other memory there and the CPU would read them over the BAR.
     kept_down: Vec<Pick>,
+    traded_down: Vec<Pick>,
+    traded_up: Vec<Pick>,
     down: Vec<Pick>,
     relief: usize,
     up: Vec<Pick>,
@@ -4249,6 +4257,21 @@ fn pick_moves_in(
     })
     .flatten()
     .peekable();
+    let active = |p: &Pick| p.class == 2 || (p.class == 1 && tick.wrapping_sub(p.last) <= RECENT_TICKS);
+    wanted.sort_unstable_by_key(|p| std::cmp::Reverse((active(p), p.class, p.forecast, p.priority, p.last)));
+    if !urgent && TARGETS_FIRST.on() {
+        let mut left = RESIDENCY_STEP;
+        wanted.retain(|c| {
+            if c.class != 2 || left < 2 * GRAIN || room - held as i64 >= c.bytes as i64 {
+                return true;
+            }
+            let Some(p) = victims.next_if(|p| p.class < 2) else { return true };
+            left -= p.bytes + c.bytes;
+            picked.traded_down.push(p);
+            picked.traded_up.push(*c);
+            false
+        });
+    }
     while room < 0 && moved < step {
         let Some(p) = victims.next_if(|p| (p.class < 2 || urgent) && ram >= p.bytes as i64) else {
             break;
@@ -4262,8 +4285,6 @@ fn pick_moves_in(
     if urgent || room < 0 {
         return picked;
     }
-    let active = |p: &Pick| p.class == 2 || (p.class == 1 && tick.wrapping_sub(p.last) <= RECENT_TICKS);
-    wanted.sort_unstable_by_key(|p| std::cmp::Reverse((active(p), p.class, p.forecast, p.priority, p.last)));
     let mut grow = room - held as i64;
     let hot_waits = wanted.first().is_some_and(active);
     if !hot_waits && down.is_empty() && grow < streamed as i64 {
@@ -4608,9 +4629,16 @@ impl Um {
         }
         if !pace.may_grow(tick) {
             picked.up.clear();
+            picked.traded_up.clear();
+            picked.traded_down.clear();
             picked.down.truncate(picked.relief);
         }
         let mut runs = runs_of_picks(&mut picked.kept_down, false, true, snapshot);
+        let together = nvk::Policy::current().busy_batch().max(1);
+        for (down, up) in picked.traded_down.chunks_mut(together).zip(picked.traded_up.chunks_mut(together)) {
+            runs.extend(runs_of_picks(down, false, false, snapshot));
+            runs.extend(runs_of_picks(up, true, false, snapshot));
+        }
         runs.extend(runs_of_picks(&mut picked.down, false, false, snapshot));
         runs.extend(runs_of_picks(&mut picked.up, true, false, snapshot));
         (!runs.is_empty()).then_some(Moves { urgent, runs })

@@ -218,7 +218,7 @@ msgid "Not ready to play. Only on Nightly."
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "Needs an RTX 30, RTX 40 or RTX 50 card."
+msgid "Needs a GTX 16, RTX 20, RTX 30, RTX 40 or RTX 50 card."
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint

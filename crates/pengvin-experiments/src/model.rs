@@ -62,6 +62,7 @@ pub enum Architecture {
     Rdna2,
     Rdna3,
     Rdna4,
+    Turing,
     Ampere,
     Ada,
     Blackwell,
@@ -71,7 +72,7 @@ impl Architecture {
     pub fn vendor(self) -> Vendor {
         match self {
             Self::Rdna2 | Self::Rdna3 | Self::Rdna4 => Vendor::Amd,
-            Self::Ampere | Self::Ada | Self::Blackwell => Vendor::Nvidia,
+            Self::Turing | Self::Ampere | Self::Ada | Self::Blackwell => Vendor::Nvidia,
         }
     }
 }

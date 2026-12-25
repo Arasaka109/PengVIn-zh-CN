@@ -806,7 +806,10 @@ impl MenuFacts {
         if device < 0x1E00 {
             return false;
         }
-        if (0x1F80..=0x1FFF).contains(&device) || (0x2180..=0x21FF).contains(&device) {
+        if (0x1F80..=0x1FFF).contains(&device)
+            || (0x2180..=0x21FF).contains(&device)
+            || matches!(device, 0x1F09 | 0x1F0A)
+        {
             return false;
         }
         true

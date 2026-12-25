@@ -116,8 +116,8 @@ impl Driver {
         }
     }
 
-    /// The driver a card is on, if the switch may move it: a card that another driver holds, such as `vfio-pci`, is
-    /// left alone.
+    /// The driver a card is on, if the switch may move it: a card that another driver holds, such as `vfio-pci`, or
+    /// an unbound card reserved with `driver_override` in sysfs, is left alone.
     fn of(module: &Module) -> Option<Self> {
         match module {
             Module::Patched => Some(Self::File),
@@ -477,6 +477,16 @@ impl Prepared {
     }
 }
 
+/// Whether sysfs has a `driver_override` reserving this PCI device for another driver (for example `vfio-pci`
+/// for a VM). Linux prints `(null)` when no override is set; `nouveau` and `nvidia` stay switchable so an
+/// interrupted switch can still recover.
+fn reserved_override(sysfs: &Path) -> bool {
+    std::fs::read_to_string(sysfs.join("driver_override")).ok().is_some_and(|text| {
+        let name = text.trim();
+        !name.is_empty() && !matches!(name, "(null)" | "nouveau" | "nvidia")
+    })
+}
+
 fn prepare(to: Driver, module: Option<&Path>) -> Result<Prepared, String> {
     // The service runs in /, so a relative path would name another file there.
     let module = match module.map(|file| (file, std::fs::canonicalize(file))) {
@@ -488,7 +498,13 @@ fn prepare(to: Driver, module: Option<&Path>) -> Result<Prepared, String> {
     let cards: Vec<(&Gpu, Driver)> = gpus
         .iter()
         .filter(|gpu| gpu.vendor == NVIDIA)
-        .filter_map(|gpu| Some((gpu, Driver::of(&module_of(gpu))?)))
+        .filter_map(|gpu| {
+            let module = module_of(gpu);
+            if module == Module::Unbound && reserved_override(&gpu.sysfs) {
+                return None;
+            }
+            Some((gpu, Driver::of(&module)?))
+        })
         .collect();
     let slots: Vec<String> = cards
         .iter()

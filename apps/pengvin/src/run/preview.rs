@@ -40,7 +40,7 @@ pub fn stage(settings: &Settings, driver: &Driver, gpus: &[Gpu], stable: bool) -
         return Some(Stage::Ready);
     }
     let card = driver.selected_gpu(settings, gpus).and_then(Gpu::device_id).and_then(Architecture::of_device);
-    if !matches!(card, Some(Architecture::Ampere | Architecture::Ada | Architecture::Blackwell)) {
+    if !matches!(card, Some(Architecture::Turing | Architecture::Ampere | Architecture::Ada | Architecture::Blackwell)) {
         return Some(Stage::Card);
     }
     if !supported() {

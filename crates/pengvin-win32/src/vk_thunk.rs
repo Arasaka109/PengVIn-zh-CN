@@ -333,7 +333,7 @@ macro_rules! def_vk_thunks {
                     return wrappers::vkCreateDescriptorPool(device, pInfo, pAlloc, pPool);
                 };
                 let info = VkDescriptorPoolCreateInfo { p_pool_sizes: sizes.as_ptr(), ..*asked };
-                tracing::info!(max_sets = asked.max_sets, "FidelityFX descriptor pool: 256,000 descriptors per entry");
+                tracing::info!(max_sets = asked.max_sets, per_entry = sizes[0].descriptor_count, "FidelityFX descriptor pool made smaller");
                 wrappers::vkCreateDescriptorPool(device, (&raw const info).cast(), pAlloc, pPool)
             }
         }
@@ -652,10 +652,11 @@ const _: () = assert!(std::mem::offset_of!(VkDescriptorPoolCreateInfo, pool_size
 const _: () = assert!(std::mem::offset_of!(VkDescriptorPoolCreateInfo, p_pool_sizes) == 32);
 
 fn capped_pool_sizes(max_sets: u32, sizes: &[VkDescriptorPoolSize]) -> Option<[VkDescriptorPoolSize; FFX_POOL_KINDS.len()]> {
-    if max_sets != 8000 || sizes.len() != FFX_POOL_KINDS.len() {
+    if max_sets == 0 || !max_sets.is_multiple_of(8000) || sizes.len() != FFX_POOL_KINDS.len() {
         return None;
     }
-    if !sizes.iter().zip(FFX_POOL_KINDS).all(|(size, kind)| size.kind == kind && size.descriptor_count == 4_096_000) {
+    let asked = max_sets.checked_mul(512)?;
+    if !sizes.iter().zip(FFX_POOL_KINDS).all(|(size, kind)| size.kind == kind && size.descriptor_count == asked) {
         return None;
     }
     Some(FFX_POOL_KINDS.map(|kind| VkDescriptorPoolSize { kind, descriptor_count: max_sets * 32 }))

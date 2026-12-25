@@ -14,7 +14,7 @@ use crate::animal::{
 };
 use crate::body::{Pose, around};
 use crate::figure::{self, Feet, Figure, Limbs, MIDDLE};
-use crate::lobo::{IN_HAND, Lobo, PAT, REACHES, mix, pats, smooth, turn};
+use crate::lobo::{EAT, HAND, IN_HAND, Lobo, mix, smooth, turn};
 use crate::ride::box_of;
 use crate::sound::{Sound, Voice};
 
@@ -25,8 +25,26 @@ pub const SLEIGH: u64 = 0xE8FD_DEEB_91AE_4AF3;
 /// `prop_am_fairylight_01d`: a string of lights of 1.48 m. The team is harnessed with them, two at a time.
 pub const LIGHTS: u64 = 0x365E_6A1F_C881_3740;
 const LONG: f32 = 1.48;
-/// How long he takes to fade when nobody came.
+/// How long he takes to fade, when nobody came or once Santa is off again, and how long after that he stays.
 const FADES: f32 = 2.5;
+const STAYS: f32 = 2.0;
+/// The player takes the cookie out of a pocket and holds it out to somebody who stands: when it is out, when the arm goes
+/// on, and how long that takes. How fast the cookie goes from there to his mouth, and how long he eats.
+const TAKES_OUT: (&str, &str) = (
+    "gameplay@interaction_ped@handover@sml_item_generic@hand@give@default@stand@pocket@rh",
+    "front_rf_enter",
+);
+const HOLDS_OUT: (&str, &str) = (
+    "gameplay@interaction_ped@handover@sml_item_generic@hand@give@default@stand@to_stand@hold_rh_mid@rh",
+    "front_rf_base",
+);
+const OUT: f32 = 0.45;
+const ARM: f32 = 0.75;
+const OVER: f32 = 0.45;
+const FLIES: f32 = 2.6;
+const EATS: f32 = 1.0;
+/// His mouth, as parts of how tall he is: how high, and how far ahead of his middle.
+const MOUTH: (f32, f32) = (0.75, 0.13);
 const ON_ROAD: u64 = 0x03AC_94F6_EDA4_0B54;
 
 /// He stands at the edge of the road that is nearest to where the player came into the world, and looks at it. So far off a
@@ -63,9 +81,8 @@ const DIRECTIONS: u32 = 24;
 /// How far behind him they land, and how near the player has to come.
 const BEHIND: f32 = 6.5;
 const NEAR: f32 = 2.3;
-/// The team is made ready when the player is this near, and what is left of him goes when they are this far.
+/// The team is made ready when the player is this near.
 const READY: f32 = 12.0;
-const GONE: f32 = 45.0;
 /// How loud he jingles while he waits, next to the sleigh: just so that one can notice.
 const JINGLES: f32 = 0.3;
 
@@ -273,6 +290,11 @@ pub struct Arrival {
     /// When he broke free of them.
     freed: Option<f64>,
     cookie: Option<Animal>,
+    /// It is in the player's hand, or on its way to his mouth since then and from there. How often he bit.
+    in_hand: bool,
+    held_out: Option<f64>,
+    handed: Option<(f64, Vec3)>,
+    bites: u32,
     step: Step,
     voice: Option<Voice>,
     rings: f64,
@@ -301,6 +323,10 @@ impl Arrival {
             lights: Vec::new(),
             freed: None,
             cookie: None,
+            in_hand: false,
+            held_out: None,
+            handed: None,
+            bites: 0,
             step: Step::Waits,
             voice: Some(voice),
             rings: 0.0,
@@ -457,15 +483,20 @@ impl Arrival {
             }
             Step::Fades(t) => {
                 self.step = Step::Fades(t + dt);
-                if let Some(snowman) = self.snowman {
-                    // above half the title shows him whole
-                    snowman.show_through(0.5 - (t + dt) / FADES / 2.0);
-                }
+                self.thin_out((t + dt) / FADES);
             }
             Step::Goes(since) => {
                 let t = (time - since) as f32;
                 let s = after(t);
                 self.show(s, 1.0, 0.0, here, time, dt);
+                let fades = (t - STAYS) / FADES;
+                if fades > 1.0 {
+                    if let Some(snowman) = self.snowman.take() {
+                        snowman.remove_thing();
+                    }
+                } else if fades > 0.0 {
+                    self.thin_out(fades);
+                }
                 if s > GOES - 5.0 {
                     if let Some(sleigh) = self.sleigh.take() {
                         sleigh.remove_thing();
@@ -480,6 +511,14 @@ impl Arrival {
             }
         }
         (orders, free)
+    }
+
+    /// So much of the snowman has gone, from 0 to 1.
+    fn thin_out(&self, part: f32) {
+        if let Some(snowman) = self.snowman {
+            // above half the title shows him whole
+            snowman.show_through(0.5 - part / 2.0);
+        }
     }
 
     /// Puts the team together from its pieces.
@@ -500,15 +539,12 @@ impl Arrival {
         matches!(self.step, Step::Goes(_)) && self.lobo.is_none()
     }
 
-    /// Whether nothing of it is left, or needed: the snowman stays until the player has gone.
-    pub fn is_over(&self, here: Vec3) -> bool {
+    /// Whether nothing of it is left.
+    pub fn is_over(&self) -> bool {
         matches!(self.step, Step::Goes(_))
             && self.sleigh.is_none()
             && self.team.is_empty()
-            && self
-                .place
-                .as_ref()
-                .is_none_or(|place| flat(place.snowman, here) > GONE)
+            && self.snowman.is_none()
     }
 
     fn say(&mut self, sound: Sound) {
@@ -572,6 +608,9 @@ impl Arrival {
         }
         if far < READY && self.pieces.is_empty() && self.asked.is_empty() {
             orders = vec![COOKIE, SLEIGH];
+            for (dictionary, _) in [TAKES_OUT, HOLDS_OUT, EAT] {
+                crate::spawn::load_clips(animal::joaat(dictionary).into());
+            }
             orders.extend(figure::LOBO);
             orders.extend([figure::PENGUIN; PAIRS * 2].as_flattened());
             orders.extend([LIGHTS; (PAIRS + 1) * 2]);
@@ -608,10 +647,10 @@ impl Arrival {
         };
         let turned = turn(me, toward(here, snowman), 9.0, dt);
         let Some(holds) = holds else {
-            if let Some(cookie) = self.cookie.filter(|_| turned)
-                && play_clip(self.host, me.cells(), pats(me), PAT, How::Once)
+            if turned
+                && self.cookie.is_some()
+                && play_clip(self.host, me.cells(), TAKES_OUT.0, TAKES_OUT.1, How::Once)
             {
-                cookie.put_in_hand(me.cells(), "PH_R_Hand", IN_HAND.0, IN_HAND.1);
                 self.step = Step::Gives(since, Some(time));
             } else if time - since > 8.0 {
                 self.step = Step::Comes(time, None);
@@ -619,19 +658,67 @@ impl Arrival {
             return;
         };
         let t = (time - holds) as f32;
-        if t > REACHES + 0.4
-            && let Some(cookie) = self.cookie.take()
-        {
-            cookie.remove_thing();
-            if let Some(voice) = &mut self.voice {
-                voice.noise(Sound::Munch, snowman);
+        if let Some(cookie) = self.cookie {
+            if t > OUT && !self.in_hand {
+                self.in_hand = true;
+                cookie.put_in_hand(me.cells(), HAND, IN_HAND.0, IN_HAND.1);
+            }
+            if t > ARM
+                && self.held_out.is_none()
+                && (t > ARM + 1.0
+                    || play_clip(self.host, me.cells(), HOLDS_OUT.0, HOLDS_OUT.1, How::Once))
+            {
+                self.held_out = Some(time);
+            }
+            if self.handed.is_none()
+                && self
+                    .held_out
+                    .is_some_and(|since| (time - since) as f32 > OVER)
+            {
+                let from = cookie.position().unwrap_or(here);
+                cookie.loosen();
+                cookie.freeze(true);
+                self.handed = Some((time, from));
             }
         }
-        if t > REACHES + 0.9 {
-            stop_clip(self.host, me.cells(), pats(me), PAT);
-            self.rings = 0.0;
-            self.step = Step::Comes(time, None);
+        if let (Some((left, from)), Some(cookie)) = (self.handed, self.cookie) {
+            let (mouth, face) = self.mouth(snowman, here);
+            let far = flat(from, mouth).max(0.3);
+            let (t, takes) = ((time - left) as f32, far / FLIES);
+            let way = smooth(t / takes);
+            let at = mix(from, mouth, way);
+            let high = (way * PI).sin() * far * 0.15;
+            cookie.stand_thing(Vec3::new(at.x, at.y, at.z + high), face);
+            let eats = t - takes;
+            if eats > self.bites as f32 * EATS * 0.5 && self.bites < 2 {
+                self.bites += 1;
+                if let Some(voice) = &mut self.voice {
+                    voice.noise(Sound::Munch, mouth);
+                }
+            }
+            if eats > EATS {
+                self.cookie = None;
+                cookie.remove_thing();
+                stop_clip(self.host, me.cells(), HOLDS_OUT.0, HOLDS_OUT.1);
+                self.rings = 0.0;
+                self.step = Step::Comes(time, None);
+            }
         }
+    }
+
+    /// Where the snowman's mouth is, and which way he looks.
+    fn mouth(&self, at: Vec3, here: Vec3) -> (Vec3, f32) {
+        // the title keeps him with his face to the back
+        let face = self
+            .snowman
+            .and_then(|snowman| snowman.heading())
+            .map_or_else(|| toward(at, here), |heading| heading + PI);
+        let tall = box_of(self.host, SNOWMAN).map_or(1.5, |(low, high)| high.z - low.z);
+        let ahead = ahead_of(face, tall * MOUTH.1, tall * MOUTH.0);
+        (
+            Vec3::new(at.x + ahead.x, at.y + ahead.y, at.z + ahead.z),
+            face,
+        )
     }
 
     /// Shows the team with lobo claus at `s`. `moves` is 0 while they stand, which they have done for `t` seconds.

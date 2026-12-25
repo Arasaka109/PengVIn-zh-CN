@@ -43,8 +43,10 @@ pub const REACHES: f32 = 1.1;
 const BITE: f32 = 0.75;
 const NODS: u32 = 4;
 const EATS: f32 = 5.4;
-/// How a cookie lies in the player's hand.
-pub const IN_HAND: (Vec3, Vec3) = (Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 0.0));
+/// How a cookie lies in the player's hand: along the fingers, under the thumb. The bone for things to hold will not do, some
+/// clips move it away from the hand.
+pub const HAND: &str = "SKEL_R_Hand";
+pub const IN_HAND: (Vec3, Vec3) = (Vec3::new(0.15, 0.02, -0.045), Vec3::new(0.0, 0.0, 0.0));
 /// Farther than this he flies after the player, and sooner after somebody who drives off.
 const LEFT_BEHIND: f32 = 13.0;
 const DRIVES_OFF: (f32, f32) = (6.0, 3.2);
@@ -91,7 +93,7 @@ const SHOOT: (&str, &str) = (
     "shot_fwd_0",
 );
 pub const PAT: &str = "pat_01";
-const EAT: (&str, &str) = (
+pub const EAT: (&str, &str) = (
     "ambient@iteminteraction@eat@multibite@donut@righthand@male",
     "bite_a",
 );
@@ -733,7 +735,6 @@ impl Lobo {
                 bites,
             } => {
                 let stands = *stands;
-                let hand = "PH_R_Hand";
                 let t = starts.map_or(-1.0, |starts| (time - starts) as f32);
                 // the cookies are there soon, and the hand's clip too
                 if starts.is_none()
@@ -741,7 +742,7 @@ impl Lobo {
                     && play_clip(self.host, me.cells(), pats(me), PAT, How::Once)
                 {
                     *starts = Some(time);
-                    mine.put_in_hand(me.cells(), hand, IN_HAND.0, IN_HAND.1);
+                    mine.put_in_hand(me.cells(), HAND, IN_HAND.0, IN_HAND.1);
                 }
                 let over = t > EATS + 1.4 || starts.is_none() && time - *since > 3.0;
                 if over || far > REACH + 2.0 {
@@ -761,7 +762,7 @@ impl Lobo {
                     *step = 2;
                     stop_clip(self.host, me.cells(), pats(me), PAT);
                     if let Some(theirs) = self.cookies.get(1) {
-                        theirs.put_in_hand(me.cells(), hand, IN_HAND.0, IN_HAND.1);
+                        theirs.put_in_hand(me.cells(), HAND, IN_HAND.0, IN_HAND.1);
                     }
                     if !play_clip(self.host, me.cells(), EAT.0, EAT.1, How::Arms) {
                         self.wanted = Some((me.cells(), EAT, How::Arms));

@@ -411,7 +411,7 @@ impl LoboClaus {
         }
         if let Some(team) = &mut state.team {
             team.live(me, here, false, time, dt);
-            if team.is_over(here) {
+            if team.is_over() {
                 team.remove();
                 state.team = None;
             }

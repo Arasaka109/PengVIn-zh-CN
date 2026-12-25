@@ -7,12 +7,21 @@ use super::{Files, ON_FILE_FAULT, noted};
 
 const INDEX: u64 = 1 << 20;
 
-pub const ARCHIVES: Host = Host { refused, unopened };
+pub const ARCHIVES: Host = Host { refused, unopened, pack_refused, note };
 
 fn refused(handle: HANDLE, name: &str, retry: &mut dyn FnMut() -> bool) {
-    let Some(open) = fs::opened(handle).filter(|open| open.name.eq_ignore_ascii_case(name)) else {
+    let Some(open) = fs::opened(handle) else {
+        let note = format!("{name}: the index was refused (unknown file handle)");
+        tracing::warn!("archives: {note}");
+        noted(note);
         return;
     };
+    if !open.name.eq_ignore_ascii_case(name) {
+        let note = format!("{name}: the index was refused (handle opened as {})", open.name);
+        tracing::warn!("archives: {note}");
+        noted(note);
+        return;
+    }
     let files = Files::new(open.file);
     let size = files.first.metadata().map_or(0, |file| file.len().min(INDEX));
     let again = Again::read(&files, 0, size as usize);
@@ -25,12 +34,29 @@ fn refused(handle: HANDLE, name: &str, retry: &mut dyn FnMut() -> bool) {
     let note = format!("{name}: the index the title refused {found} ({})", disk::filesystem(&files));
     tracing::warn!("archives: {note}");
     if open.edited {
+        noted(format!("{note} (modified by a mod)"));
         return;
     }
     noted(note);
     if let Some(fault) = fault {
         tell(name, fault);
     }
+}
+
+fn pack_refused(path: Option<&str>, mount: Option<&str>, kind: u32) {
+    let note = match (path, mount) {
+        (Some(path), Some(mount)) => format!("{path}: the title refused this pack (mount {mount}, kind {kind:#010x})"),
+        (Some(path), None) => format!("{path}: the title refused this pack (kind {kind:#010x})"),
+        (None, Some(mount)) => format!("pack at {mount}: the title refused it (kind {kind:#010x})"),
+        (None, None) if kind == 0 => "the title refused a null pack entry".to_owned(),
+        (None, None) => format!("the title refused a pack entry (kind {kind:#010x})"),
+    };
+    tracing::warn!("archives: {note}");
+    noted(note);
+}
+
+fn note(text: String) {
+    noted(text);
 }
 
 fn unopened(name: &str, fault: FileFault) {

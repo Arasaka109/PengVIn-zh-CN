@@ -1450,7 +1450,7 @@ component PreviewNote inherits HorizontalLayout {
     VerticalLayout { alignment: center; Pill { label: Locale.t("NVIDIA preview"); variant: PillVariant.warn; } }
     Text {
         text: App.preview == PreviewStage.nightly ? Locale.t("Not ready to play. Only on Nightly.")
-            : App.preview == PreviewStage.card ? Locale.t("Needs an RTX 30, RTX 40 or RTX 50 card.")
+            : App.preview == PreviewStage.card ? Locale.t("Needs a GTX 16, RTX 20, RTX 30, RTX 40 or RTX 50 card.")
             : App.preview == PreviewStage.kernel ? Locale.t("Needs Linux 7.2, 7.3 or 7.4.")
             : App.preview == PreviewStage.keep ? Locale.t("NVIDIA’s driver comes back in 3 minutes.")
             : App.preview == PreviewStage.driver && App.preview-undone != "" ? Locale.t(App.preview-undone)

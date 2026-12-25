@@ -44,9 +44,7 @@ fn title_path(host: Host, path: &Path) -> Option<String> {
     // SAFETY: the text and the room for the answer are lent for the call.
     let long =
         unsafe { (session.to_title_path)(session.ctx, path.into(), out.as_mut_ptr(), out.len()) };
-    (1..=out.len())
-        .contains(&long)
-        .then(|| out.truncate(long))?;
+    (1..out.len()).contains(&long).then(|| out.truncate(long))?;
     String::from_utf8(out).ok()
 }
 
