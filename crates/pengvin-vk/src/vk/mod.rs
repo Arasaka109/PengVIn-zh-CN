@@ -129,6 +129,7 @@ pub enum VkError {
     Vulkan(&'static str, VkResult),
     NoRoom,
     Unsupported(String),
+    OtherDriver(String),
     InvalidArgument(String),
 }
 
@@ -177,7 +178,7 @@ impl fmt::Display for VkError {
             Self::Loader(msg) => write!(f, "Vulkan loader error: {msg}"),
             Self::Vulkan(op, code) => write!(f, "{op} failed with VkResult({code})"),
             Self::NoRoom => f.write_str("no room for the image where it was to go"),
-            Self::Unsupported(msg) => write!(f, "Vulkan unsupported: {msg}"),
+            Self::Unsupported(msg) | Self::OtherDriver(msg) => write!(f, "Vulkan unsupported: {msg}"),
             Self::InvalidArgument(msg) => write!(f, "Vulkan invalid argument: {msg}"),
         }
     }

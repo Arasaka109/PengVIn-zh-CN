@@ -410,10 +410,9 @@ pub fn mesa(
                 bind(&mut cmd, "--ro-bind", path, format!("/mesa-tools/{tool}"));
             }
         }
-        // The Rust crates that NVK's compiler takes, as `pengvin setup mesa` downloaded them.
-        let crates = profile.deps.join("mesa/subprojects/packagecache");
-        bind(&mut cmd, "--ro-bind-try", crates, "/packagecache");
     }
+    let downloads = profile.deps.join("mesa/subprojects/packagecache");
+    bind(&mut cmd, "--ro-bind-try", downloads, "/packagecache");
     let jobs = build_jobs(limit, 4);
     cmd.args(ENVIRONMENT).args(["--chdir","/work","--","sh","-ec",r#"
 export PATH="/venv/bin:/mesa-tools:$PATH"
@@ -568,6 +567,16 @@ pub fn benchmark(
         "/run/opengl-driver",
         "/run/opengl-driver",
     );
+    // NVIDIA's DLSS core only takes libraries whose signature leads to one of the system's certificates.
+    for path in [
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/etc/ssl/ca-bundle.pem",
+        "/etc/ssl/cert.pem",
+        "/etc/pki/tls/certs/ca-bundle.crt",
+        "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+    ] {
+        bind(&mut cmd, "--ro-bind-try", path, path);
+    }
     for item in fs::read_dir("/dev")?.flatten() {
         let name = item.file_name();
         if name == "dri" || (profile.mesa.is_none() && name.to_string_lossy().starts_with("nvidia")) {

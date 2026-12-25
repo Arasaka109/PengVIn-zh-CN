@@ -350,9 +350,9 @@ impl UmCaps {
     pub fn read(answer: UnifiedMemoryFacts) -> Result<Self, VkError> {
         match answer {
             UnifiedMemoryFacts::NoCall => Ok(Self::NONE),
-            UnifiedMemoryFacts::OtherAbi { driver } => Err(VkError::Unsupported(format!(
-                "the card driver answers unified-memory ABI {driver}, this build speaks {VK_UNIFIED_MEMORY_ABI_VERSION_PENGVIN}: \
-                 build RADV from this tree's patches/mesa.patch (#1191)"
+            UnifiedMemoryFacts::OtherAbi { driver } => Err(VkError::OtherDriver(format!(
+                "the graphics driver is from another PengVIn version (unified-memory ABI {driver}, this build speaks {VK_UNIFIED_MEMORY_ABI_VERSION_PENGVIN}): \
+                 a driver chosen in the settings has to be built again from this version's patches/mesa.patch"
             ))),
             UnifiedMemoryFacts::Facts(f) => Ok(Self {
                 abi: Some(f.abiVersion),

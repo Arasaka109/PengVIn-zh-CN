@@ -218,6 +218,9 @@ pub fn collect(evidence: &Evidence<'_>) -> Collected {
         stood.extend(nvidia::wrote(kernel.as_deref(), !nvidia.xids.is_empty()));
         stood.extend(evidence.log.and_then(nvidia::refused));
     }
+    if on_nvidia {
+        stood.extend(evidence.log.map(nvidia::turned_down).unwrap_or_default());
+    }
     let memory = memory::facts(
         title.and_then(|title| title.memory),
         evidence.bus.and_then(Bus::rebar),

@@ -38604,7 +38604,7 @@ new file mode 100644
 +   }
 +}
 diff --git a/src/nouveau/vulkan/nvkmd/nouveau/nvkmd_nouveau.h b/src/nouveau/vulkan/nvkmd/nouveau/nvkmd_nouveau.h
-index 582580a..d6cb0f1 100644
+index 582580a..26c3572 100644
 --- a/src/nouveau/vulkan/nvkmd/nouveau/nvkmd_nouveau.h
 +++ b/src/nouveau/vulkan/nvkmd/nouveau/nvkmd_nouveau.h
 @@ -8,11 +8,15 @@
@@ -38623,7 +38623,15 @@ index 582580a..d6cb0f1 100644
 
  struct nouveau_ws_bo;
  struct nouveau_ws_context;
-@@ -43,18 +47,105 @@ VkResult nvkmd_nouveau_try_create_pdev(struct _drmDevice *drm_device,
+@@ -39,22 +43,116 @@ VkResult nvkmd_nouveau_try_create_pdev(struct _drmDevice *drm_device,
+
+ #define NVKMD_NOUVEAU_HEAP_START ((uint64_t)4096)
+ #define NVKMD_NOUVEAU_HEAP_END ((uint64_t)(1ull << 38))
+-#define NVKMD_NOUVEAU_REPLAY_HEAP_START NVKMD_NOUVEAU_HEAP_END
++#define NVKMD_NOUVEAU_SPARE_HEAP_START \
++   (NVKMD_NOUVEAU_HEAP_END + NVKMD_NOUVEAU_HUGE_PAGE_B)
++#define NVKMD_NOUVEAU_SPARE_HEAP_END ((uint64_t)384 << 30)
++#define NVKMD_NOUVEAU_REPLAY_HEAP_START NVKMD_NOUVEAU_SPARE_HEAP_END
  #define NVKMD_NOUVEAU_REPLAY_HEAP_END \
     ((uint64_t)NOUVEAU_WS_DEVICE_KERNEL_RESERVATION_START)
 
@@ -38695,6 +38703,8 @@ index 582580a..d6cb0f1 100644
     simple_mtx_t heap_mutex;
     struct util_vma_heap heap;
     struct util_vma_heap replay_heap;
++   bool spare_open;
++   bool spare_reads_zero;
 +
 +   struct {
 +      simple_mtx_t mutex;
@@ -38719,6 +38729,8 @@ index 582580a..d6cb0f1 100644
 +static inline bool
 +nvkmd_nouveau_reads_zero(const struct nvkmd_nouveau_dev *dev, uint64_t addr)
 +{
++   if (addr >= NVKMD_NOUVEAU_SPARE_HEAP_START)
++      return dev->spare_reads_zero && addr < NVKMD_NOUVEAU_SPARE_HEAP_END;
 +   return dev->reads_zero && addr >= NVKMD_NOUVEAU_ZERO_START &&
 +          addr < NVKMD_NOUVEAU_HEAP_END;
 +}
@@ -38729,7 +38741,7 @@ index 582580a..d6cb0f1 100644
  VkResult nvkmd_nouveau_create_dev(struct nvkmd_pdev *pdev,
                                    struct vk_object_base *log_obj,
                                    struct nvkmd_dev **dev_out);
-@@ -86,6 +177,9 @@ VkResult nvkmd_nouveau_import_dma_buf(struct nvkmd_dev *dev,
+@@ -86,6 +184,9 @@ VkResult nvkmd_nouveau_import_dma_buf(struct nvkmd_dev *dev,
 
  struct nvkmd_nouveau_va {
     struct nvkmd_va base;
@@ -38739,7 +38751,7 @@ index 582580a..d6cb0f1 100644
  };
 
  NVKMD_DECL_SUBCLASS(va, nouveau);
-@@ -106,12 +200,16 @@ struct nvkmd_nouveau_exec_ctx {
+@@ -106,12 +207,16 @@ struct nvkmd_nouveau_exec_ctx {
     struct nouveau_ws_context *ws_ctx;
 
     uint32_t syncobj;
@@ -38758,7 +38770,7 @@ index 582580a..d6cb0f1 100644
     struct util_dynarray req_push;
  };
 
-@@ -135,4 +233,20 @@ VkResult nvkmd_nouveau_create_ctx(struct nvkmd_dev *dev,
+@@ -135,4 +240,20 @@ VkResult nvkmd_nouveau_create_ctx(struct nvkmd_dev *dev,
                                    enum nvkmd_engines engines,
                                    struct nvkmd_ctx **ctx_out);
 
@@ -39296,13 +39308,14 @@ diff --git a/src/nouveau/vulkan/nvkmd/nouveau/nvkmd_nouveau_pdev.c b/src/nouveau
  
     /* We get this ourselves */
 diff --git a/src/nouveau/vulkan/nvkmd/nouveau/nvkmd_nouveau_va.c b/src/nouveau/vulkan/nvkmd/nouveau/nvkmd_nouveau_va.c
-index c7ed94b..2f7c0aa 100644
+index c7ed94b..bdb8dfe 100644
 --- a/src/nouveau/vulkan/nvkmd/nouveau/nvkmd_nouveau_va.c
 +++ b/src/nouveau/vulkan/nvkmd/nouveau/nvkmd_nouveau_va.c
-@@ -7,12 +7,106 @@
+@@ -7,12 +7,150 @@
 
  #include "nouveau_bo.h"
  #include "util/bitscan.h"
++#include "util/log.h"
 +#include "util/os_time.h"
  #include "vk_log.h"
 
@@ -39403,13 +39416,58 @@ index c7ed94b..2f7c0aa 100644
 +   simple_mtx_unlock(&dev->heap_mutex);
 +}
 +
++static VkResult MUST_CHECK
++vm_bind_ops(struct nvkmd_nouveau_dev *dev,
++            struct vk_object_base *log_obj,
++            struct drm_nouveau_vm_bind_op *ops, uint32_t count,
++            uint32_t flags)
++{
++   struct drm_nouveau_vm_bind vmbind = {
++      .op_count = count,
++      .flags = flags,
++      .op_ptr = (uint64_t)(uintptr_t)(void *)ops,
++   };
++   int err = nvkmd_nouveau_vm_bind(dev->ws_dev->fd, &vmbind);
++   if (err)
++      return vk_errorf(log_obj, VK_ERROR_UNKNOWN, "vm_bind failed: %m");
++
++   return VK_SUCCESS;
++}
++
++static bool
++open_spare_heap_locked(struct nvkmd_nouveau_dev *dev)
++{
++   if (dev->spare_open)
++      return false;
++   dev->spare_open = true;
++
++   if (dev->reads_zero) {
++      struct drm_nouveau_vm_bind_op op = {
++         .op = DRM_NOUVEAU_VM_BIND_OP_MAP,
++         .flags = DRM_NOUVEAU_VM_BIND_SPARSE,
++         .addr = NVKMD_NOUVEAU_SPARE_HEAP_START,
++         .range = NVKMD_NOUVEAU_SPARE_HEAP_END - NVKMD_NOUVEAU_SPARE_HEAP_START,
++      };
++      dev->spare_reads_zero = vm_bind_ops(dev, NULL, &op, 1, 0) == VK_SUCCESS;
++   }
++   util_vma_heap_free(&dev->heap, NVKMD_NOUVEAU_SPARE_HEAP_START,
++                      NVKMD_NOUVEAU_SPARE_HEAP_END -
++                      NVKMD_NOUVEAU_SPARE_HEAP_START);
++   mesa_logw("NVK: ran out of addresses with %" PRIu64 " MiB resting, "
++             "opened the spare range",
++             (dev->rest.wide.bytes + dev->rest.common.bytes) >> 20);
++   return true;
++}
++
  static VkResult MUST_CHECK
  alloc_heap_addr_locked(struct nvkmd_nouveau_dev *dev,
                         struct vk_object_base *log_obj,
-@@ -49,6 +143,14 @@ alloc_heap_addr_locked(struct nvkmd_nouveau_dev *dev,
+@@ -49,6 +187,16 @@ alloc_heap_addr_locked(struct nvkmd_nouveau_dev *dev,
                            "Failed to allocate virtual address range");
     } else {
        *addr_out = util_vma_heap_alloc(&dev->heap, size_B, align_B);
++      if (*addr_out == 0 && open_spare_heap_locked(dev))
++         *addr_out = util_vma_heap_alloc(&dev->heap, size_B, align_B);
 +      if (*addr_out == 0 && dev->rest.wide.count) {
 +         return_rested_locked(dev, &dev->rest.wide, 0, 0);
 +         *addr_out = util_vma_heap_alloc(&dev->heap, size_B, align_B);
@@ -39421,39 +39479,29 @@ index c7ed94b..2f7c0aa 100644
        if (*addr_out == 0)
           return vk_errorf(log_obj, VK_ERROR_OUT_OF_DEVICE_MEMORY,
                            "Failed to allocate virtual address range");
-@@ -95,22 +197,65 @@ free_heap_addr(struct nvkmd_nouveau_dev *dev,
+@@ -86,8 +234,9 @@ free_heap_addr(struct nvkmd_nouveau_dev *dev,
+       util_vma_heap_free(&dev->replay_heap, addr, size_B);
+    } else {
+       assert(addr >= NVKMD_NOUVEAU_HEAP_START);
+-      assert(addr <= NVKMD_NOUVEAU_HEAP_END);
+-      assert(addr + size_B <= NVKMD_NOUVEAU_HEAP_END);
++      assert(addr + size_B <= NVKMD_NOUVEAU_HEAP_END ||
++             addr >= NVKMD_NOUVEAU_SPARE_HEAP_START);
++      assert(addr + size_B <= NVKMD_NOUVEAU_SPARE_HEAP_END);
+
+       util_vma_heap_free(&dev->heap, addr, size_B);
+    }
+@@ -95,19 +244,44 @@ free_heap_addr(struct nvkmd_nouveau_dev *dev,
  }
 
  static VkResult MUST_CHECK
 -vm_bind(struct nvkmd_nouveau_dev *dev,
 -        struct vk_object_base *log_obj,
 -        struct drm_nouveau_vm_bind_op *op)
-+vm_bind_ops(struct nvkmd_nouveau_dev *dev,
-+            struct vk_object_base *log_obj,
-+            struct drm_nouveau_vm_bind_op *ops, uint32_t count,
-+            uint32_t flags)
- {
-    struct drm_nouveau_vm_bind vmbind = {
--      .op_count = 1,
--      .op_ptr = (uint64_t)(uintptr_t)(void *)op,
-+      .op_count = count,
-+      .flags = flags,
-+      .op_ptr = (uint64_t)(uintptr_t)(void *)ops,
-    };
--   int err = drmCommandWriteRead(dev->ws_dev->fd, DRM_NOUVEAU_VM_BIND,
--                                 &vmbind, sizeof(vmbind));
-+   int err = nvkmd_nouveau_vm_bind(dev->ws_dev->fd, &vmbind);
-    if (err)
-       return vk_errorf(log_obj, VK_ERROR_UNKNOWN, "vm_bind failed: %m");
-
-    return VK_SUCCESS;
- }
-
-+static VkResult MUST_CHECK
 +vm_bind_before_use(struct nvkmd_nouveau_dev *dev,
 +                   struct vk_object_base *log_obj,
 +                   struct drm_nouveau_vm_bind_op *ops, uint32_t count)
-+{
+ {
 +   struct nvkmd_bind_waits *waits = &dev->base.bind_waits;
 +
 +   if (!dev->base.late_binds || !dev->binds.syncobj) {
@@ -39473,28 +39521,29 @@ index c7ed94b..2f7c0aa 100644
 +      .handle = dev->binds.syncobj,
 +      .timeline_value = dev->binds.point + 1,
 +   };
-+   struct drm_nouveau_vm_bind vmbind = {
+    struct drm_nouveau_vm_bind vmbind = {
+-      .op_count = 1,
+-      .op_ptr = (uint64_t)(uintptr_t)(void *)op,
 +      .op_count = count,
 +      .flags = DRM_NOUVEAU_VM_BIND_RUN_ASYNC,
 +      .sig_count = 1,
 +      .sig_ptr = (uintptr_t)&done,
 +      .op_ptr = (uintptr_t)ops,
-+   };
+    };
+-   int err = drmCommandWriteRead(dev->ws_dev->fd, DRM_NOUVEAU_VM_BIND,
+-                                 &vmbind, sizeof(vmbind));
 +   int err = nvkmd_nouveau_vm_bind(dev->ws_dev->fd, &vmbind);
 +   if (!err)
 +      p_atomic_set(&dev->binds.point, done.timeline_value);
 +   simple_mtx_unlock(&dev->binds.mutex);
-+   if (err)
-+      return vk_errorf(log_obj, VK_ERROR_UNKNOWN, "vm_bind failed: %m");
-+
+    if (err)
+       return vk_errorf(log_obj, VK_ERROR_UNKNOWN, "vm_bind failed: %m");
+
 +   p_atomic_inc(&waits->late);
-+   return VK_SUCCESS;
-+}
-+
- VkResult
- nvkmd_nouveau_alloc_va(struct nvkmd_dev *_dev,
-                        struct vk_object_base *log_obj,
-@@ -141,14 +286,15 @@ nvkmd_nouveau_alloc_va(struct nvkmd_dev *_dev,
+    return VK_SUCCESS;
+ }
+
+@@ -141,14 +315,15 @@ nvkmd_nouveau_alloc_va(struct nvkmd_dev *_dev,
     if (result != VK_SUCCESS)
        goto fail_alloc;
 
@@ -39512,14 +39561,14 @@ index c7ed94b..2f7c0aa 100644
        if (result != VK_SUCCESS)
           goto fail_addr;
     }
-@@ -176,27 +322,23 @@ nvkmd_nouveau_va_free(struct nvkmd_va *_va)
+@@ -176,27 +351,23 @@ nvkmd_nouveau_va_free(struct nvkmd_va *_va)
  {
     struct nvkmd_nouveau_dev *dev = nvkmd_nouveau_dev(_va->dev);
     struct nvkmd_nouveau_va *va = nvkmd_nouveau_va(_va);
 -   VkResult result = VK_SUCCESS;
-
--   STATIC_ASSERT(VK_SUCCESS == 0);
 -
+-   STATIC_ASSERT(VK_SUCCESS == 0);
+
 -   {
 -      struct drm_nouveau_vm_bind_op bind = {
 -         .op = DRM_NOUVEAU_VM_BIND_OP_UNMAP,
@@ -39556,7 +39605,7 @@ index c7ed94b..2f7c0aa 100644
     }
 
     /* If unbinding fails, we leak the VA range */
-@@ -228,7 +370,9 @@ nvkmd_nouveau_va_bind_mem(struct nvkmd_va *_va,
+@@ -228,7 +399,9 @@ nvkmd_nouveau_va_bind_mem(struct nvkmd_va *_va,
        .bo_offset = mem_offset_B,
        .flags = va->base.pte_kind,
     };
@@ -39567,7 +39616,7 @@ index c7ed94b..2f7c0aa 100644
  }
 
  static VkResult
-@@ -241,11 +385,63 @@ nvkmd_nouveau_va_unbind(struct nvkmd_va *_va,
+@@ -241,11 +414,70 @@ nvkmd_nouveau_va_unbind(struct nvkmd_va *_va,
     struct nvkmd_nouveau_va *va = nvkmd_nouveau_va(_va);
 
     struct drm_nouveau_vm_bind_op bind = {
@@ -39622,14 +39671,21 @@ index c7ed94b..2f7c0aa 100644
 +   if (!dev->reads_zero)
 +      return;
 +
-+   struct drm_nouveau_vm_bind_op op = {
++   struct drm_nouveau_vm_bind_op ops[2] = {{
 +      .op = DRM_NOUVEAU_VM_BIND_OP_UNMAP,
 +      .flags = DRM_NOUVEAU_VM_BIND_SPARSE,
 +      .addr = NVKMD_NOUVEAU_ZERO_START,
 +      .range = NVKMD_NOUVEAU_HEAP_END - NVKMD_NOUVEAU_ZERO_START,
-+   };
-+   UNUSED VkResult result = vm_bind_ops(dev, NULL, &op, 1, 0);
++   }, {
++      .op = DRM_NOUVEAU_VM_BIND_OP_UNMAP,
++      .flags = DRM_NOUVEAU_VM_BIND_SPARSE,
++      .addr = NVKMD_NOUVEAU_SPARE_HEAP_START,
++      .range = NVKMD_NOUVEAU_SPARE_HEAP_END - NVKMD_NOUVEAU_SPARE_HEAP_START,
++   }};
++   UNUSED VkResult result =
++      vm_bind_ops(dev, NULL, ops, dev->spare_reads_zero ? 2 : 1, 0);
 +   dev->reads_zero = false;
++   dev->spare_reads_zero = false;
  }
 
  const struct nvkmd_va_ops nvkmd_nouveau_va_ops = {
@@ -41124,6 +41180,89 @@ diff --git a/src/vulkan/runtime/vk_frame_pacer.c b/src/vulkan/runtime/vk_frame_p
  fail_semaphore:
     device->dispatch_table.DestroyQueryPool(_device, queue_ctx->queryPool, &device->alloc);
  fail_querypool:
+diff --git a/src/vulkan/runtime/vk_log.c b/src/vulkan/runtime/vk_log.c
+index 2442219..4a8841e 100644
+--- a/src/vulkan/runtime/vk_log.c
++++ b/src/vulkan/runtime/vk_log.c
+@@ -33,6 +33,9 @@
+
+ #include "util/ralloc.h"
+ #include "util/log.h"
++#include "util/simple_mtx.h"
++
++#include <string.h>
+
+ static struct vk_device *
+ vk_object_to_device(struct vk_object_base *obj)
+@@ -294,6 +297,51 @@ vk_object_for_error(struct vk_object_base *obj, VkResult error)
+    }
+ }
+
++static void
++log_first_refusal(VkResult error, const char *file, int line,
++                  const char *message)
++{
++   static simple_mtx_t mutex = SIMPLE_MTX_INITIALIZER;
++   static struct {
++      const char *file;
++      int line;
++      VkResult error;
++   } told[32];
++   static unsigned count;
++
++   switch (error) {
++   case VK_ERROR_OUT_OF_HOST_MEMORY:
++   case VK_ERROR_OUT_OF_DEVICE_MEMORY:
++   case VK_ERROR_MEMORY_MAP_FAILED:
++   case VK_ERROR_FEATURE_NOT_PRESENT:
++   case VK_ERROR_TOO_MANY_OBJECTS:
++   case VK_ERROR_UNKNOWN:
++      break;
++   default:
++      return;
++   }
++
++   simple_mtx_lock(&mutex);
++   bool first = count < ARRAY_SIZE(told);
++   for (unsigned i = 0; first && i < count; i++) {
++      first = told[i].line != line || told[i].error != error ||
++              strcmp(told[i].file, file);
++   }
++   if (first) {
++      told[count].file = file;
++      told[count].line = line;
++      told[count++].error = error;
++   }
++   simple_mtx_unlock(&mutex);
++
++   if (first) {
++      const char *name = strrchr(file, '/');
++      mesa_logw("first refusal at %s:%d, %s%s%s", name ? name + 1 : file, line,
++                vk_Result_to_str(error), message ? ", " : "",
++                message ? message : "");
++   }
++}
++
+ VkResult
+ __vk_errorv(const void *_obj, VkResult error,
+             const char *file, int line,
+@@ -334,6 +382,7 @@ __vk_errorv(const void *_obj, VkResult error,
+     */
+    if (format) {
+       char *message = ralloc_vasprintf(NULL, format, va);
++      log_first_refusal(error, file, line, message);
+
+       if (object) {
+          __vk_log(VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT,
+@@ -349,6 +398,8 @@ __vk_errorv(const void *_obj, VkResult error,
+
+       ralloc_free(message);
+    } else {
++      log_first_refusal(error, file, line, NULL);
++
+       if (object) {
+          __vk_log(VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT,
+                   VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT,
 diff --git a/src/vulkan/runtime/vk_meta_copy_fill_update.c b/src/vulkan/runtime/vk_meta_copy_fill_update.c
 --- a/src/vulkan/runtime/vk_meta_copy_fill_update.c
 +++ b/src/vulkan/runtime/vk_meta_copy_fill_update.c
@@ -58178,12 +58317,19 @@ diff --git a/src/nouveau/vulkan/nvk_cmd_meta.c b/src/nouveau/vulkan/nvk_cmd_meta
 +   });
 +}
 diff --git a/src/nouveau/vulkan/nvk_cmd_pool.c b/src/nouveau/vulkan/nvk_cmd_pool.c
+index 7297e94..0cff1ef 100644
 --- a/src/nouveau/vulkan/nvk_cmd_pool.c
 +++ b/src/nouveau/vulkan/nvk_cmd_pool.c
-@@ -9,15 +9,55 @@
+@@ -9,58 +9,189 @@
  #include "nvk_physical_device.h"
  #include "nvkmd/nvkmd.h"
- 
+
++#include "util/os_time.h"
++
++#define NVK_CMD_MEM_TRIES 3
++#define NVK_CMD_MEM_REST_US 5000
++#define NVK_CMD_MEM_PATIENCE_NS 1000000000ll
++
 +void
 +nvk_cmd_mem_cache_init(struct nvk_cmd_mem_cache *cache)
 +{
@@ -58211,50 +58357,90 @@ diff --git a/src/nouveau/vulkan/nvk_cmd_pool.c b/src/nouveau/vulkan/nvk_cmd_pool
 +   simple_mtx_destroy(&cache->mutex);
 +}
 +
++static struct nvk_cmd_mem *
++nvk_cmd_mem_from_cache(struct nvk_cmd_mem_cache *cache, bool gart)
++{
++   struct nvk_cmd_mem *mem = NULL;
++
++   simple_mtx_lock(&cache->mutex);
++   if (cache->count[gart]) {
++      mem = list_first_entry(&cache->mem[gart], struct nvk_cmd_mem, link);
++      list_del(&mem->link);
++      cache->count[gart]--;
++   }
++   simple_mtx_unlock(&cache->mutex);
++
++   return mem;
++}
++
  static VkResult
  nvk_cmd_mem_create(struct nvk_cmd_pool *pool, bool force_gart, struct nvk_cmd_mem **mem_out)
  {
     struct nvk_device *dev = nvk_cmd_pool_device(pool);
 -   struct nvk_cmd_mem *mem;
+-   VkResult result;
 +   struct nvk_cmd_mem_cache *cache = &dev->cmd_mem_cache;
-+   struct nvk_cmd_mem *mem = NULL;
-    VkResult result;
- 
++
++   *mem_out = nvk_cmd_mem_from_cache(cache, force_gart);
++   if (*mem_out)
++      return VK_SUCCESS;
+
 -   mem = vk_zalloc(&pool->vk.alloc, sizeof(*mem), 8,
 -                  VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
-+   simple_mtx_lock(&cache->mutex);
-+   if (cache->count[force_gart]) {
-+      mem = list_first_entry(&cache->mem[force_gart], struct nvk_cmd_mem, link);
-+      list_del(&mem->link);
-+      cache->count[force_gart]--;
-+   }
-+   simple_mtx_unlock(&cache->mutex);
-+   if (mem) {
-+      *mem_out = mem;
-+      return VK_SUCCESS;
-+   }
-+
-+   mem = vk_zalloc(&dev->vk.alloc, sizeof(*mem), 8,
-+                   VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
++   struct nvk_cmd_mem *mem = vk_zalloc(&dev->vk.alloc, sizeof(*mem), 8,
++                                       VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
     if (mem == NULL)
        return vk_error(pool, VK_ERROR_OUT_OF_HOST_MEMORY);
- 
-@@ -29,7 +69,7 @@ nvk_cmd_mem_create(struct nvk_cmd_pool *pool, bool force_gart, struct nvk_cmd_me
-                                        flags, NVKMD_MEM_MAP_WR,
-                                        &mem->mem);
-    if (result != VK_SUCCESS) {
+
+-   const uint32_t flags = force_gart ? NVKMD_MEM_GART
+-                                     : NVKMD_MEM_LOCAL;
+-
+-   result = nvkmd_dev_alloc_mapped_mem(dev->nvkmd, &pool->vk.base,
+-                                       NVK_CMD_MEM_SIZE, 0,
+-                                       flags, NVKMD_MEM_MAP_WR,
+-                                       &mem->mem);
+-   if (result != VK_SUCCESS) {
 -      vk_free(&pool->vk.alloc, mem);
-+      vk_free(&dev->vk.alloc, mem);
-       return result;
+-      return result;
++   const int64_t until = os_time_get_nano() + NVK_CMD_MEM_PATIENCE_NS;
++   VkResult result = VK_SUCCESS;
++   for (unsigned try = 0; try < 2 * NVK_CMD_MEM_TRIES; try++) {
++      if (try > 1 && os_time_get_nano() > until)
++         break;
++      mem->gart = force_gart != (try & 1);
++      if (try) {
++         if (!(try & 1))
++            os_time_sleep(NVK_CMD_MEM_REST_US);
++         *mem_out = nvk_cmd_mem_from_cache(cache, mem->gart);
++         if (*mem_out) {
++            vk_free(&dev->vk.alloc, mem);
++            return VK_SUCCESS;
++         }
++      }
++
++      result = nvkmd_dev_alloc_mapped_mem(dev->nvkmd, &pool->vk.base,
++                                          NVK_CMD_MEM_SIZE, 0,
++                                          mem->gart ? NVKMD_MEM_GART :
++                                                      NVKMD_MEM_LOCAL,
++                                          NVKMD_MEM_MAP_WR, &mem->mem);
++      if (result == VK_SUCCESS) {
++         *mem_out = mem;
++         return VK_SUCCESS;
++      }
     }
- 
-@@ -38,29 +78,68 @@ nvk_cmd_mem_create(struct nvk_cmd_pool *pool, bool force_gart, struct nvk_cmd_me
+
+-   *mem_out = mem;
+-   return VK_SUCCESS;
++   vk_free(&dev->vk.alloc, mem);
++   return result;
  }
- 
+
  static void
 -nvk_cmd_mem_destroy(struct nvk_cmd_pool *pool, struct nvk_cmd_mem *mem)
-+nvk_cmd_mem_free_list(struct nvk_cmd_pool *pool, bool gart, struct list_head *list)
-+{
++nvk_cmd_mem_free_list(struct nvk_cmd_pool *pool, struct list_head *list)
+ {
+-   nvkmd_mem_unref(mem->mem);
+-   vk_free(&pool->vk.alloc, mem);
 +   struct nvk_device *dev = nvk_cmd_pool_device(pool);
 +   struct nvk_cmd_mem_cache *cache = &dev->cmd_mem_cache;
 +
@@ -58263,11 +58449,11 @@ diff --git a/src/nouveau/vulkan/nvk_cmd_pool.c b/src/nouveau/vulkan/nvk_cmd_pool
 +
 +   simple_mtx_lock(&cache->mutex);
 +   list_for_each_entry_safe(struct nvk_cmd_mem, mem, list, link) {
-+      if (cache->count[gart] == NVK_CMD_MEM_CACHE_MAX)
-+         break;
++      if (cache->count[mem->gart] == NVK_CMD_MEM_CACHE_MAX)
++         continue;
 +      list_del(&mem->link);
-+      list_add(&mem->link, &cache->mem[gart]);
-+      cache->count[gart]++;
++      list_add(&mem->link, &cache->mem[mem->gart]);
++      cache->count[mem->gart]++;
 +   }
 +   simple_mtx_unlock(&cache->mutex);
 +
@@ -58280,12 +58466,25 @@ diff --git a/src/nouveau/vulkan/nvk_cmd_pool.c b/src/nouveau/vulkan/nvk_cmd_pool
 +
 +static struct nvk_heap *
 +nvk_cmd_qmd_heap(struct nvk_device *dev, bool pushed)
- {
--   nvkmd_mem_unref(mem->mem);
--   vk_free(&pool->vk.alloc, mem);
++{
 +   return pushed ? &dev->pushed_qmd_heap : &dev->qmd_heap;
++}
++
++static struct nvk_cmd_qmd *
++nvk_cmd_qmd_from_cache(struct nvk_cmd_mem_cache *cache, bool pushed)
++{
++   struct nvk_cmd_qmd *qmd = NULL;
++
++   simple_mtx_lock(&cache->mutex);
++   if (!list_is_empty(&cache->qmd[pushed])) {
++      qmd = list_first_entry(&cache->qmd[pushed], struct nvk_cmd_qmd, link);
++      list_del(&qmd->link);
++   }
++   simple_mtx_unlock(&cache->mutex);
++
++   return qmd;
  }
- 
+
  static VkResult
 -nvk_cmd_qmd_create(struct nvk_cmd_pool *pool, struct nvk_cmd_qmd **qmd_out)
 +nvk_cmd_qmd_create(struct nvk_cmd_pool *pool, bool pushed,
@@ -58293,43 +58492,56 @@ diff --git a/src/nouveau/vulkan/nvk_cmd_pool.c b/src/nouveau/vulkan/nvk_cmd_pool
  {
     struct nvk_device *dev = nvk_cmd_pool_device(pool);
 -   struct nvk_cmd_qmd *qmd;
+-   VkResult result;
 +   struct nvk_cmd_mem_cache *cache = &dev->cmd_mem_cache;
-+   struct nvk_cmd_qmd *qmd = NULL;
-    VkResult result;
- 
--   qmd = vk_zalloc(&pool->vk.alloc, sizeof(*qmd), 8,
--                  VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
-+   simple_mtx_lock(&cache->mutex);
-+   if (!list_is_empty(&cache->qmd[pushed])) {
-+      qmd = list_first_entry(&cache->qmd[pushed], struct nvk_cmd_qmd, link);
-+      list_del(&qmd->link);
-+   }
-+   simple_mtx_unlock(&cache->mutex);
++   struct nvk_cmd_qmd *qmd = nvk_cmd_qmd_from_cache(cache, pushed);
++   VkResult result = VK_SUCCESS;
++
 +   if (qmd) {
 +      *qmd_out = qmd;
 +      return VK_SUCCESS;
 +   }
-+
+
+-   qmd = vk_zalloc(&pool->vk.alloc, sizeof(*qmd), 8,
+-                  VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
 +   qmd = vk_zalloc(&dev->vk.alloc, sizeof(*qmd), 8,
 +                   VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
     if (qmd == NULL)
        return vk_error(pool, VK_ERROR_OUT_OF_HOST_MEMORY);
- 
+
 -   result = nvk_heap_alloc(dev, &dev->qmd_heap,
+-                           NVK_CMD_QMD_SIZE, NVK_CMD_QMD_SIZE,
+-                           &qmd->addr, &qmd->map);
 +   qmd->pushed = pushed;
-+   result = nvk_heap_alloc(dev, nvk_cmd_qmd_heap(dev, pushed),
-                            NVK_CMD_QMD_SIZE, NVK_CMD_QMD_SIZE,
-                            &qmd->addr, &qmd->map);
++   const int64_t until = os_time_get_nano() + NVK_CMD_MEM_PATIENCE_NS;
++   for (unsigned try = 0; try < NVK_CMD_MEM_TRIES; try++) {
++      if (try) {
++         if (os_time_get_nano() > until)
++            break;
++         os_time_sleep(NVK_CMD_MEM_REST_US);
++         *qmd_out = nvk_cmd_qmd_from_cache(cache, pushed);
++         if (*qmd_out) {
++            vk_free(&dev->vk.alloc, qmd);
++            return VK_SUCCESS;
++         }
++      }
++
++      result = nvk_heap_alloc(dev, nvk_cmd_qmd_heap(dev, pushed),
++                              NVK_CMD_QMD_SIZE, NVK_CMD_QMD_SIZE,
++                              &qmd->addr, &qmd->map);
++      if (result == VK_SUCCESS)
++         break;
++   }
     if (result != VK_SUCCESS) {
 -      vk_free(&pool->vk.alloc, qmd);
 +      vk_free(&dev->vk.alloc, qmd);
        return result;
     }
- 
-@@ -68,15 +147,6 @@ nvk_cmd_qmd_create(struct nvk_cmd_pool *pool, struct nvk_cmd_qmd **qmd_out)
+
+@@ -68,15 +199,6 @@ nvk_cmd_qmd_create(struct nvk_cmd_pool *pool, struct nvk_cmd_qmd **qmd_out)
     return VK_SUCCESS;
  }
- 
+
 -static void
 -nvk_cmd_qmd_destroy(struct nvk_cmd_pool *pool, struct nvk_cmd_qmd *qmd)
 -{
@@ -58342,19 +58554,19 @@ diff --git a/src/nouveau/vulkan/nvk_cmd_pool.c b/src/nouveau/vulkan/nvk_cmd_pool
  VKAPI_ATTR VkResult VKAPI_CALL
  nvk_CreateCommandPool(VkDevice _device,
                        const VkCommandPoolCreateInfo *pCreateInfo,
-@@ -98,9 +168,8 @@ nvk_CreateCommandPool(VkDevice _device,
+@@ -98,9 +220,8 @@ nvk_CreateCommandPool(VkDevice _device,
        return result;
     }
- 
+
 -   list_inithead(&pool->free_mem);
 -   list_inithead(&pool->free_gart_mem);
 -   list_inithead(&pool->free_qmd);
 +   for (unsigned pushed = 0; pushed < ARRAY_SIZE(pool->free_qmd); pushed++)
 +      list_inithead(&pool->free_qmd[pushed]);
- 
+
     *pCmdPool = nvk_cmd_pool_to_handle(pool);
- 
-@@ -110,19 +179,14 @@ nvk_CreateCommandPool(VkDevice _device,
+
+@@ -110,19 +231,14 @@ nvk_CreateCommandPool(VkDevice _device,
  static void
  nvk_cmd_pool_destroy_mem(struct nvk_cmd_pool *pool)
  {
@@ -58363,7 +58575,7 @@ diff --git a/src/nouveau/vulkan/nvk_cmd_pool.c b/src/nouveau/vulkan/nvk_cmd_pool
 -
 -   list_inithead(&pool->free_mem);
 +   struct nvk_cmd_mem_cache *cache = &nvk_cmd_pool_device(pool)->cmd_mem_cache;
- 
+
 -   list_for_each_entry_safe(struct nvk_cmd_mem, mem, &pool->free_gart_mem, link)
 -      nvk_cmd_mem_destroy(pool, mem);
 -
@@ -58379,12 +58591,12 @@ diff --git a/src/nouveau/vulkan/nvk_cmd_pool.c b/src/nouveau/vulkan/nvk_cmd_pool
 +   }
 +   simple_mtx_unlock(&cache->mutex);
  }
- 
+
  VkResult
-@@ -133,21 +197,9 @@ nvk_cmd_pool_alloc_mem(struct nvk_cmd_pool *pool, bool force_gart,
+@@ -133,21 +249,9 @@ nvk_cmd_pool_alloc_mem(struct nvk_cmd_pool *pool, bool force_gart,
     const struct nvk_physical_device *pdev = nvk_device_physical(dev);
     struct nvk_cmd_mem *mem = NULL;
- 
+
 -   if (force_gart) {
 -      if (!list_is_empty(&pool->free_gart_mem))
 -         mem = list_first_entry(&pool->free_gart_mem, struct nvk_cmd_mem, link);
@@ -58403,12 +58615,12 @@ diff --git a/src/nouveau/vulkan/nvk_cmd_pool.c b/src/nouveau/vulkan/nvk_cmd_pool
 +   VkResult result = nvk_cmd_mem_create(pool, force_gart, &mem);
 +   if (result != VK_SUCCESS)
 +      return result;
- 
+
     if (unlikely(pdev->debug_flags & NVK_DEBUG_TRASH_MEMORY)) {
        memset(mem->mem->map, 0xF1, mem->mem->size_B);
-@@ -158,41 +210,39 @@ nvk_cmd_pool_alloc_mem(struct nvk_cmd_pool *pool, bool force_gart,
+@@ -158,41 +262,39 @@ nvk_cmd_pool_alloc_mem(struct nvk_cmd_pool *pool, bool force_gart,
  }
- 
+
  VkResult
 -nvk_cmd_pool_alloc_qmd(struct nvk_cmd_pool *pool,
 +nvk_cmd_pool_alloc_qmd(struct nvk_cmd_pool *pool, bool pushed,
@@ -58423,29 +58635,29 @@ diff --git a/src/nouveau/vulkan/nvk_cmd_pool.c b/src/nouveau/vulkan/nvk_cmd_pool
        *qmd_out = qmd;
        return VK_SUCCESS;
     }
- 
+
 -   return nvk_cmd_qmd_create(pool, qmd_out);
 +   return nvk_cmd_qmd_create(pool, pushed, qmd_out);
  }
- 
+
  void
  nvk_cmd_pool_free_mem_list(struct nvk_cmd_pool *pool,
                             struct list_head *mem_list)
  {
 -   list_splicetail(mem_list, &pool->free_mem);
 -   list_inithead(mem_list);
-+   nvk_cmd_mem_free_list(pool, false, mem_list);
++   nvk_cmd_mem_free_list(pool, mem_list);
  }
- 
+
  void
  nvk_cmd_pool_free_gart_mem_list(struct nvk_cmd_pool *pool,
                                  struct list_head *mem_list)
  {
 -   list_splicetail(mem_list, &pool->free_gart_mem);
 -   list_inithead(mem_list);
-+   nvk_cmd_mem_free_list(pool, true, mem_list);
++   nvk_cmd_mem_free_list(pool, mem_list);
  }
- 
+
  void
 -nvk_cmd_pool_free_qmd_list(struct nvk_cmd_pool *pool,
 +nvk_cmd_pool_free_qmd_list(struct nvk_cmd_pool *pool, bool pushed,
@@ -58455,49 +58667,52 @@ diff --git a/src/nouveau/vulkan/nvk_cmd_pool.c b/src/nouveau/vulkan/nvk_cmd_pool
 +   list_splicetail(qmd_list, &pool->free_qmd[pushed]);
     list_inithead(qmd_list);
  }
- 
+
 diff --git a/src/nouveau/vulkan/nvk_cmd_pool.h b/src/nouveau/vulkan/nvk_cmd_pool.h
+index 6d556ef..f27b726 100644
 --- a/src/nouveau/vulkan/nvk_cmd_pool.h
 +++ b/src/nouveau/vulkan/nvk_cmd_pool.h
-@@ -17,15 +17,16 @@ struct nvkmd_mem;
+@@ -16,16 +16,18 @@ struct nvkmd_mem;
+ /* Recyclable command buffer BO, used for both push buffers and upload */
  struct nvk_cmd_mem {
     struct nvkmd_mem *mem;
- 
++   bool gart;
+
 -   /** Link in nvk_cmd_pool::free_bos or nvk_cmd_buffer::bos */
 +   /** Link in nvk_cmd_mem_cache::mem or nvk_cmd_buffer::owned_mem */
     struct list_head link;
  };
- 
+
 -#define NVK_CMD_QMD_SIZE 256
 +#define NVK_CMD_QMD_SIZE 512
- 
+
  struct nvk_cmd_qmd {
     uint64_t addr;
     void *map;
 +   bool pushed;
- 
+
     /** Link in nvk_cmd_pool::free_qmd or nvk_cmd_buffer::owned_qmd */
     struct list_head link;
-@@ -34,10 +35,7 @@ struct nvk_cmd_qmd {
+@@ -34,10 +36,7 @@ struct nvk_cmd_qmd {
  struct nvk_cmd_pool {
     struct vk_command_pool vk;
- 
+
 -   /** List of nvk_cmd_mem */
 -   struct list_head free_mem;
 -   struct list_head free_gart_mem;
 -   struct list_head free_qmd;
 +   struct list_head free_qmd[2];
  };
- 
+
  VK_DEFINE_NONDISP_HANDLE_CASTS(nvk_cmd_pool, vk.base, VkCommandPool,
-@@ -52,13 +50,13 @@ nvk_cmd_pool_device(struct nvk_cmd_pool *pool)
+@@ -52,13 +51,13 @@ nvk_cmd_pool_device(struct nvk_cmd_pool *pool)
  VkResult nvk_cmd_pool_alloc_mem(struct nvk_cmd_pool *pool,
                                  bool force_gart,
                                  struct nvk_cmd_mem **mem_out);
 -VkResult nvk_cmd_pool_alloc_qmd(struct nvk_cmd_pool *pool,
 +VkResult nvk_cmd_pool_alloc_qmd(struct nvk_cmd_pool *pool, bool pushed,
                                  struct nvk_cmd_qmd **qmd_out);
- 
+
  void nvk_cmd_pool_free_mem_list(struct nvk_cmd_pool *pool,
                                  struct list_head *mem_list);
  void nvk_cmd_pool_free_gart_mem_list(struct nvk_cmd_pool *pool,
@@ -64045,11 +64260,12 @@ new file mode 100644
 +#define PAD_INSTANCE_NODE_BOUNDS pad_instance_node_bounds
 +#include "leaf.h"
 diff --git a/src/nouveau/vulkan/nvk_mem_arena.c b/src/nouveau/vulkan/nvk_mem_arena.c
+index 58706dc..2ad733b 100644
 --- a/src/nouveau/vulkan/nvk_mem_arena.c
 +++ b/src/nouveau/vulkan/nvk_mem_arena.c
 @@ -9,10 +9,10 @@
  #include "util/u_atomic.h"
- 
+
  VkResult
 -nvk_mem_arena_init(struct nvk_device *dev, struct nvk_mem_arena *arena,
 -                   enum nvkmd_mem_flags mem_flags,
@@ -64061,7 +64277,7 @@ diff --git a/src/nouveau/vulkan/nvk_mem_arena.c b/src/nouveau/vulkan/nvk_mem_are
 +                         uint64_t max_size_B, uint64_t va_size_B)
  {
     VkResult result;
- 
+
 @@ -26,14 +26,17 @@ nvk_mem_arena_init(struct nvk_device *dev, struct nvk_mem_arena *arena,
     assert(util_is_power_of_two_nonzero64(max_size_B));
     assert(max_size_B >= NVK_MEM_ARENA_MIN_SIZE);
@@ -64072,7 +64288,7 @@ diff --git a/src/nouveau/vulkan/nvk_mem_arena.c b/src/nouveau/vulkan/nvk_mem_are
 +   assert(nvk_contiguous_mem_arena_mem_offset_B(arena->max_mem_count) ==
 +          max_size_B);
     arena->mem_count = 0;
- 
+
 -   if (contiguous) {
 +   if (va_size_B) {
 +      assert(va_size_B >= max_size_B);
@@ -64088,7 +64304,7 @@ diff --git a/src/nouveau/vulkan/nvk_mem_arena.c b/src/nouveau/vulkan/nvk_mem_are
 @@ -45,6 +48,16 @@ nvk_mem_arena_init(struct nvk_device *dev, struct nvk_mem_arena *arena,
     return VK_SUCCESS;
  }
- 
+
 +VkResult
 +nvk_mem_arena_init(struct nvk_device *dev, struct nvk_mem_arena *arena,
 +                   enum nvkmd_mem_flags mem_flags,
@@ -64102,6 +64318,96 @@ diff --git a/src/nouveau/vulkan/nvk_mem_arena.c b/src/nouveau/vulkan/nvk_mem_are
  void
  nvk_mem_arena_finish(struct nvk_device *dev, struct nvk_mem_arena *arena)
  {
+@@ -58,46 +71,71 @@ nvk_mem_arena_finish(struct nvk_device *dev, struct nvk_mem_arena *arena)
+    simple_mtx_destroy(&arena->mutex);
+ }
+
+-VkResult
+-nvk_mem_arena_grow_locked(struct nvk_device *dev, struct nvk_mem_arena *arena,
+-                          uint64_t *addr_out, uint64_t *new_mem_size_B_out)
++static VkResult
++nvk_mem_arena_add_mem(struct nvk_device *dev, struct nvk_mem_arena *arena,
++                      enum nvkmd_mem_flags mem_flags, uint32_t mem_idx,
++                      struct nvkmd_mem **mem_out, uint64_t *addr_out)
+ {
+-   const uint32_t mem_count = nvk_mem_arena_mem_count(arena);
++   const uint64_t mem_size_B = nvk_mem_arena_mem_size_B(mem_idx);
++   struct nvkmd_mem *mem;
+    VkResult result;
+
+-   if (mem_count >= arena->max_mem_count) {
+-      return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+-                       "Arena has already hit its maximum size");
+-   }
+-
+-   const uint64_t mem_size_B = nvk_mem_arena_mem_size_B(mem_count);
+-
+-   struct nvkmd_mem *mem;
+    if (nvk_mem_arena_is_mapped(arena)) {
+       result = nvkmd_dev_alloc_mapped_mem(dev->nvkmd, &dev->vk.base,
+-                                          mem_size_B, 0, arena->mem_flags,
++                                          mem_size_B, 0, mem_flags,
+                                           arena->map_flags, &mem);
+    } else {
+       result = nvkmd_dev_alloc_mem(dev->nvkmd, &dev->vk.base,
+-                                   mem_size_B, 0, arena->mem_flags, &mem);
++                                   mem_size_B, 0, mem_flags, &mem);
+    }
+    if (result != VK_SUCCESS)
+       return result;
+
+-   uint64_t addr;
+    if (nvk_mem_arena_is_contiguous(arena)) {
+       const uint64_t mem_offset_B =
+-         nvk_contiguous_mem_arena_mem_offset_B(mem_count);
++         nvk_contiguous_mem_arena_mem_offset_B(mem_idx);
+       result = nvkmd_va_bind_mem(arena->contig_va, &dev->vk.base,
+                                  mem_offset_B, mem, 0, mem_size_B);
+       if (result != VK_SUCCESS) {
+          nvkmd_mem_unref(mem);
+          return result;
+       }
+-      addr = arena->contig_va->addr + mem_offset_B;
++      *addr_out = arena->contig_va->addr + mem_offset_B;
+    } else {
+-      addr = mem->va->addr;
++      *addr_out = mem->va->addr;
++   }
++
++   *mem_out = mem;
++   return VK_SUCCESS;
++}
++
++VkResult
++nvk_mem_arena_grow_locked(struct nvk_device *dev, struct nvk_mem_arena *arena,
++                          uint64_t *addr_out, uint64_t *new_mem_size_B_out)
++{
++   const uint32_t mem_count = nvk_mem_arena_mem_count(arena);
++   VkResult result;
++
++   if (mem_count >= arena->max_mem_count) {
++      return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
++                       "Arena has already hit its maximum size");
++   }
++
++   const uint64_t mem_size_B = nvk_mem_arena_mem_size_B(mem_count);
++
++   struct nvkmd_mem *mem;
++   uint64_t addr;
++   result = nvk_mem_arena_add_mem(dev, arena, arena->mem_flags, mem_count,
++                                  &mem, &addr);
++   if (result != VK_SUCCESS && (arena->mem_flags & NVKMD_MEM_LOCAL)) {
++      const enum nvkmd_mem_flags gart_flags =
++         (arena->mem_flags & ~(NVKMD_MEM_LOCAL | NVKMD_MEM_HOT)) |
++         NVKMD_MEM_GART;
++      result = nvk_mem_arena_add_mem(dev, arena, gart_flags, mem_count,
++                                     &mem, &addr);
+    }
++   if (result != VK_SUCCESS)
++      return result;
+
+    arena->mem[mem_count] = (struct nvk_arena_mem) {
+       .mem = mem,
 diff --git a/src/nouveau/vulkan/nvk_mem_arena.h b/src/nouveau/vulkan/nvk_mem_arena.h
 --- a/src/nouveau/vulkan/nvk_mem_arena.h
 +++ b/src/nouveau/vulkan/nvk_mem_arena.h

@@ -38,6 +38,7 @@ pub use pengvin_core::measurement::Progress;
 pub enum Message {
     Diagnostic(crate::diagnostics::Runtime),
     StartupError { step: pengvin_core::diagnostics::StartupStep },
+    OtherDriver,
     Coverage {
         first: bool,
         all: bool,

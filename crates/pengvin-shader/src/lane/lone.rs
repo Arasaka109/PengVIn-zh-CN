@@ -316,7 +316,7 @@ pub(super) fn resolve(f: &mut Func, sm: u8) {
     let mut reads = HashMap::default();
     let mut share = HashMap::default();
     let (span, width) = match sm {
-        86 => (48, 6),
+        75 | 86 => (48, 6),
         89 => (24, 8),
         _ => (32, 12),
     };

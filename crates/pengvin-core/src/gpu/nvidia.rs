@@ -9,7 +9,7 @@ use std::sync::OnceLock;
 static CARD: OnceLock<Plan> = OnceLock::new();
 
 crate::switch!(CARD_PLAN = "dev.gpu.card_plan", NvidiaAndNvk, Launch, "Plans the work for the installed card's processors, caches and memory.");
-crate::switch!(CARD_GUESS = "dev.gpu.card_guess", NvidiaAndNvk, Launch, "Plans for RTX 30, 40 and 50 cards missing from the list by their size.");
+crate::switch!(CARD_GUESS = "dev.gpu.card_guess", NvidiaAndNvk, Launch, "Plans for RTX 20, GTX 16, RTX 30, 40 and 50 cards missing from the list by their size.");
 
 #[derive(Clone, Copy, Debug, Serialize)]
 pub struct Plan {
@@ -89,9 +89,10 @@ impl Plan {
         let warps = threads.div_ceil(32);
         let per_partition = 512 / registers.max(1).next_multiple_of(8);
         let slots = self.warps_per_sm.min(4 * per_partition) / warps;
-        let max_blocks = if self.sm == 86 { 16 } else { 24 };
+        let max_blocks = if self.sm <= 86 { 16 } else { 24 };
         let block_bytes = shared.next_multiple_of(128) + 1024;
-        let by_shared = (100 << 10) / block_bytes;
+        let sm_shared = if self.sm == 75 { 64 << 10 } else { 100 << 10 };
+        let by_shared = (sm_shared / block_bytes).max(1);
         slots.min(max_blocks).min(by_shared) * warps
     }
 
@@ -103,9 +104,10 @@ impl Plan {
     pub fn rates(&self, work: &Work) -> Rates {
         let clock = u64::from(self.core_mhz);
         let sm_cycles = u64::from(self.sms) * clock;
-        let tests = match self.sm { 86 => 1, 89 => 2, _ => 4 };
+        let issues = if self.sm == 75 { 64 } else { 128 };
+        let tests = match self.sm { 75 | 86 => 1, 89 => 2, _ => 4 };
         Rates {
-            issue_ns: scaled(work.instructions, 1000, sm_cycles * 128),
+            issue_ns: scaled(work.instructions, 1000, sm_cycles * issues),
             vram_ns: scaled(work.bytes, 1_000_000_000, self.bandwidth_bps),
             texture_ns: scaled(work.textures, 1000, sm_cycles * 4),
             raster_ns: self.gpcs.map(|n| scaled(work.triangles, 1000, u64::from(n) * clock)),

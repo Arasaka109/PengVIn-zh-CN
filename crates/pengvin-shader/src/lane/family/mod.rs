@@ -318,7 +318,7 @@ pub fn covered() -> Covered {
 }
 
 pub(super) fn runs(opts: &ShaderOptions) -> bool {
-    opts.target.nvidia_sm >= 86 && opts.target.tunes(super::FAMILIES)
+    opts.target.nvidia_sm >= 75 && opts.target.tunes(super::FAMILIES)
 }
 
 pub(super) fn apply(mut f: Func, opts: &ShaderOptions, literals: &mut Literals, quads: bool) -> Func {

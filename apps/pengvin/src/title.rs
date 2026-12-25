@@ -293,6 +293,14 @@ struct Prepared {
     services: ServicePlan,
 }
 
+fn other_driver(error: &pengvin_gpu::vk::VkError) {
+    if matches!(error, pengvin_gpu::vk::VkError::OtherDriver(_))
+        && let Some(channel) = crate::CHANNEL.get()
+    {
+        channel.send(&crate::run::channel::Message::OtherDriver);
+    }
+}
+
 fn startup_error<E>(step: StartupStep) -> impl FnOnce(&E) {
     move |_| {
         if let Some(channel) = crate::CHANNEL.get() {
@@ -546,7 +554,7 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
             crate::shared_memory::start(&adapter);
         }
         selection.activate();
-        pengvin_gpu::vk::VkContext::global().inspect_err(startup_error(StartupStep::Adapter))?;
+        pengvin_gpu::vk::VkContext::global().inspect_err(other_driver).inspect_err(startup_error(StartupStep::Adapter))?;
         if pengvin_hle::modules::bvh_builder::enable_if_supported() {
             println!("ray tracing    host acceleration structures (XboxBvhBuilder.dll replaced)");
         } else {

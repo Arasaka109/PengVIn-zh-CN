@@ -10,6 +10,7 @@ pub(super) const MMU_FAULT: u32 = 31;
 
 const DETAIL_BYTES: usize = 200;
 const DRIVER_LINES: usize = 6;
+const REFUSALS: usize = 6;
 
 fn detail(xid: &record::Xid) -> Option<String> {
     let mut said = match (&xid.error, &xid.info) {
@@ -35,6 +36,23 @@ pub(super) fn refused(log: &Path) -> Option<String> {
     let log = String::from_utf8_lossy(&log);
     let line = log.lines().rev().find_map(|line| line.split_once("NVK: the kernel refused submitted work: "))?;
     Some(format!("The kernel refused the last work sent to the card: {}", crash::reason(line.1.trim())))
+}
+
+pub(super) fn turned_down(log: &Path) -> Vec<String> {
+    let Ok(log) = std::fs::read(log) else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&log)
+        .lines()
+        .filter_map(|line| {
+            let (what, said) = match line.split_once("first refusal at ") {
+                Some((_, said)) => ("refused at", said),
+                None => ("ran out of", line.split_once("NVK: ran out of ")?.1),
+            };
+            Some(format!("The graphics driver {what} {}", crash::reason(said)))
+        })
+        .take(REFUSALS)
+        .collect()
 }
 
 pub(super) fn wrote(kernel: Option<&str>, numbered: bool) -> Option<String> {

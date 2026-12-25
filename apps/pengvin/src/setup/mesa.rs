@@ -20,6 +20,7 @@ const URL: &str = "https://gitlab.freedesktop.org/mesa/mesa.git";
 const PATCH: &[u8] = include_bytes!("../../../../patches/mesa.patch");
 const APPLIED: &str = ".git/pengvin-applied";
 const BUILT: &str = ".pengvin.json";
+const REFUSED: &str = ".pengvin-refused";
 const PYTHON_MODULES: [&str; 4] = ["meson", "mako", "pyyaml", "packaging"];
 const MESON: &str = "mesonbuild.mesonmain";
 const WITHOUT_SHADERS: [&str; 9] = [
@@ -776,7 +777,7 @@ pub enum Installed {
 impl Mesa {
     pub fn installed(&self) -> Installed {
         let Some(built) = self.built() else {
-            return Installed::Missing;
+            return if self.icd.is_file() && self.refused() { Installed::Stale } else { Installed::Missing };
         };
         if let Some(why) = self.load_failure() {
             return Installed::Broken { why };
@@ -790,6 +791,22 @@ impl Mesa {
 
     pub fn title(&self) -> &'static str {
         self.driver.title()
+    }
+
+    fn refused(&self) -> bool {
+        let [pin, _] = pins(self.driver, PATCH);
+        std::fs::read_to_string(self.install.join(REFUSED)).is_ok_and(|last| last == pin)
+    }
+
+    pub fn discard(&self) -> Result<bool, Failure> {
+        if self.refused() {
+            return Ok(false);
+        }
+        let [pin, _] = pins(self.driver, PATCH);
+        super::remove_path(&self.build)?;
+        super::remove_path(&self.install.join(BUILT))?;
+        replace(&self.install.join(REFUSED), pin.as_bytes())?;
+        Ok(true)
     }
 
     pub fn runs_this_version(&self) -> bool {

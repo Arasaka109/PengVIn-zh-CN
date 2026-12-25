@@ -893,6 +893,15 @@ fn played(
         (_, Some(bench)) => bench.exit(exit),
         _ => exit.into(),
     };
+    if !child::stopped()
+        && launcher.replaces_driver(&ran.said)
+        && !plan.settings.driver.overrides_icd()
+        && let Some(kind) = plan.driver.mesa(&plan.settings)
+        && crate::setup::mesa::Mesa::for_driver(&plan.settings, kind).discard()?
+    {
+        reporter.note(&format!("{} is from another PengVIn version, so it is built again", kind.title()));
+        return Ok(After::Restart);
+    }
     Ok(launcher.after(&ran.said, outcome, child::stopped(), code))
 }
 

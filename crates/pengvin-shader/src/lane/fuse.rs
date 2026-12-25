@@ -137,7 +137,7 @@ fn fused(programs: &[Program<'_>], relation: &Relation, warps: &dyn Fn(u32, u32)
         return refuse("more root words than a launch carries");
     }
     for Program { opts, .. } in programs {
-        if opts.stage != ShaderStage::Compute || opts.target.nvidia_sm < 86 || !super::module(opts) {
+        if opts.stage != ShaderStage::Compute || opts.target.nvidia_sm < 75 || !super::module(opts) {
             return refuse("a program of another card or stage");
         }
         if opts.wave64 != first.wave64 || opts.float_mode != first.float_mode {

@@ -85,7 +85,7 @@ impl Policy {
         if !(heat || prefetch || pressure || pacing) {
             return Self::default();
         }
-        let Some(plan) = gpu::nvidia::plan().filter(|p| p.sm >= 86 && super::arena::on_nvk()) else {
+        let Some(plan) = gpu::nvidia::plan().filter(|p| p.sm >= 75 && super::arena::on_nvk()) else {
             return Self::default();
         };
         let link = *LINK.get_or_init(|| link_bytes().unwrap_or(12_500_000_000));

@@ -56,7 +56,7 @@ const TABLE_STEPS: u32 = 27;
 pub(crate) const LEAN_MESHES: u32 = 28;
 
 fn specialized(opts: &ShaderOptions, bit: u32) -> bool {
-    opts.stage == ShaderStage::Compute && opts.target.nvidia_sm >= 86 && opts.target.tunes(bit)
+    opts.stage == ShaderStage::Compute && opts.target.nvidia_sm >= 75 && opts.target.tunes(bit)
 }
 
 thread_local! {

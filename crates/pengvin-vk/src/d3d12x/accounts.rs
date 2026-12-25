@@ -47,6 +47,17 @@ fn kib(value: &str) -> Option<u64> {
     n.checked_mul(unit).filter(|&b| i64::try_from(b).is_ok())
 }
 
+fn kernel_ram_limit() -> u64 {
+    static LIMIT: OnceLock<u64> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::fs::read_to_string("/sys/module/ttm/parameters/pages_limit")
+            .ok()
+            .and_then(|pages| pages.trim().parse::<u64>().ok())
+            .filter(|&pages| pages != 0)
+            .map_or(pengvin_linux::mem::total() as u64 / 2, |pages| pages.saturating_mul(4096))
+    })
+}
+
 fn parse_fdinfo(texts: impl IntoIterator<Item = String>, pdev: &str) -> Process {
     let mut seen = std::collections::BTreeSet::new();
     let mut p = Process::default();
@@ -74,7 +85,7 @@ fn parse_fdinfo(texts: impl IntoIterator<Item = String>, pdev: &str) -> Process 
                 vram_used: used,
                 vram_total: total,
                 gtt_used: field("nouveau-gtt-used:").and_then(kib).unwrap_or(0),
-                gtt_total: field("nouveau-gtt-total:").and_then(kib).unwrap_or(0),
+                gtt_total: field("nouveau-gtt-total:").and_then(kib).unwrap_or(u64::MAX).min(kernel_ram_limit()),
                 evicted_vram: 0,
             });
         }
