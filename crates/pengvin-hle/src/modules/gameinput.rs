@@ -1047,8 +1047,10 @@ impl Hub {
         let in_menu = rico::keyboard_events::capture().menu;
         pengvin_gpu::splash::first_screen(in_menu);
         report_frontend_menu(in_menu);
-        let landing = poll_landing(landing_key, in_menu, &keys, &pads);
+        let landing_pad = own.iter().any(|buttons| buttons & LANDING_SHORTCUT_BUTTON != 0);
+        let landing = poll_landing(landing_key || landing_pad, in_menu, &keys, &pads);
         let landing_accept = landing.apply_keys(&mut keys, &mut marked);
+        landing.apply_pads(&mut pads);
         {
             static CONFIRM_WAS: pengvin_probe::Mutex<[bool; PADS + 1]> =
                 pengvin_probe::Mutex::new([false; PADS + 1]);
@@ -2466,6 +2468,7 @@ fn report_frontend_menu(in_menu: bool) {
 }
 
 const LANDING_SHORTCUT_KEY: u8 = 0x75;
+const LANDING_SHORTCUT_BUTTON: u32 = VIEW;
 const LANDING_ACCEPT_KEY: u8 = 0x0d;
 const LANDING_ACCEPT_HOLD: Duration = Duration::from_millis(200);
 const LANDING_START_LIMIT: Duration = Duration::from_secs(120);
@@ -2527,6 +2530,14 @@ impl LandingPoll {
             keys.retain(|key| key.virtual_key != LANDING_SHORTCUT_KEY);
         }
         self.event.apply_key(keys, marked)
+    }
+
+    fn apply_pads(&self, pads: &mut [Option<PadState>; PADS]) {
+        if self.capture_shortcut {
+            for pad in pads.iter_mut().flatten() {
+                pad.buttons &= !LANDING_SHORTCUT_BUTTON;
+            }
+        }
     }
 }
 

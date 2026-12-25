@@ -1,6 +1,6 @@
 //! Where everything of the HUD goes. Lengths are in HUD units (a pixel at 1080 rows).
 
-use pengvin_core::hud::Level;
+use pengvin_core::hud::{Labels, Level};
 use pengvin_core::measurement::benchmark::BenchmarkAvailability;
 
 use super::font::{Atlas, Font};
@@ -569,7 +569,7 @@ pub enum BenchmarkLayer {
     #[default]
     None,
     Curtain,
-    Landing(std::sync::Arc<BenchmarkAvailability>),
+    Landing(std::sync::Arc<BenchmarkAvailability>, Labels),
     PreparationError(std::sync::Arc<str>),
     /// The gym screens' typing test (`keyboard_events::typing`): the word to type, large.
     Typing(super::TypingView),
@@ -577,18 +577,20 @@ pub enum BenchmarkLayer {
         std::sync::Arc<super::results::Report>,
         super::results::ResultsExport,
         usize,
+        Labels,
     ),
 }
 
 pub(super) fn landing_hint(
     output: (u32, u32),
     availability: &BenchmarkAvailability,
+    labels: Labels,
 ) -> Canvas {
     let reason = match availability {
         BenchmarkAvailability::Available => None,
         BenchmarkAvailability::Unavailable(reason) => Some(reason.as_str()),
     };
-    benchmark_hint(output, "F6  Run benchmark", reason)
+    benchmark_hint(output, labels.run_benchmark(), reason)
 }
 
 pub(super) fn benchmark_hint(output: (u32, u32), heading: &str, reason: Option<&str>) -> Canvas {

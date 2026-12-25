@@ -11,7 +11,7 @@ use crate::vk::sent::idle;
 pengvin_core::switch!(VM_REFS = "dev.gpu.vm_refs", Nvk, Launch,
     "Keeps page tables when a replacement covers the same addresses with the same page sizes.");
 pengvin_core::switch!(RAM_IN_L2 = "dev.gpu.ram_in_l2", Nvk, Launch,
-    "Keeps the title's memory that is in RAM in the card's own cache during a job, on cards of 10 GB or less. Off, each read of it crosses the PCIe bus.");
+    "Keeps the title's memory that is in RAM in the card's own cache during a job. Off, each read of it crosses the PCIe bus.");
 pengvin_core::switch!(VM_HEAT = "dev.gpu.vm_heat", Nvk, Live,
     "Protects frequently read pages and replaces cold ones before the card runs out of room.");
 pengvin_core::switch!(VM_PREFETCH = "dev.gpu.vm_prefetch", Nvk, Live,
@@ -31,7 +31,7 @@ pub(super) fn keep_refs(ctx: &crate::vk::VkContext, door: &crate::vk::provider::
 }
 
 pub(super) fn keep_ram_in_l2(ctx: &crate::vk::VkContext, door: &crate::vk::provider::Provider) -> bool {
-    RAM_IN_L2.on() && ctx.driver_id == VK_DRIVER_ID_MESA_NVK && ctx.local_vram_mib() < 11 << 10
+    RAM_IN_L2.on() && ctx.driver_id == VK_DRIVER_ID_MESA_NVK
         && door.drm_fd().is_some_and(pengvin_linux::drm::nouveau_keep_ram_in_l2)
 }
 

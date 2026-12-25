@@ -466,6 +466,25 @@ impl KeyProfile {
         }
     }
 
+    fn unbind(&mut self, key: u32, action: u32) {
+        for (lines, id, value) in [(&mut self.by_key, key, action), (&mut self.by_action, action, key)] {
+            if let Some((_, list)) = lines.iter_mut().find(|(k, _)| *k == id) {
+                list.retain(|&held| held != value);
+            }
+        }
+    }
+
+    fn part_window_from_door(&mut self) {
+        let shared: Vec<u32> = self.keys(SMASH_WINDOW).iter().copied().filter(|key| self.keys(ENTER).contains(key)).collect();
+        if shared.is_empty() || self.keys(ENTER).contains(&DOOR_KEY) {
+            return;
+        }
+        for key in shared {
+            self.unbind(key, SMASH_WINDOW);
+        }
+        self.bind(DOOR_KEY, SMASH_WINDOW);
+    }
+
     fn keys(&self, action: u32) -> &[u32] {
         self.by_action.iter().find(|(id, _)| *id == action).map_or(&[], |(_, keys)| keys)
     }
@@ -688,6 +707,7 @@ fn parse_key_binds_file(text: &str, natives: &[Line]) -> KeyProfile {
         }
     }
     result.hold_wheel_open();
+    result.part_window_from_door();
     result.homes.retain(|&(_, vk)| result.by_key.iter().any(|(k, _)| *k == vk) || natives.iter().any(|line| line.key == vk));
     result
 }
@@ -1545,6 +1565,9 @@ const SELECT_NEXT_WHEEL: u32 = 0x77e5_6fb3;
 const WEAPON_WHEEL_TAB: u32 = 0x7bf4_4e8b;
 /// INPUT_VEH_CAR_AIM (the pad's LB in a car).
 const VEH_CAR_AIM: u32 = 0x6777_b840;
+const ENTER: u32 = joaat("INPUT_ENTER");
+const SMASH_WINDOW: u32 = 0x7b24_7722;
+const DOOR_KEY: u32 = 0x45;
 const OPEN_WHEEL_ACTION: u32 = 0xac4b_d4f1;
 const KEEP_WHEEL_OPEN: [u32; 2] = [0xc294_bf44, 0x16b3_b441];
 const OPEN_EMOTE_WHEEL: u32 = 0xe2b5_57a3;

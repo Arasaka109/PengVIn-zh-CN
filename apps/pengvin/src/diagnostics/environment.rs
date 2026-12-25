@@ -10,12 +10,13 @@ use serde::{Deserialize, Serialize};
 use super::storage;
 use crate::benchmark::provenance;
 use crate::run::driver::{Driver, Gpu, NVIDIA};
-use crate::run::{Session, bus::Bus, channel::Message};
+use crate::run::{Session, bus::Bus, channel::Message, nouveau};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Runtime {
     Mark(super::marker::Mark),
     ShaderCache(bool),
+    RamInL2(bool),
     Device {
         vendor: u32,
         device: u32,
@@ -38,6 +39,11 @@ static ENABLED: AtomicBool = AtomicBool::new(false);
 pub(super) fn install() {
     ENABLED.store(true, Ordering::Release);
     pengvin_gpu::vk::observe_device(device);
+    pengvin_gpu::vk::on_ram_in_l2(|kept| {
+        if let Some(channel) = crate::CHANNEL.get() {
+            channel.send(&Message::Diagnostic(Runtime::RamInL2(kept)));
+        }
+    });
     pengvin_gpu::d3d12x::on_shader_object_cache_opened(|cache| {
         if let Some(channel) = crate::CHANNEL.get() {
             channel.send(&Message::Diagnostic(Runtime::ShaderCache(cache.listed > 0)));
@@ -136,7 +142,21 @@ pub(super) fn initial(session: &Session) -> Environment {
     let mut env = system(settings, &plan.driver);
     env.memory_limit_mib = plan.scope.then_some(plan.memory_max_mib);
     env.mods = Some(mods(settings).len().min(u16::MAX as usize) as u16);
+    env.nouveau = nouveau(settings, &plan.driver);
     env
+}
+
+fn nouveau(settings: &crate::settings::Settings, driver: &Driver) -> Option<String> {
+    let gpus = crate::run::driver::gpus();
+    let module = match nouveau::of(driver.selected_gpu(settings, &gpus)?) {
+        nouveau::Module::Patched => {
+            let built = crate::setup::nouveau::Module::of(settings);
+            if built.current() && nouveau::runs(&built.file()) { "current" } else { "older" }
+        }
+        nouveau::Module::Standard => "standard",
+        _ => return None,
+    };
+    Some(module.into())
 }
 
 pub(super) fn mods(settings: &crate::settings::Settings) -> Vec<DiscoveredMod> {
@@ -293,6 +313,7 @@ pub(super) fn observe(env: &mut Environment, message: &Message, cards: &[Gpu]) {
             }
         }
         Message::Diagnostic(Runtime::ShaderCache(warm)) => env.shader_cache = Some(*warm),
+        Message::Diagnostic(Runtime::RamInL2(kept)) => env.ram_in_l2 = Some(*kept),
         _ => (),
     }
 }

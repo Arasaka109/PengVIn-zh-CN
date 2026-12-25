@@ -35,6 +35,9 @@ const VM_UPDATE_MODE: &str = "/sys/module/amdgpu/parameters/vm_update_mode";
 pengvin_core::switch!(DRIVER_SLEEPS = "dev.gpu.driver_sleeps", Nvidia, Launch,
     "A thread the driver keeps until the card gets somewhere sleeps between looks instead of holding its core.");
 
+pengvin_core::switch!(LATE_BINDS = "dev.gpu.late_binds", Nvk, Launch,
+    "A thread that asks for card memory goes on while Nouveau maps it, and what is sent next waits for it on the card. Off, the thread waits behind every change of pages that came before.");
+
 pub use pengvin_core::gpu::{AMD, Gpu, NVIDIA, gpus};
 use pengvin_core::mesa::Driver as MesaDriver;
 use pengvin_core::switch::{Host, Switch};
@@ -422,8 +425,13 @@ impl Driver {
                 }
             }
             Family::Nvidia if nvk => {
-                if self.nvk_offers_nvx(settings) {
-                    set("NVK_EXPERIMENTAL", "dlss".to_owned());
+                let late = crate::settings::switched(settings, self, &LATE_BINDS);
+                let words: Vec<_> = [("dlss", self.nvk_offers_nvx(settings)), ("late_binds", late)]
+                    .into_iter()
+                    .filter_map(|(word, on)| on.then_some(word))
+                    .collect();
+                if !words.is_empty() {
+                    set("NVK_EXPERIMENTAL", words.join(","));
                 }
             }
             Family::Nvidia => {

@@ -972,6 +972,9 @@ fn load() -> Result<Um, String> {
     }
 
     let ram_in_l2 = nvk::keep_ram_in_l2(ctx, door);
+    if ctx.driver_id == crate::vk::ffi::VK_DRIVER_ID_MESA_NVK {
+        crate::vk::report_ram_in_l2(ram_in_l2);
+    }
     let mut um = Um {
         refs: nvk::keep_refs(ctx, door),
         ctx,

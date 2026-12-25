@@ -98,6 +98,18 @@ pub fn observe_device(observer: DeviceObserver) {
     let _ = OPENED.set(observer);
 }
 
+static RAM_IN_L2: OnceLock<fn(bool)> = OnceLock::new();
+
+pub fn on_ram_in_l2(report: fn(bool)) {
+    let _ = RAM_IN_L2.set(report);
+}
+
+pub(crate) fn report_ram_in_l2(kept: bool) {
+    if let Some(report) = RAM_IN_L2.get() {
+        report(kept);
+    }
+}
+
 static PHYSICAL_DEVICE: OnceLock<fn(u32, u32, &str)> = OnceLock::new();
 
 /// Reports the physical device the backend opens, for the benchmark to name the card the title ran on.
