@@ -6,16 +6,34 @@ use pengvin_core::diagnostics::gpu::{Attribution, KERNEL_EVENTS, Nvidia, Xid};
 use crate::run::record;
 
 pub(super) const FELL_OFF_BUS: u32 = 79;
-pub(super) const MMU_FAULT: u32 = 31;
+const SHADER_EXCEPTION: u32 = 13;
+const MMU_FAULT: u32 = 31;
+const NO_FAULT_LEFT: &str = "UNRECOGNIZED_FAULT";
 
 const DETAIL_BYTES: usize = 200;
 const DRIVER_LINES: usize = 6;
 const REFUSALS: usize = 6;
 
+pub(super) fn page_fault(xid: &Xid) -> bool {
+    let said = |what: &str| xid.detail.as_deref().is_some_and(|detail| detail.contains(what));
+    match xid.number {
+        MMU_FAULT => !said(NO_FAULT_LEFT),
+        SHADER_EXCEPTION => said("MMU Fault"),
+        _ => false,
+    }
+}
+
+fn without_stale_address(error: &str) -> String {
+    match error.split_once(" faulted @ ").and_then(|(who, rest)| Some((who, rest.split_once(". ")?.1))) {
+        Some((who, kind)) if kind.contains(NO_FAULT_LEFT) => format!("{who}. {kind}"),
+        _ => error.to_owned(),
+    }
+}
+
 fn detail(xid: &record::Xid) -> Option<String> {
-    let mut said = match (&xid.error, &xid.info) {
+    let mut said = match (xid.error.as_deref().map(without_stale_address), &xid.info) {
         (Some(error), Some(info)) => format!("{error}, Info {info}"),
-        (Some(error), None) => error.clone(),
+        (Some(error), None) => error,
         (None, Some(info)) => format!("Info {info}"),
         (None, None) => return None,
     };
@@ -50,6 +68,25 @@ pub(super) fn turned_down(log: &Path) -> Vec<String> {
                 None => ("ran out of", line.split_once("NVK: ran out of ")?.1),
             };
             Some(format!("The graphics driver {what} {}", crash::reason(said)))
+        })
+        .take(REFUSALS)
+        .collect()
+}
+
+pub(super) fn oversized(log: &Path) -> Vec<String> {
+    let Ok(log) = std::fs::read(log) else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&log)
+        .lines()
+        .filter_map(|line| match line.split_once("the title asked for ") {
+            Some((_, said)) if said.contains(" workgroups of program ") => {
+                Some(format!("The title asked for {}", crash::reason(said)))
+            }
+            _ => {
+                let said = line.split_once("NVK: skipped a dispatch of ")?.1;
+                Some(format!("The graphics driver skipped a dispatch of {}", crash::reason(said)))
+            }
         })
         .take(REFUSALS)
         .collect()

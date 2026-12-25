@@ -269,6 +269,10 @@ pub fn ray_traced(part: usize) -> bool {
     }
 }
 
+pub fn traces_shadows() -> bool {
+    crate::settings::traces_shadows(crate::settings::RayTracing::at(ray_tracing()), [0, 1, 2].map(ray_traced))
+}
+
 pub fn set_ray_traced(part: usize, value: bool) {
     edit(ids::SID_RT_REFLECTIONS + part as u32, |d| d.ray_traced[part] = Edit::Set(value));
 }
@@ -444,6 +448,13 @@ pub fn needs_restart() -> bool {
                 && backend != Upscaler::Off as i32
                 && !(backend == Upscaler::Title as i32 && boot.display.render_scale.is_some())))
         && !ultrawide::picked_upscaler_swaps_live(backend, quality)
+    {
+        return true;
+    }
+    let shadows = traces_shadows();
+    if super::shadows_at_launch().is_some_and(|running| running != shadows)
+        && shadows != crate::settings::traces_shadows(super::ray_tracing_mode(), [0, 1, 2].map(super::ray_traced))
+        && !super::pinned(shared::RAY_TRACED[2])
     {
         return true;
     }

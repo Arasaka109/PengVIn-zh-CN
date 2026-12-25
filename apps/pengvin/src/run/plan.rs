@@ -23,8 +23,10 @@ pub(crate) const TITLE_DLLS: [&str; 5] = [
     "vcruntime140.dll",
     "vcruntime140_1.dll",
     "libHttpClient.GDK.dll",
-    "Bink2Scarlett.dll",
+    BINK,
 ];
+const BINK: &str = "Bink2Scarlett.dll";
+const BINK_IMAGE: u32 = 0x4_4000;
 const CONTENT: [&str; 2] = [".rpf", ".ttpf"];
 const STARTUP_PACKS: [&str; 4] = [
     "appdata0.rpf",
@@ -138,6 +140,13 @@ impl GameDir {
         Ok((self, lacking))
     }
 
+    fn own_bink(&self) -> bool {
+        file(&self.0, BINK)
+            .and_then(|path| std::fs::read(path).ok())
+            .and_then(|bytes| pengvin_pe::ImageInfo::parse(&bytes).ok())
+            .is_some_and(|image| image.size_of_image == BINK_IMAGE)
+    }
+
     pub fn path(&self) -> &Path {
         &self.0
     }
@@ -217,6 +226,7 @@ pub struct Steps {
 pub enum Note {
     Graphics(crate::setup::Step, String),
     Hud,
+    HudCrashed,
     Memory,
     Settings(String),
     /// Resizable BAR is off on the card the run lands on.
@@ -225,6 +235,7 @@ pub enum Note {
     /// The card runs a Nouveau module from another PengVIn version.
     Module(String),
     Files(usize, String),
+    Bink(String),
     /// A connected pad whose effects this user may not send: the udev rule that hands it over,
     /// written where the fix command can install it from.
     Controller(Controller),
@@ -383,6 +394,13 @@ impl Note {
         Self::Files(lacking.len(), text)
     }
 
+    fn bink(game: &GameDir) -> Self {
+        Self::Bink(format!(
+            "title files: {} is not the original, so the title may stop during startup",
+            game.path().join(BINK).display()
+        ))
+    }
+
     pub fn message(&self) -> &str {
         match self {
             Self::Graphics(_, text)
@@ -390,8 +408,10 @@ impl Note {
             | Self::Rebar(text)
             | Self::PageTables(text)
             | Self::Module(text)
-            | Self::Files(_, text) => text,
+            | Self::Files(_, text)
+            | Self::Bink(text) => text,
             Self::Hud => "hud: display.hud is on but MangoHud is not installed: the title runs with no overlay",
+            Self::HudCrashed => "hud: MangoHud closed the title in the last session",
             Self::Memory => "memory: no systemd user session available to set a separate limit",
             Self::Controller(_) => "controller: this user may not write the pad's hidraw node; install its udev rule",
             Self::GpuDump(_) => "gpu dump: this user may not read what the kernel saves of a hung card; install its udev rule",
@@ -666,6 +686,9 @@ impl Plan {
         if !lacking.is_empty() {
             notes.push(Note::files(&game, &lacking));
         }
+        if !game.own_bink() {
+            notes.push(Note::bink(&game));
+        }
         if let Some(kind) = driver.mesa(settings) {
             use crate::setup::{Step, mesa};
             let title = kind.title();
@@ -684,8 +707,12 @@ impl Plan {
         for step in crate::setup::pending(settings) {
             notes.push(Note::Graphics(step, format!("{} will be installed before launch", step.title())));
         }
-        if settings.display.hud && !super::driver::mangohud_layer() {
-            notes.push(Note::Hud);
+        if settings.display.hud {
+            if !super::driver::mangohud_layer() {
+                notes.push(Note::Hud);
+            } else if super::driver::hud_crashed() {
+                notes.push(Note::HudCrashed);
+            }
         }
         let user_bus = std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some_and(|addr| !addr.is_empty())
             || std::env::var_os("XDG_RUNTIME_DIR").is_some_and(|dir| Path::new(&dir).join("bus").exists());

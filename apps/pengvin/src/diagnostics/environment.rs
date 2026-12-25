@@ -1,7 +1,9 @@
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use pengvin_core::config::Source;
 use pengvin_core::diagnostics::{Baseline, Environment, Mod, Payload, crash::mod_name, perf::Performance};
+use pengvin_core::switch;
 use pengvin_gpu::vk::context::Adapter;
 use pengvin_gpu::vk::host::{MenuFacts, Rdna};
 use pengvin_runtime::mods::DiscoveredMod;
@@ -11,6 +13,7 @@ use super::storage;
 use crate::benchmark::provenance;
 use crate::run::driver::{Driver, Gpu, NVIDIA};
 use crate::run::{Session, bus::Bus, channel::Message, nouveau};
+use crate::settings::switch_host;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Runtime {
@@ -144,7 +147,24 @@ pub(super) fn initial(session: &Session) -> Environment {
     env.memory_limit_mib = plan.scope.then_some(plan.memory_max_mib);
     env.mods = Some(mods(settings).len().min(u16::MAX as usize) as u16);
     env.nouveau = nouveau(settings, &plan.driver);
+    env.test_settings = test_settings(session);
     env
+}
+
+fn test_settings(session: &Session) -> Vec<String> {
+    let settings = &session.plan.settings;
+    let host = switch_host(settings, &session.plan.driver);
+    let mut changed: Vec<String> = switch::all()
+        .into_iter()
+        .filter_map(|switch| {
+            let on = *settings.dev.gpu.get(switch.name())?;
+            (on != switch.starts().on(host)).then(|| format!("{}={on}", switch.key()))
+        })
+        .collect();
+    if !matches!(session.resolved.origins.of("dev.compute_lanes"), Source::Default) {
+        changed.push(format!("dev.compute_lanes={}", settings.dev.compute_lanes));
+    }
+    changed
 }
 
 fn nouveau(settings: &crate::settings::Settings, driver: &Driver) -> Option<String> {

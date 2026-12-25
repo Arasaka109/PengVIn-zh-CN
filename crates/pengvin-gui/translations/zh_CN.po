@@ -135,6 +135,10 @@ msgid "Details"
 msgstr "详情"
 
 #: crates/pengvin-gui/ui/app.slint
+msgid "Turn off"
+msgstr "关闭"
+
+#: crates/pengvin-gui/ui/app.slint
 msgid "Open Graphics Components"
 msgstr "打开图形组件"
 
@@ -629,10 +633,6 @@ msgstr "正在等待输入密码…"
 #: crates/pengvin-gui/ui/app.slint
 msgid "Update"
 msgstr "更新"
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Turn off"
-msgstr "关闭"
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Turn on"
@@ -8323,6 +8323,10 @@ msgid "Window system"
 msgstr "窗口系统"
 
 #: apps/pengvin/src/gui/privacy.rs
+msgid "Test settings"
+msgstr "测试设置"
+
+#: apps/pengvin/src/gui/privacy.rs
 msgid "Yes"
 msgstr "是"
 
@@ -8633,6 +8637,10 @@ msgstr "{component} 安装错误"
 #: apps/pengvin/src/gui/reports.rs
 msgid "PengVIn update error"
 msgstr "PengVIn 更新错误"
+
+#: apps/pengvin/src/gui/reports.rs
+msgid "Driver switch error"
+msgstr "驱动切换错误"
 
 #: apps/pengvin/src/gui/reports.rs
 msgid "Log"
@@ -9283,6 +9291,10 @@ msgid "Overlay not installed."
 msgstr "未安装叠加层。"
 
 #: apps/pengvin/src/gui/view.rs
+msgid "It closed the title last time."
+msgstr "上次是它导致游戏关闭。"
+
+#: apps/pengvin/src/gui/view.rs
 msgid "Memory limit unavailable"
 msgstr "内存限制不可用"
 
@@ -9297,6 +9309,10 @@ msgstr "会导致游戏卡顿。请将其从内核命令行中移除。"
 #: apps/pengvin/src/gui/view.rs
 msgid "From another PengVIn version."
 msgstr "来自其他 PengVIn 版本。"
+
+#: apps/pengvin/src/gui/view.rs
+msgid "Not the original file. The title may not start."
+msgstr "不是原版文件，游戏可能无法启动。"
 
 #: apps/pengvin/src/gui/view.rs
 msgid "{problem}. Run this, then reconnect the controller."

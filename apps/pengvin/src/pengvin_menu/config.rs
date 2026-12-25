@@ -1236,10 +1236,27 @@ pub fn small_objects_scale() -> f32 { SmallObjects::at(small_objects()).scale() 
 
 fn apply_ray_tracing() {
     let mode = ray_tracing_mode();
-    pengvin_gpu::host_rt::set_ray_tracing(mode != crate::settings::RayTracing::Minimal);
-    pengvin_gpu::hud::set_ray_tracing(mode.shown([0, 1, 2].map(ray_traced)));
-    pengvin_gpu::host_rt::parts::set_parts_off(crate::settings::parts_off(mode, [0, 1, 2].map(ray_traced)));
+    let mut on = [0, 1, 2].map(ray_traced);
+    let mut off = crate::settings::parts_off(mode, on);
+    let launched = shadows_at_launch();
+    if let Some(traced) = launched {
+        let shadows = pengvin_gpu::host_rt::parts::Part::Shadows.bit();
+        off = if traced { off & !shadows } else { off | shadows };
+        on[2] = traced;
+    }
+    // Minimal's rays only see what is near the camera, too little for the title's shadows.
+    pengvin_gpu::host_rt::set_ray_tracing(mode != crate::settings::RayTracing::Minimal || launched == Some(true));
+    pengvin_gpu::hud::set_ray_tracing(mode.shown(on));
+    pengvin_gpu::host_rt::parts::set_parts_off(off);
     super::engine::mark_engine_dirty(GI);
+}
+
+/// Whether shadows are traced for the whole run, where the title's own shadows are: it picks between them and its shadow
+/// maps at launch, and rays that miss would leave nothing in shade. None where a switch applies at once.
+pub fn shadows_at_launch() -> Option<bool> {
+    let boot = crate::settings::get();
+    let own = boot.rt_shadow_passes();
+    (boot.display.load_ray_tracing && (own.sun || own.local || own.distant)).then(|| boot.display.traces_shadows())
 }
 
 /// Whether the title's own global illumination goes off: with ray tracing Off, or Custom with Lighting off. Its

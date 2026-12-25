@@ -20,13 +20,21 @@ impl View {
         if d.mip_levels != 1
             || d.array_layers != 1
             || d.samples != 1
-            || img.default_view == 0
             || img.effective_usage & usage == 0
         {
             return Err(format!("incompatible XeSS image: {d:?}"));
         }
+        let view = if usage & VK_IMAGE_USAGE_STORAGE_BIT != 0 {
+            img.typed_storage_view()
+                .map_err(|e| format!("incompatible XeSS storage image: {e:?}"))?
+        } else {
+            if img.default_view == 0 {
+                return Err(format!("incompatible XeSS image: {d:?}"));
+            }
+            img.default_view
+        };
         Ok(Self {
-            view: img.default_view,
+            view,
             image: img.image,
             range: VkImageSubresourceRange::whole(
                 if img.depth_view.is_some() {
@@ -120,7 +128,7 @@ pub fn record(
         if let Some(lights) = &lights {
             lights.record(cmd)?;
         }
-        sync::hold(cmd, (color, motion, depth, destination));
+        sync::hold(cmd, (color, motion, depth, destination, out.clone()));
         transition(
             ctx,
             cmd,

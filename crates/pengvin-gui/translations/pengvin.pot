@@ -134,6 +134,10 @@ msgid "Details"
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
+msgid "Turn off"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
 msgid "Open Graphics Components"
 msgstr ""
 
@@ -627,10 +631,6 @@ msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Update"
-msgstr ""
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Turn off"
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
@@ -8322,6 +8322,10 @@ msgid "Window system"
 msgstr ""
 
 #: apps/pengvin/src/gui/privacy.rs
+msgid "Test settings"
+msgstr ""
+
+#: apps/pengvin/src/gui/privacy.rs
 msgid "Yes"
 msgstr ""
 
@@ -8631,6 +8635,10 @@ msgstr ""
 
 #: apps/pengvin/src/gui/reports.rs
 msgid "PengVIn update error"
+msgstr ""
+
+#: apps/pengvin/src/gui/reports.rs
+msgid "Driver switch error"
 msgstr ""
 
 #: apps/pengvin/src/gui/reports.rs
@@ -9282,6 +9290,10 @@ msgid "Overlay not installed."
 msgstr ""
 
 #: apps/pengvin/src/gui/view.rs
+msgid "It closed the title last time."
+msgstr ""
+
+#: apps/pengvin/src/gui/view.rs
 msgid "Memory limit unavailable"
 msgstr ""
 
@@ -9295,6 +9307,10 @@ msgstr ""
 
 #: apps/pengvin/src/gui/view.rs
 msgid "From another PengVIn version."
+msgstr ""
+
+#: apps/pengvin/src/gui/view.rs
+msgid "Not the original file. The title may not start."
 msgstr ""
 
 #: apps/pengvin/src/gui/view.rs

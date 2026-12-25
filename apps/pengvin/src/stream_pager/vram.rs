@@ -326,7 +326,7 @@ pub(super) fn line(s: &Sample, window_ms: u64) -> String {
         .join(",");
     format!(
         "stats: pager_vram blocks=cpu:{},placed:{},range:{} partial_regions=cpu:{},placed:{},range:{} \
-         vram_blocks={} slabs={} slab_mib={} pressure={:?} budget_skips={} prefault_faults={} prefault_ms={} \
+         vram_blocks={} slabs={} slab_mib={} pressure={:?} starved={} waiting_mib={} cold_waiting_mib={} budget_skips={} prefault_faults={} prefault_ms={} \
          bound={} free={} retiring={} binds={} unbinds={} bind_failed={} unbind_failed={} mixed={} \
          no_memory={} refused={} stuck={} copies=placement:{},post_fixup:{},late:{} copy_mib={} \
          placed=card:{},cpu:{} placed_mib=card:{},cpu:{} \
@@ -360,6 +360,9 @@ pub(super) fn line(s: &Sample, window_ms: u64) -> String {
         c.slabs,
         mib(c.slab_bytes),
         c.pressure,
+        c.starved,
+        mib(c.waiting_bytes),
+        mib(c.cold_waiting_bytes),
         c.budget_skips,
         c.prefault_faults,
         c.prefault_us / 1000,

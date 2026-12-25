@@ -49,7 +49,7 @@ export enum UpdateStage { sync, verify, build, install }
 // from `done` and `total`.
 export struct UpdateProgress { stage: UpdateStage, detail: string, detail-value: string, count: string, done: string, total: string, target: string }
 export enum Mark { ok, problem, note }
-export enum CheckAction { none, choose-game, setup, settings, bindings, lanes, nvidia-driver }
+export enum CheckAction { none, choose-game, setup, settings, bindings, lanes, nvidia-driver, mangohud }
 // What the NVIDIA preview asks for next; none on another card.
 export enum PreviewStage { none, nightly, card, kernel, setup, driver, keep, ready }
 export enum StepState { done, needed, optional, skipped, running, failed }
@@ -1116,6 +1116,7 @@ component StatusRow inherits Pressable {
             if root.item.action == CheckAction.bindings: VerticalLayout { alignment: center; Action { label: Locale.t("Review"); enabled: App.free; activate => { App.checks-open = false; App.edit-setting("input.key_binds"); } } }
             if root.item.action == CheckAction.lanes: VerticalLayout { alignment: center; Action { label: Locale.t("Details"); activate => { App.checks-open = false; App.lanes-open = true; } } }
             if root.item.action == CheckAction.settings: VerticalLayout { alignment: center; Action { label: Locale.t("Review"); enabled: App.free; activate => { App.checks-open = false; App.settings-section = 0; Nav.go(Page.settings); } } }
+            if root.item.action == CheckAction.mangohud: VerticalLayout { alignment: center; Action { label: Locale.t("Turn off"); enabled: App.free; activate => { App.set-switch("display.hud", false); } } }
             if root.item.action == CheckAction.setup: VerticalLayout { alignment: center; Action { label: Locale.t("Open Graphics Components"); enabled: App.free; activate => { App.open-setup(); } } }
             if root.item.action == CheckAction.nvidia-driver: VerticalLayout { alignment: center; Action { label: Locale.t("Use NVIDIA’s driver"); enabled: App.free; activate => { App.checks-open = false; App.driver-switch-back = true; App.driver-switch-open = true; } } }
             if root.item.action == CheckAction.choose-game: VerticalLayout { alignment: center; Action { label: Locale.t("Choose folder…"); kind: ActionKind.primary; icon: "folder"; enabled: App.free; activate => { App.choose-game(); } } }

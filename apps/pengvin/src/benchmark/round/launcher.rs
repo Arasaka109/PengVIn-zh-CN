@@ -56,7 +56,8 @@ const WAVES_WHY: &str = "with a clock in every shader, not a performance result"
 const SMALL_WHY: &str = "the same with 4 KiB pages: not a performance result";
 pub(super) const ONE_QUEUE: &str = "one_queue";
 pub(super) const TURNS_ON_GRAPHICS: &str = "turns_on_graphics";
-const ALSO_ON_NVK: [&str; 2] = [ONE_QUEUE, "geometry_first"];
+const ALSO_ON_NVK: [&str; 5] =
+    [ONE_QUEUE, "geometry_first", "short_stores", "copy_changed_rows", "rt_lane_masks"];
 
 const NOT_IN_THE_SCENE: [&str; 2] = ["rr_", "frame_generation_"];
 const BUILDS_EVERY_SHADER: &str = "lane";

@@ -740,6 +740,7 @@ pub fn checks(snapshot: &Snapshot) -> Vec<CheckItem> {
             Note::Graphics(Step::Dlss, _) if no_dlss => continue,
             Note::Graphics(step, _) => (step.title(), en("Installs before launch."), CheckAction::Setup),
             Note::Hud => ("MangoHud", en("Overlay not installed."), CheckAction::None),
+            Note::HudCrashed => ("MangoHud", en("It closed the title last time."), CheckAction::Mangohud),
             Note::Memory => (en("Memory limit unavailable"), en("Requires systemd-run."), CheckAction::None),
             Note::Settings(message) => (en("Settings"), message.as_str(), CheckAction::None),
             Note::PageTables(_) => (
@@ -751,6 +752,7 @@ pub fn checks(snapshot: &Snapshot) -> Vec<CheckItem> {
             // Home shows resizable BAR in the card's row, read from the same bus as this note.
             Note::Rebar(_) => continue,
             Note::Files(..) => continue,
+            Note::Bink(_) => ("Bink2Scarlett.dll", en("Not the original file. The title may not start."), CheckAction::None),
             Note::Controller(pad) => {
                 let mut item = check(&pad.name, en("{problem}. Run this, then reconnect the controller.").to_owned(), Mark::Note, CheckAction::None);
                 item.detail_value = s(&pad.off);

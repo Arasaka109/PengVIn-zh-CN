@@ -3,10 +3,12 @@ use std::rc::Rc;
 use pengvin_gui::locale::en;
 use pengvin_gui::{Page, PreviewStage};
 
+use super::reports::Trouble as Report;
 use super::view::s;
 use super::{Activity, App, Snapshot, post, said};
 use crate::diagnostics;
 use crate::install::Channel;
+use crate::run::clock;
 use crate::run::nouveau::{self, Asked};
 use crate::run::preview::{self, Stage, Trouble};
 use crate::setup::Step;
@@ -131,6 +133,8 @@ impl App {
             post(move |app| {
                 app.app().set_driver_asking(false);
                 if let Asked::Failed(why) = asked {
+                    let log = format!("{}\n{why}\n", nouveau::machine());
+                    app.desk.borrow_mut().failed(Report::switch(clock::now() as u64, &log));
                     app.app().set_message(s(said(en("Could not switch the driver: {why}"), &[("why", &said(&why, &[]))])));
                 }
                 app.refresh();

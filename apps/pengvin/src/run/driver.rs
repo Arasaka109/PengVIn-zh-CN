@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use pengvin_gpu::external::dlss::Arithmetic;
@@ -602,13 +603,24 @@ fn nvidia_icd(dirs: &[&Path]) -> Option<PathBuf> {
     })
 }
 
-// A manifest may declare the word size of its library; one built for another (a multilib i686 copy) can't load here.
+// A multilib i686 copy can't load here. Some manifests declare the word size; Fedora's only point into /usr/lib.
 fn runs_here(manifest: &Path) -> bool {
     let Some(json) = std::fs::read_to_string(manifest).ok().and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok()) else {
         return false;
     };
-    json.get("ICD").and_then(|icd| icd.get("library_arch")).and_then(|arch| arch.as_str())
-        .is_none_or(|arch| arch == (usize::BITS).to_string())
+    let declared = json.get("ICD").and_then(|icd| icd.get("library_arch")).and_then(|arch| arch.as_str())
+        .is_none_or(|arch| arch == (usize::BITS).to_string());
+    declared && library_of(manifest).is_none_or(|library| elf_bits(&library) == Some(usize::BITS))
+}
+
+fn elf_bits(library: &Path) -> Option<u32> {
+    let mut head = [0; 5];
+    std::fs::File::open(library).ok()?.read_exact(&mut head).ok()?;
+    match head {
+        [0x7f, b'E', b'L', b'F', 1] => Some(32),
+        [0x7f, b'E', b'L', b'F', 2] => Some(64),
+        _ => None,
+    }
 }
 
 fn icd_library(manifest: &Path) -> Option<PathBuf> {
@@ -650,6 +662,24 @@ pub fn mangohud_layer() -> bool {
             let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
             name.contains("mangohud") && name.ends_with(".json")
         })
+}
+
+fn hud_file() -> PathBuf {
+    pengvin_core::paths::state_home().join("mangohud-crash")
+}
+
+pub fn hud_ended(crashed: bool) {
+    let file = hud_file();
+    let saved = if crashed { std::fs::write(&file, "") } else { std::fs::remove_file(&file) };
+    if let Err(error) = saved
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(%error, "The launcher will not know whether MangoHud closed the title");
+    }
+}
+
+pub fn hud_crashed() -> bool {
+    hud_file().exists()
 }
 
 #[cfg(test)]

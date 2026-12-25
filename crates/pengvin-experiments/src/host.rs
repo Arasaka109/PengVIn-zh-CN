@@ -1422,6 +1422,7 @@ pub async fn serve(
     path: PathBuf,
     key: iroh::SecretKey,
     receiver: Option<iroh::EndpointId>,
+    port: u16,
 ) -> Result<()> {
     let host = Arc::new(Mutex::new(Host::open(&path)?));
     let _lock = storage::lock(&path.join("host.lock"))?.context("another host is running")?;
@@ -1432,6 +1433,9 @@ pub async fn serve(
     let endpoint = Endpoint::builder(presets::N0)
         .secret_key(key)
         .alpns(protocols)
+        .clear_ip_transports()
+        .bind_addr((std::net::Ipv4Addr::UNSPECIFIED, port))?
+        .bind_addr_with_opts((std::net::Ipv6Addr::UNSPECIFIED, port), iroh::endpoint::BindOpts::default().set_is_required(false))?
         .bind()
         .await?;
     let _ = tokio::time::timeout(wire::TIMEOUT, endpoint.online()).await;

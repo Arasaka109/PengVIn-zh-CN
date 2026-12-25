@@ -68,6 +68,8 @@ enum Command {
         key_file: Option<PathBuf>,
         #[arg(long, value_name = "RECEIVER_ID")]
         diagnostics: Option<iroh::EndpointId>,
+        #[arg(long, default_value_t = 0, help = "UDP port to listen on, for a router that forwards it")]
+        port: u16,
     },
     Run {
         source: String,
@@ -1062,6 +1064,7 @@ pub fn run(cli: Cli, services: Services) -> Result<()> {
     if let Command::Host {
         key_file,
         diagnostics,
+        port,
     } = cli.command
     {
         pengvin_link::Access::check()?;
@@ -1083,7 +1086,7 @@ pub fn run(cli: Cli, services: Services) -> Result<()> {
             );
         }
         confinement::restrict(&path)?;
-        return runtime()?.block_on(host::serve(path, key, diagnostics));
+        return runtime()?.block_on(host::serve(path, key, diagnostics, port));
     }
     let repo = cli.checkout.unwrap_or(std::env::current_dir()?);
     runtime()?.block_on(dispatch(cli.command, path, repo, services))

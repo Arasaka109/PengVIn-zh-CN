@@ -552,7 +552,7 @@ fn played(
         let _ = writeln!(&log, "pcie           {}", link.summary());
     }
     for note in &plan.notes {
-        if let plan::Note::Files(_, text) = note {
+        if let plan::Note::Files(_, text) | plan::Note::Bink(text) = note {
             use std::io::Write;
             let _ = writeln!(&log, "{text}");
         }

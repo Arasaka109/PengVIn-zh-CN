@@ -20,7 +20,7 @@ pub(super) fn loaded(user: u8, dword: u32) -> Option<Source> {
 
 pub(super) struct Offsets {
     pub id: u64,
-    pub words: Box<[u32]>,
+    pub words: Arc<[u32]>,
 }
 
 #[derive(Default)]
@@ -180,7 +180,7 @@ fn fixed(shaders: &Shaders) -> Box<[(Source, Offsets)]> {
         .map(|(source, mut words)| {
             words.sort_unstable();
             words.dedup();
-            (source, Offsets { id: NEXT.fetch_add(1, Ordering::Relaxed), words: words.into_boxed_slice() })
+            (source, Offsets { id: NEXT.fetch_add(1, Ordering::Relaxed), words: words.into() })
         })
         .collect()
 }

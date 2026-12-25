@@ -109,7 +109,12 @@ fn finding(fault: &GpuFault, refused_last: bool) -> Finding {
     if let Some(resources) = &fault.resources {
         return access(resources);
     }
-    if amd.is_some_and(|amd| amd.page_faults > 0) || xid(nvidia::MMU_FAULT) {
+    if amd.is_some_and(|amd| amd.page_faults > 0)
+        || fault
+            .nvidia
+            .as_ref()
+            .is_some_and(|nvidia| nvidia.xids.iter().any(nvidia::page_fault))
+    {
         return Finding::PageFault;
     }
     if amd.is_some_and(|amd| {
@@ -221,6 +226,7 @@ pub fn collect(evidence: &Evidence<'_>) -> Collected {
     if on_nvidia {
         stood.extend(evidence.log.map(nvidia::turned_down).unwrap_or_default());
     }
+    stood.extend(evidence.log.map(nvidia::oversized).unwrap_or_default());
     let memory = memory::facts(
         title.and_then(|title| title.memory),
         evidence.bus.and_then(Bus::rebar),

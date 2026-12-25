@@ -281,6 +281,11 @@ pub fn refresh_budget() -> BudgetSample {
     *budget_snapshot()
 }
 
+/// Has the next reader measure again: memory just moved on or off the card.
+pub(crate) fn outdated() {
+    *REFRESH.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
 pub fn ram_side_budget() -> BudgetSample {
     let sample = refresh_budget();
     if sample.ram_side_room() >= 0 {

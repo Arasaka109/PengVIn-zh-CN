@@ -50799,9 +50799,9 @@ diff --git a/src/nouveau/vulkan/nvk_cmd_dispatch.c b/src/nouveau/vulkan/nvk_cmd_
                               desc->root, sizeof(desc->root),
 -                             global_size,
 +                             NULL, NULL,
-                              qmd_addr_out, root_desc_addr_out);
- }
- 
++                             qmd_addr_out, root_desc_addr_out);
++}
++
 +static VkResult
 +nvk_cmd_upload_job(struct nvk_cmd_buffer *cmd,
 +                   uint32_t global_size[3],
@@ -50814,9 +50814,9 @@ diff --git a/src/nouveau/vulkan/nvk_cmd_dispatch.c b/src/nouveau/vulkan/nvk_cmd_
 +   return nvk_cmd_upload_qmd(cmd, cmd->state.cs.shader, desc,
 +                             desc->root, sizeof(desc->root),
 +                             global_size, job,
-+                             qmd_addr_out, root_desc_addr_out);
-+}
-+
+                              qmd_addr_out, root_desc_addr_out);
+ }
+ 
 +static bool
 +nvk_cmd_counts_invocations(const struct nvk_cmd_buffer *cmd)
 +{
@@ -50828,10 +50828,37 @@ diff --git a/src/nouveau/vulkan/nvk_cmd_dispatch.c b/src/nouveau/vulkan/nvk_cmd_
  void
  nvk_mme_add_cs_invocations(struct mme_builder *b)
  {
-@@ -310,20 +692,20 @@ nvk_CmdDispatchBase(VkCommandBuffer commandBuffer,
+@@ -297,6 +679,23 @@ nvk_mme_add_cs_invocations(struct mme_builder *b)
+    mme_free_reg64(b, accum);
+ }
+ 
++static bool
++nvk_dispatch_fits(struct nvk_shader *shader, const uint32_t groups[3])
++{
++   if (likely(groups[1] <= UINT16_MAX && groups[2] <= UINT16_MAX))
++      return true;
++
++   if (groups[0] != 0 && groups[1] != 0 && groups[2] != 0 &&
++       p_atomic_xchg(&shader->oversized, 1) == 0) {
++      mesa_logw("NVK: skipped a dispatch of %u x %u x %u workgroups, by the "
++                "shader of %u bytes at 0x%" PRIx64,
++                groups[0], groups[1], groups[2],
++                shader->code_size, shader->hdr_addr);
++   }
++
++   return false;
++}
++
+ VKAPI_ATTR void VKAPI_CALL
+ nvk_CmdDispatchBase(VkCommandBuffer commandBuffer,
+                     uint32_t baseGroupX,
+@@ -310,20 +709,23 @@ nvk_CmdDispatchBase(VkCommandBuffer commandBuffer,
  
     uint32_t base_workgroup[3] = { baseGroupX, baseGroupY, baseGroupZ };
     uint32_t global_size[3] = { groupCountX, groupCountY, groupCountZ };
++   if (unlikely(!nvk_dispatch_fits(cmd->state.cs.shader, global_size)))
++      return;
++
 +   struct nvk_job job;
 +   nvk_cmd_order_job(cmd, cmd->state.cs.shader, true, true, &job);
     nvk_flush_compute_state(cmd, base_workgroup, global_size);
@@ -50854,7 +50881,7 @@ diff --git a/src/nouveau/vulkan/nvk_cmd_dispatch.c b/src/nouveau/vulkan/nvk_cmd_
        const uint32_t local_size = nvk_compute_local_size(cmd);
  
        struct nv_push *p = nvk_cmd_buffer_push(cmd, 5);
-@@ -337,6 +719,16 @@ nvk_CmdDispatchBase(VkCommandBuffer commandBuffer,
+@@ -337,6 +739,16 @@ nvk_CmdDispatchBase(VkCommandBuffer commandBuffer,
        P_INLINE_DATA(p, local_size);
     }
  
@@ -50871,7 +50898,7 @@ diff --git a/src/nouveau/vulkan/nvk_cmd_dispatch.c b/src/nouveau/vulkan/nvk_cmd_
     struct nv_push *p = nvk_cmd_buffer_push(cmd, 4);
     P_MTHD(p, NVA0C0, SEND_PCAS_A);
     P_NVA0C0_SEND_PCAS_A(p, qmd_addr >> 8);
-@@ -350,6 +742,7 @@ nvk_CmdDispatchBase(VkCommandBuffer commandBuffer,
+@@ -350,6 +762,7 @@ nvk_CmdDispatchBase(VkCommandBuffer commandBuffer,
        P_IMMD(p, NVC6C0, SEND_SIGNALING_PCAS2_B,
               PCAS_ACTION_INVALIDATE_COPY_SCHEDULE);
     }
@@ -50879,7 +50906,7 @@ diff --git a/src/nouveau/vulkan/nvk_cmd_dispatch.c b/src/nouveau/vulkan/nvk_cmd_
  }
  
  void
-@@ -365,10 +758,13 @@ nvk_cmd_dispatch_with_root(struct nvk_cmd_buffer *cmd,
+@@ -365,10 +778,13 @@ nvk_cmd_dispatch_with_root(struct nvk_cmd_buffer *cmd,
  
     uint32_t group_count[3] = { groupCountX, groupCountY, groupCountZ };
  
@@ -50894,7 +50921,7 @@ diff --git a/src/nouveau/vulkan/nvk_cmd_dispatch.c b/src/nouveau/vulkan/nvk_cmd_
                                          &qmd_addr, NULL);
     if (result != VK_SUCCESS) {
        vk_command_buffer_set_error(&cmd->vk, result);
-@@ -376,15 +772,27 @@ nvk_cmd_dispatch_with_root(struct nvk_cmd_buffer *cmd,
+@@ -376,15 +792,27 @@ nvk_cmd_dispatch_with_root(struct nvk_cmd_buffer *cmd,
     }
  
     if (shader != NULL) {
@@ -50925,7 +50952,7 @@ diff --git a/src/nouveau/vulkan/nvk_cmd_dispatch.c b/src/nouveau/vulkan/nvk_cmd_
     P_MTHD(p, NVA0C0, SEND_PCAS_A);
     P_NVA0C0_SEND_PCAS_A(p, qmd_addr >> 8);
  
-@@ -397,6 +805,7 @@ nvk_cmd_dispatch_with_root(struct nvk_cmd_buffer *cmd,
+@@ -397,6 +825,7 @@ nvk_cmd_dispatch_with_root(struct nvk_cmd_buffer *cmd,
        P_IMMD(p, NVC6C0, SEND_SIGNALING_PCAS2_B,
               PCAS_ACTION_INVALIDATE_COPY_SCHEDULE);
     }
@@ -50933,7 +50960,7 @@ diff --git a/src/nouveau/vulkan/nvk_cmd_dispatch.c b/src/nouveau/vulkan/nvk_cmd_
  
     P_IMMD(p, NVA0C0, SET_RENDER_ENABLE_OVERRIDE, MODE_USE_RENDER_ENABLE);
  }
-@@ -460,6 +869,24 @@ nvk_CmdDispatchIndirect2KHR(VkCommandBuffer commandBuffer,
+@@ -460,6 +889,24 @@ nvk_CmdDispatchIndirect2KHR(VkCommandBuffer commandBuffer,
     struct nvk_device *dev = nvk_cmd_buffer_device(cmd);
     const struct nvk_physical_device *pdev = nvk_device_physical(dev);
  
@@ -50958,7 +50985,7 @@ diff --git a/src/nouveau/vulkan/nvk_cmd_dispatch.c b/src/nouveau/vulkan/nvk_cmd_
     uint64_t dispatch_addr = pInfo->addressRange.address;
  
     /* We set these through the MME */
-@@ -468,17 +895,15 @@ nvk_CmdDispatchIndirect2KHR(VkCommandBuffer commandBuffer,
+@@ -468,17 +915,15 @@ nvk_CmdDispatchIndirect2KHR(VkCommandBuffer commandBuffer,
     nvk_flush_compute_state(cmd, base_workgroup, global_size);
  
     uint64_t qmd_addr = 0, root_desc_addr = 0;
@@ -50979,7 +51006,7 @@ diff --git a/src/nouveau/vulkan/nvk_cmd_dispatch.c b/src/nouveau/vulkan/nvk_cmd_
  
        /* We split the command buffer, first to load the indirect values and then
         * the local size is pushed on the new command buffer.
-@@ -493,19 +918,25 @@ nvk_CmdDispatchIndirect2KHR(VkCommandBuffer commandBuffer,
+@@ -493,19 +938,25 @@ nvk_CmdDispatchIndirect2KHR(VkCommandBuffer commandBuffer,
        nv_push_update_count(p, 4);
        nvk_cmd_buffer_push_indirect(cmd, dispatch_addr,
                                     sizeof(VkDispatchIndirectCommand));
@@ -51012,7 +51039,7 @@ diff --git a/src/nouveau/vulkan/nvk_cmd_dispatch.c b/src/nouveau/vulkan/nvk_cmd_
  
     /* Now we are update the QMD */
     struct nak_qmd_dispatch_size_layout qmd_layout =
-@@ -522,7 +953,24 @@ nvk_CmdDispatchIndirect2KHR(VkCommandBuffer commandBuffer,
+@@ -522,7 +973,24 @@ nvk_CmdDispatchIndirect2KHR(VkCommandBuffer commandBuffer,
            qmd_layout.z_start % 8 == 0 &&
            qmd_layout.z_end % 8 == 0);
  
@@ -51038,7 +51065,7 @@ diff --git a/src/nouveau/vulkan/nvk_cmd_dispatch.c b/src/nouveau/vulkan/nvk_cmd_
        /* In case the layout is aligned to 32-bit we can do it in one copy (Turing+) */
        nvk_cmd_compute_indirect_copy(cmd, qmd_addr + qmd_layout.x_start / 8,
                                      dispatch_addr,
-@@ -558,4 +1006,58 @@ nvk_CmdDispatchIndirect2KHR(VkCommandBuffer commandBuffer,
+@@ -558,4 +1026,58 @@ nvk_CmdDispatchIndirect2KHR(VkCommandBuffer commandBuffer,
        P_IMMD(p, NVC6C0, SEND_SIGNALING_PCAS2_B,
               PCAS_ACTION_INVALIDATE_COPY_SCHEDULE);
     }
@@ -55498,18 +55525,19 @@ diff --git a/src/nouveau/vulkan/nvk_shader.h b/src/nouveau/vulkan/nvk_shader.h
     struct nvk_cbuf_map cbuf_map;
  
     /* Only relevant for fragment shaders */
-@@ -130,6 +147,10 @@ struct nvk_shader {
+@@ -130,6 +147,11 @@ struct nvk_shader {
     /* Address of the start of the shader data section */
     uint64_t data_addr;
  
 +   struct nvk_launch *launch;
 +   uint32_t wave_row;
++   uint32_t oversized;
 +
 +   uint16_t dynamic_cbufs;
     uint16_t push_dw_count;
     uint16_t vtgm_push_dw_count;
     uint32_t *push_dw;
-@@ -143,6 +164,16 @@ extern const struct vk_device_shader_ops nvk_device_shader_ops;
+@@ -143,6 +165,16 @@ extern const struct vk_device_shader_ops nvk_device_shader_ops;
  uint64_t
  nvk_physical_device_compiler_flags(const struct nvk_physical_device *pdev);
  
@@ -55526,7 +55554,7 @@ diff --git a/src/nouveau/vulkan/nvk_shader.h b/src/nouveau/vulkan/nvk_shader.h
  nir_address_format
  nvk_ubo_addr_format(const struct nvk_physical_device *pdev,
                      const struct vk_pipeline_robustness_state *rs);
-@@ -159,6 +190,8 @@ nvk_nir_lower_descriptors(nir_shader *nir,
+@@ -159,6 +191,8 @@ nvk_nir_lower_descriptors(nir_shader *nir,
                            struct vk_descriptor_set_layout * const *set_layouts,
                            struct nvk_cbuf_map *cbuf_map_out);
  

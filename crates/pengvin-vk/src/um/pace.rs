@@ -4,6 +4,7 @@ const REST: u32 = 8;
 const REST_QUEUED: u32 = 4;
 const REST_URGENT: u32 = 2;
 const REST_PER_HOLD: u32 = 16;
+const REST_AT_MOST: Duration = Duration::from_secs(5);
 const JAMMED: u32 = 50;
 
 #[derive(Clone, Copy)]
@@ -62,7 +63,7 @@ impl Pace {
     }
 
     pub(super) fn held(&mut self, now: Instant, took: Duration) {
-        self.held_until = Some(now + took * REST_PER_HOLD);
+        self.held_until = Some(now + (took * REST_PER_HOLD).min(REST_AT_MOST));
     }
 
     pub(super) fn full(&mut self, tick: u32) {

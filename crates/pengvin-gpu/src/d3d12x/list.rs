@@ -1893,9 +1893,16 @@ pub(super) fn append_recording(
     if !this.is_null() {
         aside::settle(this);
     }
-    let Some(l) = (unsafe { this.cast::<CommandList>().as_ref() }).filter(|l| l.closed && !l.opened.is_empty()) else {
+    let Some(l) = (unsafe { this.cast::<CommandList>().as_ref() }) else {
         return 0;
     };
+    if !l.closed || l.opened.is_empty() {
+        static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
+            tracing::error!(closed = l.closed, error = format_args!("{:#x}", l.recording_error), kind = l.kind, "a list the title hands in is not run, with every value it writes");
+        }
+        return 0;
+    }
     l.roots.sent();
     l.hud.submit();
     for clear in &l.c2_clears {
@@ -4232,6 +4239,13 @@ impl CommandList {
             return;
         }
         let Some(pso) = self.compute.pso.take() else { return };
+        if let DrawCall::Dispatch(groups) = call
+            && groups[1].max(groups[2]) > MOST_GROUPS
+        {
+            oversized(groups, &pso);
+            self.compute.pso = Some(pso);
+            return;
+        }
         if super::draw_probe::active() && pso.compute_program_id().is_some_and(super::draw_probe::skips_dispatch) {
             self.compute.pso = Some(pso);
             return;
@@ -4772,7 +4786,14 @@ impl CommandList {
     }
 
     fn write_marker_after(&mut self, dst: u64, values: &[u32], stage: u64) {
-        if dst == 0 || self.cmd == 0 {
+        if dst == 0 {
+            return;
+        }
+        if self.cmd == 0 {
+            static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
+                tracing::error!(at = format_args!("{dst:#x}"), ?values, kind = self.kind, "a value the title writes is lost: its list has no command buffer");
+            }
             return;
         }
         #[cfg(feature = "frame-work")]
@@ -7041,6 +7062,22 @@ const fn table(newer: bool) -> [*const (); 160] {
 
 pub(crate) static FUNCTIONS: Table<160> = Table(table(false));
 pub(crate) static NEWER_FUNCTIONS: Table<160> = Table(table(true));
+
+const MOST_GROUPS: u32 = 65535;
+
+#[cold]
+fn oversized(groups: [u32; 3], pso: &pipeline::PipelineState) {
+    static SEEN: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+    let program = pso.compute_program_id().unwrap_or_default();
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if groups.contains(&0) || seen.contains(&program) {
+        return;
+    }
+    seen.push(program);
+    let [x, y, z] = groups;
+    let from = crate::object::callers(6);
+    tracing::error!("the title asked for {x} x {y} x {z} workgroups of program {program:08x}, more than a card takes, from {from}: skipped");
+}
 
 fn dispatch_groups(threads: [u32; 3], size: [u32; 3]) -> [u32; 3] {
     std::array::from_fn(|c| threads[c].div_ceil(size[c].max(1)))
