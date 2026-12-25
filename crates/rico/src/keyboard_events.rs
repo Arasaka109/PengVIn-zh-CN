@@ -2707,9 +2707,12 @@ const STUDY: u32 = joaat("INPUT_INTERACT_LOCKON_STUDY_BINOCULARS");
 // The two of the title's 168 weapons it flags as binoculars.
 const BINOCULARS: [u32; 2] = [0x9b1c_613c, 0xa120_af7b];
 static STUDY_ALLOWED: AtomicBool = AtomicBool::new(false);
+static ARMED: AtomicBool = AtomicBool::new(false);
 
 pub fn set_selected_weapon(weapon: Option<u32>) {
-    STUDY_ALLOWED.store(allows_study(weapon), Relaxed);
+    let study = allows_study(weapon);
+    STUDY_ALLOWED.store(study, Relaxed);
+    ARMED.store(weapon.is_some() && !study, Relaxed);
 }
 
 fn allows_study(weapon: Option<u32>) -> bool {
@@ -2780,7 +2783,10 @@ fn scan_button(row: DrawnPrompt) -> Option<u32> {
 
 pub(crate) fn interaction_picture_key(picture: u32) -> Option<u32> {
     let (button, 0, 0) = crate::prompts::pad_source_of_picture(picture as i32)? else { return None };
-    if button == STUDY_ANIMAL.button && drawn_prompts()?.any(|p| p.picture == picture && scan_button(p).is_some()) {
+    let menu = capture().menu;
+    if button == STUDY_ANIMAL.button
+        && drawn_prompts()?.any(|p| p.picture == picture && ((menu && p.live && p.action == STUDY) || scan_button(p).is_some()))
+    {
         return own_key(STUDY);
     }
     let interaction = available_interactions().find(|i| i.button == button)?;
@@ -2804,14 +2810,20 @@ fn interaction_button(key: u32) -> Option<u32> {
     {
         return Some(button);
     }
-    available_interactions().find_map(|i| {
-        if !key_drives(key, i.action) {
-            return None;
-        }
-        let action = find_action(i.action);
-        (action_active(action) && i.offered(&screen_prompts()?, || exclusive::now(action))
-            && first_pad_source(action) == Some(i.button) && pad_ready("interaction")).then_some(i.button)
-    })
+    available_interactions()
+        .filter(|i| key_drives(key, i.action))
+        .chain(armed_study(key))
+        .find_map(|i| {
+            let action = find_action(i.action);
+            (action_active(action) && i.offered(&screen_prompts()?, || exclusive::now(action))
+                && first_pad_source(action) == Some(i.button) && pad_ready("interaction")).then_some(i.button)
+        })
+}
+
+fn armed_study(key: u32) -> Option<Interaction> {
+    let route = capture();
+    (ARMED.load(Relaxed) && !route.menu && !route.wheel && !route.vehicle
+        && home_key(&profile().homes, STUDY_ANIMAL.button, true) == Some(key)).then_some(STUDY_ANIMAL)
 }
 
 /// A menu's own right stick click (a wAInk card's tabs, the map's): its prompt shows the key that

@@ -394,6 +394,7 @@ const RECLAIM_PER_HOLD: usize = 8;
 const RECLAIM_PER_TICK: usize = 64;
 const CARD_MAP_PAUSE: std::time::Duration = std::time::Duration::from_millis(5);
 const RECLAIM_ROUND: std::time::Duration = std::time::Duration::from_millis(50);
+const RETURNS_PER_TICK: usize = 8;
 
 fn rest_showing_later(total: std::time::Duration, woken: impl Fn()) {
     let until = std::time::Instant::now() + total;
@@ -484,6 +485,21 @@ fn start_vram_reclaimer(runtime: &'static Runtime, pager_card: bool) {
                     }
                     pager_vram::release_free_slabs(keep, usize::MAX);
                 }
+                let mut returns = RETURNS_PER_TICK;
+                let waiting = loop {
+                    {
+                        let mut owner = super::held::hold(Holder::Reclaim, &runtime.owner);
+                        let Some(owner) = owner.as_mut() else { break 0 };
+                        let host = owner.pager.host_mut();
+                        let waiting = host.blocks_in_ram();
+                        if waiting == 0 || returns == 0 || !pager_vram::returns_one() || !host.return_block() {
+                            break waiting;
+                        }
+                    }
+                    returns -= 1;
+                    std::thread::sleep(CARD_MAP_PAUSE);
+                };
+                pager_vram::wait_in_ram(waiting);
                 if keep != 0 {
                     pager_vram::keep_free(keep);
                 }

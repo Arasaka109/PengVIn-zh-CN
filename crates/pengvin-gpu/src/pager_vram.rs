@@ -41,6 +41,9 @@ use crate::vk::sent::idle;
 pengvin_core::switch!(SMALL_BLOCK_RESERVE = "dev.gpu.small_block_reserve", Nvk, Live,
     "Keeps 8 empty blocks ready on the card for streamed models instead of 32, and makes more as soon as they run low.");
 
+pengvin_core::switch!(STREAMED_RETURNS = "dev.gpu.streamed_returns", Always, Live,
+    "Streamed models that fell into RAM go back to the card once it has room. Off, each stays in RAM until the title frees it.");
+
 /// A block of the pager's backing, moved whole.
 pub const BLOCK: usize = 2 << 20;
 /// Card memory made at once.
@@ -883,10 +886,44 @@ pub fn bind(b: usize) -> Bind {
 }
 
 fn bind_block(b: usize) -> Bind {
-    let g = match grant() {
-        Ok(g) => g,
-        Err(why) => return why,
+    match grant() {
+        Ok(g) => show_block(g, b),
+        Err(why) => why,
+    }
+}
+
+pub struct Reserved(Grant);
+
+pub fn reserve() -> Result<Reserved, Bind> {
+    grant().map(Reserved)
+}
+
+/// # Safety
+/// `[a, a + BLOCK)` is readable, and no write into it is told before this returns.
+pub unsafe fn bind_live(Reserved(g): Reserved, a: usize, b: usize) -> Bind {
+    let to = store(|s| s.slabs[g.slab as usize].cpu) + Store::offset(g) as usize;
+    unsafe { copy_fenced(a, to, BLOCK) };
+    show_block(g, b)
+}
+
+pub fn returns_one() -> bool {
+    STREAMED_RETURNS.on()
+        && matches!(store(|s| s.budget.pressure), Pressure::Open | Pressure::OnDemand)
+        && crate::um::take_streamed_room(BLOCK as u64)
+}
+
+pub fn wait_in_ram(blocks: usize) {
+    const ROOM: u64 = 4 * GROWTH;
+    let waits = if blocks == 0 {
+        0
+    } else {
+        let held = store(|s| s.counts.slab_bytes);
+        crate::um::pager_heap().map_or(0, |heap| (heap.capacity / 6).saturating_sub(held).min(ROOM).min((blocks * BLOCK) as u64))
     };
+    crate::um::streamed_wait(waits);
+}
+
+fn show_block(g: Grant, b: usize) -> Bind {
     let memory = store(|s| s.slabs[g.slab as usize].memory);
     let bound = if crate::um::joins_binds() {
         crate::um::map_gpu_only_at_queue_point(memory, Store::offset(g), BLOCK, b)

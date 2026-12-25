@@ -66,7 +66,7 @@ pub use last_load::{LastLoad, last_loads};
 pub use packages::{
     DiscoveredMod, HookCollision, ModFile, ModStatus, PackagePlan, data_dir,
     discover as discover_packages, inventory, migrate_legacy_state,
-    save_enabled_override, switched_on,
+    save_enabled_override, switch, switched_on,
 };
 pub use pengvin_mod as api;
 pub use pengvin_mod::input::{Pad, PadVendor};

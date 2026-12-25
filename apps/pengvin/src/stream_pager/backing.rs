@@ -68,6 +68,7 @@ pub(crate) trait Views {
     /// Moves the card's view of the whole block at window-B address `b` (shown at B) to card
     /// memory.
     fn bind_vram(&mut self, b: usize) -> pengvin_gpu::pager_vram::Bind;
+    fn bind_live(&mut self, a: usize, b: usize) -> pengvin_gpu::pager_vram::Bind;
     /// Shows the card the block's RAM again at `b`; false when the card memory would not go.
     fn unbind_vram(&mut self, b: usize) -> bool;
     fn unbind_many(&mut self, blocks: &[usize]) -> Vec<bool> {
@@ -358,6 +359,10 @@ impl Views for UnifiedMemory {
 
     fn bind_vram(&mut self, b: usize) -> pengvin_gpu::pager_vram::Bind {
         pengvin_gpu::pager_vram::bind(b)
+    }
+
+    fn bind_live(&mut self, a: usize, b: usize) -> pengvin_gpu::pager_vram::Bind {
+        super::vram::bind_live(a, b)
     }
 
     fn unbind_vram(&mut self, b: usize) -> bool {
@@ -813,7 +818,8 @@ impl<V: Views> ProviderBacking<V> {
         let range = self.block_range(index);
         let paused = self.bind_refused.is_some_and(|at| at.elapsed() < VRAM_BIND_PAUSE);
         let bind = if range.len() == GRAIN && !paused {
-            self.views.bind_vram(self.twin(range.start))
+            let b = self.twin(range.start);
+            if self.blocks[&index].live == 0 { self.views.bind_vram(b) } else { self.views.bind_live(range.start, b) }
         } else {
             Bind::NoMemory
         };
@@ -884,6 +890,26 @@ impl<V: Views> ProviderBacking<V> {
             done += self.reclaim(&sparse);
         }
         done
+    }
+
+    fn in_ram(&self) -> impl Iterator<Item = (usize, u32)> + '_ {
+        self.blocks.iter().filter(|&(&index, block)| {
+            self.wants_vram(block.kind)
+                && block.live != 0
+                && block.pool.is_some()
+                && block.shown == u32::MAX
+                && !(block.vram || block.stuck || block.shared_streaming)
+                && self.block_range(index).len() == GRAIN
+        }).map(|(&index, block)| (index, block.live))
+    }
+
+    pub(crate) fn blocks_in_ram(&self) -> usize {
+        self.in_ram().count()
+    }
+
+    pub(crate) fn return_block(&mut self) -> bool {
+        let fullest = self.in_ram().max_by_key(|&(_, live)| live);
+        fullest.is_some_and(|(index, _)| self.bind_block(index))
     }
 
     fn reclaim(&mut self, indices: &[usize]) -> usize {
@@ -2125,6 +2151,10 @@ mod tests {
             self.vram_calls.push((true, b));
             assert!(self.bound.insert(b));
             Bind::Bound
+        }
+
+        fn bind_live(&mut self, _a: usize, b: usize) -> Bind {
+            self.bind_vram(b)
         }
 
         fn unbind_vram(&mut self, b: usize) -> bool {

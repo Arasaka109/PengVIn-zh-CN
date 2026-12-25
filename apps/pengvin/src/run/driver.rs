@@ -350,7 +350,7 @@ impl Driver {
         };
         match &settings.driver.vulkan {
             Vulkan::Radv => Self::radv(settings),
-            Vulkan::Host if has_nvidia() => Self::nvidia("driver.vulkan"),
+            Vulkan::Host if has_nvidia() => nvidia("driver.vulkan"),
             Vulkan::Host => named(Family::Radv, patched, "no NVIDIA GPU for driver.vulkan = host"),
             Vulkan::Manifest { icd, family } => named(*family, Some(icd.to_path_buf()), "driver.vulkan"),
             Vulkan::Auto => {

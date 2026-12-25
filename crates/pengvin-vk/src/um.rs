@@ -62,6 +62,8 @@ pengvin_core::switch!(HEAP_PARTS = "dev.gpu.heap_parts", Nvk, Launch,
     "Splits the title's graphics heap so its descriptor tables and constants can live on the card. Off, card_constants, card_skins and card_scene_tables do nothing.");
 pengvin_core::switch!(IDLE_YIELDS = "dev.gpu.idle_yields", NvidiaAndNvk, Live,
     "Unused textures and streamed blocks leave the card while something in use waits in RAM.");
+pengvin_core::switch!(STREAMED_FIRST = "dev.gpu.streamed_first", Always, Live,
+    "Memory the card has not read for 20 s leaves it for streamed models that wait in RAM. Off, they only get the room that is left over.");
 pengvin_core::switch!(PATIENT_MOVES = "dev.gpu.patient_moves", Nvk, Live,
     "Moves the title's memory between RAM and the card when the card has nothing to do, and asks a busy card less often after each refusal.");
 pengvin_core::switch!(QUEUED_MOVES = "dev.gpu.queued_moves", Nvk, Live,
@@ -85,6 +87,16 @@ const TRANSIENT_LEAST: u64 = 256 << 20;
 
 static TEXTURES_WAIT: AtomicU64 = AtomicU64::new(0);
 static GEOMETRY_WAITS: AtomicU64 = AtomicU64::new(0);
+static STREAMED_WAITS: AtomicU64 = AtomicU64::new(0);
+static STREAMED_ROOM: AtomicU64 = AtomicU64::new(0);
+
+pub fn streamed_wait(bytes: u64) {
+    STREAMED_WAITS.store(bytes, Ordering::Relaxed);
+}
+
+pub fn take_streamed_room(bytes: u64) -> bool {
+    STREAMED_ROOM.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |room| room.checked_sub(bytes)).is_ok()
+}
 
 pub fn textures_wait(bytes: u64) {
     TEXTURES_WAIT.store(bytes, Ordering::Relaxed);
@@ -228,11 +240,18 @@ struct Page {
     gone: bool,
     moving: bool,
     had_title_view: bool,
+    noted: bool,
     forecast: bool,
     activity: Activity,
     last: u32,
     asked: u32,
     how: Asked,
+}
+
+impl Page {
+    fn unread_for(&self, tick: u32, ticks: u32) -> bool {
+        self.noted && tick.wrapping_sub(self.last) >= ticks
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -359,6 +378,7 @@ fn pages_of(bytes: u64, card: bool) -> Vec<Page> {
             gone: false,
             moving: false,
             had_title_view: false,
+            noted: false,
             forecast: false,
             activity: Activity::default(),
             last: 0,
@@ -2963,6 +2983,7 @@ pub(crate) fn take_image_pages(id: u32, offset: u64, len: u64) -> bool {
         page.gone = false;
         page.moving = false;
         page.activity = Activity::default();
+        page.noted = false;
         page.forecast = false;
         page.asked = 0;
         page.how = Asked::Never;
@@ -3931,6 +3952,7 @@ struct Picked {
     put_off: bool,
     deferred: u64,
     waits: u64,
+    room: u64,
 }
 
 /// Each `(pool, page)` that a view under `[at, at + len)` shows, part of it or all.
@@ -3951,8 +3973,9 @@ fn pick_moves(
     held: u64,
     urgent: bool,
     ram_room: i64,
+    streamed: u64,
 ) -> Picked {
-    pick_moves_with_available(snapshot, marks, tick, free, reserve, held, urgent, ram_room, pengvin_linux::mem::available)
+    pick_moves_with_available(snapshot, marks, tick, free, reserve, held, urgent, ram_room, streamed, pengvin_linux::mem::available)
 }
 
 fn pick_moves_with_available(
@@ -3964,6 +3987,7 @@ fn pick_moves_with_available(
     held: u64,
     urgent: bool,
     ram_room: i64,
+    streamed: u64,
     available_ram: impl FnOnce() -> usize,
 ) -> Picked {
     thread_local! {
@@ -3972,7 +3996,7 @@ fn pick_moves_with_available(
         };
     }
     REACHES.with_borrow_mut(|reaches| {
-        pick_moves_in(reaches, snapshot, marks, tick, free, reserve, held, urgent, ram_room, available_ram)
+        pick_moves_in(reaches, snapshot, marks, tick, free, reserve, held, urgent, ram_room, streamed, available_ram)
     })
 }
 
@@ -3992,6 +4016,7 @@ fn pick_moves_in(
     held: u64,
     urgent: bool,
     ram_room: i64,
+    streamed: u64,
     available_ram: impl FnOnce() -> usize,
 ) -> Picked {
     let policy = nvk::Policy::current();
@@ -4100,6 +4125,7 @@ fn pick_moves_in(
         // The title's committed buffers are read by passes whose use is not noted: sent to RAM in a shortage
         // they looked idle and stayed there after it ended, at about half the frame rate (#2534).
         let home = *want_card && !tight;
+        let cold = |page: &Page| streamed != 0 && page.unread_for(tick, IDLE_TICKS);
         for (i, page) in pages.iter().enumerate() {
             if page.gone {
                 continue;
@@ -4116,7 +4142,7 @@ fn pick_moves_in(
                 continue;
             }
             let class = if page.card { 0 } else { reach.class(*want_card, span, spans, &mut here, &mut union) };
-            let home = home && !reach.released;
+            let home = home && !reach.released && !cold(page);
             let relieves = !page.card && ram_room < 0;
             if !page.card && class == 0 && !home && !relieves {
                 continue;
@@ -4172,7 +4198,8 @@ fn pick_moves_in(
             }
         }
     }
-    if wanted.is_empty() && spare.is_empty() && borrowed.is_empty() && picked.kept_down.is_empty() && free >= reserve {
+    if wanted.is_empty() && spare.is_empty() && borrowed.is_empty() && picked.kept_down.is_empty() && free >= reserve && slack >= streamed {
+        picked.room = slack;
         return picked;
     }
     if settled.contains(&true) {
@@ -4235,6 +4262,40 @@ fn pick_moves_in(
     let active = |p: &Pick| p.class == 2 || (p.class == 1 && tick.wrapping_sub(p.last) <= RECENT_TICKS);
     wanted.sort_unstable_by_key(|p| std::cmp::Reverse((active(p), p.class, p.forecast, p.priority, p.last)));
     let mut grow = room - held as i64;
+    let hot_waits = wanted.first().is_some_and(active);
+    if !hot_waits && down.is_empty() && grow < streamed as i64 {
+        let (mut near, mut merged) = (Vec::new(), Vec::new());
+        let mut cold: Vec<Pick> = on_card
+            .iter()
+            .filter_map(|&(id, i)| {
+                let (want_card, bytes, _, pages, _) = live(id)?;
+                let page = &pages[i as usize];
+                if page.moving || !page.unread_for(tick, IDLE_TICKS) {
+                    return None;
+                }
+                let span = (u64::from(i) * GRAIN, (u64::from(i) * GRAIN + GRAIN).min(*bytes));
+                let reach = coverage[starts[id as usize] + i as usize];
+                let class = reach.class(*want_card, span, spans, &mut near, &mut merged);
+                (class < 2).then_some(Pick {
+                    class, forecast: false, priority: i8::MIN, last: page.last, id, page: i, bytes: span.1 - span.0,
+                })
+            })
+            .collect();
+        let mut lack = streamed as i64 - grow;
+        if cold.iter().map(|p| p.bytes).sum::<u64>() as i64 >= lack {
+            cold.sort_unstable_by_key(|p| p.last);
+            for p in cold {
+                if lack <= 0 || moved + p.bytes > step || ram < p.bytes as i64 {
+                    break;
+                }
+                lack -= p.bytes as i64;
+                ram -= p.bytes as i64;
+                moved += p.bytes;
+                down.push(p);
+            }
+        }
+    }
+    let shared = if hot_waits { 0 } else { streamed.min(grow.max(0) as u64 / 2) as i64 };
     let mut down_room = ram.max(0) as u64;
     if !borrowed.is_empty() {
         let mut left = step - moved;
@@ -4267,11 +4328,16 @@ fn pick_moves_in(
     }
     let mut put_off = false;
     let mut advance = policy.prefetch_limit();
+    let mut hot_left = false;
     for &c in &wanted {
         if c.forecast && (c.bytes > advance || grow < (c.bytes + GRAIN) as i64) {
             continue;
         }
+        if !active(&c) && grow < c.bytes as i64 + shared {
+            break;
+        }
         if moved + c.bytes > step {
+            hot_left = active(&c);
             break;
         }
         let prior = (down.len(), moved);
@@ -4307,6 +4373,7 @@ fn pick_moves_in(
             down.truncate(prior.0);
             (grow, moved) = (available, prior.1);
             put_off = held != 0 && available + held as i64 >= c.bytes as i64;
+            hot_left = active(&c);
             break;
         }
         grow -= c.bytes as i64;
@@ -4328,6 +4395,7 @@ fn pick_moves_in(
         ram += c.bytes as i64;
         up.push(c);
     }
+    picked.room = if hot_left { 0 } else { grow.max(0) as u64 };
     picked.put_off = put_off;
     picked
 }
@@ -4438,8 +4506,10 @@ impl Um {
                         nvk::read(GRAIN.min(pool.bytes - index as u64 * GRAIN));
                     }
                     page.last = tick;
+                    page.noted = true;
                     page.activity.note(tick, false);
                     sampled.last = page.last;
+                    sampled.noted = true;
                     sampled.activity = page.activity;
                 }
             });
@@ -4503,7 +4573,14 @@ impl Um {
             marks.extend([14, 32].map(|mib| (base + (mib << 20), 4 << 20, Keep::Card)));
         }
         snapshot.owned.clone_from(&lock(&OWNED));
-        let mut picked = pick_moves(snapshot, &marks, tick, settled, reserve, held, urgent, ram_room);
+        let streamed = match STREAMED_WAITS.load(Ordering::Relaxed) {
+            waits if waits != 0 && STREAMED_FIRST.on() => {
+                (room.reserve + waits.max(3 * RESIDENCY_STEP)).saturating_sub(reserve)
+            }
+            _ => 0,
+        };
+        let mut picked = pick_moves(snapshot, &marks, tick, settled, reserve, held, urgent, ram_room, streamed);
+        STREAMED_ROOM.store(picked.room, Ordering::Relaxed);
         if picked.deferred != 0 {
             pengvin_probe::tally!(
                 "title memory residency: promotion bytes deferred for rewrites or recent eviction",

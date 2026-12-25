@@ -1,6 +1,7 @@
-//! The mods PengVIn builds from its source once a player wants them. [`SPECS`] is all PengVIn
-//! knows about them: where their source is, what their build depends on, and how each sits in a
-//! mods folder. Once built, they are mods like any other.
+//! The mods PengVIn builds from its source once a player wants them, or with the install when they
+//! are on for everybody. [`SPECS`] is all PengVIn knows about them: where their source is, what
+//! their build depends on, and how each sits in a mods folder. Once built, they are mods like any
+//! other.
 //!
 //! Switching one on in the launcher builds it into the mods folder the Mods page lists, and an
 //! update builds again only the ones switched on whose source changed. An installed PengVIn keeps
@@ -33,7 +34,7 @@ pub struct Spec {
     pub name: &'static str,
     pub author: &'static str,
     pub description: &'static str,
-    /// Its icon on the Mods page before it is built (the `icon.svg` a package carries).
+    /// Its icon on the Mods page before it is built (the `icon.svg` or `icon.png` a package carries).
     pub icon: &'static [u8],
     /// Cargo's name for it.
     package: &'static str,
@@ -52,10 +53,12 @@ pub struct Spec {
     /// Recognizes a package created before this mod used the shared ownership marker.
     /// Called only for an existing directory, with the package folder as its argument.
     legacy_package: Option<fn(&Path) -> bool>,
+    /// Switched on for everybody until they switch it off, as `enabled` in its `mod.toml` says too.
+    on: bool,
     pub form: Form,
 }
 
-pub static SPECS: [Spec; 5] = [
+pub static SPECS: [Spec; 6] = [
     Spec {
         id: "cheat-menu",
         name: "Cheat Menu",
@@ -70,6 +73,7 @@ pub static SPECS: [Spec; 5] = [
         cxx: false,
         build_check: None,
         legacy_package: None,
+        on: false,
         form: Form::Package { extras: &["mod.toml", "icon.svg"] },
     },
     Spec {
@@ -86,6 +90,7 @@ pub static SPECS: [Spec; 5] = [
         cxx: false,
         build_check: None,
         legacy_package: None,
+        on: false,
         form: Form::Package { extras: &["mod.toml", "icon.svg", "release-render.txt"] },
     },
     Spec {
@@ -102,6 +107,7 @@ pub static SPECS: [Spec; 5] = [
         cxx: true,
         build_check: Some(spotify::build_problem),
         legacy_package: Some(spotify::legacy_package),
+        on: false,
         form: Form::Package { extras: &["mod.toml", "icon.svg"] },
     },
     Spec {
@@ -118,6 +124,7 @@ pub static SPECS: [Spec; 5] = [
         cxx: false,
         build_check: None,
         legacy_package: None,
+        on: false,
         form: Form::Package { extras: &["mod.toml", "icon.svg"] },
     },
     Spec {
@@ -134,7 +141,25 @@ pub static SPECS: [Spec; 5] = [
         cxx: false,
         build_check: None,
         legacy_package: None,
+        on: false,
         form: Form::Package { extras: &["mod.toml", "icon.svg"] },
+    },
+    Spec {
+        id: "lobo-claus",
+        name: "lobo claus",
+        author: "An Xmas Miracle!",
+        description: "They say a snowman near you would do anything for a cookie.",
+        icon: include_bytes!("../../../mods/lobo-claus/icon.png"),
+        package: "lobo-claus",
+        library: "liblobo_claus.so",
+        artifact: "liblobo_claus.so",
+        folder: "mods/lobo-claus",
+        depends: &["crates/pengvin-mod", "Cargo.lock", "Cargo.toml", "rust-toolchain.toml", ".cargo"],
+        cxx: false,
+        build_check: None,
+        legacy_package: None,
+        on: true,
+        form: Form::Package { extras: &["mod.toml", "icon.png"] },
     },
 ];
 
@@ -162,7 +187,7 @@ impl Spec {
 
     /// Whether the mods folder `mods` has it switched on, whether or not it is there.
     pub fn switched_on(&self, mods: &Path) -> bool {
-        pengvin_runtime::mods::switched_on(mods, self.id)
+        pengvin_runtime::mods::switch(mods, self.id).unwrap_or(self.on)
     }
 
     /// The file a mods folder lists for it once it is there, switched off: what the Mods page

@@ -114,6 +114,21 @@ pub(super) fn place(placement: ledger::Placement, site: usize) {
     });
 }
 
+pub(super) fn bind_live(a: usize, b: usize) -> pengvin_gpu::pager_vram::Bind {
+    use pengvin_gpu::pager_vram::{BLOCK, Bind, bind_live, reserve};
+    let card = match reserve() {
+        Ok(card) => card,
+        Err(why) => return why,
+    };
+    ledger::ledger(|l| {
+        let bound = unsafe { bind_live(card, a, b) };
+        if bound == Bind::Bound {
+            l.returned(a..a + BLOCK);
+        }
+        bound
+    })
+}
+
 /// What a title write of `[at_a, at_a + len)` stages: each part a live placed chunk with a card
 /// copy holds there, as `(window-B address, window-A part)`. Nothing with card memory off, nor
 /// outside window A.

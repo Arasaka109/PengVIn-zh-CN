@@ -919,7 +919,7 @@ impl std::fmt::Display for Refusal {
             }
             Self::NoArena(missing) => write!(
                 f,
-                "nothing maps the title's memory on this card: the driver does not, and {missing}"
+                "nothing maps the title's memory on this card: the driver does not, and {missing}; the driver that PengVIn installs does: open PengVIn and finish the setup of the card there"
             ),
             Self::NoIdentityMemory => f.write_str(
                 "nothing maps the title's memory on this card: the driver answers vkGetUnifiedMemoryFactsPENGVIN and has no memory type for memory at the title's addresses; it does once it is the patched RADV (see 'Patched Mesa' in README.md)",

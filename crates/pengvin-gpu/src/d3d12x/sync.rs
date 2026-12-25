@@ -2271,13 +2271,15 @@ fn publish_failure(
 #[cold]
 fn prologue_failure(
     clocks: &Clocks,
+    step: &str,
     res: VkResult,
     inits: &[ImageInit],
     release: impl FnOnce(),
 ) -> VkResult {
     publish_failure(&clocks.prologue_failure, res, || clear_urgent_init_pending(inits), release);
-    tracing::error!(res, "could not send the commands required before submission");
-    super::report_failure("Failed to send a command prologue", res == crate::vk::ffi::VK_ERROR_DEVICE_LOST);
+    tracing::error!(res, step, "could not send the commands required before submission");
+    let why = format!("Failed to send a command prologue: VkResult({res}) while {step} it").leak();
+    super::report_failure(why, res == crate::vk::ffi::VK_ERROR_DEVICE_LOST);
     res
 }
 
@@ -2301,7 +2303,7 @@ fn record_prologue_cmd(
                 work.put_back();
                 return Err(res);
             }
-            return Err(prologue_failure(&vk.clocks, res, &work.inits, || drop(p)));
+            return Err(prologue_failure(&vk.clocks, "opening", res, &work.inits, || drop(p)));
         }
     };
     let streamed_only = matches!(tail, Tail::Streamed);
@@ -2315,7 +2317,7 @@ fn record_prologue_cmd(
             if streamed_only && inits.is_empty() && res != crate::vk::ffi::VK_ERROR_DEVICE_LOST {
                 return Err(res);
             }
-            Err(prologue_failure(&vk.clocks, res, &inits, || drop(p)))
+            Err(prologue_failure(&vk.clocks, "recording", res, &inits, || drop(p)))
         }
     }
 }
@@ -2389,7 +2391,7 @@ impl Inline<RecordedPrologue, PrologueGuard> {
             retire_submitted((rec.inits, rec.used, rec.compacts, rec.commits, rec.vram));
         };
         if rec.required || res == crate::vk::ffi::VK_ERROR_DEVICE_LOST {
-            prologue_failure(clocks, res, &[], release)
+            prologue_failure(clocks, "sending", res, &[], release)
         } else {
             release();
             res
@@ -2847,8 +2849,8 @@ impl Commands {
 struct FinishBatchGuard(Option<u64>);
 
 impl FinishBatchGuard {
-    fn fail(&mut self, clocks: &Clocks, res: VkResult, inits: &[ImageInit]) {
-        prologue_failure(clocks, res, inits, || self.finish());
+    fn fail(&mut self, clocks: &Clocks, step: &str, res: VkResult, inits: &[ImageInit]) {
+        prologue_failure(clocks, step, res, inits, || self.finish());
     }
 
     fn finish(&mut self) {
@@ -2898,7 +2900,7 @@ fn submit_urgent_batch(
             }
             // A waiting submitter can already have recorded the descriptor commit.
             // It cannot consume a retry posted to the next prologue.
-            finish.fail(clocks, res, &work.inits);
+            finish.fail(clocks, "opening", res, &work.inits);
             return;
         }
     };
@@ -2932,7 +2934,7 @@ fn submit_urgent_batch(
                     order.urgent_failed(handle);
                 }
             }
-            finish.fail(clocks, res, &inits);
+            finish.fail(clocks, "recording", res, &inits);
             return;
         }
     };
@@ -2980,7 +2982,7 @@ fn submit_urgent_batch(
                 }
             }
             note_urgent(&URGENT_FALLBACKS, "fallback");
-            finish.fail(clocks, res, &rec.inits);
+            finish.fail(clocks, "sending", res, &rec.inits);
         }
     }
     retire_submitted((rec.inits, rec.used, rec.compacts, rec.commits, rec.vram));

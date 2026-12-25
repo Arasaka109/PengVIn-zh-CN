@@ -580,6 +580,14 @@ Copyright (C) Valve Corporation
 
 Optional neural rendering uses [DLSSNR-AMD v0.1.1-alpha-hotfix](https://gitlab.com/mochizuki0323/DLSSNR-AMD/-/releases/v0.1.1-alpha-hotfix), copyright (c) 2026 mochizuki0323, under the MIT license. Setup installs the upstream license beside the adapter it builds. Model weights come from NVIDIA's `nvngx_dlssnr.dll`, which setup downloads from [RankFTW/rhi-repo](https://github.com/RankFTW/rhi-repo) or takes from the user.
 
+## lobo claus
+
+His voice in `mods/lobo-claus/sounds/` is made by `mods/lobo-claus/model/voice.py` from the two recordings in
+`mods/lobo-claus/model/birds/`: [Penguin Sounds](https://opengameart.org/content/penguin-sounds) by AntumDeluge, from a
+recording by Bidone, dedicated to the public domain (CC0). He dances to "Jingle Bells" (James Lord Pierpont, 1857),
+which is in the public domain. `mods/lobo-claus/model/prop.py` writes his props in
+the format that vicerpf by 0x000NULL (MIT) describes; none of its code is used.
+
 ## Spotify Radio
 
 `mods/spotify-radio/` contains the native Linux Spotify Radio adapter and backend
