@@ -822,6 +822,11 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
         crate::pengvin_menu::engine::launch_without_gi(own as u32);
         launch.global_illumination_quality = Some(Quality::Low);
     }
+    if !display.traces_shadows() {
+        launch.rt_directional_shadows = Some(Quality::Low);
+        launch.rt_local_shadows = Some(Quality::Low);
+        launch.rt_lod_light_shadows = Some(false);
+    }
     let mut fields = launch.fields();
     // Let the first render targets use the requested AA. A later change in SettingsManager::set
     // rebuilds them while the first set can still be resident. Keep the menu's live check as fallback.

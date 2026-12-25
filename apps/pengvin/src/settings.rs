@@ -729,7 +729,8 @@ impl Display {
     }
 
     pub fn traces_shadows(&self) -> bool {
-        self.load_ray_tracing && self.ray_tracing_parts_off() & pengvin_gpu::host_rt::parts::Part::Shadows.bit() == 0
+        self.load_ray_tracing
+            && traces_shadows(self.ray_tracing, [self.ray_traced_reflections, self.ray_traced_lighting, self.ray_traced_shadows])
     }
 
     pub fn traces_full_reflections(&self) -> bool {
@@ -801,6 +802,10 @@ impl Display {
     pub fn ray_tracing_parts_off(&self) -> u32 {
         parts_off(self.ray_tracing, [self.ray_traced_reflections, self.ray_traced_lighting, self.ray_traced_shadows])
     }
+}
+
+pub fn traces_shadows(mode: RayTracing, on: [bool; 3]) -> bool {
+    parts_off(mode, on) & pengvin_gpu::host_rt::parts::Part::Shadows.bit() == 0
 }
 
 /// The `host_rt::parts` switched off: Custom leaves out the ones not picked, Minimal leaves out shadows; `on` is in `Part::ALL`'s order.

@@ -7649,6 +7649,10 @@ msgid "Window system"
 msgstr "Sistema de janelas"
 
 #: apps/pengvin/src/gui/privacy.rs
+msgid "Test settings"
+msgstr "Ajustes de teste"
+
+#: apps/pengvin/src/gui/privacy.rs
 msgid "Yes"
 msgstr "Sim"
 
@@ -7964,6 +7968,10 @@ msgstr "{count} áreas ocultas"
 #: apps/pengvin/src/gui/reports.rs
 msgid "{component} installation error"
 msgstr "Erro na instalação: {component}"
+
+#: apps/pengvin/src/gui/reports.rs
+msgid "Driver switch error"
+msgstr "Erro na troca de driver"
 
 #: apps/pengvin/src/gui/reports.rs
 msgid "PengVIn update error"
@@ -8649,6 +8657,10 @@ msgid "Overlay not installed."
 msgstr "O overlay não está instalado."
 
 #: apps/pengvin/src/gui/view.rs
+msgid "It closed the title last time."
+msgstr "Fechou o jogo da última vez."
+
+#: apps/pengvin/src/gui/view.rs
 msgid "Memory limit unavailable"
 msgstr "Limite de memória indisponível"
 
@@ -8659,6 +8671,10 @@ msgstr "Exige o systemd-run."
 #: apps/pengvin/src/gui/view.rs
 msgid "Makes the title stutter. Remove it from the kernel command line."
 msgstr "Faz o jogo engasgar. Remova da linha de comando do kernel."
+
+#: apps/pengvin/src/gui/view.rs
+msgid "Not the original file. The title may not start."
+msgstr "Não é o arquivo original. O jogo pode não abrir."
 
 #: apps/pengvin/src/gui/view.rs
 msgid "{problem}. Run this, then reconnect the controller."

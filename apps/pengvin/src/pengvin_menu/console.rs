@@ -34,6 +34,7 @@ fn entries(settings: &Settings) -> Vec<Entry> {
 fn next_launch_only(key: &str) -> bool {
     graphics_ui::next_launch(key)
         || key == shared::DEPTH_OF_FIELD
+        || key == shared::RAY_TRACED[2] && config::shadows_at_launch().is_some()
         || key == shared::HUD_SCALE && super::boot_state().is_some_and(|st| st.use_vi_ultrawide)
 }
 

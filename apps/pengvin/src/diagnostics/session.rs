@@ -40,6 +40,10 @@ fn fault_note(note: String) {
     }
 }
 
+fn missing_import(name: &str) {
+    fault_note(format!("{name} was called, and PengVIn doesn't have it"));
+}
+
 impl Handoff {
     pub fn install(self) {
         if let Some(fd) = self.frames
@@ -53,6 +57,7 @@ impl Handoff {
         if self.stability {
             pengvin_gpu::d3d12x::on_device_fault(device_fault);
             pengvin_gpu::d3d12x::on_fault_note(fault_note);
+            pengvin_loader::on_unresolved(missing_import);
         }
         if let Some(fd) = self.crash
             && let Err(error) = pengvin_linux::crash::external::install(fd)
@@ -678,8 +683,16 @@ impl Recorder {
             self.logs.performance(frames.finish(abnormal), true);
         }
         add_notes(&mut report, notes);
+        crate::run::driver::hud_ended(report.crash.as_ref().is_some_and(by_hud));
         self.logs.stability(report, true);
     }
+}
+
+fn by_hud(crash: &Crash) -> bool {
+    let crashed = crash.threads.iter().find(|thread| thread.crashed);
+    crashed
+        .and_then(|thread| safe::significant(&thread.frames).find(|frame| !frame.module.starts_with("libc.")))
+        .is_some_and(|frame| frame.module.contains("MangoHud"))
 }
 
 fn title_notes(said: &[Message]) -> impl Iterator<Item = String> + '_ {

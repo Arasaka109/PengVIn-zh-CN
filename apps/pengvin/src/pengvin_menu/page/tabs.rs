@@ -186,7 +186,7 @@ static PLACED: &[Setting] = &[
     toggle(ray_part::<1>(), (0x5056_0434, c"Ray-Traced Lighting"), (0x5056_0435, c"Light bouncing off nearby surfaces."))
         .locked(rt_part_lock),
     toggle(ray_part::<2>(), (0x5056_0436, c"Ray-Traced Shadows"), (0x5056_0437, c"Ray-traced shadows from the sun and lights."))
-        .locked(rt_part_lock),
+        .locked(rt_part_lock).noted(shadows_note),
     list(SID_TEX_DETAIL, (0x5056_0407, c"Texture Detail"), (0x5056_0408, c"Lower settings use less video memory."), TextureDetail::MENU),
     percent(SID_LOD, (0x5056_0419, c"Level of Detail"), (0x5056_041A, c"How far buildings and objects keep their detailed models. Lower values improve performance and use less video memory."), config::LOD_STEPS),
     percent(SID_GRASS, (0x5056_043a, c"Grass Detail Distance"), (0x5056_043b, c"How far away grass is drawn in detail."), config::GRASS_STEPS),
@@ -985,6 +985,11 @@ fn hud_note() -> Option<String> {
         return Some("Changes apply on the next launch.".to_owned());
     }
     Some(restart(format!("{:.0}%", st.hud_scale * 100.0)))
+}
+
+fn shadows_note() -> Option<String> {
+    let running = config::shadows_at_launch()?;
+    (draft::traces_shadows() != running).then(|| restart(if running { "On" } else { "Off" }))
 }
 
 fn dof_note() -> Option<String> {

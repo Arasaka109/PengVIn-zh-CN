@@ -89,6 +89,7 @@ const TRANSIENT_LEAST: u64 = 256 << 20;
 
 static TEXTURES_WAIT: AtomicU64 = AtomicU64::new(0);
 static GEOMETRY_WAITS: AtomicU64 = AtomicU64::new(0);
+static GEOMETRY_COLD_WAITS: AtomicU64 = AtomicU64::new(0);
 static STREAMED_WAITS: AtomicU64 = AtomicU64::new(0);
 static STREAMED_OWED: AtomicU64 = AtomicU64::new(0);
 static STREAMED_ROOM: AtomicU64 = AtomicU64::new(0);
@@ -113,12 +114,30 @@ pub fn waiting() -> u64 {
     TEXTURES_WAIT.load(Ordering::Relaxed) + GEOMETRY_WAITS.load(Ordering::Relaxed) + crate::vk::memory::targets_in_ram()
 }
 
+/// Geometry/committed pools waiting in RAM (excluding evicted textures and non-migrating render targets).
+pub fn geometry_waiting() -> u64 {
+    if !IDLE_YIELDS.on() {
+        return 0;
+    }
+    GEOMETRY_WAITS.load(Ordering::Relaxed)
+}
+
 /// Geometry/committed pools and render targets waiting in RAM (excluding evicted textures).
 pub fn geometry_and_targets_waiting() -> u64 {
     if !IDLE_YIELDS.on() {
         return 0;
     }
     GEOMETRY_WAITS.load(Ordering::Relaxed) + crate::vk::memory::targets_in_ram()
+}
+
+/// Cold geometry/committed pages in RAM excluded from `geometry_and_targets_waiting()`.
+pub fn cold_geometry_waiting() -> u64 {
+    GEOMETRY_COLD_WAITS.load(Ordering::Relaxed)
+}
+
+/// Last migration reserve computed by `settle_residency` (before `STREAMED_OWED` adjustment).
+pub fn residency_reserve() -> u64 {
+    RESIDENCY_RESERVE.load(Ordering::Relaxed)
 }
 
 pub fn waiting_for_card() -> u64 {
@@ -3256,7 +3275,7 @@ pub fn pressed() -> bool {
     PRESSED.load(Ordering::Relaxed)
 }
 const RESIDENCY_PERIOD: std::time::Duration = std::time::Duration::from_millis(100);
-const HELD_AT_MOST: std::time::Duration = std::time::Duration::from_secs(2);
+const HELD_AT_MOST: std::time::Duration = std::time::Duration::from_secs(6);
 const HELD_PASSES: usize = 4;
 const HELD_MOVES_AT_MOST: std::time::Duration = std::time::Duration::from_millis(500);
 const CODE_RESIDENCY_PERIOD: std::time::Duration = std::time::Duration::from_secs(1);
@@ -3266,6 +3285,7 @@ const UNHURRIED_BATCH: usize = 8;
 const RECENT_TICKS: u32 = 20;
 const IDLE_TICKS: u32 = 200;
 static KEEP_FREE: AtomicU64 = AtomicU64::new(0);
+static RESIDENCY_RESERVE: AtomicU64 = AtomicU64::new(0);
 static TIGHT: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn tight() -> bool {
@@ -3991,6 +4011,7 @@ struct Picked {
     put_off: bool,
     deferred: u64,
     waits: u64,
+    cold_waits: u64,
     room: u64,
 }
 
@@ -4222,7 +4243,11 @@ fn pick_moves_in(
             }
             picked.left_out |= class != 0;
             if class != 0 && *want_card {
-                picked.waits += pick.bytes;
+                if class != 2 && page.unread_for(tick, IDLE_TICKS) {
+                    picked.cold_waits += pick.bytes;
+                } else {
+                    picked.waits += pick.bytes;
+                }
             }
             if would_want {
                 let just_evicted = matches!(page.how, Asked::Forced | Asked::QueuesIdle)
@@ -4599,6 +4624,7 @@ impl Um {
         let mut migration = load.migration(free, headroom, ours, tight());
         let ram_room = mirror.pressure.adjust(nvk::Policy::current(), &mut migration, physical, free, ours);
         let Migration { settled, held, mut reserve, urgent, trim, mut keep_free } = migration;
+        RESIDENCY_RESERVE.store(reserve, Ordering::Relaxed);
         if let owed @ 1.. = STREAMED_OWED.load(Ordering::Relaxed) {
             let more = (room.least() + owed.min(2 * RESIDENCY_STEP)).saturating_sub(reserve);
             reserve += more;
@@ -4652,6 +4678,7 @@ impl Um {
         }
         PRESSED.store(picked.left_out || free < 2 * reserve, Ordering::Relaxed);
         GEOMETRY_WAITS.store(picked.waits, Ordering::Relaxed);
+        GEOMETRY_COLD_WAITS.store(picked.cold_waits, Ordering::Relaxed);
         if !picked.refused.is_empty() {
             tell_refused(snapshot, &picked.refused);
         }
@@ -4904,6 +4931,10 @@ impl Um {
             page.asked = tick;
             page.how = if forced { Asked::Forced } else { Asked::QueuesIdle };
             placed.moved = true;
+        }
+        drop(state);
+        if placed.moved {
+            crate::d3d12x::accounts::outdated();
         }
         placed
     }

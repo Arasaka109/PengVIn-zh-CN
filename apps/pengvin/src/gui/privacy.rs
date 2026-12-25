@@ -363,6 +363,7 @@ pub(super) fn system_rows(
             "ray_tracing" => en("Ray tracing"),
             "window_system" => en("Window system"),
             "shader_cache" => en("Shader cache"),
+            "test_settings" => en("Test settings"),
             other => other,
         };
         if matches!(row.label.as_str(), "render" | "output") {

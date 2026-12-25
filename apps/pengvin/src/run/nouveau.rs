@@ -800,6 +800,96 @@ pub fn undone() -> Option<&'static str> {
     }
 }
 
+const SWITCH_LINES: usize = 300;
+
+pub struct Switched {
+    pub at: u64,
+    pub log: String,
+}
+
+struct Said {
+    at: u64,
+    boot: String,
+    run: String,
+    text: String,
+}
+
+fn journal(args: &[&str]) -> Vec<Said> {
+    let output = tool::on_host("journalctl")
+        .args(["--no-pager", "--quiet", "--output=json"])
+        .args(args)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output();
+    let Ok(output) = output else { return Vec::new() };
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| {
+            let entry: serde_json::Value = serde_json::from_str(line).ok()?;
+            let field = |name: &str| entry[name].as_str().map(str::to_owned);
+            Some(Said {
+                at: field("__REALTIME_TIMESTAMP")?.parse().ok()?,
+                boot: field("_BOOT_ID")?,
+                run: field("INVOCATION_ID").or_else(|| field("_SYSTEMD_INVOCATION_ID")).unwrap_or_default(),
+                text: field("MESSAGE")?.lines().next()?.chars().take(300).collect(),
+            })
+        })
+        .collect()
+}
+
+fn settled(text: &str) -> bool {
+    text.strip_prefix("pengvin driver: ").is_some_and(|text| {
+        text.starts_with("kept") || text.starts_with("asked to go back") || text == "the NVIDIA cards run nvidia"
+    })
+}
+
+pub fn machine() -> String {
+    let kernel = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
+    let mut text = format!("Linux: {}\n", kernel.trim());
+    let cards = std::fs::read_dir(tool::host().join("proc/driver/nvidia/gpus")).into_iter().flatten().flatten();
+    for card in cards {
+        let about = std::fs::read_to_string(card.path().join("information")).unwrap_or_default();
+        for line in about.lines() {
+            if let Some((name, value)) = line.split_once(':')
+                && matches!(name.trim(), "Model" | "Video BIOS" | "GPU Firmware")
+            {
+                text += &format!("{}: {}\n", name.trim(), value.trim());
+            }
+        }
+    }
+    text
+}
+
+pub fn failed_switch() -> Option<Switched> {
+    if pending() {
+        return None;
+    }
+    let mut said = journal(&["--since=-7d", "--unit", UNIT]);
+    let last = said.last()?;
+    let (boot, run) = (last.boot.clone(), last.run.clone());
+    said.retain(|line| line.boot == boot && line.run == run);
+    if said.iter().any(|line| settled(&line.text)) {
+        return None;
+    }
+    let (from, to) = (said.first()?.at, said.last()?.at);
+    let (since, until) = (format!("--since=@{}", from / 1_000_000), format!("--until=@{}", to / 1_000_000 + 60));
+    let kernel = journal(&["--dmesg", &format!("--boot={boot}"), &since, &until]);
+    said.retain(|line| !line.text.contains("/bin/sh"));
+    said.extend(kernel.into_iter().filter_map(|mut line| {
+        let text = line.text.to_lowercase();
+        ["nouveau", "nvidia", "nvrm", "gsp"].iter().any(|name| text.contains(name)).then(|| {
+            line.text.insert_str(0, "kernel: ");
+            line
+        })
+    }));
+    said.sort_by_key(|line| line.at);
+    let mut log = machine() + "\n";
+    for line in said.iter().take(SWITCH_LINES) {
+        log += &format!("{:7.1} s  {}\n", line.at.saturating_sub(from) as f64 / 1e6, line.text);
+    }
+    Some(Switched { at: from / 1_000_000, log })
+}
+
 /// Whether a switch to Nouveau waits to be kept.
 pub fn pending() -> bool {
     tool::on_host("systemctl").args(["is-active", "-q", UNIT]).status().is_ok_and(|status| status.success())

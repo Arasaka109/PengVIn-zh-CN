@@ -230,7 +230,7 @@ pub(crate) fn history() {
     title::gauge(Gauge::VramTotal, budget.vram_total);
     title::gauge(Gauge::GttUsed, budget.gtt_used);
     title::gauge(Gauge::GttTotal, budget.gtt_total);
-    title::gauge(Gauge::Evicted, budget.evicted_vram);
+    title::gauge(Gauge::Evicted, crate::residency::kept_in_ram(&budget));
     title::gauge(Gauge::Draws, crate::frame::drawn());
     title::gauge(Gauge::Frames, frame);
     title::gauges_done();

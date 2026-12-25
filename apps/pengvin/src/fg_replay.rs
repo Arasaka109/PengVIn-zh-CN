@@ -15,7 +15,7 @@ use pengvin_gpu::vk::dlssg::replay::{BackendReport, BackendSpec, run_backend};
 use pengvin_gpu::vk::dlssg::{self, Mode, Shown};
 
 use crate::replay::Export;
-use crate::run::driver::{Driver, gpus};
+use crate::run::driver::{Driver, FrameGenerationKernels, gpus};
 use crate::run::plan::nvxrt_env;
 use crate::run::spec::driver_variable;
 use crate::settings::Settings;
@@ -73,7 +73,7 @@ fn replay_vulkan(
     }
     let folder = settings.paths.dlssg();
     if !dlssg_modes.is_empty() && folder.is_dir() {
-        let use_nvxrt = !driver.is_proprietary_nvidia(settings);
+        let use_nvxrt = driver.frame_generation_kernels(settings, &gpus()) == FrameGenerationKernels::Nvxrt;
         let layer = folder.join(dlssg::LAYER_FOLDER);
         if use_nvxrt && layer.is_dir() {
             let mut paths = vec![layer];

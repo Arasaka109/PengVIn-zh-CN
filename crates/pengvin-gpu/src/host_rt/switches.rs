@@ -11,5 +11,5 @@ switch!(pub(super) CARD_TABLE = "dev.gpu.rt_card_table", NvidiaAndNvk, Live, "Ke
 switch!(pub(super) FAST_TRACE_TOPS = "dev.gpu.rt_fast_trace_tops", NvidiaAndNvk, Live, "Builds the scene's ray tracing structures for faster rays.");
 switch!(pub(super) FAST_TRACE_STATICS = "dev.gpu.rt_fast_trace_statics", Nvidia, Live, "Builds still objects' ray tracing structures for faster rays on cards with more than 11 GiB of memory.");
 switch!(pub(super) LANE_MASKS = "dev.gpu.rt_lane_masks", Nvidia, Launch, "Lets each lane of a ray tracing shader follow its own flags.");
-switch!(pub(super) SCOPED_BARRIERS = "dev.gpu.rt_scoped_barriers", Nvidia, Live, "Lets drawing go on while ray tracing structures are built.");
+switch!(pub(super) SCOPED_BARRIERS = "dev.gpu.rt_scoped_barriers", NvidiaAndNvk, Live, "Lets drawing go on while ray tracing structures are built.");
 switch!(pub(super) ONLY_TRIANGLES = "dev.gpu.rt_only_triangles", NvidiaAndNvk, Launch, "Tells rays that they can only meet triangles.");

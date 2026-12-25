@@ -7350,6 +7350,10 @@ msgid "Window system"
 msgstr ""
 
 #: apps/pengvin/src/gui/privacy.rs
+msgid "Test settings"
+msgstr ""
+
+#: apps/pengvin/src/gui/privacy.rs
 msgid "Yes"
 msgstr ""
 
@@ -8323,6 +8327,10 @@ msgstr ""
 
 #: apps/pengvin/src/gui/view.rs
 msgid "From another PengVIn version."
+msgstr ""
+
+#: apps/pengvin/src/gui/view.rs
+msgid "Not the original file. The title may not start."
 msgstr ""
 
 #: apps/pengvin/src/gui/view.rs

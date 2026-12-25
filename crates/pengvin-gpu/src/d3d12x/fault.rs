@@ -56,7 +56,7 @@ pub(super) fn unfinished(why: &str, card: Option<(BudgetSample, bool)>) -> Title
         vram_total_mib: mib(card.vram_total),
         gtt_used_mib: mib(card.gtt_used),
         gtt_total_mib: mib(card.gtt_total),
-        evicted_vram_mib: mib(card.evicted_vram),
+        evicted_vram_mib: mib(pengvin_vk::residency::kept_in_ram(&card)),
         budget: None,
         ram_side_full,
         card_unreached: crate::um::card_unreached(),

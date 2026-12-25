@@ -74,6 +74,8 @@ pub struct Environment {
     pub nouveau: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ram_in_l2: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub test_settings: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]

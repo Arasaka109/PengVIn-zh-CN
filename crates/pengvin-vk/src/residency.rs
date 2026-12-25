@@ -28,7 +28,11 @@ static STRAYS: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn note_strays(bytes: Option<u64>) {
     COUNTS_ALL.store(bytes.is_some(), Relaxed);
-    STRAYS.store(bytes.unwrap_or(0).min(STRAYS_AT_ONCE), Relaxed);
+    STRAYS.store(bytes.unwrap_or(0), Relaxed);
+}
+
+pub fn kept_in_ram(card: &BudgetSample) -> u64 {
+    card.evicted_vram.max(STRAYS.load(Relaxed))
 }
 
 pub(crate) fn headroom(plain: u64) -> u64 {
@@ -36,7 +40,7 @@ pub(crate) fn headroom(plain: u64) -> u64 {
 }
 
 fn for_strays() -> u64 {
-    STRAYS.load(Relaxed)
+    STRAYS.load(Relaxed).min(STRAYS_AT_ONCE)
 }
 
 /// How much of the card's memory stays free. A 4 GB card keeps less: 1280 MiB is a third of it, and a run

@@ -1572,6 +1572,7 @@ fn queue_name(lines: &[&Line], at: usize) -> String {
 }
 
 fn tell_gate(told: &mut String, gate: &Gate, lines: &[&Line], order: &Order) {
+    let _ = write!(told, " in {:#x}", gate.at);
     let mut bytes = [0; 8];
     if crumbs::peek(gate.at, &mut bytes[..if gate.wide { 8 } else { 4 }]) {
         let value = u64::from_le_bytes(bytes);

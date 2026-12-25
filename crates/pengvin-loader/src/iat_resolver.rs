@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char};
 use std::os::raw::c_void;
+use std::sync::OnceLock;
 
 use anyhow::Result;
 use pengvin_pe::ImageInfo;
@@ -227,6 +228,12 @@ fn generate_stub(dll: &str, function: &str) -> Result<*const c_void> {
     Ok(at as *const c_void)
 }
 
+static ON_UNRESOLVED: OnceLock<fn(&str)> = OnceLock::new();
+
+pub fn on_unresolved(tell: fn(&str)) {
+    let _ = ON_UNRESOLVED.set(tell);
+}
+
 extern "C" fn report_unresolved(name: *const c_char, site: usize) -> ! {
     // SAFETY: the stub passes a leaked, NUL-terminated name.
     let name = unsafe { CStr::from_ptr(name) }.to_string_lossy();
@@ -235,6 +242,9 @@ extern "C" fn report_unresolved(name: *const c_char, site: usize) -> ! {
         crate::native_loader::place(site)
     );
     crate::seh::fault::signal_write(line.as_bytes());
+    if let Some(tell) = ON_UNRESOLVED.get() {
+        tell(&name);
+    }
     pengvin_linux::sys::abort_now()
 }
 
