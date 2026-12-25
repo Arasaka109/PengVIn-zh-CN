@@ -11,8 +11,8 @@
 
 | 文件 | 作用 |
 |---|---|
-| `crates/pengvin-gui/translations/zh_CN.po` | 启动器和安装程序的中文词表（2920 条，全部译完） |
-| `apps/pengvin/src/pengvin_menu/translations/zh_CN.po` | 游戏内设置页独有的文字（160 条） |
+| `crates/pengvin-gui/translations/zh_CN.po` | 启动器和安装程序的中文词表 |
+| `apps/pengvin/src/pengvin_menu/translations/zh_CN.po` | 游戏内设置页独有的文字 |
 | `apps/pengvin/src/pengvin_menu/lang.rs` | 游戏内设置页的翻译查找 |
 | `apps/pengvin/src/pengvin_menu/page.rs` 等 | 把游戏内设置页的标题、说明、选项接入翻译 |
 
@@ -20,7 +20,7 @@
 
 ## 使用方法
 
-### 方法一：在启动器里切换更新源（推荐）
+### 方法一：在启动器里切换更新源（推荐，适合第一次用Linux的小白）
 
 1. 打开 PengVIn 启动器，进入「设置 → 更新」。
 2. 「更新源」选 **GitHub**。
@@ -39,7 +39,7 @@ cargo build --release -p pengvin
 ./target/release/pengvin install
 ```
 
-### 方法三：只用补丁
+### 方法三：从release下载补丁
 
 在 [Releases](https://github.com/Arasaka109/PengVIn-zh-CN/releases) 下载 `pengvin-zh-cn.patch`，打到对应版本的官方源码上：
 
