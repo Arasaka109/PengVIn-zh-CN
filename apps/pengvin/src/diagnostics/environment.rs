@@ -91,6 +91,7 @@ fn architecture(vendor: u32, device: u32) -> Option<String> {
         Rdna::Rdna3 => "rdna3",
         Rdna::Rdna4 => "rdna4",
         Rdna::None if vendor == NVIDIA => match device {
+            0x1e00..=0x1fff | 0x2180..=0x21ff => "turing",
             0x20b0..=0x20ff | 0x2200..=0x25ff => "ampere",
             0x2600..=0x28ff => "ada",
             0x2b00..=0x2fff => "blackwell",

@@ -1,7 +1,7 @@
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fmt::Write as _;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Once, OnceLock};
 use pengvin_probe::{Condvar, Mutex, MutexGuard};
 use smallvec::SmallVec;
@@ -1337,7 +1337,7 @@ fn drain(mut order: OrderGuard, sender: bool) {
                                 if order.lines.get(&key).and_then(|l| l.ops.front()).is_some_and(|p| matches!(p.op, Op::Signal { .. })) {
                                     super::sends::behind(true, false);
                                 }
-                                let CoalescedExecute { cmds, segments, wait_fences, marks, feed, merged_ops, readback, .. } = acc;
+                                let CoalescedExecute { cmds, segments, wait_fences, mut marks, feed, merged_ops, readback, .. } = acc;
                                 let carries = lane == sync::GRAPHICS
                                     && !readback
                                     && !has_gpu_wait
@@ -1356,7 +1356,13 @@ fn drain(mut order: OrderGuard, sender: bool) {
                                             Some(showing) => showing.show(lane, Some(Box::new(lists))),
                                             None => Some(lists(None)),
                                         };
-                                        point = sent.and_then(Result::ok).flatten();
+                                        point = match sent {
+                                            Some(Err(res)) => {
+                                                marks.iter_mut().for_each(|mark| mark.released_in = None);
+                                                refused(lane, res, &marks)
+                                            }
+                                            sent => sent.and_then(Result::ok).flatten(),
+                                        };
                                     });
                                     if let Some(point) = point {
                                         order.sent(point, &marks);
@@ -1486,6 +1492,10 @@ fn unsent((address, target): (u64, u64)) -> String {
         matches!(&pending.op, Op::Signal { fence, value, .. } if fence.polled_at() == address && *value >= target)
     };
     let mut told = String::new();
+    let (lost, by) = *REFUSED.lock().unwrap_or_else(|e| e.into_inner());
+    if lost > 0 {
+        let _ = write!(told, ", {lost} lists refused with {by}");
+    }
     let (unread, mut here) = sender::unread(reaches).unwrap_or_default();
     if unread > 0 {
         let _ = write!(told, ", {unread} not taken by the send thread");
@@ -1516,6 +1526,40 @@ fn unsent((address, target): (u64, u64)) -> String {
     }
     let whose = if here { "PengVIn holds the work that reaches it" } else { "PengVIn does not hold the work that reaches it" };
     format!("{whose}{told}")
+}
+
+static REFUSED: Mutex<(u32, VkResult)> = Mutex::new((0, 0));
+
+pub(super) fn count_refused(res: VkResult) {
+    let mut refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
+    *refused = (refused.0 + 1, res);
+}
+
+pub(super) fn refused(lane: usize, res: VkResult, marks: &[sync::Marked]) -> Option<TimelinePoint> {
+    if res == backend::VK_ERROR_DEVICE_LOST {
+        return None;
+    }
+    count_refused(res);
+    let (sem, value) = sync::last_point(lane)?;
+    backend::get()?.ctx.wait_card(sem, value).ok()?;
+    marks.iter().for_each(write_mark);
+    Some((sem, value))
+}
+
+fn write_mark(mark: &sync::Marked) {
+    let word = |at: u64, value: u32| {
+        if at.is_multiple_of(4) && crumbs::peek(at, &mut [0; 4]) {
+            unsafe { AtomicU32::from_ptr(at as *mut u32) }.store(value, Ordering::Release);
+        }
+    };
+    if mark.wide && mark.at.is_multiple_of(8) && crumbs::peek(mark.at, &mut [0; 8]) {
+        unsafe { AtomicU64::from_ptr(mark.at as *mut u64) }.store(mark.value, Ordering::Release);
+        return;
+    }
+    if mark.wide {
+        word(mark.at + 4, (mark.value >> 32) as u32);
+    }
+    word(mark.at, mark.value as u32);
 }
 
 fn queue_name(lines: &[&Line], at: usize) -> String {

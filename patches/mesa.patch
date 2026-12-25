@@ -32713,7 +32713,7 @@ diff --git a/src/nouveau/compiler/nak_nir_lower_non_uniform_ldcx.c b/src/nouveau
 -   bool progress = lower_cf_list(&b, &impl->body, nak);
 +   void *mem = NULL;
 +   const uint32_t *live_words = NULL;
-+   if (nak->sm >= 86 && nak_has_tuned_passes(nak) &&
++   if (nak->sm >= 75 && nak_has_tuned_passes(nak) &&
 +       !(nak_debug_flags(nak) & NAK_DEBUG_NO_CHAINS)) {
 +      mem = ralloc_context(NULL);
 +      live_words = count_live_words(impl, mem);
@@ -42432,7 +42432,7 @@ diff --git a/src/nouveau/compiler/nak/from_nir.rs b/src/nouveau/compiler/nak/fro
 +            MemOrder::Constant
 +        } else if self.shares_memory(access) {
 +            MemOrder::Strong(MemScope::GPU)
-+        } else if matches!(self.sm.sm(), 86 | 89 | 120..)
++        } else if matches!(self.sm.sm(), 75 | 86 | 89 | 120..)
 +            && access & ACCESS_NON_COHERENT_NV != 0
 +        {
 +            MemOrder::Weak
@@ -48721,7 +48721,7 @@ diff --git a/src/nouveau/compiler/nak_nir.c b/src/nouveau/compiler/nak_nir.c
  
     nak_optimize_nir(nir, nak);
  
-+   if ((nak->sm == 86 || nak->sm == 89 || nak->sm == 120) && !nir->info.internal &&
++   if ((nak->sm == 75 || nak->sm == 86 || nak->sm == 89 || nak->sm == 120) && !nir->info.internal &&
 +       OPT(nir, nir_shader_alu_pass, nak_fold_address_check, nir_metadata_control_flow, NULL)) {
 +      OPT(nir, nir_opt_constant_folding);
 +      OPT(nir, nir_opt_dce);
@@ -48735,7 +48735,7 @@ diff --git a/src/nouveau/compiler/nak_nir.c b/src/nouveau/compiler/nak_nir.c
  
           val = nir_udiv_imm(b, tid, 32);
 +         if ((nak->sm == 120 ||
-+              ((nak->sm == 86 || nak->sm == 89) &&
++              ((nak->sm == 75 || nak->sm == 86 || nak->sm == 89) &&
 +               !(nak_debug_flags(nak) & NAK_DEBUG_NO_WAVE_INDEX))) &&
 +             b->shader->info.stage == MESA_SHADER_COMPUTE && !nak_debug_no_ugpr())
 +            val = nir_as_uniform(b, val);
@@ -48931,7 +48931,7 @@ diff --git a/src/nouveau/compiler/nak_nir.c b/src/nouveau/compiler/nak_nir.c
 +nak_simplify_lowering(nir_shader *nir, const struct nak_compiler *nak,
 +                      bool before_idiv)
 +{
-+   if ((nak->sm != 86 && nak->sm != 89 && nak->sm != 120) || nir->info.stage != MESA_SHADER_COMPUTE ||
++   if ((nak->sm != 75 && nak->sm != 86 && nak->sm != 89 && nak->sm != 120) || nir->info.stage != MESA_SHADER_COMPUTE ||
 +       nir_shader_get_entrypoint(nir)->ssa_alloc < 4096 ||
 +       nir_shader_has_local_variables(nir)) {
 +      nak_optimize_nir(nir, nak);
@@ -49227,7 +49227,7 @@ diff --git a/src/nouveau/compiler/nak_nir.c b/src/nouveau/compiler/nak_nir.c
 +   if (nak->sm >= 73) {
 +      const bool stores_ok = nir->info.stage == MESA_SHADER_COMPUTE &&
 +         (nak->sm == 120 ||
-+          ((nak->sm == 86 || nak->sm == 89) &&
++          ((nak->sm == 75 || nak->sm == 86 || nak->sm == 89) &&
 +           !(nak_debug_flags(nak) & NAK_DEBUG_NO_OFF_STORES)));
 +      bool flattened = false;
 +      while (OPT(nir, nak_nir_predicate_accesses, stores_ok)) {
@@ -50724,7 +50724,7 @@ diff --git a/src/nouveau/vulkan/nvk_cmd_dispatch.c b/src/nouveau/vulkan/nvk_cmd_
 diff --git a/src/nouveau/vulkan/nvk_cmd_draw.c b/src/nouveau/vulkan/nvk_cmd_draw.c
 --- a/src/nouveau/vulkan/nvk_cmd_draw.c
 +++ b/src/nouveau/vulkan/nvk_cmd_draw.c
-@@ -140,6 +140,43 @@ nvk_mme_select_cb0(struct mme_builder *b)
+@@ -140,6 +140,45 @@ nvk_mme_select_cb0(struct mme_builder *b)
  
  static uint32_t nvk_mme_anti_alias_init(void);
  
@@ -50746,6 +50746,8 @@ diff --git a/src/nouveau/vulkan/nvk_cmd_draw.c b/src/nouveau/vulkan/nvk_cmd_draw
 +   case 0x162: return 5632;
 +   case 0x164: return 4096;
 +   case 0x166: return 3072;
++   case 0x167: return 1024;
++   case 0x168: return 1536;
 +   case 0x172: return 5120;
 +   case 0x173: return 4096;
 +   case 0x174: return 4096;

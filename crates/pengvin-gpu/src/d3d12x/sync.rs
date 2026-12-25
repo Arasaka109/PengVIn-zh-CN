@@ -2284,7 +2284,7 @@ fn prologue_failure(
 ) -> VkResult {
     publish_failure(&clocks.prologue_failure, res, || clear_urgent_init_pending(inits), release);
     tracing::error!(res, step, "could not send the commands required before submission");
-    let why = format!("Failed to send a command prologue: VkResult({res}) while {step} it").leak();
+    let why = format!("Failed to send a command prologue with {res} while {step} it").leak();
     super::report_failure(why, res == crate::vk::ffi::VK_ERROR_DEVICE_LOST);
     res
 }
@@ -2300,7 +2300,15 @@ fn record_prologue_cmd(
     #[cfg(feature = "frame-work")] mark: Option<crate::frame::PresentMark>,
 ) -> Result<Inline<RecordedPrologue, PrologueGuard>, VkResult> {
     debug_assert!(!vk.lane_is_dma(lane) || matches!(tail, Tail::Uploads), "a prologue on DMA lane {lane}");
-    let cmd = match p.lanes[lane].begin(vk, done_lane, vk.lane_family(lane)) {
+    let mut opened = p.lanes[lane].begin(vk, done_lane, vk.lane_family(lane));
+    for pause in crate::vk::tape::AGAIN_AFTER {
+        if !matches!(opened, Err(res) if res != crate::vk::ffi::VK_ERROR_DEVICE_LOST) {
+            break;
+        }
+        std::thread::sleep(pause);
+        opened = p.lanes[lane].begin(vk, done_lane, vk.lane_family(lane));
+    }
+    let cmd = match opened {
         Ok(cmd) => cmd,
         Err(res) => {
             // Unrecorded work can still be returned under the prologue lock,

@@ -199,7 +199,8 @@ struct Context {
             for (auto &light : lights) light = device.allocate({3, 0, size.width, size.height, 1, 1, 10, 1, 0, 0, 4});
             prepare.bindings.push_back({VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE});
             prepare.bindings.push_back({VK_DESCRIPTOR_TYPE_STORAGE_IMAGE});
-            if (diffuse) prepare.bindings.push_back({VK_DESCRIPTOR_TYPE_STORAGE_IMAGE});
+            if (diffuse)
+                for (auto type : {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE}) prepare.bindings.push_back({type});
         }
         if (diffuse) {
             prepare.init(diffuse_spv, sizeof(diffuse_spv), 0, sizeof(Geometry));
@@ -544,7 +545,8 @@ struct Context {
         const bool kept = shadows || signal == Signal::Diffuse;
         guides.images[at] = {nullptr, kept ? lights[!now]->view : frame.inputs[7], VK_IMAGE_LAYOUT_GENERAL};
         if (kept) guides.images[++at] = {nullptr, lights[now]->view, VK_IMAGE_LAYOUT_GENERAL};
-        if (lit) guides.images[++at] = {nullptr, lit->view, VK_IMAGE_LAYOUT_GENERAL};
+        if (lit)
+            for (auto *r : {lit, filtered}) guides.images[++at] = {nullptr, r->view, VK_IMAGE_LAYOUT_GENERAL};
         if (device.sparse) {
             guides.images[++at] = {nullptr, frame.glare, VK_IMAGE_LAYOUT_GENERAL};
             for (u32 i = 0; i < 4; ++i) guides.images[++at] = {nullptr, commands.first->resources[i]->view, VK_IMAGE_LAYOUT_GENERAL};

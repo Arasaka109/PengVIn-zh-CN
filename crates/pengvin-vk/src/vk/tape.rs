@@ -4,6 +4,7 @@ use std::collections::VecDeque;
 use std::ffi::{CStr, c_void};
 use std::ptr::{NonNull, null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
+use std::time::Duration;
 
 use pengvin_probe::{Condvar, Mutex, MutexGuard};
 use smallvec::SmallVec;
@@ -41,6 +42,7 @@ const CREW: usize = 2;
 const HEAVY: u32 = 48;
 const TOGETHER: usize = 12;
 const SPINS: u32 = 256;
+pub const AGAIN_AFTER: [Duration; 4] = [Duration::from_millis(1), Duration::from_millis(2), Duration::from_millis(4), Duration::from_millis(8)];
 
 pengvin_core::switch!(pub ONE_QUEUE = "dev.gpu.one_queue", Never, Live, "Runs the title's compute lists on the graphics queue.");
 pengvin_core::switch!(TURNS_ON_GRAPHICS = "dev.gpu.turns_on_graphics", Nvk, Live, "Runs the title's compute lists on the graphics queue while the driver can only let the two queues take turns.");
@@ -353,6 +355,17 @@ impl Tape {
             return cmd;
         }
         unsafe { play_from(ink.first, ink.works, cmd) };
+        let begins = unsafe { ink.first.as_ref() }.is_some_and(|head| head.kind == Kind::begin);
+        for pause in AGAIN_AFTER {
+            let refused = self.result.load(Ordering::Relaxed);
+            if !begins || matches!(refused, VK_SUCCESS | VK_ERROR_DEVICE_LOST) {
+                break;
+            }
+            tracing::warn!(refused, "the driver refused a list, which is recorded again");
+            std::thread::sleep(pause);
+            self.result.store(VK_SUCCESS, Ordering::Relaxed);
+            unsafe { play_from(ink.first, ink.works, cmd) };
+        }
         ink.clear();
         cmd
     }

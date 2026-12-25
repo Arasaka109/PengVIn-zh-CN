@@ -423,6 +423,7 @@ pub(in crate::d3d12x) fn run(window: Window) -> Ended {
     sends::note(Note::Planned);
     readback::submitting(&cmds);
     let mut refused = vec![false; cmds.len()];
+    let mut refused_by = VK_SUCCESS;
     let wholes: Vec<u32> = sheets
         .iter()
         .flat_map(|sheet| &sheet.turns)
@@ -435,6 +436,7 @@ pub(in crate::d3d12x) fn run(window: Window) -> Ended {
         let cmd = cmds[list as usize];
         if let Err(res) = tape::settle([cmd]) {
             refused[list as usize] = true;
+            refused_by = res;
             failed(res, GRAPHICS, "a list recorded for the driver");
         }
         command_stats::order_replays(vk.ctx, &[cmd]);
@@ -524,6 +526,7 @@ pub(in crate::d3d12x) fn run(window: Window) -> Ended {
                 }
                 Err(res) => {
                     broken = true;
+                    refused_by = res;
                     failed(res, sheet.lane, "a submission");
                     page.ends.iter().for_each(|&(_, index)| signal_alone(&signals[index as usize], sheet.lane));
                 }
@@ -562,11 +565,20 @@ pub(in crate::d3d12x) fn run(window: Window) -> Ended {
     sends::count(Note::Guards, turns().filter(|turn| turn.guard.is_some()).count() as u64);
     sends::count(Note::Crossing, sheets.iter().map(|sheet| sheet.reasons.len() as u64).sum());
     for (op, given) in given.iter_mut().enumerate() {
-        let marks = std::mem::take(&mut given.marks);
+        let mut marks = std::mem::take(&mut given.marks);
         if marks.is_empty() {
             continue;
         }
         let of = frame.lists.iter().zip(&ends).filter(|(list, _)| list.op as usize == op).filter_map(|(_, end)| *end).max();
+        let lost = frame.lists.iter().zip(&refused).any(|(list, &refused)| refused && list.op as usize == op);
+        if lost || of.is_some_and(|sheet| sent[sheet].is_none()) {
+            let lane = of.map_or(GRAPHICS, |sheet| sheets[sheet].lane);
+            marks.iter_mut().for_each(|mark| mark.released_in = None);
+            if let Some(point) = queue::refused(lane, refused_by, &marks) {
+                ended.marks.push((point, marks));
+            }
+            continue;
+        }
         if let Some(point) = of.and_then(|sheet| sent[sheet]).or_else(|| sent.iter().rev().find_map(|point| *point)) {
             ended.marks.push((point, marks));
         }

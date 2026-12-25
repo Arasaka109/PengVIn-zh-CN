@@ -1966,6 +1966,7 @@ impl CommandList {
     fn record_result(&mut self, result: Result<(), backend::VkResult>) -> bool {
         let Err(res) = result else { return true };
         tracing::error!(res, kind = self.kind, "command list: the driver refused the recording");
+        super::queue::count_refused(res);
         self.recording_error = match res {
             backend::VK_ERROR_OUT_OF_HOST_MEMORY | backend::VK_ERROR_OUT_OF_DEVICE_MEMORY => object::E_OUTOFMEMORY,
             _ => E_INVALIDARG,
