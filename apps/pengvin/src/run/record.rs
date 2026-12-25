@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use pengvin_core::diagnostics::FileFault;
+#[cfg(feature = "launcher")]
+use pengvin_gui::locale::en;
 use pengvin_win32::settings::WindowSystem;
 
 use super::child::Exit;
@@ -95,6 +97,11 @@ pub struct KernelReport {
     pub compute_dead: bool,
 }
 
+#[cfg(not(feature = "launcher"))]
+const fn en(text: &'static str) -> &'static str {
+    text
+}
+
 /// Why a device loss happened, when the run's evidence says.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -134,7 +141,7 @@ impl Cause {
             Self::Display(WindowSystem::Wayland) => "Wayland failed: set Window system to Auto.",
             Self::Display(WindowSystem::X11) => "X11 failed: set Window system to Auto.",
             Self::Display(WindowSystem::Auto) => "Could not connect to Wayland or X11.",
-            Self::NeedsRestart => pengvin_gui::locale::en("The graphics card did not recover. Restart the computer."),
+            Self::NeedsRestart => en("The graphics card did not recover. Restart the computer."),
         };
         text.into()
     }

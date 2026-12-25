@@ -4,7 +4,7 @@ set -euo pipefail
 rid=z2K8fticzSEZb5PF9YDFk2GHY3V3b
 delegate=z6MkkqggdCL9gzKmDcrEYVjT4NW5TbB8E6jmkrnW34sj9oih
 stable_base=d3d6687c86508514d4ecc9861c2f8fd6825ef52e
-unstable_base=fec1d794bfe8469d93944ff32d570dbadfa197b2
+unstable_base=2624579802d7e7a4bbd5a9f135507a206ea803e3
 box=pengvin
 box_image=docker.io/library/archlinux:latest
 box_mark=/etc/pengvin-installer-box
@@ -436,8 +436,19 @@ install_release() {
   stop "The new version did not start." 40
 }
 
+fetch_crates() {
+  local command=(cargo fetch --locked --target x86_64-unknown-linux-gnu)
+  (cd "$build" && "${command[@]}" --offline) >/dev/null 2>&1 && return
+  step "Downloading what the build needs"
+  (cd "$build" && "${command[@]}") >&2 && return
+  step "Downloading again, one file at a time"
+  (cd "$build" && CARGO_HTTP_MULTIPLEXING=false CARGO_NET_RETRY=10 CARGO_HTTP_TIMEOUT=60 "${command[@]}") >&2 ||
+    stop "Could not download what the build needs. Check your connection and try again." 20
+}
+
 build_release() {
   progress build
+  fetch_crates
   step "Building PengVIn"
   local jobs=() count
   if [[ $installer == true && -z ${CARGO_BUILD_JOBS:-} ]]; then

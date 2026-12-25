@@ -26832,9 +26832,10 @@ new file mode 100644
 +}
 diff --git a/src/nouveau/compiler/nak/opt_remat.rs b/src/nouveau/compiler/nak/opt_remat.rs
 new file mode 100644
+index 0000000..024dd04
 --- /dev/null
 +++ b/src/nouveau/compiler/nak/opt_remat.rs
-@@ -0,0 +1,1062 @@
+@@ -0,0 +1,1078 @@
 +// Copyright © 2026 PengVIn
 +// SPDX-License-Identifier: MIT
 +
@@ -26945,7 +26946,7 @@ new file mode 100644
 +fn lifted_base(op: &Op) -> Option<&SSARef> {
 +    let Op::Ld(load) = op else { return None };
 +    let base = load.uniform_addr.as_ssa()?;
-+    (load.addr.is_zero() && base.comps() == 2 && base.is_uniform()).then_some(base)
++    (load.addr.is_zero() && base.comps() == 2).then_some(base)
 +}
 +
 +fn clone_cost(sm: &ShaderModelInfo, op: &Op) -> Option<u64> {
@@ -27550,6 +27551,31 @@ new file mode 100644
 +}
 +
 +impl Cloner<'_> {
++    fn to_gpr(&mut self, word: SSAValue, out: &mut Vec<Instr>) -> SSAValue {
++        if !word.is_uniform() {
++            return word;
++        }
++        *self.lifted.entry(word).or_insert_with(|| {
++            let gpr = self.alloc.alloc(RegFile::GPR);
++            out.push(Instr::new(OpCopy {
++                dst: gpr.into(),
++                src: word.into(),
++            }));
++            gpr
++        })
++    }
++
++    fn settle_files(&mut self, instr: &mut Instr, out: &mut Vec<Instr>) {
++        for src in instr.srcs_mut() {
++            let warp = src.iter_ssa().any(|word| !word.is_uniform());
++            if warp && src.iter_ssa().any(|word| word.is_uniform()) {
++                for word in src.iter_ssa_mut() {
++                    *word = self.to_gpr(*word, out);
++                }
++            }
++        }
++    }
++
 +    fn lift_base(&mut self, instr: &mut Instr, out: &mut Vec<Instr>) {
 +        let anchors = self.anchors;
 +        let Some(base) = lifted_base(&instr.op).filter(|base| {
@@ -27558,17 +27584,7 @@ new file mode 100644
 +            return;
 +        };
 +        let words = [base[0], base[1]].map(|word| {
-+            if let Some(anchor) = anchors.get(&word) {
-+                return *anchor;
-+            }
-+            *self.lifted.entry(word).or_insert_with(|| {
-+                let gpr = self.alloc.alloc(RegFile::GPR);
-+                out.push(Instr::new(OpCopy {
-+                    dst: gpr.into(),
-+                    src: word.into(),
-+                }));
-+                gpr
-+            })
++            anchors.get(&word).copied().unwrap_or_else(|| self.to_gpr(word, out))
 +        });
 +        if let Op::Ld(load) = &mut instr.op {
 +            load.addr = SSARef::new(&words).into();
@@ -27626,6 +27642,7 @@ new file mode 100644
 +            }
 +        });
 +        self.lift_base(&mut copy, out);
++        self.settle_files(&mut copy, out);
 +        copy.for_each_ssa_def_mut(|dst| {
 +            let fresh = self.alloc.alloc(dst.file());
 +            renamed.insert(*dst, fresh);

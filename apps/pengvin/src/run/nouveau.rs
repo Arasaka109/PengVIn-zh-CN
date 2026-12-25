@@ -302,6 +302,8 @@ log() {{ echo "pengvin driver: $*"; }}
 slots() {{ for c in $cards; do echo "$c" | sed 's/=.*//'; done; }}
 had() {{ for c in $cards; do echo "$c" | sed 's/.*=//'; done; }}
 driver() {{ l=$(readlink "$root/sys/bus/pci/devices/$1/driver" 2>/dev/null) && basename "$l"; }}
+now() {{ for s in $(slots); do echo "$s $(driver "$s" || echo none)"; done | tr '\n' ' '; }}
+claim() {{ for c in $cards; do case ${{1:-$(echo "$c" | sed 's/.*=//')}} in nouveau|file) d=nouveau ;; *) d= ;; esac; echo "$d" > "$root/sys/bus/pci/devices/$(echo "$c" | sed 's/=.*//')/driver_override"; done; }}
 bound() {{ for s in $(slots); do [ -n "$(driver "$s")" ] || return 1; done; }}
 wait_bound() {{ for _ in $(seq 25); do bound && return 0; sleep 0.4; done; return 1; }}
 on() {{ for s in $(slots); do [ "$(driver "$s")" = "$1" ] || return 1; done; }}
@@ -333,15 +335,17 @@ reach() {{
     case $1 in nvidia) bound && any_on nvidia ;; *) on nouveau ;; esac
 }}
 restore() {{
+    claim ""
     drop || log "a driver did not unload: $(holders | tr '\n' ' ')"
     for d in nvidia nouveau; do had | grep -qx "$d" && load "$d"; done
     wait_bound
     [ -n "$reason" ] && any_on nvidia && echo "$reason" > "$undone"
-    log "the NVIDIA cards run: $(for s in $(slots); do echo "$s $(driver "$s" || echo none)"; done | tr '\n' ' ')"
+    log "the NVIDIA cards run: $(now)"
 }}
 move() {{
+    claim "$1"
     if drop && load "$1" && reach "$1"; then log "the NVIDIA cards run $(driver "$(slots | head -n 1)")"; return 0; fi
-    log "the switch failed, so each card goes back to the driver it had"
+    log "the switch failed with the cards on: $(now), so each goes back to the driver it had"
     close
     restore
     return 1

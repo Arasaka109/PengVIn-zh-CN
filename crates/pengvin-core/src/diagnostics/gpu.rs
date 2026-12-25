@@ -476,7 +476,7 @@ pub struct Nvidia {
     pub xids: Vec<Xid>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct Xid {
     pub number: u32,
@@ -484,4 +484,6 @@ pub struct Xid {
     pub gpu_wide: bool,
     pub fatal: bool,
     pub channel: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }

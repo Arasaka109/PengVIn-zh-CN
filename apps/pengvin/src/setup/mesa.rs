@@ -104,6 +104,14 @@ fn pins(driver: Driver, patch: &[u8]) -> [String; 2] {
     [part_for(driver, patch).as_slice(), patch].map(|patch| format!("{COMMIT} {}", tool::sha256(patch)))
 }
 
+fn fits(driver: Driver, abi: Option<u32>, shader_modules: Option<u32>) -> bool {
+    abi == Some(VK_UNIFIED_MEMORY_ABI_VERSION_PENGVIN)
+        && match driver {
+            Driver::Radv => true,
+            Driver::Nvk => shader_modules.is_some_and(|newest| newest >= NUMBERED_VERSION),
+        }
+}
+
 #[derive(Serialize, Deserialize)]
 struct Built {
     tree: String,
@@ -123,13 +131,21 @@ impl Built {
                 Source::Missing => false,
                 Source::Outdated => pinned(),
                 Source::Patched(tree) => self.tree == *tree || pinned(),
-                Source::Edited(tree) => self.tree == *tree,
+                Source::Edited(tree) => self.tree == *tree && self.fits(driver),
             }
     }
 
+    fn fits(&self, driver: Driver) -> bool {
+        fits(driver, self.abi, self.shader_modules)
+    }
+
     fn outdated(&self, driver: Driver, patch: &[u8]) -> Option<&'static str> {
-        if self.pin.as_ref().is_some_and(|built| !pins(driver, patch).contains(built)) {
-            return Some("from another Mesa patch than this pengvin carries");
+        match &self.pin {
+            Some(built) if !pins(driver, patch).contains(built) => {
+                return Some("from another Mesa patch than this pengvin carries");
+            }
+            None if !self.fits(driver) => return Some("from changed Mesa source that does not work with this pengvin"),
+            _ => {}
         }
         if self.options.as_deref() != Some(driver.options().as_str()) {
             return Some("with other compiler options than this pengvin gives it");
@@ -451,6 +467,10 @@ impl Mesa {
         self.defined("src/compiler/spirv/pvir.h", "PVIR_VERSION")
     }
 
+    fn source_fits(&self) -> bool {
+        fits(self.driver, self.abi(), self.shader_modules())
+    }
+
     fn record(&self, tree: &str, patched: bool) -> Result<(), Failure> {
         let built = Built {
             tree: tree.to_owned(),
@@ -515,6 +535,15 @@ impl Mesa {
         let applied = self.source.join(APPLIED);
         std::fs::write(&applied, &tree).at(applied.display())?;
         Ok(tree)
+    }
+
+    fn set_aside(&self, reporter: &Reporter) -> Result<(), Failure> {
+        let at = self.source.display();
+        let mut stash = self.git();
+        stash.args(["stash", "push", "-q", "-m", "Set aside by PengVIn: too old for this version"]);
+        tool::output(stash).map_err(source_failure)?;
+        reporter.note(&format!("mesa: {at} had changes too old for this version: git stash there keeps them"));
+        Ok(())
     }
 
     fn build_id(&self) -> Result<String, Failure> {
@@ -652,7 +681,12 @@ impl Mesa {
                 Some(why) => format!("would build {at} into {to} again: the driver there does not load: {why}"),
                 None => format!("would build {at} into {to}"),
             },
-            Source::Edited(_) => format!("would build {at} as it is, which has changes the patch does not, into {to}"),
+            Source::Edited(_) if self.source_fits() => {
+                format!("would build {at} as it is, which has changes the patch does not, into {to}")
+            }
+            Source::Edited(_) => {
+                format!("would set aside the changes in {at}, too old for this version, with git stash, and build {TAG} with this build's patch into {to}")
+            }
         };
         Ok(match missing(self.driver) {
             Some(missing) => format!("{text}\n{missing}"),
@@ -714,9 +748,13 @@ impl Mesa {
         let (tree, patched) = match source {
             Source::Missing | Source::Outdated => (self.patch(reporter)?, true),
             Source::Patched(tree) => (tree, true),
-            Source::Edited(tree) => {
+            Source::Edited(tree) if self.source_fits() => {
                 reporter.note(&format!("mesa: {at} has changes the patch does not: building it as it is"));
                 (tree, false)
+            }
+            Source::Edited(_) => {
+                self.set_aside(reporter)?;
+                (self.patch(reporter)?, true)
             }
         };
         let mut log = File::create(&self.log).at(self.log.display())?;
@@ -755,14 +793,7 @@ impl Mesa {
     }
 
     pub fn runs_this_version(&self) -> bool {
-        self.load_failure().is_none()
-            && self.built().is_some_and(|built| {
-                built.abi == Some(VK_UNIFIED_MEMORY_ABI_VERSION_PENGVIN)
-                    && match self.driver {
-                        Driver::Radv => true,
-                        Driver::Nvk => built.shader_modules.is_some_and(|newest| newest >= NUMBERED_VERSION),
-                    }
-            })
+        self.load_failure().is_none() && self.built().is_some_and(|built| built.fits(self.driver))
     }
 }
 
