@@ -390,7 +390,7 @@ impl Executor {
                     .settings
                     .mesa
                     .as_ref()
-                    .map_or_else(String::new, |r| r.key(i));
+                    .map_or_else(String::new, |r| r.build_key(i));
                 Ok(model::digest(&serde_json::to_vec(&(
                     &self.device,
                     driver,

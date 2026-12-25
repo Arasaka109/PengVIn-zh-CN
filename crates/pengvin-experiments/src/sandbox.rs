@@ -129,7 +129,7 @@ fn nix_paths(key: &str, leaf: &str) -> Vec<PathBuf> {
         .collect()
 }
 
-fn on_path(tool: &str) -> Option<PathBuf> {
+pub(crate) fn on_path(tool: &str) -> Option<PathBuf> {
     std::env::split_paths(&std::env::var_os("PATH")?).map(|bin| bin.join(tool)).find(|path| path.is_file())
 }
 

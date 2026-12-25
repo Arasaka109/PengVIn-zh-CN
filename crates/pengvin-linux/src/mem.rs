@@ -15,7 +15,10 @@ mod own;
 mod read;
 mod table;
 
-pub use host::{HostRun, host_gap, host_run, kernel_access, next_host_segment, protect_host, touch_own_code};
+pub use host::{
+    HostRun, host_gap, host_run, host_segment, kernel_access, next_host_segment, protect_host,
+    touch_own_code,
+};
 pub use large::{Large, make_large};
 pub use mapping::Mapping;
 pub use own::{copy_from, copy_to};

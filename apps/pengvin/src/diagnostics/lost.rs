@@ -334,6 +334,7 @@ fn explain(trace: &Trace, told: &[Message], alive: u64, report: &mut Stability) 
         let found = gpu::collect(&gpu::Evidence {
             said: told,
             kernel_log: Some(log.path()),
+            log: None,
             kernel: &facts,
             dump: dump.as_deref(),
             title_pid: title,

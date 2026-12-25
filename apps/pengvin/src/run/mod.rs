@@ -811,6 +811,7 @@ fn played(
         recorder.finish(exit, outcome, why, &crate::diagnostics::gpu::Evidence {
             said: &ran.said,
             kernel_log: kernel.as_deref(),
+            log: Some(&log_path),
             kernel: &kernel_report,
             dump: dump.as_deref(),
             title_pid,

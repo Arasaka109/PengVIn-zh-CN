@@ -38,6 +38,8 @@ struct RegisteredTarget {
     audited: u64,
     missed: bool,
     kept: Option<Arc<Kept>>,
+    /// See [`set_retired`].
+    retired: bool,
 }
 
 /// The title memory a readback lands in.
@@ -444,6 +446,7 @@ fn register_target(
         audited: 0,
         missed: false,
         kept: None,
+        retired: false,
     };
     {
         let mut targets = TARGETS.lock().unwrap_or_else(|e| e.into_inner());
@@ -479,6 +482,23 @@ pub(crate) fn unregister(image: VkImage) {
     }
 }
 
+/// Marks whether a target's texture has given up its image (released or retired), though the image
+/// may still live on while earlier lists use it. A retired target is no longer returned by VA or
+/// global UAV scans, so its rows cannot overwrite a new surface at the same address; lists that
+/// already marked it still copy it.
+pub(crate) fn set_retired(image: VkImage, retired: bool) {
+    if image == 0 || TARGET_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    if let Some(target) = TARGETS.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&image) {
+        target.retired = retired;
+    }
+}
+
+pub(crate) fn retired(image: VkImage) {
+    set_retired(image, true);
+}
+
 pub(crate) fn image_for_uav_descriptor(words: &[u32; 8]) -> Option<VkImage> {
     if words.iter().all(|&w| w == 0) || TARGET_COUNT.load(Ordering::Acquire) == 0 {
         return None;
@@ -508,7 +528,7 @@ pub(crate) fn image_at_va(va: u64) -> Option<VkImage> {
     let targets = TARGETS.lock().unwrap_or_else(|e| e.into_inner());
     targets
         .iter()
-        .filter(|(_, t)| t.va == va && t.image.strong_count() > 0)
+        .filter(|(_, t)| t.va == va && !t.retired && t.image.strong_count() > 0)
         .max_by_key(|(_, t)| t.seq)
         .map(|(&img, _)| img)
 }
@@ -520,7 +540,7 @@ pub(crate) fn uav_targets() -> Vec<VkImage> {
     let targets = TARGETS.lock().unwrap_or_else(|e| e.into_inner());
     targets
         .iter()
-        .filter(|(_, t)| (t.flags & 0x4) != 0 && t.image.strong_count() > 0)
+        .filter(|(_, t)| (t.flags & 0x4) != 0 && !t.retired && t.image.strong_count() > 0)
         .map(|(&img, _)| img)
         .collect()
 }
@@ -539,13 +559,13 @@ const AUDITS: usize = 2;
 fn audited(targets: &mut HashMap<VkImage, RegisteredTarget>, seen: &[VkImage]) -> Vec<(RegisteredTarget, Arc<NativeImage>, bool)> {
     static TURN: AtomicU64 = AtomicU64::new(1);
     for target in targets.values_mut() {
-        if !target.missed && target.kept.as_ref().is_some_and(|kept| kept.told()) {
+        if !target.retired && !target.missed && target.kept.as_ref().is_some_and(|kept| kept.told()) {
             unrecognized(target);
         }
     }
     let mut due: Vec<_> = targets
         .iter()
-        .filter(|(image, t)| t.flags & 0x4 != 0 && !seen.contains(image) && t.image.strong_count() > 0)
+        .filter(|(image, t)| t.flags & 0x4 != 0 && !t.retired && !seen.contains(image) && t.image.strong_count() > 0)
         .map(|(&image, t)| (!t.missed, t.audited, image))
         .collect();
     due.sort_unstable();

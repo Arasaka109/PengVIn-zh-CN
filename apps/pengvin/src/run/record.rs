@@ -483,17 +483,28 @@ impl GpuDumps {
     }
 }
 
-pub fn kernel_log(since: &str, to: &Path) -> Option<PathBuf> {
-    let journal = ["journalctl", "-k", "--since", since, "--no-pager"];
-    let plain = Command::new(journal[0])
-        .args(&journal[1..])
+fn printed(command: &[&str]) -> Option<Vec<u8>> {
+    let output = Command::new(command[0])
+        .args(&command[1..])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
-        .ok()
-        .filter(|output| output.status.success() && !output.stdout.is_empty())
-        .map(|output| output.stdout);
-    let bytes = plain.or_else(|| sudo(&journal))?;
+        .ok()?;
+    output.status.success().then_some(output.stdout)
+}
+
+fn has_entries(log: &[u8]) -> bool {
+    log.split(|&byte| byte == b'\n')
+        .any(|line| !line.is_empty() && !line.starts_with(b"-- "))
+}
+
+pub fn kernel_log(since: &str, to: &Path) -> Option<PathBuf> {
+    let journal = ["journalctl", "-k", "--since", since, "--no-pager"];
+    let told = |command: &[&str]| printed(command).filter(|log| has_entries(log));
+    let bytes = told(&journal)
+        .or_else(|| told(&["journalctl", "-k", "-n", "1", "--no-pager"]).map(|_| Vec::new()))
+        .or_else(|| printed(&["dmesg", "--time-format", "iso", "--since", since]))
+        .or_else(|| sudo(&journal))?;
     std::fs::write(to, bytes).ok()?;
     Some(to.to_path_buf())
 }

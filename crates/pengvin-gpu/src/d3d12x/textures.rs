@@ -587,6 +587,9 @@ impl TrackedTexture {
         const REBUILD_FRAMES: u64 = 60;
         self.credit_through = if released { crate::frame::current() + REBUILD_FRAMES } else { 0 };
         self.set_returning(released);
+        for image in images_of(&self.vk_image, &self.twin, &self.stencil_twin) {
+            super::readback::set_retired(image, released);
+        }
         crate::um::released_images(&self.pinned, released);
         spans::set(id, self.va, (!released).then_some(self.size));
         let mut held = RELEASED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1679,7 +1682,9 @@ impl Store {
         if !was_husk {
             self.bucket_remove(id, va, size);
         }
-        crate::d3d12x::slot_map::gone(&images_of(&gone.1, &gone.2, &gone.3));
+        let images = images_of(&gone.1, &gone.2, &gone.3);
+        images.iter().copied().for_each(super::readback::retired);
+        crate::d3d12x::slot_map::gone(&images);
         sync::retire_since((gone, pins), born);
         if held == 0 {
             crate::d3d12x::slot_map::res_note(|r| r.husks_empty += 1);
@@ -1710,7 +1715,9 @@ impl Store {
         {
             crate::d3d12x::slot_map::destroyed_any(native.image, &why());
         }
-        crate::d3d12x::slot_map::gone(&images_of(&e.vk_image, &e.twin, &e.stencil_twin));
+        let images = images_of(&e.vk_image, &e.twin, &e.stencil_twin);
+        images.iter().copied().for_each(super::readback::retired);
+        crate::d3d12x::slot_map::gone(&images);
         if let Some(ids) = self.at.get_mut(&e.va) {
             ids.retain(|&k| k != id);
             if ids.is_empty() {
@@ -2828,6 +2835,10 @@ fn ensure_reaching_urgent(
     let mut store = write_store();
     let placed = store.entries.get(&id).map(|e| e.native);
     if !matches!(placed, Some(None)) {
+        made.iter()
+            .chain(&twin)
+            .chain(&stencil_twin)
+            .for_each(|(h, _)| super::readback::retired(h.image));
         sync::retire_since((made, twin, stencil_twin, paired_depth), sync::now());
         return placed?.map(|_| (id, None));
     }

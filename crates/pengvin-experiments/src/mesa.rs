@@ -86,6 +86,16 @@ impl Plan {
     pub fn key(&self, variant: usize) -> String {
         model::digest(format!("{}:{}", self.recipe, self.patches[variant]).as_bytes())
     }
+    /// Names this PC's own build. The plan is the same on every PC, but a driver built before an update of the compiler
+    /// or LLVM is another one, and may no longer load.
+    pub fn build_key(&self, variant: usize) -> String {
+        let tools = ["cc", "c++", "llvm-config"].map(|tool| {
+            let path = sandbox::on_path(tool)?.canonicalize().ok()?;
+            let changed = path.metadata().ok()?.modified().ok()?;
+            Some((path, changed))
+        });
+        model::digest(format!("{} {tools:?}", self.key(variant)).as_bytes())
+    }
     fn current(&self) -> bool {
         self.upstream == COMMIT && self.recipe == recipe(self.driver)
     }
@@ -96,7 +106,7 @@ impl Plan {
         if !self.current() {
             return None;
         }
-        let folder = cache(self.driver).join(self.key(variant));
+        let folder = cache(self.driver).join(self.build_key(variant));
         let binary = folder.join(self.driver.library());
         let digest = checksum(&binary).ok()?;
         if fs::read_to_string(folder.join("checksum")).ok()? != digest {
@@ -121,7 +131,7 @@ impl Plan {
             model::digest(&data) == self.patches[variant],
             "Mesa patch does not match the plan"
         );
-        let key = self.key(variant);
+        let key = self.build_key(variant);
         let folder = cache(self.driver);
         storage::folder(&folder)?;
         let draft = tempfile::tempdir_in(&folder)?;
@@ -177,7 +187,7 @@ fn cache(driver: Driver) -> PathBuf {
 
 pub fn prune(active: &Plan) {
     let protected = (0..active.patches.len())
-        .map(|i| active.key(i))
+        .map(|i| active.build_key(i))
         .collect::<Vec<_>>();
     let mut entries = fs::read_dir(cache(active.driver))
         .into_iter()
