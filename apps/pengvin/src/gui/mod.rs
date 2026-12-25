@@ -829,7 +829,7 @@ impl App {
                     "input.trigger_strength" => !loaded.resolved.settings.input.adaptive_triggers,
                     "input.light_bar_brightness" => loaded.resolved.settings.input.light_bar_level
                         != pengvin_game::pad_effects::LightBarLevel::Custom,
-                    "input.mouse_tune" | "input.mouse_sensitivity" | "input.mouse_aim_sensitivity" => !loaded.resolved.settings.input.keyboard_mouse,
+                    "input.mouse_tune" | "input.mouse_sensitivity" | "input.mouse_aim_sensitivity" | "input.mouse_invert_y" => !loaded.resolved.settings.input.keyboard_mouse,
                     shared::NEURAL_RENDERING => {
                         if let Some(reason) = neural_issue {
                             item.help = s(reason);

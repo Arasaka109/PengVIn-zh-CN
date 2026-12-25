@@ -12,6 +12,7 @@ pub struct Settings {
     pub style: Style,
     pub key_binds: KeyBinds,
     pub mouse_tune: Option<Place>,
+    pub mouse_invert_y: bool,
     pub rico: Rico,
 }
 

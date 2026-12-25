@@ -878,6 +878,9 @@ pengvin_core::section! {
         #[title = "Aim sensitivity"]
         #[help = "Turn speed while aiming."]
         pub mouse_aim_sensitivity: Sensitivity = Sensitivity::default(),
+        #[title = "Invert vertical mouse"]
+        #[help = "Moving the mouse up looks down."]
+        pub mouse_invert_y: bool = false,
         #[title = "Mouse capture for mods"]
         #[help = "Keep the pointer in the window when keyboard and mouse controls are off."]
         pub mouse_capture: bool = false,
@@ -2744,6 +2747,7 @@ pub fn install_title(settings: &Settings, decided: &Decided, measurement: bool) 
         style: s.input.style,
         key_binds: s.input.key_binds.clone(),
         mouse_tune: s.input.mouse_tune.clone(),
+        mouse_invert_y: s.input.mouse_invert_y,
         rico: s.dev.rico.clone(),
     });
     let gpus = crate::run::driver::gpus();

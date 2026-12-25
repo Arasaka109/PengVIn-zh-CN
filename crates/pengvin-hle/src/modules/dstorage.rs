@@ -525,6 +525,7 @@ const COST: [u64; 3] = [100, 10, 1];
 const STAGING: u64 = 32 << 20;
 
 const WHILE_DRAWING: usize = 2;
+const SIX_CORES: usize = 4;
 const ON_FOOT: Patience = Patience { first: Duration::from_millis(300), step: Duration::from_millis(500) };
 const DRIVING: Patience = Patience { first: Duration::from_millis(80), step: Duration::from_millis(40) };
 const HELD_RECHECK: Duration = Duration::from_millis(4);
@@ -694,9 +695,9 @@ impl DecodeLimit {
             }
             Self::Ramping => {
                 if blocks::decoded_active() {
-                    return inflating >= WHILE_DRAWING + late;
+                    return inflating >= WHILE_DRAWING + late + ((SIX_CORES - WHILE_DRAWING) as f32 * moving).round() as usize;
                 }
-                let Some(extra) = inflating.checked_sub(4) else {
+                let Some(extra) = inflating.checked_sub(SIX_CORES) else {
                     return false;
                 };
                 frame.wrapping_sub(*lane.limited_frame.get_or_insert(frame)) <= extra as u64

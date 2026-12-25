@@ -276,6 +276,8 @@ fn surface_modes(
     })
 }
 
+const COMPOSITOR_HOLDS: u32 = 2;
+
 pub(crate) fn present_mode_for(modes: &[u32], synced: bool) -> u32 {
     if synced {
         VK_PRESENT_MODE_FIFO_KHR
@@ -863,7 +865,8 @@ impl SwapchainPresenter {
             self.ctx, chosen_format, caps.supportedUsageFlags, extent,
         );
         let dlssg_extra = self.dlssg.as_ref().map_or(0, super::dlssg::Generator::extra_swapchain_images);
-        let mut image_count = (caps.minImageCount + 1 + dlssg_extra).max(FRAMES_IN_FLIGHT as u32);
+        let held = if self.surface.wayland && !stands && present_mode == VK_PRESENT_MODE_MAILBOX_KHR { COMPOSITOR_HOLDS } else { 0 };
+        let mut image_count = (caps.minImageCount + 1 + held + dlssg_extra).max(FRAMES_IN_FLIGHT as u32);
         if caps.maxImageCount > 0 {
             image_count = image_count.min(caps.maxImageCount);
         }
