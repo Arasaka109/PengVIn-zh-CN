@@ -39,12 +39,13 @@ fn unfinished(recording: &Recording, sent: &HashMap<u64, Sent>) -> Vec<Seen> {
         None if on != 0 => 0,
         None => return Vec::new(),
     };
+    let late = |at| recording.late.iter().any(|range| range.contains(&at));
     recording
         .steps
         .iter()
-        .filter(|step| step.at >= from)
+        .filter(|step| step.at >= from || late(step.at))
         .map(|&step| Seen {
-            here: stretch.contains(&step.at),
+            here: stretch.contains(&step.at) || late(step.at),
             number: recording.number,
             lanes: if unconfirmed != 0 { unconfirmed } else { on },
             count: recording.count,

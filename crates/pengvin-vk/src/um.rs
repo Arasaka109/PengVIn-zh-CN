@@ -562,7 +562,11 @@ struct Um {
     gives: bool,
     door: &'static crate::vk::provider::Provider,
     ram: Option<u32>,
+    /// The card's own memory that pools are placed in and budgeted against.
     vram: Option<u32>,
+    /// The card's own memory that the CPU maps through Vulkan; `vram` too unless resizable BAR is off on a driver
+    /// that moves pages itself.
+    vram_mapped: Option<u32>,
     anchor: u64,
     provider: ProviderFacts,
     identity: (Vec<(u64, u64)>, u32),
@@ -1011,6 +1015,20 @@ pub(crate) fn card_memory_vk(memory: &crate::vk::ffi::VkPhysicalDeviceMemoryProp
     Some(kind as u32)
 }
 
+/// The card's own memory without host access, in its largest heap: where a driver that places and moves pages
+/// itself puts them when the CPU reaches too little of the card for `card_memory_vk`.
+fn card_heap_vk(memory: &crate::vk::ffi::VkPhysicalDeviceMemoryProperties) -> Option<u32> {
+    let heaps = &memory.memoryHeaps[..memory.memoryHeapCount as usize];
+    memory.memoryTypes[..memory.memoryTypeCount as usize]
+        .iter()
+        .enumerate()
+        .filter(|(_, k)| k.propertyFlags == DEVICE_LOCAL)
+        .filter_map(|(kind, k)| Some((kind, heaps.get(k.heapIndex as usize)?)))
+        .filter(|(_, heap)| heap.flags & crate::vk::ffi::VK_MEMORY_HEAP_DEVICE_LOCAL_BIT != 0)
+        .max_by_key(|(_, heap)| heap.size)
+        .map(|(kind, _)| kind as u32)
+}
+
 fn load() -> Result<Um, String> {
     // Nothing else may map where the driver maps title pages with MAP_FIXED; `main` claims the space first, this covers tests and other binaries.
     pengvin_linux::mem::hold(pengvin_linux::mem::SPACE).map_err(|why| format!("the title's addresses are not ours: {why}"))?;
@@ -1024,7 +1042,7 @@ fn load() -> Result<Um, String> {
     if shows && ram.is_none() {
         return Err(format!("{name}: no cached host-visible memory type"));
     }
-    let vram = if memory.pools_on_card() { card_memory_vk(&ctx.memory_properties) } else { None };
+    let vram_mapped = if memory.pools_on_card() { card_memory_vk(&ctx.memory_properties) } else { None };
 
     let door = ctx.title_provider().map_err(|why| match why {
         crate::vk::host::Refusal::NoEntry { .. } => why.to_string(),
@@ -1041,6 +1059,15 @@ fn load() -> Result<Um, String> {
         ));
     }
 
+    // A driver that moves pages itself maps them for the CPU on its own, through the BAR as far as it reaches; only
+    // what we map through Vulkan needs the card reached in full.
+    let vram = vram_mapped.or_else(|| {
+        let kind = (memory.pools_on_card() && door.ordered_moves() && card_unreached())
+            .then(|| card_heap_vk(&ctx.memory_properties))
+            .flatten()?;
+        tracing::info!(kind, "unified memory: title pages may live on the card, the driver maps them through the small BAR; what we map ourselves stays in RAM");
+        Some(kind)
+    });
     let ram_in_l2 = nvk::keep_ram_in_l2(ctx, door);
     if ctx.driver_id == crate::vk::ffi::VK_DRIVER_ID_MESA_NVK {
         crate::vk::report_ram_in_l2(ram_in_l2);
@@ -1052,6 +1079,7 @@ fn load() -> Result<Um, String> {
         door,
         ram: ram.map(|kind| kind as u32),
         vram,
+        vram_mapped,
         anchor: 0,
         provider,
         identity: (Vec::new(), 0),
@@ -1356,7 +1384,7 @@ impl Um {
         if paged {
             return self.paged(bytes, card);
         }
-        let kind = if card { self.vram } else { self.ram }?;
+        let kind = if card { self.vram_mapped } else { self.ram }?;
         self.memory_of(bytes, kind, crate::footprint::Site::UmPool).map(|(memory, cpu)| (binds::Name::Memory(memory), cpu))
     }
 
@@ -1594,8 +1622,8 @@ impl Um {
     }
 
     fn card_memory(&self, bytes: u64, origin: Origin, site: crate::footprint::Site) -> Option<(u64, usize)> {
-        let kind = self.vram?;
-        if !self.card_room(self.vram, bytes, 0, origin) {
+        let kind = self.vram_mapped?;
+        if !self.card_room(self.vram_mapped, bytes, 0, origin) {
             return None;
         }
         self.memory_of(bytes, kind, site)
@@ -1603,7 +1631,7 @@ impl Um {
 
     fn memory_of(&self, bytes: u64, memory_type: u32, site: crate::footprint::Site) -> Option<(u64, usize)> {
         let (memory, window) = self.mapped_memory(bytes, memory_type, site)?;
-        if !self.stored(memory, bytes, Some(memory_type) == self.vram) {
+        if !self.stored(memory, bytes, Some(memory_type) == self.vram_mapped) {
             unsafe { (self.ctx.dev.free_memory)(self.ctx.device, memory, std::ptr::null()) };
             return None;
         }
@@ -2695,7 +2723,7 @@ pub fn pager_heap() -> Option<PagerHeap> {
     if !um.provider.shows_device_memory || um.ctx.driver_id == crate::vk::ffi::VK_DRIVER_ID_MESA_NVK && !STREAMED_COPIES.on() {
         return None;
     }
-    let heap = um.ctx.memory_properties.memoryTypes[um.vram? as usize].heapIndex;
+    let heap = um.ctx.memory_properties.memoryTypes[um.vram_mapped? as usize].heapIndex;
     Some(PagerHeap {
         capacity: um.ctx.memory_properties.memoryHeaps[heap as usize].size,
         rdna: um.ctx.host().menu.rdna,
@@ -2709,7 +2737,7 @@ pub fn pager_memory(bytes: usize, request: PagerRequest) -> Option<(u64, usize)>
     if heap.room(crate::d3d12x::accounts::cached_budget_sample(), request) < bytes as u64 {
         return None;
     }
-    um.mapped_memory(bytes as u64, um.vram?, crate::footprint::Site::PagerSlab)
+    um.mapped_memory(bytes as u64, um.vram_mapped?, crate::footprint::Site::PagerSlab)
 }
 
 pub struct KeepCpuMemory {
@@ -2735,8 +2763,8 @@ pub fn memory_for_keep_cpu(bytes: usize, site: crate::footprint::Site) -> Option
         let kind = um.ctx.find_memory_type(u32::MAX, DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT, 0)?;
         um.ctx.device_local_fits(kind, bytes).then_some(kind)
     };
-    um.vram
-        .filter(|_| um.card_room(um.vram, bytes, 0, Origin::Ours))
+    um.vram_mapped
+        .filter(|_| um.card_room(um.vram_mapped, bytes, 0, Origin::Ours))
         .or_else(window)
         .and_then(made)
         .or_else(|| made(um.ram?))
@@ -2744,7 +2772,7 @@ pub fn memory_for_keep_cpu(bytes: usize, site: crate::footprint::Site) -> Option
 
 /// A `VkBuffer` over the first `bytes` of `memory`, exported as opaque fd and bound at offset 0; destroy it before the memory is freed.
 pub fn keep_cpu_buffer(memory: u64, bytes: u64, usage: u32) -> Option<u64> {
-    buffer_over(memory, get()?.vram?, bytes, usage)
+    buffer_over(memory, get()?.vram_mapped?, bytes, usage)
 }
 
 fn buffer_over(memory: u64, kind: u32, bytes: u64, usage: u32) -> Option<u64> {

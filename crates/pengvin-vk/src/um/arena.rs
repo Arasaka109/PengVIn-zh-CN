@@ -324,7 +324,7 @@ impl Twin {
         }
         let lead = at % GRAIN as usize;
         let bytes = (lead + BYTES).next_multiple_of(GRAIN as usize);
-        if !um.ctx.device_local_fits(um.vram?, bytes as u64) {
+        if !um.ctx.device_local_fits(um.vram_mapped?, bytes as u64) {
             return None;
         }
         let (memory, cpu) = um.card_memory(bytes as u64, Origin::Ours, Site::UmPool)?;

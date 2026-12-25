@@ -992,7 +992,10 @@ impl Session {
             match dlss::Upscaler::new(&files, Some(mode), description.flags, render, description.max_output) {
                 Ok(engine) => self.dlss = Some(engine),
                 Err(why) if self.dlss.is_some() => tracing::warn!(%why, "DLSS model unavailable, keeping the previous model"),
-                Err(why) => tracing::error!(%why, "DLSS unavailable, using FidelityFX"),
+                Err(why) => {
+                    tracing::error!(%why, "DLSS unavailable, using FidelityFX");
+                    say_fsr_took_over(["DLSS couldn't start. FSR is used now.", "Reinstall DLSS in the launcher and restart."]);
+                }
             }
         }
         if matches!(backend, Upscaler::Fsr3 | Upscaler::Fsr4)
@@ -1004,6 +1007,12 @@ impl Session {
             }
         }
     }
+}
+
+/// Tells the player once a run, in two messages because each is cut off after one line.
+fn say_fsr_took_over(lines: [&str; 2]) {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| lines.into_iter().for_each(|line| pengvin_runtime::mods::notice(line, 15_000)));
 }
 
 extern "win64" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
@@ -1127,6 +1136,11 @@ extern "win64" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u
                     }
                     Err(why) => {
                         tracing::error!(why, n, "DLSS: could not record an upscaling; AMD's upscaler runs this context from here on");
+                        say_fsr_took_over(if pengvin_gpu::refresh_budget().vram_low() {
+                            ["Card memory is almost full. FSR replaces DLSS.", "Lower the settings and restart."]
+                        } else {
+                            ["DLSS stopped. FSR is used now.", "Restart. If it happens again, reinstall DLSS."]
+                        });
                         *dlss = None;
                     }
                 }

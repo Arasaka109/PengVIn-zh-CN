@@ -194,6 +194,7 @@ pub(crate) struct Surface {
     ctx: &'static VkContext,
     pub(crate) handle: VkSurfaceKHR,
     wayland: bool,
+    question: Option<pengvin_win32::wayland::Question>,
 }
 
 impl Surface {
@@ -237,7 +238,7 @@ impl Surface {
                 })?;
             }
         }
-        Ok(Self { ctx, handle, wayland })
+        Ok(Self { ctx, handle, wayland, question: pengvin_win32::wayland::Question::of(window) })
     }
 }
 
@@ -762,6 +763,22 @@ impl SwapchainPresenter {
         Ok(())
     }
 
+    fn patience(&self) -> std::time::Duration {
+        if self.withheld { std::time::Duration::from_nanos(PRESENT_WAIT_NS) } else { WITHHELD_AFTER }
+    }
+
+    fn compositor_answers(&mut self) -> bool {
+        let patience = self.patience();
+        if self.surface.question.as_mut().is_none_or(|question| question.answered(patience)) {
+            return true;
+        }
+        if !std::mem::replace(&mut self.withheld, true) {
+            tracing::warn!("the compositor does not answer: the title goes on, and its frames are not shown");
+        }
+        self.needs_recreate = true;
+        false
+    }
+
     fn recreate_swapchain(&mut self) -> Result<bool, VkError> {
         // A frame the pacing thread still holds is presented on the swapchain it was acquired from.
         if let Some(dlssg) = &self.dlssg {
@@ -1191,7 +1208,7 @@ impl SwapchainPresenter {
 
     fn acquire_image(&mut self, semaphore: VkSemaphore) -> Option<VkResult> {
         let asked = std::time::Instant::now();
-        let patience = if self.withheld { std::time::Duration::from_nanos(PRESENT_WAIT_NS) } else { WITHHELD_AFTER };
+        let patience = self.patience();
         let deadline = (self.dlssg.is_some() && !self.held.is_empty())
             .then(|| std::time::Instant::now() + std::time::Duration::from_nanos(PRESENT_WAIT_NS));
         let mut attempt = 0u32;
@@ -1365,7 +1382,7 @@ impl SwapchainPresenter {
                 leading.go();
             }
         }
-        if self.needs_recreate && !self.recreate_swapchain()? {
+        if self.needs_recreate && !(self.compositor_answers() && self.recreate_swapchain()?) {
             return Ok(false);
         }
         self.mod_overlay.request(self.extent, &frame.hud);
@@ -1424,7 +1441,7 @@ impl SwapchainPresenter {
             if let Some(leading) = lead.take() {
                 leading.alone();
             }
-            if !self.recreate_swapchain()? {
+            if !(self.compositor_answers() && self.recreate_swapchain()?) {
                 return Ok(false);
             }
             let Some(retry) = self.acquire_image(acquire_sem) else { return Ok(false) };
@@ -1568,7 +1585,7 @@ impl SwapchainPresenter {
         let level = frame.hud.level;
         let dlssg_timed = generation.is_some()
             && self.present_timing.is_ok()
-            && (crate::hud::enabled(level) || crate::light::capturing() || super::dlssg::refresh_slots());
+            && (crate::hud::enabled(level) || crate::light::capturing() || super::dlssg::refresh_slots() || super::dlssg::evens_screen());
         let counts = if dlssg_timed {
             self.dlssg.as_mut().and_then(|g| g.frame_counts(swapchain))
         } else {

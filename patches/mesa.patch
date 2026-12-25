@@ -37771,18 +37771,24 @@ diff --git a/src/nouveau/vulkan/nvk_queue.h b/src/nouveau/vulkan/nvk_queue.h
  
  struct nvk_queue_heap_state {
     uint64_t image_heap_addr;
-@@ -26,7 +28,9 @@ struct nvk_queue_heap_state {
+@@ -25,8 +27,15 @@ struct nvk_queue_heap_state {
+    uint32_t sampler_count;
  };
  
++#define NVK_QUEUE_SLM_RETIRING 8
++
  struct nvk_queue_slm_state {
 -   struct nvkmd_mem *mem;
 +   struct nvk_slm_memory *memory;
-+   struct nvk_slm_memory *retiring;
-+   uint64_t retire_at;
++   struct {
++      struct nvk_slm_memory *memory;
++      uint64_t at;
++   } retiring[NVK_QUEUE_SLM_RETIRING];
++   uint32_t retiring_count;
     uint32_t bytes_per_warp;
     uint32_t bytes_per_tpc;
  };
-@@ -46,9 +50,21 @@ struct nvk_queue {
+@@ -46,9 +55,21 @@ struct nvk_queue {
  
     struct nvk_queue_heap_state heap_state;
     struct nvk_queue_slm_state slm_state;
@@ -37804,7 +37810,7 @@ diff --git a/src/nouveau/vulkan/nvk_queue.h b/src/nouveau/vulkan/nvk_queue.h
  };
  
  static inline struct nvk_device *
-@@ -79,6 +95,9 @@ nvk_queue_engines_from_queue_flags(VkQueueFlags queue_flags)
+@@ -79,6 +100,9 @@ nvk_queue_engines_from_queue_flags(VkQueueFlags queue_flags)
     return engines;
  }
  
@@ -37814,7 +37820,7 @@ diff --git a/src/nouveau/vulkan/nvk_queue.h b/src/nouveau/vulkan/nvk_queue.h
  static inline uint8_t
  nvk_queue_subchannels_from_engines(enum nvkmd_engines engines)
  {
-@@ -112,6 +131,15 @@ VkResult nvk_queue_create(struct nvk_device *dev,
+@@ -112,6 +136,15 @@ VkResult nvk_queue_create(struct nvk_device *dev,
  
  void nvk_queue_destroy(struct nvk_device *dev, struct nvk_queue *queue);
  
@@ -52633,7 +52639,7 @@ diff --git a/src/nouveau/vulkan/nvk_device.c b/src/nouveau/vulkan/nvk_device.c
  #include "util/u_printf.h"
  #include "vulkan/wsi/wsi_common.h"
  
-@@ -24,105 +28,444 @@
+@@ -24,105 +28,463 @@
  #include "clb097.h"
  #include "clb197.h"
  #include "clc397.h"
@@ -52645,7 +52651,7 @@ diff --git a/src/nouveau/vulkan/nvk_device.c b/src/nouveau/vulkan/nvk_device.c
 +#define NVK_SLM_VA_SIZE_B (1ull << 34)
 +#define NVK_SLM_MEM_ALIGN_B (1ull << 21)
 +#define NVK_SLM_BESIDE_STEP_B 0x1000
-+#define NVK_SLM_BESIDE_FLOOR_B 1024
++#define NVK_SLM_FLOOR_B 1344
  
  static void
  nvk_slm_area_init(struct nvk_slm_area *area)
@@ -52680,11 +52686,15 @@ diff --git a/src/nouveau/vulkan/nvk_device.c b/src/nouveau/vulkan/nvk_device.c
 +      nvk_slm_memory_unref(dev, area->pools[i].memory);
 +   if (area->tpc_map)
 +      nvk_heap_free(dev, &dev->event_heap, area->tpc_addr, sizeof(uint32_t));
-+}
-+
+ }
+ 
+-struct nvkmd_mem *
+-nvk_slm_area_get_mem_ref(struct nvk_slm_area *area,
+-                         uint32_t *bytes_per_warp_out,
+-                         uint32_t *bytes_per_tpc_out)
 +static void
 +nvk_slm_vram_released_locked(struct nvk_slm_pool *pool)
-+{
+ {
 +   const int64_t due = p_atomic_read(&pool->retry_vram_ns);
 +   if (!due)
 +      return;
@@ -52695,15 +52705,11 @@ diff --git a/src/nouveau/vulkan/nvk_device.c b/src/nouveau/vulkan/nvk_device.c
 +      if (next < due)
 +         p_atomic_set(&pool->retry_vram_ns, next);
 +   }
- }
- 
--struct nvkmd_mem *
--nvk_slm_area_get_mem_ref(struct nvk_slm_area *area,
--                         uint32_t *bytes_per_warp_out,
--                         uint32_t *bytes_per_tpc_out)
++}
++
 +static struct nvk_slm_memory *
 +nvk_slm_detach_unused_locked(struct nvk_slm_area *area, struct nvk_slm_pool *pool)
- {
++{
 +   if (area->growing)
 +      return NULL;
 +
@@ -52812,7 +52818,7 @@ diff --git a/src/nouveau/vulkan/nvk_device.c b/src/nouveau/vulkan/nvk_device.c
 +                       "Shaders need %" PRIu64 " MiB of local memory",
 +                       size_B >> 20);
 +   }
- 
++
 +   const uint64_t grow_B = size_B - memory->size_B;
 +   struct nvkmd_mem *mem;
 +   VkResult result = nvkmd_dev_alloc_mem(dev->nvkmd, &dev->vk.base, grow_B,
@@ -52821,7 +52827,7 @@ diff --git a/src/nouveau/vulkan/nvk_device.c b/src/nouveau/vulkan/nvk_device.c
 +                                         &mem);
 +   if (result != VK_SUCCESS)
 +      return result;
-+
+ 
 +   result = nvkmd_va_bind_mem(memory->va, &dev->vk.base, memory->size_B,
 +                              mem, 0, grow_B);
 +   if (result != VK_SUCCESS) {
@@ -52892,50 +52898,55 @@ diff --git a/src/nouveau/vulkan/nvk_device.c b/src/nouveau/vulkan/nvk_device.c
 +
 +static VkResult
 +nvk_slm_pool_grow_locked(struct nvk_device *dev, struct nvk_slm_pool *pool,
-+                         uint64_t size_B)
++                         uint64_t size_B, struct nvk_slm_memory **out)
 +{
 +   const struct nvk_physical_device *pdev = nvk_device_physical(dev);
 +   struct nvk_slm_area *area = &dev->slm;
-+   struct nvk_slm_memory *memory = pool->memory;
-+   VkResult result;
-+   if (!memory) {
-+      simple_mtx_unlock(&area->mutex);
-+      result = nvk_slm_memory_create(dev, &memory);
-+      simple_mtx_lock(&area->mutex);
-+      if (result != VK_SUCCESS)
-+         return result;
-+      pool->memory = memory;
-+   }
++   struct nvk_slm_memory *next = NULL;
++   const bool force = area->moving ||
++                      ((pdev->debug_flags & NVK_DEBUG_SLM_GART) && !pool->memory);
 +
-+   if (size_B > memory->size_B) {
-+      const bool force = area->moving ||
-+                         ((pdev->debug_flags & NVK_DEBUG_SLM_GART) &&
-+                          memory->mem_count == 0);
-+      simple_mtx_unlock(&area->mutex);
-+      result = nvk_slm_grow_active(dev, memory, size_B, force);
-+      simple_mtx_lock(&area->mutex);
-+      if (result != VK_SUCCESS)
-+         return result;
++   simple_mtx_unlock(&area->mutex);
++   VkResult result = nvk_slm_memory_create(dev, &next);
++   if (result == VK_SUCCESS)
++      result = nvk_slm_grow_active(dev, next, size_B, force);
++   simple_mtx_lock(&area->mutex);
 +
-+      if (memory->fallback_B && pdev->info.vram_size_B &&
-+          !(pdev->debug_flags & NVK_DEBUG_FORCE_GART) &&
-+          p_atomic_read(&pool->retry_vram_ns) == 0) {
-+         mesa_logw("NVK: will retry %" PRIu64 " MiB of shader scratch in VRAM",
-+                   memory->fallback_B >> 20);
-+         pool->retry_step_ns = NVK_SLM_RETRY_NS;
-+         p_atomic_set(&pool->retry_vram_ns, os_time_get_nano() + NVK_SLM_RETRY_NS);
-+      }
-+   }
-+
-+   for (struct nvk_slm_memory *prev = memory->previous; prev; prev = prev->previous) {
++   for (struct nvk_slm_memory *prev = pool->memory;
++        prev && result == VK_SUCCESS; prev = prev->previous) {
 +      simple_mtx_unlock(&area->mutex);
 +      result = nvk_slm_memory_grow(dev, prev, size_B, NVKMD_MEM_GART);
 +      simple_mtx_lock(&area->mutex);
-+      if (result != VK_SUCCESS)
-+         return result;
 +   }
 +
++   if (result != VK_SUCCESS) {
++      simple_mtx_unlock(&area->mutex);
++      nvk_slm_memory_unref(dev, next);
++      simple_mtx_lock(&area->mutex);
++      return result;
++   }
++
++   *out = next;
 +   return VK_SUCCESS;
++}
++
++static void
++nvk_slm_pool_replace_locked(struct nvk_device *dev, struct nvk_slm_pool *pool,
++                            struct nvk_slm_memory *next)
++{
++   const struct nvk_physical_device *pdev = nvk_device_physical(dev);
++
++   next->previous = pool->memory;
++   pool->memory = next;
++
++   if (next->fallback_B && pdev->info.vram_size_B &&
++       !(pdev->debug_flags & NVK_DEBUG_FORCE_GART) &&
++       p_atomic_read(&pool->retry_vram_ns) == 0) {
++      mesa_logw("NVK: will retry %" PRIu64 " MiB of shader scratch in VRAM",
++                next->fallback_B >> 20);
++      pool->retry_step_ns = NVK_SLM_RETRY_NS;
++      p_atomic_set(&pool->retry_vram_ns, os_time_get_nano() + NVK_SLM_RETRY_NS);
++   }
 +}
 +
 +static VkResult
@@ -52978,11 +52989,20 @@ diff --git a/src/nouveau/vulkan/nvk_device.c b/src/nouveau/vulkan/nvk_device.c
 -   if (result != VK_SUCCESS)
 -      return result;
 +   const unsigned count = dev->compute_beside ? 2 : 1;
++   struct nvk_slm_memory *next[2] = { NULL, NULL };
 +   for (unsigned i = 0; i < count; i++) {
-+      VkResult result = nvk_slm_pool_grow_locked(dev, &area->pools[i], size_B);
-+      if (result != VK_SUCCESS)
++      VkResult result = nvk_slm_pool_grow_locked(dev, &area->pools[i], size_B,
++                                                 &next[i]);
++      if (result != VK_SUCCESS) {
++         simple_mtx_unlock(&area->mutex);
++         for (unsigned j = 0; j < i; j++)
++            nvk_slm_memory_unref(dev, next[j]);
++         simple_mtx_lock(&area->mutex);
 +         return result;
++      }
 +   }
++   for (unsigned i = 0; i < count; i++)
++      nvk_slm_pool_replace_locked(dev, &area->pools[i], next[i]);
 +
 +   if (area->tpc_map)
 +      p_atomic_set(area->tpc_map, (uint32_t)bytes_per_tpc);
@@ -53100,6 +53120,11 @@ diff --git a/src/nouveau/vulkan/nvk_device.c b/src/nouveau/vulkan/nvk_device.c
 +      simple_mtx_unlock(&area->mutex);
 +      return;
 +   }
++   if (pool->memory->fallback_B == 0) {
++      p_atomic_set(&pool->retry_vram_ns, 0);
++      simple_mtx_unlock(&area->mutex);
++      return;
++   }
 +   area->moving = true;
 +   p_atomic_set(&pool->retry_vram_ns, INT64_MAX);
 +   struct nvk_slm_memory *retired = nvk_slm_detach_unused_locked(area, pool);
@@ -53112,7 +53137,7 @@ diff --git a/src/nouveau/vulkan/nvk_device.c b/src/nouveau/vulkan/nvk_device.c
 +   struct nvk_slm_memory *dst = nvk_slm_in_vram(dev, size_B);
 +   simple_mtx_lock(&area->mutex);
 +   area->moving = false;
-+   if (dst && !area->growing && src->size_B == size_B) {
++   if (dst && !area->growing && pool->memory == src && src->size_B == size_B) {
 +      pool->moves++;
 +      dst->previous = src;
 +      pool->memory = dst;
@@ -53133,7 +53158,7 @@ diff --git a/src/nouveau/vulkan/nvk_device.c b/src/nouveau/vulkan/nvk_device.c
  }
  
  static VkResult
-@@ -161,6 +504,8 @@ nvk_device_check_status(struct vk_device *vk_dev)
+@@ -161,6 +523,8 @@ nvk_device_check_status(struct vk_device *vk_dev)
  
     if (NAK_CAN_PRINTF)
        status = vk_check_printf_status(&dev->vk, &dev->printf);
@@ -53142,7 +53167,7 @@ diff --git a/src/nouveau/vulkan/nvk_device.c b/src/nouveau/vulkan/nvk_device.c
  
     return status;
  }
-@@ -224,6 +569,14 @@ init_dispatch_tables(struct nvk_device *dev)
+@@ -224,6 +588,14 @@ init_dispatch_tables(struct nvk_device *dev)
     add_entrypoints(&b, &vk_common_device_entrypoints, NVK_DISPATCH_TABLE_COUNT);
  }
  
@@ -53157,7 +53182,7 @@ diff --git a/src/nouveau/vulkan/nvk_device.c b/src/nouveau/vulkan/nvk_device.c
  VKAPI_ATTR VkResult VKAPI_CALL
  nvk_CreateDevice(VkPhysicalDevice physicalDevice,
                   const VkDeviceCreateInfo *pCreateInfo,
-@@ -244,6 +597,7 @@ nvk_CreateDevice(VkPhysicalDevice physicalDevice,
+@@ -244,6 +616,7 @@ nvk_CreateDevice(VkPhysicalDevice physicalDevice,
        goto fail_alloc;
  
     init_dispatch_tables(dev);
@@ -53165,7 +53190,7 @@ diff --git a/src/nouveau/vulkan/nvk_device.c b/src/nouveau/vulkan/nvk_device.c
  
     dev->vk.shader_ops = &nvk_device_shader_ops;
     dev->vk.check_status = &nvk_device_check_status;
-@@ -257,6 +611,10 @@ nvk_CreateDevice(VkPhysicalDevice physicalDevice,
+@@ -257,6 +630,10 @@ nvk_CreateDevice(VkPhysicalDevice physicalDevice,
        if (result != VK_SUCCESS)
           goto fail_init;
  
@@ -53176,7 +53201,7 @@ diff --git a/src/nouveau/vulkan/nvk_device.c b/src/nouveau/vulkan/nvk_device.c
        vk_device_set_drm_fd(&dev->vk, nvkmd_dev_get_drm_fd(dev->nvkmd));
        dev->vk.command_buffer_ops = &nvk_cmd_buffer_ops;
  
-@@ -276,10 +634,14 @@ nvk_CreateDevice(VkPhysicalDevice physicalDevice,
+@@ -276,10 +653,14 @@ nvk_CreateDevice(VkPhysicalDevice physicalDevice,
        memset(dev->zero_page->map, 0, 0x1000);
        nvkmd_mem_sync_map_to_gpu(dev->zero_page, 0, 0x1000);
        nvkmd_mem_unmap(dev->zero_page, 0);
@@ -53195,7 +53220,7 @@ diff --git a/src/nouveau/vulkan/nvk_device.c b/src/nouveau/vulkan/nvk_device.c
        if (result != VK_SUCCESS)
           goto fail_zero_page;
  
-@@ -294,9 +656,10 @@ nvk_CreateDevice(VkPhysicalDevice physicalDevice,
+@@ -294,9 +675,10 @@ nvk_CreateDevice(VkPhysicalDevice physicalDevice,
        assert(result == VK_SUCCESS);
        assert(null_image_index == 0);
  
@@ -53209,7 +53234,7 @@ diff --git a/src/nouveau/vulkan/nvk_device.c b/src/nouveau/vulkan/nvk_device.c
        if (result != VK_SUCCESS)
           goto fail_images;
  
-@@ -305,7 +668,7 @@ nvk_CreateDevice(VkPhysicalDevice physicalDevice,
+@@ -305,7 +687,7 @@ nvk_CreateDevice(VkPhysicalDevice physicalDevice,
         * we do so now then it will always have sampler index 0 so we can rely
         * on that in the compiler lowering code (similar to null descriptors).
         */
@@ -53218,7 +53243,7 @@ diff --git a/src/nouveau/vulkan/nvk_device.c b/src/nouveau/vulkan/nvk_device.c
           const struct nvk_sampler_header txf_sampler =
              nvk_txf_sampler_header(pdev);
  
-@@ -334,7 +697,7 @@ nvk_CreateDevice(VkPhysicalDevice physicalDevice,
+@@ -334,7 +716,7 @@ nvk_CreateDevice(VkPhysicalDevice physicalDevice,
        if (pdev->info.bar_size_B >= pdev->info.vram_size_B)
           shader_map_flags = NVKMD_MEM_MAP_WR;
        result = nvk_heap_init(dev, &dev->shader_heap,
@@ -53227,7 +53252,7 @@ diff --git a/src/nouveau/vulkan/nvk_device.c b/src/nouveau/vulkan/nvk_device.c
                               2048 /* overalloc */,
                               pdev->info.cls_eng3d < VOLTA_A);
        if (result != VK_SUCCESS)
-@@ -347,13 +710,17 @@ nvk_CreateDevice(VkPhysicalDevice physicalDevice,
+@@ -347,13 +729,17 @@ nvk_CreateDevice(VkPhysicalDevice physicalDevice,
        if (result != VK_SUCCESS)
           goto fail_shader_heap;
  
@@ -53252,7 +53277,7 @@ diff --git a/src/nouveau/vulkan/nvk_device.c b/src/nouveau/vulkan/nvk_device.c
  
        nvk_slm_area_init(&dev->slm);
  
-@@ -367,13 +734,57 @@ nvk_CreateDevice(VkPhysicalDevice physicalDevice,
+@@ -367,13 +753,57 @@ nvk_CreateDevice(VkPhysicalDevice physicalDevice,
              goto fail_slm;
        }
  
@@ -53306,15 +53331,15 @@ diff --git a/src/nouveau/vulkan/nvk_device.c b/src/nouveau/vulkan/nvk_device.c
 +                   "kernel only switches compute out once it is idle");
 +      }
 +
-+      if (dev->compute_beside) {
-+         result = nvk_device_ensure_slm(dev, NVK_SLM_BESIDE_FLOOR_B, 0);
++      if (dev->compute_beside || nvk_runs_pengvin(nvk_physical_device_instance(pdev))) {
++         result = nvk_device_ensure_slm(dev, NVK_SLM_FLOOR_B, 0);
 +         if (result != VK_SUCCESS)
 +            goto fail_queues;
 +      }
     }
  
     struct vk_pipeline_cache_create_info cache_info = {
-@@ -385,6 +796,12 @@ nvk_CreateDevice(VkPhysicalDevice physicalDevice,
+@@ -385,6 +815,12 @@ nvk_CreateDevice(VkPhysicalDevice physicalDevice,
        goto fail_queues;
     }
  
@@ -53327,7 +53352,7 @@ diff --git a/src/nouveau/vulkan/nvk_device.c b/src/nouveau/vulkan/nvk_device.c
     if (queue_count > 0) {
        result = nvk_device_init_meta(dev);
        if (result != VK_SUCCESS)
-@@ -397,23 +814,29 @@ nvk_CreateDevice(VkPhysicalDevice physicalDevice,
+@@ -397,23 +833,29 @@ nvk_CreateDevice(VkPhysicalDevice physicalDevice,
           goto fail_mem_cache;
     }
  
@@ -53360,7 +53385,7 @@ diff --git a/src/nouveau/vulkan/nvk_device.c b/src/nouveau/vulkan/nvk_device.c
  fail_event_heap:
     nvk_heap_finish(dev, &dev->event_heap);
  fail_shader_heap:
-@@ -445,8 +868,6 @@ nvk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
+@@ -445,8 +887,6 @@ nvk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
     if (!dev)
        return;
  
@@ -53369,7 +53394,7 @@ diff --git a/src/nouveau/vulkan/nvk_device.c b/src/nouveau/vulkan/nvk_device.c
     if (dev->nvkmd && NAK_CAN_PRINTF)
        nvk_destroy_printf(dev);
  
-@@ -462,17 +883,22 @@ nvk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
+@@ -462,17 +902,22 @@ nvk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
        struct nvk_queue *queue = container_of(iter, struct nvk_queue, vk);
        nvk_queue_destroy(dev, queue);
     }
@@ -53395,7 +53420,7 @@ diff --git a/src/nouveau/vulkan/nvk_device.c b/src/nouveau/vulkan/nvk_device.c
        nvk_heap_finish(dev, &dev->event_heap);
        nvk_heap_finish(dev, &dev->shader_heap);
        nvk_edb_bview_cache_finish(dev, &dev->edb_bview_cache);
-@@ -492,7 +918,6 @@ nvk_device_ensure_slm(struct nvk_device *dev,
+@@ -492,7 +937,6 @@ nvk_device_ensure_slm(struct nvk_device *dev,
                        uint32_t slm_bytes_per_lane,
                        uint32_t crs_bytes_per_warp)
  {
@@ -62510,7 +62535,7 @@ diff --git a/src/nouveau/compiler/nak_private.h b/src/nouveau/compiler/nak_priva
 diff --git a/src/nouveau/vulkan/nvk_acceleration_structure.c b/src/nouveau/vulkan/nvk_acceleration_structure.c
 --- a/src/nouveau/vulkan/nvk_acceleration_structure.c
 +++ b/src/nouveau/vulkan/nvk_acceleration_structure.c
-@@ -13,3 +13,477 @@ nvk_GetAccelerationStructureOpaqueCaptureDescriptorDataEXT(
+@@ -13,3 +13,493 @@ nvk_GetAccelerationStructureOpaqueCaptureDescriptorDataEXT(
  {
     return VK_SUCCESS;
  }
@@ -62745,6 +62770,7 @@ diff --git a/src/nouveau/vulkan/nvk_acceleration_structure.c b/src/nouveau/vulka
 +                        const struct vk_acceleration_structure_build_state *states,
 +                        uint32_t count)
 +{
++   bool copy_barrier = false;
 +   for (uint32_t i = 0; i < count; i++) {
 +      const struct vk_acceleration_structure_build_state *s = &states[i];
 +      if (s->config.internal_type != VK_INTERNAL_BUILD_TYPE_UPDATE)
@@ -62752,17 +62778,20 @@ diff --git a/src/nouveau/vulkan/nvk_acceleration_structure.c b/src/nouveau/vulka
 +
 +      const VkAccelerationStructureBuildGeometryInfoKHR *info = s->build_info;
 +      if (info->srcAccelerationStructure != info->dstAccelerationStructure) {
-+         nvk_CmdPipelineBarrier2(commandBuffer, &(VkDependencyInfo) {
-+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
-+            .memoryBarrierCount = 1,
-+            .pMemoryBarriers = &(VkMemoryBarrier2) {
-+               .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
-+               .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-+               .srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT,
-+               .dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
-+               .dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT,
-+            },
-+         });
++         if (!copy_barrier) {
++            nvk_CmdPipelineBarrier2(commandBuffer, &(VkDependencyInfo) {
++               .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
++               .memoryBarrierCount = 1,
++               .pMemoryBarriers = &(VkMemoryBarrier2) {
++                  .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
++                  .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
++                  .srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT,
++                  .dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
++                  .dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT,
++               },
++            });
++            copy_barrier = true;
++         }
 +         nvk_CmdCopyAccelerationStructureKHR(commandBuffer, &(VkCopyAccelerationStructureInfoKHR) {
 +            .sType = VK_STRUCTURE_TYPE_COPY_ACCELERATION_STRUCTURE_INFO_KHR,
 +            .src = info->srcAccelerationStructure,
@@ -62770,17 +62799,29 @@ diff --git a/src/nouveau/vulkan/nvk_acceleration_structure.c b/src/nouveau/vulka
 +            .mode = VK_COPY_ACCELERATION_STRUCTURE_MODE_CLONE_KHR,
 +         });
 +      }
++   }
 +
++   for (uint32_t i = 0; i < count; i++) {
++      const struct vk_acceleration_structure_build_state *s = &states[i];
++      if (s->config.internal_type != VK_INTERNAL_BUILD_TYPE_UPDATE)
++         continue;
++
++      const VkAccelerationStructureBuildGeometryInfoKHR *info = s->build_info;
 +      uint32_t first = 0;
-+      for (uint32_t g = 0; g < info->geometryCount; g++) {
-+         const VkAccelerationStructureGeometryKHR *geometry =
-+            info->pGeometries ? &info->pGeometries[g] : info->ppGeometries[g];
-+         struct vk_bvh_geometry_data data =
-+            vk_fill_geometry_data(info->type, first, g, geometry, &s->build_range_infos[g]);
++      struct vk_bvh_geometry_data chunk[16];
++      for (uint32_t base = 0; base < info->geometryCount; base += ARRAY_SIZE(chunk)) {
++         const uint32_t n = MIN2(info->geometryCount - base, (uint32_t)ARRAY_SIZE(chunk));
++         for (uint32_t j = 0; j < n; j++) {
++            const uint32_t g = base + j;
++            const VkAccelerationStructureGeometryKHR *geometry =
++               info->pGeometries ? &info->pGeometries[g] : info->ppGeometries[g];
++            chunk[j] = vk_fill_geometry_data(info->type, first, g, geometry,
++                                             &s->build_range_infos[g]);
++            first += s->build_range_infos[g].primitiveCount;
++         }
 +         nvk_write_buffer_cp(commandBuffer,
-+                             info->scratchData.deviceAddress + g * sizeof(data),
-+                             &data, sizeof(data));
-+         first += s->build_range_infos[g].primitiveCount;
++                             info->scratchData.deviceAddress + base * sizeof(chunk[0]),
++                             chunk, n * sizeof(chunk[0]));
 +      }
 +   }
 +}
@@ -67644,7 +67685,7 @@ diff --git a/src/nouveau/vulkan/nvk_cmd_clear.c b/src/nouveau/vulkan/nvk_cmd_cle
        .depthStencil = *pDepthStencil,
     };
 diff --git a/src/nouveau/vulkan/nvk_queue.c b/src/nouveau/vulkan/nvk_queue.c
-index 0b543a6..f4a77ae 100644
+index 0b543a6..2245c5d 100644
 --- a/src/nouveau/vulkan/nvk_queue.c
 +++ b/src/nouveau/vulkan/nvk_queue.c
 @@ -8,6 +8,8 @@
@@ -67771,18 +67812,19 @@ index 0b543a6..f4a77ae 100644
  }
  
  static VkResult
-@@ -179,8 +216,8 @@ static void
+@@ -179,8 +216,9 @@ static void
  nvk_queue_slm_state_finish(struct nvk_device *dev,
                             struct nvk_queue_slm_state *qss)
  {
 -   if (qss->mem)
 -      nvkmd_mem_unref(qss->mem);
-+   nvk_slm_memory_unref(dev, qss->retiring);
++   for (uint32_t i = 0; i < qss->retiring_count; i++)
++      nvk_slm_memory_unref(dev, qss->retiring[i].memory);
 +   nvk_slm_memory_unref(dev, qss->memory);
  }
  
  static VkResult
-@@ -190,46 +227,85 @@ nvk_queue_slm_state_update(struct nvk_queue *queue,
+@@ -190,46 +228,90 @@ nvk_queue_slm_state_update(struct nvk_queue *queue,
     struct nvk_device *dev = nvk_queue_device(queue);
     const struct nvk_physical_device *pdev = nvk_device_physical(dev);
  
@@ -67790,16 +67832,20 @@ index 0b543a6..f4a77ae 100644
 +   if (!(queue->engines & (NVKMD_ENGINE_3D | NVKMD_ENGINE_COMPUTE)))
 +      return VK_SUCCESS;
 +
-+   if (unlikely(qss->retiring != NULL)) {
++   if (unlikely(qss->retiring_count > 0)) {
 +      struct nvk_mem_stream *stream = &queue->push_stream;
 +      VkResult result = vk_sync_get_value(&dev->vk, stream->sync,
 +                                          &stream->time_point_passed);
 +      if (result != VK_SUCCESS)
 +         return result;
-+      if (stream->time_point_passed >= qss->retire_at) {
-+         nvk_slm_memory_unref(dev, qss->retiring);
-+         qss->retiring = NULL;
++      uint32_t kept = 0;
++      for (uint32_t i = 0; i < qss->retiring_count; i++) {
++         if (stream->time_point_passed >= qss->retiring[i].at)
++            nvk_slm_memory_unref(dev, qss->retiring[i].memory);
++         else
++            qss->retiring[kept++] = qss->retiring[i];
 +      }
++      qss->retiring_count = kept;
 +   }
 +
 +   const bool beside = dev->compute_beside && !(queue->engines & NVKMD_ENGINE_3D);
@@ -67811,7 +67857,8 @@ index 0b543a6..f4a77ae 100644
 -   mem = nvk_slm_area_get_mem_ref(&dev->slm, &bytes_per_warp, &bytes_per_tpc);
 -   if (qss->mem == mem &&
 +   memory = nvk_slm_area_get_memory_ref(dev, pool,
-+                                        qss->retiring ? qss->memory : NULL,
++                                        qss->retiring_count == NVK_QUEUE_SLM_RETIRING ?
++                                           qss->memory : NULL,
 +                                        &bytes_per_warp, &bytes_per_tpc);
 +   if (qss->memory == memory &&
         qss->bytes_per_warp == bytes_per_warp &&
@@ -67889,7 +67936,7 @@ index 0b543a6..f4a77ae 100644
  
           if (pdev->info.cls_compute < VOLTA_COMPUTE_A) {
              P_MTHD(p, NVA0C0, SET_SHADER_LOCAL_MEMORY_THROTTLED_A);
-@@ -238,18 +314,26 @@ nvk_queue_slm_state_update(struct nvk_queue *queue,
+@@ -238,18 +320,29 @@ nvk_queue_slm_state_update(struct nvk_queue *queue,
              P_NVA0C0_SET_SHADER_LOCAL_MEMORY_THROTTLED_C(p, 0xff);
           }
        }
@@ -67912,9 +67959,12 @@ index 0b543a6..f4a77ae 100644
  
 -   return nvk_queue_push(queue, p);
 +   if (qss->memory != memory) {
-+      assert(qss->retiring == NULL && time_point != 0);
-+      qss->retiring = qss->memory;
-+      qss->retire_at = time_point;
++      assert(time_point != 0);
++      if (qss->memory != NULL) {
++         assert(qss->retiring_count < NVK_QUEUE_SLM_RETIRING);
++         qss->retiring[qss->retiring_count].memory = qss->memory;
++         qss->retiring[qss->retiring_count++].at = time_point;
++      }
 +      qss->memory = memory;
 +   } else {
 +      nvk_slm_memory_unref(dev, memory);
@@ -67925,7 +67975,7 @@ index 0b543a6..f4a77ae 100644
  }
  
  static VkResult
-@@ -289,23 +373,94 @@ nvk_queue_submit_bind(struct nvk_queue *queue,
+@@ -289,23 +382,94 @@ nvk_queue_submit_bind(struct nvk_queue *queue,
     return VK_SUCCESS;
  }
  
@@ -68022,7 +68072,7 @@ index 0b543a6..f4a77ae 100644
           .size_B = push->range,
           .incomplete = push->incomplete,
           .no_prefetch = push->no_prefetch,
-@@ -315,10 +470,107 @@ nvk_queue_exec_cmd_buffer(struct nvk_queue *queue,
+@@ -315,10 +479,107 @@ nvk_queue_exec_cmd_buffer(struct nvk_queue *queue,
     result = nvkmd_ctx_exec(queue->exec_ctx, &queue->vk.base,
                             exec_count, execs);
  
@@ -68130,7 +68180,7 @@ index 0b543a6..f4a77ae 100644
  static VkResult
  nvk_queue_submit_exec(struct nvk_queue *queue,
                        struct vk_queue_submit *submit)
-@@ -326,10 +578,29 @@ nvk_queue_submit_exec(struct nvk_queue *queue,
+@@ -326,10 +587,29 @@ nvk_queue_submit_exec(struct nvk_queue *queue,
     struct nvk_device *dev = nvk_queue_device(queue);
     VkResult result;
  
@@ -68160,7 +68210,7 @@ index 0b543a6..f4a77ae 100644
        assert(dev->event_heap.arena.mem_flags & NVKMD_MEM_COHERENT);
  
        result = nvk_queue_heap_state_bind_dev_heaps(queue);
-@@ -357,11 +628,21 @@ nvk_queue_submit_exec(struct nvk_queue *queue,
+@@ -357,11 +637,21 @@ nvk_queue_submit_exec(struct nvk_queue *queue,
        }
     }
  
@@ -68184,7 +68234,7 @@ index 0b543a6..f4a77ae 100644
     for (unsigned i = 0; i < submit->command_buffer_count; i++) {
        struct nvk_cmd_buffer *cmd =
           container_of(submit->command_buffers[i], struct nvk_cmd_buffer, vk);
-@@ -370,11 +651,17 @@ nvk_queue_submit_exec(struct nvk_queue *queue,
+@@ -370,11 +660,17 @@ nvk_queue_submit_exec(struct nvk_queue *queue,
           return result;
     }
  
@@ -68202,7 +68252,7 @@ index 0b543a6..f4a77ae 100644
     return VK_SUCCESS;
  }
  
-@@ -397,15 +684,19 @@ nvk_queue_submit(struct vk_queue *vk_queue,
+@@ -397,15 +693,19 @@ nvk_queue_submit(struct vk_queue *vk_queue,
           return vk_queue_set_lost(&queue->vk, "Bind operation failed");
     } else {
        result = nvk_queue_submit_exec(queue, submit);
@@ -68225,7 +68275,7 @@ index 0b543a6..f4a77ae 100644
  {
     struct nvk_device *dev = nvk_queue_device(queue);
  
-@@ -416,7 +707,7 @@ nvk_queue_push(struct nvk_queue *queue, const struct nv_push *push)
+@@ -416,7 +716,7 @@ nvk_queue_push(struct nvk_queue *queue, const struct nv_push *push)
        return VK_SUCCESS;
  
     return nvk_mem_stream_push(dev, &queue->push_stream, queue->exec_ctx,
@@ -68234,7 +68284,7 @@ index 0b543a6..f4a77ae 100644
  }
  
  static VkResult
-@@ -462,7 +753,31 @@ nvk_queue_init_context_state(struct nvk_queue *queue)
+@@ -462,7 +762,31 @@ nvk_queue_init_context_state(struct nvk_queue *queue)
           return result;
     }
  
@@ -68267,7 +68317,7 @@ index 0b543a6..f4a77ae 100644
  }
  
  static VkQueueGlobalPriority
-@@ -519,23 +834,65 @@ nvk_queue_create(struct nvk_device *dev,
+@@ -519,23 +843,65 @@ nvk_queue_create(struct nvk_device *dev,
     nvk_queue_heap_state_init(&queue->heap_state);
     nvk_queue_slm_state_init(&queue->slm_state);
  
@@ -68336,7 +68386,7 @@ index 0b543a6..f4a77ae 100644
     }
  
     if (queue_family->queue_flags & VK_QUEUE_SPARSE_BINDING_BIT) {
-@@ -554,6 +911,7 @@ nvk_queue_create(struct nvk_device *dev,
+@@ -554,6 +920,7 @@ nvk_queue_create(struct nvk_device *dev,
        goto fail_push_stream;
  
     queue->vk.driver_submit = nvk_queue_submit;
@@ -68344,7 +68394,7 @@ index 0b543a6..f4a77ae 100644
  
     return VK_SUCCESS;
  
-@@ -564,6 +922,8 @@ fail_bind_ctx:
+@@ -564,6 +931,8 @@ fail_bind_ctx:
     if (queue->bind_ctx != NULL)
        nvkmd_ctx_destroy(queue->bind_ctx);
  fail_draw_cb0:
@@ -68353,7 +68403,7 @@ index 0b543a6..f4a77ae 100644
     if (queue->draw_cb0 != NULL)
        nvkmd_mem_unref(queue->draw_cb0);
  fail_exec_ctx:
-@@ -584,6 +944,8 @@ nvk_queue_destroy(struct nvk_device *dev, struct nvk_queue *queue)
+@@ -584,6 +953,8 @@ nvk_queue_destroy(struct nvk_device *dev, struct nvk_queue *queue)
  {
     nvk_mem_stream_sync(dev, &queue->push_stream, queue->exec_ctx);
     nvk_mem_stream_finish(dev, &queue->push_stream);
@@ -68362,7 +68412,7 @@ index 0b543a6..f4a77ae 100644
     if (queue->draw_cb0 != NULL) {
        nvk_upload_queue_sync(dev, &dev->upload);
        nvkmd_mem_unref(queue->draw_cb0);
-@@ -595,5 +957,6 @@ nvk_queue_destroy(struct nvk_device *dev, struct nvk_queue *queue)
+@@ -595,5 +966,6 @@ nvk_queue_destroy(struct nvk_device *dev, struct nvk_queue *queue)
     if (queue->exec_ctx != NULL)
        nvkmd_ctx_destroy(queue->exec_ctx);
     vk_queue_finish(&queue->vk);

@@ -146,6 +146,7 @@ impl CommandList {
     }
 
     fn send_each(&mut self, vk: &backend::VkBackend, set: &Set) {
+        crate::d3d12x::pass_time::grouped(self.cmd, [set.program, 0, 0, 0], crate::d3d12x::pass_time::Group::Held, set.rows.len());
         self.bind_set(vk, set.shader, set.id, set.program);
         for row in &set.rows {
             let mut words = [0; 32];
@@ -162,6 +163,7 @@ impl CommandList {
         if table == 0 {
             return false;
         }
+        crate::d3d12x::pass_time::grouped(self.cmd, [program, 0, 0, 0], crate::d3d12x::pass_time::Group::Grid, rows.len());
         if rows.iter().any(|row| row.groups() != rows[0].groups()) {
             rows.sort_unstable_by_key(|row| {
                 let [x, y] = row.groups();
