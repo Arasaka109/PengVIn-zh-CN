@@ -43,8 +43,8 @@ index 6272436..1bbb8d6 100644
  	bool ram_in_l2;
 +	bool wants_ram_in_l2;
  	bool late_unmaps;
+ 	bool bound;
  	u64 zero_end;
- };
 diff --git a/include/uapi/drm/nouveau_drm.h b/include/uapi/drm/nouveau_drm.h
 index a53cbf8..4f69457 100644
 --- a/include/uapi/drm/nouveau_drm.h

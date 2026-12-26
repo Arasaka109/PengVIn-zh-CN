@@ -6,6 +6,7 @@ pub mod display;
 pub mod engine;
 pub mod gameplay_fov;
 pub mod gpu_caps;
+mod boot_screen;
 mod graphics;
 pub mod hook;
 pub mod icon;

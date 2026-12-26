@@ -21,7 +21,7 @@ void tracedRow(ivec2 p, float z, int y, ivec2 size, inout float traced, inout fl
         if (!inside(p + ivec2(x + (y >> 1 & 1), y), size)) continue;
         float weight = max(1.0 - float(x * x + y * y) / float((REACH + 1) * (REACH + 1)), 0.0);
         all += weight;
-        if (ray[i] != NONE && abs(there[i] - z) <= 0.02 * z) traced += weight;
+        if (ray[i] != NONE && (ray[i] & UNTRACED) == 0u && abs(there[i] - z) <= 0.02 * z) traced += weight;
     }
 }
 

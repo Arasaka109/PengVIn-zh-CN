@@ -19,6 +19,7 @@ use crate::d3d12x::backend::{
     VK_SHADER_STAGE_MESH_BIT_EXT, VK_SHADER_STAGE_TASK_BIT_EXT, VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT,
     VK_SHADER_STAGE_VERTEX_BIT,
 };
+use super::facts::{self, Fact};
 use super::draw_state::{Blend, DrawState, Face};
 use crate::d3d12x::compiler::StageSize;
 use crate::d3d12x::objects::{self, Bound, Made, StageInput, StageObject};
@@ -95,6 +96,7 @@ pub(super) fn compiler_profile(hash: &mut blake3::Hasher, target: &pengvin_shade
     hash.update(&super::c2::shader_key());
     hash.update(&super::pro_shadows::shader_key());
     hash.update(&super::sun_rays::shader_key());
+    hash.update(&pengvin_shader::hit_sun::shader_key());
     hash.update(&[u8::from(crate::external::raw::offered())]);
     if let Some(card) = pengvin_core::gpu::nvidia::plan() {
         hash.update(b"topology");
@@ -332,7 +334,7 @@ const DEPTH_BEFORE_SHADER: u32 = 1 << 12;
 
 enum CodeData {
     Raw(Box<[u8]>),
-    Deflated(Box<[u8]>),
+    Packed(Box<[u8]>),
 }
 
 struct CodeBytes {
@@ -435,15 +437,9 @@ impl CodeBlob {
     pub(crate) fn bytes(&self) -> Cow<'_, [u8]> {
         match &self.0.data {
             CodeData::Raw(bytes) => Cow::Borrowed(bytes),
-            CodeData::Deflated(packed) => {
-                let mut out = vec![0u8; self.0.raw_len];
-                let (inflated, rc) = zlib_rs::decompress_slice(
-                    &mut out,
-                    packed,
-                    zlib_rs::InflateConfig { window_bits: -15 },
-                );
-                debug_assert_eq!(rc, zlib_rs::ReturnCode::Ok);
-                debug_assert_eq!(inflated.len(), self.0.raw_len);
+            CodeData::Packed(packed) => {
+                let out = zstd::bulk::decompress(packed, self.0.raw_len).unwrap_or_default();
+                debug_assert_eq!(out.len(), self.0.raw_len);
                 Cow::Owned(out)
             }
         }
@@ -454,31 +450,20 @@ fn compress_code(code: Vec<u8>) -> CodeData {
     if code.len() <= 128 {
         return CodeData::Raw(code.into_boxed_slice());
     }
+    const LEVEL: i32 = -3;
     thread_local! {
-        static SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+        static PACKER: RefCell<Option<zstd::bulk::Compressor<'static>>> = const { RefCell::new(None) };
     }
-    const SCRATCH_CAP: usize = 256 << 10;
-    let bound = zlib_rs::compress_bound(code.len());
-    let config = zlib_rs::DeflateConfig {
-        window_bits: -15,
-        ..zlib_rs::DeflateConfig::new(1)
-    };
-    let packed = SCRATCH.with(|cell| {
-        let mut buf = cell.borrow_mut();
-        if buf.len() < bound {
-            buf.resize(bound, 0);
+    let packed = PACKER.with(|cell| {
+        let mut packer = cell.borrow_mut();
+        if packer.is_none() {
+            *packer = zstd::bulk::Compressor::new(LEVEL).ok();
         }
-        let (out, rc) = zlib_rs::compress_slice(&mut buf[..bound], &code, config);
-        let kept = (rc == zlib_rs::ReturnCode::Ok && out.len() + 16 < code.len())
-            .then(|| out.to_vec().into_boxed_slice());
-        if buf.capacity() > SCRATCH_CAP {
-            *buf = Vec::new();
-        }
-        kept
+        packer.as_mut()?.compress(&code).ok()
     });
     match packed {
-        Some(bytes) => CodeData::Deflated(bytes),
-        None => CodeData::Raw(code.into_boxed_slice()),
+        Some(packed) if packed.len() + 16 < code.len() => CodeData::Packed(packed.into_boxed_slice()),
+        _ => CodeData::Raw(code.into_boxed_slice()),
     }
 }
 
@@ -3114,7 +3099,7 @@ fn build_compute_pso(mut cs: NativeProgram, compact: bool) -> PipelineState {
         wave32,
         ..PipelineState::new(&PIPELINE_FUNCTIONS, PipelineKind::Compute(ComputeTemplate::new(program)))
     };
-    if regeneration == Some(crate::external::rr::Role::Shadows) && crate::external::rr::installed() {
+    if regeneration == Some(crate::external::rr::Role::Shadows) && crate::external::rr::attached() {
         let _ = state.trace_bound();
     }
     state
@@ -4241,10 +4226,22 @@ fn mesh_batch_supported(stages: &Stages, shared: bool) -> bool {
             pengvin_shader::lane::joins_draws(code, &opts)
         },
         |code, ms, pixel| {
-            pengvin_shader::spirv::mesh_grid_supported(code, &backend::shader_options(code, HwStage::Ms, ms))
-                && pixel.is_none_or(|(frag, ps)| {
-                    pengvin_shader::spirv::mesh_grid_pixel_supported(frag, &backend::shader_options(frag, HwStage::Ps, ps))
-                })
+            let known = |fact, code: &[u8], opts: &pengvin_shader::ShaderOptions, find: fn(&[u8], &pengvin_shader::ShaderOptions) -> bool| {
+                facts::known(fact, code, |about| _ = about.all(opts), || Some(find(code, opts).into())) == Some(1)
+            };
+            known(
+                Fact::GridOfMeshes,
+                code,
+                &backend::shader_options(code, HwStage::Ms, ms),
+                pengvin_shader::spirv::mesh_grid_supported,
+            ) && pixel.is_none_or(|(frag, ps)| {
+                known(
+                    Fact::GridOfPixels,
+                    frag,
+                    &backend::shader_options(frag, HwStage::Ps, ps),
+                    pengvin_shader::spirv::mesh_grid_pixel_supported,
+                )
+            })
         },
     )
 }
@@ -4321,6 +4318,9 @@ fn build_graphics_pso(
         target.nvidia_shapes && target.quad_mask_word
     };
     for (stage, code, opts) in &mut programs {
+        if *stage == HwStage::Ps {
+            super::binoculars::apply(code);
+        }
         if parameterize && *stage == HwStage::Ps {
             opts.pixel_offsets = pengvin_shader::spirv::PixelOffsets::for_program(code);
             draw_offsets[0] = opts.pixel_offsets.map_or(0, |offsets| offsets.word);
@@ -5250,9 +5250,26 @@ fn build_native_graphics_from_slices(
             target: backend::shader_target(),
             ..pengvin_shader::ShaderOptions::default()
         };
-        let splits = pengvin_shader::spirv::checked_pixel_splits(&ps_code, &cntl, ps_in_control, &split_opts)
-            .inspect_err(|why| tracing::warn!(%why, "0x1c8 pixel shader refused"))
-            .ok()?;
+        let mut checked = None;
+        let never_splits = facts::known(
+            Fact::NeverSplits,
+            &ps_code,
+            |about| {
+                about.word(ps_in_control).word(ps_input_addr).word(ps_wave64.into());
+                cntl.iter().for_each(|&cntl| _ = about.word(cntl));
+            },
+            || {
+                let splits = pengvin_shader::spirv::checked_pixel_splits(&ps_code, &cntl, ps_in_control, &split_opts);
+                matches!(checked.insert(splits), Ok(None)).then_some(1)
+            },
+        );
+        let splits = match checked {
+            Some(splits) if never_splits.is_none() => splits
+                .inspect_err(|why| tracing::warn!(%why, "0x1c8 pixel shader refused"))
+                .ok()?
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        };
         if pengvin_shader::spirv::pixel_link_wanted(&cntl, ps_in_control, &splits) {
             read_by_pixel = Some((cntl.clone(), ps_in_control, splits.clone()));
         }
@@ -5279,13 +5296,14 @@ fn build_native_graphics_from_slices(
         ));
     }
     if let Some((ms_code_s, ms_meta_s)) = ms_piece {
-        let p = match native::primitive_stage(
-            header,
-            native::GraphicsPieces {
-                code: ms_code_s,
-                meta: ms_meta_s,
-            },
-        ) {
+        let pieces = native::GraphicsPieces { code: ms_code_s, meta: ms_meta_s };
+        let p = match native::primitive_stage_showing(header, pieces, |code| {
+            let shown = |code| native::waves_shown(code).map(|[w32, w64]| u8::from(w32) | u8::from(w64) << 1);
+            match facts::known(Fact::WavesShown, code, |_| (), || shown(code).ok()) {
+                Some(waves) => Ok([waves & 1 != 0, waves & 2 != 0]),
+                None => native::waves_shown(code),
+            }
+        }) {
             Ok(p) => p,
             Err(why) => {
                 tracing::warn!(%why, "0x1c8 primitive shader refused");

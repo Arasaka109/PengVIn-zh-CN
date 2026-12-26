@@ -172,7 +172,7 @@ const STATIC: [(u32, &str); 23] = [
     (H_NEW_DESC, "Makes a new, empty playthrough."),
     (H_RENAME, "Rename Playthrough"),
     (H_RENAME_DESC, "Renames this playthrough."),
-    (H_EMPTY, "No Saves Yet"),
+    (H_EMPTY, "No saves yet"),
     (H_EMPTY_DESC, "Use Start Playthrough to begin its story here."),
     (H_LOAD_TITLE, "LOAD SAVE"),
     (H_LOAD_BODY, "Load this save? Progress since your last save is lost."),

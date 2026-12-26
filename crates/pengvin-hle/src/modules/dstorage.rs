@@ -40,6 +40,7 @@ const INVALID_DATA: HRESULT = 0x8007_000D_u32 as i32;
 /// `E_FAIL`: a worker panicked while reading, decoding or landing a request.
 const E_FAIL: HRESULT = 0x8000_4005_u32 as i32;
 
+mod ahead;
 mod archives;
 mod blocks;
 mod disk;
@@ -47,6 +48,8 @@ mod landings;
 mod store;
 mod title_reads;
 
+pub(crate) use ahead::save_chosen;
+pub use ahead::start as read_ahead;
 pub use archives::ARCHIVES;
 pub use landings::explain_refused;
 pub use store::open as open_decoded_store;
@@ -166,6 +169,7 @@ extern "win64" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out:
             claims,
             fault_told: AtomicBool::new(false),
             shown,
+            seated: ahead::Seated::default(),
         },
     );
     OPENED_FILES
@@ -313,6 +317,7 @@ struct File {
     fault_told: AtomicBool,
     /// True when this file came from a mod's `file_overlay` layer rather than the title's own disk.
     shown: bool,
+    seated: ahead::Seated,
 }
 
 impl File {
@@ -546,12 +551,16 @@ impl Patience {
     }
 }
 
+fn loading() -> bool {
+    pengvin_game::mips::travelling() || pengvin_game::loading::hurries()
+}
+
 fn drawing() -> bool {
-    pengvin_gpu::pacing::drawing() && !pengvin_game::mips::travelling()
+    pengvin_gpu::pacing::drawing() && !loading()
 }
 
 fn simulating() -> Option<u64> {
-    pengvin_gpu::pacing::simulation_frame().filter(|_| !pengvin_game::mips::travelling())
+    pengvin_gpu::pacing::simulation_frame().filter(|_| !loading())
 }
 
 static HELD: AtomicBool = AtomicBool::new(false);
@@ -733,8 +742,7 @@ fn scheduler() -> Option<&'static Scheduler> {
         })
         .as_ref()?;
     STARTED.call_once(|| {
-        let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
-        let workers = logical.min(WORKERS);
+        let workers = pengvin_linux::cpu::threads().min(WORKERS);
         let started = (0..workers)
             .filter(|&i| {
                 pengvin_linux::thread::spawn(
@@ -809,9 +817,7 @@ fn trim_after(available: usize) -> Duration {
 
 fn work(scheduler: &'static Scheduler, index: usize) {
     pengvin_gpu::topology::pin_background_worker();
-    if index > 0 {
-        pengvin_linux::thread::lower_current(WORKER_NICE);
-    }
+    let mut is_behind = index == 0;
     let mut idle = None;
     let mut lanes = scheduler.lock();
     loop {
@@ -844,6 +850,10 @@ fn work(scheduler: &'static Scheduler, index: usize) {
         };
         drop(lanes);
         idle = None;
+        if !is_behind && !loading() {
+            pengvin_linux::thread::lower_current(WORKER_NICE);
+            is_behind = true;
+        }
         let asked = pengvin_probe::now();
         let reading = pengvin_probe::span!("streaming: a request");
         if let Some(ahead) = job.ahead.take() {
@@ -2209,6 +2219,7 @@ fn read_from(request: &Request, out: &mut [u8], short: bool, attempt: &Attempt<'
         return Ok(out.len());
     }
     let files = &file.files;
+    let noted = ahead::Reading::starts(&file.seated, &files.first, request.offset);
     let _reading = pengvin_probe::tally!("streaming: a file is read");
     let mut done = 0;
     loop {
@@ -2232,7 +2243,11 @@ fn read_from(request: &Request, out: &mut [u8], short: bool, attempt: &Attempt<'
             }
         }
     }
-    if done >= PAGE && !blocks::room_for_file_cache() {
+    let is_held = noted.as_ref().is_some_and(ahead::Reading::is_held);
+    if let Some(noted) = noted {
+        noted.ends(done);
+    }
+    if done >= PAGE && !is_held && !blocks::room_for_file_cache() {
         files.drop_cached(request.offset, done);
     }
     for ov in &overrides {

@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::ffi::{CStr, c_char, c_void};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -155,10 +155,6 @@ pub(crate) fn trace_only(code: &mut [u8]) -> Option<()> {
     Some(())
 }
 
-pub(crate) fn installed() -> bool {
-    PROVIDER.get().is_some()
-}
-
 pub(crate) fn wants(role: Role) -> bool {
     match role {
         Role::Waves => return super::water::enabled(),
@@ -167,7 +163,7 @@ pub(crate) fn wants(role: Role) -> bool {
         Role::FogRays(step) => return step == Step::LastLamps && super::every::runs(),
         _ => {}
     }
-    active(role.part()) && (installed() || role == Role::Reflections && guides::native_enabled())
+    active(role.part()) && (attached() && on() || role == Role::Reflections && guides::native_enabled())
 }
 
 pub(super) fn active(part: Part) -> bool {
@@ -176,14 +172,84 @@ pub(super) fn active(part: Part) -> bool {
 
 const RAYS: u32 = 3;
 const PANES: u32 = 6;
-/// Full size rays filtered at half size.
+/// Full size rays filtered at less than full size.
 const PICKED: u32 = 7;
 
-static FULL_SIZE: AtomicBool = AtomicBool::new(false);
+/// In hundredths.
+static SCALE: AtomicU32 = AtomicU32::new(50);
 
-/// Whether full size rays are filtered at full size too.
-pub fn filter_full_size(on: bool) {
-    FULL_SIZE.store(on, Ordering::Relaxed);
+/// The share of each side of the picture that full size rays are filtered at.
+pub fn filter_scale(scale: f32) {
+    SCALE.store(hundredths(scale), Ordering::Relaxed);
+}
+
+pub fn filters_at(scale: f32) -> bool {
+    SCALE.load(Ordering::Relaxed) == hundredths(scale)
+}
+
+fn hundredths(scale: f32) -> u32 {
+    (scale * 100.0).round() as u32
+}
+
+/// Whether the filter runs. The title's own do while it is off.
+static ON: AtomicBool = AtomicBool::new(false);
+
+pub fn on() -> bool {
+    ON.load(Ordering::Relaxed)
+}
+
+pub fn switch(on: bool) {
+    if ON.swap(on, Ordering::Relaxed) == on {
+        return;
+    }
+    crate::d3d12x::discard_zero::regenerated(on);
+    // What it keeps of the picture is out of date by the time it runs again, and takes much of the card's memory.
+    let released = provider().map(|mut state| state.effects.each_mut().map(Effect::release));
+    drop(released);
+    *halved() = None;
+    *enlarged() = None;
+    tracing::info!(on, "AMD Ray Regeneration switched");
+}
+
+/// Whether the filter is there to run.
+pub fn attached() -> bool {
+    PROVIDER.get().is_some()
+}
+
+/// How much windows look like real glass.
+#[derive(Clone, Copy, Debug)]
+pub struct Glass {
+    pub on: bool,
+    pub strength: f32,
+    /// From how many meters on what they show gets all of it.
+    pub meters: f32,
+}
+
+static GLASS: Mutex<Glass> = Mutex::new(Glass { on: false, strength: 0.0, meters: 0.0 });
+
+pub fn glass() -> Glass {
+    *GLASS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub fn edit_glass(change: impl FnOnce(&mut Glass)) {
+    change(&mut GLASS.lock().unwrap_or_else(|e| e.into_inner()));
+}
+
+/// How much car paint looks like real clear coat.
+#[derive(Clone, Copy, Debug)]
+pub struct Paint {
+    pub on: bool,
+    pub strength: f32,
+}
+
+static PAINT: Mutex<Paint> = Mutex::new(Paint { on: false, strength: 0.0 });
+
+pub fn paint() -> Paint {
+    *PAINT.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub fn edit_paint(change: impl FnOnce(&mut Paint)) {
+    change(&mut PAINT.lock().unwrap_or_else(|e| e.into_inner()));
 }
 
 pub(super) type Refusal = Cow<'static, str>;
@@ -205,6 +271,7 @@ type Create = unsafe extern "C" fn(
     u32,
     u32,
     u32,
+    f32,
     u32,
     usize,
     &mut usize,
@@ -247,7 +314,6 @@ impl Bridge {
 
     pub fn install(self, api: Api) -> Result<(), String> {
         let _ = crate::hud::RAY_REGENERATION.set(shown);
-        crate::d3d12x::discard_zero::regenerated();
         PROVIDER
             .set(Mutex::new(Provider {
                 bridge: self,
@@ -264,6 +330,8 @@ struct Context {
     destroy: Destroy,
     signal: u32,
     size: [u32; 2],
+    /// Of the filter's picture, in hundredths. Only `PICKED` has one of its own.
+    scale: u32,
 }
 
 impl Drop for Context {
@@ -381,6 +449,9 @@ pub fn unavailable() {
 }
 
 fn shown() -> Option<(&'static str, &'static str)> {
+    if PROVIDER.get().is_some() && !on() {
+        return None;
+    }
     if PROVIDER.get().is_none() {
         return UNAVAILABLE.load(Ordering::Relaxed).then_some(("Unavailable", ""));
     }
@@ -454,6 +525,12 @@ pub(super) struct Frame {
     glare: VkImageView,
     weight: u64,
     enlarged: [VkImageView; 2],
+    /// The strength of the look of real glass, 0 for none, and its distance in meters.
+    glass: [f32; 2],
+    /// Where the camera is, or NaN.
+    place: [f32; 3],
+    /// How strong the look of real clear coat is, 0 for none.
+    painted: f32,
 }
 
 impl Frame {
@@ -476,7 +553,7 @@ impl Frame {
 }
 
 const _: () = {
-    assert!(size_of::<Frame>() == 320);
+    assert!(size_of::<Frame>() == 344);
     assert!(std::mem::offset_of!(Frame, output) == 64);
     assert!(std::mem::offset_of!(Frame, view) == 72);
     assert!(std::mem::offset_of!(Frame, projection) == 136);
@@ -488,6 +565,7 @@ const _: () = {
     assert!(std::mem::offset_of!(Frame, exposure) == 280);
     assert!(std::mem::offset_of!(Frame, glare) == 288);
     assert!(std::mem::offset_of!(Frame, enlarged) == 304);
+    assert!(std::mem::offset_of!(Frame, glass) == 320);
 };
 
 /// How far apart the frame counts of two consecutive passes may be. The count moves when the title starts a frame
@@ -582,6 +660,12 @@ impl Before {
             None
         }
     }
+}
+
+/// Where the camera of a pass is, from its view. The script's camera may already be that of the next frame.
+fn place(view: u64) -> Option<[f32; 3]> {
+    let [x, y, z, one] = words::<4>(view + 0xc0)?.map(f32::from_bits);
+    (one == 1.0).then_some([-x, -y, -z])
 }
 
 fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
@@ -831,7 +915,7 @@ impl Inputs {
         }
         let camera = Camera {
             number,
-            position: crate::frame::camera().filter(|p| p.iter().all(|v| v.is_finite())),
+            position: place(viewport).filter(|_| role != Role::Shadows).or_else(crate::frame::camera).filter(|p| p.iter().all(|v| v.is_finite())),
             axes: [up, right, forward],
             scale: [cb[0], cb[1]],
             near: cb[13],
@@ -840,7 +924,7 @@ impl Inputs {
         };
         Ok(Self {
             signal: match role {
-                Role::Raw(Layer::Opaque) if !FULL_SIZE.load(Ordering::Relaxed) => PICKED,
+                Role::Raw(Layer::Opaque) if SCALE.load(Ordering::Relaxed) < 100 => PICKED,
                 Role::Raw(layer) => RAYS + layer as u32,
                 Role::Panes => PANES,
                 role => role.part() as u32,
@@ -902,6 +986,8 @@ impl Inputs {
             [dot(right, axis), dot(up, axis), dot(forward, axis), dot(before.moved, axis)].map(|v| v / scale)
         };
         let [above, aside, ahead] = before.axes;
+        let glass = glass();
+        let paint = paint();
         let frame = Frame {
             inputs: self
                 .images
@@ -919,6 +1005,9 @@ impl Inputs {
             glare: self.glare.as_ref().map_or(self.images[0].default_view, |(image, _)| image.default_view),
             weight: self.glare.as_ref().map_or(0, |&(_, weight)| weight),
             enlarged: self.enlarged.as_ref().map_or_else(Default::default, |&(views, _)| views),
+            glass: [if glass.on { glass.strength } else { 0.0 }, glass.meters],
+            place: now.position.unwrap_or([f32::NAN; 3]),
+            painted: if paint.on { paint.strength } else { 0.0 },
         };
         Some((frame, lost))
     }
@@ -986,6 +1075,15 @@ impl Effect {
         }
     }
 
+    /// Forgets what it knows of the picture. The context goes once no work of the card needs it.
+    fn release(&mut self) -> (Option<Arc<Context>>, Option<Inputs>) {
+        self.previous = None;
+        self.unresolved = 0;
+        self.refused = 0;
+        self.reported = None;
+        (self.current.take(), self.unfinished.take())
+    }
+
     fn fail(&mut self, why: &Refusal) {
         self.api = Err(why.clone());
         self.current = None;
@@ -1026,7 +1124,8 @@ impl Effect {
             return Err("it needs FP8 cooperative matrices or mixed dot products, linear derivatives, full subgroups of a chosen size and push descriptors".into());
         }
         let Inputs { size, signal, .. } = input;
-        if self.current.as_ref().is_none_or(|c| c.size != size || c.signal != signal) {
+        let scale = if signal == PICKED { SCALE.load(Ordering::Relaxed) } else { 100 };
+        if self.current.as_ref().is_none_or(|c| c.size != size || c.signal != signal || c.scale != scale) {
             let mut handle = 0;
             tracing::info!(?size, part, matrices, "AMD Ray Regeneration: creating context");
             let created = check(unsafe {
@@ -1037,6 +1136,7 @@ impl Effect {
                     size[0],
                     size[1],
                     signal,
+                    scale as f32 / 100.0,
                     u32::from(matrices),
                     sibling.map_or(0, |context| context.handle),
                     &mut handle,
@@ -1046,7 +1146,7 @@ impl Effect {
                 self.fail(&why);
                 return Err(why);
             }
-            self.current = Some(Arc::new(Context { handle, destroy: bridge.destroy, signal, size }));
+            self.current = Some(Arc::new(Context { handle, destroy: bridge.destroy, signal, size, scale }));
             self.previous = None;
         }
         let (frame, lost) = input.frame(self.previous.as_ref()).ok_or("its camera cannot be inverted")?;
@@ -1090,7 +1190,7 @@ fn capture_hit(cmd: VkCommandBuffer, global: u32, pass: u32) -> Option<()> {
 }
 
 pub(super) fn rebuilds() -> bool {
-    provider().is_some_and(|state| state.effects[Part::Reflections as usize].api.is_ok())
+    on() && provider().is_some_and(|state| state.effects[Part::Reflections as usize].api.is_ok())
 }
 
 pub(super) fn rebuild(cmd: VkCommandBuffer, global: u32, pass: u32, layer: Layer, traced: impl FnOnce() -> Result<Traced, String>) -> bool {
@@ -1098,7 +1198,7 @@ pub(super) fn rebuild(cmd: VkCommandBuffer, global: u32, pass: u32, layer: Layer
 }
 
 pub(crate) fn traced(part: Part) {
-    if let Some(mut state) = provider() {
+    if on() && let Some(mut state) = provider() {
         state.effects[part as usize].trace();
     }
 }
@@ -1174,7 +1274,7 @@ pub(crate) fn record(cmd: VkCommandBuffer, global: u32, pass: u32, role: Role, r
 }
 
 fn filter(cmd: VkCommandBuffer, role: Role, retrace: Result<Option<impl FnOnce()>, &'static str>, read: impl FnOnce() -> Result<Inputs, Refusal>) -> bool {
-    let Some(mut state) = provider() else {
+    let Some(mut state) = provider().filter(|_| on()) else {
         return false;
     };
     let Provider { bridge, effects, .. } = &mut *state;

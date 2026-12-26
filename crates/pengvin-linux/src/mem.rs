@@ -335,6 +335,22 @@ pub fn next_mapping(at: usize) -> Option<KernelMapping> {
 }
 
 fn protections(pages: &Range<usize>) -> io::Result<Vec<(Range<usize>, i32)>> {
+    queried_protections(pages).or_else(|_| listed_protections(pages))
+}
+
+fn queried_protections(pages: &Range<usize>) -> io::Result<Vec<(Range<usize>, i32)>> {
+    let mut out = Vec::new();
+    let mut at = pages.start;
+    while at < pages.end {
+        let own = queried_from(at)?.filter(|own| own.range.contains(&at)).ok_or(io::ErrorKind::NotFound)?;
+        let end = own.range.end.min(pages.end);
+        out.push((at..end, own.prot));
+        at = end;
+    }
+    Ok(out)
+}
+
+fn listed_protections(pages: &Range<usize>) -> io::Result<Vec<(Range<usize>, i32)>> {
     let maps = std::fs::read_to_string("/proc/self/maps")?;
     let mut out = Vec::new();
     let mut at = pages.start;

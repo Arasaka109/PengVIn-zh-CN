@@ -18,7 +18,7 @@ pub enum Affinity {
 
 pengvin_core::choices!(Affinity {
     Affinity::Split => "Split",
-    Affinity::All => "All cores",
+    Affinity::All => "All Cores",
 });
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

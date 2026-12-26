@@ -403,6 +403,8 @@ pub(crate) enum Verdict {
 pub(crate) struct Stop {
     pub name: String,
     pub at: [f32; 3],
+    #[serde(default)]
+    pub wait_s: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

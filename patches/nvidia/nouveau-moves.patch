@@ -1234,9 +1234,9 @@ index 6272436..b2ead14 100644
  struct nouveau_uvmm {
  	struct drm_gpuvm base;
  	struct nouveau_vmm vmm;
-@@ -20,6 +22,9 @@ struct nouveau_uvmm {
- 	bool ram_in_l2;
+@@ -21,6 +23,9 @@ struct nouveau_uvmm {
  	bool late_unmaps;
+ 	bool bound;
  	u64 zero_end;
 +
 +	struct nouveau_sched *place_sched;

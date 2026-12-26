@@ -6,10 +6,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
 use pengvin_core::config::en;
-use pengvin_gpu::vk::cuda::Architecture;
+use pengvin_gpu::vk::cuda::{Architecture, chip_of_device};
 
 use super::driver::{Gpu, NVIDIA};
-use crate::setup::nouveau::{Module as Built, TRUSTED};
+use crate::setup::nouveau::{Module as Built, TRUSTED, running};
 use crate::setup::tool;
 
 /// The kernel side of an NVIDIA card, as NVK sees it.
@@ -164,7 +164,7 @@ enum Refusal {
     NoCard,
     Already(Driver),
     NoDesktopNvk,
-    NoFirmware,
+    NoFirmware(MissingFirmware),
     Missing(Vec<&'static str>),
     OtherKernel { file: String, kernel: String },
     Unsigned,
@@ -180,9 +180,14 @@ impl std::fmt::Display for Refusal {
             Self::NoDesktopNvk => f.write_str(en(
                 "The desktop needs your distribution’s NVK driver first: install vulkan-nouveau, or mesa-vulkan-drivers.",
             )),
-            Self::NoFirmware => f.write_str(en(
-                "The card needs your distribution’s NVIDIA firmware first: install linux-firmware-nvidia, or nvidia-gpu-firmware.",
-            )),
+            Self::NoFirmware(MissingFirmware { folder, empty: true, .. }) => write!(
+                f,
+                "The card’s firmware folder {folder} is empty: remove it, then reinstall linux-firmware-nvidia, or nvidia-gpu-firmware."
+            ),
+            Self::NoFirmware(MissingFirmware { folder, .. }) => write!(
+                f,
+                "The card’s firmware is missing from {folder}: install linux-firmware-nvidia, or nvidia-gpu-firmware."
+            ),
             Self::Unsigned => f.write_str(en(
                 "Secure Boot needs a key enrolled on this PC to sign PengVIn’s module. Without one, turn it off in the BIOS.",
             )),
@@ -202,7 +207,7 @@ impl std::fmt::Display for Refusal {
 /// What a switch needs from the machine, read before anyone is logged out.
 struct Machine {
     desktop_nvk: bool,
-    firmware: bool,
+    firmware: Vec<MissingFirmware>,
     /// Kernel modules of the running kernel that are not installed.
     missing: Vec<&'static str>,
     /// The kernel the `--module` file was built for, and the running one.
@@ -318,10 +323,9 @@ fn refusal(cards: &[Driver], to: Driver, machine: &Machine) -> Option<Refusal> {
     } else if to != Driver::Nvidia && !machine.desktop_nvk {
         // On recent cards Mesa's OpenGL for Nouveau runs on NVK, so without it the desktop starts with a dark screen.
         Some(Refusal::NoDesktopNvk)
-    } else if to != Driver::Nvidia && !machine.firmware {
-        Some(Refusal::NoFirmware)
     } else {
-        None
+        let missing = machine.firmware.iter().find(|missing| missing.needed() && to != Driver::Nvidia)?;
+        Some(Refusal::NoFirmware(missing.clone()))
     }
 }
 
@@ -340,26 +344,71 @@ fn desktop_nvk(host: &Path) -> bool {
     })
 }
 
-/// Whether the system has the GSP firmware Nouveau cannot start an RTX 40 or 50 card without. Older cards start without
-/// it. A chip may be a link to another one's folder, so the files of any chip of the family will do.
-fn has_firmware(host: &Path, kernel: &str, card: Architecture) -> bool {
-    let booter = ["gsp", "bootloader", "booter_load", "booter_unload"];
-    let (chips, files, versions) = match card {
-        Architecture::Turing | Architecture::Ampere => return true,
-        Architecture::Ada => (["ad102", "ad103", "ad104", "ad106", "ad107"], &booter[..], &["570.144", "535.113.01"][..]),
-        Architecture::Blackwell => (["gb202", "gb203", "gb205", "gb206", "gb207"], &["gsp", "bootloader", "fmc"][..], &["570.144"][..]),
-    };
-    // The kernel looks in these folders in this order, for the file itself or compressed.
-    let folders = [format!("updates/{kernel}"), "updates".to_owned(), kernel.to_owned(), String::new()];
-    let found = |file: &str| {
-        folders.iter().any(|folder| {
-            let folder = host.join("lib/firmware").join(folder);
-            ["", ".zst", ".xz"].iter().any(|packed| folder.join(format!("{file}{packed}")).exists())
+/// The GSP firmware of a card, which the system lacks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MissingFirmware {
+    /// Where the firmware should be.
+    folder: String,
+    /// The folder is there with nothing in it. Some packages leave one where the link to another chip's folder should be.
+    empty: bool,
+    card: Architecture,
+}
+
+impl MissingFirmware {
+    /// Nouveau cannot start an RTX 40 or 50 card without the firmware. An older card starts, but its clocks stay low.
+    fn needed(&self) -> bool {
+        matches!(self.card, Architecture::Ada | Architecture::Blackwell)
+    }
+
+    fn of(host: &Path, kernel: &str, device: u32) -> Option<Self> {
+        let booter = &["gsp", "bootloader", "booter_load", "booter_unload"][..];
+        let both = &["570.144", "535.113.01"][..];
+        let card = Architecture::of_device(device)?;
+        let (family, files, versions) = match card {
+            Architecture::Turing => (["tu102", "tu104", "tu106", "tu116", "tu117"], booter, both),
+            Architecture::Ampere => (["ga102", "ga103", "ga104", "ga106", "ga107"], booter, both),
+            Architecture::Ada => (["ad102", "ad103", "ad104", "ad106", "ad107"], booter, both),
+            Architecture::Blackwell => {
+                (["gb202", "gb203", "gb205", "gb206", "gb207"], &["gsp", "bootloader", "fmc"][..], &["570.144"][..])
+            }
+        };
+        // The kernel looks in these folders in this order, for the file itself or compressed.
+        let folders = [format!("updates/{kernel}"), "updates".to_owned(), kernel.to_owned(), String::new()];
+        let found = |file: &str| {
+            folders.iter().any(|folder| {
+                let folder = host.join("lib/firmware").join(folder);
+                ["", ".zst", ".xz"].iter().any(|packed| folder.join(format!("{file}{packed}")).exists())
+            })
+        };
+        let has = |chip: &str| {
+            versions.iter().any(|version| files.iter().all(|file| found(&format!("nvidia/{chip}/gsp/{file}-{version}.bin"))))
+        };
+        // Nouveau only opens the folder of the card's own chip. For a chip not known here, any of the family will do.
+        let chip = chip_of_device(device);
+        if chip.map_or_else(|| family.iter().any(|chip| has(chip)), has) {
+            return None;
+        }
+        let folder = chip.map_or_else(|| "lib/firmware/nvidia".to_owned(), |chip| format!("lib/firmware/nvidia/{chip}"));
+        Some(Self {
+            empty: chip.is_some() && std::fs::read_dir(host.join(&folder)).is_ok_and(|mut files| files.next().is_none()),
+            folder: format!("/{folder}"),
+            card,
         })
-    };
-    chips.iter().any(|chip| {
-        versions.iter().any(|version| files.iter().all(|file| found(&format!("nvidia/{chip}/gsp/{file}-{version}.bin"))))
-    })
+    }
+
+    fn all(cards: &[(&Gpu, Driver)], kernel: &str) -> Vec<Self> {
+        // A system with a firmware folder of its own keeps its files where only its kernel has to find them.
+        if std::fs::read_to_string("/sys/module/firmware_class/parameters/path").is_ok_and(|path| !path.trim().is_empty()) {
+            return Vec::new();
+        }
+        cards.iter().filter_map(|(gpu, _)| Self::of(&tool::host(), kernel, gpu.device_id()?)).collect()
+    }
+}
+
+/// The firmware folder that a card misses and runs much slower on Nouveau without.
+pub fn slower_without(gpus: &[Gpu]) -> Option<String> {
+    let missing = MissingFirmware::all(&movable(gpus), &running());
+    missing.into_iter().find(|missing| !missing.needed()).map(|missing| missing.folder)
 }
 
 /// The kernel a module was built for, from its vermagic.
@@ -671,6 +720,8 @@ struct Prepared {
     script: String,
     had: Vec<Driver>,
     display_manager: bool,
+    /// A firmware folder that a card runs much slower without.
+    slower: Option<String>,
 }
 
 impl Prepared {
@@ -694,16 +745,9 @@ fn reserved_override(sysfs: &Path) -> bool {
     })
 }
 
-fn prepare(to: Driver, module: Option<&Path>, built: Option<&Built>) -> Result<Prepared, String> {
-    // The service runs in /, so a relative path would name another file there.
-    let module = match module.map(|file| (file, std::fs::canonicalize(file))) {
-        Some((_, Ok(file))) if file.is_file() => Some(file),
-        Some((file, _)) => return Err(format!("There is no Nouveau module at {}.", file.display())),
-        None => None,
-    };
-    let gpus = super::driver::gpus();
-    let cards: Vec<(&Gpu, Driver)> = gpus
-        .iter()
+/// The NVIDIA cards a switch moves, with the driver each is on.
+fn movable(gpus: &[Gpu]) -> Vec<(&Gpu, Driver)> {
+    gpus.iter()
         .filter(|gpu| gpu.vendor == NVIDIA)
         .filter_map(|gpu| {
             let module = module_of(gpu);
@@ -712,7 +756,18 @@ fn prepare(to: Driver, module: Option<&Path>, built: Option<&Built>) -> Result<P
             }
             Some((gpu, Driver::of(&module)?))
         })
-        .collect();
+        .collect()
+}
+
+fn prepare(to: Driver, module: Option<&Path>, built: Option<&Built>) -> Result<Prepared, String> {
+    // The service runs in /, so a relative path would name another file there.
+    let module = match module.map(|file| (file, std::fs::canonicalize(file))) {
+        Some((_, Ok(file))) if file.is_file() => Some(file),
+        Some((file, _)) => return Err(format!("There is no Nouveau module at {}.", file.display())),
+        None => None,
+    };
+    let gpus = super::driver::gpus();
+    let cards = movable(&gpus);
     let slots: Vec<String> = cards
         .iter()
         .filter_map(|(gpu, _)| gpu.sysfs.file_name())
@@ -722,16 +777,13 @@ fn prepare(to: Driver, module: Option<&Path>, built: Option<&Built>) -> Result<P
         return Err("An NVIDIA card has a PCI address PengVIn cannot read.".to_owned());
     }
     let had: Vec<Driver> = cards.iter().map(|(_, driver)| *driver).collect();
-    let kernel = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default().trim().to_owned();
+    let kernel = running();
+    let firmware = MissingFirmware::all(&cards, &kernel);
+    let slower = firmware.iter().find(|missing| !missing.needed() && to != Driver::Nvidia).map(|missing| missing.folder.clone());
     let machine = Machine {
         desktop_nvk: desktop_nvk(&tool::host()),
         missing: ["nvidia_drm", "nvidia_uvm", "nouveau"].into_iter().filter(|name| !module_present(name)).collect(),
-        // A system with a firmware folder of its own keeps its files where only its kernel has to find them.
-        firmware: std::fs::read_to_string("/sys/module/firmware_class/parameters/path").is_ok_and(|path| !path.trim().is_empty())
-            || cards
-                .iter()
-                .filter_map(|(gpu, _)| Architecture::of_device(gpu.device_id()?))
-                .all(|card| has_firmware(&tool::host(), &kernel, card)),
+        firmware,
         kernels: module.as_ref().map(|file| (built_for(&file.to_string_lossy()).unwrap_or_default(), kernel)),
         signed_only: signed_only(),
         signing_key: has_signing_key(&tool::host()),
@@ -754,7 +806,7 @@ fn prepare(to: Driver, module: Option<&Path>, built: Option<&Built>) -> Result<P
     let module = if build.is_some() { Some(Path::new(LOADED)) } else { module.as_deref() };
     // systemd fills in `${...}` in a service's command itself, unless each dollar sign is doubled.
     let script = script("", &back, to, module, display_manager, KEEP_SECONDS).replace('$', "$$");
-    Ok(Prepared { build, script, had, display_manager })
+    Ok(Prepared { build, script, had, display_manager, slower })
 }
 
 pub enum Asked {
@@ -1035,7 +1087,10 @@ pub fn switch(args: Args) -> std::process::ExitCode {
             return std::process::ExitCode::from(2);
         }
     };
-    let Prepared { build, script, had, display_manager } = &prepared;
+    let Prepared { build, script, had, display_manager, slower } = &prepared;
+    if let Some(folder) = slower {
+        eprintln!("The card may run much slower on Nouveau: its firmware is missing from {folder}.");
+    }
     if args.dry_run {
         print!("{script}");
         return std::process::ExitCode::SUCCESS;

@@ -8,6 +8,7 @@ use super::pool::OwnedAs;
 pub(super) const UNPLACED: u32 = u32::MAX;
 
 const LOOK: usize = 32;
+const SEARCHES: usize = 8;
 const LASTS: u32 = 20;
 const SOON: u32 = 8;
 const FEW: u32 = 3;
@@ -84,6 +85,44 @@ fn common(steps: Vec<Place>) -> Option<Place> {
             *one.select_nth_unstable_by(middle, f32::total_cmp).1
         })
     })
+}
+
+fn axis(places: impl Iterator<Item = Place>) -> usize {
+    let [low, high] = places.fold([[f32::MAX; 3], [f32::MIN; 3]], |[low, high], at| [
+        std::array::from_fn(|k| low[k].min(at[k])),
+        std::array::from_fn(|k| high[k].max(at[k])),
+    ]);
+    usize::from(high[1] - low[1] > high[0] - low[0])
+}
+
+fn nearest(line: &[(f32, usize)], at: f32, mut most: f32, far: impl Fn(usize) -> Option<f32>) -> Option<usize> {
+    let mut above = line.partition_point(|mark| mark.0 < at);
+    let mut below = above;
+    let mut best = None;
+    loop {
+        let down = below.checked_sub(1).map(|k| at - line[k].0);
+        let up = line.get(above).map(|mark| mark.0 - at);
+        let (gap, k) = match (down, up) {
+            (Some(down), up) if up.is_none_or(|up| down <= up) => {
+                below -= 1;
+                (down, below)
+            }
+            (_, Some(up)) => {
+                above += 1;
+                (up, above - 1)
+            }
+            _ => return best,
+        };
+        if gap * gap > most {
+            return best;
+        }
+        let one = line[k].1;
+        if let Some(far) = far(one)
+            && (far < most || far == most && best.is_none_or(|best| one < best))
+        {
+            (best, most) = (Some(one), far);
+        }
+    }
 }
 
 impl Row {
@@ -209,22 +248,30 @@ impl Kept {
         let mut stayed = vec![false; self.rows.len()];
         let mut late = Vec::new();
         let step = |row: &Row, had: &Row| apart(row.at, plus(had.at, self.pace));
-        let (mut at, mut found) = (0, 0);
+        let (mut at, mut lost, mut searches) = (0, 0, 0);
         for (i, row) in rows.iter().enumerate() {
             if row.blas == 0 {
                 at += usize::from(self.rows.get(at).is_some_and(|had| had.blas == 0));
                 continue;
             }
-            let look = if late.len() > LOOK + found { 1 } else { LOOK };
+            let look = if lost > LOOK { 1 } else { LOOK };
             let ahead = &self.rows[at..self.rows.len().min(at + look)];
             let near = |(k, had): (usize, &Row)| row.kind == had.kind && step(row, had) <= if k == 0 { STEP * STEP } else { STILL * STILL };
-            let Some(k) = ahead.iter().enumerate().position(near) else {
+            let mut next = ahead.iter().enumerate().position(near);
+            if next.is_none() {
+                lost += 1;
+                if lost >= LOOK && lost.is_power_of_two() && searches < SEARCHES {
+                    searches += 1;
+                    next = self.rows[at..].iter().position(|had| row.kind == had.kind && step(row, had) <= STILL * STILL);
+                }
+            }
+            let Some(k) = next else {
                 late.push(i);
                 continue;
             };
             (from[i], stayed[at + k]) = (at + k, true);
             at += k + 1;
-            found += 1;
+            lost = 0;
         }
         if !late.is_empty() {
             let mut had: Vec<_> = (0..stayed.len()).filter(|&at| !stayed[at] && self.rows[at].blas != 0).map(|at| (self.rows[at].kind, at)).collect();
@@ -232,13 +279,17 @@ impl Kept {
             had.sort_unstable();
             new.sort_unstable();
             let mut had = had.chunk_by(|a, b| a.0 == b.0).peekable();
+            let mut line = Vec::new();
             for new in new.chunk_by(|a, b| a.0 == b.0) {
                 while had.next_if(|had| had[0].0 < new[0].0).is_some() {}
                 let Some(had) = had.next_if(|had| had[0].0 == new[0].0) else { continue };
+                let axis = axis(had.iter().map(|had| self.rows[had.1].at));
+                line.clear();
+                line.extend(had.iter().map(|&(_, at)| (self.rows[at].at[axis], at)));
+                line.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
                 for &(_, i) in new {
-                    let far = |&(_, at): &(u64, usize)| step(&rows[i], &self.rows[at]);
-                    let near = had.iter().filter(|had| !stayed[had.1]).min_by(|a, b| far(a).total_cmp(&far(b)));
-                    if let Some(&(_, at)) = near.filter(|&had| far(had) <= STEP * STEP) {
+                    let far = |at: usize| (!stayed[at]).then(|| step(&rows[i], &self.rows[at]));
+                    if let Some(at) = nearest(&line, rows[i].at[axis] - self.pace[axis], STEP * STEP, far) {
                         (from[i], stayed[at]) = (at, true);
                     }
                 }
@@ -269,14 +320,28 @@ impl Kept {
         let eye = less([0.0; 3], self.moved);
         let gone = (0..stayed.len()).filter(|&had| !stayed[had] && self.slots[had] != UNPLACED);
         self.left.extend(gone.map(|had| Left { slot: self.slots[had], at: self.homes[had] }));
-        for i in late {
-            if stands(rows[i].blas) {
-                let Some(left) = self.settle(less(rows[i].at, self.moved), eye) else { return Err(rows) };
+        late.retain(|&i| stands(rows[i].blas));
+        if !late.is_empty() {
+            let axis = axis(self.left.iter().map(|left| left.at));
+            let mut line: Vec<_> = self.left.iter().map(|left| left.at[axis]).zip(0..).collect();
+            line.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+            let mut taken = vec![false; self.left.len()];
+            for i in late {
+                let at = less(rows[i].at, self.moved);
+                let reach = (SPREAD * SPREAD * apart(at, eye)).max(BESIDE * BESIDE);
+                let far = |k: usize| (!taken[k]).then(|| apart(self.left[k].at, at));
+                let left = if let Some(k) = nearest(&line, at[axis], reach, far) {
+                    taken[k] = true;
+                    self.left[k]
+                } else if let Some(left) = self.settle(at, eye) {
+                    left
+                } else {
+                    return Err(rows);
+                };
                 (slots[i], homes[i]) = (left.slot, left.at);
             }
-        }
-        if self.strangers > STRANGERS + self.room / STRANGERS_IN {
-            return Err(rows);
+            let mut taken = taken.into_iter();
+            self.left.retain(|_| taken.next() != Some(true));
         }
         (self.rows, self.slots, self.homes) = (rows, slots, homes);
         self.fresh = self.strangers - before;
@@ -285,12 +350,10 @@ impl Kept {
     }
 
     fn settle(&mut self, at: Place, eye: Place) -> Option<Left> {
-        let beyond = SPREAD * SPREAD * apart(at, eye);
-        let beside = (0..self.left.len()).min_by(|&a, &b| apart(self.left[a].at, at).total_cmp(&apart(self.left[b].at, at)));
-        if let Some(beside) = beside.filter(|&k| apart(self.left[k].at, at) <= beyond.max(BESIDE * BESIDE)) {
-            return Some(self.left.swap_remove(beside));
-        }
         self.strangers += 1;
+        if self.strangers > STRANGERS + self.room / STRANGERS_IN {
+            return None;
+        }
         let group = self.spares.iter_mut().filter(|group| !group.slots.is_empty()).min_by(|a, b| a.growth(at, eye).total_cmp(&b.growth(at, eye)))?;
         group.cage = Some(group.with(at));
         group.slots.pop().map(|slot| Left { slot, at })

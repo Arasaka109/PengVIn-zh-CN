@@ -1075,8 +1075,10 @@ pub struct PrimitiveStage {
 }
 
 pub fn primitive_stage(header: &[u8], piece: GraphicsPieces) -> Result<PrimitiveStage, ShaderError> {
-    let h = |at: usize| u32_at(header, at);
-    let (code, _) = graphics_code(piece)?;
+    primitive_stage_showing(header, piece, waves_shown)
+}
+
+pub fn waves_shown(code: &[u8]) -> Result<[bool; 2], ShaderError> {
     let insts = crate::gfx10::decode(code)
         .ok().ok_or(Malformed("0x1c8 primitive shader code that does not decode"))?;
     let (mut w32, mut w64) = (false, false);
@@ -1087,6 +1089,17 @@ pub fn primitive_stage(header: &[u8], piece: GraphicsPieces) -> Result<Primitive
             _ => {}
         }
     }
+    Ok([w32, w64])
+}
+
+pub fn primitive_stage_showing(
+    header: &[u8],
+    piece: GraphicsPieces,
+    waves: impl FnOnce(&[u8]) -> Result<[bool; 2], ShaderError>,
+) -> Result<PrimitiveStage, ShaderError> {
+    let h = |at: usize| u32_at(header, at);
+    let (code, _) = graphics_code(piece)?;
+    let [w32, w64] = waves(code)?;
     let wave64 = h(primitive_header::STAGES_EN)? >> 22 & 1 == 0;
     if (w32, w64) == (wave64, !wave64) {
         return Err(refused("a 0x1c8 primitive shader whose code shows a wave size other than its GS_W32_EN"));

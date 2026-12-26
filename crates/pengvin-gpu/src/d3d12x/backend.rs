@@ -2624,7 +2624,7 @@ fn options_for(id: u32, code: &[u8], stage: HwStage, input: StageInputs) -> Shad
         rq_null_tlas_counter: super::rq_null_tlas::counter(&target),
         rq_part_off: super::rq_null_tlas::part_switch(&target, id),
         rq_living_tops: super::rq_null_tlas::living_tops(&target),
-        loop_cap: super::loop_cap::of(&target, super::pro_shadows::shipped_id(id)),
+        loop_cap: super::loop_cap::of(&target, stage, super::pro_shadows::shipped_id(id)),
         rq_force_opaque: super::rq_null_tlas::force_opaque(&target, id),
         rq_tmax_cap: super::rq_null_tlas::tmax_cap(&target, id),
         fast_lighting_gather: crate::settings::settings().fast_lighting

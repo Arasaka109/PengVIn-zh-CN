@@ -24432,7 +24432,7 @@ diff --git a/src/nouveau/compiler/nak/opt_early.rs b/src/nouveau/compiler/nak/op
 new file mode 100644
 --- /dev/null
 +++ b/src/nouveau/compiler/nak/opt_early.rs
-@@ -0,0 +1,1069 @@
+@@ -0,0 +1,1070 @@
 +// Copyright © 2026 PengVIn
 +// SPDX-License-Identifier: MIT
 +
@@ -24858,6 +24858,7 @@ new file mode 100644
 +        for (ip, &id) in order.iter().enumerate() {
 +            let op = &self.instr(id).op;
 +            let fences = matches!(op, Op::PhiDsts(_) | Op::BSync(_))
++                || matches!(op, Op::Nop(nop) if nop.label.is_some())
 +                || !keeps_memory(op)
 +                || deps.contains(&id);
 +            if fences {
@@ -31058,7 +31059,7 @@ new file mode 100644
 index 0000000..52a34ed
 --- /dev/null
 +++ b/src/nouveau/compiler/nak/opt_waves.rs
-@@ -0,0 +1,857 @@
+@@ -0,0 +1,948 @@
 +// Copyright © 2026 PengVIn
 +// SPDX-License-Identifier: MIT
 +
@@ -31078,6 +31079,8 @@ index 0000000..52a34ed
 +const PARTITIONS: u32 = 4;
 +const WAVES: u32 = 3;
 +const MANY_WAVES: u32 = 6;
++const FREE_WAVES: [u32; 2] = [5, 6];
++const BRANCHY: usize = 8;
 +const FIXED_LATENCY: u32 = 5;
 +const L1_LATENCY: u32 = 33;
 +const L2_LATENCY: u32 = 250;
@@ -31562,6 +31565,14 @@ index 0000000..52a34ed
 +    }
 +}
 +
++fn estimate_warps(f: impl FnOnce() -> u32) -> u32 {
++    if DEBUG.panic() {
++        f()
++    } else {
++        catch_unwind(AssertUnwindSafe(f)).unwrap_or(0)
++    }
++}
++
 +impl Shader<'_> {
 +    fn schedule_and_assign(&mut self, max_gprs: Option<u32>) {
 +        if self.sm.has_tuned_passes() {
@@ -31578,12 +31589,19 @@ index 0000000..52a34ed
 +    }
 +
 +    fn squeeze_and_assign(&mut self, max_gprs: u32, parks: bool) {
++        let (live, _) = self.squeeze(max_gprs, parks);
++        self.assign(live, Some(max_gprs));
++    }
++
++    /// Schedules for @max_gprs, and returns whether all blocks fit
++    fn squeeze(&mut self, max_gprs: u32, parks: bool) -> (SimpleLiveness, bool) {
 +        let squeeze = self.sm.adaptive() && !DEBUG.no_squeeze();
 +        if self.functions[0].ssa_alloc.max_idx() + 6 > max_gprs {
 +            self.ease_gprs(max_gprs, None, parks);
 +        }
 +        self.hold_branch_preds();
 +        let mut live = self.opt_instr_sched_prepass(Some(max_gprs));
++        let mut fits = !squeeze;
 +        if squeeze {
 +            let mut best: Option<(u64, Function)> = None;
 +            for round in 0..=SQUEEZES {
@@ -31597,6 +31615,7 @@ index 0000000..52a34ed
 +                }).sum();
 +                if excess == 0 {
 +                    best = None;
++                    fits = true;
 +                    break;
 +                }
 +                if best.as_ref().is_some_and(|(least, _)| excess >= *least) {
@@ -31619,7 +31638,7 @@ index 0000000..52a34ed
 +                live = SimpleLiveness::for_function(&self.functions[0]);
 +            }
 +        }
-+        self.assign(live, Some(max_gprs));
++        (live, fits)
 +    }
 +
 +    fn fill_and_assign(&mut self) {
@@ -31821,6 +31840,79 @@ index 0000000..52a34ed
 +    }
 +
 +    fn opt_waves_(&mut self, nak: &nak_compiler, like: Option<u32>) {
++        let widens = like.is_none() && self.sm.adaptive()
++            && !DEBUG.few_waves() && !DEBUG.spill()
++            && matches!(self.info.stage, ShaderStageInfo::Compute(_))
++            && self.functions[0].blocks.len() >= BRANCHY;
++        let original = widens.then(|| self.functions[0].clone());
++        let before = RegCounts::save(&self.info);
++        self.choose_waves(nak, like);
++        if let Some(original) = original {
++            self.take_free_waves(nak, &before, original);
++        }
++    }
++
++    // A warp of a shader with many paths runs few of them, so it waits more
++    // than the estimate says. More warps are taken where they are almost free.
++    fn take_free_waves(
++        &mut self,
++        nak: &nak_compiler,
++        before: &RegCounts,
++        original: Function,
++    ) {
++        if self.info.num_spills_to_mem != 0 {
++            return;
++        }
++        let sm = self.sm;
++        let residency = Residency::new(&self.info, nak);
++        let size = |f: &Function| -> usize {
++            f.blocks.iter().map(|b| b.instrs.len()).sum()
++        };
++        let first = size(&self.functions[0]);
++        let mut warps = residency.resident(self);
++        let mut peaks = Vec::new();
++        for waves in FREE_WAVES {
++            if residency.warps(waves * PARTITIONS) <= warps {
++                continue;
++            }
++            if peaks.is_empty() {
++                SimpleLiveness::for_function(&original)
++                    .for_each_block_max_live(&original, |_, peak| {
++                        peaks.push(peak[RegFile::GPR]);
++                    });
++            }
++            let max_gprs = gprs_for(sm, waves);
++            let excess: u32 =
++                peaks.iter().map(|peak| peak.saturating_sub(max_gprs)).sum();
++            if excess > max_gprs / 2 {
++                return;
++            }
++            let kept = RegCounts::save(&self.info);
++            let previous =
++                std::mem::replace(&mut self.functions[0], original.clone());
++            let taken = estimate_warps(|| {
++                before.restore(&mut self.info);
++                let (live, fits) = self.squeeze(max_gprs, true);
++                if !fits {
++                    return 0;
++                }
++                self.assign(live, Some(max_gprs));
++                residency.resident(self)
++            });
++            if taken <= warps
++                || self.info.num_spills_to_mem != 0
++                || size(&self.functions[0]) * 50 > first * 51
++            {
++                kept.restore(&mut self.info);
++                self.functions[0] = previous;
++                return;
++            }
++            warps = taken;
++            self.functions[0].coverage.selected = max_gprs;
++        }
++    }
++
++    fn choose_waves(&mut self, nak: &nak_compiler, like: Option<u32>) {
 +        let sm = self.sm;
 +        if let Some(num_gprs) = like {
 +            let waves = (max_warps_per_sm(sm, num_gprs) / PARTITIONS).max(1);
@@ -40875,7 +40967,7 @@ diff --git a/src/nouveau/vulkan/nvk_cmd_piece.c b/src/nouveau/vulkan/nvk_cmd_pie
 new file mode 100644
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvk_cmd_piece.c
-@@ -0,0 +1,681 @@
+@@ -0,0 +1,682 @@
 +/*
 + * Copyright © 2026 PengVIn contributors
 + * SPDX-License-Identifier: MIT
@@ -40884,6 +40976,7 @@ new file mode 100644
 +#include "nvk_device.h"
 +#include "nvk_image.h"
 +#include "nvk_image_view.h"
++#include "nvk_indirect_execution_set.h"
 +#include "nvk_progress.h"
 +
 +#include "util/stack_array.h"
@@ -48804,6 +48897,45 @@ index 2442219..4a8841e 100644
        if (object) {
           __vk_log(VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT,
                    VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT,
+diff --git a/src/vulkan/runtime/vk_meta.c b/src/vulkan/runtime/vk_meta.c
+index 9ff9fe8..b3aba88 100644
+--- a/src/vulkan/runtime/vk_meta.c
++++ b/src/vulkan/runtime/vk_meta.c
+@@ -127,12 +127,13 @@ vk_meta_lookup_object(struct vk_meta_device *meta,
+    simple_mtx_lock(&meta->cache_mtx);
+    struct hash_entry *entry =
+       _mesa_hash_table_search_pre_hashed(meta->cache, hash, &key);
++   /* The entry goes away as soon as another thread grows the table. */
++   struct vk_object_base *obj = entry ? entry->data : NULL;
+    simple_mtx_unlock(&meta->cache_mtx);
+ 
+-   if (entry == NULL)
++   if (obj == NULL)
+       return 0;
+ 
+-   struct vk_object_base *obj = entry->data;
+    assert(obj->type == obj_type);
+ 
+    return (uint64_t)(uintptr_t)obj;
+@@ -158,15 +159,16 @@ vk_meta_cache_object(struct vk_device *device,
+    simple_mtx_lock(&meta->cache_mtx);
+    struct hash_entry *entry =
+       _mesa_hash_table_search_pre_hashed(meta->cache, hash, key);
++   struct vk_object_base *cached = entry ? entry->data : NULL;
+    if (entry == NULL)
+       _mesa_hash_table_insert_pre_hashed(meta->cache, hash, key, obj);
+    simple_mtx_unlock(&meta->cache_mtx);
+ 
+-   if (entry != NULL) {
++   if (cached != NULL) {
+       /* We raced and found that object already in the cache */
+       free(key);
+       vk_meta_destroy_object(device, obj);
+-      return (uint64_t)(uintptr_t)entry->data;
++      return (uint64_t)(uintptr_t)cached;
+    } else {
+       /* Return the newly inserted object */
+       return (uint64_t)(uintptr_t)obj;
 diff --git a/src/vulkan/runtime/vk_meta_copy_fill_update.c b/src/vulkan/runtime/vk_meta_copy_fill_update.c
 --- a/src/vulkan/runtime/vk_meta_copy_fill_update.c
 +++ b/src/vulkan/runtime/vk_meta_copy_fill_update.c
@@ -62510,16 +62642,19 @@ index 40decf9..65041d4 100644
  fail_event_heap:
     nvk_heap_finish(dev, &dev->event_heap);
  fail_shader_heap:
-@@ -445,8 +900,6 @@ nvk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
+@@ -445,11 +900,6 @@ nvk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
     if (!dev)
        return;
 
 -   const struct nvk_physical_device *pdev = nvk_device_physical(dev);
 -
-    if (dev->nvkmd && NAK_CAN_PRINTF)
-       nvk_destroy_printf(dev);
+-   if (dev->nvkmd && NAK_CAN_PRINTF)
+-      nvk_destroy_printf(dev);
+-
+    if (dev->copy_queries)
+       vk_shader_destroy(&dev->vk, &dev->copy_queries->vk, &dev->vk.alloc);
 
-@@ -462,17 +915,24 @@ nvk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
+@@ -462,22 +912,32 @@ nvk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
        struct nvk_queue *queue = container_of(iter, struct nvk_queue, vk);
        nvk_queue_destroy(dev, queue);
     }
@@ -62547,6 +62682,14 @@ index 40decf9..65041d4 100644
        nvk_heap_finish(dev, &dev->event_heap);
        nvk_heap_finish(dev, &dev->shader_heap);
        nvk_edb_bview_cache_finish(dev, &dev->edb_bview_cache);
+       nvk_descriptor_table_finish(dev, &dev->samplers);
+       nvk_descriptor_table_finish(dev, &dev->images);
++      /* The waits above read it to see whether the card still works. */
++      if (NAK_CAN_PRINTF)
++         nvk_destroy_printf(dev);
+       nvkmd_mem_unref(dev->zero_page);
+       nvk_upload_queue_finish(dev, &dev->upload);
+       nvkmd_dev_destroy(dev->nvkmd);
 @@ -492,7 +952,6 @@ nvk_device_ensure_slm(struct nvk_device *dev,
                        uint32_t slm_bytes_per_lane,
                        uint32_t crs_bytes_per_warp)
@@ -65148,10 +65291,10 @@ index 782a788..e1b0462 100644
 
 diff --git a/src/nouveau/vulkan/nvk_um.c b/src/nouveau/vulkan/nvk_um.c
 new file mode 100644
-index 0000000..0411154
+index 0000000..bfbd4b0
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvk_um.c
-@@ -0,0 +1,2273 @@
+@@ -0,0 +1,2283 @@
 +#include "nvk_pengvin.h"
 +#include "nvk_buffer.h"
 +#include "nvk_shader.h"
@@ -65962,6 +66105,7 @@ index 0000000..0411154
 +   struct drm_nouveau_vm_bind_op *ops;
 +   uint32_t count, capacity;
 +   struct util_dynarray hidden;
++   const struct nvk_um_view *region;
 +   bool replaces;
 +   bool drains;
 +   bool independent;
@@ -66021,11 +66165,19 @@ index 0000000..0411154
 +   return whole;
 +}
 +
-+static bool
-+um_push(struct um_batch *batch, uint64_t at, uint64_t size, uint32_t handle,
-+        uint64_t offset, uint8_t kind)
++/* The kernel refuses a map that crosses the edge of a sparse region. Each view has a region of its
++ * own unless one that covers them all reads zero, and the title's addresses touch no view's. */
++static const struct nvk_um_view *
++um_region(const struct nvk_um *um, const struct nvk_um_view *view)
 +{
-+   if (batch->count) {
++   return nvkmd_nouveau_reads_zero(um->kmd, view->addr) ? NULL : view;
++}
++
++static bool
++um_push(struct um_batch *batch, const struct nvk_um_view *region, uint64_t at, uint64_t size,
++        uint32_t handle, uint64_t offset, uint8_t kind)
++{
++   if (batch->count && batch->region == region) {
 +      struct drm_nouveau_vm_bind_op *prev = &batch->ops[batch->count - 1];
 +      if (prev->addr + prev->range == at && prev->flags == kind && prev->handle == handle &&
 +          (!handle || prev->bo_offset + prev->range == offset)) {
@@ -66049,6 +66201,7 @@ index 0000000..0411154
 +      batch->ops = ops;
 +      batch->capacity = capacity;
 +   }
++   batch->region = region;
 +   batch->ops[batch->count++] = (struct drm_nouveau_vm_bind_op) {
 +      .op = handle ? DRM_NOUVEAU_VM_BIND_OP_MAP : DRM_NOUVEAU_VM_BIND_OP_UNMAP,
 +      .flags = kind,
@@ -66061,14 +66214,14 @@ index 0000000..0411154
 +}
 +
 +static bool
-+um_emit(struct um_batch *batch, uint64_t at, uint64_t size, uint32_t handle,
-+        uint64_t offset, uint8_t kind)
++um_emit(struct um_batch *batch, const struct nvk_um_view *region, uint64_t at, uint64_t size,
++        uint32_t handle, uint64_t offset, uint8_t kind)
 +{
 +   if (handle)
-+      return um_cut(&batch->hidden, at, size) && um_push(batch, at, size, handle, offset, kind);
++      return um_cut(&batch->hidden, at, size) && um_push(batch, region, at, size, handle, offset, kind);
 +   if (batch->drains) {
 +      batch->replaces = true;
-+      return um_push(batch, at, size, 0, 0, 0);
++      return um_push(batch, region, at, size, 0, 0, 0);
 +   }
 +   if (batch->hidden.size) {
 +      struct nvk_um_range *prev = util_dynarray_top_ptr(&batch->hidden, struct nvk_um_range);
@@ -66193,10 +66346,10 @@ index 0000000..0411154
 +            continue;
 +         }
 +      }
-+      if (!um_emit(batch, pos, next - pos, 0, 0, 0))
++      if (!um_emit(batch, NULL, pos, next - pos, 0, 0, 0))
 +         return false;
 +      if (!um->reserved_window && pos < NVK_ALIAS_SIZE &&
-+          !um_emit(batch, pos + NVK_LOCAL_WINDOW_ALIAS, MIN2(next, NVK_ALIAS_SIZE) - pos, 0, 0, 0))
++          !um_emit(batch, NULL, pos + NVK_LOCAL_WINDOW_ALIAS, MIN2(next, NVK_ALIAS_SIZE) - pos, 0, 0, 0))
 +         return false;
 +      struct nvk_um_block *block = um->blocks[pos / UM_BLOCK];
 +      if (!block)
@@ -66205,7 +66358,7 @@ index 0000000..0411154
 +         struct nvk_um_view *view = link->view;
 +         uint64_t lo = MAX2(pos, view->base);
 +         uint64_t hi = MIN2(next, view->base + view->size);
-+         if (lo < hi && !um_emit(batch, view->addr + lo - view->base, hi - lo, 0, 0, 0))
++         if (lo < hi && !um_emit(batch, um_region(um, view), view->addr + lo - view->base, hi - lo, 0, 0, 0))
 +            return false;
 +      }
 +   }
@@ -66268,10 +66421,10 @@ index 0000000..0411154
 +            continue;
 +         }
 +         batch->replaces |= um_run(um, at, at + size, false) != at + size;
-+         if (!um_emit(batch, at, size, handle, offset, 0))
++         if (!um_emit(batch, NULL, at, size, handle, offset, 0))
 +            return VK_ERROR_OUT_OF_HOST_MEMORY;
 +         if (!um->reserved_window && at < NVK_ALIAS_SIZE &&
-+             !um_emit(batch, at + NVK_LOCAL_WINDOW_ALIAS, MIN2(size, NVK_ALIAS_SIZE - at),
++             !um_emit(batch, NULL, at + NVK_LOCAL_WINDOW_ALIAS, MIN2(size, NVK_ALIAS_SIZE - at),
 +                      handle, offset, 0))
 +            return VK_ERROR_OUT_OF_HOST_MEMORY;
 +      }
@@ -66293,8 +66446,8 @@ index 0000000..0411154
 +            if (lo >= hi)
 +               continue;
 +            if (batch) {
-+               if (!um_emit(batch, view->addr + lo - view->base, hi - lo, handle,
-+                            offset + lo - at, view->va->pte_kind))
++               if (!um_emit(batch, um_region(um, view), view->addr + lo - view->base, hi - lo,
++                            handle, offset + lo - at, view->va->pte_kind))
 +                  return VK_ERROR_OUT_OF_HOST_MEMORY;
 +            } else {
 +               view->last = um->last;
@@ -66621,7 +66774,7 @@ index 0000000..0411154
 +      if (!um_passed(um, stale))
 +         break;
 +      util_dynarray_foreach(&stale->ranges, struct nvk_um_range, r) {
-+         if (!um_push(&batch, r->addr, r->size, 0, 0, 0))
++         if (!um_push(&batch, NULL, r->addr, r->size, 0, 0, 0))
 +            goto out;
 +      }
 +      done++;
@@ -66673,7 +66826,7 @@ index 0000000..0411154
 +         struct nvk_um_slot *slot = &block->slots[pos % UM_BLOCK / UM_PAGE];
 +         struct nouveau_ws_bo *bo = slot->device ? nvkmd_nouveau_mem(slot->memory)->bo :
 +                                    slot->page ? slot->page->bo : NULL;
-+         if (bo && !um_emit(&batch, view->addr + pos - address, UM_PAGE,
++         if (bo && !um_emit(&batch, um_region(um, view), view->addr + pos - address, UM_PAGE,
 +                            bo->handle, slot->offset * UM_PAGE, view->va->pte_kind)) {
 +            result = VK_ERROR_OUT_OF_HOST_MEMORY;
 +            goto done;
@@ -71667,7 +71820,7 @@ diff --git a/src/nouveau/compiler/nak_nir_lower_ray_queries.c b/src/nouveau/comp
 new file mode 100644
 --- /dev/null
 +++ b/src/nouveau/compiler/nak_nir_lower_ray_queries.c
-@@ -0,0 +1,824 @@
+@@ -0,0 +1,834 @@
 +/* SPDX-License-Identifier: MIT */
 +
 +#include "nak_private.h"
@@ -71693,6 +71846,8 @@ new file mode 100644
 +#define NAK_RQ_RAY_CULL_FACES                    \
 +   (SpvRayFlagsCullBackFacingTrianglesKHRMask |  \
 +    SpvRayFlagsCullFrontFacingTrianglesKHRMask)
++
++#define NAK_RQ_MAX_REISSUES            1024
 +
 +#define NAK_RQ_REF_BY_LEAF             7u
 +#define NAK_RQ_BLOCK_IDS               40
@@ -72248,9 +72403,12 @@ new file mode 100644
 +      nir_local_variable_create(b->impl, glsl_bool_type(), "rq_surface");
 +   nir_variable *reissue =
 +      nir_local_variable_create(b->impl, glsl_bool_type(), "rq_reissue");
++   nir_variable *issues =
++      nir_local_variable_create(b->impl, glsl_uint_type(), "rq_issues");
 +
 +   nir_store_var(b, surface, nir_imm_false(b), 0x1);
 +   nir_store_var(b, reissue, nir_imm_false(b), 0x1);
++   nir_store_var(b, issues, nir_imm_int(b, 0), 0x1);
 +
 +   nir_push_if(b, rq_load(b, rq, incomplete));
 +   {
@@ -72259,7 +72417,12 @@ new file mode 100644
 +         struct nak_ttu_op_bundle_out out = emit_ttu_op_bundle(b, rq);
 +         process_return(b, rq, &out, surface, reissue);
 +
-+         nir_push_if(b, nir_inot(b, nir_load_var(b, reissue)));
++         nir_def *issued = nir_iadd_imm(b, nir_load_var(b, issues), 1);
++         nir_store_var(b, issues, issued, 0x1);
++         nir_def *again = nir_iand(b, nir_load_var(b, reissue),
++                                   nir_ult_imm(b, issued, NAK_RQ_MAX_REISSUES));
++
++         nir_push_if(b, nir_inot(b, again));
 +         {
 +            nir_jump(b, nir_jump_break);
 +         }
@@ -73298,7 +73461,7 @@ diff --git a/src/nouveau/vulkan/nvk_buffer_view.c b/src/nouveau/vulkan/nvk_buffe
        features |= VK_FORMAT_FEATURE_2_VERTEX_BUFFER_BIT;
  
 diff --git a/src/nouveau/vulkan/nvk_cmd_buffer.c b/src/nouveau/vulkan/nvk_cmd_buffer.c
-index 168e00a..0a725a3 100644
+index 168e00a..3a7b741 100644
 --- a/src/nouveau/vulkan/nvk_cmd_buffer.c
 +++ b/src/nouveau/vulkan/nvk_cmd_buffer.c
 @@ -15,6 +15,7 @@
@@ -74498,7 +74661,7 @@ index 168e00a..0a725a3 100644
        if (nvk_cmd_buffer_last_subchannel(cmd) == SUBC_NVA097) {
           P_IMMD(p, NVA097, INVALIDATE_SHADER_CACHES_NO_WFI, {
              .global_data = (barriers & NVK_BARRIER_INVALIDATE_SHADER_DATA) != 0,
-@@ -826,41 +1524,116 @@ nvk_cmd_invalidate_deps(struct nvk_cmd_buffer *cmd,
+@@ -826,60 +1524,183 @@ nvk_cmd_invalidate_deps(struct nvk_cmd_buffer *cmd,
        }
     }
 
@@ -74644,7 +74807,13 @@ index 168e00a..0a725a3 100644
  }
 
  static void
-@@ -872,6 +1645,10 @@ nvk_cmd_image_layout_transition(struct nvk_cmd_buffer *cmd,
+ nvk_cmd_image_layout_transition(struct nvk_cmd_buffer *cmd,
+                                 const VkDependencyInfo *dep)
+ {
++   bool dispatched = false;
++
+    for (uint32_t i = 0; i < dep->imageMemoryBarrierCount; i++) {
+       const VkImageMemoryBarrier2 *bar = &dep->pImageMemoryBarriers[i];
        if (bar->oldLayout == VK_IMAGE_LAYOUT_UNDEFINED &&
            bar->newLayout != VK_IMAGE_LAYOUT_UNDEFINED) {
           VK_FROM_HANDLE(nvk_image, image, bar->image);
@@ -74655,10 +74824,29 @@ index 168e00a..0a725a3 100644
           /*
            * zcull hardware kills the context if we try to LOAD_ZCULL on garbage
            * data. Handle this by initializing the zcull data to zero.
-@@ -882,15 +1659,65 @@ nvk_cmd_image_layout_transition(struct nvk_cmd_buffer *cmd,
+           */
+-         if (image->zcull.nil.size_B > 0)
+-            nvk_cmd_fill_memory_ce(cmd, image->zcull.addr, image->zcull.nil.size_B, 0);
++         if (image->zcull.nil.size_B > 0) {
++            if (nvk_cmd_buffer_lacks_copy(cmd)) {
++               const VkDeviceAddressRangeKHR range = {
++                  .address = image->zcull.addr,
++                  .size = image->zcull.nil.size_B,
++               };
++               nvk_CmdFillMemoryKHR(nvk_cmd_buffer_to_handle(cmd), &range, 0, 0);
++               dispatched = true;
++            } else {
++               nvk_cmd_fill_memory_ce(cmd, image->zcull.addr,
++                                      image->zcull.nil.size_B, 0);
++            }
++         }
+       }
     }
- }
-
++
++   if (dispatched)
++      nvk_cmd_push_waits(cmd, NVK_BARRIER_FLUSH_SHADER_DATA, true);
++}
++
 +static bool
 +nvk_dep_reads_headers(struct nvk_cmd_buffer *cmd, const VkDependencyInfo *dep)
 +{
@@ -74685,17 +74873,16 @@ index 168e00a..0a725a3 100644
 +         .lines = LINES_ALL,
 +      });
 +   }
-+}
-+
+ }
+
  VKAPI_ATTR void VKAPI_CALL
- nvk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
+@@ -887,10 +1708,32 @@ nvk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
                          const VkDependencyInfo *pDependencyInfo)
  {
     VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
 +   const struct nvk_physical_device *pdev =
 +      nvk_device_physical(nvk_cmd_buffer_device(cmd));
-
--   nvk_cmd_flush_wait_dep(cmd, pDependencyInfo, true);
++
 +   cmd->stats[NVK_CMD_BARRIERS]++;
 +   if (nvk_only_orders_attachments(pdev, pDependencyInfo) ||
 +       nvk_cmd_order_pixels(cmd, pDependencyInfo)) {
@@ -74707,7 +74894,8 @@ index 168e00a..0a725a3 100644
 +   const uint32_t invalidates = nvk_deps_invalidates(cmd, 1, pDependencyInfo);
 +   const bool clears = nvk_dep_clears_zcull(pDependencyInfo);
 +   const bool headers = nvk_dep_reads_headers(cmd, pDependencyInfo);
-+
+
+-   nvk_cmd_flush_wait_dep(cmd, pDependencyInfo, true);
 +   if (!clears && !headers && nvk_cmd_put_off(cmd, waits | invalidates)) {
 +      nvk_cmd_image_layout_transition(cmd, pDependencyInfo);
 +      cmd->stats[NVK_CMD_DEFERRED]++;
@@ -74723,7 +74911,7 @@ index 168e00a..0a725a3 100644
  }
 
  void
-@@ -907,8 +1734,9 @@ nvk_cmd_bind_shaders(struct vk_command_buffer *vk_cmd,
+@@ -907,8 +1750,9 @@ nvk_cmd_bind_shaders(struct vk_command_buffer *vk_cmd,
           container_of(shaders[i], struct nvk_shader, vk);
 
        if (shader != NULL) {
@@ -74735,7 +74923,7 @@ index 168e00a..0a725a3 100644
        }
 
        if (stages[i] == MESA_SHADER_COMPUTE ||
-@@ -944,23 +1772,11 @@ nvk_cmd_dirty_cbufs_for_descriptors(struct nvk_cmd_buffer *cmd,
+@@ -944,23 +1788,11 @@ nvk_cmd_dirty_cbufs_for_descriptors(struct nvk_cmd_buffer *cmd,
     u_foreach_bit(g, groups) {
        struct nvk_cbuf_group *group = &cmd->state.gfx.cbuf_groups[g];
 
@@ -74763,7 +74951,7 @@ index 168e00a..0a725a3 100644
           }
        }
     }
-@@ -1057,6 +1873,7 @@ nvk_bind_descriptor_sets(struct nvk_cmd_buffer *cmd,
+@@ -1057,6 +1889,7 @@ nvk_bind_descriptor_sets(struct nvk_cmd_buffer *cmd,
     }
     assert(dyn_buffer_end <= NVK_MAX_DYNAMIC_BUFFERS);
     assert(next_dyn_offset <= info->dynamicOffsetCount);
@@ -74771,7 +74959,7 @@ index 168e00a..0a725a3 100644
 
     for (int i = 0; i < 4; i++)
        nvk_descriptor_state_set_root_array(cmd, desc, dynamic_buffers[i],
-@@ -1207,6 +2024,14 @@ nvk_CmdPushConstants2KHR(VkCommandBuffer commandBuffer,
+@@ -1207,6 +2040,14 @@ nvk_CmdPushConstants2KHR(VkCommandBuffer commandBuffer,
  {
     VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
 
@@ -74786,7 +74974,7 @@ index 168e00a..0a725a3 100644
     if (pPushConstantsInfo->stageFlags & NVK_VK_GRAPHICS_STAGE_BITS)
        nvk_push_constants(cmd, &cmd->state.gfx.descriptors, pPushConstantsInfo);
 
-@@ -1346,8 +2171,8 @@ nvk_cmd_buffer_get_cbuf_addr(struct nvk_cmd_buffer *cmd,
+@@ -1346,8 +2187,8 @@ nvk_cmd_buffer_get_cbuf_addr(struct nvk_cmd_buffer *cmd,
 
     case NVK_CBUF_TYPE_SHADER_DATA:
        *addr_out = (struct nvk_buffer_address) {

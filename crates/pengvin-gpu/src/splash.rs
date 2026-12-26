@@ -17,6 +17,7 @@ const CLOSED: u8 = 2;
 const CLOSING: u8 = 3;
 const HOLD_MAX: Duration = Duration::from_secs(4);
 static CLOSING_AT: Mutex<Option<Instant>> = Mutex::new(None);
+static PASSED: AtomicBool = AtomicBool::new(false);
 static ARMED_AT: Mutex<Option<Instant>> = Mutex::new(None);
 static STARTED: OnceLock<Instant> = OnceLock::new();
 
@@ -134,6 +135,21 @@ pub fn arm() {
                 "splash: the first screen is up"
             );
         }
+    }
+}
+
+pub fn pass() {
+    if STATE
+        .compare_exchange(BOOT, CLOSING, Ordering::Relaxed, Ordering::Relaxed)
+        .is_ok()
+    {
+        PASSED.store(true, Ordering::Relaxed);
+        *CLOSING_AT.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
+        remember_load(LOADED_BYTES.load(Ordering::Relaxed));
+        tracing::info!(
+            boot_ms = STARTED.get().map_or(0, |started| started.elapsed().as_millis() as u64),
+            "splash: the first screen is passed unseen; the picture stays until the next screen"
+        );
     }
 }
 
@@ -344,8 +360,10 @@ pub(crate) fn probe(ui: Plane<'_>, waits: &[(VkSemaphore, u64)]) {
     let (w, h) = (frame.desc.width, frame.desc.height);
     if state == CLOSING {
         let rect = [0, 0, w as i32, (h as f32 * 0.2) as i32];
-        let done = Box::new(move |_: u32, _: u32, rgba: &[u8]| {
-            if !lay::is_flat(rgba, key()) {
+        let done = Box::new(move |sw: u32, sh: u32, rgba: &[u8]| {
+            let is_empty = PASSED.load(Ordering::Relaxed)
+                && lay::is_flat(rgba, lay::corner_colour(rgba, sw, sh).map(|c| f32::from(c) / 255.0));
+            if !is_empty && !lay::is_flat(rgba, key()) {
                 close();
             }
             PROBING.store(false, Ordering::Relaxed);

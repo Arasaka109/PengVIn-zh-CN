@@ -263,7 +263,7 @@ macro_rules! graphics {
     )*) => {
         pengvin_core::section! {
             pub struct Graphics / GraphicsLayer {
-                #[title = "Graphics preset"]
+                #[title = "Graphics Preset"]
                 #[help = "A preset replaces all graphics settings."]
                 pub preset: Preset = Preset::SeriesX,
                 $(
@@ -385,7 +385,7 @@ macro_rules! graphics {
 graphics! {
     ambient_lighting_quality: Quality = "ambientLightingQuality", FW_GRAPHICS, 8, 0x34, 0x6c36_c3f, [Medium, Medium, Medium, Medium], "Ambient Lighting Quality", "The quality of ambient lighting and ambient occlusion.";
     sun_shadow_quality: Quality = "directionalShadowQuality", FW_GRAPHICS, 11, 0x40, 0x6c36_cce, [Medium, Medium, Medium, Low], "Sun Shadow Quality", "Medium keeps Series X shadows, High extends fine detail farther, and Ultra sharpens it.";
-    global_illumination_quality: Quality = "globalIlluminationQuality", FW_GRAPHICS, 13, 0x48, 0x6c36_d31, [Medium, Medium, Medium, High], "Global Illumination Quality", "The quality of indirect lighting, which turns off with Ray Tracing on Minimal or Custom without lighting, or with Load ray tracing off.";
+    global_illumination_quality: Quality = "globalIlluminationQuality", FW_GRAPHICS, 13, 0x48, 0x6c36_d31, [Medium, Medium, Medium, High], "Global Illumination Quality", "The quality of indirect lighting, which turns off with Ray Tracing on Minimal or Custom without lighting.";
     hair_quality: Quality = "hairQuality", FW_GRAPHICS, 15, 0x50, 0x6c36_d94, [Medium, High, High, High], "Hair Quality", "The detail of hair rendering on characters.";
     lighting_quality: Quality = "lightingQuality", FW_GRAPHICS, 16, 0x54, 0x6c36_dcb, [Medium, Medium, Medium, Medium], "Lighting Quality", "The quality of direct lighting from light sources.";
     local_shadow_quality: Quality = "localShadowQuality", FW_GRAPHICS, 17, 0x58, 0x6c36_e02, [Low, High, High, Low], "Local Shadow Quality", "The resolution and detail of shadows cast by lamps, headlights and other local lights.";
@@ -406,10 +406,10 @@ graphics! {
     grass_lod: f32 = "grassLod", FW_ADVANCED, 9, 0x38, 0x6c37_84a, [0.8, 1.0, 1.0, 1.0], "Grass Detail Distance", "How far out grass keeps its full detail.";
     hair_gpu_memory_budget: Quality = "hairGpuMemoryBudget", FW_ADVANCED, 10, 0x3c, 0x6c37_876, [Low, High, High, High], "Hair Memory Budget", "Probably: memory for hair detail.";
     hair_simulation_quality: Quality = "hairSimulationQuality", FW_ADVANCED, 11, 0x40, 0x6c37_8ad, [Low, High, High, High], "Hair Simulation Quality", "The detail of hair movement on characters.";
-    lod_scale: f32 = "lodScale", FW_ADVANCED, 12, 0x44, 0x6c37_8e4, [1.0, 1.0, 1.0, 1.0], "Level of Detail", "How far out objects keep their detailed models.";
-    max_tex_upgrades_per_frame: u32 = "maxTexUpgradesPerFrame", FW_ADVANCED, 27, 0x80, 0x6c37_b78, [5, 5, 5, 5], "Texture Upgrades per Frame", "Textures sharpened per frame. Higher fills in detail faster.";
+    lod_scale: f32 = "lodScale", FW_ADVANCED, 12, 0x44, 0x6c37_8e4, [1.0, 1.0, 1.0, 1.0], "Level of Detail", "How far buildings and objects keep their detailed models.";
+    max_tex_upgrades_per_frame: u32 = "maxTexUpgradesPerFrame", FW_ADVANCED, 27, 0x80, 0x6c37_b78, [5, 5, 5, 5], "Texture Upgrades Per Frame", "Textures sharpened per frame. Higher fills in detail faster.";
     texture_streaming_quality: Quality = "textureStreamingQuality", FW_ADVANCED, 28, 0x84, 0x6c37_ba4, [Low, Medium, Medium, Medium], "Texture Streaming Quality", "How far away textures load at full detail.";
-    motion_blur: bool = "motionBlur", FW_ADVANCED, 30, 0x8c, 0x6c37_c07, [On, On, On, On], "Motion Blur", "Blurs fast movement.";
+    motion_blur: bool = "motionBlur", FW_ADVANCED, 30, 0x8c, 0x6c37_c07, [On, On, On, On], "Motion Blur", "Blurs fast movement of the camera and of objects.";
     motion_blur_limit: f32 = "motionBlurLimit", FW_ADVANCED, 31, 0x90, 0x6c37_c33, [16.0, 16.0, 16.0, 16.0], "Motion Blur Limit", "Probably: the longest blur streak.";
     motion_blur_scale: f32 = "motionBlurScale", FW_ADVANCED, 32, 0x94, 0x6c37_c5f, [1.0, 1.0, 1.0, 1.5], "Motion Blur Strength", "How strong motion blur is.";
     particle_lighting_quality: Quality = "particleLightingQuality", FW_ADVANCED, 33, 0x98, 0x6c37_c8b, [Low, High, High, High], "Particle Lighting Quality", "The quality of lighting applied to particle effects.";
@@ -425,7 +425,7 @@ graphics! {
     shadow_long_shadows: bool = "shadowLongShadows", FW_ADVANCED, 46, 0xc8, 0x6c37_f35, [Off, Off, Off, Off], "Long Shadows", "Extends distant sun and moon shadows and keeps smaller objects visible in them.";
     shadow_particle_shadows: bool = "shadowParticleShadows", FW_ADVANCED, 47, 0xc9, 0x6c37_f61, [On, On, On, On], "Particle Shadows", "Choose whether particle effects such as smoke cast shadows.";
     shadow_soft_shadows: Quality = "shadowSoftShadows", FW_ADVANCED, 48, 0xcc, 0x6c37_f8d, [High, High, High, High], "Soft Shadows", "The quality of shadow edge softening.";
-    sharpen_enabled: bool = "sharpenEnabled", FW_ADVANCED, 49, 0xd0, 0x6c37_fc4, [Off, Off, Off, Off], "Built-in Sharpening", "Sharpens fine edges independently of upscaler sharpening.";
+    sharpen_enabled: bool = "sharpenEnabled", FW_ADVANCED, 49, 0xd0, 0x6c37_fc4, [Off, Off, Off, Off], "Built-In Sharpening", "Sharpens fine edges independently of upscaler sharpening.";
     ssro_sample_count: u32 = "ssroSampleCount", FW_ADVANCED, 51, 0xd8, 0x6c38_01c, [2, 2, 2, 2], "SSRO Samples", "Probably: samples for screen-space reflection occlusion.";
     terrain_quality: Quality = "terrainQuality", FW_ADVANCED, 52, 0xdc, 0x6c38_048, [Low, Medium, Medium, Medium], "Terrain Quality", "The geometric detail of the ground.";
     terrain_shadow_quality: Quality = "terrainShadowQuality", FW_ADVANCED, 53, 0xe0, 0x6c38_07f, [Medium, Medium, Medium, Medium], "Terrain Shadow Quality", "The quality of shadows cast by the ground itself.";

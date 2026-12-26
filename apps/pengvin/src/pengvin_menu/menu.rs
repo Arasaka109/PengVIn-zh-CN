@@ -86,6 +86,7 @@ pub static PENGVIN_LABEL_CSTR: &[u8] = b"PengVIn\0";
 pub static EXIT_LABEL_CSTR: &[u8] = b"Exit Game\0";
 
 static GAME_BASE: AtomicUsize = AtomicUsize::new(0);
+pub(super) static PAGE_BASE: AtomicUsize = AtomicUsize::new(0);
 static ORIG_PAGE_ON_ATTACH: AtomicUsize = AtomicUsize::new(0);
 static ORIG_PAGE_ON_DETACH: AtomicUsize = AtomicUsize::new(0);
 static PAGE_DETACH_HOOKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -822,6 +823,7 @@ unsafe extern "win64" fn hk_page_on_attach(page: usize) {
     if id == LANDING_PAGE_ID && PAGE_DETACH_HOOKED.load(Ordering::Acquire) {
         let settings = crate::settings::get();
         let skip = settings.title.skip_press_play
+            && !super::boot_screen::is_settled()
             && settings.dev.script.benchmark_flight.is_none()
             && settings.dev.keys.menu.is_none()
             && settings.dev.keys.always.is_none();
@@ -1820,6 +1822,8 @@ unsafe extern "win64" fn hk_trigger_flow_action(hash_ptr: *const u32, flow_ctx: 
 }
 
 pub(super) fn install_page_hooks(base: usize) {
+    PAGE_BASE.store(base, Ordering::Relaxed);
+    super::boot_screen::install(base);
     let detached = hook_vtable_slot(
         "fwuiPage::OnDetachFromTree",
         base + VT_FWUI_PAGE_RVA,

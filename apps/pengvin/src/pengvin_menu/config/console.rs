@@ -54,8 +54,24 @@ bindings! { s;
         draft::set_colour_filter, s.display.colour_filter;
     SID_WATER_FILTER, shared::WATER_FILTER, super::water_filter() =>
         draft::set_water_filter, s.display.water_filter;
+    SID_WINDOW_GLASS, shared::WINDOW_GLASS, super::window_glass() =>
+        draft::set_window_glass, s.display.window_glass;
+    SID_WINDOW_GLASS_STRENGTH, shared::WINDOW_GLASS_STRENGTH, super::window_glass_strength() =>
+        draft::set_window_glass_strength, step(s.display.window_glass_strength.get(), crate::settings::GlassStrength::STEPS[2])?;
+    SID_WINDOW_GLASS_DISTANCE, shared::WINDOW_GLASS_DISTANCE, super::window_glass_distance() =>
+        draft::set_window_glass_distance, step(s.display.window_glass_distance.get(), crate::settings::GlassDistance::STEPS[2])?;
     SID_FOG_SMOOTHING, shared::FOG_SMOOTHING, FogSmoothing::running() =>
         draft::set_fog_smoothing, s.display.fog_smoothing as i32;
+    SID_RAY_REGENERATION, shared::RAY_REGENERATION, super::ray_regeneration() =>
+        draft::set_ray_regeneration, s.display.ray_regeneration;
+    SID_REGENERATION_QUALITY, shared::REGENERATION_QUALITY, shared::quality_of(super::regeneration_quality()) =>
+        draft::set_regeneration_quality, shared::quality_index(s.display.regeneration_quality);
+    SID_FULL_REFLECTIONS, shared::FULL_REFLECTIONS, super::full_reflections() =>
+        draft::set_full_reflections, s.display.full_reflections;
+    SID_CAR_PAINT, shared::CAR_PAINT, super::car_paint() =>
+        draft::set_car_paint, s.display.car_paint;
+    SID_CAR_PAINT_STRENGTH, shared::CAR_PAINT_STRENGTH, super::car_paint_strength() =>
+        draft::set_car_paint_strength, step(s.display.car_paint_strength.get(), crate::settings::PaintStrength::STEPS[2])?;
     SID_GAMMA, shared::GAMMA, super::gamma() as u32 =>
         draft::set_gamma, required(s.display.gamma)?.title() as f32;
     SID_FOV_THIRD_FOOT, shared::FOV[0], live_fov(Cam::ThirdFoot) =>
@@ -312,9 +328,6 @@ fn validate(sid: u32, settings: &Settings) -> Result<(), String> {
             return Err("Turn off upscaling to change anti-aliasing.".into());
         }
         SID_RAY_TRACING | SID_RT_REFLECTIONS..=SID_RT_SHADOWS => {
-            if !display.load_ray_tracing {
-                return Err("Ray tracing was disabled at launch.".into());
-            }
             if sid != SID_RAY_TRACING && display.ray_tracing != RayTracing::Custom {
                 return Err("Choose Custom ray tracing to change individual effects.".into());
             }

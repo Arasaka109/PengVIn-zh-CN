@@ -388,8 +388,8 @@ fn offer(
     {
         use pengvin_game::frame_rate::{Interval, title_rate};
         let limit = match display.frame_interval {
-            Interval::Title => en("Title default").into(),
-            Interval::Ms(0.) => en("Uncapped").into(),
+            Interval::Title => pengvin_core::config::TITLE_DEFAULT.into(),
+            Interval::Ms(0.) => Interval::UNCAPPED.into(),
             Interval::Ms(ms) => format!("{} FPS", title_rate(ms)),
         };
         let inherits = |key: &str| {

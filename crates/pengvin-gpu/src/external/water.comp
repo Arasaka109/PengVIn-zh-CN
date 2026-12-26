@@ -154,7 +154,7 @@ void main() {
     }
     barrier();
 #if WHOLE
-    imageStore(surfacesAfter, q, texelFetch(surfaces, q, 0));
+    if (all(lessThan(q, size))) imageStore(surfacesAfter, q, texelFetch(surfaces, q, 0));
 #endif
     if (!water) {
         imageStore(after, q, vec4(0.0));

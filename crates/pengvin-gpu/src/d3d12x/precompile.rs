@@ -2096,6 +2096,61 @@ fn watch(
     }
 }
 
+const JOINED_WORK: u64 = 60_000;
+
+fn join_hits(shared: &Arc<Shared>, updates: &mpsc::Receiver<()>, note: &mut impl FnMut(&str), progress: &mut impl FnMut(&Progress)) {
+    let wanted = pipeline::hits::planned();
+    if wanted.is_empty() {
+        return;
+    }
+    let started = Instant::now();
+    let programs = &shared.programs;
+    let ids: HashSet<u32> = wanted.iter().flatten().copied().collect();
+    let entries: Vec<usize> = (0..programs.db.compute_count()).collect();
+    let found = chunked(&entries, |&k| {
+        let cs = shipped_compute(programs, k)?;
+        let id = pengvin_shader::spirv::program_id(&cs.code);
+        ids.contains(&id).then_some((id, cs))
+    });
+    let known: HashMap<u32, NativeProgram> = match found {
+        Ok(found) => found.into_iter().flatten().collect(),
+        Err(why) => return note(&format!("ray hits are joined while you play: {why}")),
+    };
+    let families: Vec<_> = wanted
+        .iter()
+        .filter_map(|ids| pipeline::hits::Planned::of(ids.iter().filter_map(|id| known.get(id).cloned()).collect()))
+        .collect();
+    let count = families.len();
+    if count == 0 {
+        return;
+    }
+    shared.total.fetch_add(count, Ordering::Relaxed);
+    shared.counts.work_total.fetch_add(count as u64 * JOINED_WORK, Ordering::Relaxed);
+    families.iter().flat_map(|family| family.parts()).for_each(compiler::submit);
+    let joined = Arc::new(AtomicUsize::new(0));
+    for family in families {
+        let (one, joined) = (Arc::clone(shared), Arc::clone(&joined));
+        compiler::submit(move || {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| family.make())) {
+                Ok(Ok(programs)) => {
+                    joined.fetch_add(programs, Ordering::Relaxed);
+                }
+                Ok(Err(why)) => tracing::warn!(%why, "a family of ray hits is left for the title to join"),
+                Err(_) => tracing::error!("a family of ray hits panicked and is left for the title to join"),
+            }
+            one.counts.finish(JOINED_WORK);
+            let _ = one.tick.try_send(());
+        });
+    }
+    let end = shared.counts.done.load(Ordering::Relaxed) + count;
+    watch(shared, updates, note, progress, |p, _| p.done >= end.min(p.total));
+    note(&format!(
+        "{} ray hit programs joined into {count} shaders in {:.0}s",
+        joined.load(Ordering::Relaxed),
+        started.elapsed().as_secs_f64()
+    ));
+}
+
 fn conclude(report: &mut Report, vk: &super::backend::VkBackend, c: &Counts, note: &mut impl FnMut(&str)) {
     report.object_store = super::backend::object_store_stats();
     if let Some(catalog) = &vk.object_store.catalog {
@@ -4789,6 +4844,7 @@ pub fn run(
     for job in fallback {
         run_serial(job);
     }
+    join_hits(&shared, &updates, &mut note, &mut progress);
     progress(&shared.progress());
     drop(building);
     let _finalize = span_us("prep.finalize_us");

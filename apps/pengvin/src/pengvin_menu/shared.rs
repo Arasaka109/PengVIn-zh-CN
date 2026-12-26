@@ -79,7 +79,15 @@ keys! {
     VIGNETTE = "display.vignette";
     COLOUR_FILTER = "display.colour_filter";
     WATER_FILTER = "display.water_filter";
+    WINDOW_GLASS = "display.window_glass";
+    WINDOW_GLASS_STRENGTH = "display.window_glass_strength";
+    WINDOW_GLASS_DISTANCE = "display.window_glass_distance";
     FOG_SMOOTHING = crate::settings::FogSmoothing::KEY;
+    RAY_REGENERATION = "display.ray_regeneration";
+    REGENERATION_QUALITY = "display.regeneration_quality";
+    FULL_REFLECTIONS = "display.full_reflections";
+    CAR_PAINT = "display.car_paint";
+    CAR_PAINT_STRENGTH = "display.car_paint_strength";
     ADVANCED_GRAPHICS = "display.advanced_graphics";
     DEPTH_OF_FIELD = "display.depth_of_field";
     TEXTURE_DETAIL = crate::settings::TextureDetail::KEY;
@@ -163,7 +171,7 @@ const OLD_OUTPUTS: [(Output, &str); 9] = [
 
 /// The frame rate caps the launcher offers: a label and the least milliseconds between frames.
 pub const RATES: [(&str, f64); 10] = [
-    ("Uncapped", 0.0),
+    (Interval::UNCAPPED, 0.0),
     ("240 FPS", 1000.0 / 240.0),
     ("144 FPS", 1000.0 / 144.0),
     ("120 FPS", 1000.0 / 120.0),
@@ -225,7 +233,7 @@ pub fn slider_position(interval: Interval) -> f32 {
     }
 }
 
-/// The cap a slider position sets: 1000 / FPS ms of the cap there, or 0 (Unlocked) past the top.
+/// The cap a slider position sets: 1000 / FPS ms of the cap there, or 0 (Uncapped) past the top.
 pub fn slider_interval(position: f32) -> Interval {
     let caps = slider_caps();
     match position.is_finite().then(|| position.round().max(0.0) as usize).and_then(|i| caps.get(i)) {
@@ -249,11 +257,11 @@ pub fn slider_holds(interval: Interval) -> bool {
     same_interval(slider_interval(slider_position(interval)), interval)
 }
 
-/// The name of a frame rate cap: "Unlocked", "60 FPS", or the config's own value when it is no whole FPS.
+/// The name of a frame rate cap: "Uncapped", "60 FPS", or the config's own value when it is no whole FPS.
 pub fn rate_name(interval: Interval) -> String {
     match interval {
-        Interval::Title => "Title timing".to_owned(),
-        Interval::Ms(ms) if ms <= 0.0 => "Unlocked".to_owned(),
+        Interval::Title => pengvin_core::config::TITLE_DEFAULT.to_owned(),
+        Interval::Ms(ms) if ms <= 0.0 => Interval::UNCAPPED.to_owned(),
         Interval::Ms(ms) => {
             let fps = (1000.0 / ms).round();
             if same_interval(Interval::Ms(1000.0 / fps), interval) { format!("{fps} FPS") } else { format!("{ms} ms") }
@@ -299,12 +307,17 @@ impl<T: Copy> Rows<T> {
     }
 }
 
+/// The name of the output size that follows the screen, as the aspect ratio's.
+pub fn match_monitor() -> &'static str {
+    crate::settings::AspectRatio::Auto.label()
+}
+
 /// The output rows: None (the monitor's size), the common sizes of `aspect`, then each of `configs` (the run's value,
 /// and what a reset goes back to) as a row of its own when it is none of those.
 pub fn output_rows(aspect: f32, configs: &[Option<Output>]) -> Rows<Option<Output>> {
     let mut values: Vec<Option<Output>> = vec![None];
     values.extend(common_sizes(aspect).iter().map(|&(w, h)| Some(Output::Size(w, h))));
-    let mut labels: Vec<String> = vec!["Match monitor".to_owned()];
+    let mut labels: Vec<String> = vec![match_monitor().to_owned()];
     labels.extend(values[1..].iter().flatten().map(Output::to_string));
     for &config in configs {
         if let Some(output @ Output::Size(..)) = config
@@ -337,7 +350,7 @@ pub fn rate_waits_for_restart(picked: Interval, booted: Interval) -> bool {
     matches!((picked, booted), (Interval::Title, Interval::Ms(_)))
 }
 
-/// The row of `output`; an older "monitor" value stands on Match monitor.
+/// The row of `output`; an older "monitor" value stands on Match Monitor.
 pub fn output_index(rows: &Rows<Option<Output>>, output: Option<Output>) -> usize {
     rows.index(output.filter(|output| *output != Output::Monitor), |a, b| a == b)
 }
@@ -357,6 +370,11 @@ pub fn title_rate(interval: Interval) -> Option<u32> {
 
 pub fn quality_index(quality: Fsr4Preset) -> i32 {
     Fsr4Preset::ALL.iter().position(|&row| row == quality).map_or(2, |at| at as i32)
+}
+
+/// The row of the quality whose scale is in use.
+pub fn running_quality(runs_at: fn(f32) -> bool) -> i32 {
+    quality_index(Fsr4Preset::ALL.into_iter().find(|quality| runs_at(quality.scale())).unwrap_or(Fsr4Preset::Performance))
 }
 
 pub fn quality_of(index: i32) -> Fsr4Preset {

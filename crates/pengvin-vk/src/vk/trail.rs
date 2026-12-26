@@ -13,7 +13,7 @@ use super::tape;
 mod slots;
 pub use slots::Slots;
 
-const TAKES: usize = 1 << 11;
+pub const TAKES: usize = 1 << 11;
 const BLOCKS: usize = 1 << 12;
 const STEPS: usize = 32;
 const HELD: usize = 64;

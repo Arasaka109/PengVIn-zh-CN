@@ -702,6 +702,7 @@ shaders! {
         architectures: &[Architecture::Nvk],
         lds_dwords: 0,
         uses_raw_desc: false,
+        samplers: &[[0x92, 0x00c0_0000, 0x1400_0000, 0]],
     }
 
     prop_foliage_nvk_branches("foliage_meshlets.comp", ["-DBRANCHES"]) {
@@ -711,6 +712,7 @@ shaders! {
         lds_dwords: 0,
         uses_raw_desc: false,
         explicit: true,
+        samplers: &[[0x92, 0x00c0_0000, 0x1400_0000, 0]],
     }
 
     prop_foliage_nvk_wind("foliage_meshlets.comp", ["-DWIND"]) {
@@ -730,6 +732,7 @@ shaders! {
         architectures: &[Architecture::NvkHeap],
         lds_dwords: 0,
         uses_raw_desc: false,
+        samplers: &[[0x92, 0x00c0_0000, 0x1400_0000, 0]],
     }
 
     prop_foliage_nvk_heap_branches("foliage_meshlets.comp", ["-DBRANCHES", "-DPENGVIN_NVK_HEAP"]) {
@@ -739,6 +742,7 @@ shaders! {
         lds_dwords: 0,
         uses_raw_desc: false,
         explicit: true,
+        samplers: &[[0x92, 0x00c0_0000, 0x1400_0000, 0]],
     }
 
     prop_foliage_nvk_heap_wind("foliage_meshlets.comp", ["-DWIND", "-DPENGVIN_NVK_HEAP"]) {
@@ -758,6 +762,7 @@ shaders! {
         architectures: &[Architecture::Nvk],
         lds_dwords: 0,
         uses_raw_desc: false,
+        samplers: &[[0x92, 0x00c0_0000, 0x1400_0000, 0]],
     }
 
     skinned_foliage_nvk_branches("foliage_meshlets.comp", ["-DSKINNED", "-DBRANCHES"]) {
@@ -767,6 +772,7 @@ shaders! {
         lds_dwords: 0,
         uses_raw_desc: false,
         explicit: true,
+        samplers: &[[0x92, 0x00c0_0000, 0x1400_0000, 0]],
     }
 
     skinned_foliage_nvk_wind("foliage_meshlets.comp", ["-DSKINNED", "-DWIND"]) {
@@ -786,6 +792,7 @@ shaders! {
         architectures: &[Architecture::NvkHeap],
         lds_dwords: 0,
         uses_raw_desc: false,
+        samplers: &[[0x92, 0x00c0_0000, 0x1400_0000, 0]],
     }
 
     skinned_foliage_nvk_heap_branches("foliage_meshlets.comp", ["-DSKINNED", "-DBRANCHES", "-DPENGVIN_NVK_HEAP"]) {
@@ -795,6 +802,7 @@ shaders! {
         lds_dwords: 0,
         uses_raw_desc: false,
         explicit: true,
+        samplers: &[[0x92, 0x00c0_0000, 0x1400_0000, 0]],
     }
 
     skinned_foliage_nvk_heap_wind("foliage_meshlets.comp", ["-DSKINNED", "-DWIND", "-DPENGVIN_NVK_HEAP"]) {
@@ -814,6 +822,7 @@ shaders! {
         architectures: &[Architecture::Nvk],
         lds_dwords: 0,
         uses_raw_desc: false,
+        samplers: &[[0x92, 0x00c0_0000, 0x1400_0000, 0]],
     }
 
     foliage_shadow_nvk_branches("foliage_meshlets.comp", ["-DSHADOW", "-DBRANCHES"]) {
@@ -823,6 +832,7 @@ shaders! {
         lds_dwords: 0,
         uses_raw_desc: false,
         explicit: true,
+        samplers: &[[0x92, 0x00c0_0000, 0x1400_0000, 0]],
     }
 
     foliage_shadow_nvk_wind("foliage_meshlets.comp", ["-DSHADOW", "-DWIND"]) {
@@ -842,6 +852,7 @@ shaders! {
         architectures: &[Architecture::NvkHeap],
         lds_dwords: 0,
         uses_raw_desc: false,
+        samplers: &[[0x92, 0x00c0_0000, 0x1400_0000, 0]],
     }
 
     foliage_shadow_nvk_heap_branches("foliage_meshlets.comp", ["-DSHADOW", "-DBRANCHES", "-DPENGVIN_NVK_HEAP"]) {
@@ -851,6 +862,7 @@ shaders! {
         lds_dwords: 0,
         uses_raw_desc: false,
         explicit: true,
+        samplers: &[[0x92, 0x00c0_0000, 0x1400_0000, 0]],
     }
 
     foliage_shadow_nvk_heap_wind("foliage_meshlets.comp", ["-DSHADOW", "-DWIND", "-DPENGVIN_NVK_HEAP"]) {

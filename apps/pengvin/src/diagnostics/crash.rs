@@ -978,7 +978,7 @@ impl Collector {
 
     fn related(&self, state: &State) -> Vec<String> {
         let fast = self.options.fast_simulation;
-        let setting = fast.then(|| "Fast simulation".to_owned());
+        let setting = fast.then(|| "Fast Simulation".to_owned());
         state.related.iter().cloned().chain(setting).collect()
     }
 

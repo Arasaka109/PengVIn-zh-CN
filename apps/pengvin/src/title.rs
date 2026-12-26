@@ -424,7 +424,7 @@ fn resolve(discovery: Discovery<'_>) -> Result<(LaunchPlan<'_>, Vec<u8>)> {
         shadows: settings.rt_shadow_passes(),
         small_light_occlusion: settings.dev.small_light_occlusion,
     };
-    let rr_dir = (execute && settings.amd_ray_regeneration()).then(|| settings.paths.ray_regeneration());
+    let rr_dir = (execute && settings.prepares_ray_regeneration()).then(|| settings.paths.ray_regeneration());
     let require_rr = execute && display.ray_regeneration && settings.dev.script.benchmark_flight.is_some();
     if require_rr && rr_dir.is_none() {
         anyhow::bail!("AMD Ray Regeneration unavailable for this benchmark");
@@ -504,6 +504,7 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
         let run = &settings.run;
         let smart = run.precompile == crate::settings::Precompile::Smart && !plan.services.route;
         pengvin_gpu::d3d12x::warm_objects(run.warm_objects, title_dir, smart);
+        pengvin_gpu::d3d12x::open_shader_catalog();
     }
     if execute && let Some(set) = &settings.dev.title_set {
         let shadow = settings.paths.cache.join(format!("{:08X}/title-set", title.id));
@@ -537,6 +538,9 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
     if settings.sharpens_sun_shadows() && let Some(game) = exe.parent() {
         pengvin_gpu::d3d12x::sun_rays::configure(game, settings.reconstructs_rays());
     }
+    if settings.smooths_reflection_shadows() {
+        pengvin_shader::hit_sun::smoothen();
+    }
     let fsr4 = if xess && !shared {
         pengvin_hle::modules::fidelityfx::xess::ask(&settings.paths.xess(), &settings.paths.fsr4(), display.upscaler_quality)
             .map_err(anyhow::Error::msg).inspect_err(startup_error(StartupStep::Upscaler))?;
@@ -546,18 +550,21 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
     } else {
         None
     };
+    let grows_main_heap = !plan.memory.integrated && crate::run::plan::available_ram_mib() >= MAIN_HEAP_ROOM_FROM_MIB;
+    if execute {
+        pengvin_hle::modules::dstorage::read_ahead(settings.paths.cache.join("last-load"));
+    }
     if let Some(selection) = plan.graphics.selection {
         if let Some(adapter) = selection.adapter() {
             crate::shared_memory::start(&adapter);
         }
         selection.activate();
         pengvin_gpu::vk::VkContext::global().inspect_err(other_driver).inspect_err(startup_error(StartupStep::Adapter))?;
+        if execute {
+            pengvin_gpu::um::gather_ahead(&pengvin_game::main_heap::sizes(plan.memory.series_s, grows_main_heap));
+        }
         if pengvin_hle::modules::bvh_builder::enable_if_supported() {
-            if pengvin_gpu::host_rt::ray_tracing_loaded() {
-                println!("ray tracing    host acceleration structures (XboxBvhBuilder.dll replaced)");
-            } else {
-                println!("ray tracing    unloaded (XboxBvhBuilder.dll sizing only, BVH work skipped)");
-            }
+            println!("ray tracing    host acceleration structures (XboxBvhBuilder.dll replaced)");
         } else {
             println!("ray tracing    the console's BVH, built by the title's XboxBvhBuilder.dll");
         }
@@ -708,6 +715,7 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
     let output = plan.display.output;
     let minimum = plan.memory.heavy_graphics.then(pengvin_game::pool_sizes::high_graphics_minimum);
     unsafe { pengvin_game::transient_pages::install(base, size) }?;
+    unsafe { pengvin_game::loading::install(base, size) }?;
     let applied = match (plan.display.menu, output) {
         (Some(st), Some((w, h))) if st.use_vi_ultrawide => pengvin_game::ultrawide::apply_boot_patches(
             base, w, h, st.aspect_override, f64::from(st.hud_scale), st.native_pool, minimum,
@@ -764,7 +772,7 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
     if slot2_active {
         unsafe { pengvin_game::pool_sizes::add_slot2_room(base, size) };
     }
-    if !integrated && crate::run::plan::available_ram_mib() >= MAIN_HEAP_ROOM_FROM_MIB {
+    if grows_main_heap {
         unsafe { pengvin_game::main_heap::grow(base, size) }?;
     }
     if let Some(menu) = plan.display.menu {
@@ -799,9 +807,7 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
         pengvin_game::cull_area::apply(base, size);
         pengvin_game::ray_instances::install(base, size, pengvin_gpu::host_rt::told_instances);
         let full = crate::settings::get().full_reflections();
-        if display.load_ray_tracing || pengvin_gpu::external::raw::offered() {
-            pengvin_game::raw_reflections::install(base, size, full, pengvin_gpu::external::raw::begin);
-        }
+        pengvin_game::raw_reflections::install(base, size, full, pengvin_gpu::external::raw::begin);
         pengvin_game::scene_pool::apply(base, size)?;
         pengvin_game::entity_components::install(base, size);
         pengvin_game::entity_lookup::install(base, size);
@@ -841,6 +847,11 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
                 .map_err(|why| anyhow::anyhow!("could not install directional shadows: {why}"))?;
         }
         sun.map_fields(&mut fields);
+        if crate::settings::get().sharpens_reflection_shadows() {
+            // SAFETY: as above.
+            unsafe { crate::shadows::sharpen_reflected(base) }
+                .map_err(|why| anyhow::anyhow!("could not install shadows in reflections: {why}"))?;
+        }
         tracing::info!(?sun, "directional shadows at startup");
     } else if sun.needs_hooks() {
         tracing::warn!("enhanced directional shadows require the verified retail build");
@@ -1021,6 +1032,10 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
     let display = &settings.display;
     crate::vignette::set(display.vignette);
     pengvin_gpu::vk::compose::grade::set(display.colour_filter);
+    pengvin_gpu::external::rr::edit_glass(|glass| {
+        (glass.on, glass.strength, glass.meters) = (display.window_glass, display.window_glass_strength.get(), display.window_glass_distance.get());
+    });
+    pengvin_gpu::external::rr::edit_paint(|paint| (paint.on, paint.strength) = (display.car_paint, display.car_paint_strength.get()));
     pengvin_gpu::external::water::set(display.water_filter);
     display.fog_smoothing.apply();
     display.menu_frame_rate.apply();
@@ -1335,6 +1350,7 @@ fn play(Prepared { title, graphics: _graphics, services }: Prepared) -> Result<(
             )
             .map_err(anyhow::Error::msg)?;
             pengvin_linux::thread::prefer_latency();
+            pengvin_win32::time::hurry_polls(pengvin_game::loading::hurries);
             let (low, high) = stack_bounds();
             let teb = pengvin_loader::TebPeb::enter(low, high)?;
             let ran = pengvin_win32::thread::run_catching_exit(|| -> Result<u32> {
@@ -1355,13 +1371,15 @@ fn play(Prepared { title, graphics: _graphics, services }: Prepared) -> Result<(
                     println!("attached       {name}");
                 }
                 if let Some(rr_dir) = rr_dir {
-                    pengvin_gpu::external::rr::filter_full_size(crate::settings::get().display.full_regeneration);
+                    pengvin_gpu::external::rr::filter_scale(crate::settings::get().display.regeneration_quality.scale());
                     if let Err(why) = pengvin_hle::modules::fidelityfx::rr::attach(&rr_dir) {
                         if require_rr {
                             anyhow::bail!("AMD Ray Regeneration unavailable: {why}");
                         }
                         tracing::warn!(%why, "AMD Ray Regeneration unavailable");
                         pengvin_gpu::external::rr::unavailable();
+                    } else {
+                        pengvin_gpu::external::rr::switch(crate::settings::get().amd_ray_regeneration());
                     }
                 }
                 if let Some(what) = pengvin_hle::modules::fidelityfx::attach().map_err(|why| anyhow::anyhow!("upscaler: {why}"))? {

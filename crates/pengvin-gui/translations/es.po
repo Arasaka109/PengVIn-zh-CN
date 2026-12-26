@@ -61,7 +61,7 @@ msgid "System default"
 msgstr "Igual que el sistema"
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "Console mode"
+msgid "Console Mode"
 msgstr "Modo consola"
 
 #: crates/pengvin-gui/ui/app.slint
@@ -158,6 +158,10 @@ msgstr "Archivos, carpetas y último registro"
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Title folder"
+msgstr "Carpeta del juego"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Title Folder"
 msgstr "Carpeta del juego"
 
 #: crates/pengvin-gui/ui/app.slint
@@ -386,6 +390,10 @@ msgstr "Elegir {setting}"
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Key bindings"
+msgstr "Asignación de teclas"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Key Bindings"
 msgstr "Asignación de teclas"
 
 #: crates/pengvin-gui/ui/app.slint
@@ -801,46 +809,6 @@ msgid "A card not fully seated, a riser cable, or dirty contacts, which make the
 msgstr "Una tarjeta mal encajada, un cable riser o contactos sucios, que hacen que la conexión sea más estrecha."
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "Shop"
-msgstr "Tienda"
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Street"
-msgstr "Calle"
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Waterfront"
-msgstr "Paseo marítimo"
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Turn off ray tracing?"
-msgstr "¿Desactivar el trazado de rayos?"
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Lighting, reflections and shadows will look far worse. Only use this on a very low-end PC that can't run the title otherwise."
-msgstr "La iluminación, los reflejos y las sombras se verán mucho peor. Úsalo solo en un PC muy básico que no pueda mover el juego de otra forma."
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Saves about 500 MB of video memory"
-msgstr "Ahorra unos 500 MB de memoria de video"
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Place"
-msgstr "Lugar"
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Ray tracing on"
-msgstr "Trazado de rayos activado"
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Ray tracing off"
-msgstr "Trazado de rayos desactivado"
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Keep ray tracing"
-msgstr "Mantener el trazado de rayos"
-
-#: crates/pengvin-gui/ui/app.slint
 msgid "NVIDIA support is not ready to play"
 msgstr "El soporte para NVIDIA aún no sirve para jugar"
 
@@ -1013,6 +981,10 @@ msgid "Graphics card"
 msgstr "Tarjeta gráfica"
 
 #: crates/pengvin-gui/ui/app.slint
+msgid "Graphics Card"
+msgstr "Tarjeta gráfica"
+
+#: crates/pengvin-gui/ui/app.slint
 msgid "Display"
 msgstr "Pantalla"
 
@@ -1070,6 +1042,10 @@ msgstr "Escalador"
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Upscaler quality"
+msgstr "Calidad del escalado"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Upscaler Quality"
 msgstr "Calidad del escalado"
 
 #: crates/pengvin-gui/ui/app.slint
@@ -1450,6 +1426,10 @@ msgstr "Empezar «Hora punta»"
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Frame generation"
+msgstr "Generación de fotogramas"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Frame Generation"
 msgstr "Generación de fotogramas"
 
 #: crates/pengvin-gui/ui/app.slint
@@ -2186,6 +2166,10 @@ msgstr "Elegir carpeta"
 
 #: crates/pengvin-gui/ui/mods.slint
 msgid "Run logs"
+msgstr "Registros"
+
+#: crates/pengvin-gui/ui/mods.slint
+msgid "Run Logs"
 msgstr "Registros"
 
 #: crates/pengvin-gui/ui/mods.slint
@@ -4077,12 +4061,12 @@ msgid "Cleaning up more ray-traced effects can take extra GPU time."
 msgstr "Limpiar más efectos de trazado de rayos puede llevar más tiempo de GPU."
 
 #: apps/pengvin/src/graphics_ui/impact.rs
-msgid "Keeps slightly finer detail in full-resolution reflections, such as in puddles."
-msgstr "Conserva un poco más de detalle en los reflejos a resolución completa, como en charcos."
+msgid "Keeps finer detail in full-resolution reflections, such as in puddles."
+msgstr "Conserva más detalle en los reflejos a resolución completa, como en charcos."
 
 #: apps/pengvin/src/graphics_ui/impact.rs
-msgid "Cleaning up those reflections takes more than twice the GPU time."
-msgstr "Limpiar esos reflejos lleva más del doble de tiempo de GPU."
+msgid "Native AA takes more than twice the GPU time of Performance to clean up those reflections."
+msgstr "AA nativo lleva más del doble de tiempo de GPU que Rendimiento para limpiar esos reflejos."
 
 #: apps/pengvin/src/graphics_ui/impact.rs
 msgid "With upscaling off, TAA smooths jagged edges but can soften moving detail."
@@ -4117,7 +4101,7 @@ msgid "Each step down saves a little GPU time."
 msgstr "Cada nivel que bajas ahorra un poco de tiempo de GPU."
 
 #: apps/pengvin/src/graphics_ui/impact.rs
-msgid "Changes colours and contrast, most visible in skin tones and shaded areas."
+msgid "Changes colors and contrast, most visible in skin tones and shaded areas."
 msgstr "Cambia los colores y el contraste, sobre todo en la piel y las zonas en sombra."
 
 #: apps/pengvin/src/graphics_ui/impact.rs
@@ -4125,15 +4109,15 @@ msgid "The model still runs at every style, so expect little change in FPS."
 msgstr "El modelo se usa igual con todos los estilos, así que los FPS cambian poco."
 
 #: apps/pengvin/src/graphics_ui/impact.rs
-msgid "Applies the style's colour palette as well as its texture treatment."
+msgid "Applies the style's color palette as well as its texture treatment."
 msgstr "Aplica la paleta de colores del estilo además de su tratamiento de texturas."
 
 #: apps/pengvin/src/graphics_ui/impact.rs
-msgid "The colour adjustment adds a small amount of GPU work."
+msgid "The color adjustment adds a small amount of GPU work."
 msgstr "El ajuste de color añade un poco de trabajo a la GPU."
 
 #: apps/pengvin/src/graphics_ui/impact.rs
-msgid "Aims to keep the same colours and contrast with a faster grading method."
+msgid "Aims to keep the same colors and contrast with a faster grading method."
 msgstr "Busca los mismos colores y contraste con un método más rápido."
 
 #: apps/pengvin/src/graphics_ui/impact.rs
@@ -4141,7 +4125,7 @@ msgid "Can save GPU time when style grading is on."
 msgstr "Puede ahorrar tiempo de GPU con la gradación de estilo activada."
 
 #: apps/pengvin/src/graphics_ui/impact.rs
-msgid "Blends in more or less of the enhanced image, including colour and texture."
+msgid "Blends in more or less of the enhanced image, including color and texture."
 msgstr "Mezcla más o menos de la imagen mejorada, incluidos el color y la textura."
 
 #: apps/pengvin/src/graphics_ui/impact.rs
@@ -4309,14 +4293,6 @@ msgid "Frames that would miss a refresh can be skipped, limiting displayed FPS."
 msgstr "Los fotogramas que no lleguen al refresco pueden saltarse, lo que limita los FPS mostrados."
 
 #: apps/pengvin/src/graphics_ui/impact.rs
-msgid "Off removes ray-traced light, shadows and reflections until the next launch."
-msgstr "Desactivado quita la luz, las sombras y los reflejos con trazado de rayos hasta el próximo inicio."
-
-#: apps/pengvin/src/graphics_ui/impact.rs
-msgid "Skipping ray data frees more video memory than switching to Minimal."
-msgstr "No cargar los datos de rayos libera más memoria de video que cambiar a Mínimo."
-
-#: apps/pengvin/src/graphics_ui/impact.rs
 msgid "Minimal keeps nearby reflections, while Custom lets you pick individual effects."
 msgstr "Mínimo conserva los reflejos cercanos; Personalizado te deja elegir cada efecto."
 
@@ -4333,7 +4309,7 @@ msgid "Wet streets can cost more GPU time when many surfaces reflect the scene."
 msgstr "Las calles mojadas pueden costar más tiempo de GPU si muchas superficies reflejan la escena."
 
 #: apps/pengvin/src/graphics_ui/impact.rs
-msgid "Bounces colour from sunlit walls into shade, adding depth to covered areas."
+msgid "Bounces color from sunlit walls into shade, adding depth to covered areas."
 msgstr "Lleva a la sombra el color que rebota de muros soleados y da profundidad a zonas cubiertas."
 
 #: apps/pengvin/src/graphics_ui/impact.rs
@@ -4397,7 +4373,7 @@ msgid "Skipping small objects can ease CPU and GPU load in busy scenes."
 msgstr "Saltarse objetos pequeños puede aliviar la CPU y la GPU en escenas cargadas."
 
 #: apps/pengvin/src/graphics_ui/impact.rs
-msgid "Darkens the corners and adds a colour gradient around the edge of the screen."
+msgid "Darkens the corners and adds a color gradient around the edge of the screen."
 msgstr "Oscurece las esquinas y añade un degradado de color en el borde de la pantalla."
 
 #: apps/pengvin/src/graphics_ui/impact.rs
@@ -4441,7 +4417,7 @@ msgid "Neutralises the yellow-green cast so whites and greys look less warm."
 msgstr "Neutraliza el tono amarillo verdoso para que blancos y grises se vean menos cálidos."
 
 #: apps/pengvin/src/graphics_ui/impact.rs
-msgid "Changing the colour balance has little effect on FPS."
+msgid "Changing the color balance has little effect on FPS."
 msgstr "Cambiar el balance de color afecta poco a los FPS."
 
 #: apps/pengvin/src/graphics_ui/impact.rs
@@ -4477,7 +4453,7 @@ msgid "Higher settings take more GPU time when many lights are in view."
 msgstr "Los valores altos llevan más tiempo de GPU cuando se ven muchas luces."
 
 #: apps/pengvin/src/graphics_ui/impact.rs
-msgid "With ray-traced lighting on, improves the colour and detail of light in shade."
+msgid "With ray-traced lighting on, improves the color and detail of light in shade."
 msgstr "Con luz de trazado de rayos, mejora el color y el detalle de la luz en la sombra."
 
 #: apps/pengvin/src/graphics_ui/impact.rs
@@ -4589,11 +4565,11 @@ msgid "Layered transparent surfaces can add GPU work when casting shadows."
 msgstr "Las superficies transparentes en capas pueden dar más trabajo a la GPU al dar sombra."
 
 #: apps/pengvin/src/graphics_ui/impact.rs
-msgid "Lets coloured glass cast a matching tint on the ground behind it."
+msgid "Lets colored glass cast a matching tint on the ground behind it."
 msgstr "Permite que el vidrio de color tiña el suelo que tiene detrás."
 
 #: apps/pengvin/src/graphics_ui/impact.rs
-msgid "Adding colour costs a little GPU time where light passes through glass."
+msgid "Adding color costs a little GPU time where light passes through glass."
 msgstr "Añadir color cuesta un poco de tiempo de GPU donde la luz atraviesa vidrio."
 
 #: apps/pengvin/src/graphics_ui/impact.rs
@@ -5125,7 +5101,7 @@ msgid "Adds work at startup to avoid pauses the next time those effects appear."
 msgstr "Añade trabajo al inicio para evitar pausas la próxima vez que aparezcan esos efectos."
 
 #: apps/pengvin/src/graphics_ui/impact.rs
-msgid "Uses faster shaders designed to keep the same colours, lighting and effects."
+msgid "Uses faster shaders designed to keep the same colors, lighting and effects."
 msgstr "Usa shaders más rápidos pensados para dar los mismos colores, luces y efectos."
 
 #: apps/pengvin/src/graphics_ui/suggested.rs
@@ -5153,7 +5129,7 @@ msgid "Shadows"
 msgstr "Sombras"
 
 #: apps/pengvin/src/graphics_ui.rs
-msgid "Ray tracing quality"
+msgid "Ray Tracing Quality"
 msgstr "Calidad del trazado de rayos"
 
 #: apps/pengvin/src/graphics_ui.rs
@@ -5165,7 +5141,7 @@ msgid "World"
 msgstr "Mundo"
 
 #: apps/pengvin/src/graphics_ui.rs
-msgid "Characters and effects"
+msgid "Characters and Effects"
 msgstr "Personajes y efectos"
 
 #: apps/pengvin/src/graphics_ui.rs
@@ -5173,7 +5149,7 @@ msgid "Water"
 msgstr "Agua"
 
 #: apps/pengvin/src/graphics_ui.rs
-msgid "Image and performance"
+msgid "Image and Performance"
 msgstr "Imagen y rendimiento"
 
 #: apps/pengvin/src/graphics_ui.rs
@@ -5409,6 +5385,10 @@ msgid "Anti-aliasing"
 msgstr "Antialiasing"
 
 #: apps/pengvin/src/gui/details.rs
+msgid "Anti-Aliasing"
+msgstr "Antialiasing"
+
+#: apps/pengvin/src/gui/details.rs
 msgid "Motion blur"
 msgstr "Desenfoque de movimiento"
 
@@ -5581,7 +5561,7 @@ msgid "Route"
 msgstr "Ruta"
 
 #: apps/pengvin/src/gui/experiments.rs
-msgid "Title default"
+msgid "Title Default"
 msgstr "Valor del juego"
 
 #: apps/pengvin/src/gui/experiments.rs
@@ -5598,6 +5578,10 @@ msgstr "Preparados antes de medir"
 
 #: apps/pengvin/src/gui/experiments.rs
 msgid "Shader cache"
+msgstr "Caché de shaders"
+
+#: apps/pengvin/src/gui/experiments.rs
+msgid "Shader Cache"
 msgstr "Caché de shaders"
 
 #: apps/pengvin/src/gui/experiments.rs
@@ -5694,6 +5678,10 @@ msgstr "Ajustes por defecto"
 
 #: apps/pengvin/src/gui/experiments.rs
 msgid "Ray tracing"
+msgstr "Trazado de rayos"
+
+#: apps/pengvin/src/gui/experiments.rs
+msgid "Ray Tracing"
 msgstr "Trazado de rayos"
 
 #: apps/pengvin/src/gui/experiments.rs
@@ -5854,6 +5842,10 @@ msgstr "Mensajes de compilación"
 
 #: apps/pengvin/src/gui/experiments.rs
 msgid "Graphics preset"
+msgstr "Preajuste gráfico"
+
+#: apps/pengvin/src/gui/experiments.rs
+msgid "Graphics Preset"
 msgstr "Preajuste gráfico"
 
 #: apps/pengvin/src/gui/experiments.rs
@@ -6877,15 +6869,15 @@ msgid "{option} (unavailable)"
 msgstr "{option} (no disponible)"
 
 #: apps/pengvin/src/gui/optimizer/mod.rs
-msgid "Output resolution"
+msgid "Output Resolution"
 msgstr "Resolución de salida"
 
 #: apps/pengvin/src/gui/optimizer/mod.rs
-msgid "Match monitor ({width} × {height})"
+msgid "Match Monitor ({width} × {height})"
 msgstr "Igual que el monitor ({width} × {height})"
 
 #: apps/pengvin/src/gui/optimizer/mod.rs
-msgid "Upscaling mode"
+msgid "Upscaling Mode"
 msgstr "Modo de escalado"
 
 #: apps/pengvin/src/gui/optimizer/mod.rs
@@ -6901,7 +6893,7 @@ msgid "No compatible settings."
 msgstr "No hay ajustes compatibles."
 
 #: apps/pengvin/src/gui/optimizer/mod.rs
-msgid "Match monitor"
+msgid "Match Monitor"
 msgstr "Igual que el monitor"
 
 #: apps/pengvin/src/gui/optimizer/mod.rs
@@ -7326,6 +7318,10 @@ msgstr "Resolución de la pantalla"
 
 #: apps/pengvin/src/gui/privacy.rs
 msgid "Window system"
+msgstr "Sistema de ventanas"
+
+#: apps/pengvin/src/gui/privacy.rs
+msgid "Window System"
 msgstr "Sistema de ventanas"
 
 #: apps/pengvin/src/gui/privacy.rs
@@ -8053,11 +8049,11 @@ msgid "Custom scale for built-in TAAU (0.5 to 1.0)."
 msgstr "Escala propia para el TAAU del juego (de 0,5 a 1,0)."
 
 #: apps/pengvin/src/gui/view.rs
-msgid "Before launch"
+msgid "Before Launch"
 msgstr "Antes de jugar"
 
 #: apps/pengvin/src/gui/view.rs
-msgid "MangoHud file"
+msgid "MangoHud File"
 msgstr "Archivo de MangoHud"
 
 #: apps/pengvin/src/gui/view.rs
@@ -8105,19 +8101,19 @@ msgid "After restart, reduces ray tracing noise on GeForce RTX or RDNA 2 and new
 msgstr "Tras reiniciar, reduce el ruido del trazado de rayos en GeForce RTX o RDNA 2 y posteriores."
 
 #: apps/pengvin/src/gui/view.rs
-msgid "Fallback DLSS preset"
+msgid "Fallback DLSS Preset"
 msgstr "Preajuste DLSS de reserva"
 
 #: apps/pengvin/src/gui/view.rs
-msgid "XeSS quality"
+msgid "XeSS Quality"
 msgstr "Calidad de XeSS"
 
 #: apps/pengvin/src/gui/view.rs
-msgid "DLSS quality"
+msgid "DLSS Quality"
 msgstr "Calidad de DLSS"
 
 #: apps/pengvin/src/gui/view.rs
-msgid "FSR quality"
+msgid "FSR Quality"
 msgstr "Calidad de FSR"
 
 #: apps/pengvin/src/gui/view.rs
@@ -8125,7 +8121,7 @@ msgid "Requires upscaling."
 msgstr "Necesita escalado."
 
 #: apps/pengvin/src/gui/view.rs
-msgid "Overridden by render scale."
+msgid "Overridden by Render Scale."
 msgstr "Lo sustituye la escala de renderizado."
 
 #: apps/pengvin/src/gui/view.rs
@@ -8258,6 +8254,10 @@ msgstr "Ajuste no válido: {key}"
 
 #: apps/pengvin/src/gui/view.rs
 msgid "Vulkan driver"
+msgstr "Driver de Vulkan"
+
+#: apps/pengvin/src/gui/view.rs
+msgid "Vulkan Driver"
 msgstr "Driver de Vulkan"
 
 #: apps/pengvin/src/gui/view.rs
@@ -8865,6 +8865,10 @@ msgid "CPU affinity"
 msgstr "Afinidad de CPU"
 
 #: apps/pengvin/src/light/report.rs
+msgid "CPU Affinity"
+msgstr "Afinidad de CPU"
+
+#: apps/pengvin/src/light/report.rs
 msgid "Target rate"
 msgstr "FPS objetivo"
 
@@ -8977,7 +8981,7 @@ msgid "Groups compatible shadows on NVIDIA (On only) or discrete RDNA 2, RDNA 3 
 msgstr "Agrupa sombras compatibles en NVIDIA (solo con Activado) o en tarjetas RDNA 2, RDNA 3 y RDNA 4 dedicadas (RADV parcheado), y materiales opacos en RDNA 3."
 
 #: apps/pengvin/src/settings/experiments.rs
-msgid "Shadow batch"
+msgid "Shadow Batch"
 msgstr "Agrupar sombras"
 
 #: apps/pengvin/src/settings/experiments.rs
@@ -8985,27 +8989,27 @@ msgid "Uses more CPU threads to prepare each frame on the retail build."
 msgstr "Usa más hilos del procesador para preparar cada fotograma."
 
 #: apps/pengvin/src/settings/experiments.rs
-msgid "Recording threads"
+msgid "Recording Threads"
 msgstr "Hilos de grabación"
-
-#: apps/pengvin/src/settings/experiments.rs
-msgid "Async compute"
-msgstr "Cómputo asíncrono"
 
 #: apps/pengvin/src/settings/experiments.rs
 msgid "Turn this off to run compute and graphics work in sequence."
 msgstr "Desactívalo para hacer cómputo y gráficos en orden."
 
 #: apps/pengvin/src/settings/experiments.rs
+msgid "Async Compute"
+msgstr "Cómputo asíncrono"
+
+#: apps/pengvin/src/settings/experiments.rs
 msgid "Starts lighting earlier with the retail build's five recording threads."
 msgstr "Empieza antes la iluminación con los cinco hilos de grabación."
 
 #: apps/pengvin/src/settings/experiments.rs
-msgid "Lighting first"
+msgid "Lighting First"
 msgstr "Iluminación primero"
 
 #: apps/pengvin/src/settings/experiments.rs
-msgid "Linear readback"
+msgid "Linear Readback"
 msgstr "Lectura lineal"
 
 #: apps/pengvin/src/settings/experiments.rs
@@ -9017,7 +9021,7 @@ msgid "Backs the title's second GPU pool only where it is used, saving about 600
 msgstr "Reserva la segunda zona de memoria de video solo donde se usa, ahorrando unos 600 MiB. Auto: activado con 17 GiB o menos."
 
 #: apps/pengvin/src/settings/experiments.rs
-msgid "Slot2 demand"
+msgid "Slot2 Demand"
 msgstr "Memoria bajo demanda"
 
 #: apps/pengvin/src/settings/experiments.rs
@@ -9025,11 +9029,11 @@ msgid "Limits the released textures kept in free VRAM to this many MiB. Empty si
 msgstr "Limita a estos MiB las texturas liberadas que se conservan en la VRAM libre. Vacío lo ajusta solo y 0 lo desactiva."
 
 #: apps/pengvin/src/settings/experiments.rs
-msgid "Kept mb"
+msgid "Kept Mb"
 msgstr "MB conservados"
 
 #: apps/pengvin/src/settings/experiments.rs
-msgid "VRAM for streamed data"
+msgid "VRAM for Streamed Data"
 msgstr "Memoria de video para streaming"
 
 #: apps/pengvin/src/settings/layout.rs
@@ -9061,7 +9065,7 @@ msgid "Upscaling"
 msgstr "Escalado"
 
 #: apps/pengvin/src/settings/layout.rs
-msgid "Neural rendering"
+msgid "Neural Rendering"
 msgstr "Renderizado neuronal"
 
 #: apps/pengvin/src/settings/layout.rs
@@ -9085,7 +9089,7 @@ msgid "Controller"
 msgstr "Mando"
 
 #: apps/pengvin/src/settings/layout.rs
-msgid "Controller buttons"
+msgid "Controller Buttons"
 msgstr "Botones del mando"
 
 #: apps/pengvin/src/settings/layout.rs
@@ -9093,7 +9097,7 @@ msgid "Overlays"
 msgstr "Superposiciones"
 
 #: apps/pengvin/src/settings/layout.rs
-msgid "Performance overlay"
+msgid "Performance Overlay"
 msgstr "Indicador de rendimiento"
 
 #: apps/pengvin/src/settings/layout.rs
@@ -9141,7 +9145,7 @@ msgid "The Xbox the title runs as: its memory, and its graphics when no preset i
 msgstr "La Xbox que imita el juego: su memoria, y sus gráficos si no hay preajuste. Series S va mejor con poca memoria de video."
 
 #: apps/pengvin/src/settings.rs
-msgid "Skip videos"
+msgid "Skip Videos"
 msgstr "Saltar videos"
 
 #: apps/pengvin/src/settings.rs
@@ -9153,11 +9157,11 @@ msgid "Skip Press Play"
 msgstr "Saltar «Pulsa Jugar»"
 
 #: apps/pengvin/src/settings.rs
-msgid "Starts the title automatically when the window has focus."
-msgstr "Empieza el juego solo cuando la ventana está activa."
+msgid "Opens straight into the newest save, unless a key is held."
+msgstr "Abre directamente la partida guardada más reciente, salvo que se mantenga pulsada una tecla."
 
 #: apps/pengvin/src/settings.rs
-msgid "All add-ons"
+msgid "All Add-Ons"
 msgstr "Todos los complementos"
 
 #: apps/pengvin/src/settings.rs
@@ -9165,7 +9169,7 @@ msgid "Every add-on reads as owned. Off, none does."
 msgstr "Todo el contenido extra cuenta como tuyo. Desactivado, ninguno."
 
 #: apps/pengvin/src/settings.rs
-msgid "Splash screen"
+msgid "Splash Screen"
 msgstr "Pantalla de inicio"
 
 #: apps/pengvin/src/settings.rs
@@ -9173,7 +9177,7 @@ msgid "PengVIn's startup screen."
 msgstr "La pantalla de arranque de PengVIn."
 
 #: apps/pengvin/src/settings.rs
-msgid "PengVIn page in pause menu"
+msgid "PengVIn Page in Pause Menu"
 msgstr "Página de PengVIn en el menú de pausa"
 
 #: apps/pengvin/src/settings.rs
@@ -9185,7 +9189,7 @@ msgid "Split keeps title threads on separate cores. All cores lets Linux decide.
 msgstr "«Repartir» separa los hilos del juego en núcleos distintos. «Todos los núcleos» deja decidir a Linux."
 
 #: apps/pengvin/src/settings.rs
-msgid "Docked power"
+msgid "Docked Power"
 msgstr "Potencia con cargador"
 
 #: apps/pengvin/src/settings.rs
@@ -9197,7 +9201,7 @@ msgid "First person as the fourth step of the View button's camera, and an entry
 msgstr "Primera persona como cuarta cámara del botón Vista y en el menú de cámara."
 
 #: apps/pengvin/src/settings.rs
-msgid "First person"
+msgid "First Person"
 msgstr "Primera persona"
 
 #: apps/pengvin/src/settings.rs
@@ -9205,7 +9209,7 @@ msgid "Higher frame rate in crowded streets. Distant and hidden people, traffic 
 msgstr "Más FPS en calles con mucha gente. La gente, el tráfico y el sonido lejanos u ocultos se actualizan menos."
 
 #: apps/pengvin/src/settings.rs
-msgid "Fast simulation"
+msgid "Fast Simulation"
 msgstr "Simulación rápida"
 
 #: apps/pengvin/src/settings.rs
@@ -9213,11 +9217,11 @@ msgid "Higher frame rate. Indirect light, distant shadows and transparent effect
 msgstr "Más FPS. La luz indirecta, las sombras lejanas y los efectos transparentes son menos precisos."
 
 #: apps/pengvin/src/settings.rs
-msgid "Fast lighting"
+msgid "Fast Lighting"
 msgstr "Iluminación rápida"
 
 #: apps/pengvin/src/settings.rs
-msgid "Achievement pop-ups"
+msgid "Achievement Pop-Ups"
 msgstr "Avisos de logros"
 
 #: apps/pengvin/src/settings.rs
@@ -9225,7 +9229,7 @@ msgid "A pop-up and chime on each unlock, which is saved either way."
 msgstr "Un aviso y un sonido al desbloquear; el logro se guarda igual."
 
 #: apps/pengvin/src/settings.rs
-msgid "Mods folder"
+msgid "Mods Folder"
 msgstr "Carpeta de mods"
 
 #: apps/pengvin/src/settings.rs
@@ -9237,7 +9241,7 @@ msgid "PengVIn"
 msgstr "PengVIn"
 
 #: apps/pengvin/src/settings.rs
-msgid "Discord default"
+msgid "Discord Default"
 msgstr "Por defecto de Discord"
 
 #: apps/pengvin/src/settings.rs
@@ -9249,7 +9253,7 @@ msgid "Shows the title on your Discord profile while you play. Needs only the Di
 msgstr "Muestra el juego en tu perfil de Discord mientras juegas. Solo necesita Discord abierto."
 
 #: apps/pengvin/src/settings.rs
-msgid "Show missions"
+msgid "Show Missions"
 msgstr "Mostrar misiones"
 
 #: apps/pengvin/src/settings.rs
@@ -9257,7 +9261,7 @@ msgid "The story mission you are in, by name."
 msgstr "El nombre de la misión en la que estás."
 
 #: apps/pengvin/src/settings.rs
-msgid "Show location"
+msgid "Show Location"
 msgstr "Mostrar ubicación"
 
 #: apps/pengvin/src/settings.rs
@@ -9265,7 +9269,7 @@ msgid "Where you are and how you move, e.g. Driving in Key Lento."
 msgstr "Dónde estás y cómo te mueves, por ejemplo «Conduciendo en Key Lento»."
 
 #: apps/pengvin/src/settings.rs
-msgid "Show time played"
+msgid "Show Time Played"
 msgstr "Mostrar tiempo jugado"
 
 #: apps/pengvin/src/settings.rs
@@ -9281,7 +9285,7 @@ msgid "Image shown on your Discord profile."
 msgstr "Imagen que se ve en tu perfil de Discord."
 
 #: apps/pengvin/src/settings.rs
-msgid "Custom icon link"
+msgid "Custom Icon Link"
 msgstr "Enlace del icono propio"
 
 #: apps/pengvin/src/settings.rs
@@ -9289,7 +9293,7 @@ msgid "Direct link to the main image (https://...)."
 msgstr "Enlace directo a la imagen principal (https://...)."
 
 #: apps/pengvin/src/settings.rs
-msgid "Custom small icon link"
+msgid "Custom Small Icon Link"
 msgstr "Enlace del icono pequeño propio"
 
 #: apps/pengvin/src/settings.rs
@@ -9321,7 +9325,7 @@ msgid "Stops tearing. Adds some input lag."
 msgstr "Quita la imagen partida. Añade algo de retraso."
 
 #: apps/pengvin/src/settings.rs
-msgid "Refresh-slot pacing"
+msgid "Refresh-Slot Pacing"
 msgstr "Ritmo por refresco"
 
 #: apps/pengvin/src/settings.rs
@@ -9329,7 +9333,7 @@ msgid "Spaces generated frames across display refreshes."
 msgstr "Reparte los fotogramas generados entre los refrescos del monitor."
 
 #: apps/pengvin/src/settings.rs
-msgid "Frame rate limit"
+msgid "Frame Rate Limit"
 msgstr "Límite de FPS"
 
 #: apps/pengvin/src/settings.rs
@@ -9337,7 +9341,7 @@ msgid "Caps gameplay FPS while pause, map and settings menus use the display ref
 msgstr "Limita los FPS al jugar; la pausa, el mapa y los menús usan la frecuencia de la pantalla."
 
 #: apps/pengvin/src/settings.rs
-msgid "Menu frame rate limit"
+msgid "Menu Frame Rate Limit"
 msgstr "Límite de FPS en los menús"
 
 #: apps/pengvin/src/settings.rs
@@ -9345,7 +9349,7 @@ msgid "Uses less power while the pause menu, map or settings are open."
 msgstr "Consume menos energía con el menú de pausa, el mapa o los ajustes abiertos."
 
 #: apps/pengvin/src/settings.rs
-msgid "Low latency"
+msgid "Low Latency"
 msgstr "Baja latencia"
 
 #: apps/pengvin/src/settings.rs
@@ -9361,7 +9365,7 @@ msgid "Makes mouse turns feel more immediate, with some distortion at the edges.
 msgstr "Los giros con el mouse se sienten más inmediatos, con algo de deformación en los bordes."
 
 #: apps/pengvin/src/settings.rs
-msgid "Frame latency"
+msgid "Frame Latency"
 msgstr "Latencia de fotogramas"
 
 #: apps/pengvin/src/settings.rs
@@ -9369,7 +9373,7 @@ msgid "2 can raise the frame rate at one frame more input latency."
 msgstr "2 puede dar más FPS con un fotograma más de retraso."
 
 #: apps/pengvin/src/settings.rs
-msgid "Render scale"
+msgid "Render Scale"
 msgstr "Escala de renderizado"
 
 #: apps/pengvin/src/settings.rs
@@ -9397,7 +9401,7 @@ msgid "Changes the neural rendering model on the next launch."
 msgstr "Cambia el modelo de renderizado neuronal al reiniciar el juego."
 
 #: apps/pengvin/src/settings.rs
-msgid "Model quality"
+msgid "Model Quality"
 msgstr "Calidad del modelo"
 
 #: apps/pengvin/src/settings.rs
@@ -9409,23 +9413,23 @@ msgid "Style"
 msgstr "Estilo"
 
 #: apps/pengvin/src/settings.rs
-msgid "Changes the colour and contrast of the picture."
+msgid "Changes the color and contrast of the picture."
 msgstr "Cambia el color y el contraste de la imagen."
 
 #: apps/pengvin/src/settings.rs
-msgid "Style grading"
+msgid "Style Grading"
 msgstr "Gradación del estilo"
 
 #: apps/pengvin/src/settings.rs
-msgid "Applies the selected style's colour grade."
+msgid "Applies the selected style's color grade."
 msgstr "Aplica la gradación de color del estilo elegido."
 
 #: apps/pengvin/src/settings.rs
-msgid "Accelerated grading"
+msgid "Accelerated Grading"
 msgstr "Gradación acelerada"
 
 #: apps/pengvin/src/settings.rs
-msgid "Reduces the cost of colour grading."
+msgid "Reduces the cost of color grading."
 msgstr "Reduce lo que cuesta la gradación de color."
 
 #: apps/pengvin/src/settings.rs
@@ -9437,7 +9441,7 @@ msgid "Higher values make the effect stronger."
 msgstr "Los valores altos hacen el efecto más fuerte."
 
 #: apps/pengvin/src/settings.rs
-msgid "Local tone"
+msgid "Local Tone"
 msgstr "Tono local"
 
 #: apps/pengvin/src/settings.rs
@@ -9445,7 +9449,7 @@ msgid "Adjusts the contrast between nearby light and dark areas."
 msgstr "Ajusta el contraste entre zonas claras y oscuras cercanas."
 
 #: apps/pengvin/src/settings.rs
-msgid "Local detail"
+msgid "Local Detail"
 msgstr "Detalle local"
 
 #: apps/pengvin/src/settings.rs
@@ -9453,7 +9457,7 @@ msgid "Adjusts the definition of fine textures."
 msgstr "Ajusta la definición de las texturas finas."
 
 #: apps/pengvin/src/settings.rs
-msgid "Detect skin"
+msgid "Detect Skin"
 msgstr "Detectar la piel"
 
 #: apps/pengvin/src/settings.rs
@@ -9461,7 +9465,7 @@ msgid "Lets you adjust skin detail separately."
 msgstr "Permite ajustar el detalle de la piel por separado."
 
 #: apps/pengvin/src/settings.rs
-msgid "Match local detail"
+msgid "Match Local Detail"
 msgstr "Igualar el detalle local"
 
 #: apps/pengvin/src/settings.rs
@@ -9469,7 +9473,7 @@ msgid "Keeps skin detail at the same strength as other textures."
 msgstr "Mantiene el detalle de la piel con la misma fuerza que las demás texturas."
 
 #: apps/pengvin/src/settings.rs
-msgid "Skin detail"
+msgid "Skin Detail"
 msgstr "Detalle de la piel"
 
 #: apps/pengvin/src/settings.rs
@@ -9477,7 +9481,7 @@ msgid "Lower values soften skin textures."
 msgstr "Los valores bajos suavizan la textura de la piel."
 
 #: apps/pengvin/src/settings.rs
-msgid "Fixed noise pattern"
+msgid "Fixed Noise Pattern"
 msgstr "Patrón de ruido fijo"
 
 #: apps/pengvin/src/settings.rs
@@ -9485,7 +9489,7 @@ msgid "Keeps the grain pattern steady across frames."
 msgstr "Mantiene quieto el patrón de grano entre fotogramas."
 
 #: apps/pengvin/src/settings.rs
-msgid "Input history"
+msgid "Input History"
 msgstr "Historial de entrada"
 
 #: apps/pengvin/src/settings.rs
@@ -9493,7 +9497,7 @@ msgid "Uses previous frames to stabilise detail."
 msgstr "Usa fotogramas anteriores para estabilizar el detalle."
 
 #: apps/pengvin/src/settings.rs
-msgid "16-bit history"
+msgid "16-bit History"
 msgstr "Historial de 16 bits"
 
 #: apps/pengvin/src/settings.rs
@@ -9501,7 +9505,7 @@ msgid "Uses less video memory for previous frames."
 msgstr "Usa menos memoria de video para los fotogramas anteriores."
 
 #: apps/pengvin/src/settings.rs
-msgid "Frame blending"
+msgid "Frame Blending"
 msgstr "Mezcla de fotogramas"
 
 #: apps/pengvin/src/settings.rs
@@ -9509,7 +9513,7 @@ msgid "Higher values reduce flicker but can leave trails in motion."
 msgstr "Los valores altos reducen el parpadeo, pero pueden dejar estelas al moverse."
 
 #: apps/pengvin/src/settings.rs
-msgid "FSR 4 model"
+msgid "FSR 4 Model"
 msgstr "Modelo de FSR 4"
 
 #: apps/pengvin/src/settings.rs
@@ -9517,7 +9521,7 @@ msgid "Auto runs AMD's choice for the card. INT8 and Lite cost less on cards wit
 msgstr "Auto usa lo que elige AMD para tu tarjeta. INT8 y Ligero cuestan menos en tarjetas sin FP8."
 
 #: apps/pengvin/src/settings.rs
-msgid "FSR sharpness"
+msgid "FSR Sharpness"
 msgstr "Nitidez de FSR"
 
 #: apps/pengvin/src/settings.rs
@@ -9525,7 +9529,7 @@ msgid "Higher is crisper. Too high adds halos."
 msgstr "Más alto = más nítido. Demasiado crea halos."
 
 #: apps/pengvin/src/settings.rs
-msgid "Pause below 30 base FPS"
+msgid "Pause Below 30 Base FPS"
 msgstr "Pausar por debajo de 30 FPS reales"
 
 #: apps/pengvin/src/settings.rs
@@ -9533,7 +9537,7 @@ msgid "Resumes above 40 base FPS, or close to your FPS limit when it is lower."
 msgstr "Vuelve por encima de 40 FPS reales, o cerca de tu límite de FPS si es menor."
 
 #: apps/pengvin/src/settings.rs
-msgid "XeFG async compute"
+msgid "XeFG Async Compute"
 msgstr "Cómputo asíncrono de XeFG"
 
 #: apps/pengvin/src/settings.rs
@@ -9541,12 +9545,16 @@ msgid "Can raise the frame rate when the graphics card is the limit."
 msgstr "Puede subir los FPS cuando el límite es la tarjeta gráfica."
 
 #: apps/pengvin/src/settings.rs
-msgid "Even frame pacing"
+msgid "Even Frame Pacing"
 msgstr "Ritmo de fotogramas parejo"
 
 #: apps/pengvin/src/settings.rs
 msgid "Spaces generated frames more evenly."
 msgstr "Espacia los fotogramas generados de forma más pareja."
+
+#: apps/pengvin/src/settings.rs
+msgid "Late-Frame Catch-Up"
+msgstr "Recuperar fotogramas tardíos"
 
 #: apps/pengvin/src/settings.rs
 msgid "Paced FSR 2×"
@@ -9557,7 +9565,7 @@ msgid "Smoother frame timing at 2×."
 msgstr "Fotogramas más regulares en 2×."
 
 #: apps/pengvin/src/settings.rs
-msgid "Paced FSR compatibility mode"
+msgid "Paced FSR Compatibility Mode"
 msgstr "Modo compatible de FSR con ritmo"
 
 #: apps/pengvin/src/settings.rs
@@ -9565,7 +9573,7 @@ msgid "Avoids stalls and timeouts, though motion may feel less smooth."
 msgstr "Evita pausas y esperas agotadas, aunque el movimiento puede ser menos fluido."
 
 #: apps/pengvin/src/settings.rs
-msgid "FSR motion artifact reduction"
+msgid "FSR Motion Artifact Reduction"
 msgstr "Reducir artefactos de movimiento de FSR"
 
 #: apps/pengvin/src/settings.rs
@@ -9573,7 +9581,7 @@ msgid "Reduces trails around lights and fast-moving edges in SDR FSR 2×."
 msgstr "Reduce las estelas en luces y bordes rápidos en SDR con FSR 2×."
 
 #: apps/pengvin/src/settings.rs
-msgid "Generated frame lean"
+msgid "Generated Frame Lean"
 msgstr "Inclinación de fotogramas generados"
 
 #: apps/pengvin/src/settings.rs
@@ -9581,7 +9589,7 @@ msgid "FSR 3x and up: higher shows less ghosting but looks a little less smooth.
 msgstr "FSR 3x o más: más alto = menos estelas, algo menos fluido."
 
 #: apps/pengvin/src/settings.rs
-msgid "Generated frame decisiveness"
+msgid "Generated Frame Decisiveness"
 msgstr "Decisión de fotogramas generados"
 
 #: apps/pengvin/src/settings.rs
@@ -9605,12 +9613,12 @@ msgid "Reduces noise in reflections, indirect light and distant shadows on Radeo
 msgstr "Reduce el ruido en reflejos, luz indirecta y sombras lejanas en tarjetas Radeon RX 6000 y posteriores."
 
 #: apps/pengvin/src/settings.rs
-msgid "Full-resolution Ray Regeneration"
-msgstr "Regeneración de rayos a resolución completa"
+msgid "Ray Regeneration Quality"
+msgstr "Calidad de la regeneración de rayos"
 
 #: apps/pengvin/src/settings.rs
-msgid "Slightly finer full-resolution reflections, at a lower frame rate."
-msgstr "Reflejos a resolución completa algo más finos, con menos FPS."
+msgid "For full-resolution reflections. Higher shows finer detail, at a lower frame rate."
+msgstr "Para reflejos a resolución completa. Más alto muestra más detalle, con menos FPS."
 
 #: apps/pengvin/src/settings.rs
 msgid "Ray Reconstruction"
@@ -9621,7 +9629,7 @@ msgid "Frames per rendered frame"
 msgstr "Fotogramas por fotograma real"
 
 #: apps/pengvin/src/settings.rs
-msgid "Also controls the screen colour gradient."
+msgid "Also controls the screen color gradient."
 msgstr "También controla el degradado de color de la pantalla."
 
 #: apps/pengvin/src/settings.rs
@@ -9629,7 +9637,7 @@ msgid "Vignette"
 msgstr "Viñeta"
 
 #: apps/pengvin/src/settings.rs
-msgid "Show advanced"
+msgid "Show Advanced"
 msgstr "Mostrar avanzados"
 
 #: apps/pengvin/src/settings.rs
@@ -9637,7 +9645,7 @@ msgid "Shows all graphics settings, grouped by category."
 msgstr "Muestra todos los ajustes gráficos, agrupados por categoría."
 
 #: apps/pengvin/src/settings.rs
-msgid "Depth of field"
+msgid "Depth of Field"
 msgstr "Profundidad de campo"
 
 #: apps/pengvin/src/settings.rs
@@ -9645,7 +9653,7 @@ msgid "Restart required."
 msgstr "Hay que reiniciar."
 
 #: apps/pengvin/src/settings.rs
-msgid "Heat haze"
+msgid "Heat Haze"
 msgstr "Calima"
 
 #: apps/pengvin/src/settings.rs
@@ -9653,7 +9661,7 @@ msgid "Controls the atmospheric distortion caused by hot air."
 msgstr "Controla la distorsión del aire caliente."
 
 #: apps/pengvin/src/settings.rs
-msgid "Water filter"
+msgid "Water Filter"
 msgstr "Filtro del agua"
 
 #: apps/pengvin/src/settings.rs
@@ -9661,7 +9669,7 @@ msgid "Less grain in water reflections."
 msgstr "Menos grano en los reflejos del agua."
 
 #: apps/pengvin/src/settings.rs
-msgid "Fog smoothing"
+msgid "Fog Smoothing"
 msgstr "Suavizado de niebla"
 
 #: apps/pengvin/src/settings.rs
@@ -9669,7 +9677,7 @@ msgid "Less blocky fog and smoke. Full looks best, uses more GPU time and needs 
 msgstr "Niebla y humo con menos bloques. Completo se ve mejor, usa más tiempo de GPU y necesita una tarjeta AMD."
 
 #: apps/pengvin/src/settings.rs
-msgid "Colour filter"
+msgid "Color Filter"
 msgstr "Filtro de color"
 
 #: apps/pengvin/src/settings.rs
@@ -9677,7 +9685,7 @@ msgid "Removes the warm yellow-green tint."
 msgstr "Quita el tono cálido amarillo verdoso."
 
 #: apps/pengvin/src/settings.rs
-msgid "Fast shaders"
+msgid "Fast Shaders"
 msgstr "Shaders rápidos"
 
 #: apps/pengvin/src/settings.rs
@@ -9689,7 +9697,7 @@ msgid "Linux's own performance overlay. Needs MangoHud installed."
 msgstr "El indicador de rendimiento de Linux. Necesita MangoHud instalado."
 
 #: apps/pengvin/src/settings.rs
-msgid "MangoHud config"
+msgid "MangoHud Config"
 msgstr "Configuración de MangoHud"
 
 #: apps/pengvin/src/settings.rs
@@ -9733,39 +9741,31 @@ msgid "Lower resolutions use less video memory as textures stream in."
 msgstr "Resoluciones más bajas usan menos memoria de video."
 
 #: apps/pengvin/src/settings.rs
-msgid "Texture detail"
+msgid "Texture Detail"
 msgstr "Detalle de texturas"
-
-#: apps/pengvin/src/settings.rs
-msgid "Load ray tracing"
-msgstr "Cargar trazado de rayos"
-
-#: apps/pengvin/src/settings.rs
-msgid "Turn off to save memory and keep ray tracing disabled for the whole session."
-msgstr "Desactívalo para ahorrar memoria; el trazado de rayos queda apagado toda la sesión."
 
 #: apps/pengvin/src/settings.rs
 msgid "Minimal turns off most ray-traced effects and can make rooms very dark."
 msgstr "Mínimo quita casi todos los efectos de trazado de rayos y puede dejar los interiores muy oscuros."
 
 #: apps/pengvin/src/settings.rs
-msgid "Ray-traced reflections"
+msgid "Ray-Traced Reflections"
 msgstr "Reflejos con trazado de rayos"
 
 #: apps/pengvin/src/settings.rs
-msgid "With Ray tracing on Custom: reflections in glass, water and shiny surfaces."
+msgid "With Ray Tracing on Custom: reflections in glass, water and shiny surfaces."
 msgstr "Con trazado de rayos en Personalizado: reflejos en vidrio, agua y superficies brillantes."
 
 #: apps/pengvin/src/settings.rs
-msgid "Ray-traced lighting"
+msgid "Ray-Traced Lighting"
 msgstr "Iluminación con trazado de rayos"
 
 #: apps/pengvin/src/settings.rs
-msgid "With Ray tracing on Custom: global illumination, light bouncing off nearby surfaces."
+msgid "With Ray Tracing on Custom: global illumination, light bouncing off nearby surfaces."
 msgstr "Con trazado de rayos en Personalizado: luz que rebota en superficies cercanas."
 
 #: apps/pengvin/src/settings.rs
-msgid "Full-resolution reflections"
+msgid "Full-Resolution Reflections"
 msgstr "Reflejos a resolución completa"
 
 #: apps/pengvin/src/settings.rs
@@ -9773,7 +9773,7 @@ msgid "Sharper reflections, at a lower frame rate."
 msgstr "Reflejos más nítidos, con menos FPS."
 
 #: apps/pengvin/src/settings.rs
-msgid "Radiance cache"
+msgid "Radiance Cache"
 msgstr "Caché de radiancia"
 
 #: apps/pengvin/src/settings.rs
@@ -9781,15 +9781,15 @@ msgid "Reuses ray-traced light from earlier frames, in lighting and rough reflec
 msgstr "Reutiliza la luz con trazado de rayos de fotogramas anteriores, en la iluminación y los reflejos rugosos."
 
 #: apps/pengvin/src/settings.rs
-msgid "Ray-traced shadows"
+msgid "Ray-Traced Shadows"
 msgstr "Sombras con trazado de rayos"
 
 #: apps/pengvin/src/settings.rs
-msgid "With Ray tracing on Custom: the sun's and lights' ray-traced shadows, where the title casts them."
+msgid "With Ray Tracing on Custom: the sun's and lights' ray-traced shadows, where the title casts them."
 msgstr "Con trazado de rayos en Personalizado: sombras del sol y de las luces."
 
 #: apps/pengvin/src/settings.rs
-msgid "Sharp sun shadows"
+msgid "Sharp Sun Shadows"
 msgstr "Sombras de sol nítidas"
 
 #: apps/pengvin/src/settings.rs
@@ -9797,7 +9797,7 @@ msgid "Shows fine detail such as single leaves in sun shadows, at a lower frame 
 msgstr "Muestra detalles finos, como hojas sueltas, en las sombras del sol, con menos FPS."
 
 #: apps/pengvin/src/settings.rs
-msgid "Small objects"
+msgid "Small Objects"
 msgstr "Objetos pequeños"
 
 #: apps/pengvin/src/settings.rs
@@ -9805,7 +9805,7 @@ msgid "Leaves out small objects: Fewer and Fewest skip ones under two and four t
 msgstr "Quita objetos pequeños: Menos y Mínimos omiten los de menos del doble y del cuádruple del tamaño del juego."
 
 #: apps/pengvin/src/settings.rs
-msgid "Tree detail distance"
+msgid "Tree Detail Distance"
 msgstr "Distancia de detalle de árboles"
 
 #: apps/pengvin/src/settings.rs
@@ -9817,7 +9817,7 @@ msgid "Needs an HDR display. Restart required."
 msgstr "Necesita una pantalla HDR. Hay que reiniciar."
 
 #: apps/pengvin/src/settings.rs
-msgid "Peak brightness"
+msgid "Peak Brightness"
 msgstr "Brillo máximo"
 
 #: apps/pengvin/src/settings.rs
@@ -9825,7 +9825,7 @@ msgid "100 to 10,000 nits. Unset, the display's own (1,000 when the desktop does
 msgstr "De 100 a 10.000 nits. Sin definir: el de la pantalla (1.000 si el escritorio no lo indica)."
 
 #: apps/pengvin/src/settings.rs
-msgid "Menu and HUD brightness"
+msgid "Menu and HUD Brightness"
 msgstr "Brillo de menús y HUD"
 
 #: apps/pengvin/src/settings.rs
@@ -9833,7 +9833,7 @@ msgid "In nits, over HDR. Defaults to the desktop's SDR white, else 203."
 msgstr "En nits, con HDR. Por defecto, el blanco SDR del escritorio, o 203."
 
 #: apps/pengvin/src/settings.rs
-msgid "Aspect ratio"
+msgid "Aspect Ratio"
 msgstr "Relación de aspecto"
 
 #: apps/pengvin/src/settings.rs
@@ -9869,7 +9869,7 @@ msgid "Field of view, first person in vehicles"
 msgstr "Campo de visión, primera persona en vehículos"
 
 #: apps/pengvin/src/settings.rs
-msgid "HUD and minimap size"
+msgid "HUD and Minimap Size"
 msgstr "Tamaño del HUD y del minimapa"
 
 #: apps/pengvin/src/settings.rs
@@ -9877,7 +9877,7 @@ msgid "Resizes the HUD and minimap."
 msgstr "Cambia el tamaño del HUD y del minimapa."
 
 #: apps/pengvin/src/settings.rs
-msgid "HUD placement"
+msgid "HUD Placement"
 msgstr "Posición del HUD"
 
 #: apps/pengvin/src/settings.rs
@@ -9885,7 +9885,7 @@ msgid "Centered keeps the HUD in a 16:9 area on ultrawide screens."
 msgstr "Centrado mantiene el HUD en una zona 16:9 en pantallas ultraanchas."
 
 #: apps/pengvin/src/settings.rs
-msgid "Minimap zoom"
+msgid "Minimap Zoom"
 msgstr "Zoom del minimapa"
 
 #: apps/pengvin/src/settings.rs
@@ -9949,7 +9949,7 @@ msgid "Mute"
 msgstr "Silenciar"
 
 #: apps/pengvin/src/settings.rs
-msgid "DualSense speaker"
+msgid "DualSense Speaker"
 msgstr "Altavoz del DualSense"
 
 #: apps/pengvin/src/settings.rs
@@ -9977,7 +9977,7 @@ msgid "Nintendo Switch"
 msgstr "Nintendo Switch"
 
 #: apps/pengvin/src/settings.rs
-msgid "Keyboard and mouse"
+msgid "Keyboard and Mouse"
 msgstr "Teclado y mouse"
 
 #: apps/pengvin/src/settings.rs
@@ -9985,7 +9985,7 @@ msgid "Off leaves controllers only."
 msgstr "Desactivado deja solo el mando."
 
 #: apps/pengvin/src/settings.rs
-msgid "Keyboard input for mods"
+msgid "Keyboard Input for Mods"
 msgstr "Teclado para los mods"
 
 #: apps/pengvin/src/settings.rs
@@ -9993,11 +9993,11 @@ msgid "Pass keys to the title when keyboard and mouse controls are off."
 msgstr "Pasa las teclas al juego cuando el control con teclado y mouse está desactivado."
 
 #: apps/pengvin/src/settings.rs
-msgid "Control layout"
+msgid "Control Layout"
 msgstr "Esquema de control"
 
 #: apps/pengvin/src/settings.rs
-msgid "Walk and drive in phone apps"
+msgid "Walk and Drive in Phone Apps"
 msgstr "Caminar y conducir en las apps del teléfono"
 
 #: apps/pengvin/src/settings.rs
@@ -10005,7 +10005,7 @@ msgid "Off uses WASD and the left stick in mods' apps."
 msgstr "Desactivado usa WASD y la palanca izquierda en las apps de los mods."
 
 #: apps/pengvin/src/settings.rs
-msgid "Mark moment key"
+msgid "Mark Moment Key"
 msgstr "Tecla para marcar un momento"
 
 #: apps/pengvin/src/settings.rs
@@ -10013,7 +10013,7 @@ msgid "A key like Shift+F4 marks a moment for a problem report while you play; o
 msgstr "Una tecla como Shift+F4 marca un momento para informar de un problema mientras juegas. Escribe off para no usar ninguna."
 
 #: apps/pengvin/src/settings.rs
-msgid "Rotate phone key"
+msgid "Rotate Phone Key"
 msgstr "Tecla para girar el teléfono"
 
 #: apps/pengvin/src/settings.rs
@@ -10021,7 +10021,7 @@ msgid "Turns the phone on its side on the home screen and in apps that allow it;
 msgstr "Pone el teléfono de lado en la pantalla de inicio y en las apps que lo permiten; desactivado para no usar tecla."
 
 #: apps/pengvin/src/settings.rs
-msgid "Mouse tuning file"
+msgid "Mouse Tuning File"
 msgstr "Archivo de ajuste del mouse"
 
 #: apps/pengvin/src/settings.rs
@@ -10029,7 +10029,7 @@ msgid "Custom curve and dead zone. Unset uses the built-in one."
 msgstr "Curva y zona muerta propias. Sin definir: la de serie."
 
 #: apps/pengvin/src/settings.rs
-msgid "Mouse sensitivity"
+msgid "Mouse Sensitivity"
 msgstr "Sensibilidad del mouse"
 
 #: apps/pengvin/src/settings.rs
@@ -10037,7 +10037,7 @@ msgid "Camera turn speed."
 msgstr "Velocidad de giro de la cámara."
 
 #: apps/pengvin/src/settings.rs
-msgid "Aim sensitivity"
+msgid "Aim Sensitivity"
 msgstr "Sensibilidad al apuntar"
 
 #: apps/pengvin/src/settings.rs
@@ -10045,7 +10045,7 @@ msgid "Turn speed while aiming."
 msgstr "Velocidad de giro al apuntar."
 
 #: apps/pengvin/src/settings.rs
-msgid "Invert vertical mouse"
+msgid "Invert Vertical Mouse"
 msgstr "Invertir eje vertical del mouse"
 
 #: apps/pengvin/src/settings.rs
@@ -10053,7 +10053,7 @@ msgid "Moving the mouse up looks down."
 msgstr "Mover el mouse hacia arriba mira hacia abajo."
 
 #: apps/pengvin/src/settings.rs
-msgid "Mouse capture for mods"
+msgid "Mouse Capture for Mods"
 msgstr "Captura del mouse para los mods"
 
 #: apps/pengvin/src/settings.rs
@@ -10065,11 +10065,11 @@ msgid "A DualSense's triggers resist and vibrate as the title asks: off, they st
 msgstr "Los gatillos del DualSense ofrecen resistencia y vibran; desactivado, quedan libres."
 
 #: apps/pengvin/src/settings.rs
-msgid "Adaptive triggers"
+msgid "Adaptive Triggers"
 msgstr "Gatillos adaptativos"
 
 #: apps/pengvin/src/settings.rs
-msgid "Trigger strength"
+msgid "Trigger Strength"
 msgstr "Fuerza de los gatillos"
 
 #: apps/pengvin/src/settings.rs
@@ -10077,7 +10077,7 @@ msgid "Set to 0 to release the DualSense triggers."
 msgstr "Pon 0 para liberar los gatillos del DualSense."
 
 #: apps/pengvin/src/settings.rs
-msgid "Rumble strength"
+msgid "Rumble Strength"
 msgstr "Fuerza de la vibración"
 
 #: apps/pengvin/src/settings.rs
@@ -10085,7 +10085,7 @@ msgid "Set to 0 to turn off rumble."
 msgstr "Pon 0 para quitar la vibración."
 
 #: apps/pengvin/src/settings.rs
-msgid "Steam Controller HD haptics"
+msgid "Steam Controller HD Haptics"
 msgstr "Vibración HD del Steam Controller"
 
 #: apps/pengvin/src/settings.rs
@@ -10093,7 +10093,7 @@ msgid "Use PengVIn’s rumble strength for detailed grip feedback over USB or th
 msgstr "Usa la fuerza de vibración de PengVIn para una vibración detallada en las empuñaduras, por USB o con el Puck."
 
 #: apps/pengvin/src/settings.rs
-msgid "USB haptics strength"
+msgid "USB Haptics Strength"
 msgstr "Fuerza de la háptica por USB"
 
 #: apps/pengvin/src/settings.rs
@@ -10101,7 +10101,7 @@ msgid "How strongly a wired DualSense's haptics play."
 msgstr "Intensidad de la háptica del DualSense con cable."
 
 #: apps/pengvin/src/settings.rs
-msgid "Light bar color"
+msgid "Light Bar Color"
 msgstr "Color de la barra de luz"
 
 #: apps/pengvin/src/settings.rs
@@ -10109,7 +10109,7 @@ msgid "Follow the title or choose a fixed light bar color."
 msgstr "Sigue al juego o elige un color fijo."
 
 #: apps/pengvin/src/settings.rs
-msgid "Light bar level"
+msgid "Light Bar Level"
 msgstr "Nivel de la barra de luz"
 
 #: apps/pengvin/src/settings.rs
@@ -10117,7 +10117,7 @@ msgid "Custom uses the Light Bar Brightness slider."
 msgstr "Personalizado usa el control de brillo de la barra."
 
 #: apps/pengvin/src/settings.rs
-msgid "Light bar brightness"
+msgid "Light Bar Brightness"
 msgstr "Brillo de la barra de luz"
 
 #: apps/pengvin/src/settings.rs
@@ -10125,7 +10125,7 @@ msgid "Dims or turns off the DualSense and DualShock 4 light bar and player LEDs
 msgstr "Atenúa o apaga la barra de luz y los LED del DualSense y DualShock 4."
 
 #: apps/pengvin/src/settings.rs
-msgid "Button icons"
+msgid "Button Icons"
 msgstr "Iconos de los botones"
 
 #: apps/pengvin/src/settings.rs
@@ -10133,7 +10133,7 @@ msgid "Auto shows the buttons of the controller in use."
 msgstr "Auto muestra los botones del mando que estés usando."
 
 #: apps/pengvin/src/settings.rs
-msgid "Drive with the left stick"
+msgid "Drive with the Left Stick"
 msgstr "Conducir con la palanca izquierda"
 
 #: apps/pengvin/src/settings.rs
@@ -10141,7 +10141,7 @@ msgid "In land vehicles and boats, up accelerates and down brakes."
 msgstr "En vehículos terrestres y botes, arriba acelera y abajo frena."
 
 #: apps/pengvin/src/settings.rs
-msgid "Background controller input"
+msgid "Background Controller Input"
 msgstr "Mando en segundo plano"
 
 #: apps/pengvin/src/settings.rs
@@ -10149,7 +10149,7 @@ msgid "Keep the controller active when you switch to another window."
 msgstr "El mando sigue activo aunque cambies a otra ventana."
 
 #: apps/pengvin/src/settings.rs
-msgid "Use Switch button labels"
+msgid "Use Switch Button Labels"
 msgstr "Usar etiquetas de botones de Switch"
 
 #: apps/pengvin/src/settings.rs
@@ -10209,19 +10209,19 @@ msgid "Menu"
 msgstr "Menú"
 
 #: apps/pengvin/src/settings.rs
-msgid "D-pad up"
+msgid "D-pad Up"
 msgstr "Cruceta arriba"
 
 #: apps/pengvin/src/settings.rs
-msgid "D-pad down"
+msgid "D-pad Down"
 msgstr "Cruceta abajo"
 
 #: apps/pengvin/src/settings.rs
-msgid "D-pad left"
+msgid "D-pad Left"
 msgstr "Cruceta izquierda"
 
 #: apps/pengvin/src/settings.rs
-msgid "D-pad right"
+msgid "D-pad Right"
 msgstr "Cruceta derecha"
 
 #: apps/pengvin/src/settings.rs
@@ -10241,11 +10241,11 @@ msgid "Patched RADV"
 msgstr "RADV parcheado"
 
 #: apps/pengvin/src/settings.rs
-msgid "NVIDIA driver"
+msgid "NVIDIA Driver"
 msgstr "Driver de NVIDIA"
 
 #: apps/pengvin/src/settings.rs
-msgid "Precompile shaders"
+msgid "Precompile Shaders"
 msgstr "Precompilar shaders"
 
 #: apps/pengvin/src/settings.rs
@@ -10253,7 +10253,7 @@ msgid "Builds shaders before play, so the title stutters less."
 msgstr "Prepara los shaders antes de jugar para que el juego dé menos tirones."
 
 #: apps/pengvin/src/settings.rs
-msgid "Shader cache size"
+msgid "Shader Cache Size"
 msgstr "Tamaño de la caché de shaders"
 
 #: apps/pengvin/src/settings.rs
@@ -10261,7 +10261,7 @@ msgid "Active shaders stay on disk even above this limit."
 msgstr "Los shaders en uso se quedan en disco aunque superen el límite."
 
 #: apps/pengvin/src/settings.rs
-msgid "Load cached shader objects at startup"
+msgid "Load Cached Shader Objects at Startup"
 msgstr "Cargar shaders guardados al iniciar"
 
 #: apps/pengvin/src/settings.rs
@@ -10269,11 +10269,11 @@ msgid "Prepare previously used shader objects from stored binaries while the tit
 msgstr "Prepara los shaders ya usados mientras arranca el juego."
 
 #: apps/pengvin/src/settings.rs
-msgid "On RDNA1, spread adjacent descriptor writes across more locks."
+msgid "On RDNA 1, spread adjacent descriptor writes across more locks."
 msgstr "En RDNA1, reparte entre más bloqueos las escrituras de descriptores contiguos."
 
 #: apps/pengvin/src/settings.rs
-msgid "Rdna1 spread slots"
+msgid "RDNA 1 Spread Slots"
 msgstr "Repartir ranuras en RDNA1"
 
 #: apps/pengvin/src/settings.rs
@@ -10281,59 +10281,59 @@ msgid "Starts with a smaller streaming reserve and expands it during bursts."
 msgstr "Empieza con una reserva de carga menor y la amplía cuando hace falta."
 
 #: apps/pengvin/src/settings.rs
-msgid "Adaptive stock"
+msgid "Adaptive Stock"
 msgstr "Reserva adaptable"
 
 #: apps/pengvin/src/settings.rs
-msgid "On RDNA1, calculate mesh alignment and capacity in parallel across draws."
+msgid "On RDNA 1, calculate mesh alignment and capacity in parallel across draws."
 msgstr "En RDNA1, calcula en paralelo la alineación y la capacidad de las mallas."
 
 #: apps/pengvin/src/settings.rs
-msgid "Rdna1 parallel regions"
+msgid "RDNA 1 Parallel Regions"
 msgstr "Regiones paralelas en RDNA1"
 
 #: apps/pengvin/src/settings.rs
-msgid "On RDNA1, test the four child boxes of a ray node without a loop."
+msgid "On RDNA 1, test the four child boxes of a ray node without a loop."
 msgstr "En RDNA1, comprueba las cuatro cajas hijas de un nodo de rayos sin bucle."
 
 #: apps/pengvin/src/settings.rs
-msgid "Rdna1 box unroll"
+msgid "RDNA 1 Box Unroll"
 msgstr "Cajas sin bucle en RDNA1"
 
 #: apps/pengvin/src/settings.rs
-msgid "On RDNA1, sort ray hits using unsigned distance keys."
+msgid "On RDNA 1, sort ray hits using unsigned distance keys."
 msgstr "En RDNA1, ordena los impactos de rayos con claves de distancia sin signo."
 
 #: apps/pengvin/src/settings.rs
-msgid "Rdna1 box keys"
+msgid "RDNA 1 Box Keys"
 msgstr "Claves de cajas en RDNA1"
 
 #: apps/pengvin/src/settings.rs
-msgid "On RDNA1, reuse mesh draw storage while recording a command list."
+msgid "On RDNA 1, reuse mesh draw storage while recording a command list."
 msgstr "En RDNA1, reutiliza la memoria de dibujo de mallas al grabar una lista de comandos."
 
 #: apps/pengvin/src/settings.rs
-msgid "Rdna1 reuse batches"
+msgid "RDNA 1 Reuse Batches"
 msgstr "Reutilizar lotes en RDNA1"
 
 #: apps/pengvin/src/settings.rs
-msgid "On RDNA1, send only changed mesh constants after the first dispatch in a batch."
+msgid "On RDNA 1, send only changed mesh constants after the first dispatch in a batch."
 msgstr "En RDNA1, envía solo las constantes de malla que cambian tras el primer envío de un lote."
 
 #: apps/pengvin/src/settings.rs
-msgid "Rdna1 stream pushes"
+msgid "RDNA 1 Stream Pushes"
 msgstr "Envío continuo en RDNA1"
 
 #: apps/pengvin/src/settings.rs
-msgid "On RDNA1, store only the mesh attributes read by the pixel shader."
+msgid "On RDNA 1, store only the mesh attributes read by the pixel shader."
 msgstr "En RDNA1, guarda solo los atributos de malla que lee el shader de píxeles."
 
 #: apps/pengvin/src/settings.rs
-msgid "Rdna1 compact streams"
+msgid "RDNA 1 Compact Streams"
 msgstr "Flujos compactos en RDNA1"
 
 #: apps/pengvin/src/settings.rs
-msgid "Keep performance history"
+msgid "Keep Performance History"
 msgstr "Guardar historial de rendimiento"
 
 #: apps/pengvin/src/settings.rs
@@ -10349,7 +10349,7 @@ msgid "Memory reserved for other applications, e.g. 8G."
 msgstr "Memoria que se deja libre para otros programas, por ejemplo 8G."
 
 #: apps/pengvin/src/settings.rs
-msgid "Reserved RAM while compiling"
+msgid "Reserved RAM While Compiling"
 msgstr "RAM reservada al compilar"
 
 #: apps/pengvin/src/settings.rs
@@ -10357,7 +10357,7 @@ msgid "Memory reserved for other applications while `pengvin shaders compile` ru
 msgstr "Memoria reservada para otras aplicaciones mientras `pengvin shaders compile` funciona sin el juego, p. ej. 2G."
 
 #: apps/pengvin/src/settings.rs
-msgid "Swap limit"
+msgid "Swap Limit"
 msgstr "Límite de swap"
 
 #: apps/pengvin/src/settings.rs
@@ -10365,7 +10365,7 @@ msgid "Maximum swap usage, e.g. 2G."
 msgstr "Uso máximo de swap, por ejemplo 2G."
 
 #: apps/pengvin/src/settings.rs
-msgid "Screen edges"
+msgid "Screen Edges"
 msgstr "Bordes de la pantalla"
 
 #: apps/pengvin/src/settings.rs
@@ -10413,15 +10413,15 @@ msgid "Apex NR"
 msgstr "Apex NR"
 
 #: apps/pengvin/src/settings.rs
-msgid "Start with essential shaders"
+msgid "Start with Essential Shaders"
 msgstr "Empezar con los shaders esenciales"
 
 #: apps/pengvin/src/settings.rs
-msgid "Previously used shaders"
+msgid "Previously Used Shaders"
 msgstr "Shaders ya usados"
 
 #: apps/pengvin/src/settings.rs
-msgid "All shaders"
+msgid "All Shaders"
 msgstr "Todos los shaders"
 
 #: apps/pengvin/src/settings.rs
@@ -10429,11 +10429,11 @@ msgid "Profiling"
 msgstr "Análisis"
 
 #: apps/pengvin/src/settings.rs
-msgid "Sample hz"
+msgid "Sample Hz"
 msgstr "Muestras por segundo (Hz)"
 
 #: apps/pengvin/src/settings.rs
-msgid "Stack bytes"
+msgid "Stack Bytes"
 msgstr "Bytes de pila"
 
 #: apps/pengvin/src/settings.rs
@@ -10449,15 +10449,15 @@ msgid "Ops"
 msgstr "Operaciones"
 
 #: apps/pengvin/src/settings.rs
-msgid "Deep every"
+msgid "Deep Every"
 msgstr "Detalle cada"
 
 #: apps/pengvin/src/settings.rs
-msgid "Deep slow ms"
+msgid "Deep Slow ms"
 msgstr "Detalle si tarda (ms)"
 
 #: apps/pengvin/src/settings.rs
-msgid "Bare every"
+msgid "Bare Every"
 msgstr "Simple cada"
 
 #: apps/pengvin/src/settings.rs
@@ -10469,7 +10469,7 @@ msgid "Accept pengvin console commands from your account while the title runs."
 msgstr "Acepta comandos de la consola de pengvin desde tu cuenta mientras el juego está abierto."
 
 #: apps/pengvin/src/settings.rs
-msgid "Console socket"
+msgid "Console Socket"
 msgstr "Conexión de la consola"
 
 #: apps/pengvin/src/settings.rs
@@ -10477,7 +10477,7 @@ msgid "Press the backtick key to open the console while playing."
 msgstr "Pulsa la tecla del acento grave para abrir la consola mientras juegas."
 
 #: apps/pengvin/src/settings.rs
-msgid "Console overlay"
+msgid "Console Overlay"
 msgstr "Consola en pantalla"
 
 #: apps/pengvin/src/settings.rs
@@ -10485,7 +10485,7 @@ msgid "Run a file of console commands when the title starts."
 msgstr "Ejecuta un archivo de comandos de consola al empezar el juego."
 
 #: apps/pengvin/src/settings.rs
-msgid "Console script"
+msgid "Console Script"
 msgstr "Script de consola"
 
 #: apps/pengvin/src/settings.rs
@@ -10493,7 +10493,7 @@ msgid "Assign console commands to letters, digits or F1–F12, e.g. F7=get displ
 msgstr "Asigna comandos de consola a letras, números o F1–F12, p. ej. F7=get display.output."
 
 #: apps/pengvin/src/settings.rs
-msgid "Console binds"
+msgid "Console Binds"
 msgstr "Teclas de la consola"
 
 #: apps/pengvin/src/settings.rs
@@ -10505,7 +10505,7 @@ msgid "Marks"
 msgstr "Marcas"
 
 #: apps/pengvin/src/settings.rs
-msgid "Diagnostics tab in the pause menu"
+msgid "Diagnostics Tab in the Pause Menu"
 msgstr "Pestaña de diagnóstico en el menú de pausa"
 
 #: apps/pengvin/src/settings.rs
@@ -10513,7 +10513,7 @@ msgid "The tab holds verbose logging, a diagnostics log and About."
 msgstr "La pestaña tiene el registro detallado, un registro de diagnóstico y Acerca de."
 
 #: apps/pengvin/src/settings.rs
-msgid "Pause menu verbose logging"
+msgid "Pause Menu Verbose Logging"
 msgstr "Registro detallado del menú de pausa"
 
 #: apps/pengvin/src/settings.rs
@@ -10533,7 +10533,7 @@ msgid "A file that gets a line each time one of our threads starts or ends: time
 msgstr "Un archivo que recibe una línea cada vez que empieza o termina uno de nuestros hilos: hora, identificador, clase y nombre."
 
 #: apps/pengvin/src/settings.rs
-msgid "Threads log"
+msgid "Threads Log"
 msgstr "Registro de hilos"
 
 #: apps/pengvin/src/settings.rs
@@ -10541,7 +10541,7 @@ msgid "Ends the run after this many presented frames. Empty runs until you quit.
 msgstr "Termina la partida tras mostrar esta cantidad de fotogramas. Vacío, hasta que salgas."
 
 #: apps/pengvin/src/settings.rs
-msgid "Present limit"
+msgid "Present Limit"
 msgstr "Límite de fotogramas mostrados"
 
 #: apps/pengvin/src/settings.rs
@@ -10549,7 +10549,7 @@ msgid "Cache decoded textures on disk up to this many GiB. Leave empty to disabl
 msgstr "Guarda en el disco hasta estos GiB de texturas decodificadas. Déjalo vacío para desactivarlo."
 
 #: apps/pengvin/src/settings.rs
-msgid "Decoded store gib"
+msgid "Decoded Store GiB"
 msgstr "Texturas decodificadas (GiB)"
 
 #: apps/pengvin/src/settings.rs
@@ -10561,7 +10561,7 @@ msgid "Portable"
 msgstr "Portátil"
 
 #: apps/pengvin/src/settings.rs
-msgid "Compute queues"
+msgid "Compute Queues"
 msgstr "Colas de cómputo"
 
 #: apps/pengvin/src/settings.rs
@@ -10569,7 +10569,7 @@ msgid "Turning this off can prevent half-second stalls on AMD cards but may lowe
 msgstr "Desactivarlo puede evitar pausas de medio segundo en tarjetas AMD, pero puede bajar los FPS y desactivar la generación de fotogramas FSR."
 
 #: apps/pengvin/src/settings.rs
-msgid "Shared memory on NVIDIA"
+msgid "Shared Memory on NVIDIA"
 msgstr "Memoria compartida en NVIDIA"
 
 #: apps/pengvin/src/settings.rs
@@ -10577,7 +10577,7 @@ msgid "Leaves more video memory free on NVIDIA cards, using more system RAM."
 msgstr "Deja más memoria de video libre en tarjetas NVIDIA, a cambio de más RAM del sistema."
 
 #: apps/pengvin/src/settings.rs
-msgid "Ray tracing cores on NVIDIA"
+msgid "Ray Tracing Cores on NVIDIA"
 msgstr "Núcleos de trazado de rayos en NVIDIA"
 
 #: apps/pengvin/src/settings.rs
@@ -10589,7 +10589,7 @@ msgid "Runs the title's own shader code on the card where the driver supports it
 msgstr "Ejecuta en la tarjeta el código de shaders propio del juego si el driver lo admite. Desactivado traduce todos los shaders."
 
 #: apps/pengvin/src/settings.rs
-msgid "Recoded shaders"
+msgid "Recoded Shaders"
 msgstr "Shaders recodificados"
 
 #: apps/pengvin/src/settings.rs
@@ -10597,11 +10597,11 @@ msgid "Stops the title's watchdog ending the run after 30 s with no frame or a 3
 msgstr "Evita que el vigilante del juego termine la partida tras 30 s sin fotogramas o con una señal de hace 300 s (solo en la versión comercial)."
 
 #: apps/pengvin/src/settings.rs
-msgid "Hold watchdog"
+msgid "Hold Watchdog"
 msgstr "Frenar el vigilante"
 
 #: apps/pengvin/src/settings.rs
-msgid "Small light visibility"
+msgid "Small Light Visibility"
 msgstr "Visibilidad de luces pequeñas"
 
 #: apps/pengvin/src/settings.rs
@@ -10609,7 +10609,7 @@ msgid "Keeps tiny lights visible when they are not blocked."
 msgstr "Mantiene visibles las luces diminutas si nada las tapa."
 
 #: apps/pengvin/src/settings.rs
-msgid "Disable PS5 Pro lighting fixes"
+msgid "Disable PS5 Pro Lighting Fixes"
 msgstr "Desactivar los arreglos de luz de PS5 Pro"
 
 #: apps/pengvin/src/settings.rs
@@ -10621,7 +10621,7 @@ msgid "Limit streaming workers during simulation to reduce stutter at the cost o
 msgstr "Limita los procesos de carga durante la simulación para reducir tirones, a cambio de cargar texturas más despacio."
 
 #: apps/pengvin/src/settings.rs
-msgid "Streaming budget"
+msgid "Streaming Budget"
 msgstr "Límite de carga"
 
 #: apps/pengvin/src/settings.rs
@@ -10629,7 +10629,7 @@ msgid "Uses fast-bcpack to unpack textures with less CPU work."
 msgstr "Usa fast-bcpack para descomprimir texturas con menos procesador."
 
 #: apps/pengvin/src/settings.rs
-msgid "Fast bcpack"
+msgid "Fast BCPack"
 msgstr "bcpack rápido"
 
 #: apps/pengvin/src/settings.rs
@@ -10637,7 +10637,7 @@ msgid "Include shared memory in core dumps. Large dumps can exhaust the title's 
 msgstr "Incluye la memoria compartida en los volcados. Los volcados grandes pueden agotar el límite de memoria del juego."
 
 #: apps/pengvin/src/settings.rs
-msgid "Dump shared"
+msgid "Dump Shared"
 msgstr "Volcar memoria compartida"
 
 #: apps/pengvin/src/settings.rs
@@ -10645,7 +10645,7 @@ msgid "Logs where the player and the camera are and face every 2 s, to find spot
 msgstr "Registra cada 2 s dónde están y hacia dónde miran el jugador y la cámara, para buscar lugares para rutas."
 
 #: apps/pengvin/src/settings.rs
-msgid "Fly where"
+msgid "Fly Where"
 msgstr "Registrar posición"
 
 #: apps/pengvin/src/settings.rs
@@ -10653,7 +10653,7 @@ msgid "Where needed skips redundant clears. Fill batches clears. Each range uses
 msgstr "Donde haga falta se salta los borrados repetidos. Rellenar agrupa los borrados. Cada rango usa una barrera por borrado."
 
 #: apps/pengvin/src/settings.rs
-msgid "Discard zero"
+msgid "Discard Zero"
 msgstr "Borrar a cero lo descartado"
 
 #: apps/pengvin/src/settings.rs
@@ -10661,7 +10661,7 @@ msgid "Fills selected textures with 4096 instead of zero to expose reads before 
 msgstr "Rellena algunas texturas con 4096 en vez de cero para descubrir lecturas antes de escribir. Necesita Rellenar o Donde haga falta."
 
 #: apps/pengvin/src/settings.rs
-msgid "Discard poison"
+msgid "Discard Poison"
 msgstr "Marcar lo descartado"
 
 #: apps/pengvin/src/settings.rs
@@ -10669,7 +10669,7 @@ msgid "Logs what discard clearing zeroed, skipped and poisoned every 1024 frames
 msgstr "Registra cada 1024 fotogramas qué se borró, se saltó y se marcó, y por clase de textura cada 4096."
 
 #: apps/pengvin/src/settings.rs
-msgid "Discard tally"
+msgid "Discard Tally"
 msgstr "Recuento de descartes"
 
 #: apps/pengvin/src/settings.rs
@@ -10677,7 +10677,7 @@ msgid "Checks at each release that the pager's copies in card memory still hold 
 msgstr "Comprueba en cada liberación que las copias en la memoria de la tarjeta conservan los datos del juego. La partida se detiene si no pueden ir ahí."
 
 #: apps/pengvin/src/settings.rs
-msgid "Pager drift"
+msgid "Pager Drift"
 msgstr "Desvío del paginador"
 
 #: apps/pengvin/src/settings.rs
@@ -10685,7 +10685,7 @@ msgid "Values set in a copy of the title's settings.xml for this run, as name=va
 msgstr "Valores que se ponen en una copia del settings.xml del juego para esta partida, como nombre=valor;nombre=valor. El archivo original no se toca."
 
 #: apps/pengvin/src/settings.rs
-msgid "Title set"
+msgid "Title Set"
 msgstr "Ajustes internos del juego"
 
 #: apps/pengvin/src/settings.rs
@@ -10693,7 +10693,7 @@ msgid "Records the title's sound to this WAV file (48 kHz, stereo, 16-bit), sile
 msgstr "Graba el sonido del juego en este archivo WAV (48 kHz, estéreo, 16 bits), silencios incluidos."
 
 #: apps/pengvin/src/settings.rs
-msgid "Audio capture"
+msgid "Audio Capture"
 msgstr "Captura de sonido"
 
 #: apps/pengvin/src/settings.rs
@@ -10701,7 +10701,7 @@ msgid "Watches this folder for draw filters, counts and shader dump requests."
 msgstr "Vigila en esta carpeta los filtros de dibujo, los recuentos y las peticiones de volcado de shaders."
 
 #: apps/pengvin/src/settings.rs
-msgid "Draw probe"
+msgid "Draw Probe"
 msgstr "Sonda de dibujo"
 
 #: apps/pengvin/src/settings.rs
@@ -10709,7 +10709,7 @@ msgid "Folder for command recordings from measured benchmark frames."
 msgstr "Carpeta para las grabaciones de comandos de los fotogramas medidos."
 
 #: apps/pengvin/src/settings.rs
-msgid "Frame work"
+msgid "Frame Work"
 msgstr "Trabajo de fotogramas"
 
 #: apps/pengvin/src/settings.rs
@@ -10717,7 +10717,7 @@ msgid "Measured frames (1-based). 60,120-129,65s+10 records frame 60, frames 120
 msgstr "Fotogramas medidos (desde 1). 60,120-129,65s+10 graba el fotograma 60, del 120 al 129 y diez fotogramas a partir de los 65 segundos."
 
 #: apps/pengvin/src/settings.rs
-msgid "Frame work at"
+msgid "Frame Work at"
 msgstr "Fotogramas que se graban"
 
 #: apps/pengvin/src/settings.rs
@@ -10725,7 +10725,7 @@ msgid "Save the presentation layers and reference image beside each command reco
 msgstr "Guarda las capas de presentación y la imagen de referencia junto a cada grabación de comandos."
 
 #: apps/pengvin/src/settings.rs
-msgid "Frame work images"
+msgid "Frame Work Images"
 msgstr "Imágenes del trabajo de fotogramas"
 
 #: apps/pengvin/src/settings.rs
@@ -10733,7 +10733,7 @@ msgid "Records real frame generation inputs (color, depth, motion vectors, camer
 msgstr "Graba en este archivo .pvfg los datos reales de la generación de fotogramas (color, profundidad, vectores de movimiento, cámara) para repetirlos y comparar sin el juego."
 
 #: apps/pengvin/src/settings.rs
-msgid "Fg capture"
+msgid "FG Capture"
 msgstr "Captura de FG"
 
 #: apps/pengvin/src/settings.rs
@@ -10741,7 +10741,7 @@ msgid "Number of real frames to record into dev.fg_capture."
 msgstr "Cantidad de fotogramas reales que se graban en dev.fg_capture."
 
 #: apps/pengvin/src/settings.rs
-msgid "Fg capture frames"
+msgid "FG Capture Frames"
 msgstr "Fotogramas de la captura de FG"
 
 #: apps/pengvin/src/settings.rs
@@ -10749,7 +10749,7 @@ msgid "Save PNGs before and after UI composition for this captured frame (1-base
 msgstr "Guarda imágenes PNG antes y después de componer la interfaz para este fotograma capturado (desde 1; 0 lo desactiva)."
 
 #: apps/pengvin/src/settings.rs
-msgid "Fg capture sample"
+msgid "FG Capture Sample"
 msgstr "Muestra de la captura de FG"
 
 #: apps/pengvin/src/settings.rs
@@ -10757,7 +10757,7 @@ msgid "Number of prepared frames to skip before dev.fg_capture starts recording.
 msgstr "Cantidad de fotogramas preparados que se saltan antes de que dev.fg_capture empiece a grabar."
 
 #: apps/pengvin/src/settings.rs
-msgid "Fg capture skip"
+msgid "FG Capture Skip"
 msgstr "Saltar en la captura de FG"
 
 #: apps/pengvin/src/settings.rs
@@ -10765,7 +10765,7 @@ msgid "Wait until the benchmark route enters its measured segment before startin
 msgstr "Espera a que la ruta de la prueba entre en el tramo medido antes de empezar dev.fg_capture."
 
 #: apps/pengvin/src/settings.rs
-msgid "Fg capture on measured"
+msgid "FG Capture on Measured"
 msgstr "Captura de FG en el tramo medido"
 
 #: apps/pengvin/src/settings.rs
@@ -10773,7 +10773,7 @@ msgid "Records pre-upscale HDR inputs and reference output into this .pvup file 
 msgstr "Graba en este archivo .pvup los datos HDR antes del escalado y la imagen de referencia, para repetirlos y comparar escaladores sin el juego."
 
 #: apps/pengvin/src/settings.rs
-msgid "Upscaler capture"
+msgid "Upscaler Capture"
 msgstr "Captura del escalador"
 
 #: apps/pengvin/src/settings.rs
@@ -10781,7 +10781,7 @@ msgid "Number of frames to record into dev.upscaler_capture."
 msgstr "Cantidad de fotogramas que se graban en dev.upscaler_capture."
 
 #: apps/pengvin/src/settings.rs
-msgid "Upscaler capture frames"
+msgid "Upscaler Capture Frames"
 msgstr "Fotogramas de la captura del escalador"
 
 #: apps/pengvin/src/settings.rs
@@ -10789,7 +10789,7 @@ msgid "Number of frames to skip before dev.upscaler_capture starts recording."
 msgstr "Cantidad de fotogramas que se saltan antes de que dev.upscaler_capture empiece a grabar."
 
 #: apps/pengvin/src/settings.rs
-msgid "Upscaler capture skip"
+msgid "Upscaler Capture Skip"
 msgstr "Saltar en la captura del escalador"
 
 #: apps/pengvin/src/settings.rs
@@ -10797,7 +10797,7 @@ msgid "Wait until the benchmark route enters its measured segment before startin
 msgstr "Espera a que la ruta de la prueba entre en el tramo medido antes de empezar dev.upscaler_capture."
 
 #: apps/pengvin/src/settings.rs
-msgid "Upscaler capture on measured"
+msgid "Upscaler Capture on Measured"
 msgstr "Captura del escalador en el tramo medido"
 
 #: apps/pengvin/src/settings.rs
@@ -10805,7 +10805,7 @@ msgid "Keep frame generation active during benchmark present sampling (diagnosti
 msgstr "Mantiene la generación de fotogramas al medir la presentación (pruebas de diagnóstico)."
 
 #: apps/pengvin/src/settings.rs
-msgid "Benchmark allow fg"
+msgid "Benchmark Allow FG"
 msgstr "Permitir FG en las pruebas"
 
 #: apps/pengvin/src/settings.rs
@@ -10845,7 +10845,7 @@ msgid "Set by pengvin benchmark: starts the benchmark flight at launch. Needs be
 msgstr "Lo pone pengvin benchmark: empieza el vuelo de la prueba al iniciar. Necesita benchmark_session."
 
 #: apps/pengvin/src/settings.rs
-msgid "Benchmark flight"
+msgid "Benchmark Flight"
 msgstr "Vuelo de la prueba"
 
 #: apps/pengvin/src/settings.rs
@@ -10853,7 +10853,7 @@ msgid "The benchmark session file the launcher writes; it turns on the in-game b
 msgstr "El archivo de sesión de la prueba que escribe el launcher; activa la prueba de rendimiento dentro del juego."
 
 #: apps/pengvin/src/settings.rs
-msgid "Benchmark session"
+msgid "Benchmark Session"
 msgstr "Sesión de la prueba"
 
 #: apps/pengvin/src/settings.rs
@@ -10861,7 +10861,7 @@ msgid "A geometry probe manifest (JSON); its ledgers are written beside it, at p
 msgstr "Un manifiesto de la sonda de geometría (JSON); sus registros se escriben al lado, en rutas que ninguna prueba anterior usó."
 
 #: apps/pengvin/src/settings.rs
-msgid "Geometry probe"
+msgid "Geometry Probe"
 msgstr "Sonda de geometría"
 
 #: apps/pengvin/src/settings.rs
@@ -10869,7 +10869,7 @@ msgid "Makes real collision calls for the probe's volumes. Needs geometry_probe 
 msgstr "Hace llamadas de colisión reales para los volúmenes de la sonda. Necesita geometry_probe y la ruta de vuelo que indica su manifiesto."
 
 #: apps/pengvin/src/settings.rs
-msgid "Geometry probe verify candidates"
+msgid "Geometry Probe Verify Candidates"
 msgstr "Comprobar candidatos de la sonda de geometría"
 
 #: apps/pengvin/src/settings.rs
@@ -10885,7 +10885,7 @@ msgid "Milliseconds the camera looks at the ground at each tour stop, before the
 msgstr "Milisegundos que la cámara mira al suelo en cada parada del recorrido, antes del giro. 0 para ninguno."
 
 #: apps/pengvin/src/settings.rs
-msgid "Look down"
+msgid "Look Down"
 msgstr "Mirar abajo"
 
 #: apps/pengvin/src/settings.rs
@@ -10893,7 +10893,7 @@ msgid "The right stick's value, -1 to 1, that a tour stop spins at; the sign set
 msgstr "El valor de la palanca derecha, de -1 a 1, con el que gira una parada del recorrido; el signo marca la dirección."
 
 #: apps/pengvin/src/settings.rs
-msgid "Spin stick"
+msgid "Spin Stick"
 msgstr "Palanca de giro"
 
 #: apps/pengvin/src/settings.rs
@@ -10909,7 +10909,7 @@ msgid "A weapon wheel pick at each tour stop, before the spin: x,y from -1 to 1,
 msgstr "Una elección en la rueda de armas en cada parada, antes del giro: x,y de -1 a 1, o cycle para sus ocho direcciones."
 
 #: apps/pengvin/src/settings.rs
-msgid "Weapon wheel"
+msgid "Weapon Wheel"
 msgstr "Rueda de armas"
 
 #: apps/pengvin/src/settings.rs
@@ -10925,7 +10925,7 @@ msgid "Closes the title when the route ends, finished or lost."
 msgstr "Cierra el juego cuando termina la ruta, completada o perdida."
 
 #: apps/pengvin/src/settings.rs
-msgid "Exit at end"
+msgid "Exit at End"
 msgstr "Salir al final"
 
 #: apps/pengvin/src/settings.rs
@@ -11193,7 +11193,7 @@ msgid "FPS"
 msgstr "FPS"
 
 #: crates/pengvin-core/src/hud.rs
-msgid "Frame timing"
+msgid "Frame Timing"
 msgstr "Tiempos de fotograma"
 
 #: crates/pengvin-core/src/hud.rs
@@ -11201,19 +11201,19 @@ msgid "Ultra"
 msgstr "Ultra"
 
 #: crates/pengvin-core/src/hud.rs
-msgid "Top left"
+msgid "Top Left"
 msgstr "Arriba izquierda"
 
 #: crates/pengvin-core/src/hud.rs
-msgid "Top right"
+msgid "Top Right"
 msgstr "Arriba derecha"
 
 #: crates/pengvin-core/src/hud.rs
-msgid "Bottom left"
+msgid "Bottom Left"
 msgstr "Abajo izquierda"
 
 #: crates/pengvin-game/src/frame_rate.rs
-msgid "Bottom right"
+msgid "Bottom Right"
 msgstr "Abajo derecha"
 
 #: crates/pengvin-game/src/graphics_settings.rs
@@ -11269,8 +11269,8 @@ msgid "Global Illumination Quality"
 msgstr "Calidad de la iluminación global"
 
 #: crates/pengvin-game/src/graphics_settings.rs
-msgid "The quality of indirect lighting, which turns off with Ray Tracing on Minimal or Custom without lighting, or with Load ray tracing off."
-msgstr "La calidad de la luz indirecta, que se apaga con Trazado de rayos en Mínimo o en Personalizado sin iluminación, o con Cargar trazado de rayos desactivado."
+msgid "The quality of indirect lighting, which turns off with Ray Tracing on Minimal or Custom without lighting."
+msgstr "La calidad de la luz indirecta, que se apaga con Trazado de rayos en Mínimo o en Personalizado sin iluminación."
 
 #: crates/pengvin-game/src/graphics_settings.rs
 msgid "Hair Quality"
@@ -11441,7 +11441,7 @@ msgid "How far out objects keep their detailed models."
 msgstr "Hasta dónde conservan los objetos sus modelos detallados."
 
 #: crates/pengvin-game/src/graphics_settings.rs
-msgid "Texture Upgrades per Frame"
+msgid "Texture Upgrades Per Frame"
 msgstr "Mejoras de textura por fotograma"
 
 #: crates/pengvin-game/src/graphics_settings.rs
@@ -11585,7 +11585,7 @@ msgid "The quality of shadow edge softening."
 msgstr "La calidad del suavizado de los bordes de las sombras."
 
 #: crates/pengvin-game/src/graphics_settings.rs
-msgid "Built-in Sharpening"
+msgid "Built-In Sharpening"
 msgstr "Nitidez del juego"
 
 #: crates/pengvin-game/src/graphics_settings.rs
@@ -11873,43 +11873,43 @@ msgid "Off (Native)"
 msgstr "Desactivado (nativo)"
 
 #: crates/pengvin-gpu/src/d3d12x/pro_shadows.rs
-msgid "Local light limit"
+msgid "Local Light Limit"
 msgstr "Límite de luces cercanas"
 
 #: crates/pengvin-gpu/src/d3d12x/pro_shadows.rs
-msgid "Distant light shadows"
+msgid "Distant Light Shadows"
 msgstr "Sombras de luces lejanas"
 
 #: crates/pengvin-gpu/src/d3d12x/pro_shadows.rs
-msgid "Indirect lighting"
+msgid "Indirect Lighting"
 msgstr "Luz indirecta"
 
 #: crates/pengvin-gpu/src/d3d12x/pro_shadows.rs
-msgid "Shadow filtering"
+msgid "Shadow Filtering"
 msgstr "Filtrado de sombras"
 
 #: crates/pengvin-gpu/src/d3d12x/pro_shadows.rs
-msgid "Hair shadows"
+msgid "Hair Shadows"
 msgstr "Sombras del pelo"
 
 #: crates/pengvin-hle/src/modules/bink.rs
-msgid "Sun shadow alpha test"
+msgid "Sun Shadow Alpha Test"
 msgstr "Prueba de transparencia en las sombras del sol"
 
 #: crates/pengvin-hle/src/modules/bink.rs
-msgid "Play all videos"
+msgid "Play All Videos"
 msgstr "Ver todos los videos"
 
 #: crates/pengvin-hle/src/modules/bink.rs
-msgid "Skip intro"
+msgid "Skip Intro"
 msgstr "Saltar la intro"
 
 #: crates/pengvin-hle/src/modules/bink.rs
-msgid "Skip non-looping videos"
+msgid "Skip Non-Looping Videos"
 msgstr "Saltar videos que no se repiten"
 
 #: crates/pengvin-hle/src/modules/fidelityfx/models.rs
-msgid "Skip all videos"
+msgid "Skip All Videos"
 msgstr "Saltar todos los videos"
 
 #: crates/pengvin-hle/src/modules/fidelityfx/models.rs
@@ -11929,7 +11929,7 @@ msgid "Lite"
 msgstr "Ligero"
 
 #: crates/pengvin-runtime/src/route/tour.rs
-msgid "stereo"
+msgid "Stereo"
 msgstr "estéreo"
 
 #: crates/pengvin-runtime/src/route/tour.rs
@@ -11981,7 +11981,7 @@ msgid "NVIDIA Reflex"
 msgstr "NVIDIA Reflex"
 
 #: crates/pengvin-vk/src/settings.rs
-msgid "Each range"
+msgid "Each Range"
 msgstr "Cada rango"
 
 #: crates/pengvin-vk/src/settings.rs
@@ -11989,7 +11989,7 @@ msgid "Fill"
 msgstr "Rellenar"
 
 #: crates/pengvin-vk/src/settings.rs
-msgid "Where needed"
+msgid "Where Needed"
 msgstr "Donde haga falta"
 
 #: crates/pengvin-vk/src/settings.rs
@@ -12009,7 +12009,7 @@ msgid "Split"
 msgstr "Repartir"
 
 #: crates/pengvin-vk/src/upscaler/presets.rs
-msgid "All cores"
+msgid "All Cores"
 msgstr "Todos los núcleos"
 
 #: crates/pengvin-vk/src/upscaler/presets.rs
@@ -12101,7 +12101,7 @@ msgid "In play, the arrow keys press the d-pad instead of acting as keys. Menus 
 msgstr "Al jugar, las flechas pulsan la cruceta en vez de actuar como teclas. Los menús no cambian."
 
 #: crates/rico/src/settings.rs
-msgid "Arrows dpad"
+msgid "Arrows D-pad"
 msgstr "Flechas como cruceta"
 
 #: crates/rico/src/settings.rs
@@ -12109,15 +12109,15 @@ msgid "Milliseconds keyboard steering takes from 28% to full lock; 0 is off. Wit
 msgstr "Milisegundos que tarda la dirección con teclado en ir del 28 % al giro completo; 0 lo desactiva. Con rampa, la dirección se queda cerca de sus primeros pasos."
 
 #: crates/rico/src/settings.rs
-msgid "Steer ramp ms"
+msgid "Steer Ramp ms"
 msgstr "Rampa de dirección (ms)"
 
 #: crates/rico/src/settings.rs
-msgid "In menus, moving the mouse steps the selection like d-pad presses. Always on when Keyboard and mouse is off."
+msgid "In menus, moving the mouse steps the selection like d-pad presses. Always on when Keyboard and Mouse is off."
 msgstr "En los menús, mover el mouse cambia la selección como la cruceta. Siempre activo si Teclado y mouse está desactivado."
 
 #: apps/pengvin-installer/setup.sh
-msgid "Menu mouse step"
+msgid "Menu Mouse Step"
 msgstr "Mouse por pasos en los menús"
 
 #: apps/pengvin-installer/setup.sh
@@ -12238,3 +12238,99 @@ msgstr "Borrar este perfil"
 #: apps/pengvin/src/gui/mod.rs
 msgid "Deleted {name}. Backup: {path}"
 msgstr "{name} borrado. Copia: {path}"
+
+#: apps/pengvin/src/settings.rs
+msgid "Off shows the title in a window."
+msgstr "Desactivado muestra el juego en una ventana."
+
+#: apps/pengvin/src/settings.rs
+msgid "FSR 4 needs RDNA 2+. Install DLSS or XeSS in Graphics Components."
+msgstr "FSR 4 necesita RDNA 2 o posterior. Instala DLSS o XeSS en Componentes gráficos."
+
+#: apps/pengvin/src/settings.rs
+msgid "DLSS Model Preset"
+msgstr "Modelo de DLSS"
+
+#: apps/pengvin/src/settings.rs
+msgid "Less noise in reflections, lighting and shadows. Needs a Radeon RX 6000 or newer."
+msgstr "Menos ruido en reflejos, iluminación y sombras. Necesita una Radeon RX 6000 o posterior."
+
+#: apps/pengvin/src/settings.rs
+msgid "Shown frames per rendered frame. FSR: 2x only."
+msgstr "Fotogramas mostrados por cada fotograma renderizado. FSR: solo 2x."
+
+#: apps/pengvin/src/settings.rs
+msgid "Blurs objects outside the camera's focus."
+msgstr "Desenfoca los objetos fuera del foco de la cámara."
+
+#: apps/pengvin/src/settings.rs
+msgid "Overlay Corner"
+msgstr "Esquina del indicador"
+
+#: apps/pengvin/src/settings.rs
+msgid "Overlay Opacity"
+msgstr "Opacidad del indicador"
+
+#: apps/pengvin/src/settings.rs
+msgid "Overlay Background Opacity"
+msgstr "Opacidad del fondo del indicador"
+
+#: apps/pengvin/src/settings.rs
+msgid "The panel behind the figures. Not applied with frame generation."
+msgstr "El fondo detrás de las cifras. No se aplica con generación de fotogramas."
+
+#: apps/pengvin/src/settings.rs
+msgid "Overlay Size"
+msgstr "Tamaño del indicador"
+
+#: apps/pengvin/src/settings.rs
+msgid "Lower settings use less video memory."
+msgstr "Los ajustes más bajos usan menos memoria de vídeo."
+
+#: apps/pengvin/src/settings.rs
+msgid "Fewer and Fewest leave out more small objects."
+msgstr "Las opciones más bajas omiten más objetos pequeños."
+
+#: apps/pengvin/src/settings.rs
+msgid "HDR Output"
+msgstr "Salida HDR"
+
+#: apps/pengvin/src/settings.rs
+msgid "Needs an HDR display."
+msgstr "Necesita una pantalla HDR."
+
+#: apps/pengvin/src/settings.rs
+msgid "Third-Person FOV on Foot"
+msgstr "Campo de visión a pie en tercera persona"
+
+#: apps/pengvin/src/settings.rs
+msgid "Third-Person FOV in Vehicles"
+msgstr "Campo de visión en vehículos en tercera persona"
+
+#: apps/pengvin/src/settings.rs
+msgid "First-Person FOV on Foot"
+msgstr "Campo de visión a pie en primera persona"
+
+#: apps/pengvin/src/settings.rs
+msgid "First-Person FOV in Vehicles"
+msgstr "Campo de visión en vehículos en primera persona"
+
+#: apps/pengvin/src/settings.rs
+msgid "Reduces shimmering along edges."
+msgstr "Reduce el parpadeo en los bordes."
+
+#: apps/pengvin/src/settings.rs
+msgid "Turns off all of the title's sound."
+msgstr "Desactiva todo el sonido del juego."
+
+#: apps/pengvin/src/settings.rs
+msgid "DualSense trigger resistance and vibration."
+msgstr "Resistencia y vibración de los gatillos del DualSense."
+
+#: crates/pengvin-game/src/graphics_settings.rs
+msgid "How far buildings and objects keep their detailed models."
+msgstr "Hasta qué distancia conservan sus modelos detallados los edificios y objetos."
+
+#: crates/pengvin-game/src/graphics_settings.rs
+msgid "Blurs fast movement of the camera and of objects."
+msgstr "Desenfoca el movimiento rápido de la cámara y de los objetos."

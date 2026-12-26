@@ -12,7 +12,7 @@ use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
 use super::hold::Hold;
-use super::tour::{self, AFTER_TICKS, Machine, Ready, Stop};
+use super::tour::{self, AFTER_TICKS, Machine, PULLED_M, PULLED_TRIES, Ready, Stop};
 use super::{End, World, stamp};
 
 /// A shot not written in this long loses the run: the presenter stopped presenting, or the read never came back.
@@ -21,6 +21,8 @@ const SHOT_MOST_MS: u128 = 30_000;
 const TAKE_MOST_MS: u128 = 600_000;
 
 const SOON_TICKS: u32 = 60;
+
+const AWAY_TICKS: u32 = 30;
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Step {
@@ -370,6 +372,10 @@ pub(crate) struct Scene {
     pub(crate) places_player: bool,
     next: usize,
     doing: Doing,
+    place: Option<Stop>,
+    away: u32,
+    pulled: u8,
+    then: Option<(u32, bool)>,
     ready: Ready,
     dwell_ms: u128,
     waited_ms: u128,
@@ -389,7 +395,7 @@ impl Scene {
         Scene {
             after: if steps.first() == Some(&Step::Soon) { SOON_TICKS } else { AFTER_TICKS },
             places_player: steps.iter().any(|step| matches!(step, Step::Go(_))),
-            steps, next: 0, doing: Doing::World(0), ready: Ready::default(), dwell_ms, waited_ms: 0,
+            steps, next: 0, doing: Doing::World(0), place: None, away: 0, pulled: 0, then: None, ready: Ready::default(), dwell_ms, waited_ms: 0,
             shots: shots.to_path_buf(), asks, ms, over, hold: Hold::default(),
         }
     }
@@ -423,6 +429,25 @@ impl Scene {
         end
     }
 
+    fn put_back(&mut self, task: u32, frame: u32, world: &dyn World) -> bool {
+        let Some(stop) = self.place.as_ref().filter(|_| self.pulled < PULLED_TRIES) else { return false };
+        let at = world.coords(world.player());
+        self.away = if stop.away(at) > PULLED_M { self.away + 1 } else { 0 };
+        if self.away < AWAY_TICKS {
+            return false;
+        }
+        self.away = 0;
+        self.pulled += 1;
+        tracing::info!(
+            "script scene: the title moved the player away from {} to {at:?} during task {task}; placing again ({}/{PULLED_TRIES}), {}",
+            stop.name, self.pulled, stamp(frame)
+        );
+        self.then = Some((task, self.hold.frozen()));
+        self.doing = Doing::Go(Box::new(Machine::go(stop.clone(), self.ms)));
+        self.hold.set_frozen(false);
+        true
+    }
+
     fn step(&mut self, frame: u32, world: &dyn World, nudge_until: &AtomicU64) -> Option<End> {
         loop {
             match &mut self.doing {
@@ -448,7 +473,11 @@ impl Scene {
                     let now = (self.ms)();
                     match step {
                         Step::Soon => {}
-                        Step::Go(stop) => self.doing = Doing::Go(Box::new(Machine::go(stop, self.ms))),
+                        Step::Go(stop) => {
+                            (self.away, self.pulled) = (0, 0);
+                            self.place = Some(stop.clone());
+                            self.doing = Doing::Go(Box::new(Machine::go(stop, self.ms)));
+                        }
                         Step::Clock(h, m) => {
                             world.set_clock(h, m);
                             let (nh, nm) = world.clock();
@@ -513,7 +542,10 @@ impl Scene {
                         self.doing = Doing::Done;
                         return None;
                     }
-                    self.doing = Doing::Next;
+                    self.doing = self.then.take().map_or(Doing::Next, |(task, frozen)| {
+                        self.hold.set_frozen(frozen);
+                        Doing::Task(task)
+                    });
                 }
                 Doing::Wait { until_ms } => {
                     let now = (self.ms)();
@@ -539,13 +571,17 @@ impl Scene {
                     self.doing = Doing::Next;
                 }
                 Doing::Task(task) => {
+                    let task = *task;
                     if walking().is_none() {
+                        if self.put_back(task, frame, world) {
+                            return None;
+                        }
                         world.cam_relative(0.0, -0.15, 1.0);
                     }
                     let Some(run) = TASK.get() else {
                         return Some(End::Lost(format!("task {task}: this run has no tasks")));
                     };
-                    match run(Tick { task: *task, camera: world.camera(), world }) {
+                    match run(Tick { task, camera: world.camera(), world }) {
                         Ok(At::Done) => self.doing = Doing::Next,
                         Ok(At::Measuring) => return None,
                         Ok(At::Between) => {

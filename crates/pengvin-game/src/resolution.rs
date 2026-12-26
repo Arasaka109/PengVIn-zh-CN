@@ -98,7 +98,7 @@ pub fn automatic_output() -> Option<(u32, u32)> {
     automatic_output_for(pengvin_win32::window::screen_size()?)
 }
 
-/// Match monitor uses the title’s built-in modes for standard screens. An
+/// Match Monitor uses the title’s built-in modes for standard screens. An
 /// explicitly selected size can be supported without being a built-in mode.
 pub fn automatic_output_for((width, height): (u32, u32)) -> Option<(u32, u32)> {
     if native_tall((width, height)) || wide((width, height)) {

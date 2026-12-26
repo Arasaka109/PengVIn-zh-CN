@@ -58,6 +58,8 @@ pub fn migrate_legacy_setup(
         }
     }
 
+    #[cfg(feature = "launcher")]
+    crate::mod_builds::follow_channel(mods_root, crate::install::runs_nightly());
     seed_state(mods_root, has_legacy_saves, game_configured, prefs);
 
     #[cfg(feature = "launcher")]

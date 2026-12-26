@@ -146,9 +146,10 @@ pub(crate) fn switches() -> Result<Vec<Flag>, Failure> {
 
 pub(crate) fn configuration(settings: &Settings, decided: &crate::settings::Decided) {
     if INSTRUMENTS.get().is_some_and(|(_, i)| i.configuration) {
+        use crate::settings::measurement::{MOST_ENTRIES, applied, fitting};
         run::emit(measurement::Event::Readings {
             data: measurement::Readings {
-                configuration: crate::settings::measurement::applied(settings, decided),
+                configuration: fitting(applied(settings, decided), MOST_ENTRIES),
                 ..Default::default()
             },
         });

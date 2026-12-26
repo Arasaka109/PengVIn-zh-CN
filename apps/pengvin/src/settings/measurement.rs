@@ -76,8 +76,11 @@ pub(crate) fn catalog() -> serde_json::Value {
 pub(crate) fn applied(s: &Settings, decided: &Decided) -> BTreeMap<String, String> {
     let mut entries = Vec::new();
     s.entries("", &Origins::default(), &mut entries);
-    decided
-        .ran(entries)
+    shown(decided.ran(entries))
+}
+
+fn shown(entries: Vec<Entry>) -> BTreeMap<String, String> {
+    entries
         .into_iter()
         .filter(variable)
         .filter_map(|entry| {
@@ -89,6 +92,22 @@ pub(crate) fn applied(s: &Settings, decided: &Decided) -> BTreeMap<String, Strin
             (value.len() <= 160 && !value.chars().any(char::is_control))
                 .then_some((entry.key, value))
         })
+        .collect()
+}
+
+pub(crate) const MOST_ENTRIES: usize = 256;
+
+pub(crate) fn fitting(applied: BTreeMap<String, String>, room: usize) -> BTreeMap<String, String> {
+    if applied.len() <= room {
+        return applied;
+    }
+    let mut entries = Vec::new();
+    Settings::default().entries("", &Origins::default(), &mut entries);
+    let usual = shown(entries);
+    applied
+        .into_iter()
+        .filter(|(key, value)| usual.get(key) != Some(value))
+        .take(room)
         .collect()
 }
 
@@ -186,6 +205,9 @@ impl Settings {
         settings.graphics.validate().map_err(anyhow::Error::msg)?;
         let mut entries = Vec::new();
         settings.entries("", &origins, &mut entries);
+        let mut defaults = Vec::new();
+        Self::default().entries("", &Origins::default(), &mut defaults);
+        let defaults: std::collections::BTreeMap<_, _> = defaults.into_iter().map(|entry| (entry.key, entry.value)).collect();
         let mut allowed = toml::Table::new();
         for entry in entries {
             let Some((section, key)) = entry.key.split_once('.') else {
@@ -205,20 +227,10 @@ impl Settings {
                         | "driver.vulkan"
                         | "driver.gpu"
                 );
+            let untouched = entry.source == Source::Default && defaults.get(&entry.key) == Some(&entry.value);
             let inherited = inherited
-                && !(entry.key == "display.frame_warp" && !settings.display.frame_warp)
-                && !(entry.key == "display.fsr_motion" && settings.display.fsr_motion == FsrMotion::Off)
-                && !(entry.key == "display.frame_generation_guard" && !settings.display.frame_generation_guard)
-                && !(entry.key == "display.xefg_async" && settings.display.xefg_async)
-                && !(entry.key == "display.frame_catch_up" && settings.display.frame_catch_up)
-                && !(entry.key == "display.fsr_graphics_present" && !settings.display.fsr_graphics_present)
-                && !(entry.key == "display.hud_placement" && settings.display.hud_placement == HudPlacement::Edges)
-                && !(entry.key == "display.cutscenes" && settings.display.cutscenes == Cutscenes::default())
+                && !untouched
                 && !(entry.key.starts_with("display.neural_") && !settings.display.neural_rendering)
-                && !(entry.key == "display.colour_filter" && !settings.display.colour_filter)
-                && !(entry.key == "display.water_filter" && settings.display.water_filter)
-                && !(entry.key == "display.menu_frame_rate" && settings.display.menu_frame_rate == MenuFrameRate::Off)
-                && !(entry.key == "display.fog_smoothing" && settings.display.fog_smoothing == FogSmoothing::Filter)
                 && !(legacy
                     && (entry.diagnostic
                         || key.contains('.')

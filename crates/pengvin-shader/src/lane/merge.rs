@@ -1,13 +1,14 @@
 use crate::lane::maps::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use super::flow::{latest, one_stop, split, swap_uses, swap_values};
 use super::graph::{Graph, Loop, NONE};
 use super::ir::*;
 use super::meet::after;
 use super::pass::{self, interned, needed};
-use super::{Literals, Raised, Refused, caught, flow, lower, raise, refuse};
+use super::{Literals, Raised, Refused, caught, flow, lower, mesh, raise, refuse};
 use crate::dependencies::{self, Trace};
 use crate::spirv::{CompiledShader, ShaderOptions, ShaderStage};
 
@@ -24,6 +25,7 @@ pub const WIDEST_GRID: u32 = 65535;
 
 const MOST_COLUMNS: usize = 2048;
 const MOST_LIVE: usize = 100_000;
+pub const MOST_HELD: usize = MOST_LIVE + MOST_LIVE / 2;
 const ALIKE: u64 = 800;
 const GROWTH: usize = 8;
 const MOST_LITERALS: usize = 250;
@@ -1856,11 +1858,35 @@ fn fits(lead: &ShaderOptions, own: &ShaderOptions) -> bool {
             == (lead.user_sgpr_base, lead.user_sgpr_count, lead.compute_rsrc2, lead.float_mode)
 }
 
-fn raised(member: &Member<'_>) -> Result<(Raised, bool), Refused> {
-    let made = caught(|| raise(member.code, member.options, true))?;
-    let Raised { f, literals, quads, shapes, strides } = made;
-    let (f, whole) = caught(|| ready(f))?;
-    Ok((Raised { f, literals, quads, shapes, strides }, whole))
+pub struct Leaf {
+    f: Func,
+    literals: Literals,
+    quads: Option<(u32, u32)>,
+    strides: HashMap<u8, u32>,
+    whole: bool,
+    size: usize,
+    trace: Trace,
+}
+
+impl Leaf {
+    pub fn size(&self) -> usize {
+        self.size
+    }
+}
+
+pub fn leaf(member: &Member<'_>) -> Result<Leaf, Refused> {
+    if !member.options.target.lane_ir || !fits(member.options, member.options) {
+        return refuse("a program that shades alone");
+    }
+    deep(|| {
+        let (made, trace) = dependencies::trace(|| {
+            let Raised { f, literals, quads, strides, .. } = caught(|| raise(member.code, member.options, true))?;
+            let (f, whole) = caught(|| ready(f))?;
+            Ok((live(&f), f, literals, quads, strides, whole))
+        });
+        let (size, f, literals, quads, strides, whole) = made?;
+        Ok(Leaf { f, literals, quads, strides, whole, size, trace })
+    })
 }
 
 fn live(f: &Func) -> usize {
@@ -2004,35 +2030,31 @@ fn grown(leaves: Vec<Branch>, count: usize, old: usize, shared: &Shared) -> Opti
     })
 }
 
-fn gathered(members: &[Member<'_>], old: usize) -> Result<Gathered, Refused> {
+fn gathered(members: &[Member<'_>], leaves: &[Arc<Leaf>], old: usize) -> Result<Gathered, Refused> {
     let Some(first) = members.first() else { return refuse("a family of nobody") };
     let mut shared = Shared { literals: Literals::new(), code: Vec::new() };
-    let mut leaves: Vec<Branch> = Vec::new();
+    let mut branches: Vec<Branch> = Vec::new();
     let mut frame = None;
     let mut whole = None;
     let mut held = 0;
-    for (k, member) in members.iter().enumerate() {
-        if held > MOST_LIVE + MOST_LIVE / 2 {
+    for (k, (member, leaf)) in members.iter().zip(leaves).enumerate() {
+        if held > MOST_HELD {
             break;
         }
         if !fits(first.options, member.options) {
             continue;
         }
-        let (mut own, wave) = match raised(member) {
-            Ok(own) => own,
-            Err(why) if members.len() == 1 => return Err(why),
-            Err(_) => continue,
-        };
-        if *whole.get_or_insert(wave) != wave || !shared.take(&mut own, member.code) {
+        leaf.trace.replay();
+        let Leaf { literals, quads, strides, size, .. } = &**leaf;
+        let mut own = Raised { f: leaf.f.clone(), literals: literals.clone(), quads: *quads, shapes: mesh::Shapes::default(), strides: strides.clone() };
+        if *whole.get_or_insert(leaf.whole) != leaf.whole || !shared.take(&mut own, member.code) {
             continue;
         }
-        let Raised { f, quads, shapes, strides, .. } = own;
-        let size = live(&f);
-        frame.get_or_insert((shapes, strides));
+        frame.get_or_insert(own.strides);
         held += size;
-        leaves.push(Branch { f, quads, columns: Vec::new(), members: vec![k], size });
+        branches.push(Branch { f: own.f, quads: own.quads, columns: Vec::new(), members: vec![k], size: *size });
     }
-    let (Some(tree), Some((shapes, strides))) = (grown(leaves, members.len(), old, &shared), frame) else {
+    let (Some(tree), Some(strides)) = (grown(branches, members.len(), old, &shared), frame) else {
         return refuse("no program of the family can be gathered");
     };
     let Branch { f, quads, columns, members: taken, size } = tree;
@@ -2054,7 +2076,7 @@ fn gathered(members: &[Member<'_>], old: usize) -> Result<Gathered, Refused> {
             table[v * width as usize + c] = bits;
         }
     }
-    let held = Raised { f, literals: shared.literals, quads, shapes, strides };
+    let held = Raised { f, literals: shared.literals, quads, shapes: mesh::Shapes::default(), strides };
     let shader = lower(held, options, &shared.code, true)?;
     Ok(Gathered { shader, whole, full, taken, width, table })
 }
@@ -2067,34 +2089,28 @@ fn deep<T: Send>(make: impl FnOnce() -> Result<T, Refused> + Send) -> Result<T, 
     })
 }
 
-pub fn gather(members: &[Member<'_>], old: usize) -> Result<(Gathered, Trace), Refused> {
+pub fn gather(members: &[Member<'_>], leaves: &[Arc<Leaf>], old: usize) -> Result<(Gathered, Trace), Refused> {
     if members.iter().any(|member| !member.options.target.lane_ir) {
         return refuse("a family outside the lanes");
     }
     deep(|| {
-        let (made, trace) = dependencies::trace(|| gathered(members, old));
+        let (made, trace) = dependencies::trace(|| gathered(members, leaves, old));
         Ok((made?, trace))
     })
 }
 
-pub fn sketch(member: &Member<'_>) -> Result<Vec<u32>, Refused> {
-    if !member.options.target.lane_ir || !fits(member.options, member.options) {
-        return refuse("a program that shades alone");
-    }
-    deep(|| {
-        let (own, _) = raised(member)?;
-        let g = Graph::of(&own.f);
-        let live = needed(&own.f, &g.order);
-        let near = marks(&own.f, &live, NEAR, kind);
-        let mut out: Vec<u32> = Vec::new();
-        for &b in &g.order {
-            let block = &own.f.blocks[b as usize];
-            out.extend(block.body.iter().filter(|v| live[v.0 as usize]).map(|v| near[v.0 as usize] as u32));
-            if let End::If(c, ..) = block.end {
-                out.push(near[c.0 as usize] as u32);
-            }
+pub fn sketch(leaf: &Leaf) -> Vec<u32> {
+    let g = Graph::of(&leaf.f);
+    let live = needed(&leaf.f, &g.order);
+    let near = marks(&leaf.f, &live, NEAR, kind);
+    let mut out: Vec<u32> = Vec::new();
+    for &b in &g.order {
+        let block = &leaf.f.blocks[b as usize];
+        out.extend(block.body.iter().filter(|v| live[v.0 as usize]).map(|v| near[v.0 as usize] as u32));
+        if let End::If(c, ..) = block.end {
+            out.push(near[c.0 as usize] as u32);
         }
-        out.sort_unstable();
-        Ok(out)
-    })
+    }
+    out.sort_unstable();
+    out
 }

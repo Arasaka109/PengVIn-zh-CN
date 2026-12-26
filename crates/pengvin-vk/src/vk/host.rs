@@ -195,7 +195,9 @@ impl PoolPolicy {
         let rules = driver::rules(driver_id);
         policy.spill_types =
             SpillTypes::from_flags(memory_type_flags, rules.spills_to_system_only_memory);
-        policy.spill_textures_on_budget = !unified_memory && rules.spills_textures_on_budget;
+        // NVK exposes device views but still needs a budget for streamed textures.
+        policy.spill_textures_on_budget =
+            rules.spills_textures_on_budget && (!unified_memory || driver_id == VK_DRIVER_ID_MESA_NVK);
         for (slot, &size) in policy.heap_headroom.iter_mut().zip(heap_sizes.iter().take(16)) {
             *slot = rules.headroom.bytes_for(size);
         }

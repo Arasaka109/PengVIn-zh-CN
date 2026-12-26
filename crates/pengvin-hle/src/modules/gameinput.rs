@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ops::Deref;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{LazyLock, PoisonError};
 use pengvin_probe::{Condvar, Mutex, MutexGuard};
 use std::thread::ThreadId;
@@ -2459,6 +2459,7 @@ fn report_frontend_menu(in_menu: bool) {
     let Some((in_menu, n)) = lock(&FRONTEND_MENU).observe(in_menu) else {
         return;
     };
+    pengvin_game::loading::awaits_the_player(in_menu);
     pengvin_gpu::d3d12x::shader_frontend(in_menu);
     tracing::info!(
         target: HOST_LOG,
@@ -2761,6 +2762,19 @@ pub fn landing_attached(page: usize, benchmark: bool, skip: bool) {
     event.finish(pengvin_runtime::script_hook::request_benchmark_from);
 }
 
+static PAD_HELD: AtomicBool = AtomicBool::new(false);
+
+pub fn input_held() -> bool {
+    PAD_HELD.load(Ordering::Relaxed)
+        || pengvin_win32::window::focused() && !pengvin_win32::window::keys_down().is_empty()
+}
+
+pub fn boot_screen_passed() {
+    lock(&MENU_SCRIPT).2 = true;
+    pengvin_gpu::splash::pass();
+    pengvin_gpu::d3d12x::shader_frontend(false);
+}
+
 pub fn landing_detached(page: usize) {
     let mut landing = lock(&LANDING);
     if landing.page != Some(page) {
@@ -2968,6 +2982,20 @@ static SCRIPT: LazyLock<(Instant, Keys, Keys, Keys)> = LazyLock::new(|| {
 fn scripts(benchmark_accept: bool) -> bool {
     let (_, boot, menu, world) = &*SCRIPT;
     mirrors([boot, menu, world]) || benchmark_accept
+}
+
+/// Whether a controller works while another window is in front (1) or not (0); 2 while it is as the settings had it.
+static BACKGROUND_GAMEPAD: AtomicU8 = AtomicU8::new(2);
+
+pub fn set_background_gamepad(on: bool) {
+    BACKGROUND_GAMEPAD.store(on.into(), Ordering::Relaxed);
+}
+
+fn background_gamepad() -> bool {
+    match BACKGROUND_GAMEPAD.load(Ordering::Relaxed) {
+        2 => crate::settings::try_settings().is_some_and(|settings| settings.background_gamepad),
+        on => on == 1,
+    }
 }
 
 static MENU_SCRIPT: Mutex<(Option<Instant>, bool, bool)> = Mutex::new((None, false, false));
@@ -3200,7 +3228,7 @@ mod x11_host {
         fn sample(&mut self) -> Sample {
             let focus_seq = mouse::next_snapshot_seq();
             let focused = window::focused();
-            let pad_active = focused || crate::settings::try_settings().is_some_and(|s| s.background_gamepad);
+            let pad_active = focused || background_gamepad();
             let host = self.pads.in_use(pad_active);
             // A sustained effect may have no further requests after the switch.
             let owner = rumble_owner();
@@ -3211,6 +3239,7 @@ mod x11_host {
             let keys_seq = mouse::next_snapshot_seq();
             let mut real = if focused { window::keys_down() } else { Vec::new() };
             let host_keys = focused.then(|| (keys_seq, real.clone()));
+            PAD_HELD.store(host.iter().any(|(_, pad)| pad.buttons != 0), Ordering::Relaxed);
             self.held_exit(focused, &real, &host);
             // Buttons the title never sees, per pad, for mods.
             let extras: Vec<(u64, u32)> = if pengvin_runtime::mods::is_active() {

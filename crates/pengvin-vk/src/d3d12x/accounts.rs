@@ -199,6 +199,7 @@ fn process_timed() -> (Process, bool, usize) {
 static CACHED_BUDGET: LazyLock<arc_swap::ArcSwap<BudgetSample>> =
     LazyLock::new(|| arc_swap::ArcSwap::from_pointee(BudgetSample::default()));
 static REFRESH: Mutex<Option<Instant>> = Mutex::new(None);
+static CLOCKS_REFUSED: AtomicBool = AtomicBool::new(false);
 
 pub fn cached_budget_sample() -> BudgetSample {
     **CACHED_BUDGET.load()
@@ -221,8 +222,11 @@ fn capture(min_interval: Duration, measured: Option<(Instant, &Process)>) -> Arc
     let fd = (ctx.driver_id == crate::vk::ffi::VK_DRIVER_ID_MESA_NVK)
         .then(|| ctx.title_provider().ok()?.drm_fd())
         .flatten();
-    if let Some(fd) = fd.filter(|_| HOLD_MAX_CLOCKS.on()) {
-        pengvin_linux::drm::nouveau_hold_max_clocks(fd);
+    if let Some(fd) = fd.filter(|_| HOLD_MAX_CLOCKS.on())
+        && !pengvin_linux::drm::nouveau_hold_max_clocks(fd)
+        && !CLOCKS_REFUSED.swap(true, Ordering::Relaxed)
+    {
+        tracing::warn!("card pace: the Nouveau module can't hold the card at its highest clocks: that takes PengVIn's module and the card's firmware, 570.144 or newer");
     }
     let pdev = ctx.host().pci_pdev.as_deref();
     let sysfs = pdev.and_then(device);

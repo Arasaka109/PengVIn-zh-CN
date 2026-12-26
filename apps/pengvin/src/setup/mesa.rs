@@ -23,7 +23,7 @@ const BUILT: &str = ".pengvin.json";
 const REFUSED: &str = ".pengvin-refused";
 const PYTHON_MODULES: [&str; 4] = ["meson", "mako", "pyyaml", "packaging"];
 const MESON: &str = "mesonbuild.mesonmain";
-const WITHOUT_SHADERS: [&str; 16] = [
+const WITHOUT_SHADERS: [&str; 17] = [
     ":(exclude)src/amd/vulkan/pengvin_probe.h",
     ":(exclude)src/amd/vulkan/radv_cmd_buffer.c",
     ":(exclude)src/amd/vulkan/radv_cs.c",
@@ -37,6 +37,7 @@ const WITHOUT_SHADERS: [&str; 16] = [
     ":(exclude)src/util/region.*",
     ":(exclude)src/vulkan/runtime/vk_frame_pacer.c",
     ":(exclude)src/vulkan/runtime/vk_log.c",
+    ":(exclude)src/vulkan/runtime/vk_meta.c",
     ":(exclude)src/vulkan/runtime/vk_pipeline.c",
     ":(exclude)src/vulkan/runtime/vk_shader.c",
     ":(exclude)src/vulkan/wsi",

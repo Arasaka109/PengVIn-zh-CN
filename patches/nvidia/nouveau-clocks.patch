@@ -268,7 +268,7 @@ diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/base.c b/drivers/gpu/drm/no
 index e475d0e..5ff1fe8 100644
 --- a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/base.c
 +++ b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/base.c
-@@ -33,6 +33,123 @@ nvkm_gsp_intr_nonstall(struct nvkm_gsp *gsp, enum nvkm_subdev_type type, int ins
+@@ -33,6 +33,125 @@ nvkm_gsp_intr_nonstall(struct nvkm_gsp *gsp, enum nvkm_subdev_type type, int ins
  	return -ENOENT;
  }
  
@@ -359,10 +359,12 @@ index e475d0e..5ff1fe8 100644
 +int
 +nvkm_gsp_perf_boost(struct nvkm_gsp *gsp)
 +{
-+	const unsigned long last = READ_ONCE(gsp->perf.boosted);
++	unsigned long last;
 +
 +	if (!nvkm_gsp_perf_present(gsp) || READ_ONCE(gsp->perf.unboosted))
 +		return -ENODEV;
++
++	last = READ_ONCE(gsp->perf.boosted);
 +	if (last && time_before(jiffies, last + NVKM_GSP_PERF_BOOST_SECONDS * HZ / 2))
 +		return 0;
 +
@@ -392,7 +394,7 @@ index e475d0e..5ff1fe8 100644
  int
  nvkm_gsp_intr_stall(struct nvkm_gsp *gsp, enum nvkm_subdev_type type, int inst)
  {
-@@ -65,6 +182,8 @@ nvkm_gsp_fini(struct nvkm_subdev *subdev, enum nvkm_suspend_state suspend)
+@@ -65,6 +184,8 @@ nvkm_gsp_fini(struct nvkm_subdev *subdev, enum nvkm_suspend_state suspend)
  	if (!gsp->func->fini || !gsp->running)
  		return 0;
  
@@ -401,7 +403,7 @@ index e475d0e..5ff1fe8 100644
  	return gsp->func->fini(gsp, suspend);
  }
  
-@@ -76,6 +195,7 @@ nvkm_gsp_init(struct nvkm_subdev *subdev)
+@@ -76,6 +197,7 @@ nvkm_gsp_init(struct nvkm_subdev *subdev)
  	if (!gsp->func->init)
  		return 0;
  
@@ -409,7 +411,7 @@ index e475d0e..5ff1fe8 100644
  	return gsp->func->init(gsp);
  }
  
-@@ -113,6 +233,7 @@ nvkm_gsp_dtor(struct nvkm_subdev *subdev)
+@@ -113,6 +235,7 @@ nvkm_gsp_dtor(struct nvkm_subdev *subdev)
  	if (gsp->func && gsp->func->dtor)
  		gsp->func->dtor(gsp);
  
@@ -417,7 +419,7 @@ index e475d0e..5ff1fe8 100644
  	nvkm_falcon_dtor(&gsp->falcon);
  	kfree(gsp->rm);
  	return gsp;
-@@ -146,6 +267,9 @@ nvkm_gsp_new_(const struct nvkm_gsp_fwif *fwif, struct nvkm_device *device,
+@@ -146,6 +269,9 @@ nvkm_gsp_new_(const struct nvkm_gsp_fwif *fwif, struct nvkm_device *device,
  		return -ENOMEM;
  
  	nvkm_subdev_ctor(&nvkm_gsp, device, type, inst, &gsp->subdev);

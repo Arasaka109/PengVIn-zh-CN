@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -120,9 +121,19 @@ impl Live {
 
 static LIVE: LazyLock<Mutex<Live>> = LazyLock::new(|| Mutex::new(Live::new()));
 
+/// Whether the mouse was inverted (1) or not (0) since the title started; 2 while it is as the settings had it.
+static INVERT_Y: AtomicU8 = AtomicU8::new(2);
+
+pub fn invert_y(on: bool) {
+    INVERT_Y.store(on.into(), Ordering::Relaxed);
+}
+
 pub fn current() -> Tune {
     let mut tune = tuned();
-    tune.turn_invert_y ^= crate::settings::settings().mouse_invert_y;
+    tune.turn_invert_y ^= match INVERT_Y.load(Ordering::Relaxed) {
+        2 => crate::settings::settings().mouse_invert_y,
+        on => on == 1,
+    };
     tune
 }
 

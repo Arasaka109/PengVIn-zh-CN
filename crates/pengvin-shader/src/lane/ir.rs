@@ -1,4 +1,4 @@
-use crate::lane::maps::HashMap;
+use crate::lane::maps::{HashMap, HashSet};
 
 use smallvec::{SmallVec, smallvec};
 
@@ -579,6 +579,8 @@ pub(super) struct Func {
     pub size: Option<[u32; 3]>,
     pub shared: Option<u32>,
     pub joined: u8,
+    /// The phis of vector registers: each lane has a word of its own there, whatever its bits look like.
+    pub vectors: HashSet<V>,
     known: HashMap<(Op, Ty, Args, bool), V>,
 }
 

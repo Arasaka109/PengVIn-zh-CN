@@ -52,7 +52,7 @@ groups! {
         shadow_alpha_shadow_quality, shadow_alpha_tinted_shadows, shadow_grass_shadows, shadow_long_shadows,
         shadow_particle_shadows, shadow_soft_shadows, terrain_shadow_quality, world_height_shadow_quality,
     ],
-    "Ray tracing quality": [bvh_quality, rt_directional_shadows, rt_local_shadows, rt_lod_light_shadows, rt_dynamic_shadows],
+    "Ray Tracing Quality": [bvh_quality, rt_directional_shadows, rt_local_shadows, rt_lod_light_shadows, rt_dynamic_shadows],
     "Textures": [
         texture_quality, texture_streaming_quality, max_tex_upgrades_per_frame, manual_mip_bias,
         vehicle_max_texture_quality, weapon_max_texture_quality, pom_quality, decal_quality, tessellation,
@@ -61,7 +61,7 @@ groups! {
         lod_scale, grass_lod, tree_quality, tree_tessellation_enabled, imposter_quality, terrain_quality,
         deepsurface_quality, vehicle_lod_bias, vehicle_hd_count, decoration_resolution_shift,
     ],
-    "Characters and effects": [
+    "Characters and Effects": [
         hair_quality, hair_simulation_quality, hair_gpu_memory_budget, fur_display_quality, particle_quality,
         particle_lighting_quality, damage_models_enabled,
     ],
@@ -69,7 +69,7 @@ groups! {
         water_lighting_quality, water_reflection_res_x, water_reflection_res_y, water_reflection_ssr,
         water_simulation_quality, water_surface_wave_sim_quality, water_tessellation_quality,
     ],
-    "Image and performance": [
+    "Image and Performance": [
         motion_blur, motion_blur_limit, motion_blur_scale, sharpen_enabled, ssro_sample_count, coarse_shading,
         transfer_queues_enabled,
     ],

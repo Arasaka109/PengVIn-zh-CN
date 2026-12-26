@@ -304,12 +304,12 @@ keys and their value types are listed below.
 | Path presence (`set` or `unset`) | `game`, `paths.saves`, `paths.cache`, `paths.logs`, `paths.deps`, `title.dialog`, `display.hud_config`, `input.mouse_tune`, `dev.threads_log`, `title.mods`, `dev.script.route` |
 | Boolean | `title.splash`, `title.menu`, `display.fullscreen`, `display.vsync`, `display.hud`, `display.hdr`, `audio.mute`, `profiling.ops`, `dev.hold_watchdog`, `dev.dump_shared` |
 | Number or optional number | `profiling.sample_hz`, `profiling.deep_every`, `profiling.deep_slow_ms`, `profiling.bare_every`, `display.hdr_peak`, `display.render_scale`, `display.hdr_ui_white`, `display.perf_hud_scale`, `display.perf_hud_alpha`, `display.perf_hud_background`, `dev.present_limit`, `display.frame_latency` |
-| Enum or a checked variant | `display.frame_interval`, `display.frame_start`, `display.output`, `display.upscaler`, `display.upscaler_quality`, `display.perf_hud`, `display.perf_hud_corner`, `driver.vulkan`, `run.precompile`, `title.console`, `audio.speakers` |
+| Enum or a checked variant | `display.frame_interval`, `display.frame_start`, `display.output`, `display.upscaler`, `display.upscaler_quality`, `display.regeneration_quality`, `display.perf_hud`, `display.perf_hud_corner`, `driver.vulkan`, `run.precompile`, `title.console`, `audio.speakers` |
 
 `display.upscaler` admits `title`, `fsr4`, `fsr3` and `off`;
 `display.frame_start` admits `off`, `present_timed` and `anti_lag`;
 `audio.speakers` admits `auto`, `stereo`, `5.1` and `7.1`;
-`display.upscaler_quality` admits `native`, `ultra_quality`, `quality`,
+`display.upscaler_quality` and `display.regeneration_quality` admit `native`, `ultra_quality`, `quality`,
 `balanced`, `performance` and `ultra_performance`. Snapshots from before
 `display.upscaler` carry `display.fsr4` with `off` or one of those qualities
 and stay valid, and snapshots from before `display.frame_start` carry

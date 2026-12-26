@@ -6,6 +6,13 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 mod budget;
 pub(super) mod catalog;
+pub use catalog::open_ahead;
+
+static OPENED: AtomicBool = AtomicBool::new(false);
+
+pub fn is_opened() -> bool {
+    OPENED.load(Ordering::Acquire)
+}
 pub(super) mod family;
 mod kept;
 mod layout;
@@ -270,6 +277,7 @@ impl ObjectStore {
         } else {
             report_cache_opened(&root, || read_ahead::listed_count(&root));
         }
+        OPENED.store(true, Ordering::Release);
         let mut peers = catalog.as_ref().map(catalog::Catalog::peers).unwrap_or_default();
         if identity.indexed.is_some() && let Some(catalog) = &catalog {
             for (path, changed) in catalog.previous_stores() {

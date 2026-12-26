@@ -41,10 +41,10 @@ pengvin_core::choices!(Button {
     Button::Rs => "RS",
     Button::View => "View",
     Button::Menu => "Menu",
-    Button::Up => "D-pad up",
-    Button::Down => "D-pad down",
-    Button::Left => "D-pad left",
-    Button::Right => "D-pad right",
+    Button::Up => "D-pad Up",
+    Button::Down => "D-pad Down",
+    Button::Left => "D-pad Left",
+    Button::Right => "D-pad Right",
     Button::Nothing => "None",
 });
 

@@ -156,6 +156,42 @@ fn invalid_header(base: &Path) -> bool {
     !meta.len().is_multiple_of(512) || (file.read_exact(&mut header).is_ok() && &header != b"SQLite format 3\0")
 }
 
+fn open_database(base: &Path) -> Result<(File, Connection), Box<dyn std::error::Error>> {
+    let guard = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(base.join("catalog.lock"))?;
+    guard.lock_shared()?;
+    let db = recover_database(base, &guard)?;
+    guard.lock_shared()?;
+    Ok((guard, db))
+}
+
+type Opening = (PathBuf, std::thread::JoinHandle<Option<(File, Connection)>>);
+
+static OPENING: Mutex<Option<Opening>> = Mutex::new(None);
+
+pub fn open_ahead() {
+    let base = super::resolve_object_store_dir();
+    if !base.join(DATABASE).exists() {
+        return;
+    }
+    let own = base.clone();
+    let spawned = pengvin_linux::thread::spawn(pengvin_linux::thread::Class::Io, "shader catalog", 0, move || {
+        open_database(&own).ok()
+    });
+    if let Ok(thread) = spawned {
+        *OPENING.lock().unwrap_or_else(|e| e.into_inner()) = Some((base, thread));
+    }
+}
+
+fn opened_ahead(base: &Path) -> Option<(File, Connection)> {
+    let (own, thread) = OPENING.lock().unwrap_or_else(|e| e.into_inner()).take()?;
+    thread.join().ok().flatten().filter(|_| own == base)
+}
+
 fn recover_database(base: &Path, guard: &File) -> Result<Connection, Box<dyn std::error::Error>> {
     let suspect = base.join("catalog.suspect");
     let checked = || -> rusqlite::Result<Option<Connection>> {
@@ -244,15 +280,10 @@ impl Catalog {
         id: ObjectStoreIdentity,
         live: bool,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        let guard = File::options()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(base.join("catalog.lock"))?;
-        guard.lock_shared()?;
-        let db = recover_database(base, &guard)?;
-        guard.lock_shared()?;
+        let (guard, db) = match opened_ahead(base) {
+            Some(opened) => opened,
+            None => open_database(base)?,
+        };
         let root = id.dir_name();
         db.execute(
             "INSERT OR REPLACE INTO stores VALUES (?,?,?,?,?,?,?,unixepoch())",
