@@ -1,4 +1,4 @@
-use pengvin_shader::spirv::{MeshTopology, STREAM_ADDRESS, STREAM_BASE, STREAM_FIRST_GROUP};
+use pengvin_shader::spirv::{MeshTopology, STREAM_ADDRESS, STREAM_BASE, STREAM_FIRST_GROUP, STREAM_STEP};
 
 use super::plan::SHOWN;
 use super::{CommandList, DYN_TOPOLOGY, DrawCall, backend, barriers, deferred, indirect, kernels, pipeline};
@@ -21,9 +21,9 @@ impl CommandList {
         call: DrawCall,
         quad_mask: u64,
     ) {
-        let Some((layout, shader, program)) = self.graphics_resolved.held(self.graphics.resolved).and_then(|h| {
+        let Some((layout, shader, steps, program)) = self.graphics_resolved.held(self.graphics.resolved).and_then(|h| {
             let (layout, shader) = h.bound.mesh_stream()?;
-            Some((layout, shader, h.bound.programs()[0]))
+            Some((layout, shader, h.bound.steps(), h.bound.programs()[0]))
         }) else {
             return;
         };
@@ -41,6 +41,7 @@ impl CommandList {
         let arguments = if layout.indexed() { indirect::ARG_DRAW_INDEXED } else { indirect::ARG_DRAW };
         let address = super::halves(buffer.device_address);
         let memory = (buffer.device_address, buffer.device_address + buffer.size);
+        let size = buffer.size - kernels::STEP_RECORD * u64::from(kernels::REGION_ROWS);
         let mut compute = [0; 64];
         self.take_shape(pso);
         self.graphics_words_into(&mut compute, pso);
@@ -48,7 +49,7 @@ impl CommandList {
         raster[..2].copy_from_slice(&address);
         compute[STREAM_ADDRESS as usize..STREAM_ADDRESS as usize + 2].copy_from_slice(&address);
         compute[STREAM_FIRST_GROUP as usize] = 0;
-        if let Some((at, max)) = self.batch_stream((layout, &shader, program), buffer.size, &compute, call) {
+        if let Some((at, max)) = self.batch_stream((layout, &shader, program), steps, (buffer.device_address, size), &compute, call) {
             let range = VkStridedDeviceAddressRange {
                 address: at + 12,
                 size: kernels::STREAM_RECORD * u64::from(max) - 12,
@@ -64,7 +65,7 @@ impl CommandList {
         }
         // The windows below use the whole stream, so no batch may have draws in it on either side of them.
         self.run_batch();
-        let capacity = ((buffer.size / u64::from(layout.group_bytes())) as u32).min(kernels::MESH_GROUPS);
+        let capacity = ((size / u64::from(layout.group_bytes())) as u32).min(kernels::MESH_GROUPS);
         if capacity == 0 {
             return;
         }
@@ -130,6 +131,9 @@ impl CommandList {
                 self.pause_rendering();
                 self.quiesce();
                 self.rest();
+                if steps.is_some() {
+                    compute[STREAM_STEP as usize] = size as u32;
+                }
                 if self.planned() {
                     self.stray();
                     self.ask(CARD, Units::COMPUTE, ANY, EVERYTHING);
@@ -142,13 +146,31 @@ impl CommandList {
                         backend::VK_ACCESS_2_MEMORY_READ_BIT | backend::VK_ACCESS_2_MEMORY_WRITE_BIT,
                     );
                 }
-                vk.cmd_bind_shaders(self.cmd, &[backend::VK_SHADER_STAGE_COMPUTE_BIT], &[shader.shader()]);
                 self.bind_sets(vk, false);
                 compute[STREAM_FIRST_GROUP as usize] = first;
                 self.push_changed(vk, &compute, 256);
                 self.title_work_outside();
                 self.pen.own(self.cmd, *b"MSTR", 0);
-                deferred::emit(vk, self.cmd, dispatch, None, None);
+                let run = |shader, call| {
+                    vk.cmd_bind_shaders(self.cmd, &[backend::VK_SHADER_STAGE_COMPUTE_BIT], &[shader]);
+                    deferred::emit(vk, self.cmd, call, None, None);
+                };
+                if let Some([find, work]) = steps {
+                    let none = [0u32, 1, 1, 0];
+                    unsafe { (vk.ctx.dev.cmd_update_buffer)(self.cmd, buffer.buffer, size, 16, none.as_ptr().cast()) };
+                    barriers::emit(
+                        self.cmd,
+                        backend::VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+                        backend::VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                        backend::VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                        backend::VK_ACCESS_2_SHADER_STORAGE_READ_BIT | backend::VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                    );
+                    run(find, dispatch);
+                    super::commands::between_steps(self.cmd);
+                    run(work, DrawCall::DispatchIndirect { va: buffer.device_address + size, stride: 12, count: 1 });
+                    super::commands::between_steps(self.cmd);
+                }
+                run(shader.shader(), dispatch);
                 self.quiesce();
                 self.rest();
                 self.compute_clobbered();

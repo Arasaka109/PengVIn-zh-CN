@@ -4,7 +4,7 @@ set -euo pipefail
 rid=z2K8fticzSEZb5PF9YDFk2GHY3V3b
 delegate=z6MkkqggdCL9gzKmDcrEYVjT4NW5TbB8E6jmkrnW34sj9oih
 stable_base=d3d6687c86508514d4ecc9861c2f8fd6825ef52e
-unstable_base=b3a8be09e9b7c382141836719df5a8063e4cf617
+unstable_base=ee023e75af6d84fd4bb5f9139f036f354d155477
 box=pengvin
 box_image=docker.io/library/archlinux:latest
 box_mark=/etc/pengvin-installer-box
@@ -230,7 +230,11 @@ sync_release() {
   # A stopped node refuses at once.
   local seed=z6MkoD4tKh4U8QKLQi5c91QMrAPJNVKsXEmfXEWHnZN5YenP
   local asked nid connection started=false limit=120 give_up=$((SECONDS + 180)) peers=()
-  if [[ $sources == true || ${1:-} == retry ]]; then limit=15 give_up=0; fi
+  if [[ $sources == true ]]; then
+    limit=45 give_up=0 peers=(--max-replicas 3)
+  elif [[ ${1:-} == retry ]]; then
+    limit=15 give_up=0 peers=(--max-replicas 3)
+  fi
   until asked=$SECONDS; nid=$("$rad" node status --only nid 2>/dev/null); do
     if ((SECONDS - asked < 5)); then
       start_node || stop "Start Radicle with '$rad_shown node start'."
@@ -245,9 +249,7 @@ sync_release() {
       ((SECONDS < give_up)) || stop "Radicle is still catching up with its network. Try again in a few minutes." 20
     done
   fi
-  if [[ ${1:-} == retry ]]; then
-    peers=(--max-replicas 3)
-  elif [[ $nid != "$seed" ]] &&
+  if [[ ${1:-} != retry && $nid != "$seed" ]] &&
     connection=$(timeout 4 "$rad" node connect --timeout 3s "$seed@hkm0b4ywrts.sn.mynetname.net:8776" 2>/dev/null) &&
     [[ $connection == ✓* ]]; then
     peers=(--seed "$seed")

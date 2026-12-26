@@ -741,7 +741,11 @@ impl ObjectCell {
         programs: impl FnOnce() -> [u32; 4],
         make: impl FnOnce() -> Option<Arc<Binding>>,
     ) -> Option<Arc<Binding>> {
-        let _waiting = if self.made() { None } else { pengvin_linux::title_wait::begin(programs) };
+        let made = self.made();
+        if !made && pengvin_win32::psm::ending() {
+            return None;
+        }
+        let _waiting = if made { None } else { pengvin_linux::title_wait::begin(programs) };
         self.bound
             .get_or_init(|| {
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(make)).ok().flatten().map(CachedBinding::new)
@@ -3362,7 +3366,22 @@ struct Staging<'a> {
     state: &'a FixedState,
     targets: Targets,
     staged: Vec<Linked<'a>>,
+    leaves: Option<[usize; 2]>,
+    steps: Option<[usize; 2]>,
     fills_rect: bool,
+}
+
+fn another<'a>(recipe: &Recipe<'a>) -> Recipe<'a> {
+    Recipe {
+        code: recipe.code.clone(),
+        options: recipe.options.clone(),
+        program: Program::Title,
+        stage: recipe.stage,
+        id: recipe.id,
+        full_groups: recipe.full_groups,
+        resolves: recipe.resolves,
+        mip_bias: recipe.mip_bias,
+    }
 }
 
 fn rect_corners(stages: &[Linked<'_>], state: &FixedState) -> Option<usize> {
@@ -3472,12 +3491,29 @@ impl<'a> Staging<'a> {
         if let Some(at) = corners {
             staged[at].fill_rect();
         }
-        let mut made = Self { mip_bias, programs, state, targets: *targets, staged, fills_rect: corners.is_some() };
+        let mut made = Self {
+            mip_bias, programs, state, targets: *targets, staged, leaves: None, steps: None, fills_rect: corners.is_some(),
+        };
         if made.by_compute(false) {
             made.staged.iter_mut().for_each(Linked::stream);
             made.split_leaves();
+            made.split_steps();
         }
         made
+    }
+
+    fn split_steps(&mut self) {
+        let Some(mesh) = self.staged.iter().find(|s| s.recipe.stage == HwStage::Ms).map(|s| &s.recipe) else { return };
+        let Program::Native(module) = &mesh.program else { return };
+        let Some(steps) = super::native::steps(module, &mesh.code, &mesh.options) else { return };
+        let made = steps.map(|step| {
+            let mut recipe = another(mesh);
+            recipe.program = Program::Native(step);
+            Linked::new(recipe)
+        });
+        let at = self.staged.len();
+        self.staged.extend(made);
+        self.steps = Some([at, at + 1]);
     }
 
     fn split_leaves(&mut self) {
@@ -3500,30 +3536,15 @@ impl<'a> Staging<'a> {
         {
             return;
         }
-        let another = |change: &dyn Fn(&mut pengvin_shader::ShaderOptions)| {
-            let mut recipe = Recipe {
-                code: pixel.code.clone(),
-                options: pixel.options.clone(),
-                program: Program::Title,
-                stage: pixel.stage,
-                id: pixel.id,
-                full_groups: pixel.full_groups,
-                resolves: pixel.resolves,
-                mip_bias: pixel.mip_bias,
-            };
-            change(&mut recipe.options);
-            recipe
-        };
-        let mut lay = another(&|opts| (opts.ps_unused_channels, opts.ps_normalized) = (EVERY_CHANNEL, 0));
+        let mut lay = another(pixel);
+        (lay.options.ps_unused_channels, lay.options.ps_normalized) = (EVERY_CHANNEL, 0);
         lay.select();
-        let mut shade = another(&|opts| opts.db_shader_control |= DEPTH_BEFORE_SHADER);
+        let mut shade = another(pixel);
+        shade.options.db_shader_control |= DEPTH_BEFORE_SHADER;
         shade.select();
+        let at = self.staged.len();
         self.staged.extend([Linked::new(lay), Linked::new(shade)]);
-    }
-
-    fn leaves(&self) -> Option<[usize; 2]> {
-        let own = self.programs.len();
-        (self.staged.len() == own + 2).then_some([own, own + 1])
+        self.leaves = Some([at, at + 1]);
     }
 
     fn by_compute(&self, refused: bool) -> bool {
@@ -3557,6 +3578,7 @@ impl<'a> Staging<'a> {
         tracing::warn!(programs = programs_name(self.programs), "a pipeline was not made with the card's mesh stage, making its triangles in a compute pass instead");
         let mut again = Self::new(self.programs, self.state, &self.targets, self.mip_bias);
         again.staged.iter_mut().for_each(Linked::stream);
+        again.split_steps();
         Some(again)
     }
 
@@ -3609,7 +3631,9 @@ impl<'a> Staging<'a> {
         let streams = stages.iter().position(|s| s.0 == VK_SHADER_STAGE_MESH_BIT_EXT)
             .filter(|&at| self.staged[at].recipe.options.target.mesh_via_compute);
         if let Some(at) = streams {
-            stages[at].0 = VK_SHADER_STAGE_COMPUTE_BIT;
+            for at in self.steps.into_iter().flatten().chain([at]) {
+                stages[at].0 = VK_SHADER_STAGE_COMPUTE_BIT;
+            }
             stages.push((VK_SHADER_STAGE_VERTEX_BIT, false, self.staged[at].key, Source::MeshVertex(at)));
         }
         if rects == (Rects::Ours { bound: true }) {
@@ -3765,10 +3789,12 @@ impl<'a> Staging<'a> {
             Ok::<_, Refusal>((stages, roots))
         });
         let (mut stages, roots) = made.ok()?.ok()?;
-        let leaves = self.leaves().map(|[lay, shade]| {
-            let shade = stages.remove(shade);
-            (stages.remove(lay), shade)
-        });
+        let mut pair = |at: [usize; 2]| {
+            let second = stages.remove(at[1]);
+            (stages.remove(at[0]), second)
+        };
+        let steps = self.steps.map(&mut pair).map(|(first, second)| [first.object, second.object]);
+        let leaves = self.leaves.map(&mut pair);
         let stream = if let Some(at) = stages.iter().position(|s| s.object.stage() == VK_SHADER_STAGE_COMPUTE_BIT) {
             let mesh = &staged.iter().find(|s| s.recipe.stage == HwStage::Ms)?.recipe;
             Some((at, mesh.stream().ok()?))
@@ -3789,7 +3815,7 @@ impl<'a> Staging<'a> {
             Some(objects::Leaves { lay: with(lay)?, shade: with(shade)?, greater })
         });
         Bound::graphics(vk.stage_set(), stages.into_iter().map(|stage| stage.object).collect())
-            .map(|bound| bound.with_stream(stream).with_roots(roots).with_leaves(leaves))
+            .map(|bound| bound.with_stream(stream).with_steps(steps).with_roots(roots).with_leaves(leaves))
             .inspect_err(|why| {
                 static REFUSED: std::sync::Once = std::sync::Once::new();
                 REFUSED.call_once(|| tracing::error!(%why, programs = ids.join("/"), "a program's stage objects cannot be bound on this device: its draws are skipped (this logs once)"));

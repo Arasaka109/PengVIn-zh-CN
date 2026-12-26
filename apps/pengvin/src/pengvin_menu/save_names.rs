@@ -283,6 +283,14 @@ fn saved_text(saved: i64) -> String {
 
 /// A save's line under its name: the title's label when it has a name, then when it was saved.
 fn detail(save: &StorySave) -> String {
+    if pengvin_core::hud::menu_zh_cn() {
+        let time = saved_text(save.saved);
+        return if save.name.is_some() {
+            format!("{}，保存于 {time}", save.label)
+        } else {
+            format!("保存于 {time}")
+        };
+    }
     match &save.name {
         Some(_) => format!("{}, saved {}", save.label, saved_text(save.saved)),
         None => format!("Saved {}", saved_text(save.saved)),
@@ -631,6 +639,15 @@ fn ask(hash: u32) -> bool {
             }
         };
         (asked.0, asked.1, asked.2, asked.3, tab.shown)
+    };
+    let (heading, description) = if pengvin_core::hud::menu_zh_cn() {
+        match hash {
+            ACT_NEW => ("新建周目", "此周目的存档与其他周目分开保存。"),
+            ACT_RENAME => ("重命名周目", ""),
+            _ => ("命名存档", "留空则显示游戏原有的存档名称。"),
+        }
+    } else {
+        (heading, description)
     };
     let asked = pengvin_hle::settings::TextEntry {
         heading: heading.to_owned(),

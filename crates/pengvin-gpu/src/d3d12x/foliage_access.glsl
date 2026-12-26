@@ -5,10 +5,14 @@
 
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Word { uint v; };
 layout(buffer_reference, scalar, buffer_reference_align = 4) buffer OutTriangle { uvec3 v; };
-layout(buffer_reference, std430, buffer_reference_align = 8) buffer OutPair { vec2 v; };
 layout(buffer_reference, std430, buffer_reference_align = 16) buffer OutRow { vec4 v; };
 
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer OutWord { uint v; };
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer OutWords { uvec2 v; };
+
 uint wordAt(uint64_t at) { return Word(at).v; }
+uint addAt(uint64_t at, uint n) { return atomicAdd(OutWord(at).v, n); }
+void mostAt(uint64_t at, uint n) { atomicMax(OutWord(at).v, n); }
 
 spirv_instruction(set = "RADV.alu", id = 1) float sine(float turns);
 spirv_instruction(set = "RADV.alu", id = 2) float cosine(float turns);
@@ -67,7 +71,7 @@ uint texelsInHeap(uint index, uint at) {
 }
 
 void storeTriangle(uint64_t at, uint offset, uvec3 v) { moduleStore3(v, at, offset, true, 0u, 4u, 0u); }
-void storePair(uint64_t at, uint offset, vec2 v) { moduleStore2(floatBitsToUint(v), at, offset, true, 0u, 8u, 0u); }
+void storeWords(uint64_t at, uint offset, uvec2 v) { moduleStore2(v, at, offset, true, 0u, 8u, 0u); }
 void storeRow(uint64_t at, uint offset, vec4 v) { moduleStore4(floatBitsToUint(v), at, offset, true, 0u, 16u, 0u); }
 #else
 
@@ -136,7 +140,7 @@ vec4 gatherClamped(Image t, vec2 at) { return rawSample(0x41u, t, uvec4(0x92u, 0
 uint texelsInHeap(uint index, uint at) { return raw1(0x00100009u, tableRow(imageHeap, index << 5u), 0u, 0u, at, 0u); }
 
 void storeTriangle(uint64_t at, uint offset, uvec3 v) { OutTriangle(at + offset).v = v; }
-void storePair(uint64_t at, uint offset, vec2 v) { OutPair(at + offset).v = v; }
+void storeWords(uint64_t at, uint offset, uvec2 v) { OutWords(at + offset).v = v; }
 void storeRow(uint64_t at, uint offset, vec4 v) { OutRow(at + offset).v = v; }
 #endif
 

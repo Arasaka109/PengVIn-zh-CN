@@ -25,6 +25,7 @@ fn shown(stage: Option<Stage>) -> PreviewStage {
         Some(Stage::Card) => PreviewStage::Card,
         Some(Stage::Kernel) => PreviewStage::Kernel,
         Some(Stage::Setup) => PreviewStage::Setup,
+        Some(Stage::Update) => PreviewStage::Update,
         Some(Stage::Switch) => PreviewStage::Driver,
         Some(Stage::Keep) => PreviewStage::Keep,
         Some(Stage::Ready) => PreviewStage::Ready,
@@ -84,7 +85,7 @@ impl App {
 
     fn preview(&self, stage: Stage) {
         match stage {
-            Stage::Setup => {
+            Stage::Setup | Stage::Update => {
                 self.state.borrow_mut().previewing = true;
                 self.start(Activity::SettingUp(Step::Nouveau));
             }

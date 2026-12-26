@@ -99,9 +99,14 @@ pub(crate) enum Note {
     TableSlots,
     WordNs,
     Words,
+    ReadyPasses,
+    PiecesSame,
+    PiecesPatched,
+    PiecesAgain,
+    UnreadyPoor,
 }
 
-const NOTES: usize = Note::Words as usize + 1;
+const NOTES: usize = Note::UnreadyPoor as usize + 1;
 const METRICS: [&str; NOTES] = [
     "plan.lists", "plan.again", "plan.kept", "plan.stood", "plan.ready", "plan.moved", "plan.read_ns", "plan.look_ns", "plan.gather_ns", "plan.find_ns",
     "plan.build_ns", "plan.reach_ns", "plan.record_ns", "plan.await_ns", "plan.check_ns", "plan.link_ns", "plan.passes", "plan.waits",
@@ -109,7 +114,7 @@ const METRICS: [&str; NOTES] = [
     "plan.linked_mark", "plan.linked_late", "plan.linked_many", "plan.awaited", "plan.fused", "plan.removed", "plan.original", "plan.changed",
     "plan.aliased", "plan.empty", "plan.checked", "plan.visible", "plan.dense", "plan.sized", "plan.crowded", "plan.name_ns", "plan.apart_unfit", "plan.apart_unlike", "plan.apart_cheap", "plan.apart_refused", "plan.apart_waiting", "plan.linked_roomless", "plan.linked_refused",
     "plan.unready_loose", "plan.unready_short", "plan.unready_cut", "plan.unready_call", "plan.unready_new", "plan.unready_fit", "plan.unready_busy",
-    "plan.table_ns", "plan.table_slots", "plan.word_ns", "plan.words",
+    "plan.table_ns", "plan.table_slots", "plan.word_ns", "plan.words", "plan.ready_passes", "plan.pieces_same", "plan.pieces_patched", "plan.pieces_again", "plan.unready_poor",
 ];
 static NOTED: [AtomicU64; NOTES] = [const { AtomicU64::new(0) }; NOTES];
 
@@ -263,7 +268,7 @@ fn report() {
         planned, again, kept, stood, ready, moved, read, look, gather, find, build, reach, record, awaiting, check, link, passes, waits, after_a_call, for_many,
         begins, unplanned, renamed, anything, mark, late, many, awaited, fused, removed, original, changed, aliased, empty, checked, visible, dense, sized, crowded,
         named, unfit, unlike, cheap, refused, waiting, roomless, turned_down,
-        loose, short, cut, call, new, fit, busy, tables, slots, words_ns, words,
+        loose, short, cut, call, new, fit, busy, tables, slots, words_ns, words, ready_passes, same, patched, recorded, poor,
     ] = {
         let noted = NOTED.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
         if measured() {
@@ -290,7 +295,9 @@ fn report() {
         plans_reused = kept,
         lists_kept_as_recorded = stood,
         lists_sent_ready = ready,
-        lists_not_ready_because = format_args!("not_lasting={loose} short={short} other_commands={cut} other_dispatches={call} new_plan={new} nothing_fits={fit} refused={busy}"),
+        lists_not_ready_because = format_args!("not_lasting={loose} short={short} changes_too_much={poor} other_commands={cut} other_dispatches={call} new_plan={new} nothing_fits={fit} refused={busy}"),
+        passes_sent_ready = ready_passes,
+        draws_sent_ready = format_args!("as_recorded={same} new_constants={patched} recorded_again={recorded}"),
         memory_moved_since = moved,
         planning_us = us(read + look + gather + find + build + reach),
         planning_us_because = format_args!(

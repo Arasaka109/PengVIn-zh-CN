@@ -38833,7 +38833,7 @@ diff --git a/src/nouveau/vulkan/nvk_cmd_kept.c b/src/nouveau/vulkan/nvk_cmd_kept
 new file mode 100644
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvk_cmd_kept.c
-@@ -0,0 +1,174 @@
+@@ -0,0 +1,195 @@
 +/*
 + * Copyright © 2026 PengVIn contributors
 + * SPDX-License-Identifier: MIT
@@ -38844,18 +38844,25 @@ new file mode 100644
 +
 +#include "nvk_pass_ext.h"
 +
-+#define NVK_WARP_PARAMS_PUSH_B 16
-+#define NVK_WARP_PARAMS_B 8
-+
 +void
 +nvk_cmd_forget_kept(struct nvk_cmd_buffer *cmd)
 +{
 +   cmd->kept.on = false;
 +   cmd->kept.internal = false;
++   cmd->kept.in_piece = false;
++   cmd->kept.refused = false;
++   cmd->kept.passes = 0;
++   cmd->kept.list = NULL;
 +   util_dynarray_clear(&cmd->kept.launches);
 +   util_dynarray_clear(&cmd->kept.payloads);
 +   util_dynarray_clear(&cmd->kept.marks);
 +   util_dynarray_clear(&cmd->kept.sends);
++   util_dynarray_clear(&cmd->kept.pieces);
++   util_dynarray_clear(&cmd->kept.changes);
++   util_dynarray_clear(&cmd->kept.dues);
++   util_dynarray_clear(&cmd->kept.roots);
++   util_dynarray_clear(&cmd->kept.depths);
++   util_dynarray_clear(&cmd->kept.values);
 +}
 +
 +void
@@ -38873,6 +38880,10 @@ new file mode 100644
 +{
 +   if (!cmd->kept.on)
 +      return;
++   if (cmd->kept.in_piece) {
++      cmd->kept.refused = true;
++      return;
++   }
 +
 +   const struct nvk_kept_payload payload = { .words = words, .pass = pass };
 +   util_dynarray_append(&cmd->kept.payloads, payload);
@@ -38903,6 +38914,15 @@ new file mode 100644
 +          kept->heap_first != p_atomic_read(&dev->heap_first) ||
 +          kept->heap_slots != p_atomic_read(&dev->heap_slots) ||
 +          kept->heap_address != p_atomic_read(&dev->heap_address);
++}
++
++bool
++nvk_kept_stands(struct nvk_cmd_buffer *cmd)
++{
++   return cmd->kept.on &&
++          (cmd->vk.state == MESA_VK_COMMAND_BUFFER_STATE_EXECUTABLE ||
++           cmd->vk.state == MESA_VK_COMMAND_BUFFER_STATE_PENDING) &&
++          !nvk_kept_heap_moved(nvk_cmd_buffer_device(cmd), &cmd->kept);
 +}
 +
 +static bool
@@ -38951,13 +38971,9 @@ new file mode 100644
 +nvk_play_again(VkCommandBuffer commandBuffer, const VkPlayAgainPENGVIN *again)
 +{
 +   VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
-+   const struct nvk_device *dev = nvk_cmd_buffer_device(cmd);
 +   struct nvk_cmd_kept *kept = &cmd->kept;
 +
-+   if (!kept->on ||
-+       (cmd->vk.state != MESA_VK_COMMAND_BUFFER_STATE_EXECUTABLE &&
-+        cmd->vk.state != MESA_VK_COMMAND_BUFFER_STATE_PENDING) ||
-+       nvk_kept_heap_moved(dev, kept) ||
++   if (!nvk_kept_stands(cmd) || !nvk_kept_pieces_hold(kept) ||
 +       again->launchesKept !=
 +          util_dynarray_num_elements(&kept->launches, struct nvk_kept_launch) ||
 +       again->markCount != util_dynarray_num_elements(&kept->marks,
@@ -38979,8 +38995,11 @@ new file mode 100644
 +   }
 +
 +   uint32_t next = 0;
-+   util_dynarray_foreach(&kept->marks, uint32_t *, words)
-+      **words = again->pMarks[next++];
++   util_dynarray_foreach(&kept->marks, uint32_t *, words) {
++      (*words)[0] = (uint32_t)again->pMarkAddresses[next];
++      (*words)[1] = again->pMarkAddresses[next] >> 32;
++      (*words)[2] = again->pMarks[next++];
++   }
 +
 +   next = 0;
 +   util_dynarray_foreach(&kept->sends, uint32_t, at)
@@ -39001,6 +39020,8 @@ new file mode 100644
 +      if (event->awaited != VK_PASS_OUTER_PENGVIN)
 +         event->awaited += again->passes;
 +   }
++   kept->passes += again->passes;
++   nvk_kept_swap_pieces(cmd);
 +
 +   if (cmd->jobs.count_addr != 0)
 +      nvk_device_clear_job_count(nvk_cmd_buffer_device(cmd),
@@ -39010,10 +39031,10 @@ new file mode 100644
 +}
 diff --git a/src/nouveau/vulkan/nvk_cmd_pass.c b/src/nouveau/vulkan/nvk_cmd_pass.c
 new file mode 100644
-index 0000000..d72aa0f
+index 0000000..8a6a111
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvk_cmd_pass.c
-@@ -0,0 +1,1835 @@
+@@ -0,0 +1,1836 @@
 +/*
 + * Copyright © 2026 PengVIn contributors
 + * SPDX-License-Identifier: MIT
@@ -40807,12 +40828,13 @@ index 0000000..d72aa0f
 +   util_dynarray_foreach(&cmd->late_marks, struct nvk_late_mark, mark) {
 +      struct nv_push *p = nvk_cmd_buffer_push(cmd, 6);
 +      __push_mthd(p, subc, NVC86F_SEM_ADDR_LO);
-+      P_NVC86F_SEM_ADDR_LO(p, (uint32_t)mark->addr >> 2);
-+      P_NVC86F_SEM_ADDR_HI(p, mark->addr >> 32);
 +      if (cmd->kept.on) {
 +         uint32_t *words = p->end;
 +         util_dynarray_append(&cmd->kept.marks, words);
 +      }
++      assert((mark->addr & 3) == 0);
++      P_NVC86F_SEM_ADDR_LO(p, (uint32_t)mark->addr >> 2);
++      P_NVC86F_SEM_ADDR_HI(p, mark->addr >> 32);
 +      P_NVC86F_SEM_PAYLOAD_LO(p, mark->value);
 +      P_NVC86F_SEM_PAYLOAD_HI(p, 0);
 +      P_NVC86F_SEM_EXECUTE(p, {
@@ -40848,6 +40870,692 @@ index 0000000..d72aa0f
 +         cmd->pass_drain = util_dynarray_pop(&cmd->pushes, struct nvk_cmd_push);
 +   }
 +   nvk_cmd_write_late_marks(cmd);
++}
+diff --git a/src/nouveau/vulkan/nvk_cmd_piece.c b/src/nouveau/vulkan/nvk_cmd_piece.c
+new file mode 100644
+--- /dev/null
++++ b/src/nouveau/vulkan/nvk_cmd_piece.c
+@@ -0,0 +1,681 @@
++/*
++ * Copyright © 2026 PengVIn contributors
++ * SPDX-License-Identifier: MIT
++ */
++#include "nvk_cmd_buffer.h"
++#include "nvk_device.h"
++#include "nvk_image.h"
++#include "nvk_image_view.h"
++#include "nvk_progress.h"
++
++#include "util/stack_array.h"
++#include "nvk_pass_ext.h"
++
++#define NVK_PUSH_DWORDS (NVK_MAX_PUSH_SIZE / 4)
++
++static struct nvk_kept_span
++nvk_piece_span(const struct nvk_piece *piece, enum nvk_kept_array array)
++{
++   return piece->spans[array];
++}
++
++static const uint32_t nvk_kept_array_size[NVK_KEPT_ARRAYS] = {
++   [NVK_KEPT_PUSHES] = sizeof(struct nvk_cmd_push),
++   [NVK_KEPT_EVENTS] = sizeof(struct nvk_pass_event),
++   [NVK_KEPT_ROOTS] = sizeof(struct nvk_kept_root),
++   [NVK_KEPT_DEPTHS] = sizeof(struct nvk_kept_depth),
++   [NVK_KEPT_VALUES] = sizeof(uint32_t),
++};
++
++static struct util_dynarray *
++nvk_kept_array(struct nvk_cmd_buffer *cmd, enum nvk_kept_array array)
++{
++   switch (array) {
++   case NVK_KEPT_PUSHES: return &cmd->pushes;
++   case NVK_KEPT_EVENTS: return &cmd->pass_events;
++   case NVK_KEPT_ROOTS:  return &cmd->kept.roots;
++   case NVK_KEPT_DEPTHS: return &cmd->kept.depths;
++   case NVK_KEPT_VALUES: return &cmd->kept.values;
++   default: UNREACHABLE("Unknown array of a kept list");
++   }
++}
++
++static uint32_t
++nvk_kept_array_count(struct nvk_cmd_buffer *cmd, enum nvk_kept_array array)
++{
++   return nvk_kept_array(cmd, array)->size / nvk_kept_array_size[array];
++}
++
++static void
++nvk_kept_note_root(struct nvk_cmd_buffer *cmd, enum nvk_kept_root_kind kind,
++                   uint8_t points, uint32_t first, uint32_t count,
++                   uint32_t *words)
++{
++   assert(first + count <= NVK_PUSH_DWORDS);
++   if (count == 0 || cmd->kept.piece.fixed)
++      return;
++
++   const struct nvk_kept_root root = {
++      .words = words,
++      .first = first,
++      .count = count,
++      .kind = kind,
++      .points = points,
++   };
++   util_dynarray_append(&cmd->kept.roots, root);
++}
++
++void
++nvk_kept_root_set(struct nvk_cmd_buffer *cmd, uint8_t points,
++                  uint32_t offset_B, uint32_t size_B)
++{
++   assert(offset_B % 4 == 0 && size_B % 4 == 0);
++   nvk_kept_note_root(cmd, NVK_KEPT_ROOT_SET, points, offset_B / 4,
++                      size_B / 4, NULL);
++}
++
++void
++nvk_kept_root_held(struct nvk_cmd_buffer *cmd, uint32_t offset_B,
++                   const uint32_t *values, uint32_t count)
++{
++   if (cmd->kept.piece.fixed)
++      return;
++
++   assert(offset_B % 4 == 0 && offset_B / 4 + count <= NVK_PUSH_DWORDS);
++   const struct nvk_kept_root root = {
++      .value = nvk_kept_array_count(cmd, NVK_KEPT_VALUES) -
++               cmd->kept.piece.spans[NVK_KEPT_VALUES].at,
++      .first = offset_B / 4,
++      .count = count,
++      .kind = NVK_KEPT_ROOT_HELD,
++      .points = NVK_KEPT_GRAPHICS,
++   };
++   util_dynarray_append_array(&cmd->kept.values, uint32_t, values, count);
++   util_dynarray_append(&cmd->kept.roots, root);
++}
++
++void
++nvk_kept_root_sent(struct nvk_cmd_buffer *cmd, uint32_t root_first,
++                   uint32_t root_end, uint32_t *words)
++{
++   const uint32_t at = nvk_root_descriptor_offset(push) / 4;
++   const uint32_t first = MAX2(root_first, at);
++   const uint32_t end = MIN2(root_end, at + NVK_PUSH_DWORDS);
++   if (first < end)
++      nvk_kept_note_root(cmd, NVK_KEPT_ROOT_SENT, NVK_KEPT_GRAPHICS,
++                         first - at, end - first, words + first - root_first);
++}
++
++void
++nvk_kept_root_same(struct nvk_cmd_buffer *cmd, uint32_t root_first,
++                   uint32_t root_end)
++{
++   const uint32_t at = nvk_root_descriptor_offset(push) / 4;
++   const uint32_t first = MAX2(root_first, at);
++   const uint32_t end = MIN2(root_end, at + NVK_PUSH_DWORDS);
++   if (first < end)
++      nvk_kept_note_root(cmd, NVK_KEPT_ROOT_SAME, NVK_KEPT_GRAPHICS,
++                         first - at, end - first, NULL);
++}
++
++void
++nvk_kept_root_launched(struct nvk_cmd_buffer *cmd, const struct nvk_job *job)
++{
++   nvk_kept_note_root(cmd, NVK_KEPT_ROOT_SENT, NVK_KEPT_COMPUTE, 0,
++                      NVK_PUSH_DWORDS, (uint32_t *)job->root->push);
++   if (job->params != NULL)
++      nvk_kept_note_root(cmd, NVK_KEPT_ROOT_SENT, NVK_KEPT_COMPUTE,
++                         NVK_WARP_PARAMS_PUSH_B / 4, NVK_WARP_PARAMS_B / 4,
++                         (uint32_t *)job->params);
++}
++
++void
++nvk_kept_note_depth(struct nvk_cmd_buffer *cmd,
++                    const struct nvk_rendering_state *render)
++{
++   if (render->depth_att.iview == NULL)
++      return;
++
++   const struct nvk_image *image =
++      (const struct nvk_image *)render->depth_att.iview->vk.image;
++   const struct nvk_kept_depth depth = {
++      .plane = &image->zcull,
++      .dir = p_atomic_read(&image->zcull.dir),
++   };
++   util_dynarray_append(&cmd->kept.depths, depth);
++}
++
++static struct nvk_kept_zcull
++nvk_cmd_zcull_now(const struct nvk_cmd_buffer *cmd)
++{
++   const struct nvk_graphics_state *gfx = &cmd->state.gfx;
++   return (struct nvk_kept_zcull) {
++      .live = gfx->zcull_live,
++      .owed = gfx->zcull_owed.plane,
++      .action = gfx->zcull_owed.plane ? gfx->zcull_owed.action : 0,
++   };
++}
++
++static void
++nvk_cmd_start_over(struct nvk_cmd_buffer *cmd, struct nvk_kept_zcull zcull,
++                   uint8_t subc)
++{
++   nvk_descriptor_state_fini(cmd, &cmd->state.gfx.descriptors);
++   nvk_descriptor_state_fini(cmd, &cmd->state.cs.descriptors);
++   vk_dynamic_graphics_state_clear(&cmd->vk.dynamic_graphics_state);
++   cmd->vk.pipeline_shader_stages = 0;
++   memset(&cmd->state.gfx.render, 0, sizeof(cmd->state.gfx.render));
++   nvk_cmd_invalidate_graphics_state(cmd);
++   nvk_cmd_invalidate_compute_state(cmd);
++   vk_dynamic_graphics_state_clear_dirty(&cmd->vk.dynamic_graphics_state);
++   cmd->state.gfx.zcull_live = zcull.live;
++   cmd->state.gfx.zcull_owed.plane = zcull.owed;
++   cmd->state.gfx.zcull_owed.action = zcull.action;
++   nvk_cmd_point_at_heap(cmd);
++   nvk_cmd_note_indirect(cmd, subc);
++   cmd->stage.list_start = NULL;
++   nvk_cmd_note_compute(cmd);
++}
++
++static void
++nvk_cmd_leave_shared_state(struct nvk_cmd_buffer *cmd)
++{
++   nvk_cmd_end_stage(cmd);
++   nvk_cmd_end_tiled_cache(cmd);
++}
++
++static void
++nvk_piece_note_entry(struct nvk_cmd_buffer *cmd, struct nvk_piece *piece)
++{
++   const struct nvk_cmd_pass *pass = &cmd->pass;
++   struct nvk_piece_entry *in = &piece->in;
++
++   in->zcull = nvk_cmd_zcull_now(cmd);
++   in->subc = nvk_cmd_buffer_last_subchannel(cmd);
++   in->open = pass->open;
++   in->marks = pass->marks;
++   in->pending = pass->pending;
++   in->number = pass->number;
++   in->units = pass->units;
++   in->engines = pass->engines;
++   in->idles = pass->idles;
++   in->stale = pass->stale;
++   in->jobs = pass->jobs;
++   in->fans = pass->then[0] != 0 || pass->then[1] != 0;
++   in->pass_indirect = pass->indirect_pending;
++   in->indirect_pending = cmd->indirect_pending;
++   in->indirect_told = cmd->indirect_told;
++   in->drawn_pass = cmd->drawn_pass;
++   in->count_addr = cmd->jobs.count_addr;
++   in->counted = cmd->jobs.counted;
++   in->waited = cmd->jobs.waited;
++
++   piece->due_at = util_dynarray_num_elements(&cmd->kept.dues,
++                                              struct nvk_pass_due);
++   piece->due_count = 0;
++   if (pass->open) {
++      util_dynarray_foreach(&cmd->pass_dues, struct nvk_pass_due, due) {
++         util_dynarray_append(&cmd->kept.dues, *due);
++         piece->due_count++;
++      }
++   }
++}
++
++static void
++nvk_piece_enter_again(struct nvk_cmd_buffer *cmd,
++                      const struct nvk_cmd_buffer *list,
++                      const struct nvk_piece *piece, uint32_t passes)
++{
++   const struct nvk_piece_entry *in = &piece->in;
++
++   cmd->pass = (struct nvk_cmd_pass) {
++      .number = in->number ? in->number + passes : 0,
++      .units = in->units,
++      .engines = in->engines,
++      .idles = in->idles,
++      .stale = in->stale,
++      .jobs = in->jobs,
++      .indirect_pending = in->pass_indirect,
++      .open = in->open,
++      .marks = in->marks,
++      .pending = in->pending,
++      .fanned = true,
++   };
++   cmd->drawn_pass = in->drawn_pass ? in->drawn_pass + passes : 0;
++   cmd->indirect_pending = in->indirect_pending;
++   cmd->indirect_told = in->indirect_told;
++   cmd->jobs.count_addr = in->count_addr;
++   cmd->jobs.counted = in->counted;
++   cmd->jobs.waited = in->waited;
++
++   util_dynarray_clear(&cmd->pass_dues);
++   for (uint32_t i = 0; i < piece->due_count; i++) {
++      struct nvk_pass_due due =
++         *util_dynarray_element(&list->kept.dues, struct nvk_pass_due,
++                                piece->due_at + i);
++      due.pass += passes;
++      due.gate = NVK_PASS_NO_GATE;
++      util_dynarray_append(&cmd->pass_dues, due);
++   }
++}
++
++static void
++nvk_piece_leave_again(struct nvk_cmd_buffer *cmd)
++{
++   memset(&cmd->pass, 0, sizeof(cmd->pass));
++   memset(&cmd->jobs, 0, sizeof(cmd->jobs));
++   util_dynarray_clear(&cmd->pass_dues);
++   cmd->drawn_pass = 0;
++   cmd->kept.list = NULL;
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL
++nvk_cmd_begin_piece(VkCommandBuffer commandBuffer,
++                    const VkPieceBeginPENGVIN *begin)
++{
++   VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
++   VK_FROM_HANDLE(nvk_cmd_buffer, list, begin->list);
++   struct nvk_cmd_kept *kept = &cmd->kept;
++
++   if (nvk_cmd_buffer_device(cmd)->passes == NULL || kept->in_piece ||
++       cmd->jobs.conditional)
++      return VK_INCOMPLETE;
++
++   struct nvk_piece piece = { 0 };
++   struct nvk_kept_zcull zcull;
++   uint8_t subc;
++   if (list == NULL) {
++      if (!kept->on)
++         return VK_INCOMPLETE;
++
++      nvk_cmd_leave_shared_state(cmd);
++      if (cmd->pass.entered) {
++         nvk_cmd_shut_entry(cmd);
++         cmd->pass.entered = false;
++      }
++      nvk_piece_note_entry(cmd, &piece);
++      zcull = piece.in.zcull;
++      subc = piece.in.subc;
++   } else {
++      if (cmd == list || !nvk_kept_stands(list) ||
++          cmd->vk.pool->queue_family_index !=
++             list->vk.pool->queue_family_index ||
++          begin->piece >= util_dynarray_num_elements(&list->kept.pieces,
++                                                     struct nvk_piece))
++         return VK_INCOMPLETE;
++      if (!nvk_sent_ended(&list->sent))
++         return VK_NOT_READY;
++
++      const struct nvk_piece *was =
++         util_dynarray_element(&list->kept.pieces, struct nvk_piece,
++                               begin->piece);
++      if (was->in.fans)
++         return VK_INCOMPLETE;
++      zcull = was->in.zcull;
++      subc = was->in.subc;
++      kept->on = true;
++      kept->list = list;
++      kept->of = begin->piece;
++      nvk_piece_enter_again(cmd, list, was,
++                            list->kept.passes + begin->passes);
++   }
++
++   kept->hidden_chains = cmd->jobs.chains;
++   kept->hidden_stage = cmd->stage.on;
++   kept->hidden_mark = cmd->mark_addr;
++   cmd->jobs.chains = false;
++   cmd->stage.on = false;
++   cmd->mark_addr = 0;
++
++   nvk_cmd_buffer_cut_push(cmd);
++   nvk_cmd_start_over(cmd, zcull, subc);
++   for (uint32_t a = 0; a < NVK_KEPT_ARRAYS; a++)
++      piece.spans[a].at = nvk_kept_array_count(cmd, a);
++   kept->refused = false;
++   kept->in_piece = true;
++   kept->piece = piece;
++   return VK_SUCCESS;
++}
++
++static void
++nvk_piece_settle(struct nvk_cmd_buffer *cmd)
++{
++   struct nvk_cmd_pass *pass = &cmd->pass;
++   const enum nvkmd_engines engines = nvk_cmd_buffer_engines(cmd);
++   if (!pass->open)
++      return;
++
++   if (cmd->pass_dues.size > 0)
++      nvk_cmd_settle_pass(cmd, 0);
++   if (pass->stale)
++      nvk_cmd_settle_pass(cmd, engines & NVKMD_ENGINE_3D ?
++                               NVKMD_ENGINE_3D : NVKMD_ENGINE_COMPUTE);
++}
++
++static uint32_t
++nvk_piece_words(struct nvk_cmd_buffer *cmd, struct nvk_kept_span roots)
++{
++   uint32_t words = 0;
++   for (uint32_t i = 0; i < roots.count; i++) {
++      const struct nvk_kept_root *root =
++         util_dynarray_element(&cmd->kept.roots, struct nvk_kept_root,
++                               roots.at + i);
++      words += root->kind == NVK_KEPT_ROOT_SET ? root->count : 0;
++   }
++   return words;
++}
++
++static void
++nvk_piece_end_again(struct nvk_cmd_buffer *cmd)
++{
++   struct nvk_cmd_buffer *list = cmd->kept.list;
++   const struct nvk_piece *was =
++      util_dynarray_element(&list->kept.pieces, struct nvk_piece,
++                            cmd->kept.of);
++   const struct nvk_piece_exit *out = &was->out;
++   const struct nvk_cmd_pass *pass = &cmd->pass;
++
++   if (was->waits)
++      nvk_cmd_wait_jobs(cmd);
++   else if (cmd->jobs.waited != was->in.waited)
++      cmd->kept.refused = true;
++
++   const uint8_t owed = (pass->indirect_pending & ~out->pass_indirect) |
++                        (cmd->indirect_pending & ~out->indirect_pending) |
++                        (cmd->indirect_told & ~out->indirect_told);
++   if (owed)
++      nvk_cmd_flush_indirect(cmd, owed);
++
++   const struct nvk_kept_zcull zcull = nvk_cmd_zcull_now(cmd);
++   if ((pass->engines & ~out->engines) || (pass->idles & ~out->idles) ||
++       nvk_cmd_buffer_last_subchannel(cmd) != out->subc ||
++       zcull.live != out->zcull.live || zcull.owed != out->zcull.owed ||
++       zcull.action != out->zcull.action)
++      cmd->kept.refused = true;
++}
++
++static void
++nvk_piece_offer(struct nvk_cmd_buffer *cmd, const struct nvk_piece *now)
++{
++   struct nvk_cmd_buffer *list = cmd->kept.list;
++   const struct nvk_piece_change change = {
++      .from = cmd,
++      .of = cmd->kept.of,
++      .piece = *now,
++   };
++   util_dynarray_append(&list->kept.changes, change);
++
++   util_dynarray_foreach(&cmd->slm_sets, struct nvk_indirect_execution_set *,
++                         set) {
++      bool held = false;
++      util_dynarray_foreach(&list->slm_sets,
++                            struct nvk_indirect_execution_set *, other)
++         held |= *other == *set;
++      if (!held)
++         util_dynarray_append(&list->slm_sets, *set);
++   }
++   util_dynarray_clear(&cmd->slm_sets);
++
++   list->waits_for_all |= cmd->waits_for_all;
++   list->indirect_told |= cmd->indirect_told;
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL
++nvk_cmd_end_piece(VkCommandBuffer commandBuffer)
++{
++   VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
++   struct nvk_cmd_kept *kept = &cmd->kept;
++   struct nvk_piece *piece = &kept->piece;
++   struct nvk_cmd_buffer *list = kept->list;
++
++   if (!kept->in_piece)
++      return VK_INCOMPLETE;
++
++   nvk_cmd_leave_shared_state(cmd);
++   nvk_piece_settle(cmd);
++   if (list != NULL)
++      nvk_piece_end_again(cmd);
++   nvk_cmd_buffer_cut_push(cmd);
++
++   for (uint32_t a = 0; a < NVK_KEPT_ARRAYS; a++)
++      piece->spans[a].count = nvk_kept_array_count(cmd, a) - piece->spans[a].at;
++   piece->words = nvk_piece_words(cmd, nvk_piece_span(piece, NVK_KEPT_ROOTS));
++   piece->waits = cmd->jobs.waited != piece->in.waited;
++   piece->out = (struct nvk_piece_exit) {
++      .zcull = nvk_cmd_zcull_now(cmd),
++      .subc = nvk_cmd_buffer_last_subchannel(cmd),
++      .engines = cmd->pass.engines,
++      .idles = cmd->pass.idles,
++      .jobs = cmd->pass.jobs,
++      .pass_indirect = cmd->pass.indirect_pending,
++      .indirect_pending = cmd->indirect_pending,
++      .indirect_told = cmd->indirect_told,
++   };
++
++   VkResult result = cmd->jobs.conditional || kept->refused ?
++                     VK_INCOMPLETE : VK_SUCCESS;
++   kept->in_piece = false;
++   kept->refused = false;
++   if (list != NULL) {
++      if (result == VK_SUCCESS)
++         nvk_piece_offer(cmd, piece);
++      nvk_piece_leave_again(cmd);
++   } else {
++      util_dynarray_append(&kept->pieces, *piece);
++      kept->on &= result == VK_SUCCESS;
++      cmd->jobs.chains = kept->hidden_chains;
++      cmd->stage.on = kept->hidden_stage;
++      cmd->mark_addr = kept->hidden_mark;
++   }
++   nvk_cmd_start_over(cmd, list ? (struct nvk_kept_zcull) { 0 } :
++                                  piece->out.zcull, piece->out.subc);
++   return result;
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL
++nvk_change_piece(VkCommandBuffer commandBuffer, uint32_t index,
++                 uint32_t wordCount, const uint32_t *pWords)
++{
++   VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
++   struct nvk_cmd_kept *kept = &cmd->kept;
++
++   if (!nvk_kept_stands(cmd) ||
++       index >= util_dynarray_num_elements(&kept->pieces, struct nvk_piece))
++      return VK_INCOMPLETE;
++   if (!nvk_sent_ended(&cmd->sent))
++      return VK_NOT_READY;
++
++   const struct nvk_piece *piece =
++      util_dynarray_element(&kept->pieces, struct nvk_piece, index);
++   if (piece->fixed || piece->words != wordCount)
++      return VK_INCOMPLETE;
++
++   uint32_t given[2][NVK_PUSH_DWORDS] = { { 0 } };
++   uint32_t sent[NVK_PUSH_DWORDS] = { 0 };
++   const struct nvk_kept_span roots = nvk_piece_span(piece, NVK_KEPT_ROOTS);
++   for (uint32_t i = 0; i < roots.count; i++) {
++      const struct nvk_kept_root *root =
++         util_dynarray_element(&kept->roots, struct nvk_kept_root,
++                               roots.at + i);
++      const uint32_t first = root->first;
++      const uint32_t size_B = root->count * sizeof(uint32_t);
++      switch (root->kind) {
++      case NVK_KEPT_ROOT_SET:
++         if (root->points & NVK_KEPT_GRAPHICS)
++            memcpy(&given[0][first], pWords, size_B);
++         if (root->points & NVK_KEPT_COMPUTE)
++            memcpy(&given[1][first], pWords, size_B);
++         pWords += root->count;
++         break;
++      case NVK_KEPT_ROOT_HELD:
++         memcpy(&given[0][first],
++                util_dynarray_element(&kept->values, uint32_t,
++                   nvk_piece_span(piece, NVK_KEPT_VALUES).at + root->value),
++                size_B);
++         break;
++      case NVK_KEPT_ROOT_SENT:
++         if (root->points == NVK_KEPT_COMPUTE) {
++            memcpy(root->words, &given[1][first], size_B);
++         } else {
++            memcpy(root->words, &given[0][first], size_B);
++            memcpy(&sent[first], &given[0][first], size_B);
++         }
++         break;
++      case NVK_KEPT_ROOT_SAME:
++         if (memcmp(&given[0][first], &sent[first], size_B) != 0)
++            return VK_INCOMPLETE;
++         break;
++      }
++   }
++   return VK_SUCCESS;
++}
++
++static const struct nvk_piece_change *
++nvk_kept_change_of(const struct nvk_cmd_kept *kept, uint32_t of)
++{
++   const struct nvk_piece_change *last = NULL;
++   util_dynarray_foreach(&kept->changes, struct nvk_piece_change, change) {
++      if (change->of == of)
++         last = change;
++   }
++   return last;
++}
++
++bool
++nvk_kept_pieces_hold(const struct nvk_cmd_kept *kept)
++{
++   const struct nvk_piece *pieces = util_dynarray_begin(&kept->pieces);
++   const uint32_t count =
++      util_dynarray_num_elements(&kept->pieces, struct nvk_piece);
++   for (uint32_t of = 0; of < count; of++) {
++      const struct nvk_kept_span depths =
++         nvk_piece_span(&pieces[of], NVK_KEPT_DEPTHS);
++      if (depths.count == 0 || nvk_kept_change_of(kept, of) != NULL)
++         continue;
++      for (uint32_t i = 0; i < depths.count; i++) {
++         const struct nvk_kept_depth *depth =
++            util_dynarray_element(&kept->depths, struct nvk_kept_depth,
++                                  depths.at + i);
++         if (p_atomic_read(&depth->plane->dir) != depth->dir)
++            return false;
++      }
++   }
++   return true;
++}
++
++static void
++nvk_kept_copy(struct util_dynarray *to, const struct util_dynarray *from,
++              uint32_t size_B, uint32_t at, uint32_t count)
++{
++   if (count > 0)
++      memcpy(util_dynarray_grow_bytes(to, count, size_B),
++             (const char *)from->data + at * size_B, count * size_B);
++}
++
++static void
++nvk_kept_swap_array(struct nvk_cmd_buffer *cmd, enum nvk_kept_array array,
++                    const struct nvk_piece_change **changes)
++{
++   struct util_dynarray *held = nvk_kept_array(cmd, array);
++   const uint32_t size_B = nvk_kept_array_size[array];
++   struct util_dynarray swapped = UTIL_DYNARRAY_INIT;
++   uint32_t taken = 0;
++
++   util_dynarray_foreach(&cmd->kept.pieces, struct nvk_piece, piece) {
++      const struct nvk_piece_change *change = *changes++;
++      struct nvk_kept_span *span = &piece->spans[array];
++      nvk_kept_copy(&swapped, held, size_B, taken, span->at - taken);
++      taken = span->at + span->count;
++
++      const uint32_t at = swapped.size / size_B;
++      if (change != NULL) {
++         const struct nvk_kept_span now =
++            nvk_piece_span(&change->piece, array);
++         nvk_kept_copy(&swapped, nvk_kept_array(change->from, array), size_B,
++                       now.at, now.count);
++         span->count = now.count;
++      } else {
++         nvk_kept_copy(&swapped, held, size_B, span->at, span->count);
++      }
++      span->at = at;
++   }
++   nvk_kept_copy(&swapped, held, size_B, taken, held->size / size_B - taken);
++   util_dynarray_fini(held);
++   *held = swapped;
++}
++
++static void
++nvk_kept_move_sends(struct nvk_cmd_kept *kept,
++                    const struct nvk_piece_change **changes)
++{
++   const uint32_t count = util_dynarray_num_elements(&kept->sends, uint32_t);
++   uint32_t *sends = util_dynarray_begin(&kept->sends);
++   uint32_t next = 0;
++   int32_t moved = 0;
++
++   util_dynarray_foreach(&kept->pieces, struct nvk_piece, piece) {
++      const struct nvk_piece_change *change = *changes++;
++      const struct nvk_kept_span was = nvk_piece_span(piece, NVK_KEPT_PUSHES);
++      for (; next < count && sends[next] < was.at; next++)
++         sends[next] += moved;
++      if (change != NULL)
++         moved += (int32_t)nvk_piece_span(&change->piece,
++                                          NVK_KEPT_PUSHES).count -
++                  (int32_t)was.count;
++   }
++   for (; next < count; next++)
++      sends[next] += moved;
++}
++
++static void
++nvk_kept_count_jobs(struct nvk_cmd_buffer *cmd, const struct nvk_piece *piece,
++                    const struct nvk_piece_change *change)
++{
++   const uint32_t more = change->piece.out.jobs - piece->out.jobs;
++   if (more == 0 || piece->in.number == 0)
++      return;
++
++   const struct nvk_kept_span own = nvk_piece_span(piece, NVK_KEPT_EVENTS);
++   const uint32_t number = piece->in.number + cmd->kept.passes;
++   const uint32_t count =
++      util_dynarray_num_elements(&cmd->pass_events, struct nvk_pass_event);
++   for (uint32_t i = own.at + own.count; i < count; i++) {
++      struct nvk_pass_event *event =
++         util_dynarray_element(&cmd->pass_events, struct nvk_pass_event, i);
++      if (event->awaited == 0 && event->end.pass == number) {
++         event->end.jobs += more;
++         return;
++      }
++   }
++}
++
++void
++nvk_kept_swap_pieces(struct nvk_cmd_buffer *cmd)
++{
++   struct nvk_cmd_kept *kept = &cmd->kept;
++   if (kept->changes.size == 0)
++      return;
++
++   const uint32_t count =
++      util_dynarray_num_elements(&kept->pieces, struct nvk_piece);
++   STACK_ARRAY(const struct nvk_piece_change *, changes, count);
++   for (uint32_t i = 0; i < count; i++)
++      changes[i] = nvk_kept_change_of(kept, i);
++
++   nvk_kept_move_sends(kept, changes);
++   for (uint32_t a = 0; a < NVK_KEPT_ARRAYS; a++)
++      nvk_kept_swap_array(cmd, a, changes);
++
++   uint32_t of = 0;
++   util_dynarray_foreach(&kept->pieces, struct nvk_piece, piece) {
++      const struct nvk_piece_change *change = changes[of++];
++      if (change == NULL)
++         continue;
++      nvk_kept_count_jobs(cmd, piece, change);
++      piece->out.jobs = change->piece.out.jobs;
++      piece->words = change->piece.words;
++      piece->fixed = change->piece.fixed;
++   }
++   STACK_ARRAY_FINISH(changes);
++   util_dynarray_clear(&kept->changes);
 +}
 diff --git a/src/nouveau/vulkan/nvk_compact.comp b/src/nouveau/vulkan/nvk_compact.comp
 new file mode 100644
@@ -42687,7 +43395,7 @@ diff --git a/src/nouveau/vulkan/nvk_pass_ext.h b/src/nouveau/vulkan/nvk_pass_ext
 new file mode 100644
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvk_pass_ext.h
-@@ -0,0 +1,41 @@
+@@ -0,0 +1,51 @@
 +/*
 + * Copyright © 2026 PengVIn contributors
 + * SPDX-License-Identifier: MIT
@@ -42721,9 +43429,19 @@ new file mode 100644
 +   uint32_t _pad;
 +   const VkLaunchAgainPENGVIN *pLaunches;
 +   const uint32_t *pMarks;
++   const uint64_t *pMarkAddresses;
 +   const uint64_t *pSends;
 +} VkPlayAgainPENGVIN;
 +
++typedef struct VkPieceBeginPENGVIN {
++   VkCommandBuffer list;
++   uint32_t piece;
++   uint32_t passes;
++} VkPieceBeginPENGVIN;
++
++typedef VkResult (VKAPI_PTR *PFN_vkCmdBeginPiecePENGVIN)(VkCommandBuffer cmd, const VkPieceBeginPENGVIN *begin);
++typedef VkResult (VKAPI_PTR *PFN_vkCmdEndPiecePENGVIN)(VkCommandBuffer cmd);
++typedef VkResult (VKAPI_PTR *PFN_vkChangePiecePENGVIN)(VkCommandBuffer cmd, uint32_t piece, uint32_t wordCount, const uint32_t *pWords);
 +typedef VkResult (VKAPI_PTR *PFN_vkKeepCommandsPENGVIN)(VkCommandBuffer cmd);
 +typedef VkResult (VKAPI_PTR *PFN_vkPlayAgainPENGVIN)(VkCommandBuffer cmd, const VkPlayAgainPENGVIN *again);
 +typedef VkResult (VKAPI_PTR *PFN_vkAwaitPassesPENGVIN)(VkCommandBuffer cmd, uint32_t pass, uint32_t passCount, const uint32_t *pPasses, uint32_t stale);
@@ -46790,7 +47508,7 @@ index 0b7f8f0..25ac8c6 100644
  void
 diff --git a/src/util/region.c b/src/util/region.c
 new file mode 100644
-index 0000000..f571865
+index 0000000..dc5f39f
 --- /dev/null
 +++ b/src/util/region.c
 @@ -0,0 +1,355 @@
@@ -46846,8 +47564,8 @@ index 0000000..f571865
 +
 +static_assert(sizeof(struct chunk) % GRAIN == 0, "blocks follow the header");
 +
-+static __THREAD_INITIAL_EXEC struct region *here;
-+static __THREAD_INITIAL_EXEC bool on;
++static thread_local struct region *here;
++static thread_local bool on;
 +
 +static once_flag reserved = ONCE_FLAG_INIT;
 +static char *base;
@@ -56952,7 +57670,7 @@ index 33ed6da..8290c55 100644
     nir_divergence_analysis(nir);
 
 diff --git a/src/nouveau/vulkan/meson.build b/src/nouveau/vulkan/meson.build
-index 029ecbd..99be037 100644
+index 029ecbd..6bfd3e7 100644
 --- a/src/nouveau/vulkan/meson.build
 +++ b/src/nouveau/vulkan/meson.build
 @@ -24,6 +24,7 @@ nvk_files = files(
@@ -56963,16 +57681,17 @@ index 029ecbd..99be037 100644
    'nvk_cmd_buffer.h',
    'nvk_cmd_clear.c',
    'nvk_cmd_copy.c',
-@@ -31,6 +32,8 @@ nvk_files = files(
+@@ -31,6 +32,9 @@ nvk_files = files(
    'nvk_cmd_draw.c',
    'nvk_cmd_indirect.c',
    'nvk_cmd_meta.c',
 +  'nvk_cmd_kept.c',
 +  'nvk_cmd_pass.c',
++  'nvk_cmd_piece.c',
    'nvk_cmd_pool.c',
    'nvk_cmd_pool.h',
    'nvk_cmd_video.c',
-@@ -47,6 +50,13 @@ nvk_files = files(
+@@ -47,6 +51,13 @@ nvk_files = files(
    'nvk_device.c',
    'nvk_device.h',
    'nvk_device_memory.c',
@@ -56986,7 +57705,7 @@ index 029ecbd..99be037 100644
    'nvk_device_memory.h',
    'nvk_edb_bview_cache.c',
    'nvk_edb_bview_cache.h',
-@@ -102,6 +112,28 @@ nvk_files = files(
+@@ -102,6 +113,28 @@ nvk_files = files(
    'nvkmd/nvkmd.h',
  )
 
@@ -57015,7 +57734,7 @@ index 029ecbd..99be037 100644
  nvkcl_files = files(
    'cl/nvk_query.cl',
    'cl/nvk_copy_indirect.cl',
-@@ -231,6 +263,7 @@ libnvk_rs = static_library(
+@@ -231,6 +264,7 @@ libnvk_rs = static_library(
    dependencies: [
      dep_paste,
      dep_rustc_hash,
@@ -57024,7 +57743,7 @@ index 029ecbd..99be037 100644
      idep_nvidia_headers_rs,
    ],
 diff --git a/src/nouveau/vulkan/nvk_cmd_buffer.h b/src/nouveau/vulkan/nvk_cmd_buffer.h
-index 2261c84..8473139 100644
+index 2261c84..4e5f687 100644
 --- a/src/nouveau/vulkan/nvk_cmd_buffer.h
 +++ b/src/nouveau/vulkan/nvk_cmd_buffer.h
 @@ -11,6 +11,7 @@
@@ -57035,7 +57754,7 @@ index 2261c84..8473139 100644
  #include "nvk_shader.h"
 
  #include "util/u_dynarray.h"
-@@ -25,10 +26,14 @@ struct nvk_cbuf;
+@@ -25,10 +26,15 @@ struct nvk_cbuf;
  struct nvk_cmd_mem;
  struct nvk_cmd_buffer;
  struct nvk_cmd_pool;
@@ -57046,11 +57765,12 @@ index 2261c84..8473139 100644
  struct vk_shader;
 +struct VkPassBeginPENGVIN;
 +struct VkPlayAgainPENGVIN;
++struct VkPieceBeginPENGVIN;
 +struct VkPassEndPENGVIN;
 
  /** Root descriptor table.  This gets pushed to the GPU directly */
  struct nvk_root_descriptor_table {
-@@ -63,8 +68,15 @@ struct nvk_root_descriptor_table {
+@@ -63,8 +69,15 @@ struct nvk_root_descriptor_table {
 
     uint64_t printf_buffer_addr;
 
@@ -57067,7 +57787,7 @@ index 2261c84..8473139 100644
 
     /*
      * Arrays with dynamic (shader-provided) indices need to fit in a single
-@@ -79,6 +91,8 @@ struct nvk_root_descriptor_table {
+@@ -79,6 +92,8 @@ struct nvk_root_descriptor_table {
     uint8_t push[NVK_MAX_PUSH_SIZE];
  };
 
@@ -57076,7 +57796,7 @@ index 2261c84..8473139 100644
  /* helper macro for computing root descriptor byte offsets */
  #define nvk_root_descriptor_offset(member)\
     offsetof(struct nvk_root_descriptor_table, member)
-@@ -119,6 +133,7 @@ struct nvk_descriptor_state {
+@@ -119,6 +134,7 @@ struct nvk_descriptor_state {
 
     struct nvk_descriptor_set_binding sets[NVK_MAX_SETS];
     uint32_t push_dirty;
@@ -57084,7 +57804,7 @@ index 2261c84..8473139 100644
  };
 
  #define nvk_descriptor_state_get_root(desc, member, dst) do { \
-@@ -180,7 +195,22 @@ struct nvk_attachment {
+@@ -180,7 +196,22 @@ struct nvk_attachment {
     VkAttachmentStoreOp store_op;
  };
 
@@ -57107,7 +57827,7 @@ index 2261c84..8473139 100644
     VkRenderingFlagBits flags;
 
     VkRect2D area;
-@@ -196,16 +226,32 @@ struct nvk_rendering_state {
+@@ -196,16 +227,32 @@ struct nvk_rendering_state {
 
     /* True if all the conditions are met to allow rendering to linear */
     bool linear;
@@ -57140,7 +57860,7 @@ index 2261c84..8473139 100644
        uint16_t dirty;
        struct nvk_cbuf cbufs[16];
     } cbuf_groups[5];
-@@ -230,15 +276,260 @@ struct nvk_video_state {
+@@ -230,15 +277,371 @@ struct nvk_video_state {
  };
 
  struct nvk_cmd_push {
@@ -57350,9 +58070,120 @@ index 2261c84..8473139 100644
 +   uint32_t pass;
 +};
 +
++enum nvk_kept_array {
++   NVK_KEPT_PUSHES,
++   NVK_KEPT_EVENTS,
++   NVK_KEPT_ROOTS,
++   NVK_KEPT_DEPTHS,
++   NVK_KEPT_VALUES,
++   NVK_KEPT_ARRAYS,
++};
++
++struct nvk_kept_span {
++   uint32_t at;
++   uint32_t count;
++};
++
++enum ENUM_PACKED nvk_kept_root_kind {
++   NVK_KEPT_ROOT_SET,
++   NVK_KEPT_ROOT_HELD,
++   NVK_KEPT_ROOT_SENT,
++   NVK_KEPT_ROOT_SAME,
++};
++
++#define NVK_KEPT_GRAPHICS 0x1
++#define NVK_KEPT_COMPUTE 0x2
++
++struct nvk_kept_root {
++   union {
++      uint32_t *words;
++      uint32_t value;
++   };
++   uint8_t first;
++   uint8_t count;
++   enum nvk_kept_root_kind kind;
++   uint8_t points;
++};
++
++struct nvk_kept_depth {
++   const struct nvk_zcull_plane *plane;
++   uint32_t dir;
++};
++
++struct nvk_kept_zcull {
++   const struct nvk_zcull_plane *live;
++   struct nvk_zcull_plane *owed;
++   enum nvk_zcull_action action;
++};
++
++struct nvk_piece_entry {
++   struct nvk_kept_zcull zcull;
++   uint8_t subc;
++   bool open;
++   bool marks;
++   bool pending;
++   uint8_t pass_indirect;
++   uint8_t indirect_pending;
++   uint8_t indirect_told;
++   uint32_t number;
++   uint32_t units;
++   uint32_t engines;
++   uint32_t idles;
++   uint32_t stale;
++   uint32_t jobs;
++   uint32_t drawn_pass;
++   uint32_t counted;
++   uint32_t waited;
++   uint64_t count_addr;
++   bool fans;
++};
++
++struct nvk_piece_exit {
++   struct nvk_kept_zcull zcull;
++   uint8_t subc;
++   uint32_t engines;
++   uint32_t idles;
++   uint32_t jobs;
++   uint8_t pass_indirect;
++   uint8_t indirect_pending;
++   uint8_t indirect_told;
++};
++
++struct nvk_piece {
++   struct nvk_kept_span spans[NVK_KEPT_ARRAYS];
++   struct nvk_piece_entry in;
++   struct nvk_piece_exit out;
++   uint32_t due_at;
++   uint32_t due_count;
++   uint32_t words;
++   bool fixed;
++   bool waits;
++};
++
++struct nvk_piece_change {
++   struct nvk_cmd_buffer *from;
++   uint32_t of;
++   struct nvk_piece piece;
++};
++
 +struct nvk_cmd_kept {
 +   bool on;
 +   bool internal;
++   bool in_piece;
++   bool refused;
++   bool hidden_chains;
++   bool hidden_stage;
++   uint64_t hidden_mark;
++   uint32_t passes;
++   uint32_t of;
++   struct nvk_cmd_buffer *list;
++   struct nvk_piece piece;
++   struct util_dynarray pieces;
++   struct util_dynarray changes;
++   struct util_dynarray dues;
++   struct util_dynarray roots;
++   struct util_dynarray depths;
++   struct util_dynarray values;
 +   uint32_t heap_window;
 +   uint32_t heap_first;
 +   uint32_t heap_slots;
@@ -57401,7 +58232,7 @@ index 2261c84..8473139 100644
 
     struct nvk_cmd_state {
        uint64_t descriptor_buffers[NVK_MAX_SETS];
-@@ -254,9 +545,10 @@ struct nvk_cmd_buffer {
+@@ -254,9 +657,10 @@ struct nvk_cmd_buffer {
      * must also be in pushes or bo_refs if it is to be referenced by this
      * command buffer.
      */
@@ -57413,7 +58244,7 @@ index 2261c84..8473139 100644
 
     struct nvk_cmd_mem *upload_mem;
     uint32_t upload_offset;
-@@ -264,6 +556,7 @@ struct nvk_cmd_buffer {
+@@ -264,6 +668,7 @@ struct nvk_cmd_buffer {
     struct nvk_cmd_mem *cond_render_mem;
     /** Array of struct nvk_cmd_mem* */
     struct util_dynarray copy_memory_indirect_temps;
@@ -57421,7 +58252,7 @@ index 2261c84..8473139 100644
 
     struct nvk_cmd_mem *push_mem;
     uint32_t *push_mem_limit;
-@@ -277,6 +570,8 @@ struct nvk_cmd_buffer {
+@@ -277,6 +682,8 @@ struct nvk_cmd_buffer {
     struct util_dynarray pushes;
 
     uint8_t prev_subc;
@@ -57430,7 +58261,7 @@ index 2261c84..8473139 100644
  };
 
  VK_DEFINE_HANDLE_CASTS(nvk_cmd_buffer, vk.base, VkCommandBuffer,
-@@ -302,6 +597,167 @@ nvk_cmd_buffer_pool(struct nvk_cmd_buffer *cmd)
+@@ -302,6 +709,209 @@ nvk_cmd_buffer_pool(struct nvk_cmd_buffer *cmd)
 
  void nvk_cmd_buffer_new_push(struct nvk_cmd_buffer *cmd);
 
@@ -57510,8 +58341,50 @@ index 2261c84..8473139 100644
 +static inline bool
 +nvk_cmd_keeps_launch(const struct nvk_cmd_buffer *cmd)
 +{
-+   return cmd->kept.on && !cmd->kept.internal;
++   return cmd->kept.on && !cmd->kept.internal && !cmd->kept.in_piece;
 +}
++
++static inline bool
++nvk_cmd_in_piece(const struct nvk_cmd_buffer *cmd)
++{
++   return unlikely(cmd->kept.in_piece);
++}
++
++static inline void
++nvk_kept_fix_piece(struct nvk_cmd_buffer *cmd)
++{
++   cmd->kept.piece.fixed = true;
++}
++
++#define NVK_WARP_PARAMS_PUSH_B 16
++#define NVK_WARP_PARAMS_B 8
++
++bool nvk_kept_stands(struct nvk_cmd_buffer *cmd);
++bool nvk_kept_pieces_hold(const struct nvk_cmd_kept *kept);
++void nvk_kept_swap_pieces(struct nvk_cmd_buffer *cmd);
++void nvk_kept_root_set(struct nvk_cmd_buffer *cmd, uint8_t points,
++                       uint32_t offset_B, uint32_t size_B);
++void nvk_kept_root_held(struct nvk_cmd_buffer *cmd, uint32_t offset_B,
++                        const uint32_t *values, uint32_t count);
++void nvk_kept_root_sent(struct nvk_cmd_buffer *cmd, uint32_t root_first,
++                        uint32_t root_end, uint32_t *words);
++void nvk_kept_root_same(struct nvk_cmd_buffer *cmd, uint32_t root_first,
++                        uint32_t root_end);
++void nvk_kept_root_launched(struct nvk_cmd_buffer *cmd,
++                            const struct nvk_job *job);
++void nvk_kept_note_depth(struct nvk_cmd_buffer *cmd,
++                         const struct nvk_rendering_state *render);
++
++VKAPI_ATTR VkResult VKAPI_CALL
++nvk_cmd_begin_piece(VkCommandBuffer commandBuffer,
++                    const struct VkPieceBeginPENGVIN *begin);
++
++VKAPI_ATTR VkResult VKAPI_CALL
++nvk_cmd_end_piece(VkCommandBuffer commandBuffer);
++
++VKAPI_ATTR VkResult VKAPI_CALL
++nvk_change_piece(VkCommandBuffer commandBuffer, uint32_t index,
++                 uint32_t wordCount, const uint32_t *pWords);
 +
 +void nvk_cmd_keep_launch(struct nvk_cmd_buffer *cmd, const struct nvk_job *job);
 +void nvk_cmd_keep_payload(struct nvk_cmd_buffer *cmd, uint32_t *words,
@@ -57598,7 +58471,7 @@ index 2261c84..8473139 100644
  #define NVK_CMD_BUFFER_MAX_PUSH 512
 
  static inline struct nv_push *
-@@ -309,6 +765,9 @@ nvk_cmd_buffer_push(struct nvk_cmd_buffer *cmd, uint32_t dw_count)
+@@ -309,6 +919,9 @@ nvk_cmd_buffer_push(struct nvk_cmd_buffer *cmd, uint32_t dw_count)
  {
     assert(dw_count <= NVK_CMD_BUFFER_MAX_PUSH);
 
@@ -57608,7 +58481,7 @@ index 2261c84..8473139 100644
     /* Compare to the actual limit on our push bo */
     if (unlikely(cmd->push.end + dw_count > cmd->push_mem_limit))
        nvk_cmd_buffer_new_push(cmd);
-@@ -322,6 +781,10 @@ void
+@@ -322,12 +935,17 @@ void
  nvk_cmd_buffer_push_indirect(struct nvk_cmd_buffer *cmd,
                               uint64_t addr, uint32_t dw_count);
 
@@ -57619,7 +58492,14 @@ index 2261c84..8473139 100644
  void nvk_cmd_buffer_begin_graphics(struct nvk_cmd_buffer *cmd,
                                     const VkCommandBufferBeginInfo *pBeginInfo);
  void nvk_cmd_buffer_begin_compute(struct nvk_cmd_buffer *cmd,
-@@ -395,8 +858,25 @@ nvk_cmd_buffer_last_subchannel(const struct nvk_cmd_buffer *cmd)
+                                   const VkCommandBufferBeginInfo *pBeginInfo);
+
+ void nvk_cmd_invalidate_graphics_state(struct nvk_cmd_buffer *cmd);
++void nvk_cmd_point_at_heap(struct nvk_cmd_buffer *cmd);
+ void nvk_cmd_invalidate_compute_state(struct nvk_cmd_buffer *cmd);
+
+ void nvk_cmd_bind_shaders(struct vk_command_buffer *vk_cmd,
+@@ -395,8 +1013,25 @@ nvk_cmd_buffer_last_subchannel(const struct nvk_cmd_buffer *cmd)
     }
  }
 
@@ -57645,7 +58525,7 @@ index 2261c84..8473139 100644
  VkResult nvk_cmd_buffer_alloc_mem(struct nvk_cmd_buffer *cmd,
                                    bool force_gart,
                                    struct nvk_cmd_mem **mem_out);
-@@ -411,12 +891,33 @@ VkResult nvk_cmd_buffer_upload_data(struct nvk_cmd_buffer *cmd,
+@@ -411,12 +1046,33 @@ VkResult nvk_cmd_buffer_upload_data(struct nvk_cmd_buffer *cmd,
 
  VkResult nvk_cmd_buffer_alloc_qmd(struct nvk_cmd_buffer *cmd,
                                    uint32_t size, uint32_t alignment,
@@ -57679,7 +58559,7 @@ index 2261c84..8473139 100644
  void nvk_cmd_invalidate_deps(struct nvk_cmd_buffer *cmd,
                               uint32_t dep_count,
                               const VkDependencyInfo *deps);
-@@ -442,13 +943,14 @@ nvk_cmd_buffer_get_cbuf_descriptor_addr(struct nvk_cmd_buffer *cmd,
+@@ -442,13 +1098,14 @@ nvk_cmd_buffer_get_cbuf_descriptor_addr(struct nvk_cmd_buffer *cmd,
 
  VkResult nvk_cmd_flush_cs_qmd(struct nvk_cmd_buffer *cmd,
                                const struct nvk_cmd_state *state,
@@ -57695,7 +58575,7 @@ index 2261c84..8473139 100644
 
  void nvk_cmd_dispatch_shader(struct nvk_cmd_buffer *cmd,
                               struct nvk_shader *shader,
-@@ -475,6 +977,18 @@ void nvk_cmd_copy_memory_to_image_ce(struct nvk_cmd_buffer *cmd,
+@@ -475,6 +1132,18 @@ void nvk_cmd_copy_memory_to_image_ce(struct nvk_cmd_buffer *cmd,
                                       const VkCopyDeviceMemoryImageInfoKHR *pCopyMemoryInfo);
  void nvk_cmd_copy_image_to_memory_ce(struct nvk_cmd_buffer *cmd,
                                       const VkCopyDeviceMemoryImageInfoKHR *pCopyMemoryInfo);
@@ -57715,7 +58595,7 @@ index 2261c84..8473139 100644
                             const VkCopyImageInfo2 *pCopyImageInfo);
 
 diff --git a/src/nouveau/vulkan/nvk_cmd_dispatch.c b/src/nouveau/vulkan/nvk_cmd_dispatch.c
-index beaa59c..ee58548 100644
+index beaa59c..9013138 100644
 --- a/src/nouveau/vulkan/nvk_cmd_dispatch.c
 +++ b/src/nouveau/vulkan/nvk_cmd_dispatch.c
 @@ -7,6 +7,8 @@
@@ -58328,7 +59208,7 @@ index beaa59c..ee58548 100644
     }
 
     *qmd_addr_out = qmd_addr;
-@@ -252,7 +675,6 @@ nvk_cmd_upload_qmd(struct nvk_cmd_buffer *cmd,
+@@ -252,19 +675,48 @@ nvk_cmd_upload_qmd(struct nvk_cmd_buffer *cmd,
  VkResult
  nvk_cmd_flush_cs_qmd(struct nvk_cmd_buffer *cmd,
                       const struct nvk_cmd_state *state,
@@ -58336,8 +59216,11 @@ index beaa59c..ee58548 100644
                       uint64_t *qmd_addr_out,
                       uint64_t *root_desc_addr_out)
  {
-@@ -261,10 +683,36 @@ nvk_cmd_flush_cs_qmd(struct nvk_cmd_buffer *cmd,
+    const struct nvk_descriptor_state *desc = &state->cs.descriptors;
+    STATIC_ASSERT((sizeof(desc->root) & 0xff) == 0);
 
++   nvk_kept_fix_piece(cmd);
++
     return nvk_cmd_upload_qmd(cmd, state->cs.shader, desc,
                               desc->root, sizeof(desc->root),
 -                             global_size,
@@ -58360,6 +59243,8 @@ index beaa59c..ee58548 100644
 +                                        qmd_addr_out, root_desc_addr_out);
 +   if (result == VK_SUCCESS && nvk_cmd_keeps_launch(cmd))
 +      nvk_cmd_keep_launch(cmd, job);
++   else if (result == VK_SUCCESS && nvk_cmd_in_piece(cmd))
++      nvk_kept_root_launched(cmd, job);
 +   return result;
 +}
 +
@@ -58374,7 +59259,7 @@ index beaa59c..ee58548 100644
  void
  nvk_mme_add_cs_invocations(struct mme_builder *b)
  {
-@@ -297,6 +745,23 @@ nvk_mme_add_cs_invocations(struct mme_builder *b)
+@@ -297,6 +749,23 @@ nvk_mme_add_cs_invocations(struct mme_builder *b)
     mme_free_reg64(b, accum);
  }
 
@@ -58398,7 +59283,7 @@ index beaa59c..ee58548 100644
  VKAPI_ATTR void VKAPI_CALL
  nvk_CmdDispatchBase(VkCommandBuffer commandBuffer,
                      uint32_t baseGroupX,
-@@ -310,20 +775,29 @@ nvk_CmdDispatchBase(VkCommandBuffer commandBuffer,
+@@ -310,20 +779,29 @@ nvk_CmdDispatchBase(VkCommandBuffer commandBuffer,
 
     uint32_t base_workgroup[3] = { baseGroupX, baseGroupY, baseGroupZ };
     uint32_t global_size[3] = { groupCountX, groupCountY, groupCountZ };
@@ -58433,7 +59318,7 @@ index beaa59c..ee58548 100644
        const uint32_t local_size = nvk_compute_local_size(cmd);
 
        struct nv_push *p = nvk_cmd_buffer_push(cmd, 5);
-@@ -337,6 +811,17 @@ nvk_CmdDispatchBase(VkCommandBuffer commandBuffer,
+@@ -337,6 +815,17 @@ nvk_CmdDispatchBase(VkCommandBuffer commandBuffer,
        P_INLINE_DATA(p, local_size);
     }
 
@@ -58451,7 +59336,7 @@ index beaa59c..ee58548 100644
     struct nv_push *p = nvk_cmd_buffer_push(cmd, 4);
     P_MTHD(p, NVA0C0, SEND_PCAS_A);
     P_NVA0C0_SEND_PCAS_A(p, qmd_addr >> 8);
-@@ -350,6 +835,8 @@ nvk_CmdDispatchBase(VkCommandBuffer commandBuffer,
+@@ -350,6 +839,8 @@ nvk_CmdDispatchBase(VkCommandBuffer commandBuffer,
        P_IMMD(p, NVC6C0, SEND_SIGNALING_PCAS2_B,
               PCAS_ACTION_INVALIDATE_COPY_SCHEDULE);
     }
@@ -58460,7 +59345,7 @@ index beaa59c..ee58548 100644
  }
 
  void
-@@ -365,10 +852,14 @@ nvk_cmd_dispatch_with_root(struct nvk_cmd_buffer *cmd,
+@@ -365,10 +856,14 @@ nvk_cmd_dispatch_with_root(struct nvk_cmd_buffer *cmd,
 
     uint32_t group_count[3] = { groupCountX, groupCountY, groupCountZ };
 
@@ -58476,7 +59361,7 @@ index beaa59c..ee58548 100644
                                          &qmd_addr, NULL);
     if (result != VK_SUCCESS) {
        vk_command_buffer_set_error(&cmd->vk, result);
-@@ -376,15 +867,31 @@ nvk_cmd_dispatch_with_root(struct nvk_cmd_buffer *cmd,
+@@ -376,15 +871,31 @@ nvk_cmd_dispatch_with_root(struct nvk_cmd_buffer *cmd,
     }
 
     if (shader != NULL) {
@@ -58487,14 +59372,14 @@ index beaa59c..ee58548 100644
 +         vk_command_buffer_set_error(&cmd->vk, result);
 +         return;
 +      }
-+   }
-+
-+   if (job.held) {
-+      nvk_cmd_finish_job(cmd, &job);
-+      return;
     }
 
 -   struct nv_push *p = nvk_cmd_buffer_push(cmd, 8);
++   if (job.held) {
++      nvk_cmd_finish_job(cmd, &job);
++      return;
++   }
++
 +   struct nv_push *p = nvk_cmd_buffer_push(cmd, 2);
 
     /* Internal shaders don't want conditional rendering */
@@ -58511,7 +59396,7 @@ index beaa59c..ee58548 100644
     P_MTHD(p, NVA0C0, SEND_PCAS_A);
     P_NVA0C0_SEND_PCAS_A(p, qmd_addr >> 8);
 
-@@ -397,8 +904,10 @@ nvk_cmd_dispatch_with_root(struct nvk_cmd_buffer *cmd,
+@@ -397,8 +908,10 @@ nvk_cmd_dispatch_with_root(struct nvk_cmd_buffer *cmd,
        P_IMMD(p, NVC6C0, SEND_SIGNALING_PCAS2_B,
               PCAS_ACTION_INVALIDATE_COPY_SCHEDULE);
     }
@@ -58522,7 +59407,7 @@ index beaa59c..ee58548 100644
  }
 
  void
-@@ -460,25 +969,58 @@ nvk_CmdDispatchIndirect2KHR(VkCommandBuffer commandBuffer,
+@@ -460,25 +973,58 @@ nvk_CmdDispatchIndirect2KHR(VkCommandBuffer commandBuffer,
     struct nvk_device *dev = nvk_cmd_buffer_device(cmd);
     const struct nvk_physical_device *pdev = nvk_device_physical(dev);
 
@@ -58586,7 +59471,7 @@ index beaa59c..ee58548 100644
 
        /* We split the command buffer, first to load the indirect values and then
         * the local size is pushed on the new command buffer.
-@@ -493,19 +1035,31 @@ nvk_CmdDispatchIndirect2KHR(VkCommandBuffer commandBuffer,
+@@ -493,19 +1039,31 @@ nvk_CmdDispatchIndirect2KHR(VkCommandBuffer commandBuffer,
        nv_push_update_count(p, 4);
        nvk_cmd_buffer_push_indirect(cmd, dispatch_addr,
                                     sizeof(VkDispatchIndirectCommand));
@@ -58625,7 +59510,7 @@ index beaa59c..ee58548 100644
 
     /* Now we are update the QMD */
     struct nak_qmd_dispatch_size_layout qmd_layout =
-@@ -522,7 +1076,24 @@ nvk_CmdDispatchIndirect2KHR(VkCommandBuffer commandBuffer,
+@@ -522,7 +1080,24 @@ nvk_CmdDispatchIndirect2KHR(VkCommandBuffer commandBuffer,
            qmd_layout.z_start % 8 == 0 &&
            qmd_layout.z_end % 8 == 0);
 
@@ -58651,7 +59536,7 @@ index beaa59c..ee58548 100644
        /* In case the layout is aligned to 32-bit we can do it in one copy (Turing+) */
        nvk_cmd_compute_indirect_copy(cmd, qmd_addr + qmd_layout.x_start / 8,
                                      dispatch_addr,
-@@ -558,4 +1129,100 @@ nvk_CmdDispatchIndirect2KHR(VkCommandBuffer commandBuffer,
+@@ -558,4 +1133,100 @@ nvk_CmdDispatchIndirect2KHR(VkCommandBuffer commandBuffer,
        P_IMMD(p, NVC6C0, SEND_SIGNALING_PCAS2_B,
               PCAS_ACTION_INVALIDATE_COPY_SCHEDULE);
     }
@@ -58753,7 +59638,7 @@ index beaa59c..ee58548 100644
 +   nvk_cmd_note_compute(cmd);
  }
 diff --git a/src/nouveau/vulkan/nvk_cmd_draw.c b/src/nouveau/vulkan/nvk_cmd_draw.c
-index 3fbd54f..cb2af0b 100644
+index 3fbd54f..102968c 100644
 --- a/src/nouveau/vulkan/nvk_cmd_draw.c
 +++ b/src/nouveau/vulkan/nvk_cmd_draw.c
 @@ -67,6 +67,20 @@ get_sms_hww_warp_esp_report_mask_reg(const struct nv_device_info *devinfo)
@@ -58985,7 +59870,7 @@ index 3fbd54f..cb2af0b 100644
 
     for (uint32_t group = 0; group < 5; group++) {
        for (uint32_t slot = 0; slot < 16; slot++) {
-@@ -738,6 +836,24 @@ nvk_cmd_buffer_dirty_render_pass(struct nvk_cmd_buffer *cmd)
+@@ -738,6 +836,26 @@ nvk_cmd_buffer_dirty_render_pass(struct nvk_cmd_buffer *cmd)
     BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_RS_DEPTH_CLIP_ENABLE);
  }
 
@@ -59005,25 +59890,29 @@ index 3fbd54f..cb2af0b 100644
 +      .offset = (first % TABLE_SIZE_DW) * 4,
 +   });
 +   P_INLINE_ARRAY(p, &root_dw[first], end - first);
++   if (nvk_cmd_in_piece(cmd))
++      nvk_kept_root_sent(cmd, first, end, p->end - (end - first));
 +}
 +
  static void
  nvk_cmd_flush_gfx_root_desc(struct nvk_cmd_buffer *cmd,
                              struct nvk_descriptor_state *desc,
-@@ -750,7 +866,11 @@ nvk_cmd_flush_gfx_root_desc(struct nvk_cmd_buffer *cmd,
+@@ -750,6 +868,14 @@ nvk_cmd_flush_gfx_root_desc(struct nvk_cmd_buffer *cmd,
     const uint32_t end_dw = DIV_ROUND_UP(offset + size, 4);
     const uint32_t *root_dw = (uint32_t *)desc->root;
 
--   if (nvk_use_hw_root_table(&pdev->info, true)) {
 +   if (nvk_use_hw_root_table(&pdev->info, true) &&
 +       !(pdev->debug_flags & NVK_DEBUG_EAGER_ROOT)) {
 +      if (size > 0)
 +         BITSET_SET_RANGE(cmd->state.gfx.root_table.dirty, start_dw, end_dw - 1);
-+   } else if (nvk_use_hw_root_table(&pdev->info, true)) {
++      return;
++   }
++
++   nvk_kept_fix_piece(cmd);
+    if (nvk_use_hw_root_table(&pdev->info, true)) {
        const uint32_t TABLE_SIZE_DW = NVK_HW_ROOT_TABLE_SIZE / sizeof(uint32_t);
        const uint32_t start_table = start_dw / TABLE_SIZE_DW;
-       const uint32_t end_table = DIV_ROUND_UP(end_dw, TABLE_SIZE_DW);
-@@ -784,25 +904,71 @@ nvk_cmd_flush_gfx_root_desc(struct nvk_cmd_buffer *cmd,
+@@ -784,25 +910,105 @@ nvk_cmd_flush_gfx_root_desc(struct nvk_cmd_buffer *cmd,
     }
  }
 
@@ -59038,11 +59927,19 @@ index 3fbd54f..cb2af0b 100644
 +   if (BITSET_IS_EMPTY(table->dirty))
 +      return;
 +
++   const bool in_piece = nvk_cmd_in_piece(cmd);
++   BITSET_DECLARE(same, NVK_ROOT_DWORDS);
++   if (in_piece)
++      BITSET_ZERO(same);
++
 +   uint32_t first = 0, end = 0;
 +   uint32_t dw;
 +   BITSET_FOREACH_SET(dw, table->dirty, NVK_ROOT_DWORDS) {
-+      if (BITSET_TEST(table->known, dw) && table->sent[dw] == root_dw[dw])
++      if (BITSET_TEST(table->known, dw) && table->sent[dw] == root_dw[dw]) {
++         if (in_piece)
++            BITSET_SET(same, dw);
 +         continue;
++      }
 +
 +      bool joins = end > first && dw - end <= MAX_GAP_DW &&
 +                   dw / TABLE_SIZE_DW == first / TABLE_SIZE_DW;
@@ -59051,12 +59948,19 @@ index 3fbd54f..cb2af0b 100644
 +      if (!joins) {
 +         nvk_cmd_push_root_range(cmd, root_dw, first, end);
 +         first = dw;
++      } else if (in_piece && end < dw) {
++         BITSET_CLEAR_RANGE(same, end, dw - 1);
 +      }
 +      end = dw + 1;
 +      table->sent[dw] = root_dw[dw];
 +      BITSET_SET(table->known, dw);
 +   }
 +   nvk_cmd_push_root_range(cmd, root_dw, first, end);
++   if (in_piece) {
++      unsigned start, stop;
++      BITSET_FOREACH_RANGE(start, stop, same, NVK_ROOT_DWORDS)
++         nvk_kept_root_same(cmd, start, stop);
++   }
 +   BITSET_ZERO(table->dirty);
 +}
 +
@@ -59079,6 +59983,25 @@ index 3fbd54f..cb2af0b 100644
 +      .constant = CONSTANT_TRUE,
 +      .instruction = INSTRUCTION_TRUE,
 +   });
++}
++
++void
++nvk_cmd_point_at_heap(struct nvk_cmd_buffer *cmd)
++{
++   const struct nvk_device *dev = nvk_cmd_buffer_device(cmd);
++   struct nvk_descriptor_state *desc = &cmd->state.gfx.descriptors;
++
++   if (dev->images.pool_count == 0)
++      return;
++
++   nvk_descriptor_state_set_root(cmd, desc, heap_window,
++                                 p_atomic_read(&dev->heap_window));
++   nvk_descriptor_state_set_root(cmd, desc, heap_first,
++                                 p_atomic_read(&dev->heap_first));
++   nvk_descriptor_state_set_root(cmd, desc, heap_slots,
++                                 p_atomic_read(&dev->heap_slots));
++   nvk_descriptor_state_set_root(cmd, desc, heap_address,
++                                 p_atomic_read(&dev->heap_address));
 +}
 +
  void
@@ -59106,24 +60029,15 @@ index 3fbd54f..cb2af0b 100644
           P_IMMD(p, NV9097,
                  SET_MME_SHADOW_SCRATCH(NVK_MME_SCRATCH_WINDOW_CLIP_ENABLED),
                  0);
-@@ -812,6 +978,16 @@ nvk_cmd_buffer_begin_graphics(struct nvk_cmd_buffer *cmd,
+@@ -812,6 +1018,7 @@ nvk_cmd_buffer_begin_graphics(struct nvk_cmd_buffer *cmd,
     }
 
     cmd->state.gfx.descriptors.flush_root = nvk_cmd_flush_gfx_root_desc;
-+   if (dev->images.pool_count) {
-+      nvk_descriptor_state_set_root(cmd, &cmd->state.gfx.descriptors, heap_window,
-+                                    p_atomic_read(&dev->heap_window));
-+      nvk_descriptor_state_set_root(cmd, &cmd->state.gfx.descriptors, heap_first,
-+                                    p_atomic_read(&dev->heap_first));
-+      nvk_descriptor_state_set_root(cmd, &cmd->state.gfx.descriptors, heap_slots,
-+                                    p_atomic_read(&dev->heap_slots));
-+      nvk_descriptor_state_set_root(cmd, &cmd->state.gfx.descriptors, heap_address,
-+                                    p_atomic_read(&dev->heap_address));
-+   }
++   nvk_cmd_point_at_heap(cmd);
 
     if (cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
         (pBeginInfo->flags & VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT)) {
-@@ -1152,6 +1328,18 @@ nvk_get_zcull_plane(struct nvk_rendering_state *render) {
+@@ -1152,6 +1359,18 @@ nvk_get_zcull_plane(struct nvk_rendering_state *render) {
     return NULL;
  }
 
@@ -59142,7 +60056,7 @@ index 3fbd54f..cb2af0b 100644
  static uint32_t
  nvk_vk_format_to_zcull_format(VkFormat format) {
     switch (format) {
-@@ -1168,6 +1356,69 @@ nvk_vk_format_to_zcull_format(VkFormat format) {
+@@ -1168,6 +1387,69 @@ nvk_vk_format_to_zcull_format(VkFormat format) {
     }
  }
 
@@ -59212,7 +60126,7 @@ index 3fbd54f..cb2af0b 100644
  VKAPI_ATTR void VKAPI_CALL
  nvk_CmdBeginRendering(VkCommandBuffer commandBuffer,
                        const VkRenderingInfo *pRenderingInfo)
-@@ -1177,6 +1428,8 @@ nvk_CmdBeginRendering(VkCommandBuffer commandBuffer,
+@@ -1177,6 +1459,8 @@ nvk_CmdBeginRendering(VkCommandBuffer commandBuffer,
     const struct nvk_physical_device *pdev = nvk_device_physical(dev);
     struct nvk_rendering_state *render = &cmd->state.gfx.render;
 
@@ -59221,7 +60135,7 @@ index 3fbd54f..cb2af0b 100644
     memset(render, 0, sizeof(*render));
 
     render->flags = pRenderingInfo->flags;
-@@ -1222,7 +1475,10 @@ nvk_CmdBeginRendering(VkCommandBuffer commandBuffer,
+@@ -1222,7 +1506,10 @@ nvk_CmdBeginRendering(VkCommandBuffer commandBuffer,
 
     nvk_cmd_buffer_dirty_render_pass(cmd);
 
@@ -59233,7 +60147,7 @@ index 3fbd54f..cb2af0b 100644
     struct nv_push *p = nvk_cmd_buffer_push(
        cmd, NVK_MAX_RTS * 12 + 46 + zcull_count
     );
-@@ -1495,16 +1751,53 @@ nvk_CmdBeginRendering(VkCommandBuffer commandBuffer,
+@@ -1495,16 +1782,53 @@ nvk_CmdBeginRendering(VkCommandBuffer commandBuffer,
 
     /* TODO: zcull for depth-stencil */
     struct nvk_zcull_plane *zcull_plane = nvk_get_zcull_plane(render);
@@ -59290,7 +60204,7 @@ index 3fbd54f..cb2af0b 100644
        uint64_t addr_begin, addr_end;
 
        if (zcull_plane) {
-@@ -1523,6 +1816,21 @@ nvk_CmdBeginRendering(VkCommandBuffer commandBuffer,
+@@ -1523,6 +1847,21 @@ nvk_CmdBeginRendering(VkCommandBuffer commandBuffer,
           addr_end = 0;
        }
 
@@ -59312,7 +60226,7 @@ index 3fbd54f..cb2af0b 100644
        P_IMMD(p, NV9097, SET_ACTIVE_ZCULL_REGION, 0);
 
        P_MTHD(p, NV9097, SET_ZCULL_REGION_LOCATION);
-@@ -1555,32 +1863,6 @@ nvk_CmdBeginRendering(VkCommandBuffer commandBuffer,
+@@ -1555,32 +1894,6 @@ nvk_CmdBeginRendering(VkCommandBuffer commandBuffer,
           .normalized_aliquots = zcull_info.normalized_aliquots,
        });
 
@@ -59345,7 +60259,7 @@ index 3fbd54f..cb2af0b 100644
        P_IMMD(p, NV9297, SET_ZCULL_SUBREGION_REPORT_TYPE, {
           .enable = true,
           .type = TYPE_DEPTH_TEST,
-@@ -1680,9 +1962,28 @@ nvk_CmdBeginRendering(VkCommandBuffer commandBuffer,
+@@ -1680,9 +1993,28 @@ nvk_CmdBeginRendering(VkCommandBuffer commandBuffer,
     if (render->flags & VK_RENDERING_RESUMING_BIT)
        return;
 
@@ -59376,7 +60290,7 @@ index 3fbd54f..cb2af0b 100644
           case VK_ATTACHMENT_LOAD_OP_CLEAR:
              depth =
                 pRenderingInfo->pDepthAttachment->clearValue.depthStencil.depth;
-@@ -1693,7 +1994,7 @@ nvk_CmdBeginRendering(VkCommandBuffer commandBuffer,
+@@ -1693,7 +2025,7 @@ nvk_CmdBeginRendering(VkCommandBuffer commandBuffer,
 
              P_IMMD(p, NV9097, CLEAR_ZCULL_REGION, {
                 .z_enable = true,
@@ -59385,7 +60299,7 @@ index 3fbd54f..cb2af0b 100644
                 .use_clear_rect = false,
                 .use_rt_array_index = false,
                 .make_conservative = true,
-@@ -1701,9 +2002,31 @@ nvk_CmdBeginRendering(VkCommandBuffer commandBuffer,
+@@ -1701,9 +2033,31 @@ nvk_CmdBeginRendering(VkCommandBuffer commandBuffer,
              break;
 
           case VK_ATTACHMENT_LOAD_OP_LOAD:
@@ -59419,7 +60333,13 @@ index 3fbd54f..cb2af0b 100644
              break;
 
           default:
-@@ -1785,6 +2108,80 @@ nvk_CmdBeginRendering(VkCommandBuffer commandBuffer,
+@@ -1782,9 +2136,86 @@ nvk_CmdBeginRendering(VkCommandBuffer commandBuffer,
+       P_NV9097_SET_RENDER_ENABLE_OVERRIDE(p, MODE_USE_RENDER_ENABLE);
+    }
+
++   if (nvk_cmd_in_piece(cmd))
++      nvk_kept_note_depth(cmd, render);
++
     /* TODO: Attachment clears */
  }
 
@@ -59500,7 +60420,7 @@ index 3fbd54f..cb2af0b 100644
  VKAPI_ATTR void VKAPI_CALL
  nvk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
                          const VkRenderingEndInfoKHR *pRenderingEndInfo)
-@@ -1792,9 +2189,19 @@ nvk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
+@@ -1792,9 +2223,19 @@ nvk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
     VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
     struct nvk_rendering_state *render = &cmd->state.gfx.render;
 
@@ -59522,7 +60442,7 @@ index 3fbd54f..cb2af0b 100644
        struct nv_push *p = nvk_cmd_buffer_push(cmd, 2);
        P_IMMD(p, NV9097, STORE_ZCULL, 0);
     }
-@@ -2283,48 +2690,53 @@ nvk_cmd_flush_gfx_shaders(struct nvk_cmd_buffer *cmd)
+@@ -2283,48 +2724,53 @@ nvk_cmd_flush_gfx_shaders(struct nvk_cmd_buffer *cmd)
     u_foreach_bit(s, cmd->state.gfx.shaders_dirty &
                      NVK_SHADER_STAGE_GRAPHICS_BITS) {
        mesa_shader_stage stage = vk_to_mesa_shader_stage(1 << s);
@@ -59613,7 +60533,7 @@ index 3fbd54f..cb2af0b 100644
     }
 
     u_foreach_bit(type, types_dirty) {
-@@ -2338,6 +2750,7 @@ nvk_cmd_flush_gfx_shaders(struct nvk_cmd_buffer *cmd)
+@@ -2338,6 +2784,7 @@ nvk_cmd_flush_gfx_shaders(struct nvk_cmd_buffer *cmd)
        } else {
           struct nv_push *p = nvk_cmd_buffer_push(cmd, shader->push_dw_count);
           nv_push_raw(p, shader->push_dw, shader->push_dw_count);
@@ -59621,7 +60541,7 @@ index 3fbd54f..cb2af0b 100644
        }
     }
 
-@@ -2354,6 +2767,7 @@ nvk_cmd_flush_gfx_shaders(struct nvk_cmd_buffer *cmd)
+@@ -2354,6 +2801,7 @@ nvk_cmd_flush_gfx_shaders(struct nvk_cmd_buffer *cmd)
        const uint16_t dw_count = last_vtgm->vtgm_push_dw_count - dw_start;
        struct nv_push *p = nvk_cmd_buffer_push(cmd, dw_count);
        nv_push_raw(p, &last_vtgm->push_dw[dw_start], dw_count);
@@ -59629,7 +60549,7 @@ index 3fbd54f..cb2af0b 100644
     }
 
     cmd->state.gfx.shaders_dirty = 0;
-@@ -2957,7 +3371,7 @@ nvk_flush_rs_state(struct nvk_cmd_buffer *cmd)
+@@ -2957,7 +3405,7 @@ nvk_flush_rs_state(struct nvk_cmd_buffer *cmd)
     const struct nvk_rendering_state *render =
        &cmd->state.gfx.render;
 
@@ -59638,7 +60558,7 @@ index 3fbd54f..cb2af0b 100644
 
     if (BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_RS_RASTERIZER_DISCARD_ENABLE))
        P_IMMD(p, NV9097, SET_RASTER_ENABLE, !dyn->rs.rasterizer_discard_enable);
-@@ -2966,6 +3380,8 @@ nvk_flush_rs_state(struct nvk_cmd_buffer *cmd)
+@@ -2966,6 +3414,8 @@ nvk_flush_rs_state(struct nvk_cmd_buffer *cmd)
         BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_RS_DEPTH_CLAMP_ENABLE)) {
        const bool z_clamp = dyn->rs.depth_clamp_enable;
        const bool z_clip = vk_rasterization_state_depth_clip_enable(&dyn->rs);
@@ -59647,7 +60567,7 @@ index 3fbd54f..cb2af0b 100644
        /* z_clamp_zero_one accounts for the interaction between
         * depthClampZeroOne and depthRangeUnrestricted as mentioned in the
         * Vulkan spec. depthClampZeroOne adds an additional clamp and doesn't
-@@ -3008,8 +3424,11 @@ nvk_flush_rs_state(struct nvk_cmd_buffer *cmd)
+@@ -3008,8 +3458,11 @@ nvk_flush_rs_state(struct nvk_cmd_buffer *cmd)
 
           .geometry_guardband = GEOMETRY_GUARDBAND_SCALE_256,
           .line_point_cull_guardband = LINE_POINT_CULL_GUARDBAND_SCALE_256,
@@ -59661,7 +60581,7 @@ index 3fbd54f..cb2af0b 100644
 
           /* We clip depth with the geometry clipper to ensure that it gets
            * clipped before depth bias is applied.  If we leave it up to the
-@@ -3044,10 +3463,16 @@ nvk_flush_rs_state(struct nvk_cmd_buffer *cmd)
+@@ -3044,10 +3497,16 @@ nvk_flush_rs_state(struct nvk_cmd_buffer *cmd)
     }
 
     if (BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_RS_POLYGON_MODE)) {
@@ -59679,7 +60599,7 @@ index 3fbd54f..cb2af0b 100644
     }
 
     if (BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_RS_CULL_MODE)) {
-@@ -3793,11 +4218,12 @@ nvk_flush_ms_state(struct nvk_cmd_buffer *cmd)
+@@ -3793,11 +4252,12 @@ nvk_flush_ms_state(struct nvk_cmd_buffer *cmd)
 
     if (BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_MS_SAMPLE_MASK)) {
        struct nv_push *p = nvk_cmd_buffer_push(cmd, 5);
@@ -59696,7 +60616,7 @@ index 3fbd54f..cb2af0b 100644
     }
  }
 
-@@ -4294,6 +4720,11 @@ nvk_mme_bind_cbuf_desc(struct mme_builder *b)
+@@ -4294,6 +4754,11 @@ nvk_mme_bind_cbuf_desc(struct mme_builder *b)
  void
  nvk_cmd_flush_gfx_cbufs(struct nvk_cmd_buffer *cmd)
  {
@@ -59708,7 +60628,7 @@ index 3fbd54f..cb2af0b 100644
     struct nvk_device *dev = nvk_cmd_buffer_device(cmd);
     const struct nvk_physical_device *pdev = nvk_device_physical(dev);
     const uint32_t min_cbuf_alignment = nvk_min_cbuf_alignment(&pdev->info);
-@@ -4317,27 +4748,19 @@ nvk_cmd_flush_gfx_cbufs(struct nvk_cmd_buffer *cmd)
+@@ -4317,27 +4782,19 @@ nvk_cmd_flush_gfx_cbufs(struct nvk_cmd_buffer *cmd)
     }
 
     bool bound_any_cbuf = false;
@@ -59738,7 +60658,7 @@ index 3fbd54f..cb2af0b 100644
           bound_any_cbuf = true;
 
           struct nvk_buffer_address ba;
-@@ -4363,6 +4786,7 @@ nvk_cmd_flush_gfx_cbufs(struct nvk_cmd_buffer *cmd)
+@@ -4363,6 +4820,7 @@ nvk_cmd_flush_gfx_cbufs(struct nvk_cmd_buffer *cmd)
              uint64_t desc_addr =
                 nvk_cmd_buffer_get_cbuf_descriptor_addr(cmd, desc, cbuf);
 
@@ -59746,7 +60666,7 @@ index 3fbd54f..cb2af0b 100644
              if (nvk_cmd_buffer_3d_cls(cmd) >= TURING_A) {
                 struct nv_push *p = nvk_cmd_buffer_push(cmd, 4);
 
-@@ -4397,9 +4821,45 @@ nvk_cmd_flush_gfx_cbufs(struct nvk_cmd_buffer *cmd)
+@@ -4397,9 +4855,45 @@ nvk_cmd_flush_gfx_cbufs(struct nvk_cmd_buffer *cmd)
     }
  }
 
@@ -59793,7 +60713,7 @@ index 3fbd54f..cb2af0b 100644
     nvk_cmd_buffer_flush_push_descriptors(cmd, &cmd->state.gfx.descriptors);
     nvk_cmd_flush_gfx_dynamic_state(cmd);
     nvk_cmd_flush_gfx_shaders(cmd);
-@@ -4407,6 +4867,9 @@ nvk_cmd_flush_gfx_state(struct nvk_cmd_buffer *cmd)
+@@ -4407,6 +4901,9 @@ nvk_cmd_flush_gfx_state(struct nvk_cmd_buffer *cmd)
 
     if (NAK_CAN_PRINTF)
        nvk_cmd_buffer_flush_printf_buffer(cmd, &cmd->state.gfx.descriptors);
@@ -59803,7 +60723,7 @@ index 3fbd54f..cb2af0b 100644
  }
 
  void
-@@ -4904,7 +5367,8 @@ nvk_CmdDraw(VkCommandBuffer commandBuffer,
+@@ -4904,7 +5401,8 @@ nvk_CmdDraw(VkCommandBuffer commandBuffer,
     if (unlikely(!vertexCount || !instanceCount))
        return;
 
@@ -59813,7 +60733,7 @@ index 3fbd54f..cb2af0b 100644
 
     struct nv_push *p = nvk_cmd_buffer_push(cmd, 6);
     P_1INC(p, NV9097, CALL_MME_MACRO(NVK_MME_DRAW));
-@@ -4928,7 +5392,8 @@ nvk_CmdDrawMultiEXT(VkCommandBuffer commandBuffer,
+@@ -4928,7 +5426,8 @@ nvk_CmdDrawMultiEXT(VkCommandBuffer commandBuffer,
     if (unlikely(!drawCount || !pVertexInfo->vertexCount || !instanceCount))
        return;
 
@@ -59823,7 +60743,7 @@ index 3fbd54f..cb2af0b 100644
 
     for (uint32_t draw_index = 0; draw_index < drawCount; draw_index++) {
        struct nv_push *p = nvk_cmd_buffer_push(cmd, 6);
-@@ -5082,7 +5547,8 @@ nvk_CmdDrawIndexed(VkCommandBuffer commandBuffer,
+@@ -5082,7 +5581,8 @@ nvk_CmdDrawIndexed(VkCommandBuffer commandBuffer,
     if (unlikely(!indexCount || !instanceCount))
        return;
 
@@ -59833,7 +60753,7 @@ index 3fbd54f..cb2af0b 100644
 
     struct nv_push *p = nvk_cmd_buffer_push(cmd, 7);
     P_1INC(p, NV9097, CALL_MME_MACRO(NVK_MME_DRAW_INDEXED));
-@@ -5108,7 +5574,8 @@ nvk_CmdDrawMultiIndexedEXT(VkCommandBuffer commandBuffer,
+@@ -5108,7 +5608,8 @@ nvk_CmdDrawMultiIndexedEXT(VkCommandBuffer commandBuffer,
     if (unlikely(!drawCount || !pIndexInfo->indexCount || !instanceCount))
        return;
 
@@ -59843,7 +60763,7 @@ index 3fbd54f..cb2af0b 100644
 
     for (uint32_t draw_index = 0; draw_index < drawCount; draw_index++) {
        const uint32_t vertex_offset =
-@@ -5173,6 +5640,8 @@ nvk_CmdDrawIndirect2KHR(VkCommandBuffer commandBuffer,
+@@ -5173,6 +5674,8 @@ nvk_CmdDrawIndirect2KHR(VkCommandBuffer commandBuffer,
     VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
     uint64_t stride = pInfo->addressRange.stride;
 
@@ -59852,7 +60772,7 @@ index 3fbd54f..cb2af0b 100644
     if (unlikely(!pInfo->drawCount))
        return;
 
-@@ -5194,7 +5663,8 @@ nvk_CmdDrawIndirect2KHR(VkCommandBuffer commandBuffer,
+@@ -5194,7 +5697,8 @@ nvk_CmdDrawIndirect2KHR(VkCommandBuffer commandBuffer,
        stride = sizeof(VkDrawIndirectCommand);
     }
 
@@ -59862,7 +60782,7 @@ index 3fbd54f..cb2af0b 100644
 
     if (nvk_cmd_buffer_3d_cls(cmd) >= TURING_A) {
        struct nv_push *p = nvk_cmd_buffer_push(cmd, 6);
-@@ -5284,6 +5754,8 @@ nvk_CmdDrawIndexedIndirect2KHR(VkCommandBuffer commandBuffer,
+@@ -5284,6 +5788,8 @@ nvk_CmdDrawIndexedIndirect2KHR(VkCommandBuffer commandBuffer,
     VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
     uint64_t stride = pInfo->addressRange.stride;
 
@@ -59871,7 +60791,7 @@ index 3fbd54f..cb2af0b 100644
     /* From the Vulkan 1.3.238 spec:
      *
      *    VUID-vkCmdDrawIndexedIndirect-drawCount-00528
-@@ -5302,7 +5774,8 @@ nvk_CmdDrawIndexedIndirect2KHR(VkCommandBuffer commandBuffer,
+@@ -5302,7 +5808,8 @@ nvk_CmdDrawIndexedIndirect2KHR(VkCommandBuffer commandBuffer,
        stride = sizeof(VkDrawIndexedIndirectCommand);
     }
 
@@ -59881,7 +60801,7 @@ index 3fbd54f..cb2af0b 100644
 
     if (nvk_cmd_buffer_3d_cls(cmd) >= TURING_A) {
        struct nv_push *p = nvk_cmd_buffer_push(cmd, 6);
-@@ -5383,10 +5856,13 @@ nvk_CmdDrawIndirectCount2KHR(VkCommandBuffer commandBuffer,
+@@ -5383,10 +5890,13 @@ nvk_CmdDrawIndirectCount2KHR(VkCommandBuffer commandBuffer,
  {
     VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
 
@@ -59896,7 +60816,7 @@ index 3fbd54f..cb2af0b 100644
 
     struct nv_push *p = nvk_cmd_buffer_push(cmd, 8);
     P_1INC(p, NV9097, CALL_MME_MACRO(NVK_MME_DRAW_INDIRECT_COUNT));
-@@ -5438,10 +5914,13 @@ nvk_CmdDrawIndexedIndirectCount2KHR(VkCommandBuffer commandBuffer,
+@@ -5438,10 +5948,13 @@ nvk_CmdDrawIndexedIndirectCount2KHR(VkCommandBuffer commandBuffer,
  {
     VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
 
@@ -59911,7 +60831,7 @@ index 3fbd54f..cb2af0b 100644
 
     struct nv_push *p = nvk_cmd_buffer_push(cmd, 8);
     P_1INC(p, NV9097, CALL_MME_MACRO(NVK_MME_DRAW_INDEXED_INDIRECT_COUNT));
-@@ -5550,10 +6029,13 @@ nvk_CmdDrawIndirectByteCount2EXT(VkCommandBuffer commandBuffer,
+@@ -5550,10 +6063,13 @@ nvk_CmdDrawIndirectByteCount2EXT(VkCommandBuffer commandBuffer,
  {
     VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
 
@@ -59926,7 +60846,7 @@ index 3fbd54f..cb2af0b 100644
 
     uint64_t counter_addr = pCounterInfo->addressRange.address;
     if (nvk_cmd_buffer_3d_cls(cmd) >= TURING_A) {
-@@ -5635,15 +6117,13 @@ nvk_mme_build_set_draw_control_mesh(struct mme_builder *b,
+@@ -5635,15 +6151,13 @@ nvk_mme_build_set_draw_control_mesh(struct mme_builder *b,
 
  static void
  nvk_mme_build_draw_mesh(struct mme_builder *b,
@@ -59945,7 +60865,7 @@ index 3fbd54f..cb2af0b 100644
     struct mme_draw_mesh_params params = {
        .group_count_x = group_count_x,
        .group_count_y = group_count_y,
-@@ -5659,9 +6139,6 @@ nvk_mme_build_draw_mesh(struct mme_builder *b,
+@@ -5659,9 +6173,6 @@ nvk_mme_build_draw_mesh(struct mme_builder *b,
     struct mme_value tmp = mme_mul(b, group_count_x, group_count_y);
     struct mme_value task_count = mme_mul(b, tmp, group_count_z);
     mme_free_reg(b, tmp);
@@ -59955,7 +60875,7 @@ index 3fbd54f..cb2af0b 100644
 
     struct mme_value view_mask = nvk_mme_load_scratch(b, VIEW_MASK);
     mme_if(b, ieq, view_mask, mme_zero()) {
-@@ -5693,50 +6170,173 @@ nvk_mme_build_draw_mesh(struct mme_builder *b,
+@@ -5693,24 +6204,134 @@ nvk_mme_build_draw_mesh(struct mme_builder *b,
     mme_free_reg(b, task_count);
  }
 
@@ -60013,19 +60933,11 @@ index 3fbd54f..cb2af0b 100644
 +         mme_sub_to(b, words, words, pad_dw);
 +         mme_tu104_read_fifoed(b, draw_addr, words);
 +         mme_free_reg(b, words);
-
--   struct nv_push *p = nvk_cmd_buffer_push(cmd, 4);
--   P_1INC(p, NV9097, CALL_MME_MACRO(NVK_MME_DRAW_MESH));
--   P_INLINE_DATA(p, x);
--   P_INLINE_DATA(p, y);
--   P_INLINE_DATA(p, z);
--}
++
 +         mme_add64_to(b, draw_addr, draw_addr, stride);
 +         mme_mov_to(b, left, batch);
 +      }
-
--void
--nvk_mme_draw_mesh_indirect(struct mme_builder *b)
++
 +      nvk_mme_build_load_draw_mesh(b, draw);
 +
 +      mme_add_to(b, draw, draw, mme_imm(1));
@@ -60048,19 +60960,13 @@ index 3fbd54f..cb2af0b 100644
 +
 +void
 +nvk_mme_draw_mesh(struct mme_builder *b)
- {
-    if (b->devinfo->cls_eng3d < TURING_A)
-       return;
-
--   struct mme_value64 draw_addr = mme_load_addr64(b);
--   struct mme_value draw_count = mme_load(b);
--   struct mme_value64 stride = mme_load_addr64(b);
++{
++   if (b->devinfo->cls_eng3d < TURING_A)
++      return;
++
 +   nvk_mme_build_load_draw_mesh(b, mme_zero());
 +}
-
--   struct mme_value draw = mme_mov(b, mme_zero());
--   mme_while(b, ult, draw, draw_count) {
--      mme_tu104_read_fifoed(b, draw_addr, mme_imm(3));
++
 +static bool
 +nvk_cmd_mesh_reads_draw_params(const struct nvk_cmd_buffer *cmd)
 +{
@@ -60069,18 +60975,15 @@ index 3fbd54f..cb2af0b 100644
 +      MESA_SHADER_MESH,
 +      MESA_SHADER_FRAGMENT,
 +   };
-
--      nvk_mme_build_draw_mesh(b, draw);
++
 +   if (cmd->state.gfx.render.view_mask)
 +      return true;
-
--      mme_add_to(b, draw, draw, mme_imm(1));
--      mme_add64_to(b, draw_addr, draw_addr, stride);
++
 +   for (uint32_t i = 0; i < ARRAY_SIZE(stages); i++) {
 +      const struct nvk_shader *shader = cmd->state.gfx.shaders[stages[i]];
 +      if (shader != NULL && shader->cbuf_map.reads_draw_params)
 +         return true;
-    }
++   }
 +
 +   return false;
 +}
@@ -60100,7 +61003,7 @@ index 3fbd54f..cb2af0b 100644
 +      .ignore_global_base_instance_index = true,
 +   });
 +}
-+
+
 +static void
 +nvk_cmd_push_mesh_groups(struct nvk_cmd_buffer *cmd, uint32_t groups)
 +{
@@ -60114,13 +61017,13 @@ index 3fbd54f..cb2af0b 100644
 +nvk_cmd_call_draw_mesh(struct nvk_cmd_buffer *cmd,
 +                       uint32_t x, uint32_t y, uint32_t z)
 +{
-+   struct nv_push *p = nvk_cmd_buffer_push(cmd, 4);
-+   P_1INC(p, NV9097, CALL_MME_MACRO(NVK_MME_DRAW_MESH));
-+   P_INLINE_DATA(p, x);
-+   P_INLINE_DATA(p, y);
-+   P_INLINE_DATA(p, z);
-+}
-+
+    struct nv_push *p = nvk_cmd_buffer_push(cmd, 4);
+    P_1INC(p, NV9097, CALL_MME_MACRO(NVK_MME_DRAW_MESH));
+    P_INLINE_DATA(p, x);
+@@ -5718,6 +6339,27 @@ nvk_CmdDrawMeshTasksEXT(VkCommandBuffer commandBuffer, uint32_t x, uint32_t y, u
+    P_INLINE_DATA(p, z);
+ }
+
 +VKAPI_ATTR void VKAPI_CALL
 +nvk_CmdDrawMeshTasksEXT(VkCommandBuffer commandBuffer, uint32_t x, uint32_t y, uint32_t z)
 +{
@@ -60142,21 +61045,27 @@ index 3fbd54f..cb2af0b 100644
 +   }
 +}
 +
-+void
-+nvk_mme_draw_mesh_indirect(struct mme_builder *b)
-+{
-+   if (b->devinfo->cls_eng3d < TURING_A)
-+      return;
-+
-+   struct mme_value64 draw_addr = mme_load_addr64(b);
-+   struct mme_value draw_count = mme_load(b);
-+   struct mme_value64 stride = mme_load_addr64(b);
-+
+ void
+ nvk_mme_draw_mesh_indirect(struct mme_builder *b)
+ {
+@@ -5728,15 +6370,7 @@ nvk_mme_draw_mesh_indirect(struct mme_builder *b)
+    struct mme_value draw_count = mme_load(b);
+    struct mme_value64 stride = mme_load_addr64(b);
+
+-   struct mme_value draw = mme_mov(b, mme_zero());
+-   mme_while(b, ult, draw, draw_count) {
+-      mme_tu104_read_fifoed(b, draw_addr, mme_imm(3));
+-
+-      nvk_mme_build_draw_mesh(b, draw);
+-
+-      mme_add_to(b, draw, draw, mme_imm(1));
+-      mme_add64_to(b, draw_addr, draw_addr, stride);
+-   }
 +   nvk_mme_build_draw_mesh_records(b, draw_addr, draw_count, stride);
  }
 
  VKAPI_ATTR void VKAPI_CALL
-@@ -5746,8 +6346,13 @@ nvk_CmdDrawMeshTasksIndirect2EXT(VkCommandBuffer commandBuffer,
+@@ -5746,8 +6380,13 @@ nvk_CmdDrawMeshTasksIndirect2EXT(VkCommandBuffer commandBuffer,
     VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
     uint64_t stride = pInfo->addressRange.stride;
 
@@ -60170,7 +61079,7 @@ index 3fbd54f..cb2af0b 100644
     /* From the Vulkan 1.3.272 spec:
      *
      *    VUID-vkCmdDrawMeshTasksIndirectEXT-drawCount-07088
-@@ -5766,7 +6371,8 @@ nvk_CmdDrawMeshTasksIndirect2EXT(VkCommandBuffer commandBuffer,
+@@ -5766,7 +6405,8 @@ nvk_CmdDrawMeshTasksIndirect2EXT(VkCommandBuffer commandBuffer,
        stride = sizeof(VkDrawMeshTasksIndirectCommandEXT);
     }
 
@@ -60180,7 +61089,7 @@ index 3fbd54f..cb2af0b 100644
 
     struct nv_push *p = nvk_cmd_buffer_push(cmd, 6);
     P_1INC(p, NV9097, CALL_MME_MACRO(NVK_MME_DRAW_MESH_INDIRECT));
-@@ -5798,15 +6404,7 @@ nvk_mme_draw_mesh_indirect_count(struct mme_builder *b)
+@@ -5798,15 +6438,7 @@ nvk_mme_draw_mesh_indirect_count(struct mme_builder *b)
     }
     mme_free_reg(b, draw_count_buf);
 
@@ -60197,7 +61106,7 @@ index 3fbd54f..cb2af0b 100644
  }
 
  VKAPI_ATTR void VKAPI_CALL
-@@ -5815,9 +6413,12 @@ nvk_CmdDrawMeshTasksIndirectCount2EXT(VkCommandBuffer commandBuffer,
+@@ -5815,9 +6447,12 @@ nvk_CmdDrawMeshTasksIndirectCount2EXT(VkCommandBuffer commandBuffer,
  {
     VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
 
@@ -60211,7 +61120,7 @@ index 3fbd54f..cb2af0b 100644
 
     struct nv_push *p = nvk_cmd_buffer_push(cmd, 8);
     P_1INC(p, NV9097, CALL_MME_MACRO(NVK_MME_DRAW_MESH_INDIRECT_COUNT));
-@@ -5832,6 +6433,556 @@ nvk_CmdDrawMeshTasksIndirectCount2EXT(VkCommandBuffer commandBuffer,
+@@ -5832,6 +6467,565 @@ nvk_CmdDrawMeshTasksIndirectCount2EXT(VkCommandBuffer commandBuffer,
     P_INLINE_DATA(p, pInfo->addressRange.stride);
  }
 
@@ -60556,12 +61465,17 @@ index 3fbd54f..cb2af0b 100644
 +            assert(draw->offset % 4 == 0 && draw->size % 4 == 0);
 +            memcpy(&root->push[draw->offset], words, draw->size);
 +            words += draw->size / 4;
++            if (nvk_cmd_in_piece(cmd))
++               nvk_kept_root_set(cmd, NVK_KEPT_GRAPHICS, draw->offset, draw->size);
 +         }
 +         if (draw->address & NVK_MESH_GROUPS_KNOWN) {
 +            const uint32_t groups = (uint32_t)draw->address;
 +            P_INLINE_DATA(p, groups > UINT16_MAX ? 0 : groups);
 +         }
 +         P_INLINE_ARRAY(p, &push[first], size);
++         if (nvk_cmd_in_piece(cmd))
++            nvk_kept_root_sent(cmd, push_at / 4 + first, push_at / 4 + end,
++                               p->end - size);
 +      }
 +      slot_base += rows - util_bitcount(mask);
 +   }
@@ -60604,6 +61518,8 @@ index 3fbd54f..cb2af0b 100644
 +         assert(draw->offset + draw->size <= sizeof(root->push));
 +         memcpy(&root->push[draw->offset], words, draw->size);
 +         words += draw->size / 4;
++         if (nvk_cmd_in_piece(cmd))
++            nvk_kept_root_set(cmd, NVK_KEPT_GRAPHICS, draw->offset, draw->size);
 +         if (desc->flush_root != NULL)
 +            desc->flush_root(cmd, desc,
 +                             nvk_root_descriptor_offset(push) + draw->offset,
@@ -60725,6 +61641,8 @@ index 3fbd54f..cb2af0b 100644
 +         return;
 +
 +      memcpy(&root->push[endsOffset], ends, ends_size);
++      if (nvk_cmd_in_piece(cmd))
++         nvk_kept_root_held(cmd, endsOffset, ends, NVK_MESH_TABLE_ROWS);
 +      if (desc->flush_root != NULL)
 +         desc->flush_root(cmd, desc, ends_at, ends_size);
 +   } else {
@@ -60768,7 +61686,7 @@ index 3fbd54f..cb2af0b 100644
  VKAPI_ATTR void VKAPI_CALL
  nvk_CmdBindTransformFeedbackBuffers2EXT(VkCommandBuffer commandBuffer,
                                          uint32_t firstBinding,
-@@ -5891,6 +7042,8 @@ nvk_CmdBeginTransformFeedback2EXT(VkCommandBuffer commandBuffer,
+@@ -5891,6 +7085,8 @@ nvk_CmdBeginTransformFeedback2EXT(VkCommandBuffer commandBuffer,
     VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
     const uint32_t max_buffers = 4;
 
@@ -60777,7 +61695,7 @@ index 3fbd54f..cb2af0b 100644
     struct nv_push *p = nvk_cmd_buffer_push(cmd, 2 + 2 * max_buffers);
 
     P_IMMD(p, NV9097, SET_STREAM_OUTPUT, ENABLE_TRUE);
-@@ -5993,6 +7146,7 @@ nvk_cmd_begin_cond_render_copy_engine(struct nvk_cmd_buffer *cmd,
+@@ -5993,6 +7189,7 @@ nvk_cmd_begin_cond_render_copy_engine(struct nvk_cmd_buffer *cmd,
     /* Frustratingly, the u64s are not packed together */
     const uint64_t operand_a_addr = tmp_addr + 0;
 
@@ -60785,7 +61703,7 @@ index 3fbd54f..cb2af0b 100644
     struct nv_push *p = nvk_cmd_buffer_push(cmd, 15);
 
     /* Copy value into operand A */
-@@ -6093,6 +7247,12 @@ nvk_CmdBeginConditionalRendering2EXT(VkCommandBuffer commandBuffer,
+@@ -6093,6 +7290,12 @@ nvk_CmdBeginConditionalRendering2EXT(VkCommandBuffer commandBuffer,
     struct nvk_device *dev = nvk_cmd_buffer_device(cmd);
     const struct nvk_physical_device *pdev = nvk_device_physical(dev);
 
@@ -60798,7 +61716,7 @@ index 3fbd54f..cb2af0b 100644
     if (pdev->info.cls_eng3d >= TURING_A) {
        nvk_cmd_begin_cond_render_mme(cmd, pConditionalRenderingBegin);
     } else {
-@@ -6105,6 +7265,7 @@ nvk_CmdEndConditionalRenderingEXT(VkCommandBuffer commandBuffer)
+@@ -6105,6 +7308,7 @@ nvk_CmdEndConditionalRenderingEXT(VkCommandBuffer commandBuffer)
  {
     VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
 
@@ -64230,10 +65148,10 @@ index 782a788..e1b0462 100644
 
 diff --git a/src/nouveau/vulkan/nvk_um.c b/src/nouveau/vulkan/nvk_um.c
 new file mode 100644
-index 0000000..d5f697d
+index 0000000..0411154
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvk_um.c
-@@ -0,0 +1,2267 @@
+@@ -0,0 +1,2273 @@
 +#include "nvk_pengvin.h"
 +#include "nvk_buffer.h"
 +#include "nvk_shader.h"
@@ -66448,6 +67366,12 @@ index 0000000..d5f697d
 +      return dev && dev->passes ? (PFN_vkVoidFunction)nvk_keep_commands : NULL;
 +   if (name && !strcmp(name, "vkPlayAgainPENGVIN"))
 +      return dev && dev->passes ? (PFN_vkVoidFunction)nvk_play_again : NULL;
++   if (name && !strcmp(name, "vkCmdBeginPiecePENGVIN"))
++      return dev && dev->passes ? (PFN_vkVoidFunction)nvk_cmd_begin_piece : NULL;
++   if (name && !strcmp(name, "vkCmdEndPiecePENGVIN"))
++      return dev && dev->passes ? (PFN_vkVoidFunction)nvk_cmd_end_piece : NULL;
++   if (name && !strcmp(name, "vkChangePiecePENGVIN"))
++      return dev && dev->passes ? (PFN_vkVoidFunction)nvk_change_piece : NULL;
 +   if (name && !strcmp(name, "vkAwaitPassesPENGVIN"))
 +      return dev && dev->passes ? (PFN_vkVoidFunction)nvk_await_passes : NULL;
 +   if (name && !strcmp(name, "vkGetNvkBindWaitsPENGVIN"))
@@ -66737,7 +67661,7 @@ diff --git a/src/nouveau/vulkan/nvk_buffer.c b/src/nouveau/vulkan/nvk_buffer.c
        result = nvkmd_va_bind_mem(buffer->va, &buffer->vk.base,
                                   0 /* va_offset */,
 diff --git a/src/nouveau/vulkan/nvk_cmd_meta.c b/src/nouveau/vulkan/nvk_cmd_meta.c
-index 42d444c..4b1f726 100644
+index 42d444c..aeaaa79 100644
 --- a/src/nouveau/vulkan/nvk_cmd_meta.c
 +++ b/src/nouveau/vulkan/nvk_cmd_meta.c
 @@ -6,8 +6,15 @@
@@ -66777,7 +67701,15 @@ index 42d444c..4b1f726 100644
  };
 
  union nvk_meta_save_generic {
-@@ -117,12 +127,18 @@ nvk_meta_begin_gfx(struct nvk_cmd_buffer *cmd,
+@@ -94,6 +104,7 @@ nvk_meta_begin_gfx(struct nvk_cmd_buffer *cmd,
+ {
+    const struct nvk_descriptor_state *desc = &cmd->state.gfx.descriptors;
+
++   nvk_kept_fix_piece(cmd);
+    struct nv_push *p = nvk_cmd_buffer_push(cmd, 10);
+    P_IMMD(p, NV9097, SET_MME_SHADOW_RAM_CONTROL, MODE_METHOD_PASSTHROUGH);
+    P_IMMD(p, NV9097, SET_RENDER_ENABLE_OVERRIDE, MODE_ALWAYS_RENDER);
+@@ -117,12 +128,18 @@ nvk_meta_begin_gfx(struct nvk_cmd_buffer *cmd,
     P_IMMD(p, NV9097, SET_ZPASS_PIXEL_COUNT, ENABLE_FALSE);
     P_IMMD(p, NV9097, SET_MME_SHADOW_RAM_CONTROL, MODE_METHOD_TRACK_WITH_FILTER);
 
@@ -66796,7 +67728,7 @@ index 42d444c..4b1f726 100644
 
     save->vb0 = cmd->state.gfx.vb0;
 
-@@ -185,6 +201,7 @@ nvk_meta_end_gfx(struct nvk_cmd_buffer *cmd,
+@@ -185,6 +202,7 @@ nvk_meta_end_gfx(struct nvk_cmd_buffer *cmd,
     /* Restore the dynamic state */
     assert(save->dynamic.vi == &cmd->state.gfx._dynamic_vi);
     assert(save->dynamic.ms.sample_locations == &cmd->state.gfx._dynamic_sl);
@@ -66804,7 +67736,7 @@ index 42d444c..4b1f726 100644
     cmd->vk.dynamic_graphics_state = save->dynamic;
     cmd->state.gfx._dynamic_vi = save->_dynamic_vi;
     cmd->state.gfx._dynamic_sl = save->_dynamic_sl;
-@@ -198,6 +215,7 @@ nvk_meta_end_gfx(struct nvk_cmd_buffer *cmd,
+@@ -198,6 +216,7 @@ nvk_meta_end_gfx(struct nvk_cmd_buffer *cmd,
 
        nvk_cmd_bind_graphics_shader(cmd, stage, save->shaders[stage]);
     }
@@ -66812,17 +67744,18 @@ index 42d444c..4b1f726 100644
 
     nvk_cmd_bind_vertex_buffer(cmd, 0, save->vb0);
 
-@@ -219,7 +237,9 @@ nvk_meta_begin_compute(struct nvk_cmd_buffer *cmd,
+@@ -219,7 +238,10 @@ nvk_meta_begin_compute(struct nvk_cmd_buffer *cmd,
  {
     assert(cmd->state.cs.descriptors.flush_root == NULL);
     save->state = cmd->state.cs;
 +   save->pipeline_stages = cmd->vk.pipeline_shader_stages;
     nvk_cmd_invalidate_compute_state(cmd);
 +   cmd->kept.internal = true;
++   nvk_kept_fix_piece(cmd);
 
     struct nv_push *p = nvk_cmd_buffer_push(cmd, 1);
     P_IMMD_WORD(p, NV90C0, SET_RENDER_ENABLE_OVERRIDE, MODE_ALWAYS_RENDER);
-@@ -229,11 +249,308 @@ static void
+@@ -229,11 +251,308 @@ static void
  nvk_meta_end_compute(struct nvk_cmd_buffer *cmd,
                       struct nvk_meta_save_compute *save)
  {
@@ -67131,7 +68064,7 @@ index 42d444c..4b1f726 100644
  }
 
  static void
-@@ -267,6 +584,7 @@ nvk_CmdBlitImage2(VkCommandBuffer commandBuffer,
+@@ -267,6 +586,7 @@ nvk_CmdBlitImage2(VkCommandBuffer commandBuffer,
                    const VkBlitImageInfo2 *pBlitImageInfo)
  {
     VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
@@ -67139,7 +68072,7 @@ index 42d444c..4b1f726 100644
     struct nvk_device *dev = nvk_cmd_buffer_device(cmd);
 
     struct nvk_meta_save_gfx save;
-@@ -282,6 +600,7 @@ nvk_CmdResolveImage2(VkCommandBuffer commandBuffer,
+@@ -282,6 +602,7 @@ nvk_CmdResolveImage2(VkCommandBuffer commandBuffer,
                       const VkResolveImageInfo2 *pResolveImageInfo)
  {
     VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
@@ -67147,7 +68080,7 @@ index 42d444c..4b1f726 100644
     struct nvk_device *dev = nvk_cmd_buffer_device(cmd);
 
     struct nvk_meta_save_gfx save;
-@@ -309,8 +628,6 @@ nvk_meta_resolve_rendering(struct nvk_cmd_buffer *cmd,
+@@ -309,8 +630,6 @@ nvk_meta_resolve_rendering(struct nvk_cmd_buffer *cmd,
  static bool
  nvk_meta_image_copy_gfx_supported(struct nvk_image *img)
  {
@@ -67156,7 +68089,7 @@ index 42d444c..4b1f726 100644
     if (vk_format_is_compressed(img->vk.format))
        return false;
     if (vk_format_get_ycbcr_info(img->vk.format))
-@@ -333,11 +650,13 @@ nvk_meta_image_copy_gfx_supported(struct nvk_image *img)
+@@ -333,11 +652,13 @@ nvk_meta_image_copy_gfx_supported(struct nvk_image *img)
  }
 
  static bool
@@ -67172,7 +68105,7 @@ index 42d444c..4b1f726 100644
        return false;
     if (vk_format_get_ycbcr_info(img->vk.format))
        return false;
-@@ -430,8 +749,10 @@ nvk_CmdCopyImageToMemoryKHR(VkCommandBuffer commandBuffer,
+@@ -430,8 +751,10 @@ nvk_CmdCopyImageToMemoryKHR(VkCommandBuffer commandBuffer,
 
     VkQueueFlags queue_flags = nvk_cmd_buffer_queue_flags(cmd);
     if ((queue_flags & VK_QUEUE_COMPUTE_BIT) &&
@@ -67184,7 +68117,7 @@ index 42d444c..4b1f726 100644
     } else {
        nvk_cmd_copy_image_to_memory_ce(cmd, pCopyMemoryInfo);
     }
-@@ -460,17 +781,21 @@ nvk_CmdCopyMemoryToImageKHR(VkCommandBuffer commandBuffer,
+@@ -460,17 +783,21 @@ nvk_CmdCopyMemoryToImageKHR(VkCommandBuffer commandBuffer,
                              const VkCopyDeviceMemoryImageInfoKHR *pCopyMemoryInfo)
  {
     VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
@@ -67207,7 +68140,7 @@ index 42d444c..4b1f726 100644
     } else {
        nvk_cmd_copy_memory_to_image_ce(cmd, pCopyMemoryInfo);
     }
-@@ -509,27 +834,116 @@ nvk_cmd_copy_image_meta(struct nvk_cmd_buffer *cmd,
+@@ -509,27 +836,116 @@ nvk_cmd_copy_image_meta(struct nvk_cmd_buffer *cmd,
     nvk_meta_end_generic(cmd, &save, engine);
  }
 
@@ -67327,7 +68260,7 @@ index 42d444c..4b1f726 100644
     } else {
        nvk_cmd_copy_image_ce(cmd, pCopyImageInfo);
     }
-@@ -590,3 +1004,61 @@ nvk_CmdFillMemoryKHR(VkCommandBuffer commandBuffer,
+@@ -590,3 +1006,61 @@ nvk_CmdFillMemoryKHR(VkCommandBuffer commandBuffer,
        nvk_cmd_fill_memory_ce(cmd, pDstRange->address, pDstRange->size, data);
     }
  }
@@ -68827,10 +69760,11 @@ diff --git a/src/nouveau/vulkan/nvk_cmd_indirect.c b/src/nouveau/vulkan/nvk_cmd_
     nvk_cmd_flush_process_state(state_cmd, info);
     nvk_cmd_process_cmds(cmd, info, &state_cmd->state);
  }
-@@ -1131,22 +1113,54 @@ nvk_CmdExecuteGeneratedCommandsEXT(VkCommandBuffer commandBuffer,
+@@ -1131,22 +1113,55 @@ nvk_CmdExecuteGeneratedCommandsEXT(VkCommandBuffer commandBuffer,
     struct nvk_device *dev = nvk_cmd_buffer_device(cmd);
     const struct nvk_physical_device *pdev = nvk_device_physical(dev);
  
++   nvk_kept_fix_piece(cmd);
 +   if (layout->set_stages) {
 +      VK_FROM_HANDLE(nvk_indirect_execution_set, ies, info->indirectExecutionSet);
 +      VkResult result = nvk_device_ensure_slm_per_warp(dev,
@@ -68894,7 +69828,7 @@ diff --git a/src/nouveau/vulkan/nvk_cmd_indirect.c b/src/nouveau/vulkan/nvk_cmd_
     }
  
     if (layout->stages & VK_SHADER_STAGE_COMPUTE_BIT) {
-@@ -1155,6 +1169,9 @@ nvk_CmdExecuteGeneratedCommandsEXT(VkCommandBuffer commandBuffer,
+@@ -1155,6 +1170,9 @@ nvk_CmdExecuteGeneratedCommandsEXT(VkCommandBuffer commandBuffer,
     } else if (layout->stages & NVK_SHADER_STAGE_GRAPHICS_BITS) {
        assert(!(layout->stages & ~NVK_SHADER_STAGE_GRAPHICS_BITS));
  
@@ -68904,7 +69838,7 @@ diff --git a/src/nouveau/vulkan/nvk_cmd_indirect.c b/src/nouveau/vulkan/nvk_cmd_
        nvk_cmd_buffer_flush_push_descriptors(cmd, &cmd->state.gfx.descriptors);
        nvk_cmd_flush_gfx_dynamic_state(cmd);
  
-@@ -1198,6 +1215,9 @@ nvk_CmdExecuteGeneratedCommandsEXT(VkCommandBuffer commandBuffer,
+@@ -1198,6 +1216,9 @@ nvk_CmdExecuteGeneratedCommandsEXT(VkCommandBuffer commandBuffer,
              });
           }
        }
@@ -68914,7 +69848,7 @@ diff --git a/src/nouveau/vulkan/nvk_cmd_indirect.c b/src/nouveau/vulkan/nvk_cmd_
     }
  
     ASSERTED const uint64_t size =
-@@ -1222,9 +1242,18 @@ nvk_CmdExecuteGeneratedCommandsEXT(VkCommandBuffer commandBuffer,
+@@ -1222,9 +1243,18 @@ nvk_CmdExecuteGeneratedCommandsEXT(VkCommandBuffer commandBuffer,
        seq_count -= push_seq;
     }
  
@@ -68933,7 +69867,7 @@ diff --git a/src/nouveau/vulkan/nvk_cmd_indirect.c b/src/nouveau/vulkan/nvk_cmd_
        }
     }
  }
-@@ -1309,11 +1338,16 @@ nvk_CmdCopyMemoryIndirectKHR(VkCommandBuffer commandBuffer,
+@@ -1309,11 +1339,16 @@ nvk_CmdCopyMemoryIndirectKHR(VkCommandBuffer commandBuffer,
  {
     VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
     struct nvk_device *dev = nvk_cmd_buffer_device(cmd);
@@ -68951,7 +69885,7 @@ diff --git a/src/nouveau/vulkan/nvk_cmd_indirect.c b/src/nouveau/vulkan/nvk_cmd_
  
     struct nvk_shader *shader;
     result = get_copy_indirect_shader(dev, &shader);
-@@ -1362,14 +1396,11 @@ nvk_CmdCopyMemoryIndirectKHR(VkCommandBuffer commandBuffer,
+@@ -1362,14 +1397,11 @@ nvk_CmdCopyMemoryIndirectKHR(VkCommandBuffer commandBuffer,
                                DIV_ROUND_UP(count, 32), 1, 1);
     }
  
@@ -68971,7 +69905,7 @@ diff --git a/src/nouveau/vulkan/nvk_cmd_indirect.c b/src/nouveau/vulkan/nvk_cmd_
  
     for (int i = 0; i < info->copyCount; i += cmds_per_buffer) {
        struct nvk_cmd_mem *temp_mem =
-@@ -1380,6 +1411,7 @@ nvk_CmdCopyMemoryIndirectKHR(VkCommandBuffer commandBuffer,
+@@ -1380,6 +1412,7 @@ nvk_CmdCopyMemoryIndirectKHR(VkCommandBuffer commandBuffer,
        nvk_cmd_buffer_push_indirect(cmd, temp_mem->mem->va->addr,
                                     NVK_COPY_INDIRECT_CMD_BYTES * count);
     }
@@ -72364,7 +73298,7 @@ diff --git a/src/nouveau/vulkan/nvk_buffer_view.c b/src/nouveau/vulkan/nvk_buffe
        features |= VK_FORMAT_FEATURE_2_VERTEX_BUFFER_BIT;
  
 diff --git a/src/nouveau/vulkan/nvk_cmd_buffer.c b/src/nouveau/vulkan/nvk_cmd_buffer.c
-index 168e00a..4fdf07a 100644
+index 168e00a..0a725a3 100644
 --- a/src/nouveau/vulkan/nvk_cmd_buffer.c
 +++ b/src/nouveau/vulkan/nvk_cmd_buffer.c
 @@ -15,6 +15,7 @@
@@ -72421,7 +73355,7 @@ index 168e00a..4fdf07a 100644
  static void
  nvk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
  {
-@@ -57,18 +82,43 @@ nvk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
+@@ -57,18 +82,49 @@ nvk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
        container_of(vk_cmd_buffer, struct nvk_cmd_buffer, vk);
     struct nvk_cmd_pool *pool = nvk_cmd_buffer_pool(cmd);
 
@@ -72438,6 +73372,12 @@ index 168e00a..4fdf07a 100644
 +   util_dynarray_fini(&cmd->kept.payloads);
 +   util_dynarray_fini(&cmd->kept.marks);
 +   util_dynarray_fini(&cmd->kept.sends);
++   util_dynarray_fini(&cmd->kept.pieces);
++   util_dynarray_fini(&cmd->kept.changes);
++   util_dynarray_fini(&cmd->kept.dues);
++   util_dynarray_fini(&cmd->kept.roots);
++   util_dynarray_fini(&cmd->kept.depths);
++   util_dynarray_fini(&cmd->kept.values);
 +   util_dynarray_fini(&cmd->outer_waits);
 +   util_dynarray_fini(&cmd->late_marks);
 +   util_dynarray_fini(&cmd->mark_pushes);
@@ -72468,7 +73408,7 @@ index 168e00a..4fdf07a 100644
  static VkResult
  nvk_create_cmd_buffer(struct vk_command_pool *vk_pool,
                        VkCommandBufferLevel level,
-@@ -97,11 +147,26 @@ nvk_create_cmd_buffer(struct vk_command_pool *vk_pool,
+@@ -97,11 +153,32 @@ nvk_create_cmd_buffer(struct vk_command_pool *vk_pool,
 
     list_inithead(&cmd->owned_mem);
     list_inithead(&cmd->owned_gart_mem);
@@ -72479,6 +73419,12 @@ index 168e00a..4fdf07a 100644
 +   cmd->kept.payloads = UTIL_DYNARRAY_INIT;
 +   cmd->kept.marks = UTIL_DYNARRAY_INIT;
 +   cmd->kept.sends = UTIL_DYNARRAY_INIT;
++   cmd->kept.pieces = UTIL_DYNARRAY_INIT;
++   cmd->kept.changes = UTIL_DYNARRAY_INIT;
++   cmd->kept.dues = UTIL_DYNARRAY_INIT;
++   cmd->kept.roots = UTIL_DYNARRAY_INIT;
++   cmd->kept.depths = UTIL_DYNARRAY_INIT;
++   cmd->kept.values = UTIL_DYNARRAY_INIT;
 +   cmd->outer_waits = UTIL_DYNARRAY_INIT;
 +   cmd->late_marks = UTIL_DYNARRAY_INIT;
 +   cmd->mark_pushes = UTIL_DYNARRAY_INIT;
@@ -72496,7 +73442,7 @@ index 168e00a..4fdf07a 100644
 
     *cmd_buffer_out = &cmd->vk;
 
-@@ -114,26 +179,49 @@ nvk_reset_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer,
+@@ -114,26 +191,50 @@ nvk_reset_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer,
  {
     struct nvk_cmd_buffer *cmd =
        container_of(vk_cmd_buffer, struct nvk_cmd_buffer, vk);
@@ -72547,11 +73493,12 @@ index 168e00a..4fdf07a 100644
     util_dynarray_clear(&cmd->copy_memory_indirect_temps);
 
     memset(&cmd->state, 0, sizeof(cmd->state));
++   cmd->prev_subc = ffs(nvk_cmd_buffer_subchannel_mask(cmd)) - 1;
 +   nvk_cmd_note_compute(cmd);
  }
 
  VkQueueFlags
-@@ -150,13 +238,23 @@ nvk_cmd_buffer_queue_flags(struct nvk_cmd_buffer *cmd)
+@@ -150,13 +251,23 @@ nvk_cmd_buffer_queue_flags(struct nvk_cmd_buffer *cmd)
     return queue_family->queue_flags;
  }
 
@@ -72579,7 +73526,7 @@ index 168e00a..4fdf07a 100644
  }
 
  const struct vk_command_buffer_ops nvk_cmd_buffer_ops = {
-@@ -188,6 +286,9 @@ nvk_cmd_buffer_alloc_mem(struct nvk_cmd_buffer *cmd, bool force_gart,
+@@ -188,6 +299,9 @@ nvk_cmd_buffer_alloc_mem(struct nvk_cmd_buffer *cmd, bool force_gart,
  static void
  nvk_cmd_buffer_flush_push(struct nvk_cmd_buffer *cmd, bool incomplete)
  {
@@ -72589,7 +73536,7 @@ index 168e00a..4fdf07a 100644
     if (likely(cmd->push_mem != NULL)) {
        const uint32_t mem_offset =
           (char *)cmd->push.start - (char *)cmd->push_mem->mem->map;
-@@ -206,6 +307,103 @@ nvk_cmd_buffer_flush_push(struct nvk_cmd_buffer *cmd, bool incomplete)
+@@ -206,6 +320,103 @@ nvk_cmd_buffer_flush_push(struct nvk_cmd_buffer *cmd, bool incomplete)
     cmd->push.start = cmd->push.end;
  }
 
@@ -72693,7 +73640,7 @@ index 168e00a..4fdf07a 100644
  void
  nvk_cmd_buffer_new_push(struct nvk_cmd_buffer *cmd)
  {
-@@ -244,6 +442,7 @@ nvk_cmd_buffer_push_indirect(struct nvk_cmd_buffer *cmd,
+@@ -244,6 +455,7 @@ nvk_cmd_buffer_push_indirect(struct nvk_cmd_buffer *cmd,
     };
 
     util_dynarray_append(&cmd->pushes, push);
@@ -72701,7 +73648,7 @@ index 168e00a..4fdf07a 100644
  }
 
  VkResult
-@@ -309,7 +508,7 @@ nvk_cmd_buffer_upload_data(struct nvk_cmd_buffer *cmd,
+@@ -309,7 +521,7 @@ nvk_cmd_buffer_upload_data(struct nvk_cmd_buffer *cmd,
 
  VkResult
  nvk_cmd_buffer_alloc_qmd(struct nvk_cmd_buffer *cmd,
@@ -72710,7 +73657,7 @@ index 168e00a..4fdf07a 100644
                           uint64_t *addr, void **ptr)
  {
     struct nvk_device *dev = nvk_cmd_buffer_device(cmd);
-@@ -318,7 +517,8 @@ nvk_cmd_buffer_alloc_qmd(struct nvk_cmd_buffer *cmd,
+@@ -318,7 +530,8 @@ nvk_cmd_buffer_alloc_qmd(struct nvk_cmd_buffer *cmd,
     /* On Maxwell B and later, we have INVALIDATE_SKED_CACHES so we can just
      * allocate from wherever we want (the upload stream in this case).
      */
@@ -72720,7 +73667,7 @@ index 168e00a..4fdf07a 100644
        return nvk_cmd_buffer_upload_alloc(cmd, size, alignment, addr, ptr);
 
     /* The GPU compute scheduler (SKED) has a cache.  Maxwell B added the
-@@ -341,11 +541,12 @@ nvk_cmd_buffer_alloc_qmd(struct nvk_cmd_buffer *cmd,
+@@ -341,11 +554,12 @@ nvk_cmd_buffer_alloc_qmd(struct nvk_cmd_buffer *cmd,
     assert(alignment <= NVK_CMD_QMD_SIZE);
 
     struct nvk_cmd_qmd *qmd;
@@ -72735,7 +73682,7 @@ index 168e00a..4fdf07a 100644
 
     *addr = qmd->addr;
     *ptr = qmd->map;
-@@ -366,6 +567,15 @@ nvk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
+@@ -366,6 +580,15 @@ nvk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
        cmd->state.inherited_pipeline_statistics =
           pBeginInfo->pInheritanceInfo->pipelineStatistics;
 
@@ -72751,7 +73698,7 @@ index 168e00a..4fdf07a 100644
     if (queue_flags & VK_QUEUE_COMPUTE_BIT)
        nvk_cmd_buffer_begin_compute(cmd, pBeginInfo);
 
-@@ -392,6 +602,11 @@ nvk_EndCommandBuffer(VkCommandBuffer commandBuffer)
+@@ -392,6 +615,11 @@ nvk_EndCommandBuffer(VkCommandBuffer commandBuffer)
  {
     VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
 
@@ -72763,7 +73710,7 @@ index 168e00a..4fdf07a 100644
     nvk_cmd_buffer_flush_push(cmd, false);
 
     /* We only need to flush the memory objects we own because, if there are
-@@ -400,6 +615,7 @@ nvk_EndCommandBuffer(VkCommandBuffer commandBuffer)
+@@ -400,6 +628,7 @@ nvk_EndCommandBuffer(VkCommandBuffer commandBuffer)
      */
     flush_mem_list(cmd, &cmd->owned_mem);
     flush_mem_list(cmd, &cmd->owned_gart_mem);
@@ -72771,7 +73718,7 @@ index 168e00a..4fdf07a 100644
 
     return vk_command_buffer_get_record_result(&cmd->vk);
  }
-@@ -414,7 +630,13 @@ nvk_CmdExecuteCommands(VkCommandBuffer commandBuffer,
+@@ -414,7 +643,13 @@ nvk_CmdExecuteCommands(VkCommandBuffer commandBuffer,
     if (commandBufferCount == 0)
        return;
 
@@ -72785,7 +73732,7 @@ index 168e00a..4fdf07a 100644
 
     for (uint32_t i = 0; i < commandBufferCount; i++) {
        VK_FROM_HANDLE(nvk_cmd_buffer, other, pCommandBuffers[i]);
-@@ -433,9 +655,21 @@ nvk_CmdExecuteCommands(VkCommandBuffer commandBuffer,
+@@ -433,9 +668,21 @@ nvk_CmdExecuteCommands(VkCommandBuffer commandBuffer,
         * do with it is reset it.  vkResetCommandPool() has similar language.
         */
        util_dynarray_append_dynarray(&cmd->pushes, &other->pushes);
@@ -72809,7 +73756,7 @@ index 168e00a..4fdf07a 100644
 
     /* From the Vulkan 1.3.275 spec:
      *
-@@ -459,22 +693,10 @@ nvk_CmdExecuteCommands(VkCommandBuffer commandBuffer,
+@@ -459,22 +706,10 @@ nvk_CmdExecuteCommands(VkCommandBuffer commandBuffer,
     nvk_cmd_invalidate_compute_state(cmd);
  }
 
@@ -72834,7 +73781,7 @@ index 168e00a..4fdf07a 100644
  {
     stages = vk_expand_src_stage_flags2(stages);
     access = vk_filter_src_access_flags2(stages, access);
-@@ -485,11 +707,25 @@ nvk_barrier_flushes_waits(VkPipelineStageFlags2 stages,
+@@ -485,11 +720,25 @@ nvk_barrier_flushes_waits(VkPipelineStageFlags2 stages,
         vk_expand_pipeline_stage_flags2(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT))
        barriers |= NVK_BARRIER_WFI;
 
@@ -72861,7 +73808,7 @@ index 168e00a..4fdf07a 100644
        barriers |= NVK_BARRIER_FLUSH_SHADER_DATA;
 
     if (access & VK_ACCESS_2_COMMAND_PREPROCESS_WRITE_BIT_EXT)
-@@ -502,7 +738,8 @@ nvk_barrier_flushes_waits(VkPipelineStageFlags2 stages,
+@@ -502,7 +751,8 @@ nvk_barrier_flushes_waits(VkPipelineStageFlags2 stages,
  }
 
  static enum nvk_barrier
@@ -72871,7 +73818,7 @@ index 168e00a..4fdf07a 100644
                          VkAccessFlags2 access)
  {
     stages = vk_expand_dst_stage_flags2(stages);
-@@ -510,6 +747,9 @@ nvk_barrier_invalidates(VkPipelineStageFlags2 stages,
+@@ -510,6 +760,9 @@ nvk_barrier_invalidates(VkPipelineStageFlags2 stages,
 
     enum nvk_barrier barriers = 0;
 
@@ -72881,7 +73828,7 @@ index 168e00a..4fdf07a 100644
     if (access & (VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT |
                   VK_ACCESS_2_TRANSFORM_FEEDBACK_COUNTER_READ_BIT_EXT |
                   VK_ACCESS_2_CONDITIONAL_RENDERING_READ_BIT_EXT |
-@@ -517,8 +757,11 @@ nvk_barrier_invalidates(VkPipelineStageFlags2 stages,
+@@ -517,8 +770,11 @@ nvk_barrier_invalidates(VkPipelineStageFlags2 stages,
        barriers |= NVK_BARRIER_INVALIDATE_MME_DATA;
 
     if (access & VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT)
@@ -72895,7 +73842,7 @@ index 168e00a..4fdf07a 100644
 
     if (access & (VK_ACCESS_2_UNIFORM_READ_BIT |
                   VK_ACCESS_2_DESCRIPTOR_BUFFER_READ_BIT_EXT))
-@@ -529,8 +772,11 @@ nvk_barrier_invalidates(VkPipelineStageFlags2 stages,
+@@ -529,8 +785,11 @@ nvk_barrier_invalidates(VkPipelineStageFlags2 stages,
                   VK_ACCESS_2_SHADER_SAMPLED_READ_BIT))
        barriers |= NVK_BARRIER_INVALIDATE_TEX_DATA;
 
@@ -72908,7 +73855,7 @@ index 168e00a..4fdf07a 100644
 
     if ((access & VK_ACCESS_2_TRANSFER_READ_BIT) &&
         (stages & (VK_PIPELINE_STAGE_2_RESOLVE_BIT |
-@@ -551,16 +797,66 @@ nvk_barrier_invalidates(VkPipelineStageFlags2 stages,
+@@ -551,16 +810,66 @@ nvk_barrier_invalidates(VkPipelineStageFlags2 stages,
     return barriers;
  }
 
@@ -72984,7 +73931,7 @@ index 168e00a..4fdf07a 100644
 
     enum nvk_barrier barriers = 0;
 
-@@ -576,19 +872,20 @@ nvk_cmd_flush_wait_dep(struct nvk_cmd_buffer *cmd,
+@@ -576,19 +885,20 @@ nvk_cmd_flush_wait_dep(struct nvk_cmd_buffer *cmd,
        const VkMemoryBarrier2 *bar = &dep->pMemoryBarriers[0];
        barriers |= nvk_barrier_flushes_waits(bar->srcStageMask,
                                              VK_ACCESS_2_MEMORY_READ_BIT |
@@ -73008,7 +73955,7 @@ index 168e00a..4fdf07a 100644
 
        if (bar->srcQueueFamilyIndex == VK_QUEUE_FAMILY_FOREIGN_EXT)
           barriers |= NVK_BARRIER_HOST_WFI_INVALIDATE_SYSMEM;
-@@ -597,7 +894,7 @@ nvk_cmd_flush_wait_dep(struct nvk_cmd_buffer *cmd,
+@@ -597,7 +907,7 @@ nvk_cmd_flush_wait_dep(struct nvk_cmd_buffer *cmd,
     for (uint32_t i = 0; i < dep->imageMemoryBarrierCount; i++) {
        const VkImageMemoryBarrier2 *bar = &dep->pImageMemoryBarriers[i];
        barriers |= nvk_barrier_flushes_waits(bar->srcStageMask,
@@ -73017,7 +73964,7 @@ index 168e00a..4fdf07a 100644
 
        if (bar->srcQueueFamilyIndex == VK_QUEUE_FAMILY_FOREIGN_EXT)
           barriers |= NVK_BARRIER_HOST_WFI_INVALIDATE_SYSMEM;
-@@ -609,7 +906,7 @@ nvk_cmd_flush_wait_dep(struct nvk_cmd_buffer *cmd,
+@@ -609,7 +919,7 @@ nvk_cmd_flush_wait_dep(struct nvk_cmd_buffer *cmd,
        for (uint32_t i = 0; i < mem_barriers_info->memoryRangeBarrierCount; i++) {
           const VkMemoryRangeBarrierKHR *bar = &mem_barriers_info->pMemoryRangeBarriers[i];
           barriers |= nvk_barrier_flushes_waits(bar->srcStageMask,
@@ -73026,7 +73973,7 @@ index 168e00a..4fdf07a 100644
 
           if (bar->srcQueueFamilyIndex == VK_QUEUE_FAMILY_FOREIGN_EXT)
              barriers |= NVK_BARRIER_HOST_WFI_INVALIDATE_SYSMEM;
-@@ -618,26 +915,170 @@ nvk_cmd_flush_wait_dep(struct nvk_cmd_buffer *cmd,
+@@ -618,26 +928,170 @@ nvk_cmd_flush_wait_dep(struct nvk_cmd_buffer *cmd,
 
     if (!(engines & (NVKMD_ENGINE_3D | NVKMD_ENGINE_COMPUTE)))
        barriers &= ~NVK_BARRIER_FLUSH_SHADER_DATA;
@@ -73207,7 +74154,7 @@ index 168e00a..4fdf07a 100644
        /* If this comes from a vkCmdSetEvent, we don't need to wait
         *
         * We only need to WFI on a single channel. The others will implicitly get
-@@ -682,7 +1123,29 @@ nvk_cmd_flush_wait_dep(struct nvk_cmd_buffer *cmd,
+@@ -682,7 +1136,29 @@ nvk_cmd_flush_wait_dep(struct nvk_cmd_buffer *cmd,
        }
     }
 
@@ -73237,7 +74184,7 @@ index 168e00a..4fdf07a 100644
        struct nv_push *p = nvk_cmd_buffer_push(cmd, 8);
        uint32_t last_subchannel = nvk_cmd_buffer_last_subchannel(cmd);
 
-@@ -706,15 +1169,141 @@ nvk_cmd_flush_wait_dep(struct nvk_cmd_buffer *cmd,
+@@ -706,15 +1182,141 @@ nvk_cmd_flush_wait_dep(struct nvk_cmd_buffer *cmd,
           P_NV906F_MEM_OP_B(p, {.operation = OPERATION_L2_SYSMEM_INVALIDATE});
        }
     }
@@ -73384,7 +74331,7 @@ index 168e00a..4fdf07a 100644
 
     enum nvk_barrier barriers = 0;
 
-@@ -723,13 +1312,13 @@ nvk_cmd_invalidate_deps(struct nvk_cmd_buffer *cmd,
+@@ -723,13 +1325,13 @@ nvk_cmd_invalidate_deps(struct nvk_cmd_buffer *cmd,
 
        for (uint32_t i = 0; i < dep->memoryBarrierCount; i++) {
           const VkMemoryBarrier2 *bar = &dep->pMemoryBarriers[i];
@@ -73400,7 +74347,7 @@ index 168e00a..4fdf07a 100644
                                               bar->dstAccessMask);
 
           if (bar->dstQueueFamilyIndex == VK_QUEUE_FAMILY_FOREIGN_EXT)
-@@ -738,7 +1327,7 @@ nvk_cmd_invalidate_deps(struct nvk_cmd_buffer *cmd,
+@@ -738,7 +1340,7 @@ nvk_cmd_invalidate_deps(struct nvk_cmd_buffer *cmd,
 
        for (uint32_t i = 0; i < dep->imageMemoryBarrierCount; i++) {
           const VkImageMemoryBarrier2 *bar = &dep->pImageMemoryBarriers[i];
@@ -73409,7 +74356,7 @@ index 168e00a..4fdf07a 100644
                                               bar->dstAccessMask);
 
           if (bar->dstQueueFamilyIndex == VK_QUEUE_FAMILY_FOREIGN_EXT)
-@@ -750,7 +1339,7 @@ nvk_cmd_invalidate_deps(struct nvk_cmd_buffer *cmd,
+@@ -750,7 +1352,7 @@ nvk_cmd_invalidate_deps(struct nvk_cmd_buffer *cmd,
        if (mem_barriers_info) {
           for (uint32_t i = 0; i < mem_barriers_info->memoryRangeBarrierCount; i++) {
              const VkMemoryRangeBarrierKHR *bar = &mem_barriers_info->pMemoryRangeBarriers[i];
@@ -73418,7 +74365,7 @@ index 168e00a..4fdf07a 100644
                                                  bar->dstAccessMask);
 
              if (bar->dstQueueFamilyIndex == VK_QUEUE_FAMILY_FOREIGN_EXT)
-@@ -759,20 +1348,97 @@ nvk_cmd_invalidate_deps(struct nvk_cmd_buffer *cmd,
+@@ -759,20 +1361,97 @@ nvk_cmd_invalidate_deps(struct nvk_cmd_buffer *cmd,
        }
     }
 
@@ -73521,7 +74468,7 @@ index 168e00a..4fdf07a 100644
     if (!barriers)
        return;
 
-@@ -811,8 +1477,27 @@ nvk_cmd_invalidate_deps(struct nvk_cmd_buffer *cmd,
+@@ -811,8 +1490,27 @@ nvk_cmd_invalidate_deps(struct nvk_cmd_buffer *cmd,
         dev->vk.enabled_features.pipelineFragmentShadingRate)
        P_IMMD(p, NVC597, INVALIDATE_RASTER_CACHE_NO_WFI, 0);
 
@@ -73551,7 +74498,7 @@ index 168e00a..4fdf07a 100644
        if (nvk_cmd_buffer_last_subchannel(cmd) == SUBC_NVA097) {
           P_IMMD(p, NVA097, INVALIDATE_SHADER_CACHES_NO_WFI, {
              .global_data = (barriers & NVK_BARRIER_INVALIDATE_SHADER_DATA) != 0,
-@@ -826,41 +1511,116 @@ nvk_cmd_invalidate_deps(struct nvk_cmd_buffer *cmd,
+@@ -826,41 +1524,116 @@ nvk_cmd_invalidate_deps(struct nvk_cmd_buffer *cmd,
        }
     }
 
@@ -73697,7 +74644,7 @@ index 168e00a..4fdf07a 100644
  }
 
  static void
-@@ -872,6 +1632,10 @@ nvk_cmd_image_layout_transition(struct nvk_cmd_buffer *cmd,
+@@ -872,6 +1645,10 @@ nvk_cmd_image_layout_transition(struct nvk_cmd_buffer *cmd,
        if (bar->oldLayout == VK_IMAGE_LAYOUT_UNDEFINED &&
            bar->newLayout != VK_IMAGE_LAYOUT_UNDEFINED) {
           VK_FROM_HANDLE(nvk_image, image, bar->image);
@@ -73708,7 +74655,7 @@ index 168e00a..4fdf07a 100644
           /*
            * zcull hardware kills the context if we try to LOAD_ZCULL on garbage
            * data. Handle this by initializing the zcull data to zero.
-@@ -882,15 +1646,65 @@ nvk_cmd_image_layout_transition(struct nvk_cmd_buffer *cmd,
+@@ -882,15 +1659,65 @@ nvk_cmd_image_layout_transition(struct nvk_cmd_buffer *cmd,
     }
  }
 
@@ -73747,7 +74694,8 @@ index 168e00a..4fdf07a 100644
     VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
 +   const struct nvk_physical_device *pdev =
 +      nvk_device_physical(nvk_cmd_buffer_device(cmd));
-+
+
+-   nvk_cmd_flush_wait_dep(cmd, pDependencyInfo, true);
 +   cmd->stats[NVK_CMD_BARRIERS]++;
 +   if (nvk_only_orders_attachments(pdev, pDependencyInfo) ||
 +       nvk_cmd_order_pixels(cmd, pDependencyInfo)) {
@@ -73765,8 +74713,7 @@ index 168e00a..4fdf07a 100644
 +      cmd->stats[NVK_CMD_DEFERRED]++;
 +      return;
 +   }
-
--   nvk_cmd_flush_wait_dep(cmd, pDependencyInfo, true);
++
 +   nvk_cmd_push_waits(cmd, clears ? waits : waits | invalidates, true);
     nvk_cmd_image_layout_transition(cmd, pDependencyInfo);
 -   nvk_cmd_invalidate_deps(cmd, 1, pDependencyInfo);
@@ -73776,7 +74723,7 @@ index 168e00a..4fdf07a 100644
  }
 
  void
-@@ -907,8 +1721,9 @@ nvk_cmd_bind_shaders(struct vk_command_buffer *vk_cmd,
+@@ -907,8 +1734,9 @@ nvk_cmd_bind_shaders(struct vk_command_buffer *vk_cmd,
           container_of(shaders[i], struct nvk_shader, vk);
 
        if (shader != NULL) {
@@ -73788,7 +74735,7 @@ index 168e00a..4fdf07a 100644
        }
 
        if (stages[i] == MESA_SHADER_COMPUTE ||
-@@ -944,23 +1759,11 @@ nvk_cmd_dirty_cbufs_for_descriptors(struct nvk_cmd_buffer *cmd,
+@@ -944,23 +1772,11 @@ nvk_cmd_dirty_cbufs_for_descriptors(struct nvk_cmd_buffer *cmd,
     u_foreach_bit(g, groups) {
        struct nvk_cbuf_group *group = &cmd->state.gfx.cbuf_groups[g];
 
@@ -73816,7 +74763,7 @@ index 168e00a..4fdf07a 100644
           }
        }
     }
-@@ -1057,6 +1860,7 @@ nvk_bind_descriptor_sets(struct nvk_cmd_buffer *cmd,
+@@ -1057,6 +1873,7 @@ nvk_bind_descriptor_sets(struct nvk_cmd_buffer *cmd,
     }
     assert(dyn_buffer_end <= NVK_MAX_DYNAMIC_BUFFERS);
     assert(next_dyn_offset <= info->dynamicOffsetCount);
@@ -73824,7 +74771,22 @@ index 168e00a..4fdf07a 100644
 
     for (int i = 0; i < 4; i++)
        nvk_descriptor_state_set_root_array(cmd, desc, dynamic_buffers[i],
-@@ -1346,8 +2150,8 @@ nvk_cmd_buffer_get_cbuf_addr(struct nvk_cmd_buffer *cmd,
+@@ -1207,6 +2024,14 @@ nvk_CmdPushConstants2KHR(VkCommandBuffer commandBuffer,
+ {
+    VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
+
++   if (nvk_cmd_in_piece(cmd)) {
++      const VkShaderStageFlags stages = pPushConstantsInfo->stageFlags;
++      nvk_kept_root_set(cmd,
++         (stages & NVK_VK_GRAPHICS_STAGE_BITS ? NVK_KEPT_GRAPHICS : 0) |
++         (stages & VK_SHADER_STAGE_COMPUTE_BIT ? NVK_KEPT_COMPUTE : 0),
++         pPushConstantsInfo->offset, pPushConstantsInfo->size);
++   }
++
+    if (pPushConstantsInfo->stageFlags & NVK_VK_GRAPHICS_STAGE_BITS)
+       nvk_push_constants(cmd, &cmd->state.gfx.descriptors, pPushConstantsInfo);
+
+@@ -1346,8 +2171,8 @@ nvk_cmd_buffer_get_cbuf_addr(struct nvk_cmd_buffer *cmd,
 
     case NVK_CBUF_TYPE_SHADER_DATA:
        *addr_out = (struct nvk_buffer_address) {

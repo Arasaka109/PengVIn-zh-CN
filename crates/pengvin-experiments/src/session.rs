@@ -1346,7 +1346,7 @@ async fn run(
         active: None,
         refreshing: None,
         refresh: false,
-        refresh_sources: false,
+        refresh_sources: true,
         automatic: None,
         failed: HashSet::new(),
         missed: HashSet::new(),

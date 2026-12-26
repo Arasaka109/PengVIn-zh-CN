@@ -241,7 +241,9 @@ fn drawing(bound: &Bound) {
         note(shader, stage, program);
     }
     if let Some((_, mesh)) = bound.mesh_stream() {
-        note(mesh.shader(), VK_SHADER_STAGE_COMPUTE_BIT, geometry);
+        for shader in bound.steps().into_iter().flatten().chain([mesh.shader()]) {
+            note(shader, VK_SHADER_STAGE_COMPUTE_BIT, geometry);
+        }
     }
 }
 

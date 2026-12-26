@@ -10,7 +10,6 @@ mod graphics;
 pub mod hook;
 pub mod icon;
 pub mod icon_data;
-mod lang;
 pub mod menu;
 pub mod native_extent;
 pub mod page;

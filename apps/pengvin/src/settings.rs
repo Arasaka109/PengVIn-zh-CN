@@ -2330,6 +2330,39 @@ pub fn preview(file: Option<&Path>, profile: Option<&str>, edits: &[(&str, Optio
         .map(|(resolved, _)| resolved)
 }
 
+/// Resolves what a fresh empty profile named `name` would inherit from `file` before creating it.
+pub(crate) fn preview_new_profile(file: Option<&Path>, name: &str) -> Result<Resolved, Failure> {
+    let path = file.map_or_else(paths::config_file, Path::to_path_buf);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => Some(text),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && file.is_none() => None,
+        Err(error) => return Err(Failure::Config(format!("{}: {error}", path.display()))),
+    };
+    let found = text.is_some();
+    let mut base: SettingsLayer = match &text {
+        Some(text) => layer_of(text).map_err(|error| Failure::Config(format!("{}: {error}", path.display())))?,
+        None => SettingsLayer::default(),
+    };
+    let profiles = std::mem::take(&mut base.profile);
+    let mut settings = Settings::default();
+    let mut origins = Origins::default();
+    settings.apply(&base, "", &Source::File, &mut origins);
+    settings.apply_defaults(&origins, settings.driver.gpu);
+    settings.graphics.validate().map_err(Failure::Config)?;
+    Ok(Resolved {
+        settings,
+        origins,
+        file: path,
+        found,
+        profile: Some(name.to_owned()),
+        explicit: std::iter::once((None, Settings::explicit(&base)))
+            .chain(profiles.iter().map(|(k, layer)| (Some(k.clone()), Settings::explicit(layer))))
+            .collect(),
+        base: Some(Box::new(base)),
+        profiles: profiles.into_keys().collect(),
+    })
+}
+
 fn resolve_at(
     path: PathBuf, may_be_missing: bool, profile: Option<&str>, flags: &[Flag], edits: &[(&str, Option<&toml::Value>)],
 ) -> Result<(Resolved, String), Failure> {

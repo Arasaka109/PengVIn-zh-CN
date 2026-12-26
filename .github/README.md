@@ -4,23 +4,25 @@
 
 这是 [PengVIn](https://app.radicle.xyz/nodes/seed.radicle.garden/rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b) 的简体中文分支。启动器、安装程序和游戏内 PengVIn 设置页都已汉化。
 
-- 对应官方版本：Nightly（commit `0c69f3a99679c8570812dd6101fb6ee3e12a2e15`）；正式版见 `main` 分支
+- 对应官方版本：Nightly（commit `96397a9f6cb840e10c7e324ef11f96f8f3b4d90b`）；正式版见 `main` 分支
 - 许可证：与上游相同，GPL-3.0-or-later（见 `LICENSE`）
 
 ## 本版汉化更新
 
-- 补全本版新增的 28 条启动器文字和 3 条游戏内文字。
+- 官方已自带简体中文，本版起以官方译文为准。
+- 补全 327 条官方缺少的文字（启动器 324 条，游戏内 3 条）。
+- 去掉本分支原有的游戏内翻译机制，改用官方的。
 
 ## 改了什么
 
 | 文件 | 作用 |
 |---|---|
-| `crates/pengvin-gui/translations/zh_CN.po` | 启动器和安装程序的中文词表 |
-| `apps/pengvin/src/pengvin_menu/translations/zh_CN.po` | 游戏内设置页独有的文字 |
-| `apps/pengvin/src/pengvin_menu/lang.rs` | 游戏内设置页的翻译查找 |
-| `apps/pengvin/src/pengvin_menu/page.rs` 等 | 把游戏内设置页的标题、说明、选项接入翻译 |
+| `crates/pengvin-gui/translations/zh_CN.po` | 启动器和安装程序的中文词表：官方译文，补上官方缺的 |
+| `apps/pengvin/src/pengvin_menu/page/zh.rs` | 游戏内设置页的中文词表：官方文件，补上官方缺的 |
+| `apps/pengvin/src/gui/bindings.rs`、`apps/pengvin/src/pengvin_menu/shared.rs` 等 | 让按键绑定的动作名称和垂直同步提示也能翻译 |
+| `crates/pengvin-gui/translations/pengvin.pot` | 词表模板，加上了上面这些新文字 |
 
-上游已经自带语言系统（gettext `.po` 词表），启动器部分只是新增了一个 `zh_CN.po`。游戏内设置页上游还没有翻译，由本分支补上。
+官方从 Nightly ee023e7 起自带简体中文（译文取自本分支）。本分支以官方译文为准，只补官方还缺的文字。
 
 ## 使用方法
 

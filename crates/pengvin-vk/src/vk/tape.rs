@@ -31,6 +31,7 @@ unsafe fn slice<'a, T>(at: *const T, count: usize) -> &'a [T] {
 }
 
 pub(crate) mod order;
+pub mod print;
 pub mod twin;
 pub mod warm;
 
@@ -588,6 +589,13 @@ macro_rules! commands {
         let $ink = $tape.ink();
         (|| -> Option<_> { unsafe { $keep } })()
     }};
+    (@plain $op:ident $wrap:ident $to:ident ($($arg:ident)*)) => {{
+        let held = args!($op, $wrap);
+        let _ = held;
+        $(print::Told::tell(&held.$arg, $to);)*
+        true
+    }};
+    (@plain $op:ident $wrap:ident $to:ident ($($arg:ident)*) |$ink:ident| $keep:block) => { false };
     ($($name:literal $wrap:ident($($arg:ident: $ty:ty),*) $(|$ink:ident| $keep:block)?;)+) => {
         #[allow(non_camel_case_types)]
         #[derive(Clone, Copy, PartialEq, Eq)]
@@ -644,6 +652,13 @@ macro_rules! commands {
 
             const _: Call = over;
         })+
+
+        unsafe fn plain(op: *const Head, kind: Kind, to: &mut print::Sink<'_>) -> bool {
+            match kind {
+                $(Kind::$wrap => commands!(@plain op $wrap to ($($arg)*) $(|$ink| $keep)?),)+
+                _ => false,
+            }
+        }
 
         fn known(name: &CStr) -> Option<(&'static AtomicUsize, usize)> {
             $(if name == $name {
@@ -1036,8 +1051,8 @@ pub(crate) fn laid<F: Copy>(found: Option<F>, name: &CStr) -> Option<F> {
         b"vkQueueSubmit2" => Some((&SUBMIT, submit as *const () as usize)),
         b"vkCmdBufferScopePENGVIN" => Some((&SCOPE, scope as *const () as usize)),
         b"vkCmdBufferScopeDepPENGVIN" => Some((&SCOPE_DEP, scope_dep as *const () as usize)),
-        b"vkCmdBeginPassPENGVIN" | b"vkCmdEndPassPENGVIN" => return Some(found),
-        _ => known(name),
+        b"vkCmdBeginPassPENGVIN" | b"vkCmdEndPassPENGVIN" | b"vkCmdBeginPiecePENGVIN" | b"vkCmdEndPiecePENGVIN" => return Some(found),
+        _ => known(name).or_else(|| print::death(name)),
     };
     let Some((real, over)) = own else {
         if name.to_bytes().starts_with(b"vkCmd") {
@@ -1050,6 +1065,10 @@ pub(crate) fn laid<F: Copy>(found: Option<F>, name: &CStr) -> Option<F> {
         && let Err(before) = real.compare_exchange(0, address, Ordering::Relaxed, Ordering::Relaxed)
         && pengvin_probe::target(before) != pengvin_probe::target(address)
     {
+        if !name.to_bytes().starts_with(b"vkCmd") {
+            print::BLIND.store(true, Ordering::Relaxed);
+            return Some(found);
+        }
         MIXED.store(true, Ordering::Relaxed);
         return Some(found);
     }

@@ -231,23 +231,20 @@ fn is_graphics_sid(sid: u32) -> bool {
     (FIRST_SID..FIRST_SID + (KEYS.len() + graphics::listed().len()) as u32).contains(&sid)
 }
 
-/// `raw`, a NUL-ended text, in the page's language; `raw` itself when it does not change.
-pub(super) fn localize(raw: &'static [u8]) -> &'static [u8] {
-    if !super::lang::translating() {
-        return raw;
-    }
-    let Ok(text) = std::str::from_utf8(raw.strip_suffix(b"\0").unwrap_or(raw)) else {
-        return raw;
-    };
-    super::lang::translate(text).map_or(raw, |translated| intern(&translated))
-}
-
 /// The text of one of the page's own title or static description hashes.
 fn own_text(hash: u32) -> Option<&'static [u8]> {
-    own_english(hash).map(localize)
+    let raw = source_text(hash)?;
+    match hash & 0xffff_0000 {
+        0x5056_0000 | H_GFX_GROUP | H_GFX_TITLE | H_GFX_DESC | H_SECTION | save_names::TEXT => {
+            Some(zh::label(raw))
+        }
+        _ => Some(raw),
+    }
 }
 
-fn own_english(hash: u32) -> Option<&'static [u8]> {
+mod zh;
+
+fn source_text(hash: u32) -> Option<&'static [u8]> {
     if hash == H_DESC_MARK && let Some(key) = marker::key() {
         return Some(intern(&format!("Saves this moment for a problem report you review after playing. {key} marks during play.")));
     }
@@ -728,14 +725,14 @@ fn described(hash: u32) -> Option<*const u8> {
     let setting = tabs::settings().find(|setting| setting.desc.hash() == hash)?;
     let note = setting.note.and_then(|note| note());
     let pinned = setting.keys().iter().any(|key| config::pinned(key));
-    focused_help(setting, note, pinned).map(|text| intern(&super::lang::translate(&text).unwrap_or(text)).as_ptr())
+    focused_help(setting, note, pinned).map(|text| intern(&zh::translate(&text)).as_ptr())
 }
 
 fn focused_help(setting: &tabs::Setting, note: Option<String>, pinned: bool) -> Option<String> {
     use crate::graphics_ui;
 
     let key = *setting.keys().first()?;
-    let native = own_english(setting.desc.hash())
+    let native = own_text(setting.desc.hash())
         .and_then(|text| std::str::from_utf8(text.strip_suffix(b"\0").unwrap_or(text)).ok())
         .unwrap_or("");
     let impact = graphics::impact_help(key, native);

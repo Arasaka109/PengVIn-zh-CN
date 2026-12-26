@@ -551,6 +551,15 @@ The license text is the SIL Open Font License 1.1 reproduced above under
 
 Copyright (c) 2016 The Inter Project Authors (https://github.com/rsms/inter)
 
+## Noto Sans CJK SC
+
+The main HUD atlas in `crates/pengvin-canvas/src/font.bin` also contains six glyphs
+(运行基准测试) rasterised from Noto Sans CJK SC Regular
+(<https://fonts.google.com/noto/specimen/Noto+Sans+SC>). The SIL Open Font License 1.1
+reproduced above under "Cal Sans" applies to these glyphs.
+
+© 2014-2021 Adobe (http://www.adobe.com/).
+
 ## Inter and JetBrains Mono
 
 `pengvin gui` embeds the Inter typeface (<https://github.com/rsms/inter>, release 4.1) and JetBrains Mono

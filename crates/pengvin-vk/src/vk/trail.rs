@@ -463,7 +463,7 @@ impl Strokes {
             return true;
         }
         let at = self.steps.get();
-        let stretch = if self.board.places != 1 && !draws { 1 } else { self.board.stretch };
+        let stretch = if self.generator || self.board.places != 1 && !draws { 1 } else { self.board.stretch };
         if draws && !self.board.in_draws || at - self.marked.get() < stretch {
             return false;
         }

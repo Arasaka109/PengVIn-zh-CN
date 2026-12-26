@@ -1019,5 +1019,5 @@ fn output_note() -> Option<String> {
 
 fn vsync_note() -> Option<String> {
     shared::VsyncAdvice::from_context(pengvin_gpu::vk::swapchain::vsync_advice_context())
-        .map(|advice| advice.worded(|text| crate::pengvin_menu::lang::translate(text).unwrap_or_else(|| text.to_owned())))
+        .map(|advice| advice.worded(super::zh::translate))
 }

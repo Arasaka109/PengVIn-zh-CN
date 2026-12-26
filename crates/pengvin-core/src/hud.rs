@@ -1,3 +1,15 @@
+/// Session preference supplied by the launcher before starting the title.
+/// Library users and builds without the launcher keep the English UI.
+static MENU_ZH_CN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+pub fn set_menu_zh_cn(enabled: bool) {
+    let _ = MENU_ZH_CN.set(enabled);
+}
+
+pub fn menu_zh_cn() -> bool {
+    MENU_ZH_CN.get().copied().unwrap_or(false)
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Level {

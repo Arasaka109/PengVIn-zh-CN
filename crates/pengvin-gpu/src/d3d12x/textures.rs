@@ -580,6 +580,11 @@ impl TrackedTexture {
         liveness::evicted(self, frame, false, held);
     }
 
+    fn held(&self) -> u64 {
+        let twins = self.twin.iter().chain(&self.stencil_twin).map(|(_, image)| image);
+        self.vk_image.iter().chain(twins).filter(|i| i.owns_memory()).map(|i| i.held()).sum()
+    }
+
     fn set_released(&mut self, id: u64, released: bool) -> bool {
         if std::mem::replace(&mut self.released, released) == released {
             return false;
@@ -1432,14 +1437,7 @@ impl Store {
         let Some(e) = self.entries.get(&id) else {
             return 0;
         };
-        let bytes = e
-            .vk_image
-            .iter()
-            .chain(e.twin.iter().map(|(_, t)| t))
-            .chain(e.stencil_twin.iter().map(|(_, t)| t))
-            .filter(|i| i.owns_memory())
-            .map(|i| i.held())
-            .sum();
+        let bytes = e.held();
         if self.gone_dead.len() >= GONE_DEAD_KEPT {
             self.gone_dead.clear();
         }
@@ -1448,9 +1446,10 @@ impl Store {
         bytes
     }
 
-    fn retire_given_back(&mut self, id: u64, frame: u64) {
-        self.retire_dead(id, frame, "the title released the resource and its last slot went");
+    fn retire_given_back(&mut self, id: u64, frame: u64) -> u64 {
+        let bytes = self.retire_dead(id, frame, "the title released the resource and its last slot went");
         super::slot_map::res_pass(|r| r.retired_on_last_slot += 1);
+        bytes
     }
 
     fn note_unmapped(&mut self, ids: &[u64], now: std::time::Instant) {
@@ -2586,6 +2585,7 @@ fn retire_released(frame: u64) {
         .copied()
         .collect();
     let mut unmapped = Vec::new();
+    let mut bytes = 0;
     for chunk in ids.chunks(256) {
         let entries: Vec<_> = {
             let store = read_store();
@@ -2616,36 +2616,47 @@ fn retire_released(frame: u64) {
             }
             let seq = e.seq.load(std::sync::atomic::Ordering::Relaxed);
             if count == 0 && claim_entry(e, seq) == slot_map::Verdict::Go {
-                store.retire_given_back(id, frame);
+                bytes += store.retire_given_back(id, frame);
             }
         }
     }
-    retire_unmapped_released(&unmapped);
+    bytes += retire_unmapped_released(&unmapped);
+    if bytes >= SEND_AT_BYTES && let Err(res) = sync::send_prologue_now() {
+        tracing::warn!(res, "the descriptors of released images were not cleared on the card ahead of the title's next submission");
+    }
 }
 
-fn retire_unmapped_released(ids: &[u64]) {
-    static NAMED: Mutex<Vec<(Vec<u64>, Box<dyn std::any::Any + Send>)>> = Mutex::new(Vec::new());
+/// The card's descriptors name released images until the next submission. When the title changes its resolution, that can take
+/// over a second, and its new images have no room on a full card before then.
+const SEND_AT_BYTES: u64 = 256 << 20;
+
+fn retire_unmapped_released(ids: &[u64]) -> u64 {
+    static NAMED: Mutex<Vec<(Vec<u64>, u64, Box<dyn std::any::Any + Send>)>> = Mutex::new(Vec::new());
     let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
     for chunk in ids.chunks(64) {
         let mut store = write_store();
         for &id in chunk {
             let Some(e) = store.entries.get(&id).filter(|e| e.released && !title_mapped(e)) else { continue };
+            let bytes = e.held();
             let images = images_of(&e.vk_image, &e.twin, &e.stencil_twin);
             let images = images.into_iter().map(super::slot_map::image_id).collect();
             if let Some((parts, _)) = store.take_out(id, &|| "the title released it and unmapped its memory".into()) {
-                named.push((images, Box::new(parts)));
+                named.push((images, bytes, Box::new(parts)));
             }
         }
     }
     if named.is_empty() {
-        return;
+        return 0;
     }
-    let left = super::slot_map::zero_slots(named.iter().flat_map(|(images, _)| images).copied().collect());
+    let left = super::slot_map::zero_slots(named.iter().flat_map(|(images, ..)| images).copied().collect());
     let settled = sync::settled();
-    for (_, parts) in named.extract_if(.., |(images, _)| !images.iter().any(|id| left.contains(id))) {
+    let mut gone = 0;
+    for (_, bytes, parts) in named.extract_if(.., |(images, ..)| !images.iter().any(|id| left.contains(id))) {
+        gone += bytes;
         sync::retire_since(parts, settled);
     }
     UNMAPPED_NAMED.store(!named.is_empty(), std::sync::atomic::Ordering::Relaxed);
+    gone
 }
 
 pub(crate) static UNMAPPED_NAMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

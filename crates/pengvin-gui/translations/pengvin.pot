@@ -230,6 +230,10 @@ msgid "Needs Linux 7.2, 7.3 or 7.4."
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
+msgid "Needs a driver update."
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
 msgid "NVIDIA’s driver comes back in 3 minutes."
 msgstr ""
 
@@ -243,6 +247,10 @@ msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Set up the preview"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Update driver"
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
@@ -579,6 +587,22 @@ msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Pick whole pages or single settings. Folders, drivers and the chosen monitor stay on this PC."
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Share as text"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Copy a short code for chat, or paste one to import."
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Import config text"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Export config text"
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
@@ -1654,6 +1678,78 @@ msgid "Export {count} settings…"
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
+msgid "Share settings as text"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Include summary"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Include hardware"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Hardware"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "GPU, CPU, RAM"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Edit settings (1)"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Edit settings ({count})"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Copy"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Import settings from text"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Paste a chat post or a PV1:... code."
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Paste"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Config text"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Paste a Fluxer config post or PV1:... code"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Import destination"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Current profile"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "e.g. community-4k"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Separate saves"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Off keeps your current saves."
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
 msgid "Remove runs these commands:"
 msgstr ""
 
@@ -1667,10 +1763,6 @@ msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Get news, test builds, and help in the PengVIn Fluxer community."
-msgstr ""
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Copy"
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
@@ -3563,10 +3655,6 @@ msgstr ""
 
 #: crates/pengvin-gui/ui/studio.slint
 msgid "Compatible experiments"
-msgstr ""
-
-#: crates/pengvin-gui/ui/studio.slint
-msgid "Hardware"
 msgstr ""
 
 #: crates/pengvin-gui/ui/studio.slint
@@ -8902,15 +8990,19 @@ msgid "{on} of {count} settings"
 msgstr ""
 
 #: apps/pengvin/src/gui/transfer.rs
-msgid "Couldn’t import saves: {error}"
-msgstr ""
-
-#: apps/pengvin/src/gui/transfer.rs
 msgid "1 setting already matches the file."
 msgstr ""
 
 #: apps/pengvin/src/gui/transfer.rs
 msgid "{count} settings already match the file."
+msgstr ""
+
+#: apps/pengvin/src/gui/transfer.rs
+msgid "1 setting already matches this config."
+msgstr ""
+
+#: apps/pengvin/src/gui/transfer.rs
+msgid "{count} settings already match this config."
 msgstr ""
 
 #: apps/pengvin/src/gui/transfer.rs
@@ -8926,6 +9018,10 @@ msgid "{count} settings not in this version are skipped."
 msgstr ""
 
 #: apps/pengvin/src/gui/transfer.rs
+msgid "Nothing to import: your base settings already match this config."
+msgstr ""
+
+#: apps/pengvin/src/gui/transfer.rs
 msgid "Nothing to import: the default profile has these settings already."
 msgstr ""
 
@@ -8938,11 +9034,23 @@ msgid "Nothing to import. {note}"
 msgstr ""
 
 #: apps/pengvin/src/gui/transfer.rs
-msgid "From {file} into the default profile"
+msgid "Couldn’t import saves: {error}"
 msgstr ""
 
 #: apps/pengvin/src/gui/transfer.rs
-msgid "From {file} into profile {name}"
+msgid "Try again after the title closes."
+msgstr ""
+
+#: apps/pengvin/src/gui/transfer.rs
+msgid "The launcher is busy. Try again when it is done."
+msgstr ""
+
+#: apps/pengvin/src/gui/transfer.rs
+msgid "Profile names use lowercase letters, digits, '.', '-' or '_'."
+msgstr ""
+
+#: apps/pengvin/src/gui/transfer.rs
+msgid "Profile {name} already exists."
 msgstr ""
 
 #: apps/pengvin/src/gui/transfer.rs
@@ -8951,6 +9059,34 @@ msgstr ""
 
 #: apps/pengvin/src/gui/transfer.rs
 msgid "From profile {name}"
+msgstr ""
+
+#: apps/pengvin/src/gui/transfer.rs
+msgid "Choose at least one setting to share."
+msgstr ""
+
+#: apps/pengvin/src/gui/transfer.rs
+msgid "Choose settings to share"
+msgstr ""
+
+#: apps/pengvin/src/gui/transfer.rs
+msgid "From {file} into the default profile"
+msgstr ""
+
+#: apps/pengvin/src/gui/transfer.rs
+msgid "From {file} into profile {name}"
+msgstr ""
+
+#: apps/pengvin/src/gui/transfer.rs
+msgid "From pasted config into the default profile"
+msgstr ""
+
+#: apps/pengvin/src/gui/transfer.rs
+msgid "From pasted config into profile {name}"
+msgstr ""
+
+#: apps/pengvin/src/gui/transfer.rs
+msgid "From pasted config into new profile {name}"
 msgstr ""
 
 #: apps/pengvin/src/gui/transfer.rs
@@ -8983,6 +9119,14 @@ msgstr ""
 
 #: apps/pengvin/src/gui/transfer.rs
 msgid "{count} settings imported into profile {name}."
+msgstr ""
+
+#: apps/pengvin/src/gui/transfer.rs
+msgid "Not imported: that profile already exists."
+msgstr ""
+
+#: apps/pengvin/src/gui/transfer.rs
+msgid "Not imported: settings were still loading. Try again."
 msgstr ""
 
 #: apps/pengvin/src/gui/transfer.rs
