@@ -504,6 +504,7 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
         let run = &settings.run;
         let smart = run.precompile == crate::settings::Precompile::Smart && !plan.services.route;
         pengvin_gpu::d3d12x::warm_objects(run.warm_objects, title_dir, smart);
+        pengvin_gpu::d3d12x::open_shader_catalog();
     }
     if execute && let Some(set) = &settings.dev.title_set {
         let shadow = settings.paths.cache.join(format!("{:08X}/title-set", title.id));
@@ -549,12 +550,19 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
     } else {
         None
     };
+    let grows_main_heap = !plan.memory.integrated && crate::run::plan::available_ram_mib() >= MAIN_HEAP_ROOM_FROM_MIB;
+    if execute {
+        pengvin_hle::modules::dstorage::read_ahead(settings.paths.cache.join("last-load"));
+    }
     if let Some(selection) = plan.graphics.selection {
         if let Some(adapter) = selection.adapter() {
             crate::shared_memory::start(&adapter);
         }
         selection.activate();
         pengvin_gpu::vk::VkContext::global().inspect_err(other_driver).inspect_err(startup_error(StartupStep::Adapter))?;
+        if execute {
+            pengvin_gpu::um::gather_ahead(&pengvin_game::main_heap::sizes(plan.memory.series_s, grows_main_heap));
+        }
         if pengvin_hle::modules::bvh_builder::enable_if_supported() {
             println!("ray tracing    host acceleration structures (XboxBvhBuilder.dll replaced)");
         } else {
@@ -707,6 +715,7 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
     let output = plan.display.output;
     let minimum = plan.memory.heavy_graphics.then(pengvin_game::pool_sizes::high_graphics_minimum);
     unsafe { pengvin_game::transient_pages::install(base, size) }?;
+    unsafe { pengvin_game::loading::install(base, size) }?;
     let applied = match (plan.display.menu, output) {
         (Some(st), Some((w, h))) if st.use_vi_ultrawide => pengvin_game::ultrawide::apply_boot_patches(
             base, w, h, st.aspect_override, f64::from(st.hud_scale), st.native_pool, minimum,
@@ -763,7 +772,7 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
     if slot2_active {
         unsafe { pengvin_game::pool_sizes::add_slot2_room(base, size) };
     }
-    if !integrated && crate::run::plan::available_ram_mib() >= MAIN_HEAP_ROOM_FROM_MIB {
+    if grows_main_heap {
         unsafe { pengvin_game::main_heap::grow(base, size) }?;
     }
     if let Some(menu) = plan.display.menu {
@@ -1341,6 +1350,7 @@ fn play(Prepared { title, graphics: _graphics, services }: Prepared) -> Result<(
             )
             .map_err(anyhow::Error::msg)?;
             pengvin_linux::thread::prefer_latency();
+            pengvin_win32::time::hurry_polls(pengvin_game::loading::hurries);
             let (low, high) = stack_bounds();
             let teb = pengvin_loader::TebPeb::enter(low, high)?;
             let ran = pengvin_win32::thread::run_catching_exit(|| -> Result<u32> {

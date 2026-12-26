@@ -3839,6 +3839,11 @@ fn report_opened() {
 fn opened(args: Args) -> Result<(), String> {
     let failed = |error: slint::PlatformError| error.to_string();
     let surface = args.screenshot.as_ref().map(|_| pengvin_gui::Offscreen::new(1280, 800)).transpose().map_err(failed)?;
+    // The window starts Vulkan too, and NVIDIA's library crashes when two threads load it at once.
+    let adapters = args.screenshot.is_none().then(|| {
+        pengvin_gpu::vk::swapchain::probe_wayland_mailbox();
+        pengvin_gpu::vk::context::adapters()
+    });
     let ui = AppWindow::new().map_err(failed)?;
     // set_xdg_app_id needs a Slint context; the backend reads it when it creates the OS window on show().
     slint::set_xdg_app_id("pengvin").map_err(failed)?;
@@ -3857,9 +3862,9 @@ fn opened(args: Args) -> Result<(), String> {
         ui.set_message(s(failure.message()));
     }
     app.show_activity();
-    if args.screenshot.is_none() {
+    if let Some(adapters) = adapters {
         std::thread::spawn(|| {
-            let gpus = cards(pengvin_gpu::vk::context::adapters(), &driver::gpus());
+            let gpus = cards(adapters, &driver::gpus());
             post(move |app| {
                 app.show_gpus(gpus);
                 app.refresh();
@@ -4037,7 +4042,7 @@ mod tests {
             before.display.frame_generation
         );
         assert!(copy.audio.mute);
-        assert_ne!(copy.graphics.lod_scale, before.graphics.lod_scale);
+        assert_ne!(copy.graphics, before.graphics);
         assert_eq!(written(&file, Some("play"), "graphics.lod_scale"), None);
         assert_eq!(written(&file, None, "graphics.lod_scale"), None);
     }

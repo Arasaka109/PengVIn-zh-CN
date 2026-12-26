@@ -199,7 +199,7 @@ fn raise_as(code: &[u8], opts: &ShaderOptions, short: bool, plain: bool) -> Resu
     if opts.harness.is_some() || opts.probe.is_some() || opts.variants.is_some() {
         return refuse("a translation for something other than the card");
     }
-    if opts.loop_cap.is_some() {
+    if opts.loop_cap.is_some() && !module(opts) {
         return refuse("a count of every loop's turns");
     }
     mesh::covers(opts)?;

@@ -256,17 +256,8 @@ pub fn hud_inset(width: u32, height: u32) -> Option<i32> {
     if inset <= 0.0 {
         return None;
     }
-    const FRONTEND: usize = 0x984_8c01;
-    const LOADING: usize = 0x745_3ed0;
-    const LOCAL_PLAYER: usize = 0xab5_6e38;
     const PAUSE_FLAGS: usize = 0xabb_e2e0;
-    let read = |rva, bytes: &mut [u8]| pengvin_linux::title::read_into(base + rva, bytes).is_ok();
-    let (mut player, mut loading, mut frontend, mut paused) = ([0; 8], [0; 4], [0], [0; 2]);
-    (read(LOCAL_PLAYER, &mut player) && player != [0; 8]
-        && read(LOADING, &mut loading) && loading == [0; 4]
-        && read(FRONTEND, &mut frontend) && frontend == [0]
-        && read(PAUSE_FLAGS, &mut paused) && paused == [0; 2])
-        .then_some(inset as i32)
+    (crate::loading::in_world(base) && pengvin_linux::title::read(base + PAUSE_FLAGS) == Some([0u8; 2])).then_some(inset as i32)
 }
 
 type Patch = (usize, Vec<u8>, Vec<u8>);

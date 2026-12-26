@@ -126,7 +126,13 @@ impl Showing {
         let mut lead = Leading::new(lists, lead::shown(lane, points, wait_fences, feed));
         let _submitting = crate::um::bind_stats::submitting();
         crate::um::flush_at_queue_point();
-        let shown = backend::present_planes(&planes, title_frame, timing, token, plan, &mut lead);
+        let shown = if plan.is_some() && crate::pacing::policy().passes_unseen() {
+            crate::pacing::presenting(token, plan);
+            drop(timing);
+            true
+        } else {
+            backend::present_planes(&planes, title_frame, timing, token, plan, &mut lead)
+        };
         in_order::Lead::alone(&mut lead);
         crate::pacing::presented(token, shown, sync::last_point(sync::GRAPHICS));
         crate::d3d12x::bound::presented();

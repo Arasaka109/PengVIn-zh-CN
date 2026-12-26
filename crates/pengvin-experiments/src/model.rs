@@ -135,6 +135,9 @@ impl Target {
         let mut vendors = self.architectures.iter().map(|architecture| architecture.vendor());
         self.vendor.or_else(|| vendors.next().filter(|first| vendors.all(|vendor| vendor == *first)))
     }
+    pub fn proprietary(&self) -> bool {
+        self.driver.to_ascii_lowercase().contains("nvidia")
+    }
     pub fn matches(&self, hw: &Hardware) -> bool {
         self.vendor.is_none_or(|v| v == hw.vendor)
             && (self.architectures.is_empty()

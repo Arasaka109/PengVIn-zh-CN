@@ -31059,7 +31059,7 @@ new file mode 100644
 index 0000000..52a34ed
 --- /dev/null
 +++ b/src/nouveau/compiler/nak/opt_waves.rs
-@@ -0,0 +1,857 @@
+@@ -0,0 +1,948 @@
 +// Copyright © 2026 PengVIn
 +// SPDX-License-Identifier: MIT
 +
@@ -31079,6 +31079,8 @@ index 0000000..52a34ed
 +const PARTITIONS: u32 = 4;
 +const WAVES: u32 = 3;
 +const MANY_WAVES: u32 = 6;
++const FREE_WAVES: [u32; 2] = [5, 6];
++const BRANCHY: usize = 8;
 +const FIXED_LATENCY: u32 = 5;
 +const L1_LATENCY: u32 = 33;
 +const L2_LATENCY: u32 = 250;
@@ -31563,6 +31565,14 @@ index 0000000..52a34ed
 +    }
 +}
 +
++fn estimate_warps(f: impl FnOnce() -> u32) -> u32 {
++    if DEBUG.panic() {
++        f()
++    } else {
++        catch_unwind(AssertUnwindSafe(f)).unwrap_or(0)
++    }
++}
++
 +impl Shader<'_> {
 +    fn schedule_and_assign(&mut self, max_gprs: Option<u32>) {
 +        if self.sm.has_tuned_passes() {
@@ -31579,12 +31589,19 @@ index 0000000..52a34ed
 +    }
 +
 +    fn squeeze_and_assign(&mut self, max_gprs: u32, parks: bool) {
++        let (live, _) = self.squeeze(max_gprs, parks);
++        self.assign(live, Some(max_gprs));
++    }
++
++    /// Schedules for @max_gprs, and returns whether all blocks fit
++    fn squeeze(&mut self, max_gprs: u32, parks: bool) -> (SimpleLiveness, bool) {
 +        let squeeze = self.sm.adaptive() && !DEBUG.no_squeeze();
 +        if self.functions[0].ssa_alloc.max_idx() + 6 > max_gprs {
 +            self.ease_gprs(max_gprs, None, parks);
 +        }
 +        self.hold_branch_preds();
 +        let mut live = self.opt_instr_sched_prepass(Some(max_gprs));
++        let mut fits = !squeeze;
 +        if squeeze {
 +            let mut best: Option<(u64, Function)> = None;
 +            for round in 0..=SQUEEZES {
@@ -31598,6 +31615,7 @@ index 0000000..52a34ed
 +                }).sum();
 +                if excess == 0 {
 +                    best = None;
++                    fits = true;
 +                    break;
 +                }
 +                if best.as_ref().is_some_and(|(least, _)| excess >= *least) {
@@ -31620,7 +31638,7 @@ index 0000000..52a34ed
 +                live = SimpleLiveness::for_function(&self.functions[0]);
 +            }
 +        }
-+        self.assign(live, Some(max_gprs));
++        (live, fits)
 +    }
 +
 +    fn fill_and_assign(&mut self) {
@@ -31822,6 +31840,79 @@ index 0000000..52a34ed
 +    }
 +
 +    fn opt_waves_(&mut self, nak: &nak_compiler, like: Option<u32>) {
++        let widens = like.is_none() && self.sm.adaptive()
++            && !DEBUG.few_waves() && !DEBUG.spill()
++            && matches!(self.info.stage, ShaderStageInfo::Compute(_))
++            && self.functions[0].blocks.len() >= BRANCHY;
++        let original = widens.then(|| self.functions[0].clone());
++        let before = RegCounts::save(&self.info);
++        self.choose_waves(nak, like);
++        if let Some(original) = original {
++            self.take_free_waves(nak, &before, original);
++        }
++    }
++
++    // A warp of a shader with many paths runs few of them, so it waits more
++    // than the estimate says. More warps are taken where they are almost free.
++    fn take_free_waves(
++        &mut self,
++        nak: &nak_compiler,
++        before: &RegCounts,
++        original: Function,
++    ) {
++        if self.info.num_spills_to_mem != 0 {
++            return;
++        }
++        let sm = self.sm;
++        let residency = Residency::new(&self.info, nak);
++        let size = |f: &Function| -> usize {
++            f.blocks.iter().map(|b| b.instrs.len()).sum()
++        };
++        let first = size(&self.functions[0]);
++        let mut warps = residency.resident(self);
++        let mut peaks = Vec::new();
++        for waves in FREE_WAVES {
++            if residency.warps(waves * PARTITIONS) <= warps {
++                continue;
++            }
++            if peaks.is_empty() {
++                SimpleLiveness::for_function(&original)
++                    .for_each_block_max_live(&original, |_, peak| {
++                        peaks.push(peak[RegFile::GPR]);
++                    });
++            }
++            let max_gprs = gprs_for(sm, waves);
++            let excess: u32 =
++                peaks.iter().map(|peak| peak.saturating_sub(max_gprs)).sum();
++            if excess > max_gprs / 2 {
++                return;
++            }
++            let kept = RegCounts::save(&self.info);
++            let previous =
++                std::mem::replace(&mut self.functions[0], original.clone());
++            let taken = estimate_warps(|| {
++                before.restore(&mut self.info);
++                let (live, fits) = self.squeeze(max_gprs, true);
++                if !fits {
++                    return 0;
++                }
++                self.assign(live, Some(max_gprs));
++                residency.resident(self)
++            });
++            if taken <= warps
++                || self.info.num_spills_to_mem != 0
++                || size(&self.functions[0]) * 50 > first * 51
++            {
++                kept.restore(&mut self.info);
++                self.functions[0] = previous;
++                return;
++            }
++            warps = taken;
++            self.functions[0].coverage.selected = max_gprs;
++        }
++    }
++
++    fn choose_waves(&mut self, nak: &nak_compiler, like: Option<u32>) {
 +        let sm = self.sm;
 +        if let Some(num_gprs) = like {
 +            let waves = (max_warps_per_sm(sm, num_gprs) / PARTITIONS).max(1);
@@ -71729,7 +71820,7 @@ diff --git a/src/nouveau/compiler/nak_nir_lower_ray_queries.c b/src/nouveau/comp
 new file mode 100644
 --- /dev/null
 +++ b/src/nouveau/compiler/nak_nir_lower_ray_queries.c
-@@ -0,0 +1,824 @@
+@@ -0,0 +1,834 @@
 +/* SPDX-License-Identifier: MIT */
 +
 +#include "nak_private.h"
@@ -71755,6 +71846,8 @@ new file mode 100644
 +#define NAK_RQ_RAY_CULL_FACES                    \
 +   (SpvRayFlagsCullBackFacingTrianglesKHRMask |  \
 +    SpvRayFlagsCullFrontFacingTrianglesKHRMask)
++
++#define NAK_RQ_MAX_REISSUES            1024
 +
 +#define NAK_RQ_REF_BY_LEAF             7u
 +#define NAK_RQ_BLOCK_IDS               40
@@ -72310,9 +72403,12 @@ new file mode 100644
 +      nir_local_variable_create(b->impl, glsl_bool_type(), "rq_surface");
 +   nir_variable *reissue =
 +      nir_local_variable_create(b->impl, glsl_bool_type(), "rq_reissue");
++   nir_variable *issues =
++      nir_local_variable_create(b->impl, glsl_uint_type(), "rq_issues");
 +
 +   nir_store_var(b, surface, nir_imm_false(b), 0x1);
 +   nir_store_var(b, reissue, nir_imm_false(b), 0x1);
++   nir_store_var(b, issues, nir_imm_int(b, 0), 0x1);
 +
 +   nir_push_if(b, rq_load(b, rq, incomplete));
 +   {
@@ -72321,7 +72417,12 @@ new file mode 100644
 +         struct nak_ttu_op_bundle_out out = emit_ttu_op_bundle(b, rq);
 +         process_return(b, rq, &out, surface, reissue);
 +
-+         nir_push_if(b, nir_inot(b, nir_load_var(b, reissue)));
++         nir_def *issued = nir_iadd_imm(b, nir_load_var(b, issues), 1);
++         nir_store_var(b, issues, issued, 0x1);
++         nir_def *again = nir_iand(b, nir_load_var(b, reissue),
++                                   nir_ult_imm(b, issued, NAK_RQ_MAX_REISSUES));
++
++         nir_push_if(b, nir_inot(b, again));
 +         {
 +            nir_jump(b, nir_jump_break);
 +         }
@@ -73360,7 +73461,7 @@ diff --git a/src/nouveau/vulkan/nvk_buffer_view.c b/src/nouveau/vulkan/nvk_buffe
        features |= VK_FORMAT_FEATURE_2_VERTEX_BUFFER_BIT;
  
 diff --git a/src/nouveau/vulkan/nvk_cmd_buffer.c b/src/nouveau/vulkan/nvk_cmd_buffer.c
-index 168e00a..0a725a3 100644
+index 168e00a..3a7b741 100644
 --- a/src/nouveau/vulkan/nvk_cmd_buffer.c
 +++ b/src/nouveau/vulkan/nvk_cmd_buffer.c
 @@ -15,6 +15,7 @@
@@ -74560,7 +74661,7 @@ index 168e00a..0a725a3 100644
        if (nvk_cmd_buffer_last_subchannel(cmd) == SUBC_NVA097) {
           P_IMMD(p, NVA097, INVALIDATE_SHADER_CACHES_NO_WFI, {
              .global_data = (barriers & NVK_BARRIER_INVALIDATE_SHADER_DATA) != 0,
-@@ -826,41 +1524,116 @@ nvk_cmd_invalidate_deps(struct nvk_cmd_buffer *cmd,
+@@ -826,60 +1524,183 @@ nvk_cmd_invalidate_deps(struct nvk_cmd_buffer *cmd,
        }
     }
 
@@ -74706,7 +74807,13 @@ index 168e00a..0a725a3 100644
  }
 
  static void
-@@ -872,6 +1645,10 @@ nvk_cmd_image_layout_transition(struct nvk_cmd_buffer *cmd,
+ nvk_cmd_image_layout_transition(struct nvk_cmd_buffer *cmd,
+                                 const VkDependencyInfo *dep)
+ {
++   bool dispatched = false;
++
+    for (uint32_t i = 0; i < dep->imageMemoryBarrierCount; i++) {
+       const VkImageMemoryBarrier2 *bar = &dep->pImageMemoryBarriers[i];
        if (bar->oldLayout == VK_IMAGE_LAYOUT_UNDEFINED &&
            bar->newLayout != VK_IMAGE_LAYOUT_UNDEFINED) {
           VK_FROM_HANDLE(nvk_image, image, bar->image);
@@ -74717,10 +74824,29 @@ index 168e00a..0a725a3 100644
           /*
            * zcull hardware kills the context if we try to LOAD_ZCULL on garbage
            * data. Handle this by initializing the zcull data to zero.
-@@ -882,15 +1659,65 @@ nvk_cmd_image_layout_transition(struct nvk_cmd_buffer *cmd,
+           */
+-         if (image->zcull.nil.size_B > 0)
+-            nvk_cmd_fill_memory_ce(cmd, image->zcull.addr, image->zcull.nil.size_B, 0);
++         if (image->zcull.nil.size_B > 0) {
++            if (nvk_cmd_buffer_lacks_copy(cmd)) {
++               const VkDeviceAddressRangeKHR range = {
++                  .address = image->zcull.addr,
++                  .size = image->zcull.nil.size_B,
++               };
++               nvk_CmdFillMemoryKHR(nvk_cmd_buffer_to_handle(cmd), &range, 0, 0);
++               dispatched = true;
++            } else {
++               nvk_cmd_fill_memory_ce(cmd, image->zcull.addr,
++                                      image->zcull.nil.size_B, 0);
++            }
++         }
+       }
     }
- }
-
++
++   if (dispatched)
++      nvk_cmd_push_waits(cmd, NVK_BARRIER_FLUSH_SHADER_DATA, true);
++}
++
 +static bool
 +nvk_dep_reads_headers(struct nvk_cmd_buffer *cmd, const VkDependencyInfo *dep)
 +{
@@ -74747,17 +74873,16 @@ index 168e00a..0a725a3 100644
 +         .lines = LINES_ALL,
 +      });
 +   }
-+}
-+
+ }
+
  VKAPI_ATTR void VKAPI_CALL
- nvk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
+@@ -887,10 +1708,32 @@ nvk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
                          const VkDependencyInfo *pDependencyInfo)
  {
     VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
 +   const struct nvk_physical_device *pdev =
 +      nvk_device_physical(nvk_cmd_buffer_device(cmd));
-
--   nvk_cmd_flush_wait_dep(cmd, pDependencyInfo, true);
++
 +   cmd->stats[NVK_CMD_BARRIERS]++;
 +   if (nvk_only_orders_attachments(pdev, pDependencyInfo) ||
 +       nvk_cmd_order_pixels(cmd, pDependencyInfo)) {
@@ -74769,7 +74894,8 @@ index 168e00a..0a725a3 100644
 +   const uint32_t invalidates = nvk_deps_invalidates(cmd, 1, pDependencyInfo);
 +   const bool clears = nvk_dep_clears_zcull(pDependencyInfo);
 +   const bool headers = nvk_dep_reads_headers(cmd, pDependencyInfo);
-+
+
+-   nvk_cmd_flush_wait_dep(cmd, pDependencyInfo, true);
 +   if (!clears && !headers && nvk_cmd_put_off(cmd, waits | invalidates)) {
 +      nvk_cmd_image_layout_transition(cmd, pDependencyInfo);
 +      cmd->stats[NVK_CMD_DEFERRED]++;
@@ -74785,7 +74911,7 @@ index 168e00a..0a725a3 100644
  }
 
  void
-@@ -907,8 +1734,9 @@ nvk_cmd_bind_shaders(struct vk_command_buffer *vk_cmd,
+@@ -907,8 +1750,9 @@ nvk_cmd_bind_shaders(struct vk_command_buffer *vk_cmd,
           container_of(shaders[i], struct nvk_shader, vk);
 
        if (shader != NULL) {
@@ -74797,7 +74923,7 @@ index 168e00a..0a725a3 100644
        }
 
        if (stages[i] == MESA_SHADER_COMPUTE ||
-@@ -944,23 +1772,11 @@ nvk_cmd_dirty_cbufs_for_descriptors(struct nvk_cmd_buffer *cmd,
+@@ -944,23 +1788,11 @@ nvk_cmd_dirty_cbufs_for_descriptors(struct nvk_cmd_buffer *cmd,
     u_foreach_bit(g, groups) {
        struct nvk_cbuf_group *group = &cmd->state.gfx.cbuf_groups[g];
 
@@ -74825,7 +74951,7 @@ index 168e00a..0a725a3 100644
           }
        }
     }
-@@ -1057,6 +1873,7 @@ nvk_bind_descriptor_sets(struct nvk_cmd_buffer *cmd,
+@@ -1057,6 +1889,7 @@ nvk_bind_descriptor_sets(struct nvk_cmd_buffer *cmd,
     }
     assert(dyn_buffer_end <= NVK_MAX_DYNAMIC_BUFFERS);
     assert(next_dyn_offset <= info->dynamicOffsetCount);
@@ -74833,7 +74959,7 @@ index 168e00a..0a725a3 100644
 
     for (int i = 0; i < 4; i++)
        nvk_descriptor_state_set_root_array(cmd, desc, dynamic_buffers[i],
-@@ -1207,6 +2024,14 @@ nvk_CmdPushConstants2KHR(VkCommandBuffer commandBuffer,
+@@ -1207,6 +2040,14 @@ nvk_CmdPushConstants2KHR(VkCommandBuffer commandBuffer,
  {
     VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
 
@@ -74848,7 +74974,7 @@ index 168e00a..0a725a3 100644
     if (pPushConstantsInfo->stageFlags & NVK_VK_GRAPHICS_STAGE_BITS)
        nvk_push_constants(cmd, &cmd->state.gfx.descriptors, pPushConstantsInfo);
 
-@@ -1346,8 +2171,8 @@ nvk_cmd_buffer_get_cbuf_addr(struct nvk_cmd_buffer *cmd,
+@@ -1346,8 +2187,8 @@ nvk_cmd_buffer_get_cbuf_addr(struct nvk_cmd_buffer *cmd,
 
     case NVK_CBUF_TYPE_SHADER_DATA:
        *addr_out = (struct nvk_buffer_address) {

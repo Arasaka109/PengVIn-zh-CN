@@ -4788,6 +4788,7 @@ dependencies = [
  "kodecs-opus",
  "libc",
  "libdeflater",
+ "memchr",
  "pengvin-core",
  "pengvin-formats",
  "pengvin-game",

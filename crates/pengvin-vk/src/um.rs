@@ -21,6 +21,7 @@ pub mod arena;
 pub mod bind_stats;
 pub(crate) mod binds;
 mod dense;
+pub use dense::{drop_gathered, gather_ahead};
 pub mod nvk;
 mod pace;
 pub mod swaps;
@@ -2871,7 +2872,8 @@ fn keep_cpu_plan(state: &State, memory: u64, offset: u64, len: usize, at: usize)
 
 fn break_kept(kept: &mut BTreeMap<usize, KeptCpu>, at: usize, len: usize) {
     let end = at.saturating_add(len);
-    for (&base, redirect) in kept.range_mut(..end) {
+    let first = kept.range(..at).next_back().map_or(at, |(&base, _)| base);
+    for (&base, redirect) in kept.range_mut(first..end) {
         if base + redirect.len <= at || redirect.broken {
             continue;
         }

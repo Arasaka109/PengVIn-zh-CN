@@ -9366,7 +9366,7 @@ msgid "Skip Press Play"
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
-msgid "Starts the title automatically when the window has focus."
+msgid "Opens straight into the newest save, unless a key is held."
 msgstr ""
 
 #: apps/pengvin/src/settings.rs

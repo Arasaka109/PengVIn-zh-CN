@@ -367,6 +367,9 @@ pub(super) fn lift_masks(f: &mut Func) -> usize {
         .flat_map(|&b| f.blocks[b as usize].phis.iter().copied())
         .filter(|&p| f.ty(p) == Ty::U32 && live[p.0 as usize])
         .collect();
+    // Lanes that come to a vector register's phi by different ways hold different words, which are no wave's mask.
+    let even = if phis.iter().any(|p| f.vectors.contains(p)) { spread(f, Among::Wave) } else { Vec::new() };
+    let phis: Vec<V> = phis.into_iter().filter(|p| !f.vectors.contains(p) || even[p.0 as usize]).collect();
     let mut half: HashMap<V, Option<u8>> = phis.iter().map(|&p| (p, None)).collect();
     let mut again = true;
     while again {
@@ -846,7 +849,11 @@ pub(super) fn rebuild(old: &Func) -> Func {
     for &b in &g.order {
         for &p in &old.blocks[b as usize].phis {
             if live[p.0 as usize] && r.stands[p.0 as usize] == p {
-                r.memo[p.0 as usize] = r.new.phi(place[b as usize], old.ty(p));
+                let phi = r.new.phi(place[b as usize], old.ty(p));
+                if old.vectors.contains(&p) {
+                    r.new.vectors.insert(phi);
+                }
+                r.memo[p.0 as usize] = phi;
             }
         }
     }

@@ -1,7 +1,7 @@
 use crate::lane::maps::HashMap;
 
 use super::flow::{Merge, Shape};
-use super::graph::NONE;
+use super::graph::{Graph, NONE};
 use super::ir::*;
 use super::meet::{WORDS, halves};
 use super::mesh::Shapes;
@@ -11,7 +11,10 @@ use crate::ir::numbered::{APART, AT_COHERENT, BUILTIN_WORKGROUP_INDEX, EXEC_MODE
 use crate::ir::ops::*;
 use crate::spirv::indexed_abi::*;
 use crate::spirv::roots::{MOST_CONSTANT_BYTES, SET};
-use crate::spirv::{MESH_ROW_PREFIX, QUAD_HIDDEN, ShaderOptions, ShaderStage, flat_local_size};
+use crate::spirv::{
+    BUDGET, LOOP_CAP_BLOCK, LOOP_CAP_HEAD, LOOP_CAP_KEPT, LOOP_CAP_WORDS, LoopCap, MESH_ROW_PREFIX, QUAD_HIDDEN, ShaderOptions, ShaderStage,
+    TURN, flat_local_size,
+};
 
 const CAP_RAW_ACCESS_CHAINS: u32 = 5414;
 const CAP_BINDLESS_TEXTURE: u32 = 5390;
@@ -601,6 +604,7 @@ impl<'a> Emit<'a> {
                 self.exits.insert(b, exit);
             }
         }
+        let capped = self.capped_loops(shape);
         let mut placed: HashMap<At, Vec<V>> = HashMap::default();
         for k in 0..self.f.insts.len() {
             if self.live[k] && self.at[k] != NONE {
@@ -667,6 +671,9 @@ impl<'a> Emit<'a> {
             match block.end {
                 End::Jump(to) => {
                     let to = self.labels[to as usize];
+                    if let Some(&(cap, spent, weight)) = capped.get(&b) {
+                        self.end_runaway(b, cap, spent, weight);
+                    }
                     self.b.emit(OP_BRANCH, &[to]);
                 }
                 End::If(c, yes, no) => {
@@ -697,6 +704,74 @@ impl<'a> Emit<'a> {
             words.splice(at..at, [2 << 16 | OP_ADDRESSING_MODE, 32]);
         }
         Ok((words, literals))
+    }
+
+    fn capped_loops(&mut self, shape: &Shape) -> HashMap<At, (LoopCap, u32, u32)> {
+        let Some(cap) = self.opts.loop_cap.filter(|_| self.opts.stage == ShaderStage::Compute) else { return HashMap::default() };
+        let loops = Graph::of(self.f).loops(self.f);
+        if loops.is_empty() {
+            return HashMap::default();
+        }
+        let (u, zero) = (self.b.ty_u32(), self.k(0));
+        let spent = self.b.local_var_init(u, zero);
+        let mut out = HashMap::default();
+        for l in &loops {
+            if !matches!(shape.merges.get(l.header as usize), Some(Some(Merge::Loop(..)))) {
+                continue;
+            }
+            let inner = |b: At| loops.iter().any(|other| other.header != l.header && l.has(other.header) && other.has(b));
+            let blocks = self.f.blocks.iter().enumerate().filter(|&(b, _)| l.has(b as At) && !inner(b as At));
+            let insts = blocks.flat_map(|(_, block)| &block.body).filter(|v| self.live[v.0 as usize]).count();
+            let exit = self.b.alloc_id();
+            self.exits.insert(l.header, exit);
+            out.insert(l.header, (cap, spent, TURN + insts as u32));
+        }
+        out
+    }
+
+    /// Between a loop's header and its body: a lane past its budget writes down the program and leaves it.
+    fn end_runaway(&mut self, header: At, cap: LoopCap, spent: u32, weight: u32) {
+        let (u, wide, bool_ty) = (self.b.ty_u32(), self.b.ty_u64(), self.b.ty_bool());
+        let next = self.exits[&header];
+        let [turn, away] = [(); 2].map(|()| self.b.alloc_id());
+        self.b.emit(OP_BRANCH, &[turn]);
+        self.b.label(turn);
+        let (weight, budget) = (self.k(weight), self.k(BUDGET));
+        let before = self.t(OP_LOAD, u, &[spent]);
+        let now = self.t(OP_I_ADD, u, &[before, weight]);
+        self.b.emit(OP_STORE, &[spent, now]);
+        let over = self.t(OP_U_LESS_THAN, bool_ty, &[budget, now]);
+        self.b.emit(OP_SELECTION_MERGE, &[next, SELECTION_CONTROL_NONE]);
+        self.b.emit(OP_BRANCH_CONDITIONAL, &[over, away, next]);
+        self.b.label(away);
+        let count = self.b.const_u64(cap.ring);
+        let count = self.pointer(count, u, 4, false);
+        let (one, slot) = (self.k(1), self.b.alloc_id());
+        self.atomic(Atomic::Add, count, SCOPE_DEVICE, one, None, slot);
+        let kept = self.k(LOOP_CAP_KEPT as u32);
+        let room = self.t(OP_U_LESS_THAN, bool_ty, &[slot, kept]);
+        let [tell, told] = [(); 2].map(|()| self.b.alloc_id());
+        self.b.emit(OP_SELECTION_MERGE, &[told, SELECTION_CONTROL_NONE]);
+        self.b.emit(OP_BRANCH_CONDITIONAL, &[room, tell, told]);
+        self.b.label(tell);
+        let three = self.b.ty_vec(u, 3);
+        let group = self.input(three, BUILTIN_WORKGROUP_ID);
+        let group = [0, 1, 2].map(|c| self.t(OP_COMPOSITE_EXTRACT, u, &[group, c]));
+        let record: [u32; LOOP_CAP_WORDS] =
+            [self.k(cap.program), self.k(header), self.k(LOOP_CAP_BLOCK), group[0], group[1], group[2], self.k(0), self.k(0)];
+        let slot = self.t(OP_U_CONVERT, wide, &[slot]);
+        let size = self.b.const_u64(4 * LOOP_CAP_WORDS as u64);
+        let row = self.t(OP_I_MUL, wide, &[slot, size]);
+        for (k, value) in record.into_iter().enumerate() {
+            let first = self.b.const_u64(cap.ring + LOOP_CAP_HEAD + 4 * k as u64);
+            let at = self.t(OP_I_ADD, wide, &[first, row]);
+            let p = self.pointer(at, u, 4, false);
+            self.b.emit(OP_STORE, &[p, value, MEM_ACCESS_ALIGNED | MEM_ACCESS_VOLATILE, 4]);
+        }
+        self.b.emit(OP_BRANCH, &[told]);
+        self.b.label(told);
+        self.b.emit(OP_RETURN, &[]);
+        self.b.label(next);
     }
 
     fn ends(&self, v: V) -> bool {

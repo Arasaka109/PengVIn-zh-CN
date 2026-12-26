@@ -9086,8 +9086,8 @@ msgid "Skip Press Play"
 msgstr "跳过“按任意键开始”"
 
 #: apps/pengvin/src/settings.rs
-msgid "Starts the title automatically when the window has focus."
-msgstr "窗口获得焦点时自动进入游戏。"
+msgid "Opens straight into the newest save, unless a key is held."
+msgstr "直接进入最新的存档，按住任意键则不跳过。"
 
 #: apps/pengvin/src/settings.rs
 msgid "All Add-Ons"

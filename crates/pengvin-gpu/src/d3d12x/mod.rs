@@ -52,6 +52,15 @@ pub use list::{pictures, witness, work};
 mod native;
 pub(crate) mod object_store;
 pub(crate) mod objects;
+mod facts;
+pub use facts::load_is_over;
+
+pub use object_store::is_opened as shader_catalog_opened;
+
+pub fn open_shader_catalog() {
+    object_store::open_ahead();
+    facts::read_ahead();
+}
 pub use objects::warm::{frontend as shader_frontend, start as warm_objects};
 pub(crate) mod readback;
 pub mod loop_cap;

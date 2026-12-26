@@ -9623,8 +9623,8 @@ msgid "Skip Press Play"
 msgstr "Pular \"Press Play\""
 
 #: apps/pengvin/src/settings.rs
-msgid "Starts the title automatically when the window has focus."
-msgstr "Inicia o jogo automaticamente quando a janela está em foco."
+msgid "Opens straight into the newest save, unless a key is held."
+msgstr "Abre direto no save mais recente, a menos que uma tecla esteja pressionada."
 
 #: apps/pengvin/src/settings.rs
 msgid "All Add-Ons"

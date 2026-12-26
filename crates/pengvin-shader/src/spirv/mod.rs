@@ -28,7 +28,8 @@ mod image_indexed;
 pub mod indexed_abi;
 pub mod texel;
 mod loop_cap;
-pub use loop_cap::{LOOP_CAP_HEAD, LOOP_CAP_KEPT, LOOP_CAP_WORDS, LoopCap};
+pub use loop_cap::{LOOP_CAP_BLOCK, LOOP_CAP_HEAD, LOOP_CAP_KEPT, LOOP_CAP_WORDS, LoopCap};
+pub(crate) use loop_cap::{BUDGET, TURN};
 mod lower;
 pub(crate) use lower::{first_user_sgpr, param_places};
 pub(crate) mod raw_reflections;
@@ -407,13 +408,13 @@ pub fn checked_pixel_splits(
     cntl: &[u32],
     in_control: u32,
     opts: &ShaderOptions,
-) -> Result<Vec<(u8, u8)>, crate::ShaderError> {
+) -> Result<Option<Vec<(u8, u8)>>, crate::ShaderError> {
     let inputs = crate::native::checked_interpolation(code, cntl, in_control, opts.wave64)?;
     if !psin::may_split(&inputs, opts.ps_input_addr) {
-        return Ok(Vec::new());
+        return Ok(None);
     }
     let cfg = cfg::Cfg::from_decoded(inputs.instructions, code.len(), opts.wave64, 0);
-    Ok(psin::splits_wanted(cfg, cntl, in_control, opts))
+    Ok(Some(psin::splits_wanted(cfg, cntl, in_control, opts)))
 }
 
 pub use psin::unlinked_reads;

@@ -79,6 +79,7 @@ pub(crate) struct Options<'a> {
     pub fps: bool,
     pub waves: bool,
     pub marks: bool,
+    pub flips: bool,
     pub hold_s: u32,
     pub window_ms: u32,
     pub photos: bool,
@@ -315,7 +316,8 @@ impl Tour {
             tour.still(stop, live, window_ms);
             tour.task(Task::Passes { stop, frames: 10, programs: true });
             tour.line("freeze off");
-            tour.line("wait 3");
+            tour.task(Task::Stay { seconds: 3 });
+            tour.line(&format!("wait {}", place.wait_s.max(1)));
         }
         tour
     }
@@ -805,7 +807,7 @@ impl<'a> Driver<'a> {
 
     fn tour(&mut self, why: &str, off: &Off, culprits: &Off, marks: bool) -> Result<End, Failure> {
         let set = self.set(off);
-        let live = self.live(&set, culprits);
+        let live = if self.options.flips { self.live(&set, culprits) } else { Vec::new() };
         self.outcome(why, &set, marks, true, |driver| Tour::whole(&driver.options.stops, &live, driver.options.window_ms))
     }
 
@@ -1233,6 +1235,6 @@ pub(crate) fn stops() -> Vec<Stop> {
         ("busybeach", [2201.70, 1547.74, 2.58]),
     ]
     .into_iter()
-    .map(|(name, at)| Stop { name: name.to_owned(), at })
+    .map(|(name, at)| Stop { name: name.to_owned(), at, wait_s: 0 })
     .collect()
 }

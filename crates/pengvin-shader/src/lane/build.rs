@@ -530,6 +530,14 @@ impl<'a> Lane<'a> {
         }
     }
 
+    fn phi(&mut self, at: At, reg: Reg) -> V {
+        let phi = self.f.phi(at, reg.ty());
+        if matches!(reg, Reg::Word(_)) {
+            self.f.vectors.insert(phi);
+        }
+        phi
+    }
+
     fn fill(&mut self, at: At, reg: Reg, phi: V) -> V {
         let preds = self.f.blocks[at as usize].preds.clone();
         let mut args = Args::new();
@@ -570,7 +578,7 @@ impl<'a> Lane<'a> {
                 continue;
             }
             if !self.sealed[here as usize] {
-                let phi = self.f.phi(here, reg.ty());
+                let phi = self.phi(here, reg);
                 self.pending[here as usize].push((reg, phi));
                 break phi;
             }
@@ -583,7 +591,7 @@ impl<'a> Lane<'a> {
                     here = next;
                 }
                 _ => {
-                    let phi = self.f.phi(here, reg.ty());
+                    let phi = self.phi(here, reg);
                     self.defs[here as usize].insert(reg, phi);
                     break self.fill(here, reg, phi);
                 }

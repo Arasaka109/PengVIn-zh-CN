@@ -162,8 +162,8 @@ pengvin_core::section! {
         #[help = "Skipping more than the intro can leave TVs blank."]
         pub skip_bink: SkipBink = SkipBink::Intro,
         #[title = "Skip Press Play"]
-        #[help = "Starts the title automatically when the window has focus."]
-        pub skip_press_play: bool = false,
+        #[help = "Opens straight into the newest save, unless a key is held."]
+        pub skip_press_play: bool = true,
         #[title = "All Add-Ons"]
         #[help = "Every add-on reads as owned. Off, none does."]
         pub add_ons: bool = true,

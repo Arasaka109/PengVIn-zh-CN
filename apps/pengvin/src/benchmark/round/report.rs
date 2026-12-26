@@ -238,6 +238,9 @@ fn trail(launch: &Launch) -> Option<&str> {
 const PACES: [&str; 3] = ["lane", "wave", "group"];
 
 fn runaway(ended: &Runaway) -> String {
+    if ended.pace == pengvin_shader::spirv::LOOP_CAP_BLOCK {
+        return format!("{:08x} loop of block {} (per lane, seen {}x)", ended.program, ended.at, ended.times);
+    }
     let place = if ended.at == u32::MAX { "ray query".to_owned() } else { format!("loop at {:#x}", ended.at) };
     let pace = PACES.get(ended.pace as usize).copied().unwrap_or("?");
     let [left, right] = ended.compared;
@@ -1535,6 +1538,7 @@ pub(crate) fn words(round: &Round) -> Vec<(String, String)> {
     };
     let mut words = vec![("round.verdict".to_owned(), short(verdict)), ("round.performance".to_owned(), performance)];
     words.extend(round.stops.iter().enumerate().map(|(at, stop)| (format!("round.stop.{at}"), short(stop.name.clone()))));
+    words.extend(round.launches.iter().enumerate().map(|(at, launch)| (format!("round.launch.{}", at + 1), short(ended(launch)))));
     words.extend(round.arms.iter().enumerate().map(|(at, arm)| {
         let state = format!("{} {} {}", arm.key, if arm.on { "on" } else { "off" }, if arm.live { "live" } else { "launch" });
         (format!("round.arm.{at}"), short(state + match (arm.marked, arm.fix) {
@@ -1544,6 +1548,5 @@ pub(crate) fn words(round: &Round) -> Vec<(String, String)> {
             (false, false) => "",
         }))
     }));
-    words.extend(round.launches.iter().enumerate().map(|(at, launch)| (format!("round.launch.{}", at + 1), short(ended(launch)))));
     words
 }

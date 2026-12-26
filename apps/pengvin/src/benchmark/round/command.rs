@@ -12,6 +12,7 @@ use super::{CutShort, Round, Stop, report};
 use crate::run::failure::Failure;
 use crate::run::{self, driver, session::Asked};
 use crate::settings::{self, Flag, Precompile, Resolved, SettingsLayer};
+use crate::settings::measurement::{MOST_ENTRIES, fitting};
 use crate::setup::Step;
 
 const STANDARD: [&str; 7] = [
@@ -283,6 +284,7 @@ pub(crate) fn run(args: &Args) -> anyhow::Result<ExitCode> {
         fps: args.fps,
         waves: args.waves,
         marks: true,
+        flips: true,
         hold_s: 60,
         window_ms: 2500,
         photos: true,
@@ -356,7 +358,7 @@ pub(crate) fn measure(inputs: &Instruments, precompile: Precompile) -> anyhow::R
         .points
         .iter()
         .enumerate()
-        .filter_map(|(at, point)| Some(Stop { name: format!("point{at}"), at: point.position? }))
+        .filter_map(|(at, point)| Some(Stop { name: format!("point{at}"), at: point.position?, wait_s: point.wait_ms.div_ceil(1000) }))
         .collect();
     let options = Options {
         asked: &asked,
@@ -369,6 +371,7 @@ pub(crate) fn measure(inputs: &Instruments, precompile: Precompile) -> anyhow::R
         fps: false,
         waves: number("round.waves", 0) != 0,
         marks: number("round.marks", 1) != 0,
+        flips: number("round.flips", 1) != 0,
         hold_s: number("round.hold", 60),
         window_ms: number("round.window", 2500),
         photos: false,
@@ -390,9 +393,9 @@ pub(crate) fn measure(inputs: &Instruments, precompile: Precompile) -> anyhow::R
     driver.machine(facts);
     let Finished { round, lines, whole, lost, complete } = driver.run().map_err(failed)?;
     let short = complete == Some(false);
-    let mut configuration = round.settings.clone();
-    let room = 256usize.saturating_sub(configuration.len());
-    configuration.extend(report::words(&round).into_iter().take(room));
+    let words = report::words(&round);
+    let mut configuration = fitting(round.settings.clone(), MOST_ENTRIES.saturating_sub(words.len()));
+    configuration.extend(words.into_iter().take(MOST_ENTRIES));
     if inputs.configuration {
         run::emit(Event::Readings { data: Readings { configuration, ..Readings::default() } });
     }

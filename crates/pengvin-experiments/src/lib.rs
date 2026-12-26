@@ -415,8 +415,14 @@ impl Differing {
     /// The driver to build for every setup, if they need one each. `radv` and `named` are the author's: build RADV even
     /// from equal patches, and take a setup's patch from a revision.
     fn driver(&self, target: &Target, radv: bool, named: bool) -> Result<Option<Driver>> {
+        ensure!(
+            !(target.proprietary() && (named || radv)),
+            "NVIDIA's own driver doesn't use patches/mesa.patch. Remove `mesa` from every setup."
+        );
         let vendor = target.only();
-        let runs = |driver| vendor.is_none_or(|only| only == Vendor::of(driver));
+        let runs = |driver| {
+            vendor.is_none_or(|only| only == Vendor::of(driver)) && !(driver == Driver::Nvk && target.proprietary())
+        };
         Ok(match (self.radv && runs(Driver::Radv), self.nvk && runs(Driver::Nvk)) {
             _ if radv => Some(Driver::Radv),
             (true, true) => bail!(
@@ -441,6 +447,7 @@ impl Differing {
 fn distinct(sources: &source::Composer, target: &Target, plan: &Plan, trees: &[String], patches: &[Vec<u8>]) -> Result<()> {
     let driver = match target.only() {
         Some(Vendor::Amd) => Some(Driver::Radv),
+        Some(Vendor::Nvidia) if target.proprietary() => None,
         Some(Vendor::Nvidia) => Some(Driver::Nvk),
         Some(Vendor::Intel | Vendor::Other) => None,
         None => return Ok(()),

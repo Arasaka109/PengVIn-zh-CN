@@ -457,6 +457,11 @@ pub fn story_saves_made() -> u64 {
 
 /// Set once the launch has made the playthrough with the newest save the active one.
 static CONTINUED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static HAS_SAVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+pub fn launch_save() -> Option<bool> {
+    HAS_SAVE.get().copied()
+}
 
 /// Makes the playthrough with the newest story save of all the active one, showing that save's page, so the title's
 /// own pick of its newest save is that one: an empty playthrough left active would start the story over. Gives the
@@ -930,7 +935,9 @@ impl Provider {
         mod_saves::serve_read_now(read_now);
         // Once a launch, before the title lists a save: Start on the boot screen loads the newest save it sees.
         if !CONTINUED.swap(true, std::sync::atomic::Ordering::SeqCst) {
-            match continue_in(&root) {
+            let newest = continue_in(&root);
+            let _ = HAS_SAVE.set(matches!(newest, Ok(Some(_))));
+            match newest {
                 Ok(newest) => tracing::info!(?newest, "the launch continues from the newest story save"),
                 Err(e) => tracing::warn!(%e, "the launch's playthrough could not be set"),
             }
@@ -1102,6 +1109,7 @@ fn read_version(c: &Container, names: Option<Vec<String>>, keep: bool) -> Result
     if story_save(&c.name) && names.iter().any(|name| name == "Save Game Data") {
         tracing::info!(slot = %c.name, "game save: reading story data");
         pengvin_runtime::script_hook::story_save_loaded();
+        super::dstorage::save_chosen();
     }
     let blobs = names
         .into_iter()

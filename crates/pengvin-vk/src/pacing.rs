@@ -152,6 +152,8 @@ struct State {
     /// The most frames a second `display.menu_frame_rate` allows on a menu page, 0 for no limit of its own.
     menu_limit: u32,
     benchmark_uncapped: bool,
+    hurries: bool,
+    last_seen: u64,
     origin_phase: u64,
     sim_phase: u64,
     /// When the present before was authorised.
@@ -181,6 +183,8 @@ impl State {
             menu_refresh_ns: 0,
             menu_limit: 0,
             benchmark_uncapped: false,
+            hurries: false,
+            last_seen: 0,
             origin_phase: 0,
             sim_phase: 0,
             last_present: 0,
@@ -198,11 +202,11 @@ impl State {
     }
 
     fn waits_on_screen(&self) -> bool {
-        self.schedule.aim_enabled() && !self.silent
+        self.schedule.aim_enabled() && !self.silent && !self.hurries
     }
 
     fn interval(&self) -> u64 {
-        if self.benchmark_uncapped {
+        if self.benchmark_uncapped || self.hurries {
             return 0;
         }
         let limit = 1_000_000_000u64.checked_div(self.menu_limit.into()).unwrap_or(0);
@@ -362,6 +366,31 @@ impl Policy {
 
     pub(crate) fn set_benchmark_uncapped(&self, active: bool) {
         self.state().benchmark_uncapped = active;
+    }
+
+    fn set_hurries(&self, hurries: bool) {
+        let mut st = self.state();
+        if st.hurries != hurries {
+            st.hurries = hurries;
+            st.origin_phase = 0;
+            st.sim_phase = 0;
+            st.schedule.clear_target();
+            drop(st);
+            self.presented.notify_all();
+        }
+    }
+
+    pub fn passes_unseen(&self) -> bool {
+        let mut st = self.state();
+        if !st.hurries {
+            return false;
+        }
+        let now = self.clock.now();
+        let passes = now.saturating_sub(st.last_seen) < SEEN_EVERY_NS;
+        if !passes {
+            st.last_seen = now;
+        }
+        passes
     }
 
     pub(crate) fn set_asked(&self, asked: Option<u64>) {
@@ -829,6 +858,15 @@ static DREW_UNTIL: AtomicU64 = AtomicU64::new(0);
 static RESTED_NS: AtomicU64 = AtomicU64::new(0);
 static FRAME_NS: AtomicU64 = AtomicU64::new(0);
 const STALLED_NS: u64 = 100_000_000;
+const SEEN_EVERY_NS: u64 = 16_000_000;
+
+static HURRIES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn hurry(hurries: bool) {
+    if HURRIES.swap(hurries, Ordering::AcqRel) != hurries {
+        policy().set_hurries(hurries);
+    }
+}
 const SPARE_NS: u64 = 1_000_000;
 
 fn drawing_began(now: u64) {
@@ -852,6 +890,9 @@ pub fn drawing() -> bool {
 }
 
 pub fn render_room(spent: std::time::Duration) -> Option<std::time::Duration> {
+    if HURRIES.load(Ordering::Relaxed) {
+        return None;
+    }
     let since = DRAWING_SINCE.load(Ordering::Relaxed);
     let last = if since != 0 { since } else { DREW_UNTIL.load(Ordering::Relaxed) };
     let (rested, frame) = (RESTED_NS.load(Ordering::Relaxed), FRAME_NS.load(Ordering::Relaxed));

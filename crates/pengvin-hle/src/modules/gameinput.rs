@@ -2459,6 +2459,7 @@ fn report_frontend_menu(in_menu: bool) {
     let Some((in_menu, n)) = lock(&FRONTEND_MENU).observe(in_menu) else {
         return;
     };
+    pengvin_game::loading::awaits_the_player(in_menu);
     pengvin_gpu::d3d12x::shader_frontend(in_menu);
     tracing::info!(
         target: HOST_LOG,
@@ -2759,6 +2760,19 @@ pub fn landing_attached(page: usize, benchmark: bool, skip: bool) {
         pengvin_runtime::hud::set_landing_hint(Some(benchmark_availability()));
     }
     event.finish(pengvin_runtime::script_hook::request_benchmark_from);
+}
+
+static PAD_HELD: AtomicBool = AtomicBool::new(false);
+
+pub fn input_held() -> bool {
+    PAD_HELD.load(Ordering::Relaxed)
+        || pengvin_win32::window::focused() && !pengvin_win32::window::keys_down().is_empty()
+}
+
+pub fn boot_screen_passed() {
+    lock(&MENU_SCRIPT).2 = true;
+    pengvin_gpu::splash::pass();
+    pengvin_gpu::d3d12x::shader_frontend(false);
 }
 
 pub fn landing_detached(page: usize) {
@@ -3225,6 +3239,7 @@ mod x11_host {
             let keys_seq = mouse::next_snapshot_seq();
             let mut real = if focused { window::keys_down() } else { Vec::new() };
             let host_keys = focused.then(|| (keys_seq, real.clone()));
+            PAD_HELD.store(host.iter().any(|(_, pad)| pad.buttons != 0), Ordering::Relaxed);
             self.held_exit(focused, &real, &host);
             // Buttons the title never sees, per pad, for mods.
             let extras: Vec<(u64, u32)> = if pengvin_runtime::mods::is_active() {

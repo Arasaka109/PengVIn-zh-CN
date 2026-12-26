@@ -64,7 +64,7 @@ impl RecentCloses {
             return;
         }
         let recent = &mut self.recent[lane];
-        if recent.len() == 256 {
+        if recent.len() == crate::vk::trail::TAKES {
             recent.pop_front();
         }
         recent.push_back(RecentClose { closed, value, cmd: crate::vk::tape::handle(cmd) });
@@ -873,7 +873,15 @@ pub(super) fn stopped_at() -> String {
         let (program, call) = play::named(pass).map_or((0, 0), |(program, place)| (program, place.call));
         format!("{pass} [{program:08x} call {call}]")
     };
-    let passes = stuck.iter().map(|stuck| format!("{} waits for {}, {} of {} ended", name(stuck.pass), name(stuck.awaited), stuck.ended, stuck.jobs));
+    let passes = stuck.iter().map(|stuck| {
+        let waiter = name(stuck.pass);
+        let awaited = name(stuck.awaited);
+        if stuck.state == crate::vk::stalls::NvkStuckPass::UNREAD {
+            format!("{waiter} waits for {awaited}, whose end could not be read")
+        } else {
+            format!("{waiter} waits for {awaited}, {} of {} ended", stuck.ended, stuck.jobs)
+        }
+    });
     let left = super::frame::stood::left(0, 4);
     let left = left.iter().map(|left| format!("{:?} {:08x} call {} started", left.passed.kind, left.passed.program, left.passed.place.call));
     let programs = super::last_binds::waiting().into_iter().map(|id| format!("{id:08x}"));
