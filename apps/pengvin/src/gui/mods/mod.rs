@@ -659,7 +659,7 @@ impl App {
         self.mods_ui().set_build_busy(false);
         self.mods_ui().set_working(s(""));
         match result {
-            Ok(()) if spec.switched_on(root) => {
+            Ok(()) if spec.switched_on(root, crate::install::runs_nightly()) => {
                 self.app().set_message(s(""));
                 self.fill_mods(Some(spec.listed()));
             }

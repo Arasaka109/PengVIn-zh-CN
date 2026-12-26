@@ -117,6 +117,11 @@ pub fn runs_installed() -> bool {
     running.is_some() && running == installed().map(|installed| installed.exe)
 }
 
+pub fn runs_nightly() -> bool {
+    let running = std::env::current_exe().and_then(std::fs::canonicalize).ok();
+    running.as_deref().and_then(Path::parent).is_some_and(|folder| channel_of(folder, short(revision::COMMIT)) == Channel::Unstable)
+}
+
 pub(crate) fn short(commit: &str) -> &str {
     commit.get(..12).unwrap_or(commit)
 }
