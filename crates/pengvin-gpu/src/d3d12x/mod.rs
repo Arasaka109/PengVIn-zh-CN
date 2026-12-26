@@ -2,6 +2,7 @@ pub(crate) use pengvin_vk::d3d12x::accounts;
 pub(crate) use pengvin_vk::d3d12x::usage;
 pub(crate) mod backend;
 pub(crate) mod barriers;
+mod binoculars;
 pub mod waves;
 mod frame;
 mod fog_tiles;

@@ -269,6 +269,9 @@ fn output_rows() -> &'static Labelled<Option<Output>> {
     output_rows_at(aspect_ratio())
 }
 
+static RAY_REGENERATION: AtomicBool = AtomicBool::new(false);
+static FULL_REFLECTIONS: AtomicBool = AtomicBool::new(false);
+
 static SEEDED: std::sync::Once = std::sync::Once::new();
 
 /// The shared settings as the run resolved them, once.
@@ -295,6 +298,8 @@ pub(super) fn seed() {
         pengvin_gpu::external::water::set(of.water_filter());
         FogSmoothing::at(of.fog_smoothing()).apply();
         MenuFrameRate::at(of.menu_frame_rate()).apply();
+        RAY_REGENERATION.store(of.ray_regeneration(), Ordering::SeqCst);
+        FULL_REFLECTIONS.store(display.full_reflections, Ordering::SeqCst);
         DEPTH_OF_FIELD.store(of.depth_of_field(), Ordering::SeqCst);
         ADVANCED_GRAPHICS.store(of.advanced_graphics(), Ordering::SeqCst);
         let boot = Applied {
@@ -647,7 +652,7 @@ fn set_gamma(v: f32, write: Write) {
     change(GAMMA);
     write.save(shared::GAMMA, crate::settings::Gamma::new(v as u32).ok());
 }
-/// The FOV row of `cam`: horizontal degrees at 16:9, 0 = "Game default" (nothing written).
+/// The FOV row of `cam`: horizontal degrees at 16:9, 0 = "Title Default" (nothing written).
 pub fn fov_degrees(cam: Cam) -> u32 { FOV_DEGREES[cam as usize].load(Ordering::Relaxed) }
 fn set_fov_degrees(cam: Cam, deg: u32, write: Write) {
     let deg = write.adjust(deg, gameplay_fov::snap_degrees);
@@ -753,6 +758,9 @@ pub fn dlss_preset() -> i32 {
     let (sr, rr) = dlss_selection();
     model_index(sr, rr)
 }
+
+/// Whether the row `v` picks Ray Reconstruction.
+pub fn dlss_reconstructs(v: i32) -> bool { dlss_rows().rows.value(v).ray() }
 
 pub fn dlss_last() -> i32 { dlss_rows().rows.last() }
 pub fn dlss_label(v: i32) -> Option<&'static [u8]> { dlss_rows().labels.get(v as usize).copied() }
@@ -882,7 +890,7 @@ fn set_frame_gen_backend(v: i32, write: Write) {
     }
 }
 pub fn frame_gen_backend_name(v: i32) -> &'static str {
-    match v { 1 => "FSR", 2 => "DLSS Lite", 3 => "DLSS Full", 4 => "XeFG", 5 => "Apex NR", _ => "Off" }
+    FrameGeneration::at(v).label()
 }
 
 fn available_frame_start(row: i32) -> i32 {
@@ -1055,6 +1063,18 @@ live! {
         |v| dlssnr::edit_controls(|c| c.history_f16 = v);
     COLOUR_FILTER: colour_filter, set_colour_filter,
         bool, pengvin_gpu::vk::compose::grade::enabled(), Some, pengvin_gpu::vk::compose::grade::set;
+    RAY_REGENERATION: ray_regeneration, set_ray_regeneration,
+        bool, RAY_REGENERATION.load(Ordering::Relaxed), Some, |v| {
+            RAY_REGENERATION.store(v, Ordering::SeqCst);
+            apply_regeneration();
+        };
+    REGENERATION_QUALITY: regeneration_quality, set_regeneration_quality,
+        i32, shared::running_quality(rr::filters_at), |v| Some(shared::quality_of(v)), |v: pengvin_game::resolution::Fsr4Preset| rr::filter_scale(v.scale());
+    FULL_REFLECTIONS: full_reflections, set_full_reflections,
+        bool, FULL_REFLECTIONS.load(Ordering::Relaxed), Some, |v| {
+            // The title makes the pictures of its reflections anew, as for another upscaler.
+            if FULL_REFLECTIONS.swap(v, Ordering::SeqCst) != v { super::ultrawide::ask_upscaler(); }
+        };
     WINDOW_GLASS: window_glass, set_window_glass,
         bool, rr::glass().on, Some, |v| rr::edit_glass(|glass| glass.on = v);
     WINDOW_GLASS_STRENGTH: window_glass_strength, set_window_glass_strength,
@@ -1266,6 +1286,25 @@ fn apply_ray_tracing() {
     pengvin_gpu::hud::set_ray_tracing(mode.shown(on));
     pengvin_gpu::host_rt::parts::set_parts_off(off);
     super::engine::mark_engine_dirty(GI);
+    apply_regeneration();
+    super::ultrawide::ask_reflections();
+}
+
+/// Runs Ray Regeneration while it is picked, something is ray traced and Ray Reconstruction does not do its work.
+pub(super) fn apply_regeneration() {
+    if !rr::attached() {
+        return;
+    }
+    use pengvin_gpu::host_rt::parts::Part;
+    const ALL: u32 = Part::Reflections.bit() | Part::Lighting.bit() | Part::Shadows.bit();
+    let mode = ray_tracing_mode();
+    let traced = pengvin_gpu::host_rt::ray_tracing_loaded() && mode != RayTracing::Minimal
+        && crate::settings::parts_off(mode, [0, 1, 2].map(ray_traced)) != ALL;
+    let running = super::ultrawide::running_upscaler().map_or_else(upscaler_backend, |(backend, _)| backend);
+    // A pick that waits for the next launch changes nothing yet.
+    let reconstruction = if pengvin_hle::modules::fidelityfx::switching() { dlss_selection().1 } else { crate::settings::get().display.ray_reconstruction };
+    let reconstructed = super::gpu_caps::upscaler(running) == Upscaler::Dlss && reconstruction.active().is_some();
+    rr::switch(ray_regeneration() && traced && !reconstructed);
 }
 
 /// Whether shadows are traced for the whole run, where the title's own shadows are: it picks between them and its shadow

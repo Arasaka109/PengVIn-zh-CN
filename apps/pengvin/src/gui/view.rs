@@ -24,6 +24,7 @@ use crate::run::Outcome;
 use crate::run::bus::{Bus, Cause, Link};
 use crate::run::driver::{self, Driver};
 use crate::run::failure::Failure;
+use crate::run::nouveau;
 use crate::run::plan::{Note, Plan};
 use crate::run::preview::{self, Stage};
 use crate::run::record::{self, Last};
@@ -47,6 +48,8 @@ pub struct Loaded {
     pub neural_installed: bool,
     pub native_dlss: bool,
     pub preview: Option<Stage>,
+    /// The firmware folder that a card runs much slower without after the switch, when the system lacks it.
+    pub slower_without: Option<String>,
     /// How the card the title runs on reaches the CPU, when it hangs off a PCIe link.
     pub bus: Option<Bus>,
     pub components: Vec<Status>,
@@ -107,11 +110,13 @@ impl Snapshot {
                 selected.is_none_or(|card| card.vendor == gpu.vendor && Some(card.device) == gpu.device_id())
                     && driver::rdna4(gpu)
             });
+            let preview = preview::stage(&resolved.settings, &driver, &gpus, install::stable_release());
             Loaded {
                 neural_candidate: supported,
                 neural_installed: pengvin_gpu::vk::dlssnr::installed(&resolved.settings.paths.dlssnr()),
                 native_dlss: driver.dlss_files(&resolved.settings, &gpus).native,
-                preview: preview::stage(&resolved.settings, &driver, &gpus, install::stable_release()),
+                preview,
+                slower_without: (preview == Some(Stage::Switch)).then(|| nouveau::slower_without(&gpus)).flatten(),
                 entries,
                 resettable,
                 inherited_monitor,
@@ -280,13 +285,10 @@ fn entries(resolved: &Resolved, mut entries: Vec<Entry>, connectors: &[pengvin_l
                     _ => "",
                 };
             }
-            "audio.mute" => entry.title = en("Mute audio").to_owned(),
             "display.render_scale" => entry.help = en("Custom scale for built-in TAAU (0.5 to 1.0)."),
             "game" => entry.help = "",
-            "run.precompile" => entry.title = en("Before launch").to_owned(),
-            "display.hud_config" => entry.title = en("MangoHud file").to_owned(),
             shared::FRAME_INTERVAL => {
-                let mut options = vec![Choice::new(&Interval::Title, en("Title default"))];
+                let mut options = vec![Choice::new(&Interval::Title, pengvin_core::config::TITLE_DEFAULT)];
                 // The launcher's caps and the screen's whole-refresh ones, fastest first.
                 let mut rates: Vec<(String, f64)> = shared::RATES.iter().map(|&(label, ms)| (label.to_owned(), ms)).collect();
                 for fps in shared::screen_hz(connectors, display.monitor.as_ref().map(|m| m.as_str())).into_iter().flat_map(shared::refresh_caps) {
@@ -394,14 +396,8 @@ fn entries(resolved: &Resolved, mut entries: Vec<Entry>, connectors: &[pengvin_l
                 }
                 entry.help = en("After restart, reduces ray tracing noise on GeForce RTX or RDNA 2 and newer.");
             }
-            "display.dlss_preset" if display.ray_reconstruction.active().is_some() => entry.title = en("Fallback DLSS preset").into(),
+            "display.dlss_preset" if display.ray_reconstruction.active().is_some() => entry.title = en("Fallback DLSS Preset").into(),
             shared::UPSCALER_QUALITY => {
-                match display.upscaler {
-                    Upscaler::Xess => entry.title = en("XeSS quality").into(),
-                    Upscaler::Dlss => entry.title = en("DLSS quality").into(),
-                    Upscaler::Fsr3 | Upscaler::Fsr4 => entry.title = en("FSR quality").into(),
-                    _ => {}
-                }
                 if display.upscaler == Upscaler::Title {
                     entry.shape = Fsr4Preset::choices(display.upscaler);
                     if display.upscaler_quality == Fsr4Preset::UltraPerformance {
@@ -410,7 +406,7 @@ fn entries(resolved: &Resolved, mut entries: Vec<Entry>, connectors: &[pengvin_l
                 }
                 entry.help = match display.upscaler {
                     Upscaler::Off => en("Requires upscaling."),
-                    Upscaler::Title if display.render_scale.is_some() => en("Overridden by render scale."),
+                    Upscaler::Title if display.render_scale.is_some() => en("Overridden by Render Scale."),
                     Upscaler::Title if !resolved.settings.title.menu => en("Requires the PengVIn page in the pause menu (General)."),
                     _ => "",
                 };
@@ -536,8 +532,8 @@ pub(super) fn plain(value: &toml::Value) -> String {
 pub fn unset_choice(key: &str) -> Option<&'static str> {
     match key {
         shared::PERF_HUD_ALPHA => Some(en("Level default")),
-        shared::GAMMA => Some(en("Title default")),
-        _ if key.starts_with("display.fov_") => Some(en("Title default")),
+        shared::GAMMA => Some(pengvin_core::config::TITLE_DEFAULT),
+        _ if key.starts_with("display.fov_") => Some(pengvin_core::config::TITLE_DEFAULT),
         _ => None,
     }
 }
@@ -545,7 +541,7 @@ pub fn unset_choice(key: &str) -> Option<&'static str> {
 fn label(entry: &Entry) -> String {
     let Some(value) = &entry.value else {
         return match entry.key.as_str() {
-            shared::OUTPUT => en("Match monitor"),
+            shared::OUTPUT => shared::match_monitor(),
             key => unset_choice(key).unwrap_or(en("Unset")),
         }
         .to_owned();
@@ -699,7 +695,7 @@ pub fn checks(snapshot: &Snapshot) -> Vec<CheckItem> {
     let problems: &[Failure] = loaded.plan.as_ref().err().map_or(&[], Vec::as_slice);
     let mut checks: Vec<CheckItem> = problems.iter().map(|problem| {
         if matches!(problem, Failure::Driver(_)) && let Some(version) = loaded.driver.outdated(settings) {
-            let mut item = check(en("Vulkan driver"), en("NVIDIA {version} is too old. Install 615 or newer.").to_owned(), Mark::Problem, CheckAction::None);
+            let mut item = check(settings::title("driver.vulkan"), en("NVIDIA {version} is too old. Install 615 or newer.").to_owned(), Mark::Problem, CheckAction::None);
             item.detail_value = s(version);
             return item;
         }
@@ -710,18 +706,18 @@ pub fn checks(snapshot: &Snapshot) -> Vec<CheckItem> {
                     Some(path) if !path.is_dir() => short(path),
                     Some(_) => readable(problem.message(), &home),
                 };
-                (en("Title folder"), detail, CheckAction::ChooseGame)
+                (settings::title("game"), detail, CheckAction::ChooseGame)
             }
             Failure::Config(message) if let Some(why) = message.strip_prefix("input.key_binds: ") => {
-                (en("Key bindings"), why.to_owned(), CheckAction::Bindings)
+                (settings::title("input.key_binds"), why.to_owned(), CheckAction::Bindings)
             }
             Failure::Driver(_) if loaded.driver.mesa(settings) == Some(pengvin_core::mesa::Driver::Nvk) => {
-                (en("Vulkan driver"), en("Patched NVK not installed.").to_owned(), CheckAction::Setup)
+                (settings::title("driver.vulkan"), en("Patched NVK not installed.").to_owned(), CheckAction::Setup)
             }
             Failure::Driver(_) if loaded.driver.icd.as_deref() == Some(settings.paths.radv_icd().as_path()) => {
-                (en("Vulkan driver"), en("Patched RADV not installed.").to_owned(), CheckAction::Setup)
+                (settings::title("driver.vulkan"), en("Patched RADV not installed.").to_owned(), CheckAction::Setup)
             }
-            Failure::Driver(_) => (en("Vulkan driver"), readable(problem.message(), &home), CheckAction::None),
+            Failure::Driver(_) => (settings::title("driver.vulkan"), readable(problem.message(), &home), CheckAction::None),
             _ => ("PengVIn", readable(problem.message(), &home), CheckAction::None),
         };
         check(title, detail, Mark::Problem, action)
@@ -734,9 +730,9 @@ pub fn checks(snapshot: &Snapshot) -> Vec<CheckItem> {
     for note in loaded.plan.iter().flatten() {
         let (title, detail, action) = match note {
             Note::Graphics(Step::Mesa, _) if loaded.driver.mesa(settings) == Some(pengvin_core::mesa::Driver::Nvk) => {
-                (en("Vulkan driver"), en("Patched NVK rebuilds before launch."), CheckAction::Setup)
+                (settings::title("driver.vulkan"), en("Patched NVK rebuilds before launch."), CheckAction::Setup)
             }
-            Note::Graphics(Step::Mesa, _) => (en("Vulkan driver"), en("Patched RADV rebuilds before launch."), CheckAction::Setup),
+            Note::Graphics(Step::Mesa, _) => (settings::title("driver.vulkan"), en("Patched RADV rebuilds before launch."), CheckAction::Setup),
             Note::Graphics(Step::Dlss, _) if no_dlss => continue,
             Note::Graphics(step, _) => (step.title(), en("Installs before launch."), CheckAction::Setup),
             Note::Hud => ("MangoHud", en("Overlay not installed."), CheckAction::None),
@@ -782,13 +778,13 @@ pub fn checks(snapshot: &Snapshot) -> Vec<CheckItem> {
             _ => None,
         });
         checks.push(match lacking {
-            Some(1) => check(en("Title folder"), en("1 file missing.").to_owned(), Mark::Note, CheckAction::None),
+            Some(1) => check(settings::title("game"), en("1 file missing.").to_owned(), Mark::Note, CheckAction::None),
             Some(lacking) => {
-                let mut item = check(en("Title folder"), en("{count} files missing.").to_owned(), Mark::Note, CheckAction::None);
+                let mut item = check(settings::title("game"), en("{count} files missing.").to_owned(), Mark::Note, CheckAction::None);
                 item.detail_value = s(lacking.to_string());
                 item
             }
-            None => check(en("Title folder"), short(game), Mark::Ok, CheckAction::None),
+            None => check(settings::title("game"), short(game), Mark::Ok, CheckAction::None),
         });
     }
     if !problems.iter().any(|problem| matches!(problem, Failure::Driver(_)))
@@ -796,7 +792,7 @@ pub fn checks(snapshot: &Snapshot) -> Vec<CheckItem> {
     {
         let (driver, mark) = driver(loaded.driver.family);
         let action = if loaded.preview_driver() { CheckAction::NvidiaDriver } else { CheckAction::None };
-        checks.push(check(en("Vulkan driver"), driver.to_owned(), mark, action));
+        checks.push(check(settings::title("driver.vulkan"), driver.to_owned(), mark, action));
     }
     checks.extend(loaded.bus.as_ref().map(card));
     checks
@@ -836,7 +832,7 @@ fn card(bus: &Bus) -> CheckItem {
         short.push(CheckPart { title: s(lanes), detail: s(detail), detail_value: s(lanes_short.cause_value), mark: Mark::Note });
     }
     CheckItem {
-        title: s(en("Graphics card")),
+        title: s(settings::title("driver.gpu")),
         detail: s(bar.map(|bar| said(bar, &[])).into_iter().chain(lanes).collect::<Vec<_>>().join(" · ")),
         detail_value: SharedString::default(),
         mark: if short.is_empty() { Mark::Ok } else { Mark::Note },
@@ -1107,7 +1103,7 @@ pub fn searching(query: &str) -> bool {
 pub fn rows<'a>(entries: impl IntoIterator<Item = &'a Entry>, groups: &[&str], group: &str, query: &str) -> Vec<(&'a Entry, String)> {
     let searching = searching(query);
     let entries: Vec<&Entry> = entries.into_iter().collect();
-    // The title's own graphics settings show under "Show advanced"; a search finds them either way.
+    // The title's own graphics settings show under "Show Advanced"; a search finds them either way.
     let advanced = entries
         .iter()
         .any(|entry| entry.key == "display.advanced_graphics" && entry.value == Some(toml::Value::Boolean(true)));

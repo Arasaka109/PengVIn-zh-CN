@@ -1,5 +1,5 @@
 use std::fmt;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use pengvin_probe::{Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -910,8 +910,19 @@ mod linux_backends {
     }
 }
 
+/// Whether the sound was muted (1) or not (0) since the title started; 2 while it is as the settings had it.
+static MUTED: AtomicU8 = AtomicU8::new(2);
+
+/// Mutes everything the title plays, or plays it again.
+pub fn mute(on: bool) {
+    MUTED.store(on.into(), Ordering::Relaxed);
+}
+
 fn muted() -> bool {
-    crate::settings::settings().mute
+    match MUTED.load(Ordering::Relaxed) {
+        2 => crate::settings::try_settings().is_some_and(|settings| settings.mute),
+        on => on == 1,
+    }
 }
 
 const ANSWERS_WITHIN: Duration = Duration::from_secs(2);
@@ -1318,7 +1329,7 @@ impl AudioSink {
         source: &'static str,
     ) -> Result<Self, SinkError> {
         spec.validate()?;
-        let native = backend.map_or_else(|| !muted(), |kind| kind == SinkBackend::PipeWirePulse);
+        let native = backend.is_none_or(|kind| kind == SinkBackend::PipeWirePulse);
         let reopen: Option<BackendFactory> = match backend {
             None if native => Some(Box::new(move || {
                 open_backend(spec, None)
@@ -1373,7 +1384,8 @@ impl AudioSink {
 
         // PipeWire's realtime thread drives the consumer when the native stream opens; the worker
         // then only watches for the stream failing.
-        let native = if want_native {
+        let silent = reopen.is_some() && muted();
+        let native = if want_native && !silent {
             match pw_native::open(spec, Arc::clone(&shared)) {
                 Ok(handle) => Some(handle),
                 Err(reason) => {
@@ -1437,6 +1449,8 @@ impl AudioSink {
                     .then(|| Instant::now() + backoff);
                 let mut backend = backend.unwrap_or_else(|| Box::new(NullBackend::new(spec)));
                 let mut probe: Option<JoinHandle<Option<pw_native::Connection>>> = None;
+                // Opened muted: nothing is connected until the sound is turned on.
+                let mut silent = silent;
                 let period_frames = spec.period_frames as usize;
                 let channels = spec.channels as usize;
                 let mut period_buf = vec![0.0_f32; period_frames * channels];
@@ -1493,7 +1507,15 @@ impl AudioSink {
                         next_reopen = None;
                         continue;
                     }
-                    if let Some(deadline) = next_reopen
+                    if silent {
+                        next_reopen = Some(Instant::now());
+                        if !muted() {
+                            silent = false;
+                            if want_native {
+                                probe = pw_native::retry(spec);
+                            }
+                        }
+                    } else if let Some(deadline) = next_reopen
                         && probe.is_none() && Instant::now() >= deadline
                     {
                         if let Some(factory) = reopen.as_mut() {
@@ -1525,7 +1547,7 @@ impl AudioSink {
                     }
 
                     let volume = f32::from_bits(thread_shared.volume_bits.load(Ordering::Relaxed));
-                    let muted = thread_shared.muted.load(Ordering::Relaxed);
+                    let muted = thread_shared.muted.load(Ordering::Relaxed) || muted();
                     apply_volume_and_mute(&mut period_buf, volume, muted);
 
                     if let Err(err) = backend.write_period(&period_buf, period_frames) {
@@ -1661,6 +1683,9 @@ impl AudioSink {
         drop(ring);
         if refill {
             self.shared.call_back();
+        }
+        if check_silence {
+            pw_native::pass_written(&self.shared);
         }
         if written > 0 {
             let samples = &interleaved[..written * usize::from(self.spec.channels)];

@@ -368,7 +368,8 @@ unsafe extern "win64" fn push_binding_bool(this: *mut PengBoolItem, path: usize)
                 Some(ConfigKind::Bool { value, .. }) => Some(value),
                 _ => None,
             },
-            Source::Graphics(_) | Source::Playthrough => None,
+            Source::Graphics(sid) => graphics::row(sid).and_then(|row| row.on),
+            Source::Playthrough => None,
         };
         item.show(value.map_or(item.value, u8::from), path, push_bool, |x, y| u8::from(x != y), u8::max);
     }
@@ -448,6 +449,8 @@ unsafe extern "win64" fn on_changed_bool(obs_at_60: usize) {
         if let Some(runtime) = pengvin_runtime::mods::live() {
             runtime.set_config_bool(mods::mod_config_id(sid), v);
         }
+    } else if let Source::Graphics(sid) = item.source {
+        edit_row(sid, || graphics::switch(sid, v));
     } else if let Some(setting) = setting {
         setting.set_on(v);
     }
@@ -612,11 +615,14 @@ fn graphics_lock(sid: u32, pinned: bool) -> Option<u32> {
         .flatten()
 }
 
-/// A graphics row is a stepper over its list; a locked one is greyed out, the footer naming why.
+/// A graphics row is a switch or a stepper over its list; a locked one is greyed out, the footer naming why.
 pub(super) fn graphics_item(sid: u32, row: &MenuRow) -> *mut u8 {
     let index = sid - FIRST_SID;
     let last = row.labels.len() as i32 - 1;
     let desc = graphics_desc(sid, row.selected);
+    if let Some(on) = row.on {
+        return bool_item(H_GFX_TITLE + index, desc, Source::Graphics(sid), on, graphics_lock(sid, row.pinned));
+    }
     let header = make_header(
         (&raw const VT_INT_MAIN).cast(), H_GFX_TITLE + index, desc, 0, graphics_lock(sid, row.pinned), TPL_INT, 0,
     );

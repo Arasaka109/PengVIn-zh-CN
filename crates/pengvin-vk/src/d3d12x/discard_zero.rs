@@ -429,8 +429,8 @@ pub fn full_reflections(on: bool) {
 
 /// Ray Regeneration stands in for the pass that writes the traced half of the title's full size reflections, and reads
 /// what that pass leaves as empty.
-pub fn regenerated() {
-    TITLE.regenerated.store(true, Ordering::Relaxed);
+pub fn regenerated(on: bool) {
+    TITLE.regenerated.store(on, Ordering::Relaxed);
 }
 
 pub fn sizes() -> ((u32, u32), (u32, u32)) {

@@ -155,10 +155,6 @@ pub(crate) fn trace_only(code: &mut [u8]) -> Option<()> {
     Some(())
 }
 
-pub(crate) fn installed() -> bool {
-    PROVIDER.get().is_some()
-}
-
 pub(crate) fn wants(role: Role) -> bool {
     match role {
         Role::Waves => return super::water::enabled(),
@@ -167,7 +163,7 @@ pub(crate) fn wants(role: Role) -> bool {
         Role::FogRays(step) => return step == Step::LastLamps && super::every::runs(),
         _ => {}
     }
-    active(role.part()) && (installed() || role == Role::Reflections && guides::native_enabled())
+    active(role.part()) && (attached() && on() || role == Role::Reflections && guides::native_enabled())
 }
 
 pub(super) fn active(part: Part) -> bool {
@@ -184,7 +180,35 @@ static SCALE: AtomicU32 = AtomicU32::new(50);
 
 /// The share of each side of the picture that full size rays are filtered at.
 pub fn filter_scale(scale: f32) {
-    SCALE.store((scale * 100.0).round() as u32, Ordering::Relaxed);
+    SCALE.store(hundredths(scale), Ordering::Relaxed);
+}
+
+pub fn filters_at(scale: f32) -> bool {
+    SCALE.load(Ordering::Relaxed) == hundredths(scale)
+}
+
+fn hundredths(scale: f32) -> u32 {
+    (scale * 100.0).round() as u32
+}
+
+/// Whether the filter runs. The title's own do while it is off.
+static ON: AtomicBool = AtomicBool::new(false);
+
+pub fn on() -> bool {
+    ON.load(Ordering::Relaxed)
+}
+
+pub fn switch(on: bool) {
+    if ON.swap(on, Ordering::Relaxed) == on {
+        return;
+    }
+    crate::d3d12x::discard_zero::regenerated(on);
+    // What it keeps of the picture is out of date by the time it runs again, and takes much of the card's memory.
+    let released = provider().map(|mut state| state.effects.each_mut().map(Effect::release));
+    drop(released);
+    *halved() = None;
+    *enlarged() = None;
+    tracing::info!(on, "AMD Ray Regeneration switched");
 }
 
 /// Whether the filter is there to run.
@@ -290,7 +314,6 @@ impl Bridge {
 
     pub fn install(self, api: Api) -> Result<(), String> {
         let _ = crate::hud::RAY_REGENERATION.set(shown);
-        crate::d3d12x::discard_zero::regenerated();
         PROVIDER
             .set(Mutex::new(Provider {
                 bridge: self,
@@ -307,6 +330,8 @@ struct Context {
     destroy: Destroy,
     signal: u32,
     size: [u32; 2],
+    /// Of the filter's picture, in hundredths. Only `PICKED` has one of its own.
+    scale: u32,
 }
 
 impl Drop for Context {
@@ -424,6 +449,9 @@ pub fn unavailable() {
 }
 
 fn shown() -> Option<(&'static str, &'static str)> {
+    if PROVIDER.get().is_some() && !on() {
+        return None;
+    }
     if PROVIDER.get().is_none() {
         return UNAVAILABLE.load(Ordering::Relaxed).then_some(("Unavailable", ""));
     }
@@ -1047,6 +1075,15 @@ impl Effect {
         }
     }
 
+    /// Forgets what it knows of the picture. The context goes once no work of the card needs it.
+    fn release(&mut self) -> (Option<Arc<Context>>, Option<Inputs>) {
+        self.previous = None;
+        self.unresolved = 0;
+        self.refused = 0;
+        self.reported = None;
+        (self.current.take(), self.unfinished.take())
+    }
+
     fn fail(&mut self, why: &Refusal) {
         self.api = Err(why.clone());
         self.current = None;
@@ -1087,7 +1124,8 @@ impl Effect {
             return Err("it needs FP8 cooperative matrices or mixed dot products, linear derivatives, full subgroups of a chosen size and push descriptors".into());
         }
         let Inputs { size, signal, .. } = input;
-        if self.current.as_ref().is_none_or(|c| c.size != size || c.signal != signal) {
+        let scale = if signal == PICKED { SCALE.load(Ordering::Relaxed) } else { 100 };
+        if self.current.as_ref().is_none_or(|c| c.size != size || c.signal != signal || c.scale != scale) {
             let mut handle = 0;
             tracing::info!(?size, part, matrices, "AMD Ray Regeneration: creating context");
             let created = check(unsafe {
@@ -1098,7 +1136,7 @@ impl Effect {
                     size[0],
                     size[1],
                     signal,
-                    SCALE.load(Ordering::Relaxed) as f32 / 100.0,
+                    scale as f32 / 100.0,
                     u32::from(matrices),
                     sibling.map_or(0, |context| context.handle),
                     &mut handle,
@@ -1108,7 +1146,7 @@ impl Effect {
                 self.fail(&why);
                 return Err(why);
             }
-            self.current = Some(Arc::new(Context { handle, destroy: bridge.destroy, signal, size }));
+            self.current = Some(Arc::new(Context { handle, destroy: bridge.destroy, signal, size, scale }));
             self.previous = None;
         }
         let (frame, lost) = input.frame(self.previous.as_ref()).ok_or("its camera cannot be inverted")?;
@@ -1152,7 +1190,7 @@ fn capture_hit(cmd: VkCommandBuffer, global: u32, pass: u32) -> Option<()> {
 }
 
 pub(super) fn rebuilds() -> bool {
-    provider().is_some_and(|state| state.effects[Part::Reflections as usize].api.is_ok())
+    on() && provider().is_some_and(|state| state.effects[Part::Reflections as usize].api.is_ok())
 }
 
 pub(super) fn rebuild(cmd: VkCommandBuffer, global: u32, pass: u32, layer: Layer, traced: impl FnOnce() -> Result<Traced, String>) -> bool {
@@ -1160,7 +1198,7 @@ pub(super) fn rebuild(cmd: VkCommandBuffer, global: u32, pass: u32, layer: Layer
 }
 
 pub(crate) fn traced(part: Part) {
-    if let Some(mut state) = provider() {
+    if on() && let Some(mut state) = provider() {
         state.effects[part as usize].trace();
     }
 }
@@ -1236,7 +1274,7 @@ pub(crate) fn record(cmd: VkCommandBuffer, global: u32, pass: u32, role: Role, r
 }
 
 fn filter(cmd: VkCommandBuffer, role: Role, retrace: Result<Option<impl FnOnce()>, &'static str>, read: impl FnOnce() -> Result<Inputs, Refusal>) -> bool {
-    let Some(mut state) = provider() else {
+    let Some(mut state) = provider().filter(|_| on()) else {
         return false;
     };
     let Provider { bridge, effects, .. } = &mut *state;

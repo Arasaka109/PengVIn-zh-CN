@@ -313,9 +313,9 @@ pengvin_core::choices!(rows FrameStart {
 });
 
 pengvin_core::choices!(DiscardZero {
-    DiscardZero::Each => "Each range",
+    DiscardZero::Each => "Each Range",
     DiscardZero::Fill => "Fill",
-    DiscardZero::Need => "Where needed",
+    DiscardZero::Need => "Where Needed",
 });
 
 pengvin_core::choices!(open DiscardPoison {

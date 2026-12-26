@@ -3115,7 +3115,7 @@ fn build_compute_pso(mut cs: NativeProgram, compact: bool) -> PipelineState {
         wave32,
         ..PipelineState::new(&PIPELINE_FUNCTIONS, PipelineKind::Compute(ComputeTemplate::new(program)))
     };
-    if regeneration == Some(crate::external::rr::Role::Shadows) && crate::external::rr::installed() {
+    if regeneration == Some(crate::external::rr::Role::Shadows) && crate::external::rr::attached() {
         let _ = state.trace_bound();
     }
     state
@@ -4322,6 +4322,9 @@ fn build_graphics_pso(
         target.nvidia_shapes && target.quad_mask_word
     };
     for (stage, code, opts) in &mut programs {
+        if *stage == HwStage::Ps {
+            super::binoculars::apply(code);
+        }
         if parameterize && *stage == HwStage::Ps {
             opts.pixel_offsets = pengvin_shader::spirv::PixelOffsets::for_program(code);
             draw_offsets[0] = opts.pixel_offsets.map_or(0, |offsets| offsets.word);

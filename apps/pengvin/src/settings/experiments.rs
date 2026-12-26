@@ -11,19 +11,19 @@ pengvin_core::section! {
         pub shadow_batch: Switch = Switch::Auto,
         #[help = "Uses more CPU threads to prepare each frame on the retail build."]
         pub recording_threads: RecordingThreads = RecordingThreads(5),
-        #[title = "Async compute"]
+        #[title = "Async Compute"]
         #[help = "Turn this off to run compute and graphics work in sequence."]
         pub recording_async_compute: bool = true,
         #[help = "Starts lighting earlier with the retail build's five recording threads."]
         pub lighting_first: Switch = Switch::Off,
-        #[title = "Linear readback"]
+        #[title = "Linear Readback"]
         #[help = "Speeds up CPU reads but can lower frame rates after graphics changes."]
         pub linear_readback: Switch = Switch::Off,
         #[help = "Backs the title's second GPU pool only where it is used, saving about 600 MiB. Auto: on with 17 GiB of video memory or less."]
         pub slot2_demand: Switch = Switch::Auto,
         #[help = "Limits the released textures kept in free VRAM to this many MiB. Empty sizes it automatically and 0 turns it off."]
         pub kept_mb: Option<KeptMb> = None,
-        #[title = "VRAM for streamed data"]
+        #[title = "VRAM for Streamed Data"]
         #[help = "Uses spare video memory for streamed data even when little system memory is available to the GPU."]
         pub pager_card: Switch = Switch::Auto,
     }

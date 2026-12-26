@@ -162,19 +162,19 @@ pub fn lookup(key: &str) -> Option<Impact> {
             en("Each step down saves a little GPU time."),
         ),
         "display.neural_style" => (
-            en("Changes colours and contrast, most visible in skin tones and shaded areas."),
+            en("Changes colors and contrast, most visible in skin tones and shaded areas."),
             en("The model still runs at every style, so expect little change in FPS."),
         ),
         "display.neural_style_grade" => (
-            en("Applies the style's colour palette as well as its texture treatment."),
-            en("The colour adjustment adds a small amount of GPU work."),
+            en("Applies the style's color palette as well as its texture treatment."),
+            en("The color adjustment adds a small amount of GPU work."),
         ),
         "display.neural_grade_acceleration" => (
-            en("Aims to keep the same colours and contrast with a faster grading method."),
+            en("Aims to keep the same colors and contrast with a faster grading method."),
             en("Can save GPU time when style grading is on."),
         ),
         "display.neural_intensity" => (
-            en("Blends in more or less of the enhanced image, including colour and texture."),
+            en("Blends in more or less of the enhanced image, including color and texture."),
             en("Turning the effect off saves more GPU time than lowering its strength."),
         ),
         "display.neural_local_tone" => (
@@ -270,7 +270,7 @@ pub fn lookup(key: &str) -> Option<Impact> {
             en("Wet streets can cost more GPU time when many surfaces reflect the scene."),
         ),
         "display.ray_traced_lighting" => (
-            en("Bounces colour from sunlit walls into shade, adding depth to covered areas."),
+            en("Bounces color from sunlit walls into shade, adding depth to covered areas."),
             en("Turning this off can save substantial GPU time in built-up areas."),
         ),
         "display.ray_traced_shadows" => (
@@ -332,7 +332,7 @@ pub fn lookup(key: &str) -> Option<Impact> {
             en("Skipping small objects can ease CPU and GPU load in busy scenes."),
         ),
         "display.vignette" => (
-            en("Darkens the corners and adds a colour gradient around the edge of the screen."),
+            en("Darkens the corners and adds a color gradient around the edge of the screen."),
             en("The shading around the edges usually costs very little GPU time."),
         ),
         "display.depth_of_field" => (
@@ -353,7 +353,7 @@ pub fn lookup(key: &str) -> Option<Impact> {
         ),
         "display.colour_filter" => (
             en("Neutralises the yellow-green cast so whites and greys look less warm."),
-            en("Changing the colour balance has little effect on FPS."),
+            en("Changing the color balance has little effect on FPS."),
         ),
         "display.advanced_graphics" => (
             en("Reveals individual controls for lighting, textures and other effects."),
@@ -374,7 +374,7 @@ pub fn lookup(key: &str) -> Option<Impact> {
             en("Higher settings take more GPU time when many lights are in view."),
         ),
         "graphics.global_illumination_quality" => (
-            en("With ray-traced lighting on, improves the colour and detail of light in shade."),
+            en("With ray-traced lighting on, improves the color and detail of light in shade."),
             en("Higher quality can cost substantial GPU time indoors and on city streets."),
         ),
         "graphics.reflection_quality" => (
@@ -432,8 +432,8 @@ pub fn lookup(key: &str) -> Option<Impact> {
             en("Layered transparent surfaces can add GPU work when casting shadows."),
         ),
         "graphics.shadow_alpha_tinted_shadows" => (
-            en("Lets coloured glass cast a matching tint on the ground behind it."),
-            en("Adding colour costs a little GPU time where light passes through glass."),
+            en("Lets colored glass cast a matching tint on the ground behind it."),
+            en("Adding color costs a little GPU time where light passes through glass."),
         ),
         "graphics.shadow_grass_shadows" => (
             en("Gives individual clumps of grass more distinct shadows."),
@@ -716,7 +716,7 @@ pub fn lookup(key: &str) -> Option<Impact> {
             en("Adds work at startup to avoid pauses the next time those effects appear."),
         ),
         "display.fast_shaders" => (
-            en("Uses faster shaders designed to keep the same colours, lighting and effects."),
+            en("Uses faster shaders designed to keep the same colors, lighting and effects."),
             en("Auto can speed up selected effects and On tries all compatible shaders."),
         ),
         _ => return None,

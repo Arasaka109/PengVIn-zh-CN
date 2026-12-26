@@ -243,6 +243,9 @@ rows! {
     SID_WINDOW_GLASS_STRENGTH = 28: window_glass_strength, set_window_glass_strength, f32, [WINDOW_GLASS_STRENGTH] s => s.display.window_glass_strength.get();
     SID_WINDOW_GLASS_DISTANCE = 43: window_glass_distance, set_window_glass_distance, f32, [WINDOW_GLASS_DISTANCE] s => s.display.window_glass_distance.get();
     SID_FOG_SMOOTHING = 44: fog_smoothing, set_fog_smoothing, i32, [FOG_SMOOTHING] s => s.display.fog_smoothing as i32;
+    SID_RAY_REGENERATION = 24: ray_regeneration, set_ray_regeneration, bool, [RAY_REGENERATION] s => s.display.ray_regeneration;
+    SID_REGENERATION_QUALITY = 25: regeneration_quality, set_regeneration_quality, i32, [REGENERATION_QUALITY] s => shared::quality_index(s.display.regeneration_quality);
+    SID_FULL_REFLECTIONS = 26: full_reflections, set_full_reflections, bool, [FULL_REFLECTIONS] s => s.display.full_reflections;
     SID_CAR_PAINT = 29: car_paint, set_car_paint, bool, [CAR_PAINT] s => s.display.car_paint;
     SID_CAR_PAINT_STRENGTH = 35: car_paint_strength, set_car_paint_strength, f32, [CAR_PAINT_STRENGTH] s => s.display.car_paint_strength.get();
     SID_DOF = 49: depth_of_field, set_depth_of_field, bool, [DEPTH_OF_FIELD] s => s.display.depth_of_field;
@@ -435,6 +438,12 @@ pub fn needs_restart() -> bool {
     let layers = neural_layers();
     if layers != super::neural_layers() && layers != boot.display.neural_layers as i32
         && neural_rendering() && neural_optimized() && !super::pinned(shared::NEURAL_LAYERS)
+    {
+        return true;
+    }
+    let regeneration = ray_regeneration();
+    if regeneration != super::ray_regeneration() && regeneration != boot.display.ray_regeneration
+        && !pengvin_gpu::external::rr::attached() && !super::pinned(shared::RAY_REGENERATION)
     {
         return true;
     }

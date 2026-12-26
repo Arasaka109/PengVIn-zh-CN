@@ -28,7 +28,7 @@ crate::choices!(rows Level {
     Level::Off => "Off",
     Level::Mini => "Mini",
     Level::Fps => "FPS",
-    Level::Frame => "Frame timing" / "Frame Timing",
+    Level::Frame => "Frame Timing",
     Level::Full => "Full",
     Level::Ultra => "Ultra",
 });
@@ -55,10 +55,10 @@ impl Corner {
 }
 
 crate::choices!(rows Corner {
-    Corner::TopLeft => "Top left" / "Top Left",
-    Corner::TopRight => "Top right" / "Top Right",
-    Corner::BottomLeft => "Bottom left" / "Bottom Left",
-    Corner::BottomRight => "Bottom right" / "Bottom Right",
+    Corner::TopLeft => "Top Left",
+    Corner::TopRight => "Top Right",
+    Corner::BottomLeft => "Bottom Left",
+    Corner::BottomRight => "Bottom Right",
 });
 
 #[derive(Clone)]

@@ -64,6 +64,33 @@ impl Architecture {
     }
 }
 
+/// The chip of a PCI device ID, by the name its firmware folder has. NVIDIA numbers the cards of a chip in blocks of 128.
+pub fn chip_of_device(device: u32) -> Option<&'static str> {
+    Some(match device {
+        0x1e00..=0x1e7f => "tu102",
+        0x1e80..=0x1eff => "tu104",
+        0x1f00..=0x1f7f => "tu106",
+        0x1f80..=0x1fff => "tu117",
+        0x2180..=0x21ff => "tu116",
+        0x2200..=0x227f => "ga102",
+        0x2400..=0x247f => "ga103",
+        0x2480..=0x24ff => "ga104",
+        0x2500..=0x257f => "ga106",
+        0x2580..=0x25ff => "ga107",
+        0x2680..=0x26ff => "ad102",
+        0x2700..=0x277f => "ad103",
+        0x2780..=0x27ff => "ad104",
+        0x2800..=0x287f => "ad106",
+        0x2880..=0x28ff => "ad107",
+        0x2b80..=0x2bff => "gb202",
+        0x2c00..=0x2c7f => "gb203",
+        0x2d00..=0x2d7f => "gb206",
+        0x2d80..=0x2dff => "gb207",
+        0x2f00..=0x2f7f => "gb205",
+        _ => return None,
+    })
+}
+
 const MAGIC: [u8; 4] = [0x50, 0xed, 0x55, 0xba];
 const HEADER: usize = 16;
 const OBJECT: usize = 64;

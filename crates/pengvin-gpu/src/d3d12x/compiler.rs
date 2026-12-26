@@ -22,6 +22,7 @@ struct Queues {
     specializations: VecDeque<Job>,
     specializing: usize,
     specialization_limit: usize,
+    joining: usize,
     asking: usize,
     running: usize,
 }
@@ -57,8 +58,15 @@ impl Queues {
         if let Some(job) = self.first.pop_front() {
             return Some((job, Lane::First));
         }
+        if self.joining < soon_workers()
+            && self.joining + self.specializing < soon_workers().max(self.specialization_limit)
+            && let Some(job) = self.soon.pop_front()
+        {
+            self.joining += 1;
+            return Some((job, Lane::Soon));
+        }
         if self.specializing < self.specialization_limit
-            && let Some(job) = self.soon.pop_front().or_else(|| self.following.pop_front())
+            && let Some(job) = self.following.pop_front()
         {
             self.specializing += 1;
             return Some((job, Lane::Follow));
@@ -1315,6 +1323,7 @@ fn run(pool: &Pool, job: Job, lane: Lane) {
     match lane {
         Lane::Ahead => q.making_ahead -= 1,
         Lane::Scan => q.scanning -= 1,
+        Lane::Soon => q.joining -= 1,
         Lane::Specialize | Lane::Follow => q.specializing -= 1,
         _ => {}
     }
@@ -1342,6 +1351,10 @@ pub(crate) fn submit_later(job: impl FnOnce() + Send + 'static) {
 
 pub(super) fn specialize(job: impl FnOnce() + Send + 'static) {
     push(Box::new(job), Lane::Specialize);
+}
+
+pub(super) fn soon_workers() -> usize {
+    (workers() / 2).max(1)
 }
 
 pub(super) fn specialize_soon(job: impl FnOnce() + Send + 'static) {
@@ -1448,16 +1461,18 @@ fn push(job: Job, lane: Lane) {
             }
             Lane::First => q.first.push_back(job),
             Lane::Later => q.later.push_back(job),
-            Lane::Specialize | Lane::Soon | Lane::Follow => {
+            Lane::Soon => {
+                q.soon.push_back(job);
+                if q.joining + q.soon.len() > soon_workers() {
+                    return;
+                }
+            }
+            Lane::Specialize | Lane::Follow => {
                 if q.specialization_limit == 0 {
                     q.specialization_limit = workers().saturating_sub(1).clamp(1, 2);
                 }
-                match lane {
-                    Lane::Follow => q.following.push_back(job),
-                    Lane::Soon => q.soon.push_back(job),
-                    _ => q.specializations.push_back(job),
-                }
-                if q.specializing + q.soon.len() + q.following.len() + q.specializations.len() > q.specialization_limit {
+                if matches!(lane, Lane::Follow) { &mut q.following } else { &mut q.specializations }.push_back(job);
+                if q.specializing + q.following.len() + q.specializations.len() > q.specialization_limit {
                     return;
                 }
             }

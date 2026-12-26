@@ -424,7 +424,7 @@ fn resolve(discovery: Discovery<'_>) -> Result<(LaunchPlan<'_>, Vec<u8>)> {
         shadows: settings.rt_shadow_passes(),
         small_light_occlusion: settings.dev.small_light_occlusion,
     };
-    let rr_dir = (execute && settings.amd_ray_regeneration()).then(|| settings.paths.ray_regeneration());
+    let rr_dir = (execute && settings.prepares_ray_regeneration()).then(|| settings.paths.ray_regeneration());
     let require_rr = execute && display.ray_regeneration && settings.dev.script.benchmark_flight.is_some();
     if require_rr && rr_dir.is_none() {
         anyhow::bail!("AMD Ray Regeneration unavailable for this benchmark");
@@ -1368,6 +1368,8 @@ fn play(Prepared { title, graphics: _graphics, services }: Prepared) -> Result<(
                         }
                         tracing::warn!(%why, "AMD Ray Regeneration unavailable");
                         pengvin_gpu::external::rr::unavailable();
+                    } else {
+                        pengvin_gpu::external::rr::switch(crate::settings::get().amd_ray_regeneration());
                     }
                 }
                 if let Some(what) = pengvin_hle::modules::fidelityfx::attach().map_err(|why| anyhow::anyhow!("upscaler: {why}"))? {

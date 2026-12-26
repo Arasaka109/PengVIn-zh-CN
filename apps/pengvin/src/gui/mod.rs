@@ -3490,9 +3490,13 @@ fn screenshots(app: &App, surface: &pengvin_gui::Offscreen, folder: &Path) -> st
         app.app().set_preview_open(false);
     }
     app.app().set_driver_switch_open(true);
-    let path = folder.join("nvidia-switch.png");
-    surface.save(&path)?;
-    println!("{}", path.display());
+    for (name, slower) in [("switch", ""), ("switch-slower", "/lib/firmware/nvidia/ga104")] {
+        app.app().set_driver_switch_slower(s(slower));
+        let path = folder.join(format!("nvidia-{name}.png"));
+        surface.save(&path)?;
+        println!("{}", path.display());
+    }
+    app.app().set_driver_switch_slower(s(""));
     app.app().set_driver_switch_open(false);
     app.app().set_preview(PreviewStage::None);
     app.app().set_ready(ready);

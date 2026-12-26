@@ -138,8 +138,8 @@ impl Cause {
                  and Re-Size BAR (Smart Access Memory) in the BIOS, with CSM off"
             }
             Self::SystemMemory => "the computer was about to run out of memory",
-            Self::Display(WindowSystem::Wayland) => "Wayland failed: set Window system to Auto.",
-            Self::Display(WindowSystem::X11) => "X11 failed: set Window system to Auto.",
+            Self::Display(WindowSystem::Wayland) => "Wayland failed: set Window System to Auto.",
+            Self::Display(WindowSystem::X11) => "X11 failed: set Window System to Auto.",
             Self::Display(WindowSystem::Auto) => "Could not connect to Wayland or X11.",
             Self::NeedsRestart => en("The graphics card did not recover. Restart the computer."),
         };

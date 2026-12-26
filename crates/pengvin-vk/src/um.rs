@@ -1727,7 +1727,7 @@ pub fn require() -> Result<(), String> {
 fn refusal(loaded: Result<&str, &str>, ready: Result<(), &str>) -> String {
     match (loaded, ready) {
         (Err(why), _) => format!(
-            "{why}. The title's memory is not the card's: on a Radeon RX 6000 (RDNA2), RX 7000 (RDNA3) or RX 9000 (RDNA4) with resizable BAR on, the patched RADV (see 'Patched Mesa' in README.md) maps it; on any card, the host's own driver is given it where it has sparse buffers over the title's addresses. Without it the title does not start"
+            "{why}. The title's memory is not the card's: on a Radeon RX 6000 (RDNA 2), RX 7000 (RDNA 3) or RX 9000 (RDNA 4) with resizable BAR on, the patched RADV (see 'Patched Mesa' in README.md) maps it; on any card, the host's own driver is given it where it has sparse buffers over the title's addresses. Without it the title does not start"
         ),
         (Ok(device), Err(why)) => format!(
             "{device}: {why}. The title's memory is the card's, but this port runs the console's own GPU code on the card and without the d3d12x backend nothing reaches it, so the title does not start"

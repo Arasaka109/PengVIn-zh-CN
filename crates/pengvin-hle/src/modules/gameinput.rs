@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ops::Deref;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{LazyLock, PoisonError};
 use pengvin_probe::{Condvar, Mutex, MutexGuard};
 use std::thread::ThreadId;
@@ -2970,6 +2970,20 @@ fn scripts(benchmark_accept: bool) -> bool {
     mirrors([boot, menu, world]) || benchmark_accept
 }
 
+/// Whether a controller works while another window is in front (1) or not (0); 2 while it is as the settings had it.
+static BACKGROUND_GAMEPAD: AtomicU8 = AtomicU8::new(2);
+
+pub fn set_background_gamepad(on: bool) {
+    BACKGROUND_GAMEPAD.store(on.into(), Ordering::Relaxed);
+}
+
+fn background_gamepad() -> bool {
+    match BACKGROUND_GAMEPAD.load(Ordering::Relaxed) {
+        2 => crate::settings::try_settings().is_some_and(|settings| settings.background_gamepad),
+        on => on == 1,
+    }
+}
+
 static MENU_SCRIPT: Mutex<(Option<Instant>, bool, bool)> = Mutex::new((None, false, false));
 
 fn menu_clock(first_key: Duration) -> Option<Duration> {
@@ -3200,7 +3214,7 @@ mod x11_host {
         fn sample(&mut self) -> Sample {
             let focus_seq = mouse::next_snapshot_seq();
             let focused = window::focused();
-            let pad_active = focused || crate::settings::try_settings().is_some_and(|s| s.background_gamepad);
+            let pad_active = focused || background_gamepad();
             let host = self.pads.in_use(pad_active);
             // A sustained effect may have no further requests after the switch.
             let owner = rumble_owner();

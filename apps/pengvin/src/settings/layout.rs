@@ -29,7 +29,7 @@ pub struct Row {
     pub section: &'static str,
     pub ui: Ui,
     pub applies: Applies,
-    /// Shown only with "Show advanced" on: the title's own graphics settings past its preset.
+    /// Shown only with "Show Advanced" on: the title's own graphics settings past its preset.
     pub advanced: bool,
 }
 
@@ -49,10 +49,10 @@ rows! {
     "General" {
         "Title": [
             "game" Launcher NextLaunch,
-            "audio.mute" Both NextLaunch,
+            "audio.mute" Both Live,
             "audio.speakers" Both NextLaunch,
             "title.skip_bink" Both NextLaunch,
-            "title.skip_press_play" Launcher NextLaunch,
+            "title.skip_press_play" Both NextLaunch,
             "title.add_ons" Both NextLaunch,
             "title.first_person" Both NextLaunch,
             "title.fast_simulation" Both NextLaunch,
@@ -90,7 +90,7 @@ rows! {
             "display.menu_frame_rate" Both Live,
             "display.vsync" Both Live,
             "display.frame_start" Both Live,
-            "display.frame_warp" Launcher NextLaunch,
+            "display.frame_warp" Both NextLaunch,
             "display.frame_latency" Both NextLaunch,
         ],
         "Picture": [
@@ -121,11 +121,11 @@ rows! {
             "display.fsr_sharpness" Both Live,
             "display.dlss_preset" Both Live,
             "display.ray_reconstruction" Both NextLaunch,
-            "display.ray_regeneration" Launcher NextLaunch,
-            "display.regeneration_quality" Launcher NextLaunch,
+            "display.ray_regeneration" Both Live,
+            "display.regeneration_quality" Both Live,
             "display.anti_aliasing" Both Live,
         ],
-        "Neural rendering": [
+        "Neural Rendering": [
             "display.neural_rendering" Both Live,
             "display.neural_model" Both NextLaunch,
             "display.neural_layers" Both NextLaunch,
@@ -143,33 +143,33 @@ rows! {
             "display.neural_history_f16" Both Live,
             "display.neural_history_strength" Both Live,
         ],
-        "Frame generation": [
+        "Frame Generation": [
             "display.frame_generation" Both Live,
             "display.frame_generation_frames" Both Live,
-            "display.frame_generation_guard" Launcher NextLaunch,
+            "display.frame_generation_guard" Both NextLaunch,
             "display.xefg_async" Both Live,
             "display.frame_catch_up" Both Live,
-            "display.fsr_paced" Launcher NextLaunch,
-            "display.fsr_motion" Launcher NextLaunch,
-            "display.fsr_graphics_present" Launcher NextLaunch,
-            "display.mfg_lean" Launcher NextLaunch,
-            "display.mfg_decisive" Launcher NextLaunch,
+            "display.fsr_paced" Both NextLaunch,
+            "display.fsr_motion" Both NextLaunch,
+            "display.fsr_graphics_present" Both NextLaunch,
+            "display.mfg_lean" Both NextLaunch,
+            "display.mfg_decisive" Both NextLaunch,
             "display.refresh_slots" Both Live,
         ],
-        "Ray tracing": [
+        "Ray Tracing": [
             "display.ray_tracing" Both Live,
             "display.ray_traced_reflections" Both Live,
             "display.ray_traced_lighting" Both Live,
             "display.ray_traced_shadows" Both Live,
-            "display.sharp_sun_shadows" Launcher NextLaunch,
+            "display.sharp_sun_shadows" Both NextLaunch,
             "display.water_filter" Both Live,
             "display.window_glass" Both Live,
             "display.window_glass_strength" Both Live,
             "display.window_glass_distance" Both Live,
-            "display.full_reflections" Launcher NextLaunch,
-            "display.smooth_reflection_shadows" Launcher NextLaunch,
-            "display.sharp_reflection_shadows" Launcher NextLaunch,
-            "display.radiance_cache" Launcher NextLaunch,
+            "display.full_reflections" Both Live,
+            "display.smooth_reflection_shadows" Both NextLaunch,
+            "display.sharp_reflection_shadows" Both NextLaunch,
+            "display.radiance_cache" Both NextLaunch,
             "display.car_paint" Both Live,
             "display.car_paint_strength" Both Live,
         ],
@@ -206,7 +206,7 @@ rows! {
         "Mouse": [
             "input.mouse_sensitivity" Both Live,
             "input.mouse_aim_sensitivity" Both Live,
-            "input.mouse_invert_y" Launcher NextLaunch,
+            "input.mouse_invert_y" Both Live,
             "input.mouse_tune" Launcher NextLaunch,
             "input.mouse_capture" Hidden NextLaunch,
         ],
@@ -220,12 +220,12 @@ rows! {
             "input.light_bar_color" Both Live,
             "input.light_bar_level" Both Live,
             "input.light_bar_brightness" Both Live,
-            "input.controller_icons" Launcher NextLaunch,
-            "input.drive_with_stick" Launcher NextLaunch,
-            "input.background_gamepad" Both NextLaunch,
-            "input.nintendo_by_label" Launcher NextLaunch,
+            "input.controller_icons" Both Live,
+            "input.drive_with_stick" Both NextLaunch,
+            "input.background_gamepad" Both Live,
+            "input.nintendo_by_label" Both Live,
         ],
-        "Controller buttons": [
+        "Controller Buttons": [
             "input.buttons.a" Both Live,
             "input.buttons.b" Both Live,
             "input.buttons.x" Both Live,
@@ -245,7 +245,7 @@ rows! {
         ],
     }
     "Overlays" {
-        "Performance overlay": [
+        "Performance Overlay": [
             "display.perf_hud" Both Live,
             "display.perf_hud_corner" Both Live,
             "display.perf_hud_scale" Both Live,
@@ -257,7 +257,7 @@ rows! {
             "display.hud_config" Launcher NextLaunch,
         ],
         "Achievements": [
-            "title.achievement_popups" Launcher NextLaunch,
+            "title.achievement_popups" Both Live,
         ],
     }
     "System" {
@@ -304,7 +304,7 @@ rows! {
 }
 
 /// The graphics preset leads the Graphics group; the title's other graphics settings follow, one section for each
-/// of `graphics_ui::GROUPS` past the preset's, shown with "Show advanced".
+/// of `graphics_ui::GROUPS` past the preset's, shown with "Show Advanced".
 const PRESET: Row = Row { key: "graphics.preset", group: "Graphics", section: "Preset", ui: Both, applies: NextLaunch, advanced: false };
 
 /// A setting's row, and its place: the index of its section among every section, then its index in that section.
@@ -330,7 +330,7 @@ pub fn sections() -> impl Iterator<Item = &'static [Row]> {
     TABLE.chunk_by(|a, b| a.section == b.section)
 }
 
-/// Whether `key` is one of the title's graphics settings listed only under "Show advanced": the ones the table
+/// Whether `key` is one of the title's graphics settings listed only under "Show Advanced": the ones the table
 /// places in a main section are listed there instead.
 pub fn advanced(key: &str) -> bool {
     find(key).is_some_and(|(row, _)| row.advanced)

@@ -21,11 +21,11 @@ fn line(s: &str) -> String {
         "Lower is faster and stays close to the full model. Applies on the next launch." => {
             "降低质量可以提高速度，画面效果仍接近完整模型。下次启动时生效。".into()
         }
-        "16-bit history" => "16 位历史缓冲".into(),
-        "ACHIEVEMENTS" => "成就".into(),
-        "ADVANCED" => "高级".into(),
+        "16-bit History" => "16 位历史缓冲".into(),
+        "Achievements" => "成就".into(),
+        "Advanced" => "高级".into(),
         "APPLY PRESET" => "应用预设".into(),
-        "Accelerated grading" => "加速调色".into(),
+        "Accelerated Grading" => "加速调色".into(),
         "Adaptive Triggers" => "自适应扳机".into(),
         "Adds a generated frame between rendered frames. Disabled during benchmarks." => {
             "在渲染帧之间插入生成帧。基准测试期间禁用。".into()
@@ -35,10 +35,10 @@ fn line(s: &str) -> String {
         }
         "Adjusts the definition of fine textures." => "调整精细纹理的清晰度。".into(),
         "Aim Sensitivity" => "瞄准灵敏度".into(),
-        "Also controls the screen colour gradient." => "同时控制屏幕色彩渐变与暗角。".into(),
+        "Also controls the screen color gradient." => "同时控制屏幕色彩渐变与暗角。".into(),
         "Anti-Aliasing" => "抗锯齿".into(),
         "Applies on next launch." => "下次启动时生效。".into(),
-        "Applies the selected style's colour grade." => "应用所选风格的色彩分级。".into(),
+        "Applies the selected style's color grade." => "应用所选风格的色彩分级。".into(),
         "Apply this resolution?" => "应用此分辨率吗？".into(),
         "Are you sure you want to exit the game?" => "确定要退出游戏吗？".into(),
         "Aspect Ratio" => "宽高比".into(),
@@ -56,26 +56,26 @@ fn line(s: &str) -> String {
         "Bottom Left" => "左下".into(),
         "Bottom Right" => "右下".into(),
         "Build" => "构建版本".into(),
-        "CAMERA AND HUD" => "镜头与 HUD".into(),
+        "Camera and HUD" => "镜头与 HUD".into(),
         "CANCEL" => "取消".into(),
-        "CAPTURES" => "性能捕获".into(),
+        "Captures" => "性能捕获".into(),
         "CONFIRM" => "确认".into(),
         "CONTINUE" => "继续".into(),
-        "CONTROLLER" => "手柄".into(),
-        "CONTROLLER BUTTONS" => "手柄按键".into(),
-        "CONTROLS" => "操作".into(),
+        "Controller" => "手柄".into(),
+        "Controller Buttons" => "手柄按键".into(),
+        "Controls" => "操作".into(),
         "Camera turn speed. Applies on the next launch." => "镜头转动速度。下次启动时生效。".into(),
         "Can raise the frame rate when the graphics card is the limit." => {
             "在显卡成为瓶颈时可提高帧率。".into()
         }
         "Capture Performance" => "开始记录性能".into(),
-        "Changes the colour and contrast of the picture." => "调整画面的色彩与对比度。".into(),
+        "Changes the color and contrast of the picture." => "调整画面的色彩与对比度。".into(),
         "Changes the neural rendering model on the next launch." => {
             "下次启动时切换神经渲染模型。".into()
         }
         "Choose FSR, DLSS or XeSS upscaling." => "请先选择 FSR、DLSS 或 XeSS 超分辨率。".into(),
         "Choose a playthrough to see its saves." => "选择一个周目查看其中的存档。".into(),
-        "Colour Filter" => "色彩滤镜".into(),
+        "Color Filter" => "色彩滤镜".into(),
         "Console" => "主机型号".into(),
         "Controlled by the upscaler." => "由超分辨率技术控制。".into(),
         "Controls the atmospheric distortion caused by hot air." => {
@@ -84,22 +84,22 @@ fn line(s: &str) -> String {
         "Custom" => "自定义".into(),
         "Custom uses the Light Bar Brightness slider." => "“自定义”时使用下方灯条亮度滑块。".into(),
         "DELETE SAVE" => "删除存档".into(),
-        "DETAIL" => "细节".into(),
+        "Detail" => "细节".into(),
         "DIAGNOSTICS" => "诊断".into(),
-        "DISCORD" => "Discord".into(),
+        "Discord" => "Discord".into(),
         "DISPLAY" => "显示".into(),
         "DLSS Model Preset" => "DLSS 模型预设".into(),
         "Default" => "默认".into(),
         "Delete this save?" => "确定删除此存档吗？".into(),
         "Depth of Field" => "景深".into(),
-        "Detect skin" => "皮肤检测".into(),
+        "Detect Skin" => "皮肤检测".into(),
         "Dims or turns off the DualSense and DualShock 4 light bar and player LEDs." => {
             "调暗或关闭 DualSense / DualShock 4 的灯条和玩家指示灯。".into()
         }
         "Disabled" => "禁用".into(),
         "DualSense Speaker" => "DualSense 扬声器".into(),
         "DualSense trigger resistance and vibration." => "调整 DualSense 扳机阻力和振动。".into(),
-        "EFFECTS" => "效果".into(),
+        "Effects" => "效果".into(),
         "EXIT GAME" => "退出游戏".into(),
         "Enabled" => "启用".into(),
         "Exit Game" => "退出游戏".into(),
@@ -119,13 +119,13 @@ fn line(s: &str) -> String {
         "Fewest" => "最少".into(),
         "Finish Capture" => "结束记录".into(),
         "Finish Recording" => "结束录制".into(),
-        "Fixed noise pattern" => "固定噪点模式".into(),
+        "Fixed Noise Pattern" => "固定噪点模式".into(),
         "Follow the title or choose a fixed light bar color." => {
             "跟随游戏状态或指定固定灯条颜色。".into()
         }
         "Frame Generation" => "帧生成".into(),
         "Frame Rate Limit" => "帧率上限".into(),
-        "Frame blending" => "生成帧混合".into(),
+        "Frame Blending" => "生成帧混合".into(),
         "Full" => "完整".into(),
         "Fullscreen" => "全屏".into(),
         "Fullscreen or windowed." => "选择全屏或窗口模式。".into(),
@@ -138,7 +138,7 @@ fn line(s: &str) -> String {
         "Gamma" => "伽马值".into(),
         "Graphics Device" => "显卡".into(),
         "Grass Detail Distance" => "草地细节距离".into(),
-        "HARDWARE" => "硬件".into(),
+        "Hardware" => "硬件".into(),
         "HDR Output" => "HDR 输出".into(),
         "HDR10 output. Applies on the next launch." => "输出 HDR10 画面。下次启动时生效。".into(),
         "HUD and Minimap Size" => "HUD 与小地图大小".into(),
@@ -164,7 +164,7 @@ fn line(s: &str) -> String {
         "If you restart now, you will lose all progress since your last save." => {
             "立即重启会丢失上次保存后的所有进度。".into()
         }
-        "Input history" => "输入历史".into(),
+        "Input History" => "输入历史".into(),
         "Install DLSSNR-AMD in Graphics Components and restart." => {
             "请在图形组件中安装 DLSSNR-AMD，然后重启。".into()
         }
@@ -187,8 +187,8 @@ fn line(s: &str) -> String {
         "Load this save? Progress since your last save is lost." => {
             "读取此存档吗？上次保存后的进度将会丢失。".into()
         }
-        "Local detail" => "局部细节".into(),
-        "Local tone" => "局部色调".into(),
+        "Local Detail" => "局部细节".into(),
+        "Local Tone" => "局部色调".into(),
         "Low" => "低".into(),
         "Low Latency" => "低延迟模式".into(),
         "Lower is faster but blurrier." => "越低越流畅，但画面越模糊。".into(),
@@ -203,10 +203,10 @@ fn line(s: &str) -> String {
         "MANGOHUD" => "MangoHud".into(),
         "MEMORY" => "内存".into(),
         "MODS" => "模组".into(),
-        "MOUSE" => "鼠标".into(),
+        "Mouse" => "鼠标".into(),
         "Makes a new, empty playthrough." => "创建一个没有存档的新周目。".into(),
         "Mark This Moment" => "标记当前时刻".into(),
-        "Match local detail" => "匹配局部细节".into(),
+        "Match Local Detail" => "匹配局部细节".into(),
         "Medium" => "中".into(),
         "Midtone brightness. 15 is the middle." => "中间调亮度，15 为居中值。".into(),
         "Mini" => "迷你".into(),
@@ -230,12 +230,12 @@ fn line(s: &str) -> String {
         "Move past 240 to uncap gameplay." => "将滑块调到 240 以上即可解除游戏帧率限制。".into(),
         "Multiplier" => "帧生成倍率".into(),
         "Mute" => "静音".into(),
-        "NEURAL RENDERING" => "神经渲染".into(),
+        "Neural Rendering" => "神经渲染".into(),
         "NEXT LAUNCH" => "下次启动".into(),
-        "NO" => "否".into(),
+        "No" => "否".into(),
         "Native" => "原生".into(),
         "New Playthrough" => "新建周目".into(),
-        "No Saves Yet" => "暂无存档".into(),
+        "No saves yet" => "暂无存档".into(),
         "No mod settings or hotkeys registered." => "暂无模组设置或快捷键。".into(),
         "Not applied with frame generation." => "开启帧生成时不生效。".into(),
         "OVERLAYS" => "叠加层".into(),
@@ -250,10 +250,10 @@ fn line(s: &str) -> String {
         "Overlay Opacity" => "叠加层不透明度".into(),
         "Overlay Size" => "叠加层大小".into(),
         "Overridden by Render Scale." => "已由渲染比例覆盖。".into(),
-        "PATHS" => "路径".into(),
+        "Paths" => "路径".into(),
         "PENGVIN" => "PengVIn".into(),
         "PERFORMANCE OVERLAY" => "性能监控".into(),
-        "PICTURE" => "画面".into(),
+        "Picture" => "画面".into(),
         "PLAYTHROUGH" => "游戏周目".into(),
         "PengVIn Version" => "PengVIn 版本".into(),
         "Performance" => "性能".into(),
@@ -282,7 +282,7 @@ fn line(s: &str) -> String {
             "最多录制 60 秒的游戏按键操作，不会记录你输入的文字。".into()
         }
         "Reduces shimmering along edges." => "减少画面边缘的闪烁。".into(),
-        "Reduces the cost of colour grading." => "降低色彩分级的性能开销。".into(),
+        "Reduces the cost of color grading." => "降低色彩分级的性能开销。".into(),
         "Refines fine detail at the cost of GPU time." => {
             "以额外 GPU 耗时换取更精细的细节表现。".into()
         }
@@ -312,9 +312,9 @@ fn line(s: &str) -> String {
             "将手柄音频发送至 DualSense 扬声器（仅限有线连接）。关闭时使用主音频输出。".into()
         }
         "Rumble Strength" => "震动强度".into(),
-        "Run benchmark" => "运行基准测试".into(),
+        "Run Benchmark" => "运行基准测试".into(),
         "SAVES" => "存档".into(),
-        "SHADERS" => "着色器".into(),
+        "Shaders" => "着色器".into(),
         "START PLAYTHROUGH" => "开始周目".into(),
         "Save Diagnostics" => "保存诊断信息".into(),
         "Save Game" => "保存游戏".into(),
@@ -341,9 +341,9 @@ fn line(s: &str) -> String {
             "更早显示迟到的生成帧，可能让画面运动不够平滑。".into()
         }
         "Size of the final picture." => "设置最终输出的画面尺寸。".into(),
-        "Skin detail" => "皮肤细节".into(),
-        "Skip intro" => "跳过片头".into(),
-        "Skip videos" => "跳过视频".into(),
+        "Skin Detail" => "皮肤细节".into(),
+        "Skip Intro" => "跳过片头".into(),
+        "Skip Videos" => "跳过视频".into(),
         "Small Objects" => "小物体细节".into(),
         "Spaces generated frames across display refreshes." => {
             "按显示器刷新周期均匀分布生成帧。".into()
@@ -358,8 +358,8 @@ fn line(s: &str) -> String {
         }
         "Stops tearing. Adds some input lag." => "消除画面撕裂，但会略微增加输入延迟。".into(),
         "Style" => "风格".into(),
-        "Style grading" => "风格调色".into(),
-        "TITLE" => "游戏本体".into(),
+        "Style Grading" => "风格调色".into(),
+        "Title" => "游戏本体".into(),
         "Texture Detail" => "纹理细节".into(),
         "The panel behind the figures. Not applied with frame generation." => {
             "性能数据背板的不透明度。开启帧生成后无效。".into()
@@ -390,7 +390,7 @@ fn line(s: &str) -> String {
         "Verbose Event Logging" => "详细事件日志".into(),
         "Very High" => "很高".into(),
         "Vignette" => "暗角效果".into(),
-        "WINDOW" => "窗口".into(),
+        "Window" => "窗口".into(),
         "Walk and Drive in Phone Apps" => "在手机应用中行走和驾驶".into(),
         "Where the overlay sits." => "性能监控面板在屏幕中的位置。".into(),
         "Which output resolutions are listed." => "决定可供选择的输出分辨率列表。".into(),
@@ -428,6 +428,15 @@ fn line(s: &str) -> String {
             ] {
                 if let Some(value) = s.strip_prefix(prefix).and_then(|v| v.strip_suffix('.')) {
                     return format!("{zh}{}。", fallback(value));
+                }
+            }
+            if let Some(name) = s.strip_prefix("Requires ").and_then(|v| v.strip_suffix('.')) {
+                if let Some(name) = name.strip_suffix(" set to Custom") {
+                    return format!("请将{}设为“自定义”。", line(name));
+                }
+                let zh = line(name);
+                if zh != name {
+                    return format!("需要开启{zh}。");
                 }
             }
             if let Some(preset) = s

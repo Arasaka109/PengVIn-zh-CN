@@ -195,6 +195,8 @@ export global App {
     in-out property <bool> preview-open;
     in-out property <bool> driver-switch-open;
     in-out property <bool> driver-switch-back;
+    // The firmware folder that the card runs much slower without, when the system lacks it.
+    in property <string> driver-switch-slower;
     in property <bool> driver-asking;
     callback accept-preview();
     callback switch-driver(bool);
@@ -681,10 +683,10 @@ component QuickSettingsPicker inherits Pressable {
                 VerticalLayout {
                     spacing: Ink.space-2; padding-bottom: 2px;
                     HorizontalLayout { padding-left: Ink.space-2; padding-top: 2px;
-                        ImpactLabel { title: Locale.t("Console mode"); key: "title.console"; colour: Ink.muted; text-size: Ink.caption-size; weight: Ink.medium; }
+                        ImpactLabel { title: Locale.t("Console Mode"); key: "title.console"; colour: Ink.muted; text-size: Ink.caption-size; weight: Ink.medium; }
                     }
                     Segmented {
-                        label: Locale.t("Console mode");
+                        label: Locale.t("Console Mode");
                         model: ["Series S", "Series X"];
                         current: App.console-mode;
                         enabled: App.free;
@@ -1327,7 +1329,7 @@ component FoldersButton inherits Pressable {
                 HorizontalLayout { padding-left: Ink.space-3; height: 30px; Text { text: Locale.t("Files and folders"); color: Ink.muted; font-size: Ink.caption-size; font-weight: Ink.medium; vertical-alignment: center; } }
                 for place in App.places: PlaceMenuRow {
                     icon: place.icon;
-                    label: place.label == "Title" ? Locale.t("Title folder") : Locale.t(place.label);
+                    label: place.label == "Title" ? Locale.t("Title Folder") : Locale.t(place.label);
                     path: place.path;
                     picked => { root.leave(); }
                 }
@@ -2104,7 +2106,7 @@ component SettingRow inherits Rectangle {
 
 component BindingsPage inherits Rectangle {
     VerticalLayout { padding: Ink.page-padding; spacing: Ink.space-4;
-        PageHeader { title: Locale.t("Key bindings"); back: Locale.t("Settings"); go-back => { App.discard-bindings(); }
+        PageHeader { title: Locale.t("Key Bindings"); back: Locale.t("Settings"); go-back => { App.discard-bindings(); }
             Caption { text: App.profile; vertical-alignment: center; }
             if App.bindings-dirty: Action { label: Locale.t("Discard"); activate => { App.discard-bindings(); } }
             Action { label: Locale.t("Save to profile"); kind: ActionKind.primary; enabled: App.bindings-dirty; activate => { App.save-bindings(); } }
@@ -2993,6 +2995,14 @@ component DriverSwitchModal inherits Modal {
             Rectangle { height: 1px; background: Ink.line-soft; }
             BodyText { text: Locale.t("Your programs close and you are logged out."); }
             if !App.driver-switch-back: BodyText { text: Locale.t("Log in again within 3 minutes to keep it until you restart. If the screen stays dark, wait: NVIDIA’s driver comes back by itself."); }
+            if !App.driver-switch-back && App.driver-switch-slower != "": Card {
+                background: Ink.warn.transparentize(88%);
+                HorizontalLayout {
+                    padding: Ink.space-4; spacing: Ink.space-3;
+                    VerticalLayout { alignment: center; Glyph { width: 18px; height: 18px; name: "alert"; colour: Ink.warn; } }
+                    BodyText { text: Locale.fill(Locale.t("Your card may run much slower: its firmware is missing from {folder}."), "folder", App.driver-switch-slower); vertical-alignment: center; horizontal-stretch: 1; }
+                }
+            }
             HorizontalLayout {
                 spacing: Ink.space-3; alignment: end;
                 Action { label: Locale.t("Cancel"); kind: ActionKind.quiet; activate => { root.leave(); } }
@@ -3323,7 +3333,7 @@ component WelcomePage inherits Rectangle {
                             padding: Ink.space-4; spacing: Ink.space-4;
                             VerticalLayout { alignment: center; Glyph { name: "folder"; colour: App.welcome-game-ok ? Ink.ok : Ink.muted; } }
                             VerticalLayout { alignment: center; spacing: 2px; horizontal-stretch: 1;
-                                Text { text: App.welcome-game != "" ? App.welcome-game : Locale.t("Title folder"); color: Ink.text; font-size: Ink.label-size; font-weight: Ink.semibold; overflow: elide; }
+                                Text { text: App.welcome-game != "" ? App.welcome-game : Locale.t("Title Folder"); color: Ink.text; font-size: Ink.label-size; font-weight: Ink.semibold; overflow: elide; }
                                 Text {
                                     text: App.welcome-game-note != "" ? Locale.t(App.welcome-game-note) : Locale.t("Holds game_scarlett_master.exe and shaders.rpf.");
                                     color: App.welcome-game == "" ? Ink.muted : App.welcome-game-ok ? Ink.ok : Ink.accent;
@@ -3374,8 +3384,8 @@ component WelcomePage inherits Rectangle {
                     Card {
                         VerticalLayout {
                             padding-left: Ink.space-5; padding-right: Ink.space-4;
-                            Row { title: Locale.t("Graphics card"); impact-key: "driver.gpu"; control-width: 300px;
-                                Select { model: App.gpus; current-index: App.welcome-gpu; accessible-label: Locale.t("Graphics card"); picked(i) => { App.welcome-pick-gpu(i); } }
+                            Row { title: Locale.t("Graphics Card"); impact-key: "driver.gpu"; control-width: 300px;
+                                Select { model: App.gpus; current-index: App.welcome-gpu; accessible-label: Locale.t("Graphics Card"); picked(i) => { App.welcome-pick-gpu(i); } }
                             }
                             Row { title: Locale.t("Display"); impact-key: "display.monitor"; control-width: 300px;
                                 Select { model: App.monitors; current-index: App.welcome-monitor; accessible-label: Locale.t("Display"); picked(i) => { App.welcome-pick-monitor(i); } }
@@ -3431,14 +3441,14 @@ component WelcomePage inherits Rectangle {
                     Card {
                         VerticalLayout {
                             padding-left: Ink.space-5; padding-right: Ink.space-5; padding-top: Ink.space-1; padding-bottom: Ink.space-1;
-                            WelcomeFact { label: Locale.t("Title folder"); value: App.welcome-game; }
+                            WelcomeFact { label: Locale.t("Title Folder"); value: App.welcome-game; }
                             WelcomeFact { label: Locale.t("Saves"); value: App.welcome-saves.length == 0 ? Locale.t("None to bring") : App.welcome-saves.length == 1 ? App.welcome-saves[0] : Locale.fill(Locale.t("{count} folders"), "count", App.welcome-saves.length); }
-                            WelcomeFact { label: Locale.t("Graphics card"); value: App.welcome-gpu < App.gpus.length ? App.gpus[App.welcome-gpu] : Locale.t("Automatic"); }
+                            WelcomeFact { label: Locale.t("Graphics Card"); value: App.welcome-gpu < App.gpus.length ? App.gpus[App.welcome-gpu] : Locale.t("Automatic"); }
                             WelcomeFact { label: Locale.t("Display"); value: App.welcome-monitor < App.monitors.length ? Locale.t(App.monitors[App.welcome-monitor]) : Locale.t("Automatic"); }
                             WelcomeFact { label: Locale.t("Resolution"); value: App.welcome-resolution < App.welcome-resolutions.length ? App.welcome-resolutions[App.welcome-resolution] : ""; }
                             WelcomeFact { label: Locale.t("Console"); value: App.welcome-console == 0 ? "Series S" : "Series X"; }
                             if App.welcome-upscaler != "": WelcomeFact { label: Locale.t("Upscaler"); value: Locale.t(App.welcome-upscaler); }
-                            if App.welcome-quality != "": WelcomeFact { label: Locale.t("Upscaler quality"); value: Locale.t(App.welcome-quality); }
+                            if App.welcome-quality != "": WelcomeFact { label: Locale.t("Upscaler Quality"); value: Locale.t(App.welcome-quality); }
                             WelcomeFact { label: Locale.t("Graphics Components"); value: root.installed == 0 ? Locale.t("None installed") : Locale.fill(Locale.t("{count} installed"), "count", root.installed); }
                         }
                     }

@@ -66,7 +66,7 @@ msgid "System default"
 msgstr "系统默认"
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "Console mode"
+msgid "Console Mode"
 msgstr "主机模式"
 
 #: crates/pengvin-gui/ui/app.slint
@@ -162,7 +162,7 @@ msgid "Files, folders, and latest run log"
 msgstr "文件、文件夹和最近一次运行日志"
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "Title folder"
+msgid "Title Folder"
 msgstr "游戏目录"
 
 #: crates/pengvin-gui/ui/app.slint
@@ -390,7 +390,7 @@ msgid "Choose {setting}"
 msgstr "选择{setting}"
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "Key bindings"
+msgid "Key Bindings"
 msgstr "按键绑定"
 
 #: crates/pengvin-gui/ui/app.slint
@@ -1034,7 +1034,7 @@ msgid "Upscaler"
 msgstr "超分辨率技术"
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "Upscaler quality"
+msgid "Upscaler Quality"
 msgstr "超分辨率画质"
 
 #: crates/pengvin-gui/ui/app.slint
@@ -4074,7 +4074,7 @@ msgid "Each step down saves a little GPU time."
 msgstr "每降低一档都能节省少量 GPU 时间。"
 
 #: apps/pengvin/src/graphics_ui/impact.rs
-msgid "Changes colours and contrast, most visible in skin tones and shaded areas."
+msgid "Changes colors and contrast, most visible in skin tones and shaded areas."
 msgstr "改变色彩和对比度，在肤色和阴影区域最明显。"
 
 #: apps/pengvin/src/graphics_ui/impact.rs
@@ -4082,15 +4082,15 @@ msgid "The model still runs at every style, so expect little change in FPS."
 msgstr "无论哪种风格，模型都会运行，因此 FPS 变化不大。"
 
 #: apps/pengvin/src/graphics_ui/impact.rs
-msgid "Applies the style's colour palette as well as its texture treatment."
+msgid "Applies the style's color palette as well as its texture treatment."
 msgstr "同时应用该风格的调色板和纹理处理。"
 
 #: apps/pengvin/src/graphics_ui/impact.rs
-msgid "The colour adjustment adds a small amount of GPU work."
+msgid "The color adjustment adds a small amount of GPU work."
 msgstr "色彩调整会增加少量 GPU 工作。"
 
 #: apps/pengvin/src/graphics_ui/impact.rs
-msgid "Aims to keep the same colours and contrast with a faster grading method."
+msgid "Aims to keep the same colors and contrast with a faster grading method."
 msgstr "用更快的调色方法，尽量保持相同的色彩和对比度。"
 
 #: apps/pengvin/src/graphics_ui/impact.rs
@@ -4098,7 +4098,7 @@ msgid "Can save GPU time when style grading is on."
 msgstr "开启风格调色时可节省 GPU 时间。"
 
 #: apps/pengvin/src/graphics_ui/impact.rs
-msgid "Blends in more or less of the enhanced image, including colour and texture."
+msgid "Blends in more or less of the enhanced image, including color and texture."
 msgstr "调整增强画面的混合比例，包括色彩和纹理。"
 
 #: apps/pengvin/src/graphics_ui/impact.rs
@@ -4282,7 +4282,7 @@ msgid "Wet streets can cost more GPU time when many surfaces reflect the scene."
 msgstr "当许多表面都反射场景时，湿滑街道可能耗费更多 GPU 时间。"
 
 #: apps/pengvin/src/graphics_ui/impact.rs
-msgid "Bounces colour from sunlit walls into shade, adding depth to covered areas."
+msgid "Bounces color from sunlit walls into shade, adding depth to covered areas."
 msgstr "将阳光照亮的墙面颜色反射到阴影中，为遮蔽区域增加层次。"
 
 #: apps/pengvin/src/graphics_ui/impact.rs
@@ -4346,7 +4346,7 @@ msgid "Skipping small objects can ease CPU and GPU load in busy scenes."
 msgstr "在繁忙场景中，跳过小物体可减轻 CPU 和 GPU 负载。"
 
 #: apps/pengvin/src/graphics_ui/impact.rs
-msgid "Darkens the corners and adds a colour gradient around the edge of the screen."
+msgid "Darkens the corners and adds a color gradient around the edge of the screen."
 msgstr "压暗画面四角，并在屏幕边缘添加色彩渐变。"
 
 #: apps/pengvin/src/graphics_ui/impact.rs
@@ -4390,7 +4390,7 @@ msgid "Neutralises the yellow-green cast so whites and greys look less warm."
 msgstr "中和黄绿色偏，使白色和灰色看起来不那么偏暖。"
 
 #: apps/pengvin/src/graphics_ui/impact.rs
-msgid "Changing the colour balance has little effect on FPS."
+msgid "Changing the color balance has little effect on FPS."
 msgstr "更改色彩平衡对 FPS 影响很小。"
 
 #: apps/pengvin/src/graphics_ui/impact.rs
@@ -4426,7 +4426,7 @@ msgid "Higher settings take more GPU time when many lights are in view."
 msgstr "画面中灯光较多时，较高的设置会耗费更多 GPU 时间。"
 
 #: apps/pengvin/src/graphics_ui/impact.rs
-msgid "With ray-traced lighting on, improves the colour and detail of light in shade."
+msgid "With ray-traced lighting on, improves the color and detail of light in shade."
 msgstr "开启光线追踪光照时，改善阴影中光线的色彩和细节。"
 
 #: apps/pengvin/src/graphics_ui/impact.rs
@@ -4538,11 +4538,11 @@ msgid "Layered transparent surfaces can add GPU work when casting shadows."
 msgstr "多层透明表面投射阴影时可能增加 GPU 工作。"
 
 #: apps/pengvin/src/graphics_ui/impact.rs
-msgid "Lets coloured glass cast a matching tint on the ground behind it."
+msgid "Lets colored glass cast a matching tint on the ground behind it."
 msgstr "让彩色玻璃在其后方的地面上投下相应的色调。"
 
 #: apps/pengvin/src/graphics_ui/impact.rs
-msgid "Adding colour costs a little GPU time where light passes through glass."
+msgid "Adding color costs a little GPU time where light passes through glass."
 msgstr "在光线穿过玻璃处，添加色彩会稍微耗费 GPU 时间。"
 
 #: apps/pengvin/src/graphics_ui/impact.rs
@@ -5074,7 +5074,7 @@ msgid "Adds work at startup to avoid pauses the next time those effects appear."
 msgstr "在启动时增加工作量，避免这些效果再次出现时卡顿。"
 
 #: apps/pengvin/src/graphics_ui/impact.rs
-msgid "Uses faster shaders designed to keep the same colours, lighting and effects."
+msgid "Uses faster shaders designed to keep the same colors, lighting and effects."
 msgstr "使用更快的着色器，力求保持相同的色彩、光照和效果。"
 
 #: apps/pengvin/src/graphics_ui/impact.rs
@@ -5102,7 +5102,7 @@ msgid "Shadows"
 msgstr "阴影"
 
 #: apps/pengvin/src/graphics_ui.rs
-msgid "Ray tracing quality"
+msgid "Ray Tracing Quality"
 msgstr "光线追踪质量"
 
 #: apps/pengvin/src/graphics_ui.rs
@@ -5114,7 +5114,7 @@ msgid "World"
 msgstr "世界"
 
 #: apps/pengvin/src/graphics_ui.rs
-msgid "Characters and effects"
+msgid "Characters and Effects"
 msgstr "角色和特效"
 
 #: apps/pengvin/src/graphics_ui.rs
@@ -5122,7 +5122,7 @@ msgid "Water"
 msgstr "水面"
 
 #: apps/pengvin/src/graphics_ui.rs
-msgid "Image and performance"
+msgid "Image and Performance"
 msgstr "画面与性能"
 
 #: apps/pengvin/src/graphics_ui.rs
@@ -5530,7 +5530,7 @@ msgid "Route"
 msgstr "路线"
 
 #: apps/pengvin/src/gui/experiments.rs
-msgid "Title default"
+msgid "Title Default"
 msgstr "游戏默认"
 
 #: apps/pengvin/src/gui/experiments.rs
@@ -6826,11 +6826,11 @@ msgid "{option} (unavailable)"
 msgstr "{option}（不可用）"
 
 #: apps/pengvin/src/gui/optimizer/mod.rs
-msgid "Output resolution"
+msgid "Output Resolution"
 msgstr "输出分辨率"
 
 #: apps/pengvin/src/gui/optimizer/mod.rs
-msgid "Match monitor ({width} × {height})"
+msgid "Match Monitor ({width} × {height})"
 msgstr "匹配显示器（{width} × {height}）"
 
 #: apps/pengvin/src/gui/optimizer/mod.rs
@@ -6850,7 +6850,7 @@ msgid "No compatible settings."
 msgstr "没有兼容的设置。"
 
 #: apps/pengvin/src/gui/optimizer/mod.rs
-msgid "Match monitor"
+msgid "Match Monitor"
 msgstr "匹配显示器"
 
 #: apps/pengvin/src/gui/optimizer/mod.rs
@@ -8046,7 +8046,7 @@ msgid "After restart, reduces ray tracing noise on GeForce RTX or RDNA 2 and new
 msgstr "重启后，在 GeForce RTX 或 RDNA 2 及更新的显卡上减少光线追踪噪点。"
 
 #: apps/pengvin/src/gui/view.rs
-msgid "Fallback DLSS preset"
+msgid "Fallback DLSS Preset"
 msgstr "回退 DLSS 预设"
 
 #: apps/pengvin/src/gui/view.rs
@@ -8066,7 +8066,7 @@ msgid "Requires upscaling."
 msgstr "需要先开启超分辨率。"
 
 #: apps/pengvin/src/gui/view.rs
-msgid "Overridden by render scale."
+msgid "Overridden by Render Scale."
 msgstr "已被渲染缩放覆盖。"
 
 #: apps/pengvin/src/gui/view.rs
@@ -8910,7 +8910,7 @@ msgid "Groups compatible shadows on NVIDIA (On only) or discrete RDNA 2, RDNA 3 
 msgstr "对 NVIDIA（仅限开启模式）或使用补丁版 RADV 的 RDNA 2、3、4 独显合并处理兼容阴影。RDNA 3 还会合并处理不透明材质。"
 
 #: apps/pengvin/src/settings/experiments.rs
-msgid "Shadow batch"
+msgid "Shadow Batch"
 msgstr "阴影批处理"
 
 #: apps/pengvin/src/settings/experiments.rs
@@ -8918,11 +8918,11 @@ msgid "Uses more CPU threads to prepare each frame on the retail build."
 msgstr "在零售版构建中使用更多 CPU 线程准备每一帧。"
 
 #: apps/pengvin/src/settings/experiments.rs
-msgid "Recording threads"
+msgid "Recording Threads"
 msgstr "录制线程"
 
 #: apps/pengvin/src/settings/experiments.rs
-msgid "Async compute"
+msgid "Async Compute"
 msgstr "异步计算"
 
 #: apps/pengvin/src/settings/experiments.rs
@@ -8934,11 +8934,11 @@ msgid "Starts lighting earlier with the retail build's five recording threads."
 msgstr "在零售版构建的五个录制线程下提前开始光照计算。"
 
 #: apps/pengvin/src/settings/experiments.rs
-msgid "Lighting first"
+msgid "Lighting First"
 msgstr "光照优先"
 
 #: apps/pengvin/src/settings/experiments.rs
-msgid "Linear readback"
+msgid "Linear Readback"
 msgstr "线性回读"
 
 #: apps/pengvin/src/settings/experiments.rs
@@ -8950,7 +8950,7 @@ msgid "Backs the title's second GPU pool only where it is used, saving about 600
 msgstr "仅在游戏的第二个 GPU 内存池被使用时才为其分配内存，可节省约 600 MiB。自动：显存 17 GiB 或以下时开启。"
 
 #: apps/pengvin/src/settings/experiments.rs
-msgid "Slot2 demand"
+msgid "Slot2 Demand"
 msgstr "Slot2 按需分配"
 
 #: apps/pengvin/src/settings/experiments.rs
@@ -8958,11 +8958,11 @@ msgid "Limits the released textures kept in free VRAM to this many MiB. Empty si
 msgstr "限制保留在空闲显存中的已释放纹理大小（MiB）。留空则自动决定，0 为关闭。"
 
 #: apps/pengvin/src/settings/experiments.rs
-msgid "Kept mb"
+msgid "Kept Mb"
 msgstr "保留 MB"
 
 #: apps/pengvin/src/settings/experiments.rs
-msgid "VRAM for streamed data"
+msgid "VRAM for Streamed Data"
 msgstr "用于流式数据的显存"
 
 #: apps/pengvin/src/settings/experiments.rs
@@ -8994,7 +8994,7 @@ msgid "Upscaling"
 msgstr "超分辨率"
 
 #: apps/pengvin/src/settings/layout.rs
-msgid "Neural rendering"
+msgid "Neural Rendering"
 msgstr "神经渲染"
 
 #: apps/pengvin/src/settings/layout.rs
@@ -9018,7 +9018,7 @@ msgid "Controller"
 msgstr "手柄"
 
 #: apps/pengvin/src/settings/layout.rs
-msgid "Controller buttons"
+msgid "Controller Buttons"
 msgstr "手柄按键"
 
 #: apps/pengvin/src/settings/layout.rs
@@ -9026,7 +9026,7 @@ msgid "Overlays"
 msgstr "叠加层"
 
 #: apps/pengvin/src/settings/layout.rs
-msgid "Performance overlay"
+msgid "Performance Overlay"
 msgstr "性能监控面板"
 
 #: apps/pengvin/src/settings/layout.rs
@@ -9074,7 +9074,7 @@ msgid "The Xbox the title runs as: its memory, and its graphics when no preset i
 msgstr "模拟运行的 Xbox 机型（决定内存与默认画质）。显存较小的显卡可选 Series S。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Skip videos"
+msgid "Skip Videos"
 msgstr "跳过开场视频"
 
 #: apps/pengvin/src/settings.rs
@@ -9090,7 +9090,7 @@ msgid "Starts the title automatically when the window has focus."
 msgstr "窗口获得焦点时自动进入游戏。"
 
 #: apps/pengvin/src/settings.rs
-msgid "All add-ons"
+msgid "All Add-Ons"
 msgstr "启用全部附加内容"
 
 #: apps/pengvin/src/settings.rs
@@ -9098,7 +9098,7 @@ msgid "Every add-on reads as owned. Off, none does."
 msgstr "开启后所有附加内容均视为已拥有；关闭则均未拥有。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Splash screen"
+msgid "Splash Screen"
 msgstr "启动画面"
 
 #: apps/pengvin/src/settings.rs
@@ -9106,7 +9106,7 @@ msgid "PengVIn's startup screen."
 msgstr "显示 PengVIn 启动画面。"
 
 #: apps/pengvin/src/settings.rs
-msgid "PengVIn page in pause menu"
+msgid "PengVIn Page in Pause Menu"
 msgstr "暂停菜单中显示 PengVIn 页"
 
 #: apps/pengvin/src/settings.rs
@@ -9118,7 +9118,7 @@ msgid "Split keeps title threads on separate cores. All cores lets Linux decide.
 msgstr "“分离核心”将游戏线程分配到独立核心；“全部核心”由 Linux 调度器决定。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Docked power"
+msgid "Docked Power"
 msgstr "底座供电模式"
 
 #: apps/pengvin/src/settings.rs
@@ -9130,7 +9130,7 @@ msgid "First person as the fourth step of the View button's camera, and an entry
 msgstr "将第一人称加入视角切换循环的第四档及视角菜单中。"
 
 #: apps/pengvin/src/settings.rs
-msgid "First person"
+msgid "First Person"
 msgstr "第一人称视角"
 
 #: apps/pengvin/src/settings.rs
@@ -9138,7 +9138,7 @@ msgid "Higher frame rate in crowded streets. Distant and hidden people, traffic 
 msgstr "在拥挤街道上提高帧率。远处和不可见的行人、交通及声音更新频率降低。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Fast simulation"
+msgid "Fast Simulation"
 msgstr "快速模拟"
 
 #: apps/pengvin/src/settings.rs
@@ -9146,11 +9146,11 @@ msgid "Higher frame rate. Indirect light, distant shadows and transparent effect
 msgstr "提高帧率，但会降低间接光照、远处阴影和透明效果的精度。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Fast lighting"
+msgid "Fast Lighting"
 msgstr "快速光照"
 
 #: apps/pengvin/src/settings.rs
-msgid "Achievement pop-ups"
+msgid "Achievement Pop-Ups"
 msgstr "成就弹窗"
 
 #: apps/pengvin/src/settings.rs
@@ -9158,7 +9158,7 @@ msgid "A pop-up and chime on each unlock, which is saved either way."
 msgstr "解锁成就时显示弹窗并播放提示音（无论开关均会保存成就）。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Mods folder"
+msgid "Mods Folder"
 msgstr "模组目录"
 
 #: apps/pengvin/src/settings.rs
@@ -9170,7 +9170,7 @@ msgid "PengVIn"
 msgstr "PengVIn"
 
 #: apps/pengvin/src/settings.rs
-msgid "Discord default"
+msgid "Discord Default"
 msgstr "Discord 默认"
 
 #: apps/pengvin/src/settings.rs
@@ -9182,7 +9182,7 @@ msgid "Shows the title on your Discord profile while you play. Needs only the Di
 msgstr "游玩时在 Discord 状态中显示正在运行此游戏（需开启 Discord 客户端）。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Show missions"
+msgid "Show Missions"
 msgstr "显示任务状态"
 
 #: apps/pengvin/src/settings.rs
@@ -9190,7 +9190,7 @@ msgid "The story mission you are in, by name."
 msgstr "显示当前正在进行的主线任务名称。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Show location"
+msgid "Show Location"
 msgstr "显示游戏内位置"
 
 #: apps/pengvin/src/settings.rs
@@ -9198,7 +9198,7 @@ msgid "Where you are and how you move, e.g. Driving in Key Lento."
 msgstr "显示你当前所在地点与行动状态。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Show time played"
+msgid "Show Time Played"
 msgstr "显示游玩时长"
 
 #: apps/pengvin/src/settings.rs
@@ -9214,7 +9214,7 @@ msgid "Image shown on your Discord profile."
 msgstr "在 Discord 个人资料中显示的大图标。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Custom icon link"
+msgid "Custom Icon Link"
 msgstr "自定义图标链接"
 
 #: apps/pengvin/src/settings.rs
@@ -9222,7 +9222,7 @@ msgid "Direct link to the main image (https://...)."
 msgstr "主图标直链（https://...）。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Custom small icon link"
+msgid "Custom Small Icon Link"
 msgstr "自定义小图标链接"
 
 #: apps/pengvin/src/settings.rs
@@ -9254,7 +9254,7 @@ msgid "Stops tearing. Adds some input lag."
 msgstr "消除画面撕裂，但会略微增加输入延迟。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Refresh-slot pacing"
+msgid "Refresh-Slot Pacing"
 msgstr "刷新槽位帧节奏"
 
 #: apps/pengvin/src/settings.rs
@@ -9262,7 +9262,7 @@ msgid "Spaces generated frames across display refreshes."
 msgstr "按显示器刷新周期均匀分布生成帧。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Frame rate limit"
+msgid "Frame Rate Limit"
 msgstr "帧率上限"
 
 #: apps/pengvin/src/settings.rs
@@ -9270,7 +9270,7 @@ msgid "Caps gameplay FPS while pause, map and settings menus use the display ref
 msgstr "限制游玩时的帧率，暂停、地图和设置菜单仍使用显示器刷新率。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Low latency"
+msgid "Low Latency"
 msgstr "低延迟模式"
 
 #: apps/pengvin/src/settings.rs
@@ -9286,7 +9286,7 @@ msgid "Makes mouse turns feel more immediate, with some distortion at the edges.
 msgstr "让鼠标转向更跟手，但画面边缘可能出现轻微畸变。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Frame latency"
+msgid "Frame Latency"
 msgstr "帧延迟队列"
 
 #: apps/pengvin/src/settings.rs
@@ -9294,7 +9294,7 @@ msgid "2 can raise the frame rate at one frame more input latency."
 msgstr "设为 2 可提升帧率，但会增加约 1 帧的输入延迟。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Render scale"
+msgid "Render Scale"
 msgstr "渲染比例"
 
 #: apps/pengvin/src/settings.rs
@@ -9322,7 +9322,7 @@ msgid "Changes the neural rendering model on the next launch."
 msgstr "下次启动时切换神经渲染模型。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Model quality"
+msgid "Model Quality"
 msgstr "模型质量"
 
 #: apps/pengvin/src/settings.rs
@@ -9334,23 +9334,23 @@ msgid "Style"
 msgstr "风格"
 
 #: apps/pengvin/src/settings.rs
-msgid "Changes the colour and contrast of the picture."
+msgid "Changes the color and contrast of the picture."
 msgstr "调整画面的色彩与对比度。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Style grading"
+msgid "Style Grading"
 msgstr "风格调色"
 
 #: apps/pengvin/src/settings.rs
-msgid "Applies the selected style's colour grade."
+msgid "Applies the selected style's color grade."
 msgstr "应用所选风格的色彩分级。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Accelerated grading"
+msgid "Accelerated Grading"
 msgstr "加速调色"
 
 #: apps/pengvin/src/settings.rs
-msgid "Reduces the cost of colour grading."
+msgid "Reduces the cost of color grading."
 msgstr "降低色彩分级的性能开销。"
 
 #: apps/pengvin/src/settings.rs
@@ -9362,7 +9362,7 @@ msgid "Higher values make the effect stronger."
 msgstr "数值越高效果越强。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Local tone"
+msgid "Local Tone"
 msgstr "局部色调"
 
 #: apps/pengvin/src/settings.rs
@@ -9370,7 +9370,7 @@ msgid "Adjusts the contrast between nearby light and dark areas."
 msgstr "调整相邻明暗区域之间的局部对比度。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Local detail"
+msgid "Local Detail"
 msgstr "局部细节"
 
 #: apps/pengvin/src/settings.rs
@@ -9378,7 +9378,7 @@ msgid "Adjusts the definition of fine textures."
 msgstr "调整精细纹理的清晰度。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Detect skin"
+msgid "Detect Skin"
 msgstr "皮肤检测"
 
 #: apps/pengvin/src/settings.rs
@@ -9386,7 +9386,7 @@ msgid "Lets you adjust skin detail separately."
 msgstr "允许单独调节皮肤细节。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Match local detail"
+msgid "Match Local Detail"
 msgstr "匹配局部细节"
 
 #: apps/pengvin/src/settings.rs
@@ -9394,7 +9394,7 @@ msgid "Keeps skin detail at the same strength as other textures."
 msgstr "保持皮肤细节与其他纹理相同的强度。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Skin detail"
+msgid "Skin Detail"
 msgstr "皮肤细节"
 
 #: apps/pengvin/src/settings.rs
@@ -9402,7 +9402,7 @@ msgid "Lower values soften skin textures."
 msgstr "数值越低皮肤纹理越柔和。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Fixed noise pattern"
+msgid "Fixed Noise Pattern"
 msgstr "固定噪点模式"
 
 #: apps/pengvin/src/settings.rs
@@ -9410,7 +9410,7 @@ msgid "Keeps the grain pattern steady across frames."
 msgstr "使胶片噪点在帧间保持稳定。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Input history"
+msgid "Input History"
 msgstr "输入历史"
 
 #: apps/pengvin/src/settings.rs
@@ -9418,7 +9418,7 @@ msgid "Uses previous frames to stabilise detail."
 msgstr "利用历史帧稳定画面细节。"
 
 #: apps/pengvin/src/settings.rs
-msgid "16-bit history"
+msgid "16-bit History"
 msgstr "16 位历史缓冲"
 
 #: apps/pengvin/src/settings.rs
@@ -9426,7 +9426,7 @@ msgid "Uses less video memory for previous frames."
 msgstr "为历史帧使用更少的显存。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Frame blending"
+msgid "Frame Blending"
 msgstr "生成帧混合"
 
 #: apps/pengvin/src/settings.rs
@@ -9434,7 +9434,7 @@ msgid "Higher values reduce flicker but can leave trails in motion."
 msgstr "数值越高闪烁越少，但高速运动时可能产生轻微拖影。"
 
 #: apps/pengvin/src/settings.rs
-msgid "FSR 4 model"
+msgid "FSR 4 Model"
 msgstr "FSR 4 模型"
 
 #: apps/pengvin/src/settings.rs
@@ -9442,7 +9442,7 @@ msgid "Auto runs AMD's choice for the card. INT8 and Lite cost less on cards wit
 msgstr "“自动”按显卡选择 AMD 推荐模型；无 FP8 的显卡选 INT8 / Lite 开销更低。"
 
 #: apps/pengvin/src/settings.rs
-msgid "FSR sharpness"
+msgid "FSR Sharpness"
 msgstr "FSR 锐化"
 
 #: apps/pengvin/src/settings.rs
@@ -9450,7 +9450,7 @@ msgid "Higher is crisper. Too high adds halos."
 msgstr "越高越锐利，过高会产生光晕伪影。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Pause below 30 base FPS"
+msgid "Pause Below 30 Base FPS"
 msgstr "基础帧率低于 30 时暂停"
 
 #: apps/pengvin/src/settings.rs
@@ -9458,7 +9458,7 @@ msgid "Resumes above 40 base FPS, or close to your FPS limit when it is lower."
 msgstr "基础帧率超过 40 FPS 后恢复。若帧率上限更低，则在接近上限时恢复。"
 
 #: apps/pengvin/src/settings.rs
-msgid "XeFG async compute"
+msgid "XeFG Async Compute"
 msgstr "XeFG 异步计算"
 
 #: apps/pengvin/src/settings.rs
@@ -9482,7 +9482,7 @@ msgid "Smoother frame timing at 2×."
 msgstr "在 2× 模式下提供更平滑的帧节奏。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Paced FSR compatibility mode"
+msgid "Paced FSR Compatibility Mode"
 msgstr "FSR 帧节奏兼容模式"
 
 #: apps/pengvin/src/settings.rs
@@ -9490,7 +9490,7 @@ msgid "Avoids stalls and timeouts, though motion may feel less smooth."
 msgstr "可避免停顿和超时，但画面运动可能不够流畅。"
 
 #: apps/pengvin/src/settings.rs
-msgid "FSR motion artifact reduction"
+msgid "FSR Motion Artifact Reduction"
 msgstr "FSR 运动伪影抑制"
 
 #: apps/pengvin/src/settings.rs
@@ -9498,7 +9498,7 @@ msgid "Reduces trails around lights and fast-moving edges in SDR FSR 2×."
 msgstr "减少 SDR FSR 2× 下灯光和快速移动边缘周围的拖影。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Generated frame lean"
+msgid "Generated Frame Lean"
 msgstr "生成帧倾向"
 
 #: apps/pengvin/src/settings.rs
@@ -9506,7 +9506,7 @@ msgid "FSR 3x and up: higher shows less ghosting but looks a little less smooth.
 msgstr "FSR 3× 及以上：越高残影越少，但平滑度略降。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Generated frame decisiveness"
+msgid "Generated Frame Decisiveness"
 msgstr "生成帧果断度"
 
 #: apps/pengvin/src/settings.rs
@@ -9530,7 +9530,7 @@ msgid "Reduces noise in reflections, indirect light and distant shadows on Radeo
 msgstr "在 Radeon RX 6000 及更新的显卡上减少反射、间接光照和远处阴影中的噪点。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Full-resolution Ray Regeneration"
+msgid "Full-Resolution Ray Regeneration"
 msgstr "全分辨率光线再生"
 
 #: apps/pengvin/src/settings.rs
@@ -9546,7 +9546,7 @@ msgid "Frames per rendered frame"
 msgstr "每渲染帧生成帧数"
 
 #: apps/pengvin/src/settings.rs
-msgid "Also controls the screen colour gradient."
+msgid "Also controls the screen color gradient."
 msgstr "同时控制屏幕色彩渐变与暗角。"
 
 #: apps/pengvin/src/settings.rs
@@ -9554,7 +9554,7 @@ msgid "Vignette"
 msgstr "暗角效果"
 
 #: apps/pengvin/src/settings.rs
-msgid "Show advanced"
+msgid "Show Advanced"
 msgstr "显示高级选项"
 
 #: apps/pengvin/src/settings.rs
@@ -9562,7 +9562,7 @@ msgid "Shows all graphics settings, grouped by category."
 msgstr "按分类显示全部高级画质设置。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Depth of field"
+msgid "Depth of Field"
 msgstr "景深"
 
 #: apps/pengvin/src/settings.rs
@@ -9570,7 +9570,7 @@ msgid "Restart required."
 msgstr "需要重启生效。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Heat haze"
+msgid "Heat Haze"
 msgstr "热浪扭曲"
 
 #: apps/pengvin/src/settings.rs
@@ -9578,7 +9578,7 @@ msgid "Controls the atmospheric distortion caused by hot air."
 msgstr "控制热空气造成的大气扭曲效果。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Water filter"
+msgid "Water Filter"
 msgstr "水面滤波"
 
 #: apps/pengvin/src/settings.rs
@@ -9586,7 +9586,7 @@ msgid "Less grain in water reflections."
 msgstr "减少水面反射中的颗粒感。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Fog smoothing"
+msgid "Fog Smoothing"
 msgstr "雾效平滑"
 
 #: apps/pengvin/src/settings.rs
@@ -9594,7 +9594,7 @@ msgid "Less blocky fog and smoke. Full looks best, uses more GPU time and needs 
 msgstr "减少雾和烟雾的块状感。“完整”效果最好，会增加 GPU 耗时，且需要 AMD 显卡。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Colour filter"
+msgid "Color Filter"
 msgstr "色彩滤镜"
 
 #: apps/pengvin/src/settings.rs
@@ -9602,7 +9602,7 @@ msgid "Removes the warm yellow-green tint."
 msgstr "移除画面偏黄绿的暖色调滤镜。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Fast shaders"
+msgid "Fast Shaders"
 msgstr "快速着色器替换"
 
 #: apps/pengvin/src/settings.rs
@@ -9614,7 +9614,7 @@ msgid "Linux's own performance overlay. Needs MangoHud installed."
 msgstr "Linux 性能监控层，需系统已安装 MangoHud。"
 
 #: apps/pengvin/src/settings.rs
-msgid "MangoHud config"
+msgid "MangoHud Config"
 msgstr "MangoHud 配置"
 
 #: apps/pengvin/src/settings.rs
@@ -9658,7 +9658,7 @@ msgid "Lower resolutions use less video memory as textures stream in."
 msgstr "较低的分辨率在纹理流式加载时占用更少显存。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Texture detail"
+msgid "Texture Detail"
 msgstr "纹理细节"
 
 #: apps/pengvin/src/settings.rs
@@ -9666,23 +9666,23 @@ msgid "Minimal turns off most ray-traced effects and can make rooms very dark."
 msgstr "“最低”会关闭大部分光线追踪效果，可能使室内非常暗。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Ray-traced reflections"
+msgid "Ray-Traced Reflections"
 msgstr "光追反射"
 
 #: apps/pengvin/src/settings.rs
-msgid "With Ray tracing on Custom: reflections in glass, water and shiny surfaces."
+msgid "With Ray Tracing on Custom: reflections in glass, water and shiny surfaces."
 msgstr "光追为“自定义”时生效：玻璃、水面与光滑表面的反射。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Ray-traced lighting"
+msgid "Ray-Traced Lighting"
 msgstr "光追光照"
 
 #: apps/pengvin/src/settings.rs
-msgid "With Ray tracing on Custom: global illumination, light bouncing off nearby surfaces."
+msgid "With Ray Tracing on Custom: global illumination, light bouncing off nearby surfaces."
 msgstr "光追为“自定义”时生效：全局光照（光线在周围表面的反射）。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Full-resolution reflections"
+msgid "Full-Resolution Reflections"
 msgstr "全分辨率反射"
 
 #: apps/pengvin/src/settings.rs
@@ -9690,7 +9690,7 @@ msgid "Sharper reflections, at a lower frame rate."
 msgstr "反射更清晰，但帧率较低。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Radiance cache"
+msgid "Radiance Cache"
 msgstr "辐射亮度缓存"
 
 #: apps/pengvin/src/settings.rs
@@ -9698,15 +9698,15 @@ msgid "Reuses ray-traced light from earlier frames, in lighting and rough reflec
 msgstr "在光照和粗糙反射中复用之前帧的光线追踪光照。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Ray-traced shadows"
+msgid "Ray-Traced Shadows"
 msgstr "光追阴影"
 
 #: apps/pengvin/src/settings.rs
-msgid "With Ray tracing on Custom: the sun's and lights' ray-traced shadows, where the title casts them."
+msgid "With Ray Tracing on Custom: the sun's and lights' ray-traced shadows, where the title casts them."
 msgstr "光追为“自定义”时生效：太阳与光源的光线追踪阴影。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Sharp sun shadows"
+msgid "Sharp Sun Shadows"
 msgstr "清晰日光阴影"
 
 #: apps/pengvin/src/settings.rs
@@ -9714,7 +9714,7 @@ msgid "Shows fine detail such as single leaves in sun shadows, at a lower frame 
 msgstr "在日光阴影中保留单片树叶等细节，但会降低帧率。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Small objects"
+msgid "Small Objects"
 msgstr "小物体细节"
 
 #: apps/pengvin/src/settings.rs
@@ -9722,7 +9722,7 @@ msgid "Leaves out small objects: Fewer and Fewest skip ones under two and four t
 msgstr "剔除小物体：“较少”和“最少”会跳过更多小尺寸物体。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Tree detail distance"
+msgid "Tree Detail Distance"
 msgstr "树木细节距离"
 
 #: apps/pengvin/src/settings.rs
@@ -9734,7 +9734,7 @@ msgid "Needs an HDR display. Restart required."
 msgstr "需要 HDR 显示器，需重启生效。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Peak brightness"
+msgid "Peak Brightness"
 msgstr "峰值亮度"
 
 #: apps/pengvin/src/settings.rs
@@ -9742,7 +9742,7 @@ msgid "100 to 10,000 nits. Unset, the display's own (1,000 when the desktop does
 msgstr "100 至 10,000 尼特；未设置时使用显示器参数（桌面未提供时为 1,000）。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Menu and HUD brightness"
+msgid "Menu and HUD Brightness"
 msgstr "菜单与 HUD 亮度"
 
 #: apps/pengvin/src/settings.rs
@@ -9750,7 +9750,7 @@ msgid "In nits, over HDR. Defaults to the desktop's SDR white, else 203."
 msgstr "HDR 下的 UI 亮度（尼特），默认跟随桌面 SDR 白点，否则为 203。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Aspect ratio"
+msgid "Aspect Ratio"
 msgstr "宽高比"
 
 #: apps/pengvin/src/settings.rs
@@ -9786,7 +9786,7 @@ msgid "Field of view, first person in vehicles"
 msgstr "第一人称载具视野 (FOV)"
 
 #: apps/pengvin/src/settings.rs
-msgid "HUD and minimap size"
+msgid "HUD and Minimap Size"
 msgstr "HUD 与小地图大小"
 
 #: apps/pengvin/src/settings.rs
@@ -9794,7 +9794,7 @@ msgid "Resizes the HUD and minimap."
 msgstr "调整 HUD 与小地图的显示比例。"
 
 #: apps/pengvin/src/settings.rs
-msgid "HUD placement"
+msgid "HUD Placement"
 msgstr "HUD 位置"
 
 #: apps/pengvin/src/settings.rs
@@ -9802,7 +9802,7 @@ msgid "Centered keeps the HUD in a 16:9 area on ultrawide screens."
 msgstr "在超宽屏上将 HUD 居中限制在 16:9 区域内。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Minimap zoom"
+msgid "Minimap Zoom"
 msgstr "小地图缩放"
 
 #: apps/pengvin/src/settings.rs
@@ -9866,7 +9866,7 @@ msgid "Mute"
 msgstr "静音"
 
 #: apps/pengvin/src/settings.rs
-msgid "DualSense speaker"
+msgid "DualSense Speaker"
 msgstr "DualSense 扬声器"
 
 #: apps/pengvin/src/settings.rs
@@ -9898,7 +9898,7 @@ msgid "Steam Controller"
 msgstr "Steam 手柄"
 
 #: apps/pengvin/src/settings.rs
-msgid "Keyboard and mouse"
+msgid "Keyboard and Mouse"
 msgstr "启用键鼠控制 (RICO)"
 
 #: apps/pengvin/src/settings.rs
@@ -9906,7 +9906,7 @@ msgid "Off leaves controllers only."
 msgstr "关闭后仅使用手柄控制。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Keyboard input for mods"
+msgid "Keyboard Input for Mods"
 msgstr "允许模组读取键盘输入"
 
 #: apps/pengvin/src/settings.rs
@@ -9914,11 +9914,11 @@ msgid "Pass keys to the title when keyboard and mouse controls are off."
 msgstr "关闭 RICO 键鼠控制时将键盘输入透传给游戏/模组。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Control layout"
+msgid "Control Layout"
 msgstr "按键布局"
 
 #: apps/pengvin/src/settings.rs
-msgid "Walk and drive in phone apps"
+msgid "Walk and Drive in Phone Apps"
 msgstr "在手机应用中行走和驾驶"
 
 #: apps/pengvin/src/settings.rs
@@ -9926,7 +9926,7 @@ msgid "Off uses WASD and the left stick in mods' apps."
 msgstr "关闭时，在模组的应用中使用 WASD 和左摇杆。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Mark moment key"
+msgid "Mark Moment Key"
 msgstr "标记时刻快捷键"
 
 #: apps/pengvin/src/settings.rs
@@ -9934,7 +9934,7 @@ msgid "A key like Shift+F4 marks a moment for a problem report while you play; o
 msgstr "游玩时按快捷键（如 Shift+F4）标记问题时刻，设为 off 禁用。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Rotate phone key"
+msgid "Rotate Phone Key"
 msgstr "旋转手机按键"
 
 #: apps/pengvin/src/settings.rs
@@ -9942,7 +9942,7 @@ msgid "Turns the phone on its side on the home screen and in apps that allow it;
 msgstr "在主屏幕及支持横屏的应用中横置手机；关闭则不绑定按键。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Mouse tuning file"
+msgid "Mouse Tuning File"
 msgstr "鼠标调校文件"
 
 #: apps/pengvin/src/settings.rs
@@ -9950,7 +9950,7 @@ msgid "Custom curve and dead zone. Unset uses the built-in one."
 msgstr "自定义鼠标曲线与死区，未设置时使用内置配置。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Mouse sensitivity"
+msgid "Mouse Sensitivity"
 msgstr "鼠标灵敏度"
 
 #: apps/pengvin/src/settings.rs
@@ -9958,7 +9958,7 @@ msgid "Camera turn speed."
 msgstr "视角转动速度。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Aim sensitivity"
+msgid "Aim Sensitivity"
 msgstr "瞄准灵敏度"
 
 #: apps/pengvin/src/settings.rs
@@ -9966,7 +9966,7 @@ msgid "Turn speed while aiming."
 msgstr "瞄准时的视角转动速度。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Invert vertical mouse"
+msgid "Invert Vertical Mouse"
 msgstr "反转鼠标垂直视角"
 
 #: apps/pengvin/src/settings.rs
@@ -9974,7 +9974,7 @@ msgid "Moving the mouse up looks down."
 msgstr "向上移动鼠标时视角向下。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Mouse capture for mods"
+msgid "Mouse Capture for Mods"
 msgstr "允许模组捕获鼠标"
 
 #: apps/pengvin/src/settings.rs
@@ -9986,11 +9986,11 @@ msgid "A DualSense's triggers resist and vibrate as the title asks: off, they st
 msgstr "按游戏需求启用 DualSense 扳机阻力与震动；关闭则保持自由。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Adaptive triggers"
+msgid "Adaptive Triggers"
 msgstr "自适应扳机"
 
 #: apps/pengvin/src/settings.rs
-msgid "Trigger strength"
+msgid "Trigger Strength"
 msgstr "扳机阻力强度"
 
 #: apps/pengvin/src/settings.rs
@@ -9998,7 +9998,7 @@ msgid "Set to 0 to release the DualSense triggers."
 msgstr "设为 0 释放 DualSense 自适应扳机阻力。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Rumble strength"
+msgid "Rumble Strength"
 msgstr "震动强度"
 
 #: apps/pengvin/src/settings.rs
@@ -10006,7 +10006,7 @@ msgid "Set to 0 to turn off rumble."
 msgstr "设为 0 关闭震动。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Steam Controller HD haptics"
+msgid "Steam Controller HD Haptics"
 msgstr "Steam 手柄高清触觉反馈"
 
 #: apps/pengvin/src/settings.rs
@@ -10014,7 +10014,7 @@ msgid "Use PengVIn’s rumble strength for detailed grip feedback over USB or th
 msgstr "通过 USB 或 Puck 连接时，使用 PengVIn 的振动强度设置提供细腻的握把反馈。"
 
 #: apps/pengvin/src/settings.rs
-msgid "USB haptics strength"
+msgid "USB Haptics Strength"
 msgstr "USB 触觉反馈强度"
 
 #: apps/pengvin/src/settings.rs
@@ -10022,7 +10022,7 @@ msgid "How strongly a wired DualSense's haptics play."
 msgstr "有线连接 DualSense 时的触觉反馈强度。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Light bar color"
+msgid "Light Bar Color"
 msgstr "灯条颜色"
 
 #: apps/pengvin/src/settings.rs
@@ -10030,7 +10030,7 @@ msgid "Follow the title or choose a fixed light bar color."
 msgstr "跟随游戏状态或指定固定灯条颜色。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Light bar level"
+msgid "Light Bar Level"
 msgstr "灯条模式"
 
 #: apps/pengvin/src/settings.rs
@@ -10038,7 +10038,7 @@ msgid "Custom uses the Light Bar Brightness slider."
 msgstr "“自定义”时使用下方灯条亮度滑块。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Light bar brightness"
+msgid "Light Bar Brightness"
 msgstr "灯条亮度"
 
 #: apps/pengvin/src/settings.rs
@@ -10046,7 +10046,7 @@ msgid "Dims or turns off the DualSense and DualShock 4 light bar and player LEDs
 msgstr "调暗或关闭 DualSense / DualShock 4 的灯条和玩家指示灯。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Button icons"
+msgid "Button Icons"
 msgstr "按键图标风格"
 
 #: apps/pengvin/src/settings.rs
@@ -10054,7 +10054,7 @@ msgid "Auto shows the buttons of the controller in use."
 msgstr "自动显示当前所用手柄的按键图标。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Drive with the left stick"
+msgid "Drive with the Left Stick"
 msgstr "左摇杆驾驶"
 
 #: apps/pengvin/src/settings.rs
@@ -10062,7 +10062,7 @@ msgid "In land vehicles and boats, up accelerates and down brakes."
 msgstr "驾驶陆地载具和船只时，向上推加速，向下推刹车。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Background controller input"
+msgid "Background Controller Input"
 msgstr "后台接收手柄输入"
 
 #: apps/pengvin/src/settings.rs
@@ -10070,7 +10070,7 @@ msgid "Keep the controller active when you switch to another window."
 msgstr "切换到其他窗口时仍保持手柄输入有效。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Use Switch button labels"
+msgid "Use Switch Button Labels"
 msgstr "使用 Switch 按键标识"
 
 #: apps/pengvin/src/settings.rs
@@ -10130,19 +10130,19 @@ msgid "Menu"
 msgstr "菜单键"
 
 #: apps/pengvin/src/settings.rs
-msgid "D-pad up"
+msgid "D-pad Up"
 msgstr "十字键 上"
 
 #: apps/pengvin/src/settings.rs
-msgid "D-pad down"
+msgid "D-pad Down"
 msgstr "十字键 下"
 
 #: apps/pengvin/src/settings.rs
-msgid "D-pad left"
+msgid "D-pad Left"
 msgstr "十字键 左"
 
 #: apps/pengvin/src/settings.rs
-msgid "D-pad right"
+msgid "D-pad Right"
 msgstr "十字键 右"
 
 #: apps/pengvin/src/settings.rs
@@ -10162,11 +10162,11 @@ msgid "Patched RADV"
 msgstr "定制 RADV 驱动"
 
 #: apps/pengvin/src/settings.rs
-msgid "NVIDIA driver"
+msgid "NVIDIA Driver"
 msgstr "NVIDIA 驱动"
 
 #: apps/pengvin/src/settings.rs
-msgid "Precompile shaders"
+msgid "Precompile Shaders"
 msgstr "预编译着色器"
 
 #: apps/pengvin/src/settings.rs
@@ -10174,7 +10174,7 @@ msgid "Builds shaders before play, so the title stutters less."
 msgstr "在游玩前预先编译着色器，减少游戏卡顿。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Shader cache size"
+msgid "Shader Cache Size"
 msgstr "着色器缓存大小"
 
 #: apps/pengvin/src/settings.rs
@@ -10182,7 +10182,7 @@ msgid "Active shaders stay on disk even above this limit."
 msgstr "即使超过此上限，当前活跃的着色器仍会保留在磁盘上。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Load cached shader objects at startup"
+msgid "Load Cached Shader Objects at Startup"
 msgstr "启动时加载缓存的着色器对象"
 
 #: apps/pengvin/src/settings.rs
@@ -10190,11 +10190,11 @@ msgid "Prepare previously used shader objects from stored binaries while the tit
 msgstr "游戏启动时从缓存的二进制文件预先准备之前使用过的着色器对象。"
 
 #: apps/pengvin/src/settings.rs
-msgid "On RDNA1, spread adjacent descriptor writes across more locks."
+msgid "On RDNA 1, spread adjacent descriptor writes across more locks."
 msgstr "在 RDNA1 上，将相邻的描述符写入分散到更多锁上。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Rdna1 spread slots"
+msgid "RDNA 1 Spread Slots"
 msgstr "RDNA1 分散槽位"
 
 #: apps/pengvin/src/settings.rs
@@ -10202,59 +10202,59 @@ msgid "Starts with a smaller streaming reserve and expands it during bursts."
 msgstr "初始使用较小的流式预留显存，峰值时按需扩展。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Adaptive stock"
+msgid "Adaptive Stock"
 msgstr "自适应原版"
 
 #: apps/pengvin/src/settings.rs
-msgid "On RDNA1, calculate mesh alignment and capacity in parallel across draws."
+msgid "On RDNA 1, calculate mesh alignment and capacity in parallel across draws."
 msgstr "在 RDNA1 上，跨绘制调用并行计算网格对齐和容量。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Rdna1 parallel regions"
+msgid "RDNA 1 Parallel Regions"
 msgstr "RDNA1 并行区域"
 
 #: apps/pengvin/src/settings.rs
-msgid "On RDNA1, test the four child boxes of a ray node without a loop."
+msgid "On RDNA 1, test the four child boxes of a ray node without a loop."
 msgstr "在 RDNA1 上，不使用循环测试光线节点的四个子包围盒。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Rdna1 box unroll"
+msgid "RDNA 1 Box Unroll"
 msgstr "RDNA1 包围盒展开"
 
 #: apps/pengvin/src/settings.rs
-msgid "On RDNA1, sort ray hits using unsigned distance keys."
+msgid "On RDNA 1, sort ray hits using unsigned distance keys."
 msgstr "在 RDNA1 上，使用无符号距离键对光线命中进行排序。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Rdna1 box keys"
+msgid "RDNA 1 Box Keys"
 msgstr "RDNA1 包围盒键"
 
 #: apps/pengvin/src/settings.rs
-msgid "On RDNA1, reuse mesh draw storage while recording a command list."
+msgid "On RDNA 1, reuse mesh draw storage while recording a command list."
 msgstr "在 RDNA1 上，录制命令列表时复用网格绘制存储。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Rdna1 reuse batches"
+msgid "RDNA 1 Reuse Batches"
 msgstr "RDNA1 复用批次"
 
 #: apps/pengvin/src/settings.rs
-msgid "On RDNA1, send only changed mesh constants after the first dispatch in a batch."
+msgid "On RDNA 1, send only changed mesh constants after the first dispatch in a batch."
 msgstr "在 RDNA1 上，批次中首次调度之后只发送有变化的网格常量。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Rdna1 stream pushes"
+msgid "RDNA 1 Stream Pushes"
 msgstr "RDNA1 流式推送"
 
 #: apps/pengvin/src/settings.rs
-msgid "On RDNA1, store only the mesh attributes read by the pixel shader."
+msgid "On RDNA 1, store only the mesh attributes read by the pixel shader."
 msgstr "在 RDNA1 上，只存储像素着色器读取的网格属性。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Rdna1 compact streams"
+msgid "RDNA 1 Compact Streams"
 msgstr "RDNA1 紧凑流"
 
 #: apps/pengvin/src/settings.rs
-msgid "Keep performance history"
+msgid "Keep Performance History"
 msgstr "保留性能历史"
 
 #: apps/pengvin/src/settings.rs
@@ -10270,7 +10270,7 @@ msgid "Memory reserved for other applications, e.g. 8G."
 msgstr "为其他应用保留的内存大小，例如 8G。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Reserved RAM while compiling"
+msgid "Reserved RAM While Compiling"
 msgstr "编译时保留内存"
 
 #: apps/pengvin/src/settings.rs
@@ -10278,7 +10278,7 @@ msgid "Memory reserved for other applications while `pengvin shaders compile` ru
 msgstr "离线编译着色器时为其他应用保留的内存，例如 2G。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Swap limit"
+msgid "Swap Limit"
 msgstr "交换空间上限"
 
 #: apps/pengvin/src/settings.rs
@@ -10286,7 +10286,7 @@ msgid "Maximum swap usage, e.g. 2G."
 msgstr "最大交换空间使用量，例如 2G。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Screen edges"
+msgid "Screen Edges"
 msgstr "屏幕边缘"
 
 #: apps/pengvin/src/settings.rs
@@ -10334,15 +10334,15 @@ msgid "Apex NR"
 msgstr "Apex NR"
 
 #: apps/pengvin/src/settings.rs
-msgid "Start with essential shaders"
+msgid "Start with Essential Shaders"
 msgstr "仅用必要着色器启动"
 
 #: apps/pengvin/src/settings.rs
-msgid "Previously used shaders"
+msgid "Previously Used Shaders"
 msgstr "以前用过的着色器"
 
 #: apps/pengvin/src/settings.rs
-msgid "All shaders"
+msgid "All Shaders"
 msgstr "全部着色器"
 
 #: apps/pengvin/src/settings.rs
@@ -10350,11 +10350,11 @@ msgid "Profiling"
 msgstr "性能分析"
 
 #: apps/pengvin/src/settings.rs
-msgid "Sample hz"
+msgid "Sample Hz"
 msgstr "采样频率 Hz"
 
 #: apps/pengvin/src/settings.rs
-msgid "Stack bytes"
+msgid "Stack Bytes"
 msgstr "栈字节数"
 
 #: apps/pengvin/src/settings.rs
@@ -10370,15 +10370,15 @@ msgid "Ops"
 msgstr "操作"
 
 #: apps/pengvin/src/settings.rs
-msgid "Deep every"
+msgid "Deep Every"
 msgstr "深度采样间隔"
 
 #: apps/pengvin/src/settings.rs
-msgid "Deep slow ms"
+msgid "Deep Slow ms"
 msgstr "深度慢帧阈值 ms"
 
 #: apps/pengvin/src/settings.rs
-msgid "Bare every"
+msgid "Bare Every"
 msgstr "简单采样间隔"
 
 #: apps/pengvin/src/settings.rs
@@ -10390,7 +10390,7 @@ msgid "Accept pengvin console commands from your account while the title runs."
 msgstr "游戏运行时允许本用户通过 pengvin console 发送控制台命令。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Console socket"
+msgid "Console Socket"
 msgstr "控制台套接字"
 
 #: apps/pengvin/src/settings.rs
@@ -10398,7 +10398,7 @@ msgid "Press the backtick key to open the console while playing."
 msgstr "游玩时按反引号键（`）打开控制台。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Console overlay"
+msgid "Console Overlay"
 msgstr "控制台叠加层"
 
 #: apps/pengvin/src/settings.rs
@@ -10406,7 +10406,7 @@ msgid "Run a file of console commands when the title starts."
 msgstr "游戏启动时运行一个控制台命令文件。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Console script"
+msgid "Console Script"
 msgstr "控制台脚本"
 
 #: apps/pengvin/src/settings.rs
@@ -10414,7 +10414,7 @@ msgid "Assign console commands to letters, digits or F1–F12, e.g. F7=get displ
 msgstr "将控制台命令绑定到字母、数字或 F1–F12，例如 F7=get display.output。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Console binds"
+msgid "Console Binds"
 msgstr "控制台绑定"
 
 #: apps/pengvin/src/settings.rs
@@ -10426,7 +10426,7 @@ msgid "Marks"
 msgstr "标记"
 
 #: apps/pengvin/src/settings.rs
-msgid "Diagnostics tab in the pause menu"
+msgid "Diagnostics Tab in the Pause Menu"
 msgstr "暂停菜单中显示诊断页"
 
 #: apps/pengvin/src/settings.rs
@@ -10434,7 +10434,7 @@ msgid "The tab holds verbose logging, a diagnostics log and About."
 msgstr "该标签页包含详细日志、诊断日志与关于信息。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Pause menu verbose logging"
+msgid "Pause Menu Verbose Logging"
 msgstr "暂停菜单详细日志"
 
 #: apps/pengvin/src/settings.rs
@@ -10454,7 +10454,7 @@ msgid "A file that gets a line each time one of our threads starts or ends: time
 msgstr "每当我们的某个线程启动或结束时，向此文件写入一行：时间、线程 ID、类别和名称。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Threads log"
+msgid "Threads Log"
 msgstr "线程日志"
 
 #: apps/pengvin/src/settings.rs
@@ -10462,7 +10462,7 @@ msgid "Ends the run after this many presented frames. Empty runs until you quit.
 msgstr "呈现指定帧数后结束运行。留空则一直运行到你退出为止。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Present limit"
+msgid "Present Limit"
 msgstr "呈现帧数上限"
 
 #: apps/pengvin/src/settings.rs
@@ -10470,7 +10470,7 @@ msgid "Cache decoded textures on disk up to this many GiB. Leave empty to disabl
 msgstr "在磁盘上缓存已解码纹理的最大容量（GiB），留空则禁用。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Decoded store gib"
+msgid "Decoded Store GiB"
 msgstr "解码存储 GiB"
 
 #: apps/pengvin/src/settings.rs
@@ -10482,7 +10482,7 @@ msgid "Portable"
 msgstr "便携"
 
 #: apps/pengvin/src/settings.rs
-msgid "Compute queues"
+msgid "Compute Queues"
 msgstr "计算队列"
 
 #: apps/pengvin/src/settings.rs
@@ -10490,7 +10490,7 @@ msgid "Turning this off can prevent half-second stalls on AMD cards but may lowe
 msgstr "关闭此项可避免 AMD 显卡偶发半秒卡顿，但可能会降低帧率并禁用 FSR 帧生成。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Shared memory on NVIDIA"
+msgid "Shared Memory on NVIDIA"
 msgstr "NVIDIA 共享内存"
 
 #: apps/pengvin/src/settings.rs
@@ -10498,7 +10498,7 @@ msgid "Leaves more video memory free on NVIDIA cards, using more system RAM."
 msgstr "在 NVIDIA 显卡上节省显存，但会占用更多系统内存。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Ray tracing cores on NVIDIA"
+msgid "Ray Tracing Cores on NVIDIA"
 msgstr "NVIDIA 光追核心"
 
 #: apps/pengvin/src/settings.rs
@@ -10510,7 +10510,7 @@ msgid "Runs the title's own shader code on the card where the driver supports it
 msgstr "在驱动支持时直接在显卡上运行游戏自带的着色器代码。关闭则转换所有着色器。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Recoded shaders"
+msgid "Recoded Shaders"
 msgstr "重编码着色器"
 
 #: apps/pengvin/src/settings.rs
@@ -10518,11 +10518,11 @@ msgid "Stops the title's watchdog ending the run after 30 s with no frame or a 3
 msgstr "阻止游戏的看门狗在 30 s 无新帧或心跳超过 300 s 时结束运行（仅限零售版）。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Hold watchdog"
+msgid "Hold Watchdog"
 msgstr "暂停看门狗"
 
 #: apps/pengvin/src/settings.rs
-msgid "Small light visibility"
+msgid "Small Light Visibility"
 msgstr "小光源可见性"
 
 #: apps/pengvin/src/settings.rs
@@ -10530,7 +10530,7 @@ msgid "Keeps tiny lights visible when they are not blocked."
 msgstr "未被遮挡时保持微小光源可见。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Disable PS5 Pro lighting fixes"
+msgid "Disable PS5 Pro Lighting Fixes"
 msgstr "禁用 PS5 Pro 光照修复"
 
 #: apps/pengvin/src/settings.rs
@@ -10542,7 +10542,7 @@ msgid "Limit streaming workers during simulation to reduce stutter at the cost o
 msgstr "模拟期间限制流式加载线程以减少卡顿，代价是纹理加载稍慢。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Streaming budget"
+msgid "Streaming Budget"
 msgstr "流式加载预算"
 
 #: apps/pengvin/src/settings.rs
@@ -10550,7 +10550,7 @@ msgid "Uses fast-bcpack to unpack textures with less CPU work."
 msgstr "使用 fast-bcpack 以更低 CPU 开销解压纹理。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Fast bcpack"
+msgid "Fast BCPack"
 msgstr "快速 bcpack"
 
 #: apps/pengvin/src/settings.rs
@@ -10558,7 +10558,7 @@ msgid "Include shared memory in core dumps. Large dumps can exhaust the title's 
 msgstr "在核心转储中包含共享内存。转储过大可能耗尽游戏的内存上限。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Dump shared"
+msgid "Dump Shared"
 msgstr "转储共享内存"
 
 #: apps/pengvin/src/settings.rs
@@ -10566,7 +10566,7 @@ msgid "Logs where the player and the camera are and face every 2 s, to find spot
 msgstr "每 2 s 记录一次玩家和镜头的位置与朝向，用于为路线寻找地点。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Fly where"
+msgid "Fly Where"
 msgstr "飞行定位"
 
 #: apps/pengvin/src/settings.rs
@@ -10574,7 +10574,7 @@ msgid "Where needed skips redundant clears. Fill batches clears. Each range uses
 msgstr "“按需”会跳过多余的清除。“填充”会批量清除。“逐范围”为每次清除使用单独的屏障。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Discard zero"
+msgid "Discard Zero"
 msgstr "丢弃清零"
 
 #: apps/pengvin/src/settings.rs
@@ -10582,7 +10582,7 @@ msgid "Fills selected textures with 4096 instead of zero to expose reads before 
 msgstr "用 4096 而不是零填充选定纹理，以暴露先读后写的问题。需要“填充”或“按需”。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Discard poison"
+msgid "Discard Poison"
 msgstr "丢弃毒化"
 
 #: apps/pengvin/src/settings.rs
@@ -10590,7 +10590,7 @@ msgid "Logs what discard clearing zeroed, skipped and poisoned every 1024 frames
 msgstr "每 1024 帧记录一次丢弃清除所清零、跳过和毒化的内容，并每 4096 帧按纹理类别记录一次。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Discard tally"
+msgid "Discard Tally"
 msgstr "丢弃统计"
 
 #: apps/pengvin/src/settings.rs
@@ -10598,7 +10598,7 @@ msgid "Checks at each release that the pager's copies in card memory still hold 
 msgstr "每次释放时检查分页器在显存中的副本是否仍与游戏数据一致。如果副本无法放入显存，运行将停止。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Pager drift"
+msgid "Pager Drift"
 msgstr "分页器偏移"
 
 #: apps/pengvin/src/settings.rs
@@ -10606,7 +10606,7 @@ msgid "Values set in a copy of the title's settings.xml for this run, as name=va
 msgstr "本次运行在游戏 settings.xml 副本中设置的值，格式为 name=value;name=value。原文件不会被修改。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Title set"
+msgid "Title Set"
 msgstr "游戏设置"
 
 #: apps/pengvin/src/settings.rs
@@ -10614,7 +10614,7 @@ msgid "Records the title's sound to this WAV file (48 kHz, stereo, 16-bit), sile
 msgstr "将游戏声音录制到此 WAV 文件（48 kHz、立体声、16 位），包括静音部分。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Audio capture"
+msgid "Audio Capture"
 msgstr "音频捕获"
 
 #: apps/pengvin/src/settings.rs
@@ -10622,7 +10622,7 @@ msgid "Watches this folder for draw filters, counts and shader dump requests."
 msgstr "监视此文件夹中的绘制过滤器、计数和着色器转储请求。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Draw probe"
+msgid "Draw Probe"
 msgstr "绘制探针"
 
 #: apps/pengvin/src/settings.rs
@@ -10630,7 +10630,7 @@ msgid "Folder for command recordings from measured benchmark frames."
 msgstr "存放基准测试计量帧命令录制的文件夹。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Frame work"
+msgid "Frame Work"
 msgstr "帧工作"
 
 #: apps/pengvin/src/settings.rs
@@ -10638,7 +10638,7 @@ msgid "Measured frames (1-based). 60,120-129,65s+10 records frame 60, frames 120
 msgstr "计量帧（从 1 开始）。60,120-129,65s+10 会录制第 60 帧、第 120 到 129 帧，以及 65 秒后的十帧。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Frame work at"
+msgid "Frame Work at"
 msgstr "帧工作帧号"
 
 #: apps/pengvin/src/settings.rs
@@ -10646,7 +10646,7 @@ msgid "Save the presentation layers and reference image beside each command reco
 msgstr "在每个命令录制旁保存呈现图层和参考图像。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Frame work images"
+msgid "Frame Work Images"
 msgstr "帧工作图像"
 
 #: apps/pengvin/src/settings.rs
@@ -10654,7 +10654,7 @@ msgid "Records real frame generation inputs (color, depth, motion vectors, camer
 msgstr "将真实的帧生成输入（颜色、深度、运动矢量、镜头）录制到此 .pvfg 文件，用于离线 A/B 回放。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Fg capture"
+msgid "FG Capture"
 msgstr "帧生成捕获"
 
 #: apps/pengvin/src/settings.rs
@@ -10662,7 +10662,7 @@ msgid "Number of real frames to record into dev.fg_capture."
 msgstr "录制到 dev.fg_capture 的真实帧数。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Fg capture frames"
+msgid "FG Capture Frames"
 msgstr "帧生成捕获帧数"
 
 #: apps/pengvin/src/settings.rs
@@ -10670,7 +10670,7 @@ msgid "Save PNGs before and after UI composition for this captured frame (1-base
 msgstr "为此捕获帧保存 UI 合成前后的 PNG（从 1 开始，0 为禁用）。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Fg capture sample"
+msgid "FG Capture Sample"
 msgstr "帧生成捕获样本"
 
 #: apps/pengvin/src/settings.rs
@@ -10678,7 +10678,7 @@ msgid "Number of prepared frames to skip before dev.fg_capture starts recording.
 msgstr "dev.fg_capture 开始录制前跳过的已准备帧数。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Fg capture skip"
+msgid "FG Capture Skip"
 msgstr "帧生成捕获跳过"
 
 #: apps/pengvin/src/settings.rs
@@ -10686,7 +10686,7 @@ msgid "Wait until the benchmark route enters its measured segment before startin
 msgstr "等基准测试路线进入计量段后再启动 dev.fg_capture。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Fg capture on measured"
+msgid "FG Capture on Measured"
 msgstr "计量段帧生成捕获"
 
 #: apps/pengvin/src/settings.rs
@@ -10694,7 +10694,7 @@ msgid "Records pre-upscale HDR inputs and reference output into this .pvup file 
 msgstr "将超分辨率前的 HDR 输入和参考输出录制到此 .pvup 文件，用于离线 A/B 超分辨率技术回放。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Upscaler capture"
+msgid "Upscaler Capture"
 msgstr "超分辨率捕获"
 
 #: apps/pengvin/src/settings.rs
@@ -10702,7 +10702,7 @@ msgid "Number of frames to record into dev.upscaler_capture."
 msgstr "录制到 dev.upscaler_capture 的帧数。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Upscaler capture frames"
+msgid "Upscaler Capture Frames"
 msgstr "超分辨率捕获帧数"
 
 #: apps/pengvin/src/settings.rs
@@ -10710,7 +10710,7 @@ msgid "Number of frames to skip before dev.upscaler_capture starts recording."
 msgstr "dev.upscaler_capture 开始录制前跳过的帧数。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Upscaler capture skip"
+msgid "Upscaler Capture Skip"
 msgstr "超分辨率捕获跳过"
 
 #: apps/pengvin/src/settings.rs
@@ -10718,7 +10718,7 @@ msgid "Wait until the benchmark route enters its measured segment before startin
 msgstr "等基准测试路线进入计量段后再启动 dev.upscaler_capture。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Upscaler capture on measured"
+msgid "Upscaler Capture on Measured"
 msgstr "计量段超分辨率捕获"
 
 #: apps/pengvin/src/settings.rs
@@ -10726,7 +10726,7 @@ msgid "Keep frame generation active during benchmark present sampling (diagnosti
 msgstr "在基准测试呈现采样期间保持帧生成开启（用于诊断运行）。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Benchmark allow fg"
+msgid "Benchmark Allow FG"
 msgstr "基准测试允许帧生成"
 
 #: apps/pengvin/src/settings.rs
@@ -10766,7 +10766,7 @@ msgid "Set by pengvin benchmark: starts the benchmark flight at launch. Needs be
 msgstr "由 pengvin benchmark 设置：启动时开始基准测试飞行。需要 benchmark_session。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Benchmark flight"
+msgid "Benchmark Flight"
 msgstr "基准测试飞行"
 
 #: apps/pengvin/src/settings.rs
@@ -10774,7 +10774,7 @@ msgid "The benchmark session file the launcher writes; it turns on the in-game b
 msgstr "启动器写入的基准测试会话文件，用于开启游戏内基准测试。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Benchmark session"
+msgid "Benchmark Session"
 msgstr "基准测试会话"
 
 #: apps/pengvin/src/settings.rs
@@ -10782,7 +10782,7 @@ msgid "A geometry probe manifest (JSON); its ledgers are written beside it, at p
 msgstr "几何探针清单（JSON）；其记录文件写在清单旁，使用之前运行未用过的路径。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Geometry probe"
+msgid "Geometry Probe"
 msgstr "几何探针"
 
 #: apps/pengvin/src/settings.rs
@@ -10790,7 +10790,7 @@ msgid "Makes real collision calls for the probe's volumes. Needs geometry_probe 
 msgstr "对探针的体积执行真实碰撞调用。需要 geometry_probe 及其清单指定的飞行路线。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Geometry probe verify candidates"
+msgid "Geometry Probe Verify Candidates"
 msgstr "几何探针验证候选项"
 
 #: apps/pengvin/src/settings.rs
@@ -10806,7 +10806,7 @@ msgid "Milliseconds the camera looks at the ground at each tour stop, before the
 msgstr "每个巡游停靠点在旋转前镜头俯视地面的毫秒数。0 为不俯视。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Look down"
+msgid "Look Down"
 msgstr "俯视"
 
 #: apps/pengvin/src/settings.rs
@@ -10814,7 +10814,7 @@ msgid "The right stick's value, -1 to 1, that a tour stop spins at; the sign set
 msgstr "巡游停靠点旋转时使用的右摇杆值（-1 到 1）；正负号决定方向。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Spin stick"
+msgid "Spin Stick"
 msgstr "旋转摇杆"
 
 #: apps/pengvin/src/settings.rs
@@ -10830,7 +10830,7 @@ msgid "A weapon wheel pick at each tour stop, before the spin: x,y from -1 to 1,
 msgstr "每个巡游停靠点在旋转前的武器轮盘选择：x,y 取值 -1 到 1，或用 cycle 依次选择八个方向。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Weapon wheel"
+msgid "Weapon Wheel"
 msgstr "武器轮盘"
 
 #: apps/pengvin/src/settings.rs
@@ -10846,7 +10846,7 @@ msgid "Closes the title when the route ends, finished or lost."
 msgstr "路线结束时（无论完成还是失败）关闭游戏。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Exit at end"
+msgid "Exit at End"
 msgstr "结束时退出"
 
 #: apps/pengvin/src/settings.rs
@@ -11114,7 +11114,7 @@ msgid "FPS"
 msgstr "FPS"
 
 #: crates/pengvin-core/src/hud.rs
-msgid "Frame timing"
+msgid "Frame Timing"
 msgstr "帧时间"
 
 #: crates/pengvin-core/src/hud.rs
@@ -11122,19 +11122,19 @@ msgid "Ultra"
 msgstr "超高"
 
 #: crates/pengvin-core/src/hud.rs
-msgid "Top left"
+msgid "Top Left"
 msgstr "左上"
 
 #: crates/pengvin-core/src/hud.rs
-msgid "Top right"
+msgid "Top Right"
 msgstr "右上"
 
 #: crates/pengvin-core/src/hud.rs
-msgid "Bottom left"
+msgid "Bottom Left"
 msgstr "左下"
 
 #: crates/pengvin-core/src/hud.rs
-msgid "Bottom right"
+msgid "Bottom Right"
 msgstr "右下"
 
 #: crates/pengvin-game/src/frame_rate.rs
@@ -11362,7 +11362,7 @@ msgid "How far out objects keep their detailed models."
 msgstr "物体在多远范围内保持精细模型。"
 
 #: crates/pengvin-game/src/graphics_settings.rs
-msgid "Texture Upgrades per Frame"
+msgid "Texture Upgrades Per Frame"
 msgstr "每帧纹理升级数"
 
 #: crates/pengvin-game/src/graphics_settings.rs
@@ -11506,7 +11506,7 @@ msgid "The quality of shadow edge softening."
 msgstr "阴影边缘柔化的质量。"
 
 #: crates/pengvin-game/src/graphics_settings.rs
-msgid "Built-in Sharpening"
+msgid "Built-In Sharpening"
 msgstr "内置锐化"
 
 #: crates/pengvin-game/src/graphics_settings.rs
@@ -11794,43 +11794,43 @@ msgid "Off (Native)"
 msgstr "关（原生）"
 
 #: crates/pengvin-gpu/src/d3d12x/pro_shadows.rs
-msgid "Local light limit"
+msgid "Local Light Limit"
 msgstr "局部光源上限"
 
 #: crates/pengvin-gpu/src/d3d12x/pro_shadows.rs
-msgid "Distant light shadows"
+msgid "Distant Light Shadows"
 msgstr "远处光源阴影"
 
 #: crates/pengvin-gpu/src/d3d12x/pro_shadows.rs
-msgid "Indirect lighting"
+msgid "Indirect Lighting"
 msgstr "间接光照"
 
 #: crates/pengvin-gpu/src/d3d12x/pro_shadows.rs
-msgid "Shadow filtering"
+msgid "Shadow Filtering"
 msgstr "阴影过滤"
 
 #: crates/pengvin-gpu/src/d3d12x/pro_shadows.rs
-msgid "Hair shadows"
+msgid "Hair Shadows"
 msgstr "头发阴影"
 
 #: crates/pengvin-gpu/src/d3d12x/pro_shadows.rs
-msgid "Sun shadow alpha test"
+msgid "Sun Shadow Alpha Test"
 msgstr "太阳阴影 Alpha 测试"
 
 #: crates/pengvin-hle/src/modules/bink.rs
-msgid "Play all videos"
+msgid "Play All Videos"
 msgstr "播放所有视频"
 
 #: crates/pengvin-hle/src/modules/bink.rs
-msgid "Skip intro"
+msgid "Skip Intro"
 msgstr "跳过开场"
 
 #: crates/pengvin-hle/src/modules/bink.rs
-msgid "Skip non-looping videos"
+msgid "Skip Non-Looping Videos"
 msgstr "跳过非循环视频"
 
 #: crates/pengvin-hle/src/modules/bink.rs
-msgid "Skip all videos"
+msgid "Skip All Videos"
 msgstr "跳过所有视频"
 
 #: crates/pengvin-hle/src/modules/fidelityfx/models.rs
@@ -11850,7 +11850,7 @@ msgid "Lite"
 msgstr "轻量"
 
 #: crates/pengvin-hle/src/settings.rs
-msgid "stereo"
+msgid "Stereo"
 msgstr "立体声"
 
 #: crates/pengvin-runtime/src/route/tour.rs
@@ -11902,7 +11902,7 @@ msgid "NVIDIA Reflex"
 msgstr "NVIDIA Reflex"
 
 #: crates/pengvin-vk/src/settings.rs
-msgid "Each range"
+msgid "Each Range"
 msgstr "每个范围"
 
 #: crates/pengvin-vk/src/settings.rs
@@ -11910,7 +11910,7 @@ msgid "Fill"
 msgstr "填充"
 
 #: crates/pengvin-vk/src/settings.rs
-msgid "Where needed"
+msgid "Where Needed"
 msgstr "按需"
 
 #: crates/pengvin-vk/src/settings.rs
@@ -11930,7 +11930,7 @@ msgid "Split"
 msgstr "分离核心"
 
 #: crates/pengvin-vk/src/topology.rs
-msgid "All cores"
+msgid "All Cores"
 msgstr "全部核心"
 
 #: crates/pengvin-vk/src/upscaler/presets.rs
@@ -12030,15 +12030,15 @@ msgid "Milliseconds keyboard steering takes from 28% to full lock; 0 is off. Wit
 msgstr "键盘转向从 28% 到满舵所需的毫秒数；0 为关闭。启用渐变后，转向会停留在初始幅度附近。"
 
 #: crates/rico/src/settings.rs
-msgid "Steer ramp ms"
+msgid "Steer Ramp ms"
 msgstr "转向渐变 ms"
 
 #: crates/rico/src/settings.rs
-msgid "In menus, moving the mouse steps the selection like d-pad presses. Always on when Keyboard and mouse is off."
+msgid "In menus, moving the mouse steps the selection like d-pad presses. Always on when Keyboard and Mouse is off."
 msgstr "在菜单中，移动鼠标会像按十字键一样逐项移动选择。关闭“键盘和鼠标”时始终开启。"
 
 #: crates/rico/src/settings.rs
-msgid "Menu mouse step"
+msgid "Menu Mouse Step"
 msgstr "菜单鼠标步进"
 
 #: apps/pengvin-installer/setup.sh
@@ -12144,3 +12144,105 @@ msgstr "已安装"
 #: apps/pengvin-installer/setup.sh
 msgid "Rust {version}"
 msgstr "Rust {version}"
+
+msgid "Graphics Card"
+msgstr "显卡"
+
+msgid "Frame Generation"
+msgstr "帧生成"
+
+msgid "Ray Tracing"
+msgstr "光线追踪"
+
+msgid "Shader Cache"
+msgstr "着色器缓存"
+
+msgid "Run Logs"
+msgstr "运行日志"
+
+msgid "CPU Affinity"
+msgstr "CPU 亲和性"
+
+msgid "Window System"
+msgstr "窗口系统"
+
+msgid "FSR 4 needs RDNA 2+. Install DLSS or XeSS in Graphics Components."
+msgstr "FSR 4 需要 RDNA 2 或更新架构。可在图形组件中安装 DLSS 或 XeSS。"
+
+msgid "DLSS Model Preset"
+msgstr "DLSS 模型预设"
+
+msgid "Shown frames per rendered frame. FSR: 2x only."
+msgstr "每个渲染帧对应的显示帧数。FSR 仅支持 2 倍。"
+
+msgid "Blurs objects outside the camera's focus."
+msgstr "模糊镜头焦点以外的物体。"
+
+msgid "Overlay Corner"
+msgstr "叠加层位置"
+
+msgid "Overlay Opacity"
+msgstr "叠加层不透明度"
+
+msgid "Overlay Background Opacity"
+msgstr "叠加层背景不透明度"
+
+msgid "The panel behind the figures. Not applied with frame generation."
+msgstr "性能数据背板的不透明度。开启帧生成后无效。"
+
+msgid "Overlay Size"
+msgstr "叠加层大小"
+
+msgid "Lower settings use less video memory."
+msgstr "降低此设置可减少显存占用。"
+
+msgid "Fewer and Fewest leave out more small objects."
+msgstr "选择“较少”或“最少”会隐藏更多小物体。"
+
+msgid "HDR Output"
+msgstr "HDR 输出"
+
+msgid "Third-Person FOV on Foot"
+msgstr "步行第三人称视野"
+
+msgid "Third-Person FOV in Vehicles"
+msgstr "载具第三人称视野"
+
+msgid "First-Person FOV on Foot"
+msgstr "步行第一人称视野"
+
+msgid "First-Person FOV in Vehicles"
+msgstr "载具第一人称视野"
+
+msgid "Anti-Aliasing"
+msgstr "抗锯齿"
+
+msgid "Reduces shimmering along edges."
+msgstr "减少画面边缘的闪烁。"
+
+msgid "DualSense trigger resistance and vibration."
+msgstr "调整 DualSense 扳机阻力和振动。"
+
+msgid "Vulkan Driver"
+msgstr "Vulkan 驱动"
+
+msgid "Graphics Preset"
+msgstr "图形预设"
+
+msgid "Blurs fast movement of the camera and of objects."
+msgstr "为快速移动的镜头和物体添加模糊效果。"
+
+msgid "Off shows the title in a window."
+msgstr "关闭时以窗口模式显示游戏。"
+
+msgid "Less noise in reflections, lighting and shadows. Needs a Radeon RX 6000 or newer."
+msgstr "减少反射、光照和阴影中的噪点。需要 Radeon RX 6000 或更新的显卡。"
+
+msgid "Needs an HDR display."
+msgstr "需要 HDR 显示器。"
+
+msgid "Turns off all of the title's sound."
+msgstr "关闭游戏的所有声音。"
+
+msgid "How far buildings and objects keep their detailed models."
+msgstr "设置建筑和物体保留精细模型的距离。"

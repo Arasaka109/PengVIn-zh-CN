@@ -86,7 +86,7 @@ pub fn root(settings: &Settings) -> PathBuf {
     settings.paths.deps.join("nouveau")
 }
 
-fn running() -> String {
+pub fn running() -> String {
     std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default().trim().to_owned()
 }
 

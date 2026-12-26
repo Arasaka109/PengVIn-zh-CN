@@ -339,7 +339,7 @@ pub fn override_choice_text(node: usize, text_addr: usize) -> Option<&'static [u
         return text;
     }
 
-    if matches!(s, "Run benchmark" | "运行基准测试")
+    if matches!(s, "Run Benchmark" | "运行基准测试")
         && tracing::enabled!(target: "pengvin_menu", tracing::Level::DEBUG)
         && !BENCHMARK_ACCEPT_ROW_TRACED.load(Ordering::Relaxed)
         && let Some(row) = find_exact_row_node(node)

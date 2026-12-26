@@ -48806,6 +48806,45 @@ index 2442219..4a8841e 100644
        if (object) {
           __vk_log(VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT,
                    VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT,
+diff --git a/src/vulkan/runtime/vk_meta.c b/src/vulkan/runtime/vk_meta.c
+index 9ff9fe8..b3aba88 100644
+--- a/src/vulkan/runtime/vk_meta.c
++++ b/src/vulkan/runtime/vk_meta.c
+@@ -127,12 +127,13 @@ vk_meta_lookup_object(struct vk_meta_device *meta,
+    simple_mtx_lock(&meta->cache_mtx);
+    struct hash_entry *entry =
+       _mesa_hash_table_search_pre_hashed(meta->cache, hash, &key);
++   /* The entry goes away as soon as another thread grows the table. */
++   struct vk_object_base *obj = entry ? entry->data : NULL;
+    simple_mtx_unlock(&meta->cache_mtx);
+ 
+-   if (entry == NULL)
++   if (obj == NULL)
+       return 0;
+ 
+-   struct vk_object_base *obj = entry->data;
+    assert(obj->type == obj_type);
+ 
+    return (uint64_t)(uintptr_t)obj;
+@@ -158,15 +159,16 @@ vk_meta_cache_object(struct vk_device *device,
+    simple_mtx_lock(&meta->cache_mtx);
+    struct hash_entry *entry =
+       _mesa_hash_table_search_pre_hashed(meta->cache, hash, key);
++   struct vk_object_base *cached = entry ? entry->data : NULL;
+    if (entry == NULL)
+       _mesa_hash_table_insert_pre_hashed(meta->cache, hash, key, obj);
+    simple_mtx_unlock(&meta->cache_mtx);
+ 
+-   if (entry != NULL) {
++   if (cached != NULL) {
+       /* We raced and found that object already in the cache */
+       free(key);
+       vk_meta_destroy_object(device, obj);
+-      return (uint64_t)(uintptr_t)entry->data;
++      return (uint64_t)(uintptr_t)cached;
+    } else {
+       /* Return the newly inserted object */
+       return (uint64_t)(uintptr_t)obj;
 diff --git a/src/vulkan/runtime/vk_meta_copy_fill_update.c b/src/vulkan/runtime/vk_meta_copy_fill_update.c
 --- a/src/vulkan/runtime/vk_meta_copy_fill_update.c
 +++ b/src/vulkan/runtime/vk_meta_copy_fill_update.c
@@ -62512,16 +62551,19 @@ index 40decf9..65041d4 100644
  fail_event_heap:
     nvk_heap_finish(dev, &dev->event_heap);
  fail_shader_heap:
-@@ -445,8 +900,6 @@ nvk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
+@@ -445,11 +900,6 @@ nvk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
     if (!dev)
        return;
 
 -   const struct nvk_physical_device *pdev = nvk_device_physical(dev);
 -
-    if (dev->nvkmd && NAK_CAN_PRINTF)
-       nvk_destroy_printf(dev);
+-   if (dev->nvkmd && NAK_CAN_PRINTF)
+-      nvk_destroy_printf(dev);
+-
+    if (dev->copy_queries)
+       vk_shader_destroy(&dev->vk, &dev->copy_queries->vk, &dev->vk.alloc);
 
-@@ -462,17 +915,24 @@ nvk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
+@@ -462,22 +912,32 @@ nvk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
        struct nvk_queue *queue = container_of(iter, struct nvk_queue, vk);
        nvk_queue_destroy(dev, queue);
     }
@@ -62549,6 +62591,14 @@ index 40decf9..65041d4 100644
        nvk_heap_finish(dev, &dev->event_heap);
        nvk_heap_finish(dev, &dev->shader_heap);
        nvk_edb_bview_cache_finish(dev, &dev->edb_bview_cache);
+       nvk_descriptor_table_finish(dev, &dev->samplers);
+       nvk_descriptor_table_finish(dev, &dev->images);
++      /* The waits above read it to see whether the card still works. */
++      if (NAK_CAN_PRINTF)
++         nvk_destroy_printf(dev);
+       nvkmd_mem_unref(dev->zero_page);
+       nvk_upload_queue_finish(dev, &dev->upload);
+       nvkmd_dev_destroy(dev->nvkmd);
 @@ -492,7 +952,6 @@ nvk_device_ensure_slm(struct nvk_device *dev,
                        uint32_t slm_bytes_per_lane,
                        uint32_t crs_bytes_per_warp)
@@ -65150,10 +65200,10 @@ index 782a788..e1b0462 100644
 
 diff --git a/src/nouveau/vulkan/nvk_um.c b/src/nouveau/vulkan/nvk_um.c
 new file mode 100644
-index 0000000..0411154
+index 0000000..bfbd4b0
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvk_um.c
-@@ -0,0 +1,2273 @@
+@@ -0,0 +1,2283 @@
 +#include "nvk_pengvin.h"
 +#include "nvk_buffer.h"
 +#include "nvk_shader.h"
@@ -65964,6 +66014,7 @@ index 0000000..0411154
 +   struct drm_nouveau_vm_bind_op *ops;
 +   uint32_t count, capacity;
 +   struct util_dynarray hidden;
++   const struct nvk_um_view *region;
 +   bool replaces;
 +   bool drains;
 +   bool independent;
@@ -66023,11 +66074,19 @@ index 0000000..0411154
 +   return whole;
 +}
 +
-+static bool
-+um_push(struct um_batch *batch, uint64_t at, uint64_t size, uint32_t handle,
-+        uint64_t offset, uint8_t kind)
++/* The kernel refuses a map that crosses the edge of a sparse region. Each view has a region of its
++ * own unless one that covers them all reads zero, and the title's addresses touch no view's. */
++static const struct nvk_um_view *
++um_region(const struct nvk_um *um, const struct nvk_um_view *view)
 +{
-+   if (batch->count) {
++   return nvkmd_nouveau_reads_zero(um->kmd, view->addr) ? NULL : view;
++}
++
++static bool
++um_push(struct um_batch *batch, const struct nvk_um_view *region, uint64_t at, uint64_t size,
++        uint32_t handle, uint64_t offset, uint8_t kind)
++{
++   if (batch->count && batch->region == region) {
 +      struct drm_nouveau_vm_bind_op *prev = &batch->ops[batch->count - 1];
 +      if (prev->addr + prev->range == at && prev->flags == kind && prev->handle == handle &&
 +          (!handle || prev->bo_offset + prev->range == offset)) {
@@ -66051,6 +66110,7 @@ index 0000000..0411154
 +      batch->ops = ops;
 +      batch->capacity = capacity;
 +   }
++   batch->region = region;
 +   batch->ops[batch->count++] = (struct drm_nouveau_vm_bind_op) {
 +      .op = handle ? DRM_NOUVEAU_VM_BIND_OP_MAP : DRM_NOUVEAU_VM_BIND_OP_UNMAP,
 +      .flags = kind,
@@ -66063,14 +66123,14 @@ index 0000000..0411154
 +}
 +
 +static bool
-+um_emit(struct um_batch *batch, uint64_t at, uint64_t size, uint32_t handle,
-+        uint64_t offset, uint8_t kind)
++um_emit(struct um_batch *batch, const struct nvk_um_view *region, uint64_t at, uint64_t size,
++        uint32_t handle, uint64_t offset, uint8_t kind)
 +{
 +   if (handle)
-+      return um_cut(&batch->hidden, at, size) && um_push(batch, at, size, handle, offset, kind);
++      return um_cut(&batch->hidden, at, size) && um_push(batch, region, at, size, handle, offset, kind);
 +   if (batch->drains) {
 +      batch->replaces = true;
-+      return um_push(batch, at, size, 0, 0, 0);
++      return um_push(batch, region, at, size, 0, 0, 0);
 +   }
 +   if (batch->hidden.size) {
 +      struct nvk_um_range *prev = util_dynarray_top_ptr(&batch->hidden, struct nvk_um_range);
@@ -66195,10 +66255,10 @@ index 0000000..0411154
 +            continue;
 +         }
 +      }
-+      if (!um_emit(batch, pos, next - pos, 0, 0, 0))
++      if (!um_emit(batch, NULL, pos, next - pos, 0, 0, 0))
 +         return false;
 +      if (!um->reserved_window && pos < NVK_ALIAS_SIZE &&
-+          !um_emit(batch, pos + NVK_LOCAL_WINDOW_ALIAS, MIN2(next, NVK_ALIAS_SIZE) - pos, 0, 0, 0))
++          !um_emit(batch, NULL, pos + NVK_LOCAL_WINDOW_ALIAS, MIN2(next, NVK_ALIAS_SIZE) - pos, 0, 0, 0))
 +         return false;
 +      struct nvk_um_block *block = um->blocks[pos / UM_BLOCK];
 +      if (!block)
@@ -66207,7 +66267,7 @@ index 0000000..0411154
 +         struct nvk_um_view *view = link->view;
 +         uint64_t lo = MAX2(pos, view->base);
 +         uint64_t hi = MIN2(next, view->base + view->size);
-+         if (lo < hi && !um_emit(batch, view->addr + lo - view->base, hi - lo, 0, 0, 0))
++         if (lo < hi && !um_emit(batch, um_region(um, view), view->addr + lo - view->base, hi - lo, 0, 0, 0))
 +            return false;
 +      }
 +   }
@@ -66270,10 +66330,10 @@ index 0000000..0411154
 +            continue;
 +         }
 +         batch->replaces |= um_run(um, at, at + size, false) != at + size;
-+         if (!um_emit(batch, at, size, handle, offset, 0))
++         if (!um_emit(batch, NULL, at, size, handle, offset, 0))
 +            return VK_ERROR_OUT_OF_HOST_MEMORY;
 +         if (!um->reserved_window && at < NVK_ALIAS_SIZE &&
-+             !um_emit(batch, at + NVK_LOCAL_WINDOW_ALIAS, MIN2(size, NVK_ALIAS_SIZE - at),
++             !um_emit(batch, NULL, at + NVK_LOCAL_WINDOW_ALIAS, MIN2(size, NVK_ALIAS_SIZE - at),
 +                      handle, offset, 0))
 +            return VK_ERROR_OUT_OF_HOST_MEMORY;
 +      }
@@ -66295,8 +66355,8 @@ index 0000000..0411154
 +            if (lo >= hi)
 +               continue;
 +            if (batch) {
-+               if (!um_emit(batch, view->addr + lo - view->base, hi - lo, handle,
-+                            offset + lo - at, view->va->pte_kind))
++               if (!um_emit(batch, um_region(um, view), view->addr + lo - view->base, hi - lo,
++                            handle, offset + lo - at, view->va->pte_kind))
 +                  return VK_ERROR_OUT_OF_HOST_MEMORY;
 +            } else {
 +               view->last = um->last;
@@ -66623,7 +66683,7 @@ index 0000000..0411154
 +      if (!um_passed(um, stale))
 +         break;
 +      util_dynarray_foreach(&stale->ranges, struct nvk_um_range, r) {
-+         if (!um_push(&batch, r->addr, r->size, 0, 0, 0))
++         if (!um_push(&batch, NULL, r->addr, r->size, 0, 0, 0))
 +            goto out;
 +      }
 +      done++;
@@ -66675,7 +66735,7 @@ index 0000000..0411154
 +         struct nvk_um_slot *slot = &block->slots[pos % UM_BLOCK / UM_PAGE];
 +         struct nouveau_ws_bo *bo = slot->device ? nvkmd_nouveau_mem(slot->memory)->bo :
 +                                    slot->page ? slot->page->bo : NULL;
-+         if (bo && !um_emit(&batch, view->addr + pos - address, UM_PAGE,
++         if (bo && !um_emit(&batch, um_region(um, view), view->addr + pos - address, UM_PAGE,
 +                            bo->handle, slot->offset * UM_PAGE, view->va->pte_kind)) {
 +            result = VK_ERROR_OUT_OF_HOST_MEMORY;
 +            goto done;

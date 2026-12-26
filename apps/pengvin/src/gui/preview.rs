@@ -47,6 +47,8 @@ impl App {
             Trouble::Computer => en("Your PC stopped during your last session."),
         });
         app.set_preview_trouble(s(trouble.unwrap_or_default()));
+        let slower = snapshot.loaded.as_ref().ok().and_then(|loaded| loaded.slower_without.as_deref());
+        app.set_driver_switch_slower(s(slower.unwrap_or_default()));
         app.set_preview_undone(s((stage == Some(Stage::Switch)).then(nouveau::undone).flatten().unwrap_or_default()));
     }
 

@@ -406,7 +406,7 @@ impl Search {
                             detail: 0.,
                         };
                         // Only compare the current profile when all locks allow it.
-                        // Auto may list an explicit size in place of Match monitor.
+                        // Auto may list an explicit size in place of Match Monitor.
                         let saved = s.display.output.unwrap_or(Output::Monitor);
                         if upscaler == s.display.upscaler
                             && quality == s.display.upscaler_quality
