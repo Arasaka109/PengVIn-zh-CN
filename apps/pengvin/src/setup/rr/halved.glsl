@@ -118,7 +118,12 @@ struct Ray {
     float distance;
 };
 
+#ifdef PART
+#include "ratio.glsl"
+ivec2 chosen(ivec2 p, uint ray) { return chosenOf(p, ray, imageSize(noisy), textureSize(motion, 0)); }
+#else
 ivec2 chosen(ivec2 p, uint ray) { return p * 2 + ivec2(uvec2(ray >> 24, ray >> 25) & 1u); }
+#endif
 bool within(float z) { return z > 0.01 && z < 5000.0; }
 
 Ray load(ivec2 p, ivec2 size, float k, float scale) {

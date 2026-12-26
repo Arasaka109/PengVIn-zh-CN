@@ -139,9 +139,9 @@ pub fn lookup(key: &str) -> Option<Impact> {
             en("On Radeon, reduces speckles in reflections, bounced light and distant shadows."),
             en("Cleaning up more ray-traced effects can take extra GPU time."),
         ),
-        "display.full_regeneration" => (
-            en("Keeps slightly finer detail in full-resolution reflections, such as in puddles."),
-            en("Cleaning up those reflections takes more than twice the GPU time."),
+        "display.regeneration_quality" => (
+            en("Keeps finer detail in full-resolution reflections, such as in puddles."),
+            en("Native AA takes more than twice the GPU time of Performance to clean up those reflections."),
         ),
         "display.anti_aliasing" => (
             en("With upscaling off, TAA smooths jagged edges but can soften moving detail."),
@@ -261,10 +261,6 @@ pub fn lookup(key: &str) -> Option<Impact> {
         ),
 
         // Ray tracing
-        "display.load_ray_tracing" => (
-            en("Off removes ray-traced light, shadows and reflections until the next launch."),
-            en("Skipping ray data frees more video memory than switching to Minimal."),
-        ),
         "display.ray_tracing" => (
             en("Minimal keeps nearby reflections, while Custom lets you pick individual effects."),
             en("Minimal cuts GPU work by skipping ray-traced lighting and shadows."),
@@ -285,13 +281,41 @@ pub fn lookup(key: &str) -> Option<Impact> {
             en("Keeps leaves, railings and wires apart in the shadows they cast in sunlight."),
             en("Traces the sun for every pixel, which takes GPU time in daylight."),
         ),
+        "display.window_glass" => (
+            en("Reflections in windows get the waves, haze and smears of real glass."),
+            en("Takes a little GPU time, most where windows fill the picture."),
+        ),
+        "display.window_glass_strength" => (
+            en("Higher values make the glass softer, wavier and more smeared."),
+            en("Changing the strength has little effect on FPS."),
+        ),
+        "display.window_glass_distance" => (
+            en("How far away reflected things are when they get the full effect."),
+            en("Changing the distance has little effect on FPS."),
+        ),
         "display.full_reflections" => (
             en("Renders reflections at full detail so street signs look sharper in glass."),
             en("Tracing more pixels can take substantial GPU time at high resolutions."),
         ),
+        "display.smooth_reflection_shadows" => (
+            en("Smooths the blocky edges of sun shadows in reflections."),
+            en("Reads the shadow map four times instead of once wherever a reflection shows sunlight."),
+        ),
+        "display.sharp_reflection_shadows" => (
+            en("Sharpens sun shadows in reflections and adds those of trees that are missing there."),
+            en("Takes a little GPU time in daylight."),
+        ),
         "display.radiance_cache" => (
             en("Reuses light in shade and rough reflections, which can lag behind changes."),
             en("Trades video memory for less repeated work on the GPU."),
+        ),
+        "display.car_paint" => (
+            en("Reflections in car paint get the soft, slightly rippled look of real clear coat."),
+            en("Takes a little GPU time, most where cars fill the picture."),
+        ),
+        "display.car_paint_strength" => (
+            en("Higher values make reflections in car paint softer and more rippled."),
+            en("Changing the strength has little effect on FPS."),
         ),
 
         // Detail and effects

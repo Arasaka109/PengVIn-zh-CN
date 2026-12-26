@@ -186,8 +186,6 @@ export global App {
     callback welcome-pick-console(int);
     callback welcome-finish();
     in-out property <bool> setup-open;
-    // The warning shown before Load ray tracing is turned off.
-    in-out property <bool> rt-warning-open;
     in property <PreviewStage> preview;
     // How the last session on an NVIDIA card ended, when it took the card or the computer with it.
     in property <string> preview-trouble;
@@ -2091,8 +2089,6 @@ component SettingRow inherits Rectangle {
                 IconButton { icon: "x"; quiet: true; accessible-label: Locale.t("Cancel"); activate => { root.custom = false; } }
             }
             if root.item.kind == SettingKind.toggle: HorizontalLayout { alignment: end; Toggle { checked: root.on; label: root.item.title; enabled: root.editable; toggled(on) => {
-                // Turning ray tracing off asks first: the switch stays where it is until the warning is accepted.
-                if root.item.key == "display.load_ray_tracing" && !on { App.rt-warning-open = true; return; }
                 root.flipped = on != root.item.on; App.set-switch(root.item.key, on); } } }
             if root.item.kind == SettingKind.slider: Slider {
                 value: root.item.number; minimum: root.item.low; maximum: root.item.high; step: root.item.step;
@@ -2892,74 +2888,6 @@ component LanesModal inherits Modal {
                         }
                     }
                 }
-            }
-        }
-    }
-}
-
-// Asked before Load ray tracing is turned off: what it costs in looks, what it saves, and the same places both ways.
-component RtWarningModal inherits Modal {
-    property <int> place;
-    property <[{ name: string, on: image, off: image }]> shots: [
-        { name: Locale.t("Shop"), on: @image-url("../assets/rt/shop-on.jpg"), off: @image-url("../assets/rt/shop-off.jpg") },
-        { name: Locale.t("Street"), on: @image-url("../assets/rt/street-on.jpg"), off: @image-url("../assets/rt/street-off.jpg") },
-        { name: Locale.t("Waterfront"), on: @image-url("../assets/rt/water-on.jpg"), off: @image-url("../assets/rt/water-off.jpg") },
-    ];
-    TouchArea { clicked => { root.leave(); } }
-    FocusScope {
-        init => { self.focus(); }
-        key-pressed(event) => {
-            if event.text == Key.Escape { root.leave(); return accept; }
-            reject
-        }
-    }
-    Rectangle {
-        width: round(min(parent.width - 72px, 760px) / 1px) * 1px;
-        height: round(min(parent.height - 96px, body.preferred-height) / 1px) * 1px;
-        x: round((parent.width - self.width) / 2 / 1px) * 1px;
-        y: round((parent.height - self.height) / 2 / 1px) * 1px;
-        background: @linear-gradient(180deg, Ink.raised.transparentize(3%) 0%, Ink.page.transparentize(2%) 100%);
-        border-radius: Ink.card-radius + 2px;
-        drop-shadow-blur: 40px;
-        drop-shadow-offset-y: 14px;
-        drop-shadow-color: #000000b0;
-        clip: true;
-        TouchArea {}
-        body := VerticalLayout {
-            padding: Ink.space-5; spacing: Ink.space-4;
-            HorizontalLayout {
-                spacing: Ink.space-3;
-                VerticalLayout { alignment: center; Glyph { width: 22px; height: 22px; name: "alert"; colour: Ink.warn; } }
-                Text { text: Locale.t("Turn off ray tracing?"); color: Ink.text; font-size: Ink.section-size; font-weight: Ink.semibold; vertical-alignment: center; horizontal-stretch: 1; }
-                VerticalLayout { alignment: center; IconButton { icon: "x"; quiet: true; size: 34px; accessible-label: Locale.t("Close"); activate => { root.leave(); } } }
-            }
-            Rectangle { height: 1px; background: Ink.line-soft; }
-            BodyText { text: Locale.t("Lighting, reflections and shadows will look far worse. Only use this on a very low-end PC that can't run the title otherwise."); }
-            HorizontalLayout { spacing: Ink.space-2; alignment: start;
-                Pill { label: Locale.t("Saves about 500 MB of video memory"); variant: PillVariant.ok; }
-            }
-            Segmented { label: Locale.t("Place"); model: [root.shots[0].name, root.shots[1].name, root.shots[2].name]; current: root.place; picked(i) => { root.place = i; } }
-            HorizontalLayout {
-                spacing: Ink.space-3;
-                for side[i] in 2: VerticalLayout {
-                    spacing: Ink.space-2; horizontal-stretch: 1;
-                    Caption { text: i == 0 ? Locale.t("Ray tracing on") : Locale.t("Ray tracing off"); }
-                    Rectangle {
-                        // 16:9, whatever the width.
-                        height: self.width * 9 / 16; border-radius: Ink.control-radius; clip: true; background: Ink.well;
-                        for shot[n] in root.shots: Image {
-                            width: parent.width; height: parent.height; image-fit: cover;
-                            source: i == 0 ? shot.on : shot.off;
-                            opacity: n == root.place ? 1 : 0;
-                            animate opacity { duration: Motion.moderate; easing: Motion.ease-out; enabled: Ink.motion; }
-                        }
-                    }
-                }
-            }
-            HorizontalLayout {
-                spacing: Ink.space-3; alignment: end;
-                VerticalLayout { alignment: center; Action { label: Locale.t("Keep ray tracing"); activate => { root.leave(); } } }
-                VerticalLayout { alignment: center; Action { label: Locale.t("Turn off"); kind: ActionKind.danger; activate => { App.set-switch("display.load_ray_tracing", false); root.leave(); } } }
             }
         }
     }
@@ -5169,7 +5097,7 @@ export component AppWindow inherits FramedWindow {
     changed nav-requests => { root.switch-tab(Nav.asked); }
     switching := Timer { interval: 220ms; running: false; triggered => { self.running = false; App.navigate(Nav.target); Nav.leaving = false; } }
     property <bool> viewing-photo: App.page == Page.photos && App.photo-zoomed >= 0 && App.photo-zoomed < App.photos.length;
-    out property <bool> modal-open: App.achievements-open || App.rt-warning-open || App.preview-open
+    out property <bool> modal-open: App.achievements-open || App.preview-open
         || App.driver-switch-open || App.checks-open || App.lanes-open
         || (App.update-open && App.has-install && (App.update-offer != "" || App.restart-offered))
         || App.welcome-open || App.setup-open || Optimizer.opened || App.transfer-open
@@ -5324,10 +5252,6 @@ export component AppWindow inherits FramedWindow {
         centres: header.centres; chosen: header.chosen;
     }
     if Ink.festive >= 1 && Ink.snow && Ink.motion: Snow { width: parent.width; height: parent.height; opacity: Ink.festive; }
-    if App.rt-warning-open: RtWarningModal {
-        width: parent.width; height: parent.height;
-        gone => { App.rt-warning-open = false; }
-    }
     if App.preview-open: PreviewModal {
         width: parent.width; height: parent.height;
         gone => { App.preview-open = false; }

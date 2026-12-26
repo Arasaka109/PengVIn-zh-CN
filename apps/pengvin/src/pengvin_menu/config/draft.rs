@@ -239,7 +239,12 @@ rows! {
     SID_VIGNETTE = 48: vignette, set_vignette, bool, [VIGNETTE] s => s.display.vignette;
     SID_COLOUR_FILTER = 82: colour_filter, set_colour_filter, bool, [COLOUR_FILTER] s => s.display.colour_filter;
     SID_WATER_FILTER = 45: water_filter, set_water_filter, bool, [WATER_FILTER] s => s.display.water_filter;
+    SID_WINDOW_GLASS = 27: window_glass, set_window_glass, bool, [WINDOW_GLASS] s => s.display.window_glass;
+    SID_WINDOW_GLASS_STRENGTH = 28: window_glass_strength, set_window_glass_strength, f32, [WINDOW_GLASS_STRENGTH] s => s.display.window_glass_strength.get();
+    SID_WINDOW_GLASS_DISTANCE = 43: window_glass_distance, set_window_glass_distance, f32, [WINDOW_GLASS_DISTANCE] s => s.display.window_glass_distance.get();
     SID_FOG_SMOOTHING = 44: fog_smoothing, set_fog_smoothing, i32, [FOG_SMOOTHING] s => s.display.fog_smoothing as i32;
+    SID_CAR_PAINT = 29: car_paint, set_car_paint, bool, [CAR_PAINT] s => s.display.car_paint;
+    SID_CAR_PAINT_STRENGTH = 35: car_paint_strength, set_car_paint_strength, f32, [CAR_PAINT_STRENGTH] s => s.display.car_paint_strength.get();
     SID_DOF = 49: depth_of_field, set_depth_of_field, bool, [DEPTH_OF_FIELD] s => s.display.depth_of_field;
     SID_HEAT_HAZE = 51: heat_haze, set_heat_haze, bool, [HEAT_HAZE] s => s.display.heat_haze;
     SID_TREE_LOD = 72: tree_lod_distance, set_tree_lod_distance, f32, [TREE_LOD] s => s.display.tree_lod_distance.get() as f32;

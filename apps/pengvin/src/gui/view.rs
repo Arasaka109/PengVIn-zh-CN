@@ -97,7 +97,7 @@ impl Snapshot {
                 .and_then(|entry| entry.value.as_ref()?.as_str()).map(str::to_owned);
             let mut entries = entries(&resolved, values.current, &connectors);
             if !resolved.settings.display.ray_regeneration && !driver.supports_ray_regeneration(&resolved.settings, &gpus) {
-                entries.retain(|entry| !matches!(entry.key.as_str(), "display.ray_regeneration" | "display.full_regeneration"));
+                entries.retain(|entry| !matches!(entry.key.as_str(), "display.ray_regeneration" | "display.regeneration_quality" | "display.window_glass" | "display.window_glass_strength" | "display.window_glass_distance" | "display.car_paint" | "display.car_paint_strength"));
             }
             if !crate::priority::docks() {
                 entries.retain(|entry| entry.key != "title.docked_power");
@@ -251,7 +251,7 @@ fn entries(resolved: &Resolved, mut entries: Vec<Entry>, connectors: &[pengvin_l
         shared::NEURAL_SKIN_STRUCTURE => adjustable && display.neural_automatic_mask && !display.neural_skin_linked,
         key if key.starts_with("display.neural_") => adjustable,
         "display.dlss_preset" | "display.ray_reconstruction" => display.upscaler == Upscaler::Dlss,
-        "display.ray_regeneration" | "display.full_regeneration" => display.can_regenerate(),
+        "display.ray_regeneration" | "display.regeneration_quality" | "display.window_glass" | "display.window_glass_strength" | "display.window_glass_distance" | "display.car_paint" | "display.car_paint_strength" => display.can_regenerate(),
         "display.full_reflections" => !resolved.settings.reconstructs_rays(),
         "display.sharp_sun_shadows" => display.traces_shadows() && (resolved.settings.reconstructs_rays() || resolved.settings.amd_ray_regeneration()) && resolved.settings.graphics.rt_directional_shadows != Some(pengvin_game::graphics_settings::Quality::Low),
         "display.fsr4_model" => display.upscaler == Upscaler::Fsr4,
@@ -1070,12 +1070,11 @@ pub fn overrides(snapshot: &Snapshot) -> Vec<Override> {
         .collect()
 }
 
-/// Whether a ray tracing row has nothing to switch: rays need their structures loaded, and a part needs Custom.
-pub fn ray_tracing_unavailable(key: &str, loaded: bool, mode: crate::settings::RayTracing) -> bool {
+/// Whether a ray tracing row has nothing to switch: a part needs Custom.
+pub fn ray_tracing_unavailable(key: &str, mode: crate::settings::RayTracing) -> bool {
     match key {
-        "display.ray_tracing" => !loaded,
         "display.ray_traced_reflections" | "display.ray_traced_lighting" | "display.ray_traced_shadows" => {
-            !loaded || mode != crate::settings::RayTracing::Custom
+            mode != crate::settings::RayTracing::Custom
         }
         _ => false,
     }

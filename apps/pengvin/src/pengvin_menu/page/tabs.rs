@@ -4,6 +4,7 @@ use super::item::{Source, SectionVec, action_item, bool_item, float_item, graphi
 use crate::pengvin_menu::config::draft::{Control, controls::*, ids};
 use crate::pengvin_menu::gameplay_fov::{self, Cam};
 use pengvin_game::resolution::Upscaler;
+use pengvin_gpu::external::rr;
 use crate::pengvin_menu::{shared, ultrawide};
 use crate::settings::{AntiAliasing, AspectRatio, FogSmoothing, FrameGeneration, MenuFrameRate, NeuralLayers, NeuralModel, RayTracing, SmallObjects, TextureDetail};
 use crate::tree_lod;
@@ -180,10 +181,10 @@ static PLACED: &[Setting] = &[
     toggle(SID_FRAME_CATCH_UP, (0x5056_0477, c"Even Frame Pacing"), (0x5056_0478, c"Spaces generated frames more evenly."))
         .locked(pacing_lock),
     toggle(SID_REFRESH_SLOTS, (0x5056_046b, c"Refresh-Slot Pacing"), (0x5056_046c, c"Spaces generated frames across display refreshes.")),
-    list(SID_RAY_TRACING.showing(ray_tracing_shown), (0x5056_0430, c"Ray Tracing"), (0x5056_0431, c"Minimal turns off most ray-traced effects and can make rooms very dark."), RayTracing::MENU)
-        .locked(|| (!pengvin_gpu::host_rt::ray_tracing_loaded()).then_some(H_DIS_RT_NOT_LOADED)).then(Then::Dependents),
+    list(SID_RAY_TRACING, (0x5056_0430, c"Ray Tracing"), (0x5056_0431, c"Minimal turns off most ray-traced effects and can make rooms very dark."), RayTracing::MENU)
+        .then(Then::Dependents),
     toggle(ray_part::<0>(), (0x5056_0432, c"Ray-Traced Reflections"), (0x5056_0433, c"Reflections in glass, water and shiny surfaces."))
-        .locked(rt_part_lock),
+        .locked(rt_part_lock).then(Then::Dependents),
     toggle(ray_part::<1>(), (0x5056_0434, c"Ray-Traced Lighting"), (0x5056_0435, c"Light bouncing off nearby surfaces."))
         .locked(rt_part_lock),
     toggle(ray_part::<2>(), (0x5056_0436, c"Ray-Traced Shadows"), (0x5056_0437, c"Ray-traced shadows from the sun and lights."))
@@ -199,7 +200,17 @@ static PLACED: &[Setting] = &[
         .locked(|| (!draft::motion_blur()).then_some(H_DIS_NEED_MBLUR)),
     toggle(SID_VIGNETTE, (0x5056_0415, c"Vignette"), (0x5056_0416, c"Also controls the screen colour gradient.")),
     toggle(SID_WATER_FILTER, (0x5056_0488, c"Water Filter"), (0x5056_0489, c"Less grain in water reflections.")),
+    toggle(SID_WINDOW_GLASS, (0x5056_0492, c"Realistic Window Glass"), (0x5056_0493, c"Reflections in windows get the waves, haze and smears of real glass."))
+        .when(rr::attached).locked(reflections_lock).then(Then::Dependents),
+    percent(SID_WINDOW_GLASS_STRENGTH, (0x5056_0494, c"Glass Strength"), (0x5056_0495, c"Higher values make the glass softer, wavier and more smeared."), crate::settings::GlassStrength::STEPS)
+        .when(rr::attached).locked(glass_lock),
+    slider(SID_WINDOW_GLASS_DISTANCE, (0x5056_0496, c"Glass Distance"), (0x5056_0497, c"How many meters away reflected things are when they get the full effect."), crate::settings::GlassDistance::STEPS)
+        .when(rr::attached).locked(glass_lock),
     list(SID_FOG_SMOOTHING, (0x5056_048a, c"Fog Smoothing"), (0x5056_048b, c"Less blocky fog and smoke. Full looks best, uses more GPU time and needs an AMD card."), FogSmoothing::MENU),
+    toggle(SID_CAR_PAINT, (0x5056_0498, c"Realistic Car Paint"), (0x5056_0499, c"Reflections in car paint get the soft, slightly rippled look of real clear coat."))
+        .when(rr::attached).locked(reflections_lock).then(Then::Dependents),
+    percent(SID_CAR_PAINT_STRENGTH, (0x5056_049a, c"Paint Strength"), (0x5056_049b, c"Higher values make reflections in car paint softer and more rippled."), crate::settings::PaintStrength::STEPS)
+        .when(rr::attached).locked(paint_lock),
     toggle(SID_COLOUR_FILTER, (0x5056_046d, c"Colour Filter"), (0x5056_046e, c"Removes the warm yellow-green tint.")),
     toggle(SID_DOF, (0x5056_0417, c"Depth of Field"), (0x5056_0418, c"Blurs objects outside the camera's focus.")).noted(dof_note),
     toggle(SID_HEAT_HAZE, (0x5056_041B, c"Heat Haze"), (0x5056_041C, c"Controls the atmospheric distortion caused by hot air.")).when(crate::heat_haze::available),
@@ -896,29 +907,34 @@ fn panel_lock() -> Option<u32> {
     overlay_lock().or_else(|| (!draft::perf_hud_has_background()).then_some(H_DIS_PERF_HUD_NO_PANEL))
 }
 
-/// What the Ray Tracing row shows: Minimal for the whole run while the structures were not loaded.
-fn ray_tracing_shown() -> i32 {
-    if pengvin_gpu::host_rt::ray_tracing_loaded() { draft::ray_tracing() } else { 1 }
-}
-
 /// What a part's row shows: whether its rays are traced now, so On and Minimal show every part on and off.
 fn rt_part_shown(part: usize) -> bool {
-    match ray_tracing_shown() {
+    match draft::ray_tracing() {
         0 => true,
         2 => draft::ray_traced(part),
         _ => false,
     }
 }
 
+fn reflections_lock() -> Option<u32> {
+    (!rt_part_shown(0)).then_some(H_DIS_NEED_REFLECTIONS)
+}
+
+fn paint_lock() -> Option<u32> {
+    reflections_lock().or((!draft::car_paint()).then_some(H_DIS_NEED_PAINT))
+}
+
 /// A part's row is switchable only in Custom, and says why not otherwise.
 fn rt_part_lock() -> Option<u32> {
-    if !pengvin_gpu::host_rt::ray_tracing_loaded() {
-        Some(H_DIS_RT_NOT_LOADED)
-    } else if draft::ray_tracing() != 2 {
+    if draft::ray_tracing() != 2 {
         Some(H_DIS_NEED_RT_CUSTOM)
     } else {
         None
     }
+}
+
+fn glass_lock() -> Option<u32> {
+    reflections_lock().or((!draft::window_glass()).then_some(H_DIS_NEED_GLASS))
 }
 
 fn restart(current: impl std::fmt::Display) -> String {

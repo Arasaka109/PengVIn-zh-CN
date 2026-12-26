@@ -60,6 +60,12 @@ pub fn step(handoff: StepHandoff, channel: &Channel) -> ExitCode {
     if handoff.settings.sharpens_sun_shadows() {
         pengvin_gpu::d3d12x::sun_rays::configure(game, handoff.settings.reconstructs_rays());
     }
+    if handoff.settings.smooths_reflection_shadows() {
+        pengvin_shader::hit_sun::smoothen();
+    }
+    if handoff.settings.sharpens_reflection_shadows() && crate::shadows::retail(&handoff.game.exe()) {
+        pengvin_shader::hit_sun::sharpen();
+    }
     crate::shadows::Preset::for_precompile(&handoff.settings.graphics, &handoff.game.exe()).configure_translation();
     if handoff.decided.shadow_batch.is_on() {
         pengvin_gpu::d3d12x::enable_shadow_batch();

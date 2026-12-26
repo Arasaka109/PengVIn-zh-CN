@@ -801,46 +801,6 @@ msgid "A card not fully seated, a riser cable, or dirty contacts, which make the
 msgstr "Una tarjeta mal encajada, un cable riser o contactos sucios, que hacen que la conexión sea más estrecha."
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "Shop"
-msgstr "Tienda"
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Street"
-msgstr "Calle"
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Waterfront"
-msgstr "Paseo marítimo"
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Turn off ray tracing?"
-msgstr "¿Desactivar el trazado de rayos?"
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Lighting, reflections and shadows will look far worse. Only use this on a very low-end PC that can't run the title otherwise."
-msgstr "La iluminación, los reflejos y las sombras se verán mucho peor. Úsalo solo en un PC muy básico que no pueda mover el juego de otra forma."
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Saves about 500 MB of video memory"
-msgstr "Ahorra unos 500 MB de memoria de video"
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Place"
-msgstr "Lugar"
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Ray tracing on"
-msgstr "Trazado de rayos activado"
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Ray tracing off"
-msgstr "Trazado de rayos desactivado"
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Keep ray tracing"
-msgstr "Mantener el trazado de rayos"
-
-#: crates/pengvin-gui/ui/app.slint
 msgid "NVIDIA support is not ready to play"
 msgstr "El soporte para NVIDIA aún no sirve para jugar"
 
@@ -4077,12 +4037,12 @@ msgid "Cleaning up more ray-traced effects can take extra GPU time."
 msgstr "Limpiar más efectos de trazado de rayos puede llevar más tiempo de GPU."
 
 #: apps/pengvin/src/graphics_ui/impact.rs
-msgid "Keeps slightly finer detail in full-resolution reflections, such as in puddles."
-msgstr "Conserva un poco más de detalle en los reflejos a resolución completa, como en charcos."
+msgid "Keeps finer detail in full-resolution reflections, such as in puddles."
+msgstr "Conserva más detalle en los reflejos a resolución completa, como en charcos."
 
 #: apps/pengvin/src/graphics_ui/impact.rs
-msgid "Cleaning up those reflections takes more than twice the GPU time."
-msgstr "Limpiar esos reflejos lleva más del doble de tiempo de GPU."
+msgid "Native AA takes more than twice the GPU time of Performance to clean up those reflections."
+msgstr "AA nativo lleva más del doble de tiempo de GPU que Rendimiento para limpiar esos reflejos."
 
 #: apps/pengvin/src/graphics_ui/impact.rs
 msgid "With upscaling off, TAA smooths jagged edges but can soften moving detail."
@@ -4307,14 +4267,6 @@ msgstr "Ajusta los fotogramas generados al refresco de la pantalla para un movim
 #: apps/pengvin/src/graphics_ui/impact.rs
 msgid "Frames that would miss a refresh can be skipped, limiting displayed FPS."
 msgstr "Los fotogramas que no lleguen al refresco pueden saltarse, lo que limita los FPS mostrados."
-
-#: apps/pengvin/src/graphics_ui/impact.rs
-msgid "Off removes ray-traced light, shadows and reflections until the next launch."
-msgstr "Desactivado quita la luz, las sombras y los reflejos con trazado de rayos hasta el próximo inicio."
-
-#: apps/pengvin/src/graphics_ui/impact.rs
-msgid "Skipping ray data frees more video memory than switching to Minimal."
-msgstr "No cargar los datos de rayos libera más memoria de video que cambiar a Mínimo."
 
 #: apps/pengvin/src/graphics_ui/impact.rs
 msgid "Minimal keeps nearby reflections, while Custom lets you pick individual effects."
@@ -9605,12 +9557,12 @@ msgid "Reduces noise in reflections, indirect light and distant shadows on Radeo
 msgstr "Reduce el ruido en reflejos, luz indirecta y sombras lejanas en tarjetas Radeon RX 6000 y posteriores."
 
 #: apps/pengvin/src/settings.rs
-msgid "Full-resolution Ray Regeneration"
-msgstr "Regeneración de rayos a resolución completa"
+msgid "Ray Regeneration quality"
+msgstr "Calidad de la regeneración de rayos"
 
 #: apps/pengvin/src/settings.rs
-msgid "Slightly finer full-resolution reflections, at a lower frame rate."
-msgstr "Reflejos a resolución completa algo más finos, con menos FPS."
+msgid "For full-resolution reflections. Higher shows finer detail, at a lower frame rate."
+msgstr "Para reflejos a resolución completa. Más alto muestra más detalle, con menos FPS."
 
 #: apps/pengvin/src/settings.rs
 msgid "Ray Reconstruction"
@@ -9735,14 +9687,6 @@ msgstr "Resoluciones más bajas usan menos memoria de video."
 #: apps/pengvin/src/settings.rs
 msgid "Texture detail"
 msgstr "Detalle de texturas"
-
-#: apps/pengvin/src/settings.rs
-msgid "Load ray tracing"
-msgstr "Cargar trazado de rayos"
-
-#: apps/pengvin/src/settings.rs
-msgid "Turn off to save memory and keep ray tracing disabled for the whole session."
-msgstr "Desactívalo para ahorrar memoria; el trazado de rayos queda apagado toda la sesión."
 
 #: apps/pengvin/src/settings.rs
 msgid "Minimal turns off most ray-traced effects and can make rooms very dark."
@@ -11269,8 +11213,8 @@ msgid "Global Illumination Quality"
 msgstr "Calidad de la iluminación global"
 
 #: crates/pengvin-game/src/graphics_settings.rs
-msgid "The quality of indirect lighting, which turns off with Ray Tracing on Minimal or Custom without lighting, or with Load ray tracing off."
-msgstr "La calidad de la luz indirecta, que se apaga con Trazado de rayos en Mínimo o en Personalizado sin iluminación, o con Cargar trazado de rayos desactivado."
+msgid "The quality of indirect lighting, which turns off with Ray Tracing on Minimal or Custom without lighting."
+msgstr "La calidad de la luz indirecta, que se apaga con Trazado de rayos en Mínimo o en Personalizado sin iluminación."
 
 #: crates/pengvin-game/src/graphics_settings.rs
 msgid "Hair Quality"

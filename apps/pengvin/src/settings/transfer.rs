@@ -242,7 +242,6 @@ const SUMMARY_KEYS: &[&str] = &[
     "display.render_scale",
     "display.frame_generation",
     "display.frame_generation_frames",
-    "display.load_ray_tracing",
     "display.ray_tracing",
     "display.ray_traced_reflections",
     "display.ray_traced_lighting",
@@ -343,9 +342,6 @@ pub fn summarize_share(picked: &[(String, Value)], settings: &Settings, monitor_
         }
     }
 
-    let load_rt = get("display.load_ray_tracing")
-        .and_then(Value::as_bool)
-        .unwrap_or(settings.display.load_ray_tracing);
     let rt = get("display.ray_tracing")
         .and_then(|v| v.clone().try_into::<RayTracing>().ok())
         .unwrap_or(settings.display.ray_tracing);
@@ -358,32 +354,25 @@ pub fn summarize_share(picked: &[(String, Value)], settings: &Settings, monitor_
     let rt_shadows = get("display.ray_traced_shadows")
         .and_then(Value::as_bool)
         .unwrap_or(settings.display.ray_traced_shadows);
-    let rt_label = if !load_rt {
-        "RT Off"
-    } else {
-        match rt {
-            RayTracing::On => "RT On",
-            RayTracing::Minimal => "RT Minimal",
-            RayTracing::Custom if !rt_refl && !rt_gi && !rt_shadows => "RT Off",
-            RayTracing::Custom => "RT Custom",
-        }
+    let rt_label = match rt.with_parts([rt_refl, rt_gi, rt_shadows]) {
+        RayTracing::On => "RT On",
+        RayTracing::Minimal => "RT Minimal",
+        RayTracing::Custom => "RT Custom",
     };
     parts.push(rt_label.to_owned());
 
-    if load_rt {
-        let ray_regen = get("display.ray_regeneration")
-            .and_then(Value::as_bool)
-            .unwrap_or(settings.display.ray_regeneration);
-        if ray_regen {
-            parts.push("Ray Regen".to_owned());
-        }
-        let ray_recon = match get("display.ray_reconstruction") {
-            Some(v) => v.as_str().is_some_and(|s| s != "off"),
-            None => settings.display.ray_reconstruction.active().is_some(),
-        };
-        if ray_recon {
-            parts.push("Ray Recon".to_owned());
-        }
+    let ray_regen = get("display.ray_regeneration")
+        .and_then(Value::as_bool)
+        .unwrap_or(settings.display.ray_regeneration);
+    if ray_regen {
+        parts.push("Ray Regen".to_owned());
+    }
+    let ray_recon = match get("display.ray_reconstruction") {
+        Some(v) => v.as_str().is_some_and(|s| s != "off"),
+        None => settings.display.ray_reconstruction.active().is_some(),
+    };
+    if ray_recon {
+        parts.push("Ray Recon".to_owned());
     }
 
     let neural = get("display.neural_rendering")

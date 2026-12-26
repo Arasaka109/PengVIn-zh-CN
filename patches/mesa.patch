@@ -24432,7 +24432,7 @@ diff --git a/src/nouveau/compiler/nak/opt_early.rs b/src/nouveau/compiler/nak/op
 new file mode 100644
 --- /dev/null
 +++ b/src/nouveau/compiler/nak/opt_early.rs
-@@ -0,0 +1,1069 @@
+@@ -0,0 +1,1070 @@
 +// Copyright © 2026 PengVIn
 +// SPDX-License-Identifier: MIT
 +
@@ -24858,6 +24858,7 @@ new file mode 100644
 +        for (ip, &id) in order.iter().enumerate() {
 +            let op = &self.instr(id).op;
 +            let fences = matches!(op, Op::PhiDsts(_) | Op::BSync(_))
++                || matches!(op, Op::Nop(nop) if nop.label.is_some())
 +                || !keeps_memory(op)
 +                || deps.contains(&id);
 +            if fences {
@@ -40875,7 +40876,7 @@ diff --git a/src/nouveau/vulkan/nvk_cmd_piece.c b/src/nouveau/vulkan/nvk_cmd_pie
 new file mode 100644
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvk_cmd_piece.c
-@@ -0,0 +1,681 @@
+@@ -0,0 +1,682 @@
 +/*
 + * Copyright © 2026 PengVIn contributors
 + * SPDX-License-Identifier: MIT
@@ -40884,6 +40885,7 @@ new file mode 100644
 +#include "nvk_device.h"
 +#include "nvk_image.h"
 +#include "nvk_image_view.h"
++#include "nvk_indirect_execution_set.h"
 +#include "nvk_progress.h"
 +
 +#include "util/stack_array.h"

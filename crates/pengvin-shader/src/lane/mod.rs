@@ -49,7 +49,7 @@ use crate::spirv::{CompiledShader, LiteralSamplerSlot, MESH_ROW_WORDS, ShaderOpt
 pub use family::{Covered, covered};
 pub use pixel::{PixelWork, pixel_work};
 
-pub const VERSION: u32 = 35;
+pub const VERSION: u32 = 36;
 
 const LANE_SAMPLER: &str = "a sampler of the title's heap picked lane by lane";
 const FAMILIES: u32 = 0;

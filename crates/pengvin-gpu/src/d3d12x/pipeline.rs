@@ -95,6 +95,7 @@ pub(super) fn compiler_profile(hash: &mut blake3::Hasher, target: &pengvin_shade
     hash.update(&super::c2::shader_key());
     hash.update(&super::pro_shadows::shader_key());
     hash.update(&super::sun_rays::shader_key());
+    hash.update(&pengvin_shader::hit_sun::shader_key());
     hash.update(&[u8::from(crate::external::raw::offered())]);
     if let Some(card) = pengvin_core::gpu::nvidia::plan() {
         hash.update(b"topology");

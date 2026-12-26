@@ -10,6 +10,7 @@ use pengvin_game::graphics_settings::Graphics;
 use pengvin_game::resolution::{Output, Upscaler};
 use pengvin_gpu::vk::dlssnr;
 use pengvin_gpu::settings::FrameStart;
+use pengvin_gpu::external::rr;
 use pengvin_gpu::external::dlss::{Active, Preset, Reconstruction};
 use pengvin_probe::Mutex;
 use crate::settings::{AntiAliasing, AspectRatio, FogSmoothing, FrameGeneration, MenuFrameRate, NeuralHistory, NeuralLayers, NeuralModel, NeuralStrength, NeuralStyle, RayTracing, SmallObjects, TextureDetail};
@@ -218,8 +219,8 @@ fn graphics_changed(detail: i32, mode: i32, parts: [bool; 3], small: i32) -> boo
         || output_unconfirmed()
         || detail != boot.texture_detail()
         || small != boot.small_objects()
-        || (display.load_ray_tracing && (mode != display.ray_tracing
-            || crate::settings::parts_off(mode, parts) != display.ray_tracing_parts_off()))
+        || mode != display.ray_tracing
+        || crate::settings::parts_off(mode, parts) != display.ray_tracing_parts_off()
 }
 
 /// Changes to the shared settings not yet written to config.toml: a value, or None to remove the key.
@@ -1054,8 +1055,21 @@ live! {
         |v| dlssnr::edit_controls(|c| c.history_f16 = v);
     COLOUR_FILTER: colour_filter, set_colour_filter,
         bool, pengvin_gpu::vk::compose::grade::enabled(), Some, pengvin_gpu::vk::compose::grade::set;
+    WINDOW_GLASS: window_glass, set_window_glass,
+        bool, rr::glass().on, Some, |v| rr::edit_glass(|glass| glass.on = v);
+    WINDOW_GLASS_STRENGTH: window_glass_strength, set_window_glass_strength,
+        f32 as crate::settings::GlassStrength, rr::glass().strength, |v| crate::settings::GlassStrength::new(v).ok(),
+        |v: crate::settings::GlassStrength| rr::edit_glass(|glass| glass.strength = v.get());
+    WINDOW_GLASS_DISTANCE: window_glass_distance, set_window_glass_distance,
+        f32 as crate::settings::GlassDistance, rr::glass().meters, |v| crate::settings::GlassDistance::new(v).ok(),
+        |v: crate::settings::GlassDistance| rr::edit_glass(|glass| glass.meters = v.get());
     WATER_FILTER: water_filter, set_water_filter,
         bool, pengvin_gpu::external::water::enabled(), Some, pengvin_gpu::external::water::set;
+    CAR_PAINT: car_paint, set_car_paint,
+        bool, rr::paint().on, Some, |v| rr::edit_paint(|paint| paint.on = v);
+    CAR_PAINT_STRENGTH: car_paint_strength, set_car_paint_strength,
+        f32 as crate::settings::PaintStrength, rr::paint().strength, |v| crate::settings::PaintStrength::new(v).ok(),
+        |v: crate::settings::PaintStrength| rr::edit_paint(|paint| paint.strength = v.get());
     FOG_SMOOTHING: fog_smoothing, set_fog_smoothing,
         i32, FogSmoothing::running() as i32, |v| Some(FogSmoothing::at(v)), FogSmoothing::apply;
     MENU_FRAME_RATE: menu_frame_rate, set_menu_frame_rate,
@@ -1248,7 +1262,7 @@ fn apply_ray_tracing() {
         on[2] = traced;
     }
     // Minimal's rays only see what is near the camera, too little for the title's shadows.
-    pengvin_gpu::host_rt::set_ray_tracing(mode != crate::settings::RayTracing::Minimal || launched == Some(true));
+    pengvin_gpu::host_rt::set_ray_tracing(mode.with_parts(on) != crate::settings::RayTracing::Minimal || launched == Some(true));
     pengvin_gpu::hud::set_ray_tracing(mode.shown(on));
     pengvin_gpu::host_rt::parts::set_parts_off(off);
     super::engine::mark_engine_dirty(GI);
@@ -1259,13 +1273,13 @@ fn apply_ray_tracing() {
 pub fn shadows_at_launch() -> Option<bool> {
     let boot = crate::settings::get();
     let own = boot.rt_shadow_passes();
-    (boot.display.load_ray_tracing && (own.sun || own.local || own.distant)).then(|| boot.display.traces_shadows())
+    (own.sun || own.local || own.distant).then(|| boot.display.traces_shadows())
 }
 
-/// Whether the title's own global illumination goes off: with ray tracing Off, or Custom with Lighting off. Its
+/// Whether the title's own global illumination goes off: with ray tracing on Minimal, or Custom with Lighting off. Its
 /// rays missing alone is not enough: a miss reads the sky, which lights the scene all the same.
 pub fn title_gi_off() -> bool {
-    !pengvin_gpu::host_rt::ray_tracing_loaded() || ray_tracing_mode().disables_gi(ray_traced(1))
+    ray_tracing_mode().disables_gi(ray_traced(1))
 }
 
 pub fn hdr_mode() -> i32 { HDR_MODE.load(Ordering::Relaxed).clamp(0, 2) }

@@ -566,9 +566,6 @@ fn stamp(game: &GameDir, driver: &Driver, gpus: &[Gpu], settings: &Settings, dec
     };
     field(include_bytes!(concat!(env!("OUT_DIR"), "/shader_inputs")));
     field(pengvin_shader::SOURCE_HASH.as_bytes());
-    if !settings.display.load_ray_tracing {
-        field(b"zero-bvh-v1");
-    }
     field(&settings.rt_shadow_passes().shader_key());
     if decided.shadow_batch.is_on() {
         field(b"shadow_batch");
@@ -584,6 +581,12 @@ fn stamp(game: &GameDir, driver: &Driver, gpus: &[Gpu], settings: &Settings, dec
     }
     if settings.sharpens_sun_shadows() {
         field(if settings.reconstructs_rays() { b"sharp_sun_shadows_raw" } else { b"sharp_sun_shadows" });
+    }
+    if settings.smooths_reflection_shadows() {
+        field(b"smooth_reflection_shadows");
+    }
+    if settings.sharpens_reflection_shadows() {
+        field(b"sharp_reflection_shadows");
     }
     if settings.title.fast_lighting {
         field(b"fast_lighting");

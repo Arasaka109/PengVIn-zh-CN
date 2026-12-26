@@ -881,19 +881,25 @@ impl App {
                         matches!(display.perf_hud, pengvin_core::hud::Level::Off | pengvin_core::hud::Level::Mini)
                     }
                     "display.hud_config" => !display.hud,
-                    "display.full_reflections" => !display.traces_reflections(),
-                    "display.full_regeneration" => {
+                    "display.full_reflections" | "display.smooth_reflection_shadows" => !display.traces_reflections(),
+                    "display.sharp_reflection_shadows" => !loaded.resolved.settings.can_sharpen_reflection_shadows(),
+                    "display.car_paint" => !(display.ray_regeneration && display.traces_reflections()),
+                    "display.car_paint_strength" => !(display.ray_regeneration && display.traces_reflections() && display.car_paint),
+                    "display.regeneration_quality" => {
                         !(display.ray_regeneration
                             && (display.traces_full_reflections() || loaded.resolved.settings.traces_ultra_lighting()))
+                    }
+                    "display.window_glass" => !(display.ray_regeneration && display.traces_reflections()),
+                    "display.window_glass_strength" | "display.window_glass_distance" => {
+                        !(display.ray_regeneration && display.traces_reflections() && display.window_glass)
                     }
                     "display.sharp_sun_shadows" => !display.traces_shadows()
                         || loaded.resolved.settings.graphics.rt_directional_shadows
                             == Some(pengvin_game::graphics_settings::Quality::Low),
-                    "display.radiance_cache" => !display.load_ray_tracing
-                        || display.ray_tracing == crate::settings::RayTracing::Minimal
+                    "display.radiance_cache" => display.ray_tracing == crate::settings::RayTracing::Minimal
                         || (display.ray_tracing == crate::settings::RayTracing::Custom && !display.ray_traced_lighting),
-                    key @ ("display.ray_tracing" | "display.ray_traced_reflections" | "display.ray_traced_lighting" | "display.ray_traced_shadows") => {
-                        view::ray_tracing_unavailable(key, display.load_ray_tracing, display.ray_tracing)
+                    key @ ("display.ray_traced_reflections" | "display.ray_traced_lighting" | "display.ray_traced_shadows") => {
+                        view::ray_tracing_unavailable(key, display.ray_tracing)
                     }
                     "display.upscaler_quality" => match display.upscaler {
                         pengvin_game::resolution::Upscaler::Off => true,
@@ -2042,6 +2048,19 @@ impl App {
         self.wrote(self.save(&file, &[(key, value)]));
     }
 
+    /// Whether `key` is the only ray-traced part still on.
+    fn last_ray_traced_part(&self, key: &str) -> bool {
+        let state = self.state.borrow();
+        let Some(loaded) = state.snapshot.as_ref().and_then(|snapshot| snapshot.loaded.as_ref().ok()) else { return false };
+        let display = &loaded.resolved.settings.display;
+        let parts = [
+            ("display.ray_traced_reflections", display.ray_traced_reflections),
+            ("display.ray_traced_lighting", display.ray_traced_lighting),
+            ("display.ray_traced_shadows", display.ray_traced_shadows),
+        ];
+        parts.iter().any(|(part, _)| *part == key) && !parts.iter().any(|(part, on)| *part != key && *on)
+    }
+
     /// A preset pick sets every graphics setting: it waits for Apply under a question naming that.
     fn ask_preset(&self, preset: Preset) {
         let label = graphics_ui::preset_label(preset);
@@ -2916,7 +2935,15 @@ impl App {
         let me = self.clone();
         app.on_choose_path(move |key| me.pick(&key, &key));
         let me = self.clone();
-        app.on_set_switch(move |key, on| me.write(&key.to_string(), Some(&toml::Value::Boolean(on))));
+        app.on_set_switch(move |key, on| {
+            // Turning Custom's last part off picks Minimal, the least there is; the part stays on for the next Custom.
+            if !on && me.last_ray_traced_part(&key) {
+                me.write("display.ray_tracing", Some(&toml::Value::String("off".to_owned())));
+                me.bump_settings_reset();
+                return;
+            }
+            me.write(&key.to_string(), Some(&toml::Value::Boolean(on)));
+        });
         let me = self.clone();
         app.on_set_text(move |key, raw| me.set_text(&key.to_string(), &raw));
         let me = self.clone();
@@ -3342,13 +3369,9 @@ fn screenshots(app: &App, surface: &pengvin_gui::Offscreen, folder: &Path) -> st
     app.state.borrow_mut().welcome = None;
     app.app().set_page(Page::Settings);
     app.app().set_settings_section(1);
-    for (name, open) in [("appearance", false), ("ray-tracing-warning", true)] {
-        app.app().set_rt_warning_open(open);
-        let path = folder.join(format!("{name}.png"));
-        surface.save(&path)?;
-        println!("{}", path.display());
-    }
-    app.app().set_rt_warning_open(false);
+    let path = folder.join("appearance.png");
+    surface.save(&path)?;
+    println!("{}", path.display());
     // Another update source, on GitHub with a custom fetch.
     let restart = app.app().get_restart_offered();
     app.app().set_restart_offered(false);

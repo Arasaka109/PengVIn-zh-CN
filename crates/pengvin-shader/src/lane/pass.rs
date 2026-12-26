@@ -1280,10 +1280,36 @@ pub(super) fn evenness(f: &Func, among: Among, exact: bool) -> Vec<bool> {
     uniform
 }
 
+/// Whether a lane that passes one more of the tests can only drop out of `c`, never come in.
+fn drops_out(f: &Func, c: V, on: bool, tests: &[V], unequal: &[V], turned: &HashSet<V>) -> bool {
+    if tests.contains(&c) {
+        return !on;
+    }
+    if unequal.contains(&c) {
+        return on;
+    }
+    if !turned.contains(&c) {
+        return true;
+    }
+    match f.op(c) {
+        Op::BNot => drops_out(f, f.args(c)[0], !on, tests, unequal, turned),
+        Op::BAnd | Op::BOr => f.args(c).iter().all(|&a| drops_out(f, a, on, tests, unequal, turned)),
+        _ => false,
+    }
+}
+
 fn asks_others(op: Op) -> bool {
     matches!(
         op,
-        Op::Reduce(_) | Op::ReduceHalf(_) | Op::MaskWord(_) | Op::HalfMask | Op::Prefix | Op::First | Op::ReadLane | Op::Shuffle
+        Op::Reduce(_)
+            | Op::ReduceHalf(_)
+            | Op::MaskWord(_)
+            | Op::HalfMask
+            | Op::AnyLane
+            | Op::Prefix
+            | Op::First
+            | Op::ReadLane
+            | Op::Shuffle
     )
 }
 
@@ -1413,9 +1439,31 @@ pub(super) fn lone_turns(f: &mut Func) -> usize {
         }
         let home = f.insts[first.0 as usize].home;
         let around = loops.iter().filter(|l| l.has(home)).min_by_key(|l| l.size);
+        // a loop that takes one value per turn asks whether any lane is left for the next one
+        let goes_round = |v: V| {
+            let (Some(l), Some(guard)) = (around, f.insts[first.0 as usize].guard) else { return false };
+            if f.op(v) != Op::AnyLane || users.contains_key(&v) {
+                return false;
+            }
+            let left = f.args(v)[0];
+            let implies = |a: V, b: V| {
+                let mut known = Facts::default();
+                learn(f, &mut known, a, true);
+                known.get(&b) == Some(&true)
+            };
+            let header = &f.blocks[l.header as usize];
+            drops_out(f, left, true, &tests, &unequal, &turned)
+                && ends.get(&v).into_iter().flatten().all(|&b| {
+                    successors(f.blocks[b as usize].end).iter().any(|&to| to == l.header || !l.has(to))
+                })
+                && header.phis.iter().any(|&p| {
+                    implies(guard, p)
+                        && f.args(p).iter().zip(&header.preds).all(|(&a, &from)| !l.has(from) || implies(a, left))
+                })
+        };
         for &v in asking.iter().filter(|&&v| v != first) {
             let inst = &f.insts[v.0 as usize];
-            if around.is_some_and(|l| !l.has(inst.home)) {
+            if around.is_some_and(|l| !l.has(inst.home)) || goes_round(v) {
                 continue;
             }
             if inst.args.iter().chain(&inst.guard).any(|a| turned.contains(a)) || holds(&facts[inst.home as usize], inst.guard) {

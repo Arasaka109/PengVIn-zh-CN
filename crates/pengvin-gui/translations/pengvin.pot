@@ -854,46 +854,6 @@ msgid "A card not fully seated, a riser cable, or dirty contacts, which make the
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "Shop"
-msgstr ""
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Street"
-msgstr ""
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Waterfront"
-msgstr ""
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Turn off ray tracing?"
-msgstr ""
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Lighting, reflections and shadows will look far worse. Only use this on a very low-end PC that can't run the title otherwise."
-msgstr ""
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Saves about 500 MB of video memory"
-msgstr ""
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Place"
-msgstr ""
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Ray tracing on"
-msgstr ""
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Ray tracing off"
-msgstr ""
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Keep ray tracing"
-msgstr ""
-
-#: crates/pengvin-gui/ui/app.slint
 msgid "NVIDIA support is not ready to play"
 msgstr ""
 
@@ -4210,11 +4170,11 @@ msgid "Cleaning up more ray-traced effects can take extra GPU time."
 msgstr ""
 
 #: apps/pengvin/src/graphics_ui/impact.rs
-msgid "Keeps slightly finer detail in full-resolution reflections, such as in puddles."
+msgid "Keeps finer detail in full-resolution reflections, such as in puddles."
 msgstr ""
 
 #: apps/pengvin/src/graphics_ui/impact.rs
-msgid "Cleaning up those reflections takes more than twice the GPU time."
+msgid "Native AA takes more than twice the GPU time of Performance to clean up those reflections."
 msgstr ""
 
 #: apps/pengvin/src/graphics_ui/impact.rs
@@ -4442,14 +4402,6 @@ msgid "Frames that would miss a refresh can be skipped, limiting displayed FPS."
 msgstr ""
 
 #: apps/pengvin/src/graphics_ui/impact.rs
-msgid "Off removes ray-traced light, shadows and reflections until the next launch."
-msgstr ""
-
-#: apps/pengvin/src/graphics_ui/impact.rs
-msgid "Skipping ray data frees more video memory than switching to Minimal."
-msgstr ""
-
-#: apps/pengvin/src/graphics_ui/impact.rs
 msgid "Minimal keeps nearby reflections, while Custom lets you pick individual effects."
 msgstr ""
 
@@ -4490,6 +4442,30 @@ msgid "Traces the sun for every pixel, which takes GPU time in daylight."
 msgstr ""
 
 #: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Reflections in windows get the waves, haze and smears of real glass."
+msgstr ""
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Takes a little GPU time, most where windows fill the picture."
+msgstr ""
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Higher values make the glass softer, wavier and more smeared."
+msgstr ""
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Changing the strength has little effect on FPS."
+msgstr ""
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "How far away reflected things are when they get the full effect."
+msgstr ""
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Changing the distance has little effect on FPS."
+msgstr ""
+
+#: apps/pengvin/src/graphics_ui/impact.rs
 msgid "Renders reflections at full detail so street signs look sharper in glass."
 msgstr ""
 
@@ -4498,11 +4474,31 @@ msgid "Tracing more pixels can take substantial GPU time at high resolutions."
 msgstr ""
 
 #: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Sharpens sun shadows in reflections and adds those of trees that are missing there."
+msgstr ""
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Takes a little GPU time in daylight."
+msgstr ""
+
+#: apps/pengvin/src/graphics_ui/impact.rs
 msgid "Reuses light in shade and rough reflections, which can lag behind changes."
 msgstr ""
 
 #: apps/pengvin/src/graphics_ui/impact.rs
 msgid "Trades video memory for less repeated work on the GPU."
+msgstr ""
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Reflections in car paint get the soft, slightly rippled look of real clear coat."
+msgstr ""
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Takes a little GPU time, most where cars fill the picture."
+msgstr ""
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Higher values make reflections in car paint softer and more rippled."
 msgstr ""
 
 #: apps/pengvin/src/graphics_ui/impact.rs
@@ -9838,11 +9834,27 @@ msgid "Reduces noise in reflections, indirect light and distant shadows on Radeo
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
-msgid "Full-resolution Ray Regeneration"
+msgid "Ray Regeneration quality"
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
-msgid "Slightly finer full-resolution reflections, at a lower frame rate."
+msgid "For full-resolution reflections. Higher shows finer detail, at a lower frame rate."
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
+msgid "Realistic window glass"
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
+msgid "Glass strength"
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
+msgid "Glass distance"
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
+msgid "How many meters away reflected things are when they get the full effect."
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
@@ -9970,14 +9982,6 @@ msgid "Texture detail"
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
-msgid "Load ray tracing"
-msgstr ""
-
-#: apps/pengvin/src/settings.rs
-msgid "Turn off to save memory and keep ray tracing disabled for the whole session."
-msgstr ""
-
-#: apps/pengvin/src/settings.rs
 msgid "Minimal turns off most ray-traced effects and can make rooms very dark."
 msgstr ""
 
@@ -10006,11 +10010,27 @@ msgid "Sharper reflections, at a lower frame rate."
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
+msgid "High-resolution reflection shadows"
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
+msgid "Sharper shadows in reflections, at a slightly lower frame rate."
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
 msgid "Radiance cache"
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
 msgid "Reuses ray-traced light from earlier frames, in lighting and rough reflections."
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
+msgid "Realistic car paint"
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
+msgid "Paint strength"
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
@@ -11534,7 +11554,7 @@ msgid "Global Illumination Quality"
 msgstr ""
 
 #: crates/pengvin-game/src/graphics_settings.rs
-msgid "The quality of indirect lighting, which turns off with Ray Tracing on Minimal or Custom without lighting, or with Load ray tracing off."
+msgid "The quality of indirect lighting, which turns off with Ray Tracing on Minimal or Custom without lighting."
 msgstr ""
 
 #: crates/pengvin-game/src/graphics_settings.rs
@@ -12487,4 +12507,20 @@ msgstr ""
 
 #: apps/pengvin-installer/setup.sh
 msgid "Rust {version}"
+msgstr ""
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Smooths the blocky edges of sun shadows in reflections."
+msgstr ""
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Reads the shadow map four times instead of once wherever a reflection shows sunlight."
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
+msgid "Smooth reflection shadows"
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
+msgid "Smoother shadow edges in reflections, at a slightly lower frame rate."
 msgstr ""

@@ -839,50 +839,6 @@ msgstr ""
 "ligação subir mais estreita."
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "Shop"
-msgstr "Loja"
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Street"
-msgstr "Rua"
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Waterfront"
-msgstr "Orla"
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Turn off ray tracing?"
-msgstr "Desligar o ray tracing?"
-
-#: crates/pengvin-gui/ui/app.slint
-msgid ""
-"Lighting, reflections and shadows will look far worse. Only use this on a "
-"very low-end PC that can't run the title otherwise."
-msgstr ""
-"Iluminação, reflexos e sombras vão ficar bem piores. Use isto só num PC "
-"muito fraco que não consiga rodar o jogo de outro jeito."
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Saves about 500 MB of video memory"
-msgstr "Economiza cerca de 500 MB de memória de vídeo"
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Place"
-msgstr "Lugar"
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Ray tracing on"
-msgstr "Ray tracing ligado"
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Ray tracing off"
-msgstr "Ray tracing desligado"
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Keep ray tracing"
-msgstr "Manter o ray tracing"
-
-#: crates/pengvin-gui/ui/app.slint
 msgid "NVIDIA support is not ready to play"
 msgstr "O suporte à NVIDIA ainda não está pronto para jogar"
 
@@ -4286,15 +4242,17 @@ msgstr "Limpar mais efeitos de ray tracing pode levar tempo extra de GPU."
 
 #: apps/pengvin/src/graphics_ui/impact.rs
 msgid ""
-"Keeps slightly finer detail in full-resolution reflections, such as in "
-"puddles."
+"Keeps finer detail in full-resolution reflections, such as in puddles."
 msgstr ""
-"Mantém um detalhe um pouco mais fino nos reflexos em resolução total, como "
-"em poças."
+"Mantém detalhes mais finos nos reflexos em resolução total, como em poças."
 
 #: apps/pengvin/src/graphics_ui/impact.rs
-msgid "Cleaning up those reflections takes more than twice the GPU time."
-msgstr "Limpar esses reflexos leva mais que o dobro do tempo de GPU."
+msgid ""
+"Native AA takes more than twice the GPU time of Performance to clean up those "
+"reflections."
+msgstr ""
+"AA nativo leva mais que o dobro do tempo de GPU de Desempenho para limpar "
+"esses reflexos."
 
 #: apps/pengvin/src/graphics_ui/impact.rs
 msgid ""
@@ -4551,15 +4509,6 @@ msgstr "Quadros que perderiam uma atualização podem ser pulados, limitando o F
 
 #: apps/pengvin/src/graphics_ui/impact.rs
 msgid ""
-"Off removes ray-traced light, shadows and reflections until the next launch."
-msgstr "Desligado remove a luz, as sombras e os reflexos com ray tracing até a próxima abertura."
-
-#: apps/pengvin/src/graphics_ui/impact.rs
-msgid "Skipping ray data frees more video memory than switching to Minimal."
-msgstr "Não carregar os dados de raios libera mais memória de vídeo do que mudar para Mínimo."
-
-#: apps/pengvin/src/graphics_ui/impact.rs
-msgid ""
 "Minimal keeps nearby reflections, while Custom lets you pick individual "
 "effects."
 msgstr "Mínimo mantém os reflexos próximos; Personalizado deixa você escolher cada efeito."
@@ -4614,6 +4563,22 @@ msgstr "Reaproveita a luz na sombra e em reflexos ásperos, que podem demorar a 
 #: apps/pengvin/src/graphics_ui/impact.rs
 msgid "Trades video memory for less repeated work on the GPU."
 msgstr "Troca memória de vídeo por menos trabalho repetido na GPU."
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Reflections in car paint get the soft, slightly rippled look of real clear coat."
+msgstr "Os reflexos na pintura dos carros ficam suaves e levemente ondulados, como em um verniz de verdade."
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Takes a little GPU time, most where cars fill the picture."
+msgstr "Leva um pouco de tempo de GPU, mais onde os carros ocupam a imagem."
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Higher values make reflections in car paint softer and more rippled."
+msgstr "Valores maiores deixam os reflexos na pintura dos carros mais suaves e ondulados."
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Changing the strength has little effect on FPS."
+msgstr "Mudar a intensidade afeta pouco o FPS."
 
 #: apps/pengvin/src/graphics_ui/impact.rs
 msgid ""
@@ -10123,14 +10088,32 @@ msgstr ""
 "placas Radeon RX 6000 e mais novas."
 
 #: apps/pengvin/src/settings.rs
-msgid "Full-resolution Ray Regeneration"
-msgstr "Ray Regeneration em resolução total"
+msgid "Ray Regeneration quality"
+msgstr "Qualidade do Ray Regeneration"
 
 #: apps/pengvin/src/settings.rs
-msgid "Slightly finer full-resolution reflections, at a lower frame rate."
+msgid ""
+"For full-resolution reflections. Higher shows finer detail, at a lower frame "
+"rate."
 msgstr ""
-"Reflexos em resolução total um pouco mais finos, com uma taxa de quadros "
-"menor."
+"Para reflexos em resolução total. Valores maiores mostram detalhes mais "
+"finos, com uma taxa de quadros menor."
+
+#: apps/pengvin/src/settings.rs
+msgid "Realistic window glass"
+msgstr "Vidro de janela realista"
+
+#: apps/pengvin/src/settings.rs
+msgid "Glass strength"
+msgstr "Intensidade do vidro"
+
+#: apps/pengvin/src/settings.rs
+msgid "Glass distance"
+msgstr "Distância do vidro"
+
+#: apps/pengvin/src/settings.rs
+msgid "How many meters away reflected things are when they get the full effect."
+msgstr "A quantos metros o que é refletido recebe o efeito completo."
 
 #: apps/pengvin/src/settings.rs
 msgid "Ray Reconstruction"
@@ -10244,17 +10227,6 @@ msgid "Texture detail"
 msgstr "Detalhe das texturas"
 
 #: apps/pengvin/src/settings.rs
-msgid "Load ray tracing"
-msgstr "Carregar ray tracing"
-
-#: apps/pengvin/src/settings.rs
-msgid ""
-"Turn off to save memory and keep ray tracing disabled for the whole session."
-msgstr ""
-"Desligue para economizar memória e manter o ray tracing desativado durante "
-"toda a sessão."
-
-#: apps/pengvin/src/settings.rs
 msgid "Minimal turns off most ray-traced effects and can make rooms very dark."
 msgstr ""
 "Mínimo desliga a maioria dos efeitos de ray tracing e pode deixar os "
@@ -10287,13 +10259,73 @@ msgstr ""
 msgid "Full-resolution reflections"
 msgstr "Reflexos em resolução total"
 
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Reflections in windows get the waves, haze and smears of real glass."
+msgstr "Os reflexos nas janelas ganham as ondas, a névoa e as manchas de um vidro de verdade."
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Takes a little GPU time, most where windows fill the picture."
+msgstr "Leva um pouco de tempo de GPU, mais onde as janelas ocupam a imagem."
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Higher values make the glass softer, wavier and more smeared."
+msgstr "Valores maiores deixam o vidro mais suave, ondulado e manchado."
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "How far away reflected things are when they get the full effect."
+msgstr "A que distância o que é refletido recebe o efeito completo."
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Changing the distance has little effect on FPS."
+msgstr "Mudar a distância afeta pouco o FPS."
+
 #: apps/pengvin/src/settings.rs
 msgid "Sharper reflections, at a lower frame rate."
 msgstr "Reflexos mais nítidos, com taxa de quadros menor."
 
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Sharpens sun shadows in reflections and adds those of trees that are missing there."
+msgstr "Deixa mais nítidas as sombras do sol nos reflexos e acrescenta as das árvores que faltam ali."
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Takes a little GPU time in daylight."
+msgstr "Leva um pouco de tempo de GPU durante o dia."
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Smooths the blocky edges of sun shadows in reflections."
+msgstr "Suaviza as bordas quadriculadas das sombras do sol nos reflexos."
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Reads the shadow map four times instead of once wherever a reflection shows sunlight."
+msgstr "Lê o mapa de sombras quatro vezes em vez de uma onde um reflexo mostra luz do sol."
+
+#: apps/pengvin/src/settings.rs
+msgid "Smooth reflection shadows"
+msgstr "Sombras suaves nos reflexos"
+
+#: apps/pengvin/src/settings.rs
+msgid "Smoother shadow edges in reflections, at a slightly lower frame rate."
+msgstr "Bordas de sombra mais suaves nos reflexos, com taxa de quadros um pouco menor."
+
+#: apps/pengvin/src/settings.rs
+msgid "High-resolution reflection shadows"
+msgstr "Sombras em alta resolução nos reflexos"
+
+#: apps/pengvin/src/settings.rs
+msgid "Sharper shadows in reflections, at a slightly lower frame rate."
+msgstr "Sombras mais nítidas nos reflexos, com taxa de quadros um pouco menor."
+
 #: apps/pengvin/src/settings.rs
 msgid "Radiance cache"
 msgstr "Cache de radiância"
+
+#: apps/pengvin/src/settings.rs
+msgid "Realistic car paint"
+msgstr "Pintura de carro realista"
+
+#: apps/pengvin/src/settings.rs
+msgid "Paint strength"
+msgstr "Intensidade da pintura"
 
 #: apps/pengvin/src/settings.rs
 msgid ""
@@ -11968,10 +12000,10 @@ msgstr "Qualidade da iluminação global"
 #: crates/pengvin-game/src/graphics_settings.rs
 msgid ""
 "The quality of indirect lighting, which turns off with Ray Tracing on "
-"Minimal or Custom without lighting, or with Load ray tracing off."
+"Minimal or Custom without lighting."
 msgstr ""
 "A qualidade da iluminação indireta, que desliga com Ray tracing em Mínimo ou "
-"Personalizado sem iluminação, ou com Carregar ray tracing desligado."
+"Personalizado sem iluminação."
 
 #: crates/pengvin-game/src/graphics_settings.rs
 msgid "Hair Quality"

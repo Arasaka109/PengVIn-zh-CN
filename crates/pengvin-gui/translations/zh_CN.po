@@ -806,46 +806,6 @@ msgid "A card not fully seated, a riser cable, or dirty contacts, which make the
 msgstr "显卡没插紧、使用了延长线或金手指脏污，都会让链路宽度变窄。"
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "Shop"
-msgstr "商店"
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Street"
-msgstr "街道"
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Waterfront"
-msgstr "海滨"
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Turn off ray tracing?"
-msgstr "关闭光线追踪？"
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Lighting, reflections and shadows will look far worse. Only use this on a very low-end PC that can't run the title otherwise."
-msgstr "关闭后光照、反射和阴影画质会显著下降，仅建议在无法流畅运行的低配电脑上使用。"
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Saves about 500 MB of video memory"
-msgstr "约节省 500 MB 显存"
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Place"
-msgstr "位置"
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Ray tracing on"
-msgstr "光线追踪：开"
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Ray tracing off"
-msgstr "光线追踪：关"
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Keep ray tracing"
-msgstr "保留光线追踪"
-
-#: crates/pengvin-gui/ui/app.slint
 msgid "NVIDIA support is not ready to play"
 msgstr "NVIDIA 支持尚不适合正常游玩"
 
@@ -4304,14 +4264,6 @@ msgstr "让生成的帧与屏幕刷新对齐，使运动更平稳。"
 #: apps/pengvin/src/graphics_ui/impact.rs
 msgid "Frames that would miss a refresh can be skipped, limiting displayed FPS."
 msgstr "可能错过刷新的帧会被跳过，从而限制显示 FPS。"
-
-#: apps/pengvin/src/graphics_ui/impact.rs
-msgid "Off removes ray-traced light, shadows and reflections until the next launch."
-msgstr "关闭后，在下次启动前移除光线追踪的光照、阴影和反射。"
-
-#: apps/pengvin/src/graphics_ui/impact.rs
-msgid "Skipping ray data frees more video memory than switching to Minimal."
-msgstr "跳过光线数据比切换到“最低”释放更多显存。"
 
 #: apps/pengvin/src/graphics_ui/impact.rs
 msgid "Minimal keeps nearby reflections, while Custom lets you pick individual effects."
@@ -9710,14 +9662,6 @@ msgid "Texture detail"
 msgstr "纹理细节"
 
 #: apps/pengvin/src/settings.rs
-msgid "Load ray tracing"
-msgstr "加载光线追踪"
-
-#: apps/pengvin/src/settings.rs
-msgid "Turn off to save memory and keep ray tracing disabled for the whole session."
-msgstr "关闭可节省显存，并在整个会话中禁用光线追踪。"
-
-#: apps/pengvin/src/settings.rs
 msgid "Minimal turns off most ray-traced effects and can make rooms very dark."
 msgstr "“最低”会关闭大部分光线追踪效果，可能使室内非常暗。"
 
@@ -11246,8 +11190,8 @@ msgid "Global Illumination Quality"
 msgstr "全局光照质量"
 
 #: crates/pengvin-game/src/graphics_settings.rs
-msgid "The quality of indirect lighting, which turns off with Ray Tracing on Minimal or Custom without lighting, or with Load ray tracing off."
-msgstr "间接光照的质量。当光线追踪设为“最低”、设为“自定义”但未启用光照，或关闭“加载光线追踪”时，此项将关闭。"
+msgid "The quality of indirect lighting, which turns off with Ray Tracing on Minimal or Custom without lighting."
+msgstr "间接光照的质量。当光线追踪设为“最低”，或设为“自定义”但未启用光照时，此项将关闭。"
 
 #: crates/pengvin-game/src/graphics_settings.rs
 msgid "Hair Quality"

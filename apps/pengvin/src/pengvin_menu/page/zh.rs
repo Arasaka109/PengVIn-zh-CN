@@ -299,9 +299,6 @@ fn line(s: &str) -> String {
         "Requires AMD FSR." => "需要开启 AMD FSR。".into(),
         "Requires Frame Generation." => "需要开启帧生成。".into(),
         "Requires Intel XeFG." => "需要开启 Intel XeFG。".into(),
-        "Requires Load Ray Tracing in the PengVIn launcher." => {
-            "需要在 PengVIn 启动器中开启“加载光线追踪”。".into()
-        }
         "Requires Motion Blur." => "需要开启动态模糊。".into(),
         "Requires NVIDIA DLSS." => "需要开启 NVIDIA DLSS。".into(),
         "Requires Ray Tracing set to Custom." => "请将光线追踪设为“自定义”。".into(),

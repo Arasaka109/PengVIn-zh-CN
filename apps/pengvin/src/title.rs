@@ -537,6 +537,9 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
     if settings.sharpens_sun_shadows() && let Some(game) = exe.parent() {
         pengvin_gpu::d3d12x::sun_rays::configure(game, settings.reconstructs_rays());
     }
+    if settings.smooths_reflection_shadows() {
+        pengvin_shader::hit_sun::smoothen();
+    }
     let fsr4 = if xess && !shared {
         pengvin_hle::modules::fidelityfx::xess::ask(&settings.paths.xess(), &settings.paths.fsr4(), display.upscaler_quality)
             .map_err(anyhow::Error::msg).inspect_err(startup_error(StartupStep::Upscaler))?;
@@ -553,11 +556,7 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
         selection.activate();
         pengvin_gpu::vk::VkContext::global().inspect_err(other_driver).inspect_err(startup_error(StartupStep::Adapter))?;
         if pengvin_hle::modules::bvh_builder::enable_if_supported() {
-            if pengvin_gpu::host_rt::ray_tracing_loaded() {
-                println!("ray tracing    host acceleration structures (XboxBvhBuilder.dll replaced)");
-            } else {
-                println!("ray tracing    unloaded (XboxBvhBuilder.dll sizing only, BVH work skipped)");
-            }
+            println!("ray tracing    host acceleration structures (XboxBvhBuilder.dll replaced)");
         } else {
             println!("ray tracing    the console's BVH, built by the title's XboxBvhBuilder.dll");
         }
@@ -799,9 +798,7 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
         pengvin_game::cull_area::apply(base, size);
         pengvin_game::ray_instances::install(base, size, pengvin_gpu::host_rt::told_instances);
         let full = crate::settings::get().full_reflections();
-        if display.load_ray_tracing || pengvin_gpu::external::raw::offered() {
-            pengvin_game::raw_reflections::install(base, size, full, pengvin_gpu::external::raw::begin);
-        }
+        pengvin_game::raw_reflections::install(base, size, full, pengvin_gpu::external::raw::begin);
         pengvin_game::scene_pool::apply(base, size)?;
         pengvin_game::entity_components::install(base, size);
         pengvin_game::entity_lookup::install(base, size);
@@ -841,6 +838,11 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
                 .map_err(|why| anyhow::anyhow!("could not install directional shadows: {why}"))?;
         }
         sun.map_fields(&mut fields);
+        if crate::settings::get().sharpens_reflection_shadows() {
+            // SAFETY: as above.
+            unsafe { crate::shadows::sharpen_reflected(base) }
+                .map_err(|why| anyhow::anyhow!("could not install shadows in reflections: {why}"))?;
+        }
         tracing::info!(?sun, "directional shadows at startup");
     } else if sun.needs_hooks() {
         tracing::warn!("enhanced directional shadows require the verified retail build");
@@ -1021,6 +1023,10 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
     let display = &settings.display;
     crate::vignette::set(display.vignette);
     pengvin_gpu::vk::compose::grade::set(display.colour_filter);
+    pengvin_gpu::external::rr::edit_glass(|glass| {
+        (glass.on, glass.strength, glass.meters) = (display.window_glass, display.window_glass_strength.get(), display.window_glass_distance.get());
+    });
+    pengvin_gpu::external::rr::edit_paint(|paint| (paint.on, paint.strength) = (display.car_paint, display.car_paint_strength.get()));
     pengvin_gpu::external::water::set(display.water_filter);
     display.fog_smoothing.apply();
     display.menu_frame_rate.apply();
@@ -1355,7 +1361,7 @@ fn play(Prepared { title, graphics: _graphics, services }: Prepared) -> Result<(
                     println!("attached       {name}");
                 }
                 if let Some(rr_dir) = rr_dir {
-                    pengvin_gpu::external::rr::filter_full_size(crate::settings::get().display.full_regeneration);
+                    pengvin_gpu::external::rr::filter_scale(crate::settings::get().display.regeneration_quality.scale());
                     if let Err(why) = pengvin_hle::modules::fidelityfx::rr::attach(&rr_dir) {
                         if require_rr {
                             anyhow::bail!("AMD Ray Regeneration unavailable: {why}");

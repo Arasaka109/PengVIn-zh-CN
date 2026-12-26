@@ -481,11 +481,16 @@ fn setting_rule(key: &str) -> Option<Rule> {
         | "display.ray_regeneration"
         | "display.full_reflections"
         | "display.sharp_sun_shadows"
+        | "display.smooth_reflection_shadows"
+        | "display.sharp_reflection_shadows"
+        // Exports from before display.regeneration_quality carry this key; they stay readable.
         | "display.full_regeneration"
+        | "display.window_glass"
         | "display.vignette"
         | "display.heat_haze"
         | "display.colour_filter"
         | "display.water_filter"
+        | "display.car_paint"
         | "display.depth_of_field"
         | "display.neural_automatic_mask"
         | "display.neural_skin_linked"
@@ -544,7 +549,7 @@ fn setting_rule(key: &str) -> Option<Rule> {
         | "display.neural_local_structure"
         | "display.neural_skin_structure"
         | "display.neural_history_strength" => Rule::Number,
-        "dev.mip_bias" | "display.perf_hud_scale" | "display.perf_hud_background" | "display.fsr_sharpness" => Rule::Number,
+        "dev.mip_bias" | "display.perf_hud_scale" | "display.perf_hud_background" | "display.fsr_sharpness" | "display.window_glass_strength" | "display.window_glass_distance" | "display.car_paint_strength" => Rule::Number,
         // Exports from before HDR10 passed through carry this key; they stay readable.
         "display.hdr_paper_white" => Rule::Number,
         "display.render_scale" | "display.hdr_peak" | "display.hdr_ui_white" | "display.perf_hud_alpha" | "dev.present_limit" | "dev.recording_threads" => {
@@ -577,7 +582,7 @@ fn setting_rule(key: &str) -> Option<Rule> {
         "display.frame_latency" => Rule::Unsigned,
         // Exports from before display.frame_start carry this key; they stay readable.
         "dev.anti_lag" => Rule::Bool,
-        "display.upscaler_quality" => Rule::Choice(&QUALITIES),
+        "display.upscaler_quality" | "display.regeneration_quality" => Rule::Choice(&QUALITIES),
         "display.fsr4_model" => Rule::Choice(&["auto", "fp8", "int8", "int8_rdna2", "lite"]),
         crate::settings::RayTracing::KEY => Rule::Choice(crate::settings::RayTracing::NAMES),
         crate::settings::TextureDetail::KEY => Rule::Choice(crate::settings::TextureDetail::NAMES),

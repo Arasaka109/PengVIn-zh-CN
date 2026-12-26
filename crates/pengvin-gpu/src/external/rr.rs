@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::ffi::{CStr, c_char, c_void};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -176,14 +176,56 @@ pub(super) fn active(part: Part) -> bool {
 
 const RAYS: u32 = 3;
 const PANES: u32 = 6;
-/// Full size rays filtered at half size.
+/// Full size rays filtered at less than full size.
 const PICKED: u32 = 7;
 
-static FULL_SIZE: AtomicBool = AtomicBool::new(false);
+/// In hundredths.
+static SCALE: AtomicU32 = AtomicU32::new(50);
 
-/// Whether full size rays are filtered at full size too.
-pub fn filter_full_size(on: bool) {
-    FULL_SIZE.store(on, Ordering::Relaxed);
+/// The share of each side of the picture that full size rays are filtered at.
+pub fn filter_scale(scale: f32) {
+    SCALE.store((scale * 100.0).round() as u32, Ordering::Relaxed);
+}
+
+/// Whether the filter is there to run.
+pub fn attached() -> bool {
+    PROVIDER.get().is_some()
+}
+
+/// How much windows look like real glass.
+#[derive(Clone, Copy, Debug)]
+pub struct Glass {
+    pub on: bool,
+    pub strength: f32,
+    /// From how many meters on what they show gets all of it.
+    pub meters: f32,
+}
+
+static GLASS: Mutex<Glass> = Mutex::new(Glass { on: false, strength: 0.0, meters: 0.0 });
+
+pub fn glass() -> Glass {
+    *GLASS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub fn edit_glass(change: impl FnOnce(&mut Glass)) {
+    change(&mut GLASS.lock().unwrap_or_else(|e| e.into_inner()));
+}
+
+/// How much car paint looks like real clear coat.
+#[derive(Clone, Copy, Debug)]
+pub struct Paint {
+    pub on: bool,
+    pub strength: f32,
+}
+
+static PAINT: Mutex<Paint> = Mutex::new(Paint { on: false, strength: 0.0 });
+
+pub fn paint() -> Paint {
+    *PAINT.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub fn edit_paint(change: impl FnOnce(&mut Paint)) {
+    change(&mut PAINT.lock().unwrap_or_else(|e| e.into_inner()));
 }
 
 pub(super) type Refusal = Cow<'static, str>;
@@ -205,6 +247,7 @@ type Create = unsafe extern "C" fn(
     u32,
     u32,
     u32,
+    f32,
     u32,
     usize,
     &mut usize,
@@ -454,6 +497,12 @@ pub(super) struct Frame {
     glare: VkImageView,
     weight: u64,
     enlarged: [VkImageView; 2],
+    /// The strength of the look of real glass, 0 for none, and its distance in meters.
+    glass: [f32; 2],
+    /// Where the camera is, or NaN.
+    place: [f32; 3],
+    /// How strong the look of real clear coat is, 0 for none.
+    painted: f32,
 }
 
 impl Frame {
@@ -476,7 +525,7 @@ impl Frame {
 }
 
 const _: () = {
-    assert!(size_of::<Frame>() == 320);
+    assert!(size_of::<Frame>() == 344);
     assert!(std::mem::offset_of!(Frame, output) == 64);
     assert!(std::mem::offset_of!(Frame, view) == 72);
     assert!(std::mem::offset_of!(Frame, projection) == 136);
@@ -488,6 +537,7 @@ const _: () = {
     assert!(std::mem::offset_of!(Frame, exposure) == 280);
     assert!(std::mem::offset_of!(Frame, glare) == 288);
     assert!(std::mem::offset_of!(Frame, enlarged) == 304);
+    assert!(std::mem::offset_of!(Frame, glass) == 320);
 };
 
 /// How far apart the frame counts of two consecutive passes may be. The count moves when the title starts a frame
@@ -582,6 +632,12 @@ impl Before {
             None
         }
     }
+}
+
+/// Where the camera of a pass is, from its view. The script's camera may already be that of the next frame.
+fn place(view: u64) -> Option<[f32; 3]> {
+    let [x, y, z, one] = words::<4>(view + 0xc0)?.map(f32::from_bits);
+    (one == 1.0).then_some([-x, -y, -z])
 }
 
 fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
@@ -831,7 +887,7 @@ impl Inputs {
         }
         let camera = Camera {
             number,
-            position: crate::frame::camera().filter(|p| p.iter().all(|v| v.is_finite())),
+            position: place(viewport).filter(|_| role != Role::Shadows).or_else(crate::frame::camera).filter(|p| p.iter().all(|v| v.is_finite())),
             axes: [up, right, forward],
             scale: [cb[0], cb[1]],
             near: cb[13],
@@ -840,7 +896,7 @@ impl Inputs {
         };
         Ok(Self {
             signal: match role {
-                Role::Raw(Layer::Opaque) if !FULL_SIZE.load(Ordering::Relaxed) => PICKED,
+                Role::Raw(Layer::Opaque) if SCALE.load(Ordering::Relaxed) < 100 => PICKED,
                 Role::Raw(layer) => RAYS + layer as u32,
                 Role::Panes => PANES,
                 role => role.part() as u32,
@@ -902,6 +958,8 @@ impl Inputs {
             [dot(right, axis), dot(up, axis), dot(forward, axis), dot(before.moved, axis)].map(|v| v / scale)
         };
         let [above, aside, ahead] = before.axes;
+        let glass = glass();
+        let paint = paint();
         let frame = Frame {
             inputs: self
                 .images
@@ -919,6 +977,9 @@ impl Inputs {
             glare: self.glare.as_ref().map_or(self.images[0].default_view, |(image, _)| image.default_view),
             weight: self.glare.as_ref().map_or(0, |&(_, weight)| weight),
             enlarged: self.enlarged.as_ref().map_or_else(Default::default, |&(views, _)| views),
+            glass: [if glass.on { glass.strength } else { 0.0 }, glass.meters],
+            place: now.position.unwrap_or([f32::NAN; 3]),
+            painted: if paint.on { paint.strength } else { 0.0 },
         };
         Some((frame, lost))
     }
@@ -1037,6 +1098,7 @@ impl Effect {
                     size[0],
                     size[1],
                     signal,
+                    SCALE.load(Ordering::Relaxed) as f32 / 100.0,
                     u32::from(matrices),
                     sibling.map_or(0, |context| context.handle),
                     &mut handle,

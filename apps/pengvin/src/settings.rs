@@ -362,9 +362,18 @@ pengvin_core::section! {
         #[title = "AMD Ray Regeneration"]
         #[help = "Reduces noise in reflections, indirect light and distant shadows on Radeon RX 6000 cards and newer."]
         pub ray_regeneration: bool = false,
-        #[title = "Full-resolution Ray Regeneration"]
-        #[help = "Slightly finer full-resolution reflections, at a lower frame rate."]
-        pub full_regeneration: bool = false,
+        #[title = "Ray Regeneration quality"]
+        #[help = "For full-resolution reflections. Higher shows finer detail, at a lower frame rate."]
+        pub regeneration_quality: Fsr4Preset = Fsr4Preset::Performance,
+        #[title = "Realistic window glass"]
+        #[help = "Reflections in windows get the waves, haze and smears of real glass."]
+        pub window_glass: bool = false,
+        #[title = "Glass strength"]
+        #[help = "Higher values make the glass softer, wavier and more smeared."]
+        pub window_glass_strength: GlassStrength = GlassStrength::default(),
+        #[title = "Glass distance"]
+        #[help = "How many meters away reflected things are when they get the full effect."]
+        pub window_glass_distance: GlassDistance = GlassDistance::default(),
         #[title = "Ray Reconstruction"]
         pub ray_reconstruction: dlss::Reconstruction = dlss::Reconstruction::Off,
         #[title = "Frames per rendered frame"]
@@ -414,9 +423,6 @@ pengvin_core::section! {
         pub perf_hud_scale: f32 = 1.0,
         #[help = "Lower resolutions use less video memory as textures stream in."]
         pub texture_detail: TextureDetail = TextureDetail::Full,
-        #[title = "Load ray tracing"]
-        #[help = "Turn off to save memory and keep ray tracing disabled for the whole session."]
-        pub load_ray_tracing: bool = true,
         #[title = "Ray tracing"]
         #[help = "Minimal turns off most ray-traced effects and can make rooms very dark."]
         pub ray_tracing: RayTracing = RayTracing::On,
@@ -429,9 +435,21 @@ pengvin_core::section! {
         #[title = "Full-resolution reflections"]
         #[help = "Sharper reflections, at a lower frame rate."]
         pub full_reflections: bool = false,
+        #[title = "Smooth reflection shadows"]
+        #[help = "Smoother shadow edges in reflections, at a slightly lower frame rate."]
+        pub smooth_reflection_shadows: bool = false,
+        #[title = "High-resolution reflection shadows"]
+        #[help = "Sharper shadows in reflections, at a slightly lower frame rate."]
+        pub sharp_reflection_shadows: bool = false,
         #[title = "Radiance cache"]
         #[help = "Reuses ray-traced light from earlier frames, in lighting and rough reflections."]
         pub radiance_cache: bool = false,
+        #[title = "Realistic car paint"]
+        #[help = "Reflections in car paint get the soft, slightly rippled look of real clear coat."]
+        pub car_paint: bool = false,
+        #[title = "Paint strength"]
+        #[help = "Higher values make reflections in car paint softer and more rippled."]
+        pub car_paint_strength: PaintStrength = PaintStrength::default(),
         #[title = "Ray-traced shadows"]
         #[help = "With Ray tracing on Custom: the sun's and lights' ray-traced shadows, where the title casts them."]
         pub ray_traced_shadows: bool = true,
@@ -612,6 +630,30 @@ menu_choice! {
 }
 
 pengvin_core::bounded!(
+    /// How much windows look like real glass: soft, wavy, hazy and smeared.
+    pub struct GlassStrength(f32) = 0.5,
+    strength if (0.0..=1.0).contains(&strength),
+    "a strength from 0.0 to 1.0",
+    slider 0.05 ..= 1.0 by 0.05
+);
+
+pengvin_core::bounded!(
+    /// From how many meters on what a window shows gets all of that: 0 for everything.
+    pub struct GlassDistance(f32) = 6.0,
+    meters if (0.0..=50.0).contains(&meters),
+    "a distance from 0 to 50 meters",
+    slider 0.0 ..= 50.0 by 1.0
+);
+
+pengvin_core::bounded!(
+    /// How much car paint looks like real clear coat.
+    pub struct PaintStrength(f32) = 0.5,
+    strength if (0.0..=1.0).contains(&strength),
+    "a strength from 0.0 to 1.0",
+    slider 0.05 ..= 1.0 by 0.05
+);
+
+pengvin_core::bounded!(
     pub struct NeuralStrength(f32) = 1.0,
     value if (0.0..=2.0).contains(&value),
     "a strength from 0 to 2",
@@ -722,21 +764,15 @@ impl Display {
     }
 
     pub fn can_regenerate(&self) -> bool {
-        let enabled = match self.ray_tracing {
-            RayTracing::On => true,
-            RayTracing::Custom => self.ray_traced_reflections || self.ray_traced_lighting || self.ray_traced_shadows,
-            RayTracing::Minimal => false,
-        };
-        self.load_ray_tracing && enabled && (self.upscaler != Upscaler::Dlss || self.ray_reconstruction.active().is_none())
+        self.ray_tracing_mode() != RayTracing::Minimal && (self.upscaler != Upscaler::Dlss || self.ray_reconstruction.active().is_none())
     }
 
     pub fn traces_reflections(&self) -> bool {
-        self.load_ray_tracing && self.ray_tracing_parts_off() & pengvin_gpu::host_rt::parts::Part::Reflections.bit() == 0
+        self.ray_tracing_parts_off() & pengvin_gpu::host_rt::parts::Part::Reflections.bit() == 0
     }
 
     pub fn traces_shadows(&self) -> bool {
-        self.load_ray_tracing
-            && traces_shadows(self.ray_tracing, [self.ray_traced_reflections, self.ray_traced_lighting, self.ray_traced_shadows])
+        traces_shadows(self.ray_tracing, self.ray_traced())
     }
 
     pub fn traces_full_reflections(&self) -> bool {
@@ -773,16 +809,13 @@ impl Display {
         self.upscaler.fidelityfx(self.upscaler_quality)
     }
 
-    /// Ray tracing as the performance HUD names it: off for the whole run where it is not loaded.
+    /// Ray tracing as the performance HUD names it.
     pub fn ray_tracing_shown(&self) -> (&'static str, &'static str) {
-        if !self.load_ray_tracing {
-            return ("Off", "");
-        }
-        self.ray_tracing.shown([self.ray_traced_reflections, self.ray_traced_lighting, self.ray_traced_shadows])
+        self.ray_tracing.shown(self.ray_traced())
     }
 
     pub fn title_gi_off(&self) -> bool {
-        !self.load_ray_tracing || self.ray_tracing.disables_gi(self.ray_traced_lighting)
+        self.ray_tracing.disables_gi(self.ray_traced_lighting)
     }
 
     /// How the performance HUD looks: its opacity, background opacity, size and corner.
@@ -806,7 +839,17 @@ impl Display {
     }
 
     pub fn ray_tracing_parts_off(&self) -> u32 {
-        parts_off(self.ray_tracing, [self.ray_traced_reflections, self.ray_traced_lighting, self.ray_traced_shadows])
+        parts_off(self.ray_tracing, self.ray_traced())
+    }
+
+    /// Custom's parts, in `Part::ALL`'s order.
+    fn ray_traced(&self) -> [bool; 3] {
+        [self.ray_traced_reflections, self.ray_traced_lighting, self.ray_traced_shadows]
+    }
+
+    /// The mode that runs: see `RayTracing::with_parts`.
+    pub fn ray_tracing_mode(&self) -> RayTracing {
+        self.ray_tracing.with_parts(self.ray_traced())
     }
 }
 
@@ -817,7 +860,7 @@ pub fn traces_shadows(mode: RayTracing, on: [bool; 3]) -> bool {
 /// The `host_rt::parts` switched off: Custom leaves out the ones not picked, Minimal leaves out shadows; `on` is in `Part::ALL`'s order.
 pub fn parts_off(mode: RayTracing, on: [bool; 3]) -> u32 {
     use pengvin_gpu::host_rt::parts::Part;
-    match mode {
+    match mode.with_parts(on) {
         RayTracing::Custom => Part::ALL.iter().zip(on).filter(|(_, on)| !on).map(|(part, _)| part.bit()).sum(),
         RayTracing::Minimal => Part::Shadows.bit(),
         RayTracing::On => 0,
@@ -1309,6 +1352,11 @@ menu_choice! {
 }
 
 impl RayTracing {
+    /// Minimal is the least there is: Custom with every part off runs as Minimal.
+    pub fn with_parts(self, on: [bool; 3]) -> Self {
+        if self == Self::Custom && on == [false; 3] { Self::Minimal } else { self }
+    }
+
     pub fn disables_gi(self, lighting: bool) -> bool {
         match self {
             Self::On => false,
@@ -1322,7 +1370,7 @@ impl RayTracing {
     /// As the performance HUD shows it: the choice, and under Custom the parts that are traced
     /// (`on` is reflections, lighting, shadows).
     pub fn shown(self, on: [bool; 3]) -> (&'static str, &'static str) {
-        match self {
+        match self.with_parts(on) {
             Self::On => ("On", ""),
             Self::Minimal => ("Minimal", ""),
             Self::Custom => (
@@ -1335,7 +1383,7 @@ impl RayTracing {
                     [true, false, false] => "Refl",
                     [false, true, false] => "Light",
                     [false, false, true] => "Shadow",
-                    [false, false, false] => "None",
+                    [false, false, false] => "",
                 },
             ),
         }
@@ -2726,12 +2774,24 @@ impl Settings {
 
     pub fn full_reflections(&self) -> bool {
         self.display.traces_full_reflections()
-            || self.display.load_ray_tracing && self.reconstructs_rays() && pengvin_gpu::external::raw::FULL_RAYS.on()
+            || self.reconstructs_rays() && pengvin_gpu::external::raw::FULL_RAYS.on()
+    }
+
+    pub fn smooths_reflection_shadows(&self) -> bool {
+        self.display.smooth_reflection_shadows && self.display.traces_reflections()
+    }
+
+    /// Whether high-resolution reflection shadows have full reflections to be in.
+    pub fn can_sharpen_reflection_shadows(&self) -> bool {
+        self.display.traces_reflections() && self.full_reflections()
+    }
+
+    pub fn sharpens_reflection_shadows(&self) -> bool {
+        self.display.sharp_reflection_shadows && self.can_sharpen_reflection_shadows()
     }
 
     pub fn raw_reflections(&self) -> bool {
-        self.display.load_ray_tracing
-            && (self.reconstructs_rays() || self.regenerates_raw_reflections() || self.live_upscaling() && crate::setup::dlss_models(self, true).iter().any(|model| model.ray()))
+        self.reconstructs_rays() || self.regenerates_raw_reflections() || self.live_upscaling() && crate::setup::dlss_models(self, true).iter().any(|model| model.ray())
     }
 
     pub fn verified_xess(&self) -> bool {
@@ -2810,12 +2870,12 @@ fn gpu_settings(
         world_draws: s.dev.keys.world.as_ref().map(|world| world.draws),
         card_detail: s.profiling.gpu,
         deep: pengvin_gpu::settings::Deep { bare_every: s.profiling.bare_every, every: s.profiling.deep_every, slow_ms: s.profiling.deep_slow_ms },
-        ray_tracing: s.display.ray_tracing != RayTracing::Minimal,
+        ray_tracing: s.display.ray_tracing_mode() != RayTracing::Minimal,
         ray_tracing_parts_off: s.display.ray_tracing_parts_off(),
         radiance_cache: s.display.radiance_cache,
         fast_lighting: s.title.fast_lighting,
         coarse_shading: s.graphics.coarse_shading.unwrap_or(false),
-        load_ray_tracing: s.display.load_ray_tracing,
+        load_ray_tracing: true,
         dlss: if s.display.upscaler == Upscaler::Dlss || ngx.is_some()
             || (s.live_upscaling() && [dlss::ENGINE, dlss::LEGACY].iter().any(|name| s.paths.dlss().join(name).is_file()))
         {

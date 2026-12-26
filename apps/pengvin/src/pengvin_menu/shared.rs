@@ -79,7 +79,12 @@ keys! {
     VIGNETTE = "display.vignette";
     COLOUR_FILTER = "display.colour_filter";
     WATER_FILTER = "display.water_filter";
+    WINDOW_GLASS = "display.window_glass";
+    WINDOW_GLASS_STRENGTH = "display.window_glass_strength";
+    WINDOW_GLASS_DISTANCE = "display.window_glass_distance";
     FOG_SMOOTHING = crate::settings::FogSmoothing::KEY;
+    CAR_PAINT = "display.car_paint";
+    CAR_PAINT_STRENGTH = "display.car_paint_strength";
     ADVANCED_GRAPHICS = "display.advanced_graphics";
     DEPTH_OF_FIELD = "display.depth_of_field";
     TEXTURE_DETAIL = crate::settings::TextureDetail::KEY;
