@@ -75,6 +75,10 @@ pub fn stop_when(closing: fn() -> bool) {
     let _ = CLOSING.set(closing);
 }
 
+pub(crate) fn title_closes() -> bool {
+    CLOSING.get().is_some_and(|closing| closing())
+}
+
 fn stop_if_closing() {
     if CLOSING.get().is_some_and(|closing| closing()) {
         std::panic::resume_unwind(Box::new("the title is closing"));

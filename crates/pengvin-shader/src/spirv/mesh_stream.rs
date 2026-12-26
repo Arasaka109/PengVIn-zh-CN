@@ -8,6 +8,7 @@ pub const STREAM_ADDRESS: u32 = 32;
 pub const STREAM_FIRST_GROUP: u32 = STREAM_ADDRESS + 2;
 /// The address, two words, of the word holding where in the stream the dispatch's first group goes.
 pub const STREAM_BASE: u32 = STREAM_ADDRESS + 3;
+pub const STREAM_STEP: u32 = STREAM_BASE + 2;
 pub const STREAM_RECORD: u32 = 36;
 pub const STREAM_INDEXED: u32 = 1 << 15;
 

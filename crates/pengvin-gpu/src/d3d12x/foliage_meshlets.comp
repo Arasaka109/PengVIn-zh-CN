@@ -20,6 +20,7 @@ layout(push_constant, std430) uniform Inputs { uint p[64]; } root;
 #define firstGroup root.p[34]
 #define baseLow root.p[35]
 #define baseHigh root.p[36]
+#define sideOffset root.p[37]
 #define SHAPE 27
 
 #if defined(SHADOW)
@@ -55,20 +56,22 @@ const uint VECTORS = 8u;
 #include "foliage_wind.glsl"
 
 const uint LANES = 128u;
-const uint ROOM = 32u;
-const uint JOB_ROWS = 8u;
 const uint LONE = ~0u;
+const uint GUST = 64u;
+const uint TIGHT = 0x80000000u;
 
 const uint VERTEX = 16u * VECTORS;
 const uint GROUP = 12u * LANES + (LANES + 1u) * VERTEX;
 const uint RECORD_GROUPS = 32u;
 
-#define emit(k, v) storeRow(stream, slot + 16u * ((k) + 1u), v)
-#define emitPair(k, at, v) storePair(stream, slot + 16u * ((k) + 1u) + 4u * (at), v)
+#define emit(k, v) storeRow(stream.at, slot + 16u * ((k) + 1u), v)
 
+#ifdef WIND
+layout(local_size_x = 32) in;
+#else
 layout(local_size_x = LANES) in;
 
-shared uvec4 pool[ROOM * JOB_ROWS];
+shared uvec4 pool[LANES];
 shared uint keys[LANES];
 shared uint marks[8];
 
@@ -86,38 +89,18 @@ uint total(uvec4 bits) {
 
 bool among(uvec4 bits, uint at) { return (bits[at >> 5u] >> (at & 31u) & 1u) != 0u; }
 
-uint nth(uvec4 bits, uint n) {
-    uint at = 0u;
-    [[unroll]] for (uint k = 0u; k < 3u; ++k) {
-        uint here = uint(bitCount(bits[k]));
-        if (at == k * 32u && n >= here) {
-            n -= here;
-            at += 32u;
-        }
-    }
-    uint word = bits[at >> 5];
-    [[unroll]] for (uint step_ = 16u; step_ != 0u; step_ >>= 1u) {
-        uint here = uint(bitCount(word & ((1u << step_) - 1u)));
-        if (n >= here) {
-            n -= here;
-            word >>= step_;
-            at += step_;
-        }
-    }
-    return at;
-}
-
 uvec4 fourMarks(uint first) {
     return uvec4(marks[first], marks[first + 1u], marks[first + 2u], marks[first + 3u]);
 }
+#endif
 
 struct Group {
     uint first;
     uint shift;
-    uint each;
     uint meshlets;
     uint triangles;
     uint indices;
+    uint most;
 };
 
 struct Place {
@@ -160,6 +143,18 @@ Place placeOf(Group g, uint own) {
     if (int(found) >= 0) at = Place(found >> 16u, found & 0xffffu);
 #endif
     return at;
+}
+
+Group groupOf(uint group) {
+    uvec4 head = fixed4(recordsAt(modelTable, M_MESH, 4u), 0u, 0u);
+    Group g;
+    g.shift = drawMode >> 29u;
+    g.first = (group + firstGroup) << g.shift;
+    g.meshlets = max(head.x & 0x1ffffu, 1u);
+    g.triangles = ((head.x << 4u) & 0x1ffff0u) | 12u;
+    g.indices = (head.y << 2u) + g.triangles;
+    g.most = head.w;
+    return g;
 }
 
 uint plantsHere(Group g) {
@@ -208,12 +203,53 @@ uint baseOf(uint base, uint shared_) { return base == LONE ? shared_ : base; }
 #define poseBase(table, plant, own) baseOf(bytes1(bytesAt(modelTable, table, 4u), (plant) << 2u, 0u), fixed1(constantsAt(modelTable, M_POSE), 0u, own))
 #endif
 
-void put(uint job, uint row, vec4 v) { pool[job * JOB_ROWS + row] = floatBitsToUint(v); }
-vec4 got(uint job, uint row) { return uintBitsToFloat(pool[job * JOB_ROWS + row]); }
+struct Gust {
+    vec3 moved;
+    float near;
+    vec3 a;
+    float pushA;
+    vec3 b;
+    float pushB;
+    float stir;
+    vec2 lean;
+    float still;
+};
+
+struct Stream {
+    uint64_t at;
+    uint start;
+    uint firstVertex;
+};
+
+Stream streamOf(uint group) {
+    uint64_t record = packUint2x32(uvec2(baseLow, baseHigh));
+    uint start = wordAt(record) * GROUP;
+    uint vertices = (start + wordAt(record - RECORD_GROUPS) * (12u * LANES) + (VERTEX - 1u)) / VERTEX + group * LANES;
+    return Stream(packUint2x32(uvec2(outLow, outHigh)), start, vertices);
+}
 
 float turnsAt(bool was) { return fixedF1(constantsAt(sceneTable, S_TIME), was ? 4u : 0u, 0x608u) * TURN; }
 
-void blow(Group g, uint key, uint job, bool was) {
+uint seedFor(Block draw, Bytes now, uint plant) {
+    uvec3 given = fixed3(draw, 0u, 0x24u);
+    if (given.x != 0u) return floatBitsToUint(fromBits(0x3b808081u) * float(bytes1(now, plant, 60u) >> 24u));
+    if ((given.y & 1u) != 0u) return given.z;
+    vec3 home = vec3(bytesF1(now, plant, 12u), bytesF1(now, plant, 28u), bytesF1(now, plant, 44u));
+    uvec3 s = uvec3(ivec3(10.0 * home)) * 0x915f77f5u;
+    s.yz += HASH_ADD;
+    uint a = s.y * s.z + HASH_ADD + s.x;
+    uint b = a * s.z + s.y;
+    uint c = a * b + s.z;
+    a ^= a >> 16u;
+    b ^= b >> 16u;
+    c ^= c >> 16u;
+    return b * c + a;
+}
+
+#ifdef WIND
+uint halves(vec2 v) { return packHalf2x16(clamp(v, vec2(-65504.0), vec2(65504.0))); }
+
+Gust blow(Group g, uint key, bool was) {
     uint branch = key & 0xffffu;
     Place at = placeOf(g, key >> 16u);
     Block draw = recordsAt(modelTable, M_DRAW, 4u);
@@ -227,23 +263,7 @@ void blow(Group g, uint key, uint job, bool was) {
     Rows rows = rowsAt(then, plant);
     vec3 origin = originOf(rows);
 
-    uvec3 given = fixed3(draw, 0u, 0x24u);
-    uint seed = given.z;
-    if (given.x != 0u) {
-        seed = floatBitsToUint(fromBits(0x3b808081u) * float(bytes1(now, plant, 60u) >> 24u));
-    } else if ((given.y & 1u) == 0u) {
-        vec3 home = vec3(bytesF1(now, plant, 12u), bytesF1(now, plant, 28u), bytesF1(now, plant, 44u));
-        uvec3 s = uvec3(ivec3(10.0 * home)) * 0x915f77f5u;
-        s.yz += HASH_ADD;
-        uint a = s.y * s.z + HASH_ADD + s.x;
-        uint b = a * s.z + s.y;
-        uint c = a * b + s.z;
-        a ^= a >> 16u;
-        b ^= b >> 16u;
-        c ^= c >> 16u;
-        seed = b * c + a;
-    }
-    vec3 dice = seedOf(seed);
+    vec3 dice = seedOf(seedFor(draw, now, plant));
 
     Bytes leaves = bytesAt(sceneTable, S_LEAVES, 4u);
     uint kind = bytes1(bytesAt(sceneTable, S_PROPS, 16u), fixed1(draw, 0u, 0x14u) * 48u, 36u) & 0xffffu;
@@ -260,73 +280,75 @@ void blow(Group g, uint key, uint job, bool was) {
     float share = fixedF1(constantsAt(uniformTable, 0u), 0u, 0x48u);
     Block windy = recordsAt(sceneTable, S_WIND, 8u);
     vec3 up = rows.z.xyz;
-    vec3 wind = fixedF1(windy, was ? 0x2a8u : 0u, 0x118u) * windAt(fma(vec3(0.8 * tall), up, origin) - view, share, was);
-
     mat3 basis = mat3(rows.x.xyz, rows.y.xyz, rows.z.xyz);
     vec3 long_ = vec3(size2(basis[0]), size2(basis[1]), size2(basis[2]));
     vec3 over = mix(vec3(0.0), inversesqrt(long_), greaterThan(long_, vec3(0.0)));
-    vec3 local = over * vec3(bend3(basis[0], wind), bend3(basis[1], wind), bend3(basis[2], wind));
-    float speed2 = size2(local);
-    float speed = sqrt(speed2);
-    vec3 way = speed > FAINT ? local * inversesqrt(speed2) : vec3(0.0);
-    float turns = turnsAt(was);
-
-    vec4 r0 = bytesF4(list, branch * 0x50u, 0u, 16u);
-    uvec4 head = floatBitsToUint(r0);
+    uvec4 head = bytes4(list, branch * 0x50u, 0u, 16u);
     uint depth = head.x & 0xffu;
     uint next = floatBitsToUint(dice.z);
+    float turns = turnsAt(was);
     vec3 moved = vec3(0.0);
-    mat3 axes = mat3(1.0);
-    uint parents = head.y;
-    [[dont_unroll]] for (uint k = 0u; k < depth; ++k) {
-        uint parent = parents & 0xffu;
-        uint above = parents;
-        float s = unpackHalf2x16(head.w).x;
-        if (k + 1u < depth) {
-            above = k + 1u == 4u ? head.z : parents >> 8u;
-            s = unpackHalf2x16(bytes1(list, (above & 0xffu) * 0x50u, 12u)).x;
+    mat3 own = mat3(0.0);
+    vec2 force = vec2(0.0);
+    float stir = 0.0;
+    if (near != 0.0) {
+        vec3 wind = fixedF1(windy, was ? 0x2a8u : 0u, 0x118u) * windAt(fma(vec3(0.8 * tall), up, origin) - view, share, was);
+
+        vec3 local = over * vec3(bend3(basis[0], wind), bend3(basis[1], wind), bend3(basis[2], wind));
+        float speed2 = size2(local);
+        float speed = sqrt(speed2);
+        vec3 way = speed > FAINT ? local * inversesqrt(speed2) : vec3(0.0);
+
+        mat3 axes = mat3(1.0);
+        uint parents = head.y;
+        [[dont_unroll]] for (uint k = 0u; k < depth; ++k) {
+            uint parent = parents & 0xffu;
+            uint above = parents;
+            float s = unpackHalf2x16(head.w).x;
+            if (k + 1u < depth) {
+                above = k + 1u == 4u ? head.z : parents >> 8u;
+                s = unpackHalf2x16(bytes1(list, (above & 0xffu) * 0x50u, 12u)).x;
+            }
+            uvec4 a = floatBitsToUint(bytesF4(list, parent * 0x50u, 0u, 16u));
+            uvec4 b = floatBitsToUint(bytesF4(list, parent * 0x50u, 16u, 16u));
+            vec4 c = bytesF4(list, parent * 0x50u, 32u, 16u);
+            vec2 d = bytesF2(list, parent * 0x50u, 48u, 16u);
+            vec4 noise = branchNoise(next + parent, dice.xy, turns, b.y, next);
+            float strength = unpackHalf2x16(a.w).y * near * strengthAt(b.x, speed);
+            mat3 own;
+            own[0] = columns(c.xyz, axes[0], axes[1], axes[2]);
+            own[1] = columns(vec3(c.w, d), axes[0], axes[1], axes[2]);
+            own[2] = crossed(own[0], own[1]);
+            vec2 force = pushOn(own, way, noise, strength, b.z, uintBitsToFloat(b.w));
+            float over_;
+            vec4 shape = shapeOf(a.x, over_);
+            vec2 r;
+            vec3 by = beam(shape, over_, s, force.x, force.y, own, r);
+            moved = fma(by, vec3(k == 0u ? still : 1.0), moved);
+            axes[0] = fma(vec3(-r.x), own[2], own[0]);
+            axes[1] = fma(vec3(-r.y), own[2], own[1]);
+            axes[2] = fma(vec3(r.y), own[1], fma(vec3(r.x), own[0], own[2]));
+            axes[0] *= inversesqrt(size2(axes[0]));
+            axes[1] *= inversesqrt(size2(axes[1]));
+            axes[2] *= inversesqrt(size2(axes[2]));
+            parents = above;
         }
-        uvec4 a = floatBitsToUint(bytesF4(list, parent * 0x50u, 0u, 16u));
-        uvec4 b = floatBitsToUint(bytesF4(list, parent * 0x50u, 16u, 16u));
-        vec4 c = bytesF4(list, parent * 0x50u, 32u, 16u);
-        vec2 d = bytesF2(list, parent * 0x50u, 48u, 16u);
-        vec4 noise = branchNoise(next + parent, dice.xy, turns, b.y, next);
-        float strength = unpackHalf2x16(a.w).y * near * strengthAt(b.x, speed);
-        mat3 own;
-        own[0] = columns(c.xyz, axes[0], axes[1], axes[2]);
-        own[1] = columns(vec3(c.w, d), axes[0], axes[1], axes[2]);
+
+        uvec4 r1 = floatBitsToUint(bytesF4(list, branch * 0x50u, 16u, 16u));
+        vec4 r2 = bytesF4(list, branch * 0x50u, 32u, 16u);
+        vec2 r3 = bytesF2(list, branch * 0x50u, 48u, 16u);
+        uint spare;
+        vec4 noise = branchNoise(next + branch, dice.xy, turns, r1.y, spare);
+        float strength = unpackHalf2x16(head.w).y * near * strengthAt(r1.x, speed);
+        own[0] = columns(r2.xyz, axes[0], axes[1], axes[2]);
+        own[1] = columns(vec3(r2.w, r3), axes[0], axes[1], axes[2]);
         own[2] = crossed(own[0], own[1]);
-        vec2 force = pushOn(own, way, noise, strength, b.z, uintBitsToFloat(b.w));
-        float over_;
-        vec4 shape = shapeOf(a.x, over_);
-        vec2 r;
-        vec3 by = beam(shape, over_, s, force.x, force.y, own, r);
-        moved = fma(by, vec3(k == 0u ? still : 1.0), moved);
-        axes[0] = fma(vec3(-r.x), own[2], own[0]);
-        axes[1] = fma(vec3(-r.y), own[2], own[1]);
-        axes[2] = fma(vec3(r.y), own[1], fma(vec3(r.x), own[0], own[2]));
-        axes[0] *= inversesqrt(size2(axes[0]));
-        axes[1] *= inversesqrt(size2(axes[1]));
-        axes[2] *= inversesqrt(size2(axes[2]));
-        parents = above;
+        force = pushOn(own, way, noise, strength, r1.z, uintBitsToFloat(r1.w));
+
+        Block stuff = constantsAt(uniformTable, 0u);
+        vec2 range = fixedF2(stuff, 0u, 0x50u);
+        stir = sat(near * sampleBase1(imageAt(modelTable, M_CURVE), samplerAt(samplerHeap, 0x0410u), sat((sqrt(size2(wind)) - range.x) * (1.0 / (range.y - range.x)))).y);
     }
-
-    uvec4 r1 = floatBitsToUint(bytesF4(list, branch * 0x50u, 16u, 16u));
-    vec4 r2 = bytesF4(list, branch * 0x50u, 32u, 16u);
-    vec4 r3 = bytesF4(list, branch * 0x50u, 48u, 16u);
-    vec4 r4 = bytesF4(list, branch * 0x50u, 64u, 16u);
-    uint spare;
-    vec4 noise = branchNoise(next + branch, dice.xy, turns, r1.y, spare);
-    float strength = unpackHalf2x16(head.w).y * near * strengthAt(r1.x, speed);
-    mat3 own;
-    own[0] = columns(r2.xyz, axes[0], axes[1], axes[2]);
-    own[1] = columns(vec3(r2.w, r3.xy), axes[0], axes[1], axes[2]);
-    own[2] = crossed(own[0], own[1]);
-    vec2 force = pushOn(own, way, noise, strength, r1.z, uintBitsToFloat(r1.w));
-
-    Block stuff = constantsAt(uniformTable, 0u);
-    vec2 range = fixedF2(stuff, 0u, 0x50u);
-    float stir = sampleBase1(imageAt(modelTable, M_CURVE), samplerAt(samplerHeap, 0x0410u), sat((sqrt(size2(wind)) - range.x) * (1.0 / (range.y - range.x)))).y;
 
     vec2 lean = vec2(0.0);
     if (near < 1.0) {
@@ -338,6 +360,7 @@ void blow(Group g, uint key, uint job, bool was) {
         uvec4 t0 = fixed4(trunk, last, 12u);
         vec4 t1 = fixedF4(trunk, last, 28u);
         vec3 t2 = fixedF3(trunk, last, 44u);
+        uint spare;
         vec4 sway = branchNoise(floatBitsToUint(dice.z) + count - 1u, dice.xy, turnsAt(false), t0.z, spare);
         vec2 s = unpackHalf2x16(t0.y);
         float power = unpackHalf2x16(t0.x).y * sat((pace - s.x) * (1.0 / (s.y - s.x)));
@@ -345,18 +368,151 @@ void blow(Group g, uint key, uint job, bool was) {
         lean = pushOn(stem, to, sway, power, t0.w, t1.x);
     }
 
-    float over_;
-    vec4 shape = shapeOf(head.x, over_);
-    put(job, 0u, vec4(r3.zw, r4.x, shape.x));
-    put(job, 1u, vec4(r4.yzw, shape.y));
-    put(job, 2u, vec4(shape.zw, over_, dice.x));
-    put(job, 3u, vec4(moved, near));
-    put(job, 4u, vec4(own[0], force.x));
-    put(job, 5u, vec4(own[1], force.y));
-    put(job, 6u, vec4(own[2], sat(stir * near)));
-    put(job, 7u, vec4(lean, depth == 0u ? still : 1.0, dice.y));
+    return Gust(moved, near, own[0], force.x, own[1], force.y, stir, lean, depth == 0u ? still : 1.0);
 }
 
+void main() {
+    uint64_t side = packUint2x32(uvec2(outLow, outHigh)) + sideOffset;
+    uint half_ = wordAt(side) / TURNS;
+    bool was = gl_WorkGroupID.x >= half_;
+    uint job = (gl_WorkGroupID.x - (was ? half_ : 0u)) * 32u + gl_LocalInvocationIndex;
+    if (job >= wordAt(side + 12u)) return;
+    uint64_t list = packUint2x32(uvec2(outLow, outHigh)) + wordAt(packUint2x32(uvec2(baseLow, baseHigh))) * GROUP + 8u * job;
+    uint place = wordAt(list);
+    uint group = (place >> 7u) & 0xffffu;
+    uint rank = place & 127u;
+    Gust gust = blow(groupOf(group), wordAt(list + 4u), was);
+    vec4 a = vec4(gust.moved, gust.near);
+    vec4 b = vec4(gust.a, gust.pushA);
+    vec4 c = vec4(gust.b, gust.pushB);
+    vec4 d = vec4(gust.stir, gust.lean, gust.still);
+    Stream to = streamOf(group);
+    uint at = to.firstVertex * VERTEX;
+    if (TURNS == 1u && (place & TIGHT) != 0u) {
+        at += rank * GUST / 2u;
+        storeRow(to.at, at, uintBitsToFloat(uvec4(halves(a.xy), halves(a.zw), halves(b.xy), halves(b.zw))));
+        storeRow(to.at, at + 16u, uintBitsToFloat(uvec4(halves(c.xy), halves(c.zw), halves(d.xy), halves(d.zw))));
+        return;
+    }
+    at += (rank * TURNS + (was ? 1u : 0u)) * GUST;
+    storeRow(to.at, at, a);
+    storeRow(to.at, at + 16u, b);
+    storeRow(to.at, at + 32u, c);
+    storeRow(to.at, at + 48u, d);
+}
+#else
+struct Found {
+    Group g;
+    uvec2 mine;
+    uint each;
+    uint faces;
+    uint ownTriangle;
+    uint vertices;
+    uint triangles;
+    bool isVertex;
+    uint vertex;
+    uint id;
+    uint offset;
+    uint key;
+    uint leaf;
+    float weight;
+};
+
+Found find(uint lane) {
+    Bytes mesh = bytesAt(modelTable, M_MESH, 4u);
+    Found f;
+    Group g = groupOf(gl_WorkGroupID.x);
+    f.g = g;
+    uint here = plantsHere(g);
+    uint ownVertex = 0u;
+    f.ownTriangle = 0u;
+    if (g.shift != 0u) {
+        ownVertex = lane / ((g.most & 0x7fu) + 1u);
+        f.ownTriangle = lane / (bitfieldExtract(g.most, 7, 7) + 1u);
+    }
+    Place place = placeOf(g, ownVertex);
+    f.mine = bytes2(mesh, place.meshlet << 4u, 12u, 4u);
+    uvec2 lead = bytes2(mesh, placeOf(g, 0u).meshlet << 4u, 12u, 4u);
+    f.vertices = here * ((lead.x & 0x7fu) + 1u);
+    f.triangles = here * (bitfieldExtract(lead.x, 7, 7) + 1u);
+    if (min(f.vertices, f.triangles) == 0u) f.vertices = f.triangles = 0u;
+    f.vertices = min(f.vertices, LANES);
+    f.triangles = min(f.triangles, LANES);
+    f.each = (f.mine.x & 0x7fu) + 1u;
+    f.faces = bitfieldExtract(f.mine.x, 7, 7) + 1u;
+    f.isVertex = lane < min(f.vertices, here * f.each);
+    f.vertex = 0u;
+    f.id = 0u;
+    f.offset = 0u;
+    f.key = LONE;
+    f.leaf = 0u;
+    f.weight = 0.0;
+    if (f.isVertex) {
+        uint from = (((f.mine.x << 2u) & 0x10000u) | (f.mine.y & 0xffffu)) << 1u;
+        uint word = g.indices + from + ((lane - f.each * ownVertex) << 1u);
+        uint pair = bytes1(mesh, word & 0x7ffffffcu, 0u);
+        f.vertex = (word & 2u) != 0u ? pair >> 16u : pair & 0xffffu;
+        f.id = bytes1(bytesAt(modelTable, M_IDS, 4u), place.plant << 2u, 0u);
+        f.offset = (f.id & 0xffffu) << 6u;
+        uint flags = bytes1(bytesAt(modelTable, M_NOW, 16u), f.offset, 60u);
+        Block draw = recordsAt(modelTable, M_DRAW, 4u);
+        bool held = ((flags >> 16u) & 0xffu) != 0u && fixed1(draw, 0u, 0x24u) != 0u;
+        uint kind = bytes1(bytesAt(sceneTable, S_PROPS, 16u), fixed1(draw, 0u, 0x14u) * 48u, 36u) & 0xffffu;
+        bool still = fixedF1(draw, 0u, 0u) != 0.0 || (bytes1(bytesAt(sceneTable, S_LEAVES, 4u), kind * 0x4cu, 0x48u) & 1u) != 0u;
+        if (!held && !still) {
+            Block streams = constantsAround(streamLow, streamHigh);
+            Bytes data = bytesAround(streamLow, streamHigh);
+            uint colour = streamAt(streams, 0x04u, f.vertex);
+            vec3 c = (fixed1(streams, 0u, 0x04u) & 15u) == 6u ? shares(bytes1(data, colour, 0u)).xyz : uintBitsToFloat(bytes3(data, colour, 0u, 4u));
+            f.leaf = floatBitsToUint(c.y);
+            f.weight = c.z;
+            f.key = ownVertex << 16u | min(uint(max(fma(255.0, c.x, 0.5), 0.0)), 0xffffu);
+        }
+    }
+    return f;
+}
+
+uint chiefOf(uint lane, uint key) {
+    if (lane < 8u) marks[lane] = 0u;
+    if (lane < 64u) pool[lane] = uvec4(0u);
+    keys[lane] = key;
+    barrier();
+    uint cell = (key + (key >> 16u) * 37u) & 255u;
+    if (key != LONE) atomicMax(pool[cell >> 2u][cell & 3u], LANES - lane);
+    barrier();
+    uint chief = lane;
+    if (key != LONE) {
+        uint other = LANES - pool[cell >> 2u][cell & 3u];
+        if (keys[other] == key) chief = other;
+        if (chief == lane) atomicOr(marks[lane >> 5u], 1u << (lane & 31u));
+    }
+    barrier();
+    return chief;
+}
+
+#ifdef BRANCHES
+shared uint firstJob;
+
+void main() {
+    uint lane = gl_LocalInvocationIndex;
+    uint key = find(lane).key;
+    bool chief = chiefOf(lane, key) == lane && key != LONE;
+    uvec4 chiefs = fourMarks(0u);
+    uint jobs = subgroupBroadcastFirst(total(chiefs));
+    if (jobs == 0u) return;
+    if (lane == 0u) {
+        uint64_t side = packUint2x32(uvec2(outLow, outHigh)) + sideOffset;
+        firstJob = addAt(side + 12u, jobs);
+        mostAt(side, (firstJob + jobs + 31u) / 32u * TURNS);
+    }
+    barrier();
+    if (chief) {
+        Stream to = streamOf(gl_WorkGroupID.x);
+        uint rank = rank(chiefs, lane);
+        storeWords(to.at, to.start + 8u * (firstJob + rank), uvec2((jobs > LANES / 2u ? TIGHT : 0u) | gl_WorkGroupID.x << 7u | rank, key));
+    }
+}
+#else
 struct Leaf {
     uint seed;
     float weight;
@@ -365,20 +521,55 @@ struct Leaf {
     vec3 side;
 };
 
-vec3 sway(uint job, vec3 at, Leaf leaf, Flutter flutter, bool was) {
-    vec4 k0 = got(job, 0u);
-    vec4 k1 = got(job, 1u);
-    vec4 k2 = got(job, 2u);
-    vec4 p0 = got(job, 3u);
-    vec4 p1 = got(job, 4u);
-    vec4 p2 = got(job, 5u);
-    vec4 p3 = got(job, 6u);
-    vec4 p4 = got(job, 7u);
-    float near = p0.w;
+struct Branch {
+    vec4 shape;
+    float over;
+    vec3 from;
+    vec3 along;
+};
+
+Branch branchOf(uint key) {
+    Bytes list = bytesAt(modelTable, M_BRANCHES, 16u);
+    uint row = (key & 0xffffu) * 0x50u;
+    vec2 a = bytesF2(list, row, 56u, 8u);
+    vec4 b = bytesF4(list, row, 64u, 16u);
+    Branch branch;
+    branch.shape = shapeOf(bytes1(list, row, 0u), branch.over);
+    branch.from = vec3(a, b.x);
+    branch.along = b.yzw;
+    return branch;
+}
+
+vec4 rowAt(uint64_t from, uint at) { return uintBitsToFloat(uvec4(wordAt(from + at), wordAt(from + at + 4u), wordAt(from + at + 8u), wordAt(from + at + 12u))); }
+vec4 halvesOf(vec2 v) { return vec4(unpackHalf2x16(floatBitsToUint(v.x)), unpackHalf2x16(floatBitsToUint(v.y))); }
+
+Gust gustAt(Stream from, uint rank, bool tight, bool was) {
+    uint64_t at = from.at + from.firstVertex * VERTEX;
+    vec4 a, b, c, d;
+    if (TURNS == 1u && tight) {
+        at += rank * GUST / 2u;
+        vec4 low = rowAt(at, 0u);
+        vec4 high = rowAt(at, 16u);
+        a = halvesOf(low.xy);
+        b = halvesOf(low.zw);
+        c = halvesOf(high.xy);
+        d = halvesOf(high.zw);
+    } else {
+        at += (rank * TURNS + (was ? 1u : 0u)) * GUST;
+        a = rowAt(at, 0u);
+        b = rowAt(at, 16u);
+        c = rowAt(at, 32u);
+        d = rowAt(at, 48u);
+    }
+    return Gust(a.xyz, a.w, b.xyz, b.w, c.xyz, c.w, d.x, d.yz, d.w);
+}
+
+vec3 sway(Gust gust, Branch branch, vec3 at, Leaf leaf, Flutter flutter, bool was) {
     vec2 r;
-    float s = sat(bend3(at - k0.xyz, k1.xyz));
-    vec3 by = beam(vec4(k0.w, k1.w, k2.xy), k2.z, s, p1.w, p2.w, mat3(p1.xyz, p2.xyz, p3.xyz), r);
-    vec3 moved = fma(by, vec3(p4.z), p0.xyz);
+    float s = sat(bend3(at - branch.from, branch.along));
+    vec3 by = beam(branch.shape, branch.over, s, gust.pushA, gust.pushB, mat3(gust.a, gust.b, crossed(gust.a, gust.b)), r);
+    vec3 moved = fma(by, vec3(gust.still), gust.moved);
+    float near = gust.near;
 
     if (near < 1.0) {
         Block trunk = constantsAt(modelTable, M_BRANCHES);
@@ -389,7 +580,7 @@ vec3 sway(uint job, vec3 at, Leaf leaf, Flutter flutter, bool was) {
         vec3 along = fixedF3(trunk, last, 68u);
         float over;
         vec4 shape = shapeOf(fixed1(trunk, last, 0u), over);
-        vec3 far = beam(shape, over, sat(bend3(along, at - from)), p4.x, p4.y, mat3(a, b, crossed(a, b)), r);
+        vec3 far = beam(shape, over, sat(bend3(along, at - from)), gust.lean.x, gust.lean.y, mat3(a, b, crossed(a, b)), r);
         moved = blend3(far, moved, near);
     }
 
@@ -403,10 +594,10 @@ vec3 sway(uint job, vec3 at, Leaf leaf, Flutter flutter, bool was) {
     Sampler wrap = samplerAt(samplerHeap, 0x0430u);
     vec3 n0 = sampleBase2(noise, wrap, fma(flutter.way, vec2(pace.x), flutter.from)).xyz;
     vec3 n1 = sampleBase2(noise, wrap, fma(flutter.way, vec2(pace.y), flutter.from)).xyz;
-    vec3 n = fma(2.0 * (n1 - n0), vec3(p3.w), fma(vec3(2.0), n0, vec3(-1.0)));
+    vec3 n = fma(2.0 * (n1 - n0), vec3(gust.stir), fma(vec3(2.0), n0, vec3(-1.0)));
     vec3 low = vec3(x.x, x.z, z.x);
     vec3 high = vec3(x.y, x.w, z.y);
-    n *= HUNDREDTH * leaf.weight * fma(vec3(p3.w), high - low, low);
+    n *= HUNDREDTH * leaf.weight * fma(vec3(gust.stir), high - low, low);
     return fma(n.zzz, leaf.normal, fma(n.xxx, leaf.tangent, fma(n.yyy, leaf.side, moved)));
 }
 
@@ -444,242 +635,136 @@ bool seen(uvec4 a, uvec4 b, uvec4 c) {
 
 void main() {
     uint lane = gl_LocalInvocationIndex;
-    Bytes mesh = bytesAt(modelTable, M_MESH, 4u);
-    Block meshHead = recordsAt(modelTable, M_MESH, 4u);
-    uvec4 head = fixed4(meshHead, 0u, 0u);
-    Group g;
-    g.shift = drawMode >> 29u;
-    g.first = (gl_WorkGroupID.x + firstGroup) << g.shift;
-    g.meshlets = max(head.x & 0x1ffffu, 1u);
-    g.triangles = ((head.x << 4u) & 0x1ffff0u) | 12u;
-    g.indices = (head.y << 2u) + g.triangles;
-    uint here = plantsHere(g);
-    uint ownVertex = 0u;
-    uint ownTriangle = 0u;
-    if (g.shift != 0u) {
-        ownVertex = lane / ((head.w & 0x7fu) + 1u);
-        ownTriangle = lane / (bitfieldExtract(head.w, 7, 7) + 1u);
-    }
-    uvec2 mine = bytes2(mesh, placeOf(g, ownVertex).meshlet << 4u, 12u, 4u);
-    uvec2 lead = bytes2(mesh, placeOf(g, 0u).meshlet << 4u, 12u, 4u);
-    uint vertices = here * ((lead.x & 0x7fu) + 1u);
-    uint triangles = here * (bitfieldExtract(lead.x, 7, 7) + 1u);
-    if (min(vertices, triangles) == 0u) vertices = triangles = 0u;
-    vertices = min(vertices, LANES);
-    triangles = min(triangles, LANES);
-    uint each = (mine.x & 0x7fu) + 1u;
-    uint faces = bitfieldExtract(mine.x, 7, 7) + 1u;
-    bool isVertex = lane < min(vertices, here * each);
-
-    if (lane < 8u) marks[lane] = 0u;
-    if (lane < 64u) pool[lane] = uvec4(0u);
-
-    uint plant = placeOf(g, ownVertex).plant;
-    uint id = 0u;
-    uint offset = 0u;
-    uint flags = 0u;
-    uint vertex = 0u;
-    uint key = LONE;
-    vec3 at = vec3(0.0);
-    uint frame = 0u;
-    Leaf leaf = Leaf(0u, 0.0, vec3(0.0), vec3(0.0), vec3(0.0));
+    Found f = find(lane);
     Block streams = constantsAround(streamLow, streamHigh);
     Bytes data = bytesAround(streamLow, streamHigh);
-    if (isVertex) {
-        uint from = (((mine.x << 2u) & 0x10000u) | (mine.y & 0xffffu)) << 1u;
-        uint place = g.indices + from + ((lane - each * ownVertex) << 1u);
-        uint pair = bytes1(mesh, place & 0x7ffffffcu, 0u);
-        vertex = (place & 2u) != 0u ? pair >> 16u : pair & 0xffffu;
-
-        uvec2 raw = bytes2(data, streamAt(streams, 0x00u, vertex), 0u, 4u);
+    Bytes mesh = bytesAt(modelTable, M_MESH, 4u);
+    vec3 at = vec3(0.0);
+    uint frame = 0u;
+    if (f.isVertex) {
+        uvec2 raw = bytes2(data, streamAt(streams, 0x00u, f.vertex), 0u, 4u);
         vec3 p = fma(vec3(raw.x >> 8u, ((raw.y << 8u) & 0x00ffff00u) | (raw.x & 0xffu), raw.y >> 16u), fixedF3(streams, 0u, 0x70u), fixedF3(streams, 0u, 0x60u));
         uint axis = fixed1(streams, 0u, 0x6cu);
         at = axis == 0u ? p.zyx : axis == 1u ? p.yzx : p;
-        frame = bytes1(data, streamAt(streams, 0x08u, vertex), 0u);
-
-        id = bytes1(bytesAt(modelTable, M_IDS, 4u), plant << 2u, 0u);
-        offset = (id & 0xffffu) << 6u;
-        flags = bytes1(bytesAt(modelTable, M_NOW, 16u), offset, 60u);
-        Block draw = recordsAt(modelTable, M_DRAW, 4u);
-        bool held = ((flags >> 16u) & 0xffu) != 0u && fixed1(draw, 0u, 0x24u) != 0u;
-        uint kind = bytes1(bytesAt(sceneTable, S_PROPS, 16u), fixed1(draw, 0u, 0x14u) * 48u, 36u) & 0xffffu;
-        bool still = fixedF1(draw, 0u, 0u) != 0.0 || (bytes1(bytesAt(sceneTable, S_LEAVES, 4u), kind * 0x4cu, 0x48u) & 1u) != 0u;
-        if (!held && !still) {
-            uint colour = streamAt(streams, 0x04u, vertex);
-            vec3 c = (fixed1(streams, 0u, 0x04u) & 15u) == 6u ? shares(bytes1(data, colour, 0u)).xyz : uintBitsToFloat(bytes3(data, colour, 0u, 4u));
-            leaf.seed = floatBitsToUint(c.y);
-            leaf.weight = c.z;
-            key = ownVertex << 16u | min(uint(max(fma(255.0, c.x, 0.5), 0.0)), 0xffffu);
-        }
+        frame = bytes1(data, streamAt(streams, 0x08u, f.vertex), 0u);
     }
-    keys[lane] = key;
-    barrier();
-    uint cell = (key + (key >> 16u) * 37u) & 255u;
-    if (key != LONE) atomicMax(pool[cell >> 2u][cell & 3u], LANES - lane);
-    barrier();
-    uint chief = lane;
-    if (key != LONE) {
-        uint other = LANES - pool[cell >> 2u][cell & 3u];
-        if (keys[other] == key) chief = other;
-        if (chief == lane) atomicOr(marks[lane >> 5u], 1u << (lane & 31u));
-    }
-    barrier();
+    Leaf leaf = Leaf(f.leaf, f.weight, vec3(0.0), vec3(0.0), vec3(0.0));
+    uint chief = chiefOf(lane, f.key);
+    uvec4 chiefs = fourMarks(0u);
+    Stream stream = streamOf(gl_WorkGroupID.x);
+    uint slot = (stream.firstVertex + lane) * VERTEX;
+    Block view = constantsAt(modelTable, M_VIEW);
+    Bytes plants = bytesAt(modelTable, M_NOW, 16u);
 
+    vec3 at_[2] = vec3[2](at, at);
 #ifdef SKINNED
-    vec4 weights = vec4(0.0);
-    uvec4 bones = uvec4(0u);
-    if (isVertex) {
-        weights = shares(bytes1(data, streamAt(streams, 0x18u, vertex), 0u));
-        uint from = streamAt(streams, 0x20u, vertex);
+    if (f.isVertex) {
+        vec4 weights = shares(bytes1(data, streamAt(streams, 0x18u, f.vertex), 0u));
+        uint from = streamAt(streams, 0x20u, f.vertex);
+        uvec4 bones;
         if ((fixed1(streams, 0u, 0x20u) & 15u) == 5u) {
             uint b = bytes1(data, from, 0u);
             bones = uvec4(b, b >> 8u, b >> 16u, b >> 24u) & 255u;
         } else {
             bones = bytes4(data, from, 0u, 4u);
         }
-    }
+        Rows pose = poseOf(poseBase(M_BASES, f.id & 0xffffu, 0x30u), bones, weights);
+        at_[0] = posedAt(pose, at);
+        frameOf(frame, leaf.normal, leaf.tangent);
+        leaf.normal = posed(pose, leaf.normal);
+        leaf.tangent = posed(pose, leaf.tangent);
+#ifndef SHADOW
+        leaf.normal *= inversesqrt(size2(leaf.normal));
+        leaf.tangent *= inversesqrt(size2(leaf.tangent));
+        at_[1] = posedAt(poseOf(poseBase(M_BASES_WAS, f.id & 0xffffu, 0x34u), bones, weights), at);
 #endif
-    Block view = constantsAt(modelTable, M_VIEW);
-    uint64_t stream = packUint2x32(uvec2(outLow, outHigh));
-    uint64_t record = packUint2x32(uvec2(baseLow, baseHigh));
-    uint start = wordAt(record) * GROUP;
-    uint firstVertex = (start + wordAt(record - RECORD_GROUPS) * (12u * LANES) + (VERTEX - 1u)) / VERTEX + gl_WorkGroupID.x * LANES;
-    uint slot = (firstVertex + lane) * VERTEX;
-    Flutter flutter = Flutter(vec2(0.0), vec2(0.0));
+    }
+#else
+    if (f.isVertex) frameOf(frame, leaf.normal, leaf.tangent);
+#endif
+    float hand = (frame & 0x40000000u) != 0u ? -1.0 : 1.0;
+    leaf.side = crossed(leaf.tangent, leaf.normal) * hand;
+
+    if (f.key != LONE) {
+        uint rank = rank(chiefs, chief);
+        bool tight = total(chiefs) > LANES / 2u;
+        vec3 dice = seedOf(seedFor(recordsAt(modelTable, M_DRAW, 4u), plants, f.offset));
+        Flutter flutter = flutterOf(dice.xy, leaf.seed);
+        Branch branch = branchOf(f.key);
+        vec3 now = sway(gustAt(stream, rank, tight, false), branch, at_[0], leaf, flutter, false);
+#ifndef SHADOW
+        at_[1] += sway(gustAt(stream, rank, tight, true), branch, at_[1], leaf, flutter, true);
+#endif
+        at_[0] += now;
+    }
+
+    vec3 world = vec3(0.0);
     vec4 clip = vec4(0.0, 0.0, 0.0, 1.0);
-    bool kept = isVertex;
-#ifdef SHADOW
-    const bool was = false;
-    {
-#else
-    [[dont_unroll]] for (uint turn = 0u; turn < TURNS; ++turn) {
-        bool was = turn != 0u;
-#endif
-        bool now = !was;
-        vec3 world = vec3(0.0);
-        vec3 normal = vec3(0.0);
-        vec3 tangent = vec3(0.0);
-        vec3 here_ = at;
-#ifdef SKINNED
-        if (kept) {
-            uint base = poseBase(M_BASES, id & 0xffffu, 0x30u);
 #ifndef SHADOW
-            if (was) base = poseBase(M_BASES_WAS, id & 0xffffu, 0x34u);
+    vec3 normal = vec3(0.0);
+    vec3 tangent = vec3(0.0);
+    vec3 clipWas = vec3(0.0);
 #endif
-            Rows pose = poseOf(base, bones, weights);
-            here_ = posedAt(pose, at);
-            if (now) {
-                frameOf(frame, leaf.normal, leaf.tangent);
-                leaf.normal = posed(pose, leaf.normal);
-                leaf.tangent = posed(pose, leaf.tangent);
-#ifndef SHADOW
-                leaf.normal *= inversesqrt(size2(leaf.normal));
-                leaf.tangent *= inversesqrt(size2(leaf.tangent));
-#endif
-            }
-        }
-#else
-        if (kept && now) frameOf(frame, leaf.normal, leaf.tangent);
-#endif
-        if (kept && now) leaf.side = crossed(leaf.tangent, leaf.normal) * ((frame & 0x40000000u) != 0u ? -1.0 : 1.0);
-
-        uvec4 chiefs = fourMarks(0u);
-        uint jobs = subgroupBroadcastFirst(total(chiefs));
-        uint job = kept && key != LONE ? rank(chiefs, chief) : LONE;
-        vec3 moved = vec3(0.0);
-        [[dont_unroll]] for (uint first = 0u; first < jobs; first += ROOM) {
-            if (lane < min(ROOM, jobs - first)) blow(g, keys[nth(chiefs, first + lane)], lane, was);
-            barrier();
-            uint held = job - first;
-            if (held < ROOM) {
-                if (now) flutter = flutterOf(vec2(got(held, 2u).w, got(held, 7u).w), leaf.seed);
-                moved = sway(held, here_, leaf, flutter, was);
-            }
-            barrier();
-        }
-
-        if (kept) {
-            Bytes plants = bytesAt(modelTable, M_NOW, 16u);
-#ifndef SHADOW
-            if (was) plants = bytesAt(modelTable, M_WAS, 16u);
-#endif
-            Rows rows = rowsAt(plants, offset);
-            world = turned(rows, here_ + moved) + originOf(rows);
-#ifndef SHADOW
-            if (now) {
-                normal = turned(rows, leaf.normal);
-                tangent = turned(rows, leaf.tangent);
-            }
-#endif
+    if (f.isVertex) {
+        Rows rows = rowsAt(plants, f.offset);
+        world = turned(rows, at_[0]) + originOf(rows);
+        uint hidden = bytes1(bytesAt(modelTable, M_HIDDEN, 4u), ((f.id & 0xffffu) >> 5u) << 2u, 0u);
+        if (((hidden >> (f.id & 31u)) & 1u) == 0u) {
+            clip = columnsAt(world, fixedRow(view, 0u, 0x160u), fixedRow(view, 0u, 0x170u), fixedRow(view, 0u, 0x180u), fixedRow(view, 0u, 0x190u));
         }
 #ifndef SHADOW
-        if (was) {
-            if (kept) {
-                vec4 clipWas = columnsAt(world, fixedRow(view, 0u, 0x1a0u), fixedRow(view, 0u, 0x1b0u), fixedRow(view, 0u, 0x1c0u), fixedRow(view, 0u, 0x1d0u));
-                emitPair(5u, 2u, fixedF2(constantsAt(modelTable, M_CAMERA), 0u, 0x44u) * (0.5 * vec2(clipWas.x, -clipWas.y)));
-                emit(6u, vec4(clipWas.w, 0.0, 0.0, 0.0));
-            }
-            break;
-        }
-#endif
-
-        if (isVertex) {
-            uint hidden = bytes1(bytesAt(modelTable, M_HIDDEN, 4u), ((id & 0xffffu) >> 5u) << 2u, 0u);
-            if (((hidden >> (id & 31u)) & 1u) == 0u) {
-                clip = columnsAt(world, fixedRow(view, 0u, 0x160u), fixedRow(view, 0u, 0x170u), fixedRow(view, 0u, 0x180u), fixedRow(view, 0u, 0x190u));
-            }
-        }
-        uvec3 ends = uvec3(0u);
-        if (lane < triangles) {
-            uint from = ((mine.x << 1u) & 0x10000u) | (mine.y >> 16u);
-            uint packed = bytes1(mesh, g.triangles + ((lane - faces * ownTriangle + from) << 2u), 0u);
-            ends = uvec3(packed & 0x7fu, bitfieldExtract(packed, 7, 7), bitfieldExtract(packed, 14, 7)) + ownTriangle * each;
-            ends = min(ends, uvec3(vertices - 1u));
-        }
-
-        pool[lane] = isVertex ? cornerOf(clip) : uvec4(OUTSIDE, 0u, 0u, 0u);
-        if (lane < 4u) marks[lane] = 0u;
-        barrier();
-        bool live = lane < triangles && seen(pool[ends.x], pool[ends.y], pool[ends.z]);
-        if (live) {
-            atomicOr(marks[4u + (ends.x >> 5u)], 1u << (ends.x & 31u));
-            atomicOr(marks[4u + (ends.y >> 5u)], 1u << (ends.y & 31u));
-            atomicOr(marks[4u + (ends.z >> 5u)], 1u << (ends.z & 31u));
-        }
-        barrier();
-        storeTriangle(stream, start + (gl_WorkGroupID.x * LANES + lane) * 12u, firstVertex + (live ? ends : uvec3(0u)));
-        uvec4 used = fourMarks(4u);
-        if (subgroupBroadcastFirst(total(used)) == 0u) return;
-        kept = among(used, lane);
-        if (kept) {
-            storeRow(stream, slot, clip);
-            if (TURNS > 1u && key != LONE) atomicOr(marks[chief >> 5u], 1u << (chief & 31u));
-        }
-        if (kept) {
-            uint fades = streamAt(streams, 0x0cu, vertex);
-            vec2 uv = (fixed1(streams, 0u, 0x0cu) & 15u) == 2u
-                ? uintBitsToFloat(bytes2(data, fades, 0u, 4u))
-                : fixedF1(streams, 0u, 0x7cu) * unpackSnorm2x16(bytes1(data, fades, 0u));
-            float fade = fromBits(0x3b808081u) * float((id >> 16u) & 0xffu);
-#ifdef SHADOW
-            emit(0u, vec4(uv, fade, 0.0));
-#else
-            vec3 side = crossed(tangent, normal) * ((frame & 0x40000000u) != 0u ? -1.0 : 1.0);
-            uint dye = bytes1(bytesAt(modelTable, M_NOW, 16u), offset, 52u);
-            float thin = int(dye) < 0 ? fromBits(0x3c010204u) * float((dye >> 24u) & 0x7fu) : 1.0;
-            thin *= fromBits(0x3b808081u) * float(bytes1(data, streamAt(streams, 0x30u, vertex), 0u) >> 24u);
-            vec3 colour = fromBits(0x3b808081u) * vec3(dye & 0xffu, (dye >> 8u) & 0xffu, (dye >> 16u) & 0xffu);
-            vec3 seenAt = columnsAt(world, fixedRow(view, 0u, 0u), fixedRow(view, 0u, 0x10u), fixedRow(view, 0u, 0x20u), fixedRow(view, 0u, 0x30u)).xyz;
-            emit(0u, vec4(uv, normal.xy));
-            emit(1u, vec4(normal.z, fade, seenAt.xy));
-            emit(2u, vec4(seenAt.z, tangent));
-            emit(3u, vec4(side, world.x));
-            emit(4u, vec4(world.yz, colour.xy));
-            emitPair(5u, 0u, vec2(colour.z, thin));
-#endif
-        }
-#ifndef SHADOW
-        barrier();
+        normal = turned(rows, leaf.normal);
+        tangent = turned(rows, leaf.tangent);
+        Rows then = rowsAt(bytesAt(modelTable, M_WAS, 16u), f.offset);
+        clipWas = columnsAt(turned(then, at_[1]) + originOf(then), fixedRow(view, 0u, 0x1a0u), fixedRow(view, 0u, 0x1b0u), fixedRow(view, 0u, 0x1c0u), fixedRow(view, 0u, 0x1d0u)).xyw;
 #endif
     }
+
+    uvec3 ends = uvec3(0u);
+    if (lane < f.triangles) {
+        uint from = ((f.mine.x << 1u) & 0x10000u) | (f.mine.y >> 16u);
+        uint packed = bytes1(mesh, f.g.triangles + ((lane - f.faces * f.ownTriangle + from) << 2u), 0u);
+        ends = uvec3(packed & 0x7fu, bitfieldExtract(packed, 7, 7), bitfieldExtract(packed, 14, 7)) + f.ownTriangle * f.each;
+        ends = min(ends, uvec3(f.vertices - 1u));
+    }
+
+    pool[lane] = f.isVertex ? cornerOf(clip) : uvec4(OUTSIDE, 0u, 0u, 0u);
+    groupMemoryBarrier();
+    barrier();
+    bool live = lane < f.triangles && seen(pool[ends.x], pool[ends.y], pool[ends.z]);
+    if (live) {
+        atomicOr(marks[4u + (ends.x >> 5u)], 1u << (ends.x & 31u));
+        atomicOr(marks[4u + (ends.y >> 5u)], 1u << (ends.y & 31u));
+        atomicOr(marks[4u + (ends.z >> 5u)], 1u << (ends.z & 31u));
+    }
+    barrier();
+    storeTriangle(stream.at, stream.start + (gl_WorkGroupID.x * LANES + lane) * 12u, stream.firstVertex + (live ? ends : uvec3(0u)));
+    if (!among(fourMarks(4u), lane)) return;
+
+    uint fades = streamAt(streams, 0x0cu, f.vertex);
+    vec2 uv = (fixed1(streams, 0u, 0x0cu) & 15u) == 2u
+        ? uintBitsToFloat(bytes2(data, fades, 0u, 4u))
+        : fixedF1(streams, 0u, 0x7cu) * unpackSnorm2x16(bytes1(data, fades, 0u));
+    float fade = fromBits(0x3b808081u) * float((f.id >> 16u) & 0xffu);
+    storeRow(stream.at, slot, clip);
+#ifdef SHADOW
+    emit(0u, vec4(uv, fade, 0.0));
+#else
+    vec3 side = crossed(tangent, normal) * hand;
+    uint dye = bytes1(plants, f.offset, 52u);
+    float thin = int(dye) < 0 ? fromBits(0x3c010204u) * float((dye >> 24u) & 0x7fu) : 1.0;
+    thin *= fromBits(0x3b808081u) * float(bytes1(data, streamAt(streams, 0x30u, f.vertex), 0u) >> 24u);
+    vec3 colour = fromBits(0x3b808081u) * vec3(dye & 0xffu, (dye >> 8u) & 0xffu, (dye >> 16u) & 0xffu);
+    vec3 seenAt = columnsAt(world, fixedRow(view, 0u, 0u), fixedRow(view, 0u, 0x10u), fixedRow(view, 0u, 0x20u), fixedRow(view, 0u, 0x30u)).xyz;
+    vec2 past = fixedF2(constantsAt(modelTable, M_CAMERA), 0u, 0x44u) * (0.5 * vec2(clipWas.x, -clipWas.y));
+    emit(0u, vec4(uv, normal.xy));
+    emit(1u, vec4(normal.z, fade, seenAt.xy));
+    emit(2u, vec4(seenAt.z, tangent));
+    emit(3u, vec4(side, world.x));
+    emit(4u, vec4(world.yz, colour.xy));
+    emit(5u, vec4(colour.z, thin, past));
+    emit(6u, vec4(clipWas.z, 0.0, 0.0, 0.0));
+#endif
 }
+#endif
+#endif

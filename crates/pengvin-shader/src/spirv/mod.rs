@@ -83,7 +83,7 @@ mod buffer_modes;
 pub use buffer_modes::census as buffer_modes_census;
 pub(crate) mod mesh_stream;
 pub(crate) use mesh_stream::writes_memory;
-pub use mesh_stream::{MeshStream, STREAM_ADDRESS, STREAM_BASE, STREAM_FIRST_GROUP, STREAM_INDEXED, STREAM_RECORD};
+pub use mesh_stream::{MeshStream, STREAM_ADDRESS, STREAM_BASE, STREAM_FIRST_GROUP, STREAM_INDEXED, STREAM_RECORD, STREAM_STEP};
 mod task;
 #[cfg(test)]
 mod tests;
@@ -1787,7 +1787,11 @@ fn emit(
             {
                 return Err(SpirvError::Lowering(why.0));
             }
-            Err(_) => {}
+            Err(_) => {
+                if crate::lane::title_closes() {
+                    return Err(SpirvError::Lowering("the title is closing".into()));
+                }
+            }
         }
     }
     if options.order.is_some() {

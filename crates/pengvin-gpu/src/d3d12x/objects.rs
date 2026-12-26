@@ -1041,6 +1041,7 @@ pub(crate) struct Bound {
     roots: Arc<[Root]>,
     _objects: Box<[Arc<StageObject>]>,
     stream: Option<(pengvin_shader::spirv::MeshStream, Arc<StageObject>)>,
+    steps: Option<[Arc<StageObject>; 2]>,
     leaves: Option<Box<Leaves>>,
 }
 
@@ -1101,12 +1102,17 @@ impl Bound {
             roots: Arc::default(),
             _objects: objects.into(),
             stream: None,
+            steps: None,
             leaves: None,
         })
     }
 
     pub(crate) fn with_stream(self, stream: Option<(pengvin_shader::spirv::MeshStream, Arc<StageObject>)>) -> Self {
         Self { stream, ..self }
+    }
+
+    pub(super) fn with_steps(self, steps: Option<[Arc<StageObject>; 2]>) -> Self {
+        Self { steps, ..self }
     }
 
     pub(super) fn with_leaves(self, leaves: Option<Leaves>) -> Self {
@@ -1124,6 +1130,10 @@ impl Bound {
 
     pub(crate) fn mesh_stream(&self) -> Option<(pengvin_shader::spirv::MeshStream, Arc<StageObject>)> {
         self.stream.clone()
+    }
+
+    pub(crate) fn steps(&self) -> Option<[VkShaderEXT; 2]> {
+        self.steps.as_ref().map(|steps| [steps[0].shader(), steps[1].shader()])
     }
 
     pub(super) fn with_roots(self, mut roots: Vec<Root>) -> Self {
@@ -1396,6 +1406,7 @@ mod tests {
                 roots: Arc::default(),
                 _objects: Box::new([]),
                 stream: None,
+                steps: None,
                 leaves: None,
             }
         };

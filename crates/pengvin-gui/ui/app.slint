@@ -1,7 +1,7 @@
 // `pengvin gui`. Rust fills the App global from the settings, the plan of a run and what is installed.
 import { GraphicsImpact, GraphicsHelp, ImpactButton, ImpactLabel } from "kit.slint";
 export { GraphicsImpact, GraphicsHelp }
-import { Ink, Motion, Modal, Theme, Tone, Locale, Pressable, Glyph, Action, Button, ActionKind, Card, Toggle, Select, ChoiceList, MenuCard, Slider, Pill, PillVariant, Icon, TextLink, MonoText, TextField, PrimaryButton, Segmented, Row, Tab, IconButton, PageTitle, SectionTitle, BodyText, Caption } from "kit.slint";
+import { Ink, Motion, Modal, Theme, Tone, Locale, Pressable, Glyph, Action, Button, ActionKind, Card, Toggle, Select, ChoiceList, MenuCard, Slider, Pill, PillVariant, Icon, TextLink, MonoText, TextField, TextArea, PrimaryButton, Segmented, Row, Tab, IconButton, PageTitle, SectionTitle, BodyText, Caption } from "kit.slint";
 import { Optimizer, SetupChoice, GraphicsChange, TrialResult, OptimizerModal } from "optimizer.slint";
 export { Optimizer, SetupChoice, GraphicsChange, TrialResult }
 import { ModsPage, DropFolderModal, RemoveModsModal, Mods, ModEntry, RemovalChoice, ModSetting, ModSettingKind, StylePack, KeroseneSettings, BlockKind, ReadmeBlock, ModPicture, BrowserMod, BrowserDep, BrowserStatus, BrowserSource } from "mods.slint";
@@ -463,6 +463,8 @@ export global App {
     // The open profile's settings to a file, or a file's into the open profile: each opens the picker.
     callback export-settings();
     callback import-settings();
+    callback export-share();
+    callback import-share();
     callback import-saves();
     // What an export holds or an import changes, picked by group or one setting at a time.
     in property <bool> transfer-open;
@@ -471,6 +473,7 @@ export global App {
     in property <string> transfer-title;
     in property <string> transfer-source;
     in property <string> transfer-note;
+    in property <string> transfer-apply-label;
     in property <[TransferItem]> transfer-items;
     in property <int> transfer-picked;
     callback transfer-toggle(TransferItem, bool);
@@ -478,6 +481,31 @@ export global App {
     callback transfer-all(bool);
     callback transfer-apply();
     callback transfer-cancel();
+    // Share settings as a short chat-friendly text block (Fluxer/Markdown + PV1:... code).
+    in property <bool> share-export-open;
+    changed share-export-open => { GraphicsHelp.dismiss(); }
+    in property <string> share-export-source;
+    in property <string> share-export-preview;
+    in property <int> share-export-picked;
+    in property <bool> share-export-summary;
+    in property <bool> share-export-hardware-on;
+    in-out property <string> share-export-hardware;
+    in property <string> share-export-error;
+    callback share-export-toggle-summary(bool);
+    callback share-export-toggle-hardware(bool);
+    callback share-export-set-hardware(string);
+    callback share-export-edit-settings();
+    callback share-export-close();
+    // Paste a shared chat message or PV1:... code to import into the current or a new profile.
+    in property <bool> share-import-open;
+    changed share-import-open => { GraphicsHelp.dismiss(); }
+    in-out property <string> share-import-text;
+    in-out property <bool> share-import-new-profile;
+    in-out property <string> share-import-profile-name;
+    in-out property <bool> share-import-separate-saves;
+    in-out property <string> share-import-error;
+    callback share-import-review(string, bool, string, bool);
+    callback share-import-close();
     callback choose-path(string);
     callback select-group(string);
     callback toggle-diagnostics(bool);
@@ -2306,6 +2334,13 @@ component SettingsPage inherits Rectangle {
         if App.settings-section == 2: VerticalLayout { alignment: start; padding-right: root.spare / 2;
             SettingsCard {
                 TransferRow { title: Locale.t("Settings file"); help: Locale.t("Pick whole pages or single settings. Folders, drivers and the chosen monitor stay on this PC."); }
+                Row { title: Locale.t("Share as text"); help: Locale.t("Copy a short code for chat, or paste one to import.");
+                    HorizontalLayout {
+                        alignment: end; spacing: Ink.space-2;
+                        Action { label: Locale.t("Import"); accessible-label: Locale.t("Import config text"); enabled: App.free && App.config-error == ""; activate => { App.import-share(); } }
+                        Action { label: Locale.t("Export"); accessible-label: Locale.t("Export config text"); enabled: App.config-error == ""; activate => { App.export-share(); } }
+                    }
+                }
                 Row { title: Locale.t("Saves"); help: Locale.t("Continue your progress from another build."); divider: false;
                     HorizontalLayout { alignment: end;
                         Action { label: Locale.t("Import"); accessible-label: Locale.t("Import saves"); enabled: App.free && App.config-error == ""; activate => { App.import-saves(); } }
@@ -4673,6 +4708,8 @@ component PickRow inherits Pressable {
 
 component PickModal inherits Modal {
     dim: 0.67;
+    property <int> cancel: Nav.cancel;
+    changed cancel => { App.transfer-cancel(); }
     TouchArea { clicked => { App.transfer-cancel(); } }
     Rectangle {
         width: min(parent.width - 96px, 640px);
@@ -4714,12 +4751,199 @@ component PickModal inherits Modal {
                 Action { label: Locale.t("Cancel"); activate => { App.transfer-cancel(); } }
                 Action {
                     kind: ActionKind.primary;
-                    label: App.transfer-import
-                        ? (App.transfer-picked == 1 ? Locale.t("Import 1 setting") : Locale.fill(Locale.t("Import {count} settings"), "count", App.transfer-picked))
-                        : (App.transfer-picked == 1 ? Locale.t("Export 1 setting…") : Locale.fill(Locale.t("Export {count} settings…"), "count", App.transfer-picked));
+                    label: App.transfer-apply-label != ""
+                        ? Locale.t(App.transfer-apply-label)
+                        : App.transfer-import
+                            ? (App.transfer-picked == 1 ? Locale.t("Import 1 setting") : Locale.fill(Locale.t("Import {count} settings"), "count", App.transfer-picked))
+                            : (App.transfer-picked == 1 ? Locale.t("Export 1 setting…") : Locale.fill(Locale.t("Export {count} settings…"), "count", App.transfer-picked));
                     // An export only reads the profile, so it runs during a run too.
                     enabled: App.transfer-picked > 0 && (!App.transfer-import || App.free);
                     activate => { App.transfer-apply(); }
+                }
+            }
+        }
+    }
+}
+
+component ShareExportModal inherits Modal {
+    dim: 0.67;
+    property <int> cancel: Nav.cancel;
+    changed cancel => { App.share-export-close(); }
+    property <bool> copied;
+    property <string> shown: App.share-export-preview;
+    changed shown => { root.copied = false; }
+    TouchArea { clicked => { App.share-export-close(); } }
+    Rectangle {
+        width: min(parent.width - 96px, 640px);
+        height: min(parent.height - 96px, max(488px, body.preferred-height));
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        background: @linear-gradient(180deg, Ink.raised 0%, Ink.page 100%);
+        border-radius: Ink.card-radius + 2px;
+        drop-shadow-blur: 32px;
+        drop-shadow-offset-y: 12px;
+        drop-shadow-color: #000000c0;
+        TouchArea {}
+        clip := TextInput { visible: false; width: 0px; height: 0px; text: App.share-export-preview; read-only: true; single-line: false; }
+        body := VerticalLayout {
+            padding: Ink.space-5; spacing: Ink.space-4;
+            VerticalLayout {
+                spacing: Ink.space-1;
+                Text { text: Locale.t("Share settings as text"); color: Ink.text; font-size: Ink.section-size; font-weight: Ink.semibold; }
+                Caption { text: App.share-export-source; }
+            }
+            Rectangle {
+                background: Ink.raised; border-radius: Ink.control-radius; border-width: 1px; border-color: Ink.line-soft;
+                VerticalLayout {
+                    padding-left: Ink.space-4; padding-right: Ink.space-4; padding-top: Ink.space-3; padding-bottom: Ink.space-3; spacing: Ink.space-3;
+                    HorizontalLayout {
+                        spacing: Ink.space-3;
+                        VerticalLayout {
+                            alignment: center; horizontal-stretch: 1;
+                            Text { text: Locale.t("Include summary"); color: Ink.text; font-size: Ink.label-size; font-weight: Ink.medium; }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            Toggle { checked: App.share-export-summary; label: Locale.t("Include summary"); toggled(on) => { App.share-export-toggle-summary(on); } }
+                        }
+                    }
+                    Rectangle { height: 1px; background: Ink.line-soft; }
+                    HorizontalLayout {
+                        spacing: Ink.space-3;
+                        VerticalLayout {
+                            alignment: center; horizontal-stretch: 1;
+                            Text { text: Locale.t("Include hardware"); color: Ink.text; font-size: Ink.label-size; font-weight: Ink.medium; }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            Toggle { checked: App.share-export-hardware-on; label: Locale.t("Include hardware"); toggled(on) => { App.share-export-toggle-hardware(on); } }
+                        }
+                    }
+                    if App.share-export-hardware-on: TextField {
+                        label: Locale.t("Hardware");
+                        placeholder: Locale.t("GPU, CPU, RAM");
+                        text <=> App.share-export-hardware;
+                        edited(text) => { App.share-export-set-hardware(text); }
+                    }
+                }
+            }
+            Rectangle {
+                vertical-stretch: 1; min-height: 152px;
+                background: Ink.well; border-radius: Ink.control-radius; border-width: 1px; border-color: Ink.line-soft;
+                ScrollView {
+                    width: parent.width; height: parent.height;
+                    content-width: self.visible-width;
+                    VerticalLayout {
+                        padding: Ink.space-4; alignment: start;
+                        Text {
+                            text: App.share-export-preview;
+                            color: Ink.text;
+                            font-family: Ink.mono-family;
+                            font-size: Ink.mono-size;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+            }
+            if App.share-export-error != "": Caption { text: App.share-export-error; color: Ink.warn-text; }
+            HorizontalLayout {
+                spacing: Ink.space-2;
+                Action {
+                    label: App.share-export-picked == 1
+                        ? Locale.t("Edit settings (1)")
+                        : Locale.fill(Locale.t("Edit settings ({count})"), "count", App.share-export-picked);
+                    icon: "sliders";
+                    kind: ActionKind.quiet;
+                    activate => { App.share-export-edit-settings(); }
+                }
+                Rectangle { horizontal-stretch: 1; }
+                Action { label: Locale.t("Close"); activate => { App.share-export-close(); } }
+                Action {
+                    kind: ActionKind.primary;
+                    label: root.copied ? Locale.t("Copied") : Locale.t("Copy");
+                    icon: root.copied ? "check" : "copy";
+                    enabled: App.share-export-preview != "";
+                    activate => { clip.select-all(); clip.copy(); clip.clear-selection(); root.copied = true; }
+                }
+            }
+        }
+    }
+}
+
+component ShareImportModal inherits Modal {
+    dim: 0.67;
+    property <int> cancel: Nav.cancel;
+    changed cancel => { App.share-import-close(); }
+    TouchArea { clicked => { App.share-import-close(); } }
+    Rectangle {
+        width: min(parent.width - 96px, 600px);
+        height: min(parent.height - 96px, body.preferred-height);
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        background: @linear-gradient(180deg, Ink.raised 0%, Ink.page 100%);
+        border-radius: Ink.card-radius + 2px;
+        drop-shadow-blur: 32px;
+        drop-shadow-offset-y: 12px;
+        drop-shadow-color: #000000c0;
+        TouchArea {}
+        body := VerticalLayout {
+            padding: Ink.space-5; spacing: Ink.space-4;
+            HorizontalLayout {
+                spacing: Ink.space-3;
+                VerticalLayout {
+                    spacing: Ink.space-1; horizontal-stretch: 1;
+                    Text { text: Locale.t("Import settings from text"); color: Ink.text; font-size: Ink.section-size; font-weight: Ink.semibold; }
+                    Caption { text: Locale.t("Paste a chat post or a PV1:... code."); }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    Action { label: Locale.t("Paste"); kind: ActionKind.quiet; target-height: 36px; activate => { input.paste-replace(); } }
+                }
+            }
+            input := TextArea {
+                label: Locale.t("Config text");
+                placeholder: Locale.t("Paste a Fluxer config post or PV1:... code");
+                min-height: 128px;
+                text <=> App.share-import-text;
+                error: App.share-import-error != "";
+                edited(_) => { App.share-import-error = ""; }
+            }
+            Segmented {
+                label: Locale.t("Import destination");
+                model: [Locale.t("Current profile"), Locale.t("New profile")];
+                current: App.share-import-new-profile ? 1 : 0;
+                picked(index) => { App.share-import-new-profile = index == 1; App.share-import-error = ""; }
+            }
+            if App.share-import-new-profile: VerticalLayout {
+                spacing: Ink.space-3;
+                TextField {
+                    label: Locale.t("New profile name");
+                    placeholder: Locale.t("e.g. community-4k");
+                    text <=> App.share-import-profile-name;
+                    edited(_) => { App.share-import-error = ""; }
+                }
+                HorizontalLayout {
+                    spacing: Ink.space-3;
+                    VerticalLayout {
+                        alignment: center; spacing: 2px; horizontal-stretch: 1;
+                        Text { text: Locale.t("Separate saves"); color: Ink.text; font-size: Ink.label-size; font-weight: Ink.medium; }
+                        Caption { text: Locale.t("Off keeps your current saves."); }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        Toggle { checked: App.share-import-separate-saves; label: Locale.t("Separate saves"); toggled(on) => { App.share-import-separate-saves = on; } }
+                    }
+                }
+            }
+            if App.share-import-error != "": Caption { text: App.share-import-error; color: Ink.warn-text; }
+            HorizontalLayout {
+                spacing: Ink.space-2; alignment: end;
+                Action { label: Locale.t("Cancel"); activate => { App.share-import-close(); } }
+                Action {
+                    kind: ActionKind.primary;
+                    label: Locale.t("Review");
+                    enabled: App.free && App.share-import-text != "" && (!App.share-import-new-profile || App.share-import-profile-name != "");
+                    activate => { App.share-import-review(App.share-import-text, App.share-import-new-profile, App.share-import-profile-name, App.share-import-separate-saves); }
                 }
             }
         }
@@ -4949,6 +5173,7 @@ export component AppWindow inherits FramedWindow {
         || App.driver-switch-open || App.checks-open || App.lanes-open
         || (App.update-open && App.has-install && (App.update-offer != "" || App.restart-offered))
         || App.welcome-open || App.setup-open || Optimizer.opened || App.transfer-open
+        || App.share-export-open || App.share-import-open
         || App.fluxer-open || App.cleanup-open || Mods.drop-open || Mods.remove-open
         || Reports.review-open || Reports.sheet-open;
     // A theme change fades the colours and art over from the theme before, in about half a second.
@@ -5140,6 +5365,12 @@ export component AppWindow inherits FramedWindow {
         force-stop => { App.force-stop(); }
     }
     if App.transfer-open: PickModal {
+        width: parent.width; height: parent.height;
+    }
+    if App.share-export-open: ShareExportModal {
+        width: parent.width; height: parent.height;
+    }
+    if App.share-import-open: ShareImportModal {
         width: parent.width; height: parent.height;
     }
     if App.fluxer-open: FluxerModal {

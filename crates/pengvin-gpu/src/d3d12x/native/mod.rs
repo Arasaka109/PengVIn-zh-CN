@@ -263,6 +263,17 @@ pub(super) fn select(code: &[u8], opts: &ShaderOptions) -> Option<Module> {
     select_in(SHADERS, code, opts)
 }
 
+pub(super) fn steps(module: &Module, code: &[u8], opts: &ShaderOptions) -> Option<[Module; 2]> {
+    let architecture = Architecture::of(&opts.target)?;
+    let step = |name: &str| {
+        SHADERS
+            .iter()
+            .filter(|shader| shader.name.strip_prefix(module.shader.name) == Some(name))
+            .find_map(|shader| select_shader(shader, architecture, code, opts))
+    };
+    Some([step("_branches")?, step("_wind")?])
+}
+
 pub(super) fn measuring(code: &[u8], opts: &ShaderOptions) -> Option<Module> {
     let architecture = Architecture::of(&opts.target)?;
     SHADERS

@@ -1619,8 +1619,10 @@ impl VkBackend {
     }
 
     pub(crate) fn mesh_scratch(&self) -> Option<&crate::vk::VkBufferAlloc> {
-        use crate::vk::ffi::{VK_BUFFER_USAGE_INDEX_BUFFER_BIT, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT};
-        const USAGE: u32 = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
+        use crate::vk::ffi::{
+            VK_BUFFER_USAGE_INDEX_BUFFER_BIT, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+        };
+        const USAGE: u32 = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
         self.mesh_scratch.get_or_init(|| {
             for &mib in mesh_stream_mib(self.ctx.local_vram_mib()) {
                 if let Ok(alloc) = self.ctx.create_buffer(mib << 20, USAGE, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, true) {

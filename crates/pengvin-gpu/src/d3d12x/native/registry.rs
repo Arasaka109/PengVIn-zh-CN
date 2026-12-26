@@ -702,6 +702,25 @@ shaders! {
         architectures: &[Architecture::Nvk],
         lds_dwords: 0,
         uses_raw_desc: false,
+    }
+
+    prop_foliage_nvk_branches("foliage_meshlets.comp", ["-DBRANCHES"]) {
+        stage: Mesh(Stream, Card),
+        matches: foliage_meshlets::props,
+        architectures: &[Architecture::Nvk],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+        explicit: true,
+    }
+
+    prop_foliage_nvk_wind("foliage_meshlets.comp", ["-DWIND"]) {
+        stage: Mesh(Stream, Card),
+        matches: foliage_meshlets::props,
+        architectures: &[Architecture::Nvk],
+        workgroup_size: [32, 1, 1],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+        explicit: true,
         samplers: &[[0x92, 0x00c0_0000, 0x1400_0000, 0]],
     }
 
@@ -711,6 +730,25 @@ shaders! {
         architectures: &[Architecture::NvkHeap],
         lds_dwords: 0,
         uses_raw_desc: false,
+    }
+
+    prop_foliage_nvk_heap_branches("foliage_meshlets.comp", ["-DBRANCHES", "-DPENGVIN_NVK_HEAP"]) {
+        stage: Mesh(Stream, Card),
+        matches: foliage_meshlets::props,
+        architectures: &[Architecture::NvkHeap],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+        explicit: true,
+    }
+
+    prop_foliage_nvk_heap_wind("foliage_meshlets.comp", ["-DWIND", "-DPENGVIN_NVK_HEAP"]) {
+        stage: Mesh(Stream, Card),
+        matches: foliage_meshlets::props,
+        architectures: &[Architecture::NvkHeap],
+        workgroup_size: [32, 1, 1],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+        explicit: true,
         samplers: &[[0x92, 0x00c0_0000, 0x1400_0000, 0]],
     }
 
@@ -720,6 +758,25 @@ shaders! {
         architectures: &[Architecture::Nvk],
         lds_dwords: 0,
         uses_raw_desc: false,
+    }
+
+    skinned_foliage_nvk_branches("foliage_meshlets.comp", ["-DSKINNED", "-DBRANCHES"]) {
+        stage: Mesh(Stream, Card),
+        matches: foliage_meshlets::skinned,
+        architectures: &[Architecture::Nvk],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+        explicit: true,
+    }
+
+    skinned_foliage_nvk_wind("foliage_meshlets.comp", ["-DSKINNED", "-DWIND"]) {
+        stage: Mesh(Stream, Card),
+        matches: foliage_meshlets::skinned,
+        architectures: &[Architecture::Nvk],
+        workgroup_size: [32, 1, 1],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+        explicit: true,
         samplers: &[[0x92, 0x00c0_0000, 0x1400_0000, 0]],
     }
 
@@ -729,6 +786,25 @@ shaders! {
         architectures: &[Architecture::NvkHeap],
         lds_dwords: 0,
         uses_raw_desc: false,
+    }
+
+    skinned_foliage_nvk_heap_branches("foliage_meshlets.comp", ["-DSKINNED", "-DBRANCHES", "-DPENGVIN_NVK_HEAP"]) {
+        stage: Mesh(Stream, Card),
+        matches: foliage_meshlets::skinned,
+        architectures: &[Architecture::NvkHeap],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+        explicit: true,
+    }
+
+    skinned_foliage_nvk_heap_wind("foliage_meshlets.comp", ["-DSKINNED", "-DWIND", "-DPENGVIN_NVK_HEAP"]) {
+        stage: Mesh(Stream, Card),
+        matches: foliage_meshlets::skinned,
+        architectures: &[Architecture::NvkHeap],
+        workgroup_size: [32, 1, 1],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+        explicit: true,
         samplers: &[[0x92, 0x00c0_0000, 0x1400_0000, 0]],
     }
 
@@ -738,6 +814,25 @@ shaders! {
         architectures: &[Architecture::Nvk],
         lds_dwords: 0,
         uses_raw_desc: false,
+    }
+
+    foliage_shadow_nvk_branches("foliage_meshlets.comp", ["-DSHADOW", "-DBRANCHES"]) {
+        stage: Mesh(Stream, Card),
+        matches: foliage_meshlets::shadows,
+        architectures: &[Architecture::Nvk],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+        explicit: true,
+    }
+
+    foliage_shadow_nvk_wind("foliage_meshlets.comp", ["-DSHADOW", "-DWIND"]) {
+        stage: Mesh(Stream, Card),
+        matches: foliage_meshlets::shadows,
+        architectures: &[Architecture::Nvk],
+        workgroup_size: [32, 1, 1],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+        explicit: true,
         samplers: &[[0x92, 0x00c0_0000, 0x1400_0000, 0]],
     }
 
@@ -747,6 +842,25 @@ shaders! {
         architectures: &[Architecture::NvkHeap],
         lds_dwords: 0,
         uses_raw_desc: false,
+    }
+
+    foliage_shadow_nvk_heap_branches("foliage_meshlets.comp", ["-DSHADOW", "-DBRANCHES", "-DPENGVIN_NVK_HEAP"]) {
+        stage: Mesh(Stream, Card),
+        matches: foliage_meshlets::shadows,
+        architectures: &[Architecture::NvkHeap],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+        explicit: true,
+    }
+
+    foliage_shadow_nvk_heap_wind("foliage_meshlets.comp", ["-DSHADOW", "-DWIND", "-DPENGVIN_NVK_HEAP"]) {
+        stage: Mesh(Stream, Card),
+        matches: foliage_meshlets::shadows,
+        architectures: &[Architecture::NvkHeap],
+        workgroup_size: [32, 1, 1],
+        lds_dwords: 0,
+        uses_raw_desc: false,
+        explicit: true,
         samplers: &[[0x92, 0x00c0_0000, 0x1400_0000, 0]],
     }
 

@@ -217,7 +217,7 @@ struct App {
     capture: RefCell<Option<Arc<crate::light::Capture>>>,
     replay: RefCell<replay::Session>,
     mods: RefCell<mods::Shelf>,
-    transfer: RefCell<Option<transfer::Dialog>>,
+    transfer: RefCell<transfer::TransferState>,
     optimizer: RefCell<Option<optimizer::Dialog>>,
     desk: RefCell<reports::Desk>,
 }
@@ -3290,6 +3290,19 @@ fn screenshots(app: &App, surface: &pengvin_gui::Offscreen, folder: &Path) -> st
     let path = folder.join("settings-transfer.png");
     surface.save(&path)?;
     println!("{}", path.display());
+    app.state.borrow_mut().monitor_sizes = vec![Some((2560, 1440))];
+    app.open_share_export();
+    let path = folder.join("share-export.png");
+    surface.save(&path)?;
+    println!("{}", path.display());
+    app.app().invoke_share_export_close();
+    app.open_share_import();
+    app.app().set_share_import_new_profile(true);
+    app.app().set_share_import_profile_name(s("fluxer-4k"));
+    let path = folder.join("share-import.png");
+    surface.save(&path)?;
+    println!("{}", path.display());
+    app.app().invoke_share_import_close();
     // The disk space card as an installed build shows it, and the dialog each Remove… opens.
     let restart_offered = app.app().get_restart_offered();
     app.app().set_has_install(true);
@@ -4031,5 +4044,100 @@ mod tests {
         assert_eq!(written(&file, Some("a"), "display.hdr"), None);
         assert_eq!(written(&file, Some("a"), "display.vsync"), Some(false.into()), "the default, over the base file's value");
         assert_eq!(written(&file, None, "display.vsync"), Some(true.into()));
+    }
+
+    #[test]
+    fn share_export_preselects_visual_groups_updates_live_and_edits_picks() {
+        let config = "[audio]\nmute = true\n[display]\nupscaler = 'fsr4'\nhdr = true\n\
+            [graphics]\npreset = 'ps5_pro'\n[discord]\nstatus = true\n";
+        let (_surface, _folder, _file, app) = settings_window(config, None, "Display");
+        app.state.borrow_mut().monitor_sizes = vec![Some((2560, 1440))];
+
+        app.app().invoke_export_share();
+        assert!(app.app().get_share_export_open());
+        assert!(app.app().get_share_export_summary());
+        assert!(app.app().get_share_export_hardware_on());
+        let initial_picked = app.app().get_share_export_picked();
+        let preview = app.app().get_share_export_preview().to_string();
+        assert!(preview.contains("**PengVIn Config** — 2560×1440 · PS5 Pro · FSR 4 Quality"), "{preview}");
+        assert!(preview.contains("**Hardware:** "), "{preview}");
+        assert!(preview.contains("`PV1:"), "{preview}");
+
+        // Audio (General) and Discord are unchecked by default, while Display & Graphics are checked.
+        app.app().invoke_share_export_edit_settings();
+        assert!(!app.app().get_share_export_open());
+        assert!(app.app().get_transfer_open());
+        let items: Vec<_> = app.app().get_transfer_items().iter().collect();
+        let group_on = |name: &str| items.iter().find(|i| i.heading && i.group == name).unwrap().on;
+        assert!(group_on("Display") && group_on("Graphics"));
+        assert!(!group_on("General") && !group_on("Discord"));
+
+        // Opting General in updates the count when Done returns to ShareExportModal.
+        let general = items.into_iter().find(|i| i.heading && i.group == "General").unwrap();
+        app.app().invoke_transfer_toggle(general, true);
+        app.app().invoke_transfer_apply();
+        assert!(!app.app().get_transfer_open());
+        assert!(app.app().get_share_export_open());
+        assert_eq!(app.app().get_share_export_picked(), initial_picked + 1);
+
+        // Editing hardware and toggling both summary and hardware off yields a bare PV1:... token.
+        app.app().invoke_share_export_set_hardware("Custom Rig".into());
+        assert!(app.app().get_share_export_preview().contains("**Hardware:** Custom Rig"));
+        app.app().invoke_share_export_toggle_summary(false);
+        app.app().invoke_share_export_toggle_hardware(false);
+        let bare = app.app().get_share_export_preview().to_string();
+        assert!(bare.starts_with("PV1:") && !bare.contains('\n') && !bare.contains('`'), "{bare}");
+    }
+
+    #[test]
+    fn share_import_applies_fluxer_post_to_current_and_new_profile() {
+        let token = settings::transfer::encode_share(&[
+            ("display.upscaler".into(), toml::Value::String("fsr4".into())),
+            ("display.hdr".into(), toml::Value::Boolean(true)),
+            ("graphics.preset".into(), toml::Value::String("ps5_pro".into())),
+        ])
+        .unwrap();
+        let fluxer_post = settings::transfer::format_share_post(
+            Some("2560×1440 · PS5 Pro · FSR 4 Quality · HDR"),
+            Some("RX 9070 XT · 32 GB RAM"),
+            &token,
+        );
+
+        let (_surface, _folder, file, app) = settings_window("[profile.existing]\n", None, "Display");
+
+        // Rejects invalid and duplicate profile names before opening PickModal.
+        app.app().invoke_import_share();
+        app.app().invoke_share_import_review(fluxer_post.clone().into(), true, "Bad Name!".into(), false);
+        assert!(app.app().get_share_import_open() && !app.app().get_share_import_error().is_empty());
+        app.app().invoke_share_import_review(fluxer_post.clone().into(), true, "existing".into(), false);
+        assert!(app.app().get_share_import_open() && app.app().get_share_import_error().contains("already exists"));
+
+        // Import into a new profile with shared saves (default).
+        app.app().invoke_share_import_review(fluxer_post.clone().into(), true, "fluxer-4k".into(), false);
+        assert!(!app.app().get_share_import_open());
+        assert!(app.app().get_transfer_open());
+        app.app().invoke_transfer_apply();
+        assert!(!app.app().get_transfer_open());
+        assert_eq!(app.state.borrow().profile.as_deref(), Some("fluxer-4k"));
+        assert_eq!(written(&file, Some("fluxer-4k"), "display.upscaler"), Some("fsr4".into()));
+        assert_eq!(written(&file, Some("fluxer-4k"), "display.hdr"), Some(true.into()));
+        assert_eq!(written(&file, Some("fluxer-4k"), "paths.saves"), None, "shared saves by default");
+
+        // Import into a second new profile with separate saves enabled.
+        app.app().invoke_import_share();
+        app.app().invoke_share_import_review(fluxer_post.clone().into(), true, "isolated".into(), true);
+        app.app().invoke_transfer_apply();
+        assert_eq!(app.state.borrow().profile.as_deref(), Some("isolated"));
+        assert!(written(&file, Some("isolated"), "paths.saves").is_some(), "separate saves written");
+
+        // Import into the current profile (base) leaves base updated.
+        app.state.borrow_mut().profile = None;
+        app.state.borrow_mut().snapshot = Some(view::Snapshot::read_from(Some(&file), None));
+        app.app().invoke_import_share();
+        app.app().invoke_share_import_review(fluxer_post.into(), false, "".into(), false);
+        assert!(app.app().get_transfer_open());
+        app.app().invoke_transfer_apply();
+        assert_eq!(written(&file, None, "display.upscaler"), Some("fsr4".into()));
+        assert_eq!(written(&file, None, "graphics.preset"), Some("ps5_pro".into()));
     }
 }

@@ -12,6 +12,7 @@ programs! {
 
     /// The most draws one batch places.
     pub const REGION_ROWS: u32 = 256;
+    pub const STEP_RECORD: u64 = 16;
 
     pub const WIDE: usize = 2;
     pub const REFUSED: usize = 3;

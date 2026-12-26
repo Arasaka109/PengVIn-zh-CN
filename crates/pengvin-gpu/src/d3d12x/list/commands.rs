@@ -18,7 +18,7 @@ use crate::d3d12x::kernels::{self, Kernel};
 use crate::d3d12x::marks::InternalSite;
 use crate::object::This;
 use crate::um::to_gpu_va;
-use crate::vk::ffi::{VK_ACCESS_2_INDEX_READ_BIT, VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT, VkUmWaitTagRADV};
+use crate::vk::ffi::{VK_ACCESS_2_INDEX_READ_BIT, VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT, VkShaderEXT, VkUmWaitTagRADV};
 use crate::vk::ffi::pass::{Stale, Units};
 use crate::vk::trail::Pen;
 use crate::{query, resource};
@@ -209,14 +209,19 @@ impl Streams {
         self.records + kernels::STREAM_RECORD * u64::from(row)
     }
 
+    fn stepped(&self) -> bool {
+        self.draws.iter().any(|draw| draw.steps.is_some())
+    }
+
     fn place(&self, cmd: VkCommandBuffer, vk: &backend::VkBackend) {
         let [low, high] = super::halves(to_gpu_va(self.table));
-        let push = [low, high, self.rows, self.size];
+        let [steps, above] = super::halves(if self.stepped() { self.steps } else { 0 });
+        let push = [low, high, self.rows, self.size, steps, above];
         run_kernel(vk, cmd, Kernel::MeshRegions, bytes_of(&push), InternalSite::BatchRecords, 1);
     }
 
     fn generate(&self, list: &mut CommandList, cmd: VkCommandBuffer, vk: &'static backend::VkBackend) -> bool {
-        if self.rows < 4 || self.draws.iter().any(|d| d.indirect.is_none()) {
+        if self.rows < 4 || self.draws.iter().any(|d| d.indirect.is_none() || d.steps.is_some()) {
             return false;
         }
         let mut jobs = std::mem::take(&mut list.materials);
@@ -245,13 +250,26 @@ impl Streams {
     }
 
     fn run_individual(&mut self, cmd: VkCommandBuffer, vk: &backend::VkBackend) {
+        if !self.stepped() {
+            return self.run_step(cmd, vk, |draw| Some((draw.shader, false)));
+        }
+        self.run_step(cmd, vk, |draw| draw.steps.map(|[first, _]| (first, false)));
+        between_steps(cmd);
+        self.run_step(cmd, vk, |draw| draw.steps.map(|[_, second]| (second, true)));
+        self.run_step(cmd, vk, |draw| draw.steps.is_none().then_some((draw.shader, false)));
+        between_steps(cmd);
+        self.run_step(cmd, vk, |draw| draw.steps.is_some().then_some((draw.shader, false)));
+    }
+
+    fn run_step(&mut self, cmd: VkCommandBuffer, vk: &backend::VkBackend, pick: impl Fn(&StreamDraw) -> Option<(VkShaderEXT, bool)>) {
         let push = |first: u32, words: &[u32]| super::push_words(vk, cmd, 4 * first, words);
         self.encode(
             backend::shader_target().nvk_ir || vk.rdna1() && crate::settings::settings().rdna1_stream_pushes,
             to_gpu_va,
-            |draw| {
+            pick,
+            |draw, shader| {
                 crate::d3d12x::pass_time::meshes(cmd, draw.program);
-                vk.cmd_bind_shaders(cmd, &[backend::VK_SHADER_STAGE_COMPUTE_BIT], &[draw.shader]);
+                vk.cmd_bind_shaders(cmd, &[backend::VK_SHADER_STAGE_COMPUTE_BIT], &[shader]);
             },
             push,
             |va| {
@@ -266,7 +284,8 @@ impl Streams {
         &mut self,
         compact: bool,
         to_gpu_va: impl Fn(u64) -> u64,
-        mut bind: impl FnMut(&StreamDraw),
+        pick: impl Fn(&StreamDraw) -> Option<(VkShaderEXT, bool)>,
+        mut bind: impl FnMut(&StreamDraw, VkShaderEXT),
         mut push: impl FnMut(u32, &[u32]),
         mut dispatch: impl FnMut(u64),
     ) {
@@ -274,21 +293,25 @@ impl Streams {
         let mut bound = None;
         let mut previous = None;
         for draw in &mut self.draws {
-            if bound.replace(draw.shader) != Some(draw.shader) {
-                bind(draw);
+            let Some((shader, counted)) = pick(draw) else { continue };
+            if bound.replace(shader) != Some(shader) {
+                bind(draw, shader);
             }
             if !compact {
                 push(0, &draw.words);
             }
             for row in draw.rows.clone() {
                 let va = self.records + kernels::STREAM_RECORD * u64::from(row);
-                let pair = super::halves(to_gpu_va(va + kernels::STREAM_RECORD - 4));
+                let step = kernels::STEP_RECORD * u64::from(row);
+                let [low, high] = super::halves(to_gpu_va(va + kernels::STREAM_RECORD - 4));
+                let moved = [low, high, self.size + step as u32];
+                let moved = &moved[..if draw.steps.is_some() { 3 } else { 2 }];
                 if compact {
                     // Keep the last dispatched address, including carries into its high word.
-                    draw.words[STREAM_BASE as usize..][..2].copy_from_slice(&pair);
+                    draw.words[STREAM_BASE as usize..][..moved.len()].copy_from_slice(moved);
                 }
                 if !compact || row != draw.rows.start {
-                    push(STREAM_BASE, &pair);
+                    push(STREAM_BASE, moved);
                 } else if let Some(prev) = previous {
                     if let Some((first, last)) = super::push_diff_range(prev, 256, &draw.words, 256) {
                         push(first, &draw.words[first as usize..=last as usize]);
@@ -296,7 +319,7 @@ impl Streams {
                 } else {
                     push(0, &draw.words);
                 }
-                dispatch(va);
+                dispatch(if counted { self.steps + step } else { va });
             }
             previous = Some(&draw.words);
         }
@@ -340,6 +363,7 @@ struct Streams {
     records: u64,
     rows: u32,
     size: u32,
+    steps: u64,
     reserved: u64,
     draws: Vec<StreamDraw>,
 }
@@ -347,7 +371,8 @@ struct Streams {
 struct StreamDraw {
     program: u32,
     indirect: Option<Arc<StageObject>>,
-    shader: crate::vk::ffi::VkShaderEXT,
+    shader: VkShaderEXT,
+    steps: Option<[VkShaderEXT; 2]>,
     words: [u32; 64],
     rows: std::ops::Range<u32>,
 }
@@ -518,6 +543,18 @@ impl super::CommandAllocator {
         });
         Some((pool, 0))
     }
+}
+
+pub(super) fn between_steps(cmd: VkCommandBuffer) {
+    barriers::emit(
+        cmd,
+        backend::VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+        backend::VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+        backend::VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | backend::VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
+        backend::VK_ACCESS_2_SHADER_STORAGE_READ_BIT
+            | backend::VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT
+            | backend::VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT,
+    );
 }
 
 fn bind_kernel(vk: &backend::VkBackend, cmd: VkCommandBuffer, kernel: Kernel, args: &[u8]) -> bool {
@@ -1613,7 +1650,8 @@ impl CommandList {
     pub(super) fn batch_stream(
         &mut self,
         (layout, stage, program): (pengvin_shader::spirv::MeshStream, &Arc<StageObject>, u32),
-        size: u64,
+        steps: Option<[VkShaderEXT; 2]>,
+        (address, size): (u64, u64),
         words: &[u32; 64],
         call: DrawCall,
     ) -> Option<(u64, u32)> {
@@ -1672,7 +1710,7 @@ impl CommandList {
         }
         // A batch's later draws take the rows right after its first, or it would have run above.
         let streams = self.batch.as_mut()?.streams.get_or_insert_with(|| Streams {
-            table, records, rows: 0, size: size as u32, reserved: 0, draws: self.stream_rows.take_draws(),
+            table, records, rows: 0, size: size as u32, steps: address + size, reserved: 0, draws: self.stream_rows.take_draws(),
         });
         streams.reserved = reserved;
         let first = streams.rows;
@@ -1694,13 +1732,14 @@ impl CommandList {
         }
         let shader = stage.shader();
         if let Some(previous) = streams.draws.last_mut()
-            && previous.shader == shader && previous.words == *words
+            && previous.shader == shader && previous.steps == steps && previous.words == *words
         {
             previous.rows.end = streams.rows;
         } else {
             streams.draws.push(StreamDraw {
                 program,
                 shader,
+                steps,
                 indirect: stage.indirect().then(|| Arc::clone(stage)),
                 words: *words,
                 rows: first..streams.rows,

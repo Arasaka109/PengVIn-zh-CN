@@ -47508,7 +47508,7 @@ index 0b7f8f0..25ac8c6 100644
  void
 diff --git a/src/util/region.c b/src/util/region.c
 new file mode 100644
-index 0000000..f571865
+index 0000000..dc5f39f
 --- /dev/null
 +++ b/src/util/region.c
 @@ -0,0 +1,355 @@
@@ -47564,8 +47564,8 @@ index 0000000..f571865
 +
 +static_assert(sizeof(struct chunk) % GRAIN == 0, "blocks follow the header");
 +
-+static __THREAD_INITIAL_EXEC struct region *here;
-+static __THREAD_INITIAL_EXEC bool on;
++static thread_local struct region *here;
++static thread_local bool on;
 +
 +static once_flag reserved = ONCE_FLAG_INIT;
 +static char *base;

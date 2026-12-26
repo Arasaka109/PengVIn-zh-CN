@@ -21,7 +21,7 @@ layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Bat
 layout(push_constant, std430) uniform Input { Jobs jobs; Commands commands; uint rows; uint size; Batch batch; } pc;
 shared uint slot[REGION_ROWS];
 #else
-layout(push_constant, std430) uniform Input { Batch batch; uint rows; uint size; } pc;
+layout(push_constant, std430) uniform Input { Batch batch; uint rows; uint size; uint64_t steps; } pc;
 #endif
 shared uint count[REGION_ROWS];
 shared uint place[REGION_ROWS];
@@ -96,6 +96,15 @@ void main() {
     barrier();
     if (i >= pc.rows) return;
     stream(row.destination, count[i], row.vertices, place[i], row.groupBytes);
+#ifndef QUEUED
+    if (pc.steps != 0ul) {
+        Result to = Result(pc.steps + STEP_RECORD * i);
+        to.word[0] = 0u;
+        to.word[1] = 1u;
+        to.word[2] = 1u;
+        to.word[3] = 0u;
+    }
+#endif
 #ifdef QUEUED
     if (count[i] != 0u) enqueue(pc.jobs, pc.commands, i, slot[i], uvec3(count[i], 1, 1));
 #endif
