@@ -178,6 +178,13 @@ impl Snapshot {
         self.loaded.iter().flat_map(|loaded| loaded.resolved.entries()).any(|entry| entry.key == key && entry.source == own)
     }
 
+    /// The keys that pick the driver, where the open profile can leave it to PengVIn again: a name in `driver.env`
+    /// that it inherits can't be taken out of it.
+    pub fn driver_picks(&self) -> Option<Vec<String>> {
+        let picks = self.loaded.as_ref().ok()?.resolved.settings.driver.picks();
+        (!picks.is_empty() && picks.iter().all(|key| key == "driver.vulkan" || self.sets(key))).then_some(picks)
+    }
+
     pub fn reset(&self, group: &str) -> Vec<String> {
         let own = self.own();
         self.loaded
@@ -692,10 +699,11 @@ pub fn checks(snapshot: &Snapshot) -> Vec<CheckItem> {
         }
     };
     let settings = &loaded.resolved.settings;
+    let unpick = if snapshot.driver_picks().is_some() { CheckAction::AutomaticDriver } else { CheckAction::None };
     let problems: &[Failure] = loaded.plan.as_ref().err().map_or(&[], Vec::as_slice);
     let mut checks: Vec<CheckItem> = problems.iter().map(|problem| {
         if matches!(problem, Failure::Driver(_)) && let Some(version) = loaded.driver.outdated(settings) {
-            let mut item = check(settings::title("driver.vulkan"), en("NVIDIA {version} is too old. Install 615 or newer.").to_owned(), Mark::Problem, CheckAction::None);
+            let mut item = check(settings::title("driver.vulkan"), en("NVIDIA {version} is too old. Install 615 or newer.").to_owned(), Mark::Problem, unpick);
             item.detail_value = s(version);
             return item;
         }
@@ -748,11 +756,72 @@ pub fn checks(snapshot: &Snapshot) -> Vec<CheckItem> {
             // Home shows resizable BAR in the card's row, read from the same bus as this note.
             Note::Rebar(_) => continue,
             Note::Files(..) => continue,
+            Note::DamagedFiles(files, _) => match files.as_slice() {
+                [only] => {
+                    let name = only.rsplit('/').next().unwrap_or(only);
+                    checks.push(check(
+                        name,
+                        en("Damaged or incomplete. Restore it from the original files.").to_owned(),
+                        Mark::Note,
+                        CheckAction::None,
+                    ));
+                    continue;
+                }
+                many => {
+                    let mut item = check(
+                        en("Title files"),
+                        en("{count} files are damaged or incomplete. Restore them from the original files.").to_owned(),
+                        Mark::Note,
+                        CheckAction::None,
+                    );
+                    item.detail_value = s(many.len().to_string());
+                    checks.push(item);
+                    continue;
+                }
+            },
             Note::Bink(_) => ("Bink2Scarlett.dll", en("Not the original file. The title may not start."), CheckAction::None),
+            Note::Runtime(dll, Some(version), _) => {
+                let detail = en(
+                    "Version {version}, not the title’s own. Restore it from the original files.",
+                );
+                let mut item = check(*dll, detail.to_owned(), Mark::Note, CheckAction::None);
+                item.detail_value = s(version);
+                checks.push(item);
+                continue;
+            }
+            Note::Runtime(dll, None, _) => (
+                *dll,
+                en("Not the original file. The title may not start."),
+                CheckAction::None,
+            ),
             Note::Controller(pad) => {
                 let mut item = check(&pad.name, en("{problem}. Run this, then reconnect the controller.").to_owned(), Mark::Note, CheckAction::None);
                 item.detail_value = s(&pad.off);
                 item.command = s(pad.command());
+                checks.push(item);
+                continue;
+            }
+            Note::DualSenseHid => (en("Controller access"), note.message(), CheckAction::None),
+            Note::DualSenseEncoder => ("Opus", note.message(), CheckAction::None),
+            Note::DualSenseOpus => {
+                use setup::tool::OpusInstall;
+                let (detail, command) = match setup::tool::opus() {
+                    OpusInstall::Host(command) => {
+                        (en("Install Opus for DualSense Bluetooth audio and haptics."), command.to_owned())
+                    }
+                    OpusInstall::Container(command) => match install::distrobox_command(command) {
+                        Some(command) => (en("Run this on the host for DualSense Bluetooth audio and haptics."), command),
+                        None => (en("Run this inside PengVIn's container for DualSense Bluetooth audio and haptics."), command.to_owned()),
+                    },
+                    OpusInstall::Image => {
+                        (en("Run PengVIn in a Distrobox with libopus.so.0 for DualSense Bluetooth audio and haptics."), String::new())
+                    }
+                    OpusInstall::Unknown => {
+                        (en("Install libopus.so.0 where PengVIn runs for DualSense Bluetooth audio and haptics."), String::new())
+                    }
+                };
+                let mut item = check("Opus", detail.to_owned(), Mark::Note, CheckAction::None);
+                item.command = s(command);
                 checks.push(item);
                 continue;
             }
@@ -790,9 +859,19 @@ pub fn checks(snapshot: &Snapshot) -> Vec<CheckItem> {
     if !problems.iter().any(|problem| matches!(problem, Failure::Driver(_)))
         && !loaded.plan.iter().flatten().any(|note| matches!(note, Note::Graphics(Step::Mesa, _)))
     {
-        let (driver, mark) = driver(loaded.driver.family);
-        let action = if loaded.preview_driver() { CheckAction::NvidiaDriver } else { CheckAction::None };
-        checks.push(check(settings::title("driver.vulkan"), driver.to_owned(), mark, action));
+        let picks = settings.driver.picks();
+        checks.push(match picks.first().filter(|_| loaded.preview == Some(Stage::Picked)) {
+            Some(key) => {
+                let mut item = check(settings::title("driver.vulkan"), en("{setting} keeps you on NVIDIA’s own driver.").to_owned(), Mark::Note, unpick);
+                item.detail_value = s(key);
+                item
+            }
+            None => {
+                let (driver, mark) = driver(loaded.driver.family);
+                let action = if loaded.preview_driver() { CheckAction::NvidiaDriver } else { CheckAction::None };
+                check(settings::title("driver.vulkan"), driver.to_owned(), mark, action)
+            }
+        });
     }
     checks.extend(loaded.bus.as_ref().map(card));
     checks
@@ -826,7 +905,7 @@ fn card(bus: &Bus) -> CheckItem {
         };
         short.push(CheckPart { title: s(en("Resizable BAR off")), detail: s(detail), detail_value: SharedString::default(), mark: Mark::Note });
     }
-    if bus.narrowed.is_some() && !intended(bus) && let Some(lanes) = &lanes {
+    if short_of_lanes(bus).is_some() && let Some(lanes) = &lanes {
         let lanes_short = card_lanes(bus);
         let detail = if lanes_short.cause.is_empty() { en("Use the top slot, and check the BIOS for lanes shared with M.2 drives or a second card.") } else { lanes_short.cause };
         short.push(CheckPart { title: s(lanes), detail: s(detail), detail_value: s(lanes_short.cause_value), mark: Mark::Note });
@@ -861,7 +940,7 @@ pub fn headline(snapshot: &Snapshot) -> &'static str {
         // The title runs far too slowly on a card short of resizable BAR or PCIe lanes, so neither is ready.
         Ok(_) => match &loaded.bus {
             Some(bus) if bus.rebar() == Some(false) => en("Resizable BAR off"),
-            Some(bus) if bus.narrowed.is_some() && !intended(bus) => en("PCIe lanes reduced"),
+            Some(bus) if short_of_lanes(bus).is_some() => en("PCIe lanes reduced"),
             _ => en("Ready to play"),
         },
         Err(problems) if problems.iter().any(|problem| matches!(problem, Failure::Game(_))) => {
@@ -881,6 +960,12 @@ pub fn headline(snapshot: &Snapshot) -> &'static str {
 /// Whether a narrowed link is the one meant: the processor's lanes split between two graphics cards.
 fn intended(bus: &Bus) -> bool {
     bus.link.as_ref().is_some_and(|link| matches!(link.cause, Cause::SecondCard(_)))
+}
+
+/// The lanes of a narrowed link worth a warning: not a meant one, nor one that still carries enough. Some cards
+/// with only eight lanes list sixteen.
+fn short_of_lanes(bus: &Bus) -> Option<(u32, u32)> {
+    bus.narrowed.filter(|_| !intended(bus) && !bus.link.as_ref().is_some_and(Link::plenty))
 }
 
 /// What PengVIn found about the card's lanes, for the notice's details.
@@ -925,6 +1010,8 @@ pub struct CardNotice {
     pub lanes: String,
     pub max: String,
     pub fix: &'static str,
+    /// It says the card is short of lanes, so its Details can explain them.
+    pub short: bool,
 }
 
 impl CardNotice {
@@ -942,8 +1029,7 @@ pub fn card_warning(snapshot: &Snapshot) -> CardNotice {
 }
 
 fn card_notice(bus: &Bus) -> CardNotice {
-    let narrowed = bus.narrowed.filter(|_| !intended(bus));
-    let plenty = bus.link.as_ref().is_some_and(Link::plenty);
+    let narrowed = short_of_lanes(bus);
     let cause = bus.link.as_ref().map(|link| &link.cause);
     let fix = || match cause {
         Some(Cause::Drive(_)) => en("Its lanes are split with an M.2 drive."),
@@ -959,13 +1045,12 @@ fn card_notice(bus: &Bus) -> CardNotice {
         _ => en("Turn on Above 4G Decoding and Re-Size BAR in the BIOS. Use the top slot, and check the BIOS for lanes shared with M.2 drives."),
     };
     let notice = |warning, fix| CardNotice { warning, fix, ..CardNotice::default() };
-    let short = |warning, (lanes, max): (u32, u32)| CardNotice { warning, lanes: lanes.to_string(), max: max.to_string(), fix: fix() };
+    let short = |warning, (lanes, max): (u32, u32)| CardNotice { warning, lanes: lanes.to_string(), max: max.to_string(), fix: fix(), short: true };
     match (bus.rebar() == Some(false), narrowed) {
         (true, None) if !bus.bar_grows() => notice(en("This card has no Resizable BAR: the title may run poorly"), ""),
         (true, Some(lanes)) if !bus.bar_grows() => short(en("This card has no Resizable BAR and runs on PCIe x{lanes} of x{max}: the title may run poorly"), lanes),
-        (true, Some(_)) => notice(en("Resizable BAR is off and the card is short of PCIe lanes: the title may run poorly"), both()),
+        (true, Some(_)) => CardNotice { short: true, ..notice(en("Resizable BAR is off and the card is short of PCIe lanes: the title may run poorly"), both()) },
         (true, None) => notice(en("Resizable BAR is off: the title may run poorly"), en("Turn on Above 4G Decoding and Re-Size BAR in the BIOS.")),
-        (false, Some(lanes)) if plenty => short(en("The card runs on PCIe x{lanes} of x{max}, which may cost some frame rate"), lanes),
         (false, Some(lanes)) => short(en("The card runs on PCIe x{lanes} of x{max}: the title may run poorly"), lanes),
         (false, None) => CardNotice::default(),
     }
@@ -1308,7 +1393,7 @@ pub fn step(status: &Status) -> StepItem {
 }
 
 /// A running step's text as `fetched` writes it, `Downloading Mesa · 45% · 23.40 MiB · 390.00 KiB/s`: the words
-/// for under its title, and its size and speed for beside its ring. The percent is the ring's.
+/// for under its title, and its size and speed. The percent comes from the step's progress.
 pub fn step_job(job: &str) -> (String, String, String) {
     let mut parts = job.split(" · ");
     let words = parts.next().unwrap_or_default().to_owned();
@@ -1368,6 +1453,7 @@ pub fn log_item(file: &logs::File) -> LogItem {
         path: s(file.path.to_string_lossy()),
         when: s(format!("{} · {}", ago(file.modified), bytes(file.size))),
         live: false,
+        large: file.size > logs::COPIED,
     }
 }
 
@@ -1377,5 +1463,6 @@ pub fn live_item() -> LogItem {
         path: s(""),
         when: s(en("running")),
         live: true,
+        large: false,
     }
 }

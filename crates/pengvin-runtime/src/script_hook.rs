@@ -211,7 +211,7 @@ pub(crate) enum Native {
 }
 
 /// The last four are the engine's own teleport; their ids were read in their handlers, which have the usual shape.
-pub(crate) const NATIVES: [(Native, &str, u64, usize); 16] = [
+pub(crate) const NATIVES: [(Native, &str, u64, usize); 17] = [
     (
         Native::PlayerPedId,
         "PLAYER_PED_ID",
@@ -253,6 +253,12 @@ pub(crate) const NATIVES: [(Native, &str, u64, usize); 16] = [
         "SET_MAX_WANTED_LEVEL",
         0x11DC_91E6_D75B_42D3,
         0x3e9_0b70,
+    ),
+    (
+        Native::ClearWantedLevel,
+        "CLEAR_PLAYER_WANTED_LEVEL",
+        0x6D73_8559_B1B4_6693,
+        0x3E8_3400,
     ),
     (
         Native::SetEntityInvincible,
@@ -360,7 +366,7 @@ const DOWNTOWN_NATIVES: [(Native, &str, u64, usize); 8] = [
         0x3E9_20D0,
     ),
 ];
-const MENU_NATIVES: [(Native, &str, u64, usize); 39] = [
+const MENU_NATIVES: [(Native, &str, u64, usize); 38] = [
     (Native::IsWaypointActive, "IS_WAYPOINT_ACTIVE", 0x3954_A11B_DFD4_E440, 0x44C_0DE0),
     (Native::GetWaypointCoords, "_GET_WAYPOINT_COORDS", 0x3C08_78C4_D64C_F2F8, 0x44B_E440),
     (Native::GetEntityModel, "GET_ENTITY_MODEL", 0x6DEF_2C9A_2589_560C, 0x3C0_A460),
@@ -373,12 +379,6 @@ const MENU_NATIVES: [(Native, &str, u64, usize); 39] = [
         "GET_PLAYER_WANTED_LEVEL",
         0xF674_0262_543A_CD06,
         0x3E8_85A0,
-    ),
-    (
-        Native::ClearWantedLevel,
-        "CLEAR_PLAYER_WANTED_LEVEL",
-        0x6D73_8559_B1B4_6693,
-        0x3E8_3400,
     ),
     (
         Native::AutosaveEnabled,
@@ -2145,7 +2145,7 @@ unsafe fn install(
     let extra_menu = MENU_NATIVES.iter().filter(|native| {
         ((presence || flight) && matches!(native.0, Native::GetEntityModel))
             || ((flight || checking_view) && matches!(native.0, Native::GetHeading))
-            || (flight && matches!(native.0, Native::GetWantedLevel | Native::ClearWantedLevel | Native::IsPedJumping | Native::GetWeather | Native::SetEntityVelocity | Native::SetEntityAngularVelocity | Native::SetVehicleForwardSpeed | Native::SetPedCanRagdoll))
+            || (flight && matches!(native.0, Native::GetWantedLevel | Native::IsPedJumping | Native::GetWeather | Native::SetEntityVelocity | Native::SetEntityAngularVelocity | Native::SetVehicleForwardSpeed | Native::SetPedCanRagdoll))
     });
     let active = active.chain(extra_menu)
         .chain(RICO_NATIVES.iter().take(if seat { RICO_NATIVES.len() } else { 0 }));

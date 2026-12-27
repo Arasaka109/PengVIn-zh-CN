@@ -230,6 +230,10 @@ msgid "Not ready to play."
 msgstr "尚不适合正常游玩。"
 
 #: crates/pengvin-gui/ui/app.slint
+msgid "Expect crashes, broken graphics and low frame rates."
+msgstr "可能出现闪退、画面异常和帧率偏低的问题。"
+
+#: crates/pengvin-gui/ui/app.slint
 msgid "Switch to Nightly"
 msgstr "切换到每夜版"
 
@@ -292,14 +296,6 @@ msgstr "新配置方案名称"
 #: crates/pengvin-gui/ui/app.slint
 msgid "Profile name"
 msgstr "配置方案名称"
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Own saves"
-msgstr "独立存档"
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Separate from other profiles"
-msgstr "与其他配置方案分开"
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Shares the default saves"
@@ -890,6 +886,10 @@ msgid "The graphics driver the title runs on. Required on AMD cards."
 msgstr "游戏运行所用的显卡驱动。AMD 显卡必需。"
 
 #: crates/pengvin-gui/ui/app.slint
+msgid "The graphics driver the title runs on. Required on NVIDIA cards."
+msgstr "游戏运行所用的显卡驱动。NVIDIA 显卡必需。"
+
+#: crates/pengvin-gui/ui/app.slint
 msgid "The kernel side of the NVIDIA preview."
 msgstr "NVIDIA 预览版的内核组件。"
 
@@ -932,6 +932,10 @@ msgstr "适用于任意显卡的帧生成（测试版）。"
 #: crates/pengvin-gui/ui/app.slint
 msgid "Required on AMD"
 msgstr "AMD 显卡必需"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Required on NVIDIA"
+msgstr "NVIDIA 显卡必需"
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Welcome"
@@ -1008,6 +1012,10 @@ msgstr "PengVIn 可为你安装的驱动、超分辨率和帧生成组件。按�
 #: crates/pengvin-gui/ui/app.slint
 msgid "On an AMD card the title needs Patched RADV to run. Everything else is optional."
 msgstr "在 AMD 显卡上运行此游戏需要安装定制 RADV 驱动，其余组件均为可选。"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "On an NVIDIA card the title needs Patched NVK and the Nouveau module to run. Everything else is optional."
+msgstr "在 NVIDIA 显卡上运行此游戏需要安装定制 NVK 驱动和 Nouveau 模块，其余组件均为可选。"
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Choose the title folder first."
@@ -5162,6 +5170,10 @@ msgid "Frame gen"
 msgstr "帧生成"
 
 #: apps/pengvin/src/gui/benchmark.rs
+msgid "Stopped early"
+msgstr "提前停止"
+
+#: apps/pengvin/src/gui/benchmark.rs
 msgid "Unreadable report"
 msgstr "无法读取的报告"
 
@@ -9142,14 +9154,6 @@ msgid "Fast Simulation"
 msgstr "快速模拟"
 
 #: apps/pengvin/src/settings.rs
-msgid "Higher frame rate. Indirect light, distant shadows and transparent effects are less precise."
-msgstr "提高帧率，但会降低间接光照、远处阴影和透明效果的精度。"
-
-#: apps/pengvin/src/settings.rs
-msgid "Fast Lighting"
-msgstr "快速光照"
-
-#: apps/pengvin/src/settings.rs
 msgid "Achievement Pop-Ups"
 msgstr "成就弹窗"
 
@@ -10272,10 +10276,6 @@ msgstr "为其他应用保留的内存大小，例如 8G。"
 #: apps/pengvin/src/settings.rs
 msgid "Reserved RAM While Compiling"
 msgstr "编译时保留内存"
-
-#: apps/pengvin/src/settings.rs
-msgid "Memory reserved for other applications while `pengvin shaders compile` runs without the title, e.g. 2G."
-msgstr "离线编译着色器时为其他应用保留的内存，例如 2G。"
 
 #: apps/pengvin/src/settings.rs
 msgid "Swap Limit"
@@ -12248,8 +12248,36 @@ msgid "How far buildings and objects keep their detailed models."
 msgstr "设置建筑和物体保留精细模型的距离。"
 
 #: crates/pengvin-gui/ui/app.slint
+msgid "Apart from other profiles"
+msgstr "与其他配置方案分开"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Separate saves"
+msgstr "独立存档"
+
+#: apps/pengvin/src/settings.rs
+msgid "Memory reserved for other applications while shaders compile before the title starts, as for a benchmark or an experiment, e.g. 2G."
+msgstr "游戏启动前编译着色器时（如基准测试或实验）为其他应用保留的内存，例如 2G。"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Set to Auto"
+msgstr "设为自动"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Your card needs newer firmware."
+msgstr "你的显卡需要更新的固件。"
+
+#: crates/pengvin-gui/ui/app.slint
 msgid "Needs a driver update."
 msgstr "需要更新驱动。"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "A setting keeps you on NVIDIA’s own driver."
+msgstr "有一项设置让你继续使用 NVIDIA 官方驱动。"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Get the firmware"
+msgstr "获取固件"
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Update driver"
@@ -12286,6 +12314,33 @@ msgstr "导出配置文本"
 #: crates/pengvin-gui/ui/app.slint
 msgid "Your card may run much slower: its firmware is missing from {folder}."
 msgstr "你的显卡可能会慢很多：{folder} 中缺少它的固件。"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Get newer firmware from NVIDIA?"
+msgstr "要从 NVIDIA 获取更新的固件吗？"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid ""
+"Your card didn’t start on the preview’s driver, and newer firmware may fix "
+"that (420 MB)."
+msgstr ""
+"你的显卡无法在预览版驱动上启动，更新的固件可能会解决这个问题（420 MB）。"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Read NVIDIA’s license agreement"
+msgstr "阅读 NVIDIA 许可协议"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Accept license and download"
+msgstr "接受许可并下载"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Not checked for updates yet"
+msgstr "尚未检查更新"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Check for updates"
+msgstr "检查更新"
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Auto Update"
@@ -12350,10 +12405,6 @@ msgstr "当前配置方案"
 #: crates/pengvin-gui/ui/app.slint
 msgid "e.g. community-4k"
 msgstr "例如 community-4k"
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Separate saves"
-msgstr "单独存档"
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Off keeps your current saves."
@@ -12452,6 +12503,14 @@ msgid "Takes a little GPU time in daylight."
 msgstr "白天会占用少量 GPU 时间。"
 
 #: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Sharper rear and side car mirrors in motion."
+msgstr "行驶中的车内后视镜和侧后视镜更清晰。"
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Lowers frame rate while driving in first person; no cost on foot."
+msgstr "第一人称驾驶时会降低帧率；步行时没有开销。"
+
+#: apps/pengvin/src/graphics_ui/impact.rs
 msgid ""
 "Reflections in car paint get the soft, slightly rippled look of real clear "
 "coat."
@@ -12464,6 +12523,62 @@ msgstr "占用少量 GPU 时间，车辆占满画面时最多。"
 #: apps/pengvin/src/graphics_ui/impact.rs
 msgid "Higher values make reflections in car paint softer and more rippled."
 msgstr "数值越高，车漆上的反射越柔和、波纹越明显。"
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid ""
+"Buildings and objects swap one detail level for the next in a single step, "
+"so a swap can be easier to notice."
+msgstr "建筑和物体会一步切换到下一个细节层次，因此切换可能更容易被察觉。"
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "The effect on FPS is very small."
+msgstr "对 FPS 的影响很小。"
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Draws raindrops longer, and never too thin to be seen."
+msgstr "把雨滴画得更长，而且不会细到看不见。"
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Takes a little GPU time in heavy rain."
+msgstr "大雨时会占用少量 GPU 时间。"
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid ""
+"Darkens what the sun makes too bright and keeps its detail. Shadows stay as "
+"they are."
+msgstr "压暗被阳光照得过亮的地方并保留细节，阴影保持不变。"
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Costs almost no GPU time."
+msgstr "几乎不占用 GPU 时间。"
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Makes reflections in water brighter, a little by day and more at night."
+msgstr "让水面反射更亮，白天略亮，夜晚更明显。"
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Uses no extra GPU time."
+msgstr "不占用额外的 GPU 时间。"
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Gives clouds ragged edges and finer folds instead of smooth outlines."
+msgstr "让云朵呈现参差的边缘和更细的褶皱，而不是平滑的轮廓。"
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Uses a little GPU time while clouds are in view."
+msgstr "画面中有云时会占用少量 GPU 时间。"
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid ""
+"Replaces the title's own rain, which varies from place to place, with the "
+"same rain everywhere."
+msgstr "用处处一致的降雨取代游戏自带的、各地不同的降雨。"
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid ""
+"The option itself costs little, though more rain on screen can change GPU "
+"load."
+msgstr "此选项本身开销很小，但画面中雨量增多可能改变 GPU 负载。"
 
 #: apps/pengvin/src/gui/bindings.rs
 msgid "Attack"
@@ -13438,8 +13553,28 @@ msgid "shown"
 msgstr "显示"
 
 #: apps/pengvin/src/gui/mod.rs
+msgid "Not used with DLSS Ray Reconstruction."
+msgstr "使用 DLSS 光线重建时不生效。"
+
+#: apps/pengvin/src/gui/mod.rs
+msgid "Requires AMD Ray Regeneration with full-resolution reflections."
+msgstr "需要开启 AMD 光线再生并使用全分辨率反射。"
+
+#: apps/pengvin/src/gui/mod.rs
+msgid "Shows the last {shown} lines."
+msgstr "显示最后 {shown} 行。"
+
+#: apps/pengvin/src/gui/mod.rs
 msgid "Deleted {name}. Backup: {path}"
 msgstr "已删除 {name}。备份：{path}"
+
+#: apps/pengvin/src/gui/mod.rs
+msgid ""
+"{display} is set to {size} at {hz} Hz. The preview’s driver may lose signal "
+"at this refresh rate; lower it in your display settings before switching."
+msgstr ""
+"{display} 当前设为 {size}、{hz} Hz。预览版驱动在此刷新率下可能会失去信号；请"
+"在切换前先在显示设置中调低刷新率。"
 
 #: apps/pengvin/src/gui/mods/browser.rs
 msgid "Cancelled installing {mod}."
@@ -13450,8 +13585,17 @@ msgid "Cancelled updating {mod}."
 msgstr "已取消更新 {mod}。"
 
 #: apps/pengvin/src/gui/preview.rs
-msgid "Building the driver. You are logged out when it’s ready."
-msgstr "正在构建驱动。准备就绪后你将被注销。"
+msgid "Building the kernel module. You are logged out when it’s ready."
+msgstr "正在构建内核模块。完成后当前用户将注销。"
+
+#: apps/pengvin/src/gui/preview.rs
+msgid ""
+"{display} ({size} at {hz} Hz) and {extra} other display(s) may lose signal "
+"on the preview’s driver at these refresh rates; lower them in your display "
+"settings before switching."
+msgstr ""
+"{display}（{size}、{hz} Hz）和另外 {extra} 台显示器在这些刷新率下使用预览版驱"
+"动时可能会失去信号；请在切换前先在显示设置中调低刷新率。"
 
 #: apps/pengvin/src/gui/privacy.rs
 msgid "Test settings"
@@ -13522,8 +13666,65 @@ msgid "It closed the title last time."
 msgstr "上次是它导致游戏关闭。"
 
 #: apps/pengvin/src/gui/view.rs
+msgid "Damaged or incomplete. Restore it from the original files."
+msgstr "已损坏或不完整。请用原始文件还原。"
+
+#: apps/pengvin/src/gui/view.rs
+msgid "Title files"
+msgstr "游戏文件"
+
+#: apps/pengvin/src/gui/view.rs
+msgid ""
+"{count} files are damaged or incomplete. Restore them from the original "
+"files."
+msgstr "有 {count} 个文件已损坏或不完整。请用原始文件还原。"
+
+#: apps/pengvin/src/gui/view.rs
 msgid "Not the original file. The title may not start."
 msgstr "不是原版文件，游戏可能无法启动。"
+
+#: apps/pengvin/src/gui/view.rs
+msgid ""
+"Version {version}, not the title’s own. Restore it from the original files."
+msgstr "版本为 {version}，不是游戏自带的版本。请用原始文件还原。"
+
+#: apps/pengvin/src/gui/view.rs
+msgid "Controller access"
+msgstr "手柄访问权限"
+
+#: apps/pengvin/src/gui/view.rs
+msgid "Install Opus for DualSense Bluetooth audio and haptics."
+msgstr "安装 Opus 以支持 DualSense 蓝牙音频和触觉反馈。"
+
+#: apps/pengvin/src/gui/view.rs
+msgid "Run this on the host for DualSense Bluetooth audio and haptics."
+msgstr "在主机上运行此命令，以支持 DualSense 蓝牙音频和触觉反馈。"
+
+#: apps/pengvin/src/gui/view.rs
+msgid ""
+"Run this inside PengVIn's container for DualSense Bluetooth audio and "
+"haptics."
+msgstr "在 PengVIn 的容器内运行此命令，以支持 DualSense 蓝牙音频和触觉反馈。"
+
+#: apps/pengvin/src/gui/view.rs
+msgid ""
+"Run PengVIn in a Distrobox with libopus.so.0 for DualSense Bluetooth audio "
+"and haptics."
+msgstr ""
+"在装有 libopus.so.0 的 Distrobox 中运行 PengVIn，以支持 DualSense 蓝牙音频和"
+"触觉反馈。"
+
+#: apps/pengvin/src/gui/view.rs
+msgid ""
+"Install libopus.so.0 where PengVIn runs for DualSense Bluetooth audio and "
+"haptics."
+msgstr ""
+"在 PengVIn 运行的环境中安装 libopus.so.0，以支持 DualSense 蓝牙音频和触觉反"
+"馈。"
+
+#: apps/pengvin/src/gui/view.rs
+msgid "{setting} keeps you on NVIDIA’s own driver."
+msgstr "{setting} 让你继续使用 NVIDIA 官方驱动。"
 
 #: apps/pengvin/src/gui/view.rs
 msgid ""
@@ -13575,22 +13776,93 @@ msgid ""
 msgstr ""
 "不建议开启：未检测到可变刷新率，开启后较低帧率会被锁定为刷新率的整数分之一。"
 
+#: apps/pengvin/src/run/driver.rs
+msgid ""
+"This Distrobox was made without NVIDIA's libraries. Remove it and install "
+"PengVIn again, or choose FSR."
+msgstr ""
+"此 Distrobox 创建时未包含 NVIDIA 的库。请删除它并重新安装 PengVIn，或改选 "
+"FSR。"
+
+#: apps/pengvin/src/run/driver.rs
+msgid ""
+"DLSS needs libnvidia-ngx.so.1 from NVIDIA's driver package. Install it, or "
+"choose FSR."
+msgstr "DLSS 需要 NVIDIA 驱动包中的 libnvidia-ngx.so.1。请安装它，或改选 FSR。"
+
 #: apps/pengvin/src/run/nouveau.rs
 msgid "With Secure Boot on, switch the driver in the launcher."
 msgstr "Secure Boot 开启时，请在启动器中切换驱动。"
 
 #: apps/pengvin/src/run/nouveau.rs
 msgid ""
-"The driver did not build. The log is /var/lib/pengvin/nouveau/build.log."
-msgstr "驱动构建失败。日志位于 /var/lib/pengvin/nouveau/build.log。"
+"The kernel module did not build. The log is /var/lib/pengvin/nouveau/"
+"build.log."
+msgstr "内核模块构建失败。日志位于 /var/lib/pengvin/nouveau/build.log。"
+
+#: apps/pengvin/src/run/nouveau.rs
+msgid ""
+"Your desktop can’t use your graphics card: install vulkan-nouveau, or mesa-"
+"vulkan-drivers."
+msgstr "你的桌面无法使用显卡：请安装 vulkan-nouveau 或 mesa-vulkan-drivers。"
+
+#: apps/pengvin/src/run/nouveau.rs
+msgid ""
+"Your desktop can’t use your graphics card: remove {name}, then log in again."
+msgstr "你的桌面无法使用显卡：请移除 {name}，然后重新登录。"
+
+#: apps/pengvin/src/run/nouveau.rs
+msgid ""
+"Your desktop can’t use your graphics card, so the processor draws it slowly."
+msgstr "你的桌面无法使用显卡，因此由处理器缓慢绘制画面。"
 
 #: apps/pengvin/src/run/nouveau.rs
 msgid "The password was wrong, or this account can’t act as administrator."
 msgstr "密码错误，或此账户无法以管理员身份操作。"
 
+#: apps/pengvin/src/run/nouveau.rs
+msgid "The previous driver didn’t come back. Restart your PC."
+msgstr "之前的驱动没有恢复。请重启电脑。"
+
+#: apps/pengvin/src/run/nouveau.rs
+msgid "Your previous driver didn’t start, so NVIDIA’s is running."
+msgstr "之前的驱动没有启动，因此正在使用 NVIDIA 官方驱动。"
+
+#: apps/pengvin/src/run/nouveau.rs
+msgid "Restart your PC, then switch the driver."
+msgstr "请重启电脑，然后再切换驱动。"
+
+#: apps/pengvin/src/run/nouveau.rs
+msgid ""
+"PengVIn couldn’t save the current driver for recovery, so nothing changed."
+msgstr "PengVIn 无法保存当前驱动以便恢复，因此没有做任何更改。"
+
+#: apps/pengvin/src/run/nouveau.rs
+msgid "PengVIn couldn’t use the newer firmware, so nothing changed."
+msgstr "PengVIn 无法使用更新的固件，因此没有做任何更改。"
+
+#: apps/pengvin/src/run/plan.rs
+msgid "DualSense speaker and Bluetooth haptics need a visible hidraw device."
+msgstr "DualSense 扬声器和蓝牙触觉反馈需要可见的 hidraw 设备。"
+
+#: apps/pengvin/src/run/plan.rs
+msgid ""
+"The Opus encoder could not start for DualSense Bluetooth audio and haptics."
+msgstr "用于 DualSense 蓝牙音频和触觉反馈的 Opus 编码器无法启动。"
+
 #: apps/pengvin/src/settings/experiments.rs
 msgid "Turn this off to run compute and graphics work in sequence."
 msgstr "关闭此项可按顺序执行计算和图形工作。"
+
+#: apps/pengvin/src/settings.rs
+msgid ""
+"Steady rain everywhere in wet weather outside missions. Off, the title "
+"decides where it rains."
+msgstr "任务之外的雨天处处持续下雨。关闭时由游戏决定哪里下雨。"
+
+#: apps/pengvin/src/settings.rs
+msgid "Free Roam Rain"
+msgstr "自由漫游降雨"
 
 #: apps/pengvin/src/settings.rs
 msgid "Menu Frame Rate Limit"
@@ -13636,6 +13908,38 @@ msgid ""
 msgstr "被反射的物体在多少米外获得完整效果。"
 
 #: apps/pengvin/src/settings.rs
+msgid "Clearer Rain"
+msgstr "更清晰的雨"
+
+#: apps/pengvin/src/settings.rs
+msgid "Longer raindrops that stay visible farther away."
+msgstr "雨滴更长，在更远处也能看见。"
+
+#: apps/pengvin/src/settings.rs
+msgid "Softer Highlights"
+msgstr "柔和高光"
+
+#: apps/pengvin/src/settings.rs
+msgid "Less glare on sunlit sand, walls and clouds."
+msgstr "减少阳光照射下沙地、墙面和云朵的刺眼反光。"
+
+#: apps/pengvin/src/settings.rs
+msgid "Stronger Water Reflections"
+msgstr "增强水面反射"
+
+#: apps/pengvin/src/settings.rs
+msgid "Brighter reflections in water, most of all at night."
+msgstr "水面反射更亮，夜晚尤为明显。"
+
+#: apps/pengvin/src/settings.rs
+msgid "Detailed Clouds"
+msgstr "精细云朵"
+
+#: apps/pengvin/src/settings.rs
+msgid "Finer shapes and edges in clouds, at a small cost."
+msgstr "云朵的形状和边缘更精细，开销很小。"
+
+#: apps/pengvin/src/settings.rs
 msgid "Smooth Reflection Shadows"
 msgstr "平滑反射阴影"
 
@@ -13652,12 +13956,29 @@ msgid "Sharper shadows in reflections, at a slightly lower frame rate."
 msgstr "反射中的阴影更清晰，帧率略有降低。"
 
 #: apps/pengvin/src/settings.rs
+msgid "Planar Car Mirrors"
+msgstr "平面后视镜"
+
+#: apps/pengvin/src/settings.rs
+msgid ""
+"Sharper rear and side car mirrors in motion, at a lower driving frame rate."
+msgstr "行驶中的车内后视镜和侧后视镜更清晰，但驾驶时帧率会降低。"
+
+#: apps/pengvin/src/settings.rs
 msgid "Realistic Car Paint"
 msgstr "真实车漆"
 
 #: apps/pengvin/src/settings.rs
 msgid "Paint Strength"
 msgstr "车漆强度"
+
+#: apps/pengvin/src/settings.rs
+msgid "Clean Detail Changes"
+msgstr "干净的细节切换"
+
+#: apps/pengvin/src/settings.rs
+msgid "Shows no dots on buildings and objects while they change detail."
+msgstr "建筑和物体切换细节时不显示噪点。"
 
 #: apps/pengvin/src/settings.rs
 msgid "Cutscenes"
@@ -13670,6 +13991,10 @@ msgid ""
 msgstr ""
 "在超宽屏上，“全宽”在两侧显示更多画面，“经典”添加两侧黑边，“填满屏幕”裁掉上下"
 "部分。"
+
+#: apps/pengvin/src/settings.rs
+msgid "Play voices over USB or Bluetooth, with the main output as a fallback."
+msgstr "通过 USB 或蓝牙播放语音，并以主输出作为备用。"
 
 #: apps/pengvin/src/settings.rs
 msgid "Full Width"
@@ -13687,6 +14012,38 @@ msgstr "60 FPS"
 msgid "30 FPS"
 msgstr "30 FPS"
 
+#: apps/pengvin/src/settings.rs
+msgid "Hitch ms"
+msgstr "卡顿阈值 ms"
+
+#: apps/pengvin/src/settings.rs
+msgid "Hitch Before"
+msgstr "卡顿前帧数"
+
+#: apps/pengvin/src/settings.rs
+msgid "Hitch After"
+msgstr "卡顿后帧数"
+
+#: apps/pengvin/src/setup/firmware.rs
+msgid "Downloading NVIDIA’s firmware…"
+msgstr "正在下载 NVIDIA 固件…"
+
+#: apps/pengvin/src/setup/firmware.rs
+msgid "Unpacking NVIDIA’s firmware…"
+msgstr "正在解压 NVIDIA 固件…"
+
+#: apps/pengvin/src/setup/mesa.rs
+msgid "Rebuilding the graphics driver after a system update…"
+msgstr "系统更新后正在重新构建显卡驱动…"
+
+#: apps/pengvin/src/setup/mesa.rs
+msgid "Updating the graphics driver for this version…"
+msgstr "正在为此版本更新显卡驱动…"
+
+#: apps/pengvin/src/setup/mesa.rs
+msgid "Building the graphics driver…"
+msgstr "正在构建显卡驱动…"
+
 #: apps/pengvin/src/setup/nouveau.rs
 msgid "The kernel’s source on this PC was changed. Set up the preview again."
 msgstr "此电脑上的内核源码已被更改。请重新设置预览版。"
@@ -13696,6 +14053,18 @@ msgid ""
 "Install them outside the Distrobox. If your system is immutable, restart the "
 "computer afterwards."
 msgstr "请在 Distrobox 之外安装。如果你的系统是不可变系统，安装后请重启电脑。"
+
+#: crates/pengvin-core/src/hud.rs
+msgid "Top Middle"
+msgstr "中上"
+
+#: crates/pengvin-core/src/hud.rs
+msgid "Bottom Middle"
+msgstr "中下"
+
+#: crates/pengvin-vk/src/settings.rs
+msgid "Sampled"
+msgstr "采样"
 
 #: crates/rico/src/settings.rs
 msgid "Arrows D-pad"

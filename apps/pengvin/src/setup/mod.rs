@@ -2,6 +2,7 @@ pub mod dlssnr;
 pub mod mesa;
 mod kernels;
 mod mfg;
+pub mod firmware;
 pub mod nouveau;
 mod nvidia;
 mod rr;
@@ -13,6 +14,7 @@ use pengvin_core::diagnostics::StartupStep;
 use pengvin_game::resolution::Upscaler;
 use pengvin_gpu::external::dlss;
 use sdk::Sdk;
+pub use nvidia::d4r_installed;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -512,6 +514,10 @@ fn install_with_model(
             "setup under sudo would leave {deps} owned by root: run it as yourself"
         )));
     }
+    // DLSS brings FSR along, which would be downloaded first. Among other steps it waits for its turn.
+    if steps == [Step::Dlss] && let Some(why) = dlss_refusal(settings) {
+        return Err(Failure::Config(why.into()));
+    }
     std::fs::create_dir_all(deps).at(deps)?;
     let holder = Holder {
         pid: std::process::id(),
@@ -525,6 +531,7 @@ fn install_with_model(
         if crate::run::child::stopped() {
             return Err(Failure::Tool("Installation cancelled".into()));
         }
+        reporter.step(step);
         *current = match step {
             Step::Dlssnr => StartupStep::Setup,
             Step::Mesa | Step::Nouveau => StartupStep::Mesa,

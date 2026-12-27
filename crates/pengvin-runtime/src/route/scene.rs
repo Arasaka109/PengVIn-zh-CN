@@ -12,7 +12,7 @@ use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
 use super::hold::Hold;
-use super::tour::{self, AFTER_TICKS, Machine, PULLED_M, PULLED_TRIES, Ready, Stop};
+use super::tour::{self, AFTER_TICKS, ARRIVE_M, Machine, PULLED_TRIES, Ready, Stop};
 use super::{End, World, stamp};
 
 /// A shot not written in this long loses the run: the presenter stopped presenting, or the read never came back.
@@ -23,6 +23,9 @@ const TAKE_MOST_MS: u128 = 600_000;
 const SOON_TICKS: u32 = 60;
 
 const AWAY_TICKS: u32 = 30;
+
+/// A player farther than this from the stop is not there any more.
+pub const AWAY_M: f32 = ARRIVE_M;
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Step {
@@ -280,13 +283,14 @@ enum Doing {
     World(u32),
     Next,
     Go(Box<Machine>),
-    Wait { until_ms: u128 },
+    Wait { until_ms: u128, verified: bool },
     Task(u32),
     Shot { name: String, since_ms: u128 },
     Take { name: String, since_ms: u128 },
     Done,
 }
 
+const SETTLE_MS: u128 = 500;
 static NUDGE_UNTIL: AtomicU64 = AtomicU64::new(0);
 
 pub(super) fn camera_nudge() -> bool {
@@ -303,6 +307,12 @@ pub fn on_dwell(listener: fn(bool)) {
 pub struct Tick<'a> {
     pub task: u32,
     pub camera: Option<[[f32; 3]; 2]>,
+    /// How far the player is from the stop, until they walk.
+    pub away_m: Option<f32>,
+    /// The player is away from the stop and about to be put back.
+    pub astray: bool,
+    /// Times the scene has put the player back so far.
+    pub placed: u32,
     world: &'a dyn World,
 }
 
@@ -375,6 +385,8 @@ pub(crate) struct Scene {
     place: Option<Stop>,
     away: u32,
     pulled: u8,
+    placed: u32,
+    arrived_ms: u128,
     then: Option<(u32, bool)>,
     ready: Ready,
     dwell_ms: u128,
@@ -384,6 +396,7 @@ pub(crate) struct Scene {
     ms: fn() -> u128,
     over: fn() -> bool,
     hold: Hold,
+    ticks: u64,
 }
 
 impl Scene {
@@ -395,8 +408,8 @@ impl Scene {
         Scene {
             after: if steps.first() == Some(&Step::Soon) { SOON_TICKS } else { AFTER_TICKS },
             places_player: steps.iter().any(|step| matches!(step, Step::Go(_))),
-            steps, next: 0, doing: Doing::World(0), place: None, away: 0, pulled: 0, then: None, ready: Ready::default(), dwell_ms, waited_ms: 0,
-            shots: shots.to_path_buf(), asks, ms, over, hold: Hold::default(),
+            steps, next: 0, doing: Doing::World(0), place: None, away: 0, pulled: 0, placed: 0, arrived_ms: 0, then: None, ready: Ready::default(), dwell_ms, waited_ms: 0,
+            shots: shots.to_path_buf(), asks, ms, over, hold: Hold::default(), ticks: 0,
         }
     }
 
@@ -421,6 +434,10 @@ impl Scene {
             }
         }
         self.hold.tick(world);
+        self.ticks += 1;
+        if !matches!(self.doing, Doing::World(_)) {
+            super::keep_police_away(self.ticks, world);
+        }
         let end = self.step(frame, world, nudge_until);
         if end.is_some() {
             self.hold.release(world);
@@ -432,15 +449,16 @@ impl Scene {
     fn put_back(&mut self, task: u32, frame: u32, world: &dyn World) -> bool {
         let Some(stop) = self.place.as_ref().filter(|_| self.pulled < PULLED_TRIES) else { return false };
         let at = world.coords(world.player());
-        self.away = if stop.away(at) > PULLED_M { self.away + 1 } else { 0 };
+        self.away = if stop.away(at) > AWAY_M { self.away + 1 } else { 0 };
         if self.away < AWAY_TICKS {
             return false;
         }
         self.away = 0;
         self.pulled += 1;
+        self.placed += 1;
         tracing::info!(
-            "script scene: the title moved the player away from {} to {at:?} during task {task}; placing again ({}/{PULLED_TRIES}), {}",
-            stop.name, self.pulled, stamp(frame)
+            "script scene: the title moved the player away from {} at {:?} to {at:?} during task {task}, {} s after the arrival; placing again ({}/{PULLED_TRIES}), {}",
+            stop.name, stop.at(), (self.ms)().saturating_sub(self.arrived_ms) / 1000, self.pulled, stamp(frame)
         );
         self.then = Some((task, self.hold.frozen()));
         self.doing = Doing::Go(Box::new(Machine::go(stop.clone(), self.ms)));
@@ -492,7 +510,7 @@ impl Scene {
                                 listener(true);
                             }
                             self.waited_ms += ms;
-                            self.doing = Doing::Wait { until_ms: now + ms };
+                            self.doing = Doing::Wait { until_ms: now + ms, verified: false };
                         }
                         Step::Task(task) => {
                             tracing::info!("script scene: task {task}, {}", stamp(frame));
@@ -542,12 +560,13 @@ impl Scene {
                         self.doing = Doing::Done;
                         return None;
                     }
+                    self.arrived_ms = (self.ms)();
                     self.doing = self.then.take().map_or(Doing::Next, |(task, frozen)| {
                         self.hold.set_frozen(frozen);
                         Doing::Task(task)
                     });
                 }
-                Doing::Wait { until_ms } => {
+                Doing::Wait { until_ms, verified } => {
                     let now = (self.ms)();
                     // A scene that placed the player keeps the camera behind them. Frozen waits also
                     // need a fixed view so the title's idle camera cannot exhaust the streaming pool.
@@ -559,20 +578,40 @@ impl Scene {
                         let elapsed = self.waited_ms.saturating_sub(until_ms.saturating_sub(now));
                         super::advance((elapsed * 1000 / self.dwell_ms.max(1)) as u32);
                     }
-                    if now < *until_ms {
-                        return None;
-                    }
                     if let Some(listener) = DWELL.get() {
-                        if let Err(why) = world.observe(super::Scene::Visit) {
-                            return Some(End::Lost(why));
+                        let deadline = *until_ms + 2_000;
+                        let recovering = TASK.get().is_some() && now < deadline;
+                        let last = u128::from(nudge_until.load(Ordering::Relaxed));
+                        if !*verified && recovering && now < *until_ms && now + SETTLE_MS >= *until_ms
+                            && now >= self.arrived_ms + SETTLE_MS
+                            && (last == 0 || now >= last + SETTLE_MS)
+                        {
+                            *verified = world.observe(super::Scene::Visit).is_ok();
+                        }
+                        if now < *until_ms {
+                            return None;
+                        }
+                        if recovering && last > *until_ms && now < last + SETTLE_MS {
+                            return None;
+                        }
+                        if !*verified && let Err(why) = world.observe(super::Scene::Visit) {
+                            if !recovering {
+                                return Some(End::Lost(why));
+                            }
+                            hold_view(world, nudge_until, now, deadline);
+                            return None;
                         }
                         listener(false);
+                    } else if now < *until_ms {
+                        return None;
                     }
                     self.doing = Doing::Next;
                 }
                 Doing::Task(task) => {
                     let task = *task;
-                    if walking().is_none() {
+                    if walking().is_some() {
+                        self.place = None;
+                    } else {
                         if self.put_back(task, frame, world) {
                             return None;
                         }
@@ -581,7 +620,8 @@ impl Scene {
                     let Some(run) = TASK.get() else {
                         return Some(End::Lost(format!("task {task}: this run has no tasks")));
                     };
-                    match run(Tick { task, camera: world.camera(), world }) {
+                    let away_m = self.place.as_ref().map(|stop| stop.away(world.coords(world.player())));
+                    match run(Tick { task, camera: world.camera(), away_m, astray: self.away > 0, placed: self.placed, world }) {
                         Ok(At::Done) => self.doing = Doing::Next,
                         Ok(At::Measuring) => return None,
                         Ok(At::Between) => {
@@ -628,7 +668,6 @@ impl Scene {
 
 fn hold_view(world: &dyn World, nudge_until: &AtomicU64, now: u128, until_ms: u128) {
     world.cam_relative(0.0, -0.15, 1.0);
-    const SETTLE_MS: u128 = 500;
     let stop = now + super::CAMERA_NUDGE_MS;
     let previous = nudge_until.load(Ordering::Relaxed);
     if stop + SETTLE_MS < until_ms && stop >= u128::from(previous) + super::CAMERA_INTERVAL_MS {

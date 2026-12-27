@@ -104,8 +104,11 @@ impl Driver {
     }
 
     pub fn meson(self, build_id: &str) -> impl Iterator<Item = String> {
-        let id = (self == Self::Radv).then(|| format!("-Dradv-build-id={build_id}"));
-        self.flags().into_iter().chain(self.own_flags().iter().copied()).map(str::to_owned).chain(id)
+        let id = match self {
+            Self::Radv => format!("-Dradv-build-id={build_id}"),
+            Self::Nvk => format!("-Dnvk-build-id={build_id}"),
+        };
+        self.flags().into_iter().chain(self.own_flags().iter().copied()).map(str::to_owned).chain(std::iter::once(id))
     }
 }
 

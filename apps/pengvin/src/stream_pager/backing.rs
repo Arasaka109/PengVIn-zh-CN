@@ -64,7 +64,8 @@ pub(crate) trait Views {
     fn free_ram(&mut self, _at: usize, _len: usize) -> bool {
         false
     }
-    fn keep_from_card(&mut self, _at: usize, _len: usize, _kept: bool) {}
+    /// Marks the card's view `[at, at + len)` of a chunk in RAM at `cpu` as one the card does not read.
+    fn keep_from_card(&mut self, _at: usize, _len: usize, _kept: bool, _cpu: usize) {}
     /// Moves the card's view of the whole block at window-B address `b` (shown at B) to card
     /// memory.
     fn bind_vram(&mut self, b: usize) -> pengvin_gpu::pager_vram::Bind;
@@ -353,8 +354,8 @@ impl Views for UnifiedMemory {
         mem::decommit(at, len).is_ok()
     }
 
-    fn keep_from_card(&mut self, at: usize, len: usize, kept: bool) {
-        um::keep_from_card(at, len, kept);
+    fn keep_from_card(&mut self, at: usize, len: usize, kept: bool, cpu: usize) {
+        um::keep_from_card(at, len, kept, cpu);
     }
 
     fn bind_vram(&mut self, b: usize) -> pengvin_gpu::pager_vram::Bind {
@@ -1059,7 +1060,7 @@ impl<V: Views> ProviderBacking<V> {
                     self.counts.calls += 1;
                     let committed = self.views.commit_ram(at, len);
                     if committed {
-                        self.views.keep_from_card(twin, len, true);
+                        self.views.keep_from_card(twin, len, true, at);
                         self.views.handed_again(at, len);
                     }
                     committed
@@ -1659,7 +1660,7 @@ pub(crate) fn retire<V: Views>(views: &mut V, detached: Detached) -> Result<(), 
     if let Some(pool) = detached.pool {
         views.discard(pool);
     } else {
-        views.keep_from_card(detached.twin, detached.range.len(), false);
+        views.keep_from_card(detached.twin, detached.range.len(), false, detached.range.start);
     }
     detached.retiring.remove(&detached.range);
     Ok(())

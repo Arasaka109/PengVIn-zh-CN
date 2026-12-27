@@ -761,11 +761,9 @@ fn absorb_pending_clears(
         return (color_clears, depth_clear);
     }
     let color_count = rtvs.len().min(8);
-    let mut remaining = Vec::new();
-    for pc in pending.drain(..) {
+    pending.retain(|pc| {
         if pc.att.width != w || pc.att.height != h || pc.layers() != layers {
-            remaining.push(pc);
-            continue;
+            return true;
         }
         if !pc.depth {
             let mut matched = None;
@@ -786,18 +784,17 @@ fn absorb_pending_clears(
                 && color_clears[idx].is_none()
             {
                 color_clears[idx] = Some(pc.value);
-                continue;
+                return false;
             }
         } else if let Some(bound) = dsv
             && bound.view == pc.att.view
             && depth_clear.is_none()
         {
             depth_clear = Some((pc.aspect, pc.value));
-            continue;
+            return false;
         }
-        remaining.push(pc);
-    }
-    *pending = remaining;
+        true
+    });
     (color_clears, depth_clear)
 }
 
@@ -1341,7 +1338,6 @@ struct BindPoint {
     mesh_user: Option<pipeline::StageUser>,
     cull: (u32, u32),
     depth_bounds: bool,
-    vrs_mode: pipeline::VrsMode,
     depth_bias: (f32, f32, f32),
     root_obj: usize,
     root: RootPlan,
@@ -1370,7 +1366,6 @@ impl Default for BindPoint {
             mesh_user: None,
             cull: (0, 0),
             depth_bounds: false,
-            vrs_mode: pipeline::VrsMode::Auto,
             depth_bias: (0.0, 0.0, 0.0),
             root_obj: 0,
             root: RootPlan::new(None, 0),
@@ -1409,34 +1404,6 @@ fn decode_d3d12_shading_rate(rate: u32) -> [u32; 2] {
     let w = 1u32 << ((rate >> 2) & 3).min(1);
     let h = 1u32 << (rate & 3).min(1);
     [w, h]
-}
-
-#[inline]
-fn fast_lighting_vrs_rate(
-    targets: &pipeline::Targets,
-    vrs_mode: pipeline::VrsMode,
-    fast_lighting: bool,
-) -> [u32; 2] {
-    use crate::vk::ffi::VK_FORMAT_R16G16B16A16_SFLOAT;
-    if !fast_lighting || targets.samples != 1 {
-        return [1, 1];
-    }
-    match vrs_mode {
-        pipeline::VrsMode::FullRes => [1, 1],
-        pipeline::VrsMode::Auto => {
-            // Apply 2x2 hardware VRS to rgba16f forward transparency, local/volumetric light, particle and
-            // subsurface passes (1 or 2 color targets with an active depth buffer), while keeping depth
-            // edges, G-buffer geometry and deferred resolves (`FullRes`) at 1x1.
-            if targets.depth != 0
-                && matches!(targets.count, 1 | 2)
-                && targets.colors[0] == VK_FORMAT_R16G16B16A16_SFLOAT
-            {
-                [2, 2]
-            } else {
-                [1, 1]
-            }
-        }
-    }
 }
 
 #[inline]
@@ -1720,8 +1687,6 @@ pub(crate) struct CommandList {
     shading_rate: [u32; 2],
     /// True when the Vulkan device enabled `VK_KHR_fragment_shading_rate` (`cmd_set_fragment_shading_rate`).
     vrs_active: bool,
-    /// Snapshot of `settings().fast_lighting` refreshed at list reset / `ClearState`.
-    fast_lighting: bool,
 
     #[cfg(feature = "frame-work")]
     work: Option<Box<work::List>>,
@@ -1750,6 +1715,7 @@ pub(crate) struct CommandList {
     compute_resolved: Resolved<bool, COMPUTE_RESOLVED>,
     graphics_resolved: Resolved<pipeline::Targets, GRAPHICS_RESOLVED>,
     resolved_epoch: u64,
+    road_bias: i16,
     readback: ReadbackListState,
     binds: Arc<super::last_binds::Binds>,
     pen: Pen,
@@ -2235,6 +2201,12 @@ impl CommandList {
             self.compute_resolved.reset_recording();
             self.graphics_resolved.reset_recording();
         }
+        // The kept pipelines are not found by their mip bias, so a new one has to drop them.
+        let road_bias = super::road_detail::mip_bias();
+        if road_bias != self.road_bias {
+            self.graphics_resolved.clear();
+            self.road_bias = road_bias;
+        }
         self.put = std::ptr::null_mut();
         self.limit = std::ptr::null_mut();
         self.limit_draw = std::ptr::null_mut();
@@ -2380,7 +2352,6 @@ impl CommandList {
         self.depth_bias = None;
         self.shading_rate = [1, 1];
         self.vrs_active = backend::get().is_some_and(|vk| vk.fns.cmd_set_fragment_shading_rate.is_some());
-        self.fast_lighting = crate::settings::settings().fast_lighting;
         if !self.vrs_active {
             self.dynamic_dirty &= !DYN_VRS;
         }
@@ -2466,7 +2437,13 @@ impl CommandList {
         if self.pending_clears.is_empty() {
             return;
         }
-        let clears = std::mem::take(&mut self.pending_clears);
+        let mut clears = std::mem::take(&mut self.pending_clears);
+        self.record_clears(&clears);
+        clears.clear();
+        self.pending_clears = clears;
+    }
+
+    fn record_clears(&mut self, mut rest: &[PendingClear]) {
         if self.cmd == 0 {
             return;
         }
@@ -2474,7 +2451,6 @@ impl CommandList {
             return;
         };
         self.stray();
-        let mut rest = &clears[..];
         while !rest.is_empty() {
             let (pass, after) = rest.split_at(clears_in_one_pass(rest));
             rest = after;
@@ -2582,9 +2558,6 @@ impl CommandList {
         self.targets.depth = read.0.format;
         self.targets.stencil = 0;
         self.graphics.resolved = UNRESOLVED;
-        if self.vrs_active {
-            self.dynamic_dirty |= DYN_VRS;
-        }
     }
 
     fn clear_in_twin(&mut self, att: &BoundAttachment, aspect: u32, value: VkClearValue, rects: &[VkRect2D]) -> bool {
@@ -2615,9 +2588,6 @@ impl CommandList {
         self.read_depth = None;
         self.targets = rendering_targets(&self.rtvs[..self.rtv_count], self.dsv);
         self.graphics.resolved = UNRESOLVED;
-        if self.vrs_active {
-            self.dynamic_dirty |= DYN_VRS;
-        }
     }
 
     fn resolve_with_depth(&mut self, mut resolve: impl FnMut(&mut Self) -> bool) -> bool {
@@ -2806,16 +2776,6 @@ impl CommandList {
         }
     }
 
-    #[inline]
-    fn draw_rate(&self) -> [u32; 2] {
-        let fast = fast_lighting_vrs_rate(
-            &self.targets,
-            self.graphics.vrs_mode,
-            self.fast_lighting,
-        );
-        [self.shading_rate[0].max(fast[0]), self.shading_rate[1].max(fast[1])]
-    }
-
     fn deferred_dynamic(&self, mesh: bool) -> u16 {
         (u16::from(mesh) * DYN_TOPOLOGY)
             | (u16::from(self.targets.stencil == 0) * DYN_STENCIL)
@@ -2927,12 +2887,7 @@ impl CommandList {
             if dirty & DYN_VRS != 0
                 && let Some(f) = fns.cmd_set_fragment_shading_rate
             {
-                let fl = fast_lighting_vrs_rate(
-                    &self.targets,
-                    self.graphics.vrs_mode,
-                    self.fast_lighting,
-                );
-                let rate = [self.shading_rate[0].max(fl[0]), self.shading_rate[1].max(fl[1])];
+                let rate = self.shading_rate;
                 if a.vrs != Some(rate) {
                     let size = VkExtent2D { width: rate[0], height: rate[1] };
                     let ops = [crate::vk::ffi::VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR; 2];
@@ -2989,12 +2944,6 @@ impl CommandList {
                 if point.depth_bounds != pso.depth_bounds {
                     point.depth_bounds = pso.depth_bounds;
                     dyn_dirty |= DYN_DEPTH_BOUNDS;
-                }
-                if point.vrs_mode != pso.vrs_mode {
-                    point.vrs_mode = pso.vrs_mode;
-                    if self.vrs_active {
-                        dyn_dirty |= DYN_VRS;
-                    }
                 }
                 if (point.depth_bias.0.to_bits(), point.depth_bias.1.to_bits(), point.depth_bias.2.to_bits())
                     != (pso.depth_bias.0.to_bits(), pso.depth_bias.1.to_bits(), pso.depth_bias.2.to_bits())
@@ -3693,7 +3642,7 @@ impl CommandList {
         let DrawCall::Indirect { kind: indirect::ARG_DISPATCH_MESH, range, count, max: 1 } = call else { return false };
         let Some(rows) = &self.mesh_rows else { return false };
         let deferred = self.targets.count == 6;
-        let quad_mask = if self.pipeline_after_mask { sample_mask::ALL } else { self.sample_mask };
+        let quad_mask = self.quad_mask();
         if rows.serial != pso.serial || rows.quad_mask != quad_mask
             || !self.rendering || self.graphics.resolved == UNRESOLVED
             || self.dynamic_dirty & !self.deferred_dynamic(true) != 0
@@ -3896,7 +3845,25 @@ impl CommandList {
         }
     }
 
+    fn quad_mask(&self) -> u64 {
+        if self.pipeline_after_mask {
+            sample_mask::ALL
+        } else if matches!(self.targets.count, 0 | 6) {
+            sample_mask::detail_change(self.sample_mask, self.targets.samples)
+        } else {
+            self.sample_mask
+        }
+    }
+
+    /// The draw is of the level of detail that clean detail changes leave out.
+    fn left_out(&self) -> bool {
+        self.sample_mask != sample_mask::NONE && self.quad_mask() == sample_mask::NONE
+    }
+
     fn draw_bound(&mut self, pso: &pipeline::PipelineState, mesh: bool, call: DrawCall) {
+        if self.left_out() {
+            return;
+        }
         if pso.mesh != mesh {
             if mesh {
                 warn_once!("a mesh dispatch with a vertex pipeline bound is skipped");
@@ -3925,7 +3892,7 @@ impl CommandList {
                 if count.address == 0 && range.size == 12 => Some(range.address),
             _ => None,
         };
-        let quad_mask = if self.pipeline_after_mask { sample_mask::ALL } else { self.sample_mask };
+        let quad_mask = self.quad_mask();
         if mesh && mesh::native(vk) && self.continue_meshes(vk, pso, call, quad_mask) {
             self.note_draw(pso, call);
             return;
@@ -4263,6 +4230,9 @@ impl CommandList {
         }));
         let filtered = rr::record(cmd, global, pass, role, retrace);
         if filtered {
+            if role == Role::Resolving && crate::planar_mirror::is_active() {
+                let _ = crate::planar_mirror::composite_after_denoise(vk, cmd, global, pass, 18);
+            }
             self.pen.own(cmd, *b"RRGN", pso.compute_program_id().unwrap_or_default());
             self.rest();
             self.compute_clobbered();
@@ -4423,6 +4393,15 @@ impl CommandList {
             && let Some(step) = crate::external::raw::step(c2_program)
             && crate::external::raw::record(self.cmd, self.compute_user[4], self.compute_user[5], step)
         {
+            if matches!(step, crate::external::raw::Step::Resolve(crate::external::raw::Layer::Opaque)) {
+                let _ = crate::planar_mirror::composite_after_denoise(
+                    vk,
+                    self.cmd,
+                    self.compute_user[4],
+                    self.compute_user[5],
+                    17,
+                );
+            }
             self.foreign = true;
             self.pen.own(self.cmd, *b"RRAW", c2_program);
             self.compute_clobbered();
@@ -4430,14 +4409,26 @@ impl CommandList {
         }
         if special
             && let Some(step) = super::light_cache::step(c2_program)
-            && super::light_cache::record(vk, self.cmd, step, [4, 5, 6].map(|at| self.compute_user[at]))
         {
-            self.foreign = true;
-            self.pen.own(self.cmd, *b"LITE", c2_program);
-            self.compute.bound = None;
-            self.cmd_pushed_bytes = 0;
-            self.cmd_pushed_pso = 0;
-            self.dirty_stages.mark_all();
+            let mut ran = false;
+            if matches!(step, super::light_cache::Step::Reflected { .. })
+                && self.compute_user[6] == 0
+                && crate::host_rt::ray_tracing()
+                && crate::planar_mirror::reset_worklist(vk, self.cmd)
+            {
+                ran = true;
+            }
+            if super::light_cache::record(vk, self.cmd, step, [4, 5, 6].map(|at| self.compute_user[at])) {
+                self.pen.own(self.cmd, *b"LITE", c2_program);
+                ran = true;
+            }
+            if ran {
+                self.foreign = true;
+                self.compute.bound = None;
+                self.cmd_pushed_bytes = 0;
+                self.cmd_pushed_pso = 0;
+                self.dirty_stages.mark_all();
+            }
         }
         let unbound = self.compute.bound.is_none();
         if unbound {
@@ -4496,7 +4487,7 @@ impl CommandList {
         self.push_compute_roots(vk, None);
         self.push_measured(vk);
         if special {
-            if crate::external::raw::offered() && pengvin_shader::spirv::raw_reflection_program(c2_program) {
+            if pengvin_shader::spirv::raw_reflection_program(c2_program) {
                 self.push_at(vk, pengvin_shader::spirv::RAW_REFLECTION_FRAME as usize, &[crate::external::raw::word_for(c2_program)]);
             }
             if crate::external::raw::light_program(c2_program) {
@@ -4577,6 +4568,39 @@ impl CommandList {
             if let Some(mark) = mark { super::dispatch_time::end(vk, self.cmd, mark); }
         } else if threads.is_some() || !(self.swarm_filled(vk, call) || self.launch_filled(vk, call)) {
             self.emit_call(vk, self.cmd, call, programs, root_args.as_ref());
+        }
+        if special
+            && crate::planar_mirror::is_active()
+            && ((matches!(
+                crate::external::raw::step(c2_program),
+                Some(crate::external::raw::Step::Resolve(crate::external::raw::Layer::Opaque))
+            ) && crate::planar_mirror::composite_after_denoise(
+                vk,
+                self.cmd,
+                self.compute_user[4],
+                self.compute_user[5],
+                17,
+            )) || (crate::external::rr::Role::of(c2_program) == Some(crate::external::rr::Role::Resolving)
+                && crate::planar_mirror::composite_after_denoise(
+                    vk,
+                    self.cmd,
+                    self.compute_user[4],
+                    self.compute_user[5],
+                    18,
+                )) || (crate::external::rr::Role::of(c2_program) == Some(crate::external::rr::Role::Settling)
+                && crate::planar_mirror::composite_after_settling(
+                    vk,
+                    self.cmd,
+                    self.compute_user[5],
+                )) || (c2_program == crate::planar_mirror::TAA2_RESOLVE
+                && crate::planar_mirror::composite_after_taa(
+                    vk,
+                    self.cmd,
+                    self.compute_user[5],
+                )))
+        {
+            self.foreign = true;
+            self.compute_clobbered();
         }
     }
 
@@ -5084,7 +5108,13 @@ impl CommandList {
         let Some(made) = resource::made(res) else {
             return;
         };
-        let layers = super::texture_layers::over(&made.desc);
+        let layers = super::texture_layers::over(
+            made.desc.dimension,
+            made.desc.sample_count,
+            made.desc.format,
+            made.desc.width,
+            made.desc.height,
+        );
         if layers.is_empty() {
             return;
         }
@@ -5348,7 +5378,6 @@ impl CommandList {
             depth_bias: None,
             shading_rate: [1, 1],
             vrs_active: false,
-            fast_lighting: false,
             #[cfg(feature = "frame-work")]
             work: None,
             #[cfg(feature = "frame-work")]
@@ -5376,6 +5405,7 @@ impl CommandList {
             compute_resolved: Resolved::new(),
             graphics_resolved: Resolved::new(),
             resolved_epoch: pipeline::release_epoch(),
+            road_bias: super::road_detail::mip_bias(),
             readback: ReadbackListState::default(),
             binds: super::last_binds::Binds::kept(),
             pen: Pen::default(),
@@ -5941,9 +5971,6 @@ extern "win64" fn targets(this: This, count: u32, rtv_handles: *const u64, singl
     if l.targets != next_targets {
         l.targets = next_targets;
         l.graphics.resolved = UNRESOLVED;
-        if l.vrs_active {
-            l.dynamic_dirty |= DYN_VRS;
-        }
     }
     l.targets_dirty_cleared = false;
 }

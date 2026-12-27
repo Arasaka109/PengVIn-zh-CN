@@ -146,6 +146,10 @@ msgid "Use NVIDIA’s driver"
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
+msgid "Set to Auto"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
 msgid "Choose folder…"
 msgstr ""
 
@@ -230,6 +234,10 @@ msgid "Needs Linux 7.2, 7.3 or 7.4."
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
+msgid "Your card needs newer firmware."
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
 msgid "Needs a driver update."
 msgstr ""
 
@@ -238,11 +246,23 @@ msgid "NVIDIA’s driver comes back in 3 minutes."
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
+msgid "A setting keeps you on NVIDIA’s own driver."
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Expect crashes, broken graphics and low frame rates."
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
 msgid "Not ready to play."
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Switch to Nightly"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Get the firmware"
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
@@ -310,11 +330,11 @@ msgid "Profile name"
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "Own saves"
+msgid "Separate saves"
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "Separate from other profiles"
+msgid "Apart from other profiles"
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
@@ -922,6 +942,22 @@ msgid "Switch and log out"
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
+msgid "Get newer firmware from NVIDIA?"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Your card didn’t start on the preview’s driver, and newer firmware may fix that (420 MB)."
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Read NVIDIA’s license agreement"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Accept license and download"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
 msgid "Driver, upscalers, and runtime components"
 msgstr ""
 
@@ -935,6 +971,10 @@ msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Don’t show again"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "The graphics driver the title runs on. Required on NVIDIA cards."
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
@@ -979,6 +1019,10 @@ msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Frame generation for any card, in beta."
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Required on NVIDIA"
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
@@ -1055,6 +1099,10 @@ msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Drivers, upscalers and frame generation PengVIn can install for you. Install what your card can use, or skip and come back to it from the home page."
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "On an NVIDIA card the title needs Patched NVK and the Nouveau module to run. Everything else is optional."
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
@@ -1162,6 +1210,10 @@ msgid "PengVIn is up to date"
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
+msgid "Not checked for updates yet"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
 msgid "{date} · {subject}. Older builds may not support channel switching."
 msgstr ""
 
@@ -1174,11 +1226,15 @@ msgid "Roll back and restart"
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
+msgid "Check again"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
 msgid "Try again"
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "Check again"
+msgid "Check for updates"
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
@@ -1703,10 +1759,6 @@ msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "e.g. community-4k"
-msgstr ""
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Separate saves"
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
@@ -2859,30 +2911,6 @@ msgstr ""
 
 #: crates/pengvin-gui/ui/optimizer.slint
 msgid "Save profile"
-msgstr ""
-
-#: crates/pengvin-gui/ui/pick.slint
-msgid "Pick a save to start from."
-msgstr ""
-
-#: crates/pengvin-gui/ui/pick.slint
-msgid "Playthrough"
-msgstr ""
-
-#: crates/pengvin-gui/ui/pick.slint
-msgid "No saves in this playthrough yet."
-msgstr ""
-
-#: crates/pengvin-gui/ui/pick.slint
-msgid "Up / Down: Save    Left / Right, LB / RB: Playthrough    A: Load    B: Cancel"
-msgstr ""
-
-#: crates/pengvin-gui/ui/pick.slint
-msgid "↑ / ↓: Save    ← / →: Playthrough    Enter: Load    Esc: Cancel"
-msgstr ""
-
-#: crates/pengvin-gui/ui/pick.slint
-msgid "Load"
 msgstr ""
 
 #: crates/pengvin-gui/ui/privacy.slint
@@ -4494,6 +4522,14 @@ msgid "Takes a little GPU time in daylight."
 msgstr ""
 
 #: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Sharper rear and side car mirrors in motion."
+msgstr ""
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Lowers frame rate while driving in first person; no cost on foot."
+msgstr ""
+
+#: apps/pengvin/src/graphics_ui/impact.rs
 msgid "Reuses light in shade and rough reflections, which can lag behind changes."
 msgstr ""
 
@@ -4530,6 +4566,14 @@ msgid "Longer distances cost more CPU and GPU time on tree-lined roads."
 msgstr ""
 
 #: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Buildings and objects swap one detail level for the next in a single step, so a swap can be easier to notice."
+msgstr ""
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "The effect on FPS is very small."
+msgstr ""
+
+#: apps/pengvin/src/graphics_ui/impact.rs
 msgid "Hides small props earlier, so street clutter may pop in as you approach."
 msgstr ""
 
@@ -4562,6 +4606,22 @@ msgid "Disabling the distortion can save a little GPU time in hot scenes."
 msgstr ""
 
 #: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Draws raindrops longer, and never too thin to be seen."
+msgstr ""
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Takes a little GPU time in heavy rain."
+msgstr ""
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Darkens what the sun makes too bright and keeps its detail. Shadows stay as they are."
+msgstr ""
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Costs almost no GPU time."
+msgstr ""
+
+#: apps/pengvin/src/graphics_ui/impact.rs
 msgid "Calms the grain in water reflections, most of all in water far away."
 msgstr ""
 
@@ -4570,11 +4630,27 @@ msgid "Uses a little more GPU time when water fills the screen."
 msgstr ""
 
 #: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Makes reflections in water brighter, a little by day and more at night."
+msgstr ""
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Uses no extra GPU time."
+msgstr ""
+
+#: apps/pengvin/src/graphics_ui/impact.rs
 msgid "Filter evens out the blocky pattern in fog and smoke. On AMD cards it also keeps them off the edges of what stands in them, and Full renews them in every frame wherever they change, so moving light breaks up less."
 msgstr ""
 
 #: apps/pengvin/src/graphics_ui/impact.rs
 msgid "Filter costs very little GPU time. Full uses more, in clear weather too and most of all in fog."
+msgstr ""
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Gives clouds ragged edges and finer folds instead of smooth outlines."
+msgstr ""
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Uses a little GPU time while clouds are in view."
 msgstr ""
 
 #: apps/pengvin/src/graphics_ui/impact.rs
@@ -5234,6 +5310,14 @@ msgid "The option itself costs little, though the new view can change GPU load."
 msgstr ""
 
 #: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Replaces the title's own rain, which varies from place to place, with the same rain everywhere."
+msgstr ""
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "The option itself costs little, though more rain on screen can change GPU load."
+msgstr ""
+
+#: apps/pengvin/src/graphics_ui/impact.rs
 msgid "Keeps the picture as it is."
 msgstr ""
 
@@ -5351,6 +5435,10 @@ msgstr ""
 
 #: apps/pengvin/src/gui/benchmark.rs
 msgid "Frame gen"
+msgstr ""
+
+#: apps/pengvin/src/gui/benchmark.rs
+msgid "Stopped early"
 msgstr ""
 
 #: apps/pengvin/src/gui/benchmark.rs
@@ -7406,6 +7494,14 @@ msgid "{unlocked} of {total} unlocked · {score} / {max} G ({percent}%)"
 msgstr ""
 
 #: apps/pengvin/src/gui/mod.rs
+msgid "Not used with DLSS Ray Reconstruction."
+msgstr ""
+
+#: apps/pengvin/src/gui/mod.rs
+msgid "Requires AMD Ray Regeneration with full-resolution reflections."
+msgstr ""
+
+#: apps/pengvin/src/gui/mod.rs
 msgid "Inactive"
 msgstr ""
 
@@ -7439,6 +7535,10 @@ msgstr ""
 
 #: apps/pengvin/src/gui/mod.rs
 msgid "Couldn’t read log: {error}"
+msgstr ""
+
+#: apps/pengvin/src/gui/mod.rs
+msgid "Shows the last {shown} lines."
 msgstr ""
 
 #: apps/pengvin/src/gui/mod.rs
@@ -7715,6 +7815,10 @@ msgstr ""
 
 #: apps/pengvin/src/gui/mod.rs
 msgid "Your PC stopped during your last session."
+msgstr ""
+
+#: apps/pengvin/src/gui/mod.rs
+msgid "{display} is set to {size} at {hz} Hz. The preview’s driver may lose signal at this refresh rate; lower it in your display settings before switching."
 msgstr ""
 
 #: apps/pengvin/src/gui/mod.rs
@@ -8182,7 +8286,11 @@ msgid "Couldn’t delete the photo: {error}"
 msgstr ""
 
 #: apps/pengvin/src/gui/preview.rs
-msgid "Building the driver. You are logged out when it’s ready."
+msgid "Building the kernel module. You are logged out when it’s ready."
+msgstr ""
+
+#: apps/pengvin/src/gui/preview.rs
+msgid "{display} ({size} at {hz} Hz) and {extra} other display(s) may lose signal on the preview’s driver at these refresh rates; lower them in your display settings before switching."
 msgstr ""
 
 #: apps/pengvin/src/gui/preview.rs
@@ -9458,11 +9566,51 @@ msgid "From another PengVIn version."
 msgstr ""
 
 #: apps/pengvin/src/gui/view.rs
+msgid "Damaged or incomplete. Restore it from the original files."
+msgstr ""
+
+#: apps/pengvin/src/gui/view.rs
+msgid "Title files"
+msgstr ""
+
+#: apps/pengvin/src/gui/view.rs
+msgid "{count} files are damaged or incomplete. Restore them from the original files."
+msgstr ""
+
+#: apps/pengvin/src/gui/view.rs
 msgid "Not the original file. The title may not start."
 msgstr ""
 
 #: apps/pengvin/src/gui/view.rs
+msgid "Version {version}, not the title’s own. Restore it from the original files."
+msgstr ""
+
+#: apps/pengvin/src/gui/view.rs
 msgid "{problem}. Run this, then reconnect the controller."
+msgstr ""
+
+#: apps/pengvin/src/gui/view.rs
+msgid "Controller access"
+msgstr ""
+
+#: apps/pengvin/src/gui/view.rs
+msgid "Install Opus for DualSense Bluetooth audio and haptics."
+msgstr ""
+
+#: apps/pengvin/src/gui/view.rs
+msgid "Run this on the host for DualSense Bluetooth audio and haptics."
+msgstr ""
+
+#: apps/pengvin/src/gui/view.rs
+msgid "Run this inside PengVIn's container for DualSense Bluetooth audio and haptics."
+msgstr ""
+
+#: apps/pengvin/src/gui/view.rs
+msgid "Run PengVIn in a Distrobox with libopus.so.0 for DualSense Bluetooth audio and haptics."
+msgstr ""
+
+#: apps/pengvin/src/gui/view.rs
+msgid "Install libopus.so.0 where PengVIn runs for DualSense Bluetooth audio and haptics."
 msgstr ""
 
 #: apps/pengvin/src/gui/view.rs
@@ -9479,6 +9627,10 @@ msgstr ""
 
 #: apps/pengvin/src/gui/view.rs
 msgid "{count} files missing."
+msgstr ""
+
+#: apps/pengvin/src/gui/view.rs
+msgid "{setting} keeps you on NVIDIA’s own driver."
 msgstr ""
 
 #: apps/pengvin/src/gui/view.rs
@@ -9631,10 +9783,6 @@ msgstr ""
 
 #: apps/pengvin/src/gui/view.rs
 msgid "Turn on Above 4G Decoding and Re-Size BAR in the BIOS."
-msgstr ""
-
-#: apps/pengvin/src/gui/view.rs
-msgid "The card runs on PCIe x{lanes} of x{max}, which may cost some frame rate"
 msgstr ""
 
 #: apps/pengvin/src/gui/view.rs
@@ -10077,6 +10225,26 @@ msgstr ""
 msgid "To build these mods, pick another Mods folder in Settings: this one belongs to your installed PengVIn."
 msgstr ""
 
+#: apps/pengvin/src/pengvin_menu/save_names.rs
+msgid "Pick a save to start from."
+msgstr ""
+
+#: apps/pengvin/src/pengvin_menu/save_names.rs
+msgid "Playthrough"
+msgstr ""
+
+#: apps/pengvin/src/pengvin_menu/save_names.rs
+msgid "No saves in this playthrough yet."
+msgstr ""
+
+#: apps/pengvin/src/pengvin_menu/save_names.rs
+msgid "↑ / ↓: Save    ← / →: Playthrough    Enter: Load    Esc: Cancel"
+msgstr ""
+
+#: apps/pengvin/src/pengvin_menu/save_names.rs
+msgid "Up / Down: Save    Left / Right, LB / RB: Playthrough    A: Load    B: Cancel"
+msgstr ""
+
 #: apps/pengvin/src/pengvin_menu/shared.rs
 msgid "Not recommended: Wayland mailbox already prevents tearing without VSync's overhead."
 msgstr ""
@@ -10087,6 +10255,14 @@ msgstr ""
 
 #: apps/pengvin/src/pengvin_menu/shared.rs
 msgid "Not recommended: no VRR detected, so VSync locks lower frame rates to a fraction of the refresh rate."
+msgstr ""
+
+#: apps/pengvin/src/run/driver.rs
+msgid "This Distrobox was made without NVIDIA's libraries. Remove it and install PengVIn again, or choose FSR."
+msgstr ""
+
+#: apps/pengvin/src/run/driver.rs
+msgid "DLSS needs libnvidia-ngx.so.1 from NVIDIA's driver package. Install it, or choose FSR."
 msgstr ""
 
 #: apps/pengvin/src/run/driver.rs
@@ -10122,7 +10298,19 @@ msgid "With Secure Boot on, switch the driver in the launcher."
 msgstr ""
 
 #: apps/pengvin/src/run/nouveau.rs
-msgid "The driver did not build. The log is /var/lib/pengvin/nouveau/build.log."
+msgid "The kernel module did not build. The log is /var/lib/pengvin/nouveau/build.log."
+msgstr ""
+
+#: apps/pengvin/src/run/nouveau.rs
+msgid "Your desktop can’t use your graphics card: install vulkan-nouveau, or mesa-vulkan-drivers."
+msgstr ""
+
+#: apps/pengvin/src/run/nouveau.rs
+msgid "Your desktop can’t use your graphics card: remove {name}, then log in again."
+msgstr ""
+
+#: apps/pengvin/src/run/nouveau.rs
+msgid "Your desktop can’t use your graphics card, so the processor draws it slowly."
 msgstr ""
 
 #: apps/pengvin/src/run/nouveau.rs
@@ -10146,7 +10334,35 @@ msgid "The switch did not start."
 msgstr ""
 
 #: apps/pengvin/src/run/nouveau.rs
+msgid "The previous driver didn’t come back. Restart your PC."
+msgstr ""
+
+#: apps/pengvin/src/run/nouveau.rs
+msgid "Your previous driver didn’t start, so NVIDIA’s is running."
+msgstr ""
+
+#: apps/pengvin/src/run/nouveau.rs
+msgid "Restart your PC, then switch the driver."
+msgstr ""
+
+#: apps/pengvin/src/run/nouveau.rs
+msgid "PengVIn couldn’t save the current driver for recovery, so nothing changed."
+msgstr ""
+
+#: apps/pengvin/src/run/nouveau.rs
+msgid "PengVIn couldn’t use the newer firmware, so nothing changed."
+msgstr ""
+
+#: apps/pengvin/src/run/nouveau.rs
 msgid "The switch failed, so NVIDIA’s driver came back."
+msgstr ""
+
+#: apps/pengvin/src/run/plan.rs
+msgid "DualSense speaker and Bluetooth haptics need a visible hidraw device."
+msgstr ""
+
+#: apps/pengvin/src/run/plan.rs
+msgid "The Opus encoder could not start for DualSense Bluetooth audio and haptics."
 msgstr ""
 
 #: apps/pengvin/src/run/record.rs
@@ -10410,11 +10626,11 @@ msgid "Fast Simulation"
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
-msgid "Higher frame rate. Indirect light, distant shadows and transparent effects are less precise."
+msgid "Steady rain everywhere in wet weather outside missions. Off, the title decides where it rains."
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
-msgid "Fast Lighting"
+msgid "Free Roam Rain"
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
@@ -10886,6 +11102,22 @@ msgid "Controls the atmospheric distortion caused by hot air."
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
+msgid "Clearer Rain"
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
+msgid "Longer raindrops that stay visible farther away."
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
+msgid "Softer Highlights"
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
+msgid "Less glare on sunlit sand, walls and clouds."
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
 msgid "Water Filter"
 msgstr ""
 
@@ -10894,11 +11126,27 @@ msgid "Less grain in water reflections."
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
+msgid "Stronger Water Reflections"
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
+msgid "Brighter reflections in water, most of all at night."
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
 msgid "Fog Smoothing"
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
 msgid "Less blocky fog and smoke. Full looks best, uses more GPU time and needs an AMD card."
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
+msgid "Detailed Clouds"
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
+msgid "Finer shapes and edges in clouds, at a small cost."
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
@@ -11014,6 +11262,14 @@ msgid "Sharper shadows in reflections, at a slightly lower frame rate."
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
+msgid "Planar Car Mirrors"
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
+msgid "Sharper rear and side car mirrors in motion, at a lower driving frame rate."
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
 msgid "Radiance Cache"
 msgstr ""
 
@@ -11059,6 +11315,14 @@ msgstr ""
 
 #: apps/pengvin/src/settings.rs
 msgid "Higher values keep distant trees detailed for longer."
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
+msgid "Clean Detail Changes"
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
+msgid "Shows no dots on buildings and objects while they change detail."
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
@@ -11226,7 +11490,7 @@ msgid "DualSense Speaker"
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
-msgid "Wired controllers only. When off, sounds play through the main audio output."
+msgid "Play voices over USB or Bluetooth, with the main output as a fallback."
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
@@ -11634,7 +11898,7 @@ msgid "Reserved RAM While Compiling"
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
-msgid "Memory reserved for other applications while `pengvin shaders compile` runs without the title, e.g. 2G."
+msgid "Memory reserved for other applications while shaders compile before the title starts, as for a benchmark or an experiment, e.g. 2G."
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
@@ -11751,6 +12015,18 @@ msgstr ""
 
 #: apps/pengvin/src/settings.rs
 msgid "Deep Slow ms"
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
+msgid "Hitch ms"
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
+msgid "Hitch Before"
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
+msgid "Hitch After"
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
@@ -12285,6 +12561,14 @@ msgstr ""
 msgid "Building the DLSSNR-AMD Vulkan adapter…"
 msgstr ""
 
+#: apps/pengvin/src/setup/firmware.rs
+msgid "Downloading NVIDIA’s firmware…"
+msgstr ""
+
+#: apps/pengvin/src/setup/firmware.rs
+msgid "Unpacking NVIDIA’s firmware…"
+msgstr ""
+
 #: apps/pengvin/src/setup/kernels.rs
 msgid "Downloading NVIDIA's kernel compiler…"
 msgstr ""
@@ -12298,7 +12582,7 @@ msgid "Rebuilding Patched RADV after a system update…"
 msgstr ""
 
 #: apps/pengvin/src/setup/mesa.rs
-msgid "Rebuilding Patched NVK after a system update…"
+msgid "Rebuilding the graphics driver after a system update…"
 msgstr ""
 
 #: apps/pengvin/src/setup/mesa.rs
@@ -12306,7 +12590,11 @@ msgid "Updating Patched RADV for this version…"
 msgstr ""
 
 #: apps/pengvin/src/setup/mesa.rs
-msgid "Updating Patched NVK for this version…"
+msgid "Updating the graphics driver for this version…"
+msgstr ""
+
+#: apps/pengvin/src/setup/mesa.rs
+msgid "Building the graphics driver…"
 msgstr ""
 
 #: apps/pengvin/src/setup/mfg.rs
@@ -12510,11 +12798,19 @@ msgid "Top Left"
 msgstr ""
 
 #: crates/pengvin-core/src/hud.rs
+msgid "Top Middle"
+msgstr ""
+
+#: crates/pengvin-core/src/hud.rs
 msgid "Top Right"
 msgstr ""
 
 #: crates/pengvin-core/src/hud.rs
 msgid "Bottom Left"
+msgstr ""
+
+#: crates/pengvin-core/src/hud.rs
+msgid "Bottom Middle"
 msgstr ""
 
 #: crates/pengvin-core/src/hud.rs
@@ -13271,6 +13567,10 @@ msgstr ""
 
 #: crates/pengvin-vk/src/settings.rs
 msgid "Draws"
+msgstr ""
+
+#: crates/pengvin-vk/src/settings.rs
+msgid "Sampled"
 msgstr ""
 
 #: crates/pengvin-vk/src/settings.rs

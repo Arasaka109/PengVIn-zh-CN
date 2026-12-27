@@ -267,6 +267,15 @@ fn capture(min_interval: Duration, measured: Option<(Instant, &Process)>) -> Arc
     }) else {
         return CACHED_BUDGET.load_full();
     };
+    // capture may keep an old evicted_vram value for the pager. Only report fresh fdinfo (#337).
+    pengvin_probe::emit!(DeviceBudget {
+        vram_used: card.vram_used,
+        vram_total: card.vram_total,
+        gtt_used: card.gtt_used,
+        gtt_total: card.gtt_total,
+        evicted: process.evicted_vram.unwrap_or(0),
+        eviction_known: process.evicted_vram.is_some(),
+    });
     card.evicted_vram = process.evicted_vram.unwrap_or_else(|| cached_budget_sample().evicted_vram);
     let sample = Arc::new(card);
     CACHED_BUDGET.store(sample.clone());
@@ -556,7 +565,7 @@ pub fn device_budget() -> Option<(u64, u64)> {
 }
 
 /// The generation of the active device, without creating a context.
-pub fn device_generation() -> Option<pengvin_shader::HostGfx> {
+pub fn device_generation() -> Option<pengvin_shader_abi::HostGfx> {
     crate::console_side::context()?.host().generation()
 }
 

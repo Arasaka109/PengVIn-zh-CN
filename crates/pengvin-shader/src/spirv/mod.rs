@@ -14,7 +14,7 @@ mod float_mode;
 mod fp_clean;
 mod fuse_waterfalls;
 pub mod fsr4;
-pub mod ftz_probe;
+pub use pengvin_shader_abi::ftz_probe;
 pub use float_mode::{FloatModeRoute, unsupported_float_mode};
 pub(crate) mod facts;
 mod mask_views;
@@ -78,8 +78,11 @@ pub(crate) use mem::gfx10_format_entry;
 pub use table_cbv::{root_views, table_cbv_resources, table_views};
 #[doc(hidden)]
 pub use mirror::census as mirror_census;
-mod target;
-pub use target::{Addresses, DenormIndependence, Descriptors, LdsLimits, NvkFeatures, RayNodes, Target, Wave64, WholeWaves};
+pub use pengvin_shader_abi::target;
+pub use pengvin_shader_abi::{
+    Addresses, DenormIndependence, Descriptors, LdsLimits, NvkFeatures, RayNodes, Target, Wave64,
+    WholeWaves,
+};
 mod buffer_modes;
 pub use buffer_modes::census as buffer_modes_census;
 pub(crate) mod mesh_stream;
@@ -98,17 +101,7 @@ mod wave_plan;
 use crate::ShaderError;
 use crate::native::{HwStage, NativeProgram, StageIo};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ShaderStage {
-    Compute,
-    Vertex,
-    Pixel,
-    Mesh,
-    Amplification,
-    Geometry,
-    Hull,
-    Domain,
-}
+pub use pengvin_shader_abi::ShaderStage;
 
 impl From<HwStage> for ShaderStage {
     fn from(s: HwStage) -> Self {
@@ -132,54 +125,7 @@ pub enum MeshTopology {
     Triangles,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub enum HostGfx {
-    #[default]
-    Gfx10_3,
-    Gfx11,
-    Gfx12,
-    Gfx10_1,
-}
-
-impl HostGfx {
-    pub fn gfx10(self) -> bool {
-        matches!(self, Self::Gfx10_1 | Self::Gfx10_3)
-    }
-
-    pub fn from_version(version: u32) -> Option<Self> {
-        match version {
-            0x0a01 => Some(Self::Gfx10_1),
-            0x0a03 => Some(Self::Gfx10_3),
-            0x0b00 | 0x0b05 | 0x0b07 => Some(Self::Gfx11),
-            0x0c00 => Some(Self::Gfx12),
-            _ => None,
-        }
-    }
-
-    pub fn title_tsharp(self, mut t: [u32; 8]) -> [u32; 8] {
-        if self != Self::Gfx12 {
-            return t;
-        }
-        let base = t[1] >> 25 & 31;
-        let last = t[3] >> 15 & 31;
-        let moved = t[3] >> 12 & 7 | (base >> 4) << 3 | (last >> 4) << 4;
-        t[1] = t[1] & !(31 << 25) | moved << 25;
-        t[3] = t[3] & !(0xff << 12) | (base & 15) << 12 | (last & 15) << 16;
-        t
-    }
-
-    pub fn host_tsharp(self, mut t: [u32; 8]) -> [u32; 8] {
-        if self != Self::Gfx12 {
-            return t;
-        }
-        let moved = t[1] >> 25 & 31;
-        let base = t[3] >> 12 & 15 | (moved >> 3 & 1) << 4;
-        let last = t[3] >> 16 & 15 | (moved >> 4 & 1) << 4;
-        t[1] = t[1] & !(31 << 25) | base << 25;
-        t[3] = t[3] & !(0xff << 12) | (moved & 7) << 12 | last << 15;
-        t
-    }
-}
+pub use pengvin_shader_abi::HostGfx;
 
 pub const DISPATCH_THREADS: u32 = 32;
 pub const DISPATCH_TABLE: u32 = 32;
@@ -297,8 +243,7 @@ impl PixelOffsets {
 }
 
 pub const MESH_ROW_WORDS: std::ops::Range<usize> = 9..15;
-mod mesh_abi;
-pub use mesh_abi::{MESH_GROUPS, MESH_ROW_COUNT};
+pub use pengvin_shader_abi::{MESH_GROUPS, MESH_ROW_COUNT};
 pub const MESH_SHAPE: u32 = 5;
 pub const MESH_SHAPE_WORD: u32 = 32 - MESH_SHAPE;
 pub const CULL_AHEAD: u32 = 1;
@@ -670,6 +615,8 @@ pub struct ShaderOptions {
     /// Blend the packed tree billboard at its near edge when mesh range is extended.
     pub tree_fade: bool,
     pub child_fade: bool,
+    /// How many eighths of a mip level softer a pixel program reads its textures, where the pixels pick the level.
+    pub softer: u8,
     /// Alpha-test the leaves the sun shadow rays meet, as the PS5 Pro does (`sun_alpha`).
     pub sun_alpha: bool,
     /// That test reads the texture at its full size, not at the size of the sun's cone. For shadows nothing blurs, where
@@ -751,18 +698,6 @@ pub struct ShaderOptions {
     /// address of one then holds the structure's address and row in the list, and rays miss where the two differ.
     pub rq_living_tops: Option<u64>,
     pub loop_cap: Option<LoopCap>,
-    /// Opt-in fast lighting: set compile-time `FORCE_OPAQUE` on ray queries so the driver folds out
-    /// candidate alpha-test callbacks and non-opaque traversal branches.
-    pub rq_force_opaque: bool,
-    /// Opt-in fast lighting: optional maximum ray distance (f32 bits) clamped at ray query init
-    /// while preserving original tmax on miss so distant sky/environment fallbacks trigger cleanly.
-    pub rq_tmax_cap: Option<u32>,
-    /// Opt-in fast lighting: select the lower-cost final gather shader variant (2 probes, 1-tap bent
-    /// normal, single-mip rough probe reflection).
-    pub fast_lighting_gather: bool,
-    /// Opt-in fast lighting: select the lower-cost reflection ray-binning variant (64 m primary cap,
-    /// skip far-TLAS continuation walk, cap alpha-test retries and Walk 7 range).
-    pub fast_lighting_ray_binning: bool,
     /// Set when the code is several compute programs merged into one.
     pub variants: Option<Variants>,
     pub pixel_offsets: Option<PixelOffsets>,
@@ -835,16 +770,13 @@ impl std::hash::Hash for ShaderOptions {
             rq_part_off,
             rq_living_tops,
             loop_cap,
-            rq_force_opaque,
-            rq_tmax_cap,
-            fast_lighting_gather,
-            fast_lighting_ray_binning,
             variants,
             pixel_offsets,
             mesh_offset,
             pixel_reads,
             separate_sun_depth,
             long_sun_depth,
+            softer,
             tree_fade,
             child_fade,
             sun_alpha,
@@ -880,6 +812,10 @@ impl std::hash::Hash for ShaderOptions {
             state.write(b"tree-billboard-handoff-v9");
             state.write_u32(PACKED_SLOTS);
             state.write_u32(PACKED_PROBES);
+        }
+        if *softer != 0 {
+            state.write(b"softer-textures-v1");
+            state.write_u8(*softer);
         }
         if *long_sun_depth {
             state.write(b"sun-c3-handoff-v5");
@@ -1244,23 +1180,6 @@ impl std::hash::Hash for ShaderOptions {
             state.write(b"pengvin-loop-cap-v1");
             std::hash::Hash::hash(cap, state);
         }
-        // Only when set: every key made without fast-lighting opaque rays stays as it was.
-        if *rq_force_opaque {
-            state.write(b"pengvin-rq-force-opaque-v1");
-        }
-        // Only when set: every key made without fast-lighting ray distance cap stays as it was.
-        if let Some(cap) = rq_tmax_cap {
-            state.write(b"pengvin-rq-tmax-cap-v1");
-            std::hash::Hash::hash(cap, state);
-        }
-        // Only when set: every key made without fast-lighting gather stays as it was.
-        if *fast_lighting_gather {
-            state.write(b"pengvin-fast-lighting-gather-v1");
-        }
-        // Only when set: every key made without fast-lighting ray binning stays as it was.
-        if *fast_lighting_ray_binning {
-            state.write(b"pengvin-fast-lighting-ray-binning-v1");
-        }
         // Only when set: every key made without dual-source blending stays as it was.
         if *ps_dual_source {
             state.write(b"pengvin-ps-dual-source-v1");
@@ -1291,6 +1210,7 @@ impl Default for ShaderOptions {
             long_sun_depth: false,
             tree_fade: false,
             child_fade: false,
+            softer: 0,
             sun_alpha: false,
             sun_alpha_full: false,
             raw_reflections: false,
@@ -1357,10 +1277,6 @@ impl Default for ShaderOptions {
             rq_part_off: None,
             rq_living_tops: None,
             loop_cap: None,
-            rq_force_opaque: false,
-            rq_tmax_cap: None,
-            fast_lighting_gather: false,
-            fast_lighting_ray_binning: false,
             variants: None,
             pixel_offsets: None,
             mesh_offset: None,

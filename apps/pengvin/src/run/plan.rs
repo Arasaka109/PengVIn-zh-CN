@@ -1,13 +1,14 @@
 use std::collections::BTreeMap;
 use std::io::Read;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use pengvin_core::config::Source;
+use pengvin_core::config::{Source, en};
 use pengvin_core::mesa::Driver as MesaDriver;
 use serde::{Deserialize, Serialize};
 
+use pengvin_linux::input::audio::dualsense::{OpusStatus, opus_status};
 use pengvin_linux::input::pad;
 
 use super::bus::Bus;
@@ -27,7 +28,13 @@ pub(crate) const TITLE_DLLS: [&str; 5] = [
 ];
 const BINK: &str = "Bink2Scarlett.dll";
 const BINK_IMAGE: u32 = 0x4_4000;
+/// The title's C++ runtime, and the version these files have in its package.
+const RUNTIME: [&str; 3] = ["msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll"];
+const RUNTIME_VERSION: &str = "14.29.30157.0";
 const CONTENT: [&str; 2] = [".rpf", ".ttpf"];
+const RPF_MAGIC: &[u8; 4] = b"9FPR";
+const RPF_MIN_HEADER: u32 = 0x40;
+const RDS5_MAGIC: &[u8; 4] = b"RDS5";
 const STARTUP_PACKS: [&str; 4] = [
     "appdata0.rpf",
     "packs.rpf",
@@ -94,15 +101,60 @@ fn file(folder: &Path, listed: &str) -> Option<PathBuf> {
     at.is_file().then_some(at)
 }
 
+fn rpf_intact(path: &Path) -> std::io::Result<bool> {
+    let mut file = std::fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    let mut header = [0; 16];
+    match file.read_exact(&mut header) {
+        Ok(()) => {}
+        Err(why) if why.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(false),
+        Err(why) => return Err(why),
+    }
+    if &header[..4] != RPF_MAGIC {
+        return Ok(false);
+    }
+    let toc = u32::from_le_bytes(header[4..8].try_into().unwrap());
+    let entries = u32::from_le_bytes(header[8..12].try_into().unwrap());
+    let tail = u32::from_le_bytes(header[12..16].try_into().unwrap());
+    Ok(toc >= RPF_MIN_HEADER && entries <= toc && len >= u64::from(toc).saturating_add(u64::from(tail)))
+}
+
+fn ttpf_intact(path: &Path) -> std::io::Result<bool> {
+    let mut file = std::fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    let mut header = [0; 16];
+    match file.read_exact(&mut header) {
+        Ok(()) => {}
+        Err(why) if why.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(false),
+        Err(why) => return Err(why),
+    }
+    if &header[..4] != RDS5_MAGIC {
+        return Ok(true);
+    }
+    let count = u32::from_le_bytes(header[4..8].try_into().unwrap());
+    let Some(last_index) = count.checked_sub(1) else {
+        return Ok(false);
+    };
+    let sentinel = 16u64 + u64::from(last_index) * 8;
+    if len < sentinel + 8 {
+        return Ok(false);
+    }
+    let mut last = [0; 8];
+    match file.read_exact_at(&mut last, sentinel) {
+        Ok(()) => {}
+        Err(why) if why.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(false),
+        Err(why) => return Err(why),
+    }
+    let expected = (u64::from_le_bytes(last) & 0x03ff_ffff) << 8;
+    Ok(expected > sentinel && len >= expected)
+}
+
 fn check_pack(folder: &Path, name: &str) -> Result<(), Failure> {
     let path = file(folder, name).ok_or_else(|| Failure::Game(format!("Missing {name}.")))?;
-    let mut header = [0; 16];
-    match std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut header)) {
-        Ok(()) if header.starts_with(b"9FPR") => Ok(()),
-        Err(why) if why.kind() != std::io::ErrorKind::UnexpectedEof => {
-            Err(Failure::Game(format!("Cannot read {name}: {why}")))
-        }
-        _ => Err(Failure::Game(format!("Restore {name} from the original files."))),
+    match rpf_intact(&path) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(Failure::Game(format!("Restore {name} from the original files."))),
+        Err(why) => Err(Failure::Game(format!("Cannot read {name}: {why}"))),
     }
 }
 
@@ -131,13 +183,13 @@ impl GameDir {
         Ok(Self(game.to_path_buf()))
     }
 
-    fn runnable(self) -> Result<(Self, Vec<String>), Failure> {
+    fn runnable(self) -> Result<(Self, Vec<String>, Vec<String>), Failure> {
         let missing: Vec<&str> = TITLE_DLLS.into_iter().filter(|dll| file(&self.0, dll).is_none()).collect();
         if !missing.is_empty() {
             return Err(Failure::Game(format!("{} has no {}", self.0.display(), missing.join(" or "))));
         }
-        let lacking = self.archives()?;
-        Ok((self, lacking))
+        let (lacking, damaged) = self.archives()?;
+        Ok((self, lacking, damaged))
     }
 
     fn own_bink(&self) -> bool {
@@ -147,11 +199,26 @@ impl GameDir {
             .is_some_and(|image| image.size_of_image == BINK_IMAGE)
     }
 
+    /// The runtime files that are not the title's own, each with the version it names, if any.
+    /// Their image size doesn't tell them apart: `vcruntime140_1.dll` 14.51 has the title's.
+    fn foreign_runtime(&self) -> Vec<(&'static str, Option<String>)> {
+        RUNTIME
+            .into_iter()
+            .filter_map(|dll| {
+                let version = file(&self.0, dll)
+                    .and_then(|path| std::fs::read(path).ok())
+                    .and_then(|bytes| pengvin_win32::version::file_version(&bytes));
+                let own = version.as_deref() == Some(RUNTIME_VERSION);
+                (!own).then_some((dll, version))
+            })
+            .collect()
+    }
+
     pub fn path(&self) -> &Path {
         &self.0
     }
 
-    fn archives(&self) -> Result<Vec<String>, Failure> {
+    fn archives(&self) -> Result<(Vec<String>, Vec<String>), Failure> {
         let mut layouts = std::fs::read_dir(&self.0)
             .into_iter()
             .flatten()
@@ -164,23 +231,38 @@ impl GameDir {
             .map(|bytes| listed(&text(&bytes)));
         let Some(mut names) = layouts.next() else {
             STARTUP_PACKS.into_iter().try_for_each(|name| check_pack(&self.0, name))?;
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         };
         for other in layouts {
             names.retain(|name| other.contains(name));
         }
         let mut lacking = Vec::new();
+        let mut damaged = Vec::new();
         for name in names {
             let lower = name.to_ascii_lowercase();
             if STARTUP_PACKS.contains(&lower.as_str()) {
                 check_pack(&self.0, &name)?;
-            } else if CONTENT.iter().any(|kind| lower.ends_with(kind)) && file(&self.0, &name).is_none() {
-                lacking.push(name);
+            } else if CONTENT.iter().any(|kind| lower.ends_with(kind)) {
+                match file(&self.0, &name) {
+                    None => lacking.push(name),
+                    Some(path) => {
+                        let intact = if lower.ends_with(".rpf") {
+                            rpf_intact(&path)
+                        } else {
+                            ttpf_intact(&path)
+                        };
+                        if !matches!(intact, Ok(true)) {
+                            damaged.push(name);
+                        }
+                    }
+                }
             }
         }
         lacking.sort();
         lacking.dedup();
-        Ok(lacking)
+        damaged.sort();
+        damaged.dedup();
+        Ok((lacking, damaged))
     }
 
     pub fn exe(&self) -> PathBuf {
@@ -235,16 +317,22 @@ pub enum Note {
     /// The card runs a Nouveau module from another PengVIn version.
     Module(String),
     Files(usize, String),
+    DamagedFiles(Vec<String>, String),
     Bink(String),
+    /// A C++ runtime file that is not the title's own, and the version it names, if any.
+    Runtime(&'static str, Option<String>, String),
     /// A connected pad whose effects this user may not send: the udev rule that hands it over,
     /// written where the fix command can install it from.
     Controller(Controller),
+    DualSenseHid,
+    DualSenseOpus,
+    DualSenseEncoder,
     GpuDump(PathBuf),
 }
 
 pub struct Controller {
     pub name: String,
-    /// What stays off: trigger effects and the light bar, or rumble.
+    /// What stays off without access to the pad.
     pub off: &'static str,
     pub rule: PathBuf,
 }
@@ -290,13 +378,15 @@ fn fix_command(rule: &Path, home: &Path) -> String {
     )
 }
 
-/// The udev rule that lets this user write a pad's hidraw node, by the pad's kind.
+pub(crate) const DUALSENSE_ACCESS: &str = "Adaptive triggers, the light bar, speaker and Bluetooth haptics are off";
+
+/// The udev rule that lets this user open a pad's hidraw node, by the pad's kind.
 fn udev_rule(kind: pad::Kind) -> Option<(&'static str, &'static str, &'static str)> {
     match kind {
         pad::Kind::DualSense | pad::Kind::DualSenseEdge => Some((
             "70-dualsense.rules",
             include_str!("../../../../udev/70-dualsense.rules"),
-            "Trigger effects and the light bar are off",
+            DUALSENSE_ACCESS,
         )),
         pad::Kind::Ultimate2 => {
             Some(("70-8bitdo.rules", include_str!("../../../../udev/70-8bitdo.rules"), "Rumble is off"))
@@ -305,10 +395,25 @@ fn udev_rule(kind: pad::Kind) -> Option<(&'static str, &'static str, &'static st
     }
 }
 
-/// The first connected pad whose outputs this user may not write, with its rule copied into PengVIn's
+fn controller_audio_notes(pads: &[pad::Found], notes: &mut Vec<Note>) {
+    // A remapper's copy has no hidraw device of its own.
+    let dualsense = || pads.iter().filter(|pad| pad.kind.is_dualsense() && !pad.is_virtual());
+    if dualsense().any(|pad| pad.hidraw.is_none()) {
+        notes.push(Note::DualSenseHid);
+    }
+    // Each of them can be the one the player uses.
+    if dualsense().any(pad::Found::is_bluetooth) {
+        match opus_status() {
+            OpusStatus::Ready => {}
+            OpusStatus::LibraryUnavailable => notes.push(Note::DualSenseOpus),
+            OpusStatus::EncoderFailed => notes.push(Note::DualSenseEncoder),
+        }
+    }
+}
+
+/// The first connected pad this user may not open for its effects, with its rule copied into PengVIn's
 /// data folder for the fix command to install.
-fn controller_note() -> Option<Note> {
-    let pads = pad::scan(Path::new("/dev"), Path::new("/sys"));
+fn controller_note(pads: &[pad::Found]) -> Option<Note> {
     let (found, (file, text, off)) = pads
         .iter()
         .filter(|found| pad::access_problem(found).is_some())
@@ -399,11 +504,39 @@ impl Note {
         Self::Files(lacking.len(), text)
     }
 
+    pub fn damaged_files(game: &GameDir, damaged: Vec<String>) -> Self {
+        let shown: Vec<&str> = damaged.iter().take(SHOWN).map(String::as_str).collect();
+        let more = match damaged.len().saturating_sub(SHOWN) {
+            0 => String::new(),
+            more => format!(" and {more} more"),
+        };
+        let restore = if damaged.len() == 1 { "it" } else { "them" };
+        let text = format!(
+            "title files: {} has damaged {}{more}. Restore {restore} from the original files",
+            game.path().display(),
+            shown.join(", ")
+        );
+        Self::DamagedFiles(damaged, text)
+    }
+
     fn bink(game: &GameDir) -> Self {
         Self::Bink(format!(
             "title files: {} is not the original, so the title may stop during startup",
             game.path().join(BINK).display()
         ))
+    }
+
+    fn runtime(game: &GameDir, dll: &'static str, version: Option<String>) -> Self {
+        let found = match &version {
+            Some(version) => format!("version {version}"),
+            None => "no version".to_owned(),
+        };
+        let text = format!(
+            "title files: {} is not the title's own ({found}), so the title may stop during \
+             startup. Restore it from the original files",
+            game.path().join(dll).display()
+        );
+        Self::Runtime(dll, version, text)
     }
 
     pub fn message(&self) -> &str {
@@ -414,11 +547,16 @@ impl Note {
             | Self::PageTables(text)
             | Self::Module(text)
             | Self::Files(_, text)
-            | Self::Bink(text) => text,
+            | Self::DamagedFiles(_, text)
+            | Self::Bink(text)
+            | Self::Runtime(_, _, text) => text,
             Self::Hud => "hud: display.hud is on but MangoHud is not installed: the title runs with no overlay",
             Self::HudCrashed => "hud: MangoHud closed the title in the last session",
             Self::Memory => "memory: no systemd user session available to set a separate limit",
-            Self::Controller(_) => "controller: this user may not write the pad's hidraw node; install its udev rule",
+            Self::Controller(_) => "controller: this user may not open the pad's hidraw node; install its udev rule",
+            Self::DualSenseHid => en("DualSense speaker and Bluetooth haptics need a visible hidraw device."),
+            Self::DualSenseOpus => "Install libopus.so.0 for DualSense Bluetooth audio and haptics.",
+            Self::DualSenseEncoder => en("The Opus encoder could not start for DualSense Bluetooth audio and haptics."),
             Self::GpuDump(_) => "gpu dump: this user may not read what the kernel saves of a hung card; install its udev rule",
         }
     }
@@ -576,6 +714,12 @@ fn stamp(game: &GameDir, driver: &Driver, gpus: &[Gpu], settings: &Settings, dec
     if let Some(sun) = crate::shadows::Preset::from_graphics(&settings.graphics).shader_key() {
         field(&sun);
     }
+    if settings.display.clearer_rain {
+        field(b"clearer_rain");
+    }
+    if settings.display.softer_highlights {
+        field(b"softer_highlights");
+    }
     if settings.raw_reflections() {
         field(b"raw_reflections");
     }
@@ -588,8 +732,11 @@ fn stamp(game: &GameDir, driver: &Driver, gpus: &[Gpu], settings: &Settings, dec
     if settings.sharpens_reflection_shadows() {
         field(b"sharp_reflection_shadows");
     }
-    if settings.title.fast_lighting {
-        field(b"fast_lighting");
+    if settings.display.planar_car_mirrors() {
+        field(b"planar_car_mirrors");
+    }
+    if settings.display.detailed_clouds {
+        field(b"detailed_clouds");
     }
     if !settings.dev.recoded_shaders {
         field(b"translated_shaders");
@@ -684,7 +831,7 @@ impl Plan {
                 "display.frame_generation = \"fsr\" requires FSR, DLSS, or XeSS to supply depth and motion vectors; running with frame generation inactive"
             );
         }
-        let Some((game, lacking)) = game else {
+        let Some((game, lacking, damaged)) = game else {
             return Err(problems);
         };
         if !problems.is_empty() {
@@ -694,8 +841,14 @@ impl Plan {
         if !lacking.is_empty() {
             notes.push(Note::files(&game, &lacking));
         }
+        if !damaged.is_empty() {
+            notes.push(Note::damaged_files(&game, damaged));
+        }
         if !game.own_bink() {
             notes.push(Note::bink(&game));
+        }
+        for (dll, version) in game.foreign_runtime() {
+            notes.push(Note::runtime(&game, dll, version));
         }
         if let Some(kind) = driver.mesa(settings) {
             use crate::setup::{Step, mesa};
@@ -743,7 +896,9 @@ impl Plan {
         if driver.family == Family::Radv {
             notes.extend(gpu_dump_note());
         }
-        notes.extend(controller_note());
+        let pads = pad::scan(Path::new("/dev"), Path::new("/sys"));
+        notes.extend(controller_note(&pads));
+        controller_audio_notes(&pads, &mut notes);
         Ok((game, notes))
     }
 
@@ -804,6 +959,13 @@ impl Plan {
             stamp,
             notes,
         })
+    }
+
+    /// Runs without Ray Regeneration. The stamp covers it, so shaders built now do not count as the ones it needs.
+    pub fn drop_ray_regeneration(&mut self) -> Result<(), Failure> {
+        self.settings.display.ray_regeneration = false;
+        self.stamp = stamp(&self.game, &self.driver, &self.gpus, &self.settings, &self.decided)?;
+        Ok(())
     }
 
     pub fn title_env(&self) -> BTreeMap<String, String> {

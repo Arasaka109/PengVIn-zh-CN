@@ -272,8 +272,13 @@ fn fps(cell: &Cell) -> String {
     if cell.frames == 0 { "-".to_owned() } else { format!("{:.1}", (10_000.0 / cell.frame_ms.max(0.001)).floor() / 10.0) }
 }
 
+fn open_joins(cell: &Cell) -> Option<String> {
+    (cell.joins > 0).then(|| format!("ray hit jobs open: {}", cell.joins))
+}
+
 fn rates(cell: &Cell) -> String {
-    let query = format!("{} fps with frame timestamps", fps(cell));
+    let joins = open_joins(cell).map_or_else(String::new, |joins| format!(" ({joins})"));
+    let query = format!("{} fps with frame timestamps{joins}", fps(cell));
     let Some(free) = cell.free.as_ref() else { return query };
     if !free.clean() {
         return format!("{query}; no clean unclocked sample");
@@ -820,6 +825,7 @@ fn table(out: &mut String, round: &Round, cells: &[(&Cell, Judged)], raw: bool) 
             checks.push("the camera moved".to_owned());
         }
         checks.extend(scratch(cell.scratch));
+        checks.extend(open_joins(cell));
         let memory = cell.memory.unwrap_or_default();
         let _ = writeln!(
             out,
@@ -1026,9 +1032,15 @@ pub(crate) fn summary(round: &Round) -> String {
         }
     }
     for launch in [Some(toured), target, quick].into_iter().flatten() {
-        for passes in launch.passes.iter().filter(|passes| !passes.rows.is_empty()) {
+        for passes in &launch.passes {
             let what = if passes.programs { "shader" } else { "pass" };
             let name = round.stops.get(usize::from(passes.stop)).map_or("?", |stop| stop.name.as_str());
+            if let Some(why) = valid::away(passes.away_m) {
+                let _ = writeln!(out, "\nCard time by {what}, {name}, {} doesn't count: {why}", labelled(round, launch));
+            }
+            if passes.rows.is_empty() {
+                continue;
+            }
             let _ = writeln!(
                 out,
                 "\n<details><summary>Card time by {what}, {name}, {} ({})</summary>\n\n| {what} | ms | with other work beside |{}",
@@ -1419,6 +1431,7 @@ pub(crate) fn rows(round: &Round, launch: &Launch, asked: &[String]) -> Vec<Read
             ("round.draws", cell.draws),
             ("round.builds", (cell.builds + cell.urgent) as f64),
             ("round.dropped", cell.dropped as f64),
+            ("round.joins", f64::from(cell.joins)),
             ("round.moved", f64::from(cell.moved_m)),
             ("round.turned", f64::from(cell.turned)),
         ] {
@@ -1493,6 +1506,9 @@ pub(crate) fn rows(round: &Round, launch: &Launch, asked: &[String]) -> Vec<Read
 }
 
 fn by_pass(out: &mut Rows<'_>, passes: &Passes) {
+    if valid::away(passes.away_m).is_some() {
+        return;
+    }
     let stop = u32::from(passes.stop) << 24;
     if let Some(evidence) = &passes.evidence {
         evidence.rows(passes, |name, subject, value| out.add(name, subject, value));

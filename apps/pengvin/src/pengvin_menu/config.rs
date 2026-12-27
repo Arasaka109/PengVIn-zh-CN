@@ -296,6 +296,7 @@ pub(super) fn seed() {
         crate::vignette::set(of.vignette());
         pengvin_gpu::vk::compose::grade::set(of.colour_filter());
         pengvin_gpu::external::water::set(of.water_filter());
+        pengvin_gpu::external::water::set_stronger(of.stronger_water_reflections());
         FogSmoothing::at(of.fog_smoothing()).apply();
         MenuFrameRate::at(of.menu_frame_rate()).apply();
         RAY_REGENERATION.store(of.ray_regeneration(), Ordering::SeqCst);
@@ -1085,6 +1086,8 @@ live! {
         |v: crate::settings::GlassDistance| rr::edit_glass(|glass| glass.meters = v.get());
     WATER_FILTER: water_filter, set_water_filter,
         bool, pengvin_gpu::external::water::enabled(), Some, pengvin_gpu::external::water::set;
+    STRONGER_WATER_REFLECTIONS: stronger_water_reflections, set_stronger_water_reflections,
+        bool, pengvin_gpu::external::water::stronger(), Some, pengvin_gpu::external::water::set_stronger;
     CAR_PAINT: car_paint, set_car_paint,
         bool, rr::paint().on, Some, |v| rr::edit_paint(|paint| paint.on = v);
     CAR_PAINT_STRENGTH: car_paint_strength, set_car_paint_strength,
@@ -1290,8 +1293,14 @@ fn apply_ray_tracing() {
     super::ultrawide::ask_reflections();
 }
 
-/// Runs Ray Regeneration while it is picked, something is ray traced and Ray Reconstruction does not do its work.
+/// Runs Ray Regeneration while it is picked, something is ray traced and Ray Reconstruction does not do its work. Roads
+/// are drawn for whether that one runs.
 pub(super) fn apply_regeneration() {
+    let running = super::ultrawide::running_upscaler().map_or_else(upscaler_backend, |(backend, _)| backend);
+    // A pick that waits for the next launch changes nothing yet.
+    let reconstruction = if pengvin_hle::modules::fidelityfx::switching() { dlss_selection().1 } else { crate::settings::get().display.ray_reconstruction };
+    let reconstructed = super::gpu_caps::upscaler(running) == Upscaler::Dlss && reconstruction.active().is_some();
+    pengvin_gpu::d3d12x::road_detail::set(reconstructed);
     if !rr::attached() {
         return;
     }
@@ -1300,10 +1309,6 @@ pub(super) fn apply_regeneration() {
     let mode = ray_tracing_mode();
     let traced = pengvin_gpu::host_rt::ray_tracing_loaded() && mode != RayTracing::Minimal
         && crate::settings::parts_off(mode, [0, 1, 2].map(ray_traced)) != ALL;
-    let running = super::ultrawide::running_upscaler().map_or_else(upscaler_backend, |(backend, _)| backend);
-    // A pick that waits for the next launch changes nothing yet.
-    let reconstruction = if pengvin_hle::modules::fidelityfx::switching() { dlss_selection().1 } else { crate::settings::get().display.ray_reconstruction };
-    let reconstructed = super::gpu_caps::upscaler(running) == Upscaler::Dlss && reconstruction.active().is_some();
     rr::switch(ray_regeneration() && traced && !reconstructed);
 }
 

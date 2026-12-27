@@ -1,10 +1,5 @@
-mod ahead;
-mod map_types;
-mod mixer;
-mod native_jobs;
+use pengvin_title_jobs::{ahead, map_types, mixer, native_jobs, native_tables, skins};
 pub(crate) use native_jobs::prepare::assets;
-mod native_tables;
-mod skins;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -105,14 +100,16 @@ fn show_benchmark_results(results: BenchmarkResults) -> Report {
         origin: results.origin,
         samples: results.samples,
         windows: results.windows,
-        previous: reports.comparable(hud_level, generated, &graphics),
+        // A run that stopped early is neither compared nor compared with.
+        previous: (!results.stopped).then(|| reports.comparable(hud_level, generated, &graphics)).flatten(),
+        stopped: results.stopped,
         system,
         settings,
         timestamp: None,
     });
     reports.shown = Some(ShownBenchmark {
         run_id: results.run_id,
-        summary: report.summary().cloned(),
+        summary: report.summary().filter(|_| !report.data.stopped).cloned(),
         hud_level,
         graphics,
         generated,
@@ -127,7 +124,7 @@ fn update_benchmark_results_export(run_id: &str, export: ResultsExport) {
 #[derive(Clone, Copy)]
 pub enum Mode {
     Bind { imports: bool },
-    Execute { play: bool },
+    Execute { play: bool, unattended: bool },
 }
 
 fn check_cpu_features_with(has_avx2: bool) -> Result<()> {
@@ -209,12 +206,20 @@ fn finish_play() {
         tracing::info!(generated, "Frame generation: generated frames accepted for presentation");
         crate::run::channel::play_frame_generation(generated > 0);
     }
+    pengvin_gpu::finish_shader_cache();
 }
 
 /// Whether this is a downtown or flight route run, which loads no mods.
 fn scene_run() -> bool {
     let settings = pengvin_runtime::settings::settings();
     settings.script.as_ref().is_some_and(|script| matches!(script.route, pengvin_runtime::route::Route::Scene(_)))
+}
+
+/// Whether a route drives the whole run. After `here` or a teleport the player may play on, and wants autosaves.
+fn measured_route() -> bool {
+    use pengvin_runtime::route::Route;
+    let settings = pengvin_runtime::settings::settings();
+    settings.script.as_ref().is_some_and(|script| !matches!(script.route, Route::Here | Route::Teleport(_)))
 }
 
 fn route_run() -> bool {
@@ -435,8 +440,7 @@ fn resolve(discovery: Discovery<'_>) -> Result<(LaunchPlan<'_>, Vec<u8>)> {
         graphics: GraphicsPlan {
             selection,
             settings: graphics,
-            sun: crate::shadows::Preset::from_graphics(graphics)
-                .with_fast_lighting(settings.title.fast_lighting),
+            sun: crate::shadows::Preset::from_graphics(graphics),
         },
         memory, patches,
         services: ServicePlan { mode, saves, route, rr_dir, require_rr },
@@ -535,9 +539,13 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
             pengvin_gpu::external::raw::allow_regeneration();
         }
     }
+    pengvin_gpu::d3d12x::cloud_detail::set(display.detailed_clouds);
     if settings.sharpens_sun_shadows() && let Some(game) = exe.parent() {
         pengvin_gpu::d3d12x::sun_rays::configure(game, settings.reconstructs_rays());
     }
+    pengvin_gpu::d3d12x::raindrops::set(display.clearer_rain);
+    pengvin_gpu::d3d12x::highlights::set(display.softer_highlights);
+    pengvin_gpu::d3d12x::road_detail::set(settings.reconstructs_rays());
     if settings.smooths_reflection_shadows() {
         pengvin_shader::hit_sun::smoothen();
     }
@@ -635,8 +643,17 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
     }
     if verified.is_some() {
         pengvin_loader::explain_breakpoints(|module, offset, gpr| {
-            let refused = pengvin_game::resource_pointers::refused(module, offset, gpr)?;
-            pengvin_hle::modules::dstorage::explain_refused(refused.map, refused.pointer)
+            if let Some(refused) = pengvin_game::resource_pointers::refused(module, offset, gpr) {
+                return pengvin_hle::modules::dstorage::explain_refused(refused.map, refused.pointer);
+            }
+            if let Some(past) = pengvin_game::archives::read_past_end(module, offset, gpr) {
+                return pengvin_hle::modules::dstorage::explain_read_past_end(
+                    past.record,
+                    past.offset,
+                    past.size,
+                );
+            }
+            None
         });
     }
     if let Some(checked) = verified {
@@ -795,6 +812,9 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
         pengvin_game::async_job_pool::install(base, size);
         pengvin_game::event_pool::install(base, size);
         pengvin_game::vehicle_lod_distances::install(base, size);
+        if display.planar_car_mirrors() {
+            pengvin_game::planar_mirror::apply(base, size, pengvin_gpu::planar_mirror::record_for_hook);
+        }
         pengvin_game::x3d_fixes::install(base, size);
         pengvin_game::task_delete_sync::install(base, size);
         pengvin_game::world_clear_sync::install(base, size);
@@ -803,8 +823,13 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
         pengvin_game::watchdog::apply_asked(base, size);
         pengvin_game::photo_flash::apply(base, size);
         pengvin_game::fast_turn::apply(base, size);
+        // The patch lasts until exit, and a results screen leads back to the game.
+        if measured_route() && matches!(plan.services.mode, Mode::Execute { unattended: true, .. }) {
+            pengvin_game::autosave::refuse(base, size);
+        }
         pengvin_game::weather::apply(base, size);
         pengvin_game::cull_area::apply(base, size);
+        pengvin_game::light_cache::apply(base, size);
         pengvin_game::ray_instances::install(base, size, pengvin_gpu::host_rt::told_instances);
         let full = crate::settings::get().full_reflections();
         pengvin_game::raw_reflections::install(base, size, full, pengvin_gpu::external::raw::begin);
@@ -872,6 +897,9 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
     if shadows.local {
         // SAFETY: as above.
         unsafe { pengvin_game::rt_local_shadows::apply(base, size, pengvin_gpu::rt_shadow_unpack::record_for_hook, shadows.hair()) };
+    } else if shadows.sun && display.traces_shadows() {
+        // SAFETY: as above.
+        unsafe { pengvin_game::hair_sun_shadow::apply(base, size) };
     }
     // SAFETY: the image stays mapped for the process.
     unsafe {
@@ -950,7 +978,14 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
     pengvin_gpu::slot_sources_seen(frees_seen, tables_seen);
     let retail = hooks.is_some_and(|hooks| hooks.blake3 == pengvin_game::RETAIL_BLAKE3);
     if tables_seen && retail {
-        unsafe { native_tables::install(base) };
+        let table_hooks = native_tables::TableHooks {
+            staged_raw: pengvin_gpu::d3d12x::staged::raw,
+            staged_buffer: pengvin_gpu::d3d12x::staged::buffer,
+            staged_constants: pengvin_gpu::d3d12x::staged::constants,
+            aside_run: pengvin_gpu::d3d12x::aside::run_fn,
+            aside_drain: pengvin_gpu::d3d12x::aside::drain,
+        };
+        unsafe { native_tables::install(base, table_hooks) };
     }
     if retail {
         unsafe { map_types::install(base) }?;
@@ -989,7 +1024,19 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
             // title thread runs yet.
             unsafe { crate::arena::place(base, &arena) }
                 .map_err(|refused| anyhow::anyhow!("the title's structure arena could not be hooked: {refused}"))?;
-            unsafe { native_jobs::install(base, hooks, crate::settings::get().title.fast_simulation) }?;
+            unsafe {
+                native_jobs::install(
+                    base,
+                    hooks,
+                    crate::settings::get().title.fast_simulation,
+                    |start, entries| {
+                        pengvin_hle::modules::set_awaited(pengvin_hle::modules::Awaited {
+                            start,
+                            entries,
+                        });
+                    },
+                )
+            }?;
             if let Some(plan) = &crate::settings::get().dev.cuts {
                 pengvin_core::cuts::announce();
                 if let Err(error) = pengvin_core::cuts::arrange(plan) {
@@ -1013,7 +1060,9 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
         ahead::install(base);
         // SAFETY: the hash names the retail image mapped at `base`, and no title thread runs yet.
         unsafe {
-            pengvin_game::rain::install(base, size);
+            if settings.title.free_roam_rain {
+                pengvin_game::rain::install(base, size);
+            }
             pengvin_game::rainrange::install(base, size);
         }
     }
@@ -1030,6 +1079,7 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
         None => println!("tree LOD       control needs the retail build"),
     }
     let display = &settings.display;
+    pengvin_gpu::d3d12x::clean_detail_changes(display.clean_detail_changes);
     crate::vignette::set(display.vignette);
     pengvin_gpu::vk::compose::grade::set(display.colour_filter);
     pengvin_gpu::external::rr::edit_glass(|glass| {
@@ -1037,6 +1087,7 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
     });
     pengvin_gpu::external::rr::edit_paint(|paint| (paint.on, paint.strength) = (display.car_paint, display.car_paint_strength.get()));
     pengvin_gpu::external::water::set(display.water_filter);
+    pengvin_gpu::external::water::set_stronger(display.stronger_water_reflections);
     display.fog_smoothing.apply();
     display.menu_frame_rate.apply();
     if display.colour_filter {
@@ -1336,7 +1387,7 @@ fn play(Prepared { title, graphics: _graphics, services }: Prepared) -> Result<(
         .inspect_err(|why| tracing::warn!(%why, "card memory: could not start the reporting thread"))
         .ok();
     let marks = pengvin_gpu::start_marks();
-    if matches!(services.mode, Mode::Execute { play: true }) || pengvin_gpu::light::allocations_enabled() {
+    if matches!(services.mode, Mode::Execute { play: true, .. }) || pengvin_gpu::light::allocations_enabled() {
         crate::light::install(crate::settings::get().run.performance_history);
     }
     let ServicePlan { rr_dir, require_rr, .. } = services;

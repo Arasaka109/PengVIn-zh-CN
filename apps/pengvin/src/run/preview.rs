@@ -8,6 +8,7 @@ use pengvin_gpu::vk::cuda::Architecture;
 use super::driver::{Driver, Gpu};
 use super::nouveau;
 use crate::settings::{Family, Settings};
+use crate::setup::firmware::Firmware;
 use crate::setup::mesa::{Installed, Mesa};
 use crate::setup::nouveau::{Module, supported};
 
@@ -18,6 +19,8 @@ pub enum Stage {
     Nightly,
     Card,
     Kernel,
+    /// The card needs newer firmware, which comes under NVIDIA's license.
+    Firmware,
     /// NVK or its Nouveau module is not built yet.
     Setup,
     /// The Nouveau module was set up by another PengVIn, of other patches.
@@ -26,6 +29,8 @@ pub enum Stage {
     Switch,
     /// The card runs the module, and goes back to its driver unless the player keeps it.
     Keep,
+    /// A setting keeps the title on NVIDIA's own driver, so nothing leads to NVK.
+    Picked,
     Ready,
 }
 
@@ -39,7 +44,7 @@ pub fn stage(settings: &Settings, driver: &Driver, gpus: &[Gpu], stable: bool) -
         return Some(Stage::Nightly);
     }
     if settings.driver.picked() {
-        return Some(Stage::Ready);
+        return Some(if driver.is_proprietary_nvidia(settings) { Stage::Picked } else { Stage::Ready });
     }
     let card = driver.selected_gpu(settings, gpus).and_then(Gpu::device_id).and_then(Architecture::of_device);
     if !matches!(card, Some(Architecture::Turing | Architecture::Ampere | Architecture::Ada | Architecture::Blackwell)) {
@@ -47,6 +52,9 @@ pub fn stage(settings: &Settings, driver: &Driver, gpus: &[Gpu], stable: bool) -
     }
     if !supported() {
         return Some(Stage::Kernel);
+    }
+    if Firmware::of(settings).asks() {
+        return Some(Stage::Firmware);
     }
     let module = Module::of(settings);
     let nvk = Mesa::for_driver(settings, MesaDriver::Nvk);

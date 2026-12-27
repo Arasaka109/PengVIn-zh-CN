@@ -68,12 +68,45 @@ const LIGHT: Program = Program {
     edits: Edits { rays: &[], holds: &[(0x388, 0xd404_0221, 34, 0x4000_0000, FOR_DLSS)] },
 };
 
+/// How many gaps in leaves and fences a raw ray looks through.
+const GAPS: u32 = 64;
+
+/// The title's reflection rays look through a few gaps, met in any order, and then take the next leaf for solid. That
+/// changes from frame to frame, and only the title's own filter hides it. The first hold raises that number. The others
+/// count a gap as one where the title lets it use up the rest.
+///
+/// The sizes are those with the turns that `hit_cutouts` adds, which also change what the program's id would be.
+const TRACES: [Program; 2] = [
+    Program {
+        id: 0xf5ac_780e,
+        bytes: 53400,
+        edits: Edits {
+            rays: &[],
+            holds: &[
+                (0x4ec, 0x2634_3113, 24, GAPS, ALWAYS),
+                (0x16ac, 0x4a44_5522, 34, 1, ALWAYS),
+                (0x326c, 0x4a44_5f22, 34, 1, ALWAYS),
+                (0x456c, 0x4a44_5f22, 34, 1, ALWAYS),
+            ],
+        },
+    },
+    Program {
+        id: 0x7530_5ff8,
+        bytes: 30088,
+        edits: Edits {
+            rays: &[],
+            holds: &[(0x4ec, 0x2634_3113, 24, GAPS, ALWAYS), (0x182c, 0x4a44_5d22, 34, 1, ALWAYS)],
+        },
+    },
+];
+
 pub fn varies(id: u32) -> bool {
-    PROGRAMS.iter().any(|p| p.id == id)
+    PROGRAMS.iter().chain(&TRACES).any(|p| p.id == id)
 }
 
 pub(crate) fn edits(id: u32, code: &[u8]) -> Option<&'static Edits> {
-    let program = PROGRAMS.iter().find(|p| p.id == id).unwrap_or(&LIGHT);
+    let trace = || TRACES.iter().find(|p| p.bytes == code.len());
+    let program = PROGRAMS.iter().find(|p| p.id == id).or_else(trace).unwrap_or(&LIGHT);
     let word = |at: usize| code.get(at..at + 4).map(|w| u32::from_le_bytes(w.try_into().unwrap()));
     let rays = &program.edits.rays;
     let known = code.len() == program.bytes

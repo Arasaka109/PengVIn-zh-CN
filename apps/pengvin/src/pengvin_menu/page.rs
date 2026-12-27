@@ -164,6 +164,7 @@ menu_text! {
     H_DIS_FSR3_2X_ONLY = 0x5056_070b, c"This provider adds one frame per rendered frame.";
     H_DIS_UPS_OFF = 0x5056_070c, c"Requires upscaling.";
     H_DIS_NEED_NO_RECONSTRUCTION = 0x5056_0729, c"DLSS Ray Reconstruction already does this.";
+    H_DIS_RECONSTRUCTION = 0x5056_0733, c"Not used with DLSS Ray Reconstruction.";
     H_DIS_NEED_FSR4 = 0x5056_0718, c"Requires AMD FSR 4.";
     H_DIS_NEED_XEFG = 0x5056_0719, c"Requires Intel XeFG.";
     H_DIS_NEED_TAAU = 0x5056_071a, c"Requires Built-in TAAU.";
@@ -197,6 +198,8 @@ required_settings! {
     H_DIS_NEED_REFLECTIONS = 0x5056_0727, "display.ray_traced_reflections", "";
     H_DIS_NEED_GLASS = 0x5056_0728, "display.window_glass", "";
     H_DIS_NEED_PAINT = 0x5056_0730, "display.car_paint", "";
+    H_DIS_NEED_WATER_FILTER = 0x5056_0731, "display.water_filter", "";
+    H_DIS_WATER_NEEDS_REGENERATION = 0x5056_0732, "display.ray_regeneration", " with full-resolution reflections";
     H_DIS_NEED_RT_CUSTOM = 0x5056_0711, "display.ray_tracing", " set to Custom";
 }
 
@@ -711,7 +714,8 @@ unsafe extern "win64" fn hk_settings_update(app: usize) {
             PENDING_INFO_REFRESH.store(true, Ordering::SeqCst);
         }
         if ACTIVE_TAB_ID.load(Ordering::Acquire) == TAB_MODS_ID
-            && pengvin_runtime::mods::live().is_some_and(|m| m.take_settings_dirty())
+            && (pengvin_runtime::mods::live().is_some_and(|m| m.take_settings_dirty())
+                || mods::pad_labels_changed())
         {
             mods::sync_or_refresh_mods_tab();
         }
@@ -964,5 +968,6 @@ pub fn install(base: usize, cave_cursor: &mut usize) -> bool {
     hook_inline_n("SettingsVM::RestoreAllConfirm", base + FN_RESTORE_ALL_CONFIRM_RVA, &[0x56, 0x48, 0x83, 0xec, 0x50, 0x48, 0x89, 0xce], hk_restore_all_confirm as *const () as usize, &ORIG_RESTORE_ALL_CONFIRM, cave_cursor);
     hook_inline_n("SettingsVM::RestoreAllDefaults", base + FN_RESTORE_ALL_RVA, &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53], hk_restore_all as *const () as usize, &ORIG_RESTORE_ALL, cave_cursor);
     hook_inline_n("SettingsVM::RestoreSingleDefault", base + FN_RESTORE_SINGLE_RVA, &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53], hk_restore_single as *const () as usize, &ORIG_RESTORE_SINGLE, cave_cursor);
+    mods::install_hooks(base, cave_cursor);
     exit && update && text
 }

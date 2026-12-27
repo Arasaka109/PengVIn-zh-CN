@@ -4,7 +4,7 @@ set -euo pipefail
 rid=z2K8fticzSEZb5PF9YDFk2GHY3V3b
 delegate=z6MkkqggdCL9gzKmDcrEYVjT4NW5TbB8E6jmkrnW34sj9oih
 stable_base=868b0c824a88fde6517187d9b02a0397a2e3ffbc
-unstable_base=448e682d8edc3923dbff21ca1b4fa7841f632aba
+unstable_base=2a07e65b9b353443aaac35218408efe26a742a7d
 box=pengvin
 box_image=docker.io/library/archlinux:latest
 box_mark=/etc/pengvin-installer-box
@@ -55,7 +55,10 @@ enter_box() {
   fi
   if ! distrobox list --no-color | awk -F'|' -v box="$box" '{ gsub(/ /, "", $2) } $2 == box { found = 1 } END { exit !found }'; then
     step "Setting up the $box Distrobox to build in"
-    distrobox create --yes --name "$box" --image "$box_image" --init-hooks "touch $box_mark" >&2 ||
+    local nvidia=()
+    # Without /usr/lib32, Distrobox 1 puts the 32-bit libraries where the 64-bit ones belong.
+    ! compgen -G '/usr/lib*/libGLX_nvidia.so.0' >/dev/null || nvidia=(--nvidia --pre-init-hooks 'mkdir -p /usr/lib32')
+    distrobox create --yes --name "$box" --image "$box_image" "${nvidia[@]}" --init-hooks "touch $box_mark" >&2 ||
       stop "Could not create the $box Distrobox."
   fi
   reply=$(mktemp "$HOME/.pengvin-install.XXXXXXXX")
@@ -256,7 +259,7 @@ sync_release() {
   fi
   # Seeds are tried one at a time, each for the whole timeout, so a long one lets a dead seed use up the limit.
   # Every run looks up the seeds again, so one found since the last run gets its turn.
-  until timeout -k 3 "$limit" "$rad" sync --fetch --replicas 1 "${peers[@]}" --timeout 10s --signed-refs-feature-level parent "rad:$rid" >&2 && [[ -d $store ]]; do
+  until timeout --foreground -k 3 "$limit" "$rad" sync --fetch --replicas 1 "${peers[@]}" --timeout 10s --signed-refs-feature-level parent "rad:$rid" >&2 && [[ -d $store ]]; do
     peers=()
     ((SECONDS < give_up)) || stop "Could not sync PengVIn. Check your connections with '$rad_shown node status'." 20
     sleep 3
@@ -532,7 +535,7 @@ record_channel() {
 installed() {
   local current
   current=$(readlink -f "$data/current") || return 1
-  [[ -x $pengvin && ${current##*/} == "${release:0:12}-"* ]]
+  [[ -x $pengvin && -s $pengvin && ${current##*/} == "${release:0:12}-"* ]]
 }
 
 main() {
@@ -636,12 +639,10 @@ main() {
     mv -nT "$store" "$rad_store" || stop "Cannot save PengVIn in Radicle." 30
   fi
   save_revision
-  if ! installed; then
+  if ! installed || ! "$pengvin" --version >/dev/null; then
     install_release
   elif [[ $installer == true || $boxed == true && $mode == install ]]; then
-    if ! "$pengvin" --version >/dev/null; then
-      install_release
-    elif [[ $boxed == true || ! -f ${data%/*}/applications/pengvin.desktop ]]; then
+    if [[ $boxed == true || ! -f ${data%/*}/applications/pengvin.desktop ]]; then
       progress install
       "$pengvin" install || stop "Installation failed." 40
     fi

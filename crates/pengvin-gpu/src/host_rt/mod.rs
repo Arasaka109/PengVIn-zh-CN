@@ -761,7 +761,7 @@ pub struct HostRtEngine {
     outlived: Vec<(Arc<()>, Arc<OwnedAs>)>,
     /// While a build the title waits for is recorded: what it makes, not to be found before the card is done.
     unshown: Option<Vec<(u64, Arc<OwnedAs>)>>,
-    pipelines: HostRtPipelines,
+    pipelines: Arc<HostRtPipelines>,
     as_pool: AsSlabPool,
     /// Where pooled structures wait while ray tracing is off.
     as_pool_ram: AsSlabPool,
@@ -820,7 +820,11 @@ impl HostRtEngine {
         if !ctx.extensions.acceleration_structure {
             return Err("VK_KHR_acceleration_structure not enabled on VkContext".into());
         }
-        let pipelines = HostRtPipelines::new(ctx)?;
+        let pipelines = if title_memory {
+            Arc::clone(title_pipelines(ctx)?)
+        } else {
+            Arc::new(HostRtPipelines::new(ctx)?)
+        };
         let device = Arc::new(Device::new(ctx, Some(budgets)));
         let records = device.records;
         Ok(Self {
@@ -1838,7 +1842,8 @@ impl HostRtEngine {
                 }
                 match next {
                     Ok(Some(mut p)) => {
-                        if let Err(why) = self.lands_clear(&p) {
+                        // Joining a nonempty batch already checked this placement. Every flush empties it, even on failure.
+                        if prepared.is_empty() && let Err(why) = self.lands_clear(&p) {
                             tracing::error!("host_rt: BLAS update at {:#x} refused before submit: {why}", build.dest_va);
                             decode.truncate(mark);
                             self.stats.failures.fetch_add(1, Ordering::Relaxed);
@@ -4278,8 +4283,10 @@ pub(crate) fn check_in_place_overlaps_indexed<V>(
     live_tlases: &[(u64, u64)],
     batch_in_place: &[(usize, u64, u64, bool)],
 ) -> Result<(), String> {
-    let mut sorted: Vec<(usize, u64, u64, bool)> = batch_in_place.to_vec();
-    sorted.sort_unstable_by_key(|&(idx, start, _, _)| (start, idx));
+    let mut sorted = std::borrow::Cow::Borrowed(batch_in_place);
+    if sorted.len() > 1 {
+        sorted.to_mut().sort_unstable_by_key(|&(idx, start, _, _)| (start, idx));
+    }
     for w in sorted.windows(2) {
         let (i0, s0, l0, _) = w[0];
         let (i1, s1, l1, _) = w[1];
@@ -4291,7 +4298,7 @@ pub(crate) fn check_in_place_overlaps_indexed<V>(
             ));
         }
     }
-    for &(idx, start, len, is_update) in &sorted {
+    for &(idx, start, len, is_update) in sorted.iter() {
         if !is_update {
             continue;
         }
@@ -4525,6 +4532,19 @@ fn release_budgets(start: u64, len: u64) {
     if let Some(m) = BUDGETS.get() {
         m.lock().unwrap_or_else(|e| e.into_inner()).release_range(start, len);
     }
+}
+
+fn title_pipelines(ctx: &'static VkContext) -> Result<&'static Arc<HostRtPipelines>, String> {
+    static PIPELINES: once_cell::sync::OnceCell<Arc<HostRtPipelines>> = once_cell::sync::OnceCell::new();
+    PIPELINES.get_or_try_init(|| HostRtPipelines::new(ctx).map(Arc::new))
+}
+
+pub(crate) fn warm_pipelines(ctx: &'static VkContext) {
+    if !active() || !ray_tracing_loaded() {
+        return;
+    }
+    let Ok(pipelines) = title_pipelines(ctx) else { return };
+    pipelines.warm();
 }
 
 fn runtime() -> Option<&'static Runtime> {

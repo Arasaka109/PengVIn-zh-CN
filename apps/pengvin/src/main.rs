@@ -176,9 +176,6 @@ Exit codes: 10 a tool failed, 12 missing requirement, 14 another update holds th
     Ask(gui::ask::Args),
     #[command(hide = true)]
     #[cfg(feature = "launcher")]
-    PickSave(gui::pick::Args),
-    #[command(hide = true)]
-    #[cfg(feature = "launcher")]
     ShadersProgress,
     #[command(hide = true)]
     #[cfg(feature = "launcher")]
@@ -402,7 +399,6 @@ fn dispatch(command: Command) -> Result<ExitCode> {
         #[cfg(feature = "launcher")]
         Command::Ask(args) => return Ok(gui::ask::run(&args)),
         #[cfg(feature = "launcher")]
-        Command::PickSave(args) => return Ok(gui::pick::run(&args)),
         #[cfg(feature = "launcher")]
         Command::ShadersProgress => return Ok(gui::shaders::window()),
         #[cfg(feature = "launcher")]
@@ -568,7 +564,14 @@ fn dispatch(command: Command) -> Result<ExitCode> {
             let play = handoff.benchmark.as_ref().is_none_or(|bench| bench.interactive);
             if play && !handoff.measurement && handoff.settings.dev.script.route.is_none() {
                 diagnostics::enable_marking();
+                frame_input::OLD_MODULE.store(handoff.old_module, std::sync::atomic::Ordering::Relaxed);
             }
+            // A measurement can have the in-game menu wired even though no player takes over.
+            let unattended = if play {
+                handoff.measurement
+            } else {
+                handoff.benchmark.as_ref().is_some_and(|b| b.presentation == run::session::ResultsPresentation::Silent)
+            };
             if let Some(benchmark) = handoff.benchmark {
                 let installed = run::channel::install_benchmark(&benchmark, CHANNEL.get().expect("title channel"));
                 if let Err(error) = installed {
@@ -605,7 +608,7 @@ fn dispatch(command: Command) -> Result<ExitCode> {
             if handoff.shaders_beside {
                 pengvin_gpu::d3d12x::filled_beside();
             }
-            let execution = title::run(&handoff.exe, title::Mode::Execute { play });
+            let execution = title::run(&handoff.exe, title::Mode::Execute { play, unattended });
             if let Some(channel) = CHANNEL.get() {
                 channel.flush_instruments();
             }

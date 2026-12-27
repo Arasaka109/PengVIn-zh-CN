@@ -239,6 +239,7 @@ rows! {
     SID_VIGNETTE = 48: vignette, set_vignette, bool, [VIGNETTE] s => s.display.vignette;
     SID_COLOUR_FILTER = 82: colour_filter, set_colour_filter, bool, [COLOUR_FILTER] s => s.display.colour_filter;
     SID_WATER_FILTER = 45: water_filter, set_water_filter, bool, [WATER_FILTER] s => s.display.water_filter;
+    SID_STRONGER_WATER_REFLECTIONS = 36: stronger_water_reflections, set_stronger_water_reflections, bool, [STRONGER_WATER_REFLECTIONS] s => s.display.stronger_water_reflections;
     SID_WINDOW_GLASS = 27: window_glass, set_window_glass, bool, [WINDOW_GLASS] s => s.display.window_glass;
     SID_WINDOW_GLASS_STRENGTH = 28: window_glass_strength, set_window_glass_strength, f32, [WINDOW_GLASS_STRENGTH] s => s.display.window_glass_strength.get();
     SID_WINDOW_GLASS_DISTANCE = 43: window_glass_distance, set_window_glass_distance, f32, [WINDOW_GLASS_DISTANCE] s => s.display.window_glass_distance.get();
@@ -278,8 +279,17 @@ pub fn ray_traced(part: usize) -> bool {
     }
 }
 
+pub fn traces_reflections() -> bool {
+    crate::settings::traces_reflections(crate::settings::RayTracing::at(ray_tracing()), [0, 1, 2].map(ray_traced))
+}
+
 pub fn traces_shadows() -> bool {
     crate::settings::traces_shadows(crate::settings::RayTracing::at(ray_tracing()), [0, 1, 2].map(ray_traced))
+}
+
+/// The mode that runs: see `RayTracing::with_parts`.
+pub fn ray_tracing_mode() -> crate::settings::RayTracing {
+    crate::settings::RayTracing::at(ray_tracing()).with_parts([0, 1, 2].map(ray_traced))
 }
 
 pub fn set_ray_traced(part: usize, value: bool) {

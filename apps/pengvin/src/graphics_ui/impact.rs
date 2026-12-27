@@ -305,6 +305,10 @@ pub fn lookup(key: &str) -> Option<Impact> {
             en("Sharpens sun shadows in reflections and adds those of trees that are missing there."),
             en("Takes a little GPU time in daylight."),
         ),
+        "display.planar_car_mirrors" => (
+            en("Sharper rear and side car mirrors in motion."),
+            en("Lowers frame rate while driving in first person; no cost on foot."),
+        ),
         "display.radiance_cache" => (
             en("Reuses light in shade and rough reflections, which can lag behind changes."),
             en("Trades video memory for less repeated work on the GPU."),
@@ -327,6 +331,10 @@ pub fn lookup(key: &str) -> Option<Impact> {
             en("Higher values keep detailed branches visible farther down the road."),
             en("Longer distances cost more CPU and GPU time on tree-lined roads."),
         ),
+        "display.clean_detail_changes" => (
+            en("Buildings and objects swap one detail level for the next in a single step, so a swap can be easier to notice."),
+            en("The effect on FPS is very small."),
+        ),
         "display.small_objects" => (
             en("Hides small props earlier, so street clutter may pop in as you approach."),
             en("Skipping small objects can ease CPU and GPU load in busy scenes."),
@@ -343,13 +351,29 @@ pub fn lookup(key: &str) -> Option<Impact> {
             en("Makes distant scenery ripple when viewed through hot air."),
             en("Disabling the distortion can save a little GPU time in hot scenes."),
         ),
+        "display.clearer_rain" => (
+            en("Draws raindrops longer, and never too thin to be seen."),
+            en("Takes a little GPU time in heavy rain."),
+        ),
+        "display.softer_highlights" => (
+            en("Darkens what the sun makes too bright and keeps its detail. Shadows stay as they are."),
+            en("Costs almost no GPU time."),
+        ),
         "display.water_filter" => (
             en("Calms the grain in water reflections, most of all in water far away."),
             en("Uses a little more GPU time when water fills the screen."),
         ),
+        "display.stronger_water_reflections" => (
+            en("Makes reflections in water brighter, a little by day and more at night."),
+            en("Uses no extra GPU time."),
+        ),
         "display.fog_smoothing" => (
             en("Filter evens out the blocky pattern in fog and smoke. On AMD cards it also keeps them off the edges of what stands in them, and Full renews them in every frame wherever they change, so moving light breaks up less."),
             en("Filter costs very little GPU time. Full uses more, in clear weather too and most of all in fog."),
+        ),
+        "display.detailed_clouds" => (
+            en("Gives clouds ragged edges and finer folds instead of smooth outlines."),
+            en("Uses a little GPU time while clouds are in view."),
         ),
         "display.colour_filter" => (
             en("Neutralises the yellow-green cast so whites and greys look less warm."),
@@ -698,6 +722,10 @@ pub fn lookup(key: &str) -> Option<Impact> {
         "title.first_person" => (
             en("Adds a fourth camera view through your character's eyes on foot and in vehicles."),
             en("The option itself costs little, though the new view can change GPU load."),
+        ),
+        "title.free_roam_rain" => (
+            en("Replaces the title's own rain, which varies from place to place, with the same rain everywhere."),
+            en("The option itself costs little, though more rain on screen can change GPU load."),
         ),
         "title.docked_power" => (
             en("Keeps the picture as it is."),

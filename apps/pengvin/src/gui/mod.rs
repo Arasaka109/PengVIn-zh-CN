@@ -1,5 +1,4 @@
 pub mod ask;
-pub mod pick;
 mod bindings;
 mod captures;
 mod controls;
@@ -50,7 +49,7 @@ use crate::graphics_ui::suggested::Suggested;
 use crate::install::{self, Channel, Updated};
 use crate::pengvin_menu::shared;
 use crate::run::failure::Failure;
-use crate::run::{self, Asked, Event, Phase, Reporter, Said, Stage, child, driver};
+use crate::run::{self, Asked, Event, Phase, Reporter, Said, Stage, child, driver, nouveau};
 use crate::settings;
 use crate::setup::{self, Step};
 use logs::Output;
@@ -162,6 +161,8 @@ struct State {
     output: Output,
     progress: f32,
     shaders: shaders::Preparation,
+    /// The component the last job turned to, whose row shows its progress or failure.
+    working: Option<Step>,
     failed: Option<(Step, FailedAction, Failure)>,
     group: String,
     diagnostics: bool,
@@ -493,6 +494,7 @@ impl App {
         }
         self.fill_quick_monitors();
         self.fill_settings();
+        self.refresh_driver_switch_mode_warning();
         if self.state.borrow().welcome.is_some() {
             self.fill_welcome();
         }
@@ -622,6 +624,7 @@ impl App {
             app.set_card_lanes(s(notice.lanes));
             app.set_card_lanes_max(s(notice.max));
             app.set_card_fix(s(notice.fix));
+            app.set_card_short(notice.short);
             self.show_preview(snapshot);
             app.set_caption(s(view::caption(snapshot)));
             let last = snapshot.loaded.as_ref().ok().and_then(|loaded| loaded.last.as_ref());
@@ -783,14 +786,15 @@ impl App {
         let mut steps = Vec::new();
         for status in loaded.components.iter().filter(|status| status.step != Step::Dlssnr || show_neural) {
             let mut step = view::step(status);
-            if state.activity == Activity::SettingUp(status.step) || state.activity == Activity::Removing(status.step) {
+            let working = state.working == Some(status.step);
+            if working && matches!(state.activity, Activity::SettingUp(_) | Activity::Removing(_)) {
                 step.state = StepState::Running;
                 let (words, size, rate) = view::step_job(&self.app().get_job());
                 step.meta = s(&words);
                 step.size = s(&size);
                 step.rate = s(&rate);
                 step.progress = state.progress;
-            } else if let Some((_, action, why)) = state.failed.as_ref().filter(|(failed, _, _)| *failed == status.step) {
+            } else if let Some((_, action, why)) = state.failed.as_ref().filter(|_| working) {
                 match action {
                     FailedAction::Setup => view::setup_failure(&mut step, why),
                     FailedAction::Remove => view::remove_failure(&mut step, why),
@@ -800,7 +804,20 @@ impl App {
         }
         let installed = steps.iter().filter(|step| step.state == StepState::Done).count();
         self.app().set_steps_installed(installed as i32);
-        self.app().set_steps(view::model(steps));
+        // Progress comes many times a second: rows that stay keep their elements, so a click on one isn't lost.
+        let shown = self.app().get_steps();
+        if let Some(rows) = shown.as_any().downcast_ref::<VecModel<pengvin_gui::StepItem>>()
+            && rows.row_count() == steps.len()
+            && steps.iter().enumerate().all(|(row, step)| rows.row_data(row).is_some_and(|old| old.component == step.component))
+        {
+            for (row, step) in steps.into_iter().enumerate() {
+                if rows.row_data(row).as_ref() != Some(&step) {
+                    rows.set_row_data(row, step);
+                }
+            }
+        } else {
+            self.app().set_steps(view::model(steps));
+        }
     }
 
     fn fill_settings(&self) {
@@ -881,7 +898,16 @@ impl App {
                         matches!(display.perf_hud, pengvin_core::hud::Level::Off | pengvin_core::hud::Level::Mini)
                     }
                     "display.hud_config" => !display.hud,
-                    "display.full_reflections" | "display.smooth_reflection_shadows" => !display.traces_reflections(),
+                    "display.water_filter" | "display.stronger_water_reflections" if !loaded.resolved.settings.filters_water() => {
+                        item.help = s(if loaded.resolved.settings.reconstructs_rays() {
+                            en("Not used with DLSS Ray Reconstruction.")
+                        } else {
+                            en("Requires AMD Ray Regeneration with full-resolution reflections.")
+                        });
+                        true
+                    }
+                    "display.stronger_water_reflections" => !display.water_filter,
+                    "display.full_reflections" | "display.smooth_reflection_shadows" | "display.planar_car_mirrors" => !display.traces_reflections(),
                     "display.sharp_reflection_shadows" => !loaded.resolved.settings.can_sharpen_reflection_shadows(),
                     "display.car_paint" => !(display.ray_regeneration && display.traces_reflections()),
                     "display.car_paint_strength" => !(display.ray_regeneration && display.traces_reflections() && display.car_paint),
@@ -1058,7 +1084,12 @@ impl App {
         let level = logs::LEVELS[state.level].1;
         let (item, text) = match &state.opened {
             Opened::None => (LogItem::default(), Some(String::new())),
-            Opened::Live => (view::live_item(), Some(logs::shown(state.output.lines(), &query, level))),
+            Opened::Live => {
+                if query.is_empty() && level.is_none() && state.output.lines().count() > logs::SHOWN {
+                    app.set_log_status(s(self.shows_last(logs::SHOWN)));
+                }
+                (view::live_item(), Some(logs::shown(state.output.lines(), &query, level)))
+            }
             Opened::File(path) => {
                 let item = state.files.iter().find(|file| file.path == *path).map(view::log_item);
                 if app.get_page() == Page::Logs {
@@ -1086,6 +1117,7 @@ impl App {
                                             ),
                                             1 if filtering => en("1 match").to_owned(),
                                             n if filtering => worded(&app.ui, en("{count} matches"), &[("count", &n.to_string())]),
+                                            n if n > lines.len() => app.shows_last(lines.len()),
                                             _ => String::new(),
                                         };
                                         ui.set_log_text(s(lines.join("\n")));
@@ -1108,6 +1140,41 @@ impl App {
         app.set_log_level(state.level as i32);
         if let Some(text) = text {
             app.set_log_text(s(text));
+        }
+    }
+
+    fn shows_last(&self, lines: usize) -> String {
+        worded(&self.ui, en("Shows the last {shown} lines."), &[("shown", &lines.to_string())])
+    }
+
+    fn copy_log(&self) -> bool {
+        let app = self.app();
+        let state = self.state.borrow();
+        let filtering = !app.get_log_query().is_empty() || logs::LEVELS[state.level].1.is_some();
+        let text = match &state.opened {
+            Opened::File(path) if !filtering => logs::whole(path),
+            Opened::Live if !filtering => {
+                let kept: Vec<&str> = state.output.lines().map(|line| line.text.as_str()).collect();
+                Ok(Some(kept.join("\n")))
+            }
+            _ => Ok(Some(app.get_log_text().to_string())),
+        };
+        match text {
+            Ok(Some(text)) => {
+                let home = pengvin_core::paths::home();
+                let home = home.to_string_lossy();
+                let lines: Vec<String> = text.lines().map(|line| reports::scrub(line, &home)).collect();
+                pengvin_gui::copy(self.ui.window(), &lines.join("\n"));
+                true
+            }
+            Ok(None) => {
+                app.set_log(LogItem { large: true, ..app.get_log() });
+                false
+            }
+            Err(error) => {
+                app.set_log_status(s(worded(&self.ui, en("Couldn’t read log: {error}"), &[("error", &error.to_string())])));
+                false
+            }
         }
     }
 
@@ -1192,7 +1259,7 @@ impl App {
         app.set_benchmark_detail_name(s(benchmark::names(&benchmark::folder()).remove(run_id).unwrap_or_default()));
         let path = benchmark::export_path(&benchmark::folder(), run_id);
         let meta = std::fs::metadata(&path).and_then(|data| data.modified()).map(benchmark::when).unwrap_or_default();
-        app.set_benchmark_detail_meta(s(meta));
+        app.set_benchmark_detail_meta(s(&meta));
         app.set_benchmark_detail_scenes(view::model(Vec::new()));
         app.set_benchmark_detail_work(Default::default());
         let mut report = match details::read(&path) {
@@ -1218,6 +1285,10 @@ impl App {
             label: s(label),
             value: s(frame_value(value)),
         };
+        if report.stopped {
+            let stopped = said(en("Stopped early"), &[]);
+            app.set_benchmark_detail_meta(s(if meta.is_empty() { stopped } else { format!("{meta} · {stopped}") }));
+        }
         let measurements = report.measurements;
         let rush = report.rush_hour.as_ref();
         let median = rush.and_then(|r| r.total.median_fps);
@@ -1246,7 +1317,7 @@ impl App {
                 peak: s(frame_value(item.worst_frame_ms)),
                 stalls: s(item.over_50_ms.to_string()),
             };
-            app.set_benchmark_detail_scenes(view::model(rush.scenes.iter().map(scene).collect()));
+            app.set_benchmark_detail_scenes(view::model(rush.scenes.iter().filter(|item| item.end_s > item.start_s).map(scene).collect()));
             times.push(frame(en("Sim to present"), rush.total.sim_to_present_p50_ms));
             for (key, count) in [(en("Over 50 ms"), rush.total.over_50_ms), (en("Over 100 ms"), rush.total.over_100_ms)] {
                 times.push(RunFact { label: s(key), value: s(count.to_string()) });
@@ -1412,6 +1483,8 @@ impl App {
         app.set_update_notes(s(notes));
         app.set_checking(state.notices.check == Check::Checking);
         app.set_up_to_date(state.notices.check == Check::Current);
+        app.set_updates_unasked(state.notices.check == Check::Unasked);
+        app.set_asking_for_updates(state.notices.sync.is_some());
         app.set_check_error(s(match &state.notices.check {
             Check::Failed(why) => why,
             _ => "",
@@ -1440,7 +1513,7 @@ impl App {
     }
 
     fn check_updates(&self, mode: CheckMode) {
-        let (channel, source, check_id) = {
+        let (channel, source, check_id, asked) = {
             let mut state = self.state.borrow_mut();
             if (mode == CheckMode::Notify && !state.notices.enabled)
                 || state.activity == Activity::Updating
@@ -1449,13 +1522,16 @@ impl App {
             {
                 return;
             }
+            // A look at this computer alone does not take back what an earlier check found out.
+            let asked = state.notices.check == Check::Current;
+            state.notices.end_sync();
             state.notices.check = Check::Checking;
             self.app().set_previous_builds(Default::default());
             self.app().set_installed_notes(s(""));
             self.app().set_update_message(s(""));
             self.app().set_update_error(s(""));
             state.notices.check_id += 1;
-            (state.notices.channel, state.preferences.update_source().clone(), state.notices.check_id)
+            (state.notices.channel, state.preferences.update_source().clone(), state.notices.check_id, asked)
         };
         self.fill_notices();
         std::thread::spawn(move || {
@@ -1470,22 +1546,7 @@ impl App {
                     return;
                 }
                 state.notices.check = match found {
-                    Ok(releases) => {
-                        let builds = releases
-                            .previous
-                            .into_iter()
-                            .map(|build| pengvin_gui::PreviousBuild {
-                                id: s(&build.commit),
-                                short: s(install::short(&build.commit)),
-                                date: s(build.date),
-                                subject: s(build.subject),
-                                notes: s(build.notes),
-                            })
-                            .collect();
-                        app.app().set_previous_builds(view::model(builds));
-                        app.app().set_installed_notes(s(releases.installed_notes));
-                        releases.offer.map_or(Check::Current, Check::Available)
-                    }
+                    Ok(releases) => app.found(releases, refreshed || asked),
                     Err(failure) => {
                         eprintln!("pengvin: {failure}");
                         let reason = failure.message().lines().next_back().unwrap_or(en("No release information received."));
@@ -1500,6 +1561,61 @@ impl App {
                 {
                     app.start(Activity::Updating);
                 }
+                if mode == CheckMode::Notify {
+                    app.sync_quietly(channel, source);
+                }
+            });
+        });
+    }
+
+    /// Shows the builds a check found. Without a newer one, PengVIn is up to date only if somebody was `asked`.
+    fn found(&self, releases: install::Releases, asked: bool) -> Check {
+        let builds = releases
+            .previous
+            .into_iter()
+            .map(|build| pengvin_gui::PreviousBuild {
+                id: s(&build.commit),
+                short: s(install::short(&build.commit)),
+                date: s(build.date),
+                subject: s(build.subject),
+                notes: s(build.notes),
+            })
+            .collect();
+        self.app().set_previous_builds(view::model(builds));
+        self.app().set_installed_notes(s(releases.installed_notes));
+        releases.offer.map_or(if asked { Check::Current } else { Check::Unasked }, Check::Available)
+    }
+
+    /// Asks for new releases in the background, not beside a running title. Nobody waits for it, so a failure only
+    /// goes to the terminal, and whatever the player starts ends it.
+    fn sync_quietly(&self, channel: Channel, source: install::UpdateSource) {
+        let home = pengvin_core::paths::state_home();
+        let mut state = self.state.borrow_mut();
+        if !state.notices.enabled || state.activity != Activity::Idle || run::session::run_locked(&home) {
+            return;
+        }
+        let ended = Arc::new(AtomicBool::new(false));
+        state.notices.sync = Some(ended.clone());
+        drop(state);
+        self.fill_notices();
+        std::thread::spawn(move || {
+            let stop = || ended.load(Ordering::Relaxed) || run::session::run_locked(&home);
+            let found = install::available_quietly(channel, &source, &stop);
+            if let Err(failure) = &found
+                && !stop()
+            {
+                eprintln!("pengvin: {failure}");
+            }
+            post(move |app| {
+                if ended.load(Ordering::Relaxed) {
+                    return;
+                }
+                app.state.borrow_mut().notices.sync = None;
+                if let Ok(releases) = found {
+                    let check = app.found(releases, true);
+                    app.state.borrow_mut().notices.check = check;
+                }
+                app.fill_notices();
             });
         });
     }
@@ -1549,6 +1665,7 @@ impl App {
                 return;
             }
             state.activity = activity;
+            state.notices.end_sync();
             let offered = if activity == Activity::Updating {
                 let offered = match &state.notices.check {
                     Check::Available(offer) if restore.is_none() => Some(offer.commit.clone()),
@@ -1569,6 +1686,10 @@ impl App {
             state.output.clear();
             state.progress = 0.0;
             state.failed = None;
+            state.working = match activity {
+                Activity::SettingUp(step) | Activity::Removing(step) => Some(step),
+                _ => None,
+            };
             if activity == Activity::Playing {
                 state.opened = Opened::Live;
             }
@@ -1691,6 +1812,15 @@ impl App {
                         state.output.filtered(&bytes, |line| updates::keep_line(&app, line));
                     }
                     Said::Output(bytes) => state.output.bytes(&bytes),
+                    Said::Step(step) if matches!(state.activity, Activity::SettingUp(_)) => {
+                        state.working = Some(step);
+                        state.progress = 0.0;
+                        state.stage = en("Installing…").to_owned();
+                        app.set_job(s(&state.stage));
+                        app.set_job_progress(0.0);
+                        stepped = true;
+                    }
+                    Said::Step(_) => {}
                     Said::Progress { stage, name, rest } => {
                         app.set_job(s(worded(&self.ui, &stage, &[("name", &name)]) + &rest));
                         state.stage = stage.replacen("{name}", &name, 1) + &rest;
@@ -2157,6 +2287,16 @@ impl App {
         self.wrote(self.save(&file, &changes));
     }
 
+    /// Leaves the driver to PengVIn again, so the steps that lead to NVK come back.
+    fn unpick_driver(&self) {
+        let picked = self.state.borrow().editable().and_then(|snapshot| Some((snapshot.file(), snapshot.driver_picks()?)));
+        let Some((file, keys)) = picked else { return };
+        let auto = toml::Value::String("auto".to_owned());
+        let changes: Vec<(&str, Option<&toml::Value>)> =
+            keys.iter().map(|key| (key.as_str(), (key == "driver.vulkan").then_some(&auto))).collect();
+        self.wrote(self.save(&file, &changes));
+    }
+
     fn wrote(&self, result: Result<(), Failure>) {
         match result {
             Ok(()) => {
@@ -2531,6 +2671,14 @@ impl App {
         }
     }
 
+    /// OpenGL has no graphics card to draw with, as after a switch to Nouveau without NVK for the desktop.
+    fn drawn_by_processor(&self) {
+        self.ui.global::<Ink>().set_by_processor(true);
+        if let Some((text, name)) = nouveau::drawn_by_processor() {
+            self.app().set_message(s(said(text, &[("name", name)])));
+        }
+    }
+
     fn set_snow(&self, on: bool) {
         let saved = self.state.borrow_mut().preferences.set_snow(on);
         self.preference_saved(saved);
@@ -2587,6 +2735,9 @@ impl App {
         let switched = state.notices.channel != channel;
         let changed = switched || state.notices.enabled != enabled;
         state.notices.enabled = enabled;
+        if moved || changed {
+            state.notices.end_sync();
+        }
         if moved {
             state.notices.source = source;
             state.notices.check = Check::Idle;
@@ -2802,7 +2953,13 @@ impl App {
         };
         let me = self.clone();
         app.on_setup(move |component| {
-            me.start(Activity::SettingUp(step_of(component)));
+            let step = step_of(component);
+            // Retry repeats the whole job, also on the row of a component that the one asked for needs.
+            let asked = {
+                let state = me.state.borrow();
+                state.failed.as_ref().filter(|_| state.working == Some(step)).map_or(step, |(asked, _, _)| *asked)
+            };
+            me.start(Activity::SettingUp(asked));
         });
         let me = self.clone();
         app.on_remove_component(move |component| {
@@ -2831,6 +2988,7 @@ impl App {
         });
         let me = self.clone();
         app.on_check_updates(move || me.check_updates(CheckMode::Manual));
+        app.on_advised_command(|text| s(updates::advised_command(&text)));
         let me = self.clone();
         app.on_remove_shortcut(move || {
             match install::remove_shortcut() {
@@ -2955,6 +3113,8 @@ impl App {
         let me = self.clone();
         app.on_reset_group(move || me.reset_group());
         let me = self.clone();
+        app.on_unpick_driver(move || me.unpick_driver());
+        let me = self.clone();
         app.on_export_settings(move || me.open_export());
         let me = self.clone();
         app.on_import_settings(move || {
@@ -3026,6 +3186,8 @@ impl App {
         });
         let me = self.clone();
         app.on_search_log(move |_| me.show_log());
+        let me = self.clone();
+        app.on_copy_log(move || me.copy_log());
         let me = self.clone();
         app.on_open_achievements(move || {
             me.state.borrow_mut().revealed_achievements.clear();
@@ -3393,7 +3555,7 @@ fn screenshots(app: &App, surface: &pengvin_gui::Offscreen, folder: &Path) -> st
     println!("{}", checks_path.display());
     // The same checks on a card with resizable BAR off and half its PCIe lanes.
     let link = crate::run::bus::Link {
-        lanes: 8, card_lanes: 16, slot_lanes: Some(8), speed: Some(16.0), card_speed: Some(16.0), slot_speed: Some(32.0),
+        lanes: 8, card_lanes: 16, slot_lanes: Some(8), speed: Some(8.0), card_speed: Some(8.0), slot_speed: Some(32.0),
         cause: crate::run::bus::Cause::Drive("0000:05:00.0".into()),
     };
     let short = crate::run::bus::Bus { vendor: 0x1002, window: 256 << 20, memory: Some(16 << 30), largest: Some(16 << 30), lanes: Some(8), narrowed: Some((8, 16)), link: Some(link) };
@@ -3424,7 +3586,7 @@ fn screenshots(app: &App, surface: &pengvin_gui::Offscreen, folder: &Path) -> st
     // The same checks with a DualSense whose hidraw node this user may not write.
     let controller = crate::run::plan::Controller {
         name: "Sony Interactive Entertainment DualSense Edge Wireless Controller".to_owned(),
-        off: "Trigger effects and the light bar are off",
+        off: crate::run::plan::DUALSENSE_ACCESS,
         rule: pengvin_core::paths::data_home().join("udev/70-dualsense.rules"),
     };
     let notes = |add: Option<crate::run::plan::Note>| {
@@ -3466,6 +3628,7 @@ fn screenshots(app: &App, surface: &pengvin_gui::Offscreen, folder: &Path) -> st
         ("card", PreviewStage::Card),
         ("setup", PreviewStage::Setup),
         ("update", PreviewStage::Update),
+        ("picked", PreviewStage::Picked),
         ("ready", PreviewStage::Ready),
     ] {
         app.app().set_preview(stage);
@@ -3497,7 +3660,21 @@ fn screenshots(app: &App, surface: &pengvin_gui::Offscreen, folder: &Path) -> st
         println!("{}", path.display());
     }
     app.app().set_driver_switch_slower(s(""));
+    app.app().set_driver_switch_mode_warning(s(said(
+        en("{display} is set to {size} at {hz} Hz. The preview’s driver may lose signal at this refresh rate; lower it in your display settings before switching."),
+        &[("display", "DP-1"), ("size", "3840x2160"), ("hz", "120")],
+    )));
+    let path = folder.join("nvidia-switch-mode-warning.png");
+    surface.save(&path)?;
+    println!("{}", path.display());
+    app.app().set_driver_switch_mode_warning(s(""));
     app.app().set_driver_switch_open(false);
+    app.app().set_preview(PreviewStage::Firmware);
+    app.app().set_firmware_open(true);
+    let path = folder.join("nvidia-firmware.png");
+    surface.save(&path)?;
+    println!("{}", path.display());
+    app.app().set_firmware_open(false);
     app.app().set_preview(PreviewStage::None);
     app.app().set_ready(ready);
     // The new-profile form, open with a name typed in.
@@ -3673,6 +3850,19 @@ fn show_language(ui: &AppWindow, code: &str) {
     app.set_language_index(index.map_or(0, |index| index as i32 + 1));
 }
 
+/// What OpenGL says it draws with, such as `zink Vulkan 1.4 (NVIDIA GeForce RTX 4070 (NVK AD103))`.
+fn renderer(api: &slint::GraphicsAPI<'_>) -> String {
+    const RENDERER: u32 = 0x1f01;
+    let slint::GraphicsAPI::NativeOpenGL { get_proc_address } = api else { return String::new() };
+    let get_string = get_proc_address(c"glGetString");
+    if get_string.is_null() {
+        return String::new();
+    }
+    let get_string: extern "system" fn(u32) -> *const std::ffi::c_char = unsafe { std::mem::transmute(get_string) };
+    let renderer = get_string(RENDERER);
+    if renderer.is_null() { String::new() } else { unsafe { std::ffi::CStr::from_ptr(renderer) }.to_string_lossy().into_owned() }
+}
+
 /// How long a theme picked by hand takes to fade in, and the Christmas theme turning itself on.
 const THEME_FADE: std::time::Duration = std::time::Duration::from_millis(450);
 const CHRISTMAS_FADE: std::time::Duration = std::time::Duration::from_secs(5);
@@ -3691,6 +3881,7 @@ fn assemble(ui: AppWindow, preferences: Preferences, config: Option<PathBuf>, pr
         source: preferences.update_source().clone(),
         check_id: 0,
         check: Check::Idle,
+        sync: None,
     };
     let app = Rc::new(App {
         bindings: RefCell::default(),
@@ -3726,6 +3917,7 @@ fn assemble(ui: AppWindow, preferences: Preferences, config: Option<PathBuf>, pr
             output: Output::default(),
             progress: 0.0,
             shaders: shaders::Preparation::default(),
+            working: None,
             failed: None,
             group: group.unwrap_or_default(),
             diagnostics: false,
@@ -3894,7 +4086,14 @@ fn opened(args: Args) -> Result<(), String> {
     let window = app.ui.as_weak();
     let mut waiting = true;
     let report = args.report_opened;
-    let notified = app.ui.window().set_rendering_notifier(move |state, _| {
+    let notified = app.ui.window().set_rendering_notifier(move |state, api| {
+        if matches!(state, slint::RenderingState::RenderingSetup) {
+            let renderer = renderer(api);
+            tracing::info!(renderer, "launcher renderer");
+            if ["llvmpipe", "softpipe"].iter().any(|name| renderer.contains(name)) {
+                post(App::drawn_by_processor);
+            }
+        }
         if waiting && matches!(state, slint::RenderingState::AfterRendering) {
             waiting = false;
             if report { report_opened(); }

@@ -7,8 +7,7 @@ use super::numbered::{self, Gives, Takes};
 use super::{Code, Inst, Module};
 
 pub const MAGIC: u32 = 0x5249_5650;
-pub const VERSION: u32 = 1;
-pub const NUMBERED_VERSION: u32 = 3;
+pub use pengvin_shader_abi::{NIR_VERSION as VERSION, NUMBERED_VERSION};
 
 const MODE: u32 = 0x8100;
 const VARIABLE: u32 = 0x8101;
@@ -1564,7 +1563,7 @@ impl<'a> Writer<'a> {
             let given = self.type_of(arg).and_then(|ty| self.shape(ty)).map_err(|why| format!("{name}, argument {k}: {why}"))?;
             let right = match takes {
                 Takes::Long => given == (64, 1),
-                Takes::Flag | Takes::FlagOrNone => given == (1, 1),
+                Takes::FlagOrNone => given == (1, 1),
                 Takes::Data => matches!(given, (8 | 16, 1) | (32, 1..=4)),
                 Takes::Result => Some(given) == shape,
                 _ => given == (32, 1),

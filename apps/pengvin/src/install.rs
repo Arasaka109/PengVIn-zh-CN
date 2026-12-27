@@ -2,12 +2,16 @@ use std::fs::File;
 use std::io::{self, Seek};
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use pengvin_core::paths;
 use rustix::fs::{self as at, AtFlags, Dir, FileType, Mode, OFlags};
 use rustix::io::Errno;
+use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
 
 use crate::revision;
 use crate::run::Reporter;
@@ -159,6 +163,12 @@ impl Folder {
         }
     }
 
+    fn matches(&self, name: &str, hash: blake3::Hash) -> bool {
+        let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+        let Ok(file) = at::openat(&self.0, name, flags, Mode::empty()) else { return false };
+        blake3::Hasher::new().update_reader(File::from(file)).is_ok_and(|hasher| hasher.finalize() == hash)
+    }
+
     fn copy_exe(&self, mut input: File, partial: &str, name: &str) -> io::Result<()> {
         input.rewind()?;
         let mode = input.metadata()?.permissions().mode() & 0o777;
@@ -166,6 +176,7 @@ impl Folder {
         let mut output = File::from(at::openat(&self.0, partial, flags, Mode::from_raw_mode(mode))?);
         io::copy(&mut input, &mut output)
             .and_then(|_| output.set_permissions(std::fs::Permissions::from_mode(mode)))
+            .and_then(|_| output.sync_all())
             .and_then(|_| {
                 drop(output);
                 at::renameat(&self.0, partial, &self.0, name).map_err(Into::into)
@@ -227,14 +238,16 @@ pub fn install(args: &Args) -> Result<Installed, Failure> {
     let mut input = File::open(&exe).at(exe.display())?;
     let mut hasher = blake3::Hasher::new();
     hasher.update_reader(&mut input).at(exe.display())?;
-    let name = format!("{}-{}", short(revision::COMMIT), &hasher.finalize().to_hex()[..8]);
+    let hash = hasher.finalize();
+    let name = format!("{}-{}", short(revision::COMMIT), &hash.to_hex()[..8]);
     let versions_dir = versions();
     std::fs::create_dir_all(paths::data_home()).at(versions_dir.display())?;
     let builds = Folder::ensure(at::CWD, &versions_dir).at(versions_dir.display())?;
     let folder = versions_dir.join(&name);
     let to = folder.join(EXE);
     let build = Folder::ensure(&builds.0, Path::new(&name)).at(folder.display())?;
-    if !build.contains(EXE, FileType::RegularFile).at(to.display())? {
+    // A power cut can leave an installed program empty or cut short: the same build replaces it.
+    if !build.contains(EXE, FileType::RegularFile).at(to.display())? || !build.matches(EXE, hash) {
         build.copy_exe(input, &format!(".partial.{}", unique_temp_suffix()), EXE).at(to.display())?;
     }
     let mut checkout = args.checkout();
@@ -346,12 +359,13 @@ impl Distrobox {
 }
 
 pub fn from_host(command: &str) -> String {
-    match Distrobox::current() {
-        Some(distrobox) if container_name(&distrobox.name) => {
-            format!("distrobox enter -n {} -- {command}", distrobox.name)
-        }
-        _ => command.to_owned(),
-    }
+    distrobox_command(command).unwrap_or_else(|| command.to_owned())
+}
+
+/// `command` as the host runs it in the distrobox that PengVIn runs in, if that has a usable name.
+pub fn distrobox_command(command: &str) -> Option<String> {
+    let name = Distrobox::current()?.name;
+    container_name(&name).then(|| format!("distrobox enter -n {name} -- {command}"))
 }
 
 fn container_name(name: &str) -> bool {
@@ -585,6 +599,50 @@ pub fn available(channel: Channel, source: &UpdateSource, refresh: bool) -> Resu
         command.arg("--refresh");
     }
     let output = command.arg("--history").output().at("update check")?;
+    releases(&output, &current.commit)
+}
+
+/// Asks the network for releases while the player does other things, until `ended`. `timeout` passes a stop on to
+/// everything the check started but Radicle's node, and the kernel stops it when the launcher closes.
+pub fn available_quietly(channel: Channel, source: &UpdateSource, ended: impl Fn() -> bool + Sync) -> Result<Releases, Failure> {
+    let current = installed().ok_or_else(|| Failure::Source("No installed build found".into()))?;
+    let check = installer("--check", channel, source)?;
+    let mut command = Command::new("timeout");
+    command.args(["-k", "3", "300"]).arg(check.get_program()).args(check.get_args()).args(["--refresh", "--history"]);
+    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let launcher = std::process::id();
+    // SAFETY: the calls between fork and exec are async-signal-safe.
+    unsafe {
+        command.pre_exec(move || {
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+            if libc::getppid() as u32 != launcher {
+                libc::raise(libc::SIGTERM);
+            }
+            Ok(())
+        });
+    }
+    let child = command.spawn().at("update check")?;
+    // Unlike its number, which is free again once the child is waited for, this only ever means the child.
+    let process = pidfd_open(Pid::from_child(&child), PidfdFlags::empty()).map_err(io::Error::from).at("update check")?;
+    let done = AtomicBool::new(false);
+    let output = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !done.load(Ordering::Relaxed) {
+                if ended() {
+                    let _ = pidfd_send_signal(&process, Signal::TERM);
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(500));
+            }
+        });
+        let output = child.wait_with_output();
+        done.store(true, Ordering::Relaxed);
+        output
+    });
+    releases(&output.at("update check")?, &current.commit)
+}
+
+fn releases(output: &std::process::Output, current: &str) -> Result<Releases, Failure> {
     if !output.status.success() {
         let why = String::from_utf8_lossy(&output.stderr).trim().to_owned();
         return Err(if output.status.code() == Some(12) {
@@ -593,7 +651,7 @@ pub fn available(channel: Channel, source: &UpdateSource, refresh: bool) -> Resu
             Failure::Fetch(why)
         });
     }
-    parse_history(&String::from_utf8_lossy(&output.stdout), &current.commit)
+    parse_history(&String::from_utf8_lossy(&output.stdout), current)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

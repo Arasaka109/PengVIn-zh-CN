@@ -1,6 +1,8 @@
 //! What stands between an NVIDIA card and NVK sharing the title's memory with it.
 
+use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
+use std::io::Read;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -9,7 +11,8 @@ use pengvin_core::config::en;
 use pengvin_gpu::vk::cuda::{Architecture, chip_of_device};
 
 use super::driver::{Gpu, NVIDIA};
-use crate::setup::nouveau::{Module as Built, TRUSTED, running};
+use crate::setup::firmware::{self, Firmware};
+use crate::setup::nouveau::{Module as Built, NEWER_FIRMWARE_PROFILE, TRUSTED, newer_firmware_version, running, version};
 use crate::setup::tool;
 
 /// The kernel side of an NVIDIA card, as NVK sees it.
@@ -30,6 +33,16 @@ pub enum Module {
 }
 
 impl Module {
+    /// The Nouveau module in a report, a log or a record.
+    pub fn name(&self) -> Option<&'static str> {
+        match self {
+            Self::Patched => Some("current"),
+            Self::Older => Some("older"),
+            Self::Standard => Some("standard"),
+            _ => None,
+        }
+    }
+
     /// One sentence on what this means for running the title on NVK.
     pub fn advice(&self) -> String {
         match self {
@@ -51,9 +64,11 @@ pub fn of(gpu: &Gpu) -> Module {
 
 /// Whether the Nouveau module in the kernel is made of this build's patches, whoever built it.
 pub fn current() -> bool {
-    let version = std::fs::read_to_string("/sys/module/nouveau/version").unwrap_or_default();
-    // A profile of `build-nouveau.sh` follows the version after a dash.
-    version.trim().split('-').next() == Some(&*crate::setup::nouveau::version())
+    let loaded = std::fs::read_to_string("/sys/module/nouveau/version").unwrap_or_default();
+    let loaded = loaded.trim();
+    // A profile of `build-nouveau.sh` follows the version after a dash. The one for the newer firmware has to match too.
+    let (patches, profile) = loaded.split_once('-').unwrap_or((loaded, ""));
+    if profile.starts_with(NEWER_FIRMWARE_PROFILE) { loaded == newer_firmware_version() } else { patches == version() }
 }
 
 fn module(sysfs: &Path, dev: &Path) -> Module {
@@ -164,6 +179,7 @@ enum Refusal {
     NoCard,
     Already(Driver),
     NoDesktopNvk,
+    Leftover(&'static str),
     NoFirmware(MissingFirmware),
     Missing(Vec<&'static str>),
     OtherKernel { file: String, kernel: String },
@@ -180,6 +196,7 @@ impl std::fmt::Display for Refusal {
             Self::NoDesktopNvk => f.write_str(en(
                 "The desktop needs your distribution’s NVK driver first: install vulkan-nouveau, or mesa-vulkan-drivers.",
             )),
+            Self::Leftover(name) => write!(f, "{name} keeps the desktop off your distribution’s NVK driver: remove it, then log in again."),
             Self::NoFirmware(MissingFirmware { folder, empty: true, .. }) => write!(
                 f,
                 "The card’s firmware folder {folder} is empty: remove it, then reinstall linux-firmware-nvidia, or nvidia-gpu-firmware."
@@ -207,6 +224,8 @@ impl std::fmt::Display for Refusal {
 /// What a switch needs from the machine, read before anyone is logged out.
 struct Machine {
     desktop_nvk: bool,
+    /// A variable in the desktop's session that keeps NVK from it.
+    leftover: Option<&'static str>,
     firmware: Vec<MissingFirmware>,
     /// Kernel modules of the running kernel that are not installed.
     missing: Vec<&'static str>,
@@ -219,9 +238,10 @@ struct Machine {
 }
 
 const LOADED: &str = "/run/pengvin-driver-nouveau.ko";
+const ACTIVE: &str = "/run/pengvin-driver-active.ko";
 const LABEL: &str = "{ chcon -t modules_object_t /run/pengvin-driver-nouveau.ko 2>/dev/null || true; }";
 const BUILDING: &str = "building";
-const UNBUILT: &str = en("The driver did not build. The log is /var/lib/pengvin/nouveau/build.log.");
+const UNBUILT: &str = en("The kernel module did not build. The log is /var/lib/pengvin/nouveau/build.log.");
 const SIGNING_KEYS: [(&str, &str); 3] = [
     ("/var/lib/dkms/mok.key", "/var/lib/dkms/mok.pub"),
     ("/var/lib/shim-signed/mok/MOK.priv", "/var/lib/shim-signed/mok/MOK.der"),
@@ -254,8 +274,9 @@ place() {{ cp "$module" {LOADED} && sign "$key"; }}
     )
 }
 
-fn build(module: &str, signed: bool) -> String {
-    let module = quoted(module);
+fn build(built: &Built, signed: bool) -> String {
+    let module = quoted(&built.trusted());
+    let profile = quoted(built.profile());
     let place = if signed { pick_key() } else { format!("place() {{ cp \"$module\" {LOADED}; }}\n") };
     let unbuilt = quoted(UNBUILT);
     let root_path = tool::ROOT_PATH;
@@ -264,16 +285,28 @@ fn build(module: &str, signed: bool) -> String {
 umask 022
 export PATH={root_path}
 module={module}
-build=/lib/modules/$(uname -r)/build
+kernel=$(uname -r)
+build=/lib/modules/$kernel/build
 refuse() {{ rm -rf {LOADED} ${{work:+"$work"}}; echo "$1" >&2; exit 1; }}
-{place}if [ ! -f "$module" ]; then
+{place}usable() {{
+    [ -f "$1" ] &&
+        [ "$(modinfo -F name "$1")" = nouveau ] &&
+        [ "$(modinfo -F vermagic "$1" | cut -d' ' -f1)" = "$kernel" ] &&
+        [ "$module" = "{TRUSTED}/$kernel-$(modinfo -F version "$1").ko" ]
+}}
+if ! usable "$module" 2>/dev/null; then
     echo {BUILDING}
     mkdir -p {TRUSTED} && work=$(mktemp -d) || refuse {unbuilt}
     {{
         tar -xf - --no-same-owner -C "$work" &&
-            bash "$work/patches/build-nouveau.sh" "$work/linux" "$work/nouveau.ko" "$build" "$(nproc)" </dev/null &&
-            rm -f {TRUSTED}/*.ko && cp "$work/nouveau.ko" "$module.new" && mv "$module.new" "$module"
+            bash "$work/patches/build-nouveau.sh" "$work/linux" "$work/nouveau.ko" "$build" "$(nproc)" {profile} </dev/null &&
+            usable "$work/nouveau.ko" && cp "$work/nouveau.ko" "$module.new" &&
+            sync "$module.new" && mv "$module.new" "$module"
     }} > {TRUSTED}/build.log 2>&1 || refuse {unbuilt}
+    active=$(cat /sys/module/nouveau/version 2>/dev/null || :)
+    for old in {TRUSTED}/*.ko; do
+        [ "$old" = "$module" ] || [ "$old" = "{TRUSTED}/$kernel-$active.ko" ] || rm -f "$old"
+    done
     rm -rf "$work"
 fi
 place || refuse {unbuilt}
@@ -323,6 +356,8 @@ fn refusal(cards: &[Driver], to: Driver, machine: &Machine) -> Option<Refusal> {
     } else if to != Driver::Nvidia && !machine.desktop_nvk {
         // On recent cards Mesa's OpenGL for Nouveau runs on NVK, so without it the desktop starts with a dark screen.
         Some(Refusal::NoDesktopNvk)
+    } else if let Some(name) = machine.leftover.filter(|_| to != Driver::Nvidia) {
+        Some(Refusal::Leftover(name))
     } else {
         let missing = machine.firmware.iter().find(|missing| missing.needed() && to != Driver::Nvidia)?;
         Some(Refusal::NoFirmware(missing.clone()))
@@ -336,11 +371,162 @@ fn quoted(text: &str) -> String {
 /// Where the Vulkan loader finds the system's drivers, which the desktop uses.
 const SYSTEM_ICD_DIRS: [&str; 3] = ["/etc/vulkan/icd.d", "/usr/local/share/vulkan/icd.d", "/usr/share/vulkan/icd.d"];
 
-/// Whether the system has NVK for the desktop, not only PengVIn's own build.
-fn desktop_nvk(host: &Path) -> bool {
-    let dirs = SYSTEM_ICD_DIRS.map(|dir| host.join(dir.trim_start_matches('/')));
-    dirs.iter().filter_map(|dir| std::fs::read_dir(dir).ok()).flatten().flatten().any(|entry| {
-        std::fs::read_to_string(entry.path()).is_ok_and(|manifest| manifest.contains("libvulkan_nouveau"))
+/// Where a library named without its folder is, 32-bit ones included.
+const LIBRARY_DIRS: [&str; 6] =
+    ["/usr/lib64", "/usr/lib/x86_64-linux-gnu", "/usr/lib", "/usr/local/lib", "/usr/lib32", "/usr/lib/i386-linux-gnu"];
+
+fn within(host: &Path, path: &Path) -> PathBuf {
+    host.join(path.strip_prefix("/").unwrap_or(path))
+}
+
+/// The manifests of the system's NVK for the desktop, not of PengVIn's own build.
+fn desktop_nvk(host: &Path) -> Vec<PathBuf> {
+    SYSTEM_ICD_DIRS.iter().flat_map(|dir| manifests(&within(host, Path::new(dir)))).filter(|manifest| is_nvk(host, manifest)).collect()
+}
+
+fn manifests(dir: &Path) -> Vec<PathBuf> {
+    std::fs::read_dir(dir).into_iter().flatten().flatten().map(|entry| entry.path()).collect()
+}
+
+/// Whether a Vulkan manifest names a 64-bit NVK. The desktop cannot load a 32-bit one and would draw on the processor.
+fn is_nvk(host: &Path, manifest: &Path) -> bool {
+    if manifest.extension().is_none_or(|ext| ext != "json") || !manifest.is_file() {
+        return false;
+    }
+    let Some(data) = std::fs::read(manifest).ok().and_then(|text| serde_json::from_slice::<serde_json::Value>(&text).ok()) else {
+        return false;
+    };
+    let icd = &data["ICD"];
+    if icd["library_arch"].as_str().is_some_and(|arch| arch != "64") {
+        return false;
+    }
+    let Some(library) = icd["library_path"].as_str().map(Path::new) else { return false };
+    if !library.file_name().is_some_and(|name| name.to_string_lossy().starts_with("libvulkan_nouveau.so")) {
+        return false;
+    }
+    if library.is_absolute() {
+        return is_64_bit(&within(host, library));
+    }
+    if library.components().count() > 1 {
+        return manifest.parent().is_some_and(|dir| is_64_bit(&dir.join(library)));
+    }
+    if LIBRARY_DIRS.iter().any(|dir| is_64_bit(&within(host, Path::new(dir)).join(library))) {
+        return true;
+    }
+    let Ok(cache) = tool::on_host("ldconfig").arg("-p").output() else { return false };
+    String::from_utf8_lossy(&cache.stdout).lines().any(|line| {
+        let Some((entry, file)) = line.split_once(" => ") else { return false };
+        entry.split_whitespace().next().map(Path::new) == Some(library) && is_64_bit(&within(host, Path::new(file)))
+    })
+}
+
+fn is_64_bit(library: &Path) -> bool {
+    let mut head = [0; 5];
+    library.is_file() && File::open(library).and_then(|mut file| file.read_exact(&mut head)).is_ok() && head == *b"\x7fELF\x02"
+}
+
+/// The variable, often left over from NVIDIA's driver, that keeps a session from every NVK in `nvk`. An empty list of
+/// files leaves the Vulkan loader and glvnd without any.
+fn leftover(host: &Path, nvk: &[PathBuf], session: &HashMap<String, String>) -> Option<&'static str> {
+    let set = |name: &'static str| Some((name, session.get(name)?.as_str()));
+    let listed = |value: &str| -> Vec<PathBuf> {
+        value.split(':').filter(|path| !path.is_empty()).map(|path| within(host, Path::new(path))).collect()
+    };
+    // The loader ignores the older name where both are set.
+    let files = set("VK_DRIVER_FILES").or_else(|| set("VK_ICD_FILENAMES"));
+    let chosen: Vec<PathBuf> = match files {
+        Some((_, value)) => listed(value)
+            .into_iter()
+            .flat_map(|path| if path.is_dir() { manifests(&path) } else { vec![path] })
+            .filter(|manifest| is_nvk(host, manifest))
+            .collect(),
+        None => nvk.to_vec(),
+    };
+    if let Some((name, _)) = files.filter(|_| chosen.is_empty()) {
+        return Some(name);
+    }
+    let every = |globs: &str, matches: bool| {
+        chosen.iter().filter_map(|manifest| manifest.file_name()).all(|name| {
+            let name = name.to_string_lossy();
+            globs.split(',').any(|glob| matches_glob(glob, &name)) == matches
+        })
+    };
+    // A driver both selected and disabled is loaded.
+    if let Some((name, globs)) = set("VK_LOADER_DRIVERS_SELECT").filter(|(_, globs)| !globs.is_empty()) {
+        if every(globs, false) {
+            return Some(name);
+        }
+    } else if let Some((name, _)) = set("VK_LOADER_DRIVERS_DISABLE").filter(|(_, globs)| every(globs, true)) {
+        return Some(name);
+    }
+    let mesa = |file: &PathBuf| std::fs::read_to_string(file).is_ok_and(|vendor| vendor.contains("libEGL_mesa"));
+    let (name, _) = set("__EGL_VENDOR_LIBRARY_FILENAMES").filter(|(_, files)| !listed(files).iter().any(mesa))?;
+    Some(name)
+}
+
+/// The Vulkan loader's globs: a star at either end, and no difference between capitals and small letters.
+fn matches_glob(glob: &str, name: &str) -> bool {
+    let (glob, name) = (glob.to_lowercase(), name.to_lowercase());
+    match (glob.strip_prefix('*'), glob.strip_suffix('*')) {
+        (Some(_), Some(_)) => name.contains(glob.trim_matches('*')),
+        (Some(end), None) => name.ends_with(end),
+        (None, Some(start)) => name.starts_with(start),
+        (None, None) => name == glob,
+    }
+}
+
+/// The variables of the desktop's session: its compositor's, where they can be read, as the launcher may have some of
+/// its own.
+fn session() -> HashMap<String, String> {
+    compositor()
+        .and_then(|pid| std::fs::read(format!("/proc/{pid}/environ")).ok())
+        .map(|environ| {
+            String::from_utf8_lossy(&environ)
+                .split('\0')
+                .filter_map(|entry| entry.split_once('='))
+                .map(|(name, value)| (name.to_owned(), value.to_owned()))
+                .collect()
+        })
+        .unwrap_or_else(own)
+}
+
+fn own() -> HashMap<String, String> {
+    std::env::vars_os().map(|(name, value)| (name.to_string_lossy().into_owned(), value.to_string_lossy().into_owned())).collect()
+}
+
+fn compositor() -> Option<i32> {
+    let socket = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")?).join(std::env::var_os("WAYLAND_DISPLAY")?);
+    let stream = std::os::unix::net::UnixStream::connect(socket).ok()?;
+    let mut peer = libc::ucred { pid: 0, uid: 0, gid: 0 };
+    let mut size = size_of::<libc::ucred>() as libc::socklen_t;
+    let read = unsafe { libc::getsockopt(stream.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERCRED, (&raw mut peer).cast(), &mut size) };
+    (read == 0 && peer.pid > 0).then_some(peer.pid)
+}
+
+/// Whether a screen is connected to the card. On a laptop whose own graphics have the screens, the desktop does not
+/// need the card.
+fn has_screen(gpu: &Gpu) -> bool {
+    let folders = |dir: &Path| std::fs::read_dir(dir).into_iter().flatten().flatten().map(|entry| entry.path()).collect::<Vec<_>>();
+    folders(&gpu.sysfs.join("drm"))
+        .iter()
+        .flat_map(|card| folders(card))
+        .any(|connector| std::fs::read_to_string(connector.join("status")).is_ok_and(|status| status.trim() == "connected"))
+}
+
+/// What to tell the player when the processor draws the launcher, and so the desktop, with Nouveau loaded. The text may
+/// name the variable beside it.
+pub fn drawn_by_processor() -> Option<(&'static str, &'static str)> {
+    if !Path::new("/sys/module/nouveau").exists() {
+        return None;
+    }
+    let host = tool::host();
+    let nvk = desktop_nvk(&host);
+    Some(if nvk.is_empty() {
+        (en("Your desktop can’t use your graphics card: install vulkan-nouveau, or mesa-vulkan-drivers."), "")
+    } else if let Some(name) = leftover(&host, &nvk, &own()) {
+        (en("Your desktop can’t use your graphics card: remove {name}, then log in again."), name)
+    } else {
+        (en("Your desktop can’t use your graphics card, so the processor draws it slowly."), "")
     })
 }
 
@@ -398,7 +584,7 @@ impl MissingFirmware {
 
     fn all(cards: &[(&Gpu, Driver)], kernel: &str) -> Vec<Self> {
         // A system with a firmware folder of its own keeps its files where only its kernel has to find them.
-        if std::fs::read_to_string("/sys/module/firmware_class/parameters/path").is_ok_and(|path| !path.trim().is_empty()) {
+        if std::fs::read_to_string(FIRMWARE_PATH).is_ok_and(|path| !path.trim().is_empty()) {
             return Vec::new();
         }
         cards.iter().filter_map(|(gpu, _)| Self::of(&tool::host(), kernel, gpu.device_id()?)).collect()
@@ -489,6 +675,9 @@ const KEEP: &str = "/run/pengvin-driver-keep";
 const BACK: &str = "/run/pengvin-driver-back";
 const UNDONE: &str = "/run/pengvin-driver-undone";
 const HIDDEN: &str = "/run/pengvin-driver-hidden";
+const FIRMWARE: &str = "/run/pengvin-firmware";
+/// The folder the kernel looks for firmware in first.
+const FIRMWARE_PATH: &str = "/sys/module/firmware_class/parameters/path";
 /// How long a switch to Nouveau waits for a login, or `pengvin driver keep`, before it goes back.
 const KEEP_SECONDS: u32 = 180;
 
@@ -502,6 +691,16 @@ fn slot_name(name: &str) -> bool {
 /// and always starts the desktop again. When the cards do not reach the new driver, each goes back to the one it had.
 /// A card that NVIDIA's driver refuses, such as one too old for it, goes back to Nouveau.
 ///
+/// A screen capture that shared the picture of the kernel's text console, as a stream does when the desktop closes,
+/// leaves a hold on Nouveau's module that lasts until the card is taken from it, also after that program has ended. A
+/// module that is held does not unload, so `release` takes the cards from Nouveau first, once no program has one open.
+/// If any module does not unload, `give_back` binds exactly those cards to Nouveau again. A probe would also hand
+/// Nouveau the cards of NVIDIA's driver, which is unloaded by then.
+///
+/// Nouveau is the last to unload, so when a module does not, the cards' own Nouveau is still there. `restore` then first
+/// only loads what is missing. Unloading Nouveau as well would replace a module PengVIn built with the system's, which a
+/// small RTX 50 card may not start on.
+///
 /// Other programs can load NVIDIA's driver at any moment. Such a load can block the unloading of that driver or make
 /// loading it fail, so on the way back to it Nouveau is unloaded first, and going back is tried a few times.
 ///
@@ -510,18 +709,38 @@ fn slot_name(name: &str) -> bool {
 /// `pengvin driver nvidia` asks, it goes back the same way. A switch to NVIDIA's driver, which every restart loads
 /// anyway, does not wait. `cards` pairs each card with the driver it goes back to. `root` is empty on a real machine,
 /// and `wait` is `KEEP_SECONDS` there.
-fn script(root: &str, cards: &[(&str, Driver)], to: Driver, module: Option<&Path>, display_manager: bool, wait: u32) -> String {
-    let file = match module {
-        Some(file) => {
-            let done = if file == Path::new(LOADED) { format!(" && rm -f {LOADED}") } else { String::new() };
-            let file = quoted(&file.to_string_lossy());
-            // SELinux only lets the kernel load files labelled as modules, which a file in the home folder is not.
-            format!("chcon -t modules_object_t {file} 2>/dev/null; modprobe -a $(modinfo -F depends {file} | tr , ' ') && insmod {file}{done}")
-        }
-        None => "false".to_owned(),
-    };
+///
+/// Whether a small RTX 50 card started is noted in `firmware`'s record, as the person who asked for the switch. One
+/// failure on a kernel it has started on does not count. Once the newer firmware is wanted, the kernel finds it in a
+/// copy under `/run` that is there only while the module loads, or while `give_back` binds cards to a module that asks
+/// for it: Nouveau reads the firmware each time it takes a card. The files are read as that person, so a link leads to
+/// nothing they cannot read, and only so far, so a file without an end holds nothing up. A card that is stuck from an
+/// earlier failure is reset first. If that does not work, a failure says nothing about the firmware, so it is not noted.
+/// Neither is what a card does after `give_back`, which binds it to the module it had.
+fn script(
+    root: &str,
+    cards: &[(&str, Driver)],
+    to: Driver,
+    module: Option<&Path>,
+    firmware: Option<&Firmware>,
+    display_manager: bool,
+    wait: u32,
+) -> String {
+    let manual = module.filter(|file| *file != Path::new(LOADED)).map_or_else(String::new, |file| quoted(&file.to_string_lossy()));
     let cards = cards.iter().map(|(slot, driver)| format!("{slot}={}", driver.rollback().name())).collect::<Vec<_>>().join(" ");
+    let path = |path: PathBuf| quoted(&path.to_string_lossy());
+    let ours = module == Some(Path::new(LOADED));
+    let record = firmware.filter(|_| ours).map_or_else(String::new, |firmware| path(firmware.record()));
+    let newer = u8::from(ours && firmware.is_some_and(Firmware::wanted));
+    let folder = firmware.map_or_else(String::new, |firmware| path(firmware.folder()));
+    let names = firmware::FILES.map(|(name, _)| name).join(" ");
+    let sums = firmware::FILES.map(|(name, sha256)| format!("{sha256}  {name}")).join("\n");
+    let (standard, newest) = (firmware::STANDARD, firmware::NEWER);
+    // SAFETY: neither call takes an argument or can fail.
+    let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+    let player = format!("--reuid {uid} --regid {gid} --clear-groups");
     let root = quoted(root);
+    let signed = u8::from(signed_only());
     let waits = u8::from(to != Driver::Nvidia);
     let to = to.name();
     let dm = u8::from(display_manager);
@@ -534,6 +753,16 @@ keep="$root{KEEP}"
 back="$root{BACK}"
 undone="$root{UNDONE}"
 hidden="$root{HIDDEN}"
+record={record}
+folder={folder}
+firmware="$root{FIRMWARE}"
+firmware_path="$root{FIRMWARE_PATH}"
+previous=""
+manual={manual}
+incoming="$root{LOADED}"
+newer={newer}
+saved="$root/run/pengvin-driver-previous.ko"
+staged=""
 log() {{ echo "pengvin driver: $*"; }}
 slots() {{ for c in $cards; do echo "$c" | sed 's/=.*//'; done; }}
 had() {{ for c in $cards; do echo "$c" | sed 's/.*=//'; done; }}
@@ -584,8 +813,31 @@ close() {{
     env kill -9 $(holders) 2>/dev/null
 }}
 probe() {{ for s in $(slots); do [ -n "$(driver "$s")" ] || echo "$s" > "$root/sys/bus/pci/drivers_probe" 2>/dev/null; done; }}
-load() {{ case $1 in nvidia) modprobe nvidia_drm && modprobe nvidia_uvm ;; nouveau) modprobe nouveau ;; file) {file} ;; none) true ;; esac && probe; }}
-drop() {{ for m in nvidia_drm nvidia_modeset nvidia_uvm nvidia nouveau; do if loaded "$m"; then rmmod "$m" || return 1; fi; done; }}
+load_file() {{
+    chcon -t modules_object_t "$incoming" 2>/dev/null
+    modprobe -a $(modinfo -F depends "$incoming" | tr , ' ') && insmod "$incoming" && mv -f "$incoming" "$root{ACTIVE}"
+}}
+load() {{ case $1 in nvidia) modprobe nvidia_drm && modprobe nvidia_uvm ;; nouveau) modprobe nouveau ;; file) load_file ;; none) true ;; esac && probe; }}
+released=""
+release() {{ [ -n "$(holders)" ] || for s in $(slots); do [ "$(driver "$s")" != nouveau ] || {{ echo "$s" > "$root/sys/bus/pci/devices/$s/driver/unbind" && released="$released $s"; }}; done; }}
+give_back() {{
+    loaded nouveau || released=""
+    [ -n "$released" ] || return 0
+    record=""
+    case $(cat "$root/sys/module/nouveau/version" 2>/dev/null) in
+        *-{NEWER_FIRMWARE_PROFILE}-*) offer || log "the newer firmware its module asks for could not be prepared" ;;
+    esac
+    for s in $released; do echo "$s" > "$root/sys/bus/pci/drivers/nouveau/bind"; done
+    released=""
+    withdraw
+}}
+drop() {{
+    release
+    for m in nvidia_drm nvidia_modeset nvidia_uvm nvidia nouveau; do
+        if loaded "$m" && ! rmmod "$m"; then give_back; return 1; fi
+    done
+    released=""
+}}
 widen() {{
     for s in $(slots); do
         card="$root/sys/bus/pci/devices/$s"
@@ -605,7 +857,7 @@ reach() {{
     wait_bound
     if [ "$1" = nvidia ] && ! bound; then
         for s in $(slots); do [ -n "$(driver "$s")" ] || log "NVIDIA's driver did not take $s, so it goes back to Nouveau"; done
-        load nouveau
+        load_back
         wait_bound
     fi
     case $1 in nvidia) bound && any_on nvidia ;; *) on nouveau ;; esac
@@ -621,29 +873,146 @@ revive() {{
             done 2>/dev/null
         fi
         log "$s could not be reset"
+        unreset=1
     done
 }}
+# Whether NVIDIA's driver could still take one of the cards that had it.
+wanted() {{ for c in $cards; do case $c in *=nvidia) [ "$(driver "${{c%=*}}")" = nouveau ] || return 0 ;; esac; done; return 1; }}
 returned() {{
     for c in $cards; do case $c in *=none) ;; *) [ "$(driver "${{c%=*}}")" = "${{c#*=}}" ] || return 1 ;; esac; done
+    [ -z "$previous" ] || [ "$(cat "$root/sys/module/nouveau/version" 2>/dev/null)" = "$previous" ] || return 1
     ! any_on nvidia || {{ loaded nvidia_drm && loaded nvidia_uvm; }}
+}}
+verified() {{
+    [ "$(readlink "$firmware/nvidia/gb207")" = gb206 ] &&
+        (cd "$firmware/nvidia/gb206/gsp" && echo "{sums}" | sha256sum -c --status)
+}}
+stage() {{
+    [ -z "$staged" ] || return 0
+    if verified; then staged=1; return 0; fi
+    [ -n "$folder" ] || return 1
+    rm -rf "$firmware"
+    mkdir -m 700 "$firmware" && mkdir -p "$firmware/nvidia/gb206/gsp" && ln -s gb206 "$firmware/nvidia/gb207" || return 1
+    for f in {names}; do timeout 30 setpriv {player} head -c 100M "$folder/$f" > "$firmware/nvidia/gb206/gsp/$f" || return 1; done
+    verified || return 1
+    chcon -R --reference="$root/lib/firmware" "$firmware" 2>/dev/null
+    staged=1
+}}
+offer() {{
+    stage || return 1
+    location=$(cat "$firmware_path") || return 1
+    case $location in
+        "$firmware") return 0 ;;
+        "") printf %s "$firmware" > "$firmware_path" ;;
+        *) log "this system has its own firmware folder"; return 1 ;;
+    esac
+}}
+withdraw() {{
+    [ "$(cat "$firmware_path" 2>/dev/null)" != "$firmware" ] || printf '\0' > "$firmware_path"
+}}
+remember() {{
+    any_on nouveau || return 0
+    running=$(cat "$root/sys/module/nouveau/version" 2>/dev/null)
+    case "$running" in *-{NEWER_FIRMWARE_PROFILE}-*) ;; *) return 0 ;; esac
+    case "$running" in *[!a-zA-Z0-9_-]*) return 1 ;; esac
+    kernel=$(uname -r)
+    source=$(cat "$root/sys/module/nouveau/srcversion" 2>/dev/null)
+    for candidate in "$root{ACTIVE}" "$root{TRUSTED}/$kernel-$running.ko"; do
+        [ -f "$candidate" ] || continue
+        rm -f "$saved"
+        cp "$candidate" "$saved" || return 1
+        [ "$(modinfo -F version "$saved")" = "$running" ] || continue
+        [ "$(modinfo -F vermagic "$saved" | cut -d' ' -f1)" = "$kernel" ] || continue
+        [ -z "$source" ] || [ "$(modinfo -F srcversion "$saved")" = "$source" ] || continue
+        [ {signed} = 0 ] || [ -n "$(modinfo -F signer "$saved")" ] || continue
+        chcon -t modules_object_t "$saved" 2>/dev/null
+        previous=$running
+        offer || return 1
+        withdraw
+        return 0
+    done
+    return 1
+}}
+load_back() {{
+    if [ -z "$previous" ]; then load nouveau; return; fi
+    offer || return 1
+    if ! loaded nouveau; then
+        modprobe -a $(modinfo -F depends "$saved" | tr , ' ') && insmod "$saved"
+    fi
+    if [ "$(cat "$root/sys/module/nouveau/version" 2>/dev/null)" = "$previous" ]; then
+        probe
+        wait_bound
+        ln -f "$saved" "$root{ACTIVE}"
+    fi
+    withdraw
+}}
+stuck() {{ for s in $(slots); do dmesg | grep -q "nouveau $s: gsp: .*init failed" && ! timeout 10 nvidia-smi -i "$s" > /dev/null 2>&1 && return 0; done; return 1; }}
+said() {{ dmesg | sed -n "/$mark\$/,\$p" | grep "nouveau $1: " | grep -q "$2"; }}
+write() {{ setpriv {player} sh -c 'echo "$1" > "$2.new" && sync "$2.new" && mv "$2.new" "$2"' sh "$1" "$record"; }}
+note() {{
+    [ -n "$record" ] || return 0
+    noted=$(cat "$record" 2>/dev/null)
+    for s in $(slots); do
+        said "$s" 'NVIDIA GB20[67] ' || continue
+        if [ {newer} = 1 ]; then
+            [ "$1" = started ] || ! said "$s" 'gsp: .*init failed' || write {newest}
+        elif [ "$noted" != {standard} ] && [ "$noted" != {newest} ]; then
+            if [ "$1" = started ]; then
+                write "started $(uname -r)"
+            elif [ "$noted" != "started $(uname -r)" ] && [ -z "$(cat "$firmware_path")" ] && said "$s" 'gsp:msg fn:4097 .*res:0x65'; then
+                write {standard}
+            fi
+        fi
+    done
 }}
 restore() {{
     claim ""
     for n in 1 2 3 4 5; do
-        if had | grep -qx nvidia && loaded nouveau; then rmmod nouveau; fi
-        drop || [ $n != 5 ] || log "a driver did not unload: $(holders | tr '\n' ' ')"
-        for d in nvidia nouveau; do had | grep -qx "$d" && load "$d"; done
+        if [ -n "$intact" ]; then
+            intact=""
+        else
+            if had | grep -qx nvidia && loaded nouveau; then rmmod nouveau; fi
+            drop || [ $n != 5 ] || log "a driver did not unload: $(holders | tr '\n' ' ')"
+        fi
+        wanted && load nvidia
+        had | grep -qx nouveau && load_back
         [ $n != 1 ] || wait_bound
         returned && break
         sleep 0.4
     done
-    [ -n "$reason" ] && any_on nvidia && echo "$reason" > "$undone"
+    if [ -n "$previous" ] && ! bound; then
+        for c in $cards; do
+            case $c in *=nouveau) ;; *) continue ;; esac
+            slot=${{c%=*}}
+            [ -z "$(driver "$slot")" ] || continue
+            log "the previous Nouveau module could not start $slot, trying NVIDIA's driver"
+            override="$root/sys/bus/pci/devices/$slot/driver_override"
+            echo nvidia > "$override" || continue
+            if modprobe nvidia_drm && modprobe nvidia_uvm && [ -z "$(driver "$slot")" ]; then
+                echo "$slot" > "$root/sys/bus/pci/drivers_probe" 2>/dev/null
+            fi
+            echo > "$override"
+        done
+        wait_bound
+    fi
+    bound || log "a card still has no driver after recovery"
+    if ! returned && {{ [ -z "$previous" ] || ! bound || any_on nouveau; }}; then
+        echo stuck > "$undone"
+    elif [ -n "$reason" ] && {{ any_on nvidia || [ "$reason" = restart ]; }}; then
+        echo "$reason" > "$undone"
+    elif ! returned; then
+        echo replaced > "$undone"
+    fi
     log "the NVIDIA cards run: $(now)"
+    returned
 }}
 move() {{
     claim "$1"
-    if drop && {{ [ "$1" = nvidia ] || widen; }} && load "$1" && reach "$1"; then log "the NVIDIA cards run $(driver "$(slots | head -n 1)")"; return 0; fi
+    intact=1
+    if drop && intact="" && {{ [ -z "$stuck" ] || revive; }} && {{ [ "$1" = nvidia ] || widen; }} && load "$1" && reach "$1"; then withdraw; log "the NVIDIA cards run $(driver "$(slots | head -n 1)")"; note started; return 0; fi
+    withdraw
     log "the switch failed with the cards on: $(now), so each goes back to the driver it had"
+    if [ -n "$unreset" ]; then reason=restart; else note failed; fi
     close
     revive
     restore
@@ -677,6 +1046,7 @@ around() {{
     [ {dm} = 0 ] || systemctl stop display-manager
     close
     consoles 0
+    release
     settle
     "$@"
     result=$?
@@ -689,8 +1059,41 @@ around() {{
 }}
 sessions() {{ loginctl list-sessions --no-legend 2>/dev/null | while read -r id _; do echo "$id"; done | tr '\n' ' '; }}
 rm -f "$keep" "$back" "$undone"
+finish() {{
+    withdraw
+    rm -f "$saved"
+    [ -z "$manual" ] || rm -f "$incoming"
+    case $(cat "$root/sys/module/nouveau/version" 2>/dev/null) in
+        *-{NEWER_FIRMWARE_PROFILE}-*) [ -n "$staged" ] || verified || rm -rf "$firmware" ;;
+        *) rm -rf "$firmware" ;;
+    esac
+}}
+trap finish EXIT
+if ! remember; then
+    log "cannot restore the running Nouveau module and its firmware, so nothing changed"
+    echo restore > "$undone"
+    exit 1
+fi
 before=$(sessions)
 reason=failed
+unreset=
+stuck=
+[ -n "$record" ] && stuck && stuck=1
+if [ -n "$manual" ]; then
+    rm -f "$incoming" || exit 1
+    (umask 077; timeout 30 setpriv {player} cat "$manual" > "$incoming") || exit 1
+    [ "$(modinfo -F name "$incoming")" = nouveau ] || exit 1
+    [ "$(modinfo -F vermagic "$incoming" | cut -d' ' -f1)" = "$(uname -r)" ] || exit 1
+    case $(modinfo -F version "$incoming") in *-{NEWER_FIRMWARE_PROFILE}-*) newer=1 ;; esac
+fi
+if [ "$newer" = 1 ] && ! offer; then
+    withdraw
+    log "the newer firmware could not be prepared, so nothing changed"
+    echo firmware > "$undone"
+    exit 1
+fi
+mark="pengvin driver: switch $$"
+[ -z "$record" ] || echo "$mark" > "$root/dev/kmsg"
 around move {to} || exit 1
 [ {waits} = 1 ] || exit 0
 greeted=0
@@ -698,7 +1101,7 @@ why="nobody logged in after the login screen within {wait} seconds"
 for _ in $(seq {wait}); do
     sleep 1
     if [ -e "$keep" ]; then rm -f "$keep"; log "kept"; exit 0; fi
-    if [ -e "$back" ]; then rm -f "$back"; why="asked to go back"; break; fi
+    if [ -e "$back" ]; then rm -f "$back"; why="going back as asked"; break; fi
     for id in $(sessions); do
         case " $before " in *" $id "*) continue ;; esac
         case $(loginctl show-session "$id" -p Class --value) in
@@ -708,8 +1111,9 @@ for _ in $(seq {wait}); do
     done
 done
 log "$why, so each card goes back to the driver it had"
-[ "$why" = "asked to go back" ] && reason= || reason=late
-around restore
+[ "$why" = "going back as asked" ] && reason= || reason=late
+around restore || exit 1
+[ -n "$reason" ] || log "went back as asked"
 "#
     )
 }
@@ -759,7 +1163,7 @@ fn movable(gpus: &[Gpu]) -> Vec<(&Gpu, Driver)> {
         .collect()
 }
 
-fn prepare(to: Driver, module: Option<&Path>, built: Option<&Built>) -> Result<Prepared, String> {
+fn prepare(to: Driver, module: Option<&Path>, built: Option<&Built>, firmware: Option<&Firmware>) -> Result<Prepared, String> {
     // The service runs in /, so a relative path would name another file there.
     let module = match module.map(|file| (file, std::fs::canonicalize(file))) {
         Some((_, Ok(file))) if file.is_file() => Some(file),
@@ -778,15 +1182,23 @@ fn prepare(to: Driver, module: Option<&Path>, built: Option<&Built>) -> Result<P
     }
     let had: Vec<Driver> = cards.iter().map(|(_, driver)| *driver).collect();
     let kernel = running();
-    let firmware = MissingFirmware::all(&cards, &kernel);
-    let slower = firmware.iter().find(|missing| !missing.needed() && to != Driver::Nvidia).map(|missing| missing.folder.clone());
+    let mut absent = MissingFirmware::all(&cards, &kernel);
+    if built.is_some_and(|built| built.firmware.wanted()) {
+        // GB206 and GB207 do without the system's firmware when PengVIn downloaded the newer one for them.
+        absent.retain(|missing| !["gb206", "gb207"].iter().any(|chip| missing.folder.ends_with(chip)));
+    }
+    let slower = absent.iter().find(|missing| !missing.needed() && to != Driver::Nvidia).map(|missing| missing.folder.clone());
+    let host = tool::host();
+    let nvk = desktop_nvk(&host);
+    let shows = cards.iter().any(|(gpu, _)| has_screen(gpu));
     let machine = Machine {
-        desktop_nvk: desktop_nvk(&tool::host()),
+        desktop_nvk: !nvk.is_empty(),
+        leftover: if shows { leftover(&host, &nvk, &session()) } else { None },
         missing: ["nvidia_drm", "nvidia_uvm", "nouveau"].into_iter().filter(|name| !module_present(name)).collect(),
-        firmware,
+        firmware: absent,
         kernels: module.as_ref().map(|file| (built_for(&file.to_string_lossy()).unwrap_or_default(), kernel)),
         signed_only: signed_only(),
-        signing_key: has_signing_key(&tool::host()),
+        signing_key: has_signing_key(&host),
         from_file: built.is_none(),
     };
     if let Some(refusal) = refusal(&had, to, &machine) {
@@ -800,12 +1212,12 @@ fn prepare(to: Driver, module: Option<&Path>, built: Option<&Built>) -> Result<P
         .status()
         .is_ok_and(|status| status.success());
     let build = match built {
-        Some(built) => Some((build(&built.trusted(), machine.signed_only), built.sources()?)),
+        Some(built) => Some((build(built, machine.signed_only), built.sources()?)),
         None => None,
     };
     let module = if build.is_some() { Some(Path::new(LOADED)) } else { module.as_deref() };
     // systemd fills in `${...}` in a service's command itself, unless each dollar sign is doubled.
-    let script = script("", &back, to, module, display_manager, KEEP_SECONDS).replace('$', "$$");
+    let script = script("", &back, to, module, firmware, display_manager, KEEP_SECONDS).replace('$', "$$");
     Ok(Prepared { build, script, had, display_manager, slower })
 }
 
@@ -817,7 +1229,7 @@ pub enum Asked {
 
 /// Asks for the administrator's password in a window, then moves the cards to the Nouveau module in `module`, or back
 /// to NVIDIA's driver without one. The desktop ends a moment later.
-pub fn ask(module: Option<&Built>, building: impl FnOnce()) -> Asked {
+pub fn ask(module: Option<&Built>, firmware: Option<&Firmware>, building: impl FnOnce()) -> Asked {
     let waiting = pending();
     if waiting && module.is_some() {
         return Asked::Failed(en("A switch is still waiting for you to log in.").to_owned());
@@ -828,7 +1240,7 @@ pub fn ask(module: Option<&Built>, building: impl FnOnce()) -> Asked {
         return as_root(command);
     }
     let to = if module.is_some() { Driver::File } else { Driver::Nvidia };
-    let prepared = match prepare(to, None, module) {
+    let prepared = match prepare(to, None, module, firmware) {
         Ok(prepared) if !prepared.display_manager => {
             return Asked::Failed(en("This PC has no login screen to come back to. Use “pengvin driver” from a console.").to_owned());
         }
@@ -921,9 +1333,16 @@ fn sudo(args: &[&str]) -> bool {
     tool::on_host("sudo").args(args).status().is_ok_and(|status| status.success())
 }
 
-pub fn undone() -> Option<&'static str> {
+/// How the last switch ended, if it was not kept. `switching`: the launcher offers the switch again.
+pub fn undone(switching: bool) -> Option<&'static str> {
     match std::fs::read_to_string(tool::host().join(UNDONE.trim_start_matches('/'))).ok()?.trim() {
+        "stuck" => Some(en("The previous driver didn’t come back. Restart your PC.")),
+        "replaced" => Some(en("Your previous driver didn’t start, so NVIDIA’s is running.")),
+        _ if !switching => None,
         "late" => Some(en("Nobody kept the driver within 3 minutes, so NVIDIA’s came back.")),
+        "restart" => Some(en("Restart your PC, then switch the driver.")),
+        "restore" => Some(en("PengVIn couldn’t save the current driver for recovery, so nothing changed.")),
+        "firmware" => Some(en("PengVIn couldn’t use the newer firmware, so nothing changed.")),
         "failed" => Some(en("The switch failed, so NVIDIA’s driver came back.")),
         _ => None,
     }
@@ -977,9 +1396,13 @@ fn journal(args: &[&str]) -> Vec<Said> {
         .collect()
 }
 
+/// Older versions only logged "asked to go back", not whether it worked.
 fn settled(text: &str) -> bool {
     text.strip_prefix("pengvin driver: ").is_some_and(|text| {
-        text.starts_with("kept") || text.starts_with("asked to go back") || text == "the NVIDIA cards run nvidia"
+        text.starts_with("kept")
+            || text == "went back as asked"
+            || text.starts_with("asked to go back")
+            || text == "the NVIDIA cards run nvidia"
     })
 }
 
@@ -1068,7 +1491,9 @@ pub fn switch(args: Args) -> std::process::ExitCode {
         (Choice::Nouveau, None) if args.patched => Driver::File,
         (Choice::Nouveau, None) => Driver::Nouveau,
     };
-    let built = match args.layers.asked(Vec::new()).and_then(|asked| asked.resolve()) {
+    let resolved = args.layers.asked(Vec::new()).and_then(|asked| asked.resolve());
+    let firmware = resolved.as_ref().ok().map(|resolved| Firmware::of(&resolved.settings));
+    let built = match resolved {
         _ if !args.patched || to != Driver::File => None,
         Ok(resolved) => Some(Built::of(&resolved.settings)),
         Err(failure) => {
@@ -1080,7 +1505,7 @@ pub fn switch(args: Args) -> std::process::ExitCode {
         eprintln!("PengVIn's Nouveau module is not set up for this kernel: run `pengvin setup nouveau` first.");
         return std::process::ExitCode::from(12);
     }
-    let prepared = match prepare(to, args.module.as_deref(), built.as_ref()) {
+    let prepared = match prepare(to, args.module.as_deref(), built.as_ref(), firmware.as_ref()) {
         Ok(prepared) => prepared,
         Err(why) => {
             eprintln!("{why}");
@@ -1096,7 +1521,7 @@ pub fn switch(args: Args) -> std::process::ExitCode {
         return std::process::ExitCode::SUCCESS;
     }
     if had.contains(&Driver::File) {
-        eprintln!("If the switch fails, PengVIn loads the Nouveau module installed for this kernel.");
+        eprintln!("If the switch fails, PengVIn restores Nouveau.");
     }
     let question = match (to, display_manager) {
         (Driver::Nvidia, _) => {

@@ -16,6 +16,7 @@
 #include "water.h"
 #include "glass.h"
 #include "reflection.h"
+#include "clear.h"
 #include "mark.h"
 #include "dull.h"
 #include "wavy.h"
@@ -200,6 +201,7 @@ struct Context {
                 for (auto &light : lights) light = device.allocate({3, 0, size.width, size.height, 1, 1, 10, 1, 0, 0, 4});
             compose.bindings.push_back({VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE});
             compose.bindings.push_back({enlarged() ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER});
+            if (signal == Signal::Glass) compose.bindings.push_back({VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE});
             prepare.bindings.push_back({VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE});
             for (u32 i = 0; i < 6; ++i) prepare.bindings.push_back({i != 4 ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER});
             if (half()) {
@@ -275,6 +277,7 @@ struct Context {
             else if (parted()) compose.init(stretch_spv, sizeof(stretch_spv), 0, sizeof(Traced));
             else if (signal == Signal::Picked) compose.init(whole_spv, sizeof(whole_spv), 32, sizeof(Traced));
             else if (signal == Signal::Panes) compose.init(unveil_spv, sizeof(unveil_spv), 32, sizeof(Traced));
+            else if (signal == Signal::Glass) compose.init(clear_spv, sizeof(clear_spv), 0, sizeof(Compose));
             else compose.init(reflection_spv, sizeof(reflection_spv), 0, sizeof(Compose));
         }
         Backend backend{{2, nullptr}, &device};
@@ -662,6 +665,7 @@ struct Context {
             show(frame.glare);
             if (enlarged()) show(frame.inputs[2]);
             else result.buffers[at++] = {device.mask->buffer, 0, VK_WHOLE_SIZE};
+            if (signal == Signal::Glass) show(frame.inputs[1]);
             if (half())
                 for (auto view : {signal == Signal::Panes ? frame.inputs[5] : frame.title, frame.inputs[3]}) show(view);
             if (enlarged()) result.buffers[at++] = {device.mask->buffer, 0, VK_WHOLE_SIZE};

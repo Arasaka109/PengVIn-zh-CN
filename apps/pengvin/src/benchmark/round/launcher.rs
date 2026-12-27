@@ -23,7 +23,7 @@ const STILL_LOADING: Duration = Duration::from_secs(30 * 60);
 const GATHER: Duration = Duration::from_secs(15);
 const NEAR_LIMIT: u64 = 384 << 20;
 const FULL: &str = "it reached the memory this experiment may use";
-const SETTLE_S: u32 = 240;
+pub(super) const SETTLE_S: u32 = 240;
 const BROKEN: usize = 2;
 const WHOLE_S: f64 = 780.0;
 const SHORT_S: f64 = 210.0;
@@ -121,6 +121,7 @@ pub(crate) struct Ended {
     pub done: bool,
     pub why: Option<String>,
     pub device_lost: bool,
+    pub route_lost: bool,
     pub interrupted: bool,
     pub xids: Vec<u32>,
     pub configuration: BTreeMap<String, String>,
@@ -696,7 +697,7 @@ impl<'a> Driver<'a> {
             End::Stopped
         } else if heard.lost.is_some() || ended.device_lost || !ended.xids.is_empty() {
             End::Lost
-        } else if heard.full {
+        } else if heard.full || ended.route_lost {
             End::Broke
         } else if caught && (ended.done || !whole) {
             End::Caught

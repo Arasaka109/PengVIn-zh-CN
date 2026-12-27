@@ -183,8 +183,8 @@ pengvin_core::section! {
         pub first_person: bool = true,
         #[help = "Higher frame rate in crowded streets. Distant and hidden people, traffic and sound update less often."]
         pub fast_simulation: bool = false,
-        #[help = "Higher frame rate. Indirect light, distant shadows and transparent effects are less precise."]
-        pub fast_lighting: bool = false,
+        #[help = "Steady rain everywhere in wet weather outside missions. Off, the title decides where it rains."]
+        pub free_roam_rain: bool = false,
         #[title = "Achievement Pop-Ups"]
         #[help = "A pop-up and chime on each unlock, which is saved either way."]
         pub achievement_popups: bool = true,
@@ -251,7 +251,7 @@ pengvin_core::section! {
         pub vsync: bool = false,
         #[title = "Refresh-Slot Pacing"]
         #[help = "Spaces generated frames across display refreshes."]
-        pub refresh_slots: bool = false,
+        pub refresh_slots: bool = true,
         #[title = "Frame Rate Limit"]
         #[help = "Caps gameplay FPS while pause, map and settings menus use the display refresh rate."]
         pub frame_interval: Interval = Interval::Ms(10.0),
@@ -391,12 +391,24 @@ pengvin_core::section! {
         #[title = "Heat Haze"]
         #[help = "Controls the atmospheric distortion caused by hot air."]
         pub heat_haze: bool = true,
+        #[title = "Clearer Rain"]
+        #[help = "Longer raindrops that stay visible farther away."]
+        pub clearer_rain: bool = false,
+        #[title = "Softer Highlights"]
+        #[help = "Less glare on sunlit sand, walls and clouds."]
+        pub softer_highlights: bool = false,
         #[title = "Water Filter"]
         #[help = "Less grain in water reflections."]
         pub water_filter: bool = true,
+        #[title = "Stronger Water Reflections"]
+        #[help = "Brighter reflections in water, most of all at night."]
+        pub stronger_water_reflections: bool = false,
         #[title = "Fog Smoothing"]
         #[help = "Less blocky fog and smoke. Full looks best, uses more GPU time and needs an AMD card."]
         pub fog_smoothing: FogSmoothing = FogSmoothing::Filter,
+        #[title = "Detailed Clouds"]
+        #[help = "Finer shapes and edges in clouds, at a small cost."]
+        pub detailed_clouds: bool = false,
         #[title = "Color Filter"]
         #[help = "Removes the warm yellow-green tint."]
         pub colour_filter: bool = false,
@@ -444,6 +456,9 @@ pengvin_core::section! {
         #[title = "High-Resolution Reflection Shadows"]
         #[help = "Sharper shadows in reflections, at a slightly lower frame rate."]
         pub sharp_reflection_shadows: bool = false,
+        #[title = "Planar Car Mirrors"]
+        #[help = "Sharper rear and side car mirrors in motion, at a lower driving frame rate."]
+        pub planar_car_mirrors: bool = false,
         #[title = "Radiance Cache"]
         #[help = "Reuses ray-traced light from earlier frames, in lighting and rough reflections."]
         pub radiance_cache: bool = false,
@@ -465,6 +480,9 @@ pengvin_core::section! {
         #[title = "Tree Detail Distance"]
         #[help = "Higher values keep distant trees detailed for longer."]
         pub tree_lod_distance: TreeDistance = TreeDistance::default(),
+        #[title = "Clean Detail Changes"]
+        #[help = "Shows no dots on buildings and objects while they change detail."]
+        pub clean_detail_changes: bool = false,
         #[title = "HDR Output"]
         #[help = "Needs an HDR display."]
         pub hdr: bool = false,
@@ -771,7 +789,7 @@ impl Display {
     }
 
     pub fn traces_reflections(&self) -> bool {
-        self.ray_tracing_parts_off() & pengvin_gpu::host_rt::parts::Part::Reflections.bit() == 0
+        traces_reflections(self.ray_tracing, self.ray_traced())
     }
 
     pub fn traces_shadows(&self) -> bool {
@@ -780,6 +798,10 @@ impl Display {
 
     pub fn traces_full_reflections(&self) -> bool {
         self.full_reflections && self.traces_reflections()
+    }
+
+    pub fn planar_car_mirrors(&self) -> bool {
+        self.planar_car_mirrors && self.traces_reflections()
     }
 
     pub(crate) fn fsr_presenter(&self) -> pengvin_gpu::settings::FsrPresenter {
@@ -856,6 +878,10 @@ impl Display {
     }
 }
 
+pub fn traces_reflections(mode: RayTracing, on: [bool; 3]) -> bool {
+    parts_off(mode, on) & pengvin_gpu::host_rt::parts::Part::Reflections.bit() == 0
+}
+
 pub fn traces_shadows(mode: RayTracing, on: [bool; 3]) -> bool {
     parts_off(mode, on) & pengvin_gpu::host_rt::parts::Part::Shadows.bit() == 0
 }
@@ -875,7 +901,7 @@ pengvin_core::section! {
         #[help = "Turns off all of the title's sound."]
         pub mute: bool = false,
         #[title = "DualSense Speaker"]
-        #[help = "Wired controllers only. When off, sounds play through the main audio output."]
+        #[help = "Play voices over USB or Bluetooth, with the main output as a fallback."]
         pub controller_speaker: bool = true,
         #[title = "Speakers"]
         #[help = "Auto uses the default output’s speaker layout and falls back to stereo."]
@@ -1086,9 +1112,18 @@ impl Driver {
     }
 
     pub fn overrides_icd(&self) -> bool {
-        self.env.keys().any(|key| {
-            matches!(key.as_str(), "VK_DRIVER_FILES" | "VK_ICD_FILENAMES" | "VK_ADD_DRIVER_FILES")
-        })
+        self.icd_names().next().is_some()
+    }
+
+    fn icd_names(&self) -> impl Iterator<Item = &str> {
+        self.env.keys().map(EnvName::as_str).filter(|name| matches!(*name, "VK_DRIVER_FILES" | "VK_ICD_FILENAMES" | "VK_ADD_DRIVER_FILES"))
+    }
+
+    /// The keys that pick the driver.
+    #[cfg(feature = "launcher")]
+    pub fn picks(&self) -> Vec<String> {
+        let vulkan = (self.vulkan != Vulkan::Auto).then(|| "driver.vulkan".to_owned());
+        vulkan.into_iter().chain(self.icd_names().map(|name| format!("driver.env.{name}"))).collect()
     }
 }
 
@@ -1216,7 +1251,7 @@ pengvin_core::section! {
         #[help = "Memory reserved for other applications, e.g. 8G."]
         pub keep_free: Memory = Memory::from_mib(8192),
         #[title = "Reserved RAM While Compiling"]
-        #[help = "Memory reserved for other applications while `pengvin shaders compile` runs without the title, e.g. 2G."]
+        #[help = "Memory reserved for other applications while shaders compile before the title starts, as for a benchmark or an experiment, e.g. 2G."]
         pub compile_keep_free: Memory = Memory::from_mib(2048),
         #[title = "Swap Limit"]
         #[help = "Maximum swap usage, e.g. 2G."]
@@ -1510,6 +1545,9 @@ pengvin_core::section! {
         pub ops: bool = false,
         pub deep_every: u32 = 0,
         pub deep_slow_ms: u32 = 0,
+        pub hitch_ms: u32 = 100,
+        pub hitch_before: u32 = 8,
+        pub hitch_after: u32 = 8,
         pub bare_every: u32 = 0,
     }
 }
@@ -2777,10 +2815,15 @@ impl Settings {
         self.title.menu && self.display.fidelityfx().preset().is_some()
     }
 
-    pub fn traces_ultra_lighting(&self) -> bool {
+    /// Whether global illumination is on Ultra, with or without the ray tracing it needs.
+    pub fn picks_ultra_lighting(&self) -> bool {
         let quality = self.graphics.global_illumination_quality
             .or(Graphics::preset_values(self.graphics.preset).global_illumination_quality);
-        quality == Some(pengvin_game::graphics_settings::Quality::Ultra) && self.display.traces_reflections()
+        quality == Some(pengvin_game::graphics_settings::Quality::Ultra)
+    }
+
+    pub fn traces_ultra_lighting(&self) -> bool {
+        self.picks_ultra_lighting() && self.display.traces_reflections()
     }
 
     pub fn regenerates_raw_reflections(&self) -> bool {
@@ -2819,8 +2862,18 @@ impl Settings {
         self.display.sharp_reflection_shadows && self.can_sharpen_reflection_shadows()
     }
 
+    /// Whether global illumination on Ultra has the title trace full-resolution reflections by itself.
+    pub fn traces_full_ultra_lighting(&self) -> bool {
+        self.traces_ultra_lighting() && !self.display.title_gi_off()
+    }
+
+    /// Whether the water filter can run: with full-resolution reflections it only does while Ray Regeneration is on.
+    pub fn filters_water(&self) -> bool {
+        !(self.full_reflections() || self.traces_full_ultra_lighting()) || self.amd_ray_regeneration()
+    }
+
     pub fn raw_reflections(&self) -> bool {
-        self.reconstructs_rays() || self.regenerates_raw_reflections() || self.live_upscaling() && crate::setup::dlss_models(self, true).iter().any(|model| model.ray())
+        self.reconstructs_rays() || self.prepares_ray_regeneration() || self.live_upscaling() && crate::setup::dlss_models(self, true).iter().any(|model| model.ray())
     }
 
     pub fn verified_xess(&self) -> bool {
@@ -2902,7 +2955,7 @@ fn gpu_settings(
         ray_tracing: s.display.ray_tracing_mode() != RayTracing::Minimal,
         ray_tracing_parts_off: s.display.ray_tracing_parts_off(),
         radiance_cache: s.display.radiance_cache,
-        fast_lighting: s.title.fast_lighting,
+        planar_car_mirrors: s.display.planar_car_mirrors(),
         coarse_shading: s.graphics.coarse_shading.unwrap_or(false),
         load_ray_tracing: true,
         dlss: if s.display.upscaler == Upscaler::Dlss || ngx.is_some()
@@ -3072,6 +3125,7 @@ pub fn install_title(settings: &Settings, decided: &Decided, measurement: bool) 
     pengvin_linux::input::set_switch_labels(s.input.nintendo_by_label);
     pengvin_linux::input::icons::set(s.input.controller_icons.icons());
     rico::pad::layout::set_stick_drives(s.input.drive_with_stick);
+    pengvin_game::haptics::set_audio_muted(s.audio.mute);
     pengvin_game::haptics::set_controller_speaker(s.audio.controller_speaker);
     pengvin_gpu::console::set(s.title.console);
     crate::mips::set_texture_detail(s.display.texture_detail.drop());

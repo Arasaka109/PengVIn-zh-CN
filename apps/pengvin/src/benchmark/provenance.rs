@@ -480,6 +480,7 @@ fn setting_rule(key: &str) -> Option<Rule> {
         | "display.frame_warp"
         | "display.ray_regeneration"
         | "display.full_reflections"
+        | "display.planar_car_mirrors"
         | "display.sharp_sun_shadows"
         | "display.smooth_reflection_shadows"
         | "display.sharp_reflection_shadows"
@@ -488,9 +489,14 @@ fn setting_rule(key: &str) -> Option<Rule> {
         | "display.window_glass"
         | "display.vignette"
         | "display.heat_haze"
+        | "display.clearer_rain"
+        | "display.softer_highlights"
         | "display.colour_filter"
+        | "display.stronger_water_reflections"
         | "display.water_filter"
+        | "display.detailed_clouds"
         | "display.car_paint"
+        | "display.clean_detail_changes"
         | "display.depth_of_field"
         | "display.neural_automatic_mask"
         | "display.neural_skin_linked"
@@ -511,6 +517,7 @@ fn setting_rule(key: &str) -> Option<Rule> {
         | "title.docked_power"
         | "title.fast_simulation"
         | "title.fast_lighting"
+        | "title.free_roam_rain"
         | "run.warm_objects"
         | "run.rdna1_spread_slots"
         | "run.rdna1_adaptive_stock"
@@ -542,6 +549,9 @@ fn setting_rule(key: &str) -> Option<Rule> {
         "profiling.sample_hz"
         | "profiling.deep_every"
         | "profiling.deep_slow_ms"
+        | "profiling.hitch_ms"
+        | "profiling.hitch_before"
+        | "profiling.hitch_after"
         | "profiling.bare_every" => Rule::Unsigned,
         "dev.lod_scale" | "dev.fsr_sharpness" => Rule::OptionalNumber,
         "display.neural_intensity"
@@ -613,7 +623,14 @@ fn setting_rule(key: &str) -> Option<Rule> {
             "ultra_performance",
         ]),
         "display.perf_hud" => Rule::Choice(&["off", "mini", "fps", "frame", "full", "ultra"]),
-        "display.perf_hud_corner" => Rule::Choice(&["top_left", "top_right", "bottom_left", "bottom_right"]),
+        "display.perf_hud_corner" => Rule::Choice(&[
+            "top_left",
+            "top_middle",
+            "top_right",
+            "bottom_left",
+            "bottom_middle",
+            "bottom_right",
+        ]),
         "driver.vulkan" => Rule::Vulkan,
         crate::settings::Precompile::KEY => Rule::Choice(crate::settings::Precompile::NAMES),
         "title.console" => Rule::Choice(&["series-x", "series-s"]),
