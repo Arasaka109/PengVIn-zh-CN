@@ -15,6 +15,7 @@ use pengvin_hle::modules::fidelityfx::{DLL, FRAMEGEN_DLL};
 use pengvin_game::frame_rate::Interval;
 use pengvin_game::resolution::{Fsr4Preset, Upscaler};
 use pengvin_gpu::external::dlss::Reconstruction;
+use pengvin_gpu::settings::FrameStart;
 
 use crate::graphics_ui;
 use crate::install::{self, Installed};
@@ -108,6 +109,20 @@ impl Snapshot {
                     "display.window_glass" | "display.window_glass_strength" | "display.window_glass_distance" | "display.car_paint" | "display.car_paint_strength" => reconstructs,
                     _ => true,
                 });
+            }
+            if let Some(entry) = entries.iter_mut().find(|entry| entry.key == shared::FRAME_START)
+                && let Shape::Choice { options, .. } = &mut entry.shape
+            {
+                let missing = |start| match start {
+                    FrameStart::AntiLag => driver.family != settings::Family::Radv,
+                    FrameStart::Reflex => !driver.is_proprietary_nvidia(&resolved.settings),
+                    _ => false,
+                };
+                options.retain(|option| option.value.clone().try_into::<FrameStart>().is_ok_and(|start| !missing(start)));
+                // What the title runs then.
+                if missing(resolved.settings.display.frame_start) {
+                    entry.value = Some(Choice::new(&FrameStart::PresentTimed, "").value);
+                }
             }
             // Whoever picked another driver than the card's own gets back here.
             if resolved.settings.driver.vulkan == settings::Vulkan::Auto && !gpus.iter().any(|gpu| gpu.vendor == pengvin_core::gpu::NVIDIA) {

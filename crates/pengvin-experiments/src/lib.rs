@@ -90,6 +90,11 @@ enum Command {
         #[command(flatten)]
         options: Options,
     },
+    PairNvk {
+        id: i64,
+        #[arg(long)]
+        max_ram_gb: Option<u32>,
+    },
     Repeat {
         id: i64,
         #[arg(long)]
@@ -1158,6 +1163,10 @@ async fn dispatch(
             spec.pr = Some(number);
             spec.variants[1].merge = Some(format!("refs/pull/{number}/head"));
             create(&path, &repo, services, spec, options).await
+        }
+        Command::PairNvk { id, max_ram_gb } => {
+            println!("{}", host::Host::open(&path)?.pair_nvk(id, max_ram_gb)?);
+            Ok(())
         }
         Command::Repeat { id, abba } => {
             let host = host::Host::open(&path)?;

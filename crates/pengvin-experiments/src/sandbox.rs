@@ -558,13 +558,13 @@ fn limited(reserve: u64, swap: u64, benchmark: bool) -> Result<(Command, u64)> {
     Ok((cmd, limit))
 }
 
-fn sandbox_command(profile: &Profile, launch: bool) -> Result<Command> {
+fn sandbox_command(profile: &Profile, launch: bool) -> Result<(Command, u64)> {
     let (reserve, swap) = if launch {
         (profile.keep_free, profile.swap_max)
     } else {
         (profile.compile_keep_free, 0)
     };
-    let (mut cmd, _) = limited(reserve, swap, true)?;
+    let (mut cmd, limit) = limited(reserve, swap, true)?;
     cmd.args(ENVIRONMENT).args([
         "--setenv",
         "WAYLAND_DISPLAY",
@@ -578,7 +578,7 @@ fn sandbox_command(profile: &Profile, launch: bool) -> Result<Command> {
         cmd.args(["--setenv", "LD_LIBRARY_PATH"])
             .arg(std::env::join_paths(libraries)?);
     }
-    Ok(cmd)
+    Ok((cmd, limit))
 }
 
 pub fn benchmark(
@@ -589,12 +589,12 @@ pub fn benchmark(
     first: bool,
     instruments: Option<measurement::Instruments>,
     display: &Display,
-) -> Result<Command> {
+) -> Result<(Command, u64)> {
     let launch = matches!(
         phase,
         Phase::Native(..) | Phase::Measure(_) | Phase::Diagnostics(_)
     );
-    let mut cmd = sandbox_command(profile, launch)?;
+    let (mut cmd, limit) = sandbox_command(profile, launch)?;
     bind(
         &mut cmd,
         "--ro-bind",
@@ -712,5 +712,5 @@ pub fn benchmark(
         "/request.json",
     ]);
     cmd.stderr(Stdio::piped()).stdout(Stdio::piped());
-    Ok(cmd)
+    Ok((cmd, limit))
 }

@@ -22,6 +22,7 @@ const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS cohort(id TEXT PRIMARY KEY,architecture TEXT);
 CREATE TABLE IF NOT EXISTS experiments(id INTEGER PRIMARY KEY, spec TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'open', priority INTEGER NOT NULL DEFAULT 0, position INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS experiment_inputs(experiment INTEGER PRIMARY KEY REFERENCES experiments ON DELETE CASCADE, inputs TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS nvk_pairs(experiment INTEGER PRIMARY KEY REFERENCES experiments ON DELETE CASCADE, other INTEGER UNIQUE NOT NULL REFERENCES experiments ON DELETE CASCADE, max_ram_gb INTEGER);
 CREATE TABLE IF NOT EXISTS participants(id TEXT PRIMARY KEY, capabilities TEXT NOT NULL, seen INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS runtime(
  participant TEXT REFERENCES participants ON DELETE CASCADE,
@@ -188,6 +189,33 @@ impl Host {
         tx.commit()?;
         Ok(id)
     }
+    pub fn pair_nvk(&mut self, id: i64, max_ram_gb: Option<u32>) -> Result<i64> {
+        let tx = self.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut exp = Self::spec(&tx, id)?;
+        exp.authenticate(id, false)?;
+        ensure!(exp.current() && exp.sample.machines == 1 && exp.target.driver == "nouveau", "Expected a single PC running Nouveau");
+        ensure!(max_ram_gb.is_none_or(|gb| gb > 0 && u64::from(gb) >= exp.target.min_ram_gb), "Invalid RAM range");
+        let unused: bool = tx.query_row(
+            "SELECT state='open' AND NOT EXISTS(SELECT 1 FROM reservations WHERE experiment=?1)
+             AND NOT EXISTS(SELECT 1 FROM executions WHERE experiment=?1)
+             AND NOT EXISTS(SELECT 1 FROM interruptions WHERE experiment=?1)
+             AND NOT EXISTS(SELECT 1 FROM nvk_pairs WHERE experiment=?1) FROM experiments WHERE id=?1",
+            [id], |row| row.get(0),
+        )?;
+        ensure!(unused, "Experiment already paired, started or closed");
+        exp.settings.mesa.as_mut().context("Expected an NVK build")?.alternate_nouveau()?;
+        exp.validate()?;
+        let other: i64 = tx.query_row("SELECT max(id)+1 FROM experiments", [], |r| r.get(0))?;
+        exp.sign(other)?;
+        tx.execute(
+            "INSERT INTO experiments(id,spec,priority,position) SELECT ?2,?3,priority,position FROM experiments WHERE id=?1",
+            params![id, other, serde_json::to_string(&exp)?],
+        )?;
+        tx.execute("INSERT INTO experiment_inputs SELECT ?2,inputs FROM experiment_inputs WHERE experiment=?1", params![id, other])?;
+        tx.execute("INSERT INTO nvk_pairs VALUES(?1,?2,?3),(?2,?1,?3)", params![id, other, max_ram_gb])?;
+        tx.commit()?;
+        Ok(other)
+    }
     pub fn experiment(&self, id: i64) -> Result<Experiment> {
         Self::spec(&self.db, id)
     }
@@ -243,8 +271,9 @@ impl Host {
             )? == 1,
             "Experiment is not open."
         );
+        tx.execute("UPDATE experiments SET state='closed' WHERE id=(SELECT other FROM nvk_pairs WHERE experiment=?1)", [id])?;
         tx.execute(
-            "UPDATE reservations SET expires=0 WHERE experiment=?1",
+            "UPDATE reservations SET expires=0 WHERE experiment=?1 OR experiment=(SELECT other FROM nvk_pairs WHERE experiment=?1)",
             [id],
         )?;
         tx.commit()?;
@@ -336,6 +365,15 @@ impl Host {
         now: i64,
     ) -> Result<Option<Listing>> {
         if !experiment.current() {
+            return Ok(None);
+        }
+        let taken: bool = db.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM nvk_pairs p WHERE p.experiment=?1 AND (
+                EXISTS(SELECT 1 FROM reservations WHERE experiment=p.other AND expires>0)
+                OR EXISTS(SELECT 1 FROM executions WHERE experiment=p.other)
+                OR EXISTS(SELECT 1 FROM interruptions WHERE experiment=p.other)))",
+        )?.query_row([id], |r| r.get(0))?;
+        if taken {
             return Ok(None);
         }
         let revision = experiment.revision();
@@ -457,6 +495,12 @@ impl Host {
                 || !exp.target.matches(&c.hardware)
                 || !exp.target.allows(peer)
             {
+                continue;
+            }
+            let over_ram: bool = db.prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM nvk_pairs WHERE experiment=?1 AND max_ram_gb*1000000000<?2)",
+            )?.query_row(params![id, i64::try_from(c.hardware.ram)?], |r| r.get(0))?;
+            if over_ram {
                 continue;
             }
             if !exp.target.distribution.is_empty() {

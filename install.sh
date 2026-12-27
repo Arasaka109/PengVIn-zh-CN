@@ -3,6 +3,7 @@ set -euo pipefail
 
 rid=z2K8fticzSEZb5PF9YDFk2GHY3V3b
 delegate=z6MkkqggdCL9gzKmDcrEYVjT4NW5TbB8E6jmkrnW34sj9oih
+https_seed=oak.radicle.garden
 stable_base=868b0c824a88fde6517187d9b02a0397a2e3ffbc
 unstable_base=2a07e65b9b353443aaac35218408efe26a742a7d
 box=pengvin
@@ -176,9 +177,10 @@ sync_mirror() {
 
 fetch_signed_http() {
   local url=$1 prefix=refs/namespaces/$delegate/refs tip parent release_id identity
+  printf '%s\n' '-----BEGIN PUBLIC KEY-----' 'MCowBQYDK2VwAyEAXuTCGhW0llFE1Mc4o1AM+Hi7NG7XFqrWxou2vnM0Z8o=' '-----END PUBLIC KEY-----' >"$mirror/delegate.pem" || return 1
   git init -q --bare --initial-branch=main --template= "$store" || return 1
-  LC_ALL=C timeout --foreground -k 3 1200 git -C "$store" -c credential.helper= -c fetch.fsckObjects=true \
-    -c http.lowSpeedLimit=512 -c http.lowSpeedTime=20 fetch --progress --no-tags --no-write-fetch-head \
+  LC_ALL=C timeout --foreground -k 3 "${2:-1200}" git -C "$store" -c credential.helper= -c fetch.fsckObjects=true \
+    -c http.followRedirects=false -c http.lowSpeedLimit=512 -c http.lowSpeedTime=20 fetch --prune --progress --no-tags --no-write-fetch-head \
     --no-recurse-submodules --no-auto-maintenance "$url" "+$prefix/*:$prefix/*" || return 1
   tip=$(git -C "$store" rev-parse --verify "$prefix/rad/sigrefs^{commit}") || return 1
   git -C "$store" cat-file blob "$tip:refs" >"$mirror/refs" &&
@@ -199,8 +201,42 @@ fetch_signed_http() {
   signed=$tip
 }
 
+# The signed state $https_seed has. This is all a check asks of it when that state is already here.
+ask_https() {
+  timeout --foreground -k 1 5 git -c credential.helper= -c http.followRedirects=false ls-remote "https://$https_seed/$rid.git" \
+    "refs/namespaces/$delegate/refs/rad/sigrefs" 2>/dev/null | awk '{ print $1; exit }'
+}
+
+# Whether the signed state here is that one or a later one.
+has_state() {
+  [[ -n $signed && $1 =~ ^[a-f0-9]{40}$ ]] && { [[ $1 == "$signed" ]] || git -C "$store" merge-base --is-ancestor "$1" "$signed" 2>/dev/null; }
+}
+
+# Kept apart from Radicle's storage, which only its node writes, but the objects already there are used from it.
+fetch_https() (
+  local known=$signed limit=1200 lock cached
+  mkdir -p "$https_store/verify" || return 1
+  exec {lock}>>"$https_store/verify/lock" || return 1
+  flock -n "$lock" || return 1
+  git init -q --bare --initial-branch=main --template= "$https_store" 2>/dev/null || return 1
+  store=$https_store mirror=$https_store/verify
+  if [[ -d $node_store/objects ]]; then
+    limit=30
+    printf '%s\n' "$node_store/objects" >"$store/objects/info/alternates.new" &&
+      mv -f "$store/objects/info/alternates.new" "$store/objects/info/alternates" || return 1
+  fi
+  cached=$(git -C "$store" rev-parse --verify -q 'refs/pengvin/signed^{commit}') || cached=
+  fetch_signed_http "https://$https_seed/$rid.git" "$limit" >&2 || return 1
+  has_state "${known:-$signed}" && has_state "${cached:-$signed}" &&
+    git -C "$store" update-ref refs/pengvin/signed "$signed" "$cached"
+)
+
+not_synced() {
+  stop "Could not sync PengVIn. Check your connections with '$rad_shown node status'." 20
+}
+
 sync_installer() {
-  local server seed=z6MkoD4tKh4U8QKLQi5c91QMrAPJNVKsXEmfXEWHnZN5YenP peers=()
+  local seed=z6MkoD4tKh4U8QKLQi5c91QMrAPJNVKsXEmfXEWHnZN5YenP peers=()
   stable_base=bd66bedcb0c35edd55cee7e90a3a0a9e207dce47
   if [[ ! -d $store ]]; then
     timeout --foreground 20 "$rad" seed --no-fetch --scope followed "rad:$rid" >&2 || :
@@ -220,28 +256,27 @@ sync_installer() {
   rad_store=$store
   mirror=$(mktemp -d "${rad_store%/*}/../.pengvin.XXXXXXXX")
   trap "$(printf 'rm -rf -- %q' "$mirror")" EXIT
-  printf '%s\n' '-----BEGIN PUBLIC KEY-----' 'MCowBQYDK2VwAyEAXuTCGhW0llFE1Mc4o1AM+Hi7NG7XFqrWxou2vnM0Z8o=' '-----END PUBLIC KEY-----' >"$mirror/delegate.pem"
-  for server in iris.radicle.network seed.radicle.garden seed.pipapo.org; do
-    store=$mirror/$server
-    step "Fetching signed source from $server"
-    if fetch_signed_http "https://$server/$rid.git"; then return; fi
-  done
-  stop "No Radicle node supplied a verified release. Check your connection and try again." 20
+  store=$mirror/$https_seed
+  step "Fetching signed source from $https_seed"
+  fetch_signed_http "https://$https_seed/$rid.git" ||
+    stop "No Radicle node supplied a verified release. Check your connection and try again." 20
 }
 
 sync_release() {
   if [[ -n $host ]]; then sync_mirror; return; fi
   progress sync
   if [[ $installer == true ]]; then sync_installer; return; fi
+  store=$node_store mirror=
   # A node that was offline works through the network's backlog first, and answers nothing until it is done.
   # A stopped node refuses at once.
   local seed=z6MkoD4tKh4U8QKLQi5c91QMrAPJNVKsXEmfXEWHnZN5YenP
-  local asked nid connection started=false limit=120 give_up=$((SECONDS + 180)) peers=()
+  local asked nid connection started=false limit=120 give_up=$((SECONDS + 180)) peers=() reply code settled tip=
   if [[ $sources == true ]]; then
     limit=45 give_up=0 peers=(--max-replicas 3)
   elif [[ ${1:-} == retry ]]; then
     limit=15 give_up=0 peers=(--max-replicas 3)
   fi
+  [[ $sources == true ]] || tip=$(ask_https) || tip=
   until asked=$SECONDS; nid=$("$rad" node status --only nid 2>/dev/null); do
     if ((SECONDS - asked < 5)); then
       start_node || stop "Start Radicle with '$rad_shown node start'."
@@ -263,17 +298,50 @@ sync_release() {
   fi
   # Seeds are tried one at a time, each for the whole timeout, so a long one lets a dead seed use up the limit.
   # Every run looks up the seeds again, so one found since the last run gets its turn.
-  until timeout --foreground -k 3 "$limit" "$rad" sync --fetch --replicas 1 "${peers[@]}" --timeout 10s --signed-refs-feature-level parent "rad:$rid" >&2 && [[ -d $store ]]; do
+  settled=$((SECONDS + 20))
+  [[ -z $tip || ! -d $store ]] || limit=20
+  while :; do
+    code=0
+    reply=$(timeout --foreground -k 3 "$limit" "$rad" sync --fetch --replicas 1 "${peers[@]}" --timeout 10s --signed-refs-feature-level parent "rad:$rid" 2>&1) || code=$?
     peers=()
-    ((SECONDS < give_up)) || stop "Could not sync PengVIn. Check your connections with '$rad_shown node status'." 20
+    printf '%s\n' "$reply" >&2
+    if ((code == 0)); then
+      # `rad sync` also exits with 0 when no seed answered.
+      if ((give_up == 0)) || [[ $reply == *'✓ Target met'* ]]; then break; fi
+      if [[ -d $store ]] && ((SECONDS >= settled)); then break; fi
+    fi
+    # $https_seed has an answer already.
+    [[ -z $tip ]] || break
+    ((SECONDS < give_up)) || not_synced
     sleep 3
   done
+  [[ $sources == false ]] || return 0
+  # A seed can be behind, so only a second source makes the release here the newest one.
+  confirmed=false
+  read_signed
+  if [[ -n $tip ]]; then
+    if ! has_state "$tip"; then
+      fetch_https || :
+      store=$node_store mirror=
+      read_signed
+    fi
+    ! has_state "$tip" || confirmed=true
+  fi
+  [[ -n $signed ]] || not_synced
 }
 
 read_signed() {
   [[ -z $host && -z $mirror ]] || return 0
-  signed=$("$rad" inspect --sigrefs "rad:$rid" | awk -v key="$delegate" '$1 == key && $3 == "parent" { print $2 }') &&
-    [[ $signed =~ ^[a-f0-9]{40}$ ]] || stop "Radicle could not verify the release signature." 20
+  local tip
+  signed=
+  if [[ -d $store ]]; then
+    signed=$("$rad" inspect --sigrefs "rad:$rid" | awk -v key="$delegate" '$1 == key && $3 == "parent" { print $2 }') &&
+      [[ $signed =~ ^[a-f0-9]{40}$ ]] || stop "Radicle could not verify the release signature." 20
+  fi
+  tip=$(git -C "$https_store" rev-parse --verify -q "refs/pengvin/signed^{commit}" 2>/dev/null) || return 0
+  if [[ $tip != "$signed" ]] && { [[ -z $signed ]] || git -C "$https_store" merge-base --is-ancestor "$signed" "$tip" 2>/dev/null; }; then
+    store=$https_store mirror=$https_store/verify signed=$tip
+  fi
 }
 
 revision() {
@@ -549,8 +617,8 @@ main() {
   [[ $data == /* ]] || data=$HOME/.local/share
   data=$data/PengVIn
   local src=$data/src build=$data/staging/source target=$data/staging/target pengvin=$data/current/pengvin mode=install report= tool release
-  local branch=main option tip restore= history=false sources=false refresh=false synced=false opened=false store signed previous
-  local rad rad_shown typed clean=false host= fetch=git refs=refs/pengvin installer=false mirror= rad_store=
+  local branch=main option tip restore= history=false sources=false refresh=false synced=false confirmed=true opened=false store signed previous
+  local rad rad_shown typed clean=false host= fetch=git refs=refs/pengvin installer=false mirror= rad_store= node_store= https_store=
   local args=("$@") boxed=false
   case ${1:-} in
     install | --check | --update) mode=$1; shift ;;
@@ -599,6 +667,7 @@ main() {
   else
     find_radicle "$typed"
     store=$("$rad" self --home 2>/dev/null)/storage/$rid || stop "Set up Radicle with '$rad_shown auth'."
+    node_store=$store https_store=$data/mirrors/radicle
   fi
   if [[ $mode != --check ]]; then
     mkdir -p "$data/staging"
@@ -613,8 +682,8 @@ main() {
     sync_release
     synced=true
   fi
-  [[ -d $store ]] || stop "Check for updates to download PengVIn." 20
   read_signed
+  [[ -d $store ]] || stop "Check for updates to download PengVIn." 20
   if [[ $sources == true ]]; then
     printf '%s\0' "$store"
     for branch in main unstable; do
@@ -623,6 +692,7 @@ main() {
     return
   fi
   check_revision
+  [[ $confirmed == true ]] || ! installed || not_synced
   if [[ $mode == --check ]]; then
     echo "$release"
     if [[ $history == true ]]; then
