@@ -126,7 +126,7 @@ pub fn record(
     let provider = crate::upscaler::Provider::Xess as u32;
     list::record_foreign(list.cast::<crate::object::Object>() as This, *b"UPSC", provider, |cmd| {
         if let Some(lights) = &lights {
-            lights.record(cmd)?;
+            lights.record(cmd, None)?;
         }
         sync::hold(cmd, (color, motion, depth, destination, out.clone()));
         transition(

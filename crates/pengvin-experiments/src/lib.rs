@@ -1,5 +1,6 @@
 use pengvin_core::bench_stats;
 use pengvin_core::mesa::{Driver, part_for};
+mod bridge;
 mod cache;
 mod compiler;
 mod confinement;
@@ -749,7 +750,9 @@ impl Spec {
         let gameplay = settings.launches_title();
         ensure!(!settings.native() || every(&inputs, "view_checks") && every(&inputs, "instruments"),
             "A build cannot verify the camera. Apply a compatible --instrument revision to every setup.");
-        let minimum = model::UDEV_SOURCES.max(settings.mesa.as_ref().map_or(1, mesa::Plan::protocol));
+        let minimum = model::UDEV_SOURCES
+            .max(settings.mesa.as_ref().map_or(1, mesa::Plan::protocol))
+            .max(plan.protocol());
         let min_protocol = self.min_protocol.unwrap_or(minimum);
         ensure!(min_protocol >= minimum, "This route requires protocol {minimum}");
         let exp = Experiment {
@@ -1166,6 +1169,7 @@ async fn dispatch(
             if spec.settings.scenario == model::Scenario::RushHour {
                 spec.min_protocol = spec.min_protocol.max(model::FULL_RUSH_HOUR);
             }
+            spec.min_protocol = spec.min_protocol.max(spec.plan.protocol());
             if abba {
                 ensure!(spec.plan.variants.len() == 2, "ABBA requires two variants");
                 spec.plan.order = vec![0, 1, 1, 0];

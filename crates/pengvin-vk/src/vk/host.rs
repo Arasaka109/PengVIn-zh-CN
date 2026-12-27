@@ -847,6 +847,16 @@ impl MenuFacts {
         vendor == Self::VENDOR_AMD && Self::rdna(device) == Rdna::Rdna3
     }
 
+    /// The cards that DLSSNR-AMD is fast enough on. It has no build for older ones.
+    pub fn runs_neural(vendor: u32, device: u32) -> bool {
+        vendor == Self::VENDOR_AMD
+            && match Self::rdna(device) {
+                Rdna::Rdna4 => true,
+                Rdna::Rdna3 => !Self::handheld(vendor, device),
+                Rdna::Rdna2 | Rdna::None => false,
+            }
+    }
+
     pub fn strix_halo(vendor: u32, device: u32) -> bool {
         vendor == Self::VENDOR_AMD && device == 0x1586
     }

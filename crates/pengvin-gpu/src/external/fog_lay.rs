@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use super::every::{GLOBAL_SLOTS, VIEW, VIEW_BYTES, descriptor, make, moved, put, read, turn};
 use super::raw::{DEPTH, image};
 use super::buffer;
-use crate::d3d12x::{backend, sync};
+use crate::d3d12x::{backend, descriptors, sync};
 use crate::vk::compute::Storage;
 use crate::vk::dlssg::{OwnImage, barrier};
 use crate::vk::ffi::*;
@@ -19,12 +19,31 @@ const SLOTS: usize = 8;
 const FOG: [(u64, u32, VkFormat); 3] =
     [(2, 10, VK_FORMAT_R16G16B16A16_SFLOAT), (3, 24, VK_FORMAT_A2B10G10R10_UNORM_PACK32), (4, 41, VK_FORMAT_R32_SFLOAT)];
 
+/// An image of ours, and what a table of the title's says of it.
+struct Named(Arc<OwnImage>, [u32; 8]);
+
+impl Drop for Named {
+    fn drop(&mut self) {
+        if let Some(vk) = backend::get() {
+            vk.descriptors.unregister_image_view(self.0.view);
+        }
+    }
+}
+
 struct Laid {
     size: [u32; 2],
-    images: [(Arc<OwnImage>, [u32; 8]); 3],
+    images: Arc<[Named; 3]>,
 }
 
 static LAID: Mutex<Option<Laid>> = Mutex::new(None);
+
+/// Whether the title's pass can be given a table of ours. Only where a shader finds an image by what the table itself says
+/// of it: on an RTX 50, NVK takes the table's address for a number in the title's own heap. NVIDIA's driver was not tried.
+pub(super) fn takes_tables() -> bool {
+    backend::get().is_some_and(|vk| {
+        !vk.descriptors.indexed() || vk.ctx.driver_id == VK_DRIVER_ID_MESA_NVK && !descriptors::mirror::is_open()
+    })
+}
 
 /// The tables with which the title's pass lays the fog as it is worked out here.
 pub(crate) fn lay(
@@ -52,11 +71,11 @@ pub(crate) fn lay(
     if held.as_ref().is_none_or(|laid| laid.size != size) {
         let one = |(_, dxgi, format)| {
             let image = make(size, format)?;
-            let words = descriptor(&image, dxgi)?;
-            Ok::<_, String>((image, words))
+            let words = descriptor(&image, size, dxgi)?;
+            Ok::<_, String>(Named(image, words))
         };
         let [a, b, c] = FOG;
-        *held = Some(Laid { size, images: [one(a)?, one(b)?, one(c)?] });
+        *held = Some(Laid { size, images: Arc::new([one(a)?, one(b)?, one(c)?]) });
     }
     let laid = held.as_ref().ok_or("no images")?;
     let still = card(bytes as usize);
@@ -64,19 +83,19 @@ pub(crate) fn lay(
         return Err("no memory for its view".into());
     }
     moved(&mut globals[VIEW as usize * 8..], still);
-    for (&(slot, ..), (_, words)) in FOG.iter().zip(&laid.images) {
+    for (&(slot, ..), Named(_, words)) in FOG.iter().zip(&*laid.images) {
         own[slot as usize * 8..][..8].copy_from_slice(words);
     }
     let tables = [put(room(globals.len() * 4), &globals)?, put(room(own.len() * 4), &own)?];
-    let fresh: Vec<_> = laid.images.iter().filter_map(|(image, _)| image.to_general()).collect();
+    let fresh: Vec<_> = laid.images.iter().filter_map(|Named(image, _)| image.to_general()).collect();
     barrier(ctx, cmd, &fresh);
     turn(cmd, view, bytes, still, 0)?;
-    let to = laid.images.each_ref().map(|(image, _)| image.view);
+    let to = laid.images.each_ref().map(|Named(image, _)| image.view);
     let views = [depth.depth_view.unwrap_or(depth.default_view), far.default_view, light.default_view, clear.default_view, to[0], to[1], to[2]];
     let groups = [size[0].div_ceil(8), size[1].div_ceil(8), 1];
     // SAFETY: a recording command buffer, views of what the pass declares, and the title's constants.
     unsafe { run.dispatch(cmd, views, [], [view as u32, (view >> 32) as u32], groups) };
     barrier(ctx, cmd, &[]);
-    sync::hold(cmd, (laid.images.each_ref().map(|(image, _)| image.clone()), depth, far, light, clear));
+    sync::hold(cmd, (laid.images.clone(), depth, far, light, clear));
     Ok(tables)
 }

@@ -37,6 +37,8 @@ pub struct Profile {
     pub compile_keep_free: u64,
     pub swap_max: u64,
     pub check_graphics: fn(&str, &Path) -> Result<()>,
+    /// Whether a setup's settings start AMD Ray Regeneration on this PC.
+    pub regenerates: fn(&str, &Path) -> Result<bool>,
     pub config: std::sync::Arc<dyn Fn(&Config, bool) -> Result<String> + Send + Sync>,
 }
 
@@ -96,9 +98,13 @@ impl Profile {
         &self,
         cmd: &mut Command,
         work: &Path,
-        built: Option<&crate::mesa::Artifact>,
+        build: &crate::executor::Build,
     ) -> Result<()> {
         bind(cmd, "--ro-bind-try", &self.deps, "/deps");
+        if let Some(bridge) = &build.bridge {
+            bind(cmd, "--ro-bind", bridge, Path::new("/deps").join(crate::bridge::FOLDER));
+        }
+        let built = build.mesa.as_ref();
         if let Some(driver) = self.mesa {
             let manifest = self.mesa_manifest(driver, built.is_some())?;
             let local = work.join("mesa.json");
@@ -436,6 +442,46 @@ strip --strip-debug -o "/work/$library" "/work/build/$target"
     Ok(cmd)
 }
 
+/// The step of `pengvin setup` that installs the bridge to AMD Ray Regeneration.
+pub const BRIDGE_STEP: &str = "ray-regeneration";
+
+/// Outside the sandbox: this launcher saves what it would download to build its own bridge.
+pub fn bridge_downloads(folder: &Path) -> Result<Command> {
+    let mut cmd = Command::new(std::env::current_exe()?);
+    cmd.args(["setup", BRIDGE_STEP, "--profile", "default", "--save"])
+        .arg(folder)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true);
+    Ok(cmd)
+}
+
+/// Has a build install its bridge into `folder` from `downloads`, or only say whether the one there is current.
+pub fn bridge(binary: &Path, folder: &Path, downloads: Option<&Path>, profile: &Profile) -> Result<Command> {
+    let (mut cmd, _) = limited(profile.compile_keep_free, 0, false)?;
+    bind(&mut cmd, "--ro-bind", binary, "/pengvin");
+    let destination = Path::new("/deps").join(crate::bridge::FOLDER);
+    bind(&mut cmd, if downloads.is_some() { "--bind" } else { "--ro-bind" }, folder, destination);
+    if let Some(downloads) = downloads {
+        bind(&mut cmd, "--ro-bind", downloads, "/deps/downloads");
+    }
+    cmd.args(ENVIRONMENT);
+    // On NixOS the headers and libraries are only found through these.
+    for key in ["CPATH", "LIBRARY_PATH", "PKG_CONFIG_PATH", "CMAKE_PREFIX_PATH"] {
+        let paths = std::env::var_os(key).unwrap_or_default();
+        let paths: Vec<_> = std::env::split_paths(&paths).filter(|p| p.starts_with("/nix/store")).collect();
+        if !paths.is_empty() {
+            cmd.args(["--setenv", key]).arg(std::env::join_paths(paths)?);
+        }
+    }
+    cmd.args(["--", "/pengvin", "setup", BRIDGE_STEP, "--set", "paths.deps=/deps"]);
+    if downloads.is_none() {
+        cmd.arg("--dry-run");
+    }
+    cmd.stdout(Stdio::piped());
+    Ok(cmd)
+}
+
 pub fn compile(view: &Path, tree: &str, reserve: u64) -> Result<Command> {
     let build = view.join("build");
     let output = view.join("output");
@@ -590,7 +636,7 @@ pub fn benchmark(
         profile.game.canonicalize()?,
         "/title",
     );
-    profile.mount_deps(&mut cmd, work, build.mesa.as_ref())?;
+    profile.mount_deps(&mut cmd, work, build)?;
     bind(&mut cmd, "--ro-bind", &build.binary, "/pengvin");
     bind(
         &mut cmd,

@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 use pengvin_core::bench_stats::{
     FrameSample, Hitch, Segment, SegmentStats, SegmentWindow, Summary, segment_stats,
@@ -78,6 +79,16 @@ impl Report {
             measured,
             detail,
         }
+    }
+
+    /// The choice at a point of the page, given as fractions of its width and height.
+    pub fn choice_at(&self, [x, y]: [f32; 2]) -> Option<usize> {
+        let output = (PAINTED[0].load(Relaxed), PAINTED[1].load(Relaxed));
+        let (x, y) = ((x * output.0 as f32) as i32, (y * output.1 as f32) as i32);
+        (0..self.data.origin.actions().len()).find(|&index| {
+            let [left, top, width, height] = choice(index, output);
+            (left..left + width).contains(&x) && (top..top + height).contains(&y)
+        })
     }
 }
 
@@ -245,6 +256,16 @@ pub(super) fn curtain(output: (u32, u32)) -> Canvas {
     canvas
 }
 
+/// The size the page was last painted at.
+static PAINTED: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+
+/// Where a choice is drawn: x, y, width and height.
+fn choice(index: usize, (_, height): (u32, u32)) -> [i32; 4] {
+    let scale = f64::from(atlas_for_rows(height).scale_milli) / 1000.0;
+    let px = |value: i32| (f64::from(value) * scale).round() as i32;
+    [px(32) + index as i32 * px(136), height as i32 - px(64) + px(16), px(128), px(32)]
+}
+
 pub(super) fn paint(
     report: &Report,
     export: &ResultsExport,
@@ -252,6 +273,8 @@ pub(super) fn paint(
     labels: super::Labels,
     output: (u32, u32),
 ) -> Canvas {
+    PAINTED[0].store(output.0, Relaxed);
+    PAINTED[1].store(output.1, Relaxed);
     let atlas = atlas_for_rows(output.1);
     let scale = f64::from(atlas.scale_milli) / 1000.0;
     let px = |value: i32| (f64::from(value) * scale).round() as i32;
@@ -617,13 +640,13 @@ pub(super) fn paint(
 
     c.rect(left, footer, right - left, 1, LINE);
     for (index, &action) in data.origin.actions().iter().enumerate() {
-        let x = left + index as i32 * px(136);
+        let [x, y, width, height] = choice(index, output);
         let (surface, ink) = if index == focus {
             (ACCENT, ON_ACCENT)
         } else {
             (LINE, TEXT)
         };
-        c.rect(x, footer + px(16), px(128), px(32), surface);
+        c.rect(x, y, width, height, surface);
         c.text(
             x + px(64),
             footer + px(38),

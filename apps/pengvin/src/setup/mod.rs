@@ -406,7 +406,7 @@ fn setup(args: &Args, reporter: &Reporter) -> Result<(), Failure> {
                         format!("would {action} {models} in {}", files.folder().display())
                     }
                 }
-                Step::Dlssnr => dlssnr::plan(&settings.paths.dlssnr(), model)?,
+                Step::Dlssnr => dlssnr::plan(&settings.paths.dlssnr(), neural_rdna3(settings), model)?,
                 _ if step.installed(settings) => "current".into(),
                 Step::ApexNr => format!(
                     "would fetch Apex NR FG V.B20 from Apex Compute into {}",
@@ -549,7 +549,7 @@ fn install_with_model(
             Step::Nouveau => nouveau::Module::of(settings).build(reporter)?,
             Step::Fsr4 => Sdk::fsr4(settings).run(reporter)?,
             Step::RayRegeneration => rr::build(&settings.paths.ray_regeneration(), reporter)?,
-            Step::Dlssnr => dlssnr::install(&settings.paths.dlssnr(), model, reporter)?,
+            Step::Dlssnr => dlssnr::install(&settings.paths.dlssnr(), neural_rdna3(settings), model, reporter)?,
             Step::FsrMfg => mfg::build(&settings.paths.fsr4(), reporter)?,
             Step::Xess => Sdk::xess(settings).run(reporter)?,
             Step::Xefg => Sdk::xefg(settings).run(reporter)?,
@@ -584,10 +584,15 @@ pub struct Status {
     pub removable: bool,
 }
 
+fn neural_rdna3(settings: &Settings) -> bool {
+    let gpus = driver::gpus();
+    Driver::preferred(settings, &gpus).neural_gpu(settings, &gpus).is_some_and(driver::rdna3)
+}
+
 fn neural(settings: &Settings) -> State {
     match pengvin_gpu::vk::dlssnr::inspect(&settings.paths.dlssnr()) {
         None => State::Unused,
-        Some(install) if !install.adjustable || !install.complete => State::Stale,
+        Some(install) if !install.adjustable || !install.complete || install.rdna3 != neural_rdna3(settings) => State::Stale,
         Some(_) => State::Current,
     }
 }

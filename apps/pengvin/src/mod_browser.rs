@@ -329,8 +329,11 @@ pub struct CatalogMod {
     pub name: String,
     #[serde(default)]
     pub version: String,
-    /// When this version came out, as `2026-12-24` or a full RFC 3339 time. A mod whose code the catalog
-    /// doesn't carry needs it to be dated: the others are dated by their folder ([`changed_folders`]).
+    /// When the catalog first listed it, as `2026-12-24` or a full RFC 3339 time.
+    #[serde(default)]
+    pub added: String,
+    /// When this version came out, written the same way. A mod whose code the catalog doesn't carry
+    /// needs it for its updates to be dated: the others are dated by their folder ([`changed_folders`]).
     #[serde(default)]
     pub updated: String,
     #[serde(default)]

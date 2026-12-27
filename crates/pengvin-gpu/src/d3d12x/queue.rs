@@ -157,6 +157,8 @@ struct Pending {
     counted_long: bool,
     counted_hang: bool,
     saw_unsent: bool,
+    /// It stood too long, and the number it waits for is in memory: it goes without a writer.
+    let_go: bool,
     given_ns: u64,
     blocked: idle::Held,
 }
@@ -192,6 +194,7 @@ impl Pending {
             counted_long: false,
             counted_hang: false,
             saw_unsent: false,
+            let_go: false,
             given_ns: idle::asked_ns(),
             blocked: idle::Held::Sender,
         }
@@ -263,6 +266,15 @@ pub(crate) fn marked(cmd: VkCommandBuffer, at: u64, value: u64, wide: bool, rele
         }
     }
     sync::marked(cmd, sync::Marked { released_in: released.then_some(cmd), at, value, wide });
+}
+
+const FREED_ROOM: usize = 4096;
+/// Where the title's lists wrote numbers in memory it has freed since. Only for the log.
+static FREED: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
+
+/// Whether the memory of a number was freed, and no list wrote there since.
+fn freed(gate: &Gate) -> bool {
+    !marker_written(gate) && FREED.lock().unwrap_or_else(|e| e.into_inner()).contains(&gate.at)
 }
 
 fn marker_written(gate: &Gate) -> bool {
@@ -401,7 +413,7 @@ impl Order {
             return Some(Holds::COPY);
         }
         match &front.hold {
-            Some(Hold::Memory(gate)) if !self.has_writer(gate) && !published_meets(gate) => Some(Holds::MEMORY),
+            Some(Hold::Memory(gate)) if !front.let_go && !self.has_writer(gate) && !published_meets(gate) => Some(Holds::MEMORY),
             _ => None,
         }
     }
@@ -995,6 +1007,24 @@ impl Order {
         })
     }
 
+    /// Whether a piece the title gave before `given` in another queue is still to write where `gate`
+    /// waits: the number there can then be an old one.
+    fn earlier_writes(&self, key: usize, given: u64, gate: &Gate) -> bool {
+        let end = |at: u64, wide: bool| at + if wide { 8 } else { 4 };
+        self.earlier_in_flight(key, given)
+            || self
+                .lines
+                .iter()
+                .filter(|&(&k, _)| k != key)
+                .flat_map(|(_, line)| line.ops.iter().take_while(|op| op.given < given))
+                .flat_map(|op| &op.dependencies.marks)
+                .any(|mark| mark.at < end(gate.at, gate.wide) && end(mark.at, mark.wide) > gate.at)
+    }
+
+    fn last_sent(&self, gate: &Gate) -> Option<u64> {
+        self.marks.get(&gate.at)?.iter().filter_map(|mark| Some((mark.seq, mark.shows(gate.at, gate)?))).max().map(|(_, value)| value)
+    }
+
     fn gate_writer_with(&self, gate: &Gate, recorded: bool, reached_value: impl Fn(VkSemaphore) -> u64) -> GateWriter {
         let previous = gate.at.wrapping_sub(4);
         let next = gate.at.wrapping_add(4);
@@ -1239,9 +1269,11 @@ fn drain(mut order: OrderGuard, sender: bool) {
                             label = order.label(gate, writer.point());
                             Some(writer.point())
                         }
-                        None if published_meets(gate) => None,
+                        None if front.let_go || published_meets(gate) => None,
                         None => {
-                            stand(&mut order, key);
+                            if stand(&mut order, key) {
+                                continue;
+                            }
                             held(&mut order, key, Holds::MEMORY);
                             break;
                         }
@@ -1549,11 +1581,14 @@ fn queue_name(lines: &[&Line], at: usize) -> String {
     format!("{lane}{}", char::from(b'a' + before.min(25) as u8))
 }
 
+fn in_memory(gate: &Gate) -> Option<u64> {
+    let mut bytes = [0; 8];
+    crumbs::peek(gate.at, &mut bytes[..if gate.wide { 8 } else { 4 }]).then(|| u64::from_le_bytes(bytes))
+}
+
 fn tell_gate(told: &mut String, gate: &Gate, lines: &[&Line], order: &Order) {
     let _ = write!(told, " in {:#x}", gate.at);
-    let mut bytes = [0; 8];
-    if crumbs::peek(gate.at, &mut bytes[..if gate.wide { 8 } else { 4 }]) {
-        let value = u64::from_le_bytes(bytes);
+    if let Some(value) = in_memory(gate) {
         let _ = write!(told, " at {}", value & gate.mask);
         if gate.met(value) {
             told.push_str(" that is there already");
@@ -1583,8 +1618,7 @@ fn tell_gate(told: &mut String, gate: &Gate, lines: &[&Line], order: &Order) {
         None if marker_written(gate) => told.push_str(" from a list not handed in"),
         None => told.push_str(" from nowhere"),
     }
-    let sent = order.marks.get(&gate.at).into_iter().flatten().filter_map(|mark| Some((mark.seq, mark.shows(gate.at, gate)?))).max();
-    if let Some((_, value)) = sent {
+    if let Some(value) = order.last_sent(gate) {
         let _ = write!(told, " last sent {}", value & gate.mask);
     }
 }
@@ -1698,30 +1732,70 @@ fn released_stand(front: &Pending) {
     }
 }
 
-fn stand(order: &mut Order, key: usize) {
+/// Lets the front of a queue go after [`STORE_LONG_AFTER`] when the number it waits for is in memory and nothing
+/// that is running or was given before it still writes there. Not sooner: until then a number with no writer
+/// known can be an old one. Later the title gives up and closes.
+fn let_go(order: &mut Order, key: usize, gate: &Gate, since: Instant) -> bool {
+    let Some(given) = order.lines.get(&key).and_then(|l| Some(l.ops.front()?.given)) else {
+        return false;
+    };
+    let running = order.gate_writer_with(gate, false, |sem| backend::initialized().map_or(0, |vk| vk.semaphore_value(sem))) == GateWriter::Sent;
+    if running || order.earlier_writes(key, given, gate) {
+        return false;
+    }
+    // Read last: a list that was still running above could have changed the number since.
+    let Some(value) = in_memory(gate).filter(|&value| gate.met(value)) else {
+        return false;
+    };
+    static SEEN: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.len() < 64 && !seen.contains(&gate.at) {
+        seen.push(gate.at);
+        tracing::warn!(
+            at = format_args!("{:#x}", gate.at),
+            func = gate.func,
+            reference = gate.reference,
+            number = value & gate.mask,
+            last_sent = order.last_sent(gate),
+            freed = freed(gate),
+            stood_ms = since.elapsed().as_millis() as u64,
+            "a wait on memory goes on: its number is there, and no writer is known"
+        );
+    }
+    if let Some(front) = order.lines.get_mut(&key).and_then(|l| l.ops.front_mut()) {
+        front.let_go = true;
+    }
+    true
+}
+
+/// Tells how long the front of a queue has waited on memory, and whether it goes now ([`let_go`]).
+fn stand(order: &mut Order, key: usize) -> bool {
     let Some(front) = order.lines.get(&key).and_then(|l| l.ops.front()) else {
-        return;
+        return false;
     };
     let Some(Hold::Memory(gate)) = &front.hold else {
-        return;
+        return false;
     };
     let gate = *gate;
-    let (stood, done) = (front.stood, front.counted_long || front.counted_hang);
+    let (stood, done, saw_unsent) = (front.stood, front.counted_long || front.counted_hang, front.saw_unsent);
     let now = Instant::now();
     let Some(since) = stood else {
         if let Some(front) = order.lines.get_mut(&key).and_then(|l| l.ops.front_mut()) {
             front.stood = Some(now);
         }
-        return;
+        return false;
     };
-    let unsent = !front.saw_unsent
+    if now.duration_since(since) >= STORE_LONG_AFTER && let_go(order, key, &gate, since) {
+        return true;
+    }
+    let unsent = !saw_unsent
         && order.gate_writer_with(&gate, marker_written(&gate), |sem| backend::initialized().map_or(0, |vk| vk.semaphore_value(sem)))
             == GateWriter::Unsent;
     if let Some(front) = order.lines.get_mut(&key).and_then(|l| l.ops.front_mut()) {
         front.saw_unsent |= unsent;
     }
     if done || now.duration_since(since) < STALL_AFTER {
-        return;
+        return false;
     }
     // A marker sent and not finished is a writer known: the part is not marked for the release
     // count, but a hang is a hang, so at 5 s it is counted with the cause "sent".
@@ -1729,7 +1803,7 @@ fn stand(order: &mut Order, key: usize) {
         if now.duration_since(since) >= STORE_LONG_AFTER {
             count_hang(order, key, &gate, "sent");
         }
-        return;
+        return false;
     }
     if published_could_meet(&gate) {
         if now.duration_since(since) >= STORE_LONG_AFTER {
@@ -1752,17 +1826,18 @@ fn stand(order: &mut Order, key: usize) {
                 );
             }
         }
-        return;
+        return false;
     }
     let Some(front) = order.lines.get_mut(&key).and_then(|l| l.ops.front_mut()) else {
-        return;
+        return false;
     };
     front.stalled = true;
     if now.duration_since(since) < STORE_LONG_AFTER {
-        return;
+        return false;
     }
     let cause = stand_cause(front).name();
     count_hang(order, key, &gate, cause);
+    false
 }
 
 fn count_hang(order: &mut Order, key: usize, gate: &Gate, cause: &str) {
@@ -1794,7 +1869,12 @@ fn released_inner(start: u64, len: u64) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .extract_if(start.saturating_sub(3)..end, |_| true)
-        .for_each(drop);
+        .for_each(|at| {
+            let mut freed = FREED.lock().unwrap_or_else(|e| e.into_inner());
+            if freed.len() < FREED_ROOM {
+                freed.insert(at);
+            }
+        });
     PUBLISHED
         .lock()
         .unwrap_or_else(|e| e.into_inner())

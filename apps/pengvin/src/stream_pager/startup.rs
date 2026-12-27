@@ -41,6 +41,8 @@ struct Runtime {
 static STREAM_LIMIT: AtomicU64 = AtomicU64::new(u64::MAX);
 static STREAM_NEEDED: AtomicU64 = AtomicU64::new(0);
 const NEED_STEP: u64 = 64 << 20;
+const SAVE_STEP_EVERY: std::time::Duration = std::time::Duration::from_millis(100);
+const SAVE_STEPS: u32 = 4;
 
 /// The process's exit code when NV05 refuses the boot windows.
 const REFUSED_EXIT: i32 = 3;
@@ -620,7 +622,16 @@ fn start_trimmer() {
 
 static BACKED: AtomicU64 = AtomicU64::new(0);
 
-pub(crate) fn stream() -> Option<crate::shared_memory::Stream> {
+/// The buffer a save waits for now, by its place and the frame it gives up at: when the streaming budget
+/// grows for it next, and how often it did.
+#[derive(Default)]
+pub(crate) struct SaveWait {
+    buffer: Option<(usize, u32)>,
+    next: Option<std::time::Instant>,
+    steps: u32,
+}
+
+pub(crate) fn stream(save: &mut SaveWait) -> Option<crate::shared_memory::Stream> {
     let runtime = RUNTIME.get()?;
     let title_budget = runtime.title_budget.load(Ordering::Relaxed);
     if title_budget == 0 {
@@ -631,11 +642,36 @@ pub(crate) fn stream() -> Option<crate::shared_memory::Stream> {
     {
         BACKED.store(owner.pager.host().backed().0 as u64, Ordering::Relaxed);
     }
+    make_room_for_a_save(runtime, save);
     Some(crate::shared_memory::Stream {
         backed: BACKED.load(Ordering::Relaxed),
         title_budget,
         needed: STREAM_NEEDED.swap(0, Ordering::Relaxed),
     })
+}
+
+/// The title gives each buffer of a save 100 frames to come and drops the save without it. In a
+/// full pool none comes: the title loads at most 1,984 resources at once, all of them then wait for
+/// memory, and the buffer's request is not among them until some have got theirs.
+fn make_room_for_a_save(runtime: &Runtime, save: &mut SaveWait) {
+    let p = runtime.pager;
+    let buffer = p.save_buffers.iter().enumerate().find_map(|(place, &(gives_up_at, buffer))| {
+        let gives_up_at = unsafe { (runtime.addr(gives_up_at) as *const u32).read_volatile() };
+        (gives_up_at != 0 && runtime.read(buffer) == 0).then_some((place, gives_up_at))
+    });
+    let now = std::time::Instant::now();
+    // One buffer can come and the next be asked for between two looks.
+    if buffer != save.buffer {
+        *save = SaveWait { buffer, next: Some(now + SAVE_STEP_EVERY), steps: 0 };
+    }
+    if buffer.is_none() || save.next.is_some_and(|next| now < next) || save.steps >= SAVE_STEPS {
+        return;
+    }
+    let full = STREAM_LIMIT.load(Ordering::Relaxed).saturating_sub(runtime.read(p.used) as u64) < NEED_STEP;
+    if full && grow_stream(runtime, "a save waits for memory") {
+        save.next = Some(now + SAVE_STEP_EVERY);
+        save.steps += 1;
+    }
 }
 
 extern "win64" fn nothing_to_drop() -> u8 {
@@ -647,12 +683,17 @@ extern "win64" fn nothing_to_drop() -> u8 {
     if paused() <= 1 && loading & 1 == 0 {
         return 0;
     }
+    u8::from(!grow_stream(runtime, "the title has nothing left to drop"))
+}
+
+/// Lets the title stream a step more than it is held to, for a while; false at its own budget.
+fn grow_stream(runtime: &Runtime, why: &str) -> bool {
     let title_budget = runtime.title_budget.load(Ordering::Relaxed);
     let held = STREAM_LIMIT.load(Ordering::Relaxed);
-    let used = runtime.read(p.used) as u64;
+    let used = runtime.read(runtime.pager.used) as u64;
     let needed = held.max(used).saturating_add(NEED_STEP).min(title_budget);
     if needed <= held {
-        return 1;
+        return false;
     }
     STREAM_NEEDED.store(needed, Ordering::Relaxed);
     hold_stream(needed);
@@ -661,9 +702,9 @@ extern "win64" fn nothing_to_drop() -> u8 {
         budget_mib = needed >> 20,
         used_mib = used >> 20,
         title_mib = title_budget >> 20,
-        "NV05 pager: the title has nothing left to drop, its streaming budget grows"
+        "NV05 pager: {why}, its streaming budget grows"
     );
-    0
+    true
 }
 
 pub(crate) fn hold_stream(budget: u64) {
@@ -1273,7 +1314,10 @@ fn prepare(
         (pager.unlock_fn, 1),
         (pager.block_totals[0], 8),
         (pager.block_totals[1], 8),
-    ] {
+    ]
+    .into_iter()
+    .chain(pager.save_buffers.iter().flat_map(|&(gives_up_at, buffer)| [(gives_up_at, 4), (buffer, 8)]))
+    {
         anyhow::ensure!(
             base.checked_add(rva)
                 .and_then(|at| at.checked_add(len))

@@ -12,6 +12,7 @@ use pengvin_gui::slint::{Image, ModelRc};
 use pengvin_gui::{BrowserDep, BrowserMod, BrowserSource, BrowserStatus, ModEntry};
 
 use super::icon;
+use super::super::preferences::CatalogOrder;
 use super::super::{App, post, s, view, worded};
 use super::{ago, byline, count, kept};
 use crate::mod_browser::{
@@ -80,16 +81,21 @@ pub(super) struct BrowserLoad {
 }
 
 impl BrowserState {
-    /// When `item` was last updated, in seconds since 1970: what its catalog says, or when its folder
-    /// changed, whichever is later. An added source's folders are not the built-in catalog's.
+    /// When `item` was last updated, in seconds since 1970: what its catalog says, when its folder changed
+    /// or when it was added, whichever is latest. An added source's folders are not the built-in catalog's.
     fn updated(&self, item: &CatalogMod) -> Option<u64> {
         let folder = self.dates.get(&item.path).filter(|_| item.origin_key.is_empty()).copied();
-        mod_browser::moment(&item.updated).max(folder)
+        mod_browser::moment(&item.updated).max(folder).max(mod_browser::moment(&item.added))
     }
 
     fn sources_file(&self) -> PathBuf {
         self.sources_file.clone().unwrap_or_else(sources::sources_file)
     }
+}
+
+/// How long ago `at` was, in seconds since 1970, as [`ago`] says it; empty without a date.
+fn since(at: Option<u64>) -> (&'static str, i32) {
+    at.and_then(|at| UNIX_EPOCH.checked_add(Duration::from_secs(at))).map(ago).unwrap_or_default()
 }
 
 fn to_browser_source(origin: &Origin) -> BrowserSource {
@@ -447,24 +453,37 @@ impl App {
         };
         let has_root = shelf.root.is_some();
 
+        let order = state.preferences.catalog_order();
         let mut found: Vec<_> = snapshot
             .catalog
             .mods
             .iter()
             .filter(|item| search.finds(item))
-            .map(|item| (shelf.browser.updated(item), item))
+            .map(|item| {
+                let (added, updated) = (mod_browser::moment(&item.added), shelf.browser.updated(item));
+                // A mod its catalog gives no date added goes by its update.
+                let by = match order {
+                    CatalogOrder::Added => added.or(updated),
+                    CatalogOrder::Updated => updated,
+                    CatalogOrder::Name => None,
+                };
+                (by, added, updated, item)
+            })
             .collect();
-        if state.preferences.newest_mods_first() {
-            // The undated go last, and mods updated together keep the catalog's order.
-            found.sort_by_key(|&(updated, _)| Reverse(updated));
-        }
+        // The undated go last, and mods of the same date go by name.
+        found.sort_by_cached_key(|&(by, .., item)| (Reverse(by), item.name.to_lowercase()));
         let shown: Vec<BrowserMod> = found
             .into_iter()
-            .map(|(updated, item)| {
-                let when = updated.and_then(|at| UNIX_EPOCH.checked_add(Duration::from_secs(at)));
-                let (updated, updated_count) = when.map(ago).unwrap_or_default();
+            .map(|(by, added, updated, item)| {
+                let ((date, date_count), added, updated) = (since(by), since(added), since(updated));
+                // Not updated since it was added: one date says it.
+                let (updated, updated_count) = if updated == added { Default::default() } else { updated };
                 BrowserMod {
                     favorite: favorites.contains(&item.id),
+                    date: s(date),
+                    date_count,
+                    added: s(added.0),
+                    added_count: added.1,
                     updated: s(updated),
                     updated_count,
                     ..to_browser_mod(snapshot, item, &shelf.browser.statuses, has_root, &shelf.all, shelf.browser.icons.get(&item.key()))

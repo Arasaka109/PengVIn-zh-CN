@@ -1,5 +1,7 @@
 use pengvin_core::hud::Level;
-pub use crate::route::flight::{benchmark_layer, benchmark_results_visible, set_landing_hint};
+pub use crate::route::flight::{
+    benchmark_layer, benchmark_results_visible, point_at_benchmark_results, set_landing_hint,
+};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 

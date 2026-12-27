@@ -96,6 +96,12 @@ pub enum Request {
 impl Request {
     fn negotiate(&mut self, selected: &[u8]) -> Result<u16> {
         let protocol = negotiated(selected)?;
+        if let Self::Progress { progress, .. } = self
+            && protocol < model::BRIDGE_BUILDS
+            && progress.stage == model::Stage::BuildingBridge
+        {
+            progress.stage = model::Stage::Building;
+        }
         match self {
             Self::Progress { progress, .. } if !run_details(protocol, selected) => {
                 progress.frames = None;
@@ -283,6 +289,8 @@ async fn received(stream: &mut RecvStream, delta: bool) -> Result<Response> {
 struct Submission {
     images: bool,
     packed: Vec<u8>,
+    /// For hosts before `BRIDGE_BUILDS`, which don't know that stage.
+    unbridged: Option<Vec<u8>>,
     summary: Option<Vec<u8>>,
     legacy: Option<(model::Stage, Vec<u8>)>,
 }
@@ -309,6 +317,14 @@ impl Submission {
             }
             Err(error) => return Err(error),
         };
+        let unbridged = if let Some(stop) = &mut execution.stopped
+            && stop.stage == model::Stage::BuildingBridge
+        {
+            stop.stage = model::Stage::Building;
+            Some(pack(&execution)?)
+        } else {
+            None
+        };
         let summary = if execution
             .stopped
             .as_mut()
@@ -331,6 +347,7 @@ impl Submission {
         Ok(Self {
             images,
             packed,
+            unbridged,
             summary,
             legacy,
         })
@@ -352,8 +369,18 @@ impl Submission {
         {
             return summary;
         }
+        if protocol < model::BRIDGE_BUILDS
+            && let Some(unbridged) = &self.unbridged
+        {
+            return unbridged;
+        }
         &self.packed
     }
+}
+
+/// Where this PC's key for `host` is kept.
+fn participant(host: EndpointId) -> std::path::PathBuf {
+    crate::storage::root().join("participants").join(host.to_string())
 }
 
 #[derive(Clone)]
@@ -371,11 +398,7 @@ impl Client {
     }
     pub async fn new(host: EndpointId) -> Result<Self> {
         pengvin_link::Access::experiments()?;
-        let key = crate::storage::key(
-            &crate::storage::root()
-                .join("participants")
-                .join(host.to_string()),
-        )?;
+        let key = crate::storage::key(&participant(host))?;
         Ok(Self {
             endpoint: Endpoint::builder(presets::N0)
                 .secret_key(key)
@@ -390,6 +413,11 @@ impl Client {
     pub fn id(&self) -> String {
         self.host.to_string()
     }
+    /// The ID the server knows this PC by, once it has taken part.
+    pub fn participant(&self) -> Option<String> {
+        let path = participant(self.host);
+        path.exists().then(|| crate::storage::key(&path).ok())?.map(|key| key.public().to_string())
+    }
     pub async fn ask(&self, req: Request) -> Result<Response> {
         Ok(self.ask_versioned(req).await?.1)
     }
@@ -398,15 +426,19 @@ impl Client {
     }
     pub async fn reserve(
         &self,
-        id: i64,
+        offer: &Offer,
         capabilities: Capabilities,
         cancel: &mut tokio::sync::watch::Receiver<bool>,
     ) -> Result<Box<Lease>> {
-        let request = Request::Reserve { id, capabilities };
+        let request = Request::Reserve { id: offer.id, capabilities };
         let (_, response) = self
             .exchange(request, None, cancel.wait_for(|v| *v))
             .await?;
         let Response::Reserved(lease) = response else {
+            ensure!(
+                !offer.experiment.reserved(self.participant().as_deref())?,
+                "This experiment isn’t open to this PC."
+            );
             anyhow::bail!("experiment is no longer available");
         };
         if *cancel.borrow() {

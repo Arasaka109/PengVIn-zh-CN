@@ -51,7 +51,7 @@ use pengvin_core::mesa::Driver as MesaDriver;
 use pengvin_core::switch::{Host, Switch};
 use pengvin_game::resolution::Upscaler;
 
-fn shares_ram(gpu: &Gpu) -> bool {
+pub(crate) fn shares_ram(gpu: &Gpu) -> bool {
     gpu.sysfs
         .file_name()
         .and_then(|slot| slot.to_str())
@@ -59,7 +59,7 @@ fn shares_ram(gpu: &Gpu) -> bool {
         .unwrap_or_else(|| pengvin_core::gpu::shares_ram(&gpu.sysfs))
 }
 
-fn gpu_rank(gpu: &Gpu) -> (bool, u64, bool) {
+pub(crate) fn gpu_rank(gpu: &Gpu) -> (bool, u64, bool) {
     (!shares_ram(gpu), gpu.memory, gpu.boot)
 }
 
@@ -106,6 +106,10 @@ fn skipped<'a>(picked: &[&Gpu], supported: impl Iterator<Item = &'a Gpu>) -> Opt
 
 pub(crate) fn discrete_rdna2(gpu: &Gpu) -> bool {
     gpu.vendor == AMD && gpu.device_id().is_some_and(MenuFacts::discrete_rdna2)
+}
+
+pub(crate) fn rdna3(gpu: &Gpu) -> bool {
+    gpu.device_id().is_some_and(|id| MenuFacts::rdna3(gpu.vendor, id))
 }
 
 pub(crate) fn rdna4(gpu: &Gpu) -> bool {
@@ -397,6 +401,12 @@ impl Driver {
             Family::Nvidia => NVIDIA,
         };
         pick_gpu(settings, gpus, vendor)
+    }
+
+    /// The card the title runs on, if DLSSNR-AMD can run there too.
+    pub(crate) fn neural_gpu<'a>(&self, settings: &Settings, gpus: &'a [Gpu]) -> Option<&'a Gpu> {
+        self.selected_gpu(settings, gpus)
+            .filter(|gpu| gpu.device_id().is_some_and(|id| MenuFacts::runs_neural(gpu.vendor, id)))
     }
 
     pub(crate) fn radv(settings: &Settings) -> Self {

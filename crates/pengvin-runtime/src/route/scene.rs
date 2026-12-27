@@ -439,8 +439,9 @@ impl Scene {
             super::keep_police_away(self.ticks, world);
         }
         let end = self.step(frame, world, nudge_until);
-        if end.is_some() {
+        if end.is_some() || matches!(self.doing, Doing::Done) {
             self.hold.release(world);
+            world.everyone_ignores(world.player(), false);
             self.doing = Doing::Done;
         }
         end

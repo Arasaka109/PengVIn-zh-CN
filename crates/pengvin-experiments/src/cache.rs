@@ -28,6 +28,29 @@ fn sets() -> impl Iterator<Item = PathBuf> {
         })
 }
 
+/// The builds kept in `folder`, the last one used first.
+pub(crate) fn by_use(folder: &Path) -> Vec<PathBuf> {
+    let mut entries = fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_name().to_str().is_some_and(|name| model::hex(name, 64)))
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .collect::<Vec<_>>();
+    entries.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
+    entries.into_iter().map(|(_, path)| path).collect()
+}
+
+/// Removes all but the builds used last and those named in `protected`.
+pub(crate) fn keep_latest(folder: &Path, protected: &[String]) {
+    let others = by_use(folder)
+        .into_iter()
+        .filter(|path| !protected.iter().any(|name| path.ends_with(name)));
+    for path in others.skip(12usize.saturating_sub(protected.len())) {
+        let _ = fs::remove_dir_all(path);
+    }
+}
+
 fn directory(path: &Path) -> bool {
     path.symlink_metadata().is_ok_and(|m| m.is_dir())
 }
@@ -58,7 +81,7 @@ fn disposable() -> Result<Vec<PathBuf>> {
         let name = item.file_name();
         let Some(name) = name.to_str() else { continue; };
         let path = item.path();
-        if matches!(name, "builds" | "shader-sets" | "radv" | "nvk")
+        if matches!(name, "builds" | "shader-sets" | "radv" | "nvk" | "bridges")
             || (name.strip_prefix(".tmp").is_some_and(|s| s.len() == 6 && s.bytes().all(|b| b.is_ascii_alphanumeric()))
                 && path.join("base.tar").is_file() && path.join("source.diff").is_file())
         {

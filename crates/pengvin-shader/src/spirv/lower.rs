@@ -434,8 +434,8 @@ pub(crate) struct LoweringCtx<'a> {
     region_unmapped: Option<u8>,
     pub(super) literal_samplers: HashMap<usize, super::execflow::Sampler>,
     pub(crate) indexed_literal_samplers: Vec<([u32; 4], bool, u32)>,
-    pub(super) indexed_img_load_fns: HashMap<(u8, bool, bool, Option<bool>, bool), u32>,
-    pub(crate) indexed_img_store_fns: HashMap<(u32, bool, bool, bool), u32>,
+    pub(super) indexed_img_load_fns: HashMap<(u8, bool, bool, Option<bool>, bool, bool, bool), u32>,
+    pub(crate) indexed_img_store_fns: HashMap<(u32, bool, bool, bool, bool, bool), u32>,
     pub(super) indexed_img_resinfo_fns: HashMap<(u8, bool, Option<bool>, bool), u32>,
     pub(crate) fused_tiny_fn: Option<u32>,
     pub(crate) fma_odd_fn: Option<u32>,
@@ -7888,6 +7888,13 @@ impl<'a> LoweringCtx<'a> {
                 };
                 raw[2 * half] = pair[0];
                 raw[2 * half + 1] = pair[1];
+            }
+        } else if nibble == 3 {
+            if let Some(op) = src[0] {
+                raw[0] = self.read_op_u32(&op);
+            }
+            if let Some(op) = src[1] {
+                raw[3] = self.read_op_u32(&op);
             }
         } else {
             for (c, s) in src.iter().enumerate() {

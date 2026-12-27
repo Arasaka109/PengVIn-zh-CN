@@ -459,7 +459,11 @@ impl App {
         let gpu = state
             .gpus
             .get(state.gpu)
-            .ok_or(en("Wait for graphics card detection to finish."))?
+            .ok_or(if state.gpus_read {
+                en("PengVIn found no graphics card it can use.")
+            } else {
+                en("Wait for graphics card detection to finish.")
+            })?
             .clone();
         let selected = source
             .settings

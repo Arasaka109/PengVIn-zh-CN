@@ -263,6 +263,7 @@ pub(crate) fn virtual_alloc(
     if !at.is_null() && spanned {
         pengvin_gpu::um::span(at as usize, size);
         }
+    let backed = backed && !(boot_heap && window.is_none() && !at.is_null() && crate::start_heaps::takes(at as usize, asked_size));
     if !at.is_null() && backed && !back(at as usize, asked_size.next_multiple_of(4096), combined) {
         tracing::warn!(size, "the card can neither read a heap from RAM nor hold it in the window: it goes below");
         if title_virtual_free(at, 0, MEM_RELEASE) == 0 {
@@ -1506,6 +1507,7 @@ fn tell_working_set(when: &str) {
 pub(crate) fn tell(when: &str) {
     tell_working_set(when);
     tell_small_blocks(when);
+    crate::start_heaps::tell(when);
 }
 
 /// Hands title memory (standard, in 2 MiB pages) to the system; a retail console has no tools memory for the other transfers.

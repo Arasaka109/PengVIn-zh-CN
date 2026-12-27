@@ -12,6 +12,7 @@ use super::process::{Memory, Region, within};
 use crate::run::plan::GAME_EXE;
 
 const TIMESTAMP: u32 = 1_794_606_036;
+const RAX: usize = 0;
 const RSI: usize = 6;
 const NAMES: [&str; 16] = [
     "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13",
@@ -72,8 +73,11 @@ const ASYNC_JOB_POOLS: [(u64, &str); 2] = [
     (0x98f_14e8, "async job fences"),
 ];
 
-const SCRIPT_TASK_POOL_REFUSED: [u64; 2] = [0x44f_2bbc, 0x44f_2c64];
-const SCRIPT_TASK_POOL: u64 = 0xab5_6668;
+/// Where the title stops for a pool that has no place left or no memory, the pool, and what it holds.
+const REFUSED_POOLS: [(&[u64], u64, &str); 2] = [
+    (&[0x44f_2bbc, 0x44f_2c64], 0xab5_6668, "script tasks"),
+    (&[0xb4_6f7c], 0x78a_94e8, "clothing entries"),
+];
 
 const INTERPRET: u64 = 0x3de_2550;
 const INTERPRET_THREAD: u64 = 0x58;
@@ -134,7 +138,7 @@ impl<'a> Title<'a> {
         if notes.is_empty() {
             notes.extend(self.held(reached));
         }
-        notes.extend(self.script_tasks());
+        notes.extend(self.refused_pool());
         notes.extend(self.built());
         notes.extend(self.at_pool());
         notes.extend(self.script(mod_archives));
@@ -393,18 +397,22 @@ impl<'a> Title<'a> {
         Some(text)
     }
 
-    /// The title stops at one of `SCRIPT_TASK_POOL_REFUSED` when the pool of script tasks has no place left, and
-    /// when it has no memory.
-    fn script_tasks(&self) -> Option<String> {
-        let at = self.offset(self.frames.first()?.rip)?;
-        SCRIPT_TASK_POOL_REFUSED.contains(&at).then_some(())?;
-        let pool = self.memory.u64(self.base + SCRIPT_TASK_POOL, 0)?;
-        let used = self.memory.u32(pool, POOL_USED)?;
-        let size = self.memory.u32(pool, POOL_COUNT)?;
-        let mut text = format!("In use: {used} of {size} script tasks");
-        if self.memory.u64(pool, 0)? == 0 {
+    /// `eax` says why: `0x1fffe` if no entry was free, `0x1ffff` if the pool has no memory. It is there when the pool can't
+    /// be read too.
+    fn refused_pool(&self) -> Option<String> {
+        let frame = self.frames.first()?;
+        let at = self.offset(frame.rip)?;
+        let (_, pool, name) = REFUSED_POOLS.iter().find(|(stops, ..)| stops.contains(&at))?;
+        let pool = self.memory.u64(self.base + pool, 0);
+        let count = |at| self.memory.u32(pool?, at);
+        let mut text = match count(POOL_USED).zip(count(POOL_COUNT)) {
+            Some((used, size)) => format!("In use: {used} of {size} {name}"),
+            None => format!("No count of the {name}"),
+        };
+        if pool.and_then(|pool| self.memory.u64(pool, 0)) == Some(0) {
             text.push_str(", and the pool has no memory");
         }
+        let _ = write!(text, " (eax {:#x})", frame.gpr[RAX] as u32);
         Some(text)
     }
 

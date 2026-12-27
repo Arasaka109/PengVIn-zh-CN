@@ -48,14 +48,19 @@ static CAPS: OnceLock<GpuCaps> = OnceLock::new();
 pub(super) fn neural_gpu() -> bool {
     use pengvin_gpu::vk::{VkContext, host::driver_runs_neural_reconstruction};
     VkContext::global().is_ok_and(|ctx| {
-        driver_runs_neural_reconstruction(ctx.driver_id) && ctx.host().menu.rdna == Rdna::Rdna4
+        let card = &ctx.host().card;
+        driver_runs_neural_reconstruction(ctx.driver_id) && MenuFacts::runs_neural(card.vendor, card.device)
     })
 }
 
 pub(super) fn neural_issue() -> Option<super::shared::NeuralIssue> {
     use pengvin_gpu::vk::{VkContext, dlssnr};
-    let installed = dlssnr::configured();
-    let supported = neural_gpu() && (!installed || VkContext::global().is_ok_and(|ctx| ctx.extensions.dlssnr));
+    let ctx = VkContext::global().ok();
+    let installed = ctx.is_some_and(|ctx| {
+        let card = &ctx.host().card;
+        dlssnr::configured_for(MenuFacts::rdna3(card.vendor, card.device))
+    });
+    let supported = neural_gpu() && (!installed || ctx.is_some_and(|ctx| ctx.extensions.dlssnr));
     super::shared::neural_issue(supported, installed)
 }
 

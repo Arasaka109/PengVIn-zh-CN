@@ -60,6 +60,11 @@ const DRESS: usize = 0x019e_4e60;
 const DRESS_RETRY_TICKS: usize = 300;
 /// Where a model record keeps the hash its outfits are filed under.
 const RECORD_WARDROBE: usize = 0x21c;
+/// Where a model record keeps its state, and the bit the title asks of a model before it builds a ped from it
+/// (`+0x5f30e0`, called at `+0xdc3f71`): seen set on a lead's own loaded model and clear on one never asked for. The
+/// build hook is on the routine called next, so a model number the hook puts in is not checked by the title.
+const RECORD_STATE: usize = 0x84;
+const STATE_LOADED: u8 = 8;
 /// A character has at most this many looks, as far as is looked.
 const MOST_LOOKS: usize = 128;
 
@@ -184,6 +189,9 @@ pub struct Lead {
     stand_in_asked: AtomicBool,
     /// Cleared when a session starts: "body: theirs" then asks for the look's files again.
     body_asked: AtomicBool,
+    /// "Body: theirs": set when a ped of this lead kept the lead's own model because the character's was not loaded
+    /// (`body_in`); cleared when a session starts.
+    body_kept: AtomicBool,
     filed: AtomicUsize,
     looks: AtomicUsize,
     status: AtomicUsize,
@@ -227,6 +235,7 @@ impl Lead {
             other_record: AtomicUsize::new(0),
             stand_in_asked: AtomicBool::new(false),
             body_asked: AtomicBool::new(false),
+            body_kept: AtomicBool::new(false),
             filed: AtomicUsize::new(0),
             looks: AtomicUsize::new(0),
             status: AtomicUsize::new(NOT_YET),
@@ -1043,6 +1052,51 @@ impl Lead {
             settings::character(self.index).name,
             self.other_number.load(Relaxed)
         ));
+    }
+
+    /// "Body: theirs": asks the title for the character's own model and holds it until the next
+    /// load. Only when a session starts, never inside the build or the dress hook: the title
+    /// builds the lead's ped about a second later, and it does not check that a model the build
+    /// hook puts in is loaded.
+    fn body_model(&self) {
+        let who = settings::character(self.index).name;
+        let number = self.other_number.load(Relaxed);
+        match crate::pack_hold::hold_body(self.index, self.other.load(Relaxed)) {
+            Ok(word) => say(format_args!(
+                "{} wears: body: theirs: {who}'s own model {number} was asked for and is held until the next load (request {word:#06x})",
+                self.name
+            )),
+            Err(why) => say(format_args!(
+                "{} wears: body: theirs: {who}'s own model {number} could not be asked for: {why}",
+                self.name
+            )),
+        }
+    }
+
+    /// "Body: theirs": whether a ped of this lead can be built from the character's model now:
+    /// only while that model is loaded. If it is not, the ped keeps the lead's own model and
+    /// wears the look on it, and so do this lead's later peds of the session, so that they
+    /// match the first. Never waits: this runs inside the title's build of the ped.
+    fn body_in(&self) -> bool {
+        if self.body_kept.load(Relaxed) {
+            return false;
+        }
+        let number = self.other_number.load(Relaxed);
+        let state = record_of(number as u32).and_then(|record| mem::u8(record + RECORD_STATE));
+        if state.is_some_and(|state| state & STATE_LOADED != 0) {
+            return true;
+        }
+        self.body_kept.store(true, Relaxed);
+        let what = state.map_or("no record".to_string(), |state| {
+            format!("state {state:#04x}")
+        });
+        say(format_args!(
+            "{} wears: body: theirs: {}'s own model {number} is not loaded ({what}): {} keeps their own model in the look picked until the next load",
+            self.name,
+            settings::character(self.index).name,
+            self.name
+        ));
+        false
     }
     /// "Swap places" (alpha 1.3): whether peds of the character this lead plays as are to be
     /// shown as the lead. No side effects: the character is taken elsewhere. Seen working on
@@ -2134,7 +2188,9 @@ unsafe extern "win64" fn build_entered(regs: *mut Regs) {
         return;
     };
     let wearing = lead.wearing();
-    let theirs = wearing && lead.body_theirs();
+    // The character's model is put in only while it is loaded: the title would build the ped from
+    // a model that is not there and crash on it. Nothing is asked for or waited for here.
+    let theirs = wearing && lead.body_theirs() && lead.body_in();
     if !theirs {
         // Built as themselves, or in a look on their own model: nothing of theirs stays lent.
         body_give_back(Some(lead.index), false);
@@ -2173,6 +2229,8 @@ unsafe extern "win64" fn create_entered(_regs: *mut Regs) {
     KEPT_OUT_SAID.store(0, Relaxed);
     // Release composer states made for the cutscene eye before clearing.
     on_save_load();
+    // A body model of the session before goes back when its load begins, not here.
+    crate::pack_hold::forget_bodies();
     for lead in &LEADS {
         // Asked for at once, and again when the lead's ped is built (`files_this_session`):
         // the title puts the save's outfit together from what is loaded by then.
@@ -2193,8 +2251,10 @@ unsafe extern "win64" fn create_entered(_regs: *mut Regs) {
         // "Swap places": the lead's own look for the character's model, asked for at once too.
         lead.stand_in_asked.store(false, Relaxed);
         lead.body_asked.store(false, Relaxed);
+        lead.body_kept.store(false, Relaxed);
         if lead.body_theirs() {
             lead.body_files();
+            lead.body_model();
         }
         if lead.played() {
             lead.stand_in_files();

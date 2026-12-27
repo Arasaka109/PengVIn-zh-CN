@@ -66,8 +66,16 @@ msgid "System default"
 msgstr "系统默认"
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "Console Mode"
-msgstr "主机模式"
+msgid "Console Hardware"
+msgstr "主机硬件"
+
+#: apps/pengvin/src/gui/mod.rs
+msgid "Custom {preset}: some graphics settings differ from the preset."
+msgstr "自定义 {preset}：部分图形设置与预设不同。"
+
+#: apps/pengvin/src/gui/mod.rs
+msgid "{preset} preset, from the Graphics page."
+msgstr "{preset} 预设，来自画质页面。"
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Profile {name}"
@@ -918,8 +926,8 @@ msgid "Intel's upscaler, for most recent cards."
 msgstr "Intel 的超分辨率技术，适用于大多数较新的显卡。"
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "Refines detail on Radeon RX 9000 cards."
-msgstr "在 Radeon RX 9000 系列显卡上增强细节。"
+msgid "Refines detail on Radeon RX 7000 and RX 9000 cards."
+msgstr "在 Radeon RX 7000 和 RX 9000 系列显卡上增强细节。"
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Intel's frame generation."
@@ -2278,12 +2286,16 @@ msgid "Search mods, authors or category"
 msgstr "搜索模组、作者或分类"
 
 #: crates/pengvin-gui/ui/mods.slint
-msgid "Catalog order"
-msgstr "目录顺序"
+msgid "Recently added"
+msgstr "最近添加"
 
 #: crates/pengvin-gui/ui/mods.slint
-msgid "Newest first"
-msgstr "最新优先"
+msgid "Recently updated"
+msgstr "最近更新"
+
+#: crates/pengvin-gui/ui/mods.slint
+msgid "Alphabetical"
+msgstr "按字母顺序"
 
 #: crates/pengvin-gui/ui/mods.slint
 msgid "Loading catalog…"
@@ -2312,6 +2324,10 @@ msgstr "+1 个来源"
 #: crates/pengvin-gui/ui/mods.slint
 msgid "+{count} sources"
 msgstr "+{count} 个来源"
+
+#: crates/pengvin-gui/ui/mods.slint
+msgid "Added {when}"
+msgstr "添加于 {when}"
 
 #: crates/pengvin-gui/ui/mods.slint
 msgid "Updated {when}"
@@ -7986,8 +8002,8 @@ msgid "Update failed"
 msgstr "更新失败"
 
 #: apps/pengvin/src/gui/view.rs
-msgid "Requires an AMD Radeon RX 9000 card on RADV."
-msgstr "需要 AMD Radeon RX 9000 系列显卡与 RADV 驱动。"
+msgid "Requires an AMD Radeon RX 7000 or RX 9000 card on RADV."
+msgstr "需要 AMD Radeon RX 7000 或 RX 9000 系列显卡与 RADV 驱动。"
 
 #: apps/pengvin/src/gui/view.rs
 msgid "Install DLSSNR-AMD in Graphics Components."
@@ -8490,8 +8506,8 @@ msgid "Logs"
 msgstr "日志"
 
 #: apps/pengvin/src/gui/view.rs
-msgid "Adjust it in Graphics settings."
-msgstr "请在图形设置中调整。"
+msgid "Adjust it in Quality of Life settings."
+msgstr "请在体验优化设置中调整。"
 
 #: apps/pengvin/src/gui/view.rs
 msgid "Update required"
@@ -9016,6 +9032,10 @@ msgstr "特效"
 #: apps/pengvin/src/settings/layout.rs
 msgid "Advanced"
 msgstr "高级"
+
+#: apps/pengvin/src/settings/layout.rs
+msgid "Quality of Life"
+msgstr "体验优化"
 
 #: apps/pengvin/src/settings/layout.rs
 msgid "Input"
@@ -9812,6 +9832,14 @@ msgstr "小地图缩放"
 #: apps/pengvin/src/settings.rs
 msgid "Lower values show more of the map. The default is 5."
 msgstr "数值越小显示地图范围越大，默认为 5。"
+
+#: apps/pengvin/src/settings.rs
+msgid "Navigation During Calls"
+msgstr "通话时显示导航"
+
+#: apps/pengvin/src/settings.rs
+msgid "Keep the compass and GPS turn directions visible during phone calls."
+msgstr "通话时保持罗盘和 GPS 转向提示可见。"
 
 #: apps/pengvin/src/settings.rs
 msgid "Unset, the title's own."

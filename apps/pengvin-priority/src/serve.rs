@@ -9,6 +9,7 @@ use crate::caller::{self, Caller};
 use crate::memory::Memory;
 use crate::power::Docked;
 use crate::scheduler::Scheduler;
+use crate::scx;
 use crate::setup;
 
 const HELLO: &[u8] = b"title 1";
@@ -139,17 +140,30 @@ fn asked(client: &OwnedFd) -> Result<Asked, String> {
 fn play(client: &OwnedFd, title: &Caller) {
     let mut memory = Memory::keep(title.pid);
     let mut follow = move || memory.iter_mut().for_each(Memory::follow);
-    let scheduler = Scheduler::start(title.pid);
+    let pause = scx::pause();
+    let scheduler = match pause {
+        scx::Pause::DetachTimedOut => Err("the active scheduler did not stop in time".into()),
+        scx::Pause::Aborted => Err("could not pause the active scheduler".into()),
+        scx::Pause::None | scx::Pause::Paused => Scheduler::start(title.pid),
+    };
+    if scheduler.is_err() && scx::has_marker() {
+        if let Err(error) = scx::restore() {
+            eprintln!("{error}");
+        }
+    }
+    let started_ok = scheduler.is_ok();
+    let mut restorer = scx::Restorer::spawn();
     let mut docked = Docked::here();
     if let Err(error) = caller::give_up_root() {
         return say(client, &format!("off it could not give up its privileges: {error}"), None);
     }
-    let why = match &scheduler {
+    let why = match scheduler {
         Ok(scheduler) => {
             say(client, "on", Some(&scheduler.hints));
             let mut ended = None;
             hold(client, title, &mut docked, || {
                 follow();
+                restorer.reap();
                 ended = scheduler.ended();
                 ended.is_some()
             });
@@ -159,12 +173,18 @@ fn play(client: &OwnedFd, title: &Caller) {
                 Some(ending) => format!("the scheduler stopped: {}", ending.why),
             }
         }
-        Err(why) => why.clone(),
+        Err(why) => why,
     };
+    if started_ok {
+        restorer.trigger_now();
+    } else {
+        restorer.watch();
+    }
     eprintln!("{why}");
     say(client, &format!("off {}", why.lines().next().unwrap_or_default()), None);
     hold(client, title, &mut docked, || {
         follow();
+        restorer.reap();
         false
     });
 }

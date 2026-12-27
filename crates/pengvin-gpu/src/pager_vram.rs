@@ -63,7 +63,7 @@ pub const SPARE_BLOCKS: usize = GROWTH as usize / BLOCK;
 const FEW_BLOCKS: usize = 8;
 static REFILLER: OnceLock<std::thread::Thread> = OnceLock::new();
 /// The smallest staging buffer made for an upload.
-const STAGING_MIN: u64 = 4 << 20;
+const STAGING_MIN: u64 = 64 << 10;
 
 #[derive(Default)]
 pub struct StockBudget {
@@ -414,6 +414,9 @@ pub struct Counts {
     pub uploads: u64,
     pub uploaded_bytes: u64,
     pub upload_failed: u64,
+    /// Staging buffers there are now, waiting for an upload or out with one, and their bytes.
+    pub staging_buffers: u64,
+    pub staging_bytes: u64,
     /// Placed chunks' pieces (totals) and their bytes: waiting for the card's copy, and copied on
     /// the CPU at once (the card cannot read them at A, or a card memory wait was out).
     pub placed_card: u64,
@@ -422,6 +425,13 @@ pub struct Counts {
     pub placed_cpu_bytes: u64,
     pub bind_ns: u64,
     pub slowest_bind_ns: u64,
+}
+
+impl Counts {
+    fn staging_replaced(&mut self, was: Option<u64>, made: Option<u64>) {
+        self.staging_buffers = self.staging_buffers + u64::from(made.is_some()) - u64::from(was.is_some());
+        self.staging_bytes = self.staging_bytes + made.unwrap_or(0) - was.unwrap_or(0);
+    }
 }
 
 #[derive(Default)]
@@ -1465,8 +1475,9 @@ pub(crate) fn record(vk: &crate::d3d12x::backend::VkBackend, cmd: crate::vk::ffi
         STAGED.store(false, Ordering::Release);
         let total: u64 = writes.iter().filter(|w| !w.is_title()).map(|w| w.len() as u64).sum();
         let spare = (total != 0)
-            .then(|| s.staging.iter().position(|b| b.size >= total).map(|i| s.staging.swap_remove(i)))
-            .flatten();
+            .then(|| s.staging.iter().position(|b| b.size >= total).or(s.staging.len().checked_sub(1)))
+            .flatten()
+            .map(|i| s.staging.swap_remove(i));
         let id = s.next_upload;
         s.next_upload += 1;
         s.outstanding.insert(id);
@@ -1479,19 +1490,25 @@ pub(crate) fn record(vk: &crate::d3d12x::backend::VkBackend, cmd: crate::vk::ffi
     }
     let (steps, total, all) = plan(&writes);
     let staging = match spare {
-        Some(b) => Some(b),
-        None if total == 0 => None,
-        None => {
+        Some(b) if b.size >= total => Some(b),
+        _ if total == 0 => None,
+        // A spare one that is too small makes room for the one made here.
+        small => {
+            let was = small.as_ref().map(|b| b.size);
+            drop(small);
             use crate::vk::ffi::{VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT};
             let size = total.max(STAGING_MIN).next_power_of_two();
-            match vk.ctx.create_shared_buffer(
+            let made = vk.ctx.create_shared_buffer(
                 size,
                 VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
                 false,
-            ) {
-                Ok(b) if !b.mapped.is_null() => Some(b),
-                _ => {
+            );
+            let made = made.ok().filter(|b| !b.mapped.is_null());
+            store(|s| s.counts.staging_replaced(was, made.as_ref().map(|b| b.size)));
+            match made {
+                Some(b) => Some(b),
+                None => {
                     store(|s| {
                         s.requeue(id, writes);
                         STAGED.store(!s.pending.is_empty(), Ordering::Release);

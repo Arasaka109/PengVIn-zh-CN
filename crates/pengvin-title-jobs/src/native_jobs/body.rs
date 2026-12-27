@@ -2,6 +2,7 @@ mod boxes;
 mod conditions;
 mod fades;
 mod groups;
+mod late_helper;
 mod lots;
 mod marks;
 mod models;
@@ -25,5 +26,6 @@ pub(super) fn install(fast_simulation: bool) -> Result<(), ReplaceError> {
     models::install();
     lots::install();
     conditions::install();
+    late_helper::install();
     groups::install()
 }

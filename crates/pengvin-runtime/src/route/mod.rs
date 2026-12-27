@@ -379,11 +379,13 @@ pub(crate) fn seat(n: &Natives<'_>, [a, b]: Ped, [c, d]: Ped) {
     call(n, Native::SetPedIntoVehicle, &[a, b, c, d, u64::from(u32::MAX)], 0);
 }
 
-/// The title's scripts raise the most again, and an arrest moves the player away from the stop.
+/// The title's scripts raise the most again, and an arrest moves the player away from the stop. The golf club's
+/// guard arrests without a wanted level, so nobody notices the player until the route switches it off at its end.
 fn keep_police_away(ticks: u64, world: &dyn World) {
     if ticks.is_multiple_of(30) {
         world.max_wanted_level(0);
         world.clear_wanted_level(world.player());
+        world.everyone_ignores(world.player(), true);
     }
 }
 
@@ -408,6 +410,7 @@ pub(crate) trait World {
     fn request_collision(&self, _at: [f32; 3]) {}
     fn max_wanted_level(&self, _level: i32) {}
     fn clear_wanted_level(&self, _ped: Ped) {}
+    fn everyone_ignores(&self, _ped: Ped, _on: bool) {}
     fn invincible(&self, _ped: Ped, _on: bool) {}
     fn start_teleport(&self, _at: [f32; 3], _radians: f32) {}
     fn teleport_active(&self) -> bool {
@@ -492,6 +495,9 @@ impl World for Natives<'_> {
     }
     fn clear_wanted_level(&self, ped: Ped) {
         call(self, Native::ClearWantedLevel, &ped, 0);
+    }
+    fn everyone_ignores(&self, [a, b]: Ped, on: bool) {
+        call(self, Native::SetEveryoneIgnorePlayer, &[a, b, u64::from(on)], 0);
     }
     fn invincible(&self, [a, b]: Ped, on: bool) {
         call(self, Native::SetEntityInvincible, &[a, b, u64::from(on)], 0);

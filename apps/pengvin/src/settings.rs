@@ -474,6 +474,9 @@ pengvin_core::section! {
         #[title = "Sharp Sun Shadows"]
         #[help = "Shows fine detail such as single leaves in sun shadows, at a lower frame rate."]
         pub sharp_sun_shadows: bool = false,
+        #[title = "Cleaner Uncovered Ground"]
+        #[help = "Less noise on shaded ground that a car or a person has just moved off."]
+        pub cleaner_uncovered_ground: bool = false,
         #[title = "Small Objects"]
         #[help = "Fewer and Fewest leave out more small objects."]
         pub small_objects: SmallObjects = SmallObjects::Default,
@@ -483,6 +486,9 @@ pengvin_core::section! {
         #[title = "Clean Detail Changes"]
         #[help = "Shows no dots on buildings and objects while they change detail."]
         pub clean_detail_changes: bool = false,
+        #[title = "Smoother Hair"]
+        #[help = "Blends the dots in hair with FSR 4."]
+        pub smoother_hair: bool = false,
         #[title = "HDR Output"]
         #[help = "Needs an HDR display."]
         pub hdr: bool = false,
@@ -522,6 +528,9 @@ pengvin_core::section! {
         #[title = "Minimap Zoom"]
         #[help = "Lower values show more of the map. The default is 5."]
         pub minimap_zoom: MinimapZoom = MinimapZoom::default(),
+        #[title = "Navigation During Calls"]
+        #[help = "Keep the compass and GPS turn directions visible during phone calls."]
+        pub phone_navigation: bool = false,
         #[title = "Anti-Aliasing"]
         #[help = "Reduces shimmering along edges."]
         pub anti_aliasing: Option<AntiAliasing> = None,
@@ -786,6 +795,18 @@ impl Display {
 
     pub fn can_regenerate(&self) -> bool {
         self.ray_tracing_mode() != RayTracing::Minimal && (self.upscaler != Upscaler::Dlss || self.ray_reconstruction.active().is_none())
+    }
+
+    /// Whether DLSS Ray Reconstruction takes the traced light.
+    pub fn reconstructs(&self) -> bool {
+        self.upscaler == Upscaler::Dlss && self.ray_reconstruction.active().is_some()
+    }
+
+    /// Whether reflections pass through something that can make windows and car paint look real.
+    pub fn glazes_reflections(&self) -> bool {
+        self.traces_reflections()
+            && self.ray_tracing_mode() != RayTracing::Minimal
+            && (self.ray_regeneration && self.can_regenerate() || self.reconstructs())
     }
 
     pub fn traces_reflections(&self) -> bool {
@@ -2834,7 +2855,7 @@ impl Settings {
     }
 
     pub fn reconstructs_rays(&self) -> bool {
-        self.display.upscaler == Upscaler::Dlss && self.display.ray_reconstruction.active().is_some()
+        self.display.reconstructs()
     }
 
     pub fn sharpens_sun_shadows(&self) -> bool {
@@ -3131,6 +3152,7 @@ pub fn install_title(settings: &Settings, decided: &Decided, measurement: bool) 
     crate::mips::set_texture_detail(s.display.texture_detail.drop());
     pengvin_runtime::hud::start(s.display.perf_hud, crate::pengvin_menu::config::perf_hud_pressed);
     pengvin_runtime::hud::set_mark_key(s.input.mark_key);
+    pengvin_game::phone_navigation::set_enabled(s.display.phone_navigation);
     pengvin_runtime::phone::set_walks_in_apps(s.input.phone_walk);
     pengvin_runtime::phone::set_rotate_key(s.input.rotate_phone_key);
     pengvin_gpu::hud::configure(

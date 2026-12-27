@@ -20,8 +20,9 @@ impl App {
         app.set_priority_on(matches!(status.state, State::On | State::Old));
         app.set_priority_old(status.state == State::Old);
         app.set_priority_other(s(status.other.as_deref().unwrap_or_default()));
+        app.set_priority_pauses(status.pauses);
         let asked_before = self.state.borrow().preferences.priority_dismissed();
-        app.set_priority_invite(status.state == State::Off && status.other.is_none() && !asked_before);
+        app.set_priority_invite(status.state == State::Off && (status.other.is_none() || status.pauses) && !asked_before);
     }
 
     fn change_priority(&self, on: bool) {

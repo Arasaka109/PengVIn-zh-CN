@@ -52,10 +52,10 @@ pub enum Work {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum Passed {
     Done,
-    Failed,
+    Failed(String),
     Interrupted,
 }
 
@@ -276,8 +276,9 @@ pub fn pass_left(
             Ok(lock) => Some(lock),
             Err(_) if child::stopped() => return Ok((Passed::Interrupted, true)),
             Err(why) => {
-                reporter.note(&format!("shaders: cannot reserve the preparation journal: {why}"));
-                return Ok((Passed::Failed, true));
+                let message = format!("cannot reserve the preparation journal: {why}");
+                reporter.note(&format!("shaders: {message}"));
+                return Ok((Passed::Failed(message), true));
             }
         }
     };
@@ -310,7 +311,7 @@ pub fn pass_left(
     )?;
     match passed {
         Passed::Done => {}
-        Passed::Failed => reporter.note("shaders: precompiling stopped; what it did not reach compiles in game"),
+        Passed::Failed(_) => reporter.note("shaders: precompiling stopped; what it did not reach compiles in game"),
         Passed::Interrupted => {
             reporter.note("shaders: precompiling interrupted; what it did not reach compiles in game");
         }
@@ -318,7 +319,7 @@ pub fn pass_left(
     reporter.event(Event::Phase {
         phase: Phase::Shaders,
         state: Stage::Finished,
-        code: (passed == Passed::Failed).then_some(1),
+        code: matches!(passed, Passed::Failed(_)).then_some(1),
     });
     Ok((passed, left.all && chosen != Pass::All))
 }
@@ -348,11 +349,22 @@ fn launched(
             Some(Message::Finished) => break Passed::Done,
             Some(Message::Failed { why }) => {
                 reporter.note(&format!("shaders: {why}"));
-                break Passed::Failed;
+                break Passed::Failed(why);
             }
-            _ if launches >= LAUNCHES => break Passed::Failed,
+            Some(Message::Checkpoint) if launches >= LAUNCHES => {
+                break Passed::Failed(format!("still at a checkpoint after {launches} shader processes"));
+            }
             Some(Message::Checkpoint) => {}
-            _ if beside && ran.exit == child::Exit::Signal(libc::SIGKILL) => break Passed::Failed,
+            _ if launches >= LAUNCHES || (beside && ran.exit == child::Exit::Signal(libc::SIGKILL)) => {
+                let exit = match ran.exit {
+                    child::Exit::Signal(signal) => format!("signal {signal}"),
+                    child::Exit::Code(code) => format!("exit {code}"),
+                };
+                break Passed::Failed(format!(
+                    "shader process {launches} ended without a result ({exit}, {} channel errors)",
+                    ran.transport_errors
+                ));
+            }
             _ => {
                 reporter.note(&format!(
                     "shaders: the precompile step died (exit {}); it goes on without what it was compiling",
@@ -405,7 +417,7 @@ pub fn beside(steps: &Steps, unit: &str, log: &File, over: &AtomicBool) {
     let said = match passed {
         Ok(Passed::Done) => "shaders: every shader is prepared".to_owned(),
         Ok(Passed::Interrupted) => "shaders: the next run goes on preparing what is left".to_owned(),
-        Ok(Passed::Failed) => "shaders: preparing while the title runs stopped; the next run tries again".to_owned(),
+        Ok(Passed::Failed(_)) => "shaders: preparing while the title runs stopped; the next run tries again".to_owned(),
         Err(why) => format!("shaders: preparing while the title runs failed: {}", why.message()),
     };
     let _ = writeln!(&mut &*log, "{said}");

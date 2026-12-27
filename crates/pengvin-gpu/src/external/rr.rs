@@ -159,11 +159,17 @@ pub(crate) fn wants(role: Role) -> bool {
     match role {
         Role::Waves => return super::water::enabled(),
         Role::Fog(_) => return super::fog::enabled(),
-        Role::FogOver => return super::fog::enabled() && super::every::takes_tables(),
+        Role::FogOver => return super::fog::enabled() && super::fog_lay::takes_tables(),
         Role::FogRays(step) => return step == Step::LastLamps && super::every::runs(),
+        Role::Light(light) if smooths(light) => return active(role.part()),
         _ => {}
     }
     active(role.part()) && (attached() && on() || role == Role::Reflections && guides::native_enabled())
+}
+
+/// Whether the title filters its own light, and what it has just uncovered is smoothed for it.
+pub(crate) fn smooths(light: Light) -> bool {
+    !light.checkerboard && !(attached() && on()) && !guides::native_enabled() && super::uncovered::wanted()
 }
 
 pub(super) fn active(part: Part) -> bool {
@@ -549,6 +555,23 @@ impl Frame {
             axis(2, 1.0),
         ];
         std::array::from_fn(|i| rows[i / 4][i % 4])
+    }
+
+    /// What `setup/rr/geometry.glsl` reads in the passes for window glass: the same with where the camera is, two
+    /// numbers of the pass, and where the exposure is.
+    pub(super) fn placed(&self, own: [f32; 2]) -> [u32; 32] {
+        let mut geometry = self.geometry();
+        for (at, place) in [19, 23, 27].into_iter().zip(self.place) {
+            geometry[at] = place;
+        }
+        let mut words = [0; 32];
+        words[..28].copy_from_slice(&geometry.map(f32::to_bits));
+        words[28..].copy_from_slice(&[own[0].to_bits(), own[1].to_bits(), self.exposure as u32, (self.exposure >> 32) as u32]);
+        words
+    }
+
+    pub(super) fn views(&self) -> [VkImageView; 8] {
+        self.inputs
     }
 }
 
@@ -1268,6 +1291,7 @@ pub(crate) fn record(cmd: VkCommandBuffer, global: u32, pass: u32, role: Role, r
         Role::Waves => return super::water::record(cmd, global, pass),
         Role::Fog(moved) => return super::fog::record(cmd, pass, moved.into()),
         Role::FogRays(_) | Role::FogOver => return false,
+        Role::Light(light) if smooths(light) => return super::uncovered::record(cmd, global, pass),
         _ => {}
     }
     filter(cmd, role, retrace, || Inputs::read(global, pass, role, None))

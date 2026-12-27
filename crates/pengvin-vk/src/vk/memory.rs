@@ -27,6 +27,8 @@ const GIVE_PIECE: u64 = 2 << 20;
 const GIVE_EVERY: Duration = Duration::from_secs(2);
 const GIVE_MOST: u64 = 512 << 20;
 const GIVE_RUN: u64 = 8 * GIVE_PIECE;
+/// How long pieces given back for want of card memory count as spare ones, before new blocks are made ahead again.
+const SHORT_FOR: Duration = Duration::from_secs(60);
 const COMPACT_MIN_FREE: u64 = 256 << 20;
 const COMPACT_MIN_FREE_COMFORTABLE: u64 = 768 << 20;
 const COMPACT_HEADROOM: u64 = 64 << 20;
@@ -569,6 +571,8 @@ impl DrainTarget {
 #[derive(Default)]
 struct Kind {
     given: u64,
+    /// Until when the card counts as short: see [`SHORT_FOR`].
+    short_until: Option<Instant>,
     scanned: Option<Instant>,
     blocks: HashMap<u64, Block>,
     ranges: BTreeSet<(u64, u64, u64)>,
@@ -1106,6 +1110,29 @@ impl Kind {
         (block.backing.memory, runs_of(still, u64::MAX).into_iter().map(|(start, bytes)| (base + start, start, bytes)).collect())
     }
 
+    /// Of a pool's `pieces`, those no image holds any part of: they leave, as [`Self::leave`] has it.
+    fn leave_free(&mut self, pool: u64, pieces: &[u64]) -> Option<(u64, u64, Vec<u64>)> {
+        let (&id, block) = self.blocks.iter_mut().find(|(_, b)| b.backing.memory == pool && !b.whole && !b.draining)?;
+        let base = block.backing.base;
+        let free: Vec<u64> = pieces
+            .iter()
+            .filter_map(|at| at.checked_sub(base))
+            .filter(|&piece| {
+                piece.is_multiple_of(GIVE_PIECE)
+                    && block.free.range(..=piece).next_back().is_some_and(|(&start, &len)| piece + GIVE_PIECE <= start + len)
+                    && !block.gone.contains(&piece)
+                    && !block.waking.contains(&piece)
+                    && !block.leaving.contains(&piece)
+                    && !block.draining_pieces.contains_key(&piece)
+            })
+            .collect();
+        for piece in &free {
+            block.idle.remove(piece);
+            block.leaving.insert(*piece);
+        }
+        Some((id, base, free))
+    }
+
     fn left(&mut self, id: u64, start: u64, bytes: u64, done: bool) -> u64 {
         let Some(block) = self.blocks.get_mut(&id) else {
             return 0;
@@ -1170,7 +1197,12 @@ impl Kind {
     }
 
     fn ahead(&self, block_size: u64) -> u64 {
-        self.resident_free() + u64::from(self.growing) * block_size
+        let given = if self.short() { self.given } else { 0 };
+        self.resident_free() + given + u64::from(self.growing) * block_size
+    }
+
+    fn short(&self) -> bool {
+        self.short_until.is_some_and(|until| Instant::now() < until)
     }
 
     fn grown(&mut self, took: Duration) {
@@ -1579,6 +1611,10 @@ impl Kind {
                 self.undrain(id, None);
                 continue;
             }
+            // Its given pieces are the spare ones now.
+            if !whole && !pressure_high && resident == 0 && self.short() {
+                continue;
+            }
             if let Some(block) = self.blocks.remove(&id) {
                 if !whole && !block.draining {
                     self.ranges.remove(&(size, id, 0));
@@ -1716,6 +1752,31 @@ impl InUse {
         let cell = Self::cell(what, class);
         (self.0[cell].load(Ordering::Relaxed), self.0[cell + 1].load(Ordering::Relaxed))
     }
+}
+
+/// Gives back those of an image pool's 2 MiB `pieces` that hold no image, and says which: the next image there gets
+/// them made again, on the card if it has room.
+pub(crate) fn give_spares(pool: u32, pieces: &[u64]) -> Vec<u64> {
+    let Some(heap) = HEAP.get().filter(|_| crate::um::gives_image_pages()) else {
+        return Vec::new();
+    };
+    let lock = &heap.kinds[heap.pages as usize];
+    let Some((block, base, free)) = locked(lock).leave_free(u64::from(pool), pieces) else {
+        return Vec::new();
+    };
+    let mut given = Vec::new();
+    for (start, bytes) in runs_of(free, u64::MAX) {
+        let done = crate::um::give_image_pages(pool, base + start, bytes);
+        let mut k = locked(lock);
+        k.left(block, start, bytes, done);
+        if done {
+            k.short_until = Some(Instant::now() + SHORT_FOR);
+            given.extend((base + start..base + start + bytes).step_by(GIVE_PIECE as usize));
+        }
+        drop(k);
+        heap.woke.notify_all();
+    }
+    given
 }
 
 pub(crate) fn reclaim_card_spares() -> bool {

@@ -594,6 +594,7 @@ static RUN_INDEX: AtomicU64 = AtomicU64::new(0);
 static RESULTS_SILENT: AtomicBool = AtomicBool::new(false);
 static SCREEN: Mutex<Screen> = Mutex::new(Screen {
     keys: ResultsInput { held: 0, activity: None, action: None },
+    pointer: None,
     card: None,
     landing: None,
 });
@@ -844,6 +845,8 @@ pub struct BenchmarkResultsHooks {
 #[derive(Default)]
 struct Screen {
     keys: ResultsInput,
+    /// Where the pointer was last, as fractions of the page.
+    pointer: Option<[f32; 2]>,
     card: Option<Card>,
     landing: Option<Arc<BenchmarkAvailability>>,
 }
@@ -873,6 +876,7 @@ impl Screen {
     fn show(&mut self, report: Report) {
         self.keys.activity = None;
         self.keys.action = None;
+        self.pointer = None;
         self.card = Some(Card { report: Arc::new(report), export: ResultsExport::Saving, focus: 0 });
     }
 
@@ -890,6 +894,23 @@ impl Screen {
             self.card = None;
         }
         visible
+    }
+
+    /// A pointer that rests on a choice leaves the focus to the keys.
+    fn point(&mut self, at: [f32; 2], click: bool, now: Instant) {
+        let moved = self.pointer.replace(at).is_some_and(|last| last != at);
+        let Some(card) = self.card.as_mut().filter(|_| self.keys.activity.is_some()) else { return };
+        if !moved && !click {
+            return;
+        }
+        self.keys.activity = Some(now);
+        if let Some(index) = card.report.choice_at(at) {
+            card.focus = index;
+            if click {
+                self.keys.action = Some(card.report.data.origin.actions()[index]);
+                self.card = None;
+            }
+        }
     }
 
     fn report(&self, curtain: bool) -> Option<BenchmarkLayer> {
@@ -1029,6 +1050,11 @@ pub fn benchmark_results_key(key: u8) -> bool {
 pub fn poll_benchmark_results_keys(down: &[u8]) -> bool {
     // No card before a run was asked for: the input poll pays one load in normal play.
     requested() && RESULTS_HOOKS.get().is_some() && lock(&SCREEN).poll(down, Instant::now())
+}
+
+/// Where the pointer is on the results page, as fractions of its width and height, and whether it was just clicked.
+pub fn point_at_benchmark_results(at: [f32; 2], click: bool) {
+    lock(&SCREEN).point(at, click, Instant::now());
 }
 
 pub fn install_benchmark_session_hooks(

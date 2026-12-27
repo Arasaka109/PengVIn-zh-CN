@@ -74,6 +74,24 @@ pengvin_core::switch!(QUEUED_MOVES = "dev.gpu.queued_moves", Nvk, Live,
 pengvin_core::switch!(HELD_MOVES = "dev.gpu.held_moves", Nvk, Live,
     "Holds the title's lists back until the card has finished, once a busy card has refused to move its memory. Off, memory that fell into RAM stays there while frames are slow.");
 
+pengvin_core::switch!(FEW_STOPS = "dev.gpu.few_stops", Nvk, Live,
+    "Moves less of the title's memory while it runs, in fewer and fuller steps: each one holds all of the card's work back. Off, memory in use leaves the card for streamed models and comes back seconds later. Where the card is short of memory or Nouveau queues moves, it only gives spare image pages back instead of moving them.");
+/// Memory in use that waits in RAM from which on the card counts as short, and below which it no longer does. A step on a
+/// busy card costs a late frame, so with room to spare few are made. A short card pays for what waits in every frame, so
+/// there memory moves as it does without the switch.
+const SHORT_FROM: u64 = 4 * RESIDENCY_STEP;
+const SHORT_UNTIL: u64 = RESIDENCY_STEP;
+static CARD_SHORT: AtomicBool = AtomicBool::new(false);
+
+fn card_short() -> bool {
+    CARD_SHORT.load(Ordering::Relaxed)
+}
+
+/// How long memory that left the card stays in RAM unless it is read again.
+const COLD_STAYS_TICKS: u32 = 600;
+/// Free room, beyond the reserve, that memory without a use seen needs before it comes back.
+const HOME_MARGIN: u64 = 3 * RESIDENCY_STEP;
+
 pengvin_core::switch!(WRITTEN_ON_CARD = "dev.gpu.written_on_card", Nvk, Launch,
     "Keeps the buffers that shaders write on the card when it runs out of room, and textures leave instead.");
 pengvin_core::switch!(STREAMED_COPIES = "dev.gpu.streamed_copies", Nvk, Launch,
@@ -89,6 +107,8 @@ pengvin_core::switch!(TRANSIENT_IN_RAM = "dev.gpu.transient_in_ram", Never, Laun
 const TRANSIENT_LEAST: u64 = 256 << 20;
 
 static TEXTURES_WAIT: AtomicU64 = AtomicU64::new(0);
+static TEXTURE_BLOCK_BYTES: AtomicU64 = AtomicU64::new(0);
+static WORKING_ROOM: AtomicU64 = AtomicU64::new(0);
 static GEOMETRY_WAITS: AtomicU64 = AtomicU64::new(0);
 static GEOMETRY_COLD_WAITS: AtomicU64 = AtomicU64::new(0);
 static STREAMED_WAITS: AtomicU64 = AtomicU64::new(0);
@@ -104,7 +124,20 @@ pub fn take_streamed_room(bytes: u64) -> bool {
     STREAMED_ROOM.try_update(Ordering::Relaxed, Ordering::Relaxed, |room| room.checked_sub(bytes)).is_ok()
 }
 
-pub fn textures_wait(bytes: u64) {
+pub fn texture_return_spare(headroom: u64, spare: u64) -> u64 {
+    let reserve = residency_reserve();
+    if reserve == 0 || !initialized().is_some_and(Um::few_stops) {
+        return spare;
+    }
+    spare.min(reserve.saturating_sub(headroom).max(RESIDENCY_STEP))
+}
+
+pub fn working_room() -> u64 {
+    WORKING_ROOM.load(Ordering::Relaxed)
+}
+
+pub fn textures_wait(bytes: u64, blocks: u64) {
+    TEXTURE_BLOCK_BYTES.store(blocks, Ordering::Relaxed);
     TEXTURES_WAIT.store(bytes, Ordering::Relaxed);
 }
 
@@ -272,7 +305,8 @@ struct Page {
     gone: bool,
     moving: bool,
     had_title_view: bool,
-    noted: bool,
+    /// The [`PLAYED`] tick of its last read, or of a view of it made since.
+    read: Option<u32>,
     forecast: bool,
     activity: Activity,
     last: u32,
@@ -281,8 +315,12 @@ struct Page {
 }
 
 impl Page {
-    fn unread_for(&self, tick: u32, ticks: u32) -> bool {
-        self.noted && tick.wrapping_sub(self.last) >= ticks
+    fn read_within(&self, played: u32, ticks: u32) -> bool {
+        self.read.is_some_and(|read| played.wrapping_sub(read) < ticks)
+    }
+
+    fn unread_for(&self, played: u32, ticks: u32) -> bool {
+        self.read.is_some_and(|read| played.wrapping_sub(read) >= ticks)
     }
 }
 
@@ -416,7 +454,7 @@ fn pages_of(bytes: u64, card: bool) -> Vec<Page> {
             gone: false,
             moving: false,
             had_title_view: false,
-            noted: false,
+            read: None,
             forecast: false,
             activity: Activity::default(),
             last: 0,
@@ -903,7 +941,9 @@ pub(crate) fn own_leaving_reserve(bytes: usize) -> Option<usize> {
 /// Memory of ours below 4 GiB that the card reads and the CPU only writes: on the card when it has room past twice the driver's headroom, else in RAM.
 /// Its 2 MiB pages are residency's after.
 pub fn own_low_card(bytes: usize) -> Option<usize> {
-    own_leaving(None, bytes, true, true, card_reserve(), Origin::Ours)
+    // A small slab that starts in RAM is in use at once and has to be fetched, which holds all work back.
+    let small = bytes as u64 <= RESIDENCY_STEP / 4 && !tight() && get().is_some_and(Um::few_stops);
+    own_leaving(None, bytes, true, true, if small { 0 } else { card_reserve() }, Origin::Ours)
 }
 
 /// Whether `memory` holds the title's addresses up to `end`.
@@ -2222,7 +2262,7 @@ fn record_view(state: &mut State, at: usize, len: usize, id: u32, offset: u64, t
     if let Some(Some(pool)) = state.pools.get_mut(id as usize) {
         pool.name_places(at, offset, len as u64);
     }
-    let tick = TICK.load(Ordering::Relaxed);
+    let (tick, played) = (TICK.load(Ordering::Relaxed), PLAYED.load(Ordering::Relaxed));
     if let Some(Some(pool)) = state.pools.get_mut(id as usize)
         && pool.paged()
         && len != 0
@@ -2231,6 +2271,7 @@ fn record_view(state: &mut State, at: usize, len: usize, id: u32, offset: u64, t
         let (first, last) = ((offset / GRAIN) as usize, ((offset + len as u64 - 1) / GRAIN) as usize);
         for page in pool.pages.iter_mut().take(last + 1).skip(first) {
             page.last = tick;
+            page.read = page.read.map(|_| played);
             page.had_title_view |= title_view;
         }
     }
@@ -2708,6 +2749,12 @@ pub enum PagerRequest {
     Share,
 }
 
+/// What streamed models leave free on the card while they hold less than their share. Where they only get memory that is
+/// not in use, what the mover keeps free anyway is enough: nothing has to come back for them.
+fn share_leaves(room: crate::residency::HeapBudget, few_stops: bool) -> u64 {
+    if few_stops { 2 * room.headroom } else { room.least() }
+}
+
 impl PagerHeap {
     pub fn room(&self, sample: crate::d3d12x::accounts::BudgetSample, request: PagerRequest) -> u64 {
         if matches!(request, PagerRequest::Prefetch) {
@@ -2720,7 +2767,9 @@ impl PagerHeap {
         let restores = matches!(request, PagerRequest::Restore)
             && self.rdna == crate::vk::host::Rdna::Rdna4
             && (15 << 30..=16 << 30).contains(&self.capacity);
-        let reserve = if restores || matches!(request, PagerRequest::Share) {
+        let reserve = if matches!(request, PagerRequest::Share) {
+            share_leaves(self.budget, initialized().is_some_and(Um::few_stops))
+        } else if restores {
             self.budget.least()
         } else {
             self.budget.reserve
@@ -3092,7 +3141,7 @@ pub(crate) fn take_image_pages(id: u32, offset: u64, len: u64) -> bool {
         page.gone = false;
         page.moving = false;
         page.activity = Activity::default();
-        page.noted = false;
+        page.read = None;
         page.forecast = false;
         page.asked = 0;
         page.how = Asked::Never;
@@ -3307,6 +3356,8 @@ type Marks = BTreeMap<u64, (usize, usize, Keep)>;
 
 static MARKS: Mutex<(u64, Marks)> = Mutex::new((0, BTreeMap::new()));
 static TICK: AtomicU32 = AtomicU32::new(1);
+/// The ticks outside the pause menu and its pages. Those draw none of the world, which is not unused for that.
+static PLAYED: AtomicU32 = AtomicU32::new(1);
 /// Title address ranges whose memory another owner places, `(at, len)`: residency never moves the pages shown
 /// there to the card, and sends back the ones it put there ([`placed_by_owner`]).
 static OWNED: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
@@ -3338,6 +3389,9 @@ const ORDERED_BATCH: usize = 32;
 const UNHURRIED_BATCH: usize = 8;
 const RECENT_TICKS: u32 = 20;
 const IDLE_TICKS: u32 = 200;
+/// How often an idle card is looked for to tidy up on, and the RAM that has to be free for it.
+const TIDY_TICKS: u32 = 2;
+const TIDY_RAM: usize = 4 << 30;
 static KEEP_FREE: AtomicU64 = AtomicU64::new(0);
 static RESIDENCY_RESERVE: AtomicU64 = AtomicU64::new(0);
 static TIGHT: AtomicBool = AtomicBool::new(false);
@@ -3791,6 +3845,9 @@ fn residency() {
     loop {
         arena::pause(RESIDENCY_PERIOD);
         TICK.fetch_add(1, Ordering::Relaxed);
+        if !crate::pacing::policy().menu_open() {
+            PLAYED.fetch_add(1, Ordering::Relaxed);
+        }
         if !PATIENT_MOVES.on() {
             pace = Pace::default();
         }
@@ -3816,6 +3873,10 @@ struct Run {
 
 struct Moves {
     urgent: bool,
+    /// Memory the card reads now waits in RAM: a few such pages can more than double a frame's time.
+    hot: bool,
+    /// Only tidies up: put off unless the card has nothing to do right now.
+    idle_only: bool,
     runs: Vec<Run>,
 }
 
@@ -3876,6 +3937,8 @@ type Reached = (Reach, u64, u64);
 #[derive(Default)]
 struct Mirror {
     pressure: nvk::Pressure,
+    last_shortage: Option<std::time::Instant>,
+    shortages: u64,
     seq: Option<u64>,
     snapshot: Snapshot,
     dirty: Vec<(usize, usize)>,
@@ -4066,6 +4129,12 @@ struct Pick {
     bytes: u64,
 }
 
+impl Pick {
+    fn active(&self, tick: u32) -> bool {
+        self.class == 2 || (self.class == 1 && tick.wrapping_sub(self.last) <= RECENT_TICKS)
+    }
+}
+
 #[derive(Default)]
 struct Snapshot {
     /// Live paged pools: `(want_card, bytes, name, pages, origin)`.
@@ -4087,10 +4156,13 @@ struct Picked {
     traded_up: Vec<Pick>,
     down: Vec<Pick>,
     relief: usize,
+    /// Pages the card has no reason to read, for when it has nothing else to do.
+    needless: Vec<Pick>,
     up: Vec<Pick>,
     /// RAM pages marks or use would have moved to the card, left in RAM for a keep-cpu redirect over their span.
     refused: Vec<Pick>,
     left_out: bool,
+    needs_space: bool,
     put_off: bool,
     deferred: u64,
     waits: u64,
@@ -4106,7 +4178,8 @@ fn pages_under(views: &ViewMap, at: usize, len: usize, mut f: impl FnMut(u32, u3
 }
 
 /// Which pages residency moves this pass. `free` and `reserve` are the card heap's free bytes and the room it
-/// keeps; with `urgent` the pages marks keep on the card may go back to RAM too.
+/// keeps; with `urgent` the pages marks keep on the card may go back to RAM too. `unused_for`, where a step holds the
+/// card's work back, is the room streamed models are owed beyond the reserve, given only from memory that is not in use.
 fn pick_moves(
     snapshot: &Snapshot,
     marks: &[(usize, usize, Keep)],
@@ -4117,8 +4190,10 @@ fn pick_moves(
     urgent: bool,
     ram_room: i64,
     streamed: u64,
+    unused_for: Option<u64>,
+    tidy: bool,
 ) -> Picked {
-    pick_moves_with_available(snapshot, marks, tick, free, reserve, held, urgent, ram_room, streamed, pengvin_linux::mem::available)
+    pick_moves_with_available(snapshot, marks, tick, free, reserve, held, urgent, ram_room, streamed, unused_for, tidy, pengvin_linux::mem::available)
 }
 
 fn pick_moves_with_available(
@@ -4131,6 +4206,8 @@ fn pick_moves_with_available(
     urgent: bool,
     ram_room: i64,
     streamed: u64,
+    unused_for: Option<u64>,
+    tidy: bool,
     available_ram: impl FnOnce() -> usize,
 ) -> Picked {
     thread_local! {
@@ -4139,7 +4216,7 @@ fn pick_moves_with_available(
         };
     }
     REACHES.with_borrow_mut(|reaches| {
-        pick_moves_in(reaches, snapshot, marks, tick, free, reserve, held, urgent, ram_room, streamed, available_ram)
+        pick_moves_in(reaches, snapshot, marks, tick, free, reserve, held, urgent, ram_room, streamed, unused_for, tidy, available_ram)
     })
 }
 
@@ -4160,9 +4237,12 @@ fn pick_moves_in(
     urgent: bool,
     ram_room: i64,
     streamed: u64,
+    unused_for: Option<u64>,
+    tidy: bool,
     available_ram: impl FnOnce() -> usize,
 ) -> Picked {
     let policy = nvk::Policy::current();
+    let played = PLAYED.load(Ordering::Relaxed);
     let live = |id: u32| snapshot.pools.get(id as usize).and_then(Option::as_ref);
     let mut starts = Vec::with_capacity(snapshot.pools.len());
     let mut settled = Vec::with_capacity(snapshot.pools.len());
@@ -4273,7 +4353,13 @@ fn pick_moves_in(
         // The title's committed buffers are read by passes whose use is not noted: sent to RAM in a shortage
         // they looked idle and stayed there after it ended, at about half the frame rate (#2534).
         let home = *want_card && !tight;
-        let cold = |page: &Page| streamed != 0 && page.unread_for(tick, IDLE_TICKS);
+        let cold = |page: &Page| {
+            streamed != 0 && page.unread_for(played, IDLE_TICKS)
+                || unused_for.is_some()
+                    && matches!(page.how, Asked::Forced | Asked::QueuesIdle)
+                    && tick.wrapping_sub(page.asked) <= COLD_STAYS_TICKS
+                    && page.unread_for(played, RECENT_TICKS)
+        };
         for (i, page) in pages.iter().enumerate() {
             if page.gone {
                 continue;
@@ -4290,7 +4376,9 @@ fn pick_moves_in(
                 continue;
             }
             let class = if page.card { 0 } else { reach.class(*want_card, span, spans, &mut here, &mut union) };
-            let home = home && !reach.released && !reach.tables && !cold(page);
+            // A page under images with memory of their own has no home on the card, unless it is seen in use as well.
+            let home = home && !reach.released && !reach.tables && !cold(page)
+                && (unused_for.is_none() || class != 0 || page.read_within(played, IDLE_TICKS));
             let relieves = !page.card && ram_room < 0;
             if !page.card && class == 0 && !home && !relieves {
                 continue;
@@ -4337,7 +4425,7 @@ fn pick_moves_in(
             }
             picked.left_out |= class != 0;
             if class != 0 && *want_card {
-                if class != 2 && page.unread_for(tick, IDLE_TICKS) {
+                if class != 2 && page.unread_for(played, IDLE_TICKS) {
                     picked.cold_waits += pick.bytes;
                 } else {
                     picked.waits += pick.bytes;
@@ -4356,7 +4444,10 @@ fn pick_moves_in(
             }
         }
     }
-    if wanted.is_empty() && spare.is_empty() && borrowed.is_empty() && picked.kept_down.is_empty() && free >= reserve && slack >= streamed {
+    if wanted.is_empty() && spare.is_empty() && borrowed.is_empty() && picked.kept_down.is_empty() && free >= reserve
+        && slack >= streamed.max(unused_for.unwrap_or(0))
+        && !tidy
+    {
         picked.room = slack;
         return picked;
     }
@@ -4388,8 +4479,11 @@ fn pick_moves_in(
                 let page = &pages[i as usize];
                 let span = (u64::from(i) * GRAIN, (u64::from(i) * GRAIN + GRAIN).min(*bytes));
                 let reach = coverage[starts[id as usize] + i as usize];
+                let class = reach.class(*want_card, span, spans, &mut here, &mut union);
+                // Under images, but a buffer there is read as well.
+                let read = unused_for.is_some() && class == 0 && *want_card && page.read_within(played, IDLE_TICKS);
                 Some(Pick {
-                    class: reach.class(*want_card, span, spans, &mut here, &mut union),
+                    class: if read { 1 } else { class },
                     forecast: false,
                     priority: policy.priority(page, tick),
                     last: page.last,
@@ -4404,7 +4498,7 @@ fn pick_moves_in(
     })
     .flatten()
     .peekable();
-    let active = |p: &Pick| p.class == 2 || (p.class == 1 && tick.wrapping_sub(p.last) <= RECENT_TICKS);
+    let active = |p: &Pick| p.active(tick);
     wanted.sort_unstable_by_key(|p| std::cmp::Reverse((active(p), p.class, p.forecast, p.priority, p.last)));
     if !urgent && TARGETS_FIRST.on() {
         let mut left = RESIDENCY_STEP;
@@ -4428,8 +4522,30 @@ fn pick_moves_in(
         moved += p.bytes;
         down.push(p);
     }
+    let mut passed = Vec::new();
+    if let Some(more) = unused_for.filter(|_| !urgent && room >= 0)
+        && (!down.is_empty() || room < more as i64)
+    {
+        let fill = (more as i64).max(if down.is_empty() { 0 } else { step as i64 });
+        while moved < step && room < fill {
+            let Some(p) = victims.next_if(|p| p.class < 2 && moved + p.bytes <= step && ram >= p.bytes as i64) else {
+                break;
+            };
+            // Only memory whose uses are seen: what is read unseen looks unused, and costs most in RAM.
+            if !live(p.id).is_some_and(|pool| pool.3[p.page as usize].unread_for(played, IDLE_TICKS)) {
+                passed.push(p);
+                continue;
+            }
+            room += p.bytes as i64;
+            ram -= p.bytes as i64;
+            moved += p.bytes;
+            down.push(p);
+        }
+    }
+    let mut victims = passed.into_iter().chain(victims).peekable();
     picked.relief = down.len();
     if urgent || room < 0 {
+        picked.needs_space = !urgent && moved == 0 && wanted.first().is_some_and(active);
         return picked;
     }
     let mut grow = room - held as i64;
@@ -4441,7 +4557,7 @@ fn pick_moves_in(
             .filter_map(|&(id, i)| {
                 let (want_card, bytes, _, pages, _) = live(id)?;
                 let page = &pages[i as usize];
-                if page.moving || !page.unread_for(tick, IDLE_TICKS) {
+                if page.moving || !page.unread_for(played, IDLE_TICKS) {
                     return None;
                 }
                 let span = (u64::from(i) * GRAIN, (u64::from(i) * GRAIN + GRAIN).min(*bytes));
@@ -4500,11 +4616,12 @@ fn pick_moves_in(
     let mut put_off = false;
     let mut advance = policy.prefetch_limit();
     let mut hot_left = false;
+    let margin = unused_for.map_or(0, |more| HOME_MARGIN + more) as i64;
     for &c in &wanted {
         if c.forecast && (c.bytes > advance || grow < (c.bytes + GRAIN) as i64) {
             continue;
         }
-        if !active(&c) && grow < c.bytes as i64 + shared {
+        if !active(&c) && grow < c.bytes as i64 + shared + margin {
             break;
         }
         if moved + c.bytes > step {
@@ -4545,6 +4662,7 @@ fn pick_moves_in(
             (grow, moved) = (available, prior.1);
             put_off = held != 0 && available + held as i64 >= c.bytes as i64;
             hot_left = active(&c);
+            picked.needs_space = hot_left && !put_off && moved == 0;
             break;
         }
         grow -= c.bytes as i64;
@@ -4568,6 +4686,24 @@ fn pick_moves_in(
     }
     picked.room = if hot_left { 0 } else { grow.max(0) as u64 };
     picked.put_off = put_off;
+    if tidy && down.is_empty() && up.is_empty() && picked.kept_down.is_empty() && picked.traded_down.is_empty() {
+        let mut left = step;
+        for &(id, i) in on_card.iter() {
+            let Some((true, bytes, _, pages, Origin::TitleCommitted | Origin::TitlePages)) = live(id) else { continue };
+            let reach = coverage[starts[id as usize] + i as usize];
+            // Only under images: a page no address shows may be shown and read a moment later.
+            if left < GRAIN || !reach.shown || reach.full || reach.released || reach.kept || reach.readback || reach.tables
+                || pages[i as usize].moving || pages[i as usize].read_within(played, IDLE_TICKS)
+            {
+                continue;
+            }
+            let span = (u64::from(i) * GRAIN, (u64::from(i) * GRAIN + GRAIN).min(*bytes));
+            if reach.class(true, span, spans, &mut here, &mut union) == 0 {
+                left -= GRAIN;
+                picked.needless.push(Pick { class: 0, forecast: false, priority: i8::MIN, last: pages[i as usize].last, id, page: i, bytes: span.1 - span.0 });
+            }
+        }
+    }
     picked
 }
 
@@ -4625,6 +4761,48 @@ fn each_page(offset: u64, len: u64, mut f: impl FnMut(u32, u64, u64)) {
     }
 }
 
+/// Takes the image pages that hold no image out of a pass and gives them back: a move stops all of the card's work to
+/// copy nothing, and leaves the next image there in RAM, which the card then draws many times slower.
+fn give_spares(snapshot: &Snapshot, picked: &mut Picked) {
+    let mut leaving: BTreeMap<u32, Vec<u64>> = BTreeMap::new();
+    for (id, pool) in snapshot.pools.iter().enumerate() {
+        let Some((true, _, _, pages, Origin::Images)) = pool else { continue };
+        let in_ram = pages.iter().enumerate().filter(|(_, page)| !page.card && !page.gone && !page.moving);
+        let in_ram: Vec<u64> = in_ram.map(|(i, _)| i as u64 * GRAIN).collect();
+        if !in_ram.is_empty() {
+            leaving.insert(id as u32, in_ram);
+        }
+    }
+    for p in picked.down.iter().chain(&picked.traded_down) {
+        if matches!(snapshot.pools.get(p.id as usize), Some(Some((_, _, _, _, Origin::Images)))) {
+            leaving.entry(p.id).or_default().push(u64::from(p.page) * GRAIN);
+        }
+    }
+    let mut given = HashSet::new();
+    for (id, mut pieces) in leaving {
+        pieces.sort_unstable();
+        given.extend(crate::vk::memory::give_spares(id, &pieces).into_iter().map(|at| (id, (at / GRAIN) as u32)));
+    }
+    if given.is_empty() {
+        return;
+    }
+    pengvin_probe::tally!("title memory residency: spare image pages given back instead of moved", given.len());
+    let kept = |p: &Pick| !given.contains(&(p.id, p.page));
+    picked.down.retain(kept);
+    picked.up.retain(kept);
+    let traded = std::mem::take(&mut picked.traded_down).into_iter().zip(std::mem::take(&mut picked.traded_up));
+    for (down, up) in traded {
+        match (kept(&down), kept(&up)) {
+            (true, true) => {
+                picked.traded_down.push(down);
+                picked.traded_up.push(up);
+            }
+            (false, true) => picked.up.push(up),
+            _ => {}
+        }
+    }
+}
+
 fn runs_of_picks(picks: &mut [Pick], card: bool, kept: bool, snapshot: &Snapshot) -> Vec<Run> {
     if !card || !nvk::Policy::current().ordered() {
         picks.sort_unstable_by_key(|p| (p.id, p.page));
@@ -4655,7 +4833,7 @@ impl Um {
         if hits.is_empty() {
             return;
         }
-        let tick = TICK.load(Ordering::Relaxed);
+        let (tick, played) = (TICK.load(Ordering::Relaxed), PLAYED.load(Ordering::Relaxed));
         let mut state = self.state();
         for (id, from, len) in hits {
             let Some(Some((_, _, name, pages, _))) = snapshot.pools.get_mut(id as usize) else {
@@ -4677,10 +4855,10 @@ impl Um {
                         nvk::read(GRAIN.min(pool.bytes - index as u64 * GRAIN));
                     }
                     page.last = tick;
-                    page.noted = true;
+                    page.read = Some(played);
                     page.activity.note(tick, false);
                     sampled.last = page.last;
-                    sampled.noted = true;
+                    sampled.read = page.read;
                     sampled.activity = page.activity;
                 }
             });
@@ -4708,20 +4886,29 @@ impl Um {
         let physical = crate::d3d12x::accounts::ram_side_budget();
         let headroom = room.headroom;
         let mut free = physical.card_free(room.free);
-        if (tight() || free < 2 * headroom || physical.tight() || tick().is_multiple_of(10))
-            && crate::console_side::trim_heap(heap, free < headroom)
+        let ours = card_bytes(&snapshot.pools);
+        let yielding = free < working_room();
+        if (yielding || tight() || free < 2 * headroom || physical.tight() || tick().is_multiple_of(10))
+            && crate::console_side::trim_heap(heap, yielding || free < headroom)
         {
             room = ctx.measured_heap(heap)?;
             free = physical.card_free(room.free);
         }
-        let ours = card_bytes(&snapshot.pools);
-        let mut migration = load.migration(free, headroom, ours, tight());
+        let textures = if arena::on_nvk() { TEXTURE_BLOCK_BYTES.load(Ordering::Relaxed) } else { 0 };
+        let mut migration = load.migration(free, headroom, ours, tight(), textures);
+        let before_pressure = migration.reserve;
         let ram_room = mirror.pressure.adjust(nvk::Policy::current(), &mut migration, physical, free, ours);
         let Migration { settled, held, mut reserve, urgent, trim, mut keep_free } = migration;
+        let before_streaming = reserve;
         RESIDENCY_RESERVE.store(reserve, Ordering::Relaxed);
+        let few_stops = self.few_stops();
+        let mut unused_for = few_stops.then_some(0);
         if let owed @ 1.. = STREAMED_OWED.load(Ordering::Relaxed) {
-            let more = (room.least() + owed.min(2 * RESIDENCY_STEP)).saturating_sub(reserve);
-            reserve += more;
+            let more = (share_leaves(room, few_stops) + owed.min(2 * RESIDENCY_STEP)).saturating_sub(reserve);
+            match &mut unused_for {
+                Some(unused) => *unused = more,
+                None => reserve += more,
+            }
             keep_free += more;
         }
         TIGHT.store(trim, Ordering::Relaxed);
@@ -4756,7 +4943,15 @@ impl Um {
             }
             _ => 0,
         };
-        let mut picked = pick_moves(snapshot, &marks, tick, settled, reserve, held, urgent, ram_room, streamed);
+        // Before the card is short, and while loading leaves it idle: later each step holds all of its work back.
+        let tidy = few_stops
+            && !urgent
+            && tick.is_multiple_of(TIDY_TICKS)
+            && free < ctx.memory_properties.memoryHeaps[heap as usize].size / 4
+            && ram_room > 2 * RESIDENCY_STEP as i64
+            && pengvin_linux::mem::available() >= TIDY_RAM
+            && idle_by(std::time::Instant::now());
+        let mut picked = pick_moves(snapshot, &marks, tick, settled, reserve, held, urgent, ram_room, streamed, unused_for, tidy);
         STREAMED_ROOM.store(picked.room, Ordering::Relaxed);
         if picked.deferred != 0 {
             pengvin_probe::tally!(
@@ -4772,17 +4967,60 @@ impl Um {
         }
         PRESSED.store(picked.left_out || free < 2 * reserve, Ordering::Relaxed);
         GEOMETRY_WAITS.store(picked.waits, Ordering::Relaxed);
+        CARD_SHORT.store(picked.waits >= if card_short() { SHORT_UNTIL } else { SHORT_FROM }, Ordering::Relaxed);
         GEOMETRY_COLD_WAITS.store(picked.cold_waits, Ordering::Relaxed);
         if !picked.refused.is_empty() {
             tell_refused(snapshot, &picked.refused);
         }
-        if !pace.may_grow(tick) {
+        let may_grow = pace.may_grow(tick);
+        let block = crate::vk::texture_heap::BLOCK;
+        let needs_space = may_grow && (picked.needs_space || picked.put_off) && picked.traded_up.is_empty()
+            && ram_room >= block as i64 && arena::on_nvk();
+        WORKING_ROOM.store(if needs_space { reserve + block } else { 0 }, Ordering::Relaxed);
+        if (picked.needs_space || picked.put_off) && arena::on_nvk() {
+            mirror.shortages += 1;
+            let now = std::time::Instant::now();
+            if mirror.last_shortage.is_none_or(|last| now.duration_since(last).as_secs() >= 5) {
+                mirror.last_shortage = Some(now);
+                let base = load.dip_reserve(headroom);
+                tracing::info!(
+                    shortages = mirror.shortages,
+                    free_mb = free >> 20,
+                    settled_mb = settled >> 20,
+                    held_mb = held >> 20,
+                    reserve_mb = reserve >> 20,
+                    headroom_mb = headroom >> 20,
+                    dip_extra_mb = base.saturating_sub(2 * headroom) >> 20,
+                    strays_mb = before_pressure.saturating_sub(base) >> 20,
+                    pressure_mb = before_streaming.saturating_sub(before_pressure) >> 20,
+                    streaming_mb = reserve.saturating_sub(before_streaming) >> 20,
+                    waiting_mb = picked.waits >> 20,
+                    held_back = picked.put_off,
+                    may_grow,
+                    asked_textures = needs_space,
+                    "nvk: not enough room to move pages to the card"
+                );
+            }
+        }
+        if !may_grow {
             picked.up.clear();
             picked.traded_up.clear();
             picked.traded_down.clear();
             picked.down.truncate(picked.relief);
         }
-        let mut runs = runs_of_picks(&mut picked.kept_down, false, true, snapshot);
+        // Also on a short card and where moves are queued: a spare page moved to RAM would still leave the next image there.
+        if FEW_STOPS.on() {
+            give_spares(snapshot, &mut picked);
+        }
+        let hot = picked.up.iter().chain(&picked.traded_up).any(|p| p.active(tick));
+        let up_bytes = picked.up.iter().map(|p| p.bytes).sum::<u64>();
+        let mut runs = Vec::new();
+        // What the card waits for goes first if it fits without what leaves in the same pass.
+        if few_stops && hot && up_bytes + RESIDENCY_STEP <= free.saturating_sub(headroom) {
+            runs = runs_of_picks(&mut picked.up, true, false, snapshot);
+            picked.up.clear();
+        }
+        runs.extend(runs_of_picks(&mut picked.kept_down, false, true, snapshot));
         let together = nvk::Policy::current().busy_batch().max(1);
         for (down, up) in picked.traded_down.chunks_mut(together).zip(picked.traded_up.chunks_mut(together)) {
             runs.extend(runs_of_picks(down, false, false, snapshot));
@@ -4790,14 +5028,30 @@ impl Um {
         }
         runs.extend(runs_of_picks(&mut picked.down, false, false, snapshot));
         runs.extend(runs_of_picks(&mut picked.up, true, false, snapshot));
-        (!runs.is_empty()).then_some(Moves { urgent, runs })
+        let idle_only = runs.is_empty();
+        if idle_only {
+            runs = runs_of_picks(&mut picked.needless, false, false, snapshot);
+        }
+        (!runs.is_empty()).then_some(Moves { urgent, hot, idle_only, runs })
+    }
+
+    fn queues_moves(&self) -> bool {
+        QUEUED_MOVES.on() && self.door.queues_moves()
+    }
+
+    fn few_stops(&self) -> bool {
+        FEW_STOPS.on() && !self.queues_moves() && !card_short()
     }
 
     fn carry_held(&self, moves: &Moves, mirror: &mut Mirror, load: &mut Load, pace: &mut Pace) -> bool {
         use std::time::Instant;
         let start = Instant::now();
         let tick = TICK.load(Ordering::Relaxed);
-        if !(HELD_MOVES.on() && PATIENT_MOVES.on() && pace.holds(tick, start)) || idle_by(start) {
+        if moves.idle_only || !(HELD_MOVES.on() && PATIENT_MOVES.on() && pace.holds(tick, start)) || idle_by(start) {
+            return false;
+        }
+        let few_stops = self.few_stops();
+        if few_stops && !moves.urgent && !moves.hot {
             return false;
         }
         let mut idle = false;
@@ -4812,8 +5066,8 @@ impl Um {
                 let worth = moving.duration_since(start).min(HELD_MOVES_AT_MOST);
                 self.carry_ordered(moves, pace);
                 let mut passes = 1;
-                while pace.refusals() == 0 && (passes < HELD_PASSES || moving.elapsed() < worth) {
-                    let Some(more) = self.settle_residency(mirror, load, pace) else { break };
+                while !few_stops && pace.refusals() == 0 && (passes < HELD_PASSES || moving.elapsed() < worth) {
+                    let Some(more) = self.settle_residency(mirror, load, pace).filter(|more| !more.idle_only) else { break };
                     self.carry_ordered(&more, pace);
                     passes += 1;
                 }
@@ -4831,7 +5085,7 @@ impl Um {
         use crate::console_side::past_card_waits;
         let start = std::time::Instant::now();
         let patient = PATIENT_MOVES.on();
-        let queues = QUEUED_MOVES.on() && self.door.queues_moves();
+        let (queues, few_stops) = (self.queues_moves(), self.few_stops());
         let unhurried = patient && !moves.urgent;
         let policy = nvk::Policy::current();
         let total = moves.runs.len();
@@ -4841,11 +5095,15 @@ impl Um {
             let few = same.min(UNHURRIED_BATCH);
             let busy = few.min(policy.busy_batch());
             let window = match (unhurried, queues) {
+                _ if moves.idle_only => std::time::Duration::ZERO,
                 (false, _) => std::time::Duration::ZERO,
                 (true, true) => RESIDENCY_PERIOD * (total - pending.len() + busy) as u32 / total as u32,
                 (true, false) => RESIDENCY_PERIOD,
             };
             let card = Card { idle: idle_by(start + window), queues, urgent: moves.urgent };
+            if moves.idle_only && !card.idle {
+                return;
+            }
             let tick = TICK.load(Ordering::Relaxed);
             if patient && !pace.asks(tick, card) {
                 return;
@@ -4857,6 +5115,12 @@ impl Um {
             } else {
                 same
             };
+            if few_stops && unhurried && !card.idle {
+                if !pace.may_stop(tick, count, moves.hot && first.card) {
+                    return;
+                }
+                crate::frame::wait_for_mid_frame();
+            }
             let (batch, rest) = pending.split_at(count);
             pending = rest;
             let place = || {
@@ -4868,6 +5132,9 @@ impl Um {
                 return;
             };
             if !card.idle {
+                if few_stops && unhurried {
+                    pace.stopped(tick);
+                }
                 nvk::waited(waited.as_micros() as u64);
                 pengvin_probe::tally!(
                     "title memory residency: microseconds a move waited for a busy card",

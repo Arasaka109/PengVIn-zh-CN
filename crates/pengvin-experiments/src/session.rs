@@ -59,6 +59,8 @@ pub enum Command {
 }
 pub struct Listing {
     pub blocked: Option<String>,
+    /// Kept for selected PCs. Only the server knows whether this one is among them.
+    pub restricted: bool,
     pub offer: crate::model::Offer,
     pub seconds: u64,
     pub preparing: bool,
@@ -93,12 +95,18 @@ pub enum Event {
         tasks: Option<Tasks>,
     },
     Automatic(Option<TimeLimit>),
+    VersionMismatch {
+        message: String,
+    },
     Error {
         message: String,
     },
     Idle,
     Held,
-    Paused,
+    /// The title has the PC. `held`: the player had paused the run before that.
+    Paused {
+        held: bool,
+    },
 }
 impl Event {
     fn progress(
@@ -394,7 +402,7 @@ fn start(
         )?);
         let mut history = History::open()?;
         let host = client.id();
-        let lease = client.reserve(offer.id, caps, &mut rx).await?;
+        let lease = client.reserve(&offer, caps, &mut rx).await?;
         if lease.offer.experiment.authorize(lease.offer.id).is_err()
             || lease.offer.id != offer.id
             || !same(&offer.experiment, &lease.offer.experiment)?
@@ -577,6 +585,7 @@ async fn uploads(pending: Vec<Record>, client: &Client) -> Vec<(String, i64)> {
 
 struct Available {
     blocked: std::collections::HashMap<i64, String>,
+    restricted: HashSet<i64>,
     unavailable_reason: Option<String>,
     estimates: std::collections::HashMap<i64, (u64, usize, bool)>,
     worker: Executor,
@@ -589,23 +598,45 @@ struct Refreshed {
     uploaded: Vec<(String, i64)>,
 }
 
-const CATALOG_UNREACHABLE: &str = "Couldn’t reach the experiments server.";
-const MAX_BROWSE_RETRIES: u8 = 15;
+/// Shown while the server doesn't answer. The launcher takes it down again when the list arrives.
+pub const UNREACHABLE: &str = "Couldn’t reach the server. PengVIn will try again.";
 
-fn catalog_error(error: anyhow::Error) -> anyhow::Error {
+/// Whether to ask the server again after `ticks` without an answer: at every tick for the first five minutes, then
+/// every five minutes for as long as it takes.
+fn asks_again(ticks: u32) -> bool {
+    ticks <= 15 || ticks.is_multiple_of(15)
+}
+
+fn is_version_mismatch(error: &anyhow::Error) -> bool {
     use iroh::endpoint::{ConnectError, ConnectingError, ConnectionError, TransportErrorCode};
     const NO_APPLICATION_PROTOCOL: u8 = 120;
-    let message = match error.downcast_ref::<ConnectError>() {
+    let is_alpn = |source: &ConnectionError| {
+        matches!(
+            source,
+            ConnectionError::ConnectionClosed(close)
+                if close.error_code == TransportErrorCode::crypto(NO_APPLICATION_PROTOCOL)
+        )
+    };
+    matches!(
+        error.downcast_ref::<ConnectError>(),
         Some(
             ConnectError::Connection { source, .. }
             | ConnectError::Connecting {
                 source: ConnectingError::ConnectionError { source, .. },
                 ..
             },
-        ) if matches!(source, ConnectionError::ConnectionClosed(close) if close.error_code == TransportErrorCode::crypto(NO_APPLICATION_PROTOCOL)) => {
-            "The experiments server and this launcher use different versions."
-        }
-        _ => CATALOG_UNREACHABLE,
+        ) if is_alpn(source)
+    ) || matches!(
+        error.downcast_ref::<ConnectingError>(),
+        Some(ConnectingError::ConnectionError { source, .. }) if is_alpn(source)
+    )
+}
+
+fn catalog_error(error: anyhow::Error) -> anyhow::Error {
+    let message = if is_version_mismatch(&error) {
+        "The experiments server and this launcher use different versions."
+    } else {
+        UNREACHABLE
     };
     error.context(message)
 }
@@ -623,6 +654,7 @@ async fn list(
     let bases = sources.bases();
     let mut unavailable_reason = None;
     let mut blocked = std::collections::HashMap::new();
+    let mut restricted = HashSet::new();
     ensure!(
         !bases.is_empty(),
         "No source snapshot is available for experiments."
@@ -644,6 +676,7 @@ async fn list(
     let mut offers = Vec::new();
     let locality = crate::cache::Locality::read(&caps.hardware);
     let mut estimates = std::collections::HashMap::new();
+    let own = browser.participant();
     let mut offset = 0;
     loop {
         let (protocol, Response::Catalog { listings, more }) = browser
@@ -677,7 +710,15 @@ async fn list(
                 unavailable_reason.get_or_insert_with(|| "Required source version unavailable".into());
                 continue;
             };
-            if let Err(reason) = worker.profile.check(&offer.experiment) {
+            // Automatic asks the server which ones this PC may run.
+            let reserved =
+                participant.is_none() && offer.experiment.reserved(own.as_deref())?;
+            let checked = worker.profile.check(&offer.experiment).and_then(|()| {
+                // A PC that never took part can't have been selected.
+                ensure!(!reserved || own.is_some(), "Selected PCs only");
+                Ok(())
+            });
+            if let Err(reason) = checked {
                 if participant.is_some() {
                     unavailable_reason.get_or_insert_with(|| reason.to_string());
                 } else {
@@ -686,6 +727,9 @@ async fn list(
                     offers.push(offer);
                 }
                 continue;
+            }
+            if reserved {
+                restricted.insert(offer.id);
             }
             let hints = worker.hints(&offer.experiment)?;
             let completed = Checkpoint::new(
@@ -736,6 +780,7 @@ async fn list(
     }
     Ok(Available {
         blocked,
+        restricted,
         unavailable_reason,
         estimates,
         worker,
@@ -813,7 +858,7 @@ struct Session {
     missed: HashSet<(i64, String)>,
     failures: AutomaticFailures,
     transient_error: bool,
-    browse_retries: u8,
+    unanswered: u32,
     paused: bool,
     held: bool,
     resume: Option<Offer>,
@@ -828,6 +873,10 @@ impl Session {
             self.participant = Some(Client::new(self.host).await?);
         }
         Ok(self.participant.as_ref().unwrap().clone())
+    }
+    /// The list was asked for and the server couldn't be reached.
+    fn waiting(&self) -> bool {
+        self.browser.is_some() && self.ready.is_none() && self.transient_error
     }
     fn browsing(&self) -> bool {
         self.browser.is_some() || self.automatic.is_some()
@@ -911,6 +960,7 @@ impl Session {
                     let (seconds, completed, preparing) = available.estimates[&o.id];
                     Listing {
                         blocked: available.blocked.get(&o.id).cloned(),
+                        restricted: available.restricted.contains(&o.id),
                         offer: o.clone(),
                         seconds,
                         preparing,
@@ -924,7 +974,7 @@ impl Session {
         })?;
         let available = self.ready.insert(available);
         self.transient_error = false;
-        self.browse_retries = 0;
+        self.unanswered = 0;
         if self.automatic.is_some() && self.failures.blocked(Instant::now()) {
             return self.stop_automatic("Automatic runs stopped after three consecutive failures.");
         }
@@ -1006,7 +1056,7 @@ impl Session {
     }
     fn idle(&self) -> Result<()> {
         (self.emit)(if self.paused {
-            Event::Paused
+            Event::Paused { held: self.held }
         } else if self.held {
             Event::Held
         } else {
@@ -1184,7 +1234,7 @@ impl Session {
             }
             Command::Refresh { profile } => {
                 self.refresh_sources = true;
-                self.browse_retries = 0;
+                self.unanswered = 0;
                 self.profile = profile;
                 self.invalidate();
                 self.refresh = true;
@@ -1352,7 +1402,7 @@ async fn run(
         missed: HashSet::new(),
         failures: AutomaticFailures::default(),
         transient_error: false,
-        browse_retries: 0,
+        unanswered: 0,
         paused: false,
         held: false,
         resume: None,
@@ -1395,15 +1445,13 @@ async fn run(
                     let job = session.active.take().unwrap();
                     session.finish(job,result.unwrap_or_else(|e| Err(e.into()))).await?;
                 },
-                _ = tick.tick(), if (session.participant.is_some() || (session.browser.is_some() && session.ready.is_none() && session.transient_error && session.browse_retries < MAX_BROWSE_RETRIES)) && !session.exiting => {
+                _ = tick.tick(), if (session.participant.is_some() || session.waiting()) && !session.exiting => {
                     session.missed.clear();
-                    let retry_browse = session.browser.is_some()
-                        && session.ready.is_none()
-                        && session.transient_error
-                        && session.browse_retries < MAX_BROWSE_RETRIES;
-                    if retry_browse && session.automatic.is_none() {
-                        session.browse_retries = session.browse_retries.saturating_add(1);
+                    let waiting = session.waiting();
+                    if waiting && session.automatic.is_none() {
+                        session.unanswered = session.unanswered.saturating_add(1);
                     }
+                    let retry_browse = waiting && asks_again(session.unanswered);
                     session.refresh = !session.paused && (
                         session.automatic.is_some()
                         || retry_browse
@@ -1419,8 +1467,14 @@ async fn run(
         }.await;
         if let Err(e) = result {
             let message = e.to_string();
-            session.transient_error = message == CATALOG_UNREACHABLE;
-            emit(Event::Error { message })?;
+            let mismatch = is_version_mismatch(&e);
+            session.transient_error = !mismatch && message == UNREACHABLE;
+            let event = if mismatch {
+                Event::VersionMismatch { message }
+            } else {
+                Event::Error { message }
+            };
+            emit(event)?;
             if session.active.is_none() {
                 session.idle()?;
             }

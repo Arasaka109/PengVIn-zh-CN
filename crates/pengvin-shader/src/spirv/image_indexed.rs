@@ -656,6 +656,11 @@ impl<'a> LoweringCtx<'a> {
         fn_id
     }
 
+    /// Whether storage texels are read and written coherently here: a helper made for the one does not serve the other.
+    fn coherent_texels(&self) -> bool {
+        !self.b.texel_operands(self.coherent, None).is_empty()
+    }
+
     fn get_or_emit_indexed_img_load_fn(
         &mut self,
         dim_kind: u8,
@@ -668,7 +673,8 @@ impl<'a> LoweringCtx<'a> {
         let is_ms = matches!(dim_kind, 6 | 7);
         let storage = if has_mip || is_ms { Some(false) } else { storage };
         let wide = wide && storage != Some(false);
-        let key = (dim_kind, has_mip, non_uniform, storage, joined || wide);
+        let coherent = storage != Some(false) && self.coherent_texels();
+        let key = (dim_kind, has_mip, non_uniform, storage, joined, wide, coherent);
         if let Some(&fn_id) = self.indexed_img_load_fns.get(&key) {
             return fn_id;
         }
@@ -780,7 +786,7 @@ impl<'a> LoweringCtx<'a> {
     }
 
     fn get_or_emit_indexed_img_store_fn(&mut self, udim: u32, is_ms: bool, non_uniform: bool, joined: bool, wide: bool) -> u32 {
-        let key = (udim, is_ms, non_uniform, joined || wide);
+        let key = (udim, is_ms, non_uniform, joined, wide, self.coherent_texels());
         if let Some(&fn_id) = self.indexed_img_store_fns.get(&key) {
             return fn_id;
         }

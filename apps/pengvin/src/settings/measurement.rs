@@ -113,11 +113,20 @@ pub(crate) fn fitting(applied: BTreeMap<String, String>, room: usize) -> BTreeMa
 
 #[cfg(feature = "launcher")]
 impl Settings {
-    pub(crate) fn check_graphics(config: &str, deps: &Path) -> anyhow::Result<()> {
+    fn measured(config: &str, deps: &Path) -> anyhow::Result<Self> {
         let mut settings = Self::default();
         let layer: SettingsLayer = toml::from_str(config)?;
         settings.apply(&layer, "", &Source::File, &mut Origins::default());
         settings.paths.deps = Place::new(deps);
+        Ok(settings)
+    }
+
+    pub(crate) fn regenerates(config: &str, deps: &Path) -> anyhow::Result<bool> {
+        Ok(Self::measured(config, deps)?.amd_ray_regeneration())
+    }
+
+    pub(crate) fn check_graphics(config: &str, deps: &Path) -> anyhow::Result<()> {
+        let settings = Self::measured(config, deps)?;
         if let Some(step) = crate::setup::pending(&settings).first() {
             anyhow::bail!(step.missing(&settings));
         }

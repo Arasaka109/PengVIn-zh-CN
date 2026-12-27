@@ -149,7 +149,7 @@ pub fn material_word(code: &[u8], opts: &ShaderOptions, words: u32) -> Option<Ma
     if words == 0 || !opts.target.nvk_ir || !opts.target.lane_ir || !opts.target.tunes(20) {
         return None;
     }
-    let raised = caught(|| raise(code, opts, false)).ok()?;
+    let raised = caught(|| raise(code, opts, Names::Slots)).ok()?;
     locality::selector(&raised.f, opts, words)
 }
 
@@ -162,13 +162,24 @@ pub fn translate(code: &[u8], opts: &ShaderOptions) -> Result<CompiledShader, Re
     made
 }
 
+/// How `heap::settle` names what it finds in the title's heap.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Names {
+    /// By slot wherever a wave shares it.
+    Slots,
+    /// Samplers by their index alone, for shaders that pick them lane by lane.
+    ShortSamplers,
+    /// Like `ShortSamplers`, and textures only by their own number, for ray hits that are joined later.
+    Joined,
+}
+
 fn translated(code: &[u8], opts: &ShaderOptions) -> Result<CompiledShader, Refused> {
     let mut plain = !family::runs(opts);
-    let mut short = false;
+    let mut names = Names::Slots;
     family::report(Covered::default());
     loop {
-        match caught(|| lower(raise_as(code, opts, short, plain)?, opts, code, short)) {
-            Err(why) if why.0 == LANE_SAMPLER && !short => short = true,
+        match caught(|| lower(raise_as(code, opts, names, plain)?, opts, code, names != Names::Slots)) {
+            Err(why) if why.0 == LANE_SAMPLER && names == Names::Slots => names = Names::ShortSamplers,
             Err(why) if !plain => {
                 family::regret(&why);
                 plain = true;
@@ -185,11 +196,11 @@ fn caught<T>(make: impl FnOnce() -> Result<T, Refused>) -> Result<T, Refused> {
     })
 }
 
-fn raise(code: &[u8], opts: &ShaderOptions, short: bool) -> Result<Raised, Refused> {
-    raise_as(code, opts, short, !family::runs(opts))
+fn raise(code: &[u8], opts: &ShaderOptions, names: Names) -> Result<Raised, Refused> {
+    raise_as(code, opts, names, !family::runs(opts))
 }
 
-fn raise_as(code: &[u8], opts: &ShaderOptions, short: bool, plain: bool) -> Result<Raised, Refused> {
+fn raise_as(code: &[u8], opts: &ShaderOptions, names: Names, plain: bool) -> Result<Raised, Refused> {
     if opts.strip_custom_ext_for_validation && module(opts) {
         return refuse("a module no validator reads");
     }
@@ -209,7 +220,7 @@ fn raise_as(code: &[u8], opts: &ShaderOptions, short: bool, plain: bool) -> Resu
     let mut together = HashSet::default();
     let mut own = mem::Own::default();
     loop {
-        match woven(code, opts, &insts, &roots, &together, &own, short, plain) {
+        match woven(code, opts, &insts, &roots, &together, &own, names, plain) {
             Ok(made) => return Ok(made),
             Err(Stop::Refused(why)) => return Err(why),
             Err(Stop::Own(more)) => own.extend(more),
@@ -231,7 +242,7 @@ fn woven(
     roots: &crate::spirv::roots::Chosen,
     together: &HashSet<usize>,
     own: &mem::Own,
-    short: bool,
+    names: Names,
     plain: bool,
 ) -> Result<Raised, Stop> {
     let mut lane = build::Lane::new(opts, roots, code);
@@ -312,7 +323,7 @@ fn woven(
     if opts.stage == ShaderStage::Pixel && opts.target.nvidia_sm != 0 && pixel::take_helpers_along(&mut f) {
         f = pass::clean(f);
     }
-    let settled = if opts.texture_mirror() { heap::settle(&mut f, &mut literals, short, !opts.target.tunes(SLOT_CHECKS))? } else { pass::settle_slots(&mut f, &mut literals)? };
+    let settled = if opts.texture_mirror() { heap::settle(&mut f, &mut literals, names, !opts.target.tunes(SLOT_CHECKS))? } else { pass::settle_slots(&mut f, &mut literals)? };
     if settled != 0 {
         f = pass::clean(f);
     }

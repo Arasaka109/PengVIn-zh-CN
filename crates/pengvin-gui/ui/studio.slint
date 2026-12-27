@@ -44,7 +44,7 @@ component IndexList inherits VerticalLayout {
     spacing: Ink.space-3;
     HorizontalLayout { spacing: Ink.space-2;
         Search { hint: root.machines ? Locale.t("Search machines") : root.results ? Locale.t("Search results") : Locale.t("Search experiments"); query <=> root.query; horizontal-stretch: 1; }
-        Select { width: 132px;
+        Select { width: 132px; accessible-label: Locale.t("Filter"); 
             model: root.machines ? [Locale.t("All"), Locale.t("Online"), Locale.t("Running"), Locale.t("Idle"), Locale.t("Offline")]
                 : root.results ? [Locale.t("All"), Locale.t("With data"), Locale.t("Failures"), Locale.t("Still open")]
                 : [Locale.t("All"), Locale.t("Open"), Locale.t("Running"), Locale.t("Waiting"), Locale.t("Completed"), Locale.t("Closed"), Locale.t("Unsigned"), Locale.t("Expired")];
@@ -202,12 +202,12 @@ component Measurements inherits Card {
         if root.measured && !root.single && (!root.entry.device || root.entry.runs.length > 1): HorizontalLayout { spacing: Ink.space-2;
             if root.entry.device: Rectangle { horizontal-stretch: 1; }
             if root.entry.metrics.length == 1 && !root.entry.device: Caption { text: root.entry.metrics[0]; horizontal-stretch: 1; vertical-alignment: center; }
-            if root.entry.metrics.length > 1: Select { horizontal-stretch: 1; model: root.entry.metrics; current-index: root.metric; picked(i) => { root.metric = i; } }
-            if root.entry.runs.length > 1: Select { width: 174px; model: [Locale.t("Latest first"), Locale.t("By GPU"), Locale.t("By CPU"), Locale.t("By driver"), root.compare ? Locale.t("Highest reference") : Locale.t("Highest value")]; current-index: root.sort; picked(i) => { root.sort = i; } }
+            if root.entry.metrics.length > 1: Select { horizontal-stretch: 1; accessible-label: Locale.t("Metric"); model: root.entry.metrics; current-index: root.metric; picked(i) => { root.metric = i; } }
+            if root.entry.runs.length > 1: Select { width: 174px; accessible-label: Locale.t("Sort order");  model: [Locale.t("Latest first"), Locale.t("By GPU"), Locale.t("By CPU"), Locale.t("By driver"), root.compare ? Locale.t("Highest reference") : Locale.t("Highest value")]; current-index: root.sort; picked(i) => { root.sort = i; } }
         }
         if root.compare && root.measured: HorizontalLayout { spacing: Ink.space-3;
             Caption { text: Locale.t("Compare with"); vertical-alignment: center; }
-            Select { horizontal-stretch: 1; model: root.entry.choices; current-index: root.reference; picked(i) => { root.reference = i; } }
+            Select { horizontal-stretch: 1; accessible-label: Locale.t("Compare with"); model: root.entry.choices; current-index: root.reference; picked(i) => { root.reference = i; } }
         }
         if !root.previous && root.entry.samples > 1: VerticalLayout { spacing: Ink.space-2;
             Caption { text: Locale.fill(Locale.t("Median across {count} runs"), "count", root.entry.samples); }

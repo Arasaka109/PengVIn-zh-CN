@@ -189,25 +189,7 @@ pub fn prune(active: &Plan) {
     let protected = (0..active.patches.len())
         .map(|i| active.build_key(i))
         .collect::<Vec<_>>();
-    let mut entries = fs::read_dir(cache(active.driver))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| {
-            let name = e.file_name().into_string().ok()?;
-            if !model::hex(&name, 64) || protected.contains(&name) {
-                return None;
-            }
-            Some((e.metadata().ok()?.modified().ok()?, e.path()))
-        })
-        .collect::<Vec<_>>();
-    entries.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
-    for (_, path) in entries
-        .into_iter()
-        .skip(12usize.saturating_sub(protected.len()))
-    {
-        let _ = fs::remove_dir_all(path);
-    }
+    crate::cache::keep_latest(&cache(active.driver), &protected);
 }
 
 fn checksum(path: &Path) -> Result<String> {

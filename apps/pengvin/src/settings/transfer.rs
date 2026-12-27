@@ -143,7 +143,7 @@ pub fn import(text: &str, resolved: &Resolved) -> Result<Import, String> {
 
 /// Groups pre-selected when sharing a config as text: visual, display, and system settings.
 pub fn default_share_group(group: &str) -> bool {
-    matches!(group, "Display" | "Graphics" | "System")
+    matches!(group, "Display" | "Graphics" | "Quality of Life" | "System")
 }
 
 fn is_url_safe_b64(byte: u8) -> bool {
@@ -203,7 +203,7 @@ fn has_future_share_version(text: &str) -> bool {
 pub fn decode_share(text: &str) -> Result<String, String> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
-        return Err("Paste a config code to import.".to_owned());
+        return Err("Paste settings or open a file to import.".to_owned());
     }
     if let Some(token) = extract_share_token(trimmed) {
         if token.len() > MAX_SHARE_TOKEN {
@@ -227,10 +227,14 @@ pub fn decode_share(text: &str) -> Result<String, String> {
     if has_future_share_version(trimmed) {
         return Err("This config code needs a newer version of PengVIn.".to_owned());
     }
-    if trimmed.parse::<toml::Table>().is_ok() {
-        return Ok(trimmed.to_owned());
+    match trimmed.parse::<toml::Table>() {
+        Ok(_) => Ok(trimmed.to_owned()),
+        // A settings file with a mistake in it, not chat text: say what is wrong with it.
+        Err(error) if trimmed.lines().any(|line| line.trim_start().starts_with('[')) => {
+            Err(format!("This isn’t a settings file: {}", error.message()))
+        }
+        Err(_) => Err("No PengVIn settings found in this text.".to_owned()),
     }
-    Err("No PengVIn config code found in the pasted text.".to_owned())
 }
 
 const SUMMARY_KEYS: &[&str] = &[

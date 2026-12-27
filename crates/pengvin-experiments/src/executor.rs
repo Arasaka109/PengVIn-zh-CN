@@ -1,4 +1,5 @@
 use crate::{
+    bridge,
     cache::Store,
     evidence::{Capture, End, Probe, ReportIssue, Trace},
     model::{
@@ -176,9 +177,11 @@ impl Checkpoint {
 }
 pub(super) struct Build {
     pub(super) mesa: Option<crate::mesa::Artifact>,
+    /// The bridge to AMD Ray Regeneration it runs with, in a setup that starts it.
+    pub(super) bridge: Option<PathBuf>,
     pub(super) binary: PathBuf,
     hash: String,
-    revision: String,
+    pub(super) revision: String,
 }
 impl Build {
     fn read(path: &Path) -> Result<Self> {
@@ -189,6 +192,7 @@ impl Build {
         ensure!(model::hex(&revision, 40), "invalid local build revision");
         Ok(Self {
             mesa: None,
+            bridge: None,
             binary,
             hash,
             revision,
@@ -275,7 +279,7 @@ pub(crate) fn elf_digest(path: &Path, limit: u64, invalid: &'static str) -> Resu
         .to_string())
 }
 
-async fn cancellable<T>(
+pub(crate) async fn cancellable<T>(
     cancel: &mut watch::Receiver<bool>,
     future: impl std::future::Future<Output = T>,
 ) -> Result<T> {
@@ -565,6 +569,37 @@ impl Executor {
         build.mesa = mesa;
         Ok(build)
     }
+    /// The bridge to AMD Ray Regeneration that the build of a setup takes, or None where the setup doesn't start it.
+    async fn bridge(
+        &self,
+        exp: &Experiment,
+        which: usize,
+        build: &Build,
+        failure: &mut Option<Failure>,
+        cancel: &mut watch::Receiver<bool>,
+        progress: &mut impl FnMut(Stage, usize, usize, Option<Tasks>),
+    ) -> Result<Option<PathBuf>> {
+        let config = self.profile.benchmark_config(exp, &exp.config(which))?;
+        if !(self.profile.regenerates)(&config, &self.profile.deps)? {
+            return Ok(None);
+        }
+        *failure = Some(Failure::Build);
+        let total = exp.plan.variants.len();
+        let found = bridge::find(build, &self.profile, cancel)
+            .await
+            .inspect_err(|_| progress(Stage::BuildingBridge, which + 1, total, None))?;
+        if found.is_some() {
+            return Ok(found);
+        }
+        *failure = Some(Failure::Source);
+        progress(Stage::Downloading, which + 1, total, None);
+        let downloads = bridge::download(cancel)
+            .await
+            .context(SourceIssue("Could not download what AMD Ray Regeneration is built from"))?;
+        *failure = Some(Failure::Build);
+        progress(Stage::BuildingBridge, which + 1, total, None);
+        bridge::build(build, &downloads, &self.profile, cancel).await.map(Some)
+    }
     pub async fn execute(
         &self,
         input: &Work<'_, impl Source + ?Sized>,
@@ -699,7 +734,7 @@ impl Executor {
             if builds.contains_key(&index) {
                 continue;
             }
-            let build = self
+            let mut build = self
                 .build(
                     input,
                     index,
@@ -708,6 +743,9 @@ impl Executor {
                     cancel,
                     progress,
                 )
+                .await?;
+            build.bridge = self
+                .bridge(exp, index, &build, &mut result.failure, cancel, progress)
                 .await?;
             builds.insert(index, build);
         }

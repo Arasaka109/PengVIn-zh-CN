@@ -402,6 +402,7 @@ pub(crate) fn measure(
         asked.flags.insert(0, scene::flag(scene));
     }
     let mut layer = SettingsLayer::default();
+    layer.audio.mute = Some(true);
     layer.run.performance_history = Some(true);
     layer.title.mods = Some(None);
     asked.flags.insert(0, Flag::new("measurement", layer));
@@ -573,7 +574,8 @@ fn played(
         if let plan::Note::Files(_, text)
         | plan::Note::DamagedFiles(_, text)
         | plan::Note::Bink(text)
-        | plan::Note::Runtime(_, _, text) = note
+        | plan::Note::Runtime(_, _, text)
+        | plan::Note::MemoryRefused(text) = note
         {
             use std::io::Write;
             let _ = writeln!(&log, "{text}");
@@ -772,7 +774,7 @@ fn played(
         0 => None,
         pid => Some(pid),
     };
-    let kernel = record::kernel_log(&clock::journal(started), &logs.join(format!("{run}.kernel.log")));
+    let kernel = record::kernel_log(&clock::journal(started), &logs.join(format!("{run}.kernel.log")), title_pid);
     let kernel_report = record::scan_kernel(kernel.as_deref(), title_pid, &plan.gpus);
     if kernel_report.compute_dead {
         hung::compute_lost();
@@ -1091,7 +1093,7 @@ pub fn shaders(config: &Config, command: Shaders) -> ExitCode {
             let wanted = if first_uses { Precompile::First } else { Precompile::All };
             precompile::pass(&steps, wanted, Some(&unit), &reporter, None, true).map(|passed| match passed {
                 Passed::Done => ExitCode::SUCCESS,
-                Passed::Failed => ExitCode::FAILURE,
+                Passed::Failed(_) => ExitCode::FAILURE,
                 Passed::Interrupted => ExitCode::from(130),
             })
         }

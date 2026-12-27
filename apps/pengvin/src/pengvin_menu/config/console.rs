@@ -295,7 +295,7 @@ fn validate(sid: u32, settings: &Settings) -> Result<(), String> {
             use shared::NeuralIssue;
             if let Some(issue) = gpu_caps::neural_issue() {
                 let reason = match issue {
-                    NeuralIssue::Gpu => "Requires an AMD Radeon RX 9000 card on RADV.",
+                    NeuralIssue::Gpu => "Requires an AMD Radeon RX 7000 or RX 9000 card on RADV.",
                     NeuralIssue::Model => "Install the DLSSNR-AMD model and restart.",
                 };
                 return Err(reason.into());

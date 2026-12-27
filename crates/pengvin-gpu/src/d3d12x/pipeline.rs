@@ -328,7 +328,7 @@ impl Targets {
         self.samples == 1
             && (self.count == 0 && matches!(self.depth, VK_FORMAT_D16_UNORM | VK_FORMAT_D32_SFLOAT_S8_UINT)
                 || self.count == 6 && self.depth == VK_FORMAT_D32_SFLOAT_S8_UINT
-                    && matches!(gfx, pengvin_shader::HostGfx::Gfx10_3 | pengvin_shader::HostGfx::Gfx11))
+                    && matches!(gfx, pengvin_shader::HostGfx::Gfx11))
     }
 }
 
@@ -2280,10 +2280,10 @@ pub(crate) fn probe_programs(pso: &PipelineState, metas: &[(HwStage, &[u8])]) {
     }
 }
 
-fn used_in_title(stages: &[MadeStage], programs: &str, kind: &str, variant: impl FnOnce() -> [u8; 32]) {
+fn used_in_title(stages: &[MadeStage], own: bool, programs: &str, kind: &str, variant: impl FnOnce() -> [u8; 32]) {
     probe_stages(stages);
     let key = variant();
-    keep_after_title(stages, key);
+    keep_after_title(stages, own, key);
     let mut variant = Some(|| key);
     let mut journal: Option<(String, &'static str)> = None;
     let ahead = super::compiler::working_ahead();
@@ -2320,7 +2320,8 @@ fn used_in_title(stages: &[MadeStage], programs: &str, kind: &str, variant: impl
 /// A stage the title's thread had to make (`Compiled`, or `DeltaBinary` or `Shared` under a new key) is
 /// written to the object store on a compiler worker, so the next start finds it as `Binary`.
 /// The precompile cannot rebuild these: they come from programs it has no source for (#1576).
-fn keep_after_title(stages: &[MadeStage], variant: [u8; 32]) {
+/// A variant without all of its `own` stages is not noted as ready: the next precompile still has to make them.
+fn keep_after_title(stages: &[MadeStage], own: bool, variant: [u8; 32]) {
     let waits = stages.iter().map(|s| (*s.object.key(), s.took.as_micros() as u64));
     let Some(observed) = super::objects::warm::observe(variant, waits) else {
         return;
@@ -2338,7 +2339,9 @@ fn keep_after_title(stages: &[MadeStage], variant: [u8; 32]) {
             tracing::warn!(%why, "a stage the title's thread made was not stored: the next start makes it again");
         } else if let Some(catalog) = &vk.object_store.catalog {
             let objects: Vec<_> = observed.stages.iter().map(|(key, _)| *key).collect();
-            catalog.job(&variant, &objects, 0, super::object_store::catalog::Outcome::Ready);
+            if own {
+                catalog.job(&variant, &objects, 0, super::object_store::catalog::Outcome::Ready);
+            }
             catalog.learn(&variant, &observed);
         }
     });
@@ -2592,7 +2595,7 @@ fn use_merged(
     let bound = stored.and_then(|(object, made)| {
         let bound = Bound::merged(Arc::clone(&object), variant)?;
         let stage = MadeStage { object, made, took: started.elapsed(), program };
-        used_in_title(&[stage], &format!("{program:08x}"), "merged compute", || compute_key_from_hash(&input.translation, counted));
+        used_in_title(&[stage], true, &format!("{program:08x}"), "merged compute", || compute_key_from_hash(&input.translation, counted));
         Ok(bound)
     });
     match bound {
@@ -2658,6 +2661,7 @@ fn use_compute(cs: &CompactCompute, counted: bool, source: Option<&super::first_
     let stage = stage.ok()?;
     used_in_title(
         std::slice::from_ref(&stage),
+        true,
         &format!("{:08x}", cs.code.program_id()),
         if counted { "compute, counted dispatch" } else { "compute" },
         || recipe.key(),
@@ -3170,6 +3174,17 @@ impl<'a> Linked<'a> {
         self.key = self.recipe.translation();
     }
 
+    /// The channels the pixel stage leaves out because its targets do not keep them.
+    fn unused(&self) -> Option<u32> {
+        let unused = self.recipe.options.ps_unused_channels;
+        (self.recipe.stage == HwStage::Ps && unused != 0).then_some(unused)
+    }
+
+    fn set_unused(&mut self, unused: u32) {
+        self.recipe.options.ps_unused_channels = unused;
+        self.key = self.recipe.translation();
+    }
+
     fn stream(&mut self) {
         self.recipe.options.target.mesh_via_compute = true;
         if self.recipe.stage == HwStage::Ms {
@@ -3625,6 +3640,21 @@ struct Staging<'a> {
     leaves: Option<[usize; 2]>,
     steps: Option<[usize; 2]>,
     fills_rect: bool,
+    /// Its pixel stage is another's that is ready ([`Self::ready_wider`]).
+    stands_in: bool,
+}
+
+/// The channels the title's six material targets do not keep: without their last one, and for either format of the fifth.
+const MATERIAL_UNUSED: [u32; 3] = [0xfffc_0000, 0xff0c_0000, 0xff00_0000];
+
+/// What a pixel stage may leave out instead of `unused` channels, most first: what the title's material targets do not
+/// keep, then nothing of the first n targets, for each n.
+fn wider(unused: u32) -> impl Iterator<Item = u32> {
+    let materials = MATERIAL_UNUSED.into_iter().filter(move |left| left & !unused == 0);
+    let after = (0..8u32).filter(move |target| unused >> (4 * target) & 0xf != 0)
+        .map(move |target| unused & u32::MAX.checked_shl(4 * target + 4).unwrap_or(0))
+        .filter(|left| !MATERIAL_UNUSED.contains(left));
+    materials.filter(move |&left| left != unused).chain(after)
 }
 
 fn another<'a>(recipe: &Recipe<'a>) -> Recipe<'a> {
@@ -3653,6 +3683,72 @@ fn rect_corners(stages: &[Linked<'_>], state: &FixedState) -> Option<usize> {
     .then_some(vertex)
 }
 
+fn rdna2_32bit_blend_safe(format: u32) -> bool {
+    use crate::vk::ffi::*;
+    matches!(
+        format,
+        VK_FORMAT_R32_SFLOAT
+            | VK_FORMAT_R32_UINT
+            | VK_FORMAT_R32_SINT
+            | VK_FORMAT_R32G32_SFLOAT
+            | VK_FORMAT_R32G32_UINT
+            | VK_FORMAT_R32G32_SINT
+            | VK_FORMAT_R32G32B32_SFLOAT
+            | VK_FORMAT_R32G32B32_UINT
+            | VK_FORMAT_R32G32B32_SINT
+            | VK_FORMAT_R32G32B32A32_SFLOAT
+            | VK_FORMAT_R32G32B32A32_UINT
+            | VK_FORMAT_R32G32B32A32_SINT
+            | VK_FORMAT_R16_UNORM
+            | VK_FORMAT_R16_SNORM
+            | VK_FORMAT_R16G16_UNORM
+            | VK_FORMAT_R16G16_SNORM
+            | VK_FORMAT_R16G16B16A16_UNORM
+            | VK_FORMAT_R16G16B16A16_SNORM
+    )
+}
+
+fn spi_col_format_for_dxgi(dxgi: u32, blended: bool, uses_alpha: bool) -> u32 {
+    match dxgi {
+        9 | 10 | 23 | 24 | 26..=29 | 31 | 33 | 34 | 48 | 49 | 51 | 53 | 54 | 60 | 61 | 63 | 65 | 67
+        | 85..=93 | 115..=117 | 189 | 190 => 4, // FP16_ABGR
+        12 | 25 | 30 | 36 | 50 | 57 | 62 | 191 => 7, // UINT16_ABGR
+        14 | 32 | 38 | 52 | 59 | 64 => 8,            // SINT16_ABGR
+        11 | 35 | 56 if !blended => 5,               // UNORM16_ABGR
+        13 | 37 | 58 if !blended => 6,               // SNORM16_ABGR
+        56 | 58 => if uses_alpha { 3 } else { 1 },   // 32_AR / 32_R
+        35 | 37 => if uses_alpha { 9 } else { 2 },   // 32_ABGR / 32_GR
+        1..=8 | 11 | 13 | 15..=19 | 39 | 41..=44 => 9, // 32_ABGR
+        _ => 0,
+    }
+}
+
+fn target_export_formats(state: &FixedState) -> ([u32; 8], bool) {
+    let independent = u32_at(&state.blend, 4) != 0;
+    let count = state.rtv_count.min(8) as usize;
+    let dual = count != 0
+        && blend_enabled(u32_at(&state.blend, 8), backend::dxgi_to_vk_format(state.rtv_formats[0]))
+        && [2, 3, 5, 6].into_iter().any(|i| (16..=19).contains(&u32_at(&state.blend, 8 + 4 * i)));
+    let formats = std::array::from_fn(|k| {
+        if k >= count {
+            return 0;
+        }
+        let dxgi = state.rtv_formats[k];
+        if dxgi == 0 {
+            return 0;
+        }
+        let at = 8 + 40 * if independent { k } else { 0 };
+        let blended = blend_enabled(u32_at(&state.blend, at), backend::dxgi_to_vk_format(dxgi));
+        let uses_alpha = (k == 0 && state.alpha_to_coverage())
+            || (blended
+                && [2, 3, 5, 6]
+                    .into_iter()
+                    .any(|i| matches!(u32_at(&state.blend, at + 4 * i), 5 | 6 | 11 | 18 | 19)));
+        spi_col_format_for_dxgi(dxgi, blended, uses_alpha)
+    });
+    (formats, dual)
+}
+
 fn color_fits(kind: u32, format: u32) -> bool {
     const UNORM: [u32; 20] = [2, 3, 4, 5, 6, 7, 8, 9, 16, 23, 30, 37, 44, 51, 58, 64, 70, 77, 84, 91];
     const SNORM: [u32; 13] = [10, 17, 24, 31, 38, 45, 52, 59, 65, 71, 78, 85, 92];
@@ -3674,7 +3770,40 @@ fn pixel_recodes(opts: &pengvin_shader::ShaderOptions, state: &FixedState, targe
             format == 0 || color_fits(opts.ps_col_format >> (4 * k) & 15, format)
         })
     });
-    fits && !(state.alpha_to_coverage() && opts.ps_z_format != 0)
+    let rdna2 = opts.target.gfx == pengvin_shader::HostGfx::Gfx10_3;
+    let independent = u32_at(&state.blend, 4) != 0;
+    let blends = |target: usize, format: u32| {
+        let at = 8 + 40 * if independent { target } else { 0 };
+        blend_enabled(u32_at(&state.blend, at), format)
+    };
+    let is_32bit = |kind: u32| matches!(kind, 1..=3 | 9);
+    // On RDNA 2, 32-bit color exports (32_R/32_GR/32_AR/32_ABGR) blending into 8/10/11/16F
+    // targets corrupt odd pixels. Undeclared container pixel shaders default to 32_ABGR, so
+    // require SPIR-V whenever a blended unsafe target would receive a 32-bit export
+    // (including dual-source blending into target 0).
+    let rdna2_blend_safe = !rdna2
+        || if opts.ps_col_format | opts.ps_shader_mask | opts.ps_z_format == 0 {
+            (0..usize::from(targets.count.min(8))).all(|t| {
+                let format = targets.colors[t];
+                format == 0 || !blends(t, format) || rdna2_32bit_blend_safe(format)
+            })
+        } else if opts.ps_dual_source {
+            let format = targets.colors[0];
+            format == 0
+                || !blends(0, format)
+                || rdna2_32bit_blend_safe(format)
+                || (0..2).all(|k| !is_32bit(opts.ps_col_format >> (4 * k) & 15))
+        } else {
+            slots.iter().enumerate().all(|(k, slot)| {
+                slot.is_none_or(|target| {
+                    let t = usize::from(target);
+                    let format = targets.colors[t];
+                    let kind = opts.ps_col_format >> (4 * k) & 15;
+                    format == 0 || !is_32bit(kind) || !blends(t, format) || rdna2_32bit_blend_safe(format)
+                })
+            })
+        };
+    fits && rdna2_blend_safe && !(state.alpha_to_coverage() && opts.ps_z_format != 0)
 }
 
 fn pair_recodes(stages: &mut [Linked<'_>], state: &FixedState, targets: &Targets) {
@@ -3682,13 +3811,6 @@ fn pair_recodes(stages: &mut [Linked<'_>], state: &FixedState, targets: &Targets
         return;
     }
     if targets.rect || targets.masked && stages.iter().any(|s| s.recipe.options.target.quad_mask_word) {
-        return stages.iter_mut().for_each(Linked::translate);
-    }
-    // Recoded VS+PS passes corrupt pause-menu/submenu transitions with a checkerboard on RDNA 2;
-    // translate VS pipelines there while keeping CS and 3D MS+PS recoded.
-    if stages.iter().any(|s| s.recipe.stage == HwStage::Vs)
-        && stages.iter().any(|s| s.recipe.options.target.gfx == pengvin_shader::HostGfx::Gfx10_3)
-    {
         return stages.iter_mut().for_each(Linked::translate);
     }
     let pixel = stages.iter().position(|s| s.recipe.stage == HwStage::Ps);
@@ -3748,7 +3870,7 @@ impl<'a> Staging<'a> {
             staged[at].fill_rect();
         }
         let mut made = Self {
-            mip_bias, programs, state, targets: *targets, staged, leaves: None, steps: None, fills_rect: corners.is_some(),
+            mip_bias, programs, state, targets: *targets, staged, leaves: None, steps: None, fills_rect: corners.is_some(), stands_in: false,
         };
         if made.by_compute(false) {
             made.staged.iter_mut().for_each(Linked::stream);
@@ -3830,6 +3952,29 @@ impl<'a> Staging<'a> {
         again.staged.iter_mut().for_each(Linked::relink);
         again.staged.iter_mut().for_each(Linked::translate);
         Some(again)
+    }
+
+    /// The same pipeline with a pixel stage that leaves out less than this one could and is ready, where this one's
+    /// own is not: the draw does not wait for a compile, not even for one begun just ahead of it. Such a stage draws
+    /// the same: it also works out channels the targets do not keep. The title draws material shaders into their first
+    /// target alone, and the precompile makes them for all six. The next precompile makes this one's own, from the journal.
+    fn ready_wider(&self) -> Option<Self> {
+        if !backend::shader_target().nvk_ir || objects::warm::background() {
+            return None;
+        }
+        let at = self.staged.iter().position(|s| s.unused().is_some()).filter(|_| self.leaves.is_none())?;
+        let vk = backend::get()?;
+        let ready = |staging: &Self| {
+            staging.plan(vk).iter().find(|p| p.source == Source::Title(at)).is_some_and(|p| objects::warm::current_ready(vk, &p.input))
+        };
+        if ready(self) {
+            return None;
+        }
+        let mut again = Self { stands_in: true, ..Self::new(self.programs, self.state, &self.targets, self.mip_bias) };
+        wider(self.staged[at].unused()?).any(|unused| {
+            again.staged[at].set_unused(unused);
+            ready(&again)
+        }).then_some(again)
     }
 
     fn streamed(&self) -> Option<Self> {
@@ -4036,7 +4181,8 @@ impl<'a> Staging<'a> {
     }
 
     fn bind(&self, template: &GraphicsTemplate, key: [u8; 32]) -> Option<Bound> {
-        self.bind_own(template, key)
+        self.ready_wider().and_then(|again| again.bind_own(template, key))
+            .or_else(|| self.bind_own(template, key))
             .or_else(|| self.translated()?.bind_own(template, key))
             .or_else(|| self.streamed()?.bind_own(template, key))
     }
@@ -4063,7 +4209,7 @@ impl<'a> Staging<'a> {
             None
         };
         let ids: Vec<String> = programs.iter().map(|(_, code, _)| format!("{:08x}", code.program_id())).collect();
-        used_in_title(&stages, &ids.join("/"), "graphics", || key);
+        used_in_title(&stages, !self.stands_in, &ids.join("/"), "graphics", || key);
         let stream = stream.map(|(at, layout)| (layout, stages.remove(at).object));
         let program_ids = std::array::from_fn(|k| programs.get(k).map_or(0, |(_, code, _)| code.program_id()));
         let leaves = leaves.and_then(|(lay, shade)| {
@@ -4569,7 +4715,7 @@ fn mesh_batch_allowed(
     match stages.as_slice() {
         [(HwStage::Ms, code, ms)] => grid(code, ms, None),
         [(HwStage::Ms, code, ms), (HwStage::Ps, frag, ps)]
-        | [(HwStage::Ps, frag, ps), (HwStage::Ms, code, ms)] if shared_multi_draw && matches!(host_gfx, Gfx10_3 | Gfx11) => {
+        | [(HwStage::Ps, frag, ps), (HwStage::Ms, code, ms)] if shared_multi_draw && matches!(host_gfx, Gfx11) => {
             grid(code, ms, Some((frag, ps)))
         }
         _ => false,
@@ -4657,12 +4803,13 @@ fn graphics_from_containers(
     state: FixedState,
     for_title: bool,
 ) -> Result<PipelineState, String> {
-    build_graphics_pso(container_stages(containers, layout, for_title)?, state, for_title)
+    build_graphics_pso(container_stages(containers, layout, &state, for_title)?, state, for_title)
 }
 
 fn container_stages(
     containers: [Option<&[u8]>; 6],
     layout: &[InputElement],
+    state: &FixedState,
     for_title: bool,
 ) -> Result<Stages, String> {
     use crate::frame::{UrgentWork, benchmark_urgent_work};
@@ -4720,19 +4867,26 @@ fn container_stages(
             stages[*ps].2.ps_input_cntl = cntl;
         }
     }
-    if let (Some((ms, mesh, mesh_bytes)), Some((ps, pixel, pixel_bytes))) = (mesh, pixel) {
+    if let (Some((ms, mesh, mesh_bytes)), Some((ps, pixel, pixel_bytes))) = (mesh, &pixel) {
         let mesh_container = pengvin_shader::Container::parse(mesh_bytes).map_err(|e| e.to_string())?;
         let pixel_container = pengvin_shader::Container::parse(pixel_bytes).map_err(|e| e.to_string())?;
-        if let Some(link) = pengvin_shader::linkage::mesh_pixel_link(&mesh_container, &mesh, &pixel_container, &pixel).map_err(|e| e.to_string())? {
+        if let Some(link) = pengvin_shader::linkage::mesh_pixel_link(&mesh_container, &mesh, &pixel_container, pixel).map_err(|e| e.to_string())? {
             if for_title {
                 benchmark_urgent_work(UrgentWork::Link);
             }
             stages[ms].2.ps_input_cntl = link.input_cntl.clone();
             stages[ms].2.ps_in_control = link.in_control;
             stages[ms].2.vs_out_config = link.vs_out_config;
-            stages[ps].1 = link.pixel_code;
-            stages[ps].2.ps_input_cntl = link.input_cntl;
-            stages[ps].2.ps_in_control = link.in_control;
+            stages[*ps].1 = link.pixel_code;
+            stages[*ps].2.ps_input_cntl = link.input_cntl;
+            stages[*ps].2.ps_in_control = link.in_control;
+        }
+    }
+    if let Some((ps, pixel, _)) = pixel {
+        let (target_formats, dual) = target_export_formats(state);
+        if let Some((col, mask)) = pixel.apply_export_patches(&mut stages[ps].1, &target_formats, dual) {
+            stages[ps].2.ps_col_format = col;
+            stages[ps].2.ps_shader_mask = mask;
         }
     }
     Ok(stages)
@@ -4991,7 +5145,7 @@ pub(crate) fn from_containers(entry: &PipelineState, containers: [Option<&[u8]>;
 /// NVK has no code for a vertex shader whose out-of-line fetch `layout` does not link, so the
 /// precompile makes the other stages without it.
 fn graphics_from_files(containers: [Option<&[u8]>; 6], layout: &[InputElement], state: FixedState) -> Result<PipelineState, String> {
-    let mut stages = container_stages(containers, layout, false)?;
+    let mut stages = container_stages(containers, layout, &state, false)?;
     if backend::shader_target().nvk_ir {
         stages.retain(|(stage, code, _)| *stage != HwStage::Vs || !calls_its_fetch(code));
     }
@@ -5302,7 +5456,7 @@ fn stream_pso(stream: &Stream, for_title: bool) -> Result<StreamPso, String> {
             .map(StreamPso::Compute)
             .ok_or_else(|| "missing CS in stream".to_string());
     }
-    let mut stages = container_stages(std::array::from_fn(|k| stream.containers[k]), &stream.layout, for_title)?;
+    let mut stages = container_stages(std::array::from_fn(|k| stream.containers[k]), &stream.layout, &stream.state, for_title)?;
     if let Some(task) = stream.containers[7] {
         let programs = container_programs(task)?;
         let task = pick(&programs, &[HwStage::As])

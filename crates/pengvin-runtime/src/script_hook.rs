@@ -55,6 +55,7 @@ pub(crate) enum Native {
     RequestCollisionAtCoord,
     HasCollisionLoadedAroundEntity,
     SetMaxWantedLevel,
+    SetEveryoneIgnorePlayer,
     SetEntityInvincible,
     GetGameTimer,
     StartPlayerTeleport,
@@ -211,7 +212,7 @@ pub(crate) enum Native {
 }
 
 /// The last four are the engine's own teleport; their ids were read in their handlers, which have the usual shape.
-pub(crate) const NATIVES: [(Native, &str, u64, usize); 17] = [
+pub(crate) const NATIVES: [(Native, &str, u64, usize); 18] = [
     (
         Native::PlayerPedId,
         "PLAYER_PED_ID",
@@ -259,6 +260,12 @@ pub(crate) const NATIVES: [(Native, &str, u64, usize); 17] = [
         "CLEAR_PLAYER_WANTED_LEVEL",
         0x6D73_8559_B1B4_6693,
         0x3E8_3400,
+    ),
+    (
+        Native::SetEveryoneIgnorePlayer,
+        "SET_EVERYONE_IGNORE_PLAYER",
+        0x76DA_47AD_CB9C_F589,
+        0x3E9_0490,
     ),
     (
         Native::SetEntityInvincible,

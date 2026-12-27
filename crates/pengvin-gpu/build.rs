@@ -381,6 +381,7 @@ fn builtins(jobs: &mut Vec<Job<'static>>) {
     }
     println!("cargo:rerun-if-changed=src/external/reflection.glsl");
     println!("cargo:rerun-if-changed=src/external/fog_pixels.glsl");
+    println!("cargo:rerun-if-changed=src/external/strands.glsl");
     println!("cargo:rerun-if-changed=src/external/raw.comp");
     println!("cargo:rerun-if-changed=src/d3d12x/light_cache/common.glsl");
     println!("cargo:rerun-if-changed=src/d3d12x/light_cache/recall.glsl");
@@ -407,6 +408,20 @@ fn builtins(jobs: &mut Vec<Job<'static>>) {
             compile(name, source, &[], defines);
         }));
     }
+    // Window glass and car paint, as with AMD Ray Regeneration.
+    println!("cargo:rerun-if-changed=../../apps/pengvin/src/setup/rr");
+    println!("cargo:rerun-if-changed=src/external/window_glass.comp");
+    for (name, source) in [
+        ("window_glass_panes", "src/external/window_glass.comp"),
+        ("window_glass_frost", "../../apps/pengvin/src/setup/rr/frost.comp"),
+        ("window_glass_glazing", "../../apps/pengvin/src/setup/rr/glazing.comp"),
+        ("window_glass_haze", "../../apps/pengvin/src/setup/rr/haze.comp"),
+        ("window_glass_window", "../../apps/pengvin/src/setup/rr/window.comp"),
+        ("car_paint_bare", "../../apps/pengvin/src/setup/rr/bare.comp"),
+        ("car_paint_paint", "../../apps/pengvin/src/setup/rr/paint.comp"),
+    ] {
+        jobs.push(Box::new(move || drop(compile(name, source, &[], &[]))));
+    }
     println!("cargo:rerun-if-changed=src/external/sanitize.comp");
     for (name, define) in [("sanitize_colour", "-DCOLOUR"), ("sanitize_motion", "-DMOTION")] {
         jobs.push(Box::new(move || {
@@ -415,6 +430,9 @@ fn builtins(jobs: &mut Vec<Job<'static>>) {
     }
     jobs.push(Box::new(|| {
         compile("steady_sanitized", "src/external/steady.comp", &[], &["-DSANITIZE"]);
+    }));
+    jobs.push(Box::new(|| {
+        compile("steady_strands", "src/external/steady.comp", &[], &["-DSANITIZE", "-DSTRANDS"]);
     }));
     println!("cargo:rerun-if-changed=src/d3d12x/changed_rows.comp");
     for (name, bytes) in [
@@ -449,6 +467,7 @@ fn builtins(jobs: &mut Vec<Job<'static>>) {
         ("external", "layers"),
         ("external", "steady"),
         ("external", "thin"),
+        ("external", "uncovered"),
         ("external", "fog"),
         ("external", "fog_rays"),
         ("external", "fog_lamps"),

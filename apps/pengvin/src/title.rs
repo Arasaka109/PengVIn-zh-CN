@@ -725,6 +725,8 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
         }
         // SAFETY: as above.
         unsafe { pengvin_game::phone_exposure::install(base, size) };
+        // SAFETY: as above.
+        unsafe { pengvin_game::phone_navigation::install(base, size) };
         if let Err(left) = unsafe { pengvin_game::first_person::apply_view_key(base, size) } {
             anyhow::bail!("camera key: a failed write left the title's code patched or writable: {left}");
         }
@@ -1080,6 +1082,7 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
     }
     let display = &settings.display;
     pengvin_gpu::d3d12x::clean_detail_changes(display.clean_detail_changes);
+    pengvin_gpu::external::smoother_hair(display.smoother_hair);
     crate::vignette::set(display.vignette);
     pengvin_gpu::vk::compose::grade::set(display.colour_filter);
     pengvin_gpu::external::rr::edit_glass(|glass| {
@@ -1088,6 +1091,7 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
     pengvin_gpu::external::rr::edit_paint(|paint| (paint.on, paint.strength) = (display.car_paint, display.car_paint_strength.get()));
     pengvin_gpu::external::water::set(display.water_filter);
     pengvin_gpu::external::water::set_stronger(display.stronger_water_reflections);
+    pengvin_gpu::external::uncovered::set(display.cleaner_uncovered_ground);
     display.fog_smoothing.apply();
     display.menu_frame_rate.apply();
     if display.colour_filter {
@@ -1158,6 +1162,10 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
         }
     } else {
         println!("slot2          full heap ({slot2_reason}, local_vram_mib={local_vram_mib:?})");
+    }
+    // SAFETY: as for slot 2.
+    if let Some(Err(refused)) = hooks.and_then(|h| h.start_heaps).map(|s| unsafe { crate::start_heaps::place(base, &s) }) {
+        println!("start heaps    backed whole: {refused}");
     }
     if dev.marks || crate::benchmark::round::title::asked() {
         match hooks.and_then(|h| h.render_phases) {

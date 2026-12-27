@@ -196,7 +196,7 @@ pub fn scan_kernel(kernel: Option<&Path>, title_pid: Option<u32>, gpus: &[Gpu]) 
     parse_kernel(&String::from_utf8_lossy(&bytes), title_pid, &gpu_pcis)
 }
 
-fn parse_kernel(text: &str, title_pid: Option<u32>, gpu_pcis: &[String]) -> KernelReport {
+pub(crate) fn parse_kernel(text: &str, title_pid: Option<u32>, gpu_pcis: &[String]) -> KernelReport {
     let mut report = KernelReport::default();
     let mut pending = None;
     let mut stuck = false;
@@ -498,14 +498,15 @@ fn has_entries(log: &[u8]) -> bool {
         .any(|line| !line.is_empty() && !line.starts_with(b"-- "))
 }
 
-pub fn kernel_log(since: &str, to: &Path) -> Option<PathBuf> {
-    let journal = ["journalctl", "-k", "--since", since, "--no-pager"];
+pub fn kernel_log(since: &str, to: &Path, title_pid: Option<u32>) -> Option<PathBuf> {
+    let journal = ["journalctl", "-k", "--since", since, "--no-pager", "--no-hostname"];
     let told = |command: &[&str]| printed(command).filter(|log| has_entries(log));
     let bytes = told(&journal)
         .or_else(|| told(&["journalctl", "-k", "-n", "1", "--no-pager"]).map(|_| Vec::new()))
         .or_else(|| printed(&["dmesg", "--time-format", "iso", "--since", since]))
         .or_else(|| sudo(&journal))?;
-    std::fs::write(to, bytes).ok()?;
+    let read = |log: &str| crate::diagnostics::gpu::read(log, title_pid);
+    std::fs::write(to, crate::identity::without_private(&bytes, read)).ok()?;
     Some(to.to_path_buf())
 }
 
