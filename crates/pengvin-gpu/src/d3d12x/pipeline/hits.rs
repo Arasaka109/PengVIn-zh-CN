@@ -419,7 +419,9 @@ fn group() {
             compiler::joined_hits();
             seat(&family);
             members.iter().filter(|member| family.members.contains(&member.key)).for_each(|member| member.forget());
-            remember(&members.iter().filter(|member| family.members.contains(&member.key)).map(|member| member.id).collect::<Vec<_>>());
+            // by the title's own code: `member.id` also counts our patches, and the shader preparation looks the programs up without them
+            let taken = members.iter().filter(|member| family.members.contains(&member.key));
+            remember(&taken.map(|member| member.program.code.program_id()).collect::<Vec<_>>());
             tracing::info!(ids = ids(&members), programs = family.members.len(), of = members.len(), took = ?started.elapsed(), "ray hits of many materials share a shader");
         }
         Ok(None) => {

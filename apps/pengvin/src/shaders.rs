@@ -64,6 +64,7 @@ pub fn step(handoff: StepHandoff, channel: &Channel) -> ExitCode {
     }
     pengvin_gpu::d3d12x::raindrops::set(handoff.settings.display.clearer_rain);
     pengvin_gpu::d3d12x::highlights::set(handoff.settings.display.softer_highlights);
+    pengvin_gpu::d3d12x::road_detail::set(handoff.settings.reconstructs_rays());
     if handoff.settings.smooths_reflection_shadows() {
         pengvin_shader::hit_sun::smoothen();
     }

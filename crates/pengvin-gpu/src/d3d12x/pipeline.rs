@@ -609,6 +609,7 @@ struct GraphicsTemplate {
     programs: GraphicsPrograms,
     state: FixedStateRef,
     imposters: bool,
+    roads: bool,
     first: OnceLock<Box<Variant>>,
 }
 
@@ -1198,8 +1199,8 @@ impl Drop for Held {
 
 impl GraphicsTemplate {
     fn new(draw_offsets: [u32; 2], tables: Arc<super::crumbs::Tables>, programs: GraphicsPrograms, state: FixedStateRef) -> Self {
-        let imposters = programs.iter()
-            .any(|(stage, code, _)| *stage == HwStage::Ps && super::imposters::drawn_by(code.program_id()));
+        let pixels = |drawn_by: fn(u32) -> bool| programs.iter().any(|(stage, code, _)| *stage == HwStage::Ps && drawn_by(code.program_id()));
+        let (imposters, roads) = (pixels(super::imposters::drawn_by), pixels(super::road_detail::drawn_by));
         Self {
             draw_offsets,
             tables,
@@ -1207,12 +1208,19 @@ impl GraphicsTemplate {
             programs,
             state,
             imposters,
+            roads,
             first: OnceLock::new(),
         }
     }
 
     fn mip_bias(&self) -> i16 {
-        if self.imposters { super::imposters::mip_bias() } else { 0 }
+        if self.imposters {
+            super::imposters::mip_bias()
+        } else if self.roads {
+            super::road_detail::mip_bias()
+        } else {
+            0
+        }
     }
 
     fn staging(&self, targets: &Targets) -> Staging<'_> {

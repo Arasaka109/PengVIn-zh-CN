@@ -2347,6 +2347,7 @@ impl<'a> Recipe<'a> {
             .or_else(|| super::hit_cutouts::take_turns(self.id, &self.code))
             .or_else(|| super::fog_tiles::keep_on_screen(self.id, &self.code))
             .or_else(|| super::water_detail::keep(self.id, &self.code))
+            .or_else(|| super::cables::keep_whole(self.id, &self.code))
             .map_or(Program::Title, Program::Corrected);
     }
 
@@ -2625,6 +2626,7 @@ fn options_for(id: u32, code: &[u8], stage: HwStage, input: StageInputs) -> Shad
         long_sun_depth: super::c2::long_program(id),
         tree_fade: pengvin_shader::spirv::tree_cull(id, code),
         child_fade: pengvin_shader::spirv::child_cull(id, code),
+        softer: super::road_detail::softer(id, input.mip_bias),
         sun_alpha: super::pro_shadows::sun_alpha(id),
         sun_alpha_full: super::pro_shadows::sun_alpha(id) && super::sun_rays::every_pixel(id),
         raw_reflections: crate::external::raw::offered() && pengvin_shader::spirv::raw_reflection_program(id)

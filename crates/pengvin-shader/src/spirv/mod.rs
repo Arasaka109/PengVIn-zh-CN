@@ -615,6 +615,8 @@ pub struct ShaderOptions {
     /// Blend the packed tree billboard at its near edge when mesh range is extended.
     pub tree_fade: bool,
     pub child_fade: bool,
+    /// How many eighths of a mip level softer a pixel program reads its textures, where the pixels pick the level.
+    pub softer: u8,
     /// Alpha-test the leaves the sun shadow rays meet, as the PS5 Pro does (`sun_alpha`).
     pub sun_alpha: bool,
     /// That test reads the texture at its full size, not at the size of the sun's cone. For shadows nothing blurs, where
@@ -774,6 +776,7 @@ impl std::hash::Hash for ShaderOptions {
             pixel_reads,
             separate_sun_depth,
             long_sun_depth,
+            softer,
             tree_fade,
             child_fade,
             sun_alpha,
@@ -809,6 +812,10 @@ impl std::hash::Hash for ShaderOptions {
             state.write(b"tree-billboard-handoff-v9");
             state.write_u32(PACKED_SLOTS);
             state.write_u32(PACKED_PROBES);
+        }
+        if *softer != 0 {
+            state.write(b"softer-textures-v1");
+            state.write_u8(*softer);
         }
         if *long_sun_depth {
             state.write(b"sun-c3-handoff-v5");
@@ -1203,6 +1210,7 @@ impl Default for ShaderOptions {
             long_sun_depth: false,
             tree_fade: false,
             child_fade: false,
+            softer: 0,
             sun_alpha: false,
             sun_alpha_full: false,
             raw_reflections: false,

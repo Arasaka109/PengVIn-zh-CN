@@ -1030,6 +1030,9 @@ impl Machine {
             }
         }
         self.ticks += 1;
+        if self.sw.what == "tour" && !matches!(self.phase, Phase::Wait | Phase::Done) {
+            super::keep_police_away(self.ticks, world);
+        }
         self.step(frame, world);
     }
 

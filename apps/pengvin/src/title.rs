@@ -124,7 +124,7 @@ fn update_benchmark_results_export(run_id: &str, export: ResultsExport) {
 #[derive(Clone, Copy)]
 pub enum Mode {
     Bind { imports: bool },
-    Execute { play: bool },
+    Execute { play: bool, unattended: bool },
 }
 
 fn check_cpu_features_with(has_avx2: bool) -> Result<()> {
@@ -213,6 +213,13 @@ fn finish_play() {
 fn scene_run() -> bool {
     let settings = pengvin_runtime::settings::settings();
     settings.script.as_ref().is_some_and(|script| matches!(script.route, pengvin_runtime::route::Route::Scene(_)))
+}
+
+/// Whether a route drives the whole run. After `here` or a teleport the player may play on, and wants autosaves.
+fn measured_route() -> bool {
+    use pengvin_runtime::route::Route;
+    let settings = pengvin_runtime::settings::settings();
+    settings.script.as_ref().is_some_and(|script| !matches!(script.route, Route::Here | Route::Teleport(_)))
 }
 
 fn route_run() -> bool {
@@ -538,6 +545,7 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
     }
     pengvin_gpu::d3d12x::raindrops::set(display.clearer_rain);
     pengvin_gpu::d3d12x::highlights::set(display.softer_highlights);
+    pengvin_gpu::d3d12x::road_detail::set(settings.reconstructs_rays());
     if settings.smooths_reflection_shadows() {
         pengvin_shader::hit_sun::smoothen();
     }
@@ -815,6 +823,10 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
         pengvin_game::watchdog::apply_asked(base, size);
         pengvin_game::photo_flash::apply(base, size);
         pengvin_game::fast_turn::apply(base, size);
+        // The patch lasts until exit, and a results screen leads back to the game.
+        if measured_route() && matches!(plan.services.mode, Mode::Execute { unattended: true, .. }) {
+            pengvin_game::autosave::refuse(base, size);
+        }
         pengvin_game::weather::apply(base, size);
         pengvin_game::cull_area::apply(base, size);
         pengvin_game::light_cache::apply(base, size);
@@ -1375,7 +1387,7 @@ fn play(Prepared { title, graphics: _graphics, services }: Prepared) -> Result<(
         .inspect_err(|why| tracing::warn!(%why, "card memory: could not start the reporting thread"))
         .ok();
     let marks = pengvin_gpu::start_marks();
-    if matches!(services.mode, Mode::Execute { play: true }) || pengvin_gpu::light::allocations_enabled() {
+    if matches!(services.mode, Mode::Execute { play: true, .. }) || pengvin_gpu::light::allocations_enabled() {
         crate::light::install(crate::settings::get().run.performance_history);
     }
     let ServicePlan { rr_dir, require_rr, .. } = services;

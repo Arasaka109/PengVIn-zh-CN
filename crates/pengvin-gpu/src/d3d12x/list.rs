@@ -1715,6 +1715,7 @@ pub(crate) struct CommandList {
     compute_resolved: Resolved<bool, COMPUTE_RESOLVED>,
     graphics_resolved: Resolved<pipeline::Targets, GRAPHICS_RESOLVED>,
     resolved_epoch: u64,
+    road_bias: i16,
     readback: ReadbackListState,
     binds: Arc<super::last_binds::Binds>,
     pen: Pen,
@@ -2199,6 +2200,12 @@ impl CommandList {
         } else {
             self.compute_resolved.reset_recording();
             self.graphics_resolved.reset_recording();
+        }
+        // The kept pipelines are not found by their mip bias, so a new one has to drop them.
+        let road_bias = super::road_detail::mip_bias();
+        if road_bias != self.road_bias {
+            self.graphics_resolved.clear();
+            self.road_bias = road_bias;
         }
         self.put = std::ptr::null_mut();
         self.limit = std::ptr::null_mut();
@@ -5398,6 +5405,7 @@ impl CommandList {
             compute_resolved: Resolved::new(),
             graphics_resolved: Resolved::new(),
             resolved_epoch: pipeline::release_epoch(),
+            road_bias: super::road_detail::mip_bias(),
             readback: ReadbackListState::default(),
             binds: super::last_binds::Binds::kept(),
             pen: Pen::default(),

@@ -396,6 +396,7 @@ pub(crate) struct Scene {
     ms: fn() -> u128,
     over: fn() -> bool,
     hold: Hold,
+    ticks: u64,
 }
 
 impl Scene {
@@ -408,7 +409,7 @@ impl Scene {
             after: if steps.first() == Some(&Step::Soon) { SOON_TICKS } else { AFTER_TICKS },
             places_player: steps.iter().any(|step| matches!(step, Step::Go(_))),
             steps, next: 0, doing: Doing::World(0), place: None, away: 0, pulled: 0, placed: 0, arrived_ms: 0, then: None, ready: Ready::default(), dwell_ms, waited_ms: 0,
-            shots: shots.to_path_buf(), asks, ms, over, hold: Hold::default(),
+            shots: shots.to_path_buf(), asks, ms, over, hold: Hold::default(), ticks: 0,
         }
     }
 
@@ -433,6 +434,10 @@ impl Scene {
             }
         }
         self.hold.tick(world);
+        self.ticks += 1;
+        if !matches!(self.doing, Doing::World(_)) {
+            super::keep_police_away(self.ticks, world);
+        }
         let end = self.step(frame, world, nudge_until);
         if end.is_some() {
             self.hold.release(world);
