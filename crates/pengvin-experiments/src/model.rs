@@ -127,6 +127,14 @@ pub struct Hardware {
     pub output: [u32; 2],
 }
 
+pub(crate) const NVK_RM: &str = "nvk-rm";
+
+impl Hardware {
+    fn nvk_rm(&self) -> bool {
+        self.vendor == Vendor::Nvidia && self.driver.split_ascii_whitespace().next() == Some(NVK_RM)
+    }
+}
+
 impl Target {
     pub fn allows(&self, peer: &str) -> bool {
         self.machines.is_empty() || self.machines.iter().any(|m| m == peer)
@@ -140,7 +148,8 @@ impl Target {
         self.driver.to_ascii_lowercase().contains("nvidia")
     }
     pub fn matches(&self, hw: &Hardware) -> bool {
-        self.vendor.is_none_or(|v| v == hw.vendor)
+        self.driver.eq_ignore_ascii_case(NVK_RM) == hw.nvk_rm()
+            && self.vendor.is_none_or(|v| v == hw.vendor)
             && (self.architectures.is_empty()
                 || hw
                     .architecture
@@ -807,7 +816,12 @@ impl Capabilities {
     }
 
     pub fn gpu_key(&self) -> String {
-        format!("{:?}:{:04x}", self.hardware.vendor, self.hardware.device)
+        let mut key = format!("{:?}:{:04x}", self.hardware.vendor, self.hardware.device);
+        if self.hardware.nvk_rm() {
+            key.push(':');
+            key.push_str(NVK_RM);
+        }
+        key
     }
 
     pub fn supports(&self, exp: &Experiment) -> bool {

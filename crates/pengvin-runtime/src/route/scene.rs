@@ -291,6 +291,10 @@ enum Doing {
 }
 
 const SETTLE_MS: u128 = 500;
+/// At 3 frames a second a shorter nudge falls between two frames, and the title takes the camera.
+const NUDGE_MS: u128 = 1_500;
+/// How long a stop waits for the gameplay camera to come back before the route is lost.
+const CAMERA_BACK_MS: u128 = 30_000;
 static NUDGE_UNTIL: AtomicU64 = AtomicU64::new(0);
 
 pub(super) fn camera_nudge() -> bool {
@@ -580,8 +584,8 @@ impl Scene {
                         super::advance((elapsed * 1000 / self.dwell_ms.max(1)) as u32);
                     }
                     if let Some(listener) = DWELL.get() {
-                        let deadline = *until_ms + 2_000;
-                        let recovering = TASK.get().is_some() && now < deadline;
+                        let deadline = *until_ms + CAMERA_BACK_MS;
+                        let recovering = now < deadline;
                         let last = u128::from(nudge_until.load(Ordering::Relaxed));
                         if !*verified && recovering && now < *until_ms && now + SETTLE_MS >= *until_ms
                             && now >= self.arrived_ms + SETTLE_MS
@@ -669,7 +673,7 @@ impl Scene {
 
 fn hold_view(world: &dyn World, nudge_until: &AtomicU64, now: u128, until_ms: u128) {
     world.cam_relative(0.0, -0.15, 1.0);
-    let stop = now + super::CAMERA_NUDGE_MS;
+    let stop = now + NUDGE_MS;
     let previous = nudge_until.load(Ordering::Relaxed);
     if stop + SETTLE_MS < until_ms && stop >= u128::from(previous) + super::CAMERA_INTERVAL_MS {
         nudge_until.store(stop as u64, Ordering::Relaxed);

@@ -689,6 +689,13 @@ fn slot_name(name: &str) -> bool {
 /// If any module does not unload, `give_back` binds exactly those cards to Nouveau again. A probe would also hand
 /// Nouveau the cards of NVIDIA's driver, which is unloaded by then.
 ///
+/// A program can hold a fence of a driver as `anon_inode:sync_file`, also one that draws nothing and inherited it. It
+/// keeps no module loaded, and the kernel crashes when the program ends after the module is gone. The link does not
+/// tell whose fence it is, so only `radicle-node` is stopped for one, and nothing is without a login screen, where a
+/// desktop on another card stays open. No module is unloaded while a fence is left. The files are read from `task`,
+/// because `/proc/<pid>/fd` is empty once a program's main thread has ended. Programs that end during the search make
+/// `find` fail, so `/dev/null` at the end of its list shows that it worked.
+///
 /// Nouveau is the last to unload, so when a module does not, the cards' own Nouveau is still there. `restore` then first
 /// only loads what is missing. Unloading Nouveau as well would replace a module PengVIn built with the system's, which a
 /// small RTX 50 card may not start on.
@@ -810,6 +817,33 @@ load_file() {{
     modprobe -a $(modinfo -F depends "$incoming" | tr , ' ') && insmod "$incoming" && mv -f "$incoming" "$root{ACTIVE}"
 }}
 load() {{ case $1 in nvidia) modprobe nvidia_drm && modprobe nvidia_uvm ;; nouveau) modprobe nouveau ;; file) load_file ;; none) true ;; esac && probe; }}
+fenced() {{
+    links=$(cd "$root/proc" && find [0-9]*/task/[0-9]*/fd /dev/null -lname anon_inode:sync_file -o -path /dev/null 2>/dev/null)
+    case $links in *"/dev/null") echo "$links" | sed '$d; s,/.*,,' | sort -u ;; *) return 1 ;; esac
+}}
+stop_fenced() {{
+    for p in $(fenced); do
+        [ "$(cat "$root/proc/$p/comm" 2>/dev/null)" = radicle-node ] || continue
+        log "stopping radicle-node"
+        env kill "$p" 2>/dev/null
+    done
+}}
+patience=25
+unfenced() {{
+    for _ in $(seq "$patience"); do
+        pids=$(fenced) || break
+        [ -n "$pids" ] || return 0
+        sleep 0.4
+    done
+    if [ -n "$pids" ]; then
+        because="the kernel can crash when these programs end: $(for p in $pids; do cat "$root/proc/$p/comm" 2>/dev/null; done | sort -u | tr '\n' ' ')"
+    else
+        because="find cannot tell which programs hold a graphics fence"
+    fi
+    [ "$patience" = 1 ] || log "no driver is unloaded, because $because"
+    patience=1
+    return 1
+}}
 released=""
 release() {{ [ -n "$(holders)" ] || for s in $(slots); do [ "$(driver "$s")" != nouveau ] || {{ echo "$s" > "$root/sys/bus/pci/devices/$s/driver/unbind" && released="$released $s"; }}; done; }}
 give_back() {{
@@ -825,6 +859,11 @@ give_back() {{
 }}
 drop() {{
     release
+    if ! unfenced; then
+        [ "$reason" != failed ] || reason=restart
+        give_back
+        return 1
+    fi
     for m in nvidia_drm nvidia_modeset nvidia_uvm nvidia nouveau; do
         if loaded "$m" && ! rmmod "$m"; then give_back; return 1; fi
     done
@@ -963,7 +1002,7 @@ restore() {{
         if [ -n "$intact" ]; then
             intact=""
         else
-            if had | grep -qx nvidia && loaded nouveau; then rmmod nouveau; fi
+            if had | grep -qx nvidia && loaded nouveau && unfenced; then rmmod nouveau; fi
             drop || [ $n != 5 ] || log "a driver did not unload: $(holders | tr '\n' ' ')"
         fi
         wanted && load nvidia
@@ -1037,12 +1076,18 @@ around() {{
     for unit in $services; do systemctl stop "$unit" 2>/dev/null; done
     [ {dm} = 0 ] || systemctl stop display-manager
     close
-    consoles 0
-    release
-    settle
-    "$@"
-    result=$?
-    consoles 1
+    [ {dm} = 0 ] || stop_fenced
+    if unfenced; then
+        consoles 0
+        release
+        settle
+        "$@"
+        result=$?
+        consoles 1
+    else
+        result=1
+        [ "$1" = move ] && echo restart > "$undone" || echo stuck > "$undone"
+    fi
     if any_on nvidia; then show; else hide; fi
     if any_on nvidia; then for unit in $services; do systemctl is-enabled -q "$unit" 2>/dev/null && systemctl start "$unit"; done; fi
     for unit in $stopped_sys; do systemctl start "$unit" 2>/dev/null; done

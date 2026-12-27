@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use pengvin_core::diagnostics::FileFault;
 use pengvin_loader::detour;
-use pengvin_loader::registers::{R13, R14, R15};
+use pengvin_loader::registers::{R8, R9, R13, R14, R15, RAX, RBX, RCX, RDX, RSI, RSP};
 use pengvin_win32::fs::{self, HANDLE};
 
 use crate::frame_rate::Patched;
@@ -66,6 +66,45 @@ pub fn read_past_end(module: &str, offset: usize, gpr: &[u64; 16]) -> Option<Rea
         offset: gpr[R13],
         size: gpr[R14],
     })
+}
+
+pub fn exhausted_chunks(module: &str, offset: usize, gpr: &[u64; 16]) -> Option<(usize, String)> {
+    if offset != 0x51d_251e || !module.eq_ignore_ascii_case("game_scarlett_master.exe") {
+        return None;
+    }
+    fn word(address: usize) -> Option<u64> {
+        let mut bytes = [0; 8];
+        pengvin_linux::fault::read(address, &mut bytes).then(|| u64::from_le_bytes(bytes))
+    }
+    let stack = gpr[RSP] as usize;
+    let base = word(stack)?.checked_sub(0x51d_2448)?;
+    if word(stack.checked_add(0x30)?)?.checked_sub(base)? != 0x19_41d9
+        || gpr[R8] != gpr[R14]
+        || gpr[RDX] != gpr[R9]
+    {
+        return None;
+    }
+    let record = gpr[R8] as usize;
+    let offset = gpr[RBX];
+    let size = gpr[RSI];
+    let left = gpr[RCX];
+    let counted = gpr[RAX];
+    let mut note = format!("read {offset:#x}+{size:#x}: {left:#x} bytes left, chunks counted: {counted}");
+    let bounds = || {
+        let table = word(record.checked_add(0x20)?)?;
+        let entries = word(record.checked_add(0x28)?)? as u32;
+        let last = table.checked_add(u64::from(entries.checked_sub(1)?) * 8)?;
+        if last != gpr[RDX] || counted >= u64::from(entries) {
+            return None;
+        }
+        let page = |at| word(at).map(|v| (v >> 30) & 0x3f_ffff);
+        let first = page(table as usize)?;
+        let start = page((last - counted * 8) as usize)?;
+        let end = page(last as usize)?;
+        Some(format!(", {entries} entries, pages {first:#x}..{end:#x}, selected {start:#x}"))
+    };
+    note.push_str(&bounds().unwrap_or_else(|| ", chunk bounds unavailable".to_owned()));
+    Some((record, note))
 }
 
 type LoadIndex = unsafe extern "win64" fn(usize, *mut usize, u32, usize, usize, u8, u8) -> *mut usize;

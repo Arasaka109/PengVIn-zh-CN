@@ -2664,6 +2664,17 @@ pub fn default_preset(console: Console, card: Option<Card>) -> pengvin_game::gra
     }
 }
 
+/// The DLSS preset with none set: M takes RTX 20 and 30 about twice as long as K. GTX 16 has no DLSS and keeps the default.
+fn default_dlss_preset(card: Option<Card>) -> dlss::Preset {
+    let chip = card
+        .filter(|card| card.vendor == crate::run::driver::NVIDIA)
+        .and_then(|card| pengvin_gpu::vk::cuda::chip_of_device(card.device));
+    match chip {
+        Some("tu102" | "tu104" | "tu106" | "ga102" | "ga103" | "ga104" | "ga106" | "ga107") => dlss::Preset::K,
+        _ => dlss::Preset::default(),
+    }
+}
+
 impl Settings {
     pub(crate) fn rt_shadow_passes(&self) -> Passes {
         use pengvin_game::graphics_settings::Quality;
@@ -2679,6 +2690,12 @@ impl Settings {
     }
 
     fn apply_defaults(&mut self, origins: &Origins, gpu: Option<Card>) {
+        if matches!(origins.of("run.keep_free"), Source::Default) {
+            let total_mib = (pengvin_linux::mem::total() >> 20) as u64;
+            if total_mib != 0 {
+                self.run.keep_free = Memory::from_mib(self.run.keep_free.mib().min(total_mib / 4));
+            }
+        }
         if matches!(origins.of("graphics.preset"), Source::Default) {
             self.graphics.preset = default_preset(self.title.console, gpu);
         }
@@ -2691,6 +2708,13 @@ impl Settings {
         }
     }
 
+    /// The card a start without `driver.gpu` takes.
+    fn preferred_card(&self) -> Option<Card> {
+        let gpus = crate::run::driver::gpus();
+        let gpu = crate::run::driver::Driver::preferred(self, &gpus).selected_gpu(self, &gpus)?;
+        Some(Card { vendor: gpu.vendor, device: gpu.device_id()? })
+    }
+
     pub(crate) fn apply_gpu_defaults(&mut self, origins: &Origins, card: Option<Card>) {
         use crate::run::driver::AMD;
         use pengvin_gpu::vk::host::{MenuFacts, Rdna};
@@ -2699,6 +2723,9 @@ impl Settings {
             let gpu = selected?;
             Some(Card { vendor: gpu.vendor, device: gpu.device_id()? })
         });
+        if matches!(origins.of("display.dlss_preset"), Source::Default) {
+            self.display.dlss_preset = default_dlss_preset(card.or_else(|| self.preferred_card()));
+        }
         let rdna2 = card.is_some_and(|card| card.vendor == AMD && MenuFacts::discrete_rdna2(card.device));
         let strix_halo = card.is_some_and(|card| MenuFacts::strix_halo(card.vendor, card.device));
         let tuned = rdna2 || strix_halo || card.is_some_and(|card| MenuFacts::discrete_rdna3(card.vendor, card.device));

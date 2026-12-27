@@ -345,7 +345,10 @@ fn errno() -> i64 {
 
 /// Streams `/proc/self/maps` from a stack buffer (async-signal-safe): from the descriptor opened at
 /// [`install`] when it rewinds, else from a fresh `open`; a failure is written as its errno.
-fn stream_maps(sink: &mut RawSink, kept: c_int) {
+///
+/// The title has thousands of mappings, so when the crash log has them all, stderr only gets those with one of
+/// `registers` in them. Players share that output, so it has the name of a file without its folder.
+fn stream_maps(sink: &mut RawSink, kept: c_int, registers: &[i64]) {
     // SAFETY: `lseek` is async-signal-safe; `kept` is ours and never closed.
     let fd = if kept >= 0 && unsafe { libc::lseek(kept, 0, libc::SEEK_SET) } == 0 {
         kept
@@ -362,7 +365,14 @@ fn stream_maps(sink: &mut RawSink, kept: c_int) {
         }
         fd
     };
-    let mut chunk = [0u8; 1024];
+    if sink.log_fd >= 0 {
+        write_all_fd(libc::STDERR_FILENO, b"(only those a register points into, all are in the crash log)\n");
+    }
+    let mut chunk = [0u8; 512];
+    let mut line = [0u8; 352];
+    // What `line` holds, where the name starts in it, and the field of the mapping being read: range, permissions,
+    // offset, device, inode, path.
+    let (mut len, mut name, mut field) = (0, 0, 0);
     let mut wrote = 0usize;
     loop {
         // SAFETY: reading into our own stack buffer.
@@ -384,13 +394,57 @@ fn stream_maps(sink: &mut RawSink, kept: c_int) {
             break;
         }
         let slice = &chunk[..n as usize];
-        write_all_fd(if sink.log_fd >= 0 { sink.log_fd } else { libc::STDERR_FILENO }, slice);
         wrote += n as usize;
+        if sink.log_fd < 0 {
+            write_all_fd(libc::STDERR_FILENO, slice);
+            continue;
+        }
+        write_all_fd(sink.log_fd, slice);
+        for &byte in slice {
+            match byte {
+                b'\n' => {
+                    if holds_any(&line[..len], registers) {
+                        line[len] = byte;
+                        write_all_fd(libc::STDERR_FILENO, &line[..=len]);
+                    }
+                    (len, name, field) = (0, 0, 0);
+                }
+                b' ' if field < 5 => {
+                    field += 1;
+                    if field <= 3 {
+                        line[len] = byte;
+                        len += 1;
+                        name = len;
+                    }
+                }
+                b' ' if len == name => {}
+                b'/' => len = name,
+                _ if (field < 3 || field == 5) && len < line.len() - 1 => {
+                    line[len] = byte;
+                    len += 1;
+                }
+                _ => {}
+            }
+        }
     }
     if fd != kept {
         // SAFETY: `fd` was opened above.
         unsafe { libc::close(fd) };
     }
+}
+
+/// Whether one of `registers` is in the `start-end` a line of the maps begins with.
+fn holds_any(line: &[u8], registers: &[i64]) -> bool {
+    let mut range = [0usize; 2];
+    let mut at = 0;
+    for &byte in line {
+        match byte {
+            b' ' => break,
+            b'-' => at = 1,
+            digit => range[at] = range[at] << 4 | (digit as char).to_digit(16).unwrap_or(0) as usize,
+        }
+    }
+    registers.iter().any(|&register| range[0] <= register as usize && (register as usize) < range[1])
 }
 
 fn write_all_fd(fd: c_int, mut data: &[u8]) {
@@ -547,7 +601,7 @@ unsafe fn on_crash(sig: c_int, info: &siginfo_t, uc: &mut ucontext_t) -> bool {
     sink.str("maps:\n");
     sink.flush();
 
-    stream_maps(&mut sink, MAPS_FD.load(Ordering::Acquire));
+    stream_maps(&mut sink, MAPS_FD.load(Ordering::Acquire), g);
 
     sink.str("--- end crash dump ---\n");
     sink.flush();

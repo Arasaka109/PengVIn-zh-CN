@@ -373,7 +373,7 @@ impl Executor {
         toolchain: String,
     ) -> Result<Self> {
         storage::folder(&storage::cache())?;
-        let hw = crate::hardware::detect(profile.gpu)?;
+        let hw = crate::hardware::detect(profile.gpu, profile.mesa)?;
         let device = format!("{:?}:{}:{}", hw.vendor, hw.device, hw.driver);
         Ok(Self {
             device,

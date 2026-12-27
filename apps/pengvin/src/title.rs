@@ -646,6 +646,9 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
             if let Some(refused) = pengvin_game::resource_pointers::refused(module, offset, gpr) {
                 return pengvin_hle::modules::dstorage::explain_refused(refused.map, refused.pointer);
             }
+            if let Some((record, details)) = pengvin_game::archives::exhausted_chunks(module, offset, gpr) {
+                return Some(pengvin_hle::modules::dstorage::explain_exhausted_chunks(record, &details));
+            }
             if let Some(past) = pengvin_game::archives::read_past_end(module, offset, gpr) {
                 return pengvin_hle::modules::dstorage::explain_read_past_end(
                     past.record,
