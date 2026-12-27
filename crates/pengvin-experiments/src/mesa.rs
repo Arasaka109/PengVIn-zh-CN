@@ -18,12 +18,16 @@ use tokio::{process::Command, sync::watch};
 const BINARY_LIMIT: u64 = 128 << 20;
 
 pub fn recipe(driver: Driver) -> String {
+    build_recipe(driver, &driver.options())
+}
+
+fn build_recipe(driver: Driver, options: &str) -> String {
     let name = match driver {
         Driver::Radv => "radv-1".to_owned(),
         // Parts of NVK are written in Rust, so a build from another toolchain is another driver.
         Driver::Nvk => format!("nvk-1 rust-{}", sandbox::channel().unwrap_or_default()),
     };
-    model::digest(format!("{name} {COMMIT} {}", driver.options()).as_bytes())
+    model::digest(format!("{name} {COMMIT} {options}").as_bytes())
 }
 
 /// The driver this PC can build and run.
@@ -82,6 +86,16 @@ impl Plan {
             && model::hex(&self.recipe, 64)
             && self.patches.len() == variants
             && self.patches.iter().all(|v| model::hex(v, 64))
+    }
+    pub fn alternate_nouveau(&mut self) -> Result<()> {
+        ensure!(self.driver == Driver::Nvk && self.upstream == COMMIT, "Expected a current NVK source tree");
+        let options = Driver::Nvk.options();
+        let older = options.strip_suffix(" -Dnvk-rm=enabled").ok_or_else(|| anyhow::anyhow!("Unknown NVK build options"))?;
+        let old = build_recipe(Driver::Nvk, older);
+        let new = recipe(Driver::Nvk);
+        ensure!(self.recipe == old || self.recipe == new, "Unknown NVK recipe");
+        self.recipe = if self.recipe == old { new } else { old };
+        Ok(())
     }
     pub fn key(&self, variant: usize) -> String {
         model::digest(format!("{}:{}", self.recipe, self.patches[variant]).as_bytes())

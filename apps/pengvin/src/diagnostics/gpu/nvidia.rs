@@ -87,6 +87,9 @@ pub(super) fn turned_down(log: &Path) -> Vec<String> {
     String::from_utf8_lossy(&log)
         .lines()
         .filter_map(|line| {
+            if let Some((_, said)) = line.split_once("NVK: probe failed: ") {
+                return Some(format!("NVK: {}", crash::reason(said)));
+            }
             let (what, said) = match line.split_once("first refusal at ") {
                 Some((_, said)) => ("refused at", said),
                 None => ("ran out of", line.split_once("NVK: ran out of ")?.1),

@@ -1606,6 +1606,9 @@ impl App {
                 if state.notices.check != Check::Checking || state.notices.check_id != check_id {
                     return;
                 }
+                if mode != CheckMode::Notify {
+                    state.notices.checked_at = Some(std::time::SystemTime::now());
+                }
                 state.notices.check = match found {
                     Ok(releases) => app.found(releases, refreshed || asked),
                     Err(failure) => {
@@ -1622,11 +1625,35 @@ impl App {
                 {
                     app.start(Activity::Updating);
                 }
-                if mode == CheckMode::Notify {
+                if mode == CheckMode::Notify && app.state.borrow().notices.enabled {
                     app.sync_quietly(channel, source);
                 }
             });
         });
+    }
+
+    /// Looks for new releases when the Updates page opens and the last check is more than an hour old.
+    fn check_stale_updates(&self) {
+        const FRESH: std::time::Duration = std::time::Duration::from_secs(3600);
+        let state = self.state.borrow();
+        if state.notices.checked_at.is_some_and(|at| at.elapsed().is_ok_and(|age| age < FRESH))
+            || state.notices.sync.is_some()
+            || state.notices.check == Check::Checking
+            || self.app().get_restart_offered()
+            || !install::runs_installed()
+        {
+            return;
+        }
+        let (channel, source) = (state.notices.channel, state.preferences.update_source().clone());
+        drop(state);
+        self.sync_quietly(channel, source);
+        let mut state = self.state.borrow_mut();
+        // The old answer no longer counts, but a release found earlier stays on offer.
+        if state.notices.sync.is_some() && !matches!(state.notices.check, Check::Available(_)) {
+            state.notices.check = Check::Unasked;
+        }
+        drop(state);
+        self.fill_notices();
     }
 
     /// Shows the builds a check found. Without a newer one, PengVIn is up to date only if somebody was `asked`.
@@ -1652,7 +1679,7 @@ impl App {
     fn sync_quietly(&self, channel: Channel, source: install::UpdateSource) {
         let home = pengvin_core::paths::state_home();
         let mut state = self.state.borrow_mut();
-        if !state.notices.enabled || state.activity != Activity::Idle || run::session::run_locked(&home) {
+        if state.activity != Activity::Idle || run::session::run_locked(&home) {
             return;
         }
         let ended = Arc::new(AtomicBool::new(false));
@@ -1662,8 +1689,9 @@ impl App {
         std::thread::spawn(move || {
             let stop = || ended.load(Ordering::Relaxed) || run::session::run_locked(&home);
             let found = install::available_quietly(channel, &source, &stop);
+            let stopped = found.is_err() && stop();
             if let Err(failure) = &found
-                && !stop()
+                && !stopped
             {
                 eprintln!("pengvin: {failure}");
             }
@@ -1672,6 +1700,9 @@ impl App {
                     return;
                 }
                 app.state.borrow_mut().notices.sync = None;
+                if !stopped {
+                    app.state.borrow_mut().notices.checked_at = Some(std::time::SystemTime::now());
+                }
                 if let Ok(releases) = found {
                     let check = app.found(releases, true);
                     app.state.borrow_mut().notices.check = check;
@@ -2855,6 +2886,7 @@ impl App {
         if switched {
             state.notices.channel = channel;
             state.notices.check = Check::Idle;
+            state.notices.checked_at = None;
         }
         drop(state);
         if switched {
@@ -2936,6 +2968,7 @@ impl App {
                 Page::Updates => {
                     me.show_output();
                     me.measure_space();
+                    me.check_stale_updates();
                 }
                 Page::Benchmark => {
                     me.fill_benchmarks();
@@ -4015,6 +4048,7 @@ fn assemble(ui: AppWindow, preferences: Preferences, config: Option<PathBuf>, pr
         source: preferences.update_source().clone(),
         check_id: 0,
         check: Check::Idle,
+        checked_at: None,
         sync: None,
     };
     let app = Rc::new(App {

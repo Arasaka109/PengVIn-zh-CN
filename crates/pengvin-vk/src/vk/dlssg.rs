@@ -1926,7 +1926,7 @@ struct Pacer {
     gone: Condvar,
     /// A paced present came back out of date or suboptimal: the swapchain is made again at the next present.
     stale: AtomicBool,
-    /// The active swapchain allows presenting on `ctx.framegen_present_queue()`, avoiding contention with
+    /// The active swapchain allows presenting on `ctx.paced_present_queue()`, avoiding contention with
     /// graphics queue submissions.
     dedicated_present: AtomicBool,
     #[cfg(test)]
@@ -2399,7 +2399,7 @@ impl Pacer {
         let present_queue = self
             .dedicated_present
             .load(Ordering::Acquire)
-            .then(|| ctx.framegen_present_queue())
+            .then(|| ctx.paced_present_queue())
             .flatten()
             .unwrap_or_else(|| ctx.graphics_queue());
         // A layer can submit graphics work inside a dedicated-queue present.

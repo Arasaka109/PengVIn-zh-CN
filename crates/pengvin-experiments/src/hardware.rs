@@ -1,4 +1,4 @@
-use crate::model::{Architecture, Hardware, Vendor};
+use crate::model::{Architecture, Hardware, NVK_RM, Vendor};
 use anyhow::{Context, Result};
 use pengvin_core::gpu::{AMD, INTEL, NVIDIA, pci_table};
 use std::path::PathBuf;
@@ -84,7 +84,7 @@ fn screen() -> (u64, u64) {
         .unwrap_or_default()
 }
 
-pub fn detect(gpu: Option<[u32; 2]>) -> Result<Hardware> {
+pub fn detect(gpu: Option<[u32; 2]>, mesa: Option<pengvin_core::mesa::Driver>) -> Result<Hardware> {
     let card = pengvin_core::gpu::gpus()
         .into_iter()
         .filter(|c| {
@@ -146,16 +146,18 @@ pub fn detect(gpu: Option<[u32; 2]>) -> Result<Hardware> {
         .ok()
         .and_then(|p| p.file_name()?.to_str().map(str::to_owned))
         .unwrap_or_default();
-    let driver = read(PathBuf::from("/sys/module").join(&driver).join("version"))
-        .map_or(driver.clone(), |v| format!("{driver} {v}"));
+    let version = read(PathBuf::from("/sys/module").join(&driver).join("version"));
+    let rm = vendor == Vendor::Nvidia && mesa == Some(pengvin_core::mesa::Driver::Nvk) && driver == "nvidia";
+    let label = if rm { NVK_RM } else { &driver };
+    let driver = version.map_or_else(|| label.to_owned(), |v| format!("{label} {v}"));
     let (w, h) = screen();
     let (cores, sockets) = topology();
     let (pcie_lanes, pcie_gt) = pcie(&dir);
     let rebar = pengvin_core::gpu::pci_window(&dir)
         .filter(|_| vram > 512 << 20)
         .map(|n| n > 256 << 20 && n >= vram * 9 / 10);
-    // After the kernel driver, so a target's driver filter that names it still matches.
     let driver = match &info.mesa {
+        _ if rm => driver,
         Some(mesa) if !driver.contains(mesa.as_str()) => format!("{driver} · {mesa}"),
         _ => driver,
     };
@@ -165,7 +167,7 @@ pub fn detect(gpu: Option<[u32; 2]>) -> Result<Hardware> {
         pcie_lanes,
         pcie_gt,
         rebar,
-        extensions: info.extensions,
+        extensions: if rm { Vec::new() } else { info.extensions },
         vendor,
         architecture,
         device,

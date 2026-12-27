@@ -99,6 +99,29 @@ fn leaf(path: &str) -> &str {
     path.rsplit(['\\', '/']).next().unwrap_or(path)
 }
 
+fn opened_name(object: usize) -> Option<String> {
+    let find = |files: &[(usize, String)]| {
+        files
+            .iter()
+            .rev()
+            .find(|(opened, _)| *opened == object)
+            .map(|(_, path)| leaf(path).to_owned())
+    };
+    match OPENED_FILES.try_lock() {
+        Ok(files) => find(&files),
+        Err(TryLockError::Poisoned(poisoned)) => find(&poisoned.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    }
+}
+
+pub fn explain_exhausted_chunks(record: usize, details: &str) -> String {
+    let name = peek_u64(record).and_then(|object| opened_name(object as usize));
+    let name = name.as_deref().unwrap_or("unknown archive");
+    let note = format!("{name}: {details}");
+    noted(note.clone());
+    note
+}
+
 pub fn explain_read_past_end(record: usize, offset: u64, size: u64) -> Option<String> {
     if record == 0 || !record.is_multiple_of(8) {
         return None;
@@ -107,18 +130,7 @@ pub fn explain_read_past_end(record: usize, offset: u64, size: u64) -> Option<St
     let recorded = peek_u64(record.checked_add(DIRECT_FILE_SIZE)?)?;
     let handle = peek_u64(record.checked_add(DIRECT_FILE_HANDLE)?)? as HANDLE;
 
-    let find = |files: &[(usize, String)]| {
-        files
-            .iter()
-            .rev()
-            .find(|(opened, _)| *opened == object)
-            .map(|(_, path)| leaf(path).to_owned())
-    };
-    let opened_name = match OPENED_FILES.try_lock() {
-        Ok(files) => find(&files),
-        Err(TryLockError::Poisoned(poisoned)) => find(&poisoned.into_inner()),
-        Err(TryLockError::WouldBlock) => None,
-    };
+    let opened_name = opened_name(object);
 
     let open = fs::opened(handle).filter(|open| {
         opened_name

@@ -221,13 +221,19 @@ pub fn note_settings_text(node: usize, disp: usize) {
     ));
 }
 
+/// Whether `addr` can be in the title's memory, within the limits `sys::peek` reads in. Any field's offset can be added
+/// to such an address without overflowing.
+fn in_title(addr: usize) -> bool {
+    (0x10000..1 << 47).contains(&addr)
+}
+
 fn child_slot(node: usize, i: usize) -> Option<usize> {
     let nch = read32(node + 0x16c).unwrap_or(0) as usize;
     let ch_arr = read64(node + 0x170).unwrap_or(0);
-    if i >= nch || nch > 64 || ch_arr < 0x10000 {
+    if i >= nch || nch > 64 || !in_title(ch_arr) {
         return None;
     }
-    read64(ch_arr + i * 8).filter(|&ch| ch >= 0x10000)
+    read64(ch_arr + i * 8).filter(|&ch| in_title(ch))
 }
 
 /// The children of an attached `node` that name it as their parent, with their slots. `+0x168` (cap),
@@ -236,6 +242,9 @@ fn child_slot(node: usize, i: usize) -> Option<usize> {
 /// other rows. Attaching a child writes its parent to the child's `+0x70` (`+0x669d40`), which no
 /// node reached that way carries.
 fn children(node: usize) -> Vec<(usize, usize)> {
+    if !in_title(node) {
+        return Vec::new();
+    }
     let nch = read32(node + 0x16c).unwrap_or(0) as usize;
     (0..nch.min(64))
         .filter_map(|i| child_slot(node, i).map(|ch| (i, ch)))
@@ -264,7 +273,7 @@ fn text_draw_gate(node: usize) -> String {
 }
 
 fn find_node_dfs(root: usize, want_vt_rva: usize, want_id: u64, max_depth: usize, visited: &mut usize) -> Option<usize> {
-    if root < 0x10000 || *visited >= 512 {
+    if !in_title(root) || *visited >= 512 {
         return None;
     }
     *visited += 1;
@@ -318,12 +327,12 @@ fn customize_clone(node: usize, id_xor: u32, out_images: &mut Vec<(usize, u8)>) 
 
 fn accept_behavior(item: usize) -> Option<(usize, usize)> {
     let bag = read64(item + 0x78)?;
-    if bag < 0x10000 {
+    if !in_title(bag) {
         return None;
     }
     let arr = read64(bag).unwrap_or(0);
     let cnt = (read32(bag + 8).unwrap_or(0) & 0xffff) as usize;
-    if arr < 0x10000 || cnt == 0 || cnt > 32 {
+    if !in_title(arr) || cnt == 0 || cnt > 32 {
         return None;
     }
     for i in 0..cnt {
@@ -449,7 +458,7 @@ fn inject_pengvin_entry(page: usize, open_gen: u64) {
 
     let mut settings_found: Option<(usize, usize)> = None;
     for i in 0..nch {
-        let Some(item) = read64(ch_arr + i * 8) else { continue };
+        let Some(item) = child_slot(grid, i) else { continue };
         let vt = read64(item).and_then(rva_if_image).unwrap_or(0);
         let id = read64(item + 0x80).unwrap_or(0) as u64;
         if vt != VT_FWUI_LIST_ITEM_RVA {
@@ -597,10 +606,10 @@ fn report_page_attach(page: usize, id: u64) {
 
 /// Turns the boot screen's Account Picker hotkey into SAVES, which opens the saves picker.
 fn retarget_account_picker(page: usize) {
-    let Some(bag) = read64(page + 0x78).filter(|&b| b >= 0x10000) else { return };
+    let Some(bag) = read64(page + 0x78).filter(|&b| in_title(b)) else { return };
     let ptr = read64(bag).unwrap_or(0);
     let cnt = (read32(bag + 8).unwrap_or(0) & 0xffff) as usize;
-    if ptr < 0x10000 || cnt > 32 {
+    if !in_title(ptr) || cnt > 32 {
         return;
     }
     for i in 0..cnt {
@@ -629,7 +638,7 @@ fn inject_landing_exit_prompt(page: usize) {
     if base == 0 || page < 0x10000 {
         return;
     }
-    let Some(bag) = read64(page + 0x78).filter(|&b| b >= 0x10000) else {
+    let Some(bag) = read64(page + 0x78).filter(|&b| in_title(b)) else {
         super::log(&format!("menu: landing page {page:#x} has no component bag"));
         return;
     };
@@ -639,7 +648,7 @@ fn inject_landing_exit_prompt(page: usize) {
     let old_ptr = read64(bag).unwrap_or(0);
     let old_cnt_cap = read32(bag + 8).unwrap_or(0);
     let old_cnt = (old_cnt_cap & 0xffff) as usize;
-    if old_ptr < 0x10000 || old_cnt == 0 || old_cnt > 32 {
+    if !in_title(old_ptr) || old_cnt == 0 || old_cnt > 32 {
         super::log(&format!("menu: landing component bag {bag:#x} unexpected cnt={old_cnt}"));
         return;
     }

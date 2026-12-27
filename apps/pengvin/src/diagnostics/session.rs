@@ -669,6 +669,9 @@ impl Recorder {
             if step.is_some() || (why.is_some() && shown.is_none()) {
                 report.outcome = Outcome::StartupFailed;
                 report.startup_step = step;
+                if step == Some(StartupStep::Adapter) {
+                    notes.extend(evidence.gpus.iter().filter_map(adapter));
+                }
             }
             if let Some(why) = why {
                 give_reason(&mut report, why);
@@ -686,6 +689,24 @@ impl Recorder {
         crate::run::driver::hud_ended(report.crash.as_ref().is_some_and(by_hud));
         self.logs.stability(report, true);
     }
+}
+
+fn adapter(gpu: &Gpu) -> Option<String> {
+    if gpu.vendor != run::driver::NVIDIA {
+        return None;
+    }
+    let device = gpu.device_id()?;
+    let driver = run::driver::kernel_driver(gpu);
+    let module = match driver.as_deref() {
+        Some(name @ ("nouveau" | "nvidia" | "vfio-pci")) => name,
+        Some(_) => "other",
+        None => "unknown",
+    };
+    let version = (module == "nvidia")
+        .then(|| std::fs::read_to_string(gpu.sysfs.join("driver/module/version")).ok())
+        .flatten()
+        .filter(|s| s.len() <= 32 && s.trim().bytes().all(|b| b.is_ascii_digit() || b == b'.'));
+    Some(format!("PCI 10de:{device:04x}, kernel driver: {module}{}", version.map_or_else(String::new, |s| format!(" {}", s.trim()))))
 }
 
 fn by_hud(crash: &Crash) -> bool {

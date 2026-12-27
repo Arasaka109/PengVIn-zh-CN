@@ -530,7 +530,7 @@ struct Active {
     paced_warp: Option<super::compose::warp::Paced>,
     refresh: Option<warp::Refresh>,
     neural: Option<super::dlssnr::Session>,
-    /// The swapchain's paced presents ran on `ctx.framegen_present_queue()`.
+    /// The swapchain's paced presents ran on `ctx.paced_present_queue()`.
     dedicated_present: bool,
     /// The swapchain images were created with `VK_SHARING_MODE_CONCURRENT` including `ctx.compute_queue()`.
     concurrent_with_compute: bool,
@@ -851,7 +851,7 @@ impl SwapchainPresenter {
             self.ctx.compute_queue().wait_idle(self.ctx)?;
         }
         if self.active.as_ref().is_some_and(|a| a.dedicated_present)
-            && let Some(pq) = self.ctx.framegen_present_queue()
+            && let Some(pq) = self.ctx.paced_present_queue()
         {
             pq.wait_idle(self.ctx)?;
         }
@@ -939,7 +939,7 @@ impl SwapchainPresenter {
         // Use the same decision for image sharing and the pacing thread's queue.
         let prefer_dedicated = self.dlssg.as_ref().is_some_and(|g| g.prefers_dedicated_present());
         let supported_present_family = (prefer_dedicated && !stands)
-            .then(|| self.ctx.framegen_present_queue())
+            .then(|| self.ctx.paced_present_queue())
             .flatten()
             .filter(|pq| {
                 let Some(get_support) = self.ctx.inst.get_physical_device_surface_support_khr else {
@@ -2166,7 +2166,7 @@ impl Drop for SwapchainPresenter {
             let _ = self.ctx.graphics_queue().wait_idle(self.ctx);
         }
         if self.active.as_ref().is_some_and(|a| a.dedicated_present)
-            && let Some(pq) = self.ctx.framegen_present_queue()
+            && let Some(pq) = self.ctx.paced_present_queue()
         {
             let _ = pq.wait_idle(self.ctx);
         }

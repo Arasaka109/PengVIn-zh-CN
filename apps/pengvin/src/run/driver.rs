@@ -69,7 +69,7 @@ pub(crate) fn gpu_rank(gpu: &Gpu) -> (bool, u64, bool) {
 }
 
 /// The kernel driver that holds a card, such as `amdgpu`, or `vfio-pci` for one kept for a virtual machine.
-fn kernel_driver(gpu: &Gpu) -> Option<String> {
+pub(crate) fn kernel_driver(gpu: &Gpu) -> Option<String> {
     let link = gpu.sysfs.join("driver").read_link().ok()?;
     Some(link.file_name()?.to_str()?.to_owned())
 }

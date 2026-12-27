@@ -373,7 +373,7 @@ impl Executor {
         toolchain: String,
     ) -> Result<Self> {
         storage::folder(&storage::cache())?;
-        let hw = crate::hardware::detect(profile.gpu)?;
+        let hw = crate::hardware::detect(profile.gpu, profile.mesa)?;
         let device = format!("{:?}:{}:{}", hw.vendor, hw.device, hw.driver);
         Ok(Self {
             device,
@@ -1290,7 +1290,7 @@ impl<'a> Runner<'a> {
             scope.and_then(|s| settings.instruments(s, config, self.exp.plan.pixel_budget()));
         let count = instruments.as_ref().map_or(0, |i| i.metrics.len());
         let display = crate::display::Display::open()?;
-        let mut child = sandbox::benchmark(
+        let (mut command, memory_max) = sandbox::benchmark(
             work,
             build,
             self.profile,
@@ -1298,8 +1298,8 @@ impl<'a> Runner<'a> {
             self.first,
             instruments,
             &display,
-        )?
-        .spawn()?;
+        )?;
+        let mut child = command.spawn()?;
         let pipe = child
             .stdout
             .take()
@@ -1357,6 +1357,9 @@ impl<'a> Runner<'a> {
             }))
         };
         let result = supervised(&mut child, cancel, Duration::from_secs(seconds), None, capture).await;
+        if scope == Some(Scope::Run) && header_received {
+            settings.record_limits(readings, memory_max, self.profile.swap_max);
+        }
         let scratch = work.join("scratch/work");
         if scratch.is_dir() {
             fs::set_permissions(scratch, fs::Permissions::from_mode(0o700))?;

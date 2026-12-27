@@ -4,12 +4,12 @@
 
 这是 [PengVIn](https://app.radicle.xyz/nodes/seed.radicle.garden/rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b) 的简体中文分支。启动器、安装程序和游戏内 PengVIn 设置页都已汉化。
 
-- 对应官方版本：Nightly（commit `8ed001e2f3ce25ed2938091ec81729d491c58bdb`）；正式版见 `main` 分支
+- 对应官方版本：Nightly（commit `d5df33fffc8f467e5877c65eac9f58db415c36a7`）；正式版见 `main` 分支
 - 许可证：与上游相同，GPL-3.0-or-later（见 `LICENSE`）
 
 ## 本版汉化更新
 
-- 补全本版新增的 4 条官方缺少的文字。
+- 本版没有需要新翻译的文字。
 - 之前补的文字里，官方还没收录的继续保留。
 
 ## 改了什么

@@ -15,6 +15,8 @@ const DROPS: [f32; 4] = [PLANT, 54.5, 56.2, 57.9];
 const TOSS: f32 = 60.5;
 const DRAW: f32 = COMBAT as f32 + 1.0;
 const VOLLEY: f32 = 63.55;
+const LAST_SHOT: f32 = 68.8;
+const LOWER_AIM: f32 = 69.6;
 const CLIP: u32 = 15;
 const DETONATE: f32 = 70.55;
 const FLEE: f32 = ESCAPE as f32;
@@ -68,7 +70,9 @@ pub(super) fn valid() -> bool {
         && DROPS[3] + 1.5 < TOSS
         && TOSS < DRAW
         && DRAW < VOLLEY
-        && VOLLEY < DETONATE
+        && VOLLEY < LAST_SHOT
+        && LAST_SHOT < LOWER_AIM
+        && LOWER_AIM < DETONATE
         && DETONATE < FLEE
         && FLEE < CROSSING[0]
         && CROSSING[2] < SECOND
@@ -366,6 +370,10 @@ impl Pursuit {
             self.reloaded = true;
             tracing::info!(t, "Rush hour: reloading");
         }
+        if !self.reloaded && (crossed(LAST_SHOT) || crossed(DETONATE)) {
+            let clip = self.pistol.clip_count(n, self.ped);
+            tracing::info!(t, ?clip, "Rush hour: waiting for the pistol to reload");
+        }
         if crossed(DETONATE) && !self.reloaded {
             return Err("The pistol did not reload before detonation".into());
         }
@@ -429,7 +437,7 @@ impl Pursuit {
         let burst = BURSTS
             .into_iter()
             .find(|&(aim, _, end)| (aim..end).contains(&t));
-        let aim = (60.0..61.35).contains(&t) || (62.15..69.6).contains(&t) || burst.is_some();
+        let aim = (60.0..61.35).contains(&t) || (62.15..LOWER_AIM).contains(&t) || burst.is_some();
         if (DRAW..73.7).contains(&t) && flag(n, Native::DoesEntityExist, &car) {
             look = n.coords(car);
             look[2] += if t < DETONATE {
@@ -454,7 +462,8 @@ impl Pursuit {
         }
         if aim {
             pad.left_trigger = 1.;
-            if (VOLLEY..68.8).contains(&t) && (t - VOLLEY) % 0.316 < 0.14 {
+            let until = if self.reloaded { LAST_SHOT } else { LOWER_AIM };
+            if (VOLLEY..until).contains(&t) && (t - VOLLEY) % 0.316 < 0.14 {
                 pad.right_trigger = 1.;
             }
         }
@@ -515,8 +524,8 @@ fn direction(t: f32, at: [f32; 3]) -> Option<(Movement, [f32; 3])> {
         ..DRAW => (Walk(-446.4, -167., 0.94), [-438., -146., 0.]),
         ..62.15 => (Walk(-446.4, -167., 0.94), STOP),
         ..VOLLEY => (Walk(-446.6, -165., 0.78), STOP),
-        ..68.8 => (Walk(-447.4, -167., 0.68), STOP),
-        ..69.6 => (Walk(-448.2, -168., 0.85), STOP),
+        ..LAST_SHOT => (Walk(-447.4, -167., 0.68), STOP),
+        ..LOWER_AIM => (Walk(-448.2, -168., 0.85), STOP),
         ..DETONATE => (Walk(-448.5, -169., 0.9), STOP),
         ..72.65 => (Stop, STOP),
         ..73.7 => (Walk(-450., -173., 1.), STOP),

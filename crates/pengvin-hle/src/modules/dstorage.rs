@@ -50,7 +50,7 @@ mod title_reads;
 
 pub(crate) use ahead::save_chosen;
 pub use ahead::start as read_ahead;
-pub use archives::{ARCHIVES, explain_read_past_end};
+pub use archives::{ARCHIVES, explain_exhausted_chunks, explain_read_past_end};
 pub use landings::explain_refused;
 pub use store::open as open_decoded_store;
 pub use title_reads::read_failed;

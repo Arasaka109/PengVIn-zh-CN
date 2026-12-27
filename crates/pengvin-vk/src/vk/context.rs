@@ -2350,6 +2350,16 @@ impl VkContext {
         self.kept_lane
     }
 
+    /// The queue paced presents go to. Where the desktop draws on another card, Mesa copies each frame at its present, on
+    /// the queue of the present: on the graphics queue that copy waits for all the title has already submitted. NVK has
+    /// no compute queue to keep for presents, but its transfer queue can take them.
+    pub(crate) fn paced_present_queue(&self) -> Option<&VkQueueHandle> {
+        self.framegen_present.as_ref().or_else(|| {
+            (self.driver_id == VK_DRIVER_ID_MESA_NVK && self.transfer_queue.family() != self.graphics_queue.family())
+                .then_some(&self.transfer_queue)
+        })
+    }
+
     pub(crate) fn framegen_present_queue(&self) -> Option<&VkQueueHandle> {
         self.framegen_present.as_ref()
     }
