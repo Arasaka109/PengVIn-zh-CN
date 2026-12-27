@@ -30,6 +30,7 @@ pub mod first_person;
 pub mod frame_rate;
 pub mod gate_store;
 pub mod graphics_settings;
+pub mod hair_sun_shadow;
 pub mod haptics;
 pub mod hdr_calibration;
 pub mod job_workers;

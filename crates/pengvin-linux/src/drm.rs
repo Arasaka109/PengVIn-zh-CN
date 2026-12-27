@@ -291,6 +291,16 @@ const _: () = assert!(size_of::<DrmModeCrtc>() == 104);
 const _: () = assert!(size_of::<DrmModeObjGetProperties>() == 32);
 const _: () = assert!(size_of::<DrmModeGetProperty>() == 64);
 
+/// Active CRTC display mode for a connected DRM output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ActiveMode {
+    pub width: u16,
+    pub height: u16,
+    pub refresh_hz: u32,
+    /// Pixel clock in kHz from `drm_mode_modeinfo.clock`.
+    pub clock_khz: u32,
+}
+
 /// A connected DRM display output with its kernel VRR capability and active refresh rate.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConnectorInfo {
@@ -300,6 +310,10 @@ pub struct ConnectorInfo {
     pub vrr_capable: Option<bool>,
     /// Active CRTC refresh rate in Hz when the connector is currently driven by a CRTC.
     pub refresh_hz: Option<u32>,
+    /// Active CRTC mode details when the connector is currently driven by a CRTC.
+    pub mode: Option<ActiveMode>,
+    /// PCI vendor ID of the DRM card owning this connector (e.g. `0x10de` for NVIDIA), when readable from sysfs.
+    pub vendor_id: Option<u16>,
 }
 
 fn connector_name(connector_type: u32, type_id: u32) -> Option<String> {
@@ -378,7 +392,7 @@ fn connector_vrr_capable(fd: libc::c_int, connector_id: u32) -> Option<bool> {
     None
 }
 
-fn encoder_refresh_hz(fd: libc::c_int, encoder_id: u32) -> Option<u32> {
+fn encoder_mode(fd: libc::c_int, encoder_id: u32) -> Option<ActiveMode> {
     if encoder_id == 0 {
         return None;
     }
@@ -392,10 +406,23 @@ fn encoder_refresh_hz(fd: libc::c_int, encoder_id: u32) -> Option<u32> {
     if unsafe { libc::ioctl(fd, DRM_IOCTL_MODE_GETCRTC as _, &raw mut crtc) } < 0 || crtc.mode_valid == 0 {
         return None;
     }
-    mode_refresh_hz(&crtc.mode)
+    let refresh_hz = mode_refresh_hz(&crtc.mode)?;
+    Some(ActiveMode {
+        width: crtc.mode.hdisplay,
+        height: crtc.mode.vdisplay,
+        refresh_hz,
+        clock_khz: crtc.mode.clock,
+    })
 }
 
-fn card_connectors(file: &File, out: &mut Vec<ConnectorInfo>) {
+fn card_vendor_id(card_path: &Path) -> Option<u16> {
+    let name = card_path.file_name()?.to_str()?;
+    let raw = std::fs::read_to_string(Path::new("/sys/class/drm").join(name).join("device/vendor")).ok()?;
+    let hex = raw.trim().strip_prefix("0x").or_else(|| raw.trim().strip_prefix("0X"))?;
+    u16::from_str_radix(hex, 16).ok()
+}
+
+fn card_connectors(file: &File, vendor_id: Option<u16>, out: &mut Vec<ConnectorInfo>) {
     let fd = file.as_raw_fd();
     let mut res = DrmModeCardRes::default();
     // SAFETY: `fd` is an open DRM card node and `res` matches `struct drm_mode_card_res`.
@@ -444,8 +471,9 @@ fn card_connectors(file: &File, out: &mut Vec<ConnectorInfo>) {
             continue;
         };
         let vrr_capable = connector_vrr_capable(fd, connector_id);
-        let refresh_hz = encoder_refresh_hz(fd, conn.encoder_id);
-        out.push(ConnectorInfo { name, vrr_capable, refresh_hz });
+        let mode = encoder_mode(fd, conn.encoder_id);
+        let refresh_hz = mode.map(|m| m.refresh_hz);
+        out.push(ConnectorInfo { name, vrr_capable, refresh_hz, mode, vendor_id });
     }
 }
 
@@ -539,7 +567,7 @@ pub fn connected_connectors() -> Vec<ConnectorInfo> {
     let mut out = Vec::new();
     for card in cards {
         if let Ok(file) = File::open(&card) {
-            card_connectors(&file, &mut out);
+            card_connectors(&file, card_vendor_id(&card), &mut out);
         }
     }
     out

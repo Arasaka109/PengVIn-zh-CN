@@ -885,6 +885,9 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
     if shadows.local {
         // SAFETY: as above.
         unsafe { pengvin_game::rt_local_shadows::apply(base, size, pengvin_gpu::rt_shadow_unpack::record_for_hook, shadows.hair()) };
+    } else if shadows.sun && display.traces_shadows() {
+        // SAFETY: as above.
+        unsafe { pengvin_game::hair_sun_shadow::apply(base, size) };
     }
     // SAFETY: the image stays mapped for the process.
     unsafe {

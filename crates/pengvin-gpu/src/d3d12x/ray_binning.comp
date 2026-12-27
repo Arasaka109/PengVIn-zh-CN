@@ -40,6 +40,10 @@ layout(push_constant, std430) uniform User {
     uint sgpr[64];
 } user;
 
+// `raw_reflections::TRACES` does the same to the title's program, and says why.
+#define RAW_REFLECTIONS (user.sgpr[50] != 0u)
+const uint RAW_GAPS = 64u;
+
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 {
     uint v[];
 };
@@ -643,7 +647,7 @@ bool alphaTestCandidate(
 
     bool kept = threshold <= alpha;
     if (!kept) {
-        acc.failed += fixed_lod ? limit : 1u;
+        acc.failed += fixed_lod && !RAW_REFLECTIONS ? limit : 1u;
     }
     return kept;
 }
@@ -1123,7 +1127,7 @@ void main() {
             precise float lim_span = lim_hi_f - lim_lo_f;
             precise float lim_scaled = lim_span * t_lim;
             precise float lim_sum = lim_lo_f + lim_scaled;
-            uint limit = min(v0 & 0x08000000u, f2uSat(ceil(lim_sum)));
+            uint limit = min(v0 & 0x08000000u, RAW_REFLECTIONS ? RAW_GAPS : f2uSat(ceil(lim_sum)));
 
             bool tested = false;
             if (limit != 0u) {

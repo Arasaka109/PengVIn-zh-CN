@@ -23,7 +23,7 @@ const BUILT: &str = ".pengvin.json";
 const REFUSED: &str = ".pengvin-refused";
 const PYTHON_MODULES: [&str; 4] = ["meson", "mako", "pyyaml", "packaging"];
 const MESON: &str = "mesonbuild.mesonmain";
-const WITHOUT_SHADERS: [&str; 17] = [
+const RADV_WITHOUT_SHADERS: [&str; 17] = [
     ":(exclude)src/amd/vulkan/pengvin_probe.h",
     ":(exclude)src/amd/vulkan/radv_cmd_buffer.c",
     ":(exclude)src/amd/vulkan/radv_cs.c",
@@ -40,6 +40,24 @@ const WITHOUT_SHADERS: [&str; 17] = [
     ":(exclude)src/vulkan/runtime/vk_meta.c",
     ":(exclude)src/vulkan/runtime/vk_pipeline.c",
     ":(exclude)src/vulkan/runtime/vk_shader.c",
+    ":(exclude)src/vulkan/wsi",
+];
+/// NVK's files that only record commands, submit them, manage memory or present. A shader binary
+/// keeps none of their output: what they derive from a shader is made again each time it loads.
+const NVK_WITHOUT_SHADERS: [&str; 14] = [
+    ":(exclude)src/nouveau/vulkan/nvk_cmd_buffer.c",
+    ":(exclude)src/nouveau/vulkan/nvk_cmd_chain.c",
+    ":(exclude)src/nouveau/vulkan/nvk_cmd_dispatch.c",
+    ":(exclude)src/nouveau/vulkan/nvk_cmd_draw.c",
+    ":(exclude)src/nouveau/vulkan/nvk_cmd_indirect.c",
+    ":(exclude)src/nouveau/vulkan/nvk_cmd_meta.c",
+    ":(exclude)src/nouveau/vulkan/nvk_cmd_pass.c",
+    ":(exclude)src/nouveau/vulkan/nvk_device_memory.c",
+    ":(exclude)src/nouveau/vulkan/nvk_event.c",
+    ":(exclude)src/nouveau/vulkan/nvk_mme.c",
+    ":(exclude)src/nouveau/vulkan/nvk_queue.c",
+    ":(exclude)src/nouveau/vulkan/nvk_um.c",
+    ":(exclude)src/nouveau/vulkan/nvkmd",
     ":(exclude)src/vulkan/wsi",
 ];
 const UNSET: [&str; 8] = [
@@ -596,8 +614,11 @@ impl Mesa {
             "--",
             ".",
         ])
-        .args(WITHOUT_SHADERS)
-        .args(foreign(Driver::Radv).iter().map(|path| format!(":(exclude){path}")));
+        .args(match self.driver {
+            Driver::Radv => &RADV_WITHOUT_SHADERS[..],
+            Driver::Nvk => &NVK_WITHOUT_SHADERS[..],
+        })
+        .args(foreign(self.driver).iter().map(|path| format!(":(exclude){path}")));
         let diff = tool::bytes(diff).map_err(source_failure)?;
         Ok(tool::sha1(&[TAG.as_bytes(), b"\n", &diff]))
     }

@@ -26,6 +26,10 @@ const TELL_EVERY: Duration = Duration::from_secs(5);
 const COVERED_EVERY: Duration = Duration::from_secs(30);
 const DRAIN_MOST: Duration = Duration::from_secs(5);
 const DRAIN_AGAIN: Duration = Duration::from_secs(20);
+/// The most blocks emptied at the same time, and what lies unused in the blocks for each of them. A block is free only
+/// once the frames that used it have ended, so one after the other gives back little while frames are slow.
+const DRAINS: u64 = 8;
+const DRAIN_EACH: u64 = 64 * MIB;
 const RETURN_AGAIN: Duration = Duration::from_secs(10);
 const PASS_BYTES: u64 = 24 * MIB;
 const PASS_BYTES_NVK: u64 = 8 * MIB;
@@ -61,12 +65,14 @@ impl Seen {
     }
 }
 
-pub(super) fn victim(loads: &[Load], resting: impl Fn(usize) -> bool) -> Option<Load> {
+/// The least filled block whose textures fit into the others of its class, beside those of the blocks being emptied.
+pub(super) fn victim(loads: &[Load], draining: &[Load], resting: impl Fn(usize) -> bool) -> Option<Load> {
     let mut loads = loads.to_vec();
     loads.sort_unstable_by_key(|load| (load.used, load.block));
     loads.iter().copied().find(|load| {
         let room: u64 = loads.iter().filter(|other| other.class == load.class && other.block != load.block).map(|other| BLOCK - other.used).sum();
-        load.used * 4 <= BLOCK * 3 && room >= load.used + load.used / 4 && !resting(load.block)
+        let moving = load.used + draining.iter().filter(|other| other.class == load.class).map(|other| other.used).sum::<u64>();
+        load.used * 4 <= BLOCK * 3 && room >= moving + moving / 4 && !resting(load.block)
     })
 }
 
@@ -78,7 +84,7 @@ enum Carried {
 }
 
 struct Drain {
-    block: usize,
+    load: Load,
     since: Instant,
     to_ram: bool,
 }
@@ -96,7 +102,7 @@ struct Homes {
     ctx: &'static VkContext,
     heap: u32,
     pass_bytes: u64,
-    drain: Option<Drain>,
+    drains: Vec<Drain>,
     drained: HashMap<usize, Instant>,
     returns_after: Option<Instant>,
     done: Done,
@@ -115,7 +121,7 @@ pub(super) fn start(front: &'static Front) {
         ctx,
         heap,
         pass_bytes: if nvk { PASS_BYTES_NVK } else { PASS_BYTES },
-        drain: None,
+        drains: Vec::new(),
         drained: HashMap::new(),
         returns_after: None,
         done: Done::default(),
@@ -156,13 +162,10 @@ impl Homes {
         self.settle(front, seen, now);
         let mut left = self.pass_bytes;
         let mut busy = false;
-        if self.drain.is_none() {
-            self.choose(front, seen, now);
-        }
-        if let Some(drain) = &self.drain {
+        self.choose(front, seen, now);
+        if !self.drains.is_empty() {
             busy = true;
-            let (block, to_ram) = (drain.block, drain.to_ram);
-            self.empty(front, block, to_ram, &mut left);
+            self.empty(front, &mut left);
         }
         if TEXTURE_RETURN.on() && seen.spilled != 0 && !seen.squeezed() && self.returns_after.is_none_or(|after| now >= after) {
             busy |= self.bring_back(front, seen, &mut left);
@@ -189,20 +192,21 @@ impl Homes {
 
     fn settle(&mut self, front: &Front, seen: Seen, now: Instant) {
         self.drained.retain(|_, until| now < *until);
-        let Some(drain) = &self.drain else { return };
         let heap = front.hosts.heap();
-        let wanted = if drain.to_ram { TEXTURE_YIELD.on() && !seen.relieved() } else { TEXTURE_COMPACT.on() };
-        let empty = heap.is_empty(drain.block);
-        if !empty && wanted && now.duration_since(drain.since) < DRAIN_MOST {
-            return;
+        for Drain { load, since, to_ram } in std::mem::take(&mut self.drains) {
+            let wanted = if to_ram { TEXTURE_YIELD.on() && !seen.relieved() } else { TEXTURE_COMPACT.on() };
+            let empty = heap.is_empty(load.block);
+            if !empty && wanted && now.duration_since(since) < DRAIN_MOST {
+                self.drains.push(Drain { load, since, to_ram });
+                continue;
+            }
+            heap.drain(load.block, false);
+            if empty {
+                self.done.emptied += 1;
+            } else {
+                self.drained.insert(load.block, now + DRAIN_AGAIN);
+            }
         }
-        heap.drain(drain.block, false);
-        if empty {
-            self.done.emptied += 1;
-        } else {
-            self.drained.insert(drain.block, now + DRAIN_AGAIN);
-        }
-        self.drain = None;
     }
 
     fn choose(&mut self, front: &Front, seen: Seen, now: Instant) {
@@ -211,38 +215,56 @@ impl Homes {
             return;
         }
         let heap = front.hosts.heap();
-        let loads = heap.loads();
-        let fits = victim(&loads, |block| self.drained.contains_key(&block)).map(|load| (load, false));
-        let least = || loads.iter().copied().filter(|load| !self.drained.contains_key(&load.block)).min_by_key(|load| load.used);
-        let Some((load, to_ram)) = fits.filter(|_| TEXTURE_COMPACT.on()).or_else(|| squeezed.then(least).flatten().map(|load| (load, true))) else {
-            return;
-        };
-        if to_ram {
-            self.returns_after = Some(now + RETURN_AGAIN);
+        let blocks = heap.stats();
+        let most = (blocks.block_bytes.saturating_sub(blocks.used_bytes) / DRAIN_EACH).clamp(1, DRAINS) as usize;
+        while self.drains.len() < most {
+            let loads = heap.loads();
+            let draining: Vec<Load> = self.drains.iter().map(|drain| drain.load).collect();
+            let fits = victim(&loads, &draining, |block| self.drained.contains_key(&block)).map(|load| (load, false));
+            // Textures leave the card one block at a time.
+            let leave = squeezed && !self.drains.iter().any(|drain| drain.to_ram);
+            let least = || loads.iter().copied().filter(|load| !self.drained.contains_key(&load.block)).min_by_key(|load| load.used);
+            let Some((load, to_ram)) = fits.filter(|_| TEXTURE_COMPACT.on()).or_else(|| leave.then(least).flatten().map(|load| (load, true))) else {
+                return;
+            };
+            if to_ram {
+                self.returns_after = Some(now + RETURN_AGAIN);
+            }
+            heap.drain(load.block, true);
+            front.model.drop_kept(|t| t.block() == Some(load.block) && !t.spilled());
+            self.drains.push(Drain { load, since: now, to_ram });
         }
-        heap.drain(load.block, true);
-        front.model.drop_kept(|t| t.block() == Some(load.block) && !t.spilled());
-        self.drain = Some(Drain { block: load.block, since: now, to_ram });
     }
 
-    fn empty(&mut self, front: &Front, block: usize, to_ram: bool, left: &mut u64) {
-        let mut inside = front.model.resting(|t| t.block() == Some(block) && !t.spilled() && t.settled());
-        inside.sort_unstable_by_key(|(_, t)| Reverse(t.bytes()));
-        let mut refused = 0;
-        for (handle, from) in inside.into_iter().take(PASS_TEXTURES) {
-            if *left < from.bytes() && *left != self.pass_bytes {
-                break;
+    fn empty(&mut self, front: &Front, left: &mut u64) {
+        let mut inside: HashMap<usize, Vec<_>> = self.drains.iter().map(|drain| (drain.load.block, Vec::new())).collect();
+        for (handle, from) in front.model.resting(|t| t.block().is_some_and(|b| inside.contains_key(&b)) && !t.spilled() && t.settled()) {
+            if let Some(textures) = from.block().and_then(|b| inside.get_mut(&b)) {
+                textures.push((handle, from));
             }
-            if self.carry(front, handle, &from, MoveTo::Held, left) == Carried::Moved {
-                self.done.packed.0 += 1;
-                self.done.packed.1 += from.bytes();
-            } else if to_ram && self.carry(front, handle, &from, MoveTo::Ram, left) == Carried::Moved {
-                self.done.left.0 += 1;
-                self.done.left.1 += from.bytes();
-            } else {
-                refused += 1;
-                if refused == REFUSALS {
-                    break;
+        }
+        let drains: Vec<_> = self.drains.iter().map(|drain| (drain.load.block, drain.to_ram)).collect();
+        let mut tries = PASS_TEXTURES;
+        for (block, to_ram) in drains {
+            let mut textures = inside.remove(&block).unwrap_or_default();
+            textures.sort_unstable_by_key(|(_, t)| Reverse(t.bytes()));
+            let mut refused = 0;
+            for (handle, from) in textures {
+                if tries == 0 || *left < from.bytes() && *left != self.pass_bytes {
+                    return;
+                }
+                tries -= 1;
+                if self.carry(front, handle, &from, MoveTo::Held, left) == Carried::Moved {
+                    self.done.packed.0 += 1;
+                    self.done.packed.1 += from.bytes();
+                } else if to_ram && self.carry(front, handle, &from, MoveTo::Ram, left) == Carried::Moved {
+                    self.done.left.0 += 1;
+                    self.done.left.1 += from.bytes();
+                } else {
+                    refused += 1;
+                    if refused == REFUSALS {
+                        break;
+                    }
                 }
             }
         }

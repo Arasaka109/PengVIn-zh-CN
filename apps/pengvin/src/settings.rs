@@ -1112,9 +1112,18 @@ impl Driver {
     }
 
     pub fn overrides_icd(&self) -> bool {
-        self.env.keys().any(|key| {
-            matches!(key.as_str(), "VK_DRIVER_FILES" | "VK_ICD_FILENAMES" | "VK_ADD_DRIVER_FILES")
-        })
+        self.icd_names().next().is_some()
+    }
+
+    fn icd_names(&self) -> impl Iterator<Item = &str> {
+        self.env.keys().map(EnvName::as_str).filter(|name| matches!(*name, "VK_DRIVER_FILES" | "VK_ICD_FILENAMES" | "VK_ADD_DRIVER_FILES"))
+    }
+
+    /// The keys that pick the driver.
+    #[cfg(feature = "launcher")]
+    pub fn picks(&self) -> Vec<String> {
+        let vulkan = (self.vulkan != Vulkan::Auto).then(|| "driver.vulkan".to_owned());
+        vulkan.into_iter().chain(self.icd_names().map(|name| format!("driver.env.{name}"))).collect()
     }
 }
 

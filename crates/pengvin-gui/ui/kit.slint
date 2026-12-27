@@ -62,6 +62,8 @@ export global Ink {
     out property <float> festive: (root.theme == Theme.christmas ? root.fade : 0) + (root.from-theme == Theme.christmas ? 1 - root.fade : 0);
     // Falling snow over the Christmas theme, a launcher preference.
     in-out property <bool> snow: true;
+    // The processor draws the launcher, so the Christmas art holds still rather than redraw it all the time.
+    in-out property <bool> by-processor;
     // The title's splash screen in the Christmas look, a launcher preference.
     in-out property <bool> christmas-splash: true;
     // Seconds, ticking only while the Christmas art shows: the snow falls and the lights glow by it.

@@ -146,6 +146,10 @@ msgid "Use NVIDIA’s driver"
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
+msgid "Set to Auto"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
 msgid "Choose folder…"
 msgstr ""
 
@@ -239,6 +243,10 @@ msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "NVIDIA’s driver comes back in 3 minutes."
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "A setting keeps you on NVIDIA’s own driver."
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
@@ -1218,15 +1226,15 @@ msgid "Roll back and restart"
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
+msgid "Check again"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
 msgid "Try again"
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Check for updates"
-msgstr ""
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Check again"
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
@@ -6554,11 +6562,11 @@ msgid "{count} matches"
 msgstr ""
 
 #: apps/pengvin/src/gui/mod.rs
-msgid "Shows the last {shown} lines."
+msgid "Couldn’t read log: {error}"
 msgstr ""
 
 #: apps/pengvin/src/gui/mod.rs
-msgid "Couldn’t read log: {error}"
+msgid "Shows the last {shown} lines."
 msgstr ""
 
 #: apps/pengvin/src/gui/mod.rs
@@ -6835,6 +6843,10 @@ msgstr ""
 
 #: apps/pengvin/src/gui/mod.rs
 msgid "Your PC stopped during your last session."
+msgstr ""
+
+#: apps/pengvin/src/gui/mod.rs
+msgid "{display} is set to {size} at {hz} Hz. The preview’s driver may lose signal at this refresh rate; lower it in your display settings before switching."
 msgstr ""
 
 #: apps/pengvin/src/gui/mod.rs
@@ -7303,6 +7315,10 @@ msgstr ""
 
 #: apps/pengvin/src/gui/preview.rs
 msgid "Building the kernel module. You are logged out when it’s ready."
+msgstr ""
+
+#: apps/pengvin/src/gui/preview.rs
+msgid "{display} ({size} at {hz} Hz) and {extra} other display(s) may lose signal on the preview’s driver at these refresh rates; lower them in your display settings before switching."
 msgstr ""
 
 #: apps/pengvin/src/gui/preview.rs
@@ -8642,6 +8658,10 @@ msgid "{count} files missing."
 msgstr ""
 
 #: apps/pengvin/src/gui/view.rs
+msgid "{setting} keeps you on NVIDIA’s own driver."
+msgstr ""
+
+#: apps/pengvin/src/gui/view.rs
 msgid "NVIDIA preview: expect crashes, broken graphics and low frame rates."
 msgstr ""
 
@@ -9254,19 +9274,19 @@ msgid "Up / Down: Save    Left / Right, LB / RB: Playthrough    A: Load    B: Ca
 msgstr ""
 
 #: apps/pengvin/src/run/driver.rs
-msgid "NVK can't run this Ray Reconstruction preset. Choose another one."
-msgstr ""
-
-#: apps/pengvin/src/run/driver.rs
-msgid "DLSS on NVK needs libnvidia-ngx.so.1 from NVIDIA's driver package. Install it, or choose FSR."
-msgstr ""
-
-#: apps/pengvin/src/run/driver.rs
 msgid "This Distrobox was made without NVIDIA's libraries. Remove it and install PengVIn again, or choose FSR."
 msgstr ""
 
 #: apps/pengvin/src/run/driver.rs
 msgid "DLSS needs libnvidia-ngx.so.1 from NVIDIA's driver package. Install it, or choose FSR."
+msgstr ""
+
+#: apps/pengvin/src/run/driver.rs
+msgid "NVK can't run this Ray Reconstruction preset. Choose another one."
+msgstr ""
+
+#: apps/pengvin/src/run/driver.rs
+msgid "DLSS on NVK needs libnvidia-ngx.so.1 from NVIDIA's driver package. Install it, or choose FSR."
 msgstr ""
 
 #: apps/pengvin/src/run/driver.rs
@@ -9295,6 +9315,18 @@ msgstr ""
 
 #: apps/pengvin/src/run/nouveau.rs
 msgid "The kernel module did not build. The log is /var/lib/pengvin/nouveau/build.log."
+msgstr ""
+
+#: apps/pengvin/src/run/nouveau.rs
+msgid "Your desktop can’t use your graphics card: install vulkan-nouveau, or mesa-vulkan-drivers."
+msgstr ""
+
+#: apps/pengvin/src/run/nouveau.rs
+msgid "Your desktop can’t use your graphics card: remove {name}, then log in again."
+msgstr ""
+
+#: apps/pengvin/src/run/nouveau.rs
+msgid "Your desktop can’t use your graphics card, so the processor draws it slowly."
 msgstr ""
 
 #: apps/pengvin/src/run/nouveau.rs
@@ -9327,6 +9359,10 @@ msgstr ""
 
 #: apps/pengvin/src/run/nouveau.rs
 msgid "Restart your PC, then switch the driver."
+msgstr ""
+
+#: apps/pengvin/src/run/nouveau.rs
+msgid "PengVIn couldn’t save the current driver for recovery, so nothing changed."
 msgstr ""
 
 #: apps/pengvin/src/run/nouveau.rs
@@ -10998,6 +11034,18 @@ msgid "Deep Slow ms"
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
+msgid "Hitch ms"
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
+msgid "Hitch Before"
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
+msgid "Hitch After"
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
 msgid "Bare Every"
 msgstr ""
 
@@ -12535,6 +12583,10 @@ msgstr ""
 
 #: crates/pengvin-vk/src/settings.rs
 msgid "Draws"
+msgstr ""
+
+#: crates/pengvin-vk/src/settings.rs
+msgid "Sampled"
 msgstr ""
 
 #: crates/pengvin-vk/src/settings.rs

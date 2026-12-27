@@ -29,6 +29,8 @@ pub enum Stage {
     Switch,
     /// The card runs the module, and goes back to its driver unless the player keeps it.
     Keep,
+    /// A setting keeps the title on NVIDIA's own driver, so nothing leads to NVK.
+    Picked,
     Ready,
 }
 
@@ -42,7 +44,7 @@ pub fn stage(settings: &Settings, driver: &Driver, gpus: &[Gpu], stable: bool) -
         return Some(Stage::Nightly);
     }
     if settings.driver.picked() {
-        return Some(Stage::Ready);
+        return Some(if driver.is_proprietary_nvidia(settings) { Stage::Picked } else { Stage::Ready });
     }
     let card = driver.selected_gpu(settings, gpus).and_then(Gpu::device_id).and_then(Architecture::of_device);
     if !matches!(card, Some(Architecture::Turing | Architecture::Ampere | Architecture::Ada | Architecture::Blackwell)) {

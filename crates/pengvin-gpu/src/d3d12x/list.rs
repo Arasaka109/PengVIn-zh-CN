@@ -4480,7 +4480,7 @@ impl CommandList {
         self.push_compute_roots(vk, None);
         self.push_measured(vk);
         if special {
-            if crate::external::raw::offered() && pengvin_shader::spirv::raw_reflection_program(c2_program) {
+            if pengvin_shader::spirv::raw_reflection_program(c2_program) {
                 self.push_at(vk, pengvin_shader::spirv::RAW_REFLECTION_FRAME as usize, &[crate::external::raw::word_for(c2_program)]);
             }
             if crate::external::raw::light_program(c2_program) {

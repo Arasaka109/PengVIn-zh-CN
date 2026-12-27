@@ -49,7 +49,7 @@ use crate::graphics_ui::suggested::Suggested;
 use crate::install::{self, Channel, Updated};
 use crate::pengvin_menu::shared;
 use crate::run::failure::Failure;
-use crate::run::{self, Asked, Event, Phase, Reporter, Said, Stage, child, driver};
+use crate::run::{self, Asked, Event, Phase, Reporter, Said, Stage, child, driver, nouveau};
 use crate::settings;
 use crate::setup::{self, Step};
 use logs::Output;
@@ -494,6 +494,7 @@ impl App {
         }
         self.fill_quick_monitors();
         self.fill_settings();
+        self.refresh_driver_switch_mode_warning();
         if self.state.borrow().welcome.is_some() {
             self.fill_welcome();
         }
@@ -2286,6 +2287,16 @@ impl App {
         self.wrote(self.save(&file, &changes));
     }
 
+    /// Leaves the driver to PengVIn again, so the steps that lead to NVK come back.
+    fn unpick_driver(&self) {
+        let picked = self.state.borrow().editable().and_then(|snapshot| Some((snapshot.file(), snapshot.driver_picks()?)));
+        let Some((file, keys)) = picked else { return };
+        let auto = toml::Value::String("auto".to_owned());
+        let changes: Vec<(&str, Option<&toml::Value>)> =
+            keys.iter().map(|key| (key.as_str(), (key == "driver.vulkan").then_some(&auto))).collect();
+        self.wrote(self.save(&file, &changes));
+    }
+
     fn wrote(&self, result: Result<(), Failure>) {
         match result {
             Ok(()) => {
@@ -2657,6 +2668,14 @@ impl App {
         // Another window may have turned it on, and the player off again, first: then the saved theme comes back.
         if switched.as_ref().is_ok_and(|&on| on) || shown {
             self.take_preferences();
+        }
+    }
+
+    /// OpenGL has no graphics card to draw with, as after a switch to Nouveau without NVK for the desktop.
+    fn drawn_by_processor(&self) {
+        self.ui.global::<Ink>().set_by_processor(true);
+        if let Some((text, name)) = nouveau::drawn_by_processor() {
+            self.app().set_message(s(said(text, &[("name", name)])));
         }
     }
 
@@ -3093,6 +3112,8 @@ impl App {
         app.on_clear(move |key| me.write(&key.to_string(), None));
         let me = self.clone();
         app.on_reset_group(move || me.reset_group());
+        let me = self.clone();
+        app.on_unpick_driver(move || me.unpick_driver());
         let me = self.clone();
         app.on_export_settings(move || me.open_export());
         let me = self.clone();
@@ -3607,6 +3628,7 @@ fn screenshots(app: &App, surface: &pengvin_gui::Offscreen, folder: &Path) -> st
         ("card", PreviewStage::Card),
         ("setup", PreviewStage::Setup),
         ("update", PreviewStage::Update),
+        ("picked", PreviewStage::Picked),
         ("ready", PreviewStage::Ready),
     ] {
         app.app().set_preview(stage);
@@ -3638,6 +3660,14 @@ fn screenshots(app: &App, surface: &pengvin_gui::Offscreen, folder: &Path) -> st
         println!("{}", path.display());
     }
     app.app().set_driver_switch_slower(s(""));
+    app.app().set_driver_switch_mode_warning(s(said(
+        en("{display} is set to {size} at {hz} Hz. The preview’s driver may lose signal at this refresh rate; lower it in your display settings before switching."),
+        &[("display", "DP-1"), ("size", "3840x2160"), ("hz", "120")],
+    )));
+    let path = folder.join("nvidia-switch-mode-warning.png");
+    surface.save(&path)?;
+    println!("{}", path.display());
+    app.app().set_driver_switch_mode_warning(s(""));
     app.app().set_driver_switch_open(false);
     app.app().set_preview(PreviewStage::Firmware);
     app.app().set_firmware_open(true);
@@ -3818,6 +3848,19 @@ fn show_language(ui: &AppWindow, code: &str) {
     app.set_languages(ModelRc::new(VecModel::from(names)));
     let index = locale::languages().iter().position(|language| !code.is_empty() && language.code == code);
     app.set_language_index(index.map_or(0, |index| index as i32 + 1));
+}
+
+/// What OpenGL says it draws with, such as `zink Vulkan 1.4 (NVIDIA GeForce RTX 4070 (NVK AD103))`.
+fn renderer(api: &slint::GraphicsAPI<'_>) -> String {
+    const RENDERER: u32 = 0x1f01;
+    let slint::GraphicsAPI::NativeOpenGL { get_proc_address } = api else { return String::new() };
+    let get_string = get_proc_address(c"glGetString");
+    if get_string.is_null() {
+        return String::new();
+    }
+    let get_string: extern "system" fn(u32) -> *const std::ffi::c_char = unsafe { std::mem::transmute(get_string) };
+    let renderer = get_string(RENDERER);
+    if renderer.is_null() { String::new() } else { unsafe { std::ffi::CStr::from_ptr(renderer) }.to_string_lossy().into_owned() }
 }
 
 /// How long a theme picked by hand takes to fade in, and the Christmas theme turning itself on.
@@ -4043,7 +4086,14 @@ fn opened(args: Args) -> Result<(), String> {
     let window = app.ui.as_weak();
     let mut waiting = true;
     let report = args.report_opened;
-    let notified = app.ui.window().set_rendering_notifier(move |state, _| {
+    let notified = app.ui.window().set_rendering_notifier(move |state, api| {
+        if matches!(state, slint::RenderingState::RenderingSetup) {
+            let renderer = renderer(api);
+            tracing::info!(renderer, "launcher renderer");
+            if ["llvmpipe", "softpipe"].iter().any(|name| renderer.contains(name)) {
+                post(App::drawn_by_processor);
+            }
+        }
         if waiting && matches!(state, slint::RenderingState::AfterRendering) {
             waiting = false;
             if report { report_opened(); }

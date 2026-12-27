@@ -48,9 +48,9 @@ export enum UpdateStage { sync, verify, build, install }
 // from `done` and `total`.
 export struct UpdateProgress { stage: UpdateStage, detail: string, detail-value: string, count: string, done: string, total: string, target: string }
 export enum Mark { ok, problem, note }
-export enum CheckAction { none, choose-game, setup, settings, bindings, lanes, nvidia-driver, mangohud }
+export enum CheckAction { none, choose-game, setup, settings, bindings, lanes, nvidia-driver, automatic-driver, mangohud }
 // What the NVIDIA preview asks for next; none on another card.
-export enum PreviewStage { none, nightly, card, kernel, firmware, setup, update, driver, keep, ready }
+export enum PreviewStage { none, nightly, card, kernel, firmware, setup, update, driver, keep, picked, ready }
 export enum StepState { done, needed, optional, skipped, running, failed }
 export enum Component { mesa, nouveau, fsr4, fsr-mfg, ray-regeneration, dlss, dlssg, xess, xefg, apex-nr, dlssnr }
 export enum SettingKind { toggle, choice, text, path, bindings, slider }
@@ -198,6 +198,8 @@ export global App {
     in-out property <bool> driver-switch-back;
     // The firmware folder that the card runs much slower without, when the system lacks it.
     in property <string> driver-switch-slower;
+    // Warning shown before switching to the preview's driver when a monitor runs a high-bandwidth mode Nouveau may not drive.
+    in property <string> driver-switch-mode-warning;
     in property <bool> driver-asking;
     in-out property <bool> firmware-open;
     callback accept-firmware();
@@ -470,6 +472,7 @@ export global App {
     callback clear(string);
     in property <bool> group-reset;
     callback reset-group();
+    callback unpick-driver();
     // The open profile's settings to a file, or a file's into the open profile: each opens the picker.
     callback export-settings();
     callback import-settings();
@@ -1162,6 +1165,7 @@ component StatusRow inherits Pressable {
             if root.item.action == CheckAction.mangohud: VerticalLayout { alignment: center; Action { label: Locale.t("Turn off"); enabled: App.free; activate => { App.set-switch("display.hud", false); } } }
             if root.item.action == CheckAction.setup: VerticalLayout { alignment: center; Action { label: Locale.t("Open Graphics Components"); enabled: App.free; activate => { App.open-setup(); } } }
             if root.item.action == CheckAction.nvidia-driver: VerticalLayout { alignment: center; Action { label: Locale.t("Use NVIDIA’s driver"); enabled: App.free; activate => { App.checks-open = false; App.driver-switch-back = true; App.driver-switch-open = true; } } }
+            if root.item.action == CheckAction.automatic-driver: VerticalLayout { alignment: center; Action { label: Locale.t("Set to Auto"); enabled: App.free; activate => { App.unpick-driver(); } } }
             if root.item.action == CheckAction.choose-game: VerticalLayout { alignment: center; Action { label: Locale.t("Choose folder…"); kind: ActionKind.primary; icon: "folder"; enabled: App.free; activate => { App.choose-game(); } } }
         }
         if root.item.command != "": VerticalLayout { padding-left: 18px + Ink.space-3; InstallCommand { command: root.item.command; } }
@@ -1500,6 +1504,7 @@ component PreviewNote inherits HorizontalLayout {
             : App.preview == PreviewStage.firmware ? Locale.t("Your card needs newer firmware.")
             : App.preview == PreviewStage.update ? Locale.t("Needs a driver update.")
             : App.preview == PreviewStage.keep ? Locale.t("NVIDIA’s driver comes back in 3 minutes.")
+            : App.preview == PreviewStage.picked ? Locale.t("A setting keeps you on NVIDIA’s own driver.")
             : App.preview == PreviewStage.ready && App.ready ? Locale.t("Expect crashes, broken graphics and low frame rates.")
             : Locale.t("Not ready to play.");
         color: Ink.text; font-size: Ink.label-size; vertical-alignment: center;
@@ -1687,7 +1692,7 @@ component HomePage inherits Rectangle {
                                         : Locale.t("Play");
                                     icon: App.preview == PreviewStage.nightly || App.preview == PreviewStage.firmware || App.preview == PreviewStage.setup || App.preview == PreviewStage.update ? "download"
                                         : App.preview == PreviewStage.driver ? "refresh" : App.preview == PreviewStage.keep ? "check" : "play";
-                                    enabled: App.free && !App.driver-asking && (App.preview == PreviewStage.none || App.preview == PreviewStage.ready ? App.ready
+                                    enabled: App.free && !App.driver-asking && (App.preview == PreviewStage.none || App.preview == PreviewStage.picked || App.preview == PreviewStage.ready ? App.ready
                                         : App.preview != PreviewStage.card && App.preview != PreviewStage.kernel);
                                     activate => { App.play(); }
                                 }
@@ -2997,6 +3002,14 @@ component DriverSwitchModal inherits Modal {
                     padding: Ink.space-4; spacing: Ink.space-3;
                     VerticalLayout { alignment: center; Glyph { width: 18px; height: 18px; name: "alert"; colour: Ink.warn; } }
                     BodyText { text: Locale.fill(Locale.t("Your card may run much slower: its firmware is missing from {folder}."), "folder", App.driver-switch-slower); vertical-alignment: center; horizontal-stretch: 1; }
+                }
+            }
+            if !App.driver-switch-back && App.driver-switch-mode-warning != "": Card {
+                background: Ink.warn.transparentize(88%);
+                HorizontalLayout {
+                    padding: Ink.space-4; spacing: Ink.space-3;
+                    VerticalLayout { alignment: center; Glyph { width: 18px; height: 18px; name: "alert"; colour: Ink.warn; } }
+                    BodyText { text: App.driver-switch-mode-warning; vertical-alignment: center; horizontal-stretch: 1; }
                 }
             }
             HorizontalLayout {
@@ -5178,7 +5191,7 @@ export component AppWindow inherits FramedWindow {
     }
     // The Christmas clock: smooth enough for snow while it falls, slower when only the lights glow.
     Timer {
-        interval: 50ms; running: Ink.festive > 0 && Ink.motion;
+        interval: 50ms; running: Ink.festive > 0 && Ink.motion && !Ink.by-processor;
         triggered => { Ink.clock += 0.05; }
     }
     // A click on empty space leaves the field being typed in, as the field takes the focus back on its next click.
@@ -5309,7 +5322,7 @@ export component AppWindow inherits FramedWindow {
         y: Ink.header-height - 1px; width: parent.width; opacity: Ink.festive * header.opacity;
         centres: header.centres; chosen: header.chosen;
     }
-    if Ink.festive >= 1 && Ink.snow && Ink.motion: Snow { width: parent.width; height: parent.height; opacity: Ink.festive; }
+    if Ink.festive >= 1 && Ink.snow && Ink.motion && !Ink.by-processor: Snow { width: parent.width; height: parent.height; opacity: Ink.festive; }
     if App.preview-open: PreviewModal {
         width: parent.width; height: parent.height;
         gone => { App.preview-open = false; }

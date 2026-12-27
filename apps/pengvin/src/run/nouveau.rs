@@ -1,6 +1,8 @@
 //! What stands between an NVIDIA card and NVK sharing the title's memory with it.
 
+use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
+use std::io::Read;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -177,6 +179,7 @@ enum Refusal {
     NoCard,
     Already(Driver),
     NoDesktopNvk,
+    Leftover(&'static str),
     NoFirmware(MissingFirmware),
     Missing(Vec<&'static str>),
     OtherKernel { file: String, kernel: String },
@@ -193,6 +196,7 @@ impl std::fmt::Display for Refusal {
             Self::NoDesktopNvk => f.write_str(en(
                 "The desktop needs your distribution’s NVK driver first: install vulkan-nouveau, or mesa-vulkan-drivers.",
             )),
+            Self::Leftover(name) => write!(f, "{name} keeps the desktop off your distribution’s NVK driver: remove it, then log in again."),
             Self::NoFirmware(MissingFirmware { folder, empty: true, .. }) => write!(
                 f,
                 "The card’s firmware folder {folder} is empty: remove it, then reinstall linux-firmware-nvidia, or nvidia-gpu-firmware."
@@ -220,6 +224,8 @@ impl std::fmt::Display for Refusal {
 /// What a switch needs from the machine, read before anyone is logged out.
 struct Machine {
     desktop_nvk: bool,
+    /// A variable in the desktop's session that keeps NVK from it.
+    leftover: Option<&'static str>,
     firmware: Vec<MissingFirmware>,
     /// Kernel modules of the running kernel that are not installed.
     missing: Vec<&'static str>,
@@ -279,19 +285,27 @@ fn build(built: &Built, signed: bool) -> String {
 umask 022
 export PATH={root_path}
 module={module}
-build=/lib/modules/$(uname -r)/build
+kernel=$(uname -r)
+build=/lib/modules/$kernel/build
 refuse() {{ rm -rf {LOADED} ${{work:+"$work"}}; echo "$1" >&2; exit 1; }}
-{place}if [ ! -f "$module" ]; then
+{place}usable() {{
+    [ -f "$1" ] &&
+        [ "$(modinfo -F name "$1")" = nouveau ] &&
+        [ "$(modinfo -F vermagic "$1" | cut -d' ' -f1)" = "$kernel" ] &&
+        [ "$module" = "{TRUSTED}/$kernel-$(modinfo -F version "$1").ko" ]
+}}
+if ! usable "$module" 2>/dev/null; then
     echo {BUILDING}
     mkdir -p {TRUSTED} && work=$(mktemp -d) || refuse {unbuilt}
     {{
         tar -xf - --no-same-owner -C "$work" &&
             bash "$work/patches/build-nouveau.sh" "$work/linux" "$work/nouveau.ko" "$build" "$(nproc)" {profile} </dev/null &&
-            cp "$work/nouveau.ko" "$module.new" && mv "$module.new" "$module"
+            usable "$work/nouveau.ko" && cp "$work/nouveau.ko" "$module.new" &&
+            sync "$module.new" && mv "$module.new" "$module"
     }} > {TRUSTED}/build.log 2>&1 || refuse {unbuilt}
     active=$(cat /sys/module/nouveau/version 2>/dev/null || :)
     for old in {TRUSTED}/*.ko; do
-        [ "$old" = "$module" ] || [ "$old" = "{TRUSTED}/$(uname -r)-$active.ko" ] || rm -f "$old"
+        [ "$old" = "$module" ] || [ "$old" = "{TRUSTED}/$kernel-$active.ko" ] || rm -f "$old"
     done
     rm -rf "$work"
 fi
@@ -342,6 +356,8 @@ fn refusal(cards: &[Driver], to: Driver, machine: &Machine) -> Option<Refusal> {
     } else if to != Driver::Nvidia && !machine.desktop_nvk {
         // On recent cards Mesa's OpenGL for Nouveau runs on NVK, so without it the desktop starts with a dark screen.
         Some(Refusal::NoDesktopNvk)
+    } else if let Some(name) = machine.leftover.filter(|_| to != Driver::Nvidia) {
+        Some(Refusal::Leftover(name))
     } else {
         let missing = machine.firmware.iter().find(|missing| missing.needed() && to != Driver::Nvidia)?;
         Some(Refusal::NoFirmware(missing.clone()))
@@ -355,11 +371,162 @@ fn quoted(text: &str) -> String {
 /// Where the Vulkan loader finds the system's drivers, which the desktop uses.
 const SYSTEM_ICD_DIRS: [&str; 3] = ["/etc/vulkan/icd.d", "/usr/local/share/vulkan/icd.d", "/usr/share/vulkan/icd.d"];
 
-/// Whether the system has NVK for the desktop, not only PengVIn's own build.
-fn desktop_nvk(host: &Path) -> bool {
-    let dirs = SYSTEM_ICD_DIRS.map(|dir| host.join(dir.trim_start_matches('/')));
-    dirs.iter().filter_map(|dir| std::fs::read_dir(dir).ok()).flatten().flatten().any(|entry| {
-        std::fs::read_to_string(entry.path()).is_ok_and(|manifest| manifest.contains("libvulkan_nouveau"))
+/// Where a library named without its folder is, 32-bit ones included.
+const LIBRARY_DIRS: [&str; 6] =
+    ["/usr/lib64", "/usr/lib/x86_64-linux-gnu", "/usr/lib", "/usr/local/lib", "/usr/lib32", "/usr/lib/i386-linux-gnu"];
+
+fn within(host: &Path, path: &Path) -> PathBuf {
+    host.join(path.strip_prefix("/").unwrap_or(path))
+}
+
+/// The manifests of the system's NVK for the desktop, not of PengVIn's own build.
+fn desktop_nvk(host: &Path) -> Vec<PathBuf> {
+    SYSTEM_ICD_DIRS.iter().flat_map(|dir| manifests(&within(host, Path::new(dir)))).filter(|manifest| is_nvk(host, manifest)).collect()
+}
+
+fn manifests(dir: &Path) -> Vec<PathBuf> {
+    std::fs::read_dir(dir).into_iter().flatten().flatten().map(|entry| entry.path()).collect()
+}
+
+/// Whether a Vulkan manifest names a 64-bit NVK. The desktop cannot load a 32-bit one and would draw on the processor.
+fn is_nvk(host: &Path, manifest: &Path) -> bool {
+    if manifest.extension().is_none_or(|ext| ext != "json") || !manifest.is_file() {
+        return false;
+    }
+    let Some(data) = std::fs::read(manifest).ok().and_then(|text| serde_json::from_slice::<serde_json::Value>(&text).ok()) else {
+        return false;
+    };
+    let icd = &data["ICD"];
+    if icd["library_arch"].as_str().is_some_and(|arch| arch != "64") {
+        return false;
+    }
+    let Some(library) = icd["library_path"].as_str().map(Path::new) else { return false };
+    if !library.file_name().is_some_and(|name| name.to_string_lossy().starts_with("libvulkan_nouveau.so")) {
+        return false;
+    }
+    if library.is_absolute() {
+        return is_64_bit(&within(host, library));
+    }
+    if library.components().count() > 1 {
+        return manifest.parent().is_some_and(|dir| is_64_bit(&dir.join(library)));
+    }
+    if LIBRARY_DIRS.iter().any(|dir| is_64_bit(&within(host, Path::new(dir)).join(library))) {
+        return true;
+    }
+    let Ok(cache) = tool::on_host("ldconfig").arg("-p").output() else { return false };
+    String::from_utf8_lossy(&cache.stdout).lines().any(|line| {
+        let Some((entry, file)) = line.split_once(" => ") else { return false };
+        entry.split_whitespace().next().map(Path::new) == Some(library) && is_64_bit(&within(host, Path::new(file)))
+    })
+}
+
+fn is_64_bit(library: &Path) -> bool {
+    let mut head = [0; 5];
+    library.is_file() && File::open(library).and_then(|mut file| file.read_exact(&mut head)).is_ok() && head == *b"\x7fELF\x02"
+}
+
+/// The variable, often left over from NVIDIA's driver, that keeps a session from every NVK in `nvk`. An empty list of
+/// files leaves the Vulkan loader and glvnd without any.
+fn leftover(host: &Path, nvk: &[PathBuf], session: &HashMap<String, String>) -> Option<&'static str> {
+    let set = |name: &'static str| Some((name, session.get(name)?.as_str()));
+    let listed = |value: &str| -> Vec<PathBuf> {
+        value.split(':').filter(|path| !path.is_empty()).map(|path| within(host, Path::new(path))).collect()
+    };
+    // The loader ignores the older name where both are set.
+    let files = set("VK_DRIVER_FILES").or_else(|| set("VK_ICD_FILENAMES"));
+    let chosen: Vec<PathBuf> = match files {
+        Some((_, value)) => listed(value)
+            .into_iter()
+            .flat_map(|path| if path.is_dir() { manifests(&path) } else { vec![path] })
+            .filter(|manifest| is_nvk(host, manifest))
+            .collect(),
+        None => nvk.to_vec(),
+    };
+    if let Some((name, _)) = files.filter(|_| chosen.is_empty()) {
+        return Some(name);
+    }
+    let every = |globs: &str, matches: bool| {
+        chosen.iter().filter_map(|manifest| manifest.file_name()).all(|name| {
+            let name = name.to_string_lossy();
+            globs.split(',').any(|glob| matches_glob(glob, &name)) == matches
+        })
+    };
+    // A driver both selected and disabled is loaded.
+    if let Some((name, globs)) = set("VK_LOADER_DRIVERS_SELECT").filter(|(_, globs)| !globs.is_empty()) {
+        if every(globs, false) {
+            return Some(name);
+        }
+    } else if let Some((name, _)) = set("VK_LOADER_DRIVERS_DISABLE").filter(|(_, globs)| every(globs, true)) {
+        return Some(name);
+    }
+    let mesa = |file: &PathBuf| std::fs::read_to_string(file).is_ok_and(|vendor| vendor.contains("libEGL_mesa"));
+    let (name, _) = set("__EGL_VENDOR_LIBRARY_FILENAMES").filter(|(_, files)| !listed(files).iter().any(mesa))?;
+    Some(name)
+}
+
+/// The Vulkan loader's globs: a star at either end, and no difference between capitals and small letters.
+fn matches_glob(glob: &str, name: &str) -> bool {
+    let (glob, name) = (glob.to_lowercase(), name.to_lowercase());
+    match (glob.strip_prefix('*'), glob.strip_suffix('*')) {
+        (Some(_), Some(_)) => name.contains(glob.trim_matches('*')),
+        (Some(end), None) => name.ends_with(end),
+        (None, Some(start)) => name.starts_with(start),
+        (None, None) => name == glob,
+    }
+}
+
+/// The variables of the desktop's session: its compositor's, where they can be read, as the launcher may have some of
+/// its own.
+fn session() -> HashMap<String, String> {
+    compositor()
+        .and_then(|pid| std::fs::read(format!("/proc/{pid}/environ")).ok())
+        .map(|environ| {
+            String::from_utf8_lossy(&environ)
+                .split('\0')
+                .filter_map(|entry| entry.split_once('='))
+                .map(|(name, value)| (name.to_owned(), value.to_owned()))
+                .collect()
+        })
+        .unwrap_or_else(own)
+}
+
+fn own() -> HashMap<String, String> {
+    std::env::vars_os().map(|(name, value)| (name.to_string_lossy().into_owned(), value.to_string_lossy().into_owned())).collect()
+}
+
+fn compositor() -> Option<i32> {
+    let socket = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")?).join(std::env::var_os("WAYLAND_DISPLAY")?);
+    let stream = std::os::unix::net::UnixStream::connect(socket).ok()?;
+    let mut peer = libc::ucred { pid: 0, uid: 0, gid: 0 };
+    let mut size = size_of::<libc::ucred>() as libc::socklen_t;
+    let read = unsafe { libc::getsockopt(stream.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERCRED, (&raw mut peer).cast(), &mut size) };
+    (read == 0 && peer.pid > 0).then_some(peer.pid)
+}
+
+/// Whether a screen is connected to the card. On a laptop whose own graphics have the screens, the desktop does not
+/// need the card.
+fn has_screen(gpu: &Gpu) -> bool {
+    let folders = |dir: &Path| std::fs::read_dir(dir).into_iter().flatten().flatten().map(|entry| entry.path()).collect::<Vec<_>>();
+    folders(&gpu.sysfs.join("drm"))
+        .iter()
+        .flat_map(|card| folders(card))
+        .any(|connector| std::fs::read_to_string(connector.join("status")).is_ok_and(|status| status.trim() == "connected"))
+}
+
+/// What to tell the player when the processor draws the launcher, and so the desktop, with Nouveau loaded. The text may
+/// name the variable beside it.
+pub fn drawn_by_processor() -> Option<(&'static str, &'static str)> {
+    if !Path::new("/sys/module/nouveau").exists() {
+        return None;
+    }
+    let host = tool::host();
+    let nvk = desktop_nvk(&host);
+    Some(if nvk.is_empty() {
+        (en("Your desktop can’t use your graphics card: install vulkan-nouveau, or mesa-vulkan-drivers."), "")
+    } else if let Some(name) = leftover(&host, &nvk, &own()) {
+        (en("Your desktop can’t use your graphics card: remove {name}, then log in again."), name)
+    } else {
+        (en("Your desktop can’t use your graphics card, so the processor draws it slowly."), "")
     })
 }
 
@@ -1021,13 +1188,17 @@ fn prepare(to: Driver, module: Option<&Path>, built: Option<&Built>, firmware: O
         absent.retain(|missing| !["gb206", "gb207"].iter().any(|chip| missing.folder.ends_with(chip)));
     }
     let slower = absent.iter().find(|missing| !missing.needed() && to != Driver::Nvidia).map(|missing| missing.folder.clone());
+    let host = tool::host();
+    let nvk = desktop_nvk(&host);
+    let shows = cards.iter().any(|(gpu, _)| has_screen(gpu));
     let machine = Machine {
-        desktop_nvk: desktop_nvk(&tool::host()),
+        desktop_nvk: !nvk.is_empty(),
+        leftover: if shows { leftover(&host, &nvk, &session()) } else { None },
         missing: ["nvidia_drm", "nvidia_uvm", "nouveau"].into_iter().filter(|name| !module_present(name)).collect(),
         firmware: absent,
         kernels: module.as_ref().map(|file| (built_for(&file.to_string_lossy()).unwrap_or_default(), kernel)),
         signed_only: signed_only(),
-        signing_key: has_signing_key(&tool::host()),
+        signing_key: has_signing_key(&host),
         from_file: built.is_none(),
     };
     if let Some(refusal) = refusal(&had, to, &machine) {

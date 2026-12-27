@@ -31056,10 +31056,10 @@ new file mode 100644
 +}
 diff --git a/src/nouveau/compiler/nak/opt_waves.rs b/src/nouveau/compiler/nak/opt_waves.rs
 new file mode 100644
-index 0000000..52a34ed
+index 0000000..0c26a1f
 --- /dev/null
 +++ b/src/nouveau/compiler/nak/opt_waves.rs
-@@ -0,0 +1,948 @@
+@@ -0,0 +1,1007 @@
 +// Copyright © 2026 PengVIn
 +// SPDX-License-Identifier: MIT
 +
@@ -31080,6 +31080,8 @@ index 0000000..52a34ed
 +const WAVES: u32 = 3;
 +const MANY_WAVES: u32 = 6;
 +const FREE_WAVES: [u32; 2] = [5, 6];
++const FAR_WAVES: u32 = 5;
++const FAR_SCRATCH: u32 = 512;
 +const BRANCHY: usize = 8;
 +const FIXED_LATENCY: u32 = 5;
 +const L1_LATENCY: u32 = 33;
@@ -31191,6 +31193,7 @@ index 0000000..52a34ed
 +    selected: u32,
 +    retried: bool,
 +    changed: bool,
++    far: bool,
 +    cost: Option<WaveCost>,
 +}
 +
@@ -31754,6 +31757,9 @@ index 0000000..52a34ed
 +            }
 +            late => late,
 +        };
++        if self.functions[0].coverage.far {
++            return;
++        }
 +        if let (Some(late), None) = (late, like) {
 +            self.try_late(nak, &before, late);
 +        }
@@ -31824,7 +31830,7 @@ index 0000000..52a34ed
 +        let [alu, global, texture, constant, local, shared, atomic, convert, mma, ray] = cost.waiting;
 +        let counts = cost.instructions;
 +        eprintln!(
-+            "NAK_STATS source={key:016x} sm={} sms={} vram_mb={} flags={:x} gprs={} warps={} max_warps={} variants={} target={} retried={} changed={} ins={} stores={} fills={} local_bytes={} reuse={} direct={} sunk={} wide_cbuf={} remat={} parked={} squeezes={} avoided={} independent={} orders={} early={} lifted={} issue={} wave={} floor={} pipes={} waits_alu={alu} global={global} texture={texture} constant={constant} local={local} shared={shared} atomic={atomic} convert={convert} mma={mma} ray={ray} global_ops={} tex_ops={} matrix_ops={} ray_ops={} past_l1={}",
++            "NAK_STATS source={key:016x} sm={} sms={} vram_mb={} flags={:x} gprs={} warps={} max_warps={} variants={} target={} retried={} changed={} ins={} stores={} fills={} local_bytes={} reuse={} direct={} sunk={} wide_cbuf={} remat={} parked={} squeezes={} avoided={} independent={} orders={} early={} lifted={} issue={} wave={} floor={} pipes={} waits_alu={alu} global={global} texture={texture} constant={constant} local={local} shared={shared} atomic={atomic} convert={convert} mma={mma} ray={ray} global_ops={} tex_ops={} matrix_ops={} ray_ops={} past_l1={} far={}",
 +            nak.sm, nak.sms, nak.vram_mb, DEBUG.debug_flags(),
 +            info.num_gprs, cost.warps, info.max_warps_per_sm,
 +            stats.candidates + 1, stats.selected, stats.retried, stats.changed,
@@ -31836,6 +31842,7 @@ index 0000000..52a34ed
 +            cost.issue, cost.time, cost.per_wave(), cost.pipes,
 +            counts[Unit::Global as usize], counts[Unit::Texture as usize],
 +            counts[Unit::Matrix as usize], counts[Unit::Ray as usize], cost.traffic,
++            stats.far,
 +        );
 +    }
 +
@@ -31848,8 +31855,60 @@ index 0000000..52a34ed
 +        let before = RegCounts::save(&self.info);
 +        self.choose_waves(nak, like);
 +        if let Some(original) = original {
++            let far = self.sm.is_blackwell_b() && self.waits_for_buffers(nak);
++            let spare = far.then(|| original.clone());
 +            self.take_free_waves(nak, &before, original);
++            if let Some(original) = spare {
++                self.take_far_waves(nak, &before, original);
++            }
 +        }
++    }
++
++    fn waits_for_buffers(&self, nak: &nak_compiler) -> bool {
++        let warps = Residency::new(&self.info, nak).resident(self);
++        if warps == 0 || warps >= FAR_WAVES * PARTITIONS {
++            return false;
++        }
++        estimate(|| Some(self.wave_cost(warps))).is_some_and(|cost| {
++            cost.waiting[Unit::Global as usize] * 12 >= cost.time
++                && cost.waiting[Unit::Constant as usize] * 25 <= cost.time
++        })
++    }
++
++    // Reads of buffers take far longer than the estimate says when they miss
++    // the caches. More warps cover that, even if some registers are spilled.
++    // Shaders that read many constants get slower instead.
++    fn take_far_waves(
++        &mut self,
++        nak: &nak_compiler,
++        before: &RegCounts,
++        original: Function,
++    ) {
++        let residency = Residency::new(&self.info, nak);
++        let warps = residency.resident(self);
++        let most = residency.warps(FAR_WAVES * PARTITIONS);
++        if most <= warps {
++            return;
++        }
++        // Shared memory can hold back more warps than the registers do
++        let waves = (1..FAR_WAVES)
++            .find(|waves| residency.warps(waves * PARTITIONS) == most)
++            .unwrap_or(FAR_WAVES);
++        let max_gprs = gprs_for(self.sm, waves);
++        let kept = RegCounts::save(&self.info);
++        let previous = std::mem::replace(&mut self.functions[0], original);
++        let taken = estimate_warps(|| {
++            before.restore(&mut self.info);
++            self.squeeze_and_assign(max_gprs, true);
++            residency.resident(self)
++        });
++        if taken <= warps || self.info.slm_size > FAR_SCRATCH {
++            kept.restore(&mut self.info);
++            self.functions[0] = previous;
++            return;
++        }
++        self.functions[0].coverage.selected = max_gprs;
++        self.functions[0].coverage.far = true;
 +    }
 +
 +    // A warp of a shader with many paths runs few of them, so it waits more

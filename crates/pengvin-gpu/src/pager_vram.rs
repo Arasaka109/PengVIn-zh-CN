@@ -41,6 +41,9 @@ use crate::vk::sent::idle;
 pengvin_core::switch!(SMALL_BLOCK_RESERVE = "dev.gpu.small_block_reserve", Nvk, Live,
     "Keeps 8 empty blocks ready on the card for streamed models instead of 32, and makes more as soon as they run low.");
 
+pengvin_core::switch!(LINE_COPIES = "dev.gpu.line_copies", Always, Live,
+    "Copies streamed models to the card a line at a time. Off, the C library copies them, byte by byte on some processors.");
+
 pengvin_core::switch!(STREAMED_RETURNS = "dev.gpu.streamed_returns", Always, Live,
     "Streamed models that fell into RAM go back to the card once it has room. Off, each stays in RAM until the title frees it.");
 
@@ -960,7 +963,17 @@ pub fn reserve() -> Result<Reserved, Bind> {
 /// `[a, a + BLOCK)` is readable, and no write into it is told before this returns.
 pub unsafe fn bind_live(Reserved(g): Reserved, a: usize, b: usize) -> Bind {
     let to = store(|s| s.slabs[g.slab as usize].cpu) + Store::offset(g) as usize;
+    let started = std::time::Instant::now();
     unsafe { copy_fenced(a, to, BLOCK) };
+    let took = started.elapsed();
+    static SLOW: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    // The title's threads wait meanwhile.
+    if took.as_millis() >= 5 {
+        let times = SLOW.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if times <= 64 || times.is_power_of_two() {
+            tracing::info!(took_us = took.as_micros() as u64, times, "stream pager: a block's copy back to the card was slow");
+        }
+    }
     show_block(g, b)
 }
 
@@ -1181,7 +1194,13 @@ pub fn covers(va: usize) -> bool {
 /// Both ranges are mapped, readable and writable respectively, and do not overlap.
 unsafe fn copy_fenced(from: usize, to: usize, len: usize) {
     // SAFETY: the caller's.
-    unsafe { std::ptr::copy_nonoverlapping(from as *const u8, to as *mut u8, len) };
+    unsafe {
+        if LINE_COPIES.on() {
+            pengvin_vk::um::arena::stream(from as *const u8, to as *mut u8, len);
+        } else {
+            std::ptr::copy_nonoverlapping(from as *const u8, to as *mut u8, len);
+        }
+    }
     // SAFETY: a store fence has no precondition (x86_64 always has SSE).
     unsafe { std::arch::x86_64::_mm_sfence() };
 }

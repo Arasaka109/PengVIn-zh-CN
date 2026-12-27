@@ -178,6 +178,13 @@ impl Snapshot {
         self.loaded.iter().flat_map(|loaded| loaded.resolved.entries()).any(|entry| entry.key == key && entry.source == own)
     }
 
+    /// The keys that pick the driver, where the open profile can leave it to PengVIn again: a name in `driver.env`
+    /// that it inherits can't be taken out of it.
+    pub fn driver_picks(&self) -> Option<Vec<String>> {
+        let picks = self.loaded.as_ref().ok()?.resolved.settings.driver.picks();
+        (!picks.is_empty() && picks.iter().all(|key| key == "driver.vulkan" || self.sets(key))).then_some(picks)
+    }
+
     pub fn reset(&self, group: &str) -> Vec<String> {
         let own = self.own();
         self.loaded
@@ -692,10 +699,11 @@ pub fn checks(snapshot: &Snapshot) -> Vec<CheckItem> {
         }
     };
     let settings = &loaded.resolved.settings;
+    let unpick = if snapshot.driver_picks().is_some() { CheckAction::AutomaticDriver } else { CheckAction::None };
     let problems: &[Failure] = loaded.plan.as_ref().err().map_or(&[], Vec::as_slice);
     let mut checks: Vec<CheckItem> = problems.iter().map(|problem| {
         if matches!(problem, Failure::Driver(_)) && let Some(version) = loaded.driver.outdated(settings) {
-            let mut item = check(settings::title("driver.vulkan"), en("NVIDIA {version} is too old. Install 615 or newer.").to_owned(), Mark::Problem, CheckAction::None);
+            let mut item = check(settings::title("driver.vulkan"), en("NVIDIA {version} is too old. Install 615 or newer.").to_owned(), Mark::Problem, unpick);
             item.detail_value = s(version);
             return item;
         }
@@ -851,9 +859,19 @@ pub fn checks(snapshot: &Snapshot) -> Vec<CheckItem> {
     if !problems.iter().any(|problem| matches!(problem, Failure::Driver(_)))
         && !loaded.plan.iter().flatten().any(|note| matches!(note, Note::Graphics(Step::Mesa, _)))
     {
-        let (driver, mark) = driver(loaded.driver.family);
-        let action = if loaded.preview_driver() { CheckAction::NvidiaDriver } else { CheckAction::None };
-        checks.push(check(settings::title("driver.vulkan"), driver.to_owned(), mark, action));
+        let picks = settings.driver.picks();
+        checks.push(match picks.first().filter(|_| loaded.preview == Some(Stage::Picked)) {
+            Some(key) => {
+                let mut item = check(settings::title("driver.vulkan"), en("{setting} keeps you on NVIDIA’s own driver.").to_owned(), Mark::Note, unpick);
+                item.detail_value = s(key);
+                item
+            }
+            None => {
+                let (driver, mark) = driver(loaded.driver.family);
+                let action = if loaded.preview_driver() { CheckAction::NvidiaDriver } else { CheckAction::None };
+                check(settings::title("driver.vulkan"), driver.to_owned(), mark, action)
+            }
+        });
     }
     checks.extend(loaded.bus.as_ref().map(card));
     checks
