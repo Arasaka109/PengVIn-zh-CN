@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Once, OnceLock};
 use pengvin_linux::mem::{Access, far};
 use pengvin_probe::{Mutex, MutexGuard};
@@ -3348,12 +3348,29 @@ pub(crate) fn tight() -> bool {
 
 static KEPT_FROM_CARD: [AtomicU64; PAGES / 64] = [const { AtomicU64::new(0) }; PAGES / 64];
 static KEEPS_FROM_CARD: AtomicBool = AtomicBool::new(false);
+/// How far the card's address of a kept chunk is past the CPU's address of the same bytes (wrapping).
+static KEPT_TWIN_SHIFT: AtomicUsize = AtomicUsize::new(0);
 
-pub fn keep_from_card(at: usize, len: usize, kept: bool) {
+/// Marks `[at, at + len)`, the card's address of a streamed chunk, as kept in the CPU's memory alone, at `cpu`.
+pub fn keep_from_card(at: usize, len: usize, kept: bool, cpu: usize) {
+    if kept {
+        KEPT_TWIN_SHIFT.store(at.wrapping_sub(cpu), Ordering::Relaxed);
+    }
     mark(&KEPT_FROM_CARD, at, len, kept);
     if kept {
-        KEEPS_FROM_CARD.store(true, Ordering::Relaxed);
+        KEEPS_FROM_CARD.store(true, Ordering::Release);
     }
+}
+
+/// Where the CPU holds `[at, at + len)` when every page of it is a streamed chunk kept from the card, which the card
+/// cannot read at `at` (#647's plain-RAM chunks on cards with a small GTT).
+pub fn kept_from_card_source(at: u64, len: u64) -> Option<u64> {
+    if !KEEPS_FROM_CARD.load(Ordering::Acquire) || at == 0 || pages(at as usize, len.max(1) as usize).is_empty()
+        || !all_marked(&KEPT_FROM_CARD, at as usize, len as usize)
+    {
+        return None;
+    }
+    Some((at as usize).wrapping_sub(KEPT_TWIN_SHIFT.load(Ordering::Relaxed)) as u64)
 }
 
 #[inline]

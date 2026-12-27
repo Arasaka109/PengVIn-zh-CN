@@ -1052,7 +1052,8 @@ impl GpuWriteGuard {
 
 /// Title memory asked for without GPU access is left out of the card's page table (`cpu_only`), and committed title
 /// memory no store backs has no page on the card, yet the title makes textures in both (the phone's photos, the HUD's
-/// tint ramps): the CPU copies such a source into a buffer the card reads.
+/// tint ramps): the CPU copies such a source into a buffer the card reads. So with a streamed chunk the stream pager
+/// keeps in plain RAM out of a small GTT: the card's view of it is empty, and `src_va` is the CPU's address of it.
 fn source_from_cpu(
     ctx: &'static crate::vk::VkContext,
     src_va: u64,
@@ -4156,15 +4157,17 @@ fn record_retile_job(
     let copy_source = if job.gpu_write.is_some() || src_va == 0 {
         None
     } else if crate::um::cpu_only_holds(src_va as usize, source_len as usize) {
-        Some("asked for without GPU access")
+        Some((src_va, "asked for without GPU access"))
     } else if cpu_alone(src_va, source_len) {
-        Some("committed with no store behind it")
+        Some((src_va, "committed with no store behind it"))
+    } else if let Some(cpu_va) = crate::um::kept_from_card_source(src_va, source_len) {
+        Some((cpu_va, "a streamed chunk kept in the CPU's memory alone"))
     } else {
         None
     };
     let mut copied = None;
-    if let Some(what) = copy_source {
-        let Some(copy) = source_from_cpu(ctx, src_va, source_len, what) else {
+    if let Some((from, what)) = copy_source {
+        let Some(copy) = source_from_cpu(ctx, from, source_len, what) else {
             requeue_runs(job.id, &job.image, &job.runs);
             return;
         };
