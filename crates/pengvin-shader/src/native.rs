@@ -218,6 +218,119 @@ impl NativeProgram {
     pub fn patched_code(&self) -> Vec<u8> {
         self.patched().into_owned()
     }
+
+    /// Re-patch a container pixel shader's export sites with the `SPI_SHADER_COL_FORMAT` slot
+    /// (`1..=9`) chosen for each render target (`0..8`), leaving slot `0` at `32_ABGR` (`9`).
+    /// Returns the resulting `(SPI_SHADER_COL_FORMAT, CB_SHADER_MASK)` when at least one site
+    /// picked a target-matched slot.
+    pub fn apply_export_patches(
+        &self,
+        code: &mut [u8],
+        target_formats: &[u32; 8],
+        dual_source: bool,
+    ) -> Option<(u32, u32)> {
+        let StageIo::Ps { cb_shader_mask, patches, formats, .. } = &self.io else {
+            return None;
+        };
+        if patches.is_empty() {
+            return None;
+        }
+        let mut chosen = [0usize; MRTS];
+        let mut any = false;
+        for patch in patches {
+            let mrt = usize::from(patch.mrt);
+            if mrt >= MRTS {
+                continue;
+            }
+            let rt = if dual_source && patch.mrt < 2 {
+                0
+            } else if let Some(f) = formats {
+                f.slots[mrt].unwrap_or(patch.mrt)
+            } else {
+                patch.mrt
+            };
+            let wanted = target_formats.get(usize::from(rt)).copied().unwrap_or(0) as usize;
+            let slot = if wanted > 0 && wanted < 10 && patch.variants[wanted].iter().any(|&w| w != 0) {
+                any = true;
+                wanted
+            } else {
+                PATCH_FULL
+            };
+            let end = (patch.offset as usize).saturating_add(patch.variants[slot].len()).saturating_mul(4);
+            if end > code.len() {
+                return None;
+            }
+            chosen[mrt] = slot;
+        }
+        if !any {
+            return None;
+        }
+        let unpatched = if formats.is_none() {
+            let insts = crate::gfx10::decode(code).ok()?;
+            let mut extra = [(false, false); MRTS];
+            for i in &insts {
+                if i.encoding == crate::gfx10::Encoding::Exp
+                    && let crate::gfx10::Fields::Exp { target: t @ 0..=7, src, compr, .. } = i.fields(self.wave64)
+                    && src.iter().any(Option::is_some)
+                    && chosen[usize::from(t)] == 0
+                {
+                    extra[usize::from(t)] = (true, compr);
+                }
+            }
+            Some(extra)
+        } else {
+            None
+        };
+        let mut col = formats.map_or(0, |f| f.col);
+        let mut mask = if !dual_source && formats.is_some() { *cb_shader_mask } else { 0 };
+        for patch in patches {
+            let mrt = usize::from(patch.mrt);
+            if mrt >= MRTS {
+                continue;
+            }
+            let slot = chosen[mrt];
+            let start = patch.offset as usize * 4;
+            for (i, word) in patch.variants[slot].iter().enumerate() {
+                let at = start + 4 * i;
+                code[at..at + 4].copy_from_slice(&word.to_le_bytes());
+            }
+            let shift = 4 * u32::from(patch.mrt);
+            col = (col & !(0xf << shift)) | ((slot as u32) << shift);
+            if !dual_source && formats.is_none() {
+                let m = (*cb_shader_mask >> shift) & 0xf;
+                mask |= (if m != 0 { m } else { 0xf }) << shift;
+            }
+        }
+        if let Some(extra) = unpatched {
+            for (t, (present, compr)) in extra.into_iter().enumerate() {
+                if !present {
+                    continue;
+                }
+                let shift = 4 * t as u32;
+                let rt = if dual_source && t < 2 { 0 } else { t };
+                let wanted = target_formats.get(rt).copied().unwrap_or(0);
+                let format = if compr {
+                    if (4..=8).contains(&wanted) { wanted } else { 4 }
+                } else {
+                    COL_32_ABGR
+                };
+                col |= format << shift;
+                if !dual_source {
+                    let m = (*cb_shader_mask >> shift) & 0xf;
+                    mask |= (if m != 0 { m } else { 0xf }) << shift;
+                }
+            }
+        }
+        if dual_source {
+            for k in 0..MRTS {
+                let shift = 4 * k as u32;
+                if (col >> shift) & 0xf != 0 {
+                    mask |= 0xf << shift;
+                }
+            }
+        }
+        Some((col, mask))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -277,6 +390,7 @@ pub struct ExportPatch {
     pub mrt: u8,
     pub offset: u32,
     pub code: Vec<u32>,
+    pub variants: [Vec<u32>; 10],
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -2078,14 +2192,19 @@ fn ps_io(data: &[u8], code_len: usize) -> Result<StageIo, ShaderError> {
         if (offset as usize + size) * 4 > code_len {
             return Err(Malformed("export patch outside the code"));
         }
-        let full = at + 4 + PATCH_FULL * PATCH_SLOT_DWORDS * 4;
-        let code = (0..size)
-            .map(|i| u32_at(data, full + 4 * i))
-            .collect::<Result<_, _>>()?;
+        let mut variants: [Vec<u32>; 10] = std::array::from_fn(|_| Vec::new());
+        for (slot, dst) in variants.iter_mut().enumerate() {
+            let base = at + 4 + slot * PATCH_SLOT_DWORDS * 4;
+            *dst = (0..size)
+                .map(|i| u32_at(data, base + 4 * i))
+                .collect::<Result<_, _>>()?;
+        }
+        let code = variants[PATCH_FULL].clone();
         patches.push(ExportPatch {
             mrt: mrt as u8,
             offset,
             code,
+            variants,
         });
     }
     Ok(StageIo::Ps {

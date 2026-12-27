@@ -178,7 +178,7 @@ pub(crate) fn shareable(settings: &BTreeMap<String, String>) -> BTreeMap<String,
 }
 
 pub(crate) fn clean(text: &str) -> String {
-    let secrets = crate::benchmark::provenance::identity_secrets();
+    let secrets = crate::identity::identity_secrets();
     let text = HIDDEN.get().into_iter().flatten().fold(text.to_owned(), |text, folder| text.replace(folder.as_str(), "/"));
     let mut out = String::new();
     for word in text.split_whitespace() {

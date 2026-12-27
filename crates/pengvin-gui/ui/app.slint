@@ -417,8 +417,13 @@ export global App {
     in property <int> monitor;
     in property <int> console-mode: 1;
     in property <string> console-suggestion;
+    // The graphics preset Play uses (0 = Series S, 1 = Series X, 2 = PS5, 3 = PS5 Pro, -1 = another, such as
+    // Handheld), and a note under it, such as that the profile's graphics settings are custom.
+    in property <int> graphics-preset: 1;
+    in property <string> graphics-preset-note;
     callback select-monitor(int);
     callback select-console(int);
+    callback select-graphics-preset(int);
     callback create-profile(string);
     callback delete-profile(string);
     callback play();
@@ -446,6 +451,7 @@ export global App {
     in property <bool> priority-asking;
     in property <bool> priority-invite;
     in property <string> priority-other;
+    in property <bool> priority-pauses;
     callback change-priority(bool);
     callback dismiss-priority();
     callback restart();
@@ -473,9 +479,7 @@ export global App {
     in property <bool> group-reset;
     callback reset-group();
     callback unpick-driver();
-    // The open profile's settings to a file, or a file's into the open profile: each opens the picker.
-    callback export-settings();
-    callback import-settings();
+    // The open profile's settings as text or a file, or either into a profile.
     callback export-share();
     callback import-share();
     callback import-saves();
@@ -508,8 +512,9 @@ export global App {
     callback share-export-toggle-hardware(bool);
     callback share-export-set-hardware(string);
     callback share-export-edit-settings();
+    callback share-export-file();
     callback share-export-close();
-    // Paste a shared chat message or PV1:... code to import into the current or a new profile.
+    // A shared chat message, PV1:... code or settings file to import into the current or a new profile.
     in property <bool> share-import-open;
     changed share-import-open => { GraphicsHelp.dismiss(); }
     in-out property <string> share-import-text;
@@ -517,6 +522,7 @@ export global App {
     in-out property <string> share-import-profile-name;
     in-out property <bool> share-import-separate-saves;
     in-out property <string> share-import-error;
+    callback share-import-file();
     callback share-import-review(string, bool, string, bool);
     callback share-import-close();
     callback choose-path(string);
@@ -615,7 +621,15 @@ component ImpactCard inherits Rectangle {
     }
 }
 
-// Quick pre-launch overrides: output display, GPU, and console mode (Series S / Series X).
+// A Quick settings heading's way to the Settings page that holds the setting, at the heading's right end.
+component QuickSettingsLink inherits Action {
+    kind: ActionKind.quiet;
+    icon: "chevron-right"; icon-after: true; icon-size: 14px; icon-gap: 2px;
+    target-height: 24px; horizontal-padding: Ink.space-2; font-size: Ink.caption-size;
+    enabled: App.free;
+}
+
+// Quick pre-launch overrides: output display, GPU, console hardware (Series S / Series X) and graphics preset.
 component QuickSettingsPicker inherits Pressable {
     min-width: 184px;
     horizontal-stretch: 1;
@@ -675,6 +689,8 @@ component QuickSettingsPicker inherits Pressable {
                     spacing: Ink.space-1;
                     HorizontalLayout { padding-left: Ink.space-2; padding-top: Ink.space-1;
                         ImpactLabel { title: Locale.t("Output display"); key: "display.monitor"; colour: Ink.muted; text-size: Ink.caption-size; weight: Ink.medium; }
+                        Rectangle { horizontal-stretch: 1; }
+                        QuickSettingsLink { label: Locale.t("Display"); activate => { root.leave(); App.edit-setting("display.monitor"); } }
                     }
                     if App.monitors.length > 0: ChoiceList { model: App.monitors; current: App.monitor; icon: "monitor"; enabled: App.free; picked(i) => { App.select-monitor(i); } }
                 }
@@ -692,14 +708,16 @@ component QuickSettingsPicker inherits Pressable {
                     if App.gpus.length > 0: ChoiceList { model: App.gpus; current: App.gpu; icon: "cpu"; enabled: App.free; picked(i) => { App.select-gpu(i); } }
                 }
                 Rectangle { height: 1px; background: Ink.line-soft; }
-                // 3. Console mode (Series S or Series X)
+                // 3. Console hardware (Series S or Series X)
                 VerticalLayout {
                     spacing: Ink.space-2; padding-bottom: 2px;
                     HorizontalLayout { padding-left: Ink.space-2; padding-top: 2px;
-                        ImpactLabel { title: Locale.t("Console Mode"); key: "title.console"; colour: Ink.muted; text-size: Ink.caption-size; weight: Ink.medium; }
+                        ImpactLabel { title: Locale.t("Console Hardware"); key: "title.console"; colour: Ink.muted; text-size: Ink.caption-size; weight: Ink.medium; }
+                        Rectangle { horizontal-stretch: 1; }
+                        QuickSettingsLink { label: Locale.t("System"); activate => { root.leave(); App.edit-setting("title.console"); } }
                     }
                     Segmented {
-                        label: Locale.t("Console Mode");
+                        label: Locale.t("Console Hardware");
                         model: ["Series S", "Series X"];
                         current: App.console-mode;
                         enabled: App.free;
@@ -707,6 +725,27 @@ component QuickSettingsPicker inherits Pressable {
                     }
                     if App.console-suggestion != "": HorizontalLayout { padding-left: Ink.space-2; padding-right: Ink.space-2;
                         Caption { text: App.console-suggestion; horizontal-stretch: 1; }
+                    }
+                }
+                Rectangle { height: 1px; background: Ink.line-soft; }
+                // 4. Graphics preset, the Graphics page's Preset
+                VerticalLayout {
+                    spacing: Ink.space-2; padding-bottom: 2px;
+                    HorizontalLayout { padding-left: Ink.space-2; padding-top: 2px;
+                        ImpactLabel { title: Locale.t("Graphics Preset"); key: "graphics.preset"; colour: Ink.muted; text-size: Ink.caption-size; weight: Ink.medium; }
+                        Rectangle { horizontal-stretch: 1; }
+                        QuickSettingsLink { label: Locale.t("Graphics"); activate => { root.leave(); App.edit-setting("graphics.preset"); } }
+                    }
+                    Segmented {
+                        label: Locale.t("Graphics Preset");
+                        model: ["Series S", "Series X", "PS5", "PS5 Pro"];
+                        current: App.graphics-preset;
+                        enabled: App.free;
+                        // A pick over custom graphics settings asks first, in a banner on the page under this card.
+                        picked(index) => { App.select-graphics-preset(index); if App.confirm != "" { root.leave(); } }
+                    }
+                    if App.graphics-preset-note != "": HorizontalLayout { padding-left: Ink.space-2; padding-right: Ink.space-2;
+                        Caption { text: App.graphics-preset-note; horizontal-stretch: 1; }
                     }
                 }
             }
@@ -1198,12 +1237,13 @@ component TableRow inherits Rectangle {
     Rectangle { y: parent.height - 1px; height: 1px; background: Ink.line-soft; }
     HorizontalLayout {
         spacing: Ink.space-4;
-        if root.key-style: MonoText { text: root.label; color: Ink.link; width: 34%; vertical-alignment: center; overflow: elide; }
+        // One width for every label, so the values line up: they are short (Off, 75%) apart from paths.
+        if root.key-style: MonoText { text: root.label; color: Ink.link; width: 200px; vertical-alignment: center; overflow: elide; }
         if !root.key-style: ImpactLabel {
-            title: root.label; key: root.impact-key; colour: Ink.muted; width: 34%;
+            title: root.label; key: root.impact-key; colour: Ink.muted; width: 200px;
             max-lines: root.impact-key == "" ? 1 : 2;
         }
-        MonoText { text: root.value; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
+        MonoText { text: root.value; vertical-alignment: center; overflow: elide; preferred-width: 0px; min-width: 0px; horizontal-stretch: 1; }
         if root.action-icon != "": VerticalLayout { alignment: center;
             IconButton { icon: root.action-icon; quiet: true; size: 36px; colour: Ink.muted; accessible-label: root.action-label; activate => { root.action(); } } }
         if root.action-icon == "" && root.hint != "": Text { text: root.hint; color: Ink.disabled; font-size: Ink.caption-size; vertical-alignment: center; }
@@ -2089,6 +2129,7 @@ component SettingRow inherits Rectangle {
                 IconButton { icon: "folder"; enabled: App.free; accessible-label: Locale.t("Import key bindings"); activate => { App.choose-path(root.item.key); } }
             }
             if root.item.kind == SettingKind.choice: Select {
+                accessible-label: Locale.t(root.item.title); 
                 model: root.item.choices;
                 current-index: root.pick >= 0 ? root.pick : root.item.chosen;
                 display-value: root.pick >= 0 ? root.item.choices[root.pick] : root.item.shown;
@@ -2139,7 +2180,7 @@ component BindingsPage inherits Rectangle {
                             BodyText { text: row.action; }
                             if row.context != "": Caption { text: row.context; overflow: elide; wrap: no-wrap; }
                         }
-                        VerticalLayout { alignment: center; Select { width: 172px; model: App.keys; current-index: row.choice; display-value: row.key;
+                        VerticalLayout { alignment: center; Select { width: 172px; accessible-label: row.action; model: App.keys; current-index: row.choice; display-value: row.key;
                             picked(index) => { App.rebind(row.index, index); }
                         } }
                         VerticalLayout { alignment: center;
@@ -2160,15 +2201,6 @@ component BindingsPage inherits Rectangle {
                 }
             }
         }
-    }
-}
-
-// The Import and export section's one row.
-component TransferRow inherits Row {
-    HorizontalLayout {
-        alignment: end; spacing: Ink.space-2;
-        Action { label: Locale.t("Import"); accessible-label: Locale.t("Import settings"); enabled: App.free && App.config-error == ""; activate => { App.import-settings(); } }
-        Action { label: Locale.t("Export"); accessible-label: Locale.t("Export settings"); enabled: App.config-error == ""; activate => { App.export-settings(); } }
     }
 }
 
@@ -2244,10 +2276,10 @@ component ControlsDrawing inherits Rectangle {
         VerticalLayout {
             padding: Ink.space-4; spacing: Ink.space-3;
             Text { text: card.k.name; color: Ink.text; font-size: Ink.label-size; font-weight: Ink.semibold; }
-            Select { model: App.key-actions; current-index: root.s0; picked(at) => { root.s0 = at; } }
-            Select { model: App.key-actions; current-index: root.s1; picked(at) => { root.s1 = at; } }
-            Select { model: App.key-actions; current-index: root.s2; picked(at) => { root.s2 = at; } }
-            Select { model: App.key-actions; current-index: root.s3; picked(at) => { root.s3 = at; } }
+            Select { accessible-label: card.k.name; model: App.key-actions; current-index: root.s0; picked(at) => { root.s0 = at; } }
+            Select { accessible-label: card.k.name; model: App.key-actions; current-index: root.s1; picked(at) => { root.s1 = at; } }
+            Select { accessible-label: card.k.name; model: App.key-actions; current-index: root.s2; picked(at) => { root.s2 = at; } }
+            Select { accessible-label: card.k.name; model: App.key-actions; current-index: root.s3; picked(at) => { root.s3 = at; } }
             if card.k.more > 0: Caption { text: card.k.more == 1 ? Locale.t("1 more action stays on this key.") : Locale.fill(Locale.t("{count} more actions stay on this key."), "count", card.k.more); }
             HorizontalLayout { alignment: end; spacing: Ink.space-2;
                 Action { label: Locale.t("Cancel"); kind: ActionKind.quiet; activate => { root.editing = -1; } }
@@ -2307,7 +2339,7 @@ component SettingsPage inherits Rectangle {
         if App.settings-section == 1: VerticalLayout { alignment: start; padding-right: root.spare / 2;
             SettingsCard {
                 Row { title: Locale.t("Language"); control-width: 360px;
-                    Select { model: App.languages; current-index: App.language-index; max-rows: 5; picked(index) => { App.set-language(index); } }
+                    Select { accessible-label: Locale.t("Language"); model: App.languages; current-index: App.language-index; max-rows: 5; picked(index) => { App.set-language(index); } }
                 }
                 Row { title: Locale.t("Theme"); control-width: 360px; divider: App.has-install || Ink.theme == Theme.christmas;
                     Segmented {
@@ -2349,12 +2381,11 @@ component SettingsPage inherits Rectangle {
         }
         if App.settings-section == 2: VerticalLayout { alignment: start; padding-right: root.spare / 2;
             SettingsCard {
-                TransferRow { title: Locale.t("Settings file"); help: Locale.t("Pick whole pages or single settings. Folders, drivers and the chosen monitor stay on this PC."); }
-                Row { title: Locale.t("Share as text"); help: Locale.t("Copy a short code for chat, or paste one to import.");
+                Row { title: Locale.t("Share settings"); help: Locale.t("As text or a file.");
                     HorizontalLayout {
                         alignment: end; spacing: Ink.space-2;
-                        Action { label: Locale.t("Import"); accessible-label: Locale.t("Import config text"); enabled: App.free && App.config-error == ""; activate => { App.import-share(); } }
-                        Action { label: Locale.t("Export"); accessible-label: Locale.t("Export config text"); enabled: App.config-error == ""; activate => { App.export-share(); } }
+                        Action { label: Locale.t("Import"); accessible-label: Locale.t("Import settings"); enabled: App.free && App.config-error == ""; activate => { App.import-share(); } }
+                        Action { label: Locale.t("Export"); accessible-label: Locale.t("Export settings"); enabled: App.config-error == ""; activate => { App.export-share(); } }
                     }
                 }
                 Row { title: Locale.t("Saves"); help: Locale.t("Continue your progress from another build."); divider: false;
@@ -2387,6 +2418,9 @@ component SettingsPage inherits Rectangle {
         scroll := ScrollView {
             x: 0px; y: 0px; width: parent.width + Ink.page-padding; height: parent.height;
             content-width: self.visible-width;
+            // Another section opens at its top, not at the last one's scroll position.
+            property <string> group: App.group;
+            changed group => { self.viewport-y = 0; }
             contents := VerticalLayout {
                 padding-bottom: Ink.page-padding; padding-right: max(Ink.page-padding, scroll.visible-width - root.widest);
                 spacing: 0px; alignment: start;
@@ -2428,7 +2462,9 @@ component SettingsPage inherits Rectangle {
                         HorizontalLayout { padding-left: Ink.space-5; padding-right: Ink.space-5;
                             Row {
                                 title: Locale.t("CPU priority"); divider: !entry.last;
-                                help: App.priority-other != "" ? Locale.fill(Locale.t("Stays off while {program} runs."), "program", App.priority-other)
+                                help: App.priority-other != "" ? (App.priority-pauses
+                                        ? Locale.fill(Locale.t("Pauses {program} while you play."), "program", App.priority-other)
+                                        : Locale.fill(Locale.t("Stays off while {program} runs."), "program", App.priority-other))
                                     : App.priority-old ? Locale.t("This version of PengVIn has a newer one.")
                                     : Locale.t("Keeps the title smooth while shaders build or other programs run.");
                                 HorizontalLayout { alignment: end; spacing: Ink.space-2;
@@ -2582,7 +2618,7 @@ component SettingsNav inherits Rectangle {
     for g[i] in App.config-error == "" ? App.groups : []: NavItem {
         x: 0px; y: root.label + i * root.pitch; width: parent.width; visible: i < root.games;
         title: Locale.t(g); selected: i == root.game;
-        icon: g == "General" ? "sliders" : g == "Paths" ? "folder" : g == "Graphics" ? "layers" : g == "Display" ? "monitor"
+        icon: g == "General" ? "sliders" : g == "Paths" ? "folder" : g == "Graphics" ? "layers" : g == "Quality of Life" ? "star" : g == "Display" ? "monitor"
             : g == "Input" ? "keyboard" : g == "Overlays" ? "gauge" : g == "System" ? "cpu" : g == "Discord" ? "discord"
             : g == "Profiling" ? "activity" : g == "Dev" ? "terminal" : "box";
         activate => { App.select-group(g); root.go(0); }
@@ -3290,7 +3326,7 @@ component WelcomeComponent inherits Rectangle {
         : root.item.component == Component.dlss ? Locale.t("NVIDIA's upscaler, for GeForce RTX cards.")
         : root.item.component == Component.dlssg ? Locale.t("NVIDIA's frame generation, for GeForce RTX 30 cards and newer.")
         : root.item.component == Component.xess ? Locale.t("Intel's upscaler, for most recent cards.")
-        : root.item.component == Component.dlssnr ? Locale.t("Refines detail on Radeon RX 9000 cards.")
+        : root.item.component == Component.dlssnr ? Locale.t("Refines detail on Radeon RX 7000 and RX 9000 cards.")
         : root.item.component == Component.xefg ? Locale.t("Intel's frame generation.")
         : Locale.t("Frame generation for any card, in beta.");
     property <bool> running: root.item.state == StepState.running;
@@ -3752,6 +3788,7 @@ component UpdatesPage inherits ScrollView {
                 Row { title: Locale.t("Update source"); control-width: 200px;
                     help: App.update-host == 0 ? Locale.t("Only change this if you know what you’re doing.") : Locale.t("Updates from here aren’t signed. Only use this if you know what you’re doing.");
                     Select {
+                        accessible-label: Locale.t("Update source"); 
                         model: ["Radicle", "GitHub", "GitLab", Locale.t("Custom")]; current-index: App.update-host; enabled: App.free;
                         picked(index) => { App.set-update-source(index, App.update-address, App.update-fetch, App.update-command); }
                     }
@@ -3765,6 +3802,7 @@ component UpdatesPage inherits ScrollView {
                 }
                 if App.update-host > 0: Row { title: Locale.t("Fetch with"); control-width: 200px;
                     Select {
+                        accessible-label: Locale.t("Fetch with"); 
                         model: ["git", "gh", Locale.t("Custom command")]; current-index: App.update-fetch; enabled: App.free;
                         picked(index) => { App.set-update-source(App.update-host, App.update-address, index, App.update-command); }
                     }
@@ -3846,8 +3884,10 @@ component CapturesPage inherits Rectangle {
                     }
                 }
             }
-            ScrollView { horizontal-stretch: 1; content-width: self.visible-width;
+            details := ScrollView { horizontal-stretch: 1; content-width: self.visible-width;
                 content-height: max(contents.preferred-height, self.visible-height);
+                // Too narrow for four tiles or two cards abreast, as beside the settings list at the default size.
+                property <bool> narrow: self.visible-width < 600px;
                 contents := VerticalLayout { width: parent.width; spacing: Ink.space-4; alignment: start;
                     Card { VerticalLayout { padding: Ink.space-5; spacing: Ink.space-2;
                         HorizontalLayout { spacing: Ink.space-2;
@@ -3856,17 +3896,31 @@ component CapturesPage inherits Rectangle {
                         }
                         if App.capture-evidence != "": Caption { text: Locale.t(App.capture-evidence); }
                     } }
-                    if App.capture-stats.length > 0: HorizontalLayout { spacing: Ink.space-3;
+                    if App.capture-stats.length > 0 && !details.narrow: HorizontalLayout { spacing: Ink.space-3;
                         for stat in App.capture-stats: StatTile { stat: stat; horizontal-stretch: 1; }
+                    }
+                    if App.capture-stats.length == 4 && details.narrow: VerticalLayout { spacing: Ink.space-3;
+                        HorizontalLayout { spacing: Ink.space-3;
+                            StatTile { stat: App.capture-stats[0]; horizontal-stretch: 1; }
+                            StatTile { stat: App.capture-stats[1]; horizontal-stretch: 1; }
+                        }
+                        HorizontalLayout { spacing: Ink.space-3;
+                            StatTile { stat: App.capture-stats[2]; horizontal-stretch: 1; }
+                            StatTile { stat: App.capture-stats[3]; horizontal-stretch: 1; }
+                        }
                     }
                     if App.capture-bands.length > 0: FrametimeGraph {
                         bands: App.capture-bands; trigger: App.capture-trigger; note: App.capture-duration; max-label: App.capture-max; peak-label: App.capture-peak;
                     }
-                    if App.capture-facts.length > 0: HorizontalLayout { spacing: Ink.space-4;
+                    if App.capture-facts.length > 0 && !details.narrow: HorizontalLayout { spacing: Ink.space-4;
                         FactsCard { title: Locale.t("Performance"); facts: App.capture-facts; horizontal-stretch: 1; }
                         VerticalLayout { horizontal-stretch: 1; alignment: start;
                             FactsCard { title: Locale.t("System and display"); facts: App.capture-settings; }
                         }
+                    }
+                    if App.capture-facts.length > 0 && details.narrow: VerticalLayout { spacing: Ink.space-4;
+                        FactsCard { title: Locale.t("Performance"); facts: App.capture-facts; }
+                        FactsCard { title: Locale.t("System and display"); facts: App.capture-settings; }
                     }
                 }
             }
@@ -4023,7 +4077,7 @@ component LogsPage inherits Rectangle {
         VerticalLayout { horizontal-stretch: 1; spacing: Ink.space-3;
             HorizontalLayout { spacing: Ink.space-3;
                 TextField { text <=> App.log-query; placeholder: Locale.t("Search log"); horizontal-stretch: 1; edited(text) => { App.search-log(text); } }
-                Select { width: 160px; model: App.log-levels; current-index: App.log-level; picked(index) => { App.filter-log(index); } }
+                Select { width: 160px; accessible-label: Locale.t("Log level"); model: App.log-levels; current-index: App.log-level; picked(index) => { App.filter-log(index); } }
             }
             if App.log-status != "": Caption { text: Locale.t(App.log-status); }
             LogPane { vertical-stretch: 1; name: App.log.live ? Locale.t(App.log.name) : App.log.path; text: App.log-text; source: App.log-source;
@@ -4078,21 +4132,23 @@ component HistoryCells inherits Rectangle {
     property <length> size: root.heading ? Ink.caption-size : Ink.label-size;
     // A named run leads with its name and keeps its time underneath.
     property <bool> named: !root.heading && root.item.name != "";
+    // The text columns share the room left by the numbers, so a wide window widens them all and the values stay
+    // under their headings. A run that stopped early says so under its name, not among the settings.
+    out property <length> run-width: run.width;
     HorizontalLayout {
         padding-left: Ink.space-5; padding-right: Ink.space-5; spacing: Ink.space-4;
-        VerticalLayout {
-            width: 240px; alignment: center;
+        run := VerticalLayout {
+            min-width: 160px; preferred-width: 0px; horizontal-stretch: 3; alignment: center; spacing: 2px;
             Text { text: root.heading ? Locale.t("Run") : root.named ? root.item.name : root.item.when; color: root.tone; font-size: root.size; font-weight: root.named ? Ink.semibold : Ink.regular; overflow: elide;
                 if root.named: Tooltip { text: @markdown("\{root.item.name}"); }
             }
-            if root.named: Text { text: root.item.when; color: Ink.muted; font-size: Ink.caption-size; overflow: elide; }
+            if root.named || (!root.heading && root.item.problem != ""): HorizontalLayout { spacing: Ink.space-2; alignment: start;
+                if root.named: Text { text: root.item.when; color: Ink.muted; font-size: Ink.caption-size; vertical-alignment: center; overflow: elide; }
+                if !root.heading && root.item.problem != "": Pill { label: Locale.t(root.item.problem); variant: PillVariant.warn; }
+            }
         }
-        Text { text: root.heading ? Locale.t("Output") : root.item.output; width: 120px; color: root.tone; font-size: root.size; vertical-alignment: center; overflow: elide; }
-        HorizontalLayout {
-            spacing: Ink.space-2; horizontal-stretch: 1;
-            if !root.heading && root.item.problem != "": VerticalLayout { alignment: center; Pill { label: Locale.t(root.item.problem); variant: PillVariant.warn; } }
-            Text { text: root.heading ? Locale.t("Upscaler") : root.item.preset + (root.item.shown != "" ? " (" + root.item.shown + " FPS)" : ""); color: root.tone; font-size: root.size; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
-        }
+        Text { text: root.heading ? Locale.t("Output") : root.item.output; min-width: 90px; preferred-width: 0px; horizontal-stretch: 2; color: root.tone; font-size: root.size; vertical-alignment: center; overflow: elide; }
+        Text { text: root.heading ? Locale.t("Upscaler") : root.item.preset + (root.item.shown != "" ? " (" + root.item.shown + " FPS)" : ""); min-width: 120px; preferred-width: 0px; horizontal-stretch: 3; color: root.tone; font-size: root.size; vertical-alignment: center; overflow: elide; }
         Text { text: root.heading ? Locale.t("Avg FPS") : root.item.fps != "" ? root.item.fps : "—"; width: 80px; color: root.heading || root.item.fps != "" ? root.tone : Ink.disabled; font-size: root.size; font-weight: root.heading ? Ink.medium : Ink.semibold; horizontal-alignment: right; vertical-alignment: center; }
         Text { text: root.heading ? Locale.t("1% low") : root.item.low != "" ? root.item.low : "—"; width: 74px; color: root.heading || root.item.low != "" ? root.tone : Ink.disabled; font-size: root.size; horizontal-alignment: right; vertical-alignment: center; }
         if !root.heading && root.item.instrumented: HorizontalLayout { width: 104px; alignment: end;
@@ -4118,11 +4174,11 @@ component BenchmarkRow inherits Pressable {
     height: Ink.row-height;
     accessible-role: AccessibleRole.list-item; accessible-label: (root.item.name != "" ? root.item.name + " " : "") + root.item.when + " " + Locale.t(root.item.problem) + " " + root.item.fps + " FPS";
     activate => { App.open-benchmark(root.item.id); }
-    HistoryCells { item: root.item; }
+    cells := HistoryCells { item: root.item; }
     // The first cell renames the run in place; the rest of the row still opens it.
     property <bool> editing;
     if !root.editing: TouchArea {
-        x: Ink.space-5; width: 240px; mouse-cursor: text;
+        x: Ink.space-5; width: cells.run-width; mouse-cursor: text;
         clicked => { root.editing = true; }
     }
     // The editor closes when the typing area loses the focus; a typed name is committed before that.
@@ -4786,7 +4842,7 @@ component ShareExportModal inherits Modal {
             padding: Ink.space-5; spacing: Ink.space-4;
             VerticalLayout {
                 spacing: Ink.space-1;
-                Text { text: Locale.t("Share settings as text"); color: Ink.text; font-size: Ink.section-size; font-weight: Ink.semibold; }
+                Text { text: Locale.t("Share settings"); color: Ink.text; font-size: Ink.section-size; font-weight: Ink.semibold; }
                 Caption { text: App.share-export-source; }
             }
             Rectangle {
@@ -4854,10 +4910,11 @@ component ShareExportModal inherits Modal {
                     activate => { App.share-export-edit-settings(); }
                 }
                 Rectangle { horizontal-stretch: 1; }
-                Action { label: Locale.t("Close"); activate => { App.share-export-close(); } }
+                Action { label: Locale.t("Close"); kind: ActionKind.quiet; activate => { App.share-export-close(); } }
+                Action { label: Locale.t("Save file…"); activate => { App.share-export-file(); } }
                 Action {
                     kind: ActionKind.primary;
-                    label: root.copied ? Locale.t("Copied") : Locale.t("Copy");
+                    label: root.copied ? Locale.t("Copied") : Locale.t("Copy for chat");
                     icon: root.copied ? "check" : "copy";
                     enabled: App.share-export-preview != "";
                     activate => { clip.select-all(); clip.copy(); clip.clear-selection(); root.copied = true; }
@@ -4889,18 +4946,22 @@ component ShareImportModal inherits Modal {
                 spacing: Ink.space-3;
                 VerticalLayout {
                     spacing: Ink.space-1; horizontal-stretch: 1;
-                    Text { text: Locale.t("Import settings from text"); color: Ink.text; font-size: Ink.section-size; font-weight: Ink.semibold; }
-                    Caption { text: Locale.t("Paste a chat post or a PV1:... code."); }
+                    Text { text: Locale.t("Import settings"); color: Ink.text; font-size: Ink.section-size; font-weight: Ink.semibold; }
+                    Caption { text: Locale.t("Paste a chat post, code or config text, or open a file."); }
                 }
                 VerticalLayout {
                     alignment: center;
-                    Action { label: Locale.t("Paste"); kind: ActionKind.quiet; target-height: 36px; activate => { input.paste-replace(); } }
+                    HorizontalLayout {
+                        spacing: Ink.space-2;
+                        Action { label: Locale.t("Paste"); target-height: 36px; activate => { input.paste-replace(); } }
+                        Action { label: Locale.t("Open file…"); target-height: 36px; activate => { App.share-import-file(); } }
+                    }
                 }
             }
             input := TextArea {
-                label: Locale.t("Config text");
-                placeholder: Locale.t("Paste a Fluxer config post or PV1:... code");
-                min-height: 128px;
+                label: Locale.t("Settings to import");
+                placeholder: "PV1:...";
+                height: 128px;
                 text <=> App.share-import-text;
                 error: App.share-import-error != "";
                 edited(_) => { App.share-import-error = ""; }

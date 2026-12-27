@@ -112,11 +112,13 @@ component RecordRow inherits Pressable {
         padding-left: Ink.space-3; padding-right: Ink.space-3; spacing: Ink.space-3;
         VerticalLayout {
             alignment: center; spacing: 2px; horizontal-stretch: 1;
-            Text { text: Locale.t(root.item.title); color: Ink.text; font-size: Ink.body-size; font-weight: Ink.medium; overflow: elide; }
-            Text { text: Locale.fill(Locale.t(root.item.when), "", root.item.when-time); color: Ink.muted; font-size: Ink.caption-size; overflow: elide; }
+            HorizontalLayout {
+                spacing: Ink.space-2;
+                Text { text: Locale.t(root.item.title); color: Ink.text; font-size: Ink.body-size; font-weight: Ink.medium; overflow: elide; vertical-alignment: center; horizontal-stretch: 1; }
+                Badge { label: root.item.status; tone: root.item.tone; }
+            }
+            Text { text: Locale.fill(Locale.t(root.item.when), "", root.item.when-time) + " · " + root.item.size; color: Ink.muted; font-size: Ink.caption-size; overflow: elide; }
         }
-        Text { text: root.item.size; color: Ink.muted; font-size: Ink.caption-size; vertical-alignment: center; }
-        VerticalLayout { alignment: center; width: 128px; HorizontalLayout { alignment: end; Badge { label: root.item.status; tone: root.item.tone; } } }
         VerticalLayout { alignment: center; Glyph { name: "chevron-right"; colour: Ink.muted; } }
     }
     Rectangle { x: Ink.space-3; width: parent.width - Ink.space-3 * 2; y: parent.height - 1px; height: 1px; background: Ink.line-soft; }
@@ -258,15 +260,14 @@ export component PrivacyPage inherits Rectangle {
                 horizontal-stretch: 1;
                 if Privacy.open-id == "": VerticalLayout {
                     padding: Ink.space-3; spacing: Ink.space-2;
+                    Segmented {
+                        label: Locale.t("Shown");
+                        model: [Locale.t("Records"), Locale.t("Local files"), Locale.t("Shared data")];
+                        current: Privacy.view;
+                        picked(index) => { Privacy.view = index; }
+                    }
                     HorizontalLayout {
-                        spacing: Ink.space-3; height: Ink.control-height;
-                        Segmented {
-                            width: 348px; label: Locale.t("Shown");
-                            model: [Locale.t("Records"), Locale.t("Local files"), Locale.t("Shared data")];
-                            current: Privacy.view;
-                            picked(index) => { Privacy.view = index; }
-                        }
-                        Rectangle { horizontal-stretch: 1; }
+                        spacing: Ink.space-3; height: Ink.control-height; alignment: end;
                         if Privacy.view < 2 && (Privacy.records.length > 0 || Privacy.files.length > 0): Confirm {
                             link: true; label: Locale.t("Delete everything"); question: Locale.t("Delete all records and files?");
                             confirmed => { Privacy.erase-all(); root.erased(); }

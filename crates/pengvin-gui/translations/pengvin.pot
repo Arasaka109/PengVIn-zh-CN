@@ -62,6 +62,10 @@ msgid "Output display"
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
+msgid "Display"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
 msgid "GPU"
 msgstr ""
 
@@ -70,7 +74,19 @@ msgid "System default"
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "Console Mode"
+msgid "Console Hardware"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "System"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Graphics Preset"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Graphics"
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
@@ -478,22 +494,6 @@ msgid "Change"
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "Import"
-msgstr ""
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Import settings"
-msgstr ""
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Export"
-msgstr ""
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Export settings"
-msgstr ""
-
-#: crates/pengvin-gui/ui/app.slint
 msgid "1 more action stays on this key."
 msgstr ""
 
@@ -602,27 +602,27 @@ msgid "Keyboard"
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "Settings file"
+msgid "Share settings"
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "Pick whole pages or single settings. Folders, drivers and the chosen monitor stay on this PC."
+msgid "As text or a file."
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "Share as text"
+msgid "Import"
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "Copy a short code for chat, or paste one to import."
+msgid "Import settings"
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "Import config text"
+msgid "Export"
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "Export config text"
+msgid "Export settings"
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
@@ -675,6 +675,10 @@ msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "CPU priority"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Pauses {program} while you play."
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
@@ -1010,7 +1014,7 @@ msgid "Intel's upscaler, for most recent cards."
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "Refines detail on Radeon RX 9000 cards."
+msgid "Refines detail on Radeon RX 7000 and RX 9000 cards."
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
@@ -1062,19 +1066,11 @@ msgid "PengVIn finds the title's saves anywhere inside the folders you add, and 
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "Graphics"
-msgstr ""
-
-#: crates/pengvin-gui/ui/app.slint
 msgid "The same choices as Quick settings on the home page."
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Graphics Card"
-msgstr ""
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Display"
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
@@ -1450,6 +1446,10 @@ msgid "Search log"
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
+msgid "Log level"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
 msgid "Search settings"
 msgstr ""
 
@@ -1698,10 +1698,6 @@ msgid "Export {count} settings…"
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "Share settings as text"
-msgstr ""
-
-#: crates/pengvin-gui/ui/app.slint
 msgid "Include summary"
 msgstr ""
 
@@ -1726,15 +1722,15 @@ msgid "Edit settings ({count})"
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "Copy"
+msgid "Save file…"
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "Import settings from text"
+msgid "Copy for chat"
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "Paste a chat post or a PV1:... code."
+msgid "Paste a chat post, code or config text, or open a file."
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
@@ -1742,11 +1738,11 @@ msgid "Paste"
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "Config text"
+msgid "Open file…"
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "Paste a Fluxer config post or PV1:... code"
+msgid "Settings to import"
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
@@ -1779,6 +1775,10 @@ msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Get news, test builds, and help in the PengVIn Fluxer community."
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Copy"
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
@@ -1923,10 +1923,6 @@ msgstr ""
 
 #: crates/pengvin-gui/ui/details.slint
 msgid "Measured work"
-msgstr ""
-
-#: crates/pengvin-gui/ui/details.slint
-msgid "System"
 msgstr ""
 
 #: crates/pengvin-gui/ui/experiment-controls.slint
@@ -2082,7 +2078,15 @@ msgid "View source"
 msgstr ""
 
 #: crates/pengvin-gui/ui/experiments.slint
+msgid "Selected PCs only"
+msgstr ""
+
+#: crates/pengvin-gui/ui/experiments.slint
 msgid "Checking setup…"
+msgstr ""
+
+#: crates/pengvin-gui/ui/experiments.slint
+msgid "Check and run"
 msgstr ""
 
 #: crates/pengvin-gui/ui/experiments.slint
@@ -2286,6 +2290,10 @@ msgid "Search by mod, author or API"
 msgstr ""
 
 #: crates/pengvin-gui/ui/mods.slint
+msgid "Sort order"
+msgstr ""
+
+#: crates/pengvin-gui/ui/mods.slint
 msgid "By name"
 msgstr ""
 
@@ -2442,11 +2450,19 @@ msgid "Search mods, authors or category"
 msgstr ""
 
 #: crates/pengvin-gui/ui/mods.slint
-msgid "Catalog order"
+msgid "Category"
 msgstr ""
 
 #: crates/pengvin-gui/ui/mods.slint
-msgid "Newest first"
+msgid "Recently added"
+msgstr ""
+
+#: crates/pengvin-gui/ui/mods.slint
+msgid "Recently updated"
+msgstr ""
+
+#: crates/pengvin-gui/ui/mods.slint
+msgid "Alphabetical"
 msgstr ""
 
 #: crates/pengvin-gui/ui/mods.slint
@@ -2475,6 +2491,10 @@ msgstr ""
 
 #: crates/pengvin-gui/ui/mods.slint
 msgid "+{count} sources"
+msgstr ""
+
+#: crates/pengvin-gui/ui/mods.slint
+msgid "Added {when}"
 msgstr ""
 
 #: crates/pengvin-gui/ui/mods.slint
@@ -3386,6 +3406,10 @@ msgid "Search machines"
 msgstr ""
 
 #: crates/pengvin-gui/ui/studio.slint
+msgid "Filter"
+msgstr ""
+
+#: crates/pengvin-gui/ui/studio.slint
 msgid "Online"
 msgstr ""
 
@@ -3503,6 +3527,10 @@ msgstr ""
 
 #: crates/pengvin-gui/ui/studio.slint
 msgid "{failed} of {count} runs failed"
+msgstr ""
+
+#: crates/pengvin-gui/ui/studio.slint
+msgid "Metric"
 msgstr ""
 
 #: crates/pengvin-gui/ui/studio.slint
@@ -4474,6 +4502,14 @@ msgid "Traces the sun for every pixel, which takes GPU time in daylight."
 msgstr ""
 
 #: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Places that were hidden a moment ago take light from the ground around them until their own has settled."
+msgstr ""
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Takes about 0.4 ms of GPU time at 4K."
+msgstr ""
+
+#: apps/pengvin/src/graphics_ui/impact.rs
 msgid "Reflections in windows get the waves, haze and smears of real glass."
 msgstr ""
 
@@ -4574,6 +4610,10 @@ msgid "The effect on FPS is very small."
 msgstr ""
 
 #: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Hair looks less dotted in motion, and a little softer."
+msgstr ""
+
+#: apps/pengvin/src/graphics_ui/impact.rs
 msgid "Hides small props earlier, so street clutter may pop in as you approach."
 msgstr ""
 
@@ -4638,7 +4678,7 @@ msgid "Uses no extra GPU time."
 msgstr ""
 
 #: apps/pengvin/src/graphics_ui/impact.rs
-msgid "Filter evens out the blocky pattern in fog and smoke. On AMD cards it also keeps them off the edges of what stands in them, and Full renews them in every frame wherever they change, so moving light breaks up less."
+msgid "Filter evens out the blocky pattern in fog and smoke. On AMD cards, and on RTX 20 to 40 with NVK, it also keeps them off the edges of what stands in them. Full, for AMD cards, also renews them in every frame wherever they change, so moving light breaks up less."
 msgstr ""
 
 #: apps/pengvin/src/graphics_ui/impact.rs
@@ -7486,6 +7526,14 @@ msgid "Integrated graphics"
 msgstr ""
 
 #: apps/pengvin/src/gui/mod.rs
+msgid "Custom {preset}: some graphics settings differ from the preset."
+msgstr ""
+
+#: apps/pengvin/src/gui/mod.rs
+msgid "{preset} preset, from the Graphics page."
+msgstr ""
+
+#: apps/pengvin/src/gui/mod.rs
 msgid "Running build {build}"
 msgstr ""
 
@@ -8191,6 +8239,10 @@ msgstr ""
 
 #: apps/pengvin/src/gui/optimizer/mod.rs
 msgid "Wait for your settings to finish saving."
+msgstr ""
+
+#: apps/pengvin/src/gui/optimizer/mod.rs
+msgid "PengVIn found no graphics card it can use."
 msgstr ""
 
 #: apps/pengvin/src/gui/optimizer/mod.rs
@@ -9090,14 +9142,6 @@ msgid "{on} of {count} settings"
 msgstr ""
 
 #: apps/pengvin/src/gui/transfer.rs
-msgid "1 setting already matches the file."
-msgstr ""
-
-#: apps/pengvin/src/gui/transfer.rs
-msgid "{count} settings already match the file."
-msgstr ""
-
-#: apps/pengvin/src/gui/transfer.rs
 msgid "1 setting already matches this config."
 msgstr ""
 
@@ -9170,23 +9214,15 @@ msgid "Choose settings to share"
 msgstr ""
 
 #: apps/pengvin/src/gui/transfer.rs
-msgid "From {file} into the default profile"
+msgid "Into the default profile"
 msgstr ""
 
 #: apps/pengvin/src/gui/transfer.rs
-msgid "From {file} into profile {name}"
+msgid "Into profile {name}"
 msgstr ""
 
 #: apps/pengvin/src/gui/transfer.rs
-msgid "From pasted config into the default profile"
-msgstr ""
-
-#: apps/pengvin/src/gui/transfer.rs
-msgid "From pasted config into profile {name}"
-msgstr ""
-
-#: apps/pengvin/src/gui/transfer.rs
-msgid "From pasted config into new profile {name}"
+msgid "Into new profile {name}"
 msgstr ""
 
 #: apps/pengvin/src/gui/transfer.rs
@@ -9310,7 +9346,7 @@ msgid "Update failed"
 msgstr ""
 
 #: apps/pengvin/src/gui/view.rs
-msgid "Requires an AMD Radeon RX 9000 card on RADV."
+msgid "Requires an AMD Radeon RX 7000 or RX 9000 card on RADV."
 msgstr ""
 
 #: apps/pengvin/src/gui/view.rs
@@ -9555,6 +9591,10 @@ msgstr ""
 
 #: apps/pengvin/src/gui/view.rs
 msgid "Requires systemd-run."
+msgstr ""
+
+#: apps/pengvin/src/gui/view.rs
+msgid "Refused by systemd, see the log."
 msgstr ""
 
 #: apps/pengvin/src/gui/view.rs
@@ -9846,7 +9886,7 @@ msgid "Logs"
 msgstr ""
 
 #: apps/pengvin/src/gui/view.rs
-msgid "Adjust it in Graphics settings."
+msgid "Adjust it in Quality of Life settings."
 msgstr ""
 
 #: apps/pengvin/src/gui/view.rs
@@ -10446,19 +10486,11 @@ msgid "Picture"
 msgstr ""
 
 #: apps/pengvin/src/settings/layout.rs
-msgid "Camera and HUD"
-msgstr ""
-
-#: apps/pengvin/src/settings/layout.rs
 msgid "HDR"
 msgstr ""
 
 #: apps/pengvin/src/settings/layout.rs
 msgid "Upscaling"
-msgstr ""
-
-#: apps/pengvin/src/settings/layout.rs
-msgid "Neural Rendering"
 msgstr ""
 
 #: apps/pengvin/src/settings/layout.rs
@@ -10475,6 +10507,18 @@ msgstr ""
 
 #: apps/pengvin/src/settings/layout.rs
 msgid "Advanced"
+msgstr ""
+
+#: apps/pengvin/src/settings/layout.rs
+msgid "Quality of Life"
+msgstr ""
+
+#: apps/pengvin/src/settings/layout.rs
+msgid "Camera and HUD"
+msgstr ""
+
+#: apps/pengvin/src/settings/layout.rs
+msgid "Neural Rendering"
 msgstr ""
 
 #: apps/pengvin/src/settings/layout.rs
@@ -11302,6 +11346,14 @@ msgid "Shows fine detail such as single leaves in sun shadows, at a lower frame 
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
+msgid "Cleaner Uncovered Ground"
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
+msgid "Less noise on shaded ground that a car or a person has just moved off."
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
 msgid "Small Objects"
 msgstr ""
 
@@ -11323,6 +11375,14 @@ msgstr ""
 
 #: apps/pengvin/src/settings.rs
 msgid "Shows no dots on buildings and objects while they change detail."
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
+msgid "Smoother Hair"
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
+msgid "Blends the dots in hair with FSR 4."
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
@@ -11415,6 +11475,14 @@ msgstr ""
 
 #: apps/pengvin/src/settings.rs
 msgid "Lower values show more of the map. The default is 5."
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
+msgid "Navigation During Calls"
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
+msgid "Keep the compass and GPS turn directions visible during phone calls."
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
@@ -11939,10 +12007,6 @@ msgstr ""
 
 #: apps/pengvin/src/settings.rs
 msgid "30 FPS"
-msgstr ""
-
-#: apps/pengvin/src/settings.rs
-msgid "Filter"
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
@@ -12847,10 +12911,6 @@ msgstr ""
 
 #: crates/pengvin-game/src/graphics_settings.rs
 msgid "Medium"
-msgstr ""
-
-#: crates/pengvin-game/src/graphics_settings.rs
-msgid "Graphics Preset"
 msgstr ""
 
 #: crates/pengvin-game/src/graphics_settings.rs

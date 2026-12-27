@@ -28,6 +28,8 @@ const AT_ONCE: usize = 3;
 const KEPT_LEAVES: usize = 3_000_000;
 const FAMILY_WORDS: usize = 500_000;
 const FAMILIES: &str = "ray-families.txt";
+/// How many of the remembered families are joined before play, at a few seconds each. The others are joined while playing.
+const REMEMBERED: usize = 32;
 
 pub(in crate::d3d12x) struct Family {
     pub shader: VkShaderEXT,
@@ -533,11 +535,20 @@ fn remember(ids: &[u32]) {
     }
 }
 
+/// The newest families, without those whose programs are all in newer ones.
+fn newest(all: Vec<Vec<u32>>) -> Vec<Vec<u32>> {
+    let mut known = HashSet::new();
+    let brings = |ids: &Vec<u32>| ids.iter().fold(false, |new, &id| known.insert(id) || new);
+    let mut kept: Vec<_> = all.into_iter().rev().filter(brings).take(REMEMBERED).collect();
+    kept.reverse();
+    kept
+}
+
 pub(in crate::d3d12x) fn planned() -> Vec<Vec<u32>> {
     if !backend::ray_hits() || !backend::get().is_some_and(|vk| vk.keeps_objects()) {
         return Vec::new();
     }
-    let mut own = parsed(&std::fs::read_to_string(kept_at()).unwrap_or_default());
+    let mut own = newest(parsed(&std::fs::read_to_string(kept_at()).unwrap_or_default()));
     let known: HashSet<u32> = own.iter().flatten().copied().collect();
     let more = parsed(include_str!("ray_families.txt"));
     own.extend(more.into_iter().filter(|ids| !ids.iter().all(|id| known.contains(id))));

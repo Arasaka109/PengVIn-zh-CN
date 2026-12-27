@@ -13,7 +13,8 @@ pub const RUSH_HOUR: u16 = 7;
 pub const FULL_RUSH_HOUR: u16 = 8;
 pub const UDEV_SOURCES: u16 = 9;
 pub const NVK_BUILDS: u16 = 10;
-pub const PROTOCOL: u16 = NVK_BUILDS;
+pub const BRIDGE_BUILDS: u16 = 11;
+pub const PROTOCOL: u16 = BRIDGE_BUILDS;
 pub const PROTOCOLS: std::ops::RangeInclusive<u16> = 1..=PROTOCOL;
 pub const DELTA_LIMIT: usize = 1 << 20;
 pub const FAILURE_LIMIT: u32 = 2;
@@ -268,6 +269,14 @@ impl Config {
     }
 }
 impl Plan {
+    /// The first protocol whose launchers can run these setups: before `BRIDGE_BUILDS`, one only has AMD Ray
+    /// Regeneration for the builds with the same sources of it as its own.
+    pub fn protocol(&self) -> u16 {
+        let regenerates = self.variants.iter().any(|v| {
+            v.config.set.get("display.ray_regeneration").is_some_and(|value| value.to_string() == "true")
+        });
+        if regenerates { BRIDGE_BUILDS } else { 1 }
+    }
     pub fn validate_order(setups: usize, order: &[usize]) -> Result<()> {
         ensure!((1..=8).contains(&setups), "expected one to eight setups");
         ensure!((1..=32).contains(&order.len()), "expected one to 32 passes");
@@ -865,13 +874,14 @@ pub enum Stage {
     Downloading,
     Building,
     BuildingDriver,
+    BuildingBridge,
     PreparingShaders,
     Benchmarking,
     Uploading,
 }
 impl Stage {
     pub fn is_build(self) -> bool {
-        matches!(self, Self::Building | Self::BuildingDriver)
+        matches!(self, Self::Building | Self::BuildingDriver | Self::BuildingBridge)
     }
     pub fn label(self) -> &'static str {
         match self {
@@ -879,6 +889,7 @@ impl Stage {
             Self::Downloading => "Downloading changes",
             Self::Building => "Building PengVIn",
             Self::BuildingDriver => "Building the graphics driver",
+            Self::BuildingBridge => "Building AMD Ray Regeneration",
             Self::PreparingShaders => "Preparing shaders",
             Self::Benchmarking => "Running benchmark",
             Self::Uploading => "Sending results",

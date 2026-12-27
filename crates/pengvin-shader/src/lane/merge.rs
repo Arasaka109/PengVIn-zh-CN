@@ -8,7 +8,7 @@ use super::graph::{Graph, Loop, NONE};
 use super::ir::*;
 use super::meet::after;
 use super::pass::{self, interned, needed};
-use super::{Literals, Raised, Refused, caught, flow, lower, mesh, raise, refuse};
+use super::{Literals, Names, Raised, Refused, caught, flow, lower, mesh, raise, refuse};
 use crate::dependencies::{self, Trace};
 use crate::spirv::{CompiledShader, ShaderOptions, ShaderStage};
 
@@ -1900,7 +1900,7 @@ pub fn leaf<G>(member: &Member<'_>, enter: impl FnOnce() -> G + Send) -> Result<
     }
     deep(enter, || {
         let (made, trace) = dependencies::trace(|| {
-            let Raised { f, literals, quads, strides, .. } = caught(|| raise(member.code, member.options, true))?;
+            let Raised { f, literals, quads, strides, .. } = caught(|| raise(member.code, member.options, Names::Joined))?;
             let (f, whole) = caught(|| ready(f))?;
             Ok((live(&f), f, literals, quads, strides, whole))
         });

@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
-use super::{constants, rr, words};
+use super::{car_paint, constants, rr, window_glass, words};
 use crate::d3d12x::{backend, discard_zero, release_slots, sync, textures};
 use crate::host_rt::parts::Part;
 use crate::vk::compute::Storage;
@@ -175,6 +175,8 @@ pub fn begin(full: bool) -> bool {
         tracing::info!(?cleaner, "raw reflections");
         *state() = State::default();
     }
+    window_glass::LOOK.expire();
+    car_paint::LOOK.expire();
     raw
 }
 
@@ -337,6 +339,10 @@ pub(super) fn behind(global: u32, size: [u32; 2]) -> Option<[Arc<NativeImage>; 2
     if let Some(bound) = scene(global, size) {
         state.scene = Some(bound);
     }
+    kept_scene(&state, size)
+}
+
+fn kept_scene(state: &State, size: [u32; 2]) -> Option<[Arc<NativeImage>; 2]> {
     state.scene.clone().filter(|[depth, _]| [depth.desc.width, depth.desc.height] == size)
 }
 
@@ -393,7 +399,7 @@ fn found(state: &State, global: u32, pass: u32, layer: Layer) -> Result<rr::Trac
         surface,
         depth,
         scene: match layer {
-            Layer::Glass => scene(global, size).or_else(|| state.scene.clone()),
+            Layer::Glass => scene(global, size).or_else(|| kept_scene(state, size)),
             Layer::Opaque | Layer::Water => None,
         },
         exposure,
@@ -407,16 +413,22 @@ pub(super) fn waves(global: u32, pass: u32) -> Result<rr::Traced, String> {
     Ok(rr::Traced { glare: Some(exposure(global)?.1), ..traced })
 }
 
-fn replace(cmd: VkCommandBuffer, global: u32, pass: u32, layer: Layer) -> Result<(), String> {
+/// Writes the light of a layer without the title's filter. Gives back what it read and its guide.
+fn replace(cmd: VkCommandBuffer, global: u32, pass: u32, layer: Layer) -> Result<(rr::Traced, Arc<OwnImage>), String> {
     let ctx = backend::get().ok_or("no Vulkan device")?.ctx;
     let mut state = state();
-    let rr::Traced { light, output, rays, distance, surface, depth, exposure: scale, .. } = found(&state, global, pass, layer)?;
-    let size = [rays.desc.width, rays.desc.height];
+    let traced = found(&state, global, pass, layer)?;
+    let rr::Traced { light, output, rays, distance, surface, depth, exposure: scale, .. } = &traced;
+    let (size, scale) = ([rays.desc.width, rays.desc.height], *scale);
+    if layer == Layer::Opaque {
+        // The resolve of glass does not always bind what is behind it.
+        state.scene = if window_glass::wanted() { scene(global, size) } else { None };
+    }
     let exposure = image(global, EXPOSURE, &[], None).ok_or("no exposure")?;
     let lit = output.typed_storage_view().map_err(|why| why.to_string())?;
     let [a, b] = [scale as u32, (scale >> 32) as u32];
     let [c, d] = address(global, FRAME, WEIGHT).ok_or("no frame constants")?;
-    let inputs = [light, rays, distance, exposure, surface, depth];
+    let inputs = [light, rays, distance, &exposure, surface, depth].map(Arc::clone);
     let guide = match &state.guides[layer as usize] {
         Some(guide) if guide.size == size => guide.image.clone(),
         _ => own(size, VK_FORMAT_R32G32B32A32_UINT, "raw reflection guide")?,
@@ -427,9 +439,9 @@ fn replace(cmd: VkCommandBuffer, global: u32, pass: u32, layer: Layer) -> Result
     let views = [light, rays, distance, exposure, surface, depth, lit, guide.view];
     unsafe { run.dispatch(cmd, views, [], [a, b, c, d], [size[0].div_ceil(8), size[1].div_ceil(8), 1]) };
     barrier(ctx, cmd, &[]);
-    sync::hold(cmd, (inputs, output, guide.clone()));
-    state.guides[layer as usize] = Some(Guide { dispatch: super::upscaler_dispatches(), size, image: guide });
-    Ok(())
+    sync::hold(cmd, (inputs, output.clone(), guide.clone()));
+    state.guides[layer as usize] = Some(Guide { dispatch: super::upscaler_dispatches(), size, image: guide.clone() });
+    Ok((traced, guide))
 }
 
 pub(crate) fn record(cmd: VkCommandBuffer, global: u32, pass: u32, step: Step) -> bool {
@@ -467,12 +479,23 @@ pub(crate) fn record(cmd: VkCommandBuffer, global: u32, pass: u32, step: Step) -
             done
         }
         Step::Resolve(layer) => {
-            let result = replace(cmd, global, pass, layer);
-            if let Err(why) = &result {
-                static REFUSED: [std::sync::Once; 3] = [const { std::sync::Once::new() }; 3];
-                REFUSED[layer as usize].call_once(|| tracing::warn!(?layer, %why, "ray reconstruction: the title's reflection filter stays"));
+            match replace(cmd, global, pass, layer) {
+                Ok((traced, guide)) => {
+                    match layer {
+                        Layer::Glass if window_glass::wanted() => window_glass::apply(cmd, global, pass, traced, &guide),
+                        Layer::Glass => window_glass::LOOK.release(),
+                        Layer::Opaque if car_paint::wanted() => car_paint::apply(cmd, global, pass, traced),
+                        Layer::Opaque => car_paint::LOOK.release(),
+                        Layer::Water => {}
+                    }
+                    true
+                }
+                Err(why) => {
+                    static REFUSED: [std::sync::Once; 3] = [const { std::sync::Once::new() }; 3];
+                    REFUSED[layer as usize].call_once(|| tracing::warn!(?layer, %why, "ray reconstruction: the title's reflection filter stays"));
+                    false
+                }
             }
-            result.is_ok()
         }
     }
 }

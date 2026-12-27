@@ -66,8 +66,16 @@ msgid "System default"
 msgstr "系统默认"
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "Console Mode"
-msgstr "主机模式"
+msgid "Console Hardware"
+msgstr "主机硬件"
+
+#: apps/pengvin/src/gui/mod.rs
+msgid "Custom {preset}: some graphics settings differ from the preset."
+msgstr "自定义 {preset}：部分图形设置与预设不同。"
+
+#: apps/pengvin/src/gui/mod.rs
+msgid "{preset} preset, from the Graphics page."
+msgstr "{preset} 预设，来自画质页面。"
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Profile {name}"
@@ -918,8 +926,8 @@ msgid "Intel's upscaler, for most recent cards."
 msgstr "Intel 的超分辨率技术，适用于大多数较新的显卡。"
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "Refines detail on Radeon RX 9000 cards."
-msgstr "在 Radeon RX 9000 系列显卡上增强细节。"
+msgid "Refines detail on Radeon RX 7000 and RX 9000 cards."
+msgstr "在 Radeon RX 7000 和 RX 9000 系列显卡上增强细节。"
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Intel's frame generation."
@@ -2278,12 +2286,16 @@ msgid "Search mods, authors or category"
 msgstr "搜索模组、作者或分类"
 
 #: crates/pengvin-gui/ui/mods.slint
-msgid "Catalog order"
-msgstr "目录顺序"
+msgid "Recently added"
+msgstr "最近添加"
 
 #: crates/pengvin-gui/ui/mods.slint
-msgid "Newest first"
-msgstr "最新优先"
+msgid "Recently updated"
+msgstr "最近更新"
+
+#: crates/pengvin-gui/ui/mods.slint
+msgid "Alphabetical"
+msgstr "按字母顺序"
 
 #: crates/pengvin-gui/ui/mods.slint
 msgid "Loading catalog…"
@@ -2312,6 +2324,10 @@ msgstr "+1 个来源"
 #: crates/pengvin-gui/ui/mods.slint
 msgid "+{count} sources"
 msgstr "+{count} 个来源"
+
+#: crates/pengvin-gui/ui/mods.slint
+msgid "Added {when}"
+msgstr "添加于 {when}"
 
 #: crates/pengvin-gui/ui/mods.slint
 msgid "Updated {when}"
@@ -7986,8 +8002,8 @@ msgid "Update failed"
 msgstr "更新失败"
 
 #: apps/pengvin/src/gui/view.rs
-msgid "Requires an AMD Radeon RX 9000 card on RADV."
-msgstr "需要 AMD Radeon RX 9000 系列显卡与 RADV 驱动。"
+msgid "Requires an AMD Radeon RX 7000 or RX 9000 card on RADV."
+msgstr "需要 AMD Radeon RX 7000 或 RX 9000 系列显卡与 RADV 驱动。"
 
 #: apps/pengvin/src/gui/view.rs
 msgid "Install DLSSNR-AMD in Graphics Components."
@@ -8490,8 +8506,8 @@ msgid "Logs"
 msgstr "日志"
 
 #: apps/pengvin/src/gui/view.rs
-msgid "Adjust it in Graphics settings."
-msgstr "请在图形设置中调整。"
+msgid "Adjust it in Quality of Life settings."
+msgstr "请在体验优化设置中调整。"
 
 #: apps/pengvin/src/gui/view.rs
 msgid "Update required"
@@ -9016,6 +9032,10 @@ msgstr "特效"
 #: apps/pengvin/src/settings/layout.rs
 msgid "Advanced"
 msgstr "高级"
+
+#: apps/pengvin/src/settings/layout.rs
+msgid "Quality of Life"
+msgstr "体验优化"
 
 #: apps/pengvin/src/settings/layout.rs
 msgid "Input"
@@ -9812,6 +9832,14 @@ msgstr "小地图缩放"
 #: apps/pengvin/src/settings.rs
 msgid "Lower values show more of the map. The default is 5."
 msgstr "数值越小显示地图范围越大，默认为 5。"
+
+#: apps/pengvin/src/settings.rs
+msgid "Navigation During Calls"
+msgstr "通话时显示导航"
+
+#: apps/pengvin/src/settings.rs
+msgid "Keep the compass and GPS turn directions visible during phone calls."
+msgstr "通话时保持罗盘和 GPS 转向提示可见。"
 
 #: apps/pengvin/src/settings.rs
 msgid "Unset, the title's own."
@@ -12296,20 +12324,16 @@ msgid "Delete this profile"
 msgstr "删除此配置方案"
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "Share as text"
-msgstr "以文本分享"
+msgid "Share settings"
+msgstr "分享设置"
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "Copy a short code for chat, or paste one to import."
-msgstr "复制一段短代码发到聊天里，或粘贴一段来导入。"
+msgid "As text or a file."
+msgstr "以文本或文件的形式。"
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "Import config text"
-msgstr "导入配置文本"
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Export config text"
-msgstr "导出配置文本"
+msgid "Pauses {program} while you play."
+msgstr "游戏时会暂停 {program}。"
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Your card may run much slower: its firmware is missing from {folder}."
@@ -12351,8 +12375,8 @@ msgid "When PengVIn opens, it installs available updates and restarts."
 msgstr "PengVIn 打开时会安装可用更新并重启。"
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "Share settings as text"
-msgstr "以文本分享设置"
+msgid "Log level"
+msgstr "日志级别"
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Include summary"
@@ -12375,24 +12399,28 @@ msgid "Edit settings ({count})"
 msgstr "编辑设置（{count}）"
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "Import settings from text"
-msgstr "从文本导入设置"
+msgid "Save file…"
+msgstr "保存文件…"
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "Paste a chat post or a PV1:... code."
-msgstr "粘贴一条聊天消息或一段 PV1:... 代码。"
+msgid "Copy for chat"
+msgstr "复制用于聊天"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Paste a chat post, code or config text, or open a file."
+msgstr "粘贴聊天消息、代码或配置文本，或打开文件。"
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Paste"
 msgstr "粘贴"
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "Config text"
-msgstr "配置文本"
+msgid "Open file…"
+msgstr "打开文件…"
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "Paste a Fluxer config post or PV1:... code"
-msgstr "粘贴 Fluxer 上的配置帖或 PV1:... 代码"
+msgid "Settings to import"
+msgstr "要导入的设置"
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Import destination"
@@ -12410,6 +12438,22 @@ msgstr "例如 community-4k"
 msgid "Off keeps your current saves."
 msgstr "关闭时沿用当前存档。"
 
+#: crates/pengvin-gui/ui/experiments.slint
+msgid "Selected PCs only"
+msgstr "仅限选定的电脑"
+
+#: crates/pengvin-gui/ui/experiments.slint
+msgid "Check and run"
+msgstr "检查并运行"
+
+#: crates/pengvin-gui/ui/mods.slint
+msgid "Sort order"
+msgstr "排序方式"
+
+#: crates/pengvin-gui/ui/mods.slint
+msgid "Category"
+msgstr "分类"
+
 #: crates/pengvin-gui/ui/mods.slint
 msgid "Cancelling…"
 msgstr "正在取消…"
@@ -12421,6 +12465,10 @@ msgstr "正在取消"
 #: crates/pengvin-gui/ui/mods.slint
 msgid "github.com/owner/repo  ·  rad:z…  ·  app.radicle.xyz/nodes/…"
 msgstr "github.com/owner/repo  ·  rad:z…  ·  app.radicle.xyz/nodes/…"
+
+#: crates/pengvin-gui/ui/studio.slint
+msgid "Metric"
+msgstr "指标"
 
 #: apps/pengvin/src/graphics_ui/impact.rs
 msgid ""
@@ -12457,6 +12505,16 @@ msgstr "清理这些反射时，Native AA 的 GPU 耗时是 Performance 的两�
 #: apps/pengvin/src/graphics_ui/impact.rs
 msgid "Spreads the delay of a late frame over the frames around it."
 msgstr "把迟到帧的延迟分摊到前后的帧上。"
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid ""
+"Places that were hidden a moment ago take light from the ground around them "
+"until their own has settled."
+msgstr "刚刚还被遮挡的地方，在自身光照稳定之前会借用周围地面的光照。"
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Takes about 0.4 ms of GPU time at 4K."
+msgstr "4K 下约占用 0.4 ms 的 GPU 时间。"
 
 #: apps/pengvin/src/graphics_ui/impact.rs
 msgid "Reflections in windows get the waves, haze and smears of real glass."
@@ -12535,6 +12593,10 @@ msgid "The effect on FPS is very small."
 msgstr "对 FPS 的影响很小。"
 
 #: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Hair looks less dotted in motion, and a little softer."
+msgstr "运动中头发的噪点更少，画面略微柔和。"
+
+#: apps/pengvin/src/graphics_ui/impact.rs
 msgid "Draws raindrops longer, and never too thin to be seen."
 msgstr "把雨滴画得更长，而且不会细到看不见。"
 
@@ -12559,6 +12621,17 @@ msgstr "让水面反射更亮，白天略亮，夜晚更明显。"
 #: apps/pengvin/src/graphics_ui/impact.rs
 msgid "Uses no extra GPU time."
 msgstr "不占用额外的 GPU 时间。"
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid ""
+"Filter evens out the blocky pattern in fog and smoke. On AMD cards, and on "
+"RTX 20 to 40 with NVK, it also keeps them off the edges of what stands in "
+"them. Full, for AMD cards, also renews them in every frame wherever they "
+"change, so moving light breaks up less."
+msgstr ""
+"“滤波”可平滑雾和烟雾中的块状噪点。在 AMD 显卡以及使用 NVK 的 RTX 20 至 40 系"
+"列显卡上，它还能防止雾和烟雾渗入前景物体边缘。“完整”仅适用于 AMD 显卡，还会在"
+"每帧变化处重新计算，减少移动光影破碎。"
 
 #: apps/pengvin/src/graphics_ui/impact.rs
 msgid "Gives clouds ragged edges and finer folds instead of smooth outlines."
@@ -13584,6 +13657,10 @@ msgstr "已取消安装 {mod}。"
 msgid "Cancelled updating {mod}."
 msgstr "已取消更新 {mod}。"
 
+#: apps/pengvin/src/gui/optimizer/mod.rs
+msgid "PengVIn found no graphics card it can use."
+msgstr "PengVIn 未找到可用的显卡。"
+
 #: apps/pengvin/src/gui/preview.rs
 msgid "Building the kernel module. You are logged out when it’s ready."
 msgstr "正在构建内核模块。完成后当前用户将注销。"
@@ -13642,16 +13719,16 @@ msgid "Choose settings to share"
 msgstr "选择要分享的设置"
 
 #: apps/pengvin/src/gui/transfer.rs
-msgid "From pasted config into the default profile"
-msgstr "从粘贴的配置导入到默认配置方案"
+msgid "Into the default profile"
+msgstr "导入到默认配置方案"
 
 #: apps/pengvin/src/gui/transfer.rs
-msgid "From pasted config into profile {name}"
-msgstr "从粘贴的配置导入到配置方案 {name}"
+msgid "Into profile {name}"
+msgstr "导入到配置方案 {name}"
 
 #: apps/pengvin/src/gui/transfer.rs
-msgid "From pasted config into new profile {name}"
-msgstr "从粘贴的配置导入到新配置方案 {name}"
+msgid "Into new profile {name}"
+msgstr "导入到新配置方案 {name}"
 
 #: apps/pengvin/src/gui/transfer.rs
 msgid "Not imported: that profile already exists."
@@ -13664,6 +13741,10 @@ msgstr "未导入：设置仍在加载。请重试。"
 #: apps/pengvin/src/gui/view.rs
 msgid "It closed the title last time."
 msgstr "上次是它导致游戏关闭。"
+
+#: apps/pengvin/src/gui/view.rs
+msgid "Refused by systemd, see the log."
+msgstr "被 systemd 拒绝，请查看日志。"
 
 #: apps/pengvin/src/gui/view.rs
 msgid "Damaged or incomplete. Restore it from the original files."
@@ -13973,12 +14054,28 @@ msgid "Paint Strength"
 msgstr "车漆强度"
 
 #: apps/pengvin/src/settings.rs
+msgid "Cleaner Uncovered Ground"
+msgstr "露出地面降噪"
+
+#: apps/pengvin/src/settings.rs
+msgid "Less noise on shaded ground that a car or a person has just moved off."
+msgstr "车辆或行人刚离开的阴影地面上噪点更少。"
+
+#: apps/pengvin/src/settings.rs
 msgid "Clean Detail Changes"
 msgstr "干净的细节切换"
 
 #: apps/pengvin/src/settings.rs
 msgid "Shows no dots on buildings and objects while they change detail."
 msgstr "建筑和物体切换细节时不显示噪点。"
+
+#: apps/pengvin/src/settings.rs
+msgid "Smoother Hair"
+msgstr "更平滑的头发"
+
+#: apps/pengvin/src/settings.rs
+msgid "Blends the dots in hair with FSR 4."
+msgstr "使用 FSR 4 融合头发中的噪点。"
 
 #: apps/pengvin/src/settings.rs
 msgid "Cutscenes"

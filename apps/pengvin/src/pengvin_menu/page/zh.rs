@@ -222,6 +222,8 @@ fn line(s: &str) -> String {
             "“最低”会关闭大部分光线追踪效果，可能使室内非常暗。".into()
         }
         "Minimap Zoom" => "小地图缩放".into(),
+        "Navigation During Calls" => "通话时显示导航".into(),
+        "Keep the compass and GPS turn directions visible during phone calls." => "通话时保持罗盘和 GPS 转向提示可见。".into(),
         "Model" => "模型".into(),
         "Mods can register settings and hotkeys when the title starts." => {
             "模组可以在游戏启动时注册设置和快捷键。".into()
@@ -245,6 +247,7 @@ fn line(s: &str) -> String {
         "No mod settings or hotkeys registered." => "暂无模组设置或快捷键。".into(),
         "Not applied with frame generation." => "开启帧生成时不生效。".into(),
         "OVERLAYS" => "叠加层".into(),
+        "QUALITY OF LIFE" => "体验优化".into(),
         "Off" => "关".into(),
         "Off uses WASD and the left stick in mods' apps." => {
             "关闭时，在模组的应用中使用 WASD 和左摇杆。".into()
@@ -308,8 +311,8 @@ fn line(s: &str) -> String {
         "Requires Motion Blur." => "需要开启动态模糊。".into(),
         "Requires NVIDIA DLSS." => "需要开启 NVIDIA DLSS。".into(),
         "Requires Ray Tracing set to Custom." => "请将光线追踪设为“自定义”。".into(),
-        "Requires an AMD Radeon RX 9000 card on RADV." => {
-            "需要 AMD Radeon RX 9000 系列显卡与 RADV 驱动。".into()
+        "Requires an AMD Radeon RX 7000 or RX 9000 card on RADV." => {
+            "需要 AMD Radeon RX 7000 或 RX 9000 系列显卡与 RADV 驱动。".into()
         }
         "Requires the performance overlay." => "需要开启性能监控。".into(),
         "Requires upscaling." => "需要先开启超分辨率。".into(),

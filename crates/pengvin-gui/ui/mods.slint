@@ -67,8 +67,12 @@ export struct BrowserMod {
     // Its tile, as an installed mod's.
     icon: image, wordmark: bool, initial: string, tint: int,
     favorite: bool,
-    // How long ago it was updated: English with {count} in it, or empty when nothing dates it.
+    // How long ago the catalog first listed it, and how long ago it was updated since: English with
+    // {count} in it, or empty when nothing dates it.
+    added: string, added-count: int,
     updated: string, updated-count: int,
+    // The one of them the list goes by; empty when it goes by name.
+    date: string, date-count: int,
 }
 
 // A catalog or mod source: PengVIn's own catalog, or a GitHub, GTAHub or Radicle link the user added.
@@ -246,9 +250,9 @@ export global Mods {
     in-out property <string> browser-query;
     in property <[string]> browser-categories;
     in-out property <int> browser-category;
-    // The mods updated last come first, rather than the catalog's own order.
-    in property <bool> newest-first;
-    callback sort-newest-first(bool);
+    // What comes first: 0 the mods added last, 1 the mods updated last, 2 by name from A to Z.
+    in property <int> browser-order;
+    callback order-browser(int);
     in-out property <bool> browser-favorites-only;
     // Nothing is starred, rather than nothing found.
     out property <bool> browser-unstarred: root.browser-favorites-only && root.browser-query == "" && root.browser-category == 0;
@@ -423,6 +427,7 @@ component Library inherits Card {
         }
         // Still there for a short list while it is in effect, so it can be undone.
         if Mods.installed-count > 4 || Mods.enabled-first: Select {
+            accessible-label: Locale.t("Sort order"); 
             model: [Locale.t("By name"), Locale.t("Enabled first")];
             current-index: Mods.enabled-first ? 1 : 0;
             picked(i) => { Mods.sort-enabled-first(i == 1); }
@@ -773,25 +778,25 @@ component Detail inherits Card {
                     if Mods.chosen.kerosene: VerticalLayout { spacing: 4px; max-width: 860px;
                         SettingLine { icon: "sliders"; title: Locale.t("Language");
                             VerticalLayout { alignment: center;
-                                Select { width: 232px; enabled: root.editable; model: root.kerosene.languages; current-index: root.kerosene.language;
+                                Select { width: 232px; accessible-label: Locale.t("Language"); enabled: root.editable; model: root.kerosene.languages; current-index: root.kerosene.language;
                                     picked(i) => { Mods.set-language(Mods.chosen.file, root.kerosene.languages[i]); } }
                             }
                         }
                         SettingLine { icon: "keyboard"; title: Locale.t("Menu on the keyboard");
                             VerticalLayout { alignment: center;
-                                Select { width: 232px; enabled: root.editable; model: root.kerosene.keys; current-index: root.kerosene.key;
+                                Select { width: 232px; accessible-label: Locale.t("Menu on the keyboard"); enabled: root.editable; model: root.kerosene.keys; current-index: root.kerosene.key;
                                     picked(i) => { Mods.set-menu-key(Mods.chosen.file, root.kerosene.keys[i]); } }
                             }
                         }
                         SettingLine { icon: "gamepad"; title: Locale.t("Menu on a controller");
                             HorizontalLayout { width: 232px; spacing: 8px;
                                 VerticalLayout { alignment: center;
-                                    Select { enabled: root.editable; model: Mods.buttons; current-index: root.kerosene.first;
+                                    Select { accessible-label: Locale.t("Menu on a controller"); enabled: root.editable; model: Mods.buttons; current-index: root.kerosene.first;
                                         picked(i) => { Mods.set-menu-pad(Mods.chosen.file, 0, Mods.buttons[i]); } }
                                 }
                                 BodyText { text: "+"; color: Ink.muted; vertical-alignment: center; horizontal-stretch: 0; }
                                 VerticalLayout { alignment: center;
-                                    Select { enabled: root.editable; model: Mods.buttons; current-index: root.kerosene.second;
+                                    Select { accessible-label: Locale.t("Menu on a controller"); enabled: root.editable; model: Mods.buttons; current-index: root.kerosene.second;
                                         picked(i) => { Mods.set-menu-pad(Mods.chosen.file, 1, Mods.buttons[i]); } }
                                 }
                             }
@@ -811,7 +816,7 @@ component Detail inherits Card {
                                         committed(value) => { Mods.set-number(Mods.chosen.file, option.key, value); } }
                                 }
                                 if option.kind == ModSettingKind.choice: VerticalLayout { alignment: center;
-                                    Select { width: 232px; enabled: root.editable && !option.held; model: option.options; current-index: option.chosen;
+                                    Select { width: 232px; accessible-label: option.label; enabled: root.editable && !option.held; model: option.options; current-index: option.chosen;
                                         picked(i) => { Mods.set-choice(Mods.chosen.file, option.key, i); } }
                                 }
                             }
@@ -883,13 +888,17 @@ component BrowserRow inherits Rectangle {
                     if root.entry.status == BrowserStatus.installed: VerticalLayout { alignment: center; Pill { label: Locale.t("Installed"); variant: PillVariant.ok; } }
                     if root.entry.status == BrowserStatus.update: VerticalLayout { alignment: center; Pill { label: Locale.t("Update"); variant: PillVariant.warn; } }
                 }
-                Caption {
-                    // An added source's long label goes last, so the version telling two entries
-                    // of one mod apart stays in view.
-                    text: root.entry.origin != ""
-                        ? (root.entry.byline != "" ? root.entry.byline + "  ·  " : "") + root.entry.origin
-                        : root.entry.category + (root.entry.byline != "" ? "  ·  " + root.entry.byline : "");
-                    wrap: no-wrap; overflow: elide;
+                HorizontalLayout { spacing: Ink.space-2;
+                    Caption {
+                        horizontal-stretch: 1;
+                        // An added source's long label goes last, so the version telling two entries
+                        // of one mod apart stays in view.
+                        text: root.entry.origin != ""
+                            ? (root.entry.byline != "" ? root.entry.byline + "  ·  " : "") + root.entry.origin
+                            : root.entry.category + (root.entry.byline != "" ? "  ·  " + root.entry.byline : "");
+                        wrap: no-wrap; overflow: elide;
+                    }
+                    if root.entry.date != "": Caption { text: Locale.fill(Locale.t(root.entry.date), "count", root.entry.date-count); wrap: no-wrap; }
                 }
                 if root.entry.requires-summary != "": Caption {
                     text: Locale.fill(Locale.t("Requires: {mods}"), "mods", root.entry.requires-summary);
@@ -924,18 +933,18 @@ component BrowserLibrary inherits Card {
             StarFilter { on: Mods.browser-favorites-only; activate => { Mods.browser-favorites-only = !Mods.browser-favorites-only; Mods.browser-filter(); } }
         }
         HorizontalLayout { spacing: Ink.space-2;
-            // Both as wide, whatever they say.
+            // Each as wide as its longest name needs, the order's being longer. They share the rest.
             if Mods.browser-categories.length > 1: Select {
-                preferred-width: 0px; horizontal-stretch: 1;
+                min-width: 136px; preferred-width: 136px; horizontal-stretch: 1; accessible-label: Locale.t("Category");
                 model: Mods.browser-categories;
                 current-index: Mods.browser-category;
                 picked(i) => { Mods.browser-category = i; Mods.browser-filter(); }
             }
             Select {
-                preferred-width: 0px; horizontal-stretch: 1;
-                model: [Locale.t("Catalog order"), Locale.t("Newest first")];
-                current-index: Mods.newest-first ? 1 : 0;
-                picked(i) => { Mods.sort-newest-first(i == 1); }
+                preferred-width: 190px; horizontal-stretch: 1; accessible-label: Locale.t("Sort order");
+                model: [Locale.t("Recently added"), Locale.t("Recently updated"), Locale.t("Alphabetical")];
+                current-index: Mods.browser-order;
+                picked(i) => { Mods.order-browser(i); }
             }
         }
         if Mods.browser-items.length == 0: VerticalLayout {
@@ -964,6 +973,10 @@ component BrowserLibrary inherits Card {
 }
 
 component BrowserHero inherits Rectangle {
+    // `line`, then `message` with how long ago in place of {when}, unless that is empty.
+    pure function dated(line: string, message: string, when: string, count: int) -> string {
+        return when == "" ? line : (line == "" ? "" : line + "  ·  ") + Locale.fill(message, "when", Locale.fill(Locale.t(when), "count", count));
+    }
     min-height: 112px; max-height: 164px; vertical-stretch: 0;
     border-radius: Ink.card-radius; clip: true;
     background: @linear-gradient(112deg, #1e1125 0%, #391433 50%, #792143 100%);
@@ -984,8 +997,8 @@ component BrowserHero inherits Rectangle {
             }
         }
         Text {
-            text: Mods.browser-chosen.byline + (Mods.browser-chosen.updated == "" ? "" : (Mods.browser-chosen.byline == "" ? "" : "  ·  ")
-                + Locale.fill(Locale.t("Updated {when}"), "when", Locale.fill(Locale.t(Mods.browser-chosen.updated), "count", Mods.browser-chosen.updated-count)));
+            property <string> added: root.dated(Mods.browser-chosen.byline, Locale.t("Added {when}"), Mods.browser-chosen.added, Mods.browser-chosen.added-count);
+            text: root.dated(self.added, Locale.t("Updated {when}"), Mods.browser-chosen.updated, Mods.browser-chosen.updated-count);
             font-size: Ink.label-size; font-weight: Ink.medium; color: #efd6e9; overflow: elide;
         }
     }

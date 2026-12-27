@@ -1155,7 +1155,8 @@ impl VkContext {
             ..Default::default()
         }, (dlss || crate::upscaler::fp8_wanted()) && avail_dev_exts.contains_key("VK_VALVE_shader_mixed_float_dot_product"));
         let has_matrix = avail_dev_exts.contains_key("VK_KHR_cooperative_matrix");
-        let neural = super::dlssnr::configured() && neural::candidate(&props, driver_id, &avail_dev_exts);
+        let rdna3 = MenuFacts::rdna3(props.vendor_id, props.device_id);
+        let neural = super::dlssnr::configured_for(rdna3) && neural::candidate(&props, driver_id, &avail_dev_exts);
         let robustness = avail_dev_exts.contains_key("VK_EXT_pipeline_robustness");
         query!(q_workgroup, vk::PhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR::default(), neural);
         query!(q_robustness, vk::PhysicalDevicePipelineRobustnessFeaturesEXT::default(),
@@ -1165,10 +1166,9 @@ impl VkContext {
         // Enabling float8 for the presenter must not change the upscaler's network selection.
         let float8 = has_matrix && avail_dev_exts.contains_key("VK_EXT_shader_float8");
         let fp8_exts = float8 && crate::upscaler::fp8_wanted();
-        let request_float8 = fp8_exts || (float8 && neural);
+        let request_float8 = fp8_exts || (float8 && neural && !rdna3);
         // RDNA 3 has no FP8: when RADV lists it, it is emulated.
-        let fp8_emulated = fp8_exts
-            && MenuFacts::resolve(props.vendor_id, props.device_id, "").rdna == super::host::Rdna::Rdna3;
+        let fp8_emulated = fp8_exts && rdna3;
         let warp_matrix = nvidia && driver_id == VK_DRIVER_ID_MESA_NVK
             && subgroup.subgroup_size == 32
             && subgroup_size_props.min_subgroup_size == 32
@@ -1180,7 +1180,7 @@ impl VkContext {
             && MenuFacts::discrete_rdna3(props.vendor_id, props.device_id);
         let fsr_matrix = has_matrix && (wave_matrix || warp_matrix)
             && fsr_int8_matrix(&lib, instance, physical_device, warp_matrix);
-        let coop_ext = fsr_matrix || request_float8 || (dlss && has_matrix);
+        let coop_ext = fsr_matrix || request_float8 || neural || (dlss && has_matrix);
         query!(q_coop, vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default(), coop_ext);
         query!(q_float8, VkExtensionFeatures::new(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT8_FEATURES_EXT),
             request_float8);
@@ -1644,7 +1644,8 @@ impl VkContext {
             exts.fp8_emulated = fp8 && fp8_emulated;
             chain_en!(q_float8);
         }
-        if neural && neural::supported(have_float8, &en_features, &en_vk11, &en_vk12, &en_vk13, &q_workgroup) {
+        let neural_matrix = if rdna3 { matrix } else { have_float8 };
+        if neural && neural::supported(neural_matrix, &en_features, &en_vk11, &en_vk12, &en_vk13, &q_workgroup) {
             enabled_dev_exts.push(c"VK_KHR_workgroup_memory_explicit_layout".as_ptr());
             q_workgroup.workgroup_memory_explicit_layout_scalar_block_layout = VK_FALSE;
             chain_en!(q_workgroup);
@@ -3509,10 +3510,16 @@ pub struct Adapter {
 /// shortcut: two cards of one model share `vendor:device`, so only the first of them can be picked; add the PCI
 /// bus address (VK_EXT_pci_bus_info) when someone has two.
 pub fn adapters() -> Vec<Adapter> {
-    let Ok(lib) = VulkanLibrary::load() else { return Vec::new() };
-    let Some(create_instance) = (unsafe { lib.load_instance_fn::<PFN_vkCreateInstance>(0, c"vkCreateInstance") }) else {
-        return Vec::new();
-    };
+    system_adapters().unwrap_or_else(|why| {
+        tracing::warn!(%why, "the system's Vulkan shows no graphics card");
+        Vec::new()
+    })
+}
+
+fn system_adapters() -> Result<Vec<Adapter>, VkError> {
+    let lib = VulkanLibrary::load().map_err(VkError::Loader)?;
+    let create_instance: PFN_vkCreateInstance = unsafe { lib.load_instance_fn(0, c"vkCreateInstance") }
+        .ok_or_else(|| VkError::Loader("missing vkCreateInstance".into()))?;
     let app_info = VkApplicationInfo {
         sType: VK_STRUCTURE_TYPE_APPLICATION_INFO,
         pNext: std::ptr::null(),
@@ -3533,15 +3540,19 @@ pub fn adapters() -> Vec<Adapter> {
         ppEnabledExtensionNames: std::ptr::null(),
     };
     let mut instance: VkInstance = 0;
-    if unsafe { create_instance(&info, std::ptr::null(), &mut instance) } != VK_SUCCESS {
-        return Vec::new();
-    }
-    let Ok((instance, inst)) = instance_fns(&lib, instance) else { return Vec::new() };
+    VkError::check("vkCreateInstance", unsafe { create_instance(&info, std::ptr::null(), &mut instance) })?;
+    let (instance, inst) = instance_fns(&lib, instance)?;
+    let devices = physical_devices(instance.0, &inst)?;
     let mut seen = HashSet::new();
-    physical_devices(instance.0, &inst).unwrap_or_default().iter()
+    let cards: Vec<_> = devices.iter()
         .filter_map(Physical::adapter)
         .filter(|a| seen.insert((a.vendor, a.device)))
-        .collect()
+        .collect();
+    if cards.is_empty() {
+        let others: Vec<_> = devices.iter().map(|p| device_name(&p.props)).collect();
+        return Err(VkError::Unsupported(format!("its devices are {others:?}")));
+    }
+    Ok(cards)
 }
 
 fn instance_fns(lib: &VulkanLibrary, instance: VkInstance) -> Result<(Pending, VkInstanceFns), VkError> {

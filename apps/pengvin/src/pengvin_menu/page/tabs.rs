@@ -206,15 +206,15 @@ static PLACED: &[Setting] = &[
     toggle(SID_FULL_REFLECTIONS, 0x5056_0490)
         .locked(reflections_lock).then(Then::Dependents).noted(full_reflections_note),
     toggle(SID_WINDOW_GLASS, 0x5056_0492)
-        .when(regeneration_offered).locked(filtered_reflections_lock).then(Then::Dependents),
+        .when(looks_offered).locked(looks_lock).then(Then::Dependents),
     percent(SID_WINDOW_GLASS_STRENGTH, 0x5056_0494, crate::settings::GlassStrength::STEPS)
-        .when(regeneration_offered).locked(glass_lock),
+        .when(looks_offered).locked(glass_lock),
     slider(SID_WINDOW_GLASS_DISTANCE, 0x5056_0496, crate::settings::GlassDistance::STEPS)
-        .when(regeneration_offered).locked(glass_lock),
+        .when(looks_offered).locked(glass_lock),
     toggle(SID_CAR_PAINT, 0x5056_0498)
-        .when(regeneration_offered).locked(filtered_reflections_lock).then(Then::Dependents),
+        .when(looks_offered).locked(looks_lock).then(Then::Dependents),
     percent(SID_CAR_PAINT_STRENGTH, 0x5056_049a, crate::settings::PaintStrength::STEPS)
-        .when(regeneration_offered).locked(paint_lock),
+        .when(looks_offered).locked(paint_lock),
     toggle(SID_COLOUR_FILTER, 0x5056_046d),
     toggle(SID_DOF, 0x5056_0417).noted(dof_note),
     toggle(SID_HEAT_HAZE, 0x5056_041B).when(crate::heat_haze::available),
@@ -261,6 +261,7 @@ static TABS: &[Tab] = &[
         when: When::Always,
         parts: &[Part::Group { group: 0, order: 110 }, Part::Layout("Graphics"), Part::Advanced { order: 70 }],
     },
+    Tab { id: TAB_QUALITY_ID, title: H_TAB_QUALITY, when: When::Always, parts: &[Part::Layout("Quality of Life")] },
     Tab { id: TAB_INPUT_ID, title: H_TAB_INPUT, when: When::Always, parts: &[Part::Layout("Input")] },
     Tab { id: TAB_OVERLAYS_ID, title: H_TAB_OVERLAYS, when: When::Always, parts: &[Part::Layout("Overlays")] },
     Tab { id: save_names::TAB_ID, title: save_names::H_TAB, when: When::Always, parts: &[Part::Saves] },
@@ -955,8 +956,16 @@ fn reflections_lock() -> Option<u32> {
     (!rt_part_shown(0)).then_some(H_DIS_NEED_REFLECTIONS)
 }
 
+/// Whether something filters the reflections that can also change how they look.
+fn looks_offered() -> bool {
+    regeneration_offered() || reconstructs_rays()
+}
+
 /// Why a setting of how filtered reflections look changes nothing.
-fn filtered_reflections_lock() -> Option<u32> {
+fn looks_lock() -> Option<u32> {
+    if reconstructs_rays() {
+        return (draft::ray_tracing() == 1).then_some(H_DIS_NEED_RT).or_else(reflections_lock);
+    }
     regenerated_lock().or_else(reflections_lock)
 }
 
@@ -978,7 +987,7 @@ fn full_reflections_note() -> Option<String> {
 }
 
 fn paint_lock() -> Option<u32> {
-    filtered_reflections_lock().or((!draft::car_paint()).then_some(H_DIS_NEED_PAINT))
+    looks_lock().or((!draft::car_paint()).then_some(H_DIS_NEED_PAINT))
 }
 
 /// A part's row is switchable only in Custom, and says why not otherwise.
@@ -991,7 +1000,7 @@ fn rt_part_lock() -> Option<u32> {
 }
 
 fn glass_lock() -> Option<u32> {
-    filtered_reflections_lock().or((!draft::window_glass()).then_some(H_DIS_NEED_GLASS))
+    looks_lock().or((!draft::window_glass()).then_some(H_DIS_NEED_GLASS))
 }
 
 fn restart(current: impl std::fmt::Display) -> String {

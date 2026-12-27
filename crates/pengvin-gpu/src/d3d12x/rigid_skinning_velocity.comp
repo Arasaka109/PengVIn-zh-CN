@@ -92,6 +92,8 @@ uvec4 row_load_uvec4(RawBuf b, uint off) { return load4(b.bytes, off, 0u, 16u); 
 #define scalar_load_uvec2(b, off) load2((b).bytes, off, 0u, 4u)
 #define scalar_load_uvec4(b, off) load4((b).bytes, off, 0u, 4u)
 #define scalar_load_row(b, off, at) load4((b).bytes, off, at, 16u)
+// A load that runs past the end of its buffer gives 0 for all of its words.
+#define scalar_load_vec3(b, off) uintBitsToFloat(load3((b).bytes, off, 0u, 4u))
 
 void raw_store_vec3(RawBuf b, uint off, vec3 v) {
     store3(b.bytes, off, 0u, 4u, floatBitsToUint(v));
@@ -116,6 +118,7 @@ void store_uav_outputs(uvec3 cell, uint out_stride, uint out_elem, uint packed_n
 #define bindless_texels bindless_desc
 #define to_row_buf to_raw_buf
 #define scalar_load_row(b, off, at) scalar_load_uvec4(b, (off) + (at))
+#define scalar_load_vec3(b, off) uintBitsToFloat(scalar_load_uvec4(b, off)).xyz
 uint64_t title_va(uint64_t addr, uint64_t bytes) {
     return addr;
 }
@@ -565,10 +568,10 @@ vec3 apply_mat3x4_dir_norm(BoneMat3x4 m, vec3 d) {
 
 void apply_squash(RawBuf byte_buf, uint mat_off, BoneMat3x4 cur_skin, inout vec3 pos) {
     uint mbase = mat_off & ~3u;
-    vec3 m0 = uintBitsToFloat(scalar_load_uvec4(byte_buf, mbase)).xyz;
-    vec3 m1 = uintBitsToFloat(scalar_load_uvec4(byte_buf, mbase + 16u)).xyz;
-    vec3 m2 = uintBitsToFloat(scalar_load_uvec4(byte_buf, mbase + 32u)).xyz;
-    vec3 m3 = uintBitsToFloat(scalar_load_uvec4(byte_buf, mbase + 48u)).xyz;
+    vec3 m0 = scalar_load_vec3(byte_buf, mbase);
+    vec3 m1 = scalar_load_vec3(byte_buf, mbase + 16u);
+    vec3 m2 = scalar_load_vec3(byte_buf, mbase + 32u);
+    vec3 m3 = scalar_load_vec3(byte_buf, mbase + 48u);
 
     uint pbase = userWords[9] & ~3u;
     vec4 P0 = uintBitsToFloat(scalar_load_uvec4(byte_buf, pbase));
@@ -898,10 +901,10 @@ void process_batch(
     vec3 p_prev = pos;
     if (do_local_xform) {
         uint base = mat_off & ~3u;
-        vec3 L0 = uintBitsToFloat(scalar_load_uvec4(byte_buf, base)).xyz;
-        vec3 L1 = uintBitsToFloat(scalar_load_uvec4(byte_buf, base + 16u)).xyz;
-        vec3 L2 = uintBitsToFloat(scalar_load_uvec4(byte_buf, base + 32u)).xyz;
-        vec3 L3 = uintBitsToFloat(scalar_load_uvec4(byte_buf, base + 48u)).xyz;
+        vec3 L0 = scalar_load_vec3(byte_buf, base);
+        vec3 L1 = scalar_load_vec3(byte_buf, base + 16u);
+        vec3 L2 = scalar_load_vec3(byte_buf, base + 32u);
+        vec3 L3 = scalar_load_vec3(byte_buf, base + 48u);
 
         precise vec3 cp = fma(L1, vec3(cur_pos.y), L3);
         cp = fma(L0, vec3(cur_pos.x), cp);

@@ -45,15 +45,10 @@ pub fn enabled() -> bool {
     ENABLED.load(Ordering::Relaxed)
 }
 
-/// Whether it runs: it is on, and the card takes its tables.
+/// Whether it runs: it is on, and the card takes its tables. Only where a shader reads a descriptor from the table itself.
+/// Where it finds the image by a number, as on an RTX 40 with NVK, some of the tiles traced here came out wrong.
 pub(crate) fn runs() -> bool {
-    enabled() && takes_tables()
-}
-
-/// Whether the title's passes can be given tables of ours. Only where a shader reads a descriptor from the table itself:
-/// NVK takes the table's address for a number in the title's own heap, and NVIDIA's driver knows an image by a number alone.
-pub(crate) fn takes_tables() -> bool {
-    backend::get().is_some_and(|vk| !vk.descriptors.indexed())
+    enabled() && backend::get().is_some_and(|vk| !vk.descriptors.indexed())
 }
 
 pub(crate) fn times() -> u32 {
@@ -216,21 +211,30 @@ pub(super) fn make(size: [u32; 2], format: VkFormat) -> Result<Arc<OwnImage>, St
     OwnImage::new(ctx, size, format, usage, VK_IMAGE_ASPECT_COLOR_BIT, "fog rays").map(Arc::new)
 }
 
-pub(super) fn descriptor(image: &OwnImage, dxgi: u32) -> Result<[u32; 8], String> {
-    let native = backend::get().and_then(|vk| vk.descriptors.native()).ok_or("this card does not take the title's descriptors")?;
+/// What a table of the title's says of `image`. Where images have numbers, that is for a pass that reads it, and the number
+/// stays taken until its view is unregistered.
+pub(super) fn descriptor(image: &OwnImage, [width, height]: [u32; 2], dxgi: u32) -> Result<[u32; 8], String> {
+    let descriptors = &backend::get().ok_or("no Vulkan device")?.descriptors;
+    let numbered = descriptors.indexed();
     let key = ImageViewKey {
         dxgi_format: dxgi,
-        view_type: 4,
+        view_type: 1,
         base_mip: 0,
         mip_count: 1,
         base_layer: 0,
         layer_count: 1,
         swizzle_mapping: 0x1688,
-        usage: VK_IMAGE_USAGE_STORAGE_BIT,
+        usage: if numbered { VK_IMAGE_USAGE_SAMPLED_BIT } else { VK_IMAGE_USAGE_STORAGE_BIT },
         min_lod: 0,
         plane_slice: 0,
     };
-    native.storage_image_slot(image.view, None, key, format(dxgi), 1).map(|words| words.slot).ok_or_else(|| "no descriptor of an image".into())
+    let extent = [width, height, 1];
+    let words = if numbered {
+        descriptors.sampled_image_slot(image.view, key, format(dxgi), 1, extent)
+    } else {
+        descriptors.storage_image_slot(image.view, None, key, format(dxgi), 1, extent)
+    };
+    words.map(|words| words.slot).ok_or_else(|| "no descriptor of an image".into())
 }
 
 /// The title's light as its rays leave it, before it draws the far lamps.
@@ -448,8 +452,9 @@ impl Others {
                     .enumerate()
                     .map(|(at, &(_, _, dxgi))| {
                         let format = if at == CHOICE[0] { VK_FORMAT_R32_UINT } else { format(dxgi) };
-                        let image = make(if at < PICTURES[0] { size } else { full }, format)?;
-                        let words = descriptor(&image, dxgi)?;
+                        let size = if at < PICTURES[0] { size } else { full };
+                        let image = make(size, format)?;
+                        let words = descriptor(&image, size, dxgi)?;
                         Ok((image, words))
                     })
                     .collect()

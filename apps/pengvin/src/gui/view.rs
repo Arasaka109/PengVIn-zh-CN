@@ -25,7 +25,7 @@ use crate::run::bus::{Bus, Cause, Link};
 use crate::run::driver::{self, Driver};
 use crate::run::failure::Failure;
 use crate::run::nouveau;
-use crate::run::plan::{Note, Plan};
+use crate::run::plan::{Note, Plan, memory_refused};
 use crate::run::preview::{self, Stage};
 use crate::run::record::{self, Last};
 use crate::settings::{self, Resolved, layout};
@@ -100,20 +100,21 @@ impl Snapshot {
                 .and_then(|entry| entry.value.as_ref()?.as_str()).map(str::to_owned);
             let mut entries = entries(&resolved, values.current, &connectors);
             if !resolved.settings.display.ray_regeneration && !driver.supports_ray_regeneration(&resolved.settings, &gpus) {
-                entries.retain(|entry| !matches!(entry.key.as_str(), "display.ray_regeneration" | "display.regeneration_quality" | "display.window_glass" | "display.window_glass_strength" | "display.window_glass_distance" | "display.car_paint" | "display.car_paint_strength"));
+                let reconstructs = resolved.settings.reconstructs_rays();
+                entries.retain(|entry| match entry.key.as_str() {
+                    "display.ray_regeneration" | "display.regeneration_quality" => false,
+                    "display.window_glass" | "display.window_glass_strength" | "display.window_glass_distance" | "display.car_paint" | "display.car_paint_strength" => reconstructs,
+                    _ => true,
+                });
             }
             if !crate::priority::docks() {
                 entries.retain(|entry| entry.key != "title.docked_power");
             }
-            let selected = resolved.settings.driver.gpu;
-            let supported = driver.family == settings::Family::Radv && gpus.iter().any(|gpu| {
-                selected.is_none_or(|card| card.vendor == gpu.vendor && Some(card.device) == gpu.device_id())
-                    && driver::rdna4(gpu)
-            });
+            let neural = driver.neural_gpu(&resolved.settings, &gpus);
             let preview = preview::stage(&resolved.settings, &driver, &gpus, install::stable_release());
             Loaded {
-                neural_candidate: supported,
-                neural_installed: pengvin_gpu::vk::dlssnr::installed(&resolved.settings.paths.dlssnr()),
+                neural_candidate: neural.is_some(),
+                neural_installed: pengvin_gpu::vk::dlssnr::installed(&resolved.settings.paths.dlssnr(), neural.is_some_and(driver::rdna3)),
                 native_dlss: driver.dlss_files(&resolved.settings, &gpus).native,
                 preview,
                 slower_without: (preview == Some(Stage::Switch)).then(|| nouveau::slower_without(&gpus)).flatten(),
@@ -121,7 +122,12 @@ impl Snapshot {
                 resettable,
                 inherited_monitor,
                 graphics,
-                plan: Plan::inspect(&resolved.settings, &resolved.file, &driver, bus.as_ref()).map(|(_, notes)| notes),
+                plan: Plan::inspect(&resolved.settings, &resolved.file, &driver, bus.as_ref()).map(|(_, mut notes)| {
+                    if !notes.iter().any(|note| matches!(note, Note::Memory)) {
+                        notes.extend(memory_refused());
+                    }
+                    notes
+                }),
                 bus,
                 components: setup::status(&resolved.settings, &Driver::preferred(&resolved.settings, &gpus)),
                 last: record::last(&resolved.settings.paths.logs),
@@ -189,7 +195,7 @@ impl Snapshot {
         let own = self.own();
         self.loaded
             .iter()
-            .filter(|_| group == "Graphics")
+            .filter(|_| matches!(group, "Graphics" | "Quality of Life"))
             .flat_map(|loaded| loaded.resolved.entries())
             .filter(|entry| entry.source == own && self::group(entry) == group)
             .map(|entry| entry.key)
@@ -232,10 +238,10 @@ pub(super) fn group(entry: &Entry) -> &'static str {
     layout::find(&entry.key).map_or(entry.group, |(row, _)| row.group)
 }
 
-pub(super) fn neural_rendering_issue(loaded: &Loaded, supported: bool) -> Option<&'static str> {
+pub(super) fn neural_rendering_issue(supported: bool, installed: bool) -> Option<&'static str> {
     use crate::pengvin_menu::shared::{NeuralIssue, neural_issue};
-    neural_issue(supported, loaded.neural_installed).map(|issue| match issue {
-        NeuralIssue::Gpu => en("Requires an AMD Radeon RX 9000 card on RADV."),
+    neural_issue(supported, installed).map(|issue| match issue {
+        NeuralIssue::Gpu => en("Requires an AMD Radeon RX 7000 or RX 9000 card on RADV."),
         NeuralIssue::Model => en("Install DLSSNR-AMD in Graphics Components."),
     })
 }
@@ -263,10 +269,12 @@ fn entries(resolved: &Resolved, mut entries: Vec<Entry>, connectors: &[pengvin_l
         shared::NEURAL_SKIN_STRUCTURE => adjustable && display.neural_automatic_mask && !display.neural_skin_linked,
         key if key.starts_with("display.neural_") => adjustable,
         "display.dlss_preset" | "display.ray_reconstruction" => display.upscaler == Upscaler::Dlss,
-        "display.ray_regeneration" | "display.regeneration_quality" | "display.window_glass" | "display.window_glass_strength" | "display.window_glass_distance" | "display.car_paint" | "display.car_paint_strength" => display.can_regenerate(),
+        "display.ray_regeneration" | "display.regeneration_quality" => display.can_regenerate(),
+        "display.window_glass" | "display.window_glass_strength" | "display.window_glass_distance" | "display.car_paint" | "display.car_paint_strength" => display.can_regenerate() || display.reconstructs(),
         "display.full_reflections" => !resolved.settings.reconstructs_rays(),
         "display.sharp_sun_shadows" => display.traces_shadows() && (resolved.settings.reconstructs_rays() || resolved.settings.amd_ray_regeneration()) && resolved.settings.graphics.rt_directional_shadows != Some(pengvin_game::graphics_settings::Quality::Low),
-        "display.fsr4_model" => display.upscaler == Upscaler::Fsr4,
+        "display.cleaner_uncovered_ground" => display.ray_tracing_parts_off() & pengvin_gpu::host_rt::parts::Part::Lighting.bit() == 0 && !resolved.settings.reconstructs_rays() && !resolved.settings.amd_ray_regeneration(),
+        "display.fsr4_model" | "display.smoother_hair" => display.upscaler == Upscaler::Fsr4,
         "display.anti_aliasing" => display.upscaler == Upscaler::Off,
         "display.fsr_sharpness" => matches!(display.upscaler, Upscaler::Fsr4 | Upscaler::Fsr3),
         "display.frame_generation_frames" | "display.frame_generation_guard" => display.frame_generation != FrameGeneration::Off,
@@ -746,6 +754,7 @@ pub fn checks(snapshot: &Snapshot) -> Vec<CheckItem> {
             Note::Hud => ("MangoHud", en("Overlay not installed."), CheckAction::None),
             Note::HudCrashed => ("MangoHud", en("It closed the title last time."), CheckAction::Mangohud),
             Note::Memory => (en("Memory limit unavailable"), en("Requires systemd-run."), CheckAction::None),
+            Note::MemoryRefused(_) => (en("Memory limit unavailable"), en("Refused by systemd, see the log."), CheckAction::None),
             Note::Settings(message) => (en("Settings"), message.as_str(), CheckAction::None),
             Note::PageTables(_) => (
                 "amdgpu.vm_update_mode",
@@ -1369,7 +1378,7 @@ pub fn component(step: Step) -> Component {
 
 pub fn step(status: &Status) -> StepItem {
     let (state, meta) = match (status.step, &status.state) {
-        (Step::Dlssnr, Kept::Current) => (StepState::Done, en("Adjust it in Graphics settings.").to_owned()),
+        (Step::Dlssnr, Kept::Current) => (StepState::Done, en("Adjust it in Quality of Life settings.").to_owned()),
         (_, Kept::Current) => (StepState::Done, short(&status.place)),
         (_, Kept::Stale) => (StepState::Needed, en("Update required").to_owned()),
         (Step::Mesa, Kept::Missing) => (StepState::Needed, en("Required for this profile").to_owned()),

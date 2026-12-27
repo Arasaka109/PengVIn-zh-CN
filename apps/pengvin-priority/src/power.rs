@@ -139,9 +139,13 @@ impl Docked {
 }
 
 pub fn settle() -> Result<(), String> {
-    let raised = mark().is_some_and(|mark| fs::metadata(mark).is_ok_and(|mark| mark.len() > 0));
-    match this().filter(|_| raised) {
-        Some(handheld) => Firmware::open()?.lower(handheld),
-        None => Ok(()),
+    let Some(mark) = mark() else {
+        return Ok(());
+    };
+    let raised = fs::metadata(&mark).is_ok_and(|meta| meta.len() > 0);
+    if raised && let Some(handheld) = this() {
+        Firmware::open()?.lower(handheld)?;
     }
+    let _ = fs::remove_file(&mark);
+    Ok(())
 }

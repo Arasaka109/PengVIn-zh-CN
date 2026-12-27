@@ -61,8 +61,16 @@ msgid "System default"
 msgstr "Igual que el sistema"
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "Console Mode"
-msgstr "Modo consola"
+msgid "Console Hardware"
+msgstr "Hardware de consola"
+
+#: apps/pengvin/src/gui/mod.rs
+msgid "Custom {preset}: some graphics settings differ from the preset."
+msgstr "{preset} personalizado: algunos ajustes gráficos difieren del preajuste."
+
+#: apps/pengvin/src/gui/mod.rs
+msgid "{preset} preset, from the Graphics page."
+msgstr "Preajuste {preset}, de la página Gráficos."
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Profile {name}"
@@ -921,8 +929,8 @@ msgid "Intel's upscaler, for most recent cards."
 msgstr "El escalador de Intel, para la mayoría de las tarjetas recientes."
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "Refines detail on Radeon RX 9000 cards."
-msgstr "Mejora los detalles en tarjetas Radeon RX 9000."
+msgid "Refines detail on Radeon RX 7000 and RX 9000 cards."
+msgstr "Mejora los detalles en tarjetas Radeon RX 7000 y RX 9000."
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Intel's frame generation."
@@ -2297,12 +2305,16 @@ msgid "Search mods, authors or category"
 msgstr "Buscar mods, autores o categoría"
 
 #: crates/pengvin-gui/ui/mods.slint
-msgid "Catalog order"
-msgstr "Orden del catálogo"
+msgid "Recently added"
+msgstr "Recién añadidos"
 
 #: crates/pengvin-gui/ui/mods.slint
-msgid "Newest first"
-msgstr "Más recientes"
+msgid "Recently updated"
+msgstr "Recién actualizados"
+
+#: crates/pengvin-gui/ui/mods.slint
+msgid "Alphabetical"
+msgstr "Orden alfabético"
 
 #: crates/pengvin-gui/ui/mods.slint
 msgid "Loading catalog…"
@@ -2331,6 +2343,10 @@ msgstr "+1 origen"
 #: crates/pengvin-gui/ui/mods.slint
 msgid "+{count} sources"
 msgstr "+{count} orígenes"
+
+#: crates/pengvin-gui/ui/mods.slint
+msgid "Added {when}"
+msgstr "Añadido {when}"
 
 #: crates/pengvin-gui/ui/mods.slint
 msgid "Updated {when}"
@@ -4341,6 +4357,14 @@ msgid "Traces the sun for every pixel, which takes GPU time in daylight."
 msgstr "Traza el sol para cada píxel, lo que gasta tiempo de GPU de día."
 
 #: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Places that were hidden a moment ago take light from the ground around them until their own has settled."
+msgstr "Los lugares que estaban ocultos hace un momento toman luz del suelo de alrededor hasta que la suya se estabiliza."
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Takes about 0.4 ms of GPU time at 4K."
+msgstr "Usa unos 0,4 ms de tiempo de GPU en 4K."
+
+#: apps/pengvin/src/graphics_ui/impact.rs
 msgid "Renders reflections at full detail so street signs look sharper in glass."
 msgstr "Dibuja los reflejos con todo el detalle; los letreros se ven más nítidos en el vidrio."
 
@@ -4379,6 +4403,10 @@ msgstr "Los edificios y objetos cambian de un nivel de detalle al siguiente en u
 #: apps/pengvin/src/graphics_ui/impact.rs
 msgid "The effect on FPS is very small."
 msgstr "El efecto en los FPS es muy pequeño."
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Hair looks less dotted in motion, and a little softer."
+msgstr "El pelo se ve con menos puntos en movimiento y un poco más suave."
 
 #: apps/pengvin/src/graphics_ui/impact.rs
 msgid "Hides small props earlier, so street clutter may pop in as you approach."
@@ -8089,8 +8117,8 @@ msgid "Update failed"
 msgstr "Falló la actualización"
 
 #: apps/pengvin/src/gui/view.rs
-msgid "Requires an AMD Radeon RX 9000 card on RADV."
-msgstr "Necesita una tarjeta AMD Radeon RX 9000 con RADV."
+msgid "Requires an AMD Radeon RX 7000 or RX 9000 card on RADV."
+msgstr "Necesita una tarjeta AMD Radeon RX 7000 o RX 9000 con RADV."
 
 #: apps/pengvin/src/gui/view.rs
 msgid "Install DLSSNR-AMD in Graphics Components."
@@ -8605,8 +8633,8 @@ msgid "Logs"
 msgstr "Registros"
 
 #: apps/pengvin/src/gui/view.rs
-msgid "Adjust it in Graphics settings."
-msgstr "Cámbialo en los ajustes de Gráficos."
+msgid "Adjust it in Quality of Life settings."
+msgstr "Cámbialo en los ajustes de Calidad de vida."
 
 #: apps/pengvin/src/gui/view.rs
 msgid "Update required"
@@ -9135,6 +9163,10 @@ msgstr "Efectos"
 #: apps/pengvin/src/settings/layout.rs
 msgid "Advanced"
 msgstr "Avanzado"
+
+#: apps/pengvin/src/settings/layout.rs
+msgid "Quality of Life"
+msgstr "Calidad de vida"
 
 #: apps/pengvin/src/settings/layout.rs
 msgid "Input"
@@ -9881,6 +9913,14 @@ msgid "Shows fine detail such as single leaves in sun shadows, at a lower frame 
 msgstr "Muestra detalles finos, como hojas sueltas, en las sombras del sol, con menos FPS."
 
 #: apps/pengvin/src/settings.rs
+msgid "Cleaner Uncovered Ground"
+msgstr "Suelo descubierto más limpio"
+
+#: apps/pengvin/src/settings.rs
+msgid "Less noise on shaded ground that a car or a person has just moved off."
+msgstr "Menos ruido en el suelo a la sombra que un coche o una persona acaba de dejar libre."
+
+#: apps/pengvin/src/settings.rs
 msgid "Small Objects"
 msgstr "Objetos pequeños"
 
@@ -9975,6 +10015,14 @@ msgstr "Zoom del minimapa"
 #: apps/pengvin/src/settings.rs
 msgid "Lower values show more of the map. The default is 5."
 msgstr "Valores más bajos muestran más mapa. Por defecto, 5."
+
+#: apps/pengvin/src/settings.rs
+msgid "Navigation During Calls"
+msgstr "Navegación durante las llamadas"
+
+#: apps/pengvin/src/settings.rs
+msgid "Keep the compass and GPS turn directions visible during phone calls."
+msgstr "Mantiene visibles la brújula y las indicaciones giro a giro del GPS durante las llamadas."
 
 #: apps/pengvin/src/settings.rs
 msgid "Unset, the title's own."
@@ -12378,6 +12426,14 @@ msgstr "Cambios de detalle limpios"
 #: apps/pengvin/src/settings.rs
 msgid "Shows no dots on buildings and objects while they change detail."
 msgstr "No muestra puntos en edificios y objetos mientras cambian de detalle."
+
+#: apps/pengvin/src/settings.rs
+msgid "Smoother Hair"
+msgstr "Pelo más liso"
+
+#: apps/pengvin/src/settings.rs
+msgid "Blends the dots in hair with FSR 4."
+msgstr "Mezcla los puntos del pelo con FSR 4."
 
 #: apps/pengvin/src/settings.rs
 msgid "HDR Output"

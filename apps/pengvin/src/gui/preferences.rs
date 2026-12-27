@@ -46,8 +46,36 @@ struct Stored {
     favorite_mods: std::collections::BTreeSet<String>,
     /// The Installed list shows the mods that are on first, rather than every mod by name.
     enabled_mods_first: bool,
-    /// The catalog shows what was updated last first, rather than its own order.
-    newest_mods_first: bool,
+    /// How Browse orders the catalog. It was `newest_mods_first`, on for the mods updated last.
+    #[serde(alias = "newest_mods_first", deserialize_with = "catalog_order")]
+    catalog_order: CatalogOrder,
+}
+
+/// How Browse orders the catalog.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CatalogOrder {
+    /// The mods added to it last come first.
+    #[default]
+    Added,
+    /// The mods updated last come first.
+    Updated,
+    /// By name, from A to Z.
+    Name,
+}
+
+fn catalog_order<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<CatalogOrder, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Kept {
+        Order(CatalogOrder),
+        UpdatedFirst(bool),
+    }
+    Ok(match Kept::deserialize(deserializer)? {
+        Kept::Order(order) => order,
+        Kept::UpdatedFirst(true) => CatalogOrder::Updated,
+        Kept::UpdatedFirst(false) => CatalogOrder::default(),
+    })
 }
 
 impl Default for Stored {
@@ -75,7 +103,7 @@ impl Default for Stored {
             update_source: UpdateSource::default(),
             favorite_mods: std::collections::BTreeSet::new(),
             enabled_mods_first: false,
-            newest_mods_first: false,
+            catalog_order: CatalogOrder::default(),
         }
     }
 }
@@ -316,12 +344,12 @@ impl Preferences {
         self.update(|stored| stored.enabled_mods_first = on)
     }
 
-    pub fn newest_mods_first(&self) -> bool {
-        self.stored.newest_mods_first
+    pub fn catalog_order(&self) -> CatalogOrder {
+        self.stored.catalog_order
     }
 
-    pub fn set_newest_mods_first(&mut self, on: bool) -> Result<(), Failure> {
-        self.update(|stored| stored.newest_mods_first = on)
+    pub fn set_catalog_order(&mut self, order: CatalogOrder) -> Result<(), Failure> {
+        self.update(|stored| stored.catalog_order = order)
     }
 
     pub fn snow(&self) -> bool {

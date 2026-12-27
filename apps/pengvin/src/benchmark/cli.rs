@@ -429,7 +429,12 @@ pub(super) fn launch(
         precompile::pass(&steps, wanted, Some(&unit), reporter, Some(&log), !preparing)
     };
     if preparing {
-        let done = passed? == Passed::Done;
+        let failure = match passed? {
+            Passed::Done => None,
+            Passed::Failed(why) => Some(why),
+            Passed::Interrupted => Some("shader preparation interrupted".into()),
+        };
+        let done = failure.is_none();
         let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
         let peak = if unsafe { libc::getrusage(libc::RUSAGE_CHILDREN, usage.as_mut_ptr()) } == 0 {
             (unsafe { usage.assume_init() }.ru_maxrss as u64).saturating_mul(1024)
@@ -440,7 +445,15 @@ pub(super) fn launch(
             ready: done && (wanted == Precompile::Off || precompile::ready(&steps, wanted)),
             reused, peak_ram: peak,
         });
-        return Ok(if done { ExitCode::SUCCESS } else { ExitCode::FAILURE });
+        if let Some(message) = failure {
+            run::emit(measurement::Event::Refused {
+                kind: "shader_preparation".into(),
+                code: 1,
+                message,
+            });
+            return Ok(ExitCode::FAILURE);
+        }
+        return Ok(ExitCode::SUCCESS);
     }
     let mut host = session.arm(session_id.clone(), route, cli.export.as_deref(), reporter)?;
     if let Some(trial) = trial {
@@ -521,7 +534,7 @@ pub(super) fn launch(
             (ran, None)
         }
         Ok(Passed::Interrupted) => (Ok(None), Some(Status::Cancelled)),
-        Ok(Passed::Failed) => (Ok(None), Some(Status::PrecompileFailed)),
+        Ok(Passed::Failed(_)) => (Ok(None), Some(Status::PrecompileFailed)),
         Err(failure) => {
             reporter.note(failure.message());
             (Ok(None), Some(Status::PrecompileFailed))
@@ -910,6 +923,7 @@ fn experiment_profile(config: Option<&Path>, profile: Option<&str>, card: Option
         swap_max: settings.run.swap_max.mib(),
         config,
         check_graphics: crate::settings::Settings::check_graphics,
+        regenerates: crate::settings::Settings::regenerates,
     })
 }
 #[cfg(feature = "launcher")]

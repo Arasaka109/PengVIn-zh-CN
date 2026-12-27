@@ -113,6 +113,26 @@ impl Gpu {
     pub fn device_id(&self) -> Option<u32> {
         hex(&self.device).and_then(|id| u32::try_from(id).ok())
     }
+
+    /// A Radeon's name in libdrm's table, where RADV takes it from. A line has device, revision and name.
+    pub fn radeon_name(&self) -> Option<String> {
+        let table = std::fs::read_to_string("/usr/share/libdrm/amdgpu.ids").ok()?;
+        let card = (hex(&self.device)?, hex(&self.revision)?);
+        table.lines().find_map(|line| {
+            let mut fields = line.splitn(3, ',');
+            let listed = (hex(fields.next()?)?, hex(fields.next()?)?);
+            fields.next().filter(|_| listed == card).map(|name| name.trim().to_owned())
+        })
+    }
+
+    /// The memory RADV reports as a card's own: all of it, or two thirds of what graphics that share the RAM can use.
+    pub fn radv_memory(&self, shares_ram: bool) -> Option<u64> {
+        if !shares_ram {
+            return vram(&self.sysfs);
+        }
+        let bytes = |name| read(self.sysfs.join(name))?.parse::<u64>().ok();
+        Some((bytes("mem_info_vis_vram_total")? + bytes("mem_info_gtt_total")?) * 2 / 3)
+    }
 }
 
 /// Whether an NVIDIA card has eight lanes, by its device ID: the GA107, AD106, AD107, GB206 and GB207 chips, and the

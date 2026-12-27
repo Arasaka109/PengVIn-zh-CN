@@ -304,12 +304,13 @@ fn guard() {
     let mut told: Option<(bool, u64, Instant)> = None;
     let mut limit: Option<(u64, Instant)> = None;
     let mut held = false;
+    let mut save = crate::stream_pager::startup::SaveWait::default();
     loop {
         let Some(now) = read_now(&shared.card) else {
             std::thread::sleep(LOOK_EVERY);
             continue;
         };
-        let stream = crate::stream_pager::startup::stream();
+        let stream = crate::stream_pager::startup::stream(&mut save);
         let short = guard.short(now);
         let at = Instant::now();
         if limit.is_none_or(|(_, looked)| at.duration_since(looked) >= LOOK_AT_LIMIT_EVERY) {

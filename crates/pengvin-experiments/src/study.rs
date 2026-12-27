@@ -521,7 +521,7 @@ impl Experiment {
                 data.rows.push(group[i]);
             }
         }
-        data.rows.sort_unstable_by_key(|r| r.at_us);
+        data.rows.sort_by_key(|r| r.at_us);
     }
 }
 

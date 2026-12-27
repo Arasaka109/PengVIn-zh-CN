@@ -2014,6 +2014,7 @@ impl SwapchainPresenter {
             }
         };
         drop(handing);
+        crate::frame::handed_over();
         if present_accepted(pres_res) {
             // When the generator normally owns presentation there is no present-wait
             // thread to report a mode change or a new swapchain's refresh in the menu.

@@ -1,9 +1,16 @@
 #version 450
 #extension GL_EXT_samplerless_texture_functions : require
+#extension GL_GOOGLE_include_directive : require
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(binding = 0) uniform texture2D colour;
 layout(binding = 1) uniform texture2D exposure;
+#ifdef STRANDS
+layout(binding = 2) uniform texture2D surface;
+layout(binding = 3) uniform texture2D motion;
+layout(binding = 4, rgba16f) writeonly uniform image2D steadied;
+#else
 layout(binding = 2, rgba16f) writeonly uniform image2D steadied;
+#endif
 
 const vec3 LUMA = vec3(0.2125, 0.7154, 0.0721);
 const float EXPOSED = 1024.0 / 9.6 / 4.0;
@@ -63,6 +70,10 @@ float light(vec3 c) {
 }
 #endif
 
+#ifdef STRANDS
+#include "strands.glsl"
+#endif
+
 void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy), last = textureSize(colour, 0) - 1;
     if (any(greaterThan(p, last))) return;
@@ -88,5 +99,8 @@ void main() {
         float limit = max(max(ROOM * held / weight, min(beside, GLOW / k)), 1.0 / k);
         if (l > limit) c.rgb = min(c.rgb, vec3(BRIGHTEST)) * (limit / l);
     }
+#ifdef STRANDS
+    if (hair_near(p, last)) c.rgb = strands(p, last, c.rgb);
+#endif
     imageStore(steadied, p, c);
 }

@@ -43,7 +43,7 @@ fn detail(xid: &record::Xid) -> Option<String> {
     Some(said)
 }
 
-fn driver_line(line: &str) -> Option<&str> {
+pub(super) fn driver_line(line: &str) -> Option<&str> {
     let said = match line.split_once("nouveau ") {
         Some((_, rest)) => rest.split_once(": ")?.1,
         None => line.split_once("NVRM: ")?.1,

@@ -33,8 +33,8 @@ pub struct Row {
     pub advanced: bool,
 }
 
-/// The groups, in the order both UIs list them. The pause menu shows the first five as tabs.
-pub const GROUPS: &[&str] = &["General", "Display", "Graphics", "Input", "Overlays", "System", "Discord", "Paths"];
+/// The groups, in the order both UIs list them. The pause menu shows the first six as tabs.
+pub const GROUPS: &[&str] = &["General", "Display", "Graphics", "Quality of Life", "Input", "Overlays", "System", "Discord", "Paths"];
 
 use Applies::{Live, NextLaunch};
 use Ui::{Both, Hidden, Launcher};
@@ -96,16 +96,6 @@ rows! {
         "Picture": [
             "display.gamma" Both Live,
         ],
-        "Camera and HUD": [
-            "display.fov_third_person_foot" Both Live,
-            "display.fov_third_person_vehicle" Both Live,
-            "display.fov_first_person_foot" Both Live,
-            "display.fov_first_person_vehicle" Both Live,
-            "display.hud_scale" Both Live,
-            "display.hud_placement" Both Live,
-            "display.cutscenes" Both Live,
-            "display.minimap_zoom" Both Live,
-        ],
         "HDR": [
             "display.hdr" Both NextLaunch,
             "display.hdr_peak" Both NextLaunch,
@@ -120,28 +110,7 @@ rows! {
             "display.fsr4_model" Both Live,
             "display.fsr_sharpness" Both Live,
             "display.dlss_preset" Both Live,
-            "display.ray_reconstruction" Both NextLaunch,
-            "display.ray_regeneration" Both Live,
-            "display.regeneration_quality" Both Live,
             "display.anti_aliasing" Both Live,
-        ],
-        "Neural Rendering": [
-            "display.neural_rendering" Both Live,
-            "display.neural_model" Both NextLaunch,
-            "display.neural_layers" Both NextLaunch,
-            "display.neural_style" Both Live,
-            "display.neural_style_grade" Both Live,
-            "display.neural_grade_acceleration" Both Live,
-            "display.neural_intensity" Both Live,
-            "display.neural_local_tone" Both Live,
-            "display.neural_local_structure" Both Live,
-            "display.neural_automatic_mask" Both Live,
-            "display.neural_skin_linked" Both Live,
-            "display.neural_skin_structure" Both Live,
-            "display.neural_seed_fixed" Both Live,
-            "display.neural_pre_history" Both Live,
-            "display.neural_history_f16" Both Live,
-            "display.neural_history_strength" Both Live,
         ],
         "Frame Generation": [
             "display.frame_generation" Both Live,
@@ -161,7 +130,44 @@ rows! {
             "display.ray_traced_reflections" Both Live,
             "display.ray_traced_lighting" Both Live,
             "display.ray_traced_shadows" Both Live,
+        ],
+        "Detail": [
+            "display.texture_detail" Both Live,
+            "graphics.lod_scale" Both Live,
+            "graphics.grass_lod" Both Live,
+            "display.tree_lod_distance" Both Live,
+            "display.small_objects" Both Live,
+        ],
+        "Effects": [
+            "graphics.motion_blur" Both Live,
+            "graphics.motion_blur_scale" Both Live,
+            "display.vignette" Both Live,
+            "display.depth_of_field" Both Live,
+            "display.heat_haze" Both Live,
+        ],
+        "Advanced": [
+            "display.advanced_graphics" Both Live,
+        ],
+    }
+    // Improvements PengVIn adds. The title's own options, upscaling and frame generation stay under Graphics.
+    "Quality of Life" {
+        "Camera and HUD": [
+            "display.fov_third_person_foot" Both Live,
+            "display.fov_third_person_vehicle" Both Live,
+            "display.fov_first_person_foot" Both Live,
+            "display.fov_first_person_vehicle" Both Live,
+            "display.hud_scale" Both Live,
+            "display.hud_placement" Both Live,
+            "display.cutscenes" Both Live,
+            "display.minimap_zoom" Both Live,
+            "display.phone_navigation" Both Live,
+        ],
+        "Ray Tracing": [
+            "display.ray_reconstruction" Both NextLaunch,
+            "display.ray_regeneration" Both Live,
+            "display.regeneration_quality" Both Live,
             "display.sharp_sun_shadows" Both NextLaunch,
+            "display.cleaner_uncovered_ground" Both NextLaunch,
             "display.water_filter" Both Live,
             "display.stronger_water_reflections" Both Live,
             "display.window_glass" Both Live,
@@ -175,28 +181,34 @@ rows! {
             "display.car_paint" Both Live,
             "display.car_paint_strength" Both Live,
         ],
+        "Neural Rendering": [
+            "display.neural_rendering" Both Live,
+            "display.neural_model" Both NextLaunch,
+            "display.neural_layers" Both NextLaunch,
+            "display.neural_style" Both Live,
+            "display.neural_style_grade" Both Live,
+            "display.neural_grade_acceleration" Both Live,
+            "display.neural_intensity" Both Live,
+            "display.neural_local_tone" Both Live,
+            "display.neural_local_structure" Both Live,
+            "display.neural_automatic_mask" Both Live,
+            "display.neural_skin_linked" Both Live,
+            "display.neural_skin_structure" Both Live,
+            "display.neural_seed_fixed" Both Live,
+            "display.neural_pre_history" Both Live,
+            "display.neural_history_f16" Both Live,
+            "display.neural_history_strength" Both Live,
+        ],
         "Detail": [
-            "display.texture_detail" Both Live,
-            "graphics.lod_scale" Both Live,
-            "graphics.grass_lod" Both Live,
-            "display.tree_lod_distance" Both Live,
-            "display.small_objects" Both Live,
             "display.clean_detail_changes" Both NextLaunch,
+            "display.smoother_hair" Both NextLaunch,
         ],
         "Effects": [
-            "graphics.motion_blur" Both Live,
-            "graphics.motion_blur_scale" Both Live,
-            "display.vignette" Both Live,
-            "display.depth_of_field" Both Live,
-            "display.heat_haze" Both Live,
             "display.clearer_rain" Both NextLaunch,
             "display.softer_highlights" Both NextLaunch,
             "display.fog_smoothing" Both Live,
             "display.detailed_clouds" Both NextLaunch,
             "display.colour_filter" Both Live,
-        ],
-        "Advanced": [
-            "display.advanced_graphics" Both Live,
         ],
     }
     "Input" {

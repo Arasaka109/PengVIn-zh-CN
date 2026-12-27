@@ -503,7 +503,8 @@ bool alphaTestCandidate(
         return false;
     }
     if (!tested || acc.failed >= limit) return true;
-    if (fixed_threshold && (inst_custom & 0x800000u) == 0u) return true;
+    bool rough = fixed_threshold && !RAW_REFLECTIONS;
+    if (rough && (inst_custom & 0x800000u) == 0u) return true;
 
     precise float third = (1.0 - bary.x) - bary.y;
     uint idx_slot = rawLoad1(materials, offset, 12u);
@@ -627,8 +628,8 @@ bool alphaTestCandidate(
     precise float size6 = -5.0 + (-1.0 + log2(nmin(float(int(width)), float(int(height)))));
     precise float lod7 = 7.0 + log2(twice);
     float lod = nmin(nmax(0.0, lod7), nmax(0.0, size6));
-    bool fixed_lod = fixed_threshold && (kind.x & 7u) == 3u;
-    float threshold = fixed_threshold ? 0.1 : uintBitsToFloat(rawLoad1(materials, offset, 84u));
+    bool fixed_lod = rough && (kind.x & 7u) == 3u;
+    float threshold = rough ? 0.1 : uintBitsToFloat(rawLoad1(materials, offset, 84u));
     float sample_lod = fixed_lod ? 3.0 : lod;
 
 #ifdef PENGVIN_NVK
@@ -647,7 +648,7 @@ bool alphaTestCandidate(
 
     bool kept = threshold <= alpha;
     if (!kept) {
-        acc.failed += fixed_lod && !RAW_REFLECTIONS ? limit : 1u;
+        acc.failed += fixed_lod ? limit : 1u;
     }
     return kept;
 }

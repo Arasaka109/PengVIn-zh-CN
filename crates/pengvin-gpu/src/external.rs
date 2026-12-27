@@ -11,11 +11,13 @@ use crate::vk::NativeImage;
 use crate::vk::ffi::*;
 
 pub mod camera;
+mod car_paint;
 pub mod capture;
 mod e5b9;
 pub mod every;
 pub mod fog;
 mod fog_lay;
+mod look;
 pub(crate) use fog_lay::lay as lay_fog;
 pub mod dlss;
 pub mod raw;
@@ -24,7 +26,9 @@ pub mod rr;
 mod sanitize;
 mod steady;
 mod thin;
+pub mod uncovered;
 pub mod water;
+mod window_glass;
 pub mod xess;
 
 // FidelityFX resource descriptions (the API's `ffx_api_types.h`, MIT).
@@ -65,6 +69,7 @@ pub struct Device {
 }
 
 pub use pengvin_shader::spirv::fsr4;
+pub use steady::smoother_hair;
 pub use crate::upscaler::{Image, upscaler_dispatched, upscaler_dispatches, want_fp8};
 
 pengvin_core::switch!(TENSOR_FSR = "dev.gpu.tensor_fsr", Nvk, Launch, "Runs FSR 4's INT8 convolutions on Tensor Cores.");
@@ -389,7 +394,8 @@ pub fn upscale(
     list::record_foreign(list, *b"UPSC", provider as u32, |cmd| {
         let (color_source, color, color_repaired) = match lights {
             Some(lights) => {
-                lights.record(cmd)?;
+                let hair = if fsr4 { steady::Hair::of(&color_source, depth.image, motion.image) } else { None };
+                lights.record(cmd, hair)?;
                 let color = image(&handle(&lights.steadied), FFX_R16G16B16A16_FLOAT, 0);
                 (lights.steadied, color, lights.sanitized)
             }

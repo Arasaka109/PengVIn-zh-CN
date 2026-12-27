@@ -19,7 +19,7 @@ const D4R: &str = "https://codeload.github.com/countervolts/d4r/tar.gz/5f64897f7
 const KIT: &str = "https://github.com/countervolts/d4r/releases/download/v0.2.0/d4r-0.2.0-linux.zip";
 const PROTON: &str =
     "https://github.com/GloriousEggroll/proton-ge-custom/releases/download/GE-Proton11-3/GE-Proton11-3.tar.gz";
-const NVXRT: &str = "https://codeload.github.com/HoppCX/dlssg-amd/tar.gz/784abb8c43f1d0086690fdb0406feb8958f9b88e";
+const NVXRT: &str = "https://download.pengvin.dev/sources/f19baa61171aaee0a1680719516f425507773021e1b39a2e9bc4e4f96b2af8fd.tar.gz";
 const SDK: &str = "https://raw.githubusercontent.com/NVIDIA/DLSS/9981c6350dc58c0ce21f024fd65e31e851c31689";
 
 struct SdkLibrary {
@@ -977,7 +977,7 @@ fn nvxrt() -> Download {
     Download {
         name: "dlssg-amd.tar.gz".to_owned(),
         url: NVXRT.to_owned(),
-        sha256: "1cc1e92513c3a6bd0c64def7f62fdf1db530f322a6b8306fc1305df216c480ee",
+        sha256: "f19baa61171aaee0a1680719516f425507773021e1b39a2e9bc4e4f96b2af8fd",
     }
 }
 

@@ -23,7 +23,7 @@ const BUILT: &str = ".pengvin.json";
 const REFUSED: &str = ".pengvin-refused";
 const PYTHON_MODULES: [&str; 4] = ["meson", "mako", "pyyaml", "packaging"];
 const MESON: &str = "mesonbuild.mesonmain";
-const RADV_WITHOUT_SHADERS: [&str; 17] = [
+const RADV_WITHOUT_SHADERS: [&str; 18] = [
     ":(exclude)src/amd/vulkan/pengvin_probe.h",
     ":(exclude)src/amd/vulkan/radv_cmd_buffer.c",
     ":(exclude)src/amd/vulkan/radv_cs.c",
@@ -35,6 +35,7 @@ const RADV_WITHOUT_SHADERS: [&str; 17] = [
     ":(exclude)src/util/meson.build",
     ":(exclude)src/util/ralloc.c",
     ":(exclude)src/util/region.*",
+    ":(exclude)src/util/vma.*",
     ":(exclude)src/vulkan/runtime/vk_frame_pacer.c",
     ":(exclude)src/vulkan/runtime/vk_log.c",
     ":(exclude)src/vulkan/runtime/vk_meta.c",
@@ -44,7 +45,7 @@ const RADV_WITHOUT_SHADERS: [&str; 17] = [
 ];
 /// NVK's files that only record commands, submit them, manage memory or present. A shader binary
 /// keeps none of their output: what they derive from a shader is made again each time it loads.
-const NVK_WITHOUT_SHADERS: [&str; 14] = [
+const NVK_WITHOUT_SHADERS: [&str; 15] = [
     ":(exclude)src/nouveau/vulkan/nvk_cmd_buffer.c",
     ":(exclude)src/nouveau/vulkan/nvk_cmd_chain.c",
     ":(exclude)src/nouveau/vulkan/nvk_cmd_dispatch.c",
@@ -58,6 +59,7 @@ const NVK_WITHOUT_SHADERS: [&str; 14] = [
     ":(exclude)src/nouveau/vulkan/nvk_queue.c",
     ":(exclude)src/nouveau/vulkan/nvk_um.c",
     ":(exclude)src/nouveau/vulkan/nvkmd",
+    ":(exclude)src/util/vma.*",
     ":(exclude)src/vulkan/wsi",
 ];
 const UNSET: [&str; 8] = [

@@ -76,6 +76,7 @@ const TAB_ADVANCED_ID: u32 = 0x5056_1005;
 const TAB_MODS_ID: u32 = 0x5056_1006;
 const TAB_INPUT_ID: u32 = 0x5056_1009;
 const TAB_OVERLAYS_ID: u32 = 0x5056_100b;
+const TAB_QUALITY_ID: u32 = 0x5056_100f;
 
 // Graphics strings, each base plus an index: the group of a tab and section title, the row of a title and description.
 const H_GFX_GROUP: u32 = 0x5058_0000;
@@ -112,6 +113,7 @@ menu_text! {
     H_TAB_MODS = 0x5056_0007, c"MODS";
     H_TAB_ADVANCED = 0x5056_0005, c"DIAGNOSTICS";
     H_TAB_OVERLAYS = 0x5056_0006, c"OVERLAYS";
+    H_TAB_QUALITY = 0x5056_0008, c"QUALITY OF LIFE";
     pub(super) H_EXIT_TITLE = 0x5056_0801, c"EXIT GAME";
     pub(super) H_EXIT_BODY = 0x5056_0802, c"Are you sure you want to exit the game?";
     pub(super) H_EXIT_CONFIRM = 0x5056_0803, c"CONFIRM";
@@ -158,7 +160,7 @@ menu_text! {
     H_DIS_NEED_FSR = 0x5056_0705, c"Requires AMD FSR.";
     H_DIS_BUILTIN_FIXED = 0x5056_0709, c"Requires upscaling.";
     H_DIS_NR_SETUP = 0x5056_0720, c"Install DLSSNR-AMD in Graphics Components and restart.";
-    H_DIS_NR_GPU = 0x5056_0721, c"Requires an AMD Radeon RX 9000 card on RADV.";
+    H_DIS_NR_GPU = 0x5056_0721, c"Requires an AMD Radeon RX 7000 or RX 9000 card on RADV.";
     H_DIS_NR_ORIGINAL = 0x5056_0722, c"Requires an optimized model.";
     H_DIS_NR_UPDATE = 0x5056_0723, c"Update DLSSNR-AMD in Graphics Components and restart.";
     H_DIS_FSR3_2X_ONLY = 0x5056_070b, c"This provider adds one frame per rendered frame.";

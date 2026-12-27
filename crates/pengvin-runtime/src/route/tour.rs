@@ -1030,10 +1030,14 @@ impl Machine {
             }
         }
         self.ticks += 1;
-        if self.sw.what == "tour" && !matches!(self.phase, Phase::Wait | Phase::Done) {
+        let touring = self.sw.what == "tour" && !matches!(self.phase, Phase::Wait | Phase::Done);
+        if touring {
             super::keep_police_away(self.ticks, world);
         }
         self.step(frame, world);
+        if touring && self.phase == Phase::Done {
+            world.everyone_ignores(world.player(), false);
+        }
     }
 
     fn step(&mut self, frame: u32, world: &dyn World) {

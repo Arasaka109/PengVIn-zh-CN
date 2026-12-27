@@ -23239,10 +23239,10 @@ index abb2509..daf046d 100644
                             bool schedule);
 diff --git a/src/nouveau/compiler/nak/assign_scoreboards.rs b/src/nouveau/compiler/nak/assign_scoreboards.rs
 new file mode 100644
-index 0000000..96e14e3
+index 0000000..173757a
 --- /dev/null
 +++ b/src/nouveau/compiler/nak/assign_scoreboards.rs
-@@ -0,0 +1,650 @@
+@@ -0,0 +1,668 @@
 +// Copyright © 2026 PengVIn
 +// SPDX-License-Identifier: MIT
 +
@@ -23360,7 +23360,20 @@ index 0000000..96e14e3
 +        }
 +        access.held = access.reads;
 +        access.held.clear_from(file_base(RegFile::Pred).unwrap());
-+        if !instr.op.is_uniform() {
++        // texture and image instructions read a uniform handle after they issue
++        let late = matches!(
++            &instr.op,
++            Op::Tex(_)
++                | Op::Tld(_)
++                | Op::Tld4(_)
++                | Op::Tmml(_)
++                | Op::Txd(_)
++                | Op::Txq(_)
++                | Op::SuLd(_)
++                | Op::SuSt(_)
++                | Op::SuAtom(_)
++        );
++        if !instr.op.is_uniform() && !late {
 +            access.held.clear_from(file_base(RegFile::UGPR).unwrap());
 +        }
 +        if let PredRef::Reg(reg) = &instr.pred.pred_ref {
@@ -23431,11 +23444,14 @@ index 0000000..96e14e3
 +    access: u16,
 +    overwrite: u16,
 +    keep: bool,
++    handle: bool,
 +}
 +
 +impl Plan {
 +    fn is_early(&self) -> bool {
-+        self.overwrite.saturating_add(4) < self.access
++        // a handle is free long before the result arrives
++        let margin = if self.handle { 0 } else { 4 };
++        self.overwrite.saturating_add(margin) < self.access
 +    }
 +}
 +
@@ -23598,6 +23614,8 @@ index 0000000..96e14e3
 +                            access: FAR,
 +                            overwrite: if apart { at } else { FAR },
 +                            keep: apart || access.held.intersects(&later),
++                            handle: !instrs[ip].op.is_uniform()
++                                && access.held.intersects(&RegBits::uniform()),
 +                        };
 +                        for slot in access.writes.slots() {
 +                            plan.access = plan.access.min(distance(
@@ -43676,10 +43694,10 @@ diff --git a/src/nouveau/vulkan/nvk_physical_device.h b/src/nouveau/vulkan/nvk_p
     VkPhysicalDevice,
 diff --git a/src/nouveau/vulkan/nvk_progress.c b/src/nouveau/vulkan/nvk_progress.c
 new file mode 100644
-index 0000000..62d6c83
+index 0000000..33fa247
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvk_progress.c
-@@ -0,0 +1,656 @@
+@@ -0,0 +1,745 @@
 +/*
 + * Copyright © 2026 PengVIn contributors
 + * SPDX-License-Identifier: MIT
@@ -43710,7 +43728,14 @@ index 0000000..62d6c83
 +enum word {
 +   WORD_BEGUN,
 +   WORD_ENDED,
-+   WORDS,
++};
++
++#define STARTS (2u * SLOTS)
++#define PUSHES_B ((STARTS + SLOTS) * PUSH_B)
++
++struct markers {
++   uint32_t ended;
++   uint32_t begun[SLOTS];
 +};
 +
 +struct sent_value {
@@ -43730,7 +43755,7 @@ index 0000000..62d6c83
 +struct nvk_progress {
 +   struct nvkmd_mem *words;
 +   struct nvkmd_mem *pushes;
-+   uint32_t *map;
++   struct markers *map;
 +   uint64_t sent;
 +   uint64_t ended;
 +   uint64_t first;
@@ -43739,6 +43764,7 @@ index 0000000..62d6c83
 +   uint32_t submissions;
 +   VkCommandBuffer buffers[SLOTS];
 +   uint32_t submission[SLOTS];
++   uint32_t kernel_take[SLOTS];
 +   struct sent_value values[SLOTS];
 +   uint64_t segmented;
 +   struct sent_segment segments[SEGMENTS];
@@ -43751,14 +43777,18 @@ index 0000000..62d6c83
 +   const uint8_t subc =
 +      ffs(nvk_queue_subchannels_from_engines(queue->engines)) - 1;
 +
-+   for (uint32_t slot = 0; slot < SLOTS; slot++) {
++   const uint32_t count = word == WORD_BEGUN ? STARTS : SLOTS;
++   for (uint32_t slot = 0; slot < count; slot++) {
++      const uint64_t target = addr + (word == WORD_BEGUN ?
++         offsetof(struct markers, begun) + (slot % SLOTS) * sizeof(uint32_t) :
++         offsetof(struct markers, ended));
 +      struct nv_push push;
 +      nv_push_init(&push, words + slot * PUSH_DWORDS, PUSH_DWORDS,
 +                   BITFIELD_BIT(subc));
 +      __push_mthd(&push, subc, NVC86F_SEM_ADDR_LO);
-+      P_NVC86F_SEM_ADDR_LO(&push, (uint32_t)addr >> 2);
-+      P_NVC86F_SEM_ADDR_HI(&push, addr >> 32);
-+      P_NVC86F_SEM_PAYLOAD_LO(&push, slot);
++      P_NVC86F_SEM_ADDR_LO(&push, (uint32_t)target >> 2);
++      P_NVC86F_SEM_ADDR_HI(&push, target >> 32);
++      P_NVC86F_SEM_PAYLOAD_LO(&push, word == WORD_BEGUN ? slot + 1 : slot);
 +      P_NVC86F_SEM_PAYLOAD_HI(&push, 0);
 +      P_NVC86F_SEM_EXECUTE(&push, {
 +         .operation = OPERATION_RELEASE,
@@ -43787,29 +43817,27 @@ index 0000000..62d6c83
 +      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
 +
 +   VkResult result =
-+      nvkmd_dev_alloc_mapped_mem(dev->nvkmd, &dev->vk.base, 4096, 0,
++      nvkmd_dev_alloc_mapped_mem(dev->nvkmd, &dev->vk.base,
++                                 sizeof(struct markers), 0,
 +                                 NVKMD_MEM_GART | NVKMD_MEM_COHERENT,
 +                                 NVKMD_MEM_MAP_RDWR, &progress->words);
 +   if (result != VK_SUCCESS)
 +      goto fail_alloc;
 +
 +   result = nvkmd_dev_alloc_mapped_mem(dev->nvkmd, &dev->vk.base,
-+                                       WORDS * SLOTS * PUSH_B, 0,
++                                       PUSHES_B, 0,
 +                                       NVKMD_MEM_GART, NVKMD_MEM_MAP_WR,
 +                                       &progress->pushes);
 +   if (result != VK_SUCCESS)
 +      goto fail_words;
 +
 +   progress->map = progress->words->map;
-+   memset(progress->map, 0, 4096);
-+   for (uint32_t word = 0; word < WORDS; word++) {
-+      write_releases(queue,
-+                     (uint32_t *)progress->pushes->map +
-+                        word * SLOTS * PUSH_DWORDS,
-+                     progress->words->va->addr + word * sizeof(uint64_t),
-+                     word);
-+   }
-+   nvkmd_mem_sync_map_to_gpu(progress->pushes, 0, WORDS * SLOTS * PUSH_B);
++   memset(progress->map, 0, sizeof(*progress->map));
++   uint32_t *pushes = progress->pushes->map;
++   write_releases(queue, pushes, progress->words->va->addr, WORD_BEGUN);
++   write_releases(queue, pushes + STARTS * PUSH_DWORDS,
++                  progress->words->va->addr, WORD_ENDED);
++   nvkmd_mem_sync_map_to_gpu(progress->pushes, 0, PUSHES_B);
 +
 +   queue->progress = progress;
 +   return VK_SUCCESS;
@@ -43835,11 +43863,27 @@ index 0000000..62d6c83
 +   vk_free(&dev->vk.alloc, progress);
 +}
 +
-+static uint64_t
-+reached(const struct nvk_progress *progress, enum word word, uint64_t sent)
++static bool
++began(const struct nvk_progress *progress, uint64_t number)
 +{
-+   const uint32_t slot =
-+      p_atomic_read(&progress->map[word * sizeof(uint64_t) / sizeof(uint32_t)]);
++   return p_atomic_read(&progress->map->begun[number % SLOTS]) ==
++          number % STARTS + 1;
++}
++
++static uint64_t
++last_start(const struct nvk_progress *progress, uint64_t sent)
++{
++   for (uint64_t back = 0; back < MIN2(sent, SLOTS); back++) {
++      if (began(progress, sent - back))
++         return sent - back;
++   }
++   return 0;
++}
++
++static uint64_t
++ended_at(const struct nvk_progress *progress, uint64_t sent)
++{
++   const uint32_t slot = p_atomic_read(&progress->map->ended);
 +   const uint32_t behind = (uint32_t)(sent - slot) % SLOTS;
 +
 +   return behind > sent ? 0 : sent - behind;
@@ -43848,9 +43892,7 @@ index 0000000..62d6c83
 +static bool
 +number_ended(const struct nvk_progress *progress, uint64_t number)
 +{
-+   const uint32_t slot =
-+      p_atomic_read(&progress->map[WORD_ENDED * sizeof(uint64_t) /
-+                                   sizeof(uint32_t)]);
++   const uint32_t slot = p_atomic_read(&progress->map->ended);
 +   const uint64_t sent = p_atomic_read(&progress->sent);
 +   const uint32_t behind = (uint32_t)(sent - slot) % SLOTS;
 +
@@ -43884,9 +43926,10 @@ index 0000000..62d6c83
 +release_push(const struct nvk_progress *progress, enum word word,
 +             uint64_t number)
 +{
++   const uint32_t slot = word == WORD_BEGUN ? number % STARTS :
++                         STARTS + number % SLOTS;
 +   return (struct nvkmd_ctx_exec) {
-+      .addr = progress->pushes->va->addr +
-+              (word * SLOTS + number % SLOTS) * PUSH_B,
++      .addr = progress->pushes->va->addr + slot * PUSH_B,
 +      .size_B = PUSH_B,
 +   };
 +}
@@ -43902,16 +43945,20 @@ index 0000000..62d6c83
 +   progress->submissions++;
 +}
 +
++static uint32_t
++claim_launches(struct nvk_cmd_buffer *cmd);
++
 +VkResult
 +nvk_queue_note_begun(struct nvk_queue *queue, struct nvk_cmd_buffer *cmd)
 +{
++   const uint32_t take = claim_launches(cmd);
 +   struct nvk_progress *progress = queue->progress;
 +   if (progress == NULL)
 +      return VK_SUCCESS;
 +
 +   const uint64_t number = progress->sent + 1;
 +   if (number - progress->ended >= SLOTS) {
-+      progress->ended = reached(progress, WORD_ENDED, progress->sent);
++      progress->ended = ended_at(progress, progress->sent);
 +      if (number - progress->ended >= SLOTS)
 +         return VK_SUCCESS;
 +   }
@@ -43919,6 +43966,7 @@ index 0000000..62d6c83
 +   p_atomic_set(&progress->buffers[number % SLOTS],
 +                nvk_cmd_buffer_to_handle(cmd));
 +   p_atomic_set(&progress->submission[number % SLOTS], progress->submissions);
++   p_atomic_set(&progress->kernel_take[number % SLOTS], take);
 +   p_atomic_set(&progress->sent, number);
 +   note_sent(&cmd->sent, progress, number);
 +
@@ -44048,14 +44096,31 @@ index 0000000..62d6c83
 +   const uint64_t refused = p_atomic_read(&progress->refused_from);
 +   const uint64_t sent = p_atomic_read(&progress->sent);
 +   const uint64_t last = refused != 0 ? refused - 1 : sent;
-+   const uint64_t ended = reached(progress, WORD_ENDED, sent);
++   const uint64_t ended = ended_at(progress, sent);
 +   if (ended >= last)
 +      return;
 +
++   const uint64_t begun = last_start(progress, sent);
 +   mesa_loge("NVK: lost work: queue %u of family %u ended list %" PRIu64
 +             ", began %" PRIu64 " and was given %" PRIu64,
 +             queue->vk.index_in_family, queue->vk.queue_family_index, ended,
-+             reached(progress, WORD_BEGUN, sent), last);
++             begun, last);
++   if (refused != 0)
++      mesa_loge("NVK: lost work: failed submit starts at %" PRIu64
++                ", marked through %" PRIu64, refused, sent);
++
++   uint32_t missing = 0;
++   uint64_t first = 0;
++   for (uint64_t n = sent - MIN2(sent, SLOTS) + 1; n <= MAX2(begun, ended); n++) {
++      if (began(progress, n))
++         continue;
++      if (missing == 0)
++         first = n;
++      missing++;
++   }
++   if (missing != 0)
++      mesa_loge("NVK: lost work: %u missing start markers, first at %" PRIu64,
++                missing, first);
 +
 +   const uint8_t subc_mask = nvk_queue_subchannels_from_engines(queue->engines);
 +   const uint64_t segmented = p_atomic_read(&progress->segmented);
@@ -44094,7 +44159,7 @@ index 0000000..62d6c83
 +      tell_lost_work(queue, progress);
 +}
 +
-+#define KERNEL_SLOTS 64u
++#define KERNEL_SLOTS 1024u
 +#define KERNELS_PER_BUFFER 256u
 +#define KERNEL_NAMES 1024u
 +
@@ -44105,12 +44170,30 @@ index 0000000..62d6c83
 +   uint32_t named;
 +   uint32_t next;
 +   struct {
-+      VkCommandBuffer buffer;
++      uint32_t take;
 +      uint32_t count;
 +      uint16_t kernels[KERNELS_PER_BUFFER];
 +   } slots[KERNEL_SLOTS];
 +   char names[KERNEL_NAMES][NVK_KERNEL_NAME_B];
 +};
++
++#define CLAIMED (1u << 31)
++
++static uint32_t
++claim_launches(struct nvk_cmd_buffer *cmd)
++{
++   const uint32_t take = cmd->kernel_take;
++   if (take == 0)
++      return 0;
++
++   struct nvk_kernels *kernels = p_atomic_read(&nvk_cmd_buffer_device(cmd)->kernels);
++   uint32_t *owner = &kernels->slots[take % KERNEL_SLOTS].take;
++   const uint32_t claimed = take | CLAIMED;
++   const uint32_t old = p_atomic_cmpxchg(owner, take, claimed);
++   if (old == claimed)
++      p_atomic_cmpxchg(owner, claimed, 0);
++   return old == take ? take : 0;
++}
 +
 +VkResult
 +nvk_device_init_kernels(struct nvk_device *dev)
@@ -44187,6 +44270,19 @@ index 0000000..62d6c83
 +   return at;
 +}
 +
++/* The slot address identifies the low bits of the recording. nvk_cmd_note_kernel
++ * tags the launch in the same GPU write to reject a late marker after
++ * slot reuse (#1239).
++ */
++#define LAUNCH_BITS 10u
++#define LAUNCH_MASK ((1u << LAUNCH_BITS) - 1)
++
++static uint32_t
++kernel_tag(uint32_t take)
++{
++   return (take / KERNEL_SLOTS) << LAUNCH_BITS;
++}
++
 +void
 +nvk_cmd_note_kernel(struct nvk_cmd_buffer *cmd, uint32_t kernel)
 +{
@@ -44195,45 +44291,56 @@ index 0000000..62d6c83
 +   if (kernels == NULL)
 +      return;
 +
-+   if (cmd->kernel_slot == 0) {
-+      const uint32_t slot = p_atomic_inc_return(&kernels->next) % KERNEL_SLOTS;
-+      p_atomic_set(&kernels->slots[slot].buffer, VK_NULL_HANDLE);
-+      p_atomic_set(&kernels->slots[slot].count, 0);
++   simple_mtx_lock(&kernels->mutex);
++   if (cmd->kernel_take == 0) {
++      do {
++         cmd->kernel_take = ++kernels->next & ~CLAIMED;
++      } while (cmd->kernel_take == 0);
++      const uint32_t slot = cmd->kernel_take % KERNEL_SLOTS;
++      p_atomic_set(&kernels->slots[slot].take, cmd->kernel_take);
++      kernels->slots[slot].count = 0;
 +      p_atomic_set(&kernels->map[slot], 0);
-+      p_atomic_set(&kernels->slots[slot].buffer, nvk_cmd_buffer_to_handle(cmd));
-+      cmd->kernel_slot = slot + 1;
 +   }
 +
-+   const uint32_t slot = cmd->kernel_slot - 1;
-+   const uint32_t at = kernels->slots[slot].count;
++   const uint32_t take = cmd->kernel_take;
++   const uint32_t slot = take % KERNEL_SLOTS;
++   if (p_atomic_read(&kernels->slots[slot].take) != take) {
++      simple_mtx_unlock(&kernels->mutex);
++      return;
++   }
++   const uint32_t at = kernels->slots[slot].count++;
 +   if (at < KERNELS_PER_BUFFER)
 +      kernels->slots[slot].kernels[at] = kernel;
-+   p_atomic_set(&kernels->slots[slot].count, at + 1);
-+   nvk_cmd_release_mark(cmd, kernels->words->va->addr + slot * sizeof(uint32_t),
-+                        at + 1, false);
++   simple_mtx_unlock(&kernels->mutex);
++
++   if (at < LAUNCH_MASK)
++      nvk_cmd_release_mark(cmd, kernels->words->va->addr + slot * sizeof(uint32_t),
++                           kernel_tag(take) | (at + 1), false);
 +}
 +
 +static void
-+tell_kernel(struct nvk_device *dev, struct nvk_unended_buffer *out)
++tell_kernel(struct nvk_device *dev, struct nvk_unended_buffer *out,
++            uint32_t take)
 +{
-+   const struct nvk_kernels *kernels = p_atomic_read(&dev->kernels);
-+   if (kernels == NULL || out->buffer == VK_NULL_HANDLE)
++   struct nvk_kernels *kernels = p_atomic_read(&dev->kernels);
++   if (kernels == NULL || take == 0 || out->buffer == VK_NULL_HANDLE)
 +      return;
 +
-+   for (uint32_t slot = 0; slot < KERNEL_SLOTS; slot++) {
-+      if (p_atomic_read(&kernels->slots[slot].buffer) != out->buffer)
-+         continue;
-+
-+      const uint32_t count = p_atomic_read(&kernels->slots[slot].count);
-+      const uint32_t at = p_atomic_read(&kernels->map[slot]);
-+      if (at > count || at <= out->kernel)
-+         continue;
++   const uint32_t slot = take % KERNEL_SLOTS;
++   simple_mtx_lock(&kernels->mutex);
++   const uint32_t count = kernels->slots[slot].count;
++   const uint32_t word = p_atomic_read(&kernels->map[slot]);
++   const uint32_t at = word & LAUNCH_MASK;
++   if (p_atomic_read(&kernels->slots[slot].take) == (take | CLAIMED) &&
++       (word & ~LAUNCH_MASK) == kernel_tag(take) &&
++       at > 0 && at <= count && count <= LAUNCH_MASK) {
 +      out->kernel = at;
 +      out->kernels = count;
 +      const uint32_t name = at <= KERNELS_PER_BUFFER ?
 +         kernels->slots[slot].kernels[at - 1] : 0;
 +      strcpy(out->kernel_name, kernels->names[name]);
 +   }
++   simple_mtx_unlock(&kernels->mutex);
 +}
 +
 +VKAPI_ATTR VkResult VKAPI_CALL
@@ -44254,8 +44361,8 @@ index 0000000..62d6c83
 +         .family = queue->vk.queue_family_index,
 +         .index = queue->vk.index_in_family,
 +         .sent = sent,
-+         .begun = reached(progress, WORD_BEGUN, sent),
-+         .ended = reached(progress, WORD_ENDED, sent),
++         .begun = last_start(progress, sent),
++         .ended = ended_at(progress, sent),
 +         .refused = p_atomic_read(&progress->refused_from) != 0 ?
 +                    p_atomic_read(&dev->nvkmd->refused_exec) : 0,
 +         .lost = vk_queue_is_lost(&queue->vk),
@@ -44279,20 +44386,20 @@ index 0000000..62d6c83
 +   struct nvk_progress *progress;
 +   while (told < *count && (progress = next_progress(dev, &queue)) != NULL) {
 +      const uint64_t sent = p_atomic_read(&progress->sent);
-+      const uint64_t begun = reached(progress, WORD_BEGUN, sent);
 +      const uint64_t refused = p_atomic_read(&progress->refused_from);
-+      uint64_t number = reached(progress, WORD_ENDED, sent) + 1;
++      uint64_t number = ended_at(progress, sent) + 1;
 +      for (; number <= sent && told < *count; number++) {
 +         out[told++] = (struct nvk_unended_buffer) {
 +            .buffer = p_atomic_read(&progress->buffers[number % SLOTS]),
 +            .family = queue->vk.queue_family_index,
 +            .index = queue->vk.index_in_family,
 +            .place = refused != 0 && number >= refused ? NVK_BUFFER_REFUSED :
-+                     number <= begun ? NVK_BUFFER_BEGUN : NVK_BUFFER_SENT,
++                     began(progress, number) ? NVK_BUFFER_BEGUN : NVK_BUFFER_SENT,
 +            .submission = p_atomic_read(&progress->submission[number % SLOTS]),
 +         };
 +         if (out[told - 1].place == NVK_BUFFER_BEGUN)
-+            tell_kernel(dev, &out[told - 1]);
++            tell_kernel(dev, &out[told - 1],
++                        p_atomic_read(&progress->kernel_take[number % SLOTS]));
 +      }
 +   }
 +   *count = told;
@@ -44315,7 +44422,7 @@ index 0000000..62d6c83
 +   struct nvk_progress *progress;
 +   while ((progress = next_progress(dev, &queue)) != NULL) {
 +      const uint64_t ended =
-+         reached(progress, WORD_ENDED, p_atomic_read(&progress->sent));
++         ended_at(progress, p_atomic_read(&progress->sent));
 +      const uint64_t valued = p_atomic_read(&progress->valued);
 +      const uint64_t refused = p_atomic_read(&progress->refused_from);
 +      for (uint64_t back = 0; back < MIN2(valued, SLOTS); back++) {
@@ -48145,6 +48252,185 @@ diff --git a/src/util/rust/bitview.rs b/src/util/rust/bitview.rs
      fn to_field_bits(self, bits: usize) -> u64 {
          assert!(bits == 32);
          u64::from(self.to_bits())
+diff --git a/src/util/vma.c b/src/util/vma.c
+--- a/src/util/vma.c
++++ b/src/util/vma.c
+@@ -30,6 +30,7 @@
+ 
+ struct util_vma_hole {
+    struct list_head link;
++   struct rb_node node;
+    uint64_t offset;
+    uint64_t size;
+ };
+@@ -43,11 +44,55 @@ struct util_vma_hole {
+ #define util_vma_foreach_hole_safe_rev(_hole, _heap) \
+    list_for_each_entry_safe_rev(struct util_vma_hole, _hole, &(_heap)->holes, link)
+ 
++/** The highest hole which starts at or below the offset, or NULL. */
++static struct util_vma_hole *
++util_vma_heap_hole_below(struct util_vma_heap *heap, uint64_t offset)
++{
++   struct util_vma_hole *below = NULL;
++   struct rb_node *node = heap->tree.root;
++   while (node) {
++      struct util_vma_hole *hole =
++         rb_node_data(struct util_vma_hole, node, node);
++      if (hole->offset <= offset) {
++         below = hole;
++         node = node->right;
++      } else {
++         node = node->left;
++      }
++   }
++   return below;
++}
++
++static void
++util_vma_heap_index_hole(struct util_vma_heap *heap,
++                         struct util_vma_hole *hole)
++{
++   struct rb_node *parent = NULL, *node = heap->tree.root;
++   bool left = false;
++   while (node) {
++      parent = node;
++      left = hole->offset <
++             rb_node_data(struct util_vma_hole, node, node)->offset;
++      node = left ? node->left : node->right;
++   }
++   rb_tree_insert_at(&heap->tree, parent, &hole->node, left);
++}
++
++static void
++util_vma_heap_remove_hole(struct util_vma_heap *heap,
++                          struct util_vma_hole *hole)
++{
++   list_del(&hole->link);
++   rb_tree_remove(&heap->tree, &hole->node);
++   free(hole);
++}
++
+ void
+ util_vma_heap_init(struct util_vma_heap *heap,
+                    uint64_t start, uint64_t size)
+ {
+    list_inithead(&heap->holes);
++   rb_tree_init(&heap->tree);
+    heap->free_size = 0;
+    if (size > 0)
+       util_vma_heap_free(heap, start, size);
+@@ -112,8 +157,7 @@ util_vma_hole_alloc(struct util_vma_heap *heap,
+ 
+    if (offset == hole->offset && size == hole->size) {
+       /* Just get rid of the hole. */
+-      list_del(&hole->link);
+-      free(hole);
++      util_vma_heap_remove_hole(heap, hole);
+       goto done;
+    }
+ 
+@@ -148,6 +192,7 @@ util_vma_hole_alloc(struct util_vma_heap *heap,
+     * from high to low.
+     */
+    list_addtail(&high_hole->link, &hole->link);
++   util_vma_heap_index_hole(heap, high_hole);
+ 
+  done:
+    heap->free_size -= size;
+@@ -262,25 +307,15 @@ util_vma_heap_alloc_addr(struct util_vma_heap *heap,
+     */
+    assert(offset + size == 0 || offset + size > offset);
+ 
+-   /* Find the hole if one exists. */
+-   util_vma_foreach_hole_safe(hole, heap) {
+-      if (hole->offset > offset)
+-         continue;
+-
+-      /* Holes are ordered high-to-low so the first hole we find with
+-       * hole->offset <= is our hole.  If it's not big enough to contain the
+-       * requested range, then the allocation fails.
+-       */
+-      assert(hole->offset <= offset);
+-      if (hole->size < offset - hole->offset + size)
+-         return false;
+-
+-      util_vma_hole_alloc(heap, hole, offset, size);
+-      return true;
+-   }
++   /* The highest hole at or below the offset is our hole.  If it's not big
++    * enough to contain the requested range, then the allocation fails.
++    */
++   struct util_vma_hole *hole = util_vma_heap_hole_below(heap, offset);
++   if (!hole || hole->size < offset - hole->offset + size)
++      return false;
+ 
+-   /* We didn't find a suitable hole */
+-   return false;
++   util_vma_hole_alloc(heap, hole, offset, size);
++   return true;
+ }
+ 
+ void
+@@ -303,14 +338,10 @@ util_vma_heap_free(struct util_vma_heap *heap,
+    util_vma_heap_validate(heap);
+ 
+    /* Find immediately higher and lower holes if they exist. */
+-   struct util_vma_hole *high_hole = NULL, *low_hole = NULL;
+-   util_vma_foreach_hole(hole, heap) {
+-      if (hole->offset <= offset) {
+-         low_hole = hole;
+-         break;
+-      }
+-      high_hole = hole;
+-   }
++   struct util_vma_hole *low_hole = util_vma_heap_hole_below(heap, offset);
++   struct list_head *above = low_hole ? low_hole->link.prev : heap->holes.prev;
++   struct util_vma_hole *high_hole = above == &heap->holes ? NULL :
++      list_entry(above, struct util_vma_hole, link);
+ 
+    if (high_hole)
+       assert(offset + size <= high_hole->offset);
+@@ -325,8 +356,7 @@ util_vma_heap_free(struct util_vma_heap *heap,
+    if (low_adjacent && high_adjacent) {
+       /* Merge the two holes */
+       low_hole->size += size + high_hole->size;
+-      list_del(&high_hole->link);
+-      free(high_hole);
++      util_vma_heap_remove_hole(heap, high_hole);
+    } else if (low_adjacent) {
+       /* Merge into the low hole */
+       low_hole->size += size;
+@@ -346,6 +376,7 @@ util_vma_heap_free(struct util_vma_heap *heap,
+          list_add(&hole->link, &high_hole->link);
+       else
+          list_add(&hole->link, &heap->holes);
++      util_vma_heap_index_hole(heap, hole);
+    }
+ 
+    heap->free_size += size;
+diff --git a/src/util/vma.h b/src/util/vma.h
+--- a/src/util/vma.h
++++ b/src/util/vma.h
+@@ -28,14 +28,19 @@
+ #include <stdio.h>
+ 
+ #include "list.h"
++#include "rb_tree.h"
+ 
+ #ifdef __cplusplus
+ extern "C" {
+ #endif
+ 
+ struct util_vma_heap {
++   /** Holes from the highest address to the lowest. */
+    struct list_head holes;
+ 
++   /** The same holes by offset, to find the neighbors of a freed range. */
++   struct rb_tree tree;
++
+    /** Total size of free memory. */
+    uint64_t free_size;
+ 
 diff --git a/src/vulkan/runtime/bvh/hploc_internal.comp b/src/vulkan/runtime/bvh/hploc_internal.comp
 --- a/src/vulkan/runtime/bvh/hploc_internal.comp
 +++ b/src/vulkan/runtime/bvh/hploc_internal.comp
@@ -57978,7 +58264,7 @@ index 029ecbd..6bfd3e7 100644
      idep_nvidia_headers_rs,
    ],
 diff --git a/src/nouveau/vulkan/nvk_cmd_buffer.h b/src/nouveau/vulkan/nvk_cmd_buffer.h
-index 2261c84..4e5f687 100644
+index 2261c84..fd7dcab 100644
 --- a/src/nouveau/vulkan/nvk_cmd_buffer.h
 +++ b/src/nouveau/vulkan/nvk_cmd_buffer.h
 @@ -11,6 +11,7 @@
@@ -58450,7 +58736,7 @@ index 2261c84..4e5f687 100644
 +
 +   uint64_t mark_addr;
 +   uint32_t mark_value;
-+   uint32_t kernel_slot;
++   uint32_t kernel_take;
 +
 +   struct nvk_cmd_jobs jobs;
 +   struct nvk_cmd_stage stage;
@@ -73638,7 +73924,7 @@ diff --git a/src/nouveau/vulkan/nvk_buffer_view.c b/src/nouveau/vulkan/nvk_buffe
        features |= VK_FORMAT_FEATURE_2_VERTEX_BUFFER_BIT;
  
 diff --git a/src/nouveau/vulkan/nvk_cmd_buffer.c b/src/nouveau/vulkan/nvk_cmd_buffer.c
-index 168e00a..3a7b741 100644
+index 168e00a..8166853 100644
 --- a/src/nouveau/vulkan/nvk_cmd_buffer.c
 +++ b/src/nouveau/vulkan/nvk_cmd_buffer.c
 @@ -15,6 +15,7 @@
@@ -73808,7 +74094,7 @@ index 168e00a..3a7b741 100644
 +   cmd->indirect_told = 0;
 +   cmd->synced_end = NULL;
 +   cmd->mark_addr = 0;
-+   cmd->kernel_slot = 0;
++   cmd->kernel_take = 0;
 +   memset(cmd->stats, 0, sizeof(cmd->stats));
 +   cmd->submitted = 0;
 +   nvk_cmd_forget_jobs(cmd);

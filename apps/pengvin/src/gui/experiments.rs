@@ -520,6 +520,7 @@ fn offer(
         purpose: s(purpose),
         gpu: s(gpu),
         blocked: s(row.blocked.as_deref().unwrap_or_default()),
+        restricted: row.restricted,
         estimate: s(estimate(row.seconds)),
         facts: model(facts),
     }
@@ -1840,8 +1841,33 @@ impl App {
                     .map(|row| offer(row, &gpu, profile.as_deref().unwrap_or(en("Default")), display))
                     .collect();
                 ui.set_experiments(model(rows));
+                if ui.get_error() == pengvin_experiments::session::UNREACHABLE {
+                    ui.set_error(s(""));
+                }
+                drop(state);
                 ui.set_ready(true);
                 ui.set_checking(false);
+                let resume = {
+                    let mut state = self.state.borrow_mut();
+                    state.experiments_version_mismatch = false;
+                    state.experiments_mismatch_checked_at = None;
+                    state.resume_automatic.take()
+                };
+                if let Some(limit) = resume
+                    && !ui.get_starting() && !ui.get_session().running && self.app().get_free()
+                    && self.read_access() == Access::Experiments
+                {
+                    let duration = match limit {
+                        TimeLimit::Unlimited => "unlimited".to_owned(),
+                        TimeLimit::Until(deadline) => {
+                            let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else { return };
+                            let left = deadline.saturating_sub(now.as_secs());
+                            if left < 60 { return; }
+                            left.min(43_200).to_string()
+                        }
+                    };
+                    self.experiment_command("automatic", &duration);
+                }
             }
             Event::History { rows } => {
                 if ui.get_session().running
@@ -1861,17 +1887,20 @@ impl App {
                 progress,
                 tasks,
             } => self.experiment_progress(id, &title, device, progress, tasks),
-            Event::Automatic(limit) => ui.set_session(RunStatus {
-                automatic: limit.is_some(),
-                until: s(date(limit.and_then(TimeLimit::deadline), true)),
-                ..ui.get_session()
-            }),
-            Event::Held => {
+            Event::Automatic(limit) => {
+                self.state.borrow_mut().experiments_automatic = limit;
+                ui.set_session(RunStatus {
+                    automatic: limit.is_some(),
+                    until: s(date(limit.and_then(TimeLimit::deadline), true)),
+                    ..ui.get_session()
+                });
+            }
+            Event::Held | Event::Paused { held: true } => {
                 self.experiment_timer.stop();
                 ui.set_session(RunStatus {
                     held: true,
                     stopping: false,
-                    status: s(en("Paused")),
+                    status: s(if matches!(event, Event::Held) { en("Paused") } else { en("Paused while you play") }),
                     ..ui.get_session()
                 });
                 ui.set_steps(RunSteps {
@@ -1879,7 +1908,7 @@ impl App {
                     ..ui.get_steps()
                 });
             }
-            Event::Paused | Event::Idle => {
+            Event::Paused { held: false } | Event::Idle => {
                 self.experiment_timer.stop();
                 ui.set_steps(Default::default());
                 ui.set_active(Default::default());
@@ -1887,15 +1916,26 @@ impl App {
                 ui.set_session(RunStatus {
                     automatic: session.automatic,
                     until: session.until,
-                    status: s(if matches!(event, Event::Paused) {
-                        en("Paused while you play")
-                    } else {
-                        ""
-                    }),
+                    status: s(if matches!(event, Event::Idle) { "" } else { en("Paused while you play") }),
                     ..Default::default()
                 });
+                if matches!(event, Event::Idle) {
+                    self.check_experiment_update();
+                }
+            }
+            Event::VersionMismatch { message } => {
+                if ui.get_checking() {
+                    ui.set_ready(false);
+                }
+                let mut state = self.state.borrow_mut();
+                state.experiments_version_mismatch = true;
+                state.resume_automatic = None;
+                drop(state);
+                ui.set_error(s(message));
+                ui.set_checking(false);
             }
             Event::Error { message } => {
+                self.state.borrow_mut().experiments_version_mismatch = false;
                 if ui.get_checking() {
                     ui.set_ready(false);
                 }
@@ -1906,15 +1946,39 @@ impl App {
                 self.read_access();
                 self.dismiss_experiment_detail();
                 self.experiments.borrow_mut().take();
+                let mut state = self.state.borrow_mut();
+                state.experiments_version_mismatch = false;
+                state.experiments_automatic = None;
+                state.resume_automatic = None;
+                drop(state);
+                ui.set_session(Default::default());
                 self.experiment_event(Event::Idle);
                 ui.set_ready(false);
                 ui.set_starting(false);
                 ui.set_checking(false);
-                ui.set_session(Default::default());
                 ui.set_error(s(message));
             }
         }
     }
+
+    /// With Auto Update on, looks for a build the experiments server accepts. Installing it is Auto Update's own work.
+    fn check_experiment_update(&self) {
+        const RECHECK: std::time::Duration = std::time::Duration::from_secs(600);
+        let mut state = self.state.borrow_mut();
+        if !state.experiments_version_mismatch
+            || !state.preferences.auto_update()
+            || !matches!(state.preferences.update_source().host, crate::install::Host::Radicle)
+            || state.activity != super::Activity::Idle
+            || state.notices.check == super::Check::Checking
+            || state.experiments_mismatch_checked_at.is_some_and(|at| at.elapsed() < RECHECK)
+        {
+            return;
+        }
+        state.experiments_mismatch_checked_at = Some(std::time::Instant::now());
+        drop(state);
+        self.check_updates(super::CheckMode::AutoUpdate);
+    }
+
     /// The card picked on Experiments if it is still here, else every card in turn.
     pub(super) fn picked_cards(&self) -> Vec<(u32, u32)> {
         let state = self.state.borrow();
@@ -1954,10 +2018,18 @@ impl App {
     }
     pub(super) fn close_experiments(&self) {
         if let Some(session) = self.experiments.borrow_mut().take() {
+            let mut state = self.state.borrow_mut();
+            state.resume_automatic = None;
+            state.experiments_automatic = None;
+            state.experiments_version_mismatch = false;
+            drop(state);
             session.close();
         }
     }
     pub(super) fn experiment_command(&self, kind: &str, value: &str) {
+        if matches!(kind, "stop" | "hold" | "run" | "automatic") {
+            self.state.borrow_mut().resume_automatic = None;
+        }
         if self.privacy().get_blocked() || self.lab().get_intro() {
             return;
         }

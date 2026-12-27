@@ -1,6 +1,9 @@
-use std::io::{ErrorKind, Write};
+use std::io::{ErrorKind, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 use pengvin_core::paths;
 use pengvin_linux::priority::{FOLDERS, socket};
@@ -41,6 +44,8 @@ pub enum State {
 pub struct Status {
     pub state: State,
     pub other: Option<String>,
+    /// Whether `other` is managed by `scx_loader` or `scx.service` and will be paused while playing.
+    pub pauses: bool,
 }
 
 pub fn docks() -> bool {
@@ -80,6 +85,123 @@ fn other() -> Option<String> {
     Some(format!("scx_{short}"))
 }
 
+fn run_bounded(mut command: Command, timeout: Duration) -> Option<(std::process::ExitStatus, Vec<u8>)> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .process_group(0);
+    let mut child = command.spawn().ok()?;
+    let deadline = Instant::now() + timeout;
+    let kill_reap = |child: &mut Child| {
+        let pgid = child.id() as libc::pid_t;
+        if pgid > 0 {
+            // SAFETY: child was spawned with `process_group(0)`.
+            unsafe { libc::kill(-pgid, libc::SIGKILL) };
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    };
+    let mut stdout = match child.stdout.take() {
+        Some(stdout) => stdout,
+        None => {
+            kill_reap(&mut child);
+            return None;
+        }
+    };
+    let fd = stdout.as_raw_fd();
+    let mut bytes = Vec::new();
+    let mut chunk = [0u8; 256];
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            drop(stdout);
+            kill_reap(&mut child);
+            return None;
+        }
+        let timeout_ms = remaining.as_millis().min(i32::MAX as u128).max(1) as libc::c_int;
+        let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+        // SAFETY: `pfd` points to a valid single `pollfd`.
+        let ready = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+        if ready == 0 {
+            drop(stdout);
+            kill_reap(&mut child);
+            return None;
+        }
+        if ready < 0 {
+            if std::io::Error::last_os_error().kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            drop(stdout);
+            kill_reap(&mut child);
+            return None;
+        }
+        match stdout.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                bytes.extend_from_slice(&chunk[..n]);
+                if bytes.len() >= 4096 {
+                    break;
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => {
+                drop(stdout);
+                kill_reap(&mut child);
+                return None;
+            }
+        }
+    }
+    drop(stdout);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some((status, bytes)),
+            Err(_) => return None,
+            Ok(None) if Instant::now() >= deadline => {
+                kill_reap(&mut child);
+                return None;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+        }
+    }
+}
+
+fn managed_scx() -> bool {
+    const TIMEOUT: Duration = Duration::from_secs(1);
+    let mut busctl = tool::on_host("busctl");
+    busctl.args([
+        "--auto-start=no",
+        "--",
+        "get-property",
+        "org.scx.Loader",
+        "/org/scx/Loader",
+        "org.scx.Loader",
+        "CurrentScheduler",
+        "SchedulerMode",
+        "CurrentSchedulerArgs",
+    ]);
+    let loader = run_bounded(busctl, TIMEOUT)
+        .filter(|(status, _)| status.success())
+        .is_some_and(|(_, out)| {
+            let text = String::from_utf8_lossy(&out);
+            let mut lines = text.lines();
+            let name = lines
+                .next()
+                .and_then(|line| line.trim().strip_prefix("s \""))
+                .and_then(|s| s.strip_suffix('"'))
+                .unwrap_or("");
+            let has_mode = lines.next().is_some_and(|line| line.trim().starts_with("u "));
+            let has_args = lines.next().is_some_and(|line| line.trim().starts_with("as "));
+            !name.is_empty() && name != "unknown" && has_mode && has_args
+        });
+    if loader {
+        return true;
+    }
+    let mut systemctl = tool::on_host("systemctl");
+    systemctl.args(["is-active", "--quiet", "scx.service"]);
+    run_bounded(systemctl, TIMEOUT).is_some_and(|(status, _)| status.success())
+}
+
 pub fn status() -> Status {
     let host = tool::host();
     let ready = Path::new("/sys/kernel/sched_ext").is_dir()
@@ -90,13 +212,17 @@ pub fn status() -> Status {
     if !ready {
         return Status::default();
     }
+    let installed_release = installed(&host);
     let state = match listens() {
         false => State::Off,
-        true if installed(&host).is_none() => State::Old,
+        true if installed_release.is_none() => State::Old,
         true if !known(&host) => State::Off,
         true => State::On,
     };
-    Status { state, other: other() }
+    let other = other();
+    let supports_pause = bundled() >= 4 && (state == State::Off || installed_release.is_some_and(|v| v >= 4));
+    let pauses = other.is_some() && supports_pause && managed_scx();
+    Status { state, other, pauses }
 }
 
 pub enum Asked {

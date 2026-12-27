@@ -825,7 +825,7 @@ fn begin_rendering(
     color_clears: &[Option<VkClearValue>; 8],
     depth_clear: Option<(u32, VkClearValue)>,
 ) {
-    if rtvs.len() == 6 && crate::external::dlss::guides::enabled() {
+    if rtvs.len() == 6 && crate::external::dlss::guides::tracks() {
         track_materials(rtvs, dsv);
     }
     let color_count = rtvs.len().min(8);
@@ -4196,7 +4196,7 @@ impl CommandList {
         if role == Role::FogOver {
             return self.lay_fog(pso, call);
         }
-        let after = matches!(role, Role::Fog(_) | Role::FogRays(_));
+        let after = matches!(role, Role::Fog(_) | Role::FogRays(_)) || matches!(role, Role::Light(light) if rr::smooths(light));
         if after {
             self.dispatch_here(pso, None, call);
         }

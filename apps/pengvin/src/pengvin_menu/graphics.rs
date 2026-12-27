@@ -96,8 +96,9 @@ pub(super) fn listed() -> &'static [&'static str] {
 /// Whether `key` changes anything with what the menu holds now, as in the launcher.
 pub(super) fn offered(key: &str) -> bool {
     use super::config::draft;
-    use pengvin_gpu::{settings::FsrMotion, vk::dlssg::Shown};
-    use settings::FrameGeneration;
+    use pengvin_game::resolution::Upscaler;
+    use pengvin_gpu::{host_rt::parts::Part, settings::FsrMotion, vk::dlssg::Shown};
+    use settings::{FrameGeneration, RayTracing};
     let settings = settings::get();
     let mut display = settings.display.clone();
     display.upscaler = super::gpu_caps::upscaler(draft::upscaler_backend());
@@ -114,6 +115,14 @@ pub(super) fn offered(key: &str) -> bool {
             draft::traces_shadows()
                 && (super::page::reconstructs_rays() || draft::ray_regeneration() && settings.supports_ray_regeneration())
                 && !picked_low("graphics.rt_directional_shadows")
+        }
+        "display.smoother_hair" => display.upscaler == Upscaler::Fsr4,
+        "display.cleaner_uncovered_ground" => {
+            display.ray_tracing = RayTracing::at(draft::ray_tracing());
+            [display.ray_traced_reflections, display.ray_traced_lighting, display.ray_traced_shadows] = [0, 1, 2].map(draft::ray_traced);
+            display.ray_tracing_parts_off() & Part::Lighting.bit() == 0
+                && !super::page::reconstructs_rays()
+                && !(draft::ray_regeneration() && display.can_regenerate() && settings.supports_ray_regeneration())
         }
         "display.frame_generation_guard" => display.frame_generation != FrameGeneration::Off,
         "display.fsr_paced" => fsr && !many && !display.hud && !motion,
@@ -264,7 +273,7 @@ pub(super) fn applied(key: &str) -> Option<Option<toml::Value>> {
 }
 
 pub(super) fn apply_live(key: &'static str, value: Option<&toml::Value>) {
-    if matches!(key, "display.hud_placement" | "display.cutscenes" | "title.achievement_popups" | "input.controller_icons" | "audio.mute" | "input.mouse_invert_y" | "input.background_gamepad" | "input.nintendo_by_label") || key.starts_with("input.buttons.") {
+    if matches!(key, "display.hud_placement" | "display.cutscenes" | "display.phone_navigation" | "title.achievement_popups" | "input.controller_icons" | "audio.mute" | "input.mouse_invert_y" | "input.background_gamepad" | "input.nintendo_by_label") || key.starts_with("input.buttons.") {
         if let Ok(mut applied) = APPLIED.lock() {
             applied.insert(key, value.cloned());
         }
@@ -286,6 +295,7 @@ pub(super) fn apply_live(key: &'static str, value: Option<&toml::Value>) {
             pengvin_hle::modules::audio::sink::mute(on);
             pengvin_game::haptics::set_audio_muted(on);
         }
+        "display.phone_navigation" => pengvin_game::phone_navigation::set_enabled(on),
         "input.mouse_invert_y" => rico::mouse_tune::invert_y(on),
         "input.background_gamepad" => pengvin_hle::modules::set_background_gamepad(on),
         "input.nintendo_by_label" => pengvin_linux::input::set_switch_labels(value.and_then(toml::Value::as_bool) != Some(false)),

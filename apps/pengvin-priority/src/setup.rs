@@ -33,6 +33,7 @@ fn service() -> String {
          ExecStart={PROGRAM} serve\n\
          ExecStopPost={PROGRAM} closed\n\
          RuntimeDirectory=pengvin-priority-%i\n\
+         RuntimeDirectoryPreserve=yes\n\
          CapabilityBoundingSet={ALLOWED}\n\
          NoNewPrivileges=yes\n\
          OOMScoreAdjust=-900\n\
@@ -164,6 +165,7 @@ pub fn update(program: &[u8]) -> Result<(), String> {
 
 pub fn remove(user: u32) -> Result<(), String> {
     let _ = systemctl(&["stop", &unit(user, "service")]);
+    let _ = fs::remove_dir(format!("/run/pengvin-priority-{user}"));
     if Path::new(SOCKET).exists() {
         systemctl(&["disable", "--now", &unit(user, "socket")])?;
     }

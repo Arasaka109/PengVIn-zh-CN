@@ -45,6 +45,7 @@ pub(super) struct Seen {
     pub reserve: u64,
     pub spilled: u64,
     pub geometry: u64,
+    pub working_room: u64,
 }
 
 impl Seen {
@@ -53,11 +54,11 @@ impl Seen {
     }
 
     pub(super) fn squeezed(&self) -> bool {
-        self.free < self.headroom / 2
+        self.free < (self.headroom / 2).max(self.working_room)
     }
 
     pub(super) fn relieved(&self) -> bool {
-        self.free >= self.headroom / 4 * 3
+        self.free >= (self.headroom / 4 * 3).max(self.working_room)
     }
 
     pub(super) fn spare(&self) -> u64 {
@@ -95,6 +96,7 @@ struct Done {
     packed: (u64, u64),
     left: (u64, u64),
     emptied: u64,
+    targets_returned: u64,
     refused: u64,
 }
 
@@ -155,8 +157,14 @@ impl Homes {
         let Some(room) = self.ctx.measured_heap(self.heap) else {
             return false;
         };
-        let seen = self.look(front, room);
-        crate::um::textures_wait(seen.spilled);
+        let mut seen = self.look(front, room);
+        if seen.short() && crate::vk::shared_targets::any() {
+            let returned = crate::vk::shared_targets::return_unclaimed();
+            self.done.targets_returned += returned;
+            if returned != 0 && let Some(room) = self.ctx.measured_heap(self.heap) {
+                seen.free = room.free;
+            }
+        }
         let now = Instant::now();
         self.tell(front, seen, now);
         self.settle(front, seen, now);
@@ -181,12 +189,15 @@ impl Homes {
     fn look(&self, front: &Front, room: HeapBudget) -> Seen {
         let blocks = front.hosts.heap().stats();
         let kept = front.model.kept_stats().map_or(0, |kept| kept.kept_spilled_bytes);
+        let spilled = (blocks.spilled_used_bytes + blocks.spilled_own_bytes).saturating_sub(kept);
+        crate::um::textures_wait(spilled, blocks.block_bytes);
         Seen {
             free: room.free,
             headroom: room.headroom,
             reserve: room.reserve,
-            spilled: (blocks.spilled_used_bytes + blocks.spilled_own_bytes).saturating_sub(kept),
+            spilled,
             geometry: crate::um::waiting_for_card(),
+            working_room: crate::um::working_room(),
         }
     }
 
@@ -216,13 +227,18 @@ impl Homes {
         }
         let heap = front.hosts.heap();
         let blocks = heap.stats();
-        let most = (blocks.block_bytes.saturating_sub(blocks.used_bytes) / DRAIN_EACH).clamp(1, DRAINS) as usize;
+        let needed = if squeezed { seen.working_room.saturating_sub(seen.free).div_ceil(BLOCK) } else { 0 };
+        let packing = blocks.block_bytes.saturating_sub(blocks.used_bytes) / DRAIN_EACH;
+        let most = packing.max(needed).clamp(1, DRAINS) as usize;
         while self.drains.len() < most {
             let loads = heap.loads();
             let draining: Vec<Load> = self.drains.iter().map(|drain| drain.load).collect();
             let fits = victim(&loads, &draining, |block| self.drained.contains_key(&block)).map(|load| (load, false));
-            // Textures leave the card one block at a time.
-            let leave = squeezed && !self.drains.iter().any(|drain| drain.to_ram);
+            let leave = squeezed && if needed == 0 {
+                !self.drains.iter().any(|drain| drain.to_ram)
+            } else {
+                self.drains.len() < needed as usize
+            };
             let least = || loads.iter().copied().filter(|load| !self.drained.contains_key(&load.block)).min_by_key(|load| load.used);
             let Some((load, to_ram)) = fits.filter(|_| TEXTURE_COMPACT.on()).or_else(|| leave.then(least).flatten().map(|load| (load, true))) else {
                 return;
@@ -273,7 +289,7 @@ impl Homes {
     fn bring_back(&mut self, front: &Front, seen: Seen, left: &mut u64) -> bool {
         let mut away = front.model.resting(|t| t.spilled() && t.settled());
         away.sort_unstable_by_key(|(_, t)| Reverse(t.born()));
-        let to = MoveTo::Card { spare: seen.spare() };
+        let to = MoveTo::Card { spare: crate::um::texture_return_spare(seen.headroom, seen.spare()) };
         let mut unfit = HashMap::new();
         let (mut tries, mut refused, mut moved) = (0, 0, false);
         for (handle, from) in away {
@@ -342,6 +358,9 @@ impl Homes {
             targets_shared = shared.images,
             targets_shared_mb = mb(shared.asked),
             targets_shared_hold_mb = mb(shared.blocks),
+            targets_shared_occupied_mb = mb(shared.occupied),
+            targets_shared_unclaimed_mb = mb(shared.unclaimed),
+            targets_shared_returned_mb = mb(done.targets_returned),
             title_memory_under_images_mb = self.covered.map_or(0, |(_, bytes)| mb(bytes)),
             geometry_in_ram_mb = mb(seen.geometry),
             textures_in_ram_mb = mb(seen.spilled),

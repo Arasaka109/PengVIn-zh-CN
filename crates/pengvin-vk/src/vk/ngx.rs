@@ -645,6 +645,7 @@ impl Discovery {
             api,
             device,
             reconstruction: false,
+            capabilities: None,
         };
         let caps = optional(sr.parameters(api.capabilities))?;
         let _lock = lock();
@@ -659,6 +660,8 @@ impl Discovery {
             reconstruction = sr.reconstruction,
             "NGX: native DLSS Super Resolution available"
         );
+        // Re-entering GetCapabilityParameters during feature creation can abort in NGX (#1257).
+        sr.capabilities = Some(caps);
         Some(sr)
     }
 }
@@ -667,10 +670,12 @@ pub struct Device {
     pub reconstruction: bool,
     api: &'static Api,
     device: VkDevice,
+    capabilities: Option<Parameters>,
 }
 
 impl Drop for Device {
     fn drop(&mut self) {
+        drop(self.capabilities.take());
         let _lock = lock();
         let mut remaining = 0;
         unsafe { (self.api.shutdown)(self.device, &mut remaining) };
@@ -785,9 +790,8 @@ impl Device {
     }
 
     pub fn allocated_bytes(&self, reconstruction: bool) -> Option<u64> {
-        let caps = self.parameters(self.api.capabilities).ok()?;
         let _lock = lock();
-        let p = caps.map();
+        let p = self.capabilities.as_ref()?.map();
         let name = if reconstruction { c"DLSSDGetStatsCallback" } else { c"DLSSGetStatsCallback" };
         // SAFETY: NGX_DLSS_GET_STATS uses the capability map's stats callback.
         unsafe { p.call(name)? };
@@ -795,9 +799,8 @@ impl Device {
     }
 
     pub fn render_range(&self, desc: Create) -> Option<[[u32; 2]; 2]> {
-        let caps = self.parameters(self.api.capabilities).ok()?;
         let _lock = lock();
-        let p = caps.map();
+        let p = self.capabilities.as_ref()?.map();
         let name = if desc.reconstruction {
             c"DLSSDOptimalSettingsCallback"
         } else {

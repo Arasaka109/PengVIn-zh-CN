@@ -8,6 +8,7 @@ mod registry;
 pub mod runtime;
 pub mod settings;
 pub mod slot2;
+pub mod start_heaps;
 mod title_thread;
 
 pub use host::HostPolicy;

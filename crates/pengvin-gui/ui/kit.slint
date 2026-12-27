@@ -201,6 +201,8 @@ export component Pressable inherits FocusScope {
     in property <length> feedback-radius: Ink.control-radius;
     in property <bool> focus-ring: true;
     callback activate();
+    // A ring shows once the keyboard moves the focus, as it does for a controller.
+    focus-gained(reason) => { if reason == FocusReason.tab-navigation { Ink.focus-visible = true; } }
     key-pressed(event) => {
         if root.enabled && (event.text == Key.Return || event.text == " ") { root.activate(); return accept; }
         reject
@@ -1040,6 +1042,7 @@ export component Select inherits Pressable {
 }
 
 export component Slider inherits FocusScope {
+    focus-gained(reason) => { if reason == FocusReason.tab-navigation { Ink.focus-visible = true; } }
     in property <float> value;
     in property <float> minimum: 0;
     in property <float> maximum: 1;

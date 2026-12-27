@@ -11,6 +11,7 @@ mod graphics_ui;
 #[cfg(feature = "launcher")]
 mod gui;
 mod heat_haze;
+mod identity;
 mod input;
 mod inspect;
 #[cfg(feature = "launcher")]
@@ -39,6 +40,7 @@ mod setup;
 mod shaders;
 mod shared_memory;
 mod slot2;
+mod start_heaps;
 #[cfg(feature = "launcher")]
 mod space;
 mod stream_pager;

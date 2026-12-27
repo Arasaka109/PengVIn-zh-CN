@@ -147,6 +147,7 @@ struct Block {
     kind: u32,
     size: u64,
     placed: Vec<Placed>,
+    idle: bool,
 }
 
 impl Drop for Block {
@@ -168,7 +169,9 @@ impl Drop for Share {
         let Some(index) = state.blocks.iter().position(|block| block.memory == self.memory) else {
             return;
         };
-        let placed = &mut state.blocks[index].placed;
+        let block = &mut state.blocks[index];
+        block.idle = false;
+        let placed = &mut block.placed;
         placed.retain_mut(|placed| {
             placed.waits |= placed.id == self.id;
             placed.id != self.id || placed.planned == plan
@@ -184,17 +187,42 @@ pub struct Held {
     pub images: u64,
     pub asked: u64,
     pub blocks: u64,
+    pub occupied: u64,
+    pub unclaimed: u64,
 }
 
 pub fn held() -> Held {
-    state().blocks.iter().fold(Held::default(), |sum, block| {
-        let images = block.placed.iter().filter(|placed| !placed.waits);
-        Held {
-            images: sum.images + images.clone().count() as u64,
-            asked: sum.asked + images.map(|placed| placed.to - placed.from).sum::<u64>(),
-            blocks: sum.blocks + block.size,
+    let mut held = Held::default();
+    let mut spans = Vec::new();
+    for block in &state().blocks {
+        held.blocks += block.size;
+        spans.clear();
+        for image in block.placed.iter().filter(|p| !p.waits) {
+            held.images += 1;
+            held.asked += image.to - image.from;
+            spans.push((image.from, image.to));
         }
-    })
+        if spans.is_empty() {
+            held.unclaimed += block.size;
+        }
+        spans.sort_unstable();
+        let mut end = 0;
+        for &(from, to) in &spans {
+            held.occupied += to.saturating_sub(end.max(from));
+            end = end.max(to);
+        }
+    }
+    held
+}
+
+pub fn return_unclaimed() -> u64 {
+    let Ok(mut state) = STATE.try_lock() else { return 0 };
+    let gone: Vec<_> = state.blocks.extract_if(.., |block| {
+        let empty = block.placed.iter().all(|p| p.waits);
+        std::mem::replace(&mut block.idle, empty) && empty
+    }).collect();
+    drop(state);
+    gone.iter().map(|block| block.size).sum()
 }
 
 fn state() -> MutexGuard<'static, State> {
@@ -280,7 +308,7 @@ fn fit(ctx: &'static VkContext, state: &mut State, one: Wanted, waits: bool) -> 
         None => {
             let bytes = BLOCK.max(size);
             let memory = allocate(ctx, bytes, kind)?;
-            blocks.push(Block { ctx, memory, kind, size: bytes, placed: Vec::new() });
+            blocks.push(Block { ctx, memory, kind, size: bytes, placed: Vec::new(), idle: false });
             (blocks.len() - 1, 0)
         }
     };

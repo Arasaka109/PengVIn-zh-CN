@@ -2163,9 +2163,9 @@ fn join_wanted(shared: &Arc<Shared>, wanted: &[Vec<u32>], updates: &mpsc::Receiv
     }
     shared.total.fetch_add(count, Ordering::Relaxed);
     shared.counts.work_total.fetch_add(count as u64 * JOINED_WORK, Ordering::Relaxed);
-    families.iter().flat_map(|family| family.parts()).for_each(compiler::submit);
     let joined = Arc::new(AtomicUsize::new(0));
     for family in families {
+        family.parts().for_each(compiler::submit);
         let (one, joined) = (Arc::clone(shared), Arc::clone(&joined));
         compiler::submit(move || {
             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| family.make())) {
@@ -3916,7 +3916,7 @@ fn shadow_jobs(programs: &Programs, made: &mut HashSet<ObjectKey>) -> Vec<Job> {
     }
     let gfx = super::backend::shader_target().gfx;
     let candidates = programs.uses.iter().enumerate().flat_map(|(i, u)| {
-        let colors = matches!(gfx, pengvin_shader::HostGfx::Gfx11 | pengvin_shader::HostGfx::Gfx12) && u.targets.count != 0 && u.targets.topology_type == 0;
+        let colors = matches!(gfx, pengvin_shader::HostGfx::Gfx10_3 | pengvin_shader::HostGfx::Gfx11 | pengvin_shader::HostGfx::Gfx12) && u.targets.count != 0 && u.targets.topology_type == 0;
         if u.kind != first_use::GRAPHICS || !(colors || u.targets.mesh_pass(gfx)) || u.targets.mesh_statistics
             || u.targets.masked && u.targets.count == 0
         {

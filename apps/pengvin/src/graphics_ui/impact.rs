@@ -281,6 +281,10 @@ pub fn lookup(key: &str) -> Option<Impact> {
             en("Keeps leaves, railings and wires apart in the shadows they cast in sunlight."),
             en("Traces the sun for every pixel, which takes GPU time in daylight."),
         ),
+        "display.cleaner_uncovered_ground" => (
+            en("Places that were hidden a moment ago take light from the ground around them until their own has settled."),
+            en("Takes about 0.4 ms of GPU time at 4K."),
+        ),
         "display.window_glass" => (
             en("Reflections in windows get the waves, haze and smears of real glass."),
             en("Takes a little GPU time, most where windows fill the picture."),
@@ -335,6 +339,10 @@ pub fn lookup(key: &str) -> Option<Impact> {
             en("Buildings and objects swap one detail level for the next in a single step, so a swap can be easier to notice."),
             en("The effect on FPS is very small."),
         ),
+        "display.smoother_hair" => (
+            en("Hair looks less dotted in motion, and a little softer."),
+            en("The effect on FPS is very small."),
+        ),
         "display.small_objects" => (
             en("Hides small props earlier, so street clutter may pop in as you approach."),
             en("Skipping small objects can ease CPU and GPU load in busy scenes."),
@@ -368,7 +376,7 @@ pub fn lookup(key: &str) -> Option<Impact> {
             en("Uses no extra GPU time."),
         ),
         "display.fog_smoothing" => (
-            en("Filter evens out the blocky pattern in fog and smoke. On AMD cards it also keeps them off the edges of what stands in them, and Full renews them in every frame wherever they change, so moving light breaks up less."),
+            en("Filter evens out the blocky pattern in fog and smoke. On AMD cards, and on RTX 20 to 40 with NVK, it also keeps them off the edges of what stands in them. Full, for AMD cards, also renews them in every frame wherever they change, so moving light breaks up less."),
             en("Filter costs very little GPU time. Full uses more, in clear weather too and most of all in fog."),
         ),
         "display.detailed_clouds" => (

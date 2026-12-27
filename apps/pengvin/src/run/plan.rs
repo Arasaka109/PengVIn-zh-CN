@@ -3,6 +3,7 @@ use std::io::Read;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Mutex;
 
 use pengvin_core::config::{Source, en};
 use pengvin_core::mesa::Driver as MesaDriver;
@@ -14,7 +15,7 @@ use pengvin_linux::input::pad;
 use super::bus::Bus;
 use super::driver::{Driver, Gpu, NVIDIA_CACHE, NVIDIA_CACHE_COMPATIBILITY};
 use super::failure::{At, Failure};
-use super::spec::driver_variable;
+use super::spec::{self, driver_variable};
 use crate::settings::{Decided, Family, FastShaders, Launch, Resolved, Settings};
 
 pub const GAME_EXE: &str = "game_scarlett_master.exe";
@@ -309,7 +310,10 @@ pub enum Note {
     Graphics(crate::setup::Step, String),
     Hud,
     HudCrashed,
+    /// Nothing limits the title's memory: there is no systemd user session.
     Memory,
+    /// Nothing limits the title's memory, and what systemd said when it was asked to.
+    MemoryRefused(String),
     Settings(String),
     /// Resizable BAR is off on the card the run lands on.
     Rebar(String),
@@ -549,7 +553,8 @@ impl Note {
             | Self::Files(_, text)
             | Self::DamagedFiles(_, text)
             | Self::Bink(text)
-            | Self::Runtime(_, _, text) => text,
+            | Self::Runtime(_, _, text)
+            | Self::MemoryRefused(text) => text,
             Self::Hud => "hud: display.hud is on but MangoHud is not installed: the title runs with no overlay",
             Self::HudCrashed => "hud: MangoHud closed the title in the last session",
             Self::Memory => "memory: no systemd user session available to set a separate limit",
@@ -796,6 +801,36 @@ fn recording_cores() -> usize {
     host.cores(&placement.render).len()
 }
 
+/// What systemd said when a launch last asked it for a memory limit and it refused.
+static REFUSED: Mutex<Option<String>> = Mutex::new(None);
+
+/// The note of the last launch, for a list that is drawn too often to ask systemd each time.
+pub fn memory_refused() -> Option<Note> {
+    REFUSED.lock().unwrap_or_else(|e| e.into_inner()).clone().map(Note::MemoryRefused)
+}
+
+/// Whether systemd limits the title's memory, asked before a launch counts on it. Without a limit the title still starts,
+/// but not as root.
+fn limited(notes: &mut Vec<Note>) -> Result<bool, Failure> {
+    let session = !notes.iter().any(|note| matches!(note, Note::Memory));
+    let refused = session.then(spec::try_limit).and_then(Result::err);
+    if let Some(why) = &refused {
+        tracing::warn!("systemd refused a memory limit: {why}");
+    }
+    let limited = session && refused.is_none();
+    if !limited && pengvin_linux::sys::euid() == 0 {
+        let why = match &refused {
+            Some(why) => format!("systemd refused the memory limit: {why}"),
+            None => "There is no systemd user session to limit the title's memory.".into(),
+        };
+        return Err(Failure::Config(format!("Start PengVIn as your own user, not as root. {why}")));
+    }
+    *REFUSED.lock().unwrap_or_else(|e| e.into_inner()) =
+        refused.map(|why| format!("memory: the title runs without a limit, because systemd refused it: {why}"));
+    notes.extend(memory_refused());
+    Ok(limited)
+}
+
 impl Plan {
     pub fn inspect(
         settings: &Settings,
@@ -906,7 +941,8 @@ impl Plan {
         let gpus = super::driver::gpus();
         let driver = Driver::choose(&resolved.settings, &gpus);
         let bus = Bus::chosen(&gpus, resolved.settings.driver.gpu.map(|card| (card.vendor, card.device)));
-        let (game, notes) = Self::inspect(&resolved.settings, &resolved.file, &driver, bus.as_ref())?;
+        let (game, mut notes) = Self::inspect(&resolved.settings, &resolved.file, &driver, bus.as_ref())?;
+        let scope = limited(&mut notes).map_err(|failure| vec![failure])?;
         let settings = resolved.settings.clone();
         let recording_defaulted = matches!(resolved.origins.of("experiments.recording_threads"), Source::Default)
             && matches!(resolved.origins.of("experiments.recording_async_compute"), Source::Default);
@@ -927,7 +963,6 @@ impl Plan {
         });
         let exe = std::env::current_exe().at("this program's own file").map_err(|failure| vec![failure])?;
         let stamp = stamp(&game, &driver, &gpus, &settings, &decided).map_err(|failure| vec![failure])?;
-        let scope = !notes.iter().any(|note| matches!(note, Note::Memory));
         let available = available_mib();
         let ram_mib = crate::shared_memory::meminfo_mib("MemTotal");
         let reserve = title_reserve(

@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{Provenance, RunId};
+use crate::identity::{WITHHELD, identity_secrets, without_identity};
 use crate::run::driver::{self, Driver, Gpu};
 use crate::settings::{Decided, Family, FrameGeneration, Resolved, Settings};
 
@@ -482,6 +483,7 @@ fn setting_rule(key: &str) -> Option<Rule> {
         | "display.full_reflections"
         | "display.planar_car_mirrors"
         | "display.sharp_sun_shadows"
+        | "display.cleaner_uncovered_ground"
         | "display.smooth_reflection_shadows"
         | "display.sharp_reflection_shadows"
         // Exports from before display.regeneration_quality carry this key; they stay readable.
@@ -497,6 +499,7 @@ fn setting_rule(key: &str) -> Option<Rule> {
         | "display.detailed_clouds"
         | "display.car_paint"
         | "display.clean_detail_changes"
+        | "display.smoother_hair"
         | "display.depth_of_field"
         | "display.neural_automatic_mask"
         | "display.neural_skin_linked"
@@ -506,6 +509,7 @@ fn setting_rule(key: &str) -> Option<Rule> {
         | "display.neural_grade_acceleration"
         | "display.neural_history_f16"
         | "display.neural_rendering"
+        | "display.phone_navigation"
         | "display.hud"
         | "display.hdr"
         | "display.load_ray_tracing"
@@ -695,8 +699,6 @@ fn fact(text: Option<String>, secrets: &[String]) -> Option<String> {
         .then(|| redacted.replace(WITHHELD, "[withheld]"))
 }
 
-const WITHHELD: char = '\0';
-
 fn merge_withheld(text: &str) -> String {
     let mut merged = String::with_capacity(text.len());
     let mut gap = String::new();
@@ -718,55 +720,6 @@ fn merge_withheld(text: &str) -> String {
         }
     }
     merged + &gap
-}
-
-/// Marks each whole-word, case-insensitive occurrence of a secret as withheld; `zen` in `zen1` stays.
-fn without_identity(text: &str, secrets: &[String]) -> String {
-    let mut text = text.to_owned();
-    let mut secrets: Vec<&str> = secrets.iter().map(String::as_str).collect();
-    // Longest first, so `arch.local` goes whole rather than leaving `.local` after `arch`.
-    secrets.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
-    for secret in secrets {
-        if secret.is_empty() {
-            continue;
-        }
-        loop {
-            let lower = text.to_ascii_lowercase();
-            let bytes = lower.as_bytes();
-            let hit = lower.match_indices(secret).find(|&(start, _)| {
-                (start == 0 || !bytes[start - 1].is_ascii_alphanumeric())
-                    && bytes
-                        .get(start + secret.len())
-                        .is_none_or(|next| !next.is_ascii_alphanumeric())
-            });
-            match hit {
-                Some((start, _)) => text.replace_range(start..start + secret.len(), &WITHHELD.to_string()),
-                None => break,
-            }
-        }
-    }
-    text
-}
-
-pub(crate) fn identity_secrets() -> Vec<String> {
-    let mut secrets: Vec<String> = ["USER", "LOGNAME", "HOSTNAME"]
-        .into_iter()
-        .filter_map(|key| std::env::var(key).ok())
-        .collect();
-    if let Ok(hostname) = std::fs::read_to_string("/proc/sys/kernel/hostname") {
-        secrets.push(hostname);
-    }
-    let secrets: Vec<String> = secrets.into_iter().map(|text| text.trim().to_ascii_lowercase()).collect();
-    let labels: Vec<String> = secrets
-        .iter()
-        .filter(|name| name.contains('.'))
-        .flat_map(|name| name.split('.').map(str::to_owned))
-        .collect();
-    secrets
-        .into_iter()
-        .chain(labels)
-        .filter(|text| !text.is_empty())
-        .collect()
 }
 
 /// The build's dirty state, baked in beside the revision. Reading the tree here would describe an

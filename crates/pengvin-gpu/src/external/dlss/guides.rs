@@ -13,7 +13,7 @@ use crate::vk::ngx::{NgxImageViewInfoVk, Reconstruction};
 use crate::vk::{NativeImage, VkContext, dlssg};
 use pengvin_probe::MutexGuard;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 pengvin_core::switch!(
     ONE_GUIDE_PASS = "dev.gpu.rr_one_guide_pass", NvidiaAndNvk, Live,
@@ -21,6 +21,9 @@ pengvin_core::switch!(
 );
 
 static USERS: AtomicUsize = AtomicUsize::new(0);
+/// The frame from which on nobody has asked for the materials.
+static ASKED: AtomicU64 = AtomicU64::new(0);
+const ASKED_FRAMES: u64 = 30;
 static MATERIALS: Mutex<VecDeque<Material>> = Mutex::new(VecDeque::new());
 const VIEWS: usize = 4;
 
@@ -54,6 +57,15 @@ impl Drop for Tracking {
 
 pub(crate) fn enabled() -> bool {
     USERS.load(Ordering::Relaxed) != 0
+}
+
+/// Tracks the materials of the next frames, for one that asks again in every frame it needs them.
+pub(crate) fn ask() {
+    ASKED.store(crate::frame::current() + ASKED_FRAMES, Ordering::Relaxed);
+}
+
+pub(crate) fn tracks() -> bool {
+    enabled() || crate::frame::current() < ASKED.load(Ordering::Relaxed)
 }
 
 #[derive(Clone, Copy)]
