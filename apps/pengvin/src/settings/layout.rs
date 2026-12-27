@@ -283,7 +283,7 @@ rows! {
             "title.console" Launcher NextLaunch,
             "title.affinity" Launcher NextLaunch,
             "title.docked_power" Launcher NextLaunch,
-            "driver.vulkan" Hidden NextLaunch,
+            "driver.vulkan" Launcher NextLaunch,
             "driver.gpu" Hidden NextLaunch,
             "driver.env" Hidden NextLaunch,
             "dev.compute_lanes" Launcher NextLaunch,

@@ -1115,7 +1115,7 @@ pub fn button_line(title: &str, to: Button, label: &str) -> String {
 pengvin_core::section! {
     pub struct Driver / DriverLayer {
         #[title = "Vulkan Driver"]
-        #[help = "Auto uses RADV on AMD and picks NVK or the proprietary driver on NVIDIA."]
+        #[help = "Auto picks the driver for your card. NVK on NVIDIA’s Kernel Driver is an experiment and needs NVIDIA’s open kernel modules 620."]
         pub vulkan: Vulkan = Vulkan::Auto,
         #[title = "Graphics Card"]
         #[help = "The card to play on, as vendor:device in hex, e.g. 1002:744c."]
@@ -1153,6 +1153,8 @@ pub enum Vulkan {
     Auto,
     Radv,
     Host,
+    /// NVK also where NVIDIA's own kernel driver holds the card.
+    Nvk,
     Manifest { icd: Place, family: Family },
 }
 
@@ -1160,6 +1162,7 @@ pengvin_core::choices!(open Vulkan {
     Vulkan::Auto => "Auto",
     Vulkan::Radv => "Patched RADV",
     Vulkan::Host => "NVIDIA Driver",
+    Vulkan::Nvk => "NVK on NVIDIA’s Kernel Driver",
 });
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1180,6 +1183,7 @@ impl Serialize for Vulkan {
             Self::Auto => serializer.serialize_str("auto"),
             Self::Radv => serializer.serialize_str("radv"),
             Self::Host => serializer.serialize_str("host"),
+            Self::Nvk => serializer.serialize_str("nvk"),
             Self::Manifest { icd, family } => Manifest { icd, family: *family }.serialize(serializer),
         }
     }
@@ -1199,7 +1203,7 @@ impl<'de> Deserialize<'de> for Vulkan {
             Named(String),
             Manifest(Manifest),
         }
-        let expected = "\"auto\", \"radv\", \"host\", or { icd = \"/path/to/icd.json\", family = \"radv\" | \"nvidia\" }";
+        let expected = "\"auto\", \"radv\", \"host\", \"nvk\", or { icd = \"/path/to/icd.json\", family = \"radv\" | \"nvidia\" }";
         let raw = Raw::deserialize(deserializer).ok();
         // An untagged enum's own error only says that no variant matched.
         match raw.ok_or_else(|| serde::de::Error::custom(format!("expected {expected}")))? {
@@ -1207,6 +1211,7 @@ impl<'de> Deserialize<'de> for Vulkan {
                 "auto" => Ok(Self::Auto),
                 "radv" => Ok(Self::Radv),
                 "host" => Ok(Self::Host),
+                "nvk" => Ok(Self::Nvk),
                 _ => Err(serde::de::Error::custom(format!("`{name}` is not {expected}"))),
             },
             Raw::Manifest(Manifest { icd, family }) => Ok(Self::Manifest { icd, family }),

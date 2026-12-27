@@ -2023,14 +2023,18 @@ impl VkBackend {
         Some(std::sync::Arc::new(image))
     }
 
-    pub(super) fn plan_sharing(&self, targets: Vec<(u64, crate::resource::ResourceDesc, crate::vk::shared_targets::Member)>) {
+    pub(super) fn plan_sharing(&self, targets: Vec<(u64, u64, crate::resource::ResourceDesc, crate::vk::shared_targets::Member)>) {
         let mut needs = std::collections::HashMap::new();
-        let wanted = targets.into_iter().filter_map(|(va, desc, member)| {
+        let wanted = targets.into_iter().filter_map(|(va, room, desc, member)| {
             let key = (desc.dimension, desc.width, desc.height, desc.depth_or_array_size, desc.mip_levels, desc.format, desc.sample_count, desc.flags);
             let needs = *needs.entry(key).or_insert_with(|| {
                 crate::vk::NativeImage::query_memory_requirements(self.ctx, &Self::native_image_desc(&desc)?, false).ok()
             });
-            Some(crate::vk::shared_targets::Wanted { va, needs: needs?, member })
+            let needs = needs?;
+            let bound = needs.size <= room
+                && va.is_multiple_of(needs.alignment.max(1))
+                && Self::native_image_desc(&desc).is_some_and(|img_desc| self.lies_in_title_pool(&desc, &img_desc, (va, room)));
+            (!bound).then_some(crate::vk::shared_targets::Wanted { va, needs, member })
         });
         crate::vk::shared_targets::plan(self.ctx, wanted.collect());
     }
@@ -2141,13 +2145,7 @@ impl VkBackend {
             })
     }
 
-    fn create_native_image_placed(
-        &self,
-        desc: &crate::resource::ResourceDesc,
-        place: Option<(u64, u64)>,
-        by_level: bool,
-    ) -> Option<(Arc<crate::vk::NativeImage>, &'static str)> {
-        let img_desc = Self::native_image_desc(desc)?;
+    fn held_for_the_card(&self, desc: &crate::resource::ResourceDesc, img_desc: &crate::vk::NativeImageDesc) -> bool {
         let private_depth = (matches!(self.ctx.host().shader_facts.nvk_shader_version, 6 | 7) || crate::vk::memory::compresses_depth(self.ctx))
             && desc.flags & 2 != 0
             && img_desc.image_type == crate::vk::ffi::VK_IMAGE_TYPE_2D
@@ -2156,7 +2154,41 @@ impl VkBackend {
             && img_desc.samples == 1
             && u64::from(img_desc.width) * u64::from(img_desc.height) >= 512 * 512
             && crate::resource::console_linear_row_pitch(desc).is_none();
-        let reason = if private_depth || targets_on_card::kept_off_title_address(desc) {
+        private_depth || targets_on_card::kept_off_title_address(desc)
+    }
+
+    /// Whether a target may lie in the title's own pool instead of memory of ours that it shares with others: the pool
+    /// is on the card anyway, and the title lays its targets over each other there. Not where targets stay out of the
+    /// title's memory to be compressed.
+    fn lies_in_title_pool(&self, desc: &crate::resource::ResourceDesc, img_desc: &crate::vk::NativeImageDesc, (va, room): (u64, u64)) -> bool {
+        self.ctx.driver_id == crate::vk::ffi::VK_DRIVER_ID_MESA_NVK
+            && !targets_on_card::on()
+            && !self.held_for_the_card(desc, img_desc)
+            && crate::um::title_pages_on_card(va as usize, room as usize)
+    }
+
+    pub(super) fn create_native_image_in_title_pool(
+        &self,
+        desc: &crate::resource::ResourceDesc,
+        place: Option<(u64, u64)>,
+    ) -> Option<(Arc<crate::vk::NativeImage>, &'static str)> {
+        let img_desc = Self::native_image_desc(desc)?;
+        if !self.lies_in_title_pool(desc, &img_desc, place?) {
+            return None;
+        }
+        let (image, reason) = self.bind_native_image(desc, img_desc, place).ok()?;
+        targets_on_card::note(desc, &image, reason);
+        Some((image, reason))
+    }
+
+    fn create_native_image_placed(
+        &self,
+        desc: &crate::resource::ResourceDesc,
+        place: Option<(u64, u64)>,
+        by_level: bool,
+    ) -> Option<(Arc<crate::vk::NativeImage>, &'static str)> {
+        let img_desc = Self::native_image_desc(desc)?;
+        let reason = if self.held_for_the_card(desc, &img_desc) {
             "held_for_the_card"
         } else {
             match self.bind_native_image(desc, img_desc, place) {
@@ -3162,7 +3194,7 @@ mod targets_on_card {
     use crate::vk::NativeImage;
     use crate::vk::memory::{ImageUse, note_image_created};
 
-    fn on() -> bool {
+    pub(super) fn on() -> bool {
         crate::vk::VkContext::global().is_ok_and(crate::vk::memory::targets_on_card)
     }
 

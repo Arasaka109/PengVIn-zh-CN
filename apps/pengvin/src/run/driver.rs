@@ -23,6 +23,11 @@ const WIDE_CACHE_RELEASE: u32 = 580;
 const NVIDIA_OLDEST: u32 = 615;
 // NVIDIA's Vulkan developer drivers got the extension long before the releases did.
 const NVIDIA_DEVELOPER: &str = "595.44.";
+/// The branch of NVIDIA's open kernel modules that NVK's own path to them is written for: another one lays its
+/// requests out differently.
+const NVK_ON_NVIDIA: &str = "620.";
+/// Its frame times must not count as NVK's on Nouveau.
+pub(crate) const NO_BENCHMARK_ON_NVIDIA: &str = "NVK on NVIDIA’s kernel driver can’t run benchmarks yet.";
 const NVIDIA_GENERATOR: &str = "__GL_B730C21A";
 const NVIDIA_COMPILER: &str = "__GL_F9092C03";
 const NVIDIA_COMPILER_RELEASE: u32 = 620;
@@ -191,10 +196,11 @@ impl Ngx {
         let driver = (!nvk).then(|| nvidia_release().unwrap_or_default());
         // PCI enumeration includes unbound cards and cards held by another kernel driver
         // (such as vfio-pci). Only cards bound to the selected driver are visible to NGX.
-        let kernel = if nvk { "nouveau" } else { "nvidia" };
+        // NVK runs on Nouveau and on NVIDIA's own kernel driver.
+        let kernels: &[&str] = if nvk { &["nouveau", "nvidia"] } else { &["nvidia"] };
         let cards = gpus
             .iter()
-            .filter(|gpu| gpu.vendor == NVIDIA && kernel_driver(gpu).as_deref() == Some(kernel))
+            .filter(|gpu| gpu.vendor == NVIDIA && kernel_driver(gpu).is_some_and(|name| kernels.contains(&name.as_str())))
             .filter_map(|gpu| {
                 let device = gpu.device_id()?;
                 if nvk {
@@ -433,6 +439,8 @@ impl Driver {
             Vulkan::Radv => Self::radv(settings),
             Vulkan::Host if has_nvidia() => nvidia("driver.vulkan"),
             Vulkan::Host => named(Family::Radv, patched, "no NVIDIA GPU for driver.vulkan = host"),
+            Vulkan::Nvk if has_nvidia() => named(Family::Nvidia, Some(settings.paths.nvk_icd()), "driver.vulkan"),
+            Vulkan::Nvk => named(Family::Radv, patched, "no NVIDIA GPU for driver.vulkan = nvk"),
             Vulkan::Manifest { icd, family } => named(*family, Some(icd.to_path_buf()), "driver.vulkan"),
             Vulkan::Auto => {
                 match settings.driver.gpu.map(|card| card.vendor) {
@@ -468,6 +476,22 @@ impl Driver {
         }
     }
 
+    /// Whether NVK runs the title while NVIDIA's own kernel driver holds the card.
+    pub fn nvk_on_nvidia(&self, settings: &Settings, gpus: &[Gpu]) -> bool {
+        self.mesa(settings) == Some(MesaDriver::Nvk)
+            && self.selected_gpu(settings, gpus).and_then(kernel_driver).as_deref() == Some("nvidia")
+    }
+
+    /// The kernel modules that hold the card, where NVK can't run on them: another branch, or the closed ones.
+    pub fn unfit_modules(&self, settings: &Settings) -> Option<String> {
+        if settings.driver.vulkan != Vulkan::Nvk || !self.nvk_on_nvidia(settings, &gpus()) {
+            return None;
+        }
+        let version = nvidia_module().unwrap_or_default();
+        let open = nvidia_version_text().is_some_and(|text| text.contains("Open Kernel Module"));
+        (!open || !version.starts_with(NVK_ON_NVIDIA)).then_some(version)
+    }
+
     /// The version of NVIDIA's own driver, picked in the settings and too old for the title. Auto leads to NVK instead.
     pub fn outdated(&self, settings: &Settings) -> Option<String> {
         let version = nvidia_module().filter(|version| !version.starts_with(NVIDIA_DEVELOPER))?;
@@ -478,6 +502,9 @@ impl Driver {
     pub fn problem(&self, settings: &Settings) -> Option<String> {
         if let Some(version) = self.outdated(settings) {
             return Some(format!("NVIDIA driver {version} is too old. Install {NVIDIA_OLDEST} or newer."));
+        }
+        if let Some(version) = self.unfit_modules(settings) {
+            return Some(format!("NVK on NVIDIA's kernel driver needs NVIDIA's open kernel modules {NVK_ON_NVIDIA}x, not {version}."));
         }
         let icd = self.icd.as_ref()?;
         if icd.is_file() {

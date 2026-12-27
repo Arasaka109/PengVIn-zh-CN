@@ -619,8 +619,8 @@ pub struct ShaderOptions {
     pub softer: u8,
     /// Alpha-test the leaves the sun shadow rays meet, as the PS5 Pro does (`sun_alpha`).
     pub sun_alpha: bool,
-    /// That test reads the texture at its full size, not at the size of the sun's cone. For shadows nothing blurs, where
-    /// the cone's many rays make the softness.
+    /// That test reads the texture at its full size, not at the size of the sun's cone. For a trace with a ray for
+    /// every pixel, where the many rays make the softness.
     pub sun_alpha_full: bool,
     pub raw_reflections: bool,
     pub order: Option<Order>,

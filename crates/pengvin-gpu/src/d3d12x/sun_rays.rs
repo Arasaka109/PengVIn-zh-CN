@@ -111,10 +111,9 @@ pub(super) fn shipped_id(id: u32) -> u32 {
     PROGRAMS.get().map_or(id, |programs| programs.shipped_id(id))
 }
 
-/// Whether the program with this id traces a ray for every pixel, enough to show each leaf as its texture draws it. Under
-/// AMD Ray Regeneration it keeps the title's cone.
+/// Whether the program with this id traces a ray for every pixel, enough to show each leaf as its texture draws it.
 pub(super) fn every_pixel(id: u32) -> bool {
-    PROGRAMS.get().filter(|programs| programs.raw).is_some_and(|programs| programs.ids.contains(&id) || programs.filtered_ids.contains(&id))
+    PROGRAMS.get().is_some_and(|programs| programs.ids.contains(&id) || programs.filtered_ids.contains(&id))
 }
 
 /// The trace that keeps the title's history and blur, for a raw one.

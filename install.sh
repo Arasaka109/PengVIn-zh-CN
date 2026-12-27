@@ -140,7 +140,11 @@ require_build_tools() {
 start_node() {
   [[ $sources == false && $started == false ]] || return 1
   started=true
-  setsid --wait timeout 30 "$rad" node start </dev/null >/dev/null 2>&1 9>&-
+  # The node outlives a switch of the graphics driver. If it inherits one of the driver's fences, the kernel crashes when it ends.
+  (
+    for file in /proc/"$BASHPID"/fd/*; do file=${file##*/}; ((file < 3)) || exec {file}>&-; done
+    exec setsid --wait timeout 30 "$rad" node start </dev/null >/dev/null 2>&1
+  )
 }
 
 # A developer's own host instead of Radicle: its main and unstable branches are kept in a bare mirror, unsigned.

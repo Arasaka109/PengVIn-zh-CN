@@ -883,6 +883,9 @@ fn experiment_profile(config: Option<&Path>, profile: Option<&str>, card: Option
     }
     let cards = run::driver::gpus();
     let driver = run::driver::Driver::choose(settings, &cards);
+    if driver.nvk_on_nvidia(settings, &cards) {
+        anyhow::bail!(run::driver::NO_BENCHMARK_ON_NVIDIA);
+    }
     let gpu = settings
         .driver
         .gpu

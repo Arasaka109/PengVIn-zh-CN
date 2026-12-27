@@ -25,8 +25,8 @@ pub use own::{copy_from, copy_to};
 pub(crate) use read::title;
 pub use read::{Unmapped, read, read_rows32, read_slots32, read_words, readable, shown, shown_any, shown_runs};
 pub use table::{
-    Access, Anonymous, Around, Claim, Info, Kind, Owner, PAGE, Pages, Pin, Place, Refused, Released, Reservation, Row,
-    SPACE, Source, State, Store, Table, around, claim, close, commit, decommit, hold,
+    Access, Anonymous, Around, Claim, Info, Kind, Moving, Owner, PAGE, Pages, Pin, Place, Refused, Released, Reservation, Row,
+    SPACE, Source, State, Store, Table, around, claim, close, commit, decommit, has_page, hold, hold_writes,
     holds, map, map_unpublished, next_reservation, page_back, page_gone, pin, protect,
     publish, query, ram, release, reservation, reserve, rows, showing, shown_bytes, store,
     transact, unmap, window, with_table_held,

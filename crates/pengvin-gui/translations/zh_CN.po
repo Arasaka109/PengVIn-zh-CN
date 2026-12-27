@@ -14166,3 +14166,19 @@ msgstr "采样"
 #: crates/rico/src/settings.rs
 msgid "Arrows D-pad"
 msgstr "方向键映射十字键"
+
+#: apps/pengvin/src/gui/view.rs
+msgid "Needs NVIDIA’s open kernel modules 620, not {version}."
+msgstr "需要 NVIDIA 开源内核模块 620，当前版本为 {version}。"
+
+#: apps/pengvin/src/gui/view.rs
+msgid "Experiment: NVK on NVIDIA’s kernel driver. Slower than on Nouveau so far."
+msgstr "实验功能：NVK 运行在 NVIDIA 内核驱动上。目前比在 Nouveau 上慢。"
+
+#: apps/pengvin/src/settings.rs
+msgid "Auto picks the driver for your card. NVK on NVIDIA’s Kernel Driver is an experiment and needs NVIDIA’s open kernel modules 620."
+msgstr "“自动”会按显卡选择驱动。“NVK（NVIDIA 内核驱动）”是实验功能，需要 NVIDIA 开源内核模块 620。"
+
+#: apps/pengvin/src/settings.rs
+msgid "NVK on NVIDIA’s Kernel Driver"
+msgstr "NVK（NVIDIA 内核驱动）"

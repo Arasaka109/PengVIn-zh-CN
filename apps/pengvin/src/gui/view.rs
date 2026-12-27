@@ -48,6 +48,8 @@ pub struct Loaded {
     pub neural_installed: bool,
     pub native_dlss: bool,
     pub preview: Option<Stage>,
+    /// NVK runs the title while NVIDIA's own kernel driver holds the card.
+    pub nvk_on_nvidia: bool,
     /// The firmware folder that a card runs much slower without after the switch, when the system lacks it.
     pub slower_without: Option<String>,
     /// How the card the title runs on reaches the CPU, when it hangs off a PCIe link.
@@ -73,7 +75,7 @@ pub struct Snapshot {
 impl Loaded {
     /// Whether the card runs the driver the NVIDIA preview put it on, so there is one to go back from.
     pub fn preview_driver(&self) -> bool {
-        self.driver.mesa(&self.resolved.settings) == Some(pengvin_core::mesa::Driver::Nvk)
+        self.driver.mesa(&self.resolved.settings) == Some(pengvin_core::mesa::Driver::Nvk) && !self.nvk_on_nvidia
     }
 }
 
@@ -107,6 +109,10 @@ impl Snapshot {
                     _ => true,
                 });
             }
+            // Whoever picked another driver than the card's own gets back here.
+            if resolved.settings.driver.vulkan == settings::Vulkan::Auto && !gpus.iter().any(|gpu| gpu.vendor == pengvin_core::gpu::NVIDIA) {
+                entries.retain(|entry| entry.key != "driver.vulkan");
+            }
             if !crate::priority::docks() {
                 entries.retain(|entry| entry.key != "title.docked_power");
             }
@@ -117,6 +123,7 @@ impl Snapshot {
                 neural_installed: pengvin_gpu::vk::dlssnr::installed(&resolved.settings.paths.dlssnr(), neural.is_some_and(driver::rdna3)),
                 native_dlss: driver.dlss_files(&resolved.settings, &gpus).native,
                 preview,
+                nvk_on_nvidia: driver.nvk_on_nvidia(&resolved.settings, &gpus),
                 slower_without: (preview == Some(Stage::Switch)).then(|| nouveau::slower_without(&gpus)).flatten(),
                 entries,
                 resettable,
@@ -299,6 +306,12 @@ fn entries(resolved: &Resolved, mut entries: Vec<Entry>, connectors: &[pengvin_l
                     rico::settings::KeyBinds::File(path) if settings::binding_file(path).is_err() => en("File missing or invalid."),
                     _ => "",
                 };
+            }
+            // Auto picks it for the cards it runs on.
+            "driver.vulkan" if resolved.settings.driver.vulkan != settings::Vulkan::Radv => {
+                if let Shape::Choice { options, .. } = &mut entry.shape {
+                    options.retain(|option| option.value.as_str() != Some("radv"));
+                }
             }
             "display.render_scale" => entry.help = en("Custom scale for built-in TAAU (0.5 to 1.0)."),
             "game" => entry.help = "",
@@ -715,6 +728,11 @@ pub fn checks(snapshot: &Snapshot) -> Vec<CheckItem> {
             item.detail_value = s(version);
             return item;
         }
+        if matches!(problem, Failure::Driver(_)) && let Some(version) = loaded.driver.unfit_modules(settings) {
+            let mut item = check(settings::title("driver.vulkan"), en("Needs NVIDIA’s open kernel modules 620, not {version}.").to_owned(), Mark::Problem, unpick);
+            item.detail_value = s(version);
+            return item;
+        }
         let (title, detail, action) = match problem {
             Failure::Game(_) => {
                 let detail = match &settings.game {
@@ -876,7 +894,10 @@ pub fn checks(snapshot: &Snapshot) -> Vec<CheckItem> {
                 item
             }
             None => {
-                let (driver, mark) = driver(loaded.driver.family);
+                let (driver, mark) = match loaded.nvk_on_nvidia {
+                    true => (en("Experiment: NVK on NVIDIA’s kernel driver. Slower than on Nouveau so far."), Mark::Note),
+                    false => driver(loaded.driver.family),
+                };
                 let action = if loaded.preview_driver() { CheckAction::NvidiaDriver } else { CheckAction::None };
                 check(settings::title("driver.vulkan"), driver.to_owned(), mark, action)
             }

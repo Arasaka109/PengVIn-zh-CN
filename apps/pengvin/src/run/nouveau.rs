@@ -10,6 +10,7 @@ use std::process::{Child, Command, Stdio};
 use pengvin_core::config::en;
 use pengvin_gpu::vk::cuda::{Architecture, chip_of_device};
 
+use super::desktop;
 use super::driver::{Gpu, NVIDIA};
 use crate::setup::firmware::{self, Firmware};
 use crate::setup::nouveau::{Module as Built, NEWER_FIRMWARE_PROFILE, TRUSTED, newer_firmware_version, running, version};
@@ -49,7 +50,7 @@ impl Module {
             Self::Patched => "NVK can share the title's memory with this card.".to_owned(),
             Self::Older => "NVK can share the title's memory with this card, but its Nouveau module is from another PengVIn version.".to_owned(),
             Self::Standard => "NVK needs the patched Nouveau module to share the title's memory.".to_owned(),
-            Self::Other(name) if name == "nvidia" => "The card runs NVIDIA's own driver: NVK needs the Nouveau module.".to_owned(),
+            Self::Other(name) if name == "nvidia" => "The card runs NVIDIA's own driver: NVK runs beside it as an experiment, without the Nouveau module.".to_owned(),
             Self::Other(name) => format!("The card runs the {name} kernel driver: NVK needs the Nouveau module."),
             Self::Unbound => "No kernel driver runs the card: NVK needs the Nouveau module.".to_owned(),
             Self::Unreadable => "The card runs Nouveau, but PengVIn could not ask which module it is.".to_owned(),
@@ -478,7 +479,7 @@ fn matches_glob(glob: &str, name: &str) -> bool {
 /// The variables of the desktop's session: its compositor's, where they can be read, as the launcher may have some of
 /// its own.
 fn session() -> HashMap<String, String> {
-    compositor()
+    desktop::compositor()
         .and_then(|pid| std::fs::read(format!("/proc/{pid}/environ")).ok())
         .map(|environ| {
             String::from_utf8_lossy(&environ)
@@ -492,15 +493,6 @@ fn session() -> HashMap<String, String> {
 
 fn own() -> HashMap<String, String> {
     std::env::vars_os().map(|(name, value)| (name.to_string_lossy().into_owned(), value.to_string_lossy().into_owned())).collect()
-}
-
-fn compositor() -> Option<i32> {
-    let socket = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")?).join(std::env::var_os("WAYLAND_DISPLAY")?);
-    let stream = std::os::unix::net::UnixStream::connect(socket).ok()?;
-    let mut peer = libc::ucred { pid: 0, uid: 0, gid: 0 };
-    let mut size = size_of::<libc::ucred>() as libc::socklen_t;
-    let read = unsafe { libc::getsockopt(stream.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERCRED, (&raw mut peer).cast(), &mut size) };
-    (read == 0 && peer.pid > 0).then_some(peer.pid)
 }
 
 /// Whether a screen is connected to the card. On a laptop whose own graphics have the screens, the desktop does not
@@ -1190,10 +1182,12 @@ fn prepare(to: Driver, module: Option<&Path>, built: Option<&Built>, firmware: O
     let slower = absent.iter().find(|missing| !missing.needed() && to != Driver::Nvidia).map(|missing| missing.folder.clone());
     let host = tool::host();
     let nvk = desktop_nvk(&host);
-    let shows = cards.iter().any(|(gpu, _)| has_screen(gpu));
+    let leftover = if to == Driver::Nvidia { None } else { leftover(&host, &nvk, &session()) };
+    // A desktop that draws on another card can keep to that card's driver.
+    let on_nvidia = || desktop::card_vendor().map_or_else(|| cards.iter().any(|(gpu, _)| has_screen(gpu)), |vendor| vendor == NVIDIA);
     let machine = Machine {
         desktop_nvk: !nvk.is_empty(),
-        leftover: if shows { leftover(&host, &nvk, &session()) } else { None },
+        leftover: leftover.filter(|_| on_nvidia()),
         missing: ["nvidia_drm", "nvidia_uvm", "nouveau"].into_iter().filter(|name| !module_present(name)).collect(),
         firmware: absent,
         kernels: module.as_ref().map(|file| (built_for(&file.to_string_lossy()).unwrap_or_default(), kernel)),
