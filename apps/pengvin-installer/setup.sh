@@ -160,7 +160,11 @@ radicle() {
     printf '\n' | rad auth --alias "$alias" --stdin >/dev/null || fail 'Could not create a Radicle identity.'
   fi
   if ! timeout 12 rad node status --only nid >/dev/null 2>&1; then
-    setsid --wait timeout 45 rad node start </dev/null >/dev/null 2>&1 8>&- || fail 'Radicle could not start. Run rad auth if your key is locked.'
+    # The node outlives a switch of the graphics driver. If it inherits one of the driver's fences, the kernel crashes when it ends.
+    (
+      for file in /proc/"$BASHPID"/fd/*; do file=${file##*/}; ((file < 3)) || exec {file}>&-; done
+      exec setsid --wait timeout 45 rad node start </dev/null >/dev/null 2>&1
+    ) || fail 'Radicle could not start. Run rad auth if your key is locked.'
   fi
   timeout 25 rad node status --only nid >/dev/null || fail 'The Radicle node did not respond.'
 }

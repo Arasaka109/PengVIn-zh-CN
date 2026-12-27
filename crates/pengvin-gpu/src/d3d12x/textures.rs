@@ -2319,7 +2319,7 @@ fn shared_member(&(va, size, desc): &Sharing) -> Option<crate::vk::shared_target
 fn allocate_native_image_shared(one: &Sharing, others: Vec<Sharing>) -> Option<(NativeImageHandle, Arc<NativeImage>)> {
     let vk = backend::get()?;
     if !others.is_empty() {
-        vk.plan_sharing(others.iter().filter_map(|other| Some((other.0, other.2, shared_member(other)?))).collect());
+        vk.plan_sharing(others.iter().filter_map(|other| Some((other.0, other.1, other.2, shared_member(other)?))).collect());
     }
     let image = vk.create_native_image_sharing(&one.2, one.0, shared_member(one)?)?;
     Some(finish_native_image(&one.2, image, false))
@@ -2858,6 +2858,11 @@ fn ensure_reaching_urgent(
             Some((h, i, "aliased_dsv"))
         } else if !sib_descs.is_empty() {
             allocate_native_image_aliased_min(&image_desc, place, &sib_descs, false)
+        } else if sharing.is_some()
+            && let Some((i, reason)) = backend::get()?.create_native_image_in_title_pool(&image_desc, place)
+        {
+            let (h, i) = finish_native_image(&image_desc, i, false);
+            Some((h, i, reason))
         } else if let Some((h, i)) = sharing.and_then(|(one, others)| allocate_native_image_shared(&one, others)) {
             Some((h, i, "shared"))
         } else {

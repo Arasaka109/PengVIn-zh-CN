@@ -75,7 +75,7 @@ pengvin_core::switch!(HELD_MOVES = "dev.gpu.held_moves", Nvk, Live,
     "Holds the title's lists back until the card has finished, once a busy card has refused to move its memory. Off, memory that fell into RAM stays there while frames are slow.");
 
 pengvin_core::switch!(FEW_STOPS = "dev.gpu.few_stops", Nvk, Live,
-    "Moves less of the title's memory while it runs, in fewer and fuller steps: each one holds all of the card's work back. Off, memory in use leaves the card for streamed models and comes back seconds later. Where the card is short of memory or Nouveau queues moves, it only gives spare image pages back instead of moving them.");
+    "Moves less of the title's memory while it runs, in fewer and fuller steps: each one holds all of the card's work back. Off, memory in use leaves the card for streamed models and comes back seconds later. Where the card is short of memory or Nouveau queues moves, it only gives spare image pages back instead of moving them. On NVIDIA's kernel driver it does nothing.");
 /// Memory in use that waits in RAM from which on the card counts as short, and below which it no longer does. A step on a
 /// busy card costs a late frame, so with room to spare few are made. A short card pays for what waits in every frame, so
 /// there memory moves as it does without the switch.
@@ -228,6 +228,24 @@ pub fn section_pages(at: usize, len: usize) -> Option<Vec<SectionPage>> {
     (next == end && len != 0).then_some(out)
 }
 
+/// Whether all of `[at, at + len)` is physical pages of the title's that are on the card now.
+pub fn title_pages_on_card(at: usize, len: usize) -> bool {
+    let Some(end) = at.checked_add(len).filter(|_| len != 0) else { return false };
+    let Some(um) = initialized() else { return false };
+    let state = um.state();
+    let mut next = at;
+    for (lo, hi, id, offset) in views_over(&state.views, at, end) {
+        let Some(Some(pool)) = state.pools.get(id as usize) else { return false };
+        let mut pages = offset / GRAIN..(offset + (hi - lo) as u64).div_ceil(GRAIN);
+        let on_card = |page: u64| pool.pages.get(page as usize).is_some_and(|page| page.card && !page.gone);
+        if lo != next || pool.origin != Origin::TitlePages || !pages.all(on_card) {
+            return false;
+        }
+        next = hi;
+    }
+    next == end
+}
+
 pub fn covered_by_images() -> u64 {
     let Some(um) = initialized() else {
         return 0;
@@ -294,7 +312,7 @@ const DEVICE_LOCAL: u32 = 1;
 const HOST_VISIBLE: u32 = 2;
 const HOST_COHERENT: u32 = 4;
 const HOST_CACHED: u32 = 8;
-const GRAIN: u64 = 2 << 20;
+pub(crate) const GRAIN: u64 = 2 << 20;
 const GTT_PAGE: u64 = 1 << 20;
 const ROOMY_MAPS: u64 = 1 << 18;
 
@@ -1169,6 +1187,12 @@ fn load() -> Result<Um, String> {
             Some(true) => {}
         }
     }
+    if let Some(kept) = door.kept_by_kernel() {
+        use pengvin_linux::mem::{Owner, Place, reserve};
+        // Nothing of the title's may land where the card cannot be shown it.
+        reserve(Place::At(kept.start), kept.len(), CELL, Owner::Ours)
+            .map_err(|why| format!("{name}: addresses the kernel driver keeps for itself are taken: {why}"))?;
+    }
     let mut local = 0;
     if matches!(ctx.host().shader_facts.nvk_shader_version, 5..=7) {
         use pengvin_linux::mem::{Owner, Place, reserve};
@@ -1579,18 +1603,34 @@ impl Um {
             return;
         }
         let pool = name.id();
-        let mut described = vec![crate::vk::ffi::VkUnifiedMemoryPagePENGVIN::default(); pages.len()];
-        let got = self.door.pages(pool, pages.start as u32, &mut described);
-        if got != crate::vk::ffi::VK_SUCCESS {
-            tracing::error!(pool = format_args!("{pool:#x}"), result = got, "unified memory: the driver did not say where a pool's pages map");
-            return;
-        }
-        for (page, described) in pages.zip(described) {
-            if described.present != 0
-                && let Err(why) = pengvin_linux::mem::page_back(store, page, described.mapOffset)
-            {
+        let anew = self.door.maps_anew();
+        // The pages the table still has it follows itself when they move.
+        let missing: Vec<usize> = pages.clone().filter(|&page| !anew || !pengvin_linux::mem::has_page(store, page)).collect();
+        let ask = || {
+            let mut described = vec![crate::vk::ffi::VkUnifiedMemoryPagePENGVIN::default(); pages.len()];
+            let got = self.door.pages(pool, pages.start as u32, &mut described);
+            if got != crate::vk::ffi::VK_SUCCESS {
+                tracing::error!(pool = format_args!("{pool:#x}"), result = got, "unified memory: the driver did not say where a pool's pages map");
+                return None;
+            }
+            Some(missing.iter().map(|page| &described[page - pages.start]).map(|page| (page.present != 0).then_some(page.mapOffset)).collect::<Vec<_>>())
+        };
+        let Some(mut told) = ask() else { return };
+        loop {
+            let refused: Vec<_> = missing
+                .iter()
+                .zip(&told)
+                .filter_map(|(&page, &offset)| Some((page, pengvin_linux::mem::page_back(store, page, offset?).err()?)))
+                .collect();
+            // One that moved before the table had it again maps from elsewhere by now.
+            if anew && let Some(now) = ask() && now != told {
+                told = now;
+                continue;
+            }
+            for (page, why) in refused {
                 tracing::error!(pool = format_args!("{pool:#x}"), page, %why, "unified memory: a page made again is not mapped in its pool's window");
             }
+            return;
         }
     }
 
@@ -5009,7 +5049,7 @@ impl Um {
             picked.down.truncate(picked.relief);
         }
         // Also on a short card and where moves are queued: a spare page moved to RAM would still leave the next image there.
-        if FEW_STOPS.on() {
+        if self.stops_cost() {
             give_spares(snapshot, &mut picked);
         }
         let hot = picked.up.iter().chain(&picked.traded_up).any(|p| p.active(tick));
@@ -5039,8 +5079,14 @@ impl Um {
         QUEUED_MOVES.on() && self.door.queues_moves()
     }
 
+    /// Whether a step costs much more than the pages it moves. On NVIDIA's kernel driver it doesn't, and few steps only leave
+    /// more memory waiting in RAM.
+    fn stops_cost(&self) -> bool {
+        FEW_STOPS.on() && !self.door.maps_anew()
+    }
+
     fn few_stops(&self) -> bool {
-        FEW_STOPS.on() && !self.queues_moves() && !card_short()
+        self.stops_cost() && !self.queues_moves() && !card_short()
     }
 
     fn carry_held(&self, moves: &Moves, mirror: &mut Mirror, load: &mut Load, pace: &mut Pace) -> bool {
@@ -5230,10 +5276,10 @@ impl Um {
         }
         if ordered {
             drop(state);
-            self.door.move_pages(self.anchor, &mut updates);
+            self.door.move_pages(self.anchor, &mut updates, &hold_writes);
             state = self.state();
         } else {
-            self.door.move_pages(self.anchor, &mut updates);
+            self.door.move_pages(self.anchor, &mut updates, &hold_writes);
         }
         for ((run, index), update) in selected.into_iter().zip(updates) {
             let Some(Some(pool)) = state.pools.get_mut(run.id as usize) else { continue };
@@ -5299,6 +5345,25 @@ impl Um {
         }
         placed
     }
+}
+
+/// Keeps the CPU from writing the given pages, as pool and offset. The card's work waits meanwhile, so not for long: a
+/// page that is being written by a system call or a copy of ours moves another time.
+fn hold_writes(pages: &[(u64, u64)]) -> Option<pengvin_linux::mem::Moving> {
+    const PATIENCE: std::time::Duration = std::time::Duration::from_micros(500);
+    let held = pengvin_linux::mem::hold_writes(PATIENCE, || {
+        // A store that is closed before the table is held could be another pool's by then.
+        let stores = stores();
+        let shown: Option<Vec<_>> = pages
+            .iter()
+            .map(|&(pool, offset)| stores.get(&binds::Name::Pool(pool)).map(|&store| (store, offset)))
+            .collect();
+        Some((shown?, stores))
+    });
+    if held.is_none() {
+        pengvin_probe::tally!("title memory residency: moves put off by a write to their pages", 1);
+    }
+    held
 }
 
 /// Whether the last mapping applied at `at` showed the card memory there; `None` outside the title's addresses.

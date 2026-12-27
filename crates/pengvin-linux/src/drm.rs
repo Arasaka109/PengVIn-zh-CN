@@ -22,8 +22,36 @@ const DRM_MODE_CONNECTED: u32 = 1;
 const DRM_PROP_NAME_LEN: usize = 32;
 const DRM_DISPLAY_MODE_LEN: usize = 32;
 
+/// Whether `fd` is a file of the Nouveau module. Mesa's NVK also runs on NVIDIA's own kernel driver, whose
+/// files give the numbers of Nouveau's requests another meaning.
+fn on_nouveau(fd: RawFd) -> bool {
+    #[repr(C)]
+    struct Version {
+        numbers: [libc::c_int; 3],
+        name_len: usize,
+        name: *mut u8,
+        date_len: usize,
+        date: *mut u8,
+        desc_len: usize,
+        desc: *mut u8,
+    }
+    const DRM_IOCTL_VERSION: libc::c_ulong = 0xc040_6400;
+    const _: () = assert!(size_of::<Version>() == 64);
+    let mut name = [0u8; 16];
+    let none = std::ptr::null_mut();
+    let mut version = Version {
+        numbers: [0; 3], name_len: name.len(), name: name.as_mut_ptr(), date_len: 0, date: none, desc_len: 0, desc: none,
+    };
+    // SAFETY: `version` is the `struct drm_version` the ioctl reads and writes, and `name` holds `name_len` bytes.
+    let result = unsafe { libc::ioctl(fd, DRM_IOCTL_VERSION, &raw mut version) };
+    result == 0 && name.get(..version.name_len) == Some(b"nouveau")
+}
+
 fn nouveau_parameter(fd: RawFd, param: u64, value: u64) -> Result<u64, i32> {
     const DRM_IOCTL_NOUVEAU_GETPARAM: libc::c_ulong = 0xc010_6440;
+    if !on_nouveau(fd) {
+        return Err(libc::ENODEV);
+    }
     let mut query = [param, value];
     // SAFETY: `query` is the `struct drm_nouveau_getparam` the ioctl reads and writes, and it outlives the call.
     let result = unsafe { libc::ioctl(fd, DRM_IOCTL_NOUVEAU_GETPARAM, query.as_mut_ptr()) };
@@ -64,21 +92,17 @@ pub fn nouveau_vram_used(fd: RawFd) -> Option<u64> {
     nouveau_getparam(fd, NOUVEAU_GETPARAM_VRAM_USED).ok()
 }
 
-pub fn nouveau_hold_max_clocks(fd: RawFd) -> bool {
+/// Whether the Nouveau module does it; `None` where another kernel driver has the card.
+pub fn nouveau_hold_max_clocks(fd: RawFd) -> Option<bool> {
     const NOUVEAU_GETPARAM_PENGVIN_MAX_CLOCKS: u64 = 0x5056_4703;
-    nouveau_getparam(fd, NOUVEAU_GETPARAM_PENGVIN_MAX_CLOCKS) == Ok(1)
+    on_nouveau(fd).then(|| nouveau_getparam(fd, NOUVEAU_GETPARAM_PENGVIN_MAX_CLOCKS) == Ok(1))
 }
 
 pub fn nouveau_page_bytes(fd: RawFd) -> Option<[u64; 3]> {
-    const DRM_IOCTL_NOUVEAU_GETPARAM: libc::c_ulong = 0xc010_6440;
     const NOUVEAU_GETPARAM_PENGVIN_LIVE_PAGES: u64 = 0x5056_4702;
     let mut bytes = [21, 16, 12];
     for page in &mut bytes {
-        let mut query = [NOUVEAU_GETPARAM_PENGVIN_LIVE_PAGES, *page];
-        if unsafe { libc::ioctl(fd, DRM_IOCTL_NOUVEAU_GETPARAM, query.as_mut_ptr()) } != 0 {
-            return None;
-        }
-        *page = query[1];
+        *page = nouveau_parameter(fd, NOUVEAU_GETPARAM_PENGVIN_LIVE_PAGES, *page).ok()?;
     }
     Some(bytes)
 }

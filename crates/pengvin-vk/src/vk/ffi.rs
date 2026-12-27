@@ -935,10 +935,13 @@ pub type PFN_vkFreeUnifiedMemoryPagesPENGVIN = unsafe extern "system" fn(VkDevic
 pub const VK_UNIFIED_MEMORY_DEVICE_VIEWS_PENGVIN: u32 = 1;
 pub const VK_UNIFIED_MEMORY_ORDERED_MOVES_PENGVIN: u32 = 2;
 pub const VK_UNIFIED_MEMORY_QUEUED_MOVES_PENGVIN: u32 = 4;
+/// As ordered moves, but a page then maps from another offset ([`PFN_vkMoveUnifiedMemoryPENGVIN`]).
+pub const VK_UNIFIED_MEMORY_REMAPPED_MOVES_PENGVIN: u32 = 8;
 pub const VK_UNIFIED_MEMORY_RESERVE_PENGVIN: u32 = 0;
 pub const VK_UNIFIED_MEMORY_MOVE_PENGVIN: u32 = 1;
 pub const VK_UNIFIED_MEMORY_RELEASE_PENGVIN: u32 = 2;
 pub const VK_UNIFIED_MEMORY_RESTORE_PENGVIN: u32 = 3;
+pub const VK_UNIFIED_MEMORY_MOVE_REMAPPED_PENGVIN: u32 = 4;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -979,6 +982,19 @@ pub type PFN_vkQueueUnifiedMemoryBindsPENGVIN = unsafe extern "system" fn(
     *mut u32,
 ) -> VkResult;
 
+/// Asked on the caller's thread for updates that move together, those with the result `VK_INCOMPLETE`. First with
+/// `moved` false: from then on the CPU must not write the pages, and `VK_FALSE` leaves them where they are. Then with
+/// `moved` true, to map them from their new offsets; the card's later work waits until that returns.
+pub type PFN_vkUnifiedMemoryMovingPENGVIN =
+    unsafe extern "system" fn(*mut c_void, u32, *const VkUnifiedMemoryUpdatePENGVIN, VkBool32) -> VkBool32;
+pub type PFN_vkMoveUnifiedMemoryPENGVIN = unsafe extern "system" fn(
+    VkDevice,
+    u32,
+    *mut VkUnifiedMemoryUpdatePENGVIN,
+    PFN_vkUnifiedMemoryMovingPENGVIN,
+    *mut c_void,
+) -> VkResult;
+
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct VkUnifiedMemoryControlPENGVIN {
@@ -990,11 +1006,12 @@ pub struct VkUnifiedMemoryControlPENGVIN {
     pub window: Option<PFN_vkCreateUnifiedMemoryWindowPENGVIN>,
     pub wait: Option<PFN_vkCmdWaitUnifiedMemoryPENGVIN>,
     pub levels: Option<PFN_vkGetUnifiedMemoryLevelsPENGVIN>,
+    pub moves: Option<PFN_vkMoveUnifiedMemoryPENGVIN>,
 }
 
 const _: () = assert!(size_of::<VkUnifiedMemoryUpdatePENGVIN>() == 40);
 const _: () = assert!(size_of::<VkUnifiedMemoryPointPENGVIN>() == 16);
-const _: () = assert!(size_of::<VkUnifiedMemoryControlPENGVIN>() == 56);
+const _: () = assert!(size_of::<VkUnifiedMemoryControlPENGVIN>() == 64);
 
 pub type PFN_vkGetUnifiedMemoryControlPENGVIN =
     unsafe extern "system" fn(VkDevice, u32, *mut VkUnifiedMemoryControlPENGVIN) -> VkResult;
@@ -1007,8 +1024,9 @@ pub fn unified_memory_control(
         load_device_fn(get, device, c"vkGetUnifiedMemoryControlPENGVIN")?
     };
     let full = size_of::<VkUnifiedMemoryControlPENGVIN>();
+    let views = std::mem::offset_of!(VkUnifiedMemoryControlPENGVIN, moves);
     let legacy = std::mem::offset_of!(VkUnifiedMemoryControlPENGVIN, window);
-    for size in [full, legacy] {
+    for size in [full, views, legacy] {
         let mut ops = VkUnifiedMemoryControlPENGVIN::default();
         match unsafe { query(device, size as u32, &mut ops) } {
             VK_ERROR_FEATURE_NOT_PRESENT => continue,

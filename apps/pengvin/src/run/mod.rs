@@ -4,6 +4,7 @@ pub mod channel;
 pub mod child;
 pub mod clock;
 pub mod console;
+mod desktop;
 pub mod driver;
 pub mod failure;
 pub mod hung;

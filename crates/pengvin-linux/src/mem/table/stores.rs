@@ -34,8 +34,8 @@ pub struct Pages {
 }
 
 pub(super) struct Stored {
-    pages: Pages,
-    window: usize,
+    pub(super) pages: Pages,
+    pub(super) window: usize,
     shown: Vec<usize>,
     views: Views,
 }
@@ -91,7 +91,7 @@ impl Views {
     }
 }
 
-struct Piece {
+pub(super) struct Piece {
     at: usize,
     len: usize,
     page: u64,
@@ -99,13 +99,13 @@ struct Piece {
 }
 
 impl Stored {
-    fn page_len(&self, page: usize) -> usize {
+    pub(super) fn page_len(&self, page: usize) -> usize {
         self.pages
             .grain
             .min(self.pages.bytes - page * self.pages.grain)
     }
 
-    fn pieces(&self, at: usize, len: usize, offset: u64) -> Result<Vec<Piece>, Refused> {
+    pub(super) fn pieces(&self, at: usize, len: usize, offset: u64) -> Result<Vec<Piece>, Refused> {
         let mut pieces = Vec::new();
         let mut done = 0;
         while done < len {
@@ -124,7 +124,7 @@ impl Stored {
         Ok(pieces)
     }
 
-    fn reach(&self, piece: &Piece, access: Access) -> Result<(), Refused> {
+    pub(super) fn reach(&self, piece: &Piece, access: Access) -> Result<(), Refused> {
         let (fd, prot) = (self.pages.fd, access.bits());
         let to = piece.at as *mut c_void;
         if !self.pages.whole || piece.within == 0 {
@@ -219,14 +219,14 @@ impl Table {
         STORE_GENERATION.load(Ordering::Acquire)
     }
 
-    fn stored(&self, store: Store) -> Result<&Stored, Refused> {
+    pub(super) fn stored(&self, store: Store) -> Result<&Stored, Refused> {
         self.stores
             .get(store.0 as usize)
             .and_then(Option::as_ref)
             .ok_or(Refused::Asked)
     }
 
-    fn stored_mut(&mut self, store: Store) -> Result<&mut Stored, Refused> {
+    pub(super) fn stored_mut(&mut self, store: Store) -> Result<&mut Stored, Refused> {
         self.stores
             .get_mut(store.0 as usize)
             .and_then(Option::as_mut)
@@ -304,7 +304,7 @@ impl Table {
         Ok(shown)
     }
 
-    fn views(&self, store: Store, offset: u64, len: usize) -> Result<impl Iterator<Item = Range<usize>> + '_, Refused> {
+    pub(super) fn views(&self, store: Store, offset: u64, len: usize) -> Result<impl Iterator<Item = Range<usize>> + '_, Refused> {
         let stored = self.stored(store)?;
         let to = offset.checked_add(len as u64).ok_or(Refused::Asked)?;
         Ok(stored.views.over(offset, to).map(move |(o, a, l)| {
@@ -346,6 +346,10 @@ impl Table {
         }
         stored.pages.offsets[page] = None;
         stored.window_page(page)
+    }
+
+    pub fn has_page(&self, store: Store, page: usize) -> bool {
+        self.stored(store).is_ok_and(|stored| stored.pages.offsets.get(page).is_some_and(Option::is_some))
     }
 
     pub fn page_back(&mut self, store: Store, page: usize, offset: u64) -> Result<(), Refused> {
@@ -677,6 +681,11 @@ pub fn shown_bytes(store: Store) -> Result<usize, Refused> {
 
 pub fn page_gone(store: Store, page: usize) -> Result<(), Refused> {
     transact(|table| table.page_gone(store, page))
+}
+
+/// Whether the store has the page now, given with it or by [`page_back`].
+pub fn has_page(store: Store, page: usize) -> bool {
+    transact(|table| table.has_page(store, page))
 }
 
 pub fn page_back(store: Store, page: usize, offset: u64) -> Result<(), Refused> {

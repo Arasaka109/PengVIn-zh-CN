@@ -1,12 +1,12 @@
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
-use std::ffi::CStr;
+use std::ffi::{CStr, c_void};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use pengvin_probe::{Mutex, MutexGuard};
 
-use pengvin_linux::mem::Store;
+use pengvin_linux::mem::{Moving, Store};
 use crate::um::binds;
 
 use super::arena::{Arena, Batch, Card, CardHome, Grant, PoolFile, PoolPage, Renewal, Stopped};
@@ -35,6 +35,33 @@ pub(crate) struct PagesFrom {
     pub fd: RawFd,
     /// The pages are buffers of the card driver's: one maps only from its first byte.
     pub card: bool,
+}
+
+pub(crate) type Hold<'a> = &'a dyn Fn(&[(u64, u64)]) -> Option<Moving>;
+
+/// One [`Driver::move_remapped`]: the pages the driver moves now, as pool and offset, and the hold on their writes.
+struct Remap<'a> {
+    driver: &'a Driver,
+    hold: Hold<'a>,
+    pages: Vec<(u64, u64)>,
+    moving: Option<Moving>,
+}
+
+/// The driver's [`PFN_vkUnifiedMemoryMovingPENGVIN`].
+unsafe extern "system" fn remap(user: *mut c_void, count: u32, updates: *const VkUnifiedMemoryUpdatePENGVIN, moved: VkBool32) -> VkBool32 {
+    // SAFETY: `move_remapped` gave its own `Remap` for the time of the call, on this thread, and the driver its updates.
+    let (remap, updates) = unsafe { (&mut *user.cast::<Remap<'_>>(), std::slice::from_raw_parts(updates, count as usize)) };
+    if moved == 0 {
+        remap.pages.clear();
+        remap.pages.extend(updates.iter().filter(|op| op.result == VK_INCOMPLETE).map(|op| (op.pool, op.offset)));
+        remap.moving = (remap.hold)(&remap.pages);
+        return remap.moving.is_some().into();
+    }
+    if let Some(moving) = remap.moving.take() {
+        let (driver, pages) = (remap.driver, &remap.pages);
+        moving.show(|k| pages.get(k).and_then(|&(pool, offset)| driver.map_offset(pool, offset)));
+    }
+    VK_TRUE
 }
 
 #[derive(Clone, Copy)]
@@ -90,16 +117,39 @@ impl Provider {
         }
     }
 
+    /// The driver keeps a move in order with the card's work, so no queue has to be idle for one.
     pub(crate) fn ordered_moves(&self) -> bool {
-        matches!(self, Self::Driver(d) if d.control.flags & VK_UNIFIED_MEMORY_ORDERED_MOVES_PENGVIN != 0)
+        matches!(self, Self::Driver(d) if d.control.flags & VK_UNIFIED_MEMORY_ORDERED_MOVES_PENGVIN != 0) || self.maps_anew()
+    }
+
+    /// Addresses of the title's space where the card shows nothing of ours. NVIDIA's kernel driver, the one whose pages
+    /// map anew when they move, keeps 4 to 4.5 GiB of every address space for its firmware. The cell before them stays
+    /// empty too: NVK sends reads from right below them elsewhere, as one that runs over the edge loses the card.
+    pub(crate) fn kept_by_kernel(&self) -> Option<std::ops::Range<usize>> {
+        self.remapped_moves().map(|_| (4 << 30) - super::super::um::CELL..(9 << 29))
+    }
+
+    /// Whether a page that moved maps from another offset.
+    pub(crate) fn maps_anew(&self) -> bool {
+        self.remapped_moves().is_some()
+    }
+
+    fn remapped_moves(&self) -> Option<(&Driver, PFN_vkMoveUnifiedMemoryPENGVIN)> {
+        let Self::Driver(driver) = self else { return None };
+        (driver.control.flags & VK_UNIFIED_MEMORY_REMAPPED_MOVES_PENGVIN != 0)
+            .then_some(driver)
+            .zip(driver.control.moves)
     }
 
     pub(crate) fn queues_moves(&self) -> bool {
         matches!(self, Self::Driver(d) if d.control.flags & VK_UNIFIED_MEMORY_QUEUED_MOVES_PENGVIN != 0)
     }
 
-    pub(crate) fn move_pages(&self, anchor: VkDeviceMemory, updates: &mut [VkUnifiedMemoryUpdatePENGVIN]) {
-        if let Self::Driver(driver) = self
+    /// `hold` keeps the CPU from writing the pages, given as pool and offset, where they map anew when they moved.
+    pub(crate) fn move_pages(&self, anchor: VkDeviceMemory, updates: &mut [VkUnifiedMemoryUpdatePENGVIN], hold: Hold<'_>) {
+        if let Some((driver, moves)) = self.remapped_moves() {
+            driver.move_remapped(moves, updates, hold);
+        } else if let Self::Driver(driver) = self
             && let Some(update) = driver.control.update
         {
             let result = unsafe { update(driver.device, updates.len() as u32, updates.as_mut_ptr()) };
@@ -379,6 +429,27 @@ impl Driver {
         }
         let value = self.completed_by.load(Ordering::Acquire);
         (value != 0).then(|| (self.semaphore.load(Ordering::Relaxed), value))
+    }
+
+    /// Where the page at `offset` of `pool` maps now. `None` where there is none.
+    fn map_offset(&self, pool: u64, offset: u64) -> Option<u64> {
+        let mut page = VkUnifiedMemoryPagePENGVIN::default();
+        let first = (offset / crate::um::GRAIN) as u32;
+        let got = unsafe { (self.pages.get)(self.device, pool, first, 1, &mut page) };
+        (got == VK_SUCCESS && page.present != 0).then_some(page.mapOffset)
+    }
+
+    fn move_remapped(&self, moves: PFN_vkMoveUnifiedMemoryPENGVIN, updates: &mut [VkUnifiedMemoryUpdatePENGVIN], hold: Hold<'_>) {
+        for op in updates.iter_mut() {
+            op.operation = VK_UNIFIED_MEMORY_MOVE_REMAPPED_PENGVIN;
+        }
+        let mut user = Remap { driver: self, hold, pages: Vec::new(), moving: None };
+        let result = unsafe { moves(self.device, updates.len() as u32, updates.as_mut_ptr(), remap, (&raw mut user).cast()) };
+        if result != VK_SUCCESS {
+            for op in updates {
+                op.result = result;
+            }
+        }
     }
 
     fn change(&self, memory: VkDeviceMemory, action: PageAction, offset: u64, size: u64) -> VkResult {

@@ -2901,21 +2901,22 @@ impl Generator {
         PRESENTED.store(values.map_or(0, |(_, shown)| shown), Ordering::Release);
     }
 
-    fn nvk_vram_low(&self) -> Option<(u64, u64)> {
-        if self.ctx.driver_id != VK_DRIVER_ID_MESA_NVK
-            || !matches!(self.mode, Mode::Full | Mode::Lite)
-            || self.ctx.local_vram_mib() > 10 << 10
-        {
-            return None;
+    fn defer_ngx(&self, images_ready: bool) -> bool {
+        if self.ctx.driver_id != VK_DRIVER_ID_MESA_NVK {
+            return false;
         }
-        // NVK's streaming reserve holds total/12 (~680 MiB on 8 GB) free, so stay below
-        // that floor and defer instead of giving up permanently when VRAM is momentarily tight.
         let need = match self.mode {
             Mode::Full => 384 << 20,
-            _ => 256 << 20,
+            Mode::Lite => 256 << 20,
+            _ => return false,
         };
-        let free = nvk_vram_free(self.ctx)?;
-        (free < need).then_some((free, need))
+        let Some(free) = nvk_vram_free(self.ctx) else { return false };
+        if free >= need {
+            return false;
+        }
+        once!(warn, free_mib = free >> 20, need_mib = need >> 20, images_ready,
+            "Frame generation: deferring DLSS-G creation on NVK while free card memory is low");
+        true
     }
 
     fn ready(&mut self, size: [u32; 2], format: VkFormat, render: [u32; 2], flags: u32, pq: bool, surface: VkFormat) -> Result<Option<bool>, VkError> {
@@ -2930,11 +2931,8 @@ impl Generator {
         if images_fit && self.backend.as_ref().is_some_and(|b| b.fits(size, format, render, flags, pq)) {
             return Ok(Some(false));
         }
-        if self.backend.is_none()
-            && let Some((free, need)) = self.nvk_vram_low()
-        {
-            once!(warn, free_mib = free >> 20, need_mib = need >> 20,
-                "Frame generation: deferring DLSS-G creation on NVK while free card memory is low");
+        let replacing_images = !images_fit && (self.backbuffer.is_some() || !self.outputs.is_empty());
+        if self.backend.is_none() && !replacing_images && self.defer_ngx(images_fit) {
             return Ok(None);
         }
         // Never smaller than before: dynamic resolution moves the render size up and down.
@@ -2950,14 +2948,12 @@ impl Generator {
         self.backend = None;
         self.edge_guard = None;
         drain_retired();
-        if let Some((free, need)) = self.nvk_vram_low() {
-            once!(warn, free_mib = free >> 20, need_mib = need >> 20,
-                "Frame generation: deferring DLSS-G creation on NVK while free card memory is low");
-            return Ok(None);
-        }
         if !images_fit {
             self.backbuffer = None;
             self.outputs.clear();
+            if self.defer_ngx(false) {
+                return Ok(None);
+            }
             let usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
             self.backbuffer = Some(if self.mode == Mode::Xefg {
                 xefg::scene_image(self.ctx, size, scene, drawn_into).map_err(VkError::Unsupported)?
@@ -2968,6 +2964,10 @@ impl Generator {
             for _ in 0..outputs {
                 self.outputs.push(OwnImage::new(self.ctx, size, format, usage | VK_IMAGE_USAGE_STORAGE_BIT | drawn, VK_IMAGE_ASPECT_COLOR_BIT, "generated frame").map_err(VkError::Unsupported)?);
             }
+        }
+        self.unsubmitted = false;
+        if self.defer_ngx(true) {
+            return Ok(None);
         }
         self.backend = Some(match (self.mode, self.library) {
             (Mode::Fsr, _) => Backend::Fsr(super::framegen::mfg::Engine::new(self.ctx, size, format, render, pq).map_err(VkError::Unsupported)?),
@@ -2992,7 +2992,6 @@ impl Generator {
                 Err(why) => tracing::warn!(%why, "FSR motion correction unavailable, keeping normal interpolation"),
             }
         }
-        self.unsubmitted = false;
         Ok(Some(true))
     }
 

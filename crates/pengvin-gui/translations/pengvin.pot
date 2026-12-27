@@ -8578,6 +8578,10 @@ msgid "NVIDIA {version} is too old. Install 615 or newer."
 msgstr ""
 
 #: apps/pengvin/src/gui/view.rs
+msgid "Needs NVIDIA’s open kernel modules 620, not {version}."
+msgstr ""
+
+#: apps/pengvin/src/gui/view.rs
 msgid "Requires game_scarlett_master.exe and shaders.rpf."
 msgstr ""
 
@@ -8699,6 +8703,10 @@ msgstr ""
 
 #: apps/pengvin/src/gui/view.rs
 msgid "{setting} keeps you on NVIDIA’s own driver."
+msgstr ""
+
+#: apps/pengvin/src/gui/view.rs
+msgid "Experiment: NVK on NVIDIA’s kernel driver. Slower than on Nouveau so far."
 msgstr ""
 
 #: apps/pengvin/src/gui/view.rs
@@ -10854,7 +10862,7 @@ msgid "Vulkan Driver"
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
-msgid "Auto uses RADV on AMD and picks NVK or the proprietary driver on NVIDIA."
+msgid "Auto picks the driver for your card. NVK on NVIDIA’s Kernel Driver is an experiment and needs NVIDIA’s open kernel modules 620."
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
@@ -10871,6 +10879,10 @@ msgstr ""
 
 #: apps/pengvin/src/settings.rs
 msgid "NVIDIA Driver"
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
+msgid "NVK on NVIDIA’s Kernel Driver"
 msgstr ""
 
 #: apps/pengvin/src/settings.rs

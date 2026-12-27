@@ -331,7 +331,7 @@ fn woven(
         f = pass::clean(f);
     }
     if !plain && f.joined == 0 {
-        f = family::apply(f, opts, &mut literals, quads.is_some());
+        f = family::apply(f, opts, &mut literals, quads.is_some(), code);
         quads = quads.filter(|_| family::sloped(&f));
     }
     if meet::join(&mut f, opts, plain)? != 0 {

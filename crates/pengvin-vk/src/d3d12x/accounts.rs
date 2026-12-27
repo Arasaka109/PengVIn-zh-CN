@@ -223,7 +223,7 @@ fn capture(min_interval: Duration, measured: Option<(Instant, &Process)>) -> Arc
         .then(|| ctx.title_provider().ok()?.drm_fd())
         .flatten();
     if let Some(fd) = fd.filter(|_| HOLD_MAX_CLOCKS.on())
-        && !pengvin_linux::drm::nouveau_hold_max_clocks(fd)
+        && pengvin_linux::drm::nouveau_hold_max_clocks(fd) == Some(false)
         && !CLOCKS_REFUSED.swap(true, Ordering::Relaxed)
     {
         tracing::warn!("card pace: the Nouveau module can't hold the card at its highest clocks: that takes PengVIn's module and the card's firmware, 570.144 or newer");

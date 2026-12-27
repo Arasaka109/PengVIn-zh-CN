@@ -382,7 +382,7 @@ impl Rule {
                     })
             }
             Self::Vulkan => {
-                choice(&["auto", "radv", "host"])
+                choice(&["auto", "radv", "host", "nvk"])
                     || value.as_object().is_some_and(|map| {
                         map.len() == 2
                             && map.get("family").is_some_and(|value| {

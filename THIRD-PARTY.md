@@ -674,3 +674,17 @@ GFX11.0 with patched RADV", latest commit
 `23376d0` and ported onto current main here: the host conflicts are resolved as unions with
 main's swapchain hooks and model reporting, and the six Mesa files' sections in
 `patches/mesa.patch` are regenerated from the merged Mesa tree.
+
+## NVK on NVIDIA's kernel driver (Conduit by Ole Algoritme)
+
+The NVK backend for NVIDIA's own kernel driver in `patches/mesa.patch` (`src/nouveau/vulkan/nvkmd/rm/` and its
+client library `rmclient/`) starts from Conduit (repository `olealgoritme/conduit` on GitHub, commit
+`3ee9caef671e63b9958966addeb5e2f13f303409`, `guest/nvk-rm` and `guest/rmclient`), MIT License,
+Copyright (c) 2026 Ole Algoritme and the Conduit contributors. It is adapted here to PengVIn's title memory and to
+driver 620.85.02.
+
+`nvrm/nvrm_api.h`, `rmclient/nv_ioctl_defs.h` and `rmclient/nv_status_codes.inc` hold definitions copied from
+NVIDIA's open-gpu-kernel-modules 610.57.04 (repository of that name by NVIDIA on GitHub), MIT License,
+Copyright (c) 1993-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+
+Both license texts are in the patch, in `rmclient/LICENSE` and at the top of `nvrm_api.h`.

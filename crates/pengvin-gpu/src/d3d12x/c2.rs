@@ -40,7 +40,7 @@ struct Map {
     _keep: Arc<NativeImage>,
 }
 static MAPS: Mutex<Vec<Map>> = Mutex::new(Vec::new());
-static FAILED: AtomicBool = AtomicBool::new(false);
+static ATLAS_ONLY: AtomicBool = AtomicBool::new(false);
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum SunMaps {
     #[default]
@@ -134,16 +134,7 @@ pub(super) fn classify(code: &mut [u8]) {
     tracing::info!("shadow classifier {id:08x} -> {expected:08x}");
 }
 
-fn allocate(parent: u64, side: u32) -> Option<Map> {
-    let vk = backend::get()?;
-    use pengvin_shader::HostGfx;
-    let read = match &vk.descriptors {
-        DescriptorBackend::Native(_) => matches!(vk.host_gfx, HostGfx::Gfx11 | HostGfx::Gfx12),
-        DescriptorBackend::Indexed(_) => variant() == SunMaps::Ultra && backend::shader_target().lane_ir,
-    };
-    if !read {
-        return None;
-    }
+fn allocate(vk: &backend::VkBackend, parent: u64, side: u32) -> Option<Map> {
     let mut props = ffi::VkFormatProperties::default();
     // SAFETY: query a physical device owned by the active context.
     unsafe {
@@ -246,21 +237,34 @@ pub(super) fn target(parent: u64, side: u32) -> Option<(NativeImageHandle, u64, 
     {
         return Some((m.image, m.view, m.initialized.clone()));
     }
-    if FAILED.load(Ordering::Relaxed) {
+    if ATLAS_ONLY.load(Ordering::Relaxed) {
         return None;
     }
-    if maps.len() < 2 * sides().len()
-        && let Some(m) = allocate(parent, side)
-    {
-        let v = (m.image, m.view, m.initialized.clone());
-        maps.push(m);
-        return Some(v);
+    if let Some(vk) = backend::get() {
+        use pengvin_shader::HostGfx;
+        let can_sample = match &vk.descriptors {
+            DescriptorBackend::Native(_) => matches!(vk.host_gfx, HostGfx::Gfx11 | HostGfx::Gfx12),
+            DescriptorBackend::Indexed(_) => {
+                variant() == SunMaps::Ultra && backend::shader_target().lane_ir
+            }
+        };
+        if !can_sample {
+            ATLAS_ONLY.store(true, Ordering::Relaxed);
+            return None;
+        }
+        if maps.len() < 2 * sides().len()
+            && let Some(m) = allocate(vk, parent, side)
+        {
+            let v = (m.image, m.view, m.initialized.clone());
+            maps.push(m);
+            return Some(v);
+        }
     }
     tracing::error!(
         parent,
         "private sun depth target unavailable, using the atlas"
     );
-    FAILED.store(true, Ordering::Relaxed);
+    ATLAS_ONLY.store(true, Ordering::Relaxed);
     None
 }
 
