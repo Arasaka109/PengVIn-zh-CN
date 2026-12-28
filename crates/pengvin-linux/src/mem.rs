@@ -152,13 +152,6 @@ fn limited_groups() -> Vec<Group> {
         .collect()
 }
 
-pub fn unused() -> usize {
-    limited_groups()
-        .iter()
-        .map(|group| group.limit.saturating_sub(group.used.unwrap_or(group.limit)))
-        .fold(machine("MemFree:"), usize::min)
-}
-
 pub fn available() -> usize {
     let mut free = machine_available();
     for group in limited_groups() {

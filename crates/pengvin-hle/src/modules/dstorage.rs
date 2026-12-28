@@ -45,6 +45,7 @@ mod archives;
 mod blocks;
 mod disk;
 mod landings;
+mod paint;
 mod store;
 mod title_reads;
 
@@ -1801,6 +1802,7 @@ fn attempt(request: &Request, mut target: Target<'_>, attempt: &Attempt<'_>) -> 
                 with_payload(request, bc, skip, attempt, &fail, |source| decode(source, out))?;
                 wanted.keep(out);
             }
+            paint::correct(request, out);
             if let Some(key) = ram_key {
                 blocks::put_decoded(key, out);
             }
@@ -1811,6 +1813,7 @@ fn attempt(request: &Request, mut target: Target<'_>, attempt: &Attempt<'_>) -> 
             let zlib = (options == ZLIB && claimed.is_none()).then_some(source);
             into_target(request, target, size, zlib, |out| {
                 let n = decode(source, out)?;
+                paint::correct(request, out);
                 if let Some(key) = ram_key
                     && n == size
                 {

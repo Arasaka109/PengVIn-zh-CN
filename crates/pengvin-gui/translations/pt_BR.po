@@ -2537,11 +2537,8 @@ msgid "Sources"
 msgstr "Fontes"
 
 #: crates/pengvin-gui/ui/mods.slint
-msgid ""
-"Add another catalog, or a single mod, by its GitHub, GTAHub or Radicle link."
-msgstr ""
-"Adicione outro catálogo, ou um único mod, pelo link do GitHub, GTAHub ou "
-"Radicle."
+msgid "Add another catalog, or a single mod, by its link."
+msgstr "Adicione outro catálogo, ou um único mod, pelo link."
 
 #: crates/pengvin-gui/ui/mods.slint
 msgid "Source link"
@@ -2553,11 +2550,11 @@ msgstr "github.com/owner/repo  ·  rad:z…  ·  app.radicle.xyz/nodes/…"
 
 #: crates/pengvin-gui/ui/mods.slint
 msgid ""
-"Link a repository, or a folder in one, that holds a catalog.json or a "
-"mod.toml."
+"Link a GitHub, GTAHub or Radicle folder that holds a catalog.json or a "
+"mod.toml, or a catalog.json on any website."
 msgstr ""
-"Indique um repositório, ou uma pasta dentro dele, que tenha um catalog.json "
-"ou um mod.toml."
+"Indique uma pasta do GitHub, GTAHub ou Radicle que tenha um catalog.json ou "
+"um mod.toml, ou um catalog.json em qualquer site."
 
 #: crates/pengvin-gui/ui/mods.slint
 msgid "Fetching sources…"
@@ -4087,12 +4084,12 @@ msgid "Waiting for the next refresh can delay input and limit FPS."
 msgstr "Esperar a próxima atualização pode atrasar a entrada e limitar o FPS."
 
 #: apps/pengvin/src/graphics_ui/impact.rs
-msgid "Times each frame to show your latest input sooner."
-msgstr "Ajusta o tempo de cada quadro para mostrar seu último comando mais cedo."
+msgid "Shows your input sooner and can make motion smoother."
+msgstr "Mostra seus comandos mais cedo e pode deixar o movimento mais fluido."
 
 #: apps/pengvin/src/graphics_ui/impact.rs
-msgid "GPU Wait can lower FPS and needs frame latency set to 1."
-msgstr "GPU Wait pode baixar o FPS e precisa da latência de quadros em 1."
+msgid "The effect on FPS depends on your PC and the scene. Most options need Frame Latency 1."
+msgstr "O efeito no FPS depende do seu PC e da cena. A maioria das opções precisa da latência de quadros em 1."
 
 #: apps/pengvin/src/graphics_ui/impact.rs
 msgid ""
@@ -9965,9 +9962,8 @@ msgid "Low Latency"
 msgstr "Baixa latência"
 
 #: apps/pengvin/src/settings.rs
-msgid "GPU Wait can reduce input lag at the cost of frame rate."
-msgstr ""
-"GPU Wait pode reduzir o atraso de entrada, ao custo da taxa de quadros."
+msgid "Reduces input lag. Try which option feels best on your PC."
+msgstr "Reduz o atraso de entrada. Teste qual opção fica melhor no seu PC."
 
 #: apps/pengvin/src/settings.rs
 msgid "Frame Warp"

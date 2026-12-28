@@ -44,8 +44,8 @@ pub fn lookup(key: &str) -> Option<Impact> {
             en("Waiting for the next refresh can delay input and limit FPS."),
         ),
         "display.frame_start" => (
-            en("Times each frame to show your latest input sooner."),
-            en("GPU Wait can lower FPS and needs frame latency set to 1."),
+            en("Shows your input sooner and can make motion smoother."),
+            en("The effect on FPS depends on your PC and the scene. Most options need Frame Latency 1."),
         ),
         "display.frame_warp" => (
             en("Follows the latest mouse movement but can stretch the edges during fast turns."),

@@ -132,8 +132,8 @@ fn line(s: &str) -> String {
         "Fullscreen or windowed." => "选择全屏或窗口模式。".into(),
         "GAME" => "游戏".into(),
         "GENERAL" => "常规".into(),
-        "GPU Wait can reduce input lag at the cost of frame rate." => {
-            "GPU 等待可降低输入延迟，但可能略微影响帧率。".into()
+        "Reduces input lag. Try which option feels best on your PC." => {
+            "降低输入延迟。试试哪个选项最适合你的电脑。".into()
         }
         "GRAPHICS" => "画质".into(),
         "ADVANCED GRAPHICS" => "高级画质".into(),

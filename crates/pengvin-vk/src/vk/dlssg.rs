@@ -1666,6 +1666,63 @@ fn on_refresh(due: Instant, step: Duration, now: Instant, last: Option<Instant>,
     RefreshSlot { start, at: (start + after).max(now), next_due: due + step }
 }
 
+/// Whether the screen refreshes when a frame comes. Mesa cannot tell on Wayland, and refresh slots hide it: frames
+/// presented at the middle of a refresh go out in whole refreshes either way. So for a moment some are presented a
+/// little before or after it. A fixed refresh still shows them at its own time, a variable one follows them.
+#[derive(Default)]
+struct RefreshKind {
+    looks: bool,
+    early: bool,
+    /// When the last frame shown was presented, and when it went out.
+    last: Option<(Instant, Instant)>,
+    /// Frames presented at another point of the refresh than the one before, and how many of them went out at another.
+    moved: u32,
+    followed: u32,
+    /// What they told, until the refresh is read again: on another screen, the old one's would make any look variable.
+    found: Option<bool>,
+    variable: bool,
+    /// Whether the window has the focus and is fullscreen: a compositor may refresh as frames come only then.
+    window: (bool, Option<bool>),
+}
+
+impl RefreshKind {
+    const ENOUGH: u32 = 16;
+
+    fn look(&mut self) {
+        *self = Self { looks: true, variable: self.variable, window: self.window, ..Self::default() };
+    }
+
+    /// Whether the frame of the refresh `start` goes before the middle. The side changes only after a refresh without a
+    /// frame: a frame right after another is held back by the screen's shortest refresh, and could replace it.
+    fn early(&self, start: Instant, last: Option<Instant>, period: Duration) -> bool {
+        self.early ^ last.is_none_or(|last| start.saturating_duration_since(last) * 2 > period * 3)
+    }
+
+    fn observe(&mut self, presented: Instant, out: Instant, period: Duration) {
+        let Some((presented_before, out_before)) = self.last.replace((presented, out)) else { return };
+        let gap = out.saturating_duration_since(out_before);
+        if !(self.looks || self.variable) || self.found.is_some() || gap * 2 < period * 3 {
+            return;
+        }
+        let moved = |by: Duration| {
+            let refreshes = by.as_secs_f64() / period.as_secs_f64();
+            (refreshes - refreshes.round()).abs() > 0.125
+        };
+        if moved(presented.saturating_duration_since(presented_before)) {
+            self.moved += 1;
+            self.followed += u32::from(moved(gap));
+        }
+        if self.moved == Self::ENOUGH {
+            self.found = match self.followed {
+                0..=2 => Some(false),
+                4.. => Some(true),
+                _ => None,
+            };
+            (self.moved, self.followed) = (0, 0);
+        }
+    }
+}
+
 /// By how much GPU batches recently took longer than the title's frame interval. A late batch makes the gap before its
 /// first frame long, whatever the pacer does. When the frames after it keep the usual step, and the batches after it
 /// give their wait back at once, long and short gaps alternate and a camera pan shakes. So a late batch spreads its
@@ -1813,6 +1870,7 @@ struct PacerState {
     refresh: Option<(VkSwapchainKHR, Duration)>,
     /// That screen refreshes when a present comes: spacing presents evenly is all it needs, slots would only round them.
     variable: bool,
+    kind: RefreshKind,
     /// Presents since the refresh was last read.
     unread: u32,
     /// The refresh interval the last frame with a refresh of its own went out in, where presents keep to refresh slots.
@@ -2219,10 +2277,15 @@ impl Pacer {
             // On a fixed refresh, or with refresh slots, each frame goes out in a refresh interval of its own; a frame
             // with none of its own (step zero) goes in the next frame's, just before it.
             let slot = state.slot_clock(front.swapchain).map(|(seen, period)| {
-                let last = state.last_slot.filter(|&(on, gap, _)| on == front.swapchain && gap == period);
-                (on_refresh(due, front.step, now, last.map(|(_, _, t)| t), seen, period), period)
+                let last = state.last_slot.filter(|&(on, gap, _)| on == front.swapchain && gap == period).map(|(_, _, t)| t);
+                let mut slot = on_refresh(due, front.step, now, last, seen, period);
+                let early = state.kind.early(slot.start, last, period);
+                if state.kind.looks {
+                    slot.at = (slot.start + period * if early { 2 } else { 3 } / 5).max(now);
+                }
+                (slot, period, early)
             });
-            let at = slot.as_ref().map_or(due, |(slot, _)| slot.at);
+            let at = slot.as_ref().map_or(due, |(slot, ..)| slot.at);
             if now < at {
                 state = self.wake.wait_timeout(state, at - now).unwrap_or_else(|e| e.into_inner()).0;
             } else if let Some(p) = state.queue.pop_front() {
@@ -2230,7 +2293,8 @@ impl Pacer {
                 state.stats.forced += u64::from(ahead);
                 self.present(&mut state, &p);
                 if !p.step.is_zero() {
-                    state.last_slot = slot.as_ref().map(|(slot, period)| (p.swapchain, *period, slot.start));
+                    state.last_slot = slot.as_ref().map(|(slot, period, _)| (p.swapchain, *period, slot.start));
+                    state.kind.early = slot.as_ref().is_some_and(|&(.., early)| early);
                 }
                 // Slots enforce separation via last_slot. Applying the elapsed-time guard as well
                 // would carry the rounding error from a late slot into the next deadline.
@@ -2238,7 +2302,7 @@ impl Pacer {
                 state.apart = Some(apart);
                 state.next_due = Some(if ahead {
                     apart
-                } else if let Some((slot, _)) = slot {
+                } else if let Some((slot, ..)) = slot {
                     slot.next_due
                 } else {
                     state.late += apart.saturating_duration_since(due + p.step);
@@ -2264,7 +2328,7 @@ impl Pacer {
             }
         }
         let refresh = state.refresh(p.swapchain);
-        Self::settle_outcomes(&mut state.stats, &mut state.on_screen, refresh);
+        Self::settle_outcomes(&mut state.stats, &mut state.on_screen, &mut state.kind, refresh);
         let stats = &mut state.stats;
         stats.presents += 1;
         stats.generated += u64::from(p.generated);
@@ -2338,7 +2402,7 @@ impl Pacer {
     }
 
     /// Matches the timing records read back since the last present with the presents that asked for them.
-    fn settle_outcomes(stats: &mut Stats, on_screen: &mut OnScreen, refresh: Option<Duration>) {
+    fn settle_outcomes(stats: &mut Stats, on_screen: &mut OnScreen, kind: &mut RefreshKind, refresh: Option<Duration>) {
         for (id, outcome) in super::shown::outcomes() {
             while stats.inflight.front().is_some_and(|&(asked, ..)| asked < id) {
                 stats.inflight.pop_front();
@@ -2358,6 +2422,9 @@ impl Pacer {
                     let took = out.saturating_duration_since(start);
                     stats.to_screen[usize::from(generated)].add(took, None);
                     on_screen.observe(generated, took);
+                    if let Some(period) = refresh {
+                        kind.observe(start, out, period);
+                    }
                     let gap = stats.last_out.replace(out).map(|last| out.saturating_duration_since(last));
                     if let Some(gap) = gap {
                         stats.on_screen.add(gap, refresh.map(|r| r.saturating_sub(REFRESH_MARGIN)));
@@ -2455,13 +2522,25 @@ impl Pacer {
             }
         }
         state.stats.apart = !recorded;
+        let window = (pengvin_win32::window::focused(), pengvin_win32::window::fullscreen());
+        if state.kind.window != window {
+            state.kind.window = window;
+            state.kind.look();
+        }
         // The refresh is read until known on this swapchain, then now and then in case it changes.
         state.unread += 1;
-        if p.domain.is_some() && (state.refresh(p.swapchain).is_none() || state.unread >= 256) {
+        if p.domain.is_some() && (state.refresh(p.swapchain).is_none() || state.unread >= 256 || state.kind.found.is_some()) {
             state.unread = 0;
             if let Some(super::shown::Refresh { period, variable }) = super::shown::refresh_now(&guard, ctx, p.swapchain) {
                 // This presenter bypasses the normal present-wait thread's display updates.
                 crate::pacing::policy().set_menu_refresh(period.as_nanos() as u64);
+                if state.refresh(p.swapchain) != Some(period) {
+                    state.kind.variable = false;
+                    state.kind.look();
+                } else if let Some(found) = state.kind.found.take() {
+                    (state.kind.variable, state.kind.looks) = (found, false);
+                }
+                let variable = variable || state.kind.variable;
                 if state.refresh(p.swapchain) != Some(period) || state.variable != variable {
                     tracing::info!(refresh = ?period, variable, "Frame generation: the screen's refresh, which paced presents keep apart");
                 }
@@ -2506,6 +2585,7 @@ impl Pacer {
         state.late = Duration::ZERO;
         state.overrun = Overrun::default();
         state.on_screen = OnScreen::default();
+        state.kind.last = None;
         self.gone.notify_all();
     }
 }

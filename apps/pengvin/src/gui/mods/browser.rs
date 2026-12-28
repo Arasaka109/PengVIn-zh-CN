@@ -346,7 +346,7 @@ impl App {
         ui.set_browser_sources(view::model(origins.iter().map(to_browser_source).collect()));
     }
 
-    /// Saves a GitHub, GTAHub or Radicle link as an added source, then reloads the catalog with it. Allowed
+    /// Saves a link as an added source, then reloads the catalog with it. Allowed
     /// while a load runs: the reload replaces it.
     pub(super) fn browser_add_source(&self, input: &str) {
         if self.edit_sources(|file| sources::add_to(file, input).map(drop)) {

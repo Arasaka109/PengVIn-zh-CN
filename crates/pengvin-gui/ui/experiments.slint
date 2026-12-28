@@ -95,16 +95,14 @@ component OfferRow inherits Rectangle {
             HorizontalLayout { padding: Ink.space-4; padding-right: Ink.space-2; spacing: Ink.space-4;
                 VerticalLayout { alignment: center; spacing: 6px; horizontal-stretch: 1; min-width: 0px;
                     BodyText { text: Locale.t(root.entry.title); font-size: 16px; font-weight: Ink.semibold; }
-                    Caption { text: root.entry.blocked != "" ? Locale.t(root.entry.blocked) : root.entry.restricted ? Locale.t("Selected PCs only") + " · " + Locale.t(root.entry.purpose) : root.show-card && root.entry.gpu != "" ? Locale.t(root.entry.purpose) + " · " + root.entry.gpu : Locale.t(root.entry.purpose); }
+                    Caption { text: root.entry.blocked != "" ? Locale.t(root.entry.blocked) : root.show-card && root.entry.gpu != "" ? Locale.t(root.entry.purpose) + " · " + root.entry.gpu : Locale.t(root.entry.purpose); }
                 }
                 if root.entry.blocked == "": BodyText { text: root.entry.estimate; font-size: Ink.label-size; font-weight: Ink.medium; vertical-alignment: center; }
             }
         }
         if !root.automatic: VerticalLayout { alignment: center;
             if root.starting && root.selected: Caption { text: Locale.t("Checking setup…"); }
-            if !(root.starting && root.selected) && root.entry.restricted: Action { label: Locale.t("Check and run"); enabled: root.enabled;
-                activate => { root.select(); root.run(); } }
-            if !(root.starting && root.selected) && !root.entry.restricted: IconButton { icon: "play";
+            if !(root.starting && root.selected): IconButton { icon: "play";
                 accessible-label: Locale.fill(Locale.t("Run {experiment}"), "experiment", Locale.t(root.entry.title)); enabled: root.enabled && root.entry.blocked == "";
                 activate => { root.select(); root.run(); } }
         }

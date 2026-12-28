@@ -920,14 +920,25 @@ pub(super) fn stopped_at() -> String {
     });
     let left = super::frame::stood::left(0, 4);
     let left = left.iter().map(|left| format!("{:?} {:08x} call {} started", left.passed.kind, left.passed.program, left.passed.place.call));
-    let programs = super::last_binds::waiting().into_iter().map(|id| format!("{id:08x}"));
+    let (what, mut programs) = match super::stood::programs() {
+        Some(stood) if stood.is_empty() => ("", vec!["in no program".to_owned()]),
+        Some(stood) => ("in ", stood),
+        None => ("recently bound: ", super::last_binds::waiting().into_iter().map(|id| format!("{id:08x}")).collect()),
+    };
+    if let Some(first) = programs.first_mut() {
+        first.insert_str(0, what);
+    }
+    let parts: Vec<String> = queues.chain(passes).chain(left).chain(programs).collect();
+    let more = |missing| if missing == 0 { String::new() } else { format!(", and {missing} more") };
     let mut told = String::from("card stopped");
-    for part in queues.chain(passes).chain(left).chain(programs) {
-        if told.len() + 2 + part.len() > STOPPED_BYTES {
+    for (k, part) in parts.iter().enumerate() {
+        let missing = parts.len() - k;
+        if told.len() + 2 + part.len() + more(missing - 1).len() > STOPPED_BYTES {
+            told.push_str(&more(missing));
             break;
         }
         told.push_str(", ");
-        told.push_str(&part);
+        told.push_str(part);
     }
     told
 }

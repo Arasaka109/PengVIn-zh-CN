@@ -520,7 +520,6 @@ fn offer(
         purpose: s(purpose),
         gpu: s(gpu),
         blocked: s(row.blocked.as_deref().unwrap_or_default()),
-        restricted: row.restricted,
         estimate: s(estimate(row.seconds)),
         facts: model(facts),
     }

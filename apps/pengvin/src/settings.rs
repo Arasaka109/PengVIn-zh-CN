@@ -263,7 +263,7 @@ pengvin_core::section! {
         #[help = "Uses less power while the pause menu, map or settings are open."]
         pub menu_frame_rate: MenuFrameRate = MenuFrameRate::Off,
         #[title = "Low Latency"]
-        #[help = "GPU Wait can reduce input lag at the cost of frame rate."]
+        #[help = "Reduces input lag. Try which option feels best on your PC."]
         pub frame_start: FrameStart = FrameStart::default(),
         #[title = "Frame Warp"]
         #[help = "Makes mouse turns feel more immediate, with some distortion at the edges."]

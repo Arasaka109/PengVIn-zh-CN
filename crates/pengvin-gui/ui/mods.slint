@@ -80,7 +80,7 @@ export struct BrowserMod {
     date: string, date-count: int,
 }
 
-// A catalog or mod source: PengVIn's own catalog, or a GitHub, GTAHub or Radicle link the user added.
+// A catalog or mod source: PengVIn's own catalog, or a link the user added.
 export struct BrowserSource {
     key: string,
     label: string,
@@ -283,7 +283,7 @@ export global Mods {
     callback browser-update(string);
     callback browser-cancel();
     callback browser-remove(string);
-    // Sources: extra catalogs or single mods added by GitHub, GTAHub or Radicle link.
+    // Sources: extra catalogs or single mods added by link.
     in-out property <bool> browser-sources-open;
     in property <[BrowserSource]> browser-sources;
     in-out property <string> browser-source-input;
@@ -1283,7 +1283,7 @@ component SourcesPanel inherits Card {
         HorizontalLayout { spacing: Ink.space-3;
             VerticalLayout { alignment: center; horizontal-stretch: 1; spacing: 2px;
                 SectionTitle { text: Locale.t("Sources"); }
-                Caption { text: Locale.t("Add another catalog, or a single mod, by its GitHub, GTAHub or Radicle link."); }
+                Caption { text: Locale.t("Add another catalog, or a single mod, by its link."); }
             }
             VerticalLayout { alignment: center;
                 Action { label: Locale.t("Done"); activate => { Mods.browser-sources-open = false; } }
@@ -1306,7 +1306,7 @@ component SourcesPanel inherits Card {
         }
         if Mods.browser-source-problem != "": Caption { text: Mods.browser-source-problem; color: Ink.warn-text; }
         Caption {
-            text: Locale.t("Link a repository, or a folder in one, that holds a catalog.json or a mod.toml.");
+            text: Locale.t("Link a GitHub, GTAHub or Radicle folder that holds a catalog.json or a mod.toml, or a catalog.json on any website.");
         }
         ScrollView {
             vertical-stretch: 1;

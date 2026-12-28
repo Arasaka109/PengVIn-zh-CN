@@ -1,18 +1,24 @@
-use std::sync::TryLockError;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Mutex, TryLockError};
 
 use pengvin_core::diagnostics::FileFault;
 use pengvin_game::archives::Host;
 use pengvin_win32::fs::{self, HANDLE};
 
 use super::disk::{self, Again};
-use super::{Files, HAS_MOD_OVERRIDES, ON_FILE_FAULT, OPENED_FILES, noted};
+use super::{Files, HAS_MOD_OVERRIDES, NOTES, ON_FILE_FAULT, OPENED_FILES, noted};
 
 const INDEX: u64 = 1 << 20;
 const DIRECT_FILE_SIZE: usize = 0x8;
 const DIRECT_FILE_HANDLE: usize = 0x30;
 
-pub const ARCHIVES: Host = Host { refused, unopened, pack_refused, note };
+pub const ARCHIVES: Host = Host {
+    refused,
+    batch_refused,
+    unopened,
+    pack_refused,
+    note,
+};
 
 fn direct_file(file: usize) -> Option<fs::Opened> {
     if u32::try_from(file).is_ok() || !file.is_multiple_of(8) || file == usize::MAX {
@@ -55,6 +61,69 @@ fn refused(handle: HANDLE, name: &str, retry: &mut dyn FnMut() -> bool) {
     noted(note);
     if let Some(fault) = fault {
         tell(name, fault);
+    }
+}
+
+fn batch_refused(
+    handle: HANDLE,
+    path: &str,
+    at: Option<(u64, usize)>,
+    retry: &mut dyn FnMut(&[u8]) -> bool,
+) {
+    let Some(open) = fs::opened(handle).or_else(|| direct_file(handle as usize)) else {
+        batch_note(format!("{path}: the index was refused (unknown file handle)"));
+        return;
+    };
+    let within = format!("{path} in {}: the index the title refused", open.name);
+    let edited = open.edited || HAS_MOD_OVERRIDES.load(Ordering::Acquire);
+    let (offset, len) = match at {
+        Some(at) if !edited => at,
+        _ => {
+            let why = if at.is_some() {
+                "modified by a mod"
+            } else {
+                "no read of it from the disk was seen"
+            };
+            batch_note(format!("{within} was not read again ({why})"));
+            return;
+        }
+    };
+    let files = Files::new(open.file);
+    let again = Again::read(&files, offset, len);
+    let accepted = again.as_ref().is_ok_and(|again| retry(&again.bytes));
+    let (found, fault) = match &again {
+        Ok(again) if accepted => (
+            format!("was accepted when read again{}", again.cached()),
+            None,
+        ),
+        Ok(again) => (
+            format!("is damaged on the disk{}", again.cached()),
+            Some(FileFault::Damaged),
+        ),
+        Err(error) => (
+            format!("could not be read again: {error}"),
+            Some(FileFault::Unreadable),
+        ),
+    };
+    batch_note(format!(
+        "{within} {found} ({offset:#x}+{len:#x}, {})",
+        disk::filesystem(&files)
+    ));
+    if let Some(fault) = fault {
+        static TOLD: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let mut told = TOLD.lock().unwrap_or_else(|e| e.into_inner());
+        if !told.contains(&open.name) {
+            told.push(open.name.clone());
+            tell(&open.name, fault);
+        }
+    }
+}
+
+fn batch_note(note: String) {
+    static NOTED: AtomicU32 = AtomicU32::new(0);
+    tracing::warn!("archives: {note}");
+    if NOTED.fetch_add(1, Ordering::Relaxed) < NOTES {
+        noted(note);
     }
 }
 

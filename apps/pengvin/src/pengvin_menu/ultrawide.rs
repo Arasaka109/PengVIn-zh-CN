@@ -214,6 +214,7 @@ fn external(backend: i32) -> bool {
 
 fn remember(backend: i32, quality: i32) {
     RUNNING_UPSCALER.store(((backend as u64 + 1) << 32) | u64::from(quality as u32), Ordering::Release);
+    pengvin_gpu::d3d12x::samplers_follow_upscaler();
 }
 
 /// Whether the title can switch to `picked` at `quality` while it runs. Every upscaler is rebuilt by the title's

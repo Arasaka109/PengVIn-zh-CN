@@ -59,8 +59,6 @@ pub enum Command {
 }
 pub struct Listing {
     pub blocked: Option<String>,
-    /// Kept for selected PCs. Only the server knows whether this one is among them.
-    pub restricted: bool,
     pub offer: crate::model::Offer,
     pub seconds: u64,
     pub preparing: bool,
@@ -585,7 +583,8 @@ async fn uploads(pending: Vec<Record>, client: &Client) -> Vec<(String, i64)> {
 
 struct Available {
     blocked: std::collections::HashMap<i64, String>,
-    restricted: HashSet<i64>,
+    /// Kept for chosen PCs. The launcher doesn't list these: Automatic gives them to the PCs they are for.
+    reserved: HashSet<i64>,
     unavailable_reason: Option<String>,
     estimates: std::collections::HashMap<i64, (u64, usize, bool)>,
     worker: Executor,
@@ -654,7 +653,7 @@ async fn list(
     let bases = sources.bases();
     let mut unavailable_reason = None;
     let mut blocked = std::collections::HashMap::new();
-    let mut restricted = HashSet::new();
+    let mut kept = HashSet::new();
     ensure!(
         !bases.is_empty(),
         "No source snapshot is available for experiments."
@@ -707,29 +706,21 @@ async fn list(
                 }
             }
             let Some(offer) = caps.offer(row) else {
-                unavailable_reason.get_or_insert_with(|| "Required source version unavailable".into());
+                unavailable_reason.get_or_insert_with(|| "Experiments for this card need a newer PengVIn version.".into());
                 continue;
             };
             // Automatic asks the server which ones this PC may run.
             let reserved =
                 participant.is_none() && offer.experiment.reserved(own.as_deref())?;
-            let checked = worker.profile.check(&offer.experiment).and_then(|()| {
-                // A PC that never took part can't have been selected.
-                ensure!(!reserved || own.is_some(), "Selected PCs only");
-                Ok(())
-            });
-            if let Err(reason) = checked {
+            if let Err(reason) = worker.profile.check(&offer.experiment) {
                 if participant.is_some() {
                     unavailable_reason.get_or_insert_with(|| reason.to_string());
-                } else {
+                } else if !reserved {
                     blocked.insert(offer.id, reason.to_string());
                     estimates.insert(offer.id, (0, 0, false));
                     offers.push(offer);
                 }
                 continue;
-            }
-            if reserved {
-                restricted.insert(offer.id);
             }
             let hints = worker.hints(&offer.experiment)?;
             let completed = Checkpoint::new(
@@ -740,6 +731,10 @@ async fn list(
                 &worker,
             )?
             .completed(&offer.experiment);
+            // One this PC has begun stays in the list.
+            if reserved && completed == 0 {
+                kept.insert(offer.id);
+            }
             let estimate = locality.estimate(
                 &offer,
                 &hints,
@@ -780,7 +775,7 @@ async fn list(
     }
     Ok(Available {
         blocked,
-        restricted,
+        reserved: kept,
         unavailable_reason,
         estimates,
         worker,
@@ -973,11 +968,11 @@ impl Session {
             offers: available
                 .offers
                 .iter()
+                .filter(|o| !available.reserved.contains(&o.id))
                 .map(|o| {
                     let (seconds, completed, preparing) = available.estimates[&o.id];
                     Listing {
                         blocked: available.blocked.get(&o.id).cloned(),
-                        restricted: available.restricted.contains(&o.id),
                         offer: o.clone(),
                         seconds,
                         preparing,

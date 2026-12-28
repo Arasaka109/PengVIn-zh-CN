@@ -358,52 +358,64 @@ impl Host {
         }
         Ok(queue)
     }
-    fn listing(
-        db: &Connection,
-        id: i64,
-        mut experiment: Experiment,
-        now: i64,
-    ) -> Result<Option<Listing>> {
+    fn listing(db: &Connection, id: i64, mut experiment: Experiment) -> Result<Option<Listing>> {
         if !experiment.current() {
             return Ok(None);
         }
-        let taken: bool = db.prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM nvk_pairs p WHERE p.experiment=?1 AND (
-                EXISTS(SELECT 1 FROM reservations WHERE experiment=p.other AND expires>0)
-                OR EXISTS(SELECT 1 FROM executions WHERE experiment=p.other)
-                OR EXISTS(SELECT 1 FROM interruptions WHERE experiment=p.other)))",
+        // Its twin for the other NVK build has the answer already.
+        let answered: bool = db.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM nvk_pairs p JOIN experiments x ON x.id=p.other
+             WHERE p.experiment=?1 AND x.state='completed')",
         )?.query_row([id], |r| r.get(0))?;
-        if taken {
+        if answered {
             return Ok(None);
         }
-        let revision = experiment.revision();
-        let (done, running) = Self::counts(db, id, &revision, now)?;
-        if done + running >= experiment.sample.machines {
-            return Ok(None);
-        }
-        let full_gpus = if let Some(max) = experiment.sample.max_per_gpu {
-            let mut query = db.prepare_cached(
-                "SELECT gpu FROM (
-                SELECT gpu FROM executions JOIN sample_versions USING(id)
-                WHERE experiment=?1 AND outcome='completed' AND revision=?4
-                UNION ALL SELECT gpu FROM reservations JOIN sample_versions USING(id)
-                WHERE experiment=?1 AND expires>?2 AND revision=?4
-            ) GROUP BY gpu HAVING COUNT(*)>=?3",
-            )?;
-            query
-                .query_map(params![id, now, max, revision], |row| row.get(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?
-        } else {
-            Vec::new()
-        };
         experiment.target.machines.clear();
         Ok(Some(Listing {
             id,
             experiment,
-            full_gpus,
+            // Every PC it fits may run it, also when others with the same card have.
+            full_gpus: Vec::new(),
         }))
     }
-    fn catalog(db: &Connection, offset: u32, now: i64, protocol: u16) -> Result<Response> {
+    /// Whether a run on this PC would still be among those `exp` plans, counting the ones under way. Any other run is
+    /// an extra sample.
+    fn planned(db: &Connection, id: i64, exp: &Experiment, c: &Capabilities, now: i64) -> Result<bool> {
+        let revision = exp.revision();
+        let (done, running) = Self::counts(db, id, &revision, now)?;
+        let twin: bool = db.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM nvk_pairs p WHERE p.experiment=?1 AND (
+                EXISTS(SELECT 1 FROM reservations WHERE experiment=p.other AND expires>?2)
+                OR EXISTS(SELECT 1 FROM executions WHERE experiment=p.other AND outcome='completed')))",
+        )?.query_row([id, now], |r| r.get(0))?;
+        if twin || done + running >= exp.sample.machines {
+            return Ok(false);
+        }
+        if let Some(max) = exp.sample.max_per_gpu {
+            let n: u32 = db.prepare_cached(
+                "SELECT (SELECT COUNT(*) FROM executions JOIN sample_versions USING(id)
+                 WHERE experiment=?1 AND gpu=?2 AND outcome='completed' AND revision=?4)
+                 + (SELECT COUNT(*) FROM reservations JOIN sample_versions USING(id)
+                 WHERE experiment=?1 AND gpu=?2 AND expires>?3 AND revision=?4)",
+            )?.query_row(params![id, c.gpu_key(), now, revision], |r| r.get(0))?;
+            if n >= max {
+                return Ok(false);
+            }
+        }
+        let Some(arch) = c.hardware.architecture.filter(|_| !exp.target.distribution.is_empty()) else {
+            return Ok(true);
+        };
+        let n: u32 = db.query_row(
+            "SELECT (SELECT COUNT(*) FROM executions JOIN cohort USING(id) JOIN sample_versions USING(id)
+             WHERE experiment=?1 AND outcome='completed' AND architecture=?2 AND revision=?4)
+             + (SELECT COUNT(*) FROM reservations JOIN sample_versions USING(id)
+             WHERE experiment=?1 AND expires>?3 AND json_extract(capabilities,'$.hardware.architecture')=?2 AND revision=?4)",
+            params![id, serde_json::to_value(arch)?.as_str(), now, revision],
+            |r| r.get(0),
+        )?;
+        Ok(n < exp.target.distribution[&arch])
+    }
+    fn catalog(db: &Connection, offset: u32, protocol: u16) -> Result<Response> {
         let mut query = db.prepare("SELECT id,spec FROM experiments WHERE state='open' AND json_extract(spec,'$.min_protocol')<=?2 ORDER BY priority DESC,position,id LIMIT 129 OFFSET ?1")?;
         let mut rows = query.query(params![offset, protocol])?;
         let mut listings = Vec::new();
@@ -416,7 +428,7 @@ impl Host {
             };
             let experiment = storage::experiment(&row.get::<_, String>(1)?)?;
             if experiment.min_protocol <= protocol
-                && let Some(listing) = Self::listing(db, row.get(0)?, experiment, now)?
+                && let Some(listing) = Self::listing(db, row.get(0)?, experiment)?
             {
                 listings.push(listing);
             }
@@ -503,22 +515,6 @@ impl Host {
             if over_ram {
                 continue;
             }
-            if !exp.target.distribution.is_empty() {
-                let Some(arch) = c.hardware.architecture else {
-                    continue;
-                };
-                let n: u32 = db.query_row(
-                    "SELECT (SELECT COUNT(*) FROM executions JOIN cohort USING(id) JOIN sample_versions USING(id)
-                     WHERE experiment=?1 AND outcome='completed' AND architecture=?2 AND revision=?4)
-                     + (SELECT COUNT(*) FROM reservations JOIN sample_versions USING(id)
-                     WHERE experiment=?1 AND expires>?3 AND json_extract(capabilities,'$.hardware.architecture')=?2 AND revision=?4)",
-                    params![id, serde_json::to_value(arch)?.as_str(), now, exp.revision()],
-                    |r| r.get(0),
-                )?;
-                if n >= exp.target.distribution[&arch] {
-                    continue;
-                }
-            }
             let mut rank = (false, 0, 0, 0);
             if let Some(until) = c.until {
                 let Some(e) = schedule.get(&id) else { continue };
@@ -532,7 +528,8 @@ impl Host {
                     e.seconds,
                 );
             }
-            let Some(offer) = Self::listing(db, id, exp, now)?.and_then(|l| c.offer(l)) else {
+            let planned = Self::planned(db, id, &exp, c, now)?;
+            let Some(offer) = Self::listing(db, id, exp)?.and_then(|l| c.offer(l)) else {
                 continue;
             };
             let used: bool = db.query_row(
@@ -551,11 +548,12 @@ impl Host {
                 |r| r.get(0),
             )?;
             if !used {
-                eligible.push((std::cmp::Reverse(priority), rank, offer));
+                eligible.push((!planned, std::cmp::Reverse(priority), rank, offer));
             }
         }
-        eligible.sort_by_key(|(priority, rank, _)| (*priority, *rank));
-        Ok(eligible.into_iter().map(|(_, _, offer)| offer).collect())
+        // Automatic takes what still needs results first, then extra samples.
+        eligible.sort_by_key(|(extra, priority, rank, _)| (*extra, *priority, *rank));
+        Ok(eligible.into_iter().map(|(.., offer)| offer).collect())
     }
     fn seen(db: &Connection, peer: &str, caps: &Capabilities, now: i64) -> Result<()> {
         caps.validate()?;
@@ -972,7 +970,7 @@ impl Host {
         let now = storage::now() as i64;
         let db = &self.db;
         match req {
-            Request::Browse { offset } => Self::catalog(db, offset, now, protocol),
+            Request::Browse { offset } => Self::catalog(db, offset, protocol),
             Request::List(mut c) => {
                 c.protocol = protocol;
                 c.validate()?;

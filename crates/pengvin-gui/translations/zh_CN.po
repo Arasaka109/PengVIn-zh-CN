@@ -2430,16 +2430,16 @@ msgid "Sources"
 msgstr "源"
 
 #: crates/pengvin-gui/ui/mods.slint
-msgid "Add another catalog, or a single mod, by its GitHub, GTAHub or Radicle link."
-msgstr "通过 GitHub、GTAHub 或 Radicle 链接添加其他目录或单个模组。"
+msgid "Add another catalog, or a single mod, by its link."
+msgstr "通过链接添加其他目录或单个模组。"
 
 #: crates/pengvin-gui/ui/mods.slint
 msgid "Source link"
 msgstr "源链接"
 
 #: crates/pengvin-gui/ui/mods.slint
-msgid "Link a repository, or a folder in one, that holds a catalog.json or a mod.toml."
-msgstr "链接包含 catalog.json 或 mod.toml 的仓库或子目录。"
+msgid "Link a GitHub, GTAHub or Radicle folder that holds a catalog.json or a mod.toml, or a catalog.json on any website."
+msgstr "链接包含 catalog.json 或 mod.toml 的 GitHub、GTAHub 或 Radicle 目录，或任意网站上的 catalog.json。"
 
 #: crates/pengvin-gui/ui/mods.slint
 msgid "Fetching sources…"
@@ -3890,12 +3890,12 @@ msgid "Waiting for the next refresh can delay input and limit FPS."
 msgstr "等待下一次刷新可能会增加输入延迟并限制帧率。"
 
 #: apps/pengvin/src/graphics_ui/impact.rs
-msgid "Times each frame to show your latest input sooner."
-msgstr "为每一帧安排时机，让你的最新输入更快显示。"
+msgid "Shows your input sooner and can make motion smoother."
+msgstr "让你的输入更快显示，并可使画面更流畅。"
 
 #: apps/pengvin/src/graphics_ui/impact.rs
-msgid "GPU Wait can lower FPS and needs frame latency set to 1."
-msgstr "GPU Wait 可能降低帧率，并需要将帧延迟设为 1。"
+msgid "The effect on FPS depends on your PC and the scene. Most options need Frame Latency 1."
+msgstr "对帧率的影响取决于电脑和场景。大多数选项需要将帧延迟设为 1。"
 
 #: apps/pengvin/src/graphics_ui/impact.rs
 msgid "Follows the latest mouse movement but can stretch the edges during fast turns."
@@ -9338,8 +9338,8 @@ msgid "Low Latency"
 msgstr "低延迟模式"
 
 #: apps/pengvin/src/settings.rs
-msgid "GPU Wait can reduce input lag at the cost of frame rate."
-msgstr "GPU 等待可降低输入延迟，但可能略微影响帧率。"
+msgid "Reduces input lag. Try which option feels best on your PC."
+msgstr "降低输入延迟。试试哪个选项最适合你的电脑。"
 
 #: apps/pengvin/src/settings.rs
 msgid "Frame Warp"

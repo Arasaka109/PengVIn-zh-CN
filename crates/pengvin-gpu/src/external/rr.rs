@@ -742,7 +742,7 @@ pub(super) struct Inputs {
     pattern: u32,
     pub(super) exposure: u64,
     pub(super) glare: Option<(Arc<NativeImage>, u64)>,
-    /// What bringing half size reflections to full size reads and writes besides, or the light in thin surfaces.
+    /// What bringing half size reflections to full size reads and writes besides, or the rough reflections of layered surfaces.
     enlarged: Option<([VkImageView; 2], Arc<NativeImage>)>,
     /// The title's own light where it sent no ray.
     own: Option<Arc<NativeImage>>,
@@ -869,7 +869,7 @@ impl Inputs {
                     other => other?,
                 };
                 pattern = u32::from(light.checkerboard);
-                // The light of both sides of thin cloth and leaves, which the title lights with it instead.
+                // What rough surfaces under a layer of their own reflect, such as wet skin and some cloth. The title adds it to the light.
                 let held = [radiance.desc.width, radiance.desc.height];
                 mask = light.thin.and_then(|_| bound(pass, THIN_MASK)).and_then(|image| super::thin::Mask::of(image, full))
                     .map(|mask| mask.skipping(skipped_tiles(global)));
@@ -879,10 +879,10 @@ impl Inputs {
                         let found = bound(pass, THIN_MASK).map(|image| (image.desc.dxgi_format, image.desc.width, image.desc.height));
                         let held = words::<8>(u64::from(pass) + THIN_MASK * 32);
                         let view = held.as_ref().and_then(release_slots::view_of);
-                        tracing::warn!(?found, ?held, ?view, "ray regeneration: no mask of the light in thin surfaces, which is left out");
+                        tracing::warn!(?found, ?held, ?view, "ray regeneration: no mask of the rough reflections of layered surfaces, which are left out");
                     });
                 }
-                let thin = light.thin.filter(|_| mask.is_some()).and_then(|slot| image(pass, slot, &[26], held, "light in thin surfaces").ok());
+                let thin = light.thin.filter(|_| mask.is_some()).and_then(|slot| image(pass, slot, &[26], held, "rough reflections of layered surfaces").ok());
                 enlarged = thin.as_ref().and_then(|thin| Some(([0, thin.typed_storage_view().ok()?], thin.clone())));
                 let thin = thin.unwrap_or_else(|| normal.clone());
                 [radiance, specular, depth.clone(), motion, normal.clone(), base, thin, normal]

@@ -102,6 +102,7 @@ pub(crate) mod code_layouts;
 mod twins;
 pub(crate) mod views;
 mod water_detail;
+pub use descriptors::world_samplers::follow_upscaler as samplers_follow_upscaler;
 pub use descriptors::{encode_typed_buffer_vsharp, encode_vertex_buffer_vsharp, staged};
 
 #[cfg(test)]
