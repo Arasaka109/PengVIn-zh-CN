@@ -1433,6 +1433,7 @@ impl<'a> Runner<'a> {
         let mut finished = false;
         let mut last = None;
         let mut at_end = false;
+        let mut unseen = 0;
         let verify = matches!(phase, Phase::Verify(_));
         let status = self
             .invoke(
@@ -1462,6 +1463,8 @@ impl<'a> Runner<'a> {
                                         .all(|n| n <= 100_000_000),
                                 "invalid progress"
                             );
+                            unseen = shaders.unseen.min(shaders.failed);
+                            let shaders = Shaders { failed: shaders.failed - unseen, ..shaders };
                             prep.compiled = shaders.compiled;
                             prep.cached = shaders.cached;
                             prep.failed = shaders.failed;
@@ -1490,6 +1493,9 @@ impl<'a> Runner<'a> {
                 },
             )
             .await;
+        if unseen != 0 {
+            eprintln!("Shader preparation skipped {unseen} failed translations outside recorded play");
+        }
         self.exp
             .compact_readings(&mut prep.readings, Scope::Prepare, None);
         prep.millis = millis(started);

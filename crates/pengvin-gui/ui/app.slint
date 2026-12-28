@@ -4,8 +4,8 @@ export { GraphicsImpact, GraphicsHelp }
 import { Ink, Motion, Modal, Theme, Tone, Locale, Pressable, Glyph, Action, Button, ActionKind, Card, Toggle, Select, ChoiceList, MenuCard, Slider, Pill, PillVariant, Icon, TextLink, MonoText, TextField, TextArea, PrimaryButton, Segmented, Row, Tab, IconButton, PageTitle, SectionTitle, BodyText, Caption } from "kit.slint";
 import { Optimizer, SetupChoice, GraphicsChange, TrialResult, OptimizerModal } from "optimizer.slint";
 export { Optimizer, SetupChoice, GraphicsChange, TrialResult }
-import { ModsPage, DropFolderModal, RemoveModsModal, Mods, ModEntry, RemovalChoice, ModSetting, ModSettingKind, StylePack, KeroseneSettings, BlockKind, ReadmeBlock, ModPicture, BrowserMod, BrowserDep, BrowserStatus, BrowserSource } from "mods.slint";
-export { Mods, ModEntry, RemovalChoice, ModSetting, ModSettingKind, StylePack, KeroseneSettings, BlockKind, ReadmeBlock, ModPicture, BrowserMod, BrowserDep, BrowserStatus, BrowserSource }
+import { ModsPage, DropFolderModal, RemoveModsModal, Mods, ModEntry, RemovalChoice, ModSetting, ModSettingKind, StylePack, ModPack, KeroseneSettings, BlockKind, ReadmeBlock, ModPicture, BrowserMod, BrowserDep, BrowserStatus, BrowserSource } from "mods.slint";
+export { Mods, ModEntry, RemovalChoice, ModSetting, ModSettingKind, StylePack, ModPack, KeroseneSettings, BlockKind, ReadmeBlock, ModPicture, BrowserMod, BrowserDep, BrowserStatus, BrowserSource }
 import { ScrollView, ListView } from "kit.slint";
 import { LogPane } from "log.slint";
 import { FramedWindow, TitleBar, WindowAction } from "window.slint";
@@ -61,7 +61,7 @@ export struct ProfileItem { name: string, colour: color, active: bool, overrides
 export struct CheckPart { title: string, detail: string, detail-value: string, mark: Mark }
 export struct CheckItem { title: string, detail: string, detail-value: string, mark: Mark, action: CheckAction, parts: [CheckPart], command: string }
 export struct StepItem { component: Component, title: string, state: StepState, meta: string, install-command: string, progress: float, rate: string, size: string, removable: bool, remove-failed: bool }
-export struct SettingItem { key: string, section: string, section-note: string, title: string, help: string, problem: string, kind: SettingKind, on: bool, number: float, low: float, high: float, step: float, text: string, placeholder: string, choices: [string], chosen: int, shown: string, open: bool, here: bool, resettable: bool, unavailable: bool, warn: bool }
+export struct SettingItem { key: string, section: string, section-note: string, title: string, help: string, problem: string, kind: SettingKind, on: bool, number: float, low: float, high: float, step: float, text: string, placeholder: string, choices: [string], chosen: int, shown: string, open: bool, here: bool, resettable: bool, unavailable: bool, needs: string, needs-key: string, warn: bool }
 export struct Place { label: string, icon: string, shown: string, path: string }
 // A row of the export and import picker: a group's heading (`some` when only part of it is on), or one setting of an
 // open group.
@@ -203,7 +203,9 @@ export global App {
     in property <bool> driver-asking;
     in-out property <bool> firmware-open;
     callback accept-firmware();
-    callback open-firmware-license();
+    in-out property <bool> ngx-open;
+    callback accept-ngx();
+    callback open-nvidia-license();
     callback accept-preview();
     callback switch-driver(bool);
     in property <string> fluxer-url: "https://fluxer.gg/eP3RLDyP";
@@ -406,6 +408,8 @@ export global App {
     in-out property <string> deleting-profile;
     // The setting a Profiles pencil opened, picked out on Settings.
     in property <string> focus-key;
+    // Goes up each time a setting is opened by its key, so opening the same one again scrolls back to it.
+    in-out property <int> focus-asked;
     callback navigate(Page);
     callback select-profile(int);
     // The cards Play can run on, best first, and the one it will use: the last one played on, else the best.
@@ -2076,7 +2080,7 @@ component SettingRow inherits Rectangle {
     property <bool> resettable: root.item.resettable || root.flipped || root.pick >= 0;
     property <bool> wide: root.item.kind == SettingKind.path || root.item.kind == SettingKind.bindings;
     property <bool> editable: App.free && !root.item.unavailable;
-    property <length> control-width: root.wide ? Ink.control-column-width + Ink.space-8 * 2 : Ink.control-column-width;
+    property <length> control-width: root.item.needs != "" ? Ink.control-column-width + 100px : root.wide ? Ink.control-column-width + Ink.space-8 * 2 : Ink.control-column-width;
     Rectangle {
         x: -Ink.space-4; width: parent.width + Ink.space-4 * 2; border-radius: Ink.control-radius;
         background: root.picked ? Ink.selected : transparent;
@@ -2111,7 +2115,7 @@ component SettingRow inherits Rectangle {
         icon: "undo"; quiet: true; size: 24px; colour: Ink.muted; enabled: App.free && root.resettable; accessible-label: Locale.t("Reset to default");
         opacity: root.resettable ? 1 : 0; visible: self.opacity > 0.01;
         animate opacity { duration: Motion.moderate; easing: Motion.ease-out; enabled: Ink.motion; }
-        x: root.width - (root.item.kind == SettingKind.toggle ? 44px : root.control-width) - Ink.space-2 - self.width;
+        x: root.width - (root.item.kind == SettingKind.toggle && root.item.needs == "" ? 44px : root.control-width) - Ink.space-2 - self.width;
         y: (root.height - self.height) / 2;
         Tooltip { text: @markdown("\{Locale.t("Reset to default")}"); }
         activate => { root.custom = false; root.flipped = false; root.pick = -1; App.clear(root.item.key); }
@@ -2128,7 +2132,7 @@ component SettingRow inherits Rectangle {
                 Action { label: Locale.t("Remap"); enabled: root.editable; activate => { App.edit-bindings(); } }
                 IconButton { icon: "folder"; enabled: App.free; accessible-label: Locale.t("Import key bindings"); activate => { App.choose-path(root.item.key); } }
             }
-            if root.item.kind == SettingKind.choice: Select {
+            if root.item.kind == SettingKind.choice && root.item.needs == "": Select {
                 accessible-label: Locale.t(root.item.title); 
                 model: root.item.choices;
                 current-index: root.pick >= 0 ? root.pick : root.item.chosen;
@@ -2149,9 +2153,17 @@ component SettingRow inherits Rectangle {
                 Action { label: Locale.t("Apply"); enabled: root.editable; activate => { App.set-text(root.item.key, typed.text); root.custom = false; } }
                 IconButton { icon: "x"; quiet: true; accessible-label: Locale.t("Cancel"); activate => { root.custom = false; } }
             }
-            if root.item.kind == SettingKind.toggle: HorizontalLayout { alignment: end; Toggle { checked: root.on; label: root.item.title; enabled: root.editable; toggled(on) => {
+            // What has to change first, by its name; it opens that setting.
+            if root.item.needs != "": HorizontalLayout { alignment: end; spacing: Ink.space-3;
+                VerticalLayout { alignment: center;
+                    Action { label: root.item.needs; icon: "arrow-right"; icon-after: true; target-height: 32px; font-size: Ink.label-size; horizontal-padding: Ink.space-3; enabled: App.free;
+                        activate => { App.edit-setting(root.item.needs-key); } }
+                }
+                if root.item.kind == SettingKind.toggle: VerticalLayout { alignment: center; Toggle { checked: root.on; label: root.item.title; enabled: false; } }
+            }
+            if root.item.kind == SettingKind.toggle && root.item.needs == "": HorizontalLayout { alignment: end; Toggle { checked: root.on; label: root.item.title; enabled: root.editable; toggled(on) => {
                 root.flipped = on != root.item.on; App.set-switch(root.item.key, on); } } }
-            if root.item.kind == SettingKind.slider: Slider {
+            if root.item.kind == SettingKind.slider && root.item.needs == "": Slider {
                 value: root.item.number; minimum: root.item.low; maximum: root.item.high; step: root.item.step;
                 label: root.item.title; enabled: root.editable;
                 committed(value) => { App.set-number(root.item.key, value); }
@@ -2418,9 +2430,9 @@ component SettingsPage inherits Rectangle {
         scroll := ScrollView {
             x: 0px; y: 0px; width: parent.width + Ink.page-padding; height: parent.height;
             content-width: self.visible-width;
-            // Another section opens at its top, not at the last one's scroll position.
+            // Another section opens at its top, not at the last one's scroll position, unless a setting in it was asked for.
             property <string> group: App.group;
-            changed group => { self.viewport-y = 0; }
+            changed group => { if App.focus-key == "" { self.viewport-y = 0; } }
             contents := VerticalLayout {
                 padding-bottom: Ink.page-padding; padding-right: max(Ink.page-padding, scroll.visible-width - root.widest);
                 spacing: 0px; alignment: start;
@@ -2440,7 +2452,7 @@ component SettingsPage inherits Rectangle {
                         border-top-left-radius: entry.first ? Ink.card-radius : 0px; border-top-right-radius: self.border-top-left-radius;
                         border-bottom-left-radius: entry.last && !entry.more ? Ink.card-radius : 0px; border-bottom-right-radius: self.border-bottom-left-radius;
                         HorizontalLayout { padding-left: Ink.space-5; padding-right: Ink.space-5;
-                            SettingRow {
+                            row := SettingRow {
                                 item: s;
                                 divider: !entry.last || entry.more;
                                 picked: s.key == App.focus-key;
@@ -2450,6 +2462,12 @@ component SettingsPage inherits Rectangle {
                                 property <length> at: self.absolute-position.y - contents.absolute-position.y;
                                 changed at => { self.bring-into-view(); }
                                 changed picked => { self.bring-into-view(); }
+                                property <int> asked: App.focus-asked;
+                                changed asked => { self.bring-into-view(); }
+                                // A row of a section just opened sees no change: it scrolls once the first layout is done.
+                                property <bool> fresh;
+                                init => { self.fresh = self.picked; }
+                                Timer { interval: 1ms; running: row.fresh; triggered => { row.fresh = false; row.bring-into-view(); } }
                                 function bring-into-view() {
                                     if self.picked { scroll.content-y = max(scroll.visible-height - scroll.content-height, min(0px, Ink.space-5 - self.at)); }
                                 }
@@ -2618,7 +2636,7 @@ component SettingsNav inherits Rectangle {
     for g[i] in App.config-error == "" ? App.groups : []: NavItem {
         x: 0px; y: root.label + i * root.pitch; width: parent.width; visible: i < root.games;
         title: Locale.t(g); selected: i == root.game;
-        icon: g == "General" ? "sliders" : g == "Paths" ? "folder" : g == "Graphics" ? "layers" : g == "Quality of Life" ? "star" : g == "Display" ? "monitor"
+        icon: g == "General" ? "sliders" : g == "Paths" ? "folder" : g == "Graphics" ? "layers" : g == "Quality of Life" ? "star" : g == "Advanced Graphics" ? "checklist" : g == "Custom Graphics" ? "pencil" : g == "Display" ? "monitor"
             : g == "Input" ? "keyboard" : g == "Overlays" ? "gauge" : g == "System" ? "cpu" : g == "Discord" ? "discord"
             : g == "Profiling" ? "activity" : g == "Dev" ? "terminal" : "box";
         activate => { App.select-group(g); root.go(0); }
@@ -3057,7 +3075,10 @@ component DriverSwitchModal inherits Modal {
     }
 }
 
-component FirmwareModal inherits Modal {
+component LicenseModal inherits Modal {
+    in property <string> heading;
+    in property <string> body;
+    callback accepted();
     TouchArea { clicked => { root.leave(); } }
     FocusScope {
         init => { self.focus(); }
@@ -3077,14 +3098,14 @@ component FirmwareModal inherits Modal {
         TouchArea {}
         firmware-body := VerticalLayout {
             padding: Ink.space-5; spacing: Ink.space-4;
-            Text { text: Locale.t("Get newer firmware from NVIDIA?"); color: Ink.text; font-size: Ink.section-size; font-weight: Ink.semibold; }
+            Text { text: root.heading; color: Ink.text; font-size: Ink.section-size; font-weight: Ink.semibold; }
             Rectangle { height: 1px; background: Ink.line-soft; }
-            BodyText { text: Locale.t("Your card didn’t start on the preview’s driver, and newer firmware may fix that (420 MB)."); }
-            HorizontalLayout { alignment: start; TextLink { label: Locale.t("Read NVIDIA’s license agreement"); activate => { App.open-firmware-license(); } } }
+            BodyText { text: root.body; }
+            HorizontalLayout { alignment: start; TextLink { label: Locale.t("Read NVIDIA’s license agreement"); activate => { App.open-nvidia-license(); } } }
             HorizontalLayout {
                 spacing: Ink.space-3; alignment: end;
                 Action { label: Locale.t("Cancel"); kind: ActionKind.quiet; activate => { root.leave(); } }
-                Action { label: Locale.t("Accept license and download"); enabled: App.free; activate => { root.leave(); App.accept-firmware(); } }
+                Action { label: Locale.t("Accept license and download"); enabled: App.free; activate => { root.leave(); root.accepted(); } }
             }
         }
     }
@@ -5392,8 +5413,11 @@ export component AppWindow inherits FramedWindow {
         width: parent.width; height: parent.height;
         gone => { App.driver-switch-open = false; }
     }
-    if App.firmware-open: FirmwareModal {
+    if App.firmware-open: LicenseModal {
         width: parent.width; height: parent.height;
+        heading: Locale.t("Get newer firmware from NVIDIA?");
+        body: Locale.t("Your card didn’t start on the preview’s driver, and newer firmware may fix that (420 MB).");
+        accepted => { App.accept-firmware(); }
         gone => { App.firmware-open = false; }
     }
     if App.checks-open: ChecksModal {
@@ -5415,6 +5439,13 @@ export component AppWindow inherits FramedWindow {
     if App.setup-open: SetupModal {
         width: parent.width; height: parent.height;
         gone => { App.setup-open = false; }
+    }
+    if App.ngx-open: LicenseModal {
+        width: parent.width; height: parent.height;
+        heading: Locale.t("Get DLSS from NVIDIA?");
+        body: Locale.t("DLSS on NVK needs a file from NVIDIA’s driver (6 MB).");
+        accepted => { App.accept-ngx(); }
+        gone => { App.ngx-open = false; }
     }
     if Optimizer.opened: OptimizerModal {
         width: parent.width; height: parent.height;

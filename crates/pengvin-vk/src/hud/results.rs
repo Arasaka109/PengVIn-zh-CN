@@ -5,6 +5,7 @@ use pengvin_core::bench_stats::{
     FrameSample, Hitch, Segment, SegmentStats, SegmentWindow, Summary, segment_stats,
 };
 use pengvin_core::measurement::benchmark::BenchmarkOrigin;
+use pengvin_core::measurement::rush_hour::Failure;
 pub use pengvin_core::measurement::benchmark::{BenchmarkResultsAction as ResultsAction, ResultsExport};
 
 use super::font::{Font, atlas_for_rows};
@@ -56,6 +57,8 @@ pub struct Results {
     pub timestamp: Option<String>,
     /// The route stopped before its end, so its figures cover only the part measured until then.
     pub stopped: bool,
+    /// It stopped because this step of Rush hour went wrong.
+    pub failure: Option<Failure>,
 }
 
 pub struct Report {
@@ -300,7 +303,13 @@ pub(super) fn paint(
         ResultsExport::Failed => "Save failed".to_owned(),
         ResultsExport::Unconfirmed => "Save not confirmed".to_owned(),
     };
-    let status_width = right - left - title_width - px(32);
+    let mut status_width = right - left - title_width - px(32);
+    if let Some(failure) = data.failure {
+        let frames = data.samples.iter().rev().filter(|sample| sample.segment == Segment::Measured);
+        let why = failure.text(frames.map(|sample| sample.frame_ns));
+        let why = c.fit_text(Font::Label, why, status_width - px(16));
+        status_width -= px(16) + c.text(left + title_width + px(16), px(48), Font::Label, &why, MUTED, Align::Left, 0);
+    }
     if let Some(timestamp) = &data.timestamp {
         let timestamp = c.fit_text(Font::Label, timestamp, status_width);
         c.text(

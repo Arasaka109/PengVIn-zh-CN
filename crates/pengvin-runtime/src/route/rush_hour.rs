@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use pengvin_core::measurement::rush_hour::{
-    COOLDOWN, DRIVE, DURATION, EXIT, GETAWAY, SCENES, WARMUP,
+    COOLDOWN, DRIVE, DURATION, EXIT, Failure, GETAWAY, SCENES, WARMUP,
 };
 use pengvin_core::measurement::view::{Scene, View, distance};
 use pengvin_mod::input::{PAD_A, PAD_LEFT_SHOULDER, PAD_Y, Pad};
@@ -441,7 +441,7 @@ impl Driver {
         t: f32,
         dt: f32,
         p: Point,
-    ) -> Result<(), String> {
+    ) -> Result<(), (Failure, String)> {
         let (before, after) = drive(n, car, t, n.coords(car), p);
         if t >= DURATION {
             return Ok(());
@@ -469,10 +469,11 @@ impl Driver {
             lost_speed = *accumulated;
         }
         if lost_speed > 6. || self.contact.is_some() && lost_speed > 4. {
-            return Err(format!(
+            let why = format!(
                 "The car lost {:.0} km/h in a collision at {t:.1} s",
                 lost_speed * 3.6
-            ));
+            );
+            return Err((Failure::Crash, why));
         }
         Ok(())
     }
@@ -922,7 +923,7 @@ impl Run {
         t: f32,
         start: f32,
         in_car: bool,
-    ) -> Result<bool, String> {
+    ) -> Result<bool, (Failure, String)> {
         if self.boarded {
             return Ok(true);
         }
@@ -945,14 +946,18 @@ impl Run {
                 controls(Some(Pad::default()));
                 Ok(false)
             }
-            Boarding::MissedDoor => Err(format!("Missed the driver's door at {at:?}")),
-            Boarding::TimedOut => Err(format!(
-                "Did not finish entering the car by {t:.1} s at {at:?}"
+            Boarding::MissedDoor => Err((
+                Failure::Boarding,
+                format!("Missed the driver's door at {at:?}"),
+            )),
+            Boarding::TimedOut => Err((
+                Failure::Boarding,
+                format!("Did not finish entering the car by {t:.1} s at {at:?}"),
             )),
         }
     }
 
-    fn load(&mut self, n: &Natives<'_>) -> Result<Step, String> {
+    fn load(&mut self, n: &Natives<'_>) -> Result<Step, (Failure, String)> {
         let resource = if let Some(car) = self.car {
             if let Some(why) = downtown::scene_wait(n) {
                 if why == "the gameplay camera" && self.waiting_for != Some(why) {
@@ -986,7 +991,9 @@ impl Run {
                 if delay < 4.5 {
                     return Ok(Step::Loading);
                 }
-                self.pursuit.armed(n)?;
+                self.pursuit
+                    .armed(n)
+                    .map_err(|why| (Failure::Loading, why))?;
                 tracing::info!(player=?n.coords(self.ped), car=?n.coords(car), "Rush hour ready");
                 rain(n, 0.);
                 self.started = Some(Instant::now());
@@ -1003,17 +1010,24 @@ impl Run {
             tracing::info!(resource, "Rush hour: waiting");
         }
         if self.waiting.elapsed() > LOAD_WAIT {
-            return Err(format!("Timed out waiting for {resource}"));
+            return Err((
+                Failure::Loading,
+                format!("Timed out waiting for {resource}"),
+            ));
         }
         Ok(Step::Loading)
     }
 
-    pub(super) fn tick(&mut self, n: &Natives<'_>, playing: bool) -> Result<Step, String> {
+    pub(super) fn tick(
+        &mut self,
+        n: &Natives<'_>,
+        playing: bool,
+    ) -> Result<Step, (Failure, String)> {
         if !playing || n.player() != self.ped {
-            return Err("The player left gameplay".into());
+            return Err((Failure::Lost, "The player left gameplay".into()));
         }
         if let Some(error) = self.spawn_error.take() {
-            return Err(error);
+            return Err((Failure::Loading, error));
         }
         let Some(started) = self.started else {
             traffic(n);
@@ -1026,7 +1040,7 @@ impl Run {
         let car = if t >= APPROACH {
             self.getaway
                 .filter(|id| flag(n, Native::DoesEntityExist, id))
-                .ok_or("The getaway car is missing")?
+                .ok_or_else(|| (Failure::Lost, "The getaway car is missing".into()))?
         } else {
             first
         };
@@ -1049,7 +1063,10 @@ impl Run {
                 "Rush hour: above 300 km/h"
             );
             if seconds < FAST_SECONDS as f32 {
-                return Err("The getaway car did not sustain 300 km/h".into());
+                return Err((
+                    Failure::Speed,
+                    "The getaway car did not sustain 300 km/h".into(),
+                ));
             }
             super::stretch_end();
             super::marker();
@@ -1087,14 +1104,18 @@ impl Run {
         let target = if t < DEPARTURE {
             self.boarded = false;
             self.waiting_entry = false;
-            let [_, _, _, forward] = rendered_camera(n).ok_or("Missing gameplay camera")?;
+            let [_, _, _, forward] = rendered_camera(n)
+                .ok_or_else(|| (Failure::Lost, "Missing gameplay camera".into()))?;
             if t < ENTER
                 && !self.stick.vault.is_some_and(|start| t - start < 2.4)
                 && [Native::IsPedJumping, Native::IsVaulting]
                     .into_iter()
                     .any(|kind| call(n, kind, &self.ped, 1)[0] & 255 != 0)
             {
-                return Err(format!("The player jumped at {t:.1} s near {at:?}"));
+                return Err((
+                    Failure::Strayed,
+                    format!("The player jumped at {t:.1} s near {at:?}"),
+                ));
             }
             walk(n, self.ped, last, t, at, &mut self.stick, dt, forward);
             on_foot(t)
@@ -1119,7 +1140,8 @@ impl Run {
         if !turn.judges() {
             return Ok(Step::Playing(elapsed));
         }
-        let [camera, _, _, forward] = rendered_camera(n).ok_or("The gameplay camera is missing")?;
+        let [camera, _, _, forward] = rendered_camera(n)
+            .ok_or_else(|| (Failure::Lost, "The gameplay camera is missing".into()))?;
         let mut traffic = 0;
         nearby(n, self.ped, Native::NearbyVehicles, |other| {
             if other != car && !self.lane.cleared.contains(&other) {
@@ -1181,9 +1203,10 @@ impl Run {
             }
             Ruling::Waits => {}
             Ruling::Left => {
-                return Err(format!(
+                let why = format!(
                     "Gameplay diverged at {t:.1} s: player {at:?}, target {target:?}, camera {camera:?}, driving {in_car}"
-                ));
+                );
+                return Err((Failure::Strayed, why));
             }
         }
         Ok(Step::Playing(elapsed))

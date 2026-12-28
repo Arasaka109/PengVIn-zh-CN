@@ -269,41 +269,44 @@ sync_release() {
   store=$node_store mirror=
   # A node that was offline works through the network's backlog first, and answers nothing until it is done.
   # A stopped node refuses at once.
-  local seed=z6MkoD4tKh4U8QKLQi5c91QMrAPJNVKsXEmfXEWHnZN5YenP
-  local asked nid connection started=false limit=120 give_up=$((SECONDS + 180)) peers=() reply code settled tip=
+  local asked started=false limit=120 give_up=$((SECONDS + 180)) peers=() reply code settled tip= node=true patience=180
   if [[ $sources == true ]]; then
     limit=45 give_up=0 peers=(--max-replicas 3)
   elif [[ ${1:-} == retry ]]; then
     limit=15 give_up=0 peers=(--max-replicas 3)
   fi
   [[ $sources == true ]] || tip=$(ask_https) || tip=
-  until asked=$SECONDS; nid=$("$rad" node status --only nid 2>/dev/null); do
+  # The release can come from $https_seed then, without a node that is busy or does not start.
+  [[ -z $tip ]] || patience=15
+  until asked=$SECONDS; timeout "$patience" "$rad" node status --only nid >/dev/null 2>&1; do
     if ((SECONDS - asked < 5)); then
-      start_node || stop "Start Radicle with '$rad_shown node start'."
+      start_node && continue
+      [[ -n $tip ]] || stop "Start Radicle with '$rad_shown node start'."
+    elif [[ -z $tip ]]; then
+      ((SECONDS < give_up)) || stop "Radicle is still catching up with its network. Try again in a few minutes." 20
       continue
     fi
-    ((SECONDS < give_up)) || stop "Radicle is still catching up with its network. Try again in a few minutes." 20
+    node=false
+    break
   done
-  if [[ ! -d $store ]]; then
+  if [[ $node == true && ! -d $store ]]; then
     [[ $sources == false ]] || return 0
-    until asked=$SECONDS; "$rad" seed --no-fetch --scope followed "rad:$rid" >&2; do
+    until asked=$SECONDS; timeout "$patience" "$rad" seed --no-fetch --scope followed "rad:$rid" >&2; do
+      if [[ -n $tip ]]; then
+        node=false
+        break
+      fi
       ((SECONDS - asked >= 5)) || stop "Could not add PengVIn to Radicle." 20
       ((SECONDS < give_up)) || stop "Radicle is still catching up with its network. Try again in a few minutes." 20
     done
-  fi
-  if [[ ${1:-} != retry && $nid != "$seed" ]] &&
-    connection=$(timeout 4 "$rad" node connect --timeout 3s "$seed@hkm0b4ywrts.sn.mynetname.net:8776" 2>/dev/null) &&
-    [[ $connection == ✓* ]]; then
-    peers=(--seed "$seed")
   fi
   # Seeds are tried one at a time, each for the whole timeout, so a long one lets a dead seed use up the limit.
   # Every run looks up the seeds again, so one found since the last run gets its turn.
   settled=$((SECONDS + 20))
   [[ -z $tip || ! -d $store ]] || limit=20
-  while :; do
+  while [[ $node == true ]]; do
     code=0
     reply=$(timeout --foreground -k 3 "$limit" "$rad" sync --fetch --replicas 1 "${peers[@]}" --timeout 10s --signed-refs-feature-level parent "rad:$rid" 2>&1) || code=$?
-    peers=()
     printf '%s\n' "$reply" >&2
     if ((code == 0)); then
       # `rad sync` also exits with 0 when no seed answered.

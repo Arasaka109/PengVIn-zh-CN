@@ -45,8 +45,8 @@ const TOGETHER: usize = 12;
 const SPINS: u32 = 256;
 pub const AGAIN_AFTER: [Duration; 4] = [Duration::from_millis(1), Duration::from_millis(2), Duration::from_millis(4), Duration::from_millis(8)];
 
-pengvin_core::switch!(pub ONE_QUEUE = "dev.gpu.one_queue", Never, Live, "Runs the title's compute lists on the graphics queue.");
-pengvin_core::switch!(TURNS_ON_GRAPHICS = "dev.gpu.turns_on_graphics", Nvk, Live, "Runs the title's compute lists on the graphics queue while the driver can only let the two queues take turns.");
+pengvin_core::switch!(pub ONE_QUEUE = "dev.gpu.one_queue", Never, Live, "Prefers graphics for PengVIn’s own work, not the title’s compute queues.");
+pengvin_core::switch!(TURNS_ON_GRAPHICS = "dev.gpu.turns_on_graphics", Nvk, Live, "Prefers graphics for PengVIn’s own work when the driver alternates queues.");
 
 pengvin_core::switch!(TAPE_AT_ONCE = "dev.gpu.tape_at_once", Other, Live, "The thread that recorded a list hands it to the driver itself when the list is short or ours are all busy, so the thread that sends finds every list ready.");
 

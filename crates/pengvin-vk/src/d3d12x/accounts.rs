@@ -47,17 +47,6 @@ fn kib(value: &str) -> Option<u64> {
     n.checked_mul(unit).filter(|&b| i64::try_from(b).is_ok())
 }
 
-fn kernel_ram_limit() -> u64 {
-    static LIMIT: OnceLock<u64> = OnceLock::new();
-    *LIMIT.get_or_init(|| {
-        std::fs::read_to_string("/sys/module/ttm/parameters/pages_limit")
-            .ok()
-            .and_then(|pages| pages.trim().parse::<u64>().ok())
-            .filter(|&pages| pages != 0)
-            .map_or(pengvin_linux::mem::total() as u64 / 2, |pages| pages.saturating_mul(4096))
-    })
-}
-
 fn parse_fdinfo(texts: impl IntoIterator<Item = String>, pdev: &str) -> Process {
     let mut seen = std::collections::BTreeSet::new();
     let mut p = Process::default();
@@ -85,7 +74,7 @@ fn parse_fdinfo(texts: impl IntoIterator<Item = String>, pdev: &str) -> Process 
                 vram_used: used,
                 vram_total: total,
                 gtt_used: field("nouveau-gtt-used:").and_then(kib).unwrap_or(0),
-                gtt_total: field("nouveau-gtt-total:").and_then(kib).unwrap_or(u64::MAX).min(kernel_ram_limit()),
+                gtt_total: field("nouveau-gtt-total:").and_then(kib).unwrap_or(u64::MAX).min(pengvin_linux::mem::ttm_ram_limit()),
                 evicted_vram: 0,
             });
         }
@@ -205,6 +194,35 @@ pub fn cached_budget_sample() -> BudgetSample {
     **CACHED_BUDGET.load()
 }
 
+/// The card's memory as NVK counts it on NVIDIA's kernel driver, which says it neither in a file nor through DRM.
+fn nvk_on_nvidia(ctx: &crate::vk::context::VkContext) -> Option<BudgetSample> {
+    if ctx.driver_id != crate::vk::ffi::VK_DRIVER_ID_MESA_NVK {
+        return None;
+    }
+    let props = &ctx.memory_properties;
+    let (heap, total) = (0..props.memoryHeapCount)
+        .map(|heap| (heap, props.memoryHeaps[heap as usize]))
+        .filter(|(_, heap)| heap.flags & HEAP_DEVICE_LOCAL != 0)
+        .map(|(index, heap)| (index, heap.size))
+        .max_by_key(|&(_, size)| size)?;
+    let (budget, used) = ctx.heap_budget(heap).filter(|&(budget, _)| budget != 0)?;
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| tracing::info!("the card's memory in use is read from NVK's heap budget"));
+    Some(BudgetSample { vram_used: total.saturating_sub(budget.saturating_sub(used)), vram_total: total, ..Default::default() })
+}
+
+fn nouveau_fd(ctx: &crate::vk::context::VkContext) -> Option<std::os::fd::RawFd> {
+    (ctx.driver_id == crate::vk::ffi::VK_DRIVER_ID_MESA_NVK)
+        .then(|| ctx.title_provider().ok()?.drm_fd())
+        .flatten()
+        .filter(|&fd| pengvin_linux::drm::on_nouveau(fd))
+}
+
+pub fn nouveau_ram_limit() -> Option<u64> {
+    nouveau_fd(crate::console_side::context()?)?;
+    Some(pengvin_linux::mem::ttm_ram_limit())
+}
+
 fn capture(min_interval: Duration, measured: Option<(Instant, &Process)>) -> Arc<BudgetSample> {
     let mut last = match REFRESH.try_lock() {
         Ok(guard) => guard,
@@ -219,9 +237,7 @@ fn capture(min_interval: Duration, measured: Option<(Instant, &Process)>) -> Arc
         return CACHED_BUDGET.load_full();
     };
     *last = Some(now);
-    let fd = (ctx.driver_id == crate::vk::ffi::VK_DRIVER_ID_MESA_NVK)
-        .then(|| ctx.title_provider().ok()?.drm_fd())
-        .flatten();
+    let fd = nouveau_fd(ctx);
     if let Some(fd) = fd.filter(|_| HOLD_MAX_CLOCKS.on())
         && pengvin_linux::drm::nouveau_hold_max_clocks(fd) == Some(false)
         && !CLOCKS_REFUSED.swap(true, Ordering::Relaxed)
@@ -230,12 +246,17 @@ fn capture(min_interval: Duration, measured: Option<(Instant, &Process)>) -> Arc
     }
     let pdev = ctx.host().pci_pdev.as_deref();
     let sysfs = pdev.and_then(device);
-    if sysfs.is_none() && fd.is_none() {
+    let driver = (sysfs.is_none() && fd.is_none()).then(|| nvk_on_nvidia(ctx)).flatten();
+    if sysfs.is_none() && fd.is_none() && driver.is_none() {
         return CACHED_BUDGET.load_full();
     }
     let sampled;
     let process = match (measured, fd, pdev) {
         (Some((_, process)), _, _) => process,
+        _ if driver.is_some() => {
+            sampled = Process::default();
+            &sampled
+        }
         (None, Some(fd), _) => {
             let text = std::fs::read_to_string(format!("/proc/self/fdinfo/{fd}")).ok();
             sampled = parse_fdinfo(text, pdev.unwrap_or_default());
@@ -252,7 +273,7 @@ fn capture(min_interval: Duration, measured: Option<(Instant, &Process)>) -> Arc
         }
         (None, None, None) => return CACHED_BUDGET.load_full(),
     };
-    let Some(mut card) = sysfs.or(process.device).or_else(|| {
+    let Some(mut card) = sysfs.or(process.device).or(driver).or_else(|| {
         let props = &ctx.memory_properties;
         let total = props.memoryHeaps[..props.memoryHeapCount as usize]
             .iter()
@@ -348,7 +369,9 @@ pub(crate) struct Sensors {
 
 pub(crate) fn sensors(pdev: &str) -> Option<Sensors> {
     static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
-    let dir = DIR.get_or_init(|| card_dir_with(pdev, "gpu_busy_percent")).as_deref()?;
+    let Some(dir) = DIR.get_or_init(|| card_dir_with(pdev, "gpu_busy_percent")).as_deref() else {
+        return crate::nvml::sensors(pdev);
+    };
     let hw = std::fs::read_dir(dir.join("hwmon")).ok().and_then(|mut d| d.next()?.ok()).map(|e| e.path());
     let read = |path| std::fs::read_to_string(path).ok()?.trim().parse::<u64>().ok();
     let sensor = |file: &str| read(hw.as_ref()?.join(file));

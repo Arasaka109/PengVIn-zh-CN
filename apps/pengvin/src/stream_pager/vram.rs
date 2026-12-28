@@ -465,6 +465,9 @@ pub(super) fn line(s: &Sample, window_ms: u64) -> String {
 }
 
 pub(super) fn report(stats: &super::stats::Sample, window_ms: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    pengvin_gpu::pager_vram::CPU_BLOCKS.store(stats.backing.kinds[0], Relaxed);
+    pengvin_gpu::pager_vram::PLAIN_RAM.store(stats.backing.backed_ram_bytes, Relaxed);
     if !ledger::on() {
         return;
     }

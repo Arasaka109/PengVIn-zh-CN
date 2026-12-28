@@ -32,6 +32,7 @@ use crate::run::failure::Failure;
 pub(crate) mod aside;
 pub(crate) mod experiments;
 pub(crate) mod layout;
+pub(crate) mod needs;
 pub(crate) mod retired;
 pub(crate) mod transfer;
 
@@ -185,6 +186,9 @@ pengvin_core::section! {
         pub fast_simulation: bool = false,
         #[help = "Steady rain everywhere in wet weather outside missions. Off, the title decides where it rains."]
         pub free_roam_rain: bool = false,
+        #[title = "Phone Extras"]
+        #[help = "Lets you turn the phone on its side, make app folders, set a wallpaper, and look around on foot while it is out."]
+        pub phone_extras: bool = false,
         #[title = "Achievement Pop-Ups"]
         #[help = "A pop-up and chime on each unlock, which is saved either way."]
         pub achievement_popups: bool = true,
@@ -382,9 +386,6 @@ pengvin_core::section! {
         pub frame_generation_frames: dlssg::Shown = dlssg::Shown::default(),
         #[help = "Also controls the screen color gradient."]
         pub vignette: bool = true,
-        #[title = "Show Advanced"]
-        #[help = "Shows all graphics settings, grouped by category."]
-        pub advanced_graphics: bool = false,
         #[title = "Depth of Field"]
         #[help = "Blurs objects outside the camera's focus."]
         pub depth_of_field: bool = true,
@@ -404,7 +405,7 @@ pengvin_core::section! {
         #[help = "Brighter reflections in water, most of all at night."]
         pub stronger_water_reflections: bool = false,
         #[title = "Fog Smoothing"]
-        #[help = "Less blocky fog and smoke. Full looks best, uses more GPU time and needs an AMD card."]
+        #[help = "Less blocky fog and smoke. Full looks best, uses more GPU time and needs an AMD card, or an RTX 20 to 40 with NVK."]
         pub fog_smoothing: FogSmoothing = FogSmoothing::Filter,
         #[title = "Detailed Clouds"]
         #[help = "Finer shapes and edges in clouds, at a small cost."]
@@ -802,13 +803,6 @@ impl Display {
         self.upscaler == Upscaler::Dlss && self.ray_reconstruction.active().is_some()
     }
 
-    /// Whether reflections pass through something that can make windows and car paint look real.
-    pub fn glazes_reflections(&self) -> bool {
-        self.traces_reflections()
-            && self.ray_tracing_mode() != RayTracing::Minimal
-            && (self.ray_regeneration && self.can_regenerate() || self.reconstructs())
-    }
-
     pub fn traces_reflections(&self) -> bool {
         traces_reflections(self.ray_tracing, self.ray_traced())
     }
@@ -981,7 +975,7 @@ pengvin_core::section! {
         #[help = "A key like Shift+F4 marks a moment for a problem report while you play; off for no key."]
         pub mark_key: pengvin_runtime::hud::Hotkey = pengvin_runtime::hud::Hotkey::default(),
         #[title = "Rotate Phone Key"]
-        #[help = "Turns the phone on its side on the home screen and in apps that allow it; off for no key."]
+        #[help = "Turns the phone on its side with Phone Extras on, or in a mod's app that allows it; off for no key."]
         pub rotate_phone_key: pengvin_runtime::hud::Hotkey = pengvin_runtime::phone::ROTATE_KEY,
         #[title = "Mouse Tuning File"]
         #[help = "Custom curve and dead zone. Unset uses the built-in one."]
@@ -1115,7 +1109,7 @@ pub fn button_line(title: &str, to: Button, label: &str) -> String {
 pengvin_core::section! {
     pub struct Driver / DriverLayer {
         #[title = "Vulkan Driver"]
-        #[help = "Auto picks the driver for your card. NVK on NVIDIA’s Kernel Driver is an experiment and needs NVIDIA’s open kernel modules 620."]
+        #[help = "Auto picks the driver for your card. NVK on NVIDIA’s Kernel Driver is an experiment and needs NVIDIA’s open kernel modules 620 or 621."]
         pub vulkan: Vulkan = Vulkan::Auto,
         #[title = "Graphics Card"]
         #[help = "The card to play on, as vendor:device in hex, e.g. 1002:744c."]
@@ -1251,6 +1245,9 @@ pengvin_core::section! {
         #[title = "Shader Cache Size"]
         #[help = "Active shaders stay on disk even above this limit."]
         pub shader_cache: Memory = Memory::from_mib(16384),
+        #[title = "Keep Invalid Cache"]
+        #[help = "Keeps shaders from older graphics driver versions, which only those versions can use."]
+        pub keep_invalid_cache: bool = false,
         #[title = "Load Cached Shader Objects at Startup"]
         #[help = "Prepare previously used shader objects from stored binaries while the title starts."]
         pub warm_objects: bool = true,
@@ -1411,7 +1408,7 @@ menu_choice! {
     RayTracing("display.ray_tracing", rows) {
         On: "on" => "On",
         // Saved as `off`, its name before the rename, so a restored earlier build still reads the config.
-        Minimal: "off" => "Minimal",
+        Minimal: "off" => "Minimal (experimental)",
         Custom: "custom" => "Custom",
     }
 }
@@ -2915,16 +2912,6 @@ impl Settings {
         self.display.sharp_reflection_shadows && self.can_sharpen_reflection_shadows()
     }
 
-    /// Whether global illumination on Ultra has the title trace full-resolution reflections by itself.
-    pub fn traces_full_ultra_lighting(&self) -> bool {
-        self.traces_ultra_lighting() && !self.display.title_gi_off()
-    }
-
-    /// Whether the water filter can run: with full-resolution reflections it only does while Ray Regeneration is on.
-    pub fn filters_water(&self) -> bool {
-        !(self.full_reflections() || self.traces_full_ultra_lighting()) || self.amd_ray_regeneration()
-    }
-
     pub fn raw_reflections(&self) -> bool {
         self.reconstructs_rays() || self.prepares_ray_regeneration() || self.live_upscaling() && crate::setup::dlss_models(self, true).iter().any(|model| model.ray())
     }
@@ -2973,6 +2960,7 @@ fn gpu_settings(
     pengvin_gpu::settings::Settings {
         cache: s.paths.cache.clone(),
         shader_cache_bytes: s.run.shader_cache.mib().saturating_mul(1 << 20),
+        keep_invalid_cache: s.run.keep_invalid_cache,
         splash: s.title.splash,
         vsync: s.display.vsync,
         refresh_slots: s.display.refresh_slots,
@@ -3184,6 +3172,7 @@ pub fn install_title(settings: &Settings, decided: &Decided, measurement: bool) 
     crate::mips::set_texture_detail(s.display.texture_detail.drop());
     pengvin_runtime::hud::start(s.display.perf_hud, crate::pengvin_menu::config::perf_hud_pressed);
     pengvin_runtime::hud::set_mark_key(s.input.mark_key);
+    pengvin_runtime::phone::set_extras(s.title.phone_extras);
     pengvin_game::phone_navigation::set_enabled(s.display.phone_navigation);
     pengvin_runtime::phone::set_walks_in_apps(s.input.phone_walk);
     pengvin_runtime::phone::set_rotate_key(s.input.rotate_phone_key);

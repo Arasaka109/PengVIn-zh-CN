@@ -8,8 +8,6 @@ const GIB: u64 = 1 << 30;
 const LEAST_STREAM: u64 = 2 * GIB;
 const LEAST_PINCHED: u64 = 3 * GIB / 2;
 const CPU_CHUNKS_MOST: u64 = 2 * GIB;
-/// Discrete AMD cards whose GTT cap is at most this (16 and 24 GB machines, where Linux caps GTT
-/// at half of RAM) keep the CPU's streamed chunks in plain RAM so they do not fill the GTT.
 const TIGHT_GTT: u64 = 12 * GIB;
 const SLACK: u64 = 128 * MIB;
 const REGROW: u64 = 32 * MIB;
@@ -51,7 +49,7 @@ pub(crate) struct Stream {
 
 impl Machine {
     pub(crate) fn tight_gtt(self) -> bool {
-        self.integrated || (self.gtt != 0 && self.gtt <= TIGHT_GTT)
+        self.integrated || tight_gtt(self.gtt)
     }
 
     pub(crate) fn stop_floor(self) -> u64 {
@@ -205,21 +203,29 @@ fn shares_ram(gpus: &[pengvin_core::gpu::Gpu], wanted: Option<pengvin_gpu::setti
         })
 }
 
+pub(crate) fn tight_gtt(bytes: u64) -> bool {
+    (1..=TIGHT_GTT).contains(&bytes)
+}
+
 fn tight_gtt_amd(gpus: &[pengvin_core::gpu::Gpu], wanted: Option<pengvin_gpu::settings::Card>) -> bool {
     gpus.iter()
         .filter(|gpu| {
             gpu.vendor == pengvin_core::gpu::AMD
                 && wanted.is_none_or(|card| gpu.vendor == card.vendor && gpu.device_id() == Some(card.device))
         })
-        .any(|gpu| sysfs_bytes(&gpu.sysfs, "mem_info_gtt_total").is_some_and(|gtt| gtt != 0 && gtt <= TIGHT_GTT))
+        .any(|gpu| sysfs_bytes(&gpu.sysfs, "mem_info_gtt_total").is_some_and(tight_gtt))
 }
 
 pub(crate) fn cpu_chunks_mib(
     gpus: &[pengvin_core::gpu::Gpu],
     wanted: Option<pengvin_gpu::settings::Card>,
     radv: bool,
+    nouveau: bool,
 ) -> u64 {
-    if shares_ram(gpus, wanted) || (radv && tight_gtt_amd(gpus, wanted)) {
+    if shares_ram(gpus, wanted)
+        || (radv && tight_gtt_amd(gpus, wanted))
+        || (nouveau && tight_gtt(pengvin_linux::mem::ttm_ram_limit()))
+    {
         CPU_CHUNKS_MOST / MIB
     } else {
         0

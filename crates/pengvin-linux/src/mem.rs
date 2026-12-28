@@ -183,6 +183,17 @@ pub fn total() -> usize {
     })
 }
 
+pub fn ttm_ram_limit() -> u64 {
+    static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::fs::read_to_string("/sys/module/ttm/parameters/pages_limit")
+            .ok()
+            .and_then(|pages| pages.trim().parse::<u64>().ok())
+            .filter(|&pages| pages != 0)
+            .map_or(total() as u64 / 2, |pages| pages.saturating_mul(4096))
+    })
+}
+
 pub fn kept_free() -> usize {
     (total() / 8 * 3).clamp(4 << 30, 8 << 30)
 }

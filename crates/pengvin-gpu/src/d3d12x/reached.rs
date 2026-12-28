@@ -38,6 +38,8 @@ fn name(of: &Unended, lists: &Lists, trusted: bool) -> String {
             Some(number) => format!("list {number}"),
             None => format!("list closed {closed}"),
         },
+        // A list of the title is only unknown here once more were in flight than can be kept.
+        None if sync::dropped_lists() != 0 => "work of our own, or a list sent too long before to be known".into(),
         None => "work of our own".into(),
     };
     match kernel {

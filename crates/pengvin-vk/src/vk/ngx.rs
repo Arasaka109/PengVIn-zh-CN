@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::marker::PhantomData;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::OnceLock;
 
@@ -266,6 +266,7 @@ type GetParams = unsafe extern "C" fn(*mut *mut NgxParams) -> u32;
 type Handle = *mut c_void;
 
 struct Api {
+    place: PathBuf,
     instance: unsafe extern "C" fn(*const NgxFeatureDiscoveryInfo, *mut u32, Extensions) -> u32,
     device: unsafe extern "C" fn(
         VkInstance,
@@ -306,22 +307,40 @@ struct Api {
     shutdown: unsafe extern "C" fn(VkDevice, *mut u32) -> i32,
 }
 
-fn api() -> Result<&'static Api, &'static String> {
-    static API: OnceLock<Result<Api, String>> = OnceLock::new();
-    API.get_or_init(Api::load).as_ref()
+/// The library that loads NVIDIA's others.
+pub const CORE: &str = "libnvidia-ngx.so.1";
+
+/// `own`: a folder where setup may have put the core for a PC without one.
+fn core(own: Option<&Path>) -> Result<(*mut c_void, PathBuf), String> {
+    // Debian's own package puts it into a folder the loader does not search.
+    let debian = Path::new("/usr/lib/x86_64-linux-gnu/nvidia/current").join(CORE);
+    let mut missing = None;
+    let found = [Some(CORE.into()), Some(debian), own.map(|folder| folder.join(CORE))].into_iter().flatten().find_map(|place| {
+        super::dlssg::open(&place).map(|lib| (lib, place)).inspect_err(|why| { missing.get_or_insert_with(|| why.clone()); }).ok()
+    });
+    found.ok_or_else(|| missing.unwrap_or_default())
+}
+
+fn api(own: Option<&Path>) -> Result<&'static Api, String> {
+    static API: OnceLock<Api> = OnceLock::new();
+    match API.get() {
+        Some(api) => Ok(api),
+        None => Api::load(own).map(|api| API.get_or_init(|| api)),
+    }
 }
 
 pub fn core_available() -> bool {
-    api().is_ok()
+    api(None).is_ok()
 }
 
 impl Api {
-    fn load() -> Result<Self, String> {
-        use super::dlssg::{open, symbol};
-        let lib = open(Path::new("libnvidia-ngx.so.1"))?;
+    fn load(own: Option<&Path>) -> Result<Self, String> {
+        use super::dlssg::symbol;
+        let (lib, place) = core(own)?;
         // SAFETY: Linux NGX core exports, with the C signatures above. The loader keeps lib open.
         unsafe {
             Ok(Self {
+                place,
                 instance: symbol(
                     lib,
                     c"NVSDK_NGX_VULKAN_GetFeatureInstanceExtensionRequirements",
@@ -384,10 +403,13 @@ struct Nvml {
 }
 
 impl Nvml {
-    /// NGX's `dlopen("libnvidia-ml.so.1")` finds this library by its soname, if it is loaded first.
+    /// Only NGX and its features' libraries find it when they ask for NVML by name.
     fn load(folder: &Path) -> Result<Self, String> {
-        use super::dlssg::{NVML, open, symbol};
-        let lib = open(&folder.join(NVML))?;
+        use super::dlssg::{NVML, nvml, open, symbol};
+        let path = folder.join(NVML);
+        nvml::answer::<{ nvml::SUPER_RESOLUTION }>(core(Some(folder))?.0, &path)?;
+        crate::nvml::library();
+        let lib = open(&path)?;
         // SAFETY: the crate's exports, with the C signatures above. The loader keeps lib open.
         unsafe {
             Ok(Self {
@@ -439,8 +461,10 @@ impl Discovery {
         let libraries = settings.ngx.as_ref()?;
         let data = settings.cache.join("ngx");
         optional((|| {
+            // first, so that its place is known: once loaded, the core is also found by its bare name.
+            let api = api(Some(&libraries.folder))?;
             let nvml = libraries.nvml.then(|| Nvml::load(&libraries.folder)).transpose()?;
-            let api = api().map_err(Clone::clone)?;
+            tracing::info!(library = %api.place.display(), "NGX library loaded");
             std::fs::create_dir_all(&data).map_err(|why| format!("{}: {why}", data.display()))?;
             let mut sr = Self {
                 api,

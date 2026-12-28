@@ -522,6 +522,7 @@ fn setting_rule(key: &str) -> Option<Rule> {
         | "title.fast_simulation"
         | "title.fast_lighting"
         | "title.free_roam_rain"
+        | "title.phone_extras"
         | "run.warm_objects"
         | "run.rdna1_spread_slots"
         | "run.rdna1_adaptive_stock"

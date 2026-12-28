@@ -5,7 +5,7 @@ mod item;
 mod mods;
 mod rows;
 mod tabs;
-pub(super) use tabs::reconstructs_rays;
+pub(super) use tabs::{reconstructs_rays, regeneration_offered};
 
 use super::config::{self, draft};
 use super::gameplay_fov;
@@ -73,6 +73,8 @@ const TAB_GENERAL_ID: u32 = 0x5056_1007;
 const TAB_DISPLAY_ID: u32 = 0x5056_1001;
 const TAB_GRAPHICS_ID: u32 = 0x5056_1003;
 const TAB_ADVANCED_ID: u32 = 0x5056_1005;
+const TAB_MORE_GRAPHICS_ID: u32 = 0x5056_100e;
+const TAB_CUSTOM_GRAPHICS_ID: u32 = 0x5056_1010;
 const TAB_MODS_ID: u32 = 0x5056_1006;
 const TAB_INPUT_ID: u32 = 0x5056_1009;
 const TAB_OVERLAYS_ID: u32 = 0x5056_100b;
@@ -110,6 +112,8 @@ menu_text! {
     H_TAB_DISPLAY = 0x5056_0001, c"DISPLAY";
     H_TAB_INPUT = 0x5056_0004, c"INPUT";
     H_TAB_GRAPHICS = 0x5056_0003, c"GRAPHICS";
+    H_TAB_MORE_GRAPHICS = 0x5056_000a, c"ADVANCED GRAPHICS";
+    H_TAB_CUSTOM_GRAPHICS = 0x5056_0009, c"CUSTOM GRAPHICS";
     H_TAB_MODS = 0x5056_0007, c"MODS";
     H_TAB_ADVANCED = 0x5056_0005, c"DIAGNOSTICS";
     H_TAB_OVERLAYS = 0x5056_0006, c"OVERLAYS";
@@ -122,7 +126,7 @@ menu_text! {
     pub(super) H_RES_BODY = 0x5056_0806, c"Apply this resolution?";
     pub(super) H_RES_BODY_NEXT_LAUNCH = 0x5056_0807, c"This resolution takes effect on the next launch. Save it?";
     pub(super) H_PRESET_TITLE = 0x5056_0808, c"APPLY PRESET";
-    pub(super) H_PRESET_BODY = 0x5056_0809, c"Replace all graphics settings? Distance and motion blur change when you close this menu. The rest apply on next launch.";
+    pub(super) H_PRESET_BODY = 0x5056_0809, c"Apply this preset across all three graphics pages? Distance and motion blur change when you close this menu. The rest apply on next launch.";
     pub(super) H_RESTART_TITLE = 0x5056_080a, c"RESTART REQUIRED";
     pub(super) H_RESTART_SAVE = 0x5056_080b, c"Save changes that require a restart?";
     pub(super) H_RESTART_WARNING = 0x5056_080c, c"If you restart now, you will lose all progress since your last save.";
@@ -167,6 +171,7 @@ menu_text! {
     H_DIS_UPS_OFF = 0x5056_070c, c"Requires upscaling.";
     H_DIS_NEED_NO_RECONSTRUCTION = 0x5056_0729, c"DLSS Ray Reconstruction already does this.";
     H_DIS_RECONSTRUCTION = 0x5056_0733, c"Not used with DLSS Ray Reconstruction.";
+    H_DIS_REGENERATION = 0x5056_0734, c"Not used with AMD Ray Regeneration.";
     H_DIS_NEED_FSR4 = 0x5056_0718, c"Requires AMD FSR 4.";
     H_DIS_NEED_XEFG = 0x5056_0719, c"Requires Intel XeFG.";
     H_DIS_NEED_TAAU = 0x5056_071a, c"Requires Built-in TAAU.";
@@ -202,6 +207,10 @@ required_settings! {
     H_DIS_NEED_PAINT = 0x5056_0730, "display.car_paint", "";
     H_DIS_NEED_WATER_FILTER = 0x5056_0731, "display.water_filter", "";
     H_DIS_WATER_NEEDS_REGENERATION = 0x5056_0732, "display.ray_regeneration", " with full-resolution reflections";
+    H_DIS_NEED_LIGHTING = 0x5056_0735, "display.ray_traced_lighting", "";
+    H_DIS_NEED_SHADOWS = 0x5056_0736, "display.ray_traced_shadows", "";
+    H_DIS_NEED_RECONSTRUCTION = 0x5056_0737, "display.ray_reconstruction", "";
+    H_DIS_LOW_SUN_SHADOWS = 0x5056_0738, "graphics.rt_directional_shadows", " above Low";
     H_DIS_NEED_RT_CUSTOM = 0x5056_0711, "display.ray_tracing", " set to Custom";
 }
 

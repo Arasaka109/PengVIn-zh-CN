@@ -96,9 +96,8 @@ pub(super) fn listed() -> &'static [&'static str] {
 /// Whether `key` changes anything with what the menu holds now, as in the launcher.
 pub(super) fn offered(key: &str) -> bool {
     use super::config::draft;
-    use pengvin_game::resolution::Upscaler;
-    use pengvin_gpu::{host_rt::parts::Part, settings::FsrMotion, vk::dlssg::Shown};
-    use settings::{FrameGeneration, RayTracing};
+    use pengvin_gpu::{settings::FsrMotion, vk::dlssg::Shown};
+    use settings::FrameGeneration;
     let settings = settings::get();
     let mut display = settings.display.clone();
     display.upscaler = super::gpu_caps::upscaler(draft::upscaler_backend());
@@ -110,20 +109,6 @@ pub(super) fn offered(key: &str) -> bool {
     let many = fsr && display.frame_generation_frames.get() >= 3;
     let motion = display.fsr_motion_available() && display.fsr_motion != FsrMotion::Off;
     match key {
-        "display.planar_car_mirrors" => draft::traces_reflections(),
-        "display.sharp_sun_shadows" => {
-            draft::traces_shadows()
-                && (super::page::reconstructs_rays() || draft::ray_regeneration() && settings.supports_ray_regeneration())
-                && !picked_low("graphics.rt_directional_shadows")
-        }
-        "display.smoother_hair" => display.upscaler == Upscaler::Fsr4,
-        "display.cleaner_uncovered_ground" => {
-            display.ray_tracing = RayTracing::at(draft::ray_tracing());
-            [display.ray_traced_reflections, display.ray_traced_lighting, display.ray_traced_shadows] = [0, 1, 2].map(draft::ray_traced);
-            display.ray_tracing_parts_off() & Part::Lighting.bit() == 0
-                && !super::page::reconstructs_rays()
-                && !(draft::ray_regeneration() && display.can_regenerate() && settings.supports_ray_regeneration())
-        }
         "display.frame_generation_guard" => display.frame_generation != FrameGeneration::Off,
         "display.fsr_paced" => fsr && !many && !display.hud && !motion,
         "display.fsr_motion" => display.fsr_motion_available(),
@@ -135,11 +120,41 @@ pub(super) fn offered(key: &str) -> bool {
     }
 }
 
+/// What `key` waits for with what the menu holds now, as in the launcher.
+pub(super) fn waits(key: &str) -> Option<settings::needs::Blocked> {
+    use super::config::draft;
+    use pengvin_game::resolution::Upscaler;
+    let settings = settings::get();
+    let upscalers = super::gpu_caps::supported_upscalers();
+    let mut now = settings::needs::Now::of(settings, super::page::regeneration_offered(), upscalers.contains(&Upscaler::Dlss));
+    now.fsr4 = upscalers.contains(&Upscaler::Fsr4);
+    now.reconstructs = super::page::reconstructs_rays();
+    now.low_sun_shadows = picked_low("graphics.rt_directional_shadows");
+    let display = &mut now.display;
+    display.upscaler = super::gpu_caps::upscaler(draft::upscaler_backend());
+    display.ray_regeneration = draft::ray_regeneration();
+    display.full_reflections = draft::full_reflections();
+    display.ray_tracing = settings::RayTracing::at(draft::ray_tracing());
+    [display.ray_traced_reflections, display.ray_traced_lighting, display.ray_traced_shadows] = [0, 1, 2].map(draft::ray_traced);
+    now.check(key).err()
+}
+
 /// Whether the row of `key` is set to Low itself, not through its preset.
 fn picked_low(key: &str) -> bool {
     PAGE.lock().is_ok_and(|page| {
         page.items.iter().any(|item| item.key == key && item.entry().value.as_ref().and_then(toml::Value::as_str) == Some("low"))
     })
+}
+
+/// Says that no console runs the title with `key`, a row the tabs place themselves, at `value`.
+pub(super) fn experimental(key: &str, value: f32) -> Option<String> {
+    let page = PAGE.lock().ok()?;
+    let Field::Graphics(row) = &page.items.iter().find(|item| item.key == key)?.field else { return None };
+    row.experimental(&toml::Value::Float(value.into())).then(|| graphics_ui::EXPERIMENTAL.to_owned())
+}
+
+pub(super) fn listed_key(sid: u32) -> Option<&'static str> {
+    listed().get(sid.checked_sub(FIRST_SID + KEYS.len() as u32)? as usize).copied()
 }
 
 pub(super) fn listed_sid(key: &str) -> Option<u32> {
@@ -473,7 +488,7 @@ impl Item {
             vec![impact_help(self.key, entry.help).unwrap_or_else(|| entry.help.to_owned())];
         if let Field::Graphics(row) = &self.field {
             help.push(row.source_note());
-            help.extend(graphics_ui::warning(self.key, value).map(str::to_owned));
+            help.extend(row.problem().map(str::to_owned));
             if self.pinned && let Some(value) = value {
                 help.push(format!("Launch options override saved settings ({}).", graphics_ui::label(entry, value)));
             }

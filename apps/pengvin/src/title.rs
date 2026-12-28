@@ -103,6 +103,7 @@ fn show_benchmark_results(results: BenchmarkResults) -> Report {
         // A run that stopped early is neither compared nor compared with.
         previous: (!results.stopped).then(|| reports.comparable(hud_level, generated, &graphics)).flatten(),
         stopped: results.stopped,
+        failure: results.failure,
         system,
         settings,
         timestamp: None,
@@ -568,7 +569,7 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
         }
         selection.activate();
         pengvin_gpu::vk::VkContext::global().inspect_err(other_driver).inspect_err(startup_error(StartupStep::Adapter))?;
-        if execute {
+        if execute && !pengvin_hle::start_heaps::on_demand() {
             pengvin_gpu::um::gather_ahead(&pengvin_game::main_heap::sizes(plan.memory.series_s, grows_main_heap));
         }
         if pengvin_hle::modules::bvh_builder::enable_if_supported() {

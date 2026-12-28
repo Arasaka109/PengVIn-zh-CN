@@ -1409,8 +1409,8 @@ typedef struct pengvin_window_api {
    before. */
 #define PENGVIN_PHONE_APP_LANDSCAPE 8u
 /* The player can turn the phone while the app is open, with the key they set for it or a pad's right
-   stick pressed, and it stays so once the app is closed. The app opens the way they hold the phone, or
-   on its side with PENGVIN_PHONE_APP_LANDSCAPE. Needs on_rotated. */
+   stick pressed, and it stays so once the app is closed, if they have Phone Extras on. The app opens
+   the way they hold the phone, or on its side with PENGVIN_PHONE_APP_LANDSCAPE. Needs on_rotated. */
 #define PENGVIN_PHONE_APP_ROTATES 16u
 
 /* An app: a tile on the home screen, which the player can put in folders. Choosing it gives it the

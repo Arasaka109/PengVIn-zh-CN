@@ -89,7 +89,6 @@ keys! {
     FULL_REFLECTIONS = "display.full_reflections";
     CAR_PAINT = "display.car_paint";
     CAR_PAINT_STRENGTH = "display.car_paint_strength";
-    ADVANCED_GRAPHICS = "display.advanced_graphics";
     DEPTH_OF_FIELD = "display.depth_of_field";
     TEXTURE_DETAIL = crate::settings::TextureDetail::KEY;
     RAY_TRACING = crate::settings::RayTracing::KEY;

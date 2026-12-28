@@ -937,6 +937,9 @@ impl App {
                     view::graphics(&mut item, row);
                 }
                 let display = &loaded.resolved.settings.display;
+                if entry.key == shared::RAY_TRACING && display.ray_tracing_parts_off() != 0 {
+                    item.problem = s(graphics_ui::EXPERIMENTAL);
+                }
                 item.unavailable = match entry.key.as_str() {
                     "input.trigger_strength" => !loaded.resolved.settings.input.adaptive_triggers,
                     "input.light_bar_brightness" => loaded.resolved.settings.input.light_bar_level
@@ -960,31 +963,6 @@ impl App {
                         matches!(display.perf_hud, pengvin_core::hud::Level::Off | pengvin_core::hud::Level::Mini)
                     }
                     "display.hud_config" => !display.hud,
-                    "display.water_filter" | "display.stronger_water_reflections" if !loaded.resolved.settings.filters_water() => {
-                        item.help = s(if loaded.resolved.settings.reconstructs_rays() {
-                            en("Not used with DLSS Ray Reconstruction.")
-                        } else {
-                            en("Requires AMD Ray Regeneration with full-resolution reflections.")
-                        });
-                        true
-                    }
-                    "display.stronger_water_reflections" => !display.water_filter,
-                    "display.full_reflections" | "display.smooth_reflection_shadows" | "display.planar_car_mirrors" => !display.traces_reflections(),
-                    "display.sharp_reflection_shadows" => !loaded.resolved.settings.can_sharpen_reflection_shadows(),
-                    "display.window_glass" | "display.car_paint" => !display.glazes_reflections(),
-                    "display.car_paint_strength" => !(display.glazes_reflections() && display.car_paint),
-                    "display.regeneration_quality" => {
-                        !(display.ray_regeneration
-                            && (display.traces_full_reflections() || loaded.resolved.settings.traces_ultra_lighting()))
-                    }
-                    "display.window_glass_strength" | "display.window_glass_distance" => {
-                        !(display.glazes_reflections() && display.window_glass)
-                    }
-                    "display.sharp_sun_shadows" => !display.traces_shadows()
-                        || loaded.resolved.settings.graphics.rt_directional_shadows
-                            == Some(pengvin_game::graphics_settings::Quality::Low),
-                    "display.radiance_cache" => display.ray_tracing == crate::settings::RayTracing::Minimal
-                        || (display.ray_tracing == crate::settings::RayTracing::Custom && !display.ray_traced_lighting),
                     key @ ("display.ray_traced_reflections" | "display.ray_traced_lighting" | "display.ray_traced_shadows") => {
                         view::ray_tracing_unavailable(key, display.ray_tracing)
                     }
@@ -995,6 +973,13 @@ impl App {
                     },
                     _ => false,
                 };
+            }
+            if let Ok(loaded) = &snapshot.loaded
+                && let Err(settings::needs::Blocked::Needs(need)) = loaded.now.check(&entry.key)
+            {
+                item.unavailable = true;
+                item.needs = s(view::need(need));
+                item.needs_key = s(need.key());
             }
             if item.unavailable && entry.key == "display.upscaler_quality" {
                 item.shown = s(en("Inactive"));
@@ -1045,7 +1030,7 @@ impl App {
                 item.choices = view::model(item.choices.iter().chain([s(en("Custom…"))]).collect());
             }
             item
-        }).filter(|item| !item.unavailable || item.here || item.key == app.get_focus_key()
+        }).filter(|item| !item.unavailable || item.here || !item.needs.is_empty() && !settings::needs::tunes(&item.key) || item.key == app.get_focus_key()
             || matches!(item.key.as_str(), shared::NEURAL_RENDERING | "display.frame_generation" | "input.key_binds" | "display.upscaler_quality")).collect();
         // The same rows of the same layer change in place, so a row being edited keeps its place and focus. Rows of
         // another layer are new rows: a value typed for one profile and not applied goes with that profile's rows
@@ -1347,7 +1332,10 @@ impl App {
             value: s(frame_value(value)),
         };
         if report.stopped {
-            let stopped = said(en("Stopped early"), &[]);
+            let mut stopped = said(en("Stopped early"), &[]);
+            if let Some(why) = report.failure {
+                stopped = format!("{stopped} · {}", said(why, &[]));
+            }
             app.set_benchmark_detail_meta(s(if meta.is_empty() { stopped } else { format!("{meta} · {stopped}") }));
         }
         let measurements = report.measurements;
@@ -1747,6 +1735,12 @@ impl App {
         {
             tracing::warn!(why = %failure.message(), "auto-update failure state not saved");
         }
+    }
+
+    fn loaded_settings<T>(&self, read: impl FnOnce(&settings::Settings) -> T) -> Option<T> {
+        let state = self.state.borrow();
+        let loaded = state.snapshot.as_ref()?.loaded.as_ref().ok()?;
+        Some(read(&loaded.resolved.settings))
     }
 
     fn start(&self, activity: Activity) {
@@ -2312,7 +2306,7 @@ impl App {
         let language = self.ui.global::<Locale>().get_language();
         let question = worded(
             &self.ui,
-            en("Replace all {count} graphics settings with the {preset} preset?"),
+            en("Apply {preset} to {count} settings across all three graphics pages?"),
             &[("count", &(fill.len() - 1).to_string()), ("preset", &locale::lookup(&language, &label))],
         );
         let profile = self.state.borrow().profile.clone();
@@ -2574,6 +2568,7 @@ impl App {
         app.set_settings_section(0);
         app.set_page(Page::Settings);
         self.fill_settings();
+        app.set_focus_asked(app.get_focus_asked().wrapping_add(1));
     }
 
     /// The cards found, best first; the one Play last ran on is picked if it is still here, else the best.
@@ -3118,7 +3113,17 @@ impl App {
                 let state = me.state.borrow();
                 state.failed.as_ref().filter(|_| state.working == Some(step)).map_or(step, |(asked, _, _)| *asked)
             };
+            if asked == Step::Dlss && me.loaded_settings(setup::dlss_asks) == Some(true) {
+                me.app().set_ngx_open(true);
+                return;
+            }
             me.start(Activity::SettingUp(asked));
+        });
+        let me = self.clone();
+        app.on_accept_ngx(move || match me.loaded_settings(|settings| setup::ngx_license(settings).accept()) {
+            Some(Ok(())) => me.start(Activity::SettingUp(Step::Dlss)),
+            Some(Err(error)) => me.app().set_message(s(said(en("Couldn’t save the choice: {error}"), &[("error", &error.to_string())]))),
+            None => {}
         });
         let me = self.clone();
         app.on_remove_component(move |component| {
@@ -3709,7 +3714,7 @@ fn screenshots(app: &App, surface: &pengvin_gui::Offscreen, folder: &Path) -> st
         lanes: 8, card_lanes: 16, slot_lanes: Some(8), speed: Some(8.0), card_speed: Some(8.0), slot_speed: Some(32.0),
         cause: crate::run::bus::Cause::Drive("0000:05:00.0".into()),
     };
-    let short = crate::run::bus::Bus { vendor: 0x1002, window: 256 << 20, memory: Some(16 << 30), largest: Some(16 << 30), lanes: Some(8), narrowed: Some((8, 16)), link: Some(link) };
+    let short = crate::run::bus::Bus { vendor: 0x1002, window: 256 << 20, memory: Some(16 << 30), largest: Some(16 << 30), lanes: Some(8), narrowed: Some((8, 16)), link: Some(link), nouveau: false, turing: false };
     // The notice follows the card picked on Home, read from this PC; without one it reads the snapshot's.
     let picked = std::mem::take(&mut app.state.borrow_mut().gpus);
     let swap = |bus| {
@@ -3827,6 +3832,11 @@ fn screenshots(app: &App, surface: &pengvin_gui::Offscreen, folder: &Path) -> st
     println!("{}", path.display());
     app.app().set_firmware_open(false);
     app.app().set_preview(PreviewStage::None);
+    app.app().set_ngx_open(true);
+    let path = folder.join("nvidia-dlss.png");
+    surface.save(&path)?;
+    println!("{}", path.display());
+    app.app().set_ngx_open(false);
     app.app().set_ready(ready);
     // The new-profile form, open with a name typed in.
     app.app().set_page(Page::Profiles);

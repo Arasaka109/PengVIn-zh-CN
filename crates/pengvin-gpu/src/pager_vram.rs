@@ -31,7 +31,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, OnceLock};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::d3d12x::accounts::BudgetSample;
@@ -789,6 +789,10 @@ static STORE: Mutex<Option<Store>> = Mutex::new(None);
 /// Whether writes are staged (a prologue has work).
 static STAGED: AtomicBool = AtomicBool::new(false);
 
+/// Blocks that hold the chunks only the CPU reads, and the bytes of blocks in plain RAM, as the pager last counted them.
+pub static CPU_BLOCKS: AtomicU64 = AtomicU64::new(0);
+pub static PLAIN_RAM: AtomicU64 = AtomicU64::new(0);
+
 fn store<T>(f: impl FnOnce(&mut Store) -> T) -> T {
     f(STORE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Store::default))
 }
@@ -853,14 +857,15 @@ pub fn drain_slab_blocks() -> Vec<usize> {
     store(Store::drain_slab_blocks)
 }
 
-pub fn cold_pool_limit(integrated: bool) -> usize {
+pub fn cold_pool_limit(integrated: bool) -> (usize, bool) {
     let sample = crate::d3d12x::accounts::ram_side_budget();
-    let shortage = if integrated {
-        sample.reclaim()
+    let (shortage, ram_short) = if integrated {
+        (sample.reclaim(), false)
     } else {
-        sample.ram_side_room().min(host_room()).min(0).unsigned_abs()
+        let room = host_room();
+        (sample.ram_side_room().min(room).min(0).unsigned_abs(), room < 0)
     };
-    shortage.min(GROWTH).div_ceil(BLOCK as u64) as usize
+    (shortage.min(GROWTH).div_ceil(BLOCK as u64) as usize, ram_short)
 }
 
 pub fn can_pregrow_pools(integrated: bool) -> bool {

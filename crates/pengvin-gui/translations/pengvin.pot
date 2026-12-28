@@ -946,14 +946,6 @@ msgid "Switch and log out"
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "Get newer firmware from NVIDIA?"
-msgstr ""
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Your card didn’t start on the preview’s driver, and newer firmware may fix that (420 MB)."
-msgstr ""
-
-#: crates/pengvin-gui/ui/app.slint
 msgid "Read NVIDIA’s license agreement"
 msgstr ""
 
@@ -1841,6 +1833,22 @@ msgstr ""
 msgid "Turning it on asks for your password once."
 msgstr ""
 
+#: crates/pengvin-gui/ui/app.slint
+msgid "Get newer firmware from NVIDIA?"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Your card didn’t start on the preview’s driver, and newer firmware may fix that (420 MB)."
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Get DLSS from NVIDIA?"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "DLSS on NVK needs a file from NVIDIA’s driver (6 MB)."
+msgstr ""
+
 #: crates/pengvin-gui/ui/ask.slint
 msgid "OK"
 msgstr ""
@@ -2374,6 +2382,10 @@ msgid "Uses the internet."
 msgstr ""
 
 #: crates/pengvin-gui/ui/mods.slint
+msgid "Cancelling…"
+msgstr ""
+
+#: crates/pengvin-gui/ui/mods.slint
 msgid "Downloading optional assets..."
 msgstr ""
 
@@ -2518,10 +2530,6 @@ msgid "Build from source"
 msgstr ""
 
 #: crates/pengvin-gui/ui/mods.slint
-msgid "Cancelling…"
-msgstr ""
-
-#: crates/pengvin-gui/ui/mods.slint
 msgid "Cancelling"
 msgstr ""
 
@@ -2531,6 +2539,10 @@ msgstr ""
 
 #: crates/pengvin-gui/ui/mods.slint
 msgid "From {source}, a source you added. PengVIn has not reviewed it."
+msgstr ""
+
+#: crates/pengvin-gui/ui/mods.slint
+msgid "{mod} needs a newer PengVIn."
 msgstr ""
 
 #: crates/pengvin-gui/ui/mods.slint
@@ -4678,7 +4690,7 @@ msgid "Uses no extra GPU time."
 msgstr ""
 
 #: apps/pengvin/src/graphics_ui/impact.rs
-msgid "Filter evens out the blocky pattern in fog and smoke. On AMD cards, and on RTX 20 to 40 with NVK, it also keeps them off the edges of what stands in them. Full, for AMD cards, also renews them in every frame wherever they change, so moving light breaks up less."
+msgid "Filter evens out the blocky pattern in fog and smoke. On AMD cards, and on RTX 20 to 40 with NVK, it also keeps them off the edges of what stands in them, and Full renews them in every frame wherever they change, so moving light breaks up less."
 msgstr ""
 
 #: apps/pengvin/src/graphics_ui/impact.rs
@@ -4699,14 +4711,6 @@ msgstr ""
 
 #: apps/pengvin/src/graphics_ui/impact.rs
 msgid "Changing the color balance has little effect on FPS."
-msgstr ""
-
-#: apps/pengvin/src/graphics_ui/impact.rs
-msgid "Reveals individual controls for lighting, textures and other effects."
-msgstr ""
-
-#: apps/pengvin/src/graphics_ui/impact.rs
-msgid "Showing or hiding these controls leaves rendering speed unchanged."
 msgstr ""
 
 #: apps/pengvin/src/graphics_ui/impact.rs
@@ -5382,6 +5386,10 @@ msgid "A larger cache takes more disk space and can prevent repeat compilation."
 msgstr ""
 
 #: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Takes more disk space, and saves compiling again after going back to an older driver version."
+msgstr ""
+
+#: apps/pengvin/src/graphics_ui/impact.rs
 msgid "Preloads effects you have already seen without changing their appearance."
 msgstr ""
 
@@ -5403,6 +5411,10 @@ msgstr ""
 
 #: apps/pengvin/src/graphics_ui.rs
 msgid "Applies on next launch."
+msgstr ""
+
+#: apps/pengvin/src/graphics_ui.rs
+msgid "Experimental. This setting may cause visual glitches."
 msgstr ""
 
 #: apps/pengvin/src/graphics_ui.rs
@@ -5451,6 +5463,10 @@ msgstr ""
 
 #: apps/pengvin/src/graphics_ui.rs
 msgid "* From the {preset} preset."
+msgstr ""
+
+#: apps/pengvin/src/graphics_ui.rs
+msgid "{value} (experimental)"
 msgstr ""
 
 #: apps/pengvin/src/graphics_ui.rs
@@ -7414,6 +7430,10 @@ msgid "Min RAM"
 msgstr ""
 
 #: apps/pengvin/src/gui/experiments.rs
+msgid "Max RAM"
+msgstr ""
+
+#: apps/pengvin/src/gui/experiments.rs
 msgid "Min cores"
 msgstr ""
 
@@ -7539,14 +7559,6 @@ msgstr ""
 
 #: apps/pengvin/src/gui/mod.rs
 msgid "{unlocked} of {total} unlocked · {score} / {max} G ({percent}%)"
-msgstr ""
-
-#: apps/pengvin/src/gui/mod.rs
-msgid "Not used with DLSS Ray Reconstruction."
-msgstr ""
-
-#: apps/pengvin/src/gui/mod.rs
-msgid "Requires AMD Ray Regeneration with full-resolution reflections."
 msgstr ""
 
 #: apps/pengvin/src/gui/mod.rs
@@ -7754,7 +7766,7 @@ msgid "An unexpected error occurred."
 msgstr ""
 
 #: apps/pengvin/src/gui/mod.rs
-msgid "Replace all {count} graphics settings with the {preset} preset?"
+msgid "Apply {preset} to {count} settings across all three graphics pages?"
 msgstr ""
 
 #: apps/pengvin/src/gui/mod.rs
@@ -7811,6 +7823,10 @@ msgstr ""
 
 #: apps/pengvin/src/gui/mod.rs
 msgid "Save or discard your key changes first."
+msgstr ""
+
+#: apps/pengvin/src/gui/mod.rs
+msgid "Couldn’t save the choice: {error}"
 msgstr ""
 
 #: apps/pengvin/src/gui/mod.rs
@@ -8081,6 +8097,10 @@ msgstr ""
 msgid "Switching it on takes a few minutes the first time."
 msgstr ""
 
+#: apps/pengvin/src/gui/mods/packs.rs
+msgid "Downloading {mod}…"
+msgstr ""
+
 #: apps/pengvin/src/gui/mods/tidy.rs
 msgid "Removed {count} mods."
 msgstr ""
@@ -8114,7 +8134,7 @@ msgid "Update to {to}"
 msgstr ""
 
 #: apps/pengvin/src/gui/mods/update.rs
-msgid "Switch to the community version of Kerosene and keep your settings."
+msgid "Switch to the community version of {mod} and keep your settings."
 msgstr ""
 
 #: apps/pengvin/src/gui/mods/update.rs
@@ -8347,10 +8367,6 @@ msgstr ""
 
 #: apps/pengvin/src/gui/preview.rs
 msgid "The graphics card stopped in your last session."
-msgstr ""
-
-#: apps/pengvin/src/gui/preview.rs
-msgid "Couldn’t save the choice: {error}"
 msgstr ""
 
 #: apps/pengvin/src/gui/preview.rs
@@ -9550,7 +9566,7 @@ msgid "NVIDIA {version} is too old. Install 615 or newer."
 msgstr ""
 
 #: apps/pengvin/src/gui/view.rs
-msgid "Needs NVIDIA’s open kernel modules 620, not {version}."
+msgid "Needs NVIDIA’s open kernel modules 620 or 621, not {version}."
 msgstr ""
 
 #: apps/pengvin/src/gui/view.rs
@@ -9563,6 +9579,10 @@ msgstr ""
 
 #: apps/pengvin/src/gui/view.rs
 msgid "Patched RADV not installed."
+msgstr ""
+
+#: apps/pengvin/src/gui/view.rs
+msgid "Needs a file from NVIDIA. The title starts with FSR."
 msgstr ""
 
 #: apps/pengvin/src/gui/view.rs
@@ -9706,7 +9726,7 @@ msgid "The title will run out of GPU memory. In the BIOS, turn on Above 4G Decod
 msgstr ""
 
 #: apps/pengvin/src/gui/view.rs
-msgid "Only a VBIOS update can turn it on, and RTX 20 and GTX 16 cards have none, so the title runs slower."
+msgid "Only a VBIOS update can turn it on, so the title runs slower."
 msgstr ""
 
 #: apps/pengvin/src/gui/view.rs
@@ -9719,6 +9739,10 @@ msgstr ""
 
 #: apps/pengvin/src/gui/view.rs
 msgid "Configuration error"
+msgstr ""
+
+#: apps/pengvin/src/gui/view.rs
+msgid "NVIDIA preview, expect problems"
 msgstr ""
 
 #: apps/pengvin/src/gui/view.rs
@@ -9779,6 +9803,14 @@ msgstr ""
 
 #: apps/pengvin/src/gui/view.rs
 msgid "The slot and the card can both use more lanes, but the link came up narrower. Reseat the card, check any riser cable, and clean the slot's contacts."
+msgstr ""
+
+#: apps/pengvin/src/gui/view.rs
+msgid "Switching to Nouveau couldn't widen its window: the switch's log says why."
+msgstr ""
+
+#: apps/pengvin/src/gui/view.rs
+msgid "In the BIOS, turn on Above 4G Decoding and turn off CSM, then switch to Nouveau."
 msgstr ""
 
 #: apps/pengvin/src/gui/view.rs
@@ -9891,6 +9923,18 @@ msgstr ""
 
 #: apps/pengvin/src/gui/view.rs
 msgid "Logs"
+msgstr ""
+
+#: apps/pengvin/src/gui/view.rs
+msgid "Needs {setting}"
+msgstr ""
+
+#: apps/pengvin/src/gui/view.rs
+msgid "Not with {setting}"
+msgstr ""
+
+#: apps/pengvin/src/gui/view.rs
+msgid "Needs higher {setting}"
 msgstr ""
 
 #: apps/pengvin/src/gui/view.rs
@@ -10318,7 +10362,7 @@ msgid "NVK can't run this Ray Reconstruction preset. Choose another one."
 msgstr ""
 
 #: apps/pengvin/src/run/driver.rs
-msgid "DLSS on NVK needs libnvidia-ngx.so.1 from NVIDIA's driver package. Install it, or choose FSR."
+msgid "DLSS on NVK needs a file from NVIDIA. Accept its license in Graphics Components, or choose FSR."
 msgstr ""
 
 #: apps/pengvin/src/run/driver.rs
@@ -10482,6 +10526,10 @@ msgid "Uses spare video memory for streamed data even when little system memory 
 msgstr ""
 
 #: apps/pengvin/src/settings/layout.rs
+msgid "Custom Graphics"
+msgstr ""
+
+#: apps/pengvin/src/settings/layout.rs
 msgid "General"
 msgstr ""
 
@@ -10514,10 +10562,6 @@ msgid "Effects"
 msgstr ""
 
 #: apps/pengvin/src/settings/layout.rs
-msgid "Advanced"
-msgstr ""
-
-#: apps/pengvin/src/settings/layout.rs
 msgid "Quality of Life"
 msgstr ""
 
@@ -10527,6 +10571,10 @@ msgstr ""
 
 #: apps/pengvin/src/settings/layout.rs
 msgid "Neural Rendering"
+msgstr ""
+
+#: apps/pengvin/src/settings/layout.rs
+msgid "Advanced Graphics"
 msgstr ""
 
 #: apps/pengvin/src/settings/layout.rs
@@ -10683,6 +10731,14 @@ msgstr ""
 
 #: apps/pengvin/src/settings.rs
 msgid "Free Roam Rain"
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
+msgid "Phone Extras"
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
+msgid "Lets you turn the phone on its side, make app folders, set a wallpaper, and look around on foot while it is out."
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
@@ -11130,14 +11186,6 @@ msgid "Vignette"
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
-msgid "Show Advanced"
-msgstr ""
-
-#: apps/pengvin/src/settings.rs
-msgid "Shows all graphics settings, grouped by category."
-msgstr ""
-
-#: apps/pengvin/src/settings.rs
 msgid "Depth of Field"
 msgstr ""
 
@@ -11190,7 +11238,7 @@ msgid "Fog Smoothing"
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
-msgid "Less blocky fog and smoke. Full looks best, uses more GPU time and needs an AMD card."
+msgid "Less blocky fog and smoke. Full looks best, uses more GPU time and needs an AMD card, or an RTX 20 to 40 with NVK."
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
@@ -11634,7 +11682,7 @@ msgid "Rotate Phone Key"
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
-msgid "Turns the phone on its side on the home screen and in apps that allow it; off for no key."
+msgid "Turns the phone on its side with Phone Extras on, or in a mod's app that allows it; off for no key."
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
@@ -11846,7 +11894,7 @@ msgid "Vulkan Driver"
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
-msgid "Auto picks the driver for your card. NVK on NVIDIA’s Kernel Driver is an experiment and needs NVIDIA’s open kernel modules 620."
+msgid "Auto picks the driver for your card. NVK on NVIDIA’s Kernel Driver is an experiment and needs NVIDIA’s open kernel modules 620 or 621."
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
@@ -11883,6 +11931,14 @@ msgstr ""
 
 #: apps/pengvin/src/settings.rs
 msgid "Active shaders stay on disk even above this limit."
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
+msgid "Keep Invalid Cache"
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
+msgid "Keeps shaders from older graphics driver versions, which only those versions can use."
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
@@ -12026,7 +12082,7 @@ msgid "Full"
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
-msgid "Minimal"
+msgid "Minimal (experimental)"
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
@@ -12891,6 +12947,50 @@ msgstr ""
 
 #: crates/pengvin-core/src/hud.rs
 msgid "Bottom Right"
+msgstr ""
+
+#: crates/pengvin-core/src/measurement/rush_hour.rs
+msgid "The frame rate was probably too low for the route"
+msgstr ""
+
+#: crates/pengvin-core/src/measurement/rush_hour.rs
+msgid "The car or the weapons did not load"
+msgstr ""
+
+#: crates/pengvin-core/src/measurement/rush_hour.rs
+msgid "The player did not get into the car"
+msgstr ""
+
+#: crates/pengvin-core/src/measurement/rush_hour.rs
+msgid "The player strayed from the route"
+msgstr ""
+
+#: crates/pengvin-core/src/measurement/rush_hour.rs
+msgid "The car crashed"
+msgstr ""
+
+#: crates/pengvin-core/src/measurement/rush_hour.rs
+msgid "Not all the C4 charges were placed"
+msgstr ""
+
+#: crates/pengvin-core/src/measurement/rush_hour.rs
+msgid "The pistol did not fire or reload in time"
+msgstr ""
+
+#: crates/pengvin-core/src/measurement/rush_hour.rs
+msgid "The C4 did not go off as planned"
+msgstr ""
+
+#: crates/pengvin-core/src/measurement/rush_hour.rs
+msgid "The police search did not start"
+msgstr ""
+
+#: crates/pengvin-core/src/measurement/rush_hour.rs
+msgid "The getaway car was too slow"
+msgstr ""
+
+#: crates/pengvin-core/src/measurement/rush_hour.rs
+msgid "The player, the car or the camera disappeared"
 msgstr ""
 
 #: crates/pengvin-game/src/frame_rate.rs
@@ -13867,14 +13967,6 @@ msgstr ""
 
 #: apps/pengvin-installer/setup.sh
 msgid "Could not create a Radicle identity."
-msgstr ""
-
-#: apps/pengvin-installer/setup.sh
-msgid "Radicle could not start. Run rad auth if your key is locked."
-msgstr ""
-
-#: apps/pengvin-installer/setup.sh
-msgid "The Radicle node did not respond."
 msgstr ""
 
 #: apps/pengvin-installer/setup.sh

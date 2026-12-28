@@ -2,6 +2,8 @@
 //! offers it, and whether a change applies at once or at the next launch. Both UIs read this table and nothing else
 //! places a setting, so a key sits in the same group and section in both.
 
+use pengvin_core::config::en;
+
 use crate::graphics_ui;
 
 /// Where a setting can be changed.
@@ -29,19 +31,29 @@ pub struct Row {
     pub section: &'static str,
     pub ui: Ui,
     pub applies: Applies,
-    /// Shown only with "Show Advanced" on: the title's own graphics settings past its preset.
-    pub advanced: bool,
 }
 
-/// The groups, in the order both UIs list them. The pause menu shows the first six as tabs.
-pub const GROUPS: &[&str] = &["General", "Display", "Graphics", "Quality of Life", "Input", "Overlays", "System", "Discord", "Paths"];
+/// The groups, in the order both UIs list them. The pause menu shows the first eight as tabs.
+///
+/// Graphics is what most people set and stays short. Improvements PengVIn adds go in Quality of Life, and what tunes a
+/// setting of either in Advanced Graphics.
+pub const GROUPS: &[&str] =
+    &["General", "Display", "Graphics", "Quality of Life", "Advanced Graphics", CUSTOM_GRAPHICS, "Input", "Overlays", "System", "Discord", "Paths"];
+
+/// The title's own graphics settings, one section for each of `graphics_ui::GROUPS` past the preset's.
+pub const CUSTOM_GRAPHICS: &str = en("Custom Graphics");
+
+/// The groups that hold graphics settings.
+pub fn graphics(group: &str) -> bool {
+    matches!(group, "Graphics" | "Quality of Life" | "Advanced Graphics" | CUSTOM_GRAPHICS)
+}
 
 use Applies::{Live, NextLaunch};
 use Ui::{Both, Hidden, Launcher};
 
 macro_rules! rows {
     ($($group:literal { $($section:literal: [$($key:literal $ui:ident $applies:ident),+ $(,)?]),+ $(,)? })+) => {
-        const TABLE: &[Row] = &[$($($(Row { key: $key, group: $group, section: $section, ui: $ui, applies: $applies, advanced: false }),+),+),+];
+        const TABLE: &[Row] = &[$($($(Row { key: $key, group: $group, section: $section, ui: $ui, applies: $applies }),+),+),+];
     };
 }
 
@@ -57,6 +69,7 @@ rows! {
             "title.first_person" Both NextLaunch,
             "title.fast_simulation" Both NextLaunch,
             "title.free_roam_rain" Both NextLaunch,
+            "title.phone_extras" Both NextLaunch,
             "title.splash" Both NextLaunch,
             "title.menu" Launcher NextLaunch,
         ],
@@ -67,6 +80,7 @@ rows! {
         "Shaders": [
             "run.precompile" Launcher NextLaunch,
             "run.shader_cache" Launcher NextLaunch,
+            "run.keep_invalid_cache" Launcher NextLaunch,
             "run.warm_objects" Both NextLaunch,
             "run.rdna1_spread_slots" Hidden NextLaunch,
             "run.adaptive_stock" Hidden NextLaunch,
@@ -106,24 +120,11 @@ rows! {
         "Upscaling": [
             "display.upscaler" Both Live,
             "display.upscaler_quality" Both Live,
-            "display.render_scale" Both NextLaunch,
-            "display.fsr4_model" Both Live,
-            "display.fsr_sharpness" Both Live,
-            "display.dlss_preset" Both Live,
             "display.anti_aliasing" Both Live,
         ],
         "Frame Generation": [
             "display.frame_generation" Both Live,
             "display.frame_generation_frames" Both Live,
-            "display.frame_generation_guard" Both NextLaunch,
-            "display.xefg_async" Both Live,
-            "display.frame_catch_up" Both Live,
-            "display.fsr_paced" Both NextLaunch,
-            "display.fsr_motion" Both NextLaunch,
-            "display.fsr_graphics_present" Both NextLaunch,
-            "display.mfg_lean" Both NextLaunch,
-            "display.mfg_decisive" Both NextLaunch,
-            "display.refresh_slots" Both Live,
         ],
         "Ray Tracing": [
             "display.ray_tracing" Both Live,
@@ -134,19 +135,11 @@ rows! {
         "Detail": [
             "display.texture_detail" Both Live,
             "graphics.lod_scale" Both Live,
-            "graphics.grass_lod" Both Live,
-            "display.tree_lod_distance" Both Live,
-            "display.small_objects" Both Live,
         ],
         "Effects": [
             "graphics.motion_blur" Both Live,
-            "graphics.motion_blur_scale" Both Live,
-            "display.vignette" Both Live,
             "display.depth_of_field" Both Live,
-            "display.heat_haze" Both Live,
-        ],
-        "Advanced": [
-            "display.advanced_graphics" Both Live,
+            "display.vignette" Both Live,
         ],
     }
     // Improvements PengVIn adds. The title's own options, upscaling and frame generation stay under Graphics.
@@ -209,6 +202,34 @@ rows! {
             "display.fog_smoothing" Both Live,
             "display.detailed_clouds" Both NextLaunch,
             "display.colour_filter" Both Live,
+        ],
+    }
+    "Advanced Graphics" {
+        "Upscaling": [
+            "display.render_scale" Both NextLaunch,
+            "display.fsr4_model" Both Live,
+            "display.fsr_sharpness" Both Live,
+            "display.dlss_preset" Both Live,
+        ],
+        "Frame Generation": [
+            "display.frame_generation_guard" Both NextLaunch,
+            "display.xefg_async" Both Live,
+            "display.frame_catch_up" Both Live,
+            "display.fsr_paced" Both NextLaunch,
+            "display.fsr_motion" Both NextLaunch,
+            "display.fsr_graphics_present" Both NextLaunch,
+            "display.mfg_lean" Both NextLaunch,
+            "display.mfg_decisive" Both NextLaunch,
+            "display.refresh_slots" Both Live,
+        ],
+        "Detail": [
+            "graphics.grass_lod" Both Live,
+            "display.tree_lod_distance" Both Live,
+            "display.small_objects" Both Live,
+        ],
+        "Effects": [
+            "graphics.motion_blur_scale" Both Live,
+            "display.heat_haze" Both Live,
         ],
     }
     "Input" {
@@ -321,9 +342,9 @@ rows! {
     }
 }
 
-/// The graphics preset leads the Graphics group; the title's other graphics settings follow, one section for each
-/// of `graphics_ui::GROUPS` past the preset's, shown with "Show Advanced".
-const PRESET: Row = Row { key: "graphics.preset", group: "Graphics", section: "Preset", ui: Both, applies: NextLaunch, advanced: false };
+/// The graphics preset leads the Graphics group. The title's other graphics settings are in Custom Graphics, unless
+/// the table places them.
+const PRESET: Row = Row { key: "graphics.preset", group: "Graphics", section: "Preset", ui: Both, applies: NextLaunch };
 
 /// A setting's row, and its place: the index of its section among every section, then its index in that section.
 pub fn find(key: &str) -> Option<(Row, (usize, usize))> {
@@ -338,18 +359,12 @@ pub fn find(key: &str) -> Option<(Row, (usize, usize))> {
         let last = sections().count();
         graphics_ui::GROUPS.iter().enumerate().skip(1).find_map(|(group, graphics)| {
             let at = graphics.keys.iter().position(|own| *own == key)?;
-            let row = Row { key: graphics.keys[at], group: "Graphics", section: graphics.title, ui: Both, applies: NextLaunch, advanced: true };
+            let row = Row { key: graphics.keys[at], group: CUSTOM_GRAPHICS, section: graphics.title, ui: Both, applies: NextLaunch };
             Some((row, (last + group, at)))
         })
     })
 }
 
 pub fn sections() -> impl Iterator<Item = &'static [Row]> {
-    TABLE.chunk_by(|a, b| a.section == b.section)
-}
-
-/// Whether `key` is one of the title's graphics settings listed only under "Show Advanced": the ones the table
-/// places in a main section are listed there instead.
-pub fn advanced(key: &str) -> bool {
-    find(key).is_some_and(|(row, _)| row.advanced)
+    TABLE.chunk_by(|a, b| (a.group, a.section) == (b.group, b.section))
 }

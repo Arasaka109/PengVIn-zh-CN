@@ -21,8 +21,10 @@ use object::{Architecture, Object, ObjectKind, ObjectSymbol, SymbolKind};
 use pengvin_core::paths;
 use serde::{Deserialize, Serialize};
 
+pub mod packs;
 pub mod sources;
 
+use packs::OptionalPack;
 use sources::SourceLink;
 
 pub const GTAHUB_REPOSITORY: &str = "pengvin-community/pengvin-community-mods";
@@ -205,75 +207,67 @@ pub struct AssetExtract {
     pub length: u64,
 }
 
-/// Top-level `catalog.json` manifest published on the `mods` branch.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// The mods of a `catalog.json`, such as the one published on the `mods` branch.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Catalog {
-    #[serde(default, alias = "schema")]
     pub schema_version: u32,
-    #[serde(default)]
     pub branch: String,
-    #[serde(default)]
     pub updated: String,
-    #[serde(default)]
+    /// Those of the file's `mods` list, then those of its `linked` list ([`CatalogMod::source`]).
     pub mods: Vec<CatalogMod>,
-    /// Mods listed by a pinned `source` link to their own repository ([`CatalogMod::source`]).
-    /// They are kept out of `mods` because a launcher from before source links refuses the whole
-    /// catalog over an entry with neither `path` nor `prebuilt`, and ignores this list. [`Self::parse`]
-    /// moves them into `mods`.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub linked: Vec<CatalogMod>,
+}
+
+/// A `catalog.json` as it is written, with its entries unread.
+#[derive(Deserialize)]
+struct CatalogFile {
+    #[serde(default, alias = "schema")]
+    schema_version: u32,
+    #[serde(default)]
+    branch: String,
+    #[serde(default)]
+    updated: String,
+    #[serde(default)]
+    mods: Vec<serde_json::Value>,
+    /// Mods listed by a pinned `source` link to their own repository. They are kept out of `mods`
+    /// because a launcher from before source links refuses the whole catalog over an entry with
+    /// neither `path` nor `prebuilt`, and ignores this list.
+    #[serde(default)]
+    linked: Vec<serde_json::Value>,
+}
+
+/// The mod id an unread catalog entry gives.
+fn listed_id(entry: &serde_json::Value) -> &str {
+    entry.get("id").and_then(serde_json::Value::as_str).unwrap_or_default()
 }
 
 impl Catalog {
+    /// Reads a `catalog.json`. An entry that cannot be used is left out with a line in the log, so
+    /// that it costs no other mod, and one whose id is listed twice is left out both times, since
+    /// nothing tells which is right. A catalog without one usable entry is refused.
     pub fn parse(json: &str) -> Result<Self> {
-        let mut catalog: Self = serde_json::from_str(json).context("invalid catalog.json")?;
-        ensure!(
-            catalog.schema_version >= 1,
-            "unsupported catalog schema version {}",
-            catalog.schema_version
-        );
-        for item in &catalog.mods {
-            ensure!(
-                item.source.is_empty(),
-                "{} has a source link, so it belongs under \"linked\", where launchers from before source links leave it out",
-                item.id
-            );
+        let file: CatalogFile = serde_json::from_str(json).context("invalid catalog.json")?;
+        ensure!(file.schema_version >= 1, "unsupported catalog schema version {}", file.schema_version);
+        let mut listed: HashMap<&str, usize> = HashMap::new();
+        for entry in file.mods.iter().chain(&file.linked) {
+            *listed.entry(listed_id(entry)).or_default() += 1;
         }
-        for item in &catalog.linked {
-            ensure!(!item.source.is_empty(), "{} is under \"linked\" without a source link", item.id);
+        let mut mods = Vec::with_capacity(file.mods.len() + file.linked.len());
+        let mut refused = None;
+        for (entry, linked) in file.mods.iter().map(|entry| (entry, false)).chain(file.linked.iter().map(|entry| (entry, true))) {
+            let id = listed_id(entry);
+            let read = if !id.is_empty() && listed[id] > 1 { Err(anyhow::anyhow!("duplicate mod id {id:?}")) } else { CatalogMod::read(entry, linked) };
+            match read {
+                Ok(item) => mods.push(item),
+                Err(why) => {
+                    tracing::warn!(id, why = %format_args!("{why:#}"), "catalog entry left out");
+                    refused.get_or_insert(why);
+                }
+            }
         }
-        let linked = std::mem::take(&mut catalog.linked);
-        catalog.mods.extend(linked);
-        let mut seen = HashSet::new();
-        for item in &mut catalog.mods {
-            ensure!(is_safe_segment(&item.id), "invalid mod id {:?}", item.id);
-            ensure!(is_safe_segment(&item.library), "invalid library name {:?} for {}", item.library, item.id);
-            ensure!(seen.insert(item.id.clone()), "duplicate mod id {:?}", item.id);
-            item.source_link = None;
-            if !item.source.is_empty() {
-                let mut link = pinned_source(item)?;
-                // The pinned commit stands for the source tree: a new pin is an update.
-                link.git_ref.make_ascii_lowercase();
-                item.source_tree = link.git_ref.clone();
-                item.source_link = Some(link);
-            }
-            ensure!(
-                item.has_source() || item.prebuilt.is_some(),
-                "mod {} must provide a source path, a source link or a prebuilt release",
-                item.id
-            );
-            if !item.path.is_empty() {
-                ensure!(is_safe_relative(&item.path), "invalid mod path {:?} for {}", item.path, item.id);
-            }
-            for dep in &item.requires {
-                ensure!(is_safe_segment(dep), "invalid dependency id {:?} in {}", dep, item.id);
-            }
-            if let Some(prebuilt) = &item.prebuilt {
-                validate_prebuilt(&item.id, prebuilt)?;
-            }
-            validate_assets(item)?;
+        match refused {
+            Some(why) if mods.is_empty() => Err(why),
+            _ => Ok(Self { schema_version: file.schema_version, branch: file.branch, updated: file.updated, mods }),
         }
-        Ok(catalog)
     }
 
     /// The first entry with the mod id `id`: the built-in catalog's when it lists one.
@@ -349,13 +343,13 @@ pub struct CatalogMod {
     /// community mods that only distribute a verified prebuilt release.
     #[serde(default)]
     pub path: String,
-    /// For a mod the catalog lists without carrying its code, under [`Catalog::linked`]: a link to its folder in its own
+    /// For a mod the catalog lists without carrying its code, under `linked`: a link to its folder in its own
     /// repository, pinned to a full commit, in any form the Sources panel takes, such as
     /// `https://github.com/<owner>/<repo>/tree/<commit>/<folder>`. Installs fetch that commit and
     /// build the folder like a `path` mod, so an update is a new pin. Takes no `path` or `workspace`.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub source: String,
-    /// `source` as [`Catalog::parse`] read it.
+    /// `source` as [`Self::read`] read it.
     #[serde(skip)]
     pub source_link: Option<SourceLink>,
     /// Per-mod git tree OID for `path` on the `mods` branch (populated when fetching the catalog);
@@ -368,6 +362,9 @@ pub struct CatalogMod {
     pub cxx: bool,
     #[serde(default)]
     pub requires: Vec<String>,
+    /// The mod interface it needs, as its `mod.toml` names it (`"1.7"`): see [`Self::refusal`].
+    #[serde(default, deserialize_with = "lenient", skip_serializing_if = "String::is_empty")]
+    pub abi: String,
     #[serde(default, deserialize_with = "deserialize_hotkeys")]
     pub hotkeys: String,
     #[serde(default)]
@@ -378,6 +375,9 @@ pub struct CatalogMod {
     pub prebuilt: Option<PrebuiltRelease>,
     #[serde(default)]
     pub assets: Vec<AssetPack>,
+    /// Files it works without, which the player can add to its data folder.
+    #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Vec::is_empty")]
+    pub optional_assets: Vec<OptionalPack>,
     /// Index into `CatalogSnapshot::origins` of the source that lists this mod (0 = built-in).
     #[serde(skip)]
     pub origin: usize,
@@ -392,6 +392,43 @@ pub struct CatalogMod {
 }
 
 impl CatalogMod {
+    /// Reads and checks a catalog entry, from the `linked` list with `linked`.
+    fn read(entry: &serde_json::Value, linked: bool) -> Result<Self> {
+        let mut item = Self::deserialize(entry).context("invalid catalog entry")?;
+        ensure!(is_safe_segment(&item.id), "invalid mod id {:?}", item.id);
+        ensure!(is_safe_segment(&item.library), "invalid library name {:?} for {}", item.library, item.id);
+        ensure!(
+            linked || item.source.is_empty(),
+            "{} has a source link, so it belongs under \"linked\", where launchers from before source links leave it out",
+            item.id
+        );
+        ensure!(!linked || !item.source.is_empty(), "{} is under \"linked\" without a source link", item.id);
+        if !item.source.is_empty() {
+            let mut link = pinned_source(&item)?;
+            // The pinned commit stands for the source tree: a new pin is an update.
+            link.git_ref.make_ascii_lowercase();
+            item.source_tree = link.git_ref.clone();
+            item.source_link = Some(link);
+        }
+        ensure!(
+            item.has_source() || item.prebuilt.is_some(),
+            "mod {} must provide a source path, a source link or a prebuilt release",
+            item.id
+        );
+        if !item.path.is_empty() {
+            ensure!(is_safe_relative(&item.path), "invalid mod path {:?} for {}", item.path, item.id);
+        }
+        for dep in &item.requires {
+            ensure!(is_safe_segment(dep), "invalid dependency id {:?} in {}", dep, item.id);
+        }
+        if let Some(prebuilt) = &item.prebuilt {
+            validate_prebuilt(&item.id, prebuilt)?;
+        }
+        validate_assets(&item, &item.assets)?;
+        packs::keep_usable(&mut item);
+        Ok(item)
+    }
+
     /// Whether it can be built from source: a folder in its catalog's repository (`path`) or a
     /// pinned link to its own (`source`).
     pub fn has_source(&self) -> bool {
@@ -401,6 +438,17 @@ impl CatalogMod {
     /// Tells this entry apart from another source's entry for the same mod: see [`entry_key`].
     pub fn key(&self) -> String {
         entry_key(&self.origin_key, &self.id)
+    }
+
+    /// Why this PengVIn cannot run it, by the mod interface the catalog says it needs, or `None`
+    /// when it can. Such an entry is neither installed nor offered as an update, so an older
+    /// version in the mods folder keeps working.
+    pub fn refusal(&self) -> Option<String> {
+        if self.abi.is_empty() {
+            return None;
+        }
+        let version = if self.version.is_empty() { String::new() } else { format!(" {}", self.version) };
+        pengvin_runtime::mods::abi_refusal(&self.abi).map(|why| format!("{}{version} {why}.", self.name))
     }
 
     /// Whether installing `other` gives the same package, with the same dependencies, as installing
@@ -428,6 +476,7 @@ impl CatalogMod {
             && self.version == other.version
             && self.library == other.library
             && self.requires == other.requires
+            && self.abi == other.abi
             && source
             && prebuilt(self) == prebuilt(other)
             && assets(self) == assets(other)
@@ -436,6 +485,20 @@ impl CatalogMod {
     fn asset_shas(&self) -> Vec<String> {
         self.assets.iter().map(|pack| pack.archive.sha256.to_ascii_lowercase()).collect()
     }
+}
+
+/// Reads a field that older launchers skip. A catalog can have been tried with one of those alone,
+/// so what this launcher cannot read of it counts as left out and does not cost the whole catalog.
+fn lenient<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned + Default,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).unwrap_or_else(|why| {
+        tracing::warn!(%why, "catalog field left out");
+        T::default()
+    }))
 }
 
 fn deserialize_hotkeys<'de, D>(deserializer: D) -> std::result::Result<String, D::Error>
@@ -690,8 +753,9 @@ fn validate_prebuilt(id: &str, prebuilt: &PrebuiltRelease) -> Result<()> {
     Ok(())
 }
 
-fn validate_assets(item: &CatalogMod) -> Result<()> {
-    for pack in &item.assets {
+/// Checks `packs`, asset archives of `item`.
+fn validate_assets(item: &CatalogMod, packs: &[AssetPack]) -> Result<()> {
+    for pack in packs {
         validate_prebuilt(&item.id, &pack.archive)?;
         ensure!(
             pack.archive.format()? != PrebuiltFormat::RawSo,
@@ -738,16 +802,32 @@ pub fn read_record(mods_root: &Path, id: &str) -> Option<InstalledRecord> {
     serde_json::from_str(&text).ok()
 }
 
+/// Whether the package `id` in `mods_root` is PengVIn's build of a mod that PengVIn no longer
+/// builds. Nothing but the catalog updates it then, so it counts as installed from there.
+pub fn left_behind(mods_root: &Path, id: &str) -> bool {
+    is_safe_segment(id) && crate::mod_builds::spec(id).is_none() && mods_root.join(id).join(BUILTIN_MARK).is_file()
+}
+
+/// The text the `mod.toml` in the package folder `package` gives for `key`.
+fn declared(package: &Path, key: &str) -> Option<String> {
+    let manifest = fs::read_to_string(package.join("mod.toml")).ok()?.parse::<toml::Table>().ok()?;
+    Some(manifest.get(key)?.as_str()?.to_owned())
+}
+
 /// Evaluates installed/update status of `item` in `mods_root`.
 ///
 /// Source-built mods compare `version` and per-mod `source_tree` (so unrelated commits to other
 /// mods on the `mods` branch never trigger false update alerts). Prebuilt mods compare `version`
 /// and `prebuilt.sha256`. A mod installed from a different source than the one listing `item`
 /// is reported as [`ModStatus::OtherSource`], so no update replaces it with the other source's.
+/// PengVIn's build of a mod that moved to the catalog ([`left_behind`]) is due for an update to the
+/// catalog's, whatever its version. What this PengVIn cannot run ([`CatalogMod::refusal`]) is no
+/// update.
 pub fn status_of(item: &CatalogMod, mods_root: &Path) -> ModStatus {
     let folder = mods_root.join(&item.id);
-    let lib_present = folder.join(&item.library).is_file() && folder.join("mod.toml").is_file();
-    if !lib_present {
+    // The library the one there came with: another version's may have another name.
+    let library = declared(&folder, "library").unwrap_or_else(|| item.library.clone());
+    if !folder.join("mod.toml").is_file() || !folder.join(library).is_file() {
         return ModStatus::NotInstalled;
     }
     if let Some(record) = read_record(mods_root, &item.id) {
@@ -765,13 +845,24 @@ pub fn status_of(item: &CatalogMod, mods_root: &Path) -> ModStatus {
             && !record.source_tree.is_empty()
             && record.source_tree != item.source_tree;
         let assets_changed = record.assets_sha256 != item.asset_shas();
-        if version_changed || source_tree_changed || prebuilt_changed || assets_changed {
+        let changed = version_changed || source_tree_changed || prebuilt_changed || assets_changed;
+        if changed && item.refusal().is_none() {
             return ModStatus::UpdateAvailable {
                 installed_version: record.version,
                 latest_version: item.version.clone(),
             };
         }
         return ModStatus::Installed { version: record.version, managed: true };
+    }
+    if left_behind(mods_root, &item.id) {
+        let version = declared(&folder, "version").unwrap_or_default();
+        return if !item.origin_key.is_empty() {
+            ModStatus::OtherSource { version }
+        } else if item.refusal().is_some() {
+            ModStatus::Installed { version, managed: true }
+        } else {
+            ModStatus::UpdateAvailable { installed_version: version, latest_version: item.version.clone() }
+        };
     }
     ModStatus::Installed { version: item.version.clone(), managed: false }
 }
@@ -835,7 +926,7 @@ pub fn resolve_install_plan_cached(
         for dep in &item.requires {
             let dep = catalog
                 .dependency(item, dep)
-                .with_context(|| format!("Missing required dependency {dep:?} in catalog."))?;
+                .with_context(|| format!("{} needs {dep}, which is not in the catalog right now.", item.name))?;
             visit(dep, catalog, visiting, visited, ordered)?;
         }
         visiting.pop();
@@ -2084,6 +2175,28 @@ fn parse_cargo_cdylib_artifact(stdout: &str, expected_library: &str) -> Option<P
     fallback
 }
 
+/// Whether the workspace that `manifest` builds in has a lock file, so the build uses the library
+/// versions the author tested. The one of a crate in a larger repository lies at its workspace's root.
+fn has_lockfile(checkout: &Path, manifest: &Path, path: &OsString, toolchain: Option<&str>) -> bool {
+    if manifest.with_file_name("Cargo.lock").is_file() {
+        return true;
+    }
+    let mut cargo = Command::new("cargo");
+    cargo
+        .current_dir(checkout)
+        .env("PATH", path)
+        .args(["locate-project", "--workspace", "--message-format", "plain", "--manifest-path"])
+        .arg(manifest);
+    if let Some(toolchain) = toolchain {
+        cargo.env("RUSTUP_TOOLCHAIN", toolchain);
+    }
+    // One that fails says why in the build's log, as the build then fails too.
+    cargo.stdin(Stdio::null()).output().is_ok_and(|out| {
+        let root = String::from_utf8_lossy(&out.stdout);
+        out.status.success() && Path::new(root.trim_end()).with_file_name("Cargo.lock").is_file()
+    })
+}
+
 /// `quick` is defined by the `mods` branch workspace; other repositories only have the standard
 /// profiles, so mods from added sources build with `release`.
 fn build_mod_artifact(
@@ -2121,9 +2234,8 @@ fn build_mod_artifact(
         checkout.join(&item.path).join("Cargo.toml")
     };
     ensure!(manifest.is_file(), "{} source manifest missing at {}", item.name, manifest.display());
-    let has_lockfile = manifest
-        .parent()
-        .is_some_and(|dir| dir.join("Cargo.lock").is_file());
+    let toolchain = if picks_toolchain(checkout) { None } else { Some(rust_channel()?) };
+    let locked = has_lockfile(checkout, &manifest, &path, toolchain.as_deref());
 
     let log_file = File::create(log).with_context(|| log.display().to_string())?;
     let mut cargo = Command::new("cargo");
@@ -2131,10 +2243,10 @@ fn build_mod_artifact(
         .current_dir(checkout)
         .env("PATH", &path)
         .args(["build", "--profile", profile, "--message-format=json-render-diagnostics"]);
-    if !picks_toolchain(checkout) {
-        cargo.env("RUSTUP_TOOLCHAIN", rust_channel()?);
+    if let Some(toolchain) = &toolchain {
+        cargo.env("RUSTUP_TOOLCHAIN", toolchain);
     }
-    if has_lockfile {
+    if locked {
         cargo.arg("--locked");
     }
     cargo
@@ -2260,9 +2372,10 @@ fn build_mod_artifact(
     Ok(artifact)
 }
 
-/// Ensures `mods_root/<id>` is not owned by `mod_builds` (`.pengvin-build`), was neither put there
-/// by hand (no install record) nor installed from a different source than the one listing `item`,
-/// and no loose `.so` file in `mods_root` would collide and load the same mod twice.
+/// Ensures `mods_root/<id>` is not owned by `mod_builds` (`.pengvin-build`, for a mod it still
+/// builds), was neither put there by hand (no install record) nor installed from a different source
+/// than the one listing `item`, and no loose `.so` file in `mods_root` would collide and load the
+/// same mod twice.
 fn check_install_ownership(mods_root: &Path, item: &CatalogMod) -> Result<()> {
     let dest = mods_root.join(&item.id);
     if let Ok(meta) = fs::symlink_metadata(&dest) {
@@ -2271,27 +2384,29 @@ fn check_install_ownership(mods_root: &Path, item: &CatalogMod) -> Result<()> {
             "{} is a symlink and will not be overwritten by the Mod Browser.",
             dest.display()
         );
-        if dest.join(BUILTIN_MARK).is_file() {
-            bail!(
+        let origin = if left_behind(mods_root, &item.id) {
+            Some(String::new())
+        } else {
+            ensure!(
+                !dest.join(BUILTIN_MARK).is_file(),
                 "{} is managed by PengVIn's built-in mods and cannot be overwritten by the Mod Browser.",
                 item.name
             );
-        }
-        ensure!(
-            dest.join(RECORD_FILE).is_file(),
-            "{} is already in the mods folder, not installed from Browse: remove its folder to install it here.",
-            item.name
-        );
-        if let Some(record) = read_record(mods_root, &item.id)
-            && record.origin != item.origin_key
-        {
+            ensure!(
+                dest.join(RECORD_FILE).is_file(),
+                "{} is already in the mods folder, not installed from Browse: remove its folder to install it here.",
+                item.name
+            );
+            read_record(mods_root, &item.id).map(|record| record.origin)
+        };
+        if let Some(origin) = origin.filter(|origin| *origin != item.origin_key) {
             let from = |key: &str| {
                 if key.is_empty() { "PengVIn's catalog".to_owned() } else { key.to_owned() }
             };
             bail!(
                 "{} is installed from {}, not {}. Remove it first to install this one.",
                 item.name,
-                from(&record.origin),
+                from(&origin),
                 from(&item.origin_key)
             );
         }
@@ -2307,6 +2422,17 @@ fn check_install_ownership(mods_root: &Path, item: &CatalogMod) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Refuses a package of `item` that the title would not load, by its `manifest`: one that needs a
+/// newer PengVIn, whether or not the catalog said so, or that this one cannot read. The one in the
+/// mods folder then stays.
+fn check_manifest(manifest: &Path, item: &CatalogMod) -> Result<()> {
+    let text = fs::read_to_string(manifest).with_context(|| manifest.display().to_string())?;
+    match pengvin_runtime::mods::packages::Manifest::for_install(&text) {
+        Ok(_) => Ok(()),
+        Err(why) => bail!("{} {why}.", item.name),
+    }
 }
 
 /// Validates that `path` is a genuine Linux x86-64 ELF shared object exporting a PengVIn entry point.
@@ -2596,6 +2722,7 @@ pub(crate) fn install_prebuilt_file(
                 if !staging.join("mod.toml").is_file() {
                     fs::write(staging.join("mod.toml"), synthesize_manifest(item)?)?;
                 }
+                check_manifest(&staging.join("mod.toml"), item)?;
             }
         }
         if let Some(assets) = assets {
@@ -2753,21 +2880,9 @@ fn fetch_assets(
             );
             on_progress(InstallProgress::stage(&stage));
             let part = store.join(format!(".{name}.part"));
-            curl_download_public(
-                &archive.download_url()?,
-                &part,
-                MAX_ASSET_BYTES,
-                archive.size,
-                cancel,
-                &mut |detail, fraction| {
-                    on_progress(InstallProgress::with_detail(&stage, detail, fraction));
-                },
-            )?;
-            let got = crate::setup::tool::sha256_of(&part).with_context(|| part.display().to_string())?;
-            if got != sha {
-                let _ = fs::remove_file(&part);
-                bail!("SHA-256 mismatch for {} files (expected {sha}, got {got})", item.name);
-            }
+            download_archive(archive, &item.name, &part, cancel, &mut |detail, fraction| {
+                on_progress(InstallProgress::with_detail(&stage, detail, fraction));
+            })?;
             fs::rename(&part, &path).with_context(|| path.display().to_string())?;
         }
         if cancel.load(Ordering::Relaxed) {
@@ -2783,6 +2898,24 @@ fn fetch_assets(
         }
     }
     Ok(Some(laid_out))
+}
+
+/// Downloads the asset archive `archive` of `name` to `to`, which stays only when it is the file the
+/// catalog names.
+fn download_archive(
+    archive: &PrebuiltRelease,
+    name: &str,
+    to: &Path,
+    cancel: &AtomicBool,
+    on_progress: &mut impl FnMut(String, Option<f32>),
+) -> Result<()> {
+    curl_download_public(&archive.download_url()?, to, MAX_ASSET_BYTES, archive.size, cancel, on_progress)?;
+    let got = crate::setup::tool::sha256_of(to).with_context(|| to.display().to_string())?;
+    if !got.eq_ignore_ascii_case(&archive.sha256) {
+        let _ = fs::remove_file(to);
+        bail!("SHA-256 mismatch for {name} files (expected {}, got {got})", archive.sha256);
+    }
+    Ok(())
 }
 
 /// Extracts the verified `archive` beside `dest` and moves the files `pack` names into `dest`.
@@ -2827,6 +2960,10 @@ fn lay_out_assets(archive: &Path, item: &CatalogMod, pack: &AssetPack, dest: &Pa
 
 fn swap_staged_dir(staging: &Path, mods_root: &Path, id: &str) -> Result<()> {
     let dest = mods_root.join(id);
+    if let Err(error) = packs::keep_pictures(id, mods_root, staging) {
+        let _ = fs::remove_dir_all(staging);
+        return Err(error);
+    }
     let backup = mods_root.join(format!(".{id}.old"));
     let _ = fs::remove_dir_all(&backup);
     if fs::symlink_metadata(&dest).is_ok() {
@@ -3027,6 +3164,9 @@ pub fn install_mod(
 ) -> Result<Vec<String>> {
     let plan = resolve_install_plan(&snapshot.catalog, target, mods_root)?;
     for item in &plan.build_order {
+        if let Some(why) = item.refusal() {
+            bail!(why);
+        }
         check_install_ownership(mods_root, item)?;
     }
 
@@ -3192,6 +3332,7 @@ pub fn install_mod(
             let mod_dir = root.join(&item.path);
             sources::contained(repo, &mod_dir)?;
             sources::contained(repo, &mod_dir.join("mod.toml"))?;
+            check_manifest(&mod_dir.join("mod.toml"), item)?;
             let cargo_dir = if item.workspace { root.as_path() } else { mod_dir.as_path() };
             sources::contained(repo, &cargo_dir.join("Cargo.toml"))?;
             let stage = format!("Building {} ({}/{})…", item.name, idx + 1, total);
@@ -3336,18 +3477,19 @@ fn kept_off(catalog: &Catalog, target: &str, mods_root: &Path) -> Result<Vec<Str
         .collect())
 }
 
-/// Whether [`remove_mod`] would remove the package `id`: Browse installed it, so Browse can bring it back.
+/// Whether [`remove_mod`] would remove the package `id`: Browse installed it, or PengVIn left it
+/// behind ([`left_behind`]), so Browse can bring it back.
 pub fn removable(mods_root: &Path, id: &str) -> bool {
     let folder = mods_root.join(id);
     is_safe_segment(id)
         && fs::symlink_metadata(&folder).is_ok_and(|meta| meta.is_dir())
-        && !folder.join(BUILTIN_MARK).is_file()
-        && folder.join(RECORD_FILE).is_file()
+        && (left_behind(mods_root, id) || !folder.join(BUILTIN_MARK).is_file() && folder.join(RECORD_FILE).is_file())
 }
 
-/// Removes a mod package the browser installed from `mods_root` while keeping its
-/// `.pengvin/data/<id>` saves. Refuses to follow symlinks, or to remove built-in mods owned by
-/// `mod_builds` (`.pengvin-build`) or a folder without an install record, which was put there by hand.
+/// Removes a mod package the browser installed, or PengVIn left behind ([`left_behind`]), from
+/// `mods_root` while keeping its `.pengvin/data/<id>` saves. Refuses to follow symlinks, or to
+/// remove built-in mods owned by `mod_builds` (`.pengvin-build`) or a folder without an install
+/// record, which was put there by hand.
 pub fn remove_mod(mods_root: &Path, id: &str) -> Result<()> {
     ensure!(is_safe_segment(id), "invalid mod id {id:?}");
     let folder = mods_root.join(id);
@@ -3358,12 +3500,13 @@ pub fn remove_mod(mods_root: &Path, id: &str) -> Result<()> {
                 "Refusing to remove symlink {}.",
                 folder.display()
             );
+            let left_behind = left_behind(mods_root, id);
             ensure!(
-                !folder.join(BUILTIN_MARK).is_file(),
+                left_behind || !folder.join(BUILTIN_MARK).is_file(),
                 "{id} is managed by PengVIn's built-in mods and cannot be removed from the browser."
             );
             ensure!(
-                !meta.is_dir() || folder.join(RECORD_FILE).is_file(),
+                left_behind || !meta.is_dir() || folder.join(RECORD_FILE).is_file(),
                 "{id} was not installed from Browse, so Browse leaves its folder alone."
             );
             if meta.is_dir() {

@@ -6,6 +6,7 @@ pub(crate) mod round;
 
 use pengvin_core::bench_stats::ShaderObjectCache;
 pub use pengvin_core::measurement::benchmark::Segment;
+use pengvin_core::measurement::rush_hour::Failure;
 pub(crate) mod stats;
 pub(crate) mod tuning;
 
@@ -97,7 +98,11 @@ pub enum EventKind {
         generated_count: Option<u64>,
     },
     CameraRetaken,
-    RouteAborted,
+    RouteAborted {
+        /// The step of Rush hour that went wrong by itself.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        failure: Option<Failure>,
+    },
     RunEnded {
         outcome: RunOutcome,
     },

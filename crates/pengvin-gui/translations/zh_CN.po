@@ -4418,14 +4418,6 @@ msgid "Changing the color balance has little effect on FPS."
 msgstr "更改色彩平衡对 FPS 影响很小。"
 
 #: apps/pengvin/src/graphics_ui/impact.rs
-msgid "Reveals individual controls for lighting, textures and other effects."
-msgstr "显示光照、纹理和其他效果的单独控制项。"
-
-#: apps/pengvin/src/graphics_ui/impact.rs
-msgid "Showing or hiding these controls leaves rendering speed unchanged."
-msgstr "显示或隐藏这些控制项不影响渲染速度。"
-
-#: apps/pengvin/src/graphics_ui/impact.rs
 msgid "Replaces individual graphics choices with a console's detail, or less on Handheld."
 msgstr "用主机预设替换各项画质设置，掌机模式的细节更少。"
 
@@ -5150,6 +5142,10 @@ msgid "Image and Performance"
 msgstr "画面与性能"
 
 #: apps/pengvin/src/graphics_ui.rs
+msgid "Experimental. This setting may cause visual glitches."
+msgstr "实验性设置，可能导致画面异常。"
+
+#: apps/pengvin/src/graphics_ui.rs
 msgid "* From the base config."
 msgstr "* 来自基础配置。"
 
@@ -5160,6 +5156,10 @@ msgstr "来自基础配置。"
 #: apps/pengvin/src/graphics_ui.rs
 msgid "* From the {preset} preset."
 msgstr "* 来自 {preset} 预设。"
+
+#: apps/pengvin/src/graphics_ui.rs
+msgid "{value} (experimental)"
+msgstr "{value}（实验性）"
 
 #: apps/pengvin/src/graphics_ui.rs
 msgid "Custom {preset}"
@@ -6478,8 +6478,8 @@ msgid "An unexpected error occurred."
 msgstr "发生意外错误。"
 
 #: apps/pengvin/src/gui/mod.rs
-msgid "Replace all {count} graphics settings with the {preset} preset?"
-msgstr "用 {preset} 预设替换全部 {count} 项图形设置？"
+msgid "Apply {preset} to {count} settings across all three graphics pages?"
+msgstr "将 {preset} 应用于三个画质页面中的 {count} 项设置？"
 
 #: apps/pengvin/src/gui/mod.rs
 msgid "Close without saving"
@@ -6818,8 +6818,16 @@ msgid "Update to {to}"
 msgstr "更新到 {to}"
 
 #: apps/pengvin/src/gui/mods/update.rs
-msgid "Switch to the community version of Kerosene and keep your settings."
-msgstr "切换到 Kerosene 社区版本并保留你的设置。"
+msgid "Switch to the community version of {mod} and keep your settings."
+msgstr "切换到 {mod} 社区版本并保留你的设置。"
+
+#: crates/pengvin-gui/ui/mods.slint
+msgid "{mod} needs a newer PengVIn."
+msgstr "{mod} 需要更新版本的 PengVIn。"
+
+#: apps/pengvin/src/gui/mods/packs.rs
+msgid "Downloading {mod}…"
+msgstr "正在下载 {mod}…"
 
 #: apps/pengvin/src/gui/mods/update.rs
 msgid "Updates {from} to {to} and keeps your settings."
@@ -8506,6 +8514,18 @@ msgid "Logs"
 msgstr "日志"
 
 #: apps/pengvin/src/gui/view.rs
+msgid "Needs {setting}"
+msgstr "需要{setting}"
+
+#: apps/pengvin/src/gui/view.rs
+msgid "Not with {setting}"
+msgstr "不能与{setting}同时使用"
+
+#: apps/pengvin/src/gui/view.rs
+msgid "Needs higher {setting}"
+msgstr "需要提高{setting}"
+
+#: apps/pengvin/src/gui/view.rs
 msgid "Adjust it in Quality of Life settings."
 msgstr "请在体验优化设置中调整。"
 
@@ -9030,10 +9050,6 @@ msgid "Effects"
 msgstr "特效"
 
 #: apps/pengvin/src/settings/layout.rs
-msgid "Advanced"
-msgstr "高级"
-
-#: apps/pengvin/src/settings/layout.rs
 msgid "Quality of Life"
 msgstr "体验优化"
 
@@ -9052,6 +9068,14 @@ msgstr "手柄"
 #: apps/pengvin/src/settings/layout.rs
 msgid "Controller Buttons"
 msgstr "手柄按键"
+
+#: apps/pengvin/src/settings/layout.rs
+msgid "Advanced Graphics"
+msgstr "高级画质"
+
+#: apps/pengvin/src/settings/layout.rs
+msgid "Custom Graphics"
+msgstr "自定义画质"
 
 #: apps/pengvin/src/settings/layout.rs
 msgid "Overlays"
@@ -9172,6 +9196,14 @@ msgstr "在拥挤街道上提高帧率。远处和不可见的行人、交通及
 #: apps/pengvin/src/settings.rs
 msgid "Fast Simulation"
 msgstr "快速模拟"
+
+#: apps/pengvin/src/settings.rs
+msgid "Phone Extras"
+msgstr "手机扩展功能"
+
+#: apps/pengvin/src/settings.rs
+msgid "Lets you turn the phone on its side, make app folders, set a wallpaper, and look around on foot while it is out."
+msgstr "可以横置手机、创建应用文件夹、设置壁纸，并在步行使用手机时环顾四周。"
 
 #: apps/pengvin/src/settings.rs
 msgid "Achievement Pop-Ups"
@@ -9578,14 +9610,6 @@ msgid "Vignette"
 msgstr "暗角效果"
 
 #: apps/pengvin/src/settings.rs
-msgid "Show Advanced"
-msgstr "显示高级选项"
-
-#: apps/pengvin/src/settings.rs
-msgid "Shows all graphics settings, grouped by category."
-msgstr "按分类显示全部高级画质设置。"
-
-#: apps/pengvin/src/settings.rs
 msgid "Depth of Field"
 msgstr "景深"
 
@@ -9970,8 +9994,8 @@ msgid "Rotate Phone Key"
 msgstr "旋转手机按键"
 
 #: apps/pengvin/src/settings.rs
-msgid "Turns the phone on its side on the home screen and in apps that allow it; off for no key."
-msgstr "在主屏幕及支持横屏的应用中横置手机；关闭则不绑定按键。"
+msgid "Turns the phone on its side with Phone Extras on, or in a mod's app that allows it; off for no key."
+msgstr "在开启“手机扩展功能”时，或在支持横屏的模组应用中横置手机；关闭则不绑定按键。"
 
 #: apps/pengvin/src/settings.rs
 msgid "Mouse Tuning File"
@@ -10338,8 +10362,8 @@ msgid "Full"
 msgstr "完整"
 
 #: apps/pengvin/src/settings.rs
-msgid "Minimal"
-msgstr "最低"
+msgid "Minimal (experimental)"
+msgstr "最低（实验性）"
 
 #: apps/pengvin/src/settings.rs
 msgid "FSR"
@@ -12287,6 +12311,7 @@ msgstr "独立存档"
 msgid "Memory reserved for other applications while shaders compile before the title starts, as for a benchmark or an experiment, e.g. 2G."
 msgstr "游戏启动前编译着色器时（如基准测试或实验）为其他应用保留的内存，例如 2G。"
 
+
 #: crates/pengvin-gui/ui/app.slint
 msgid "Set to Auto"
 msgstr "设为自动"
@@ -12621,17 +12646,6 @@ msgstr "让水面反射更亮，白天略亮，夜晚更明显。"
 #: apps/pengvin/src/graphics_ui/impact.rs
 msgid "Uses no extra GPU time."
 msgstr "不占用额外的 GPU 时间。"
-
-#: apps/pengvin/src/graphics_ui/impact.rs
-msgid ""
-"Filter evens out the blocky pattern in fog and smoke. On AMD cards, and on "
-"RTX 20 to 40 with NVK, it also keeps them off the edges of what stands in "
-"them. Full, for AMD cards, also renews them in every frame wherever they "
-"change, so moving light breaks up less."
-msgstr ""
-"“滤波”可平滑雾和烟雾中的块状噪点。在 AMD 显卡以及使用 NVK 的 RTX 20 至 40 系"
-"列显卡上，它还能防止雾和烟雾渗入前景物体边缘。“完整”仅适用于 AMD 显卡，还会在"
-"每帧变化处重新计算，减少移动光影破碎。"
 
 #: apps/pengvin/src/graphics_ui/impact.rs
 msgid "Gives clouds ragged edges and finer folds instead of smooth outlines."
@@ -13626,14 +13640,6 @@ msgid "shown"
 msgstr "显示"
 
 #: apps/pengvin/src/gui/mod.rs
-msgid "Not used with DLSS Ray Reconstruction."
-msgstr "使用 DLSS 光线重建时不生效。"
-
-#: apps/pengvin/src/gui/mod.rs
-msgid "Requires AMD Ray Regeneration with full-resolution reflections."
-msgstr "需要开启 AMD 光线再生并使用全分辨率反射。"
-
-#: apps/pengvin/src/gui/mod.rs
 msgid "Shows the last {shown} lines."
 msgstr "显示最后 {shown} 行。"
 
@@ -13806,14 +13812,6 @@ msgstr ""
 #: apps/pengvin/src/gui/view.rs
 msgid "{setting} keeps you on NVIDIA’s own driver."
 msgstr "{setting} 让你继续使用 NVIDIA 官方驱动。"
-
-#: apps/pengvin/src/gui/view.rs
-msgid ""
-"Only a VBIOS update can turn it on, and RTX 20 and GTX 16 cards have none, "
-"so the title runs slower."
-msgstr ""
-"只有更新 VBIOS 才能开启，而 RTX 20 和 GTX 16 显卡没有这种更新，因此游戏会运行"
-"得更慢。"
 
 #: apps/pengvin/src/gui/view.rs
 msgid ""
@@ -14168,17 +14166,118 @@ msgid "Arrows D-pad"
 msgstr "方向键映射十字键"
 
 #: apps/pengvin/src/gui/view.rs
-msgid "Needs NVIDIA’s open kernel modules 620, not {version}."
-msgstr "需要 NVIDIA 开源内核模块 620，当前版本为 {version}。"
-
-#: apps/pengvin/src/gui/view.rs
 msgid "Experiment: NVK on NVIDIA’s kernel driver. Slower than on Nouveau so far."
 msgstr "实验功能：NVK 运行在 NVIDIA 内核驱动上。目前比在 Nouveau 上慢。"
 
 #: apps/pengvin/src/settings.rs
-msgid "Auto picks the driver for your card. NVK on NVIDIA’s Kernel Driver is an experiment and needs NVIDIA’s open kernel modules 620."
-msgstr "“自动”会按显卡选择驱动。“NVK（NVIDIA 内核驱动）”是实验功能，需要 NVIDIA 开源内核模块 620。"
-
-#: apps/pengvin/src/settings.rs
 msgid "NVK on NVIDIA’s Kernel Driver"
 msgstr "NVK（NVIDIA 内核驱动）"
+
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Get DLSS from NVIDIA?"
+msgstr "从 NVIDIA 下载 DLSS？"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "DLSS on NVK needs a file from NVIDIA’s driver (6 MB)."
+msgstr "在 NVK 上使用 DLSS 需要 NVIDIA 驱动中的一个文件（6 MB）。"
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Filter evens out the blocky pattern in fog and smoke. On AMD cards, and on RTX 20 to 40 with NVK, it also keeps them off the edges of what stands in them, and Full renews them in every frame wherever they change, so moving light breaks up less."
+msgstr "“滤波”可平滑雾和烟雾中的块状噪点。在 AMD 显卡以及使用 NVK 的 RTX 20 至 40 系列显卡上，它还能防止雾和烟雾渗入前景物体边缘；“完整”会在每帧变化处重新计算，减少移动光影破碎。"
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Takes more disk space, and saves compiling again after going back to an older driver version."
+msgstr "会占用更多磁盘空间，但退回旧版驱动后无需重新编译。"
+
+#: apps/pengvin/src/gui/experiments.rs
+msgid "Max RAM"
+msgstr "最高内存"
+
+#: apps/pengvin/src/gui/view.rs
+msgid "Needs NVIDIA’s open kernel modules 620 or 621, not {version}."
+msgstr "需要 NVIDIA 开源内核模块 620 或 621，当前版本为 {version}。"
+
+#: apps/pengvin/src/gui/view.rs
+msgid "Needs a file from NVIDIA. The title starts with FSR."
+msgstr "需要一个来自 NVIDIA 的文件。游戏将以 FSR 启动。"
+
+#: apps/pengvin/src/gui/view.rs
+msgid "Only a VBIOS update can turn it on, so the title runs slower."
+msgstr "只有更新 VBIOS 才能开启，因此游戏运行较慢。"
+
+#: apps/pengvin/src/gui/view.rs
+msgid "NVIDIA preview, expect problems"
+msgstr "NVIDIA 预览版，可能会出问题"
+
+#: apps/pengvin/src/gui/view.rs
+msgid "Switching to Nouveau couldn't widen its window: the switch's log says why."
+msgstr "切换到 Nouveau 时未能扩大其 BAR 窗口：原因见切换日志。"
+
+#: apps/pengvin/src/gui/view.rs
+msgid "In the BIOS, turn on Above 4G Decoding and turn off CSM, then switch to Nouveau."
+msgstr "请在 BIOS 中开启 Above 4G Decoding 并关闭 CSM，然后切换到 Nouveau。"
+
+#: apps/pengvin/src/run/driver.rs
+msgid "DLSS on NVK needs a file from NVIDIA. Accept its license in Graphics Components, or choose FSR."
+msgstr "在 NVK 上使用 DLSS 需要一个来自 NVIDIA 的文件。请在图形组件中接受其许可协议，或改用 FSR。"
+
+#: apps/pengvin/src/settings.rs
+msgid "Less blocky fog and smoke. Full looks best, uses more GPU time and needs an AMD card, or an RTX 20 to 40 with NVK."
+msgstr "减少雾和烟雾的块状感。“完整”效果最好，会增加 GPU 耗时，且需要 AMD 显卡，或使用 NVK 的 RTX 20 至 40 系列显卡。"
+
+#: apps/pengvin/src/settings.rs
+msgid "Auto picks the driver for your card. NVK on NVIDIA’s Kernel Driver is an experiment and needs NVIDIA’s open kernel modules 620 or 621."
+msgstr "“自动”会按显卡选择驱动。“NVK（NVIDIA 内核驱动）”是实验功能，需要 NVIDIA 开源内核模块 620 或 621。"
+
+#: apps/pengvin/src/settings.rs
+msgid "Keep Invalid Cache"
+msgstr "保留失效缓存"
+
+#: apps/pengvin/src/settings.rs
+msgid "Keeps shaders from older graphics driver versions, which only those versions can use."
+msgstr "保留旧版显卡驱动生成的着色器，这些着色器只有对应版本的驱动能用。"
+
+#: crates/pengvin-core/src/measurement/rush_hour.rs
+msgid "The frame rate was probably too low for the route"
+msgstr "帧率可能过低，跟不上测试路线"
+
+#: crates/pengvin-core/src/measurement/rush_hour.rs
+msgid "The car or the weapons did not load"
+msgstr "车辆或武器未能加载"
+
+#: crates/pengvin-core/src/measurement/rush_hour.rs
+msgid "The player did not get into the car"
+msgstr "玩家没有上车"
+
+#: crates/pengvin-core/src/measurement/rush_hour.rs
+msgid "The player strayed from the route"
+msgstr "玩家偏离了路线"
+
+#: crates/pengvin-core/src/measurement/rush_hour.rs
+msgid "The car crashed"
+msgstr "车辆撞毁"
+
+#: crates/pengvin-core/src/measurement/rush_hour.rs
+msgid "Not all the C4 charges were placed"
+msgstr "C4 炸药没有全部放置"
+
+#: crates/pengvin-core/src/measurement/rush_hour.rs
+msgid "The pistol did not fire or reload in time"
+msgstr "手枪未能及时开火或换弹"
+
+#: crates/pengvin-core/src/measurement/rush_hour.rs
+msgid "The C4 did not go off as planned"
+msgstr "C4 没有按计划引爆"
+
+#: crates/pengvin-core/src/measurement/rush_hour.rs
+msgid "The police search did not start"
+msgstr "警方搜捕没有开始"
+
+#: crates/pengvin-core/src/measurement/rush_hour.rs
+msgid "The getaway car was too slow"
+msgstr "逃亡车辆太慢"
+
+#: crates/pengvin-core/src/measurement/rush_hour.rs
+msgid "The player, the car or the camera disappeared"
+msgstr "玩家、车辆或镜头消失了"

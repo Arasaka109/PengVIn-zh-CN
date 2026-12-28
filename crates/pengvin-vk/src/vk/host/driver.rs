@@ -48,6 +48,8 @@ pub(super) struct DriverRules {
     pub probes_f32_flush: bool,
     /// The driver can run the neural reconstruction network (the card still has to qualify).
     pub neural_reconstruction: bool,
+    /// Shaders write RAM one texel at a time, 30 to 60 ms for a 1080p video: a picture that lies there is copied over instead.
+    pub copies_into_ram: bool,
     pub shader: ShaderRules,
     /// Import the dense title heap from RAM through a dma-buf (`VK_EXT_external_memory_dma_buf`).
     pub imports_dma_buf_heap: bool,

@@ -192,15 +192,16 @@ impl Runtime {
                 owner.keep_kinds_apart(Box::new(reuse_fence)) && owner.pager.host_mut().place_in_vram(),
                 "NV05 could not keep placed chunks apart in card memory (one shared window, or a hand-out already made)"
             );
+            let nouveau = pengvin_gpu::nouveau_ram_limit();
             let cpu_in_ram = self.drift == crate::settings::PagerDrift::Off
-                && shared.is_some_and(crate::shared_memory::Machine::tight_gtt)
+                && (shared.is_some_and(crate::shared_memory::Machine::tight_gtt) || nouveau.is_some_and(crate::shared_memory::tight_gtt))
                 && owner.keep_cpu_chunks_out_of_card()
                 && owner.pager.host_mut().keep_cpu_chunks_in_ram();
             super::ledger::set_switches(Switches { vram: true, drift: self.drift });
             println!("pager vram     placed chunks in card memory, the title's writes into them told");
             if cpu_in_ram {
                 tracing::info!(
-                    gtt_mib = shared.map_or(0, |m| m.gtt >> 20),
+                    gtt_mib = nouveau.or_else(|| shared.map(|m| m.gtt)).unwrap_or(0) >> 20,
                     "NV05 pager: placed chunks in card memory at window B, and the CPU's chunks in plain RAM out of the card's GTT"
                 );
             } else {
@@ -554,10 +555,10 @@ fn start_trimmer() {
                 let over_cap = over(10);
                 let ram_short = crate::shared_memory::ram_short();
                 let gtt_short = crate::shared_memory::gtt_short();
-                let limit = if over_cap {
-                    0
+                let (limit, ram_short) = if over_cap {
+                    (0, false)
                 } else if ram_short || gtt_short {
-                    pager_vram::SPARE_BLOCKS
+                    (pager_vram::SPARE_BLOCKS, ram_short)
                 } else {
                     pager_vram::cold_pool_limit(runtime.integrated)
                 };

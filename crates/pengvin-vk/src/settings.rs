@@ -46,6 +46,8 @@ impl FsrPresenter {
 pub struct Settings {
     pub cache: Place,
     pub shader_cache_bytes: u64,
+    /// Keeps the shaders of replaced driver builds within `shader_cache_bytes`.
+    pub keep_invalid_cache: bool,
     pub splash: bool,
     pub vsync: bool,
     /// `display.refresh_slots` at launch: frame generation presents one frame per refresh, mid-slot, unless the
@@ -372,6 +374,7 @@ impl Settings {
         Self {
             cache: Place::new(cache),
             shader_cache_bytes: 16 << 30,
+            keep_invalid_cache: false,
             splash: false,
             vsync: false,
             refresh_slots: false,

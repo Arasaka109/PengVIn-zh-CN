@@ -1,6 +1,7 @@
 use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
 
 use pengvin_core::switch;
@@ -45,7 +46,7 @@ pub(super) struct Seen {
     pub reserve: u64,
     pub spilled: u64,
     pub geometry: u64,
-    pub working_room: u64,
+    pub shortfall: u64,
 }
 
 impl Seen {
@@ -54,11 +55,11 @@ impl Seen {
     }
 
     pub(super) fn squeezed(&self) -> bool {
-        self.free < (self.headroom / 2).max(self.working_room)
+        self.shortfall != 0 || self.free < self.headroom / 2
     }
 
     pub(super) fn relieved(&self) -> bool {
-        self.free >= (self.headroom / 4 * 3).max(self.working_room)
+        self.shortfall == 0 && self.free >= self.headroom / 4 * 3
     }
 
     pub(super) fn spare(&self) -> u64 {
@@ -197,7 +198,7 @@ impl Homes {
             reserve: room.reserve,
             spilled,
             geometry: crate::um::waiting_for_card(),
-            working_room: crate::um::working_room(),
+            shortfall: crate::um::texture_shortfall(),
         }
     }
 
@@ -227,7 +228,7 @@ impl Homes {
         }
         let heap = front.hosts.heap();
         let blocks = heap.stats();
-        let needed = if squeezed { seen.working_room.saturating_sub(seen.free).div_ceil(BLOCK) } else { 0 };
+        let needed = if squeezed { seen.shortfall.div_ceil(BLOCK) } else { 0 };
         let packing = blocks.block_bytes.saturating_sub(blocks.used_bytes) / DRAIN_EACH;
         let most = packing.max(needed).clamp(1, DRAINS) as usize;
         while self.drains.len() < most {
@@ -349,11 +350,17 @@ impl Homes {
         let shared = crate::vk::shared_targets::held();
         let blocks = front.hosts.heap().stats();
         let targets = crate::vk::memory::targets_in_ram();
+        let card = crate::d3d12x::accounts::cached_budget_sample();
         let done = &self.done;
         let mb = |bytes: u64| bytes / MIB;
         tracing::info!(
             free_mb = mb(seen.free),
+            texture_shortfall_mb = seen.shortfall.div_ceil(MIB),
             headroom_mb = mb(seen.headroom),
+            ram_side_used_mb = mb(card.gtt_used),
+            ram_side_cap_mb = mb(card.gtt_total),
+            cpu_blocks = crate::pager_vram::CPU_BLOCKS.load(Relaxed),
+            backed_ram_mb = mb(crate::pager_vram::PLAIN_RAM.load(Relaxed)),
             targets_in_ram_mb = mb(targets),
             targets_shared = shared.images,
             targets_shared_mb = mb(shared.asked),

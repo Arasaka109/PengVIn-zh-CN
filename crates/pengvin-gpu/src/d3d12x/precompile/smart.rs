@@ -126,7 +126,7 @@ pub(in crate::d3d12x) fn background(game: &Path, predict: bool, smart: bool) -> 
     let programs = if predict && super::super::backend::shader_target().nvk_ir {
         Programs::prediction(game, uses, !smart)?
     } else {
-        Programs::open(Shipped::open(game)?, uses)?.0
+        Programs::open(game, Shipped::open(game)?, uses)?.0
     };
     let programs = Arc::new(programs);
     let (jobs, use_jobs, first) = plan_jobs(&programs, !smart);

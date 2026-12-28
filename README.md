@@ -45,16 +45,15 @@ rad node start
 Then install PengVIn. It builds from source, which takes a while, then opens; from then on it is in your application menu.
 
 ```sh
-PATH="$HOME/.radicle/bin:$PATH" rad node connect --timeout 4s z6MkoD4tKh4U8QKLQi5c91QMrAPJNVKsXEmfXEWHnZN5YenP@hkm0b4ywrts.sn.mynetname.net:8776 || :
-PATH="$HOME/.radicle/bin:$PATH" rad clone --seed z6MkoD4tKh4U8QKLQi5c91QMrAPJNVKsXEmfXEWHnZN5YenP --scope followed --timeout 90s --signed-refs-feature-level parent rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b PengVIn &&
+PATH="$HOME/.radicle/bin:$PATH" rad clone --scope followed --timeout 90s --signed-refs-feature-level parent rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b PengVIn &&
   ./PengVIn/install.sh
 ```
 
 ## DLSSNR-AMD
 
-PengVIn can run DLSSNR-AMD neural rendering on an AMD RDNA 4 GPU with RADV. It processes each real scene after upscaling and before frame generation, leaving the title's separate UI and PengVIn overlays untouched. Both SDR and HDR10 work. For HDR10, PengVIn applies the model's changes to the original 10-bit scene in linear light. The first activation builds the network in the background.
+PengVIn can run DLSSNR-AMD neural rendering on an AMD RDNA 3 or RDNA 4 GPU with RADV. It processes each real scene after upscaling and before frame generation, leaving the title's separate UI and PengVIn overlays untouched. Both SDR and HDR10 work. For HDR10, PengVIn applies the model's changes to the original 10-bit scene in linear light. The first activation builds the network in the background.
 
-In **Graphics Components → Neural rendering**, click **Install**. It downloads NVIDIA's `nvngx_dlssnr.dll` 310.9.16 from [RankFTW/rhi-repo](https://github.com/RankFTW/rhi-repo/releases/tag/dlssnr-310.9.16-nvidia) and checks it against a known SHA-256. **Choose file…** uses your own copy instead (310.9.16 or 310.8.0), or a ZIP containing it. Enable and tune DLSSNR-AMD under **Graphics → Neural rendering**. Setup builds the native Vulkan adapter, verifies the release files, and extracts the model weights without loading the DLL. It needs a C++ compiler, Vulkan headers and loader development files, and Python 3.
+In **Graphics Components → Neural rendering**, click **Install**. It downloads NVIDIA's `nvngx_dlssnr.dll` 310.9.16 from [RankFTW/rhi-repo](https://github.com/RankFTW/rhi-repo/releases/tag/dlssnr-310.9.16-nvidia) and checks it against a known SHA-256. **Choose file…** uses your own copy instead (310.9.16 or 310.8.0), or a ZIP containing it. Enable and tune DLSSNR-AMD under **Graphics → Neural rendering**. Setup builds the native Vulkan adapter, verifies the release files, and extracts the model weights without loading the DLL. It needs a C++ compiler, Vulkan headers and loader development files, and Python 3; for an RDNA 3 card also `patch` and glslang 15 or newer.
 
 ```sh
 pengvin setup dlssnr
@@ -65,56 +64,4 @@ You can choose `CC_SMALL_FP8`, `CC_SILVER_AARDWOLD`, or the optimized version of
 
 ## Credits
 
-- 2SHY
-- AnitaNothahit
-- Arisechikun
-- Boobaloo
-- Cadyx
-- cbd
-- cerealfordinner
-- Class
-- ClosetPie
-- Communist Austin Ayers
-- d@wgson
-- Dazd
-- deadkid14
-- Dot
-- ę
-- eryk (larp)
-- Exo
-- FLOPPY
-- Florens
-- Freaknd
-- Fufunatorious
-- goldfishdev
-- Hellbound
-- HeroOfOlympus
-- Hufflez
-- igotinfected
-- Keldix
-- Kroete
-- ligmaballs
-- lobomfz
-- LOCKhart
-- luke was here :)
-- Noranumi
-- owlw
-- P@bc
-- post
-- Raptorbk45
-- Rollins
-- sandhu-s
-- Semog
-- SenNerd
-- Smimo
-- tav5c
-- umceko
-- v.v
-- Valak
-- VC12
-- volcie
-- zocram
-
-## Extra credits
-
-my beautiful wife
+PengVIn contributors

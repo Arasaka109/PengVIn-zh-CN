@@ -143,7 +143,7 @@ pub fn import(text: &str, resolved: &Resolved) -> Result<Import, String> {
 
 /// Groups pre-selected when sharing a config as text: visual, display, and system settings.
 pub fn default_share_group(group: &str) -> bool {
-    matches!(group, "Display" | "Graphics" | "Quality of Life" | "System")
+    matches!(group, "Display" | "System") || layout::graphics(group)
 }
 
 fn is_url_safe_b64(byte: u8) -> bool {

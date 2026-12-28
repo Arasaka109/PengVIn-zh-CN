@@ -159,7 +159,7 @@ pub(crate) fn wants(role: Role) -> bool {
     match role {
         Role::Waves => return super::water::enabled(),
         Role::Fog(_) => return super::fog::enabled(),
-        Role::FogOver => return super::fog::enabled() && super::fog_lay::takes_tables(),
+        Role::FogOver => return super::fog::enabled() && super::every::takes_tables(),
         Role::FogRays(step) => return step == Step::LastLamps && super::every::runs(),
         Role::Light(light) if smooths(light) => return active(role.part()),
         _ => {}

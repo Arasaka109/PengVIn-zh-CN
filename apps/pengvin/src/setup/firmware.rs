@@ -39,6 +39,24 @@ const SOURCE_SHA: &str = "9294efc38f0eda91b42cd226ecc7eab0f7ad6781970435592695f6
 const BOOT: &str = "g_bindata_kgspGetBinArchiveGspRmBoot_GB202.c";
 const FMC_SOURCE: &str = "g_bindata_kgspGetBinArchiveGspRmFmcGfwProdSigned_GB202.c";
 
+/// Whether the player accepted NVIDIA's license for what setup downloads into this folder.
+pub struct License(pub PathBuf);
+
+impl License {
+    fn accepted_in(&self) -> PathBuf {
+        self.0.join("license-accepted")
+    }
+
+    pub fn accepted(&self) -> bool {
+        self.accepted_in().is_file()
+    }
+
+    pub fn accept(&self) -> std::io::Result<()> {
+        std::fs::create_dir_all(&self.0)?;
+        std::fs::write(self.accepted_in(), LICENSE)
+    }
+}
+
 pub struct Firmware {
     root: PathBuf,
 }
@@ -62,22 +80,17 @@ impl Firmware {
         std::fs::read_to_string(self.record()).is_ok_and(|record| record.trim() == STANDARD)
     }
 
-    fn accepted(&self) -> PathBuf {
-        self.folder().join("license-accepted")
+    pub fn license(&self) -> License {
+        License(self.folder())
     }
 
     /// Whether the card needs the newer firmware and the player has not accepted NVIDIA's license yet.
     pub fn asks(&self) -> bool {
-        self.needed() && !self.accepted().is_file()
-    }
-
-    pub fn accept(&self) -> std::io::Result<()> {
-        std::fs::create_dir_all(self.folder())?;
-        std::fs::write(self.accepted(), LICENSE)
+        self.needed() && !self.license().accepted()
     }
 
     pub fn wanted(&self) -> bool {
-        self.needed() && self.accepted().is_file()
+        self.needed() && self.license().accepted()
     }
 
     pub fn present(&self) -> bool {

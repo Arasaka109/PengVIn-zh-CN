@@ -2,6 +2,7 @@ use super::*;
 use super::accept::ACT_RUN_BENCHMARK;
 use super::tabs::{self, Kind, Setting, Then};
 use crate::pengvin_menu::shared;
+use crate::settings::needs::{Blocked, Need};
 use pengvin_game::resolution::Upscaler;
 use pengvin_runtime::mods::ConfigKind;
 
@@ -640,15 +641,37 @@ pub(super) fn action_item(
     })) as *mut u8
 }
 
-/// Why a graphics row is greyed out: a `--set` pins it, or it is the render scale and the upscaler in use is not
-/// the one that reads it.
+/// The reason a row gives for what it waits for.
+fn need_text(need: Need) -> u32 {
+    match need {
+        Need::Upscaler(Upscaler::Fsr4) => H_DIS_NEED_FSR4,
+        Need::Upscaler(_) => H_DIS_NEED_DLSS_ACTIVE,
+        Need::Higher(_) => H_DIS_LOW_SUN_SHADOWS,
+        Need::Off("display.ray_regeneration") => H_DIS_REGENERATION,
+        Need::Off(_) => H_DIS_RECONSTRUCTION,
+        Need::On("display.ray_regeneration") => H_DIS_NEED_REGENERATION,
+        Need::On("display.ray_reconstruction") => H_DIS_NEED_RECONSTRUCTION,
+        Need::On("display.full_reflections") => H_DIS_NEED_FULL_REFLECTIONS,
+        Need::On("display.ray_traced_reflections") => H_DIS_NEED_REFLECTIONS,
+        Need::On("display.ray_traced_lighting") => H_DIS_NEED_LIGHTING,
+        Need::On("display.ray_traced_shadows") => H_DIS_NEED_SHADOWS,
+        Need::On(_) => H_DIS_NEED_RT,
+    }
+}
+
+/// Why a graphics row is greyed out: a `--set` pins it, the upscaler in use does not read it, or it waits for
+/// another setting.
 fn graphics_lock(sid: u32, pinned: bool) -> Option<u32> {
     if pinned {
         return Some(H_DIS_PINNED);
     }
-    (graphics::listed_sid("display.render_scale") == Some(sid))
-        .then(|| (draft::upscaler_backend() != Upscaler::Title as i32).then_some(H_DIS_NEED_TAAU))
-        .flatten()
+    match graphics::listed_key(sid)? {
+        "display.render_scale" => (draft::upscaler_backend() != Upscaler::Title as i32).then_some(H_DIS_NEED_TAAU),
+        key => match graphics::waits(key)? {
+            Blocked::Needs(need) => Some(need_text(need)),
+            Blocked::Card => None,
+        },
+    }
 }
 
 /// A graphics row is a switch or a stepper over its list; a locked one is greyed out, the footer naming why.
@@ -734,12 +757,11 @@ pub(super) unsafe fn push_item_in_place(ptr: usize, kind: ItemKind) {
 
 pub(super) fn sync_dependent_rows_in_place() {
     let items = ACTIVE_TAB_ITEMS.lock().map(|v| v.clone()).unwrap_or_default();
-    let render_scale = graphics::listed_sid("display.render_scale");
     for (sid, ptr, kind) in items {
         if ptr < 0x10000 || kind == ItemKind::Action {
             continue;
         }
-        if render_scale == Some(sid) {
+        if graphics::listed_key(sid).is_some() {
             if let Some(row) = graphics::row(sid) {
                 let blocked = graphics_lock(sid, row.pinned);
                 unsafe {

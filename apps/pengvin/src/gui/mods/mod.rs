@@ -7,6 +7,7 @@ mod kerosene;
 mod library;
 pub(crate) use library::keep_one_kerosene;
 mod offer;
+mod packs;
 mod readme;
 mod spotify;
 mod tidy;
@@ -64,7 +65,7 @@ struct Listed {
     refusals: Option<offer::Refusals>,
     /// The updates to PengVIn's builds in the folder.
     updates: Vec<update::Update>,
-    /// The folder has a mod from the catalog, which may have an update.
+    /// The folder has a mod from the catalog, or one that moved there, which may have an update.
     catalogued: bool,
 }
 
@@ -434,10 +435,12 @@ impl App {
                 Some(checkout) => update::built(&root, entries, checkout, &refusals),
                 None => Vec::new(),
             };
-            // The catalog has updates for what it installed, and Kerosene for PengVIn's old build of it.
+            // The catalog has updates for what it installed, and for PengVIn's old builds of mods that moved to it.
             let catalogued = !now && entries.iter().any(|entry| {
                 (entry.data.is_some()
-                    && entry.file.split_once('/').is_some_and(|(id, _)| crate::mod_browser::read_record(&root, id).is_some()))
+                    && entry.file.split_once('/').is_some_and(|(id, _)| {
+                        crate::mod_browser::read_record(&root, id).is_some() || crate::mod_browser::left_behind(&root, id)
+                    }))
                     || (entry.kerosene.is_some() && crate::mod_browser::OLD_KEROSENE.contains(&entry.file.as_str()))
             });
             Listed { listing, offers, styles, refusals: Some(refusals), updates, catalogued }
@@ -779,6 +782,8 @@ impl App {
         });
         let me = self.clone();
         ui.on_download_assets(move |row| me.download_assets(&row));
+        let me = self.clone();
+        ui.on_download_pack(move |row, at| me.download_pack(&row, at));
         let me = self.clone();
         ui.on_set_switch(move |file, key, on| me.save_option(&file, &key, |_| SavedValue::Bool(on)));
         let me = self.clone();

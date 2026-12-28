@@ -369,6 +369,8 @@ pub fn override_choice_text(node: usize, text_addr: usize) -> Option<&'static [u
                 | TAB_DISPLAY_ID
                 | TAB_GRAPHICS_ID
                 | TAB_QUALITY_ID
+                | TAB_MORE_GRAPHICS_ID
+                | TAB_CUSTOM_GRAPHICS_ID
                 | TAB_INPUT_ID
                 | TAB_OVERLAYS_ID
                 | TAB_ADVANCED_ID

@@ -40,6 +40,14 @@ const FG: SdkLibrary = SdkLibrary {
     sha256: "574839cae01c835de4d5845c36ca9cf75361f8160bd52397142c36a24e29e6f7",
 };
 
+/// NVIDIA's own package with `ngx::CORE`, for NVK on a PC without it, and where the archive with its files is in it.
+const CORE_PACKAGE: &str = "libnvidia-ngx1_615.71.10-1_amd64.deb";
+const CORE_PACKAGE_SHA: &str = "b17a0585c227c617e999db499bde63213b9f3f2116b85aae113d1bda5a416cfc";
+const CORE_ARCHIVE_AT: u64 = 1196;
+const CORE_ARCHIVE_BYTES: u64 = 5_951_904;
+const CORE_FILE: &str = "./usr/lib/x86_64-linux-gnu/libnvidia-ngx.so.615.71.10";
+const CORE_SHA: &str = "3b67e9ccc009c3425b80111fb2acfe5d35c8722c9a7ae2f92eadd1bc49d7286e";
+
 const SHIM: &str = include_str!("../../../../crates/pengvin-nvml/src/lib.rs");
 const SCALAR_MMA: &str = include_str!("../../../../patches/dlssg-amd-scalar-mma.patch");
 const BUILD: &[tool::Need] = &[
@@ -197,7 +205,7 @@ pub(super) fn native_ready(
     if !reconstruction && files.native_reconstruction().is_some() {
         return None;
     }
-    if files.nvml && !nvml_ready(files.folder()) {
+    if files.nvml && !(nvml_ready(files.folder()) && core_ready(files.folder(), &verified)) {
         return None;
     }
     let compiled = |library: &SdkLibrary| files.kernels.is_none_or(|card| kernels::ready(files.folder(), card, library.sha256));
@@ -206,6 +214,24 @@ pub(super) fn native_ready(
     }
     let reconstruction = reconstruction && compiled(&RR);
     Some(ngx::Libraries { folder: files.folder().to_owned(), reconstruction, nvml: files.nvml })
+}
+
+fn core_ready(dir: &Path, verified: impl Fn(&Path, &str) -> bool) -> bool {
+    ngx::core_available() || verified(&dir.join(ngx::CORE), CORE_SHA)
+}
+
+fn unpack_core(package: &Path, work: &Path, reporter: &Reporter) -> Result<PathBuf, Failure> {
+    use std::io::{Read, Seek, SeekFrom};
+    let archive = work.join("core.tar.xz");
+    let copy = || {
+        let mut package = fs::File::open(package)?;
+        package.seek(SeekFrom::Start(CORE_ARCHIVE_AT))?;
+        std::io::copy(&mut package.take(CORE_ARCHIVE_BYTES), &mut fs::File::create(&archive)?)
+    };
+    copy().at(package.display())?;
+    run(Command::new("tar").arg("-xJf").arg(&archive).arg("-C").arg(work).arg(CORE_FILE), reporter)?;
+    let core = work.join(CORE_FILE);
+    if verified(&core, CORE_SHA) { Ok(core) } else { Err(Failure::Fetch(format!("SHA-256 mismatch for {}", ngx::CORE))) }
 }
 
 const NVML_STAMP: &str = ".pengvin-nvml";
@@ -866,12 +892,17 @@ pub fn dlss(files: &Files, reporter: &Reporter) -> Result<(), Failure> {
         reporter.installing(en("Downloading DLSS…"));
         fs::create_dir_all(dir).at(dir.display())?;
         let temp = tempfile::tempdir_in(dir).at(dir.display())?;
-        for file in native_downloads(files) {
+        for file in native_downloads(files, !core_ready(dir, verified)) {
             if verified(&dir.join(&file.name), file.sha256) {
                 continue;
             }
             let path = temp.path().join(&file.name);
             fetch(&file.url, file.sha256, &path, reporter)?;
+            if file.name == CORE_PACKAGE {
+                let library = unpack_core(&path, temp.path(), reporter)?;
+                fs::rename(&library, dir.join(ngx::CORE)).at(library.display())?;
+                continue;
+            }
             fs::rename(&path, dir.join(&file.name)).at(path.display())?;
         }
         if files.nvml && !nvml_ready(dir) {
@@ -962,13 +993,25 @@ impl SdkLibrary {
     }
 }
 
-pub fn native_downloads(files: &Files) -> Vec<Download> {
+fn core_download() -> Download {
+    Download {
+        name: CORE_PACKAGE.to_owned(),
+        url: format!("https://developer.download.nvidia.com/compute/cuda/repos/debian12/x86_64/{CORE_PACKAGE}"),
+        sha256: CORE_PACKAGE_SHA,
+    }
+}
+
+/// `core`: whether to include the library that loads the others, where NVK needs it.
+pub fn native_downloads(files: &Files, core: bool) -> Vec<Download> {
     let mut downloads = vec![sdk_license(), SR.download()];
     if files.native_reconstruction().is_some() {
         downloads.push(RR.download());
     }
     if files.kernels.is_some() {
         downloads.push(kernels::download());
+    }
+    if files.nvml && core {
+        downloads.push(core_download());
     }
     downloads
 }

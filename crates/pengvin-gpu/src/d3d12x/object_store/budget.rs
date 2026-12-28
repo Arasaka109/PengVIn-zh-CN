@@ -4,7 +4,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use super::{ObjectStore, catalog, idle_directory, receipts::Stages};
+use super::{ObjectStore, catalog, catalog::Driver, idle_directory, receipts::Stages};
 
 type Key = [u8; 32];
 type Inode = (u64, u64);
@@ -84,7 +84,14 @@ pub(super) fn last_size(base: &Path) -> Option<u64> {
     Some(u64::from_le_bytes(bytes.get(8..)?.try_into().ok()?))
 }
 
-pub(super) fn maintain(base: &Path, open: &[String], peers: &[String], limit: u64, active: Option<Active>) {
+pub(super) fn maintain(
+    base: &Path,
+    open: &[String],
+    peers: &[String],
+    driver: Option<Driver>,
+    limit: u64,
+    active: Option<Active>,
+) {
     let last = base.join("budget.bin");
     if last
         .metadata()
@@ -96,13 +103,20 @@ pub(super) fn maintain(base: &Path, open: &[String], peers: &[String], limit: u6
     {
         return;
     }
-    prune(base, open, peers, limit, active);
+    prune(base, open, peers, driver, limit, active);
 }
 
 /// Number of most-recently-used idle `v2-*` / `spirv-v1-*` store identities spared from whole-store
 /// retirement when trimming over budget, keeping cross-version reuse (`previous_stores` / `peers`)
 /// and recent rollbacks warm before falling back to per-file eviction.
 pub(super) const KEEP_RECENT_IDLE_STORES: usize = 2;
+
+/// How long the stores of the last replaced driver build stay after their last use, whatever the
+/// budget: the new build cannot load them, and only going back to the old one would. Those of
+/// builds before it go at once.
+const REPLACED_KEPT_SECS: u64 = 3 * 24 * 3600;
+const REPLACED_KEPT_LOW_DISK_SECS: u64 = 24 * 3600;
+const LOW_DISK: u64 = 10 << 30;
 
 fn dir_recency(name: &str, dirs: &[PathBuf], store_used: &HashMap<String, u64>) -> u64 {
     let db_used = store_used.get(name).copied().unwrap_or(0);
@@ -171,7 +185,14 @@ fn retire_dirs(
     }
 }
 
-pub(super) fn prune(base: &Path, open: &[String], peers: &[String], limit: u64, current: Option<Active>) {
+pub(super) fn prune(
+    base: &Path,
+    open: &[String],
+    peers: &[String],
+    driver: Option<Driver>,
+    limit: u64,
+    current: Option<Active>,
+) {
     let Some(_guard) = idle_directory(base) else { return };
     let now = SystemTime::now();
     for name in open {
@@ -269,10 +290,25 @@ pub(super) fn prune(base: &Path, open: &[String], peers: &[String], limit: u64, 
 
     let mut retired_stores = 0usize;
     let mut removed = HashSet::<Key>::new();
-    if total > limit {
-        // When over budget, retire oldest excess idle store directories as matched (v2, spirv-v1)
-        // units so hardlinked files are freed together and stale identities do not stay half-removed;
-        // under budget, all idle stores stay untouched.
+    let kept_secs = if pengvin_linux::sys::disk_free(base) < LOW_DISK {
+        REPLACED_KEPT_LOW_DISK_SECS
+    } else {
+        REPLACED_KEPT_SECS
+    };
+    let mut replaced: Vec<(u64, usize, Driver)> = idle_v2
+        .iter()
+        .filter_map(|&(used, idx)| {
+            let old = *store_info.driver_of.get(&entries[idx].0)?;
+            driver.is_some_and(|new| new.replaces(&old)).then_some((used, idx, old))
+        })
+        .collect();
+    let last = replaced.iter().max_by_key(|(used, ..)| *used).map(|&(.., old)| old);
+    replaced.retain(|(used, _, old)| Some(*old) != last || now.saturating_sub(*used) > kept_secs);
+    let replaced: HashSet<usize> = replaced.into_iter().map(|(_, idx, _)| idx).collect();
+    if total > limit || !replaced.is_empty() {
+        // Retire stores of replaced driver builds and, when over budget, the oldest excess idle
+        // ones, as matched (v2, spirv-v1) units so hardlinked files are freed together and stale
+        // identities do not stay half-removed; under budget, all other idle stores stay untouched.
         let mut spirv_refs: HashMap<String, usize> = HashMap::new();
         let mut protected_spirv: HashSet<String> = open
             .iter()
@@ -311,7 +347,9 @@ pub(super) fn prune(base: &Path, open: &[String], peers: &[String], limit: u64, 
         });
         let mut retire_candidates: Vec<(u64, usize)> = idle_v2
             .iter()
+            .filter(|(_, idx)| !replaced.contains(idx))
             .skip(KEEP_RECENT_IDLE_STORES)
+            .chain(idle_v2.iter().filter(|(_, idx)| replaced.contains(idx)))
             .copied()
             .collect();
         let retiring_v2: HashSet<usize> = retire_candidates.iter().map(|&(_, idx)| idx).collect();
@@ -340,13 +378,15 @@ pub(super) fn prune(base: &Path, open: &[String], peers: &[String], limit: u64, 
             retire_candidates.extend_from_slice(&orphan_spirv[keep_orphans..]);
         }
         retire_candidates.sort_unstable_by(|a, b| {
-            preferred_store(a.1)
-                .cmp(&preferred_store(b.1))
+            replaced
+                .contains(&b.1)
+                .cmp(&replaced.contains(&a.1))
+                .then_with(|| preferred_store(a.1).cmp(&preferred_store(b.1)))
                 .then_with(|| a.0.cmp(&b.0))
         });
         let mut removed_roots: Vec<PathBuf> = Vec::new();
         for (_, idx) in retire_candidates {
-            if total <= limit {
+            if total <= limit && !replaced.contains(&idx) {
                 break;
             }
             if !retire_dirs(&mut entries[idx].1, &mut groups, &mut total, &mut removed_roots, &mut removed, &mut retired_stores) {

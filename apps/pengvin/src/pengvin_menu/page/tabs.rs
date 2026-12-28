@@ -6,6 +6,7 @@ use crate::pengvin_menu::gameplay_fov::{self, Cam};
 use pengvin_game::resolution::Upscaler;
 use crate::pengvin_menu::{shared, ultrawide};
 use crate::settings::{AntiAliasing, AspectRatio, FogSmoothing, FrameGeneration, MenuFrameRate, NeuralLayers, NeuralModel, RayTracing, SmallObjects, TextureDetail};
+use crate::settings::needs::Blocked;
 use crate::tree_lod;
 use pengvin_core::hud::{Corner, Level};
 use pengvin_game::pad_effects::{LightBarColor, LightBarLevel};
@@ -28,8 +29,8 @@ enum When {
 enum Part {
     Section { title: u32, order: u32, rows: &'static [Row] },
     Layout(&'static str),
-    Group { group: usize, order: u32 },
-    Advanced { order: u32 },
+    Preset,
+    Custom,
     Mods,
     Saves,
 }
@@ -178,7 +179,7 @@ static PLACED: &[Setting] = &[
         .locked(pacing_lock),
     toggle(SID_REFRESH_SLOTS, 0x5056_046b),
     list(SID_RAY_TRACING, 0x5056_0430, RayTracing::MENU)
-        .then(Then::Rebuild),
+        .then(Then::Rebuild).noted(ray_tracing_note),
     toggle(ray_part::<0>(), 0x5056_0432)
         .locked(rt_part_lock).then(Then::Rebuild),
     toggle(ray_part::<1>(), 0x5056_0434)
@@ -186,8 +187,10 @@ static PLACED: &[Setting] = &[
     toggle(ray_part::<2>(), 0x5056_0436)
         .locked(rt_part_lock).then(Then::Dependents).noted(shadows_note),
     list(SID_TEX_DETAIL, 0x5056_0407, TextureDetail::MENU),
-    percent(SID_LOD, 0x5056_0419, config::LOD_STEPS),
-    percent(SID_GRASS, 0x5056_043a, config::GRASS_STEPS),
+    percent(SID_LOD, 0x5056_0419, config::LOD_STEPS)
+        .noted(|| graphics::experimental(shared::LOD_SCALE, draft::lod_scale())),
+    percent(SID_GRASS, 0x5056_043a, config::GRASS_STEPS)
+        .noted(|| graphics::experimental(shared::GRASS_LOD, draft::grass_lod())),
     slider(SID_TREE_LOD, 0x5056_041D, crate::settings::TreeDistance::STEPS)
         .when(tree_lod::available),
     list(SID_SMALL_OBJECTS, 0x5056_043c, SmallObjects::MENU),
@@ -202,9 +205,9 @@ static PLACED: &[Setting] = &[
     toggle(SID_RAY_REGENERATION, 0x5056_049c)
         .when(regeneration_offered).locked(regeneration_lock).then(Then::Rebuild).noted(regeneration_note),
     choice(SID_REGENERATION_QUALITY, 0x5056_048e, Last::Fixed(pengvin_game::resolution::Fsr4Preset::ALL.len() as i32 - 1), Label::Each(regeneration_quality_label))
-        .when(regeneration_offered).locked(|| regenerated_lock().or((!draft::full_reflections()).then_some(H_DIS_NEED_FULL_REFLECTIONS))),
+        .when(regeneration_offered).locked(|| regenerated_lock().or_else(reflections_lock).or_else(full_size_lock)),
     toggle(SID_FULL_REFLECTIONS, 0x5056_0490)
-        .locked(reflections_lock).then(Then::Dependents).noted(full_reflections_note),
+        .locked(|| reconstructs_rays().then_some(H_DIS_RECONSTRUCTION).or_else(reflections_lock)).then(Then::Dependents).noted(full_reflections_note),
     toggle(SID_WINDOW_GLASS, 0x5056_0492)
         .when(looks_offered).locked(looks_lock).then(Then::Dependents),
     percent(SID_WINDOW_GLASS_STRENGTH, 0x5056_0494, crate::settings::GlassStrength::STEPS)
@@ -218,7 +221,6 @@ static PLACED: &[Setting] = &[
     toggle(SID_COLOUR_FILTER, 0x5056_046d),
     toggle(SID_DOF, 0x5056_0417).noted(dof_note),
     toggle(SID_HEAT_HAZE, 0x5056_041B).when(crate::heat_haze::available),
-    toggle(SID_SHOW_ADVANCED, 0x5056_043e).then(Then::Rebuild),
     toggle(SID_PHONE_WALK, 0x5056_0484),
     percent(SID_MOUSE_SENSITIVITY, 0x5056_0467, config::SENSITIVITY_STEPS),
     percent(SID_AIM_SENSITIVITY, 0x5056_0469, config::SENSITIVITY_STEPS),
@@ -259,9 +261,11 @@ static TABS: &[Tab] = &[
         id: TAB_GRAPHICS_ID,
         title: H_TAB_GRAPHICS,
         when: When::Always,
-        parts: &[Part::Group { group: 0, order: 110 }, Part::Layout("Graphics"), Part::Advanced { order: 70 }],
+        parts: &[Part::Preset, Part::Layout("Graphics")],
     },
     Tab { id: TAB_QUALITY_ID, title: H_TAB_QUALITY, when: When::Always, parts: &[Part::Layout("Quality of Life")] },
+    Tab { id: TAB_MORE_GRAPHICS_ID, title: H_TAB_MORE_GRAPHICS, when: When::Always, parts: &[Part::Layout("Advanced Graphics")] },
+    Tab { id: TAB_CUSTOM_GRAPHICS_ID, title: H_TAB_CUSTOM_GRAPHICS, when: When::Always, parts: &[Part::Custom] },
     Tab { id: TAB_INPUT_ID, title: H_TAB_INPUT, when: When::Always, parts: &[Part::Layout("Input")] },
     Tab { id: TAB_OVERLAYS_ID, title: H_TAB_OVERLAYS, when: When::Always, parts: &[Part::Layout("Overlays")] },
     Tab { id: save_names::TAB_ID, title: save_names::H_TAB, when: When::Always, parts: &[Part::Saves] },
@@ -588,12 +592,10 @@ pub(super) unsafe fn fill(base: usize, items: usize, tab: u32) {
                 }
             }
             Part::Layout(group) => unsafe { push_layout(base, items, group) },
-            Part::Group { group, order } => unsafe { push_graphics_group(base, items, group, order) },
-            Part::Advanced { order } => {
-                if draft::advanced_graphics() {
-                    for group in 1..GROUPS.len() {
-                        unsafe { push_graphics_group(base, items, group, order - group as u32) };
-                    }
+            Part::Preset => unsafe { push_graphics_group(base, items, 0, 110) },
+            Part::Custom => {
+                for group in 1..GROUPS.len() {
+                    unsafe { push_graphics_group(base, items, group, 100 - group as u32) };
                 }
             }
             Part::Mods => unsafe { super::mods::fill(base, items) },
@@ -680,7 +682,7 @@ unsafe fn push_key(base: usize, section: *mut SectionVec, key: &str) {
     let item = match PLACED.iter().find(|setting| setting.keys().contains(&key)) {
         Some(setting) if setting.keys()[0] == key && (setting.available)() => setting.control(),
         Some(_) => return,
-        None if !graphics::offered(key) => return,
+        None if !graphics::offered(key) || graphics::waits(key) == Some(Blocked::Card) => return,
         None => match graphics::listed_sid(key).and_then(|sid| Some((sid, graphics::row(sid)?))) {
             Some((sid, row)) => graphics_item(sid, &row),
             None => return,
@@ -700,10 +702,11 @@ fn graphics_loaded() -> bool {
     graphics::row(FIRST_SID).is_some()
 }
 
-/// Whether `key` of graphics group `group` gets a row there: group 0 is the preset, on top of the tab; the
-/// others list only what the layout leaves to Advanced, the rest having rows of their own elsewhere.
+/// Whether `key` of graphics group `group` gets a row there: group 0 is the preset, on top of the Graphics tab; the
+/// others list only what the layout leaves to Custom Graphics, the rest having rows of their own elsewhere.
 fn graphics_row_shown(group: usize, key: &str) -> bool {
-    group == 0 || crate::settings::layout::advanced(key)
+    use crate::settings::layout;
+    group == 0 || layout::find(key).is_some_and(|(row, _)| row.group == layout::CUSTOM_GRAPHICS)
 }
 
 /// The rows of group `group` as one section of the tab.
@@ -926,7 +929,7 @@ fn rt_part_shown(part: usize) -> bool {
     }
 }
 
-fn regeneration_offered() -> bool {
+pub(in crate::pengvin_menu) fn regeneration_offered() -> bool {
     static OFFERED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *OFFERED.get_or_init(|| pengvin_gpu::external::rr::attached() || crate::settings::get().supports_ray_regeneration())
 }
@@ -953,7 +956,12 @@ fn regenerated_lock() -> Option<u32> {
 }
 
 fn reflections_lock() -> Option<u32> {
-    (!rt_part_shown(0)).then_some(H_DIS_NEED_REFLECTIONS)
+    (!draft::traces_reflections()).then_some(H_DIS_NEED_REFLECTIONS)
+}
+
+/// Global illumination on Ultra has the title trace full-resolution reflections by itself.
+fn full_size_lock() -> Option<u32> {
+    (!draft::full_reflections() && !crate::settings::get().picks_ultra_lighting()).then_some(H_DIS_NEED_FULL_REFLECTIONS)
 }
 
 /// Whether something filters the reflections that can also change how they look.
@@ -1078,6 +1086,11 @@ fn hud_note() -> Option<String> {
         return Some("Changes apply on the next launch.".to_owned());
     }
     Some(restart(format!("{:.0}%", st.hud_scale * 100.0)))
+}
+
+fn ray_tracing_note() -> Option<String> {
+    let off = crate::settings::parts_off(RayTracing::at(draft::ray_tracing()), [0, 1, 2].map(draft::ray_traced));
+    (off != 0).then(|| crate::graphics_ui::EXPERIMENTAL.to_owned())
 }
 
 fn shadows_note() -> Option<String> {

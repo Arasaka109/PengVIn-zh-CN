@@ -11,6 +11,7 @@ use std::sync::{Condvar, Mutex, Once, OnceLock};
 use std::time::{Duration, Instant};
 
 use pengvin_core::bench_stats::{self, Present, SegmentBoundary, ShaderObjectCache};
+use pengvin_core::measurement::rush_hour::Failure;
 use pengvin_gpu::frame::{
     PresentSample, PresentSamples, begin_present_drain, drain_present_samples, latest_present_id,
     start_present_sampling, stop_present_sampling, try_stop_present_sampling,
@@ -285,6 +286,8 @@ struct Producer {
     no_present_progress: bool,
     /// The route stopped before its end.
     route_aborted: bool,
+    /// It stopped because this step of Rush hour went wrong.
+    route_failure: Option<Failure>,
     /// The run's messages in order, not sent yet: only the pump and the run's flush send them.
     unsent: Vec<Message>,
 }
@@ -499,6 +502,7 @@ impl Producer {
             next_memory: Instant::now(),
             no_present_progress: false,
             route_aborted: false,
+            route_failure: None,
             unsent: Vec::new(),
         }
     }
@@ -825,9 +829,10 @@ fn take_session_event(run: &mut Producer, at_ns: u64, event: BenchmarkSessionEve
                 BenchmarkFlightEvent::SegmentStarted { segment } => EventKind::SegmentStarted { segment },
                 BenchmarkFlightEvent::SegmentEnded { segment } => EventKind::SegmentEnded { segment },
                 BenchmarkFlightEvent::CameraRetaken => EventKind::CameraRetaken,
-                BenchmarkFlightEvent::RouteAborted => {
+                BenchmarkFlightEvent::RouteAborted { failure } => {
                     run.route_aborted = true;
-                    EventKind::RouteAborted
+                    run.route_failure = failure;
+                    EventKind::RouteAborted { failure }
                 }
                 BenchmarkFlightEvent::RunEnded { outcome } => {
                     run.no_present_progress =
@@ -924,6 +929,7 @@ fn frozen_results(
         frame_generation: None,
         shown_fps: None,
         stopped: false,
+        failure: None,
     }
 }
 
@@ -1093,6 +1099,7 @@ fn recover(card: Card, run_id: &str, origin: BenchmarkOrigin, progress: &FlushPr
         frame_generation: None,
         shown_fps: None,
         stopped: false,
+        failure: None,
     };
     if !progress.shown.get() && catch_unwind(AssertUnwindSafe(|| (card.show)(empty()))).is_err() {
         if let Err(why) = (card.leave)() {
@@ -1217,6 +1224,7 @@ fn flush_run_on(sink: &BenchmarkSink, job: FinishJob, progress: &FlushProgress) 
     results.frame_generation = Some(generated);
     results.shown_fps = shown_fps;
     results.stopped = run.route_aborted;
+    results.failure = run.route_failure;
     if run.rush_hour
         && let Some(&measured) = results
             .windows

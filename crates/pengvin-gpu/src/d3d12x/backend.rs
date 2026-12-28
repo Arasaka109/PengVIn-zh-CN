@@ -678,7 +678,7 @@ fn make_backend(why: &mut String) -> Option<VkBackend> {
         shader_binary_version = ctx.shader_binary_version,
         "shader object store opened (#1701 D33)"
     );
-    object_store.prune_other_identities();
+    object_store.prune_other_identities(shader_target.nvk_ir);
 
     let clocks = match super::sync::Clocks::new(ctx) {
         Ok(clocks) => clocks,
@@ -692,7 +692,7 @@ fn make_backend(why: &mut String) -> Option<VkBackend> {
         && crate::vk::stalls::nvk_scratch_of(ctx).is_some_and(|scratch| !scratch.beside);
     crate::vk::tape::takes_turns(turns);
     if turns {
-        tracing::info!(on_graphics = crate::vk::tape::one_queue(), "the driver runs compute in turns with graphics");
+        tracing::info!(own_work_prefers_graphics = crate::vk::tape::one_queue(), "the driver runs compute in turns with graphics");
     }
     Some(VkBackend {
         clocks,

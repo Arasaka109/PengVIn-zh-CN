@@ -287,6 +287,10 @@ impl QueueFacts {
     }
 }
 
+pub fn driver_copies_into_ram(driver: u32) -> bool {
+    driver::rules(driver).copies_into_ram
+}
+
 pub fn driver_imports_dma_buf_heap(driver: u32) -> bool {
     driver::rules(driver).imports_dma_buf_heap
 }

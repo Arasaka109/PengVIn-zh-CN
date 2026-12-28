@@ -113,7 +113,7 @@ impl Drop for DedicatedImage {
 pub(super) enum RenderUse {
     Capture,
     Composite,
-    Sampled { usage: VkFlags, aspect: VkFlags, layers: u32 },
+    Sampled { usage: VkFlags, aspect: VkFlags, layers: u32, recast: bool },
 }
 
 pub struct RenderImage {
@@ -144,12 +144,16 @@ impl RenderImage {
                 VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                 VK_IMAGE_ASPECT_COLOR_BIT, 1, Site::ComposeGrid,
             ),
-            RenderUse::Sampled { usage, aspect, layers } => (usage | VK_IMAGE_USAGE_SAMPLED_BIT, aspect, layers, Site::FrameGeneration),
+            RenderUse::Sampled { usage, aspect, layers, .. } => (usage | VK_IMAGE_USAGE_SAMPLED_BIT, aspect, layers, Site::FrameGeneration),
         };
         let families: &[u32] = if matches!(target, RenderUse::Sampled { .. } | RenderUse::Composite) { &ctx.shared_families } else { &[] };
         let owned = SingleLevel {
             size, format, usage, layers,
-            flags: if format == VK_FORMAT_R8G8_SINT { VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT } else { 0 },
+            flags: if format == VK_FORMAT_R8G8_SINT || matches!(target, RenderUse::Sampled { recast: true, .. }) {
+                VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT
+            } else {
+                0
+            },
             kind: VK_IMAGE_TYPE_2D,
             samples: VK_SAMPLE_COUNT_1_BIT,
         }.allocate(ctx, families, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, site)?;
